@@ -803,3 +803,751 @@ test "compute_allocation_plan clamps dimensions, ignores unallocated flips, and 
     assert p3.shadow_res == 0u32
     assert p3.shadow_vram_bytes == 0u64
 }
+
+// ---------------------------------------------------------------------------
+// PassGraphRuntime, gl_format_transfer, StdUniformFrame & MockGlDispatch tests
+// ---------------------------------------------------------------------------
+
+priv fn pgr_t_count_tag(
+    s: view std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>>,
+    tag: gl_api.GlCallTag,
+) -> u64 {
+    std.sync.Shared.with_mutex<gl_api.MockGlState, u64>(s, |mut st: gl_api.MockGlState| -> u64 {
+        let count: u64 = 0u64
+        let i: u64 = 0u64
+        while i < st.call_log.len() {
+            if st.call_log[i] == tag {
+                count += 1u64
+            }
+            i += 1u64
+        }
+        count
+    })
+}
+
+priv fn pgr_t_count_uniform_string_lookups(
+    s: view std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>>,
+) -> u64 {
+    pgr_t_count_tag(s, gl_api.GlCallTag.Uniform1i)
+        + pgr_t_count_tag(s, gl_api.GlCallTag.Uniform1f)
+        + pgr_t_count_tag(s, gl_api.GlCallTag.Uniform2f)
+        + pgr_t_count_tag(s, gl_api.GlCallTag.Uniform4f)
+        + pgr_t_count_tag(s, gl_api.GlCallTag.UniformMat4)
+        + pgr_t_count_tag(s, gl_api.GlCallTag.BindUboBlock)
+}
+
+priv fn pgr_t_live_textures(
+    s: view std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>>,
+) -> u64 {
+    std.sync.Shared.with_mutex<gl_api.MockGlState, u64>(s, |mut st: gl_api.MockGlState| -> u64 {
+        st.live_textures.len()
+    })
+}
+
+priv fn pgr_t_live_programs(
+    s: view std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>>,
+) -> u64 {
+    std.sync.Shared.with_mutex<gl_api.MockGlState, u64>(s, |mut st: gl_api.MockGlState| -> u64 {
+        st.live_programs.len()
+    })
+}
+
+priv fn pgr_t_live_fbos(
+    s: view std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>>,
+) -> u64 {
+    std.sync.Shared.with_mutex<gl_api.MockGlState, u64>(s, |mut st: gl_api.MockGlState| -> u64 {
+        st.live_fbos.len()
+    })
+}
+
+priv fn pgr_t_make_pass_src(
+    stage: str,
+    kind: glsl.PassKind,
+    vsh: str,
+    fsh: str,
+    draw_buffers: [i8; 8],
+    draw_count: u8,
+    read_mask: u16,
+    write_mask: u16,
+    flip_mask: u16,
+    shadow_mask: u8,
+    depth_mask: u8,
+) -> glsl.ShaderPass {
+    glsl.ShaderPass {
+        stage: stage.clone(),
+        kind: kind,
+        is_dim_override: false,
+        vertex_path: "shaders/test.vsh",
+        fragment_path: "shaders/test.fsh",
+        geometry_path: .None,
+        vertex_src: vsh.clone(),
+        fragment_src: fsh.clone(),
+        geometry_src: .None,
+        vertex_files: Vec.new<str>(),
+        fragment_files: Vec.new<str>(),
+        draw_buffers: draw_buffers,
+        draw_buffer_count: draw_count,
+        flip_mask: flip_mask,
+        flip_state_before: 0u16,
+        flip_state_after: flip_mask,
+        read_colortex_mask: read_mask,
+        write_colortex_mask: write_mask,
+        shadow_mask: shadow_mask,
+        depth_mask: depth_mask,
+        alpha_test: .None,
+        blend: .None,
+    }
+}
+
+/// Builds a synthetic BSL-style pass graph with GLSL 120 sources, `layout(binding = N)`,
+/// `noisetex`, `colortexNClear`/`colortexNClearColor`, 4-MRT gbuffer, relative and fixed
+/// buffer sizes, and shadow + shadowcomp + prepare + begin + gbuffers + deferred + composite + final.
+priv fn pgr_t_build_bsl_like_graph() -> glsl.CompiledPassGraph {
+    let glsl120_vsh: str = "#version 120\nattribute vec3 aPos;\nvarying vec2 texcoord;\nvoid main() {\n    texcoord = gl_MultiTexCoord0.xy;\n    gl_Position = ftransform();\n}\n"
+    let glsl120_fs_vsh: str = "#version 120\nvarying vec2 texcoord;\nvoid main() {\n    texcoord = (gl_TextureMatrix[0] * gl_MultiTexCoord0).xy;\n    gl_Position = ftransform();\n}\n"
+    let glsl120_gbuf_fsh: str = "#version 120\nuniform sampler2D texture;\nuniform sampler2D lightmap;\nvarying vec2 texcoord;\nconst bool colortex6Clear = false;\nconst vec4 colortex0ClearColor = vec4(0.1, 0.2, 0.3, 1.0);\nvoid main() {\n    vec4 c = texture2D(texture, texcoord) * texture2D(lightmap, texcoord);\n    gl_FragData[0] = c;\n    gl_FragData[1] = vec4(0.5, 0.5, 1.0, 1.0);\n    gl_FragData[2] = vec4(0.0, 0.0, 0.0, 1.0);\n    gl_FragData[3] = vec4(1.0);\n}\n"
+    let glsl120_def_fsh: str = "#version 120\nuniform sampler2D colortex0;\nuniform sampler2D colortex1;\nuniform sampler2D depthtex0;\nuniform sampler2D shadowtex0;\nuniform sampler2D noisetex;\nvarying vec2 texcoord;\nvoid main() {\n    vec4 c = texture2D(colortex0, texcoord) + texture2D(colortex1, texcoord);\n    float d = texture2D(depthtex0, texcoord).r + texture2D(shadowtex0, texcoord).r;\n    vec4 n = texture2D(noisetex, texcoord);\n    gl_FragData[0] = c + n * d;\n}\n"
+    let glsl420_comp_fsh: str = "#version 420 core\nlayout(binding = 3) uniform sampler2D colortex0;\nlayout(binding = 5) uniform sampler2D noisetex;\nlayout(std140, binding = 8) uniform StdUniforms { float frameTimeCounter; };\nin vec2 texcoord;\nlayout(location = 0) out vec4 outColor;\nvoid main() {\n    outColor = texture(colortex0, texcoord) + texture(noisetex, texcoord) * frameTimeCounter;\n}\n"
+    let simple_vsh: str = "#version 330 core\nvoid main() { gl_Position = vec4(0.0, 0.0, 0.0, 1.0); }\n"
+    let simple_fsh: str = "#version 330 core\nuniform sampler2D colortex0;\nout vec4 fragColor;\nvoid main() { fragColor = vec4(1.0); }\n"
+
+    let passes: Vec<glsl.ShaderPass> = Vec.new<glsl.ShaderPass>()
+    // Shadow + ShadowComp + Prepare + Begin + Gbuffers + Deferred + Composite + Final
+    passes.push(pgr_t_make_pass_src(
+        "shadow", .Shadow, simple_vsh, simple_fsh,
+        [0i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8], 1u8,
+        0u16, 0u16, 0u16, glsl.SHADOW_TEX0_BIT | glsl.SHADOW_COLOR0_BIT, 0u8,
+    ))
+    passes.push(pgr_t_make_pass_src(
+        "shadowcomp", .ShadowComp, simple_vsh, simple_fsh,
+        [0i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8], 1u8,
+        0u16, 0u16, 0u16, glsl.SHADOW_TEX0_BIT | glsl.SHADOW_COLOR0_BIT, 0u8,
+    ))
+    passes.push(pgr_t_make_pass_src(
+        "prepare", .Prepare, glsl120_fs_vsh, simple_fsh,
+        [5i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8], 1u8,
+        0u16, 1u16 << 5u16, 0u16, 0u8, 0u8,
+    ))
+    passes.push(pgr_t_make_pass_src(
+        "begin", .Prepare, glsl120_fs_vsh, simple_fsh,
+        [6i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8], 1u8,
+        0u16, 1u16 << 6u16, 0u16, 0u8, 0u8,
+    ))
+    passes.push(pgr_t_make_pass_src(
+        "gbuffers_terrain", .Gbuffers, glsl120_vsh, glsl120_gbuf_fsh,
+        [0i8, 1i8, 2i8, 3i8, -1i8, -1i8, -1i8, -1i8], 4u8,
+        0u16, 0x000Fu16, 0u16, 0u8, glsl.DEPTH_TEX0_BIT,
+    ))
+    passes.push(pgr_t_make_pass_src(
+        "deferred", .Deferred, glsl120_fs_vsh, glsl120_def_fsh,
+        [0i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8], 1u8,
+        1u16 | 2u16, 1u16, 1u16, glsl.SHADOW_TEX0_BIT, glsl.DEPTH_TEX0_BIT,
+    ))
+    passes.push(pgr_t_make_pass_src(
+        "composite", .Composite, glsl120_fs_vsh, glsl420_comp_fsh,
+        [0i8, 4i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8], 2u8,
+        1u16, 1u16 | (1u16 << 4u16), 1u16 | (1u16 << 4u16), 0u8, glsl.DEPTH_TEX1_BIT,
+    ))
+    passes.push(pgr_t_make_pass_src(
+        "composite1", .Composite, glsl120_fs_vsh, simple_fsh,
+        [0i8, 6i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8], 2u8,
+        1u16 | (1u16 << 4u16) | (1u16 << 5u16) | (1u16 << 6u16),
+        1u16 | (1u16 << 6u16),
+        1u16 | (1u16 << 6u16),
+        0u8, 0u8,
+    ))
+    passes.push(pgr_t_make_pass_src(
+        "final", .Final, glsl120_fs_vsh, simple_fsh,
+        [-1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8], 0u8,
+        1u16, 0u16, 0u16, 0u8, 0u8,
+    ))
+
+    let props: glsl.ShaderProps = glsl.ShaderProps.new()
+    props.buffer_sizes.push(glsl.BufferSizeSpec {
+        buffer: 4u8,
+        is_relative: true,
+        scale_x: 0.5f32,
+        scale_y: 0.5f32,
+        width: 0u32,
+        height: 0u32,
+    })
+    props.buffer_sizes.push(glsl.BufferSizeSpec {
+        buffer: 5u8,
+        is_relative: false,
+        scale_x: 0.0f32,
+        scale_y: 0.0f32,
+        width: 256u32,
+        height: 128u32,
+    })
+
+    let consts: glsl.ConstDirectives = glsl.ConstDirectives.defaults()
+    consts.shadow_map_resolution = 2048i32
+    consts.noise_texture_resolution = 32i32
+    let fmts: [u16; 16] = [glsl.FMT_RGBA8; 16]
+    fmts[0] = glsl.FMT_RGBA16F
+    fmts[1] = glsl.FMT_R11F_G11F_B10F
+    fmts[2] = glsl.FMT_RGB10_A2
+    fmts[3] = glsl.FMT_RGBA8
+    fmts[4] = glsl.FMT_RG16F
+    fmts[5] = glsl.FMT_RGB9_E5
+    fmts[6] = glsl.FMT_RGBA16F
+    consts.colortex_formats = fmts
+
+    glsl.CompiledPassGraph {
+        dim_id: 0i32,
+        passes: move passes,
+        stage_bindings: Vec.new<glsl.StageBinding>(),
+        props: move props,
+        blocks: glsl.BlockIdTable.new(),
+        options: Vec.new<glsl.ShaderOption>(),
+        consts: move consts,
+        // 7 of 16 colortex used (0..6); only 3 flipped (0, 4, 6) -> 10 textures vs 32 naive (68.75% saved).
+        used_colortex_mask: 0x007Fu16,
+        any_flipped_mask: 1u16 | (1u16 << 4u16) | (1u16 << 6u16),
+        used_shadow_mask: glsl.SHADOW_TEX0_BIT | glsl.SHADOW_TEX1_BIT | glsl.SHADOW_COLOR0_BIT,
+        used_depth_mask: glsl.DEPTH_TEX0_BIT | glsl.DEPTH_TEX1_BIT,
+        colortex_formats: fmts,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pgr_t_zero_alloc_std_uniform_probe(plan: TargetAllocPlan) -> u32 {
+    let f: StdUniformFrame = StdUniformFrame.defaults()
+    let buf: [u8; 896] = [0u8; 896]
+    let acc: u32 = 0u32
+    if pack_std_uniform_frame_std140(f, mut buf) {
+        acc += 1u32
+    }
+    if unpack_std_uniform_frame_std140(buf) is .Some(_) {
+        acc += 1u32
+    }
+    let tr: (u32, u32, i32) = gl_format_transfer(glsl.FMT_RGBA32UI)
+    if tr.2 == 0x2600i32 {
+        acc += 1u32
+    }
+    let dd: [AuxTargetDesc; 3] = depthtex_descriptors(plan, true)
+    let sd: [AuxTargetDesc; 2] = shadowtex_descriptors(plan, ShadowDescOpts { use_depth32f: false, hardware_pcf: true })
+    let sc: [AuxTargetDesc; 2] = shadowcolor_descriptors(plan)
+    acc + (if dd[0].enabled { 1u32 } else { 0u32 })
+        + (if sd[0].enabled { 1u32 } else { 0u32 })
+        + (if sc[0].enabled { 1u32 } else { 0u32 })
+}
+
+test "gl_format_transfer covers normalized, float, integer, and depth formats" {
+    // Normalized -> GL_LINEAR (0x2601).
+    let r8: (u32, u32, i32) = gl_format_transfer(glsl.FMT_R8)
+    assert r8 == (0x1903u32, 0x1401u32, 0x2601i32)
+    let r8s: (u32, u32, i32) = gl_format_transfer(glsl.FMT_R8_SNORM)
+    assert r8s == (0x1903u32, 0x1400u32, 0x2601i32)
+    let rgb8s: (u32, u32, i32) = gl_format_transfer(glsl.FMT_RGB8_SNORM)
+    assert rgb8s == (0x1907u32, 0x1400u32, 0x2601i32)
+    let rgba8: (u32, u32, i32) = gl_format_transfer(glsl.FMT_RGBA8)
+    assert rgba8 == (0x1908u32, 0x1401u32, 0x2601i32)
+    let srgba: (u32, u32, i32) = gl_format_transfer(glsl.FMT_SRGB8_ALPHA8)
+    assert srgba == (0x1908u32, 0x1401u32, 0x2601i32)
+    let rgb10a2: (u32, u32, i32) = gl_format_transfer(glsl.FMT_RGB10_A2)
+    assert rgb10a2 == (0x1908u32, 0x8368u32, 0x2601i32)
+
+    // Half/float -> GL_LINEAR (0x2601).
+    let r16f: (u32, u32, i32) = gl_format_transfer(glsl.FMT_R16F)
+    assert r16f == (0x1903u32, 0x140Bu32, 0x2601i32)
+    let rg32f: (u32, u32, i32) = gl_format_transfer(glsl.FMT_RG32F)
+    assert rg32f == (0x8227u32, 0x1406u32, 0x2601i32)
+    let r11g11b10f: (u32, u32, i32) = gl_format_transfer(glsl.FMT_R11F_G11F_B10F)
+    assert r11g11b10f == (0x1907u32, 0x1406u32, 0x2601i32)
+    let rgb9e5: (u32, u32, i32) = gl_format_transfer(glsl.FMT_RGB9_E5)
+    assert rgb9e5 == (0x1907u32, 0x1406u32, 0x2601i32)
+    let rgba32f: (u32, u32, i32) = gl_format_transfer(glsl.FMT_RGBA32F)
+    assert rgba32f == (0x1908u32, 0x1406u32, 0x2601i32)
+
+    // Integer -> mandatory GL_NEAREST (0x2600).
+    let int_fmts: [u16; 25] = [
+        glsl.FMT_R8I, glsl.FMT_R8UI, glsl.FMT_R16I, glsl.FMT_R16UI, glsl.FMT_R32I, glsl.FMT_R32UI,
+        glsl.FMT_RG8I, glsl.FMT_RG8UI, glsl.FMT_RG16I, glsl.FMT_RG16UI, glsl.FMT_RG32I, glsl.FMT_RG32UI,
+        glsl.FMT_RGB8I, glsl.FMT_RGB8UI, glsl.FMT_RGB16I, glsl.FMT_RGB16UI, glsl.FMT_RGB32I, glsl.FMT_RGB32UI,
+        glsl.FMT_RGBA8I, glsl.FMT_RGBA8UI, glsl.FMT_RGBA16I, glsl.FMT_RGBA16UI, glsl.FMT_RGBA32I, glsl.FMT_RGBA32UI,
+        glsl.FMT_RGB10_A2UI,
+    ]
+    let i: u64 = 0u64
+    while i < 25u64 {
+        let tr: (u32, u32, i32) = gl_format_transfer(int_fmts[i])
+        assert tr.2 == 0x2600i32
+        assert tr.0 == 0x8D94u32 || tr.0 == 0x8228u32 || tr.0 == 0x8D98u32 || tr.0 == 0x8D99u32
+        i += 1u64
+    }
+
+    // Depth and depth-stencil -> GL_NEAREST (0x2600).
+    assert gl_format_transfer(0x81A6u16) == (0x1902u32, 0x1405u32, 0x2600i32)
+    assert gl_format_transfer(0x8CACu16) == (0x1902u32, 0x1406u32, 0x2600i32)
+    assert gl_format_transfer(0x88F0u16) == (0x84F9u32, 0x84FAu32, 0x2600i32)
+
+    // Depth, shadowtex, and shadowcolor descriptors obey masks.
+    let g: glsl.CompiledPassGraph = pgr_t_build_bsl_like_graph()
+    let plan: TargetAllocPlan = compute_allocation_plan(g, 1280u32, 720u32)
+    let dd: [AuxTargetDesc; 3] = depthtex_descriptors(plan, true)
+    assert dd[0].enabled && dd[0].width == 1280u32 && dd[0].height == 720u32 && dd[0].internal_fmt == PGR_DEPTH_FMT_32F
+    assert dd[1].enabled && dd[1].pixel_type == 0x1406u32
+    assert !dd[2].enabled && dd[2].width == 0u32
+
+    let sd_raw: [AuxTargetDesc; 2] = shadowtex_descriptors(plan, ShadowDescOpts.raw_24())
+    assert sd_raw[0].enabled && sd_raw[0].width == 2048u32 && sd_raw[0].internal_fmt == PGR_DEPTH_FMT_24 && sd_raw[0].filter == 0x2600i32
+    assert sd_raw[1].enabled && sd_raw[1].height == 2048u32
+    let sd_pcf: [AuxTargetDesc; 2] = shadowtex_descriptors(plan, ShadowDescOpts.pcf_32f())
+    assert sd_pcf[0].filter == 0x2601i32 && sd_pcf[0].internal_fmt == PGR_DEPTH_FMT_32F
+
+    let sc: [AuxTargetDesc; 2] = shadowcolor_descriptors(plan)
+    assert sc[0].enabled && sc[0].width == 2048u32 && sc[0].internal_fmt == glsl.FMT_RGBA8.to_u32()
+    assert !sc[1].enabled && sc[1].width == 0u32
+
+    assert pgr_t_zero_alloc_std_uniform_probe(plan) == 6u32
+}
+
+test "StdUniformFrame std140 packing, celestial math, and IrisUniformBlock conversion" {
+    assert STD_UNIFORM_UBO_BYTES == 896u64
+    assert (STD_UNIFORM_UBO_BYTES % 16u64) == 0u64
+    assert STD_UNIFORM_UBO_SLOT == 8u32
+    assert STD_UNIFORM_BLOCK_GLSL.contains("uniform StdUniforms")
+    assert STD_UNIFORM_BLOCK_GLSL.contains("entityColor")
+    assert STD_UNIFORM_BLOCK_GLSL.contains("alphaTestRef")
+
+    let f: StdUniformFrame = StdUniformFrame.defaults()
+    f.gbuffer_model_view = pgr_t_make_matrix(1.0f32)
+    f.gbuffer_model_view_inverse = pgr_t_make_matrix(2.0f32)
+    f.gbuffer_projection = pgr_t_make_matrix(3.0f32)
+    f.gbuffer_projection_inverse = pgr_t_make_matrix(4.0f32)
+    f.gbuffer_previous_model_view = pgr_t_make_matrix(5.0f32)
+    f.gbuffer_previous_projection = pgr_t_make_matrix(6.0f32)
+    f.shadow_model_view = pgr_t_make_matrix(7.0f32)
+    f.shadow_projection = pgr_t_make_matrix(8.0f32)
+    f.shadow_model_view_inverse = pgr_t_make_matrix(9.0f32)
+    f.shadow_projection_inverse = pgr_t_make_matrix(10.0f32)
+    f.sun_position = math.v3(10.0f32, 80.0f32, -20.0f32)
+    f.moon_position = math.v3(-10.0f32, -80.0f32, 20.0f32)
+    f.shadow_light_position = math.v3(10.0f32, 80.0f32, -20.0f32)
+    f.up_position = math.v3(0.0f32, 100.0f32, 0.0f32)
+    f.camera_position = math.v3(123.5f32, 72.25f32, -456.75f32)
+    f.previous_camera_position = math.v3(123.0f32, 72.25f32, -456.5f32)
+    f.entity_color = math.v4(1.0f32, 0.0f32, 0.0f32, 0.3f32)
+    f.fog_color = math.v3(0.6f32, 0.7f32, 0.8f32)
+    f.sky_color = math.v3(0.2f32, 0.5f32, 0.9f32)
+    f.view_width = 1920.0f32
+    f.view_height = 1080.0f32
+    f.aspect_ratio = 1920.0f32 / 1080.0f32
+    f.alpha_test_ref = 0.5f32
+    f.frame_time = 0.008333f32
+    f.frame_time_counter = 42.125f32
+    f.frame_counter = 1024i32
+    f.world_time = 18000i32
+    f.world_day = 7i32
+    f.is_eye_in_water = 1i32
+    f.eye_altitude = 62.5f32
+    f.rain_strength = 0.75f32
+    f.wetness = 0.4f32
+    f.near = 0.05f32
+    f.far = 512.0f32
+    f.center_depth_smooth = 0.88f32
+    f.night_vision = 0.5f32
+    f.blindness = 0.25f32
+    f.darkness_factor = 0.125f32
+    f.sun_angle = 0.75f32
+    f.shadow_angle = 0.25f32
+    f.fog_start = 128.0f32
+    f.fog_end = 512.0f32
+    f.eye_brightness = [160i32, 224i32]
+    f.eye_brightness_smooth = [144i32, 208i32]
+
+    // Undersized buffer rejected without mutation.
+    let small: [u8; 895] = [0xAAu8; 895]
+    assert !pack_std_uniform_frame_std140(f, mut small)
+    assert small[0] == 0xAAu8 && small[894] == 0xAAu8
+    assert unpack_std_uniform_frame_std140(small) is .None
+
+    let buf: [u8; 896] = [0xFFu8; 896]
+    assert pack_std_uniform_frame_std140(f, mut buf)
+    // Padding lanes are explicitly zeroed.
+    assert wire.get_f32_le(buf, STD_UBO_OFF_SUN_POSITION + 12u64) == 0.0f32
+    assert wire.get_f32_le(buf, STD_UBO_OFF_CAMERA_POSITION + 12u64) == 0.0f32
+    assert wire.get_f32_le(buf, STD_UBO_OFF_PAD0) == 0.0f32
+
+    let .Some(rt) = unpack_std_uniform_frame_std140(buf) else {
+        assert false
+        return
+    }
+    pgr_t_assert_m4_bits_eq(rt.gbuffer_model_view, f.gbuffer_model_view)
+    pgr_t_assert_m4_bits_eq(rt.shadow_projection_inverse, f.shadow_projection_inverse)
+    pgr_t_assert_v3_bits_eq(rt.sun_position, f.sun_position)
+    pgr_t_assert_v3_bits_eq(rt.camera_position, f.camera_position)
+    assert rt.entity_color.x == 1.0f32 && rt.entity_color.w == 0.3f32
+    assert rt.alpha_test_ref == 0.5f32
+    assert rt.frame_counter == 1024i32 && rt.world_time == 18000i32 && rt.is_eye_in_water == 1i32
+    assert rt.darkness_factor == 0.125f32 && rt.night_vision == 0.5f32 && rt.blindness == 0.25f32
+    assert rt.eye_brightness[0] == 160i32 && rt.eye_brightness_smooth[1] == 208i32
+
+    // Celestial positions switch shadowLightPosition between sun (noon) and moon (midnight).
+    let day_cel: (math.V3, math.V3, math.V3, math.V3, f32, f32) = compute_celestial_positions(6000i32, 0.0f32, math.m4_identity())
+    assert day_cel.0.y > 99.0f32 && day_cel.1.y < -99.0f32
+    pgr_t_assert_v3_bits_eq(day_cel.2, day_cel.0)
+    let night_cel: (math.V3, math.V3, math.V3, math.V3, f32, f32) = compute_celestial_positions(18000i32, -30.0f32, math.m4_identity())
+    pgr_t_assert_v3_bits_eq(night_cel.2, night_cel.1)
+    assert night_cel.4 >= 0.5f32 && night_cel.5 < 0.5f32
+
+    let iris: IrisUniformBlock = StdUniformFrame.to_iris(f)
+    let back: StdUniformFrame = StdUniformFrame.from_iris(iris)
+    assert back.world_time == 18000i32 && back.rain_strength == 0.75f32
+    pgr_t_assert_v3_bits_eq(back.fog_color, f.fog_color)
+
+    let sf: StdUniformFrame = StdUniformFrame.defaults()
+    sf.world_time = 6000i32
+    StdUniformFrame.update_celestial_and_shadow(mut sf, -40.0f32, 160.0f32, 2048u32, 12.34f64, 64.0f64, -56.78f64)
+    assert sf.shadow_light_position.y > 50.0f32
+    assert std.f32.is_finite(sf.shadow_model_view.m[0]) && std.f32.is_finite(sf.shadow_projection.m[0])
+}
+
+test "PassGraphRuntime BSL-like graph compiles GLSL 120->330, executes with 0 per-frame lookups, resizes, and destroys cleanly" {
+    let g: glsl.CompiledPassGraph = pgr_t_build_bsl_like_graph()
+    let s: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(s) } {
+        let rt: PassGraphRuntime = PassGraphRuntime.new()
+        assert !rt.compiled && !rt.targets_ready
+        assert !PassGraphRuntime.resize(mut rt, 1280u32, 720u32)
+
+        assert PassGraphRuntime.compile_graph(mut rt, g, 1280u32, 720u32, CompileGraphOpts.core_330())
+        assert rt.compiled && rt.targets_ready
+        assert rt.pass_count() == 9u64
+        assert rt.main_colortex_count() == 7u32
+        assert rt.alt_colortex_count() == 3u32
+        assert rt.plan.main_count() == 7u32 && rt.plan.alt_count() == 3u32
+        assert rt.uses_noisetex && rt.noise_tex != 0u32 && rt.owns_noise_tex
+        assert rt.mrt_truncated_passes == 1u32
+        assert !rt.colortex_clear[6].clear
+        assert rt.colortex_clear[0].clear && rt.colortex_clear[0].r == 0.1f32 && rt.colortex_clear[0].a == 1.0f32
+
+        // Exact texture count: 7 main + 3 alt + 2 depth + 2 shadowtex + 1 shadowcolor + 1 procedural noisetex = 16.
+        assert pgr_t_live_textures(s) == 16u64
+        assert pgr_t_live_programs(s) == 9u64
+
+        // Verify relative 0.5x and fixed 256x128 sizing.
+        assert rt.pool.widths[0] == 1280u32 && rt.pool.heights[0] == 720u32
+        assert rt.pool.widths[4] == 640u32 && rt.pool.heights[4] == 360u32
+        assert rt.pool.widths[5] == 256u32 && rt.pool.heights[5] == 128u32
+        assert rt.pool.shadow_res == 2048u32
+
+        // Verify GLSL 120 -> 330 core upgrade on `gbuffers_terrain` and `layout(binding)` stripping on `composite`.
+        let gbuf_idx: u64 = rt.find_pass("gbuffers_terrain") ?? 999u64
+        assert gbuf_idx < rt.pass_count()
+        assert rt.passes[gbuf_idx].vsh_upgraded && rt.passes[gbuf_idx].fsh_upgraded
+        assert rt.passes[gbuf_idx].upgraded_vsh.starts_with("#version 330 core")
+        assert rt.passes[gbuf_idx].upgraded_fsh.starts_with("#version 330 core")
+        assert !rt.passes[gbuf_idx].upgraded_fsh.contains("gl_FragData")
+        assert rt.passes[gbuf_idx].truncated_mrt
+
+        let comp_idx: u64 = rt.find_pass("composite") ?? 999u64
+        assert comp_idx < rt.pass_count()
+        assert !rt.passes[comp_idx].upgraded_fsh.contains("binding = 3")
+        assert !rt.passes[comp_idx].upgraded_fsh.contains("binding = 5")
+        assert rt.pass_sampler_unit(comp_idx, "colortex0") == .Some(3u32)
+        assert rt.pass_sampler_unit(comp_idx, "noisetex") == .Some(5u32)
+
+        // Verify ping-pong flip_state_before between deferred (flips 0) and composite (reads alt 0).
+        let def_idx: u64 = rt.find_pass("deferred") ?? 999u64
+        assert def_idx < rt.pass_count()
+        let inputs: FrameInputs = FrameInputs {
+            main_fbo: 99u32,
+            gtexture_tex: 1001u32,
+            lightmap_tex: 1002u32,
+            normals_tex: 0u32,
+            specular_tex: 0u32,
+        }
+        assert rt.passes[def_idx].binding_plan.flip_state_before == 0u16
+        assert rt.resolve_sampler_tex(.Colortex { index: 0u8 }, rt.passes[def_idx].binding_plan.flip_state_before, inputs) == rt.pool.main_tex[0]
+        assert (rt.passes[comp_idx].binding_plan.flip_state_before & 1u16) != 0u16
+        assert rt.resolve_sampler_tex(.Colortex { index: 0u8 }, rt.passes[comp_idx].binding_plan.flip_state_before, inputs) == rt.pool.alt_tex[0]
+        assert rt.resolve_sampler_tex(.Noisetex, 0u16, inputs) == rt.noise_tex
+        assert !rt.passes[comp_idx].binding_plan.has_feedback_loop()
+
+        // Execute frame and verify 0 per-frame uniform string lookups and monotonic phase order.
+        let lookups_before: u64 = pgr_t_count_uniform_string_lookups(s)
+        let frame: StdUniformFrame = StdUniformFrame.defaults()
+        let stats: FrameExecStats = PassGraphRuntime.execute_frame(mut rt, frame, inputs)
+        assert pgr_t_count_uniform_string_lookups(s) == lookups_before
+        assert stats.phase_monotonic
+        assert stats.phase_mask == 0xFFu8
+        assert stats.passes_executed == 9u32
+        assert stats.geometry_passes_bound == 2u32
+        assert stats.fullscreen_draws == 7u32
+        assert stats.shadow_depth_blits == 1u32
+        assert stats.scene_depth_blits == 1u32
+        assert stats.textures_bound > 0u32
+        assert stats.clears_issued > 0u32
+        assert rt.frames_executed == 1u64
+
+        // Custom noise PNG upload replaces procedural noise texture cleanly; invalid PNG fails safely.
+        let px: [u8; 16] = [255u8; 16]
+        let png: Vec<u8> = image.encode_png_rgba8(2u32, 2u32, px, false)
+        assert PassGraphRuntime.upload_noise_png(mut rt, png.view_of(), NoiseSampling.linear_repeat())
+        assert pgr_t_live_textures(s) == 16u64
+        let bad_png: [u8; 4] = [0u8, 1u8, 2u8, 3u8]
+        assert !PassGraphRuntime.upload_noise_png(mut rt, bad_png, NoiseSampling.linear_repeat())
+        assert pgr_t_live_textures(s) == 16u64
+
+        // Same-size resize is a strict no-op.
+        let r0: u64 = rt.resize_count
+        let fbo0: u32 = rt.passes[comp_idx].fbo
+        let prog0: u32 = rt.passes[comp_idx].program
+        assert PassGraphRuntime.resize(mut rt, 1280u32, 720u32)
+        assert rt.resize_count == r0 && rt.passes[comp_idx].fbo == fbo0
+
+        // Resize to 640x360 scales relative buffer to 320x180, keeps fixed 256x128, reuses programs, leaks 0 textures.
+        assert PassGraphRuntime.resize(mut rt, 640u32, 360u32)
+        assert rt.resize_count == r0 + 1u64
+        assert rt.pool.widths[0] == 640u32 && rt.pool.heights[0] == 360u32
+        assert rt.pool.widths[4] == 320u32 && rt.pool.heights[4] == 180u32
+        assert rt.pool.widths[5] == 256u32 && rt.pool.heights[5] == 128u32
+        assert rt.passes[comp_idx].program == prog0
+        assert pgr_t_live_textures(s) == 16u64
+        assert pgr_t_live_programs(s) == 9u64
+
+        // Minimize (0x0) releases viewport targets while keeping programs and noise texture.
+        assert PassGraphRuntime.resize(mut rt, 0u32, 0u32)
+        assert !rt.targets_ready && rt.view_w == 0u32 && rt.view_h == 0u32
+        assert pgr_t_live_textures(s) == 1u64
+        assert pgr_t_live_fbos(s) == 0u64
+        assert pgr_t_live_programs(s) == 9u64
+        let skipped: FrameExecStats = PassGraphRuntime.execute_frame(mut rt, frame, inputs)
+        assert skipped.passes_executed == 0u32
+
+        // Restore viewport and set external (unowned) noise texture.
+        assert PassGraphRuntime.resize(mut rt, 800u32, 600u32)
+        let ext_noise: u32 = gl_api.GlDispatch.create_tex2d(4i32, 4i32, 0x8058u32, 0x1908u32, 0x1401u32, 0x2601i32, 0x2901i32)
+        PassGraphRuntime.set_noise_tex(mut rt, ext_noise, false)
+        assert pgr_t_live_textures(s) == 16u64
+
+        assert gl_api.GlDispatch.get_error() == gl_api.GL_NO_ERROR
+        PassGraphRuntime.destroy(mut rt)
+        PassGraphRuntime.destroy(mut rt)
+        assert !rt.compiled && !rt.targets_ready && rt.pass_count() == 0u64
+        // Only the caller-owned external noise texture remains live.
+        assert pgr_t_live_textures(s) == 1u64
+        gl_api.GlDispatch.delete_tex2d(ext_noise)
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
+
+test "PassGraphRuntime Complementary-like (410 core, out-of-order passes) and MakeUp-like (minimal) graphs" {
+    // --- Complementary-like: intentionally reversed passes + GL 410 core + custom LUT + alphaTestRef ---
+    let vsh: str = "#version 120\nvoid main() { gl_Position = ftransform(); }\n"
+    let lut_fsh: str = "#version 330 core\nuniform sampler2D colortex0;\nuniform sampler2D uLutTex;\nuniform sampler2D depthtex2;\nout vec4 fragColor;\nvoid main() { fragColor = texture(colortex0, vec2(0.5)) + texture(uLutTex, vec2(0.5)); }\n"
+    let cpasses: Vec<glsl.ShaderPass> = Vec.new<glsl.ShaderPass>()
+    cpasses.push(pgr_t_make_pass_src(
+        "final", .Final, vsh, lut_fsh,
+        [-1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8], 0u8,
+        1u16, 0u16, 0u16, 0u8, glsl.DEPTH_TEX2_BIT,
+    ))
+    let p_gbuf: glsl.ShaderPass = pgr_t_make_pass_src(
+        "gbuffers_terrain", .Gbuffers, vsh, lut_fsh,
+        [0i8, 1i8, 2i8, -1i8, -1i8, -1i8, -1i8, -1i8], 3u8,
+        0u16, 0x0007u16, 0u16, 0u8, glsl.DEPTH_TEX0_BIT,
+    )
+    p_gbuf.alpha_test = .Some(glsl.PassAlphaTest { pass: "gbuffers_terrain", func: .Greater, reference: 0.42f32 })
+    cpasses.push(move p_gbuf)
+    cpasses.push(pgr_t_make_pass_src(
+        "shadow", .Shadow, vsh, lut_fsh,
+        [0i8, 1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8], 2u8,
+        0u16, 0u16, 0u16, glsl.SHADOW_TEX0_BIT | glsl.SHADOW_COLOR0_BIT | glsl.SHADOW_COLOR1_BIT, 0u8,
+    ))
+    cpasses.push(pgr_t_make_pass_src(
+        "composite", .Composite, vsh, lut_fsh,
+        [0i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8], 1u8,
+        1u16 | 2u16 | 4u16, 1u16, 1u16, 0u8, glsl.DEPTH_TEX1_BIT,
+    ))
+    let cprops: glsl.ShaderProps = glsl.ShaderProps.new()
+    cprops.textures.push(glsl.TextureBinding { stage: "composite", sampler: "uLutTex", path: "lut.png", raw_spec: "lut.png" })
+    let cfmts: [u16; 16] = [glsl.FMT_RGBA8; 16]
+    cfmts[0] = glsl.FMT_R11F_G11F_B10F
+    cfmts[1] = glsl.FMT_R32UI
+    cfmts[2] = glsl.FMT_RGB9_E5
+    let cconsts: glsl.ConstDirectives = glsl.ConstDirectives.defaults()
+    cconsts.colortex_formats = cfmts
+    let cg: glsl.CompiledPassGraph = glsl.CompiledPassGraph {
+        dim_id: 0i32,
+        passes: move cpasses,
+        stage_bindings: Vec.new<glsl.StageBinding>(),
+        props: move cprops,
+        blocks: glsl.BlockIdTable.new(),
+        options: Vec.new<glsl.ShaderOption>(),
+        consts: move cconsts,
+        used_colortex_mask: 0x0007u16,
+        any_flipped_mask: 1u16,
+        used_shadow_mask: glsl.SHADOW_TEX0_BIT | glsl.SHADOW_COLOR0_BIT | glsl.SHADOW_COLOR1_BIT,
+        used_depth_mask: glsl.DEPTH_TEX0_BIT | glsl.DEPTH_TEX1_BIT | glsl.DEPTH_TEX2_BIT,
+        colortex_formats: cfmts,
+    }
+
+    let s: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(s) } {
+        let rt: PassGraphRuntime = PassGraphRuntime.new()
+        assert PassGraphRuntime.compile_graph(mut rt, cg, 1280u32, 720u32, CompileGraphOpts.core_410())
+        assert rt.main_colortex_count() == 3u32 && rt.alt_colortex_count() == 1u32
+        assert rt.mrt_truncated_passes == 0u32
+        assert !rt.uses_noisetex && rt.noise_tex == 0u32
+        // Phase order must be shadow -> gbuffers_terrain -> composite -> final.
+        assert rt.passes[rt.phase_order[0]].stage == "shadow"
+        assert rt.passes[rt.phase_order[1]].stage == "gbuffers_terrain"
+        assert rt.passes[rt.phase_order[2]].stage == "composite"
+        assert rt.passes[rt.phase_order[3]].stage == "final"
+        assert rt.passes[rt.phase_order[0]].upgraded_vsh.starts_with("#version 410 core")
+
+        // 3 main + 1 alt + 3 depth + 1 shadowtex + 2 shadowcolor = 10 textures.
+        assert pgr_t_live_textures(s) == 10u64
+        let lut_tex: u32 = gl_api.GlDispatch.create_tex2d(8i32, 8i32, 0x8058u32, 0x1908u32, 0x1401u32, 0x2601i32, 0x812Fi32)
+        PassGraphRuntime.set_custom_tex(mut rt, "composite", "uLutTex", lut_tex, true)
+        assert pgr_t_live_textures(s) == 11u64
+
+        let lookups_before: u64 = pgr_t_count_uniform_string_lookups(s)
+        let stats: FrameExecStats = PassGraphRuntime.execute_frame(mut rt, StdUniformFrame.defaults(), FrameInputs.new(0u32))
+        assert pgr_t_count_uniform_string_lookups(s) == lookups_before
+        assert stats.phase_monotonic && stats.passes_executed == 4u32
+        assert stats.scene_depth_blits == 2u32
+
+        // Single-phase execution runs only `.Composite`.
+        let pstats: FrameExecStats = PassGraphRuntime.execute_phase(mut rt, .Composite, StdUniformFrame.defaults(), FrameInputs.new(0u32))
+        assert pstats.passes_executed == 1u32 && pstats.fullscreen_draws == 1u32
+
+        PassGraphRuntime.destroy(mut rt)
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+
+    // --- MakeUp-like lightweight graph: zero shadow, zero noise, 2 main + 1 alt ---
+    let mpasses: Vec<glsl.ShaderPass> = Vec.new<glsl.ShaderPass>()
+    mpasses.push(pgr_t_make_pass_src(
+        "gbuffers_terrain", .Gbuffers, "#version 330 core\nvoid main() {}\n", "#version 330 core\nvoid main() {}\n",
+        [0i8, 1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8], 2u8,
+        0u16, 3u16, 0u16, 0u8, glsl.DEPTH_TEX0_BIT,
+    ))
+    mpasses.push(pgr_t_make_pass_src(
+        "composite", .Composite, "#version 330 core\nvoid main() {}\n", "#version 330 core\nvoid main() {}\n",
+        [0i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8], 1u8,
+        1u16, 1u16, 1u16, 0u8, 0u8,
+    ))
+    mpasses.push(pgr_t_make_pass_src(
+        "final", .Final, "#version 330 core\nvoid main() {}\n", "#version 330 core\nvoid main() {}\n",
+        [-1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8], 0u8,
+        1u16, 0u16, 0u16, 0u8, 0u8,
+    ))
+    let mg: glsl.CompiledPassGraph = glsl.CompiledPassGraph {
+        dim_id: 0i32,
+        passes: move mpasses,
+        stage_bindings: Vec.new<glsl.StageBinding>(),
+        props: glsl.ShaderProps.new(),
+        blocks: glsl.BlockIdTable.new(),
+        options: Vec.new<glsl.ShaderOption>(),
+        consts: glsl.ConstDirectives.defaults(),
+        used_colortex_mask: 3u16,
+        any_flipped_mask: 1u16,
+        used_shadow_mask: 0u8,
+        used_depth_mask: glsl.DEPTH_TEX0_BIT,
+        colortex_formats: [glsl.FMT_RGBA8; 16],
+    }
+
+    let sm: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(sm) } {
+        let rt: PassGraphRuntime = PassGraphRuntime.new()
+        assert PassGraphRuntime.compile_graph(mut rt, mg, 1920u32, 1080u32, CompileGraphOpts.core_330())
+        assert rt.main_colortex_count() == 2u32 && rt.alt_colortex_count() == 1u32
+        assert rt.pool.shadow_fbo == 0u32 && rt.pool.shadow_res == 0u32 && rt.noise_tex == 0u32
+        // 2 main + 1 alt + 1 depth = 4 textures total.
+        assert pgr_t_live_textures(sm) == 4u64
+        let st: FrameExecStats = PassGraphRuntime.execute_frame(mut rt, StdUniformFrame.defaults(), FrameInputs.new(0u32))
+        assert st.passes_executed == 3u32 && st.fullscreen_draws == 2u32 && st.shadow_depth_blits == 0u32
+        PassGraphRuntime.destroy(mut rt)
+    }
+    assert gl_api.mock_gl_is_clean(sm)
+    gl_api.mock_gl_close(move sm)
+}
+
+test "PassGraphRuntime compile and resize failure paths roll back with zero leaked handles" {
+    // Uninitialized GL context fails cleanly.
+    let su: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_uninitialized(0u32)
+    provide { gl_api.MockGlDispatch(su) } {
+        let rt: PassGraphRuntime = PassGraphRuntime.new()
+        assert !PassGraphRuntime.compile_graph(mut rt, pgr_t_build_bsl_like_graph(), 640u32, 360u32, CompileGraphOpts.core_330())
+        assert !rt.compiled && !rt.last_error.is_empty()
+        PassGraphRuntime.destroy(mut rt)
+    }
+    assert gl_api.mock_gl_is_clean(su)
+    gl_api.mock_gl_close(move su)
+
+    // Failing first allocation (fs_vao) rolls back cleanly.
+    let s1: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    gl_api.mock_gl_fail_next_alloc(s1)
+    provide { gl_api.MockGlDispatch(s1) } {
+        let rt: PassGraphRuntime = PassGraphRuntime.new()
+        assert !PassGraphRuntime.compile_graph(mut rt, pgr_t_build_bsl_like_graph(), 640u32, 360u32, CompileGraphOpts.core_330())
+        assert !rt.compiled && rt.fs_vao == 0u32
+    }
+    assert gl_api.mock_gl_is_clean(s1)
+    gl_api.mock_gl_close(move s1)
+
+    // Failing target allocation during resize leaves runtime compiled without leaked targets; destroy cleans programs.
+    let s2: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(s2) } {
+        let rt: PassGraphRuntime = PassGraphRuntime.new()
+        assert PassGraphRuntime.compile_graph(mut rt, pgr_t_build_bsl_like_graph(), 320u32, 240u32, CompileGraphOpts.core_330())
+        gl_api.mock_gl_fail_next_alloc(s2)
+        assert !PassGraphRuntime.resize(mut rt, 640u32, 480u32)
+        assert rt.compiled && !rt.targets_ready
+        assert pgr_t_live_fbos(s2) == 0u64
+        PassGraphRuntime.destroy(mut rt)
+    }
+    assert gl_api.mock_gl_is_clean(s2)
+    gl_api.mock_gl_close(move s2)
+}
+
+test "PassGraphRuntime respects colortexNClear=false and explicit set_pass_clear overrides" {
+    let passes: Vec<glsl.ShaderPass> = Vec.new<glsl.ShaderPass>()
+    passes.push(pgr_t_make_pass_src(
+        "composite", .Composite, "#version 330 core\nvoid main() {}\n", "#version 330 core\nvoid main() {}\n",
+        [0i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8], 1u8,
+        0u16, 1u16, 0u16, 0u8, 0u8,
+    ))
+    let g: glsl.CompiledPassGraph = glsl.CompiledPassGraph {
+        dim_id: 0i32,
+        passes: move passes,
+        stage_bindings: Vec.new<glsl.StageBinding>(),
+        props: glsl.ShaderProps.new(),
+        blocks: glsl.BlockIdTable.new(),
+        options: Vec.new<glsl.ShaderOption>(),
+        consts: glsl.ConstDirectives.defaults(),
+        used_colortex_mask: 1u16,
+        any_flipped_mask: 0u16,
+        used_shadow_mask: 0u8,
+        used_depth_mask: 0u8,
+        colortex_formats: [glsl.FMT_RGBA8; 16],
+    }
+
+    let s: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(s) } {
+        let rt: PassGraphRuntime = PassGraphRuntime.new()
+        assert PassGraphRuntime.compile_graph(mut rt, g, 128u32, 128u32, CompileGraphOpts.core_330())
+
+        // Default colortex0Clear = true emits 1 clear on first write.
+        let st1: FrameExecStats = PassGraphRuntime.execute_frame(mut rt, StdUniformFrame.defaults(), FrameInputs.new(0u32))
+        assert st1.clears_issued == 1u32
+
+        // Disabling colortex0Clear suppresses clear (preserves TAA history).
+        PassGraphRuntime.set_colortex_clear(mut rt, 0u8, false, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+        let st2: FrameExecStats = PassGraphRuntime.execute_frame(mut rt, StdUniformFrame.defaults(), FrameInputs.new(0u32))
+        assert st2.clears_issued == 0u32
+
+        // Explicit per-pass clear override clears color + depth regardless of buffer policy.
+        PassGraphRuntime.set_pass_clear(mut rt, 0u64, PassClearSpec { clear_color: true, clear_depth: true, r: 0.2f32, g: 0.4f32, b: 0.6f32, a: 1.0f32 })
+        let st3: FrameExecStats = PassGraphRuntime.execute_frame(mut rt, StdUniformFrame.defaults(), FrameInputs.new(0u32))
+        assert st3.clears_issued == 2u32
+
+        PassGraphRuntime.destroy(mut rt)
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}

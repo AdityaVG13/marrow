@@ -22,8 +22,8 @@ pub const HUD_FBO_MIN_DIM: i32 = 1i32
 /// Maximum valid width or height in pixels for a `HudFbo` render target.
 pub const HUD_FBO_MAX_DIM: i32 = 16384i32
 
-/// Maximum allowed total pixel count (`width * height`) for a `HudFbo` target (`64,000,000`).
-pub const HUD_FBO_MAX_PIXELS: u64 = 64_000_000u64
+/// Maximum allowed total pixel count (`width * height`) for a `HudFbo` target (`67,108,864`, `8192 x 8192`).
+pub const HUD_FBO_MAX_PIXELS: u64 = 67_108_864u64
 
 /// OpenGL `GL_ONE` (`0x0001`) blend factor used for premultiplied HUD capture and compositing.
 pub const HUD_BLEND_ONE: u32 = 0x0001u32
@@ -117,12 +117,18 @@ priv fn hf_inc_u64(v: u64) -> u64 {
 }
 
 priv fn hf_destroy_attachments(mut h: HudFbo) needs { gl_api.GlDispatch } {
-    gl_api.GlDispatch.delete_fbo(h.fbo)
-    h.fbo = 0u32
-    gl_api.GlDispatch.delete_tex2d(h.color_tex)
-    h.color_tex = 0u32
-    gl_api.GlDispatch.delete_rbo(h.depth_rbo)
-    h.depth_rbo = 0u32
+    if h.fbo != 0u32 {
+        gl_api.GlDispatch.delete_fbo(h.fbo)
+        h.fbo = 0u32
+    }
+    if h.color_tex != 0u32 {
+        gl_api.GlDispatch.delete_tex2d(h.color_tex)
+        h.color_tex = 0u32
+    }
+    if h.depth_rbo != 0u32 {
+        gl_api.GlDispatch.delete_rbo(h.depth_rbo)
+        h.depth_rbo = 0u32
+    }
 }
 
 priv fn hf_compile_blit_program() -> u32 needs { gl_api.GlDispatch } {
@@ -136,7 +142,7 @@ priv fn hf_compile_blit_program() -> u32 needs { gl_api.GlDispatch } {
 }
 
 /// Returns `true` when `w` and `h` each lie in `1..=16384` and their product fits
-/// within `HUD_FBO_MAX_PIXELS` (`64,000,000`), computed without signed overflow.
+/// within `HUD_FBO_MAX_PIXELS` (`67,108,864`, covering `1x1..8192x8192`), without signed overflow.
 pub fn hud_fbo_dims_valid(w: i32, h: i32) -> bool {
     if w < HUD_FBO_MIN_DIM || h < HUD_FBO_MIN_DIM || w > HUD_FBO_MAX_DIM || h > HUD_FBO_MAX_DIM {
         return false
@@ -210,7 +216,7 @@ pub fn HudFbo.new() -> HudFbo {
 /// and blit program are allocated for `(w, h_px)` after clamping each axis into `1..=16384`.
 ///
 /// Returns `false` without mutating existing targets if the clamped pixel count
-/// exceeds `HUD_FBO_MAX_PIXELS` (`64,000,000`). Returns `true` immediately without
+/// exceeds `HUD_FBO_MAX_PIXELS` (`67,108,864`, `8192 x 8192`). Returns `true` immediately without
 /// reallocating when already ready at the same clamped size. Reuses an already
 /// compiled `prog` across resizes, cleans up partial allocations on failure, and
 /// clears `valid_contents` whenever attachments are recreated.
@@ -348,7 +354,7 @@ pub fn HudFbo.end_capture(
     main_w: i32,
     main_h: i32,
 ) needs { gl_api.GlDispatch } {
-    if !h.ready || h.fbo == 0u32 || h.color_tex == 0u32 {
+    if !h.ready || h.fbo == 0u32 || h.color_tex == 0u32 || h.depth_rbo == 0u32 {
         return
     }
     h.valid_contents = true
@@ -385,12 +391,48 @@ pub fn HudFbo.blit_to_screen(
     gl_api.GlDispatch.bind_fbo(main_fbo, main_w, main_h)
     gl_api.GlDispatch.use_program(h.prog)
     gl_api.GlDispatch.bind_tex2d(HF_SAMPLER_HUD_UNIT_U32, h.color_tex)
-    gl_api.GlDispatch.uniform_1i(h.prog, "uHudTex", HF_SAMPLER_HUD_UNIT)
     gl_api.GlDispatch.draw_fullscreen_blended(0u32, comp.0, comp.1, comp.2, comp.3)
     gl_api.GlDispatch.bind_tex2d(HF_SAMPLER_HUD_UNIT_U32, 0u32)
     gl_api.GlDispatch.restore_state()
     h.blits = hf_inc_u64(h.blits)
     true
+}
+
+/// Returns `true` when `h` must be redrawn before compositing for framebuffer size
+/// `(req_w, req_h)`, dirty-region bitmask `dirty_mask`, and `elapsed_ns` since the
+/// last redraw against `refresh_interval_ns`.
+///
+/// Returns `false` (skip redraw and reuse cached `h.color_tex`) when `h` is ready
+/// with live handles and `valid_contents == true`, matches `(req_w, req_h)`,
+/// `dirty_mask == 0`, and either `refresh_interval_ns == 0` (timer disabled) or
+/// `elapsed_ns < refresh_interval_ns`. Also returns `false` when `(req_w, req_h)`
+/// fails `hud_fbo_dims_valid`.
+pub fn should_redraw_hud(
+    h: HudFbo,
+    req_w: i32,
+    req_h: i32,
+    dirty_mask: u32,
+    elapsed_ns: u64,
+    refresh_interval_ns: u64,
+) -> bool {
+    if !hud_fbo_dims_valid(req_w, req_h) {
+        return false
+    }
+    if !h.ready
+        || !h.valid_contents
+        || h.fbo == 0u32
+        || h.color_tex == 0u32
+        || h.depth_rbo == 0u32
+        || h.prog == 0u32
+        || h.width != req_w
+        || h.height != req_h
+    {
+        return true
+    }
+    if dirty_mask != 0u32 {
+        return true
+    }
+    refresh_interval_ns > 0u64 && elapsed_ns >= refresh_interval_ns
 }
 
 /// Marks the cached offscreen pixels stale (`valid_contents = false`) without
@@ -406,8 +448,10 @@ pub fn HudFbo.invalidate(mut h: HudFbo) {
 /// Safe to call multiple times or on a fresh `HudFbo.new()`.
 pub fn HudFbo.destroy_gpu(mut h: HudFbo) needs { gl_api.GlDispatch } {
     hf_destroy_attachments(mut h)
-    gl_api.GlDispatch.delete_program(h.prog)
-    h.prog = 0u32
+    if h.prog != 0u32 {
+        gl_api.GlDispatch.delete_program(h.prog)
+        h.prog = 0u32
+    }
     h.width = 0i32
     h.height = 0i32
     h.ready = false

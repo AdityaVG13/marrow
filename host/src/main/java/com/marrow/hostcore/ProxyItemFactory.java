@@ -1,0 +1,1616 @@
+package com.marrow.hostcore;
+
+import com.marrow.bridge.MarrowBridge;
+import com.marrow.hostcore.ProxyBlockFactory.ClassWriter8;
+import com.marrow.hostcore.ProxyBlockFactory.CodeBuilder8;
+import com.marrow.hostcore.ProxyBlockFactory.Label;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Objects;
+import java.util.concurrent.ConcurrentHashMap;
+
+import static com.marrow.hostcore.ProxyBlockFactory.FIELD_DEF_ID;
+import static com.marrow.hostcore.ProxyBlockFactory.GENERATED_PACKAGE;
+import static com.marrow.hostcore.ProxyBlockFactory.INTERACT_CODE_CONSUME;
+import static com.marrow.hostcore.ProxyBlockFactory.INTERACT_CODE_SUCCESS;
+import static com.marrow.hostcore.ProxyBlockFactory.INTERNAL_BRIDGE;
+import static com.marrow.hostcore.ProxyBlockFactory.MC_1_21_1;
+import static com.marrow.hostcore.ProxyBlockFactory.MC_1_7_10;
+import static com.marrow.hostcore.ProxyBlockFactory.MC_26_1_2;
+import static com.marrow.hostcore.ProxyBlockFactory.symClass;
+import static com.marrow.hostcore.ProxyBlockFactory.symMethod;
+import static com.marrow.hostcore.ProxyBlockFactory.toInternal;
+import static com.marrow.hostcore.ProxyBlockFactory.versionSuffix;
+
+/**
+ * Pure Java 8 JVMS-4.1 bytecode subclass generator and complete 88-byte {@link ItemDef88} binder
+ * for Marrow proxy items across Minecraft 1.7.10, 1.21.1, and 26.1.2.
+ *
+ * <p>Emits Java 8 (major version {@code 52}, minor {@code 0}) classfiles with valid
+ * {@code StackMapTable} attributes and zero dependency on ASM, Mixin, or {@code java.lang.classfile}.
+ *
+ * <p>Binds every single field across all 88 serialized bytes of {@link ItemDef88}:
+ * {@code idHash}, {@code nameOff}/{@code nameLen} ({@code id}), {@code maxStack},
+ * {@code enchantability}, {@code durability}, {@code rarity}, {@code category},
+ * {@code harvestTier}, {@code armorSlot}, {@code attackDamage}, {@code attackSpeed},
+ * {@code miningSpeed}, {@code armorDefense}, {@code armorToughness}, {@code knockbackRes},
+ * {@code nutrition}, {@code reserved54}, {@code saturation}, {@code flags}
+ * ({@code ITEM_FIREPROOF}, {@code ITEM_GLINT}, {@code ITEM_STACKABLE_META}), {@code energyCap}
+ * (energy durability bar), {@code blockId}, {@code modelId}, {@code tabId}, and {@code reserved84}.
+ */
+public final class ProxyItemFactory {
+    /** Action kind constant for {@code Item.use} (right-click in air). */
+    public static final int ACTION_USE = 1;
+    /** Action kind constant for {@code Item.useOn} (right-click on block). */
+    public static final int ACTION_USE_ON = 2;
+
+    /** Vanilla durability / energy bar full pixel width (13 pixels). */
+    public static final int MAX_BAR_WIDTH = 13;
+
+    /** Attribute identifier constant for attack damage. */
+    public static final String ATTR_ATTACK_DAMAGE = "attack_damage";
+    /** Attribute identifier constant for attack speed. */
+    public static final String ATTR_ATTACK_SPEED = "attack_speed";
+    /** Attribute identifier constant for armor defense. */
+    public static final String ATTR_ARMOR = "armor";
+    /** Attribute identifier constant for armor toughness. */
+    public static final String ATTR_ARMOR_TOUGHNESS = "armor_toughness";
+    /** Attribute identifier constant for knockback resistance. */
+    public static final String ATTR_KNOCKBACK_RESISTANCE = "knockback_resistance";
+
+    private static final String INTERNAL_ITEM_FACTORY = "com/marrow/hostcore/ProxyItemFactory";
+    private static final String[] ARMOR_SLOT_NAMES = { null, "HEAD", "CHEST", "LEGS", "FEET" };
+    private static final String[] ARMOR_SUFFIXES = { "_helmet", "_chestplate", "_leggings", "_boots" };
+    private static final String[] RARITY_NAMES = { "COMMON", "UNCOMMON", "RARE", "EPIC" };
+
+    private static final ConcurrentHashMap<Integer, ItemDef88> ITEM_DEFS =
+            new ConcurrentHashMap<Integer, ItemDef88>();
+    private static volatile EnergyProvider energyProvider;
+    private static volatile ItemActionHandler itemActionHandler;
+
+    private ProxyItemFactory() {}
+
+    /** Returns the default JVM internal name {@code com/marrow/generated/ProxyItem_<ver>}. */
+    public static String defaultClassName(int mcCode) {
+        return GENERATED_PACKAGE + "ProxyItem_" + versionSuffix(mcCode);
+    }
+
+    /** Returns the default JVM internal name {@code com/marrow/generated/ProxyBlockItem_<ver>}. */
+    public static String defaultBlockItemClassName(int mcCode) {
+        return GENERATED_PACKAGE + "ProxyBlockItem_" + versionSuffix(mcCode);
+    }
+
+    /** Returns the default JVM internal name {@code com/marrow/generated/ProxyArmorItem_<ver>}. */
+    public static String defaultArmorClassName(int mcCode) {
+        return GENERATED_PACKAGE + "ProxyArmorItem_" + versionSuffix(mcCode);
+    }
+
+    /** Generates {@code ProxyItem_<ver>} using built-in symbol defaults for {@code mcCode}. */
+    public static byte[] generate(int mcCode) {
+        return generate(ItemSpec.builder(mcCode).build());
+    }
+
+    /** Generates {@code ProxyItem_<ver>} resolving symbols through {@code symbols}. */
+    public static byte[] generate(int mcCode, SymbolTable symbols) {
+        return generate(ItemSpec.builder(mcCode).symbols(ItemSymbols.forVersion(mcCode, symbols)).build());
+    }
+
+    /** Generates a JVMS-4.1 Java 8 (major 52) proxy item classfile from {@code spec}. */
+    public static byte[] generate(ItemSpec spec) {
+        Objects.requireNonNull(spec, "spec");
+        if (spec.kind == ItemKind.ARMOR) {
+            if (spec.mcCode == MC_26_1_2) {
+                // Minecraft 26.1.2 removed ArmorItem and uses DataComponents.EQUIPPABLE on Item.
+                return generateItemModern(spec, spec.symbols.item,
+                        new String[] { spec.symbols.itemProperties }, false);
+            }
+            if (spec.mcCode == MC_1_7_10) {
+                return generateArmor17(spec);
+            }
+            return generateArmor121(spec);
+        }
+        if (spec.kind == ItemKind.BLOCK_ITEM) {
+            if (spec.mcCode == MC_1_7_10) {
+                return generateItem17(spec, spec.symbols.blockItem,
+                        new String[] { spec.symbols.block });
+            }
+            return generateItemModern(spec, spec.symbols.blockItem,
+                    new String[] { spec.symbols.block, spec.symbols.itemProperties }, false);
+        }
+        if (spec.mcCode == MC_1_7_10) {
+            return generateItem17(spec, spec.symbols.item, new String[0]);
+        }
+        return generateItemModern(spec, spec.symbols.item,
+                new String[] { spec.symbols.itemProperties }, false);
+    }
+
+    /** Generates {@code ProxyBlockItem_<ver>} extending {@code BlockItem} / {@code ItemBlock}. */
+    public static byte[] generateBlockItem(int mcCode, SymbolTable symbols) {
+        return generate(ItemSpec.builder(mcCode)
+                .kind(ItemKind.BLOCK_ITEM)
+                .className(defaultBlockItemClassName(mcCode))
+                .symbols(ItemSymbols.forVersion(mcCode, symbols))
+                .build());
+    }
+
+    /**
+     * Generates {@code ProxyArmorItem_<ver>} extending {@code ArmorItem} on 1.21.1 or
+     * {@code ItemArmor} on 1.7.10. On 26.1.2 (where {@code ArmorItem} was removed), emits an
+     * {@code Item} subclass meant to be configured with {@code DataComponents.EQUIPPABLE}.
+     */
+    public static byte[] generateArmorItem(int mcCode, SymbolTable symbols) {
+        return generate(ItemSpec.builder(mcCode)
+                .kind(ItemKind.ARMOR)
+                .className(mcCode == MC_26_1_2 ? defaultClassName(mcCode) : defaultArmorClassName(mcCode))
+                .symbols(ItemSymbols.forVersion(mcCode, symbols))
+                .build());
+    }
+
+    private static byte[] generateItemModern(
+            ItemSpec spec, String superCls, String[] superArgClasses, boolean emitArmorGetters121) {
+        ItemSymbols s = spec.symbols;
+        String self = toInternal(spec.className);
+        int tag = spec.mcCode;
+        boolean is121 = (tag == MC_1_21_1);
+
+        ClassWriter8 cw = new ClassWriter8(self, superCls, null,
+                ClassWriter8.ACC_PUBLIC | ClassWriter8.ACC_SUPER);
+        cw.addField(ClassWriter8.ACC_PUBLIC | ClassWriter8.ACC_FINAL, FIELD_DEF_ID, "I");
+
+        StringBuilder superDescSb = new StringBuilder("(");
+        for (int i = 0; i < superArgClasses.length; i++) {
+            superDescSb.append('L').append(superArgClasses[i]).append(';');
+        }
+        String superDesc = superDescSb.toString() + ")V";
+        String ctorDesc = superDescSb.toString() + "I)V";
+        CodeBuilder8 ctor = cw.method(ClassWriter8.ACC_PUBLIC, "<init>", ctorDesc);
+        ctor.aload(0);
+        for (int i = 0; i < superArgClasses.length; i++) {
+            ctor.aload(i + 1);
+        }
+        ctor.invokespecial(superCls, "<init>", superDesc)
+                .aload(0).iload(superArgClasses.length + 1).putfield(self, FIELD_DEF_ID, "I")
+                .vreturn().finish();
+
+        // public ItemDef88 marrowDef()
+        cw.method(ClassWriter8.ACC_PUBLIC, "marrowDef", "()Lcom/marrow/hostcore/ItemDef88;")
+                .aload(0).getfield(self, FIELD_DEF_ID, "I")
+                .invokestatic(INTERNAL_ITEM_FACTORY, "getItemDef", "(I)Lcom/marrow/hostcore/ItemDef88;")
+                .areturn().finish();
+
+        String isD = "L" + s.itemStack + ";";
+        String bsD = "L" + s.blockState + ";";
+        String lvlD = "L" + s.level + ";";
+        String plD = "L" + s.player + ";";
+        String handD = "L" + s.interactionHand + ";";
+        String uocD = "L" + s.useOnContext + ";";
+        String irD = "L" + s.interactionResult + ";";
+        String useRetCls = is121 ? s.interactionResultHolder121 : s.interactionResult;
+        String useRetD = "L" + useRetCls + ";";
+
+        // public boolean isFoil(ItemStack)
+        String foilDesc = "(" + isD + ")Z";
+        CodeBuilder8 foil = cw.method(ClassWriter8.ACC_PUBLIC, s.mIsFoil, foilDesc);
+        Label foilSuper = new Label();
+        foil.aload(0).getfield(self, FIELD_DEF_ID, "I")
+                .invokestatic(INTERNAL_ITEM_FACTORY, "hasGlint", "(I)Z")
+                .ifeq(foilSuper)
+                .iconst(1).ireturn()
+                .bind(foilSuper)
+                .aload(0).aload(1).invokespecial(superCls, s.mIsFoil, foilDesc)
+                .ireturn().finish();
+
+        // public boolean isBarVisible(ItemStack)
+        String barVisDesc = "(" + isD + ")Z";
+        CodeBuilder8 bv = cw.method(ClassWriter8.ACC_PUBLIC, s.mIsBarVisible, barVisDesc);
+        Label bvSuper = new Label();
+        bv.aload(0).getfield(self, FIELD_DEF_ID, "I")
+                .invokestatic(INTERNAL_ITEM_FACTORY, "hasEnergyBar", "(I)Z")
+                .ifeq(bvSuper)
+                .iconst(1).ireturn()
+                .bind(bvSuper)
+                .aload(0).aload(1).invokespecial(superCls, s.mIsBarVisible, barVisDesc)
+                .ireturn().finish();
+
+        // public int getBarWidth(ItemStack)
+        String barIntDesc = "(" + isD + ")I";
+        emitNonNegIntOverride(cw, self, superCls, s.mGetBarWidth, barIntDesc, "getEnergyBarWidth");
+
+        // public int getBarColor(ItemStack)
+        emitNonNegIntOverride(cw, self, superCls, s.mGetBarColor, barIntDesc, "getEnergyBarColor");
+
+        // public float getDestroySpeed(ItemStack, BlockState)
+        String spdDesc = "(" + isD + bsD + ")F";
+        CodeBuilder8 spd = cw.method(ClassWriter8.ACC_PUBLIC, s.mGetDestroySpeed, spdDesc);
+        Label spdSuper = new Label();
+        spd.aload(0).getfield(self, FIELD_DEF_ID, "I").aload(1).aload(2)
+                .invokestatic(INTERNAL_ITEM_FACTORY, "getMiningSpeed", "(ILjava/lang/Object;Ljava/lang/Object;)F")
+                .dup().fconst0().fcmpl().ifle(spdSuper)
+                .freturn()
+                .bind(spdSuper).pop()
+                .aload(0).aload(1).aload(2).invokespecial(superCls, s.mGetDestroySpeed, spdDesc)
+                .freturn().finish();
+
+        if (is121 && s.mGetEnchantmentValue != null) {
+            // public int getEnchantmentValue() -> g()I on 1.21.1
+            CodeBuilder8 ench = cw.method(ClassWriter8.ACC_PUBLIC, s.mGetEnchantmentValue, "()I");
+            Label enchSuper = new Label();
+            ench.aload(0).getfield(self, FIELD_DEF_ID, "I")
+                    .invokestatic(INTERNAL_ITEM_FACTORY, "getEnchantability", "(I)I")
+                    .dup().ifle(enchSuper)
+                    .ireturn()
+                    .bind(enchSuper).pop()
+                    .aload(0).invokespecial(superCls, s.mGetEnchantmentValue, "()I")
+                    .ireturn().finish();
+        }
+
+        // public InteractionResult / InteractionResultHolder use(Level, Player, InteractionHand)
+        String useDesc = "(" + lvlD + plD + handD + ")" + useRetD;
+        CodeBuilder8 use = cw.method(ClassWriter8.ACC_PUBLIC, s.mUse, useDesc);
+        Label usePopPass = new Label();
+        Label usePass = new Label();
+        use.getstatic(INTERNAL_BRIDGE, "activeHooksMask", "J")
+                .ldcLong(HostAbi.HOOK_ITEM_ACTION).land().lconst0().lcmp().ifeq(usePass)
+                .aload(0).getfield(self, FIELD_DEF_ID, "I")
+                .aload(1).aload(2).aload(3).iconst(tag).ldcClass(useRetCls)
+                .invokestatic(INTERNAL_ITEM_FACTORY, "dispatchItemUse",
+                        "(ILjava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;ILjava/lang/Class;)Ljava/lang/Object;")
+                .dup().ifnull(usePopPass)
+                .checkcast(useRetCls).areturn()
+                .bind(usePopPass).pop()
+                .bind(usePass)
+                .aload(0).aload(1).aload(2).aload(3)
+                .invokespecial(superCls, s.mUse, useDesc)
+                .areturn().finish();
+
+        // public InteractionResult useOn(UseOnContext)
+        String useOnDesc = "(" + uocD + ")" + irD;
+        CodeBuilder8 useOn = cw.method(ClassWriter8.ACC_PUBLIC, s.mUseOn, useOnDesc);
+        Label uoPopPass = new Label();
+        Label uoPass = new Label();
+        useOn.getstatic(INTERNAL_BRIDGE, "activeHooksMask", "J")
+                .ldcLong(HostAbi.HOOK_ITEM_ACTION).land().lconst0().lcmp().ifeq(uoPass)
+                .aload(0).getfield(self, FIELD_DEF_ID, "I")
+                .aload(1).iconst(tag).ldcClass(s.interactionResult)
+                .invokestatic(INTERNAL_ITEM_FACTORY, "dispatchItemUseOn",
+                        "(ILjava/lang/Object;ILjava/lang/Class;)Ljava/lang/Object;")
+                .dup().ifnull(uoPopPass)
+                .checkcast(s.interactionResult).areturn()
+                .bind(uoPopPass).pop()
+                .bind(uoPass)
+                .aload(0).aload(1)
+                .invokespecial(superCls, s.mUseOn, useOnDesc)
+                .areturn().finish();
+
+        if (emitArmorGetters121) {
+            // ArmorItem.getDefense() -> k()I
+            CodeBuilder8 defM = cw.method(ClassWriter8.ACC_PUBLIC, s.mArmorDefense121, "()I");
+            Label defSuper = new Label();
+            defM.aload(0).getfield(self, FIELD_DEF_ID, "I")
+                    .invokestatic(INTERNAL_ITEM_FACTORY, "getArmorDefense", "(I)I")
+                    .dup().iflt(defSuper)
+                    .ireturn()
+                    .bind(defSuper).pop()
+                    .aload(0).invokespecial(superCls, s.mArmorDefense121, "()I")
+                    .ireturn().finish();
+
+            // ArmorItem.getToughness() -> l()F
+            CodeBuilder8 toughM = cw.method(ClassWriter8.ACC_PUBLIC, s.mArmorToughness121, "()F");
+            Label toughSuper = new Label();
+            toughM.aload(0).getfield(self, FIELD_DEF_ID, "I")
+                    .invokestatic(INTERNAL_ITEM_FACTORY, "getArmorToughness", "(I)F")
+                    .dup().fconst0().fcmpl().iflt(toughSuper)
+                    .freturn()
+                    .bind(toughSuper).pop()
+                    .aload(0).invokespecial(superCls, s.mArmorToughness121, "()F")
+                    .freturn().finish();
+        }
+
+        return cw.toByteArray();
+    }
+
+    private static byte[] generateArmor121(ItemSpec spec) {
+        ItemSymbols s = spec.symbols;
+        return generateItemModern(spec, s.armorItem121,
+                new String[] { s.holder121, s.armorType121, s.itemProperties }, true);
+    }
+
+    private static byte[] generateItem17(ItemSpec spec, String superCls, String[] superArgClasses) {
+        ItemSymbols s = spec.symbols;
+        String self = toInternal(spec.className);
+        ClassWriter8 cw = new ClassWriter8(self, superCls, null,
+                ClassWriter8.ACC_PUBLIC | ClassWriter8.ACC_SUPER);
+        cw.addField(ClassWriter8.ACC_PUBLIC | ClassWriter8.ACC_FINAL, FIELD_DEF_ID, "I");
+
+        StringBuilder superDescSb = new StringBuilder("(");
+        for (int i = 0; i < superArgClasses.length; i++) {
+            superDescSb.append('L').append(superArgClasses[i]).append(';');
+        }
+        String superDesc = superDescSb.toString() + ")V";
+        String ctorDesc = superDescSb.toString() + "I)V";
+        CodeBuilder8 ctor = cw.method(ClassWriter8.ACC_PUBLIC, "<init>", ctorDesc);
+        ctor.aload(0);
+        for (int i = 0; i < superArgClasses.length; i++) {
+            ctor.aload(i + 1);
+        }
+        ctor.invokespecial(superCls, "<init>", superDesc)
+                .aload(0).iload(superArgClasses.length + 1).putfield(self, FIELD_DEF_ID, "I")
+                .vreturn().finish();
+
+        emitCommonMethods17(cw, self, superCls, s);
+        return cw.toByteArray();
+    }
+
+    private static byte[] generateArmor17(ItemSpec spec) {
+        ItemSymbols s = spec.symbols;
+        String self = toInternal(spec.className);
+        String superCls = s.armorItem17;
+        ClassWriter8 cw = new ClassWriter8(self, superCls, null,
+                ClassWriter8.ACC_PUBLIC | ClassWriter8.ACC_SUPER);
+        cw.addField(ClassWriter8.ACC_PUBLIC | ClassWriter8.ACC_FINAL, FIELD_DEF_ID, "I");
+
+        String matD = "L" + s.armorMaterial17 + ";";
+        cw.method(ClassWriter8.ACC_PUBLIC, "<init>", "(" + matD + "III)V")
+                .aload(0).aload(1).iload(2).iload(3)
+                .invokespecial(superCls, "<init>", "(" + matD + "II)V")
+                .aload(0).iload(4).putfield(self, FIELD_DEF_ID, "I")
+                .vreturn().finish();
+
+        emitCommonMethods17(cw, self, superCls, s);
+        return cw.toByteArray();
+    }
+
+    private static void emitCommonMethods17(ClassWriter8 cw, String self, String superCls, ItemSymbols s) {
+        String isD = "L" + s.itemStack + ";";
+        String wD = "L" + s.world17 + ";";
+        String plD = "L" + s.player + ";";
+        String blkD = "L" + s.block + ";";
+
+        cw.method(ClassWriter8.ACC_PUBLIC, "marrowDef", "()Lcom/marrow/hostcore/ItemDef88;")
+                .aload(0).getfield(self, FIELD_DEF_ID, "I")
+                .invokestatic(INTERNAL_ITEM_FACTORY, "getItemDef", "(I)Lcom/marrow/hostcore/ItemDef88;")
+                .areturn().finish();
+
+        // hasEffect(ItemStack) -> boolean
+        String foilDesc = "(" + isD + ")Z";
+        CodeBuilder8 foil = cw.method(ClassWriter8.ACC_PUBLIC, s.mIsFoil, foilDesc);
+        Label foilSuper = new Label();
+        foil.aload(0).getfield(self, FIELD_DEF_ID, "I")
+                .invokestatic(INTERNAL_ITEM_FACTORY, "hasGlint", "(I)Z")
+                .ifeq(foilSuper)
+                .iconst(1).ireturn()
+                .bind(foilSuper)
+                .aload(0).aload(1).invokespecial(superCls, s.mIsFoil, foilDesc)
+                .ireturn().finish();
+
+        // getStrVsBlock(ItemStack, Block) -> float
+        String spdDesc = "(" + isD + blkD + ")F";
+        CodeBuilder8 spd = cw.method(ClassWriter8.ACC_PUBLIC, s.mGetDestroySpeed, spdDesc);
+        Label spdSuper = new Label();
+        spd.aload(0).getfield(self, FIELD_DEF_ID, "I").aload(1).aload(2)
+                .invokestatic(INTERNAL_ITEM_FACTORY, "getMiningSpeed", "(ILjava/lang/Object;Ljava/lang/Object;)F")
+                .dup().fconst0().fcmpl().ifle(spdSuper)
+                .freturn()
+                .bind(spdSuper).pop()
+                .aload(0).aload(1).aload(2).invokespecial(superCls, s.mGetDestroySpeed, spdDesc)
+                .freturn().finish();
+
+        // getItemEnchantability() -> int
+        CodeBuilder8 ench = cw.method(ClassWriter8.ACC_PUBLIC, s.mGetEnchantmentValue, "()I");
+        Label enchSuper = new Label();
+        ench.aload(0).getfield(self, FIELD_DEF_ID, "I")
+                .invokestatic(INTERNAL_ITEM_FACTORY, "getEnchantability", "(I)I")
+                .dup().ifle(enchSuper)
+                .ireturn()
+                .bind(enchSuper).pop()
+                .aload(0).invokespecial(superCls, s.mGetEnchantmentValue, "()I")
+                .ireturn().finish();
+
+        // onItemRightClick(ItemStack, World, EntityPlayer) -> ItemStack
+        String useDesc = "(" + isD + wD + plD + ")" + isD;
+        CodeBuilder8 use = cw.method(ClassWriter8.ACC_PUBLIC, s.mUse, useDesc);
+        Label usePass = new Label();
+        use.getstatic(INTERNAL_BRIDGE, "activeHooksMask", "J")
+                .ldcLong(HostAbi.HOOK_ITEM_ACTION).land().lconst0().lcmp().ifeq(usePass)
+                .aload(0).getfield(self, FIELD_DEF_ID, "I").aload(1).aload(2).aload(3)
+                .invokestatic(INTERNAL_ITEM_FACTORY, "dispatchItemUse17",
+                        "(ILjava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Z")
+                .ifeq(usePass)
+                .aload(1).areturn()
+                .bind(usePass)
+                .aload(0).aload(1).aload(2).aload(3).invokespecial(superCls, s.mUse, useDesc)
+                .areturn().finish();
+
+        // onItemUse(ItemStack, EntityPlayer, World, int, int, int, int, float, float, float) -> boolean
+        String uoDesc = "(" + isD + plD + wD + "IIIIFFF)Z";
+        CodeBuilder8 uo = cw.method(ClassWriter8.ACC_PUBLIC, s.mUseOn, uoDesc);
+        Label uoPass = new Label();
+        uo.getstatic(INTERNAL_BRIDGE, "activeHooksMask", "J")
+                .ldcLong(HostAbi.HOOK_ITEM_ACTION).land().lconst0().lcmp().ifeq(uoPass)
+                .aload(0).getfield(self, FIELD_DEF_ID, "I")
+                .aload(1).aload(2).aload(3).iload(4).iload(5).iload(6).iload(7)
+                .invokestatic(INTERNAL_ITEM_FACTORY, "dispatchItemUseOn17",
+                        "(ILjava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;IIII)Z")
+                .ifeq(uoPass)
+                .iconst(1).ireturn()
+                .bind(uoPass)
+                .aload(0).aload(1).aload(2).aload(3)
+                .iload(4).iload(5).iload(6).iload(7).fload(8).fload(9).fload(10)
+                .invokespecial(superCls, s.mUseOn, uoDesc)
+                .ireturn().finish();
+    }
+
+    private static void emitNonNegIntOverride(
+            ClassWriter8 cw, String self, String superCls, String methodName, String desc, String helper) {
+        CodeBuilder8 b = cw.method(ClassWriter8.ACC_PUBLIC, methodName, desc);
+        Label pass = new Label();
+        b.aload(0).getfield(self, FIELD_DEF_ID, "I").aload(1)
+                .invokestatic(INTERNAL_ITEM_FACTORY, helper, "(ILjava/lang/Object;)I")
+                .dup().iflt(pass)
+                .ireturn()
+                .bind(pass).pop()
+                .aload(0).aload(1).invokespecial(superCls, methodName, desc)
+                .ireturn().finish();
+    }
+
+    // -----------------------------------------------------------------------
+    // Full 88-byte ItemDef88 binding
+    // -----------------------------------------------------------------------
+
+    /**
+     * Deterministically binds all 88 serialized bytes of {@code def} into an immutable
+     * {@link BoundItemSpec} for {@code mcCode} with zero reflection or heap mutation.
+     */
+    public static BoundItemSpec bindSpec(ItemDef88 def, int mcCode) {
+        Objects.requireNonNull(def, "def");
+        long durUnsigned = def.durabilityUnsigned();
+        int maxDur = durUnsigned > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) durUnsigned;
+        int stackCap = (mcCode == MC_1_7_10) ? 64 : 99;
+        int effectiveStack = maxDur > 0
+                ? 1
+                : (def.maxStack <= 0 ? 64 : Math.min(stackCap, def.maxStack));
+        int rarity = def.rarity >= RARITY_NAMES.length ? ItemDef88.RARITY_COMMON : def.rarity;
+        String rarityName = RARITY_NAMES[rarity];
+
+        float atkDmg = sanitizeFinite(def.attackDamage);
+        float atkSpd = sanitizeFinite(def.attackSpeed);
+        float mineSpd = sanitizeFinite(def.miningSpeed);
+        float armorDef = sanitizeFinite(def.armorDefense);
+        float armorTough = sanitizeFinite(def.armorToughness);
+        float kbRes = clamp(sanitizeFinite(def.knockbackRes), 0.0f, 1.0f);
+        float satMod = Math.max(0.0f, sanitizeFinite(def.saturation));
+
+        boolean isArmor = (def.category == ItemDef88.ITEM_ARMOR)
+                || (def.armorSlot >= ItemDef88.ARMOR_HEAD && def.armorSlot <= ItemDef88.ARMOR_FEET);
+        int validArmorSlot = (isArmor && def.armorSlot >= ItemDef88.ARMOR_HEAD
+                && def.armorSlot <= ItemDef88.ARMOR_FEET) ? def.armorSlot : ItemDef88.ARMOR_NONE;
+        String slotGroup = validArmorSlot != ItemDef88.ARMOR_NONE ? ARMOR_SLOT_NAMES[validArmorSlot] : "MAINHAND";
+
+        List<AttributeSpec> attrs = new ArrayList<AttributeSpec>(5);
+        if (atkDmg != 0.0f) {
+            attrs.add(new AttributeSpec(ATTR_ATTACK_DAMAGE, modifierId(def, ATTR_ATTACK_DAMAGE), atkDmg, "MAINHAND"));
+        }
+        if (atkSpd != 0.0f) {
+            attrs.add(new AttributeSpec(ATTR_ATTACK_SPEED, modifierId(def, ATTR_ATTACK_SPEED), atkSpd, "MAINHAND"));
+        }
+        if (validArmorSlot != ItemDef88.ARMOR_NONE) {
+            if (armorDef > 0.0f) {
+                attrs.add(new AttributeSpec(ATTR_ARMOR, modifierId(def, ATTR_ARMOR), armorDef, slotGroup));
+            }
+            if (armorTough > 0.0f) {
+                attrs.add(new AttributeSpec(ATTR_ARMOR_TOUGHNESS, modifierId(def, ATTR_ARMOR_TOUGHNESS),
+                        armorTough, slotGroup));
+            }
+            if (kbRes > 0.0f) {
+                attrs.add(new AttributeSpec(ATTR_KNOCKBACK_RESISTANCE, modifierId(def, ATTR_KNOCKBACK_RESISTANCE),
+                        kbRes, slotGroup));
+            }
+        }
+
+        boolean hasTool = (def.category == ItemDef88.ITEM_TOOL) || mineSpd > 0.0f || def.harvestTier > 0;
+        ToolSpec tool = hasTool
+                ? new ToolSpec(mineSpd > 0.0f ? mineSpd : 1.0f, def.harvestTier, 1,
+                        def.category != ItemDef88.ITEM_WEAPON)
+                : null;
+
+        boolean hasFood = (def.category == ItemDef88.ITEM_FOOD) || def.nutrition > 0 || satMod > 0.0f;
+        FoodSpec food = hasFood
+                ? new FoodSpec(def.nutrition, satMod, def.nutrition * satMod * 2.0f, false)
+                : null;
+
+        boolean usesEquippable = (validArmorSlot != ItemDef88.ARMOR_NONE) && (mcCode == MC_26_1_2);
+        boolean usesArmorSubclass = (validArmorSlot != ItemDef88.ARMOR_NONE) && (mcCode != MC_26_1_2);
+        EquippableSpec equippable = null;
+        if (validArmorSlot != ItemDef88.ARMOR_NONE) {
+            String ns = namespaceOf(def.id);
+            String asset = armorAssetName(def.id);
+            equippable = new EquippableSpec(validArmorSlot, ARMOR_SLOT_NAMES[validArmorSlot],
+                    armorSlotIndex17(validArmorSlot), ns, asset, armorDef, armorTough, kbRes);
+        }
+
+        return new BoundItemSpec(
+                def, mcCode, effectiveStack, maxDur, durUnsigned, def.enchantability,
+                rarity, rarityName, def.category, def.harvestTier, validArmorSlot,
+                def.isFireproof(), def.hasGlint(), def.isStackableMeta(),
+                def.energyCap != 0L, def.energyCap,
+                def.blockId, def.modelId, def.tabId, def.reserved54, def.reserved84,
+                Collections.unmodifiableList(attrs), tool, food, equippable,
+                usesEquippable, usesArmorSubclass);
+    }
+
+    /** Applies all 88 bytes of {@code def} to a typed {@link PropertiesTarget}. */
+    public static BoundItemSpec applyPropertiesToTarget(PropertiesTarget target, ItemDef88 def, int mcCode) {
+        Objects.requireNonNull(target, "target");
+        BoundItemSpec spec = bindSpec(def, mcCode);
+        if (spec.effectiveMaxDamage > 0) {
+            target.durability(spec.effectiveMaxDamage);
+        } else {
+            target.stacksTo(spec.effectiveMaxStack);
+        }
+        target.rarity(spec.rarity, spec.rarityName);
+        if (spec.enchantability > 0) {
+            target.enchantable(spec.enchantability);
+        }
+        if (spec.fireproof) {
+            target.fireResistant();
+        }
+        if (spec.glint) {
+            target.glintOverride(true);
+        }
+        if (!spec.attributes.isEmpty()) {
+            target.attributeModifiers(spec.attributes);
+        }
+        if (spec.tool != null) {
+            target.tool(spec.tool);
+        }
+        if (spec.food != null) {
+            target.food(spec.food);
+        }
+        if (spec.usesEquippableComponent && spec.equippable != null) {
+            target.equippable(spec.equippable);
+        }
+        return spec;
+    }
+
+    /**
+     * Reflectively applies all applicable 1.21.1 / 26.1.2 properties and data components from
+     * {@code def} onto a live vanilla {@code Item$Properties} instance.
+     */
+    public static BoundItemSpec applyProperties(
+            Object props, ItemDef88 def, int mcCode, ClassLoader loader) {
+        Objects.requireNonNull(props, "props");
+        BoundItemSpec spec = bindSpec(def, mcCode);
+        boolean is121 = (mcCode == MC_1_21_1);
+        ClassLoader cl = loader != null ? loader : props.getClass().getClassLoader();
+        Class<?> pCls = props.getClass();
+
+        try {
+            if (spec.effectiveMaxDamage > 0) {
+                invokeIfPresent(pCls, props, is121 ? "b" : "durability",
+                        new Class<?>[] { int.class }, new Object[] { Integer.valueOf(spec.effectiveMaxDamage) });
+            } else {
+                invokeIfPresent(pCls, props, is121 ? "a" : "stacksTo",
+                        new Class<?>[] { int.class }, new Object[] { Integer.valueOf(spec.effectiveMaxStack) });
+            }
+            if (spec.fireproof) {
+                invokeIfPresent(pCls, props, is121 ? "a" : "fireResistant", new Class<?>[0], new Object[0]);
+            }
+            if (!is121 && spec.enchantability > 0) {
+                invokeIfPresent(pCls, props, "enchantable",
+                        new Class<?>[] { int.class }, new Object[] { Integer.valueOf(spec.enchantability) });
+            }
+            if (spec.rarity > 0 && cl != null) {
+                Class<?> rarC = tryLoad(cl, is121 ? "cvo" : "net.minecraft.world.item.Rarity");
+                if (rarC != null) {
+                    Object[] vals = rarC.getEnumConstants();
+                    if (vals != null && spec.rarity < vals.length) {
+                        invokeIfPresent(pCls, props, is121 ? "a" : "rarity",
+                                new Class<?>[] { rarC }, new Object[] { vals[spec.rarity] });
+                    }
+                }
+            }
+            Class<?> dcC = cl != null ? tryLoad(cl, is121 ? "kq" : "net.minecraft.core.component.DataComponents") : null;
+            Class<?> dctC = cl != null ? tryLoad(cl, is121 ? "kp" : "net.minecraft.core.component.DataComponentType") : null;
+            Method mComp = (dctC != null) ? findPublicMethod(pCls, is121 ? "a" : "component", dctC, Object.class) : null;
+
+            if (spec.glint && dcC != null && mComp != null) {
+                Object dc = tryStaticField(dcC, is121 ? "t" : "ENCHANTMENT_GLINT_OVERRIDE");
+                if (dc != null) {
+                    mComp.invoke(props, dc, Boolean.TRUE);
+                }
+            }
+            if (spec.food != null && cl != null) {
+                Object foodObj = buildVanillaFood(cl, is121, spec.food);
+                if (foodObj != null) {
+                    boolean set = invokeIfPresent(pCls, props, is121 ? "a" : "food",
+                            new Class<?>[] { foodObj.getClass() }, new Object[] { foodObj });
+                    if (!set && dcC != null && mComp != null) {
+                        Object dc = tryStaticField(dcC, is121 ? "v" : "FOOD");
+                        if (dc != null) {
+                            mComp.invoke(props, dc, foodObj);
+                        }
+                    }
+                }
+            }
+            if (spec.tool != null && cl != null && dcC != null && mComp != null) {
+                Object toolObj = buildVanillaTool(cl, is121, spec.tool);
+                Object dc = tryStaticField(dcC, is121 ? "x" : "TOOL");
+                if (toolObj != null && dc != null) {
+                    mComp.invoke(props, dc, toolObj);
+                }
+            }
+            if (!spec.attributes.isEmpty() && cl != null) {
+                Object attrObj = buildVanillaAttributes(cl, is121, spec.attributes);
+                if (attrObj != null) {
+                    boolean set = invokeIfPresent(pCls, props, is121 ? "a" : "attributes",
+                            new Class<?>[] { attrObj.getClass() }, new Object[] { attrObj });
+                    if (!set && dcC != null && mComp != null) {
+                        Object dc = tryStaticField(dcC, is121 ? "n" : "ATTRIBUTE_MODIFIERS");
+                        if (dc != null) {
+                            mComp.invoke(props, dc, attrObj);
+                        }
+                    }
+                }
+            }
+            if (spec.usesEquippableComponent && spec.equippable != null && cl != null && dcC != null && mComp != null) {
+                Object eqObj = buildVanillaEquippable26(cl, spec.equippable);
+                Object dc = tryStaticField(dcC, "EQUIPPABLE");
+                if (eqObj != null && dc != null) {
+                    mComp.invoke(props, dc, eqObj);
+                }
+            }
+        } catch (ReflectiveOperationException e) {
+            logWarn("applyProperties(" + def.id + ")", e);
+        }
+        return spec;
+    }
+
+    /** Applies stack size and max damage from {@code def} to a 1.7.10 {@code Item} instance. */
+    public static BoundItemSpec applyItem17(Object item, ItemDef88 def) {
+        Objects.requireNonNull(item, "item");
+        BoundItemSpec spec = bindSpec(def, MC_1_7_10);
+        try {
+            Method mStack = item.getClass().getMethod("e", int.class);
+            mStack.invoke(item, Integer.valueOf(spec.effectiveMaxStack));
+            if (spec.effectiveMaxDamage > 0) {
+                Method mDmg = findDeclaredMethod(item.getClass(), "f", int.class);
+                if (mDmg != null) {
+                    mDmg.setAccessible(true);
+                    mDmg.invoke(item, Integer.valueOf(spec.effectiveMaxDamage));
+                }
+            }
+        } catch (ReflectiveOperationException e) {
+            logWarn("applyItem17(" + def.id + ")", e);
+        }
+        return spec;
+    }
+
+    /** Strips namespace and standard armor suffix ({@code _helmet}, etc.) to derive the asset name. */
+    public static String armorAssetName(String id) {
+        if (id == null || id.isEmpty()) {
+            return "";
+        }
+        int col = id.indexOf(':');
+        String path = col >= 0 ? id.substring(col + 1) : id;
+        for (int i = 0; i < ARMOR_SUFFIXES.length; i++) {
+            String suf = ARMOR_SUFFIXES[i];
+            if (path.endsWith(suf) && path.length() > suf.length()) {
+                return path.substring(0, path.length() - suf.length());
+            }
+        }
+        return path;
+    }
+
+    /** Maps {@code ItemDef88.ARMOR_*} ({@code 1..4}) to 1.7.10 {@code ItemArmor.armorType} ({@code 0..3}), or {@code -1}. */
+    public static int armorSlotIndex17(int armorSlot) {
+        if (armorSlot >= ItemDef88.ARMOR_HEAD && armorSlot <= ItemDef88.ARMOR_FEET) {
+            return armorSlot - 1;
+        }
+        return -1;
+    }
+
+    /** Computes vanilla energy bar width in {@code [0, 13]} using unsigned 64-bit math. */
+    public static int computeEnergyBarWidth(long stored, long capacity) {
+        if (capacity == 0L || stored == 0L) {
+            return 0;
+        }
+        if (Long.compareUnsigned(stored, capacity) >= 0) {
+            return MAX_BAR_WIDTH;
+        }
+        double ratio = unsignedLongToDouble(stored) / unsignedLongToDouble(capacity);
+        int w = (int) Math.round(ratio * MAX_BAR_WIDTH);
+        if (w < 0) return 0;
+        return w > MAX_BAR_WIDTH ? MAX_BAR_WIDTH : w;
+    }
+
+    /**
+     * Computes a 24-bit RGB energy bar color ({@code 0x00RRGGBB}) interpolating from red (empty)
+     * through amber (half) to cyan-green (full), using unsigned 64-bit math.
+     */
+    public static int computeEnergyBarColor(long stored, long capacity) {
+        if (capacity == 0L || stored == 0L) {
+            return 0xFF3333;
+        }
+        double ratio = Long.compareUnsigned(stored, capacity) >= 0
+                ? 1.0
+                : unsignedLongToDouble(stored) / unsignedLongToDouble(capacity);
+        int r;
+        int g;
+        int b;
+        if (ratio < 0.5) {
+            double t = ratio * 2.0;
+            r = 255;
+            g = (int) Math.round(0x33 + (0xCC - 0x33) * t);
+            b = (int) Math.round(0x33 * (1.0 - t));
+        } else {
+            double t = (ratio - 0.5) * 2.0;
+            r = (int) Math.round(255.0 * (1.0 - t));
+            g = (int) Math.round(0xCC + (0xE5 - 0xCC) * t);
+            b = (int) Math.round(0xFF * t);
+        }
+        return ((clampByte(r)) << 16) | ((clampByte(g)) << 8) | clampByte(b);
+    }
+
+    // -----------------------------------------------------------------------
+    // Runtime registry and bytecode trampolines
+    // -----------------------------------------------------------------------
+
+    /** Registers an {@link ItemDef88} keyed by {@code def.defId}. */
+    public static void registerItemDef(ItemDef88 def) {
+        Objects.requireNonNull(def, "def");
+        ITEM_DEFS.put(Integer.valueOf(def.defId), def);
+    }
+
+    /** Returns the registered {@link ItemDef88} for {@code defId}, or {@code null} if absent. */
+    public static ItemDef88 getItemDef(int defId) {
+        return ITEM_DEFS.get(Integer.valueOf(defId));
+    }
+
+    /** Removes all registered {@link ItemDef88} entries. */
+    public static void clearItemDefs() {
+        ITEM_DEFS.clear();
+    }
+
+    /** Installs the energy storage reader used by the energy durability bar overrides. */
+    public static void setEnergyProvider(EnergyProvider provider) {
+        energyProvider = provider;
+    }
+
+    /** Installs the item action handler invoked alongside {@code HOOK_ITEM_ACTION}. */
+    public static void setItemActionHandler(ItemActionHandler handler) {
+        itemActionHandler = handler;
+    }
+
+    /** Clears all mutable item registries and callbacks (intended for unit tests). */
+    public static void resetRuntimeStateForTest() {
+        ITEM_DEFS.clear();
+        energyProvider = null;
+        itemActionHandler = null;
+    }
+
+    /** Trampoline: returns true when {@code ITEM_GLINT} is set on {@code defId}. */
+    public static boolean hasGlint(int defId) {
+        ItemDef88 def = ITEM_DEFS.get(Integer.valueOf(defId));
+        return def != null && def.hasGlint();
+    }
+
+    /** Trampoline: returns true when {@code energyCap != 0} on {@code defId}. */
+    public static boolean hasEnergyBar(int defId) {
+        ItemDef88 def = ITEM_DEFS.get(Integer.valueOf(defId));
+        return def != null && def.energyCap != 0L;
+    }
+
+    /** Trampoline: returns {@code 0..13} for powered items, or {@code -1} to delegate to {@code super}. */
+    public static int getEnergyBarWidth(int defId, Object stack) {
+        ItemDef88 def = ITEM_DEFS.get(Integer.valueOf(defId));
+        if (def == null || def.energyCap == 0L) {
+            return -1;
+        }
+        long stored = readStoredEnergy(defId, stack);
+        return computeEnergyBarWidth(stored, def.energyCap);
+    }
+
+    /** Trampoline: returns {@code 0x00RRGGBB} for powered items, or {@code -1} to delegate to {@code super}. */
+    public static int getEnergyBarColor(int defId, Object stack) {
+        ItemDef88 def = ITEM_DEFS.get(Integer.valueOf(defId));
+        if (def == null || def.energyCap == 0L) {
+            return -1;
+        }
+        long stored = readStoredEnergy(defId, stack);
+        return computeEnergyBarColor(stored, def.energyCap);
+    }
+
+    /** Trampoline: returns configured mining speed when finite and {@code > 0}, else {@code 0.0f}. */
+    public static float getMiningSpeed(int defId, Object stack, Object blockOrState) {
+        ItemDef88 def = ITEM_DEFS.get(Integer.valueOf(defId));
+        if (def == null || !Float.isFinite(def.miningSpeed) || def.miningSpeed <= 0.0f) {
+            return 0.0f;
+        }
+        return def.miningSpeed;
+    }
+
+    /** Trampoline: returns configured enchantability when {@code > 0}, else {@code 0}. */
+    public static int getEnchantability(int defId) {
+        ItemDef88 def = ITEM_DEFS.get(Integer.valueOf(defId));
+        return def == null ? 0 : def.enchantability;
+    }
+
+    /** Trampoline for 1.21.1 {@code ArmorItem.getDefense()}: returns defense or {@code -1} to delegate. */
+    public static int getArmorDefense(int defId) {
+        ItemDef88 def = ITEM_DEFS.get(Integer.valueOf(defId));
+        if (def == null || !Float.isFinite(def.armorDefense) || def.armorDefense <= 0.0f) {
+            return -1;
+        }
+        return Math.round(def.armorDefense);
+    }
+
+    /** Trampoline for 1.21.1 {@code ArmorItem.getToughness()}: returns toughness or {@code -1.0f} to delegate. */
+    public static float getArmorToughness(int defId) {
+        ItemDef88 def = ITEM_DEFS.get(Integer.valueOf(defId));
+        if (def == null || !Float.isFinite(def.armorToughness) || def.armorToughness <= 0.0f) {
+            return -1.0f;
+        }
+        return def.armorToughness;
+    }
+
+    /** Trampoline invoked by 1.21.1 / 26.1.2 {@code Item.use}. */
+    public static Object dispatchItemUse(
+            int defId, Object level, Object player, Object hand, int tag, Class<?> expectedType) {
+        Object stack = readHeldStack(player, hand, tag);
+        int flags = invokeItemAction(defId, ACTION_USE, level, player, hand, stack, null, 0, 0, 0, -1, tag);
+        if ((flags & (HostAbi.OUT_CANCEL_INTERACT | HostAbi.OUT_CANCEL_EVENT)) == 0) {
+            return null;
+        }
+        boolean success = (flags & HostAbi.OUT_CANCEL_INTERACT) != 0;
+        if (tag == MC_1_21_1) {
+            return wrapResultHolder121(expectedType, success, stack);
+        }
+        return ProxyBlockFactory.resolveInteractionResult(
+                success ? INTERACT_CODE_SUCCESS : INTERACT_CODE_CONSUME, false, tag, expectedType);
+    }
+
+    /** Trampoline invoked by 1.21.1 / 26.1.2 {@code Item.useOn}. */
+    public static Object dispatchItemUseOn(int defId, Object useOnContext, int tag, Class<?> expectedType) {
+        int flags = invokeItemAction(defId, ACTION_USE_ON, null, null, null, null, useOnContext, 0, 0, 0, -1, tag);
+        if ((flags & (HostAbi.OUT_CANCEL_INTERACT | HostAbi.OUT_CANCEL_EVENT)) == 0) {
+            return null;
+        }
+        boolean success = (flags & HostAbi.OUT_CANCEL_INTERACT) != 0;
+        return ProxyBlockFactory.resolveInteractionResult(
+                success ? INTERACT_CODE_SUCCESS : INTERACT_CODE_CONSUME, false, tag, expectedType);
+    }
+
+    /** Trampoline invoked by 1.7.10 {@code Item.onItemRightClick}. */
+    public static boolean dispatchItemUse17(int defId, Object stack, Object world, Object player) {
+        int flags = invokeItemAction(defId, ACTION_USE, world, player, null, stack, null, 0, 0, 0, -1, MC_1_7_10);
+        return MarrowBridge.isInteractCancelled(flags);
+    }
+
+    /** Trampoline invoked by 1.7.10 {@code Item.onItemUse}. */
+    public static boolean dispatchItemUseOn17(
+            int defId, Object stack, Object player, Object world, int x, int y, int z, int side) {
+        int flags = invokeItemAction(defId, ACTION_USE_ON, world, player, null, stack, null, x, y, z, side, MC_1_7_10);
+        return MarrowBridge.isInteractCancelled(flags);
+    }
+
+    private static int invokeItemAction(
+            int defId, int actionKind, Object level, Object player, Object hand, Object stack,
+            Object useOnContext, int x, int y, int z, int side, int tag) {
+        int flags = MarrowBridge.onHook(HostAbi.HOOK_ITEM_ACTION);
+        ItemActionHandler h = itemActionHandler;
+        if (h != null) {
+            ItemDef88 def = ITEM_DEFS.get(Integer.valueOf(defId));
+            long idHash = def != null ? def.idHash : 0L;
+            flags |= h.onItemAction(new ItemActionEvent(
+                    defId, idHash, actionKind, level, player, hand, stack, useOnContext, x, y, z, side, tag));
+        }
+        return flags;
+    }
+
+    private static long readStoredEnergy(int defId, Object stack) {
+        EnergyProvider p = energyProvider;
+        return p == null ? 0L : p.getStoredEnergy(defId, stack);
+    }
+
+    private static Object readHeldStack(Object player, Object hand, int tag) {
+        if (player == null || hand == null) {
+            return null;
+        }
+        String[] names = (tag == MC_1_21_1) ? new String[] { "b", "getItemInHand" } : new String[] { "getItemInHand" };
+        for (int i = 0; i < names.length; i++) {
+            try {
+                Method m = player.getClass().getMethod(names[i], hand.getClass());
+                return m.invoke(player, hand);
+            } catch (NoSuchMethodException ignoredMissing) {
+                // Try interface/superclass parameter lookup next.
+            } catch (ReflectiveOperationException e) {
+                logWarn("readHeldStack", e);
+                return null;
+            }
+        }
+        return null;
+    }
+
+    private static Object wrapResultHolder121(Class<?> holderCls, boolean success, Object stack) {
+        if (holderCls == null) {
+            return null;
+        }
+        String[] names = success ? new String[] { "a", "success" } : new String[] { "b", "consume" };
+        for (int i = 0; i < names.length; i++) {
+            try {
+                Method m = holderCls.getMethod(names[i], Object.class);
+                return m.invoke(null, stack);
+            } catch (NoSuchMethodException ignoredMissing) {
+                // Try next mapped candidate method name.
+            } catch (ReflectiveOperationException e) {
+                logWarn("wrapResultHolder121", e);
+                return null;
+            }
+        }
+        return null;
+    }
+
+    // -----------------------------------------------------------------------
+    // Vanilla component reflective builders
+    // -----------------------------------------------------------------------
+
+    private static Object buildVanillaFood(ClassLoader cl, boolean is121, FoodSpec food)
+            throws ReflectiveOperationException {
+        Class<?> bldC = tryLoad(cl, is121 ? "cpr$a" : "net.minecraft.world.food.FoodProperties$Builder");
+        if (bldC != null) {
+            Object b = bldC.getDeclaredConstructor().newInstance();
+            b = bldC.getMethod(is121 ? "a" : "nutrition", int.class).invoke(b, Integer.valueOf(food.nutrition));
+            b = bldC.getMethod(is121 ? "a" : "saturationModifier", float.class)
+                    .invoke(b, Float.valueOf(food.saturationModifier));
+            if (food.canAlwaysEat) {
+                invokeIfPresent(bldC, b, is121 ? "a" : "alwaysEdible", new Class<?>[0], new Object[0]);
+            }
+            return bldC.getMethod(is121 ? "c" : "build").invoke(b);
+        }
+        if (!is121) {
+            Class<?> fpC = tryLoad(cl, "net.minecraft.world.food.FoodProperties");
+            if (fpC != null) {
+                Constructor<?> c = fpC.getConstructor(int.class, float.class, boolean.class);
+                return c.newInstance(Integer.valueOf(food.nutrition),
+                        Float.valueOf(food.effectiveSaturation), Boolean.valueOf(food.canAlwaysEat));
+            }
+        }
+        return null;
+    }
+
+    private static Object buildVanillaTool(ClassLoader cl, boolean is121, ToolSpec tool)
+            throws ReflectiveOperationException {
+        Class<?> toolC = tryLoad(cl, is121 ? "cxx" : "net.minecraft.world.item.component.Tool");
+        if (toolC == null) {
+            return null;
+        }
+        if (is121) {
+            Constructor<?> c = toolC.getConstructor(List.class, float.class, int.class);
+            return c.newInstance(Collections.emptyList(), Float.valueOf(tool.miningSpeed),
+                    Integer.valueOf(tool.damagePerBlock));
+        }
+        Constructor<?> c = toolC.getConstructor(List.class, float.class, int.class, boolean.class);
+        return c.newInstance(Collections.emptyList(), Float.valueOf(tool.miningSpeed),
+                Integer.valueOf(tool.damagePerBlock), Boolean.valueOf(tool.canDestroyBlocksInCreative));
+    }
+
+    private static Object buildVanillaAttributes(ClassLoader cl, boolean is121, List<AttributeSpec> specs)
+            throws ReflectiveOperationException {
+        Class<?> iamC = tryLoad(cl, is121 ? "cxn" : "net.minecraft.world.item.component.ItemAttributeModifiers");
+        Class<?> attrsC = tryLoad(cl, is121 ? "buw" : "net.minecraft.world.entity.ai.attributes.Attributes");
+        Class<?> modC = tryLoad(cl, is121 ? "buu" : "net.minecraft.world.entity.ai.attributes.AttributeModifier");
+        Class<?> opC = tryLoad(cl, is121 ? "buu$a" : "net.minecraft.world.entity.ai.attributes.AttributeModifier$Operation");
+        Class<?> grpC = tryLoad(cl, is121 ? "bsz" : "net.minecraft.world.entity.EquipmentSlotGroup");
+        Class<?> holderC = tryLoad(cl, is121 ? "jm" : "net.minecraft.core.Holder");
+        Class<?> idC = tryLoad(cl, is121 ? "akr" : "net.minecraft.resources.Identifier");
+        if (iamC == null || attrsC == null || modC == null || opC == null || grpC == null
+                || holderC == null || idC == null) {
+            return null;
+        }
+        Object bld = iamC.getMethod(is121 ? "a" : "builder").invoke(null);
+        Method mAdd = bld.getClass().getMethod(is121 ? "a" : "add", holderC, modC, grpC);
+        Method mId = idC.getMethod(is121 ? "a" : "fromNamespaceAndPath", String.class, String.class);
+        Constructor<?> cMod = modC.getConstructor(idC, double.class, opC);
+        Object addOp = opC.getField(is121 ? "a" : "ADD_VALUE").get(null);
+
+        for (int i = 0; i < specs.size(); i++) {
+            AttributeSpec as = specs.get(i);
+            Object attrHolder = resolveAttributeHolder(attrsC, is121, as.attribute);
+            Object slotGrp = resolveSlotGroup(grpC, is121, as.slotGroup);
+            if (attrHolder == null || slotGrp == null) {
+                continue;
+            }
+            Object rid = mId.invoke(null, "marrow", as.modifierPath);
+            Object mod = cMod.newInstance(rid, Double.valueOf(as.amount), addOp);
+            bld = mAdd.invoke(bld, attrHolder, mod, slotGrp);
+        }
+        return bld.getClass().getMethod(is121 ? "a" : "build").invoke(bld);
+    }
+
+    private static Object resolveAttributeHolder(Class<?> attrsC, boolean is121, String key) {
+        String field;
+        if (ATTR_ATTACK_DAMAGE.equals(key)) {
+            field = is121 ? "c" : "ATTACK_DAMAGE";
+        } else if (ATTR_ATTACK_SPEED.equals(key)) {
+            field = is121 ? "e" : "ATTACK_SPEED";
+        } else if (ATTR_ARMOR.equals(key)) {
+            field = is121 ? "a" : "ARMOR";
+        } else if (ATTR_ARMOR_TOUGHNESS.equals(key)) {
+            field = is121 ? "b" : "ARMOR_TOUGHNESS";
+        } else if (ATTR_KNOCKBACK_RESISTANCE.equals(key)) {
+            field = is121 ? "p" : "KNOCKBACK_RESISTANCE";
+        } else {
+            return null;
+        }
+        return tryStaticField(attrsC, field);
+    }
+
+    private static Object resolveSlotGroup(Class<?> grpC, boolean is121, String slotGroup) {
+        String field = slotGroup;
+        if (is121) {
+            if ("MAINHAND".equals(slotGroup)) field = "b";
+            else if ("OFFHAND".equals(slotGroup)) field = "c";
+            else if ("FEET".equals(slotGroup)) field = "e";
+            else if ("LEGS".equals(slotGroup)) field = "f";
+            else if ("CHEST".equals(slotGroup)) field = "g";
+            else if ("HEAD".equals(slotGroup)) field = "h";
+            else field = "a";
+        }
+        return tryStaticField(grpC, field);
+    }
+
+    private static Object buildVanillaEquippable26(ClassLoader cl, EquippableSpec eq)
+            throws ReflectiveOperationException {
+        Class<?> eqC = tryLoad(cl, "net.minecraft.world.item.equipment.Equippable");
+        Class<?> slotC = tryLoad(cl, "net.minecraft.world.entity.EquipmentSlot");
+        Class<?> assetsC = tryLoad(cl, "net.minecraft.world.item.equipment.EquipmentAssets");
+        Class<?> rkC = tryLoad(cl, "net.minecraft.resources.ResourceKey");
+        Class<?> idC = tryLoad(cl, "net.minecraft.resources.Identifier");
+        if (eqC == null || slotC == null || assetsC == null || rkC == null || idC == null) {
+            return null;
+        }
+        Object slot = slotC.getField(eq.slotName).get(null);
+        Object bld = eqC.getMethod("builder", slotC).invoke(null, slot);
+        if (!eq.assetName.isEmpty()) {
+            Object root = assetsC.getField("ROOT_ID").get(null);
+            Object rid = idC.getMethod("fromNamespaceAndPath", String.class, String.class)
+                    .invoke(null, eq.namespace, eq.assetName);
+            Object key = rkC.getMethod("create", rkC, idC).invoke(null, root, rid);
+            bld = bld.getClass().getMethod("setAsset", rkC).invoke(bld, key);
+        }
+        return bld.getClass().getMethod("build").invoke(bld);
+    }
+
+    private static String modifierId(ItemDef88 def, String suffix) {
+        return "item_" + def.defId + "_" + Long.toHexString(def.idHash) + "_" + suffix;
+    }
+
+    private static String namespaceOf(String id) {
+        if (id == null) {
+            return "minecraft";
+        }
+        int col = id.indexOf(':');
+        return col > 0 ? id.substring(0, col) : "minecraft";
+    }
+
+    private static float sanitizeFinite(float v) {
+        return Float.isFinite(v) ? v : 0.0f;
+    }
+
+    private static float clamp(float v, float lo, float hi) {
+        return v < lo ? lo : (v > hi ? hi : v);
+    }
+
+    private static int clampByte(int v) {
+        return v < 0 ? 0 : (v > 255 ? 255 : v);
+    }
+
+    private static double unsignedLongToDouble(long v) {
+        if (v >= 0L) {
+            return (double) v;
+        }
+        return ((double) ((v >>> 1) | (v & 1L))) * 2.0;
+    }
+
+    private static Class<?> tryLoad(ClassLoader cl, String binaryName) {
+        try {
+            return Class.forName(binaryName, true, cl);
+        } catch (ClassNotFoundException ignoredMissing) {
+            return null;
+        }
+    }
+
+    private static Object tryStaticField(Class<?> cls, String name) {
+        try {
+            return cls.getField(name).get(null);
+        } catch (ReflectiveOperationException e) {
+            logWarn("tryStaticField(" + cls.getName() + "." + name + ")", e);
+            return null;
+        }
+    }
+
+    private static Method findPublicMethod(Class<?> cls, String name, Class<?>... params) {
+        try {
+            return cls.getMethod(name, params);
+        } catch (NoSuchMethodException ignoredMissing) {
+            return null;
+        }
+    }
+
+    private static Method findDeclaredMethod(Class<?> cls, String name, Class<?>... params) {
+        Class<?> c = cls;
+        while (c != null) {
+            try {
+                return c.getDeclaredMethod(name, params);
+            } catch (NoSuchMethodException ignoredMissing) {
+                c = c.getSuperclass();
+            }
+        }
+        return null;
+    }
+
+    private static boolean invokeIfPresent(
+            Class<?> cls, Object target, String name, Class<?>[] params, Object[] args)
+            throws ReflectiveOperationException {
+        Method m = findPublicMethod(cls, name, params);
+        if (m == null) {
+            return false;
+        }
+        m.invoke(target, args);
+        return true;
+    }
+
+    private static void logWarn(String op, Throwable err) {
+        Throwable cause = (err instanceof InvocationTargetException && err.getCause() != null)
+                ? err.getCause() : err;
+        System.err.println("[Marrow] ProxyItemFactory." + op + ": " + cause);
+    }
+
+    // -----------------------------------------------------------------------
+    // Public data types and callback interfaces
+    // -----------------------------------------------------------------------
+
+    /** Proxy item subclass family. */
+    public enum ItemKind {
+        ITEM,
+        BLOCK_ITEM,
+        ARMOR
+    }
+
+    /** Callback returning stored energy (unsigned 64-bit) for a powered proxy item stack. */
+    public interface EnergyProvider {
+        long getStoredEnergy(int defId, Object stack);
+    }
+
+    /** Callback receiving {@code use} / {@code useOn} invocations alongside {@code HOOK_ITEM_ACTION}. */
+    public interface ItemActionHandler {
+        /** Returns {@code OUT_*} flags ({@code OUT_CANCEL_INTERACT}, {@code OUT_CANCEL_EVENT}, or {@code 0}). */
+        int onItemAction(ItemActionEvent event);
+    }
+
+    /** Typed receiver for {@link #applyPropertiesToTarget(PropertiesTarget, ItemDef88, int)}. */
+    public interface PropertiesTarget {
+        void durability(int maxDamage);
+        void stacksTo(int maxStack);
+        void rarity(int ordinal, String name);
+        void enchantable(int enchantability);
+        void fireResistant();
+        void glintOverride(boolean glint);
+        void attributeModifiers(List<AttributeSpec> attributes);
+        void tool(ToolSpec tool);
+        void food(FoodSpec food);
+        void equippable(EquippableSpec equippable);
+    }
+
+    /** Immutable event passed to {@link ItemActionHandler}. */
+    public static final class ItemActionEvent {
+        public final int defId;
+        public final long idHash;
+        public final int actionKind;
+        public final Object level;
+        public final Object player;
+        public final Object hand;
+        public final Object stack;
+        public final Object useOnContext;
+        public final int x;
+        public final int y;
+        public final int z;
+        public final int side;
+        public final int versionTag;
+
+        public ItemActionEvent(
+                int defId, long idHash, int actionKind, Object level, Object player, Object hand,
+                Object stack, Object useOnContext, int x, int y, int z, int side, int versionTag) {
+            this.defId = defId;
+            this.idHash = idHash;
+            this.actionKind = actionKind;
+            this.level = level;
+            this.player = player;
+            this.hand = hand;
+            this.stack = stack;
+            this.useOnContext = useOnContext;
+            this.x = x;
+            this.y = y;
+            this.z = z;
+            this.side = side;
+            this.versionTag = versionTag;
+        }
+    }
+
+    /** One resolved attribute modifier entry for {@code DataComponents.ATTRIBUTE_MODIFIERS}. */
+    public static final class AttributeSpec {
+        public final String attribute;
+        public final String modifierPath;
+        public final float amount;
+        public final String slotGroup;
+
+        public AttributeSpec(String attribute, String modifierPath, float amount, String slotGroup) {
+            this.attribute = attribute;
+            this.modifierPath = modifierPath;
+            this.amount = amount;
+            this.slotGroup = slotGroup;
+        }
+    }
+
+    /** Resolved {@code DataComponents.TOOL} specification. */
+    public static final class ToolSpec {
+        public final float miningSpeed;
+        public final int harvestTier;
+        public final int damagePerBlock;
+        public final boolean canDestroyBlocksInCreative;
+
+        public ToolSpec(float miningSpeed, int harvestTier, int damagePerBlock, boolean canDestroyBlocksInCreative) {
+            this.miningSpeed = miningSpeed;
+            this.harvestTier = harvestTier;
+            this.damagePerBlock = damagePerBlock;
+            this.canDestroyBlocksInCreative = canDestroyBlocksInCreative;
+        }
+    }
+
+    /** Resolved {@code DataComponents.FOOD} specification. */
+    public static final class FoodSpec {
+        public final int nutrition;
+        public final float saturationModifier;
+        public final float effectiveSaturation;
+        public final boolean canAlwaysEat;
+
+        public FoodSpec(int nutrition, float saturationModifier, float effectiveSaturation, boolean canAlwaysEat) {
+            this.nutrition = nutrition;
+            this.saturationModifier = saturationModifier;
+            this.effectiveSaturation = effectiveSaturation;
+            this.canAlwaysEat = canAlwaysEat;
+        }
+    }
+
+    /** Resolved armor / {@code DataComponents.EQUIPPABLE} specification. */
+    public static final class EquippableSpec {
+        public final int armorSlot;
+        public final String slotName;
+        public final int armorType17;
+        public final String namespace;
+        public final String assetName;
+        public final float defense;
+        public final float toughness;
+        public final float knockbackResistance;
+
+        public EquippableSpec(
+                int armorSlot, String slotName, int armorType17, String namespace, String assetName,
+                float defense, float toughness, float knockbackResistance) {
+            this.armorSlot = armorSlot;
+            this.slotName = slotName;
+            this.armorType17 = armorType17;
+            this.namespace = namespace;
+            this.assetName = assetName;
+            this.defense = defense;
+            this.toughness = toughness;
+            this.knockbackResistance = knockbackResistance;
+        }
+    }
+
+    /** Complete immutable projection of all 88 bytes of {@link ItemDef88} for one Minecraft version. */
+    public static final class BoundItemSpec {
+        public final ItemDef88 source;
+        public final int mcCode;
+        public final int effectiveMaxStack;
+        public final int effectiveMaxDamage;
+        public final long durabilityUnsigned;
+        public final int enchantability;
+        public final int rarity;
+        public final String rarityName;
+        public final int category;
+        public final int harvestTier;
+        public final int armorSlot;
+        public final boolean fireproof;
+        public final boolean glint;
+        public final boolean stackableMeta;
+        public final boolean hasEnergyBar;
+        public final long energyCap;
+        public final int blockId;
+        public final int modelId;
+        public final int tabId;
+        public final int reserved54;
+        public final int reserved84;
+        public final List<AttributeSpec> attributes;
+        public final ToolSpec tool;
+        public final FoodSpec food;
+        public final EquippableSpec equippable;
+        public final boolean usesEquippableComponent;
+        public final boolean usesArmorSubclass;
+
+        BoundItemSpec(
+                ItemDef88 source, int mcCode, int effectiveMaxStack, int effectiveMaxDamage,
+                long durabilityUnsigned, int enchantability, int rarity, String rarityName,
+                int category, int harvestTier, int armorSlot, boolean fireproof, boolean glint,
+                boolean stackableMeta, boolean hasEnergyBar, long energyCap,
+                int blockId, int modelId, int tabId, int reserved54, int reserved84,
+                List<AttributeSpec> attributes, ToolSpec tool, FoodSpec food,
+                EquippableSpec equippable, boolean usesEquippableComponent, boolean usesArmorSubclass) {
+            this.source = source;
+            this.mcCode = mcCode;
+            this.effectiveMaxStack = effectiveMaxStack;
+            this.effectiveMaxDamage = effectiveMaxDamage;
+            this.durabilityUnsigned = durabilityUnsigned;
+            this.enchantability = enchantability;
+            this.rarity = rarity;
+            this.rarityName = rarityName;
+            this.category = category;
+            this.harvestTier = harvestTier;
+            this.armorSlot = armorSlot;
+            this.fireproof = fireproof;
+            this.glint = glint;
+            this.stackableMeta = stackableMeta;
+            this.hasEnergyBar = hasEnergyBar;
+            this.energyCap = energyCap;
+            this.blockId = blockId;
+            this.modelId = modelId;
+            this.tabId = tabId;
+            this.reserved54 = reserved54;
+            this.reserved84 = reserved84;
+            this.attributes = attributes;
+            this.tool = tool;
+            this.food = food;
+            this.equippable = equippable;
+            this.usesEquippableComponent = usesEquippableComponent;
+            this.usesArmorSubclass = usesArmorSubclass;
+        }
+    }
+
+    /** Immutable configuration for {@link #generate(ItemSpec)}. */
+    public static final class ItemSpec {
+        public final int mcCode;
+        public final ItemKind kind;
+        public final String className;
+        public final ItemSymbols symbols;
+
+        private ItemSpec(Builder b) {
+            this.mcCode = b.mcCode;
+            this.kind = b.kind;
+            this.className = b.className != null ? b.className
+                    : (b.kind == ItemKind.BLOCK_ITEM ? defaultBlockItemClassName(b.mcCode)
+                            : (b.kind == ItemKind.ARMOR && b.mcCode != MC_26_1_2
+                                    ? defaultArmorClassName(b.mcCode)
+                                    : defaultClassName(b.mcCode)));
+            this.symbols = b.symbols != null ? b.symbols : ItemSymbols.forVersion(b.mcCode, null);
+        }
+
+        public static Builder builder(int mcCode) {
+            return new Builder(mcCode);
+        }
+
+        public static final class Builder {
+            private final int mcCode;
+            private ItemKind kind = ItemKind.ITEM;
+            private String className;
+            private ItemSymbols symbols;
+
+            private Builder(int mcCode) {
+                this.mcCode = mcCode;
+            }
+
+            public Builder kind(ItemKind kind) {
+                this.kind = Objects.requireNonNull(kind, "kind");
+                return this;
+            }
+
+            public Builder className(String className) {
+                this.className = className;
+                return this;
+            }
+
+            public Builder symbols(ItemSymbols symbols) {
+                this.symbols = symbols;
+                return this;
+            }
+
+            public ItemSpec build() {
+                return new ItemSpec(this);
+            }
+        }
+    }
+
+    /** Resolved JVM internal class and method names for proxy item bytecode emission. */
+    public static final class ItemSymbols {
+        public final String item;
+        public final String blockItem;
+        public final String itemProperties;
+        public final String itemStack;
+        public final String block;
+        public final String blockState;
+        public final String level;
+        public final String player;
+        public final String interactionHand;
+        public final String useOnContext;
+        public final String interactionResult;
+        public final String interactionResultHolder121;
+        public final String armorItem121;
+        public final String holder121;
+        public final String armorType121;
+        public final String world17;
+        public final String armorItem17;
+        public final String armorMaterial17;
+
+        public final String mIsFoil;
+        public final String mIsBarVisible;
+        public final String mGetBarWidth;
+        public final String mGetBarColor;
+        public final String mGetDestroySpeed;
+        public final String mGetEnchantmentValue;
+        public final String mUse;
+        public final String mUseOn;
+        public final String mArmorDefense121;
+        public final String mArmorToughness121;
+
+        private ItemSymbols(Builder b) {
+            this.item = b.item;
+            this.blockItem = b.blockItem;
+            this.itemProperties = b.itemProperties;
+            this.itemStack = b.itemStack;
+            this.block = b.block;
+            this.blockState = b.blockState;
+            this.level = b.level;
+            this.player = b.player;
+            this.interactionHand = b.interactionHand;
+            this.useOnContext = b.useOnContext;
+            this.interactionResult = b.interactionResult;
+            this.interactionResultHolder121 = b.interactionResultHolder121;
+            this.armorItem121 = b.armorItem121;
+            this.holder121 = b.holder121;
+            this.armorType121 = b.armorType121;
+            this.world17 = b.world17;
+            this.armorItem17 = b.armorItem17;
+            this.armorMaterial17 = b.armorMaterial17;
+            this.mIsFoil = b.mIsFoil;
+            this.mIsBarVisible = b.mIsBarVisible;
+            this.mGetBarWidth = b.mGetBarWidth;
+            this.mGetBarColor = b.mGetBarColor;
+            this.mGetDestroySpeed = b.mGetDestroySpeed;
+            this.mGetEnchantmentValue = b.mGetEnchantmentValue;
+            this.mUse = b.mUse;
+            this.mUseOn = b.mUseOn;
+            this.mArmorDefense121 = b.mArmorDefense121;
+            this.mArmorToughness121 = b.mArmorToughness121;
+        }
+
+        /** Resolves default verified symbols for {@code mcCode}, overlaid by {@code st} when non-null. */
+        public static ItemSymbols forVersion(int mcCode, SymbolTable st) {
+            Builder b = new Builder();
+            if (mcCode == MC_1_7_10) {
+                b.item = symClass(st, "net/minecraft/item/Item", "adb");
+                b.blockItem = symClass(st, "net/minecraft/item/ItemBlock", "abh");
+                b.itemStack = symClass(st, "net/minecraft/item/ItemStack", "add");
+                b.block = symClass(st, "net/minecraft/block/Block", "aji");
+                b.world17 = symClass(st, "net/minecraft/world/World", "ahb");
+                b.player = symClass(st, "net/minecraft/entity/player/EntityPlayer", "yz");
+                b.armorItem17 = symClass(st, "net/minecraft/item/ItemArmor", "abb");
+                b.armorMaterial17 = symClass(st, "net/minecraft/item/ItemArmor$ArmorMaterial", "abd");
+                b.mIsFoil = "e";
+                b.mGetDestroySpeed = "a";
+                b.mGetEnchantmentValue = "c";
+                b.mUse = "a";
+                b.mUseOn = "a";
+                return new ItemSymbols(b);
+            }
+            boolean is121 = (mcCode == MC_1_21_1);
+            String mItem = "net/minecraft/world/item/Item";
+            b.item = symClass(st, mItem, is121 ? "cul" : mItem);
+            b.blockItem = symClass(st, "net/minecraft/world/item/BlockItem",
+                    is121 ? "cso" : "net/minecraft/world/item/BlockItem");
+            b.itemProperties = symClass(st, mItem + "$Properties", is121 ? "cul$a" : mItem + "$Properties");
+            b.itemStack = symClass(st, "net/minecraft/world/item/ItemStack",
+                    is121 ? "cuq" : "net/minecraft/world/item/ItemStack");
+            b.block = symClass(st, "net/minecraft/world/level/block/Block",
+                    is121 ? "dfy" : "net/minecraft/world/level/block/Block");
+            b.blockState = symClass(st, "net/minecraft/world/level/block/state/BlockState",
+                    is121 ? "dtc" : "net/minecraft/world/level/block/state/BlockState");
+            b.level = symClass(st, "net/minecraft/world/level/Level",
+                    is121 ? "dcw" : "net/minecraft/world/level/Level");
+            b.player = symClass(st, "net/minecraft/world/entity/player/Player",
+                    is121 ? "cmx" : "net/minecraft/world/entity/player/Player");
+            b.interactionHand = symClass(st, "net/minecraft/world/InteractionHand",
+                    is121 ? "bqq" : "net/minecraft/world/InteractionHand");
+            b.useOnContext = symClass(st, "net/minecraft/world/item/context/UseOnContext",
+                    is121 ? "cyf" : "net/minecraft/world/item/context/UseOnContext");
+            b.interactionResult = symClass(st, "net/minecraft/world/InteractionResult",
+                    is121 ? "bqr" : "net/minecraft/world/InteractionResult");
+            b.interactionResultHolder121 = symClass(st, "net/minecraft/world/InteractionResultHolder", "bqs");
+            b.armorItem121 = symClass(st, "net/minecraft/world/item/ArmorItem", "csf");
+            b.holder121 = symClass(st, "net/minecraft/core/Holder", "jm");
+            b.armorType121 = symClass(st, "net/minecraft/world/item/ArmorItem$Type", "csf$a");
+
+            b.mIsFoil = symMethod(st, mItem, "isFoil",
+                    "(Lnet/minecraft/world/item/ItemStack;)Z", is121 ? "d_" : "isFoil");
+            b.mIsBarVisible = symMethod(st, mItem, "isBarVisible",
+                    "(Lnet/minecraft/world/item/ItemStack;)Z", is121 ? "d" : "isBarVisible");
+            b.mGetBarWidth = symMethod(st, mItem, "getBarWidth",
+                    "(Lnet/minecraft/world/item/ItemStack;)I", is121 ? "e" : "getBarWidth");
+            b.mGetBarColor = symMethod(st, mItem, "getBarColor",
+                    "(Lnet/minecraft/world/item/ItemStack;)I", is121 ? "f" : "getBarColor");
+            b.mGetDestroySpeed = symMethod(st, mItem, "getDestroySpeed",
+                    "(Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/level/block/state/BlockState;)F",
+                    is121 ? "a" : "getDestroySpeed");
+            b.mGetEnchantmentValue = is121 ? symMethod(st, mItem, "getEnchantmentValue", "()I", "g") : null;
+            b.mUse = is121
+                    ? symMethod(st, mItem, "use",
+                            "(Lnet/minecraft/world/level/Level;Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/InteractionHand;)Lnet/minecraft/world/InteractionResultHolder;", "a")
+                    : symMethod(st, mItem, "use",
+                            "(Lnet/minecraft/world/level/Level;Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/InteractionHand;)Lnet/minecraft/world/InteractionResult;", "use");
+            b.mUseOn = symMethod(st, mItem, "useOn",
+                    "(Lnet/minecraft/world/item/context/UseOnContext;)Lnet/minecraft/world/InteractionResult;",
+                    is121 ? "a" : "useOn");
+            b.mArmorDefense121 = "k";
+            b.mArmorToughness121 = "l";
+            return new ItemSymbols(b);
+        }
+
+        public Builder toBuilder() {
+            Builder b = new Builder();
+            b.item = item; b.blockItem = blockItem; b.itemProperties = itemProperties;
+            b.itemStack = itemStack; b.block = block; b.blockState = blockState;
+            b.level = level; b.player = player; b.interactionHand = interactionHand;
+            b.useOnContext = useOnContext; b.interactionResult = interactionResult;
+            b.interactionResultHolder121 = interactionResultHolder121;
+            b.armorItem121 = armorItem121; b.holder121 = holder121; b.armorType121 = armorType121;
+            b.world17 = world17; b.armorItem17 = armorItem17; b.armorMaterial17 = armorMaterial17;
+            b.mIsFoil = mIsFoil; b.mIsBarVisible = mIsBarVisible; b.mGetBarWidth = mGetBarWidth;
+            b.mGetBarColor = mGetBarColor; b.mGetDestroySpeed = mGetDestroySpeed;
+            b.mGetEnchantmentValue = mGetEnchantmentValue; b.mUse = mUse; b.mUseOn = mUseOn;
+            b.mArmorDefense121 = mArmorDefense121; b.mArmorToughness121 = mArmorToughness121;
+            return b;
+        }
+
+        public static final class Builder {
+            String item, blockItem, itemProperties, itemStack, block, blockState, level, player;
+            String interactionHand, useOnContext, interactionResult, interactionResultHolder121;
+            String armorItem121, holder121, armorType121, world17, armorItem17, armorMaterial17;
+            String mIsFoil, mIsBarVisible, mGetBarWidth, mGetBarColor, mGetDestroySpeed;
+            String mGetEnchantmentValue, mUse, mUseOn, mArmorDefense121, mArmorToughness121;
+
+            public Builder item(String v) { this.item = toInternal(v); return this; }
+            public Builder blockItem(String v) { this.blockItem = toInternal(v); return this; }
+            public Builder itemProperties(String v) { this.itemProperties = toInternal(v); return this; }
+            public Builder itemStack(String v) { this.itemStack = toInternal(v); return this; }
+            public Builder block(String v) { this.block = toInternal(v); return this; }
+            public Builder blockState(String v) { this.blockState = toInternal(v); return this; }
+            public Builder level(String v) { this.level = toInternal(v); return this; }
+            public Builder player(String v) { this.player = toInternal(v); return this; }
+            public Builder interactionHand(String v) { this.interactionHand = toInternal(v); return this; }
+            public Builder useOnContext(String v) { this.useOnContext = toInternal(v); return this; }
+            public Builder interactionResult(String v) { this.interactionResult = toInternal(v); return this; }
+            public Builder interactionResultHolder121(String v) { this.interactionResultHolder121 = toInternal(v); return this; }
+            public Builder armorItem121(String v) { this.armorItem121 = toInternal(v); return this; }
+            public Builder holder121(String v) { this.holder121 = toInternal(v); return this; }
+            public Builder armorType121(String v) { this.armorType121 = toInternal(v); return this; }
+            public Builder world17(String v) { this.world17 = toInternal(v); return this; }
+            public Builder armorItem17(String v) { this.armorItem17 = toInternal(v); return this; }
+            public Builder armorMaterial17(String v) { this.armorMaterial17 = toInternal(v); return this; }
+
+            public ItemSymbols build() {
+                return new ItemSymbols(this);
+            }
+        }
+    }
+}

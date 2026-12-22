@@ -1,0 +1,4010 @@
+package com.marrow.hostcore;
+
+import com.marrow.bridge.MarrowBridge;
+import java.io.ByteArrayOutputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.lang.reflect.Array;
+import java.lang.reflect.Field;
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+import java.lang.reflect.Proxy;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
+
+/**
+ * Pure Java 8 JVMS-4.1 bytecode subclass generator and runtime dispatch helper for Marrow proxy
+ * blocks across Minecraft 1.7.10, 1.21.1, and 26.1.2.
+ *
+ * <p>Emits Java 8 (major version {@code 52}, minor {@code 0}) classfiles with verified
+ * {@code StackMapTable} attributes and zero dependency on ASM, Mixin, or {@code java.lang.classfile}.
+ *
+ * <p>Generated classes:
+ * <ul>
+ *   <li>{@code com/marrow/generated/ProxyBlock_26_1_2} and {@code ProxyBlock_1_21_1}: extend
+ *       {@code Block}, implement {@code WorldlyContainerHolder}, and additionally implement
+ *       {@code SimpleWaterloggedBlock} (plus {@code getFluidState}) when waterlogging is enabled.</li>
+ *   <li>{@code com/marrow/generated/ProxyBlock_1_7_10}: extends {@code Block} ({@code aji}) and
+ *       implements {@code ITileEntityProvider} ({@code akw}), pairing with
+ *       {@code com/marrow/generated/ProxyTile_1_7_10} (extending {@code TileEntity} {@code aor} and
+ *       implementing {@code ISidedInventory} {@code rl}).</li>
+ * </ul>
+ */
+public final class ProxyBlockFactory {
+    /** Packed Minecraft version tag for 1.7.10. */
+    public static final int MC_1_7_10 = HostAbi.MC_1_7_10;
+    /** Packed Minecraft version tag for 1.21.1. */
+    public static final int MC_1_21_1 = HostAbi.MC_1_21_1;
+    /** Packed Minecraft version tag for 26.1.2. */
+    public static final int MC_26_1_2 = HostAbi.MC_26_1_2;
+
+    /** Classfile major version emitted by this factory (Java SE 8 = 52). */
+    public static final int CLASS_MAJOR_JAVA_8 = 52;
+    /** Internal package prefix for generated proxy classes. */
+    public static final String GENERATED_PACKAGE = "com/marrow/generated/";
+    /** Public final instance field storing the Marrow block definition index. */
+    public static final String FIELD_DEF_ID = "marrowDefId";
+
+    /** {@code MarrowBridge.interactionResult} code for {@code CONSUME}. */
+    public static final int INTERACT_CODE_CONSUME = 0;
+    /** {@code MarrowBridge.interactionResult} code for {@code FAIL}. */
+    public static final int INTERACT_CODE_FAIL = 1;
+    /** {@code MarrowBridge.interactionResult} code for {@code InteractionResult.SUCCESS}. */
+    public static final int INTERACT_CODE_SUCCESS = 2;
+    /** {@code MarrowBridge.interactionResult} code for {@code ItemInteractionResult.SUCCESS}. */
+    public static final int INTERACT_CODE_ITEM_SUCCESS = 3;
+
+    // BlockDef.flags (packages/game/content/defs.blood)
+    public static final int BLK_REQUIRES_TOOL = 1 << 0;
+    public static final int BLK_OPAQUE = 1 << 1;
+    public static final int BLK_TICKLESS = 1 << 2;
+    public static final int BLK_REPLACEABLE = 1 << 3;
+    public static final int BLK_WATERLOGGABLE = 1 << 4;
+    public static final int BLK_SUB_BOX_SHAPE = 1 << 5;
+    public static final int BLK_EMITS_REDSTONE = 1 << 6;
+
+    // BlockDef.state_bits (packages/game/content/defs.blood)
+    public static final int STATE_FACING = 1 << 0;
+    public static final int STATE_LIT = 1 << 1;
+    public static final int STATE_TIER = 1 << 2;
+    public static final int STATE_AXIS = 1 << 3;
+    public static final int STATE_OPEN = 1 << 4;
+    public static final int STATE_POWERED = 1 << 5;
+    public static final int STATE_WATERLOGGED = 1 << 6;
+    public static final int STATE_ACTIVE = 1 << 7;
+    public static final int STATE_FACING_6 = 1 << 8;
+
+    // StatePropSpec.kind (packages/game/content/defs.blood)
+    public static final int PROP_BOOL = 0;
+    public static final int PROP_INT = 1;
+    public static final int PROP_ENUM = 2;
+    public static final int PROP_DIR = 3;
+    public static final int PROP_AXIS = 4;
+
+    // MCNT v1 / MBSP v1 constants (packages/game/content/{lib,defs,codec}.blood)
+    public static final int MCNT_MAGIC = ItemDef88.MCNT_MAGIC;
+    public static final int MCNT_VERSION = ItemDef88.MCNT_VERSION;
+    public static final int MCNT_HEADER_BYTES = ItemDef88.MCNT_HEADER_BYTES;
+    public static final int MCNT_DIR_ENTRY_BYTES = ItemDef88.MCNT_DIR_ENTRY_BYTES;
+    public static final int MCNT_TABLE_COUNT = ItemDef88.MCNT_TABLE_COUNT;
+    public static final int MCNT_HEADER_AND_DIR_BYTES = ItemDef88.MCNT_HEADER_AND_DIR_BYTES;
+    public static final int MCNT_FLAG_BLOCK_SHAPES_V2 = Msh2ShapeReader.MCNT_FLAG_BLOCK_SHAPES_V2;
+    public static final int MCNT_FLAG_BLOCK_STATE_PROPS = 1 << 3;
+    public static final int TBL_BLOCK = 0;
+    public static final int TBL_ITEM = 1;
+    public static final int TBL_STATE_PROP = 15;
+    public static final int STRIDE_BLOCK = 48;
+    public static final int STRIDE_STATE_PROP = 32;
+    public static final int MBSP_MAGIC = 0x5053424D;
+    public static final int MBSP_HEADER_BYTES = 16;
+    public static final int MBSP_ENTRY_BYTES = 8;
+    public static final int MBSP_INDEX_BYTES = 4;
+    public static final int MBSP_MAX_INDEX_COUNT = 65535;
+    public static final int MBSP_MAX_BLOCK_PROPS = 255;
+
+    private static final int MCNT_MSH2_DIR_EXT_OFF = MCNT_HEADER_BYTES + TBL_ITEM * MCNT_DIR_ENTRY_BYTES + 12;
+    private static final int MCNT_MBSP_DIR_EXT_OFF = MCNT_HEADER_BYTES + TBL_STATE_PROP * MCNT_DIR_ENTRY_BYTES + 12;
+    private static final String[] EMPTY_STRINGS = new String[0];
+    private static final int[] EMPTY_INTS = new int[0];
+    private static final StatePropDef[] EMPTY_PROPS = new StatePropDef[0];
+    private static final double[][] FULL_CUBE_BLOCK = new double[][] { { 0.0, 0.0, 0.0, 1.0, 1.0, 1.0 } };
+
+    static final String INTERNAL_BRIDGE = "com/marrow/bridge/MarrowBridge";
+    static final String INTERNAL_FACTORY = "com/marrow/hostcore/ProxyBlockFactory";
+
+    // Runtime state (thread-safe; reset via resetRuntimeStateForTest).
+    private static final ThreadLocal<Integer> PENDING_DEF_ID = new ThreadLocal<Integer>();
+    private static final ConcurrentHashMap<Integer, BlockStateSpec> BLOCK_STATES =
+            new ConcurrentHashMap<Integer, BlockStateSpec>();
+    private static final ConcurrentHashMap<Integer, Boolean> ANALOG_SIGNALS =
+            new ConcurrentHashMap<Integer, Boolean>();
+    private static final ConcurrentHashMap<String, Class<?>> ENUM_CACHE =
+            new ConcurrentHashMap<String, Class<?>>();
+    private static final ConcurrentHashMap<Long, Object> SHAPE_CACHE =
+            new ConcurrentHashMap<Long, Object>();
+    private static final AtomicInteger MSH2_GENERATION = new AtomicInteger(1);
+    private static volatile int cachedShapeGen = 0;
+
+    private static volatile Msh2ShapeReader shapeReader;
+    private static volatile PortMirrorContainer.Store portStore;
+    private static volatile PropertyResolver propertyResolver;
+    private static volatile ShapeBuilder shapeBuilder;
+    private static volatile PlacementHandler placementHandler;
+    private static volatile PosResolver posResolver;
+    private static volatile StackCodec stackCodec;
+    private static volatile StateExtractor stateExtractor;
+    private static volatile FluidHandler fluidHandler;
+    private static volatile TileEntityFactory17 tileEntityFactory17;
+    private static volatile Class<?> cachedTileClass17;
+
+    private ProxyBlockFactory() {}
+
+    /** Returns the canonical version suffix used in generated proxy class names. */
+    public static String versionSuffix(int mcCode) {
+        if (mcCode == MC_1_7_10) {
+            return "1_7_10";
+        }
+        if (mcCode == MC_1_21_1) {
+            return "1_21_1";
+        }
+        if (mcCode == MC_26_1_2) {
+            return "26_1_2";
+        }
+        return Integer.toString(mcCode);
+    }
+
+    /** Returns the default JVM internal name {@code com/marrow/generated/ProxyBlock_<ver>}. */
+    public static String defaultClassName(int mcCode) {
+        return GENERATED_PACKAGE + "ProxyBlock_" + versionSuffix(mcCode);
+    }
+
+    /** Returns the default JVM internal name for the passive 1.7.10 {@code ISidedInventory} tile entity. */
+    public static String defaultTileClassName17() {
+        return GENERATED_PACKAGE + "ProxyTile_1_7_10";
+    }
+
+    /** Generates a proxy block classfile for {@code mcCode} using built-in symbol defaults. */
+    public static byte[] generate(int mcCode, boolean waterlogged) {
+        return generate(BlockSpec.builder(mcCode).waterlogged(waterlogged).build());
+    }
+
+    /** Generates a proxy block classfile for {@code mcCode}, resolving symbols through {@code symbols}. */
+    public static byte[] generate(int mcCode, SymbolTable symbols, boolean waterlogged) {
+        return generate(BlockSpec.builder(mcCode)
+                .symbols(BlockSymbols.forVersion(mcCode, symbols))
+                .waterlogged(waterlogged)
+                .build());
+    }
+
+    /** Generates a JVMS-4.1 Java 8 (major 52) proxy block classfile from {@code spec}. */
+    public static byte[] generate(BlockSpec spec) {
+        Objects.requireNonNull(spec, "spec");
+        if (spec.mcCode == MC_1_7_10) {
+            return generateBlock17(spec);
+        }
+        return generateBlockModern(spec);
+    }
+
+    /** Generates the passive 1.7.10 {@code TileEntity} subclass implementing {@code ISidedInventory}. */
+    public static byte[] generatePassiveTile17(SymbolTable symbols) {
+        return generatePassiveTile17(defaultTileClassName17(), BlockSymbols.forVersion(MC_1_7_10, symbols));
+    }
+
+    /** Generates a passive 1.7.10 {@code TileEntity} subclass implementing {@code ISidedInventory}. */
+    public static byte[] generatePassiveTile17(String internalName, BlockSymbols s) {
+        Objects.requireNonNull(internalName, "internalName");
+        Objects.requireNonNull(s, "symbols");
+        String self = toInternal(internalName);
+        ClassWriter8 cw = new ClassWriter8(self, s.tileEntity17, new String[] { s.sidedInventory17 },
+                ClassWriter8.ACC_PUBLIC | ClassWriter8.ACC_SUPER);
+        cw.addField(ClassWriter8.ACC_PUBLIC | ClassWriter8.ACC_FINAL, FIELD_DEF_ID, "I");
+
+        // public <init>()V -> super(); this.marrowDefId = 0;
+        CodeBuilder8 c0 = cw.method(ClassWriter8.ACC_PUBLIC, "<init>", "()V");
+        c0.aload(0).invokespecial(s.tileEntity17, "<init>", "()V")
+                .aload(0).iconst(0).putfield(self, FIELD_DEF_ID, "I").vreturn().finish();
+
+        // public <init>(I)V -> super(); this.marrowDefId = defId;
+        CodeBuilder8 c1 = cw.method(ClassWriter8.ACC_PUBLIC, "<init>", "(I)V");
+        c1.aload(0).invokespecial(s.tileEntity17, "<init>", "()V")
+                .aload(0).iload(1).putfield(self, FIELD_DEF_ID, "I").vreturn().finish();
+
+        // public void updateEntity() -> no-op passive tile
+        CodeBuilder8 upd = cw.method(ClassWriter8.ACC_PUBLIC, s.mTileUpdate17, "()V");
+        upd.vreturn().finish();
+
+        String isDesc = "L" + s.itemStack + ";";
+        String plDesc = "L" + s.player + ";";
+
+        // ISidedInventory: getSlotsForFace(int) -> int[]
+        cw.method(ClassWriter8.ACC_PUBLIC, s.mSidedSlots17, "(I)[I")
+                .aload(0).aload(0).getfield(self, FIELD_DEF_ID, "I").iload(1)
+                .invokestatic(INTERNAL_FACTORY, "tile17SlotsForFace", "(Ljava/lang/Object;II)[I")
+                .areturn().finish();
+
+        // ISidedInventory: canInsertItem(int, ItemStack, int) -> boolean
+        cw.method(ClassWriter8.ACC_PUBLIC, s.mSidedCanInsert17, "(I" + isDesc + "I)Z")
+                .aload(0).aload(0).getfield(self, FIELD_DEF_ID, "I").iload(1).aload(2).iload(3)
+                .invokestatic(INTERNAL_FACTORY, "tile17CanInsert", "(Ljava/lang/Object;IILjava/lang/Object;I)Z")
+                .ireturn().finish();
+
+        // ISidedInventory: canExtractItem(int, ItemStack, int) -> boolean
+        cw.method(ClassWriter8.ACC_PUBLIC, s.mSidedCanExtract17, "(I" + isDesc + "I)Z")
+                .aload(0).aload(0).getfield(self, FIELD_DEF_ID, "I").iload(1).aload(2).iload(3)
+                .invokestatic(INTERNAL_FACTORY, "tile17CanExtract", "(Ljava/lang/Object;IILjava/lang/Object;I)Z")
+                .ireturn().finish();
+
+        // IInventory: getSizeInventory() -> int
+        cw.method(ClassWriter8.ACC_PUBLIC, s.mInvSize17, "()I")
+                .aload(0).aload(0).getfield(self, FIELD_DEF_ID, "I")
+                .invokestatic(INTERNAL_FACTORY, "tile17Size", "(Ljava/lang/Object;I)I")
+                .ireturn().finish();
+
+        // IInventory: getStackInSlot(int) -> ItemStack
+        cw.method(ClassWriter8.ACC_PUBLIC, s.mInvGet17, "(I)" + isDesc)
+                .aload(0).aload(0).getfield(self, FIELD_DEF_ID, "I").iload(1)
+                .invokestatic(INTERNAL_FACTORY, "tile17GetStack", "(Ljava/lang/Object;II)Ljava/lang/Object;")
+                .checkcast(s.itemStack).areturn().finish();
+
+        // IInventory: decrStackSize(int, int) -> ItemStack
+        cw.method(ClassWriter8.ACC_PUBLIC, s.mInvDecr17, "(II)" + isDesc)
+                .aload(0).aload(0).getfield(self, FIELD_DEF_ID, "I").iload(1).iload(2)
+                .invokestatic(INTERNAL_FACTORY, "tile17DecrStack", "(Ljava/lang/Object;III)Ljava/lang/Object;")
+                .checkcast(s.itemStack).areturn().finish();
+
+        // IInventory: getStackInSlotOnClosing(int) -> ItemStack
+        cw.method(ClassWriter8.ACC_PUBLIC, s.mInvClosing17, "(I)" + isDesc)
+                .aload(0).aload(0).getfield(self, FIELD_DEF_ID, "I").iload(1)
+                .invokestatic(INTERNAL_FACTORY, "tile17RemoveClosing", "(Ljava/lang/Object;II)Ljava/lang/Object;")
+                .checkcast(s.itemStack).areturn().finish();
+
+        // IInventory: setInventorySlotContents(int, ItemStack) -> void
+        cw.method(ClassWriter8.ACC_PUBLIC, s.mInvSet17, "(I" + isDesc + ")V")
+                .aload(0).aload(0).getfield(self, FIELD_DEF_ID, "I").iload(1).aload(2)
+                .invokestatic(INTERNAL_FACTORY, "tile17SetStack", "(Ljava/lang/Object;IILjava/lang/Object;)V")
+                .vreturn().finish();
+
+        // IInventory: getInventoryName() -> String
+        cw.method(ClassWriter8.ACC_PUBLIC, s.mInvName17, "()Ljava/lang/String;")
+                .aload(0).getfield(self, FIELD_DEF_ID, "I")
+                .invokestatic(INTERNAL_FACTORY, "tile17Name", "(I)Ljava/lang/String;")
+                .areturn().finish();
+
+        // IInventory: hasCustomInventoryName() -> boolean
+        cw.method(ClassWriter8.ACC_PUBLIC, s.mInvHasCustomName17, "()Z")
+                .iconst(0).ireturn().finish();
+
+        // IInventory: getInventoryStackLimit() -> int
+        cw.method(ClassWriter8.ACC_PUBLIC, s.mInvStackLimit17, "()I")
+                .iconst(64).ireturn().finish();
+
+        // IInventory: markDirty() -> void
+        cw.method(ClassWriter8.ACC_PUBLIC, s.mInvMarkDirty17, "()V")
+                .aload(0).aload(0).getfield(self, FIELD_DEF_ID, "I")
+                .invokestatic(INTERNAL_FACTORY, "tile17MarkDirty", "(Ljava/lang/Object;I)V")
+                .vreturn().finish();
+
+        // IInventory: isUseableByPlayer(EntityPlayer) -> boolean
+        cw.method(ClassWriter8.ACC_PUBLIC, s.mInvUseable17, "(" + plDesc + ")Z")
+                .iconst(1).ireturn().finish();
+
+        // IInventory: openInventory() / closeInventory() -> void
+        cw.method(ClassWriter8.ACC_PUBLIC, s.mInvOpen17, "()V").vreturn().finish();
+        cw.method(ClassWriter8.ACC_PUBLIC, s.mInvClose17, "()V").vreturn().finish();
+
+        // IInventory: isItemValidForSlot(int, ItemStack) -> boolean
+        cw.method(ClassWriter8.ACC_PUBLIC, s.mInvValid17, "(I" + isDesc + ")Z")
+                .aload(0).aload(0).getfield(self, FIELD_DEF_ID, "I").iload(1).aload(2)
+                .invokestatic(INTERNAL_FACTORY, "tile17IsValid", "(Ljava/lang/Object;IILjava/lang/Object;)Z")
+                .ireturn().finish();
+
+        return cw.toByteArray();
+    }
+
+    /**
+     * Generates a Java 8 {@code enum} implementing Minecraft's {@code StringRepresentable} interface
+     * for {@link #PROP_ENUM} block-state properties declared in {@code TBL_STATE_PROP}.
+     */
+    public static byte[] generateStringRepresentableEnum(
+            String internalName,
+            String stringRepIface,
+            String getSerializedNameMethod,
+            String[] values) {
+        Objects.requireNonNull(internalName, "internalName");
+        Objects.requireNonNull(stringRepIface, "stringRepIface");
+        Objects.requireNonNull(getSerializedNameMethod, "getSerializedNameMethod");
+        if (values == null || values.length == 0) {
+            throw new IllegalArgumentException("enum property requires at least one value");
+        }
+        String self = toInternal(internalName);
+        String selfDesc = "L" + self + ";";
+        String arrDesc = "[" + selfDesc;
+        String iface = toInternal(stringRepIface);
+        ClassWriter8 cw = new ClassWriter8(self, "java/lang/Enum", new String[] { iface },
+                ClassWriter8.ACC_PUBLIC | ClassWriter8.ACC_FINAL | ClassWriter8.ACC_SUPER | ClassWriter8.ACC_ENUM);
+
+        String[] constNames = new String[values.length];
+        Map<String, Integer> seen = new HashMap<String, Integer>();
+        for (int i = 0; i < values.length; i++) {
+            String base = sanitizeEnumConst(values[i], i);
+            Integer prev = seen.get(base);
+            String cname;
+            if (prev == null) {
+                cname = base;
+                seen.put(base, Integer.valueOf(1));
+            } else {
+                int n = prev.intValue() + 1;
+                seen.put(base, Integer.valueOf(n));
+                cname = base + "_" + n;
+            }
+            constNames[i] = cname;
+            cw.addField(ClassWriter8.ACC_PUBLIC | ClassWriter8.ACC_STATIC
+                    | ClassWriter8.ACC_FINAL | ClassWriter8.ACC_ENUM, cname, selfDesc);
+        }
+        cw.addField(ClassWriter8.ACC_PRIVATE | ClassWriter8.ACC_FINAL, "serializedName", "Ljava/lang/String;");
+        cw.addField(ClassWriter8.ACC_PRIVATE | ClassWriter8.ACC_STATIC
+                | ClassWriter8.ACC_FINAL | ClassWriter8.ACC_SYNTHETIC, "$VALUES", arrDesc);
+
+        // private <init>(String name, int ordinal, String serialized)
+        cw.method(ClassWriter8.ACC_PRIVATE, "<init>", "(Ljava/lang/String;ILjava/lang/String;)V")
+                .aload(0).aload(1).iload(2)
+                .invokespecial("java/lang/Enum", "<init>", "(Ljava/lang/String;I)V")
+                .aload(0).aload(3).putfield(self, "serializedName", "Ljava/lang/String;")
+                .vreturn().finish();
+
+        // static <clinit>()V
+        CodeBuilder8 cl = cw.method(ClassWriter8.ACC_STATIC, "<clinit>", "()V");
+        for (int i = 0; i < values.length; i++) {
+            cl.newObj(self).dup().ldcString(constNames[i]).iconst(i).ldcString(values[i])
+                    .invokespecial(self, "<init>", "(Ljava/lang/String;ILjava/lang/String;)V")
+                    .putstatic(self, constNames[i], selfDesc);
+        }
+        cl.iconst(values.length).anewarray(self);
+        for (int i = 0; i < values.length; i++) {
+            cl.dup().iconst(i).getstatic(self, constNames[i], selfDesc).aastore();
+        }
+        cl.putstatic(self, "$VALUES", arrDesc).vreturn().finish();
+
+        // public static Self[] values()
+        cw.method(ClassWriter8.ACC_PUBLIC | ClassWriter8.ACC_STATIC, "values", "()" + arrDesc)
+                .getstatic(self, "$VALUES", arrDesc)
+                .invokevirtual(arrDesc, "clone", "()Ljava/lang/Object;")
+                .checkcast(arrDesc).areturn().finish();
+
+        // public static Self valueOf(String)
+        cw.method(ClassWriter8.ACC_PUBLIC | ClassWriter8.ACC_STATIC, "valueOf", "(Ljava/lang/String;)" + selfDesc)
+                .ldcClass(self).aload(0)
+                .invokestatic("java/lang/Enum", "valueOf", "(Ljava/lang/Class;Ljava/lang/String;)Ljava/lang/Enum;")
+                .checkcast(self).areturn().finish();
+
+        // public String getSerializedName()
+        cw.method(ClassWriter8.ACC_PUBLIC, getSerializedNameMethod, "()Ljava/lang/String;")
+                .aload(0).getfield(self, "serializedName", "Ljava/lang/String;")
+                .areturn().finish();
+
+        return cw.toByteArray();
+    }
+
+    /**
+     * Defines {@code bytecode} in a child {@link ClassLoader} of {@code parent}, delegating
+     * {@code com.marrow.hostcore.*} to this factory's loader so isolated game/test loaders can
+     * still link the runtime trampolines.
+     */
+    public static Class<?> defineClass(ClassLoader parent, final String name, final byte[] bytecode) {
+        Objects.requireNonNull(name, "name");
+        Objects.requireNonNull(bytecode, "bytecode");
+        final String binaryName = name.replace('/', '.');
+        final ClassLoader factoryLoader = ProxyBlockFactory.class.getClassLoader();
+        ClassLoader effectiveParent = parent != null ? parent : factoryLoader;
+        return new ProxyChildClassLoader(effectiveParent, factoryLoader).define(binaryName, bytecode);
+    }
+
+    /** Reusable defining loader that bridges {@code com.marrow.hostcore.*} to the hostcore loader. */
+    public static final class ProxyChildClassLoader extends ClassLoader {
+        private final ClassLoader hostcoreLoader;
+
+        public ProxyChildClassLoader(ClassLoader parent, ClassLoader hostcoreLoader) {
+            super(parent);
+            this.hostcoreLoader = hostcoreLoader;
+        }
+
+        /** Defines one generated class inside this loader. */
+        public Class<?> define(String binaryName, byte[] bytecode) {
+            return defineClass(binaryName, bytecode, 0, bytecode.length);
+        }
+
+        @Override
+        protected Class<?> findClass(String name) throws ClassNotFoundException {
+            if (hostcoreLoader != null && name.startsWith("com.marrow.hostcore.")) {
+                return hostcoreLoader.loadClass(name);
+            }
+            throw new ClassNotFoundException(name);
+        }
+    }
+
+    private static byte[] generateBlockModern(BlockSpec spec) {
+        BlockSymbols s = spec.symbols;
+        String self = toInternal(spec.className);
+        int tag = spec.mcCode;
+        boolean is121 = (tag == MC_1_21_1);
+
+        String[] ifaces = spec.waterlogged
+                ? new String[] { s.worldlyContainerHolder, s.simpleWaterloggedBlock }
+                : new String[] { s.worldlyContainerHolder };
+
+        ClassWriter8 cw = new ClassWriter8(self, s.block, ifaces,
+                ClassWriter8.ACC_PUBLIC | ClassWriter8.ACC_SUPER);
+        cw.addField(ClassWriter8.ACC_PUBLIC | ClassWriter8.ACC_FINAL, FIELD_DEF_ID, "I");
+
+        String propD = "L" + s.blockProperties + ";";
+        String stD = "L" + s.blockState + ";";
+        String posD = "L" + s.blockPos + ";";
+        String bgD = "L" + s.blockGetter + ";";
+        String laD = "L" + s.levelAccessor + ";";
+        String lvlD = "L" + s.level + ";";
+        String slD = "L" + s.serverLevel + ";";
+        String ccD = "L" + s.collisionContext + ";";
+        String vsD = "L" + s.voxelShape + ";";
+        String bldD = "L" + s.stateBuilder + ";";
+        String ctxD = "L" + s.blockPlaceContext + ";";
+        String fsD = "L" + s.fluidState + ";";
+        String wcD = "L" + s.worldlyContainer + ";";
+        String dirD = "L" + s.direction + ";";
+        String plD = "L" + s.player + ";";
+        String leD = "L" + s.livingEntity + ";";
+        String isD = "L" + s.itemStack + ";";
+        String handD = "L" + s.interactionHand + ";";
+        String bhrD = "L" + s.blockHitResult + ";";
+        String irD = "L" + s.interactionResult + ";";
+        String iirD = "L" + s.itemInteractionResult + ";";
+
+        // public <init>(BlockBehaviour$Properties, int)
+        CodeBuilder8 ctor = cw.method(ClassWriter8.ACC_PUBLIC, "<init>", "(" + propD + "I)V");
+        ctor.aload(0).aload(1).invokespecial(s.block, "<init>", "(" + propD + ")V")
+                .aload(0).iload(2).putfield(self, FIELD_DEF_ID, "I")
+                .vreturn().finish();
+
+        // protected void createBlockStateDefinition(StateDefinition$Builder)
+        cw.method(ClassWriter8.ACC_PROTECTED, s.mCreateStateDef, "(" + bldD + ")V")
+                .aload(0).aload(0).getfield(self, FIELD_DEF_ID, "I").aload(1).iconst(tag)
+                .invokestatic(INTERNAL_FACTORY, "initBlockState", "(Ljava/lang/Object;ILjava/lang/Object;I)V")
+                .vreturn().finish();
+
+        // public BlockState getStateForPlacement(BlockPlaceContext)
+        String placeDesc = "(" + ctxD + ")" + stD;
+        CodeBuilder8 place = cw.method(ClassWriter8.ACC_PUBLIC, s.mGetStateForPlacement, placeDesc);
+        Label placeNull = new Label();
+        place.aload(0).aload(1).invokespecial(s.block, s.mGetStateForPlacement, placeDesc)
+                .astore(2)
+                .aload(2).ifnull(placeNull)
+                .aload(0).aload(0).getfield(self, FIELD_DEF_ID, "I").aload(2).aload(1).iconst(tag)
+                .invokestatic(INTERNAL_FACTORY, "getStateForPlacement",
+                        "(Ljava/lang/Object;ILjava/lang/Object;Ljava/lang/Object;I)Ljava/lang/Object;")
+                .checkcast(s.blockState).areturn()
+                .bind(placeNull).aconstNull().areturn().finish();
+
+        // protected VoxelShape getShape(BlockState, BlockGetter, BlockPos, CollisionContext)
+        String shapeDesc = "(" + stD + bgD + posD + ccD + ")" + vsD;
+        emitShapeMethod(cw, self, s.block, s.voxelShape, s.mGetShape, shapeDesc,
+                Msh2ShapeReader.OUTLINE, tag);
+
+        // protected VoxelShape getCollisionShape(BlockState, BlockGetter, BlockPos, CollisionContext)
+        emitShapeMethod(cw, self, s.block, s.voxelShape, s.mGetCollisionShape, shapeDesc,
+                Msh2ShapeReader.COLLISION, tag);
+
+        // public VoxelShape marrowShape() (default outline shape convenience)
+        cw.method(ClassWriter8.ACC_PUBLIC, "marrowShape", "()" + vsD)
+                .aload(0).aload(0).getfield(self, FIELD_DEF_ID, "I")
+                .aconstNull().iconst(Msh2ShapeReader.OUTLINE).iconst(tag)
+                .invokestatic(INTERNAL_FACTORY, "resolveShape",
+                        "(Ljava/lang/Object;ILjava/lang/Object;II)Ljava/lang/Object;")
+                .checkcast(s.voxelShape).areturn().finish();
+
+        // public WorldlyContainer getContainer(BlockState, LevelAccessor, BlockPos)
+        String contDesc = "(" + stD + laD + posD + ")" + wcD;
+        CodeBuilder8 gc = cw.method(ClassWriter8.ACC_PUBLIC, s.mGetContainer, contDesc);
+        Label gcRet = new Label();
+        gc.aload(0).getfield(self, FIELD_DEF_ID, "I").aload(1).aload(2).aload(3)
+                .invokestatic(INTERNAL_BRIDGE, "getProxyContainer",
+                        "(ILjava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;")
+                .dup().ifnonnull(gcRet)
+                .pop()
+                .aload(0).aload(0).getfield(self, FIELD_DEF_ID, "I")
+                .aload(1).aload(2).aload(3).iconst(tag).ldcClass(s.worldlyContainer)
+                .invokestatic(INTERNAL_FACTORY, "getOrWrapContainer",
+                        "(Ljava/lang/Object;ILjava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;ILjava/lang/Class;)Ljava/lang/Object;")
+                .bind(gcRet).checkcast(s.worldlyContainer).areturn().finish();
+
+        if (spec.emitAnalogOutput) {
+            // protected boolean hasAnalogOutputSignal(BlockState)
+            cw.method(ClassWriter8.ACC_PROTECTED, s.mHasAnalogOutput, "(" + stD + ")Z")
+                    .aload(0).getfield(self, FIELD_DEF_ID, "I")
+                    .invokestatic(INTERNAL_FACTORY, "hasAnalogOutputSignal", "(I)Z")
+                    .ireturn().finish();
+
+            // protected int getAnalogOutputSignal(...)
+            if (is121) {
+                cw.method(ClassWriter8.ACC_PROTECTED, s.mGetAnalogOutput, "(" + stD + lvlD + posD + ")I")
+                        .aload(0).getfield(self, FIELD_DEF_ID, "I")
+                        .aload(1).aload(2).aload(3).aconstNull().iconst(tag)
+                        .invokestatic(INTERNAL_FACTORY, "getAnalogOutputSignal",
+                                "(ILjava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;I)I")
+                        .ireturn().finish();
+            } else {
+                cw.method(ClassWriter8.ACC_PROTECTED, s.mGetAnalogOutput, "(" + stD + lvlD + posD + dirD + ")I")
+                        .aload(0).getfield(self, FIELD_DEF_ID, "I")
+                        .aload(1).aload(2).aload(3).aload(4).iconst(tag)
+                        .invokestatic(INTERNAL_FACTORY, "getAnalogOutputSignal",
+                                "(ILjava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;I)I")
+                        .ireturn().finish();
+            }
+        }
+
+        if (spec.waterlogged) {
+            // protected FluidState getFluidState(BlockState)
+            String fluidDesc = "(" + stD + ")" + fsD;
+            CodeBuilder8 fl = cw.method(ClassWriter8.ACC_PROTECTED, s.mGetFluidState, fluidDesc);
+            Label flPass = new Label();
+            fl.aload(0).aload(0).getfield(self, FIELD_DEF_ID, "I").aload(1).iconst(tag)
+                    .invokestatic(INTERNAL_FACTORY, "getFluidState",
+                            "(Ljava/lang/Object;ILjava/lang/Object;I)Ljava/lang/Object;")
+                    .dup().ifnull(flPass)
+                    .checkcast(s.fluidState).areturn()
+                    .bind(flPass).pop()
+                    .aload(0).aload(1).invokespecial(s.block, s.mGetFluidState, fluidDesc)
+                    .areturn().finish();
+        }
+
+        // protected ItemInteractionResult/InteractionResult useItemOn(ItemStack, BlockState, Level, BlockPos, Player, InteractionHand, BlockHitResult)
+        String useItemDesc = "(" + isD + stD + lvlD + posD + plD + handD + bhrD + ")" + iirD;
+        emitInteractMethod(cw, self, s.block, s.itemInteractionResult, s.mUseItemOn, useItemDesc, true, tag);
+
+        // protected InteractionResult useWithoutItem(BlockState, Level, BlockPos, Player, BlockHitResult)
+        String useNoItemDesc = "(" + stD + lvlD + posD + plD + bhrD + ")" + irD;
+        emitInteractMethod(cw, self, s.block, s.interactionResult, s.mUseWithoutItem, useNoItemDesc, false, tag);
+
+        if (spec.emitLifecycleHooks) {
+            // public void setPlacedBy(Level, BlockPos, BlockState, LivingEntity, ItemStack)
+            String placedDesc = "(" + lvlD + posD + stD + leD + isD + ")V";
+            CodeBuilder8 pb = cw.method(ClassWriter8.ACC_PUBLIC, s.mSetPlacedBy, placedDesc);
+            Label pbDone = new Label();
+            pb.getstatic(INTERNAL_BRIDGE, "activeHooksMask", "J")
+                    .ldcLong(HostAbi.HOOK_BLOCK_PLACE).land().lconst0().lcmp().ifeq(pbDone)
+                    .aload(0).getfield(self, FIELD_DEF_ID, "I")
+                    .aload(3).aload(1).aload(2).aload(4).aload(5).iconst(tag)
+                    .invokestatic(INTERNAL_BRIDGE, "onBlockPlace",
+                            "(ILjava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;I)V")
+                    .bind(pbDone)
+                    .aload(0).aload(1).aload(2).aload(3).aload(4).aload(5)
+                    .invokespecial(s.block, s.mSetPlacedBy, placedDesc)
+                    .vreturn().finish();
+
+            // protected void onRemove (1.21.1) / affectNeighborsAfterRemoval (26.1.2)
+            String remDesc = is121
+                    ? "(" + stD + lvlD + posD + stD + "Z)V"
+                    : "(" + stD + slD + posD + "Z)V";
+            CodeBuilder8 rm = cw.method(ClassWriter8.ACC_PROTECTED, s.mOnRemove, remDesc);
+            Label rmDone = new Label();
+            rm.getstatic(INTERNAL_BRIDGE, "activeHooksMask", "J")
+                    .ldcLong(HostAbi.HOOK_BLOCK_BREAK).land().lconst0().lcmp().ifeq(rmDone);
+            if (is121) {
+                Label rmFire = new Label();
+                rm.aload(4).ifnull(rmFire)
+                        .aload(4).invokevirtual(s.blockState, s.mStateGetBlock, "()L" + s.block + ";")
+                        .aload(0).ifAcmpeq(rmDone)
+                        .bind(rmFire);
+            }
+            rm.aload(0).getfield(self, FIELD_DEF_ID, "I")
+                    .aload(1).aload(2).aload(3).iload(is121 ? 5 : 4).iconst(tag)
+                    .invokestatic(INTERNAL_BRIDGE, "onBlockBreak",
+                            "(ILjava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;ZI)V")
+                    .bind(rmDone)
+                    .aload(0).aload(1).aload(2).aload(3);
+            if (is121) {
+                rm.aload(4).iload(5);
+            } else {
+                rm.iload(4);
+            }
+            rm.invokespecial(s.block, s.mOnRemove, remDesc).vreturn().finish();
+        }
+
+        return cw.toByteArray();
+    }
+
+    private static void emitShapeMethod(
+            ClassWriter8 cw,
+            String self,
+            String superCls,
+            String voxelShape,
+            String methodName,
+            String desc,
+            int channel,
+            int tag) {
+        CodeBuilder8 b = cw.method(ClassWriter8.ACC_PROTECTED, methodName, desc);
+        Label pass = new Label();
+        b.aload(0).aload(0).getfield(self, FIELD_DEF_ID, "I")
+                .aload(1).iconst(channel).iconst(tag)
+                .invokestatic(INTERNAL_FACTORY, "resolveShape",
+                        "(Ljava/lang/Object;ILjava/lang/Object;II)Ljava/lang/Object;")
+                .dup().ifnull(pass)
+                .checkcast(voxelShape).areturn()
+                .bind(pass).pop()
+                .aload(0).aload(1).aload(2).aload(3).aload(4)
+                .invokespecial(superCls, methodName, desc)
+                .areturn().finish();
+    }
+
+    private static void emitInteractMethod(
+            ClassWriter8 cw,
+            String self,
+            String superCls,
+            String retType,
+            String methodName,
+            String desc,
+            boolean isItemOn,
+            int tag) {
+        CodeBuilder8 b = cw.method(ClassWriter8.ACC_PROTECTED, methodName, desc);
+        Label succ = new Label();
+        Label resolve = new Label();
+        Label popPass = new Label();
+        Label pass = new Label();
+
+        b.getstatic(INTERNAL_BRIDGE, "activeHooksMask", "J")
+                .ldcLong(HostAbi.HOOK_BLOCK_INTERACT).land().lconst0().lcmp().ifeq(pass)
+                .aload(0).getfield(self, FIELD_DEF_ID, "I");
+        if (isItemOn) {
+            b.aload(1).aload(2).aload(3).aload(4).aload(5).aload(6).aload(7);
+        } else {
+            b.aconstNull().aload(1).aload(2).aload(3).aload(4).aconstNull().aload(5);
+        }
+        b.iconst(tag)
+                .invokestatic(INTERNAL_BRIDGE, "onBlockInteract",
+                        "(ILjava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;I)I")
+                .dup().iconst(HostAbi.OUT_CANCEL_INTERACT).iand().ifne(succ)
+                .iconst(HostAbi.OUT_CANCEL_EVENT).iand().ifeq(pass)
+                .iconst(INTERACT_CODE_CONSUME).gotoLabel(resolve)
+                .bind(succ).pop().iconst(isItemOn ? INTERACT_CODE_ITEM_SUCCESS : INTERACT_CODE_SUCCESS)
+                .bind(resolve)
+                .iconst(isItemOn ? 1 : 0).iconst(tag).ldcClass(retType)
+                .invokestatic(INTERNAL_FACTORY, "resolveInteractionResult", "(IZILjava/lang/Class;)Ljava/lang/Object;")
+                .dup().ifnull(popPass)
+                .checkcast(retType).areturn()
+                .bind(popPass).pop()
+                .bind(pass)
+                .aload(0);
+        int argCount = isItemOn ? 7 : 5;
+        for (int i = 1; i <= argCount; i++) {
+            b.aload(i);
+        }
+        b.invokespecial(superCls, methodName, desc).areturn().finish();
+    }
+
+    private static byte[] generateBlock17(BlockSpec spec) {
+        BlockSymbols s = spec.symbols;
+        String self = toInternal(spec.className);
+        String[] ifaces = new String[] { s.tileEntityProvider17 };
+        ClassWriter8 cw = new ClassWriter8(self, s.block, ifaces,
+                ClassWriter8.ACC_PUBLIC | ClassWriter8.ACC_SUPER);
+        cw.addField(ClassWriter8.ACC_PUBLIC | ClassWriter8.ACC_FINAL, FIELD_DEF_ID, "I");
+        cw.addField(ClassWriter8.ACC_PRIVATE | ClassWriter8.ACC_FINAL, "marrowOpaque", "Z");
+        cw.addField(ClassWriter8.ACC_PRIVATE | ClassWriter8.ACC_FINAL, "marrowRenderPass", "I");
+
+        String matD = "L" + s.material17 + ";";
+        String wD = "L" + s.world17 + ";";
+        String baD = "L" + s.blockAccess17 + ";";
+        String aabbD = "L" + s.aabb17 + ";";
+        String teD = "L" + s.tileEntity17 + ";";
+        String plD = "L" + s.player + ";";
+        String blkD = "L" + s.block + ";";
+
+        // public <init>(Material, int)
+        cw.method(ClassWriter8.ACC_PUBLIC, "<init>", "(" + matD + "I)V")
+                .aload(0).aload(1).iload(2).iconst(1).iconst(0)
+                .invokespecial(self, "<init>", "(" + matD + "IZI)V")
+                .vreturn().finish();
+
+        // public <init>(Material, int, boolean, int)
+        cw.method(ClassWriter8.ACC_PUBLIC, "<init>", "(" + matD + "IZI)V")
+                .aload(0).aload(1).invokespecial(s.block, "<init>", "(" + matD + ")V")
+                .aload(0).iload(2).putfield(self, FIELD_DEF_ID, "I")
+                .aload(0).iload(3).putfield(self, "marrowOpaque", "Z")
+                .aload(0).iload(4).putfield(self, "marrowRenderPass", "I")
+                .vreturn().finish();
+
+        // isOpaqueCube / renderAsNormalBlock / getRenderBlockPass
+        cw.method(ClassWriter8.ACC_PUBLIC, s.mOpaque17, "()Z")
+                .aload(0).getfield(self, "marrowOpaque", "Z").ireturn().finish();
+        cw.method(ClassWriter8.ACC_PUBLIC, s.mNormal17, "()Z")
+                .aload(0).getfield(self, "marrowOpaque", "Z").ireturn().finish();
+        cw.method(ClassWriter8.ACC_PUBLIC, s.mRenderPass17, "()I")
+                .aload(0).getfield(self, "marrowRenderPass", "I").ireturn().finish();
+
+        // ITileEntityProvider: createNewTileEntity(World, int) -> TileEntity
+        cw.method(ClassWriter8.ACC_PUBLIC, s.mCreateTile17, "(" + wD + "I)" + teD)
+                .aload(0).aload(0).getfield(self, FIELD_DEF_ID, "I").aload(1).iload(2).ldcClass(s.tileEntity17)
+                .invokestatic(INTERNAL_FACTORY, "createTileEntity17",
+                        "(Ljava/lang/Object;ILjava/lang/Object;ILjava/lang/Class;)Ljava/lang/Object;")
+                .checkcast(s.tileEntity17).areturn().finish();
+
+        // hasComparatorInputOverride() -> boolean
+        cw.method(ClassWriter8.ACC_PUBLIC, s.mHasAnalogOutput, "()Z")
+                .aload(0).getfield(self, FIELD_DEF_ID, "I")
+                .invokestatic(INTERNAL_FACTORY, "hasAnalogOutputSignal", "(I)Z")
+                .ireturn().finish();
+
+        // getComparatorInputOverride(World, int, int, int, int) -> int
+        cw.method(ClassWriter8.ACC_PUBLIC, s.mGetAnalogOutput, "(" + wD + "IIII)I")
+                .aload(0).getfield(self, FIELD_DEF_ID, "I")
+                .aload(1).iload(2).iload(3).iload(4).iload(5)
+                .invokestatic(INTERNAL_FACTORY, "getAnalogOutputSignal17", "(ILjava/lang/Object;IIII)I")
+                .ireturn().finish();
+
+        // onBlockPlaced(World, int, int, int, int, float, float, float, int) -> int
+        cw.method(ClassWriter8.ACC_PUBLIC, s.mOnBlockPlaced17, "(" + wD + "IIIIFFFI)I")
+                .aload(0).getfield(self, FIELD_DEF_ID, "I")
+                .aload(1).iload(2).iload(3).iload(4).iload(5)
+                .fload(6).fload(7).fload(8).iload(9)
+                .invokestatic(INTERNAL_FACTORY, "onBlockPlaced17", "(ILjava/lang/Object;IIIIFFFI)I")
+                .ireturn().finish();
+
+        // setBlockBoundsBasedOnState(IBlockAccess, int, int, int) -> void
+        cw.method(ClassWriter8.ACC_PUBLIC, s.mSetBounds17, "(" + baD + "III)V")
+                .aload(0).aload(0).getfield(self, FIELD_DEF_ID, "I")
+                .aload(1).iload(2).iload(3).iload(4)
+                .invokestatic(INTERNAL_FACTORY, "updateBounds17", "(Ljava/lang/Object;ILjava/lang/Object;III)V")
+                .vreturn().finish();
+
+        // getCollisionBoundingBoxFromPool(World, int, int, int) -> AxisAlignedBB
+        String colDesc = "(" + wD + "III)" + aabbD;
+        CodeBuilder8 col = cw.method(ClassWriter8.ACC_PUBLIC, s.mGetCollision17, colDesc);
+        Label colPass = new Label();
+        col.aload(0).aload(0).getfield(self, FIELD_DEF_ID, "I")
+                .aload(1).iload(2).iload(3).iload(4).ldcClass(s.aabb17)
+                .invokestatic(INTERNAL_FACTORY, "getCollisionBox17",
+                        "(Ljava/lang/Object;ILjava/lang/Object;IIILjava/lang/Class;)Ljava/lang/Object;")
+                .dup().ifnull(colPass)
+                .checkcast(s.aabb17).areturn()
+                .bind(colPass).pop()
+                .aload(0).aload(1).iload(2).iload(3).iload(4)
+                .invokespecial(s.block, s.mGetCollision17, colDesc)
+                .areturn().finish();
+
+        // onBlockActivated(World, int, int, int, EntityPlayer, int, float, float, float) -> boolean
+        CodeBuilder8 act = cw.method(ClassWriter8.ACC_PUBLIC, s.mOnActivated17, "(" + wD + "III" + plD + "IFFF)Z");
+        Label actPass = new Label();
+        act.getstatic(INTERNAL_BRIDGE, "activeHooksMask", "J")
+                .ldcLong(HostAbi.HOOK_BLOCK_INTERACT).land().lconst0().lcmp().ifeq(actPass)
+                .aload(0).getfield(self, FIELD_DEF_ID, "I")
+                .aconstNull().aconstNull().aload(1);
+        emitIntPosArray(act, 2, 3, 4);
+        act.aload(5).aconstNull().iload(6)
+                .invokestatic("java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;")
+                .iconst(MC_1_7_10)
+                .invokestatic(INTERNAL_BRIDGE, "onBlockInteract",
+                        "(ILjava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;I)I")
+                .invokestatic(INTERNAL_BRIDGE, "isInteractCancelled", "(I)Z")
+                .ireturn()
+                .bind(actPass).iconst(0).ireturn().finish();
+
+        if (spec.emitLifecycleHooks) {
+            // onBlockAdded(World, int, int, int) -> void
+            CodeBuilder8 add = cw.method(ClassWriter8.ACC_PUBLIC, s.mOnAdded17, "(" + wD + "III)V");
+            Label addDone = new Label();
+            add.getstatic(INTERNAL_BRIDGE, "activeHooksMask", "J")
+                    .ldcLong(HostAbi.HOOK_BLOCK_PLACE).land().lconst0().lcmp().ifeq(addDone)
+                    .aload(0).getfield(self, FIELD_DEF_ID, "I").aconstNull().aload(1);
+            emitIntPosArray(add, 2, 3, 4);
+            add.aconstNull().aconstNull().iconst(MC_1_7_10)
+                    .invokestatic(INTERNAL_BRIDGE, "onBlockPlace",
+                            "(ILjava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;I)V")
+                    .bind(addDone).vreturn().finish();
+
+            // breakBlock(World, int, int, int, Block, int) -> void
+            String brkDesc = "(" + wD + "III" + blkD + "I)V";
+            CodeBuilder8 brk = cw.method(ClassWriter8.ACC_PUBLIC, s.mBreakBlock17, brkDesc);
+            Label brkDone = new Label();
+            brk.getstatic(INTERNAL_BRIDGE, "activeHooksMask", "J")
+                    .ldcLong(HostAbi.HOOK_BLOCK_BREAK).land().lconst0().lcmp().ifeq(brkDone)
+                    .aload(0).getfield(self, FIELD_DEF_ID, "I").aload(5).aload(1);
+            emitIntPosArray(brk, 2, 3, 4);
+            brk.iconst(0).iconst(MC_1_7_10)
+                    .invokestatic(INTERNAL_BRIDGE, "onBlockBreak",
+                            "(ILjava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;ZI)V")
+                    .bind(brkDone)
+                    .aload(0).aload(1).iload(2).iload(3).iload(4).aload(5).iload(6)
+                    .invokespecial(s.block, s.mBreakBlock17, brkDesc)
+                    .vreturn().finish();
+        }
+
+        return cw.toByteArray();
+    }
+
+    private static void emitIntPosArray(CodeBuilder8 b, int xLocal, int yLocal, int zLocal) {
+        b.iconst(3).newarray(ClassWriter8.T_INT)
+                .dup().iconst(0).iload(xLocal).iastore()
+                .dup().iconst(1).iload(yLocal).iastore()
+                .dup().iconst(2).iload(zLocal).iastore();
+    }
+
+    // -----------------------------------------------------------------------
+    // MCNT v1 TBL_STATE_PROP + trailing MBSP linkage reader
+    // -----------------------------------------------------------------------
+
+    /**
+     * Parses {@code TBL_STATE_PROP} (table 15, stride 32) and the optional trailing 8-byte-aligned
+     * {@code MBSP} CSR linkage table from an {@code MCNT} v1 binary image, matching
+     * {@code packages/game/content/codec.blood}.
+     *
+     * @throws IllegalArgumentException if the MCNT envelope, {@code TBL_STATE_PROP}, or {@code MBSP} is invalid
+     */
+    public static StatePropTable parseStatePropsFromMcnt(byte[] raw) {
+        if (raw == null || raw.length < MCNT_HEADER_AND_DIR_BYTES) {
+            throw new IllegalArgumentException("invalid MCNT: truncated header");
+        }
+        if (le32(raw, 0) != MCNT_MAGIC) {
+            throw new IllegalArgumentException("invalid MCNT: bad magic");
+        }
+        if (le32(raw, 4) != MCNT_VERSION) {
+            throw new IllegalArgumentException("invalid MCNT: unsupported version");
+        }
+        int hdrFlags = le32(raw, 8);
+        if (le32(raw, 12) != MCNT_TABLE_COUNT) {
+            throw new IllegalArgumentException("invalid MCNT: bad table count");
+        }
+        long total = le64(raw, 16);
+        if (total < MCNT_HEADER_AND_DIR_BYTES || total > raw.length) {
+            throw new IllegalArgumentException("invalid MCNT: bad total length");
+        }
+        long poolOff = Integer.toUnsignedLong(le32(raw, 24));
+        long poolLen = Integer.toUnsignedLong(le32(raw, 28));
+        checkMcntRange(poolOff, poolLen, total, "string pool");
+        long maxEnd = poolLen > 0L ? poolOff + poolLen : MCNT_HEADER_AND_DIR_BYTES;
+
+        long blkOff = 0L;
+        long blkCnt = 0L;
+        long spOff = 0L;
+        long spCnt = 0L;
+        for (int t = 0; t < MCNT_TABLE_COUNT; t++) {
+            int base = MCNT_HEADER_BYTES + t * MCNT_DIR_ENTRY_BYTES;
+            long off = Integer.toUnsignedLong(le32(raw, base));
+            long cnt = Integer.toUnsignedLong(le32(raw, base + 4));
+            long stride = Integer.toUnsignedLong(le32(raw, base + 8));
+            if (stride != 0L && cnt > total / stride) {
+                throw new IllegalArgumentException("invalid MCNT: table " + t + " size overflow");
+            }
+            long bytes = cnt * stride;
+            checkMcntRange(off, bytes, total, "table " + t);
+            if (bytes > 0L && off + bytes > maxEnd) {
+                maxEnd = off + bytes;
+            }
+            if (t == TBL_BLOCK) {
+                if (cnt > 0L && stride != STRIDE_BLOCK) {
+                    throw new IllegalArgumentException("invalid MCNT: bad TBL_BLOCK stride " + stride);
+                }
+                blkOff = off;
+                blkCnt = cnt;
+            } else if (t == TBL_STATE_PROP) {
+                if (cnt > 0L && stride != STRIDE_STATE_PROP) {
+                    throw new IllegalArgumentException("invalid MCNT: bad TBL_STATE_PROP stride " + stride);
+                }
+                spOff = off;
+                spCnt = cnt;
+            }
+        }
+
+        int po = (int) poolOff;
+        int pl = (int) poolLen;
+        int propCount = (int) spCnt;
+        StatePropDef[] props = propCount == 0 ? EMPTY_PROPS : new StatePropDef[propCount];
+        for (int i = 0; i < propCount; i++) {
+            int at = (int) spOff + i * STRIDE_STATE_PROP;
+            long idHash = le64(raw, at);
+            int nameOff = le32(raw, at + 8);
+            int nameLen = le32(raw, at + 12);
+            int valOff = le32(raw, at + 16);
+            int valLen = le32(raw, at + 20);
+            int kind = raw[at + 24] & 0xFF;
+            int bitWidth = raw[at + 25] & 0xFF;
+            int valueCount = le16u(raw, at + 26);
+            short minVal = (short) le16u(raw, at + 28);
+            int defaultVal = le16u(raw, at + 30);
+            String fullId = readUtf8Checked(raw, po, pl, nameOff, nameLen);
+            String valuesCsv = readUtf8Checked(raw, po, pl, valOff, valLen);
+            String[] enumValues = splitCsv(valuesCsv);
+            props[i] = new StatePropDef(i, idHash, fullId, shortPropName(fullId),
+                    kind, bitWidth, valueCount, minVal, defaultVal, enumValues);
+        }
+
+        int blockCount = (int) blkCnt;
+        int[] blockStateBits = new int[blockCount];
+        int[] blockFlags = new int[blockCount];
+        for (int bi = 0; bi < blockCount; bi++) {
+            int at = (int) blkOff + bi * STRIDE_BLOCK;
+            blockStateBits[bi] = le16u(raw, at + 30);
+            blockFlags[bi] = le32(raw, at + 32);
+        }
+
+        Map<Integer, StatePropDef[]> blockProps = new LinkedHashMap<Integer, StatePropDef[]>();
+        if ((hdrFlags & MCNT_FLAG_BLOCK_STATE_PROPS) != 0) {
+            long msh2Start = -1L;
+            long msh2End = -1L;
+            if ((hdrFlags & MCNT_FLAG_BLOCK_SHAPES_V2) != 0) {
+                long mOff = Integer.toUnsignedLong(le32(raw, MCNT_MSH2_DIR_EXT_OFF));
+                if (mOff >= MCNT_HEADER_AND_DIR_BYTES && mOff <= total - Msh2ShapeReader.MIN_BYTES) {
+                    long mEntries = Integer.toUnsignedLong(le32(raw, (int) mOff + 8));
+                    long mBoxes = Integer.toUnsignedLong(le32(raw, (int) mOff + 12));
+                    msh2Start = mOff;
+                    msh2End = mOff + Msh2ShapeReader.HEADER_BYTES
+                            + mEntries * Msh2ShapeReader.INDEX_ENTRY_BYTES
+                            + mBoxes * Msh2ShapeReader.BOX_BYTES
+                            + Msh2ShapeReader.CRC_BYTES;
+                }
+            }
+
+            long extOff = Integer.toUnsignedLong(le32(raw, MCNT_MBSP_DIR_EXT_OFF));
+            if (extOff < maxEnd || (extOff & 7L) != 0L || extOff > total
+                    || MBSP_HEADER_BYTES > total - extOff) {
+                throw new IllegalArgumentException("invalid MCNT: MBSP offset out of bounds");
+            }
+            int base = (int) extOff;
+            if (le32(raw, base) != MBSP_MAGIC) {
+                throw new IllegalArgumentException("invalid MBSP: bad magic");
+            }
+            long entryCount = Integer.toUnsignedLong(le32(raw, base + 4));
+            int stride = le32(raw, base + 8);
+            if (stride != MBSP_ENTRY_BYTES) {
+                throw new IllegalArgumentException("invalid MBSP: bad stride " + stride);
+            }
+            long indexCount = Integer.toUnsignedLong(le32(raw, base + 12));
+            if (entryCount > blkCnt || indexCount > MBSP_MAX_INDEX_COUNT) {
+                throw new IllegalArgumentException("invalid MBSP: counts out of bounds");
+            }
+            long mbspLen = MBSP_HEADER_BYTES + entryCount * MBSP_ENTRY_BYTES + indexCount * MBSP_INDEX_BYTES;
+            if (mbspLen > total - extOff) {
+                throw new IllegalArgumentException("invalid MBSP: exceeds MCNT total length");
+            }
+            if (msh2Start >= 0L && extOff < msh2End && extOff + mbspLen > msh2Start) {
+                throw new IllegalArgumentException("invalid MCNT: MBSP overlaps MSH2");
+            }
+
+            int entriesOff = base + MBSP_HEADER_BYTES;
+            int idxPoolOff = entriesOff + (int) entryCount * MBSP_ENTRY_BYTES;
+            int[] pool = new int[(int) indexCount];
+            for (int pi = 0; pi < pool.length; pi++) {
+                long pidx = Integer.toUnsignedLong(le32(raw, idxPoolOff + pi * MBSP_INDEX_BYTES));
+                if (pidx >= spCnt) {
+                    throw new IllegalArgumentException("invalid MBSP: property index out of range " + pidx);
+                }
+                pool[pi] = (int) pidx;
+            }
+
+            long prevBlk = -1L;
+            for (int ei = 0; ei < (int) entryCount; ei++) {
+                int rec = entriesOff + ei * MBSP_ENTRY_BYTES;
+                long curBlk = Integer.toUnsignedLong(le32(raw, rec));
+                if (curBlk >= blkCnt || (ei > 0 && curBlk <= prevBlk)) {
+                    throw new IllegalArgumentException("invalid MBSP: block index out of order or range " + curBlk);
+                }
+                int pStart = le16u(raw, rec + 4);
+                int pCnt = raw[rec + 6] & 0xFF;
+                int reserved = raw[rec + 7] & 0xFF;
+                if (reserved != 0) {
+                    throw new IllegalArgumentException("invalid MBSP: non-zero reserved byte at entry " + ei);
+                }
+                if (pCnt == 0 && pStart != 0) {
+                    throw new IllegalArgumentException("invalid MBSP: non-zero start for empty span at entry " + ei);
+                }
+                if (pCnt > MBSP_MAX_BLOCK_PROPS || pStart > pool.length || pCnt > pool.length - pStart) {
+                    throw new IllegalArgumentException("invalid MBSP: span out of bounds at entry " + ei);
+                }
+                StatePropDef[] linked = pCnt == 0 ? EMPTY_PROPS : new StatePropDef[pCnt];
+                for (int k = 0; k < pCnt; k++) {
+                    linked[k] = props[pool[pStart + k]];
+                }
+                blockProps.put(Integer.valueOf((int) curBlk), linked);
+                prevBlk = curBlk;
+            }
+        }
+
+        return new StatePropTable(props, blockStateBits, blockFlags, blockProps);
+    }
+
+    // -----------------------------------------------------------------------
+    // Runtime registration and configuration API
+    // -----------------------------------------------------------------------
+
+    /** Sets the thread-local pending {@code defId} visible during {@code Block.<init>}. */
+    public static void beginBlockInit(int defId) {
+        PENDING_DEF_ID.set(Integer.valueOf(defId));
+    }
+
+    /** Clears the thread-local pending {@code defId} after {@code Block.<init>} completes. */
+    public static void endBlockInit() {
+        PENDING_DEF_ID.remove();
+    }
+
+    /** Registers dynamic block-state metadata for {@code spec.defId}. */
+    public static void registerBlockState(BlockStateSpec spec) {
+        Objects.requireNonNull(spec, "spec");
+        BLOCK_STATES.put(Integer.valueOf(spec.defId), spec);
+        if ((spec.flags & BLK_EMITS_REDSTONE) != 0) {
+            ANALOG_SIGNALS.put(Integer.valueOf(spec.defId), Boolean.TRUE);
+        }
+    }
+
+    /** Returns the registered {@link BlockStateSpec} for {@code defId}, or {@code null} if absent. */
+    public static BlockStateSpec getBlockStateSpec(int defId) {
+        return BLOCK_STATES.get(Integer.valueOf(defId));
+    }
+
+    /** Parses and registers every block's state bits, flags, and {@code MBSP} properties from {@code mcntRaw}. */
+    public static StatePropTable registerStatePropsFromMcnt(byte[] mcntRaw) {
+        StatePropTable table = parseStatePropsFromMcnt(mcntRaw);
+        for (int bi = 0; bi < table.blockCount(); bi++) {
+            int sb = table.blockStateBits(bi);
+            int fl = table.blockFlags(bi);
+            StatePropDef[] props = table.propertiesForBlock(bi);
+            if (sb != 0 || fl != 0 || props.length > 0) {
+                registerBlockState(new BlockStateSpec(bi, sb, fl, props));
+            }
+        }
+        return table;
+    }
+
+    /** Enables or disables redstone comparator output reporting for {@code defId}. */
+    public static void registerAnalogSignal(int defId, boolean enabled) {
+        ANALOG_SIGNALS.put(Integer.valueOf(defId), Boolean.valueOf(enabled));
+    }
+
+    /** Installs the active {@link Msh2ShapeReader} and invalidates the compound shape cache. */
+    public static void setShapeReader(Msh2ShapeReader reader) {
+        shapeReader = reader;
+        MSH2_GENERATION.incrementAndGet();
+        SHAPE_CACHE.clear();
+    }
+
+    /** Returns the installed {@link Msh2ShapeReader}, or {@code null} when unset. */
+    public static Msh2ShapeReader getShapeReader() {
+        return shapeReader;
+    }
+
+    /** Installs the active {@link PortMirrorContainer.Store} backing {@code getContainer} and comparators. */
+    public static void setPortStore(PortMirrorContainer.Store store) {
+        portStore = store;
+    }
+
+    /** Returns the installed {@link PortMirrorContainer.Store}, or {@code null} when unset. */
+    public static PortMirrorContainer.Store getPortStore() {
+        return portStore;
+    }
+
+    /** Installs an optional resolver mapping {@link StatePropDef} to runtime {@code Property} objects. */
+    public static void setPropertyResolver(PropertyResolver resolver) {
+        propertyResolver = resolver;
+    }
+
+    /** Installs an optional builder turning block-space boxes into runtime {@code VoxelShape} objects. */
+    public static void setShapeBuilder(ShapeBuilder builder) {
+        shapeBuilder = builder;
+        SHAPE_CACHE.clear();
+    }
+
+    /** Installs an optional placement handler for {@code getStateForPlacement}. */
+    public static void setPlacementHandler(PlacementHandler handler) {
+        placementHandler = handler;
+    }
+
+    /** Installs an optional resolver extracting {@code [dim, x, y, z]} from level/pos objects. */
+    public static void setPosResolver(PosResolver resolver) {
+        posResolver = resolver;
+    }
+
+    /** Installs an optional codec converting between {@link PortMirrorContainer.Slot} and {@code ItemStack}. */
+    public static void setStackCodec(StackCodec codec) {
+        stackCodec = codec;
+    }
+
+    /** Installs an optional extractor reading {@code (stateKey, face)} from a {@code BlockState}. */
+    public static void setStateExtractor(StateExtractor extractor) {
+        stateExtractor = extractor;
+    }
+
+    /** Installs an optional fluid handler for {@code getFluidState} on waterlogged proxy blocks. */
+    public static void setFluidHandler(FluidHandler handler) {
+        fluidHandler = handler;
+    }
+
+    /** Installs an optional 1.7.10 tile entity factory. */
+    public static void setTileEntityFactory17(TileEntityFactory17 factory) {
+        tileEntityFactory17 = factory;
+    }
+
+    /** Clears all mutable registries and callbacks (intended for unit tests). */
+    public static void resetRuntimeStateForTest() {
+        PENDING_DEF_ID.remove();
+        BLOCK_STATES.clear();
+        ANALOG_SIGNALS.clear();
+        ENUM_CACHE.clear();
+        SHAPE_CACHE.clear();
+        shapeReader = null;
+        portStore = null;
+        propertyResolver = null;
+        shapeBuilder = null;
+        placementHandler = null;
+        posResolver = null;
+        stackCodec = null;
+        stateExtractor = null;
+        fluidHandler = null;
+        tileEntityFactory17 = null;
+        cachedTileClass17 = null;
+        MSH2_GENERATION.incrementAndGet();
+    }
+
+    // -----------------------------------------------------------------------
+    // Pure logic helpers (facing, shapes, container unwrapping)
+    // -----------------------------------------------------------------------
+
+    /** Returns the opposite canonical face index ({@code 0..=5}). */
+    public static int oppositeFace(int face) {
+        switch (face) {
+            case Msh2ShapeReader.FACE_DOWN: return Msh2ShapeReader.FACE_UP;
+            case Msh2ShapeReader.FACE_UP: return Msh2ShapeReader.FACE_DOWN;
+            case Msh2ShapeReader.FACE_NORTH: return Msh2ShapeReader.FACE_SOUTH;
+            case Msh2ShapeReader.FACE_SOUTH: return Msh2ShapeReader.FACE_NORTH;
+            case Msh2ShapeReader.FACE_WEST: return Msh2ShapeReader.FACE_EAST;
+            case Msh2ShapeReader.FACE_EAST: return Msh2ShapeReader.FACE_WEST;
+            default: return Msh2ShapeReader.FACE_NORTH;
+        }
+    }
+
+    /**
+     * Computes the placed facing index ({@code 0..=5}) from {@code stateBits}, the player's
+     * nearest looking direction (for 6-way {@link #STATE_FACING_6}), and horizontal direction
+     * (for 4-way {@link #STATE_FACING}). Returns {@code -1} when neither facing bit is set.
+     */
+    public static int computePlacementFacing(int stateBits, int nearestLookingFace, int horizontalFace) {
+        if ((stateBits & STATE_FACING_6) != 0) {
+            return oppositeFace(nearestLookingFace);
+        }
+        if ((stateBits & STATE_FACING) != 0) {
+            int f = oppositeFace(horizontalFace);
+            return (f >= Msh2ShapeReader.FACE_NORTH && f <= Msh2ShapeReader.FACE_EAST)
+                    ? f : Msh2ShapeReader.FACE_NORTH;
+        }
+        return -1;
+    }
+
+    /**
+     * Resolves the rotated block-space {@code double[N][6]} boxes for {@code (defId, stateKey, face, channel)}.
+     *
+     * <p>Queries the installed {@link Msh2ShapeReader} first (distinguishing an explicit empty
+     * shape {@code length == 0} from absent {@code null}, and never crossing channels). When the
+     * lookup hits a {@link Msh2ShapeReader#STATE_DEFAULT} entry and {@code face != FACE_NORTH}, each
+     * box is rotated around {@code (0.5, 0.5, 0.5)} from {@code FACE_NORTH} to {@code face}. When
+     * {@code MSH2} has no entry for the block/channel, falls back to
+     * {@link MarrowBridge#getBlockShapeBox(int)} (converted from {@code 0..16} pixels to block units).
+     */
+    public static double[][] resolveShapeBoxes(int defId, int stateKey, int face, int channel) {
+        int clampedFace = (face >= 0 && face < Msh2ShapeReader.FACE_COUNT) ? face : Msh2ShapeReader.FACE_NORTH;
+        Msh2ShapeReader reader = shapeReader;
+        if (reader != null) {
+            double[][] boxes = reader.lookup(defId, stateKey, channel);
+            if (boxes != null) {
+                if (boxes.length == 0) {
+                    return boxes;
+                }
+                boolean fromDefault = (stateKey == Msh2ShapeReader.STATE_DEFAULT)
+                        || (boxes == reader.lookup(defId, Msh2ShapeReader.STATE_DEFAULT, channel));
+                if (fromDefault && clampedFace != Msh2ShapeReader.FACE_NORTH) {
+                    double[][] rotated = new double[boxes.length][];
+                    for (int i = 0; i < boxes.length; i++) {
+                        rotated[i] = Msh2ShapeReader.rotateFacing(boxes[i], Msh2ShapeReader.FACE_NORTH, clampedFace);
+                    }
+                    return rotated;
+                }
+                return boxes;
+            }
+        }
+        double[] px = MarrowBridge.getBlockShapeBox(defId);
+        if (px == null || px.length < 6) {
+            return FULL_CUBE_BLOCK;
+        }
+        double[] blk = new double[] {
+            px[0] / 16.0, px[1] / 16.0, px[2] / 16.0,
+            px[3] / 16.0, px[4] / 16.0, px[5] / 16.0
+        };
+        if (clampedFace != Msh2ShapeReader.FACE_NORTH) {
+            blk = Msh2ShapeReader.rotateFacing(blk, Msh2ShapeReader.FACE_NORTH, clampedFace);
+        }
+        return new double[][] { blk };
+    }
+
+    /** Returns the primary {@link PortMirrorContainer} backing a wrapper returned by {@code getContainer}, or {@code null}. */
+    public static PortMirrorContainer unwrapPortContainer(Object wrapper) {
+        if (wrapper == null || !Proxy.isProxyClass(wrapper.getClass())) {
+            return null;
+        }
+        InvocationHandler h = Proxy.getInvocationHandler(wrapper);
+        if (h instanceof PortContainerHandler) {
+            return ((PortContainerHandler) h).primaryPort();
+        }
+        return null;
+    }
+
+    // -----------------------------------------------------------------------
+    // Bytecode trampoline entrypoints (invoked directly by generated classes)
+    // -----------------------------------------------------------------------
+
+    /** Trampoline invoked by {@code ProxyBlock.createBlockStateDefinition}. */
+    public static void initBlockState(Object block, int defId, Object builder, int tag) {
+        if (builder == null) {
+            return;
+        }
+        Integer pending = PENDING_DEF_ID.get();
+        int resolvedDef = pending != null ? pending.intValue() : defId;
+        BlockStateSpec spec = BLOCK_STATES.get(Integer.valueOf(resolvedDef));
+        if (spec == null) {
+            MarrowBridge.initBlockState(builder, tag);
+            return;
+        }
+        List<StatePropDef> allDefs = collectEffectiveStateProps(spec);
+        if (allDefs.isEmpty()) {
+            MarrowBridge.initBlockState(builder, tag);
+            return;
+        }
+        ClassLoader cl = builder.getClass().getClassLoader();
+        List<Object> props = new ArrayList<Object>(allDefs.size());
+        for (int i = 0; i < allDefs.size(); i++) {
+            Object p = resolveRuntimeProperty(allDefs.get(i), cl, tag);
+            if (p != null) {
+                props.add(p);
+            }
+        }
+        if (props.isEmpty()) {
+            MarrowBridge.initBlockState(builder, tag);
+            return;
+        }
+        addPropertiesToBuilder(builder, props, tag);
+    }
+
+    /** Trampoline invoked by {@code ProxyBlock.getStateForPlacement}. */
+    public static Object getStateForPlacement(Object block, int defId, Object baseState, Object ctx, int tag) {
+        if (baseState == null || ctx == null) {
+            return baseState;
+        }
+        BlockStateSpec spec = BLOCK_STATES.get(Integer.valueOf(defId));
+        PlacementHandler handler = placementHandler;
+        if (handler != null) {
+            Object custom = handler.computePlacementState(block, defId, spec, baseState, ctx, tag);
+            if (custom != null) {
+                return custom;
+            }
+        }
+        int sb = spec != null ? effectiveStateBits(spec) : 0;
+        if (sb == 0) {
+            return baseState;
+        }
+        return applyVanillaPlacement(baseState, ctx, sb, tag);
+    }
+
+    /** Trampoline invoked by 1.7.10 {@code ProxyBlock_1_7_10.onBlockPlaced}. */
+    public static int onBlockPlaced17(
+            int defId, Object world, int x, int y, int z, int side,
+            float hitX, float hitY, float hitZ, int meta) {
+        BlockStateSpec spec = BLOCK_STATES.get(Integer.valueOf(defId));
+        if (spec == null) {
+            return meta & 15;
+        }
+        int sb = effectiveStateBits(spec);
+        int facing = computePlacementFacing(sb, oppositeFace(side), oppositeFace(side));
+        if (facing >= 0) {
+            return (meta & ~7) | (facing & 7);
+        }
+        return meta & 15;
+    }
+
+    /** Trampoline invoked by waterlogged {@code ProxyBlock.getFluidState}. */
+    public static Object getFluidState(Object block, int defId, Object state, int tag) {
+        FluidHandler fh = fluidHandler;
+        if (fh != null) {
+            return fh.getFluidState(block, defId, state, tag);
+        }
+        if (state == null) {
+            return null;
+        }
+        try {
+            ClassLoader cl = state.getClass().getClassLoader();
+            boolean is121 = (tag == MC_1_21_1);
+            Class<?> bspC = Class.forName(
+                    is121 ? "dts" : "net.minecraft.world.level.block.state.properties.BlockStateProperties",
+                    true, cl);
+            Class<?> propC = Class.forName(
+                    is121 ? "duf" : "net.minecraft.world.level.block.state.properties.Property",
+                    true, cl);
+            Object wlProp = bspC.getField(is121 ? "C" : "WATERLOGGED").get(null);
+            Method hasProp = state.getClass().getMethod(is121 ? "b" : "hasProperty", propC);
+            if (!Boolean.TRUE.equals(hasProp.invoke(state, wlProp))) {
+                return null;
+            }
+            Method getVal = state.getClass().getMethod(is121 ? "c" : "getValue", propC);
+            if (!Boolean.TRUE.equals(getVal.invoke(state, wlProp))) {
+                return null;
+            }
+            Class<?> fluidsC = Class.forName(
+                    is121 ? "epf" : "net.minecraft.world.level.material.Fluids",
+                    true, cl);
+            Object water = fluidsC.getField(is121 ? "c" : "WATER").get(null);
+            return water.getClass().getMethod(is121 ? "a" : "getSource", boolean.class)
+                    .invoke(water, Boolean.FALSE);
+        } catch (ReflectiveOperationException e) {
+            logWarn("getFluidState", e);
+            return null;
+        }
+    }
+
+    /** Trampoline invoked by {@code ProxyBlock.getShape} and {@code getCollisionShape}. */
+    public static Object resolveShape(Object block, int defId, Object state, int channel, int tag) {
+        int gen = MarrowBridge.shapeGeneration ^ MSH2_GENERATION.get();
+        if (gen != cachedShapeGen) {
+            SHAPE_CACHE.clear();
+            cachedShapeGen = gen;
+        }
+        int stateKey = Msh2ShapeReader.STATE_DEFAULT;
+        int face = Msh2ShapeReader.FACE_NORTH;
+        if (state != null) {
+            StateExtractor ex = stateExtractor;
+            if (ex != null) {
+                stateKey = ex.stateKey(defId, state, tag);
+                face = ex.facing(defId, state, tag);
+            } else {
+                face = extractVanillaFacing(state, tag);
+            }
+        }
+        int clampedFace = (face >= 0 && face < Msh2ShapeReader.FACE_COUNT) ? face : Msh2ShapeReader.FACE_NORTH;
+        long key = ((long) defId << 32)
+                | ((stateKey & 0xFFFFL) << 16)
+                | ((clampedFace & 0xFL) << 8)
+                | (channel & 0xFFL);
+        Object cached = SHAPE_CACHE.get(Long.valueOf(key));
+        if (cached != null) {
+            return cached;
+        }
+        double[][] boxes = resolveShapeBoxes(defId, stateKey, clampedFace, channel);
+        Object built = buildVoxelShape(block, boxes, tag);
+        if (built != null && SHAPE_CACHE.size() < 65536) {
+            Object prev = SHAPE_CACHE.putIfAbsent(Long.valueOf(key), built);
+            if (prev != null) {
+                return prev;
+            }
+        }
+        return built;
+    }
+
+    /** Trampoline invoked by 1.7.10 {@code setBlockBoundsBasedOnState}. */
+    public static void updateBounds17(Object block, int defId, Object world, int x, int y, int z) {
+        if (block == null) {
+            return;
+        }
+        double[][] boxes = resolveShapeBoxes(defId, Msh2ShapeReader.STATE_DEFAULT,
+                Msh2ShapeReader.FACE_NORTH, Msh2ShapeReader.OUTLINE);
+        if (boxes.length == 0) {
+            return;
+        }
+        double[] b = unionAabb(boxes);
+        try {
+            Method m = findMethod(block.getClass(), "a",
+                    float.class, float.class, float.class, float.class, float.class, float.class);
+            if (m != null) {
+                m.setAccessible(true);
+                m.invoke(block,
+                        Float.valueOf((float) b[0]), Float.valueOf((float) b[1]), Float.valueOf((float) b[2]),
+                        Float.valueOf((float) b[3]), Float.valueOf((float) b[4]), Float.valueOf((float) b[5]));
+            }
+        } catch (ReflectiveOperationException e) {
+            logWarn("updateBounds17", e);
+        }
+    }
+
+    /** Trampoline invoked by 1.7.10 {@code getCollisionBoundingBoxFromPool}. */
+    public static Object getCollisionBox17(
+            Object block, int defId, Object world, int x, int y, int z, Class<?> aabbClass) {
+        if (aabbClass == null) {
+            return null;
+        }
+        double[][] boxes = resolveShapeBoxes(defId, Msh2ShapeReader.STATE_DEFAULT,
+                Msh2ShapeReader.FACE_NORTH, Msh2ShapeReader.COLLISION);
+        if (boxes.length == 0) {
+            return null;
+        }
+        double[] b = unionAabb(boxes);
+        try {
+            Method m = aabbClass.getMethod("a",
+                    double.class, double.class, double.class, double.class, double.class, double.class);
+            return m.invoke(null,
+                    Double.valueOf(x + b[0]), Double.valueOf(y + b[1]), Double.valueOf(z + b[2]),
+                    Double.valueOf(x + b[3]), Double.valueOf(y + b[4]), Double.valueOf(z + b[5]));
+        } catch (ReflectiveOperationException e) {
+            logWarn("getCollisionBox17", e);
+            return null;
+        }
+    }
+
+    /** Trampoline invoked by {@code ProxyBlock.getContainer} when {@code MarrowBridge.getProxyContainer} returns null. */
+    public static Object getOrWrapContainer(
+            Object block, int defId, Object state, Object level, Object pos, int tag, Class<?> containerIface) {
+        PortMirrorContainer.Store store = portStore;
+        if (store == null || containerIface == null || !containerIface.isInterface()) {
+            return null;
+        }
+        int[] coords = resolveCoords(level, pos, tag);
+        if (coords == null) {
+            return null;
+        }
+        PortMirrorContainer[] ports = store.getPortsAtBlock(coords[0], coords[1], coords[2], coords[3]);
+        boolean any = false;
+        for (int i = 0; i < ports.length; i++) {
+            if (ports[i] != null) {
+                any = true;
+                break;
+            }
+        }
+        if (!any) {
+            return null;
+        }
+        ClassLoader cl = containerIface.getClassLoader();
+        if (cl == null) {
+            cl = ProxyBlockFactory.class.getClassLoader();
+        }
+        return Proxy.newProxyInstance(cl, new Class<?>[] { containerIface },
+                new PortContainerHandler(store, coords[0], coords[1], coords[2], coords[3], tag));
+    }
+
+    /** Trampoline invoked by 1.7.10 {@code ITileEntityProvider.createNewTileEntity}. */
+    public static Object createTileEntity17(
+            Object block, int defId, Object world, int meta, Class<?> tileBaseClass) {
+        TileEntityFactory17 f = tileEntityFactory17;
+        if (f != null) {
+            return f.create(defId, world, meta, tileBaseClass);
+        }
+        if (tileBaseClass == null) {
+            return null;
+        }
+        try {
+            Class<?> cls = cachedTileClass17;
+            if (cls == null || !tileBaseClass.isAssignableFrom(cls)) {
+                byte[] bytes = generatePassiveTile17(defaultTileClassName17(),
+                        BlockSymbols.forVersion(MC_1_7_10, null)
+                                .toBuilder()
+                                .tileEntity17(toInternal(tileBaseClass.getName()))
+                                .build());
+                cls = defineClass(tileBaseClass.getClassLoader(), defaultTileClassName17(), bytes);
+                cachedTileClass17 = cls;
+            }
+            return cls.getConstructor(int.class).newInstance(Integer.valueOf(defId));
+        } catch (ReflectiveOperationException e) {
+            logWarn("createTileEntity17", e);
+            return null;
+        }
+    }
+
+    /** Trampoline invoked by {@code hasAnalogOutputSignal} and 1.7.10 {@code hasComparatorInputOverride}. */
+    public static boolean hasAnalogOutputSignal(int defId) {
+        Boolean explicit = ANALOG_SIGNALS.get(Integer.valueOf(defId));
+        if (explicit != null) {
+            return explicit.booleanValue();
+        }
+        BlockStateSpec spec = BLOCK_STATES.get(Integer.valueOf(defId));
+        return spec != null && (spec.flags & BLK_EMITS_REDSTONE) != 0;
+    }
+
+    /** Trampoline invoked by {@code getAnalogOutputSignal} on 1.21.1 and 26.1.2. */
+    public static int getAnalogOutputSignal(
+            int defId, Object state, Object level, Object pos, Object direction, int tag) {
+        PortMirrorContainer.Store store = portStore;
+        if (store == null) {
+            return 0;
+        }
+        int[] coords = resolveCoords(level, pos, tag);
+        if (coords == null) {
+            return 0;
+        }
+        return queryComparatorLevel(store, coords[0], coords[1], coords[2], coords[3],
+                direction == null ? -1 : extractDirectionFace(direction, tag));
+    }
+
+    /** Trampoline invoked by 1.7.10 {@code getComparatorInputOverride}. */
+    public static int getAnalogOutputSignal17(int defId, Object world, int x, int y, int z, int side) {
+        PortMirrorContainer.Store store = portStore;
+        if (store == null) {
+            return 0;
+        }
+        int dim = 0;
+        PosResolver pr = posResolver;
+        if (pr != null) {
+            int[] c = pr.resolve(world, new int[] { x, y, z }, MC_1_7_10);
+            if (c != null && c.length >= 4) {
+                dim = c[0];
+            }
+        }
+        return queryComparatorLevel(store, dim, x, y, z, side);
+    }
+
+    /**
+     * Resolves an {@code InteractionResult} or {@code ItemInteractionResult} constant matching
+     * {@code code} ({@link #INTERACT_CODE_SUCCESS}, {@link #INTERACT_CODE_ITEM_SUCCESS}, or
+     * {@link #INTERACT_CODE_CONSUME}), checking {@link MarrowBridge#interactionResult(int, int)}
+     * first and verifying {@code expectedType.isInstance(r)} before falling back to the enum field.
+     */
+    public static Object resolveInteractionResult(int code, boolean isItemOn, int tag, Class<?> expectedType) {
+        Object fromBridge = MarrowBridge.interactionResult(code, tag);
+        if (fromBridge != null && (expectedType == null || expectedType.isInstance(fromBridge))) {
+            return fromBridge;
+        }
+        if (expectedType == null) {
+            return null;
+        }
+        boolean isSuccess = (code == INTERACT_CODE_SUCCESS || code == INTERACT_CODE_ITEM_SUCCESS);
+        String[] candidates;
+        if (isSuccess) {
+            candidates = new String[] { "SUCCESS", "a" };
+        } else if (code == INTERACT_CODE_CONSUME) {
+            candidates = (tag == MC_1_21_1 && isItemOn)
+                    ? new String[] { "CONSUME", "b" }
+                    : new String[] { "CONSUME", "c" };
+        } else {
+            candidates = new String[] { "FAIL", "f" };
+        }
+        for (int i = 0; i < candidates.length; i++) {
+            try {
+                Field f = expectedType.getField(candidates[i]);
+                if (Modifier.isStatic(f.getModifiers())) {
+                    Object val = f.get(null);
+                    if (expectedType.isInstance(val)) {
+                        return val;
+                    }
+                }
+            } catch (NoSuchFieldException ignoredMissingField) {
+                // Try next mapped candidate field name.
+            } catch (IllegalAccessException e) {
+                logWarn("resolveInteractionResult", e);
+            }
+        }
+        return null;
+    }
+
+    // -----------------------------------------------------------------------
+    // 1.7.10 passive TileEntity ISidedInventory trampolines
+    // -----------------------------------------------------------------------
+
+    public static int[] tile17SlotsForFace(Object tile, int defId, int side) {
+        PortMirrorContainer p = tile17Port(tile, side);
+        return p == null ? EMPTY_INTS : p.getSlotsForFace(side);
+    }
+
+    public static boolean tile17CanInsert(Object tile, int defId, int slot, Object stack, int side) {
+        PortMirrorContainer p = tile17Port(tile, side);
+        if (p == null) {
+            return false;
+        }
+        long[] info = decodeStack(stack, MC_1_7_10);
+        return info != null && p.canPlaceItemThroughFace(slot, info[0], (int) info[1], side);
+    }
+
+    public static boolean tile17CanExtract(Object tile, int defId, int slot, Object stack, int side) {
+        PortMirrorContainer p = tile17Port(tile, side);
+        if (p == null) {
+            return false;
+        }
+        long[] info = decodeStack(stack, MC_1_7_10);
+        if (info == null || info[0] == 0L) {
+            return p.canTakeItemThroughFace(slot, side);
+        }
+        return p.canTakeItemThroughFace(slot, info[0], (int) info[1], side);
+    }
+
+    public static int tile17Size(Object tile, int defId) {
+        PortMirrorContainer p = tile17Primary(tile);
+        return p == null ? 0 : p.getContainerSize();
+    }
+
+    public static Object tile17GetStack(Object tile, int defId, int slot) {
+        PortMirrorContainer p = tile17Primary(tile);
+        StackCodec codec = stackCodec;
+        if (p == null || codec == null) {
+            return null;
+        }
+        PortMirrorContainer.Slot s = p.getSlot(slot);
+        return (s == null || s.isEmpty()) ? codec.emptyStack(MC_1_7_10) : codec.toStack(s, MC_1_7_10);
+    }
+
+    public static Object tile17DecrStack(Object tile, int defId, int slot, int count) {
+        PortMirrorContainer p = tile17Primary(tile);
+        StackCodec codec = stackCodec;
+        if (p == null || codec == null || count <= 0) {
+            return null;
+        }
+        PortMirrorContainer.Slot before = p.getSlot(slot);
+        if (before == null || before.isEmpty()) {
+            return codec.emptyStack(MC_1_7_10);
+        }
+        long taken = p.extractThroughFace(slot, count, p.getSide());
+        if (taken <= 0L) {
+            return codec.emptyStack(MC_1_7_10);
+        }
+        return codec.toStack(before.withContents(before.resourceHash, taken, before.metaId, before.generation),
+                MC_1_7_10);
+    }
+
+    public static Object tile17RemoveClosing(Object tile, int defId, int slot) {
+        PortMirrorContainer p = tile17Primary(tile);
+        if (p == null) {
+            return null;
+        }
+        PortMirrorContainer.Slot s = p.getSlot(slot);
+        return s == null ? null : tile17DecrStack(tile, defId, slot, (int) Math.min(Integer.MAX_VALUE, s.amount));
+    }
+
+    public static void tile17SetStack(Object tile, int defId, int slot, Object stack) {
+        PortMirrorContainer p = tile17Primary(tile);
+        if (p == null) {
+            return;
+        }
+        applySetStack(p, slot, stack, MC_1_7_10);
+    }
+
+    public static String tile17Name(int defId) {
+        return "container.marrow." + defId;
+    }
+
+    public static void tile17MarkDirty(Object tile, int defId) {
+        PortMirrorContainer p = tile17Primary(tile);
+        if (p != null) {
+            p.markDirty();
+        }
+    }
+
+    public static boolean tile17IsValid(Object tile, int defId, int slot, Object stack) {
+        return tile17CanInsert(tile, defId, slot, stack, PortMirrorContainer.FACE_NONE);
+    }
+
+    private static PortMirrorContainer tile17Port(Object tile, int side) {
+        PortMirrorContainer.Store store = portStore;
+        if (store == null || tile == null) {
+            return null;
+        }
+        int[] c = resolveTileCoords17(tile);
+        return c == null ? null : store.getOrFallbackPort(c[0], c[1], c[2], c[3], side);
+    }
+
+    private static PortMirrorContainer tile17Primary(Object tile) {
+        PortMirrorContainer.Store store = portStore;
+        if (store == null || tile == null) {
+            return null;
+        }
+        int[] c = resolveTileCoords17(tile);
+        if (c == null) {
+            return null;
+        }
+        PortMirrorContainer unsided = store.getPort(c[0], c[1], c[2], c[3], PortMirrorContainer.FACE_NONE);
+        if (unsided != null) {
+            return unsided;
+        }
+        for (int f = 0; f < PortMirrorContainer.FACE_COUNT; f++) {
+            PortMirrorContainer p = store.getPort(c[0], c[1], c[2], c[3], f);
+            if (p != null) {
+                return p;
+            }
+        }
+        return null;
+    }
+
+    private static int[] resolveTileCoords17(Object tile) {
+        PosResolver pr = posResolver;
+        if (pr != null) {
+            int[] c = pr.resolve(null, tile, MC_1_7_10);
+            if (c != null && c.length >= 4) {
+                return c;
+            }
+        }
+        try {
+            Class<?> cls = tile.getClass();
+            int x = cls.getField("c").getInt(tile);
+            int y = cls.getField("d").getInt(tile);
+            int z = cls.getField("e").getInt(tile);
+            return new int[] { 0, x, y, z };
+        } catch (ReflectiveOperationException e) {
+            logWarn("resolveTileCoords17", e);
+            return null;
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Internal reflection and container proxy helpers
+    // -----------------------------------------------------------------------
+
+    private static int effectiveStateBits(BlockStateSpec spec) {
+        int sb = spec.stateBits;
+        if ((spec.flags & BLK_WATERLOGGABLE) != 0) {
+            sb |= STATE_WATERLOGGED;
+        }
+        if ((sb & STATE_FACING_6) != 0) {
+            sb &= ~STATE_FACING;
+        }
+        return sb;
+    }
+
+    private static List<StatePropDef> collectEffectiveStateProps(BlockStateSpec spec) {
+        LinkedHashMap<String, StatePropDef> byName = new LinkedHashMap<String, StatePropDef>();
+        for (int i = 0; i < spec.props.length; i++) {
+            StatePropDef p = spec.props[i];
+            if (p != null && !p.propertyName.isEmpty() && !byName.containsKey(p.propertyName)) {
+                byName.put(p.propertyName, p);
+            }
+        }
+        int sb = effectiveStateBits(spec);
+        addBuiltinIfSet(byName, sb, STATE_FACING_6, "facing", PROP_DIR, 6, 0, 2);
+        addBuiltinIfSet(byName, sb, STATE_FACING, "facing", PROP_DIR, 4, 0, 0);
+        addBuiltinIfSet(byName, sb, STATE_LIT, "lit", PROP_BOOL, 2, 0, 0);
+        addBuiltinIfSet(byName, sb, STATE_POWERED, "powered", PROP_BOOL, 2, 0, 0);
+        addBuiltinIfSet(byName, sb, STATE_WATERLOGGED, "waterlogged", PROP_BOOL, 2, 0, 0);
+        addBuiltinIfSet(byName, sb, STATE_OPEN, "open", PROP_BOOL, 2, 0, 0);
+        addBuiltinIfSet(byName, sb, STATE_AXIS, "axis", PROP_AXIS, 3, 0, 1);
+        addBuiltinIfSet(byName, sb, STATE_ACTIVE, "active", PROP_BOOL, 2, 0, 0);
+        addBuiltinIfSet(byName, sb, STATE_TIER, "tier", PROP_INT, 4, 0, 0);
+        return new ArrayList<StatePropDef>(byName.values());
+    }
+
+    private static void addBuiltinIfSet(
+            Map<String, StatePropDef> byName, int sb, int bit,
+            String name, int kind, int count, int minVal, int defVal) {
+        if ((sb & bit) != 0 && !byName.containsKey(name)) {
+            byName.put(name, new StatePropDef(-1, 0L, name, name, kind,
+                    32 - Integer.numberOfLeadingZeros(Math.max(1, count - 1)),
+                    count, (short) minVal, defVal, EMPTY_STRINGS));
+        }
+    }
+
+    private static Object resolveRuntimeProperty(StatePropDef def, ClassLoader cl, int tag) {
+        PropertyResolver custom = propertyResolver;
+        if (custom != null) {
+            Object resolved = custom.resolve(def, tag);
+            if (resolved != null) {
+                return resolved;
+            }
+        }
+        if (cl == null) {
+            return null;
+        }
+        boolean is121 = (tag == MC_1_21_1);
+        try {
+            Class<?> bspC = Class.forName(
+                    is121 ? "dts" : "net.minecraft.world.level.block.state.properties.BlockStateProperties",
+                    true, cl);
+            if (def.kind == PROP_DIR) {
+                if ("facing".equals(def.propertyName)) {
+                    String f = def.valueCount <= 4
+                            ? (is121 ? "R" : "HORIZONTAL_FACING")
+                            : (is121 ? "P" : "FACING");
+                    return bspC.getField(f).get(null);
+                }
+                if (is121) {
+                    Class<?> dpC = Class.forName("dtw", true, cl);
+                    return dpC.getMethod("a", String.class).invoke(null, def.propertyName);
+                }
+                Class<?> epC = Class.forName("net.minecraft.world.level.block.state.properties.EnumProperty", true, cl);
+                Class<?> dirC = Class.forName("net.minecraft.core.Direction", true, cl);
+                return epC.getMethod("create", String.class, Class.class).invoke(null, def.propertyName, dirC);
+            }
+            if (def.kind == PROP_AXIS) {
+                if ("axis".equals(def.propertyName)) {
+                    return bspC.getField(is121 ? "I" : "AXIS").get(null);
+                }
+                Class<?> epC = Class.forName(
+                        is121 ? "dua" : "net.minecraft.world.level.block.state.properties.EnumProperty", true, cl);
+                Class<?> axisC = Class.forName(
+                        is121 ? "ji$a" : "net.minecraft.core.Direction$Axis", true, cl);
+                return epC.getMethod(is121 ? "a" : "create", String.class, Class.class)
+                        .invoke(null, def.propertyName, axisC);
+            }
+            if (def.kind == PROP_BOOL) {
+                if ("lit".equals(def.propertyName)) {
+                    return bspC.getField(is121 ? "r" : "LIT").get(null);
+                }
+                if ("powered".equals(def.propertyName)) {
+                    return bspC.getField(is121 ? "w" : "POWERED").get(null);
+                }
+                if ("waterlogged".equals(def.propertyName)) {
+                    return bspC.getField(is121 ? "C" : "WATERLOGGED").get(null);
+                }
+                if ("open".equals(def.propertyName)) {
+                    return bspC.getField(is121 ? "u" : "OPEN").get(null);
+                }
+                Class<?> bpC = Class.forName(
+                        is121 ? "dtt" : "net.minecraft.world.level.block.state.properties.BooleanProperty", true, cl);
+                return bpC.getMethod(is121 ? "a" : "create", String.class).invoke(null, def.propertyName);
+            }
+            if (def.kind == PROP_INT) {
+                int max = def.minVal + Math.max(1, def.valueCount) - 1;
+                Class<?> ipC = Class.forName(
+                        is121 ? "duc" : "net.minecraft.world.level.block.state.properties.IntegerProperty", true, cl);
+                return ipC.getMethod(is121 ? "a" : "create", String.class, int.class, int.class)
+                        .invoke(null, def.propertyName, Integer.valueOf(def.minVal), Integer.valueOf(max));
+            }
+            if (def.kind == PROP_ENUM && def.enumValues.length > 0) {
+                String srIface = is121 ? "azk" : "net/minecraft/util/StringRepresentable";
+                String srMethod = is121 ? "c" : "getSerializedName";
+                String cacheKey = tag + "|" + def.propertyName + "|" + joinCsv(def.enumValues);
+                Class<?> enumCls = ENUM_CACHE.get(cacheKey);
+                if (enumCls == null) {
+                    long h = Xxh64.hash(cacheKey, 0L);
+                    String ename = GENERATED_PACKAGE + "PropEnum_" + Long.toHexString(h);
+                    byte[] bytes = generateStringRepresentableEnum(ename, srIface, srMethod, def.enumValues);
+                    Class<?> created = defineClass(cl, ename, bytes);
+                    Class<?> prev = ENUM_CACHE.putIfAbsent(cacheKey, created);
+                    enumCls = prev != null ? prev : created;
+                }
+                Class<?> epC = Class.forName(
+                        is121 ? "dua" : "net.minecraft.world.level.block.state.properties.EnumProperty", true, cl);
+                return epC.getMethod(is121 ? "a" : "create", String.class, Class.class)
+                        .invoke(null, def.propertyName, enumCls);
+            }
+        } catch (ReflectiveOperationException e) {
+            logWarn("resolveRuntimeProperty(" + def.propertyName + ")", e);
+        }
+        return null;
+    }
+
+    private static void addPropertiesToBuilder(Object builder, List<Object> props, int tag) {
+        String targetName = (tag == MC_1_21_1) ? "a" : "add";
+        Method[] methods = builder.getClass().getMethods();
+        Method chosen = null;
+        for (int i = 0; i < methods.length; i++) {
+            Method m = methods[i];
+            if (!m.getName().equals(targetName)) {
+                continue;
+            }
+            Class<?>[] pt = m.getParameterTypes();
+            if (pt.length == 1 && pt[0].isArray()) {
+                chosen = m;
+                break;
+            }
+        }
+        if (chosen == null) {
+            return;
+        }
+        try {
+            Class<?> comp = chosen.getParameterTypes()[0].getComponentType();
+            Object arr = Array.newInstance(comp, props.size());
+            for (int i = 0; i < props.size(); i++) {
+                Array.set(arr, i, props.get(i));
+            }
+            chosen.invoke(builder, arr);
+        } catch (ReflectiveOperationException e) {
+            logWarn("addPropertiesToBuilder", e);
+        }
+    }
+
+    private static Object applyVanillaPlacement(Object baseState, Object ctx, int sb, int tag) {
+        boolean is121 = (tag == MC_1_21_1);
+        ClassLoader cl = baseState.getClass().getClassLoader();
+        Object state = baseState;
+        try {
+            Class<?> bspC = Class.forName(
+                    is121 ? "dts" : "net.minecraft.world.level.block.state.properties.BlockStateProperties",
+                    true, cl);
+            Class<?> propC = Class.forName(
+                    is121 ? "duf" : "net.minecraft.world.level.block.state.properties.Property",
+                    true, cl);
+            Method hasProp = state.getClass().getMethod(is121 ? "b" : "hasProperty", propC);
+            Method setVal = state.getClass().getMethod(is121 ? "a" : "setValue", propC, Comparable.class);
+
+            if ((sb & STATE_FACING_6) != 0) {
+                Object facingProp = bspC.getField(is121 ? "P" : "FACING").get(null);
+                if (Boolean.TRUE.equals(hasProp.invoke(state, facingProp))) {
+                    Object dir = ctx.getClass().getMethod(is121 ? "d" : "getNearestLookingDirection").invoke(ctx);
+                    Object opp = dir.getClass().getMethod(is121 ? "g" : "getOpposite").invoke(dir);
+                    state = setVal.invoke(state, facingProp, opp);
+                }
+            } else if ((sb & STATE_FACING) != 0) {
+                Object hProp = bspC.getField(is121 ? "R" : "HORIZONTAL_FACING").get(null);
+                if (Boolean.TRUE.equals(hasProp.invoke(state, hProp))) {
+                    Object dir = ctx.getClass().getMethod(is121 ? "g" : "getHorizontalDirection").invoke(ctx);
+                    Object opp = dir.getClass().getMethod(is121 ? "g" : "getOpposite").invoke(dir);
+                    state = setVal.invoke(state, hProp, opp);
+                }
+            }
+            if ((sb & STATE_WATERLOGGED) != 0) {
+                Object wlProp = bspC.getField(is121 ? "C" : "WATERLOGGED").get(null);
+                if (Boolean.TRUE.equals(hasProp.invoke(state, wlProp))) {
+                    Object lvl = ctx.getClass().getMethod(is121 ? "q" : "getLevel").invoke(ctx);
+                    Object pos = ctx.getClass().getMethod(is121 ? "a" : "getClickedPos").invoke(ctx);
+                    Class<?> posC = Class.forName(is121 ? "jd" : "net.minecraft.core.BlockPos", true, cl);
+                    Object fs = lvl.getClass().getMethod(is121 ? "b_" : "getFluidState", posC).invoke(lvl, pos);
+                    Object ft = fs.getClass().getMethod(is121 ? "a" : "getType").invoke(fs);
+                    Class<?> fluidsC = Class.forName(
+                            is121 ? "epf" : "net.minecraft.world.level.material.Fluids", true, cl);
+                    Object water = fluidsC.getField(is121 ? "c" : "WATER").get(null);
+                    state = setVal.invoke(state, wlProp, Boolean.valueOf(ft == water));
+                }
+            }
+        } catch (ReflectiveOperationException e) {
+            logWarn("applyVanillaPlacement", e);
+        }
+        return state;
+    }
+
+    private static int extractVanillaFacing(Object state, int tag) {
+        boolean is121 = (tag == MC_1_21_1);
+        ClassLoader cl = state.getClass().getClassLoader();
+        try {
+            Class<?> bspC = Class.forName(
+                    is121 ? "dts" : "net.minecraft.world.level.block.state.properties.BlockStateProperties",
+                    true, cl);
+            Class<?> propC = Class.forName(
+                    is121 ? "duf" : "net.minecraft.world.level.block.state.properties.Property",
+                    true, cl);
+            Method hasProp = state.getClass().getMethod(is121 ? "b" : "hasProperty", propC);
+            Method getVal = state.getClass().getMethod(is121 ? "c" : "getValue", propC);
+            String[] fields = is121 ? new String[] { "P", "R" } : new String[] { "FACING", "HORIZONTAL_FACING" };
+            for (int i = 0; i < fields.length; i++) {
+                Object prop = bspC.getField(fields[i]).get(null);
+                if (Boolean.TRUE.equals(hasProp.invoke(state, prop))) {
+                    Object dir = getVal.invoke(state, prop);
+                    return extractDirectionFace(dir, tag);
+                }
+            }
+        } catch (ReflectiveOperationException e) {
+            logWarn("extractVanillaFacing", e);
+        }
+        return Msh2ShapeReader.FACE_NORTH;
+    }
+
+    private static int extractDirectionFace(Object dir, int tag) {
+        if (dir == null) {
+            return PortMirrorContainer.FACE_NONE;
+        }
+        if (dir instanceof Number) {
+            return ((Number) dir).intValue();
+        }
+        try {
+            String name = (tag == MC_1_21_1) ? "d" : "get3DDataValue";
+            Object val = dir.getClass().getMethod(name).invoke(dir);
+            if (val instanceof Number) {
+                return ((Number) val).intValue();
+            }
+        } catch (ReflectiveOperationException e) {
+            if (dir instanceof Enum<?>) {
+                return ((Enum<?>) dir).ordinal();
+            }
+            logWarn("extractDirectionFace", e);
+        }
+        return PortMirrorContainer.FACE_NONE;
+    }
+
+    private static Object buildVoxelShape(Object block, double[][] boxes, int tag) {
+        ShapeBuilder custom = shapeBuilder;
+        if (custom != null) {
+            if (boxes.length == 0) {
+                return custom.empty();
+            }
+            Object acc = custom.box(boxes[0]);
+            for (int i = 1; i < boxes.length; i++) {
+                acc = custom.union(acc, custom.box(boxes[i]));
+            }
+            return acc;
+        }
+        ClassLoader cl = block != null ? block.getClass().getClassLoader() : ProxyBlockFactory.class.getClassLoader();
+        boolean is121 = (tag == MC_1_21_1);
+        try {
+            Class<?> shapesC = Class.forName(
+                    is121 ? "exs" : "net.minecraft.world.phys.shapes.Shapes", true, cl);
+            Class<?> vsC = Class.forName(
+                    is121 ? "exv" : "net.minecraft.world.phys.shapes.VoxelShape", true, cl);
+            if (boxes.length == 0) {
+                return shapesC.getMethod(is121 ? "a" : "empty").invoke(null);
+            }
+            Method mCreate = shapesC.getMethod(is121 ? "b" : "create",
+                    double.class, double.class, double.class, double.class, double.class, double.class);
+            Method mOr = shapesC.getMethod(is121 ? "a" : "or", vsC, vsC);
+            double[] b0 = boxes[0];
+            Object acc = mCreate.invoke(null,
+                    Double.valueOf(b0[0]), Double.valueOf(b0[1]), Double.valueOf(b0[2]),
+                    Double.valueOf(b0[3]), Double.valueOf(b0[4]), Double.valueOf(b0[5]));
+            for (int i = 1; i < boxes.length; i++) {
+                double[] bi = boxes[i];
+                Object next = mCreate.invoke(null,
+                        Double.valueOf(bi[0]), Double.valueOf(bi[1]), Double.valueOf(bi[2]),
+                        Double.valueOf(bi[3]), Double.valueOf(bi[4]), Double.valueOf(bi[5]));
+                acc = mOr.invoke(null, acc, next);
+            }
+            return acc;
+        } catch (ReflectiveOperationException e) {
+            logWarn("buildVoxelShape", e);
+            return null;
+        }
+    }
+
+    private static int[] resolveCoords(Object level, Object pos, int tag) {
+        PosResolver pr = posResolver;
+        if (pr != null) {
+            int[] c = pr.resolve(level, pos, tag);
+            if (c != null && c.length >= 4) {
+                return c;
+            }
+        }
+        if (pos == null) {
+            return null;
+        }
+        if (pos instanceof int[] && ((int[]) pos).length >= 3) {
+            int[] a = (int[]) pos;
+            return new int[] { 0, a[0], a[1], a[2] };
+        }
+        boolean is121 = (tag == MC_1_21_1);
+        try {
+            int x = ((Number) pos.getClass().getMethod(is121 ? "u" : "getX").invoke(pos)).intValue();
+            int y = ((Number) pos.getClass().getMethod(is121 ? "v" : "getY").invoke(pos)).intValue();
+            int z = ((Number) pos.getClass().getMethod(is121 ? "w" : "getZ").invoke(pos)).intValue();
+            return new int[] { 0, x, y, z };
+        } catch (ReflectiveOperationException e) {
+            logWarn("resolveCoords", e);
+            return null;
+        }
+    }
+
+    private static int queryComparatorLevel(PortMirrorContainer.Store store, int dim, int x, int y, int z, int face) {
+        if (PortMirrorContainer.isValidSide(face)) {
+            PortMirrorContainer p = store.getOrFallbackPort(dim, x, y, z, face);
+            if (p != null) {
+                return clampComparator(p.getComparatorLevel());
+            }
+        }
+        PortMirrorContainer unsided = store.getPort(dim, x, y, z, PortMirrorContainer.FACE_NONE);
+        if (unsided != null) {
+            return clampComparator(unsided.getComparatorLevel());
+        }
+        int best = 0;
+        for (int f = 0; f < PortMirrorContainer.FACE_COUNT; f++) {
+            int lvl = store.getComparatorLevel(dim, x, y, z, f);
+            if (lvl > best) {
+                best = lvl;
+            }
+        }
+        return clampComparator(best);
+    }
+
+    private static int clampComparator(int level) {
+        if (level < 0) {
+            return 0;
+        }
+        return level > PortMirrorContainer.REDSTONE_MAX ? PortMirrorContainer.REDSTONE_MAX : level;
+    }
+
+    private static long[] decodeStack(Object stack, int tag) {
+        StackCodec codec = stackCodec;
+        if (codec == null) {
+            return null;
+        }
+        return codec.fromStack(stack, tag);
+    }
+
+    private static void applySetStack(PortMirrorContainer p, int slot, Object stack, int tag) {
+        PortMirrorContainer.Slot cur = p.getSlot(slot);
+        if (cur == null) {
+            return;
+        }
+        long[] info = decodeStack(stack, tag);
+        if (info == null || info[0] == 0L || info[2] <= 0L) {
+            p.setSlot(slot, cur.withContents(cur.isFiltered() ? cur.resourceHash : 0L, 0L,
+                    cur.isFiltered() ? cur.metaId : 0, cur.generation));
+            return;
+        }
+        long cap = cur.capacity > 0L ? cur.capacity : 64L;
+        long amt = Math.min(cap, info[2]);
+        p.setSlot(slot, cur.withContents(info[0], amt, (int) info[1], cur.generation));
+    }
+
+    private static final class PortContainerHandler implements InvocationHandler {
+        private final PortMirrorContainer.Store store;
+        private final int dim;
+        private final int x;
+        private final int y;
+        private final int z;
+        private final int tag;
+
+        PortContainerHandler(PortMirrorContainer.Store store, int dim, int x, int y, int z, int tag) {
+            this.store = store;
+            this.dim = dim;
+            this.x = x;
+            this.y = y;
+            this.z = z;
+            this.tag = tag;
+        }
+
+        PortMirrorContainer primaryPort() {
+            PortMirrorContainer unsided = store.getPort(dim, x, y, z, PortMirrorContainer.FACE_NONE);
+            if (unsided != null) {
+                return unsided;
+            }
+            for (int f = 0; f < PortMirrorContainer.FACE_COUNT; f++) {
+                PortMirrorContainer p = store.getPort(dim, x, y, z, f);
+                if (p != null) {
+                    return p;
+                }
+            }
+            return null;
+        }
+
+        @Override
+        public Object invoke(Object proxy, Method method, Object[] args) {
+            String name = method.getName();
+            int n = args == null ? 0 : args.length;
+            if ("equals".equals(name) && n == 1) {
+                return Boolean.valueOf(proxy == args[0]);
+            }
+            if ("hashCode".equals(name) && n == 0) {
+                return Integer.valueOf(System.identityHashCode(proxy));
+            }
+            if ("toString".equals(name) && n == 0) {
+                return "MarrowPortContainer(" + dim + "," + x + "," + y + "," + z + ")";
+            }
+            if (("getSlotsForFace".equals(name) || (tag == MC_1_21_1 && "a".equals(name)))
+                    && n == 1 && method.getReturnType() == int[].class) {
+                int face = extractDirectionFace(args[0], tag);
+                PortMirrorContainer p = store.getOrFallbackPort(dim, x, y, z, face);
+                return p == null ? EMPTY_INTS : p.getSlotsForFace(face);
+            }
+            if (("canPlaceItemThroughFace".equals(name) || (tag == MC_1_21_1 && "a".equals(name)))
+                    && n == 3 && method.getReturnType() == boolean.class) {
+                int slot = ((Integer) args[0]).intValue();
+                int face = extractDirectionFace(args[2], tag);
+                PortMirrorContainer p = store.getOrFallbackPort(dim, x, y, z, face);
+                if (p == null) {
+                    return Boolean.FALSE;
+                }
+                long[] info = decodeStack(args[1], tag);
+                return Boolean.valueOf(info != null && p.canPlaceItemThroughFace(slot, info[0], (int) info[1], face));
+            }
+            if (("canTakeItemThroughFace".equals(name) || (tag == MC_1_21_1 && "b".equals(name)))
+                    && n == 3 && method.getReturnType() == boolean.class) {
+                int slot = ((Integer) args[0]).intValue();
+                int face = extractDirectionFace(args[2], tag);
+                PortMirrorContainer p = store.getOrFallbackPort(dim, x, y, z, face);
+                if (p == null) {
+                    return Boolean.FALSE;
+                }
+                long[] info = decodeStack(args[1], tag);
+                if (info == null || info[0] == 0L) {
+                    return Boolean.valueOf(p.canTakeItemThroughFace(slot, face));
+                }
+                return Boolean.valueOf(p.canTakeItemThroughFace(slot, info[0], (int) info[1], face));
+            }
+            PortMirrorContainer primary = primaryPort();
+            if (("getContainerSize".equals(name) || (tag == MC_1_21_1 && "b".equals(name)))
+                    && n == 0 && method.getReturnType() == int.class) {
+                return Integer.valueOf(primary == null ? 0 : primary.getContainerSize());
+            }
+            if (("isEmpty".equals(name) || (tag == MC_1_21_1 && "c".equals(name)))
+                    && n == 0 && method.getReturnType() == boolean.class) {
+                if (primary == null) {
+                    return Boolean.TRUE;
+                }
+                int sz = primary.getContainerSize();
+                for (int i = 0; i < sz; i++) {
+                    PortMirrorContainer.Slot s = primary.getSlot(i);
+                    if (s != null && !s.isEmpty()) {
+                        return Boolean.FALSE;
+                    }
+                }
+                return Boolean.TRUE;
+            }
+            if (("getItem".equals(name) || (tag == MC_1_21_1 && "a".equals(name)))
+                    && n == 1 && method.getParameterTypes()[0] == int.class) {
+                int slot = ((Integer) args[0]).intValue();
+                StackCodec codec = stackCodec;
+                if (codec == null) {
+                    return null;
+                }
+                PortMirrorContainer.Slot s = primary == null ? null : primary.getSlot(slot);
+                return (s == null || s.isEmpty()) ? codec.emptyStack(tag) : codec.toStack(s, tag);
+            }
+            if (("removeItem".equals(name) || (tag == MC_1_21_1 && "a".equals(name)))
+                    && n == 2 && method.getParameterTypes()[0] == int.class
+                    && method.getParameterTypes()[1] == int.class) {
+                int slot = ((Integer) args[0]).intValue();
+                int count = ((Integer) args[1]).intValue();
+                return extractAsStack(primary, slot, count, tag);
+            }
+            if (("removeItemNoUpdate".equals(name) || (tag == MC_1_21_1 && "b".equals(name)))
+                    && n == 1 && method.getParameterTypes()[0] == int.class) {
+                int slot = ((Integer) args[0]).intValue();
+                PortMirrorContainer.Slot s = primary == null ? null : primary.getSlot(slot);
+                int amt = s == null ? 0 : (int) Math.min(Integer.MAX_VALUE, s.amount);
+                return extractAsStack(primary, slot, amt, tag);
+            }
+            if (("setItem".equals(name) || (tag == MC_1_21_1 && "a".equals(name)))
+                    && n == 2 && method.getReturnType() == void.class) {
+                if (primary != null) {
+                    applySetStack(primary, ((Integer) args[0]).intValue(), args[1], tag);
+                }
+                return null;
+            }
+            if (("setChanged".equals(name) || (tag == MC_1_21_1 && "e".equals(name))) && n == 0) {
+                if (primary != null) {
+                    primary.markDirty();
+                }
+                return null;
+            }
+            if (("stillValid".equals(name) || (tag == MC_1_21_1 && "a".equals(name)))
+                    && n == 1 && method.getReturnType() == boolean.class) {
+                return Boolean.valueOf(primary != null);
+            }
+            if (("clearContent".equals(name) || (tag == MC_1_21_1 && "a".equals(name)))
+                    && n == 0 && method.getReturnType() == void.class) {
+                if (primary != null) {
+                    int sz = primary.getContainerSize();
+                    for (int i = 0; i < sz; i++) {
+                        PortMirrorContainer.Slot s = primary.getSlot(i);
+                        if (s != null) {
+                            primary.setSlot(i, s.withContents(0L, 0L, 0, s.generation));
+                        }
+                    }
+                }
+                return null;
+            }
+            if ("getMaxStackSize".equals(name) || (tag == MC_1_21_1 && "al_".equals(name))) {
+                return Integer.valueOf(64);
+            }
+            if ("canPlaceItem".equals(name) || (tag == MC_1_21_1 && "b".equals(name))) {
+                if (n == 2 && method.getReturnType() == boolean.class) {
+                    if (primary == null) {
+                        return Boolean.FALSE;
+                    }
+                    long[] info = decodeStack(args[1], tag);
+                    return Boolean.valueOf(info != null
+                            && primary.canPlaceItemThroughFace(((Integer) args[0]).intValue(),
+                                    info[0], (int) info[1], primary.getSide()));
+                }
+            }
+            if ("iterator".equals(name) && n == 0) {
+                return Collections.emptyIterator();
+            }
+            if ("getEntitiesWithContainerOpen".equals(name) && n == 0) {
+                return Collections.emptyList();
+            }
+            return defaultReturnValue(method.getReturnType());
+        }
+
+        private static Object extractAsStack(PortMirrorContainer p, int slot, int count, int tag) {
+            StackCodec codec = stackCodec;
+            if (codec == null) {
+                return null;
+            }
+            if (p == null || count <= 0) {
+                return codec.emptyStack(tag);
+            }
+            PortMirrorContainer.Slot before = p.getSlot(slot);
+            if (before == null || before.isEmpty()) {
+                return codec.emptyStack(tag);
+            }
+            long taken = p.extractThroughFace(slot, count, p.getSide());
+            if (taken <= 0L) {
+                return codec.emptyStack(tag);
+            }
+            return codec.toStack(
+                    before.withContents(before.resourceHash, taken, before.metaId, before.generation), tag);
+        }
+    }
+
+    private static Object defaultReturnValue(Class<?> rt) {
+        if (rt == void.class || !rt.isPrimitive()) {
+            return null;
+        }
+        if (rt == boolean.class) {
+            return Boolean.FALSE;
+        }
+        if (rt == int.class) {
+            return Integer.valueOf(0);
+        }
+        if (rt == long.class) {
+            return Long.valueOf(0L);
+        }
+        if (rt == float.class) {
+            return Float.valueOf(0.0f);
+        }
+        if (rt == double.class) {
+            return Double.valueOf(0.0d);
+        }
+        if (rt == byte.class) {
+            return Byte.valueOf((byte) 0);
+        }
+        if (rt == short.class) {
+            return Short.valueOf((short) 0);
+        }
+        if (rt == char.class) {
+            return Character.valueOf('\0');
+        }
+        return null;
+    }
+
+    private static double[] unionAabb(double[][] boxes) {
+        double minX = boxes[0][0];
+        double minY = boxes[0][1];
+        double minZ = boxes[0][2];
+        double maxX = boxes[0][3];
+        double maxY = boxes[0][4];
+        double maxZ = boxes[0][5];
+        for (int i = 1; i < boxes.length; i++) {
+            double[] b = boxes[i];
+            if (b[0] < minX) minX = b[0];
+            if (b[1] < minY) minY = b[1];
+            if (b[2] < minZ) minZ = b[2];
+            if (b[3] > maxX) maxX = b[3];
+            if (b[4] > maxY) maxY = b[4];
+            if (b[5] > maxZ) maxZ = b[5];
+        }
+        return new double[] { minX, minY, minZ, maxX, maxY, maxZ };
+    }
+
+    private static Method findMethod(Class<?> cls, String name, Class<?>... params) {
+        Class<?> c = cls;
+        while (c != null) {
+            try {
+                return c.getDeclaredMethod(name, params);
+            } catch (NoSuchMethodException ignored) {
+                c = c.getSuperclass();
+            }
+        }
+        return null;
+    }
+
+    private static void logWarn(String op, Throwable err) {
+        Throwable cause = (err instanceof InvocationTargetException && err.getCause() != null)
+                ? err.getCause() : err;
+        System.err.println("[Marrow] ProxyBlockFactory." + op + ": " + cause);
+    }
+
+    static String toInternal(String name) {
+        return name.replace('.', '/');
+    }
+
+    static String symClass(SymbolTable symbols, String mojang, String fallback) {
+        if (symbols != null) {
+            String found = symbols.findClass(mojang);
+            if (found != null && !found.isEmpty()) {
+                return found;
+            }
+        }
+        return fallback;
+    }
+
+    static String symMethod(SymbolTable symbols, String owner, String mojang, String desc, String fallback) {
+        if (symbols != null) {
+            SymbolTable.Entry e = symbols.findMethod(owner, mojang, desc);
+            if (e != null && !e.name().isEmpty()) {
+                return e.name();
+            }
+        }
+        return fallback;
+    }
+
+    private static String shortPropName(String fullId) {
+        if (fullId == null || fullId.isEmpty()) {
+            return "";
+        }
+        int col = fullId.indexOf(':');
+        return col >= 0 ? fullId.substring(col + 1) : fullId;
+    }
+
+    private static String[] splitCsv(String csv) {
+        if (csv == null || csv.isEmpty()) {
+            return EMPTY_STRINGS;
+        }
+        String[] parts = csv.split(",", -1);
+        List<String> out = new ArrayList<String>(parts.length);
+        for (int i = 0; i < parts.length; i++) {
+            String s = parts[i].trim();
+            if (!s.isEmpty()) {
+                out.add(s);
+            }
+        }
+        return out.isEmpty() ? EMPTY_STRINGS : out.toArray(new String[out.size()]);
+    }
+
+    private static String joinCsv(String[] values) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < values.length; i++) {
+            if (i > 0) {
+                sb.append(',');
+            }
+            sb.append(values[i]);
+        }
+        return sb.toString();
+    }
+
+    private static String sanitizeEnumConst(String raw, int index) {
+        StringBuilder sb = new StringBuilder();
+        if (raw != null) {
+            for (int i = 0; i < raw.length(); i++) {
+                char c = Character.toUpperCase(raw.charAt(i));
+                if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
+                    sb.append(c);
+                } else {
+                    sb.append('_');
+                }
+            }
+        }
+        if (sb.length() == 0) {
+            return "V_" + index;
+        }
+        char first = sb.charAt(0);
+        if (first >= '0' && first <= '9') {
+            sb.insert(0, '_');
+        }
+        return sb.toString();
+    }
+
+    private static void checkMcntRange(long off, long len, long total, String name) {
+        if ((len > 0L && (off < MCNT_HEADER_AND_DIR_BYTES || off > total || len > total - off))
+                || (len == 0L && off != 0L && (off < MCNT_HEADER_AND_DIR_BYTES || off > total))) {
+            throw new IllegalArgumentException("invalid MCNT: " + name + " out of bounds");
+        }
+    }
+
+    private static String readUtf8Checked(byte[] buf, int poolOff, int poolLen, int off, int len) {
+        if (len == 0) {
+            return "";
+        }
+        long o = Integer.toUnsignedLong(off);
+        long l = Integer.toUnsignedLong(len);
+        if (o > poolLen || l > poolLen - o) {
+            throw new IllegalArgumentException("invalid MCNT: string pool slice out of bounds");
+        }
+        int start = poolOff + (int) o;
+        int n = (int) l;
+        if (!isValidUtf8(buf, start, n)) {
+            throw new IllegalArgumentException("invalid MCNT: invalid UTF-8 in string pool");
+        }
+        return new String(buf, start, n, StandardCharsets.UTF_8);
+    }
+
+    private static boolean isValidUtf8(byte[] buf, int off, int len) {
+        int i = off;
+        int end = off + len;
+        while (i < end) {
+            int b0 = buf[i] & 0xFF;
+            if (b0 < 0x80) {
+                i++;
+            } else if (b0 >= 0xC2 && b0 <= 0xDF) {
+                if (i + 1 >= end || (buf[i + 1] & 0xC0) != 0x80) return false;
+                i += 2;
+            } else if (b0 == 0xE0) {
+                if (i + 2 >= end) return false;
+                int b1 = buf[i + 1] & 0xFF;
+                if (b1 < 0xA0 || b1 > 0xBF || (buf[i + 2] & 0xC0) != 0x80) return false;
+                i += 3;
+            } else if ((b0 >= 0xE1 && b0 <= 0xEC) || (b0 >= 0xEE && b0 <= 0xEF)) {
+                if (i + 2 >= end || (buf[i + 1] & 0xC0) != 0x80 || (buf[i + 2] & 0xC0) != 0x80) return false;
+                i += 3;
+            } else if (b0 == 0xED) {
+                if (i + 2 >= end) return false;
+                int b1 = buf[i + 1] & 0xFF;
+                if (b1 < 0x80 || b1 > 0x9F || (buf[i + 2] & 0xC0) != 0x80) return false;
+                i += 3;
+            } else if (b0 == 0xF0) {
+                if (i + 3 >= end) return false;
+                int b1 = buf[i + 1] & 0xFF;
+                if (b1 < 0x90 || b1 > 0xBF || (buf[i + 2] & 0xC0) != 0x80 || (buf[i + 3] & 0xC0) != 0x80) return false;
+                i += 4;
+            } else if (b0 >= 0xF1 && b0 <= 0xF3) {
+                if (i + 3 >= end || (buf[i + 1] & 0xC0) != 0x80
+                        || (buf[i + 2] & 0xC0) != 0x80 || (buf[i + 3] & 0xC0) != 0x80) return false;
+                i += 4;
+            } else if (b0 == 0xF4) {
+                if (i + 3 >= end) return false;
+                int b1 = buf[i + 1] & 0xFF;
+                if (b1 < 0x80 || b1 > 0x8F || (buf[i + 2] & 0xC0) != 0x80 || (buf[i + 3] & 0xC0) != 0x80) return false;
+                i += 4;
+            } else {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static int le16u(byte[] d, int i) {
+        return (d[i] & 0xFF) | ((d[i + 1] & 0xFF) << 8);
+    }
+
+    private static int le32(byte[] d, int i) {
+        return (d[i] & 0xFF)
+                | ((d[i + 1] & 0xFF) << 8)
+                | ((d[i + 2] & 0xFF) << 16)
+                | ((d[i + 3] & 0xFF) << 24);
+    }
+
+    private static long le64(byte[] d, int i) {
+        return (le32(d, i) & 0xFFFFFFFFL) | ((le32(d, i + 4) & 0xFFFFFFFFL) << 32);
+    }
+
+    // -----------------------------------------------------------------------
+    // Public data types and callback interfaces
+    // -----------------------------------------------------------------------
+
+    /** Resolves one {@link StatePropDef} into a runtime {@code Property} object. */
+    public interface PropertyResolver {
+        Object resolve(StatePropDef def, int versionTag);
+    }
+
+    /** Constructs runtime compound {@code VoxelShape} instances from block-space {@code double[6]} boxes. */
+    public interface ShapeBuilder {
+        Object empty();
+        Object box(double[] blockBox);
+        Object union(Object a, Object b);
+    }
+
+    /** Computes a placed {@code BlockState} from a placement context. */
+    public interface PlacementHandler {
+        Object computePlacementState(
+                Object block, int defId, BlockStateSpec spec, Object baseState, Object context, int versionTag);
+    }
+
+    /** Resolves {@code [dim, x, y, z]} from a level and position (or 1.7.10 tile entity). */
+    public interface PosResolver {
+        int[] resolve(Object level, Object posOrTile, int versionTag);
+    }
+
+    /** Converts between {@link PortMirrorContainer.Slot} and runtime {@code ItemStack} objects. */
+    public interface StackCodec {
+        Object emptyStack(int versionTag);
+        Object toStack(PortMirrorContainer.Slot slot, int versionTag);
+        /** Returns {@code [resourceHash, metaId, count]}, or {@code null} for an empty stack. */
+        long[] fromStack(Object stack, int versionTag);
+    }
+
+    /** Extracts {@code (stateKey, face)} from a runtime {@code BlockState}. */
+    public interface StateExtractor {
+        int stateKey(int defId, Object state, int versionTag);
+        int facing(int defId, Object state, int versionTag);
+    }
+
+    /** Resolves the {@code FluidState} for a waterlogged proxy block (return {@code null} for {@code super}). */
+    public interface FluidHandler {
+        Object getFluidState(Object block, int defId, Object state, int versionTag);
+    }
+
+    /** Constructs passive 1.7.10 {@code TileEntity} instances for {@code ITileEntityProvider}. */
+    public interface TileEntityFactory17 {
+        Object create(int defId, Object world, int meta, Class<?> tileBaseClass);
+    }
+
+    /** Decoded {@code TBL_STATE_PROP} specification (32-byte wire record). */
+    public static final class StatePropDef {
+        public final int index;
+        public final long idHash;
+        public final String fullId;
+        public final String propertyName;
+        public final int kind;
+        public final int bitWidth;
+        public final int valueCount;
+        public final short minVal;
+        public final int defaultVal;
+        public final String[] enumValues;
+
+        public StatePropDef(
+                int index, long idHash, String fullId, String propertyName,
+                int kind, int bitWidth, int valueCount, short minVal, int defaultVal, String[] enumValues) {
+            this.index = index;
+            this.idHash = idHash;
+            this.fullId = fullId == null ? "" : fullId;
+            this.propertyName = propertyName == null ? "" : propertyName;
+            this.kind = kind & 0xFF;
+            this.bitWidth = bitWidth & 0xFF;
+            this.valueCount = valueCount & 0xFFFF;
+            this.minVal = minVal;
+            this.defaultVal = defaultVal & 0xFFFF;
+            this.enumValues = enumValues == null ? EMPTY_STRINGS : enumValues.clone();
+        }
+    }
+
+    /** Decoded {@code TBL_STATE_PROP} + {@code MBSP} table for an {@code MCNT} v1 blob. */
+    public static final class StatePropTable {
+        private final StatePropDef[] properties;
+        private final int[] blockStateBits;
+        private final int[] blockFlags;
+        private final Map<Integer, StatePropDef[]> blockProps;
+
+        StatePropTable(
+                StatePropDef[] properties,
+                int[] blockStateBits,
+                int[] blockFlags,
+                Map<Integer, StatePropDef[]> blockProps) {
+            this.properties = properties;
+            this.blockStateBits = blockStateBits;
+            this.blockFlags = blockFlags;
+            this.blockProps = blockProps;
+        }
+
+        public int propertyCount() {
+            return properties.length;
+        }
+
+        public StatePropDef property(int index) {
+            return properties[index];
+        }
+
+        public int blockCount() {
+            return blockStateBits.length;
+        }
+
+        public int blockStateBits(int blockIdx) {
+            return blockStateBits[blockIdx];
+        }
+
+        public int blockFlags(int blockIdx) {
+            return blockFlags[blockIdx];
+        }
+
+        public int linkedBlockCount() {
+            return blockProps.size();
+        }
+
+        public StatePropDef[] propertiesForBlock(int blockIdx) {
+            StatePropDef[] arr = blockProps.get(Integer.valueOf(blockIdx));
+            return arr == null ? EMPTY_PROPS : arr.clone();
+        }
+    }
+
+    /** Registered state bits, flags, and linked {@code MBSP} properties for one block {@code defId}. */
+    public static final class BlockStateSpec {
+        public final int defId;
+        public final int stateBits;
+        public final int flags;
+        public final StatePropDef[] props;
+
+        public BlockStateSpec(int defId, int stateBits, int flags, StatePropDef[] props) {
+            this.defId = defId;
+            this.stateBits = stateBits;
+            this.flags = flags;
+            this.props = props == null ? EMPTY_PROPS : props.clone();
+        }
+
+        /** Returns true when this block should carry {@code SimpleWaterloggedBlock} and {@code getFluidState}. */
+        public boolean isWaterlogged() {
+            return (flags & BLK_WATERLOGGABLE) != 0 || (stateBits & STATE_WATERLOGGED) != 0;
+        }
+    }
+
+    /** Immutable configuration for {@link #generate(BlockSpec)}. */
+    public static final class BlockSpec {
+        public final int mcCode;
+        public final String className;
+        public final boolean waterlogged;
+        public final boolean emitAnalogOutput;
+        public final boolean emitLifecycleHooks;
+        public final BlockSymbols symbols;
+
+        private BlockSpec(Builder b) {
+            this.mcCode = b.mcCode;
+            this.className = b.className != null ? b.className : defaultClassName(b.mcCode);
+            this.waterlogged = b.waterlogged;
+            this.emitAnalogOutput = b.emitAnalogOutput;
+            this.emitLifecycleHooks = b.emitLifecycleHooks;
+            this.symbols = b.symbols != null ? b.symbols : BlockSymbols.forVersion(b.mcCode, null);
+        }
+
+        public static Builder builder(int mcCode) {
+            return new Builder(mcCode);
+        }
+
+        public static final class Builder {
+            private final int mcCode;
+            private String className;
+            private boolean waterlogged;
+            private boolean emitAnalogOutput = true;
+            private boolean emitLifecycleHooks = true;
+            private BlockSymbols symbols;
+
+            private Builder(int mcCode) {
+                this.mcCode = mcCode;
+            }
+
+            public Builder className(String className) {
+                this.className = className;
+                return this;
+            }
+
+            public Builder waterlogged(boolean waterlogged) {
+                this.waterlogged = waterlogged;
+                return this;
+            }
+
+            public Builder emitAnalogOutput(boolean emitAnalogOutput) {
+                this.emitAnalogOutput = emitAnalogOutput;
+                return this;
+            }
+
+            public Builder emitLifecycleHooks(boolean emitLifecycleHooks) {
+                this.emitLifecycleHooks = emitLifecycleHooks;
+                return this;
+            }
+
+            public Builder symbols(BlockSymbols symbols) {
+                this.symbols = symbols;
+                return this;
+            }
+
+            public BlockSpec build() {
+                return new BlockSpec(this);
+            }
+        }
+    }
+
+    /**
+     * Resolved internal JVM class and method names for emitting a proxy block across 1.7.10,
+     * 1.21.1, or 26.1.2 (or against synthetic base classes in unit tests).
+     */
+    public static final class BlockSymbols {
+        public final String block;
+        public final String blockProperties;
+        public final String blockState;
+        public final String blockPos;
+        public final String blockGetter;
+        public final String levelAccessor;
+        public final String level;
+        public final String serverLevel;
+        public final String collisionContext;
+        public final String voxelShape;
+        public final String stateBuilder;
+        public final String blockPlaceContext;
+        public final String fluidState;
+        public final String worldlyContainer;
+        public final String worldlyContainerHolder;
+        public final String simpleWaterloggedBlock;
+        public final String direction;
+        public final String player;
+        public final String livingEntity;
+        public final String itemStack;
+        public final String interactionHand;
+        public final String blockHitResult;
+        public final String interactionResult;
+        public final String itemInteractionResult;
+
+        // 1.7.10 types
+        public final String material17;
+        public final String world17;
+        public final String blockAccess17;
+        public final String aabb17;
+        public final String tileEntity17;
+        public final String tileEntityProvider17;
+        public final String sidedInventory17;
+
+        // Modern method names
+        public final String mCreateStateDef;
+        public final String mGetStateForPlacement;
+        public final String mGetShape;
+        public final String mGetCollisionShape;
+        public final String mGetContainer;
+        public final String mHasAnalogOutput;
+        public final String mGetAnalogOutput;
+        public final String mGetFluidState;
+        public final String mUseItemOn;
+        public final String mUseWithoutItem;
+        public final String mSetPlacedBy;
+        public final String mOnRemove;
+        public final String mStateGetBlock;
+
+        // 1.7.10 method names
+        public final String mOpaque17;
+        public final String mNormal17;
+        public final String mRenderPass17;
+        public final String mCreateTile17;
+        public final String mOnBlockPlaced17;
+        public final String mSetBounds17;
+        public final String mGetCollision17;
+        public final String mOnActivated17;
+        public final String mOnAdded17;
+        public final String mBreakBlock17;
+        public final String mTileUpdate17;
+        public final String mSidedSlots17;
+        public final String mSidedCanInsert17;
+        public final String mSidedCanExtract17;
+        public final String mInvSize17;
+        public final String mInvGet17;
+        public final String mInvDecr17;
+        public final String mInvClosing17;
+        public final String mInvSet17;
+        public final String mInvName17;
+        public final String mInvHasCustomName17;
+        public final String mInvStackLimit17;
+        public final String mInvMarkDirty17;
+        public final String mInvUseable17;
+        public final String mInvOpen17;
+        public final String mInvClose17;
+        public final String mInvValid17;
+
+        private BlockSymbols(Builder b) {
+            this.block = b.block;
+            this.blockProperties = b.blockProperties;
+            this.blockState = b.blockState;
+            this.blockPos = b.blockPos;
+            this.blockGetter = b.blockGetter;
+            this.levelAccessor = b.levelAccessor;
+            this.level = b.level;
+            this.serverLevel = b.serverLevel;
+            this.collisionContext = b.collisionContext;
+            this.voxelShape = b.voxelShape;
+            this.stateBuilder = b.stateBuilder;
+            this.blockPlaceContext = b.blockPlaceContext;
+            this.fluidState = b.fluidState;
+            this.worldlyContainer = b.worldlyContainer;
+            this.worldlyContainerHolder = b.worldlyContainerHolder;
+            this.simpleWaterloggedBlock = b.simpleWaterloggedBlock;
+            this.direction = b.direction;
+            this.player = b.player;
+            this.livingEntity = b.livingEntity;
+            this.itemStack = b.itemStack;
+            this.interactionHand = b.interactionHand;
+            this.blockHitResult = b.blockHitResult;
+            this.interactionResult = b.interactionResult;
+            this.itemInteractionResult = b.itemInteractionResult;
+            this.material17 = b.material17;
+            this.world17 = b.world17;
+            this.blockAccess17 = b.blockAccess17;
+            this.aabb17 = b.aabb17;
+            this.tileEntity17 = b.tileEntity17;
+            this.tileEntityProvider17 = b.tileEntityProvider17;
+            this.sidedInventory17 = b.sidedInventory17;
+            this.mCreateStateDef = b.mCreateStateDef;
+            this.mGetStateForPlacement = b.mGetStateForPlacement;
+            this.mGetShape = b.mGetShape;
+            this.mGetCollisionShape = b.mGetCollisionShape;
+            this.mGetContainer = b.mGetContainer;
+            this.mHasAnalogOutput = b.mHasAnalogOutput;
+            this.mGetAnalogOutput = b.mGetAnalogOutput;
+            this.mGetFluidState = b.mGetFluidState;
+            this.mUseItemOn = b.mUseItemOn;
+            this.mUseWithoutItem = b.mUseWithoutItem;
+            this.mSetPlacedBy = b.mSetPlacedBy;
+            this.mOnRemove = b.mOnRemove;
+            this.mStateGetBlock = b.mStateGetBlock;
+            this.mOpaque17 = b.mOpaque17;
+            this.mNormal17 = b.mNormal17;
+            this.mRenderPass17 = b.mRenderPass17;
+            this.mCreateTile17 = b.mCreateTile17;
+            this.mOnBlockPlaced17 = b.mOnBlockPlaced17;
+            this.mSetBounds17 = b.mSetBounds17;
+            this.mGetCollision17 = b.mGetCollision17;
+            this.mOnActivated17 = b.mOnActivated17;
+            this.mOnAdded17 = b.mOnAdded17;
+            this.mBreakBlock17 = b.mBreakBlock17;
+            this.mTileUpdate17 = b.mTileUpdate17;
+            this.mSidedSlots17 = b.mSidedSlots17;
+            this.mSidedCanInsert17 = b.mSidedCanInsert17;
+            this.mSidedCanExtract17 = b.mSidedCanExtract17;
+            this.mInvSize17 = b.mInvSize17;
+            this.mInvGet17 = b.mInvGet17;
+            this.mInvDecr17 = b.mInvDecr17;
+            this.mInvClosing17 = b.mInvClosing17;
+            this.mInvSet17 = b.mInvSet17;
+            this.mInvName17 = b.mInvName17;
+            this.mInvHasCustomName17 = b.mInvHasCustomName17;
+            this.mInvStackLimit17 = b.mInvStackLimit17;
+            this.mInvMarkDirty17 = b.mInvMarkDirty17;
+            this.mInvUseable17 = b.mInvUseable17;
+            this.mInvOpen17 = b.mInvOpen17;
+            this.mInvClose17 = b.mInvClose17;
+            this.mInvValid17 = b.mInvValid17;
+        }
+
+        /** Resolves default verified symbols for {@code mcCode}, overlaid by {@code st} when non-null. */
+        public static BlockSymbols forVersion(int mcCode, SymbolTable st) {
+            Builder b = new Builder();
+            if (mcCode == MC_1_7_10) {
+                b.block = symClass(st, "net/minecraft/block/Block", "aji");
+                b.material17 = symClass(st, "net/minecraft/block/material/Material", "awt");
+                b.world17 = symClass(st, "net/minecraft/world/World", "ahb");
+                b.blockAccess17 = symClass(st, "net/minecraft/world/IBlockAccess", "ahl");
+                b.aabb17 = symClass(st, "net/minecraft/util/AxisAlignedBB", "azt");
+                b.tileEntity17 = symClass(st, "net/minecraft/tileentity/TileEntity", "aor");
+                b.tileEntityProvider17 = symClass(st, "net/minecraft/block/ITileEntityProvider", "akw");
+                b.sidedInventory17 = symClass(st, "net/minecraft/inventory/ISidedInventory", "rl");
+                b.player = symClass(st, "net/minecraft/entity/player/EntityPlayer", "yz");
+                b.itemStack = symClass(st, "net/minecraft/item/ItemStack", "add");
+                b.mHasAnalogOutput = "M";
+                b.mGetAnalogOutput = "g";
+                b.mOpaque17 = "c";
+                b.mNormal17 = "d";
+                b.mRenderPass17 = "w";
+                b.mCreateTile17 = "a";
+                b.mOnBlockPlaced17 = "a";
+                b.mSetBounds17 = "a";
+                b.mGetCollision17 = "a";
+                b.mOnActivated17 = "a";
+                b.mOnAdded17 = "b";
+                b.mBreakBlock17 = "a";
+                b.mTileUpdate17 = "h";
+                b.mSidedSlots17 = "c";
+                b.mSidedCanInsert17 = "a";
+                b.mSidedCanExtract17 = "b";
+                b.mInvSize17 = "a";
+                b.mInvGet17 = "a";
+                b.mInvDecr17 = "a";
+                b.mInvClosing17 = "a_";
+                b.mInvSet17 = "a";
+                b.mInvName17 = "b";
+                b.mInvHasCustomName17 = "k_";
+                b.mInvStackLimit17 = "d";
+                b.mInvMarkDirty17 = "e";
+                b.mInvUseable17 = "a";
+                b.mInvOpen17 = "f";
+                b.mInvClose17 = "l_";
+                b.mInvValid17 = "b";
+                return new BlockSymbols(b);
+            }
+            boolean is121 = (mcCode == MC_1_21_1);
+            String mBlk = "net/minecraft/world/level/block/Block";
+            String mBh = "net/minecraft/world/level/block/state/BlockBehaviour";
+            String mWch = "net/minecraft/world/WorldlyContainerHolder";
+            b.block = symClass(st, mBlk, is121 ? "dfy" : mBlk);
+            b.blockProperties = symClass(st, mBh + "$Properties", is121 ? "dtb$d" : mBh + "$Properties");
+            b.blockState = symClass(st, "net/minecraft/world/level/block/state/BlockState",
+                    is121 ? "dtc" : "net/minecraft/world/level/block/state/BlockState");
+            b.blockPos = symClass(st, "net/minecraft/core/BlockPos",
+                    is121 ? "jd" : "net/minecraft/core/BlockPos");
+            b.blockGetter = symClass(st, "net/minecraft/world/level/BlockGetter",
+                    is121 ? "dcc" : "net/minecraft/world/level/BlockGetter");
+            b.levelAccessor = symClass(st, "net/minecraft/world/level/LevelAccessor",
+                    is121 ? "dcx" : "net/minecraft/world/level/LevelAccessor");
+            b.level = symClass(st, "net/minecraft/world/level/Level",
+                    is121 ? "dcw" : "net/minecraft/world/level/Level");
+            b.serverLevel = symClass(st, "net/minecraft/server/level/ServerLevel",
+                    is121 ? "aqu" : "net/minecraft/server/level/ServerLevel");
+            b.collisionContext = symClass(st, "net/minecraft/world/phys/shapes/CollisionContext",
+                    is121 ? "exh" : "net/minecraft/world/phys/shapes/CollisionContext");
+            b.voxelShape = symClass(st, "net/minecraft/world/phys/shapes/VoxelShape",
+                    is121 ? "exv" : "net/minecraft/world/phys/shapes/VoxelShape");
+            b.stateBuilder = symClass(st, "net/minecraft/world/level/block/state/StateDefinition$Builder",
+                    is121 ? "dtd$a" : "net/minecraft/world/level/block/state/StateDefinition$Builder");
+            b.blockPlaceContext = symClass(st, "net/minecraft/world/item/context/BlockPlaceContext",
+                    is121 ? "cyd" : "net/minecraft/world/item/context/BlockPlaceContext");
+            b.fluidState = symClass(st, "net/minecraft/world/level/material/FluidState",
+                    is121 ? "epe" : "net/minecraft/world/level/material/FluidState");
+            b.worldlyContainer = symClass(st, "net/minecraft/world/WorldlyContainer",
+                    is121 ? "brd" : "net/minecraft/world/WorldlyContainer");
+            b.worldlyContainerHolder = symClass(st, mWch, is121 ? "bre" : mWch);
+            b.simpleWaterloggedBlock = symClass(st, "net/minecraft/world/level/block/SimpleWaterloggedBlock",
+                    is121 ? "dna" : "net/minecraft/world/level/block/SimpleWaterloggedBlock");
+            b.direction = symClass(st, "net/minecraft/core/Direction",
+                    is121 ? "ji" : "net/minecraft/core/Direction");
+            b.player = symClass(st, "net/minecraft/world/entity/player/Player",
+                    is121 ? "cmx" : "net/minecraft/world/entity/player/Player");
+            b.livingEntity = symClass(st, "net/minecraft/world/entity/LivingEntity",
+                    is121 ? "btn" : "net/minecraft/world/entity/LivingEntity");
+            b.itemStack = symClass(st, "net/minecraft/world/item/ItemStack",
+                    is121 ? "cuq" : "net/minecraft/world/item/ItemStack");
+            b.interactionHand = symClass(st, "net/minecraft/world/InteractionHand",
+                    is121 ? "bqq" : "net/minecraft/world/InteractionHand");
+            b.blockHitResult = symClass(st, "net/minecraft/world/phys/BlockHitResult",
+                    is121 ? "ewy" : "net/minecraft/world/phys/BlockHitResult");
+            b.interactionResult = symClass(st, "net/minecraft/world/InteractionResult",
+                    is121 ? "bqr" : "net/minecraft/world/InteractionResult");
+            b.itemInteractionResult = is121
+                    ? symClass(st, "net/minecraft/world/ItemInteractionResult", "bqt")
+                    : b.interactionResult;
+
+            b.mCreateStateDef = symMethod(st, mBlk, "createBlockStateDefinition",
+                    "(Lnet/minecraft/world/level/block/state/StateDefinition$Builder;)V",
+                    is121 ? "a" : "createBlockStateDefinition");
+            b.mGetStateForPlacement = symMethod(st, mBlk, "getStateForPlacement",
+                    "(Lnet/minecraft/world/item/context/BlockPlaceContext;)Lnet/minecraft/world/level/block/state/BlockState;",
+                    is121 ? "a" : "getStateForPlacement");
+            b.mGetShape = symMethod(st, mBh, "getShape",
+                    "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/BlockGetter;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/phys/shapes/CollisionContext;)Lnet/minecraft/world/phys/shapes/VoxelShape;",
+                    is121 ? "a" : "getShape");
+            b.mGetCollisionShape = symMethod(st, mBh, "getCollisionShape",
+                    "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/BlockGetter;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/phys/shapes/CollisionContext;)Lnet/minecraft/world/phys/shapes/VoxelShape;",
+                    is121 ? "b" : "getCollisionShape");
+            b.mGetContainer = symMethod(st, mWch, "getContainer",
+                    "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/LevelAccessor;Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/WorldlyContainer;",
+                    is121 ? "a" : "getContainer");
+            b.mHasAnalogOutput = symMethod(st, mBh, "hasAnalogOutputSignal",
+                    "(Lnet/minecraft/world/level/block/state/BlockState;)Z",
+                    is121 ? "c_" : "hasAnalogOutputSignal");
+            b.mGetAnalogOutput = is121
+                    ? symMethod(st, mBh, "getAnalogOutputSignal",
+                            "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;)I", "a")
+                    : symMethod(st, mBh, "getAnalogOutputSignal",
+                            "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/core/Direction;)I",
+                            "getAnalogOutputSignal");
+            b.mGetFluidState = symMethod(st, mBh, "getFluidState",
+                    "(Lnet/minecraft/world/level/block/state/BlockState;)Lnet/minecraft/world/level/material/FluidState;",
+                    is121 ? "b_" : "getFluidState");
+            b.mUseItemOn = is121
+                    ? symMethod(st, mBh, "useItemOn",
+                            "(Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/InteractionHand;Lnet/minecraft/world/phys/BlockHitResult;)Lnet/minecraft/world/ItemInteractionResult;", "a")
+                    : symMethod(st, mBh, "useItemOn",
+                            "(Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/InteractionHand;Lnet/minecraft/world/phys/BlockHitResult;)Lnet/minecraft/world/InteractionResult;",
+                            "useItemOn");
+            b.mUseWithoutItem = symMethod(st, mBh, "useWithoutItem",
+                    "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/phys/BlockHitResult;)Lnet/minecraft/world/InteractionResult;",
+                    is121 ? "a" : "useWithoutItem");
+            b.mSetPlacedBy = symMethod(st, mBlk, "setPlacedBy",
+                    "(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/entity/LivingEntity;Lnet/minecraft/world/item/ItemStack;)V",
+                    is121 ? "a" : "setPlacedBy");
+            b.mOnRemove = is121
+                    ? symMethod(st, mBh, "onRemove",
+                            "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Z)V", "a")
+                    : symMethod(st, mBh, "affectNeighborsAfterRemoval",
+                            "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;Z)V",
+                            "affectNeighborsAfterRemoval");
+            b.mStateGetBlock = symMethod(st, mBh + "$BlockStateBase", "getBlock",
+                    "()Lnet/minecraft/world/level/block/Block;",
+                    is121 ? "b" : "getBlock");
+            return new BlockSymbols(b);
+        }
+
+        public Builder toBuilder() {
+            Builder b = new Builder();
+            b.block = block; b.blockProperties = blockProperties; b.blockState = blockState;
+            b.blockPos = blockPos; b.blockGetter = blockGetter; b.levelAccessor = levelAccessor;
+            b.level = level; b.serverLevel = serverLevel; b.collisionContext = collisionContext;
+            b.voxelShape = voxelShape; b.stateBuilder = stateBuilder; b.blockPlaceContext = blockPlaceContext;
+            b.fluidState = fluidState; b.worldlyContainer = worldlyContainer;
+            b.worldlyContainerHolder = worldlyContainerHolder; b.simpleWaterloggedBlock = simpleWaterloggedBlock;
+            b.direction = direction; b.player = player; b.livingEntity = livingEntity;
+            b.itemStack = itemStack; b.interactionHand = interactionHand; b.blockHitResult = blockHitResult;
+            b.interactionResult = interactionResult; b.itemInteractionResult = itemInteractionResult;
+            b.material17 = material17; b.world17 = world17; b.blockAccess17 = blockAccess17;
+            b.aabb17 = aabb17; b.tileEntity17 = tileEntity17; b.tileEntityProvider17 = tileEntityProvider17;
+            b.sidedInventory17 = sidedInventory17;
+            b.mCreateStateDef = mCreateStateDef; b.mGetStateForPlacement = mGetStateForPlacement;
+            b.mGetShape = mGetShape; b.mGetCollisionShape = mGetCollisionShape;
+            b.mGetContainer = mGetContainer; b.mHasAnalogOutput = mHasAnalogOutput;
+            b.mGetAnalogOutput = mGetAnalogOutput; b.mGetFluidState = mGetFluidState;
+            b.mUseItemOn = mUseItemOn; b.mUseWithoutItem = mUseWithoutItem;
+            b.mSetPlacedBy = mSetPlacedBy; b.mOnRemove = mOnRemove; b.mStateGetBlock = mStateGetBlock;
+            b.mOpaque17 = mOpaque17; b.mNormal17 = mNormal17; b.mRenderPass17 = mRenderPass17;
+            b.mCreateTile17 = mCreateTile17; b.mOnBlockPlaced17 = mOnBlockPlaced17;
+            b.mSetBounds17 = mSetBounds17; b.mGetCollision17 = mGetCollision17;
+            b.mOnActivated17 = mOnActivated17; b.mOnAdded17 = mOnAdded17; b.mBreakBlock17 = mBreakBlock17;
+            b.mTileUpdate17 = mTileUpdate17; b.mSidedSlots17 = mSidedSlots17;
+            b.mSidedCanInsert17 = mSidedCanInsert17; b.mSidedCanExtract17 = mSidedCanExtract17;
+            b.mInvSize17 = mInvSize17; b.mInvGet17 = mInvGet17; b.mInvDecr17 = mInvDecr17;
+            b.mInvClosing17 = mInvClosing17; b.mInvSet17 = mInvSet17; b.mInvName17 = mInvName17;
+            b.mInvHasCustomName17 = mInvHasCustomName17; b.mInvStackLimit17 = mInvStackLimit17;
+            b.mInvMarkDirty17 = mInvMarkDirty17; b.mInvUseable17 = mInvUseable17;
+            b.mInvOpen17 = mInvOpen17; b.mInvClose17 = mInvClose17; b.mInvValid17 = mInvValid17;
+            return b;
+        }
+
+        public static final class Builder {
+            String block, blockProperties, blockState, blockPos, blockGetter, levelAccessor, level, serverLevel;
+            String collisionContext, voxelShape, stateBuilder, blockPlaceContext, fluidState;
+            String worldlyContainer, worldlyContainerHolder, simpleWaterloggedBlock, direction;
+            String player, livingEntity, itemStack, interactionHand, blockHitResult;
+            String interactionResult, itemInteractionResult;
+            String material17, world17, blockAccess17, aabb17, tileEntity17, tileEntityProvider17, sidedInventory17;
+            String mCreateStateDef, mGetStateForPlacement, mGetShape, mGetCollisionShape;
+            String mGetContainer, mHasAnalogOutput, mGetAnalogOutput, mGetFluidState;
+            String mUseItemOn, mUseWithoutItem, mSetPlacedBy, mOnRemove, mStateGetBlock;
+            String mOpaque17, mNormal17, mRenderPass17, mCreateTile17, mOnBlockPlaced17;
+            String mSetBounds17, mGetCollision17, mOnActivated17, mOnAdded17, mBreakBlock17;
+            String mTileUpdate17, mSidedSlots17, mSidedCanInsert17, mSidedCanExtract17;
+            String mInvSize17, mInvGet17, mInvDecr17, mInvClosing17, mInvSet17, mInvName17;
+            String mInvHasCustomName17, mInvStackLimit17, mInvMarkDirty17, mInvUseable17;
+            String mInvOpen17, mInvClose17, mInvValid17;
+
+            public Builder block(String v) { this.block = toInternal(v); return this; }
+            public Builder blockProperties(String v) { this.blockProperties = toInternal(v); return this; }
+            public Builder blockState(String v) { this.blockState = toInternal(v); return this; }
+            public Builder blockPos(String v) { this.blockPos = toInternal(v); return this; }
+            public Builder blockGetter(String v) { this.blockGetter = toInternal(v); return this; }
+            public Builder levelAccessor(String v) { this.levelAccessor = toInternal(v); return this; }
+            public Builder level(String v) { this.level = toInternal(v); return this; }
+            public Builder serverLevel(String v) { this.serverLevel = toInternal(v); return this; }
+            public Builder collisionContext(String v) { this.collisionContext = toInternal(v); return this; }
+            public Builder voxelShape(String v) { this.voxelShape = toInternal(v); return this; }
+            public Builder stateBuilder(String v) { this.stateBuilder = toInternal(v); return this; }
+            public Builder blockPlaceContext(String v) { this.blockPlaceContext = toInternal(v); return this; }
+            public Builder fluidState(String v) { this.fluidState = toInternal(v); return this; }
+            public Builder worldlyContainer(String v) { this.worldlyContainer = toInternal(v); return this; }
+            public Builder worldlyContainerHolder(String v) { this.worldlyContainerHolder = toInternal(v); return this; }
+            public Builder simpleWaterloggedBlock(String v) { this.simpleWaterloggedBlock = toInternal(v); return this; }
+            public Builder direction(String v) { this.direction = toInternal(v); return this; }
+            public Builder player(String v) { this.player = toInternal(v); return this; }
+            public Builder livingEntity(String v) { this.livingEntity = toInternal(v); return this; }
+            public Builder itemStack(String v) { this.itemStack = toInternal(v); return this; }
+            public Builder interactionHand(String v) { this.interactionHand = toInternal(v); return this; }
+            public Builder blockHitResult(String v) { this.blockHitResult = toInternal(v); return this; }
+            public Builder interactionResult(String v) { this.interactionResult = toInternal(v); return this; }
+            public Builder itemInteractionResult(String v) { this.itemInteractionResult = toInternal(v); return this; }
+            public Builder material17(String v) { this.material17 = toInternal(v); return this; }
+            public Builder world17(String v) { this.world17 = toInternal(v); return this; }
+            public Builder blockAccess17(String v) { this.blockAccess17 = toInternal(v); return this; }
+            public Builder aabb17(String v) { this.aabb17 = toInternal(v); return this; }
+            public Builder tileEntity17(String v) { this.tileEntity17 = toInternal(v); return this; }
+            public Builder tileEntityProvider17(String v) { this.tileEntityProvider17 = toInternal(v); return this; }
+            public Builder sidedInventory17(String v) { this.sidedInventory17 = toInternal(v); return this; }
+            public Builder mCreateStateDef(String v) { this.mCreateStateDef = v; return this; }
+            public Builder mGetStateForPlacement(String v) { this.mGetStateForPlacement = v; return this; }
+            public Builder mGetShape(String v) { this.mGetShape = v; return this; }
+            public Builder mGetCollisionShape(String v) { this.mGetCollisionShape = v; return this; }
+            public Builder mGetContainer(String v) { this.mGetContainer = v; return this; }
+            public Builder mHasAnalogOutput(String v) { this.mHasAnalogOutput = v; return this; }
+            public Builder mGetAnalogOutput(String v) { this.mGetAnalogOutput = v; return this; }
+            public Builder mGetFluidState(String v) { this.mGetFluidState = v; return this; }
+            public Builder mUseItemOn(String v) { this.mUseItemOn = v; return this; }
+            public Builder mUseWithoutItem(String v) { this.mUseWithoutItem = v; return this; }
+            public Builder mSetPlacedBy(String v) { this.mSetPlacedBy = v; return this; }
+            public Builder mOnRemove(String v) { this.mOnRemove = v; return this; }
+            public Builder mStateGetBlock(String v) { this.mStateGetBlock = v; return this; }
+
+            public BlockSymbols build() {
+                return new BlockSymbols(this);
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Package-private JVMS-4.1 Java 8 classfile emitter (shared with ProxyItemFactory)
+    // -----------------------------------------------------------------------
+
+    static final class Label {
+        int pc = -1;
+        final List<Integer> patches = new ArrayList<Integer>();
+        VType[] locals;
+        VType[] stack;
+    }
+
+    static final class VType {
+        static final int TAG_TOP = 0;
+        static final int TAG_INTEGER = 1;
+        static final int TAG_FLOAT = 2;
+        static final int TAG_DOUBLE = 3;
+        static final int TAG_LONG = 4;
+        static final int TAG_NULL = 5;
+        static final int TAG_UNINIT_THIS = 6;
+        static final int TAG_OBJECT = 7;
+
+        static final VType TOP = new VType(TAG_TOP, null);
+        static final VType INT = new VType(TAG_INTEGER, null);
+        static final VType FLOAT = new VType(TAG_FLOAT, null);
+        static final VType DOUBLE = new VType(TAG_DOUBLE, null);
+        static final VType LONG = new VType(TAG_LONG, null);
+        static final VType NULL = new VType(TAG_NULL, null);
+        static final VType UNINIT_THIS = new VType(TAG_UNINIT_THIS, null);
+        static final VType OBJECT = new VType(TAG_OBJECT, "java/lang/Object");
+
+        final int tag;
+        final String internalName;
+
+        private VType(int tag, String internalName) {
+            this.tag = tag;
+            this.internalName = internalName;
+        }
+
+        static VType object(String internalName) {
+            return "java/lang/Object".equals(internalName) ? OBJECT : new VType(TAG_OBJECT, internalName);
+        }
+
+        static VType fromDescriptor(String desc) {
+            char c = desc.charAt(0);
+            switch (c) {
+                case 'Z': case 'B': case 'C': case 'S': case 'I': return INT;
+                case 'F': return FLOAT;
+                case 'D': return DOUBLE;
+                case 'J': return LONG;
+                case 'L': return object(desc.substring(1, desc.length() - 1));
+                case '[': return object(desc);
+                default: throw new IllegalArgumentException("unsupported descriptor: " + desc);
+            }
+        }
+
+        boolean isWide() {
+            return tag == TAG_LONG || tag == TAG_DOUBLE;
+        }
+
+        boolean isRef() {
+            return tag == TAG_OBJECT || tag == TAG_NULL || tag == TAG_UNINIT_THIS;
+        }
+
+        static VType merge(VType a, VType b) {
+            if (a == null || b == null || a == TOP || b == TOP) {
+                return TOP;
+            }
+            if (a.equals(b)) {
+                return a;
+            }
+            if (a == NULL && b.isRef()) {
+                return b;
+            }
+            if (b == NULL && a.isRef()) {
+                return a;
+            }
+            if (a.isRef() && b.isRef()) {
+                return OBJECT;
+            }
+            return TOP;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) return true;
+            if (!(o instanceof VType)) return false;
+            VType v = (VType) o;
+            return tag == v.tag && Objects.equals(internalName, v.internalName);
+        }
+
+        @Override
+        public int hashCode() {
+            return 31 * tag + (internalName == null ? 0 : internalName.hashCode());
+        }
+    }
+
+    static final class ClassWriter8 {
+        static final int ACC_PUBLIC = 0x0001;
+        static final int ACC_PRIVATE = 0x0002;
+        static final int ACC_PROTECTED = 0x0004;
+        static final int ACC_STATIC = 0x0008;
+        static final int ACC_FINAL = 0x0010;
+        static final int ACC_SUPER = 0x0020;
+        static final int ACC_SYNTHETIC = 0x1000;
+        static final int ACC_ENUM = 0x4000;
+        static final int T_INT = 10;
+
+        final String thisName;
+        final String superName;
+        private final int access;
+        private final int thisIdx;
+        private final int superIdx;
+        private final int[] ifaceIdx;
+        private final ByteArrayOutputStream cpBytes = new ByteArrayOutputStream(1024);
+        private final DataOutputStream cp = new DataOutputStream(cpBytes);
+        private int cpCount = 1;
+        private final Map<String, Integer> utf8Pool = new HashMap<String, Integer>();
+        private final Map<Integer, Integer> intPool = new HashMap<Integer, Integer>();
+        private final Map<Float, Integer> floatPool = new HashMap<Float, Integer>();
+        private final Map<Long, Integer> longPool = new HashMap<Long, Integer>();
+        private final Map<String, Integer> classPool = new HashMap<String, Integer>();
+        private final Map<String, Integer> stringPool = new HashMap<String, Integer>();
+        private final Map<String, Integer> natPool = new HashMap<String, Integer>();
+        private final Map<String, Integer> refPool = new HashMap<String, Integer>();
+        private final List<int[]> fields = new ArrayList<int[]>();
+        private final List<byte[]> methods = new ArrayList<byte[]>();
+
+        ClassWriter8(String thisName, String superName, String[] interfaces, int access) {
+            this.thisName = thisName;
+            this.superName = superName;
+            this.access = access;
+            this.thisIdx = cpClass(thisName);
+            this.superIdx = cpClass(superName);
+            if (interfaces == null || interfaces.length == 0) {
+                this.ifaceIdx = EMPTY_INTS;
+            } else {
+                this.ifaceIdx = new int[interfaces.length];
+                for (int i = 0; i < interfaces.length; i++) {
+                    this.ifaceIdx[i] = cpClass(interfaces[i]);
+                }
+            }
+        }
+
+        void addField(int flags, String name, String desc) {
+            fields.add(new int[] { flags, cpUtf8(name), cpUtf8(desc) });
+        }
+
+        CodeBuilder8 method(int flags, String name, String desc) {
+            return new CodeBuilder8(this, flags, name, desc);
+        }
+
+        void finishMethod(byte[] methodRecord) {
+            methods.add(methodRecord);
+        }
+
+        int cpUtf8(String s) {
+            Integer ex = utf8Pool.get(s);
+            if (ex != null) return ex.intValue();
+            try {
+                cp.writeByte(1);
+                cp.writeUTF(s);
+            } catch (IOException e) {
+                throw new IllegalStateException(e);
+            }
+            int idx = cpCount++;
+            utf8Pool.put(s, Integer.valueOf(idx));
+            return idx;
+        }
+
+        int cpInt(int v) {
+            Integer key = Integer.valueOf(v);
+            Integer ex = intPool.get(key);
+            if (ex != null) return ex.intValue();
+            try {
+                cp.writeByte(3);
+                cp.writeInt(v);
+            } catch (IOException e) {
+                throw new IllegalStateException(e);
+            }
+            int idx = cpCount++;
+            intPool.put(key, Integer.valueOf(idx));
+            return idx;
+        }
+
+        int cpFloat(float v) {
+            Float key = Float.valueOf(v);
+            Integer ex = floatPool.get(key);
+            if (ex != null) return ex.intValue();
+            try {
+                cp.writeByte(4);
+                cp.writeInt(Float.floatToRawIntBits(v));
+            } catch (IOException e) {
+                throw new IllegalStateException(e);
+            }
+            int idx = cpCount++;
+            floatPool.put(key, Integer.valueOf(idx));
+            return idx;
+        }
+
+        int cpLong(long v) {
+            Long key = Long.valueOf(v);
+            Integer ex = longPool.get(key);
+            if (ex != null) return ex.intValue();
+            try {
+                cp.writeByte(5);
+                cp.writeLong(v);
+            } catch (IOException e) {
+                throw new IllegalStateException(e);
+            }
+            int idx = cpCount;
+            cpCount += 2;
+            longPool.put(key, Integer.valueOf(idx));
+            return idx;
+        }
+
+        int cpClass(String internal) {
+            Integer ex = classPool.get(internal);
+            if (ex != null) return ex.intValue();
+            int u = cpUtf8(internal);
+            try {
+                cp.writeByte(7);
+                cp.writeShort(u);
+            } catch (IOException e) {
+                throw new IllegalStateException(e);
+            }
+            int idx = cpCount++;
+            classPool.put(internal, Integer.valueOf(idx));
+            return idx;
+        }
+
+        int cpString(String s) {
+            Integer ex = stringPool.get(s);
+            if (ex != null) return ex.intValue();
+            int u = cpUtf8(s);
+            try {
+                cp.writeByte(8);
+                cp.writeShort(u);
+            } catch (IOException e) {
+                throw new IllegalStateException(e);
+            }
+            int idx = cpCount++;
+            stringPool.put(s, Integer.valueOf(idx));
+            return idx;
+        }
+
+        int cpNat(String name, String desc) {
+            String key = name + '\0' + desc;
+            Integer ex = natPool.get(key);
+            if (ex != null) return ex.intValue();
+            int n = cpUtf8(name);
+            int d = cpUtf8(desc);
+            try {
+                cp.writeByte(12);
+                cp.writeShort(n);
+                cp.writeShort(d);
+            } catch (IOException e) {
+                throw new IllegalStateException(e);
+            }
+            int idx = cpCount++;
+            natPool.put(key, Integer.valueOf(idx));
+            return idx;
+        }
+
+        int cpMemberRef(int tag, String owner, String name, String desc) {
+            String key = tag + "\0" + owner + "\0" + name + "\0" + desc;
+            Integer ex = refPool.get(key);
+            if (ex != null) return ex.intValue();
+            int c = cpClass(owner);
+            int nat = cpNat(name, desc);
+            try {
+                cp.writeByte(tag);
+                cp.writeShort(c);
+                cp.writeShort(nat);
+            } catch (IOException e) {
+                throw new IllegalStateException(e);
+            }
+            int idx = cpCount++;
+            refPool.put(key, Integer.valueOf(idx));
+            return idx;
+        }
+
+        byte[] toByteArray() {
+            if (cpCount > 65535) {
+                throw new IllegalStateException("constant pool overflow: " + cpCount);
+            }
+            ByteArrayOutputStream out = new ByteArrayOutputStream(cpBytes.size() + 512);
+            DataOutputStream d = new DataOutputStream(out);
+            try {
+                d.writeInt(0xCAFEBABE);
+                d.writeShort(0);
+                d.writeShort(CLASS_MAJOR_JAVA_8);
+                d.writeShort(cpCount);
+                cpBytes.writeTo(d);
+                d.writeShort(access);
+                d.writeShort(thisIdx);
+                d.writeShort(superIdx);
+                d.writeShort(ifaceIdx.length);
+                for (int i = 0; i < ifaceIdx.length; i++) {
+                    d.writeShort(ifaceIdx[i]);
+                }
+                d.writeShort(fields.size());
+                for (int i = 0; i < fields.size(); i++) {
+                    int[] f = fields.get(i);
+                    d.writeShort(f[0]);
+                    d.writeShort(f[1]);
+                    d.writeShort(f[2]);
+                    d.writeShort(0);
+                }
+                d.writeShort(methods.size());
+                for (int i = 0; i < methods.size(); i++) {
+                    d.write(methods.get(i));
+                }
+                d.writeShort(0);
+            } catch (IOException e) {
+                throw new IllegalStateException(e);
+            }
+            return out.toByteArray();
+        }
+    }
+
+    static final class CodeBuilder8 {
+        private final ClassWriter8 cw;
+        private final int access;
+        private final String name;
+        private final String desc;
+        private final ByteArrayOutputStream code = new ByteArrayOutputStream(128);
+        private final List<VType> locals = new ArrayList<VType>();
+        private final List<VType> stack = new ArrayList<VType>();
+        private final List<Label> boundLabels = new ArrayList<Label>();
+        private int stackDepth = 0;
+        private int maxStack = 0;
+        private int maxLocals = 0;
+        private boolean reachable = true;
+
+        CodeBuilder8(ClassWriter8 cw, int access, String name, String desc) {
+            this.cw = cw;
+            this.access = access;
+            this.name = name;
+            this.desc = desc;
+            if ((access & ClassWriter8.ACC_STATIC) == 0) {
+                locals.add("<init>".equals(name) ? VType.UNINIT_THIS : VType.object(cw.thisName));
+            }
+            List<VType> params = parseParamTypes(desc);
+            for (int i = 0; i < params.size(); i++) {
+                VType p = params.get(i);
+                locals.add(p);
+                if (p.isWide()) {
+                    locals.add(VType.TOP);
+                }
+            }
+            this.maxLocals = locals.size();
+        }
+
+        private void push(VType t) {
+            stack.add(t);
+            stackDepth += t.isWide() ? 2 : 1;
+            if (stackDepth > maxStack) {
+                maxStack = stackDepth;
+            }
+        }
+
+        private VType popType() {
+            VType t = stack.remove(stack.size() - 1);
+            stackDepth -= t.isWide() ? 2 : 1;
+            return t;
+        }
+
+        private void setLocal(int idx, VType t) {
+            while (locals.size() <= idx + (t.isWide() ? 1 : 0)) {
+                locals.add(VType.TOP);
+            }
+            locals.set(idx, t);
+            if (t.isWide()) {
+                locals.set(idx + 1, VType.TOP);
+            }
+            int needed = idx + (t.isWide() ? 2 : 1);
+            if (needed > maxLocals) {
+                maxLocals = needed;
+            }
+        }
+
+        private VType getLocal(int idx) {
+            VType t = locals.get(idx);
+            int needed = idx + (t.isWide() ? 2 : 1);
+            if (needed > maxLocals) {
+                maxLocals = needed;
+            }
+            return t;
+        }
+
+        private void u1(int v) {
+            code.write(v & 0xFF);
+        }
+
+        private void u2(int v) {
+            code.write((v >>> 8) & 0xFF);
+            code.write(v & 0xFF);
+        }
+
+        private void recordBranchTarget(Label l) {
+            VType[] curL = trimmedLocalsArray();
+            VType[] curS = stack.toArray(new VType[stack.size()]);
+            if (l.locals == null) {
+                l.locals = curL;
+                l.stack = curS;
+            } else {
+                int len = Math.min(l.locals.length, curL.length);
+                VType[] merged = new VType[len];
+                for (int i = 0; i < len; i++) {
+                    merged[i] = VType.merge(l.locals[i], curL[i]);
+                }
+                l.locals = trimTrailingTop(merged);
+                if (l.stack.length != curS.length) {
+                    throw new IllegalStateException("stack height mismatch at label in " + name + desc);
+                }
+                VType[] ms = new VType[curS.length];
+                for (int i = 0; i < curS.length; i++) {
+                    ms[i] = VType.merge(l.stack[i], curS[i]);
+                }
+                l.stack = ms;
+            }
+        }
+
+        private VType[] trimmedLocalsArray() {
+            return trimTrailingTop(locals.toArray(new VType[locals.size()]));
+        }
+
+        private static VType[] trimTrailingTop(VType[] arr) {
+            int end = arr.length;
+            while (end > 0 && arr[end - 1] == VType.TOP && !(end >= 2 && arr[end - 2].isWide())) {
+                end--;
+            }
+            return end == arr.length ? arr : Arrays.copyOf(arr, end);
+        }
+
+        private CodeBuilder8 branch(int opcode, Label target) {
+            recordBranchTarget(target);
+            int opPc = code.size();
+            u1(opcode);
+            if (target.pc >= 0) {
+                int rel = target.pc - opPc;
+                checkBranchOffset(rel);
+                u2(rel);
+            } else {
+                target.patches.add(Integer.valueOf(opPc));
+                u2(0);
+            }
+            return this;
+        }
+
+        private static void checkBranchOffset(int rel) {
+            if (rel < Short.MIN_VALUE || rel > Short.MAX_VALUE) {
+                throw new IllegalStateException("branch offset overflow: " + rel);
+            }
+        }
+
+        CodeBuilder8 bind(Label l) {
+            if (l.pc >= 0) {
+                throw new IllegalStateException("label already bound in " + name + desc);
+            }
+            l.pc = code.size();
+            if (reachable) {
+                recordBranchTarget(l);
+            } else if (l.locals == null) {
+                l.locals = trimmedLocalsArray();
+                l.stack = stack.toArray(new VType[stack.size()]);
+            }
+            locals.clear();
+            for (int i = 0; i < l.locals.length; i++) {
+                locals.add(l.locals[i]);
+            }
+            stack.clear();
+            stackDepth = 0;
+            for (int i = 0; i < l.stack.length; i++) {
+                push(l.stack[i]);
+            }
+            reachable = true;
+            boundLabels.add(l);
+            return this;
+        }
+
+        CodeBuilder8 aconstNull() { u1(0x01); push(VType.NULL); return this; }
+        CodeBuilder8 lconst0() { u1(0x09); push(VType.LONG); return this; }
+        CodeBuilder8 fconst0() { u1(0x0B); push(VType.FLOAT); return this; }
+
+        CodeBuilder8 iconst(int v) {
+            if (v >= -1 && v <= 5) {
+                u1(0x03 + v);
+            } else if (v >= Byte.MIN_VALUE && v <= Byte.MAX_VALUE) {
+                u1(0x10);
+                u1(v);
+            } else if (v >= Short.MIN_VALUE && v <= Short.MAX_VALUE) {
+                u1(0x11);
+                u2(v);
+            } else {
+                ldcIndex(cw.cpInt(v));
+            }
+            push(VType.INT);
+            return this;
+        }
+
+        CodeBuilder8 ldcFloat(float v) {
+            if (Float.floatToRawIntBits(v) == 0) {
+                u1(0x0B);
+            } else {
+                ldcIndex(cw.cpFloat(v));
+            }
+            push(VType.FLOAT);
+            return this;
+        }
+
+        CodeBuilder8 ldcLong(long v) {
+            if (v == 0L) {
+                u1(0x09);
+            } else if (v == 1L) {
+                u1(0x0A);
+            } else {
+                u1(0x14);
+                u2(cw.cpLong(v));
+            }
+            push(VType.LONG);
+            return this;
+        }
+
+        CodeBuilder8 ldcString(String s) {
+            ldcIndex(cw.cpString(s));
+            push(VType.object("java/lang/String"));
+            return this;
+        }
+
+        CodeBuilder8 ldcClass(String internal) {
+            ldcIndex(cw.cpClass(internal));
+            push(VType.object("java/lang/Class"));
+            return this;
+        }
+
+        private void ldcIndex(int idx) {
+            if (idx <= 255) {
+                u1(0x12);
+                u1(idx);
+            } else {
+                u1(0x13);
+                u2(idx);
+            }
+        }
+
+        CodeBuilder8 iload(int idx) {
+            if (idx <= 3) u1(0x1A + idx); else { u1(0x15); u1(idx); }
+            push(getLocal(idx));
+            return this;
+        }
+
+        CodeBuilder8 fload(int idx) {
+            if (idx <= 3) u1(0x22 + idx); else { u1(0x17); u1(idx); }
+            push(getLocal(idx));
+            return this;
+        }
+
+        CodeBuilder8 aload(int idx) {
+            if (idx <= 3) u1(0x2A + idx); else { u1(0x19); u1(idx); }
+            push(getLocal(idx));
+            return this;
+        }
+
+        CodeBuilder8 istore(int idx) {
+            VType t = popType();
+            if (idx <= 3) u1(0x3B + idx); else { u1(0x36); u1(idx); }
+            setLocal(idx, t);
+            return this;
+        }
+
+        CodeBuilder8 astore(int idx) {
+            VType t = popType();
+            if (idx <= 3) u1(0x4B + idx); else { u1(0x3A); u1(idx); }
+            setLocal(idx, t);
+            return this;
+        }
+
+        CodeBuilder8 iastore() { u1(0x4F); popType(); popType(); popType(); return this; }
+        CodeBuilder8 aastore() { u1(0x53); popType(); popType(); popType(); return this; }
+        CodeBuilder8 pop() { u1(0x57); popType(); return this; }
+
+        CodeBuilder8 dup() {
+            VType t = stack.get(stack.size() - 1);
+            if (t.isWide()) {
+                throw new IllegalStateException("dup on wide category-2 value");
+            }
+            u1(0x59);
+            push(t);
+            return this;
+        }
+
+        CodeBuilder8 iand() { u1(0x7E); popType(); popType(); push(VType.INT); return this; }
+        CodeBuilder8 land() { u1(0x7F); popType(); popType(); push(VType.LONG); return this; }
+        CodeBuilder8 lcmp() { u1(0x94); popType(); popType(); push(VType.INT); return this; }
+        CodeBuilder8 fcmpl() { u1(0x95); popType(); popType(); push(VType.INT); return this; }
+
+        CodeBuilder8 ifeq(Label l) { popType(); return branch(0x99, l); }
+        CodeBuilder8 ifne(Label l) { popType(); return branch(0x9A, l); }
+        CodeBuilder8 iflt(Label l) { popType(); return branch(0x9B, l); }
+        CodeBuilder8 ifle(Label l) { popType(); return branch(0x9E, l); }
+        CodeBuilder8 ifAcmpeq(Label l) { popType(); popType(); return branch(0xA5, l); }
+        CodeBuilder8 ifnull(Label l) { popType(); return branch(0xC6, l); }
+        CodeBuilder8 ifnonnull(Label l) { popType(); return branch(0xC7, l); }
+
+        CodeBuilder8 gotoLabel(Label l) {
+            branch(0xA7, l);
+            reachable = false;
+            return this;
+        }
+
+        CodeBuilder8 ireturn() { u1(0xAC); popType(); reachable = false; return this; }
+        CodeBuilder8 freturn() { u1(0xAE); popType(); reachable = false; return this; }
+        CodeBuilder8 areturn() { u1(0xB0); popType(); reachable = false; return this; }
+        CodeBuilder8 vreturn() { u1(0xB1); reachable = false; return this; }
+
+        CodeBuilder8 getstatic(String owner, String fname, String fdesc) {
+            u1(0xB2);
+            u2(cw.cpMemberRef(9, owner, fname, fdesc));
+            push(VType.fromDescriptor(fdesc));
+            return this;
+        }
+
+        CodeBuilder8 putstatic(String owner, String fname, String fdesc) {
+            u1(0xB3);
+            u2(cw.cpMemberRef(9, owner, fname, fdesc));
+            popType();
+            return this;
+        }
+
+        CodeBuilder8 getfield(String owner, String fname, String fdesc) {
+            u1(0xB4);
+            u2(cw.cpMemberRef(9, owner, fname, fdesc));
+            popType();
+            push(VType.fromDescriptor(fdesc));
+            return this;
+        }
+
+        CodeBuilder8 putfield(String owner, String fname, String fdesc) {
+            u1(0xB5);
+            u2(cw.cpMemberRef(9, owner, fname, fdesc));
+            popType();
+            popType();
+            return this;
+        }
+
+        CodeBuilder8 invokevirtual(String owner, String mname, String mdesc) {
+            return invoke(0xB6, 10, owner, mname, mdesc, false);
+        }
+
+        CodeBuilder8 invokespecial(String owner, String mname, String mdesc) {
+            return invoke(0xB7, 10, owner, mname, mdesc, false);
+        }
+
+        CodeBuilder8 invokestatic(String owner, String mname, String mdesc) {
+            return invoke(0xB8, 10, owner, mname, mdesc, true);
+        }
+
+        private CodeBuilder8 invoke(int op, int refTag, String owner, String mname, String mdesc, boolean isStatic) {
+            u1(op);
+            u2(cw.cpMemberRef(refTag, owner, mname, mdesc));
+            List<VType> params = parseParamTypes(mdesc);
+            for (int i = 0; i < params.size(); i++) {
+                popType();
+            }
+            if (!isStatic) {
+                VType recv = popType();
+                if ("<init>".equals(mname) && recv == VType.UNINIT_THIS) {
+                    VType initObj = VType.object(cw.thisName);
+                    for (int i = 0; i < locals.size(); i++) {
+                        if (locals.get(i) == VType.UNINIT_THIS) {
+                            locals.set(i, initObj);
+                        }
+                    }
+                    for (int i = 0; i < stack.size(); i++) {
+                        if (stack.get(i) == VType.UNINIT_THIS) {
+                            stack.set(i, initObj);
+                        }
+                    }
+                }
+            }
+            String ret = mdesc.substring(mdesc.indexOf(')') + 1);
+            if (!"V".equals(ret)) {
+                push(VType.fromDescriptor(ret));
+            }
+            return this;
+        }
+
+        CodeBuilder8 newObj(String internal) {
+            u1(0xBB);
+            u2(cw.cpClass(internal));
+            // Used only in linear <clinit> enum construction before invokespecial (no intervening branches).
+            push(VType.object(internal));
+            return this;
+        }
+
+        CodeBuilder8 newarray(int atype) {
+            u1(0xBC);
+            u1(atype);
+            popType();
+            push(VType.object("[I"));
+            return this;
+        }
+
+        CodeBuilder8 anewarray(String internal) {
+            u1(0xBD);
+            u2(cw.cpClass(internal));
+            popType();
+            push(VType.object(internal.startsWith("[") ? "[" + internal : "[L" + internal + ";"));
+            return this;
+        }
+
+        CodeBuilder8 checkcast(String internal) {
+            u1(0xC0);
+            u2(cw.cpClass(internal));
+            popType();
+            push(VType.object(internal));
+            return this;
+        }
+
+        void finish() {
+            byte[] raw = code.toByteArray();
+            // Deduplicate bound labels sharing the same bytecode offset.
+            Map<Integer, Label> byPc = new LinkedHashMap<Integer, Label>();
+            for (int i = 0; i < boundLabels.size(); i++) {
+                Label l = boundLabels.get(i);
+                for (int j = 0; j < l.patches.size(); j++) {
+                    int opPc = l.patches.get(j).intValue();
+                    int rel = l.pc - opPc;
+                    checkBranchOffset(rel);
+                    raw[opPc + 1] = (byte) ((rel >>> 8) & 0xFF);
+                    raw[opPc + 2] = (byte) (rel & 0xFF);
+                }
+                if (l.patches.isEmpty()) {
+                    continue;
+                }
+                byPc.put(Integer.valueOf(l.pc), l);
+            }
+
+            byte[] smtAttr = buildStackMapTable(byPc);
+            int codeAttrName = cw.cpUtf8("Code");
+            int smtAttrName = smtAttr != null ? cw.cpUtf8("StackMapTable") : 0;
+            int nameIdx = cw.cpUtf8(name);
+            int descIdx = cw.cpUtf8(desc);
+
+            ByteArrayOutputStream rec = new ByteArrayOutputStream(raw.length + 64);
+            DataOutputStream d = new DataOutputStream(rec);
+            try {
+                d.writeShort(access);
+                d.writeShort(nameIdx);
+                d.writeShort(descIdx);
+                d.writeShort(1); // Code attribute
+                int codeAttrLen = 2 + 2 + 4 + raw.length + 2 + 2
+                        + (smtAttr != null ? (6 + smtAttr.length) : 0);
+                d.writeShort(codeAttrName);
+                d.writeInt(codeAttrLen);
+                d.writeShort(maxStack);
+                d.writeShort(maxLocals);
+                d.writeInt(raw.length);
+                d.write(raw);
+                d.writeShort(0); // exception_table_length
+                if (smtAttr != null) {
+                    d.writeShort(1);
+                    d.writeShort(smtAttrName);
+                    d.writeInt(smtAttr.length);
+                    d.write(smtAttr);
+                } else {
+                    d.writeShort(0);
+                }
+            } catch (IOException e) {
+                throw new IllegalStateException(e);
+            }
+            cw.finishMethod(rec.toByteArray());
+        }
+
+        private byte[] buildStackMapTable(Map<Integer, Label> byPc) {
+            if (byPc.isEmpty()) {
+                return null;
+            }
+            int[] pcs = new int[byPc.size()];
+            int k = 0;
+            for (Integer pc : byPc.keySet()) {
+                pcs[k++] = pc.intValue();
+            }
+            Arrays.sort(pcs);
+
+            ByteArrayOutputStream out = new ByteArrayOutputStream(64);
+            DataOutputStream d = new DataOutputStream(out);
+            try {
+                d.writeShort(pcs.length);
+                int prevPc = -1;
+                for (int i = 0; i < pcs.length; i++) {
+                    int pc = pcs[i];
+                    int delta = (prevPc < 0) ? pc : (pc - prevPc - 1);
+                    Label l = byPc.get(Integer.valueOf(pc));
+                    List<VType> locEntries = collapseWide(l.locals);
+                    d.writeByte(255); // full_frame
+                    d.writeShort(delta);
+                    d.writeShort(locEntries.size());
+                    for (int li = 0; li < locEntries.size(); li++) {
+                        writeVType(d, locEntries.get(li));
+                    }
+                    d.writeShort(l.stack.length);
+                    for (int si = 0; si < l.stack.length; si++) {
+                        writeVType(d, l.stack[si]);
+                    }
+                    prevPc = pc;
+                }
+            } catch (IOException e) {
+                throw new IllegalStateException(e);
+            }
+            return out.toByteArray();
+        }
+
+        private static List<VType> collapseWide(VType[] slotIndexed) {
+            List<VType> out = new ArrayList<VType>(slotIndexed.length);
+            int i = 0;
+            while (i < slotIndexed.length) {
+                VType t = slotIndexed[i];
+                out.add(t);
+                i += t.isWide() ? 2 : 1;
+            }
+            return out;
+        }
+
+        private void writeVType(DataOutputStream d, VType t) throws IOException {
+            d.writeByte(t.tag);
+            if (t.tag == VType.TAG_OBJECT) {
+                d.writeShort(cw.cpClass(t.internalName));
+            }
+        }
+
+        private static List<VType> parseParamTypes(String mdesc) {
+            List<VType> out = new ArrayList<VType>();
+            int i = 1;
+            int end = mdesc.indexOf(')');
+            while (i < end) {
+                int start = i;
+                while (mdesc.charAt(i) == '[') {
+                    i++;
+                }
+                if (mdesc.charAt(i) == 'L') {
+                    i = mdesc.indexOf(';', i) + 1;
+                } else {
+                    i++;
+                }
+                out.add(VType.fromDescriptor(mdesc.substring(start, i)));
+            }
+            return out;
+        }
+    }
+}
