@@ -491,16 +491,19 @@ public final class RenderFrameSync {
      * Reads {@code HF_OUT_FLAGS}, {@code HF_OUT_FOV_SCALE}, and
      * {@code HF_OUT_FREECAM_*} from a little-endian {@code HostFrame} buffer
      * and applies FOV scale plus any active {@code OUT_CAMERA_OVERRIDE}.
+     * For active camera-override frames, validates the full payload before
+     * updating {@code fovScale} and clears both override fields on rejection so
+     * a stale pose cannot remain active.
      *
      * @return {@code true} if an active, valid freecam camera override was applied
      */
     public boolean applyOverridesFromHostFrame(ByteBuffer frame, int baseOffset) {
         checkReadBuffer(frame, baseOffset);
         float rawFovScale = getFloatLe(frame, baseOffset + HF_OUT_FOV_SCALE);
-        applyFovScale(rawFovScale);
         int outFlags = getIntLe(frame, baseOffset + HF_OUT_FLAGS);
         int freecamFlag = getIntLe(frame, baseOffset + HF_OUT_FREECAM_ACTIVE);
         if (((outFlags & OUT_CAMERA_OVERRIDE) == 0) || (freecamFlag == 0)) {
+            applyFovScale(rawFovScale);
             cameraOverrideActive = false;
             activeOverride = CameraOverride.INACTIVE;
             return false;
@@ -517,6 +520,8 @@ public final class RenderFrameSync {
                 || !Float.isFinite(pitchVal)
                 || !Float.isFinite(rawFovScale)
                 || rawFovScale <= 0.0f) {
+            cameraOverrideActive = false;
+            activeOverride = CameraOverride.INACTIVE;
             return false;
         }
         float clampedPitch = clampPitch(pitchVal);

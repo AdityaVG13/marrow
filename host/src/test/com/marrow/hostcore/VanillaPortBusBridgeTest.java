@@ -67,6 +67,9 @@ public final class VanillaPortBusBridgeTest {
         testRandomConservation1500Ops();
         testN10SimulateLootChestAndInternBridgeReadOnly();
         testHardeningAndAntiDupeRollback();
+        testOmittedSerializerSkipsUnreadableStacks();
+        testTrackedAndTemporaryMetaRefsBalanced();
+        testKeyedTransferFlushesExternalEditsBeforeRefresh();
 
         System.out.println("[VanillaPortBusBridgeTest] passed=" + passed + " failed=" + failed);
         if (failed > 0) {
@@ -421,6 +424,26 @@ public final class VanillaPortBusBridgeTest {
             return new MockStack(itemId, count, maxStackFor(itemId),
                 metaId == ComponentInternBridge.META_ID_EMPTY ? null : canonicalMcp1);
         }
+    }
+
+    private static final ComponentInternBridge.StackSerializer<Object> PLAIN_STACK_SERIALIZER =
+        new ComponentInternBridge.StackSerializer<Object>() {
+            @Override public byte[] encodeComponents(Object stack) { return null; }
+            @Override public Object decodeStack(long h, int c, int m, byte[] mcp1) { return null; }
+        };
+
+    private static final ComponentInternBridge.StackSerializer<Object> OBF_STACK_SERIALIZER =
+        new ComponentInternBridge.StackSerializer<Object>() {
+            @Override public byte[] encodeComponents(Object stack) { return ((ObfStack) stack).patch; }
+            @Override public Object decodeStack(long h, int c, int m, byte[] mcp1) { return null; }
+        };
+
+    private static VanillaPortBusBridge newObfBridge(ContainerOps ops) {
+        return new VanillaPortBusBridge(ops, new ComponentInternBridge(), OBF_STACK_SERIALIZER, null);
+    }
+
+    private static VanillaPortBusBridge newObfBridge(ContainerOps ops, HostDiagRing diag) {
+        return new VanillaPortBusBridge(ops, new ComponentInternBridge(), OBF_STACK_SERIALIZER, diag);
     }
 
     private static VanillaPortBusBridge newMockBridge(MockOps ops, ComponentInternBridge cib, HostDiagRing diag) {
@@ -1396,7 +1419,7 @@ public final class VanillaPortBusBridgeTest {
         };
         VanillaPortBusBridge bridge = VanillaPortBusBridge.createReflective(
             HostAbi.MC_1_21_1, buildSymbolTable(HostAbi.MC_1_21_1, syms),
-            VanillaPortBusBridgeTest.class.getClassLoader(), res, null, null, new HostDiagRing());
+            VanillaPortBusBridgeTest.class.getClassLoader(), res, null, PLAIN_STACK_SERIALIZER, new HostDiagRing());
 
         MinBe be = new MinBe();
         eq(10, bridge.insertItem(be, VanillaPortBusBridge.FACE_UP, "minecraft:cobblestone", 0, 10, false, true).moved, "min121 insert 10");
@@ -1491,7 +1514,7 @@ public final class VanillaPortBusBridgeTest {
             @Override public Object resolveItem(String id) { return "minecraft:stone".equals(id) ? stone : null; }
         };
         VanillaPortBusBridge bridge = VanillaPortBusBridge.createReflective(
-            HostAbi.MC_26_1_2, st, VanillaPortBusBridgeTest.class.getClassLoader(), res, null, null, new HostDiagRing());
+            HostAbi.MC_26_1_2, st, VanillaPortBusBridgeTest.class.getClassLoader(), res, null, PLAIN_STACK_SERIALIZER, new HostDiagRing());
         check(((ReflectiveContainerOps) bridge.ops()).isCoreBound(), "26.1.2 core bound via identity method pass-through");
 
         Mod26Chest chest = new Mod26Chest();
@@ -1600,7 +1623,7 @@ public final class VanillaPortBusBridgeTest {
             }
         };
         VanillaPortBusBridge bridge = VanillaPortBusBridge.createReflective(
-            HostAbi.MC_26_1_2, st, VanillaPortBusBridgeTest.class.getClassLoader(), res, null, null, new HostDiagRing());
+            HostAbi.MC_26_1_2, st, VanillaPortBusBridgeTest.class.getClassLoader(), res, null, PLAIN_STACK_SERIALIZER, new HostDiagRing());
 
         Mod26LootChest lootChest = new Mod26LootChest("minecraft:chests/simple_dungeon", diamond);
         TransferResult simExt = bridge.extractItem(lootChest, VanillaPortBusBridge.FACE_DOWN, "minecraft:diamond", 0, 5, true, true);
@@ -1659,7 +1682,7 @@ public final class VanillaPortBusBridgeTest {
         addMethod(obfSyms, "net/minecraft/world/item/ItemStack", "getItem", "()Lnet/minecraft/world/item/Item;", "getItem", "()" + desc(Mod26Item.class));
         VanillaPortBusBridge obfBridge = VanillaPortBusBridge.createReflective(
             HostAbi.MC_1_21_1, buildSymbolTable(HostAbi.MC_1_21_1, obfSyms),
-            VanillaPortBusBridgeTest.class.getClassLoader(), res, null, null, new HostDiagRing());
+            VanillaPortBusBridgeTest.class.getClassLoader(), res, null, PLAIN_STACK_SERIALIZER, new HostDiagRing());
         ObfLootChest obfChest = new ObfLootChest(new Mod26ResKey("minecraft:chests/end_city"));
         obfBridge.extractItem(obfChest, VanillaPortBusBridge.FACE_DOWN, "", 0, 1, true, false);
         eq(0, obfChest.getItemCalls, "obfuscated mapped RandomizableContainerBlockEntity skipped getItem on simulate");
@@ -1853,7 +1876,7 @@ public final class VanillaPortBusBridgeTest {
             @Override public Object resolveItem(String id) { return items.get(id); }
         };
         VanillaPortBusBridge bridge = VanillaPortBusBridge.createReflective(
-            HostAbi.MC_1_7_10, st, VanillaPortBusBridgeTest.class.getClassLoader(), res, null, null, new HostDiagRing());
+            HostAbi.MC_1_7_10, st, VanillaPortBusBridgeTest.class.getClassLoader(), res, null, PLAIN_STACK_SERIALIZER, new HostDiagRing());
         ReflectiveContainerOps rops = (ReflectiveContainerOps) bridge.ops();
         check(rops.isCoreBound() && rops.isSidedBound() && rops.isDoubleChestBound(), "1.7.10 reflective fully bound");
 
@@ -2215,7 +2238,7 @@ public final class VanillaPortBusBridgeTest {
         };
         VanillaPortBusBridge refBridge = VanillaPortBusBridge.createReflective(
             HostAbi.MC_1_21_1, buildSymbolTable(HostAbi.MC_1_21_1, syms),
-            VanillaPortBusBridgeTest.class.getClassLoader(), res, null, null, new HostDiagRing());
+            VanillaPortBusBridgeTest.class.getClassLoader(), res, null, OBF_STACK_SERIALIZER, new HostDiagRing());
 
         FailingObfChest chest = new FailingObfChest(2);
         chest.failSlot = 1;
@@ -2259,7 +2282,7 @@ public final class VanillaPortBusBridgeTest {
             @Override public Object emptyStack() { return ObfStack.NONE; }
             @Override public Object createStack(String id, int n, int m, byte[] p) { return new ObfStack(stone, n); }
         };
-        VanillaPortBusBridge ipBridge = new VanillaPortBusBridge(inPlaceOps);
+        VanillaPortBusBridge ipBridge = newObfBridge(inPlaceOps);
         Object ipChest = new Object();
         TransferResult ipIn = ipBridge.insertItem(ipChest, VanillaPortBusBridge.FACE_UP, "minecraft:stone", 0, 5L, false, true);
         eq(0L, ipIn.moved, "in-place failed merge moved == 0");
@@ -2388,7 +2411,7 @@ public final class VanillaPortBusBridgeTest {
         };
         VanillaPortBusBridge bridge = VanillaPortBusBridge.createReflective(
             HostAbi.MC_1_21_1, buildSymbolTable(HostAbi.MC_1_21_1, syms),
-            VanillaPortBusBridgeTest.class.getClassLoader(), res, null, null, new HostDiagRing());
+            VanillaPortBusBridgeTest.class.getClassLoader(), res, null, PLAIN_STACK_SERIALIZER, new HostDiagRing());
 
         // 2. getItem throwing during empty-slot pass (2nd call on slot 0) never overwrites occupied diamonds.
         FaultyObfCont cGet = new FaultyObfCont(2);
@@ -2524,7 +2547,7 @@ public final class VanillaPortBusBridgeTest {
         ReconcileOps o1 = new ReconcileOps(2);
         o1.failSetSlot = 0;
         o1.storeBeforeThrow = true;
-        VanillaPortBusBridge b1 = new VanillaPortBusBridge(o1);
+        VanillaPortBusBridge b1 = newObfBridge(o1);
         TransferResult r1 = b1.insertItem(chest, VanillaPortBusBridge.FACE_UP, "minecraft:iron_ingot", 0, 100L, false, true);
         eq(64L, r1.moved, "Pass 1 store-then-throw accounts for committed 64");
         eq(64, o1.slots[0].count, "slot 0 holds 64");
@@ -2537,7 +2560,7 @@ public final class VanillaPortBusBridgeTest {
         o2.slots[0] = new ObfStack(o2.iron, 10);
         o2.failSetSlot = 0;
         o2.storeBeforeThrow = true;
-        VanillaPortBusBridge b2 = new VanillaPortBusBridge(o2);
+        VanillaPortBusBridge b2 = newObfBridge(o2);
         TransferResult r2 = b2.insertItem(chest, VanillaPortBusBridge.FACE_UP, "minecraft:iron_ingot", 0, 50L, false, true);
         eq(50L, r2.moved, "Pass 0 store-then-throw accounts for committed 50");
         eq(60, o2.slots[0].count, "slot 0 holds 60");
@@ -2550,7 +2573,7 @@ public final class VanillaPortBusBridgeTest {
         o3.slots[1] = new ObfStack(o3.iron, 20);
         o3.failSetSlot = 0;
         o3.storeBeforeThrow = true;
-        VanillaPortBusBridge b3 = new VanillaPortBusBridge(o3);
+        VanillaPortBusBridge b3 = newObfBridge(o3);
         TransferResult r3p = b3.extractItem(chest, VanillaPortBusBridge.FACE_DOWN, "minecraft:iron_ingot", 0, 5L, false, true);
         eq(5L, r3p.moved, "partial extract store-then-throw accounts for 5");
         eq(15, o3.slots[0].count, "slot 0 now 15");
@@ -2571,7 +2594,7 @@ public final class VanillaPortBusBridgeTest {
             if (mode == 1) oi.restoreThrows = true;
             if (mode == 2) oi.restoreReturnsDetached = true;
             HostDiagRing diag = new HostDiagRing();
-            VanillaPortBusBridge bi = new VanillaPortBusBridge(oi, new ComponentInternBridge(), null, diag);
+            VanillaPortBusBridge bi = newObfBridge(oi, diag);
             TransferResult ri = bi.insertItem(chest, VanillaPortBusBridge.FACE_UP, "minecraft:iron_ingot", 0, 5L, false, true);
             eq(0L, ri.moved, "in-place failed restore mode=" + mode + " moved == 0");
             eq(RejectReason.CONTAINER_ERROR, ri.rejectReason, "in-place failed restore mode=" + mode + " CONTAINER_ERROR");
@@ -2595,7 +2618,7 @@ public final class VanillaPortBusBridgeTest {
         od.failSetSlot = 0;
         od.throwOnceOnSet = true;
         od.restoreReturnsDetached = true;
-        VanillaPortBusBridge bd = new VanillaPortBusBridge(od);
+        VanillaPortBusBridge bd = newObfBridge(od);
         TransferResult rd = bd.insertItem(chest, VanillaPortBusBridge.FACE_UP, "minecraft:iron_ingot", 0, 5L, false, true);
         eq(0L, rd.moved, "detached restore with succeeding setItem moved == 0");
         check(!rd.indeterminate && !bd.needsResync(chest), "verified detached rollback is not indeterminate");
@@ -2608,7 +2631,7 @@ public final class VanillaPortBusBridgeTest {
         oc.failSetSlot = 0;
         ObfStack swapped = new ObfStack(new ObfItem("minecraft:diamond", 64), 3);
         oc.replaceOnThrow = swapped;
-        VanillaPortBusBridge bc = new VanillaPortBusBridge(oc);
+        VanillaPortBusBridge bc = newObfBridge(oc);
         TransferResult rc = bc.insertItem(chest, VanillaPortBusBridge.FACE_UP, "minecraft:iron_ingot", 0, 5L, false, true);
         eq(0L, rc.moved, "callback slot swap on throw moved == 0");
         check(rc.indeterminate && bc.needsResync(chest), "callback slot swap on throw marks indeterminate");
@@ -2618,7 +2641,7 @@ public final class VanillaPortBusBridgeTest {
         ReconcileOps or = new ReconcileOps(1);
         or.failSetSlot = 0;
         or.throwOnGetAfterSet = 1;
-        VanillaPortBusBridge br = new VanillaPortBusBridge(or);
+        VanillaPortBusBridge br = newObfBridge(or);
         EndpointKey ep = new EndpointKey(0, 1, 2, 3, VanillaPortBusBridge.FACE_UP);
         br.pollEndpoint(ep, chest);
         TransferResult rr = br.insertItem(ep, chest, "minecraft:iron_ingot", 0, 4L, false, true);
@@ -2640,7 +2663,7 @@ public final class VanillaPortBusBridgeTest {
         // 8. Transient getItem throw on a populated chest preserves baseline (no REMOVED or ADDED).
         final ReconcileOps ot = new ReconcileOps(2);
         ot.slots[0] = new ObfStack(ot.iron, 12);
-        final VanillaPortBusBridge bt = new VanillaPortBusBridge(ot);
+        final VanillaPortBusBridge bt = newObfBridge(ot);
         final List<InventoryDelta> observed = new ArrayList<InventoryDelta>();
         bt.setDeltaListener(new DeltaListener() {
             @Override
@@ -2691,7 +2714,7 @@ public final class VanillaPortBusBridgeTest {
         Object furnace = new Object();
         of.failSetSlot = 0;
         of.throwOnGetAfterSet = 1;
-        VanillaPortBusBridge bf = new VanillaPortBusBridge(of);
+        VanillaPortBusBridge bf = newObfBridge(of);
         EndpointKey fUp = new EndpointKey(0, 7, 8, 9, VanillaPortBusBridge.FACE_UP);
         EndpointKey fNorth = new EndpointKey(0, 7, 8, 9, VanillaPortBusBridge.FACE_NORTH);
         EndpointKey fDown = new EndpointKey(0, 7, 8, 9, VanillaPortBusBridge.FACE_DOWN);
@@ -2732,5 +2755,285 @@ public final class VanillaPortBusBridgeTest {
         TransferResult resumed = bf.insertItem(furnace, VanillaPortBusBridge.FACE_NORTH, "minecraft:iron_ingot", 0, 1L, false, true);
         eq(1L, resumed.moved, "NORTH transfer resumes after slot 0 resync");
         eq(6, of.slots[1].count, "fuel slot now 6 after resumed transfer");
+    }
+
+    private static void testOmittedSerializerSkipsUnreadableStacks() {
+        MockOps ops = new MockOps();
+        VanillaPortBusBridge noSer = new VanillaPortBusBridge(ops);
+        byte[] namedPatch = makePatch("Secret Note", 7);
+
+        SimpleMockContainer oneSlot = new SimpleMockContainer(1);
+        MockStack named = new MockStack("minecraft:paper", 2, 64, namedPatch);
+        oneSlot.putRaw(0, named);
+
+        // Exact plain extract leaves named paper untouched when metadata cannot be inspected.
+        TransferResult extExact = noSer.extractItem(
+            oneSlot, VanillaPortBusBridge.FACE_DOWN, "minecraft:paper", 0, 1L, false, true);
+        eq(0L, extExact.moved, "no-serializer exact plain extract skips named paper");
+        eq(RejectReason.NOT_FOUND, extExact.rejectReason, "no-serializer exact plain extract reports NOT_FOUND");
+        check(oneSlot.get(0) == named && oneSlot.get(0).count == 2, "named paper instance and count untouched");
+        eq(0, oneSlot.changedCalls, "no-serializer exact extract does not mark container changed");
+
+        // Simulated and fuzzy extracts also skip unreadable stacks.
+        eq(0L, noSer.extractItem(oneSlot, VanillaPortBusBridge.FACE_DOWN, "minecraft:paper", 0, 1L, true, true).moved,
+            "no-serializer sim exact extract skips unreadable stack");
+        eq(0L, noSer.extractItem(oneSlot, VanillaPortBusBridge.FACE_DOWN, "minecraft:paper", 0, 1L, false, false).moved,
+            "no-serializer real fuzzy extract skips unreadable stack");
+        eq(0L, noSer.extractItem(oneSlot, VanillaPortBusBridge.FACE_DOWN, "minecraft:paper", 0, 1L, true, false).moved,
+            "no-serializer sim fuzzy extract skips unreadable stack");
+
+        // Even a physically plain stack cannot be extracted without proof of empty components.
+        SimpleMockContainer plainChest = new SimpleMockContainer(1);
+        plainChest.putRaw(0, new MockStack("minecraft:paper", 3, 64, null));
+        eq(0L, noSer.extractItem(plainChest, VanillaPortBusBridge.FACE_DOWN, "minecraft:paper", 0, 1L, false, true).moved,
+            "no-serializer skips unverified stack on exact extract");
+        eq(3, plainChest.get(0).count, "unverified stack remains intact");
+
+        // Merging into existing stacks is skipped; inserting into an empty slot still works.
+        TransferResult mergeBlocked = noSer.insertItem(
+            oneSlot, VanillaPortBusBridge.FACE_UP, "minecraft:paper", 0, 1L, false, true);
+        eq(0L, mergeBlocked.moved, "no-serializer does not merge into unreadable stack");
+        eq(RejectReason.FULL, mergeBlocked.rejectReason, "no-serializer merge skip reports FULL");
+        eq(2, oneSlot.get(0).count, "named paper count unchanged after skipped merge");
+        eq(0L, noSer.insertItem(oneSlot, VanillaPortBusBridge.FACE_UP, "minecraft:paper", 0, 1L, false, false).moved,
+            "no-serializer fuzzy insert does not merge into unreadable stack");
+        eq(0L, noSer.insertItem(oneSlot, VanillaPortBusBridge.FACE_UP, "minecraft:paper", 0, 1L, true, true).moved,
+            "no-serializer sim insert does not merge into unreadable stack");
+
+        SimpleMockContainer twoSlot = new SimpleMockContainer(2);
+        twoSlot.putRaw(0, named);
+        TransferResult toEmpty = noSer.insertItem(
+            twoSlot, VanillaPortBusBridge.FACE_UP, "minecraft:paper", 0, 3L, false, true);
+        eq(3L, toEmpty.moved, "no-serializer inserts plain stack into empty slot");
+        check(twoSlot.get(0) == named && twoSlot.get(0).count == 2, "slot 0 named paper untouched");
+        check(twoSlot.get(1) != null && twoSlot.get(1).count == 3 && twoSlot.get(1).mcp1 == null,
+            "slot 1 receives 3 plain paper");
+
+        ContainerSummary sum = noSer.querySummary(oneSlot, VanillaPortBusBridge.FACE_UP);
+        eq(ComponentInternBridge.META_ID_INVALID, sum.slots().get(0).metaId,
+            "querySummary reports META_ID_INVALID when serializer is omitted");
+        eq(0L, sum.countMatching("minecraft:paper", 0, true),
+            "querySummary exact plain count excludes unreadable stack");
+        eq(2L, sum.countMatching("minecraft:paper", 0, false),
+            "querySummary fuzzy count still reports total items");
+    }
+
+    private static void testTrackedAndTemporaryMetaRefsBalanced() {
+        final MockOps ops = new MockOps();
+        byte[] patchA = makePatch("Alpha", 1);
+        byte[] patchB = makePatch("Beta", 2);
+
+        // One-entry table: polling twice pins once, and clearDimension allows patchB to replace patchA.
+        ComponentInternBridge one = new ComponentInternBridge(1, 4096L);
+        VanillaPortBusBridge bridge = new VanillaPortBusBridge(ops, one, ops.serializer(), new HostDiagRing(), 1);
+        SimpleMockContainer chest = new SimpleMockContainer(2);
+        chest.putRaw(0, new MockStack("minecraft:paper", 1, 64, patchA));
+        EndpointKey k0 = new EndpointKey(7, 1, 64, 2, VanillaPortBusBridge.FACE_UP);
+
+        InventoryDelta d1 = bridge.pollEndpoint(k0, chest);
+        check(d1 != null && d1.kind == InventoryDelta.Kind.ADDED, "initial poll emits ADDED");
+        int metaA = d1.summary.slots().get(0).metaId;
+        check(metaA != ComponentInternBridge.META_ID_EMPTY && metaA != ComponentInternBridge.META_ID_INVALID,
+            "patchA interned");
+        eq(1, one.refCount(metaA), "first poll retains patchA once");
+        check(bridge.pollEndpoint(k0, chest) == null, "second unchanged poll returns null");
+        eq(1, one.refCount(metaA), "second unchanged poll keeps refCount at 1");
+
+        // Overflowing tracked cap releases temporary retain on the skipped endpoint.
+        SimpleMockContainer other = new SimpleMockContainer(1);
+        other.putRaw(0, new MockStack("minecraft:paper", 1, 64, patchA));
+        EndpointKey kOverflow = new EndpointKey(7, 9, 64, 9, VanillaPortBusBridge.FACE_UP);
+        check(bridge.pollEndpoint(kOverflow, other) == null, "overflow endpoint rejected");
+        eq(1, one.refCount(metaA), "overflow poll balances temporary retain");
+
+        eq(1, bridge.clearDimension(7), "clearDimension removes tracked endpoint");
+        eq(0, one.refCount(metaA), "clearDimension releases patchA reference");
+        eq(0, one.pinnedCount(), "zero pinned entries after clearDimension");
+
+        int metaB = one.internCanonical(patchB);
+        check(metaB != ComponentInternBridge.META_ID_INVALID, "patchB replaces unpinned patchA in one-entry table");
+        check(!one.contains(metaA) && one.contains(metaB), "patchA evicted and patchB resident");
+        one.release(metaB);
+        eq(0, one.pinnedCount(), "caller release clears pinnedCount");
+
+        // untrackEndpoint, clearTracked, and REMOVED poll all release on a one-entry table.
+        InventoryDelta d2 = bridge.pollEndpoint(k0, chest);
+        check(d2 != null, "re-poll tracks endpoint again");
+        int metaA2 = d2.summary.slots().get(0).metaId;
+        eq(1, one.refCount(metaA2), "re-poll retains once");
+        check(bridge.untrackEndpoint(k0), "untrackEndpoint succeeds");
+        eq(0, one.refCount(metaA2), "untrackEndpoint releases reference");
+
+        bridge.pollEndpoint(k0, chest);
+        eq(1, one.refCount(metaA2), "poll after untrack retains once");
+        bridge.clearTracked();
+        eq(0, one.refCount(metaA2), "clearTracked releases reference");
+
+        bridge.pollEndpoint(k0, chest);
+        eq(1, one.refCount(metaA2), "poll before removal retains once");
+        check(bridge.pollEndpoint(k0, null) != null, "null container emits REMOVED");
+        eq(0, one.refCount(metaA2), "REMOVED poll releases reference");
+
+        // Two-entry table: replacement, multi-slot ownership, refreshTrackedBaseline, querySummary, insert, extract.
+        ComponentInternBridge two = new ComponentInternBridge(2, 4096L);
+        VanillaPortBusBridge b2 = newMockBridge(ops, two, new HostDiagRing());
+        SimpleMockContainer c2 = new SimpleMockContainer(3);
+        c2.putRaw(0, new MockStack("minecraft:paper", 4, 64, patchA));
+        c2.putRaw(1, new MockStack("minecraft:paper", 4, 64, patchA));
+        EndpointKey k2 = new EndpointKey(0, 3, 64, 4, VanillaPortBusBridge.FACE_UP);
+
+        InventoryDelta init = b2.pollEndpoint(k2, c2);
+        int idA = init.summary.slots().get(0).metaId;
+        eq(2, two.refCount(idA), "two tracked slots retain idA twice");
+
+        // Unchanged refreshTrackedBaseline does not leak.
+        check(!b2.refreshTrackedBaseline(k2, c2), "unchanged refresh returns false");
+        eq(2, two.refCount(idA), "unchanged refresh preserves refCount 2");
+
+        // Replacing slot 0 with patchB releases one ref on idA and retains idB once.
+        c2.putRaw(0, new MockStack("minecraft:paper", 4, 64, patchB));
+        InventoryDelta mod = b2.pollEndpoint(k2, c2);
+        check(mod != null && mod.kind == InventoryDelta.Kind.MODIFIED, "slot swap emits MODIFIED");
+        int idB = mod.summary.slots().get(0).metaId;
+        eq(1, two.refCount(idA), "slot swap releases replaced idA");
+        eq(1, two.refCount(idB), "slot swap retains new idB");
+
+        // querySummary, insertItem merge, and extractItem (exact + fuzzy) balance temporary retains.
+        b2.querySummary(c2, VanillaPortBusBridge.FACE_UP, false);
+        eq(1, two.refCount(idA), "querySummary balances idA");
+        eq(1, two.refCount(idB), "querySummary balances idB");
+
+        eq(2L, b2.insertItem(c2, VanillaPortBusBridge.FACE_UP, "minecraft:paper", idA, 2L, false, true).moved,
+            "insert merges into idA");
+        eq(1, two.refCount(idA), "insert merge balances idA");
+        eq(1, two.refCount(idB), "insert merge balances idB");
+
+        eq(1L, b2.extractItem(c2, VanillaPortBusBridge.FACE_DOWN, "minecraft:paper", idA, 1L, false, true).moved,
+            "exact extract takes 1 idA");
+        eq(1, two.refCount(idA), "exact extract balances idA");
+
+        eq(5L, b2.extractItem(c2, VanillaPortBusBridge.FACE_DOWN, "minecraft:paper", 0, 5L, false, false).moved,
+            "fuzzy extract spans idB and idA");
+        eq(1, two.refCount(idA), "fuzzy extract balances idA");
+        eq(1, two.refCount(idB), "fuzzy extract balances idB");
+
+        // refreshTrackedBaseline updates from (empty, idA) -> (empty, empty) and releases idA.
+        c2.putRaw(1, null);
+        check(b2.refreshTrackedBaseline(k2, c2), "refresh detects cleared slot");
+        eq(0, two.refCount(idA), "refresh releases idA when slot cleared");
+        eq(0, two.refCount(idB), "refresh releases idB when slot cleared");
+        eq(0, two.pinnedCount(), "zero pinned after clearing tracked contents");
+
+        // Mid-scan exception inside querySummary releases refs acquired for earlier slots.
+        final SimpleMockContainer throwingChest = new SimpleMockContainer(2);
+        throwingChest.putRaw(0, new MockStack("minecraft:paper", 1, 64, patchA));
+        ContainerOps failAtSlot1 = new ContainerOps() {
+            @Override public boolean isProxy(Object o) { return false; }
+            @Override public Object resolveContainer(Object l, int x, int y, int z) { return null; }
+            @Override public boolean isSided(Object c) { return false; }
+            @Override public int getContainerSize(Object c) { return 2; }
+            @Override public int[] getSlotsForFace(Object c, int f) { return null; }
+            @Override public Object getItem(Object c, int s) {
+                if (s == 1) {
+                    throw new IllegalStateException("slot 1 unreadable");
+                }
+                return throwingChest.get(s);
+            }
+            @Override public void setItem(Object c, int s, Object st) {}
+            @Override public int getMaxStackSize(Object c) { return 64; }
+            @Override public boolean canPlaceItem(Object c, int s, Object st) { return true; }
+            @Override public boolean canPlaceItemThroughFace(Object c, int s, Object st, int f) { return true; }
+            @Override public boolean canTakeItemThroughFace(Object c, int s, Object st, int f) { return true; }
+            @Override public void setChanged(Object c) {}
+            @Override public boolean isStackEmpty(Object s) { return ops.isStackEmpty(s); }
+            @Override public int getStackCount(Object s) { return ops.getStackCount(s); }
+            @Override public int getStackMaxSize(Object s) { return ops.getStackMaxSize(s); }
+            @Override public Object copyStackWithCount(Object s, int n) { return ops.copyStackWithCount(s, n); }
+            @Override public String getStackItemId(Object s) { return ops.getStackItemId(s); }
+            @Override public Object emptyStack() { return ops.emptyStack(); }
+            @Override public Object createStack(String id, int n, int m, byte[] p) { return ops.createStack(id, n, m, p); }
+        };
+        VanillaPortBusBridge failBridge = new VanillaPortBusBridge(failAtSlot1, two, ops.serializer(), new HostDiagRing());
+        check(!failBridge.querySummary(throwingChest, VanillaPortBusBridge.FACE_UP, false).present,
+            "mid-scan throw returns absent summary");
+        eq(0, two.refCount(idA), "mid-scan throw releases earlier slot retain");
+        eq(0, two.pinnedCount(), "mid-scan throw leaves pinnedCount at 0");
+    }
+
+    private static void testKeyedTransferFlushesExternalEditsBeforeRefresh() {
+        MockOps ops = new MockOps();
+        VanillaPortBusBridge bridge = newMockBridge(ops, new ComponentInternBridge(), new HostDiagRing());
+        final List<InventoryDelta> events = new ArrayList<InventoryDelta>();
+        bridge.setDeltaListener(new DeltaListener() {
+            @Override
+            public void onInventoryDelta(InventoryDelta delta) {
+                events.add(delta);
+            }
+        });
+
+        EndpointKey key = new EndpointKey(0, 12, 64, 34, VanillaPortBusBridge.FACE_UP);
+        SimpleMockContainer chest = new SimpleMockContainer(4);
+        check(bridge.pollEndpoint(key, chest) != null, "initial ADDED emitted");
+        events.clear();
+
+        // Hopper writes slot 0, then keyed insert writes slot 1 before next poll.
+        chest.putRaw(0, new MockStack("minecraft:cobblestone", 4, 64, null));
+        TransferResult ins = bridge.insertItem(key, chest, "minecraft:stone", 0, 5L, false, true);
+        eq(5L, ins.moved, "keyed insert moved 5 stone into slot 1");
+        eq(1, events.size(), "listener received hopper edit before insert baseline refresh");
+        InventoryDelta insEvt = events.get(0);
+        eq(InventoryDelta.Kind.MODIFIED, insEvt.kind, "hopper edit event is MODIFIED");
+        eq(1, insEvt.slotDeltas().size(), "hopper edit reports only slot 0");
+        eq(0, insEvt.slotDeltas().get(0).slot, "hopper edit slot index is 0");
+        eq(0, insEvt.slotDeltas().get(0).oldCount, "hopper edit old count is 0");
+        eq(4, insEvt.slotDeltas().get(0).newCount, "hopper edit new count is 4");
+        check(bridge.pollEndpoint(key, chest) == null, "subsequent poll returns null after refreshed baseline");
+        eq(1, events.size(), "no duplicate event on subsequent poll");
+
+        // Hopper edits slot 0 again, then keyed extract removes from slot 1.
+        chest.putRaw(0, new MockStack("minecraft:cobblestone", 9, 64, null));
+        TransferResult ext = bridge.extractItem(key, chest, "minecraft:stone", 0, 2L, false, true);
+        eq(2L, ext.moved, "keyed extract moved 2 stone from slot 1");
+        eq(2, events.size(), "listener received hopper edit before extract baseline refresh");
+        InventoryDelta extEvt = events.get(1);
+        eq(1, extEvt.slotDeltas().size(), "extract pre-poll reports only slot 0");
+        eq(0, extEvt.slotDeltas().get(0).slot, "extract pre-poll slot index is 0");
+        eq(4, extEvt.slotDeltas().get(0).oldCount, "extract pre-poll old count is 4");
+        eq(9, extEvt.slotDeltas().get(0).newCount, "extract pre-poll new count is 9");
+        check(bridge.pollEndpoint(key, chest) == null, "poll after keyed extract returns null");
+
+        // Simulated keyed transfer does not poll or emit external edits.
+        chest.putRaw(0, new MockStack("minecraft:cobblestone", 12, 64, null));
+        eq(3L, bridge.insertItem(key, chest, "minecraft:stone", 0, 3L, true, true).moved, "sim keyed insert");
+        eq(2, events.size(), "sim keyed insert does not emit pending hopper edit");
+        InventoryDelta afterSim = bridge.pollEndpoint(key, chest);
+        check(afterSim != null && afterSim.slotDeltas().size() == 1 && afterSim.slotDeltas().get(0).newCount == 12,
+            "pending hopper edit still emitted on next poll after simulate");
+
+        // Untracked key is not auto-tracked by keyed transfer.
+        EndpointKey untracked = new EndpointKey(0, 99, 64, 99, VanillaPortBusBridge.FACE_UP);
+        SimpleMockContainer other = new SimpleMockContainer(2);
+        int eventsBeforeUntracked = events.size();
+        eq(1L, bridge.insertItem(untracked, other, "minecraft:stone", 0, 1L, false, true).moved,
+            "untracked keyed insert succeeds");
+        check(!bridge.isTracked(untracked), "untracked key remains untracked after keyed insert");
+        eq(eventsBeforeUntracked, events.size(), "untracked keyed insert emits no delta");
+
+        // Indeterminate tracked container is not prematurely cleared by a keyed transfer.
+        ReconcileOps ro = new ReconcileOps(1);
+        ro.failSetSlot = 0;
+        ro.throwOnGetAfterSet = 1;
+        VanillaPortBusBridge rb = newObfBridge(ro);
+        Object indetChest = new Object();
+        EndpointKey indetKey = new EndpointKey(0, 5, 64, 5, VanillaPortBusBridge.FACE_UP);
+        rb.pollEndpoint(indetKey, indetChest);
+        TransferResult failedWrite = rb.insertItem(indetKey, indetChest, "minecraft:iron_ingot", 0, 2L, false, true);
+        check(failedWrite.indeterminate && rb.needsResync(indetChest), "container marked indeterminate");
+        ro.failSetSlot = -1;
+        ro.throwOnGetAfterSet = -1;
+        ro.slots[0] = new ObfStack(ro.iron, 2);
+        TransferResult blocked = rb.insertItem(indetKey, indetChest, "minecraft:iron_ingot", 0, 1L, false, true);
+        check(blocked.indeterminate && blocked.moved == 0L, "keyed insert stays blocked while indeterminate");
+        check(rb.needsResync(indetChest), "keyed insert pre-poll does not clear needsResync");
     }
 }

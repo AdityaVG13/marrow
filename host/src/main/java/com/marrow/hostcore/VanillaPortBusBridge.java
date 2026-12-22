@@ -943,7 +943,11 @@ public final class VanillaPortBusBridge {
     // Constructors & static factories
     // -------------------------------------------------------------------------
 
-    /** Creates a bridge using {@code ops} and a fresh {@link ComponentInternBridge} without diagnostics. */
+    /**
+     * Creates a bridge using {@code ops} and a fresh {@link ComponentInternBridge} without a
+     * {@link ComponentInternBridge.StackSerializer} or diagnostics. Without a serializer, existing
+     * non-empty stacks cannot be proved component-free and are skipped by extraction and merging.
+     */
     public VanillaPortBusBridge(ContainerOps ops) {
         this(ops, new ComponentInternBridge(), null, null, DEFAULT_MAX_TRACKED_ENDPOINTS);
     }
@@ -1244,7 +1248,7 @@ public final class VanillaPortBusBridge {
                     if (!normId.equals(curId)) {
                         continue;
                     }
-                    int curMeta = resolveStackMeta(cur, simulate);
+                    int curMeta = resolveStackMeta(cur, true);
                     if (curMeta == ComponentInternBridge.META_ID_INVALID || curMeta != effectiveMeta) {
                         continue;
                     }
@@ -1372,8 +1376,10 @@ public final class VanillaPortBusBridge {
 
     /**
      * Endpoint-aware overload of {@link #insertItem(Object, int, String, int, long, boolean, boolean)}.
-     * When {@code key} is already tracked and the call mutates {@code container}, updates the
-     * tracked baseline so subsequent {@link #pollEndpoint} calls only emit deltas for external edits.
+     * When {@code key} is already tracked and {@code simulate} is {@code false}, polls {@code key}
+     * first so prior external edits are delivered before the write. If the call mutates
+     * {@code container}, updates the tracked baseline so subsequent {@link #pollEndpoint} calls
+     * only emit deltas for external edits.
      */
     public TransferResult insertItem(
         EndpointKey key,
@@ -1385,6 +1391,7 @@ public final class VanillaPortBusBridge {
         boolean exactMeta
     ) {
         Objects.requireNonNull(key, "key");
+        pollTrackedBeforeTransfer(key, container, simulate, amount);
         TransferResult res = insertItem(container, key.face, itemId, metaId, amount, simulate, exactMeta);
         if (res.mutated && !res.indeterminate) {
             refreshTrackedBaseline(key, container);
@@ -1450,6 +1457,7 @@ public final class VanillaPortBusBridge {
         boolean indeterminate = false;
         boolean sawBlockedMatch = false;
         List<StackEntry> extracted = new ArrayList<StackEntry>(2);
+        List<Integer> acquiredExtractedMetas = null;
 
         try {
             int size = ops.getContainerSize(container);
@@ -1465,6 +1473,7 @@ public final class VanillaPortBusBridge {
             }
 
             boolean skipLootReads = simulate && ops.hasPendingLootTable(container);
+            boolean readOnlyMeta = simulate || exactMeta;
             long rem = amount;
             for (int i = 0; i < slots.length && rem > 0L; i++) {
                 int slot = slots[i];
@@ -1479,93 +1488,108 @@ public final class VanillaPortBusBridge {
                 if (!lockedId.isEmpty() && !lockedId.equals(curId)) {
                     continue;
                 }
-                int curMeta = resolveStackMeta(cur, simulate);
-                if (!simulate && curMeta == ComponentInternBridge.META_ID_INVALID) {
-                    continue;
-                }
-                if (exactMeta && (curMeta == ComponentInternBridge.META_ID_INVALID || curMeta != metaId)) {
-                    continue;
-                }
-                if (sidedFace && !ops.canTakeItemThroughFace(container, slot, cur, face)) {
-                    sawBlockedMatch = true;
-                    continue;
-                }
-                int have = ops.getStackCount(cur);
-                int want = (int) Math.min(rem, have);
-                if (want <= 0) {
-                    continue;
-                }
-                int taken;
-                if (simulate) {
-                    taken = want;
-                } else {
-                    try {
-                        taken = ops.shrinkSlot(container, slot, cur, want);
-                    } catch (Throwable shrinkErr) {
-                        rethrowIfFatal(shrinkErr);
-                        int targetCount = have - want;
-                        boolean targetEmpty = targetCount <= 0;
-                        SlotWriteOutcome outcome;
-                        if (shrinkErr instanceof SlotWriteException) {
-                            SlotWriteException swe = (SlotWriteException) shrinkErr;
-                            outcome = swe.outcome;
-                            if (stackSerializer != null && outcome != SlotWriteOutcome.INDETERMINATE) {
-                                int expectedCount = (outcome == SlotWriteOutcome.COMMITTED) ? targetCount : have;
-                                boolean expectedEmpty = (outcome == SlotWriteOutcome.COMMITTED) && targetEmpty;
-                                if (!verifySlotMatches(
-                                        container, slot, curId, curMeta, expectedCount, expectedEmpty, swe)) {
-                                    outcome = SlotWriteOutcome.INDETERMINATE;
+                int curMeta = resolveStackMeta(cur, readOnlyMeta);
+                boolean keepUntilExit = false;
+                try {
+                    if (curMeta == ComponentInternBridge.META_ID_INVALID
+                            && (!simulate || exactMeta || stackSerializer == null)) {
+                        continue;
+                    }
+                    if (exactMeta && curMeta != metaId) {
+                        continue;
+                    }
+                    if (sidedFace && !ops.canTakeItemThroughFace(container, slot, cur, face)) {
+                        sawBlockedMatch = true;
+                        continue;
+                    }
+                    int have = ops.getStackCount(cur);
+                    int want = (int) Math.min(rem, have);
+                    if (want <= 0) {
+                        continue;
+                    }
+                    int taken;
+                    if (simulate) {
+                        taken = want;
+                    } else {
+                        try {
+                            taken = ops.shrinkSlot(container, slot, cur, want);
+                        } catch (Throwable shrinkErr) {
+                            rethrowIfFatal(shrinkErr);
+                            int targetCount = have - want;
+                            boolean targetEmpty = targetCount <= 0;
+                            SlotWriteOutcome outcome;
+                            if (shrinkErr instanceof SlotWriteException) {
+                                SlotWriteException swe = (SlotWriteException) shrinkErr;
+                                outcome = swe.outcome;
+                                if (stackSerializer != null && outcome != SlotWriteOutcome.INDETERMINATE) {
+                                    int expectedCount = (outcome == SlotWriteOutcome.COMMITTED) ? targetCount : have;
+                                    boolean expectedEmpty = (outcome == SlotWriteOutcome.COMMITTED) && targetEmpty;
+                                    if (!verifySlotMatches(
+                                            container, slot, curId, curMeta, expectedCount, expectedEmpty, swe)) {
+                                        outcome = SlotWriteOutcome.INDETERMINATE;
+                                    }
                                 }
+                            } else {
+                                outcome = reconcileSlotWrite(
+                                    ops, this, container, slot, cur, have, false,
+                                    curId, curMeta, targetCount, targetEmpty, false, shrinkErr);
                             }
-                        } else {
-                            outcome = reconcileSlotWrite(
-                                ops, this, container, slot, cur, have, false,
-                                curId, curMeta, targetCount, targetEmpty, false, shrinkErr);
+                            if (outcome == SlotWriteOutcome.COMMITTED) {
+                                if (lockedId.isEmpty()) {
+                                    lockedId = curId;
+                                    lockedHash = Xxh64.hash(curId);
+                                }
+                                if (!hasFirstMeta) {
+                                    firstMeta = curMeta;
+                                    hasFirstMeta = true;
+                                }
+                                accumulateExtracted(extracted, lockedId, lockedHash, curMeta, want);
+                                moved = satAdd(moved, want);
+                                rem = want >= rem ? 0L : (rem - want);
+                                slotsTouched++;
+                            } else if (outcome == SlotWriteOutcome.INDETERMINATE) {
+                                indeterminate = true;
+                                markIndeterminate(container, slot);
+                            }
+                            errored = true;
+                            aborted = true;
+                            recordError(
+                                outcome == SlotWriteOutcome.INDETERMINATE
+                                    ? DIAG_INDETERMINATE_STATE
+                                    : DIAG_INVOKE_ERROR,
+                                "extractItem(" + (lockedId.isEmpty() ? curId : lockedId)
+                                    + ", slot=" + slot + ", face=" + face
+                                    + ") failed (" + outcome + "): " + shrinkErr);
+                            break;
                         }
-                        if (outcome == SlotWriteOutcome.COMMITTED) {
-                            if (lockedId.isEmpty()) {
-                                lockedId = curId;
-                                lockedHash = Xxh64.hash(curId);
-                            }
-                            if (!hasFirstMeta) {
-                                firstMeta = curMeta;
-                                hasFirstMeta = true;
-                            }
-                            accumulateExtracted(extracted, lockedId, lockedHash, curMeta, want);
-                            moved = satAdd(moved, want);
-                            rem = want >= rem ? 0L : (rem - want);
-                            slotsTouched++;
-                        } else if (outcome == SlotWriteOutcome.INDETERMINATE) {
-                            indeterminate = true;
-                            markIndeterminate(container, slot);
+                    }
+                    if (taken <= 0) {
+                        continue;
+                    }
+                    if (lockedId.isEmpty()) {
+                        lockedId = curId;
+                        lockedHash = Xxh64.hash(curId);
+                    }
+                    if (!hasFirstMeta) {
+                        firstMeta = curMeta;
+                        hasFirstMeta = true;
+                    }
+                    accumulateExtracted(extracted, lockedId, lockedHash, curMeta, taken);
+                    if (!readOnlyMeta && isTrackedMetaId(curMeta)) {
+                        if (acquiredExtractedMetas == null) {
+                            acquiredExtractedMetas = new ArrayList<Integer>(2);
                         }
-                        errored = true;
-                        aborted = true;
-                        recordError(
-                            outcome == SlotWriteOutcome.INDETERMINATE
-                                ? DIAG_INDETERMINATE_STATE
-                                : DIAG_INVOKE_ERROR,
-                            "extractItem(" + (lockedId.isEmpty() ? curId : lockedId)
-                                + ", slot=" + slot + ", face=" + face
-                                + ") failed (" + outcome + "): " + shrinkErr);
-                        break;
+                        acquiredExtractedMetas.add(Integer.valueOf(curMeta));
+                        keepUntilExit = true;
+                    }
+                    moved = satAdd(moved, taken);
+                    rem = taken >= rem ? 0L : (rem - taken);
+                    slotsTouched++;
+                } finally {
+                    if (!readOnlyMeta && !keepUntilExit) {
+                        releaseMeta(curMeta);
                     }
                 }
-                if (taken <= 0) {
-                    continue;
-                }
-                if (lockedId.isEmpty()) {
-                    lockedId = curId;
-                    lockedHash = Xxh64.hash(curId);
-                }
-                if (!hasFirstMeta) {
-                    firstMeta = curMeta;
-                    hasFirstMeta = true;
-                }
-                accumulateExtracted(extracted, lockedId, lockedHash, curMeta, taken);
-                moved = satAdd(moved, taken);
-                rem = taken >= rem ? 0L : (rem - taken);
-                slotsTouched++;
             }
 
             if (!aborted && moved == 0L) {
@@ -1576,6 +1600,12 @@ public final class VanillaPortBusBridge {
             rethrowIfFatal(t);
             errored = true;
             recordError(DIAG_INVOKE_ERROR, "extractItem(" + lockedId + ", face=" + face + ") failed: " + t);
+        } finally {
+            if (acquiredExtractedMetas != null) {
+                for (int i = 0; i < acquiredExtractedMetas.size(); i++) {
+                    releaseMeta(acquiredExtractedMetas.get(i).intValue());
+                }
+            }
         }
 
         if (!simulate && (moved > 0L || indeterminate)) {
@@ -1588,8 +1618,10 @@ public final class VanillaPortBusBridge {
 
     /**
      * Endpoint-aware overload of {@link #extractItem(Object, int, String, int, long, boolean, boolean)}.
-     * When {@code key} is already tracked and the call mutates {@code container}, updates the
-     * tracked baseline so subsequent {@link #pollEndpoint} calls only emit deltas for external edits.
+     * When {@code key} is already tracked and {@code simulate} is {@code false}, polls {@code key}
+     * first so prior external edits are delivered before the write. If the call mutates
+     * {@code container}, updates the tracked baseline so subsequent {@link #pollEndpoint} calls
+     * only emit deltas for external edits.
      */
     public TransferResult extractItem(
         EndpointKey key,
@@ -1601,6 +1633,7 @@ public final class VanillaPortBusBridge {
         boolean exactMeta
     ) {
         Objects.requireNonNull(key, "key");
+        pollTrackedBeforeTransfer(key, container, simulate, amount);
         TransferResult res = extractItem(container, key.face, itemId, metaId, amount, simulate, exactMeta);
         if (res.mutated && !res.indeterminate) {
             refreshTrackedBaseline(key, container);
@@ -1673,12 +1706,20 @@ public final class VanillaPortBusBridge {
      */
     public ContainerSummary querySummary(Object container, int face, boolean readOnlyMeta) {
         ContainerSummary summary = querySummaryInternal(container, face, readOnlyMeta);
-        return summary != null ? summary : ContainerSummary.absent(face, false);
+        if (summary == null) {
+            return ContainerSummary.absent(face, false);
+        }
+        if (!readOnlyMeta) {
+            releaseSummary(summary);
+        }
+        return summary;
     }
 
     /**
      * Returns {@code null} when reading a present container throws, distinguishing transient read
-     * failures from confirmed absence or proxy replacement.
+     * failures from confirmed absence or proxy replacement. When {@code readOnlyMeta} is
+     * {@code false} and the returned summary is present, the caller takes ownership of one
+     * {@link ComponentInternBridge} reference per slot carrying a tracked {@code metaId}.
      */
     private ContainerSummary querySummaryInternal(Object container, int face, boolean readOnlyMeta) {
         if (!isValidFace(face) || container == null) {
@@ -1687,6 +1728,8 @@ public final class VanillaPortBusBridge {
         if (ops.isProxy(container) || isMarrowProxy(container)) {
             return ContainerSummary.absent(face, true);
         }
+        List<SlotSnapshot> list = null;
+        boolean transferOwnership = false;
         try {
             int totalSlots = Math.max(0, ops.getContainerSize(container));
             int containerMax = Math.max(0, ops.getMaxStackSize(container));
@@ -1695,7 +1738,7 @@ public final class VanillaPortBusBridge {
             int[] accessible = totalSlots > 0
                 ? resolveAccessibleSlots(container, totalSlots, face, sidedFace)
                 : EMPTY_INTS;
-            List<SlotSnapshot> list = new ArrayList<SlotSnapshot>(accessible.length);
+            list = new ArrayList<SlotSnapshot>(accessible.length);
             int nonEmpty = 0;
             long totalItems = 0L;
             boolean anyInsert = false;
@@ -1712,34 +1755,50 @@ public final class VanillaPortBusBridge {
                 }
                 String curId = normalizeItemId(ops.getStackItemId(cur));
                 long curHash = curId.isEmpty() ? 0L : Xxh64.hash(curId);
-                int curMeta = resolveStackMeta(cur, readOnlyMeta);
                 int count = Math.max(0, ops.getStackCount(cur));
-                int maxStack = Math.max(0, Math.min(containerMax, ops.getStackMaxSize(cur)));
-                boolean canExtract = !sidedFace || ops.canTakeItemThroughFace(container, slot, cur, face);
-                boolean canInsert = true;
-                list.add(new SlotSnapshot(slot, curId, curHash, curMeta, count, maxStack, canInsert, canExtract));
-                if (count > 0 && curHash != 0L) {
-                    nonEmpty++;
-                    totalItems = satAdd(totalItems, count);
-                }
-                if (canInsert) {
-                    anyInsert = true;
-                }
-                if (canExtract) {
-                    anyExtract = true;
+                int curMeta = count == 0
+                    ? ComponentInternBridge.META_ID_EMPTY
+                    : resolveStackMeta(cur, readOnlyMeta);
+                boolean slotAdded = false;
+                try {
+                    int maxStack = Math.max(0, Math.min(containerMax, ops.getStackMaxSize(cur)));
+                    boolean canExtract = !sidedFace || ops.canTakeItemThroughFace(container, slot, cur, face);
+                    boolean canInsert = true;
+                    list.add(new SlotSnapshot(slot, curId, curHash, curMeta, count, maxStack, canInsert, canExtract));
+                    slotAdded = true;
+                    if (count > 0 && curHash != 0L) {
+                        nonEmpty++;
+                        totalItems = satAdd(totalItems, count);
+                    }
+                    if (canInsert) {
+                        anyInsert = true;
+                    }
+                    if (canExtract) {
+                        anyExtract = true;
+                    }
+                } finally {
+                    if (!slotAdded && !readOnlyMeta) {
+                        releaseMeta(curMeta);
+                    }
                 }
             }
 
             int accessMask = (anyInsert ? PortMirrorContainer.PORT_DIR_INSERT : 0)
                 | (anyExtract ? PortMirrorContainer.PORT_DIR_EXTRACT : 0);
             long fp = computeFingerprint(face, totalSlots, list);
-            return new ContainerSummary(
+            ContainerSummary result = new ContainerSummary(
                 true, false, sidedFace, face, totalSlots, containerMax,
                 accessible, list, nonEmpty, totalItems, accessMask, fp, skipLootReads);
+            transferOwnership = true;
+            return result;
         } catch (Throwable t) {
             rethrowIfFatal(t);
             recordError(DIAG_INVOKE_ERROR, "querySummary(face=" + face + ") failed: " + t);
             return null;
+        } finally {
+            if (!transferOwnership && !readOnlyMeta) {
+                releaseSlotList(list);
+            }
         }
     }
 
@@ -1759,7 +1818,14 @@ public final class VanillaPortBusBridge {
      * when unchanged.
      */
     public InventoryDelta pollEndpoint(EndpointKey key, Object container) {
+        return pollEndpointInternal(key, container, false);
+    }
+
+    private InventoryDelta pollEndpointInternal(EndpointKey key, Object container, boolean onlyIfTracked) {
         Objects.requireNonNull(key, "key");
+        if (onlyIfTracked && !isTracked(key)) {
+            return null;
+        }
         boolean absent;
         try {
             absent = (container == null || ops.isProxy(container) || isMarrowProxy(container));
@@ -1768,61 +1834,79 @@ public final class VanillaPortBusBridge {
             recordError(DIAG_INVOKE_ERROR, "pollEndpoint(face=" + key.face + ") proxy check failed: " + t);
             return null;
         }
-        ContainerSummary summary;
-        if (absent) {
-            summary = null;
-        } else {
-            summary = querySummaryInternal(container, key.face, false);
-            if (summary == null) {
-                return null;
-            }
-            if (!summary.present) {
-                summary = null;
-            }
-        }
-        if (summary != null && !summary.lootReadsSkipped) {
-            clearIndeterminateCovered(container, summary.accessibleSlots, summary.totalSlots);
-        }
-
+        ContainerSummary summary = null;
+        boolean summaryOwned = false;
+        SlotSnapshot[] slotsToRelease = null;
         InventoryDelta delta = null;
         boolean overflow = false;
-        synchronized (trackerLock) {
-            TrackedEndpoint prev = tracked.get(key);
-            if (summary == null) {
-                if (prev != null) {
-                    tracked.remove(key);
-                    List<SlotDelta> slotDeltas = diffSlotsRemoved(prev.slots);
-                    delta = new InventoryDelta(
-                        key, InventoryDelta.Kind.REMOVED, prev.generation, prev.generation + 1L,
-                        prev.fingerprint, 0L, null, slotDeltas);
+        try {
+            if (!absent) {
+                summary = querySummaryInternal(container, key.face, false);
+                if (summary == null) {
+                    return null;
                 }
-            } else {
-                SlotSnapshot[] currSlots = summary.slots().toArray(new SlotSnapshot[summary.accessibleSlotCount()]);
-                if (prev == null) {
-                    if (tracked.size() >= maxTrackedEndpoints) {
-                        overflow = true;
-                    } else {
-                        tracked.put(key, new TrackedEndpoint(1L, summary.fingerprint, summary.totalSlots, currSlots));
-                        List<SlotDelta> slotDeltas = diffSlotsAdded(currSlots);
+                if (summary.present) {
+                    summaryOwned = true;
+                } else {
+                    summary = null;
+                }
+            }
+            if (summary != null && !summary.lootReadsSkipped) {
+                clearIndeterminateCovered(container, summary.accessibleSlots, summary.totalSlots);
+            }
+
+            synchronized (trackerLock) {
+                TrackedEndpoint prev = tracked.get(key);
+                if (onlyIfTracked && prev == null) {
+                    // Untracked concurrently; do not re-register or emit ADDED.
+                } else if (summary == null) {
+                    if (prev != null) {
+                        List<SlotDelta> slotDeltas = diffSlotsRemoved(prev.slots);
+                        tracked.remove(key);
+                        slotsToRelease = prev.slots;
                         delta = new InventoryDelta(
-                            key, InventoryDelta.Kind.ADDED, 0L, 1L,
-                            0L, summary.fingerprint, summary, slotDeltas);
+                            key, InventoryDelta.Kind.REMOVED, prev.generation, prev.generation + 1L,
+                            prev.fingerprint, 0L, null, slotDeltas);
                     }
-                } else if (prev.fingerprint != summary.fingerprint
-                        || prev.totalSlots != summary.totalSlots
-                        || !slotsEqual(prev.slots, currSlots)) {
-                    long prevGen = prev.generation;
-                    long prevFp = prev.fingerprint;
-                    long nextGen = prevGen + 1L;
-                    List<SlotDelta> slotDeltas = diffSlots(prev.slots, currSlots);
-                    prev.generation = nextGen;
-                    prev.fingerprint = summary.fingerprint;
-                    prev.totalSlots = summary.totalSlots;
-                    prev.slots = currSlots;
-                    delta = new InventoryDelta(
-                        key, InventoryDelta.Kind.MODIFIED, prevGen, nextGen,
-                        prevFp, summary.fingerprint, summary, slotDeltas);
+                } else {
+                    SlotSnapshot[] currSlots = summary.slots().toArray(new SlotSnapshot[summary.accessibleSlotCount()]);
+                    if (prev == null) {
+                        if (tracked.size() >= maxTrackedEndpoints) {
+                            overflow = true;
+                        } else {
+                            List<SlotDelta> slotDeltas = diffSlotsAdded(currSlots);
+                            tracked.put(key, new TrackedEndpoint(1L, summary.fingerprint, summary.totalSlots, currSlots));
+                            summaryOwned = false;
+                            delta = new InventoryDelta(
+                                key, InventoryDelta.Kind.ADDED, 0L, 1L,
+                                0L, summary.fingerprint, summary, slotDeltas);
+                        }
+                    } else if (prev.fingerprint != summary.fingerprint
+                            || prev.totalSlots != summary.totalSlots
+                            || !slotsEqual(prev.slots, currSlots)) {
+                        long prevGen = prev.generation;
+                        long prevFp = prev.fingerprint;
+                        long nextGen = prevGen + 1L;
+                        SlotSnapshot[] oldSlots = prev.slots;
+                        List<SlotDelta> slotDeltas = diffSlots(oldSlots, currSlots);
+                        prev.generation = nextGen;
+                        prev.fingerprint = summary.fingerprint;
+                        prev.totalSlots = summary.totalSlots;
+                        prev.slots = currSlots;
+                        summaryOwned = false;
+                        slotsToRelease = oldSlots;
+                        delta = new InventoryDelta(
+                            key, InventoryDelta.Kind.MODIFIED, prevGen, nextGen,
+                            prevFp, summary.fingerprint, summary, slotDeltas);
+                    }
                 }
+            }
+        } finally {
+            if (summaryOwned) {
+                releaseSummary(summary);
+            }
+            if (slotsToRelease != null) {
+                releaseSlots(slotsToRelease);
             }
         }
         if (overflow) {
@@ -1912,41 +1996,55 @@ public final class VanillaPortBusBridge {
             recordError(DIAG_INVOKE_ERROR, "refreshTrackedBaseline(face=" + key.face + ") proxy check failed: " + t);
             return false;
         }
-        ContainerSummary summary;
-        if (absent) {
-            summary = null;
-        } else {
-            summary = querySummaryInternal(container, key.face, false);
-            if (summary == null) {
-                return false;
+        ContainerSummary summary = null;
+        boolean summaryOwned = false;
+        SlotSnapshot[] slotsToRelease = null;
+        try {
+            if (!absent) {
+                summary = querySummaryInternal(container, key.face, false);
+                if (summary == null) {
+                    return false;
+                }
+                if (summary.present) {
+                    summaryOwned = true;
+                } else {
+                    summary = null;
+                }
             }
-            if (!summary.present) {
-                summary = null;
+            if (summary != null && !summary.lootReadsSkipped) {
+                clearIndeterminateCovered(container, summary.accessibleSlots, summary.totalSlots);
             }
-        }
-        if (summary != null && !summary.lootReadsSkipped) {
-            clearIndeterminateCovered(container, summary.accessibleSlots, summary.totalSlots);
-        }
-        synchronized (trackerLock) {
-            TrackedEndpoint prev = tracked.get(key);
-            if (prev == null) {
-                return false;
-            }
-            if (summary == null) {
-                tracked.remove(key);
+            synchronized (trackerLock) {
+                TrackedEndpoint prev = tracked.get(key);
+                if (prev == null) {
+                    return false;
+                }
+                if (summary == null) {
+                    tracked.remove(key);
+                    slotsToRelease = prev.slots;
+                    return true;
+                }
+                SlotSnapshot[] currSlots = summary.slots().toArray(new SlotSnapshot[summary.accessibleSlotCount()]);
+                if (prev.fingerprint == summary.fingerprint
+                        && prev.totalSlots == summary.totalSlots
+                        && slotsEqual(prev.slots, currSlots)) {
+                    return false;
+                }
+                slotsToRelease = prev.slots;
+                prev.generation++;
+                prev.fingerprint = summary.fingerprint;
+                prev.totalSlots = summary.totalSlots;
+                prev.slots = currSlots;
+                summaryOwned = false;
                 return true;
             }
-            SlotSnapshot[] currSlots = summary.slots().toArray(new SlotSnapshot[summary.accessibleSlotCount()]);
-            if (prev.fingerprint == summary.fingerprint
-                    && prev.totalSlots == summary.totalSlots
-                    && slotsEqual(prev.slots, currSlots)) {
-                return false;
+        } finally {
+            if (summaryOwned) {
+                releaseSummary(summary);
             }
-            prev.generation++;
-            prev.fingerprint = summary.fingerprint;
-            prev.totalSlots = summary.totalSlots;
-            prev.slots = currSlots;
-            return true;
+            if (slotsToRelease != null) {
+                releaseSlots(slotsToRelease);
+            }
         }
     }
 
@@ -1979,30 +2077,58 @@ public final class VanillaPortBusBridge {
     /** Stops tracking {@code key} without emitting a delta. Returns {@code true} if it was present. */
     public boolean untrackEndpoint(EndpointKey key) {
         Objects.requireNonNull(key, "key");
+        TrackedEndpoint removed;
         synchronized (trackerLock) {
-            return tracked.remove(key) != null;
+            removed = tracked.remove(key);
         }
+        if (removed != null) {
+            releaseSlots(removed.slots);
+            return true;
+        }
+        return false;
     }
 
     /** Removes all tracked endpoints belonging to {@code dim} and returns how many were removed. */
     public int clearDimension(int dim) {
-        int removed = 0;
+        List<SlotSnapshot[]> removedSlots = null;
         synchronized (trackerLock) {
-            Iterator<EndpointKey> it = tracked.keySet().iterator();
+            Iterator<Map.Entry<EndpointKey, TrackedEndpoint>> it = tracked.entrySet().iterator();
             while (it.hasNext()) {
-                if (it.next().dim == dim) {
+                Map.Entry<EndpointKey, TrackedEndpoint> entry = it.next();
+                if (entry.getKey().dim == dim) {
+                    if (removedSlots == null) {
+                        removedSlots = new ArrayList<SlotSnapshot[]>();
+                    }
+                    removedSlots.add(entry.getValue().slots);
                     it.remove();
-                    removed++;
                 }
             }
         }
-        return removed;
+        if (removedSlots == null) {
+            return 0;
+        }
+        for (int i = 0; i < removedSlots.size(); i++) {
+            releaseSlots(removedSlots.get(i));
+        }
+        return removedSlots.size();
     }
 
     /** Clears all tracked endpoints without emitting deltas. */
     public void clearTracked() {
+        List<SlotSnapshot[]> removedSlots = null;
         synchronized (trackerLock) {
-            tracked.clear();
+            if (!tracked.isEmpty()) {
+                removedSlots = new ArrayList<SlotSnapshot[]>(tracked.size());
+                for (TrackedEndpoint entry : tracked.values()) {
+                    removedSlots.add(entry.slots);
+                }
+                tracked.clear();
+            }
+        }
+        if (removedSlots != null) {
+            for (int i = 0; i < removedSlots.size(); i++) {
+                releaseSlots(removedSlots.get(i));
+            }
         }
     }
 
@@ -2069,9 +2195,69 @@ public final class VanillaPortBusBridge {
         return false;
     }
 
+    private void pollTrackedBeforeTransfer(EndpointKey key, Object container, boolean simulate, long amount) {
+        if (simulate || amount <= 0L || container == null || isIndeterminate(container) || !isTracked(key)) {
+            return;
+        }
+        if (isMarrowProxy(container)) {
+            return;
+        }
+        try {
+            if (ops.isProxy(container)) {
+                return;
+            }
+        } catch (Throwable t) {
+            rethrowIfFatal(t);
+            recordError(DIAG_INVOKE_ERROR, "pre-transfer proxy check failed for " + key + ": " + t);
+            return;
+        }
+        pollEndpointInternal(key, container, true);
+    }
+
+    private static boolean isTrackedMetaId(int metaId) {
+        return metaId != ComponentInternBridge.META_ID_EMPTY
+            && metaId != ComponentInternBridge.META_ID_INVALID;
+    }
+
+    private void releaseMeta(int metaId) {
+        if (isTrackedMetaId(metaId)) {
+            componentBridge.release(metaId);
+        }
+    }
+
+    private void releaseSlots(SlotSnapshot[] slots) {
+        if (slots == null) {
+            return;
+        }
+        for (int i = 0; i < slots.length; i++) {
+            SlotSnapshot s = slots[i];
+            if (s != null) {
+                releaseMeta(s.metaId);
+            }
+        }
+    }
+
+    private void releaseSlotList(List<SlotSnapshot> slots) {
+        if (slots == null) {
+            return;
+        }
+        for (int i = 0; i < slots.size(); i++) {
+            releaseMeta(slots.get(i).metaId);
+        }
+    }
+
+    private void releaseSummary(ContainerSummary summary) {
+        if (summary != null && summary.present) {
+            releaseSlotList(summary.slots());
+        }
+    }
+
     private int resolveStackMeta(Object stack, boolean readOnly) {
-        if (stack == null || stackSerializer == null) {
+        if (stack == null) {
             return ComponentInternBridge.META_ID_EMPTY;
+        }
+        if (stackSerializer == null) {
+            return ComponentInternBridge.META_ID_INVALID;
         }
         if (readOnly) {
             byte[] raw = stackSerializer.encodeComponents(stack);
@@ -2306,8 +2492,12 @@ public final class VanillaPortBusBridge {
         if (!expectedId.equals(id)) {
             return false;
         }
-        if (metaOwner != null && metaOwner.stackSerializer != null) {
-            return metaOwner.resolveStackMeta(stack, true) == expectedMeta;
+        if (metaOwner != null) {
+            if (expectedMeta == ComponentInternBridge.META_ID_INVALID) {
+                return false;
+            }
+            int actualMeta = metaOwner.resolveStackMeta(stack, true);
+            return actualMeta != ComponentInternBridge.META_ID_INVALID && actualMeta == expectedMeta;
         }
         return true;
     }

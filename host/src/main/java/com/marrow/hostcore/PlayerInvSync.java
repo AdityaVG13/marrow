@@ -385,6 +385,10 @@ public final class PlayerInvSync {
     private final short[] tableDense = new short[TABLE_CAP];
     private final boolean[] tableUsed = new boolean[TABLE_CAP];
     private final MutableSlot scratchSlot = new MutableSlot();
+    private final long[] stagedItemHash = new long[PLAYER_TOTAL_SLOTS];
+    private final int[] stagedCount = new int[PLAYER_TOTAL_SLOTS];
+    private final int[] stagedMaxStack = new int[PLAYER_TOTAL_SLOTS];
+    private final int[] stagedMetaId = new int[PLAYER_TOTAL_SLOTS];
     private int playerCount;
 
     /** Creates an empty {@code PlayerInvSync} pre-allocated for {@code 256} players. */
@@ -558,8 +562,11 @@ public final class PlayerInvSync {
 
     /**
      * Diffs all 42 slots ({@code 0..41}) for {@code playerEntityId} using
-     * {@code reader} with zero allocations. Bumps {@code invGen} at most once
-     * per call, and only when at least one slot changed (including {@code metaId}).
+     * {@code reader} with zero allocations. Stages all 42 reads in reusable
+     * storage before updating the mirror, so if {@code reader} throws mid-scan
+     * the mirrored slots, {@code invGen}, and dirty flag remain unchanged.
+     * Bumps {@code invGen} at most once per call, and only when at least one
+     * slot changed (including {@code metaId}).
      *
      * @return {@code true} when at least one slot changed
      */
@@ -570,12 +577,22 @@ public final class PlayerInvSync {
             return false;
         }
         PlayerEntry e = players[tableDense[ti] & 0xFFFF];
-        boolean changed = false;
         MutableSlot scratch = this.scratchSlot;
+        long[] sHash = this.stagedItemHash;
+        int[] sCount = this.stagedCount;
+        int[] sMax = this.stagedMaxStack;
+        int[] sMeta = this.stagedMetaId;
         for (int s = 0; s < PLAYER_TOTAL_SLOTS; s++) {
             scratch.clear();
             reader.read(s, scratch);
-            if (diffAndStoreSlot(e, s, scratch.itemHash, scratch.count, scratch.maxStack, scratch.metaId)) {
+            sHash[s] = scratch.itemHash;
+            sCount[s] = scratch.count;
+            sMax[s] = scratch.maxStack;
+            sMeta[s] = scratch.metaId;
+        }
+        boolean changed = false;
+        for (int s = 0; s < PLAYER_TOTAL_SLOTS; s++) {
+            if (diffAndStoreSlot(e, s, sHash[s], sCount[s], sMax[s], sMeta[s])) {
                 changed = true;
             }
         }

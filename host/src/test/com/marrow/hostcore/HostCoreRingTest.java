@@ -63,6 +63,7 @@ public final class HostCoreRingTest {
         testCursorWrapBoundsAndJniHardening(feature, backend);
         testFfmBackendHardening(feature, backend);
         testMarrowBridgeSmoke();
+        testPlayerInvSyncInterruptedScanPreservesDelta();
 
         backend.shutdown();
         System.out.println("[HostCoreRingTest] ALL PASS (" + backend.backendName() + ")");
@@ -1996,6 +1997,62 @@ public final class HostCoreRingTest {
             lastB2.set(b2);
             return 0;
         }
+    }
+
+    private static void testPlayerInvSyncInterruptedScanPreservesDelta() {
+        PlayerInvSync sync = new PlayerInvSync();
+        long pid = 4242L;
+        check(sync.registerPlayer(pid), "register player for PlayerInvSync scan test");
+
+        final long stone = 0x1122334455667788L;
+        final long shield = 0x8877665544332211L;
+        check(sync.syncSlot(pid, 0, stone, 10, 64, 0), "seed slot 0");
+        sync.clearInvDirty(pid);
+        int genBefore = sync.getInvGen(pid);
+        check(genBefore != 0, "initial invGen is non-zero");
+
+        final boolean[] failAtCursor = { true };
+        final PlayerInvSync.MutableSlot[] savedRef = { null };
+        PlayerInvSync.SlotReader reader = new PlayerInvSync.SlotReader() {
+            @Override
+            public void read(int slot, PlayerInvSync.MutableSlot out) {
+                if (slot == 0) {
+                    savedRef[0] = out;
+                    out.set(stone, 25, 64, 7);
+                } else if (slot == 40) {
+                    out.set(shield, 1, 1, 3);
+                } else if (slot == PlayerInvSync.PLAYER_CARRIED_SLOT && failAtCursor[0]) {
+                    throw new IllegalStateException("simulated cursor read failure");
+                }
+            }
+        };
+
+        boolean threw = false;
+        try {
+            sync.syncInventory(pid, reader);
+        } catch (IllegalStateException expected) {
+            threw = true;
+        }
+        check(threw, "syncInventory propagates reader exception at slot 41");
+        checkEq(PlayerInvSync.MirrorStack.of(stone, 10, 64, 0), sync.getSlot(pid, 0),
+            "interrupted scan leaves slot 0 unchanged");
+        checkEq(PlayerInvSync.MirrorStack.EMPTY, sync.getSlot(pid, 40),
+            "interrupted scan leaves slot 40 unchanged");
+        checkEq(genBefore, sync.getInvGen(pid), "interrupted scan leaves invGen unchanged");
+        check(!sync.isInvDirty(pid), "interrupted scan leaves invDirty false");
+
+        // Retry succeeds and observes the delta.
+        failAtCursor[0] = false;
+        check(sync.syncInventory(pid, reader), "retry after interrupted scan detects delta");
+        check(savedRef[0] != null, "reader received reusable MutableSlot");
+        checkEq(PlayerInvSync.MirrorStack.of(stone, 25, 64, 7), sync.getSlot(pid, 0),
+            "retry commits updated slot 0");
+        checkEq(PlayerInvSync.MirrorStack.of(shield, 1, 1, 3), sync.getSlot(pid, 40),
+            "retry commits updated slot 40");
+        checkEq(genBefore + 1, sync.getInvGen(pid), "retry bumps invGen once");
+        check(sync.isInvDirty(pid), "retry sets invDirty");
+        check(!sync.syncInventory(pid, reader), "identical rescan returns false");
+        checkEq(genBefore + 1, sync.getInvGen(pid), "identical rescan leaves invGen unchanged");
     }
 
     private static String repeatChar(char c, int count) {

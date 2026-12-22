@@ -56,6 +56,7 @@ public final class InputDpiSyncTest {
         testInputHostFrameWrite();
         testRenderFrameSyncStateAndHostFrame();
         testCameraOverrideAndFiniteGuards();
+        testRejectedHostFrameClearsStaleCameraOverride();
         testSoundCommandQueueClampAndDispatch();
         testSoundCommandQueueBoundsErrorsAndConcurrency();
         testSoundDispatcherMockAndCounters();
@@ -563,6 +564,76 @@ public final class InputDpiSyncTest {
         threw = false;
         try { sync.writeToHostFrame(frame, Integer.MAX_VALUE); } catch (IllegalArgumentException e) { threw = true; }
         check(threw, "Integer.MAX_VALUE write offset rejected");
+    }
+
+    private static void testRejectedHostFrameClearsStaleCameraOverride() {
+        RenderFrameSync sync = new RenderFrameSync();
+        sync.setFovDeg(80.0f);
+        ByteBuffer frame = ByteBuffer.allocate(4096).order(ByteOrder.LITTLE_ENDIAN);
+
+        // Apply a valid active freecam frame.
+        frame.putInt(RenderFrameSync.HF_OUT_FLAGS, RenderFrameSync.OUT_CAMERA_OVERRIDE);
+        frame.putInt(RenderFrameSync.HF_OUT_FREECAM_ACTIVE, 1);
+        frame.putDouble(RenderFrameSync.HF_OUT_FREECAM_POS, 10.0);
+        frame.putDouble(RenderFrameSync.HF_OUT_FREECAM_POS + 8, 20.0);
+        frame.putDouble(RenderFrameSync.HF_OUT_FREECAM_POS + 16, 30.0);
+        frame.putFloat(RenderFrameSync.HF_OUT_FREECAM_YAW_PITCH, 15.0f);
+        frame.putFloat(RenderFrameSync.HF_OUT_FREECAM_YAW_PITCH + 4, -10.0f);
+        frame.putFloat(RenderFrameSync.HF_OUT_FOV_SCALE, 0.5f);
+        check(sync.applyOverridesFromHostFrame(frame, 0), "valid active freecam frame applied");
+        check(sync.isCameraOverrideActive(), "override active after valid frame");
+        eqf(sync.getFovScale(), 0.5f, "fovScale set to 0.5");
+
+        // Active frame with NaN yaw and a different valid FOV scale is rejected, keeps prior FOV scale, and clears override.
+        frame.putFloat(RenderFrameSync.HF_OUT_FREECAM_YAW_PITCH, Float.NaN);
+        frame.putFloat(RenderFrameSync.HF_OUT_FOV_SCALE, 2.0f);
+        check(!sync.applyOverridesFromHostFrame(frame, 0), "NaN yaw active frame rejected");
+        eqf(sync.getFovScale(), 0.5f, "rejected active frame leaves fovScale unchanged");
+        eqd(sync.getCamX(), 10.0, "rejected active frame leaves camX unchanged");
+        eqf(sync.getYaw(), 15.0f, "rejected active frame leaves yaw unchanged");
+        eqf(sync.getPitch(), -10.0f, "rejected active frame leaves pitch unchanged");
+        check(!sync.isCameraOverrideActive(), "rejected active frame clears cameraOverrideActive");
+        check(sync.getActiveOverride() == CameraOverride.INACTIVE, "rejected active frame clears activeOverride");
+
+        // Re-activate, then reject on invalid position with a different valid FOV scale.
+        frame.putFloat(RenderFrameSync.HF_OUT_FREECAM_YAW_PITCH, 25.0f);
+        frame.putFloat(RenderFrameSync.HF_OUT_FOV_SCALE, 0.75f);
+        check(sync.applyOverridesFromHostFrame(frame, 0), "re-activated valid freecam frame");
+        frame.putDouble(RenderFrameSync.HF_OUT_FREECAM_POS, Double.POSITIVE_INFINITY);
+        frame.putFloat(RenderFrameSync.HF_OUT_FOV_SCALE, 1.5f);
+        check(!sync.applyOverridesFromHostFrame(frame, 0), "infinite X active frame rejected");
+        eqf(sync.getFovScale(), 0.75f, "infinite X active frame leaves fovScale unchanged");
+        check(!sync.isCameraOverrideActive(), "infinite X active frame clears cameraOverrideActive");
+        check(sync.getActiveOverride() == CameraOverride.INACTIVE, "infinite X active frame clears activeOverride");
+
+        // Re-activate, then reject on non-positive FOV scale with valid pose.
+        frame.putDouble(RenderFrameSync.HF_OUT_FREECAM_POS, 12.0);
+        frame.putFloat(RenderFrameSync.HF_OUT_FOV_SCALE, 0.8f);
+        check(sync.applyOverridesFromHostFrame(frame, 0), "re-activated valid freecam frame before bad FOV");
+        frame.putFloat(RenderFrameSync.HF_OUT_FOV_SCALE, 0.0f);
+        check(!sync.applyOverridesFromHostFrame(frame, 0), "zero FOV active frame rejected");
+        eqf(sync.getFovScale(), 0.8f, "zero FOV active frame leaves fovScale unchanged");
+        check(!sync.isCameraOverrideActive(), "zero FOV active frame clears cameraOverrideActive");
+        check(sync.getActiveOverride() == CameraOverride.INACTIVE, "zero FOV active frame clears activeOverride");
+
+        // FOV-only frame still applies valid scale even if unused freecam pose holds NaN, and clears active override.
+        frame.putFloat(RenderFrameSync.HF_OUT_FOV_SCALE, 0.9f);
+        check(sync.applyOverridesFromHostFrame(frame, 0), "re-activated before FOV-only frame");
+        frame.putInt(RenderFrameSync.HF_OUT_FLAGS, 0);
+        frame.putInt(RenderFrameSync.HF_OUT_FREECAM_ACTIVE, 0);
+        frame.putFloat(RenderFrameSync.HF_OUT_FREECAM_YAW_PITCH, Float.NaN);
+        frame.putFloat(RenderFrameSync.HF_OUT_FOV_SCALE, 1.25f);
+        check(!sync.applyOverridesFromHostFrame(frame, 0), "FOV-only frame returns false");
+        eqf(sync.getFovScale(), 1.25f, "FOV-only frame updates fovScale despite NaN unused pose");
+        check(!sync.isCameraOverrideActive(), "FOV-only frame clears cameraOverrideActive");
+        check(sync.getActiveOverride() == CameraOverride.INACTIVE, "FOV-only frame clears activeOverride");
+
+        // FOV-only frame with invalid scale leaves prior scale unchanged and keeps override cleared.
+        frame.putFloat(RenderFrameSync.HF_OUT_FOV_SCALE, -0.5f);
+        check(!sync.applyOverridesFromHostFrame(frame, 0), "invalid FOV-only frame returns false");
+        eqf(sync.getFovScale(), 1.25f, "invalid FOV-only frame leaves fovScale unchanged");
+        check(!sync.isCameraOverrideActive(), "invalid FOV-only frame leaves cameraOverrideActive false");
+        check(sync.getActiveOverride() == CameraOverride.INACTIVE, "invalid FOV-only frame leaves activeOverride INACTIVE");
     }
 
     private static void testSoundCommandQueueClampAndDispatch() {
