@@ -122,7 +122,16 @@ pub const EIO_RENDER_TAG_FLUID_TANK: u16 = 230u16
 /// `MeshInstance.meta[3]` tag for a floating Obelisk head icon instance.
 pub const EIO_RENDER_TAG_OBELISK_HEAD: u16 = 240u16
 
+/// Canonical VFS path of the stitched atlas manifest inside an imported `.clot`.
+pub const EIO_ATLAS_MANIFEST_PATH: str = "marrow/atlas_manifest.json"
+
 priv const ERW_TWO_PI: f64 = 6.283185307179586f64
+priv const ERW_MAX_ATLAS_MANIFEST_BYTES: u64 = 4_194_304u64
+priv const ERW_MAX_ATLAS_PAGES: u64 = 64u64
+priv const ERW_MAX_ATLAS_SPRITES: u64 = 16_384u64
+priv const ERW_MAX_ATLAS_PATH_BYTES: u64 = 512u64
+priv const ERW_ATLAS_INITIAL_BUF: u64 = 16_384u64
+priv const ERW_U32_MAX_U64: u64 = 0xFFFF_FFFFu64
 priv const ERW_INV16: f32 = 0.0625f32
 priv const ERW_DEFAULT_LIGHT: u8 = 240u8
 priv const ERW_DEFAULT_AO: u8 = 255u8
@@ -362,6 +371,387 @@ pub fn EioRenderAtlas.from_sprites(
     }
 }
 
+priv fn erw_finish_utf8_atlas(move b: std.bytes.Bytes) -> Option<str> {
+    try {
+        .Some(b.to_str()?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn erw_canonical_sprite_hash(raw_path: [u8]) -> Option<u64> {
+    // Expected importer canonical path: `assets/<ns>/textures/<rel>.png`.
+    if raw_path.len() <= 21u64 || raw_path.len() > ERW_MAX_ATLAS_PATH_BYTES {
+        return .None
+    }
+    if !std.bytes.starts_with(raw_path, "assets/") || !std.bytes.ends_with(raw_path, ".png") {
+        return .None
+    }
+    let ns_end: u64 = 7u64
+    while ns_end < raw_path.len() && raw_path[ns_end] != '/' {
+        if raw_path[ns_end] == ':' {
+            return .None
+        }
+        ns_end += 1u64
+    }
+    if ns_end <= 7u64 || ns_end + 14u64 >= raw_path.len() {
+        return .None
+    }
+    if !std.bytes.starts_with(raw_path[ns_end..raw_path.len()], "/textures/") {
+        return .None
+    }
+    let ns: [u8] = raw_path[7u64..ns_end]
+    let rel: [u8] = raw_path[ns_end + 10u64..raw_path.len() - 4u64]
+    if rel.len() == 0u64 {
+        return .None
+    }
+    let joined: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ns.len() + 1u64 + rel.len())
+    joined.push_bytes(ns)
+    joined.push_byte(':')
+    joined.push_bytes(rel)
+    match erw_finish_utf8_atlas(move joined) {
+        .Some(s) => {
+            let h: u64 = content.id_hash_full(s)
+            if h != 0u64 { .Some(h) } else { .None }
+        },
+        .None => .None,
+    }
+}
+
+priv fn erw_valid_uv_unit(u0: f32, v0: f32, u1: f32, v1: f32) -> bool {
+    std.f32.is_finite(u0)
+        && std.f32.is_finite(v0)
+        && std.f32.is_finite(u1)
+        && std.f32.is_finite(v1)
+        && u0 >= 0.0f32 && u1 <= 1.0f32 && u0 < u1
+        && v0 >= 0.0f32 && v1 <= 1.0f32 && v0 < v1
+}
+
+priv fn erw_opt_f32_field(obj: std.json.Cursor, key: str) -> Option<f32> fails { std.json.Bad } {
+    match obj.opt_field(key)? {
+        .Some(c) => .Some(c.as_f64()?.to_f32()),
+        .None => .None,
+    }
+}
+
+priv fn erw_parse_page_dims(el: std.json.Cursor, fallback_idx: u64) -> Option<(u64, u32, u32)> {
+    try {
+        if el.kind()? != .Object {
+            return .None
+        }
+        let pidx: u64 = match el.opt_field("index")? {
+            .Some(ic) => ic.as_u64()?,
+            .None => fallback_idx,
+        }
+        if pidx >= ERW_MAX_ATLAS_PAGES {
+            return .None
+        }
+        let .Some(w) = el.opt_u64("width")? else { return .None }
+        let .Some(h) = el.opt_u64("height")? else { return .None }
+        if w == 0u64 || h == 0u64 || w > ERW_U32_MAX_U64 || h > ERW_U32_MAX_U64 {
+            return .None
+        }
+        .Some((pidx, w.to_u32(), h.to_u32()))
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn erw_parse_sprite_obj(
+    el: std.json.Cursor,
+    page_dims: [(u32, u32)],
+) -> Option<EioSpriteUvEntry> {
+    try {
+        if el.kind()? != .Object {
+            return .None
+        }
+        let .Some(path) = el.opt_str("path")? else { return .None }
+        let .Some(sh) = erw_canonical_sprite_hash(path) else { return .None }
+        let pidx: u64 = match el.opt_field("page")? {
+            .Some(pc) => pc.as_u64()?,
+            .None => 0u64,
+        }
+        if pidx >= ERW_MAX_ATLAS_PAGES {
+            return .None
+        }
+        let u0_o: Option<f32> = erw_opt_f32_field(el, "u0")?
+        let v0_o: Option<f32> = erw_opt_f32_field(el, "v0")?
+        let u1_o: Option<f32> = erw_opt_f32_field(el, "u1")?
+        let v1_o: Option<f32> = erw_opt_f32_field(el, "v1")?
+        if u0_o is .Some(u0) && v0_o is .Some(v0) && u1_o is .Some(u1) && v1_o is .Some(v1) {
+            if erw_valid_uv_unit(u0, v0, u1, v1) {
+                return .Some(EioSpriteUvEntry {
+                    sprite_hash: sh,
+                    uv: mesh.SpriteUv.new(u0, v0, u1, v1),
+                })
+            }
+            return .None
+        }
+        let .Some(xv) = el.opt_u64("x")? else { return .None }
+        let .Some(yv) = el.opt_u64("y")? else { return .None }
+        let .Some(wv) = el.opt_u64("w")? else { return .None }
+        let .Some(hv) = el.opt_u64("h")? else { return .None }
+        if wv == 0u64 || hv == 0u64 || pidx >= page_dims.len() {
+            return .None
+        }
+        let dims: (u32, u32) = page_dims[pidx]
+        if dims.0 == 0u32 || dims.1 == 0u32 {
+            return .None
+        }
+        if xv > dims.0.to_u64() || wv > dims.0.to_u64() - xv {
+            return .None
+        }
+        if yv > dims.1.to_u64() || hv > dims.1.to_u64() - yv {
+            return .None
+        }
+        let uv: mesh.SpriteUv = mesh.SpriteUv.from_px(xv.to_u32(), yv.to_u32(), wv.to_u32(), hv.to_u32(), dims.0, dims.1)
+        if !erw_valid_uv_unit(uv.u0, uv.v0, uv.u1, uv.v1) {
+            return .None
+        }
+        .Some(EioSpriteUvEntry { sprite_hash: sh, uv: uv })
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn erw_parse_standalone_obj(el: std.json.Cursor) -> Option<EioSpriteUvEntry> {
+    try {
+        if el.kind()? != .Object {
+            return .None
+        }
+        let .Some(path) = el.opt_str("path")? else { return .None }
+        let .Some(sh) = erw_canonical_sprite_hash(path) else { return .None }
+        let .Some(wv) = el.opt_u64("width")? else { return .None }
+        let .Some(hv) = el.opt_u64("height")? else { return .None }
+        if wv == 0u64 || hv == 0u64 || wv > ERW_U32_MAX_U64 || hv > ERW_U32_MAX_U64 {
+            return .None
+        }
+        let v1: f32 = if hv > wv {
+            wv.to_u32().to_f32() / hv.to_u32().to_f32()
+        } else {
+            1.0f32
+        }
+        if !erw_valid_uv_unit(0.0f32, 0.0f32, 1.0f32, v1) {
+            return .None
+        }
+        .Some(EioSpriteUvEntry {
+            sprite_hash: sh,
+            uv: mesh.SpriteUv.new(0.0f32, 0.0f32, 1.0f32, v1),
+        })
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn erw_parse_manifest_inner(raw: [u8], fallback: mesh.SpriteUv) -> Option<EioRenderAtlas> fails { std.json.Bad } {
+    let verify: std.json.Cursor = std.json.Cursor.new(raw)
+    verify.skip_value()?
+    if !verify.at_end() {
+        return .None
+    }
+    let root: std.json.Cursor = std.json.Cursor.new(raw)
+    if root.kind()? != .Object {
+        return .None
+    }
+    let page_dims: Vec<(u32, u32)> = Vec.filled<(u32, u32)>(ERW_MAX_ATLAS_PAGES, (0u32, 0u32))
+    let rw_o: Option<u64> = root.opt_u64("width")?
+    let rh_o: Option<u64> = root.opt_u64("height")?
+    if rw_o is .Some(rw) && rh_o is .Some(rh) {
+        if rw > 0u64 && rh > 0u64 && rw <= ERW_U32_MAX_U64 && rh <= ERW_U32_MAX_U64 {
+            page_dims[0u64] = (rw.to_u32(), rh.to_u32())
+        }
+    }
+    if root.opt_field("pages")? is .Some(pages_cur) {
+        if pages_cur.kind()? == .Array {
+            let it: std.json.Cursor = pages_cur
+            let pi: u64 = 0u64
+            while pi < ERW_MAX_ATLAS_PAGES {
+                match it.next_elem()? {
+                    .None => break,
+                    .Some(el) => {
+                        if erw_parse_page_dims(el, pi) is .Some((pidx, pw, ph)) {
+                            page_dims[pidx] = (pw, ph)
+                        }
+                    },
+                }
+                pi += 1u64
+            }
+        }
+    }
+    let entries: Vec<EioSpriteUvEntry> = Vec.new<EioSpriteUvEntry>()
+    let seen: Map<u64, bool> = Map.new<u64, bool>()
+    if root.opt_field("sprites")? is .Some(sp_cur) {
+        if sp_cur.kind()? == .Array {
+            let it: std.json.Cursor = sp_cur
+            let si: u64 = 0u64
+            while si < ERW_MAX_ATLAS_SPRITES {
+                match it.next_elem()? {
+                    .None => break,
+                    .Some(el) => {
+                        if erw_parse_sprite_obj(el, page_dims.view_of()) is .Some(entry) {
+                            if seen.lookup(entry.sprite_hash).is_none() {
+                                seen.insert(entry.sprite_hash, true)
+                                entries.push(entry)
+                            }
+                        }
+                    },
+                }
+                si += 1u64
+            }
+        }
+    }
+    if root.opt_field("standalone")? is .Some(st_cur) {
+        if st_cur.kind()? == .Array {
+            let it: std.json.Cursor = st_cur
+            let si: u64 = 0u64
+            while si < ERW_MAX_ATLAS_SPRITES {
+                match it.next_elem()? {
+                    .None => break,
+                    .Some(el) => {
+                        if erw_parse_standalone_obj(el) is .Some(entry) {
+                            if seen.lookup(entry.sprite_hash).is_none() {
+                                seen.insert(entry.sprite_hash, true)
+                                entries.push(entry)
+                            }
+                        }
+                    },
+                }
+                si += 1u64
+            }
+        }
+    }
+    .Some(EioRenderAtlas.from_sprites(entries.view_of(), fallback))
+}
+
+/// Parses a `marrow/atlas_manifest.json` document into an `EioRenderAtlas`, converting
+/// canonical `assets/<ns>/textures/<rel>.png` entries to `xxh64("<ns>:<rel>", 0)` and
+/// falling back to `fallback` for missing sprites.
+///
+/// Returns `.None` on empty, oversized (`> 4 MiB`), malformed, trailing-token, or
+/// non-object JSON input. Malformed or out-of-bounds individual entries are skipped.
+pub fn EioRenderAtlas.from_manifest_json(
+    raw: [u8],
+    fallback: mesh.SpriteUv,
+) -> Option<EioRenderAtlas> {
+    if raw.len() == 0u64 || raw.len() > ERW_MAX_ATLAS_MANIFEST_BYTES {
+        return .None
+    }
+    try {
+        erw_parse_manifest_inner(raw, fallback)?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+/// Loads `marrow/atlas_manifest.json` from a `.clot` archive's `SECT_ASSET_VFS`
+/// section into an `EioRenderAtlas`, returning `.None` if absent or invalid.
+pub fn EioRenderAtlas.from_clot(
+    clot_raw: [u8],
+    fallback: mesh.SpriteUv,
+) -> Option<EioRenderAtlas> {
+    match pack.lookup_asset(clot_raw, EIO_ATLAS_MANIFEST_PATH) {
+        .Some(manifest) => EioRenderAtlas.from_manifest_json(manifest, fallback),
+        .None => .None,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn erw_hash_conduit_mesh_uvs(seed: u64, uvs: EioConduitMeshUvs) -> u64 {
+    let h: u64 = seed
+    let ti: u64 = 0u64
+    while ti < 4u64 {
+        h = erw_hash_sprite_uv(h, uvs.conduits.energy[ti])
+        h = erw_hash_sprite_uv(h, uvs.conduits.fluid[ti])
+        h = erw_hash_sprite_uv(h, uvs.conduits.item[ti])
+        ti += 1u64
+    }
+    h = erw_hash_sprite_uv(h, uvs.conduits.redstone)
+    h = erw_hash_sprite_uv(h, uvs.conduits.redstone_active)
+    h = erw_hash_sprite_uv(h, uvs.conduits.fallback)
+    h = erw_hash_sprite_uv(h, uvs.connector)
+    h = erw_hash_sprite_uv(h, uvs.io_pull)
+    h = erw_hash_sprite_uv(h, uvs.io_push)
+    h = erw_hash_sprite_uv(h, uvs.io_both)
+    h = erw_hash_sprite_uv(h, uvs.io_disabled)
+    h = erw_hash_sprite_uv(h, uvs.facade_standard)
+    h = erw_hash_sprite_uv(h, uvs.facade_hardened)
+    h = erw_hash_sprite_uv(h, uvs.facade_transparent)
+    erw_hash_sprite_uv(h, uvs.facade_transparent_hardened)
+}
+
+/// Computes a deterministic, zero-allocation non-zero fingerprint of every resolved
+/// sprite UV rectangle stored in `atlas` (including `atlas.sprites`).
+@budget(max_heap_allocs: 0)
+pub fn EioRenderAtlas.uv_sig(atlas: EioRenderAtlas) -> u64 {
+    let h: u64 = erw_hash_conduit_mesh_uvs(0x4549_4F41_544C_4153u64, atlas.conduits)
+    h = erw_hash_sprite_uv(h, atlas.capbank_basic_ctm)
+    h = erw_hash_sprite_uv(h, atlas.capbank_activated_ctm)
+    h = erw_hash_sprite_uv(h, atlas.capbank_vibrant_ctm)
+    h = erw_hash_sprite_uv(h, atlas.capbank_bar)
+    h = erw_hash_sprite_uv(h, atlas.enchanter_page)
+    h = erw_hash_sprite_uv(h, atlas.enchanter_cover)
+    h = erw_hash_sprite_uv(h, atlas.fluid_default)
+    h = erw_hash_sprite_uv(h, atlas.obelisk_head)
+    let n: u64 = atlas.sprites.len()
+    h = erw_hash_u64_pair(h, n, 0u64)
+    let i: u64 = 0u64
+    while i < n {
+        h = erw_hash_u64_pair(h, atlas.sprites[i].sprite_hash, i)
+        h = erw_hash_sprite_uv(h, atlas.sprites[i].uv)
+        i += 1u64
+    }
+    erw_nonzero_hash(h)
+}
+
+/// Reads `marrow/atlas_manifest.json` from `marrow.Assets`, rebuilding `atlas`
+/// (preserving `facade_palette` and `mmdl`) and calling `EioRenderCache.invalidate_all`
+/// whenever the resolved UVs change.
+///
+/// Pass `last_manifest_hash = 0` on initial load or forced reload. Leaves `atlas`,
+/// `cache`, and `last_manifest_hash` untouched when the manifest is missing or invalid.
+/// Returns `true` only when resolved UVs changed and `cache` was invalidated.
+pub fn eio_sync_render_atlas_from_assets(
+    mut atlas: EioRenderAtlas,
+    mut cache: EioRenderCache,
+    mut last_manifest_hash: u64,
+    fallback: mesh.SpriteUv,
+) -> bool needs { marrow.Assets } {
+    let path_hash: u64 = marrow.channel_hash(EIO_ATLAS_MANIFEST_PATH)
+    let buf: Vec<u8> = Vec.filled<u8>(ERW_ATLAS_INITIAL_BUF, 0u8)
+    let total: i64 = marrow.Assets.read_asset(path_hash, mut buf.view_of_mut())
+    if total <= 0i64 || total.to_u64() > ERW_MAX_ATLAS_MANIFEST_BYTES {
+        return false
+    }
+    let need: u64 = total.to_u64()
+    if need > buf.len() {
+        let big: Vec<u8> = Vec.filled<u8>(need, 0u8)
+        let got: i64 = marrow.Assets.read_asset(path_hash, mut big.view_of_mut())
+        if got != total {
+            return false
+        }
+        buf = move big
+    }
+    let raw: [u8] = buf.view_of()[0u64..need]
+    let mh: u64 = erw_nonzero_hash(std.hash.xxh64(raw, 0x4549_4F4D_414E_4946u64))
+    if mh == last_manifest_hash {
+        return false
+    }
+    let .Some(parsed) = EioRenderAtlas.from_manifest_json(raw, fallback) else {
+        return false
+    }
+    let prev_sig: u64 = EioRenderAtlas.uv_sig(atlas)
+    let next_sig: u64 = EioRenderAtlas.uv_sig(parsed)
+    parsed.facade_palette = std.mem.replace<EioFacadeSkinPalette>(mut atlas.facade_palette, EioFacadeSkinPalette.new())
+    parsed.mmdl = std.mem.replace<Vec<u8>>(mut atlas.mmdl, Vec.new<u8>())
+    atlas = move parsed
+    last_manifest_hash = mh
+    if prev_sig != next_sig {
+        EioRenderCache.invalidate_all(mut cache)
+        return true
+    }
+    false
+}
+
 /// Cached packed `32 B` `mesh.Vertex32` mesh paired with its content hash and `GpuV2` handle.
 pub struct EioCachedMesh {
     /// Packed `32 B` little-endian vertices and `u32` CCW triangle indices.
@@ -501,6 +891,8 @@ pub struct EioRenderCache {
     priv beam_scratch: Vec<marrow.BeamSegment>
     /// Deferred `GpuV2` mesh handles queued for `mesh_unregister` across non-GPU lifecycle hooks.
     priv pending_unregister: Vec<u32>
+    /// Fingerprint of the last `EioRenderAtlas` submitted to detect UV reloads without heap allocation.
+    priv last_atlas_sig: u64
 }
 
 /// Summary telemetry returned by `eio_submit_world_render` for one submitted frame.
@@ -596,6 +988,7 @@ pub fn EioRenderCache.with_capacity(bundle_cap: u64, capbank_cap: u64) -> EioRen
         line_scratch: Vec.with_capacity<marrow.BeamSegment>(128u64),
         beam_scratch: Vec.with_capacity<marrow.BeamSegment>(8u64),
         pending_unregister: Vec.new<u32>(),
+        last_atlas_sig: 0u64,
     }
 }
 
@@ -1052,6 +1445,35 @@ priv fn erw_release_if_unused(
     let _: bool = marrow.GpuV2.mesh_unregister(mesh_id)
 }
 
+priv fn erw_pop_keyed(mut list: Vec<EioKeyedMeshEntry>) -> Option<EioKeyedMeshEntry> {
+    try {
+        .Some(list.pop()?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+priv fn erw_clear_keyed_meshes(mut cache: EioRenderCache) needs { marrow.GpuV2 } {
+    while true {
+        match erw_pop_keyed(mut cache.enchanters) {
+            .Some(e) => erw_release_if_unused(mut cache, e.mesh.asset_hash, e.mesh.mesh_id),
+            .None => break,
+        }
+    }
+    while true {
+        match erw_pop_keyed(mut cache.tanks) {
+            .Some(e) => erw_release_if_unused(mut cache, e.mesh.asset_hash, e.mesh.mesh_id),
+            .None => break,
+        }
+    }
+    while true {
+        match erw_pop_keyed(mut cache.obelisk_heads) {
+            .Some(e) => erw_release_if_unused(mut cache, e.mesh.asset_hash, e.mesh.mesh_id),
+            .None => break,
+        }
+    }
+}
+
 priv fn erw_evict_dead_entries(
     mut cache: EioRenderCache,
     world: ConduitWorld,
@@ -1387,7 +1809,7 @@ pub fn eio_bundle_render_sig(
             fi += 1u64
         }
     }
-    h = erw_hash_sprite_uv(h, atlas.conduits.connector)
+    h = erw_hash_conduit_mesh_uvs(h, atlas.conduits)
     erw_nonzero_hash(h)
 }
 
@@ -2584,6 +3006,12 @@ pub fn eio_submit_world_render(
     let safe_time: f64 = if std.f64.is_finite(frame.time_sec) { frame.time_sec } else { 0.0f64 }
 
     erw_begin_frame(mut cache)
+    let atlas_sig: u64 = EioRenderAtlas.uv_sig(atlas)
+    if cache.last_atlas_sig != 0u64 && cache.last_atlas_sig != atlas_sig {
+        EioRenderCache.invalidate_all(mut cache)
+        erw_clear_keyed_meshes(mut cache)
+    }
+    cache.last_atlas_sig = atlas_sig
     erw_submit_bundles(mut cache, state.conduits, atlas, frame, max_dist_sq, mut stats)
     erw_submit_capbanks(mut cache, state.world.banks, atlas, frame, max_dist_sq, mut stats)
     erw_submit_machines(

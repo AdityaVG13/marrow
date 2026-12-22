@@ -1046,3 +1046,256 @@ test "erw_mesh_upload_v32_flags_refusal_eviction_and_release" {
         assert uc2 == 0u64
     }
 }
+
+priv fn erw_t_stage_sim_asset(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    path: str,
+    body: str,
+) {
+    let raw: [u8] = body
+    let vec: Vec<u8> = Vec.with_capacity<u8>(raw.len())
+    let i: u64 = 0u64
+    while i < raw.len() {
+        vec.push(raw[i])
+        i += 1u64
+    }
+    let h: u64 = marrow.channel_hash(path)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.assets.insert(h, move vec)
+    })
+}
+
+priv fn erw_t_uv_bounds(v32: mesh.Vertex32Builder) -> (u16, u16, u16, u16) {
+    let min_u: u16 = 65535u16
+    let min_v: u16 = 65535u16
+    let max_u: u16 = 0u16
+    let max_v: u16 = 0u16
+    let n: u64 = v32.verts.len() / 32u64
+    let i: u64 = 0u64
+    while i < n {
+        let base: u64 = i * 32u64
+        let u: u16 = std.bytes.load_u16_le(v32.verts.view_of(), base + 20u64)
+        let v: u16 = std.bytes.load_u16_le(v32.verts.view_of(), base + 22u64)
+        if u < min_u { min_u = u }
+        if v < min_v { min_v = v }
+        if u > max_u { max_u = u }
+        if v > max_v { max_v = v }
+        i += 1u64
+    }
+    (min_u, min_v, max_u, max_v)
+}
+
+test "erw_atlas_manifest_parse_clot_load_and_distinct_strand_uvs" {
+    let fb: mesh.SpriteUv = mesh.SpriteUv.full()
+    // Reject empty, malformed, non-object, and trailing-token manifests.
+    let empty_raw: [u8; 0] = []
+    assert EioRenderAtlas.from_manifest_json(empty_raw, fb).is_none()
+    assert EioRenderAtlas.from_manifest_json("{bad", fb).is_none()
+    assert EioRenderAtlas.from_manifest_json("[]", fb).is_none()
+    assert EioRenderAtlas.from_manifest_json("{} {}", fb).is_none()
+
+    let manifest: str = "{\"width\":256,\"height\":256,\"pages\":[{\"index\":0,\"width\":256,\"height\":256},{\"index\":1,\"width\":128,\"height\":128}],\"sprites\":[{\"path\":\"assets/enderio/textures/block/conduit/energy.png\",\"page\":0,\"u0\":0.0,\"v0\":0.0,\"u1\":0.25,\"v1\":0.25},{\"path\":\"assets/enderio/textures/block/conduit/energy.png\",\"page\":0,\"u0\":0.5,\"v0\":0.5,\"u1\":0.75,\"v1\":0.75},{\"path\":\"assets/enderio/textures/block/conduit/fluid.png\",\"page\":0,\"x\":64,\"y\":0,\"w\":64,\"h\":64},{\"path\":\"assets/enderio/textures/block/conduit_connector.png\",\"page\":1,\"x\":0,\"y\":64,\"w\":64,\"h\":64},{\"path\":\"assets/enderio/textures/block/oob.png\",\"page\":0,\"x\":250,\"y\":0,\"w\":16,\"h\":16},{\"path\":\"assets/enderio/textures/block/zero.png\",\"page\":0,\"x\":0,\"y\":0,\"w\":0,\"h\":16},{\"path\":\"assets/enderio/models/block/not_a_tex.json\",\"page\":0,\"x\":0,\"y\":0,\"w\":16,\"h\":16},{\"path\":\"assets/bad:ns/textures/block/x.png\",\"page\":0,\"x\":0,\"y\":0,\"w\":16,\"h\":16}],\"standalone\":[{\"path\":\"assets/enderio/textures/block/conduit/redstone_active.png\",\"width\":16,\"height\":64}]}"
+    let .Some(atlas) = EioRenderAtlas.from_manifest_json(manifest, fb) else {
+        assert false
+        return
+    }
+    // First-entry-wins on duplicate energy sprite; fluid parsed from pixel coords; connector from page 1.
+    assert atlas.sprites.len() == 4u64
+    assert atlas.conduits.conduits.energy[0u64].u0 == 0.0f32 && atlas.conduits.conduits.energy[0u64].u1 == 0.25f32
+    assert atlas.conduits.conduits.fluid[0u64].u0 == 0.25f32 && atlas.conduits.conduits.fluid[0u64].u1 == 0.5f32
+    assert atlas.conduits.connector.v0 == 0.5f32 && atlas.conduits.connector.v1 == 1.0f32
+    // Standalone 16x64 animated strip selects first square frame [0, 0, 1, 0.25].
+    assert atlas.conduits.conduits.redstone_active.v1 == 0.25f32
+    // Absent sprite stays on fallback.
+    assert atlas.conduits.conduits.item[0u64].u0 == 0.0f32 && atlas.conduits.conduits.item[0u64].u1 == 1.0f32
+
+    // `.clot` wrapper loader finds embedded manifest and returns `.None` when absent.
+    let cb_empty: pack.ClotBuilder = pack.ClotBuilder.new()
+    let empty_clot: Vec<u8> = cb_empty.finish()
+    assert EioRenderAtlas.from_clot(empty_clot.view_of(), fb).is_none()
+
+    let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+    cb.add_asset(EIO_ATLAS_MANIFEST_PATH, manifest)
+    let clot: Vec<u8> = cb.finish()
+    let .Some(from_clot) = EioRenderAtlas.from_clot(clot.view_of(), fb) else {
+        assert false
+        return
+    }
+    assert EioRenderAtlas.uv_sig(from_clot) == EioRenderAtlas.uv_sig(atlas)
+
+    // Populated energy and fluid bundles emit distinct non-full UV ranges in their cached Vertex32 meshes.
+    let st: EnderIoModState = EnderIoModState.new()
+    ConduitWorld.on_chunk_loaded(mut st.conduits, 0i32, 0i32, 0i32, true)
+    let pe: u64 = graph.pack_pos(0i32, 64i32, 0i32)
+    let pf: u64 = graph.pack_pos(2i32, 64i32, 0i32)
+    let _ = ConduitWorld.add_conduit(mut st.conduits, 0i32, pe, COND_ENERGY, COND_TIER_BASIC)
+    let _ = ConduitWorld.add_conduit(mut st.conduits, 0i32, pf, COND_FLUID, COND_TIER_BASIC)
+    let _ = ConduitWorld.rebuild_if_dirty(mut st.conduits)
+
+    let cache: EioRenderCache = EioRenderCache.new()
+    let frame: EioRenderFrame = EioRenderFrame.new(0i32, 1.0f64, 65.0f64, 4.0f64)
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHostV2(sim) } {
+        let _: EioRenderStats = eio_submit_world_render(mut cache, st, atlas, frame)
+    }
+    let .Some(ei_e) = EioRenderCache.find_bundle_entry(cache, 0i32, pe) else { assert false; return }
+    let .Some(ei_f) = EioRenderCache.find_bundle_entry(cache, 0i32, pf) else { assert false; return }
+    let (eu0, _, eu1, ev1): (u16, u16, u16, u16) = erw_t_uv_bounds(cache.bundles[ei_e].opaque.v32)
+    let (fu0, _, fu1, _): (u16, u16, u16, u16) = erw_t_uv_bounds(cache.bundles[ei_f].opaque.v32)
+    assert eu1 <= 16384u16 && ev1 <= 16384u16
+    assert fu0 >= 16383u16 && fu1 <= 32768u16
+    assert eu0 < fu0 && eu1 < fu1
+}
+
+test "erw_bundle_sig_and_cache_invalidate_on_strand_uv_reload" {
+    let counts = std.sync.Shared.new_mutex<ErwGpuCounts>(erw_t_counts_new(false))
+    defer std.sync.Shared.release_mutex(move counts)
+
+    let st: EnderIoModState = EnderIoModState.new()
+    ConduitWorld.on_chunk_loaded(mut st.conduits, 0i32, 0i32, 0i32, true)
+    ConduitWorld.on_chunk_loaded(mut st.conduits, 0i32, 12i32, 0i32, true)
+    let pe: u64 = graph.pack_pos(0i32, 64i32, 0i32)
+    let pfar: u64 = graph.pack_pos(200i32, 64i32, 0i32)
+    let .Some(be_idx) = ConduitWorld.add_conduit(mut st.conduits, 0i32, pe, COND_ENERGY, COND_TIER_BASIC) else {
+        assert false
+        return
+    }
+    let _ = ConduitWorld.add_conduit(mut st.conduits, 0i32, pfar, COND_ENERGY, COND_TIER_BASIC)
+    let _ = ConduitWorld.rebuild_if_dirty(mut st.conduits)
+    st.obelisks.obelisks.push(Obelisk {
+        kind: .Experience,
+        dim: 0i32,
+        x: 4i32,
+        y: 64i32,
+        z: 0i32,
+        range: 0u8,
+        energy: 0i64,
+        active: true,
+        mob_filter_mask: 0u64,
+    })
+
+    let conn_uv: mesh.SpriteUv = mesh.SpriteUv.new(0.75f32, 0.75f32, 1.0f32, 1.0f32)
+    let atlas_a: EioRenderAtlas = EioRenderAtlas.from_sprites(
+        [
+            EioSpriteUvEntry { sprite_hash: content.id_hash_full("enderio:block/conduit_connector"), uv: conn_uv },
+            EioSpriteUvEntry { sprite_hash: content.id_hash_full("enderio:block/conduit/energy"), uv: mesh.SpriteUv.new(0.0f32, 0.0f32, 0.25f32, 0.25f32) },
+        ],
+        mesh.SpriteUv.full(),
+    )
+    // Keep `connector` identical while moving `energy` strand UV.
+    let atlas_b: EioRenderAtlas = EioRenderAtlas.from_sprites(
+        [
+            EioSpriteUvEntry { sprite_hash: content.id_hash_full("enderio:block/conduit_connector"), uv: conn_uv },
+            EioSpriteUvEntry { sprite_hash: content.id_hash_full("enderio:block/conduit/energy"), uv: mesh.SpriteUv.new(0.25f32, 0.25f32, 0.5f32, 0.5f32) },
+        ],
+        mesh.SpriteUv.full(),
+    )
+    let f_near: EioRenderFrame = EioRenderFrame.new(0i32, 0.5f64, 65.0f64, 4.0f64)
+    let f_far: EioRenderFrame = EioRenderFrame.new(0i32, 200.5f64, 65.0f64, 4.0f64)
+    let sig_a: u64 = eio_bundle_render_sig(st.conduits, be_idx, st.conduits.bundles[be_idx.to_u64()], atlas_a, f_near, false)
+    let sig_b: u64 = eio_bundle_render_sig(st.conduits, be_idx, st.conduits.bundles[be_idx.to_u64()], atlas_b, f_near, false)
+    assert sig_a != sig_b
+
+    let cache: EioRenderCache = EioRenderCache.new()
+    provide { marrow.GpuV2 = ErwCountingGpu(counts) } {
+        // Warm both far and near bundles (plus obelisk head) under `atlas_a`.
+        let _ = eio_submit_world_render(mut cache, st, atlas_a, f_far)
+        let _ = eio_submit_world_render(mut cache, st, atlas_a, f_near)
+        assert cache.obelisk_heads.len() == 1u64
+        let up_a: u32 = erw_t_read_counts(counts).upload_calls
+
+        // Warm hit under unchanged `atlas_a` allocates zero heap memory.
+        let r_hit: EioRenderStats = erw_t_zero_alloc_submit(mut cache, st, atlas_a, f_near)
+        assert r_hit.bundle_rebuilds == 0u32
+        assert r_hit.meshes_registered == 0u32
+        assert erw_t_read_counts(counts).upload_calls == up_a
+
+        // Swapping to `atlas_b` invalidates bundles and frees stale keyed obelisk head handle.
+        let unreg_before: u32 = erw_t_read_counts(counts).unregister_calls
+        let r_reload: EioRenderStats = eio_submit_world_render(mut cache, st, atlas_b, f_near)
+        assert r_reload.bundle_rebuilds == 1u32
+        assert r_reload.meshes_registered >= 2u32
+        assert erw_t_read_counts(counts).unregister_calls > unreg_before
+        assert cache.obelisk_heads.len() == 1u64
+
+        // Walking back to the previously culled far bundle also rebuilds it with `atlas_b` UVs.
+        let r_far: EioRenderStats = eio_submit_world_render(mut cache, st, atlas_b, f_far)
+        assert r_far.bundle_rebuilds == 1u32
+    }
+}
+
+test "erw_sync_render_atlas_from_assets_load_noop_reload_and_corrupt" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    let atlas: EioRenderAtlas = EioRenderAtlas.full()
+    atlas.mmdl.push(0xABu8)
+    atlas.mmdl.push(0xCDu8)
+    let cache: EioRenderCache = EioRenderCache.new()
+    let last_hash: u64 = 0u64
+    let fb: mesh.SpriteUv = mesh.SpriteUv.full()
+
+    // Missing manifest leaves atlas untouched and returns false.
+    provide { marrow.SimHostV2(sim) } {
+        assert !eio_sync_render_atlas_from_assets(mut atlas, mut cache, mut last_hash, fb)
+        assert last_hash == 0u64
+    }
+
+    // Seed a cached bundle with non-zero state_sig to observe invalidation directly.
+    let st: EnderIoModState = EnderIoModState.new()
+    ConduitWorld.on_chunk_loaded(mut st.conduits, 0i32, 0i32, 0i32, true)
+    let _ = ConduitWorld.add_conduit(mut st.conduits, 0i32, graph.pack_pos(0i32, 64i32, 0i32), COND_ENERGY, COND_TIER_BASIC)
+    let _ = ConduitWorld.rebuild_if_dirty(mut st.conduits)
+    provide { marrow.SimHostV2(sim) } {
+        let _ = eio_submit_world_render(mut cache, st, atlas, EioRenderFrame.new(0i32, 0.5f64, 65.0f64, 4.0f64))
+    }
+    let sig_warm: u64 = cache.bundles[0u64].state_sig
+    assert sig_warm != 0u64
+
+    let m1: str = "{\"width\":256,\"height\":256,\"sprites\":[{\"path\":\"assets/enderio/textures/block/conduit/energy.png\",\"x\":0,\"y\":0,\"w\":64,\"h\":64}]}"
+    erw_t_stage_sim_asset(sim, EIO_ATLAS_MANIFEST_PATH, m1)
+    provide { marrow.SimHostV2(sim) } {
+        assert eio_sync_render_atlas_from_assets(mut atlas, mut cache, mut last_hash, fb)
+        assert last_hash != 0u64
+        assert atlas.conduits.conduits.energy[0u64].u1 == 0.25f32
+        assert atlas.mmdl.len() == 2u64 && atlas.mmdl[0u64] == 0xABu8 && atlas.mmdl[1u64] == 0xCDu8
+        assert cache.bundles[0u64].state_sig == 0u64
+
+        // Restore a sentinel state_sig; identical manifest is a no-op.
+        cache.bundles[0u64].state_sig = sig_warm
+        let h1: u64 = last_hash
+        assert !eio_sync_render_atlas_from_assets(mut atlas, mut cache, mut last_hash, fb)
+        assert last_hash == h1
+        assert cache.bundles[0u64].state_sig == sig_warm
+    }
+
+    // Whitespace-only change updates manifest hash without invalidating cache.
+    erw_t_stage_sim_asset(sim, EIO_ATLAS_MANIFEST_PATH, "  ${m1}  ")
+    provide { marrow.SimHostV2(sim) } {
+        let h1: u64 = last_hash
+        assert !eio_sync_render_atlas_from_assets(mut atlas, mut cache, mut last_hash, fb)
+        assert last_hash != h1
+        assert cache.bundles[0u64].state_sig == sig_warm
+    }
+
+    // Corrupt manifest is rejected without overwriting valid atlas or invalidating cache.
+    let h_good: u64 = last_hash
+    erw_t_stage_sim_asset(sim, EIO_ATLAS_MANIFEST_PATH, "{corrupt")
+    provide { marrow.SimHostV2(sim) } {
+        assert !eio_sync_render_atlas_from_assets(mut atlas, mut cache, mut last_hash, fb)
+        assert last_hash == h_good
+        assert atlas.conduits.conduits.energy[0u64].u1 == 0.25f32
+        assert cache.bundles[0u64].state_sig == sig_warm
+    }
+
+    // Reload with shifted UV invalidates cache and preserves `mmdl`.
+    let m2: str = "{\"width\":256,\"height\":256,\"sprites\":[{\"path\":\"assets/enderio/textures/block/conduit/energy.png\",\"x\":128,\"y\":0,\"w\":64,\"h\":64}]}"
+    erw_t_stage_sim_asset(sim, EIO_ATLAS_MANIFEST_PATH, m2)
+    provide { marrow.SimHostV2(sim) } {
+        assert eio_sync_render_atlas_from_assets(mut atlas, mut cache, mut last_hash, fb)
+        assert atlas.conduits.conduits.energy[0u64].u0 == 0.5f32 && atlas.conduits.conduits.energy[0u64].u1 == 0.75f32
+        assert atlas.mmdl.len() == 2u64 && atlas.mmdl[0u64] == 0xABu8 && atlas.mmdl[1u64] == 0xCDu8
+        assert cache.bundles[0u64].state_sig == 0u64
+    }
+}
