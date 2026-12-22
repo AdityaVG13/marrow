@@ -46,6 +46,7 @@ public final class NativeE2eTest {
     private static final long OFF_ABI_VERSION = 0x004L;
     private static final long OFF_MC_VERSION_ID = 0x008L;
     private static final long OFF_HOST_FLAGS = 0x00CL;
+    private static final long OFF_ACTIVE_HOOKS_MASK = 0x010L;
     private static final long OFF_TRAP_COUNT = 0x01CL;
     private static final long OFF_FRAME_INDEX = 0x020L;
     private static final long OFF_SERVER_TICK = 0x028L;
@@ -59,6 +60,7 @@ public final class NativeE2eTest {
     private static final long OFF_CMD_RING_ADDR = 0x070L;
     private static final long OFF_PACKET_ARENA_ADDR = 0x078L;
     private static final long OFF_OUT_FOV_SCALE = 0x360L;
+    private static final long HF_OUT_FOG_RGBA = 0x3C8L;
     private static final long OFF_BOOT_US = 0x400L;
     private static final long OFF_QUARANTINED_COUNT = 0x424L;
     private static final long OFF_STATUS_LEN = 0xD00L;
@@ -72,6 +74,8 @@ public final class NativeE2eTest {
     private static final long CMD_DATA_BYTES = 65280L;
     private static final long PACKET_DATA_BYTES = 130816L;
 
+    private static final int OUT_UNGRAB_CURSOR = 1 << 2;
+    private static final int OUT_QUIT = 1 << 5;
     private static final int OUT_SET_ANGLES = 1 << 10;
 
     private static final int EV_KEY = 1;
@@ -82,6 +86,8 @@ public final class NativeE2eTest {
 
     private static final long QUERY_BOOT_US = 1L;
     private static final long QUERY_MOD_LIST_JSON = 3L;
+    private static final long QUERY_ASSET_BYTES = 5L;
+    private static final long QUERY_UI_TREE_JSON = 6L;
     private static final long QUERY_ASSET_LIST = 9L;
     private static final long QUERY_MODEL_QUADS = 10L;
 
@@ -92,6 +98,9 @@ public final class NativeE2eTest {
     private static final long HOOK_WORLD_RENDER_INSTANCED = 1L << 27;
 
     private static final int EMBER_MOD_SLOT = 5;
+    private static final int SHOWCASE_MOD_SLOT = 6;
+    private static final int LASERIO_MOD_SLOT = 7;
+    private static final long MAX_CLOT_SLOTS = 16L;
 
     private static final List<String> EXPECTED_MARROW_SYMBOLS = List.of(
         "marrow_abi_version",
@@ -434,6 +443,8 @@ public final class NativeE2eTest {
                         abi.callSetConfig(0L, "ember.enabled", "0");
                     }
                 }));
+
+                runWave12To17ConfigChecks(checks, abi, frame);
 
                 runAssetAndModelQueryChecks(checks, abi, workDir, resolvedClot);
 
@@ -1079,13 +1090,20 @@ public final class NativeE2eTest {
             req(cls.getField("MAGIC").getInt(null) == MAGIC, "MAGIC mismatch");
             req(cls.getField("ABI_VERSION").getInt(null) == ABI_VERSION, "ABI_VERSION mismatch");
             req(cls.getField("HOST_FRAME_BYTES").getLong(null) == HOST_FRAME_BYTES, "HOST_FRAME_BYTES mismatch");
+            req(cls.getField("OFF_ACTIVE_HOOKS_MASK").getLong(null) == OFF_ACTIVE_HOOKS_MASK,
+                "OFF_ACTIVE_HOOKS_MASK mismatch");
             req(cls.getField("OFF_EVENT_RING_ADDR").getLong(null) == OFF_EVENT_RING_ADDR, "OFF_EVENT_RING_ADDR mismatch");
             req(cls.getField("OFF_CMD_RING_ADDR").getLong(null) == OFF_CMD_RING_ADDR, "OFF_CMD_RING_ADDR mismatch");
             req(cls.getField("OFF_PACKET_ARENA_ADDR").getLong(null) == OFF_PACKET_ARENA_ADDR, "OFF_PACKET_ARENA_ADDR mismatch");
+            req(cls.getField("HF_OUT_FOG_RGBA").getLong(null) == HF_OUT_FOG_RGBA, "HF_OUT_FOG_RGBA mismatch");
             req(cls.getField("OFF_STATUS_LEN").getLong(null) == OFF_STATUS_LEN, "OFF_STATUS_LEN mismatch");
             req(cls.getField("OFF_QUARANTINED_COUNT").getLong(null) == OFF_QUARANTINED_COUNT, "OFF_QUARANTINED_COUNT mismatch");
+            req(cls.getField("OUT_UNGRAB_CURSOR").getInt(null) == OUT_UNGRAB_CURSOR, "OUT_UNGRAB_CURSOR mismatch");
+            req(cls.getField("OUT_QUIT").getInt(null) == OUT_QUIT, "OUT_QUIT mismatch");
             req(cls.getField("OUT_SET_ANGLES").getInt(null) == OUT_SET_ANGLES, "OUT_SET_ANGLES mismatch");
             req(cls.getField("CMD_SELECT_HOTBAR").getInt(null) == CMD_SELECT_HOTBAR, "CMD_SELECT_HOTBAR mismatch");
+            req(cls.getField("QUERY_ASSET_BYTES").getLong(null) == QUERY_ASSET_BYTES, "QUERY_ASSET_BYTES mismatch");
+            req(cls.getField("QUERY_UI_TREE_JSON").getLong(null) == QUERY_UI_TREE_JSON, "QUERY_UI_TREE_JSON mismatch");
             req(cls.getField("QUERY_ASSET_LIST").getLong(null) == QUERY_ASSET_LIST, "QUERY_ASSET_LIST mismatch");
             req(cls.getField("QUERY_MODEL_QUADS").getLong(null) == QUERY_MODEL_QUADS, "QUERY_MODEL_QUADS mismatch");
             req(cls.getField("HOOK_WORLD_RENDER_INSTANCED").getLong(null) == HOOK_WORLD_RENDER_INSTANCED,
@@ -1103,19 +1121,34 @@ public final class NativeE2eTest {
             Path wire = locateWireLib(dll);
             req(wire != null, "packages/core/wire/lib.blood not found");
             String src = Files.readString(wire, StandardCharsets.UTF_8);
+            long hfActiveMask = parseWireConst(src, "HF_ACTIVE_HOOKS_MASK");
+            long hfFogRgba = parseWireConst(src, "HF_OUT_FOG_RGBA");
             long cmdHotbar = parseWireConst(src, "CMD_SELECT_HOTBAR");
+            long outUngrab = parseWireConst(src, "OUT_UNGRAB_CURSOR");
+            long outQuit = parseWireConst(src, "OUT_QUIT");
             long outAngles = parseWireConst(src, "OUT_SET_ANGLES");
+            long qAssetBytes = parseWireConst(src, "QUERY_ASSET_BYTES");
+            long qUiTree = parseWireConst(src, "QUERY_UI_TREE_JSON");
             long qAssets = parseWireConst(src, "QUERY_ASSET_LIST");
             long qModels = parseWireConst(src, "QUERY_MODEL_QUADS");
             long hookInst = parseWireConst(src, "HOOK_WORLD_RENDER_INSTANCED");
+            req(hfActiveMask == OFF_ACTIVE_HOOKS_MASK,
+                "HF_ACTIVE_HOOKS_MASK mismatch: wire=" + hfActiveMask + " java=" + OFF_ACTIVE_HOOKS_MASK);
+            req(hfFogRgba == HF_OUT_FOG_RGBA,
+                "HF_OUT_FOG_RGBA mismatch: wire=" + hfFogRgba + " java=" + HF_OUT_FOG_RGBA);
             req(cmdHotbar == CMD_SELECT_HOTBAR, "CMD_SELECT_HOTBAR mismatch: wire=" + cmdHotbar + " java=" + CMD_SELECT_HOTBAR);
+            req(outUngrab == OUT_UNGRAB_CURSOR, "OUT_UNGRAB_CURSOR mismatch: wire=" + outUngrab + " java=" + OUT_UNGRAB_CURSOR);
+            req(outQuit == OUT_QUIT, "OUT_QUIT mismatch: wire=" + outQuit + " java=" + OUT_QUIT);
             req(outAngles == OUT_SET_ANGLES, "OUT_SET_ANGLES mismatch: wire=" + outAngles + " java=" + OUT_SET_ANGLES);
+            req(qAssetBytes == QUERY_ASSET_BYTES, "QUERY_ASSET_BYTES mismatch: wire=" + qAssetBytes + " java=" + QUERY_ASSET_BYTES);
+            req(qUiTree == QUERY_UI_TREE_JSON, "QUERY_UI_TREE_JSON mismatch: wire=" + qUiTree + " java=" + QUERY_UI_TREE_JSON);
             req(qAssets == QUERY_ASSET_LIST, "QUERY_ASSET_LIST mismatch: wire=" + qAssets + " java=" + QUERY_ASSET_LIST);
             req(qModels == QUERY_MODEL_QUADS, "QUERY_MODEL_QUADS mismatch: wire=" + qModels + " java=" + QUERY_MODEL_QUADS);
             req(hookInst == HOOK_WORLD_RENDER_INSTANCED,
                 "HOOK_WORLD_RENDER_INSTANCED mismatch: wire=" + hookInst + " java=" + HOOK_WORLD_RENDER_INSTANCED);
-            return "CMD_SELECT_HOTBAR=25 OUT_SET_ANGLES=1<<10 QUERY_ASSET_LIST=9 QUERY_MODEL_QUADS=10 HOOK_WORLD_RENDER_INSTANCED=1<<27 ("
-                + wire + ")";
+            return "HF_OUT_FOG_RGBA=0x3C8 HF_ACTIVE_HOOKS_MASK=0x10 CMD_SELECT_HOTBAR=25 OUT_SET_ANGLES=1<<10 "
+                + "QUERY_ASSET_BYTES=5 QUERY_UI_TREE_JSON=6 QUERY_ASSET_LIST=9 QUERY_MODEL_QUADS=10 "
+                + "HOOK_WORLD_RENDER_INSTANCED=1<<27 (" + wire + ")";
         });
     }
 
@@ -1257,6 +1290,209 @@ public final class NativeE2eTest {
         return Boolean.parseBoolean(m.group(1));
     }
 
+    private static void runWave12To17ConfigChecks(List<Check> checks, Abi abi, MemorySegment frame) {
+        checks.add(runCheck("fog_rgba_config", () -> {
+            int trapsBefore = frame.get(INT_LE, OFF_TRAP_COUNT);
+            int qBefore = frame.get(INT_LE, OFF_QUARANTINED_COUNT);
+            int initial = frame.get(INT_LE, HF_OUT_FOG_RGBA);
+            req(initial == 0, "expected initial HF_OUT_FOG_RGBA == 0, got " + hex32(initial));
+
+            req(abi.callSetConfig(0L, "fog.rgba", "not-hex") == -2, "expected -2 for invalid fog.rgba 'not-hex'");
+            req(abi.callSetConfig(0L, "fog.rgba", "0x123") == -2, "expected -2 for short fog.rgba '0x123'");
+            req(frame.get(INT_LE, HF_OUT_FOG_RGBA) == 0, "invalid fog.rgba modified HF_OUT_FOG_RGBA");
+
+            long faddr = frame.address();
+            try {
+                int setRc = abi.callSetConfig(0L, "fog.rgba", "0x8F2D1AFF");
+                req(setRc == 0, "marrow_set_config(fog.rgba=0x8F2D1AFF) returned " + setRc);
+                int gotImmediate = frame.get(INT_LE, HF_OUT_FOG_RGBA);
+                req(gotImmediate == 0x8F2D1AFF,
+                    "expected immediate HF_OUT_FOG_RGBA=0x8F2D1AFF, got " + hex32(gotImmediate));
+
+                tickFrame(frame);
+                int tickFlags = (int) abi.dispatch.invokeExact(faddr, HOOK_CLIENT_TICK);
+                req((tickFlags & OUT_QUIT) == 0, "unexpected OUT_QUIT after fog.rgba write");
+                int gotAfterTick = frame.get(INT_LE, HF_OUT_FOG_RGBA);
+                req(gotAfterTick == 0x8F2D1AFF,
+                    "expected post-tick HF_OUT_FOG_RGBA=0x8F2D1AFF, got " + hex32(gotAfterTick));
+
+                int resetRc = abi.callSetConfig(0L, "fog.rgba", "0");
+                req(resetRc == 0, "marrow_set_config(fog.rgba=0) returned " + resetRc);
+                int gotReset = frame.get(INT_LE, HF_OUT_FOG_RGBA);
+                req(gotReset == 0, "expected reset HF_OUT_FOG_RGBA=0, got " + hex32(gotReset));
+
+                tickFrame(frame);
+                int resetFlags = (int) abi.dispatch.invokeExact(faddr, HOOK_CLIENT_TICK);
+                req((resetFlags & OUT_QUIT) == 0, "unexpected OUT_QUIT after fog.rgba reset");
+                req(frame.get(INT_LE, HF_OUT_FOG_RGBA) == 0,
+                    "HF_OUT_FOG_RGBA non-zero after reset tick: " + hex32(frame.get(INT_LE, HF_OUT_FOG_RGBA)));
+                req(frame.get(INT_LE, OFF_TRAP_COUNT) == trapsBefore, "fog.rgba changed trap count");
+                req(frame.get(INT_LE, OFF_QUARANTINED_COUNT) == qBefore, "fog.rgba changed quarantine count");
+                return "0x00000000 -> 0x8F2D1AFF (immediate + post-tick) -> 0x00000000 traps=" + trapsBefore;
+            } finally {
+                abi.callSetConfig(0L, "fog.rgba", "0");
+            }
+        }));
+
+        checks.add(runCheck("demo_hud_shield_overlays", () -> {
+            int trapsBefore = frame.get(INT_LE, OFF_TRAP_COUNT);
+            int qBefore = frame.get(INT_LE, OFF_QUARANTINED_COUNT);
+            req(abi.callSetConfig(0L, "demo.hud", "no_such_overlay") == -2,
+                "expected -2 for unknown demo.hud selector");
+
+            long faddr = frame.address();
+            try {
+                for (String selector : List.of("shield_50", "shield_75")) {
+                    int rc = abi.callSetConfig(0L, "demo.hud", selector);
+                    req(rc == 0, "marrow_set_config(demo.hud=" + selector + ") returned " + rc);
+                    long activeMask = frame.get(LONG_LE, OFF_ACTIVE_HOOKS_MASK);
+                    req((activeMask & HOOK_HUD_2D) != 0L,
+                        "HOOK_HUD_2D not set in active_hooks_mask for demo.hud=" + selector);
+
+                    tickFrame(frame);
+                    int outFlags = (int) abi.dispatch.invokeExact(faddr, HOOK_HUD_2D);
+                    req((outFlags & OUT_QUIT) == 0, "unexpected OUT_QUIT during demo.hud=" + selector);
+                    String tree = new String(abi.callQuery(QUERY_UI_TREE_JSON, 0L), StandardCharsets.UTF_8);
+                    req(isJson(tree) && tree.contains("\"id\":\"mod:demo/demo:" + selector + "\""),
+                        "expected panel mod:demo/demo:" + selector + " in UI tree JSON, got: " + tree);
+                    req(frame.get(INT_LE, OFF_TRAP_COUNT) == trapsBefore,
+                        "trap during demo.hud=" + selector);
+                    req(frame.get(INT_LE, OFF_QUARANTINED_COUNT) == qBefore,
+                        "quarantine during demo.hud=" + selector);
+                }
+
+                int offRc = abi.callSetConfig(0L, "demo.hud", "none");
+                req(offRc == 0, "marrow_set_config(demo.hud=none) returned " + offRc);
+                tickFrame(frame);
+                int offFlags = (int) abi.dispatch.invokeExact(faddr, HOOK_HUD_2D);
+                req((offFlags & OUT_QUIT) == 0, "unexpected OUT_QUIT after demo.hud=none");
+                String clearedTree = new String(abi.callQuery(QUERY_UI_TREE_JSON, 0L), StandardCharsets.UTF_8);
+                req(isJson(clearedTree)
+                        && !clearedTree.contains("\"id\":\"mod:demo/demo:shield_50\"")
+                        && !clearedTree.contains("\"id\":\"mod:demo/demo:shield_75\""),
+                    "expected shield panels cleared after demo.hud=none, got: " + clearedTree);
+                req(frame.get(INT_LE, OFF_TRAP_COUNT) == trapsBefore, "trap after demo.hud=none");
+                req(frame.get(INT_LE, OFF_QUARANTINED_COUNT) == qBefore, "quarantine after demo.hud=none");
+                return "shield_50 + shield_75 + none verified via HOOK_HUD_2D & UI tree, traps=" + trapsBefore;
+            } finally {
+                abi.callSetConfig(0L, "demo.hud", "none");
+            }
+        }));
+
+        checks.add(runCheck("showcase_config_toggle", () -> {
+            int trapsBefore = frame.get(INT_LE, OFF_TRAP_COUNT);
+            int qBefore = frame.get(INT_LE, OFF_QUARANTINED_COUNT);
+            String beforeObj = findModSlotJson(abi.callQuery(QUERY_MOD_LIST_JSON, 0L), SHOWCASE_MOD_SLOT);
+            req(beforeObj != null && "showcase".equals(parseJsonString(beforeObj, "id")),
+                "slot 6 showcase missing from mod list JSON");
+            req(!parseJsonBool(beforeObj, "enabled"), "expected showcase initially disabled: " + beforeObj);
+            req(parseJsonInt(beforeObj, "traps") == 0, "expected showcase initial traps == 0: " + beforeObj);
+
+            req(abi.callSetConfig(0L, "showcase.enabled", "maybe") == -2,
+                "expected -2 for invalid showcase.enabled value");
+
+            long faddr = frame.address();
+            try {
+                req(abi.callSetConfig(0L, "showcase.enabled", "1") == 0, "showcase.enabled=1 failed");
+                String onObj = findModSlotJson(abi.callQuery(QUERY_MOD_LIST_JSON, 0L), SHOWCASE_MOD_SLOT);
+                req(onObj != null && parseJsonBool(onObj, "enabled"),
+                    "expected showcase enabled after set_config=1: " + onObj);
+
+                tickFrame(frame);
+                int hOn = (int) abi.dispatch.invokeExact(faddr, HOOK_HUD_2D);
+                req((hOn & OUT_QUIT) == 0, "unexpected OUT_QUIT while showcase enabled");
+                req((hOn & OUT_UNGRAB_CURSOR) != 0,
+                    "expected OUT_UNGRAB_CURSOR while showcase overlay open, got 0x" + Integer.toHexString(hOn));
+
+                String midObj = findModSlotJson(abi.callQuery(QUERY_MOD_LIST_JSON, 0L), SHOWCASE_MOD_SLOT);
+                req(midObj != null && parseJsonInt(midObj, "traps") == 0 && !parseJsonBool(midObj, "quarantined"),
+                    "showcase trapped or quarantined: " + midObj);
+                req(frame.get(INT_LE, OFF_TRAP_COUNT) == trapsBefore, "frame trap count changed while showcase enabled");
+                req(frame.get(INT_LE, OFF_QUARANTINED_COUNT) == qBefore, "frame quarantine changed while showcase enabled");
+
+                req(abi.callSetConfig(0L, "showcase.enabled", "0") == 0, "showcase.enabled=0 failed");
+                String offObj = findModSlotJson(abi.callQuery(QUERY_MOD_LIST_JSON, 0L), SHOWCASE_MOD_SLOT);
+                req(offObj != null && !parseJsonBool(offObj, "enabled"),
+                    "expected showcase disabled after set_config=0: " + offObj);
+
+                tickFrame(frame);
+                int hOff = (int) abi.dispatch.invokeExact(faddr, HOOK_HUD_2D);
+                req((hOff & OUT_QUIT) == 0, "unexpected OUT_QUIT after showcase disabled");
+                req((hOff & OUT_UNGRAB_CURSOR) == 0,
+                    "unexpected OUT_UNGRAB_CURSOR after showcase disabled: 0x" + Integer.toHexString(hOff));
+                req(frame.get(INT_LE, OFF_TRAP_COUNT) == trapsBefore, "frame trap count changed after disabling showcase");
+                return "slot=6 off->on(HOOK_HUD_2D, OUT_UNGRAB_CURSOR)->off traps=0";
+            } finally {
+                abi.callSetConfig(0L, "showcase.enabled", "0");
+            }
+        }));
+
+        checks.add(runCheck("laserio_config_toggle", () -> {
+            int trapsBefore = frame.get(INT_LE, OFF_TRAP_COUNT);
+            int qBefore = frame.get(INT_LE, OFF_QUARANTINED_COUNT);
+            String beforeObj = findModSlotJson(abi.callQuery(QUERY_MOD_LIST_JSON, 0L), LASERIO_MOD_SLOT);
+            req(beforeObj != null && "laserio".equals(parseJsonString(beforeObj, "id")),
+                "slot 7 laserio missing from mod list JSON");
+            req(!parseJsonBool(beforeObj, "enabled"), "expected laserio initially disabled: " + beforeObj);
+            req(parseJsonInt(beforeObj, "traps") == 0, "expected laserio initial traps == 0: " + beforeObj);
+
+            req(abi.callSetConfig(0L, "laserio.enabled", "maybe") == -2,
+                "expected -2 for invalid laserio.enabled value");
+            req(abi.callSetConfig(0L, "laserio.demo", "maybe") == -2,
+                "expected -2 for invalid laserio.demo value");
+
+            long faddr = frame.address();
+            try {
+                req(abi.callSetConfig(0L, "laserio.enabled", "1") == 0, "laserio.enabled=1 failed");
+                String onObj = findModSlotJson(abi.callQuery(QUERY_MOD_LIST_JSON, 0L), LASERIO_MOD_SLOT);
+                req(onObj != null && parseJsonBool(onObj, "enabled"),
+                    "expected laserio enabled after set_config=1: " + onObj);
+                req((frame.get(LONG_LE, OFF_ACTIVE_HOOKS_MASK) & HOOK_WORLD_RENDER_INSTANCED) == 0L,
+                    "HOOK_WORLD_RENDER_INSTANCED should stay clear before laserio.demo=1");
+
+                req(abi.callSetConfig(0L, "laserio.demo", "1") == 0, "laserio.demo=1 failed");
+                req((frame.get(LONG_LE, OFF_ACTIVE_HOOKS_MASK) & HOOK_WORLD_RENDER_INSTANCED) != 0L,
+                    "HOOK_WORLD_RENDER_INSTANCED should activate when laserio.enabled=1 and laserio.demo=1");
+
+                tickFrame(frame);
+                int c1 = (int) abi.dispatch.invokeExact(faddr, HOOK_CLIENT_TICK);
+                int w1 = (int) abi.dispatch.invokeExact(faddr, HOOK_WORLD_RENDER_INSTANCED);
+                int h1 = (int) abi.dispatch.invokeExact(faddr, HOOK_HUD_2D);
+                req(((c1 | w1 | h1) & OUT_QUIT) == 0, "unexpected OUT_QUIT while laserio demo enabled");
+                req(w1 == 0, "expected HOOK_WORLD_RENDER_INSTANCED out_flags == 0 in headless mode, got " + w1);
+
+                String midObj = findModSlotJson(abi.callQuery(QUERY_MOD_LIST_JSON, 0L), LASERIO_MOD_SLOT);
+                req(midObj != null && parseJsonInt(midObj, "traps") == 0 && !parseJsonBool(midObj, "quarantined"),
+                    "laserio trapped or quarantined: " + midObj);
+                req(frame.get(INT_LE, OFF_TRAP_COUNT) == trapsBefore, "frame trap count changed while laserio enabled");
+                req(frame.get(INT_LE, OFF_QUARANTINED_COUNT) == qBefore, "frame quarantine changed while laserio enabled");
+
+                req(abi.callSetConfig(0L, "laserio.demo", "0") == 0, "laserio.demo=0 failed");
+                req((frame.get(LONG_LE, OFF_ACTIVE_HOOKS_MASK) & HOOK_WORLD_RENDER_INSTANCED) == 0L,
+                    "HOOK_WORLD_RENDER_INSTANCED should clear after laserio.demo=0");
+
+                req(abi.callSetConfig(0L, "laserio.enabled", "0") == 0, "laserio.enabled=0 failed");
+                String offObj = findModSlotJson(abi.callQuery(QUERY_MOD_LIST_JSON, 0L), LASERIO_MOD_SLOT);
+                req(offObj != null && !parseJsonBool(offObj, "enabled"),
+                    "expected laserio disabled after set_config=0: " + offObj);
+
+                tickFrame(frame);
+                int w2 = (int) abi.dispatch.invokeExact(faddr, HOOK_WORLD_RENDER_INSTANCED);
+                int h2 = (int) abi.dispatch.invokeExact(faddr, HOOK_HUD_2D);
+                req(((w2 | h2) & OUT_QUIT) == 0, "unexpected OUT_QUIT after laserio disabled");
+                req(frame.get(INT_LE, OFF_TRAP_COUNT) == trapsBefore, "frame trap count changed after disabling laserio");
+                return "slot=7 enabled+demo toggles + HOOK_WORLD_RENDER_INSTANCED mask OK, traps=0";
+            } finally {
+                abi.callSetConfig(0L, "laserio.demo", "0");
+                abi.callSetConfig(0L, "laserio.enabled", "0");
+            }
+        }));
+    }
+
+    private static String hex32(int v) {
+        return String.format(Locale.ROOT, "0x%08X", v);
+    }
+
     private static void runAssetAndModelQueryChecks(List<Check> checks, Abi abi, Path workDir, Path prevClot) {
         final byte canary = (byte) 0xA5;
         final long[] preAssetLen = new long[1];
@@ -1380,6 +1616,118 @@ public final class NativeE2eTest {
                 }
 
                 return "pre=" + preModelLen[0] + " B, key=0x" + Long.toHexString(modelKey) + " (" + need + " B) bounds/payload OK";
+            }));
+
+            checks.add(runCheck("multi_slot_clot_merge_and_precedence", () -> {
+                if (preFailure != null) throw new AssertionError("pre-mount probe failed: " + preFailure);
+                if (mountFailure != null) throw new AssertionError("fixture mount failed: " + mountFailure);
+
+                byte[] slot1Quad = new byte[32];
+                for (int i = 0; i < slot1Quad.length; i++) slot1Quad[i] = (byte) (0x80 + i);
+                byte[] slot1Img = buildFixtureClot(
+                    List.of(
+                        new FixtureAsset("marrow:alpha.txt", "slot1-override".getBytes(StandardCharsets.UTF_8)),
+                        new FixtureAsset("alpha:first.txt", "from-slot1-a".getBytes(StandardCharsets.UTF_8)),
+                        new FixtureAsset("extra:omega.txt", "from-slot1-z".getBytes(StandardCharsets.UTF_8))
+                    ),
+                    modelKey,
+                    slot1Quad
+                );
+                Path secondClot = workDir.resolve("wave12-slot1.clot");
+                Files.write(secondClot, slot1Img);
+
+                long modelKey15 = (8L << 16) | 1L;
+                byte[] slot15Quad = new byte[32];
+                for (int i = 0; i < slot15Quad.length; i++) slot15Quad[i] = (byte) (0xC0 + i);
+                byte[] slot15Img = buildFixtureClot(
+                    List.of(
+                        new FixtureAsset("marrow:alpha.txt", "slot15-override".getBytes(StandardCharsets.UTF_8)),
+                        new FixtureAsset("zeta:slot15.txt", "from-slot15".getBytes(StandardCharsets.UTF_8))
+                    ),
+                    modelKey15,
+                    slot15Quad
+                );
+                Path slot15Clot = workDir.resolve("wave12-slot15.clot");
+                Files.write(slot15Clot, slot15Img);
+
+                try {
+                    long badSlotRc = abi.callMmapClot(MAX_CLOT_SLOTS, secondClot);
+                    req(badSlotRc == -1L, "expected -1 for out-of-range clot slot 16, got " + badSlotRc);
+                    int badCfgRc = abi.callSetConfig(0L, "clot_path.16", "");
+                    req(badCfgRc == -2, "expected -2 for out-of-range clot_path.16, got " + badCfgRc);
+
+                    long mounted1 = abi.callMmapClot(1L, secondClot);
+                    req(mounted1 == slot1Img.length,
+                        "marrow_mmap_clot(1, second_clot) returned " + mounted1 + " expected " + slot1Img.length);
+
+                    List<String> merged = verifySortedNulPaths(abi.callQuery(QUERY_ASSET_LIST, 0L));
+                    req(merged.equals(List.of(
+                            "alpha:first.txt",
+                            "ember:beta.txt",
+                            "extra:omega.txt",
+                            "marrow:alpha.txt",
+                            "marrow:zeta.txt"
+                        )),
+                        "unexpected merged slot 0+1 asset list: " + merged);
+
+                    List<String> marrowNs = verifySortedNulPaths(abi.callQuery(QUERY_ASSET_LIST, xxh64("marrow")));
+                    req(marrowNs.equals(List.of("marrow:alpha.txt", "marrow:zeta.txt")),
+                        "unexpected deduplicated 'marrow' namespace list: " + marrowNs);
+                    List<String> extraNs = verifySortedNulPaths(abi.callQuery(QUERY_ASSET_LIST, xxh64("extra")));
+                    req(extraNs.equals(List.of("extra:omega.txt")),
+                        "unexpected 'extra' namespace list: " + extraNs);
+
+                    byte[] alphaBytes = abi.callQuery(QUERY_ASSET_BYTES, xxh64("marrow:alpha.txt"));
+                    req("aaa".equals(new String(alphaBytes, StandardCharsets.UTF_8)),
+                        "slot 0 must override slot 1 for marrow:alpha.txt, got '"
+                            + new String(alphaBytes, StandardCharsets.UTF_8) + "'");
+                    byte[] firstBytes = abi.callQuery(QUERY_ASSET_BYTES, xxh64("alpha:first.txt"));
+                    req("from-slot1-a".equals(new String(firstBytes, StandardCharsets.UTF_8)),
+                        "slot 1 asset alpha:first.txt mismatch");
+                    byte[] omegaBytes = abi.callQuery(QUERY_ASSET_BYTES, xxh64("extra:omega.txt"));
+                    req("from-slot1-z".equals(new String(omegaBytes, StandardCharsets.UTF_8)),
+                        "slot 1 asset extra:omega.txt mismatch");
+                    byte[] quadBytes = abi.callQuery(QUERY_MODEL_QUADS, modelKey);
+                    req(Arrays.equals(quadBytes, expectedQuad),
+                        "slot 0 must override slot 1 for colliding model key");
+
+                    long mounted15 = abi.callMmapClot(MAX_CLOT_SLOTS - 1L, slot15Clot);
+                    req(mounted15 == slot15Img.length,
+                        "marrow_mmap_clot(15, slot15_clot) returned " + mounted15 + " expected " + slot15Img.length);
+                    List<String> merged15 = verifySortedNulPaths(abi.callQuery(QUERY_ASSET_LIST, 0L));
+                    req(merged15.equals(List.of(
+                            "alpha:first.txt",
+                            "ember:beta.txt",
+                            "extra:omega.txt",
+                            "marrow:alpha.txt",
+                            "marrow:zeta.txt",
+                            "zeta:slot15.txt"
+                        )),
+                        "unexpected merged slot 0+1+15 asset list: " + merged15);
+                    req("aaa".equals(new String(abi.callQuery(QUERY_ASSET_BYTES, xxh64("marrow:alpha.txt")), StandardCharsets.UTF_8)),
+                        "slot 0 must override slot 15 for marrow:alpha.txt");
+                    req("from-slot15".equals(new String(abi.callQuery(QUERY_ASSET_BYTES, xxh64("zeta:slot15.txt")), StandardCharsets.UTF_8)),
+                        "slot 15 asset zeta:slot15.txt mismatch");
+                    req(Arrays.equals(abi.callQuery(QUERY_MODEL_QUADS, modelKey15), slot15Quad),
+                        "slot 15 model quad fallback mismatch");
+
+                    req(abi.callSetConfig(0L, "clot_path.1", "") == 0, "failed to clear clot slot 1");
+                    req(abi.callSetConfig(0L, "clot_path.15", "") == 0, "failed to clear clot slot 15");
+                    List<String> restored = verifySortedNulPaths(abi.callQuery(QUERY_ASSET_LIST, 0L));
+                    req(restored.equals(List.of("ember:beta.txt", "marrow:alpha.txt", "marrow:zeta.txt")),
+                        "unexpected asset list after unmounting slots 1 and 15: " + restored);
+                    req(probeQueryBounds(abi, QUERY_ASSET_BYTES, xxh64("extra:omega.txt"), canary) == 0L,
+                        "extra:omega.txt remained visible after unmounting slot 1");
+                    req(probeQueryBounds(abi, QUERY_ASSET_BYTES, xxh64("zeta:slot15.txt"), canary) == 0L,
+                        "zeta:slot15.txt remained visible after unmounting slot 15");
+                    req(probeQueryBounds(abi, QUERY_MODEL_QUADS, modelKey15, canary) == 0L,
+                        "slot 15 model remained visible after unmounting slot 15");
+
+                    return "slots 0+1+15 merged (6 unique), slot 0 override OK, slot 16 rejected, unmount OK";
+                } finally {
+                    abi.callSetConfig(0L, "clot_path.1", "");
+                    abi.callSetConfig(0L, "clot_path.15", "");
+                }
             }));
         } finally {
             if (prevClot != null && Files.isRegularFile(prevClot)) {
