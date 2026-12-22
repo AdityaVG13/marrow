@@ -8,6 +8,36 @@ namespace sys
 // with Tier 0. Helpers declare `needs { sys.SysC }`; only program roots
 // (`main`, `test`, needs-free `@export`) `provide { sys.SysC }`.
 
+/// `SysC.msys_gl_caps_mask` bit 0: `glMultiDrawElementsBaseVertex` (GL 3.2 Core) is available.
+pub const MSYS_GL_CAP_MULTI_DRAW_ELEMENTS_BASE_VERTEX: u32 = 1u32
+
+/// `SysC.msys_gl_caps_mask` bit 1: `glMultiDrawArraysIndirect` (GL 4.3 Core) is available.
+pub const MSYS_GL_CAP_MULTI_DRAW_ARRAYS_INDIRECT: u32 = 2u32
+
+/// `SysC.msys_gl_caps_mask` bit 2: `glBufferStorage` plus range-mapping entry points (GL 4.4 Core) are available.
+pub const MSYS_GL_CAP_BUFFER_STORAGE: u32 = 4u32
+
+/// `SysC.msys_gl_caps_mask` bit 3: fence sync objects (`FenceSync`, `ClientWaitSync`, `DeleteSync`) are available.
+pub const MSYS_GL_CAP_SYNC_OBJECTS: u32 = 8u32
+
+/// `SysC.msys_gl_caps_mask` bit 4: `glMultiDrawArrays` is available.
+pub const MSYS_GL_CAP_MULTI_DRAW_ARRAYS: u32 = 16u32
+
+/// `SysC.msys_gl_caps_mask` bit 5: `glDrawArraysInstancedBaseInstance` (GL 4.2 Core) is available.
+pub const MSYS_GL_CAP_BASE_INSTANCE: u32 = 32u32
+
+/// `SysC.msys_gl_caps_mask` bit 6: `glMapBufferRange`, `glFlushMappedBufferRange`, and `glUnmapBuffer` (GL 3.0 Core) are available.
+pub const MSYS_GL_CAP_MAP_BUFFER_RANGE: u32 = 64u32
+
+/// `SysC.msys_gl_caps_mask` bit 7: `glDrawElementsIndirect` (GL 4.0 Core) is available.
+pub const MSYS_GL_CAP_DRAW_ELEMENTS_INDIRECT: u32 = 128u32
+
+/// `SysC.msys_gl_caps_mask` bit 8: `glMultiDrawElementsIndirect` (GL 4.3 Core) is available.
+pub const MSYS_GL_CAP_MULTI_DRAW_ELEMENTS_INDIRECT: u32 = 256u32
+
+/// `SysC.msys_gl_caps_mask` bit 9: `glTexImage3D` and `glTexSubImage3D` for `GL_TEXTURE_2D_ARRAY` (GL 3.0 Core) are available.
+pub const MSYS_GL_CAP_TEXTURE_2D_ARRAY: u32 = 512u32
+
 /// Low-level C11 platform shim operations backed by `marrow/sys/c/*.c`.
 ///
 /// Slice arguments (`[u8]`, `mut [u8]`, `[f32]`, `[i32]`, `[u64]`) cross the C ABI as
@@ -27,15 +57,26 @@ pub shareable extern service SysC {
     /// missing.
     fn msys_gl_init(loader_fn: u64) -> i32 = "msys_gl_init"
 
-    /// Pushes and saves the caller's OpenGL state (texture units `0..12+` exact
-    /// 2D bindings and sampler bindings, indexed UBOs `0..7` with ranges,
-    /// generic UBO, VAO, array buffer, pixel unpack buffer, program, draw/read
-    /// FBOs, viewport, scissor, blend, depth, cull, color mask, sRGB, and
-    /// compatibility `GL_ALPHA_TEST`), unbinds samplers, and resets to a clean
-    /// post-processing baseline.
+    /// Pushes a lazy OpenGL state frame with zero upfront `glGet*` queries.
+    /// Individual slots (texture units `0..15` 2D and 2D-array bindings,
+    /// sampler bindings, indexed UBOs `0..7` with ranges, generic UBO, VAO,
+    /// array/element/unpack buffers, program, draw/read FBOs, viewport, blend,
+    /// depth, cull, scissor, color mask, sRGB, and compatibility
+    /// `GL_ALPHA_TEST`) are captured on first mutation, and the clean
+    /// post-processing baseline is applied lazily on the first draw or clear
+    /// without overwriting slots already modified by the caller.
     fn msys_gl_save_state() = "msys_gl_save_state"
 
-    /// Pops and restores the exact OpenGL state captured by `msys_gl_save_state`.
+    /// Pushes a minimal lazy OpenGL state frame with zero upfront `glGet*`
+    /// queries and no post-processing baseline reset or sampler unbinding.
+    /// Saves each slot on first mutation and pairs with `msys_gl_restore_state`
+    /// so zero-draw hooks and buffer-only uploads pay no unnecessary stalls.
+    fn msys_gl_save_state_minimal() = "msys_gl_save_state_minimal"
+
+    /// Pops the top OpenGL state frame and restores only the slots marked dirty
+    /// since the matching `msys_gl_save_state` or `msys_gl_save_state_minimal`.
+    /// Keeps `MsysGlCache` warm across nested Marrow frames and invalidates it
+    /// when returning to depth `0` (external OpenGL / Minecraft).
     fn msys_gl_restore_state() = "msys_gl_restore_state"
 
     /// Updates OpenGL blending state through `MsysGlCache`. When `enabled != 0`,
@@ -108,7 +149,8 @@ pub shareable extern service SysC {
     /// `GL_PIXEL_UNPACK_BUFFER_BINDING` and all 6 `GL_UNPACK_*` parameters.
     fn msys_gl_create_tex2d(w: i32, h: i32, internal_fmt: u32, fmt: u32, ty: u32, filter: i32, wrap: i32) -> u32 = "msys_gl_create_tex2d"
 
-    /// Deletes a 2D texture object (no-op if `0` or GL is not initialized).
+    /// Deletes a texture object (`GL_TEXTURE_2D` or `GL_TEXTURE_2D_ARRAY`;
+    /// no-op if `0` or GL is not initialized).
     fn msys_gl_delete_tex2d(tex: u32) = "msys_gl_delete_tex2d"
 
     /// Uploads `pixels` into existing texture `tex` while saving, resetting,
@@ -121,8 +163,25 @@ pub shareable extern service SysC {
     /// `GL_UNPACK_*` parameters.
     fn msys_gl_upload_sub_tex2d(tex: u32, x: i32, y: i32, w: i32, h: i32, rgba: [u8]) = "msys_gl_upload_sub_tex2d"
 
+    /// Creates an RGBA8 `GL_TEXTURE_2D_ARRAY` (`0x8C1A`) of dimensions
+    /// `(w, h, layers)` using `GL_NEAREST` when `nearest != 0` else `GL_LINEAR`
+    /// and `GL_CLAMP_TO_EDGE`, preserving `GL_TEXTURE_BINDING_2D_ARRAY` and all
+    /// `GL_UNPACK_*` state. Returns `0` on invalid arguments, missing
+    /// `glTexImage3D`, or GL error. Delete with `msys_gl_delete_tex2d`.
+    fn msys_gl_create_tex2d_array(w: i32, h: i32, layers: i32, nearest: i32) -> u32 = "msys_gl_create_tex2d_array"
+
+    /// Uploads an RGBA8 sub-rectangle `(x, y, w, h)` into `layer` of
+    /// `GL_TEXTURE_2D_ARRAY` `tex` (`rgba` crosses C ABI as `(ptr, len)` and
+    /// must hold at least `w * h * 4` bytes), preserving
+    /// `GL_TEXTURE_BINDING_2D_ARRAY` and all `GL_UNPACK_*` state. Returns `0`
+    /// on success or `-1` on invalid arguments or missing `glTexSubImage3D`.
+    fn msys_gl_upload_tex2d_array_layer(tex: u32, layer: i32, x: i32, y: i32, w: i32, h: i32, rgba: [u8]) -> i32 = "msys_gl_upload_tex2d_array_layer"
+
     /// Activates texture `unit` and binds `tex` to `GL_TEXTURE_2D`.
     fn msys_gl_bind_tex_unit(unit: u32, tex: u32) = "msys_gl_bind_tex_unit"
+
+    /// Activates texture `unit` and binds `tex` to `GL_TEXTURE_2D_ARRAY`.
+    fn msys_gl_bind_tex2d_array_unit(unit: u32, tex: u32) = "msys_gl_bind_tex2d_array_unit"
 
     /// Creates a framebuffer attaching non-zero `color0..color2` textures and
     /// optional `depth` (texture or renderbuffer). Returns `0` if incomplete.
@@ -283,10 +342,38 @@ pub shareable extern service SysC {
         pass: u32,
     ) = "msys_gl_draw_chunk_quads"
 
-    /// Reads `(x, y, w, h)` RGBA8 pixels from `fbo` into `out` while resetting
-    /// and restoring `GL_PIXEL_PACK_BUFFER` and `GL_PACK_*` state. Returns byte
-    /// count written (`w * h * 4`), or `-1` on error or undersized buffer.
+    /// Reads `(x, y, w, h)` RGBA8 pixels asynchronously from `fbo` through an
+    /// internal 2-slot `GL_PIXEL_PACK_BUFFER` (`GL_STREAM_READ`) DMA ring with
+    /// non-blocking `GLsync` fence polling and `glMapBufferRange(GL_MAP_READ_BIT)`.
+    /// Never falls back silently to a synchronous `glReadPixels` stall. Returns
+    /// byte count written (`w * h * 4`) when a completed prior frame is ready,
+    /// `0` while priming or waiting for GPU DMA completion (including after a
+    /// resize), or `-1` on error, missing procs, or undersized `out`.
     fn msys_gl_read_pbo_rgba8(fbo: u32, x: i32, y: i32, w: i32, h: i32, mut out: [u8]) -> i32 = "msys_gl_read_pbo_rgba8"
+
+    /// Queues an asynchronous DMA read of `(x, y, w, h)` RGBA8 pixels from the
+    /// currently bound `GL_READ_FRAMEBUFFER` into caller-owned pixel pack
+    /// buffer `pbo` at offset `0`, resetting and restoring
+    /// `GL_PIXEL_PACK_BUFFER_BINDING` and `GL_PACK_*` state. Pair with
+    /// `msys_gl_fence_create` / `msys_gl_fence_wait` and
+    /// `msys_gl_pbo_map_read`. Returns `0` on success or `-1` on error.
+    fn msys_gl_pbo_begin_read(pbo: u32, x: i32, y: i32, w: i32, h: i32) -> i32 = "msys_gl_pbo_begin_read"
+
+    /// Maps pixel pack buffer `pbo` read-only via `glMapBufferRange`
+    /// (`GL_MAP_READ_BIT`), copies `dst.len()` bytes into `dst` (crosses C ABI
+    /// as `(dst_ptr, dst_len)`), and unmaps `pbo`, preserving
+    /// `GL_PIXEL_PACK_BUFFER_BINDING`. Confirm readiness with
+    /// `msys_gl_fence_wait` first to avoid stalling. Returns bytes copied, or
+    /// `-1` on error, missing procs, or lost buffer contents.
+    fn msys_gl_pbo_map_read(pbo: u32, mut dst: [u8]) -> i32 = "msys_gl_pbo_map_read"
+
+    /// Explicitly reads `(x, y, w, h)` RGBA8 pixels synchronously from `fbo`
+    /// into `out` with `GL_PIXEL_PACK_BUFFER` bound to `0`, resetting and
+    /// restoring `GL_PACK_*` and `GL_READ_FRAMEBUFFER_BINDING`. Stalls the GPU
+    /// pipeline; prefer `msys_gl_read_pbo_rgba8` or `msys_gl_pbo_begin_read`
+    /// plus `msys_gl_pbo_map_read` for continuous capture. Returns byte count
+    /// written (`w * h * 4`), or `-1` on error or undersized `out`.
+    fn msys_gl_read_pixels_sync(fbo: u32, x: i32, y: i32, w: i32, h: i32, mut out: [u8]) -> i32 = "msys_gl_read_pixels_sync"
 
     /// Clears the bound framebuffer's color buffer to `(r, g, b, a)` while
     /// preserving the caller's `GL_COLOR_CLEAR_VALUE`.
@@ -306,11 +393,11 @@ pub shareable extern service SysC {
     fn msys_gl_timer_end_ns() -> u64 = "msys_gl_timer_end_ns"
 
     /// Returns a bitmask of optional OpenGL fast-path capabilities resolved by
-    /// `msys_gl_init` (`0` when GL is not initialized): bit 0 =
-    /// `MultiDrawElementsBaseVertex`, bit 1 = `MultiDrawArraysIndirect`,
-    /// bit 2 = `BufferStorage` (with `MapBufferRange`, `FlushMappedBufferRange`,
-    /// and `UnmapBuffer`), bit 3 = `SyncObjects` (`FenceSync`, `ClientWaitSync`,
-    /// `DeleteSync`), bit 4 = `MultiDrawArrays`.
+    /// `msys_gl_init` (`0` when GL is not initialized). See `MSYS_GL_CAP_*`
+    /// constants (bits 0..9: `MultiDrawElementsBaseVertex`,
+    /// `MultiDrawArraysIndirect`, `BufferStorage`, `SyncObjects`,
+    /// `MultiDrawArrays`, `BaseInstance`, `MapBufferRange`,
+    /// `DrawElementsIndirect`, `MultiDrawElementsIndirect`, `Texture2dArray`).
     fn msys_gl_caps_mask() -> u32 = "msys_gl_caps_mask"
 
     /// Allocates an uninitialized `GL_DRAW_INDIRECT_BUFFER` (`0x8F3F`) of
@@ -340,6 +427,39 @@ pub shareable extern service SysC {
         stride: i32,
     ) -> i32 = "msys_gl_multi_draw_arrays_indirect"
 
+    /// Issues `glDrawElementsIndirect` (GL 4.0 Core) using `vao`, optional
+    /// element buffer `ebo` (`0` keeps `vao`'s current EBO), and `indirect_buf`
+    /// at 4-byte-aligned `offset_bytes` for one 20-byte
+    /// `DrawElementsIndirectCommand`, preserving
+    /// `GL_DRAW_INDIRECT_BUFFER_BINDING`. Accepts `GL_UNSIGNED_BYTE`,
+    /// `GL_UNSIGNED_SHORT`, or `GL_UNSIGNED_INT` for `index_type`. Returns `1`
+    /// on success or `0` if unsupported or invalid.
+    fn msys_gl_draw_elements_indirect(
+        vao: u32,
+        ebo: u32,
+        indirect_buf: u32,
+        mode: u32,
+        index_type: u32,
+        offset_bytes: u64,
+    ) -> i32 = "msys_gl_draw_elements_indirect"
+
+    /// Issues `glMultiDrawElementsIndirect` (GL 4.3 Core) using `vao`, optional
+    /// element buffer `ebo` (`0` keeps `vao`'s current EBO), and `indirect_buf`
+    /// at 4-byte-aligned `offset_bytes` for `draw_count` commands separated by
+    /// `stride` bytes (`0` for tightly packed 20-byte commands), preserving
+    /// `GL_DRAW_INDIRECT_BUFFER_BINDING`. Returns `draw_count` on success or
+    /// `0` if unsupported or invalid.
+    fn msys_gl_multi_draw_elements_indirect(
+        vao: u32,
+        ebo: u32,
+        indirect_buf: u32,
+        mode: u32,
+        index_type: u32,
+        offset_bytes: u64,
+        draw_count: i32,
+        stride: i32,
+    ) -> i32 = "msys_gl_multi_draw_elements_indirect"
+
     /// Issues `glMultiDrawElementsBaseVertex` (`GL_UNSIGNED_INT`) using `vao`
     /// and element buffer `ebo`. `indices_u32` stores per-draw byte offsets
     /// into `ebo` (converted via `uintptr_t`). Validates all three slice
@@ -356,14 +476,32 @@ pub shareable extern service SysC {
         draw_count: i32,
     ) -> i32 = "msys_gl_multi_draw_elements_base_vertex"
 
+    /// Issues `glMultiDrawElementsBaseVertex` (GL 3.2 Core) with an explicit
+    /// `index_type` (`GL_UNSIGNED_BYTE`, `GL_UNSIGNED_SHORT`, or
+    /// `GL_UNSIGNED_INT`), `vao`, and element buffer `ebo`. `indices` holds
+    /// per-draw byte offsets into `ebo`. Returns `draw_count` on success or
+    /// `0` if unsupported or invalid.
+    fn msys_gl_multi_draw_elements_base_vertex_typed(
+        vao: u32,
+        ebo: u32,
+        mode: u32,
+        index_type: u32,
+        counts: [i32],
+        indices: [u64],
+        base_verts: [i32],
+        draw_count: i32,
+    ) -> i32 = "msys_gl_multi_draw_elements_base_vertex_typed"
+
     /// Executes `draw_count` packed 16-byte `DrawArraysIndirectCommand` records
     /// (`{count, instanceCount, first, baseInstance}` as `u32[4]`) on `vao` via
     /// `glMultiDrawArrays` when all active draws have `instanceCount == 1` and
     /// `baseInstance == 0`, or loops `glDrawArraysInstancedBaseInstance` /
-    /// `glDrawArraysInstanced` / `glDrawArrays` otherwise (for macOS GL 4.1
-    /// compatibility). Returns `0` if unsupported, `cmds_16b.len() < draw_count * 16`,
-    /// or any command field exceeds `INT32_MAX` (or needs `baseInstance` without
-    /// `glDrawArraysInstancedBaseInstance`); otherwise returns `draw_count`.
+    /// `glDrawArraysInstanced` / `glDrawArrays` otherwise. Returns `-2` when
+    /// any active command has `baseInstance != 0` and
+    /// `glDrawArraysInstancedBaseInstance` is unavailable (check
+    /// `MSYS_GL_CAP_BASE_INSTANCE` and fall back to
+    /// `msys_gl_multi_draw_elements_base_vertex`), `0` if uninitialized,
+    /// unsupported, or invalid, else `draw_count`.
     fn msys_gl_multi_draw_arrays_fallback(
         vao: u32,
         mode: u32,
@@ -393,14 +531,40 @@ pub shareable extern service SysC {
     /// an error.
     fn msys_gl_create_storage_buffer(size_bytes: u64, flags: u32) -> u32 = "msys_gl_create_storage_buffer"
 
+    /// Maps `[offset, offset + length)` of buffer `buf` on `target` (defaults
+    /// to `GL_ARRAY_BUFFER` when `0`) using `glMapBufferRange` (GL 3.0 Core,
+    /// safe on macOS GL 4.1 Core and GL 4.4 persistent storage buffers) with
+    /// `access_bits`, preserving the target's prior buffer binding. Returns the
+    /// mapped host address as `u64` (usable with `msys_mem_write` and
+    /// `msys_mem_copy`), or `0` on invalid arguments, unknown target, missing
+    /// proc, or driver failure.
+    fn msys_gl_map_buffer_range(target: u32, buf: u32, offset: i64, length: i64, access_bits: u32) -> u64 = "msys_gl_map_buffer_range"
+
+    /// Unmaps buffer `buf` on `target` (defaults to `GL_ARRAY_BUFFER` when `0`)
+    /// via `glUnmapBuffer` (GL 3.0 Core), preserving the prior binding. Returns
+    /// `1` when the data store remains valid, `0` when `glUnmapBuffer` returns
+    /// `GL_FALSE`, or `-1` on invalid arguments, unknown target, or missing proc.
+    fn msys_gl_unmap_buffer(target: u32, buf: u32) -> i32 = "msys_gl_unmap_buffer"
+
+    /// Flushes `[offset, offset + length)` of a buffer mapped with
+    /// `GL_MAP_FLUSH_EXPLICIT_BIT` on `target` (defaults to `GL_ARRAY_BUFFER`
+    /// when `0`) via `glFlushMappedBufferRange` (GL 3.0 Core), preserving the
+    /// prior binding. No-op on invalid arguments, unknown target, or missing proc.
+    fn msys_gl_flush_mapped_buffer_range(target: u32, buf: u32, offset: i64, length: i64) = "msys_gl_flush_mapped_buffer_range"
+
     // -----------------------------------------------------------------------
     // OpenGL state cache control & hit/miss counters
     // -----------------------------------------------------------------------
 
     /// Invalidates all shadow-tracked OpenGL state bits in `MsysGlCache`
-    /// (`valid_mask` and `tex2d_valid_mask`) so subsequent cached setters
-    /// re-issue their driver calls. Safe to call without an active GL context.
+    /// (`valid_mask`, `tex2d_valid_mask`, `tex2d_array_valid_mask`, and
+    /// `sampler_valid_mask`) so subsequent cached setters re-issue their driver
+    /// calls. Safe to call without an active GL context.
     fn msys_gl_cache_invalidate() = "msys_gl_cache_invalidate"
+
+    /// Returns the scalar dirty-bit mask of the active nested OpenGL state
+    /// frame (`0` when GL is uninitialized or `g_state_depth == 0`).
+    fn msys_gl_cache_dirty_mask() -> u32 = "msys_gl_cache_dirty_mask"
 
     /// Returns the cumulative count of redundant OpenGL state calls elided by
     /// `MsysGlCache` since initialization or the last `msys_gl_cache_reset_stats`.
@@ -1094,5 +1258,100 @@ test "gl blend depth clear and rbo helpers safe without context" {
         // No cache counters may move while GL is uninitialized.
         assert SysC.msys_gl_cache_calls_saved() == 0u64
         assert SysC.msys_gl_cache_calls_issued() == 0u64
+    }
+}
+
+test "gl pbo map tex2d_array indirect and minimal save safe without context" {
+    provide { SysC } {
+        // Capability constants occupy distinct non-overlapping bits 0..9.
+        assert MSYS_GL_CAP_MULTI_DRAW_ELEMENTS_BASE_VERTEX == 1u32
+        assert MSYS_GL_CAP_MULTI_DRAW_ARRAYS_INDIRECT == 2u32
+        assert MSYS_GL_CAP_BUFFER_STORAGE == 4u32
+        assert MSYS_GL_CAP_SYNC_OBJECTS == 8u32
+        assert MSYS_GL_CAP_MULTI_DRAW_ARRAYS == 16u32
+        assert MSYS_GL_CAP_BASE_INSTANCE == 32u32
+        assert MSYS_GL_CAP_MAP_BUFFER_RANGE == 64u32
+        assert MSYS_GL_CAP_DRAW_ELEMENTS_INDIRECT == 128u32
+        assert MSYS_GL_CAP_MULTI_DRAW_ELEMENTS_INDIRECT == 256u32
+        assert MSYS_GL_CAP_TEXTURE_2D_ARRAY == 512u32
+        assert SysC.msys_gl_caps_mask() == 0u32
+
+        // Minimal save/restore and dirty mask without context.
+        assert SysC.msys_gl_cache_dirty_mask() == 0u32
+        SysC.msys_gl_save_state_minimal()
+        assert SysC.msys_gl_cache_dirty_mask() == 0u32
+        SysC.msys_gl_restore_state()
+        assert SysC.msys_gl_cache_dirty_mask() == 0u32
+
+        // Async PBO and explicit sync readback helpers without context and bad bounds.
+        let px: [u8; 16] = [0u8; 16]
+        let empty: [u8; 0] = []
+        assert SysC.msys_gl_pbo_begin_read(0u32, 0i32, 0i32, 2i32, 2i32) == -1i32
+        assert SysC.msys_gl_pbo_begin_read(1u32, 0i32, 0i32, 0i32, 2i32) == -1i32
+        assert SysC.msys_gl_pbo_begin_read(1u32, 0i32, 0i32, 2i32, -1i32) == -1i32
+        assert SysC.msys_gl_pbo_begin_read(1u32, 0i32, 0i32, 2i32, 2i32) == -1i32
+        assert SysC.msys_gl_pbo_begin_read(1u32, 0i32, 0i32, 65536i32, 65536i32) == -1i32
+        assert SysC.msys_gl_pbo_map_read(0u32, mut px) == -1i32
+        assert SysC.msys_gl_pbo_map_read(1u32, mut empty) == -1i32
+        assert SysC.msys_gl_pbo_map_read(1u32, mut px) == -1i32
+        assert SysC.msys_gl_read_pixels_sync(0u32, 0i32, 0i32, 2i32, 2i32, mut px) == -1i32
+        assert SysC.msys_gl_read_pixels_sync(0u32, 0i32, 0i32, 0i32, 2i32, mut px) == -1i32
+        assert SysC.msys_gl_read_pixels_sync(0u32, 0i32, 0i32, 4i32, 4i32, mut px) == -1i32
+        assert SysC.msys_gl_read_pbo_rgba8(0u32, 0i32, 0i32, 2i32, 2i32, mut px) == -1i32
+
+        // Buffer range mapping helpers without context and invalid ranges/targets.
+        assert SysC.msys_gl_map_buffer_range(0u32, 0u32, 0i64, 16i64, 1u32) == 0u64
+        assert SysC.msys_gl_map_buffer_range(0u32, 1u32, -1i64, 16i64, 1u32) == 0u64
+        assert SysC.msys_gl_map_buffer_range(0u32, 1u32, 0i64, 0i64, 1u32) == 0u64
+        assert SysC.msys_gl_map_buffer_range(0u32, 1u32, 0i64, 16i64, 0u32) == 0u64
+        assert SysC.msys_gl_map_buffer_range(0x8892u32, 1u32, 0i64, 16i64, 0x00C2u32) == 0u64
+        assert SysC.msys_gl_map_buffer_range(0xDEADu32, 1u32, 0i64, 16i64, 1u32) == 0u64
+        assert SysC.msys_gl_unmap_buffer(0u32, 0u32) == -1i32
+        assert SysC.msys_gl_unmap_buffer(0x8892u32, 1u32) == -1i32
+        assert SysC.msys_gl_unmap_buffer(0xDEADu32, 1u32) == -1i32
+        SysC.msys_gl_flush_mapped_buffer_range(0u32, 0u32, 0i64, 16i64)
+        SysC.msys_gl_flush_mapped_buffer_range(0x8892u32, 1u32, -4i64, 16i64)
+        SysC.msys_gl_flush_mapped_buffer_range(0x8892u32, 1u32, 0i64, 0i64)
+        SysC.msys_gl_flush_mapped_buffer_range(0x8892u32, 1u32, 0i64, 16i64)
+        SysC.msys_gl_flush_mapped_buffer_range(0xDEADu32, 1u32, 0i64, 16i64)
+
+        // Indexed indirect and typed multi-draw helpers without context.
+        let counts: [i32; 2] = [6i32, 12i32]
+        let indices: [u64; 2] = [0u64, 24u64]
+        let base_verts: [i32; 2] = [0i32, 4i32]
+        assert SysC.msys_gl_draw_elements_indirect(1u32, 2u32, 3u32, 4u32, 0x1405u32, 0u64) == 0i32
+        assert SysC.msys_gl_draw_elements_indirect(1u32, 0u32, 3u32, 4u32, 0x1403u32, 2u64) == 0i32
+        assert SysC.msys_gl_draw_elements_indirect(1u32, 2u32, 3u32, 4u32, 0x9999u32, 0u64) == 0i32
+        assert SysC.msys_gl_multi_draw_elements_indirect(1u32, 2u32, 3u32, 4u32, 0x1405u32, 0u64, 2i32, 20i32) == 0i32
+        assert SysC.msys_gl_multi_draw_elements_indirect(1u32, 0u32, 3u32, 4u32, 0x1403u32, 0u64, 0i32, 0i32) == 0i32
+        assert SysC.msys_gl_multi_draw_elements_indirect(1u32, 2u32, 3u32, 4u32, 0x1405u32, 2u64, 1i32, 0i32) == 0i32
+        assert SysC.msys_gl_multi_draw_elements_indirect(1u32, 2u32, 3u32, 4u32, 0x1405u32, 0u64, 1i32, 3i32) == 0i32
+        assert SysC.msys_gl_multi_draw_elements_indirect(1u32, 2u32, 3u32, 4u32, 0x9999u32, 0u64, 1i32, 0i32) == 0i32
+        assert SysC.msys_gl_multi_draw_elements_base_vertex_typed(1u32, 2u32, 4u32, 0x1403u32, counts, indices, base_verts, 2i32) == 0i32
+        assert SysC.msys_gl_multi_draw_elements_base_vertex_typed(1u32, 2u32, 4u32, 0x9999u32, counts, indices, base_verts, 2i32) == 0i32
+
+        // GL_TEXTURE_2D_ARRAY helpers without context and invalid bounds.
+        assert SysC.msys_gl_create_tex2d_array(0i32, 16i32, 4i32, 1i32) == 0u32
+        assert SysC.msys_gl_create_tex2d_array(16i32, 0i32, 4i32, 1i32) == 0u32
+        assert SysC.msys_gl_create_tex2d_array(16i32, 16i32, 0i32, 1i32) == 0u32
+        assert SysC.msys_gl_create_tex2d_array(16i32, 16i32, -1i32, 0i32) == 0u32
+        assert SysC.msys_gl_create_tex2d_array(128i32, 128i32, 8i32, 1i32) == 0u32
+        assert SysC.msys_gl_upload_tex2d_array_layer(0u32, 0i32, 0i32, 0i32, 2i32, 2i32, px) == -1i32
+        assert SysC.msys_gl_upload_tex2d_array_layer(1u32, -1i32, 0i32, 0i32, 2i32, 2i32, px) == -1i32
+        assert SysC.msys_gl_upload_tex2d_array_layer(1u32, 0i32, -1i32, 0i32, 2i32, 2i32, px) == -1i32
+        assert SysC.msys_gl_upload_tex2d_array_layer(1u32, 0i32, 0i32, 0i32, 0i32, 2i32, px) == -1i32
+        assert SysC.msys_gl_upload_tex2d_array_layer(1u32, 0i32, 0i32, 0i32, 4i32, 4i32, px) == -1i32
+        assert SysC.msys_gl_upload_tex2d_array_layer(1u32, 0i32, 0i32, 0i32, 2i32, 2i32, px) == -1i32
+        SysC.msys_gl_bind_tex2d_array_unit(0u32, 1u32)
+        SysC.msys_gl_bind_tex2d_array_unit(0xFFFFFFFFu32, 1u32)
+
+        // Base-instance fallback stays 0 without context.
+        let base_cmd: [u8; 16] = [
+            4u8, 0u8, 0u8, 0u8,
+            1u8, 0u8, 0u8, 0u8,
+            0u8, 0u8, 0u8, 0u8,
+            5u8, 0u8, 0u8, 0u8,
+        ]
+        assert SysC.msys_gl_multi_draw_arrays_fallback(1u32, 4u32, base_cmd, 1i32) == 0i32
     }
 }

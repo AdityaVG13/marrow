@@ -101,7 +101,10 @@ _Static_assert(
 #define GL_PACK_ALIGNMENT 0x0D05u
 
 #define GL_TEXTURE_2D 0x0DE1u
+#define GL_RGBA8 0x8058u
 #define GL_TEXTURE_BINDING_2D 0x8069u
+#define GL_TEXTURE_2D_ARRAY 0x8C1Au
+#define GL_TEXTURE_BINDING_2D_ARRAY 0x8C1Du
 #define GL_TEXTURE_MAG_FILTER 0x2800u
 #define GL_TEXTURE_MIN_FILTER 0x2801u
 #define GL_TEXTURE_WRAP_S 0x2802u
@@ -115,6 +118,7 @@ _Static_assert(
 #define GL_LINEAR_MIPMAP_NEAREST 0x2701
 #define GL_NEAREST_MIPMAP_LINEAR 0x2702
 #define GL_LINEAR_MIPMAP_LINEAR 0x2703
+#define GL_CLAMP_TO_EDGE 0x812F
 
 #define GL_BYTE 0x1400u
 #define GL_UNSIGNED_BYTE 0x1401u
@@ -165,7 +169,17 @@ _Static_assert(
 #define GL_ARRAY_BUFFER_BINDING 0x8894u
 #define GL_ELEMENT_ARRAY_BUFFER_BINDING 0x8895u
 #define GL_STREAM_DRAW 0x88E0u
+#define GL_STREAM_READ 0x88E1u
 #define GL_DYNAMIC_DRAW 0x88E8u
+#define GL_MAP_READ_BIT 0x0001u
+#define GL_TEXTURE_BUFFER 0x8C2Au
+#define GL_TEXTURE_BUFFER_BINDING 0x8C2Au
+#define GL_TRANSFORM_FEEDBACK_BUFFER 0x8C8Eu
+#define GL_TRANSFORM_FEEDBACK_BUFFER_BINDING 0x8C8Fu
+#define GL_COPY_READ_BUFFER 0x8F36u
+#define GL_COPY_WRITE_BUFFER 0x8F37u
+#define GL_SHADER_STORAGE_BUFFER 0x90D2u
+#define GL_SHADER_STORAGE_BUFFER_BINDING 0x90D3u
 #define GL_PIXEL_PACK_BUFFER 0x88EBu
 #define GL_PIXEL_UNPACK_BUFFER 0x88ECu
 #define GL_PIXEL_PACK_BUFFER_BINDING 0x88EDu
@@ -215,6 +229,11 @@ _Static_assert(
 #define MSYS_GL_CAP_BUFFER_STORAGE (1u << 2)
 #define MSYS_GL_CAP_SYNC_OBJECTS (1u << 3)
 #define MSYS_GL_CAP_MULTI_DRAW_ARRAYS (1u << 4)
+#define MSYS_GL_CAP_BASE_INSTANCE (1u << 5)
+#define MSYS_GL_CAP_MAP_BUFFER_RANGE (1u << 6)
+#define MSYS_GL_CAP_DRAW_ELEMENTS_INDIRECT (1u << 7)
+#define MSYS_GL_CAP_MULTI_DRAW_ELEMENTS_INDIRECT (1u << 8)
+#define MSYS_GL_CAP_TEXTURE_2D_ARRAY (1u << 9)
 
 typedef void *(*msys_loader_fn)(const char *name);
 #ifdef _WIN32
@@ -271,6 +290,7 @@ typedef struct MsysGlProcs {
     void (MSYS_GLAPI *Clear)(GLbitfield);
     void (MSYS_GLAPI *PixelStorei)(GLenum, GLint);
     void (MSYS_GLAPI *ReadPixels)(GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void *);
+    void (MSYS_GLAPI *Flush)(void);
 
     void (MSYS_GLAPI *ActiveTexture)(GLenum);
     void (MSYS_GLAPI *GenTextures)(GLsizei, GLuint *);
@@ -279,6 +299,8 @@ typedef struct MsysGlProcs {
     void (MSYS_GLAPI *TexParameteri)(GLenum, GLenum, GLint);
     void (MSYS_GLAPI *TexImage2D)(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void *);
     void (MSYS_GLAPI *TexSubImage2D)(GLenum, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, const void *);
+    void (MSYS_GLAPI *TexImage3D)(GLenum, GLint, GLint, GLsizei, GLsizei, GLsizei, GLint, GLenum, GLenum, const void *);
+    void (MSYS_GLAPI *TexSubImage3D)(GLenum, GLint, GLint, GLint, GLint, GLsizei, GLsizei, GLsizei, GLenum, GLenum, const void *);
     void (MSYS_GLAPI *BindSampler)(GLuint, GLuint);
 
     GLuint (MSYS_GLAPI *CreateShader)(GLenum);
@@ -348,6 +370,8 @@ typedef struct MsysGlProcs {
     void (MSYS_GLAPI *MultiDrawArrays)(GLenum, const GLint *, const GLsizei *, GLsizei);
     void (MSYS_GLAPI *MultiDrawElementsBaseVertex)(GLenum, const GLsizei *, GLenum, const void *const *, GLsizei, const GLint *);
     void (MSYS_GLAPI *MultiDrawArraysIndirect)(GLenum, const void *, GLsizei, GLsizei);
+    void (MSYS_GLAPI *DrawElementsIndirect)(GLenum, GLenum, const void *);
+    void (MSYS_GLAPI *MultiDrawElementsIndirect)(GLenum, GLenum, const void *, GLsizei, GLsizei);
 
     void (MSYS_GLAPI *GenQueries)(GLsizei, GLuint *);
     void (MSYS_GLAPI *BeginQuery)(GLenum, GLuint);
@@ -373,9 +397,44 @@ typedef struct MsysGlProcs {
     uint64_t timer_last_ns;
 } MsysGlProcs;
 
+#define MSYS_GLS_PROGRAM (1u << 0)
+#define MSYS_GLS_VAO (1u << 1)
+#define MSYS_GLS_ARRAY_BUF (1u << 2)
+#define MSYS_GLS_ELEMENT_BUF (1u << 3)
+#define MSYS_GLS_UBO_GENERIC (1u << 4)
+#define MSYS_GLS_UNPACK_BUF (1u << 5)
+#define MSYS_GLS_ACTIVE_UNIT (1u << 6)
+#define MSYS_GLS_DRAW_FBO (1u << 7)
+#define MSYS_GLS_READ_FBO (1u << 8)
+#define MSYS_GLS_VIEWPORT (1u << 9)
+#define MSYS_GLS_SCISSOR_TEST (1u << 10)
+#define MSYS_GLS_BLEND (1u << 11)
+#define MSYS_GLS_BLEND_FUNC (1u << 12)
+#define MSYS_GLS_BLEND_EQ (1u << 13)
+#define MSYS_GLS_DEPTH_TEST (1u << 14)
+#define MSYS_GLS_DEPTH_MASK (1u << 15)
+#define MSYS_GLS_DEPTH_FUNC (1u << 16)
+#define MSYS_GLS_CULL_FACE (1u << 17)
+#define MSYS_GLS_COLOR_MASK (1u << 18)
+#define MSYS_GLS_SRGB (1u << 19)
+#define MSYS_GLS_ALPHA_TEST (1u << 20)
+
 typedef struct MsysGlState {
+    uint32_t saved_mask;
+    uint32_t dirty_mask;
+    uint16_t tex2d_saved_mask;
+    uint16_t tex2d_dirty_mask;
+    uint16_t tex2d_array_saved_mask;
+    uint16_t tex2d_array_dirty_mask;
+    uint16_t sampler_saved_mask;
+    uint16_t sampler_dirty_mask;
+    uint8_t ubo_saved_mask;
+    uint8_t ubo_dirty_mask;
+    uint8_t is_minimal;
+    uint8_t baseline_pending;
     GLint active_texture;
     GLint tex2d[MSYS_GL_TEX_UNITS];
+    GLint tex2d_array[MSYS_GL_TEX_UNITS];
     GLint sampler[MSYS_GL_TEX_UNITS];
     GLint ubo_buf[MSYS_GL_UBO_SLOTS];
     GLint64 ubo_start[MSYS_GL_UBO_SLOTS];
@@ -383,12 +442,12 @@ typedef struct MsysGlState {
     GLint ubo_generic;
     GLint vao;
     GLint array_buf;
+    GLint element_buf;
     GLint unpack_buf;
     GLint program;
     GLint draw_fbo;
     GLint read_fbo;
     GLint viewport[4];
-    GLint scissor_box[4];
     GLboolean scissor_test;
     GLboolean blend;
     GLint blend_src_rgb;
@@ -417,9 +476,33 @@ typedef struct MsysUnpackState {
     GLint skip_images;
 } MsysUnpackState;
 
+typedef struct MsysPackState {
+    GLint pbo;
+    GLint alignment;
+    GLint row_length;
+    GLint skip_rows;
+    GLint skip_pixels;
+} MsysPackState;
+
+typedef struct MsysPboReadRing {
+    GLuint pbo[2];
+    uint64_t fence[2];
+    uint64_t cap[2];
+    int32_t pending_w[2];
+    int32_t pending_h[2];
+    uint64_t pending_bytes[2];
+    int in_flight[2];
+    int read_idx;
+    int write_idx;
+} MsysPboReadRing;
+
 _Static_assert(
     MSYS_GL_TEX_UNITS == 16,
     "MsysGlCache.tex2d_valid_mask requires 16 texture units"
+);
+_Static_assert(
+    MSYS_GL_UBO_SLOTS == 8,
+    "MsysGlState.ubo_dirty_mask requires 8 UBO slots"
 );
 
 #define MSYS_GLC_PROGRAM (1u << 0)
@@ -427,7 +510,7 @@ _Static_assert(
 #define MSYS_GLC_ARRAY_BUF (1u << 2)
 #define MSYS_GLC_ELEMENT_BUF (1u << 3)
 #define MSYS_GLC_ACTIVE_UNIT (1u << 4)
-#define MSYS_GLC_FBO (1u << 5)
+#define MSYS_GLC_DRAW_FBO (1u << 5)
 #define MSYS_GLC_VIEWPORT (1u << 6)
 #define MSYS_GLC_BLEND_ENABLED (1u << 7)
 #define MSYS_GLC_DEPTH_TEST (1u << 8)
@@ -436,29 +519,45 @@ _Static_assert(
 #define MSYS_GLC_SCISSOR_ENABLED (1u << 11)
 #define MSYS_GLC_COLOR_MASK (1u << 12)
 #define MSYS_GLC_BLEND_FUNC (1u << 13)
+#define MSYS_GLC_READ_FBO (1u << 14)
+#define MSYS_GLC_BLEND_EQ (1u << 15)
+#define MSYS_GLC_DEPTH_FUNC (1u << 16)
+#define MSYS_GLC_SRGB (1u << 17)
 
 typedef struct MsysGlCache {
     int32_t enabled;
     uint32_t valid_mask;
+    uint32_t dirty_mask;
     uint16_t tex2d_valid_mask;
+    uint16_t tex2d_dirty_mask;
+    uint16_t tex2d_array_valid_mask;
+    uint16_t tex2d_array_dirty_mask;
+    uint16_t sampler_valid_mask;
     GLuint program;
     GLuint vao;
     GLuint array_buf;
     GLuint element_buf;
     uint32_t active_unit;
     GLuint tex2d[MSYS_GL_TEX_UNITS];
+    GLuint tex2d_array[MSYS_GL_TEX_UNITS];
+    GLuint sampler[MSYS_GL_TEX_UNITS];
     GLuint fbo;
+    GLuint read_fbo;
     GLint viewport[4];
     GLboolean blend_enabled;
     GLboolean depth_test;
     GLboolean depth_mask;
+    GLenum depth_func;
     GLboolean cull_face;
     GLboolean scissor_enabled;
+    GLboolean srgb;
     uint8_t color_mask;
     GLenum blend_src;
     GLenum blend_dst;
     GLenum blend_src_alpha;
     GLenum blend_dst_alpha;
+    GLenum blend_eq_rgb;
+    GLenum blend_eq_alpha;
     uint64_t calls_saved;
     uint64_t calls_issued;
     uint64_t invalidations;
@@ -467,13 +566,33 @@ typedef struct MsysGlCache {
 static MsysGlProcs g_gl;
 static MsysGlCache g_gl_cache = { .enabled = 1 };
 static MsysGlState g_state_stack[MSYS_GL_STATE_STACK];
+static MsysPboReadRing g_pbo_ring;
 static int g_state_depth = 0;
 static int g_state_overflow = 0;
 
-void msys_gl_cache_invalidate(void) {
+static void msys_drain_errors(void);
+uint64_t msys_gl_fence_create(void);
+int32_t msys_gl_fence_wait(uint64_t fence, uint64_t timeout_ns);
+void msys_gl_fence_delete(uint64_t fence);
+
+static int msys_cache_active(void) {
+    return g_gl_cache.enabled != 0 && g_state_depth > 0;
+}
+
+static void msys_cache_clear_valid(void) {
     g_gl_cache.valid_mask = 0u;
     g_gl_cache.tex2d_valid_mask = 0u;
+    g_gl_cache.tex2d_array_valid_mask = 0u;
+    g_gl_cache.sampler_valid_mask = 0u;
+}
+
+void msys_gl_cache_invalidate(void) {
+    msys_cache_clear_valid();
     g_gl_cache.invalidations++;
+}
+
+uint32_t msys_gl_cache_dirty_mask(void) {
+    return g_state_depth > 0 ? g_gl_cache.dirty_mask : 0u;
 }
 
 uint64_t msys_gl_cache_calls_saved(void) {
@@ -494,8 +613,7 @@ void msys_gl_cache_set_enabled(int32_t enabled) {
     int32_t on = enabled != 0 ? 1 : 0;
     if (g_gl_cache.enabled != on) {
         g_gl_cache.enabled = on;
-        g_gl_cache.valid_mask = 0u;
-        g_gl_cache.tex2d_valid_mask = 0u;
+        msys_cache_clear_valid();
         g_gl_cache.invalidations++;
     }
 }
@@ -504,9 +622,331 @@ static GLuint msys_u32_id(GLint v) {
     return v > 0 ? (GLuint)v : 0u;
 }
 
+static uint8_t msys_pack_color_mask(GLboolean r, GLboolean g, GLboolean b, GLboolean a) {
+    return (uint8_t)((r ? 1u : 0u) | (g ? 2u : 0u) | (b ? 4u : 0u) | (a ? 8u : 0u));
+}
+
+static void msys_state_mark_dirty(uint32_t sbits) {
+    if (g_state_depth <= 0) return;
+    MsysGlState *st = &g_state_stack[g_state_depth - 1];
+    st->dirty_mask |= sbits;
+    g_gl_cache.dirty_mask = st->dirty_mask;
+}
+
+static void msys_state_save_slot(uint32_t sbit) {
+    if (g_state_depth <= 0 || !g_gl.ready) return;
+    MsysGlState *st = &g_state_stack[g_state_depth - 1];
+    if ((st->saved_mask & sbit) != 0u) return;
+    int active = msys_cache_active();
+    switch (sbit) {
+        case MSYS_GLS_PROGRAM: {
+            if (active && (g_gl_cache.valid_mask & MSYS_GLC_PROGRAM) != 0u) {
+                st->program = (GLint)g_gl_cache.program;
+            } else {
+                GLint v = 0;
+                if (g_gl.GetIntegerv) g_gl.GetIntegerv(GL_CURRENT_PROGRAM, &v);
+                st->program = v;
+                if (active) {
+                    g_gl_cache.program = msys_u32_id(v);
+                    g_gl_cache.valid_mask |= MSYS_GLC_PROGRAM;
+                }
+            }
+            break;
+        }
+        case MSYS_GLS_VAO: {
+            if (active && (g_gl_cache.valid_mask & MSYS_GLC_VAO) != 0u) {
+                st->vao = (GLint)g_gl_cache.vao;
+            } else {
+                GLint v = 0;
+                if (g_gl.GetIntegerv) g_gl.GetIntegerv(GL_VERTEX_ARRAY_BINDING, &v);
+                st->vao = v;
+                if (active) {
+                    g_gl_cache.vao = msys_u32_id(v);
+                    g_gl_cache.valid_mask |= MSYS_GLC_VAO;
+                }
+            }
+            break;
+        }
+        case MSYS_GLS_ARRAY_BUF: {
+            if (active && (g_gl_cache.valid_mask & MSYS_GLC_ARRAY_BUF) != 0u) {
+                st->array_buf = (GLint)g_gl_cache.array_buf;
+            } else {
+                GLint v = 0;
+                if (g_gl.GetIntegerv) g_gl.GetIntegerv(GL_ARRAY_BUFFER_BINDING, &v);
+                st->array_buf = v;
+                if (active) {
+                    g_gl_cache.array_buf = msys_u32_id(v);
+                    g_gl_cache.valid_mask |= MSYS_GLC_ARRAY_BUF;
+                }
+            }
+            break;
+        }
+        case MSYS_GLS_ELEMENT_BUF: {
+            if (active && (g_gl_cache.valid_mask & MSYS_GLC_ELEMENT_BUF) != 0u) {
+                st->element_buf = (GLint)g_gl_cache.element_buf;
+            } else {
+                GLint v = 0;
+                if (g_gl.GetIntegerv) g_gl.GetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &v);
+                st->element_buf = v;
+                if (active) {
+                    g_gl_cache.element_buf = msys_u32_id(v);
+                    g_gl_cache.valid_mask |= MSYS_GLC_ELEMENT_BUF;
+                }
+            }
+            break;
+        }
+        case MSYS_GLS_UBO_GENERIC: {
+            GLint v = 0;
+            if (g_gl.GetIntegerv) g_gl.GetIntegerv(GL_UNIFORM_BUFFER_BINDING, &v);
+            st->ubo_generic = v;
+            break;
+        }
+        case MSYS_GLS_UNPACK_BUF: {
+            GLint v = 0;
+            if (g_gl.GetIntegerv) g_gl.GetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &v);
+            st->unpack_buf = v;
+            break;
+        }
+        case MSYS_GLS_ACTIVE_UNIT: {
+            if (active && (g_gl_cache.valid_mask & MSYS_GLC_ACTIVE_UNIT) != 0u) {
+                st->active_texture = (GLint)(GL_TEXTURE0 + (GLenum)g_gl_cache.active_unit);
+            } else {
+                GLint v = (GLint)GL_TEXTURE0;
+                if (g_gl.GetIntegerv) g_gl.GetIntegerv(GL_ACTIVE_TEXTURE, &v);
+                if (v < (GLint)GL_TEXTURE0) v = (GLint)GL_TEXTURE0;
+                st->active_texture = v;
+                if (active) {
+                    g_gl_cache.active_unit = (uint32_t)(v - (GLint)GL_TEXTURE0);
+                    g_gl_cache.valid_mask |= MSYS_GLC_ACTIVE_UNIT;
+                }
+            }
+            break;
+        }
+        case MSYS_GLS_DRAW_FBO: {
+            if (active && (g_gl_cache.valid_mask & MSYS_GLC_DRAW_FBO) != 0u) {
+                st->draw_fbo = (GLint)g_gl_cache.fbo;
+            } else {
+                GLint v = 0;
+                if (g_gl.GetIntegerv) g_gl.GetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &v);
+                st->draw_fbo = v;
+                if (active) {
+                    g_gl_cache.fbo = msys_u32_id(v);
+                    g_gl_cache.valid_mask |= MSYS_GLC_DRAW_FBO;
+                }
+            }
+            break;
+        }
+        case MSYS_GLS_READ_FBO: {
+            if (active && (g_gl_cache.valid_mask & MSYS_GLC_READ_FBO) != 0u) {
+                st->read_fbo = (GLint)g_gl_cache.read_fbo;
+            } else {
+                GLint v = 0;
+                if (g_gl.GetIntegerv) g_gl.GetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &v);
+                st->read_fbo = v;
+                if (active) {
+                    g_gl_cache.read_fbo = msys_u32_id(v);
+                    g_gl_cache.valid_mask |= MSYS_GLC_READ_FBO;
+                }
+            }
+            break;
+        }
+        case MSYS_GLS_VIEWPORT: {
+            if (active && (g_gl_cache.valid_mask & MSYS_GLC_VIEWPORT) != 0u) {
+                memcpy(st->viewport, g_gl_cache.viewport, sizeof(st->viewport));
+            } else {
+                GLint vp[4] = { 0, 0, 0, 0 };
+                if (g_gl.GetIntegerv) g_gl.GetIntegerv(GL_VIEWPORT, vp);
+                memcpy(st->viewport, vp, sizeof(st->viewport));
+                if (active) {
+                    memcpy(g_gl_cache.viewport, vp, sizeof(g_gl_cache.viewport));
+                    g_gl_cache.valid_mask |= MSYS_GLC_VIEWPORT;
+                }
+            }
+            break;
+        }
+        case MSYS_GLS_SCISSOR_TEST:
+        case MSYS_GLS_BLEND:
+        case MSYS_GLS_DEPTH_TEST:
+        case MSYS_GLS_CULL_FACE:
+        case MSYS_GLS_SRGB: {
+            GLenum cap = GL_BLEND;
+            uint32_t cbit = MSYS_GLC_BLEND_ENABLED;
+            GLboolean *cslot = &g_gl_cache.blend_enabled;
+            GLboolean *sslot = &st->blend;
+            if (sbit == MSYS_GLS_SCISSOR_TEST) {
+                cap = GL_SCISSOR_TEST;
+                cbit = MSYS_GLC_SCISSOR_ENABLED;
+                cslot = &g_gl_cache.scissor_enabled;
+                sslot = &st->scissor_test;
+            } else if (sbit == MSYS_GLS_DEPTH_TEST) {
+                cap = GL_DEPTH_TEST;
+                cbit = MSYS_GLC_DEPTH_TEST;
+                cslot = &g_gl_cache.depth_test;
+                sslot = &st->depth_test;
+            } else if (sbit == MSYS_GLS_CULL_FACE) {
+                cap = GL_CULL_FACE;
+                cbit = MSYS_GLC_CULL_FACE;
+                cslot = &g_gl_cache.cull_face;
+                sslot = &st->cull_face;
+            } else if (sbit == MSYS_GLS_SRGB) {
+                cap = GL_FRAMEBUFFER_SRGB;
+                cbit = MSYS_GLC_SRGB;
+                cslot = &g_gl_cache.srgb;
+                sslot = &st->srgb;
+            }
+            if (active && (g_gl_cache.valid_mask & cbit) != 0u) {
+                *sslot = *cslot;
+            } else {
+                GLboolean v = (g_gl.IsEnabled && g_gl.IsEnabled(cap)) ? GL_TRUE : GL_FALSE;
+                *sslot = v;
+                if (active) {
+                    *cslot = v;
+                    g_gl_cache.valid_mask |= cbit;
+                }
+            }
+            break;
+        }
+        case MSYS_GLS_BLEND_FUNC: {
+            if (active && (g_gl_cache.valid_mask & MSYS_GLC_BLEND_FUNC) != 0u) {
+                st->blend_src_rgb = (GLint)g_gl_cache.blend_src;
+                st->blend_dst_rgb = (GLint)g_gl_cache.blend_dst;
+                st->blend_src_a = (GLint)g_gl_cache.blend_src_alpha;
+                st->blend_dst_a = (GLint)g_gl_cache.blend_dst_alpha;
+            } else {
+                GLint sr = (GLint)GL_ONE, dr = (GLint)GL_ZERO;
+                GLint sa = (GLint)GL_ONE, da = (GLint)GL_ZERO;
+                if (g_gl.GetIntegerv) {
+                    g_gl.GetIntegerv(GL_BLEND_SRC_RGB, &sr);
+                    g_gl.GetIntegerv(GL_BLEND_DST_RGB, &dr);
+                    g_gl.GetIntegerv(GL_BLEND_SRC_ALPHA, &sa);
+                    g_gl.GetIntegerv(GL_BLEND_DST_ALPHA, &da);
+                }
+                st->blend_src_rgb = sr;
+                st->blend_dst_rgb = dr;
+                st->blend_src_a = sa;
+                st->blend_dst_a = da;
+                if (active && sr >= 0 && dr >= 0 && sa >= 0 && da >= 0) {
+                    g_gl_cache.blend_src = (GLenum)sr;
+                    g_gl_cache.blend_dst = (GLenum)dr;
+                    g_gl_cache.blend_src_alpha = (GLenum)sa;
+                    g_gl_cache.blend_dst_alpha = (GLenum)da;
+                    g_gl_cache.valid_mask |= MSYS_GLC_BLEND_FUNC;
+                }
+            }
+            break;
+        }
+        case MSYS_GLS_BLEND_EQ: {
+            if (active && (g_gl_cache.valid_mask & MSYS_GLC_BLEND_EQ) != 0u) {
+                st->blend_eq_rgb = (GLint)g_gl_cache.blend_eq_rgb;
+                st->blend_eq_a = (GLint)g_gl_cache.blend_eq_alpha;
+            } else {
+                GLint er = (GLint)GL_FUNC_ADD, ea = (GLint)GL_FUNC_ADD;
+                if (g_gl.GetIntegerv) {
+                    g_gl.GetIntegerv(GL_BLEND_EQUATION_RGB, &er);
+                    g_gl.GetIntegerv(GL_BLEND_EQUATION_ALPHA, &ea);
+                }
+                st->blend_eq_rgb = er;
+                st->blend_eq_a = ea;
+                if (active && er > 0 && ea > 0) {
+                    g_gl_cache.blend_eq_rgb = (GLenum)er;
+                    g_gl_cache.blend_eq_alpha = (GLenum)ea;
+                    g_gl_cache.valid_mask |= MSYS_GLC_BLEND_EQ;
+                }
+            }
+            break;
+        }
+        case MSYS_GLS_DEPTH_MASK: {
+            if (active && (g_gl_cache.valid_mask & MSYS_GLC_DEPTH_MASK) != 0u) {
+                st->depth_mask = g_gl_cache.depth_mask;
+            } else {
+                GLboolean dm = GL_TRUE;
+                if (g_gl.GetBooleanv) g_gl.GetBooleanv(GL_DEPTH_WRITEMASK, &dm);
+                dm = dm ? GL_TRUE : GL_FALSE;
+                st->depth_mask = dm;
+                if (active) {
+                    g_gl_cache.depth_mask = dm;
+                    g_gl_cache.valid_mask |= MSYS_GLC_DEPTH_MASK;
+                }
+            }
+            break;
+        }
+        case MSYS_GLS_DEPTH_FUNC: {
+            if (active && (g_gl_cache.valid_mask & MSYS_GLC_DEPTH_FUNC) != 0u) {
+                st->depth_func = (GLint)g_gl_cache.depth_func;
+            } else {
+                GLint df = 0;
+                if (g_gl.GetIntegerv) g_gl.GetIntegerv(GL_DEPTH_FUNC, &df);
+                st->depth_func = df;
+                if (active && df > 0) {
+                    g_gl_cache.depth_func = (GLenum)df;
+                    g_gl_cache.valid_mask |= MSYS_GLC_DEPTH_FUNC;
+                }
+            }
+            break;
+        }
+        case MSYS_GLS_COLOR_MASK: {
+            if (active && (g_gl_cache.valid_mask & MSYS_GLC_COLOR_MASK) != 0u) {
+                uint8_t cm = g_gl_cache.color_mask;
+                st->color_mask[0] = (cm & 1u) ? GL_TRUE : GL_FALSE;
+                st->color_mask[1] = (cm & 2u) ? GL_TRUE : GL_FALSE;
+                st->color_mask[2] = (cm & 4u) ? GL_TRUE : GL_FALSE;
+                st->color_mask[3] = (cm & 8u) ? GL_TRUE : GL_FALSE;
+            } else {
+                GLboolean cm[4] = { GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE };
+                if (g_gl.GetBooleanv) g_gl.GetBooleanv(GL_COLOR_WRITEMASK, cm);
+                for (int k = 0; k < 4; k++) st->color_mask[k] = cm[k] ? GL_TRUE : GL_FALSE;
+                if (active) {
+                    g_gl_cache.color_mask = msys_pack_color_mask(cm[0], cm[1], cm[2], cm[3]);
+                    g_gl_cache.valid_mask |= MSYS_GLC_COLOR_MASK;
+                }
+            }
+            break;
+        }
+        case MSYS_GLS_ALPHA_TEST: {
+            st->alpha_test_checked = GL_FALSE;
+            st->alpha_test = GL_FALSE;
+            if (!g_gl.is_core_profile && g_gl.IsEnabled && g_gl.GetError) {
+                msys_drain_errors();
+                GLboolean at = g_gl.IsEnabled(GL_ALPHA_TEST);
+                if (g_gl.GetError() == GL_NO_ERROR) {
+                    st->alpha_test_checked = GL_TRUE;
+                    st->alpha_test = at ? GL_TRUE : GL_FALSE;
+                } else {
+                    g_gl.is_core_profile = 1;
+                    msys_drain_errors();
+                }
+            }
+            break;
+        }
+        default:
+            return;
+    }
+    st->saved_mask |= sbit;
+}
+
+static void msys_state_save_ubo_slot(uint32_t binding) {
+    if (g_state_depth <= 0 || !g_gl.ready || binding >= (uint32_t)MSYS_GL_UBO_SLOTS) return;
+    MsysGlState *st = &g_state_stack[g_state_depth - 1];
+    uint8_t bit = (uint8_t)(1u << binding);
+    if ((st->ubo_saved_mask & bit) != 0u) return;
+    st->ubo_buf[binding] = 0;
+    st->ubo_start[binding] = 0;
+    st->ubo_size[binding] = 0;
+    if (g_gl.GetIntegeri_v) {
+        g_gl.GetIntegeri_v(GL_UNIFORM_BUFFER_BINDING, (GLuint)binding, &st->ubo_buf[binding]);
+        if (g_gl.GetInteger64i_v) {
+            g_gl.GetInteger64i_v(GL_UNIFORM_BUFFER_START, (GLuint)binding, &st->ubo_start[binding]);
+            g_gl.GetInteger64i_v(GL_UNIFORM_BUFFER_SIZE, (GLuint)binding, &st->ubo_size[binding]);
+        }
+    }
+    st->ubo_saved_mask = (uint8_t)(st->ubo_saved_mask | bit);
+}
+
 static void msys_cache_use_program(GLuint prog) {
     if (!g_gl.ready || !g_gl.UseProgram) return;
-    if (g_gl_cache.enabled &&
+    int active = msys_cache_active();
+    if (g_state_depth > 0) msys_state_save_slot(MSYS_GLS_PROGRAM);
+    if (active &&
         (g_gl_cache.valid_mask & MSYS_GLC_PROGRAM) != 0u &&
         g_gl_cache.program == prog) {
         g_gl_cache.calls_saved++;
@@ -514,24 +954,27 @@ static void msys_cache_use_program(GLuint prog) {
     }
     g_gl.UseProgram(prog);
     g_gl_cache.calls_issued++;
-    if (g_gl_cache.enabled) {
+    if (active) {
         g_gl_cache.program = prog;
         g_gl_cache.valid_mask |= MSYS_GLC_PROGRAM;
     }
+    msys_state_mark_dirty(MSYS_GLS_PROGRAM);
 }
 
 static GLuint msys_cache_current_program(void) {
-    if (g_gl_cache.enabled && (g_gl_cache.valid_mask & MSYS_GLC_PROGRAM) != 0u) {
+    if (msys_cache_active() && (g_gl_cache.valid_mask & MSYS_GLC_PROGRAM) != 0u) {
         return g_gl_cache.program;
     }
     GLint prev = 0;
-    g_gl.GetIntegerv(GL_CURRENT_PROGRAM, &prev);
+    if (g_gl.GetIntegerv) g_gl.GetIntegerv(GL_CURRENT_PROGRAM, &prev);
     return msys_u32_id(prev);
 }
 
 static void msys_cache_bind_vao(GLuint vao) {
     if (!g_gl.ready || !g_gl.BindVertexArray) return;
-    if (g_gl_cache.enabled &&
+    int active = msys_cache_active();
+    if (g_state_depth > 0) msys_state_save_slot(MSYS_GLS_VAO);
+    if (active &&
         (g_gl_cache.valid_mask & MSYS_GLC_VAO) != 0u &&
         g_gl_cache.vao == vao) {
         g_gl_cache.calls_saved++;
@@ -541,42 +984,69 @@ static void msys_cache_bind_vao(GLuint vao) {
     g_gl_cache.calls_issued++;
     /* GL_ELEMENT_ARRAY_BUFFER binding is per-VAO state. */
     g_gl_cache.valid_mask &= ~MSYS_GLC_ELEMENT_BUF;
-    if (g_gl_cache.enabled) {
+    if (active) {
         g_gl_cache.vao = vao;
         g_gl_cache.valid_mask |= MSYS_GLC_VAO;
     }
+    msys_state_mark_dirty(MSYS_GLS_VAO);
 }
 
 static void msys_cache_bind_buffer(GLenum target, GLuint buf) {
     if (!g_gl.ready || !g_gl.BindBuffer) return;
-    uint32_t bit = 0u;
+    int active = msys_cache_active();
+    uint32_t cbit = 0u;
+    uint32_t sbit = 0u;
     GLuint *slot = NULL;
     if (target == GL_ARRAY_BUFFER) {
-        bit = MSYS_GLC_ARRAY_BUF;
+        cbit = MSYS_GLC_ARRAY_BUF;
+        sbit = MSYS_GLS_ARRAY_BUF;
         slot = &g_gl_cache.array_buf;
     } else if (target == GL_ELEMENT_ARRAY_BUFFER) {
-        bit = MSYS_GLC_ELEMENT_BUF;
+        cbit = MSYS_GLC_ELEMENT_BUF;
         slot = &g_gl_cache.element_buf;
+        if (g_state_depth > 0) {
+            MsysGlState *st = &g_state_stack[g_state_depth - 1];
+            msys_state_save_slot(MSYS_GLS_VAO);
+            GLuint cur_vao = msys_u32_id(st->vao);
+            if (active && (g_gl_cache.valid_mask & MSYS_GLC_VAO) != 0u) {
+                cur_vao = g_gl_cache.vao;
+            } else if (g_gl.GetIntegerv && (st->dirty_mask & MSYS_GLS_VAO) != 0u) {
+                GLint v = 0;
+                g_gl.GetIntegerv(GL_VERTEX_ARRAY_BINDING, &v);
+                cur_vao = msys_u32_id(v);
+            }
+            if (cur_vao == msys_u32_id(st->vao) && (cur_vao != 0u || !g_gl.is_core_profile)) {
+                sbit = MSYS_GLS_ELEMENT_BUF;
+            }
+        }
+    } else if (target == GL_UNIFORM_BUFFER) {
+        sbit = MSYS_GLS_UBO_GENERIC;
+    } else if (target == GL_PIXEL_UNPACK_BUFFER) {
+        sbit = MSYS_GLS_UNPACK_BUF;
     }
-    if (bit != 0u && g_gl_cache.enabled &&
-        (g_gl_cache.valid_mask & bit) != 0u &&
+    if (sbit != 0u && g_state_depth > 0) msys_state_save_slot(sbit);
+    if (cbit != 0u && active &&
+        (g_gl_cache.valid_mask & cbit) != 0u &&
         *slot == buf) {
         g_gl_cache.calls_saved++;
         return;
     }
     g_gl.BindBuffer(target, buf);
-    if (bit != 0u) {
+    if (cbit != 0u) {
         g_gl_cache.calls_issued++;
-        if (g_gl_cache.enabled) {
+        if (active) {
             *slot = buf;
-            g_gl_cache.valid_mask |= bit;
+            g_gl_cache.valid_mask |= cbit;
         }
     }
+    if (sbit != 0u) msys_state_mark_dirty(sbit);
 }
 
 static void msys_cache_active_texture(uint32_t unit) {
     if (!g_gl.ready || !g_gl.ActiveTexture) return;
-    if (g_gl_cache.enabled &&
+    int active = msys_cache_active();
+    if (g_state_depth > 0) msys_state_save_slot(MSYS_GLS_ACTIVE_UNIT);
+    if (active &&
         (g_gl_cache.valid_mask & MSYS_GLC_ACTIVE_UNIT) != 0u &&
         g_gl_cache.active_unit == unit) {
         g_gl_cache.calls_saved++;
@@ -584,31 +1054,43 @@ static void msys_cache_active_texture(uint32_t unit) {
     }
     g_gl.ActiveTexture(GL_TEXTURE0 + (GLenum)unit);
     g_gl_cache.calls_issued++;
-    if (g_gl_cache.enabled) {
+    if (active) {
         g_gl_cache.active_unit = unit;
         g_gl_cache.valid_mask |= MSYS_GLC_ACTIVE_UNIT;
     }
+    msys_state_mark_dirty(MSYS_GLS_ACTIVE_UNIT);
 }
 
 static void msys_cache_bind_fbo(GLuint fbo) {
     if (!g_gl.ready || !g_gl.BindFramebuffer) return;
-    if (g_gl_cache.enabled &&
-        (g_gl_cache.valid_mask & MSYS_GLC_FBO) != 0u &&
-        g_gl_cache.fbo == fbo) {
+    int active = msys_cache_active();
+    if (g_state_depth > 0) {
+        msys_state_save_slot(MSYS_GLS_DRAW_FBO);
+        msys_state_save_slot(MSYS_GLS_READ_FBO);
+    }
+    const uint32_t both = MSYS_GLC_DRAW_FBO | MSYS_GLC_READ_FBO;
+    if (active &&
+        (g_gl_cache.valid_mask & both) == both &&
+        g_gl_cache.fbo == fbo &&
+        g_gl_cache.read_fbo == fbo) {
         g_gl_cache.calls_saved++;
         return;
     }
     g_gl.BindFramebuffer(GL_FRAMEBUFFER, fbo);
     g_gl_cache.calls_issued++;
-    if (g_gl_cache.enabled) {
+    if (active) {
         g_gl_cache.fbo = fbo;
-        g_gl_cache.valid_mask |= MSYS_GLC_FBO;
+        g_gl_cache.read_fbo = fbo;
+        g_gl_cache.valid_mask |= both;
     }
+    msys_state_mark_dirty(MSYS_GLS_DRAW_FBO | MSYS_GLS_READ_FBO);
 }
 
 static void msys_cache_viewport(GLint x, GLint y, GLsizei w, GLsizei h) {
     if (!g_gl.ready || !g_gl.Viewport) return;
-    if (g_gl_cache.enabled &&
+    int active = msys_cache_active();
+    if (g_state_depth > 0) msys_state_save_slot(MSYS_GLS_VIEWPORT);
+    if (active &&
         (g_gl_cache.valid_mask & MSYS_GLC_VIEWPORT) != 0u &&
         g_gl_cache.viewport[0] == x &&
         g_gl_cache.viewport[1] == y &&
@@ -619,42 +1101,55 @@ static void msys_cache_viewport(GLint x, GLint y, GLsizei w, GLsizei h) {
     }
     g_gl.Viewport(x, y, w, h);
     g_gl_cache.calls_issued++;
-    if (g_gl_cache.enabled) {
+    if (active) {
         g_gl_cache.viewport[0] = x;
         g_gl_cache.viewport[1] = y;
         g_gl_cache.viewport[2] = (GLint)w;
         g_gl_cache.viewport[3] = (GLint)h;
         g_gl_cache.valid_mask |= MSYS_GLC_VIEWPORT;
     }
+    msys_state_mark_dirty(MSYS_GLS_VIEWPORT);
 }
 
 static void msys_cache_set_cap(GLenum cap, GLboolean on) {
     if (!g_gl.ready) return;
-    uint32_t bit = 0u;
+    int active = msys_cache_active();
+    uint32_t cbit = 0u;
+    uint32_t sbit = 0u;
     GLboolean *slot = NULL;
     switch (cap) {
         case GL_BLEND:
-            bit = MSYS_GLC_BLEND_ENABLED;
+            cbit = MSYS_GLC_BLEND_ENABLED;
+            sbit = MSYS_GLS_BLEND;
             slot = &g_gl_cache.blend_enabled;
             break;
         case GL_DEPTH_TEST:
-            bit = MSYS_GLC_DEPTH_TEST;
+            cbit = MSYS_GLC_DEPTH_TEST;
+            sbit = MSYS_GLS_DEPTH_TEST;
             slot = &g_gl_cache.depth_test;
             break;
         case GL_CULL_FACE:
-            bit = MSYS_GLC_CULL_FACE;
+            cbit = MSYS_GLC_CULL_FACE;
+            sbit = MSYS_GLS_CULL_FACE;
             slot = &g_gl_cache.cull_face;
             break;
         case GL_SCISSOR_TEST:
-            bit = MSYS_GLC_SCISSOR_ENABLED;
+            cbit = MSYS_GLC_SCISSOR_ENABLED;
+            sbit = MSYS_GLS_SCISSOR_TEST;
             slot = &g_gl_cache.scissor_enabled;
+            break;
+        case GL_FRAMEBUFFER_SRGB:
+            cbit = MSYS_GLC_SRGB;
+            sbit = MSYS_GLS_SRGB;
+            slot = &g_gl_cache.srgb;
             break;
         default:
             break;
     }
+    if (sbit != 0u && g_state_depth > 0) msys_state_save_slot(sbit);
     GLboolean norm = on ? GL_TRUE : GL_FALSE;
-    if (bit != 0u && g_gl_cache.enabled &&
-        (g_gl_cache.valid_mask & bit) != 0u &&
+    if (cbit != 0u && active &&
+        (g_gl_cache.valid_mask & cbit) != 0u &&
         *slot == norm) {
         g_gl_cache.calls_saved++;
         return;
@@ -667,10 +1162,91 @@ static void msys_cache_set_cap(GLenum cap, GLboolean on) {
         g_gl.Disable(cap);
     }
     g_gl_cache.calls_issued++;
-    if (bit != 0u && g_gl_cache.enabled) {
+    if (cbit != 0u && active) {
         *slot = norm;
-        g_gl_cache.valid_mask |= bit;
+        g_gl_cache.valid_mask |= cbit;
     }
+    if (sbit != 0u) msys_state_mark_dirty(sbit);
+}
+
+static void msys_cache_depth_mask(GLboolean on) {
+    if (!g_gl.ready || !g_gl.DepthMask) return;
+    int active = msys_cache_active();
+    if (g_state_depth > 0) msys_state_save_slot(MSYS_GLS_DEPTH_MASK);
+    GLboolean norm = on ? GL_TRUE : GL_FALSE;
+    if (active &&
+        (g_gl_cache.valid_mask & MSYS_GLC_DEPTH_MASK) != 0u &&
+        g_gl_cache.depth_mask == norm) {
+        g_gl_cache.calls_saved++;
+        return;
+    }
+    g_gl.DepthMask(norm);
+    g_gl_cache.calls_issued++;
+    if (active) {
+        g_gl_cache.depth_mask = norm;
+        g_gl_cache.valid_mask |= MSYS_GLC_DEPTH_MASK;
+    }
+    msys_state_mark_dirty(MSYS_GLS_DEPTH_MASK);
+}
+
+static void msys_cache_depth_func(GLenum func) {
+    if (!g_gl.ready || !g_gl.DepthFunc) return;
+    int active = msys_cache_active();
+    if (g_state_depth > 0) msys_state_save_slot(MSYS_GLS_DEPTH_FUNC);
+    if (active &&
+        (g_gl_cache.valid_mask & MSYS_GLC_DEPTH_FUNC) != 0u &&
+        g_gl_cache.depth_func == func) {
+        g_gl_cache.calls_saved++;
+        return;
+    }
+    g_gl.DepthFunc(func);
+    g_gl_cache.calls_issued++;
+    if (active) {
+        g_gl_cache.depth_func = func;
+        g_gl_cache.valid_mask |= MSYS_GLC_DEPTH_FUNC;
+    }
+    msys_state_mark_dirty(MSYS_GLS_DEPTH_FUNC);
+}
+
+static void msys_cache_color_mask(GLboolean r, GLboolean g, GLboolean b, GLboolean a) {
+    if (!g_gl.ready || !g_gl.ColorMask) return;
+    int active = msys_cache_active();
+    if (g_state_depth > 0) msys_state_save_slot(MSYS_GLS_COLOR_MASK);
+    uint8_t packed = msys_pack_color_mask(r, g, b, a);
+    if (active &&
+        (g_gl_cache.valid_mask & MSYS_GLC_COLOR_MASK) != 0u &&
+        g_gl_cache.color_mask == packed) {
+        g_gl_cache.calls_saved++;
+        return;
+    }
+    g_gl.ColorMask(r ? GL_TRUE : GL_FALSE, g ? GL_TRUE : GL_FALSE, b ? GL_TRUE : GL_FALSE, a ? GL_TRUE : GL_FALSE);
+    g_gl_cache.calls_issued++;
+    if (active) {
+        g_gl_cache.color_mask = packed;
+        g_gl_cache.valid_mask |= MSYS_GLC_COLOR_MASK;
+    }
+    msys_state_mark_dirty(MSYS_GLS_COLOR_MASK);
+}
+
+static void msys_cache_blend_eq_separate(GLenum mode_rgb, GLenum mode_alpha) {
+    if (!g_gl.ready || !g_gl.BlendEquationSeparate) return;
+    int active = msys_cache_active();
+    if (g_state_depth > 0) msys_state_save_slot(MSYS_GLS_BLEND_EQ);
+    if (active &&
+        (g_gl_cache.valid_mask & MSYS_GLC_BLEND_EQ) != 0u &&
+        g_gl_cache.blend_eq_rgb == mode_rgb &&
+        g_gl_cache.blend_eq_alpha == mode_alpha) {
+        g_gl_cache.calls_saved++;
+        return;
+    }
+    g_gl.BlendEquationSeparate(mode_rgb, mode_alpha);
+    g_gl_cache.calls_issued++;
+    if (active) {
+        g_gl_cache.blend_eq_rgb = mode_rgb;
+        g_gl_cache.blend_eq_alpha = mode_alpha;
+        g_gl_cache.valid_mask |= MSYS_GLC_BLEND_EQ;
+    }
+    msys_state_mark_dirty(MSYS_GLS_BLEND_EQ);
 }
 
 static void msys_cache_blend_func_separate(
@@ -684,7 +1260,9 @@ static void msys_cache_blend_func_separate(
                       src_rgb == src_alpha && dst_rgb == dst_alpha)) {
         return;
     }
-    if (g_gl_cache.enabled &&
+    int active = msys_cache_active();
+    if (g_state_depth > 0) msys_state_save_slot(MSYS_GLS_BLEND_FUNC);
+    if (active &&
         (g_gl_cache.valid_mask & MSYS_GLC_BLEND_FUNC) != 0u &&
         g_gl_cache.blend_src == src_rgb &&
         g_gl_cache.blend_dst == dst_rgb &&
@@ -699,17 +1277,55 @@ static void msys_cache_blend_func_separate(
         g_gl.BlendFunc(src_rgb, dst_rgb);
     }
     g_gl_cache.calls_issued++;
-    if (g_gl_cache.enabled) {
+    if (active) {
         g_gl_cache.blend_src = src_rgb;
         g_gl_cache.blend_dst = dst_rgb;
         g_gl_cache.blend_src_alpha = src_alpha;
         g_gl_cache.blend_dst_alpha = dst_alpha;
         g_gl_cache.valid_mask |= MSYS_GLC_BLEND_FUNC;
     }
+    msys_state_mark_dirty(MSYS_GLS_BLEND_FUNC);
 }
 
 static void msys_cache_blend_func(GLenum src, GLenum dst) {
     msys_cache_blend_func_separate(src, dst, src, dst, 1);
+}
+
+static void msys_state_apply_baseline_if_pending(void) {
+    if (g_state_depth <= 0 || !g_gl.ready) return;
+    MsysGlState *st = &g_state_stack[g_state_depth - 1];
+    if (st->baseline_pending == 0u) return;
+    st->baseline_pending = 0u;
+    /* Apply clean post-processing baseline only to slots not already touched
+     * by the caller since msys_gl_save_state(). */
+    if ((st->saved_mask & MSYS_GLS_SCISSOR_TEST) == 0u) {
+        msys_cache_set_cap(GL_SCISSOR_TEST, GL_FALSE);
+    }
+    if ((st->saved_mask & MSYS_GLS_DEPTH_TEST) == 0u) {
+        msys_cache_set_cap(GL_DEPTH_TEST, GL_FALSE);
+    }
+    if ((st->saved_mask & MSYS_GLS_CULL_FACE) == 0u) {
+        msys_cache_set_cap(GL_CULL_FACE, GL_FALSE);
+    }
+    if ((st->saved_mask & MSYS_GLS_BLEND) == 0u) {
+        msys_cache_set_cap(GL_BLEND, GL_FALSE);
+    }
+    if ((st->saved_mask & MSYS_GLS_SRGB) == 0u) {
+        msys_cache_set_cap(GL_FRAMEBUFFER_SRGB, GL_FALSE);
+    }
+    if ((st->saved_mask & MSYS_GLS_DEPTH_MASK) == 0u) {
+        msys_cache_depth_mask(GL_FALSE);
+    }
+    if ((st->saved_mask & MSYS_GLS_COLOR_MASK) == 0u) {
+        msys_cache_color_mask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    }
+    if (!g_gl.is_core_profile && (st->saved_mask & MSYS_GLS_ALPHA_TEST) == 0u) {
+        msys_state_save_slot(MSYS_GLS_ALPHA_TEST);
+        if (st->alpha_test_checked && st->alpha_test && g_gl.Disable) {
+            g_gl.Disable(GL_ALPHA_TEST);
+            msys_state_mark_dirty(MSYS_GLS_ALPHA_TEST);
+        }
+    }
 }
 
 static size_t msys_clamp_inst_count(size_t data_len, size_t req_count, size_t stride, size_t *bytes_out) {
@@ -860,6 +1476,7 @@ static void *msys_resolve_proc(
 
 int32_t msys_gl_init(uint64_t loader_fn) {
     memset(&g_gl, 0, sizeof(g_gl));
+    memset(&g_pbo_ring, 0, sizeof(g_pbo_ring));
     g_state_depth = 0;
     g_state_overflow = 0;
     {
@@ -967,6 +1584,7 @@ int32_t msys_gl_init(uint64_t loader_fn) {
     LOAD_GL(Clear);
     LOAD_GL(PixelStorei);
     LOAD_GL(ReadPixels);
+    LOAD_GL(Flush);
 
     LOAD_GL(ActiveTexture);
     LOAD_GL(GenTextures);
@@ -975,6 +1593,8 @@ int32_t msys_gl_init(uint64_t loader_fn) {
     LOAD_GL(TexParameteri);
     LOAD_GL(TexImage2D);
     LOAD_GL(TexSubImage2D);
+    LOAD_GL(TexImage3D);
+    LOAD_GL(TexSubImage3D);
     LOAD_GL(BindSampler);
 
     LOAD_GL(CreateShader);
@@ -1044,6 +1664,8 @@ int32_t msys_gl_init(uint64_t loader_fn) {
     LOAD_GL(MultiDrawArrays);
     LOAD_GL(MultiDrawElementsBaseVertex);
     LOAD_GL(MultiDrawArraysIndirect);
+    LOAD_GL(DrawElementsIndirect);
+    LOAD_GL(MultiDrawElementsIndirect);
 
     LOAD_GL(GenQueries);
     LOAD_GL(BeginQuery);
@@ -1101,25 +1723,22 @@ int32_t msys_gl_init(uint64_t loader_fn) {
 
 #undef LOAD_GL
 
-static void msys_set_enabled(GLenum cap, GLboolean on) {
-    if (on) {
-        if (g_gl.Enable) g_gl.Enable(cap);
-    } else if (g_gl.Disable) {
-        g_gl.Disable(cap);
-    }
-}
-
-void msys_gl_save_state(void) {
+static void msys_save_state_impl(uint8_t minimal) {
     if (!g_gl.ready) return;
-    msys_gl_cache_invalidate();
     if (g_state_depth >= MSYS_GL_STATE_STACK) {
         /* Track excess nesting so the matching restore ignores it instead of
          * popping an outer caller's saved frame prematurely. */
         if (g_state_overflow < INT32_MAX) g_state_overflow++;
         return;
     }
+    if (g_state_depth == 0) {
+        /* Entering from external GL (Minecraft): invalidate stale cache. */
+        msys_gl_cache_invalidate();
+    }
     MsysGlState *st = &g_state_stack[g_state_depth++];
     memset(st, 0, sizeof(*st));
+    st->is_minimal = minimal;
+    st->baseline_pending = minimal == 0u ? 1u : 0u;
     st->active_texture = (GLint)GL_TEXTURE0;
     st->blend_src_rgb = (GLint)GL_ONE;
     st->blend_dst_rgb = (GLint)GL_ZERO;
@@ -1130,173 +1749,372 @@ void msys_gl_save_state(void) {
     st->color_mask[1] = GL_TRUE;
     st->color_mask[2] = GL_TRUE;
     st->color_mask[3] = GL_TRUE;
+    g_gl_cache.dirty_mask = 0u;
+    g_gl_cache.tex2d_dirty_mask = 0u;
+    g_gl_cache.tex2d_array_dirty_mask = 0u;
+}
 
-    g_gl.GetIntegerv(GL_ACTIVE_TEXTURE, &st->active_texture);
-    if (g_gl.ActiveTexture) {
-        for (int u = 0; u < g_gl.tex_unit_count; u++) {
-            g_gl.ActiveTexture(GL_TEXTURE0 + (GLenum)u);
-            g_gl.GetIntegerv(GL_TEXTURE_BINDING_2D, &st->tex2d[u]);
-            if (g_gl.BindSampler) {
-                g_gl.GetIntegerv(GL_SAMPLER_BINDING, &st->sampler[u]);
-                if (st->sampler[u] != 0) {
-                    g_gl.BindSampler((GLuint)u, 0);
-                }
-            }
-        }
-        g_gl.ActiveTexture(GL_TEXTURE0);
-    }
+void msys_gl_save_state(void) {
+    msys_save_state_impl(0u);
+}
 
-    if (g_gl.GetIntegeri_v) {
-        for (GLuint i = 0; i < MSYS_GL_UBO_SLOTS; i++) {
-            g_gl.GetIntegeri_v(GL_UNIFORM_BUFFER_BINDING, i, &st->ubo_buf[i]);
-            if (g_gl.GetInteger64i_v) {
-                g_gl.GetInteger64i_v(GL_UNIFORM_BUFFER_START, i, &st->ubo_start[i]);
-                g_gl.GetInteger64i_v(GL_UNIFORM_BUFFER_SIZE, i, &st->ubo_size[i]);
-            }
-        }
-    }
-    g_gl.GetIntegerv(GL_UNIFORM_BUFFER_BINDING, &st->ubo_generic);
-    g_gl.GetIntegerv(GL_VERTEX_ARRAY_BINDING, &st->vao);
-    g_gl.GetIntegerv(GL_ARRAY_BUFFER_BINDING, &st->array_buf);
-    g_gl.GetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &st->unpack_buf);
-    g_gl.GetIntegerv(GL_CURRENT_PROGRAM, &st->program);
-    g_gl.GetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &st->draw_fbo);
-    g_gl.GetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &st->read_fbo);
-    g_gl.GetIntegerv(GL_VIEWPORT, st->viewport);
-    g_gl.GetIntegerv(GL_SCISSOR_BOX, st->scissor_box);
+void msys_gl_save_state_minimal(void) {
+    msys_save_state_impl(1u);
+}
 
-    if (g_gl.IsEnabled) {
-        st->scissor_test = g_gl.IsEnabled(GL_SCISSOR_TEST);
-        st->blend = g_gl.IsEnabled(GL_BLEND);
-        st->depth_test = g_gl.IsEnabled(GL_DEPTH_TEST);
-        st->cull_face = g_gl.IsEnabled(GL_CULL_FACE);
-        st->srgb = g_gl.IsEnabled(GL_FRAMEBUFFER_SRGB);
+static void msys_restore_active_unit(uint32_t unit, int active) {
+    if (!g_gl.ActiveTexture) return;
+    if (active &&
+        (g_gl_cache.valid_mask & MSYS_GLC_ACTIVE_UNIT) != 0u &&
+        g_gl_cache.active_unit == unit) {
+        g_gl_cache.calls_saved++;
+        return;
     }
-    g_gl.GetIntegerv(GL_BLEND_SRC_RGB, &st->blend_src_rgb);
-    g_gl.GetIntegerv(GL_BLEND_DST_RGB, &st->blend_dst_rgb);
-    g_gl.GetIntegerv(GL_BLEND_SRC_ALPHA, &st->blend_src_a);
-    g_gl.GetIntegerv(GL_BLEND_DST_ALPHA, &st->blend_dst_a);
-    g_gl.GetIntegerv(GL_BLEND_EQUATION_RGB, &st->blend_eq_rgb);
-    g_gl.GetIntegerv(GL_BLEND_EQUATION_ALPHA, &st->blend_eq_a);
+    g_gl.ActiveTexture(GL_TEXTURE0 + (GLenum)unit);
+    g_gl_cache.calls_issued++;
+    if (active) {
+        g_gl_cache.active_unit = unit;
+        g_gl_cache.valid_mask |= MSYS_GLC_ACTIVE_UNIT;
+    }
+}
 
-    if (g_gl.GetBooleanv) {
-        g_gl.GetBooleanv(GL_DEPTH_WRITEMASK, &st->depth_mask);
-        g_gl.GetBooleanv(GL_COLOR_WRITEMASK, st->color_mask);
+static void msys_restore_cap(GLenum cap, uint32_t cbit, GLboolean *cslot, GLboolean on, int active) {
+    GLboolean norm = on ? GL_TRUE : GL_FALSE;
+    if (active && (g_gl_cache.valid_mask & cbit) != 0u && *cslot == norm) {
+        g_gl_cache.calls_saved++;
+        return;
     }
-    g_gl.GetIntegerv(GL_DEPTH_FUNC, &st->depth_func);
-
-    if (!g_gl.is_core_profile && g_gl.IsEnabled && g_gl.GetError) {
-        msys_drain_errors();
-        GLboolean at = g_gl.IsEnabled(GL_ALPHA_TEST);
-        if (g_gl.GetError() == GL_NO_ERROR) {
-            st->alpha_test_checked = GL_TRUE;
-            st->alpha_test = at;
-            if (at && g_gl.Disable) g_gl.Disable(GL_ALPHA_TEST);
-        } else {
-            g_gl.is_core_profile = 1;
-            msys_drain_errors();
-        }
+    if (norm) {
+        if (!g_gl.Enable) return;
+        g_gl.Enable(cap);
+    } else {
+        if (!g_gl.Disable) return;
+        g_gl.Disable(cap);
     }
-
-    /* Reset to clean baseline for Marrow post-processing passes. */
-    if (g_gl.Disable) {
-        g_gl.Disable(GL_SCISSOR_TEST);
-        g_gl.Disable(GL_DEPTH_TEST);
-        g_gl.Disable(GL_CULL_FACE);
-        g_gl.Disable(GL_BLEND);
-        g_gl.Disable(GL_FRAMEBUFFER_SRGB);
+    g_gl_cache.calls_issued++;
+    if (active) {
+        *cslot = norm;
+        g_gl_cache.valid_mask |= cbit;
     }
-    if (g_gl.DepthMask) g_gl.DepthMask(GL_FALSE);
-    if (g_gl.ColorMask) g_gl.ColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
 }
 
 void msys_gl_restore_state(void) {
     if (!g_gl.ready) return;
-    msys_gl_cache_invalidate();
     if (g_state_overflow > 0) {
         g_state_overflow--;
         return;
     }
-    if (g_state_depth <= 0) return;
-    const MsysGlState *st = &g_state_stack[--g_state_depth];
+    if (g_state_depth <= 0) {
+        msys_gl_cache_invalidate();
+        return;
+    }
+    const MsysGlState *st = &g_state_stack[g_state_depth - 1];
+    const uint32_t dirty = st->dirty_mask;
+    const uint16_t tex_any = (uint16_t)(st->tex2d_dirty_mask | st->tex2d_array_dirty_mask);
+    const int active = g_gl_cache.enabled != 0;
 
-    if (g_gl.ActiveTexture) {
-        for (int u = 0; u < g_gl.tex_unit_count; u++) {
-            g_gl.ActiveTexture(GL_TEXTURE0 + (GLenum)u);
-            if (g_gl.BindTexture) {
-                g_gl.BindTexture(GL_TEXTURE_2D, msys_u32_id(st->tex2d[u]));
-            }
-            if (g_gl.BindSampler) {
-                g_gl.BindSampler((GLuint)u, msys_u32_id(st->sampler[u]));
+    if (dirty != 0u || tex_any != 0u || st->sampler_dirty_mask != 0u || st->ubo_dirty_mask != 0u) {
+        if (st->sampler_dirty_mask != 0u && g_gl.BindSampler) {
+            for (int u = 0; u < g_gl.tex_unit_count; u++) {
+                uint16_t bit = (uint16_t)(1u << (uint32_t)u);
+                if ((st->sampler_dirty_mask & bit) == 0u) continue;
+                GLuint sid = msys_u32_id(st->sampler[u]);
+                if (!active || (g_gl_cache.sampler_valid_mask & bit) == 0u ||
+                    g_gl_cache.sampler[u] != sid) {
+                    g_gl.BindSampler((GLuint)u, sid);
+                    g_gl_cache.calls_issued++;
+                    if (active) {
+                        g_gl_cache.sampler[u] = sid;
+                        g_gl_cache.sampler_valid_mask = (uint16_t)(g_gl_cache.sampler_valid_mask | bit);
+                    }
+                } else {
+                    g_gl_cache.calls_saved++;
+                }
             }
         }
-        GLenum active = st->active_texture >= (GLint)GL_TEXTURE0
-            ? (GLenum)st->active_texture : GL_TEXTURE0;
-        g_gl.ActiveTexture(active);
-    }
-
-    if (g_gl.BindBufferBase) {
-        for (GLuint i = 0; i < MSYS_GL_UBO_SLOTS; i++) {
-            GLuint buf = msys_u32_id(st->ubo_buf[i]);
-            if (buf != 0u && st->ubo_start[i] >= 0 && st->ubo_size[i] > 0 && g_gl.BindBufferRange) {
-                g_gl.BindBufferRange(
-                    GL_UNIFORM_BUFFER, i, buf,
-                    (GLintptr)st->ubo_start[i], (GLsizeiptr)st->ubo_size[i]
-                );
+        if (tex_any != 0u && g_gl.ActiveTexture && g_gl.BindTexture) {
+            for (int u = 0; u < g_gl.tex_unit_count; u++) {
+                uint16_t bit = (uint16_t)(1u << (uint32_t)u);
+                if ((tex_any & bit) == 0u) continue;
+                msys_restore_active_unit((uint32_t)u, active);
+                if ((st->tex2d_dirty_mask & bit) != 0u) {
+                    GLuint tid = msys_u32_id(st->tex2d[u]);
+                    if (!active || (g_gl_cache.tex2d_valid_mask & bit) == 0u ||
+                        g_gl_cache.tex2d[u] != tid) {
+                        g_gl.BindTexture(GL_TEXTURE_2D, tid);
+                        g_gl_cache.calls_issued++;
+                        if (active) {
+                            g_gl_cache.tex2d[u] = tid;
+                            g_gl_cache.tex2d_valid_mask = (uint16_t)(g_gl_cache.tex2d_valid_mask | bit);
+                        }
+                    } else {
+                        g_gl_cache.calls_saved++;
+                    }
+                }
+                if ((st->tex2d_array_dirty_mask & bit) != 0u) {
+                    GLuint aid = msys_u32_id(st->tex2d_array[u]);
+                    if (!active || (g_gl_cache.tex2d_array_valid_mask & bit) == 0u ||
+                        g_gl_cache.tex2d_array[u] != aid) {
+                        g_gl.BindTexture(GL_TEXTURE_2D_ARRAY, aid);
+                        g_gl_cache.calls_issued++;
+                        if (active) {
+                            g_gl_cache.tex2d_array[u] = aid;
+                            g_gl_cache.tex2d_array_valid_mask = (uint16_t)(g_gl_cache.tex2d_array_valid_mask | bit);
+                        }
+                    } else {
+                        g_gl_cache.calls_saved++;
+                    }
+                }
+            }
+        }
+        if (((dirty & MSYS_GLS_ACTIVE_UNIT) != 0u || tex_any != 0u) && g_gl.ActiveTexture) {
+            uint32_t orig_unit = st->active_texture >= (GLint)GL_TEXTURE0
+                ? (uint32_t)(st->active_texture - (GLint)GL_TEXTURE0) : 0u;
+            msys_restore_active_unit(orig_unit, active);
+        }
+        if (st->ubo_dirty_mask != 0u && g_gl.BindBufferBase) {
+            for (GLuint idx = 0u; idx < (GLuint)MSYS_GL_UBO_SLOTS; idx++) {
+                if ((st->ubo_dirty_mask & (uint8_t)(1u << idx)) == 0u) continue;
+                GLuint ubuf = msys_u32_id(st->ubo_buf[idx]);
+                if (ubuf != 0u && st->ubo_start[idx] >= 0 && st->ubo_size[idx] > 0 && g_gl.BindBufferRange) {
+                    g_gl.BindBufferRange(
+                        GL_UNIFORM_BUFFER, idx, ubuf,
+                        (GLintptr)st->ubo_start[idx], (GLsizeiptr)st->ubo_size[idx]
+                    );
+                } else {
+                    g_gl.BindBufferBase(GL_UNIFORM_BUFFER, idx, ubuf);
+                }
+            }
+        }
+        if ((dirty & MSYS_GLS_UBO_GENERIC) != 0u && g_gl.BindBuffer) {
+            g_gl.BindBuffer(GL_UNIFORM_BUFFER, msys_u32_id(st->ubo_generic));
+        }
+        if ((dirty & MSYS_GLS_VAO) != 0u && g_gl.BindVertexArray) {
+            GLuint orig_vao = msys_u32_id(st->vao);
+            if (!active || (g_gl_cache.valid_mask & MSYS_GLC_VAO) == 0u ||
+                g_gl_cache.vao != orig_vao) {
+                g_gl.BindVertexArray(orig_vao);
+                g_gl_cache.calls_issued++;
+                g_gl_cache.valid_mask &= ~MSYS_GLC_ELEMENT_BUF;
+                if (active) {
+                    g_gl_cache.vao = orig_vao;
+                    g_gl_cache.valid_mask |= MSYS_GLC_VAO;
+                }
             } else {
-                g_gl.BindBufferBase(GL_UNIFORM_BUFFER, i, buf);
+                g_gl_cache.calls_saved++;
             }
         }
-    }
-    if (g_gl.BindBuffer) {
-        g_gl.BindBuffer(GL_UNIFORM_BUFFER, msys_u32_id(st->ubo_generic));
-    }
-    if (g_gl.BindVertexArray) {
-        g_gl.BindVertexArray(msys_u32_id(st->vao));
-    }
-    if (g_gl.BindBuffer) {
-        g_gl.BindBuffer(GL_ARRAY_BUFFER, msys_u32_id(st->array_buf));
-        g_gl.BindBuffer(GL_PIXEL_UNPACK_BUFFER, msys_u32_id(st->unpack_buf));
-    }
-    g_gl.UseProgram(msys_u32_id(st->program));
-    if (g_gl.BindFramebuffer) {
-        g_gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, msys_u32_id(st->draw_fbo));
-        g_gl.BindFramebuffer(GL_READ_FRAMEBUFFER, msys_u32_id(st->read_fbo));
-    }
-    if (g_gl.Viewport && st->viewport[2] >= 0 && st->viewport[3] >= 0) {
-        g_gl.Viewport(st->viewport[0], st->viewport[1], st->viewport[2], st->viewport[3]);
-    }
-    if (g_gl.Scissor && st->scissor_box[2] >= 0 && st->scissor_box[3] >= 0) {
-        g_gl.Scissor(st->scissor_box[0], st->scissor_box[1], st->scissor_box[2], st->scissor_box[3]);
-    }
-
-    msys_set_enabled(GL_SCISSOR_TEST, st->scissor_test);
-    msys_set_enabled(GL_BLEND, st->blend);
-    if (st->blend_src_rgb >= 0 && st->blend_dst_rgb >= 0 &&
-        st->blend_src_a >= 0 && st->blend_dst_a >= 0) {
-        if (g_gl.BlendFuncSeparate) {
-            g_gl.BlendFuncSeparate(
-                (GLenum)st->blend_src_rgb, (GLenum)st->blend_dst_rgb,
-                (GLenum)st->blend_src_a, (GLenum)st->blend_dst_a
-            );
-        } else if (g_gl.BlendFunc) {
-            g_gl.BlendFunc((GLenum)st->blend_src_rgb, (GLenum)st->blend_dst_rgb);
+        if ((dirty & MSYS_GLS_ELEMENT_BUF) != 0u && g_gl.BindBuffer &&
+            (st->vao != 0 || !g_gl.is_core_profile)) {
+            GLuint orig_ebo = msys_u32_id(st->element_buf);
+            if (!active || (g_gl_cache.valid_mask & MSYS_GLC_ELEMENT_BUF) == 0u ||
+                g_gl_cache.element_buf != orig_ebo) {
+                g_gl.BindBuffer(GL_ELEMENT_ARRAY_BUFFER, orig_ebo);
+                g_gl_cache.calls_issued++;
+                if (active) {
+                    g_gl_cache.element_buf = orig_ebo;
+                    g_gl_cache.valid_mask |= MSYS_GLC_ELEMENT_BUF;
+                }
+            } else {
+                g_gl_cache.calls_saved++;
+            }
+        }
+        if ((dirty & MSYS_GLS_ARRAY_BUF) != 0u && g_gl.BindBuffer) {
+            GLuint orig_vbo = msys_u32_id(st->array_buf);
+            if (!active || (g_gl_cache.valid_mask & MSYS_GLC_ARRAY_BUF) == 0u ||
+                g_gl_cache.array_buf != orig_vbo) {
+                g_gl.BindBuffer(GL_ARRAY_BUFFER, orig_vbo);
+                g_gl_cache.calls_issued++;
+                if (active) {
+                    g_gl_cache.array_buf = orig_vbo;
+                    g_gl_cache.valid_mask |= MSYS_GLC_ARRAY_BUF;
+                }
+            } else {
+                g_gl_cache.calls_saved++;
+            }
+        }
+        if ((dirty & MSYS_GLS_UNPACK_BUF) != 0u && g_gl.BindBuffer) {
+            g_gl.BindBuffer(GL_PIXEL_UNPACK_BUFFER, msys_u32_id(st->unpack_buf));
+        }
+        if ((dirty & MSYS_GLS_PROGRAM) != 0u && g_gl.UseProgram) {
+            GLuint orig_prog = msys_u32_id(st->program);
+            if (!active || (g_gl_cache.valid_mask & MSYS_GLC_PROGRAM) == 0u ||
+                g_gl_cache.program != orig_prog) {
+                g_gl.UseProgram(orig_prog);
+                g_gl_cache.calls_issued++;
+                if (active) {
+                    g_gl_cache.program = orig_prog;
+                    g_gl_cache.valid_mask |= MSYS_GLC_PROGRAM;
+                }
+            } else {
+                g_gl_cache.calls_saved++;
+            }
+        }
+        if ((dirty & MSYS_GLS_DRAW_FBO) != 0u && g_gl.BindFramebuffer) {
+            GLuint orig_dfbo = msys_u32_id(st->draw_fbo);
+            if (!active || (g_gl_cache.valid_mask & MSYS_GLC_DRAW_FBO) == 0u ||
+                g_gl_cache.fbo != orig_dfbo) {
+                g_gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, orig_dfbo);
+                g_gl_cache.calls_issued++;
+                if (active) {
+                    g_gl_cache.fbo = orig_dfbo;
+                    g_gl_cache.valid_mask |= MSYS_GLC_DRAW_FBO;
+                }
+            } else {
+                g_gl_cache.calls_saved++;
+            }
+        }
+        if ((dirty & MSYS_GLS_READ_FBO) != 0u && g_gl.BindFramebuffer) {
+            GLuint orig_rfbo = msys_u32_id(st->read_fbo);
+            if (!active || (g_gl_cache.valid_mask & MSYS_GLC_READ_FBO) == 0u ||
+                g_gl_cache.read_fbo != orig_rfbo) {
+                g_gl.BindFramebuffer(GL_READ_FRAMEBUFFER, orig_rfbo);
+                g_gl_cache.calls_issued++;
+                if (active) {
+                    g_gl_cache.read_fbo = orig_rfbo;
+                    g_gl_cache.valid_mask |= MSYS_GLC_READ_FBO;
+                }
+            } else {
+                g_gl_cache.calls_saved++;
+            }
+        }
+        if ((dirty & MSYS_GLS_VIEWPORT) != 0u && g_gl.Viewport &&
+            st->viewport[2] >= 0 && st->viewport[3] >= 0) {
+            if (!active || (g_gl_cache.valid_mask & MSYS_GLC_VIEWPORT) == 0u ||
+                g_gl_cache.viewport[0] != st->viewport[0] ||
+                g_gl_cache.viewport[1] != st->viewport[1] ||
+                g_gl_cache.viewport[2] != st->viewport[2] ||
+                g_gl_cache.viewport[3] != st->viewport[3]) {
+                g_gl.Viewport(st->viewport[0], st->viewport[1], st->viewport[2], st->viewport[3]);
+                g_gl_cache.calls_issued++;
+                if (active) {
+                    memcpy(g_gl_cache.viewport, st->viewport, sizeof(g_gl_cache.viewport));
+                    g_gl_cache.valid_mask |= MSYS_GLC_VIEWPORT;
+                }
+            } else {
+                g_gl_cache.calls_saved++;
+            }
+        }
+        if ((dirty & MSYS_GLS_SCISSOR_TEST) != 0u) {
+            msys_restore_cap(GL_SCISSOR_TEST, MSYS_GLC_SCISSOR_ENABLED, &g_gl_cache.scissor_enabled, st->scissor_test, active);
+        }
+        if ((dirty & MSYS_GLS_BLEND) != 0u) {
+            msys_restore_cap(GL_BLEND, MSYS_GLC_BLEND_ENABLED, &g_gl_cache.blend_enabled, st->blend, active);
+        }
+        if ((dirty & MSYS_GLS_BLEND_FUNC) != 0u &&
+            st->blend_src_rgb >= 0 && st->blend_dst_rgb >= 0 &&
+            st->blend_src_a >= 0 && st->blend_dst_a >= 0) {
+            GLenum sr = (GLenum)st->blend_src_rgb;
+            GLenum dr = (GLenum)st->blend_dst_rgb;
+            GLenum sa = (GLenum)st->blend_src_a;
+            GLenum da = (GLenum)st->blend_dst_a;
+            if (!active || (g_gl_cache.valid_mask & MSYS_GLC_BLEND_FUNC) == 0u ||
+                g_gl_cache.blend_src != sr || g_gl_cache.blend_dst != dr ||
+                g_gl_cache.blend_src_alpha != sa || g_gl_cache.blend_dst_alpha != da) {
+                if (g_gl.BlendFuncSeparate) {
+                    g_gl.BlendFuncSeparate(sr, dr, sa, da);
+                    g_gl_cache.calls_issued++;
+                } else if (g_gl.BlendFunc) {
+                    g_gl.BlendFunc(sr, dr);
+                    g_gl_cache.calls_issued++;
+                }
+                if (active) {
+                    g_gl_cache.blend_src = sr;
+                    g_gl_cache.blend_dst = dr;
+                    g_gl_cache.blend_src_alpha = sa;
+                    g_gl_cache.blend_dst_alpha = da;
+                    g_gl_cache.valid_mask |= MSYS_GLC_BLEND_FUNC;
+                }
+            } else {
+                g_gl_cache.calls_saved++;
+            }
+        }
+        if ((dirty & MSYS_GLS_BLEND_EQ) != 0u &&
+            g_gl.BlendEquationSeparate && st->blend_eq_rgb != 0 && st->blend_eq_a != 0) {
+            GLenum er = (GLenum)st->blend_eq_rgb;
+            GLenum ea = (GLenum)st->blend_eq_a;
+            if (!active || (g_gl_cache.valid_mask & MSYS_GLC_BLEND_EQ) == 0u ||
+                g_gl_cache.blend_eq_rgb != er || g_gl_cache.blend_eq_alpha != ea) {
+                g_gl.BlendEquationSeparate(er, ea);
+                g_gl_cache.calls_issued++;
+                if (active) {
+                    g_gl_cache.blend_eq_rgb = er;
+                    g_gl_cache.blend_eq_alpha = ea;
+                    g_gl_cache.valid_mask |= MSYS_GLC_BLEND_EQ;
+                }
+            } else {
+                g_gl_cache.calls_saved++;
+            }
+        }
+        if ((dirty & MSYS_GLS_DEPTH_TEST) != 0u) {
+            msys_restore_cap(GL_DEPTH_TEST, MSYS_GLC_DEPTH_TEST, &g_gl_cache.depth_test, st->depth_test, active);
+        }
+        if ((dirty & MSYS_GLS_DEPTH_MASK) != 0u && g_gl.DepthMask) {
+            GLboolean dm = st->depth_mask ? GL_TRUE : GL_FALSE;
+            if (!active || (g_gl_cache.valid_mask & MSYS_GLC_DEPTH_MASK) == 0u ||
+                g_gl_cache.depth_mask != dm) {
+                g_gl.DepthMask(dm);
+                g_gl_cache.calls_issued++;
+                if (active) {
+                    g_gl_cache.depth_mask = dm;
+                    g_gl_cache.valid_mask |= MSYS_GLC_DEPTH_MASK;
+                }
+            } else {
+                g_gl_cache.calls_saved++;
+            }
+        }
+        if ((dirty & MSYS_GLS_DEPTH_FUNC) != 0u && g_gl.DepthFunc && st->depth_func != 0) {
+            GLenum df = (GLenum)st->depth_func;
+            if (!active || (g_gl_cache.valid_mask & MSYS_GLC_DEPTH_FUNC) == 0u ||
+                g_gl_cache.depth_func != df) {
+                g_gl.DepthFunc(df);
+                g_gl_cache.calls_issued++;
+                if (active) {
+                    g_gl_cache.depth_func = df;
+                    g_gl_cache.valid_mask |= MSYS_GLC_DEPTH_FUNC;
+                }
+            } else {
+                g_gl_cache.calls_saved++;
+            }
+        }
+        if ((dirty & MSYS_GLS_CULL_FACE) != 0u) {
+            msys_restore_cap(GL_CULL_FACE, MSYS_GLC_CULL_FACE, &g_gl_cache.cull_face, st->cull_face, active);
+        }
+        if ((dirty & MSYS_GLS_COLOR_MASK) != 0u && g_gl.ColorMask) {
+            uint8_t cm = msys_pack_color_mask(st->color_mask[0], st->color_mask[1], st->color_mask[2], st->color_mask[3]);
+            if (!active || (g_gl_cache.valid_mask & MSYS_GLC_COLOR_MASK) == 0u ||
+                g_gl_cache.color_mask != cm) {
+                g_gl.ColorMask(st->color_mask[0], st->color_mask[1], st->color_mask[2], st->color_mask[3]);
+                g_gl_cache.calls_issued++;
+                if (active) {
+                    g_gl_cache.color_mask = cm;
+                    g_gl_cache.valid_mask |= MSYS_GLC_COLOR_MASK;
+                }
+            } else {
+                g_gl_cache.calls_saved++;
+            }
+        }
+        if ((dirty & MSYS_GLS_SRGB) != 0u) {
+            msys_restore_cap(GL_FRAMEBUFFER_SRGB, MSYS_GLC_SRGB, &g_gl_cache.srgb, st->srgb, active);
+        }
+        if ((dirty & MSYS_GLS_ALPHA_TEST) != 0u &&
+            st->alpha_test_checked && st->alpha_test && g_gl.Enable) {
+            g_gl.Enable(GL_ALPHA_TEST);
         }
     }
-    if (g_gl.BlendEquationSeparate && st->blend_eq_rgb != 0 && st->blend_eq_a != 0) {
-        g_gl.BlendEquationSeparate((GLenum)st->blend_eq_rgb, (GLenum)st->blend_eq_a);
-    }
 
-    msys_set_enabled(GL_DEPTH_TEST, st->depth_test);
-    if (g_gl.DepthMask) g_gl.DepthMask(st->depth_mask ? GL_TRUE : GL_FALSE);
-    if (g_gl.DepthFunc && st->depth_func != 0) g_gl.DepthFunc((GLenum)st->depth_func);
-    msys_set_enabled(GL_CULL_FACE, st->cull_face);
-    if (g_gl.ColorMask) {
-        g_gl.ColorMask(st->color_mask[0], st->color_mask[1], st->color_mask[2], st->color_mask[3]);
-    }
-    msys_set_enabled(GL_FRAMEBUFFER_SRGB, st->srgb);
-    if (st->alpha_test_checked && st->alpha_test && g_gl.Enable) {
-        g_gl.Enable(GL_ALPHA_TEST);
+    g_state_depth--;
+    if (g_state_depth == 0) {
+        /* Returning to external GL (Minecraft): invalidate cache. */
+        msys_gl_cache_invalidate();
+        g_gl_cache.dirty_mask = 0u;
+        g_gl_cache.tex2d_dirty_mask = 0u;
+        g_gl_cache.tex2d_array_dirty_mask = 0u;
+    } else {
+        const MsysGlState *outer = &g_state_stack[g_state_depth - 1];
+        g_gl_cache.dirty_mask = outer->dirty_mask;
+        g_gl_cache.tex2d_dirty_mask = outer->tex2d_dirty_mask;
+        g_gl_cache.tex2d_array_dirty_mask = outer->tex2d_array_dirty_mask;
     }
 }
 
@@ -1352,6 +2170,39 @@ static void msys_unpack_restore(const MsysUnpackState *u) {
         g_gl.PixelStorei(GL_UNPACK_SKIP_IMAGES, u->skip_images >= 0 ? u->skip_images : 0);
     }
     if (g_gl.BindBuffer) g_gl.BindBuffer(GL_PIXEL_UNPACK_BUFFER, msys_u32_id(u->pbo));
+}
+
+static void msys_pack_save_reset(MsysPackState *p) {
+    memset(p, 0, sizeof(*p));
+    p->alignment = 4;
+    if (g_gl.GetIntegerv) {
+        g_gl.GetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &p->pbo);
+        g_gl.GetIntegerv(GL_PACK_ALIGNMENT, &p->alignment);
+        g_gl.GetIntegerv(GL_PACK_ROW_LENGTH, &p->row_length);
+        g_gl.GetIntegerv(GL_PACK_SKIP_ROWS, &p->skip_rows);
+        g_gl.GetIntegerv(GL_PACK_SKIP_PIXELS, &p->skip_pixels);
+    }
+    if (g_gl.PixelStorei) {
+        g_gl.PixelStorei(GL_PACK_ALIGNMENT, 1);
+        g_gl.PixelStorei(GL_PACK_ROW_LENGTH, 0);
+        g_gl.PixelStorei(GL_PACK_SKIP_ROWS, 0);
+        g_gl.PixelStorei(GL_PACK_SKIP_PIXELS, 0);
+    }
+}
+
+static void msys_pack_restore(const MsysPackState *p) {
+    if (g_gl.PixelStorei) {
+        GLint safe_align = (p->alignment == 1 || p->alignment == 2 ||
+                            p->alignment == 4 || p->alignment == 8)
+            ? p->alignment : 4;
+        g_gl.PixelStorei(GL_PACK_ALIGNMENT, safe_align);
+        g_gl.PixelStorei(GL_PACK_ROW_LENGTH, p->row_length >= 0 ? p->row_length : 0);
+        g_gl.PixelStorei(GL_PACK_SKIP_ROWS, p->skip_rows >= 0 ? p->skip_rows : 0);
+        g_gl.PixelStorei(GL_PACK_SKIP_PIXELS, p->skip_pixels >= 0 ? p->skip_pixels : 0);
+    }
+    if (g_gl.BindBuffer) {
+        g_gl.BindBuffer(GL_PIXEL_PACK_BUFFER, msys_u32_id(p->pbo));
+    }
 }
 
 int32_t msys_gl_vendor_info(uint8_t *out, size_t out_len) {
@@ -1625,8 +2476,28 @@ void msys_gl_bind_ubo_base(uint32_t binding, uint32_t buf, uint64_t off, uint64_
             off > (uint64_t)PTRDIFF_MAX - size) {
             return;
         }
+        if (g_state_depth > 0) {
+            msys_state_save_slot(MSYS_GLS_UBO_GENERIC);
+            msys_state_save_ubo_slot(binding);
+            msys_state_mark_dirty(MSYS_GLS_UBO_GENERIC);
+            if (binding < (uint32_t)MSYS_GL_UBO_SLOTS) {
+                g_state_stack[g_state_depth - 1].ubo_dirty_mask = (uint8_t)(
+                    g_state_stack[g_state_depth - 1].ubo_dirty_mask | (uint8_t)(1u << binding)
+                );
+            }
+        }
         g_gl.BindBufferRange(GL_UNIFORM_BUFFER, binding, buf, (GLintptr)off, (GLsizeiptr)size);
     } else if (g_gl.BindBufferBase) {
+        if (g_state_depth > 0) {
+            msys_state_save_slot(MSYS_GLS_UBO_GENERIC);
+            msys_state_save_ubo_slot(binding);
+            msys_state_mark_dirty(MSYS_GLS_UBO_GENERIC);
+            if (binding < (uint32_t)MSYS_GL_UBO_SLOTS) {
+                g_state_stack[g_state_depth - 1].ubo_dirty_mask = (uint8_t)(
+                    g_state_stack[g_state_depth - 1].ubo_dirty_mask | (uint8_t)(1u << binding)
+                );
+            }
+        }
         g_gl.BindBufferBase(GL_UNIFORM_BUFFER, binding, buf);
     }
 }
@@ -1677,6 +2548,11 @@ void msys_gl_delete_tex2d(uint32_t tex) {
         if ((g_gl_cache.tex2d_valid_mask & bit) != 0u &&
             g_gl_cache.tex2d[u] == (GLuint)tex) {
             g_gl_cache.tex2d_valid_mask = (uint16_t)(g_gl_cache.tex2d_valid_mask & (uint16_t)~bit);
+            cleared = 1u;
+        }
+        if ((g_gl_cache.tex2d_array_valid_mask & bit) != 0u &&
+            g_gl_cache.tex2d_array[u] == (GLuint)tex) {
+            g_gl_cache.tex2d_array_valid_mask = (uint16_t)(g_gl_cache.tex2d_array_valid_mask & (uint16_t)~bit);
             cleared = 1u;
         }
     }
@@ -1736,27 +2612,166 @@ void msys_gl_upload_sub_tex2d(
     g_gl.BindTexture(GL_TEXTURE_2D, msys_u32_id(prev_tex));
 }
 
-void msys_gl_bind_tex_unit(uint32_t unit, uint32_t tex) {
+uint32_t msys_gl_create_tex2d_array(int32_t w, int32_t h, int32_t layers, int32_t nearest) {
+    if (!g_gl.ready || w <= 0 || h <= 0 || layers <= 0) return 0u;
+    if (!g_gl.GenTextures || !g_gl.BindTexture || !g_gl.TexParameteri ||
+        !g_gl.TexImage3D || !g_gl.DeleteTextures) {
+        return 0u;
+    }
+    GLuint tex = 0u;
+    g_gl.GenTextures(1, &tex);
+    if (tex == 0u) return 0u;
+
+    GLint prev_tex = 0;
+    if (g_gl.GetIntegerv) {
+        g_gl.GetIntegerv(GL_TEXTURE_BINDING_2D_ARRAY, &prev_tex);
+    }
+    MsysUnpackState up;
+    msys_unpack_save_reset(&up);
+
+    msys_drain_errors();
+    g_gl.BindTexture(GL_TEXTURE_2D_ARRAY, tex);
+    GLint filt = nearest != 0 ? GL_NEAREST : GL_LINEAR;
+    g_gl.TexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, filt);
+    g_gl.TexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, filt);
+    g_gl.TexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    g_gl.TexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    g_gl.TexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_BASE_LEVEL, 0);
+    g_gl.TexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAX_LEVEL, 0);
+    g_gl.TexImage3D(
+        GL_TEXTURE_2D_ARRAY, 0, (GLint)GL_RGBA8,
+        (GLsizei)w, (GLsizei)h, (GLsizei)layers, 0,
+        GL_RGBA, GL_UNSIGNED_BYTE, NULL
+    );
+    GLenum err = g_gl.GetError ? g_gl.GetError() : GL_NO_ERROR;
+
+    msys_unpack_restore(&up);
+    g_gl.BindTexture(GL_TEXTURE_2D_ARRAY, msys_u32_id(prev_tex));
+    if (err != GL_NO_ERROR) {
+        g_gl.DeleteTextures(1, &tex);
+        return 0u;
+    }
+    return tex;
+}
+
+int32_t msys_gl_upload_tex2d_array_layer(
+    uint32_t tex, int32_t layer,
+    int32_t x, int32_t y, int32_t w, int32_t h,
+    const uint8_t *rgba, size_t rgba_len
+) {
+    if (!g_gl.ready || tex == 0u || layer < 0 || x < 0 || y < 0 || w <= 0 || h <= 0 || !rgba) {
+        return -1;
+    }
+    if (x > INT32_MAX - w || y > INT32_MAX - h) return -1;
+    if (!g_gl.BindTexture || !g_gl.TexSubImage3D) return -1;
+    uint64_t need = (uint64_t)w * (uint64_t)h * 4u;
+    if (need > (uint64_t)rgba_len) return -1;
+
+    GLint prev_tex = 0;
+    if (g_gl.GetIntegerv) {
+        g_gl.GetIntegerv(GL_TEXTURE_BINDING_2D_ARRAY, &prev_tex);
+    }
+    MsysUnpackState up;
+    msys_unpack_save_reset(&up);
+
+    g_gl.BindTexture(GL_TEXTURE_2D_ARRAY, (GLuint)tex);
+    g_gl.TexSubImage3D(
+        GL_TEXTURE_2D_ARRAY, 0,
+        (GLint)x, (GLint)y, (GLint)layer,
+        (GLsizei)w, (GLsizei)h, 1,
+        GL_RGBA, GL_UNSIGNED_BYTE, rgba
+    );
+
+    msys_unpack_restore(&up);
+    g_gl.BindTexture(GL_TEXTURE_2D_ARRAY, msys_u32_id(prev_tex));
+    return 0;
+}
+
+static void msys_bind_tex_target_unit(GLenum target, uint32_t unit, uint32_t tex) {
     if (!g_gl.ready || unit >= 1024u || !g_gl.ActiveTexture || !g_gl.BindTexture) return;
+    int active = msys_cache_active();
+    int is_array = (target == GL_TEXTURE_2D_ARRAY);
+    GLenum binding_pname = is_array ? GL_TEXTURE_BINDING_2D_ARRAY : GL_TEXTURE_BINDING_2D;
+
     msys_cache_active_texture(unit);
     if (unit < (uint32_t)MSYS_GL_TEX_UNITS) {
         uint16_t bit = (uint16_t)(1u << unit);
-        if (g_gl_cache.enabled &&
-            (g_gl_cache.tex2d_valid_mask & bit) != 0u &&
-            g_gl_cache.tex2d[unit] == (GLuint)tex) {
+        uint16_t *valid_mask = is_array ? &g_gl_cache.tex2d_array_valid_mask : &g_gl_cache.tex2d_valid_mask;
+        uint16_t *cache_dirty = is_array ? &g_gl_cache.tex2d_array_dirty_mask : &g_gl_cache.tex2d_dirty_mask;
+        GLuint *cache_arr = is_array ? g_gl_cache.tex2d_array : g_gl_cache.tex2d;
+        int tracked = (g_state_depth > 0 && unit < (uint32_t)g_gl.tex_unit_count);
+
+        if (tracked) {
+            MsysGlState *st = &g_state_stack[g_state_depth - 1];
+            uint16_t *saved_mask = is_array ? &st->tex2d_array_saved_mask : &st->tex2d_saved_mask;
+            GLint *saved_arr = is_array ? st->tex2d_array : st->tex2d;
+            if ((*saved_mask & bit) == 0u) {
+                if (active && (*valid_mask & bit) != 0u) {
+                    saved_arr[unit] = (GLint)cache_arr[unit];
+                } else {
+                    GLint tv = 0;
+                    if (g_gl.GetIntegerv) g_gl.GetIntegerv(binding_pname, &tv);
+                    saved_arr[unit] = tv;
+                    if (active) {
+                        cache_arr[unit] = msys_u32_id(tv);
+                        *valid_mask = (uint16_t)(*valid_mask | bit);
+                    }
+                }
+                *saved_mask = (uint16_t)(*saved_mask | bit);
+            }
+            if (st->is_minimal == 0u && g_gl.BindSampler) {
+                if ((st->sampler_saved_mask & bit) == 0u) {
+                    if (active && (g_gl_cache.sampler_valid_mask & bit) != 0u) {
+                        st->sampler[unit] = (GLint)g_gl_cache.sampler[unit];
+                    } else {
+                        GLint sv = 0;
+                        if (g_gl.GetIntegerv) g_gl.GetIntegerv(GL_SAMPLER_BINDING, &sv);
+                        st->sampler[unit] = sv;
+                        if (active) {
+                            g_gl_cache.sampler[unit] = msys_u32_id(sv);
+                            g_gl_cache.sampler_valid_mask = (uint16_t)(g_gl_cache.sampler_valid_mask | bit);
+                        }
+                    }
+                    st->sampler_saved_mask = (uint16_t)(st->sampler_saved_mask | bit);
+                }
+                GLuint cur_s = (active && (g_gl_cache.sampler_valid_mask & bit) != 0u)
+                    ? g_gl_cache.sampler[unit] : msys_u32_id(st->sampler[unit]);
+                if (cur_s != 0u) {
+                    g_gl.BindSampler((GLuint)unit, 0u);
+                    if (active) g_gl_cache.sampler[unit] = 0u;
+                    st->sampler_dirty_mask = (uint16_t)(st->sampler_dirty_mask | bit);
+                }
+            }
+        }
+
+        if (active && (*valid_mask & bit) != 0u && cache_arr[unit] == (GLuint)tex) {
             g_gl_cache.calls_saved++;
             return;
         }
-        g_gl.BindTexture(GL_TEXTURE_2D, (GLuint)tex);
+        g_gl.BindTexture(target, (GLuint)tex);
         g_gl_cache.calls_issued++;
-        if (g_gl_cache.enabled) {
-            g_gl_cache.tex2d[unit] = (GLuint)tex;
-            g_gl_cache.tex2d_valid_mask = (uint16_t)(g_gl_cache.tex2d_valid_mask | bit);
+        if (active) {
+            cache_arr[unit] = (GLuint)tex;
+            *valid_mask = (uint16_t)(*valid_mask | bit);
+        }
+        if (tracked) {
+            MsysGlState *st = &g_state_stack[g_state_depth - 1];
+            uint16_t *st_dirty = is_array ? &st->tex2d_array_dirty_mask : &st->tex2d_dirty_mask;
+            *st_dirty = (uint16_t)(*st_dirty | bit);
+            *cache_dirty = *st_dirty;
         }
         return;
     }
-    g_gl.BindTexture(GL_TEXTURE_2D, (GLuint)tex);
+    g_gl.BindTexture(target, (GLuint)tex);
     g_gl_cache.calls_issued++;
+}
+
+void msys_gl_bind_tex_unit(uint32_t unit, uint32_t tex) {
+    msys_bind_tex_target_unit(GL_TEXTURE_2D, unit, tex);
+}
+
+void msys_gl_bind_tex2d_array_unit(uint32_t unit, uint32_t tex) {
+    msys_bind_tex_target_unit(GL_TEXTURE_2D_ARRAY, unit, tex);
 }
 
 uint32_t msys_gl_create_fbo(uint32_t color0, uint32_t color1, uint32_t color2, uint32_t depth) {
@@ -1809,9 +2824,18 @@ uint32_t msys_gl_create_fbo(uint32_t color0, uint32_t color1, uint32_t color2, u
 
 void msys_gl_delete_fbo(uint32_t fbo) {
     if (!g_gl.ready || fbo == 0u || !g_gl.DeleteFramebuffers) return;
-    if ((g_gl_cache.valid_mask & MSYS_GLC_FBO) != 0u &&
+    uint32_t cleared = 0u;
+    if ((g_gl_cache.valid_mask & MSYS_GLC_DRAW_FBO) != 0u &&
         g_gl_cache.fbo == (GLuint)fbo) {
-        g_gl_cache.valid_mask &= ~MSYS_GLC_FBO;
+        g_gl_cache.valid_mask &= ~MSYS_GLC_DRAW_FBO;
+        cleared = 1u;
+    }
+    if ((g_gl_cache.valid_mask & MSYS_GLC_READ_FBO) != 0u &&
+        g_gl_cache.read_fbo == (GLuint)fbo) {
+        g_gl_cache.valid_mask &= ~MSYS_GLC_READ_FBO;
+        cleared = 1u;
+    }
+    if (cleared != 0u) {
         g_gl_cache.invalidations++;
     }
     g_gl.DeleteFramebuffers(1, &fbo);
@@ -1941,6 +2965,7 @@ void msys_gl_draw_fullscreen(uint32_t vao) {
         if (vao == 0) return;
     }
     msys_cache_bind_vao((GLuint)vao);
+    msys_state_apply_baseline_if_pending();
     g_gl.DrawArrays(GL_TRIANGLES, 0, 3);
 }
 
@@ -1957,6 +2982,7 @@ void msys_gl_draw_fullscreen_blended(
     }
     msys_gl_set_blend(1, src_rgb, dst_rgb, src_alpha, dst_alpha);
     msys_cache_bind_vao((GLuint)vao);
+    msys_state_apply_baseline_if_pending();
     g_gl.DrawArrays(GL_TRIANGLES, 0, 3);
 }
 
@@ -2027,6 +3053,7 @@ void msys_gl_draw_ui_instanced(
     msys_cache_set_cap(GL_BLEND, GL_TRUE);
     msys_cache_blend_func(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     msys_cache_bind_vao((GLuint)vao);
+    msys_state_apply_baseline_if_pending();
     g_gl.DrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, (GLsizei)draw_count);
 }
 
@@ -2091,28 +3118,23 @@ void msys_gl_draw_beams_instanced(
 
     msys_gl_save_state();
 
-    if (g_gl.Enable) g_gl.Enable(GL_DEPTH_TEST);
-    if (g_gl.DepthFunc) g_gl.DepthFunc(GL_LEQUAL);
-    if (g_gl.DepthMask) g_gl.DepthMask(GL_FALSE);
-    if (g_gl.Disable) g_gl.Disable(GL_CULL_FACE);
-    if (g_gl.Enable) g_gl.Enable(GL_BLEND);
-    if (g_gl.BlendEquationSeparate) {
-        g_gl.BlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
-    }
+    msys_cache_set_cap(GL_DEPTH_TEST, GL_TRUE);
+    msys_cache_depth_func(GL_LEQUAL);
+    msys_cache_depth_mask(GL_FALSE);
+    msys_cache_set_cap(GL_CULL_FACE, GL_FALSE);
+    msys_cache_set_cap(GL_BLEND, GL_TRUE);
+    msys_cache_blend_eq_separate(GL_FUNC_ADD, GL_FUNC_ADD);
     GLenum dst = additive != 0 ? GL_ONE : GL_ONE_MINUS_SRC_ALPHA;
-    if (g_gl.BlendFuncSeparate) {
-        g_gl.BlendFuncSeparate(GL_SRC_ALPHA, dst, GL_SRC_ALPHA, dst);
-    } else if (g_gl.BlendFunc) {
-        g_gl.BlendFunc(GL_SRC_ALPHA, dst);
-    }
+    msys_cache_blend_func(GL_SRC_ALPHA, dst);
 
-    g_gl.BindBuffer(GL_ARRAY_BUFFER, inst_vbo);
+    msys_cache_bind_buffer(GL_ARRAY_BUFFER, (GLuint)inst_vbo);
     g_gl.BufferData(GL_ARRAY_BUFFER, (GLsizeiptr)bytes, data, GL_STREAM_DRAW);
-    if (ubo_buf != 0 && g_gl.BindBufferBase) {
-        g_gl.BindBufferBase(GL_UNIFORM_BUFFER, 7u, ubo_buf);
+    if (ubo_buf != 0u) {
+        msys_gl_bind_ubo_base(7u, ubo_buf, 0u, 0u);
     }
-    g_gl.UseProgram(prog);
-    g_gl.BindVertexArray(vao);
+    msys_cache_use_program((GLuint)prog);
+    msys_cache_bind_vao((GLuint)vao);
+    msys_state_apply_baseline_if_pending();
     g_gl.DrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, (GLsizei)draw_count);
 
     msys_gl_restore_state();
@@ -2233,35 +3255,29 @@ void msys_gl_draw_meshes_instanced(
 
     msys_gl_save_state();
 
-    if (g_gl.Enable) g_gl.Enable(GL_DEPTH_TEST);
-    if (g_gl.DepthFunc) g_gl.DepthFunc(GL_LEQUAL);
-    if (g_gl.DepthMask) g_gl.DepthMask(GL_TRUE);
-    if (g_gl.Enable) g_gl.Enable(GL_CULL_FACE);
-    if (g_gl.Disable) g_gl.Disable(GL_BLEND);
+    msys_cache_set_cap(GL_DEPTH_TEST, GL_TRUE);
+    msys_cache_depth_func(GL_LEQUAL);
+    msys_cache_depth_mask(GL_TRUE);
+    msys_cache_set_cap(GL_CULL_FACE, GL_TRUE);
+    msys_cache_set_cap(GL_BLEND, GL_FALSE);
 
-    g_gl.BindBuffer(GL_ARRAY_BUFFER, inst_vbo);
+    msys_cache_bind_buffer(GL_ARRAY_BUFFER, (GLuint)inst_vbo);
     g_gl.BufferData(GL_ARRAY_BUFFER, (GLsizeiptr)bytes, inst_data, GL_STREAM_DRAW);
-    if (ubo_buf != 0 && g_gl.BindBufferBase) {
-        g_gl.BindBufferBase(GL_UNIFORM_BUFFER, 7u, ubo_buf);
+    if (ubo_buf != 0u) {
+        msys_gl_bind_ubo_base(7u, ubo_buf, 0u, 0u);
     }
-    if (bone_ubo_buf != 0 && g_gl.BindBufferBase) {
-        g_gl.BindBufferBase(GL_UNIFORM_BUFFER, 6u, bone_ubo_buf);
-    }
-
-    if (g_gl.ActiveTexture && g_gl.BindTexture) {
-        const GLuint texs[3] = { atlas_tex, mat_lut_tex, lightmap_tex };
-        for (GLuint u = 0; u < 3u; u++) {
-            g_gl.ActiveTexture(GL_TEXTURE0 + u);
-            g_gl.BindTexture(GL_TEXTURE_2D, texs[u]);
-            if (g_gl.BindSampler) {
-                g_gl.BindSampler(u, 0);
-            }
-        }
-        g_gl.ActiveTexture(GL_TEXTURE0);
+    if (bone_ubo_buf != 0u) {
+        msys_gl_bind_ubo_base(6u, bone_ubo_buf, 0u, 0u);
     }
 
-    g_gl.UseProgram(prog);
-    g_gl.BindVertexArray(vao);
+    msys_gl_bind_tex_unit(0u, atlas_tex);
+    msys_gl_bind_tex_unit(1u, mat_lut_tex);
+    msys_gl_bind_tex_unit(2u, lightmap_tex);
+    msys_cache_active_texture(0u);
+
+    msys_cache_use_program((GLuint)prog);
+    msys_cache_bind_vao((GLuint)vao);
+    msys_state_apply_baseline_if_pending();
     g_gl.DrawElementsInstanced(
         GL_TRIANGLES, (GLsizei)idx_count, GL_UNSIGNED_INT, (const void *)0, (GLsizei)draw_count
     );
@@ -2330,46 +3346,35 @@ void msys_gl_draw_particles_instanced(
 
     msys_gl_save_state();
 
-    if (g_gl.Enable) g_gl.Enable(GL_DEPTH_TEST);
-    if (g_gl.DepthFunc) g_gl.DepthFunc(GL_LEQUAL);
-    if (g_gl.Disable) g_gl.Disable(GL_CULL_FACE);
+    msys_cache_set_cap(GL_DEPTH_TEST, GL_TRUE);
+    msys_cache_depth_func(GL_LEQUAL);
+    msys_cache_set_cap(GL_CULL_FACE, GL_FALSE);
     if (blend_mode == 0u) {
-        if (g_gl.DepthMask) g_gl.DepthMask(GL_TRUE);
-        if (g_gl.Disable) g_gl.Disable(GL_BLEND);
+        msys_cache_depth_mask(GL_TRUE);
+        msys_cache_set_cap(GL_BLEND, GL_FALSE);
     } else {
-        if (g_gl.DepthMask) g_gl.DepthMask(GL_FALSE);
-        if (g_gl.Enable) g_gl.Enable(GL_BLEND);
-        if (g_gl.BlendEquationSeparate) {
-            g_gl.BlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
-        }
+        msys_cache_depth_mask(GL_FALSE);
+        msys_cache_set_cap(GL_BLEND, GL_TRUE);
+        msys_cache_blend_eq_separate(GL_FUNC_ADD, GL_FUNC_ADD);
         /* blend_mode 2 (Additive) receives premultiplied vec4(rgb * a, a) from
          * FSH_PARTICLE; use GL_ONE / GL_ONE so alpha attenuates once instead of
          * twice and preserves additive energy cleanly. */
         GLenum src = (blend_mode == 2u) ? GL_ONE : GL_SRC_ALPHA;
         GLenum dst = (blend_mode == 2u) ? GL_ONE : GL_ONE_MINUS_SRC_ALPHA;
-        if (g_gl.BlendFuncSeparate) {
-            g_gl.BlendFuncSeparate(src, dst, src, dst);
-        } else if (g_gl.BlendFunc) {
-            g_gl.BlendFunc(src, dst);
-        }
+        msys_cache_blend_func(src, dst);
     }
 
-    g_gl.BindBuffer(GL_ARRAY_BUFFER, inst_vbo);
+    msys_cache_bind_buffer(GL_ARRAY_BUFFER, (GLuint)inst_vbo);
     g_gl.BufferData(GL_ARRAY_BUFFER, (GLsizeiptr)bytes, data, GL_STREAM_DRAW);
-    if (ubo_buf != 0 && g_gl.BindBufferBase) {
-        g_gl.BindBufferBase(GL_UNIFORM_BUFFER, 7u, ubo_buf);
+    if (ubo_buf != 0u) {
+        msys_gl_bind_ubo_base(7u, ubo_buf, 0u, 0u);
     }
 
-    if (g_gl.ActiveTexture && g_gl.BindTexture) {
-        g_gl.ActiveTexture(GL_TEXTURE0);
-        g_gl.BindTexture(GL_TEXTURE_2D, atlas_tex);
-        if (g_gl.BindSampler) {
-            g_gl.BindSampler(0, 0);
-        }
-    }
+    msys_gl_bind_tex_unit(0u, atlas_tex);
 
-    g_gl.UseProgram(prog);
-    g_gl.BindVertexArray(vao);
+    msys_cache_use_program((GLuint)prog);
+    msys_cache_bind_vao((GLuint)vao);
+    msys_state_apply_baseline_if_pending();
     g_gl.DrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, (GLsizei)draw_count);
 
     msys_gl_restore_state();
@@ -2454,38 +3459,26 @@ void msys_gl_draw_chunk_quads(
 
     msys_gl_save_state();
 
-    if (g_gl.Enable) g_gl.Enable(GL_DEPTH_TEST);
-    if (g_gl.DepthFunc) g_gl.DepthFunc(GL_LEQUAL);
-    if (g_gl.Enable) g_gl.Enable(GL_CULL_FACE);
+    msys_cache_set_cap(GL_DEPTH_TEST, GL_TRUE);
+    msys_cache_depth_func(GL_LEQUAL);
+    msys_cache_set_cap(GL_CULL_FACE, GL_TRUE);
     if (pass == 2u) {
-        if (g_gl.DepthMask) g_gl.DepthMask(GL_FALSE);
-        if (g_gl.Enable) g_gl.Enable(GL_BLEND);
-        if (g_gl.BlendEquationSeparate) {
-            g_gl.BlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
-        }
-        if (g_gl.BlendFuncSeparate) {
-            g_gl.BlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-        } else if (g_gl.BlendFunc) {
-            g_gl.BlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-        }
+        msys_cache_depth_mask(GL_FALSE);
+        msys_cache_set_cap(GL_BLEND, GL_TRUE);
+        msys_cache_blend_eq_separate(GL_FUNC_ADD, GL_FUNC_ADD);
+        msys_cache_blend_func(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     } else {
-        if (g_gl.DepthMask) g_gl.DepthMask(GL_TRUE);
-        if (g_gl.Disable) g_gl.Disable(GL_BLEND);
+        msys_cache_depth_mask(GL_TRUE);
+        msys_cache_set_cap(GL_BLEND, GL_FALSE);
     }
 
-    if (ubo_buf != 0 && g_gl.BindBufferBase) {
-        g_gl.BindBufferBase(GL_UNIFORM_BUFFER, 7u, ubo_buf);
+    if (ubo_buf != 0u) {
+        msys_gl_bind_ubo_base(7u, ubo_buf, 0u, 0u);
     }
 
-    if (g_gl.ActiveTexture && g_gl.BindTexture) {
-        g_gl.ActiveTexture(GL_TEXTURE0);
-        g_gl.BindTexture(GL_TEXTURE_2D, atlas_tex);
-        if (g_gl.BindSampler) {
-            g_gl.BindSampler(0, 0);
-        }
-    }
+    msys_gl_bind_tex_unit(0u, atlas_tex);
 
-    g_gl.UseProgram(prog);
+    msys_cache_use_program((GLuint)prog);
     GLint loc_origin = msys_uniform_loc(prog, (const uint8_t *)"uChunkOrigin", 12u);
     if (loc_origin >= 0) {
         if (g_gl.Uniform4f) {
@@ -2503,13 +3496,51 @@ void msys_gl_draw_chunk_quads(
         }
     }
 
-    g_gl.BindVertexArray(vao);
+    msys_cache_bind_vao((GLuint)vao);
+    msys_state_apply_baseline_if_pending();
     g_gl.DrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, (GLsizei)draw_count);
 
     msys_gl_restore_state();
 }
 
-int32_t msys_gl_read_pbo_rgba8(
+int32_t msys_gl_pbo_begin_read(uint32_t pbo, int32_t x, int32_t y, int32_t w, int32_t h) {
+    if (!g_gl.ready || pbo == 0u || w <= 0 || h <= 0) return -1;
+    if (!g_gl.BindBuffer || !g_gl.ReadPixels) return -1;
+    uint64_t need64 = (uint64_t)w * (uint64_t)h * 4u;
+    if (need64 > (uint64_t)INT32_MAX || need64 > (uint64_t)PTRDIFF_MAX) return -1;
+
+    MsysPackState ps;
+    msys_pack_save_reset(&ps);
+    g_gl.BindBuffer(GL_PIXEL_PACK_BUFFER, (GLuint)pbo);
+    g_gl.ReadPixels((GLint)x, (GLint)y, (GLsizei)w, (GLsizei)h, GL_RGBA, GL_UNSIGNED_BYTE, (void *)0);
+    msys_pack_restore(&ps);
+    return 0;
+}
+
+int32_t msys_gl_pbo_map_read(uint32_t pbo, uint8_t *dst_ptr, size_t dst_len) {
+    if (!g_gl.ready || pbo == 0u || !dst_ptr || dst_len == 0u) return -1;
+    if (dst_len > (size_t)INT32_MAX || dst_len > (size_t)PTRDIFF_MAX) return -1;
+    if (!g_gl.BindBuffer || !g_gl.MapBufferRange || !g_gl.UnmapBuffer) return -1;
+
+    GLint prev_pbo = 0;
+    if (g_gl.GetIntegerv) {
+        g_gl.GetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &prev_pbo);
+    }
+    g_gl.BindBuffer(GL_PIXEL_PACK_BUFFER, (GLuint)pbo);
+    const void *mapped = g_gl.MapBufferRange(
+        GL_PIXEL_PACK_BUFFER, (GLintptr)0, (GLsizeiptr)dst_len, GL_MAP_READ_BIT
+    );
+    if (!mapped) {
+        g_gl.BindBuffer(GL_PIXEL_PACK_BUFFER, msys_u32_id(prev_pbo));
+        return -1;
+    }
+    memcpy(dst_ptr, mapped, dst_len);
+    GLboolean unmap_ok = g_gl.UnmapBuffer(GL_PIXEL_PACK_BUFFER);
+    g_gl.BindBuffer(GL_PIXEL_PACK_BUFFER, msys_u32_id(prev_pbo));
+    return unmap_ok != GL_FALSE ? (int32_t)dst_len : -1;
+}
+
+int32_t msys_gl_read_pixels_sync(
     uint32_t fbo, int32_t x, int32_t y, int32_t w, int32_t h,
     uint8_t *out, size_t out_len
 ) {
@@ -2518,39 +3549,120 @@ int32_t msys_gl_read_pbo_rgba8(
     uint64_t need64 = (uint64_t)w * (uint64_t)h * 4u;
     if (need64 > (uint64_t)INT32_MAX || need64 > (uint64_t)out_len) return -1;
 
-    GLint prev_read = 0, prev_pbo = 0, align = 4, row_len = 0, skip_r = 0, skip_p = 0;
-    g_gl.GetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prev_read);
-    g_gl.GetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &prev_pbo);
-    g_gl.GetIntegerv(GL_PACK_ALIGNMENT, &align);
-    g_gl.GetIntegerv(GL_PACK_ROW_LENGTH, &row_len);
-    g_gl.GetIntegerv(GL_PACK_SKIP_ROWS, &skip_r);
-    g_gl.GetIntegerv(GL_PACK_SKIP_PIXELS, &skip_p);
-
-    g_gl.BindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
-    if (g_gl.BindBuffer) g_gl.BindBuffer(GL_PIXEL_PACK_BUFFER, 0);
-    if (g_gl.PixelStorei) {
-        g_gl.PixelStorei(GL_PACK_ALIGNMENT, 1);
-        g_gl.PixelStorei(GL_PACK_ROW_LENGTH, 0);
-        g_gl.PixelStorei(GL_PACK_SKIP_ROWS, 0);
-        g_gl.PixelStorei(GL_PACK_SKIP_PIXELS, 0);
+    GLint prev_read = 0;
+    if (g_gl.GetIntegerv) {
+        g_gl.GetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prev_read);
     }
-
-    g_gl.ReadPixels(x, y, w, h, GL_RGBA, GL_UNSIGNED_BYTE, out);
-
-    if (g_gl.PixelStorei) {
-        GLint safe_align = (align == 1 || align == 2 || align == 4 || align == 8) ? align : 4;
-        g_gl.PixelStorei(GL_PACK_ALIGNMENT, safe_align);
-        g_gl.PixelStorei(GL_PACK_ROW_LENGTH, row_len >= 0 ? row_len : 0);
-        g_gl.PixelStorei(GL_PACK_SKIP_ROWS, skip_r >= 0 ? skip_r : 0);
-        g_gl.PixelStorei(GL_PACK_SKIP_PIXELS, skip_p >= 0 ? skip_p : 0);
-    }
-    if (g_gl.BindBuffer) g_gl.BindBuffer(GL_PIXEL_PACK_BUFFER, msys_u32_id(prev_pbo));
+    MsysPackState ps;
+    msys_pack_save_reset(&ps);
+    g_gl.BindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)fbo);
+    if (g_gl.BindBuffer) g_gl.BindBuffer(GL_PIXEL_PACK_BUFFER, 0u);
+    g_gl.ReadPixels((GLint)x, (GLint)y, (GLsizei)w, (GLsizei)h, GL_RGBA, GL_UNSIGNED_BYTE, out);
+    msys_pack_restore(&ps);
     g_gl.BindFramebuffer(GL_READ_FRAMEBUFFER, msys_u32_id(prev_read));
     return (int32_t)need64;
 }
 
+int32_t msys_gl_read_pbo_rgba8(
+    uint32_t fbo, int32_t x, int32_t y, int32_t w, int32_t h,
+    uint8_t *out, size_t out_len
+) {
+    if (!g_gl.ready || !out || w <= 0 || h <= 0) return -1;
+    if (!g_gl.BindFramebuffer || !g_gl.ReadPixels || !g_gl.GenBuffers ||
+        !g_gl.BindBuffer || !g_gl.BufferData || !g_gl.MapBufferRange ||
+        !g_gl.UnmapBuffer) {
+        return -1;
+    }
+    uint64_t need64 = (uint64_t)w * (uint64_t)h * 4u;
+    if (need64 > (uint64_t)INT32_MAX || need64 > (uint64_t)PTRDIFF_MAX ||
+        need64 > (uint64_t)out_len) {
+        return -1;
+    }
+
+    int32_t got = 0;
+    int r_idx = g_pbo_ring.read_idx & 1;
+    if (g_pbo_ring.in_flight[r_idx]) {
+        int slot_ready = 0;
+        if (g_pbo_ring.fence[r_idx] != 0u) {
+            int32_t wr = msys_gl_fence_wait(g_pbo_ring.fence[r_idx], 0u);
+            if (wr > 0) {
+                msys_gl_fence_delete(g_pbo_ring.fence[r_idx]);
+                g_pbo_ring.fence[r_idx] = 0u;
+                slot_ready = 1;
+            } else if (wr < 0) {
+                /* Discard slot on GL_WAIT_FAILED so the ring never wedges. */
+                msys_gl_fence_delete(g_pbo_ring.fence[r_idx]);
+                g_pbo_ring.fence[r_idx] = 0u;
+                g_pbo_ring.in_flight[r_idx] = 0;
+                g_pbo_ring.read_idx = r_idx ^ 1;
+            }
+        } else {
+            /* Pre-GL 3.2 fallback without sync objects: slot is at least one call old. */
+            slot_ready = 1;
+        }
+        if (slot_ready) {
+            if (g_pbo_ring.pending_w[r_idx] == w &&
+                g_pbo_ring.pending_h[r_idx] == h &&
+                g_pbo_ring.pending_bytes[r_idx] == need64) {
+                got = msys_gl_pbo_map_read(g_pbo_ring.pbo[r_idx], out, (size_t)need64);
+            }
+            g_pbo_ring.in_flight[r_idx] = 0;
+            g_pbo_ring.read_idx = r_idx ^ 1;
+        }
+    }
+
+    int w_idx = g_pbo_ring.write_idx & 1;
+    if (!g_pbo_ring.in_flight[w_idx]) {
+        if (g_pbo_ring.pbo[w_idx] == 0u || g_pbo_ring.cap[w_idx] < need64) {
+            GLuint buf = g_pbo_ring.pbo[w_idx];
+            int created = 0;
+            if (buf == 0u) {
+                g_gl.GenBuffers(1, &buf);
+                if (buf == 0u) return got > 0 ? got : -1;
+                created = 1;
+            }
+            GLint prev_pbo = 0;
+            if (g_gl.GetIntegerv) {
+                g_gl.GetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &prev_pbo);
+            }
+            msys_drain_errors();
+            g_gl.BindBuffer(GL_PIXEL_PACK_BUFFER, buf);
+            g_gl.BufferData(GL_PIXEL_PACK_BUFFER, (GLsizeiptr)need64, NULL, GL_STREAM_READ);
+            GLenum err = g_gl.GetError ? g_gl.GetError() : GL_NO_ERROR;
+            g_gl.BindBuffer(GL_PIXEL_PACK_BUFFER, msys_u32_id(prev_pbo));
+            if (err != GL_NO_ERROR) {
+                if (created && g_gl.DeleteBuffers) g_gl.DeleteBuffers(1, &buf);
+                return got > 0 ? got : -1;
+            }
+            g_pbo_ring.pbo[w_idx] = buf;
+            g_pbo_ring.cap[w_idx] = need64;
+        }
+        GLint prev_read = 0;
+        if (g_gl.GetIntegerv) {
+            g_gl.GetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prev_read);
+        }
+        g_gl.BindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)fbo);
+        int32_t rc = msys_gl_pbo_begin_read(g_pbo_ring.pbo[w_idx], x, y, w, h);
+        g_gl.BindFramebuffer(GL_READ_FRAMEBUFFER, msys_u32_id(prev_read));
+        if (rc != 0) {
+            return got > 0 ? got : -1;
+        }
+        g_pbo_ring.fence[w_idx] = msys_gl_fence_create();
+        if (g_pbo_ring.fence[w_idx] != 0u && g_gl.Flush) {
+            g_gl.Flush();
+        }
+        g_pbo_ring.pending_w[w_idx] = w;
+        g_pbo_ring.pending_h[w_idx] = h;
+        g_pbo_ring.pending_bytes[w_idx] = need64;
+        g_pbo_ring.in_flight[w_idx] = 1;
+        g_pbo_ring.write_idx = w_idx ^ 1;
+    }
+    return got;
+}
+
 void msys_gl_clear_color(float r, float g, float b, float a) {
     if (!g_gl.ready || !g_gl.ClearColor || !g_gl.Clear) return;
+    msys_state_apply_baseline_if_pending();
     GLfloat prev[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
     if (g_gl.GetFloatv) g_gl.GetFloatv(GL_COLOR_CLEAR_VALUE, prev);
     g_gl.ClearColor(r, g, b, a);
@@ -2560,11 +3672,20 @@ void msys_gl_clear_color(float r, float g, float b, float a) {
 
 void msys_gl_clear_depth(float depth) {
     if (!g_gl.ready || !g_gl.ClearDepth || !g_gl.Clear) return;
+    msys_state_apply_baseline_if_pending();
+    int active = msys_cache_active();
     GLboolean prev_mask = GL_TRUE;
     int has_prev_mask = 0;
-    if (g_gl.GetBooleanv) {
+    if (active && (g_gl_cache.valid_mask & MSYS_GLC_DEPTH_MASK) != 0u) {
+        prev_mask = g_gl_cache.depth_mask;
+        has_prev_mask = 1;
+    } else if (g_gl.GetBooleanv) {
         g_gl.GetBooleanv(GL_DEPTH_WRITEMASK, &prev_mask);
         has_prev_mask = 1;
+        if (active) {
+            g_gl_cache.depth_mask = prev_mask ? GL_TRUE : GL_FALSE;
+            g_gl_cache.valid_mask |= MSYS_GLC_DEPTH_MASK;
+        }
     }
     GLdouble prev_depth = 1.0;
     int has_prev_depth = 0;
@@ -2581,6 +3702,7 @@ void msys_gl_clear_depth(float depth) {
         g_gl.DepthMask(GL_TRUE);
         if (!has_prev_mask) {
             g_gl_cache.valid_mask &= ~MSYS_GLC_DEPTH_MASK;
+            msys_state_mark_dirty(MSYS_GLS_DEPTH_MASK);
         }
     }
     g_gl.ClearDepth((GLdouble)depth);
@@ -2631,7 +3753,52 @@ uint64_t msys_gl_timer_end_ns(void) {
 }
 
 static int msys_has_draw_indirect_target(void) {
-    return g_gl.gl_major >= 4 || g_gl.MultiDrawArraysIndirect != NULL;
+    return g_gl.gl_major >= 4 ||
+        g_gl.DrawElementsIndirect != NULL ||
+        g_gl.MultiDrawArraysIndirect != NULL ||
+        g_gl.MultiDrawElementsIndirect != NULL;
+}
+
+static GLenum msys_buffer_binding_pname(GLenum target) {
+    switch (target) {
+        case GL_ARRAY_BUFFER: return GL_ARRAY_BUFFER_BINDING;
+        case GL_ELEMENT_ARRAY_BUFFER: return GL_ELEMENT_ARRAY_BUFFER_BINDING;
+        case GL_UNIFORM_BUFFER: return GL_UNIFORM_BUFFER_BINDING;
+        case GL_DRAW_INDIRECT_BUFFER: return GL_DRAW_INDIRECT_BUFFER_BINDING;
+        case GL_PIXEL_PACK_BUFFER: return GL_PIXEL_PACK_BUFFER_BINDING;
+        case GL_PIXEL_UNPACK_BUFFER: return GL_PIXEL_UNPACK_BUFFER_BINDING;
+        case GL_COPY_READ_BUFFER: return GL_COPY_READ_BUFFER;
+        case GL_COPY_WRITE_BUFFER: return GL_COPY_WRITE_BUFFER;
+        case GL_TEXTURE_BUFFER: return GL_TEXTURE_BUFFER_BINDING;
+        case GL_TRANSFORM_FEEDBACK_BUFFER: return GL_TRANSFORM_FEEDBACK_BUFFER_BINDING;
+        case GL_SHADER_STORAGE_BUFFER: return GL_SHADER_STORAGE_BUFFER_BINDING;
+        default: return 0u;
+    }
+}
+
+static GLuint msys_buffer_save_prev(GLenum target, GLenum pname) {
+    if (msys_cache_active()) {
+        if (target == GL_ARRAY_BUFFER && (g_gl_cache.valid_mask & MSYS_GLC_ARRAY_BUF) != 0u) {
+            return g_gl_cache.array_buf;
+        }
+        if (target == GL_ELEMENT_ARRAY_BUFFER && (g_gl_cache.valid_mask & MSYS_GLC_ELEMENT_BUF) != 0u) {
+            return g_gl_cache.element_buf;
+        }
+    }
+    GLint prev = 0;
+    if (g_gl.GetIntegerv) {
+        g_gl.GetIntegerv(pname, &prev);
+    }
+    return msys_u32_id(prev);
+}
+
+static uint64_t msys_index_type_size(uint32_t index_type) {
+    switch (index_type) {
+        case GL_UNSIGNED_BYTE: return 1u;
+        case GL_UNSIGNED_SHORT: return 2u;
+        case GL_UNSIGNED_INT: return 4u;
+        default: return 0u;
+    }
 }
 
 uint32_t msys_gl_caps_mask(void) {
@@ -2652,6 +3819,21 @@ uint32_t msys_gl_caps_mask(void) {
     }
     if (g_gl.MultiDrawArrays) {
         mask |= MSYS_GL_CAP_MULTI_DRAW_ARRAYS;
+    }
+    if (g_gl.DrawArraysInstancedBaseInstance) {
+        mask |= MSYS_GL_CAP_BASE_INSTANCE;
+    }
+    if (g_gl.MapBufferRange && g_gl.FlushMappedBufferRange && g_gl.UnmapBuffer) {
+        mask |= MSYS_GL_CAP_MAP_BUFFER_RANGE;
+    }
+    if (g_gl.DrawElementsIndirect) {
+        mask |= MSYS_GL_CAP_DRAW_ELEMENTS_INDIRECT;
+    }
+    if (g_gl.MultiDrawElementsIndirect) {
+        mask |= MSYS_GL_CAP_MULTI_DRAW_ELEMENTS_INDIRECT;
+    }
+    if (g_gl.TexImage3D && g_gl.TexSubImage3D) {
+        mask |= MSYS_GL_CAP_TEXTURE_2D_ARRAY;
     }
     return mask;
 }
@@ -2720,6 +3902,7 @@ int32_t msys_gl_multi_draw_arrays_indirect(
     }
     msys_cache_bind_vao((GLuint)vao);
     g_gl.BindBuffer(GL_DRAW_INDIRECT_BUFFER, indirect_buf);
+    msys_state_apply_baseline_if_pending();
     g_gl.MultiDrawArraysIndirect(
         (GLenum)mode,
         (const void *)(uintptr_t)offset_bytes,
@@ -2730,10 +3913,84 @@ int32_t msys_gl_multi_draw_arrays_indirect(
     return draw_count;
 }
 
-int32_t msys_gl_multi_draw_elements_base_vertex(
-    uint32_t vao, uint32_t ebo, uint32_t mode,
+int32_t msys_gl_draw_elements_indirect(
+    uint32_t vao, uint32_t ebo, uint32_t indirect_buf,
+    uint32_t mode, uint32_t index_type, uint64_t offset_bytes
+) {
+    if (!g_gl.ready || !g_gl.DrawElementsIndirect ||
+        !g_gl.BindVertexArray || !g_gl.BindBuffer) {
+        return 0;
+    }
+    if (vao == 0u || indirect_buf == 0u || msys_index_type_size(index_type) == 0u) return 0;
+    if ((offset_bytes & 3u) != 0u) return 0;
+    if ((uint64_t)(uintptr_t)offset_bytes != offset_bytes) return 0;
+    if (offset_bytes > (uint64_t)PTRDIFF_MAX - 20u) return 0;
+
+    GLint prev_indirect = 0;
+    if (g_gl.GetIntegerv) {
+        g_gl.GetIntegerv(GL_DRAW_INDIRECT_BUFFER_BINDING, &prev_indirect);
+    }
+    msys_cache_bind_vao((GLuint)vao);
+    if (ebo != 0u) {
+        msys_cache_bind_buffer(GL_ELEMENT_ARRAY_BUFFER, (GLuint)ebo);
+    }
+    g_gl.BindBuffer(GL_DRAW_INDIRECT_BUFFER, (GLuint)indirect_buf);
+    msys_state_apply_baseline_if_pending();
+    g_gl.DrawElementsIndirect(
+        (GLenum)mode,
+        (GLenum)index_type,
+        (const void *)(uintptr_t)offset_bytes
+    );
+    g_gl.BindBuffer(GL_DRAW_INDIRECT_BUFFER, msys_u32_id(prev_indirect));
+    return 1;
+}
+
+int32_t msys_gl_multi_draw_elements_indirect(
+    uint32_t vao, uint32_t ebo, uint32_t indirect_buf,
+    uint32_t mode, uint32_t index_type,
+    uint64_t offset_bytes, int32_t draw_count, int32_t stride
+) {
+    if (!g_gl.ready || !g_gl.MultiDrawElementsIndirect ||
+        !g_gl.BindVertexArray || !g_gl.BindBuffer) {
+        return 0;
+    }
+    if (vao == 0u || indirect_buf == 0u || draw_count <= 0 || stride < 0) return 0;
+    if (msys_index_type_size(index_type) == 0u) return 0;
+    if ((offset_bytes & 3u) != 0u || (stride & 3) != 0) return 0;
+    if ((uint64_t)(uintptr_t)offset_bytes != offset_bytes) return 0;
+
+    uint64_t eff_stride = (stride == 0) ? 20u : (uint64_t)stride;
+    uint64_t span = (uint64_t)(draw_count - 1) * eff_stride;
+    if (offset_bytes > (uint64_t)PTRDIFF_MAX - 20u ||
+        span > (uint64_t)PTRDIFF_MAX - 20u - offset_bytes) {
+        return 0;
+    }
+
+    GLint prev_indirect = 0;
+    if (g_gl.GetIntegerv) {
+        g_gl.GetIntegerv(GL_DRAW_INDIRECT_BUFFER_BINDING, &prev_indirect);
+    }
+    msys_cache_bind_vao((GLuint)vao);
+    if (ebo != 0u) {
+        msys_cache_bind_buffer(GL_ELEMENT_ARRAY_BUFFER, (GLuint)ebo);
+    }
+    g_gl.BindBuffer(GL_DRAW_INDIRECT_BUFFER, (GLuint)indirect_buf);
+    msys_state_apply_baseline_if_pending();
+    g_gl.MultiDrawElementsIndirect(
+        (GLenum)mode,
+        (GLenum)index_type,
+        (const void *)(uintptr_t)offset_bytes,
+        (GLsizei)draw_count,
+        (GLsizei)stride
+    );
+    g_gl.BindBuffer(GL_DRAW_INDIRECT_BUFFER, msys_u32_id(prev_indirect));
+    return draw_count;
+}
+
+static int32_t msys_multi_draw_elements_bv_impl(
+    uint32_t vao, uint32_t ebo, uint32_t mode, uint32_t index_type,
     const int32_t *counts, size_t counts_len,
-    const uint64_t *indices_u32, size_t indices_u32_len,
+    const uint64_t *indices, size_t indices_len,
     const int32_t *base_verts, size_t base_verts_len,
     int32_t draw_count
 ) {
@@ -2742,17 +3999,18 @@ int32_t msys_gl_multi_draw_elements_base_vertex(
         return 0;
     }
     if (vao == 0u || ebo == 0u || draw_count <= 0) return 0;
-    if (!counts || !indices_u32 || !base_verts) return 0;
+    if (msys_index_type_size(index_type) == 0u) return 0;
+    if (!counts || !indices || !base_verts) return 0;
 
     size_t n = (size_t)draw_count;
-    if (counts_len < n || indices_u32_len < n || base_verts_len < n) return 0;
+    if (counts_len < n || indices_len < n || base_verts_len < n) return 0;
     if (n > (size_t)PTRDIFF_MAX / sizeof(const void *)) return 0;
 
     const void *stack_ptrs[MSYS_GL_MULTI_STACK];
     const void **ptrs = stack_ptrs;
     if (n <= MSYS_GL_MULTI_STACK) {
         for (size_t i = 0u; i < n; i++) {
-            uint64_t off = indices_u32[i];
+            uint64_t off = indices[i];
             if (counts[i] < 0 || (uint64_t)(uintptr_t)off != off ||
                 off > (uint64_t)PTRDIFF_MAX) {
                 return 0;
@@ -2761,7 +4019,7 @@ int32_t msys_gl_multi_draw_elements_base_vertex(
         }
     } else {
         for (size_t i = 0u; i < n; i++) {
-            uint64_t off = indices_u32[i];
+            uint64_t off = indices[i];
             if (counts[i] < 0 || (uint64_t)(uintptr_t)off != off ||
                 off > (uint64_t)PTRDIFF_MAX) {
                 return 0;
@@ -2770,16 +4028,17 @@ int32_t msys_gl_multi_draw_elements_base_vertex(
         ptrs = (const void **)malloc(n * sizeof(const void *));
         if (!ptrs) return 0;
         for (size_t i = 0u; i < n; i++) {
-            ptrs[i] = (const void *)(uintptr_t)indices_u32[i];
+            ptrs[i] = (const void *)(uintptr_t)indices[i];
         }
     }
 
     msys_cache_bind_vao((GLuint)vao);
     msys_cache_bind_buffer(GL_ELEMENT_ARRAY_BUFFER, (GLuint)ebo);
+    msys_state_apply_baseline_if_pending();
     g_gl.MultiDrawElementsBaseVertex(
         (GLenum)mode,
         (const GLsizei *)counts,
-        GL_UNSIGNED_INT,
+        (GLenum)index_type,
         ptrs,
         (GLsizei)draw_count,
         (const GLint *)base_verts
@@ -2789,6 +4048,34 @@ int32_t msys_gl_multi_draw_elements_base_vertex(
         free(ptrs);
     }
     return draw_count;
+}
+
+int32_t msys_gl_multi_draw_elements_base_vertex(
+    uint32_t vao, uint32_t ebo, uint32_t mode,
+    const int32_t *counts, size_t counts_len,
+    const uint64_t *indices_u32, size_t indices_u32_len,
+    const int32_t *base_verts, size_t base_verts_len,
+    int32_t draw_count
+) {
+    return msys_multi_draw_elements_bv_impl(
+        vao, ebo, mode, GL_UNSIGNED_INT,
+        counts, counts_len, indices_u32, indices_u32_len,
+        base_verts, base_verts_len, draw_count
+    );
+}
+
+int32_t msys_gl_multi_draw_elements_base_vertex_typed(
+    uint32_t vao, uint32_t ebo, uint32_t mode, uint32_t index_type,
+    const int32_t *counts, size_t counts_len,
+    const uint64_t *indices, size_t indices_len,
+    const int32_t *base_verts, size_t base_verts_len,
+    int32_t draw_count
+) {
+    return msys_multi_draw_elements_bv_impl(
+        vao, ebo, mode, index_type,
+        counts, counts_len, indices, indices_len,
+        base_verts, base_verts_len, draw_count
+    );
 }
 
 int32_t msys_gl_multi_draw_arrays_fallback(
@@ -2832,7 +4119,9 @@ int32_t msys_gl_multi_draw_arrays_fallback(
     }
 
     if (needs_base_inst && !g_gl.DrawArraysInstancedBaseInstance) {
-        return 0;
+        /* Explicit error on GL 4.1 Core (e.g. macOS) so callers switch to
+         * msys_gl_multi_draw_elements_base_vertex instead of silently drawing 0. */
+        return -2;
     }
     if (!can_mda && needs_instanced &&
         !g_gl.DrawArraysInstancedBaseInstance && !g_gl.DrawArraysInstanced) {
@@ -2841,6 +4130,7 @@ int32_t msys_gl_multi_draw_arrays_fallback(
     if (active == 0u) return draw_count;
 
     msys_cache_bind_vao((GLuint)vao);
+    msys_state_apply_baseline_if_pending();
     if (can_mda) {
         GLint stack_first[MSYS_GL_MULTI_STACK];
         GLsizei stack_count[MSYS_GL_MULTI_STACK];
@@ -2943,4 +4233,61 @@ uint32_t msys_gl_create_storage_buffer(uint64_t size_bytes, uint32_t flags) {
         return 0u;
     }
     return buf;
+}
+
+uint64_t msys_gl_map_buffer_range(
+    uint32_t target, uint32_t buf, int64_t offset, int64_t length, uint32_t access_bits
+) {
+    if (!g_gl.ready || !g_gl.BindBuffer || !g_gl.MapBufferRange) return 0u;
+    if (buf == 0u || offset < 0 || length <= 0 || access_bits == 0u) return 0u;
+    if ((uint64_t)offset > (uint64_t)PTRDIFF_MAX ||
+        (uint64_t)length > (uint64_t)PTRDIFF_MAX ||
+        (uint64_t)offset > (uint64_t)PTRDIFF_MAX - (uint64_t)length) {
+        return 0u;
+    }
+    GLenum t = target != 0u ? (GLenum)target : GL_ARRAY_BUFFER;
+    GLenum pname = msys_buffer_binding_pname(t);
+    if (pname == 0u) return 0u;
+
+    GLuint prev = msys_buffer_save_prev(t, pname);
+    if (prev != (GLuint)buf) g_gl.BindBuffer(t, (GLuint)buf);
+    void *ptr = g_gl.MapBufferRange(t, (GLintptr)offset, (GLsizeiptr)length, (GLbitfield)access_bits);
+    if (prev != (GLuint)buf) g_gl.BindBuffer(t, prev);
+    if (!ptr) return 0u;
+    uintptr_t addr = 0u;
+    memcpy(&addr, &ptr, sizeof(addr));
+    return (uint64_t)addr;
+}
+
+int32_t msys_gl_unmap_buffer(uint32_t target, uint32_t buf) {
+    if (!g_gl.ready || !g_gl.BindBuffer || !g_gl.UnmapBuffer || buf == 0u) return -1;
+    GLenum t = target != 0u ? (GLenum)target : GL_ARRAY_BUFFER;
+    GLenum pname = msys_buffer_binding_pname(t);
+    if (pname == 0u) return -1;
+
+    GLuint prev = msys_buffer_save_prev(t, pname);
+    if (prev != (GLuint)buf) g_gl.BindBuffer(t, (GLuint)buf);
+    GLboolean ok = g_gl.UnmapBuffer(t);
+    if (prev != (GLuint)buf) g_gl.BindBuffer(t, prev);
+    return ok != GL_FALSE ? 1 : 0;
+}
+
+void msys_gl_flush_mapped_buffer_range(
+    uint32_t target, uint32_t buf, int64_t offset, int64_t length
+) {
+    if (!g_gl.ready || !g_gl.BindBuffer || !g_gl.FlushMappedBufferRange) return;
+    if (buf == 0u || offset < 0 || length <= 0) return;
+    if ((uint64_t)offset > (uint64_t)PTRDIFF_MAX ||
+        (uint64_t)length > (uint64_t)PTRDIFF_MAX ||
+        (uint64_t)offset > (uint64_t)PTRDIFF_MAX - (uint64_t)length) {
+        return;
+    }
+    GLenum t = target != 0u ? (GLenum)target : GL_ARRAY_BUFFER;
+    GLenum pname = msys_buffer_binding_pname(t);
+    if (pname == 0u) return;
+
+    GLuint prev = msys_buffer_save_prev(t, pname);
+    if (prev != (GLuint)buf) g_gl.BindBuffer(t, (GLuint)buf);
+    g_gl.FlushMappedBufferRange(t, (GLintptr)offset, (GLsizeiptr)length);
+    if (prev != (GLuint)buf) g_gl.BindBuffer(t, prev);
 }
