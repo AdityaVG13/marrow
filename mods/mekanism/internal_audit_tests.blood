@@ -3991,7 +3991,7 @@ test "miat_mcp1_legacy_low_id_skips_host_intern_and_suppress_drops_scope" {
             assert evs_l.len() == 2u64 && evs_l[0u64].0 == 1u8 && evs_l[1u64].0 == 2u8
             alias_mid = evs_l[0u64].1
             assert alias_mid != legacy_mid
-            assert alias_mid >= component.BLOOD_META_ID_MIN && alias_mid <= component.BLOOD_META_ID_MAX
+            assert alias_mid >= MEK_BLOOD_META_ID_MIN && alias_mid <= MEK_BLOOD_META_ID_MAX
             assert evs_l[1u64].1 == alias_mid
             assert !marrow.sim_has_interned_component(sim, legacy_mid)
             assert marrow.sim_has_interned_component(sim, alias_mid)
@@ -4582,4 +4582,363 @@ test "miat_mcp1_host_safe_wrapper_spill_dedup_and_committed_overflow" {
         assert ov_cleared && corrupt_still
         on_shutdown()
     }
+}
+
+test "miat_mcp1_disjoint_partition_remaps_legacy_and_preserves_foreign_ids" {
+    assert MEK_BLOOD_META_ID_MIN == 0xB000_0000u32
+    assert MEK_BLOOD_META_ID_MAX == 0xB0FF_FFFFu32
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let _peid = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 2.5f64, y: 65.0f64, z: 0.5f64 })
+    marrow.sim_set_active_mod_slot(sim, 9u16)
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    let k_cube: u64 = recipe_mek_key("basic_energy_cube")
+    let k_iron: u64 = recipe_item_key("minecraft", "iron_ingot").bits
+
+    let low_mid: u32 = 17u32
+    let old_blood_mid: u32 = 0x8000_0000u32
+    let rs_foreign_mid: u32 = 0x8000_0005u32
+    let rs_energy_mid: u32 = 0x8000_0009u32
+    let eio_foreign_mid: u32 = 0x9000_0001u32
+    let lio_foreign_mid: u32 = 0xA000_0002u32
+    let host_mid: u32 = 21u32
+
+    let low_canon: Vec<u8> = miat_make_cube_mcp1_bytes(475_000i64)
+    let old_blood_canon: Vec<u8> = miat_make_cube_mcp1_bytes(525_000i64)
+
+    let p_rs: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut p_rs, "refinedstorage:disk_id", [1u8, 2u8, 3u8, 4u8])
+    let .Some(rs_canon) = component.encode_patch_checked(p_rs) else { assert false; return }
+
+    let p_rs_en: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut p_rs_en, "refinedstorage:disk_id", [5u8, 6u8, 7u8, 8u8])
+    let rs_eb: Vec<u8> = component.encode_energy_i64(9_000i64)
+    component.ComponentPatch.set_key(mut p_rs_en, component.KEY_ENERGY, rs_eb.view_of())
+    let .Some(rs_en_canon) = component.encode_patch_checked(p_rs_en) else { assert false; return }
+
+    let p_eio: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut p_eio, "enderio:energy", [1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    let .Some(eio_canon) = component.encode_patch_checked(p_eio) else { assert false; return }
+
+    let p_lio: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut p_lio, "laserio:card_data", [9u8, 8u8])
+    let .Some(lio_canon) = component.encode_patch_checked(p_lio) else { assert false; return }
+
+    let p_host: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut p_host, component.KEY_CUSTOM_NAME, "Vanilla")
+    let .Some(host_canon) = component.encode_patch_checked(p_host) else { assert false; return }
+
+    assert mek_is_owned_mcp1(low_canon.view_of())
+    assert !mek_is_owned_mcp1(rs_canon.view_of())
+    assert !mek_is_owned_mcp1(rs_en_canon.view_of())
+    assert !mek_is_owned_mcp1(eio_canon.view_of())
+    assert !mek_is_owned_mcp1(lio_canon.view_of())
+    assert !mek_is_owned_mcp1(host_canon.view_of())
+
+    let probe = std.sync.Shared.new_mutex<MiatInternProbe>(miat_intern_probe_new())
+    defer std.sync.Shared.release_mutex<MiatInternProbe>(move probe)
+
+    provide { marrow.SimHostV2(sim) } {
+        mek_reset_live_state()
+        on_init()
+        assert on_world_save()
+
+        // Save legacy Mekanism-owned rows (17 and 0x8000_0000), a conflicting saved alias
+        // (17 -> 0x8000_0001), a bogus foreign alias, foreign-mod rows in 0x8000_0000..=0xAFFF_FFFF, and host ID 21.
+        let w: save.SaveWriter = save.SaveWriter.with_capacity(MHK_MCP_MTLV_VER, 512u64)
+        save.SaveWriter.begin_nested(mut w, 1u16)
+        save.SaveWriter.put_u32(mut w, 1u16, low_mid)
+        save.SaveWriter.put_bytes(mut w, 2u16, low_canon.view_of())
+        save.SaveWriter.end_nested(mut w)
+        save.SaveWriter.begin_nested(mut w, 1u16)
+        save.SaveWriter.put_u32(mut w, 1u16, old_blood_mid)
+        save.SaveWriter.put_bytes(mut w, 2u16, old_blood_canon.view_of())
+        save.SaveWriter.end_nested(mut w)
+        save.SaveWriter.begin_nested(mut w, 1u16)
+        save.SaveWriter.put_u32(mut w, 1u16, rs_foreign_mid)
+        save.SaveWriter.put_bytes(mut w, 2u16, rs_canon.view_of())
+        save.SaveWriter.end_nested(mut w)
+        save.SaveWriter.begin_nested(mut w, 1u16)
+        save.SaveWriter.put_u32(mut w, 1u16, rs_energy_mid)
+        save.SaveWriter.put_bytes(mut w, 2u16, rs_en_canon.view_of())
+        save.SaveWriter.end_nested(mut w)
+        save.SaveWriter.begin_nested(mut w, 1u16)
+        save.SaveWriter.put_u32(mut w, 1u16, eio_foreign_mid)
+        save.SaveWriter.put_bytes(mut w, 2u16, eio_canon.view_of())
+        save.SaveWriter.end_nested(mut w)
+        save.SaveWriter.begin_nested(mut w, 1u16)
+        save.SaveWriter.put_u32(mut w, 1u16, lio_foreign_mid)
+        save.SaveWriter.put_bytes(mut w, 2u16, lio_canon.view_of())
+        save.SaveWriter.end_nested(mut w)
+        save.SaveWriter.begin_nested(mut w, 1u16)
+        save.SaveWriter.put_u32(mut w, 1u16, host_mid)
+        save.SaveWriter.put_bytes(mut w, 2u16, host_canon.view_of())
+        save.SaveWriter.end_nested(mut w)
+        save.SaveWriter.begin_nested(mut w, 2u16)
+        save.SaveWriter.put_u32(mut w, 1u16, low_mid)
+        save.SaveWriter.put_u32(mut w, 2u16, 0x8000_0001u32)
+        save.SaveWriter.end_nested(mut w)
+        save.SaveWriter.begin_nested(mut w, 2u16)
+        save.SaveWriter.put_u32(mut w, 1u16, rs_foreign_mid)
+        save.SaveWriter.put_u32(mut w, 2u16, 0xB000_0077u32)
+        save.SaveWriter.end_nested(mut w)
+        let blob: Vec<u8> = save.SaveWriter.finish(move w)
+        assert marrow.Save.save_blob(MEK_SAVE_KEY_MCP_TABLE, blob.view_of())
+
+        mek_reset_live_state()
+        on_init()
+        let h_box: u64 = miat_load_live_handle()
+        assert on_world_load()
+
+        let alias_low: u32 = 0u32
+        let alias_oldb: u32 = 0u32
+        let fresh_mid: u32 = 0u32
+        if std.hot.try_box_claim<MekLiveState>(h_box) is .Claimed { value } {
+            let live: MekLiveState = move value
+            assert live.dirty
+            // Pinned canonical rows remain intact at their original IDs.
+            assert component.ComponentInternTable.refcount(live.mcp_table, low_mid) == MHK_DROP_META_ID_INVALID
+            assert component.ComponentInternTable.refcount(live.mcp_table, old_blood_mid) == MHK_DROP_META_ID_INVALID
+            // Conflicting saved alias 0x8000_0001 is rejected and remapped into 0xB000_0000..=0xB0FF_FFFF.
+            assert mhk_resolve_canonical_meta_id(live, 0x8000_0001u32) == 0x8000_0001u32
+            assert mhk_resolve_canonical_meta_id(live, 0xB000_0077u32) == 0xB000_0077u32
+            alias_low = mhk_resolve_outbound_meta_id(mut live, low_mid)
+            alias_oldb = mhk_resolve_outbound_meta_id(mut live, old_blood_mid)
+            assert alias_low >= MEK_BLOOD_META_ID_MIN && alias_low <= MEK_BLOOD_META_ID_MAX
+            assert alias_oldb >= MEK_BLOOD_META_ID_MIN && alias_oldb <= MEK_BLOOD_META_ID_MAX
+            assert alias_low != alias_oldb
+            assert mhk_resolve_canonical_meta_id(live, alias_low) == low_mid
+            assert mhk_resolve_canonical_meta_id(live, alias_oldb) == old_blood_mid
+            // Foreign-mod and genuine host IDs stay untouched without aliasing.
+            assert mhk_resolve_outbound_meta_id(mut live, rs_foreign_mid) == rs_foreign_mid
+            assert mhk_resolve_outbound_meta_id(mut live, rs_energy_mid) == rs_energy_mid
+            assert mhk_resolve_outbound_meta_id(mut live, eio_foreign_mid) == eio_foreign_mid
+            assert mhk_resolve_outbound_meta_id(mut live, lio_foreign_mid) == lio_foreign_mid
+            assert mhk_resolve_outbound_meta_id(mut live, host_mid) == host_mid
+            assert live.mcp_legacy_to_alias.lookup(rs_foreign_mid).is_none()
+            assert live.mcp_legacy_to_alias.lookup(rs_energy_mid).is_none()
+            assert live.mcp_legacy_to_alias.lookup(eio_foreign_mid).is_none()
+            assert live.mcp_legacy_to_alias.lookup(lio_foreign_mid).is_none()
+            assert live.mcp_legacy_to_alias.lookup(host_mid).is_none()
+            // Direct mirroring fails closed on unmigrated Mekanism-owned IDs outside 0xB000_0000..=0xB0FF_FFFF,
+            // and passes foreign/host IDs through without invoking component_intern.
+            provide { marrow.WorldWrite = MiatComponentInternOrderWorldWrite(sim, probe) } {
+                miat_probe_clear_events(probe)
+                let rf: bool = false
+                assert !mhk_mirror_mcp1_to_host(low_mid, low_canon.view_of())
+                assert !mhk_mirror_mcp1_to_host(old_blood_mid, old_blood_canon.view_of())
+                assert !mhk_mirror_table_mcp1_to_host(live.mcp_table, low_mid, low_mid, mut rf)
+                assert !mhk_mirror_table_mcp1_to_host(live.mcp_table, old_blood_mid, old_blood_mid, mut rf)
+                assert !rf
+                assert mhk_mirror_mcp1_to_host(rs_foreign_mid, rs_canon.view_of())
+                assert mhk_mirror_mcp1_to_host(rs_energy_mid, rs_en_canon.view_of())
+                assert mhk_mirror_mcp1_to_host(eio_foreign_mid, eio_canon.view_of())
+                assert mhk_mirror_mcp1_to_host(lio_foreign_mid, lio_canon.view_of())
+                assert mhk_mirror_mcp1_to_host(host_mid, host_canon.view_of())
+                assert mhk_mirror_table_mcp1_to_host(live.mcp_table, rs_foreign_mid, rs_foreign_mid, mut rf)
+                let (ic0, _): (u64, u64) = miat_probe_counts(probe)
+                assert ic0 == 0u64
+                assert mhk_mirror_mcp1_to_host(alias_low, low_canon.view_of())
+                assert mhk_mirror_mcp1_to_host(alias_oldb, old_blood_canon.view_of())
+                let (ic1, _): (u64, u64) = miat_probe_counts(probe)
+                assert ic1 == 2u64
+            }
+            // Fresh canonical allocation also lands inside 0xB000_0000..=0xB0FF_FFFF and is distinct.
+            let fresh_canon: Vec<u8> = miat_make_cube_mcp1_bytes(610_000i64)
+            fresh_mid = mhk_intern_mcp1_canonical(mut live, fresh_canon.view_of())
+            assert fresh_mid >= MEK_BLOOD_META_ID_MIN && fresh_mid <= MEK_BLOOD_META_ID_MAX
+            assert fresh_mid != alias_low && fresh_mid != alias_oldb
+            // Spilling a foreign-mod stack preserves its meta_id without interning.
+            let fk: resource.ResourceKey = resource.key_with_meta(resource.key_from_bits(k_iron), rs_foreign_mid)
+            TransmitterGrid.push_spilled(mut live.state.transmitters, resource.stack_new(fk, 1i64), world_pool.DimPos.new(0i32, 0i32, 64i32, 0i32))
+            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box, move live)
+        } else {
+            assert false
+        }
+
+        provide { marrow.WorldWrite = MiatComponentInternOrderWorldWrite(sim, probe) } {
+            miat_probe_clear_events(probe)
+            let d_for: u64 = miat_sum_drops_since(sim, 0u64, k_iron).0
+            let _: u64 = on_server_tick()
+            assert miat_sum_drops_since(sim, d_for, k_iron).0 == 1u64
+            let (ic_sp, dc_sp): (u64, u64) = miat_probe_counts(probe)
+            assert ic_sp == 2u64 && dc_sp == 1u64
+            let evs_sp: Vec<(u8, u32)> = miat_probe_events(probe)
+            assert evs_sp.len() == 1u64 && evs_sp[0u64].0 == 2u8 && evs_sp[0u64].1 == rs_foreign_mid
+        }
+
+        // Save and reload on a clean handle: remapped aliases stay stable and decode properly,
+        // and no conflicting 0x8000_0000 alias is left behind.
+        assert on_world_save()
+        mek_reset_live_state()
+        on_init()
+        let h_box2: u64 = miat_load_live_handle()
+        assert on_world_load()
+        if std.hot.try_box_claim<MekLiveState>(h_box2) is .Claimed { value } {
+            let live: MekLiveState = move value
+            assert !live.dirty
+            assert live.mcp_legacy_to_alias.lookup(low_mid) == .Some(alias_low)
+            assert live.mcp_legacy_to_alias.lookup(old_blood_mid) == .Some(alias_oldb)
+            assert live.mcp_legacy_to_alias.lookup(rs_foreign_mid).is_none()
+            assert component.ComponentInternTable.contains(live.mcp_table, rs_foreign_mid)
+            assert component.ComponentInternTable.contains(live.mcp_table, eio_foreign_mid)
+            assert component.ComponentInternTable.contains(live.mcp_table, lio_foreign_mid)
+            assert component.ComponentInternTable.contains(live.mcp_table, host_mid)
+            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box2, move live)
+        } else {
+            assert false
+        }
+        let .Some(d_low) = mek_live_lookup_mcp1(alias_low) else { assert false; return }
+        let .Some(d_oldb) = mek_live_lookup_mcp1(alias_oldb) else { assert false; return }
+        let .Some(d_oldb_raw) = mek_live_lookup_mcp1(old_blood_mid) else { assert false; return }
+        assert d_low.energy == 475_000i64
+        assert d_oldb.energy == 525_000i64
+        assert d_oldb_raw.energy == 525_000i64
+        assert mek_live_lookup_mcp1(0x8000_0001u32).is_none()
+        // Dropping a cube matching the pinned legacy 0x8000_0000 row uses alias_oldb, never 0x8000_0000.
+        marrow.sim_set_event_context(sim, miat_ev_place(MEK_NS, "basic_energy_cube", 0i32, 0i32, 64i32, 0i32))
+        on_block_place()
+        if std.hot.try_box_claim<MekLiveState>(h_box2) is .Claimed { value } {
+            let live: MekLiveState = move value
+            let .Some(c0) = find_energy_cube_at(live.state, 0i32, 0i32, 64i32, 0i32) else { assert false; return }
+            live.state.energy_cubes.cubes[c0].energy = 525_000i64
+            let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_box2, move live)
+        } else {
+            assert false
+        }
+        provide { marrow.WorldWrite = MiatComponentInternOrderWorldWrite(sim, probe) } {
+            miat_probe_clear_events(probe)
+            let d_cnt: u64 = miat_sum_drops_since(sim, 0u64, k_cube).0
+            marrow.sim_set_event_context(sim, miat_ev_break(0i32, 0i32, 64i32, 0i32, MHK_EV_FLAG_COMMITTED))
+            on_block_break()
+            assert miat_sum_drops_since(sim, d_cnt, k_cube).0 == 1u64
+            let evs_b: Vec<(u8, u32)> = miat_probe_events(probe)
+            assert evs_b.len() == 2u64 && evs_b[0u64].0 == 1u8 && evs_b[0u64].1 == alias_oldb
+            assert evs_b[1u64].0 == 2u8 && evs_b[1u64].1 == alias_oldb
+            assert !marrow.sim_has_interned_component(sim, old_blood_mid)
+        }
+        on_shutdown()
+    }
+}
+
+test "miat_mcp1_empty_custom_data_compound_round_trips" {
+    let cube_d: MekItemMcpData = MekItemMcpData.empty()
+    cube_d.kind = .EnergyCube
+    cube_d.energy = 321_000i64
+    cube_d.tool_mode = 1u8
+    cube_d.has_tool_mode = true
+    let .Some(cube_raw) = mek_encode_item_mcp1(cube_d) else { assert false; return }
+    let empty_nbt: [u8; 4] = [0x0Au8, 0x00u8, 0x00u8, 0x00u8]
+
+    // 1. Cube patch with explicit empty minecraft:custom_data round-trips byte for byte.
+    let .Some(p_empty) = component.decode_patch(cube_raw.view_of()) else { assert false; return }
+    component.ComponentPatch.set_key(mut p_empty, component.KEY_CUSTOM_DATA, empty_nbt)
+    let .Some(raw_empty) = component.encode_patch_checked(p_empty) else { assert false; return }
+    let .Some(wire_empty) = mek_encode_host_safe_mcp1(raw_empty.view_of()) else { assert false; return }
+    assert !std.bytes.eq(wire_empty.view_of(), raw_empty.view_of())
+    let .Some(wp_empty) = component.decode_patch(wire_empty.view_of()) else { assert false; return }
+    assert wp_empty.entries.len() == 1u64 && wp_empty.entries[0u64].key_id == component.KEY_CUSTOM_DATA
+    let .Some(wire_empty2) = mek_encode_host_safe_mcp1(wire_empty.view_of()) else { assert false; return }
+    assert std.bytes.eq(wire_empty.view_of(), wire_empty2.view_of())
+    let .Some(back_empty) = mek_decode_host_mcp1(wire_empty.view_of()) else { assert false; return }
+    assert std.bytes.eq(back_empty.view_of(), raw_empty.view_of())
+    let .Some(dec_empty) = mek_decode_item_mcp1(wire_empty.view_of()) else { assert false; return }
+    assert (dec_empty.kind is .EnergyCube) && dec_empty.energy == 321_000i64
+
+    // 2. Cube patch with explicit empty custom_data and sibling custom_name round-trips byte for byte.
+    let .Some(p_mix) = component.decode_patch(cube_raw.view_of()) else { assert false; return }
+    component.ComponentPatch.set_key(mut p_mix, component.KEY_CUSTOM_DATA, empty_nbt)
+    component.ComponentPatch.set_key(mut p_mix, component.KEY_CUSTOM_NAME, "EmptyTag")
+    let .Some(raw_mix) = component.encode_patch_checked(p_mix) else { assert false; return }
+    let .Some(wire_mix) = mek_encode_host_safe_mcp1(raw_mix.view_of()) else { assert false; return }
+    let .Some(back_mix) = mek_decode_host_mcp1(wire_mix.view_of()) else { assert false; return }
+    assert std.bytes.eq(back_mix.view_of(), raw_mix.view_of())
+
+    // 3. Cube patch without custom_data still omits custom_data after unwrap.
+    let .Some(wire_plain) = mek_encode_host_safe_mcp1(cube_raw.view_of()) else { assert false; return }
+    let .Some(back_plain) = mek_decode_host_mcp1(wire_plain.view_of()) else { assert false; return }
+    assert std.bytes.eq(back_plain.view_of(), cube_raw.view_of())
+
+    // 4. Bare empty custom_data without wrapped entries is returned unchanged.
+    let p_bare: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut p_bare, component.KEY_CUSTOM_DATA, empty_nbt)
+    let .Some(raw_bare) = component.encode_patch_checked(p_bare) else { assert false; return }
+    let .Some(wire_bare) = mek_encode_host_safe_mcp1(raw_bare.view_of()) else { assert false; return }
+    assert std.bytes.eq(wire_bare.view_of(), raw_bare.view_of())
+    assert !mek_is_owned_mcp1(raw_bare.view_of())
+
+    // 5. Reject a wrapper whose inner payload contains only empty custom_data (no wrapped entry).
+    let .Some(smug_nbt) = mt_nbt_merge_mek_field(.None, raw_bare.view_of()) else { assert false; return }
+    let p_smug: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut p_smug, component.KEY_CUSTOM_DATA, smug_nbt.view_of())
+    let .Some(raw_smug) = component.encode_patch_checked(p_smug) else { assert false; return }
+    assert mek_decode_host_mcp1(raw_smug.view_of()).is_none()
+
+    // 6. Reject a wrapper carrying inner empty custom_data alongside an extra outer custom_data field.
+    let outer_extra: std.bytes.Bytes = std.bytes.Bytes.new()
+    outer_extra.push_bytes([10u8, 0u8, 0u8, 1u8, 0u8, 1u8, 0x78u8, 5u8, 0u8])
+    let .Some(dup_nbt) = mt_nbt_merge_mek_field(.Some(outer_extra.view_of()), raw_empty.view_of()) else { assert false; return }
+    let p_dup: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut p_dup, component.KEY_CUSTOM_DATA, dup_nbt.view_of())
+    let .Some(raw_dup) = component.encode_patch_checked(p_dup) else { assert false; return }
+    assert mek_decode_host_mcp1(raw_dup.view_of()).is_none()
+}
+
+test "miat_machine_save_v1_migrates_chemical_infuser_sulfuric_acid_vapor" {
+    let recipes: craft.RecipeIndex = craft.RecipeIndex.new()
+    register_chemical_chain_recipes(mut recipes)
+    craft.RecipeIndex.build(mut recipes)
+    let legacy_wv: u64 = chemical_key(CHEM_WATER_VAPOR).bits
+    let modern_wv: u64 = chemical_key(CHEM_WATER_VAPOR_ID).bits
+    let so3: u64 = chemical_key(CHEM_SULFUR_TRIOXIDE).bits
+    let h2so4: u64 = chemical_key(CHEM_SULFURIC_ACID).bits
+    let o2: u64 = chemical_key(CHEM_OXYGEN).bits
+
+    let pool: MekMachinePool = MekMachinePool.new()
+    let inf_fwd: u64 = MekMachinePool.add_machine(mut pool, .ChemicalInfuser, .Basic, false, 0i32, 64i32, 0i32)
+    let inf_rev: u64 = MekMachinePool.add_machine(mut pool, .ChemicalInfuser, .Basic, false, 1i32, 64i32, 0i32)
+    let inf_solo: u64 = MekMachinePool.add_machine(mut pool, .ChemicalInfuser, .Basic, false, 2i32, 64i32, 0i32)
+    let inf_other: u64 = MekMachinePool.add_machine(mut pool, .ChemicalInfuser, .Basic, false, 3i32, 64i32, 0i32)
+
+    assert MekMachinePool.insert_chem_in(mut pool, inf_fwd, so3, 12i64) == 12i64
+    assert MekMachinePool.insert_chem_in2(mut pool, inf_fwd, legacy_wv, 9i64) == 9i64
+    assert MekMachinePool.insert_chem_in(mut pool, inf_rev, legacy_wv, 7i64) == 7i64
+    assert MekMachinePool.insert_chem_in2(mut pool, inf_rev, so3, 15i64) == 15i64
+    assert MekMachinePool.insert_chem_in(mut pool, inf_solo, legacy_wv, 11i64) == 11i64
+    assert MekMachinePool.insert_chem_in(mut pool, inf_other, legacy_wv, 13i64) == 13i64
+    assert MekMachinePool.insert_chem_in2(mut pool, inf_other, o2, 14i64) == 14i64
+
+    let v2_blob: Vec<u8> = encode_machine_pool_blob(pool, false)
+    let .Ok { value: dec_frame } = try save.decode_blob(v2_blob.view_of(), 65_536u32) else { assert false; return }
+    let v1_blob: Vec<u8> = save.encode_blob(MEK_POOL_SCHEMA_HASH, 1u32, dec_frame.payload.view_of(), false)
+    let .Ok { value: mig } = try decode_machine_pool_blob(v1_blob.view_of(), 65_536u32) else { assert false; return }
+
+    // Both tank orders migrate ID 3 to ID 67 when paired with SO3, preserving quantities.
+    assert mig.chem_in_key[inf_fwd] == so3 && mig.chem_in_mb[inf_fwd] == 12i64
+    assert mig.chem_in2_key[inf_fwd] == modern_wv && mig.chem_in2_mb[inf_fwd] == 9i64
+    assert mig.chem_in_key[inf_rev] == modern_wv && mig.chem_in_mb[inf_rev] == 7i64
+    assert mig.chem_in2_key[inf_rev] == so3 && mig.chem_in2_mb[inf_rev] == 15i64
+
+    // Unrelated steam in Chemical Infusers remains ID 3.
+    assert mig.chem_in_key[inf_solo] == legacy_wv && mig.chem_in_mb[inf_solo] == 11i64
+    assert mig.chem_in_key[inf_other] == legacy_wv && mig.chem_in_mb[inf_other] == 13i64
+    assert mig.chem_in2_key[inf_other] == o2 && mig.chem_in2_mb[inf_other] == 14i64
+
+    // Both migrated Chemical Infusers resume producing sulfuric acid.
+    let _e1: i64 = MekMachinePool.insert_energy(mut mig, inf_fwd, 100_000i64)
+    let _e2: i64 = MekMachinePool.insert_energy(mut mig, inf_rev, 100_000i64)
+    let t: u32 = 0u32
+    while t < 20u32 {
+        step_all(mut mig, recipes, MekEnv.default())
+        t += 1u32
+    }
+    assert mig.chem_out_key[inf_fwd] == h2so4 && mig.chem_out_mb[inf_fwd] == 9i64
+    assert mig.chem_in_mb[inf_fwd] == 3i64 && mig.chem_in2_mb[inf_fwd] == 0i64
+    assert mig.chem_out_key[inf_rev] == h2so4 && mig.chem_out_mb[inf_rev] == 7i64
+    assert mig.chem_in_mb[inf_rev] == 0i64 && mig.chem_in2_mb[inf_rev] == 8i64
+
+    // v2 saves keep explicit ID 3 unchanged even when paired with SO3.
+    let .Ok { value: v2_dec } = try decode_machine_pool_blob(v2_blob.view_of(), 65_536u32) else { assert false; return }
+    assert v2_dec.chem_in2_key[inf_fwd] == legacy_wv
+    assert v2_dec.chem_in_key[inf_rev] == legacy_wv
 }

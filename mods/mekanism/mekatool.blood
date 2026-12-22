@@ -3790,6 +3790,20 @@ priv fn mt_nbt_is_valid_named_compound(raw: [u8]) -> bool {
     mt_nbt_inspect_named_compound(raw, mut hk, mut iba, mut es, mut ee, mut doff, mut dlen, mut ofld, mut ipos)
 }
 
+priv fn mt_is_empty_unnamed_nbt(raw: [u8]) -> bool {
+    raw.len() == 4u64
+        && raw[0u64] == 10u8
+        && raw[1u64] == 0u8
+        && raw[2u64] == 0u8
+        && raw[3u64] == 0u8
+}
+
+priv fn mt_has_prefix(s: str, prefix: str) -> bool {
+    let sb: [u8] = s
+    let pb: [u8] = prefix
+    sb.len() >= pb.len() && std.bytes.eq(sb[0u64..pb.len()], pb)
+}
+
 priv fn mt_is_wrapped_entry(key_id: str, payload: [u8]) -> bool {
     if mt_is_mek_component_key(key_id)
         || key_id == component.KEY_ENERGY
@@ -3801,6 +3815,59 @@ priv fn mt_is_wrapped_entry(key_id: str, payload: [u8]) -> bool {
         return !mt_nbt_is_valid_named_compound(payload)
     }
     false
+}
+
+/// Returns `true` when canonical `MCP1` bytes `raw` contain a Mekanism-owned component entry or a
+/// host-safe `MEK_CUSTOM_DATA_MCP1_KEY` wrapper inside `minecraft:custom_data`.
+pub fn mek_is_owned_mcp1(raw: [u8]) -> bool {
+    let .Some(patch) = component.decode_patch(raw) else {
+        return false
+    }
+    let has_shared: bool = false
+    let has_foreign: bool = false
+    let i: u64 = 0u64
+    while i < patch.entries.len() {
+        if !patch.entries[i].removed {
+            let k: str = patch.entries[i].key_id
+            let p: [u8] = patch.entries[i].payload.view_of()
+            if mt_is_mek_component_key(k) {
+                return true
+            }
+            if k == component.KEY_CUSTOM_DATA {
+                let has_key: bool = false
+                let is_ba: bool = false
+                let _es: u64 = 0u64
+                let _ee: u64 = 0u64
+                let _doff: u64 = 0u64
+                let _dlen: u64 = 0u64
+                let _ofld: bool = false
+                let _ipos: u64 = 0u64
+                if mt_nbt_inspect_named_compound(
+                    p,
+                    mut has_key,
+                    mut is_ba,
+                    mut _es,
+                    mut _ee,
+                    mut _doff,
+                    mut _dlen,
+                    mut _ofld,
+                    mut _ipos,
+                ) && has_key && is_ba
+                {
+                    return true
+                }
+            } else if mt_is_wrapped_entry(k, p) {
+                has_shared = true
+            } else if !mt_has_prefix(k, "minecraft:")
+                && !mt_has_prefix(k, "marrow:")
+                && !mt_has_prefix(k, "mekanism:")
+            {
+                has_foreign = true
+            }
+        }
+        i += 1u64
+    }
+    has_shared && !has_foreign
 }
 
 priv fn mt_nbt_push_mek_field(mut buf: std.bytes.Bytes, inner: [u8]) {
@@ -3936,11 +4003,20 @@ pub fn mek_encode_host_safe_mcp1(raw: [u8]) -> Option<Vec<u8>> {
     if cd_removed {
         return .None
     }
+    let cd_is_empty: bool = match cd_idx {
+        .Some(ci) => mt_is_empty_unnamed_nbt(patch.entries[ci].payload.view_of()),
+        .None => false,
+    }
     let mek_sub: component.ComponentPatch = component.ComponentPatch.new()
     let out_patch: component.ComponentPatch = component.ComponentPatch.new()
     i = 0u64
     while i < patch.entries.len() {
         if cd_idx == .Some(i) {
+            if cd_is_empty {
+                // Record explicit empty unnamed custom_data inside the wrapped payload so decode
+                // distinguishes it from an absent custom_data component.
+                mek_sub.entries.push(component.ComponentEntry.clone_entry(patch.entries[i]))
+            }
             i += 1u64
             continue
         }
@@ -3956,7 +4032,11 @@ pub fn mek_encode_host_safe_mcp1(raw: [u8]) -> Option<Vec<u8>> {
         return .None
     }
     let nbt_opt: Option<Vec<u8>> = match cd_idx {
-        .Some(ci) => mt_nbt_merge_mek_field(.Some(patch.entries[ci].payload.view_of()), mek_bytes.view_of()),
+        .Some(ci) => if cd_is_empty {
+            mt_nbt_merge_mek_field(.None, mek_bytes.view_of())
+        } else {
+            mt_nbt_merge_mek_field(.Some(patch.entries[ci].payload.view_of()), mek_bytes.view_of())
+        },
         .None => mt_nbt_merge_mek_field(.None, mek_bytes.view_of()),
     }
     let .Some(nbt) = nbt_opt else {
@@ -4027,14 +4107,25 @@ pub fn mek_decode_host_mcp1(raw: [u8]) -> Option<Vec<u8>> {
     if inner_patch.entries.len() == 0u64 {
         return .None
     }
+    let inner_has_wrap: bool = false
     let k: u64 = 0u64
     while k < inner_patch.entries.len() {
-        if inner_patch.entries[k].removed
-            || !mt_is_wrapped_entry(inner_patch.entries[k].key_id, inner_patch.entries[k].payload.view_of())
-        {
+        if inner_patch.entries[k].removed {
+            return .None
+        }
+        let ek: str = inner_patch.entries[k].key_id
+        let ep: [u8] = inner_patch.entries[k].payload.view_of()
+        if mt_is_wrapped_entry(ek, ep) {
+            inner_has_wrap = true
+        } else if only_field && ek == component.KEY_CUSTOM_DATA && mt_is_empty_unnamed_nbt(ep) {
+            // Explicit empty unnamed custom_data preserved from before wrapping.
+        } else {
             return .None
         }
         k += 1u64
+    }
+    if !inner_has_wrap {
+        return .None
     }
     if only_field && patch.entries.len() == 1u64 {
         return .Some(mt_copy_bytes_vec(inner_slice))

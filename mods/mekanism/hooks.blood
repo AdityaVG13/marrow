@@ -35,6 +35,12 @@ pub const MEK_BLOCK_INTERACT_BYTES: u64 = 64u64
 /// `marrow.Save` blob key persisting the canonical `MCP1` `ComponentInternTable` across save/load.
 pub const MEK_SAVE_KEY_MCP_TABLE: u64 = 0x4D45_4B48_4D43_5031u64
 
+/// Lowest Blood-range `meta_id` reserved for Mekanism (`0xB000_0000`).
+pub const MEK_BLOOD_META_ID_MIN: u32 = 0xB000_0000u32
+
+/// Highest Blood-range `meta_id` reserved for Mekanism (`0xB0FF_FFFF`).
+pub const MEK_BLOOD_META_ID_MAX: u32 = 0xB0FF_FFFFu32
+
 /// Canonical JEI recipe-transfer C2S channel name (`"marrow:recipe_transfer"`).
 pub const MEK_JEI_RECIPE_TRANSFER_CHANNEL: str = "marrow:recipe_transfer"
 
@@ -3696,7 +3702,7 @@ pub fn MekLiveState.new() -> MekLiveState {
         mcp_unowned_order: Vec.new<u32>(),
         mcp_unowned_head: 0u64,
         mcp_unowned_queued: Map.new<u32, u8>(),
-        mcp_next_blood_id: component.BLOOD_META_ID_MIN,
+        mcp_next_blood_id: MEK_BLOOD_META_ID_MIN,
         pending_mcp1_retry_enabled: true,
         pending_mcp1_save_blocked: false,
         overflow_mcp1_retry_enabled: true,
@@ -3907,7 +3913,23 @@ priv fn mhk_drop_is_unconfirmed(eid: ai.EntityId) -> bool {
 }
 
 priv fn mhk_is_blood_meta_id(mid: u32) -> bool {
-    mid >= component.BLOOD_META_ID_MIN && mid <= component.BLOOD_META_ID_MAX
+    mid >= MEK_BLOOD_META_ID_MIN && mid <= MEK_BLOOD_META_ID_MAX
+}
+
+priv fn mhk_table_entry_is_mek_owned(table: component.ComponentInternTable, mid: u32) -> bool {
+    match component.ComponentInternTable.lookup_by_id(table, mid) {
+        .Some(raw) => mek_is_owned_mcp1(raw),
+        .None => false,
+    }
+}
+
+priv fn mhk_clear_legacy_alias(mut live: MekLiveState, mid: u32) {
+    if live.mcp_legacy_to_alias.remove(mid) is .Some(alias) {
+        if live.mcp_alias_to_legacy.lookup(alias) == .Some(mid) {
+            let _: Option<u32> = live.mcp_alias_to_legacy.remove(alias)
+            let _: Option<u64> = live.mcp_alias_hash.remove(alias)
+        }
+    }
 }
 
 priv fn mhk_new_mcp_table_with_limits(max_e: u64, max_b: u64) -> component.ComponentInternTable {
@@ -3919,19 +3941,19 @@ priv fn mhk_new_mcp_table_with_limits(max_e: u64, max_b: u64) -> component.Compo
 }
 
 priv fn mhk_advance_blood_meta_id(cur: u32) -> u32 {
-    if cur < component.BLOOD_META_ID_MIN || cur >= component.BLOOD_META_ID_MAX {
-        component.BLOOD_META_ID_MIN
+    if cur < MEK_BLOOD_META_ID_MIN || cur >= MEK_BLOOD_META_ID_MAX {
+        MEK_BLOOD_META_ID_MIN
     } else {
         cur + 1u32
     }
 }
 
 priv fn mhk_alloc_blood_meta_id(mut live: MekLiveState) -> u32 {
-    let span: u64 = (component.BLOOD_META_ID_MAX - component.BLOOD_META_ID_MIN).to_u64() + 1u64
+    let span: u64 = (MEK_BLOOD_META_ID_MAX - MEK_BLOOD_META_ID_MIN).to_u64() + 1u64
     let cand: u32 = if mhk_is_blood_meta_id(live.mcp_next_blood_id) {
         live.mcp_next_blood_id
     } else {
-        component.BLOOD_META_ID_MIN
+        MEK_BLOOD_META_ID_MIN
     }
     let tried: u64 = 0u64
     while tried < span {
@@ -3957,6 +3979,9 @@ priv fn mhk_resolve_outbound_meta_id(mut live: MekLiveState, mid: u32) -> u32 {
     let .Some(cur_h) = component.ComponentInternTable.hash_for_id(live.mcp_table, mid) else {
         return mid
     }
+    if !mhk_table_entry_is_mek_owned(live.mcp_table, mid) {
+        return mid
+    }
     if live.mcp_legacy_to_alias.lookup(mid) is .Some(existing) {
         if mhk_is_blood_meta_id(existing)
             && live.mcp_alias_to_legacy.lookup(existing) == .Some(mid)
@@ -3966,8 +3991,10 @@ priv fn mhk_resolve_outbound_meta_id(mut live: MekLiveState, mid: u32) -> u32 {
             return existing
         }
         let _: Option<u32> = live.mcp_legacy_to_alias.remove(mid)
-        let _: Option<u32> = live.mcp_alias_to_legacy.remove(existing)
-        let _: Option<u64> = live.mcp_alias_hash.remove(existing)
+        if live.mcp_alias_to_legacy.lookup(existing) == .Some(mid) {
+            let _: Option<u32> = live.mcp_alias_to_legacy.remove(existing)
+            let _: Option<u64> = live.mcp_alias_hash.remove(existing)
+        }
     }
     let alias: u32 = mhk_alloc_blood_meta_id(mut live)
     if alias == 0u32 {
@@ -3976,11 +4003,12 @@ priv fn mhk_resolve_outbound_meta_id(mut live: MekLiveState, mid: u32) -> u32 {
     live.mcp_legacy_to_alias.insert(mid, alias)
     live.mcp_alias_to_legacy.insert(alias, mid)
     live.mcp_alias_hash.insert(alias, cur_h)
+    live.dirty = true
     alias
 }
 
 priv fn mhk_resolve_canonical_meta_id(live: MekLiveState, mid: u32) -> u32 {
-    if mid == 0u32 || mid == MHK_DROP_META_ID_INVALID {
+    if mid == 0u32 || mid == MHK_DROP_META_ID_INVALID || !mhk_is_blood_meta_id(mid) {
         return mid
     }
     if live.mcp_alias_to_legacy.lookup(mid) is .Some(legacy) {
@@ -4004,8 +4032,13 @@ priv fn mhk_mirror_mcp1_to_host(meta_id: u32, canon: [u8]) -> bool needs { marro
     if meta_id == component.META_ID_EMPTY {
         return true
     }
-    if meta_id == MHK_DROP_META_ID_INVALID || !mhk_is_blood_meta_id(meta_id) {
+    if meta_id == MHK_DROP_META_ID_INVALID {
         return false
+    }
+    if !mhk_is_blood_meta_id(meta_id) {
+        // Unmigrated Mekanism-owned IDs outside Mekanism's partition fail closed;
+        // genuine host IDs and foreign-mod Blood-range IDs pass through untouched.
+        return !mek_is_owned_mcp1(canon)
     }
     let .Some(wire_bytes) = mek_encode_host_safe_mcp1(canon) else {
         return false
@@ -4022,11 +4055,17 @@ priv fn mhk_mirror_table_mcp1_to_host(
     wire_mid: u32,
     mut ring_full: bool,
 ) -> bool needs { marrow.WorldWrite } {
+    if wire_mid == component.META_ID_EMPTY {
+        return true
+    }
+    if wire_mid == MHK_DROP_META_ID_INVALID {
+        return false
+    }
     let .Some(raw) = component.ComponentInternTable.lookup_by_id(table, canon_mid) else {
         return true
     }
     if !mhk_is_blood_meta_id(wire_mid) {
-        return false
+        return !mek_is_owned_mcp1(raw)
     }
     let .Some(wire_bytes) = mek_encode_host_safe_mcp1(raw) else {
         return false
@@ -4115,6 +4154,7 @@ priv fn mhk_evict_unowned_id(mut live: MekLiveState, mid: u32) -> bool {
     if !component.ComponentInternTable.contains(live.mcp_table, mid) {
         let _: Option<u32> = live.mcp_live_refs.remove(mid)
         let _: Option<u64> = live.mcp_live_hash.remove(mid)
+        mhk_clear_legacy_alias(mut live, mid)
         true
     } else {
         false
@@ -4248,10 +4288,14 @@ priv fn mhk_release_owned_mcp1(mut live: MekLiveState, mid: u32) {
             } else {
                 let _: Option<u32> = live.mcp_live_refs.remove(mid)
                 let _: Option<u64> = live.mcp_live_hash.remove(mid)
+                mhk_clear_legacy_alias(mut live, mid)
             }
         },
         .None => {
             let _: bool = component.ComponentInternTable.release(mut live.mcp_table, mid)
+            if !component.ComponentInternTable.contains(live.mcp_table, mid) {
+                mhk_clear_legacy_alias(mut live, mid)
+            }
         },
     }
 }
@@ -5654,6 +5698,9 @@ priv fn mhk_detach_world_state(mut live: MekLiveState) needs { marrow.WorldWrite
     live.state = move fresh_state
     live.mcp_table = mhk_new_mcp_table_with_limits(max_e, max_b)
     mhk_reset_mcp_tracking(mut live)
+    if !mhk_is_blood_meta_id(live.mcp_next_blood_id) {
+        live.mcp_next_blood_id = MEK_BLOOD_META_ID_MIN
+    }
     live.pending_uninterned_mcp1.clear()
     live.overflow_uninterned_mcp1.clear()
     mhk_reset_drop_ops(mut live)
@@ -6598,7 +6645,7 @@ priv fn mhk_save_mcp_table(live: MekLiveState) -> bool needs { marrow.Save } {
                 save.SaveWriter.put_u32(mut w, 4u16, lr)
             }
             save.SaveWriter.end_nested(mut w)
-            if mid < component.BLOOD_META_ID_MIN {
+            if mid != 0u32 && mid != MHK_DROP_META_ID_INVALID && !mhk_is_blood_meta_id(mid) {
                 if live.mcp_legacy_to_alias.lookup(mid) is .Some(alias) {
                     if mhk_is_blood_meta_id(alias) && live.mcp_alias_to_legacy.lookup(alias) == .Some(mid) {
                         save.SaveWriter.begin_nested(mut w, 2u16)
@@ -6615,44 +6662,49 @@ priv fn mhk_save_mcp_table(live: MekLiveState) -> bool needs { marrow.Save } {
     marrow.Save.save_blob(MEK_SAVE_KEY_MCP_TABLE, blob.view_of())
 }
 
-priv fn mhk_load_mcp_table(mut live: MekLiveState) needs { marrow.Save } {
+priv fn mhk_load_mcp_table(mut live: MekLiveState) -> bool needs { marrow.Save } {
     let max_e: u64 = component.ComponentInternTable.max_entries(live.mcp_table)
     let max_b: u64 = component.ComponentInternTable.max_bytes(live.mcp_table)
     live.mcp_table = mhk_new_mcp_table_with_limits(max_e, max_b)
     mhk_reset_mcp_tracking(mut live)
+    if !mhk_is_blood_meta_id(live.mcp_next_blood_id) {
+        live.mcp_next_blood_id = MEK_BLOOD_META_ID_MIN
+    }
     let buf: Vec<u8> = Vec.filled<u8>(8_192u64, 0u8)
     let total: i64 = marrow.Save.load_blob(MEK_SAVE_KEY_MCP_TABLE, mut buf.view_of_mut())
     if total <= 0i64 {
-        return
+        return false
     }
     let need: u64 = total.to_u64()
     if need > MEK_SAVE_MAX_RAW_BYTES.to_u64() {
-        return
+        return false
     }
     if need > buf.len() {
         let big: Vec<u8> = Vec.filled<u8>(need, 0u8)
         if marrow.Save.load_blob(MEK_SAVE_KEY_MCP_TABLE, mut big.view_of_mut()) != total {
-            return
+            return false
         }
         buf = move big
     }
     let .Some(r) = save.SaveReader.open(buf.view_of()[0u64..need]) else {
-        return
+        return false
     }
     if save.SaveReader.schema_ver(r) != MHK_MCP_MTLV_VER {
-        return
+        return false
     }
     let fresh: component.ComponentInternTable = mhk_new_mcp_table_with_limits(max_e, max_b)
     let next_blood_id: u32 = if mhk_is_blood_meta_id(live.mcp_next_blood_id) {
         live.mcp_next_blood_id
     } else {
-        component.BLOOD_META_ID_MIN
+        MEK_BLOOD_META_ID_MIN
     }
     let next_refs: Map<u32, u32> = Map.new<u32, u32>()
     let next_hash: Map<u32, u64> = Map.new<u32, u64>()
     let next_unowned: Vec<u32> = Vec.new<u32>()
     let next_queued: Map<u32, u8> = Map.new<u32, u8>()
     let raw_aliases: Vec<(u32, u32)> = Vec.new<(u32, u32)>()
+    let legacy_owned: Vec<u32> = Vec.new<u32>()
+    let migrated: bool = false
     loop {
         let .Some(f) = save.SaveReader.next_field(mut r) else { break }
         if f.tag == 1u16 {
@@ -6660,16 +6712,18 @@ priv fn mhk_load_mcp_table(mut live: MekLiveState) needs { marrow.Save } {
                 let mid: u32 = save.SaveReader.get_optional_u32(nr, 1u16) ?? 0u32
                 let rc_opt: Option<u32> = save.SaveReader.get_optional_u32(nr, 3u16)
                 let lr_opt: Option<u32> = save.SaveReader.get_optional_u32(nr, 4u16)
-                if mid != 0u32 {
+                if mid != 0u32 && mid != MHK_DROP_META_ID_INVALID {
                     if save.SaveReader.get_optional_bytes(nr, 2u16) is .Some(raw) {
                         if component.ComponentInternTable.insert_with_id(mut fresh, mid, raw) {
-                            if mhk_is_blood_meta_id(mid) && mid < component.BLOOD_META_ID_MAX {
+                            if mhk_is_blood_meta_id(mid) && mid < MEK_BLOOD_META_ID_MAX {
                                 let after: u32 = mid + 1u32
                                 if after > next_blood_id {
                                     next_blood_id = after
                                 }
-                            } else if mid == component.BLOOD_META_ID_MAX && next_blood_id == component.BLOOD_META_ID_MAX {
-                                next_blood_id = component.BLOOD_META_ID_MIN
+                            } else if mid == MEK_BLOOD_META_ID_MAX && next_blood_id == MEK_BLOOD_META_ID_MAX {
+                                next_blood_id = MEK_BLOOD_META_ID_MIN
+                            } else if !mhk_is_blood_meta_id(mid) && mek_is_owned_mcp1(raw) {
+                                legacy_owned.push(mid)
                             }
                             let rc: u32 = match rc_opt {
                                 .Some(v) => if v > 0u32 { v } else { 1u32 },
@@ -6716,8 +6770,14 @@ priv fn mhk_load_mcp_table(mut live: MekLiveState) needs { marrow.Save } {
             if save.SaveReader.read_nested(r, f) is .Some(ar) {
                 let leg: u32 = save.SaveReader.get_optional_u32(ar, 1u16) ?? 0u32
                 let ali: u32 = save.SaveReader.get_optional_u32(ar, 2u16) ?? 0u32
-                if leg != 0u32 && leg < component.BLOOD_META_ID_MIN && mhk_is_blood_meta_id(ali) {
-                    raw_aliases.push((leg, ali))
+                if leg != 0u32 && leg != MHK_DROP_META_ID_INVALID && !mhk_is_blood_meta_id(leg) {
+                    if mhk_is_blood_meta_id(ali) {
+                        raw_aliases.push((leg, ali))
+                    } else if ali != 0u32 {
+                        migrated = true
+                    }
+                } else if leg != 0u32 || ali != 0u32 {
+                    migrated = true
                 }
             }
         }
@@ -6729,20 +6789,26 @@ priv fn mhk_load_mcp_table(mut live: MekLiveState) needs { marrow.Save } {
     let ai_k: u64 = 0u64
     while ai_k < raw_aliases.len() {
         let (leg, ali): (u32, u32) = raw_aliases[ai_k]
+        let accepted: bool = false
         if !component.ComponentInternTable.contains(fresh, ali)
             && (next_l2a.lookup(leg) is .None)
             && (next_a2l.lookup(ali) is .None)
+            && mhk_table_entry_is_mek_owned(fresh, leg)
         {
             if component.ComponentInternTable.hash_for_id(fresh, leg) is .Some(lh) {
                 next_l2a.insert(leg, ali)
                 next_a2l.insert(ali, leg)
                 next_ah.insert(ali, lh)
-                if ali < component.BLOOD_META_ID_MAX && ali + 1u32 > next_blood_id {
+                if ali < MEK_BLOOD_META_ID_MAX && ali + 1u32 > next_blood_id {
                     next_blood_id = ali + 1u32
-                } else if ali == component.BLOOD_META_ID_MAX && next_blood_id == component.BLOOD_META_ID_MAX {
-                    next_blood_id = component.BLOOD_META_ID_MIN
+                } else if ali == MEK_BLOOD_META_ID_MAX && next_blood_id == MEK_BLOOD_META_ID_MAX {
+                    next_blood_id = MEK_BLOOD_META_ID_MIN
                 }
+                accepted = true
             }
+        }
+        if !accepted {
+            migrated = true
         }
         ai_k += 1u64
     }
@@ -6756,6 +6822,17 @@ priv fn mhk_load_mcp_table(mut live: MekLiveState) needs { marrow.Save } {
     live.mcp_unowned_order = move next_unowned
     live.mcp_unowned_head = 0u64
     live.mcp_unowned_queued = move next_queued
+    let lo_i: u64 = 0u64
+    while lo_i < legacy_owned.len() {
+        let leg: u32 = legacy_owned[lo_i]
+        if live.mcp_legacy_to_alias.lookup(leg) is .None {
+            if mhk_is_blood_meta_id(mhk_resolve_outbound_meta_id(mut live, leg)) {
+                migrated = true
+            }
+        }
+        lo_i += 1u64
+    }
+    migrated
 }
 
 priv fn mhk_save_port_bufs(entries: [MhkPortBufEntry]) -> bool needs { marrow.Save } {
@@ -9381,7 +9458,10 @@ pub fn on_world_load() -> bool needs { marrow.Core, marrow.GpuV2, marrow.WorldRe
                     live.world_save_blocked = false
                     mhk_reset_player_state(mut live)
                     mhk_drop_registered_ports_raw(mut live)
-                    mhk_load_mcp_table(mut live)
+                    if mhk_load_mcp_table(mut live) {
+                        live.dirty = true
+                        marrow.Save.mark_dirty()
+                    }
                     if mhk_load_pending_mcp1(mut live.pending_uninterned_mcp1) {
                         live.pending_mcp1_retry_enabled = true
                         live.pending_mcp1_save_blocked = false
