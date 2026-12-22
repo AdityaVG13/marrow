@@ -4483,6 +4483,10 @@ test "failed geometry layout variant disables incompatible stages and keeps terr
         assert rt.stage_programs[glsl.STAGE_ID_GBUFFERS_BLOCK.to_u64()] == 0u32
         assert rt.stage_programs[glsl.STAGE_ID_GBUFFERS_HAND_WATER.to_u64()] == 0u32
         assert rt.stage_fbos[glsl.STAGE_ID_GBUFFERS_ENTITIES.to_u64()] == 0u32
+        assert rt.stage_fbos[glsl.STAGE_ID_GBUFFERS_HAND.to_u64()] == 0u32
+        assert rt.stage_fbos[glsl.STAGE_ID_GBUFFERS_ITEM.to_u64()] == 0u32
+        assert rt.stage_fbos[glsl.STAGE_ID_GBUFFERS_BLOCK.to_u64()] == 0u32
+        assert rt.stage_fbos[glsl.STAGE_ID_GBUFFERS_HAND_WATER.to_u64()] == 0u32
         assert pr_resolve_stage_program(rt, "gbuffers_entities") == 0u32
         assert pr_resolve_stage_fbo(rt, "gbuffers_entities") == 0u32
         assert pr_resolve_stage_program(rt, "gbuffers_hand") == 0u32
@@ -4840,6 +4844,186 @@ test "PassGraphRuntime scans active mipmap and clear directives using compiled p
         assert (rt.mipmaps.colortex_mask & (1u16 << 5u16)) == 0u16
         assert (rt.mipmaps.colortex_mask & (1u16 << 3u16)) != 0u16
         assert rt.colortex_clear[1u64].clear
+        PassGraphRuntime.destroy(mut rt)
+    }
+    assert gl_api.mock_gl_is_clean(s)
+}
+
+test "standalone geometry uniform upload is retained for prepare until completion, abort, or newer MSFU" {
+    let w: zip.ZipWriter = zip.ZipWriter.new()
+    let props: std.bytes.Bytes = std.bytes.Bytes.new()
+    props.push_str("uniform.float.wtCu = worldTime\n")
+    props.push_str("uniform.float.smTime = smooth(1, worldTime, 1.0, 1.0)\n")
+    pl_add_text(mut w, "shaders/shaders.properties", std.text.from_utf8_lossy(props.view_of()), true)
+    let v_lit: str = "#version 120\nvoid main() { gl_Position = ftransform() + gl_MultiTexCoord0 * 0.0 + gl_Color * 0.0; }\n"
+    let f_use: str = "#version 120\nuniform int worldTime;\nuniform float wtCu;\nuniform float smTime;\nvoid main() { gl_FragData[0] = vec4(float(worldTime) * 0.0 + wtCu, smTime, 0.0, 1.0); }\n"
+    let v_fs: str = "#version 120\nvoid main() { gl_Position = ftransform(); }\n"
+    let db1: str = pl_block_comment("DRAWBUFFERS:1")
+    pl_add_text(mut w, "shaders/prepare.vsh", v_fs, false)
+    pl_add_text(mut w, "shaders/prepare.fsh", "#version 120\n${db1}\nuniform int worldTime;\nuniform float sunAngle;\nuniform float wtCu;\nuniform float smTime;\nvoid main() { gl_FragData[0] = vec4(float(worldTime) * 0.0 + wtCu, smTime, sunAngle, 1.0); }\n", false)
+    pl_add_text(mut w, "shaders/gbuffers_textured_lit.vsh", v_lit, false)
+    pl_add_text(mut w, "shaders/gbuffers_textured_lit.fsh", f_use, false)
+    pl_add_text(mut w, "shaders/final.vsh", v_fs, false)
+    pl_add_text(mut w, "shaders/final.fsh", f_use, false)
+    let raw: Vec<u8> = w.finish()
+    let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+    let cp: CompiledZipPack = match compile_zip_pack("GeomRetainPrep", "shaderpacks/GeomRetainPrep.zip", raw.view_of(), 0i32, "", no_ov.view_of(), CoreUpgradeConfig.default_330()) {
+        .Ok(c) => move c,
+        .Err(_) => { assert false; return },
+    }
+    let s = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move s)
+    let pid: u32 = 1u32
+    while pid <= 128u32 {
+        let base: i32 = pid.to_i32()
+        gl_api.mock_gl_set_uniform_loc(s, pid, "worldTime", 200i32 + base)
+        gl_api.mock_gl_set_uniform_loc(s, pid, "sunAngle", 400i32 + base)
+        gl_api.mock_gl_set_uniform_loc(s, pid, "wtCu", 600i32 + base)
+        gl_api.mock_gl_set_uniform_loc(s, pid, "smTime", 800i32 + base)
+        pid += 1u32
+    }
+    let rt: PassGraphRuntime = PassGraphRuntime.new()
+    pr_set_gbuffers_enabled(mut rt, true)
+    let mv: math.M4 = math.m4_translate(math.v3(1.0f32, 2.0f32, 3.0f32))
+    let proj: math.M4 = math.m4_perspective(1.2f32, 1.777f32, 0.05f32, 256.0f32)
+    let id_mats: [math.M4; 8] = [math.m4_identity(); 8]
+    provide { gl_api.MockGlDispatch(s) } {
+        assert PassGraphRuntime.init(mut rt, cp, 320u32, 180u32) is .Ok(_)
+        assert rt.gbuffer_ready
+        let p_ter: i32 = rt.stage_programs[glsl.STAGE_ID_GBUFFERS_TERRAIN.to_u64()].to_i32()
+        let p_prep: i32 = PassGraphRuntime.find_pass_program(rt, "prepare").to_i32()
+        assert p_ter > 0i32 && p_prep > 0i32
+
+        // Frame 1: execute a valid perspective frame at worldTime 100 (populates last_host_iris).
+        let u1: gpu.IrisUniformBlock = gpu.IrisUniformBlock.defaults()
+        u1.gbuffer_model_view = mv
+        u1.gbuffer_projection = proj
+        u1.world_time = 100i32
+        u1.frame_time = 1.0f32
+        assert PassGraphRuntime.execute_with_targets(mut rt, u1, 1u32, 0u32, 0u32, true)
+
+        // Frame 2: without MSFU, standalone geometry upload at 101 (with explicit sun_angle)
+        // must be used verbatim by Prepare instead of falling back to last_host_iris (100).
+        let exp_sm101: f32 = pr_smooth_toward(100.0f32, 101.0f32, 1.0f32, 1.0f32)
+        let sf101: gpu.StdUniformFrame = gpu.StdUniformFrame.defaults()
+        sf101.gbuffer_model_view = mv
+        sf101.gbuffer_projection = proj
+        sf101.world_time = 101i32
+        sf101.frame_time = 1.0f32
+        sf101.sun_angle = 0.25f32
+        sf101.shadow_angle = 0.25f32
+        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut ms: gl_api.MockGlState| { ms.uniform_uploads.clear() })
+        assert pr_upload_geometry_frame_uniforms(mut rt, sf101, id_mats) > 0u32
+        assert std.f32.abs((pl_last_float_upload(s, 600i32 + p_ter) ?? -1.0f32) - 101.0f32) < 1.0e-5f32
+        assert std.f32.abs((pl_last_float_upload(s, 800i32 + p_ter) ?? -1.0f32) - exp_sm101) < 1.0e-3f32
+        assert PassGraphRuntime.begin_gbuffer_frame(mut rt)
+        assert pl_count_int_upload(s, 200i32 + p_prep, 101i32) == 1u64
+        assert pl_count_int_upload(s, 200i32 + p_prep, 100i32) == 0u64
+        assert std.f32.abs((pl_last_float_upload(s, 600i32 + p_prep) ?? -1.0f32) - 101.0f32) < 1.0e-5f32
+        assert std.f32.abs((pl_last_float_upload(s, 800i32 + p_prep) ?? -1.0f32) - exp_sm101) < 1.0e-3f32
+        assert std.f32.abs((pl_last_float_upload(s, 400i32 + p_prep) ?? -1.0f32) - 0.25f32) < 1.0e-5f32
+
+        // Completing execute at worldTime 200 expires the retained geometry frame.
+        let u2: gpu.IrisUniformBlock = gpu.IrisUniformBlock.defaults()
+        u2.gbuffer_model_view = mv
+        u2.gbuffer_projection = proj
+        u2.world_time = 200i32
+        u2.frame_time = 1.0f32
+        assert PassGraphRuntime.execute_with_targets(mut rt, u2, 1u32, 0u32, 0u32, true)
+
+        // Frame 3: without a new standalone upload, Prepare uses last_host_iris (200), not stale 101.
+        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut ms: gl_api.MockGlState| { ms.uniform_uploads.clear() })
+        assert PassGraphRuntime.begin_gbuffer_frame(mut rt)
+        assert pl_count_int_upload(s, 200i32 + p_prep, 200i32) == 1u64
+        assert std.f32.abs((pl_last_float_upload(s, 600i32 + p_prep) ?? -1.0f32) - 200.0f32) < 1.0e-5f32
+        assert PassGraphRuntime.execute_with_targets(mut rt, u2, 1u32, 0u32, 0u32, true)
+
+        // Frame 4a: invalid MSFU bytes do not clear the retained geometry frame (verified via bind_stage_pass).
+        let sf301: gpu.StdUniformFrame = gpu.StdUniformFrame.defaults()
+        sf301.gbuffer_model_view = mv
+        sf301.gbuffer_projection = proj
+        sf301.world_time = 301i32
+        sf301.frame_time = 1.0f32
+        assert pr_upload_geometry_frame_uniforms(mut rt, sf301, id_mats) > 0u32
+        assert !pr_apply_msfu_bytes(mut rt, [0u8; 4])
+        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut ms: gl_api.MockGlState| { ms.uniform_uploads.clear() })
+        assert PassGraphRuntime.bind_stage_pass(rt, "gbuffers_terrain")
+        assert pl_count_int_upload(s, 200i32 + p_prep, 301i32) == 1u64
+        assert std.f32.abs((pl_last_float_upload(s, 600i32 + p_prep) ?? -1.0f32) - 301.0f32) < 1.0e-5f32
+        assert PassGraphRuntime.execute_with_targets(mut rt, u2, 1u32, 0u32, 0u32, true)
+
+        // Frame 4b: newer valid MSFU replaces the retained geometry frame.
+        let sf310: gpu.StdUniformFrame = gpu.StdUniformFrame.defaults()
+        sf310.gbuffer_model_view = mv
+        sf310.gbuffer_projection = proj
+        sf310.world_time = 310i32
+        sf310.frame_time = 1.0f32
+        let sf320: gpu.StdUniformFrame = gpu.StdUniformFrame.defaults()
+        sf320.gbuffer_model_view = mv
+        sf320.gbuffer_projection = proj
+        sf320.world_time = 320i32
+        sf320.frame_time = 1.0f32
+        assert pr_upload_geometry_frame_uniforms(mut rt, sf310, id_mats) > 0u32
+        assert pr_apply_msfu_bytes(mut rt, pl_build_msfu_packet(sf320))
+        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut ms: gl_api.MockGlState| { ms.uniform_uploads.clear() })
+        assert PassGraphRuntime.begin_gbuffer_frame(mut rt)
+        assert pl_count_int_upload(s, 200i32 + p_prep, 320i32) == 1u64
+        assert std.f32.abs((pl_last_float_upload(s, 600i32 + p_prep) ?? -1.0f32) - 320.0f32) < 1.0e-5f32
+        assert std.f32.abs((pl_last_float_upload(s, 600i32 + p_ter) ?? -1.0f32) - 320.0f32) < 1.0e-5f32
+        let u4: gpu.IrisUniformBlock = gpu.IrisUniformBlock.defaults()
+        u4.gbuffer_model_view = mv
+        u4.gbuffer_projection = proj
+        u4.world_time = 320i32
+        u4.frame_time = 1.0f32
+        assert PassGraphRuntime.execute_with_targets(mut rt, u4, 1u32, 0u32, 0u32, true)
+
+        // Frame 5a: aborted execute (!GlDispatch.ready) expires the retained geometry frame.
+        let sf401: gpu.StdUniformFrame = gpu.StdUniformFrame.defaults()
+        sf401.gbuffer_model_view = mv
+        sf401.gbuffer_projection = proj
+        sf401.world_time = 401i32
+        sf401.frame_time = 1.0f32
+        assert pr_upload_geometry_frame_uniforms(mut rt, sf401, id_mats) > 0u32
+        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut ms: gl_api.MockGlState| { ms.is_ready = false })
+        assert !PassGraphRuntime.execute_with_targets(mut rt, u4, 1u32, 0u32, 0u32, true)
+        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut ms: gl_api.MockGlState| {
+            ms.is_ready = true
+            ms.uniform_uploads.clear()
+        })
+        assert PassGraphRuntime.begin_gbuffer_frame(mut rt)
+        assert pl_count_int_upload(s, 200i32 + p_prep, 320i32) == 1u64
+        assert std.f32.abs((pl_last_float_upload(s, 600i32 + p_prep) ?? -1.0f32) - 320.0f32) < 1.0e-5f32
+        assert PassGraphRuntime.execute_with_targets(mut rt, u4, 1u32, 0u32, 0u32, true)
+
+        // Frame 5b: resetting the stage gate expires the retained geometry frame.
+        let sf411: gpu.StdUniformFrame = gpu.StdUniformFrame.defaults()
+        sf411.gbuffer_model_view = mv
+        sf411.gbuffer_projection = proj
+        sf411.world_time = 411i32
+        sf411.frame_time = 1.0f32
+        assert pr_upload_geometry_frame_uniforms(mut rt, sf411, id_mats) > 0u32
+        pr_reset_gate_per_frame(rt.stage_gate_handle)
+        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut ms: gl_api.MockGlState| { ms.uniform_uploads.clear() })
+        assert PassGraphRuntime.begin_gbuffer_frame(mut rt)
+        assert pl_count_int_upload(s, 200i32 + p_prep, 320i32) == 1u64
+        assert std.f32.abs((pl_last_float_upload(s, 600i32 + p_prep) ?? -1.0f32) - 320.0f32) < 1.0e-5f32
+        assert PassGraphRuntime.execute_with_targets(mut rt, u4, 1u32, 0u32, 0u32, true)
+
+        // Frame 5c: disabling and re-enabling gbuffers clears the retained geometry frame.
+        let sf421: gpu.StdUniformFrame = gpu.StdUniformFrame.defaults()
+        sf421.gbuffer_model_view = mv
+        sf421.gbuffer_projection = proj
+        sf421.world_time = 421i32
+        sf421.frame_time = 1.0f32
+        assert pr_upload_geometry_frame_uniforms(mut rt, sf421, id_mats) > 0u32
+        pr_set_gbuffers_enabled(mut rt, false)
+        pr_set_gbuffers_enabled(mut rt, true)
+        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut ms: gl_api.MockGlState| { ms.uniform_uploads.clear() })
+        assert PassGraphRuntime.begin_gbuffer_frame(mut rt)
+        assert pl_count_int_upload(s, 200i32 + p_prep, 320i32) == 1u64
+        assert std.f32.abs((pl_last_float_upload(s, 600i32 + p_prep) ?? -1.0f32) - 320.0f32) < 1.0e-5f32
+        assert PassGraphRuntime.execute_with_targets(mut rt, u4, 1u32, 0u32, 0u32, true)
+
         PassGraphRuntime.destroy(mut rt)
     }
     assert gl_api.mock_gl_is_clean(s)

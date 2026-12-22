@@ -2347,6 +2347,7 @@ priv struct PrStageGate {
     priv depthtex1_copied: bool
     priv custom_uniforms_eval_done: bool
     priv uploaded_msfu_epoch: u64
+    priv frame_gen: u64
     priv dirty_mip_main: u16
     priv dirty_mip_alt: u16
     priv dirty_mip_shadow: bool
@@ -2362,6 +2363,7 @@ priv fn pr_stage_gate_new() -> PrStageGate {
         depthtex1_copied: false,
         custom_uniforms_eval_done: false,
         uploaded_msfu_epoch: 0u64,
+        frame_gen: 0u64,
         dirty_mip_main: 0u16,
         dirty_mip_alt: 0u16,
         dirty_mip_shadow: false,
@@ -2378,6 +2380,7 @@ priv fn pr_gate_copy(src: PrStageGate) -> PrStageGate {
         depthtex1_copied: src.depthtex1_copied,
         custom_uniforms_eval_done: src.custom_uniforms_eval_done,
         uploaded_msfu_epoch: src.uploaded_msfu_epoch,
+        frame_gen: src.frame_gen,
         dirty_mip_main: src.dirty_mip_main,
         dirty_mip_alt: src.dirty_mip_alt,
         dirty_mip_shadow: src.dirty_mip_shadow,
@@ -2427,6 +2430,7 @@ priv fn pr_reset_gate_per_frame(h: u64) {
     g.dirty_mip_alt = 0u16
     g.dirty_mip_shadow = false
     g.shadow_mip_flushed = false
+    g.frame_gen = if g.frame_gen == std.u64.MAX { 0u64 } else { g.frame_gen + 1u64 }
     pr_gate_write(h, g)
 }
 
@@ -2457,11 +2461,19 @@ priv fn pr_mark_gate_msfu_uploaded(h: u64, epoch: u64) {
     pr_gate_write(h, g)
 }
 
+priv fn pr_clear_geom_uploaded_frame(mut rt: PassGraphRuntime) {
+    rt.geom_uploaded_frame = .None
+    rt.geom_uploaded_frame_gen = 0u64
+}
+
 priv fn pr_sync_from_gate(mut rt: PassGraphRuntime) {
     if rt.stage_gate_handle == 0u64 {
         return
     }
     let g: PrStageGate = pr_gate_read(rt.stage_gate_handle)
+    if rt.geom_uploaded_frame.is_some() && g.frame_gen != rt.geom_uploaded_frame_gen {
+        pr_clear_geom_uploaded_frame(mut rt)
+    }
     if g.aux_cleared_once {
         rt.aux_cleared_once = true
     }
@@ -2639,6 +2651,8 @@ pub struct PassGraphRuntime {
     priv msfu_pending: bool
     priv msfu_geom_uploaded: bool
     priv msfu_epoch: u64
+    priv geom_uploaded_frame: Option<gpu.StdUniformFrame>
+    priv geom_uploaded_frame_gen: u64
     priv last_host_iris: Option<gpu.IrisUniformBlock>
     priv dimension_id: i32
 }
@@ -2741,6 +2755,8 @@ pub fn PassGraphRuntime.new() -> PassGraphRuntime {
         msfu_pending: false,
         msfu_geom_uploaded: false,
         msfu_epoch: 0u64,
+        geom_uploaded_frame: .None,
+        geom_uploaded_frame_gen: 0u64,
         last_host_iris: .None,
         dimension_id: 0i32,
     }
@@ -2917,6 +2933,7 @@ pub fn PassGraphRuntime.destroy(mut rt: PassGraphRuntime) needs { gl_api.GlDispa
     rt.msfu_pending = false
     rt.msfu_geom_uploaded = false
     rt.msfu_epoch = 0u64
+    pr_clear_geom_uploaded_frame(mut rt)
     rt.last_host_iris = .None
     rt.dimension_id = 0i32
 }
@@ -4077,6 +4094,7 @@ priv fn pr_clear_geometry_exports(mut rt: PassGraphRuntime) {
     rt.stage_fbos = [0u32; 27]
     rt.host_shadow_bound = false
     rt.host_gbuffers_bound = false
+    pr_clear_geom_uploaded_frame(mut rt)
 }
 
 priv fn pr_sync_geometry_exports(mut rt: PassGraphRuntime) {
@@ -4906,6 +4924,7 @@ pub fn PassGraphRuntime.init(
     rt.msfu_pending = false
     rt.msfu_geom_uploaded = false
     rt.msfu_epoch = 0u64
+    pr_clear_geom_uploaded_frame(mut rt)
     rt.last_host_iris = .None
     rt.colortex_fbo_main = [0u32; 16]
     rt.colortex_fbo_alt = [0u32; 16]
@@ -5973,12 +5992,18 @@ pub fn pr_upload_geometry_frame_uniforms(
     frame: gpu.StdUniformFrame,
     tex_matrices: [math.M4; 8],
 ) -> u32 needs { gl_api.GlDispatch } {
+    if !rt.ready || !rt.gbuffer_ready || !gl_api.GlDispatch.ready() {
+        return 0u32
+    }
     let safe_frame: gpu.StdUniformFrame = pr_copy_std_frame(frame)
     let has_f64_cam: bool = safe_frame.camera_position_f64[0] != 0.0f64
         || safe_frame.camera_position_f64[1] != 0.0f64
         || safe_frame.camera_position_f64[2] != 0.0f64
     let _ = pr_finalize_std_frame_preview(rt, true, has_f64_cam, mut safe_frame)
-    pr_upload_geometry_frame_uniforms_inner(mut rt, safe_frame, tex_matrices, true)
+    let updated: u32 = pr_upload_geometry_frame_uniforms_inner(mut rt, safe_frame, tex_matrices, true)
+    rt.geom_uploaded_frame = .Some(pr_copy_std_frame(safe_frame))
+    rt.geom_uploaded_frame_gen = pr_gate_read(rt.stage_gate_handle).frame_gen
+    updated
 }
 
 priv fn pr_copy_iris_block(u: gpu.IrisUniformBlock) -> gpu.IrisUniformBlock {
@@ -6121,6 +6146,13 @@ priv fn pr_resolve_pregeom_frame(rt: PassGraphRuntime) -> Option<gpu.StdUniformF
         }
     }
     if !has_base {
+        if rt.geom_uploaded_frame is .Some(gf) {
+            if rt.stage_gate_handle == 0u64
+                || pr_gate_read(rt.stage_gate_handle).frame_gen == rt.geom_uploaded_frame_gen
+            {
+                return .Some(pr_copy_std_frame(gf))
+            }
+        }
         if rt.last_host_iris is .Some(hi) {
             mf = gpu.StdUniformFrame.from_iris(hi)
             mf.dimension_id = rt.dimension_id
@@ -6262,6 +6294,7 @@ pub fn pr_apply_msfu_bytes(mut rt: PassGraphRuntime, raw: [u8]) -> bool {
     rt.msfu_pending = true
     rt.msfu_geom_uploaded = false
     rt.msfu_epoch = std.u64.saturating_add(rt.msfu_epoch, 1u64)
+    pr_clear_geom_uploaded_frame(mut rt)
     rt.dimension_id = dim_id
     true
 }
@@ -6350,6 +6383,7 @@ pub fn PassGraphRuntime.execute_with_targets(
         rt.host_shadow_bound = false
         rt.host_gbuffers_bound = false
         rt.cu_eval_done_frame = false
+        pr_clear_geom_uploaded_frame(mut rt)
         pr_finish_cu_frame(rt.cu_state_handle, false)
         pr_sync_cu_from_box(mut rt)
         pr_reset_gate_per_frame(rt.stage_gate_handle)
@@ -6401,6 +6435,7 @@ pub fn PassGraphRuntime.execute_with_targets(
         rt.host_shadow_bound = false
         rt.host_gbuffers_bound = false
         rt.cu_eval_done_frame = false
+        pr_clear_geom_uploaded_frame(mut rt)
         pr_finish_cu_frame(rt.cu_state_handle, false)
         pr_sync_cu_from_box(mut rt)
         return false
@@ -6694,6 +6729,7 @@ pub fn PassGraphRuntime.execute_with_targets(
     rt.host_shadow_bound = false
     rt.host_gbuffers_bound = false
     rt.cu_eval_done_frame = false
+    pr_clear_geom_uploaded_frame(mut rt)
     pr_finish_cu_frame(rt.cu_state_handle, true)
     pr_sync_cu_from_box(mut rt)
     rt.last_passes_executed = executed
