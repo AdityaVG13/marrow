@@ -8,6 +8,9 @@ public final class MarrowBridge {
     public static volatile ByteBuffer frameView;
     public static volatile Dispatcher dispatcher;
     private static volatile boolean errorLogged;
+    private static final double[] FULL_CUBE = { 0d, 0d, 0d, 16d, 16d, 16d };
+    private static volatile double[][] shapeBoxes = new double[0][];
+    public static volatile int shapeGeneration;
 
     public interface Dispatcher {
         int onHook(long hookBit);
@@ -36,6 +39,10 @@ public final class MarrowBridge {
         default Object getProxyContainer(int defId, Object state, Object level, Object pos) { return null; }
         default void initBlockState(Object builder, int tag) {}
         default Object interactionResult(int code, int tag) { return null; }
+        default int onBlockUse(int defId, Object state, Object level, Object pos, Object player, Object hit, int tag) { return 0; }
+        default void onBlockPlace(int defId, Object state, Object level, Object pos, Object placer, Object stack, int tag) {}
+        default void onBlockBreak(int defId, Object state, Object level, Object pos, boolean moved, int tag) {}
+        default double[] getBlockShapeBox(int defId) { return null; }
     }
 
     private MarrowBridge() {}
@@ -80,6 +87,36 @@ public final class MarrowBridge {
     public static Object getProxyContainer(int defId, Object state, Object level, Object pos) { Dispatcher d = dispatcher; if (d == null) return null; try { return d.getProxyContainer(defId, state, level, pos); } catch (Throwable t) { logOnce(t); return null; } }
     public static void initBlockState(Object builder, int tag) { Dispatcher d = dispatcher; if (d != null) try { d.initBlockState(builder, tag); } catch (Throwable t) { logOnce(t); } }
     public static Object interactionResult(int code, int tag) { Dispatcher d = dispatcher; if (d == null) return null; try { return d.interactionResult(code, tag); } catch (Throwable t) { logOnce(t); return null; } }
+
+    public static int onBlockUse(int defId, Object state, Object level, Object pos, Object player, Object hit, int tag) {
+        if ((activeHooksMask & (1L << 22)) == 0L) return 0;
+        Dispatcher d = dispatcher; if (d == null) return 0;
+        try { return d.onBlockUse(defId, state, level, pos, player, hit, tag); } catch (Throwable t) { logOnce(t); return 0; }
+    }
+    public static void onBlockPlace(int defId, Object state, Object level, Object pos, Object placer, Object stack, int tag) {
+        if ((activeHooksMask & (1L << 20)) == 0L) return;
+        Dispatcher d = dispatcher; if (d != null) try { d.onBlockPlace(defId, state, level, pos, placer, stack, tag); } catch (Throwable t) { logOnce(t); }
+    }
+    public static void onBlockBreak(int defId, Object state, Object level, Object pos, boolean moved, int tag) {
+        if ((activeHooksMask & (1L << 21)) == 0L) return;
+        Dispatcher d = dispatcher; if (d != null) try { d.onBlockBreak(defId, state, level, pos, moved, tag); } catch (Throwable t) { logOnce(t); }
+    }
+    public static synchronized void registerBlockShape(int blockDefId, double minX, double minY, double minZ, double maxX, double maxY, double maxZ) {
+        if (blockDefId < 0 || blockDefId >= 65536) return;
+        double[][] cur = shapeBoxes;
+        int n = blockDefId >= cur.length ? Math.min(Math.max(16, Integer.highestOneBit(blockDefId) << 1), 65536) : cur.length;
+        double[][] next = new double[n][]; System.arraycopy(cur, 0, next, 0, cur.length);
+        next[blockDefId] = new double[] { minX, minY, minZ, maxX, maxY, maxZ };
+        shapeBoxes = next; shapeGeneration++;
+    }
+    public static synchronized void clearBlockShapes() { shapeBoxes = new double[0][]; shapeGeneration++; }
+    public static double[] getBlockShapeBox(int blockDefId) {
+        double[][] cur = shapeBoxes;
+        if (blockDefId >= 0 && blockDefId < cur.length && cur[blockDefId] != null) return cur[blockDefId];
+        Dispatcher d = dispatcher;
+        if (d != null) try { double[] b = d.getBlockShapeBox(blockDefId); if (b != null && b.length >= 6) return b; } catch (Throwable t) { logOnce(t); }
+        return FULL_CUBE;
+    }
 
     private static void logOnce(Throwable t) { if (!errorLogged) { errorLogged = true; System.err.println("[Marrow] hook error: " + t); } }
 }

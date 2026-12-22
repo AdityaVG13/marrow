@@ -328,7 +328,7 @@ priv fn cmd_diff_png(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
 }
 
 // ---------------------------------------------------------------------------
-// 15. `marrow docs [--root <dir>] [--symbol <name>] [--pkg <name>] [--out <file.json>] [--json]`
+// 15. `marrow docs [--root <dir>] [--symbol <name>] [--pkg <name>] [--out <file.json>] [--json] [--site-schema]`
 // ---------------------------------------------------------------------------
 
 /// Extracted method entry inside a `pub service` declaration.
@@ -345,12 +345,50 @@ pub struct DocMethod {
     pub fails: Vec<str>
 }
 
+/// Extracted public field entry inside a `pub struct` declaration.
+pub struct DocField {
+    /// Field identifier.
+    pub name: str
+    /// Declared field type expression.
+    pub type_name: str
+    /// Joined `///` doc-comment text directly above the field (empty when undocumented).
+    pub doc: str
+}
+
+/// Extracted variant entry inside a `pub enum` declaration.
+pub struct DocVariant {
+    /// Variant name (including inline payload for single-line variants, or `Name { ... }` for multiline struct variants).
+    pub name: str
+    /// Joined `///` doc-comment text directly above the variant (empty when undocumented).
+    pub doc: str
+}
+
+/// Per-package summary matching the `PkgStat` interface emitted by `site/scripts/gen_docs.ts`.
+pub struct DocPackage {
+    /// Declared package name.
+    pub pkg: str
+    /// Normalized repo-relative package directory (for example `packages/sdk`).
+    pub dir: str
+    /// Canonical architecture tier (`0..6`).
+    pub tier: u32
+    /// Concise one-line package description.
+    pub summary: str
+    /// Number of emitted public items belonging to this package.
+    pub count: u64
+    /// Provenance marker (`"source"`).
+    pub origin: str
+}
+
 /// Extracted top-level public API item matching the `apiDocs.ts` schema.
 pub struct DocItem {
+    /// Stable unique identifier (`"<pkg>:<kind>:<name>"`, suffixed with `:<line>` on collision).
+    pub id: str
     /// Owning package name (from `package.blood` or `namespace`).
     pub package: str
     /// Declared Blood namespace in the source file.
     pub namespace_name: str
+    /// Canonical architecture tier (`0..6`).
+    pub tier: u32
     /// Item kind: `service`, `struct`, `enum`, `fn`, `const`, or `layer`.
     pub kind: str
     /// Unqualified symbol name.
@@ -359,6 +397,8 @@ pub struct DocItem {
     pub signature: str
     /// Joined `///` doc-comment text directly above the item.
     pub doc: str
+    /// Leading attributes attached directly above or inline with the declaration.
+    pub attrs: Vec<str>
     /// Services listed inside `needs { ... }`.
     pub needs: Vec<str>
     /// Error types listed inside `fails { ... }`.
@@ -367,9 +407,20 @@ pub struct DocItem {
     pub file: str
     /// One-based line number of the declaration.
     pub line: u32
+    /// Provenance marker (`"source"`).
+    pub origin: str
     /// Member methods for `service` items.
     pub methods: Vec<DocMethod>
+    /// Public fields for `struct` items.
+    pub fields: Vec<DocField>
+    /// Variants for `enum` items.
+    pub variants: Vec<DocVariant>
 }
+
+priv const DOC_BODY_NONE: u8 = 0u8
+priv const DOC_BODY_SERVICE: u8 = 1u8
+priv const DOC_BODY_STRUCT: u8 = 2u8
+priv const DOC_BODY_ENUM: u8 = 3u8
 
 priv fn doc_is_space(c: u8) -> bool {
     c == ' ' || c == '\t' || c == '\r' || c == '\n'
@@ -403,6 +454,48 @@ priv fn doc_split_lines(src: str) -> Vec<str> {
     out
 }
 
+priv fn doc_is_triple_quote(s: str, i: u64) -> bool {
+    i + 2u64 < s.len()
+        && s.byte(i) == '"'
+        && s.byte(i + 1u64) == '"'
+        && s.byte(i + 2u64) == '"'
+}
+
+priv fn doc_skip_raw_str(s: str, start: u64) -> Option<u64> {
+    let n: u64 = s.len()
+    if start >= n || s.byte(start) != 'r' {
+        return .None
+    }
+    if start > 0u64 && doc_is_ident_char(s.byte(start - 1u64)) {
+        return .None
+    }
+    let p: u64 = start + 1u64
+    let hashes: u64 = 0u64
+    while p < n && s.byte(p) == '#' {
+        hashes += 1u64
+        p += 1u64
+    }
+    if p >= n || s.byte(p) != '"' {
+        return .None
+    }
+    p += 1u64
+    while p < n {
+        if s.byte(p) == '"' {
+            let q: u64 = p + 1u64
+            let h: u64 = 0u64
+            while h < hashes && q < n && s.byte(q) == '#' {
+                h += 1u64
+                q += 1u64
+            }
+            if h == hashes {
+                return .Some(q)
+            }
+        }
+        p += 1u64
+    }
+    .Some(n)
+}
+
 priv fn doc_strip_line_comment(s: str) -> str {
     let n: u64 = s.len()
     let in_str: bool = false
@@ -415,25 +508,105 @@ priv fn doc_strip_line_comment(s: str) -> str {
             if esc { esc = false }
             else if c == '\\' { esc = true }
             else if c == '"' { in_str = false }
+            i += 1u64
         } else if in_chr {
             if esc { esc = false }
             else if c == '\\' { esc = true }
             else if c == 39u8 { in_chr = false }
+            i += 1u64
+        } else if doc_is_triple_quote(s, i) {
+            return s.clone()
         } else {
-            if c == '"' {
-                in_str = true
-            } else if c == 39u8 {
-                in_chr = true
-            } else if c == '/' && i + 1u64 < n && s.byte(i + 1u64) == '/' {
-                return s[0u64..i].clone()
+            match doc_skip_raw_str(s, i) {
+                .Some(nxt) => {
+                    i = nxt
+                },
+                .None => {
+                    if c == '"' {
+                        in_str = true
+                        i += 1u64
+                    } else if c == 39u8 {
+                        in_chr = true
+                        i += 1u64
+                    } else if c == '/' && i + 1u64 < n && s.byte(i + 1u64) == '/' {
+                        return s[0u64..i].clone()
+                    } else {
+                        i += 1u64
+                    }
+                },
             }
         }
-        i += 1u64
     }
     s.clone()
 }
 
-priv fn doc_brace_delta(s: str) -> i32 {
+priv fn doc_scan_line_braces(s: str, mut in_triple: bool) -> i32 {
+    let n: u64 = s.len()
+    let in_str: bool = false
+    let in_chr: bool = false
+    let esc: bool = false
+    let delta: i32 = 0i32
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = s.byte(i)
+        if in_triple {
+            if esc {
+                esc = false
+                i += 1u64
+            } else if c == '\\' {
+                esc = true
+                i += 1u64
+            } else if doc_is_triple_quote(s, i) {
+                in_triple = false
+                i += 3u64
+            } else {
+                i += 1u64
+            }
+        } else if in_str {
+            if esc { esc = false }
+            else if c == '\\' { esc = true }
+            else if c == '"' { in_str = false }
+            i += 1u64
+        } else if in_chr {
+            if esc { esc = false }
+            else if c == '\\' { esc = true }
+            else if c == 39u8 { in_chr = false }
+            i += 1u64
+        } else if doc_is_triple_quote(s, i) {
+            in_triple = true
+            esc = false
+            i += 3u64
+        } else {
+            match doc_skip_raw_str(s, i) {
+                .Some(nxt) => {
+                    i = nxt
+                },
+                .None => {
+                    if c == '"' {
+                        in_str = true
+                        i += 1u64
+                    } else if c == 39u8 {
+                        in_chr = true
+                        i += 1u64
+                    } else if c == '/' && i + 1u64 < n && s.byte(i + 1u64) == '/' {
+                        break
+                    } else if c == '{' {
+                        delta += 1i32
+                        i += 1u64
+                    } else if c == '}' {
+                        delta -= 1i32
+                        i += 1u64
+                    } else {
+                        i += 1u64
+                    }
+                },
+            }
+        }
+    }
+    delta
+}
+
+priv fn doc_paren_delta(s: str) -> i32 {
     let n: u64 = s.len()
     let in_str: bool = false
     let in_chr: bool = false
@@ -446,24 +619,31 @@ priv fn doc_brace_delta(s: str) -> i32 {
             if esc { esc = false }
             else if c == '\\' { esc = true }
             else if c == '"' { in_str = false }
+            i += 1u64
         } else if in_chr {
             if esc { esc = false }
             else if c == '\\' { esc = true }
             else if c == 39u8 { in_chr = false }
+            i += 1u64
+        } else if doc_is_triple_quote(s, i) {
+            break
+        } else if c == '"' {
+            in_str = true
+            i += 1u64
+        } else if c == 39u8 {
+            in_chr = true
+            i += 1u64
+        } else if c == '/' && i + 1u64 < n && s.byte(i + 1u64) == '/' {
+            break
+        } else if c == '(' {
+            delta += 1i32
+            i += 1u64
+        } else if c == ')' {
+            delta -= 1i32
+            i += 1u64
         } else {
-            if c == '"' {
-                in_str = true
-            } else if c == 39u8 {
-                in_chr = true
-            } else if c == '/' && i + 1u64 < n && s.byte(i + 1u64) == '/' {
-                break
-            } else if c == '{' {
-                delta += 1i32
-            } else if c == '}' {
-                delta -= 1i32
-            }
+            i += 1u64
         }
-        i += 1u64
     }
     delta
 }
@@ -478,6 +658,15 @@ priv fn doc_prev_word(s: str, before: u64) -> str {
         start -= 1u64
     }
     s[start..end].clone()
+}
+
+priv fn doc_is_sig_clause_kw(w: str) -> bool {
+    w == "needs"
+        || w == "fails"
+        || w == "from"
+        || w == "where"
+        || w == "requires"
+        || w == "ensures"
 }
 
 priv fn doc_find_body_brace(s: str) -> Option<u64> {
@@ -512,7 +701,7 @@ priv fn doc_find_body_brace(s: str) -> Option<u64> {
             } else if c == '{' {
                 if depth == 0i32 && paren == 0i32 {
                     let prev: str = doc_prev_word(s, i)
-                    if prev != "needs" && prev != "fails" {
+                    if !doc_is_sig_clause_kw(prev) {
                         return .Some(i)
                     }
                 }
@@ -526,12 +715,114 @@ priv fn doc_find_body_brace(s: str) -> Option<u64> {
     .None
 }
 
+priv fn doc_find_matching_brace(s: str, open_idx: u64) -> Option<u64> {
+    let n: u64 = s.len()
+    if open_idx >= n || s.byte(open_idx) != '{' {
+        return .None
+    }
+    let in_str: bool = false
+    let in_chr: bool = false
+    let esc: bool = false
+    let depth: i32 = 0i32
+    let i: u64 = open_idx
+    while i < n {
+        let c: u8 = s.byte(i)
+        if in_str {
+            if esc { esc = false }
+            else if c == '\\' { esc = true }
+            else if c == '"' { in_str = false }
+        } else if in_chr {
+            if esc { esc = false }
+            else if c == '\\' { esc = true }
+            else if c == 39u8 { in_chr = false }
+        } else if c == '"' {
+            in_str = true
+        } else if c == 39u8 {
+            in_chr = true
+        } else if c == '/' && i + 1u64 < n && s.byte(i + 1u64) == '/' {
+            break
+        } else if c == '{' {
+            depth += 1i32
+        } else if c == '}' {
+            depth -= 1i32
+            if depth == 0i32 {
+                return .Some(i)
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn doc_split_top_level_commas(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let n: u64 = s.len()
+    let in_str: bool = false
+    let in_chr: bool = false
+    let esc: bool = false
+    let paren: i32 = 0i32
+    let bracket: i32 = 0i32
+    let brace: i32 = 0i32
+    let angle: i32 = 0i32
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = s.byte(i)
+        if in_str {
+            if esc { esc = false }
+            else if c == '\\' { esc = true }
+            else if c == '"' { in_str = false }
+        } else if in_chr {
+            if esc { esc = false }
+            else if c == '\\' { esc = true }
+            else if c == 39u8 { in_chr = false }
+        } else if c == '"' {
+            in_str = true
+        } else if c == 39u8 {
+            in_chr = true
+        } else if c == '(' {
+            paren += 1i32
+        } else if c == ')' {
+            if paren > 0i32 { paren -= 1i32 }
+        } else if c == '[' {
+            bracket += 1i32
+        } else if c == ']' {
+            if bracket > 0i32 { bracket -= 1i32 }
+        } else if c == '{' {
+            brace += 1i32
+        } else if c == '}' {
+            if brace > 0i32 { brace -= 1i32 }
+        } else if c == '<' {
+            angle += 1i32
+        } else if c == '>' {
+            let is_arrow: bool = i > 0u64 && s.byte(i - 1u64) == '-'
+            if !is_arrow && angle > 0i32 { angle -= 1i32 }
+        } else if c == ',' && paren == 0i32 && bracket == 0i32 && brace == 0i32 && angle == 0i32 {
+            let part: str = s[start..i].trim().clone()
+            if part.len() > 0u64 {
+                out.push(move part)
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < n {
+        let part: str = s[start..n].trim().clone()
+        if part.len() > 0u64 {
+            out.push(move part)
+        }
+    }
+    out
+}
+
 priv fn doc_parse_clause_list(sig: str, keyword: str) -> Vec<str> {
     let out: Vec<str> = Vec.new<str>()
     let n: u64 = sig.len()
     let klen: u64 = keyword.len()
     let in_str: bool = false
+    let in_chr: bool = false
     let esc: bool = false
+    let paren: i32 = 0i32
     let i: u64 = 0u64
     while i < n {
         let c: u8 = sig.byte(i)
@@ -540,10 +831,24 @@ priv fn doc_parse_clause_list(sig: str, keyword: str) -> Vec<str> {
             else if c == '\\' { esc = true }
             else if c == '"' { in_str = false }
             i += 1u64
+        } else if in_chr {
+            if esc { esc = false }
+            else if c == '\\' { esc = true }
+            else if c == 39u8 { in_chr = false }
+            i += 1u64
         } else if c == '"' {
             in_str = true
             i += 1u64
-        } else if i + klen <= n && sig[i..i + klen] == keyword {
+        } else if c == 39u8 {
+            in_chr = true
+            i += 1u64
+        } else if c == '(' {
+            paren += 1i32
+            i += 1u64
+        } else if c == ')' {
+            if paren > 0i32 { paren -= 1i32 }
+            i += 1u64
+        } else if paren == 0i32 && i + klen <= n && sig[i..i + klen] == keyword {
             let before_ok: bool = i == 0u64 || !doc_is_ident_char(sig.byte(i - 1u64))
             let after_ok: bool = i + klen == n || !doc_is_ident_char(sig.byte(i + klen))
             if before_ok && after_ok {
@@ -582,7 +887,7 @@ priv fn doc_parse_clause_list(sig: str, keyword: str) -> Vec<str> {
     out
 }
 
-priv fn doc_strip_attrs(s: str) -> str {
+priv fn doc_take_attrs(s: str, mut out: Vec<str>) -> str {
     let n: u64 = s.len()
     let pos: u64 = 0u64
     loop {
@@ -590,8 +895,11 @@ priv fn doc_strip_attrs(s: str) -> str {
         if pos >= n || s.byte(pos) != '@' {
             break
         }
+        let attr_start: u64 = pos
         pos += 1u64
-        while pos < n && doc_is_ident_char(s.byte(pos)) { pos += 1u64 }
+        while pos < n && (doc_is_ident_char(s.byte(pos)) || s.byte(pos) == '.') {
+            pos += 1u64
+        }
         if pos < n && s.byte(pos) == '(' {
             let depth: i32 = 1i32
             let in_str: bool = false
@@ -611,8 +919,18 @@ priv fn doc_strip_attrs(s: str) -> str {
                 pos += 1u64
             }
         }
+        if pos > attr_start + 1u64 {
+            out.push(s[attr_start..pos].clone())
+        } else {
+            break
+        }
     }
     s[pos..n].trim().clone()
+}
+
+priv fn doc_strip_attrs(s: str) -> str {
+    let scratch: Vec<str> = Vec.new<str>()
+    doc_take_attrs(s, mut scratch)
 }
 
 priv fn doc_read_word(s: str, mut pos: u64, allow_dot: bool) -> str {
@@ -652,6 +970,88 @@ priv fn doc_match_pub_decl(s: str) -> Option<(str, str)> {
         return .None
     }
     .Some((move kw, move name))
+}
+
+priv fn doc_parse_struct_field(raw_line: str) -> Option<(str, str)> {
+    let stripped: str = doc_strip_line_comment(raw_line)
+    let body: str = doc_strip_attrs(stripped.trim())
+    if body.len() == 0u64 {
+        return .None
+    }
+    let pos: u64 = 0u64
+    let vis: str = doc_read_word(body, mut pos, false)
+    if vis != "pub" {
+        return .None
+    }
+    let fname: str = doc_read_word(body, mut pos, false)
+    if fname.len() == 0u64 {
+        return .None
+    }
+    let n: u64 = body.len()
+    while pos < n && doc_is_space(body.byte(pos)) { pos += 1u64 }
+    if pos >= n || body.byte(pos) != ':' {
+        return .None
+    }
+    pos += 1u64
+    while pos < n && doc_is_space(body.byte(pos)) { pos += 1u64 }
+    let end: u64 = n
+    while end > pos {
+        let last: u8 = body.byte(end - 1u64)
+        if doc_is_space(last) || last == ',' || last == '}' {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    if end <= pos {
+        return .None
+    }
+    let ftype: str = body[pos..end].trim().clone()
+    if ftype.len() == 0u64 {
+        return .None
+    }
+    .Some((move fname, move ftype))
+}
+
+priv fn doc_parse_enum_variant(raw_line: str, opens_block: bool) -> Option<str> {
+    let stripped: str = doc_strip_line_comment(raw_line)
+    let body: str = doc_strip_attrs(stripped.trim())
+    if body.len() == 0u64 || body.byte(0u64) == '}' {
+        return .None
+    }
+    if !doc_is_ident_start(body.byte(0u64)) {
+        return .None
+    }
+    if opens_block {
+        let i: u64 = 0u64
+        while i < body.len() {
+            if body.byte(i) == '{' {
+                let head: str = body[0u64..i].trim().clone()
+                if head.len() == 0u64 {
+                    return .None
+                }
+                return .Some("${head} { ... }")
+            }
+            i += 1u64
+        }
+    }
+    let end: u64 = body.len()
+    while end > 0u64 {
+        let last: u8 = body.byte(end - 1u64)
+        if doc_is_space(last) || last == ',' {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    if end == 0u64 {
+        return .None
+    }
+    let vname: str = body[0u64..end].trim().clone()
+    if vname.len() == 0u64 {
+        return .None
+    }
+    .Some(move vname)
 }
 
 priv fn doc_join_comments(parts: Vec<str>) -> str {
@@ -702,6 +1102,112 @@ priv fn doc_collapse_sig(s: str) -> str {
     bytes_to_str_lossy(b).trim().clone()
 }
 
+priv fn doc_normalize_path(p: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(p.len())
+    let i: u64 = 0u64
+    while i < p.len() {
+        let c: u8 = p.byte(i)
+        b.push_byte(if c == '\\' { '/' } else { c })
+        i += 1u64
+    }
+    let out: str = bytes_to_str_lossy(b)
+    let start: u64 = 0u64
+    while start + 2u64 <= out.len() && out[start..start + 2u64] == "./" {
+        start += 2u64
+    }
+    let end: u64 = out.len()
+    while end > start + 1u64 && out.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    out[start..end].clone()
+}
+
+priv fn doc_path_in_segment(path: str, seg: str) -> bool {
+    let norm: str = doc_normalize_path(path)
+    let prefix: str = "${seg}/"
+    let mid: str = "/${seg}/"
+    norm.starts_with(prefix) || norm.contains(mid)
+}
+
+/// Resolves the canonical Marrow architecture tier (`0..6`) for `pkg_name` at `path_hint`.
+pub fn doc_resolve_tier(pkg_name: str, path_hint: str) -> u32 {
+    let is_mod: bool = doc_path_in_segment(path_hint, "mods")
+        || doc_path_in_segment(path_hint, "examples")
+    match package_tier(pkg_name, is_mod) {
+        .Some(t) => t,
+        .None => if doc_path_in_segment(path_hint, "kits") { 4u32 } else { 0u32 },
+    }
+}
+
+/// Returns the concise one-line summary for a known Marrow workspace package, or `""`.
+pub fn doc_package_summary(pkg: str) -> str {
+    if pkg == "marrow" { "Public 5-service mod SDK v2 (Host, Ui, Gpu, World, Data) and unified SimHost test layer." }
+    else if pkg == "wire" { "Zero-copy HostFrame (4,096 B), SPSC rings, hook bits, and little-endian codecs." }
+    else if pkg == "pack" { "Deterministic .clot fused pack builder (BLAKE3-256) and zero-alloc mmap reader." }
+    else if pkg == "manifest" { "marrow.blood parser (Mod/Library/Kit/Pack), SemVer validation, capability firewall, lockfile v2, and dispatch emitter." }
+    else if pkg == "resource" { "Unified 16-byte ResourceStack, binary TLV MetaStore, filters, Inventory, and StorageLedger." }
+    else if pkg == "thermo" { "Zero-float fixed-point milli-Kelvin heat, fluid, chemical mix, radiation, and reactor solvers." }
+    else if pkg == "graph" { "ChunkSpatialIndex, CSR transport graphs, Union-Find, MultiblockSolver, 16-channel router, and RedstoneNet." }
+    else if pkg == "storage" { "Multi-disk priority-bucketed StorageNetwork, MRSD1 binary codec, query parser, and delta ring." }
+    else if pkg == "craft" { "TagStore, RecipeIndex, iterative flat-DAG AutocraftSolver, and fixed-point EmcSolver." }
+    else if pkg == "content" { "Declarative binary definitions for blocks, items, tools, armor, fluids, chemicals, entities, loot, and configs." }
+    else if pkg == "combat" { "Mining, weapon, armor, energy-shield, durability, enchantments, status effects, and modular tool math." }
+    else if pkg == "ai" { "Generational SoA EntityWorld, SpatialGrid3D, swept AABB physics, bounded A* pathfinding, and GoalRunner." }
+    else if pkg == "noise" { "Xoroshiro128++, Perlin/Normal/Worley noise, iterative DensityGraph, 6D biomes, surface rules, and structures." }
+    else if pkg == "chunk" { "Standalone native 16x16x16 culled & greedy chunk mesher, smooth AO, 47-tile CTM LUT, and frustum culler." }
+    else if pkg == "mesh" { "MaxRects atlas packer, Minecraft JSON model & multipart blockstate baker, OBJ parser, and VoxelShape raycast." }
+    else if pkg == "anim" { "Skeletal rigs, quaternions, Bedrock animation JSON parser, blending, and 256-bone mat3x4 palette solver." }
+    else if pkg == "particle" { "131,072-slot SoA GPU particle pool, emitters, and 32-byte instanced packer." }
+    else if pkg == "layout" { "Iterative flexbox, O(1) virtual-scroll grid, 9-point HUD anchors, exclusion zones, and springs." }
+    else if pkg == "text" { "Rich formatted text, compact binary LocaleTable, word-wrap, and UTF-8 TextEditor with undo/redo." }
+    else if pkg == "theme" { "Theme tokens (vanilla light/dark & studio dark/high-contrast), 9-slice tessellator, and procedural 256x256 atlas." }
+    else if pkg == "font" { "Proportional pixel font scanner and pure-Blood TrueType parser + SDF/AA rasterizer." }
+    else if pkg == "input" { "Keybind & chord registry, conflict detection, repeat/double-tap tracking, and slot drag-split gestures." }
+    else if pkg == "cmd" { "Declarative Brigadier-style command parser, selectors, relative coords, permissions, and tab completion." }
+    else if pkg == "net" { "Bit-packed codecs, rate-limited PacketRouter, ChunkTracker, login handshake, and anti-dupe ScreenTable." }
+    else if pkg == "save" { "Crash-safe BLAKE3 BlobFrame, torn-write WalLog, RegionStore, and SchemaPlan migrations." }
+    else if pkg == "nbt" { "Arena-backed Minecraft NBT (BE/gzip/zlib/rootless), SNBT, and Anvil .mca reader with bomb guards." }
+    else if pkg == "schematic" { "Sponge .schem v2/v3, vanilla structure .nbt, and Litematica .litematic codecs." }
+    else if pkg == "portal" { "Planar portal frame matcher, linked-portal cache with coordinate scaling, and safe exit search." }
+    else if pkg == "progress" { "Advancement/quest DAG, trigger matching, idempotent rewards, toasts, and player statistics." }
+    else if pkg == "audio" { "Procedural DSP synthesizer, biquad filters, clean-room presets, and WAV PCM16 codec." }
+    else if pkg == "expr" { "Zero-alloc sandboxed Molang & bytecode expression compiler and stack VM." }
+    else if pkg == "semver" { "SemVer 2.0.0 parser, Cargo-style ranges, and backtracking dependency resolver." }
+    else if pkg == "zip" { "Safe pure-Blood ZIP reader/writer with traversal, symlink, and zip-bomb defenses." }
+    else if pkg == "bcfg" { "Canonical .bcfg, .properties, and options.txt parser and encoder." }
+    else if pkg == "http" { "Zero-copy HTTP/1.1 framing, URL percent-encoding, MIME lookup, Base64, and JSON-RPC 2.0." }
+    else if pkg == "diag" { "Per-mod timing histograms, secret scrubber, crash report builder, and Chrome-trace ring." }
+    else if pkg == "bot" { "Cancellable, timeout-bounded headless player controller (goto, look, dig, interact, events)." }
+    else if pkg == "video" { "Async PBO ring, realtime/fixed-step pacing, lossless .mvid RLE codec, and ffmpeg argv builder." }
+    else if pkg == "launcher" { "Standalone vanilla Minecraft metadata parser, safe native extractor, and PNG snapshot diff." }
+    else if pkg == "importer" { "License-audited upstream asset compiler (Mekanism, Ender IO, Refined Storage, JEI -> .clot)." }
+    else if pkg == "math" { "V2/V3/V4/M4 math, frustum culling, and HDR tonemap helpers." }
+    else if pkg == "image" { "Pure-Blood 5-filter PNG decoder and stored-DEFLATE PNG encoder." }
+    else if pkg == "gpu" { "OpenGL program cache, FBO/MRT routing, 6-mip Kawase bloom, and PBO screenshots." }
+    else if pkg == "ui" { "Immediate-mode 1-draw-call SDF UI with live semantic tree emission." }
+    else if pkg == "agent" { "Loopback HTTP/1.1 control server, VirtualClock, and 3-in-60 trap quarantine." }
+    else if pkg == "runtime" { "Single fused native library exporting the 10-function marrow_* C ABI." }
+    else if pkg == "sim" { "Zero-capability SoA simulation kernel, recipe codecs, and CSR trigram index." }
+    else if pkg == "sys" { "Thin cross-platform C11 shim for OpenGL dispatch, dynload, mmap, IPC, and JNI." }
+    else if pkg == "worldgen" { "Deterministic bare-metal world generation pipeline, chunk buffer, and feature placement." }
+    else if pkg == "cli" { "Single native marrow CLI for scaffolding, DAG checks, building, fusing, testing, and docs." }
+    else if pkg == "kit_vanilla" { "Official shareable Minecraft-native light/dark UI kit for containers and machine screens." }
+    else if pkg == "kit_studio" { "Official dark-slate Minecraft-native UI kit for developer tools, overlays, and inspectors." }
+    else if pkg == "bloodstream" { "Flagship standalone Tier A shader engine mod with instant-swap built-in presets." }
+    else if pkg == "jei" { "Unofficial Marrow port inspired by JustEnoughItems: ingredient index, recipes, and bookmarks." }
+    else if pkg == "refinedstorage" { "Unofficial Marrow port inspired by Refined Storage: grid views, networks, and logistics." }
+    else if pkg == "enderio" { "Unofficial Marrow port inspired by Ender IO: machines, capacitors, conduits, and obelisks." }
+    else if pkg == "mekanism" { "Unofficial Marrow port inspired by Mekanism: processing, upgrades, and thermal machines." }
+    else if pkg == "laserio" { "Unofficial Marrow port inspired by LaserIO: card-driven logistics nodes and 3D laser beams." }
+    else if pkg == "ember" { "Flagship tutorial and showcase mod combining declarative content, weapons, and worldgen." }
+    else if pkg == "showcase" { "Interactive Minecraft-native UI kit and widget showcase mod built on kit_vanilla and kit_studio." }
+    else if pkg == "vitals" { "Minimal FPS, frame-time sparkline, boot breakdown, and per-mod telemetry HUD." }
+    else if pkg == "optic" { "Smooth scroll-adjustable zoom and detached freecam mod." }
+    else if pkg == "probe" { "Live mod inspector, capability firewall auditor, trap log, and hot-reload drawer." }
+    else if pkg == "siphon" { "Showcase factory simulation, logistics, and custom worldgen mod." }
+    else { "" }
+}
+
 priv fn doc_push_item(
     mut items: Vec<DocItem>,
     pkg: str,
@@ -712,44 +1218,85 @@ priv fn doc_push_item(
     move name: str,
     move signature: str,
     move doc: str,
+    move attrs: Vec<str>,
     move needs: Vec<str>,
     move fails: Vec<str>,
 ) {
+    let norm_file: str = doc_normalize_path(file_path)
+    let id: str = "${pkg}:${kind}:${name}"
+    let tier: u32 = doc_resolve_tier(pkg, norm_file)
     items.push(DocItem {
+        id: move id
         package: pkg.clone()
         namespace_name: ns.clone()
+        tier: tier
         kind: move kind
         name: move name
         signature: move signature
         doc: move doc
+        attrs: move attrs
         needs: move needs
         fails: move fails
-        file: file_path.clone()
+        file: move norm_file
         line: line
+        origin: "source"
         methods: Vec.new<DocMethod>()
+        fields: Vec.new<DocField>()
+        variants: Vec.new<DocVariant>()
     })
 }
 
-/// Extracts `///` doc comments and top-level `pub service|struct|enum|fn|const|layer` items
-/// from a Blood source string.
+priv fn doc_service_method_needs_more(cur: str, paren: i32) -> bool {
+    if paren > 0i32 {
+        return true
+    }
+    let t: str = cur.trim().clone()
+    if t.ends_with("->") || t.ends_with(",") || t.ends_with("=") {
+        return true
+    }
+    let last_w: str = doc_prev_word(t, t.len())
+    if doc_is_sig_clause_kw(last_w) {
+        return true
+    }
+    let dummy_triple: bool = false
+    let bd: i32 = doc_scan_line_braces(t, mut dummy_triple)
+    bd > 0i32
+}
+
+/// Extracts `///` doc comments, leading attributes, struct fields, enum variants, service methods,
+/// and top-level `pub service|struct|enum|fn|const|layer` items from a Blood source string.
 pub fn extract_blood_docs(src: str, pkg_hint: str, file_path: str) -> Vec<DocItem> {
     let lines: Vec<str> = doc_split_lines(src)
     let items: Vec<DocItem> = Vec.new<DocItem>()
     let ns: str = pkg_hint.clone()
     let pending_docs: Vec<str> = Vec.new<str>()
-    let pending_method_docs: Vec<str> = Vec.new<str>()
+    let pending_attrs: Vec<str> = Vec.new<str>()
+    let pending_member_docs: Vec<str> = Vec.new<str>()
     let depth: i32 = 0i32
-    let in_service: bool = false
-    let svc_idx: u64 = 0u64
+    let in_triple: bool = false
+    let body_mode: u8 = DOC_BODY_NONE
+    let body_idx: u64 = 0u64
 
     let i: u64 = 0u64
     while i < lines.len() {
         let raw: str = lines[i].clone()
-        let trimmed: str = raw.trim().clone()
+        if in_triple {
+            let td: i32 = doc_scan_line_braces(raw, mut in_triple)
+            depth += td
+            if depth <= 0i32 {
+                depth = 0i32
+                body_mode = DOC_BODY_NONE
+                pending_member_docs.clear()
+            }
+            i += 1u64
+            continue
+        }
 
+        let trimmed: str = raw.trim().clone()
         if depth == 0i32 {
             if trimmed.len() == 0u64 {
                 pending_docs.clear()
+                pending_attrs.clear()
                 i += 1u64
             } else if trimmed.starts_with("///") {
                 pending_docs.push(trimmed[3u64..trimmed.len()].trim().clone())
@@ -763,23 +1310,28 @@ pub fn extract_blood_docs(src: str, pkg_hint: str, file_path: str) -> Vec<DocIte
                     ns = found_ns
                 }
                 pending_docs.clear()
+                pending_attrs.clear()
                 i += 1u64
             } else {
-                let body: str = doc_strip_attrs(trimmed)
+                let stripped_line: str = doc_strip_line_comment(trimmed)
+                let body: str = doc_take_attrs(stripped_line.trim(), mut pending_attrs)
                 if body.len() == 0u64 {
                     i += 1u64
                 } else {
                     let start_line: u32 = (i + 1u64).to_u32()
-                    let delta: i32 = doc_brace_delta(raw)
+                    let delta: i32 = doc_scan_line_braces(raw, mut in_triple)
                     match doc_match_pub_decl(body) {
                         .Some((kind, name)) => {
                             let doc_text: str = doc_join_comments(pending_docs)
+                            let attrs_list: Vec<str> = pending_attrs.clone()
                             pending_docs.clear()
+                            pending_attrs.clear()
+                            let is_placeholder: bool = name == "PLACEHOLDER_VERSION"
                             let pkg_ref: str = if pkg_hint.len() > 0u64 { pkg_hint } else { ns }
                             if kind == "fn" || kind == "layer" {
-                                let cur_sig: str = doc_strip_line_comment(body)
+                                let cur_sig: str = body.clone()
                                 let open_brace: Option<u64> = doc_find_body_brace(cur_sig)
-                                while open_brace is .None && i + 1u64 < lines.len() {
+                                while open_brace is .None && !in_triple && i + 1u64 < lines.len() {
                                     let nxt: str = lines[i + 1u64].trim().clone()
                                     if nxt.len() == 0u64
                                         || nxt.starts_with("///")
@@ -790,7 +1342,7 @@ pub fn extract_blood_docs(src: str, pkg_hint: str, file_path: str) -> Vec<DocIte
                                         break
                                     }
                                     i += 1u64
-                                    delta += doc_brace_delta(lines[i])
+                                    delta += doc_scan_line_braces(lines[i], mut in_triple)
                                     cur_sig.push(" ")
                                     cur_sig.push(doc_strip_line_comment(nxt))
                                     open_brace = doc_find_body_brace(cur_sig)
@@ -802,37 +1354,92 @@ pub fn extract_blood_docs(src: str, pkg_hint: str, file_path: str) -> Vec<DocIte
                                 let clean_sig: str = doc_collapse_sig(head)
                                 let needs_list: Vec<str> = doc_parse_clause_list(clean_sig, "needs")
                                 let fails_list: Vec<str> = doc_parse_clause_list(clean_sig, "fails")
-                                doc_push_item(mut items, pkg_ref, ns, file_path, start_line, move kind, move name, move clean_sig, move doc_text, move needs_list, move fails_list)
+                                if !is_placeholder {
+                                    doc_push_item(mut items, pkg_ref, ns, file_path, start_line, move kind, move name, move clean_sig, move doc_text, move attrs_list, move needs_list, move fails_list)
+                                }
                             } else if kind == "service" {
-                                let stripped: str = doc_strip_line_comment(body)
-                                let head: str = match doc_find_body_brace(stripped) {
-                                    .Some(bi) => stripped[0u64..bi].clone(),
-                                    .None => stripped.clone(),
+                                let head: str = match doc_find_body_brace(body) {
+                                    .Some(bi) => body[0u64..bi].clone(),
+                                    .None => body.clone(),
                                 }
                                 let clean_sig: str = doc_collapse_sig(head)
                                 let needs_list: Vec<str> = doc_parse_clause_list(clean_sig, "needs")
                                 let fails_list: Vec<str> = doc_parse_clause_list(clean_sig, "fails")
-                                svc_idx = items.len()
-                                doc_push_item(mut items, pkg_ref, ns, file_path, start_line, move kind, move name, move clean_sig, move doc_text, move needs_list, move fails_list)
-                                if delta > 0i32 {
-                                    in_service = true
-                                    pending_method_docs.clear()
+                                if !is_placeholder {
+                                    body_idx = items.len()
+                                    doc_push_item(mut items, pkg_ref, ns, file_path, start_line, move kind, move name, move clean_sig, move doc_text, move attrs_list, move needs_list, move fails_list)
+                                    if delta > 0i32 {
+                                        body_mode = DOC_BODY_SERVICE
+                                        pending_member_docs.clear()
+                                    }
                                 }
                             } else if kind == "struct" || kind == "enum" {
-                                let stripped: str = doc_strip_line_comment(body)
-                                let head: str = match doc_find_body_brace(stripped) {
-                                    .Some(bi) => stripped[0u64..bi].clone(),
-                                    .None => stripped.clone(),
+                                let is_struct: bool = kind == "struct"
+                                let brace_pos: Option<u64> = doc_find_body_brace(body)
+                                let head: str = match brace_pos {
+                                    .Some(bi) => body[0u64..bi].clone(),
+                                    .None => body.clone(),
                                 }
                                 let clean_sig: str = doc_collapse_sig(head)
-                                doc_push_item(mut items, pkg_ref, ns, file_path, start_line, move kind, move name, move clean_sig, move doc_text, Vec.new<str>(), Vec.new<str>())
+                                if !is_placeholder {
+                                    body_idx = items.len()
+                                    doc_push_item(mut items, pkg_ref, ns, file_path, start_line, move kind, move name, move clean_sig, move doc_text, move attrs_list, Vec.new<str>(), Vec.new<str>())
+                                    if delta > 0i32 {
+                                        body_mode = if is_struct { DOC_BODY_STRUCT } else { DOC_BODY_ENUM }
+                                        pending_member_docs.clear()
+                                    } else {
+                                        match brace_pos {
+                                            .Some(open_i) => {
+                                                match doc_find_matching_brace(body, open_i) {
+                                                    .Some(close_i) => {
+                                                        if close_i > open_i + 1u64 {
+                                                            let inner: str = body[open_i + 1u64..close_i].clone()
+                                                            let parts: Vec<str> = doc_split_top_level_commas(inner)
+                                                            let pi: u64 = 0u64
+                                                            while pi < parts.len() {
+                                                                if is_struct {
+                                                                    match doc_parse_struct_field(parts[pi]) {
+                                                                        .Some((fname, ftype)) => {
+                                                                            items[body_idx].fields.push(DocField {
+                                                                                name: move fname
+                                                                                type_name: move ftype
+                                                                                doc: ""
+                                                                            })
+                                                                        },
+                                                                        .None => (),
+                                                                    }
+                                                                } else {
+                                                                    match doc_parse_enum_variant(parts[pi], false) {
+                                                                        .Some(vname) => {
+                                                                            items[body_idx].variants.push(DocVariant {
+                                                                                name: move vname
+                                                                                doc: ""
+                                                                            })
+                                                                        },
+                                                                        .None => (),
+                                                                    }
+                                                                }
+                                                                pi += 1u64
+                                                            }
+                                                        }
+                                                    },
+                                                    .None => (),
+                                                }
+                                            },
+                                            .None => (),
+                                        }
+                                    }
+                                }
                             } else {
-                                let clean_sig: str = doc_collapse_sig(doc_strip_line_comment(body))
-                                doc_push_item(mut items, pkg_ref, ns, file_path, start_line, move kind, move name, move clean_sig, move doc_text, Vec.new<str>(), Vec.new<str>())
+                                let clean_sig: str = doc_collapse_sig(body)
+                                if !is_placeholder {
+                                    doc_push_item(mut items, pkg_ref, ns, file_path, start_line, move kind, move name, move clean_sig, move doc_text, move attrs_list, Vec.new<str>(), Vec.new<str>())
+                                }
                             }
                         },
                         .None => {
                             pending_docs.clear()
+                            pending_attrs.clear()
                         },
                     }
                     depth += delta
@@ -841,15 +1448,17 @@ pub fn extract_blood_docs(src: str, pkg_hint: str, file_path: str) -> Vec<DocIte
                 }
             }
         } else {
-            if in_service && depth == 1i32 {
+            let line_delta: i32 = doc_scan_line_braces(raw, mut in_triple)
+            if depth == 1i32 && body_mode == DOC_BODY_SERVICE {
                 if trimmed.len() == 0u64 {
-                    pending_method_docs.clear()
+                    pending_member_docs.clear()
                 } else if trimmed.starts_with("///") {
-                    pending_method_docs.push(trimmed[3u64..trimmed.len()].trim().clone())
+                    pending_member_docs.push(trimmed[3u64..trimmed.len()].trim().clone())
                 } else if trimmed.starts_with("//") {
                     ()
                 } else {
-                    let mbody: str = doc_strip_attrs(trimmed)
+                    let mstrip: str = doc_strip_line_comment(trimmed)
+                    let mbody: str = doc_strip_attrs(mstrip.trim())
                     if mbody.len() > 0u64 {
                         let mpos: u64 = 0u64
                         let first_w: str = doc_read_word(mbody, mut mpos, false)
@@ -859,16 +1468,39 @@ pub fn extract_blood_docs(src: str, pkg_hint: str, file_path: str) -> Vec<DocIte
                         if first_w == "fn" {
                             let mname: str = doc_read_word(mbody, mut mpos, false)
                             if mname.len() > 0u64 {
-                                let mstrip: str = doc_strip_line_comment(mbody)
-                                let mhead: str = match doc_find_body_brace(mstrip) {
-                                    .Some(bi) => mstrip[0u64..bi].clone(),
-                                    .None => mstrip.clone(),
+                                let cur_m: str = mbody.clone()
+                                let mparen: i32 = doc_paren_delta(cur_m)
+                                while doc_find_body_brace(cur_m) is .None
+                                    && doc_service_method_needs_more(cur_m, mparen)
+                                    && !in_triple
+                                    && i + 1u64 < lines.len()
+                                {
+                                    let nxt_raw: str = lines[i + 1u64].clone()
+                                    let nxt: str = nxt_raw.trim().clone()
+                                    if nxt.len() == 0u64
+                                        || nxt == "}"
+                                        || nxt.starts_with("///")
+                                        || nxt.starts_with("fn ")
+                                        || nxt.starts_with("pub fn ")
+                                    {
+                                        break
+                                    }
+                                    i += 1u64
+                                    line_delta += doc_scan_line_braces(nxt_raw, mut in_triple)
+                                    let nxt_code: str = doc_strip_line_comment(nxt)
+                                    mparen += doc_paren_delta(nxt_code)
+                                    cur_m.push(" ")
+                                    cur_m.push(nxt_code)
+                                }
+                                let mhead: str = match doc_find_body_brace(cur_m) {
+                                    .Some(bi) => cur_m[0u64..bi].clone(),
+                                    .None => cur_m.clone(),
                                 }
                                 let msig: str = doc_collapse_sig(mhead)
                                 let mneeds: Vec<str> = doc_parse_clause_list(msig, "needs")
                                 let mfails: Vec<str> = doc_parse_clause_list(msig, "fails")
-                                let mdoc: str = doc_join_comments(pending_method_docs)
-                                items[svc_idx].methods.push(DocMethod {
+                                let mdoc: str = doc_join_comments(pending_member_docs)
+                                items[body_idx].methods.push(DocMethod {
                                     name: move mname
                                     signature: move msig
                                     doc: move mdoc
@@ -877,21 +1509,331 @@ pub fn extract_blood_docs(src: str, pkg_hint: str, file_path: str) -> Vec<DocIte
                                 })
                             }
                         }
-                        pending_method_docs.clear()
+                        pending_member_docs.clear()
                     }
                 }
+            } else if depth == 1i32 && body_mode == DOC_BODY_STRUCT {
+                if trimmed.len() == 0u64 {
+                    pending_member_docs.clear()
+                } else if trimmed.starts_with("///") {
+                    pending_member_docs.push(trimmed[3u64..trimmed.len()].trim().clone())
+                } else if trimmed.starts_with("//") {
+                    ()
+                } else {
+                    let fstrip: str = doc_strip_line_comment(trimmed)
+                    let fbody: str = doc_strip_attrs(fstrip.trim())
+                    if fbody.len() > 0u64 {
+                        match doc_parse_struct_field(fbody) {
+                            .Some((fname, ftype)) => {
+                                let fdoc: str = doc_join_comments(pending_member_docs)
+                                items[body_idx].fields.push(DocField {
+                                    name: move fname
+                                    type_name: move ftype
+                                    doc: move fdoc
+                                })
+                            },
+                            .None => (),
+                        }
+                        pending_member_docs.clear()
+                    }
+                }
+            } else if depth == 1i32 && body_mode == DOC_BODY_ENUM {
+                if trimmed.len() == 0u64 {
+                    pending_member_docs.clear()
+                } else if trimmed.starts_with("///") {
+                    pending_member_docs.push(trimmed[3u64..trimmed.len()].trim().clone())
+                } else if trimmed.starts_with("//") {
+                    ()
+                } else {
+                    let vstrip: str = doc_strip_line_comment(trimmed)
+                    let vbody: str = doc_strip_attrs(vstrip.trim())
+                    if vbody.len() > 0u64 {
+                        match doc_parse_enum_variant(vbody, line_delta > 0i32) {
+                            .Some(vname) => {
+                                let vdoc: str = doc_join_comments(pending_member_docs)
+                                items[body_idx].variants.push(DocVariant {
+                                    name: move vname
+                                    doc: move vdoc
+                                })
+                            },
+                            .None => (),
+                        }
+                        pending_member_docs.clear()
+                    }
+                }
+            } else if depth > 1i32 {
+                // Inside a nested method body or struct-variant payload; do not leak docs outward.
+                pending_member_docs.clear()
             }
-            depth += doc_brace_delta(raw)
+            depth += line_delta
             if depth <= 0i32 {
                 depth = 0i32
-                in_service = false
-                pending_method_docs.clear()
+                body_mode = DOC_BODY_NONE
+                pending_member_docs.clear()
                 pending_docs.clear()
+                pending_attrs.clear()
             }
             i += 1u64
         }
     }
     items
+}
+
+priv fn doc_kind_rank(kind: str) -> u32 {
+    if kind == "service" { 0u32 }
+    else if kind == "struct" { 1u32 }
+    else if kind == "enum" { 2u32 }
+    else if kind == "fn" { 3u32 }
+    else if kind == "const" { 4u32 }
+    else { 5u32 }
+}
+
+priv fn doc_marrow_core_rank(name: str) -> u32 {
+    if name == "Host" { 0u32 }
+    else if name == "Ui" { 1u32 }
+    else if name == "Gpu" { 2u32 }
+    else if name == "World" { 3u32 }
+    else if name == "Data" { 4u32 }
+    else if name == "Sim" { 5u32 }
+    else if name == "SimHost" { 6u32 }
+    else { 99u32 }
+}
+
+priv fn doc_pkg_rank(pkg: str, tier: u32) -> u32 {
+    if pkg == "marrow" { 0u32 } else { tier + 1u32 }
+}
+
+priv fn doc_pkg_less(a: DocPackage, b: DocPackage) -> bool {
+    let ra: u32 = doc_pkg_rank(a.pkg, a.tier)
+    let rb: u32 = doc_pkg_rank(b.pkg, b.tier)
+    if ra != rb { return ra < rb }
+    a.pkg < b.pkg
+}
+
+priv fn doc_item_less(a: DocItem, b: DocItem) -> bool {
+    if a.package != b.package {
+        let ra: u32 = doc_pkg_rank(a.package, a.tier)
+        let rb: u32 = doc_pkg_rank(b.package, b.tier)
+        if ra != rb { return ra < rb }
+        return a.package < b.package
+    }
+    let ka: u32 = doc_kind_rank(a.kind)
+    let kb: u32 = doc_kind_rank(b.kind)
+    if ka != kb { return ka < kb }
+    if a.package == "marrow" {
+        let ma: u32 = doc_marrow_core_rank(a.name)
+        let mb: u32 = doc_marrow_core_rank(b.name)
+        if ma != mb { return ma < mb }
+    }
+    if a.name != b.name { return a.name < b.name }
+    if a.file != b.file { return a.file < b.file }
+    a.line < b.line
+}
+
+priv fn doc_clone_item(it: DocItem) -> DocItem {
+    let ms: Vec<DocMethod> = Vec.with_capacity<DocMethod>(it.methods.len())
+    let mi: u64 = 0u64
+    while mi < it.methods.len() {
+        ms.push(DocMethod {
+            name: it.methods[mi].name.clone()
+            signature: it.methods[mi].signature.clone()
+            doc: it.methods[mi].doc.clone()
+            needs: it.methods[mi].needs.clone()
+            fails: it.methods[mi].fails.clone()
+        })
+        mi += 1u64
+    }
+    let fs: Vec<DocField> = Vec.with_capacity<DocField>(it.fields.len())
+    let fi: u64 = 0u64
+    while fi < it.fields.len() {
+        fs.push(DocField {
+            name: it.fields[fi].name.clone()
+            type_name: it.fields[fi].type_name.clone()
+            doc: it.fields[fi].doc.clone()
+        })
+        fi += 1u64
+    }
+    let vs: Vec<DocVariant> = Vec.with_capacity<DocVariant>(it.variants.len())
+    let vi: u64 = 0u64
+    while vi < it.variants.len() {
+        vs.push(DocVariant {
+            name: it.variants[vi].name.clone()
+            doc: it.variants[vi].doc.clone()
+        })
+        vi += 1u64
+    }
+    DocItem {
+        id: it.id.clone()
+        package: it.package.clone()
+        namespace_name: it.namespace_name.clone()
+        tier: it.tier
+        kind: it.kind.clone()
+        name: it.name.clone()
+        signature: it.signature.clone()
+        doc: it.doc.clone()
+        attrs: it.attrs.clone()
+        needs: it.needs.clone()
+        fails: it.fails.clone()
+        file: it.file.clone()
+        line: it.line
+        origin: it.origin.clone()
+        methods: move ms
+        fields: move fs
+        variants: move vs
+    }
+}
+
+priv fn doc_sorted_items(items: Vec<DocItem>) -> Vec<DocItem> {
+    let n: u64 = items.len()
+    let idx: Vec<u64> = Vec.with_capacity<u64>(n)
+    let tmp: Vec<u64> = Vec.with_capacity<u64>(n)
+    let i: u64 = 0u64
+    while i < n {
+        idx.push(i)
+        tmp.push(i)
+        i += 1u64
+    }
+    // Iterative bottom-up merge sort over indices so large workspaces sort in O(n log n).
+    let width: u64 = 1u64
+    while width < n {
+        let left: u64 = 0u64
+        while left < n {
+            let mid: u64 = if left + width < n { left + width } else { n }
+            let right: u64 = if left + width * 2u64 < n { left + width * 2u64 } else { n }
+            let a: u64 = left
+            let b: u64 = mid
+            let k: u64 = left
+            while a < mid && b < right {
+                if !doc_item_less(items[idx[b]], items[idx[a]]) {
+                    tmp[k] = idx[a]
+                    a += 1u64
+                } else {
+                    tmp[k] = idx[b]
+                    b += 1u64
+                }
+                k += 1u64
+            }
+            while a < mid {
+                tmp[k] = idx[a]
+                a += 1u64
+                k += 1u64
+            }
+            while b < right {
+                tmp[k] = idx[b]
+                b += 1u64
+                k += 1u64
+            }
+            left += width * 2u64
+        }
+        let c: u64 = 0u64
+        while c < n {
+            idx[c] = tmp[c]
+            c += 1u64
+        }
+        width *= 2u64
+    }
+    let out: Vec<DocItem> = Vec.with_capacity<DocItem>(n)
+    let j: u64 = 0u64
+    while j < n {
+        out.push(doc_clone_item(items[idx[j]]))
+        j += 1u64
+    }
+    out
+}
+
+/// Assigns deterministic, collision-free `id` values (`"<pkg>:<kind>:<name>"`,
+/// appending `:<line>` and if needed `:<seq>` when duplicates exist).
+pub fn doc_dedup_ids(mut items: Vec<DocItem>) {
+    let base_counts: Map<str, u64> = Map.new<str, u64>()
+    let used: Map<str, bool> = Map.new<str, bool>()
+    let i: u64 = 0u64
+    while i < items.len() {
+        let base: str = if items[i].id.len() > 0u64 {
+            items[i].id.clone()
+        } else {
+            "${items[i].package}:${items[i].kind}:${items[i].name}"
+        }
+        let prev_n: u64 = match base_counts.lookup(base) {
+            .Some(v) => v,
+            .None => 0u64,
+        }
+        let cand: str = if prev_n == 0u64 {
+            base.clone()
+        } else {
+            "${base}:${items[i].line}"
+        }
+        let seq: u64 = prev_n + 1u64
+        while used.lookup(cand) is .Some(_) {
+            cand = "${base}:${items[i].line}:${seq}"
+            seq += 1u64
+        }
+        base_counts.insert(base, prev_n + 1u64)
+        used.insert(cand.clone(), true)
+        items[i].id = move cand
+        i += 1u64
+    }
+}
+
+priv fn doc_build_packages(items: Vec<DocItem>, pkg_dirs: Map<str, str>) -> Vec<DocPackage> {
+    let pkgs: Vec<DocPackage> = Vec.new<DocPackage>()
+    let by_name: Map<str, u64> = Map.new<str, u64>()
+    let i: u64 = 0u64
+    while i < items.len() {
+        let pname: str = items[i].package.clone()
+        match by_name.lookup(pname) {
+            .Some(pi) => {
+                pkgs[pi].count += 1u64
+            },
+            .None => {
+                let pi: u64 = pkgs.len()
+                let dir: str = match pkg_dirs.lookup(pname) {
+                    .Some(d) => d.clone(),
+                    .None => doc_normalize_path(pparent(items[i].file)),
+                }
+                let origin: str = if items[i].origin.len() > 0u64 {
+                    items[i].origin.clone()
+                } else {
+                    "source"
+                }
+                pkgs.push(DocPackage {
+                    pkg: pname.clone()
+                    dir: move dir
+                    tier: items[i].tier
+                    summary: doc_package_summary(pname)
+                    count: 1u64
+                    origin: move origin
+                })
+                by_name.insert(move pname, pi)
+            },
+        }
+        i += 1u64
+    }
+    let j: u64 = 1u64
+    while j < pkgs.len() {
+        let cur: DocPackage = DocPackage {
+            pkg: pkgs[j].pkg.clone()
+            dir: pkgs[j].dir.clone()
+            tier: pkgs[j].tier
+            summary: pkgs[j].summary.clone()
+            count: pkgs[j].count
+            origin: pkgs[j].origin.clone()
+        }
+        let pos: u64 = j
+        while pos > 0u64 && doc_pkg_less(cur, pkgs[pos - 1u64]) {
+            pkgs[pos] = DocPackage {
+                pkg: pkgs[pos - 1u64].pkg.clone()
+                dir: pkgs[pos - 1u64].dir.clone()
+                tier: pkgs[pos - 1u64].tier
+                summary: pkgs[pos - 1u64].summary.clone()
+                count: pkgs[pos - 1u64].count
+                origin: pkgs[pos - 1u64].origin.clone()
+            }
+            pos -= 1u64
+        }
+        pkgs[pos] = move cur
+        j += 1u64
+    }
+    pkgs
 }
 
 priv fn doc_push_str_array(mut b: std.bytes.Bytes, xs: Vec<str>) {
@@ -905,19 +1847,54 @@ priv fn doc_push_str_array(mut b: std.bytes.Bytes, xs: Vec<str>) {
     b.push_byte(']')
 }
 
-/// Serializes extracted `DocItem`s into RFC 8259 JSON matching `apiDocs.ts` fields.
-pub fn format_docs_json(items: Vec<DocItem>) -> str {
-    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(items.len() * 192u64 + 64u64)
+/// Serializes extracted `DocItem`s and `DocPackage` summaries into RFC 8259 JSON.
+/// When `site_schema` is `true`, omits the legacy `"package"` alias so every item and
+/// package object matches `site/scripts/gen_docs.ts` (`ApiItem` and `PkgStat`) strictly.
+pub fn format_docs_json_full(items: Vec<DocItem>, packages: Vec<DocPackage>, site_schema: bool) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(items.len() * 256u64 + packages.len() * 128u64 + 128u64)
     b.push_str("{\"count\":")
     b.push_u64(items.len())
-    b.push_str(",\"items\":[")
+    b.push_str(",\"packages\":[")
+    let pi: u64 = 0u64
+    while pi < packages.len() {
+        if pi > 0u64 { b.push_byte(',') }
+        b.push_str("{\"pkg\":")
+        json_push_str(mut b, packages[pi].pkg)
+        b.push_str(",\"dir\":")
+        json_push_str(mut b, packages[pi].dir)
+        b.push_str(",\"tier\":")
+        b.push_u64(packages[pi].tier.to_u64())
+        b.push_str(",\"summary\":")
+        json_push_str(mut b, packages[pi].summary)
+        b.push_str(",\"count\":")
+        b.push_u64(packages[pi].count)
+        b.push_str(",\"origin\":")
+        let po: str = if packages[pi].origin.len() > 0u64 { packages[pi].origin } else { "source" }
+        json_push_str(mut b, po)
+        b.push_byte('}')
+        pi += 1u64
+    }
+    b.push_str("],\"items\":[")
     let i: u64 = 0u64
     while i < items.len() {
         if i > 0u64 { b.push_byte(',') }
-        b.push_str("{\"package\":")
+        let item_id: str = if items[i].id.len() > 0u64 {
+            items[i].id.clone()
+        } else {
+            "${items[i].package}:${items[i].kind}:${items[i].name}"
+        }
+        b.push_str("{\"id\":")
+        json_push_str(mut b, item_id)
+        b.push_str(",\"pkg\":")
         json_push_str(mut b, items[i].package)
+        if !site_schema {
+            b.push_str(",\"package\":")
+            json_push_str(mut b, items[i].package)
+        }
         b.push_str(",\"namespace\":")
         json_push_str(mut b, items[i].namespace_name)
+        b.push_str(",\"tier\":")
+        b.push_u64(items[i].tier.to_u64())
         b.push_str(",\"kind\":")
         json_push_str(mut b, items[i].kind)
         b.push_str(",\"name\":")
@@ -926,15 +1903,13 @@ pub fn format_docs_json(items: Vec<DocItem>) -> str {
         json_push_str(mut b, items[i].signature)
         b.push_str(",\"doc\":")
         json_push_str(mut b, items[i].doc)
+        b.push_str(",\"attrs\":")
+        doc_push_str_array(mut b, items[i].attrs)
         b.push_str(",\"needs\":")
         doc_push_str_array(mut b, items[i].needs)
         b.push_str(",\"fails\":")
         doc_push_str_array(mut b, items[i].fails)
-        b.push_str(",\"file\":")
-        json_push_str(mut b, items[i].file)
-        b.push_str(",\"line\":")
-        b.push_u64(items[i].line.to_u64())
-        if items[i].methods.len() > 0u64 {
+        if items[i].kind == "service" || items[i].methods.len() > 0u64 {
             b.push_str(",\"methods\":[")
             let mi: u64 = 0u64
             while mi < items[i].methods.len() {
@@ -954,6 +1929,47 @@ pub fn format_docs_json(items: Vec<DocItem>) -> str {
             }
             b.push_byte(']')
         }
+        if items[i].fields.len() > 0u64 {
+            b.push_str(",\"fields\":[")
+            let fi: u64 = 0u64
+            while fi < items[i].fields.len() {
+                if fi > 0u64 { b.push_byte(',') }
+                b.push_str("{\"name\":")
+                json_push_str(mut b, items[i].fields[fi].name)
+                b.push_str(",\"type\":")
+                json_push_str(mut b, items[i].fields[fi].type_name)
+                if items[i].fields[fi].doc.len() > 0u64 {
+                    b.push_str(",\"doc\":")
+                    json_push_str(mut b, items[i].fields[fi].doc)
+                }
+                b.push_byte('}')
+                fi += 1u64
+            }
+            b.push_byte(']')
+        }
+        if items[i].variants.len() > 0u64 {
+            b.push_str(",\"variants\":[")
+            let vi: u64 = 0u64
+            while vi < items[i].variants.len() {
+                if vi > 0u64 { b.push_byte(',') }
+                b.push_str("{\"name\":")
+                json_push_str(mut b, items[i].variants[vi].name)
+                if items[i].variants[vi].doc.len() > 0u64 {
+                    b.push_str(",\"doc\":")
+                    json_push_str(mut b, items[i].variants[vi].doc)
+                }
+                b.push_byte('}')
+                vi += 1u64
+            }
+            b.push_byte(']')
+        }
+        b.push_str(",\"file\":")
+        json_push_str(mut b, items[i].file)
+        b.push_str(",\"line\":")
+        b.push_u64(items[i].line.to_u64())
+        b.push_str(",\"origin\":")
+        let orig: str = if items[i].origin.len() > 0u64 { items[i].origin } else { "source" }
+        json_push_str(mut b, orig)
         b.push_byte('}')
         i += 1u64
     }
@@ -961,15 +1977,84 @@ pub fn format_docs_json(items: Vec<DocItem>) -> str {
     bytes_to_str_lossy(b)
 }
 
-priv fn doc_normalize_path(p: str) -> str {
-    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(p.len())
-    let i: u64 = 0u64
-    while i < p.len() {
-        let c: u8 = p.byte(i)
-        b.push_byte(if c == '\\' { '/' } else { c })
-        i += 1u64
+/// Serializes extracted `DocItem`s into RFC 8259 JSON matching `apiDocs.ts` fields,
+/// retaining the legacy `"package"` key alongside `"pkg"` for backward compatibility.
+pub fn format_docs_json(items: Vec<DocItem>) -> str {
+    let empty_dirs: Map<str, str> = Map.new<str, str>()
+    let pkgs: Vec<DocPackage> = doc_build_packages(items, empty_dirs)
+    format_docs_json_full(items, pkgs, false)
+}
+
+/// Parses the `members: [ ... ]` string list from a `workspace.blood` manifest.
+pub fn doc_parse_workspace_members(src: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let n: u64 = src.len()
+    let pos: u64 = 0u64
+    pkg_skip_trivia(src, mut pos)
+    let root_kw: str = pkg_read_ident(src, mut pos)
+    if root_kw != "Workspace" {
+        return out
     }
-    bytes_to_str_lossy(b)
+    pkg_skip_trivia(src, mut pos)
+    if pos >= n || src.byte(pos) != '{' {
+        return out
+    }
+    pos += 1u64
+    while pos < n {
+        pkg_skip_trivia(src, mut pos)
+        if pos >= n || src.byte(pos) == '}' {
+            break
+        }
+        let key: str = pkg_read_ident(src, mut pos)
+        if key.len() == 0u64 {
+            pos += 1u64
+            continue
+        }
+        pkg_skip_trivia(src, mut pos)
+        if pos >= n || src.byte(pos) != ':' {
+            break
+        }
+        pos += 1u64
+        pkg_skip_trivia(src, mut pos)
+        if key == "members" && pos < n && src.byte(pos) == '[' {
+            pos += 1u64
+            while pos < n {
+                pkg_skip_trivia(src, mut pos)
+                if pos >= n || src.byte(pos) == ']' {
+                    if pos < n { pos += 1u64 }
+                    break
+                }
+                if src.byte(pos) == '"' {
+                    let member: str = pkg_read_str(src, mut pos)
+                    if member.len() > 0u64 {
+                        out.push(doc_normalize_path(member))
+                    }
+                } else {
+                    pos += 1u64
+                }
+                pkg_skip_trivia(src, mut pos)
+                if pos < n && src.byte(pos) == ',' {
+                    pos += 1u64
+                }
+            }
+            return out
+        } else if pos < n && src.byte(pos) == '[' {
+            pkg_skip_balanced(src, mut pos, '[', ']')
+        } else if pos < n && src.byte(pos) == '{' {
+            pkg_skip_balanced(src, mut pos, '{', '}')
+        } else if pos < n && src.byte(pos) == '"' {
+            let _ = pkg_read_str(src, mut pos)
+        } else {
+            while pos < n && src.byte(pos) != ',' && src.byte(pos) != '}' && src.byte(pos) != 10u8 {
+                pos += 1u64
+            }
+        }
+        pkg_skip_trivia(src, mut pos)
+        if pos < n && src.byte(pos) == ',' {
+            pos += 1u64
+        }
+    }
+    out
 }
 
 priv fn doc_should_skip_dir(name: str) -> bool {
@@ -1024,15 +2109,31 @@ priv fn doc_should_skip_file(rel: str) -> bool {
         || base.ends_with("_spec.blood")
 }
 
-priv fn doc_resolve_package(file_path: str, mut cache: Map<str, str>) -> str needs { std.sys.Fs } {
+priv struct DocTarget {
+    priv disk_path: str
+    priv report_path: str
+    priv pkg_name: str
+    priv pkg_dir: str
+}
+
+priv fn doc_resolve_package(
+    file_path: str,
+    mut name_cache: Map<str, str>,
+    mut dir_cache: Map<str, str>,
+) -> (str, str) needs { std.sys.Fs } {
     let dir: str = pparent(file_path)
     let visited: Vec<str> = Vec.new<str>()
     let steps: u32 = 0u32
-    let found: str = ""
+    let found_name: str = ""
+    let found_dir: str = ""
     while dir.len() > 0u64 && steps < 16u32 {
-        match cache.lookup(dir) {
+        match name_cache.lookup(dir) {
             .Some(cached) => {
-                found = cached.clone()
+                found_name = cached.clone()
+                found_dir = match dir_cache.lookup(dir) {
+                    .Some(cd) => cd.clone(),
+                    .None => "",
+                }
                 break
             },
             .None => (),
@@ -1042,7 +2143,8 @@ priv fn doc_resolve_package(file_path: str, mut cache: Map<str, str>) -> str nee
         match fs_read_text(pf) {
             .Some(txt) => {
                 let parsed: ParsedPkg = parse_package_blood(txt)
-                found = parsed.name
+                found_name = parsed.name
+                found_dir = doc_normalize_path(dir)
                 break
             },
             .None => (),
@@ -1056,10 +2158,54 @@ priv fn doc_resolve_package(file_path: str, mut cache: Map<str, str>) -> str nee
     }
     let vi: u64 = 0u64
     while vi < visited.len() {
-        cache.insert(visited[vi].clone(), found.clone())
+        name_cache.insert(visited[vi].clone(), found_name.clone())
+        dir_cache.insert(visited[vi].clone(), found_dir.clone())
         vi += 1u64
     }
-    found
+    (move found_name, move found_dir)
+}
+
+priv fn doc_collect_workspace_targets(
+    ws_root: str,
+    members: Vec<str>,
+    mut targets: Vec<DocTarget>,
+    mut pkg_dirs: Map<str, str>,
+) needs { std.sys.Fs } {
+    let sorted: Vec<str> = members.clone()
+    sorted.sort()
+    let mi: u64 = 0u64
+    while mi < sorted.len() {
+        let member: str = sorted[mi].clone()
+        let member_disk: str = pjoin(ws_root, member)
+        if fs_is_dir(member_disk) {
+            let pname: str = ""
+            match fs_read_text(pjoin(member_disk, "package.blood")) {
+                .Some(txt) => {
+                    let parsed: ParsedPkg = parse_package_blood(txt)
+                    pname = parsed.name
+                },
+                .None => (),
+            }
+            if pname.len() > 0u64 {
+                pkg_dirs.insert(pname.clone(), member.clone())
+            }
+            let rels: Vec<str> = Vec.new<str>()
+            collect_doc_files_rec(member_disk, "", mut rels)
+            let ri: u64 = 0u64
+            while ri < rels.len() {
+                if !doc_should_skip_file(rels[ri]) {
+                    targets.push(DocTarget {
+                        disk_path: pjoin(member_disk, rels[ri])
+                        report_path: doc_normalize_path(pjoin(member, rels[ri]))
+                        pkg_name: pname.clone()
+                        pkg_dir: member.clone()
+                    })
+                }
+                ri += 1u64
+            }
+        }
+        mi += 1u64
+    }
 }
 
 priv fn doc_item_matches_symbol(item: DocItem, sym: str) -> bool {
@@ -1074,41 +2220,13 @@ priv fn doc_item_matches_symbol(item: DocItem, sym: str) -> bool {
     q_pkg == sym
 }
 
-priv fn doc_clone_item(it: DocItem) -> DocItem {
-    let ms: Vec<DocMethod> = Vec.with_capacity<DocMethod>(it.methods.len())
-    let mi: u64 = 0u64
-    while mi < it.methods.len() {
-        ms.push(DocMethod {
-            name: it.methods[mi].name.clone()
-            signature: it.methods[mi].signature.clone()
-            doc: it.methods[mi].doc.clone()
-            needs: it.methods[mi].needs.clone()
-            fails: it.methods[mi].fails.clone()
-        })
-        mi += 1u64
-    }
-    DocItem {
-        package: it.package.clone()
-        namespace_name: it.namespace_name.clone()
-        kind: it.kind.clone()
-        name: it.name.clone()
-        signature: it.signature.clone()
-        doc: it.doc.clone()
-        needs: it.needs.clone()
-        fails: it.fails.clone()
-        file: it.file.clone()
-        line: it.line
-        methods: move ms
-    }
-}
-
 priv fn doc_print_item_detail(it: DocItem) needs { std.sys.Stdio } {
     let qual: str = if it.namespace_name.len() > 0u64 {
         "${it.namespace_name}.${it.name}"
     } else {
         it.name.clone()
     }
-    out_line("${qual} (${it.kind}) — ${it.file}:${it.line}")
+    out_line("${qual} (${it.kind}) - ${it.file}:${it.line}")
     if it.doc.len() > 0u64 {
         out_line(it.doc)
     }
@@ -1126,14 +2244,40 @@ priv fn doc_print_item_detail(it: DocItem) needs { std.sys.Stdio } {
             mi += 1u64
         }
     }
+    if it.fields.len() > 0u64 {
+        out_line("")
+        out_line("Fields (${it.fields.len()}):")
+        let fi: u64 = 0u64
+        while fi < it.fields.len() {
+            out_line("  pub ${it.fields[fi].name}: ${it.fields[fi].type_name}")
+            if it.fields[fi].doc.len() > 0u64 {
+                out_line("    ${it.fields[fi].doc}")
+            }
+            fi += 1u64
+        }
+    }
+    if it.variants.len() > 0u64 {
+        out_line("")
+        out_line("Variants (${it.variants.len()}):")
+        let vi: u64 = 0u64
+        while vi < it.variants.len() {
+            out_line("  .${it.variants[vi].name}")
+            if it.variants[vi].doc.len() > 0u64 {
+                out_line("    ${it.variants[vi].doc}")
+            }
+            vi += 1u64
+        }
+    }
 }
 
 priv fn cmd_docs(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
-    let root: str = "packages"
+    let root: str = ""
+    let root_set: bool = false
     let symbol: str = ""
     let pkg_filter: str = ""
     let out_file: str = ""
     let as_json: bool = false
+    let site_schema: bool = false
 
     let i: u64 = 1u64
     while i < args.len() {
@@ -1141,6 +2285,7 @@ priv fn cmd_docs(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
         if a == "--root" && i + 1u64 < args.len() {
             i += 1u64
             root = args[i].clone()
+            root_set = true
         } else if a == "--symbol" && i + 1u64 < args.len() {
             i += 1u64
             symbol = args[i].clone()
@@ -1152,43 +2297,94 @@ priv fn cmd_docs(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
             out_file = args[i].clone()
         } else if a == "--json" {
             as_json = true
+        } else if a == "--site-schema" {
+            site_schema = true
+            as_json = true
         } else {
-            err_line("usage: marrow docs [--root <dir>] [--symbol <name>] [--pkg <name>] [--out <file.json>] [--json]")
+            err_line("usage: marrow docs [--root <dir>] [--symbol <name>] [--pkg <name>] [--out <file.json>] [--json] [--site-schema]")
             return 2u8
         }
         i += 1u64
     }
 
-    let targets: Vec<str> = Vec.new<str>()
+    if !root_set {
+        if fs_exists("workspace.blood") {
+            root = "."
+        } else {
+            root = "packages"
+        }
+    }
+
+    let targets: Vec<DocTarget> = Vec.new<DocTarget>()
+    let pkg_dirs: Map<str, str> = Map.new<str, str>()
     if fs_is_dir(root) {
-        let rels: Vec<str> = Vec.new<str>()
-        collect_doc_files_rec(root, "", mut rels)
-        let ri: u64 = 0u64
-        while ri < rels.len() {
-            if !doc_should_skip_file(rels[ri]) {
-                targets.push(pjoin(root, rels[ri]))
+        let ws_file: str = pjoin(root, "workspace.blood")
+        let used_ws: bool = false
+        match fs_read_text(ws_file) {
+            .Some(ws_src) => {
+                let members: Vec<str> = doc_parse_workspace_members(ws_src)
+                if members.len() > 0u64 {
+                    doc_collect_workspace_targets(root, members, mut targets, mut pkg_dirs)
+                    used_ws = true
+                }
+            },
+            .None => (),
+        }
+        if !used_ws {
+            let rels: Vec<str> = Vec.new<str>()
+            collect_doc_files_rec(root, "", mut rels)
+            let ri: u64 = 0u64
+            while ri < rels.len() {
+                if !doc_should_skip_file(rels[ri]) {
+                    let full: str = pjoin(root, rels[ri])
+                    targets.push(DocTarget {
+                        disk_path: full.clone()
+                        report_path: doc_normalize_path(full)
+                        pkg_name: ""
+                        pkg_dir: ""
+                    })
+                }
+                ri += 1u64
             }
-            ri += 1u64
         }
     } else if fs_exists(root) && root.ends_with(".blood") {
-        targets.push(root.clone())
+        targets.push(DocTarget {
+            disk_path: root.clone()
+            report_path: doc_normalize_path(root)
+            pkg_name: ""
+            pkg_dir: ""
+        })
     } else {
         err_line("error: docs root not found: ${root}")
         return 1u8
     }
 
-    let pkg_cache: Map<str, str> = Map.new<str, str>()
+    let pkg_name_cache: Map<str, str> = Map.new<str, str>()
+    let pkg_dir_cache: Map<str, str> = Map.new<str, str>()
     let matched: Vec<DocItem> = Vec.new<DocItem>()
     let ti: u64 = 0u64
     while ti < targets.len() {
-        let fp: str = targets[ti].clone()
+        let fp: str = targets[ti].disk_path.clone()
         match fs_read_text(fp) {
             .Some(src) => {
-                let pkg_hint: str = doc_resolve_package(fp, mut pkg_cache)
-                let norm: str = doc_normalize_path(fp)
-                let file_items: Vec<DocItem> = extract_blood_docs(src, pkg_hint, norm)
+                let pkg_hint: str = targets[ti].pkg_name.clone()
+                let pdir: str = targets[ti].pkg_dir.clone()
+                if pkg_hint.len() == 0u64 {
+                    let (rn, rd) = doc_resolve_package(fp, mut pkg_name_cache, mut pkg_dir_cache)
+                    pkg_hint = rn
+                    pdir = rd
+                    if pkg_hint.len() > 0u64 && pdir.len() > 0u64 && pkg_dirs.lookup(pkg_hint) is .None {
+                        pkg_dirs.insert(pkg_hint.clone(), pdir.clone())
+                    }
+                }
+                let report: str = targets[ti].report_path.clone()
+                let file_items: Vec<DocItem> = extract_blood_docs(src, pkg_hint, report)
                 let fi: u64 = 0u64
                 while fi < file_items.len() {
+                    if site_schema && file_items[fi].kind == "layer" {
+                        fi += 1u64
+                        continue
+                    }
                     let pkg_ok: bool = pkg_filter.len() == 0u64
                         || file_items[fi].package == pkg_filter
                         || file_items[fi].namespace_name == pkg_filter
@@ -1203,18 +2399,25 @@ priv fn cmd_docs(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
                                 let short_q: str = "${file_items[fi].name}.${mname}"
                                 let full_q: str = "${file_items[fi].namespace_name}.${file_items[fi].name}.${mname}"
                                 if symbol == short_q || symbol == full_q {
+                                    let mid: str = "${file_items[fi].package}:fn:${mname}"
                                     matched.push(DocItem {
+                                        id: move mid
                                         package: file_items[fi].package.clone()
                                         namespace_name: "${file_items[fi].namespace_name}.${file_items[fi].name}"
+                                        tier: file_items[fi].tier
                                         kind: "fn"
                                         name: move mname
                                         signature: file_items[fi].methods[mi].signature.clone()
                                         doc: file_items[fi].methods[mi].doc.clone()
+                                        attrs: Vec.new<str>()
                                         needs: file_items[fi].methods[mi].needs.clone()
                                         fails: file_items[fi].methods[mi].fails.clone()
                                         file: file_items[fi].file.clone()
                                         line: file_items[fi].line
+                                        origin: "source"
                                         methods: Vec.new<DocMethod>()
+                                        fields: Vec.new<DocField>()
+                                        variants: Vec.new<DocVariant>()
                                     })
                                 }
                                 mi += 1u64
@@ -1229,8 +2432,12 @@ priv fn cmd_docs(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
         ti += 1u64
     }
 
+    let ordered: Vec<DocItem> = doc_sorted_items(matched)
+    doc_dedup_ids(mut ordered)
+    let packages: Vec<DocPackage> = doc_build_packages(ordered, pkg_dirs)
+
     if out_file.len() > 0u64 {
-        let payload: str = format_docs_json(matched)
+        let payload: str = format_docs_json_full(ordered, packages, site_schema)
         if !fs_write_text(out_file, payload) {
             err_line("error: failed to write ${out_file}")
             return 1u8
@@ -1240,48 +2447,158 @@ priv fn cmd_docs(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
             jb.push_str("{\"ok\":true,\"out\":")
             json_push_str(mut jb, out_file)
             jb.push_str(",\"count\":")
-            jb.push_u64(matched.len())
+            jb.push_u64(ordered.len())
+            jb.push_str(",\"package_count\":")
+            jb.push_u64(packages.len())
             jb.push_byte('}')
             out_line(bytes_to_str_lossy(jb))
         } else {
-            out_line("wrote ${matched.len()} API docs items to ${out_file}")
+            out_line("wrote ${ordered.len()} API docs items across ${packages.len()} packages to ${out_file}")
         }
-        return if symbol.len() > 0u64 && matched.len() == 0u64 { 1u8 } else { 0u8 }
+        return if symbol.len() > 0u64 && ordered.len() == 0u64 { 1u8 } else { 0u8 }
     }
 
     if as_json {
-        out_line(format_docs_json(matched))
-        return if symbol.len() > 0u64 && matched.len() == 0u64 { 1u8 } else { 0u8 }
+        out_line(format_docs_json_full(ordered, packages, site_schema))
+        return if symbol.len() > 0u64 && ordered.len() == 0u64 { 1u8 } else { 0u8 }
     }
 
     if symbol.len() > 0u64 {
-        if matched.len() == 0u64 {
+        if ordered.len() == 0u64 {
             err_line("error: symbol '${symbol}' not found under ${root}")
             return 1u8
         }
         let mi: u64 = 0u64
-        while mi < matched.len() {
+        while mi < ordered.len() {
             if mi > 0u64 { out_line("") }
-            doc_print_item_detail(matched[mi])
+            doc_print_item_detail(ordered[mi])
             mi += 1u64
         }
         return 0u8
     }
 
     let si: u64 = 0u64
-    while si < matched.len() {
-        let qual: str = if matched[si].namespace_name.len() > 0u64 {
-            "${matched[si].namespace_name}.${matched[si].name}"
+    while si < ordered.len() {
+        let qual: str = if ordered[si].namespace_name.len() > 0u64 {
+            "${ordered[si].namespace_name}.${ordered[si].name}"
         } else {
-            matched[si].name.clone()
+            ordered[si].name.clone()
         }
-        if matched[si].doc.len() > 0u64 {
-            out_line("${qual} (${matched[si].kind}) — ${matched[si].doc}")
+        if ordered[si].doc.len() > 0u64 {
+            out_line("${qual} (${ordered[si].kind}) - ${ordered[si].doc}")
         } else {
-            out_line("${qual} (${matched[si].kind}) — ${matched[si].file}:${matched[si].line}")
+            out_line("${qual} (${ordered[si].kind}) - ${ordered[si].file}:${ordered[si].line}")
         }
         si += 1u64
     }
-    out_line("${matched.len()} items extracted from ${targets.len()} files")
+    out_line("${ordered.len()} items extracted from ${targets.len()} files (${packages.len()} packages)")
     0u8
+}
+
+test "docs_extracts_attrs_fields_variants_and_from_clause" {
+    let sample: str = "namespace marrow\n\n/// Axis rectangle.\n@repr(C)\n@derive(Copy, Eq)\npub struct Box2 {\n    /// Left edge.\n    pub x: f32,\n    priv hidden: u8,\n    pub map: Map<str, (u16, u16)>,\n}\n\n/// Inline pair.\npub struct Pair { pub a: u32, pub b: Vec<u8> }\n\n/// Action tag.\n@derive(Copy, Eq)\npub enum Act {\n    /// Idle state.\n    None,\n    Inline { code: u8 },\n    /// Payload state.\n    Swap {\n        /// Slot index.\n        slot: u8,\n    },\n}\n\n/// Inline enum.\npub enum Tiny { A, B(u8, u16), C { k: str } }\n\n/// Reads slice.\npub fn peek(raw: [u8], key: u64) -> Option<[u8]> from { raw } fails { SaveError } {\n    .None\n}\n\n/// Skipped placeholder.\npub const PLACEHOLDER_VERSION: u32 = 1u32\n\n/// Shader block.\npub const SHADER: str = \"\"\"\npub fn fake_inside_shader() {\n    void main() { return; }\n\"\"\"\n\n/// After shader.\npub const AFTER: u32 = 2u32\n"
+    let items: Vec<DocItem> = extract_blood_docs(sample, "marrow", "packages/sdk/lib.blood")
+    assert items.len() == 7u64
+
+    // Box2 struct: attrs, tier 2, pub fields only, generic/tuple type preserved.
+    assert items[0u64].id == "marrow:struct:Box2"
+    assert items[0u64].tier == 2u32
+    assert items[0u64].origin == "source"
+    assert items[0u64].attrs.len() == 2u64
+    assert items[0u64].attrs[0u64] == "@repr(C)"
+    assert items[0u64].attrs[1u64] == "@derive(Copy, Eq)"
+    assert items[0u64].fields.len() == 2u64
+    assert items[0u64].fields[0u64].name == "x" && items[0u64].fields[0u64].type_name == "f32" && items[0u64].fields[0u64].doc == "Left edge."
+    assert items[0u64].fields[1u64].name == "map" && items[0u64].fields[1u64].type_name == "Map<str, (u16, u16)>" && items[0u64].fields[1u64].doc == ""
+
+    // Single-line struct Pair.
+    assert items[1u64].name == "Pair" && items[1u64].fields.len() == 2u64
+    assert items[1u64].fields[0u64].name == "a" && items[1u64].fields[1u64].name == "b"
+
+    // Multiline enum Act: nested payload field must not leak as a variant.
+    assert items[2u64].name == "Act" && items[2u64].variants.len() == 3u64
+    assert items[2u64].variants[0u64].name == "None" && items[2u64].variants[0u64].doc == "Idle state."
+    assert items[2u64].variants[1u64].name == "Inline { code: u8 }"
+    assert items[2u64].variants[2u64].name == "Swap { ... }" && items[2u64].variants[2u64].doc == "Payload state."
+
+    // Single-line enum Tiny with top-level comma splitting.
+    assert items[3u64].name == "Tiny" && items[3u64].variants.len() == 3u64
+    assert items[3u64].variants[0u64].name == "A"
+    assert items[3u64].variants[1u64].name == "B(u8, u16)"
+    assert items[3u64].variants[2u64].name == "C { k: str }"
+
+    // Function with `from { raw } fails { SaveError }` keeps both clauses.
+    assert items[4u64].name == "peek"
+    assert items[4u64].signature == "pub fn peek(raw: [u8], key: u64) -> Option<[u8]> from { raw } fails { SaveError }"
+    assert items[4u64].fails.len() == 1u64 && items[4u64].fails[0u64] == "SaveError"
+
+    // Triple-quoted shader block string ignores inner `pub` and unbalanced `{`.
+    assert items[5u64].name == "SHADER" && items[6u64].name == "AFTER"
+}
+
+test "docs_multiline_service_method_and_callback_clauses" {
+    let sample: str = "namespace marrow\n\n/// World service.\npub service World {\n    /// Transfers items.\n    fn transfer(\n        dim: i32,\n        key: u64,\n    ) -> i64 fails { IoErr }\n}\n\n/// Empty service.\npub service Marker {}\n\n/// Higher-order helper.\npub fn with_cb(f: () -> () needs { Inner }) -> bool needs { Outer } {\n    true\n}\n"
+    let items: Vec<DocItem> = extract_blood_docs(sample, "marrow", "packages/sdk/lib.blood")
+    assert items.len() == 3u64
+    assert items[0u64].methods.len() == 1u64
+    assert items[0u64].methods[0u64].name == "transfer"
+    assert items[0u64].methods[0u64].signature == "fn transfer( dim: i32, key: u64, ) -> i64 fails { IoErr }"
+    assert items[0u64].methods[0u64].fails.len() == 1u64 && items[0u64].methods[0u64].fails[0u64] == "IoErr"
+    assert items[1u64].name == "Marker" && items[1u64].methods.len() == 0u64
+    // Callback `needs { Inner }` inside parens must not attach to outer function.
+    assert items[2u64].needs.len() == 1u64 && items[2u64].needs[0u64] == "Outer"
+
+    // Site schema includes empty `methods` on service items and omits legacy `package` alias.
+    let empty_dirs: Map<str, str> = Map.new<str, str>()
+    let pkgs: Vec<DocPackage> = doc_build_packages(items, empty_dirs)
+    let strict: str = format_docs_json_full(items, pkgs, true)
+    assert strict.contains("\"methods\":[]")
+    assert strict.contains("\"pkg\":\"marrow\"")
+    assert !strict.contains("\"package\":")
+    assert strict.contains("\"packages\":[{")
+    assert strict.contains("\"origin\":\"source\"")
+    assert strict.contains("\"tier\":2")
+
+    // Default JSON keeps backward-compatible `package` alias alongside `pkg`.
+    let compat: str = format_docs_json(items)
+    assert compat.contains("\"package\":\"marrow\"")
+    assert compat.contains("\"pkg\":\"marrow\"")
+    assert compat.contains("\"id\":\"marrow:service:World\"")
+}
+
+test "docs_dedup_ids_and_workspace_parser_and_tiers" {
+    let ws: str = "// root\nWorkspace {\n    members: [\n        \"packages/sdk\",\n        \"cli\",\n        \"mods/laserio\",\n    ]\n}\n"
+    let members: Vec<str> = doc_parse_workspace_members(ws)
+    assert members.len() == 3u64
+    assert members[0u64] == "packages/sdk"
+    assert members[1u64] == "cli"
+    assert members[2u64] == "mods/laserio"
+
+    assert doc_resolve_tier("wire", "packages/core/wire/lib.blood") == 0u32
+    assert doc_resolve_tier("manifest", "packages/core/manifest/lib.blood") == 1u32
+    assert doc_resolve_tier("marrow", "packages/sdk/lib.blood") == 2u32
+    assert doc_resolve_tier("ui", "packages/engine/ui/lib.blood") == 3u32
+    assert doc_resolve_tier("agent", "packages/agent/agent/lib.blood") == 4u32
+    assert doc_resolve_tier("cli", "cli/lib.blood") == 4u32
+    assert doc_resolve_tier("kit_vanilla", "kits/vanilla/lib.blood") == 4u32
+    assert doc_resolve_tier("laserio", "mods/laserio/lib.blood") == 5u32
+    assert doc_resolve_tier("showcase", "examples/showcase/lib.blood") == 5u32
+    assert doc_resolve_tier("runtime", "packages/runtime/lib.blood") == 6u32
+
+    let src_a: str = "namespace dup\npub const X: u32 = 1u32\n"
+    let src_b: str = "namespace dup\n\n\npub const X: u32 = 2u32\n"
+    let items: Vec<DocItem> = extract_blood_docs(src_a, "dup", "packages/core/dup/a.blood")
+    let more: Vec<DocItem> = extract_blood_docs(src_b, "dup", "packages/core/dup/b.blood")
+    items.push(doc_clone_item(more[0u64]))
+    let same_c: Vec<DocItem> = extract_blood_docs(src_a, "dup", "packages/core/dup/c.blood")
+    items.push(doc_clone_item(same_c[0u64]))
+    let same_d: Vec<DocItem> = extract_blood_docs(src_a, "dup", "packages/core/dup/d.blood")
+    items.push(doc_clone_item(same_d[0u64]))
+    let sorted: Vec<DocItem> = doc_sorted_items(items)
+    doc_dedup_ids(mut sorted)
+    assert sorted[0u64].id == "dup:const:X"
+    assert sorted[1u64].id == "dup:const:X:4"
+    assert sorted[2u64].id == "dup:const:X:2"
+    assert sorted[3u64].id == "dup:const:X:2:4"
+    assert doc_normalize_path(".\\packages\\sdk\\lib.blood") == "packages/sdk/lib.blood"
 }

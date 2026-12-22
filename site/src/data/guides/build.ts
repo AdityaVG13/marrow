@@ -4,7 +4,7 @@ const WAVE6_STATUS: DocBlock = {
   type: "callout",
   tone: "status",
   title: "Status",
-  text: "The Blood library and headless tests below work today. The in-game block/entity proxy and video recorder land in Wave 6 (`BLK-004`).",
+  text: "The Blood library, headless tests, standalone block and item proxy, and video recorder all work today. Some sample media slots are still being captured.",
 };
 
 export const BUILD_GUIDES: DocPage[] = [
@@ -381,7 +381,7 @@ marrow diff-png impact-crimson.png impact-ice.png --out-diff impact-diff.png`,
       { type: "h2", id: "compare", text: "7. Compare both videos side by side" },
       {
         type: "p",
-        text: "Press **Play both**. Both runs used `--seed 0x6D6172726F77` and `--fixed-step`, so the zombie pose, knockback arc, grass pixels, and spark positions are **identical**. Only the slash color changed.",
+        text: "Both runs used `--seed 0x6D6172726F77` and `--fixed-step`, so the zombie pose, knockback arc, grass pixels, and spark positions are **identical**. Only the slash color changed.",
       },
       {
         type: "demo",
@@ -804,7 +804,7 @@ marrow drive shot --stage ui -o forge-ui-dark.png`,
           command: "marrow drive act '{\"click\":\"ember:dark\"}' && marrow drive shot --stage ui -o forge-ui-dark.png",
           before: { label: "Light stone", note: "ThemeMode.Light" },
           after: { label: "Dark slate", note: "ThemeMode.Dark" },
-          caption: "Standalone UI captures will replace this slot once pixel-font polish finishes (BLK-011).",
+          caption: "Same pixel-aligned Minecraft layout in light stone and dark slate.",
         },
       },
     ],

@@ -932,8 +932,14 @@ public final class HostSelfTest {
         for (boolean is121 : new boolean[] { false, true }) {
             byte[] pb = ContentBridge.generateProxyBlock(is121);
             check(verifyWithDummyHierarchy(pb), "MarrowProxyBlock verified " + is121);
+            ClassModel pbm = ClassFile.of().parse(pb);
             String csdName = is121 ? "a" : "createBlockStateDefinition";
-            check(ClassFile.of().parse(pb).methods().stream().anyMatch(m -> m.methodName().stringValue().equals(csdName)), "MarrowProxyBlock has " + csdName);
+            check(hasMethod(pbm, csdName, is121 ? "(Ldtd$a;)V" : "(Lnet/minecraft/world/level/block/state/StateDefinition$Builder;)V"), "MarrowProxyBlock has " + csdName);
+            check(hasMethod(pbm, is121 ? "a" : "getShape", is121 ? "(Ldtc;Ldcc;Ljd;Lexh;)Lexv;" : "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/BlockGetter;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/phys/shapes/CollisionContext;)Lnet/minecraft/world/phys/shapes/VoxelShape;"), "MarrowProxyBlock has getShape " + is121);
+            check(hasMethod(pbm, is121 ? "b" : "getCollisionShape", is121 ? "(Ldtc;Ldcc;Ljd;Lexh;)Lexv;" : "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/BlockGetter;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/phys/shapes/CollisionContext;)Lnet/minecraft/world/phys/shapes/VoxelShape;"), "MarrowProxyBlock has getCollisionShape " + is121);
+            check(hasMethod(pbm, is121 ? "a" : "useWithoutItem", is121 ? "(Ldtc;Ldcw;Ljd;Lcmx;Lewy;)Lbqr;" : "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/phys/BlockHitResult;)Lnet/minecraft/world/InteractionResult;"), "MarrowProxyBlock has useWithoutItem " + is121);
+            check(hasMethod(pbm, is121 ? "a" : "setPlacedBy", is121 ? "(Ldcw;Ljd;Ldtc;Lbtn;Lcuq;)V" : "(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/entity/LivingEntity;Lnet/minecraft/world/item/ItemStack;)V"), "MarrowProxyBlock has setPlacedBy " + is121);
+            check(hasMethod(pbm, is121 ? "a" : "affectNeighborsAfterRemoval", is121 ? "(Ldtc;Ldcw;Ljd;Ldtc;Z)V" : "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;Z)V"), "MarrowProxyBlock has remove hook " + is121);
             check(verifyWithDummyHierarchy(ContentBridge.generateProxyItem(is121)), "MarrowProxyItem verified " + is121);
             check(verifyWithDummyHierarchy(ContentBridge.generateProxyBlockItem(is121)), "MarrowProxyBlockItem verified " + is121);
             byte[] cs = AdapterRegistry.generateCursorScreen(is121);
@@ -961,6 +967,9 @@ public final class HostSelfTest {
             @Override public void onPlayerLeave(Object p) {}
             @Override public void onNetC2S(Object p) {}
             @Override public int onBlockEvent(int k, Object a, Object b, Object c, Object d, int t) { hits[0]++; return OUT_CANCEL_EVENT; }
+            @Override public int onBlockUse(int id, Object s, Object l, Object p, Object pl, Object h, int t) { hits[0]++; return OUT_CANCEL_EVENT; }
+            @Override public void onBlockPlace(int id, Object s, Object l, Object p, Object pl, Object st, int t) { hits[0]++; }
+            @Override public void onBlockBreak(int id, Object s, Object l, Object p, boolean m, int t) { hits[0]++; }
             @Override public void onChunkEvent(int k, Object l, Object cp, int t) { hits[0]++; }
             @Override public void onWorldEvent(int k, Object s, int t) { hits[0]++; }
             @Override public void onWorldRenderInstanced(Object t, Object mv, Object p, int tag) { hits[0]++; }
@@ -974,6 +983,9 @@ public final class HostSelfTest {
         };
         MarrowBridge.activeHooksMask = 0L;
         eq(MarrowBridge.onBlockEvent(EV_BLOCK_BREAK, null, null, null, null, MC_26_1_2), 0, "block break gated");
+        eq(MarrowBridge.onBlockUse(0, null, null, null, null, null, MC_26_1_2), 0, "onBlockUse gated");
+        MarrowBridge.onBlockPlace(0, null, null, null, null, null, MC_26_1_2);
+        MarrowBridge.onBlockBreak(0, null, null, null, false, MC_26_1_2);
         MarrowBridge.onChunkEvent(EV_CHUNK_LOAD, null, null, MC_26_1_2);
         MarrowBridge.onWorldEvent(25, null, MC_26_1_2);
         MarrowBridge.onWorldRenderInstanced(null, null, null, MC_26_1_2);
@@ -990,6 +1002,16 @@ public final class HostSelfTest {
         MarrowBridge.onScreenOverlay(null, null, 0, 0, 0f, MC_26_1_2);
         MarrowBridge.onCommandExec(null, "hi", MC_26_1_2);
         eq(hits[0], 7, "all enabled new hooks fired");
+        MarrowBridge.activeHooksMask = HOOK_BLOCK_PLACE | HOOK_BLOCK_BREAK | HOOK_BLOCK_INTERACT;
+        eq(MarrowBridge.onBlockUse(1, null, null, null, null, null, MC_26_1_2), OUT_CANCEL_EVENT, "onBlockUse fires");
+        MarrowBridge.onBlockPlace(1, null, null, null, null, null, MC_26_1_2);
+        MarrowBridge.onBlockBreak(1, null, null, null, false, MC_26_1_2);
+        eq(hits[0], 10, "onBlockUse/Place/Break all fired");
+        MarrowBridge.clearBlockShapes();
+        check(Arrays.equals(MarrowBridge.getBlockShapeBox(99), new double[] { 0, 0, 0, 16, 16, 16 }), "default full cube shape box");
+        MarrowBridge.registerBlockShape(99, 1, 2, 3, 13, 14, 15);
+        check(Arrays.equals(MarrowBridge.getBlockShapeBox(99), new double[] { 1, 2, 3, 13, 14, 15 }), "registered shape box");
+        MarrowBridge.clearBlockShapes();
 
         // Synthetic PackRepository.<init> wrapPackSources execution
         MarrowAgent.Transformer tr = new MarrowAgent.Transformer(null, null, null, false);
@@ -1109,7 +1131,11 @@ public final class HostSelfTest {
         rt.cmdRing.set(LONG_LE, RING_WRITE_OFF, w + 8L + aligned);
     }
 
-    private static byte[] buildBlocksMcnt(String[] ids, int[] stateBits) {
+    private static boolean hasMethod(ClassModel cm, String name, String desc) {
+        return cm.methods().stream().anyMatch(m -> m.methodName().stringValue().equals(name) && m.methodType().stringValue().equals(desc));
+    }
+
+    private static byte[] buildBlocksMcnt(String[] ids, int[] stateBits, int[] flags) {
         ByteArrayOutputStream pool = new ByteArrayOutputStream();
         int[] sOff = new int[ids.length], sLen = new int[ids.length];
         for (int i = 0; i < ids.length; i++) {
@@ -1130,7 +1156,7 @@ public final class HostSelfTest {
             int a = blkOff + i * 48;
             bb.putLong(a, xxh64(ids[i])).putInt(a + 8, sOff[i]).putInt(a + 12, sLen[i]);
             bb.putFloat(a + 16, 2.0f).putFloat(a + 20, 6.0f).putShort(a + 30, (short) stateBits[i]);
-            bb.putInt(a + 32, ClotContentReader.BLK_OPAQUE);
+            bb.putInt(a + 32, flags != null ? flags[i] : ClotContentReader.BLK_OPAQUE);
         }
         bb.position(poolOff); bb.put(pb);
         return bb.array();
@@ -1159,17 +1185,20 @@ public final class HostSelfTest {
 
     private static void testWave8HostVerbsAndVirtualInput(Path tmp) throws Throwable {
         MarrowBridge.Dispatcher prevDisp = MarrowBridge.dispatcher;
+        long prevMask = MarrowBridge.activeHooksMask;
         try {
             runWave8Suite26(tmp);
             runWave8Suite121(tmp);
         } finally {
             MarrowBridge.dispatcher = prevDisp;
+            MarrowBridge.activeHooksMask = prevMask;
+            MarrowBridge.clearBlockShapes();
         }
     }
 
     private static void runWave8Suite26(Path tmp) throws Throwable {
         Map<String, String> s = new LinkedHashMap<>();
-        s.put("net/minecraft/core/BlockPos.java", "package net.minecraft.core; public record BlockPos(int x, int y, int z) {}");
+        s.put("net/minecraft/core/BlockPos.java", "package net.minecraft.core; public record BlockPos(int x, int y, int z) { public long asLong() { return ((x & 0x3FFFFFFL) << 38) | ((z & 0x3FFFFFFL) << 12) | (y & 0xFFFL); } }");
         s.put("net/minecraft/core/Direction.java", "package net.minecraft.core; public enum Direction { DOWN, UP, NORTH, SOUTH, WEST, EAST; }");
         s.put("net/minecraft/resources/Identifier.java", "package net.minecraft.resources; public record Identifier(String ns, String path) { public static Identifier parse(String s) { return tryParse(s); } public static Identifier tryParse(String s) { int i = s.indexOf(':'); return i < 0 ? new Identifier(\"minecraft\", s) : new Identifier(s.substring(0,i), s.substring(i+1)); } public static Identifier fromNamespaceAndPath(String n, String p) { return new Identifier(n, p); } public String getNamespace() { return ns; } public String getPath() { return path; } @Override public String toString() { return ns + ':' + path; } }");
         s.put("net/minecraft/resources/ResourceKey.java", "package net.minecraft.resources; public record ResourceKey<T>(Identifier id) { public static <T> ResourceKey<T> create(ResourceKey<?> r, Identifier i) { return new ResourceKey<>(i); } public Identifier identifier() { return id; } }");
@@ -1179,14 +1208,23 @@ public final class HostSelfTest {
         s.put("net/minecraft/core/Registry.java", "package net.minecraft.core; import net.minecraft.resources.*; public interface Registry<T> extends IdMap<T> { boolean containsKey(Identifier id); T getValue(Identifier id); Identifier getKey(T v); void put(Identifier id, T v); static <V, T extends V> T register(Registry<V> r, ResourceKey<V> k, T v) { r.put(k.identifier(), v); return v; } }");
         s.put("net/minecraft/core/SimpleReg.java", "package net.minecraft.core; import java.util.*; import net.minecraft.resources.*; public class SimpleReg<T> implements Registry<T> { public final List<T> list = new ArrayList<>(); public final Map<String, T> map = new LinkedHashMap<>(); public final Map<T, Identifier> rev = new IdentityHashMap<>(); public void put(Identifier id, T v) { map.put(id.toString(), v); rev.put(v, id); if (!list.contains(v)) list.add(v); } public boolean containsKey(Identifier id) { return map.containsKey(id.toString()); } public T getValue(Identifier id) { return map.get(id.toString()); } public Identifier getKey(T v) { return rev.get(v); } public int getId(T v) { return list.indexOf(v); } public T byId(int i) { return (i >= 0 && i < list.size()) ? list.get(i) : null; } public Iterator<T> iterator() { return list.iterator(); } }");
         s.put("net/minecraft/world/level/block/state/properties/Property.java", "package net.minecraft.world.level.block.state.properties; import java.util.*; public class Property<T extends Comparable<T>> { public final String name; public final List<T> vals; public Property(String n, List<T> v) { name = n; vals = v; } }");
-        s.put("net/minecraft/world/level/block/state/properties/BlockStateProperties.java", "package net.minecraft.world.level.block.state.properties; import java.util.*; import net.minecraft.core.Direction; public class BlockStateProperties { public static final Property<Direction> HORIZONTAL_FACING = new Property<>(\"facing\", List.of(Direction.NORTH, Direction.SOUTH, Direction.WEST, Direction.EAST)); public static final Property<Boolean> LIT = new Property<>(\"lit\", List.of(Boolean.TRUE, Boolean.FALSE)); }");
-        s.put("net/minecraft/world/level/block/state/StateDefinition.java", "package net.minecraft.world.level.block.state; import java.util.*; import net.minecraft.world.level.block.state.properties.Property; public class StateDefinition<O, S> { public final List<Property<?>> props; public final List<BlockState> states = new ArrayList<>(); public StateDefinition(O owner, List<Property<?>> ps) { props = ps; List<Map<Property<?>, Comparable<?>>> acc = new ArrayList<>(); acc.add(new LinkedHashMap<>()); for (Property<?> p : ps) { List<Map<Property<?>, Comparable<?>>> next = new ArrayList<>(); for (var m : acc) for (var v : p.vals) { var nm = new LinkedHashMap<>(m); nm.put(p, (Comparable<?>) v); next.add(nm); } acc = next; } for (var m : acc) states.add(new BlockState(owner, m)); } public List<BlockState> getPossibleStates() { return states; } public BlockState any() { return states.get(0); } public static class Builder<O, S> { public final List<Property<?>> added = new ArrayList<>(); public Builder<O, S> add(Property<?>... ps) { Collections.addAll(added, ps); return this; } } }");
-        s.put("net/minecraft/world/level/block/state/BlockState.java", "package net.minecraft.world.level.block.state; import java.util.*; import net.minecraft.world.level.block.state.properties.Property; public class BlockState { public final Object block; public final Map<Property<?>, Comparable<?>> vals; public BlockState(Object b, Map<Property<?>, Comparable<?>> v) { block = b; vals = v; } public BlockState setValue(Property<?> p, Comparable<?> v) { var m = new LinkedHashMap<>(vals); m.put(p, v); return new BlockState(block, m); } }");
-        s.put("net/minecraft/world/level/block/state/BlockBehaviour.java", "package net.minecraft.world.level.block.state; import java.util.function.ToIntFunction; import net.minecraft.resources.ResourceKey; public class BlockBehaviour { public static class Properties { public static Properties of() { return new Properties(); } public Properties strength(float a, float b) { return this; } public Properties lightLevel(ToIntFunction<?> f) { return this; } public Properties noOcclusion() { return this; } public Properties requiresCorrectToolForDrops() { return this; } public Properties setId(ResourceKey<?> k) { return this; } } }");
+        s.put("net/minecraft/world/level/block/state/properties/BlockStateProperties.java", "package net.minecraft.world.level.block.state.properties; import java.util.*; import net.minecraft.core.Direction; public class BlockStateProperties { public static final Property<Direction> FACING = new Property<>(\"facing\", List.of(Direction.NORTH, Direction.EAST, Direction.SOUTH, Direction.WEST, Direction.UP, Direction.DOWN)); public static final Property<Direction> HORIZONTAL_FACING = new Property<>(\"facing\", List.of(Direction.NORTH, Direction.SOUTH, Direction.WEST, Direction.EAST)); public static final Property<Boolean> LIT = new Property<>(\"lit\", List.of(Boolean.TRUE, Boolean.FALSE)); public static final Property<Boolean> POWERED = new Property<>(\"powered\", List.of(Boolean.TRUE, Boolean.FALSE)); public static final Property<Boolean> WATERLOGGED = new Property<>(\"waterlogged\", List.of(Boolean.TRUE, Boolean.FALSE)); }");
+        s.put("net/minecraft/world/level/block/state/StateDefinition.java", "package net.minecraft.world.level.block.state; import java.util.*; import net.minecraft.world.level.block.state.properties.Property; public class StateDefinition<O, S> { public final List<Property<?>> props; public final List<BlockState> states = new ArrayList<>(); public StateDefinition(O owner, List<Property<?>> ps) { props = ps; List<Map<Property<?>, Comparable<?>>> acc = new ArrayList<>(); acc.add(new LinkedHashMap<>()); for (Property<?> p : ps) { List<Map<Property<?>, Comparable<?>>> next = new ArrayList<>(); for (var m : acc) for (var v : p.vals) { var nm = new LinkedHashMap<>(m); nm.put(p, (Comparable<?>) v); next.add(nm); } acc = next; } for (var m : acc) states.add(new BlockState(owner, m)); } public List<BlockState> getPossibleStates() { return states; } public BlockState any() { return states.get(0); } public static class Builder<O, S> { public final List<Property<?>> added = new ArrayList<>(); private final Set<String> names = new HashSet<>(); public Builder<O, S> add(Property<?>... ps) { for (Property<?> p : ps) { if (!names.add(p.name)) throw new IllegalArgumentException(\"dup: \" + p.name); added.add(p); } return this; } } }");
+        s.put("net/minecraft/world/phys/shapes/VoxelShape.java", "package net.minecraft.world.phys.shapes; public record VoxelShape(double x0, double y0, double z0, double x1, double y1, double z1) {}");
+        s.put("net/minecraft/world/phys/shapes/CollisionContext.java", "package net.minecraft.world.phys.shapes; public interface CollisionContext {}");
+        s.put("net/minecraft/world/level/BlockGetter.java", "package net.minecraft.world.level; public interface BlockGetter {}");
+        s.put("net/minecraft/world/level/Level.java", "package net.minecraft.world.level; public class Level {}");
+        s.put("net/minecraft/world/entity/LivingEntity.java", "package net.minecraft.world.entity; public class LivingEntity { public int id = 3; public int getId() { return id; } }");
+        s.put("net/minecraft/world/entity/player/Player.java", "package net.minecraft.world.entity.player; import net.minecraft.world.entity.LivingEntity; public class Player extends LivingEntity {}");
+        s.put("net/minecraft/world/phys/BlockHitResult.java", "package net.minecraft.world.phys; import net.minecraft.core.*; public record BlockHitResult(BlockPos pos, Direction dir) { public BlockPos getBlockPos() { return pos; } public Direction getDirection() { return dir; } }");
+        s.put("net/minecraft/world/InteractionResult.java", "package net.minecraft.world; public interface InteractionResult { final class Success implements InteractionResult {} final class Fail implements InteractionResult {} final class Pass implements InteractionResult {} Success SUCCESS = new Success(); Success CONSUME = new Success(); Fail FAIL = new Fail(); Pass PASS = new Pass(); }");
+        s.put("net/minecraft/world/level/block/state/BlockState.java", "package net.minecraft.world.level.block.state; import java.util.*; import net.minecraft.world.level.block.Block; import net.minecraft.world.level.block.state.properties.Property; import net.minecraft.world.phys.shapes.VoxelShape; public class BlockState { public final Object block; public final Map<Property<?>, Comparable<?>> vals; public int initCacheCount; public VoxelShape cachedShape; public BlockState(Object b, Map<Property<?>, Comparable<?>> v) { block = b; vals = v; } public BlockState setValue(Property<?> p, Comparable<?> v) { var m = new LinkedHashMap<>(vals); m.put(p, v); if (block instanceof Block b && b.getStateDefinition() != null) for (BlockState s : b.getStateDefinition().getPossibleStates()) if (s.vals.equals(m)) return s; return new BlockState(block, m); } public void initCache() { initCacheCount++; if (block instanceof Block b) cachedShape = b.probeShape(this); } }");
+        s.put("net/minecraft/world/level/block/state/BlockBehaviour.java", "package net.minecraft.world.level.block.state; import java.util.function.ToIntFunction; import net.minecraft.resources.ResourceKey; public class BlockBehaviour { public static class Properties { public boolean noOcc; public static Properties of() { return new Properties(); } public Properties strength(float a, float b) { return this; } public Properties lightLevel(ToIntFunction<?> f) { return this; } public Properties noOcclusion() { noOcc = true; return this; } public Properties requiresCorrectToolForDrops() { return this; } public Properties setId(ResourceKey<?> k) { return this; } } }");
         s.put("net/minecraft/world/WorldlyContainer.java", "package net.minecraft.world; public interface WorldlyContainer {}");
         s.put("net/minecraft/world/WorldlyContainerHolder.java", "package net.minecraft.world; import net.minecraft.core.BlockPos; import net.minecraft.world.level.LevelAccessor; import net.minecraft.world.level.block.state.BlockState; public interface WorldlyContainerHolder { WorldlyContainer getContainer(BlockState s, LevelAccessor l, BlockPos p); }");
         s.put("net/minecraft/world/level/LevelAccessor.java", "package net.minecraft.world.level; public interface LevelAccessor {}");
-        s.put("net/minecraft/world/level/block/Block.java", "package net.minecraft.world.level.block; import java.util.*; import net.minecraft.core.IdMapper; import net.minecraft.world.level.block.state.*; public class Block { public static final IdMapper<BlockState> BLOCK_STATE_REGISTRY = new IdMapper<>(); public static final Map<Integer, BlockState> STATES_BY_ID = new HashMap<>(); protected final StateDefinition<Block, BlockState> stateDefinition; private BlockState defaultBlockState; public final String tag; public Block(BlockBehaviour.Properties p) { this(p, \"custom\"); } public Block(BlockBehaviour.Properties p, String t) { tag = t; var b = new StateDefinition.Builder<Block, BlockState>(); createBlockStateDefinition(b); stateDefinition = new StateDefinition<>(this, b.added); defaultBlockState = stateDefinition.any(); } protected void createBlockStateDefinition(StateDefinition.Builder<Block, BlockState> b) {} public StateDefinition<Block, BlockState> getStateDefinition() { return stateDefinition; } protected final void registerDefaultState(BlockState s) { defaultBlockState = s; } public final BlockState defaultBlockState() { return defaultBlockState; } public static BlockState stateById(int id) { return STATES_BY_ID.get(id); } }");
+        s.put("net/minecraft/world/item/ItemStack.java", "package net.minecraft.world.item; public class ItemStack {}");
+        s.put("net/minecraft/world/level/block/Block.java", "package net.minecraft.world.level.block; import java.util.*; import net.minecraft.core.*; import net.minecraft.server.level.ServerLevel; import net.minecraft.world.InteractionResult; import net.minecraft.world.entity.LivingEntity; import net.minecraft.world.entity.player.Player; import net.minecraft.world.item.ItemStack; import net.minecraft.world.level.*; import net.minecraft.world.level.block.state.*; import net.minecraft.world.phys.BlockHitResult; import net.minecraft.world.phys.shapes.*; public class Block { public static final IdMapper<BlockState> BLOCK_STATE_REGISTRY = new IdMapper<>(); public static final Map<Integer, BlockState> STATES_BY_ID = new HashMap<>(); public static int boxCalls; protected final StateDefinition<Block, BlockState> stateDefinition; private BlockState defaultBlockState; public final String tag; public final boolean noOcc; public int superPlaced, superRemoved; public Block(BlockBehaviour.Properties p) { this(p, \"custom\"); } public Block(BlockBehaviour.Properties p, String t) { tag = t; noOcc = p.noOcc; var b = new StateDefinition.Builder<Block, BlockState>(); createBlockStateDefinition(b); stateDefinition = new StateDefinition<>(this, b.added); defaultBlockState = stateDefinition.any(); } protected void createBlockStateDefinition(StateDefinition.Builder<Block, BlockState> b) {} public StateDefinition<Block, BlockState> getStateDefinition() { return stateDefinition; } protected final void registerDefaultState(BlockState s) { defaultBlockState = s; } public final BlockState defaultBlockState() { return defaultBlockState; } public static BlockState stateById(int id) { return STATES_BY_ID.get(id); } public static VoxelShape box(double a, double b, double c, double d, double e, double f) { boxCalls++; return new VoxelShape(a, b, c, d, e, f); } public VoxelShape probeShape(BlockState s) { return getShape(s, null, null, null); } public VoxelShape probeCollision(BlockState s) { return getCollisionShape(s, null, null, null); } public InteractionResult probeUse(BlockState s, Level l, BlockPos p, Player pl, BlockHitResult h) { return useWithoutItem(s, l, p, pl, h); } public void probeRemove(BlockState s, ServerLevel l, BlockPos p, boolean m) { affectNeighborsAfterRemoval(s, l, p, m); } protected VoxelShape getShape(BlockState s, BlockGetter l, BlockPos p, CollisionContext c) { return null; } protected VoxelShape getCollisionShape(BlockState s, BlockGetter l, BlockPos p, CollisionContext c) { return null; } protected InteractionResult useWithoutItem(BlockState s, Level l, BlockPos p, Player pl, BlockHitResult h) { return InteractionResult.PASS; } public void setPlacedBy(Level l, BlockPos p, BlockState s, LivingEntity e, ItemStack i) { superPlaced++; } protected void affectNeighborsAfterRemoval(BlockState s, ServerLevel l, BlockPos p, boolean m) { superRemoved++; } }");
         s.put("net/minecraft/world/item/Item.java", "package net.minecraft.world.item; import net.minecraft.resources.ResourceKey; public class Item { public Item(Properties p) {} public static class Properties { public Properties() {} public Properties stacksTo(int n) { return this; } public Properties durability(int d) { return this; } public Properties fireResistant() { return this; } public Properties setId(ResourceKey<?> k) { return this; } public Properties useBlockDescriptionPrefix() { return this; } } }");
         s.put("net/minecraft/world/item/BlockItem.java", "package net.minecraft.world.item; import net.minecraft.world.level.block.Block; public class BlockItem extends Item { public BlockItem(Block b, Properties p) { super(p); } }");
         s.put("net/minecraft/core/particles/ParticleOptions.java", "package net.minecraft.core.particles; public interface ParticleOptions { String id(); }");
@@ -1194,7 +1232,7 @@ public final class HostSelfTest {
         s.put("net/minecraft/core/registries/BuiltInRegistries.java", "package net.minecraft.core.registries; import net.minecraft.core.*; import net.minecraft.core.particles.*; import net.minecraft.resources.Identifier; import net.minecraft.world.item.Item; import net.minecraft.world.level.block.Block; import net.minecraft.world.level.block.state.BlockBehaviour; public class BuiltInRegistries { public static final SimpleReg<Block> BLOCK = new SimpleReg<>(); public static final SimpleReg<Item> ITEM = new SimpleReg<>(); public static final SimpleReg<ParticleOptions> PARTICLE_TYPE = new SimpleReg<>(); static { var air = new Block(BlockBehaviour.Properties.of(), \"minecraft:air\"); var stone = new Block(BlockBehaviour.Properties.of(), \"minecraft:stone\"); var node = new Block(BlockBehaviour.Properties.of(), \"laserio:laser_node\"); BLOCK.put(Identifier.parse(\"minecraft:air\"), air); BLOCK.put(Identifier.parse(\"minecraft:stone\"), stone); BLOCK.put(Identifier.parse(\"laserio:laser_node\"), node); Block.STATES_BY_ID.put(42, stone.defaultBlockState()); PARTICLE_TYPE.put(Identifier.parse(\"minecraft:flame\"), new SimpleParticleType(\"flame\")); PARTICLE_TYPE.put(Identifier.parse(\"minecraft:smoke\"), new SimpleParticleType(\"smoke\")); } }");
         s.put("net/minecraft/commands/CommandSourceStack.java", "package net.minecraft.commands; public class CommandSourceStack { public final boolean suppressed; public CommandSourceStack(boolean s) { suppressed = s; } public CommandSourceStack withSuppressedOutput() { return new CommandSourceStack(true); } }");
         s.put("net/minecraft/commands/Commands.java", "package net.minecraft.commands; import java.util.*; public class Commands { public final List<String> cmds = new ArrayList<>(); public final List<Boolean> sup = new ArrayList<>(); public void performPrefixedCommand(CommandSourceStack s, String c) { cmds.add(c); sup.add(s.suppressed); } }");
-        s.put("net/minecraft/server/level/ServerLevel.java", "package net.minecraft.server.level; import java.util.*; import net.minecraft.core.BlockPos; import net.minecraft.core.particles.ParticleOptions; import net.minecraft.resources.*; import net.minecraft.world.level.block.state.BlockState; public class ServerLevel { public final String dim; public final Map<BlockPos, BlockState> blocks = new LinkedHashMap<>(); public final Map<BlockPos, Integer> flags = new LinkedHashMap<>(); public final List<BlockPos> removed = new ArrayList<>(); public final List<String> particles = new ArrayList<>(); public ServerLevel(String d) { dim = d; } public ResourceKey<ServerLevel> dimension() { return new ResourceKey<>(Identifier.parse(dim)); } public boolean setBlock(BlockPos p, BlockState s, int f) { blocks.put(p, s); flags.put(p, f); return true; } public boolean removeBlock(BlockPos p, boolean m) { blocks.remove(p); removed.add(p); return true; } public int sendParticles(ParticleOptions o, double x, double y, double z, int c, double dx, double dy, double dz, double spd) { particles.add(o.id() + \":\" + c + \"@\" + (int)x); return c; } }");
+        s.put("net/minecraft/server/level/ServerLevel.java", "package net.minecraft.server.level; import java.util.*; import net.minecraft.core.BlockPos; import net.minecraft.core.particles.ParticleOptions; import net.minecraft.resources.*; import net.minecraft.world.level.Level; import net.minecraft.world.level.block.state.BlockState; public class ServerLevel extends Level { public final String dim; public final Map<BlockPos, BlockState> blocks = new LinkedHashMap<>(); public final Map<BlockPos, Integer> flags = new LinkedHashMap<>(); public final List<BlockPos> removed = new ArrayList<>(); public final List<String> particles = new ArrayList<>(); public ServerLevel(String d) { dim = d; } public ResourceKey<ServerLevel> dimension() { return new ResourceKey<>(Identifier.parse(dim)); } public boolean setBlock(BlockPos p, BlockState s, int f) { blocks.put(p, s); flags.put(p, f); return true; } public boolean removeBlock(BlockPos p, boolean m) { blocks.remove(p); removed.add(p); return true; } public int sendParticles(ParticleOptions o, double x, double y, double z, int c, double dx, double dy, double dz, double spd) { particles.add(o.id() + \":\" + c + \"@\" + (int)x); return c; } }");
         s.put("net/minecraft/server/level/ServerPlayer.java", "package net.minecraft.server.level; import java.util.Set; public class ServerPlayer { public final int id; public ServerLevel lvl; public double x, y, z; public float yaw = 12f, pitch = -5f; public boolean lastResetCam; public ServerPlayer(int id, ServerLevel l) { this.id = id; lvl = l; } public int getId() { return id; } public ServerLevel level() { return lvl; } public float getYRot() { return yaw; } public float getXRot() { return pitch; } public boolean teleportTo(ServerLevel l, double x, double y, double z, Set<?> rel, float yw, float pt, boolean rc) { lvl = l; this.x = x; this.y = y; this.z = z; yaw = yw; pitch = pt; lastResetCam = rc; return true; } }");
         s.put("net/minecraft/server/players/PlayerList.java", "package net.minecraft.server.players; import java.util.*; import net.minecraft.server.level.ServerPlayer; public class PlayerList { public final List<ServerPlayer> list; public PlayerList(List<ServerPlayer> l) { list = l; } public List<ServerPlayer> getPlayers() { return list; } }");
         s.put("net/minecraft/network/chat/Component.java", "package net.minecraft.network.chat; public record Component(String text) { public static Component empty() { return new Component(\"\"); } public static Component literal(String s) { return new Component(s); } }");
@@ -1225,33 +1263,108 @@ public final class HostSelfTest {
         s.put("test/FakeMc26W8.java", "package test; import net.minecraft.client.Options; import net.minecraft.client.gui.screens.Screen; import net.minecraft.client.multiplayer.*; import net.minecraft.client.player.LocalPlayer; public class FakeMc26W8 { public final Options options = new Options(); public final LocalPlayer player = new LocalPlayer(); public final ClientLevel level = new ClientLevel(); public final ClientPacketListener conn = new ClientPacketListener(); public Screen screen; public FakeSrv26 spServer; public int attacks, uses; public FakeSrv26 getSingleplayerServer() { return spServer; } public ClientPacketListener getConnection() { return conn; } public void setScreen(Screen s) { screen = s; } private boolean startAttack() { attacks++; return true; } private void startUseItem() { uses++; } }");
 
         try (var cl = compileStubs(tmp.resolve("w8-26"), s)) {
-            byte[] mcnt = buildBlocksMcnt(new String[] { "ember:pedestal", "ember:forge" }, new int[] { 0, ClotContentReader.STATE_FACING | ClotContentReader.STATE_LIT });
+            MarrowBridge.clearBlockShapes();
+            MarrowBridge.activeHooksMask = 0L;
+            MarrowBridge.registerBlockShape(2, 4, 4, 4, 12, 12, 12);
+            byte[] mcnt = buildBlocksMcnt(
+                new String[] { "ember:pedestal", "ember:forge", "ember:node", "ember:valve" },
+                new int[] { 0, ClotContentReader.STATE_FACING | ClotContentReader.STATE_LIT,
+                    ClotContentReader.STATE_FACING_6 | ClotContentReader.STATE_WATERLOGGED | ClotContentReader.STATE_POWERED,
+                    ClotContentReader.STATE_FACING | ClotContentReader.STATE_FACING_6 },
+                new int[] { ClotContentReader.BLK_OPAQUE, ClotContentReader.BLK_OPAQUE, ClotContentReader.BLK_OPAQUE,
+                    ClotContentReader.BLK_WATERLOGGABLE | ClotContentReader.BLK_SUB_BOX_SHAPE });
             NativeRuntime rt = mockClotRuntime(tmp, mcnt);
             AdapterRegistry ar = new AdapterRegistry(rt);
             MarrowBridge.dispatcher = ar;
             Object mc = cl.loadClass("test.FakeMc26W8").getConstructor().newInstance();
             Object srv = cl.loadClass("test.FakeSrv26").getConstructor().newInstance();
             ar.onInit(mc, MC_26_1_2);
-            // 1. registerContent + MarrowProxyBlock createBlockStateDefinition (STATE_FACING | STATE_LIT)
+            // 1. registerContent + MarrowProxyBlock stateBits, initCache, cached VoxelShape, hook gating
             ar.onRegisterContent(MC_26_1_2);
             Class<?> cBlk = cl.loadClass("net.minecraft.world.level.block.Block");
             Class<?> cBir = cl.loadClass("net.minecraft.core.registries.BuiltInRegistries");
             Class<?> cId = cl.loadClass("net.minecraft.resources.Identifier");
-            Object blkReg = cBir.getField("BLOCK").get(null);
-            Object forge = blkReg.getClass().getMethod("getValue", cId).invoke(blkReg, cId.getMethod("parse", String.class).invoke(null, "ember:forge"));
-            Object pedestal = blkReg.getClass().getMethod("getValue", cId).invoke(blkReg, cId.getMethod("parse", String.class).invoke(null, "ember:pedestal"));
-            check(forge != null && pedestal != null, "26 ember:forge & pedestal registered");
-            Object forgeSd = cBlk.getMethod("getStateDefinition").invoke(forge);
-            eq(((List<?>) forgeSd.getClass().getMethod("getPossibleStates").invoke(forgeSd)).size(), 8, "26 ember:forge has 8 states (facing x lit)");
-            Object pedSd = cBlk.getMethod("getStateDefinition").invoke(pedestal);
-            eq(((List<?>) pedSd.getClass().getMethod("getPossibleStates").invoke(pedSd)).size(), 1, "26 ember:pedestal has 1 state");
-            Object forgeDef = cBlk.getMethod("defaultBlockState").invoke(forge);
-            @SuppressWarnings("unchecked") Map<Object, Object> dvals = (Map<Object, Object>) forgeDef.getClass().getField("vals").get(forgeDef);
+            Class<?> cSt = cl.loadClass("net.minecraft.world.level.block.state.BlockState");
             Class<?> cBsp = cl.loadClass("net.minecraft.world.level.block.state.properties.BlockStateProperties");
+            Object blkReg = cBir.getField("BLOCK").get(null);
+            Object pedestal = blkReg.getClass().getMethod("getValue", cId).invoke(blkReg, cId.getMethod("parse", String.class).invoke(null, "ember:pedestal"));
+            Object forge = blkReg.getClass().getMethod("getValue", cId).invoke(blkReg, cId.getMethod("parse", String.class).invoke(null, "ember:forge"));
+            Object node = blkReg.getClass().getMethod("getValue", cId).invoke(blkReg, cId.getMethod("parse", String.class).invoke(null, "ember:node"));
+            Object valve = blkReg.getClass().getMethod("getValue", cId).invoke(blkReg, cId.getMethod("parse", String.class).invoke(null, "ember:valve"));
+            check(forge != null && pedestal != null && node != null && valve != null, "26 all 4 blocks registered");
+            eq(((List<?>) cBlk.getMethod("getStateDefinition").invoke(pedestal).getClass().getMethod("getPossibleStates").invoke(cBlk.getMethod("getStateDefinition").invoke(pedestal))).size(), 1, "26 pedestal 1 state");
+            eq(((List<?>) cBlk.getMethod("getStateDefinition").invoke(forge).getClass().getMethod("getPossibleStates").invoke(cBlk.getMethod("getStateDefinition").invoke(forge))).size(), 8, "26 forge 8 states (facing x lit)");
+            List<?> nodeStates = (List<?>) cBlk.getMethod("getStateDefinition").invoke(node).getClass().getMethod("getPossibleStates").invoke(cBlk.getMethod("getStateDefinition").invoke(node));
+            eq(nodeStates.size(), 24, "26 node 24 states (facing6 x powered x waterlogged)");
+            eq(((List<?>) cBlk.getMethod("getStateDefinition").invoke(valve).getClass().getMethod("getPossibleStates").invoke(cBlk.getMethod("getStateDefinition").invoke(valve))).size(), 12, "26 valve 12 states (facing6 overrides facing + BLK_WATERLOGGABLE)");
+            check(cBlk.getField("noOcc").getBoolean(valve), "26 BLK_SUB_BOX_SHAPE sets noOcclusion");
+            Object forgeDef = cBlk.getMethod("defaultBlockState").invoke(forge);
+            @SuppressWarnings("unchecked") Map<Object, Object> dvals = (Map<Object, Object>) cSt.getField("vals").get(forgeDef);
             check("NORTH".equals(String.valueOf(dvals.get(cBsp.getField("HORIZONTAL_FACING").get(null)))), "26 forge default facing=NORTH");
             check(Boolean.FALSE.equals(dvals.get(cBsp.getField("LIT").get(null))), "26 forge default lit=false");
+            Object nodeDef = cBlk.getMethod("defaultBlockState").invoke(node);
+            @SuppressWarnings("unchecked") Map<Object, Object> nvals = (Map<Object, Object>) cSt.getField("vals").get(nodeDef);
+            check("NORTH".equals(String.valueOf(nvals.get(cBsp.getField("FACING").get(null)))), "26 node default facing6=NORTH");
+            check(Boolean.FALSE.equals(nvals.get(cBsp.getField("POWERED").get(null))), "26 node default powered=false");
+            check(Boolean.FALSE.equals(nvals.get(cBsp.getField("WATERLOGGED").get(null))), "26 node default waterlogged=false");
             Object stReg = cBlk.getField("BLOCK_STATE_REGISTRY").get(null);
-            eq(((List<?>) stReg.getClass().getField("list").get(stReg)).size(), 9, "26 all 9 blockstates added to BLOCK_STATE_REGISTRY");
+            List<?> allReg = (List<?>) stReg.getClass().getField("list").get(stReg);
+            eq(allReg.size(), 45, "26 all 45 blockstates added to BLOCK_STATE_REGISTRY");
+            for (Object rs : allReg) eq(cSt.getField("initCacheCount").getInt(rs), 1, "26 initCache called once per registered state");
+            Object initShape = cSt.getField("cachedShape").get(nodeDef);
+            check("VoxelShape[x0=4.0, y0=4.0, z0=4.0, x1=12.0, y1=12.0, z1=12.0]".equals(String.valueOf(initShape)), "26 initCache saw pre-registered non-cube shape: " + initShape);
+            int boxesBefore = cBlk.getField("boxCalls").getInt(null);
+            Object sh1 = cBlk.getMethod("probeShape", cSt).invoke(node, nodeDef);
+            Object sh2 = cBlk.getMethod("probeShape", cSt).invoke(node, nodeDef);
+            Object sh3 = cBlk.getMethod("probeCollision", cSt).invoke(node, nodeDef);
+            check(sh1 == initShape && sh1 == sh2 && sh1 == sh3, "26 getShape/getCollisionShape return cached same ref");
+            eq(cBlk.getField("boxCalls").getInt(null), boxesBefore, "26 zero Block.box allocs on repeat getShape");
+            Object pedSh = cBlk.getMethod("probeShape", cSt).invoke(pedestal, cBlk.getMethod("defaultBlockState").invoke(pedestal));
+            check("VoxelShape[x0=0.0, y0=0.0, z0=0.0, x1=16.0, y1=16.0, z1=16.0]".equals(String.valueOf(pedSh)), "26 default full cube shape");
+            ar.content.registerBlockShape(2, 2, 0, 2, 14, 10, 14);
+            Object sh4 = cBlk.getMethod("probeShape", cSt).invoke(node, nodeDef);
+            Object sh5 = cBlk.getMethod("probeShape", cSt).invoke(node, nodeDef);
+            check(sh4 != sh1 && sh4 == sh5 && "VoxelShape[x0=2.0, y0=0.0, z0=2.0, x1=14.0, y1=10.0, z1=14.0]".equals(String.valueOf(sh4)), "26 runtime registerBlockShape refreshes cached ref");
+            for (Object ns : nodeStates) check(cSt.getField("initCacheCount").getInt(ns) == 2 && cSt.getField("cachedShape").get(ns) == sh4, "26 runtime registerBlockShape re-runs initCache");
+            // Proxy block hook dispatch gating (useWithoutItem, setPlacedBy, affectNeighborsAfterRemoval)
+            Class<?> cIr = cl.loadClass("net.minecraft.world.InteractionResult"), cBp = cl.loadClass("net.minecraft.core.BlockPos");
+            Class<?> cLvl = cl.loadClass("net.minecraft.world.level.Level"), cSl = cl.loadClass("net.minecraft.server.level.ServerLevel");
+            Class<?> cPl = cl.loadClass("net.minecraft.world.entity.player.Player"), cLe = cl.loadClass("net.minecraft.world.entity.LivingEntity");
+            Class<?> cStk = cl.loadClass("net.minecraft.world.item.ItemStack"), cBhr = cl.loadClass("net.minecraft.world.phys.BlockHitResult");
+            Class<?> cDir = cl.loadClass("net.minecraft.core.Direction");
+            Object irPass = cIr.getField("PASS").get(null), irConsume = cIr.getField("CONSUME").get(null);
+            Object bp = cBp.getConstructor(int.class, int.class, int.class).newInstance(3, 64, -5);
+            Object owLvl = srv.getClass().getField("ow").get(srv);
+            Object plObj = cPl.getConstructor().newInstance(), bhr = cBhr.getConstructor(cBp, cDir).newInstance(bp, cDir.getField("UP").get(null));
+            int[] hookHits = new int[4];
+            MarrowBridge.dispatcher = new MarrowBridge.Dispatcher() {
+                @Override public int onHook(long b) { return 0; }
+                @Override public void onInit(Object m, int t) {} @Override public void onTick(Object m, int t) {} @Override public void onShutdown(Object m) {}
+                @Override public void onResize(Object g, int w, int h) {} @Override public void onFrameBegin(Object m) {} @Override public void onFrameEnd(Object m) {}
+                @Override public void onWorldPost(Object g, Object mv, Object p, int t) {} @Override public void onHud(Object g, float pt, int t) {}
+                @Override public void onServerTick(Object sv) {} @Override public void onPlayerJoin(Object p) {} @Override public void onPlayerLeave(Object p) {} @Override public void onNetC2S(Object p) {}
+                @Override public Object interactionResult(int code, int t) { return ar.interactionResult(code, t); }
+                @Override public int onBlockUse(int id, Object st, Object lv, Object p, Object pl, Object h, int t) { hookHits[0]++; hookHits[3] = id; ar.onBlockUse(id, st, lv, p, pl, h, t); return OUT_CANCEL_EVENT; }
+                @Override public void onBlockPlace(int id, Object st, Object lv, Object p, Object pl, Object sk, int t) { hookHits[1]++; hookHits[3] = id; }
+                @Override public void onBlockBreak(int id, Object st, Object lv, Object p, boolean mv, int t) { hookHits[2]++; hookHits[3] = id; }
+            };
+            MarrowBridge.activeHooksMask = 0L;
+            check(cBlk.getMethod("probeUse", cSt, cLvl, cBp, cPl, cBhr).invoke(node, nodeDef, owLvl, bp, plObj, bhr) == irPass, "26 useWithoutItem gated -> PASS");
+            cBlk.getMethod("setPlacedBy", cLvl, cBp, cSt, cLe, cStk).invoke(node, owLvl, bp, nodeDef, plObj, cStk.getConstructor().newInstance());
+            cBlk.getMethod("probeRemove", cSt, cSl, cBp, boolean.class).invoke(node, nodeDef, owLvl, bp, false);
+            check(hookHits[0] == 0 && hookHits[1] == 0 && hookHits[2] == 0, "26 proxy hooks skipped when mask=0");
+            MarrowBridge.activeHooksMask = HOOK_BLOCK_INTERACT;
+            long evBefore = rt.eventRing.get(LONG_LE, RING_WRITE_OFF);
+            check(cBlk.getMethod("probeUse", cSt, cLvl, cBp, cPl, cBhr).invoke(node, nodeDef, owLvl, bp, plObj, bhr) == irConsume, "26 useWithoutItem fires -> CONSUME");
+            check(hookHits[0] == 1 && hookHits[3] == 2 && rt.eventRing.get(LONG_LE, RING_WRITE_OFF) == evBefore + 1L, "26 onBlockUse defId=2 & event pushed");
+            cBlk.getMethod("setPlacedBy", cLvl, cBp, cSt, cLe, cStk).invoke(node, owLvl, bp, nodeDef, plObj, cStk.getConstructor().newInstance());
+            cBlk.getMethod("probeRemove", cSt, cSl, cBp, boolean.class).invoke(node, nodeDef, owLvl, bp, false);
+            check(hookHits[1] == 0 && hookHits[2] == 0, "26 place/break stay gated when only interact enabled");
+            MarrowBridge.activeHooksMask = HOOK_BLOCK_PLACE | HOOK_BLOCK_BREAK;
+            cBlk.getMethod("setPlacedBy", cLvl, cBp, cSt, cLe, cStk).invoke(node, owLvl, bp, nodeDef, plObj, cStk.getConstructor().newInstance());
+            cBlk.getMethod("probeRemove", cSt, cSl, cBp, boolean.class).invoke(node, nodeDef, owLvl, bp, true);
+            check(hookHits[1] == 1 && hookHits[2] == 1 && cBlk.getField("superPlaced").getInt(node) == 3 && cBlk.getField("superRemoved").getInt(node) == 3, "26 setPlacedBy/affectNeighborsAfterRemoval fired + super called");
+            MarrowBridge.dispatcher = ar; MarrowBridge.activeHooksMask = 0L; MarrowBridge.clearBlockShapes();
 
             // 2. CMD_EXEC server-thread routing + withSuppressedOutput + remote fallback
             ContentBridge cb = ar.content;
@@ -1416,7 +1529,7 @@ public final class HostSelfTest {
 
     private static void runWave8Suite121(Path tmp) throws Throwable {
         Map<String, String> s = new LinkedHashMap<>();
-        s.put("jd.java", "public record jd(int x, int y, int z) {}");
+        s.put("jd.java", "public record jd(int x, int y, int z) { public long a() { return ((x & 0x3FFFFFFL) << 38) | ((z & 0x3FFFFFFL) << 12) | (y & 0xFFFL); } }");
         s.put("ji.java", "public enum ji { a, b, c, d, e, f; }");
         s.put("akr.java", "public record akr(String ns, String path) { public static akr a(String s) { return c(s); } public static akr c(String s) { int i = s.indexOf(':'); return i < 0 ? new akr(\"minecraft\", s) : new akr(s.substring(0,i), s.substring(i+1)); } public static akr a(String n, String p) { return new akr(n, p); } public String b() { return ns; } public String a() { return path; } @Override public String toString() { return ns + ':' + path; } }");
         s.put("akq.java", "public record akq(akr id) { public akr a() { return id; } }");
@@ -1425,14 +1538,23 @@ public final class HostSelfTest {
         s.put("jz.java", "public interface jz<T> extends jr<T> { boolean d(akr id); T a(akr id); akr b(Object v); void put(akr id, T v); static <V, T extends V> T a(jz<V> r, akr k, T v) { r.put(k, v); return v; } }");
         s.put("SReg.java", "import java.util.*; public class SReg<T> implements jz<T> { public final List<T> list = new ArrayList<>(); public final Map<String, T> map = new LinkedHashMap<>(); public final Map<Object, akr> rev = new IdentityHashMap<>(); public void put(akr id, T v) { map.put(id.toString(), v); rev.put(v, id); if (!list.contains(v)) list.add(v); } public boolean d(akr id) { return map.containsKey(id.toString()); } public T a(akr id) { return map.get(id.toString()); } public akr b(Object v) { return rev.get(v); } public T a(int i) { return (i >= 0 && i < list.size()) ? list.get(i) : null; } public Iterator<T> iterator() { return list.iterator(); } }");
         s.put("duf.java", "import java.util.*; public class duf<T extends Comparable<T>> { public final String name; public final List<T> vals; public duf(String n, List<T> v) { name = n; vals = v; } }");
-        s.put("dts.java", "import java.util.*; public class dts { public static final duf<ji> R = new duf<>(\"facing\", List.of(ji.c, ji.d, ji.e, ji.f)); public static final duf<Boolean> r = new duf<>(\"lit\", List.of(Boolean.TRUE, Boolean.FALSE)); }");
-        s.put("dtd.java", "import java.util.*; public class dtd<O, S> { public final List<dtc> states = new ArrayList<>(); public dtd(O o, List<duf<?>> ps) { List<Map<duf<?>, Comparable<?>>> acc = new ArrayList<>(); acc.add(new LinkedHashMap<>()); for (duf<?> p : ps) { List<Map<duf<?>, Comparable<?>>> nx = new ArrayList<>(); for (var m : acc) for (var v : p.vals) { var nm = new LinkedHashMap<>(m); nm.put(p, (Comparable<?>) v); nx.add(nm); } acc = nx; } for (var m : acc) states.add(new dtc(o, m)); } public List<dtc> a() { return states; } public static class a<O, S> { public final List<duf<?>> added = new ArrayList<>(); public a<O, S> a(duf<?>... ps) { Collections.addAll(added, ps); return this; } } }");
-        s.put("dtc.java", "import java.util.*; public class dtc { public final Object blk; public final Map<duf<?>, Comparable<?>> vals; public dtc(Object b, Map<duf<?>, Comparable<?>> v) { blk = b; vals = v; } public dtc a(duf<?> p, Comparable<?> v) { var m = new LinkedHashMap<>(vals); m.put(p, v); return new dtc(blk, m); } }");
-        s.put("dtb.java", "import java.util.function.ToIntFunction; public class dtb { public static class d { public static d a() { return new d(); } public d a(float a, float b) { return this; } public d a(ToIntFunction<?> f) { return this; } public d c() { return this; } public d m() { return this; } } }");
+        s.put("dts.java", "import java.util.*; public class dts { public static final duf<ji> P = new duf<>(\"facing\", List.of(ji.c, ji.f, ji.d, ji.e, ji.b, ji.a)); public static final duf<ji> R = new duf<>(\"facing\", List.of(ji.c, ji.d, ji.e, ji.f)); public static final duf<Boolean> r = new duf<>(\"lit\", List.of(Boolean.TRUE, Boolean.FALSE)); public static final duf<Boolean> w = new duf<>(\"powered\", List.of(Boolean.TRUE, Boolean.FALSE)); public static final duf<Boolean> C = new duf<>(\"waterlogged\", List.of(Boolean.TRUE, Boolean.FALSE)); }");
+        s.put("dtd.java", "import java.util.*; public class dtd<O, S> { public final List<dtc> states = new ArrayList<>(); public dtd(O o, List<duf<?>> ps) { List<Map<duf<?>, Comparable<?>>> acc = new ArrayList<>(); acc.add(new LinkedHashMap<>()); for (duf<?> p : ps) { List<Map<duf<?>, Comparable<?>>> nx = new ArrayList<>(); for (var m : acc) for (var v : p.vals) { var nm = new LinkedHashMap<>(m); nm.put(p, (Comparable<?>) v); nx.add(nm); } acc = nx; } for (var m : acc) states.add(new dtc(o, m)); } public List<dtc> a() { return states; } public static class a<O, S> { public final List<duf<?>> added = new ArrayList<>(); private final Set<String> names = new HashSet<>(); public a<O, S> a(duf<?>... ps) { for (duf<?> p : ps) { if (!names.add(p.name)) throw new IllegalArgumentException(\"dup: \" + p.name); added.add(p); } return this; } } }");
+        s.put("exv.java", "public record exv(double x0, double y0, double z0, double x1, double y1, double z1) {}");
+        s.put("exh.java", "public interface exh {}");
+        s.put("dcc.java", "public interface dcc {}");
+        s.put("dcw.java", "public class dcw {}");
+        s.put("btn.java", "public class btn { public int an() { return 4; } }");
+        s.put("cmx.java", "public class cmx extends btn {}");
+        s.put("cuq.java", "public class cuq {}");
+        s.put("ewy.java", "public record ewy(jd pos, ji dir) { public jd a() { return pos; } public ji b() { return dir; } }");
+        s.put("bqr.java", "public enum bqr { a, b, c, d, e, f; }");
+        s.put("dtc.java", "import java.util.*; public class dtc { public final Object blk; public final Map<duf<?>, Comparable<?>> vals; public int initCacheCount; public exv cachedShape; public dtc(Object b, Map<duf<?>, Comparable<?>> v) { blk = b; vals = v; } public dtc a(duf<?> p, Comparable<?> v) { var m = new LinkedHashMap<>(vals); m.put(p, v); if (blk instanceof dfy b && b.l() != null) for (dtc s : b.l().a()) if (s.vals.equals(m)) return s; return new dtc(blk, m); } public void a() { initCacheCount++; if (blk instanceof dfy b) cachedShape = b.probeShape(this); } public dfy b() { return (dfy) blk; } }");
+        s.put("dtb.java", "import java.util.function.ToIntFunction; public class dtb { public static class d { public boolean noOcc; public static d a() { return new d(); } public d a(float a, float b) { return this; } public d a(ToIntFunction<?> f) { return this; } public d c() { noOcc = true; return this; } public d m() { return this; } } }");
         s.put("brd.java", "public interface brd {}");
         s.put("dcx.java", "public interface dcx {}");
         s.put("bre.java", "public interface bre { brd a(dtc s, dcx l, jd p); }");
-        s.put("dfy.java", "import java.util.*; public class dfy { public static final js<dtc> q = new js<>(); public static final Map<Integer, dtc> BY = new HashMap<>(); protected final dtd<dfy, dtc> E; private dtc d; public dfy(dtb.d p) { var b = new dtd.a<dfy, dtc>(); a(b); E = new dtd<>(this, b.added); d = E.a().get(0); } protected void a(dtd.a<dfy, dtc> b) {} public dtd<dfy, dtc> l() { return E; } protected final void k(dtc s) { d = s; } public final dtc o() { return d; } public static dtc a(int id) { return BY.get(id); } }");
+        s.put("dfy.java", "import java.util.*; public class dfy { public static final js<dtc> q = new js<>(); public static final Map<Integer, dtc> BY = new HashMap<>(); public static int boxCalls; protected final dtd<dfy, dtc> E; private dtc d; public final boolean noOcc; public int superPlaced, superRemoved; public dfy(dtb.d p) { noOcc = p.noOcc; var b = new dtd.a<dfy, dtc>(); a(b); E = new dtd<>(this, b.added); d = E.a().get(0); } protected void a(dtd.a<dfy, dtc> b) {} public dtd<dfy, dtc> l() { return E; } protected final void k(dtc s) { d = s; } public final dtc o() { return d; } public static dtc a(int id) { return BY.get(id); } public static exv a(double a, double b, double c, double d, double e, double f) { boxCalls++; return new exv(a, b, c, d, e, f); } public exv probeShape(dtc s) { return a(s, null, null, null); } public exv probeCollision(dtc s) { return b(s, null, null, null); } public bqr probeUse(dtc s, dcw l, jd p, cmx pl, ewy h) { return a(s, l, p, pl, h); } public void probeRemove(dtc s, dcw l, jd p, dtc ns, boolean m) { a(s, l, p, ns, m); } protected exv a(dtc s, dcc l, jd p, exh c) { return null; } protected exv b(dtc s, dcc l, jd p, exh c) { return null; } protected bqr a(dtc s, dcw l, jd p, cmx pl, ewy h) { return bqr.e; } public void a(dcw l, jd p, dtc s, btn e, cuq i) { superPlaced++; } protected void a(dtc s, dcw l, jd p, dtc ns, boolean m) { superRemoved++; } }");
         s.put("cul.java", "public class cul { public cul(a p) {} public static class a { public a() {} public a a(int n) { return this; } public a b(int d) { return this; } public a a() { return this; } } }");
         s.put("cso.java", "public class cso extends cul { public cso(dfy b, a p) { super(p); } }");
         s.put("lk.java", "public interface lk { String id(); }");
@@ -1440,7 +1562,7 @@ public final class HostSelfTest {
         s.put("lt.java", "public class lt { public static final SReg<dfy> e = new SReg<>(); public static final SReg<cul> g = new SReg<>(); public static final SReg<lk> i = new SReg<>(); static { var st = new dfy(dtb.d.a()); e.put(akr.c(\"minecraft:air\"), new dfy(dtb.d.a())); e.put(akr.c(\"minecraft:stone\"), st); dfy.BY.put(7, st.o()); i.put(akr.c(\"minecraft:flame\"), new lq(\"flame\")); } }");
         s.put("et.java", "public class et { public final boolean sup; public et(boolean s) { sup = s; } public et a() { return new et(true); } }");
         s.put("eu.java", "import java.util.*; public class eu { public final List<String> cmds = new ArrayList<>(); public final List<Boolean> sup = new ArrayList<>(); public void a(et s, String c) { cmds.add(c); sup.add(s.sup); } }");
-        s.put("aqu.java", "import java.util.*; public class aqu { public final String dim; public final Map<jd, dtc> blocks = new LinkedHashMap<>(); public final List<String> parts = new ArrayList<>(); public aqu(String d) { dim = d; } public akq af() { return new akq(akr.c(dim)); } public boolean a(jd p, dtc s, int f) { blocks.put(p, s); return true; } public boolean a(jd p, boolean m) { blocks.remove(p); return true; } public int a(lk o, double x, double y, double z, int c, double dx, double dy, double dz, double spd) { parts.add(o.id() + \":\" + c); return c; } }");
+        s.put("aqu.java", "import java.util.*; public class aqu extends dcw { public final String dim; public final Map<jd, dtc> blocks = new LinkedHashMap<>(); public final List<String> parts = new ArrayList<>(); public aqu(String d) { dim = d; } public akq af() { return new akq(akr.c(dim)); } public boolean a(jd p, dtc s, int f) { blocks.put(p, s); return true; } public boolean a(jd p, boolean m) { blocks.remove(p); return true; } public int a(lk o, double x, double y, double z, int c, double dx, double dy, double dz, double spd) { parts.add(o.id() + \":\" + c); return c; } }");
         s.put("aqv.java", "public class aqv { public final int id; public aqu lvl; public double x, y, z; public float yaw, pitch; public aqv(int id, aqu l) { this.id = id; lvl = l; } public int an() { return id; } public aqu dO() { return lvl; } public float dE() { return yaw; } public float dG() { return pitch; } public void a(aqu l, double x, double y, double z, float yw, float pt) { lvl = l; this.x = x; this.y = y; this.z = z; yaw = yw; pitch = pt; } }");
         s.put("aur.java", "import java.util.*; public class aur { public final List<aqv> ps; public aur(List<aqv> l) { ps = l; } public List<aqv> t() { return ps; } }");
         s.put("wz.java", "public record wz(String s) { public static wz i() { return new wz(\"\"); } public static wz b(String s) { return new wz(s); } }");
@@ -1469,7 +1591,15 @@ public final class HostSelfTest {
         s.put("Mc121W8.java", "public class Mc121W8 { public final fgs m = new fgs(); public final geb s = new geb(); public final fzf r = new fzf(); public final fzw conn = new fzw(); public fod y; public Srv121 sp; public int atk, use; public Srv121 V() { return sp; } public fzw L() { return conn; } public void a(fod scr) { y = scr; } private boolean bl() { atk++; return true; } private void bm() { use++; } }");
 
         try (var cl = compileStubs(tmp.resolve("w8-121"), s)) {
-            byte[] mcnt = buildBlocksMcnt(new String[] { "ember:forge" }, new int[] { ClotContentReader.STATE_FACING | ClotContentReader.STATE_LIT });
+            MarrowBridge.clearBlockShapes();
+            MarrowBridge.activeHooksMask = 0L;
+            MarrowBridge.registerBlockShape(1, 4, 4, 4, 12, 12, 12);
+            byte[] mcnt = buildBlocksMcnt(
+                new String[] { "ember:forge", "ember:node", "ember:valve" },
+                new int[] { ClotContentReader.STATE_FACING | ClotContentReader.STATE_LIT,
+                    ClotContentReader.STATE_FACING_6 | ClotContentReader.STATE_WATERLOGGED | ClotContentReader.STATE_POWERED,
+                    ClotContentReader.STATE_FACING | ClotContentReader.STATE_FACING_6 },
+                new int[] { ClotContentReader.BLK_OPAQUE, ClotContentReader.BLK_OPAQUE, ClotContentReader.BLK_WATERLOGGABLE | ClotContentReader.BLK_SUB_BOX_SHAPE });
             NativeRuntime rt = mockClotRuntime(tmp, mcnt);
             AdapterRegistry ar = new AdapterRegistry(rt);
             MarrowBridge.dispatcher = ar;
@@ -1478,18 +1608,75 @@ public final class HostSelfTest {
             ar.onInit(mc, MC_1_21_1);
             ar.onRegisterContent(MC_1_21_1);
 
-            Class<?> cBlk = cl.loadClass("dfy");
-            Object forge = cl.loadClass("lt").getField("e").get(null);
-            forge = forge.getClass().getMethod("a", cl.loadClass("akr")).invoke(forge, cl.loadClass("akr").getMethod("c", String.class).invoke(null, "ember:forge"));
+            Class<?> cBlk = cl.loadClass("dfy"), cDtc = cl.loadClass("dtc"), cDts = cl.loadClass("dts"), cAkr = cl.loadClass("akr");
+            Object reg = cl.loadClass("lt").getField("e").get(null);
+            Object forge = reg.getClass().getMethod("a", cAkr).invoke(reg, cAkr.getMethod("c", String.class).invoke(null, "ember:forge"));
+            Object node = reg.getClass().getMethod("a", cAkr).invoke(reg, cAkr.getMethod("c", String.class).invoke(null, "ember:node"));
+            Object valve = reg.getClass().getMethod("a", cAkr).invoke(reg, cAkr.getMethod("c", String.class).invoke(null, "ember:valve"));
             Object sd = cBlk.getMethod("l").invoke(forge);
             eq(((List<?>) sd.getClass().getMethod("a").invoke(sd)).size(), 8, "121 ember:forge has 8 states");
+            List<?> nodeStates = (List<?>) cBlk.getMethod("l").invoke(node).getClass().getMethod("a").invoke(cBlk.getMethod("l").invoke(node));
+            eq(nodeStates.size(), 24, "121 ember:node has 24 states");
+            eq(((List<?>) cBlk.getMethod("l").invoke(valve).getClass().getMethod("a").invoke(cBlk.getMethod("l").invoke(valve))).size(), 12, "121 ember:valve has 12 states");
+            check(cBlk.getField("noOcc").getBoolean(valve), "121 BLK_SUB_BOX_SHAPE sets noOcclusion");
             Object ds = cBlk.getMethod("o").invoke(forge);
-            @SuppressWarnings("unchecked") Map<Object, Object> vals = (Map<Object, Object>) ds.getClass().getField("vals").get(ds);
-            Class<?> cDts = cl.loadClass("dts");
+            @SuppressWarnings("unchecked") Map<Object, Object> vals = (Map<Object, Object>) cDtc.getField("vals").get(ds);
             check("c".equals(String.valueOf(vals.get(cDts.getField("R").get(null)))), "121 forge default facing=ji.c (NORTH)");
             check(Boolean.FALSE.equals(vals.get(cDts.getField("r").get(null))), "121 forge default lit=false");
+            Object nodeDef = cBlk.getMethod("o").invoke(node);
+            @SuppressWarnings("unchecked") Map<Object, Object> nvals = (Map<Object, Object>) cDtc.getField("vals").get(nodeDef);
+            check("c".equals(String.valueOf(nvals.get(cDts.getField("P").get(null)))), "121 node default facing6=ji.c (NORTH)");
+            check(Boolean.FALSE.equals(nvals.get(cDts.getField("w").get(null))), "121 node default powered=false");
+            check(Boolean.FALSE.equals(nvals.get(cDts.getField("C").get(null))), "121 node default waterlogged=false");
             Object stReg = cBlk.getField("q").get(null);
-            eq(((List<?>) stReg.getClass().getField("list").get(stReg)).size(), 8, "121 all 8 states registered in dfy.q");
+            List<?> allReg = (List<?>) stReg.getClass().getField("list").get(stReg);
+            eq(allReg.size(), 44, "121 all 44 states registered in dfy.q");
+            for (Object rs : allReg) eq(cDtc.getField("initCacheCount").getInt(rs), 1, "121 dtc.a() initCache called once per state");
+            Object initShape = cDtc.getField("cachedShape").get(nodeDef);
+            check("exv[x0=4.0, y0=4.0, z0=4.0, x1=12.0, y1=12.0, z1=12.0]".equals(String.valueOf(initShape)), "121 initCache saw pre-registered non-cube shape: " + initShape);
+            int boxesBefore = cBlk.getField("boxCalls").getInt(null);
+            Object sh1 = cBlk.getMethod("probeShape", cDtc).invoke(node, nodeDef);
+            Object sh2 = cBlk.getMethod("probeShape", cDtc).invoke(node, nodeDef);
+            Object sh3 = cBlk.getMethod("probeCollision", cDtc).invoke(node, nodeDef);
+            check(sh1 == initShape && sh1 == sh2 && sh1 == sh3, "121 getShape/getCollisionShape return cached same ref");
+            eq(cBlk.getField("boxCalls").getInt(null), boxesBefore, "121 zero dfy.a(box) allocs on repeat call");
+            ar.content.registerBlockShape(1, 2, 0, 2, 14, 10, 14);
+            Object sh4 = cBlk.getMethod("probeShape", cDtc).invoke(node, nodeDef);
+            check(sh4 != sh1 && sh4 == cBlk.getMethod("probeShape", cDtc).invoke(node, nodeDef) && "exv[x0=2.0, y0=0.0, z0=2.0, x1=14.0, y1=10.0, z1=14.0]".equals(String.valueOf(sh4)), "121 runtime registerBlockShape refreshes cached ref");
+            for (Object ns : nodeStates) check(cDtc.getField("initCacheCount").getInt(ns) == 2 && cDtc.getField("cachedShape").get(ns) == sh4, "121 runtime registerBlockShape re-runs dtc.a()");
+            Class<?> cBqr = cl.loadClass("bqr"), cJd = cl.loadClass("jd"), cDcw = cl.loadClass("dcw");
+            Class<?> cCmx = cl.loadClass("cmx"), cBtn = cl.loadClass("btn"), cCuq = cl.loadClass("cuq"), cEwy = cl.loadClass("ewy"), cJi = cl.loadClass("ji");
+            Object bqrPass = cBqr.getField("e").get(null), bqrConsume = cBqr.getField("c").get(null);
+            Object jdPos = cJd.getConstructor(int.class, int.class, int.class).newInstance(1, 65, 2);
+            Object owLvl = srv.getClass().getField("ow").get(srv);
+            Object plObj = cCmx.getConstructor().newInstance(), hit = cEwy.getConstructor(cJd, cJi).newInstance(jdPos, cJi.getField("b").get(null));
+            int[] hookHits = new int[4];
+            MarrowBridge.dispatcher = new MarrowBridge.Dispatcher() {
+                @Override public int onHook(long b) { return 0; }
+                @Override public void onInit(Object m, int t) {} @Override public void onTick(Object m, int t) {} @Override public void onShutdown(Object m) {}
+                @Override public void onResize(Object g, int w, int h) {} @Override public void onFrameBegin(Object m) {} @Override public void onFrameEnd(Object m) {}
+                @Override public void onWorldPost(Object g, Object mv, Object p, int t) {} @Override public void onHud(Object g, float pt, int t) {}
+                @Override public void onServerTick(Object sv) {} @Override public void onPlayerJoin(Object p) {} @Override public void onPlayerLeave(Object p) {} @Override public void onNetC2S(Object p) {}
+                @Override public Object interactionResult(int code, int t) { return ar.interactionResult(code, t); }
+                @Override public int onBlockUse(int id, Object st, Object lv, Object p, Object pl, Object h, int t) { hookHits[0]++; hookHits[3] = id; ar.onBlockUse(id, st, lv, p, pl, h, t); return OUT_CANCEL_EVENT; }
+                @Override public void onBlockPlace(int id, Object st, Object lv, Object p, Object pl, Object sk, int t) { hookHits[1]++; hookHits[3] = id; }
+                @Override public void onBlockBreak(int id, Object st, Object lv, Object p, boolean mv, int t) { hookHits[2]++; hookHits[3] = id; }
+            };
+            MarrowBridge.activeHooksMask = 0L;
+            check(cBlk.getMethod("probeUse", cDtc, cDcw, cJd, cCmx, cEwy).invoke(node, nodeDef, owLvl, jdPos, plObj, hit) == bqrPass, "121 useWithoutItem gated -> bqr.e");
+            cBlk.getMethod("a", cDcw, cJd, cDtc, cBtn, cCuq).invoke(node, owLvl, jdPos, nodeDef, plObj, cCuq.getConstructor().newInstance());
+            cBlk.getMethod("probeRemove", cDtc, cDcw, cJd, cDtc, boolean.class).invoke(node, nodeDef, owLvl, jdPos, ds, false);
+            check(hookHits[0] == 0 && hookHits[1] == 0 && hookHits[2] == 0, "121 proxy hooks skipped when mask=0");
+            MarrowBridge.activeHooksMask = HOOK_BLOCK_INTERACT;
+            check(cBlk.getMethod("probeUse", cDtc, cDcw, cJd, cCmx, cEwy).invoke(node, nodeDef, owLvl, jdPos, plObj, hit) == bqrConsume, "121 useWithoutItem fires -> bqr.c");
+            check(hookHits[0] == 1 && hookHits[3] == 1, "121 onBlockUse defId=1");
+            MarrowBridge.activeHooksMask = HOOK_BLOCK_PLACE | HOOK_BLOCK_BREAK;
+            cBlk.getMethod("a", cDcw, cJd, cDtc, cBtn, cCuq).invoke(node, owLvl, jdPos, nodeDef, plObj, cCuq.getConstructor().newInstance());
+            cBlk.getMethod("probeRemove", cDtc, cDcw, cJd, cDtc, boolean.class).invoke(node, nodeDef, owLvl, jdPos, nodeDef, false);
+            check(hookHits[2] == 0, "121 onRemove skips onBlockBreak on same-block state change");
+            cBlk.getMethod("probeRemove", cDtc, cDcw, cJd, cDtc, boolean.class).invoke(node, nodeDef, owLvl, jdPos, ds, false);
+            check(hookHits[1] == 1 && hookHits[2] == 1 && cBlk.getField("superPlaced").getInt(node) == 2 && cBlk.getField("superRemoved").getInt(node) == 3, "121 setPlacedBy/onRemove fired + super called");
+            MarrowBridge.dispatcher = ar; MarrowBridge.activeHooksMask = 0L; MarrowBridge.clearBlockShapes();
 
             ContentBridge cb = ar.content;
             // Client-only particle when no server

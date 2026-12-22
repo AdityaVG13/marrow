@@ -17,6 +17,8 @@ import static java.lang.constant.ConstantDescs.*;
 public final class ContentBridge {
     private static final ClassDesc CD_BRIDGE = ClassDesc.of("com.marrow.bridge.MarrowBridge");
     private static final int MAX_VOICES = 64, SHEET_SIZE = 1024, CELL_SIZE = 64;
+    private static final int[] STATE_ORDER = { STATE_FACING_6, STATE_FACING, STATE_LIT, STATE_POWERED, STATE_WATERLOGGED };
+    private static final String[] PROP_121 = { "P", "R", "r", "w", "C" }, PROP_26 = { "FACING", "HORIZONTAL_FACING", "LIT", "POWERED", "WATERLOGGED" };
 
     public record BakeReq(int cell, int kind, int flags, int metaId, String itemId) {}
     private record Voice(long id, long hash, float x, float y, float z, float vol, float pitch, boolean loop) {}
@@ -37,7 +39,7 @@ public final class ContentBridge {
     public int serverExecCount, serverQueuedCount, blocksSetCount, particleCount, lastParticleId, lastBlockX, lastBlockY, lastBlockZ, lastBlockId, lastTpDim, lastHotbarSlot = -1;
     public float lastTpYaw, lastTpPitch; public String lastExecCmd, lastChatMsg, lastBlockName; public double lastTpX, lastTpY, lastTpZ; public long lastStorageMoved;
     private Method mGenTex, mBindTex, mTexParam, mTexImg, mGenFbo, mBindFbo, mFboTex, mCheckFbo;
-    private Method mGetInt, mGetIntV, mIsEn, mEn, mDis, mVp, mScis, mClearCol, mClear;
+    private Method mGetInt, mGetIntV, mIsEn, mEn, mDis, mVp, mScis, mClearCol, mClear, mGetSd, mPoss, mInitCache;
 
     public ContentBridge(NativeRuntime rt) { this.rt = rt; }
     public ContentPack pack() { return pack; }
@@ -74,31 +76,34 @@ public final class ContentBridge {
             Method mIId = is121 ? null : ipC.getMethod("setId", rkC), mUseB = is121 ? null : ipC.getMethod("useBlockDescriptionPrefix");
             Class<?> stC = c(cl, is121, "dtc", "net.minecraft.world.level.block.state.BlockState"), sdC = c(cl, is121, "dtd", "net.minecraft.world.level.block.state.StateDefinition");
             Class<?> propC = c(cl, is121, "duf", "net.minecraft.world.level.block.state.properties.Property"), bspC = c(cl, is121, "dts", "net.minecraft.world.level.block.state.properties.BlockStateProperties");
-            Method mGetSd = blkC.getMethod(is121 ? "l" : "getStateDefinition"), mPoss = sdC.getMethod(is121 ? "a" : "getPossibleStates");
+            Method mGetSd = blkC.getMethod(is121 ? "l" : "getStateDefinition"), mPoss = sdC.getMethod(is121 ? "a" : "getPossibleStates"), mInitCache = stC.getMethod(is121 ? "a" : "initCache");
+            this.mGetSd = mGetSd; this.mPoss = mPoss; this.mInitCache = mInitCache;
             Method mRegDef = blkC.getDeclaredMethod(is121 ? "k" : "registerDefaultState", stC), mSetVal = stC.getMethod(is121 ? "a" : "setValue", propC, Comparable.class);
             mRegDef.setAccessible(true);
-            Object pFac = bspC.getField(is121 ? "R" : "HORIZONTAL_FACING").get(null), pLit = bspC.getField(is121 ? "r" : "LIT").get(null);
+            Object[] bspProps = new Object[STATE_ORDER.length];
             Object north = c(cl, is121, "ji", "net.minecraft.core.Direction").getField(is121 ? "c" : "NORTH").get(null);
             for (BlockEntry b : loaded.blocks()) {
                 if (b.id().isEmpty()) continue;
                 Object rid = mId.invoke(null, b.id()); if ((boolean) mHas.invoke(blkReg, rid)) continue;
                 Object props = mOf.invoke(null); mStr.invoke(props, b.hardness(), b.blastRes());
                 if (b.lightLevel() > 0) { int lv = b.lightLevel(); mLt.invoke(props, (ToIntFunction<Object>) s -> lv); }
-                if ((b.flags() & BLK_OPAQUE) == 0) mNo.invoke(props);
+                if ((b.flags() & BLK_OPAQUE) == 0 || (b.flags() & BLK_SUB_BOX_SHAPE) != 0) mNo.invoke(props);
                 if ((b.flags() & BLK_REQUIRES_TOOL) != 0) mRt.invoke(props);
                 Object key = is121 ? rid : mRk.invoke(null, rkB, rid); if (!is121) mBId.invoke(props, key);
-                int sb = b.stateBits(); Object blk;
+                int sb = normalizeStateBits(b.stateBits() | ((b.flags() & BLK_WATERLOGGABLE) != 0 ? STATE_WATERLOGGED : 0)); Object blk;
                 pendingStateBits.set(sb); try { blk = cBlk.newInstance(props, b.defId()); } finally { pendingStateBits.remove(); }
-                if ((sb & (STATE_FACING | STATE_LIT)) != 0) {
+                if (sb != 0) {
                     Object ds = mDefSt.invoke(blk);
-                    if ((sb & STATE_FACING) != 0) ds = mSetVal.invoke(ds, pFac, north);
-                    if ((sb & STATE_LIT) != 0) ds = mSetVal.invoke(ds, pLit, Boolean.FALSE);
+                    for (int i = 0; i < STATE_ORDER.length; i++) if ((sb & STATE_ORDER[i]) != 0) {
+                        if (bspProps[i] == null) bspProps[i] = bspC.getField(is121 ? PROP_121[i] : PROP_26[i]).get(null);
+                        ds = mSetVal.invoke(ds, bspProps[i], i < 2 ? north : Boolean.FALSE);
+                    }
                     mRegDef.invoke(blk, ds);
                 }
                 mReg.invoke(null, blkReg, key, blk);
                 Object sd = mGetSd.invoke(blk);
-                if (sd != null && mPoss.invoke(sd) instanceof Iterable<?> all) { for (Object st : all) if ((int) mStId.invoke(stMap, st) < 0) mStAdd.invoke(stMap, st); }
-                else { Object st = mDefSt.invoke(blk); if ((int) mStId.invoke(stMap, st) < 0) mStAdd.invoke(stMap, st); }
+                if (sd != null && mPoss.invoke(sd) instanceof Iterable<?> all) { for (Object st : all) addAndInitState(st, stMap, mStId, mStAdd, mInitCache); }
+                else addAndInitState(mDefSt.invoke(blk), stMap, mStId, mStAdd, mInitCache);
                 blocksByDef.put(b.defId(), blk); blocksById.put(b.id(), blk); nBlk++;
             }
             for (ItemEntry it : loaded.items()) {
@@ -117,42 +122,107 @@ public final class ContentBridge {
         rt.dispatchIfActive(HOOK_REGISTER_CONTENT);
     }
 
+    private static void addAndInitState(Object st, Object stMap, Method mStId, Method mStAdd, Method mInitCache) throws Throwable {
+        if ((int) mStId.invoke(stMap, st) < 0) mStAdd.invoke(stMap, st);
+        mInitCache.invoke(st);
+    }
+    public static int normalizeStateBits(int sb) {
+        int m = sb & (STATE_FACING | STATE_LIT | STATE_POWERED | STATE_WATERLOGGED | STATE_FACING_6);
+        return (m & STATE_FACING_6) != 0 ? (m & ~STATE_FACING) : m;
+    }
+    public void registerBlockShape(int defId, double minX, double minY, double minZ, double maxX, double maxY, double maxZ) {
+        com.marrow.bridge.MarrowBridge.registerBlockShape(defId, minX, minY, minZ, maxX, maxY, maxZ);
+        Object blk = blocksByDef.get(defId);
+        if (blk == null || mGetSd == null || mPoss == null || mInitCache == null) return;
+        try {
+            blk.getClass().getMethod("marrowShape").invoke(blk);
+            Object sd = mGetSd.invoke(blk);
+            if (sd != null && mPoss.invoke(sd) instanceof Iterable<?> all) for (Object st : all) mInitCache.invoke(st);
+        } catch (Throwable t) { System.err.println("[Marrow] registerBlockShape refresh failed: " + t); }
+    }
     public void setPendingStateBits(int bits) { if (bits == 0) pendingStateBits.remove(); else pendingStateBits.set(bits); }
     public void initBlockState(Object builder, boolean is121) {
-        int mask = pendingStateBits.get() & (STATE_FACING | STATE_LIT); if (builder == null || mask == 0) return;
+        int mask = normalizeStateBits(pendingStateBits.get()); if (builder == null || mask == 0) return;
         try {
             ClassLoader cl = builder.getClass().getClassLoader();
             Class<?> propC = c(cl, is121, "duf", "net.minecraft.world.level.block.state.properties.Property"), bspC = c(cl, is121, "dts", "net.minecraft.world.level.block.state.properties.BlockStateProperties");
             Object arr = Array.newInstance(propC, Integer.bitCount(mask)); int k = 0;
-            if ((mask & STATE_FACING) != 0) Array.set(arr, k++, bspC.getField(is121 ? "R" : "HORIZONTAL_FACING").get(null));
-            if ((mask & STATE_LIT) != 0) Array.set(arr, k, bspC.getField(is121 ? "r" : "LIT").get(null));
+            for (int i = 0; i < STATE_ORDER.length; i++) if ((mask & STATE_ORDER[i]) != 0) Array.set(arr, k++, bspC.getField(is121 ? PROP_121[i] : PROP_26[i]).get(null));
             builder.getClass().getMethod(is121 ? "a" : "add", arr.getClass()).invoke(builder, arr);
         } catch (Throwable t) { System.err.println("[Marrow] initBlockState failed: " + t); }
     }
 
     public static byte[] generateProxyBlock(boolean is121) {
         ClassDesc sup = cd(is121, "dfy", "net/minecraft/world/level/block/Block"), prop = cd(is121, "dtb$d", "net/minecraft/world/level/block/state/BlockBehaviour$Properties");
+        ClassDesc st = cd(is121, "dtc", "net/minecraft/world/level/block/state/BlockState"), pos = cd(is121, "jd", "net/minecraft/core/BlockPos");
         ClassDesc cont = cd(is121, "brd", "net/minecraft/world/WorldlyContainer"), self = ClassDesc.of("com.marrow.host.MarrowProxyBlock");
-        ClassDesc bld = cd(is121, "dtd$a", "net/minecraft/world/level/block/state/StateDefinition$Builder");
-        return buildProxy(self, sup, new ClassDesc[] { cd(is121, "bre", "net/minecraft/world/WorldlyContainerHolder") }, new ClassDesc[] { prop }, cb -> {
-            cb.withMethodBody(is121 ? "a" : "getContainer", MethodTypeDesc.of(cont, cd(is121, "dtc", "net/minecraft/world/level/block/state/BlockState"),
-                cd(is121, "dcx", "net/minecraft/world/level/LevelAccessor"), cd(is121, "jd", "net/minecraft/core/BlockPos")), ClassFile.ACC_PUBLIC, b ->
+        ClassDesc bld = cd(is121, "dtd$a", "net/minecraft/world/level/block/state/StateDefinition$Builder"), vs = cd(is121, "exv", "net/minecraft/world/phys/shapes/VoxelShape");
+        ClassDesc bg = cd(is121, "dcc", "net/minecraft/world/level/BlockGetter"), cc = cd(is121, "exh", "net/minecraft/world/phys/shapes/CollisionContext");
+        ClassDesc lvl = cd(is121, "dcw", "net/minecraft/world/level/Level"), sl = cd(is121, "aqu", "net/minecraft/server/level/ServerLevel");
+        ClassDesc pl = cd(is121, "cmx", "net/minecraft/world/entity/player/Player"), le = cd(is121, "btn", "net/minecraft/world/entity/LivingEntity");
+        ClassDesc is = cd(is121, "cuq", "net/minecraft/world/item/ItemStack"), bhr = cd(is121, "ewy", "net/minecraft/world/phys/BlockHitResult"), ir = cd(is121, "bqr", "net/minecraft/world/InteractionResult");
+        int tag = is121 ? MC_1_21_1 : MC_26_1_2;
+        MethodTypeDesc mtdMs = MethodTypeDesc.of(vs), mtdShape = MethodTypeDesc.of(vs, st, bg, pos, cc);
+        MethodTypeDesc mtdUse = MethodTypeDesc.of(ir, st, lvl, pos, pl, bhr), mtdPlace = MethodTypeDesc.of(CD_void, lvl, pos, st, le, is);
+        MethodTypeDesc mtdRem = is121 ? MethodTypeDesc.of(CD_void, st, lvl, pos, st, CD_boolean) : MethodTypeDesc.of(CD_void, st, sl, pos, CD_boolean);
+        return buildProxy(self, sup, new ClassDesc[] { cd(is121, "bre", "net/minecraft/world/WorldlyContainerHolder") }, new ClassDesc[] { prop },
+            b -> b.aload(0).invokevirtual(self, "marrowShape", mtdMs).pop(), cb -> {
+            cb.withField("marrowShape", vs, ClassFile.ACC_PUBLIC | ClassFile.ACC_VOLATILE).withField("marrowShapeGen", CD_int, ClassFile.ACC_PRIVATE);
+            cb.withMethodBody("marrowShape", mtdMs, ClassFile.ACC_PUBLIC, b -> {
+                Label rebuild = b.newLabel(), done = b.newLabel();
+                b.aload(0).getfield(self, "marrowShape", vs).astore(1).getstatic(CD_BRIDGE, "shapeGeneration", CD_int).istore(2)
+                 .aload(1).ifnull(rebuild).aload(0).getfield(self, "marrowShapeGen", CD_int).iload(2).if_icmpeq(done)
+                 .labelBinding(rebuild).getstatic(CD_BRIDGE, "shapeGeneration", CD_int).istore(2)
+                 .aload(0).getfield(self, "marrowDefId", CD_int).invokestatic(CD_BRIDGE, "getBlockShapeBox", MethodTypeDesc.of(CD_double.arrayType(), CD_int)).astore(3);
+                for (int i = 0; i < 6; i++) b.aload(3).loadConstant(i).daload();
+                b.invokestatic(sup, is121 ? "a" : "box", MethodTypeDesc.of(vs, CD_double, CD_double, CD_double, CD_double, CD_double, CD_double)).astore(1)
+                 .aload(0).iload(2).putfield(self, "marrowShapeGen", CD_int).aload(0).aload(1).putfield(self, "marrowShape", vs).labelBinding(done).aload(1).areturn();
+            });
+            cb.withMethodBody(is121 ? "a" : "getShape", mtdShape, ClassFile.ACC_PROTECTED, b -> b.aload(0).invokevirtual(self, "marrowShape", mtdMs).areturn());
+            cb.withMethodBody(is121 ? "b" : "getCollisionShape", mtdShape, ClassFile.ACC_PROTECTED, b -> b.aload(0).invokevirtual(self, "marrowShape", mtdMs).areturn());
+            cb.withMethodBody(is121 ? "a" : "getContainer", MethodTypeDesc.of(cont, st, cd(is121, "dcx", "net/minecraft/world/level/LevelAccessor"), pos), ClassFile.ACC_PUBLIC, b ->
                 b.aload(0).getfield(self, "marrowDefId", CD_int).aload(1).aload(2).aload(3)
                  .invokestatic(CD_BRIDGE, "getProxyContainer", MethodTypeDesc.of(CD_Object, CD_int, CD_Object, CD_Object, CD_Object)).checkcast(cont).areturn());
             cb.withMethodBody(is121 ? "a" : "createBlockStateDefinition", MethodTypeDesc.of(CD_void, bld), ClassFile.ACC_PROTECTED, b ->
-                b.aload(1).loadConstant(is121 ? MC_1_21_1 : MC_26_1_2)
-                 .invokestatic(CD_BRIDGE, "initBlockState", MethodTypeDesc.of(CD_void, CD_Object, CD_int)).return_());
+                b.aload(1).loadConstant(tag).invokestatic(CD_BRIDGE, "initBlockState", MethodTypeDesc.of(CD_void, CD_Object, CD_int)).return_());
+            cb.withMethodBody(is121 ? "a" : "useWithoutItem", mtdUse, ClassFile.ACC_PROTECTED, b -> {
+                Label pass = b.newLabel(), popPass = b.newLabel();
+                b.getstatic(CD_BRIDGE, "activeHooksMask", CD_long).loadConstant(HOOK_BLOCK_INTERACT).land().lconst_0().lcmp().ifeq(pass)
+                 .aload(0).getfield(self, "marrowDefId", CD_int).aload(1).aload(2).aload(3).aload(4).aload(5).loadConstant(tag)
+                 .invokestatic(CD_BRIDGE, "onBlockUse", MethodTypeDesc.of(CD_int, CD_int, CD_Object, CD_Object, CD_Object, CD_Object, CD_Object, CD_int))
+                 .iconst_1().iand().ifeq(pass).iconst_0().loadConstant(tag)
+                 .invokestatic(CD_BRIDGE, "interactionResult", MethodTypeDesc.of(CD_Object, CD_int, CD_int))
+                 .dup().ifnull(popPass).checkcast(ir).areturn().labelBinding(popPass).pop()
+                 .labelBinding(pass).aload(0).aload(1).aload(2).aload(3).aload(4).aload(5).invokespecial(sup, is121 ? "a" : "useWithoutItem", mtdUse).areturn();
+            });
+            cb.withMethodBody(is121 ? "a" : "setPlacedBy", mtdPlace, ClassFile.ACC_PUBLIC, b -> {
+                Label done = b.newLabel();
+                b.getstatic(CD_BRIDGE, "activeHooksMask", CD_long).loadConstant(HOOK_BLOCK_PLACE).land().lconst_0().lcmp().ifeq(done)
+                 .aload(0).getfield(self, "marrowDefId", CD_int).aload(3).aload(1).aload(2).aload(4).aload(5).loadConstant(tag)
+                 .invokestatic(CD_BRIDGE, "onBlockPlace", MethodTypeDesc.of(CD_void, CD_int, CD_Object, CD_Object, CD_Object, CD_Object, CD_Object, CD_int))
+                 .labelBinding(done).aload(0).aload(1).aload(2).aload(3).aload(4).aload(5).invokespecial(sup, is121 ? "a" : "setPlacedBy", mtdPlace).return_();
+            });
+            cb.withMethodBody(is121 ? "a" : "affectNeighborsAfterRemoval", mtdRem, ClassFile.ACC_PROTECTED, b -> {
+                Label done = b.newLabel();
+                b.getstatic(CD_BRIDGE, "activeHooksMask", CD_long).loadConstant(HOOK_BLOCK_BREAK).land().lconst_0().lcmp().ifeq(done);
+                if (is121) { Label fire = b.newLabel(); b.aload(4).ifnull(fire).aload(4).invokevirtual(st, "b", MethodTypeDesc.of(sup)).aload(0).if_acmpeq(done).labelBinding(fire); }
+                b.aload(0).getfield(self, "marrowDefId", CD_int).aload(1).aload(2).aload(3).iload(is121 ? 5 : 4).loadConstant(tag)
+                 .invokestatic(CD_BRIDGE, "onBlockBreak", MethodTypeDesc.of(CD_void, CD_int, CD_Object, CD_Object, CD_Object, CD_boolean, CD_int))
+                 .labelBinding(done).aload(0).aload(1).aload(2).aload(3);
+                if (is121) b.aload(4).iload(5); else b.iload(4);
+                b.invokespecial(sup, is121 ? "a" : "affectNeighborsAfterRemoval", mtdRem).return_();
+            });
         });
     }
     public static byte[] generateProxyItem(boolean is121) {
         return buildProxy(ClassDesc.of("com.marrow.host.MarrowProxyItem"), cd(is121, "cul", "net/minecraft/world/item/Item"),
-            new ClassDesc[0], new ClassDesc[] { cd(is121, "cul$a", "net/minecraft/world/item/Item$Properties") }, null);
+            new ClassDesc[0], new ClassDesc[] { cd(is121, "cul$a", "net/minecraft/world/item/Item$Properties") }, null, null);
     }
     public static byte[] generateProxyBlockItem(boolean is121) {
         return buildProxy(ClassDesc.of("com.marrow.host.MarrowProxyBlockItem"), cd(is121, "cso", "net/minecraft/world/item/BlockItem"),
-            new ClassDesc[0], new ClassDesc[] { cd(is121, "dfy", "net/minecraft/world/level/block/Block"), cd(is121, "cul$a", "net/minecraft/world/item/Item$Properties") }, null);
+            new ClassDesc[0], new ClassDesc[] { cd(is121, "dfy", "net/minecraft/world/level/block/Block"), cd(is121, "cul$a", "net/minecraft/world/item/Item$Properties") }, null, null);
     }
-    private static byte[] buildProxy(ClassDesc self, ClassDesc sup, ClassDesc[] ifaces, ClassDesc[] superArgs, java.util.function.Consumer<ClassBuilder> extra) {
+    private static byte[] buildProxy(ClassDesc self, ClassDesc sup, ClassDesc[] ifaces, ClassDesc[] superArgs, java.util.function.Consumer<CodeBuilder> ctorTail, java.util.function.Consumer<ClassBuilder> extra) {
         ClassDesc[] ctorArgs = Arrays.copyOf(superArgs, superArgs.length + 1); ctorArgs[superArgs.length] = CD_int;
         return ClassFile.of().build(self, cb -> {
             cb.withSuperclass(sup).withFlags(ClassFile.ACC_PUBLIC);
@@ -160,7 +230,9 @@ public final class ContentBridge {
             cb.withField("marrowDefId", CD_int, ClassFile.ACC_PUBLIC | ClassFile.ACC_FINAL);
             cb.withMethodBody("<init>", MethodTypeDesc.of(CD_void, ctorArgs), ClassFile.ACC_PUBLIC, b -> {
                 b.aload(0); for (int i = 0; i < superArgs.length; i++) b.aload(i + 1);
-                b.invokespecial(sup, "<init>", MethodTypeDesc.of(CD_void, superArgs)).aload(0).iload(superArgs.length + 1).putfield(self, "marrowDefId", CD_int).return_();
+                b.invokespecial(sup, "<init>", MethodTypeDesc.of(CD_void, superArgs)).aload(0).iload(superArgs.length + 1).putfield(self, "marrowDefId", CD_int);
+                if (ctorTail != null) ctorTail.accept(b);
+                b.return_();
             });
             if (extra != null) extra.accept(cb);
         });

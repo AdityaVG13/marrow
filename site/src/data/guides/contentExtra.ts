@@ -7,7 +7,7 @@ const HOST_BRIDGE_STATUS: DocBlock = {
   type: "callout",
   tone: "status",
   title: "Status",
-  text: "The Blood libraries, unit tests, and pack builder below work today, while the standalone in-game host bridge and live video recorder land in Wave 6 (`BLK-004`, `BLK-010`).",
+  text: "The Blood libraries, unit tests, pack builder, and standalone host bridge all work today. Remaining live sample captures are being recorded.",
 };
 
 export const CONTENT_EXTRA_GUIDES: DocPage[] = [

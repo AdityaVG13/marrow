@@ -102,7 +102,7 @@ pub fn format_summary() -> (str, str, str) {
         type: "callout",
         tone: "status",
         title: "Status",
-        text: "Headless control, PNG diffing, and MCP work today. The in-game block/entity proxy and live video recorder land in Wave 6 (`BLK-004`).",
+        text: "Headless control, PNG diffing, MCP, the block and item proxy, and fixed-step video recording all work today.",
       },
       {
         type: "p",

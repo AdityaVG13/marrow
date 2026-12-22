@@ -420,3 +420,151 @@ test "edge cases empty inputs clamping pointer mod actions and zero alloc well" 
     assert count_kit_tex(mut ctx) >= 2u64
     assert_valid_sharp_instances(mut ctx)
 }
+
+test "drawer status_pill and sparkline_bars sharp bevels legibility and clamp safety" {
+    let nan: f32 = 0.0f32 / 0.0f32
+    let pinf: f32 = 1.0f32 / 0.0f32
+    let ninf: f32 = -1.0f32 / 0.0f32
+    let dark: StudioTheme = StudioTheme.dark()
+    let hc: StudioTheme = StudioTheme.high_contrast()
+
+    // Fractional viewport sizes snap cleanly on drawer, capsule, and palette_modal.
+    let ctx: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut ctx, 800i32, 450i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _: layout.Rect = drawer(mut ctx, dark, "d_frac", "Short", 300.6f32, 35.4f32, 200.3f32, true, 28.0f32)
+    match ui.find_node_bounds(ctx, "d_frac") {
+        .Some(db) => {
+            assert std.f32.round(db.x) == db.x && std.f32.round(db.y) == db.y
+            assert std.f32.round(db.w) == db.w && std.f32.round(db.h) == db.h
+        },
+        .None => assert false,
+    }
+    let cap_f: layout.Rect = capsule(mut ctx, dark, "c_frac", layout.Anchor.BottomRight, 300.6f32, 200.4f32, "60 FPS")
+    assert cap_f.x + cap_f.w <= 300.0f32 && cap_f.y + cap_f.h <= 200.0f32
+    let cmds: [str; 1] = ["Ping"]
+    let _: (str, i32) = palette_modal(mut ctx, dark, "pm_frac", 300.6f32, 200.4f32, "", cmds, 0u32)
+    assert_valid_sharp_instances(mut ctx)
+
+    // status_pill: sharp 1px bevel in dark-slate (distinct tl/br edges), lifts dark crimson ink.
+    let ctx_pd: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut ctx_pd, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let pw_d: f32 = status_pill(mut ctx_pd, dark, "p_acc", "DARK", dark.tokens.accent, 10.3f32, 12.7f32)
+    assert pw_d > 8.0f32
+    assert_valid_sharp_instances(mut ctx_pd)
+    let raw_pd: [u8] = ctx_pd.inst_bytes.view_of()
+    // Index 0 = fill, 1 = top bevel, 3 = bottom bevel (left edge is 2).
+    let top_col: u32 = ui.unpack_rgba_le(read_u32_le(raw_pd, 1u64 * ui.UI_INSTANCE_BYTES + 24u64))
+    let bot_col: u32 = ui.unpack_rgba_le(read_u32_le(raw_pd, 3u64 * ui.UI_INSTANCE_BYTES + 24u64))
+    assert top_col != bot_col
+    assert rgb_luma(top_col) > rgb_luma(bot_col)
+    // Primary glyph color (non-shadow) is strictly brighter than raw dark crimson.
+    let max_glyph_luma: u32 = 0u32
+    let gi: u64 = 0u64
+    while gi < ctx_pd.inst_count.to_u64() {
+        if (raw_pd[gi * ui.UI_INSTANCE_BYTES + 31u64] & ui.FLAG_GLYPH) != 0u8 {
+            let gc: u32 = ui.unpack_rgba_le(read_u32_le(raw_pd, gi * ui.UI_INSTANCE_BYTES + 24u64))
+            let gl: u32 = rgb_luma(gc)
+            if gl > max_glyph_luma {
+                max_glyph_luma = gl
+            }
+        }
+        gi += 1u64
+    }
+    assert max_glyph_luma > rgb_luma(dark.tokens.accent)
+
+    // status_pill: HighContrast renders white ink (0xFFFFFFFF) even on dark/transparent tones.
+    let ctx_ph: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut ctx_ph, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _: f32 = status_pill(mut ctx_ph, hc, "p_hc", "TRAP", 0x101010FFu32, 10.0f32, 10.0f32)
+    let _: f32 = status_pill(mut ctx_ph, hc, "p_zero", "OFF", 0x00000000u32, 10.0f32, 30.0f32)
+    assert_valid_sharp_instances(mut ctx_ph)
+    let raw_ph: [u8] = ctx_ph.inst_bytes.view_of()
+    let found_white_glyph: bool = false
+    let found_white_border: bool = false
+    gi = 0u64
+    while gi < ctx_ph.inst_count.to_u64() {
+        let base: u64 = gi * ui.UI_INSTANCE_BYTES
+        let fl: u8 = raw_ph[base + 31u64]
+        let col: u32 = ui.unpack_rgba_le(read_u32_le(raw_ph, base + 24u64))
+        if (fl & ui.FLAG_GLYPH) != 0u8 && col == 0xFFFFFFFFu32 {
+            found_white_glyph = true
+        }
+        if fl == 0u8 && col == 0xFFFFFFFFu32 {
+            found_white_border = true
+        }
+        gi += 1u64
+    }
+    assert found_white_glyph && found_white_border
+
+    // sparkline_bars: NaN, +inf, -inf, negative, and huge overflow spike stay strictly inside well.
+    let weird: [f32; 7] = [nan, pinf, ninf, -5.0f32, 0.0f32, 1.0e38f32, 2.0f32]
+    let sr: layout.Rect = layout.rect(16.0f32, 20.0f32, 60.0f32, 30.0f32)
+    let ctx_sp: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut ctx_sp, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    sparkline_bars(mut ctx_sp, dark, "sp_w", weird, 1.0e-20f32, sr, dark.tokens.accent)
+    assert_valid_sharp_instances(mut ctx_sp)
+    let raw_sp: [u8] = ctx_sp.inst_bytes.view_of()
+    // Well inset by 3px: inner = [19, 73) x [23, 47), baseline at y = 46, plot_h = 22.
+    let bar_hits: u64 = 0u64
+    let full_height_hits: u64 = 0u64
+    gi = 6u64
+    while gi < ctx_sp.inst_count.to_u64() {
+        let base: u64 = gi * ui.UI_INSTANCE_BYTES
+        let bx: f32 = std.f32.from_bits(read_u32_le(raw_sp, base))
+        let by: f32 = std.f32.from_bits(read_u32_le(raw_sp, base + 4u64))
+        let bw: f32 = std.f32.from_bits(read_u32_le(raw_sp, base + 8u64))
+        let bh: f32 = std.f32.from_bits(read_u32_le(raw_sp, base + 12u64))
+        assert bx >= 19.0f32 && bx + bw <= 73.0f32
+        assert by >= 24.0f32 && by + bh <= 46.0f32
+        assert bh >= 1.0f32 && bh <= 22.0f32
+        if bh == 22.0f32 {
+            full_height_hits += 1u64
+        }
+        bar_hits += 1u64
+        gi += 1u64
+    }
+    assert bar_hits == 2u64
+    assert full_height_hits == 2u64
+
+    // sparkline_bars: downsampling preserves a single spike instead of skipping it.
+    let dense: Vec<f32> = Vec.with_capacity<f32>(100u64)
+    let di: u64 = 0u64
+    while di < 100u64 {
+        dense.push(if di == 37u64 { 20.0f32 } else { 1.0f32 })
+        di += 1u64
+    }
+    let narrow: layout.Rect = layout.rect(10.0f32, 10.0f32, 26.0f32, 28.0f32)
+    let ctx_dn: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut ctx_dn, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    sparkline_bars(mut ctx_dn, hc, "sp_dn", std.Vec.view_of(dense), 20.0f32, narrow, 0x10101080u32)
+    assert_valid_sharp_instances(mut ctx_dn)
+    let raw_dn: [u8] = ctx_dn.inst_bytes.view_of()
+    // High-contrast recessed_well emits 5 bevel + 4 frame quads, plus 1 baseline = 10 quads before bars.
+    let max_bh: f32 = 0.0f32
+    gi = 10u64
+    while gi < ctx_dn.inst_count.to_u64() {
+        let base: u64 = gi * ui.UI_INSTANCE_BYTES
+        let bx: f32 = std.f32.from_bits(read_u32_le(raw_dn, base))
+        let by: f32 = std.f32.from_bits(read_u32_le(raw_dn, base + 4u64))
+        let bw: f32 = std.f32.from_bits(read_u32_le(raw_dn, base + 8u64))
+        let bh: f32 = std.f32.from_bits(read_u32_le(raw_dn, base + 12u64))
+        assert bx >= 13.0f32 && bx + bw <= 33.0f32
+        assert by >= 14.0f32 && by + bh <= 34.0f32
+        if bh > max_bh {
+            max_bh = bh
+        }
+        gi += 1u64
+    }
+    assert max_bh == 20.0f32
+
+    // Short search_field caret stays strictly inside the well.
+    let ctx_sf: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut ctx_sf, 200i32, 100i32, 1.0f32, 20.0f32, 15.0f32, true, true, 0.0f32)
+    let _: str = search_field(mut ctx_sf, dark, "sf_short", "a", "", layout.rect(10.0f32, 10.0f32, 80.0f32, 10.0f32))
+    assert_valid_sharp_instances(mut ctx_sf)
+    let raw_sf: [u8] = ctx_sf.inst_bytes.view_of()
+    let last_base: u64 = (ctx_sf.inst_count.to_u64() - 1u64) * ui.UI_INSTANCE_BYTES
+    let cy: f32 = std.f32.from_bits(read_u32_le(raw_sf, last_base + 4u64))
+    let ch: f32 = std.f32.from_bits(read_u32_le(raw_sf, last_base + 12u64))
+    assert cy >= 11.0f32 && cy + ch <= 19.0f32
+}

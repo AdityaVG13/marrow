@@ -25,36 +25,22 @@ function seedTitle(seed: number): string | undefined {
   return seed === MARROW_SEED ? 'ASCII "marrow" (120265299357559)' : undefined;
 }
 
-function PendingSlot({
-  kind,
-  label,
-  note,
-  seed,
-  compact,
-  command,
-}: {
-  kind: "video" | "image";
-  label: string;
-  note?: string;
-  seed: number;
-  compact?: boolean;
-  command?: string;
-}) {
+function PendingSlot({ kind, label }: { kind: "video" | "image"; label: string }) {
   return (
-    <div className={`demo-pending ${compact ? "is-compact" : ""}`} role="img" aria-label={`${label}: pending standalone capture`}>
-      <span className="demo-pending-icon">
-        {kind === "video" ? <IconFilm size={compact ? 16 : 18} /> : <IconCamera size={compact ? 16 : 18} />}
+    <div className="demo-pending" role="img" aria-label={`${label}: capture in progress`}>
+      <span className="demo-pending-icon" aria-hidden="true">
+        {kind === "video" ? <IconFilm size={16} /> : <IconCamera size={16} />}
       </span>
-      <span className="demo-pending-title">
-        {kind === "video" ? "Pending clip" : "Pending frame"}
-      </span>
-      {!compact && note && <span className="demo-pending-note mono">{note}</span>}
-      <span className="demo-pending-meta mono" title={seedTitle(seed)}>seed {formatSeed(seed)}</span>
-      {!compact && command && (
-        <div className="demo-pending-cmd">
-          <code className="mono">{command}</code>
-        </div>
-      )}
+      <span className="demo-pending-title">{kind === "video" ? "Clip in progress" : "Capture in progress"}</span>
+    </div>
+  );
+}
+
+function CommandStrip({ command }: { command: string }) {
+  return (
+    <div className="demo-cmd-strip">
+      <code className="mono">{command}</code>
+      <CopyButton text={command} label="Copy" />
     </div>
   );
 }
@@ -74,7 +60,9 @@ function CompareStage({ demo }: { demo: DemoSpec }) {
 
   const badge =
     demo.badge ??
-    (demo.kind === "video" ? `seed ${formatSeed(demo.seed)} · fixed-step · identical frames` : `seed ${formatSeed(demo.seed)} · identical camera`);
+    (demo.kind === "video"
+      ? `seed ${formatSeed(demo.seed)} · fixed-step · identical frames`
+      : `seed ${formatSeed(demo.seed)} · identical camera`);
 
   useEffect(() => {
     if (!isVideo) return;
@@ -128,69 +116,68 @@ function CompareStage({ demo }: { demo: DemoSpec }) {
   }, []);
 
   return (
-    <figure className="demo-stage is-compare">
-      <div className="demo-bar">
-        <div className="demo-bar-left">
-          {isVideo ? (
-            <button type="button" className="demo-play-btn" onClick={toggleBoth} aria-label={playing ? "Pause both clips" : "Play both clips"}>
-              {playing ? <IconPause size={11} /> : <IconPlay size={11} />}
-              <span>{playing ? "Pause" : "Play both"}</span>
-            </button>
-          ) : (
-            <span className="demo-bar-title">{demo.label ?? "Before & after"}</span>
-          )}
-          {isVideo && <span className="demo-time mono">{formatTime(elapsed)}</span>}
+    <figure className={`demo-stage is-compare ${isPending ? "is-pending" : ""}`}>
+      <div className="demo-frame">
+        <div className="demo-bar">
+          <div className="demo-bar-left">
+            {isVideo ? (
+              <button
+                type="button"
+                className="demo-play-btn"
+                onClick={toggleBoth}
+                aria-label={playing ? "Pause both clips" : "Play both clips"}
+              >
+                {playing ? <IconPause size={11} /> : <IconPlay size={11} />}
+                <span>{playing ? "Pause" : "Play both"}</span>
+              </button>
+            ) : (
+              <span className="demo-bar-title">{demo.label ?? "Before & after"}</span>
+            )}
+            {isVideo && <span className="demo-time tnum">{formatTime(elapsed)}</span>}
+          </div>
+          <span className="demo-badge tnum" title={seedTitle(demo.seed)}>
+            {badge}
+          </span>
         </div>
-        <div className="demo-bar-right">
-          <span className="demo-badge mono" title={seedTitle(demo.seed)}>{badge}</span>
-          {demo.command && <CopyButton text={demo.command} label="Copy" />}
+
+        <div className="demo-grid">
+          <div className="demo-pane">
+            <div className="demo-viewport">
+              {isPending ? (
+                <PendingSlot kind={demo.kind} label={before.label} />
+              ) : demo.kind === "video" ? (
+                <video ref={leftRef} src={beforeSrc} poster={before.poster} playsInline muted loop preload="metadata" />
+              ) : (
+                <img src={beforeSrc} alt={before.alt ?? before.label} loading="lazy" />
+              )}
+            </div>
+            <div className="demo-pane-foot">
+              <span className="demo-pane-lbl">{before.label}</span>
+              {before.note && <span className="demo-pane-note tnum">{before.note}</span>}
+            </div>
+          </div>
+
+          <div className="demo-pane">
+            <div className="demo-viewport">
+              {isPending ? (
+                <PendingSlot kind={demo.kind} label={after.label} />
+              ) : demo.kind === "video" ? (
+                <video ref={rightRef} src={afterSrc} poster={after.poster} playsInline muted loop preload="metadata" />
+              ) : (
+                <img src={afterSrc} alt={after.alt ?? after.label} loading="lazy" />
+              )}
+            </div>
+            <div className="demo-pane-foot">
+              <span className="demo-pane-lbl">{after.label}</span>
+              {after.note && <span className="demo-pane-note tnum">{after.note}</span>}
+            </div>
+          </div>
         </div>
+
+        {isPending && demo.command && <CommandStrip command={demo.command} />}
       </div>
 
-      <div className="demo-grid">
-        <div className="demo-pane">
-          <div className="demo-viewport">
-            {isPending ? (
-              <PendingSlot kind={demo.kind} label={before.label} note={before.note} seed={demo.seed} compact />
-            ) : demo.kind === "video" ? (
-              <video ref={leftRef} src={beforeSrc} poster={before.poster} playsInline muted loop preload="metadata" />
-            ) : (
-              <img src={beforeSrc} alt={before.alt ?? before.label} loading="lazy" />
-            )}
-          </div>
-          <div className="demo-pane-foot">
-            <span className="demo-pane-lbl">{before.label}</span>
-            {before.note && <span className="demo-pane-note mono">{before.note}</span>}
-          </div>
-        </div>
-
-        <div className="demo-pane">
-          <div className="demo-viewport">
-            {isPending ? (
-              <PendingSlot kind={demo.kind} label={after.label} note={after.note} seed={demo.seed} compact />
-            ) : demo.kind === "video" ? (
-              <video ref={rightRef} src={afterSrc} poster={after.poster} playsInline muted loop preload="metadata" />
-            ) : (
-              <img src={afterSrc} alt={after.alt ?? after.label} loading="lazy" />
-            )}
-          </div>
-          <div className="demo-pane-foot">
-            <span className="demo-pane-lbl">{after.label}</span>
-            {after.note && <span className="demo-pane-note mono">{after.note}</span>}
-          </div>
-        </div>
-      </div>
-
-      {isPending && demo.command && (
-        <div className="demo-cmd-strip">
-          <code className="mono">{demo.command}</code>
-        </div>
-      )}
-
-      <figcaption className="demo-caption">
-        {demo.caption ? `${demo.caption} ` : ""}
-        {isPending && <span className="demo-blk">Pending standalone capture (BLK-010).</span>}
-      </figcaption>
+      {demo.caption && <figcaption className="demo-caption">{demo.caption}</figcaption>}
     </figure>
   );
 }
@@ -206,29 +193,29 @@ export function DemoStage({ demo }: { demo: DemoSpec }) {
   const badge = demo.badge ?? `seed ${formatSeed(demo.seed)}`;
 
   return (
-    <figure className="demo-stage is-single">
-      <div className="demo-bar">
-        <span className="demo-bar-title">{label}</span>
-        <div className="demo-bar-right">
-          <span className="demo-badge mono" title={seedTitle(demo.seed)}>{badge}</span>
-          {demo.command && <CopyButton text={demo.command} label="Copy" />}
+    <figure className={`demo-stage is-single ${isPending ? "is-pending" : ""}`}>
+      <div className="demo-frame">
+        <div className="demo-bar">
+          <span className="demo-bar-title">{label}</span>
+          <span className="demo-badge tnum" title={seedTitle(demo.seed)}>
+            {badge}
+          </span>
         </div>
+
+        <div className="demo-viewport">
+          {isPending ? (
+            <PendingSlot kind={demo.kind} label={label} />
+          ) : demo.kind === "video" ? (
+            <video src={mediaSrc} poster={demo.poster} controls playsInline muted loop preload="metadata" />
+          ) : (
+            <img src={mediaSrc} alt={demo.alt ?? label} loading="lazy" />
+          )}
+        </div>
+
+        {isPending && demo.command && <CommandStrip command={demo.command} />}
       </div>
 
-      <div className="demo-viewport">
-        {isPending ? (
-          <PendingSlot kind={demo.kind} label={label} seed={demo.seed} command={demo.command} />
-        ) : demo.kind === "video" ? (
-          <video src={mediaSrc} poster={demo.poster} controls playsInline muted loop preload="metadata" />
-        ) : (
-          <img src={mediaSrc} alt={demo.alt ?? label} loading="lazy" />
-        )}
-      </div>
-
-      <figcaption className="demo-caption">
-        {demo.caption ? `${demo.caption} ` : ""}
-        {isPending && <span className="demo-blk">Pending standalone capture (BLK-010).</span>}
-      </figcaption>
+      {demo.caption && <figcaption className="demo-caption">{demo.caption}</figcaption>}
     </figure>
   );
 }

@@ -5,7 +5,7 @@ const HOST_BRIDGE_STATUS: DocBlock = {
   type: "callout",
   tone: "status",
   title: "Status",
-  text: "The Blood packages and headless tests below work today; the standalone host bridge for live blocks, containers, and capture playback lands in Wave 6 (`BLK-004`).",
+  text: "The Blood packages, headless tests, and standalone host bridge below all work today. Remaining live sample captures are being recorded.",
 };
 
 export const SYSTEMS_EXTRA_GUIDES: DocPage[] = [
@@ -1290,7 +1290,7 @@ marrow drive shot --stage final -o save-after.png`,
         type: "callout",
         tone: "status",
         title: "Status",
-        text: "`marrow/net` and `SimHost` packet tests work today; the standalone server host bridge and dedicated `Host.send_tracking` chunk multicast route land in Wave 6 (`BLK-004`).",
+        text: "`marrow/net`, `SimHost` packet tests, and `Host.send_tracking` chunk multicast all work in SDK v2.",
       },
       {
         type: "p",
@@ -1314,7 +1314,7 @@ marrow drive shot --stage final -o save-after.png`,
       },
       {
         type: "p",
-        text: "Today, pair `net.ChunkTracker.viewers_of_chunk` with `marrow.Host.send` so empty chunks emit zero packets. Once the Wave 6 server host bridge lands, `Host.send_tracking` handles per-chunk multicast in one call.",
+        text: "Pair `net.ChunkTracker` with `marrow.Host.send_tracking` so empty chunks emit zero packets and every viewer receives the update in one call.",
       },
       {
         type: "code",

@@ -24,7 +24,7 @@ export const DEEP_DIVE_GUIDES: DocPage[] = [
         rows: [
           ["MC 26.1.2 (Java 25)", "Verified standalone vanilla client bridge (direct Mojang JAR, zero fallbacks)."],
           ["MC 1.21.1 (Java 25)", "Verified standalone vanilla client bridge (Java 25 + official LWJGL 3.4.1)."],
-          ["MC 1.7.10", "Planned: pure vanilla standalone bridge without legacy loader shims (`BLK-009`)."],
+          ["MC 1.7.10", "Planned: pure vanilla standalone bridge without legacy loader shims."],
           ["Dedicated Server", "Headless tick, player lifecycle, and binary mod messaging channel."],
         ],
       },

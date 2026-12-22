@@ -141,20 +141,31 @@ public final class AdapterRegistry implements MarrowBridge.Dispatcher {
     }
 
     @Override public int onBlockEvent(int kind, Object a, Object b, Object c, Object d, int tag) {
-        boolean v121 = (tag == MC_1_21_1); long pos64 = 0L; int pid = 0, face = 0, hand = 0, sneak = 0, dim = 0;
+        boolean v121 = (tag == MC_1_21_1); Object pos = null, pl = null, lvl = null, dir = null;
         try {
-            Object pos = null, pl = null, lvl = null, dir = null;
             if (kind == EV_BLOCK_BREAK) { pos = b; if (a != null) { pl = getObj(findField(a.getClass(), v121 ? "d" : "player"), a); lvl = getObj(findField(a.getClass(), v121 ? "c" : "level"), a); } }
             else if (kind == EV_BLOCK_PLACE && b != null) { pos = call0(b, v121 ? "a" : "getClickedPos"); pl = call0(b, v121 ? "o" : "getPlayer"); d = call0(b, v121 ? "p" : "getHand"); lvl = call0(b, v121 ? "q" : "getLevel"); }
             else if (kind == EV_BLOCK_INTERACT) { lvl = a; pl = c; if (b != null) { pos = call0(b, v121 ? "a" : "getBlockPos"); dir = call0(b, v121 ? "b" : "getDirection"); } }
+        } catch (Throwable ignored) {}
+        return emitBlockHook(kind, kind == EV_BLOCK_PLACE ? HOOK_BLOCK_PLACE : kind == EV_BLOCK_BREAK ? HOOK_BLOCK_BREAK : HOOK_BLOCK_INTERACT, 0, lvl, pos, pl, dir, d, tag);
+    }
+    @Override public int onBlockUse(int defId, Object s, Object lvl, Object pos, Object pl, Object hit, int tag) {
+        Object dir = null; try { if (hit != null) dir = call0(hit, tag == MC_1_21_1 ? "b" : "getDirection"); } catch (Throwable ignored) {}
+        return emitBlockHook(EV_BLOCK_INTERACT, HOOK_BLOCK_INTERACT, defId, lvl, pos, pl, dir, null, tag);
+    }
+    @Override public void onBlockPlace(int defId, Object s, Object lvl, Object pos, Object pl, Object stk, int tag) { emitBlockHook(EV_BLOCK_PLACE, HOOK_BLOCK_PLACE, defId, lvl, pos, pl, null, null, tag); }
+    @Override public void onBlockBreak(int defId, Object s, Object lvl, Object pos, boolean moved, int tag) { emitBlockHook(EV_BLOCK_BREAK, HOOK_BLOCK_BREAK, defId, lvl, pos, null, null, null, tag); }
+    private int emitBlockHook(int kind, long hookBit, int defId, Object lvl, Object pos, Object pl, Object dir, Object handObj, int tag) {
+        boolean v121 = (tag == MC_1_21_1); long pos64 = 0L; int pid = 0, face = 0, hand = 0, sneak = 0, dim = 0;
+        try {
             if (pos != null) pos64 = ((Number) call0(pos, v121 ? "a" : "asLong")).longValue();
             if (pl != null) { if (call0(pl, v121 ? "an" : "getId") instanceof Number n) pid = n.intValue() & 0xFF; if (!v121 && Boolean.TRUE.equals(call0(pl, "isShiftKeyDown"))) sneak = 1; }
             if (dir instanceof Enum<?> e) face = e.ordinal() & 7;
-            if (d instanceof Enum<?> e) hand = e.ordinal() & 1;
+            if (handObj instanceof Enum<?> e) hand = e.ordinal() & 1;
             dim = dimId(lvl, v121);
         } catch (Throwable ignored) {}
-        rt.pushEvent(kind, pid | (face << 8) | (hand << 11) | (sneak << 12) | ((dim & 7) << 13), (int) pos64, (int) (pos64 >>> 32), 0);
-        return applyOut(rt.dispatchIfActive(kind == EV_BLOCK_PLACE ? HOOK_BLOCK_PLACE : kind == EV_BLOCK_BREAK ? HOOK_BLOCK_BREAK : HOOK_BLOCK_INTERACT));
+        rt.pushEvent(kind, pid | (face << 8) | (hand << 11) | (sneak << 12) | ((dim & 7) << 13), (int) pos64, (int) (pos64 >>> 32), defId);
+        return applyOut(rt.dispatchIfActive(hookBit));
     }
     @Override public void onChunkEvent(int kind, Object level, Object cp, int tag) {
         boolean v121 = (tag == MC_1_21_1); int cx = 0, cz = 0;
