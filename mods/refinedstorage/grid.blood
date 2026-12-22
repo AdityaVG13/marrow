@@ -1199,11 +1199,10 @@ priv fn rollback_pulls(
         i -= 1u64
         let rec: PullRecord = pulled[i]
         if rec.from_storage > 0i64 {
-            let put_s: i64 = storage.StorageNetwork.insert(
+            let put_s: i64 = insert_no_void(
                 mut world.storage,
                 rec.key,
                 rec.from_storage,
-                false,
             )
             if put_s < rec.from_storage {
                 let put_p: i64 = resource.Inventory.insert(
@@ -1229,11 +1228,10 @@ priv fn rollback_pulls(
                 false,
             )
             if put_p < rec.from_player {
-                let put_s: i64 = storage.StorageNetwork.insert(
+                let put_s: i64 = insert_no_void(
                     mut world.storage,
                     rec.key,
                     rec.from_player - put_p,
-                    false,
                 )
                 if put_s < rec.from_player - put_p {
                     add_bag_grid(
@@ -1304,7 +1302,7 @@ pub fn try_fill_crafting_grid(
     while s < RS_CRAFTING_MATRIX_SLOTS {
         let st: resource.ResourceStack = craft_matrix[s]
         if !resource.stack_is_empty(st) {
-            let to_s: i64 = storage.StorageNetwork.insert(mut world.storage, st.key, st.amount, false)
+            let to_s: i64 = insert_no_void(mut world.storage, st.key, st.amount)
             let rem: i64 = st.amount - to_s
             let to_p: i64 = if rem > 0i64 {
                 resource.Inventory.insert(mut player_inv, st.key, rem, false)
@@ -1312,13 +1310,22 @@ pub fn try_fill_crafting_grid(
                 0i64
             }
             if to_s + to_p < st.amount {
-                if to_s > 0i64 {
-                    let _: i64 = storage.StorageNetwork.extract(mut world.storage, st.key, to_s, true, false)
+                let got_s: i64 = if to_s > 0i64 {
+                    storage.StorageNetwork.extract(mut world.storage, st.key, to_s, true, false)
+                } else {
+                    0i64
                 }
-                if to_p > 0i64 {
-                    let _: i64 = resource.Inventory.extract(mut player_inv, st.key, to_p, true, false)
+                let got_p: i64 = if to_p > 0i64 {
+                    resource.Inventory.extract(mut player_inv, st.key, to_p, true, false)
+                } else {
+                    0i64
                 }
-                craft_matrix[s] = st
+                let kept: i64 = (st.amount - to_s - to_p) + got_s + got_p
+                craft_matrix[s] = if kept > 0i64 {
+                    resource.stack_new(st.key, kept)
+                } else {
+                    resource.stack_empty()
+                }
                 rollback_cleared_matrix(mut world, mut craft_matrix, mut player_inv, cleared.view_of())
                 return false
             }
@@ -1364,12 +1371,12 @@ pub fn try_fill_crafting_grid(
             0i64
         }
         if got_s + got_p < need {
-            if got_s > 0i64 {
-                let _: i64 = storage.StorageNetwork.insert(mut world.storage, rk, got_s, false)
-            }
-            if got_p > 0i64 {
-                let _: i64 = resource.Inventory.insert(mut player_inv, rk, got_p, false)
-            }
+            pulled.push(PullRecord {
+                slot: i
+                key: rk
+                from_storage: got_s
+                from_player: got_p
+            })
             let k: u64 = 0u64
             while k < i {
                 craft_matrix[k] = resource.stack_empty()
@@ -1525,7 +1532,7 @@ pub fn craft_from_grid(
                 let put: i64 = resource.Inventory.insert(mut player_inv, ork, o.count, false)
                 let rem: i64 = o.count - put
                 if rem > 0i64 {
-                    let put_s: i64 = storage.StorageNetwork.insert(mut world.storage, ork, rem, false)
+                    let put_s: i64 = insert_no_void(mut world.storage, ork, rem)
                     if put_s < rem {
                         add_bag_grid(mut world.overflow_items, ork.bits, rem - put_s)
                     }
@@ -1643,6 +1650,13 @@ priv fn rgr_find_player_insert_slot(s: storage.ContainerSession, item_hash: u64,
             let cur: storage.SlotStack = s.slots[i]
             if !storage.SlotStack.is_empty(cur) && storage.SlotStack.can_merge(cur, probe) {
                 let cap: i32 = storage.SlotStack.effective_max(cur)
+                if max_stack < cap {
+                    cap = max_stack
+                }
+                let ov: i32 = s.defs[i].max_stack_override
+                if ov > 0i32 && ov < cap {
+                    cap = ov
+                }
                 if cur.count.to_i64() + count.to_i64() <= cap.to_i64() {
                     return .Some(i.to_u16())
                 }
@@ -1783,18 +1797,38 @@ pub fn RsFluidBucketRegistry.register(
         || content.CanonicalKey.is_empty(bucket)
         || fluid.kind != content.RES_KIND_FLUID
         || bucket.kind != content.RES_KIND_ITEM
+        || bucket.id_hash == rs_empty_bucket_key().id_hash
     {
         return false
     }
+    let placed: bool = false
+    let w: u64 = 0u64
     let i: u64 = 0u64
-    while i < reg.entries.len() {
-        if reg.entries[i].fluid.id_hash == fluid.id_hash || reg.entries[i].bucket.id_hash == bucket.id_hash {
-            reg.entries[i] = RsFluidBucketEntry { fluid: fluid, bucket: bucket }
-            return true
+    let n: u64 = reg.entries.len()
+    while i < n {
+        let cur: RsFluidBucketEntry = reg.entries[i]
+        if cur.fluid.id_hash == fluid.id_hash || cur.bucket.id_hash == bucket.id_hash {
+            if !placed {
+                reg.entries[w] = RsFluidBucketEntry { fluid: fluid, bucket: bucket }
+                w += 1u64
+                placed = true
+            }
+        } else {
+            reg.entries[w] = cur
+            w += 1u64
         }
         i += 1u64
     }
-    reg.entries.push(RsFluidBucketEntry { fluid: fluid, bucket: bucket })
+    while reg.entries.len() > w {
+        let _: RsFluidBucketEntry = try {
+            reg.entries.pop()?
+        } catch {
+            std.NotFound { .. } => RsFluidBucketEntry { fluid: fluid, bucket: bucket },
+        }
+    }
+    if !placed {
+        reg.entries.push(RsFluidBucketEntry { fluid: fluid, bucket: bucket })
+    }
     true
 }
 
@@ -1969,7 +2003,7 @@ pub fn rs_fluid_grid_bucket_click(
         let got: i64 = storage.StorageNetwork.extract(mut world.storage, fluid_rk, RS_BUCKET_DROPLETS, true, false)
         if got < RS_BUCKET_DROPLETS {
             if got > 0i64 {
-                let _: i64 = storage.StorageNetwork.insert(mut world.storage, fluid_rk, got, false)
+                insert_or_overflow_no_void(mut world.storage, mut world.overflow_items, fluid_rk, got)
             }
             return RsFluidClickOutcome.InsufficientFluid
         }
@@ -2245,13 +2279,25 @@ priv fn rgr_read_pattern_entry(raw: [u8], pos: u64) -> Option<RsPatternEntry> {
         is_tag: is_tag,
         tag_hash: tag_hash,
     }
-    if RsPatternEntry.is_empty(e) {
+    if RsPatternEntry.is_empty(e) || (!is_tag && tag_hash != 0u64) || (is_tag && meta_id != 0u32) {
         return .None
     }
     .Some(e)
 }
 
-priv fn rgr_collect_sorted_entries(src: [RsPatternEntry], max_count: u64) -> Option<Vec<RsPatternEntry>> {
+priv fn rgr_entry_gt(a: RsPatternEntry, b: RsPatternEntry) -> bool {
+    if a.slot != b.slot { return a.slot > b.slot }
+    if a.key.kind != b.key.kind { return a.key.kind > b.key.kind }
+    if a.key.id_hash != b.key.id_hash { return a.key.id_hash > b.key.id_hash }
+    if a.meta_id != b.meta_id { return a.meta_id > b.meta_id }
+    let at: u8 = if a.is_tag { 1u8 } else { 0u8 }
+    let bt: u8 = if b.is_tag { 1u8 } else { 0u8 }
+    if at != bt { return at > bt }
+    if a.tag_hash != b.tag_hash { return a.tag_hash > b.tag_hash }
+    a.count > b.count
+}
+
+priv fn rgr_collect_sorted_entries(src: [RsPatternEntry], max_count: u64, unique_slots: bool) -> Option<Vec<RsPatternEntry>> {
     if src.len() > max_count {
         return .None
     }
@@ -2259,23 +2305,37 @@ priv fn rgr_collect_sorted_entries(src: [RsPatternEntry], max_count: u64) -> Opt
     let i: u64 = 0u64
     while i < src.len() {
         let e: RsPatternEntry = src[i]
-        if e.slot >= RS_PATTERN_SLOTS.to_u8() || RsPatternEntry.is_empty(e) {
+        if e.slot >= RS_PATTERN_SLOTS.to_u8()
+            || e.key.kind >= content.RES_KIND_COUNT
+            || RsPatternEntry.is_empty(e)
+            || (!e.is_tag && e.tag_hash != 0u64)
+            || (e.is_tag && e.meta_id != 0u32)
+        {
             return .None
         }
         out.push(e)
         i += 1u64
     }
-    // Insertion sort by `(slot, key.kind, key.id_hash, meta_id)` for canonical byte ordering.
+    // Insertion sort by full canonical tuple for deterministic byte ordering.
     let a: u64 = 1u64
     while a < out.len() {
         let cur: RsPatternEntry = out[a]
         let b: u64 = a
-        while b > 0u64 && out[b - 1u64].slot > cur.slot {
+        while b > 0u64 && rgr_entry_gt(out[b - 1u64], cur) {
             out[b] = out[b - 1u64]
             b -= 1u64
         }
         out[b] = cur
         a += 1u64
+    }
+    if unique_slots {
+        let k: u64 = 1u64
+        while k < out.len() {
+            if out[k].slot == out[k - 1u64].slot {
+                return .None
+            }
+            k += 1u64
+        }
     }
     .Some(move out)
 }
@@ -2289,13 +2349,13 @@ pub fn rs_encode_pattern_mcp1(spec: RsPatternSpec) -> Option<Vec<u8>> {
     if spec.inputs.len() == 0u64 || spec.outputs.len() == 0u64 {
         return .None
     }
-    let .Some(ins) = rgr_collect_sorted_entries(spec.inputs.view_of(), RS_PATTERN_SLOTS) else {
+    let .Some(ins) = rgr_collect_sorted_entries(spec.inputs.view_of(), RS_PATTERN_SLOTS, true) else {
         return .None
     }
-    let .Some(outs) = rgr_collect_sorted_entries(spec.outputs.view_of(), RS_PATTERN_SLOTS) else {
+    let .Some(outs) = rgr_collect_sorted_entries(spec.outputs.view_of(), RS_PATTERN_SLOTS, true) else {
         return .None
     }
-    let .Some(byps) = rgr_collect_sorted_entries(spec.byproducts.view_of(), RGR_PATTERN_MAX_BYPRODUCTS) else {
+    let .Some(byps) = rgr_collect_sorted_entries(spec.byproducts.view_of(), RGR_PATTERN_MAX_BYPRODUCTS, false) else {
         return .None
     }
     let key_raw: [u8] = RS_PATTERN_MCP1_KEY
@@ -2419,6 +2479,7 @@ pub fn rs_decode_pattern_mcp1(raw: [u8]) -> Option<RsPatternSpec> {
     let i: u64 = 0u64
     while i < in_n {
         let .Some(e) = rgr_read_pattern_entry(raw, pos) else { return .None }
+        if i > 0u64 && e.slot <= ins[i - 1u64].slot { return .None }
         ins.push(e)
         pos += RGR_RPT1_ENT_BYTES
         i += 1u64
@@ -2427,6 +2488,7 @@ pub fn rs_decode_pattern_mcp1(raw: [u8]) -> Option<RsPatternSpec> {
     i = 0u64
     while i < out_n {
         let .Some(e) = rgr_read_pattern_entry(raw, pos) else { return .None }
+        if i > 0u64 && e.slot <= outs[i - 1u64].slot { return .None }
         outs.push(e)
         pos += RGR_RPT1_ENT_BYTES
         i += 1u64
@@ -2435,6 +2497,7 @@ pub fn rs_decode_pattern_mcp1(raw: [u8]) -> Option<RsPatternSpec> {
     i = 0u64
     while i < byp_n {
         let .Some(e) = rgr_read_pattern_entry(raw, pos) else { return .None }
+        if i > 0u64 && rgr_entry_gt(byps[i - 1u64], e) { return .None }
         byps.push(e)
         pos += RGR_RPT1_ENT_BYTES
         i += 1u64
@@ -2805,7 +2868,11 @@ pub fn rs_pattern_apply_jei_transfer_spec(
         next_tpl.byproducts.push(spec.byproducts[i])
         i += 1u64
     }
-    // Verify all target slots are GhostFilter before writing.
+    // Verify all target slots are in bounds and GhostFilter before writing.
+    let req_defs: u64 = RS_PG_SLOT_OUT_BASE.to_u64() + RS_PATTERN_SLOTS
+    if session.defs.len() < req_defs || session.slots.len() < req_defs {
+        return false
+    }
     let s: u64 = 0u64
     while s < RS_PATTERN_SLOTS {
         if session.defs[RS_PG_SLOT_IN_BASE.to_u64() + s].kind != storage.SlotKind.GhostFilter

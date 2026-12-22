@@ -1548,3 +1548,70 @@ test "rs_mtlv_tag_components_omission_ordering_high_id_and_validation" {
     let r_scalar: Result<RsLiveState, save.SaveError> = try decode_rs_mtlv(save.SaveWriter.finish(move w_scalar).view_of())
     assert r_scalar is .Err { error: save.SaveError.BadHeader }
 }
+
+test "rs_audit_cumulative_decompression_budget_f32_inf_and_constructor_fluid" {
+    // 1. Multiple compressed disks in MTLV exceed cumulative max_bytes -> TooLarge even when raw MTLV < limit.
+    let d: storage.StorageDisk = storage.StorageDisk.item(100u64, 200u64, storage.DISK_ITEM_64K)
+    let mi: u16 = 0u16
+    while mi < 2048u16 {
+        d.filter.mod_ids.push(0u16)
+        mi += 1u16
+    }
+    let cblob: Vec<u8> = storage.encode_disk_mrsd1_with_compress(d, true)
+    let w_bomb: save.SaveWriter = save.SaveWriter.new(RS_MTLV_SCHEMA_VERSION)
+    let bi: u64 = 0u64
+    while bi < 6u64 {
+        save.SaveWriter.put_bytes(mut w_bomb, 8u16, cblob.view_of())
+        bi += 1u64
+    }
+    let mtlv: Vec<u8> = save.SaveWriter.finish(move w_bomb)
+    // Each disk inflates to ~4192 B (6 * 4192 > 25000 B), while the compressed MTLV frame is tiny.
+    assert mtlv.len() < 8000u64
+    let res_small: Result<RsLiveState, save.SaveError> = try decode_rs_mtlv_with_limit(mtlv.view_of(), 8000u32)
+    assert res_small is .Err { error: save.SaveError.TooLarge }
+    let res_ok: Result<RsLiveState, save.SaveError> = try decode_rs_mtlv_with_limit(mtlv.view_of(), 65_536u32)
+    assert res_ok is .Ok { .. }
+
+    // 2. Non-finite scroll offset (+Inf) is rejected on encode and MTLV decode.
+    let inf_f: f32 = 1.0f32 / 0.0f32
+    let st_inf: RsLiveState = RsLiveState.new()
+    st_inf.grid_scroll_y = inf_f
+    let _ = st_inf.grid_scroll_y
+    let w_inf: save.SaveWriter = save.SaveWriter.new(RS_MTLV_SCHEMA_VERSION)
+    save.SaveWriter.begin_nested(mut w_inf, 9u16)
+    save.SaveWriter.put_f32(mut w_inf, 16u16, inf_f)
+    save.SaveWriter.end_nested(mut w_inf)
+    let r_inf: Result<RsLiveState, save.SaveError> = try decode_rs_mtlv(save.SaveWriter.finish(move w_inf).view_of())
+    assert r_inf is .Err { error: save.SaveError.BadHeader }
+
+    // 3. Unknown MTLV top-level tag is skipped cleanly; truncated frame returns Truncated.
+    let w_unk: save.SaveWriter = save.SaveWriter.new(RS_MTLV_SCHEMA_VERSION)
+    save.SaveWriter.put_u64(mut w_unk, 999u16, 12345u64)
+    let unk_bytes: Vec<u8> = save.SaveWriter.finish(move w_unk)
+    let r_unk: Result<RsLiveState, save.SaveError> = try decode_rs_mtlv(unk_bytes.view_of())
+    assert r_unk is .Ok { .. }
+    let r_trunc: Result<RsLiveState, save.SaveError> = try decode_rs_mtlv(unk_bytes[0u64..4u64])
+    assert r_trunc is .Err { error: save.SaveError.Truncated }
+
+    // 4. ConstructorPlan.new_place uses 81,000 droplets (1 bucket) for fluids and 1 for blocks.
+    let water: resource.ResourceKey = resource.key_new(.Fluid, 1u32, 0u32)
+    let stone: resource.ResourceKey = resource.key_new(.Item, 1u32, 0u32)
+    let cp_f: ConstructorPlan = ConstructorPlan.new_place(0i32, 0i32, 0i32, 0i32, .North, water)
+    assert cp_f.count == resource.FLUID_UNITS_PER_BUCKET
+    assert ConstructorPlan.is_valid(cp_f)
+    let cp_f_bad: ConstructorPlan = cp_f
+    cp_f_bad.count = 1i64
+    assert !ConstructorPlan.is_valid(cp_f_bad)
+    let cp_i: ConstructorPlan = ConstructorPlan.new_place(0i32, 0i32, 0i32, 0i32, .North, stone)
+    assert cp_i.count == 1i64 && ConstructorPlan.is_valid(cp_i)
+
+    // 5. decode_phase2 rejects duplicate SecurityCard UUIDs.
+    let p2: Phase2State = Phase2State.new()
+    let mgr: SecurityManager = SecurityManager.new(1u64, 1u64, PERM_NONE, true)
+    mgr.cards.push(SecurityCard.new(5u64, 5u64, PERM_ALL))
+    mgr.cards.push(SecurityCard.new(5u64, 5u64, PERM_INSERT))
+    p2.security_managers.push(move mgr)
+    let p2_raw: Vec<u8> = encode_phase2_with_compress(p2, false)
+    let r_p2: Result<Phase2State, save.SaveError> = try decode_phase2(p2_raw.view_of(), RS_PHASE2_DEFAULT_MAX_BYTES)
+    assert r_p2 is .Err { error: save.SaveError.DuplicateKey }
+}

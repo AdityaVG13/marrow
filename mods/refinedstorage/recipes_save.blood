@@ -1425,7 +1425,7 @@ priv fn rrs_push_bool(mut out: std.bytes.Bytes, v: bool) {
 }
 
 priv fn rrs_push_f32_le(mut out: std.bytes.Bytes, v: f32) fails { save.SaveError } {
-    if v != v {
+    if !std.f32.is_finite(v) {
         fail save.SaveError.BadHeader
     }
     let tmp: [u8; 4] = [0u8; 4]
@@ -1502,7 +1502,7 @@ priv fn rrs_read_f32_le(p: [u8], mut pos: u64) -> f32 fails { save.SaveError } {
     rrs_need(p, pos, 4u64)?
     let v: f32 = wire.get_f32_le(p, pos)
     pos += 4u64
-    if v != v {
+    if !std.f32.is_finite(v) {
         fail save.SaveError.BadHeader
     }
     v
@@ -2104,13 +2104,15 @@ priv fn rrs_decode_legacy_rssv1(raw: [u8], max_bytes: u32) -> RsLiveState fails 
     let pos: u64 = RRS_HEADER_BYTES
 
     let out: RsLiveState = RsLiveState.new()
+    let p_len_u32: u32 = p.len().to_u32()
+    let decode_budget: u32 = if max_bytes > p_len_u32 { max_bytes - p_len_u32 } else { 0u32 }
 
     // 1. Core `RsWorld` (`MRSW1`) + `world.recipes` + `Phase2State` (`MRS21`).
     let .Some(wlen_u32) = prim.read_u32_le(p, pos) else { fail save.SaveError.Truncated }
     pos += 4u64
     let wlen: u64 = wlen_u32.to_u64()
     rrs_need(p, pos, wlen)?
-    out.world = RsWorld.decode_state(p[pos..pos + wlen], max_bytes)?
+    out.world = decode_rs_world_state_budgeted(p[pos..pos + wlen], mut decode_budget)?
     pos += wlen
 
     out.world.recipes = rrs_decode_recipes(p, mut pos)?
@@ -2119,7 +2121,7 @@ priv fn rrs_decode_legacy_rssv1(raw: [u8], max_bytes: u32) -> RsLiveState fails 
     pos += 4u64
     let p2len: u64 = p2len_u32.to_u64()
     rrs_need(p, pos, p2len)?
-    out.phase2 = decode_phase2(p[pos..pos + p2len], max_bytes)?
+    out.phase2 = decode_phase2_budgeted(p[pos..pos + p2len], mut decode_budget)?
     pos += p2len
 
     // 2. `GridView`.
@@ -2169,7 +2171,13 @@ priv fn rrs_decode_legacy_rssv1(raw: [u8], max_bytes: u32) -> RsLiveState fails 
         pos += 4u64
         let dlen: u64 = dlen_u32.to_u64()
         rrs_need(p, pos, dlen)?
-        let disk: storage.StorageDisk = storage.decode_disk_mrsd1(p[pos..pos + dlen], max_bytes)?
+        let dslice: [u8] = p[pos..pos + dlen]
+        let dhdr: save.BlobFrame = save.inspect_blob(dslice)?
+        if dhdr.raw_len > decode_budget {
+            fail save.SaveError.TooLarge
+        }
+        let disk: storage.StorageDisk = storage.decode_disk_mrsd1(dslice, decode_budget)?
+        decode_budget -= dhdr.raw_len
         out.held_disks.push(move disk)
         pos += dlen
         i += 1u64
@@ -3054,7 +3062,7 @@ priv fn rrs_decode_screen_mtlv(sr_in: save.SaveReader, mut out: RsLiveState) fai
             out.grid_visible_rows = v
         } else if f.tag == 16u16 {
             let .Some(v) = save.SaveReader.read_f32(sr, f) else { fail save.SaveError.BadHeader }
-            if v != v { fail save.SaveError.BadHeader }
+            if !std.f32.is_finite(v) { fail save.SaveError.BadHeader }
             out.grid_scroll_y = v
         } else if f.tag == 17u16 {
             let .Some(v) = save.SaveReader.read_u32(sr, f) else { fail save.SaveError.BadHeader }
@@ -3072,7 +3080,7 @@ priv fn rrs_decode_screen_mtlv(sr_in: save.SaveReader, mut out: RsLiveState) fai
             out.controller_selected_row = row
         } else if f.tag == 21u16 {
             let .Some(v) = save.SaveReader.read_f32(sr, f) else { fail save.SaveError.BadHeader }
-            if v != v { fail save.SaveError.BadHeader }
+            if !std.f32.is_finite(v) { fail save.SaveError.BadHeader }
             out.controller_scroll_y = v
         } else if f.tag == 22u16 {
             let .Some(v) = save.SaveReader.read_i64(sr, f) else { fail save.SaveError.BadHeader }
@@ -3081,7 +3089,7 @@ priv fn rrs_decode_screen_mtlv(sr_in: save.SaveReader, mut out: RsLiveState) fai
             out.monitor_selected_task = mt
         } else if f.tag == 23u16 {
             let .Some(v) = save.SaveReader.read_f32(sr, f) else { fail save.SaveError.BadHeader }
-            if v != v { fail save.SaveError.BadHeader }
+            if !std.f32.is_finite(v) { fail save.SaveError.BadHeader }
             out.monitor_task_scroll_y = v
         } else if f.tag == 24u16 {
             let .Some(v) = save.SaveReader.read_u64(sr, f) else { fail save.SaveError.BadHeader }
@@ -3211,6 +3219,7 @@ pub fn decode_rs_mtlv_with_limit(raw: [u8], max_bytes: u32) -> RsLiveState fails
     }
     let r: save.SaveReader = r_init
     let out: RsLiveState = RsLiveState.new()
+    let decode_budget: u32 = max_bytes
     let has_recipes: bool = false
     let recipes_loaded: craft.RecipeIndex = craft.RecipeIndex.new()
     let has_tick_tag: bool = false
@@ -3225,7 +3234,7 @@ pub fn decode_rs_mtlv_with_limit(raw: [u8], max_bytes: u32) -> RsLiveState fails
             has_tick_tag = true
         } else if f.tag == 2u16 {
             let .Some(wr) = save.SaveReader.read_nested(r, f) else { fail save.SaveError.BadHeader }
-            out.world = decode_rs_world_mtlv(wr, max_bytes)?
+            out.world = decode_rs_world_mtlv_budgeted(wr, mut decode_budget)?
             has_world = true
         } else if f.tag == 3u16 {
             let .Some(rb) = save.SaveReader.read_bytes(r, f) else { fail save.SaveError.BadHeader }
@@ -3235,7 +3244,7 @@ pub fn decode_rs_mtlv_with_limit(raw: [u8], max_bytes: u32) -> RsLiveState fails
             has_recipes = true
         } else if f.tag == 4u16 {
             let .Some(p2b) = save.SaveReader.read_bytes(r, f) else { fail save.SaveError.BadHeader }
-            out.phase2 = decode_phase2(p2b, max_bytes)?
+            out.phase2 = decode_phase2_budgeted(p2b, mut decode_budget)?
         } else if f.tag == 5u16 {
             let .Some(gb) = save.SaveReader.read_bytes(r, f) else { fail save.SaveError.BadHeader }
             let gpos: u64 = 0u64
@@ -3251,7 +3260,12 @@ pub fn decode_rs_mtlv_with_limit(raw: [u8], max_bytes: u32) -> RsLiveState fails
             out.player_inv = move pinv
         } else if f.tag == 8u16 {
             let .Some(db) = save.SaveReader.read_bytes(r, f) else { fail save.SaveError.BadHeader }
-            let disk: storage.StorageDisk = storage.decode_disk_mrsd1(db, max_bytes)?
+            let dhdr: save.BlobFrame = save.inspect_blob(db)?
+            if dhdr.raw_len > decode_budget {
+                fail save.SaveError.TooLarge
+            }
+            let disk: storage.StorageDisk = storage.decode_disk_mrsd1(db, decode_budget)?
+            decode_budget -= dhdr.raw_len
             out.held_disks.push(move disk)
         } else if f.tag == 9u16 {
             let .Some(sr) = save.SaveReader.read_nested(r, f) else { fail save.SaveError.BadHeader }

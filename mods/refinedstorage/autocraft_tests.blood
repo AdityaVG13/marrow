@@ -1297,3 +1297,464 @@ test "rs_auto_save_roundtrip_extended_state_both_codecs" {
     assert rat_bag_get(RsWorld.crafter_pending_outputs(dec2, cr2).view_of(), slag.bits) == 1i64
     assert dec2.nodes.upgrades[ext_n.to_u64()].void_upgrade
 }
+
+// ---------------------------------------------------------------------------
+// 11. Audit regressions: cycles, conservation, recipe-index safety, overflow,
+//     reservations, security intersection, wireless, and crafting grid rollback
+// ---------------------------------------------------------------------------
+
+test "rs_audit_cyclic_recipes_huge_overflow_and_depth_cap" {
+    let (w, _): (RsWorld, u32) = rat_base_world(resource.I64_MAX, 0i64)
+    let c: u32 = RsNodePool.add_crafter(mut w.nodes, 0i32, 2i32, 0i32, 0i32, RS_COLOR_LIGHT_BLUE)
+    let no_byp: [craft.Output; 1] = rat_empty_outs()
+    let a: resource.ResourceKey = rat_ik(9001u32)
+    let b: resource.ResourceKey = rat_ik(9002u32)
+    let d: resource.ResourceKey = rat_ik(9003u32)
+    let self_k: resource.ResourceKey = rat_ik(9004u32)
+    let big_in: resource.ResourceKey = rat_ik(9005u32)
+    let big_out: resource.ResourceKey = rat_ik(9006u32)
+
+    assert encode_pattern_tab_to_crafter(mut w, c, 0u64, 9001u32, RsPatternTab.Crafting,
+        [craft.Ingredient.item(b.bits, 1i64)], [craft.Output.guaranteed(a.bits, 1i64)], no_byp[0u64..0u64], "b_to_a")
+    assert encode_pattern_tab_to_crafter(mut w, c, 1u64, 9002u32, RsPatternTab.Crafting,
+        [craft.Ingredient.item(a.bits, 1i64)], [craft.Output.guaranteed(b.bits, 1i64)], no_byp[0u64..0u64], "a_to_b")
+    assert encode_pattern_tab_to_crafter(mut w, c, 2u64, 9003u32, RsPatternTab.Crafting,
+        [craft.Ingredient.item(self_k.bits, 1i64)], [craft.Output.guaranteed(self_k.bits, 1i64)], no_byp[0u64..0u64], "self")
+    assert encode_pattern_tab_to_crafter(mut w, c, 3u64, 9004u32, RsPatternTab.Crafting,
+        [craft.Ingredient.item(big_in.bits, 3i64)], [craft.Output.guaranteed(big_out.bits, 1i64)], no_byp[0u64..0u64], "big")
+    assert encode_pattern_tab_to_crafter(mut w, c, 4u64, 9005u32, RsPatternTab.Crafting,
+        [craft.Ingredient.item(a.bits, 1i64), craft.Ingredient.item(d.bits, 1i64)],
+        [craft.Output.guaranteed(d.bits, 1i64)], no_byp[0u64..0u64], "ad_to_d")
+
+    let opts: RsCraftPlanOptions = RsCraftPlanOptions.default()
+    let r_ab: RsCraftPlanResult = plan_autocraft_checked(mut w, a, 1i64, opts)
+    assert !RsCraftPlanResult.is_ok(r_ab)
+    assert r_ab.error == .Some(CraftPlanError.Cycle)
+
+    let r_self: RsCraftPlanResult = plan_autocraft_checked(mut w, self_k, 1i64, opts)
+    assert !RsCraftPlanResult.is_ok(r_self)
+    assert r_self.error == .Some(CraftPlanError.Cycle)
+
+    // Huge craft quantity: 3 * I64_MAX overflows i64 cleanly instead of trapping.
+    rat_insert(mut w, big_in, resource.I64_MAX / 2i64)
+    let r_ov: RsCraftPlanResult = plan_autocraft_checked(mut w, big_out, resource.I64_MAX, opts)
+    assert !RsCraftPlanResult.is_ok(r_ov)
+    assert r_ov.error == .Some(CraftPlanError.Overflow)
+
+    // i32::MAX + 1 does not overflow i64 and reports exact missing or ok cleanly.
+    let i32_plus: i64 = 2_147_483_648i64
+    let r_i32: RsCraftPlanResult = plan_autocraft_checked(mut w, big_out, i32_plus, opts)
+    assert RsCraftPlanResult.is_ok(r_i32)
+
+    // Non-positive quantity and invalid key fail cleanly.
+    assert plan_autocraft_checked(mut w, big_out, 0i64, opts).error == .Some(CraftPlanError.InvalidRequest)
+    assert plan_autocraft_checked(mut w, big_out, -5i64, opts).error == .Some(CraftPlanError.InvalidRequest)
+    assert plan_autocraft_checked(mut w, resource.key_empty(), 1i64, opts).error == .Some(CraftPlanError.InvalidRequest)
+
+    // Deep chain (70 steps) exceeds default cap of 64.
+    let (wd, _): (RsWorld, u32) = rat_base_world(10_000i64, 0i64)
+    let k0: resource.ResourceKey = rat_ik(9100u32)
+    rat_insert(mut wd, k0, 10i64)
+    let step: u32 = 0u32
+    while step < 70u32 {
+        let ki: resource.ResourceKey = rat_ik(9100u32 + step)
+        let ko: resource.ResourceKey = rat_ik(9101u32 + step)
+        assert encode_pattern_tab(mut wd, 9100u32 + step, RsPatternTab.Crafting,
+            [craft.Ingredient.item(ki.bits, 1i64)], [craft.Output.guaranteed(ko.bits, 1i64)], no_byp[0u64..0u64], "chain").is_some()
+        step += 1u32
+    }
+    let r_deep: RsCraftPlanResult = plan_autocraft_checked(mut wd, rat_ik(9170u32), 1i64, opts)
+    assert !RsCraftPlanResult.is_ok(r_deep)
+    assert r_deep.error == .Some(CraftPlanError.DepthExceeded)
+    assert r_deep.max_depth_reached == 70u32
+
+    // Pattern validation rejects invalid keys, non-positive counts, and negative byproducts.
+    assert encode_pattern_tab(mut wd, 9901u32, RsPatternTab.Crafting,
+        [craft.Ingredient.item(k0.bits, 0i64)], [craft.Output.guaranteed(rat_ik(9901u32).bits, 1i64)], no_byp[0u64..0u64], "bad").is_none()
+    assert encode_pattern_tab(mut wd, 9902u32, RsPatternTab.Crafting,
+        [craft.Ingredient.item(0u64, 1i64)], [craft.Output.guaranteed(rat_ik(9902u32).bits, 1i64)], no_byp[0u64..0u64], "bad").is_none()
+    assert encode_pattern_tab(mut wd, 9903u32, RsPatternTab.Crafting,
+        [craft.Ingredient.item(k0.bits, 1i64)], [craft.Output.guaranteed(0u64, 1i64)], no_byp[0u64..0u64], "bad").is_none()
+    assert encode_pattern_tab(mut wd, 9904u32, RsPatternTab.Crafting,
+        [craft.Ingredient.item(k0.bits, 1i64)], [craft.Output.guaranteed(rat_ik(9904u32).bits, 1i64)],
+        [craft.Output.guaranteed(k0.bits, -1i64)], "bad").is_none()
+}
+
+test "rs_audit_network_patterns_remap_no_transmutation_and_from_plan_no_void" {
+    let (w, _): (RsWorld, u32) = rat_base_world(1000i64, 0i64)
+    let c0: u32 = RsNodePool.add_crafter(mut w.nodes, 0i32, 2i32, 0i32, 0i32, RS_COLOR_LIGHT_BLUE)
+    let c1: u32 = RsNodePool.add_crafter(mut w.nodes, 0i32, 3i32, 0i32, 0i32, RS_COLOR_LIGHT_BLUE)
+    let no_byp: [craft.Output; 1] = rat_empty_outs()
+    let cobble: resource.ResourceKey = rat_ik(9200u32)
+    let dirt: resource.ResourceKey = rat_ik(9201u32)
+    let slab: resource.ResourceKey = rat_ik(9202u32)
+    let diamond: resource.ResourceKey = rat_ik(9203u32)
+    let dblock: resource.ResourceKey = rat_ik(9204u32)
+
+    // Uninstalled recipe at world.recipes[0]; installed recipes at [1] and [2].
+    assert encode_pattern_tab(mut w, 9201u32, RsPatternTab.Crafting,
+        [craft.Ingredient.item(cobble.bits, 1i64)], [craft.Output.guaranteed(dirt.bits, 1i64)], no_byp[0u64..0u64], "dirt").is_some()
+    assert encode_pattern_tab_to_crafter(mut w, c0, 0u64, 9202u32, RsPatternTab.Crafting,
+        [craft.Ingredient.item(cobble.bits, 1i64)], [craft.Output.guaranteed(slab.bits, 1i64)], no_byp[0u64..0u64], "slab")
+    assert encode_pattern_tab_to_crafter(mut w, c1, 0u64, 9203u32, RsPatternTab.Crafting,
+        [craft.Ingredient.item(diamond.bits, 9i64)], [craft.Output.guaranteed(dblock.bits, 1i64)], no_byp[0u64..0u64], "dblock")
+    assert RsWorld.rebuild_network_patterns(mut w) == 2u32
+
+    rat_insert(mut w, cobble, 10i64)
+    let opts: RsCraftPlanOptions = RsCraftPlanOptions.default()
+    let pr: RsCraftPlanResult = plan_and_reserve_autocraft(mut w, slab, 1i64, opts)
+    assert RsCraftPlanResult.is_ok(pr)
+    let .Some(tid) = RsWorld.start_autocraft(mut w, pr.plan) else { assert false; return }
+    // Monitor tree must read network_patterns (label "slab", not "dblock").
+    let .Some(tree) = build_task_progress_tree(w, tid) else { assert false; return }
+    assert tree.nodes[0u64].label == "slab"
+    let _: u32 = RsWorld.step_autocrafts(mut w)
+    assert rat_count(w, slab) == 1i64
+    assert rat_count(w, dblock) == 0i64
+    assert rat_count(w, cobble) == 9i64
+
+    // Stale recipe_idx in a pending plan after removing c0's pattern must fail cleanly (no transmutation).
+    let stale: craft.CraftPlan = RsWorld.request_autocraft(mut w, slab, 1i64, 0u32)
+    assert stale.ok
+    assert RsNodePool.set_crafter_pattern(mut w.nodes, c0, 0u64, .None)
+    assert RsWorld.rebuild_network_patterns(mut w) == 1u32
+    assert RsWorld.start_autocraft(mut w, stale).is_none()
+    assert rat_count(w, cobble) == 9i64
+    assert rat_count(w, dblock) == 0i64
+    assert storage.StorageNetwork.available(w.storage, cobble) == 9i64
+
+    // CraftTask.from_plan rejection (negative count or negative reserved_base) must NOT void extracted items.
+    let bad_plan: craft.CraftPlan = craft.CraftPlan {
+        ok: true
+        err_code: craft.CRAFT_OK
+        steps: [craft.CraftStep {
+            recipe_idx: 0u32
+            recipe_id: 9203u32
+            output_key: dblock.bits
+            count: -1i64
+            is_processing: false
+            in_off: 0u32
+            in_len: 0u16
+        }]
+        step_inputs: []
+        missing: []
+        reserved_base: [(cobble.bits, 5i64)]
+        total_energy: 0i64
+        nodes_visited: 1u32
+    }
+    assert RsWorld.start_autocraft(mut w, bad_plan).is_none()
+    assert rat_count(w, cobble) == 9i64
+
+    let bad_res: craft.CraftPlan = craft.CraftPlan {
+        ok: true
+        err_code: craft.CRAFT_OK
+        steps: [craft.CraftStep {
+            recipe_idx: 0u32
+            recipe_id: 9203u32
+            output_key: dblock.bits
+            count: 1i64
+            is_processing: false
+            in_off: 0u32
+            in_len: 0u16
+        }]
+        step_inputs: []
+        missing: []
+        reserved_base: [(cobble.bits, 5i64), (cobble.bits, -1i64)]
+        total_energy: 0i64
+        nodes_visited: 1u32
+    }
+    assert !RsWorld.reserve_autocraft_plan(mut w, dblock, 1i64, bad_res)
+    assert RsWorld.start_autocraft(mut w, bad_res).is_none()
+    assert rat_count(w, cobble) == 9i64
+}
+
+test "rs_audit_clamped_unreserve_cancel_conservation_and_monitor_cancelled" {
+    let (w, drive): (RsWorld, u32) = rat_base_world(5i64, 0i64)
+    let d2: storage.StorageDisk = storage.StorageDisk.item(50u64, 51u64, 5i64)
+    assert RsWorld.mount_drive_disk(mut w, drive, 1u64, move d2)
+    let c: u32 = RsNodePool.add_crafter(mut w.nodes, 0i32, 2i32, 0i32, 0i32, RS_COLOR_LIGHT_BLUE)
+    let no_byp: [craft.Output; 1] = rat_empty_outs()
+    let iron: resource.ResourceKey = rat_ik(9300u32)
+    let gear: resource.ResourceKey = rat_ik(9301u32)
+    let slag: resource.ResourceKey = rat_ik(9302u32)
+    assert encode_pattern_tab_to_crafter(mut w, c, 0u64, 9301u32, RsPatternTab.Crafting,
+        [craft.Ingredient.item(iron.bits, 10i64)], [craft.Output.guaranteed(gear.bits, 1i64)], no_byp[0u64..0u64], "gear")
+    rat_insert(mut w, iron, 10i64)
+
+    let p: craft.CraftPlan = RsWorld.request_autocraft(mut w, gear, 1i64, 0u32)
+    assert p.ok
+    assert storage.StorageNetwork.available(w.storage, iron) == 0i64
+    // Unmount second disk -> reconcile_view clamps reservation 10 -> 5; release must unreserve all 5.
+    let .Some(removed) = RsWorld.unmount_drive_disk(mut w, drive, 1u64) else { assert false; return }
+    assert storage.StorageDisk.used(removed) == 5i64
+    assert RsWorld.release_autocraft_plan(mut w, p)
+    assert storage.StorageNetwork.available(w.storage, iron) == 5i64
+
+    // 0-step allow_stock_for_target reservation is released if passed to start_autocraft.
+    let opts_s: RsCraftPlanOptions = RsCraftPlanOptions.default()
+    opts_s.allow_stock_for_target = true
+    let r0: RsCraftPlanResult = plan_and_reserve_autocraft(mut w, iron, 3i64, opts_s)
+    assert RsCraftPlanResult.is_ok(r0) && r0.plan.steps.len() == 0u64
+    assert storage.StorageNetwork.available(w.storage, iron) == 2i64
+    assert RsWorld.start_autocraft(mut w, r0.plan).is_none()
+    assert storage.StorageNetwork.available(w.storage, iron) == 5i64
+
+    // Multi-output processing monitor tracks primary pending/completed monotonically and clears on cancel.
+    assert encode_pattern_tab_to_crafter(mut w, c, 1u64, 9302u32, RsPatternTab.Processing,
+        [craft.Ingredient.item(iron.bits, 1i64)], [craft.Output.guaranteed(gear.bits, 1i64)],
+        [craft.Output.guaranteed(slag.bits, 4i64)], "smelt_multi")
+    let pm: craft.CraftPlan = RsWorld.request_autocraft(mut w, gear, 1i64, 0u32)
+    let .Some(tm) = RsWorld.start_autocraft(mut w, pm) else { assert false; return }
+    let _: u32 = RsWorld.step_autocrafts(mut w)
+    let .Some(tr_a) = build_task_progress_tree(w, tm) else { assert false; return }
+    assert tr_a.nodes[0u64].amount == 1i64
+    assert tr_a.nodes[0u64].pending_amount == 1i64
+    assert tr_a.nodes[0u64].completed_amount == 0i64
+    assert tr_a.processing_count == 1i64
+    assert RsWorld.on_item_arrived(mut w, slag, 4i64) == 4i64
+    let .Some(tr_b) = build_task_progress_tree(w, tm) else { assert false; return }
+    assert tr_b.nodes[0u64].completed_amount == 0i64
+    assert tr_b.nodes[0u64].pending_amount == 1i64
+    assert tr_b.progress01 > tr_a.progress01
+    // Cancel mid-processing refunds the 4 arrived slag and clears pending counts; double-cancel is false.
+    assert RsWorld.cancel_autocraft(mut w, tm)
+    assert !RsWorld.cancel_autocraft(mut w, tm)
+    assert rat_count(w, slag) == 4i64
+    let .Some(tr_c) = build_task_progress_tree(w, tm) else { assert false; return }
+    assert tr_c.processing_count == 0i64 && tr_c.nodes[0u64].pending_amount == 0i64
+
+    // Rising edge on set_redstone_powered latches CrafterMode.Pulse.
+    assert RsWorld.set_crafter_lock_mode(mut w, c, RsCrafterLockMode.UntilRedstonePulse)
+    assert RsWorld.is_crafter_locked(w, c)
+    assert RsNodePool.set_redstone_powered(mut w.nodes, c, true)
+    assert !RsWorld.is_crafter_locked(w, c)
+
+    // 6th lock mode round-trips losslessly.
+    assert RsWorld.set_crafter_lock_mode(mut w, c, RsCrafterLockMode.UntilMachineEmpty)
+    assert RsWorld.crafter_lock_mode(w, c) == .Some(RsCrafterLockMode.UntilMachineEmpty)
+}
+
+test "rs_audit_drive_filter_default_energy_saturation_and_mtlv_roundtrip" {
+    let (w, drive): (RsWorld, u32) = rat_base_world(100i64, 0i64)
+    let iron: resource.ResourceKey = rat_ik(9400u32)
+    // Custom disk mounted into fresh DiskDrive keeps its priority/access/void/filter (rsw_filter_is_default == true).
+    let d_custom: storage.StorageDisk = storage.StorageDisk.item(77u64, 88u64, 64i64)
+    d_custom.priority = 42i32
+    d_custom.void_excess = true
+    assert RsWorld.mount_drive_disk(mut w, drive, 1u64, move d_custom)
+    let di: u64 = w.storage.disks.len() - 1u64
+    assert w.storage.disks[di].priority == 42i32
+    assert w.storage.disks[di].void_excess
+
+    // Controller energy handles negative stored energy and I64_MAX capacity without trapping.
+    let ctrl: u32 = RsNodePool.add_controller(mut w.nodes, 0i32, 5i32, 0i32, 0i32, RS_COLOR_LIGHT_BLUE, resource.I64_MAX, 0i64)
+    let cpi: u64 = w.nodes.payload_idx[ctrl.to_u64()].to_u64()
+    w.nodes.ctrl_energy[cpi] = resource.I64_MIN
+    assert RsWorld.add_controller_energy(mut w, ctrl, 100i64) == 100i64
+    assert w.nodes.ctrl_energy[cpi] == 100i64
+
+    // StorageNetwork saturates cleanly on two huge disks.
+    let (ws, _): (RsWorld, u32) = rat_base_world(resource.I64_MAX, 0i64)
+    let dh: storage.StorageDisk = storage.StorageDisk.item(90u64, 91u64, resource.I64_MAX)
+    assert storage.StorageDisk.insert(mut dh, iron, resource.I64_MAX - 10i64, false).stored == resource.I64_MAX - 10i64
+    rat_insert(mut ws, iron, resource.I64_MAX - 10i64)
+    let _: u32 = storage.StorageNetwork.mount_disk(mut ws.storage, move dh)
+    assert storage.StorageNetwork.total_amount(ws.storage) == resource.I64_MAX
+    assert ws.storage.view_saturated
+
+    // MTLV decode preserves pending reservation lock (reconcile_view before reserve_all) and skips dead ExternalStorage.
+    let (wm, _): (RsWorld, u32) = rat_base_world(100i64, 0i64)
+    let c: u32 = RsNodePool.add_crafter(mut wm.nodes, 0i32, 2i32, 0i32, 0i32, RS_COLOR_LIGHT_BLUE)
+    let no_byp: [craft.Output; 1] = rat_empty_outs()
+    let gear: resource.ResourceKey = rat_ik(9401u32)
+    assert encode_pattern_tab_to_crafter(mut wm, c, 0u64, 9401u32, RsPatternTab.Crafting,
+        [craft.Ingredient.item(iron.bits, 4i64)], [craft.Output.guaranteed(gear.bits, 1i64)], no_byp[0u64..0u64], "g")
+    rat_insert(mut wm, iron, 10i64)
+    let pr: craft.CraftPlan = RsWorld.request_autocraft(mut wm, gear, 1i64, 0u32)
+    assert pr.ok
+    let inv0: resource.Inventory = resource.Inventory.new(1u64, 64i64)
+    let .Some(ext_dead) = RsWorld.mount_external_storage(mut wm, 0i32, 3i32, 0i32, 0i32, RS_COLOR_GRAY, 55u32, 0u32, 10i32, storage.ACCESS_BOTH, inv0) else { assert false; return }
+    assert storage.StorageNetwork.unmount_external(mut wm.storage, 55u32).is_some()
+    assert RsNodePool.remove_node(mut wm.nodes, ext_dead)
+    wm.next_task_id = 0u32
+
+    let sw: save.SaveWriter = save.SaveWriter.with_capacity(1u16, 512u64)
+    encode_rs_world_mtlv(mut sw, wm)
+    let bytes: Vec<u8> = save.SaveWriter.finish(move sw)
+    let .Some(sr) = save.SaveReader.open(bytes.view_of()) else { assert false; return }
+    let dec: RsWorld = decode_rs_world_mtlv(sr, 1_048_576u32)?
+    assert dec.storage.ext_sources.len() == 0u64
+    assert dec.pending_reservations.len() == 1u64
+    assert storage.StorageNetwork.available(dec.storage, iron) == 6i64
+    assert dec.next_task_id == 1u32
+
+    // RsNetworkGraph clears bridge.active when controller depletes.
+    let wg: RsWorld = RsWorld.new()
+    let gc: u32 = RsNodePool.add_controller(mut wg.nodes, 0i32, 0i32, 0i32, 0i32, RS_COLOR_LIGHT_BLUE, 100i64, 16i64)
+    let rel: u32 = RsNodePool.add_simple_node(mut wg.nodes, RsNodeKind.Relay, 0i32, 1i32, 0i32, 0i32, RS_COLOR_LIGHT_BLUE)
+    let _: bool = RsNodePool.set_node_facing(mut wg.nodes, rel, world_pool.FACE_EAST)
+    let _: u32 = RsNodePool.add_cable(mut wg.nodes, 0i32, 2i32, 0i32, 0i32, RS_COLOR_GRAY)
+    let _ = gc
+    RsWorld.set_graph_enforced(mut wg, true)
+    RsWorld.rebuild_network_graph(mut wg)
+    assert wg.graph.bridges.len() == 1u64 && wg.graph.bridges[0u64].active
+    assert RsWorld.step_controller_energy(mut wg)
+    assert !RsWorld.step_controller_energy(mut wg)
+    assert !wg.graph.bridges[0u64].active
+
+    // Importer put_back on ExternalStorage-backed inventory does not void unflushed items.
+    let (wi, _): (RsWorld, u32) = rat_base_world(0i64, 0i64)
+    let einv: [resource.Inventory; 1] = [resource.Inventory.new(1u64, 64i64)]
+    assert resource.Inventory.insert(mut einv[0u64], iron, 64i64, false) == 64i64
+    let _ = RsWorld.mount_external_storage(mut wi, 0i32, 2i32, 0i32, 0i32, RS_COLOR_GRAY, 1u32, 0u32, 0i32, storage.ACCESS_BOTH, einv[0u64])
+    let _: u32 = RsWorld.sync_external_storages(mut wi, einv)
+    let _ = RsNodePool.add_importer(mut wi.nodes, 0i32, 3i32, 0i32, 0i32, RS_COLOR_GRAY, 0u32)
+    let _: i64 = RsWorld.step_io_nodes(mut wi, mut einv)
+    assert resource.Inventory.total_amount(einv[0u64]) + RsWorld.total_overflow_amount(wi) == 64i64
+}
+
+test "rs_audit_grid_rollback_fluid_registry_and_pattern_mcp1" {
+    // 1. try_fill_crafting_grid does not duplicate on insert-only disk or void on void_excess disk.
+    let w_io: RsWorld = RsWorld.new()
+    let _: u32 = RsNodePool.add_creative_controller(mut w_io.nodes, 0i32, 0i32, 0i32, 0i32, RS_COLOR_LIGHT_BLUE)
+    assert RsWorld.step_controller_energy(mut w_io)
+    let dio: storage.StorageDisk = storage.StorageDisk.item(1u64, 2u64, 10i64)
+    dio.access_mode = storage.ACCESS_INSERT_ONLY
+    let _: u32 = storage.StorageNetwork.mount_disk(mut w_io.storage, move dio)
+    let iron: resource.ResourceKey = rat_ik(9500u32)
+    let stick: resource.ResourceKey = rat_ik(9501u32)
+    let sword: resource.ResourceKey = rat_ik(9502u32)
+    let ridx: u32 = craft.RecipeIndex.add_recipe(mut w_io.recipes, 9501u32, craft.RecipeKind.Shaped, 0u32, 0u32, 0i64, 0i16,
+        [craft.Ingredient.item(stick.bits, 1i64)], [craft.Output.guaranteed(sword.bits, 1i64)], "sw")
+    craft.RecipeIndex.build(mut w_io.recipes)
+    let rec: craft.RecipeDef = w_io.recipes.recipes[ridx.to_u64()]
+    let mat: [resource.ResourceStack; 9] = [resource.stack_empty(); 9]
+    mat[0u64] = resource.stack_new(iron, 64i64)
+    let full_pinv: resource.Inventory = resource.Inventory.new(1u64, 1i64)
+    assert resource.Inventory.insert(mut full_pinv, sword, 1i64, false) == 1i64
+    assert !try_fill_crafting_grid(mut w_io, rec, mut mat, mut full_pinv)
+    let total_after: i64 = storage.StorageNetwork.get(w_io.storage, iron) + mat[0u64].amount
+    assert total_after == 64i64
+
+    let w_vx: RsWorld = RsWorld.new()
+    let _: u32 = RsNodePool.add_creative_controller(mut w_vx.nodes, 0i32, 0i32, 0i32, 0i32, RS_COLOR_LIGHT_BLUE)
+    assert RsWorld.step_controller_energy(mut w_vx)
+    let dvx: storage.StorageDisk = storage.StorageDisk.item(3u64, 4u64, 1i64)
+    dvx.void_excess = true
+    assert storage.StorageDisk.insert(mut dvx, sword, 1i64, false).stored == 1i64
+    let _: u32 = storage.StorageNetwork.mount_disk(mut w_vx.storage, move dvx)
+    let _ = craft.RecipeIndex.add_recipe(mut w_vx.recipes, 9501u32, craft.RecipeKind.Shaped, 0u32, 0u32, 0i64, 0i16,
+        [craft.Ingredient.item(stick.bits, 1i64)], [craft.Output.guaranteed(sword.bits, 1i64)], "sw")
+    craft.RecipeIndex.build(mut w_vx.recipes)
+    let mat2: [resource.ResourceStack; 9] = [resource.stack_empty(); 9]
+    mat2[0u64] = resource.stack_new(iron, 16i64)
+    assert !try_fill_crafting_grid(mut w_vx, w_vx.recipes.recipes[0u64], mut mat2, mut full_pinv)
+    assert mat2[0u64].amount == 16i64
+
+    // 2. RsFluidBucketRegistry removes conflicting entries and rejects empty bucket.
+    let reg: RsFluidBucketRegistry = RsFluidBucketRegistry.new()
+    let water: content.CanonicalKey = content.CanonicalKey.fluid(content.CANONICAL_DEFAULT_NS, "water")
+    let lava: content.CanonicalKey = content.CanonicalKey.fluid(content.CANONICAL_DEFAULT_NS, "lava")
+    let lava_bkt: content.CanonicalKey = content.CanonicalKey.item(content.CANONICAL_DEFAULT_NS, "lava_bucket")
+    assert !RsFluidBucketRegistry.register(mut reg, water, rs_empty_bucket_key())
+    assert RsFluidBucketRegistry.register(mut reg, water, lava_bkt)
+    assert RsFluidBucketRegistry.bucket_for_fluid(reg, water.id_hash) == .Some(lava_bkt)
+    assert RsFluidBucketRegistry.fluid_for_bucket(reg, lava_bkt.id_hash) == .Some(water)
+    assert RsFluidBucketRegistry.bucket_for_fluid(reg, lava.id_hash).is_none()
+
+    // 3. rs_encode_pattern_mcp1 canonical sorting, invalid kind, and duplicate slot rejection.
+    let ck_a: content.CanonicalKey = content.CanonicalKey.item("minecraft", "iron_ingot")
+    let ck_b: content.CanonicalKey = content.CanonicalKey.item("minecraft", "gold_ingot")
+    let s1: RsPatternSpec = RsPatternSpec.empty(.Processing)
+    s1.inputs.push(RsPatternEntry.resource(0u8, ck_a, 0u32, 1i64))
+    s1.outputs.push(RsPatternEntry.resource(0u8, ck_b, 0u32, 1i64))
+    s1.byproducts.push(RsPatternEntry.resource(0u8, ck_a, 0u32, 1i64))
+    s1.byproducts.push(RsPatternEntry.resource(0u8, ck_b, 0u32, 1i64))
+    let s2: RsPatternSpec = RsPatternSpec.empty(.Processing)
+    s2.inputs.push(RsPatternEntry.resource(0u8, ck_a, 0u32, 1i64))
+    s2.outputs.push(RsPatternEntry.resource(0u8, ck_b, 0u32, 1i64))
+    s2.byproducts.push(RsPatternEntry.resource(0u8, ck_b, 0u32, 1i64))
+    s2.byproducts.push(RsPatternEntry.resource(0u8, ck_a, 0u32, 1i64))
+    let .Some(b1) = rs_encode_pattern_mcp1(s1) else { assert false; return }
+    let .Some(b2) = rs_encode_pattern_mcp1(s2) else { assert false; return }
+    assert b1.len() == b2.len()
+    let bi: u64 = 0u64
+    while bi < b1.len() { assert b1[bi] == b2[bi]; bi += 1u64 }
+    let s_dup: RsPatternSpec = RsPatternSpec.empty(.Crafting)
+    s_dup.inputs.push(RsPatternEntry.resource(0u8, ck_a, 0u32, 1i64))
+    s_dup.inputs.push(RsPatternEntry.resource(0u8, ck_b, 0u32, 1i64))
+    s_dup.outputs.push(RsPatternEntry.resource(0u8, ck_b, 0u32, 1i64))
+    assert rs_encode_pattern_mcp1(s_dup).is_none()
+    let s_kind: RsPatternSpec = RsPatternSpec.empty(.Crafting)
+    s_kind.inputs.push(RsPatternEntry.resource(0u8, content.CanonicalKey.new(255u8, 123u64), 0u32, 1i64))
+    s_kind.outputs.push(RsPatternEntry.resource(0u8, ck_b, 0u32, 1i64))
+    assert rs_encode_pattern_mcp1(s_kind).is_none()
+
+    // Short ContainerSession does not trap in rs_pattern_apply_jei_transfer_spec.
+    let short_sess: storage.ContainerSession = storage.ContainerSession.new(1u64, RS_SCREEN_PATTERN_GRID, 0i32, 0i32, 0i32, 0i32)
+    let pkt: net.JeiTransferC2s = net.JeiTransferC2s {
+        player_entity_id: 1u64,
+        screen_id: RS_SCREEN_PATTERN_GRID,
+        screen_rev: short_sess.screen_rev,
+        recipe_id: 1u32,
+        max_transfer: false,
+    }
+    let tpl: RsPatternTemplate = RsPatternTemplate.new()
+    assert !rs_pattern_apply_jei_transfer_spec(pkt, s1, mut short_sess, mut tpl, true)
+}
+
+test "rs_audit_security_intersection_and_wireless_hardening" {
+    let m1: SecurityManager = SecurityManager.new(1u64, 1u64, PERM_NONE, true)
+    let m2: SecurityManager = SecurityManager.new(2u64, 2u64, PERM_INSERT | PERM_EXTRACT, true)
+    SecurityManager.set_card(mut m1, SecurityCard.new(3u64, 3u64, PERM_INSERT | PERM_AUTOCRAFT))
+    SecurityManager.set_card(mut m2, SecurityCard.new(3u64, 3u64, PERM_INSERT | PERM_EXTRACT))
+    let mgrs: [SecurityManager; 2] = [move m1, move m2]
+    // Fail-closed intersection for player 3: only PERM_INSERT.
+    assert effective_network_perms(mgrs, 3u64, 3u64) == PERM_INSERT
+    assert has_network_perm(mgrs, 3u64, 3u64, PERM_INSERT)
+    assert !has_network_perm(mgrs, 3u64, 3u64, PERM_AUTOCRAFT)
+    assert !has_network_perm(mgrs, 3u64, 3u64, PERM_EXTRACT)
+    // Owner 1 gets PERM_ALL on m1, default (INSERT|EXTRACT) on m2 -> intersection INSERT|EXTRACT.
+    assert effective_network_perms(mgrs, 1u64, 1u64) == (PERM_INSERT | PERM_EXTRACT)
+    // Owner 2 gets default NONE on m1, PERM_ALL on m2 -> intersection NONE.
+    assert effective_network_perms(mgrs, 2u64, 2u64) == PERM_NONE
+    // Undefined high permission bits fail closed (64..=255).
+    assert !has_network_perm(mgrs, 3u64, 3u64, 64u8)
+    assert !has_network_perm(mgrs, 1u64, 1u64, PERM_INSERT | 128u8)
+    let idxs: [u64; 2] = [0u64, 1u64]
+    assert !has_network_perm_for_indices(mgrs, idxs, 3u64, 3u64, 64u8)
+
+    // Duplicate cards intersect fail-closed and remove_card removes every duplicate.
+    let md: SecurityManager = SecurityManager.new(1u64, 1u64, PERM_NONE, true)
+    md.cards.push(SecurityCard.new(9u64, 9u64, PERM_ALL))
+    md.cards.push(SecurityCard.new(9u64, 9u64, PERM_INSERT))
+    assert effective_perms(md, 9u64, 9u64) == PERM_INSERT
+    assert SecurityManager.remove_card(mut md, 9u64, 9u64)
+    assert effective_perms(md, 9u64, 9u64) == PERM_NONE
+    assert SecurityManager.card_count(md) == 0u64
+
+    // WirelessTransmitter clamps range upgrades and avoids overflow at extreme i32 bounds.
+    let tx: WirelessTransmitter = WirelessTransmitter.new(0i32, std.i32.MIN, 0i32, 0i32, 255u8, true)
+    assert tx.range_upgrades == WIRELESS_MAX_RANGE_UPGRADES
+    assert WirelessTransmitter.range(tx) == 48u32
+    assert !WirelessTransmitter.covers(tx, 0i32, std.i32.MAX, 0i32, 0i32)
+    assert !WirelessTransmitter.covers(tx, -1i32, std.i32.MIN, 0i32, 0i32)
+    assert WirelessTransmitter.covers_with_booster(tx, -1i32, std.i32.MAX, 0i32, 0i32, true)
+    let tx_cr: WirelessTransmitter = WirelessTransmitter.new_creative(0i32, 0i32, 0i32, 0i32, true)
+    assert WirelessTransmitter.covers(tx_cr, 1i32, std.i32.MAX, 0i32, 0i32)
+
+    // WirelessTerminal.charge handles negative energy and I64_MAX capacity without trapping.
+    let term: WirelessTerminal = WirelessTerminal.new(.Grid, false)
+    term.energy = resource.I64_MIN
+    term.capacity = resource.I64_MAX
+    assert WirelessTerminal.charge(mut term, 50i64) == 50i64
+    assert term.energy == 50i64
+
+    // MCP1 decode clamps energy > capacity even when capacity == 0.
+    let t0: WirelessTerminal = WirelessTerminal.new(.Grid, false)
+    t0.capacity = 0i64
+    t0.energy = 100i64
+    let .Some(t0_raw) = rs_encode_wireless_terminal_mcp1(t0) else { assert false; return }
+    let .Some(t0_dec) = rs_decode_wireless_terminal_mcp1(t0_raw.view_of()) else { assert false; return }
+    assert t0_dec.energy == 0i64
+}

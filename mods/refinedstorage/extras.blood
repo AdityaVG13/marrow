@@ -877,7 +877,17 @@ pub struct ConstructorPlan {
     pub autocraft: bool
 }
 
-/// Creates a `ConstructorPlan` for placing a single block/fluid at `(dim, x, y, z)`.
+/// Returns the canonical placement quantity for `key` (`81,000` droplets = `1` bucket for fluids, `1` otherwise).
+priv fn p2_place_count(key: resource.ResourceKey) -> i64 {
+    if resource.key_kind(key) is .Some(resource.ResourceKind.Fluid) {
+        resource.FLUID_UNITS_PER_BUCKET
+    } else {
+        1i64
+    }
+}
+
+/// Creates a `ConstructorPlan` for placing a single block (`1`) or fluid source (`81,000` droplets)
+/// at `(dim, x, y, z)`.
 pub fn ConstructorPlan.new_place(
     dim: i32,
     x: i32,
@@ -893,7 +903,7 @@ pub fn ConstructorPlan.new_place(
         z: z
         facing: facing
         key: key
-        count: 1i64
+        count: p2_place_count(key)
         mode: .PlaceBlock
         autocraft: false
     }
@@ -928,7 +938,7 @@ pub fn ConstructorPlan.is_valid(plan: ConstructorPlan) -> bool {
         return false
     }
     match plan.mode {
-        .PlaceBlock => plan.count == 1i64,
+        .PlaceBlock => plan.count == p2_place_count(plan.key),
         .DropItem => true,
     }
 }
@@ -1517,7 +1527,12 @@ priv fn p2_has_magic(p: [u8]) -> bool {
 /// hash/version, malformed enums/flags/booleans, invalid embedded `MRSD1` disks, and trailing
 /// bytes.
 pub fn decode_phase2(raw: [u8], max_bytes: u32) -> Phase2State fails { save.SaveError } {
-    let blob: save.DecodedBlob = save.decode_blob(raw, max_bytes)?
+    let budget: u32 = max_bytes
+    decode_phase2_budgeted(raw, mut budget)?
+}
+
+priv fn decode_phase2_budgeted(raw: [u8], mut budget: u32) -> Phase2State fails { save.SaveError } {
+    let blob: save.DecodedBlob = save.decode_blob(raw, budget)?
     if blob.schema_hash != RS_PHASE2_SCHEMA_HASH {
         fail save.SaveError.BadMagic
     }
@@ -1538,7 +1553,8 @@ pub fn decode_phase2(raw: [u8], max_bytes: u32) -> Phase2State fails { save.Save
         fail save.SaveError.BadHeader
     }
     let pos: u64 = P2_HEADER_BYTES
-    let disk_budget: u32 = max_bytes
+    let p_len_u32: u32 = p.len().to_u32()
+    let disk_budget: u32 = if budget > p_len_u32 { budget - p_len_u32 } else { 0u32 }
 
     // 1. WirelessTransmitter (19 B each)
     let .Some(tn_u32) = prim.read_u32_le(p, pos) else { fail save.SaveError.Truncated }
@@ -1635,6 +1651,13 @@ pub fn decode_phase2(raw: [u8], max_bytes: u32) -> Phase2State fails { save.Save
             let pmask: u8 = p2_read_u8(p, mut pos)?
             if (pmask & (~PERM_ALL)) != 0u8 {
                 fail save.SaveError.BadHeader
+            }
+            let di_dup: u64 = 0u64
+            while di_dup < cards.len() {
+                if cards[di_dup].uuid_hi == uhi && cards[di_dup].uuid_lo == ulo {
+                    fail save.SaveError.DuplicateKey
+                }
+                di_dup += 1u64
             }
             cards.push(SecurityCard { uuid_hi: uhi, uuid_lo: ulo, perm_mask: pmask })
             ci += 1u64
@@ -1911,6 +1934,7 @@ pub fn decode_phase2(raw: [u8], max_bytes: u32) -> Phase2State fails { save.Save
         fail save.SaveError.BadHeader
     }
 
+    budget = disk_budget
     Phase2State {
         transmitters: move transmitters
         links: move links

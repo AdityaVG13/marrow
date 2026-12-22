@@ -764,9 +764,10 @@ pub fn WirelessTerminal.charge(mut term: WirelessTerminal, amount: i64) -> i64 {
     if amount <= 0i64 || term.capacity <= 0i64 {
         return 0i64
     }
-    let space: i64 = if term.energy < term.capacity { term.capacity - term.energy } else { 0i64 }
+    let cur: i64 = if term.energy < 0i64 { 0i64 } else { term.energy }
+    let space: i64 = if cur < term.capacity { term.capacity - cur } else { 0i64 }
     let added: i64 = if amount < space { amount } else { space }
-    term.energy += added
+    term.energy = cur + added
     added
 }
 
@@ -1229,14 +1230,13 @@ pub fn rs_handle_hook_item_action(
         )
         res_code = security_card_outcome_to_res(out)
     } else {
-        if ctx.infinity_booster {
-            held.terminal.infinity_booster = true
+        if WirelessTerminal.from_item_id(item_id) is .Some(spec_term) {
+            held.terminal.kind = spec_term.kind
+            held.terminal.creative = spec_term.creative
         }
-        if item_id == RS_CREATIVE_WIRELESS_GRID
-            || item_id == RS_CREATIVE_WIRELESS_AUTOCRAFTING_MONITOR
-            || item_id == RS_CREATIVE_WIRELESS_NETWORK_MONITOR
-        {
-            held.terminal.creative = true
+        let eff_term: WirelessTerminal = held.terminal
+        if ctx.infinity_booster {
+            eff_term.infinity_booster = true
         }
         let wenv: RsWirelessEnv = RsWirelessEnv {
             player_dim: ctx.player_dim
@@ -1248,7 +1248,7 @@ pub fn rs_handle_hook_item_action(
             network_active: network_active
         }
         let out: WirelessActionOutcome = handle_wireless_terminal_item_action(
-            mut held.terminal,
+            mut eff_term,
             uflags,
             target_kind,
             world_pool.DimPos.new(ctx.target_dim, ctx.tx, ctx.ty, ctx.tz),
@@ -1256,6 +1256,12 @@ pub fn rs_handle_hook_item_action(
             p2.transmitters.view_of(),
             p2.security_managers.view_of(),
         )
+        held.terminal.bound = eff_term.bound
+        held.terminal.target_dim = eff_term.target_dim
+        held.terminal.target_x = eff_term.target_x
+        held.terminal.target_y = eff_term.target_y
+        held.terminal.target_z = eff_term.target_z
+        held.terminal.energy = eff_term.energy
         res_code = wireless_action_to_res(out)
         open_id = match out {
             .OpenedGrid => RS_SCREEN_GRID,
@@ -1377,7 +1383,7 @@ pub fn rs_decode_wireless_terminal_mcp1(raw: [u8]) -> Option<WirelessTerminal> {
     if energy < 0i64 || cap < 0i64 {
         return .None
     }
-    let clamped_e: i64 = if energy > cap && cap > 0i64 { cap } else { energy }
+    let clamped_e: i64 = if energy > cap { cap } else { energy }
     .Some(WirelessTerminal {
         kind: kind
         creative: (flags & 1u8) != 0u8
@@ -1671,8 +1677,20 @@ pub fn RsPortableGridComponent.apply_to_state(comp: RsPortableGridComponent, mut
                 st.disk = .Some(move d)
                 st.disk_mounted = true
                 st.disk_item_id = comp.disk_item_id
-                st.disk_capacity = if comp.disk_capacity > 0i64 { comp.disk_capacity } else { disk_capacity_for_id(comp.disk_item_id) }
+                st.disk_capacity = disk_capacity_for_id(comp.disk_item_id)
                 st.disk_used = 0i64
+                st.entries.clear()
+                st.visible_indices.clear()
+                st.scroll_row = 0u32
+            } else {
+                st.disk = .None
+                st.disk_mounted = false
+                st.disk_item_id = 0u32
+                st.disk_capacity = 0i64
+                st.disk_used = 0i64
+                st.entries.clear()
+                st.visible_indices.clear()
+                st.scroll_row = 0u32
             }
         }
     } else {
@@ -1738,8 +1756,9 @@ pub fn rs_decode_portable_grid_mcp1(raw: [u8]) -> Option<RsPortableGridComponent
     if energy < 0i64 || cap < 0i64 {
         return .None
     }
+    let clamped_e: i64 = if energy > cap { cap } else { energy }
     .Some(RsPortableGridComponent {
-        energy: energy
+        energy: clamped_e
         capacity: cap
         creative: (flags & 1u8) != 0u8
         bound: (flags & 2u8) != 0u8
@@ -2235,14 +2254,36 @@ pub fn rs_handle_handheld_action_with_meta(
     } else {
         rs_intern_wireless_terminal(mut components, held.terminal)
     }
-    let next_id: u32 = next_opt ?? stack_meta_id
-    let changed: bool = next_id != stack_meta_id
-    if changed && stack_meta_id != component.META_ID_EMPTY {
-        let _: bool = component.ComponentInternTable.release(mut components, stack_meta_id)
-    }
-    RsHandheldMetaActionResult {
-        base: base
-        new_meta_id: next_id
-        meta_changed: changed
+    match next_opt {
+        .Some(next_id) => {
+            if stack_meta_id != component.META_ID_EMPTY {
+                let _: bool = component.ComponentInternTable.release(mut components, stack_meta_id)
+            }
+            RsHandheldMetaActionResult {
+                base: base
+                new_meta_id: next_id
+                meta_changed: next_id != stack_meta_id
+            }
+        },
+        .None => {
+            if !held.terminal.creative && base.opened_screen_id != 0u32 {
+                let _: bool = rs_write_item_action_result(mut frame, RS_ACTION_RES_FAIL)
+                return RsHandheldMetaActionResult {
+                    base: RsHookItemActionResult {
+                        handled: base.handled
+                        action_res: RS_ACTION_RES_FAIL
+                        item_id: base.item_id
+                        opened_screen_id: 0u32
+                    }
+                    new_meta_id: stack_meta_id
+                    meta_changed: false
+                }
+            }
+            RsHandheldMetaActionResult {
+                base: base
+                new_meta_id: stack_meta_id
+                meta_changed: false
+            }
+        },
     }
 }

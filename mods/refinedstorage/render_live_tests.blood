@@ -384,7 +384,9 @@ test "render_live all 17 dyed cables get distinct meshes and reuse cache when un
         rs_submit_world_render(mut cache, w, p2, atlas, cam_moved)
     }
     assert s4.rebuilt_nodes == 2u32
-    assert s4.registered_meshes == 0u32
+    // Frame 3 rebuilt ids[0] from isolated white cable to connected, releasing the unreferenced
+    // isolated white-cable GPU handle instead of leaking it; wa uploads it once and wb shares it.
+    assert s4.registered_meshes == 1u32
     assert RsRenderCache.node_mesh_id(cache, wa) == RsRenderCache.node_mesh_id(cache, wb)
     assert s4.submitted_instances == 20u32
     assert s4.draw_calls == 19u32
@@ -1325,4 +1327,63 @@ test "render_live recovers from mesh_register refusal and guards unaligned build
     assert rs_controller_energy_type(0i64, resource.I64_MAX, true, RsControllerMode.Standard) == RsControllerEnergyType.Off
     assert rs_controller_energy_type(0i64, 0i64, true, RsControllerMode.Creative) == RsControllerEnergyType.On
     assert rs_controller_energy_type(100i64, 100i64, false, RsControllerMode.Creative) == RsControllerEnergyType.Off
+}
+
+test "rs_audit_render_live_handle_lifecycle_nan_cover_and_far_cam" {
+    let counts = std.sync.Shared.new_mutex<RrlGpuCounts>(rrl_t_counts_new(false))
+    defer std.sync.Shared.release_mutex(move counts)
+
+    let w: RsWorld = RsWorld.new()
+    let p2: Phase2State = Phase2State.new()
+    let atlas: RsAtlasUvs = rrl_t_full_atlas()
+    let cache: RsRenderCache = RsRenderCache.new()
+    let cam: RsRenderCamera = RsRenderCamera.new(0i32, 0.0f64, 64.0f64, 0.0f64, 64.0f64)
+
+    let c1: u32 = RsNodePool.add_cable(mut w.nodes, 0i32, 0i32, 64i32, 0i32, RS_COLOR_WHITE)
+    let c2: u32 = RsNodePool.add_cable(mut w.nodes, 0i32, 4i32, 64i32, 0i32, RS_COLOR_WHITE)
+
+    // set_cover rejects NaN / Inf UVs without mutating cache.
+    let nan_f: f32 = 0.0f32 / 0.0f32
+    let inf_f: f32 = 1.0f32 / 0.0f32
+    let nan_uv: mesh.SpriteUv = mesh.SpriteUv.new(nan_f, 0.0f32, 1.0f32, 1.0f32)
+    assert !RsRenderCache.set_cover(mut cache, c1, content.FACE_UP, RS_COVER_SOLID, mesh.FaceUvs.uniform(nan_uv))
+    let inf_uv: mesh.SpriteUv = mesh.SpriteUv.new(0.0f32, inf_f, 1.0f32, 1.0f32)
+    assert !RsRenderCache.set_cover(mut cache, c1, content.FACE_UP, RS_COVER_SOLID, mesh.FaceUvs.uniform(inf_uv))
+    assert RsRenderCache.cover_mask(cache, c1) == 0u16
+
+    provide { RrlCountingGpu(counts) } {
+        let s1: RsRenderStats = rs_submit_world_render(mut cache, w, p2, atlas, cam)
+        assert s1.registered_meshes == 1u32
+        assert rrl_t_read_counts(counts).upload_calls == 1u32
+
+        // Mutate c1 (add neighbor) while c2 still shares isolated white mesh -> old handle NOT freed yet.
+        let _: u32 = RsNodePool.add_cable(mut w.nodes, 0i32, 1i32, 64i32, 0i32, RS_COLOR_WHITE)
+        let _ = rs_submit_world_render(mut cache, w, p2, atlas, cam)
+        assert rrl_t_read_counts(counts).unregister_calls == 0u32
+
+        // Invalidate c2 (the last user of isolated white mesh) -> next submit frees it once.
+        assert RsRenderCache.invalidate_node(mut cache, c2)
+        assert RsNodePool.remove_node(mut w.nodes, c2)
+        let _ = rs_submit_world_render(mut cache, w, p2, atlas, cam)
+        assert rrl_t_read_counts(counts).unregister_calls == 1u32
+
+        // clear() followed by release_gpu_handles() frees remaining handles; second release is idempotent.
+        let ups_before: u32 = rrl_t_read_counts(counts).upload_calls
+        RsRenderCache.clear(mut cache)
+        RsRenderCache.release_gpu_handles(mut cache)
+        assert rrl_t_read_counts(counts).unregister_calls == ups_before
+        RsRenderCache.release_gpu_handles(mut cache)
+        assert rrl_t_read_counts(counts).unregister_calls == ups_before
+
+        // Re-populate and verify warm hit is still 0 heap allocations.
+        let _ = rs_submit_world_render(mut cache, w, p2, atlas, cam)
+        let sw: RsRenderStats = rrl_t_zero_alloc_submit(mut cache, w, p2, atlas, cam)
+        assert sw.rebuilt_nodes == 0u32 && sw.cache_hits > 0u32
+
+        // Huge finite camera coords that overflow f32 narrowing are culled instead of submitting +/-Inf.
+        let far_cam: RsRenderCamera = RsRenderCamera.new(0i32, 1.0e50f64, 0.0f64, 0.0f64, 1.0e51f64)
+        let sf: RsRenderStats = rs_submit_world_render(mut cache, w, p2, atlas, far_cam)
+        assert sf.submitted_instances == 0u32
+        assert sf.draw_calls == 0u32
+    }
 }

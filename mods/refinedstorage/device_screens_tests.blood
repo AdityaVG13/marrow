@@ -354,16 +354,16 @@ test "device_screens_crafter_encoded_pattern_gate_and_5_lock_modes" {
     sess.carried = dst_stack(RS_UPGRADE_SPEED, 1i32, 0u32)
     assert rs_crafter_apply_click(mut sess, sess.screen_rev, 9i32, .PickupLeft, 0i32, dst_flags_ok()).status == .Applied
 
-    // Cycle all 5 lock modes
+    // Cycle all 6 lock modes
     let st: RsCrafterState = RsCrafterState.new()
     st.chained_target = "Furnace"
     let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
     defer marrow.sim_close(move sim)
-    let expected: [RsCrafterLockMode; 5] = [
-        .UntilRedstonePulse, .UntilHighRedstone, .UntilLowRedstone, .UntilOutputsReceived, .Never,
+    let expected: [RsCrafterLockMode; 6] = [
+        .UntilRedstonePulse, .UntilHighRedstone, .UntilLowRedstone, .UntilOutputsReceived, .UntilMachineEmpty, .Never,
     ]
     let i: u64 = 0u64
-    while i < 5u64 {
+    while i < 6u64 {
         marrow.sim_click(sim, "rs.crf.lock")
         provide { marrow.SimHostV2(sim) } {
             assert render_crafter_screen(kit_vanilla.VanillaTheme.light(), mut st, sess).changed
@@ -612,4 +612,77 @@ test "device_screens_slot_action_mapping_and_numeric_parser" {
     assert rs_parse_i64_clamped("abc", 0i64, 999i64, false, 7i64) == 7i64
     assert rs_parse_i64_clamped("", 0i64, 999i64, false, 7i64) == 7i64
     assert rs_parse_i64_clamped("123456", 0i64, 999i64, false, 7i64) == 999i64
+}
+
+test "rs_audit_device_screens_lock6_acm_portable_and_bounds" {
+    // 1. 6th RsCrafterLockMode round-trips losslessly through u8 and CrafterMode.
+    assert rs_crafter_lock_to_u8(.UntilMachineEmpty) == 5u8
+    assert rs_crafter_lock_from_u8(5u8) == .Some(.UntilMachineEmpty)
+    assert rs_crafter_lock_from_u8(6u8).is_none()
+    assert rs_crafter_lock_to_node_mode(.UntilMachineEmpty) == CrafterMode.LockUntilEmpty
+    assert rs_crafter_lock_from_node_mode(CrafterMode.LockUntilEmpty) == .UntilMachineEmpty
+
+    // 2. rs_crafter_apply_click rejects QuickCraft drag of a blank pattern into slots 0..9.
+    let cs: storage.ContainerSession = new_crafter_session(1u64, 0i32, 0i32, 0i32, 0i32)
+    cs.carried = dst_stack(RS_PATTERN, 2i32, 0u32)
+    let _ = rs_crafter_apply_click(mut cs, cs.screen_rev, -999i32, .QuickCraft, storage.QUICK_CRAFT_BEGIN_LEFT, dst_flags_ok())
+    let r_add: storage.ClickResult = rs_crafter_apply_click(mut cs, cs.screen_rev, 0i32, .QuickCraft, storage.QUICK_CRAFT_ADD_LEFT, dst_flags_ok())
+    assert r_add.status == .NoChange
+    assert storage.SlotStack.is_empty(storage.ContainerSession.get_slot(cs, 0u16))
+
+    // 3. AutocrafterManager rejects unbacked virtual slot clicks and handles u32::MAX scroll_row.
+    let acm: RsAutocrafterManagerState = RsAutocrafterManagerState.new()
+    let asess: storage.ContainerSession = new_autocrafter_manager_session(1u64, 0i32, 0i32, 0i32, 0i32)
+    asess.carried = dst_stack(RS_PATTERN, 1i32, 42u32)
+    let r_unb: storage.ClickResult = rs_acm_apply_click(acm, mut asess, asess.screen_rev, 0i32, .PickupLeft, 0i32, dst_flags_ok())
+    assert r_unb.status == .NoChange
+    assert asess.carried.count == 1i32
+    acm.scroll_row = 0xFFFF_FFFFu32
+    rs_acm_commit_window(asess, mut acm)
+    rs_acm_refresh_window(mut acm, mut asess)
+    assert acm.scroll_row == 0u32
+
+    // 4. PortableGrid same-tier swap (different meta_id), stale entries clear, non-disk unmount, negative charge.
+    let pg: RsPortableGridState = RsPortableGridState.new(false)
+    let ps: storage.ContainerSession = new_portable_grid_session(1u64, 0i32, 0i32, 0i32, 0i32)
+    let _: bool = storage.ContainerSession.set_slot(mut ps, 0u16, dst_stack(RS_ITEM_DISK_1K, 1i32, 1u32))
+    assert rs_portable_grid_sync_disk(mut pg, ps)
+    pg.entries.push(dst_entry(dst_ikey(1u32), 1u32, 10i64, "Iron"))
+    let _: bool = storage.ContainerSession.set_slot(mut ps, 0u16, dst_stack(RS_ITEM_DISK_1K, 1i32, 2u32))
+    assert rs_portable_grid_sync_disk(mut pg, ps)
+    assert pg.entries.len() == 0u64
+    let _: bool = storage.ContainerSession.set_slot(mut ps, 0u16, dst_stack(RS_SILICON, 1i32, 0u32))
+    assert rs_portable_grid_sync_disk(mut pg, ps)
+    assert !pg.disk_mounted
+    pg.energy = resource.I64_MIN
+    assert rs_portable_grid_charge(mut pg, 25i64) == 25i64
+    assert pg.energy == 25i64
+
+    // 5. Detector & Constructor reject invalid filter_key bits; Constructor refreshes fluid count & energy; Destructor clears fortune on silk.
+    let (_, dh): (net.SyncSchema, DetectorSync) = build_detector_sync_schema()?
+    let det_st: RsDetectorState = RsDetectorState.new()
+    assert !apply_detector_c2s_action(net.SyncAction { field_id: dh.filter_key.id, screen_rev: 0u32, value: .I64(-1i64) }, dh, mut det_st)
+    assert resource.key_is_empty(det_st.filter_key)
+
+    let con_st: RsConstructorState = RsConstructorState.new()
+    con_st.filter_key = dst_fkey(1u32)
+    con_st.action_mode = .PlaceFluid
+    let con_sess: storage.ContainerSession = new_constructor_session(1u64, 0i32, 0i32, 0i32, 0i32)
+    let _: bool = storage.ContainerSession.set_slot(mut con_sess, 1u16, dst_stack(RS_UPGRADE_AUTOCRAFTING, 1i32, 0u32))
+    let cplan: ConstructorPlan = ConstructorPlan.new_drop(0i32, 0i32, 0i32, 0i32, .North, dst_ikey(1u32), 64i64)
+    let _ = rs_constructor_apply(mut con_st, con_sess, mut cplan)
+    assert cplan.mode == .PlaceBlock && cplan.count == resource.FLUID_UNITS_PER_BUCKET
+    assert con_st.energy_drain == CONSTRUCTOR_BASE_ENERGY + RS_ENERGY_UPGRADE_AUTOCRAFTING
+
+    let dest_st: RsDestructorState = RsDestructorState.new()
+    let dest_sess: storage.ContainerSession = new_destructor_session(1u64, 0i32, 0i32, 0i32, 0i32)
+    let _: bool = storage.ContainerSession.set_slot(mut dest_sess, 9u16, dst_stack(RS_UPGRADE_SILK_TOUCH, 1i32, 0u32))
+    let _: bool = storage.ContainerSession.set_slot(mut dest_sess, 10u16, dst_stack(RS_UPGRADE_FORTUNE_3, 1i32, 0u32))
+    let dplan: DestructorPlan = DestructorPlan.new_break(0i32, 0i32, 0i32, 0i32, .North, resource.key_empty(), false, 0u8)
+    let _ = rs_destructor_apply(mut dest_st, dest_sess, mut dplan)
+    assert dplan.silk_touch && dplan.fortune_level == 0u8
+
+    // 6. rs_upgrades_from_session does not overflow u16 near 65535.
+    let up_oob: UpgradeSet = rs_upgrades_from_session(con_sess, 65535u16, 4u16)
+    assert up_oob == UpgradeSet.empty()
 }

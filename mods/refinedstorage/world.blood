@@ -529,6 +529,9 @@ pub fn RsNetworkGraph.nodes_connected(g: RsNetworkGraph, a: u32, b: u32) -> bool
         return true
     }
     let cc: u64 = g.comp_count.to_u64()
+    if ca.to_u64() >= cc || cb.to_u64() >= cc {
+        return false
+    }
     let vis: Vec<bool> = Vec.filled<bool>(cc, false)
     let q: Vec<u32> = Vec.new<u32>()
     vis[ca.to_u64()] = true
@@ -943,8 +946,10 @@ pub fn RsWorld.add_controller_energy(mut world: RsWorld, node_id: u32, amount: i
     if ci >= world.nodes.ctrl_energy.len() || world.nodes.ctrl_creative[ci] {
         return 0i64
     }
-    let cap: i64 = world.nodes.ctrl_capacity[ci]
-    let cur: i64 = world.nodes.ctrl_energy[ci]
+    let cap_raw: i64 = world.nodes.ctrl_capacity[ci]
+    let cap: i64 = if cap_raw < 0i64 { 0i64 } else { cap_raw }
+    let cur_raw: i64 = world.nodes.ctrl_energy[ci]
+    let cur: i64 = if cur_raw < 0i64 { 0i64 } else { cur_raw }
     let room: i64 = if cap > cur { cap - cur } else { 0i64 }
     let accept: i64 = min_i64(amount, room)
     world.nodes.ctrl_energy[ci] = cur + accept
@@ -1634,7 +1639,7 @@ pub fn RsWorld.step_controller_energy(mut world: RsWorld) -> bool {
             has_enabled = true
             if world.nodes.ctrl_creative[ci] {
                 has_creative = true
-            } else {
+            } else if world.nodes.ctrl_energy[ci] > 0i64 {
                 total_avail = resource.sat_add_i64(total_avail, world.nodes.ctrl_energy[ci])
             }
         }
@@ -1661,12 +1666,13 @@ pub fn RsWorld.step_controller_energy(mut world: RsWorld) -> bool {
             world.nodes.ctrl_drain_per_tick[ci] = 0i64
             world.nodes.ctrl_fill_stage[ci] = if ctrl_on { RS_CONTROLLER_MAX_STAGE } else { 0u8 }
         } else {
+            let avail_c: i64 = if world.nodes.ctrl_energy[ci] > 0i64 { world.nodes.ctrl_energy[ci] } else { 0i64 }
             let take: i64 = if ctrl_on && rem > 0i64 {
-                min_i64(rem, world.nodes.ctrl_energy[ci])
+                min_i64(rem, avail_c)
             } else {
                 0i64
             }
-            world.nodes.ctrl_energy[ci] -= take
+            world.nodes.ctrl_energy[ci] = avail_c - take
             rem -= take
             world.nodes.ctrl_drain_per_tick[ci] = take
             world.nodes.ctrl_fill_stage[ci] = controller_fill_stage(
@@ -1744,7 +1750,7 @@ priv fn rsw_step_controller_energy_graph(mut world: RsWorld) -> bool {
             } else {
                 let dem: i64 = world.graph.comp_demand[cu]
                 let has_cr: bool = world.graph.comp_creative_count[cu] > 0u32
-                let avail: i64 = world.nodes.ctrl_energy[k]
+                let avail: i64 = if world.nodes.ctrl_energy[k] > 0i64 { world.nodes.ctrl_energy[k] } else { 0i64 }
                 if has_cr {
                     world.nodes.ctrl_active[k] = true
                     world.nodes.ctrl_drain_per_tick[k] = 0i64
@@ -1752,8 +1758,8 @@ priv fn rsw_step_controller_energy_graph(mut world: RsWorld) -> bool {
                     world.graph.comp_powered[cu] = true
                     world.graph.comp_status[cu] = RsComponentStatus.Online
                     any_online = true
-                } else if avail >= dem && (dem > 0i64 || avail > 0i64) {
-                    world.nodes.ctrl_energy[k] -= dem
+                } else if dem >= 0i64 && avail >= dem && (dem > 0i64 || avail > 0i64) {
+                    world.nodes.ctrl_energy[k] = avail - dem
                     world.nodes.ctrl_active[k] = true
                     world.nodes.ctrl_drain_per_tick[k] = dem
                     world.nodes.ctrl_fill_stage[k] = controller_fill_stage(
@@ -1792,6 +1798,28 @@ priv fn rsw_step_controller_energy_graph(mut world: RsWorld) -> bool {
             }
         }
         ci += 1u64
+    }
+
+    // Keep bridge.active in sync with resolved runtime power (prevents stale active bridges on depletion).
+    let b_sync: u64 = 0u64
+    while b_sync < world.graph.bridges.len() {
+        let br: RsGraphBridge = world.graph.bridges[b_sync]
+        let su: u64 = br.src_comp.to_u64()
+        let du: u64 = br.dst_comp.to_u64()
+        let src_ok: bool = su < cc && world.graph.comp_powered[su] && !world.graph.comp_conflict[su]
+        let want_b: bool = if !src_ok {
+            false
+        } else if br.is_wireless {
+            du < cc && !world.graph.comp_conflict[du]
+        } else {
+            let io_req: u8 = RS_RELAY_FLAG_INPUT | RS_RELAY_FLAG_OUTPUT
+            (br.flags & io_req) == io_req
+        }
+        if br.active != want_b {
+            br.active = want_b
+            world.graph.bridges[b_sync] = br
+        }
+        b_sync += 1u64
     }
 
     ni = 0u64
@@ -1842,17 +1870,22 @@ priv fn sync_external_record(
     }
     let slots: u64 = resource.Inventory.slot_count(inv)
     let entries: Vec<(u64, i64)> = Vec.with_capacity<(u64, i64)>(slots)
+    let cap_sum: i64 = 0i64
     let s: u64 = 0u64
     while s < slots {
+        cap_sum = resource.sat_add_i64(cap_sum, resource.Inventory.get_slot_limit(inv, s))
         let st: resource.ResourceStack = resource.Inventory.get(inv, s)
         if !resource.stack_is_empty(st) {
             entries.push((st.key.bits, st.amount))
         }
         s += 1u64
     }
+    let sid: u32 = nodes.ext_source_id[ei]
+    if find_ext_source_idx(net, sid) is .Some(si) {
+        net.ext_sources[si].capacity = cap_sum
+    }
     let gen: u32 = wrap_inc_u32(nodes.ext_sync_gen[ei])
     nodes.ext_sync_gen[ei] = gen
-    let sid: u32 = nodes.ext_source_id[ei]
     let _: bool = storage.StorageNetwork.sync_external(mut net, sid, gen, entries.view_of())
     nodes.ext_last_rev[ei] = rev
     nodes.ext_synced[ei] = true
@@ -2081,6 +2114,7 @@ pub fn RsWorld.step_io_nodes(
         return 0i64
     }
     let _: u32 = RsWorld.sync_external_storages(mut world, ext_invs)
+    flush_all_external(mut world.storage, mut world.nodes, mut world.overflow_items, mut ext_invs)
     let total_moved: i64 = 0i64
     let empty_tags: [u32; 1] = [0u32; 1]
 
@@ -2168,6 +2202,12 @@ pub fn RsWorld.step_io_nodes(
                                         if up.void_upgrade {
                                             voided_imp = leftover
                                         } else {
+                                            flush_all_external(
+                                                mut world.storage,
+                                                mut world.nodes,
+                                                mut world.overflow_items,
+                                                mut ext_invs,
+                                            )
                                             let put_back: i64 = resource.Inventory.insert(
                                                 mut ext_invs[inv_idx],
                                                 pulled.key,
@@ -2190,8 +2230,8 @@ pub fn RsWorld.step_io_nodes(
                                         }
                                     }
                                     let net_moved: i64 = arrived + acc + voided_imp
-                                    moved += net_moved
-                                    total_moved += net_moved
+                                    moved = resource.sat_add_i64(moved, net_moved)
+                                    total_moved = resource.sat_add_i64(total_moved, net_moved)
                                     budget -= net_moved
                                     flush_all_external(
                                         mut world.storage,
@@ -2301,7 +2341,7 @@ pub fn RsWorld.step_io_nodes(
                                             ext_invs[inv_idx],
                                         )
                                         if put < taken {
-                                            insert_or_overflow(
+                                            insert_or_overflow_no_void(
                                                 mut world.storage,
                                                 mut world.overflow_items,
                                                 key,
@@ -2314,8 +2354,8 @@ pub fn RsWorld.step_io_nodes(
                                                 mut ext_invs,
                                             )
                                         }
-                                        moved += put
-                                        total_moved += put
+                                        moved = resource.sat_add_i64(moved, put)
+                                        total_moved = resource.sat_add_i64(total_moved, put)
                                         budget -= put
                                     }
                                     if avail < room
@@ -2413,7 +2453,7 @@ pub fn RsWorld.step_io_nodes(
                                     }
                                 }
                             }
-                            total_moved += arrived + stored_if
+                            total_moved = resource.sat_add_i64(total_moved, resource.sat_add_i64(arrived, stored_if))
                         }
                     }
                 }
@@ -2462,14 +2502,14 @@ pub fn RsWorld.step_io_nodes(
                                         false,
                                     )
                                     if put < taken {
-                                        insert_or_overflow(
+                                        insert_or_overflow_no_void(
                                             mut world.storage,
                                             mut world.overflow_items,
                                             want_st.key,
                                             taken - put,
                                         )
                                     }
-                                    total_moved += put
+                                    total_moved = resource.sat_add_i64(total_moved, put)
                                 }
                                 let if_up: UpgradeSet = world.nodes.upgrades[nid.to_u64()]
                                 if taken < room
@@ -2503,7 +2543,7 @@ pub fn RsWorld.step_io_nodes(
     while ci < ctor_n {
         let entry: (u32, ConstructorPlan) = world.ctor_plans[ci]
         let moved_c: i64 = rsw_step_constructor_into_world(mut world, entry.0, entry.1)
-        total_moved += moved_c
+        total_moved = resource.sat_add_i64(total_moved, moved_c)
         ci += 1u64
     }
 
@@ -2675,10 +2715,10 @@ pub fn RsWorld.step_constructor_plans(
         let plan: ConstructorPlan = plans[i]
         if RsNodePool.find_at(world.nodes, plan.dim, plan.x, plan.y, plan.z) is .Some(nid) {
             if nid.to_u64() < world.nodes.kinds.len() && world.nodes.kinds[nid.to_u64()] == RsNodeKind.Constructor {
-                total += RsWorld.step_constructor_node(mut world, nid, plan, mut emitted)
+                total = resource.sat_add_i64(total, RsWorld.step_constructor_node(mut world, nid, plan, mut emitted))
             }
         } else if rsw_execute_constructor_extract_and_craft(mut world, plan, false) is .Some(em) {
-            total += em.count
+            total = resource.sat_add_i64(total, em.count)
             emitted.push(em)
         }
         i += 1u64
@@ -3017,6 +3057,9 @@ priv fn rsw_remap_task_recipe_indices(mut world: RsWorld) {
             if craft.RecipeIndex.find_by_id(world.network_patterns, stp.recipe_id) is .Some(new_idx) {
                 stp.recipe_idx = new_idx
                 world.active_tasks[ti].steps[si] = stp
+            } else {
+                stp.recipe_idx = RS_NO_PAYLOAD
+                world.active_tasks[ti].steps[si] = stp
             }
             si += 1u64
         }
@@ -3178,10 +3221,11 @@ pub fn RsWorld.reserve_autocraft_plan(
     let i: u64 = 0u64
     while i < rn {
         let entry: (u64, i64) = plan.reserved_base[i]
-        if entry.1 > 0i64 {
-            stacks.push(resource.stack_new(resource.key_from_bits(entry.0), entry.1))
-            copy_res.push(entry)
+        if entry.1 <= 0i64 || !resource.key_is_valid(resource.key_from_bits(entry.0)) {
+            return false
         }
+        stacks.push(resource.stack_new(resource.key_from_bits(entry.0), entry.1))
+        copy_res.push(entry)
         i += 1u64
     }
     if stacks.len() > 0u64 {
@@ -3231,6 +3275,17 @@ priv fn find_matching_reservation(world: RsWorld, plan: craft.CraftPlan) -> Opti
     .None
 }
 
+priv fn unreserve_clamped(mut net: storage.StorageNetwork, rk: resource.ResourceKey, want: i64) {
+    if want <= 0i64 || !resource.key_is_valid(rk) {
+        return
+    }
+    let cur: i64 = resource.StorageLedger.reserved_of(net.view, rk)
+    let rel: i64 = min_i64(want, cur)
+    if rel > 0i64 {
+        let _: bool = storage.StorageNetwork.unreserve(mut net, rk, rel)
+    }
+}
+
 /// Releases an unstarted pending reservation created by `request_autocraft`, returning `true`
 /// if a matching reservation was found and unlocked.
 pub fn RsWorld.release_autocraft_plan(mut world: RsWorld, plan: craft.CraftPlan) -> bool {
@@ -3243,7 +3298,7 @@ pub fn RsWorld.release_autocraft_plan(mut world: RsWorld, plan: craft.CraftPlan)
     let i: u64 = 0u64
     while i < pr.reserved.len() {
         let rk: resource.ResourceKey = resource.key_from_bits(pr.reserved[i].0)
-        let _: bool = storage.StorageNetwork.unreserve(mut world.storage, rk, pr.reserved[i].1)
+        unreserve_clamped(mut world.storage, rk, pr.reserved[i].1)
         i += 1u64
     }
     true
@@ -3300,56 +3355,102 @@ priv fn recipe_guaranteed_out_per(recipes: craft.RecipeIndex, recipe_idx: u32, k
     if total > 0i64 { total } else { 1i64 }
 }
 
+priv fn rsw_find_active_recipe_idx(world: RsWorld, recipe_id: u32) -> Option<u32> {
+    if world.network_patterns_ready {
+        craft.RecipeIndex.find_by_id(world.network_patterns, recipe_id)
+    } else {
+        craft.RecipeIndex.find_by_id(world.recipes, recipe_id)
+    }
+}
+
+priv fn rsw_active_step_matches(world: RsWorld, stp: craft.CraftStep) -> bool {
+    if stp.count <= 0i64 || stp.recipe_idx == RS_NO_PAYLOAD {
+        return false
+    }
+    let ri: u64 = stp.recipe_idx.to_u64()
+    if world.network_patterns_ready {
+        ri < world.network_patterns.recipes.len() && world.network_patterns.recipes[ri].id == stp.recipe_id
+    } else {
+        ri < world.recipes.recipes.len() && world.recipes.recipes[ri].id == stp.recipe_id
+    }
+}
+
 priv fn start_autocraft_inner(
     mut world: RsWorld,
     plan: craft.CraftPlan,
     start_immediately: bool,
 ) -> Option<u32> {
-    if !plan.ok || plan.steps.len() == 0u64 {
+    if !plan.ok {
         return .None
     }
+    if plan.steps.len() == 0u64 {
+        let _: bool = RsWorld.release_autocraft_plan(mut world, plan)
+        return .None
+    }
+    if world.network_patterns_ready && world.nodes.patterns_dirty && !world.np_from_external {
+        let _: u32 = RsWorld.rebuild_network_patterns(mut world)
+    }
+    let rbi: u64 = 0u64
+    while rbi < plan.reserved_base.len() {
+        let e: (u64, i64) = plan.reserved_base[rbi]
+        if e.1 <= 0i64 || !resource.key_is_valid(resource.key_from_bits(e.0)) {
+            let _: bool = RsWorld.release_autocraft_plan(mut world, plan)
+            return .None
+        }
+        rbi += 1u64
+    }
+
+    // Build and validate/remap the task BEFORE unreserving or extracting from storage so a
+    // failed plan can never void extracted reserved_base items or execute a stale recipe_idx.
     let last_step: craft.CraftStep = plan.steps[plan.steps.len() - 1u64]
     let target_key: u64 = last_step.output_key
+    let last_ridx: u32 = match rsw_find_active_recipe_idx(world, last_step.recipe_id) {
+        .Some(ri) => ri,
+        .None => {
+            let _: bool = RsWorld.release_autocraft_plan(mut world, plan)
+            return .None
+        },
+    }
     let per: i64 = if world.network_patterns_ready {
-        recipe_guaranteed_out_per(world.network_patterns, last_step.recipe_idx, target_key)
+        recipe_guaranteed_out_per(world.network_patterns, last_ridx, target_key)
     } else {
-        recipe_guaranteed_out_per(world.recipes, last_step.recipe_idx, target_key)
+        recipe_guaranteed_out_per(world.recipes, last_ridx, target_key)
     }
     let target_count: i64 = resource.sat_mul_i64(last_step.count, per)
-
-    if find_matching_reservation(world, plan) is .Some(ridx) {
-        if take_reservation_at(mut world.pending_reservations, ridx) is .Some(pr) {
-            target_key = pr.target_key
-            target_count = pr.target_count
-            let i: u64 = 0u64
-            while i < pr.reserved.len() {
-                let rk: resource.ResourceKey = resource.key_from_bits(pr.reserved[i].0)
-                let _: bool = storage.StorageNetwork.unreserve(
-                    mut world.storage,
-                    rk,
-                    pr.reserved[i].1,
-                )
-                i += 1u64
-            }
-        }
+    if find_matching_reservation(world, plan) is .Some(peek_idx) {
+        target_key = world.pending_reservations[peek_idx].target_key
+        target_count = world.pending_reservations[peek_idx].target_count
     }
-    if !extract_all_atomic(mut world.storage, mut world.overflow_items, plan.reserved_base.view_of()) {
+    if target_count <= 0i64 {
+        let _: bool = RsWorld.release_autocraft_plan(mut world, plan)
         return .None
     }
 
     let task: craft.CraftTask = craft.CraftTask.from_plan(plan, target_key, target_count)
     if task.state != craft.TaskState.Pending {
-        let refund: Vec<(u64, i64)> = craft.CraftTask.cancel(mut task)
-        let ri: u64 = 0u64
-        while ri < refund.len() {
-            insert_or_overflow_no_void(
-                mut world.storage,
-                mut world.overflow_items,
-                resource.key_from_bits(refund[ri].0),
-                refund[ri].1,
-            )
-            ri += 1u64
+        let _: bool = RsWorld.release_autocraft_plan(mut world, plan)
+        return .None
+    }
+    let si_chk: u64 = 0u64
+    while si_chk < task.steps.len() {
+        let stp: craft.CraftStep = task.steps[si_chk]
+        if stp.count <= 0i64 {
+            let _: bool = RsWorld.release_autocraft_plan(mut world, plan)
+            return .None
         }
+        let .Some(mapped_idx) = rsw_find_active_recipe_idx(world, stp.recipe_id) else {
+            let _: bool = RsWorld.release_autocraft_plan(mut world, plan)
+            return .None
+        }
+        if mapped_idx != stp.recipe_idx {
+            stp.recipe_idx = mapped_idx
+            task.steps[si_chk] = stp
+        }
+        si_chk += 1u64
+    }
+
+    let _: bool = RsWorld.release_autocraft_plan(mut world, plan)
+    if !extract_all_atomic(mut world.storage, mut world.overflow_items, plan.reserved_base.view_of()) {
         return .None
     }
     let should_start: bool = start_immediately
@@ -3371,8 +3472,16 @@ priv fn start_autocraft_inner(
             return .None
         }
     }
-    let tid: u32 = world.next_task_id
-    world.next_task_id = wrap_inc_u32(world.next_task_id)
+    let tid: u32 = if world.next_task_id == 0u32 { 1u32 } else { world.next_task_id }
+    let probes: u64 = 0u64
+    while RsWorld.find_task_index(world, tid).is_some() && probes <= world.task_ids.len() {
+        tid = wrap_inc_u32(tid)
+        if tid == 0u32 {
+            tid = 1u32
+        }
+        probes += 1u64
+    }
+    world.next_task_id = wrap_inc_u32(tid)
     if world.next_task_id == 0u32 {
         world.next_task_id = 1u32
     }
@@ -3651,6 +3760,29 @@ priv fn rsw_step_pending_total(world: RsWorld, task_id: u32, step_idx: u32) -> i
     total
 }
 
+/// Returns the remaining awaited output units for `(task_id, step_idx, key_bits)` across in-flight crafters.
+priv fn rsw_step_pending_for(world: RsWorld, task_id: u32, step_idx: u32, key_bits: u64) -> i64 {
+    let total: i64 = 0i64
+    let i: u64 = 0u64
+    while i < world.crafter_inflight.len() {
+        if world.crafter_inflight[i].task_id == task_id
+            && world.crafter_inflight[i].step_idx == step_idx
+        {
+            let j: u64 = 0u64
+            while j < world.crafter_inflight[i].pending.len() {
+                if world.crafter_inflight[i].pending[j].0 == key_bits
+                    && world.crafter_inflight[i].pending[j].1 > 0i64
+                {
+                    total = resource.sat_add_i64(total, world.crafter_inflight[i].pending[j].1)
+                }
+                j += 1u64
+            }
+        }
+        i += 1u64
+    }
+    total
+}
+
 /// Returns `true` if the Crafter at `node_id` is currently blocked by its lock mode or an
 /// active `UntilOutputsReceived` lock.
 pub fn RsWorld.is_crafter_locked(world: RsWorld, node_id: u32) -> bool {
@@ -3731,11 +3863,30 @@ pub fn RsWorld.crafter_resolved_recipe_id(world: RsWorld, crafter_idx: u64, slot
 priv fn step_inputs_ready(task: craft.CraftTask, step: craft.CraftStep) -> bool {
     let lo: u64 = step.in_off.to_u64()
     let hi: u64 = lo + step.in_len.to_u64()
+    if hi > task.step_inputs.len() {
+        return false
+    }
     let i: u64 = lo
     while i < hi {
         let req: (u64, i64) = task.step_inputs[i]
-        if craft.CraftTask.buffer_of(task, req.0) < req.1 {
+        if req.1 < 0i64 {
             return false
+        }
+        if req.1 > 0i64 {
+            let need_total: i64 = 0i64
+            let j: u64 = lo
+            while j < hi {
+                if task.step_inputs[j].0 == req.0 && task.step_inputs[j].1 > 0i64 {
+                    let .Some(nv) = resource.checked_add_i64(need_total, task.step_inputs[j].1) else {
+                        return false
+                    }
+                    need_total = nv
+                }
+                j += 1u64
+            }
+            if craft.CraftTask.buffer_of(task, req.0) < need_total {
+                return false
+            }
         }
         i += 1u64
     }
@@ -3847,6 +3998,9 @@ priv fn step_autocrafts_core(
     if !world.network_active {
         return 0u32
     }
+    if world.network_patterns_ready && world.nodes.patterns_dirty && !world.np_from_external {
+        let _: u32 = RsWorld.rebuild_network_patterns(mut world)
+    }
     promote_queued_tasks(mut world)
     let total_progressed: u32 = 0u32
     let cn_total: u64 = world.nodes.crafter_node.len()
@@ -3900,7 +4054,7 @@ priv fn step_autocrafts_core(
                 if world.active_tasks[ti].step_state[si] == STEP_QUEUED {
                     let stp: craft.CraftStep = world.active_tasks[ti].steps[si]
                     let picked: Option<u32> = .None
-                    if step_inputs_ready(world.active_tasks[ti], stp) {
+                    if rsw_active_step_matches(world, stp) && step_inputs_ready(world.active_tasks[ti], stp) {
                         let best_prio: i32 = std.i32.MIN
                         let has_best: bool = false
                         let best_ci: u64 = 0u64
@@ -3909,9 +4063,14 @@ priv fn step_autocrafts_core(
                             let pace_ok: bool = ready_by_pace[ci]
                             if pace_ok && world.crafter_speed_pacing {
                                 let cnid: u32 = world.nodes.crafter_node[ci]
-                                let cap_s: u32 = crafter_steps_per_pulse(world.nodes.upgrades[cnid.to_u64()])
-                                if used_steps_this_tick[ci] >= cap_s {
+                                let cnu: u64 = cnid.to_u64()
+                                if cnu >= world.nodes.upgrades.len() {
                                     pace_ok = false
+                                } else {
+                                    let cap_s: u32 = crafter_steps_per_pulse(world.nodes.upgrades[cnu])
+                                    if used_steps_this_tick[ci] >= cap_s {
+                                        pace_ok = false
+                                    }
                                 }
                             }
                             if pace_ok
@@ -4068,6 +4227,9 @@ priv fn step_autocrafts_core(
                         } else {
                             // Step did not execute (e.g. input consumed by an earlier step in this pass).
                             claimed_this_tick[ci] = false
+                            if used_steps_this_tick[ci] > 0u32 {
+                                used_steps_this_tick[ci] -= 1u32
+                            }
                         }
                     }
                     si += 1u64
@@ -4100,7 +4262,7 @@ priv fn step_autocrafts_core(
 }
 
 /// Dispatches ready internal and external processing autocraft steps to matching Crafters
-/// (respecting all 5 `CrafterMode` lock policies), promotes queued FIFO tasks, deposits completed
+/// (respecting all 6 `CrafterMode` lock policies), promotes queued FIFO tasks, deposits completed
 /// task outputs into `world.storage` (without voiding), and records external processing dispatches
 /// in `world.dispatched_items`.
 ///
@@ -4148,7 +4310,8 @@ priv fn deduct_inflight_arrival(
             let empty_after: bool = false
             while j < world.crafter_inflight[i].pending.len() && rem > 0i64 {
                 if world.crafter_inflight[i].pending[j].0 == key_bits {
-                    let need: i64 = world.crafter_inflight[i].pending[j].1
+                    let need_raw: i64 = world.crafter_inflight[i].pending[j].1
+                    let need: i64 = if need_raw > 0i64 { need_raw } else { 0i64 }
                     let take: i64 = min_i64(rem, need)
                     rem -= take
                     let left: i64 = need - take
@@ -4871,7 +5034,12 @@ priv fn read_pairs(p: [u8], mut pos: u64) -> Vec<(u64, i64)> fails { save.SaveEr
 /// discriminants, and trailing bytes via `save.SaveError`. Callers should reload static recipe
 /// and tag registries (`recipes` / `tags`) after decoding.
 pub fn RsWorld.decode_state(raw: [u8], max_bytes: u32) -> RsWorld fails { save.SaveError } {
-    let blob: save.DecodedBlob = save.decode_blob(raw, max_bytes)?
+    let budget: u32 = max_bytes
+    decode_rs_world_state_budgeted(raw, mut budget)?
+}
+
+priv fn decode_rs_world_state_budgeted(raw: [u8], mut budget: u32) -> RsWorld fails { save.SaveError } {
+    let blob: save.DecodedBlob = save.decode_blob(raw, budget)?
     if blob.schema_hash != RS_STATE_SCHEMA_HASH {
         fail save.SaveError.BadMagic
     }
@@ -4927,6 +5095,8 @@ pub fn RsWorld.decode_state(raw: [u8], max_bytes: u32) -> RsWorld fails { save.S
     }
 
     // Mounted disks (preserve serialized `mount_seq` for exact routing order and re-encoding).
+    let p_len_u32: u32 = p.len().to_u32()
+    let disk_budget: u32 = if budget > p_len_u32 { budget - p_len_u32 } else { 0u32 }
     let .Some(dn_u32) = prim.read_u32_le(p, pos) else { fail save.SaveError.Truncated }
     pos += 4u64
     let dn: u64 = dn_u32.to_u64()
@@ -4936,7 +5106,13 @@ pub fn RsWorld.decode_state(raw: [u8], max_bytes: u32) -> RsWorld fails { save.S
         pos += 4u64
         let dlen: u64 = dlen_u32.to_u64()
         need_bytes(p, pos, dlen)?
-        let disk: storage.StorageDisk = storage.decode_disk_mrsd1(p[pos..pos + dlen], max_bytes)?
+        let dslice: [u8] = p[pos..pos + dlen]
+        let dhdr: save.BlobFrame = save.inspect_blob(dslice)?
+        if dhdr.raw_len > disk_budget {
+            fail save.SaveError.TooLarge
+        }
+        let disk: storage.StorageDisk = storage.decode_disk_mrsd1(dslice, disk_budget)?
+        disk_budget -= dhdr.raw_len
         pos += dlen
         world.storage.disks.push(move disk)
         i += 1u64
@@ -5135,13 +5311,22 @@ pub fn RsWorld.decode_state(raw: [u8], max_bytes: u32) -> RsWorld fails { save.S
         world.nodes.ext_last_rev.push(0u64)
         world.nodes.ext_sync_gen.push(0u32)
         world.nodes.ext_synced.push(false)
-        let assigned: u32 = storage.StorageNetwork.mount_external(mut world.storage, sid, prio, mode)
-        ensure_monotonic_mount_seq(
-            mut world.storage,
-            true,
-            world.storage.ext_sources.len() - 1u64,
-            assigned,
-        )
+        let nu: u64 = nid.to_u64()
+        if nu < world.nodes.alive.len()
+            && world.nodes.alive[nu]
+            && world.nodes.kinds[nu] == RsNodeKind.ExternalStorage
+            && sid != RS_NO_PAYLOAD
+            && find_ext_source_idx(world.storage, sid).is_none()
+        {
+            let esrc: storage.ExternalSource = storage.ExternalSource.with_capacity(sid, prio, mode, 0i64, 0u64)
+            let assigned: u32 = storage.StorageNetwork.mount_external_source(mut world.storage, move esrc)
+            ensure_monotonic_mount_seq(
+                mut world.storage,
+                true,
+                world.storage.ext_sources.len() - 1u64,
+                assigned,
+            )
+        }
         i += 1u64
     }
 
@@ -5267,25 +5452,38 @@ pub fn RsWorld.decode_state(raw: [u8], max_bytes: u32) -> RsWorld fails { save.S
         let res: Vec<(u64, i64)> = read_pairs(p, mut pos)?
         let stacks: Vec<resource.ResourceStack> = Vec.with_capacity<resource.ResourceStack>(res.len())
         let ri: u64 = 0u64
+        let valid_res: bool = true
         while ri < res.len() {
-            stacks.push(resource.stack_new(resource.key_from_bits(res[ri].0), res[ri].1))
+            let rk: resource.ResourceKey = resource.key_from_bits(res[ri].0)
+            if res[ri].1 <= 0i64 || !resource.key_is_valid(rk) {
+                valid_res = false
+                break
+            }
+            stacks.push(resource.stack_new(rk, res[ri].1))
             ri += 1u64
         }
-        if stacks.len() > 0u64 {
-            let _: bool = resource.StorageLedger.reserve_all(
-                mut world.storage.view,
-                stacks.view_of(),
-            )
-            keep_view_deltas_bounded(mut world.storage)
+        if valid_res {
+            let locked: bool = if stacks.len() > 0u64 {
+                let ok: bool = resource.StorageLedger.reserve_all(
+                    mut world.storage.view,
+                    stacks.view_of(),
+                )
+                keep_view_deltas_bounded(mut world.storage)
+                ok
+            } else {
+                true
+            }
+            if locked {
+                world.pending_reservations.push(PendingReservation {
+                    target_key: tkey
+                    target_count: tcnt
+                    step_count: sc
+                    total_energy: teng
+                    last_output_key: lout
+                    reserved: move res
+                })
+            }
         }
-        world.pending_reservations.push(PendingReservation {
-            target_key: tkey
-            target_count: tcnt
-            step_count: sc
-            total_energy: teng
-            last_output_key: lout
-            reserved: move res
-        })
         i += 1u64
     }
 
@@ -5357,6 +5555,7 @@ pub fn RsWorld.decode_state(raw: [u8], max_bytes: u32) -> RsWorld fails { save.S
     if pos != p.len() {
         fail save.SaveError.BadHeader
     }
+    budget = disk_budget
     rebuild_task_queue(mut world)
     RsNodePool.sync_spatial(mut world.nodes)
     world
@@ -5383,7 +5582,7 @@ priv fn rsw_filter_is_default(f: resource.ResourceFilter) -> bool {
         && !f.match_meta
         && !f.match_kind
         && f.kind_mask == storage.KIND_MASK_ALL
-        && f.min_amount == 1i64
+        && f.min_amount == 0i64
         && f.max_amount == resource.I64_MAX
         && f.keys.len() == 0u64
         && f.tag_ids.len() == 0u64
@@ -6132,11 +6331,17 @@ priv fn rsw_decode_node_mtlv(nr_in: save.SaveReader, mut pool: RsNodePool) fails
 /// populating `world.nodes.spatial` and `world.nodes.ports` and deterministically rebuilding
 /// all 6-way dye-isolated `connect_masks`. Unknown tags are skipped for forward compatibility.
 pub fn decode_rs_world_mtlv(r_in: save.SaveReader, max_bytes: u32) -> RsWorld fails { save.SaveError } {
+    let budget: u32 = max_bytes
+    decode_rs_world_mtlv_budgeted(r_in, mut budget)?
+}
+
+priv fn decode_rs_world_mtlv_budgeted(r_in: save.SaveReader, mut disk_budget: u32) -> RsWorld fails { save.SaveError } {
     let r: save.SaveReader = r_in
     let world: RsWorld = RsWorld.new()
     let has_disks: bool = false
     let ext_voids: Vec<bool> = Vec.new<bool>()
     let ext_filters: Vec<resource.ResourceFilter> = Vec.new<resource.ResourceFilter>()
+    let deferred_res: Vec<PendingReservation> = Vec.new<PendingReservation>()
     loop {
         let .Some(f) = save.SaveReader.next_field(mut r) else { break }
         if f.tag == 1u16 {
@@ -6150,7 +6355,7 @@ pub fn decode_rs_world_mtlv(r_in: save.SaveReader, max_bytes: u32) -> RsWorld fa
             world.network_active = v
         } else if f.tag == 4u16 {
             let .Some(v) = save.SaveReader.read_u32(r, f) else { fail save.SaveError.BadHeader }
-            world.next_task_id = v
+            world.next_task_id = if v == 0u32 { 1u32 } else { v }
         } else if f.tag == 5u16 {
             let .Some(pol) = save.SaveReader.read_u8(r, f) else { fail save.SaveError.BadHeader }
             if pol == 0u8 {
@@ -6162,7 +6367,12 @@ pub fn decode_rs_world_mtlv(r_in: save.SaveReader, max_bytes: u32) -> RsWorld fa
             }
         } else if f.tag == 6u16 {
             let .Some(db) = save.SaveReader.read_bytes(r, f) else { fail save.SaveError.BadHeader }
-            let disk: storage.StorageDisk = storage.decode_disk_mrsd1(db, max_bytes)?
+            let dhdr: save.BlobFrame = save.inspect_blob(db)?
+            if dhdr.raw_len > disk_budget {
+                fail save.SaveError.TooLarge
+            }
+            let disk: storage.StorageDisk = storage.decode_disk_mrsd1(db, disk_budget)?
+            disk_budget -= dhdr.raw_len
             world.storage.disks.push(move disk)
             has_disks = true
         } else if f.tag == 7u16 {
@@ -6359,7 +6569,7 @@ pub fn decode_rs_world_mtlv(r_in: save.SaveReader, max_bytes: u32) -> RsWorld fa
                 let .Some(ilen) = prim.read_u16_le(sb, spos) else { fail save.SaveError.Truncated }
                 spos += 2u64
                 let st_b: u8 = read_u8(sb, mut spos)?
-                if st_b > STEP_HOLD { fail save.SaveError.BadHeader }
+                if st_b > STEP_DONE { fail save.SaveError.BadHeader }
                 steps.push(craft.CraftStep {
                     recipe_idx: ridx
                     recipe_id: rid
@@ -6410,17 +6620,7 @@ pub fn decode_rs_world_mtlv(r_in: save.SaveReader, max_bytes: u32) -> RsWorld fa
             let lout: u64 = save.SaveReader.get_optional_u64(pr, 5u16) ?? 0u64
             let .Some(rv) = save.SaveReader.get_optional_bytes(pr, 6u16) else { fail save.SaveError.BadHeader }
             let res: Vec<(u64, i64)> = rsw_unpack_pairs(rv)?
-            let stacks: Vec<resource.ResourceStack> = Vec.with_capacity<resource.ResourceStack>(res.len())
-            let ri: u64 = 0u64
-            while ri < res.len() {
-                stacks.push(resource.stack_new(resource.key_from_bits(res[ri].0), res[ri].1))
-                ri += 1u64
-            }
-            if stacks.len() > 0u64 {
-                let _: bool = resource.StorageLedger.reserve_all(mut world.storage.view, stacks.view_of())
-                keep_view_deltas_bounded(mut world.storage)
-            }
-            world.pending_reservations.push(PendingReservation {
+            deferred_res.push(PendingReservation {
                 target_key: tkey
                 target_count: tcnt
                 step_count: sc
@@ -6482,47 +6682,97 @@ pub fn decode_rs_world_mtlv(r_in: save.SaveReader, max_bytes: u32) -> RsWorld fa
     }
     let ei: u64 = 0u64
     while ei < world.nodes.ext_node.len() {
-        let assigned: u32 = storage.StorageNetwork.mount_external(
-            mut world.storage,
-            world.nodes.ext_source_id[ei],
-            world.nodes.ext_priorities[ei],
-            world.nodes.ext_access_mode[ei],
-        )
-        let sidx: u64 = world.storage.ext_sources.len() - 1u64
-        if ei < ext_voids.len() {
-            world.storage.ext_sources[sidx].void_excess = ext_voids[ei]
+        let nid: u32 = world.nodes.ext_node[ei]
+        let nu: u64 = nid.to_u64()
+        let sid: u32 = world.nodes.ext_source_id[ei]
+        if nu < world.nodes.alive.len()
+            && world.nodes.alive[nu]
+            && world.nodes.kinds[nu] == RsNodeKind.ExternalStorage
+            && sid != RS_NO_PAYLOAD
+            && find_ext_source_idx(world.storage, sid).is_none()
+        {
+            let esrc: storage.ExternalSource = storage.ExternalSource.with_capacity(
+                sid,
+                world.nodes.ext_priorities[ei],
+                world.nodes.ext_access_mode[ei],
+                0i64,
+                0u64,
+            )
+            let assigned: u32 = storage.StorageNetwork.mount_external_source(mut world.storage, move esrc)
+            let sidx: u64 = world.storage.ext_sources.len() - 1u64
+            if ei < ext_voids.len() {
+                world.storage.ext_sources[sidx].void_excess = ext_voids[ei]
+            }
+            if ei < ext_filters.len() {
+                let fc: resource.ResourceFilter = resource.ResourceFilter.new(ext_filters[ei].mode)
+                fc.match_meta = ext_filters[ei].match_meta
+                fc.match_kind = ext_filters[ei].match_kind
+                fc.kind_mask = ext_filters[ei].kind_mask
+                fc.min_amount = ext_filters[ei].min_amount
+                fc.max_amount = ext_filters[ei].max_amount
+                let ki: u64 = 0u64
+                while ki < ext_filters[ei].keys.len() {
+                    resource.ResourceFilter.add_key(mut fc, ext_filters[ei].keys[ki])
+                    ki += 1u64
+                }
+                ki = 0u64
+                while ki < ext_filters[ei].tag_ids.len() {
+                    resource.ResourceFilter.add_tag(mut fc, ext_filters[ei].tag_ids[ki])
+                    ki += 1u64
+                }
+                ki = 0u64
+                while ki < ext_filters[ei].mod_ids.len() {
+                    resource.ResourceFilter.add_mod(mut fc, ext_filters[ei].mod_ids[ki])
+                    ki += 1u64
+                }
+                world.storage.ext_sources[sidx].filter = move fc
+            }
+            ensure_monotonic_mount_seq(
+                mut world.storage,
+                true,
+                sidx,
+                assigned,
+            )
         }
-        if ei < ext_filters.len() {
-            let fc: resource.ResourceFilter = resource.ResourceFilter.new(ext_filters[ei].mode)
-            fc.match_meta = ext_filters[ei].match_meta
-            fc.match_kind = ext_filters[ei].match_kind
-            fc.kind_mask = ext_filters[ei].kind_mask
-            fc.min_amount = ext_filters[ei].min_amount
-            fc.max_amount = ext_filters[ei].max_amount
-            let ki: u64 = 0u64
-            while ki < ext_filters[ei].keys.len() {
-                resource.ResourceFilter.add_key(mut fc, ext_filters[ei].keys[ki])
-                ki += 1u64
-            }
-            ki = 0u64
-            while ki < ext_filters[ei].tag_ids.len() {
-                resource.ResourceFilter.add_tag(mut fc, ext_filters[ei].tag_ids[ki])
-                ki += 1u64
-            }
-            ki = 0u64
-            while ki < ext_filters[ei].mod_ids.len() {
-                resource.ResourceFilter.add_mod(mut fc, ext_filters[ei].mod_ids[ki])
-                ki += 1u64
-            }
-            world.storage.ext_sources[sidx].filter = move fc
-        }
-        ensure_monotonic_mount_seq(
-            mut world.storage,
-            true,
-            sidx,
-            assigned,
-        )
         ei += 1u64
+    }
+    let pri: u64 = 0u64
+    while pri < deferred_res.len() {
+        let stacks: Vec<resource.ResourceStack> = Vec.with_capacity<resource.ResourceStack>(deferred_res[pri].reserved.len())
+        let ri: u64 = 0u64
+        let valid_res: bool = true
+        let copy_r: Vec<(u64, i64)> = Vec.with_capacity<(u64, i64)>(deferred_res[pri].reserved.len())
+        while ri < deferred_res[pri].reserved.len() {
+            let e: (u64, i64) = deferred_res[pri].reserved[ri]
+            let rk: resource.ResourceKey = resource.key_from_bits(e.0)
+            if e.1 <= 0i64 || !resource.key_is_valid(rk) {
+                valid_res = false
+                break
+            }
+            stacks.push(resource.stack_new(rk, e.1))
+            copy_r.push(e)
+            ri += 1u64
+        }
+        if valid_res {
+            let locked: bool = if stacks.len() > 0u64 {
+                let ok: bool = resource.StorageLedger.reserve_all(mut world.storage.view, stacks.view_of())
+                keep_view_deltas_bounded(mut world.storage)
+                ok
+            } else {
+                true
+            }
+            if locked {
+                world.pending_reservations.push(PendingReservation {
+                    target_key: deferred_res[pri].target_key
+                    target_count: deferred_res[pri].target_count
+                    step_count: deferred_res[pri].step_count
+                    total_energy: deferred_res[pri].total_energy
+                    last_output_key: deferred_res[pri].last_output_key
+                    reserved: move copy_r
+                })
+            }
+        }
+        pri += 1u64
     }
     RsNodePool.pad_sidecar_defaults(mut world.nodes)
     rebuild_task_queue(mut world)

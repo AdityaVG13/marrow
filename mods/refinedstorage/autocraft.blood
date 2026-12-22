@@ -563,7 +563,7 @@ pub fn compute_plan_depth(plan: craft.CraftPlan, recipes: craft.RecipeIndex) -> 
         let j: u64 = 0u64
         while j < i {
             if rac_step_depends_on(recipes, plan.step_inputs.view_of(), cur, plan.steps[j]) {
-                let cand: u32 = depths[j] + 1u32
+                let cand: u32 = if depths[j] < 0xFFFF_FFFFu32 { depths[j] + 1u32 } else { 0xFFFF_FFFFu32 }
                 if cand > d {
                     d = cand
                 }
@@ -652,25 +652,49 @@ pub fn plan_autocraft_checked(
             expected_byproducts: Vec.new<(u64, i64)>()
         }
     }
+    if world.network_patterns_ready && world.nodes.patterns_dirty && !world.np_from_external {
+        let _: u32 = RsWorld.rebuild_network_patterns(mut world)
+    }
     build_extractable_snapshot(mut world.storage, mut world.scratch_avail)
     let budget: u32 = if opts.max_steps == 0u32 { craft.DEFAULT_MAX_STEPS } else { opts.max_steps }
     let max_d: u32 = if opts.max_depth == 0u32 { RS_DEFAULT_MAX_CRAFT_DEPTH } else { opts.max_depth }
-    let plan: craft.CraftPlan = rs_plan_with_snapshot(
-        world.recipes,
-        world.tags,
-        world.nodes,
-        world.scratch_avail.view_of(),
-        key.bits,
-        amount,
-        budget,
-        opts.allow_stock_for_target,
-        opts.allow_fuzzy,
-        opts.require_crafter,
-    )
-    let depth: u32 = compute_plan_depth(plan, world.recipes)
+    let use_np: bool = world.network_patterns_ready
+    let plan: craft.CraftPlan = if use_np {
+        rs_plan_with_snapshot(
+            world.network_patterns,
+            world.tags,
+            world.nodes,
+            world.scratch_avail.view_of(),
+            key.bits,
+            amount,
+            budget,
+            opts.allow_stock_for_target,
+            opts.allow_fuzzy,
+            false,
+        )
+    } else {
+        rs_plan_with_snapshot(
+            world.recipes,
+            world.tags,
+            world.nodes,
+            world.scratch_avail.view_of(),
+            key.bits,
+            amount,
+            budget,
+            opts.allow_stock_for_target,
+            opts.allow_fuzzy,
+            opts.require_crafter,
+        )
+    }
+    let depth: u32 = if use_np {
+        compute_plan_depth(plan, world.network_patterns)
+    } else {
+        compute_plan_depth(plan, world.recipes)
+    }
     if !plan.ok {
         let err: CraftPlanError = craft_plan_error_from_code(plan.err_code) ?? CraftPlanError.InvalidRequest
         let final_err: CraftPlanError = if err == CraftPlanError.MissingIngredients && depth > max_d {
+            plan.err_code = craft.CRAFT_ERR_BUDGET
             CraftPlanError.DepthExceeded
         } else {
             err
@@ -694,7 +718,11 @@ pub fn plan_autocraft_checked(
             expected_byproducts: Vec.new<(u64, i64)>()
         }
     }
-    let byps: Vec<(u64, i64)> = compute_plan_byproducts(plan, world.recipes, key.bits, amount)
+    let byps: Vec<(u64, i64)> = if use_np {
+        compute_plan_byproducts(plan, world.network_patterns, key.bits, amount)
+    } else {
+        compute_plan_byproducts(plan, world.recipes, key.bits, amount)
+    }
     RsCraftPlanResult {
         plan: move plan
         error: .None
@@ -792,7 +820,12 @@ pub fn encode_pattern_tab(
     byproducts: [craft.Output],
     name: str,
 ) -> Option<u32> {
-    if recipe_id == 0u32 || inputs.len() == 0u64 || outputs.len() == 0u64 {
+    if recipe_id == 0u32
+        || inputs.len() == 0u64
+        || outputs.len() == 0u64
+        || inputs.len() > 65_535u64
+        || outputs.len() > 65_535u64
+    {
         return .None
     }
     if tab == RsPatternTab.Stonecutter && (inputs.len() != 1u64 || outputs.len() != 1u64) {
@@ -801,20 +834,49 @@ pub fn encode_pattern_tab(
     if tab == RsPatternTab.Smithing && (inputs.len() < 2u64 || inputs.len() > 3u64) {
         return .None
     }
+    let ii_chk: u64 = 0u64
+    while ii_chk < inputs.len() {
+        let ing: craft.Ingredient = inputs[ii_chk]
+        if ing.count <= 0i64 {
+            return .None
+        }
+        if ing.is_tag {
+            if ing.key_or_tag == 0u64 {
+                return .None
+            }
+        } else if !resource.key_is_valid(resource.key_from_bits(ing.key_or_tag)) {
+            return .None
+        }
+        ii_chk += 1u64
+    }
     if craft.RecipeIndex.find_by_id(world.recipes, recipe_id).is_some() {
         return .None
     }
     let (kind, machine_type): (craft.RecipeKind, u32) = pattern_tab_to_recipe_kind(tab)
-    let all_outs: Vec<craft.Output> = Vec.with_capacity<craft.Output>(outputs.len() + byproducts.len())
+    let all_outs: Vec<craft.Output> = Vec.with_capacity<craft.Output>(outputs.len())
     let i: u64 = 0u64
     while i < outputs.len() {
-        all_outs.push(outputs[i])
+        let o: craft.Output = outputs[i]
+        if o.count <= 0i64
+            || o.chance_bps > craft.CHANCE_FULL_BPS
+            || !resource.key_is_valid(resource.key_from_bits(o.key))
+        {
+            return .None
+        }
+        all_outs.push(o)
         i += 1u64
     }
     i = 0u64
     while i < byproducts.len() {
-        if byproducts[i].count > 0i64 {
-            all_outs.push(craft.Output.guaranteed(byproducts[i].key, byproducts[i].count))
+        let bp: craft.Output = byproducts[i]
+        if bp.count < 0i64 {
+            return .None
+        }
+        if bp.count > 0i64 {
+            if !resource.key_is_valid(resource.key_from_bits(bp.key)) || all_outs.len() >= 65_535u64 {
+                return .None
+            }
+            all_outs.push(craft.Output.guaranteed(bp.key, bp.count))
         }
         i += 1u64
     }
@@ -852,6 +914,7 @@ pub fn encode_pattern_tab_to_crafter(
         || !world.nodes.alive[idx]
         || world.nodes.kinds[idx] != RsNodeKind.Crafter
         || slot >= RS_CRAFTER_SLOTS
+        || world.nodes.payload_idx[idx].to_u64() >= world.nodes.crafter_patterns.len()
     {
         return false
     }
@@ -898,7 +961,10 @@ pub fn encode_pattern_spec(
     i = 0u64
     while i < spec.outputs.len() {
         let e: RsPatternEntry = spec.outputs[i]
-        if !RsPatternEntry.is_empty(e) && !e.is_tag {
+        if !RsPatternEntry.is_empty(e) {
+            if e.is_tag {
+                return .None
+            }
             let rk: resource.ResourceKey = rs_canonical_to_resource_key(e.key, e.meta_id)
             if !resource.key_is_valid(rk) {
                 return .None
@@ -911,7 +977,10 @@ pub fn encode_pattern_spec(
     i = 0u64
     while i < spec.byproducts.len() {
         let e: RsPatternEntry = spec.byproducts[i]
-        if !RsPatternEntry.is_empty(e) && !e.is_tag {
+        if !RsPatternEntry.is_empty(e) {
+            if e.is_tag {
+                return .None
+            }
             let rk: resource.ResourceKey = rs_canonical_to_resource_key(e.key, e.meta_id)
             if !resource.key_is_valid(rk) {
                 return .None
@@ -944,6 +1013,7 @@ pub fn encode_pattern_spec_to_crafter(
         || !world.nodes.alive[idx]
         || world.nodes.kinds[idx] != RsNodeKind.Crafter
         || slot >= RS_CRAFTER_SLOTS
+        || world.nodes.payload_idx[idx].to_u64() >= world.nodes.crafter_patterns.len()
     {
         return false
     }
@@ -954,10 +1024,10 @@ pub fn encode_pattern_spec_to_crafter(
 }
 
 // ---------------------------------------------------------------------------
-// 4. Five-State Crafter Lock Mode Helpers
+// 4. Six-State Crafter Lock Mode Helpers
 // ---------------------------------------------------------------------------
 
-/// Sets the 5-state `RsCrafterLockMode` on a Crafter node inside `pool`.
+/// Sets the 6-state `RsCrafterLockMode` on a Crafter node inside `pool`.
 pub fn RsNodePool.set_crafter_lock_mode(
     mut pool: RsNodePool,
     node_id: u32,
@@ -966,7 +1036,7 @@ pub fn RsNodePool.set_crafter_lock_mode(
     RsNodePool.set_crafter_mode(mut pool, node_id, rs_crafter_lock_to_node_mode(mode))
 }
 
-/// Reads the 5-state `RsCrafterLockMode` of a Crafter node inside `pool`, or `.None` if invalid.
+/// Reads the 6-state `RsCrafterLockMode` of a Crafter node inside `pool`, or `.None` if invalid.
 pub fn RsNodePool.crafter_lock_mode(pool: RsNodePool, node_id: u32) -> Option<RsCrafterLockMode> {
     let idx: u64 = node_id.to_u64()
     if idx >= pool.alive.len() || !pool.alive[idx] || pool.kinds[idx] != RsNodeKind.Crafter {
@@ -979,7 +1049,7 @@ pub fn RsNodePool.crafter_lock_mode(pool: RsNodePool, node_id: u32) -> Option<Rs
     .Some(rs_crafter_lock_from_node_mode(pool.crafter_mode[ci]))
 }
 
-/// Sets the 5-state `RsCrafterLockMode` on a Crafter node inside `world`.
+/// Sets the 6-state `RsCrafterLockMode` on a Crafter node inside `world`.
 pub fn RsWorld.set_crafter_lock_mode(
     mut world: RsWorld,
     node_id: u32,
@@ -988,7 +1058,7 @@ pub fn RsWorld.set_crafter_lock_mode(
     RsNodePool.set_crafter_lock_mode(mut world.nodes, node_id, mode)
 }
 
-/// Returns the 5-state `RsCrafterLockMode` of a Crafter node inside `world`, or `.None`.
+/// Returns the 6-state `RsCrafterLockMode` of a Crafter node inside `world`, or `.None`.
 pub fn RsWorld.crafter_lock_mode(world: RsWorld, node_id: u32) -> Option<RsCrafterLockMode> {
     RsNodePool.crafter_lock_mode(world.nodes, node_id)
 }
@@ -1131,8 +1201,17 @@ priv fn rac_recipe_label(recipes: craft.RecipeIndex, recipe_idx: u32, fallback_i
 }
 
 priv fn rac_build_task_tree_at(world: RsWorld, ti: u64) -> RsMonitorTaskTree {
+    if world.network_patterns_ready {
+        rac_build_task_tree_with(world, world.network_patterns, ti)
+    } else {
+        rac_build_task_tree_with(world, world.recipes, ti)
+    }
+}
+
+priv fn rac_build_task_tree_with(world: RsWorld, recipes: craft.RecipeIndex, ti: u64) -> RsMonitorTaskTree {
     let tid: u32 = if ti < world.task_ids.len() { world.task_ids[ti] } else { (ti + 1u64).to_u32() }
     let tstate: craft.TaskState = world.active_tasks[ti].state
+    let is_aborted: bool = tstate == craft.TaskState.Cancelled || tstate == craft.TaskState.Failed
     let tkey: u64 = world.active_tasks[ti].target_key
     let tcnt: i64 = world.active_tasks[ti].target_count
     let sn: u64 = world.active_tasks[ti].steps.len()
@@ -1151,31 +1230,44 @@ priv fn rac_build_task_tree_at(world: RsWorld, ti: u64) -> RsMonitorTaskTree {
     while si < sn {
         let stp: craft.CraftStep = world.active_tasks[ti].steps[si]
         let raw_s: u8 = world.active_tasks[ti].step_state[si]
-        let exp_tot: i64 = rac_step_expected_total(world.recipes, stp)
-        let prim_tot: i64 = rac_step_primary_output_total(world.recipes, stp)
-        let pend: i64 = if raw_s == RAC_STEP_DISPATCHED {
+        let exp_tot: i64 = rac_step_expected_total(recipes, stp)
+        let prim_tot: i64 = rac_step_primary_output_total(recipes, stp)
+        let pend_all: i64 = if !is_aborted && raw_s == RAC_STEP_DISPATCHED {
             let p_inf: i64 = rsw_step_pending_total(world, tid, si.to_u32())
             if p_inf > 0i64 { p_inf } else { exp_tot }
         } else {
             0i64
         }
-        if pend > exp_tot {
-            pend = exp_tot
+        if pend_all > exp_tot {
+            pend_all = exp_tot
+        }
+        let prim_pend: i64 = if !is_aborted && raw_s == RAC_STEP_DISPATCHED {
+            let has_inf: bool = rsw_step_pending_total(world, tid, si.to_u32()) > 0i64
+            let pp: i64 = if has_inf {
+                rsw_step_pending_for(world, tid, si.to_u32(), stp.output_key)
+            } else {
+                prim_tot
+            }
+            if pp > prim_tot { prim_tot } else { pp }
+        } else {
+            0i64
         }
         step_exp.push(prim_tot)
-        step_pend.push(pend)
+        step_pend.push(prim_pend)
 
         let ns: RsMonitorNodeState = if raw_s == RAC_STEP_DONE || tstate == craft.TaskState.Completed {
             done_steps += 1u32
             frac_sum += 1.0f32
             RsMonitorNodeState.Done
+        } else if is_aborted {
+            RsMonitorNodeState.Missing
         } else if raw_s == RAC_STEP_DISPATCHED {
-            if exp_tot > 0i64 && pend < exp_tot {
-                let done_part: f32 = (exp_tot - pend).to_f32() / exp_tot.to_f32()
+            if exp_tot > 0i64 && pend_all < exp_tot {
+                let done_part: f32 = (exp_tot - pend_all).to_f32() / exp_tot.to_f32()
                 frac_sum += if done_part > 0.99f32 { 0.99f32 } else { done_part }
             }
             if stp.is_processing {
-                proc_cnt = resource.sat_add_i64(proc_cnt, pend)
+                proc_cnt = resource.sat_add_i64(proc_cnt, prim_pend)
                 RsMonitorNodeState.Processing
             } else {
                 craft_cnt = resource.sat_add_i64(craft_cnt, prim_tot)
@@ -1192,8 +1284,10 @@ priv fn rac_build_task_tree_at(world: RsWorld, ti: u64) -> RsMonitorTaskTree {
         si += 1u64
     }
 
-    let progress01: f32 = if tstate == craft.TaskState.Completed || sn == 0u64 {
+    let progress01: f32 = if tstate == craft.TaskState.Completed {
         1.0f32
+    } else if sn == 0u64 {
+        0.0f32
     } else {
         let p: f32 = frac_sum / sn.to_f32()
         if p < 0.0f32 { 0.0f32 } else if p > 1.0f32 { 1.0f32 } else { p }
@@ -1206,7 +1300,7 @@ priv fn rac_build_task_tree_at(world: RsWorld, ti: u64) -> RsMonitorTaskTree {
         let ci: u64 = si + 1u64
         while ci < sn {
             if rac_step_depends_on(
-                world.recipes,
+                recipes,
                 world.active_tasks[ti].step_inputs.view_of(),
                 world.active_tasks[ti].steps[ci],
                 world.active_tasks[ti].steps[si],
@@ -1251,8 +1345,7 @@ priv fn rac_build_task_tree_at(world: RsWorld, ti: u64) -> RsMonitorTaskTree {
         let comp: i64 = if ns == RsMonitorNodeState.Done {
             amt
         } else if ns == RsMonitorNodeState.Processing {
-            let exp_tot: i64 = rac_step_expected_total(world.recipes, stp)
-            if exp_tot > pend { exp_tot - pend } else { 0i64 }
+            if amt > pend { amt - pend } else { 0i64 }
         } else {
             0i64
         }
@@ -1269,7 +1362,7 @@ priv fn rac_build_task_tree_at(world: RsWorld, ti: u64) -> RsMonitorTaskTree {
             is_processing: stp.is_processing
             state: ns
             status: monitor_node_state_to_gui_status(ns)
-            label: rac_recipe_label(world.recipes, stp.recipe_idx, cur_s)
+            label: rac_recipe_label(recipes, stp.recipe_idx, cur_s)
         })
 
         // Emit base-ingredient leaf nodes for inputs not produced by any earlier step.
@@ -1282,7 +1375,7 @@ priv fn rac_build_task_tree_at(world: RsWorld, ti: u64) -> RsMonitorTaskTree {
                 let produced_earlier: bool = false
                 let j: u64 = 0u64
                 while j < cur_s {
-                    if rac_step_produces_key(world.recipes, world.active_tasks[ti].steps[j], req.0) {
+                    if rac_step_produces_key(recipes, world.active_tasks[ti].steps[j], req.0) {
                         produced_earlier = true
                         break
                     }
@@ -1295,6 +1388,8 @@ priv fn rac_build_task_tree_at(world: RsWorld, ti: u64) -> RsMonitorTaskTree {
                         || tstate == craft.TaskState.Completed
                     let leaf_state: RsMonitorNodeState = if leaf_done {
                         RsMonitorNodeState.Done
+                    } else if is_aborted {
+                        RsMonitorNodeState.Missing
                     } else {
                         RsMonitorNodeState.Stored
                     }
@@ -1322,7 +1417,7 @@ priv fn rac_build_task_tree_at(world: RsWorld, ti: u64) -> RsMonitorTaskTree {
         while j < cur_s {
             if !visited[j]
                 && rac_step_depends_on(
-                    world.recipes,
+                    recipes,
                     world.active_tasks[ti].step_inputs.view_of(),
                     stp,
                     world.active_tasks[ti].steps[j],

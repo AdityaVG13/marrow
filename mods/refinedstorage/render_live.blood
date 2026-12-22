@@ -566,6 +566,7 @@ pub struct RsRenderCache {
     priv batch_lookup: Map<u32, u64>
     priv batch_order: Vec<u64>
     priv evict_scratch: Vec<u32>
+    priv pending_unregisters: Vec<(u64, u32)>
     priv cable_paths: Vec<str>
     priv part_base_paths: Vec<str>
     priv part_inactive_paths: Vec<str>
@@ -625,6 +626,7 @@ pub fn RsRenderCache.new() -> RsRenderCache {
         batch_lookup: Map.new<u32, u64>()
         batch_order: Vec.new<u64>()
         evict_scratch: Vec.new<u32>()
+        pending_unregisters: Vec.new<(u64, u32)>()
         cable_paths: move cable_paths
         part_base_paths: move part_base_paths
         part_inactive_paths: move part_inactive_paths
@@ -640,31 +642,142 @@ pub fn RsRenderCache.len(cache: RsRenderCache) -> u64 {
     cache.entries.len()
 }
 
-/// Clears all cached node meshes and registered `asset_hash -> mesh_id` mappings while
-/// preserving attached cable covers and Storage Monitor icon bindings.
-pub fn RsRenderCache.clear(mut cache: RsRenderCache) {
-    cache.entries.clear()
-    cache.node_to_entry = Map.new<u32, u64>()
-    cache.hash_to_mesh_id = Map.new<u64, u32>()
+priv fn rrl_queue_unregister(mut cache: RsRenderCache, asset_hash: u64, mesh_id: u32) {
+    if mesh_id == 0u32 {
+        return
+    }
+    let i: u64 = 0u64
+    while i < cache.pending_unregisters.len() {
+        if cache.pending_unregisters[i].1 == mesh_id {
+            if cache.pending_unregisters[i].0 == 0u64 && asset_hash != 0u64 {
+                cache.pending_unregisters[i] = (asset_hash, mesh_id)
+            }
+            return
+        }
+        i += 1u64
+    }
+    cache.pending_unregisters.push((asset_hash, mesh_id))
 }
 
-/// Unregisters every cached `marrow.GpuV2` mesh handle and clears stored `mesh_id` values
-/// back to `0` while preserving built `Vertex32` buffers, cable covers, and monitor icons.
-pub fn RsRenderCache.release_gpu_handles(mut cache: RsRenderCache) needs { marrow.GpuV2 } {
+priv fn rrl_release_if_unused(
+    mut cache: RsRenderCache,
+    asset_hash: u64,
+    mesh_id: u32,
+) needs { marrow.GpuV2 } {
+    if mesh_id == 0u32 || rrl_mesh_id_in_use(cache.entries.view_of(), mesh_id) {
+        return
+    }
+    if asset_hash != 0u64 {
+        if cache.hash_to_mesh_id.get_cloned(asset_hash) is .Some(mapped) {
+            if mapped == mesh_id {
+                let _: Option<u32> = cache.hash_to_mesh_id.remove(asset_hash)
+            }
+        }
+    }
+    let _: bool = marrow.GpuV2.mesh_unregister(mesh_id)
+}
+
+priv fn rrl_drain_pending_unregisters(mut cache: RsRenderCache) needs { marrow.GpuV2 } {
+    if cache.pending_unregisters.len() == 0u64 {
+        return
+    }
+    let i: u64 = 0u64
+    while i < cache.pending_unregisters.len() {
+        let pair: (u64, u32) = cache.pending_unregisters[i]
+        let seen_earlier: bool = false
+        let j: u64 = 0u64
+        while j < i {
+            if cache.pending_unregisters[j].1 == pair.1 {
+                seen_earlier = true
+                break
+            }
+            j += 1u64
+        }
+        if !seen_earlier {
+            rrl_release_if_unused(mut cache, pair.0, pair.1)
+        }
+        i += 1u64
+    }
+    cache.pending_unregisters.clear()
+}
+
+/// Clears all cached node meshes and registered `asset_hash -> mesh_id` mappings while
+/// preserving attached cable covers and Storage Monitor icon bindings.
+///
+/// Any previously uploaded GPU mesh handles are queued for deferred release on the next
+/// `rs_submit_world_render` or `release_gpu_handles` call. Call `release_gpu_handles`
+/// before dropping a cleared cache if no further `rs_submit_world_render` runs.
+pub fn RsRenderCache.clear(mut cache: RsRenderCache) {
     let vals: [u32] = cache.hash_to_mesh_id.values_view()
     let i: u64 = 0u64
     while i < vals.len() {
         let mid: u32 = vals[i]
         if mid != 0u32 {
-            let _: bool = marrow.GpuV2.mesh_unregister(mid)
+            cache.pending_unregisters.push((0u64, mid))
         }
         i += 1u64
     }
-    cache.hash_to_mesh_id.clear()
     let ei: u64 = 0u64
     while ei < cache.entries.len() {
+        let mid: u32 = cache.entries[ei].mesh_id
+        if mid != 0u32 {
+            cache.pending_unregisters.push((0u64, mid))
+        }
+        ei += 1u64
+    }
+    cache.entries.clear()
+    cache.node_to_entry.clear()
+    cache.hash_to_mesh_id.clear()
+}
+
+priv fn rrl_vec_contains_u32(xs: [u32], v: u32) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == v {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Unregisters every cached `marrow.GpuV2` mesh handle (including any handles queued by
+/// `clear` or `invalidate_node`) and clears stored `mesh_id` values back to `0` while
+/// preserving built `Vertex32` buffers, cable covers, and monitor icons.
+pub fn RsRenderCache.release_gpu_handles(mut cache: RsRenderCache) needs { marrow.GpuV2 } {
+    let freed: Vec<u32> = Vec.with_capacity<u32>(cache.hash_to_mesh_id.len() + cache.pending_unregisters.len())
+    let vals: [u32] = cache.hash_to_mesh_id.values_view()
+    let i: u64 = 0u64
+    while i < vals.len() {
+        let mid: u32 = vals[i]
+        if mid != 0u32 && !rrl_vec_contains_u32(freed.view_of(), mid) {
+            freed.push(mid)
+        }
+        i += 1u64
+    }
+    let pi: u64 = 0u64
+    while pi < cache.pending_unregisters.len() {
+        let mid: u32 = cache.pending_unregisters[pi].1
+        if mid != 0u32 && !rrl_vec_contains_u32(freed.view_of(), mid) {
+            freed.push(mid)
+        }
+        pi += 1u64
+    }
+    let ei: u64 = 0u64
+    while ei < cache.entries.len() {
+        let mid: u32 = cache.entries[ei].mesh_id
+        if mid != 0u32 && !rrl_vec_contains_u32(freed.view_of(), mid) {
+            freed.push(mid)
+        }
         cache.entries[ei].mesh_id = 0u32
         ei += 1u64
+    }
+    cache.hash_to_mesh_id.clear()
+    cache.pending_unregisters.clear()
+    let fi: u64 = 0u64
+    while fi < freed.len() {
+        let _: bool = marrow.GpuV2.mesh_unregister(freed[fi])
+        fi += 1u64
     }
 }
 
@@ -711,9 +824,12 @@ pub fn RsRenderCache.invalidate_node(mut cache: RsRenderCache, node_id: u32) -> 
     let .Some(ei) = cache.node_to_entry.remove(node_id) else {
         return false
     }
+    let old_hash: u64 = cache.entries[ei].asset_hash
+    let old_id: u32 = cache.entries[ei].mesh_id
     let last_idx: u64 = cache.entries.len() - 1u64
     if ei == last_idx {
         let _: Option<RsCachedNodeMesh> = rrl_pop_entry(mut cache.entries)
+        rrl_queue_unregister(mut cache, old_hash, old_id)
         return true
     }
     if rrl_pop_entry(mut cache.entries) is .Some(last_entry) {
@@ -721,6 +837,7 @@ pub fn RsRenderCache.invalidate_node(mut cache: RsRenderCache, node_id: u32) -> 
         cache.entries[ei] = move last_entry
         cache.node_to_entry.insert(moved_id, ei)
     }
+    rrl_queue_unregister(mut cache, old_hash, old_id)
     true
 }
 
@@ -750,6 +867,20 @@ pub fn RsRenderCache.set_cover(
     }
     if cover_kind != RS_COVER_NONE && cover_kind != RS_COVER_SOLID && cover_kind != RS_COVER_HOLLOW {
         return false
+    }
+    if cover_kind != RS_COVER_NONE {
+        let cf: u64 = 0u64
+        while cf < 6u64 {
+            let fuv: mesh.SpriteUv = target_uv.faces[cf]
+            if !std.f32.is_finite(fuv.u0)
+                || !std.f32.is_finite(fuv.v0)
+                || !std.f32.is_finite(fuv.u1)
+                || !std.f32.is_finite(fuv.v1)
+            {
+                return false
+            }
+            cf += 1u64
+        }
     }
     let cur: RsNodeCovers = match cache.covers.get_view(node_id) {
         .Some(c) => rrl_copy_covers(c),
@@ -1301,9 +1432,9 @@ priv fn rrl_resolve_cable_sprites(
     let accent_uv: mesh.SpriteUv = rrl_lookup_or(atlas, cache.part_cutout_paths[pi * 16u64 + lookup_dye], cable_uv)
     let led_off_uv: mesh.SpriteUv = rrl_lookup_or(atlas, cache.part_inactive_paths[pi], chassis_uv)
     let led_on_uv: mesh.SpriteUv = if cache.part_active_paths[pi].len() > 0u64 {
-        rrl_lookup_or(atlas, cache.part_active_paths[pi], accent_uv)
+        rrl_lookup_or(atlas, cache.part_active_paths[pi], chassis_uv)
     } else {
-        accent_uv
+        chassis_uv
     }
     .Some(RsCableSprites.new(cable_uv, chassis_uv, accent_uv, led_off_uv, led_on_uv))
 }
@@ -1793,7 +1924,7 @@ priv fn rrl_sort_batch_order(mut cache: RsRenderCache) {
     }
 }
 
-priv fn rrl_evict_dead_entries(mut cache: RsRenderCache, pool: RsNodePool) -> u32 needs { marrow.GpuV2 } {
+priv fn rrl_evict_dead_entries(mut cache: RsRenderCache, pool: RsNodePool) -> u32 {
     cache.evict_scratch.clear()
     let i: u64 = 0u64
     while i < cache.entries.len() {
@@ -1811,22 +1942,8 @@ priv fn rrl_evict_dead_entries(mut cache: RsRenderCache, pool: RsNodePool) -> u3
     let e: u64 = 0u64
     while e < cache.evict_scratch.len() {
         let nid: u32 = cache.evict_scratch[e]
-        let (old_hash, old_id): (u64, u32) = match cache.node_to_entry.get_cloned(nid) {
-            .Some(ei) => (cache.entries[ei].asset_hash, cache.entries[ei].mesh_id),
-            .None => (0u64, 0u32),
-        }
         if RsRenderCache.invalidate_node(mut cache, nid) {
             evicted += 1u32
-            if old_id != 0u32 && !rrl_mesh_id_in_use(cache.entries.view_of(), old_id) {
-                if old_hash != 0u64 {
-                    if cache.hash_to_mesh_id.get_cloned(old_hash) is .Some(mapped) {
-                        if mapped == old_id {
-                            let _: Option<u32> = cache.hash_to_mesh_id.remove(old_hash)
-                        }
-                    }
-                }
-                let _: bool = marrow.GpuV2.mesh_unregister(old_id)
-            }
         }
         let _: Option<RsNodeCovers> = cache.covers.remove(nid)
         let _: Option<(u64, mesh.SpriteUv)> = cache.node_monitor_icons.remove(nid)
@@ -1887,7 +2004,16 @@ pub fn rs_submit_world_render(
                     let dy: f64 = (by.to_f64() + 0.5f64) - cam.y
                     let dz: f64 = (bz.to_f64() + 0.5f64) - cam.z
                     let dist_sq: f64 = dx * dx + dy * dy + dz * dz
-                    if !cam_valid || !std.f64.is_finite(dist_sq) || dist_sq > max_dist_sq {
+                    let rx: f32 = (bx.to_f64() - cam.x).to_f32()
+                    let ry: f32 = (by.to_f64() - cam.y).to_f32()
+                    let rz: f32 = (bz.to_f64() - cam.z).to_f32()
+                    if !cam_valid
+                        || !std.f64.is_finite(dist_sq)
+                        || dist_sq > max_dist_sq
+                        || !std.f32.is_finite(rx)
+                        || !std.f32.is_finite(ry)
+                        || !std.f32.is_finite(rz)
+                    {
                         stats.culled_distance += 1u32
                     } else {
                         let nid: u32 = idx.to_u32()
@@ -1934,6 +2060,8 @@ pub fn rs_submit_world_render(
                                     rgba_le = cache.entries[ei].rgba_le
                                     meta_tag = cache.entries[ei].meta_tag
                                 } else {
+                                    let old_hash: u64 = cache.entries[ei].asset_hash
+                                    let old_mesh_id: u32 = cache.entries[ei].mesh_id
                                     let old_v: Vec<u8> = std.mem.replace<Vec<u8>>(
                                         mut cache.entries[ei].verts,
                                         Vec.new<u8>(),
@@ -1968,6 +2096,9 @@ pub fn rs_submit_world_render(
                                     cache.entries[ei].generation += 1u64
                                     cache.entries[ei].asset_hash = built.asset_hash
                                     cache.entries[ei].mesh_id = mesh_id
+                                    if old_mesh_id != 0u32 && old_mesh_id != mesh_id {
+                                        rrl_release_if_unused(mut cache, old_hash, old_mesh_id)
+                                    }
                                     cache.entries[ei].quad_count = built.quad_count
                                     cache.entries[ei].emissive = built.emissive
                                     cache.entries[ei].rgba_le = built.rgba_le
@@ -2025,12 +2156,7 @@ pub fn rs_submit_world_render(
 
                         if mesh_id != 0u32 {
                             let inst: marrow.MeshInstance = marrow.MeshInstance {
-                                rel_pos_sx: [
-                                    (bx.to_f64() - cam.x).to_f32(),
-                                    (by.to_f64() - cam.y).to_f32(),
-                                    (bz.to_f64() - cam.z).to_f32(),
-                                    1.0f32,
-                                ]
+                                rel_pos_sx: [rx, ry, rz, 1.0f32]
                                 quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
                                 scale_yz: [1.0f32, 1.0f32]
                                 uv_rect: [0u16, 0u16, 65535u16, 65535u16]
@@ -2063,6 +2189,7 @@ pub fn rs_submit_world_render(
     }
 
     stats.evicted_nodes = rrl_evict_dead_entries(mut cache, pool)
+    rrl_drain_pending_unregisters(mut cache)
     stats
 }
 

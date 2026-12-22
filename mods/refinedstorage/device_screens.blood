@@ -423,9 +423,14 @@ pub fn rs_upgrades_from_session(
     let h_f2: u64 = rs_device_item_hash(RS_UPGRADE_FORTUNE_2)
     let h_f3: u64 = rs_device_item_hash(RS_UPGRADE_FORTUNE_3)
     let h_silk: u64 = rs_device_item_hash(RS_UPGRADE_SILK_TOUCH)
-    let i: u16 = 0u16
-    while i < count {
-        let st: storage.SlotStack = storage.ContainerSession.get_slot(sess, start + i)
+    let i: u64 = 0u64
+    let cnt: u64 = count.to_u64()
+    while i < cnt {
+        let sid_u64: u64 = start.to_u64() + i
+        if sid_u64 > 0xFFFFu64 {
+            break
+        }
+        let st: storage.SlotStack = storage.ContainerSession.get_slot(sess, sid_u64.to_u16())
         if !storage.SlotStack.is_empty(st) {
             let h: u64 = st.item_hash
             if h == h_spd && u.speed < RS_MAX_SPEED_UPGRADES {
@@ -450,7 +455,7 @@ pub fn rs_upgrades_from_session(
                 u.silk = true
             }
         }
-        i += 1u16
+        i += 1u64
     }
     UpgradeSet.normalized(u)
 }
@@ -991,6 +996,34 @@ priv fn rds_redstone_from_i64(v: i64, fallback: RedstoneMode) -> RedstoneMode {
     redstone_mode_from_u8(v.to_u8()) ?? fallback
 }
 
+priv fn rds_clamp_u32(v: i64) -> u32 {
+    if v <= 0i64 {
+        0u32
+    } else if v > 0xFFFF_FFFFi64 {
+        0xFFFF_FFFFu32
+    } else {
+        v.to_u32()
+    }
+}
+
+priv fn rds_clamp_i32(v: i64) -> i32 {
+    if v < -2_147_483_648i64 {
+        -2_147_483_648i32
+    } else if v > 2_147_483_647i64 {
+        2_147_483_647i32
+    } else {
+        v.to_i32()
+    }
+}
+
+priv fn rds_sanitize_key(k: resource.ResourceKey) -> resource.ResourceKey {
+    if resource.key_is_valid(k) { k } else { resource.key_empty() }
+}
+
+priv fn rds_is_valid_or_empty_key(k: resource.ResourceKey) -> bool {
+    resource.key_is_empty(k) || resource.key_is_valid(k)
+}
+
 priv fn rds_clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
     if v < lo { lo } else if v > hi { hi } else { v }
 }
@@ -1125,7 +1158,10 @@ pub fn apply_detector_from_sync(ss: net.SyncState, h: DetectorSync, mut st: RsDe
     }
     st.exact_mode = net.SyncState.get_bool(ss, h.exact_mode)
     st.inverted = net.SyncState.get_bool(ss, h.inverted)
-    st.filter_key = resource.key_from_bits(net.SyncState.get_i64(ss, h.filter_key).to_u64())
+    let dnk: resource.ResourceKey = resource.key_from_bits(net.SyncState.get_i64(ss, h.filter_key).to_u64())
+    if rds_is_valid_or_empty_key(dnk) {
+        st.filter_key = dnk
+    }
     st.emitting = net.SyncState.get_bool(ss, h.emitting)
     st.net_count = net.SyncState.get_i64(ss, h.net_count)
 }
@@ -1153,7 +1189,7 @@ pub fn apply_detector_c2s_action(act: net.SyncAction, h: DetectorSync, mut st: R
     } else if act.field_id == h.filter_key.id {
         if act.value is .I64(bits) {
             let nk: resource.ResourceKey = resource.key_from_bits(bits.to_u64())
-            if nk != st.filter_key { st.filter_key = nk; return true }
+            if rds_is_valid_or_empty_key(nk) && nk != st.filter_key { st.filter_key = nk; return true }
         }
     }
     false
@@ -1177,10 +1213,15 @@ pub fn rs_detector_load(det: Detector, net_count: i64) -> RsDetectorState {
 /// Writes `RsDetectorState` settings back into `det` and refreshes `st.emitting`.
 pub fn rs_detector_apply(mut st: RsDetectorState, mut det: Detector) {
     det.mode = st.mode
-    det.threshold = rds_clamp_i64(st.threshold, 0i64, RS_DETECTOR_MAX_THRESHOLD)
+    let clamped_t: i64 = rds_clamp_i64(st.threshold, 0i64, RS_DETECTOR_MAX_THRESHOLD)
+    if clamped_t != st.threshold {
+        st.threshold = clamped_t
+        st.threshold_text = rds_format_i64(clamped_t)
+    }
+    det.threshold = clamped_t
     det.match_meta = st.exact_mode
     det.inverted = st.inverted
-    det.key = st.filter_key
+    det.key = rds_sanitize_key(st.filter_key)
     st.emitting = eval_detector(det, st.net_count)
 }
 
@@ -1206,7 +1247,7 @@ pub fn rs_detector_from_config(cfg: RsDeviceConfig, mut st: RsDetectorState) {
     st.threshold_text = rds_format_i64(st.threshold)
     st.exact_mode = cfg.exact_mode
     st.inverted = cfg.inverted
-    st.filter_key = cfg.filters[0u64]
+    st.filter_key = rds_sanitize_key(cfg.filters[0u64])
 }
 
 /// Renders the interactive `DetectorScreen` (`211 x 137`) via `marrow.UiV2`.
@@ -1736,7 +1777,10 @@ pub fn apply_constructor_from_sync(ss: net.SyncState, h: ConstructorSync, mut st
         st.scheduling_mode = rs_scheduling_mode_from_u8(sm.to_u8()) ?? st.scheduling_mode
     }
     st.exact_mode = net.SyncState.get_bool(ss, h.exact_mode)
-    st.filter_key = resource.key_from_bits(net.SyncState.get_i64(ss, h.filter_key).to_u64())
+    let cnk: resource.ResourceKey = resource.key_from_bits(net.SyncState.get_i64(ss, h.filter_key).to_u64())
+    if rds_is_valid_or_empty_key(cnk) {
+        st.filter_key = cnk
+    }
     st.active = net.SyncState.get_bool(ss, h.active)
     st.energy_drain = net.SyncState.get_i64(ss, h.energy_drain)
 }
@@ -1773,7 +1817,7 @@ pub fn apply_constructor_c2s_action(act: net.SyncAction, h: ConstructorSync, mut
     } else if act.field_id == h.filter_key.id {
         if act.value is .I64(bits) {
             let nk: resource.ResourceKey = resource.key_from_bits(bits.to_u64())
-            if nk != st.filter_key { st.filter_key = nk; return true }
+            if rds_is_valid_or_empty_key(nk) && nk != st.filter_key { st.filter_key = nk; return true }
         }
     }
     false
@@ -1787,14 +1831,19 @@ pub fn rs_constructor_apply(
     mut plan: ConstructorPlan,
 ) -> UpgradeSet {
     let up: UpgradeSet = rs_upgrades_from_session(sess, 1u16, RS_DEV_UPGRADE_SLOTS)
-    plan.key = st.filter_key
+    plan.key = rds_sanitize_key(st.filter_key)
     plan.mode = if st.drop_items || st.action_mode == RsConstructorActionMode.DropItem {
         ConstructorMode.DropItem
     } else {
         ConstructorMode.PlaceBlock
     }
+    if plan.mode == ConstructorMode.PlaceBlock {
+        plan.count = p2_place_count(plan.key)
+    } else if plan.count < 0i64 {
+        plan.count = 0i64
+    }
     plan.autocraft = up.autocraft
-    st.energy_drain = ConstructorPlan.energy_usage(plan) + UpgradeSet.energy_usage(up)
+    st.energy_drain = CONSTRUCTOR_BASE_ENERGY + UpgradeSet.energy_usage(up)
     up
 }
 
@@ -1818,7 +1867,7 @@ pub fn rs_constructor_from_config(cfg: RsDeviceConfig, mut st: RsConstructorStat
     }
     st.redstone_mode = cfg.redstone_mode
     st.exact_mode = cfg.exact_mode
-    st.filter_key = cfg.filters[0u64]
+    st.filter_key = rds_sanitize_key(cfg.filters[0u64])
     if cfg.kind == RsNodeKind.Constructor {
         st.action_mode = rs_constructor_mode_from_u8(cfg.device_mode) ?? st.action_mode
         st.drop_items = cfg.drop_or_pickup || st.action_mode == RsConstructorActionMode.DropItem
@@ -2088,7 +2137,7 @@ pub fn rs_destructor_apply(
     let up: UpgradeSet = rs_upgrades_from_session(sess, 9u16, RS_DEV_UPGRADE_SLOTS)
     plan.pickup_items = st.pickup_items || st.action_mode == RsDestructorActionMode.PickupItem
     plan.silk_touch = up.silk
-    plan.fortune_level = up.fortune
+    plan.fortune_level = if up.silk { 0u8 } else { up.fortune }
     st.energy_drain = DestructorPlan.energy_usage(plan) + up.speed.to_i64() * 2i64
     up
 }
@@ -2437,12 +2486,12 @@ pub fn render_external_storage_screen(
     // Priority numeric stepper + text_edit (`-999..999`)
     kit_vanilla.mc_label_sdk(th, "rs.ext.prio_lbl", "Prio:", ox + 8.0f32, oy + 66.0f32)
     if kit_vanilla.mc_button_sdk(th, "rs.ext.prio_m10", "-10", true, marrow.rect(ox + 38.0f32, oy + 61.0f32, 24.0f32, 18.0f32)) {
-        st.priority = rs_clamp_priority(st.priority - 10i32)
+        st.priority = rs_clamp_priority(rs_clamp_priority(st.priority) - 10i32)
         st.priority_text = rds_format_i64(st.priority.to_i64())
         res.changed = true
     }
     if kit_vanilla.mc_button_sdk(th, "rs.ext.prio_m1", "-", true, marrow.rect(ox + 64.0f32, oy + 61.0f32, 16.0f32, 18.0f32)) {
-        st.priority = rs_clamp_priority(st.priority - 1i32)
+        st.priority = rs_clamp_priority(rs_clamp_priority(st.priority) - 1i32)
         st.priority_text = rds_format_i64(st.priority.to_i64())
         res.changed = true
     }
@@ -2463,12 +2512,12 @@ pub fn render_external_storage_screen(
         res.changed = true
     }
     if kit_vanilla.mc_button_sdk(th, "rs.ext.prio_p1", "+", true, marrow.rect(ox + 126.0f32, oy + 61.0f32, 16.0f32, 18.0f32)) {
-        st.priority = rs_clamp_priority(st.priority + 1i32)
+        st.priority = rs_clamp_priority(rs_clamp_priority(st.priority) + 1i32)
         st.priority_text = rds_format_i64(st.priority.to_i64())
         res.changed = true
     }
     if kit_vanilla.mc_button_sdk(th, "rs.ext.prio_p10", "+10", true, marrow.rect(ox + 144.0f32, oy + 61.0f32, 24.0f32, 18.0f32)) {
-        st.priority = rs_clamp_priority(st.priority + 10i32)
+        st.priority = rs_clamp_priority(rs_clamp_priority(st.priority) + 10i32)
         st.priority_text = rds_format_i64(st.priority.to_i64())
         res.changed = true
     }
@@ -2569,7 +2618,7 @@ priv fn rds_write_session_filters(
 // 6. CRAFTER SCREEN (211 x 173)
 // ===========================================================================
 
-/// Five-state lock mode selectable in `CrafterScreen`.
+/// Six-state lock mode selectable in `CrafterScreen`.
 @derive(Copy, Eq)
 pub enum RsCrafterLockMode {
     /// Never lock after inserting inputs.
@@ -2582,9 +2631,11 @@ pub enum RsCrafterLockMode {
     UntilLowRedstone,
     /// Lock until all expected crafting outputs return to the network.
     UntilOutputsReceived,
+    /// Lock until the connected facing machine inventory is empty.
+    UntilMachineEmpty,
 }
 
-/// Converts `RsCrafterLockMode` to `u8` (`0..=4`).
+/// Converts `RsCrafterLockMode` to `u8` (`0..=5`).
 pub fn rs_crafter_lock_to_u8(m: RsCrafterLockMode) -> u8 {
     match m {
         .Never => 0u8,
@@ -2592,10 +2643,11 @@ pub fn rs_crafter_lock_to_u8(m: RsCrafterLockMode) -> u8 {
         .UntilHighRedstone => 2u8,
         .UntilLowRedstone => 3u8,
         .UntilOutputsReceived => 4u8,
+        .UntilMachineEmpty => 5u8,
     }
 }
 
-/// Converts `u8` (`0..=4`) to `RsCrafterLockMode`.
+/// Converts `u8` (`0..=5`) to `RsCrafterLockMode`.
 pub fn rs_crafter_lock_from_u8(v: u8) -> Option<RsCrafterLockMode> {
     match v {
         0u8 => .Some(RsCrafterLockMode.Never),
@@ -2603,11 +2655,12 @@ pub fn rs_crafter_lock_from_u8(v: u8) -> Option<RsCrafterLockMode> {
         2u8 => .Some(RsCrafterLockMode.UntilHighRedstone),
         3u8 => .Some(RsCrafterLockMode.UntilLowRedstone),
         4u8 => .Some(RsCrafterLockMode.UntilOutputsReceived),
+        5u8 => .Some(RsCrafterLockMode.UntilMachineEmpty),
         _ => .None,
     }
 }
 
-/// Maps `RsCrafterLockMode` losslessly to `node.blood`'s 5-state `CrafterMode`.
+/// Maps `RsCrafterLockMode` losslessly to `node.blood`'s 6-state `CrafterMode`.
 pub fn rs_crafter_lock_to_node_mode(m: RsCrafterLockMode) -> CrafterMode {
     match m {
         .Never => CrafterMode.Ignore,
@@ -2615,10 +2668,11 @@ pub fn rs_crafter_lock_to_node_mode(m: RsCrafterLockMode) -> CrafterMode {
         .UntilHighRedstone => CrafterMode.Signal,
         .UntilLowRedstone => CrafterMode.SignalLow,
         .UntilOutputsReceived => CrafterMode.LockUntilDone,
+        .UntilMachineEmpty => CrafterMode.LockUntilEmpty,
     }
 }
 
-/// Maps `node.blood`'s 5-state `CrafterMode` losslessly to `RsCrafterLockMode`.
+/// Maps `node.blood`'s 6-state `CrafterMode` losslessly to `RsCrafterLockMode`.
 pub fn rs_crafter_lock_from_node_mode(m: CrafterMode) -> RsCrafterLockMode {
     match m {
         .Ignore => RsCrafterLockMode.Never,
@@ -2626,7 +2680,7 @@ pub fn rs_crafter_lock_from_node_mode(m: CrafterMode) -> RsCrafterLockMode {
         .Signal => RsCrafterLockMode.UntilHighRedstone,
         .SignalLow => RsCrafterLockMode.UntilLowRedstone,
         .LockUntilDone => RsCrafterLockMode.UntilOutputsReceived,
-        .LockUntilEmpty => RsCrafterLockMode.UntilOutputsReceived,
+        .LockUntilEmpty => RsCrafterLockMode.UntilMachineEmpty,
     }
 }
 
@@ -2744,6 +2798,33 @@ pub fn rs_crafter_apply_click(
     if rev != sess.screen_rev {
         return storage.apply_click(mut sess, rev, slot_id, action, param, is_creative, true)
     }
+    if action == .QuickCraft && !storage.SlotStack.is_empty(sess.carried) && !rs_crafter_accepts_pattern(sess.carried) {
+        let is_add: bool = param == storage.QUICK_CRAFT_ADD_LEFT
+            || param == storage.QUICK_CRAFT_ADD_RIGHT
+            || param == storage.QUICK_CRAFT_ADD_CLONE
+        let is_end: bool = param == storage.QUICK_CRAFT_END_LEFT
+            || param == storage.QUICK_CRAFT_END_RIGHT
+            || param == storage.QUICK_CRAFT_END_CLONE
+        if is_add && slot_id >= 0i32 && slot_id < 9i32 {
+            return storage.ClickResult {
+                status: .NoChange, changed: false, carried_changed: false,
+                dirty_count: 0u32, dropped: storage.SlotStack.empty(), new_rev: sess.screen_rev,
+            }
+        }
+        if is_end {
+            let di: u64 = 0u64
+            while di < sess.drag_state.slots.len() {
+                if sess.drag_state.slots[di] < 9u16 {
+                    storage.DragState.clear(mut sess.drag_state)
+                    return storage.ClickResult {
+                        status: .NoChange, changed: false, carried_changed: false,
+                        dirty_count: 0u32, dropped: storage.SlotStack.empty(), new_rev: sess.screen_rev,
+                    }
+                }
+                di += 1u64
+            }
+        }
+    }
     if slot_id >= 0i32 && slot_id < 9i32 {
         let placing: bool = action == .PickupLeft || action == .PickupRight
         if placing && !storage.SlotStack.is_empty(sess.carried) && !rs_crafter_accepts_pattern(sess.carried) {
@@ -2801,7 +2882,7 @@ pub fn sync_crafter_to_state(st: RsCrafterState, h: CrafterSync, mut ss: net.Syn
 /// Applies synced server fields from `ss` into client `RsCrafterState`.
 pub fn apply_crafter_from_sync(ss: net.SyncState, h: CrafterSync, mut st: RsCrafterState) {
     let lm: i64 = net.SyncState.get_i64(ss, h.lock_mode)
-    if lm >= 0i64 && lm <= 4i64 {
+    if lm >= 0i64 && lm <= 5i64 {
         st.lock_mode = rs_crafter_lock_from_u8(lm.to_u8()) ?? st.lock_mode
     }
     st.visible = net.SyncState.get_bool(ss, h.visible)
@@ -2814,7 +2895,7 @@ pub fn apply_crafter_from_sync(ss: net.SyncState, h: CrafterSync, mut st: RsCraf
 /// Applies a validated C2S `SyncAction` to `RsCrafterState`. Returns `true` when mutated.
 pub fn apply_crafter_c2s_action(act: net.SyncAction, h: CrafterSync, mut st: RsCrafterState) -> bool {
     if act.field_id == h.lock_mode.id {
-        if act.value is .I64(v) && v >= 0i64 && v <= 4i64 {
+        if act.value is .I64(v) && v >= 0i64 && v <= 5i64 {
             let next: RsCrafterLockMode = rs_crafter_lock_from_u8(v.to_u8()) ?? st.lock_mode
             if next != st.lock_mode { st.lock_mode = next; return true }
         }
@@ -2913,8 +2994,8 @@ pub fn render_crafter_screen(
     }
     kit_vanilla.mc_label_sdk(th, "rs.crf.target", tgt_lbl, ox + 8.0f32, oy + 63.0f32)
 
-    // Side buttons: 5-way lock mode + visible toggle
-    let lock_opts: [str; 5] = ["OFF", "PLS", "HI", "LO", "OUT"]
+    // Side buttons: 6-way lock mode + visible toggle
+    let lock_opts: [str; 6] = ["OFF", "PLS", "HI", "LO", "OUT", "EMP"]
     let cur_l: u32 = rs_crafter_lock_to_u8(st.lock_mode).to_u32()
     let next_l: u32 = kit_vanilla.mc_cycle_button_sdk(th, "rs.crf.lock", "", lock_opts, cur_l, rds_side_rect(ox, oy, 0u32))
     if next_l != cur_l {
@@ -3089,13 +3170,17 @@ pub fn rs_acm_refresh_window(
     }
     let row: u16 = 0u16
     while row < RS_ACM_VISIBLE_ROWS {
-        let fi: u64 = (st.scroll_row + row.to_u32()).to_u64()
+        let fi: u64 = st.scroll_row.to_u64() + row.to_u64()
         let col: u16 = 0u16
         while col < 9u16 {
             let sid: u16 = row * 9u16 + col
             let stack: storage.SlotStack = if fi < st.filtered.len() {
                 let gi: u64 = st.filtered[fi].to_u64()
-                st.groups[gi].patterns[col.to_u64()]
+                if gi < st.groups.len() {
+                    st.groups[gi].patterns[col.to_u64()]
+                } else {
+                    storage.SlotStack.empty()
+                }
             } else {
                 storage.SlotStack.empty()
             }
@@ -3107,20 +3192,114 @@ pub fn rs_acm_refresh_window(
 }
 
 /// Commits edits in virtualized `sess` slots `0..36` back into `st.groups` (respecting `scroll_row`).
+priv fn rds_acm_slot_backed(st: RsAutocrafterManagerState, slot_id: i32) -> bool {
+    if slot_id < 0i32 || slot_id >= RS_ACM_GRID_SLOTS.to_i32() {
+        return false
+    }
+    let row: u64 = (slot_id / 9i32).to_u64()
+    st.scroll_row.to_u64() + row < st.filtered.len()
+}
+
+/// Applies a validated container click to `AutocrafterManagerScreen`, rejecting blank patterns
+/// and insertions/moves into unbacked virtual slots beyond `st.filtered.len()`.
+pub fn rs_acm_apply_click(
+    st: RsAutocrafterManagerState,
+    mut sess: storage.ContainerSession,
+    rev: u32,
+    slot_id: i32,
+    action: storage.SlotAction,
+    param: i32,
+    flags: RsClickFlags,
+) -> storage.ClickResult {
+    let is_creative: bool = flags.is_creative
+    if !flags.can_reach {
+        return storage.apply_click(mut sess, rev, slot_id, action, param, is_creative, false)
+    }
+    if rev != sess.screen_rev {
+        return storage.apply_click(mut sess, rev, slot_id, action, param, is_creative, true)
+    }
+    let no_change: storage.ClickResult = storage.ClickResult {
+        status: .NoChange, changed: false, carried_changed: false,
+        dirty_count: 0u32, dropped: storage.SlotStack.empty(), new_rev: sess.screen_rev,
+    }
+    let grid_n: i32 = RS_ACM_GRID_SLOTS.to_i32()
+    if action == .QuickCraft {
+        let is_add: bool = param == storage.QUICK_CRAFT_ADD_LEFT
+            || param == storage.QUICK_CRAFT_ADD_RIGHT
+            || param == storage.QUICK_CRAFT_ADD_CLONE
+        let is_end: bool = param == storage.QUICK_CRAFT_END_LEFT
+            || param == storage.QUICK_CRAFT_END_RIGHT
+            || param == storage.QUICK_CRAFT_END_CLONE
+        let bad_pat: bool = !storage.SlotStack.is_empty(sess.carried) && !rs_crafter_accepts_pattern(sess.carried)
+        if is_add && slot_id >= 0i32 && slot_id < grid_n && (!rds_acm_slot_backed(st, slot_id) || bad_pat) {
+            return no_change
+        }
+        if is_end {
+            let di: u64 = 0u64
+            while di < sess.drag_state.slots.len() {
+                let ds_id: i32 = sess.drag_state.slots[di].to_i32()
+                if ds_id < grid_n && (!rds_acm_slot_backed(st, ds_id) || bad_pat) {
+                    storage.DragState.clear(mut sess.drag_state)
+                    return no_change
+                }
+                di += 1u64
+            }
+        }
+    }
+    if slot_id >= 0i32 && slot_id < grid_n {
+        if !rds_acm_slot_backed(st, slot_id) {
+            return no_change
+        }
+        let placing: bool = action == .PickupLeft || action == .PickupRight
+        if placing && !storage.SlotStack.is_empty(sess.carried) && !rs_crafter_accepts_pattern(sess.carried) {
+            return no_change
+        }
+        if action == .SwapHotbar && param >= 0i32 && param < 9i32 {
+            let hb: storage.SlotStack = storage.ContainerSession.get_slot(sess, (63i32 + param).to_u16())
+            if !storage.SlotStack.is_empty(hb) && !rs_crafter_accepts_pattern(hb) {
+                return no_change
+            }
+        }
+    } else if action == .QuickMove && slot_id >= grid_n && slot_id < RS_ACM_TOTAL_SLOTS.to_i32() {
+        let src: storage.SlotStack = storage.ContainerSession.get_slot(sess, slot_id.to_u16())
+        if src.item_hash == rs_device_item_hash(RS_PATTERN) {
+            if !rs_crafter_accepts_pattern(src) {
+                return no_change
+            }
+            let has_backed_free: bool = false
+            let k: i32 = 0i32
+            while k < grid_n {
+                if rds_acm_slot_backed(st, k) && storage.SlotStack.is_empty(storage.ContainerSession.get_slot(sess, k.to_u16())) {
+                    has_backed_free = true
+                    break
+                }
+                k += 1i32
+            }
+            if !has_backed_free {
+                return no_change
+            }
+        }
+    }
+    storage.apply_click(mut sess, rev, slot_id, action, param, is_creative, true)
+}
+
+/// Commits edits in virtualized `sess` slots `0..36` back into `st.groups` (respecting `scroll_row`).
 pub fn rs_acm_commit_window(
     sess: storage.ContainerSession,
     mut st: RsAutocrafterManagerState,
 ) {
     let row: u16 = 0u16
     while row < RS_ACM_VISIBLE_ROWS {
-        let fi: u64 = (st.scroll_row + row.to_u32()).to_u64()
+        let fi: u64 = st.scroll_row.to_u64() + row.to_u64()
         if fi < st.filtered.len() {
             let gi: u64 = st.filtered[fi].to_u64()
-            let col: u16 = 0u16
-            while col < 9u16 {
-                let sid: u16 = row * 9u16 + col
-                st.groups[gi].patterns[col.to_u64()] = storage.ContainerSession.get_slot(sess, sid)
-                col += 1u16
+            if gi < st.groups.len() {
+                let col: u16 = 0u16
+                while col < 9u16 {
+                    let sid: u16 = row * 9u16 + col
+                    st.groups[gi].patterns[col.to_u64()] = storage.ContainerSession.get_slot(sess, sid)
+                    col += 1u16
+                }
             }
         }
         row += 1u16
@@ -3158,7 +3337,7 @@ pub fn apply_acm_from_sync(ss: net.SyncState, h: AutocrafterManagerSync, mut st:
     }
     st.search_query = net.SyncState.get_str(ss, h.search_query)
     let sr: i64 = net.SyncState.get_i64(ss, h.scroll_row)
-    st.scroll_row = if sr > 0i64 { sr.to_u32() } else { 0u32 }
+    st.scroll_row = rds_clamp_u32(sr)
 }
 
 /// Applies a validated C2S `SyncAction` to `RsAutocrafterManagerState`. Returns `true` when mutated.
@@ -3175,7 +3354,11 @@ pub fn apply_acm_c2s_action(act: net.SyncAction, h: AutocrafterManagerSync, mut 
         }
     } else if act.field_id == h.scroll_row.id {
         if act.value is .I64(v) && v >= 0i64 {
-            let next: u32 = v.to_u32()
+            let fn_u64: u64 = st.filtered.len()
+            let vis_u64: u64 = RS_ACM_VISIBLE_ROWS.to_u64()
+            let max_s: u64 = if fn_u64 > vis_u64 { fn_u64 - vis_u64 } else { 0u64 }
+            let clamped: u32 = rds_clamp_u32(v)
+            let next: u32 = if clamped.to_u64() > max_s { rds_clamp_u32(max_s.to_i64()) } else { clamped }
             if next != st.scroll_row { st.scroll_row = next; return true }
         }
     }
@@ -3226,12 +3409,14 @@ pub fn render_autocrafter_manager_screen(
     // Grouped crafter rows (4 visible rows, header + 9 pattern slots each)
     let row: u16 = 0u16
     while row < RS_ACM_VISIBLE_ROWS {
-        let fi: u64 = (st.scroll_row + row.to_u32()).to_u64()
+        let fi: u64 = st.scroll_row.to_u64() + row.to_u64()
         let ry: f32 = oy + 20.0f32 + row.to_f32() * RDS_ACM_ROW_H.to_f32()
         if fi < st.filtered.len() {
             let gi: u64 = st.filtered[fi].to_u64()
-            kit_vanilla.mc_label_sdk(th, "rs.acm.hdr.${row}", st.groups[gi].name, ox + 8.0f32, ry)
-            rds_render_slot_range(th, "rs.acm", sess, row * 9u16, 9u16, ox, oy, 0u8, mut res)
+            if gi < st.groups.len() {
+                kit_vanilla.mc_label_sdk(th, "rs.acm.hdr.${row}", st.groups[gi].name, ox + 8.0f32, ry)
+                rds_render_slot_range(th, "rs.acm", sess, row * 9u16, 9u16, ox, oy, 0u8, mut res)
+            }
         }
         row += 1u16
     }
@@ -3390,11 +3575,10 @@ pub fn sync_wireless_tx_to_state(st: RsWirelessTxState, h: WirelessTxSync, mut s
 /// Applies synced server fields from `ss` into client `RsWirelessTxState`.
 pub fn apply_wireless_tx_from_sync(ss: net.SyncState, h: WirelessTxSync, mut st: RsWirelessTxState) {
     st.redstone_mode = rds_redstone_from_i64(net.SyncState.get_i64(ss, h.redstone_mode), st.redstone_mode)
-    let r: i64 = net.SyncState.get_i64(ss, h.radius_blocks)
-    st.radius_blocks = if r >= 0i64 { r.to_u32() } else { 0u32 }
+    st.radius_blocks = rds_clamp_u32(net.SyncState.get_i64(ss, h.radius_blocks))
     st.unlimited = net.SyncState.get_bool(ss, h.unlimited)
     st.energy_drain = net.SyncState.get_i64(ss, h.energy_drain)
-    st.linked_dim = net.SyncState.get_i64(ss, h.linked_dim).to_i32()
+    st.linked_dim = rds_clamp_i32(net.SyncState.get_i64(ss, h.linked_dim))
     st.active = net.SyncState.get_bool(ss, h.active)
 }
 
@@ -3692,10 +3876,10 @@ pub fn apply_network_tx_from_sync(ss: net.SyncState, h: NetworkTxSync, mut st: R
         st.status = rs_link_status_from_u8(sv.to_u8()) ?? st.status
     }
     st.has_target = net.SyncState.get_bool(ss, h.has_target)
-    st.target_dim = net.SyncState.get_i64(ss, h.target_dim).to_i32()
-    st.target_x = net.SyncState.get_i64(ss, h.target_x).to_i32()
-    st.target_y = net.SyncState.get_i64(ss, h.target_y).to_i32()
-    st.target_z = net.SyncState.get_i64(ss, h.target_z).to_i32()
+    st.target_dim = rds_clamp_i32(net.SyncState.get_i64(ss, h.target_dim))
+    st.target_x = rds_clamp_i32(net.SyncState.get_i64(ss, h.target_x))
+    st.target_y = rds_clamp_i32(net.SyncState.get_i64(ss, h.target_y))
+    st.target_z = rds_clamp_i32(net.SyncState.get_i64(ss, h.target_z))
     let dist: i64 = net.SyncState.get_i64(ss, h.distance_blocks)
     st.distance_blocks = if dist > 0i64 { dist.to_u64() } else { 0u64 }
     st.cross_dim = net.SyncState.get_bool(ss, h.cross_dim)
@@ -3943,31 +4127,40 @@ pub fn new_portable_grid_session(
     s
 }
 
+priv fn rds_portable_grid_unmount(mut st: RsPortableGridState) -> bool {
+    let was: bool = st.disk_mounted || st.disk.is_some()
+    st.disk_mounted = false
+    st.disk_item_id = 0u32
+    st.disk = .None
+    st.disk_used = 0i64
+    st.disk_capacity = 0i64
+    st.entries.clear()
+    st.visible_indices.clear()
+    st.scroll_row = 0u32
+    was
+}
+
 /// Synchronizes `st.disk` against `sess` slot `0` (mounting a new disk when placed, unmounting
-/// when removed). Returns `true` if mount state changed.
+/// when removed or replaced with a non-disk item). Returns `true` if mount state changed.
 pub fn rs_portable_grid_sync_disk(mut st: RsPortableGridState, sess: storage.ContainerSession) -> bool {
     let slot: storage.SlotStack = storage.ContainerSession.get_slot(sess, 0u16)
     if storage.SlotStack.is_empty(slot) {
-        if !st.disk_mounted {
-            return false
-        }
-        st.disk_mounted = false
-        st.disk_item_id = 0u32
-        st.disk = .None
-        st.disk_used = 0i64
-        st.disk_capacity = 0i64
-        st.entries.clear()
-        st.visible_indices.clear()
-        return true
+        return rds_portable_grid_unmount(mut st)
     }
     let disk_id: u32 = match rs_disk_id_from_hash(slot.item_hash) {
         .Some(id) => id,
-        .None => return false,
+        .None => return rds_portable_grid_unmount(mut st),
     }
+    let u_hi: u64 = slot.item_hash
+    let u_lo: u64 = slot.meta_id.to_u64()
     if st.disk_mounted && st.disk_item_id == disk_id {
-        return false
+        if st.disk is .Some(cur) {
+            if cur.uuid_hi == u_hi && cur.uuid_lo == u_lo {
+                return false
+            }
+        }
     }
-    match make_disk_for_id(disk_id, slot.item_hash, slot.meta_id.to_u64()) {
+    match make_disk_for_id(disk_id, u_hi, u_lo) {
         .Some(d) => {
             let cap: i64 = disk_capacity_for_id(disk_id)
             st.disk = .Some(move d)
@@ -3975,9 +4168,12 @@ pub fn rs_portable_grid_sync_disk(mut st: RsPortableGridState, sess: storage.Con
             st.disk_item_id = disk_id
             st.disk_used = 0i64
             st.disk_capacity = cap
+            st.entries.clear()
+            st.visible_indices.clear()
+            st.scroll_row = 0u32
             true
         },
-        .None => false,
+        .None => rds_portable_grid_unmount(mut st),
     }
 }
 
@@ -3990,11 +4186,11 @@ pub fn rs_portable_grid_sync_disk_with_meta(
 ) -> bool {
     let slot: storage.SlotStack = storage.ContainerSession.get_slot(sess, 0u16)
     if storage.SlotStack.is_empty(slot) {
-        return rs_portable_grid_sync_disk(mut st, sess)
+        return rds_portable_grid_unmount(mut st)
     }
     let disk_id: u32 = match rs_disk_id_from_hash(slot.item_hash) {
         .Some(id) => id,
-        .None => return false,
+        .None => return rds_portable_grid_unmount(mut st),
     }
     let (u_hi, u_lo): (u64, u64) = match rs_lookup_disk_ref(components, slot.meta_id) {
         .Some(dref) => (dref.uuid_hi, dref.uuid_lo),
@@ -4015,9 +4211,12 @@ pub fn rs_portable_grid_sync_disk_with_meta(
             st.disk_item_id = disk_id
             st.disk_used = 0i64
             st.disk_capacity = cap
+            st.entries.clear()
+            st.visible_indices.clear()
+            st.scroll_row = 0u32
             true
         },
-        .None => false,
+        .None => rds_portable_grid_unmount(mut st),
     }
 }
 
@@ -4026,9 +4225,10 @@ pub fn rs_portable_grid_charge(mut st: RsPortableGridState, amount: i64) -> i64 
     if amount <= 0i64 || st.capacity <= 0i64 {
         return 0i64
     }
-    let space: i64 = if st.energy < st.capacity { st.capacity - st.energy } else { 0i64 }
+    let cur: i64 = if st.energy < 0i64 { 0i64 } else { st.energy }
+    let space: i64 = if cur < st.capacity { st.capacity - cur } else { 0i64 }
     let added: i64 = if amount < space { amount } else { space }
-    st.energy += added
+    st.energy = cur + added
     added
 }
 
@@ -4204,8 +4404,7 @@ pub fn apply_portable_grid_from_sync(ss: net.SyncState, h: PortableGridSync, mut
     }
     st.sort_dir = if net.SyncState.get_bool(ss, h.sort_asc) { storage.SortDir.Asc } else { storage.SortDir.Desc }
     st.search_query = net.SyncState.get_str(ss, h.search_query)
-    let sr: i64 = net.SyncState.get_i64(ss, h.scroll_row)
-    st.scroll_row = if sr > 0i64 { sr.to_u32() } else { 0u32 }
+    st.scroll_row = rds_clamp_u32(net.SyncState.get_i64(ss, h.scroll_row))
     st.redstone_mode = rds_redstone_from_i64(net.SyncState.get_i64(ss, h.redstone_mode), st.redstone_mode)
     st.energy = net.SyncState.get_i64(ss, h.energy)
     st.capacity = net.SyncState.get_i64(ss, h.capacity)
@@ -4239,7 +4438,12 @@ pub fn apply_portable_grid_c2s_action(act: net.SyncAction, h: PortableGridSync, 
         }
     } else if act.field_id == h.scroll_row.id {
         if act.value is .I64(v) && v >= 0i64 {
-            let next: u32 = v.to_u32()
+            let vn: u64 = st.visible_indices.len()
+            let total_rows: u64 = if vn == 0u64 { 0u64 } else { (vn - 1u64) / 9u64 + 1u64 }
+            let vis_u64: u64 = RS_PORTABLE_VISIBLE_ROWS.to_u64()
+            let max_s: u64 = if total_rows > vis_u64 { total_rows - vis_u64 } else { 0u64 }
+            let clamped: u32 = rds_clamp_u32(v)
+            let next: u32 = if clamped.to_u64() > max_s { rds_clamp_u32(max_s.to_i64()) } else { clamped }
             if next != st.scroll_row { st.scroll_row = next; return true }
         }
     } else if act.field_id == h.redstone_mode.id {
@@ -4333,8 +4537,19 @@ pub fn render_portable_grid_screen(
 
     // Disk mount status & horizontal FE progress bar
     let disk_lbl: str = if st.disk_mounted {
-        let u_s: str = text.format_compact_count(st.disk_used)
-        let c_s: str = text.format_compact_count(st.disk_capacity)
+        let is_fluid_disk: bool = disk_kind_mask_for_id(st.disk_item_id) == storage.KIND_MASK_FLUID
+        let u_s: str = if is_fluid_disk {
+            rs_gui_sdk_format_fluid(st.disk_used)
+        } else {
+            text.format_compact_count(st.disk_used)
+        }
+        let c_s: str = if st.disk_capacity == storage.DISK_CREATIVE {
+            "INF"
+        } else if is_fluid_disk {
+            rs_gui_sdk_format_fluid(st.disk_capacity)
+        } else {
+            text.format_compact_count(st.disk_capacity)
+        }
         "Disk: ${u_s}/${c_s}"
     } else {
         "No Disk"
