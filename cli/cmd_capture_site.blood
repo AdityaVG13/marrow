@@ -29,7 +29,7 @@ pub const SITE_MEDIA_HERO_ZOOM_PCT: u32 = 100u32
 /// Default tight compact-gallery framing zoom percentage (`150%`).
 pub const SITE_MEDIA_COMPACT_ZOOM_PCT: u32 = 150u32
 
-priv const CS_USAGE: str = "Usage: marrow capture-site [options]\n\nOptions:\n  --all                 Capture and encode every item in the plan\n  --only <id1,id2,...>  Capture and encode only the listed item IDs\n  --list                List all item IDs, kinds, outputs, and docs copies\n  --verify-plan         Validate site_media_plan.json and exit\n  --dry-run             Validate plan and print the execution schedule without launching Minecraft\n  --bin-dir <dir>       Directory holding marrow.dll, marrow-agent-core.jar, and .clot bundles\n  --control <path>      Attach to an existing running agent control.json instead of spawning\n  --gamedir <dir>       Attach to an existing running game directory (.marrow/control.json)\n  --agent-core          Use unified host/build/marrow-agent-core.jar (default)\n  --mvmap <path>        Optional MVMAP mapping table passed as -Dmarrow.mvmap=<path>\n  --mcpt <path>         Optional MCPT patch table passed as -Dmarrow.mcpt=<path>\n  --record-audio [wav]  Capture silent WAV via ALSOFT_DRIVERS=wave (default: ALSOFT_DRIVERS=null)\n  --rebuild-clots       Rebuild ember_full.clot before running\n  --out-dir <dir>       Output directory (default: site/public/media)\n  --plan <path>         Path to site_media_plan.json\n  --work-dir <dir>      Scratch directory for temp --gameDir and .mvid/.mkv files\n  --strips-dir <dir>    Optional directory for contact-sheet PNG strips of captured videos\n  --report <path>       Optional JSON summary report path\n  --skip-docs           Skip doc_only stills and docs/ copy outputs\n  --skip-encode         Capture/stage raw frames without running ffmpeg WebP/WebM encoding\n  --force               Force re-encoding even when an output file already exists within budget\n  --keep-raw            Preserve temp --gameDir, raw .mvid, lossless .mkv, and .png files\n  --json                Emit deterministic RFC 8259 JSON output\n  --self-test           Run offline schema, chunked HTTP, crop, MVID1, and ffmpeg-arg self-tests\n  -h, --help            Show this help message"
+priv const CS_USAGE: str = "Usage: marrow capture-site [options]\n\nOptions:\n  --all                 Capture and encode every item in the plan\n  --only <id1,id2,...>  Capture and encode only the listed item IDs\n  --list                List all item IDs, kinds, outputs, and docs copies\n  --verify-plan         Validate site_media_plan.json and exit\n  --dry-run             Validate plan and print the execution schedule without launching Minecraft\n  --bin-dir <dir>       Directory holding marrow.dll, marrow-agent-core.jar, and .clot bundles\n  --control <path>      Attach to an existing running agent control.json instead of spawning\n  --gamedir <dir>       Attach to an existing running game directory (.marrow/control.json)\n  --agent-core          Use unified host/build/marrow-agent-core.jar (default)\n  --mvmap <path>        Optional MVMAP mapping table passed as -Dmarrow.mvmap=<path>\n  --mcpt <path>         Optional MCPT patch table passed as -Dmarrow.mcpt=<path>\n  --record-audio [wav]  Capture silent WAV via ALSOFT_DRIVERS=wave (default: ALSOFT_DRIVERS=null)\n  --rebuild-clots       Rebuild ember .clot via fuse --compile before running\n  --out-dir <dir>       Output directory (default: site/public/media)\n  --plan <path>         Path to site_media_plan.json\n  --work-dir <dir>      Scratch directory for temp --gameDir and .mvid/.mkv files\n  --strips-dir <dir>    Optional directory for contact-sheet PNG strips of captured videos\n  --report <path>       Optional JSON summary report path\n  --skip-docs           Skip doc_only stills and docs/ copy outputs\n  --skip-encode         Capture/stage raw frames without running ffmpeg WebP/WebM encoding\n  --force               Force re-encoding even when an output file already exists within budget\n  --keep-raw            Preserve temp --gameDir, raw .mvid, lossless .mkv, and .png files\n  --json                Emit deterministic RFC 8259 JSON output\n  --self-test           Run offline schema, chunked HTTP, crop, MVID1, and ffmpeg-arg self-tests\n  -h, --help            Show this help message"
 
 priv const CS_MAX_ITEMS: u64 = 512u64
 priv const CS_MAX_ACTIONS: u64 = 256u64
@@ -4099,6 +4099,132 @@ priv fn cs_encode_selected_media(
     .Ok(move outputs)
 }
 
+priv struct CsClotRebuildSpec {
+    /// Session name (`"ember"`).
+    pub session: str
+    /// Mod directory passed to `fuse --compile`.
+    pub mods_dir: str
+    /// Marrow SDK workspace root passed to `fuse --compile`.
+    pub sdk_root: str
+    /// Target Minecraft version string from the plan.
+    pub mc_version: str
+    /// Destination `.clot` file path inside `bin_dir`.
+    pub out_path: str
+}
+
+priv fn cs_is_available_blood_exe(exe: str) -> bool needs { std.sys.Fs } {
+    if exe.len() == 0u64 || exe == "blood" || exe == "blood.exe" {
+        return false
+    }
+    fs_exists(exe) && !fs_is_dir(exe)
+}
+
+priv fn cs_resolve_ember_rebuild_source(plan_path: str) -> Result<(str, str), str> needs { std.sys.Fs, std.sys.Env } {
+    let plan_dir: str = pparent(resolve_abs_path(plan_path))
+    let ws_from_plan: Option<str> = if plan_dir.len() > 0u64 {
+        find_sdk_workspace_ancestor(plan_dir)
+    } else {
+        .None
+    }
+    let sdk_root: str = match ws_from_plan {
+        .Some(ws) => move ws,
+        .None => match resolve_sdk_root("", ".") {
+            .Ok { value } => move value,
+            .Err { error } => return .Err("--rebuild-clots: cannot locate Marrow workspace or SDK for ember (${error})"),
+        },
+    }
+    let ember_dir: str = pjoin(sdk_root, "examples/ember")
+    if !fs_is_dir(ember_dir) || !fs_exists(pjoin(ember_dir, "marrow.blood")) {
+        return .Err("--rebuild-clots: ember mod source not found at '${ember_dir}' (expected examples/ember/marrow.blood)")
+    }
+    .Ok((move ember_dir, move sdk_root))
+}
+
+priv fn cs_plan_needed_clot_rebuilds(
+    plan: SiteMediaPlan,
+    bin_dir: str,
+    need_ember: bool,
+    need_laser: bool,
+    plan_path: str,
+    blood_exe: str,
+) -> Result<Vec<CsClotRebuildSpec>, str> needs { std.sys.Fs, std.sys.Env } {
+    let specs: Vec<CsClotRebuildSpec> = Vec.new<CsClotRebuildSpec>()
+    if need_laser {
+        let .Some(lidx) = cs_find_session(plan, "laserio") else {
+            return .Err("--rebuild-clots: unknown session 'laserio'")
+        }
+        let laser_name: str = plan.sessions[lidx].clot
+        let laser_path: str = pjoin(bin_dir, laser_name)
+        if !fs_exists(laser_path) {
+            return .Err("--rebuild-clots: '${laser_name}' requires upstream MIT LaserIO assets; stage it via 'marrow import-assets' or 'marrow fuse --compile mods/laserio --assets-from <dir> -o ${laser_path}', or pass --bin-dir containing '${laser_name}'")
+        }
+    }
+    if need_ember {
+        let .Some(eidx) = cs_find_session(plan, "ember") else {
+            return .Err("--rebuild-clots: unknown session 'ember'")
+        }
+        let ember_name: str = plan.sessions[eidx].clot
+        let ember_path: str = pjoin(bin_dir, ember_name)
+        let (ember_dir, sdk_root) = match cs_resolve_ember_rebuild_source(plan_path) {
+            .Ok(pair) => move pair,
+            .Err(e) => return .Err(move e),
+        }
+        if !cs_is_available_blood_exe(blood_exe) {
+            return .Err("--rebuild-clots: blood compiler not found")
+        }
+        specs.push(CsClotRebuildSpec {
+            session: "ember",
+            mods_dir: move ember_dir,
+            sdk_root: move sdk_root,
+            mc_version: plan.mc_version.clone(),
+            out_path: move ember_path,
+        })
+    }
+    .Ok(move specs)
+}
+
+priv fn cs_write_rebuilt_clot(session: str, out_path: str, run: FuseRunResult) -> Result<(), str> needs { std.sys.Fs } {
+    if run.summary.err.len() > 0u64 {
+        return .Err("--rebuild-clots: fuse --compile failed for session '${session}': ${run.summary.err}")
+    }
+    if run.summary.image.len() == 0u64 {
+        return .Err("--rebuild-clots: fuse --compile produced an empty .clot for session '${session}'")
+    }
+    if !fs_write_bytes(out_path, run.summary.image.view_of()) {
+        return .Err("--rebuild-clots: failed to write rebuilt .clot for session '${session}': ${out_path}")
+    }
+    .Ok(())
+}
+
+priv fn cs_run_clot_rebuilds(
+    specs: [CsClotRebuildSpec],
+    as_json: bool,
+) -> Result<(), str> needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let i: u64 = 0u64
+    while i < specs.len() {
+        let spec: CsClotRebuildSpec = specs[i]
+        if !as_json {
+            out_line("Rebuilding ${spec.session} .clot via fuse --compile: ${spec.out_path}")
+        }
+        let excluded: Vec<str> = fuse_build_excluded_output_keys(spec.out_path, "", "")
+        let run: FuseRunResult = fuse_compile_mods_dir_with_outputs(
+            spec.mods_dir,
+            spec.mc_version,
+            spec.sdk_root,
+            false,
+            false,
+            FUSE_DEFAULT_RELEASE,
+            fuse_extra_opts_empty(),
+            excluded,
+        )
+        if cs_write_rebuilt_clot(spec.session, spec.out_path, run) is .Err(e) {
+            return .Err(move e)
+        }
+        i += 1u64
+    }
+    .Ok(())
+}
+
 /// Executes `marrow capture-site` and returns a POSIX exit code (`0` success,
 /// `1` runtime/capture/encode failure, `2` invalid arguments or invalid plan).
 pub fn cmd_capture_site(args: [str]) -> i32 needs {
@@ -4328,8 +4454,22 @@ pub fn cmd_capture_site(args: [str]) -> i32 needs {
     } else {
         if opts.rebuild_clots {
             let blood_exe: str = find_blood_exe()
-            if blood_exe.len() == 0u64 {
-                cs_emit_err(opts.as_json, "--rebuild-clots: blood compiler not found")
+            let rebuild_specs: Vec<CsClotRebuildSpec> = match cs_plan_needed_clot_rebuilds(
+                plan,
+                bin_dir,
+                dry_ember.len() > 0u64,
+                dry_laser.len() > 0u64,
+                opts.plan_path,
+                blood_exe,
+            ) {
+                .Ok(specs) => move specs,
+                .Err(e) => {
+                    cs_emit_err(opts.as_json, e)
+                    return 1i32
+                },
+            }
+            if cs_run_clot_rebuilds(rebuild_specs.view_of(), opts.as_json) is .Err(e) {
+                cs_emit_err(opts.as_json, e)
                 return 1i32
             }
         }

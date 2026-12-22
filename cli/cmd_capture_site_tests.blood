@@ -2343,3 +2343,152 @@ test "cli_capture_site_deferred_status_selection_and_validation" {
     let bad_type: str = "${hdr}\"items\":[{\"id\":\"a\",\"kind\":\"still\",\"status\":123,\"session\":\"ember\",\"out\":\"a.webp\",\"stage\":\"s\",\"time\":1000,\"pack\":0,\"camera\":{\"eye\":[0,0,0],\"target\":[0,0,1]},\"crop\":null,\"setup\":[]}],\"docs_copies\":[]}"
     assert site_media_parse_plan(bad_type, "bad-status-type") is .Err(_)
 }
+
+priv layer CstRebuildEnv(blood_bin: str, sdk_dir: str, tmp_dir: str): std.sys.Env {
+    fn var(name: str) -> std.Option<str> {
+        if name == "MARROW_BLOOD" && blood_bin.len() > 0u64 {
+            .Some(blood_bin.clone())
+        } else if name == "MARROW_SDK" && sdk_dir.len() > 0u64 {
+            .Some(sdk_dir.clone())
+        } else if name == "TMP" || name == "TEMP" || name == "TMPDIR" {
+            .Some(tmp_dir.clone())
+        } else {
+            .None
+        }
+    }
+    fn arg(_i: u64) -> std.Option<str> { .None }
+    fn arg_bytes(_i: u64) -> std.Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "test-host" }
+}
+
+test "cli_capture_site_rebuild_clots_planning_and_execution" {
+    match capture_site_parse_args(["capture-site", "--all", "--rebuild-clots"]) {
+        .Ok(o) => assert o.rebuild_clots,
+        .Err(_) => assert false,
+    }
+
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemClock, std.sys.SystemProcess, sys.SysC } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-capture-site-rebuild-tmp")
+        fs_remove_tree_quiet(base)
+        defer fs_remove_tree_quiet(base)
+        assert fs_mkdir_all(base)
+
+        let inner_tmp: str = pjoin(base, "tmp")
+        assert fs_mkdir_all(inner_tmp)
+        let fake_blood: str = pjoin(base, "fake-blood")
+        assert fs_write_text(fake_blood, "stub")
+
+        // Bare fallback names returned by find_blood_exe are rejected as unavailable.
+        assert !cs_is_available_blood_exe("")
+        assert !cs_is_available_blood_exe("blood")
+        assert !cs_is_available_blood_exe("blood.exe")
+        assert !cs_is_available_blood_exe(base)
+        assert !cs_is_available_blood_exe(pjoin(base, "missing-blood"))
+        assert cs_is_available_blood_exe(fake_blood)
+
+        let ws: str = pjoin(base, "ws")
+        assert fs_write_text(pjoin(ws, "workspace.blood"), "Workspace { members: [\"packages/core/prim\", \"packages/sdk\"] }\n")
+        assert fs_write_text(pjoin(ws, "packages/core/prim/package.blood"), "Package { name: \"prim\", caps: [] }\n")
+        assert fs_write_text(pjoin(ws, "packages/sdk/package.blood"), "Package { name: \"marrow\", caps: [] }\n")
+        let plan_path: str = pjoin(ws, "tests/e2e/site_media_plan.json")
+        let plan_json: str = "{\"version\":1,\"seed\":\"0x1\",\"mc_version\":\"26.1.2\",\"width\":1280,\"height\":720,\"gui_scale\":2,\"render_distance\":10,\"max_fps\":120,\"fps\":30,\"pace\":\"fixed_step\",\"default_out_dir\":\"site/public/media\",\"max_webm_bytes\":2097152,\"max_webp_bytes\":204800,\"codec\":{\"video\":\"libvpx-vp9\",\"crf\":29,\"hero_crf\":27,\"hero_crf_max_bytes\":921600,\"deadline\":\"good\",\"pix_fmt\":\"yuv420p\",\"gop\":60,\"row_mt\":1,\"audio\":false,\"webp_quality\":86,\"webp_compression_level\":6},\"sessions\":{\"ember\":{\"clot\":\"ember_full.clot\",\"courtyard\":\"none\"},\"laserio\":{\"clot\":\"laserio_combined.clot\",\"courtyard\":\"none\"}},\"stages\":{\"s\":{\"floor_block\":\"minecraft:stone\",\"wait_ms\":0,\"wait_frames\":1,\"commands\":[]}},\"items\":[{\"id\":\"e-still\",\"kind\":\"still\",\"session\":\"ember\",\"out\":\"e.webp\",\"stage\":\"s\",\"time\":1000,\"pack\":0,\"camera\":{\"eye\":[0,0,0],\"target\":[0,0,1]},\"crop\":null,\"setup\":[]},{\"id\":\"l-still\",\"kind\":\"still\",\"session\":\"laserio\",\"out\":\"l.webp\",\"stage\":\"s\",\"time\":1000,\"pack\":0,\"camera\":{\"eye\":[0,0,0],\"target\":[0,0,1]},\"crop\":null,\"setup\":[]}],\"docs_copies\":[]}"
+        assert fs_write_text(plan_path, plan_json)
+        let plan: SiteMediaPlan = match site_media_parse_plan(plan_json, plan_path) {
+            .Ok(p) => move p,
+            .Err(_) => { assert false; return },
+        }
+        let bin_dir: str = pjoin(base, "bin")
+        let out_dir: str = pjoin(base, "out")
+        let cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+        defer std.sync.Shared.release_mutex(move cap)
+
+        provide { CstRebuildEnv(fake_blood.clone(), ws.clone(), inner_tmp.clone()), E2eCaptureStdio(cap) } {
+            // 1. --dry-run ignores --rebuild-clots and succeeds without touching bin_dir or out_dir.
+            assert cmd_capture_site([
+                "capture-site", "--all", "--dry-run", "--rebuild-clots",
+                "--plan", plan_path.clone(), "--bin-dir", bin_dir.clone(), "--out-dir", out_dir.clone(), "--json",
+            ]) == 0i32
+            let _ = cst_read_cap(cap)
+            assert !fs_exists(out_dir)
+
+            // 2. Missing laserio_combined.clot fails fast with an actionable upstream-assets error before creating out_dir.
+            let rc_l: i32 = cmd_capture_site([
+                "capture-site", "--only", "l-still", "--rebuild-clots",
+                "--plan", plan_path.clone(), "--bin-dir", bin_dir.clone(), "--out-dir", out_dir.clone(), "--json",
+            ])
+            assert rc_l == 1i32
+            let err_l: str = cst_read_cap(cap)
+            assert err_l.contains("laserio_combined.clot") && err_l.contains("upstream MIT LaserIO assets")
+            assert !fs_exists(out_dir)
+
+            // 3. When both sessions are needed and laserio is missing, planning fails fast before requiring ember sources.
+            match cs_plan_needed_clot_rebuilds(plan, bin_dir, true, true, plan_path, "blood.exe") {
+                .Ok(_) => assert false,
+                .Err(e) => assert e.contains("laserio_combined.clot"),
+            }
+
+            // 4. Staged laserio_combined.clot succeeds planning with zero rebuilds when only laserio is selected.
+            assert fs_write_text(pjoin(bin_dir, "laserio_combined.clot"), "staged-laserio")
+            match cs_plan_needed_clot_rebuilds(plan, bin_dir, false, true, plan_path, "blood.exe") {
+                .Ok(specs) => assert specs.len() == 0u64,
+                .Err(_) => assert false,
+            }
+
+            // 5. Missing examples/ember fails clearly before creating out_dir.
+            let rc_no_ember: i32 = cmd_capture_site([
+                "capture-site", "--only", "e-still", "--rebuild-clots",
+                "--plan", plan_path.clone(), "--bin-dir", bin_dir.clone(), "--out-dir", out_dir.clone(), "--json",
+            ])
+            assert rc_no_ember == 1i32
+            let err_ne: str = cst_read_cap(cap)
+            assert err_ne.contains("ember mod source not found")
+            assert !fs_exists(out_dir)
+
+            // 6. Add an invalid ember manifest (missing hook cap) so fuse --compile executes and fails fast without spawning blood.
+            let ember_dir: str = pjoin(ws, "examples/ember")
+            assert fs_write_text(
+                pjoin(ember_dir, "marrow.blood"),
+                "Mod {\n    id: \"ember\"\n    name: \"Ember\"\n    version: \"0.1.0\"\n    side: .Client\n    mc: [\"26.1.2\"]\n    caps: []\n    hooks: [.Hud2d]\n    deps: []\n}\n",
+            )
+            // Missing blood compiler is rejected even when examples/ember exists.
+            match cs_plan_needed_clot_rebuilds(plan, bin_dir, true, false, plan_path, "blood.exe") {
+                .Ok(_) => assert false,
+                .Err(e) => assert e.contains("blood compiler not found"),
+            }
+            // Valid blood compiler yields one exact ember rebuild spec.
+            match cs_plan_needed_clot_rebuilds(plan, bin_dir, true, false, plan_path, fake_blood) {
+                .Ok(specs) => {
+                    assert specs.len() == 1u64
+                    assert specs[0u64].session == "ember"
+                    assert specs[0u64].mc_version == "26.1.2"
+                    assert specs[0u64].out_path == pjoin(bin_dir, "ember_full.clot")
+                },
+                .Err(_) => assert false,
+            }
+            // Failed fuse --compile reports the failure and leaves an existing ember_full.clot intact.
+            let ember_clot: str = pjoin(bin_dir, "ember_full.clot")
+            assert fs_write_text(ember_clot, "previous-ember")
+            let rc_fuse: i32 = cmd_capture_site([
+                "capture-site", "--only", "e-still", "--rebuild-clots",
+                "--plan", plan_path.clone(), "--bin-dir", bin_dir.clone(), "--out-dir", out_dir.clone(), "--json",
+            ])
+            assert rc_fuse == 1i32
+            let err_fuse: str = cst_read_cap(cap)
+            assert err_fuse.contains("fuse --compile failed for session 'ember'")
+            assert fs_read_text(ember_clot) == .Some("previous-ember")
+            assert !fs_exists(out_dir)
+
+            // 7. Successful rebuild output writes the .clot image; empty output is rejected.
+            let ok_run: FuseRunResult = build_c_tags_only_clot()
+            let written_clot: str = pjoin(base, "nested/rebuilt.clot")
+            assert cs_write_rebuilt_clot("ember", written_clot, ok_run) is .Ok
+            assert fs_exists(written_clot)
+            let empty_run: FuseRunResult = empty_fuse_run_err("")
+            match cs_write_rebuilt_clot("ember", ember_clot, empty_run) {
+                .Ok(()) => assert false,
+                .Err(e) => assert e.contains("empty .clot"),
+            }
+            assert fs_read_text(ember_clot) == .Some("previous-ember")
+        }
+    }
+}

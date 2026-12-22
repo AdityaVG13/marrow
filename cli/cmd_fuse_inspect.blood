@@ -863,41 +863,24 @@ priv fn fuse_mods_from_dir_with_outputs(
     }
 
     let t_solve0: u64 = std.sys.Clock.now()
-    let order: Vec<u32> = try {
-        manifest.solve_topo(mods, allow_host_caps)?
-    } catch {
-        e => return empty_fuse_run_err("dependency solve failed: ${format_manifest_err(e)}"),
-    }
-    let cap_i: u64 = 0u64
-    while cap_i < order.len() {
-        let orig_idx: u64 = order[cap_i].to_u64()
-        match manifest.check_hook_caps(mods[orig_idx]) {
-            .Ok { .. } => (),
-            .Err { error } => return empty_fuse_run_err("pack solve failed: ${manifest.format_solve_error(error)}"),
-        }
-        cap_i += 1u64
+    let allowed_caps: u64 = if allow_host_caps { manifest.CAP_HOST_MASK } else { 0u64 }
+    let solved: manifest.ResolvedPackV2 = match manifest.solve_pack_v2(mods, mc_ver, allowed_caps) {
+        .Ok { value } => move value,
+        .Err { error } => return empty_fuse_run_err("pack solve failed: ${manifest.format_solve_error(error)}"),
     }
     let solve_ns: u64 = std.sys.Clock.now() - t_solve0
 
     let t_build0: u64 = std.sys.Clock.now()
     let cb: pack.ClotBuilder = pack.ClotBuilder.new()
-    let union_hooks: u64 = 0u64
-    let union_caps: u64 = 0u64
-
-    let mi: u64 = 0u64
-    while mi < mods.len() {
-        let m_side: u8 = manifest.side_to_u8(mods[mi].side)
-        let _slot: u32 = cb.add_mod(mods[mi].id, mods[mi].version, m_side, mods[mi].caps_mask, mods[mi].hooks_mask)
-        union_hooks = union_hooks | mods[mi].hooks_mask
-        union_caps = union_caps | mods[mi].caps_mask
-        mi += 1u64
-    }
-
-    let topo16: Vec<u16> = Vec.with_capacity<u16>(order.len())
-    let oi: u64 = 0u64
-    while oi < order.len() {
-        topo16.push(order[oi].to_u16())
-        oi += 1u64
+    let resolved_n: u64 = solved.order.len()
+    let topo16: Vec<u16> = Vec.with_capacity<u16>(resolved_n)
+    let slot_i: u64 = 0u64
+    while slot_i < resolved_n {
+        let orig_idx: u64 = solved.order[slot_i].to_u64()
+        let m_side: u8 = manifest.side_to_u8(mods[orig_idx].side)
+        let _slot: u32 = cb.add_mod(mods[orig_idx].id, mods[orig_idx].version, m_side, mods[orig_idx].caps_mask, mods[orig_idx].hooks_mask)
+        topo16.push(slot_i.to_u16())
+        slot_i += 1u64
     }
     cb.set_topo_order(topo16.view_of())
 
@@ -906,10 +889,10 @@ priv fn fuse_mods_from_dir_with_outputs(
         let hmask: u64 = 1u64 << hbit.to_u64()
         let hmods: Vec<u16> = Vec.new<u16>()
         let k: u64 = 0u64
-        while k < order.len() {
-            let idx: u64 = order[k].to_u64()
-            if (mods[idx].hooks_mask & hmask) != 0u64 {
-                hmods.push(idx.to_u16())
+        while k < resolved_n {
+            let orig_idx: u64 = solved.order[k].to_u64()
+            if (mods[orig_idx].hooks_mask & hmask) != 0u64 {
+                hmods.push(k.to_u16())
             }
             k += 1u64
         }
@@ -917,19 +900,19 @@ priv fn fuse_mods_from_dir_with_outputs(
         hbit += 1u32
     }
 
-    let policy_c_tags: bool = fuse_any_mod_policy_wants_c_tags(mod_dirs, order.view_of(), extra.upstream_dirs)
+    let policy_c_tags: bool = fuse_any_mod_policy_wants_c_tags(mod_dirs, solved.order.view_of(), extra.upstream_dirs)
     let stage: FuseAssetStage = fuse_stage_new(include_c_tags || policy_c_tags)
 
     let ai: u64 = 0u64
-    while ai < order.len() {
-        let orig_idx: u64 = order[ai].to_u64()
+    while ai < resolved_n {
+        let orig_idx: u64 = solved.order[ai].to_u64()
         match fuse_stage_ingest_mod_dir(mut stage, mut cb, mods[orig_idx].id, mod_dirs[orig_idx], excluded_keys) {
             .Ok { .. } => (),
             .Err { error } => return empty_fuse_run_err(error),
         }
         ai += 1u64
     }
-    match fuse_stage_ingest_extra(mut stage, mut cb, mod_dirs, order.view_of(), extra, mc_ver, excluded_keys) {
+    match fuse_stage_ingest_extra(mut stage, mut cb, mod_dirs, solved.order.view_of(), extra, mc_ver, excluded_keys) {
         .Ok { .. } => (),
         .Err { error } => return empty_fuse_run_err(error),
     }
@@ -939,16 +922,16 @@ priv fn fuse_mods_from_dir_with_outputs(
         c_tag_count = fuse_stage_add_c_tags_vfs(mut stage, mut cb)
     }
 
-    let loaded_mods: Vec<u64> = fuse_collect_loaded_mods(mods, order.view_of(), stage.extra_loaded_mods.view_of())
+    let loaded_mods: Vec<u64> = fuse_collect_loaded_mods(mods, solved.order.view_of(), stage.extra_loaded_mods.view_of())
     let fin: FuseStageFinal = fuse_stage_finalize_sections(move stage, mut cb, loaded_mods.view_of(), mc_code, false)
 
     let image: Vec<u8> = pack.ClotBuilder.finish(move cb)
     let build_ns: u64 = std.sys.Clock.now() - t_build0
 
     let t_cg0: u64 = std.sys.Clock.now()
-    let lock_text: str = manifest.encode_lockfile(mods, order.view_of())
+    let lock_text: str = manifest.encode_lockfile(mods, solved.order.view_of())
     let mod_namespaces: Vec<str> = fuse_collect_mod_namespaces(mod_dirs)
-    let dispatch_text: str = match manifest.emit_fused_dispatch_v2_with_namespaces(mods, order.view_of(), mod_namespaces) {
+    let dispatch_text: str = match manifest.emit_fused_dispatch_v2_with_namespaces(mods, solved.order.view_of(), mod_namespaces) {
         .Ok { value } => move value,
         .Err { error } => return empty_fuse_run_err(error),
     }
@@ -957,7 +940,9 @@ priv fn fuse_mods_from_dir_with_outputs(
 
     let b3_hex: str = if image.len() >= 64u64 { fmt_hex_bytes(image.view_of()[32u64..64u64]) } else { "" }
     let img_len: u64 = image.len()
-    let m_len: u64 = mods.len()
+    let m_len: u64 = resolved_n
+    let union_hooks: u64 = solved.union_hooks_mask
+    let union_caps: u64 = solved.union_caps_mask
 
     FuseRunResult {
         summary: FusedPackSummary {
@@ -7860,5 +7845,103 @@ test "cli_fuse_synth_client_items_do_not_clobber_auto_clot" {
                 assert false
             },
         }
+    }
+}
+
+test "cli_fuse_plain_uses_solve_pack_v2_provides_and_selected_indices" {
+    provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemClock, std.sys.SystemProcess } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-fuse-plain-v2-tmp")
+        fs_remove_tree_quiet(base)
+        defer fs_remove_tree_quiet(base)
+
+        // 1. Plain fuse resolves a virtual `provides` alias and compacts slots in topological order.
+        let alias_dir: str = pjoin(base, "alias_pack")
+        let app_dir: str = pjoin(alias_dir, "a_consumer")
+        let kit_dir: str = pjoin(alias_dir, "z_provider")
+        assert fs_mkdir_all(app_dir)
+        assert fs_mkdir_all(kit_dir)
+        assert fs_write_text(
+            pjoin(app_dir, "marrow.blood"),
+            "Mod {\n    id: \"app_consumer\"\n    name: \"Consumer\"\n    version: \"1.0.0\"\n    side: .Client\n    mc: [\"1.21.1\"]\n    caps: []\n    hooks: [.Init]\n    deps: [\"shared_ui_alias\"]\n}\n",
+        )
+        assert fs_write_text(
+            pjoin(kit_dir, "marrow.blood"),
+            "Kit {\n    id: \"marrow/kits/ui_impl\"\n    name: \"UiImpl\"\n    version: \"0.2.0\"\n    side: .Client\n    mc: [\"1.21.1\"]\n    caps: []\n    hooks: [.Init]\n    provides: [\"shared_ui_alias\"]\n    deps: []\n}\n",
+        )
+        let alias_res: FusedPackSummary = fuse_mods_from_dir(alias_dir, false)
+        assert alias_res.err.len() == 0u64
+        assert alias_res.mod_count == 2u64
+        let alias_raw: [u8] = alias_res.image.view_of()
+        assert pack.verify_header(alias_raw) is .Ok { .. }
+        assert pack.verify_digest(alias_raw) is .Ok { .. }
+        assert pack.mod_count(alias_raw) == 2u32
+        assert slice_to_str_lossy(pack.mod_id_slice(alias_raw, 0u32)) == "marrow/kits/ui_impl"
+        assert slice_to_str_lossy(pack.mod_id_slice(alias_raw, 1u32)) == "app_consumer"
+        assert pack.read_topo_order_at(alias_raw, 0u64) == .Some(0u16)
+        assert pack.read_topo_order_at(alias_raw, 1u64) == .Some(1u16)
+        let alias_init: [u8] = pack.hook_table_slice(alias_raw, 0u64)
+        assert alias_init.len() == 4u64
+        assert std.bytes.load_u16_le(alias_init, 0u64) == 0u16
+        assert std.bytes.load_u16_le(alias_init, 2u64) == 1u16
+        assert alias_res.lock_text.contains("marrow/kits/ui_impl")
+        assert alias_res.lock_text.contains("app_consumer")
+        assert alias_res.dispatch_text.contains("app_consumer.on_init()")
+
+        let alias_out: str = pjoin(base, "alias.clot")
+        assert cmd_fuse(["fuse", alias_dir.clone(), "-o", alias_out.clone()]) == 0u8
+        assert fs_exists(alias_out)
+
+        // 2. Plain fuse rejects MC version mismatch via solve_pack_v2.
+        let bad_mc: FuseRunResult = fuse_mods_from_dir_with_opts(alias_dir, "", "26.1.2", false, false, fuse_extra_opts_empty())
+        assert bad_mc.summary.err.len() > 0u64
+        assert bad_mc.summary.err.contains("pack solve failed")
+
+        // 3. When multiple versions of one mod id exist, only the selected version enters the pack, lock, hooks, and dispatch.
+        let multi_dir: str = pjoin(base, "multi_ver")
+        let old_dir: str = pjoin(multi_dir, "01_lib_old")
+        let new_dir: str = pjoin(multi_dir, "02_lib_new")
+        let user_dir: str = pjoin(multi_dir, "00_user")
+        assert fs_mkdir_all(pjoin(old_dir, "assets/corelib"))
+        assert fs_mkdir_all(pjoin(new_dir, "assets/corelib"))
+        assert fs_mkdir_all(user_dir)
+        assert fs_write_text(pjoin(old_dir, "package.blood"), "Package { name: \"corelib_old\", caps: [] }\n")
+        assert fs_write_text(pjoin(new_dir, "package.blood"), "Package { name: \"corelib_new\", caps: [] }\n")
+        assert fs_write_text(pjoin(old_dir, "assets/corelib/v1.txt"), "old")
+        assert fs_write_text(pjoin(new_dir, "assets/corelib/v2.txt"), "new")
+        assert fs_write_text(
+            pjoin(old_dir, "marrow.blood"),
+            "Mod {\n    id: \"corelib\"\n    name: \"CoreLib\"\n    version: \"1.0.0\"\n    side: .Client\n    mc: [\"1.21.1\"]\n    caps: [.Render]\n    hooks: [.ClientTick]\n    deps: []\n}\n",
+        )
+        assert fs_write_text(
+            pjoin(new_dir, "marrow.blood"),
+            "Mod {\n    id: \"corelib\"\n    name: \"CoreLib\"\n    version: \"2.0.0\"\n    side: .Client\n    mc: [\"1.21.1\"]\n    caps: [.Hud]\n    hooks: [.Init]\n    provides: [\"core_api\"]\n    deps: []\n}\n",
+        )
+        assert fs_write_text(
+            pjoin(user_dir, "marrow.blood"),
+            "Mod {\n    id: \"app_user\"\n    name: \"AppUser\"\n    version: \"0.9.0\"\n    side: .Client\n    mc: [\"1.21.1\"]\n    caps: []\n    hooks: [.Init]\n    deps: [\"core_api\"]\n}\n",
+        )
+        let multi_res: FusedPackSummary = fuse_mods_from_dir(multi_dir, false)
+        assert multi_res.err.len() == 0u64
+        assert multi_res.mod_count == 2u64
+        assert multi_res.union_caps == (1u64 << 4u64)
+        assert multi_res.union_hooks == 1u64
+        let multi_raw: [u8] = multi_res.image.view_of()
+        assert pack.mod_count(multi_raw) == 2u32
+        assert slice_to_str_lossy(pack.mod_id_slice(multi_raw, 0u32)) == "corelib"
+        assert slice_to_str_lossy(pack.mod_ver_slice(multi_raw, 0u32)) == "2.0.0"
+        assert slice_to_str_lossy(pack.mod_id_slice(multi_raw, 1u32)) == "app_user"
+        assert pack.read_topo_order_at(multi_raw, 0u64) == .Some(0u16)
+        assert pack.read_topo_order_at(multi_raw, 1u64) == .Some(1u16)
+        let multi_init: [u8] = pack.hook_table_slice(multi_raw, 0u64)
+        assert multi_init.len() == 4u64
+        assert std.bytes.load_u16_le(multi_init, 0u64) == 0u16
+        assert std.bytes.load_u16_le(multi_init, 2u64) == 1u16
+        assert pack.hook_table_slice(multi_raw, 3u64).len() == 0u64
+        assert pack.lookup_asset(multi_raw, "corelib:v1.txt") is .None
+        assert pack.lookup_asset(multi_raw, "corelib:v2.txt") is .Some(_)
+        assert multi_res.lock_text.contains("2.0.0")
+        assert !multi_res.lock_text.contains("1.0.0")
+        assert multi_res.dispatch_text.contains("corelib_new.on_init()")
+        assert !multi_res.dispatch_text.contains("corelib_old")
     }
 }
