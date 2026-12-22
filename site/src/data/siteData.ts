@@ -71,12 +71,12 @@ export const HERO_SLIDES: readonly HeroSlide[] = [
 // packages/core/mappings/builtin.blood (MVMAP entries), host/src/build-core.ps1 (host-core suites),
 // packages/core/pack/lib.blood (MAX_SECTIONS), and packages/game/datapack/c_tags.blood (C_TAG_COUNT).
 export const SITE_COUNTS = {
-  cliCommands: 34,
+  cliCommands: 40,
   workspacePackages: 84,
   hooks: 45,
   sdkV2Opcodes: 118,
-  mvmapEntries: 2083,
-  hostCoreSuites: 24,
+  mvmapEntries: 2103,
+  hostCoreSuites: 29,
   clotSections: 16,
   gradingPresets: 30,
   modPorts: 5,
@@ -1264,7 +1264,7 @@ export interface EraComparison {
 }
 
 // Mapping counts verified directly against packages/core/mappings/builtin.blood
-// (2,083 javap-verified MVMAP entries total: 495 + 775 + 813).
+// (2,103 javap-verified MVMAP entries total: 515 + 775 + 813).
 export const ERA_COMPARISONS: readonly EraComparison[] = [
   {
     version: "1.7.10",
@@ -1273,7 +1273,7 @@ export const ERA_COMPARISONS: readonly EraComparison[] = [
     adapter: "host-core (--release 8)",
     status: "10/10 captures live",
     tone: "live",
-    mappings: { classes: 99, fields: 157, methods: 239 },
+    mappings: { classes: 102, fields: 160, methods: 253 },
     imageSrc: "/media/standalone-1710-title.webp",
     imageAlt: "Unmodified vanilla Minecraft 1.7.10 title screen running Marrow's Mojangles vitals HUD with zero Forge or LWJGL3ify",
     note: "10/10 cold-start 200 OK PNG captures (fboEnable:true, zero Forge, zero traps, clean exit 0 in 6.16 s) on unified host-core with Java 8 JNI and LWJGL 2.",

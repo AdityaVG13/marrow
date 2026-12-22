@@ -102,7 +102,7 @@ pub fn format_summary() -> (str, str, str) {
         type: "callout",
         tone: "status",
         title: "Status",
-        text: "The single native CLI exposes **34 CLI commands**. Headless loopback HTTP control (`/state`, `/tree`, `/act`, `/wait`, `/screenshot`, `/bench`, `/logs`, `/record/*`), pure-Blood scenario validation and execution (`marrow e2e --validate`), headless VP9 WebM recording with contact sheets (`marrow record`), baseline receipt extraction (`marrow extract-baselines`), 8 deterministic property suites (`marrow prop`), PNG diffing (`marrow diff-png`), batch golden checks (`marrow snapshot`), parity validation (`marrow parity`), `marrow mcp`, and standalone live capture on `1.7.10` (`10/10` cold-start `200 OK`, `fboEnable:true`, zero Forge), `1.21.1`, and `26.1.2` all work today. Use `marrow launch-plan` to emit `options.txt` (including `fboEnable:true` on `1.7.10`) and `ALSOFT_DRIVERS=null` for silent headless runs.",
+        text: "The single native CLI exposes **40 CLI commands**. Headless loopback HTTP control (`/state`, `/tree`, `/act`, `/wait`, `/screenshot`, `/bench`, `/logs`, `/record/*`), pure-Blood scenario validation and execution (`marrow e2e --validate`), headless VP9 WebM recording with contact sheets (`marrow record`), baseline receipt extraction (`marrow extract-baselines`), 8 deterministic property suites (`marrow prop`), PNG diffing (`marrow diff-png`), batch golden checks (`marrow snapshot`), parity validation (`marrow parity`), `marrow mcp`, and standalone live capture on `1.7.10` (`10/10` cold-start `200 OK`, `fboEnable:true`, zero Forge), `1.21.1`, and `26.1.2` all work today. Use `marrow launch-plan` to emit `options.txt` (including `fboEnable:true` on `1.7.10`) and `ALSOFT_DRIVERS=null` for silent headless runs.",
       },
       {
         type: "p",
@@ -169,7 +169,7 @@ marrow diff-png before.png after.png --diff-out diff.png --json`,
       },
       {
         type: "p",
-        text: "For pure-Blood CI and recording workflows, validate specs with `marrow e2e --validate --dir tests/e2e/scenarios`, run property tests across all 8 suites with `marrow prop`, record a headless clip plus contact sheet with `marrow record --scenario tests/e2e/scenarios/shaders_showcase_record.json --out clip.webm --contact-sheet sheet.png`, check golden PNGs with `marrow snapshot --actual <dir> --golden <dir>` (`--update` to refresh intentional changes), and verify parity crops with `marrow parity --cases <path> --strict`. For scale, legacy-JAR audits, and baseline receipts, use native `marrow audit-mods`, `marrow gen-200-mods`, and `marrow extract-baselines`. The workspace holds **84** packages (`Tier 0..7`, **408** edges, **0** cycles, **0** refused tests, **0** Blood strict-wiring violations) and **24/24** `host-core` suites (`marrow-agent-core.jar`) across `1.7.10`, `1.21.1`, and `26.1.2`.",
+        text: "For pure-Blood CI and recording workflows, validate specs with `marrow e2e --validate --dir tests/e2e/scenarios`, run property tests across all 8 suites with `marrow prop`, record a headless clip plus contact sheet with `marrow record --scenario tests/e2e/scenarios/shaders_showcase_record.json --out clip.webm --contact-sheet sheet.png`, check golden PNGs with `marrow snapshot --actual <dir> --golden <dir>` (`--update` to refresh intentional changes), and verify parity crops with `marrow parity --cases <path> --strict`. For scale, legacy-JAR audits, and baseline receipts, use native `marrow audit-mods`, `marrow gen-200-mods`, and `marrow extract-baselines`. The workspace holds **84** packages (`Tier 0..7`, **408** edges, **0** cycles, **0** refused tests, **0** Blood strict-wiring violations) and **29/29** `host-core` suites (`marrow-agent-core.jar`) across `1.7.10`, `1.21.1`, and `26.1.2`.",
       },
       { type: "h2", id: "mcp", text: "Connect an MCP client" },
       {
@@ -286,7 +286,7 @@ marrow inspect pack.clot --json`,
       },
       {
         type: "p",
-        text: "`marrow fuse` writes `marrow.lock` v2 (`format_version: 2`, with per-mod 64-character lowercase `blake3_hex`, `caps_mask`, and `hooks_mask`) and `generated_dispatch.blood` beside `pack.clot`. Override either path with `--lock <marrow.lock>` or `--dispatch <generated_dispatch.blood>`. To generate synthetic heterogeneous packs, audit legacy mod directories, or refresh baseline receipts, use `marrow gen-200-mods`, `marrow audit-mods`, and `marrow extract-baselines` (part of the **34 CLI commands**). See [Your first mod](/docs/first-mod) for a full walkthrough.",
+        text: "`marrow fuse` writes `marrow.lock` v2 (`format_version: 2`, with per-mod 64-character lowercase `blake3_hex`, `caps_mask`, and `hooks_mask`) and `generated_dispatch.blood` beside `pack.clot`. Override either path with `--lock <marrow.lock>` or `--dispatch <generated_dispatch.blood>`. To generate synthetic heterogeneous packs, audit legacy mod directories, or refresh baseline receipts, use `marrow gen-200-mods`, `marrow audit-mods`, and `marrow extract-baselines` (part of the **40 CLI commands**). See [Your first mod](/docs/first-mod) for a full walkthrough.",
       },
     ],
   },

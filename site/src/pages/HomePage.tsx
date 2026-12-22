@@ -160,7 +160,7 @@ export function HomePage() {
           <div className="sec-head">
             <h2 className="sec-title">1.7.10 to 26.1.2. One codebase.</h2>
             <p className="sec-sub">
-              One multi-release host JAR covers Java 8 on 1.7.10 and Java 25 on 1.21.1 and 26.1.2, backed by 2,083 MVMAP entries.
+              One multi-release host JAR covers Java 8 on 1.7.10 and Java 25 on 1.21.1 and 26.1.2, backed by 2,103 MVMAP entries.
             </p>
           </div>
           <ErasBeat />
