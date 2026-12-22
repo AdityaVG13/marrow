@@ -18,6 +18,12 @@ pub const ITEM_ATLAS_ROWS: u32 = 16u32
 /// Total number of addressable icon slots in the `uItem` sheet (`256`).
 pub const ITEM_ATLAS_SLOTS: u16 = 256u16
 
+/// Width and height of one fixed item icon slot cell inside `uItem` in texels (`64`).
+pub const ITEM_ICON_CELL: u32 = 64u32
+
+/// Width and height of the runtime-owned `uItem` atlas in texels (`2048x2048`).
+pub const OWNED_ITEM_ATLAS_DIM: i32 = 2048i32
+
 priv const TOOLTIP_PAD_X: f32 = 6.0f32
 priv const TOOLTIP_PAD_Y: f32 = 5.0f32
 priv const TOOLTIP_LINE_GAP: f32 = 2.0f32
@@ -52,10 +58,14 @@ priv fn norm_uv_u16(texel: u32, dim: u32) -> u16 {
     ((clamped * 65535u64 + (d / 2u64)) / d).to_u16()
 }
 
-priv fn mc_shadow_color(rgba: u32) -> u32 {
-    let rgb: u32 = (rgba >> 8u32) & 0xFCFCFCu32
-    let a: u32 = rgba & 0xFFu32
-    ((rgb >> 2u32) << 8u32) | a
+priv fn norm_uv_f32_u16(texel: f32, dim: i32) -> u16 {
+    if dim <= 0i32 || !std.f32.is_finite(texel) {
+        return 0u16
+    }
+    let t: f64 = texel.to_f64() / dim.to_f64()
+    let clamped: f64 = if t < 0.0f64 { 0.0f64 } else if t > 1.0f64 { 1.0f64 } else { t }
+    let scaled: f64 = std.f64.floor(clamped * 65535.0f64 + 0.5f64)
+    if scaled <= 0.0f64 { 0u16 } else if scaled >= 65535.0f64 { 65535u16 } else { scaled.to_u16() }
 }
 
 priv fn durability_color(d: f32) -> u32 {
@@ -71,15 +81,19 @@ priv fn durability_color(d: f32) -> u32 {
     }
 }
 
-priv fn item_slot_uv(slot_idx: u16) -> (u16, u16, u16, u16) {
+priv fn item_slot_uv_in(slot_idx: u16, tex_w: i32, tex_h: i32) -> (u16, u16, u16, u16) {
     let idx: u32 = (slot_idx % ITEM_ATLAS_SLOTS).to_u32()
     let col: u32 = idx % ITEM_ATLAS_COLS
     let row: u32 = idx / ITEM_ATLAS_COLS
+    let dw: u32 = if tex_w > 0i32 { tex_w.to_u32() } else { ITEM_ATLAS_DIM }
+    let dh: u32 = if tex_h > 0i32 { tex_h.to_u32() } else { ITEM_ATLAS_DIM }
+    let x0: u32 = col * ITEM_ICON_CELL
+    let y0: u32 = row * ITEM_ICON_CELL
     (
-        norm_uv_u16(col, ITEM_ATLAS_COLS),
-        norm_uv_u16(row, ITEM_ATLAS_ROWS),
-        norm_uv_u16(col + 1u32, ITEM_ATLAS_COLS),
-        norm_uv_u16(row + 1u32, ITEM_ATLAS_ROWS),
+        norm_uv_u16(x0, dw),
+        norm_uv_u16(y0, dh),
+        norm_uv_u16(x0 + ITEM_ICON_CELL, dw),
+        norm_uv_u16(y0 + ITEM_ICON_CELL, dh),
     )
 }
 
@@ -92,6 +106,48 @@ priv fn format_slot_label(item_key: u64, amount: i64) -> str {
         b.push_str(text.format_compact_count(amount))
     }
     finish_utf8(b)
+}
+
+priv fn measure_rich_width_ctx(ctx: UiContext, rich: str, default_rgba: u32, scale: f32) -> f32 {
+    if !(scale > 0.0f32) || !std.f32.is_finite(scale) {
+        return 0.0f32
+    }
+    let parsed: text.RichText = text.parse_legacy(rich, default_rgba)
+    let raw: [u8] = parsed.plain
+    let max_w: f32 = 0.0f32
+    let cur_w: f32 = 0.0f32
+    let si: u64 = 0u64
+    while si < parsed.spans.len() {
+        let span: text.TextSpan = parsed.spans[si]
+        let bold: bool = (span.style.flags & text.STYLE_BOLD) != 0u8
+        let extra: f32 = if bold { scale } else { 0.0f32 }
+        let start: u64 = span.start.to_u64()
+        let end: u64 = start + span.len.to_u64()
+        let limit: u64 = if end <= raw.len() { end } else { raw.len() }
+        let i: u64 = start
+        while i < limit {
+            let b: u8 = raw[i]
+            if b == 10u8 {
+                if cur_w > max_w {
+                    max_w = cur_w
+                }
+                cur_w = 0.0f32
+                i += 1u64
+            } else if b == 13u8 {
+                i += 1u64
+            } else {
+                let (slot, step): (u32, u64) = decode_utf8_glyph(raw[0u64..limit], i)
+                let adv: f32 = glyph_advance_ctx(ctx, slot) * scale
+                cur_w += adv + (if slot == 0u32 { 0.0f32 } else { extra })
+                i += if step > 0u64 { step } else { 1u64 }
+            }
+        }
+        si += 1u64
+    }
+    if cur_w > max_w {
+        max_w = cur_w
+    }
+    max_w
 }
 
 priv fn measure_rich_width(rich: str, default_rgba: u32, scale: f32) -> f32 {
@@ -136,14 +192,51 @@ priv fn measure_rich_width(rich: str, default_rgba: u32, scale: f32) -> f32 {
     max_w
 }
 
+priv fn reset_sprite_atlas(mut ctx: UiContext) {
+    ctx.sprite_map.clear()
+    ctx.sprite_entries.clear()
+    ctx.shelf_a_x = 1024u16
+    ctx.shelf_a_y = 0u16
+    ctx.shelf_a_row_h = 0u16
+    ctx.shelf_b_x = 0u16
+    ctx.shelf_b_y = 1024u16
+    ctx.shelf_b_row_h = 0u16
+    ctx.item_pending_uploads.clear()
+}
+
+priv fn ensure_owned_item_atlas_logical(mut ctx: UiContext) {
+    if !ctx.item_tex_owned {
+        let had_external: bool = ctx.item_tex != 0u32
+        ctx.item_tex_owned = true
+        ctx.item_tex = 0u32
+        ctx.item_tex_w = OWNED_ITEM_ATLAS_DIM
+        ctx.item_tex_h = OWNED_ITEM_ATLAS_DIM
+        ctx.item_tex_alloc_w = 0i32
+        ctx.item_tex_alloc_h = 0i32
+        if had_external {
+            clear_icon_cache(mut ctx)
+            reset_sprite_atlas(mut ctx)
+        }
+    }
+}
+
 /// Binds the externally owned `uItem` atlas texture and generation counter.
 /// Whenever `gen` differs from `ctx.item_sheet_gen`, the cached icon map is cleared
 /// so subsequent `item_slot` calls re-request bakes after a resource-pack reload.
 pub fn set_item_tex(mut ctx: UiContext, tex: u32, gen: u32) {
+    if ctx.item_tex_owned && ctx.item_tex != 0u32 {
+        ctx.retired_item_tex = ctx.item_tex
+    }
+    ctx.item_tex_owned = false
     ctx.item_tex = tex
+    ctx.item_tex_w = ITEM_ATLAS_DIM.to_i32()
+    ctx.item_tex_h = ITEM_ATLAS_DIM.to_i32()
+    ctx.item_tex_alloc_w = 0i32
+    ctx.item_tex_alloc_h = 0i32
     if gen != ctx.item_sheet_gen {
         ctx.item_sheet_gen = gen
-        ctx.icon_slots.clear()
+        clear_icon_cache(mut ctx)
+        reset_sprite_atlas(mut ctx)
     }
 }
 
@@ -154,11 +247,287 @@ pub fn register_icon_slot(mut ctx: UiContext, item_key: u64, slot_idx: u16) {
         return
     }
     ctx.icon_slots.insert(item_key, slot_idx)
+    ctx.item_slot_used[slot_idx.to_u64()] = true
 }
 
 /// Clears all cached `item_key -> slot_idx` entries from `ctx`.
 pub fn clear_icon_cache(mut ctx: UiContext) {
     ctx.icon_slots.clear()
+    ctx.item_next_slot = 0u16
+    let i: u64 = 0u64
+    while i < 256u64 {
+        ctx.item_slot_used[i] = false
+        i += 1u64
+    }
+}
+
+priv fn scale_rgba8_nn(rgba: [u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
+    let sw: u64 = src_w.to_u64()
+    let sh: u64 = src_h.to_u64()
+    let dw: u64 = dst_w.to_u64()
+    let dh: u64 = dst_h.to_u64()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(dw * dh * 4u64)
+    let dy: u64 = 0u64
+    while dy < dh {
+        let sy: u64 = (dy * sh) / dh
+        let dx: u64 = 0u64
+        while dx < dw {
+            let sx: u64 = (dx * sw) / dw
+            let off: u64 = (sy * sw + sx) * 4u64
+            out.push_byte(rgba[off])
+            out.push_byte(rgba[off + 1u64])
+            out.push_byte(rgba[off + 2u64])
+            out.push_byte(rgba[off + 3u64])
+            dx += 1u64
+        }
+        dy += 1u64
+    }
+    out.into_vec()
+}
+
+/// Allocates (or returns the existing) `64x64` icon slot (`0..255`) in the owned
+/// `2048x2048` `uItem` atlas for `item_key`, nearest-neighbor scales `rgba` (`w x h`)
+/// into `64x64`, registers `item_key -> slot`, and queues the upload for `flush_gpu`.
+/// Returns `-1` when inputs are invalid or all 256 icon slots are occupied.
+pub fn queue_item_icon_rgba8(mut ctx: UiContext, item_key: u64, rgba: [u8], w: u32, h: u32) -> i32 {
+    if item_key == 0u64 || w == 0u32 || h == 0u32 || w > 1024u32 || h > 1024u32 {
+        return -1i32
+    }
+    if rgba.len() < w.to_u64() * h.to_u64() * 4u64 {
+        return -1i32
+    }
+    ensure_owned_item_atlas_logical(mut ctx)
+    if ctx.icon_slots.lookup(item_key) is .Some(existing) {
+        return existing.to_i32()
+    }
+    let found: i32 = -1i32
+    let scan: u16 = ctx.item_next_slot
+    let checked: u16 = 0u16
+    while checked < ITEM_ATLAS_SLOTS {
+        let s: u16 = (scan + checked) % ITEM_ATLAS_SLOTS
+        if !ctx.item_slot_used[s.to_u64()] {
+            found = s.to_i32()
+            break
+        }
+        checked += 1u16
+    }
+    if found < 0i32 {
+        return -1i32
+    }
+    let slot: u16 = found.to_u16()
+    ctx.item_slot_used[slot.to_u64()] = true
+    ctx.item_next_slot = (slot + 1u16) % ITEM_ATLAS_SLOTS
+    ctx.icon_slots.insert(item_key, slot)
+    let tile: Vec<u8> = scale_rgba8_nn(rgba, w, h, ITEM_ICON_CELL, ITEM_ICON_CELL)
+    let col: u32 = slot.to_u32() % ITEM_ATLAS_COLS
+    let row: u32 = slot.to_u32() / ITEM_ATLAS_COLS
+    ctx.item_pending_uploads.push(PendingTexUpload {
+        x: (col * ITEM_ICON_CELL).to_i32()
+        y: (row * ITEM_ICON_CELL).to_i32()
+        w: ITEM_ICON_CELL.to_i32()
+        h: ITEM_ICON_CELL.to_i32()
+        pixels: move tile
+    })
+    found
+}
+
+priv fn try_alloc_shelf(
+    mut cx: u16,
+    mut cy: u16,
+    mut row_h: u16,
+    min_x: u16,
+    max_x: u16,
+    max_y: u16,
+    w: u16,
+    h: u16,
+) -> Option<(u16, u16)> {
+    if w > (max_x - min_x) || h > max_y {
+        return .None
+    }
+    if cx + w > max_x {
+        let next_y: u32 = cy.to_u32() + row_h.to_u32()
+        if next_y + h.to_u32() > max_y.to_u32() {
+            return .None
+        }
+        cx = min_x
+        cy = next_y.to_u16()
+        row_h = 0u16
+    }
+    if cy.to_u32() + h.to_u32() > max_y.to_u32() {
+        return .None
+    }
+    let px: u16 = cx
+    let py: u16 = cy
+    cx = cx + w
+    if h > row_h {
+        row_h = h
+    }
+    .Some((px, py))
+}
+
+priv fn alloc_sprite_rect(mut ctx: UiContext, w: u16, h: u16) -> Option<(u16, u16)> {
+    let prefer_b: bool = w >= 128u16 || h >= 128u16
+    if prefer_b {
+        if try_alloc_shelf(mut ctx.shelf_b_x, mut ctx.shelf_b_y, mut ctx.shelf_b_row_h, 0u16, 2048u16, 2048u16, w, h) is .Some(pos) {
+            return .Some(pos)
+        }
+        try_alloc_shelf(mut ctx.shelf_a_x, mut ctx.shelf_a_y, mut ctx.shelf_a_row_h, 1024u16, 2048u16, 1024u16, w, h)
+    } else {
+        if try_alloc_shelf(mut ctx.shelf_a_x, mut ctx.shelf_a_y, mut ctx.shelf_a_row_h, 1024u16, 2048u16, 1024u16, w, h) is .Some(pos) {
+            return .Some(pos)
+        }
+        try_alloc_shelf(mut ctx.shelf_b_x, mut ctx.shelf_b_y, mut ctx.shelf_b_row_h, 0u16, 2048u16, 2048u16, w, h)
+    }
+}
+
+priv fn copy_rgba8_exact(rgba: [u8], w: u32, h: u32) -> Vec<u8> {
+    let total: u64 = w.to_u64() * h.to_u64() * 4u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
+    let i: u64 = 0u64
+    while i < total {
+        out.push_byte(rgba[i])
+        i += 1u64
+    }
+    out.into_vec()
+}
+
+/// Shelf-packs an RGBA8 sprite sheet (`w x h`, up to `2048x1024`) into the owned
+/// `2048x2048` `uItem` atlas outside the top-left `1024x1024` item icon region,
+/// and queues its upload for `flush_gpu`. Returns `true` if packed (or already present
+/// with identical dimensions), or `false` on invalid input or atlas exhaustion.
+pub fn queue_sprite_rgba8(mut ctx: UiContext, sprite_key: u64, rgba: [u8], w: u32, h: u32) -> bool {
+    if sprite_key == 0u64 || w == 0u32 || h == 0u32 || w > 2048u32 || h > 1024u32 {
+        return false
+    }
+    if rgba.len() < w.to_u64() * h.to_u64() * 4u64 {
+        return false
+    }
+    ensure_owned_item_atlas_logical(mut ctx)
+    let wu16: u16 = w.to_u16()
+    let hu16: u16 = h.to_u16()
+    if ctx.sprite_map.lookup(sprite_key) is .Some(existing_idx) {
+        let cur: SpriteEntry = ctx.sprite_entries[existing_idx.to_u64()]
+        if cur.w == wu16 && cur.h == hu16 {
+            return true
+        }
+        if alloc_sprite_rect(mut ctx, wu16, hu16) is .Some(pos) {
+            let pixels: Vec<u8> = copy_rgba8_exact(rgba, w, h)
+            ctx.sprite_entries[existing_idx.to_u64()] = SpriteEntry {
+                key: sprite_key
+                x: pos.0
+                y: pos.1
+                w: wu16
+                h: hu16
+            }
+            ctx.item_pending_uploads.push(PendingTexUpload {
+                x: pos.0.to_i32()
+                y: pos.1.to_i32()
+                w: w.to_i32()
+                h: h.to_i32()
+                pixels: move pixels
+            })
+            return true
+        }
+        return false
+    }
+    if alloc_sprite_rect(mut ctx, wu16, hu16) is .Some(pos) {
+        let idx: u32 = ctx.sprite_entries.len().to_u32()
+        ctx.sprite_entries.push(SpriteEntry {
+            key: sprite_key
+            x: pos.0
+            y: pos.1
+            w: wu16
+            h: hu16
+        })
+        ctx.sprite_map.insert(sprite_key, idx)
+        let pixels: Vec<u8> = copy_rgba8_exact(rgba, w, h)
+        ctx.item_pending_uploads.push(PendingTexUpload {
+            x: pos.0.to_i32()
+            y: pos.1.to_i32()
+            w: w.to_i32()
+            h: h.to_i32()
+            pixels: move pixels
+        })
+        true
+    } else {
+        false
+    }
+}
+
+/// Emits one `FLAG_ITEM_TEX` quad blitting sub-rectangle `(src_x, src_y, src_w, src_h)`
+/// (in texels of the packed sprite identified by `sprite_key`) into pixel-snapped `dst`
+/// tinted by canonical `0xRRGGBBAA` `tint`. Returns `false` when `sprite_key` is not
+/// loaded; returns `true` when loaded (skipping emission if fully transparent or empty).
+pub fn draw_sprite_subrect(
+    mut ctx: UiContext,
+    sprite_key: u64,
+    src_x: f32,
+    src_y: f32,
+    src_w: f32,
+    src_h: f32,
+    dst: marrow.Rect,
+    tint: u32,
+) -> bool {
+    if sprite_key == 0u64 {
+        return false
+    }
+    let idx: u32 = match ctx.sprite_map.lookup(sprite_key) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if !is_valid_rect(dst)
+        || (tint & 0xFFu32) == 0u32
+        || !std.f32.is_finite(src_x)
+        || !std.f32.is_finite(src_y)
+        || !std.f32.is_finite(src_w)
+        || !std.f32.is_finite(src_h)
+        || !(src_w > 0.0f32)
+        || !(src_h > 0.0f32)
+    {
+        return true
+    }
+    let sr: marrow.Rect = snap_rect(dst)
+    if !(sr.w > 0.0f32) || !(sr.h > 0.0f32) {
+        return true
+    }
+    let entry: SpriteEntry = ctx.sprite_entries[idx.to_u64()]
+    let ew: f32 = entry.w.to_f32()
+    let eh: f32 = entry.h.to_f32()
+    let sx0: f32 = math.clamp_f32(src_x, 0.0f32, ew)
+    let sy0: f32 = math.clamp_f32(src_y, 0.0f32, eh)
+    let sx1: f32 = math.clamp_f32(src_x + src_w, sx0, ew)
+    let sy1: f32 = math.clamp_f32(src_y + src_h, sy0, eh)
+    if !(sx1 > sx0) || !(sy1 > sy0) {
+        return true
+    }
+    let bx: f32 = entry.x.to_f32()
+    let by: f32 = entry.y.to_f32()
+    let tw: i32 = if ctx.item_tex_w > 0i32 { ctx.item_tex_w } else { OWNED_ITEM_ATLAS_DIM }
+    let th: i32 = if ctx.item_tex_h > 0i32 { ctx.item_tex_h } else { OWNED_ITEM_ATLAS_DIM }
+    emit_inst(
+        mut ctx,
+        UiInstance {
+            x: sr.x
+            y: sr.y
+            w: sr.w
+            h: sr.h
+            u0: norm_uv_f32_u16(bx + sx0, tw)
+            v0: norm_uv_f32_u16(by + sy0, th)
+            u1: norm_uv_f32_u16(bx + sx1, tw)
+            v1: norm_uv_f32_u16(by + sy1, th)
+            rgba: pack_rgba_le(tint)
+            radius_px: 0u8
+            border_px: 0u8
+            clip_idx: ctx.current_clip
+            flags: FLAG_ITEM_TEX
+            rgba1: 0u32
+            aux0: 0u8
+            aux1: 0u8
+            aux2: 0u8
+            aux3: 0u8
+        },
+    )
+    true
 }
 
 /// Draws a 9-slice sprite identified by `sprite_id` from the procedural `uKit` atlas
@@ -351,10 +720,10 @@ pub fn draw_tiled_rect(
     if ns.w == 0u16 || ns.h == 0u16 {
         return
     }
-    let dw: f32 = if vertical { sr.w } else { min_f32(snap_px(sr.w * f), sr.w) }
-    let dh: f32 = if vertical { min_f32(snap_px(sr.h * f), sr.h) } else { sr.h }
-    let dx: f32 = sr.x
-    let dy: f32 = if vertical { sr.y + (sr.h - dh) } else { sr.y }
+    let dw: f32 = snap_px(if vertical { sr.w } else { min_f32(snap_px(sr.w * f), sr.w) })
+    let dh: f32 = snap_px(if vertical { min_f32(snap_px(sr.h * f), sr.h) } else { sr.h })
+    let dx: f32 = snap_px(sr.x)
+    let dy: f32 = snap_px(if vertical { sr.y + (sr.h - dh) } else { sr.y })
     if !(dw > 0.0f32) || !(dh > 0.0f32) {
         return
     }
@@ -366,7 +735,7 @@ pub fn draw_tiled_rect(
     let tile_h: u8 = if sh > 255u32 { 255u8 } else { sh.to_u8() }
     let scroll_y: u8 = if vertical && tile_h > 0u8 {
         let skipped: f32 = max_f32(sr.h - dh, 0.0f32)
-        let skipped_u: u32 = if skipped >= 1.0e9f32 { 0u32 } else { skipped.to_u32() }
+        let skipped_u: u32 = if skipped >= 1.0e9f32 { 0u32 } else { std.f32.floor(skipped + 0.5f32).to_u32() }
         (skipped_u % tile_h.to_u32()).to_u8()
     } else {
         0u8
@@ -571,10 +940,12 @@ pub fn draw_rich_text(
                 if visible_alpha && pen_x > seg_start_x {
                     let sw: f32 = pen_x - seg_start_x
                     if underline {
-                        rect_fill(mut ctx, marrow.Rect { x: seg_start_x, y: pen_y + cell_h - scale, w: sw, h: scale }, fg, 0u8)
+                        let uy: f32 = snap_px(pen_y) + std.f32.floor(cell_h - scale + 0.5f32)
+                        rect_fill(mut ctx, marrow.Rect { x: seg_start_x, y: uy, w: sw, h: scale }, fg, 0u8)
                     }
                     if strike {
-                        rect_fill(mut ctx, marrow.Rect { x: seg_start_x, y: pen_y + (cell_h - scale) * 0.5f32, w: sw, h: scale }, fg, 0u8)
+                        let sy: f32 = snap_px(pen_y) + std.f32.floor((cell_h - scale) * 0.5f32)
+                        rect_fill(mut ctx, marrow.Rect { x: seg_start_x, y: sy, w: sw, h: scale }, fg, 0u8)
                     }
                 }
                 pen_x = start_x
@@ -590,7 +961,7 @@ pub fn draw_rich_text(
                 } else {
                     decoded_slot
                 }
-                let adv: f32 = glyph_advance(slot) * scale
+                let adv: f32 = glyph_advance_ctx(ctx, slot) * scale
                 if slot == 0u32 {
                     pen_x += adv
                 } else {
@@ -615,10 +986,12 @@ pub fn draw_rich_text(
         if visible_alpha && pen_x > seg_start_x {
             let sw: f32 = pen_x - seg_start_x
             if underline {
-                rect_fill(mut ctx, marrow.Rect { x: seg_start_x, y: pen_y + cell_h - scale, w: sw, h: scale }, fg, 0u8)
+                let uy: f32 = snap_px(pen_y) + std.f32.floor(cell_h - scale + 0.5f32)
+                rect_fill(mut ctx, marrow.Rect { x: seg_start_x, y: uy, w: sw, h: scale }, fg, 0u8)
             }
             if strike {
-                rect_fill(mut ctx, marrow.Rect { x: seg_start_x, y: pen_y + (cell_h - scale) * 0.5f32, w: sw, h: scale }, fg, 0u8)
+                let sy: f32 = snap_px(pen_y) + std.f32.floor((cell_h - scale) * 0.5f32)
+                rect_fill(mut ctx, marrow.Rect { x: seg_start_x, y: sy, w: sw, h: scale }, fg, 0u8)
             }
         }
         si += 1u64
@@ -641,7 +1014,7 @@ priv fn draw_item_contents(
     if item_key != 0u64 {
         if ctx.icon_slots.lookup(item_key) is .Some(slot_idx) {
             if inner_ok {
-                let (u0, v0, u1, v1): (u16, u16, u16, u16) = item_slot_uv(slot_idx)
+                let (u0, v0, u1, v1): (u16, u16, u16, u16) = item_slot_uv_in(slot_idx, ctx.item_tex_w, ctx.item_tex_h)
                 emit_inst(
                     mut ctx,
                     UiInstance {
@@ -685,17 +1058,12 @@ priv fn draw_item_contents(
 
         if amount > 1i64 || amount < 0i64 {
             let badge: str = text.format_compact_count(amount)
-            let full_w: f32 = measure_text(badge, 1.0f32)
-            let avail_w: f32 = max_f32(r.w - 2.0f32, 1.0f32)
-            let bscale: f32 = if full_w > avail_w {
-                max_f32(0.5f32, avail_w / full_w)
-            } else {
-                1.0f32
-            }
-            let bw: f32 = full_w * bscale
-            let bh: f32 = FONT_LINE_H * bscale
-            let bx: f32 = r.x + r.w - bw - 1.0f32
-            let by: f32 = r.y + r.h - bh
+            let bscale: f32 = 1.0f32
+            let badge_w: f32 = measure_text_ctx(ctx, badge, bscale)
+            let ix: f32 = std.f32.floor(r.x + (r.w - 16.0f32) * 0.5f32)
+            let iy: f32 = std.f32.floor(r.y + (r.h - 16.0f32) * 0.5f32)
+            let bx: f32 = snap_px(if r.w >= 16.0f32 { ix + 19.0f32 - 2.0f32 - badge_w } else { r.x + r.w - badge_w - 1.0f32 })
+            let by: f32 = snap_px(if r.h >= 16.0f32 { iy + 9.0f32 } else { r.y + r.h - FONT_LINE_H })
             draw_text_raw(mut ctx, badge, bx + bscale, by + bscale, bscale, mc_shadow_color(COLOR_WHITE))
             draw_text_raw(mut ctx, badge, bx, by, bscale, COLOR_WHITE)
         }
@@ -882,7 +1250,7 @@ pub fn end_tooltip(mut ctx: UiContext) {
     let extra_breaks: u64 = 0u64
     let i: u64 = 0u64
     while i < n {
-        let lw: f32 = measure_rich_width(ctx.tooltip_lines[i].text, ctx.tooltip_lines[i].rgba, 1.0f32)
+        let lw: f32 = measure_rich_width_ctx(ctx, ctx.tooltip_lines[i].text, ctx.tooltip_lines[i].rgba, 1.0f32)
         if lw > max_w {
             max_w = lw
         }

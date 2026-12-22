@@ -148,6 +148,15 @@ test "shaders enforce GL 3.3 Core contract and match gpu uniform names" {
     assert FSH_COMPOSITE.contains("skyBlend")
     assert FSH_COMPOSITE.contains("smoothstep(0.99965, 0.99990, depth)")
     assert FSH_COMPOSITE.contains("ctrl.w < 0.5")
+    assert FSH_COMPOSITE.contains("sunsetTint")
+    assert FSH_COMPOSITE.contains("sunsetHor")
+    assert FSH_COMPOSITE.contains("sunsetMid")
+    assert FSH_COMPOSITE.contains("sunsetZen")
+    assert FSH_COMPOSITE.contains("frame[15].y")
+    assert FSH_COMPOSITE.contains("mieShaped")
+    assert FSH_COMPOSITE.contains("softDisc")
+    assert !FSH_COMPOSITE.contains("vec3(1.18, 0.31, 0.035)")
+    assert !FSH_COMPOSITE.contains("vec3(1.38, 0.52, 0.09)")
     assert FSH_BLOOM_DOWN.contains("ctrl.w < 0.5")
     assert FSH_FINAL.contains("ctrl.w < 0.5")
 
@@ -545,17 +554,39 @@ test "on_hud_ui renders full recessed well and returns Mods content rect" {
     ui.set_owner_mod(mut ctx, "bloodstream")
     let area0: Option<marrow.Rect> = provide { marrow.SimHost(sim) } { on_hud_ui(mut st, mut ctx) }
     assert area0 is .None
-    // Drawer bottom leaves 28px clearance above Copyright Mojang AB.
+    // Drawer bottom leaves 28px (14 logical px at 2x) clearance above Copyright Mojang AB.
     assert ctx.nodes.len() > 18u64
     assert ctx.nodes[0u64].id == "mod:bloodstream/bloodstream.drawer"
-    assert near_f32(ctx.nodes[0u64].bounds.x, 934.0f32, 0.01f32)
-    assert near_f32(ctx.nodes[0u64].bounds.w, 336.0f32, 0.01f32)
+    assert near_f32(ctx.nodes[0u64].bounds.x, 918.0f32, 0.01f32)
+    assert near_f32(ctx.nodes[0u64].bounds.w, 352.0f32, 0.01f32)
     assert near_f32(ctx.nodes[0u64].bounds.y + ctx.nodes[0u64].bounds.h, 692.0f32, 0.01f32)
     match ui.find_node_bounds(ctx, "mod:bloodstream/bloodstream.pack.complementary-reimagined") {
         .Some(reim_r) => {
             let cr_w: f32 = ui.measure_text("Complementary Reimagined", 2.0f32)
-            // Selected row reserves 5s (10px) left padding and 1s (2px) right border; verify >= 14px clearance.
-            assert reim_r.w - 12.0f32 - cr_w >= 14.0f32
+            assert near_f32(reim_r.h, 26.0f32, 0.01f32)
+            // Selected row reserves 5s (10px) left padding and 2s (4px) right padding; verify >= 14px clearance.
+            assert reim_r.w - 14.0f32 - cr_w >= 14.0f32
+        },
+        .None => assert false,
+    }
+    // Logical Minecraft GUI coordinates (640x360 at ui_scale 1.0) even when Gpu.viewport reports 1280x720.
+    ui.begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    ui.set_owner_mod(mut ctx, "bloodstream")
+    let area_log: Option<marrow.Rect> = provide { marrow.SimHost(sim) } { on_hud_ui(mut st, mut ctx) }
+    assert area_log is .None
+    assert near_f32(ctx.nodes[0u64].bounds.x, 459.0f32, 0.01f32)
+    assert near_f32(ctx.nodes[0u64].bounds.w, 176.0f32, 0.01f32)
+    assert near_f32(ctx.nodes[0u64].bounds.y + ctx.nodes[0u64].bounds.h, 346.0f32, 0.01f32)
+    match ui.find_node_bounds(ctx, "mod:bloodstream/bloodstream.packs.search") {
+        .Some(sr_r) => {
+            match ui.find_node_bounds(ctx, "mod:bloodstream/bloodstream.pack.off") {
+                .Some(off_r) => {
+                    assert near_f32(off_r.h, 13.0f32, 0.01f32)
+                    // 6px search-to-well gap + 2px top well inset = 8px from search bottom to first row.
+                    assert near_f32(off_r.y - (sr_r.y + sr_r.h), 8.0f32, 0.01f32)
+                },
+                .None => assert false,
+            }
         },
         .None => assert false,
     }
@@ -655,4 +686,45 @@ test "pack_ubo maps sunset world_time, ignores unset zero sun_angle, and inverts
     pack_ubo(mut st, frame)
     assert near_f32(wire.get_f32_le(st.ubo_buf, wire.UBO_SUN_DIR_WORLD + 4u64), -1.0f32, 0.001f32)
     assert near_f32(wire.get_f32_le(st.ubo_buf, wire.UBO_CTRL + 12u64), 0.0f32, 1.0e-5f32)
+}
+
+test "transition capture flag arms strictly on idle 0 to N animated swaps" {
+    let st: BloodstreamState = BloodstreamState.new()
+    assert !st.trans_needs_capture
+
+    // Move to Off (0) instantaneously: no capture needed.
+    select_pack_logical(mut st, 0u32, true, true)
+    assert st.active_pack == 0u32 && !st.transition.active && !st.trans_needs_capture
+
+    // Animated 0 -> 2 swap arms capture so stale trans_prev_fbo is refreshed from live vanilla.
+    select_pack_logical(mut st, 2u32, true, false)
+    assert st.active_pack == 2u32 && st.transition.active && st.trans_needs_capture
+
+    // Mid-sweep retarget 2 -> 5 before on_world_post preserves capture requirement.
+    select_pack_logical(mut st, 5u32, false, false)
+    assert st.active_pack == 5u32 && st.pending_gpu_retarget && st.trans_needs_capture
+
+    // decode_config clears the pending transition and capture flag.
+    decode_config(mut st, "active_pack=0\n")
+    assert st.active_pack == 0u32 && !st.transition.active && !st.trans_needs_capture
+
+    // Instant 0 -> 3 does not arm capture.
+    select_pack_logical(mut st, 3u32, true, true)
+    assert st.active_pack == 3u32 && !st.transition.active && !st.trans_needs_capture
+
+    // Animated N -> M (3 -> 5) does not arm capture.
+    select_pack_logical(mut st, 5u32, true, false)
+    assert st.active_pack == 5u32 && st.transition.active && !st.trans_needs_capture
+
+    // Mid-sweep 5 -> 0 then 0 -> 1 keeps trans_needs_capture false (retarget swaps trans_cur).
+    select_pack_logical(mut st, 0u32, false, false)
+    assert st.active_pack == 0u32 && st.transition.active && !st.trans_needs_capture
+    select_pack_logical(mut st, 1u32, false, false)
+    assert st.active_pack == 1u32 && st.transition.active && !st.trans_needs_capture
+
+    // TRANS_INSTANT mode never arms capture from 0 -> N.
+    select_pack_logical(mut st, 0u32, true, true)
+    st.transition_mode = TRANS_INSTANT
+    select_pack_logical(mut st, 4u32, true, false)
+    assert st.active_pack == 4u32 && !st.transition.active && !st.trans_needs_capture
 }

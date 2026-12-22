@@ -8,7 +8,7 @@ ErrorMikey, or Direwolf20-MC.
 
 - Branch `main`: commit `4d278a6351a434d343fbf70d942baeeaf2607536` (`v1.9.11`,
   `2024-09-16`, Minecraft `1.21.1`)
-- Branch `26.1`: commit `3ec81b9e2ee88ba779144fa45ea49b7d54aeb70` (`v1.10.2`,
+- Branch `26.1`: commit `3ec81b9e2ee88ba779144fa45ea249b7d54aeb70` (`v1.10.2`,
   `2026-05-03`, Minecraft `26.1.2`)
 - Upstream license file: `LICENSE.txt` (`1,082` bytes, git blob SHA
   `6983354739bc96efb785d489f4f802cfeaf83473`)

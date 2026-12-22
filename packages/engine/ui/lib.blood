@@ -224,6 +224,34 @@ priv struct TooltipLine {
     pub rgba: u32
 }
 
+/// Packed 2D sprite sub-rectangle stored inside the owned `uItem` atlas texture.
+@derive(Copy, Eq)
+pub struct SpriteEntry {
+    /// Caller-supplied non-zero 64-bit hash key identifying the sprite.
+    pub key: u64
+    /// Left texel coordinate inside the `uItem` atlas.
+    pub x: u16
+    /// Top texel coordinate inside the `uItem` atlas.
+    pub y: u16
+    /// Packed sprite width in texels.
+    pub w: u16
+    /// Packed sprite height in texels.
+    pub h: u16
+}
+
+priv struct PendingTexUpload {
+    /// Destination X offset in texels.
+    pub x: i32
+    /// Destination Y offset in texels.
+    pub y: i32
+    /// Sub-rectangle width in texels.
+    pub w: i32
+    /// Sub-rectangle height in texels.
+    pub h: i32
+    /// Tightly packed row-major RGBA8 bytes (`w * h * 4`).
+    pub pixels: Vec<u8>
+}
+
 // ---------------------------------------------------------------------------
 // Semantic UI Tree Node & Immediate-Mode Context
 // ---------------------------------------------------------------------------
@@ -261,6 +289,8 @@ pub struct UiContext {
     pub height: i32
     /// Display DPI scale factor (clamped to `>= 1.0` on upload).
     pub gui_scale: f32
+    /// When `true`, viewport coordinates are already in Minecraft logical GUI units so `ui_scale` returns `1.0`.
+    pub logical_coords: bool
     /// Current pointer X position in logical GUI pixels.
     pub mouse_x: f32
     /// Current pointer Y position in logical GUI pixels.
@@ -315,6 +345,43 @@ pub struct UiContext {
     pub item_tex: u32
     /// Resource-pack generation counter for `item_tex` invalidation.
     pub item_sheet_gen: u32
+    /// `true` when `item_tex` is created and owned by `ctx` (and must be deleted in `destroy_gpu`).
+    pub item_tex_owned: bool
+    /// Width in texels of the active `uItem` atlas (`1024` external default, `2048` when owned).
+    pub item_tex_w: i32
+    /// Height in texels of the active `uItem` atlas (`1024` external default, `2048` when owned).
+    pub item_tex_h: i32
+    /// Active per-context horizontal glyph advances (at scale 1.0) for all 128 font slots.
+    pub glyph_advances: [f32; 128]
+    /// Active cell width and height in texels of the `uFont` 16x8 sheet (default `8`).
+    pub font_cell_px: u32
+    /// Staged full-sheet RGBA8 font pixels awaiting upload on `init_gpu` or `flush_gpu`.
+    pub font_pixels_pending: Vec<u8>
+    /// Width in texels of `font_pixels_pending` (`16 * font_cell_px`).
+    pub font_pending_w: i32
+    /// Height in texels of `font_pixels_pending` (`8 * font_cell_px`).
+    pub font_pending_h: i32
+    /// `true` when `font_pixels_pending` or queued font sub-rect patches need GPU upload.
+    pub font_dirty: bool
+    /// `true` once a runtime Minecraft `ascii.png` bitmap font has been ingested.
+    pub mc_font_loaded: bool
+    priv font_tex_w: i32
+    priv font_tex_h: i32
+    priv font_pending_subs: Vec<PendingTexUpload>
+    priv item_tex_alloc_w: i32
+    priv item_tex_alloc_h: i32
+    priv retired_item_tex: u32
+    priv item_next_slot: u16
+    priv item_slot_used: [bool; 256]
+    priv sprite_map: Map<u64, u32>
+    priv sprite_entries: Vec<SpriteEntry>
+    priv shelf_a_x: u16
+    priv shelf_a_y: u16
+    priv shelf_a_row_h: u16
+    priv shelf_b_x: u16
+    priv shelf_b_y: u16
+    priv shelf_b_row_h: u16
+    priv item_pending_uploads: Vec<PendingTexUpload>
     priv layer_bg: std.bytes.Bytes
     priv layer_base: std.bytes.Bytes
     priv layer_popover: std.bytes.Bytes
@@ -365,6 +432,7 @@ pub fn UiContext.new() -> UiContext {
         width: 0i32
         height: 0i32
         gui_scale: 1.0f32
+        logical_coords: false
         mouse_x: 0.0f32
         mouse_y: 0.0f32
         mouse_down: false
@@ -392,6 +460,33 @@ pub fn UiContext.new() -> UiContext {
         kit_tex: 0u32
         item_tex: 0u32
         item_sheet_gen: 0u32
+        item_tex_owned: false
+        item_tex_w: ITEM_ATLAS_DIM.to_i32()
+        item_tex_h: ITEM_ATLAS_DIM.to_i32()
+        glyph_advances: GLYPH_ADVANCES
+        font_cell_px: 8u32
+        font_pixels_pending: Vec.new<u8>()
+        font_pending_w: 0i32
+        font_pending_h: 0i32
+        font_dirty: false
+        mc_font_loaded: false
+        font_tex_w: 0i32
+        font_tex_h: 0i32
+        font_pending_subs: Vec.new<PendingTexUpload>()
+        item_tex_alloc_w: 0i32
+        item_tex_alloc_h: 0i32
+        retired_item_tex: 0u32
+        item_next_slot: 0u16
+        item_slot_used: [false; 256]
+        sprite_map: Map.new<u64, u32>()
+        sprite_entries: Vec.new<SpriteEntry>()
+        shelf_a_x: 1024u16
+        shelf_a_y: 0u16
+        shelf_a_row_h: 0u16
+        shelf_b_x: 0u16
+        shelf_b_y: 1024u16
+        shelf_b_row_h: 0u16
+        item_pending_uploads: Vec.new<PendingTexUpload>()
         layer_bg: std.bytes.Bytes.with_capacity(LAYER_AUX_INIT_BYTES)
         layer_base: std.bytes.Bytes.with_capacity(LAYER_BASE_INIT_BYTES)
         layer_popover: std.bytes.Bytes.with_capacity(LAYER_AUX_INIT_BYTES)
@@ -471,15 +566,17 @@ pub fn init_gpu(mut ctx: UiContext) needs { sys.SysC } {
         sys.SysC.msys_gl_delete_program(prog)
         return
     }
-    let pixels: Vec<u8> = build_font_atlas_rgba8()
-    sys.SysC.msys_gl_upload_tex2d(
-        tex,
-        FONT_ATLAS_W,
-        FONT_ATLAS_H,
-        GL_RGBA,
-        GL_UNSIGNED_BYTE,
-        std.Vec.view_of(pixels),
-    )
+    if !ctx.font_dirty || ctx.font_pixels_pending.len() == 0u64 {
+        let pixels: Vec<u8> = build_font_atlas_rgba8()
+        sys.SysC.msys_gl_upload_tex2d(
+            tex,
+            FONT_ATLAS_W,
+            FONT_ATLAS_H,
+            GL_RGBA,
+            GL_UNSIGNED_BYTE,
+            std.Vec.view_of(pixels),
+        )
+    }
     let kit_pixels: Vec<u8> = theme.build_kit_atlas_rgba8()
     sys.SysC.msys_gl_upload_tex2d(
         kit_tex,
@@ -496,21 +593,184 @@ pub fn init_gpu(mut ctx: UiContext) needs { sys.SysC } {
     ctx.vbo = vbo
     ctx.vao = vao
     ctx.font_tex = tex
+    ctx.font_tex_w = FONT_ATLAS_W
+    ctx.font_tex_h = FONT_ATLAS_H
     ctx.kit_tex = kit_tex
     ctx.gpu_ready = true
+    flush_pending_textures(mut ctx)
+}
+
+/// Ensures the runtime-owned `2048x2048` `GL_NEAREST` `uItem` atlas texture exists
+/// on the GPU when `ctx.gpu_ready` is `true`, switching `ctx` into owned-atlas mode
+/// without deleting any previously bound external texture. Returns `true` when the
+/// owned GPU texture is ready.
+pub fn ensure_owned_item_atlas(mut ctx: UiContext) -> bool needs { sys.SysC } {
+    ensure_owned_item_atlas_logical(mut ctx)
+    if !ctx.gpu_ready {
+        return false
+    }
+    if ctx.retired_item_tex != 0u32 {
+        sys.SysC.msys_gl_delete_tex2d(ctx.retired_item_tex)
+        ctx.retired_item_tex = 0u32
+    }
+    if ctx.item_tex == 0u32
+        || ctx.item_tex_alloc_w != OWNED_ITEM_ATLAS_DIM
+        || ctx.item_tex_alloc_h != OWNED_ITEM_ATLAS_DIM
+    {
+        if ctx.item_tex != 0u32 {
+            sys.SysC.msys_gl_delete_tex2d(ctx.item_tex)
+            ctx.item_tex = 0u32
+        }
+        let tex: u32 = sys.SysC.msys_gl_create_tex2d(
+            OWNED_ITEM_ATLAS_DIM,
+            OWNED_ITEM_ATLAS_DIM,
+            GL_RGBA8,
+            GL_RGBA,
+            GL_UNSIGNED_BYTE,
+            GL_NEAREST,
+            GL_CLAMP_TO_EDGE,
+        )
+        if tex == 0u32 {
+            ctx.item_tex_alloc_w = 0i32
+            ctx.item_tex_alloc_h = 0i32
+            return false
+        }
+        ctx.item_tex = tex
+        ctx.item_tex_alloc_w = OWNED_ITEM_ATLAS_DIM
+        ctx.item_tex_alloc_h = OWNED_ITEM_ATLAS_DIM
+    }
+    true
+}
+
+priv fn flush_pending_textures(mut ctx: UiContext) needs { sys.SysC } {
+    if !ctx.gpu_ready {
+        return
+    }
+    if ctx.retired_item_tex != 0u32 {
+        sys.SysC.msys_gl_delete_tex2d(ctx.retired_item_tex)
+        ctx.retired_item_tex = 0u32
+    }
+    if ctx.font_dirty {
+        let ok: bool = true
+        if ctx.font_pixels_pending.len() > 0u64 && ctx.font_pending_w > 0i32 && ctx.font_pending_h > 0i32 {
+            let need: u64 = ctx.font_pending_w.to_u64() * ctx.font_pending_h.to_u64() * 4u64
+            if ctx.font_pixels_pending.len() >= need {
+                if ctx.font_tex == 0u32
+                    || ctx.font_tex_w != ctx.font_pending_w
+                    || ctx.font_tex_h != ctx.font_pending_h
+                {
+                    let new_tex: u32 = sys.SysC.msys_gl_create_tex2d(
+                        ctx.font_pending_w,
+                        ctx.font_pending_h,
+                        GL_RGBA8,
+                        GL_RGBA,
+                        GL_UNSIGNED_BYTE,
+                        GL_NEAREST,
+                        GL_CLAMP_TO_EDGE,
+                    )
+                    if new_tex != 0u32 {
+                        sys.SysC.msys_gl_delete_tex2d(ctx.font_tex)
+                        ctx.font_tex = new_tex
+                        ctx.font_tex_w = ctx.font_pending_w
+                        ctx.font_tex_h = ctx.font_pending_h
+                    } else {
+                        ok = false
+                    }
+                }
+                if ok && ctx.font_tex != 0u32 {
+                    sys.SysC.msys_gl_upload_tex2d(
+                        ctx.font_tex,
+                        ctx.font_pending_w,
+                        ctx.font_pending_h,
+                        GL_RGBA,
+                        GL_UNSIGNED_BYTE,
+                        std.Vec.view_of(ctx.font_pixels_pending),
+                    )
+                    ctx.font_pixels_pending.clear()
+                }
+            } else {
+                ctx.font_pixels_pending.clear()
+            }
+        }
+        if ok && ctx.font_pending_subs.len() > 0u64 {
+            if ctx.font_tex != 0u32 {
+                let fi: u64 = 0u64
+                while fi < ctx.font_pending_subs.len() {
+                    let sx: i32 = ctx.font_pending_subs[fi].x
+                    let sy: i32 = ctx.font_pending_subs[fi].y
+                    let sw: i32 = ctx.font_pending_subs[fi].w
+                    let sh: i32 = ctx.font_pending_subs[fi].h
+                    sys.SysC.msys_gl_upload_sub_tex2d(
+                        ctx.font_tex,
+                        sx,
+                        sy,
+                        sw,
+                        sh,
+                        std.Vec.view_of(ctx.font_pending_subs[fi].pixels),
+                    )
+                    fi += 1u64
+                }
+                ctx.font_pending_subs.clear()
+            } else {
+                ok = false
+            }
+        }
+        if ok {
+            ctx.font_dirty = false
+        }
+    }
+    if ctx.item_pending_uploads.len() > 0u64 {
+        if ensure_owned_item_atlas(mut ctx) {
+            let ui_idx: u64 = 0u64
+            while ui_idx < ctx.item_pending_uploads.len() {
+                let ux: i32 = ctx.item_pending_uploads[ui_idx].x
+                let uy: i32 = ctx.item_pending_uploads[ui_idx].y
+                let uw: i32 = ctx.item_pending_uploads[ui_idx].w
+                let uh: i32 = ctx.item_pending_uploads[ui_idx].h
+                sys.SysC.msys_gl_upload_sub_tex2d(
+                    ctx.item_tex,
+                    ux,
+                    uy,
+                    uw,
+                    uh,
+                    std.Vec.view_of(ctx.item_pending_uploads[ui_idx].pixels),
+                )
+                ui_idx += 1u64
+            }
+            ctx.item_pending_uploads.clear()
+        }
+    }
 }
 
 /// Releases all OpenGL resources owned by `ctx` and resets `ctx.gpu_ready`.
-/// Does not delete the externally owned `ctx.item_tex`.
+/// Deletes `ctx.item_tex` only when `ctx.item_tex_owned` is `true`.
 pub fn destroy_gpu(mut ctx: UiContext) needs { sys.SysC } {
+    sys.SysC.msys_gl_delete_tex2d(ctx.retired_item_tex)
+    let was_owned: bool = ctx.item_tex_owned
+    if was_owned && ctx.item_tex != 0u32 {
+        sys.SysC.msys_gl_delete_tex2d(ctx.item_tex)
+    }
     sys.SysC.msys_gl_delete_tex2d(ctx.kit_tex)
     sys.SysC.msys_gl_delete_tex2d(ctx.font_tex)
     sys.SysC.msys_gl_delete_vao(ctx.vao)
     sys.SysC.msys_gl_delete_buffer(ctx.vbo)
     sys.SysC.msys_gl_delete_program(ctx.prog)
+    ctx.retired_item_tex = 0u32
     ctx.kit_tex = 0u32
     ctx.item_tex = 0u32
+    ctx.item_tex_owned = false
+    ctx.item_tex_w = ITEM_ATLAS_DIM.to_i32()
+    ctx.item_tex_h = ITEM_ATLAS_DIM.to_i32()
+    ctx.item_tex_alloc_w = 0i32
+    ctx.item_tex_alloc_h = 0i32
+    if was_owned {
+        clear_icon_cache(mut ctx)
+        reset_sprite_atlas(mut ctx)
+    }
     ctx.font_tex = 0u32
+    ctx.font_tex_w = 0i32
+    ctx.font_tex_h = 0i32
+    ctx.font_pending_subs.clear()
     ctx.vao = 0u32
     ctx.vbo = 0u32
     ctx.prog = 0u32
@@ -542,6 +802,7 @@ pub fn begin_frame(
     ctx.width = safe_w
     ctx.height = safe_h
     ctx.gui_scale = safe_scale
+    ctx.logical_coords = false
     ctx.mouse_x = mx
     ctx.mouse_y = my
     ctx.mouse_down = mdown
@@ -608,6 +869,24 @@ pub fn begin_frame(
     ctx.clip_overflow = 0u16
     ctx.clip_empty_depth = 0u16
     ctx.current_clip = 0u8
+}
+
+/// Starts a new immediate-mode UI frame using Minecraft logical GUI coordinates
+/// (`logical_w x logical_h`), where `1.0` logical unit equals `gui_scale` crisp
+/// physical pixels and `ui_scale(ctx)` returns `1.0` matching `GuiGraphics`.
+pub fn begin_frame_logical(
+    mut ctx: UiContext,
+    logical_w: i32,
+    logical_h: i32,
+    gui_scale: f32,
+    mouse_x: f32,
+    mouse_y: f32,
+    mouse_down: bool,
+    mouse_clicked: bool,
+    scroll_y: f32,
+) {
+    begin_frame(mut ctx, logical_w, logical_h, gui_scale, mouse_x, mouse_y, mouse_down, mouse_clicked, scroll_y)
+    ctx.logical_coords = true
 }
 
 /// Sets the owning mod identifier for subsequent widgets in the current frame.
@@ -1109,7 +1388,6 @@ priv const MC_TEXT_PRIMARY: u32 = 0xF0F2F5FFu32
 priv const MC_TEXT_SEC: u32 = 0xB4BAC6FFu32
 priv const MC_TEXT_MUTED: u32 = 0x7A808EFFu32
 priv const MC_TEXT_HOVER: u32 = 0xFFFFA0FFu32
-priv const MC_TEXT_SHADOW_RGB: u32 = 0x0E0F1200u32
 priv const MC_PANEL_BORDER: u32 = 0x09090CFFu32
 priv const MC_PANEL_LO: u32 = 0x16181DFFu32
 priv const MC_HUD_BG: u32 = 0x0E1014D8u32
@@ -1124,9 +1402,13 @@ priv const MC_ROW_SEL: u32 = 0x363B48FFu32
 priv const MC_ROW_SEL_BORDER: u32 = 0xD0D5E0FFu32
 priv const MC_PLOT_GRID: u32 = 0x2D313CFFu32
 
-/// Returns the integer pixel-art texel scale (`1.0` or `2.0`) used by built-in
-/// Minecraft-native widgets for the active `UiContext` GUI scale.
+/// Returns the integer pixel-art texel scale used by built-in Minecraft-native
+/// widgets: `1.0` when `ctx.logical_coords` is `true` (Minecraft logical GUI space),
+/// otherwise `2.0` when `ctx.gui_scale >= 1.5` and `1.0` below `1.5`.
 pub fn ui_scale(ctx: UiContext) -> f32 {
+    if ctx.logical_coords {
+        return 1.0f32
+    }
     if ctx.gui_scale >= 1.5f32 {
         2.0f32
     } else {
@@ -1186,7 +1468,7 @@ priv fn draw_text_raw(mut ctx: UiContext, content: str, x: f32, y: f32, scale: f
             i += 1u64
         } else {
             let (slot, step): (u32, u64) = decode_utf8_glyph(raw, i)
-            let adv: f32 = glyph_advance(slot) * scale
+            let adv: f32 = glyph_advance_ctx(ctx, slot) * scale
             if slot != 0u32 {
                 let (u0, v0, u1, v1): (u16, u16, u16, u16) = glyph_slot_uv(slot)
                 emit_inst(
@@ -1220,7 +1502,7 @@ priv fn draw_text_raw(mut ctx: UiContext, content: str, x: f32, y: f32, scale: f
 }
 
 /// Renders UTF-8 proportional bitmap text at `(x, y)` with a crisp hard `scale`-px
-/// offset dark drop shadow (`#0E0F12`, matching `rgba` alpha) on the pixel grid.
+/// offset Minecraft drop shadow (`mc_shadow_color(rgba)`) on the pixel grid.
 pub fn draw_text_shadow(mut ctx: UiContext, content: str, x: f32, y: f32, scale: f32, rgba: u32) {
     if !(scale > 0.0f32)
         || !std.f32.is_finite(scale)
@@ -1232,7 +1514,7 @@ pub fn draw_text_shadow(mut ctx: UiContext, content: str, x: f32, y: f32, scale:
     }
     let sx: f32 = snap_px(x)
     let sy: f32 = snap_px(y)
-    let sh_col: u32 = MC_TEXT_SHADOW_RGB | (rgba & 0xFFu32)
+    let sh_col: u32 = mc_shadow_color(rgba)
     draw_text_raw(mut ctx, content, sx + scale, sy + scale, scale, sh_col)
     draw_text_raw(mut ctx, content, sx, sy, scale, rgba)
 }
@@ -1264,6 +1546,54 @@ pub fn truncate_text(s: str, max_w: f32, scale: f32) -> str {
         }
         let (slot, step): (u32, u64) = decode_utf8_glyph(raw, i)
         let next_acc: f32 = acc + glyph_advance(slot)
+        if next_acc * scale + ell_w > max_w {
+            break
+        }
+        acc = next_acc
+        let next_i: u64 = i + (if step > 0u64 { step } else { 1u64 })
+        cut = next_i
+        i = next_i
+    }
+    while cut > 0u64 && raw[cut - 1u64] == 32u8 {
+        cut -= 1u64
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cut + 3u64)
+    let j: u64 = 0u64
+    while j < cut {
+        out.push_byte(raw[j])
+        j += 1u64
+    }
+    out.push_str("...")
+    finish_utf8(out)
+}
+
+/// Truncates UTF-8 string `s` to fit within `max_w` pixels at `scale` using the
+/// active per-context `ctx.glyph_advances` table, appending `...` when shortened.
+pub fn truncate_text_ctx(ctx: UiContext, s: str, max_w: f32, scale: f32) -> str {
+    if !(scale > 0.0f32) || !std.f32.is_finite(scale) || !(max_w > 0.0f32) {
+        return ""
+    }
+    if measure_text_ctx(ctx, s, scale) <= max_w {
+        return s.clone()
+    }
+    let ell_w: f32 = measure_text_ctx(ctx, "...", scale)
+    if max_w < ell_w {
+        return ""
+    }
+    if max_w == ell_w {
+        return "..."
+    }
+    let raw: [u8] = s
+    let acc: f32 = 0.0f32
+    let cut: u64 = 0u64
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b: u8 = raw[i]
+        if b == 10u8 || b == 13u8 {
+            break
+        }
+        let (slot, step): (u32, u64) = decode_utf8_glyph(raw, i)
+        let next_acc: f32 = acc + glyph_advance_ctx(ctx, slot)
         if next_acc * scale + ell_w > max_w {
             break
         }
@@ -1412,12 +1742,12 @@ pub fn list_row_styled(
 
     let pad_l: f32 = if selected { s * 5.0f32 } else { s * 3.0f32 }
     let pad_r: f32 = s
-    let meta_w: f32 = if meta.len() > 0u64 { measure_text(meta, s) + s * 4.0f32 } else { 0.0f32 }
+    let meta_w: f32 = if meta.len() > 0u64 { measure_text_ctx(ctx, meta, s) + s * 4.0f32 } else { 0.0f32 }
     let max_label_w: f32 = max_f32(sr.w - pad_l - pad_r - meta_w, 0.0f32)
     let ty: f32 = snap_px(sr.y + (sr.h - FONT_CAP_H * s) * 0.5f32)
 
     if display.len() > 0u64 && max_label_w > 0.0f32 {
-        let shown: str = truncate_text(display, max_label_w, s)
+        let shown: str = truncate_text_ctx(ctx, display, max_label_w, s)
         let col: u32 = if selected {
             0xFFFFFFFFu32
         } else if hovered {
@@ -1428,7 +1758,7 @@ pub fn list_row_styled(
         draw_text_shadow(mut ctx, shown, sr.x + pad_l, ty, s, col)
     }
     if meta.len() > 0u64 && sr.w > pad_r + meta_w {
-        let mw: f32 = measure_text(meta, s)
+        let mw: f32 = measure_text_ctx(ctx, meta, s)
         draw_text_shadow(mut ctx, meta, sr.x + sr.w - pad_r - mw, ty, s, MC_TEXT_MUTED)
     }
 
@@ -1464,7 +1794,7 @@ pub fn compact_button(mut ctx: UiContext, id: str, label: str, r: marrow.Rect) -
     }
     let s: f32 = ui_scale(ctx)
     if sr.w > 0.0f32 && sr.h > 0.0f32 && label.len() > 0u64 {
-        let tw: f32 = measure_text(label, s)
+        let tw: f32 = measure_text_ctx(ctx, label, s)
         let tx: f32 = snap_px(sr.x + (sr.w - tw) * 0.5f32)
         let ty: f32 = snap_px(sr.y + (sr.h - FONT_CAP_H * s) * 0.5f32)
         let col: u32 = if hovered { MC_TEXT_HOVER } else { MC_TEXT_MUTED }
@@ -1633,7 +1963,7 @@ priv fn panel_impl(mut ctx: UiContext, id: str, title: str, r: marrow.Rect) -> b
     if title_w > 0.0f32 && sr.h >= 12.0f32 * s {
         let top_bevel: f32 = 3.0f32 * s
         let ty: f32 = snap_px(sr.y + top_bevel + (header_h - top_bevel - FONT_CAP_H * s - s) * 0.5f32)
-        let shown: str = truncate_text(title, title_w, s)
+        let shown: str = truncate_text_ctx(ctx, title, title_w, s)
         draw_text_shadow(mut ctx, shown, sr.x + pad_x, ty, s, MC_TEXT_PRIMARY)
     }
     if sr.w > 8.0f32 * s && sr.h > header_h + 4.0f32 * s {
@@ -1679,7 +2009,7 @@ priv fn tab_impl(mut ctx: UiContext, id: str, label: str, active: bool, r: marro
             )
         }
         if label.len() > 0u64 {
-            let tw: f32 = measure_text(label, s)
+            let tw: f32 = measure_text_ctx(ctx, label, s)
             let tx: f32 = snap_px(max_f32(draw_r.x + s * 2.0f32, draw_r.x + (draw_r.w - tw) * 0.5f32))
             let ty: f32 = snap_px(draw_r.y + (draw_r.h - FONT_CAP_H * s) * 0.5f32)
             let col: u32 = if active {
@@ -1726,8 +2056,8 @@ priv fn button_impl(mut ctx: UiContext, id: str, label: str, r: marrow.Rect) -> 
     if label.len() > 0u64 {
         let pad: f32 = s * 3.0f32
         let max_w: f32 = max_f32(sr.w - pad * 2.0f32, 0.0f32)
-        let shown: str = truncate_text(label, max_w, s)
-        let tw: f32 = measure_text(shown, s)
+        let shown: str = truncate_text_ctx(ctx, label, max_w, s)
+        let tw: f32 = measure_text_ctx(ctx, shown, s)
         let tx: f32 = snap_px(max_f32(sr.x + pad, sr.x + (sr.w - tw) * 0.5f32))
         let press_off: f32 = if pressed { s } else { 0.0f32 }
         let ty: f32 = snap_px(sr.y + (sr.h - FONT_CAP_H * s) * 0.5f32 + press_off)
@@ -1827,8 +2157,8 @@ priv fn slider_impl(
     let caption: str = format_slider_caption(label, next)
     let pad: f32 = s * 3.0f32
     let max_tw: f32 = max_f32(sr.w - pad * 2.0f32, 0.0f32)
-    let shown: str = truncate_text(caption, max_tw, s)
-    let tw: f32 = measure_text(shown, s)
+    let shown: str = truncate_text_ctx(ctx, caption, max_tw, s)
+    let tw: f32 = measure_text_ctx(ctx, shown, s)
     let tx: f32 = snap_px(max_f32(sr.x + pad, sr.x + (sr.w - tw) * 0.5f32))
     let ty: f32 = snap_px(sr.y + (sr.h - FONT_CAP_H * s) * 0.5f32)
     draw_text_shadow(mut ctx, shown, tx, ty, s, if active_hl { MC_TEXT_HOVER } else { MC_TEXT_PRIMARY })
@@ -1875,7 +2205,7 @@ priv fn toggle_impl(mut ctx: UiContext, id: str, label: str, on: bool, r: marrow
     if label.len() > 0u64 {
         let max_lw: f32 = max_f32(bx - sr.x - s * 4.0f32, 0.0f32)
         if max_lw > 0.0f32 {
-            let shown: str = truncate_text(label, max_lw, s)
+            let shown: str = truncate_text_ctx(ctx, label, max_lw, s)
             let ty: f32 = snap_px(sr.y + (sr.h - FONT_CAP_H * s) * 0.5f32)
             let col: u32 = if hovered {
                 MC_TEXT_HOVER
@@ -1909,17 +2239,17 @@ priv fn text_impl(mut ctx: UiContext, id: str, content: str, x: f32, y: f32, rgb
     let s: f32 = ui_scale(ctx)
     let sx: f32 = snap_px(x)
     let sy: f32 = snap_px(y)
-    let tw: f32 = measure_text(content, s)
+    let tw: f32 = measure_text_ctx(ctx, content, s)
     let bounds: marrow.Rect = marrow.Rect { x: sx, y: sy, w: tw, h: FONT_LINE_H * s }
     draw_text_shadow(mut ctx, content, sx, sy, s, rgba)
     record_text_node(mut ctx, id, content, bounds)
 }
 
-priv fn visible_input_tail(s: str, max_w: f32, scale: f32) -> str {
+priv fn visible_input_tail(ctx: UiContext, s: str, max_w: f32, scale: f32) -> str {
     if s.len() == 0u64 || !(max_w > 0.0f32) || !(scale > 0.0f32) || !std.f32.is_finite(scale) {
         return ""
     }
-    if measure_text(s, scale) <= max_w {
+    if measure_text_ctx(ctx, s, scale) <= max_w {
         return s.clone()
     }
     let raw: [u8] = s
@@ -1935,7 +2265,7 @@ priv fn visible_input_tail(s: str, max_w: f32, scale: f32) -> str {
             break
         }
         let (slot, _step): (u32, u64) = decode_utf8_glyph(raw[0u64..pos], prev)
-        let next_acc: f32 = acc + glyph_advance(slot)
+        let next_acc: f32 = acc + glyph_advance_ctx(ctx, slot)
         if next_acc * scale > max_w {
             break
         }
@@ -1996,13 +2326,13 @@ priv fn input_impl(mut ctx: UiContext, id: str, val: str, placeholder: str, r: m
         let text_budget: f32 = if focused { max_f32(avail_w - s, 0.0f32) } else { avail_w }
         let drawn_w: f32 = 0.0f32
         if next.len() > 0u64 {
-            let shown: str = visible_input_tail(next, text_budget, s)
+            let shown: str = visible_input_tail(ctx, next, text_budget, s)
             if shown.len() > 0u64 {
-                drawn_w = measure_text(shown, s)
+                drawn_w = measure_text_ctx(ctx, shown, s)
                 draw_text_shadow(mut ctx, shown, tx, ty, s, MC_TEXT_PRIMARY)
             }
         } else if placeholder.len() > 0u64 && !focused {
-            let shown_ph: str = truncate_text(placeholder, avail_w, s)
+            let shown_ph: str = truncate_text_ctx(ctx, placeholder, avail_w, s)
             if shown_ph.len() > 0u64 {
                 draw_text_shadow(mut ctx, shown_ph, tx, ty, s, MC_TEXT_MUTED)
             }
@@ -2206,7 +2536,11 @@ pub fn flush_gpu(mut ctx: UiContext) needs { sys.SysC } {
     if ctx.inst_count > 0u32 || ctx.tooltip_active {
         assemble_layers(mut ctx)
     }
-    if !ctx.gpu_ready || ctx.inst_count == 0u32 {
+    if !ctx.gpu_ready {
+        return
+    }
+    flush_pending_textures(mut ctx)
+    if ctx.inst_count == 0u32 {
         return
     }
     sys.SysC.msys_gl_save_state()
@@ -2499,7 +2833,7 @@ pub fn glyph_run(
     let bounds: marrow.Rect = marrow.Rect {
         x
         y
-        w: measure_text(content, sc)
+        w: measure_text_ctx(ctx, content, sc)
         h: FONT_LINE_H * sc
     }
     record_node(mut ctx, full_id, marrow.UiRole.Text, content, sc, false, false, bounds)

@@ -716,3 +716,192 @@ test "compose audit zero alloc hot path budget" {
     assert ctx.inst_count > 0u32
     assert ctx.inst_bytes.len() == ctx.inst_count.to_u64() * UI_INSTANCE_BYTES
 }
+
+test "begin frame logical coords and truncate text ctx" {
+    let ctx: UiContext = UiContext.new()
+    begin_frame(mut ctx, 1280i32, 720i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    assert !ctx.logical_coords
+    assert ct_approx(ui_scale(ctx), 2.0f32, 0.001f32)
+
+    begin_frame_logical(mut ctx, 427i32, 240i32, 3.0f32, 10.0f32, 20.0f32, false, false, 0.0f32)
+    assert ctx.logical_coords
+    assert ctx.width == 427i32 && ctx.height == 240i32
+    assert ct_approx(ctx.gui_scale, 3.0f32, 0.001f32)
+    assert ct_approx(ui_scale(ctx), 1.0f32, 0.001f32)
+
+    // Plain begin_frame resets logical_coords back to false.
+    begin_frame(mut ctx, 1280i32, 720i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    assert !ctx.logical_coords
+    assert ct_approx(ui_scale(ctx), 2.0f32, 0.001f32)
+
+    // truncate_text_ctx honors custom per-context advances.
+    ctx.glyph_advances[(65u32 - 32u32).to_u64()] = 10.0f32
+    assert ct_approx(measure_text_ctx(ctx, "AAA", 1.0f32), 30.0f32, 0.001f32)
+    assert truncate_text_ctx(ctx, "AAA", 26.0f32, 1.0f32) == "AA..."
+}
+
+test "owned uItem atlas icon scaling sprite shelf packing and subrect uv" {
+    let ctx: UiContext = UiContext.new()
+    assert !ctx.item_tex_owned && ctx.item_tex_w == 1024i32 && ctx.item_tex_h == 1024i32
+    let empty_buf: [u8; 4] = [0u8; 4]
+    assert queue_item_icon_rgba8(mut ctx, 0u64, empty_buf, 1u32, 1u32) == -1i32
+    assert queue_item_icon_rgba8(mut ctx, 1u64, empty_buf, 0u32, 16u32) == -1i32
+    assert queue_item_icon_rgba8(mut ctx, 1u64, empty_buf, 16u32, 16u32) == -1i32
+    assert !queue_sprite_rgba8(mut ctx, 0u64, empty_buf, 1u32, 1u32)
+    assert !queue_sprite_rgba8(mut ctx, 1u64, empty_buf, 2049u32, 16u32)
+    assert !queue_sprite_rgba8(mut ctx, 1u64, empty_buf, 16u32, 1025u32)
+    assert !queue_sprite_rgba8(mut ctx, 1u64, empty_buf, 16u32, 16u32)
+    assert !draw_sprite_subrect(mut ctx, 999u64, 0.0f32, 0.0f32, 8.0f32, 8.0f32, marrow.rect(0.0f32, 0.0f32, 8.0f32, 8.0f32), 0xFFFFFFFFu32)
+
+    // Queue a 16x16 icon -> slot 0, nearest-neighbor scaled to 64x64.
+    let icon16_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64 * 16u64 * 4u64)
+    let k: u64 = 0u64
+    while k < 16u64 * 16u64 {
+        icon16_b.push_byte(12u8)
+        icon16_b.push_byte(34u8)
+        icon16_b.push_byte(56u8)
+        icon16_b.push_byte(255u8)
+        k += 1u64
+    }
+    let icon16: Vec<u8> = icon16_b.into_vec()
+    assert queue_item_icon_rgba8(mut ctx, 101u64, std.Vec.view_of(icon16), 16u32, 16u32) == 0i32
+    assert ctx.item_tex_owned && ctx.item_tex_w == 2048i32 && ctx.item_tex_h == 2048i32
+    assert ctx.item_pending_uploads.len() == 1u64
+    assert ctx.item_pending_uploads[0u64].w == 64i32 && ctx.item_pending_uploads[0u64].h == 64i32
+    assert ctx.item_pending_uploads[0u64].pixels.len() == 64u64 * 64u64 * 4u64
+    assert ctx.item_pending_uploads[0u64].pixels[0u64] == 12u8
+    // Duplicate key returns existing slot without queuing another upload.
+    assert queue_item_icon_rgba8(mut ctx, 101u64, std.Vec.view_of(icon16), 16u32, 16u32) == 0i32
+    assert ctx.item_pending_uploads.len() == 1u64
+    // Second key gets slot 1.
+    assert queue_item_icon_rgba8(mut ctx, 102u64, std.Vec.view_of(icon16), 16u32, 16u32) == 1i32
+
+    // Verify item_slot UVs for slot 1 inside 2048x2048 atlas ([64/2048, 0, 128/2048, 64/2048]).
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _ev: SlotEvent = item_slot(mut ctx, "s1", 102u64, 1i64, -1.0f32, 0.0f32, marrow.rect(10.0f32, 10.0f32, 18.0f32, 18.0f32), false)
+    assemble_layers(mut ctx)
+    let raw_slot: [u8] = ctx.inst_bytes.view_of()
+    let found_item: bool = false
+    let si: u64 = 0u64
+    while si < ctx.inst_count.to_u64() {
+        let base: u64 = si * UI_INSTANCE_BYTES
+        if raw_slot[base + 31u64] == FLAG_ITEM_TEX {
+            found_item = true
+            assert wire.get_u16_le(raw_slot, base + 16u64) == norm_uv_u16(64u32, 2048u32)
+            assert wire.get_u16_le(raw_slot, base + 18u64) == 0u16
+            assert wire.get_u16_le(raw_slot, base + 20u64) == norm_uv_u16(128u32, 2048u32)
+            assert wire.get_u16_le(raw_slot, base + 22u64) == norm_uv_u16(64u32, 2048u32)
+        }
+        si += 1u64
+    }
+    assert found_item
+
+    // Shelf-pack 32 full 256x256 GUI sheets plus a small 16x16 button icon.
+    let sheet_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64 * 256u64 * 4u64)
+    let sk: u64 = 0u64
+    while sk < 256u64 * 256u64 * 4u64 {
+        sheet_b.push_byte(255u8)
+        sk += 1u64
+    }
+    let sheet256: Vec<u8> = sheet_b.into_vec()
+    let gi: u64 = 0u64
+    while gi < 32u64 {
+        assert queue_sprite_rgba8(mut ctx, 1000u64 + gi, std.Vec.view_of(sheet256), 256u32, 256u32)
+        gi += 1u64
+    }
+    assert queue_sprite_rgba8(mut ctx, 2000u64, std.Vec.view_of(icon16), 16u32, 16u32)
+    // All 33 packed sprites stay outside top-left 1024x1024 and pairwise disjoint.
+    assert ctx.sprite_entries.len() == 33u64
+    let ei: u64 = 0u64
+    while ei < 33u64 {
+        let a: SpriteEntry = ctx.sprite_entries[ei]
+        assert a.x.to_u32() + a.w.to_u32() <= 2048u32
+        assert a.y.to_u32() + a.h.to_u32() <= 2048u32
+        assert !(a.x < 1024u16 && a.y < 1024u16)
+        let ej: u64 = ei + 1u64
+        while ej < 33u64 {
+            let b: SpriteEntry = ctx.sprite_entries[ej]
+            let sep: bool = (a.x + a.w <= b.x) || (b.x + b.w <= a.x) || (a.y + a.h <= b.y) || (b.y + b.h <= a.y)
+            assert sep
+            ej += 1u64
+        }
+        ei += 1u64
+    }
+
+    // draw_sprite_subrect emits 1 snapped FLAG_ITEM_TEX quad with exact normalized u16 UVs.
+    let e0: SpriteEntry = ctx.sprite_entries[0u64]
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    assert draw_sprite_subrect(mut ctx, 1000u64, 10.0f32, 20.0f32, 32.0f32, 48.0f32, marrow.rect(5.4f32, 6.6f32, 32.0f32, 48.0f32), 0xFFFFFFFFu32)
+    assert ctx.inst_count == 1u32
+    assemble_layers(mut ctx)
+    let raw_sp: [u8] = ctx.inst_bytes.view_of()
+    assert raw_sp[31u64] == FLAG_ITEM_TEX
+    assert wire.get_f32_le(raw_sp, 0u64) == 5.0f32
+    assert wire.get_f32_le(raw_sp, 4u64) == 7.0f32
+    assert wire.get_f32_le(raw_sp, 8u64) == 32.0f32
+    assert wire.get_f32_le(raw_sp, 12u64) == 48.0f32
+    assert wire.get_u16_le(raw_sp, 16u64) == norm_uv_u16(e0.x.to_u32() + 10u32, 2048u32)
+    assert wire.get_u16_le(raw_sp, 18u64) == norm_uv_u16(e0.y.to_u32() + 20u32, 2048u32)
+    assert wire.get_u16_le(raw_sp, 20u64) == norm_uv_u16(e0.x.to_u32() + 42u32, 2048u32)
+    assert wire.get_u16_le(raw_sp, 22u64) == norm_uv_u16(e0.y.to_u32() + 68u32, 2048u32)
+
+    // Rebinding external texture resets ownership and 1024x1024 dimensions.
+    set_item_tex(mut ctx, 77u32, 5u32)
+    assert !ctx.item_tex_owned && ctx.item_tex == 77u32 && ctx.item_tex_w == 1024i32 && ctx.item_tex_h == 1024i32
+}
+
+test "subpixel snap fixes strikethrough tiled rect ulp and slot badge" {
+    let ctx: UiContext = UiContext.new()
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+
+    // 1) Strikethrough (§m) at y=10, scale=1 -> y = 10 + floor((8 - 1) * 0.5) = 13.0; underline (§n) -> 17.0.
+    draw_rich_text(mut ctx, "§m§nA", 10.0f32, 10.0f32, 1.0f32, 0xFFFFFFFFu32, false)
+    assert ctx.inst_count == 3u32
+    assemble_layers(mut ctx)
+    let raw_r: [u8] = ctx.inst_bytes.view_of()
+    let ur: marrow.Rect = ct_inst_rect(raw_r, 1u64)
+    let sr: marrow.Rect = ct_inst_rect(raw_r, 2u64)
+    assert ur.y == 17.0f32
+    assert sr.y == 13.0f32
+
+    // 2) draw_tiled_rect snaps 1-ULP drift (7.9999995 -> 8.0) with floor(v + 0.5).
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    draw_tiled_rect(mut ctx, theme.SPR_ARROW_FILL, marrow.rect(10.0f32, 20.0f32, 24.0f32, 17.0f32), 7.9999995f32 / 24.0f32, false, 0xFFFFFFFFu32)
+    draw_tiled_rect(mut ctx, theme.SPR_FLAME_FILL, marrow.rect(40.0f32, 20.0f32, 14.0f32, 14.0f32), 4.9999995f32 / 14.0f32, true, 0xFFFFFFFFu32)
+    assemble_layers(mut ctx)
+    let raw_t: [u8] = ctx.inst_bytes.view_of()
+    let th: marrow.Rect = ct_inst_rect(raw_t, 0u64)
+    let tv: marrow.Rect = ct_inst_rect(raw_t, 1u64)
+    assert th.w == 8.0f32
+    assert tv.h == 5.0f32 && tv.y == 29.0f32
+
+    // 3) item_slot count badge uses integer scale 1.0 (never fractional) and exact GuiGraphics coordinates.
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _e18: SlotEvent = item_slot(mut ctx, "s18", 1u64, 64i64, -1.0f32, 0.0f32, marrow.rect(10.0f32, 20.0f32, 18.0f32, 18.0f32), false)
+    let _e26: SlotEvent = item_slot(mut ctx, "s26", 1u64, 64i64, -1.0f32, 0.0f32, marrow.rect(40.0f32, 20.0f32, 26.0f32, 26.0f32), false)
+    let _ebig: SlotEvent = item_slot(mut ctx, "sbig", 1u64, 1500i64, -1.0f32, 0.0f32, marrow.rect(80.0f32, 20.0f32, 18.0f32, 18.0f32), false)
+    assemble_layers(mut ctx)
+    let raw_b: [u8] = ctx.inst_bytes.view_of()
+    let seen_18_fg: bool = false
+    let seen_26_fg: bool = false
+    let glyph_count: u32 = 0u32
+    let bi: u64 = 0u64
+    while bi < ctx.inst_count.to_u64() {
+        let base: u64 = bi * UI_INSTANCE_BYTES
+        if raw_b[base + 31u64] == FLAG_GLYPH {
+            glyph_count += 1u32
+            let gr: marrow.Rect = ct_inst_rect(raw_b, bi)
+            assert ct_whole(gr.x) && ct_whole(gr.y) && gr.w == 8.0f32 && gr.h == 8.0f32
+            let col: u32 = unpack_rgba_le(wire.get_u32_le(raw_b, base + 24u64))
+            if col == 0xFFFFFFFFu32 && gr.x == 16.0f32 && gr.y == 30.0f32 {
+                seen_18_fg = true
+            }
+            if col == 0xFFFFFFFFu32 && gr.x == 50.0f32 && gr.y == 34.0f32 {
+                seen_26_fg = true
+            }
+        }
+        bi += 1u64
+    }
+    assert glyph_count == 16u32 // (2 + 2 + 4) * 2 (shadow + fg)
+    assert seen_18_fg && seen_26_fg
+}

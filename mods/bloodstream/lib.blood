@@ -6,8 +6,8 @@ namespace bloodstream
 // packing), hairline sweep transitions with 120 ms hover-dwell preview, and the
 // unified right-docked `B` drawer (`Packs` · `Knobs` · `FX` · `Mods`).
 
-/// Width of the right-docked `B` drawer in logical GUI points.
-pub const DRAWER_WIDTH: f32 = 336.0f32
+/// Width of the right-docked `B` drawer in logical GUI pixels (`176` at `1x`, `352` at `2x`).
+pub const DRAWER_WIDTH: f32 = 184.0f32
 
 /// Hover dwell duration in seconds (`120 ms`) before triggering a live preview sweep.
 pub const HOVER_DWELL_SEC: f32 = 0.120f32
@@ -122,6 +122,10 @@ pub struct BloodstreamState {
     priv prev_to_pack: u32
     priv last_hover_preview: i32
     priv last_stepped_frame: u64
+    priv trans_needs_capture: bool
+    priv has_valid_trans_prev: bool
+    priv last_trans_w: i32
+    priv last_trans_h: i32
 }
 
 /// Creates a fresh `BloodstreamState` initialized to preset `1` (`Complementary Reimagined`),
@@ -166,6 +170,10 @@ pub fn BloodstreamState.new() -> BloodstreamState {
         prev_to_pack: 1u32,
         last_hover_preview: -1i32,
         last_stepped_frame: NO_FRAME,
+        trans_needs_capture: false,
+        has_valid_trans_prev: false,
+        last_trans_w: 0i32,
+        last_trans_h: 0i32,
     }
 }
 
@@ -204,13 +212,19 @@ pub fn select_pack_logical(mut st: BloodstreamState, idx: u32, commit: bool, ins
     st.active_pack = target
     let mode: u32 = if instant { 0u32 } else { st.transition_mode.to_u32() }
     let dur: f32 = st.transition_ms / 1000.0f32
-    if st.transition.active && mode != 0u32 && dur > 0.0f32 {
+    let was_active: bool = st.transition.active
+    if was_active && mode != 0u32 && dur > 0.0f32 {
         st.prev_to_pack = st.transition.to_pack
         st.pending_gpu_retarget = true
     } else {
         st.pending_gpu_retarget = false
     }
     gpu.start_transition(mut st.transition, prev, target, dur, mode)
+    if !st.transition.active {
+        st.trans_needs_capture = false
+    } else if !was_active {
+        st.trans_needs_capture = prev == 0u32 && target != 0u32
+    }
     st.trans_progress = if st.transition.active { 0.0f32 } else { 1.0f32 }
 }
 
@@ -239,11 +253,16 @@ pub fn select_pack(
     st.active_pack = target
     let mode: u32 = if instant { 0u32 } else { st.transition_mode.to_u32() }
     let dur: f32 = st.transition_ms / 1000.0f32
+    let was_active: bool = st.transition.active
     st.pending_gpu_retarget = false
-    if st.transition.active {
+    if was_active {
         gpu.retarget_transition(mut st.transition, mut g, target, dur, mode)
+        if !st.transition.active {
+            st.trans_needs_capture = false
+        }
     } else {
         gpu.start_transition(mut st.transition, prev, target, dur, mode)
+        st.trans_needs_capture = prev == 0u32 && target != 0u32 && st.transition.active
     }
     st.trans_progress = if st.transition.active { 0.0f32 } else { 1.0f32 }
 }
@@ -645,6 +664,10 @@ pub fn on_world_post(
     main_color: u32,
     main_depth: u32,
 ) -> u64 needs { sys.SysC, std.sys.Fs } {
+    if g.width != st.last_trans_w || g.height != st.last_trans_h {
+        st.has_valid_trans_prev = false
+    }
+
     if st.pending_gpu_retarget {
         st.pending_gpu_retarget = false
         if st.transition.active {
@@ -660,6 +683,7 @@ pub fn on_world_post(
     }
 
     if st.active_pack == 0u32 && !st.transition.active {
+        st.trans_needs_capture = false
         return g.last_gpu_ns
     }
 
@@ -683,9 +707,50 @@ pub fn on_world_post(
         st.trans_progress = 1.0f32
     }
 
+    // While idle on preset 0 (Off), on_world_post returns early so trans_prev_fbo stays stale.
+    // Capture the current frame's untouched vanilla color buffer on the first frame of 0 -> N
+    // so the outgoing wipe side stays pixel-aligned at every camera pose.
+    let uses_wrap: bool = main_fbo == 0u32 && main_color != 0u32
+    if st.trans_needs_capture {
+        if !st.transition.active || st.trans_progress >= 0.999f32 {
+            st.trans_needs_capture = false
+        } else if g.ready && g.width > 0i32 && g.height > 0i32 && g.trans_prev_fbo != 0u32 {
+            if st.has_valid_trans_prev {
+                let target_fbo: u32 = if uses_wrap { g.wrap_fbo } else { main_fbo }
+                if !uses_wrap || target_fbo != 0u32 {
+                    sys.SysC.msys_gl_save_state()
+                    sys.SysC.msys_gl_blit_color(target_fbo, g.trans_prev_fbo, g.width, g.height, g.width, g.height, 0i32)
+                    sys.SysC.msys_gl_restore_state()
+                    st.trans_needs_capture = false
+                }
+            } else if g.hdr_fbo != 0u32 {
+                // Prime gpu's internal trans_prev_valid flag via an identity blit pass when no
+                // shaded frame has run at this resolution yet (for example boot on pack 0 or resize).
+                let _: u64 = gpu.run_tier_a_composite(
+                    mut g,
+                    main_fbo,
+                    main_color,
+                    main_depth,
+                    0u32,
+                    0u32,
+                    0u32,
+                    0u32,
+                    0u32,
+                    1.0f32,
+                )
+                if !uses_wrap || g.wrap_fbo != 0u32 {
+                    st.has_valid_trans_prev = true
+                    st.last_trans_w = g.width
+                    st.last_trans_h = g.height
+                    st.trans_needs_capture = false
+                }
+            }
+        }
+    }
+
     pack_ubo(mut st, frame_bytes)
     gpu.upload_blood_ubo(mut g, st.ubo_buf, gpu.BLOOD_UBO_SLOT)
-    gpu.run_tier_a_composite(
+    let elapsed: u64 = gpu.run_tier_a_composite(
         mut g,
         main_fbo,
         main_color,
@@ -697,6 +762,12 @@ pub fn on_world_post(
         st.prog_trans,
         st.trans_progress,
     )
+    if g.ready && g.width > 0i32 && g.height > 0i32 && g.hdr_fbo != 0u32 && g.trans_prev_fbo != 0u32 && (!uses_wrap || g.wrap_fbo != 0u32) {
+        st.has_valid_trans_prev = true
+        st.last_trans_w = g.width
+        st.last_trans_h = g.height
+    }
+    elapsed
 }
 
 priv fn contains_icase(haystack: str, needle: str) -> bool {
@@ -971,7 +1042,7 @@ priv fn render_fx_tab(mut st: BloodstreamState, area: marrow.Rect) needs { marro
     }
 }
 
-/// Renders the unified right-docked `336pt` `oc-2` `B` drawer (`Packs` · `Knobs` ·
+/// Renders the unified right-docked `B` drawer (`Packs` · `Knobs` ·
 /// `FX` · `Mods`) via `marrow.Ui` while `st.drawer_open` is `true`.
 pub fn on_hud(mut st: BloodstreamState) needs { marrow.Host, marrow.Ui, marrow.Gpu } {
     if !st.drawer_open {
@@ -1074,14 +1145,66 @@ priv fn step_hover_dwell(mut st: BloodstreamState, hovered_idx: i32, clicked_any
     }
 }
 
+priv fn draw_pack_row(
+    mut ctx: ui.UiContext,
+    id: str,
+    display: str,
+    node_label: str,
+    selected: bool,
+    accent_rgba: u32,
+    r: marrow.Rect,
+    s: f32,
+) -> (bool, bool) {
+    let sr: marrow.Rect = marrow.rect(
+        std.f32.floor(r.x),
+        std.f32.floor(r.y),
+        std.f32.floor(r.w),
+        std.f32.floor(r.h),
+    )
+    let inter: marrow.Interaction = ui.sense(mut ctx, id, marrow.UiRole.Button, node_label, sr)
+    let bw: u8 = if s <= 1.0f32 { 1u8 } else if s >= 255.0f32 { 255u8 } else { s.to_u8() }
+    if selected {
+        ui.rect_fill(mut ctx, sr, 0x363B48FFu32, 0u8)
+        ui.rect_border(mut ctx, sr, 0xC8D0E0FFu32, 0u8, bw)
+        if sr.w > s * 3.0f32 && sr.h > s * 2.0f32 {
+            ui.rect_fill(
+                mut ctx,
+                marrow.rect(sr.x + s, sr.y + s, s * 2.0f32, sr.h - s * 2.0f32),
+                accent_rgba,
+                0u8,
+            )
+        }
+    } else if inter.hovered {
+        ui.rect_fill(mut ctx, sr, 0x252932FFu32, 0u8)
+    }
+
+    let pad_l: f32 = if selected { s * 5.0f32 } else { s * 3.0f32 }
+    let pad_r: f32 = s * 2.0f32
+    let max_label_w: f32 = if sr.w > pad_l + pad_r { sr.w - pad_l - pad_r } else { 0.0f32 }
+    let ty: f32 = sr.y + std.f32.floor((sr.h - ui.FONT_CAP_H * s) * 0.5f32)
+    if display.len() > 0u64 && max_label_w > 0.0f32 {
+        let shown: str = ui.truncate_text(display, max_label_w, s)
+        let col: u32 = if selected {
+            0xFFFFFFFFu32
+        } else if inter.hovered {
+            0xFFFFA0FFu32
+        } else {
+            0xF0F2F5FFu32
+        }
+        ui.draw_text_shadow(mut ctx, shown, sr.x + pad_l, ty, s, col)
+    }
+    (inter.clicked, inter.hovered)
+}
+
 priv fn render_packs_tab_ui(mut st: BloodstreamState, mut ctx: ui.UiContext, area: marrow.Rect) needs { marrow.Host } {
     let s: f32 = ui.ui_scale(ctx)
     let x: f32 = area.x
     let y: f32 = area.y
     let w: f32 = area.w
-    let search_h: f32 = if s >= 2.0f32 { 28.0f32 } else { 20.0f32 }
-    let footer_h: f32 = if s >= 2.0f32 { 18.0f32 } else { 12.0f32 }
-    let gap: f32 = s * 3.0f32
+    let search_h: f32 = if s >= 2.0f32 { 28.0f32 } else { 15.0f32 }
+    let search_gap: f32 = 6.0f32 * s
+    let footer_h: f32 = if s >= 2.0f32 { 18.0f32 } else { 11.0f32 }
+    let footer_gap: f32 = 4.0f32 * s
 
     let prev_search: str = st.search.clone()
     let next_search: str = ui.input_placeholder(
@@ -1108,11 +1231,12 @@ priv fn render_packs_tab_ui(mut st: BloodstreamState, mut ctx: ui.UiContext, are
         i += 1u32
     }
 
-    let well_y: f32 = y + search_h + gap
-    let well_h: f32 = if area.h > search_h + footer_h + gap * 2.0f32 + 24.0f32 {
-        area.h - search_h - footer_h - gap * 2.0f32
+    let well_y: f32 = y + search_h + search_gap
+    let chrome_h: f32 = search_h + search_gap + footer_h + footer_gap
+    let well_h: f32 = if area.h > chrome_h + 24.0f32 * s {
+        area.h - chrome_h
     } else {
-        24.0f32
+        24.0f32 * s
     }
     let well_r: marrow.Rect = marrow.rect(x, well_y, w, well_h)
     ui.inset_well(mut ctx, well_r)
@@ -1126,7 +1250,7 @@ priv fn render_packs_tab_ui(mut st: BloodstreamState, mut ctx: ui.UiContext, are
     let row_x: f32 = inner_x + s
     let sb_x: f32 = x + w - inset_x - sb_w
     let row_w: f32 = if sb_x > row_x + s { sb_x - row_x - s } else { 0.0f32 }
-    let row_h: f32 = if s >= 2.0f32 { 26.0f32 } else { 18.0f32 }
+    let row_h: f32 = 13.0f32 * s
     let cap_raw: i32 = if row_h > 0.0f32 { std.f32.floor(inner_h / row_h).to_i32() } else { 1i32 }
     let visible_cap: i32 = if cap_raw < 1i32 { 1i32 } else if cap_raw > 31i32 { 31i32 } else { cap_raw }
 
@@ -1154,8 +1278,8 @@ priv fn render_packs_tab_ui(mut st: BloodstreamState, mut ctx: ui.UiContext, are
     }
 
     let _: u8 = ui.push_clip(mut ctx, marrow.rect(inner_x, inner_y, row_w + s, inner_h))
-    // Reserve pad_l (5s selected) + right border (1s) + 4s right breathing room before compacting.
-    let max_text_w: f32 = if row_w > s * 10.0f32 { row_w - s * 10.0f32 } else { 0.0f32 }
+    // Reserve pad_l (5s selected) + pad_r (2s) + 5s shadow/breathing room before compacting.
+    let max_text_w: f32 = if row_w > s * 12.0f32 { row_w - s * 12.0f32 } else { 0.0f32 }
     let ry: f32 = inner_y
     let r: i32 = 0i32
     while r < visible {
@@ -1163,20 +1287,20 @@ priv fn render_packs_tab_ui(mut st: BloodstreamState, mut ctx: ui.UiContext, are
         let is_committed: bool = pidx == st.committed_pack
         let is_active: bool = pidx == st.active_pack
         let selected: bool = is_committed || is_active
-        let accent: u32 = if is_committed { 0xE03E52FFu32 } else { 0xF2CF76FFu32 }
+        let accent: u32 = if is_committed { 0xDC2626FFu32 } else { 0xF2CF76FFu32 }
         let display: str = compact_pack_label(pidx, max_text_w, s)
         let full_name: str = pack_name(pidx)
         let slug: str = pack_id(pidx)
         let row_r: marrow.Rect = marrow.rect(row_x, ry, row_w, row_h)
-        let (clicked, hovered): (bool, bool) = ui.list_row_styled(
+        let (clicked, hovered): (bool, bool) = draw_pack_row(
             mut ctx,
             "bloodstream.pack.${slug}",
             display,
             full_name,
-            "",
             selected,
             accent,
             row_r,
+            s,
         )
         if hovered {
             hovered_idx = pidx.to_i32()
@@ -1199,14 +1323,14 @@ priv fn render_packs_tab_ui(mut st: BloodstreamState, mut ctx: ui.UiContext, are
 
     step_hover_dwell(mut st, hovered_idx, clicked_any)
 
-    let status_y: f32 = std.f32.floor(well_y + well_h + gap + (footer_h - ui.FONT_CAP_H * s) * 0.5f32 + 0.5f32)
+    let status_y: f32 = well_y + well_h + footer_gap + std.f32.floor((footer_h - ui.FONT_CAP_H * s) * 0.5f32)
     let status_w: f32 = if w > s * 2.0f32 { w - s * 2.0f32 } else { 0.0f32 }
     if st.active_pack != st.committed_pack {
         let preview_txt: str = ui.truncate_text("Preview: ${pack_name(st.active_pack)}", status_w, s)
         ui.text(mut ctx, "bloodstream.packs.status", preview_txt, x + s, status_y, 0xF2CF76FFu32)
     } else {
         let status_txt: str = "${match_count} packs · ${pack_group(st.active_pack)}"
-        ui.text(mut ctx, "bloodstream.packs.status", ui.truncate_text(status_txt, status_w, s), x + s, status_y, 0x9CA2B0FFu32)
+        ui.text(mut ctx, "bloodstream.packs.status", ui.truncate_text(status_txt, status_w, s), x + s, status_y, 0xB4BAC8FFu32)
     }
 }
 
@@ -1215,7 +1339,7 @@ priv fn render_knobs_tab_ui(mut st: BloodstreamState, mut ctx: ui.UiContext, are
     let x: f32 = area.x
     let y: f32 = area.y + s
     let w: f32 = area.w
-    let ctrl_h: f32 = if s >= 2.0f32 { 28.0f32 } else { 20.0f32 }
+    let ctrl_h: f32 = if s >= 2.0f32 { 28.0f32 } else { 15.0f32 }
     let step: f32 = ctrl_h + s * 3.0f32
 
     let exp: f32 = ui.slider(mut ctx, "bloodstream.knob.exposure", "Exposure", st.exposure_mul, 0.25f32, 3.0f32, marrow.rect(x, y, w, ctrl_h))
@@ -1264,8 +1388,8 @@ priv fn render_fx_tab_ui(mut st: BloodstreamState, mut ctx: ui.UiContext, area: 
     let x: f32 = area.x
     let y: f32 = area.y + s
     let w: f32 = area.w
-    let row_h: f32 = if s >= 2.0f32 { 26.0f32 } else { 18.0f32 }
-    let ctrl_h: f32 = if s >= 2.0f32 { 28.0f32 } else { 20.0f32 }
+    let row_h: f32 = 13.0f32 * s
+    let ctrl_h: f32 = if s >= 2.0f32 { 28.0f32 } else { 15.0f32 }
     let step: f32 = row_h + s * 2.0f32
 
     let b: bool = ui.toggle(mut ctx, "bloodstream.fx.bloom", "Bloom", st.fx_bloom, marrow.rect(x, y, w, row_h))
@@ -1319,20 +1443,36 @@ pub fn on_hud_ui(mut st: BloodstreamState, mut ctx: ui.UiContext) -> Option<marr
     }
     let s: f32 = ui.ui_scale(ctx)
     let vp: (i32, i32) = marrow.Gpu.viewport()
-    let vw: f32 = if vp.0 > 0i32 { vp.0.to_f32() } else { DEFAULT_VIEW_W }
-    let vh: f32 = if vp.1 > 0i32 { vp.1.to_f32() } else { DEFAULT_VIEW_H }
-    let px: f32 = if vw > DRAWER_WIDTH + DRAWER_MARGIN * 2.0f32 {
-        std.f32.floor(vw - DRAWER_WIDTH - DRAWER_MARGIN)
+    let vw: f32 = if ctx.width > 0i32 {
+        ctx.width.to_f32()
+    } else if vp.0 > 0i32 {
+        vp.0.to_f32()
     } else {
-        DRAWER_MARGIN
+        DEFAULT_VIEW_W
     }
-    let ph: f32 = if vh > 240.0f32 {
-        std.f32.floor(vh - DRAWER_MARGIN - DRAWER_BOTTOM_MARGIN)
+    let vh: f32 = if ctx.height > 0i32 {
+        ctx.height.to_f32()
+    } else if vp.1 > 0i32 {
+        vp.1.to_f32()
     } else {
-        240.0f32
+        DEFAULT_VIEW_H
+    }
+    let drawer_w: f32 = std.f32.floor(DRAWER_WIDTH * s)
+    let margin: f32 = 5.0f32 * s
+    let bottom_margin: f32 = 14.0f32 * s
+    let min_ph: f32 = 120.0f32 * s
+    let px: f32 = if vw > drawer_w + margin * 2.0f32 {
+        std.f32.floor(vw - drawer_w - margin)
+    } else {
+        margin
+    }
+    let ph: f32 = if vh > min_ph + margin + bottom_margin {
+        std.f32.floor(vh - margin - bottom_margin)
+    } else {
+        min_ph
     }
 
-    if !ui.panel(mut ctx, "bloodstream.drawer", "Bloodstream", marrow.rect(px, DRAWER_MARGIN, DRAWER_WIDTH, ph)) {
+    if !ui.panel(mut ctx, "bloodstream.drawer", "Bloodstream", marrow.rect(px, margin, drawer_w, ph)) {
         st.drawer_open = false
         clear_hover_and_revert(mut st)
         marrow.Host.cursor(true)
@@ -1340,10 +1480,10 @@ pub fn on_hud_ui(mut st: BloodstreamState, mut ctx: ui.UiContext) -> Option<marr
     }
 
     let inner_x: f32 = px + s * 5.0f32
-    let inner_w: f32 = DRAWER_WIDTH - s * 10.0f32
+    let inner_w: f32 = drawer_w - s * 10.0f32
     let hdr_h: f32 = if s >= 2.0f32 { 38.0f32 } else { 26.0f32 }
-    let tab_y: f32 = DRAWER_MARGIN + hdr_h
-    let tab_h: f32 = if s >= 2.0f32 { 28.0f32 } else { 20.0f32 }
+    let tab_y: f32 = margin + hdr_h
+    let tab_h: f32 = if s >= 2.0f32 { 28.0f32 } else { 15.0f32 }
     let gap: f32 = s
     let avail: f32 = inner_w - gap * 3.0f32
     let w0: f32 = std.f32.floor(avail * 0.266f32 + 0.5f32)
@@ -1383,7 +1523,7 @@ pub fn on_hud_ui(mut st: BloodstreamState, mut ctx: ui.UiContext) -> Option<marr
     // Crisp etched seam separating inactive tabs from the raised panel body.
     let seam_y: f32 = tab_y + tab_h - s
     let seam_x: f32 = px + s * 4.0f32
-    let seam_w: f32 = DRAWER_WIDTH - s * 8.0f32
+    let seam_w: f32 = drawer_w - s * 8.0f32
     ui.rect_fill(mut ctx, marrow.rect(seam_x, seam_y, seam_w, s), 0x09090CFFu32, 0u8)
     ui.rect_fill(mut ctx, marrow.rect(seam_x, seam_y + s, seam_w, s), 0x4E5360FFu32, 0u8)
 
@@ -1418,8 +1558,9 @@ pub fn on_hud_ui(mut st: BloodstreamState, mut ctx: ui.UiContext) -> Option<marr
 
     let content_y: f32 = seam_y + s * 2.0f32 + s * 3.0f32
     let bottom_pad: f32 = s * 6.0f32
-    let bottom_y: f32 = DRAWER_MARGIN + ph - bottom_pad
-    let content_h: f32 = if bottom_y > content_y + 60.0f32 { bottom_y - content_y } else { 60.0f32 }
+    let bottom_y: f32 = margin + ph - bottom_pad
+    let min_ch: f32 = 40.0f32 * s
+    let content_h: f32 = if bottom_y > content_y + min_ch { bottom_y - content_y } else { min_ch }
     let content_area: marrow.Rect = marrow.rect(inner_x, content_y, inner_w, content_h)
 
     match st.tab {
@@ -1456,4 +1597,8 @@ pub fn destroy(mut st: BloodstreamState) needs { sys.SysC } {
     st.prog_final = 0u32
     st.prog_trans = 0u32
     st.programs_ready = false
+    st.trans_needs_capture = false
+    st.has_valid_trans_prev = false
+    st.last_trans_w = 0i32
+    st.last_trans_h = 0i32
 }
