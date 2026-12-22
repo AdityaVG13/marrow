@@ -866,3 +866,87 @@ test "gui_sdk_player_inv_transfer_and_live_slot_move_no_dupes_no_voids" {
         reset_live_state()
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn lgst_budget_on_hud_2d() needs {
+    marrow.Core,
+    marrow.UiV2,
+    marrow.Input,
+    marrow.WorldRead,
+    marrow.WorldWrite,
+    marrow.Net,
+    marrow.Save,
+} {
+    on_hud_2d()
+}
+
+priv fn lgst_ui_draw_counts(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> (u64, u64, u64, u64) {
+    std.sync.Shared.with_mutex<marrow.SimState, (u64, u64, u64, u64)>(s, |mut st: marrow.SimState| -> (u64, u64, u64, u64) {
+        (st.surfaces.len(), st.tree.len(), st.item_draws.len(), st.tooltips.len())
+    })
+}
+
+priv fn lgst_set_hud_hidden(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, val: str) {
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        let _ = st.config.insert("hud.hidden", val.clone())
+    })
+}
+
+test "gui_sdk_on_hud_2d_honors_hud_hidden_zero_alloc" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let pid: u32 = 1u32
+    let _ = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: 2.0f64, y: 64.0f64, z: 4.0f64 })
+
+    provide { marrow.SimHostV2(sim) } { reset_live_state() }
+
+    // Before live state exists, truthy hud.hidden stays zero-alloc and does not lazily allocate state.
+    lgst_set_hud_hidden(sim, "1")
+    provide { marrow.SimHostV2(sim) } { lgst_budget_on_hud_2d() }
+    assert lgst_ui_draw_counts(sim) == (0u64, 0u64, 0u64, 0u64)
+    provide { marrow.SimHostV2(sim) } { assert !live_state_snapshot().present }
+
+    // Initialize, open a LaserNode screen, and verify baseline renders when hud.hidden is cleared.
+    lgst_set_hud_hidden(sim, "")
+    provide { marrow.SimHostV2(sim) } { on_init() }
+    let _nid: u32 = lgst_place_node(sim, pid, 0i32, 2i32, 64i32, 2i32)
+    lgst_open_node(sim, pid, 0i32, 2i32, 64i32, 2i32, graph.DIR_NORTH)
+    marrow.sim_advance_frame(sim)
+    provide { marrow.SimHostV2(sim) } { on_hud_2d() }
+    let base: (u64, u64, u64, u64) = lgst_ui_draw_counts(sim)
+    assert base.0 > 0u64 && base.1 > 0u64
+
+    // Trimmed ASCII case-insensitive truthy values suppress all UI draws with zero heap allocs.
+    let truthy: [str; 9] = ["1", " 1 ", "true", "TRUE", "True", "  On  ", "\ton\r\n", "yes", "YeS"]
+    let ti: u64 = 0u64
+    while ti < 9u64 {
+        marrow.sim_advance_frame(sim)
+        lgst_set_hud_hidden(sim, truthy[ti])
+        provide { marrow.SimHostV2(sim) } { lgst_budget_on_hud_2d() }
+        assert lgst_ui_draw_counts(sim) == (0u64, 0u64, 0u64, 0u64)
+        provide { marrow.SimHostV2(sim) } {
+            assert live_state_snapshot().active_screen_kind == LIVE_SCREEN_NODE
+        }
+        ti += 1u64
+    }
+
+    // Falsy or unrecognized values do not hide the active screen.
+    let falsy: [str; 9] = ["", "0", "false", "FALSE", "off", "no", "maybe", "10", "true1"]
+    let fi: u64 = 0u64
+    while fi < 9u64 {
+        assert !lhk_cfg_is_truthy(falsy[fi])
+        fi += 1u64
+    }
+    marrow.sim_advance_frame(sim)
+    lgst_set_hud_hidden(sim, "false")
+    provide { marrow.SimHostV2(sim) } { on_hud_2d() }
+    let restored: (u64, u64, u64, u64) = lgst_ui_draw_counts(sim)
+    assert restored.0 > 0u64 && restored.1 > 0u64
+
+    // Pure helper checks cover whitespace-only and overlong inputs.
+    assert !lhk_cfg_is_truthy("   ")
+    assert !lhk_cfg_is_truthy("yessir")
+    assert lhk_cfg_is_truthy("                        TRUE")
+
+    provide { marrow.SimHostV2(sim) } { reset_live_state() }
+}
