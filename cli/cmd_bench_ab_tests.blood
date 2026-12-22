@@ -3856,3 +3856,318 @@ test "bench_ab_posix_ps_probe_treats_exec_failure_as_alive" {
     assert !bab_posix_ps_probe_is_alive(0u8, "  Z \n")
     assert !bab_posix_ps_probe_is_alive(0u8, "  \n")
 }
+
+priv layer BabCaptureBothStdio(
+    out_buf: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>>,
+    err_buf: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>>,
+): std.sys.Stdio {
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex(out_buf) { mut b =>
+            let i: u64 = 0u64
+            while i < bytes.len() {
+                b.push_byte(bytes[i])
+                i += 1u64
+            }
+        }
+    }
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex(err_buf) { mut b =>
+            let i: u64 = 0u64
+            while i < bytes.len() {
+                b.push_byte(bytes[i])
+                i += 1u64
+            }
+        }
+    }
+    fn eprintln(s: str) {
+        std.sync.Shared.with_mutex(err_buf) { mut b =>
+            b.push_str(s)
+            b.push_byte('\n')
+        }
+    }
+    fn is_tty(_fd: i32) -> bool { false }
+}
+
+test "bench_ab_dry_run_java_override_and_paired_alignment" {
+    // 1. Pure dry-run Java header label formatting.
+    assert bab_format_dry_run_java_label(BenchAbJavaSlot.Java25, .None) == "Java slot java25"
+    assert bab_format_dry_run_java_label(BenchAbJavaSlot.Java25, .Some("")) == "Java slot java25"
+    assert bab_format_dry_run_java_label(BenchAbJavaSlot.Java25, .Some("/opt/jdk-21.0.7/bin/java"))
+        == "Java slot java25 (overridden by --java /opt/jdk-21.0.7/bin/java)"
+    assert bab_format_dry_run_java_label(BenchAbJavaSlot.Java21, .Some("/opt/jdk-21.0.7/bin/java"))
+        == "Java slot java21 (overridden by --java /opt/jdk-21.0.7/bin/java)"
+
+    // 2. Pure paired runtime override + explicit --java LWJGL mismatch notes.
+    let abcd: [BenchAbArm; 4] = [BenchAbArm.A, BenchAbArm.B, BenchAbArm.C, BenchAbArm.D]
+    let p_abcd_no_java: BenchAbPairedOverrides = bench_ab_resolve_paired_runtime_overrides(
+        abcd,
+        BenchAbRuntimeAvail { has_java21: true, has_lwjgl333: true, explicit_java: false },
+    )
+    assert p_abcd_no_java.overrides.len() == 0u64 && p_abcd_no_java.notes.len() == 0u64
+
+    let p_abcd_java: BenchAbPairedOverrides = bench_ab_resolve_paired_runtime_overrides(
+        abcd,
+        BenchAbRuntimeAvail { has_java21: true, has_lwjgl333: true, explicit_java: true },
+    )
+    assert p_abcd_java.overrides.len() == 0u64 && p_abcd_java.notes.len() == 1u64
+    let abcd_note: str = p_abcd_java.notes[0u64]
+    assert abcd_note.contains("Explicit --java does not align LWJGL across 1.21.1 arms")
+    assert abcd_note.contains("Arm A: 3.4.1")
+    assert abcd_note.contains("Arm B: 3.4.1")
+    assert abcd_note.contains("Arm C: 3.4.1")
+    assert abcd_note.contains("Arm D: 3.3.3")
+
+    let abc: [BenchAbArm; 3] = [BenchAbArm.A, BenchAbArm.B, BenchAbArm.C]
+    let p_abc_java: BenchAbPairedOverrides = bench_ab_resolve_paired_runtime_overrides(
+        abc,
+        BenchAbRuntimeAvail { has_java21: true, has_lwjgl333: true, explicit_java: true },
+    )
+    assert p_abc_java.notes.len() == 0u64
+
+    let ad: [BenchAbArm; 2] = [BenchAbArm.A, BenchAbArm.D]
+    let p_ad_java_ok: BenchAbPairedOverrides = bench_ab_resolve_paired_runtime_overrides(
+        ad,
+        BenchAbRuntimeAvail { has_java21: true, has_lwjgl333: true, explicit_java: true },
+    )
+    assert p_ad_java_ok.overrides.len() == 1u64
+    assert p_ad_java_ok.overrides[0u64].java_slot is .None
+    assert p_ad_java_ok.overrides[0u64].lwjgl_version == .Some("3.3.3")
+    assert !bab_join_str(p_ad_java_ok.notes, "\n").contains("does not align LWJGL")
+
+    let p_ad_java_nolwj: BenchAbPairedOverrides = bench_ab_resolve_paired_runtime_overrides(
+        ad,
+        BenchAbRuntimeAvail { has_java21: true, has_lwjgl333: false, explicit_java: true },
+    )
+    assert p_ad_java_nolwj.overrides.len() == 0u64
+    let ad_nolwj_notes: str = bab_join_str(p_ad_java_nolwj.notes, "\n")
+    assert ad_nolwj_notes.contains("does not align LWJGL")
+    assert ad_nolwj_notes.contains("Arm A: 3.4.1") && ad_nolwj_notes.contains("Arm D: 3.3.3")
+
+    // 3. End-to-end --dry-run CLI output with local fake PrismLauncher runtimes.
+    let out_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer std.sync.Shared.release_mutex(move out_cap)
+    let err_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer std.sync.Shared.release_mutex(move err_cap)
+    provide { BabCaptureBothStdio(out_cap, err_cap), std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemClock, std.sys.SystemProcess, sys.SysC } {
+        let scratch: str = pjoin(std.sys.temp_dir(), "marrow-bab-dry-align-${sys.SysC.msys_pid()}")
+        fs_remove_tree_quiet(scratch)
+        defer fs_remove_tree_quiet(scratch)
+        let local_mach: BenchAbMachine = if is_macos() { BenchAbMachine.Air } else { BenchAbMachine.Blade }
+        let local_host: str = bench_ab_machine_name(local_mach)
+        let remote_host: str = if is_macos() { "adais" } else { "air" }
+        let prism: str = pjoin(scratch, "prism")
+        let repo: str = pjoin(scratch, "repo")
+        let tmp_dir: str = pjoin(scratch, "tmp")
+        let custom_java: str = if is_macos() { pjoin(scratch, "jdk-21.0.7/bin/java") } else { pjoin(scratch, "jdk-21.0.7/bin/java.exe") }
+        let java21_rel: str = if is_macos() { "java/java-runtime-delta/jre.bundle/Contents/Home/bin/java" } else { "java/java-runtime-delta/bin/java.exe" }
+        assert fs_mkdir_all(tmp_dir)
+        assert fs_write_text(pjoin(repo, "workspace.blood"), "Workspace { members: [] }\n")
+        assert fs_write_text(pjoin(prism, java21_rel), "stub")
+        assert fs_write_text(pjoin(prism, "meta/org.lwjgl3/3.3.3.json"), "{\"libraries\":[]}\n")
+        assert fs_write_text(custom_java, "stub")
+
+        provide { BabTestEnv(prism.clone(), "", repo, local_host.clone()) } {
+            // Single arm without --java keeps plain Java slot label.
+            assert cmd_bench_ab(["--dry-run", "--arm", "A", "--machine", local_host.clone(), "--temp-root", tmp_dir.clone()]) == 0i32
+            let plain_out: str = bab_test_take(out_cap)
+            let plain_err: str = bab_test_take(err_cap)
+            assert plain_out.contains("Loader:         vanilla (LWJGL 3.4.1, Java slot java25)")
+            assert !plain_out.contains("overridden by --java")
+            assert !plain_err.contains("MARROW_REPO_ROOT")
+
+            // Single arm with --java reports override in Loader header and uses override binary.
+            assert cmd_bench_ab(["--dry-run", "--arm", "A", "--machine", local_host.clone(), "--temp-root", tmp_dir.clone(), "--java", custom_java.clone()]) == 0i32
+            let ov_out: str = bab_test_take(out_cap)
+            let _ov_err: str = bab_test_take(err_cap)
+            assert ov_out.contains("Loader:         vanilla (LWJGL 3.4.1, Java slot java25 (overridden by --java ${custom_java}))")
+            assert ov_out.contains(custom_java)
+
+            // Paired A,D --dry-run aligns Arm A to Java 21 + LWJGL 3.3.3 identically to --run.
+            assert cmd_bench_ab(["--dry-run", "--arms", "A,D", "--machine", local_host.clone(), "--temp-root", tmp_dir.clone()]) == 0i32
+            let ad_out: str = bab_test_take(out_cap)
+            let _ad_err: str = bab_test_take(err_cap)
+            assert ad_out.contains("[bench-ab] NOTE: Matched Arm A (vanilla 1.21.1) to Java 21 (java-runtime-delta) and LWJGL 3.3.3")
+            assert ad_out.contains("Loader:         vanilla (LWJGL 3.3.3, Java slot java21)")
+            assert ad_out.contains("Loader:         neoforge-21.1.250 (LWJGL 3.3.3, Java slot java21)")
+            assert !ad_out.contains("Java slot java25")
+            assert ad_out.contains("java-runtime-delta")
+
+            // Paired A,D --dry-run --json also reflects java21 + LWJGL 3.3.3 without corrupting JSON lines.
+            assert cmd_bench_ab(["--dry-run", "--arms", "A,D", "--machine", local_host.clone(), "--temp-root", tmp_dir.clone(), "--json"]) == 0i32
+            let ad_json: str = bab_test_take(out_cap)
+            let _ad_jerr: str = bab_test_take(err_cap)
+            assert ad_json.contains("\"javaSlot\": \"java21\"")
+            assert ad_json.contains("\"lwjglVersion\": \"3.3.3\"")
+            assert !ad_json.contains("\"javaSlot\": \"java25\"")
+            assert !ad_json.contains("\"lwjglVersion\": \"3.4.1\"")
+            assert !ad_json.contains("[bench-ab] NOTE:")
+
+            // Paired A,D with --java aligns Arm A LWJGL to 3.3.3 and emits no LWJGL mismatch note.
+            assert cmd_bench_ab(["--dry-run", "--arms", "A,D", "--machine", local_host.clone(), "--temp-root", tmp_dir.clone(), "--java", custom_java.clone()]) == 0i32
+            let ad_j_out: str = bab_test_take(out_cap)
+            let _ad_j_err: str = bab_test_take(err_cap)
+            assert ad_j_out.contains("Loader:         vanilla (LWJGL 3.3.3, Java slot java25 (overridden by --java ${custom_java}))")
+            assert !ad_j_out.contains("does not align LWJGL")
+
+            // 4-arm A,B,C,D with --java prints override labels AND concise unaligned-LWJGL note.
+            assert cmd_bench_ab(["--dry-run", "--arms", "A,B,C,D", "--machine", local_host.clone(), "--temp-root", tmp_dir.clone(), "--java", custom_java.clone()]) == 0i32
+            let abcd_out: str = bab_test_take(out_cap)
+            let _abcd_err: str = bab_test_take(err_cap)
+            assert abcd_out.contains("[bench-ab] NOTE: Explicit --java does not align LWJGL across 1.21.1 arms (Arm A: 3.4.1, Arm B: 3.4.1, Arm C: 3.4.1, Arm D: 3.3.3).")
+            assert abcd_out.contains("Java slot java25 (overridden by --java ${custom_java})")
+            assert abcd_out.contains("Java slot java21 (overridden by --java ${custom_java})")
+
+            // Cross-OS remote A,D dry-run does not falsely report local runtimes missing; A,B,C,D with --java still notes LWJGL split.
+            assert cmd_bench_ab(["--dry-run", "--arms", "A,D", "--machine", remote_host.clone()]) == 0i32
+            let rem_ad: str = bab_test_take(out_cap)
+            let _rem_ad_err: str = bab_test_take(err_cap)
+            assert rem_ad.contains("Remote plan for ${remote_host}")
+            assert !rem_ad.contains("not installed")
+
+            let rem_java: str = if is_macos() { "C:\\jdk21\\bin\\java.exe" } else { "/opt/jdk-21.0.7/bin/java" }
+            assert cmd_bench_ab(["--dry-run", "--arms", "A,B,C,D", "--machine", remote_host, "--java", rem_java]) == 0i32
+            let rem_abcd: str = bab_test_take(out_cap)
+            let _rem_abcd_err: str = bab_test_take(err_cap)
+            assert rem_abcd.contains("Explicit --java does not align LWJGL across 1.21.1 arms")
+        }
+    }
+}
+
+test "bench_ab_repo_root_missing_workspace_warning" {
+    // 1. Pure warning formatting for unset (cwd fallback, e.g. "/") and explicit MARROW_REPO_ROOT.
+    match bab_format_repo_root_warning("/", false, false) {
+        .Some(w) => {
+            assert w.contains("/") && w.contains("workspace.blood") && w.contains("MARROW_REPO_ROOT") && w.contains("cwd")
+        },
+        .None => assert false,
+    }
+    match bab_format_repo_root_warning("/opt/not-a-repo", true, false) {
+        .Some(w) => {
+            assert w.contains("/opt/not-a-repo") && w.contains("workspace.blood") && w.contains("MARROW_REPO_ROOT")
+        },
+        .None => assert false,
+    }
+    assert bab_format_repo_root_warning("/opt/repo", true, true) is .None
+    assert bab_format_repo_root_warning("/opt/repo", false, true) is .None
+    match bab_format_repo_root_warning("", false, false) {
+        .Some(w) => assert w.contains("MARROW_REPO_ROOT") && w.contains("workspace.blood"),
+        .None => assert false,
+    }
+
+    // 2. Real filesystem checks in --dry-run and --run (and whitespace-only MARROW_REPO_ROOT).
+    let out_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer std.sync.Shared.release_mutex(move out_cap)
+    let err_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer std.sync.Shared.release_mutex(move err_cap)
+    let clk_st: std.sync.Shared<std.sync.Mutex<BabFakeClockState>> = std.sync.Shared.new_mutex<BabFakeClockState>(BabFakeClockState {
+        mono_ns: 10000000000u64
+        wall_ns: 1797897600000000000i64
+        slept_ms: Vec.new<i64>()
+    })
+    defer std.sync.Shared.release_mutex(move clk_st)
+    let run_st: std.sync.Shared<std.sync.Mutex<BabFakeRunState>> = std.sync.Shared.new_mutex<BabFakeRunState>(BabFakeRunState {
+        idle_results: [true, true]
+        idle_calls: 0u64
+        executed_tags: Vec.new<str>()
+        fail_tag: .None
+    })
+    defer std.sync.Shared.release_mutex(move run_st)
+
+    provide { BabCaptureBothStdio(out_cap, err_cap), std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemClock, std.sys.SystemProcess, sys.SysC } {
+        let scratch: str = pjoin(std.sys.temp_dir(), "marrow-bab-repo-warn-${sys.SysC.msys_pid()}")
+        fs_remove_tree_quiet(scratch)
+        defer fs_remove_tree_quiet(scratch)
+        let local_mach: BenchAbMachine = if is_macos() { BenchAbMachine.Air } else { BenchAbMachine.Blade }
+        let local_host: str = bench_ab_machine_name(local_mach)
+        let remote_host: str = if is_macos() { "adais" } else { "air" }
+        let empty_repo: str = pjoin(scratch, "empty-repo")
+        let valid_repo: str = pjoin(scratch, "valid-repo")
+        let prism: str = pjoin(scratch, "prism")
+        let tmp_dir: str = pjoin(scratch, "tmp")
+        assert fs_mkdir_all(empty_repo)
+        assert fs_mkdir_all(prism)
+        assert fs_mkdir_all(tmp_dir)
+        assert fs_write_text(pjoin(valid_repo, "workspace.blood"), "Workspace { members: [] }\n")
+
+        // Whitespace-only MARROW_REPO_ROOT is ignored by bab_resolve_env_repo_root.
+        provide { BabTestEnv("", "", "   ", local_host.clone()) } {
+            assert bab_resolve_env_repo_root() == ""
+        }
+
+        // Direct filesystem helper warns on empty dir (both env-unset and env-set) and clears with workspace.blood.
+        assert bab_repo_root_warning(empty_repo, false) is .Some(_)
+        assert bab_repo_root_warning(empty_repo, true) is .Some(_)
+        assert bab_repo_root_warning(valid_repo, false) is .None
+        assert bab_repo_root_warning(valid_repo, true) is .None
+
+        // --dry-run (text and --json) emits warning naming MARROW_REPO_ROOT when workspace.blood is missing.
+        provide { BabTestEnv(prism.clone(), "", empty_repo.clone(), local_host.clone()) } {
+            assert cmd_bench_ab(["--dry-run", "--arm", "C", "--machine", local_host.clone(), "--temp-root", tmp_dir.clone()]) == 0i32
+            let d_out: str = bab_test_take(out_cap)
+            let d_err: str = bab_test_take(err_cap)
+            assert d_err.contains("[bench-ab] WARN:") && d_err.contains("MARROW_REPO_ROOT") && d_err.contains("workspace.blood")
+            assert d_out.contains("Warnings:") && d_out.contains("MARROW_REPO_ROOT") && d_out.contains("workspace.blood")
+
+            assert cmd_bench_ab(["--dry-run", "--arm", "C", "--machine", local_host.clone(), "--temp-root", tmp_dir.clone(), "--json"]) == 0i32
+            let dj_out: str = bab_test_take(out_cap)
+            let dj_err: str = bab_test_take(err_cap)
+            assert bab_test_is_valid_json(dj_out)
+            assert dj_out.contains("MARROW_REPO_ROOT") && dj_out.contains("workspace.blood")
+            assert dj_err.contains("MARROW_REPO_ROOT")
+
+            // Cross-OS remote dry-run does not emit a spurious local workspace.blood warning.
+            assert cmd_bench_ab(["--dry-run", "--arm", "C", "--machine", remote_host]) == 0i32
+            let r_out: str = bab_test_take(out_cap)
+            let r_err: str = bab_test_take(err_cap)
+            assert !r_out.contains("workspace.blood") && !r_err.contains("workspace.blood")
+        }
+
+        // --run warns on stderr and records the warning in receipt JSON when workspace.blood is missing.
+        let out_missing: str = pjoin(scratch, "run-missing.json")
+        let run_opts_m: BenchAbOptions = match parse_bench_ab_args([
+            "--run", "--arms", "A", "--machine", local_host.clone(), "--runs", "1",
+            "--cooldown-sec", "0", "--temp-root", tmp_dir.clone(), "--out", out_missing.clone(),
+        ]) {
+            .Ok(o) => move o,
+            .Err(_) => { assert false; return },
+        }
+        let rc_m: i32 = provide { BabTestEnv(prism.clone(), "", empty_repo, local_host.clone()), BabFakeClock(clk_st), BabFakeRunHooks(run_st) } {
+            bab_execute_run_with(run_opts_m, local_mach, [BenchAbArm.A], ["1920x1080"], out_missing)
+        }
+        assert rc_m == 0i32
+        let _rm_out: str = bab_test_take(out_cap)
+        let rm_err: str = bab_test_take(err_cap)
+        assert rm_err.contains("[bench-ab] WARN:") && rm_err.contains("MARROW_REPO_ROOT") && rm_err.contains("workspace.blood")
+        let rm_json: str = fs_read_text(out_missing) ?? ""
+        assert validate_bench_receipt(rm_json).len() == 0u64
+        assert rm_json.contains("MARROW_REPO_ROOT") && rm_json.contains("workspace.blood")
+
+        // Valid workspace.blood clears the warning in both --dry-run and --run.
+        let out_valid: str = pjoin(scratch, "run-valid.json")
+        let run_opts_v: BenchAbOptions = match parse_bench_ab_args([
+            "--run", "--arms", "A", "--machine", local_host.clone(), "--runs", "1",
+            "--cooldown-sec", "0", "--temp-root", tmp_dir.clone(), "--out", out_valid.clone(),
+        ]) {
+            .Ok(o) => move o,
+            .Err(_) => { assert false; return },
+        }
+        provide { BabTestEnv(prism, "", valid_repo, local_host.clone()) } {
+            assert cmd_bench_ab(["--dry-run", "--arm", "C", "--machine", local_host, "--temp-root", tmp_dir]) == 0i32
+            let dv_out: str = bab_test_take(out_cap)
+            let dv_err: str = bab_test_take(err_cap)
+            assert !dv_out.contains("workspace.blood") && !dv_err.contains("workspace.blood")
+
+            let rc_v: i32 = provide { BabFakeClock(clk_st), BabFakeRunHooks(run_st) } {
+                bab_execute_run_with(run_opts_v, local_mach, [BenchAbArm.A], ["1920x1080"], out_valid)
+            }
+            assert rc_v == 0i32
+            let _rv_out: str = bab_test_take(out_cap)
+            let rv_err: str = bab_test_take(err_cap)
+            assert !rv_err.contains("workspace.blood")
+            let rv_json: str = fs_read_text(out_valid) ?? ""
+            assert validate_bench_receipt(rv_json).len() == 0u64
+            assert !rv_json.contains("workspace.blood")
+        }
+    }
+}

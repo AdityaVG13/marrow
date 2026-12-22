@@ -1648,19 +1648,64 @@ priv fn bab_env_get_first(keys: [str]) -> Option<str> needs { std.sys.Env } {
     .None
 }
 
-priv fn bab_find_repo_root() -> str needs { std.sys.Fs, std.sys.Env } {
+priv fn bab_opt_str_nonempty(v: Option<str>) -> bool {
+    match v {
+        .Some(s) => s.len() > 0u64,
+        .None => false,
+    }
+}
+
+priv fn bab_resolve_env_repo_root() -> str needs { std.sys.Env } {
     match std.sys.Env.var("MARROW_REPO_ROOT") {
         .Some(v) => {
-            if v.len() > 0u64 {
-                return v
+            let t: str = v.trim().clone()
+            if t.len() > 0u64 {
+                return t
             }
         },
         .None => (),
+    }
+    ""
+}
+
+priv fn bab_find_repo_root() -> str needs { std.sys.Fs, std.sys.Env } {
+    let env_repo: str = bab_resolve_env_repo_root()
+    if env_repo.len() > 0u64 {
+        return env_repo
     }
     match find_sdk_workspace_ancestor(".") {
         .Some(root) => root,
         .None => resolve_abs_path("."),
     }
+}
+
+priv fn bab_is_local_os(plat: str) -> bool needs { std.sys.Env } {
+    (plat == "win32" && is_win()) || (plat == "darwin" && is_macos())
+}
+
+priv fn bab_format_repo_root_warning(repo_root: str, env_repo_set: bool, has_workspace: bool) -> Option<str> {
+    if has_workspace {
+        return .None
+    }
+    let shown: str = if repo_root.len() > 0u64 { repo_root.clone() } else { "<empty>" }
+    if env_repo_set {
+        return .Some("MARROW_REPO_ROOT (${shown}) does not contain workspace.blood; default repo-relative paths (bench/, dist/, host/build/) may fail. Point MARROW_REPO_ROOT at a Marrow checkout root.")
+    }
+    .Some("Resolved repo root (${shown}) does not contain workspace.blood (no Marrow checkout found from the current directory; fell back to cwd). Set MARROW_REPO_ROOT=<repo-root> or pass explicit artifact paths.")
+}
+
+priv fn bab_repo_root_warning(repo_root: str, env_repo_set: bool) -> Option<str> needs { std.sys.Fs } {
+    let has_ws: bool = repo_root.len() > 0u64 && fs_exists(pjoin(repo_root, "workspace.blood"))
+    bab_format_repo_root_warning(repo_root, env_repo_set, has_ws)
+}
+
+priv fn bab_local_repo_root_warning(profile: BenchAbMachineProfile) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if !bab_is_local_os(profile.platform) {
+        return .None
+    }
+    let env_repo: str = bab_resolve_env_repo_root()
+    let repo_root: str = if env_repo.len() > 0u64 { env_repo.clone() } else { profile.repo_root.clone() }
+    bab_repo_root_warning(repo_root, env_repo.len() > 0u64)
 }
 
 priv fn bab_host_hostname() -> str needs { std.sys.Env } {
@@ -2048,6 +2093,7 @@ pub fn bench_ab_machine_profile(machine: BenchAbMachine) -> BenchAbMachineProfil
     let host_win: bool = is_win()
     let host_mac: bool = is_macos()
     let env_prism: str = bab_resolve_env_prism_dir()
+    let env_repo: str = bab_resolve_env_repo_root()
     let local_repo: str = bab_find_repo_root()
 
     let win_appdata: str = if host_win {
@@ -2067,7 +2113,8 @@ pub fn bench_ab_machine_profile(machine: BenchAbMachine) -> BenchAbMachineProfil
         "C:\\Windows\\Temp"
     }
     let win_repo: str = if host_win {
-        bab_replace_char(bab_env_get_first(["MARROW_REPO_ROOT"]) ?? local_repo.clone(), '/', '\\')
+        let base_repo: str = if env_repo.len() > 0u64 { env_repo.clone() } else { local_repo.clone() }
+        bab_replace_char(base_repo, '/', '\\')
     } else {
         "C:\\src\\blood-shaders"
     }
@@ -2092,7 +2139,7 @@ pub fn bench_ab_machine_profile(machine: BenchAbMachine) -> BenchAbMachineProfil
         mac_temp = mac_temp[0u64..mac_temp.len() - 1u64].clone()
     }
     let mac_repo: str = if host_mac {
-        bab_env_get_first(["MARROW_REPO_ROOT"]) ?? local_repo
+        if env_repo.len() > 0u64 { env_repo } else { local_repo }
     } else {
         bab_env_get_first(["MARROW_AIR_REPO_ROOT"]) ?? bab_pjoin_plat("darwin", mac_home.clone(), "repos/blood-shaders")
     }
@@ -3202,15 +3249,7 @@ pub struct BenchAbRuntimeAvail {
     pub explicit_java: bool
 }
 
-/// Aligns Arm A (vanilla 1.21.1) with NeoForge 1.21.1 (Arm D/F: Java 21 + LWJGL 3.3.3)
-/// when paired without Marrow 1.21.1 arms (B/C/E) and when the local runtime is available.
-pub fn bench_ab_resolve_paired_runtime_overrides(
-    arms: [BenchAbArm],
-    avail: BenchAbRuntimeAvail,
-) -> BenchAbPairedOverrides {
-    let has_java21: bool = avail.has_java21
-    let has_lwjgl333: bool = avail.has_lwjgl333
-    let explicit_java: bool = avail.explicit_java
+priv fn bab_classify_1211_pairing_arms(arms: [BenchAbArm]) -> (bool, bool, bool) {
     let has_a: bool = false
     let has_df: bool = false
     let has_bce: bool = false
@@ -3222,9 +3261,59 @@ pub fn bench_ab_resolve_paired_runtime_overrides(
         else if a == BenchAbArm.B || a == BenchAbArm.C || a == BenchAbArm.E { has_bce = true }
         i += 1u64
     }
+    (has_a, has_df, has_bce)
+}
+
+priv fn bab_explicit_java_lwjgl_mismatch_note(
+    arms: [BenchAbArm],
+    overrides: Vec<BenchAbRuntimeOverride>,
+    explicit_java: bool,
+) -> Option<str> {
+    if !explicit_java {
+        return .None
+    }
+    let lwjgl_by_arm: Vec<BabArmValSet> = Vec.new<BabArmValSet>()
+    let all_lwjgl: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < arms.len() {
+        let a: BenchAbArm = arms[i]
+        let spec: BenchAbArmSpec = bench_ab_arm_spec(a)
+        if spec.mc_version == BenchAbMcVersion.V1_21_1 {
+            let eff_lwjgl: str = match bab_find_override(overrides, a) {
+                .Some(ov) => match ov.lwjgl_version {
+                    .Some(lv) => lv.clone(),
+                    .None => spec.lwjgl_version.clone(),
+                },
+                .None => spec.lwjgl_version.clone(),
+            }
+            bab_record_arm_val(mut lwjgl_by_arm, mut all_lwjgl, bench_ab_arm_name(a), eff_lwjgl)
+        }
+        i += 1u64
+    }
+    if all_lwjgl.len() <= 1u64 {
+        return .None
+    }
+    let desc: str = bab_format_arm_val_sets(lwjgl_by_arm)
+    .Some("Explicit --java does not align LWJGL across 1.21.1 arms (${desc}).")
+}
+
+/// Aligns Arm A (vanilla 1.21.1) with NeoForge 1.21.1 (Arm D/F: Java 21 + LWJGL 3.3.3)
+/// when paired without Marrow 1.21.1 arms (B/C/E) and when the local runtime is available.
+pub fn bench_ab_resolve_paired_runtime_overrides(
+    arms: [BenchAbArm],
+    avail: BenchAbRuntimeAvail,
+) -> BenchAbPairedOverrides {
+    let has_java21: bool = avail.has_java21
+    let has_lwjgl333: bool = avail.has_lwjgl333
+    let explicit_java: bool = avail.explicit_java
+    let (has_a, has_df, has_bce): (bool, bool, bool) = bab_classify_1211_pairing_arms(arms)
     let overrides: Vec<BenchAbRuntimeOverride> = Vec.new<BenchAbRuntimeOverride>()
     let notes: Vec<str> = Vec.new<str>()
     if !has_a || !has_df || has_bce {
+        match bab_explicit_java_lwjgl_mismatch_note(arms, overrides, explicit_java) {
+            .Some(n) => notes.push(move n),
+            .None => (),
+        }
         return BenchAbPairedOverrides { overrides: move overrides, notes: move notes }
     }
     let java_ov: Option<BenchAbJavaSlot> = .None
@@ -3257,6 +3346,10 @@ pub fn bench_ab_resolve_paired_runtime_overrides(
             java_slot: java_ov
             lwjgl_version: move lwjgl_ov
         })
+    }
+    match bab_explicit_java_lwjgl_mismatch_note(arms, overrides, explicit_java) {
+        .Some(n) => notes.push(move n),
+        .None => (),
     }
     BenchAbPairedOverrides { overrides: move overrides, notes: move notes }
 }
@@ -4232,30 +4325,84 @@ priv fn bab_resolve_clot_abs(raw: str, resolve_local: bool) -> str needs { std.s
     bab_strip_win_verbatim(resolve_abs_path(cleaned))
 }
 
+priv fn bab_effective_prism_root(
+    profile: BenchAbMachineProfile,
+    prism_override: Option<str>,
+) -> str needs { std.sys.Env } {
+    match prism_override {
+        .Some(p) => p.clone(),
+        .None => {
+            let env_prism: str = bab_resolve_env_prism_dir()
+            if bab_is_local_os(profile.platform) && env_prism.len() > 0u64 {
+                env_prism
+            } else {
+                profile.prism_root.clone()
+            }
+        },
+    }
+}
+
+priv fn bab_is_same_machine(
+    profile: BenchAbMachineProfile,
+    has_prism_override: bool,
+) -> bool needs { std.sys.Env } {
+    let local_os: bool = bab_is_local_os(profile.platform)
+    if has_prism_override {
+        return local_os
+    }
+    let detected_local: Option<BenchAbMachine> = bench_ab_detect_local_machine(bab_host_hostname())
+    local_os && (detected_local is .None || detected_local == .Some(profile.machine))
+}
+
+priv fn bab_resolve_paired_overrides_for_opts(
+    profile: BenchAbMachineProfile,
+    opts: BenchAbOptions,
+    arms: [BenchAbArm],
+) -> BenchAbPairedOverrides needs { std.sys.Fs, std.sys.Env } {
+    let explicit_java: bool = bab_opt_str_nonempty(opts.java_exe)
+    if !bab_is_same_machine(profile, opts.prism_root is .Some(_)) {
+        let notes: Vec<str> = Vec.new<str>()
+        let (has_a, has_df, has_bce): (bool, bool, bool) = bab_classify_1211_pairing_arms(arms)
+        if has_a && has_df && !has_bce {
+            let mname: str = bench_ab_machine_name(profile.machine)
+            notes.push("Remote plan for ${mname}: skipped local PrismLauncher check for Arm A Java 21 / LWJGL 3.3.3 pairing; --run aligns on the target host when installed.")
+        } else {
+            match bab_explicit_java_lwjgl_mismatch_note(arms, Vec.new<BenchAbRuntimeOverride>(), explicit_java) {
+                .Some(n) => notes.push(move n),
+                .None => (),
+            }
+        }
+        return BenchAbPairedOverrides { overrides: Vec.new<BenchAbRuntimeOverride>(), notes: move notes }
+    }
+    let eff_prism: str = bab_effective_prism_root(profile, opts.prism_root)
+    let java21_cand: str = bab_java_path_for_slot(profile, BenchAbJavaSlot.Java21, .None, .Some(eff_prism.clone()))
+    let lwjgl333_meta: str = bab_pjoin_plat(profile.platform, eff_prism, "meta/org.lwjgl3/3.3.3.json")
+    bench_ab_resolve_paired_runtime_overrides(
+        arms,
+        BenchAbRuntimeAvail {
+            has_java21: fs_exists(java21_cand)
+            has_lwjgl333: fs_exists(lwjgl333_meta)
+            explicit_java: explicit_java
+        },
+    )
+}
+
 /// Builds a complete `BenchAbLaunchPlan` for the given machine, arm, and options.
 pub fn bench_ab_build_launch_plan(opts: BenchAbPlanOptions) -> Result<BenchAbLaunchPlan, str> needs { std.sys.Fs, std.sys.Env } {
     let profile: BenchAbMachineProfile = bench_ab_machine_profile(opts.machine)
     let arm: BenchAbArmSpec = bench_ab_arm_spec(opts.arm)
     let plat: str = profile.platform.clone()
-    let is_local_os: bool = (plat == "win32" && is_win()) || (plat == "darwin" && is_macos())
+    let is_local_os: bool = bab_is_local_os(plat)
     let local_repo: str = bab_find_repo_root()
-    let env_prism: str = bab_resolve_env_prism_dir()
-    let prism_root: str = match opts.prism_root {
-        .Some(p) => p.clone(),
-        .None => if is_local_os && env_prism.len() > 0u64 { env_prism.clone() } else { profile.prism_root.clone() },
-    }
+    let prism_root: str = bab_effective_prism_root(profile, opts.prism_root)
     let temp_root: str = match opts.temp_root {
         .Some(p) => p.clone(),
         .None => profile.temp_root.clone(),
     }
-    let env_repo: str = std.sys.Env.var("MARROW_REPO_ROOT") ?? ""
+    let env_repo: str = bab_resolve_env_repo_root()
     let repo_root: str = if is_local_os && env_repo.len() > 0u64 { env_repo.clone() } else { profile.repo_root.clone() }
     let bench_root: str = if is_local_os && env_repo.len() > 0u64 { bab_pjoin_plat(plat, repo_root, "bench") } else { profile.bench_root.clone() }
-    let detected_local: Option<BenchAbMachine> = bench_ab_detect_local_machine(bab_host_hostname())
-    let is_same_machine: bool = match opts.prism_root {
-        .Some(_) => is_local_os,
-        .None => is_local_os && (detected_local is .None || detected_local == .Some(opts.machine)),
-    }
+    let is_same_machine: bool = bab_is_same_machine(profile, opts.prism_root is .Some(_))
     let local_bench_root: str = if is_same_machine { pjoin(local_repo, "bench") } else { "" }
 
     let display_scale: u32 = match opts.display_scale {
@@ -4346,6 +4493,12 @@ pub fn bench_ab_build_launch_plan(opts: BenchAbPlanOptions) -> Result<BenchAbLau
     let clot_path: str = bab_resolve_clot_abs(clot_raw, is_local_os)
 
     let warnings: Vec<str> = Vec.new<str>()
+    if is_local_os {
+        match bab_repo_root_warning(repo_root, env_repo.len() > 0u64) {
+            .Some(rw) => warnings.push(move rw),
+            .None => (),
+        }
+    }
     if logical_width * display_scale != opts.width || logical_height * display_scale != opts.height {
         warnings.push("Requested ${opts.width}x${opts.height} is not evenly divisible by display-scale ${display_scale}; rounded logical size to ${logical_width}x${logical_height}.")
     }
@@ -9191,7 +9344,7 @@ priv fn bab_run_single_trial_pinned(
         },
     }
 
-    let env_repo: str = std.sys.Env.var("MARROW_REPO_ROOT") ?? ""
+    let env_repo: str = bab_resolve_env_repo_root()
     let protected: Vec<str> = bab_collect_protected_roots(BabProtectedRootsInput {
         prism_root: plan.prism_root.clone()
         bench_root: profile.bench_root.clone()
@@ -9718,7 +9871,7 @@ priv fn bab_cell_any_ok_trial(trials: Vec<BenchAbTrialRecord>) -> bool {
 
 priv fn bab_resolve_default_clot_path() -> str needs { std.sys.Fs, std.sys.Env } {
     let local_repo: str = bab_find_repo_root()
-    let env_repo: str = std.sys.Env.var("MARROW_REPO_ROOT") ?? ""
+    let env_repo: str = bab_resolve_env_repo_root()
     if fs_exists(pjoin(local_repo, "dist/pack.clot")) {
         pjoin(local_repo, "dist/pack.clot")
     } else if env_repo.len() > 0u64 {
@@ -10508,6 +10661,13 @@ priv fn bab_execute_run_with(
     let cells: Vec<BabCellBucket> = Vec.new<BabCellBucket>()
     let run_warnings: Vec<str> = Vec.new<str>()
     let run_ignored_processes: Vec<str> = Vec.new<str>()
+    match bab_local_repo_root_warning(profile) {
+        .Some(rw) => {
+            err_line("[bench-ab] WARN: ${rw}")
+            bab_push_unique_str(mut run_warnings, rw)
+        },
+        .None => (),
+    }
 
     // Pre-populate all scheduled cells so even the very first partial checkpoint
     // records the exact (arm, resolution, shader_pack) matrix for --resume checks.
@@ -10635,21 +10795,9 @@ priv fn bab_execute_run_with(
         .None => (),
     }
 
-    let env_prism: str = bab_resolve_env_prism_dir()
-    let eff_prism: str = match opts.prism_root {
-        .Some(p) => p.clone(),
-        .None => if env_prism.len() > 0u64 { env_prism } else { profile.prism_root.clone() },
-    }
+    let eff_prism: str = bab_effective_prism_root(profile, opts.prism_root)
     let java21_cand: str = bab_java_path_for_slot(profile, BenchAbJavaSlot.Java21, .None, .Some(eff_prism.clone()))
-    let lwjgl333_meta: str = pjoin(eff_prism, "meta/org.lwjgl3/3.3.3.json")
-    let paired: BenchAbPairedOverrides = bench_ab_resolve_paired_runtime_overrides(
-        arms.view_of(),
-        BenchAbRuntimeAvail {
-            has_java21: fs_exists(java21_cand)
-            has_lwjgl333: fs_exists(lwjgl333_meta)
-            explicit_java: opts.java_exe is .Some(_)
-        },
-    )
+    let paired: BenchAbPairedOverrides = bab_resolve_paired_overrides_for_opts(profile, opts, arms.view_of())
     let ni: u64 = 0u64
     while ni < paired.notes.len() {
         let note: str = paired.notes[ni].clone()
@@ -11586,7 +11734,20 @@ priv fn bab_format_plan_json(p: BenchAbLaunchPlan) -> str {
     bytes_to_str_lossy(b)
 }
 
-priv fn bab_print_dry_run(p: BenchAbLaunchPlan, as_json: bool) needs { std.sys.Stdio } {
+priv fn bab_format_dry_run_java_label(slot: BenchAbJavaSlot, java_override: Option<str>) -> str {
+    let slot_name: str = bench_ab_java_slot_name(slot)
+    match java_override {
+        .Some(jp) => {
+            if jp.len() > 0u64 {
+                return "Java slot ${slot_name} (overridden by --java ${jp})"
+            }
+        },
+        .None => (),
+    }
+    "Java slot ${slot_name}"
+}
+
+priv fn bab_print_dry_run(p: BenchAbLaunchPlan, java_override: Option<str>, as_json: bool) needs { std.sys.Stdio } {
     if as_json {
         out_line(bab_format_plan_json(p))
         return
@@ -11600,9 +11761,10 @@ priv fn bab_print_dry_run(p: BenchAbLaunchPlan, as_json: bool) needs { std.sys.S
     let sp_s: str = match p.shader_pack { .Some(s) => s.clone(), .None => "none" }
     let nat_s: str = if p.requires_native_active { "required (true)" } else { "not applicable" }
     let shim_note: str = match bab_env_get(p.env, "SHIM_MCCOMPAT") { .Some(v) => " SHIM_MCCOMPAT=${v}", .None => "" }
+    let java_label: str = bab_format_dry_run_java_label(p.java_slot, java_override)
     out_line("=== Dry Run: Arm ${bench_ab_arm_name(p.arm)} (${p.label}) on ${bench_ab_machine_name(p.machine)} ===")
     out_line("MC Version:     ${bench_ab_mc_version_name(p.mc_version)} (assetIndex=${p.asset_index})")
-    out_line("Loader:         ${p.loader} (LWJGL ${p.lwjgl_version}, Java slot ${bench_ab_java_slot_name(p.java_slot)})")
+    out_line("Loader:         ${p.loader} (LWJGL ${p.lwjgl_version}, ${java_label})")
     out_line("Resolution:     ${p.width}x${p.height}${scale_note} (fullscreen=${fs_s})")
     out_line("Heap / GC:      -Xms${p.heap_mb}M -Xmx${p.heap_mb}M (${bench_ab_gc_name(p.gc)})")
     out_line("Protocol:       rd=${p.render_distance}, sd=${p.simulation_distance}, warmup=${p.warmup_frames}, frames=${p.measured_frames}, runs=${BENCH_AB_DEFAULT_RUNS} (interleaved)")
@@ -11843,8 +12005,24 @@ pub fn cmd_bench_ab(args: [str]) -> i32 needs {
             .Ok(v) => move v,
             .Err(e) => { err_line("Error: ${e}"); return 2i32 },
         }
+        let profile: BenchAbMachineProfile = bench_ab_machine_profile(machine)
+        match bab_local_repo_root_warning(profile) {
+            .Some(rw) => err_line("[bench-ab] WARN: ${rw}"),
+            .None => (),
+        }
+        let paired: BenchAbPairedOverrides = bab_resolve_paired_overrides_for_opts(profile, opts, arms.view_of())
+        if !opts.as_json {
+            let ni: u64 = 0u64
+            while ni < paired.notes.len() {
+                out_line("[bench-ab] NOTE: ${paired.notes[ni]}")
+                ni += 1u64
+            }
+        }
         let ai: u64 = 0u64
         while ai < arms.len() {
+            let ov: Option<BenchAbRuntimeOverride> = bab_find_override(paired.overrides, arms[ai])
+            let ov_java: Option<BenchAbJavaSlot> = match ov { .Some(o) => o.java_slot, .None => .None }
+            let ov_lwjgl: Option<str> = match ov { .Some(o) => bab_clone_opt_str(o.lwjgl_version), .None => .None }
             let ri: u64 = 0u64
             while ri < resolutions.len() {
                 let pr: BenchAbResolution = match bench_ab_parse_resolution(resolutions[ri]) {
@@ -11871,8 +12049,8 @@ pub fn cmd_bench_ab(args: [str]) -> i32 needs {
                     temp_root: bab_clone_opt_str(opts.temp_root)
                     world_source: bab_clone_opt_str(opts.world_source)
                     game_dir: .None
-                    java_slot: .None
-                    lwjgl_version: .None
+                    java_slot: ov_java
+                    lwjgl_version: bab_clone_opt_str(ov_lwjgl)
                     java_exe: bab_clone_opt_str(opts.java_exe)
                     marrow_dll: bab_clone_opt_str(opts.marrow_dll)
                     clot_path: bab_clone_opt_str(opts.clot_path)
@@ -11883,10 +12061,18 @@ pub fn cmd_bench_ab(args: [str]) -> i32 needs {
                     hide_hud: opts.hide_hud
                     hide_hand: opts.hide_hand
                 })
-                match plan_res {
-                    .Ok(plan) => bab_print_dry_run(plan, opts.as_json),
+                let plan: BenchAbLaunchPlan = match plan_res {
+                    .Ok(p) => move p,
                     .Err(e) => { err_line("Error: ${e}"); return 2i32 },
                 }
+                if opts.as_json {
+                    let pni: u64 = 0u64
+                    while pni < paired.notes.len() {
+                        bab_push_unique_str(mut plan.warnings, paired.notes[pni])
+                        pni += 1u64
+                    }
+                }
+                bab_print_dry_run(plan, opts.java_exe, opts.as_json)
                 ri += 1u64
             }
             ai += 1u64
