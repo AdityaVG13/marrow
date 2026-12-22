@@ -33,6 +33,7 @@ export interface HeroSlide {
   tag: string;
   src: string;
   videoSrc?: string;
+  videoMp4Src?: string;
   alt: string;
   caption: string;
 }
@@ -53,6 +54,7 @@ export const HERO_SLIDES: readonly HeroSlide[] = [
     tag: "Preview clip",
     src: "/media/standalone-laserio-beams.webp",
     videoSrc: "/media/laserio-beams-loop.webm",
+    videoMp4Src: "/media/laserio-beams-loop.mp4",
     alt: "Open-cage 3D Laser Nodes and depth-occluded red, gold, and cyan dual-core beams behind a stone-brick pillar",
     caption: "Open-cage 3D Laser Nodes and depth-occluded dual-core beams rendered natively in the world pass.",
   },

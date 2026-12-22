@@ -46,6 +46,7 @@ export function ModsShowcaseBeat() {
               <LazyVideo
                 className="stage-media"
                 src="/media/laserio-beams-loop.webm"
+                mp4Src="/media/laserio-beams-loop.mp4"
                 poster="/media/laserio-beams-loop-poster.webp"
                 width={1280}
                 height={720}

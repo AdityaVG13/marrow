@@ -34,6 +34,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
+import { pathToFileURL } from "node:url";
 
 const SITE_DIR = resolve(import.meta.dir, "..");
 const DEFAULT_DIST_DIR = join(SITE_DIR, "dist");
@@ -42,6 +43,10 @@ const DEFAULT_ACCOUNT_ID = "39c67c75a6dea6b31be9c3b1d026086e";
 const DEFAULT_WORKER_NAME = "marrowmc";
 const COMPATIBILITY_DATE = "2026-12-01";
 const NOT_FOUND_HANDLING = "404-page";
+const WORKER_MAIN_MODULE = "worker.mjs";
+const DEFAULT_WORKER_PATH = join(SITE_DIR, WORKER_MAIN_MODULE);
+const WORKER_ASSETS_BINDING = "ASSETS";
+const WORKER_RUN_FIRST_PATTERNS = ["/media/*.webm", "/media/*.mp4"] as const;
 const CF_API_BASE = "https://api.cloudflare.com/client/v4";
 
 const BYTES_PER_MIB = 1024 * 1024;
@@ -121,11 +126,19 @@ interface ScanResult {
 
 interface AssetConfig {
   not_found_handling: string;
+  run_worker_first?: string[];
   _headers?: string;
 }
 
+interface WorkerBinding {
+  type: "assets";
+  name: string;
+}
+
 interface WorkerMetadata {
+  main_module?: string;
   compatibility_date: string;
+  bindings?: WorkerBinding[];
   assets: {
     jwt: string;
     config: AssetConfig;
@@ -250,24 +263,74 @@ function normalizeHeaders(raw: string): string {
   return raw.replace(/\r\n?/g, "\n");
 }
 
-function buildAssetConfig(headers: string | null): AssetConfig {
+function buildAssetConfig(headers: string | null, hasWorker = false): AssetConfig {
   const config: AssetConfig = {
     not_found_handling: NOT_FOUND_HANDLING,
   };
+  if (hasWorker) {
+    config.run_worker_first = [...WORKER_RUN_FIRST_PATTERNS];
+  }
   if (headers !== null) {
     config._headers = normalizeHeaders(headers);
   }
   return config;
 }
 
-function buildWorkerMetadata(completionJwt: string, headers: string | null): WorkerMetadata {
-  return {
+function buildWorkerMetadata(
+  completionJwt: string,
+  headers: string | null,
+  hasWorker = false,
+): WorkerMetadata {
+  const metadata: WorkerMetadata = {
     compatibility_date: COMPATIBILITY_DATE,
     assets: {
       jwt: completionJwt,
-      config: buildAssetConfig(headers),
+      config: buildAssetConfig(headers, hasWorker),
     },
   };
+  if (hasWorker) {
+    metadata.main_module = WORKER_MAIN_MODULE;
+    metadata.bindings = [{ type: "assets", name: WORKER_ASSETS_BINDING }];
+  }
+  return metadata;
+}
+
+async function readWorkerScript(workerPath = DEFAULT_WORKER_PATH): Promise<string | null> {
+  let st: Awaited<ReturnType<typeof lstat>>;
+  try {
+    st = await lstat(workerPath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code === "ENOENT") return null;
+    throw new CliError(`Failed to inspect Worker module ${workerPath}: ${String(err)}`);
+  }
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new CliError(`Worker module must be a regular file: ${workerPath}`);
+  }
+  const buf = await readFile(workerPath);
+  if (buf.length === 0) {
+    throw new CliError(`Worker module is empty: ${workerPath}`);
+  }
+  if (buf.includes(0)) {
+    throw new CliError(`Binary NUL byte rejected in Worker module: ${workerPath}`);
+  }
+  return buf.toString("utf8");
+}
+
+function buildWorkerUploadForm(metadata: WorkerMetadata, workerSource: string | null): FormData {
+  const form = new FormData();
+  form.append(
+    "metadata",
+    new File([JSON.stringify(metadata)], "metadata.json", { type: "application/json" }),
+  );
+  if (workerSource !== null) {
+    form.append(
+      WORKER_MAIN_MODULE,
+      new File([workerSource], WORKER_MAIN_MODULE, { type: "application/javascript+module" }),
+      WORKER_MAIN_MODULE,
+    );
+  }
+  return form;
 }
 
 function extractExtension(basename: string): string {
@@ -809,6 +872,8 @@ async function runBuildManifest(args: CliArgs): Promise<void> {
 async function runDryRun(args: CliArgs): Promise<void> {
   const scan = await scanDist(args.distDir);
   assertRequiredFiles(scan);
+  const workerSource = await readWorkerScript();
+  const hasWorker = workerSource !== null;
   const top = largestFiles(scan.files, 5);
   const { mimeCoverage, unknownExtensions } = buildMimeCoverage(scan.files);
 
@@ -831,6 +896,9 @@ async function runDryRun(args: CliArgs): Promise<void> {
       unknownExtensions,
       hasHeaders: scan.headers !== null,
       headers: scan.headers,
+      hasWorker,
+      workerModule: hasWorker ? WORKER_MAIN_MODULE : null,
+      runWorkerFirst: hasWorker ? [...WORKER_RUN_FIRST_PATTERNS] : [],
     });
     return;
   }
@@ -843,6 +911,11 @@ async function runDryRun(args: CliArgs): Promise<void> {
   console.log("[deploy] Largest 5 files:");
   for (const file of top) {
     console.log(`  - ${file.rel} (${formatMiB(file.size)} MiB, ${file.size} B, ${file.mime})`);
+  }
+  if (hasWorker) {
+    console.log(
+      `[deploy] Worker module: ${WORKER_MAIN_MODULE} (run_worker_first: ${WORKER_RUN_FIRST_PATTERNS.join(", ")})`,
+    );
   }
   if (scan.headers !== null) {
     console.log(`[deploy] Headers file: ${HEADERS_ASSET_PATH} (LF-normalized, applied via assets.config._headers)`);
@@ -917,6 +990,8 @@ async function runDeploy(args: CliArgs): Promise<void> {
 
   const scan = await scanDist(args.distDir);
   assertRequiredFiles(scan);
+  const workerSource = await readWorkerScript();
+  const hasWorker = workerSource !== null;
 
   logProgress(
     `[deploy] Creating upload session for ${workerName} (${scan.files.length} files, ${formatMiB(scan.totalBytes)} MiB)...`,
@@ -946,16 +1021,17 @@ async function runDeploy(args: CliArgs): Promise<void> {
   logProgress(`[deploy] Session ready: ${buckets.length} bucket(s) requested for upload.`);
 
   const stats = await uploadBuckets(accountId, sessionJwt, buckets, scan);
-  const metadata = buildWorkerMetadata(stats.completionJwt, scan.headers);
+  const metadata = buildWorkerMetadata(stats.completionJwt, scan.headers, hasWorker);
+  if (hasWorker) {
+    logProgress(
+      `[deploy] Attaching ${WORKER_MAIN_MODULE} (run_worker_first: ${WORKER_RUN_FIRST_PATTERNS.join(", ")}).`,
+    );
+  }
   if (metadata.assets.config._headers !== undefined) {
     logProgress(`[deploy] Attaching ${HEADERS_ASSET_PATH} rules via assets.config._headers.`);
   }
 
-  const form = new FormData();
-  form.append(
-    "metadata",
-    new File([JSON.stringify(metadata)], "metadata.json", { type: "application/json" }),
-  );
+  const form = buildWorkerUploadForm(metadata, workerSource);
 
   logProgress(`[deploy] Updating Worker ${workerName}...`);
   const workerUrl = `${CF_API_BASE}/accounts/${encodeURIComponent(accountId)}/workers/scripts/${encodeURIComponent(workerName)}`;
@@ -978,6 +1054,8 @@ async function runDeploy(args: CliArgs): Promise<void> {
     worker: workerName,
     compatibilityDate: COMPATIBILITY_DATE,
     notFoundHandling: NOT_FOUND_HANDLING,
+    workerModule: hasWorker ? WORKER_MAIN_MODULE : null,
+    runWorkerFirst: hasWorker ? [...WORKER_RUN_FIRST_PATTERNS] : [],
     hasHeaders: scan.headers !== null,
     fileCount: scan.files.length,
     totalBytes: scan.totalBytes,
@@ -1306,12 +1384,169 @@ async function runSelfTest(): Promise<void> {
     assert.equal(DEFAULT_WORKER_NAME, "marrowmc");
     assert.equal(COMPATIBILITY_DATE, "2026-12-01");
     assert.equal(NOT_FOUND_HANDLING, "404-page");
+    assert.equal(WORKER_MAIN_MODULE, "worker.mjs");
+
+    // 11. Verify worker.mjs metadata, upload FormData, and HTTP byte-range responses.
+    const metaNoWorker = buildWorkerMetadata("jwt-static", expectedHeaders, false);
+    assert.equal("main_module" in metaNoWorker, false);
+    assert.equal("bindings" in metaNoWorker, false);
+    assert.equal("run_worker_first" in metaNoWorker.assets.config, false);
+    const formNoWorker = buildWorkerUploadForm(metaNoWorker, null);
+    assert.equal(formNoWorker.get(WORKER_MAIN_MODULE), null);
+
+    const metaWithWorker = buildWorkerMetadata("jwt-worker", expectedHeaders, true);
+    assert.equal(metaWithWorker.main_module, "worker.mjs");
+    assert.deepEqual(metaWithWorker.bindings, [{ type: "assets", name: "ASSETS" }]);
+    assert.deepEqual(metaWithWorker.assets.config.run_worker_first, ["/media/*.webm", "/media/*.mp4"]);
+    assert.equal(metaWithWorker.assets.config._headers, expectedHeaders);
+
+    const loadedWorker = await readWorkerScript(DEFAULT_WORKER_PATH);
+    assert.notEqual(loadedWorker, null, "Expected site/worker.mjs to exist.");
+    assert.equal(drySummary.hasWorker, true);
+    assert.equal(drySummary.workerModule, "worker.mjs");
+    assert.deepEqual(drySummary.runWorkerFirst, ["/media/*.webm", "/media/*.mp4"]);
+
+    const formWithWorker = buildWorkerUploadForm(metaWithWorker, loadedWorker);
+    const workerPart = formWithWorker.get(WORKER_MAIN_MODULE);
+    assert.equal(workerPart instanceof File, true);
+    assert.equal((workerPart as File).type, "application/javascript+module");
+    assert.equal(await (workerPart as File).text(), loadedWorker);
+
+    const missingWorker = await readWorkerScript(join(tmpRoot, "missing-worker.mjs"));
+    assert.equal(missingWorker, null);
+    const emptyWorkerPath = join(tmpRoot, "empty-worker.mjs");
+    await writeFile(emptyWorkerPath, "");
+    await expectRejectsWith(() => readWorkerScript(emptyWorkerPath), /Worker module is empty/);
+
+    const workerMod = (await import(pathToFileURL(DEFAULT_WORKER_PATH).href)) as {
+      default: {
+        fetch: (
+          request: Request,
+          env: { ASSETS: { fetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response> } },
+        ) => Promise<Response>;
+      };
+    };
+    const payload = new Uint8Array(200);
+    for (let i = 0; i < payload.length; i++) payload[i] = i;
+    const mockEnv = {
+      ASSETS: {
+        async fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+          const req = input instanceof Request ? input : new Request(input, init);
+          const pathname = new URL(req.url).pathname;
+          if (pathname === "/media/sample.mp4" || pathname === "/media/docs/sample.webm") {
+            const ct = pathname.endsWith(".mp4") ? "video/mp4" : "video/webm";
+            return new Response(req.method === "HEAD" ? null : payload.slice(), {
+              status: 200,
+              headers: {
+                "Content-Type": ct,
+                "Content-Length": String(payload.length),
+                ETag: '"vid-v1"',
+                "Cache-Control": "public, max-age=0, must-revalidate",
+              },
+            });
+          }
+          return new Response("Not Found", { status: 404, headers: { "Content-Type": "text/plain" } });
+        },
+      },
+    };
+    const callWorker = (path: string, init?: RequestInit) =>
+      workerMod.default.fetch(new Request(`https://marrowmc.com${path}`, init), mockEnv);
+
+    const r01 = await callWorker("/media/sample.mp4", { headers: { Range: "bytes=0-1" } });
+    assert.equal(r01.status, 206);
+    assert.equal(r01.headers.get("content-range"), "bytes 0-1/200");
+    assert.equal(r01.headers.get("content-length"), "2");
+    assert.equal(r01.headers.get("accept-ranges"), "bytes");
+    assert.equal(r01.headers.get("content-type"), "video/mp4");
+    assert.equal(r01.headers.get("etag"), '"vid-v1"');
+    assert.deepEqual([...new Uint8Array(await r01.arrayBuffer())], [0, 1]);
+
+    const rClamp = await callWorker("/media/sample.mp4", { headers: { Range: "bytes=0-1023" } });
+    assert.equal(rClamp.status, 206);
+    assert.equal(rClamp.headers.get("content-range"), "bytes 0-199/200");
+    assert.equal(rClamp.headers.get("content-length"), "200");
+    assert.equal((await rClamp.arrayBuffer()).byteLength, 200);
+
+    const rOpen = await callWorker("/media/sample.mp4", { headers: { Range: "bytes=100-" } });
+    assert.equal(rOpen.status, 206);
+    assert.equal(rOpen.headers.get("content-range"), "bytes 100-199/200");
+    assert.equal(rOpen.headers.get("content-length"), "100");
+    const rOpenBytes = new Uint8Array(await rOpen.arrayBuffer());
+    assert.equal(rOpenBytes[0], 100);
+    assert.equal(rOpenBytes[99], 199);
+
+    const rSuffix = await callWorker("/media/sample.mp4", { headers: { Range: "bytes=-10" } });
+    assert.equal(rSuffix.status, 206);
+    assert.equal(rSuffix.headers.get("content-range"), "bytes 190-199/200");
+    assert.equal(rSuffix.headers.get("content-length"), "10");
+    const rSuffixBytes = new Uint8Array(await rSuffix.arrayBuffer());
+    assert.equal(rSuffixBytes[0], 190);
+    assert.equal(rSuffixBytes[9], 199);
+
+    const rSuffixBig = await callWorker("/media/sample.mp4", { headers: { Range: "bytes=-999" } });
+    assert.equal(rSuffixBig.status, 206);
+    assert.equal(rSuffixBig.headers.get("content-range"), "bytes 0-199/200");
+
+    for (const badRange of ["bytes=200-", "bytes=500-600", "bytes=50-10", "bytes=-0"]) {
+      const rBad = await callWorker("/media/sample.mp4", { headers: { Range: badRange } });
+      assert.equal(rBad.status, 416, `Expected 416 for ${badRange}`);
+      assert.equal(rBad.headers.get("content-range"), "bytes */200");
+      assert.equal(rBad.headers.get("accept-ranges"), "bytes");
+    }
+
+    for (const malformed of ["items=0-1", "bytes=abc-def", "bytes=-", "bytes=0-1, 2-3"]) {
+      const rMal = await callWorker("/media/sample.mp4", { headers: { Range: malformed } });
+      assert.equal(rMal.status, 200, `Expected 200 fallback for ${malformed}`);
+      assert.equal(rMal.headers.get("accept-ranges"), "bytes");
+      assert.equal((await rMal.arrayBuffer()).byteLength, 200);
+    }
+
+    const rIfMiss = await callWorker("/media/sample.mp4", {
+      headers: { Range: "bytes=0-1", "If-Range": '"stale"' },
+    });
+    assert.equal(rIfMiss.status, 200);
+    assert.equal((await rIfMiss.arrayBuffer()).byteLength, 200);
+
+    const rIfHit = await callWorker("/media/sample.mp4", {
+      headers: { Range: "bytes=0-1", "If-Range": '"vid-v1"' },
+    });
+    assert.equal(rIfHit.status, 206);
+    assert.equal((await rIfHit.arrayBuffer()).byteLength, 2);
+
+    const rHead = await callWorker("/media/sample.mp4", { method: "HEAD" });
+    assert.equal(rHead.status, 200);
+    assert.equal(rHead.headers.get("accept-ranges"), "bytes");
+    assert.equal((await rHead.arrayBuffer()).byteLength, 0);
+
+    const rHeadRange = await callWorker("/media/sample.mp4", {
+      method: "HEAD",
+      headers: { Range: "bytes=0-9" },
+    });
+    assert.equal(rHeadRange.status, 206);
+    assert.equal(rHeadRange.headers.get("content-range"), "bytes 0-9/200");
+    assert.equal(rHeadRange.headers.get("content-length"), "10");
+    assert.equal((await rHeadRange.arrayBuffer()).byteLength, 0);
+
+    const rFull = await callWorker("/media/sample.mp4");
+    assert.equal(rFull.status, 200);
+    assert.equal(rFull.headers.get("accept-ranges"), "bytes");
+    assert.equal((await rFull.arrayBuffer()).byteLength, 200);
+
+    const rNested = await callWorker("/media/docs/sample.webm", { headers: { Range: "bytes=0-1" } });
+    assert.equal(rNested.status, 206);
+    assert.equal(rNested.headers.get("content-type"), "video/webm");
+
+    const rMissing = await callWorker("/media/missing.mp4", { headers: { Range: "bytes=0-1" } });
+    assert.equal(rMissing.status, 404);
+
+    const rOther = await callWorker("/not-found");
+    assert.equal(rOther.status, 404);
   } finally {
     await rm(tmpRoot, { recursive: true, force: true });
   }
 
   console.log(
-    `[deploy] Self-test passed (hash, POSIX paths, 15 MIME types, 25/26 MiB limits, forbidden files, session parser, headers LF normalization, stdout/stderr streams, symlink=${symlinkChecked ? "checked" : "skipped-eperm"}).`,
+    `[deploy] Self-test passed (hash, POSIX paths, 15 MIME types, 25/26 MiB limits, forbidden files, session parser, headers LF normalization, worker byte ranges, stdout/stderr streams, symlink=${symlinkChecked ? "checked" : "skipped-eperm"}).`,
   );
 }
 

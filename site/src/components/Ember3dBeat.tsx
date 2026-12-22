@@ -16,6 +16,7 @@ export function Ember3dBeat() {
             <LazyVideo
               className="stage-media"
               src="/media/ember-3d-reel.webm"
+              mp4Src="/media/ember-3d-reel.mp4"
               poster="/media/ember-3d-reel-poster.webp"
               width={1280}
               height={720}

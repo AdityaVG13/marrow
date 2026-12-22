@@ -1,8 +1,19 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { IconPause, IconPlay } from "./Icons";
 
+const VIEWPORT_MARGIN_PX = 200;
+
+function isNearViewport(el: HTMLElement): boolean {
+  if (typeof window === "undefined") return false;
+  const rect = el.getBoundingClientRect();
+  if (rect.width === 0 || rect.height === 0) return false;
+  const vh = window.innerHeight || document.documentElement.clientHeight;
+  return rect.bottom >= -VIEWPORT_MARGIN_PX && rect.top <= vh + VIEWPORT_MARGIN_PX;
+}
+
 export interface LazyVideoProps {
   src: string;
+  mp4Src?: string;
   poster: string;
   width?: number;
   height?: number;
@@ -16,6 +27,7 @@ export interface LazyVideoProps {
 
 export function LazyVideo({
   src,
+  mp4Src,
   poster,
   width = 1280,
   height = 720,
@@ -33,6 +45,8 @@ export function LazyVideo({
   const userPausedRef = useRef(false);
   const activeRef = useRef(active);
   const lastNonceRef = useRef(playNonce);
+  const prevSourcesRef = useRef({ src, mp4Src });
+  const [inView, setInView] = useState(eager);
   const [playing, setPlaying] = useState(false);
 
   activeRef.current = active;
@@ -46,12 +60,15 @@ export function LazyVideo({
       !reducedMotionRef.current &&
       !userPausedRef.current;
     if (shouldPlay) {
+      if (v.error) return;
       v.muted = true;
-      const promise = v.play();
-      if (promise && typeof promise.catch === "function") {
-        promise.catch(() => {
-          setPlaying(false);
-        });
+      if (v.paused) {
+        const promise = v.play();
+        if (promise && typeof promise.catch === "function") {
+          promise.catch(() => {
+            setPlaying(false);
+          });
+        }
       }
     } else if (!v.paused) {
       v.pause();
@@ -67,11 +84,14 @@ export function LazyVideo({
     v.addEventListener("play", onPlay);
     v.addEventListener("pause", onPause);
     setPlaying(!v.paused);
+    if (v.readyState >= 2) {
+      syncPlayback();
+    }
     return () => {
       v.removeEventListener("play", onPlay);
       v.removeEventListener("pause", onPause);
     };
-  }, []);
+  }, [syncPlayback]);
 
   useEffect(() => {
     if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
@@ -93,6 +113,7 @@ export function LazyVideo({
     const el = wrapRef.current;
     if (!el || typeof IntersectionObserver === "undefined") {
       inViewRef.current = true;
+      setInView(true);
       syncPlayback();
       return;
     }
@@ -101,17 +122,33 @@ export function LazyVideo({
         const entry = entries[0];
         if (!entry) return;
         inViewRef.current = entry.isIntersecting;
+        setInView(entry.isIntersecting);
         syncPlayback();
       },
-      { rootMargin: "200px 0px", threshold: 0.15 }
+      { rootMargin: `${VIEWPORT_MARGIN_PX}px 0px`, threshold: 0.15 }
     );
     observer.observe(el);
     return () => observer.disconnect();
   }, [syncPlayback]);
 
   useEffect(() => {
+    const el = wrapRef.current;
+    if ((active || eager) && el && isNearViewport(el)) {
+      inViewRef.current = true;
+      setInView(true);
+    }
     syncPlayback();
-  }, [active, syncPlayback]);
+  }, [active, eager, syncPlayback]);
+
+  useEffect(() => {
+    const prev = prevSourcesRef.current;
+    if (prev.src === src && prev.mp4Src === mp4Src) return;
+    prevSourcesRef.current = { src, mp4Src };
+    const v = videoRef.current;
+    if (!v) return;
+    v.load();
+    syncPlayback();
+  }, [src, mp4Src, syncPlayback]);
 
   useEffect(() => {
     if (playNonce === 0 || playNonce === lastNonceRef.current) return;
@@ -142,12 +179,13 @@ export function LazyVideo({
     }
   };
 
+  const shouldPreload = eager || (active && inView);
+
   return (
     <div ref={wrapRef} className={className ? `lazy-video ${className}` : "lazy-video"}>
       <video
         ref={videoRef}
         className="lazy-video-el"
-        src={src}
         poster={poster}
         width={width}
         height={height}
@@ -155,9 +193,14 @@ export function LazyVideo({
         loop
         muted
         playsInline
-        preload={eager ? "auto" : "metadata"}
+        preload={shouldPreload ? "auto" : "none"}
+        onLoadedData={syncPlayback}
+        onCanPlay={syncPlayback}
         aria-label={ariaLabel}
-      />
+      >
+        <source src={src} type="video/webm" />
+        {mp4Src && <source src={mp4Src} type="video/mp4" />}
+      </video>
       {showControls && (
         <button
           type="button"

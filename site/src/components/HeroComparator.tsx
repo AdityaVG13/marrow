@@ -194,9 +194,11 @@ export function HeroComparator() {
                   <LazyVideo
                     className="stage-media"
                     src={slide.videoSrc}
+                    mp4Src={slide.videoMp4Src}
                     poster={slide.src}
                     width={1280}
                     height={720}
+                    eager={isActive}
                     active={isActive}
                     ariaLabel={slide.alt}
                   />

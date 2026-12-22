@@ -12,6 +12,7 @@ const VANILLA_PANE: SplitMedia = {
 };
 
 const DRAWER_VIDEO_SRC = "/media/bloodstream-drawer-loop.webm";
+const DRAWER_VIDEO_MP4_SRC = "/media/bloodstream-drawer-loop.mp4";
 const DRAWER_POSTER_SRC = "/media/bloodstream-drawer-loop-poster.webp";
 const DRAWER_ALT =
   "Bloodstream in-game drawer displaying Off plus 30 built-in grading presets beside the standalone vanilla 26.1.2 sunset courtyard";
@@ -156,9 +157,11 @@ export function ShaderWipeBeat() {
               <LazyVideo
                 className="stage-media"
                 src={DRAWER_VIDEO_SRC}
+                mp4Src={DRAWER_VIDEO_MP4_SRC}
                 poster={DRAWER_POSTER_SRC}
                 width={1280}
                 height={720}
+                eager={!isCompare}
                 active={!isCompare}
                 ariaLabel={DRAWER_ALT}
               />
