@@ -398,3 +398,192 @@ test "cli_mc_driver_help_dry_run_defer_and_strict_wiring" {
         assert checked == 2u64
     }
 }
+
+priv struct MdMockHttpState {
+    pub req_lines: Vec<str>
+    pub logs_status: u32
+    pub logs_err_code: i32
+    pub logs_body: str
+}
+
+priv fn md_mock_first_line(req: [u8]) -> str {
+    let i: u64 = 0u64
+    while i < req.len() && req[i] != '\r' && req[i] != '\n' {
+        i += 1u64
+    }
+    slice_to_str_lossy(req[0u64..i])
+}
+
+priv fn md_mock_write_resp(status: u32, body: str, mut resp_out: [u8]) -> i32 {
+    let raw_body: [u8] = body
+    let wire: str = "HTTP/1.1 ${status} OK\r\nContent-Type: application/json\r\nContent-Length: ${raw_body.len()}\r\nConnection: close\r\n\r\n${body}"
+    let wb: [u8] = wire
+    if wb.len() > resp_out.len() {
+        return -5i32
+    }
+    let i: u64 = 0u64
+    while i < wb.len() {
+        resp_out[i] = wb[i]
+        i += 1u64
+    }
+    wb.len().to_i64().to_i32()
+}
+
+priv layer MdMockRawHttp(state: std.sync.Shared<std.sync.Mutex<MdMockHttpState>>): E2eRawHttp {
+    fn exchange(_port: u32, req: [u8], mut resp_out: [u8], _timeout_ms: u32) -> i32 {
+        let line: str = md_mock_first_line(req)
+        let (is_logs, st_code, err_code, lbody): (bool, u32, i32, str) = std.sync.Shared.with_mutex(state) { mut s =>
+            s.req_lines.push(line.clone())
+            (line.starts_with("GET /logs?since=0 "), s.logs_status, s.logs_err_code, s.logs_body.clone())
+        }
+        if is_logs {
+            if err_code < 0i32 {
+                return err_code
+            }
+            md_mock_write_resp(st_code, lbody, mut resp_out)
+        } else {
+            md_mock_write_resp(200u32, "{\"ok\":true}", mut resp_out)
+        }
+    }
+}
+
+priv fn md_mock_take_reqs(state: std.sync.Shared<std.sync.Mutex<MdMockHttpState>>) -> Vec<str> {
+    std.sync.Shared.with_mutex(state) { mut s =>
+        let out: Vec<str> = Vec.with_capacity<str>(s.req_lines.len())
+        let i: u64 = 0u64
+        while i < s.req_lines.len() {
+            out.push(s.req_lines[i].clone())
+            i += 1u64
+        }
+        s.req_lines.clear()
+        out
+    }
+}
+
+priv fn md_mock_set_logs(state: std.sync.Shared<std.sync.Mutex<MdMockHttpState>>, status: u32, err_code: i32, body: str) {
+    std.sync.Shared.with_mutex(state) { mut s =>
+        s.logs_status = status
+        s.logs_err_code = err_code
+        s.logs_body = body.clone()
+    }
+}
+
+test "cli_mc_driver_auto_quit_checks_forbidden_logs_before_shutdown" {
+    let sc_doc: str = """
+    {
+      "id": "auto_quit_guard",
+      "mc_versions": ["26.1.2"],
+      "forbidden_log_patterns": ["VerifyError"],
+      "steps": [{"method": "GET", "path": "/state"}],
+      "assertions": [
+        {"type": "process_exit", "code": 0}
+      ]
+    }
+    """
+    let sc: E2eScenario = match parse_e2e_scenario_json(sc_doc) {
+        .Ok(v) => move v,
+        .Err(_) => { assert false; return },
+    }
+    let sc_empty_doc: str = """
+    {
+      "id": "auto_quit_no_patterns",
+      "mc_versions": ["26.1.2"],
+      "steps": [{"method": "GET", "path": "/state"}],
+      "assertions": [
+        {"type": "process_exit", "code": 0}
+      ]
+    }
+    """
+    let sc_empty: E2eScenario = match parse_e2e_scenario_json(sc_empty_doc) {
+        .Ok(v) => move v,
+        .Err(_) => { assert false; return },
+    }
+
+    let ctrl: ControlInfo = ControlInfo { port: 18081u32, token: "test-token-123456" }
+    let clean: str = "{\"entries\":[]}"
+    let bad: str = "{\"entries\":[{\"seq\":1,\"msg\":\"java.lang.VerifyError: bad frame\"}]}"
+    let mock: std.sync.Shared<std.sync.Mutex<MdMockHttpState>> = std.sync.Shared.new_mutex<MdMockHttpState>(MdMockHttpState {
+        req_lines: Vec.new<str>()
+        logs_status: 200u32
+        logs_err_code: 0i32
+        logs_body: clean.clone()
+    })
+    defer std.sync.Shared.release_mutex(move mock)
+
+    provide { std.sys.SystemFs, std.sys.SystemClock, sys.SysC, MdMockRawHttp(mock) } {
+        // 1. Forbidden pattern in fresh logs fails even when cached logs were clean and process exits 0; quit still sent.
+        md_mock_set_logs(mock, 200u32, 0i32, bad)
+        let st1: E2eRunState = e2e_new_run_state("")
+        st1.last_logs_json = clean.clone()
+        st1.logs_dirty = false
+        let idx1: u64 = 0u64
+        let failed1: u64 = 0u64
+        let err1: str = ""
+        md_auto_quit_with_http(sc, ctrl, 1000u64, mut st1, mut idx1, mut failed1, mut err1)
+        let reqs1: Vec<str> = md_mock_take_reqs(mock)
+        assert st1.quit_sent
+        assert reqs1.len() == 2u64
+        assert reqs1[0u64].starts_with("GET /logs?since=0 ")
+        assert reqs1[1u64].starts_with("POST /act ")
+        assert failed1 == 1u64 && idx1 == 1u64
+        assert err1.contains("forbidden_log_patterns") && err1.contains("VerifyError")
+        st1.quit_exit_code = .Some(0i64)
+        st1.quit_exit_ms = .Some(12u64)
+        let pe_res: E2eStepResult = e2e_exec_one_step_with_http(sc, sc.assertions[0u64], idx1, ctrl, "", 1000u64, mut st1)
+        assert pe_res.ok
+        assert failed1 == 1u64
+
+        // 2. Clean logs on launch 1 succeed; relaunch auto-quit re-fetches launch 2 logs and catches late hit.
+        md_mock_set_logs(mock, 200u32, 0i32, clean)
+        let st2: E2eRunState = e2e_new_run_state("")
+        let idx2: u64 = 0u64
+        let failed2: u64 = 0u64
+        let err2: str = ""
+        md_auto_quit_with_http(sc, ctrl, 1000u64, mut st2, mut idx2, mut failed2, mut err2)
+        let reqs2a: Vec<str> = md_mock_take_reqs(mock)
+        assert st2.quit_sent && failed2 == 0u64 && err2.len() == 0u64
+        assert reqs2a.len() == 2u64
+        // Already-quit state issues no extra HTTP requests.
+        md_auto_quit_with_http(sc, ctrl, 1000u64, mut st2, mut idx2, mut failed2, mut err2)
+        assert md_mock_take_reqs(mock).len() == 0u64
+        // Simulate relaunch clearing quit_sent while retaining launch 1 cached logs.
+        st2.quit_sent = false
+        md_mock_set_logs(mock, 200u32, 0i32, bad)
+        md_auto_quit_with_http(sc, ctrl, 1000u64, mut st2, mut idx2, mut failed2, mut err2)
+        let reqs2b: Vec<str> = md_mock_take_reqs(mock)
+        assert st2.quit_sent && failed2 == 1u64
+        assert err2.contains("VerifyError")
+        assert reqs2b.len() == 2u64
+        assert reqs2b[0u64].starts_with("GET /logs?since=0 ")
+        assert reqs2b[1u64].starts_with("POST /act ")
+
+        // 3. Log fetch transport failure and HTTP 500 record failure and preserve earlier first_err while still sending quit.
+        md_mock_set_logs(mock, 200u32, -2i32, "")
+        let st3: E2eRunState = e2e_new_run_state("")
+        let idx3: u64 = 0u64
+        let failed3: u64 = 1u64
+        let err3: str = "earlier step failed"
+        md_auto_quit_with_http(sc, ctrl, 1000u64, mut st3, mut idx3, mut failed3, mut err3)
+        assert st3.quit_sent && failed3 == 2u64 && err3 == "earlier step failed"
+        assert md_mock_take_reqs(mock).len() == 2u64
+
+        md_mock_set_logs(mock, 500u32, 0i32, "{\"error\":\"boom\"}")
+        let st4: E2eRunState = e2e_new_run_state("")
+        let idx4: u64 = 0u64
+        let failed4: u64 = 0u64
+        let err4: str = ""
+        md_auto_quit_with_http(sc, ctrl, 1000u64, mut st4, mut idx4, mut failed4, mut err4)
+        assert st4.quit_sent && failed4 == 1u64 && err4.contains("HTTP 500")
+        assert md_mock_take_reqs(mock).len() == 2u64
+
+        // 4. Empty forbidden_log_patterns skips /logs and only sends quit.
+        let st5: E2eRunState = e2e_new_run_state("")
+        let idx5: u64 = 0u64
+        let failed5: u64 = 0u64
+        let err5: str = ""
+        md_auto_quit_with_http(sc_empty, ctrl, 1000u64, mut st5, mut idx5, mut failed5, mut err5)
+        let reqs5: Vec<str> = md_mock_take_reqs(mock)
+        assert st5.quit_sent && failed5 == 0u64 && reqs5.len() == 1u64
+        assert reqs5[0u64].starts_with("POST /act ")
+    }
+}

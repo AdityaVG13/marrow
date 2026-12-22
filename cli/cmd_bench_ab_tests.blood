@@ -4500,3 +4500,373 @@ test "bench_ab_dry_run_effective_cooldown_and_protocol_overrides" {
         }
     }
 }
+
+priv fn bab_test_make_partial_single_arm(
+    warmup: u32,
+    frames: u32,
+    heap_mb: u32,
+    runs: u32,
+    trial_frames: u64,
+    add_failed_trial: bool,
+) -> BenchAbReceipt {
+    let tr0: BenchAbTrialRecord = bab_test_make_trial("ok", 144.0f64, 6.94f64, .None, "25.0.1", "3.4.1")
+    tr0.frame_count = trial_frames
+    tr0.verify_png_path = .None
+    tr0.verify_png_written = false
+    let trials: Vec<BenchAbTrialRecord> = [tr0.clone()]
+    if add_failed_trial {
+        let tr1: BenchAbTrialRecord = bab_test_make_trial("error", 0.0f64, 0.0f64, .None, "25.0.1", "3.4.1")
+        tr1.trial_index = 1u32
+        tr1.schedule_index = 1u32
+        tr1.frame_count = 0u64
+        tr1.error = .Some("transient failure")
+        tr1.actual_gl_res = .None
+        tr1.avg_fps = .None
+        tr1.median_fps = .None
+        tr1.p1_low_fps = .None
+        tr1.p5_low_fps = .None
+        tr1.p95_low_fps = .None
+        tr1.min_ms = .None
+        tr1.p1_ms = .None
+        tr1.p5_ms = .None
+        tr1.p50_ms = .None
+        tr1.p95_ms = .None
+        tr1.p99_ms = .None
+        tr1.verify_png_path = .None
+        tr1.verify_png_written = false
+        trials.push(move tr1)
+    }
+    let spec: BenchAbArmSpec = bench_ab_arm_spec(BenchAbArm.A)
+    let all_done: bool = runs == 1u32 && !add_failed_trial
+    let entry: BenchAbArmEntry = BenchAbArmEntry {
+        arm: BenchAbArm.A, machine: BenchAbMachine.Adais
+        label: spec.label, short_label: spec.short_label
+        mc_version: "1.21.1", loader: spec.loader, world: spec.world, gc: "g1", heap_mb: heap_mb
+        shader_pack: .None, requested_res: "1920x1080"
+        actual_gl_res: if all_done { .Some("1920x1080") } else { .None }
+        status: if all_done { "complete" } else { "partial" }, blocker: .None
+        mods_sha256: Vec.new<BenchAbEnvEntry>(), expected_mods: Vec.new<str>()
+        median: if all_done { bench_ab_aggregate_trials([tr0], false) } else { bench_ab_empty_median() }
+        trials: move trials
+    }
+    BenchAbReceipt {
+        schema_version: BENCH_AB_SCHEMA_VERSION, generated_at: "2026-12-23T02:00:00Z"
+        repo_head: "abcdef1", repo_dirty: false, status: "partial"
+        completed_trials: .Some(1u64), expected_trials: .Some(runs.to_u64())
+        notes: Vec.new<str>()
+        protocol: BenchAbProtocol {
+            world: "blood_bench", cam_x: 16.5f64, cam_y: 84.0f64, cam_z: -95.5f64, cam_yaw: -88.0f64, cam_pitch: 5.0f64
+            world_time_ticks: 4500u32, render_distance: 12u32, simulation_distance: 12u32
+            warmup_frames: warmup, measured_frames: frames, runs_per_cell: runs
+            interleaved: true, audio_driver: "null", hide_hud: false, hide_hand: false
+            heap_mb: heap_mb, gc: "g1", display_scale: .Some(1u32), allow_clouds: .Some(false)
+            ignored_processes: Vec.new<str>()
+        }
+        host: BenchAbHostInfo {
+            machine: "adais", os: .Some("Windows"), gpu: .Some("GPU"), gl_version: .Some("4.6"), java_version: .Some("25")
+            cpu: .None, logical_cores: .None, memory_mb: .None, blood_version: .None, fanless: .Some(false), cooldown_sec: .Some(0u32), probed: true
+        }
+        hosts: Vec.new<BenchAbHostInfo>(), arms: [move entry]
+    }
+}
+
+test "bench_ab_resume_protocol_and_short_trial_rejection" {
+    let sched3: Vec<BenchAbScheduleItem> = match bench_ab_build_schedule([BenchAbArm.A], ["1920x1080"], 3u32, .None) {
+        .Ok(s) => move s,
+        .Err(_) => { assert false; return },
+    }
+    let exp3: BenchAbResumeExpect = BenchAbResumeExpect {
+        machine: BenchAbMachine.Adais, arms: [BenchAbArm.A], resolutions: ["1920x1080"]
+        runs: 3u32, display_scale: 1u32, render_distance: 12u32, allow_clouds: false
+        hide_hud: false, hide_hand: false, arm_b_clot_sha256: .None
+    }
+
+    // 30-frame checkpoint matches --frames 30 and rejects --frames 300, --warmup mismatch, and --heap-mb mismatch.
+    let short_json: str = bench_ab_format_receipt_json(bab_test_make_partial_single_arm(60u32, 30u32, 2048u32, 3u32, 30u64, false))
+    assert validate_bench_receipt(short_json).len() == 0u64
+    assert bab_load_resume_checkpoint_with_protocol(short_json, exp3, 60u32, 30u32, 2048u32, false, .None, sched3.view_of()) is .Ok(_)
+    match bab_load_resume_checkpoint_with_protocol(short_json, exp3, 60u32, 300u32, 2048u32, false, .None, sched3.view_of()) {
+        .Err(e) => assert e.contains("--frames mismatch"),
+        .Ok(_) => assert false,
+    }
+    match bab_load_resume_checkpoint_with_protocol(short_json, exp3, 120u32, 30u32, 2048u32, false, .None, sched3.view_of()) {
+        .Err(e) => assert e.contains("--warmup mismatch"),
+        .Ok(_) => assert false,
+    }
+    match bab_load_resume_checkpoint_with_protocol(short_json, exp3, 60u32, 30u32, 4096u32, false, .None, sched3.view_of()) {
+        .Err(e) => assert e.contains("--heap-mb mismatch"),
+        .Ok(_) => assert false,
+    }
+
+    // Retained ok trial below protocol.measured_frames is rejected by both loaders.
+    let tampered_short_trial: str = bench_ab_format_receipt_json(bab_test_make_partial_single_arm(120u32, 300u32, 4096u32, 3u32, 30u64, false))
+    assert validate_bench_receipt(tampered_short_trial).len() == 0u64
+    match bench_ab_load_resume_checkpoint(tampered_short_trial, exp3, sched3.view_of()) {
+        .Err(e) => assert e.contains("frame_count (30)") && e.contains("300"),
+        .Ok(_) => assert false,
+    }
+
+    // Non-integer, negative, zero, and u32-overflowing protocol values are rejected.
+    let base300: str = bench_ab_format_receipt_json(bab_test_make_partial_single_arm(120u32, 300u32, 4096u32, 3u32, 300u64, true))
+    assert validate_bench_receipt(base300).len() == 0u64
+    // Failed trial with frame_count=0 does not block resume of valid 300-frame ok trial.
+    match bab_load_resume_checkpoint_with_protocol(base300, exp3, 120u32, 300u32, 4096u32, false, .None, sched3.view_of()) {
+        .Ok(st) => assert st.completed_trials == 1u64 && st.cells[0u64].trials.len() == 1u64,
+        .Err(_) => assert false,
+    }
+    let bad_zero: str = bab_replace_str(base300, "\"measured_frames\": 300", "\"measured_frames\": 0")
+    assert bench_ab_load_resume_checkpoint(bad_zero, exp3, sched3.view_of()) is .Err(_)
+    let bad_frac: str = bab_replace_str(base300, "\"measured_frames\": 300", "\"measured_frames\": 300.5")
+    assert bench_ab_load_resume_checkpoint(bad_frac, exp3, sched3.view_of()) is .Err(_)
+    let bad_overflow: str = bab_replace_str(base300, "\"measured_frames\": 300", "\"measured_frames\": 4294967596")
+    assert bab_load_resume_checkpoint_with_protocol(bad_overflow, exp3, 120u32, 300u32, 4096u32, false, .None, sched3.view_of()) is .Err(_)
+    let bad_warmup_neg: str = bab_replace_str(base300, "\"warmup_frames\": 120", "\"warmup_frames\": -1")
+    assert bab_load_resume_checkpoint_with_protocol(bad_warmup_neg, exp3, 120u32, 300u32, 4096u32, false, .None, sched3.view_of()) is .Err(_)
+    let bad_heap_frac: str = bab_replace_str(base300, "\"heap_mb\": 4096", "\"heap_mb\": 4096.5")
+    assert bab_load_resume_checkpoint_with_protocol(bad_heap_frac, exp3, 120u32, 300u32, 4096u32, false, .None, sched3.view_of()) is .Err(_)
+
+    // bab_cell_has_ok_trial does not treat a short ok trial as complete.
+    let short_tr: BenchAbTrialRecord = bab_test_make_trial("ok", 100.0f64, 10.0f64, .None, "25.0.1", "3.4.1")
+    short_tr.frame_count = 30u64
+    let buckets: Vec<BabCellBucket> = [BabCellBucket {
+        key: bab_cell_key(BenchAbArm.A, "1920x1080", .None)
+        arm: BenchAbArm.A, resolution: "1920x1080", shader_pack: .None
+        trials: [move short_tr], mods_sha256: Vec.new<BenchAbEnvEntry>()
+    }]
+    assert !bab_cell_has_ok_trial(buckets, sched3[0u64], 300u64)
+    assert bab_cell_has_ok_trial(buckets, sched3[0u64], 30u64)
+
+    // End-to-end CLI resume rejects mismatched --warmup, --frames, --heap-mb, and short ok trials (exit 2),
+    // and succeeds when custom protocol settings match.
+    let out_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer std.sync.Shared.release_mutex(move out_cap)
+    let err_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer std.sync.Shared.release_mutex(move err_cap)
+    provide { BabCaptureBothStdio(out_cap, err_cap), std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemClock, std.sys.SystemProcess, sys.SysC } {
+        let scratch: str = pjoin(std.sys.temp_dir(), "marrow-bab-res-proto-${sys.SysC.msys_pid()}")
+        fs_remove_tree_quiet(scratch)
+        defer fs_remove_tree_quiet(scratch)
+        let tmp_root: str = pjoin(scratch, "tmp")
+        assert fs_mkdir_all(tmp_root)
+        let part_p: str = pjoin(scratch, "short.partial.json")
+        let bad_tr_p: str = pjoin(scratch, "badtr.partial.json")
+        let out_p: str = pjoin(scratch, "out.json")
+        assert fs_write_text(part_p, short_json)
+        assert fs_write_text(bad_tr_p, tampered_short_trial)
+
+        assert cmd_bench_ab(["--run", "--arms", "A", "--machine", "adais", "--runs", "3", "--rd", "12", "--display-scale", "1", "--res", "1920x1080", "--warmup", "60", "--frames", "300", "--heap-mb", "2048", "--resume", part_p.clone(), "--out", out_p.clone()]) == 2i32
+        assert bab_test_take(err_cap).contains("--frames mismatch")
+        let _ = bab_test_take(out_cap)
+
+        assert cmd_bench_ab(["--run", "--arms", "A", "--machine", "adais", "--runs", "3", "--rd", "12", "--display-scale", "1", "--res", "1920x1080", "--warmup", "120", "--frames", "30", "--heap-mb", "2048", "--resume", part_p.clone(), "--out", out_p.clone()]) == 2i32
+        assert bab_test_take(err_cap).contains("--warmup mismatch")
+        let _ = bab_test_take(out_cap)
+
+        assert cmd_bench_ab(["--run", "--arms", "A", "--machine", "adais", "--runs", "3", "--rd", "12", "--display-scale", "1", "--res", "1920x1080", "--warmup", "60", "--frames", "30", "--heap-mb", "4096", "--resume", part_p.clone(), "--out", out_p.clone()]) == 2i32
+        assert bab_test_take(err_cap).contains("--heap-mb mismatch")
+        let _ = bab_test_take(out_cap)
+
+        assert cmd_bench_ab(["--run", "--arms", "A", "--machine", "adais", "--runs", "3", "--rd", "12", "--display-scale", "1", "--res", "1920x1080", "--resume", bad_tr_p, "--out", out_p.clone()]) == 2i32
+        assert bab_test_take(err_cap).contains("frame_count (30)")
+        let _ = bab_test_take(out_cap)
+
+        let custom_part: str = pjoin(scratch, "custom.partial.json")
+        let custom_out: str = pjoin(scratch, "custom.json")
+        let custom_json: str = bench_ab_format_receipt_json(bab_test_make_partial_single_arm(20u32, 45u32, 2048u32, 1u32, 45u64, false))
+        assert validate_bench_receipt(custom_json).len() == 0u64
+        assert fs_write_text(custom_part, custom_json)
+        let opts_ok: BenchAbOptions = match parse_bench_ab_args([
+            "--run", "--arms", "A", "--machine", "adais", "--runs", "1", "--rd", "12",
+            "--display-scale", "1", "--res", "1920x1080", "--warmup", "20", "--frames", "45", "--heap-mb", "2048",
+            "--temp-root", tmp_root, "--resume", custom_part, "--out", custom_out.clone(),
+        ]) {
+            .Ok(o) => move o,
+            .Err(_) => { assert false; return },
+        }
+        let st_hooks: std.sync.Shared<std.sync.Mutex<BabArmBTestState>> = std.sync.Shared.new_mutex<BabArmBTestState>(BabArmBTestState {
+            executed_tags: Vec.new<str>(), arm_b_digests: Vec.new<str>(), arm_b_calls: 0u64
+        })
+        defer std.sync.Shared.release_mutex(move st_hooks)
+        let rc_ok: i32 = provide { BabArmBTestHooks(st_hooks) } {
+            bab_execute_run_with(opts_ok, BenchAbMachine.Adais, [BenchAbArm.A], ["1920x1080"], custom_out)
+        }
+        assert rc_ok == 0i32
+        assert fs_exists(custom_out)
+    }
+}
+
+test "bench_ab_marrow_wait_requires_http_200_before_sampling" {
+    // Warmup wait requires HTTP 200.
+    let s_w = bab_mock_http_new([
+        bab_mock_resp_ok(200u32, "{\"ok\":true}"),
+        bab_mock_resp_ok(408u32, "{\"error\":\"timeout\"}"),
+        bab_mock_resp_ok(500u32, "{\"error\":\"boom\"}"),
+        .Err("timed out waiting for response"),
+    ])
+    defer std.sync.Shared.release_mutex(move s_w)
+    provide { BabMockAgentHttp(s_w) } {
+        assert bab_marrow_wait_warmup(10u32) is .Ok(_)
+        match bab_marrow_wait_warmup(10u32) {
+            .Err(e) => assert e.contains("warmup") && e.contains("HTTP 408"),
+            .Ok(_) => assert false,
+        }
+        match bab_marrow_wait_warmup(10u32) {
+            .Err(e) => assert e.contains("warmup") && e.contains("HTTP 500"),
+            .Ok(_) => assert false,
+        }
+        match bab_marrow_wait_warmup(10u32) {
+            .Err(e) => assert e.contains("warmup") && e.contains("timed out"),
+            .Ok(_) => assert false,
+        }
+    }
+
+    // Frame wait HTTP 200 samples /bench; HTTP 408 fails before calling /bench even if a positive frame_ms is queued.
+    let out: BabRunSessionOut = bab_empty_session_out()
+    let s_f = bab_mock_http_new([
+        bab_mock_resp_ok(200u32, "{\"ok\":true}"),
+        bab_mock_resp_ok(200u32, "{\"frame_ms\":8.0,\"draw_calls\":420}"),
+        bab_mock_resp_ok(408u32, "{\"error\":\"timeout\"}"),
+        bab_mock_resp_ok(200u32, "{\"frame_ms\":8.0,\"draw_calls\":999}"),
+    ])
+    defer std.sync.Shared.release_mutex(move s_f)
+    provide { BabMockAgentHttp(s_f) } {
+        assert bab_marrow_wait_and_sample_frame(0u32, mut out) is .Ok(_)
+        assert out.frame_deltas_ns.len() == 1u64
+        assert out.frame_deltas_ns[0u64] == 8000000.0f64
+        assert out.draw_calls == .Some(420.0f64)
+        match bab_marrow_wait_and_sample_frame(1u32, mut out) {
+            .Err(e) => assert e.contains("frame 1") && e.contains("HTTP 408"),
+            .Ok(_) => assert false,
+        }
+    }
+    let reqs_f: Vec<BabMockReq> = bab_mock_http_reqs(s_f)
+    assert reqs_f.len() == 3u64
+    assert reqs_f[0u64].method == "POST" && reqs_f[0u64].path == "/wait"
+    assert reqs_f[1u64].method == "GET" && reqs_f[1u64].path == "/bench"
+    assert reqs_f[2u64].method == "POST" && reqs_f[2u64].path == "/wait"
+    assert out.frame_deltas_ns.len() == 1u64
+    assert out.draw_calls == .Some(420.0f64)
+
+    // Transport error on /wait also fails before calling /bench.
+    let s_e = bab_mock_http_new([
+        .Err("local HTTP error -4"),
+        bab_mock_resp_ok(200u32, "{\"frame_ms\":5.0}"),
+    ])
+    defer std.sync.Shared.release_mutex(move s_e)
+    provide { BabMockAgentHttp(s_e) } {
+        match bab_marrow_wait_and_sample_frame(2u32, mut out) {
+            .Err(e) => assert e.contains("frame 2") && e.contains("-4"),
+            .Ok(_) => assert false,
+        }
+    }
+    assert bab_mock_http_reqs(s_e).len() == 1u64
+    assert out.frame_deltas_ns.len() == 1u64
+
+    // Deadline-wrapped wait clamps POST /wait timeout_ms and still rejects HTTP 408 before sampling.
+    let s_dl = bab_mock_http_timed_new(1000u64, [
+        bab_mock_resp_ok(408u32, "{\"error\":\"timeout\"}"),
+        bab_mock_resp_ok(200u32, "{\"frame_ms\":4.0}"),
+    ], [10u64])
+    defer std.sync.Shared.release_mutex(move s_dl)
+    provide { BabMockAgentHttpTransport(s_dl), BabMockHttpClock(s_dl) } {
+        provide { BabDeadlineAgentHttp(6_000_000_000u64) } {
+            match bab_marrow_wait_and_sample_frame(3u32, mut out) {
+                .Err(e) => assert e.contains("HTTP 408"),
+                .Ok(_) => assert false,
+            }
+        }
+    }
+    let reqs_dl: Vec<BabMockReq> = bab_mock_http_reqs(s_dl)
+    assert reqs_dl.len() == 1u64
+    bab_assert_wait_req_bounded(reqs_dl[0u64], 1u64, 5000u64, 5000u32)
+    assert out.frame_deltas_ns.len() == 1u64
+}
+
+test "bench_ab_cpu_probe_unavailable_fails_idle_gate" {
+    // Windows CPU probe parser.
+    let (wc0, wt0, wf0, we0): (Option<f64>, f64, f64, Option<str>) = bab_parse_win_cpu_ram_cmd(CmdResult { code: 1u8, stdout: "0.00|1024|1024", stderr: "access denied" })
+    assert wc0 is .None && wt0 == 0.0f64 && wf0 == 0.0f64
+    match we0 { .Some(m) => assert m.contains("Windows") && m.contains("exit 1"), .None => assert false }
+
+    let (wc1, wt1, wf1, we1): (Option<f64>, f64, f64, Option<str>) = bab_parse_win_cpu_ram_cmd(CmdResult { code: 0u8, stdout: "12.50|17179869184|8589934592\n", stderr: "" })
+    assert wc1 == .Some(12.5f64) && wt1 == 16384.0f64 && wf1 == 8192.0f64 && we1 is .None
+
+    let (wc_zero, _, _, we_zero): (Option<f64>, f64, f64, Option<str>) = bab_parse_win_cpu_ram_cmd(CmdResult { code: 0u8, stdout: "0.00|1048576|524288\n", stderr: "" })
+    assert wc_zero == .Some(0.0f64) && we_zero is .None
+
+    let (wc_na, wt_na, wf_na, we_na): (Option<f64>, f64, f64, Option<str>) = bab_parse_win_cpu_ram_cmd(CmdResult { code: 0u8, stdout: "na|2097152|1048576\n", stderr: "" })
+    assert wc_na is .None && wt_na == 2.0f64 && wf_na == 1.0f64 && we_na is .Some(_)
+
+    let (wc_empty, _, _, we_empty): (Option<f64>, f64, f64, Option<str>) = bab_parse_win_cpu_ram_cmd(CmdResult { code: 0u8, stdout: "\n", stderr: "" })
+    assert wc_empty is .None && we_empty is .Some(_)
+
+    let (wc_bad, _, _, we_bad): (Option<f64>, f64, f64, Option<str>) = bab_parse_win_cpu_ram_cmd(CmdResult { code: 0u8, stdout: "abc|1048576|524288\n", stderr: "" })
+    assert wc_bad is .None && we_bad is .Some(_)
+
+    let (wc_oor, _, _, we_oor): (Option<f64>, f64, f64, Option<str>) = bab_parse_win_cpu_ram_cmd(CmdResult { code: 0u8, stdout: "150.0|1048576|524288\n", stderr: "" })
+    assert wc_oor is .None && we_oor is .Some(_)
+
+    let (wc_stray, _, _, we_stray): (Option<f64>, f64, f64, Option<str>) = bab_parse_win_cpu_ram_cmd(CmdResult { code: 0u8, stdout: "3.25|1048576|524288\nfoo|bar|baz\n", stderr: "" })
+    assert wc_stray == .Some(3.25f64) && we_stray is .None
+
+    // Linux /proc/stat delta helper.
+    let (lc_m0, le_m0): (Option<f64>, Option<str>) = bab_compute_linux_cpu_busy(.None, .Some((100u64, 200u64)))
+    assert lc_m0 is .None && le_m0 is .Some(_)
+    let (lc_m1, le_m1): (Option<f64>, Option<str>) = bab_compute_linux_cpu_busy(.Some((100u64, 200u64)), .None)
+    assert lc_m1 is .None && le_m1 is .Some(_)
+    let (lc_zt, le_zt): (Option<f64>, Option<str>) = bab_compute_linux_cpu_busy(.Some((100u64, 200u64)), .Some((100u64, 200u64)))
+    assert lc_zt is .None && le_zt is .Some(_)
+    let (lc_bw, le_bw): (Option<f64>, Option<str>) = bab_compute_linux_cpu_busy(.Some((100u64, 200u64)), .Some((90u64, 150u64)))
+    assert lc_bw is .None && le_bw is .Some(_)
+    let (lc_ok, le_ok): (Option<f64>, Option<str>) = bab_compute_linux_cpu_busy(.Some((100u64, 200u64)), .Some((175u64, 300u64)))
+    assert lc_ok == .Some(25.0f64) && le_ok is .None
+    let (lc_idle, le_idle): (Option<f64>, Option<str>) = bab_compute_linux_cpu_busy(.Some((100u64, 200u64)), .Some((200u64, 300u64)))
+    assert lc_idle == .Some(0.0f64) && le_idle is .None
+
+    // macOS top parser.
+    let (mc_err, me_err): (Option<f64>, Option<str>) = bab_parse_macos_top_cpu(CmdResult { code: 1u8, stdout: "", stderr: "fail" })
+    assert mc_err is .None && me_err is .Some(_)
+    let (mc_miss, me_miss): (Option<f64>, Option<str>) = bab_parse_macos_top_cpu(CmdResult { code: 0u8, stdout: "Processes: 100 total\n", stderr: "" })
+    assert mc_miss is .None && me_miss is .Some(_)
+    let (mc_ok, me_ok): (Option<f64>, Option<str>) = bab_parse_macos_top_cpu(CmdResult { code: 0u8, stdout: "CPU usage: 10.0% user, 5.0% sys, 85.0% idle\n", stderr: "" })
+    assert mc_ok == .Some(15.0f64) && me_ok is .None
+
+    // Idle warning generation fails strict idle gate when CPU data is unavailable.
+    let w_unavail: Vec<str> = Vec.new<str>()
+    let pct_unavail: f64 = bab_apply_cpu_idle_check(.None, .Some("probe unavailable"), 10.0f64, mut w_unavail)
+    assert pct_unavail == 0.0f64 && w_unavail.len() == 1u64 && w_unavail[0u64] == "probe unavailable"
+
+    let w_fallback: Vec<str> = Vec.new<str>()
+    let _ = bab_apply_cpu_idle_check(.None, .None, 10.0f64, mut w_fallback)
+    assert w_fallback.len() == 1u64
+
+    let w_zero: Vec<str> = Vec.new<str>()
+    let pct_zero: f64 = bab_apply_cpu_idle_check(.Some(0.0f64), .None, 10.0f64, mut w_zero)
+    assert pct_zero == 0.0f64 && w_zero.len() == 0u64
+
+    let w_high: Vec<str> = Vec.new<str>()
+    let pct_high: f64 = bab_apply_cpu_idle_check(.Some(15.0f64), .None, 10.0f64, mut w_high)
+    assert pct_high == 15.0f64 && w_high.len() == 1u64 && w_high[0u64].contains("exceeds")
+}
+
+test "bench_ab_probe_unknown_res_and_hide_hand_guard" {
+    // Unknown or zero framebuffer dimensions clear prior actual_gl_res and fail validation.
+    let out_z: BabRunSessionOut = bab_empty_session_out()
+    out_z.actual_gl_res = .Some("1920x1080")
+    bab_parse_probe_trial_payload("{\"gl_width\":0,\"gl_height\":0,\"frame_ns\":[8000000]}", "1920x1080", "", mut out_z)
+    assert out_z.actual_gl_res is .None
+    match out_z.err { .Some(e) => assert e.contains("invalid_resolution: actual null"), .None => assert false }
+
+    let out_n: BabRunSessionOut = bab_empty_session_out()
+    out_n.actual_gl_res = .Some("1920x1080")
+    bab_parse_probe_trial_payload("{\"gl_width\":null,\"gl_height\":null,\"frame_ns\":[8000000]}", "1920x1080", "", mut out_n)
+    assert out_n.actual_gl_res is .None
+    match out_n.err { .Some(e) => assert e.contains("invalid_resolution: actual null"), .None => assert false }
+
+    // Probe trials requesting --hide-hand require hand_hidden=true.
+    assert !bab_trial_stats_valid(BenchAbDriver.Probe, false, "1920x1080", 10u64, true, .Some("1920x1080"), .None, .Some(false), 10u64)
+    assert !bab_trial_stats_valid(BenchAbDriver.Probe, false, "1920x1080", 10u64, true, .Some("1920x1080"), .None, .None, 10u64)
+    assert bab_trial_stats_valid(BenchAbDriver.Probe, false, "1920x1080", 10u64, true, .Some("1920x1080"), .None, .Some(true), 10u64)
+    assert bab_trial_stats_valid(BenchAbDriver.Probe, false, "1920x1080", 10u64, false, .Some("1920x1080"), .None, .Some(false), 10u64)
+    assert bab_trial_stats_valid(BenchAbDriver.Marrow, true, "1920x1080", 10u64, true, .Some("1920x1080"), .Some(true), .None, 10u64)
+}

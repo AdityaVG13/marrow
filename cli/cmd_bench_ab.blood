@@ -5916,16 +5916,10 @@ priv fn bab_probe_conflicting_processes_with(
     (conflicts, ignored, .None)
 }
 
-priv fn bab_sample_win_cpu_ram(sample_ms: u64) -> (f64, f64, f64) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let pwsh: str = bab_find_pwsh()
-    let script_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
-    script_b.push_str(r##"$code = 'using System; using System.Runtime.InteropServices; public static class SysIdle { [DllImport("kernel32.dll")] public static extern bool GetSystemTimes(out long i, out long k, out long u); [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Auto)] public struct MEM { public uint len; public uint load; public ulong tPhys; public ulong aPhys; public ulong tPage; public ulong aPage; public ulong tVirt; public ulong aVirt; public ulong aExt; } [DllImport("kernel32.dll", CharSet=CharSet.Auto)] public static extern bool GlobalMemoryStatusEx(ref MEM m); }'; Add-Type -TypeDefinition $code; [long]$i1=0;[long]$k1=0;[long]$u1=0;[long]$i2=0;[long]$k2=0;[long]$u2=0; [void][SysIdle]::GetSystemTimes([ref]$i1,[ref]$k1,[ref]$u1); Start-Sleep -Milliseconds "##)
-    script_b.push_str(fmt_u64(sample_ms))
-    script_b.push_str(r##"; [void][SysIdle]::GetSystemTimes([ref]$i2,[ref]$k2,[ref]$u2); $di=[double]($i2-$i1); $dt=[double](($k2-$k1)+($u2-$u1)); $busy = if ($dt -gt 0) { [Math]::Min(100.0, [Math]::Max(0.0, (($dt-$di)/$dt)*100.0)) } else { 0.0 }; $m = New-Object SysIdle+MEM; $m.len = [uint32][System.Runtime.InteropServices.Marshal]::SizeOf($m); [void][SysIdle]::GlobalMemoryStatusEx([ref]$m); $bs = $busy.ToString('F2', [System.Globalization.CultureInfo]::InvariantCulture); Write-Output ($bs + '|' + $m.tPhys + '|' + $m.aPhys)"##)
-    let script: str = bytes_to_str_lossy(script_b)
-    let r: CmdResult = run_cmd_capture(pwsh, ["-NoProfile", "-NonInteractive", "-Command", script], "")
+priv fn bab_parse_win_cpu_ram_cmd(r: CmdResult) -> (Option<f64>, f64, f64, Option<str>) {
     if r.code != 0u8 {
-        return (0.0f64, 0.0f64, 0.0f64)
+        let snip: str = bab_cmd_err_snippet(r.stderr, r.stdout)
+        return (.None, 0.0f64, 0.0f64, .Some("Host CPU probe failed on Windows (exit ${r.code})${snip}."))
     }
     let lines: Vec<str> = doc_split_lines(r.stdout)
     let i: u64 = lines.len()
@@ -5934,13 +5928,47 @@ priv fn bab_sample_win_cpu_ram(sample_ms: u64) -> (f64, f64, f64) needs { std.sy
         let line: str = lines[i].trim().clone()
         let parts: Vec<str> = bab_split_byte(line, '|')
         if parts.len() == 3u64 {
-            let busy: f64 = parse_f64_opt(parts[0u64]) ?? 0.0f64
-            let tot_b: f64 = parse_f64_opt(parts[1u64]) ?? 0.0f64
-            let free_b: f64 = parse_f64_opt(parts[2u64]) ?? 0.0f64
-            return (busy, tot_b / (1024.0f64 * 1024.0f64), free_b / (1024.0f64 * 1024.0f64))
+            let cpu_s: str = parts[0u64].trim().clone()
+            let tot_opt: Option<f64> = parse_f64_opt(parts[1u64].trim().clone())
+            let free_opt: Option<f64> = parse_f64_opt(parts[2u64].trim().clone())
+            let (tot_b, free_b): (f64, f64) = match (tot_opt, free_opt) {
+                (.Some(tb), .Some(fb)) => {
+                    if std.f64.is_finite(tb) && tb >= 0.0f64 && std.f64.is_finite(fb) && fb >= 0.0f64 {
+                        (tb, fb)
+                    } else {
+                        continue
+                    }
+                },
+                _ => continue,
+            }
+            let tot_mb: f64 = tot_b / (1024.0f64 * 1024.0f64)
+            let free_mb: f64 = free_b / (1024.0f64 * 1024.0f64)
+            if cpu_s == "na" {
+                return (.None, tot_mb, free_mb, .Some("Host CPU probe on Windows reported unavailable CPU time or zero elapsed ticks."))
+            }
+            match parse_f64_opt(cpu_s) {
+                .Some(busy) => {
+                    if std.f64.is_finite(busy) && busy >= 0.0f64 && busy <= 100.0f64 {
+                        return (.Some(busy), tot_mb, free_mb, .None)
+                    }
+                    return (.None, tot_mb, free_mb, .Some("Host CPU probe on Windows returned out-of-range CPU utilization."))
+                },
+                .None => return (.None, tot_mb, free_mb, .Some("Host CPU probe on Windows returned unparseable CPU utilization.")),
+            }
         }
     }
-    (0.0f64, 0.0f64, 0.0f64)
+    (.None, 0.0f64, 0.0f64, .Some("Host CPU probe on Windows returned no sample output."))
+}
+
+priv fn bab_sample_win_cpu_ram(sample_ms: u64) -> (Option<f64>, f64, f64, Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let pwsh: str = bab_find_pwsh()
+    let script_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    script_b.push_str(r##"$code = 'using System; using System.Runtime.InteropServices; public static class SysIdle { [DllImport("kernel32.dll")] public static extern bool GetSystemTimes(out long i, out long k, out long u); [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Auto)] public struct MEM { public uint len; public uint load; public ulong tPhys; public ulong aPhys; public ulong tPage; public ulong aPage; public ulong tVirt; public ulong aVirt; public ulong aExt; } [DllImport("kernel32.dll", CharSet=CharSet.Auto)] public static extern bool GlobalMemoryStatusEx(ref MEM m); }'; Add-Type -TypeDefinition $code; [long]$i1=0;[long]$k1=0;[long]$u1=0;[long]$i2=0;[long]$k2=0;[long]$u2=0; $ok1=[SysIdle]::GetSystemTimes([ref]$i1,[ref]$k1,[ref]$u1); Start-Sleep -Milliseconds "##)
+    script_b.push_str(fmt_u64(sample_ms))
+    script_b.push_str(r##"; $ok2=[SysIdle]::GetSystemTimes([ref]$i2,[ref]$k2,[ref]$u2); $di=[double]($i2-$i1); $dt=[double](($k2-$k1)+($u2-$u1)); $bs = if ($ok1 -and $ok2 -and $dt -gt 0) { ([Math]::Min(100.0, [Math]::Max(0.0, (($dt-$di)/$dt)*100.0))).ToString('F2', [System.Globalization.CultureInfo]::InvariantCulture) } else { 'na' }; $m = New-Object SysIdle+MEM; $m.len = [uint32][System.Runtime.InteropServices.Marshal]::SizeOf($m); [void][SysIdle]::GlobalMemoryStatusEx([ref]$m); Write-Output ($bs + '|' + $m.tPhys + '|' + $m.aPhys)"##)
+    let script: str = bytes_to_str_lossy(script_b)
+    let r: CmdResult = run_cmd_capture(pwsh, ["-NoProfile", "-NonInteractive", "-Command", script], "")
+    bab_parse_win_cpu_ram_cmd(r)
 }
 
 priv fn bab_parse_linux_proc_stat() -> Option<(u64, u64)> needs { std.sys.Fs } {
@@ -6032,42 +6060,54 @@ priv fn bab_parse_linux_meminfo_mb() -> (f64, f64) needs { std.sys.Fs } {
     (total_kb.to_f64() / 1024.0f64, use_free.to_f64() / 1024.0f64)
 }
 
-priv fn bab_sample_macos_cpu_ram(sample_ms: u64) -> (f64, f64, f64) needs { std.sys.Clock, std.sys.Process } {
+priv fn bab_parse_macos_top_cpu(r: CmdResult) -> (Option<f64>, Option<str>) {
+    if r.code != 0u8 {
+        let snip: str = bab_cmd_err_snippet(r.stderr, r.stdout)
+        return (.None, .Some("Host CPU probe failed on macOS via top (exit ${r.code})${snip}."))
+    }
+    let lines: Vec<str> = doc_split_lines(r.stdout)
+    let i: u64 = lines.len()
+    while i > 0u64 {
+        i -= 1u64
+        let line: str = lines[i].trim().clone()
+        if line.starts_with("CPU usage:") {
+            match bab_find_substr(line, "% idle", 0u64) {
+                .Some(end) => {
+                    let s: u64 = end
+                    while s > 0u64 {
+                        let c: u8 = line.byte(s - 1u64)
+                        if (c >= '0' && c <= '9') || c == '.' {
+                            s -= 1u64
+                        } else {
+                            break
+                        }
+                    }
+                    if s < end {
+                        match parse_f64_opt(line[s..end].clone()) {
+                            .Some(idle_pct) => {
+                                if std.f64.is_finite(idle_pct) && idle_pct >= 0.0f64 && idle_pct <= 100.0f64 {
+                                    return (.Some(bab_clamp_f64(100.0f64 - idle_pct, 0.0f64, 100.0f64)), .None)
+                                }
+                            },
+                            .None => (),
+                        }
+                    }
+                    return (.None, .Some("Host CPU probe on macOS returned unparseable CPU usage from top."))
+                },
+                .None => return (.None, .Some("Host CPU probe on macOS returned unparseable CPU usage from top.")),
+            }
+        }
+    }
+    (.None, .Some("Host CPU probe on macOS returned no CPU usage line from top."))
+}
+
+priv fn bab_sample_macos_cpu_ram(sample_ms: u64) -> (Option<f64>, f64, f64, Option<str>) needs { std.sys.Clock, std.sys.Process } {
     let sec: u64 = if sample_ms >= 1000u64 { sample_ms / 1000u64 } else { 1u64 }
     let top_res: CmdResult = run_cmd_capture("top", ["-l", "2", "-n", "0", "-s", fmt_u64(sec)], "")
     if sample_ms < 1000u64 {
         std.sys.Clock.sleep(std.time.millis(sample_ms.to_i64()))
     }
-    let busy: f64 = 0.0f64
-    if top_res.code == 0u8 {
-        let lines: Vec<str> = doc_split_lines(top_res.stdout)
-        let i: u64 = lines.len()
-        while i > 0u64 {
-            i -= 1u64
-            let line: str = lines[i].trim().clone()
-            if line.starts_with("CPU usage:") {
-                match bab_find_substr(line, "% idle", 0u64) {
-                    .Some(end) => {
-                        let s: u64 = end
-                        while s > 0u64 {
-                            let c: u8 = line.byte(s - 1u64)
-                            if (c >= '0' && c <= '9') || c == '.' {
-                                s -= 1u64
-                            } else {
-                                break
-                            }
-                        }
-                        if s < end {
-                            let idle_pct: f64 = parse_f64_opt(line[s..end].clone()) ?? 0.0f64
-                            busy = bab_clamp_f64(100.0f64 - idle_pct, 0.0f64, 100.0f64)
-                        }
-                    },
-                    .None => (),
-                }
-                break
-            }
-        }
-    }
+    let (busy_opt, cpu_err): (Option<f64>, Option<str>) = bab_parse_macos_top_cpu(top_res)
     let total_mb: f64 = 0.0f64
     let sys_res: CmdResult = run_cmd_capture("sysctl", ["-n", "hw.memsize"], "")
     if sys_res.code != 0u8 || sys_res.stdout.trim().len() == 0u64 {
@@ -6117,7 +6157,7 @@ priv fn bab_sample_macos_cpu_ram(sample_ms: u64) -> (f64, f64, f64) needs { std.
         }
         free_mb = (free_pages.to_f64() * page_sz.to_f64()) / (1024.0f64 * 1024.0f64)
     }
-    (busy, total_mb, free_mb)
+    (busy_opt, total_mb, free_mb, move cpu_err)
 }
 
 priv fn bab_probe_nvidia_gpu() -> (Option<f64>, Option<f64>, Option<f64>) needs { std.sys.Process } {
@@ -6252,6 +6292,44 @@ pub fn bench_ab_sample_idle_state(
     bench_ab_sample_idle_state_with(sample_ms_raw, max_cpu_pct, max_gpu_pct, empty.view_of(), false)
 }
 
+priv fn bab_compute_linux_cpu_busy(t0: Option<(u64, u64)>, t1: Option<(u64, u64)>) -> (Option<f64>, Option<str>) {
+    match (t0, t1) {
+        (.Some((i0, a0)), .Some((i1, a1))) => {
+            if a1 <= a0 {
+                return (.None, .Some("Host CPU probe on Linux observed zero elapsed ticks in /proc/stat."))
+            }
+            let di: f64 = if i1 >= i0 { (i1 - i0).to_f64() } else { 0.0f64 }
+            let dt: f64 = (a1 - a0).to_f64()
+            (.Some(bab_clamp_f64(((dt - di) / dt) * 100.0f64, 0.0f64, 100.0f64)), .None)
+        },
+        _ => (.None, .Some("Host CPU probe on Linux failed to read /proc/stat counters.")),
+    }
+}
+
+priv fn bab_apply_cpu_idle_check(
+    cpu_opt: Option<f64>,
+    cpu_err: Option<str>,
+    max_cpu_pct: f64,
+    mut warnings: Vec<str>,
+) -> f64 {
+    match cpu_opt {
+        .Some(raw) => {
+            let pct: f64 = bab_clamp_f64(raw, 0.0f64, 100.0f64)
+            if pct > max_cpu_pct {
+                warnings.push("Host CPU utilization ${fmt_f64_n(pct, 1u8)}% exceeds ${bab_fmt_f64_trim(max_cpu_pct, 2u8)}% idle threshold.")
+            }
+            pct
+        },
+        .None => {
+            match cpu_err {
+                .Some(msg) => warnings.push(msg.clone()),
+                .None => warnings.push("Host CPU utilization unavailable; cannot verify idle state."),
+            }
+            0.0f64
+        },
+    }
+}
+
 /// Samples host CPU, RAM, GPU, macOS thermal pressure, and conflicting processes,
 /// applying explicit opt-in low-CPU (`<= 0.5%`) daemon filters while recording every
 /// ignored process transparently in `BenchAbIdleSample.ignored_processes`.
@@ -6278,7 +6356,7 @@ pub fn bench_ab_sample_idle_state_with(
         .None
     }
     let posix_t0_ns: u64 = if take_posix_delta { std.sys.Clock.now() } else { 0u64 }
-    let (cpu_raw, total_mb, free_mb): (f64, f64, f64) = if win {
+    let (cpu_opt, total_mb, free_mb, cpu_err): (Option<f64>, f64, f64, Option<str>) = if win {
         bab_sample_win_cpu_ram(sample_ms)
     } else if is_macos() {
         bab_sample_macos_cpu_ram(sample_ms)
@@ -6286,16 +6364,9 @@ pub fn bench_ab_sample_idle_state_with(
         let t0: Option<(u64, u64)> = bab_parse_linux_proc_stat()
         std.sys.Clock.sleep(std.time.millis(sample_ms.to_i64()))
         let t1: Option<(u64, u64)> = bab_parse_linux_proc_stat()
-        let busy: f64 = match (t0, t1) {
-            (.Some((i0, a0)), .Some((i1, a1))) => {
-                let di: f64 = if i1 >= i0 { (i1 - i0).to_f64() } else { 0.0f64 }
-                let dt: f64 = if a1 >= a0 { (a1 - a0).to_f64() } else { 0.0f64 }
-                if dt > 0.0f64 { bab_clamp_f64(((dt - di) / dt) * 100.0f64, 0.0f64, 100.0f64) } else { 0.0f64 }
-            },
-            _ => 0.0f64,
-        }
+        let (busy_opt, lerr): (Option<f64>, Option<str>) = bab_compute_linux_cpu_busy(t0, t1)
         let (tm, fm): (f64, f64) = bab_parse_linux_meminfo_mb()
-        (busy, tm, fm)
+        (busy_opt, tm, fm, move lerr)
     }
     let posix_elapsed_ns: u64 = 0u64
     let posix_r1: Option<CmdResult> = .None
@@ -6314,7 +6385,6 @@ pub fn bench_ab_sample_idle_state_with(
         }
         posix_r1 = .Some(bab_run_ps_capture(bab_posix_ps_args(true)))
     }
-    let cpu_busy_pct: f64 = bab_clamp_f64(cpu_raw, 0.0f64, 100.0f64)
     let used_mb: f64 = if total_mb > free_mb { total_mb - free_mb } else { 0.0f64 }
     let used_pct: f64 = if total_mb > 0.0f64 { (used_mb / total_mb) * 100.0f64 } else { 0.0f64 }
     let (gpu_util, gpu_temp, gpu_clock): (Option<f64>, Option<f64>, Option<f64>) = bab_probe_nvidia_gpu()
@@ -6328,9 +6398,7 @@ pub fn bench_ab_sample_idle_state_with(
         posix_elapsed_ns,
     )
     let warnings: Vec<str> = Vec.new<str>()
-    if cpu_busy_pct > max_cpu_pct {
-        warnings.push("Host CPU utilization ${fmt_f64_n(cpu_busy_pct, 1u8)}% exceeds ${bab_fmt_f64_trim(max_cpu_pct, 2u8)}% idle threshold.")
-    }
+    let cpu_busy_pct: f64 = bab_apply_cpu_idle_check(cpu_opt, cpu_err, max_cpu_pct, mut warnings)
     match gpu_util {
         .Some(gu) => {
             if gu > max_gpu_pct {
@@ -8743,6 +8811,49 @@ priv fn bab_marrow_wait_hud_frames(deadline_ns: u64) -> Result<(), str> needs { 
     }
 }
 
+priv fn bab_marrow_wait_frames_ok(
+    stage: str,
+    frames: u32,
+    max_wait_ms: u32,
+    timeout_ms: u32,
+) -> Result<(), str> needs { BabAgentHttp } {
+    match BabAgentHttp.wait_frames(frames, max_wait_ms, timeout_ms) {
+        .Ok(resp) => {
+            if resp.status != 200u32 {
+                .Err("${stage} POST /wait failed: HTTP ${resp.status}")
+            } else {
+                .Ok(())
+            }
+        },
+        .Err(e) => .Err("${stage} POST /wait failed: ${e}"),
+    }
+}
+
+priv fn bab_marrow_wait_warmup(warmup_frames: u32) -> Result<(), str> needs { BabAgentHttp } {
+    bab_marrow_wait_frames_ok("warmup", warmup_frames, 60000u32, 65000u32)
+}
+
+priv fn bab_marrow_wait_and_sample_frame(frame_idx: u32, mut out: BabRunSessionOut) -> Result<(), str> needs { BabAgentHttp } {
+    bab_marrow_wait_frames_ok("frame ${frame_idx}", 1u32, 15000u32, 20000u32)?
+    match BabAgentHttp.request("GET", "/bench", "", 15000u32) {
+        .Ok(br) => {
+            if br.status == 200u32 {
+                let bc: std.json.Cursor = std.json.Cursor.new(br.body.view_of())
+                match bab_cur_opt_f64(bc, "frame_ms") {
+                    .Some(fm) => if fm > 0.0f64 { out.frame_deltas_ns.push(fm * 1000000.0f64) },
+                    .None => (),
+                }
+                match bab_cur_opt_f64(bc, "draw_calls") {
+                    .Some(dc) => { out.draw_calls = .Some(dc) },
+                    .None => (),
+                }
+            }
+        },
+        .Err(_) => (),
+    }
+    .Ok(())
+}
+
 priv fn bab_marrow_read_hud_hidden(stage: str, deadline_ns: u64) -> Result<bool, str> needs { BabAgentHttp, std.sys.Clock } {
     let resp: HttpResp = match bab_marrow_expect_http_ok("GET", "/state", "", BAB_HIDE_HUD_STATE_TIMEOUT_MS, deadline_ns) {
         .Ok(r) => move r,
@@ -8968,45 +9079,33 @@ priv fn bab_run_marrow_session(
         }
     }
 
-    match bab_agent_http(ctrl, "POST", "/wait", "{\"frames\":${opts.warmup},\"timeout_ms\":60000}", 65000u32) {
+    let measure_res: Result<(), str> = provide { BabLiveAgentHttp(ctrl.port, ctrl.token.clone(), deadline_ns) } {
+        let res: Result<(), str> = bab_marrow_wait_warmup(opts.warmup)
+        if res is .Ok(_) {
+            let f: u32 = 0u32
+            while f < opts.frames {
+                match bab_marrow_wait_and_sample_frame(f, mut out) {
+                    .Ok(_) => (),
+                    .Err(e) => {
+                        res = .Err(move e)
+                        break
+                    },
+                }
+                if f % 30u32 == 0u32 {
+                    bab_record_rss(cpid, mut out.rss_steady_mb, mut out.rss_peak_mb)
+                }
+                f += 1u32
+            }
+        }
+        res
+    }
+    match measure_res {
         .Ok(_) => (),
         .Err(e) => {
             let _rc: u8 = bab_terminate_child(move child, self_pid)
-            out.err = .Some(e)
+            out.err = .Some(move e)
             return out
         },
-    }
-
-    let f: u32 = 0u32
-    while f < opts.frames {
-        match bab_agent_http(ctrl, "POST", "/wait", "{\"frames\":1,\"timeout_ms\":15000}", 20000u32) {
-            .Ok(_) => (),
-            .Err(e) => {
-                let _rc: u8 = bab_terminate_child(move child, self_pid)
-                out.err = .Some(e)
-                return out
-            },
-        }
-        match bab_agent_http(ctrl, "GET", "/bench", "", 15000u32) {
-            .Ok(br) => {
-                if br.status == 200u32 {
-                    let bc: std.json.Cursor = std.json.Cursor.new(br.body.view_of())
-                    match bab_cur_opt_f64(bc, "frame_ms") {
-                        .Some(fm) => if fm > 0.0f64 { out.frame_deltas_ns.push(fm * 1000000.0f64) },
-                        .None => (),
-                    }
-                    match bab_cur_opt_f64(bc, "draw_calls") {
-                        .Some(dc) => { out.draw_calls = .Some(dc) },
-                        .None => (),
-                    }
-                }
-            },
-            .Err(_) => (),
-        }
-        if f % 30u32 == 0u32 {
-            bab_record_rss(cpid, mut out.rss_steady_mb, mut out.rss_peak_mb)
-        }
-        f += 1u32
     }
     bab_record_rss(cpid, mut out.rss_steady_mb, mut out.rss_peak_mb)
 
@@ -9105,9 +9204,9 @@ priv fn bab_parse_probe_trial_payload(
 
     let raw: [u8] = probe_txt
     let pc: std.json.Cursor = std.json.Cursor.new(raw)
-    match (bab_cur_opt_u64(pc, "gl_width"), bab_cur_opt_u64(pc, "gl_height")) {
-        (.Some(gw), .Some(gh)) => { out.actual_gl_res = .Some("${gw}x${gh}") },
-        _ => (),
+    out.actual_gl_res = match (bab_cur_opt_u64(pc, "gl_width"), bab_cur_opt_u64(pc, "gl_height")) {
+        (.Some(gw), .Some(gh)) => if gw > 0u64 && gh > 0u64 { .Some("${gw}x${gh}") } else { .None },
+        _ => .None,
     }
     if out.actual_gl_res != .Some(requested_res.clone()) {
         let act: str = match out.actual_gl_res { .Some(s) => s.clone(), .None => "null" }
@@ -9330,6 +9429,24 @@ priv fn bab_rewrite_jvm_clot_arg(argv: [str], effective_clot_path: str) -> Vec<s
         out.push("-Dmarrow.clot=${effective_clot_path}")
     }
     out
+}
+
+priv fn bab_trial_stats_valid(
+    driver: BenchAbDriver,
+    requires_native_active: bool,
+    requested_res: str,
+    min_frames: u64,
+    hide_hand: bool,
+    actual_gl_res: Option<str>,
+    native_active: Option<bool>,
+    hand_hidden: Option<bool>,
+    frame_count: u64,
+) -> bool {
+    let hand_ok: bool = driver != BenchAbDriver.Probe || !hide_hand || hand_hidden == .Some(true)
+    actual_gl_res == .Some(requested_res.clone())
+        && (!requires_native_active || native_active == .Some(true))
+        && frame_count >= min_frames
+        && hand_ok
 }
 
 priv fn bab_run_single_trial(
@@ -9698,9 +9815,17 @@ priv fn bab_run_single_trial_pinned(
                                             .Err(ae) => warnings.push("Failed to archive verify.png for ${item.tag}: ${ae}"),
                                         }
                                     }
-                                    let valid: bool = tr.actual_gl_res == .Some(item.resolution.clone())
-                                        && (!arm.requires_native_active || tr.native_active == .Some(true))
-                                        && stats.count >= opts.frames.to_u64()
+                                    let valid: bool = bab_trial_stats_valid(
+                                        arm.driver,
+                                        arm.requires_native_active,
+                                        item.resolution,
+                                        opts.frames.to_u64(),
+                                        opts.hide_hand,
+                                        bab_clone_opt_str(tr.actual_gl_res),
+                                        tr.native_active,
+                                        tr.hand_hidden,
+                                        stats.count,
+                                    )
                                     if valid {
                                         tr.status = "ok"
                                         tr.error = .None
@@ -9708,7 +9833,9 @@ priv fn bab_run_single_trial_pinned(
                                         tr.status = "invalid"
                                         let ar: str = match tr.actual_gl_res { .Some(s) => s.clone(), .None => "null" }
                                         let ns: str = match tr.native_active { .Some(true) => "true", .Some(false) => "false", .None => "null" }
-                                        tr.error = .Some("Validation failed (res=${ar}, native=${ns}, frames=${stats.count})")
+                                        let hs: str = match tr.hand_hidden { .Some(true) => "true", .Some(false) => "false", .None => "null" }
+                                        let hand_sfx: str = if arm.driver == BenchAbDriver.Probe && opts.hide_hand { ", hand_hidden=${hs}" } else { "" }
+                                        tr.error = .Some("Validation failed (res=${ar}, native=${ns}, frames=${stats.count}${hand_sfx})")
                                     }
                                 },
                                 .Err(se) => { fail_err = .Some(move se) },
@@ -10194,9 +10321,74 @@ priv fn bab_load_resume_checkpoint_with_clot(
     .Ok(move rstate)
 }
 
+priv fn bab_read_protocol_u64(raw_json: str, key: str) -> Option<u64> {
+    let raw: [u8] = raw_json
+    let root: std.json.Cursor = std.json.Cursor.new(raw)
+    try {
+        match root.get_field("protocol")? {
+            .Some(pc) => if pc.kind()? == std.json.Kind.Object { bab_cur_opt_u64(pc, key) } else { .None },
+            .None => .None,
+        }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn bab_check_resume_protocol_settings(
+    raw_json: str,
+    warmup_frames: u32,
+    measured_frames: u32,
+    heap_mb: u32,
+) -> Result<(), str> {
+    let got_warmup: u64 = match bab_read_protocol_u64(raw_json, "warmup_frames") {
+        .Some(v) => v,
+        .None => return .Err("Resume checkpoint protocol.warmup_frames must be a non-negative integer (expected ${warmup_frames})."),
+    }
+    if got_warmup != warmup_frames.to_u64() {
+        return .Err("Resume checkpoint --warmup mismatch: checkpoint is ${got_warmup}, expected ${warmup_frames}.")
+    }
+    let got_frames: u64 = match bab_read_protocol_u64(raw_json, "measured_frames") {
+        .Some(v) => v,
+        .None => return .Err("Resume checkpoint protocol.measured_frames must be a positive integer (expected ${measured_frames})."),
+    }
+    if got_frames != measured_frames.to_u64() {
+        return .Err("Resume checkpoint --frames mismatch: checkpoint is ${got_frames}, expected ${measured_frames}.")
+    }
+    let got_heap: u64 = match bab_read_protocol_u64(raw_json, "heap_mb") {
+        .Some(v) => v,
+        .None => return .Err("Resume checkpoint protocol.heap_mb must be a positive integer (expected ${heap_mb})."),
+    }
+    if got_heap != heap_mb.to_u64() {
+        return .Err("Resume checkpoint --heap-mb mismatch: checkpoint is ${got_heap}, expected ${heap_mb}.")
+    }
+    .Ok(())
+}
+
+priv fn bab_load_resume_checkpoint_with_protocol(
+    raw_json: str,
+    expect: BenchAbResumeExpect,
+    warmup_frames: u32,
+    measured_frames: u32,
+    heap_mb: u32,
+    has_default_clot_expect: bool,
+    default_clot_sha256: Option<str>,
+    schedule: [BenchAbScheduleItem],
+) -> Result<BenchAbResumeState, str> {
+    let rstate: BenchAbResumeState = bab_load_resume_checkpoint_with_clot(
+        raw_json,
+        expect,
+        has_default_clot_expect,
+        default_clot_sha256,
+        schedule,
+    )?
+    bab_check_resume_protocol_settings(raw_json, warmup_frames, measured_frames, heap_mb)?
+    .Ok(move rstate)
+}
+
 /// Validates and loads a `--resume` partial checkpoint JSON against `expect` and `schedule`.
 /// Checks schema, `status == "partial"`, machine, resolutions, arms, runs, display scale,
-/// render distance, cloud toggle, exact scheduled cells, and trial indices.
+/// render distance, cloud toggle, HUD/hand flags, exact scheduled cells, trial indices,
+/// and retained `ok` trial frame counts against `protocol.measured_frames`.
 /// Retains only `status == "ok"` trials so failed trials (and legacy Marrow cells with missing
 /// `marrow.clot` state when no pack is active) are cleanly re-executed.
 pub fn bench_ab_load_resume_checkpoint(
@@ -10250,6 +10442,13 @@ pub fn bench_ab_load_resume_checkpoint(
     }
     if rec.protocol.hide_hand != expect.hide_hand {
         return .Err("Resume checkpoint --hide-hand mismatch: checkpoint is ${rec.protocol.hide_hand}, expected ${expect.hide_hand}.")
+    }
+    let min_frames: u64 = match bab_read_protocol_u64(raw_json, "measured_frames") {
+        .Some(v) => v,
+        .None => return .Err("Resume checkpoint protocol.measured_frames must be a positive integer."),
+    }
+    if min_frames == 0u64 {
+        return .Err("Resume checkpoint protocol.measured_frames must be >= 1.")
     }
     let exp_trials_u64: u64 = schedule.len()
     if rec.expected_trials != .Some(exp_trials_u64) {
@@ -10340,6 +10539,9 @@ pub fn bench_ab_load_resume_checkpoint(
                 if spec.requires_native_active && tr.native_active != .Some(true) {
                     let an: str = bench_ab_arm_name(entry.arm)
                     return .Err("Resume checkpoint arms[${ci}].trials[${ti}] for Marrow arm ${an} is ok without native_active=true.")
+                }
+                if tr.frame_count < min_frames {
+                    return .Err("Resume checkpoint arms[${ci}].trials[${ti}] is ok but frame_count (${tr.frame_count}) is below requested --frames (${min_frames}).")
                 }
                 ok_trials.push(move tr)
                 raw_ok_total += 1u64
@@ -10443,13 +10645,16 @@ priv fn bab_find_or_add_cell(mut cells: Vec<BabCellBucket>, item: BenchAbSchedul
     idx
 }
 
-priv fn bab_cell_has_ok_trial(cells: Vec<BabCellBucket>, item: BenchAbScheduleItem) -> bool {
+priv fn bab_cell_has_ok_trial(cells: Vec<BabCellBucket>, item: BenchAbScheduleItem, min_frames: u64) -> bool {
     let key: str = bab_cell_key(item.arm, item.resolution, bab_clone_opt_str(item.shader_pack))
     match bab_find_cell_by_key(cells, key) {
         .Some(cidx) => {
             let ti: u64 = 0u64
             while ti < cells[cidx].trials.len() {
-                if cells[cidx].trials[ti].trial_index == item.trial_index && cells[cidx].trials[ti].status == "ok" {
+                if cells[cidx].trials[ti].trial_index == item.trial_index
+                    && cells[cidx].trials[ti].status == "ok"
+                    && cells[cidx].trials[ti].frame_count >= min_frames
+                {
                     return true
                 }
                 ti += 1u64
@@ -10786,9 +10991,12 @@ priv fn bab_execute_run_with(
                 arm_b_clot_sha256: bab_clone_opt_str(pinned_arm_b_clot)
             }
             let has_marrow_pin: bool = pinned_marrow_clot is .Some(_)
-            let rstate: BenchAbResumeState = match bab_load_resume_checkpoint_with_clot(
+            let rstate: BenchAbResumeState = match bab_load_resume_checkpoint_with_protocol(
                 raw_partial,
                 expect,
+                opts.warmup,
+                opts.frames,
+                opts.heap_mb,
                 has_marrow_pin,
                 bab_clone_opt_str(pinned_marrow_clot),
                 schedule.view_of(),
@@ -10925,7 +11133,7 @@ priv fn bab_execute_run_with(
     let si: u64 = 0u64
     while si < schedule.len() {
         let item: BenchAbScheduleItem = schedule[si]
-        if bab_cell_has_ok_trial(cells, item) {
+        if bab_cell_has_ok_trial(cells, item, opts.frames.to_u64()) {
             if !opts.as_json {
                 out_line("[bench-ab] [${item.schedule_index + 1u32}/${schedule.len()}] Skipping completed ${item.tag} (--resume)")
             }

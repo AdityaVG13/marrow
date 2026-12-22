@@ -976,19 +976,75 @@ public final class NativeE2eTest {
     }
 
     private static void exec(List<String> cmd, Path cwd, Map<String, String> env) throws Exception {
-        ProcessBuilder pb = new ProcessBuilder(cmd);
-        pb.directory(cwd.toFile());
-        pb.redirectErrorStream(true);
-        pb.environment().putAll(env);
-        Process p = pb.start();
-        String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-        boolean done = p.waitFor(120, TimeUnit.SECONDS);
-        if (!done) {
-            p.destroyForcibly();
-            throw new RuntimeException("command timed out: " + cmd);
+        exec(cmd, cwd, env, 120_000L);
+    }
+
+    private static void exec(List<String> cmd, Path cwd, Map<String, String> env, long timeoutMs) throws Exception {
+        Path outFile = Files.createTempFile("marrow-native-e2e-exec-", ".log");
+        try {
+            ProcessBuilder pb = new ProcessBuilder(cmd);
+            pb.directory(cwd.toFile());
+            pb.redirectErrorStream(true);
+            pb.redirectOutput(ProcessBuilder.Redirect.to(outFile.toFile()));
+            pb.environment().putAll(env);
+            Process p = pb.start();
+            boolean done;
+            try {
+                done = p.waitFor(timeoutMs, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException ie) {
+                terminateAndReap(p);
+                Thread.currentThread().interrupt();
+                throw ie;
+            }
+            if (!done) {
+                terminateAndReap(p);
+                String out = readOutputQuietly(outFile);
+                String suffix = out.isEmpty() ? "" : "\n" + out;
+                throw new RuntimeException("command timed out: " + cmd + suffix);
+            }
+            String out = readOutputQuietly(outFile);
+            if (p.exitValue() != 0) {
+                throw new RuntimeException("command failed (" + p.exitValue() + "): " + String.join(" ", cmd) + "\n" + out);
+            }
+        } finally {
+            try {
+                Files.deleteIfExists(outFile);
+            } catch (IOException ignored) {
+            }
         }
-        if (p.exitValue() != 0) {
-            throw new RuntimeException("command failed (" + p.exitValue() + "): " + String.join(" ", cmd) + "\n" + out);
+    }
+
+    private static void terminateAndReap(Process p) {
+        try {
+            p.descendants().forEach(ProcessHandle::destroyForcibly);
+        } catch (UnsupportedOperationException ignored) {
+        }
+        p.destroyForcibly();
+        boolean interrupted = false;
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        while (p.isAlive()) {
+            long rem = deadline - System.nanoTime();
+            if (rem <= 0L) {
+                break;
+            }
+            try {
+                if (p.waitFor(rem, TimeUnit.NANOSECONDS)) {
+                    break;
+                }
+            } catch (InterruptedException ie) {
+                interrupted = true;
+            }
+        }
+        if (interrupted) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private static String readOutputQuietly(Path outFile) {
+        try {
+            return new String(Files.readAllBytes(outFile), StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            return "<failed to read output: " + e.getMessage() + ">";
         }
     }
 
