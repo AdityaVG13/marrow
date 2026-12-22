@@ -95,6 +95,27 @@ function parseQueryParams(routePath: string): URLSearchParams {
   return new URLSearchParams();
 }
 
+interface ParsedApiQuery {
+  pkg: string | null;
+  tier: number | null;
+}
+
+function parseApiQuery(rawPath: string): ParsedApiQuery {
+  const params = parseQueryParams(rawPath);
+  const rawPkg = params.get("pkg");
+  const pkg = rawPkg !== null && rawPkg.trim() !== "" ? rawPkg : null;
+  const rawTier = params.get("tier");
+  const trimmedTier = rawTier !== null ? rawTier.trim() : "";
+  let tier: number | null = null;
+  if (trimmedTier !== "") {
+    const parsedTier = Number(trimmedTier);
+    if (Number.isInteger(parsedTier) && parsedTier >= 0 && parsedTier <= 7) {
+      tier = parsedTier;
+    }
+  }
+  return { pkg, tier };
+}
+
 interface InitialApiSelection {
   pkg: string;
   selectedTier: number | null;
@@ -123,9 +144,7 @@ function resolveInitialApiSelection(routePath: string, routeHash: string): Initi
     }
   }
 
-  const params = parseQueryParams(routePath);
-  const qPkg = params.get("pkg");
-  const qTier = params.get("tier");
+  const { pkg: qPkg, tier: qTier } = parseApiQuery(routePath);
   let pkg = "marrow";
   let selectedTier: number | null = null;
   let activeTier: number | null = null;
@@ -139,15 +158,12 @@ function resolveInitialApiSelection(routePath: string, routeHash: string): Initi
     activeTier = meta.tier;
   }
 
-  if (qTier !== null && qTier.trim() !== "") {
-    const parsedTier = Number(qTier);
-    if (Number.isInteger(parsedTier) && parsedTier >= 0 && parsedTier <= 7) {
-      selectedTier = parsedTier;
-      expandedTiers[parsedTier] = true;
-      activeTier = parsedTier;
-      if (!qPkg) {
-        pkg = "all";
-      }
+  if (qTier !== null) {
+    selectedTier = qTier;
+    expandedTiers[qTier] = true;
+    activeTier = qTier;
+    if (!qPkg) {
+      pkg = "all";
     }
   }
 
@@ -470,7 +486,12 @@ export function ApiPage() {
     } catch {
       // Ignore storage errors.
     }
-    if (document.documentElement.getAttribute("data-api-pending") === "1") {
+    const win = window as Window & { __marrowApiPending?: { release?: () => void } };
+    if (win.__marrowApiPending) {
+      win.__marrowApiPending.release?.();
+      delete win.__marrowApiPending;
+    }
+    if (document.documentElement.hasAttribute("data-api-pending")) {
       document.documentElement.removeAttribute("data-api-pending");
     }
   }, [initialSelection.activeTier]);
@@ -529,9 +550,7 @@ export function ApiPage() {
         }
       }
 
-      const params = parseQueryParams(rawPath);
-      const qPkg = params.get("pkg");
-      const qTier = params.get("tier");
+      const { pkg: qPkg, tier: qTier } = parseApiQuery(rawPath);
 
       if (!targetId && qPkg === null && qTier === null) {
         setPkg("marrow");
@@ -547,6 +566,9 @@ export function ApiPage() {
         if (!preserveQuery) setQuery("");
         setPendingTargetId(null);
         setMissingAnchorId(null);
+        if (qTier === null) {
+          setSelectedTier(null);
+        }
       } else if (qPkg && PKG_BY_NAME.has(qPkg)) {
         const meta = PKG_BY_NAME.get(qPkg)!;
         setPkg(meta.pkg);
@@ -560,15 +582,12 @@ export function ApiPage() {
         }
       }
 
-      if (qTier !== null && qTier.trim() !== "") {
-        const parsedTier = Number(qTier);
-        if (Number.isInteger(parsedTier) && parsedTier >= 0 && parsedTier <= 7) {
-          setSelectedTier(parsedTier);
-          expandTier(parsedTier);
-          setMissingAnchorId(null);
-          if (!qPkg) {
-            setPkg("all");
-          }
+      if (qTier !== null) {
+        setSelectedTier(qTier);
+        expandTier(qTier);
+        setMissingAnchorId(null);
+        if (!qPkg) {
+          setPkg("all");
         }
       }
     },

@@ -23,21 +23,53 @@ const LCP_HERO_IMAGE = HERO_SLIDES[0]?.src ?? DEFAULT_OG_IMAGE;
 // React 19 renderToString hoists <link rel="preload" as="image"> for every eager <img>.
 const IMAGE_PRELOAD_LINK_RE = /<link\b(?=[^>]*\brel=["']preload["'])(?=[^>]*\bas=["']image["'])[^>]*\/?>/gi;
 const ROOT_PLACEHOLDER = '<div id="root"><!--app-html--></div>';
-// Runs before <body> parses on /api/index.html so non-default deep links (?pkg=..., ?tier=...,
-// or #otherPkg:...) keep <main> and <footer> hidden until ApiPage mounts with that selection.
+const API_PENDING_TIMEOUT_MS = 3000;
+// Runs before <script type="module"> and <body> parse on /api/index.html so non-default deep links
+// (?pkg=..., ?tier=..., or #otherPkg:...) keep <main> and <footer> hidden until ApiPage mounts,
+// while always releasing on entry/chunk load failure or once API_PENDING_TIMEOUT_MS elapses.
 const API_PENDING_BOOT_SCRIPT = [
-  "(function(){try{",
-  'var p=new URLSearchParams(window.location.search);',
-  'var k=p.get("pkg");',
-  'var t=p.get("tier");',
-  'var h=window.location.hash?window.location.hash.slice(1):"";',
+  "(function(){var d=document.documentElement,k='__marrowApiPending',s=null;try{",
+  "var p=new URLSearchParams(window.location.search);",
+  "var g=p.get('pkg'),t=p.get('tier');",
+  "var h=window.location.hash?window.location.hash.slice(1):'';",
   "if(h){try{h=decodeURIComponent(h);}catch(_e){}}",
-  'var c=h.indexOf(":");',
-  'var hp=c>0?h.slice(0,c):"";',
-  'if((k!==null&&k!==""&&k!=="marrow")||(t!==null&&t.trim()!=="")||(hp!==""&&hp!=="marrow")){',
-  'document.documentElement.setAttribute("data-api-pending","1");',
+  "var c=h.indexOf(':'),hp=c>0?h.slice(0,c):'';",
+  "if((g!==null&&g!==''&&g!=='marrow')||(t!==null&&t.trim()!=='')||(hp!==''&&hp!=='marrow')){",
+  "var disarm=function(){",
+  "if(!s)return;",
+  "if(s.timer){window.clearTimeout(s.timer);s.timer=0;}",
+  "window.removeEventListener('error',onErr,true);",
+  "window.removeEventListener('unhandledrejection',onFail);",
+  "window.removeEventListener('vite:preloadError',onFail);",
+  "window.removeEventListener('popstate',onFail);",
+  "};",
+  "var release=function(){",
+  "if(!s||s.released)return;",
+  "s.released=true;",
+  "disarm();",
+  "d.removeAttribute('data-api-pending');",
+  "};",
+  "var onFail=function(){release();};",
+  "var onErr=function(e){",
+  "var el=e&&e.target;",
+  "if(!el||el===window){release();return;}",
+  "var tag=el.tagName&&String(el.tagName).toUpperCase();",
+  "if(tag==='SCRIPT'){release();return;}",
+  "if(tag==='LINK'){",
+  "var rel=((el.getAttribute&&el.getAttribute('rel'))||'').toLowerCase();",
+  "if(/(?:^|\\s)(?:modulepreload|stylesheet)(?:\\s|$)/.test(rel)){release();}",
   "}",
-  "}catch(_e){}})();",
+  "};",
+  "s={startedAt:Date.now(),released:false,timer:0,disarm:disarm,release:release};",
+  "window.addEventListener('error',onErr,true);",
+  "window.addEventListener('unhandledrejection',onFail);",
+  "window.addEventListener('vite:preloadError',onFail);",
+  "window.addEventListener('popstate',onFail);",
+  `s.timer=window.setTimeout(release,${API_PENDING_TIMEOUT_MS});`,
+  "window[k]=s;",
+  "d.setAttribute('data-api-pending','1');",
+  "}",
+  "}catch(_e){try{if(s&&s.release)s.release();else d.removeAttribute('data-api-pending');}catch(_e2){}}})();",
 ].join("");
 const MAX_CF_ASSET_BYTES = 25 * 1024 * 1024;
 const MIN_API_PACKAGE_CHUNKS = 80;
@@ -520,8 +552,20 @@ async function main() {
       }
       if (route.url === "/api") {
         const apiScriptTag = `<script>${API_PENDING_BOOT_SCRIPT}</script>`;
-        const extraHead = apiHeadTags ? `    ${apiHeadTags}\n    ${apiScriptTag}` : `    ${apiScriptTag}`;
-        html = html.replace("</head>", () => `${extraHead}\n  </head>`);
+        const headEnd = html.indexOf("</head>");
+        const headHtml = headEnd >= 0 ? html.slice(0, headEnd) : html;
+        const moduleMatch = /<script\b[^>]*\btype=["']module["']/i.exec(headHtml);
+        if (moduleMatch && moduleMatch.index >= 0) {
+          html =
+            html.slice(0, moduleMatch.index) +
+            `${apiScriptTag}\n    ` +
+            html.slice(moduleMatch.index);
+        } else {
+          html = html.replace("</head>", () => `    ${apiScriptTag}\n  </head>`);
+        }
+        if (apiHeadTags) {
+          html = html.replace("</head>", () => `    ${apiHeadTags}\n  </head>`);
+        }
       }
 
       await Bun.write(join(DIST_DIR, route.outFile), html);

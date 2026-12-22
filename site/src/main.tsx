@@ -1,9 +1,23 @@
-import { StrictMode } from "react";
+import { Component, StrictMode, type ErrorInfo, type ReactNode } from "react";
 import { createRoot, hydrateRoot } from "react-dom/client";
 import "./styles/tokens.css";
 import "./styles/global.css";
 import "./styles/pages.css";
 import { App } from "./App";
+
+const API_PENDING_TIMEOUT_MS = 3000;
+
+interface ApiPendingController {
+  startedAt: number;
+  released: boolean;
+  timer: number | ReturnType<typeof window.setTimeout>;
+  disarm: () => void;
+  release: () => void;
+}
+
+type ApiPendingWindow = Window & {
+  __marrowApiPending?: ApiPendingController;
+};
 
 function normalizePathname(raw: string | null): string {
   if (!raw) return "";
@@ -30,21 +44,51 @@ function hasNonDefaultApiSelection(search: string, hash: string): boolean {
   return false;
 }
 
-function watchApiPendingRelease(rootEl: HTMLElement): void {
+function isCriticalLoadError(event: Event): boolean {
+  const target = event.target;
+  if (!target || target === window) return true;
+  if (typeof Element !== "undefined" && target instanceof Element) {
+    const tag = target.tagName.toUpperCase();
+    if (tag === "SCRIPT") return true;
+    if (tag === "LINK") {
+      const rel = (target.getAttribute("rel") ?? "").toLowerCase();
+      return /(?:^|\s)(?:modulepreload|stylesheet)(?:\s|$)/.test(rel);
+    }
+  }
+  return false;
+}
+
+function releaseApiPending(): void {
+  const win = window as ApiPendingWindow;
+  const pending = win.__marrowApiPending;
+  if (pending) {
+    pending.release();
+    if (win.__marrowApiPending === pending) {
+      delete win.__marrowApiPending;
+    }
+  }
+  document.documentElement.removeAttribute("data-api-pending");
+}
+
+function watchApiPendingRelease(rootEl: HTMLElement, timeoutMs: number, startedAt: number): void {
+  const win = window as ApiPendingWindow;
   const docEl = document.documentElement;
-  const release = () => {
-    docEl.removeAttribute("data-api-pending");
-    attrObserver?.disconnect();
-    rootObserver?.disconnect();
-    window.removeEventListener("popstate", checkRoute);
-    window.removeEventListener("error", release);
-    window.removeEventListener("unhandledrejection", release);
+  let released = false;
+
+  const onError = (event: Event) => {
+    if (isCriticalLoadError(event)) {
+      release();
+    }
+  };
+  const onFail = () => {
+    release();
   };
   const checkRoute = () => {
     if (!docEl.hasAttribute("data-api-pending") || normalizePathname(window.location.pathname) !== "/api") {
       release();
     }
   };
+
   const attrObserver =
     typeof MutationObserver !== "undefined"
       ? new MutationObserver(() => {
@@ -53,17 +97,117 @@ function watchApiPendingRelease(rootEl: HTMLElement): void {
       : null;
   const rootObserver =
     typeof MutationObserver !== "undefined" ? new MutationObserver(checkRoute) : null;
+
+  const disarm = () => {
+    if (controller.timer) {
+      window.clearTimeout(controller.timer);
+      controller.timer = 0;
+    }
+    attrObserver?.disconnect();
+    rootObserver?.disconnect();
+    window.removeEventListener("popstate", checkRoute);
+    window.removeEventListener("error", onError, true);
+    window.removeEventListener("unhandledrejection", onFail);
+    window.removeEventListener("vite:preloadError", onFail);
+  };
+
+  const release = () => {
+    if (released) return;
+    released = true;
+    controller.released = true;
+    disarm();
+    docEl.removeAttribute("data-api-pending");
+    if (win.__marrowApiPending === controller) {
+      delete win.__marrowApiPending;
+    }
+  };
+
+  const controller: ApiPendingController = {
+    startedAt,
+    released: false,
+    timer: 0,
+    disarm,
+    release,
+  };
+
+  win.__marrowApiPending = controller;
+  docEl.setAttribute("data-api-pending", "1");
   attrObserver?.observe(docEl, { attributes: true, attributeFilter: ["data-api-pending"] });
   rootObserver?.observe(rootEl, { childList: true, subtree: true });
   window.addEventListener("popstate", checkRoute);
-  window.addEventListener("error", release);
-  window.addEventListener("unhandledrejection", release);
+  window.addEventListener("error", onError, true);
+  window.addEventListener("unhandledrejection", onFail);
+  window.addEventListener("vite:preloadError", onFail);
+  controller.timer = window.setTimeout(release, timeoutMs);
+}
+
+function adoptOrStartApiPending(rootEl: HTMLElement): void {
+  const win = window as ApiPendingWindow;
+  const boot = win.__marrowApiPending;
+  if (boot) {
+    if (boot.released) {
+      delete win.__marrowApiPending;
+      document.documentElement.removeAttribute("data-api-pending");
+      return;
+    }
+    const startedAt = typeof boot.startedAt === "number" ? boot.startedAt : Date.now();
+    const elapsed = Math.max(0, Date.now() - startedAt);
+    const remainingMs = Math.max(0, Math.min(API_PENDING_TIMEOUT_MS, API_PENDING_TIMEOUT_MS - elapsed));
+    boot.disarm();
+    if (remainingMs === 0) {
+      delete win.__marrowApiPending;
+      document.documentElement.removeAttribute("data-api-pending");
+      return;
+    }
+    watchApiPendingRelease(rootEl, remainingMs, startedAt);
+    return;
+  }
+  watchApiPendingRelease(rootEl, API_PENDING_TIMEOUT_MS, Date.now());
+}
+
+interface RootErrorBoundaryState {
+  hasError: boolean;
+}
+
+class RootErrorBoundary extends Component<{ children: ReactNode }, RootErrorBoundaryState> {
+  state: RootErrorBoundaryState = { hasError: false };
+
+  static getDerivedStateFromError(): RootErrorBoundaryState {
+    return { hasError: true };
+  }
+
+  componentDidCatch(_error: unknown, _info: ErrorInfo): void {
+    releaseApiPending();
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <main className="wrap notfound" role="alert">
+          <span className="mono notfound-code">ERROR</span>
+          <h1>Could not load page.</h1>
+          <p>A required script failed to load. Reload to try again.</p>
+          <div className="notfound-actions">
+            <button type="button" className="btn btn-primary" onClick={() => window.location.reload()}>
+              Retry
+            </button>
+            <a href="/" className="btn">
+              Back home
+            </a>
+          </div>
+        </main>
+      );
+    }
+    return this.props.children;
+  }
 }
 
 const rootEl = document.getElementById("root")!;
 const tree = (
   <StrictMode>
-    <App />
+    <RootErrorBoundary>
+      <App />
+    </RootErrorBoundary>
   </StrictMode>
 );
 
@@ -74,14 +218,13 @@ const isNonDefaultApi =
   currentPath === "/api" && hasNonDefaultApiSelection(window.location.search, window.location.hash);
 
 if (hasPrerenderedDom && ssrPath !== "" && ssrPath === currentPath && !isNonDefaultApi) {
-  document.documentElement.removeAttribute("data-api-pending");
+  releaseApiPending();
   hydrateRoot(rootEl, tree);
 } else {
   if (isNonDefaultApi) {
-    document.documentElement.setAttribute("data-api-pending", "1");
-    watchApiPendingRelease(rootEl);
+    adoptOrStartApiPending(rootEl);
   } else {
-    document.documentElement.removeAttribute("data-api-pending");
+    releaseApiPending();
   }
   createRoot(rootEl).render(tree);
 }
