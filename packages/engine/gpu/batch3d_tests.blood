@@ -1265,6 +1265,13 @@ priv struct B3tTexSpyState {
     priv state_depth: u32,
     priv state_underflows: u64,
     priv double_deletes: u64,
+    priv zero_deletes: u64,
+    priv get_error_calls: u64,
+    priv sticky_error: u32,
+    priv err_head: u64,
+    priv pending_errors: Vec<u32>,
+    priv create_tex_errors: Vec<u32>,
+    priv upload_tex_errors: Vec<u32>,
     priv bound_tex2d: [u32; 16],
     priv tex2d_stack: Vec<[u32; 16]>,
     priv live_textures: Vec<u32>,
@@ -1285,6 +1292,13 @@ priv fn b3t_spy_new() -> std.sync.Shared<std.sync.Mutex<B3tTexSpyState>> {
         state_depth: 0u32,
         state_underflows: 0u64,
         double_deletes: 0u64,
+        zero_deletes: 0u64,
+        get_error_calls: 0u64,
+        sticky_error: gl_api.GL_NO_ERROR,
+        err_head: 0u64,
+        pending_errors: Vec.new<u32>(),
+        create_tex_errors: Vec.new<u32>(),
+        upload_tex_errors: Vec.new<u32>(),
         bound_tex2d: [0u32; 16],
         tex2d_stack: Vec.new<[u32; 16]>(),
         live_textures: Vec.new<u32>(),
@@ -1296,6 +1310,16 @@ priv fn b3t_spy_new() -> std.sync.Shared<std.sync.Mutex<B3tTexSpyState>> {
         opaque_draws: Vec.new<B3tOpaqueDrawRec>(),
         trans_draws: Vec.new<B3tTransDrawRec>(),
     })
+}
+
+priv fn b3t_spy_append_errors(mut dst: Vec<u32>, mut src: Vec<u32>) {
+    let i: u64 = 0u64
+    let n: u64 = src.len()
+    while i < n {
+        dst.push(src[i])
+        i += 1u64
+    }
+    src.clear()
 }
 
 priv fn b3t_vec_remove_u32(mut xs: Vec<u32>, val: u32) -> bool {
@@ -1399,7 +1423,27 @@ priv layer B3tTexSpy(s: std.sync.Shared<std.sync.Mutex<B3tTexSpyState>>): gl_api
             if st.is_ready { gl_api.GL_CAP_ALL } else { 0u32 }
         })
     }
-    fn get_error() -> u32 { 0u32 }
+    fn get_error() -> u32 {
+        std.sync.Shared.with_mutex<B3tTexSpyState, u32>(s, |mut st: B3tTexSpyState| -> u32 {
+            st.get_error_calls += 1u64
+            if !st.is_ready {
+                return gl_api.GL_NO_ERROR
+            }
+            if st.sticky_error != gl_api.GL_NO_ERROR {
+                return st.sticky_error
+            }
+            if st.err_head < st.pending_errors.len() {
+                let err: u32 = st.pending_errors[st.err_head]
+                st.err_head += 1u64
+                if st.err_head == st.pending_errors.len() {
+                    st.pending_errors.clear()
+                    st.err_head = 0u64
+                }
+                return err
+            }
+            gl_api.GL_NO_ERROR
+        })
+    }
     fn vendor_info(mut _out: [u8]) -> i32 { 0i32 }
     fn save_state() {
         std.sync.Shared.with_mutex<B3tTexSpyState, ()>(s, |mut st: B3tTexSpyState| {
@@ -1456,6 +1500,9 @@ priv layer B3tTexSpy(s: std.sync.Shared<std.sync.Mutex<B3tTexSpyState>>): gl_api
             if !st.is_ready || w <= 0i32 || h <= 0i32 { return 0u32 }
             if st.fail_next_tex {
                 st.fail_next_tex = false
+                if st.create_tex_errors.len() > 0u64 {
+                    b3t_spy_append_errors(mut st.pending_errors, mut st.create_tex_errors)
+                }
                 return 0u32
             }
             let id: u32 = st.next_handle
@@ -1471,6 +1518,9 @@ priv layer B3tTexSpy(s: std.sync.Shared<std.sync.Mutex<B3tTexSpyState>>): gl_api
                 filter: filter,
                 wrap: wrap,
             })
+            if st.create_tex_errors.len() > 0u64 {
+                b3t_spy_append_errors(mut st.pending_errors, mut st.create_tex_errors)
+            }
             id
         })
     }
@@ -1491,6 +1541,9 @@ priv layer B3tTexSpy(s: std.sync.Shared<std.sync.Mutex<B3tTexSpyState>>): gl_api
                 first_byte: first,
                 last_byte: last,
             })
+            if st.upload_tex_errors.len() > 0u64 {
+                b3t_spy_append_errors(mut st.pending_errors, mut st.upload_tex_errors)
+            }
         })
     }
     fn sub_tex2d(_tex: u32, _x: i32, _y: i32, _w: i32, _h: i32, _rgba: [u8]) {  }
@@ -1508,6 +1561,12 @@ priv layer B3tTexSpy(s: std.sync.Shared<std.sync.Mutex<B3tTexSpyState>>): gl_api
     }
     fn bind_tex2d_array(_unit: u32, _tex: u32) {  }
     fn delete_tex2d(tex: u32) {
+        if tex == 0u32 {
+            std.sync.Shared.with_mutex<B3tTexSpyState, ()>(s, |mut st: B3tTexSpyState| {
+                st.zero_deletes += 1u64
+            })
+            return
+        }
         b3t_spy_free(s, tex, true)
     }
     fn create_shadow_sampler(_compare_pcf: i32) -> u32 { 0u32 }
@@ -1994,4 +2053,257 @@ test "Batch3D steady-state flush with custom texture performs zero heap allocati
     }
     assert gl_api.mock_gl_is_clean(s)
     gl_api.mock_gl_close(move s)
+}
+
+test "Batch3D texture upload and update roll back failed non-zero GL allocations and uploads" {
+    let s = b3t_spy_new()
+    let verts: [u8; 256] = b3t_make_cube_verts(-0.5f32, 0.5f32)
+    let idxs: [u8; 24] = b3t_make_cube_indices()
+    let px1: [u8; 4] = [10u8, 20u8, 30u8, 255u8]
+    let px8: Vec<u8> = b3t_make_rgba_pattern(8u32, 8u32, 0x11u8, 0x22u8)
+    let px16a: Vec<u8> = b3t_make_rgba_pattern(16u32, 16u32, 0x33u8, 0x44u8)
+    let px16b: Vec<u8> = b3t_make_rgba_pattern(16u32, 16u32, 0x55u8, 0x66u8)
+    let lin_rep: u32 = BATCH3D_TEX_FLAG_LINEAR | BATCH3D_TEX_FLAG_REPEAT
+
+    provide { B3tTexSpy(s) } {
+        // Direct upload_rgba8: create_tex2d returns a non-zero handle but records GL errors
+        // (simulating glGenTextures succeeding while glTexImage2D fails).
+        std.sync.Shared.with_mutex<B3tTexSpyState, ()>(s, |mut st: B3tTexSpyState| {
+            st.create_tex_errors.push(gl_api.GL_OUT_OF_MEMORY)
+            st.create_tex_errors.push(gl_api.GL_INVALID_VALUE)
+        })
+        assert upload_rgba8(1u32, 1u32, false, false, px1) == 0u32
+        std.sync.Shared.with_mutex<B3tTexSpyState, ()>(s, |mut st: B3tTexSpyState| {
+            assert st.creates.len() == 1u64
+            let cand: u32 = st.creates[0u64].gl_tex
+            assert cand != 0u32
+            assert st.uploads.len() == 0u64
+            assert b3t_vec_count_u32(st.deleted_textures.view_of(), cand) == 1u64
+            assert st.live_textures.len() == 0u64
+            assert st.pending_errors.len() == 0u64
+            assert st.double_deletes == 0u64 && st.zero_deletes == 0u64
+        })
+
+        // Direct upload_rgba8: create_tex2d succeeds, upload_tex2d records GL_OUT_OF_MEMORY.
+        std.sync.Shared.with_mutex<B3tTexSpyState, ()>(s, |mut st: B3tTexSpyState| {
+            st.upload_tex_errors.push(gl_api.GL_OUT_OF_MEMORY)
+        })
+        assert upload_rgba8(1u32, 1u32, false, false, px1) == 0u32
+        std.sync.Shared.with_mutex<B3tTexSpyState, ()>(s, |mut st: B3tTexSpyState| {
+            assert st.creates.len() == 2u64
+            assert st.uploads.len() == 1u64
+            let cand: u32 = st.creates[1u64].gl_tex
+            assert b3t_vec_count_u32(st.deleted_textures.view_of(), cand) == 1u64
+            assert st.live_textures.len() == 0u64
+            assert st.pending_errors.len() == 0u64
+            assert st.double_deletes == 0u64
+        })
+
+        // Zero-handle create_tex2d failure also drains its GL error without deleting 0.
+        std.sync.Shared.with_mutex<B3tTexSpyState, ()>(s, |mut st: B3tTexSpyState| {
+            st.fail_next_tex = true
+            st.create_tex_errors.push(gl_api.GL_OUT_OF_MEMORY)
+        })
+        assert upload_rgba8(1u32, 1u32, false, false, px1) == 0u32
+        std.sync.Shared.with_mutex<B3tTexSpyState, ()>(s, |mut st: B3tTexSpyState| {
+            assert st.pending_errors.len() == 0u64
+            assert st.zero_deletes == 0u64
+            assert st.live_textures.len() == 0u64
+        })
+
+        // Pre-existing unrelated GL errors are drained before uploading.
+        let b: Batch3D = Batch3D.init()
+        std.sync.Shared.with_mutex<B3tTexSpyState, ()>(s, |mut st: B3tTexSpyState| {
+            st.pending_errors.push(gl_api.GL_INVALID_ENUM)
+            st.pending_errors.push(gl_api.GL_INVALID_VALUE)
+        })
+        let t1: u32 = b.texture_upload_rgba8(1u32, 1u32, px1, 0u32)
+        let t2: u32 = b.texture_upload_rgba8(16u32, 16u32, px16a.view_of(), lin_rep)
+        assert t1 == 1u32 && t2 == 2u32 && b.live_texture_count() == 2u32
+        let t2_gl: u32 = if b.texture_info(t2) is .Some(info) { info.gl_tex } else { 0u32 }
+        assert t2_gl != 0u32
+        let m1: u32 = b.mesh_register(1u16, 100u64, verts, idxs)
+        assert b.mesh_set_texture(m1, t2)
+
+        // Resize/reflag update: non-zero candidate handle with GL_OUT_OF_MEMORY on create_tex2d
+        // must delete the candidate, return false, skip upload_tex2d, and preserve t2.
+        let uploads_before: u64 = std.sync.Shared.with_mutex<B3tTexSpyState, u64>(s, |mut st: B3tTexSpyState| -> u64 {
+            st.create_tex_errors.push(gl_api.GL_OUT_OF_MEMORY)
+            st.uploads.len()
+        })
+        assert !b.texture_update_rgba8(t2, 8u32, 8u32, px8.view_of(), BATCH3D_TEX_FLAG_NEAREST)
+        if b.texture_info(t2) is .Some(keep) {
+            assert keep.gl_tex == t2_gl && keep.width == 16u32 && keep.height == 16u32 && keep.flags == lin_rep && keep.alive
+        } else {
+            assert false
+        }
+        assert b.mesh_texture(m1) == t2 && b.live_texture_count() == 2u32
+        std.sync.Shared.with_mutex<B3tTexSpyState, ()>(s, |mut st: B3tTexSpyState| {
+            let cand: u32 = st.creates[st.creates.len() - 1u64].gl_tex
+            assert cand != 0u32 && cand != t2_gl
+            assert st.uploads.len() == uploads_before
+            assert b3t_vec_count_u32(st.deleted_textures.view_of(), cand) == 1u64
+            assert b3t_vec_count_u32(st.deleted_textures.view_of(), t2_gl) == 0u64
+            assert st.live_textures.len() == 2u64
+            assert st.pending_errors.len() == 0u64
+        })
+
+        // Resize/reflag update: clean create_tex2d followed by GL_INVALID_OPERATION on upload_tex2d
+        // must delete the candidate, return false, and preserve t2.
+        std.sync.Shared.with_mutex<B3tTexSpyState, ()>(s, |mut st: B3tTexSpyState| {
+            st.upload_tex_errors.push(gl_api.GL_INVALID_OPERATION)
+        })
+        assert !b.texture_update_rgba8(t2, 8u32, 8u32, px8.view_of(), BATCH3D_TEX_FLAG_NEAREST)
+        if b.texture_info(t2) is .Some(keep) {
+            assert keep.gl_tex == t2_gl && keep.width == 16u32 && keep.height == 16u32 && keep.flags == lin_rep
+        } else {
+            assert false
+        }
+        std.sync.Shared.with_mutex<B3tTexSpyState, ()>(s, |mut st: B3tTexSpyState| {
+            let cand: u32 = st.creates[st.creates.len() - 1u64].gl_tex
+            assert cand != 0u32 && cand != t2_gl
+            assert b3t_vec_count_u32(st.deleted_textures.view_of(), cand) == 1u64
+            assert b3t_vec_count_u32(st.deleted_textures.view_of(), t2_gl) == 0u64
+            assert st.live_textures.len() == 2u64
+            assert st.pending_errors.len() == 0u64
+        })
+
+        // In-place update: GL error during upload_tex2d returns false without deleting t2_gl.
+        let creates_before_ip: u64 = std.sync.Shared.with_mutex<B3tTexSpyState, u64>(s, |mut st: B3tTexSpyState| -> u64 {
+            st.upload_tex_errors.push(gl_api.GL_OUT_OF_MEMORY)
+            st.creates.len()
+        })
+        assert !b.texture_update_rgba8(t2, 16u32, 16u32, px16b.view_of(), lin_rep)
+        if b.texture_info(t2) is .Some(keep) {
+            assert keep.gl_tex == t2_gl && keep.width == 16u32 && keep.height == 16u32 && keep.flags == lin_rep
+        } else {
+            assert false
+        }
+        std.sync.Shared.with_mutex<B3tTexSpyState, ()>(s, |mut st: B3tTexSpyState| {
+            assert st.creates.len() == creates_before_ip
+            assert b3t_vec_count_u32(st.deleted_textures.view_of(), t2_gl) == 0u64
+            assert st.pending_errors.len() == 0u64
+        })
+
+        // In-place update succeeds after draining a pre-existing stale GL error.
+        std.sync.Shared.with_mutex<B3tTexSpyState, ()>(s, |mut st: B3tTexSpyState| {
+            st.pending_errors.push(gl_api.GL_INVALID_ENUM)
+        })
+        assert b.texture_update_rgba8(t2, 16u32, 16u32, px16b.view_of(), lin_rep)
+        std.sync.Shared.with_mutex<B3tTexSpyState, ()>(s, |mut st: B3tTexSpyState| {
+            assert st.creates.len() == creates_before_ip
+            assert st.pending_errors.len() == 0u64
+        })
+
+        // Failed upload into a recycled slot deletes the candidate and retains the free slot.
+        assert b.texture_delete(t1)
+        std.sync.Shared.with_mutex<B3tTexSpyState, ()>(s, |mut st: B3tTexSpyState| {
+            st.create_tex_errors.push(gl_api.GL_OUT_OF_MEMORY)
+        })
+        assert b.texture_upload_rgba8(1u32, 1u32, px1, 0u32) == 0u32
+        assert b.live_texture_count() == 1u32
+        let t1_again: u32 = b.texture_upload_rgba8(1u32, 1u32, px1, 0u32)
+        assert t1_again == t1 && b.live_texture_count() == 2u32
+
+        // Sticky undrainable GL error fails closed within bounded get_error polls.
+        let snap: (u64, u64, u64) = std.sync.Shared.with_mutex<B3tTexSpyState, (u64, u64, u64)>(
+            s,
+            |mut st: B3tTexSpyState| -> (u64, u64, u64) {
+                st.sticky_error = gl_api.GL_OUT_OF_MEMORY
+                (st.get_error_calls, st.creates.len(), st.uploads.len())
+            },
+        )
+        assert b.texture_upload_rgba8(1u32, 1u32, px1, 0u32) == 0u32
+        assert !b.texture_update_rgba8(t2, 16u32, 16u32, px16b.view_of(), lin_rep)
+        assert !b.texture_update_rgba8(t2, 8u32, 8u32, px8.view_of(), BATCH3D_TEX_FLAG_NEAREST)
+        std.sync.Shared.with_mutex<B3tTexSpyState, ()>(s, |mut st: B3tTexSpyState| {
+            assert st.get_error_calls == snap.0 + 48u64
+            assert st.creates.len() == snap.1
+            assert st.uploads.len() == snap.2
+            assert b3t_vec_count_u32(st.deleted_textures.view_of(), t2_gl) == 0u64
+            st.sticky_error = gl_api.GL_NO_ERROR
+        })
+
+        // Clean resize after recovery swaps t2 to the new handle and deletes t2_gl once.
+        assert b.texture_update_rgba8(t2, 8u32, 8u32, px8.view_of(), BATCH3D_TEX_FLAG_NEAREST)
+        let t2_next_gl: u32 = if b.texture_info(t2) is .Some(info) {
+            assert info.width == 8u32 && info.height == 8u32 && info.flags == BATCH3D_TEX_FLAG_NEAREST
+            info.gl_tex
+        } else {
+            0u32
+        }
+        assert t2_next_gl != 0u32 && t2_next_gl != t2_gl
+        std.sync.Shared.with_mutex<B3tTexSpyState, ()>(s, |mut st: B3tTexSpyState| {
+            assert b3t_vec_count_u32(st.deleted_textures.view_of(), t2_gl) == 1u64
+            assert st.live_textures.len() == 2u64
+            assert st.zero_deletes == 0u64
+        })
+
+        b.destroy()
+        std.sync.Shared.with_mutex<B3tTexSpyState, ()>(s, |mut st: B3tTexSpyState| {
+            assert st.live_textures.len() == 0u64
+            assert st.live_other.len() == 0u64
+            assert st.double_deletes == 0u64
+            assert st.pending_errors.len() == 0u64
+        })
+    }
+    std.sync.Shared.release_mutex<B3tTexSpyState>(move s)
+}
+
+test "Batch3D texture_delete idempotence holds while free and expires on slot reuse" {
+    let s = b3t_spy_new()
+    let verts: [u8; 256] = b3t_make_cube_verts(-0.5f32, 0.5f32)
+    let idxs: [u8; 24] = b3t_make_cube_indices()
+    let px_a: [u8; 4] = [1u8, 2u8, 3u8, 255u8]
+    let px_b: [u8; 4] = [4u8, 5u8, 6u8, 255u8]
+
+    provide { B3tTexSpy(s) } {
+        let b: Batch3D = Batch3D.init()
+        let m1: u32 = b.mesh_register(1u16, 1u64, verts, idxs)
+        let t_a: u32 = b.texture_upload_rgba8(1u32, 1u32, px_a, 0u32)
+        assert t_a == 1u32 && b.mesh_set_texture(m1, t_a)
+        let gl_a: u32 = if b.texture_info(t_a) is .Some(info) { info.gl_tex } else { 0u32 }
+        assert gl_a != 0u32
+
+        // Deleting A frees gl_a, detaches m1, and repeated delete returns false while free.
+        assert b.texture_delete(t_a)
+        assert b.mesh_texture(m1) == 0u32 && b.live_texture_count() == 0u32
+        assert b.texture_info(t_a) is .None
+        assert !b.texture_delete(t_a)
+
+        // Uploading B reuses A's exact non-generational 1-based slot ID.
+        let t_b: u32 = b.texture_upload_rgba8(1u32, 1u32, px_b, BATCH3D_TEX_FLAG_LINEAR)
+        assert t_b == t_a
+        let gl_b: u32 = if b.texture_info(t_b) is .Some(info) {
+            assert info.flags == BATCH3D_TEX_FLAG_LINEAR
+            info.gl_tex
+        } else {
+            0u32
+        }
+        assert gl_b != 0u32 && gl_b != gl_a
+        assert b.mesh_set_texture(m1, t_b) && b.mesh_texture(m1) == t_b
+
+        // Once reused, the expired numeric ID targets the new occupant B (and detaches m1)
+        // without double-deleting gl_a.
+        assert b.texture_delete(t_a)
+        assert b.live_texture_count() == 0u32
+        assert b.texture_info(t_b) is .None
+        assert b.mesh_texture(m1) == 0u32
+        assert !b.texture_delete(t_a)
+
+        std.sync.Shared.with_mutex<B3tTexSpyState, ()>(s, |mut st: B3tTexSpyState| {
+            assert b3t_vec_count_u32(st.deleted_textures.view_of(), gl_a) == 1u64
+            assert b3t_vec_count_u32(st.deleted_textures.view_of(), gl_b) == 1u64
+            assert st.live_textures.len() == 0u64
+            assert st.double_deletes == 0u64
+        })
+
+        b.destroy()
+        std.sync.Shared.with_mutex<B3tTexSpyState, ()>(s, |mut st: B3tTexSpyState| {
+            assert st.live_textures.len() == 0u64
+            assert st.live_other.len() == 0u64
+            assert st.double_deletes == 0u64
+        })
+    }
+    std.sync.Shared.release_mutex<B3tTexSpyState>(move s)
 }

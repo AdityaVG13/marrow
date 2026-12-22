@@ -561,9 +561,41 @@ pub fn load_or_compile_program(
     prog
 }
 
+priv const GL_ERROR_DRAIN_LIMIT: u32 = 16u32
+
+priv fn drain_gl_errors() -> bool needs { gl_api.GlDispatch } {
+    let i: u32 = 0u32
+    while i < GL_ERROR_DRAIN_LIMIT {
+        if gl_api.GlDispatch.get_error() == gl_api.GL_NO_ERROR {
+            return true
+        }
+        i += 1u32
+    }
+    false
+}
+
+priv fn take_gl_error() -> u32 needs { gl_api.GlDispatch } {
+    let first: u32 = gl_api.GL_NO_ERROR
+    let i: u32 = 0u32
+    while i < GL_ERROR_DRAIN_LIMIT {
+        let err: u32 = gl_api.GlDispatch.get_error()
+        if err == gl_api.GL_NO_ERROR {
+            return first
+        }
+        if first == gl_api.GL_NO_ERROR {
+            first = err
+        }
+        i += 1u32
+    }
+    first
+}
+
 /// Creates a 2D `GL_RGBA8` texture and uploads tightly packed row-major `rgba` pixels.
-/// Returns the texture handle, or `0` when dimensions are invalid, `rgba` is shorter than
-/// `w * h * 4` bytes, or OpenGL is not initialized.
+/// Drains pending OpenGL errors (bounded) before creating storage and checks
+/// `GlDispatch.get_error` after both `create_tex2d` and `upload_tex2d`, deleting the
+/// candidate handle on any GL error. Returns the texture handle, or `0` when dimensions
+/// are invalid, `rgba` is shorter than `w * h * 4` bytes, OpenGL is not initialized, the
+/// error queue cannot be drained, or OpenGL reports an allocation or upload error.
 pub fn upload_rgba8(
     w: u32,
     h: u32,
@@ -576,18 +608,31 @@ pub fn upload_rgba8(
         return 0u32
     }
     let need: u64 = w.to_u64() * h.to_u64() * 4u64
-    if rgba.len() < need {
+    if rgba.len() < need || !gl_api.GlDispatch.ready() {
         return 0u32
     }
     let filter: i32 = if linear { GL_LINEAR } else { GL_NEAREST }
     let wrap: i32 = if repeat { GL_REPEAT } else { GL_CLAMP_TO_EDGE }
     let wi: i32 = w.to_i32()
     let hi: i32 = h.to_i32()
+    if !drain_gl_errors() {
+        return 0u32
+    }
     let tex: u32 = gl_api.GlDispatch.create_tex2d(wi, hi, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, filter, wrap)
-    if tex == 0u32 {
+    let create_err: u32 = take_gl_error()
+    if tex == 0u32 || create_err != gl_api.GL_NO_ERROR {
+        if tex != 0u32 {
+            gl_api.GlDispatch.delete_tex2d(tex)
+            let _: bool = drain_gl_errors()
+        }
         return 0u32
     }
     gl_api.GlDispatch.upload_tex2d(tex, wi, hi, GL_RGBA, GL_UNSIGNED_BYTE, rgba[0u64..need])
+    if take_gl_error() != gl_api.GL_NO_ERROR {
+        gl_api.GlDispatch.delete_tex2d(tex)
+        let _: bool = drain_gl_errors()
+        return 0u32
+    }
     tex
 }
 
@@ -1510,8 +1555,11 @@ pub fn MeshRenderer.unregister_mod_meshes(
 /// Validates `1 <= width <= BATCH3D_TEX_MAX_DIM`, `1 <= height <= BATCH3D_TEX_MAX_DIM`,
 /// exact `rgba.len() == width * height * 4`, and `live_tex_count < BATCH3D_MAX_TEXTURES`.
 /// `flags` bit `0` selects `GL_LINEAR` (else `GL_NEAREST`) and bit `1` selects
-/// `GL_REPEAT` (else `GL_CLAMP_TO_EDGE`). Recycles freed slots from `delete_texture`.
-/// Returns a 1-based `tex_id`, or `0` on invalid input, capacity overflow, or GL failure.
+/// `GL_REPEAT` (else `GL_CLAMP_TO_EDGE`). Returns a non-generational 1-based `tex_id`
+/// (`1..=BATCH3D_MAX_TEXTURES`), or `0` on invalid input, capacity overflow, or GL
+/// allocation/upload failure (deleting any failed candidate handle and retaining any
+/// recycled slot). Freed slots from `delete_texture` or `delete_all_textures` reuse the
+/// exact same numeric ID; IDs expire on deletion and callers must clear saved copies.
 pub fn MeshRenderer.upload_texture_rgba8(
     mut mr: MeshRenderer,
     width: u32,
@@ -1569,10 +1617,14 @@ pub fn MeshRenderer.upload_texture_rgba8(
 }
 
 /// Replaces the pixels (and, when changed, dimensions or sampler flags) of a live
-/// 1-based `tex_id`. When dimensions and canonical flags match, uploads in place via
-/// `upload_tex2d` without reallocating the GL handle; otherwise allocates the new
-/// texture first so the previous texture remains intact on allocation failure.
-/// Returns `false` on invalid input, missing `tex_id`, unready GL, or allocation failure.
+/// non-generational 1-based `tex_id`. When dimensions and canonical flags match, drains
+/// pending OpenGL errors, uploads in place via `upload_tex2d`, and checks
+/// `GlDispatch.get_error` without reallocating the GL handle; otherwise allocates and
+/// uploads the replacement via `upload_rgba8` first and swaps handles only after both
+/// steps succeed without GL errors. On failure, any failed candidate handle is deleted
+/// and the prior handle and metadata remain intact. Returns `false` on invalid input,
+/// missing `tex_id`, unready GL, or GL allocation/upload failure. Callers must discard
+/// expired IDs on deletion; after slot reuse, the same numeric ID targets the new texture.
 pub fn MeshRenderer.update_texture_rgba8(
     mut mr: MeshRenderer,
     tex_id: u32,
@@ -1597,8 +1649,11 @@ pub fn MeshRenderer.update_texture_rgba8(
     let norm_flags: u32 = flags & BATCH3D_TEX_FLAG_MASK
     let cur: GpuTextureInfo = mr.textures[idx]
     if cur.width == width && cur.height == height && cur.flags == norm_flags {
+        if !drain_gl_errors() {
+            return false
+        }
         gl_api.GlDispatch.upload_tex2d(cur.gl_tex, width.to_i32(), height.to_i32(), GL_RGBA, GL_UNSIGNED_BYTE, rgba)
-        return true
+        return take_gl_error() == gl_api.GL_NO_ERROR
     }
     let linear: bool = (norm_flags & BATCH3D_TEX_FLAG_LINEAR) != 0u32
     let repeat: bool = (norm_flags & BATCH3D_TEX_FLAG_REPEAT) != 0u32
@@ -1617,9 +1672,12 @@ pub fn MeshRenderer.update_texture_rgba8(
     true
 }
 
-/// Deletes the live 1-based `tex_id`, releases its GL texture handle, recycles its
-/// slot, and detaches every mesh referencing `tex_id` back to `0`. Idempotent:
-/// returns `false` without issuing double-deletes when absent or already deleted.
+/// Deletes the live non-generational 1-based `tex_id`, releases its GL texture handle,
+/// recycles its slot for immediate numeric ID reuse, and detaches every mesh referencing
+/// `tex_id` back to `0`. `tex_id` expires on deletion: repeated calls with the deleted ID
+/// return `false` without issuing double-deletes only while that slot remains free. Once a
+/// later upload reuses the slot, calling `delete_texture` with the saved ID deletes the
+/// new occupant and detaches its meshes. Callers must clear saved IDs on deletion.
 pub fn MeshRenderer.delete_texture(mut mr: MeshRenderer, tex_id: u32) -> bool needs { gl_api.GlDispatch } {
     if tex_id == 0u32 {
         return false
@@ -1639,8 +1697,9 @@ pub fn MeshRenderer.delete_texture(mut mr: MeshRenderer, tex_id: u32) -> bool ne
     true
 }
 
-/// Deletes every live custom 2D texture owned by `mr` and resets all per-mesh texture
-/// bindings back to `0`. Safe to call repeatedly.
+/// Deletes every live custom 2D texture owned by `mr`, expires all previously returned
+/// non-generational `tex_id` values for future slot reuse, and resets all per-mesh
+/// texture bindings back to `0`. Safe to call repeatedly.
 pub fn MeshRenderer.delete_all_textures(mut mr: MeshRenderer) needs { gl_api.GlDispatch } {
     let i: u64 = 0u64
     let n: u64 = mr.textures.len()
@@ -2295,7 +2354,9 @@ pub fn Batch3D.unregister_mod_meshes(
 /// Validates `1 <= width <= BATCH3D_TEX_MAX_DIM`, `1 <= height <= BATCH3D_TEX_MAX_DIM`,
 /// exact `rgba.len() == width * height * 4`, and `live_texture_count < BATCH3D_MAX_TEXTURES`.
 /// `flags` bit `0` selects `GL_LINEAR` (else `GL_NEAREST`) and bit `1` selects
-/// `GL_REPEAT` (else `GL_CLAMP_TO_EDGE`). Returns a 1-based `tex_id`, or `0` on failure.
+/// `GL_REPEAT` (else `GL_CLAMP_TO_EDGE`). Returns a non-generational 1-based `tex_id`
+/// (`1..=BATCH3D_MAX_TEXTURES`), or `0` on failure (deleting any failed candidate GL
+/// handle). Freed slots reuse the exact same numeric ID after deletion.
 pub fn Batch3D.texture_upload_rgba8(
     mut b: Batch3D,
     width: u32,
@@ -2310,8 +2371,10 @@ pub fn Batch3D.texture_upload_rgba8(
 }
 
 /// Replaces the pixels (and, when changed, dimensions or sampler flags) of a live
-/// 1-based `tex_id` owned by `b`. Returns `false` on invalid input, missing `tex_id`,
-/// unready renderer, or allocation failure (preserving the prior texture on failure).
+/// non-generational 1-based `tex_id` owned by `b`. Returns `false` on invalid input,
+/// missing `tex_id`, unready renderer, or GL allocation/upload failure (deleting any
+/// failed candidate handle and preserving the prior handle and metadata). Callers must
+/// discard deleted IDs because recycled slots reuse the same numeric ID.
 pub fn Batch3D.texture_update_rgba8(
     mut b: Batch3D,
     tex_id: u32,
@@ -2326,14 +2389,18 @@ pub fn Batch3D.texture_update_rgba8(
     b.meshes.update_texture_rgba8(tex_id, width, height, rgba, flags)
 }
 
-/// Deletes a live 1-based `tex_id` owned by `b`, freeing its GL handle and detaching
-/// every mesh bound to it back to `0`. Idempotent; returns `false` when absent.
+/// Deletes a live non-generational 1-based `tex_id` owned by `b`, freeing its GL handle,
+/// recycling its slot for reuse, and detaching every mesh bound to it back to `0`.
+/// `tex_id` expires on deletion; repeated calls return `false` without double-deleting
+/// only while the slot remains free (before a later upload reuses the same numeric ID).
+/// Callers must clear saved IDs on deletion.
 pub fn Batch3D.texture_delete(mut b: Batch3D, tex_id: u32) -> bool needs { gl_api.GlDispatch } {
     b.meshes.delete_texture(tex_id)
 }
 
-/// Deletes every live custom 2D texture owned by `b` and resets all per-mesh texture
-/// bindings back to `0`. Safe to call repeatedly.
+/// Deletes every live custom 2D texture owned by `b`, expires all previously returned
+/// non-generational `tex_id` values for future slot reuse, and resets all per-mesh
+/// texture bindings back to `0`. Safe to call repeatedly.
 pub fn Batch3D.texture_delete_all(mut b: Batch3D) needs { gl_api.GlDispatch } {
     b.meshes.delete_all_textures()
 }
