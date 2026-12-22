@@ -729,3 +729,342 @@ test "offline HostBridge with frame_addr=0 retains explicit b.sim fallback" {
         }
     }
 }
+
+priv fn rt_make_asset_clot(asset_path: str, asset_val: str, extra_path: str, extra_val: str) -> Vec<u8> {
+    let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+    pack.ClotBuilder.add_asset(mut cb, asset_path, asset_val)
+    if extra_path.len() > 0u64 {
+        pack.ClotBuilder.add_asset(mut cb, extra_path, extra_val)
+    }
+    pack.ClotBuilder.finish(move cb)
+}
+
+priv fn rt_svc_asset_exists(bh: u64, out_addr: u64, path_hash: u64) -> bool needs { sys.SysC } {
+    let req: [u8; 8] = [0u8; 8]
+    wire.put_u64_le(mut req, 0u64, path_hash)
+    let rc: i32 = svc_dispatch_assets(bh, marrow.OP_ASSETS_ASSET_EXISTS, req, out_addr, 1u32)
+    assert rc == 1i32
+    let resp: [u8; 1] = [0u8; 1]
+    sys.SysC.msys_mem_copy(out_addr, mut resp)
+    assert resp[0u64] == 0u8 || resp[0u64] == 1u8
+    resp[0u64] == 1u8
+}
+
+test "dual_ring_init scrubs metadata before release-publishing cursors and guards alignment" {
+    provide { sys.SysC, RtC } {
+        let alloc_bytes: u64 = dual_ring_total_bytes(128u64) + 16u64
+        let raw: u64 = RtC.mrt_alloc_zero(alloc_bytes)
+        assert raw != 0u64
+        defer RtC.mrt_free(raw)
+        // Align base up to an 8-byte boundary inside the allocation.
+        let r: u64 = (raw + 7u64) & (~7u64)
+
+        // Poison the full 192-byte header and leading data byte before init.
+        let poison: [u8; 192] = [0xA5u8; 192]
+        sys.SysC.msys_mem_write(r, poison)
+        let sentinel: [u8; 1] = [0x5Au8]
+        sys.SysC.msys_mem_write(r + wire.RING_HEADER_BYTES, sentinel)
+        sys.SysC.msys_atomic_store_u64_rel(r + wire.RING_OFF_HEAD, 0x1122_3344_5566_7788u64)
+        sys.SysC.msys_atomic_store_u64_rel(r + wire.RING_OFF_TAIL, 0x8877_6655_4433_2211u64)
+        raw_write_u64(r + wire.RING_OFF_CAP, 999u64)
+        raw_write_u64(r + wire.RING_OFF_DROPPED, 77u64)
+
+        // Reject null, unaligned, and overflowing addresses without mutating header.
+        assert !dual_ring_init(0u64, 64u64)
+        assert !dual_ring_init(std.u64.MAX - 7u64, 64u64)
+        assert !dual_ring_init((std.u64.MAX - wire.RING_HEADER_BYTES) & (~7u64), 64u64)
+        let off: u64 = 1u64
+        while off < 8u64 {
+            let bad: u64 = r + off
+            assert !dual_ring_init(bad, 64u64)
+            assert dual_ring_head(bad) == 0u64
+            assert dual_ring_tail(bad) == 0u64
+            assert dual_ring_cap(bad) == 0u64
+            assert dual_ring_dropped(bad) == 0u64
+            assert !dual_ring_push(bad, "no")
+            assert dual_ring_peek_len(bad) == DUAL_RING_CORRUPT
+            let tmp: [u8; 8] = [0u8; 8]
+            assert dual_ring_pop(bad, mut tmp) == DUAL_RING_CORRUPT
+            off += 1u64
+        }
+        assert sys.SysC.msys_atomic_load_u64_acq(r + wire.RING_OFF_HEAD) == 0x1122_3344_5566_7788u64
+        assert raw_read_u64(r + wire.RING_OFF_CAP) == 999u64
+        assert raw_read_u64(r + wire.RING_OFF_DROPPED) == 77u64
+
+        // Null reads return 0 / EMPTY.
+        assert dual_ring_head(0u64) == 0u64
+        assert dual_ring_tail(0u64) == 0u64
+        assert dual_ring_cap(0u64) == 0u64
+        assert dual_ring_dropped(0u64) == 0u64
+        assert dual_ring_peek_len(0u64) == DUAL_RING_EMPTY
+
+        // Initialize with cap = 64: header is scrubbed, cap/dropped stored, cursors published as 0.
+        assert dual_ring_init(r, 64u64)
+        let hdr: [u8; 192] = [0u8; 192]
+        sys.SysC.msys_mem_copy(r, mut hdr)
+        let hi: u64 = 0u64
+        while hi < 192u64 {
+            if hi < wire.RING_OFF_CAP || hi >= wire.RING_OFF_CAP + 8u64 {
+                assert hdr[hi] == 0u8
+            }
+            hi += 1u64
+        }
+        assert dual_ring_cap(r) == 64u64
+        assert dual_ring_dropped(r) == 0u64
+        assert dual_ring_head(r) == 0u64
+        assert dual_ring_tail(r) == 0u64
+        assert sys.SysC.msys_atomic_load_u64_acq(r + wire.RING_OFF_HEAD) == 0u64
+        assert sys.SysC.msys_atomic_load_u64_acq(r + wire.RING_OFF_TAIL) == 0u64
+        let after_sentinel: [u8; 1] = [0u8; 1]
+        sys.SysC.msys_mem_copy(r + wire.RING_HEADER_BYTES, mut after_sentinel)
+        assert after_sentinel[0u64] == 0x5Au8
+
+        // Push/pop publish HEAD and TAIL via release stores visible to acquire loads,
+        // including full 64-bit unsigned cursor values with the high bit set.
+        let base_cur: u64 = 0x8000_0000_0000_0040u64
+        sys.SysC.msys_atomic_store_u64_rel(r + wire.RING_OFF_HEAD, base_cur)
+        sys.SysC.msys_atomic_store_u64_rel(r + wire.RING_OFF_TAIL, base_cur)
+        assert dual_ring_head(r) == base_cur
+        assert dual_ring_tail(r) == base_cur
+        assert dual_ring_push(r, "arm64-acq-rel")
+        assert sys.SysC.msys_atomic_load_u64_acq(r + wire.RING_OFF_HEAD) == base_cur + 17u64
+        assert dual_ring_head(r) == base_cur + 17u64
+        assert dual_ring_peek_len(r) == 13i64
+        let out: [u8; 32] = [0u8; 32]
+        assert dual_ring_pop(r, mut out) == 13i64
+        assert bytes_to_str(out[0u64..13u64]) == "arm64-acq-rel"
+        assert sys.SysC.msys_atomic_load_u64_acq(r + wire.RING_OFF_TAIL) == base_cur + 17u64
+        assert dual_ring_tail(r) == base_cur + 17u64
+
+        // Increment drop counter, verify invalid re-init preserves state, then re-init to 128.
+        let big: [u8; 64] = [0x11u8; 64]
+        assert !dual_ring_push(r, big)
+        assert dual_ring_dropped(r) == 1u64
+        assert !dual_ring_init(r, 7u64)
+        assert !dual_ring_init(r, 9u64)
+        assert dual_ring_cap(r) == 64u64
+        assert dual_ring_dropped(r) == 1u64
+        assert dual_ring_head(r) == base_cur + 17u64
+
+        assert dual_ring_init(r, 128u64)
+        assert dual_ring_cap(r) == 128u64
+        assert dual_ring_dropped(r) == 0u64
+        assert sys.SysC.msys_atomic_load_u64_acq(r + wire.RING_OFF_HEAD) == 0u64
+        assert sys.SysC.msys_atomic_load_u64_acq(r + wire.RING_OFF_TAIL) == 0u64
+        assert dual_ring_peek_len(r) == DUAL_RING_EMPTY
+    }
+}
+
+test "svc OP_ASSETS_ASSET_EXISTS checks mmap generation and fails closed on stale slot" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemEnv } {
+        let dir: str = rt_test_temp_dir("asset_exists_gen")
+        let slot_a: u32 = 14u32
+        let slot_b: u32 = 15u32
+        let path_a: str = path_join(dir, "a.clot")
+        let path_b: str = path_join(dir, "b.clot")
+        let path_c: str = path_join(dir, "c.clot")
+        let raw_a: Vec<u8> = rt_make_asset_clot("demo:shared.txt", "slot-a", "demo:empty.txt", "")
+        let raw_b: Vec<u8> = rt_make_asset_clot("demo:shared.txt", "slot-b", "", "")
+        let raw_c: Vec<u8> = rt_make_asset_clot("demo:shared.txt", "slot-c", "", "")
+        std.sys.Fs.write_atomic(path_a, raw_a.view_of())?
+        std.sys.Fs.write_atomic(path_b, raw_b.view_of())?
+        std.sys.Fs.write_atomic(path_c, raw_c.view_of())?
+        defer {
+            let _ra: bool = try { std.sys.Fs.remove(path_a)?; true } catch { std.sys.IoError { .. } => false }
+            let _rb: bool = try { std.sys.Fs.remove(path_b)?; true } catch { std.sys.IoError { .. } => false }
+            let _rc: bool = try { std.sys.Fs.remove(path_c)?; true } catch { std.sys.IoError { .. } => false }
+        }
+
+        let gen_a: u64 = 0u64
+        let gen_b: u64 = 0u64
+        let sz_a: i64 = sys.SysC.msys_mmap_open_ex(slot_a, path_a, mut gen_a)
+        let sz_b: i64 = sys.SysC.msys_mmap_open_ex(slot_b, path_b, mut gen_b)
+        assert sz_a == raw_a.len().to_i64() && gen_a != 0u64
+        assert sz_b == raw_b.len().to_i64() && gen_b != 0u64
+        defer {
+            sys.SysC.msys_mmap_close(slot_a)
+            sys.SysC.msys_mmap_close(slot_b)
+        }
+
+        let out_addr: u64 = RtC.mrt_alloc_zero(16u64)
+        assert out_addr != 0u64
+        defer RtC.mrt_free(out_addr)
+
+        let shared_h: u64 = std.hash.xxh64("demo:shared.txt", 0u64)
+        let empty_h: u64 = std.hash.xxh64("demo:empty.txt", 0u64)
+        let sim_h: u64 = std.hash.xxh64("demo:sim_only.txt", 0u64)
+        let miss_h: u64 = std.hash.xxh64("demo:missing.txt", 0u64)
+
+        let bh: u64 = std.hot.box_new_shared<HostBridge>(HostBridge.new())
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        b.clot_addrs[slot_a.to_u64()] = sys.SysC.msys_mmap_addr(slot_a)
+        b.clot_lens[slot_a.to_u64()] = sz_a.to_u64()
+        b.clot_gens[slot_a.to_u64()] = gen_a
+        b.clot_addrs[slot_b.to_u64()] = sys.SysC.msys_mmap_addr(slot_b)
+        b.clot_lens[slot_b.to_u64()] = sz_b.to_u64()
+        b.clot_gens[slot_b.to_u64()] = gen_b
+        let fb_shared: Vec<u8> = ['f', 'b']
+        b.sim.assets.insert(shared_h, move fb_shared)
+        let fb_sim: Vec<u8> = ['o', 'k']
+        b.sim.assets.insert(sim_h, move fb_sim)
+        std.hot.box_put<HostBridge>(bh, move b)
+
+        // Live generation: non-empty, 0-byte, and sim-only assets report true; missing reports false.
+        assert rt_svc_asset_exists(bh, out_addr, shared_h)
+        assert rt_svc_asset_exists(bh, out_addr, empty_h)
+        assert rt_svc_asset_exists(bh, out_addr, sim_h)
+        assert !rt_svc_asset_exists(bh, out_addr, miss_h)
+
+        // Close slot_a while bridge still holds gen_a: fail closed without touching unmapped
+        // memory, shadowing into slot_b, or falling back to b.sim.assets.
+        sys.SysC.msys_mmap_close(slot_a)
+        assert !rt_svc_asset_exists(bh, out_addr, shared_h)
+        assert !rt_svc_asset_exists(bh, out_addr, sim_h)
+
+        // Remap slot_a with a new generation: old gen_a still fails closed, updated gen_c succeeds.
+        let gen_c: u64 = 0u64
+        assert sys.SysC.msys_mmap_open_ex(slot_a, path_c, mut gen_c) == raw_c.len().to_i64()
+        assert gen_c != 0u64 && gen_c != gen_a
+        assert !rt_svc_asset_exists(bh, out_addr, shared_h)
+
+        let bu: HostBridge = std.hot.box_take<HostBridge>(bh)
+        bu.clot_addrs[slot_a.to_u64()] = sys.SysC.msys_mmap_addr(slot_a)
+        bu.clot_lens[slot_a.to_u64()] = raw_c.len()
+        bu.clot_gens[slot_a.to_u64()] = gen_c
+        std.hot.box_put<HostBridge>(bh, move bu)
+
+        assert rt_svc_asset_exists(bh, out_addr, shared_h)
+        assert !rt_svc_asset_exists(bh, out_addr, empty_h)
+        assert rt_svc_asset_exists(bh, out_addr, sim_h)
+    }
+}
+
+priv fn rt_make_recipe_and_bin_clot(
+    elem_count: u32,
+    mrcp_count: u32,
+    include_recipe: bool,
+    fourcc: u32,
+    payload: str,
+    include_bin: bool,
+) -> Vec<u8> {
+    let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+    if include_recipe {
+        let rb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(12u64)
+        rb.push_u32_le(RT_MRCP_MAGIC)
+        rb.push_u32_le(1u32)
+        rb.push_u32_le(mrcp_count)
+        pack.ClotBuilder.set_section_bytes(mut cb, pack.SECT_RECIPE_GRAPH, elem_count, rb.view_of())
+    }
+    if include_bin {
+        let plen: u32 = payload.len().to_u32()
+        let bb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64 + payload.len())
+        bb.push_u32_le(1u32)
+        bb.push_u32_le(0u32)
+        bb.push_u32_le(0u32)
+        bb.push_u32_le(0u32)
+        bb.push_u32_le(fourcc)
+        bb.push_u32_le(32u32)
+        bb.push_u32_le(plen)
+        bb.push_u32_le(0u32)
+        bb.push_str(payload)
+        pack.ClotBuilder.set_bin_tables(mut cb, bb.view_of())
+    }
+    pack.ClotBuilder.finish(move cb)
+}
+
+test "clot_slots_recipe_count and clot_slots_copy_bin_subtable check mmap gen and fail closed" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemEnv } {
+        let dir: str = rt_test_temp_dir("recipe_bin_gen")
+        let slot_a: u32 = 14u32
+        let slot_b: u32 = 15u32
+        let tag_ok: u32 = 0x54534554u32
+        let tag_miss: u32 = 0x4E4F5045u32
+        let path_a: str = path_join(dir, "rb_a.clot")
+        let path_b: str = path_join(dir, "rb_b.clot")
+        let path_c: str = path_join(dir, "rb_c.clot")
+        // slot_a: elem_count == 0 falls back to MRCP header count (42); bin payload "alpha-bin".
+        let raw_a: Vec<u8> = rt_make_recipe_and_bin_clot(0u32, 42u32, true, tag_ok, "alpha-bin", true)
+        // slot_b: backup entry in later slot (99, "bravo-bin") that must never shadow a stale slot_a.
+        let raw_b: Vec<u8> = rt_make_recipe_and_bin_clot(99u32, 7u32, true, tag_ok, "bravo-bin", true)
+        // slot_c: non-zero elem_count (17) takes precedence over MRCP count; empty bin payload.
+        let raw_c: Vec<u8> = rt_make_recipe_and_bin_clot(17u32, 88u32, true, tag_ok, "", true)
+        std.sys.Fs.write_atomic(path_a, raw_a.view_of())?
+        std.sys.Fs.write_atomic(path_b, raw_b.view_of())?
+        std.sys.Fs.write_atomic(path_c, raw_c.view_of())?
+        defer {
+            let _ra: bool = try { std.sys.Fs.remove(path_a)?; true } catch { std.sys.IoError { .. } => false }
+            let _rb: bool = try { std.sys.Fs.remove(path_b)?; true } catch { std.sys.IoError { .. } => false }
+            let _rc: bool = try { std.sys.Fs.remove(path_c)?; true } catch { std.sys.IoError { .. } => false }
+        }
+
+        let gen_a: u64 = 0u64
+        let gen_b: u64 = 0u64
+        let sz_a: i64 = sys.SysC.msys_mmap_open_ex(slot_a, path_a, mut gen_a)
+        let sz_b: i64 = sys.SysC.msys_mmap_open_ex(slot_b, path_b, mut gen_b)
+        assert sz_a == raw_a.len().to_i64() && gen_a != 0u64
+        assert sz_b == raw_b.len().to_i64() && gen_b != 0u64
+        defer {
+            sys.SysC.msys_mmap_close(slot_a)
+            sys.SysC.msys_mmap_close(slot_b)
+        }
+
+        let addrs: [u64; 16] = [0u64; 16]
+        let lens: [u64; 16] = [0u64; 16]
+        let gens: [u64; 16] = [0u64; 16]
+        let empty: [u8; 0] = []
+        let out: [u8; 16] = [0u8; 16]
+        assert clot_slots_recipe_count(addrs, lens, gens) == CLOT_COPY_MISS
+        assert clot_slots_copy_bin_subtable(addrs, lens, gens, tag_ok, mut out) == CLOT_COPY_MISS
+
+        addrs[slot_a.to_u64()] = sys.SysC.msys_mmap_addr(slot_a)
+        lens[slot_a.to_u64()] = sz_a.to_u64()
+        gens[slot_a.to_u64()] = gen_a
+        addrs[slot_b.to_u64()] = sys.SysC.msys_mmap_addr(slot_b)
+        lens[slot_b.to_u64()] = sz_b.to_u64()
+        gens[slot_b.to_u64()] = gen_b
+
+        // Live generation: MRCP fallback count, sizing probe, partial copy, full copy, and miss.
+        assert clot_slots_recipe_count(addrs, lens, gens) == 42i64
+        assert clot_slots_copy_bin_subtable(addrs, lens, gens, tag_ok, mut empty) == 9i64
+        let short_out: [u8; 5] = [0u8; 5]
+        assert clot_slots_copy_bin_subtable(addrs, lens, gens, tag_ok, mut short_out) == 9i64
+        assert bytes_to_str(short_out) == "alpha"
+        assert clot_slots_copy_bin_subtable(addrs, lens, gens, tag_ok, mut out) == 9i64
+        assert bytes_to_str(out[0u64..9u64]) == "alpha-bin"
+        assert clot_slots_copy_bin_subtable(addrs, lens, gens, tag_miss, mut out) == CLOT_COPY_MISS
+
+        // Close slot_a while gen_a is still tracked: must fail closed without shadowing slot_b.
+        sys.SysC.msys_mmap_close(slot_a)
+        assert clot_slots_recipe_count(addrs, lens, gens) == CLOT_COPY_STALE
+        assert clot_slots_copy_bin_subtable(addrs, lens, gens, tag_ok, mut out) == CLOT_COPY_STALE
+        assert clot_slots_copy_bin_subtable(addrs, lens, gens, tag_ok, mut empty) == CLOT_COPY_STALE
+
+        // Remap slot_a with raw_c: old gen_a still returns CLOT_COPY_STALE; updated gen_c succeeds.
+        let gen_c: u64 = 0u64
+        assert sys.SysC.msys_mmap_open_ex(slot_a, path_c, mut gen_c) == raw_c.len().to_i64()
+        assert gen_c != 0u64 && gen_c != gen_a
+        assert clot_slots_recipe_count(addrs, lens, gens) == CLOT_COPY_STALE
+        assert clot_slots_copy_bin_subtable(addrs, lens, gens, tag_ok, mut out) == CLOT_COPY_STALE
+
+        addrs[slot_a.to_u64()] = sys.SysC.msys_mmap_addr(slot_a)
+        lens[slot_a.to_u64()] = raw_c.len()
+        gens[slot_a.to_u64()] = gen_c
+        assert clot_slots_recipe_count(addrs, lens, gens) == 17i64
+        assert clot_slots_copy_bin_subtable(addrs, lens, gens, tag_ok, mut out) == 0i64
+
+        // Synthetic (gen == 0) heap buffer continues to work via single-copy helpers.
+        let syn_raw: Vec<u8> = rt_make_recipe_and_bin_clot(0u32, 13u32, true, tag_ok, "syn", true)
+        let syn_addr: u64 = RtC.mrt_alloc_zero(syn_raw.len())
+        assert syn_addr != 0u64
+        defer RtC.mrt_free(syn_addr)
+        sys.SysC.msys_mem_write(syn_addr, syn_raw.view_of())
+        let s_addrs: [u64; 16] = [0u64; 16]
+        let s_lens: [u64; 16] = [0u64; 16]
+        let s_gens: [u64; 16] = [0u64; 16]
+        s_addrs[0u64] = syn_addr
+        s_lens[0u64] = syn_raw.len()
+        assert clot_slots_recipe_count(s_addrs, s_lens, s_gens) == 13i64
+        assert clot_slots_copy_bin_subtable(s_addrs, s_lens, s_gens, tag_ok, mut out) == 3i64
+        assert bytes_to_str(out[0u64..3u64]) == "syn"
+    }
+}
