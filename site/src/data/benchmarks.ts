@@ -85,15 +85,12 @@ export interface LoaderSizeRow {
   accent?: boolean;
 }
 
-// Baseline runtime core bytes from tests/bench/receipts/bundle_sizes.json
-// (Windows x64 sum recorded prior to the unified marrow-agent-core.jar cutover; awaiting re-measure).
-const MARROW_CORE_WIN_BYTES = 1_487_993;
-
+// Measured runtime core bytes from tests/bench/receipts/bundle_sizes.json.
 export const LOADER_SIZES: readonly LoaderSizeRow[] = [
   {
     label: "Marrow core",
     detail: "Win x64 · DLL + JARs",
-    bytes: MARROW_CORE_WIN_BYTES,
+    bytes: numOrNull(RECEIPT_SUMMARY.marrowArtifacts?.runtimeCoreWinBytes),
     accent: true,
   },
   {

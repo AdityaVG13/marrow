@@ -83,7 +83,7 @@ export const COMING_FROM_ECOSYSTEMS: readonly ComingFromEcosystem[] = [
     marrowEquivalent: "WorldPool, datapack MTAG CSR, kit_vanilla, net",
     mcEras: "1.7.10 · 1.21.1 · 26.1.2",
     readMinutes: 6,
-    status: "1.7.10 host WIP",
+    status: "10/10 captures live",
   },
   {
     slug: "coming-from-mixin",

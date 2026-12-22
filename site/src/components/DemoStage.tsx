@@ -142,6 +142,7 @@ function DemoWipeViewport({
             className="stage-media"
             src={beforeSrc}
             poster={before.poster}
+            aria-label={before.alt ?? before.label}
             width={1280}
             height={720}
             playsInline
@@ -170,6 +171,7 @@ function DemoWipeViewport({
               className="stage-media"
               src={afterSrc}
               poster={after.poster}
+              aria-label={after.alt ?? after.label}
               width={1280}
               height={720}
               playsInline
@@ -375,6 +377,7 @@ function CompareStage({ demo }: { demo: DemoSpec }) {
                     ref={leftRef}
                     src={beforeSrc}
                     poster={before.poster}
+                    aria-label={before.alt ?? before.label}
                     width={1280}
                     height={720}
                     playsInline
@@ -401,6 +404,7 @@ function CompareStage({ demo }: { demo: DemoSpec }) {
                     ref={rightRef}
                     src={afterSrc}
                     poster={after.poster}
+                    aria-label={after.alt ?? after.label}
                     width={1280}
                     height={720}
                     playsInline
@@ -452,7 +456,7 @@ export function DemoStage({ demo }: { demo: DemoSpec }) {
           {isPending ? (
             <PendingSlot kind={demo.kind} label={label} />
           ) : demo.kind === "video" ? (
-            <video src={mediaSrc} poster={demo.poster} width={1280} height={720} controls playsInline muted loop preload="metadata" />
+            <video src={mediaSrc} poster={demo.poster} aria-label={demo.alt ?? label} width={1280} height={720} controls playsInline muted loop preload="metadata" />
           ) : (
             <img src={mediaSrc} alt={demo.alt ?? label} width={1280} height={720} loading="lazy" />
           )}
