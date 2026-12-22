@@ -90,6 +90,7 @@ public final class ShaderShadowPassDriver {
     public static final int GL_TEXTURE_BINDING_2D = 0x8069;
     public static final int GL_CLAMP_TO_BORDER = 0x812D;
     public static final int GL_DEPTH_COMPONENT24 = 0x81A6;
+    public static final int GL_MAX_VIEWPORTS = 0x825B;
     public static final int GL_TEXTURE0 = ShaderGbufferBridge.GL_TEXTURE0;
     public static final int GL_ACTIVE_TEXTURE = 0x84E0;
     public static final int GL_MAX_DRAW_BUFFERS = ShaderGbufferBridge.GL_MAX_DRAW_BUFFERS;
@@ -143,6 +144,8 @@ public final class ShaderShadowPassDriver {
     };
     private static final int[] NONE_DRAW_BUFFERS = new int[] { GL_NONE };
     private static final int MAX_INDEXED_BLEND_BUFFERS = 64;
+    private static final int INITIAL_INDEXED_VIEWPORTS = 16;
+    private static final int MAX_INDEXED_VIEWPORTS = 64;
 
     // -----------------------------------------------------------------------
     // Driver instance state
@@ -182,6 +185,7 @@ public final class ShaderShadowPassDriver {
     private final boolean[] savedColorMask = new boolean[4];
     private final float[] savedClearColor = new float[4];
     private boolean[] savedIndexedBlend = new boolean[ShaderGbufferBridge.MAX_DRAW_BUFFERS];
+    private boolean[] savedIndexedScissor = new boolean[INITIAL_INDEXED_VIEWPORTS];
 
     /** Creates a shadow pass driver without a diagnostic ring. */
     public ShaderShadowPassDriver() {
@@ -382,7 +386,8 @@ public final class ShaderShadowPassDriver {
      * {@link #shadowPassInterval()}.
      *
      * <p>Every saved host GL binding (read/draw FBO, active program, viewport, scissor test enable
-     * (viewport 0 only when indexed scissor is supported), cull face and mode, depth test/mask/func,
+     * (per viewport up to {@link #GL_MAX_VIEWPORTS} when indexed scissor is supported, with stage
+     * toggles scoped to viewport 0), cull face and mode, depth test/mask/func,
      * blend enable (per draw buffer when indexed capabilities are supported), polygon offset
      * enable/factor/units, and color write mask)
      * is restored inside {@code finally} even when a draw callback throws.
@@ -422,10 +427,24 @@ public final class ShaderShadowPassDriver {
         final int savedProgram = gl.getInteger(GL_CURRENT_PROGRAM);
         final boolean savedHasViewport = gl.getViewport(savedViewport);
         final boolean indexedEnableSupported = gl.supportsIndexedEnable();
-        final boolean useIndexedScissor = indexedEnableSupported && gl.supportsIndexedScissor();
-        final boolean savedScissorEnabled = useIndexedScissor
-                ? gl.isEnabledi(GL_SCISSOR_TEST, 0)
-                : gl.isEnabled(GL_SCISSOR_TEST);
+        int savedIndexedScissorCount = 0;
+        if (indexedEnableSupported && gl.supportsIndexedScissor()) {
+            int rawMaxViewports = gl.getInteger(GL_MAX_VIEWPORTS);
+            if (rawMaxViewports > 0) {
+                int count = Math.min(rawMaxViewports, MAX_INDEXED_VIEWPORTS);
+                boolean[] slots = savedIndexedScissor;
+                if (slots.length < count) {
+                    slots = new boolean[count];
+                    savedIndexedScissor = slots;
+                }
+                for (int i = 0; i < count; i++) {
+                    slots[i] = gl.isEnabledi(GL_SCISSOR_TEST, i);
+                }
+                savedIndexedScissorCount = count;
+            }
+        }
+        final boolean useIndexedScissor = savedIndexedScissorCount > 0;
+        final boolean savedScissorEnabled = !useIndexedScissor && gl.isEnabled(GL_SCISSOR_TEST);
         final boolean savedCullEnabled = gl.isEnabled(GL_CULL_FACE);
         final int savedCullMode = gl.getInteger(GL_CULL_FACE_MODE);
         final boolean savedDepthTestEnabled = gl.isEnabled(GL_DEPTH_TEST);
@@ -604,11 +623,24 @@ public final class ShaderShadowPassDriver {
                                 diag, "executeShadowPass.blendState", primaryFailure, restoreFailure, t);
                     }
                 }
-                try {
-                    setScissorTest(gl, useIndexedScissor, savedScissorEnabled);
-                } catch (Throwable t) {
-                    restoreFailure = recordRestoreFailure(
-                            diag, "executeShadowPass.scissorTest", primaryFailure, restoreFailure, t);
+                if (savedIndexedScissorCount > 0) {
+                    boolean[] slots = savedIndexedScissor;
+                    for (int i = 0; i < savedIndexedScissorCount; i++) {
+                        try {
+                            setCapIndexed(gl, GL_SCISSOR_TEST, i, slots[i]);
+                        } catch (Throwable t) {
+                            restoreFailure = recordRestoreFailure(
+                                    diag, "executeShadowPass.scissorTest[" + i + "]",
+                                    primaryFailure, restoreFailure, t);
+                        }
+                    }
+                } else {
+                    try {
+                        setCap(gl, GL_SCISSOR_TEST, savedScissorEnabled);
+                    } catch (Throwable t) {
+                        restoreFailure = recordRestoreFailure(
+                                diag, "executeShadowPass.scissorTest", primaryFailure, restoreFailure, t);
+                    }
                 }
                 if (savedHasViewport) {
                     try {

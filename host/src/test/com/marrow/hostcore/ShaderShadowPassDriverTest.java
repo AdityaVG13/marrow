@@ -4302,16 +4302,192 @@ public final class ShaderShadowPassDriverTest {
         check(threw, "idxScissor: exception propagated");
         check(gl.indexedScissor[0] && !gl.indexedScissor[1], "idxScissor: restored vp0 only on throw");
 
+        // 3b. Scalar glEnable(GL_SCISSOR_TEST) inside a callback enables all viewports; stage
+        //     toggles stay scoped to viewport 0, and finally restores every viewport up to GL_MAX_VIEWPORTS.
+        gl.maxViewports = 4;
+        Arrays.fill(gl.indexedScissor, false);
+        gl.indexedScissor[0] = false;
+        gl.indexedScissor[1] = false;
+        gl.indexedScissor[2] = true;
+        gl.indexedScissor[3] = false;
+        gl.scissorEnabled = false;
+        scalarEnBefore = gl.scalarScissorEnableCalls;
+        scalarDisBefore = gl.scalarScissorDisableCalls;
+        final boolean[] cutoutSeen = new boolean[] { true, false };
+        check(driver.executeShadowPass(
+                bridge, gl,
+                new ShadowDrawCallback() {
+                    @Override public void draw(ShadowCamera c) {
+                        gl.enable(ShaderShadowPassDriver.GL_SCISSOR_TEST);
+                    }
+                },
+                new ShadowDrawCallback() {
+                    @Override public void draw(ShadowCamera c) {
+                        cutoutSeen[0] = gl.indexedScissor[0];
+                        cutoutSeen[1] = gl.indexedScissor[1];
+                    }
+                },
+                null,
+                null),
+                "idxScissor: scalar enable in opaque callback succeeded");
+        check(!cutoutSeen[0] && cutoutSeen[1],
+                "idxScissor: stage toggle clears viewport 0 only after scalar enable");
+        check(!gl.indexedScissor[0] && !gl.indexedScissor[1] && gl.indexedScissor[2] && !gl.indexedScissor[3],
+                "idxScissor: all viewports restored after scalar enable in opaque callback");
+        check(!gl.scissorEnabled, "idxScissor: viewport 0 scalar mirror restored false");
+        checkEq(scalarEnBefore + 1, gl.scalarScissorEnableCalls,
+                "idxScissor: driver emitted zero extra scalar enables");
+        checkEq(scalarDisBefore, gl.scalarScissorDisableCalls,
+                "idxScissor: driver emitted zero scalar disables");
+
+        // 3c. Scalar glDisable(GL_SCISSOR_TEST) inside a callback is also restored per viewport.
+        gl.indexedScissor[0] = false;
+        gl.indexedScissor[1] = true;
+        gl.indexedScissor[2] = true;
+        gl.indexedScissor[3] = false;
+        gl.scissorEnabled = false;
+        scalarEnBefore = gl.scalarScissorEnableCalls;
+        scalarDisBefore = gl.scalarScissorDisableCalls;
+        check(driver.executeShadowPass(
+                bridge, gl,
+                new ShadowDrawCallback() {
+                    @Override public void draw(ShadowCamera c) {
+                        gl.disable(ShaderShadowPassDriver.GL_SCISSOR_TEST);
+                    }
+                },
+                null, null, null),
+                "idxScissor: scalar disable in opaque callback succeeded");
+        check(!gl.indexedScissor[0] && gl.indexedScissor[1] && gl.indexedScissor[2] && !gl.indexedScissor[3],
+                "idxScissor: all viewports restored after scalar disable in opaque callback");
+        checkEq(scalarEnBefore, gl.scalarScissorEnableCalls,
+                "idxScissor: scalar disable restore emitted zero scalar enables");
+        checkEq(scalarDisBefore + 1, gl.scalarScissorDisableCalls,
+                "idxScissor: scalar disable restore emitted zero extra scalar disables");
+
+        // 3d. Scalar glEnable(GL_SCISSOR_TEST) followed by callback throw restores every viewport.
+        gl.indexedScissor[0] = false;
+        gl.indexedScissor[1] = false;
+        gl.indexedScissor[2] = true;
+        gl.indexedScissor[3] = false;
+        gl.scissorEnabled = false;
+        threw = false;
+        try {
+            driver.executeShadowPass(bridge, gl, new ShadowDrawCallback() {
+                @Override public void draw(ShadowCamera c) {
+                    gl.enable(ShaderShadowPassDriver.GL_SCISSOR_TEST);
+                    throw new IllegalStateException("scalar scissor boom");
+                }
+            }, null, null, null);
+        } catch (IllegalStateException expected) {
+            threw = "scalar scissor boom".equals(expected.getMessage());
+        }
+        check(threw, "idxScissor: scalar enable throw propagated");
+        check(!gl.indexedScissor[0] && !gl.indexedScissor[1] && gl.indexedScissor[2] && !gl.indexedScissor[3],
+                "idxScissor: all viewports restored after scalar enable and throw");
+
+        // 3e. Per-viewport restore failure isolation for both disablei and enablei.
+        gl.indexedScissor[0] = false;
+        gl.indexedScissor[1] = false;
+        gl.indexedScissor[2] = false;
+        gl.indexedScissor[3] = true;
+        gl.scissorEnabled = false;
+        gl.throwOnScissorDisableiIndex = 1;
+        try {
+            expectThrows(IllegalStateException.class, new Runnable() {
+                @Override public void run() {
+                    driver.executeShadowPass(bridge, gl, new ShadowDrawCallback() {
+                        @Override public void draw(ShadowCamera c) {
+                            gl.enable(ShaderShadowPassDriver.GL_SCISSOR_TEST);
+                        }
+                    }, null, null, null);
+                }
+            }, "idxScissor: disablei restore failure propagated when primary succeeded");
+        } finally {
+            gl.throwOnScissorDisableiIndex = -1;
+        }
+        check(!gl.indexedScissor[0] && !gl.indexedScissor[2] && gl.indexedScissor[3],
+                "idxScissor: remaining viewports restored despite disablei failure");
+
+        Arrays.fill(gl.indexedBlend, false);
+        gl.blendEnabled = false;
+        gl.indexedScissor[0] = true;
+        gl.indexedScissor[1] = true;
+        gl.indexedScissor[2] = true;
+        gl.indexedScissor[3] = false;
+        gl.scissorEnabled = true;
+        gl.throwOnEnableiIndex = 1;
+        try {
+            expectThrows(IllegalStateException.class, new Runnable() {
+                @Override public void run() {
+                    driver.executeShadowPass(bridge, gl, new ShadowDrawCallback() {
+                        @Override public void draw(ShadowCamera c) {
+                            gl.disable(ShaderShadowPassDriver.GL_SCISSOR_TEST);
+                        }
+                    }, null, null, null);
+                }
+            }, "idxScissor: enablei restore failure propagated when primary succeeded");
+        } finally {
+            gl.throwOnEnableiIndex = -1;
+        }
+        check(gl.indexedScissor[0] && gl.indexedScissor[2] && !gl.indexedScissor[3],
+                "idxScissor: remaining viewports restored despite enablei failure");
+
+        // 3f. >16 viewports grow reusable scratch storage and >64 clamps to the bounded cap.
+        gl.maxViewports = 20;
+        Arrays.fill(gl.indexedScissor, false);
+        gl.indexedScissor[19] = true;
+        gl.scissorEnabled = false;
+        check(driver.executeShadowPass(bridge, gl, new ShadowDrawCallback() {
+            @Override public void draw(ShadowCamera c) {
+                gl.disable(ShaderShadowPassDriver.GL_SCISSOR_TEST);
+            }
+        }, null, null, null), "idxScissor: 20-viewport pass 1");
+        check(!gl.indexedScissor[0] && gl.indexedScissor[19], "idxScissor: viewport 19 restored pass 1");
+        gl.indexedScissor[18] = true;
+        check(driver.executeShadowPass(bridge, gl, new ShadowDrawCallback() {
+            @Override public void draw(ShadowCamera c) {
+                gl.disable(ShaderShadowPassDriver.GL_SCISSOR_TEST);
+            }
+        }, null, null, null), "idxScissor: 20-viewport pass 2");
+        check(!gl.indexedScissor[0] && gl.indexedScissor[18] && gl.indexedScissor[19],
+                "idxScissor: viewports 18 and 19 restored pass 2");
+
+        gl.maxViewports = 80;
+        Arrays.fill(gl.indexedScissor, false);
+        gl.scissorEnabled = false;
+        check(driver.executeShadowPass(bridge, gl, new ShadowDrawCallback() {
+            @Override public void draw(ShadowCamera c) {
+                gl.enable(ShaderShadowPassDriver.GL_SCISSOR_TEST);
+            }
+        }, null, null, null), "idxScissor: 80-viewport clamped pass");
+        check(!gl.indexedScissor[63], "idxScissor: viewport 63 restored within cap");
+        check(gl.indexedScissor[64], "idxScissor: viewport 64 above cap left untouched");
+
+        // 3g. GL_MAX_VIEWPORTS <= 0 falls back cleanly to scalar scissor operations.
+        gl.maxViewports = 0;
+        gl.scissorEnabled = true;
+        Arrays.fill(gl.indexedScissor, true);
+        scalarEnBefore = gl.scalarScissorEnableCalls;
+        scalarDisBefore = gl.scalarScissorDisableCalls;
+        check(driver.executeShadowPass(bridge, gl, null, null, null, null),
+                "idxScissor: maxViewports=0 fallback succeeded");
+        check(gl.scissorEnabled, "idxScissor: maxViewports=0 restored true");
+        check(gl.scalarScissorEnableCalls > scalarEnBefore, "idxScissor: maxViewports=0 used scalar enable");
+        check(gl.scalarScissorDisableCalls > scalarDisBefore, "idxScissor: maxViewports=0 used scalar disable");
+        gl.maxViewports = 16;
+
         // 4. Single-viewport context with indexed blend enabled keeps scalar scissor operations
-        //    and never invokes isEnabledi/enablei/disablei for GL_SCISSOR_TEST.
+        //    and never invokes isEnabledi/enablei/disablei for GL_SCISSOR_TEST or queries GL_MAX_VIEWPORTS.
         gl.supportIndexedEnable = true;
         gl.supportIndexedScissor = false;
         gl.scissorEnabled = true;
+        int maxVpQueriesBefore = gl.maxViewportsQueries;
         scalarEnBefore = gl.scalarScissorEnableCalls;
         scalarDisBefore = gl.scalarScissorDisableCalls;
         check(driver.executeShadowPass(bridge, gl, null, null, null, null),
                 "idxScissor: single-viewport fallback succeeded");
         check(gl.scissorEnabled, "idxScissor: single-viewport restored true");
+        checkEq(maxVpQueriesBefore, gl.maxViewportsQueries, "idxScissor: single-viewport skips GL_MAX_VIEWPORTS query");
         check(gl.scalarScissorEnableCalls > scalarEnBefore, "idxScissor: single-viewport used scalar enable");
         check(gl.scalarScissorDisableCalls > scalarDisBefore, "idxScissor: single-viewport used scalar disable");
 
@@ -4777,13 +4953,16 @@ public final class ShaderShadowPassDriverTest {
         boolean supportIndexedEnable;
         boolean supportIndexedScissor;
         int maxDrawBuffers = 8;
+        int maxViewports = 16;
         final boolean[] indexedBlend = new boolean[128];
-        final boolean[] indexedScissor = new boolean[16];
+        final boolean[] indexedScissor = new boolean[128];
         int maxDrawBuffersQueries;
+        int maxViewportsQueries;
         int scalarBlendEnableCalls;
         int scalarScissorEnableCalls;
         int scalarScissorDisableCalls;
         int throwOnEnableiIndex = -1;
+        int throwOnScissorDisableiIndex = -1;
         boolean depthTestEnabled;
         boolean depthMask = true;
         int depthFunc = 0x0201;
@@ -5066,6 +5245,9 @@ public final class ShaderShadowPassDriverTest {
                 return;
             }
             if (cap == ShaderShadowPassDriver.GL_SCISSOR_TEST) {
+                if (throwOnScissorDisableiIndex >= 0 && index == throwOnScissorDisableiIndex) {
+                    throw new IllegalStateException("disablei boom " + index);
+                }
                 if (!supportIndexedScissor) {
                     throw new IllegalStateException("GL_INVALID_ENUM: indexed scissor unsupported");
                 }
@@ -5099,6 +5281,7 @@ public final class ShaderShadowPassDriverTest {
             if (pname == ShaderShadowPassDriver.GL_CULL_FACE_MODE) { return cullFaceMode; }
             if (pname == ShaderShadowPassDriver.GL_DEPTH_FUNC) { return depthFunc; }
             if (pname == ShaderShadowPassDriver.GL_MAX_DRAW_BUFFERS) { maxDrawBuffersQueries++; return maxDrawBuffers; }
+            if (pname == ShaderShadowPassDriver.GL_MAX_VIEWPORTS) { maxViewportsQueries++; return maxViewports; }
             if (pname == ShaderShadowPassDriver.GL_ACTIVE_TEXTURE) { return activeTextureUnit; }
             if (pname == ShaderShadowPassDriver.GL_TEXTURE_BINDING_2D) {
                 Integer v = boundTexByUnit.get(Integer.valueOf(activeTextureUnit - ShaderShadowPassDriver.GL_TEXTURE0));

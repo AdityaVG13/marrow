@@ -125,6 +125,9 @@ public final class VanillaJeiTransferBridgeTest {
         run("craftModesAndMaxStackCaps", new TestBody() {
             @Override public void run() { testCraftModesAndMaxStackCaps(); }
         });
+        run("unlimitedMaxStackCapAndIntMaxBinarySearch", new TestBody() {
+            @Override public void run() { testUnlimitedMaxStackCapAndIntMaxBinarySearch(); }
+        });
         run("missingMaskAndPartialGhost", new TestBody() {
             @Override public void run() { testMissingMaskAndPartialGhost(); }
         });
@@ -1361,6 +1364,92 @@ public final class VanillaJeiTransferBridgeTest {
             new RecipeSlot[] { RecipeSlot.exact(0, ITEM_OAK_PLANKS, 2) });
         checkEq(32, rc2.craftCount, "countPerCraft=2 -> 32");
         checkEq(64, ops2.readSlot(1).count, "slot 1 count 64");
+    }
+
+    private static void testUnlimitedMaxStackCapAndIntMaxBinarySearch() {
+        RecipeSlot[] oneOver = new RecipeSlot[] { RecipeSlot.exact(0, ITEM_OVERSTACK, 1) };
+
+        // 1. Item and slot caps both at Integer.MAX_VALUE with 80 items: CraftStack=64, CraftAll=80.
+        FakeMenuOps opsStack = new FakeMenuOps(46, 0, Integer.MAX_VALUE);
+        opsStack.set(10, SlotSnapshot.of(ITEM_OVERSTACK, 80, Integer.MAX_VALUE));
+        Map<String, Long> mStack = opsStack.massMap();
+        TransferResult rStack = VanillaJeiTransferBridge.executeTransfer(
+            opsStack, VanillaMenuLayout.CRAFTING, TransferRequest.of(70, TransferMode.CRAFT_STACK, 1, 1, false),
+            oneOver);
+        checkEq(JeiTransferStatus.OK, rStack.status, "unlimited cap CraftStack status");
+        checkEq(64, rStack.craftCount, "unlimited cap CraftStack caps at 64");
+        checkEq(64, opsStack.readSlot(1).count, "unlimited cap CraftStack slot 1");
+        checkEq(16, opsStack.readSlot(10).count, "unlimited cap CraftStack remainder");
+        checkEq(mStack, opsStack.massMap(), "unlimited cap CraftStack mass conserved");
+
+        FakeMenuOps opsAll = new FakeMenuOps(46, 0, Integer.MAX_VALUE);
+        opsAll.set(10, SlotSnapshot.of(ITEM_OVERSTACK, 80, Integer.MAX_VALUE));
+        Map<String, Long> mAll = opsAll.massMap();
+        TransferResult rAll = VanillaJeiTransferBridge.executeTransfer(
+            opsAll, VanillaMenuLayout.CRAFTING, TransferRequest.of(70, TransferMode.CRAFT_ALL, 1, 1, false),
+            oneOver);
+        checkEq(JeiTransferStatus.OK, rAll.status, "unlimited cap CraftAll status");
+        checkEq(80, rAll.craftCount, "unlimited cap CraftAll transfers all 80");
+        checkEq(80, opsAll.readSlot(1).count, "unlimited cap CraftAll slot 1");
+        check(opsAll.readSlot(10).isEmpty(), "unlimited cap CraftAll slot 10 empty");
+        checkEq(mAll, opsAll.massMap(), "unlimited cap CraftAll mass conserved");
+
+        // 2. Reaching hi == Integer.MAX_VALUE stops cleanly without overflowing mid + 1.
+        FakeMenuOps opsMax = new FakeMenuOps(46, 0, Integer.MAX_VALUE);
+        int firstChunk = 1_500_000_000;
+        int secondChunk = (Integer.MAX_VALUE - firstChunk) + 10;
+        opsMax.set(10, SlotSnapshot.of(ITEM_OVERSTACK, firstChunk, Integer.MAX_VALUE));
+        opsMax.set(11, SlotSnapshot.of(ITEM_OVERSTACK, secondChunk, Integer.MAX_VALUE));
+        Map<String, Long> mMax = opsMax.massMap();
+        TransferResult rMax = VanillaJeiTransferBridge.executeTransfer(
+            opsMax, VanillaMenuLayout.CRAFTING, TransferRequest.of(71, TransferMode.CRAFT_ALL, 1, 1, false),
+            oneOver);
+        checkEq(JeiTransferStatus.OK, rMax.status, "exact Integer.MAX_VALUE CraftAll status");
+        checkEq(Integer.MAX_VALUE, rMax.craftCount, "exact Integer.MAX_VALUE CraftAll craftCount");
+        checkEq(Integer.MAX_VALUE, opsMax.readSlot(1).count, "exact Integer.MAX_VALUE slot 1");
+        check(opsMax.readSlot(10).isEmpty(), "exact Integer.MAX_VALUE slot 10 empty");
+        checkEq(10, opsMax.readSlot(11).count, "exact Integer.MAX_VALUE slot 11 remainder");
+        checkEq(mMax, opsMax.massMap(), "exact Integer.MAX_VALUE mass conserved");
+
+        // 3. Pre-filled Integer.MAX_VALUE grid slot stays preserved (no sentinel reset to 0 or overflow).
+        FakeMenuOps opsFull = new FakeMenuOps(46, 0, Integer.MAX_VALUE);
+        opsFull.set(1, SlotSnapshot.of(ITEM_OVERSTACK, Integer.MAX_VALUE, Integer.MAX_VALUE));
+        opsFull.set(10, SlotSnapshot.of(ITEM_OVERSTACK, 5, Integer.MAX_VALUE));
+        TransferResult rFullOne = VanillaJeiTransferBridge.executeTransfer(
+            opsFull, VanillaMenuLayout.CRAFTING, TransferRequest.of(72, TransferMode.CRAFT_ONE, 1, 1, false),
+            oneOver);
+        checkEq(JeiTransferStatus.NO_CHANGE, rFullOne.status, "already Integer.MAX_VALUE CraftOne NO_CHANGE");
+        checkEq(Integer.MAX_VALUE, rFullOne.craftCount, "already Integer.MAX_VALUE CraftOne craftCount");
+        TransferResult rFullAll = VanillaJeiTransferBridge.executeTransfer(
+            opsFull, VanillaMenuLayout.CRAFTING, TransferRequest.of(72, TransferMode.CRAFT_ALL, 1, 1, false),
+            oneOver);
+        checkEq(JeiTransferStatus.NO_CHANGE, rFullAll.status, "already Integer.MAX_VALUE CraftAll NO_CHANGE");
+        checkEq(Integer.MAX_VALUE, rFullAll.craftCount, "already Integer.MAX_VALUE CraftAll craftCount");
+        checkEq(Integer.MAX_VALUE, opsFull.readSlot(1).count, "already Integer.MAX_VALUE slot 1 intact");
+        checkEq(5, opsFull.readSlot(10).count, "already Integer.MAX_VALUE slot 10 intact");
+
+        // 4. Pre-filled Integer.MAX_VALUE - 1 tops up by 1 cleanly in both CraftOne and CraftAll.
+        FakeMenuOps opsNearOne = new FakeMenuOps(46, 0, Integer.MAX_VALUE);
+        opsNearOne.set(1, SlotSnapshot.of(ITEM_OVERSTACK, Integer.MAX_VALUE - 1, Integer.MAX_VALUE));
+        opsNearOne.set(10, SlotSnapshot.of(ITEM_OVERSTACK, 1, Integer.MAX_VALUE));
+        TransferResult rNearOne = VanillaJeiTransferBridge.executeTransfer(
+            opsNearOne, VanillaMenuLayout.CRAFTING, TransferRequest.of(73, TransferMode.CRAFT_ONE, 1, 1, false),
+            oneOver);
+        checkEq(JeiTransferStatus.OK, rNearOne.status, "near Integer.MAX_VALUE CraftOne status");
+        checkEq(Integer.MAX_VALUE, rNearOne.craftCount, "near Integer.MAX_VALUE CraftOne craftCount");
+        checkEq(Integer.MAX_VALUE, opsNearOne.readSlot(1).count, "near Integer.MAX_VALUE CraftOne slot 1");
+        check(opsNearOne.readSlot(10).isEmpty(), "near Integer.MAX_VALUE CraftOne slot 10 empty");
+
+        FakeMenuOps opsNearAll = new FakeMenuOps(46, 0, Integer.MAX_VALUE);
+        opsNearAll.set(1, SlotSnapshot.of(ITEM_OVERSTACK, Integer.MAX_VALUE - 1, Integer.MAX_VALUE));
+        opsNearAll.set(10, SlotSnapshot.of(ITEM_OVERSTACK, 1, Integer.MAX_VALUE));
+        TransferResult rNearAll = VanillaJeiTransferBridge.executeTransfer(
+            opsNearAll, VanillaMenuLayout.CRAFTING, TransferRequest.of(73, TransferMode.CRAFT_ALL, 1, 1, false),
+            oneOver);
+        checkEq(JeiTransferStatus.OK, rNearAll.status, "near Integer.MAX_VALUE CraftAll status");
+        checkEq(Integer.MAX_VALUE, rNearAll.craftCount, "near Integer.MAX_VALUE CraftAll craftCount");
+        checkEq(Integer.MAX_VALUE, opsNearAll.readSlot(1).count, "near Integer.MAX_VALUE CraftAll slot 1");
+        check(opsNearAll.readSlot(10).isEmpty(), "near Integer.MAX_VALUE CraftAll slot 10 empty");
     }
 
     private static void testMissingMaskAndPartialGhost() {

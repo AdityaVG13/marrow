@@ -1984,12 +1984,6 @@ public final class VanillaJeiTransferBridge {
                 hiBound = slotHi;
             }
         }
-        if (minExisting == Integer.MAX_VALUE) {
-            minExisting = 0;
-        }
-        if (hiBound == Integer.MAX_VALUE) {
-            hiBound = 0;
-        }
         if (mode == TransferMode.CRAFT_STACK && hiBound > TRANSFER_CRAFT_STACK_CAP) {
             hiBound = TRANSFER_CRAFT_STACK_CAP;
         }
@@ -2052,6 +2046,9 @@ public final class VanillaJeiTransferBridge {
                 if (outcome.missingCount == 0) {
                     bestK = mid;
                     copySimSlots(tracked, trial, bestWork);
+                    if (mid == hi) {
+                        break;
+                    }
                     lo = mid + 1;
                 } else {
                     hi = mid - 1;
