@@ -49,6 +49,7 @@ public final class VirtualPackV2Test {
             testVanillaServerDataCompatibilityGuard();
             testClientModelNormalizationAndFallbacks();
             testMc26UvAtlasParticleAndOverrides();
+            testMc26VanillaRenameAliases();
             testProxyBlockNoOcclusion();
 
             testChunkIngestHeaderAndLayout(backend);
@@ -1516,6 +1517,157 @@ public final class VirtualPackV2Test {
         });
         checkEq(synthAtlas, listedAtlas.get("atlases/blocks.json"), "26.1.2 listResources emits synthesized blocks.json");
         check(vp26Synth.getRaw("assets/minecraft/atlases/blocks.json") == null, "26.1.2 getRaw stays null when synthesized");
+    }
+
+    private static void testMc26VanillaRenameAliases() {
+        String soulChain = "{\n"
+            + "  \"parent\": \"minecraft:block/chain\",\n"
+            + "  \"render_type\": \"minecraft:cutout_mipped\",\n"
+            + "  \"textures\": {\n"
+            + "    \"all\": \"enderio:block/soul_chain\",\n"
+            + "    \"particle\": \"enderio:block/soul_chain\"\n"
+            + "  }\n"
+            + "}";
+        String implicitBlockChain = "{  \"parent\": \"block/chain\", \"textures\": {\"all\": \"block/chain\", \"particle\": \"minecraft:block/chain\"}  }";
+        String itemChainParent = "{\"parent\":\"minecraft:item/chain\",\"textures\":{\"layer0\":\"minecraft:item/chain\"}}";
+        String implicitItemChain = "{\"parent\":\"item/chain\",\"textures\":{\"layer0\":\"item/chain\"}}";
+        String blockWithItemChainTex = "{\"textures\":{\"particle\":\"demo:block/p\",\"link\":\"item/chain\"}}";
+        String objSpriteChain = "{\"textures\":{\"particle\":\"demo:block/p\",\"link\":{\"sprite\":\"minecraft:block/chain\"}}}";
+        String modChainUntouched = "{  \"parent\": \"enderio:block/chain\", \"textures\": {\"all\": \"mymod:item/chain\", \"particle\": \"demo:block/p\"}  }";
+        String chainCmdBlockUntouched = "{  \"parent\": \"minecraft:block/chain_command_block\", \"textures\": {\"particle\": \"minecraft:block/chain_command_block_front\"}  }";
+        String ppTexNotRemapped = "{\"parent\":\"minecraft:item/generated\",\"textures\":{\"layer0\":\"minecraft:item/oak_pressure_plate\"}}";
+
+        String[] plateKinds = new String[] {
+            "acacia", "birch", "crimson", "dark_oak", "heavy_weighted", "jungle",
+            "light_weighted", "oak", "polished_blackstone", "spruce", "stone", "warped"
+        };
+        List<RawEntry> entries = new ArrayList<RawEntry>();
+        entries.add(entry("assets/enderio/models/block/soul_chain.json", soulChain));
+        entries.add(entry("assets/demo/models/block/imp_chain.json", implicitBlockChain));
+        entries.add(entry("assets/demo/models/item/chain_ref.json", itemChainParent));
+        entries.add(entry("assets/demo/models/item/imp_item_chain.json", implicitItemChain));
+        entries.add(entry("assets/demo/models/block/blk_item_chain.json", blockWithItemChainTex));
+        entries.add(entry("assets/demo/models/block/obj_sprite_chain.json", objSpriteChain));
+        entries.add(entry("assets/demo/models/item/mod_chain.json", modChainUntouched));
+        entries.add(entry("assets/demo/models/block/chain_cmd.json", chainCmdBlockUntouched));
+        entries.add(entry("assets/demo/models/item/pp_tex.json", ppTexNotRemapped));
+        entries.add(entry("assets/demo/models/item/imp_oak_pp.json", "{\"parent\":\"item/oak_pressure_plate\"}"));
+        for (int i = 0; i < plateKinds.length; i++) {
+            String k = plateKinds[i];
+            entries.add(entry(
+                "assets/enderio/models/item/silent_" + k + "_pressure_plate.json",
+                "{\n  \"parent\": \"minecraft:item/" + k + "_pressure_plate\"\n}"
+            ));
+        }
+
+        VfsSection vfs = buildVfsList(entries);
+        VirtualPackV2 vp17 = new VirtualPackV2(HostAbi.MC_1_7_10);
+        VirtualPackV2 vp21 = new VirtualPackV2(HostAbi.MC_1_21_1);
+        VirtualPackV2 vp26 = new VirtualPackV2(HostAbi.MC_26_1_2);
+        vp17.mountSlot(0, vfs.vfs, vfs.arena);
+        vp21.mountSlot(0, vfs.vfs, vfs.arena);
+        vp26.mountSlot(0, vfs.vfs, vfs.arena);
+
+        // 26.1.2 rewrites soul_chain and preserves its custom enderio:block/soul_chain textures.
+        checkStr(
+            "{\"parent\":\"minecraft:block/iron_chain\",\"render_type\":\"minecraft:cutout_mipped\","
+                + "\"textures\":{\"all\":\"enderio:block/soul_chain\",\"particle\":\"enderio:block/soul_chain\"}}",
+            vp26.getResource(false, "enderio", "models/block/soul_chain.json"),
+            "26.1.2 soul_chain parent remapped to minecraft:block/iron_chain"
+        );
+        // 1.21.1 and 1.7.10 remain byte-for-byte untouched.
+        checkStr(soulChain, vp21.getResource(false, "enderio", "models/block/soul_chain.json"), "1.21.1 soul_chain untouched");
+        checkStr(soulChain, vp17.getResource(false, "enderio", "models/block/soul_chain.json"), "1.7.10 soul_chain untouched");
+
+        // Implicit and explicit chain model/texture refs.
+        checkStr(
+            "{\"parent\":\"minecraft:block/iron_chain\",\"textures\":{\"all\":\"minecraft:block/iron_chain\",\"particle\":\"minecraft:block/iron_chain\"}}",
+            vp26.getResource(false, "demo", "models/block/imp_chain.json"),
+            "26.1.2 implicit block/chain parent and textures remapped"
+        );
+        checkStr(implicitBlockChain, vp21.getResource(false, "demo", "models/block/imp_chain.json"), "1.21.1 implicit block/chain untouched");
+        checkStr(implicitBlockChain, vp17.getResource(false, "demo", "models/block/imp_chain.json"), "1.7.10 implicit block/chain untouched");
+
+        checkStr(
+            "{\"parent\":\"minecraft:item/iron_chain\",\"textures\":{\"layer0\":\"minecraft:item/iron_chain\"}}",
+            vp26.getResource(false, "demo", "models/item/chain_ref.json"),
+            "26.1.2 minecraft:item/chain remapped to minecraft:item/iron_chain"
+        );
+        checkStr(itemChainParent, vp21.getResource(false, "demo", "models/item/chain_ref.json"), "1.21.1 item/chain untouched");
+        checkStr(
+            "{\"parent\":\"minecraft:item/iron_chain\",\"textures\":{\"layer0\":\"minecraft:item/iron_chain\"}}",
+            vp26.getResource(false, "demo", "models/item/imp_item_chain.json"),
+            "26.1.2 implicit item/chain remapped to minecraft:item/iron_chain"
+        );
+
+        // Block model referencing item/chain remaps before block-atlas aliasing and points blocks.json at iron_chain.
+        checkStr(
+            "{\"textures\":{\"particle\":\"demo:block/p\",\"link\":\"minecraft:block/marrow_item_alias/iron_chain\"}}",
+            vp26.getResource(false, "demo", "models/block/blk_item_chain.json"),
+            "26.1.2 block model item/chain texture remapped then atlas-aliased"
+        );
+        byte[] atlasBytes = vp26.getResource(false, "minecraft", "atlases/blocks.json");
+        check(atlasBytes != null, "26.1.2 blocks.json synthesized for aliased item/iron_chain");
+        String atlasStr = new String(atlasBytes, StandardCharsets.UTF_8);
+        check(
+            atlasStr.contains("\"resource\":\"minecraft:item/iron_chain\"")
+                && atlasStr.contains("\"sprite\":\"minecraft:block/marrow_item_alias/iron_chain\"")
+                && !atlasStr.contains("\"minecraft:item/chain\""),
+            "26.1.2 blocks.json references minecraft:item/iron_chain instead of removed chain: " + atlasStr
+        );
+
+        // Object texture {"sprite": "minecraft:block/chain"} remapped cleanly.
+        checkStr(
+            "{\"textures\":{\"particle\":\"demo:block/p\",\"link\":{\"sprite\":\"minecraft:block/iron_chain\"}}}",
+            vp26.getResource(false, "demo", "models/block/obj_sprite_chain.json"),
+            "26.1.2 object sprite minecraft:block/chain remapped"
+        );
+
+        // Non-vanilla namespaces and unrelated vanilla prefix names remain untouched.
+        checkStr(modChainUntouched, vp26.getResource(false, "demo", "models/item/mod_chain.json"), "26.1.2 mod chain untouched");
+        checkStr(chainCmdBlockUntouched, vp26.getResource(false, "demo", "models/block/chain_cmd.json"), "26.1.2 chain_command_block untouched");
+
+        // All 12 removed 1.21.1 pressure plate item-model parents remap to minecraft:block/* on 26.1.2 only.
+        for (int i = 0; i < plateKinds.length; i++) {
+            String k = plateKinds[i];
+            String rel = "models/item/silent_" + k + "_pressure_plate.json";
+            String raw = "{\n  \"parent\": \"minecraft:item/" + k + "_pressure_plate\"\n}";
+            checkStr(
+                "{\"parent\":\"minecraft:block/" + k + "_pressure_plate\"}",
+                vp26.getResource(false, "enderio", rel),
+                "26.1.2 pressure plate parent remapped: " + k
+            );
+            checkStr(raw, vp21.getResource(false, "enderio", rel), "1.21.1 pressure plate untouched: " + k);
+            checkStr(raw, vp17.getResource(false, "enderio", rel), "1.7.10 pressure plate untouched: " + k);
+        }
+        checkStr(
+            "{\"parent\":\"minecraft:block/oak_pressure_plate\"}",
+            vp26.getResource(false, "demo", "models/item/imp_oak_pp.json"),
+            "26.1.2 implicit item/oak_pressure_plate parent remapped"
+        );
+        checkStr(ppTexNotRemapped, vp26.getResource(false, "demo", "models/item/pp_tex.json"), "26.1.2 pressure plate texture ref is not remapped");
+
+        // Direct lookup of assets/minecraft/models/{block,item}/chain.json on 26.1.2+ only.
+        VirtualPackV2 empty26 = new VirtualPackV2(HostAbi.MC_26_1_2);
+        VirtualPackV2 empty21 = new VirtualPackV2(HostAbi.MC_1_21_1);
+        VirtualPackV2 empty17 = new VirtualPackV2(HostAbi.MC_1_7_10);
+        check(empty26.getNamespaces(false).isEmpty(), "26.1.2 empty pack namespaces stay empty");
+        check(empty26.resourceExists(false, "minecraft", "models/block/chain.json"), "26.1.2 direct block/chain exists");
+        checkStr("{\"parent\":\"minecraft:block/iron_chain\"}", empty26.getResource(false, "minecraft", "models/block/chain.json"), "26.1.2 direct block/chain redirect");
+        check(empty26.resourceExists(false, "minecraft", "models/item/chain.json"), "26.1.2 direct item/chain exists");
+        checkStr("{\"parent\":\"minecraft:item/iron_chain\"}", empty26.getResource(false, "minecraft", "models/item/chain.json"), "26.1.2 direct item/chain redirect");
+        check(!empty26.resourceExists(true, "minecraft", "models/block/chain.json"), "26.1.2 server data block/chain absent");
+        check(empty26.getResource(true, "minecraft", "models/block/chain.json") == null, "26.1.2 server data block/chain null");
+        check(!empty21.resourceExists(false, "minecraft", "models/block/chain.json"), "1.21.1 direct block/chain absent");
+        check(empty21.getResource(false, "minecraft", "models/block/chain.json") == null, "1.21.1 direct block/chain null");
+        check(!empty21.resourceExists(false, "minecraft", "models/item/chain.json"), "1.21.1 direct item/chain absent");
+        check(!empty17.resourceExists(false, "minecraft", "models/block/chain.json"), "1.7.10 direct block/chain absent");
+
+        // Explicit slot-mounted minecraft:models/block/chain.json overrides the synthesized redirect.
+        String customChain = "{\"parent\":\"demo:block/custom_chain\",\"textures\":{\"particle\":\"demo:block/custom_chain\"}}";
+        VfsSection overrideVfs = buildVfs(entry("assets/minecraft/models/block/chain.json", customChain));
+        empty26.mountSlot(0, overrideVfs.vfs, overrideVfs.arena);
+        checkStr(customChain, empty26.getResource(false, "minecraft", "models/block/chain.json"), "26.1.2 explicit block/chain override wins");
     }
 
     public static class TestOccProps {

@@ -155,6 +155,18 @@ public final class VirtualPackV2 {
     private static final byte[] SYNTH_NEOFORGE_BUCKET_MODEL = utf8(
         "{\"parent\":\"minecraft:item/generated\",\"textures\":{\"layer0\":\"minecraft:item/bucket\"}}"
     );
+    private static final String PATH_MODEL_BLOCK_CHAIN = "models/block/chain.json";
+    private static final String PATH_MODEL_ITEM_CHAIN = "models/item/chain.json";
+    private static final String REF_BLOCK_CHAIN = "block/chain";
+    private static final String REF_ITEM_CHAIN = "item/chain";
+    private static final String REF_MC_BLOCK_IRON_CHAIN = "minecraft:block/iron_chain";
+    private static final String REF_MC_ITEM_IRON_CHAIN = "minecraft:item/iron_chain";
+    private static final byte[] SYNTH_MC26_BLOCK_CHAIN_MODEL = utf8(
+        "{\"parent\":\"minecraft:block/iron_chain\"}"
+    );
+    private static final byte[] SYNTH_MC26_ITEM_CHAIN_MODEL = utf8(
+        "{\"parent\":\"minecraft:item/iron_chain\"}"
+    );
     private static final String[] PREFERRED_TEXTURE_KEYS = {
         "particle", "all", "frame", "base", "front", "side"
     };
@@ -810,6 +822,14 @@ public final class VirtualPackV2 {
         if (!isServerData && NS_NEOFORGE.equals(namespace) && PATH_MODEL_ITEM_BUCKET.equals(path)) {
             return SYNTH_NEOFORGE_BUCKET_MODEL.clone();
         }
+        if (!isServerData && mcVersion >= HostAbi.MC_26_1_2 && NS_MINECRAFT.equals(namespace)) {
+            if (PATH_MODEL_BLOCK_CHAIN.equals(path)) {
+                return SYNTH_MC26_BLOCK_CHAIN_MODEL.clone();
+            }
+            if (PATH_MODEL_ITEM_CHAIN.equals(path)) {
+                return SYNTH_MC26_ITEM_CHAIN_MODEL.clone();
+            }
+        }
         return null;
     }
 
@@ -892,6 +912,10 @@ public final class VirtualPackV2 {
             return resolveExtendedLegacyTexture(pub, namespace, path) != null;
         }
         if (!isServerData && NS_NEOFORGE.equals(namespace) && PATH_MODEL_ITEM_BUCKET.equals(path)) {
+            return true;
+        }
+        if (!isServerData && mcVersion >= HostAbi.MC_26_1_2 && NS_MINECRAFT.equals(namespace)
+            && (PATH_MODEL_BLOCK_CHAIN.equals(path) || PATH_MODEL_ITEM_CHAIN.equals(path))) {
             return true;
         }
         return false;
@@ -2668,6 +2692,7 @@ public final class VirtualPackV2 {
     private static boolean mightNeedModel26PostPass(byte[] raw) {
         return containsAscii(raw, "\"uv\"")
             || containsAscii(raw, PFX_SPRITE_ITEM)
+            || containsAscii(raw, REF_BLOCK_CHAIN)
             || containsAscii(raw, "overrides")
             || (containsAscii(raw, "textures") && !containsAscii(raw, "particle"))
             || containsAscii(raw, "\\u");
@@ -2844,6 +2869,9 @@ public final class VirtualPackV2 {
         if (rewriteLegacyOverridesOnlyFor26(namespace, rel, root)) {
             changed = true;
         }
+        if (rewriteVanillaRenamesFor26(root)) {
+            changed = true;
+        }
         if (sanitizeModelUvsFor26(root)) {
             changed = true;
         }
@@ -2882,6 +2910,105 @@ public final class VirtualPackV2 {
             }
         }
         return false;
+    }
+
+    // Exact 1.21.1 -> 26.1.2 vanilla asset renames and removed item-model wrappers verified
+    // against minecraft-1.21.1-client.jar and minecraft-26.1.2-client.jar.
+    private static boolean rewriteVanillaRenamesFor26(JsonObj root) {
+        boolean changed = false;
+        String remappedParent = remapVanilla26Parent(root.getString("parent"));
+        if (remappedParent != null) {
+            root.put("parent", new JsonStr(remappedParent));
+            changed = true;
+        }
+        JsonObj textures = root.getObject("textures");
+        if (textures != null && !textures.fields.isEmpty()) {
+            for (Map.Entry<String, JsonVal> e : textures.fields.entrySet()) {
+                JsonVal v = e.getValue();
+                if (v instanceof JsonStr) {
+                    String remapped = remapVanilla26ModelOrTextureRef(((JsonStr) v).value);
+                    if (remapped != null) {
+                        e.setValue(new JsonStr(remapped));
+                        changed = true;
+                    }
+                } else if (v instanceof JsonObj) {
+                    JsonObj matObj = (JsonObj) v;
+                    String remapped = remapVanilla26ModelOrTextureRef(matObj.getString("sprite"));
+                    if (remapped != null) {
+                        matObj.put("sprite", new JsonStr(remapped));
+                        changed = true;
+                    }
+                }
+            }
+        }
+        return changed;
+    }
+
+    private static String vanillaSubPath(String raw) {
+        if (raw == null || raw.isEmpty() || raw.charAt(0) == '#') {
+            return null;
+        }
+        int colon = raw.indexOf(':');
+        if (colon < 0) {
+            return raw;
+        }
+        if (colon == NS_MINECRAFT.length() && raw.startsWith(NS_MINECRAFT)) {
+            return raw.substring(colon + 1);
+        }
+        return null;
+    }
+
+    private static String remapVanilla26ModelOrTextureRef(String raw) {
+        String sub = vanillaSubPath(raw);
+        if (sub == null) {
+            return null;
+        }
+        if (REF_BLOCK_CHAIN.equals(sub)) {
+            return REF_MC_BLOCK_IRON_CHAIN;
+        }
+        if (REF_ITEM_CHAIN.equals(sub)) {
+            return REF_MC_ITEM_IRON_CHAIN;
+        }
+        return null;
+    }
+
+    private static String remapVanilla26Parent(String raw) {
+        String direct = remapVanilla26ModelOrTextureRef(raw);
+        if (direct != null) {
+            return direct;
+        }
+        String sub = vanillaSubPath(raw);
+        if (sub == null) {
+            return null;
+        }
+        switch (sub) {
+            case "item/acacia_pressure_plate":
+                return "minecraft:block/acacia_pressure_plate";
+            case "item/birch_pressure_plate":
+                return "minecraft:block/birch_pressure_plate";
+            case "item/crimson_pressure_plate":
+                return "minecraft:block/crimson_pressure_plate";
+            case "item/dark_oak_pressure_plate":
+                return "minecraft:block/dark_oak_pressure_plate";
+            case "item/heavy_weighted_pressure_plate":
+                return "minecraft:block/heavy_weighted_pressure_plate";
+            case "item/jungle_pressure_plate":
+                return "minecraft:block/jungle_pressure_plate";
+            case "item/light_weighted_pressure_plate":
+                return "minecraft:block/light_weighted_pressure_plate";
+            case "item/oak_pressure_plate":
+                return "minecraft:block/oak_pressure_plate";
+            case "item/polished_blackstone_pressure_plate":
+                return "minecraft:block/polished_blackstone_pressure_plate";
+            case "item/spruce_pressure_plate":
+                return "minecraft:block/spruce_pressure_plate";
+            case "item/stone_pressure_plate":
+                return "minecraft:block/stone_pressure_plate";
+            case "item/warped_pressure_plate":
+                return "minecraft:block/warped_pressure_plate";
+            default:
+                return null;
+        }
     }
 
     private static boolean sanitizeModelUvsFor26(JsonObj root) {
