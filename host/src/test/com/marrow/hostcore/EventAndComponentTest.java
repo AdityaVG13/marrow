@@ -1663,13 +1663,19 @@ public final class EventAndComponentTest {
         eq(WorldEventGate.EV_FLAG_SNEAKING, 1, "EV_FLAG_SNEAKING == 1");
         eq(WorldEventGate.EV_FLAG_OFFHAND, 2, "EV_FLAG_OFFHAND == 2");
         eq(WorldEventGate.EV_FLAG_CREATIVE, 4, "EV_FLAG_CREATIVE == 4");
+        eq(WorldEventGate.EV_FLAG_COMMITTED, 8, "EV_FLAG_COMMITTED == 8");
         eq(WorldEventGate.EV_FLAG_SNEAKING & WorldEventGate.EV_FLAG_OFFHAND, 0, "sneaking/offhand disjoint");
         eq(WorldEventGate.EV_FLAG_SNEAKING & WorldEventGate.EV_FLAG_CREATIVE, 0, "sneaking/creative disjoint");
         eq(WorldEventGate.EV_FLAG_OFFHAND & WorldEventGate.EV_FLAG_CREATIVE, 0, "offhand/creative disjoint");
-        eq(WorldEventGate.EV_FLAG_SNEAKING | WorldEventGate.EV_FLAG_OFFHAND | WorldEventGate.EV_FLAG_CREATIVE,
-                0x7, "combined event flags == 0x7");
+        eq(WorldEventGate.EV_FLAG_SNEAKING & WorldEventGate.EV_FLAG_COMMITTED, 0, "sneaking/committed disjoint");
+        eq(WorldEventGate.EV_FLAG_OFFHAND & WorldEventGate.EV_FLAG_COMMITTED, 0, "offhand/committed disjoint");
+        eq(WorldEventGate.EV_FLAG_CREATIVE & WorldEventGate.EV_FLAG_COMMITTED, 0, "creative/committed disjoint");
+        int breakExtraMask = WorldEventGate.EV_FLAG_CREATIVE | WorldEventGate.EV_FLAG_COMMITTED;
+        eq(breakExtraMask, 0x0C, "break extra flags mask == 0x0C");
+        eq(WorldEventGate.EV_FLAG_SNEAKING | WorldEventGate.EV_FLAG_OFFHAND | breakExtraMask,
+                0x0F, "combined event flags == 0x0F");
 
-        // Truth table for EV_BLOCK_BREAK across all (hand, sneaking, creative) combinations.
+        // Truth table for EV_BLOCK_BREAK across all (hand, sneaking, creative, committed) combinations.
         for (int hand = 0; hand <= 1; hand++) {
             for (int sneak = 0; sneak <= 1; sneak++) {
                 boolean isSneak = sneak != 0;
@@ -1681,10 +1687,26 @@ public final class EventAndComponentTest {
                                 WorldEventGate.EV_BLOCK_BREAK, hand, isSneak, WorldEventGate.EV_FLAG_CREATIVE),
                         base | WorldEventGate.EV_FLAG_CREATIVE,
                         "packEventFlags break creative h=" + hand + " s=" + isSneak);
+                eq(WorldEventGate.packEventFlags(
+                                WorldEventGate.EV_BLOCK_BREAK, hand, isSneak, WorldEventGate.EV_FLAG_COMMITTED),
+                        base | WorldEventGate.EV_FLAG_COMMITTED,
+                        "packEventFlags break committed h=" + hand + " s=" + isSneak);
+                eq(WorldEventGate.packEventFlags(WorldEventGate.EV_BLOCK_BREAK, hand, isSneak, breakExtraMask),
+                        base | breakExtraMask,
+                        "packEventFlags break creative|committed h=" + hand + " s=" + isSneak);
                 eq(WorldEventGate.packEventFlags(WorldEventGate.EV_BLOCK_BREAK, hand, isSneak, -1),
-                        base | WorldEventGate.EV_FLAG_CREATIVE,
-                        "packEventFlags break masks unknown extraFlags h=" + hand + " s=" + isSneak);
+                        base | breakExtraMask,
+                        "packEventFlags break allows only 0x0C from extraFlags h=" + hand + " s=" + isSneak);
+                eq(WorldEventGate.packEventFlags(WorldEventGate.EV_BLOCK_BREAK, hand, isSneak, ~breakExtraMask),
+                        base,
+                        "packEventFlags break masks all non-0x0C extraFlags h=" + hand + " s=" + isSneak);
             }
+        }
+        // Single-bit sweep confirming bits 0..1 and 4..31 never leak from extraFlags.
+        for (int bit = 0; bit < 32; bit++) {
+            int expected = (bit == 2 || bit == 3) ? (1 << bit) : 0;
+            eq(WorldEventGate.packEventFlags(WorldEventGate.EV_BLOCK_BREAK, 0, false, 1 << bit),
+                    expected, "packEventFlags break single bit " + bit);
         }
         // Non-canonical hand ordinals mask to low bit matching packInteractMods.
         eq(WorldEventGate.packEventFlags(WorldEventGate.EV_BLOCK_BREAK, 2, false, WorldEventGate.EV_FLAG_CREATIVE),
@@ -1696,7 +1718,7 @@ public final class EventAndComponentTest {
                 WorldEventGate.EV_FLAG_SNEAKING | WorldEventGate.EV_FLAG_OFFHAND,
                 "handOrdinal -1 treated as offhand");
 
-        // Non-break events never receive EV_FLAG_CREATIVE or stray upper bits.
+        // Non-break events never receive EV_FLAG_CREATIVE, EV_FLAG_COMMITTED, or stray upper bits.
         int[] nonBreakKinds = {
             WorldEventGate.EV_BLOCK_PLACE,
             WorldEventGate.EV_BLOCK_INTERACT,
@@ -1710,9 +1732,13 @@ public final class EventAndComponentTest {
             int kind = nonBreakKinds[i];
             eq(WorldEventGate.packEventFlags(kind, 0, false, WorldEventGate.EV_FLAG_CREATIVE),
                     0, "non-break kind " + kind + " strips creative");
+            eq(WorldEventGate.packEventFlags(kind, 0, false, WorldEventGate.EV_FLAG_COMMITTED),
+                    0, "non-break kind " + kind + " strips committed");
+            eq(WorldEventGate.packEventFlags(kind, 0, false, breakExtraMask),
+                    0, "non-break kind " + kind + " strips creative|committed");
             eq(WorldEventGate.packEventFlags(kind, 1, true, -1),
                     WorldEventGate.EV_FLAG_SNEAKING | WorldEventGate.EV_FLAG_OFFHAND,
-                    "non-break kind " + kind + " preserves sneak/offhand and strips creative");
+                    "non-break kind " + kind + " preserves sneak/offhand and strips extra flags");
         }
 
         WorldEventGate gate = new WorldEventGate();
@@ -1758,8 +1784,8 @@ public final class EventAndComponentTest {
         long p6 = WorldEventGate.packBlockPos(6, 64, 1);
         gate.fireWithDefId(sink, false, false, 10L, WorldEventGate.EV_BLOCK_BREAK,
                 1L, 0, p6, 3, 42, 7, 0, true, null, -1);
-        eq(sink.lastEventFlags, WorldEventGate.EV_FLAG_SNEAKING | WorldEventGate.EV_FLAG_CREATIVE,
-                "fireWithDefId forwards creative and masks stray bits");
+        eq(sink.lastEventFlags, WorldEventGate.EV_FLAG_SNEAKING | breakExtraMask,
+                "fireWithDefId forwards creative|committed and masks stray bits");
 
         // Same (tick, player, pos) with EV_BLOCK_PLACE and EV_BLOCK_INTERACT never collides with creative bit.
         gate.fire(sink, FAKE_RESOLVER, false, false, 10L, WorldEventGate.EV_BLOCK_PLACE,
@@ -1817,7 +1843,116 @@ public final class EventAndComponentTest {
         eq(reGate.fire(sink, FAKE_RESOLVER, false, false, 20L, WorldEventGate.EV_BLOCK_BREAK,
                 1L, 0, pRe, 0, proxy, 0, false, null, WorldEventGate.EV_FLAG_CREATIVE),
                 WorldEventGate.OUT_CANCEL_EVENT, "active creative break succeeds after released reservation");
-        eq(sink.lastEventFlags, WorldEventGate.EV_FLAG_CREATIVE, "active break carries creative flag");
+        eq(sink.lastEventFlags, WorldEventGate.EV_FLAG_CREATIVE,
+                "active break carries creative flag without committed");
+
+        // Explicit EV_FLAG_COMMITTED (non-passive) and automatic EV_FLAG_COMMITTED (fromPassiveRemoval == true).
+        WorldEventGate comGate = new WorldEventGate();
+        FlagRecordingSink comSink = new FlagRecordingSink();
+        comSink.returnFlags = WorldEventGate.OUT_CANCEL_EVENT;
+        long c0 = WorldEventGate.packBlockPos(10, 64, 1);
+        long c1 = WorldEventGate.packBlockPos(11, 64, 1);
+        long c2 = WorldEventGate.packBlockPos(12, 64, 1);
+        long c3 = WorldEventGate.packBlockPos(13, 64, 1);
+        long c4 = WorldEventGate.packBlockPos(14, 64, 1);
+        long c5 = WorldEventGate.packBlockPos(15, 64, 1);
+        long c6 = WorldEventGate.packBlockPos(16, 64, 1);
+        long c7 = WorldEventGate.packBlockPos(17, 64, 1);
+
+        // Non-passive explicit EV_FLAG_COMMITTED forwarded on EV_BLOCK_BREAK; active without bit stays clear.
+        comGate.fire(comSink, FAKE_RESOLVER, false, false, 30L, WorldEventGate.EV_BLOCK_BREAK,
+                0L, 0, c0, 0, proxy, 0, false, null, WorldEventGate.EV_FLAG_COMMITTED);
+        eq(comSink.lastEventFlags, WorldEventGate.EV_FLAG_COMMITTED,
+                "active fire forwards explicit EV_FLAG_COMMITTED");
+        comGate.fireAt(comSink, FAKE_RESOLVER, false, false, 30L, WorldEventGate.EV_BLOCK_BREAK,
+                0L, 0, 11, 64, 1, 0, proxy, 1, true, null, ~breakExtraMask);
+        eq(comSink.lastEventFlags, WorldEventGate.EV_FLAG_SNEAKING | WorldEventGate.EV_FLAG_OFFHAND,
+                "active fireAt with ~0x0C keeps creative and committed clear");
+
+        // Passive EV_BLOCK_BREAK automatically sets EV_FLAG_COMMITTED across all 6 overloads.
+        long c1Passive = WorldEventGate.packBlockPos(18, 64, 1);
+        comGate.fire(comSink, FAKE_RESOLVER, false, true, 30L, WorldEventGate.EV_BLOCK_BREAK,
+                0L, 0, c1Passive, 0, proxy, 0, false, null);
+        eq(comSink.lastEventFlags, WorldEventGate.EV_FLAG_COMMITTED,
+                "passive 14-arg fire sets EV_FLAG_COMMITTED on EV_BLOCK_BREAK");
+
+        comGate.fire(comSink, FAKE_RESOLVER, false, true, 30L, WorldEventGate.EV_BLOCK_BREAK,
+                0L, 0, c2, 0, proxy, 1, true, null, WorldEventGate.EV_FLAG_CREATIVE);
+        eq(comSink.lastEventFlags,
+                WorldEventGate.EV_FLAG_SNEAKING | WorldEventGate.EV_FLAG_OFFHAND | breakExtraMask,
+                "passive 15-arg fire ORs EV_FLAG_COMMITTED with EV_FLAG_CREATIVE");
+
+        comGate.fireAt(comSink, FAKE_RESOLVER, false, true, 30L, WorldEventGate.EV_BLOCK_BREAK,
+                0L, 0, 13, 64, 1, 0, proxy, 0, true, null);
+        eq(comSink.lastEventFlags, WorldEventGate.EV_FLAG_SNEAKING | WorldEventGate.EV_FLAG_COMMITTED,
+                "passive 16-arg fireAt sets EV_FLAG_COMMITTED on EV_BLOCK_BREAK");
+
+        comGate.fireAt(comSink, FAKE_RESOLVER, false, true, 30L, WorldEventGate.EV_BLOCK_BREAK,
+                0L, 0, 14, 64, 1, 0, proxy, 0, false, null, ~breakExtraMask);
+        eq(comSink.lastEventFlags, WorldEventGate.EV_FLAG_COMMITTED,
+                "passive 17-arg fireAt sets EV_FLAG_COMMITTED and strips stray bits");
+
+        comGate.fireWithDefId(comSink, false, true, 30L, WorldEventGate.EV_BLOCK_BREAK,
+                0L, 0, c5, 0, 42, 7, 1, false, null);
+        eq(comSink.lastEventFlags, WorldEventGate.EV_FLAG_OFFHAND | WorldEventGate.EV_FLAG_COMMITTED,
+                "passive 14-arg fireWithDefId sets EV_FLAG_COMMITTED on EV_BLOCK_BREAK");
+
+        comGate.fireWithDefId(comSink, false, true, 30L, WorldEventGate.EV_BLOCK_BREAK,
+                0L, 0, c6, 0, 0, 99, 0, false, null, WorldEventGate.EV_FLAG_CREATIVE | (1 << 19));
+        eq(comSink.lastEventFlags, breakExtraMask,
+                "passive 15-arg fireWithDefId ORs EV_FLAG_COMMITTED, preserves creative, strips stray bits");
+        eq(comSink.lastStateMeta, 0, "passive 15-arg fireWithDefId still normalizes vanilla stateMeta");
+
+        // Passive flag does not bypass per-tick dedup for same (tick, player, pos).
+        int hitsBeforeDup = comSink.flagCount;
+        eq(comGate.fireWithDefId(comSink, false, false, 30L, WorldEventGate.EV_BLOCK_BREAK,
+                0L, 0, c5, 0, 42, 7, 0, false, null, 0),
+                0, "duplicate active break after passive committed break is deduplicated");
+        eq(comSink.flagCount, hitsBeforeDup, "deduplicated break does not invoke sink");
+
+        // Passive EV_BLOCK_BREAK is still suppressed during active player destroy and never sets committed on later active break.
+        comGate.enterPlayerDestroy();
+        eq(comGate.fireAt(comSink, FAKE_RESOLVER, false, true, 30L, WorldEventGate.EV_BLOCK_BREAK,
+                1L, 0, 17, 64, 1, 0, proxy, 0, false, null, WorldEventGate.EV_FLAG_COMMITTED),
+                0, "passive break during active destroy is still suppressed");
+        comGate.exitPlayerDestroy();
+        comGate.fireAt(comSink, FAKE_RESOLVER, false, false, 30L, WorldEventGate.EV_BLOCK_BREAK,
+                1L, 0, 17, 64, 1, 0, proxy, 0, false, null, 0);
+        eq(comSink.lastEventFlags, 0, "active break after suppressed passive break has committed clear");
+
+        // fromPassiveRemoval == true NEVER sets EV_FLAG_COMMITTED on non-break events (PLACE, INTERACT, etc.).
+        for (int i = 0; i < nonBreakKinds.length; i++) {
+            int kind = nonBreakKinds[i];
+            comGate.fire(comSink, FAKE_RESOLVER, false, true, 31L, kind,
+                    0L, 0, c0, 0, proxy, 0, false, null);
+            eq(comSink.lastEventFlags, 0, "passive 14-arg fire strips committed on kind " + kind);
+            comGate.fire(comSink, FAKE_RESOLVER, false, true, 31L, kind,
+                    0L, 0, c1, 0, proxy, 1, true, null, -1);
+            eq(comSink.lastEventFlags, WorldEventGate.EV_FLAG_SNEAKING | WorldEventGate.EV_FLAG_OFFHAND,
+                    "passive 15-arg fire strips committed on kind " + kind);
+            comGate.fireAt(comSink, FAKE_RESOLVER, false, true, 31L, kind,
+                    0L, 0, 12, 64, 1, 0, proxy, 0, false, null);
+            eq(comSink.lastEventFlags, 0, "passive 16-arg fireAt strips committed on kind " + kind);
+            comGate.fireAt(comSink, FAKE_RESOLVER, false, true, 31L, kind,
+                    0L, 0, 15, 64, 1, 0, proxy, 0, false, null, WorldEventGate.EV_FLAG_COMMITTED);
+            eq(comSink.lastEventFlags, 0, "passive 17-arg fireAt strips committed on kind " + kind);
+            comGate.fireWithDefId(comSink, false, true, 31L, kind,
+                    0L, 0, c3, 0, 42, 7, 1, false, null);
+            eq(comSink.lastEventFlags, WorldEventGate.EV_FLAG_OFFHAND,
+                    "passive 14-arg fireWithDefId strips committed on kind " + kind);
+            comGate.fireWithDefId(comSink, false, true, 31L, kind,
+                    0L, 0, c4, 0, 42, 7, 0, true, null, breakExtraMask);
+            eq(comSink.lastEventFlags, WorldEventGate.EV_FLAG_SNEAKING,
+                    "passive 15-arg fireWithDefId strips committed on kind " + kind);
+        }
+        // Passive EV_BLOCK_PLACE 0 -> defId upgrade strips both EV_FLAG_CREATIVE and EV_FLAG_COMMITTED.
+        comGate.fireWithDefId(comSink, false, true, 31L, WorldEventGate.EV_BLOCK_PLACE,
+                0L, 0, c7, 0, 0, 0, 0, false, null, -1);
+        eq(comSink.lastEventFlags, 0, "passive PLACE(0) strips creative and committed");
+        comGate.fireWithDefId(comSink, false, true, 31L, WorldEventGate.EV_BLOCK_PLACE,
+                0L, 0, c7, 0, 55, 2, 0, false, null, -1);
+        eq(comSink.lastEventFlags, 0, "passive upgraded PLACE(55) strips creative and committed");
+        eq(comSink.lastDefId, 55, "passive upgraded PLACE defId == 55");
 
         // Legacy 12-arg EventSink and lambda EventSink remain compatible via default 13-arg bridge.
         RecordingSink legacySink = new RecordingSink();
