@@ -737,3 +737,105 @@ test "pg_resolve_line_loc ignores commented line markers after splicing and coun
     let r8: (str, u32) = pg_resolve_line_loc(mal, ft.view_of(), "shaders/main.fsh", 5u32)
     assert r8.0 == "shaders/main.fsh" && r8.1 == 5u32
 }
+
+test "inactive spliced line markers are ignored while generated include boundaries stay active" {
+    let no_ov: Vec<OptionOverride> = Vec.new<OptionOverride>()
+    let vsh: str = "#version 330 core\nvoid main() { gl_Position = vec4(0.0); }\n"
+
+    // 1. Inactive spliced #line inside #if 0 does not redirect the subsequent active #if 1 / 0 (LF and CRLF).
+    let inactive_lf: str = "#if 0\n#li\\\nne 900 0\n#endif\n#if 1 / 0\n#endif\n"
+    let m_lf: SourceMap = SourceMap.new()
+    m_lf.insert("shaders/composite.vsh", vsh)
+    m_lf.insert("shaders/composite.fsh", inactive_lf)
+    match compile_shaderpack_map(m_lf, 0i32, "", no_ov.view_of()) {
+        .Err(.BadConditional { file, line, .. }) => {
+            assert file == "shaders/composite.fsh"
+            assert line == 5u32
+        },
+        _ => assert false,
+    }
+    let m_crlf: SourceMap = SourceMap.new()
+    m_crlf.insert("shaders/composite.vsh", vsh)
+    m_crlf.insert("shaders/composite.fsh", "#if 0\r\n#li\\\r\nne 900 0\r\n#endif\r\n#if 1 / 0\r\n#endif\r\n")
+    match compile_shaderpack_map(m_crlf, 0i32, "", no_ov.view_of()) {
+        .Err(.BadConditional { file, line, .. }) => {
+            assert file == "shaders/composite.fsh"
+            assert line == 5u32
+        },
+        _ => assert false,
+    }
+    let ft: Vec<str> = Vec.new<str>()
+    ft.push("shaders/main.fsh")
+    ft.push("shaders/inc.glsl")
+    let r_inact: (str, u32) = pg_resolve_line_loc(inactive_lf, ft.view_of(), "shaders/main.fsh", 5u32)
+    assert r_inact.0 == "shaders/main.fsh" && r_inact.1 == 5u32
+
+    // 2. Active spliced #line inside #if 1 still redirects, while inactive #else #line is ignored.
+    let active_and_else: str = "#if 1\n#li\\\nne 42 1\n#else\n#line 900 0\n#endif\n#if 1 / 0\n#endif\n"
+    let r_act: (str, u32) = pg_resolve_line_loc(active_and_else, ft.view_of(), "shaders/main.fsh", 7u32)
+    assert r_act.0 == "shaders/inc.glsl" && r_act.1 == 45u32
+
+    // 3. Local #define-gated inactive #line is ignored; spoofed include-comment marker is also ignored.
+    let m_spoof: SourceMap = SourceMap.new()
+    m_spoof.insert("shaders/composite.vsh", vsh)
+    m_spoof.insert("shaders/composite.fsh", "#define OFF 0\n#if OFF\n#line 900 0 // shaders/composite.fsh\n#endif\n#if 1 / 0\n#endif\n")
+    match compile_shaderpack_map(m_spoof, 0i32, "", no_ov.view_of()) {
+        .Err(.BadConditional { file, line, .. }) => {
+            assert file == "shaders/composite.fsh"
+            assert line == 5u32
+        },
+        _ => assert false,
+    }
+
+    // 4. Real #include inside #if 0 keeps its generated resume boundary even while skipping a user #line inside it.
+    let m_inc_skip: SourceMap = SourceMap.new()
+    m_inc_skip.insert("shaders/composite.vsh", vsh)
+    m_inc_skip.insert("shaders/inc.glsl", "float a = 1.0;\n#li\\\nne 900 0\nfloat b = 2.0;\n")
+    m_inc_skip.insert("shaders/composite.fsh", "#if 0\n#include \"inc.glsl\"\n#endif\n#if 1 / 0\n#endif\n")
+    match compile_shaderpack_map(m_inc_skip, 0i32, "", no_ov.view_of()) {
+        .Err(.BadConditional { file, line, .. }) => {
+            assert file == "shaders/composite.fsh"
+            assert line == 4u32
+        },
+        _ => assert false,
+    }
+
+    // 5. Real #include inside #if 0 that closes the conditional keeps its generated enter file/line
+    //    and still ignores the inactive user #line before #endif.
+    let m_inc_close: SourceMap = SourceMap.new()
+    m_inc_close.insert("shaders/composite.vsh", vsh)
+    m_inc_close.insert("shaders/inc.glsl", "#line 900 0\n#endif\n#if 1 / 0\n#endif\n")
+    m_inc_close.insert("shaders/composite.fsh", "#if 0\n#include \"inc.glsl\"\n#if 1\n#endif\n")
+    match compile_shaderpack_map(m_inc_close, 0i32, "", no_ov.view_of()) {
+        .Err(.BadConditional { file, line, .. }) => {
+            assert file == "shaders/inc.glsl"
+            assert line == 3u32
+        },
+        _ => assert false,
+    }
+
+    // 6. Active single-argument #line inside an included file preserves the included file ID,
+    //    and dangling backslash EOF inside an inactive include still aligns the resume line.
+    let m_single: SourceMap = SourceMap.new()
+    m_single.insert("shaders/composite.vsh", vsh)
+    m_single.insert("shaders/inc.glsl", "#line 50\n#if 1 / 0\n#endif\n")
+    m_single.insert("shaders/composite.fsh", "#include \"inc.glsl\"\n")
+    match compile_shaderpack_map(m_single, 0i32, "", no_ov.view_of()) {
+        .Err(.BadConditional { file, line, .. }) => {
+            assert file == "shaders/inc.glsl"
+            assert line == 50u32
+        },
+        _ => assert false,
+    }
+    let m_dangle: SourceMap = SourceMap.new()
+    m_dangle.insert("shaders/composite.vsh", vsh)
+    m_dangle.insert("shaders/trail.glsl", "// trailing \\\n")
+    m_dangle.insert("shaders/composite.fsh", "#if 0\n#include \"trail.glsl\"\n#endif\n#if 1 / 0\n#endif\n")
+    match compile_shaderpack_map(m_dangle, 0i32, "", no_ov.view_of()) {
+        .Err(.BadConditional { file, line, .. }) => {
+            assert file == "shaders/composite.fsh"
+            assert line == 4u32
+        },
+        _ => assert false,
+    }
+}

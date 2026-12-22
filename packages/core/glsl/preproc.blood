@@ -474,9 +474,28 @@ priv fn drop_last_str(mut v: Vec<str>) {
     }
 }
 
+/// Generated `#line` boundary emitted by `resolve_includes` at a 1-based physical line.
+@derive(Copy, Eq)
+priv struct GeneratedLineMarker {
+    /// 1-based physical line number of the emitted `#line` directive in the expanded output.
+    pub dir_phys: u32,
+    /// 1-based logical line number assigned to the physical line immediately after this marker.
+    pub target_line: u32,
+    /// `file_table` index assigned to the physical line immediately after this marker.
+    pub file_id: u32,
+}
+
+/// Internal result of `#include` expansion including generated include-boundary markers.
+priv struct PreprocExpanded {
+    pub output: PreprocOutput,
+    pub line_markers: Vec<GeneratedLineMarker>,
+}
+
 /// Mutable state threaded through recursive `#include` expansion.
 priv struct PreprocState {
     pub out: std.bytes.Bytes,
+    pub out_line: u32,
+    pub line_markers: Vec<GeneratedLineMarker>,
     pub file_table: Vec<str>,
     pub file_ids: Map<str, u32>,
     pub active_stack: Vec<str>,
@@ -627,20 +646,23 @@ priv fn push_line_checked(
 }
 
 /// Appends every physical line inside `raw[start..end]` with LF endings, preserving physical line
-/// spans for source mapping while respecting `MAX_EXPANDED_BYTES`.
+/// spans for source mapping while respecting `MAX_EXPANDED_BYTES`. Returns the emitted line count.
 priv fn push_physical_span(
     mut out: std.bytes.Bytes,
     raw: [u8],
     start: u64,
     end: u64,
     root_file: str,
-) -> Result<(), GlslErr> {
+) -> Result<u32, GlslErr> {
     let p: u64 = start
+    let emitted: u32 = 0u32
     while p < end {
         let nl: u64 = std.bytes.find_byte(raw, p, end, 10u8)
         let line_end: u64 = if nl > p && raw[nl - 1u64] == 13u8 { nl - 1u64 } else { nl }
         match push_line_checked(mut out, raw[p..line_end], root_file) {
-            .Ok(_) => (),
+            .Ok(_) => {
+                emitted = add_u32_sat(emitted, 1u32)
+            },
             .Err(err) => return .Err(move err),
         }
         if nl >= end {
@@ -648,7 +670,7 @@ priv fn push_physical_span(
         }
         p = nl + 1u64
     }
-    .Ok(())
+    .Ok(emitted)
 }
 
 /// Parsed `#include` directive result on a single line.
@@ -831,7 +853,9 @@ priv fn expand_file_rec(
                         }
                         if comment_end > 0u64 {
                             match push_line_checked(mut st.out, line[0u64..comment_end], root_file) {
-                                .Ok(_) => (),
+                                .Ok(_) => {
+                                    st.out_line = add_u32_sat(st.out_line, 1u32)
+                                },
                                 .Err(err) => {
                                     drop_last_str(mut st.active_stack)
                                     return .Err(move err)
@@ -840,7 +864,14 @@ priv fn expand_file_rec(
                         }
                         let child_id: u32 = intern_file_id(mut st, resolved)
                         match push_line_marker(mut st.out, 1u32, child_id, resolved, root_file) {
-                            .Ok(_) => (),
+                            .Ok(_) => {
+                                st.line_markers.push(GeneratedLineMarker {
+                                    dir_phys: st.out_line,
+                                    target_line: 1u32,
+                                    file_id: child_id,
+                                })
+                                st.out_line = add_u32_sat(st.out_line, 1u32)
+                            },
                             .Err(err) => {
                                 drop_last_str(mut st.active_stack)
                                 return .Err(move err)
@@ -863,7 +894,9 @@ priv fn expand_file_rec(
                         }
                         if child_ends_cont {
                             match push_line_checked(mut st.out, raw[0u64..0u64], root_file) {
-                                .Ok(_) => (),
+                                .Ok(_) => {
+                                    st.out_line = add_u32_sat(st.out_line, 1u32)
+                                },
                                 .Err(err) => {
                                     drop_last_str(mut st.active_stack)
                                     return .Err(move err)
@@ -879,7 +912,14 @@ priv fn expand_file_rec(
                             add_u32_sat(line_no, span.phys_lines)
                         }
                         match push_line_marker(mut st.out, resume_line, file_id, path, root_file) {
-                            .Ok(_) => (),
+                            .Ok(_) => {
+                                st.line_markers.push(GeneratedLineMarker {
+                                    dir_phys: st.out_line,
+                                    target_line: resume_line,
+                                    file_id: file_id,
+                                })
+                                st.out_line = add_u32_sat(st.out_line, 1u32)
+                            },
                             .Err(err) => {
                                 drop_last_str(mut st.active_stack)
                                 return .Err(move err)
@@ -887,7 +927,9 @@ priv fn expand_file_rec(
                         }
                         if opens_block {
                             match push_line_checked(mut st.out, trailing, root_file) {
-                                .Ok(_) => (),
+                                .Ok(_) => {
+                                    st.out_line = add_u32_sat(st.out_line, 1u32)
+                                },
                                 .Err(err) => {
                                     drop_last_str(mut st.active_stack)
                                     return .Err(move err)
@@ -902,17 +944,26 @@ priv fn expand_file_rec(
 
         if !handled {
             in_block = advance_block_comment_state(line, in_block)
-            let emit_res: Result<(), GlslErr> = if span.spliced {
-                push_physical_span(mut st.out, raw, pos, span.next_pos, root_file)
+            if span.spliced {
+                match push_physical_span(mut st.out, raw, pos, span.next_pos, root_file) {
+                    .Ok(cnt) => {
+                        st.out_line = add_u32_sat(st.out_line, cnt)
+                    },
+                    .Err(err) => {
+                        drop_last_str(mut st.active_stack)
+                        return .Err(move err)
+                    },
+                }
             } else {
-                push_line_checked(mut st.out, raw[pos..span.first_end], root_file)
-            }
-            match emit_res {
-                .Ok(_) => (),
-                .Err(err) => {
-                    drop_last_str(mut st.active_stack)
-                    return .Err(move err)
-                },
+                match push_line_checked(mut st.out, raw[pos..span.first_end], root_file) {
+                    .Ok(_) => {
+                        st.out_line = add_u32_sat(st.out_line, 1u32)
+                    },
+                    .Err(err) => {
+                        drop_last_str(mut st.active_stack)
+                        return .Err(move err)
+                    },
+                }
             }
         }
 
@@ -927,23 +978,37 @@ priv fn expand_file_rec(
     .Ok(())
 }
 
+/// Expands `#include` directives while also returning the exact physical-line positions of
+/// generated include-boundary `#line` markers.
+priv fn resolve_includes_with_markers(files: SourceMap, entry_path: str) -> Result<PreprocExpanded, GlslErr> {
+    let st: PreprocState = PreprocState {
+        out: std.bytes.Bytes.new(),
+        out_line: 1u32,
+        line_markers: Vec.new<GeneratedLineMarker>(),
+        file_table: Vec.new<str>(),
+        file_ids: Map.new<str, u32>(),
+        active_stack: Vec.new<str>(),
+    }
+    match expand_file_rec(files, entry_path, entry_path, 0u32, mut st) {
+        .Ok(_) => .Ok(PreprocExpanded {
+            output: PreprocOutput {
+                source: bytes_buf_to_str(st.out),
+                file_table: move st.file_table,
+            },
+            line_markers: move st.line_markers,
+        }),
+        .Err(err) => .Err(move err),
+    }
+}
+
 /// Recursively resolves `#include` directives starting at `entry_path` inside `files`.
 ///
 /// Emits `#line <n> <file_id> // <path>` markers at every include boundary while keeping
 /// any leading `#version` line at line 1 of the output. Rejects `..` escapes outside
 /// `shaders/`, cycles, missing targets, and nesting beyond `MAX_INCLUDE_DEPTH` (`32`).
 pub fn resolve_includes(files: SourceMap, entry_path: str) -> Result<PreprocOutput, GlslErr> {
-    let st: PreprocState = PreprocState {
-        out: std.bytes.Bytes.new(),
-        file_table: Vec.new<str>(),
-        file_ids: Map.new<str, u32>(),
-        active_stack: Vec.new<str>(),
-    }
-    match expand_file_rec(files, entry_path, entry_path, 0u32, mut st) {
-        .Ok(_) => .Ok(PreprocOutput {
-            source: bytes_buf_to_str(st.out),
-            file_table: move st.file_table,
-        }),
+    match resolve_includes_with_markers(files, entry_path) {
+        .Ok(exp) => .Ok(move exp.output),
         .Err(err) => .Err(move err),
     }
 }

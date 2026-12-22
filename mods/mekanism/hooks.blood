@@ -3987,10 +3987,12 @@ priv fn mhk_intern_mcp1_canonical(mut live: MekLiveState, canon: [u8]) -> u32 {
             }
         },
         .None => {
-            // Preserve pre-existing untracked references alongside the newly owned drop.
-            let next: u32 = if prev_ref < MHK_DROP_META_ID_INVALID { prev_ref + 1u32 } else { prev_ref }
-            live.mcp_live_refs.insert(mid, next)
-            live.mcp_live_hash.insert(mid, h)
+            // Keep pinned rows with unknown ownership untracked so they cannot be evicted later;
+            // otherwise preserve pre-existing untracked references alongside the newly owned drop.
+            if prev_ref < MHK_DROP_META_ID_INVALID {
+                live.mcp_live_refs.insert(mid, prev_ref + 1u32)
+                live.mcp_live_hash.insert(mid, h)
+            }
         },
     }
     mid
@@ -4097,6 +4099,27 @@ priv fn mhk_pending_mcp1_total_bytes(entries: [MhkPendingMcp1Drop]) -> u64 {
     total
 }
 
+priv fn mhk_can_stash_pending_mcp1(
+    live: MekLiveState,
+    pos: world_pool.DimPos,
+    drop_key: u64,
+    canon: [u8],
+) -> bool {
+    if !mhk_is_valid_pending_mcp1_pos(pos)
+        || !mhk_is_valid_pending_mcp1_drop_key(drop_key)
+        || !mhk_is_valid_pending_mcp1_bytes(canon)
+    {
+        return false
+    }
+    let need_bytes: u64 = canon.len()
+    if need_bytes > MHK_PENDING_MCP1_MAX_BYTES {
+        return false
+    }
+    let used_bytes: u64 = mhk_pending_mcp1_total_bytes(live.pending_uninterned_mcp1.view_of())
+    live.pending_uninterned_mcp1.len() < MHK_PENDING_MCP1_MAX_ENTRIES
+        && used_bytes <= MHK_PENDING_MCP1_MAX_BYTES - need_bytes
+}
+
 priv fn mhk_stash_pending_mcp1(
     mut live: MekLiveState,
     pos: world_pool.DimPos,
@@ -4113,9 +4136,10 @@ priv fn mhk_stash_pending_mcp1(
         )
         return false
     }
-    let used_bytes: u64 = mhk_pending_mcp1_total_bytes(live.pending_uninterned_mcp1.view_of())
     let need_bytes: u64 = canon.len()
+    let used_bytes: u64 = mhk_pending_mcp1_total_bytes(live.pending_uninterned_mcp1.view_of())
     if live.pending_uninterned_mcp1.len() >= MHK_PENDING_MCP1_MAX_ENTRIES
+        || need_bytes > MHK_PENDING_MCP1_MAX_BYTES
         || used_bytes > MHK_PENDING_MCP1_MAX_BYTES - need_bytes
     {
         marrow.Core.log(
@@ -4134,6 +4158,55 @@ priv fn mhk_stash_pending_mcp1(
         "MEKANISM_MCP1_TABLE_FULL: retired committed block at (${pos.dim}, ${pos.x}, ${pos.y}, ${pos.z}); saved ${need_bytes} B MCP1 payload for recovery",
     )
     true
+}
+
+// Drops a single MCP1-tagged item stack and protects its canonical payload on null or transient
+// host entity IDs by stashing the bytes before releasing the local table ID.
+priv fn mhk_drop_mcp1_guarded(
+    mut live: MekLiveState,
+    bpos: world_pool.DimPos,
+    drop_key: u64,
+    mid: u32,
+    move canon: Vec<u8>,
+    allow_spilled_fallback: bool,
+) -> bool needs { marrow.Core, marrow.WorldWrite } {
+    let base_k: resource.ResourceKey = resource.key_from_bits(drop_key)
+    let meta_stack: resource.ResourceStack = resource.stack_new(resource.key_with_meta(base_k, mid), 1i64)
+    let drop_pos: marrow.Vec3d = marrow.Vec3d {
+        x: bpos.x.to_f64() + 0.5f64,
+        y: bpos.y.to_f64() + 0.5f64,
+        z: bpos.z.to_f64() + 0.5f64,
+    }
+    let eid: ai.EntityId = marrow.WorldWrite.drop_item(bpos.dim, drop_pos, meta_stack)
+    if ai.EntityId.is_null(eid) {
+        live.last_break_mcp1_meta_id = 0u32
+        live.last_break_mcp1_bytes.clear()
+        if mhk_stash_pending_mcp1(mut live, bpos, drop_key, move canon) {
+            mhk_release_owned_mcp1(mut live, mid)
+            return true
+        }
+        if allow_spilled_fallback {
+            TransmitterGrid.push_spilled(mut live.state.transmitters, meta_stack, bpos)
+        } else {
+            mhk_release_owned_mcp1(mut live, mid)
+        }
+        return false
+    }
+    if mhk_drop_is_unconfirmed(eid) {
+        live.host_mcp1_drop_unconfirmed = true
+        live.last_break_mcp1_meta_id = 0u32
+        live.last_break_mcp1_bytes.clear()
+        let stashed: bool = mhk_stash_pending_mcp1(mut live, bpos, drop_key, move canon)
+        mhk_release_owned_mcp1(mut live, mid)
+        marrow.Core.log(
+            marrow.LogLevel.Warn,
+            "MEKANISM_MCP1_UNCONFIRMED: host returned transient drop id without component registration; kept MCP1 payload pending at (${bpos.dim}, ${bpos.x}, ${bpos.y}, ${bpos.z})",
+        )
+        return stashed
+    }
+    live.last_break_mcp1_meta_id = mid
+    live.last_break_mcp1_bytes = move canon
+    false
 }
 
 priv fn mhk_flush_pending_mcp1_loaded(mut live: MekLiveState) -> (u32, bool) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
@@ -4898,6 +4971,29 @@ priv fn mhk_load_world_status(mut live: MekLiveState) -> MhkWorldLoadStatus need
     }
 }
 
+priv fn mhk_reset_player_state(mut live: MekLiveState) {
+    live.owner_pos = robit_pos(0.0f64, 64.0f64, 0.0f64)
+    live.suit_input = mek_default_suit_input()
+    live.net_screen_rev = 0u32
+    live.last_gui_action = MekGuiSdkAction.none()
+    live.player_free_runners = FreeRunnersState.new(false)
+    live.player_hazmat_mask = 0u8
+    live.player_disassembler = AtomicDisassemblerState.new()
+    live.player_flamethrower = FlamethrowerState.new()
+    live.player_network_reader_energy = NETWORK_READER_CAP_FE
+    live.player_seismic_reader = SeismicReaderState.new()
+    live.player_portable_qio = PortableQioDashboard.new(0u64, 1u64)
+    live.last_combat_remaining_dmg = 0.0f32
+    live.last_combat_remaining_rad = 0.0f32
+    live.last_network_report = .None
+    live.last_seismic_layers = 0u32
+    live.last_jei_transfers = 0u32
+    live.last_jei_ghost_sets = 0u32
+    live.last_teleport_dest = .None
+    live.last_tp_selected_idx = -1i32
+    live.last_held_item_hash = 0u64
+}
+
 priv fn mhk_detach_world_state(mut live: MekLiveState) needs { marrow.WorldWrite } {
     let max_e: u64 = component.ComponentInternTable.max_entries(live.mcp_table)
     let max_b: u64 = component.ComponentInternTable.max_bytes(live.mcp_table)
@@ -4915,9 +5011,11 @@ priv fn mhk_detach_world_state(mut live: MekLiveState) needs { marrow.WorldWrite
     live.pending_player_inv_pid = 0u32
     live.pending_host_close_screen = false
     live.pending_host_open_screen = false
+    live.pending_host_open_screen_id = 0u16
     live.last_break_mcp1_meta_id = 0u32
     live.last_break_mcp1_bytes.clear()
     live.host_mcp1_drop_unconfirmed = false
+    mhk_reset_player_state(mut live)
 }
 
 /// Loads `live.state` from `marrow.Save.load_blob`, leaving `live.state` untouched on failure.
@@ -5902,21 +6000,38 @@ priv fn mhk_load_mcp_table(mut live: MekLiveState) needs { marrow.Save } {
                                 .Some(v) => if v > 0u32 { v } else { 1u32 },
                                 .None => 1u32,
                             }
-                            if rc > 1u32 {
-                                let _: bool = component.ComponentInternTable.retain_n(mut fresh, mid, rc - 1u32)
-                            }
-                            let lr_raw: u32 = match lr_opt {
-                                .Some(v) => v,
-                                .None => rc,
-                            }
-                            let lr: u32 = if lr_raw > rc { rc } else { lr_raw }
-                            if component.ComponentInternTable.hash_for_id(fresh, mid) is .Some(h) {
-                                next_refs.insert(mid, lr)
-                                next_hash.insert(mid, h)
-                                if lr == 0u32 && (next_queued.lookup(mid) is .None) {
-                                    next_queued.insert(mid, 1u8)
-                                    next_unowned.push(mid)
-                                }
+                            let cur_rc: u32 = component.ComponentInternTable.refcount(fresh, mid)
+                            match lr_opt {
+                                .None => {
+                                    // Missing live-owner metadata (including legacy two-tag rows) means
+                                    // the owner count is unknown; pin the row across saves until reconstructed.
+                                    let _: bool = component.ComponentInternTable.retain_n(mut fresh, mid, MHK_DROP_META_ID_INVALID)
+                                    let _: Option<u32> = next_refs.remove(mid)
+                                    let _: Option<u64> = next_hash.remove(mid)
+                                },
+                                .Some(lr_raw) => {
+                                    if cur_rc == MHK_DROP_META_ID_INVALID
+                                        || rc == MHK_DROP_META_ID_INVALID
+                                        || lr_raw == MHK_DROP_META_ID_INVALID
+                                    {
+                                        let _: bool = component.ComponentInternTable.retain_n(mut fresh, mid, MHK_DROP_META_ID_INVALID)
+                                        let _: Option<u32> = next_refs.remove(mid)
+                                        let _: Option<u64> = next_hash.remove(mid)
+                                    } else {
+                                        let eff_rc: u32 = if lr_raw > rc { lr_raw } else { rc }
+                                        if eff_rc > 1u32 {
+                                            let _: bool = component.ComponentInternTable.retain_n(mut fresh, mid, eff_rc - 1u32)
+                                        }
+                                        if component.ComponentInternTable.hash_for_id(fresh, mid) is .Some(h) {
+                                            next_refs.insert(mid, lr_raw)
+                                            next_hash.insert(mid, h)
+                                            if lr_raw == 0u32 && (next_queued.lookup(mid) is .None) {
+                                                next_queued.insert(mid, 1u8)
+                                                next_unowned.push(mid)
+                                            }
+                                        }
+                                    }
+                                },
                             }
                         }
                     }
@@ -6475,7 +6590,7 @@ priv fn mhk_use_configurator_and_drop(
     z: i32,
     face: u8,
     sneaking: bool,
-) -> bool needs { marrow.WorldWrite } {
+) -> bool needs { marrow.Core, marrow.WorldWrite } {
     let pre_energy: i64 = 0i64
     let pre_fk: u64 = 0u64
     let pre_fm: i64 = 0i64
@@ -6505,48 +6620,120 @@ priv fn mhk_use_configurator_and_drop(
             }
         }
     }
+    let bpos: world_pool.DimPos = world_pool.DimPos { dim: dim, x: x, y: y, z: z }
+    let pre_drop_key: u64 = 0u64
+    let pre_mid: u32 = 0u32
+    let pre_canon: Vec<u8> = Vec.new<u8>()
+    let is_wrench_dismantle: bool = (live.state.player_configurator.mode is .Wrench)
+        && sneaking
+        && face < world_pool.FACE_COUNT
+        && live.state.player_configurator.energy >= CONFIGURATOR_WRENCH_COST
+    if is_wrench_dismantle {
+        pre_drop_key = mek_world_block_drop_key(live.state, dim, x, y, z)
+        if pre_drop_key != 0u64 {
+            if cardboard_capture_tile_mtlv(live.state, dim, x, y, z) is .Some(snap) {
+                if snap.mtlv_bytes.len() > 0u64 || pre_energy > 0i64 || pre_fm > 0i64 || pre_cm > 0i64 {
+                    let d: MekItemMcpData = MekItemMcpData.empty()
+                    d.kind = .Generic
+                    d.energy = pre_energy
+                    d.fluid_key = pre_fk
+                    d.fluid_mb = pre_fm
+                    d.chem_key = pre_ck
+                    d.chem_mb = pre_cm
+                    if snap.mtlv_bytes.len() > 0u64 {
+                        d.flags = MHK_MCP_FLAG_WRENCH_TILE
+                        d.block_data = move snap.mtlv_bytes
+                    }
+                    let .Some(raw) = mek_encode_item_mcp1(d) else {
+                        marrow.Core.log(
+                            marrow.LogLevel.Warn,
+                            "MEKANISM_MCP1_ENCODE_FAIL: keeping block at (${dim}, ${x}, ${y}, ${z}) intact",
+                        )
+                        return false
+                    }
+                    if !component.is_empty_canonical_patch(raw.view_of()) {
+                        if live.host_mcp1_drop_unconfirmed {
+                            marrow.Core.log(
+                                marrow.LogLevel.Warn,
+                                "MEKANISM_MCP1_UNCONFIRMED: host cannot confirm component drops; keeping block at (${dim}, ${x}, ${y}, ${z}) intact",
+                            )
+                            return false
+                        }
+                        if !mhk_can_stash_pending_mcp1(live, bpos, pre_drop_key, raw.view_of()) {
+                            marrow.Core.log(
+                                marrow.LogLevel.Warn,
+                                "MEKANISM_MCP1_TABLE_FULL: pending recovery queue cannot hold dismantle at (${dim}, ${x}, ${y}, ${z}); keeping block intact",
+                            )
+                            return false
+                        }
+                        pre_mid = mhk_intern_mcp1_for_drop(mut live, raw.view_of())
+                        if pre_mid == 0u32 {
+                            marrow.Core.log(
+                                marrow.LogLevel.Warn,
+                                "MEKANISM_MCP1_TABLE_FULL: keeping block at (${dim}, ${x}, ${y}, ${z}) intact",
+                            )
+                            return false
+                        }
+                        live.pending_uninterned_mcp1.reserve(1u64)
+                        pre_canon = move raw
+                    }
+                }
+            }
+        }
+    }
     let res: ConfiguratorResult = MekLiveState.use_configurator(
         mut live, dim, x, y, z, face, sneaking, CONFIGURATOR_COLOR_CYCLE,
     )
-    if !(res.changed || res.dismantled) {
-        return false
-    }
-    if res.dismantled && res.drop_key != 0u64 {
-        let mid: u32 = if res.snapshot_mtlv.len() > 0u64 || pre_energy > 0i64 || pre_fm > 0i64 || pre_cm > 0i64 {
-            let d: MekItemMcpData = MekItemMcpData.empty()
-            d.kind = .Generic
-            d.energy = pre_energy
-            d.fluid_key = pre_fk
-            d.fluid_mb = pre_fm
-            d.chem_key = pre_ck
-            d.chem_mb = pre_cm
-            if res.snapshot_mtlv.len() > 0u64 {
-                d.flags = MHK_MCP_FLAG_WRENCH_TILE
-                d.block_data = mhk_copy_vec_u8(res.snapshot_mtlv.view_of())
-            }
-            match mek_encode_item_mcp1(d) {
-                .Some(raw) => mhk_intern_mcp1_canonical(mut live, raw.view_of()),
-                .None => 0u32,
-            }
-        } else {
-            0u32
+    if !res.dismantled {
+        if pre_mid != 0u32 {
+            mhk_release_owned_mcp1(mut live, pre_mid)
         }
+        return res.changed
+    }
+    if res.drop_key == 0u64 {
+        if pre_mid != 0u32 {
+            mhk_release_owned_mcp1(mut live, pre_mid)
+        }
+        return true
+    }
+    if pre_mid != 0u32 {
+        let eff_drop_key: u64 = if mhk_is_valid_pending_mcp1_drop_key(res.drop_key) {
+            res.drop_key
+        } else {
+            pre_drop_key
+        }
+        let _: bool = mhk_drop_mcp1_guarded(mut live, bpos, eff_drop_key, pre_mid, move pre_canon, false)
+    } else if res.snapshot_mtlv.len() > 0u64 || pre_energy > 0i64 || pre_fm > 0i64 || pre_cm > 0i64 {
+        let d: MekItemMcpData = MekItemMcpData.empty()
+        d.kind = .Generic
+        d.energy = pre_energy
+        d.fluid_key = pre_fk
+        d.fluid_mb = pre_fm
+        d.chem_key = pre_ck
+        d.chem_mb = pre_cm
+        if res.snapshot_mtlv.len() > 0u64 {
+            d.flags = MHK_MCP_FLAG_WRENCH_TILE
+            d.block_data = move res.snapshot_mtlv
+        }
+        if mek_encode_item_mcp1(d) is .Some(raw) && !component.is_empty_canonical_patch(raw.view_of()) {
+            let mid: u32 = mhk_intern_mcp1_for_drop(mut live, raw.view_of())
+            if mid != 0u32 {
+                let _: bool = mhk_drop_mcp1_guarded(mut live, bpos, res.drop_key, mid, move raw, false)
+            } else {
+                live.last_break_mcp1_meta_id = 0u32
+                live.last_break_mcp1_bytes.clear()
+                let _: bool = mhk_stash_pending_mcp1(mut live, bpos, res.drop_key, move raw)
+            }
+        }
+    } else {
         let bk: resource.ResourceKey = resource.key_from_bits(res.drop_key)
-        let rk: resource.ResourceKey = if mid != 0u32 { resource.key_with_meta(bk, mid) } else { bk }
-        let eid: ai.EntityId = marrow.WorldWrite.drop_item(
+        let _: ai.EntityId = marrow.WorldWrite.drop_item(
             dim,
             marrow.Vec3d { x: x.to_f64() + 0.5f64, y: y.to_f64() + 0.5f64, z: z.to_f64() + 0.5f64 },
-            resource.stack_new(rk, 1i64),
+            resource.stack_new(bk, 1i64),
         )
-        if mid != 0u32 && (ai.EntityId.is_null(eid) || mhk_drop_is_unconfirmed(eid)) {
-            if mhk_drop_is_unconfirmed(eid) {
-                live.host_mcp1_drop_unconfirmed = true
-            }
-            mhk_release_owned_mcp1(mut live, mid)
-            live.last_break_mcp1_meta_id = 0u32
-        } else {
-            live.last_break_mcp1_meta_id = mid
-        }
+        live.last_break_mcp1_meta_id = 0u32
+        live.last_break_mcp1_bytes.clear()
     }
     true
 }
@@ -6742,22 +6929,54 @@ priv fn mhk_drop_robit_with_mcp1(
     x: i32,
     y: i32,
     z: i32,
-) -> bool needs { marrow.WorldWrite } {
+) -> bool needs { marrow.Core, marrow.WorldWrite } {
     if ridx >= live.state.robits.len() {
         return false
     }
-    let mid: u32 = if ridx < live.state.robit_aux.len() {
+    let base_k: resource.ResourceKey = recipe_item_key(MEK_NS, "robit")
+    let drop_key: u64 = base_k.bits
+    let bpos: world_pool.DimPos = world_pool.DimPos { dim: dim, x: x, y: y, z: z }
+    let mid: u32 = 0u32
+    let canon: Vec<u8> = Vec.new<u8>()
+    if ridx < live.state.robit_aux.len() {
         let rd: MekItemMcpData = MekItemMcpData.empty()
         rd.kind = .Robit
         rd.energy = live.state.robits[ridx].energy
         rd.custom_name = live.state.robit_aux[ridx].name.clone()
         rd.robit_mtlv = robit_encode_item_mtlv(live.state.robits[ridx], live.state.robit_aux[ridx])
-        match mek_encode_item_mcp1(rd) {
-            .Some(raw) => mhk_intern_mcp1_canonical(mut live, raw.view_of()),
-            .None => 0u32,
+        let .Some(raw) = mek_encode_item_mcp1(rd) else {
+            marrow.Core.log(
+                marrow.LogLevel.Warn,
+                "MEKANISM_MCP1_ENCODE_FAIL: keeping Robit at (${dim}, ${x}, ${y}, ${z}) intact",
+            )
+            return false
         }
-    } else {
-        0u32
+        if !component.is_empty_canonical_patch(raw.view_of()) {
+            if live.host_mcp1_drop_unconfirmed {
+                marrow.Core.log(
+                    marrow.LogLevel.Warn,
+                    "MEKANISM_MCP1_UNCONFIRMED: host cannot confirm component drops; keeping Robit at (${dim}, ${x}, ${y}, ${z}) intact",
+                )
+                return false
+            }
+            if !mhk_can_stash_pending_mcp1(live, bpos, drop_key, raw.view_of()) {
+                marrow.Core.log(
+                    marrow.LogLevel.Warn,
+                    "MEKANISM_MCP1_TABLE_FULL: pending recovery queue cannot hold Robit pickup at (${dim}, ${x}, ${y}, ${z}); keeping Robit intact",
+                )
+                return false
+            }
+            mid = mhk_intern_mcp1_for_drop(mut live, raw.view_of())
+            if mid == 0u32 {
+                marrow.Core.log(
+                    marrow.LogLevel.Warn,
+                    "MEKANISM_MCP1_TABLE_FULL: keeping Robit at (${dim}, ${x}, ${y}, ${z}) intact",
+                )
+                return false
+            }
+            live.pending_uninterned_mcp1.reserve(1u64)
+            canon = move raw
+        }
     }
     if MekLiveState.pickup_robit(mut live, ridx).is_none() {
         if mid != 0u32 {
@@ -6765,18 +6984,13 @@ priv fn mhk_drop_robit_with_mcp1(
         }
         return false
     }
-    let base_k: resource.ResourceKey = recipe_item_key(MEK_NS, "robit")
-    let drop_k: resource.ResourceKey = if mid != 0u32 { resource.key_with_meta(base_k, mid) } else { base_k }
-    let pos: marrow.Vec3d = marrow.Vec3d { x: x.to_f64() + 0.5f64, y: y.to_f64() + 0.5f64, z: z.to_f64() + 0.5f64 }
-    let eid: ai.EntityId = marrow.WorldWrite.drop_item(dim, pos, resource.stack_new(drop_k, 1i64))
-    if mid != 0u32 && (ai.EntityId.is_null(eid) || mhk_drop_is_unconfirmed(eid)) {
-        if mhk_drop_is_unconfirmed(eid) {
-            live.host_mcp1_drop_unconfirmed = true
-        }
-        mhk_release_owned_mcp1(mut live, mid)
-        live.last_break_mcp1_meta_id = 0u32
+    if mid != 0u32 {
+        let _: bool = mhk_drop_mcp1_guarded(mut live, bpos, drop_key, mid, move canon, false)
     } else {
-        live.last_break_mcp1_meta_id = mid
+        let pos: marrow.Vec3d = marrow.Vec3d { x: x.to_f64() + 0.5f64, y: y.to_f64() + 0.5f64, z: z.to_f64() + 0.5f64 }
+        let _: ai.EntityId = marrow.WorldWrite.drop_item(dim, pos, resource.stack_new(base_k, 1i64))
+        live.last_break_mcp1_meta_id = 0u32
+        live.last_break_mcp1_bytes.clear()
     }
     true
 }
@@ -7905,30 +8119,9 @@ pub fn on_block_break() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
                         let base_k: resource.ResourceKey = resource.key_from_bits(key_bits)
                         if mcp_mid != 0u32 {
                             if !attached && key_bits == mcp_drop_key {
-                                let meta_stack: resource.ResourceStack = resource.stack_new(resource.key_with_meta(base_k, mcp_mid), 1i64)
-                                let eid: ai.EntityId = marrow.WorldWrite.drop_item(ev.dim, pos, meta_stack)
-                                if ai.EntityId.is_null(eid) {
-                                    let payload: Vec<u8> = std.mem.replace<Vec<u8>>(mut mcp_canon, Vec.new<u8>())
-                                    if mhk_stash_pending_mcp1(mut live, bpos, mcp_drop_key, move payload) {
-                                        mhk_release_owned_mcp1(mut live, mcp_mid)
-                                        stashed_mcp1 = true
-                                    } else {
-                                        TransmitterGrid.push_spilled(mut live.state.transmitters, meta_stack, bpos)
-                                    }
-                                } else if mhk_drop_is_unconfirmed(eid) {
-                                    live.host_mcp1_drop_unconfirmed = true
-                                    mhk_release_owned_mcp1(mut live, mcp_mid)
-                                    let payload: Vec<u8> = std.mem.replace<Vec<u8>>(mut mcp_canon, Vec.new<u8>())
-                                    if mhk_stash_pending_mcp1(mut live, bpos, mcp_drop_key, move payload) {
-                                        stashed_mcp1 = true
-                                    }
-                                    marrow.Core.log(
-                                        marrow.LogLevel.Warn,
-                                        "MEKANISM_MCP1_UNCONFIRMED: host returned transient drop id without component registration; kept MCP1 payload pending at (${ev.dim}, ${ev.x}, ${ev.y}, ${ev.z})",
-                                    )
-                                } else {
-                                    live.last_break_mcp1_meta_id = mcp_mid
-                                    live.last_break_mcp1_bytes = std.mem.replace<Vec<u8>>(mut mcp_canon, Vec.new<u8>())
+                                let payload: Vec<u8> = std.mem.replace<Vec<u8>>(mut mcp_canon, Vec.new<u8>())
+                                if mhk_drop_mcp1_guarded(mut live, bpos, mcp_drop_key, mcp_mid, move payload, true) {
+                                    stashed_mcp1 = true
                                 }
                                 attached = true
                                 if count > 1i64 {
@@ -8157,7 +8350,9 @@ pub fn on_world_load() -> bool needs { marrow.Core, marrow.GpuV2, marrow.WorldRe
                     live.pending_player_inv_pid = 0u32
                     live.pending_host_close_screen = false
                     live.pending_host_open_screen = false
+                    live.pending_host_open_screen_id = 0u16
                     live.world_save_blocked = false
+                    mhk_reset_player_state(mut live)
                     mhk_drop_registered_ports_raw(mut live)
                     mhk_load_mcp_table(mut live)
                     if mhk_load_pending_mcp1(mut live.pending_uninterned_mcp1) {

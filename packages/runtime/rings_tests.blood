@@ -2362,3 +2362,112 @@ test "msav failed switch keeps destination blocked across retry save until reloa
         assert !rt_save_world_load_blocked(direct, dir_b)
     }
 }
+
+test "msav multiple failed switches stay blocked independently across resets until each loads" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemEnv } {
+        let dir_a: str = rt_test_temp_dir("msav_mblk_a")
+        let dir_b: str = rt_test_temp_dir("msav_mblk_b")
+        let dir_c: str = rt_test_temp_dir("msav_mblk_c")
+        let dir_d: str = rt_test_temp_dir("msav_mblk_d")
+        defer lt_rm_tree_quiet(dir_a)
+        defer lt_rm_tree_quiet(dir_b)
+        defer lt_rm_tree_quiet(dir_c)
+        defer lt_rm_tree_quiet(dir_d)
+        let buf: [u8; 64] = [0u8; 64]
+
+        // Seed populated worlds B and C and active world A.
+        let seed_b: RuntimeCore = RuntimeCore.new()
+        assert rt_save_blob_put(mut seed_b, 0u32, "enderio", 1u64, "b-primary")
+        assert rt_save_blob_put(mut seed_b, 1u32, "laserio", 2u64, "b-second")
+        assert rt_save_world_blobs(mut seed_b, dir_b, 10u64) == 2u32
+
+        let seed_c: RuntimeCore = RuntimeCore.new()
+        assert rt_save_blob_put(mut seed_c, 0u32, "enderio", 1u64, "c-primary")
+        assert rt_save_world_blobs(mut seed_c, dir_c, 20u64) == 1u32
+
+        let core: RuntimeCore = RuntimeCore.new()
+        core.world_dir = dir_a.clone()
+        assert rt_save_blob_put(mut core, 0u32, "enderio", 1u64, "a-v1")
+        assert rt_save_world_blobs(mut core, dir_a, 30u64) == 1u32
+        assert rt_load_world_blobs(mut core, dir_a) == 1u32
+
+        let .Some(ap) = save.build_world_save_journal_paths(dir_a, "enderio") else {
+            assert false
+            return
+        }
+
+        // Block dirty A's flush, then attempt to load B (with trailing slash), then C.
+        assert rt_save_blob_put(mut core, 0u32, "enderio", 1u64, "a-v2-dirty")
+        rt_test_block_tmp_path(ap.temp)?
+        let dir_b_slash: str = "${dir_b}/"
+        core.world_dir = dir_b_slash.clone()
+        assert rt_load_world_blobs(mut core, dir_b_slash) == 0u32
+        core.world_dir = dir_c.clone()
+        assert rt_load_world_blobs(mut core, dir_c) == 0u32
+        // Duplicate failed switch to B and failed cross-world save to D also record independently.
+        assert rt_load_world_blobs(mut core, dir_b) == 0u32
+        assert rt_save_world_blobs(mut core, dir_d, 40u64) == 0u32
+        assert !rt_save_world_load_blocked(core, dir_a)
+        assert rt_save_world_load_blocked(core, dir_b)
+        assert rt_save_world_load_blocked(core, dir_b_slash)
+        assert rt_save_world_load_blocked(core, dir_c)
+        assert rt_save_world_load_blocked(core, dir_d)
+
+        // Restore A's writability and disconnect with "". All three failed targets remain blocked.
+        lt_rm_tree_quiet(ap.temp)
+        core.world_dir = ""
+        assert rt_load_world_blobs(mut core, "") == 0u32
+        assert !save.DirtySaveTracker.any_dirty(core.dirty_saves)
+        assert rt_save_world_load_blocked(core, dir_b)
+        assert rt_save_world_load_blocked(core, dir_c)
+        assert rt_save_world_load_blocked(core, dir_d)
+
+        // Explicit rt_clear_world_saves clears store state without dropping blocked targets.
+        rt_clear_world_saves(mut core)
+        assert rt_save_world_load_blocked(core, dir_b)
+        assert rt_save_world_load_blocked(core, dir_c)
+        assert rt_save_world_load_blocked(core, dir_d)
+
+        // Point core.world_dir back to B without loading it: B rejects reads, writes, and saves.
+        core.world_dir = dir_b.clone()
+        assert rt_save_world_load_blocked(core, dir_b)
+        assert rt_save_blob_get(core, 0u32, 1u64, mut buf) == -1i64
+        assert !rt_save_blob_put(mut core, 0u32, "enderio", 9u64, "must-not-replace-b")
+        assert rt_load_world_blob_slot(mut core, dir_b, 0u32, "enderio") == WORLD_LOAD_NONE
+        assert rt_save_world_blobs(mut core, dir_b, 50u64) == 0u32
+
+        // Loading B removes only B; C and D remain blocked.
+        assert rt_load_world_blobs(mut core, dir_b) == 2u32
+        assert !rt_save_world_load_blocked(core, dir_b)
+        assert rt_save_world_load_blocked(core, dir_c)
+        assert rt_save_world_load_blocked(core, dir_d)
+        assert rt_save_blob_get(core, 0u32, 1u64, mut buf) == 9i64
+        assert bytes_to_str(buf[0u64..9u64]) == "b-primary"
+        assert rt_save_blob_get(core, 1u32, 2u64, mut buf) == 8i64
+        assert bytes_to_str(buf[0u64..8u64]) == "b-second"
+
+        // Switching core.world_dir to C without loading still rejects writes; D stays blocked too.
+        core.world_dir = dir_c.clone()
+        assert !rt_save_blob_put(mut core, 0u32, "enderio", 9u64, "must-not-replace-c")
+        assert rt_save_world_blobs(mut core, dir_c, 60u64) == 0u32
+        assert rt_save_world_load_blocked(core, dir_c)
+        assert rt_save_world_load_blocked(core, dir_d)
+
+        // Loading C removes only C and preserves C's journal; D stays blocked until loaded.
+        assert rt_load_world_blobs(mut core, dir_c) == 1u32
+        assert !rt_save_world_load_blocked(core, dir_c)
+        assert rt_save_world_load_blocked(core, dir_d)
+        assert rt_save_blob_get(core, 0u32, 1u64, mut buf) == 9i64
+        assert bytes_to_str(buf[0u64..9u64]) == "c-primary"
+
+        // Loading D removes D; A persisted a-v2-dirty.
+        core.world_dir = dir_d.clone()
+        assert rt_load_world_blobs(mut core, dir_d) == 0u32
+        assert !rt_save_world_load_blocked(core, dir_d)
+
+        let chk_a: RuntimeCore = RuntimeCore.new()
+        assert rt_load_world_blobs(mut chk_a, dir_a) == 1u32
+        assert rt_save_blob_get(chk_a, 0u32, 1u64, mut buf) == 10i64
+        assert bytes_to_str(buf[0u64..10u64]) == "a-v2-dirty"
+    }
+}

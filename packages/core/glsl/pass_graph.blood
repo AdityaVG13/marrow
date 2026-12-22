@@ -1703,10 +1703,89 @@ priv fn pg_eval_pp_cond_checked(expr: str, macros: Map<str, str>) -> Result<bool
     .Ok(val != 0i64)
 }
 
+/// Source coordinate offset recorded for active user `#line` directives and generated include boundaries.
+@derive(Copy, Eq)
+priv struct SourceLineMarker {
+    /// First 1-based physical line affected by this marker (immediately after the directive span).
+    pub start_phys: u32,
+    /// 1-based logical line number assigned at `start_phys`.
+    pub target_line: u32,
+    /// `file_table` index assigned at `start_phys`.
+    pub file_id: u32,
+}
+
+/// Parses the comment-stripped body of a `#line <line> [<file>]` directive, keeping `cur_file`
+/// when the optional file number is omitted.
+priv fn pg_parse_line_directive(clean_rest: str, cur_file: u32) -> Option<(u32, u32)> {
+    let cb: [u8] = clean_rest
+    let n_s: u64 = skip_hspace(cb, 0u64, cb.len())
+    let n_e: u64 = n_s
+    while n_e < cb.len() && uni_is_digit(cb[n_e]) {
+        n_e += 1u64
+    }
+    if n_e == n_s || (n_e < cb.len() && !is_hspace(cb[n_e])) {
+        return .None
+    }
+    let parsed_line: u32 = match parse_u64_strict(cb[n_s..n_e]) {
+        .Some(v) if v <= std.u32.MAX.to_u64() => v.to_u32(),
+        _ => std.u32.MAX,
+    }
+    let f_s: u64 = skip_hspace(cb, n_e, cb.len())
+    let f_e: u64 = f_s
+    while f_e < cb.len() && uni_is_digit(cb[f_e]) {
+        f_e += 1u64
+    }
+    if f_e == f_s {
+        return .Some((parsed_line, cur_file))
+    }
+    if f_e < cb.len() && !is_hspace(cb[f_e]) {
+        return .None
+    }
+    let parsed_file: u32 = match parse_u64_strict(cb[f_s..f_e]) {
+        .Some(v) if v <= std.u32.MAX.to_u64() => v.to_u32(),
+        _ => std.u32.MAX,
+    }
+    .Some((parsed_line, parsed_file))
+}
+
+/// Maps a 1-based physical line number using sorted active/generated `SourceLineMarker` offsets.
+priv fn pg_resolve_line_from_markers(
+    markers: [SourceLineMarker],
+    file_table: [str],
+    fallback: str,
+    target_line: u32,
+) -> (str, u32) {
+    let base_phys: u32 = 1u32
+    let base_line: u32 = 1u32
+    let cur_file: u32 = 0u32
+    let i: u64 = 0u64
+    while i < markers.len() && markers[i].start_phys <= target_line {
+        base_phys = markers[i].start_phys
+        base_line = markers[i].target_line
+        cur_file = markers[i].file_id
+        i += 1u64
+    }
+    let resolved_line: u32 = if target_line >= base_phys {
+        add_u32_sat(base_line, target_line - base_phys)
+    } else {
+        base_line
+    }
+    let fi: u64 = cur_file.to_u64()
+    let path: str = if fi < file_table.len() && !file_table[fi].is_empty() {
+        file_table[fi].clone()
+    } else {
+        fallback.clone()
+    }
+    (move path, resolved_line)
+}
+
 priv fn pg_filter_active_glsl_inner(
     src: str,
     env: Map<str, str>,
+    gen_markers: [GeneratedLineMarker],
     fail_on_err: bool,
+    record_markers: bool,
+    mut markers: Vec<SourceLineMarker>,
 ) -> Result<str, GlslCondErr> {
     let raw: [u8] = src
     let n: u64 = raw.len()
@@ -1723,12 +1802,32 @@ priv fn pg_filter_active_glsl_inner(
     let pos: u64 = 0u64
     let line_no: u32 = 1u32
     let in_block: bool = false
+    let gen_idx: u64 = 0u64
+    let cur_file: u32 = 0u32
 
     while pos < n {
         // Splice backslash-newline continuations into one logical line before scanning
         // comments or `#` directives, tracking `span.phys_lines` so `line_no` stays physical.
         let span: LogicalLine = read_logical_line(raw, pos, mut joined)
         let line: [u8] = if span.spliced { joined.view_of() } else { raw[pos..span.first_end] }
+        let next_line_no: u32 = add_u32_sat(line_no, span.phys_lines)
+        let is_gen_marker: bool = false
+        while gen_idx < gen_markers.len() && gen_markers[gen_idx].dir_phys < line_no {
+            gen_idx += 1u64
+        }
+        if gen_idx < gen_markers.len() && gen_markers[gen_idx].dir_phys == line_no {
+            let gm: GeneratedLineMarker = gen_markers[gen_idx]
+            gen_idx += 1u64
+            is_gen_marker = true
+            cur_file = gm.file_id
+            if record_markers {
+                markers.push(SourceLineMarker {
+                    start_phys: next_line_no,
+                    target_line: gm.target_line,
+                    file_id: gm.file_id,
+                })
+            }
+        }
         let active: bool = if overflow_depth > 0u32 {
             false
         } else if stack.len() == 0u64 {
@@ -1901,6 +2000,17 @@ priv fn pg_filter_active_glsl_inner(
                         pg_ensure_local_env(env, mut local_macros, mut has_local)
                         local_macros.insert(raw_to_str(cb[ns..ne]), PROFILE_OPT_DISABLED.clone())
                     }
+                } else if active && !is_gen_marker && std.bytes.eq(kw, "line") {
+                    if pg_parse_line_directive(clean_rest, cur_file) is .Some((parsed_line, parsed_file)) {
+                        cur_file = parsed_file
+                        if record_markers {
+                            markers.push(SourceLineMarker {
+                                start_phys: next_line_no,
+                                target_line: parsed_line,
+                                file_id: parsed_file,
+                            })
+                        }
+                    }
                 }
             }
 
@@ -1919,7 +2029,7 @@ priv fn pg_filter_active_glsl_inner(
         if span.next_pos >= n {
             break
         }
-        line_no = add_u32_sat(line_no, span.phys_lines)
+        line_no = next_line_no
         pos = span.next_pos
     }
 
@@ -1935,7 +2045,9 @@ pub fn filter_active_glsl_with_env_checked(
     src: str,
     env: Map<str, str>,
 ) -> Result<str, GlslCondErr> {
-    pg_filter_active_glsl_inner(src, env, true)
+    let empty_gen: Vec<GeneratedLineMarker> = Vec.new<GeneratedLineMarker>()
+    let unused_markers: Vec<SourceLineMarker> = Vec.new<SourceLineMarker>()
+    pg_filter_active_glsl_inner(src, env, empty_gen.view_of(), true, false, mut unused_markers)
 }
 
 /// Filters `src` to only lines belonging to active GLSL preprocessor branches seeded with
@@ -1945,7 +2057,9 @@ pub fn filter_active_glsl_with_env_checked(
 /// untouched. Prefer `filter_active_glsl_with_env_checked` to receive errors on invalid or
 /// unsupported `#if` and `#elif` expressions.
 pub fn filter_active_glsl_with_env(src: str, env: Map<str, str>) -> str {
-    match pg_filter_active_glsl_inner(src, env, false) {
+    let empty_gen: Vec<GeneratedLineMarker> = Vec.new<GeneratedLineMarker>()
+    let unused_markers: Vec<SourceLineMarker> = Vec.new<SourceLineMarker>()
+    match pg_filter_active_glsl_inner(src, env, empty_gen.view_of(), false, false, mut unused_markers) {
         .Ok(s) => move s,
         .Err(_) => "",
     }
@@ -1960,119 +2074,41 @@ priv fn pg_resolve_line_loc(
     fallback: str,
     target_line: u32,
 ) -> (str, u32) {
-    let raw: [u8] = src
-    let n: u64 = raw.len()
-    let joined: std.bytes.Bytes = std.bytes.Bytes.new()
-    let pos: u64 = 0u64
-    let phys_line: u32 = 1u32
-    let cur_file: u32 = 0u32
-    let cur_line: u32 = 1u32
-    let in_block: bool = false
-    while pos < n {
-        let span: LogicalLine = read_logical_line(raw, pos, mut joined)
-        if target_line >= phys_line {
-            let off: u32 = target_line - phys_line
-            if off < span.phys_lines {
-                let fi: u64 = cur_file.to_u64()
-                let path: str = if fi < file_table.len() && !file_table[fi].is_empty() {
-                    file_table[fi].clone()
-                } else {
-                    fallback.clone()
-                }
-                return (move path, add_u32_sat(cur_line, off))
-            }
-        }
-        let line: [u8] = if span.spliced { joined.view_of() } else { raw[pos..span.first_end] }
-        let (ls, after_lead_in_block): (u64, bool) = pg_skip_ws_and_block_comments(
-            line,
-            0u64,
-            line.len(),
-            in_block,
-        )
-        let matched_line: bool = false
-        if !after_lead_in_block && ls < line.len() && line[ls] == '#' {
-            let (kw_s, kw_in_block): (u64, bool) = pg_skip_ws_and_block_comments(
-                line,
-                ls + 1u64,
-                line.len(),
-                false,
-            )
-            if kw_in_block {
-                in_block = true
-            } else {
-                let kw_e: u64 = scan_ident_end(line, kw_s, line.len())
-                let rest: [u8] = line[kw_e..line.len()]
-                if std.bytes.eq(line[kw_s..kw_e], "line") {
-                    let (clean_rest, opened_block): (str, bool) = pg_strip_directive_comments(rest)
-                    in_block = opened_block
-                    let cb: [u8] = clean_rest
-                    let n_e: u64 = 0u64
-                    while n_e < cb.len() && uni_is_digit(cb[n_e]) {
-                        n_e += 1u64
-                    }
-                    if n_e > 0u64 && (n_e == cb.len() || is_hspace(cb[n_e])) {
-                        let parsed_line: u32 = match parse_u64_strict(cb[0u64..n_e]) {
-                            .Some(v) if v <= std.u32.MAX.to_u64() => v.to_u32(),
-                            _ => std.u32.MAX,
-                        }
-                        let f_s: u64 = skip_hspace(cb, n_e, cb.len())
-                        let f_e: u64 = f_s
-                        while f_e < cb.len() && uni_is_digit(cb[f_e]) {
-                            f_e += 1u64
-                        }
-                        if f_e == f_s {
-                            cur_line = parsed_line
-                            matched_line = true
-                        } else if f_e == cb.len() || is_hspace(cb[f_e]) {
-                            cur_line = parsed_line
-                            cur_file = match parse_u64_strict(cb[f_s..f_e]) {
-                                .Some(v) if v <= std.u32.MAX.to_u64() => v.to_u32(),
-                                _ => std.u32.MAX,
-                            }
-                            matched_line = true
-                        }
-                    }
-                } else {
-                    in_block = advance_block_comment_state(rest, false)
-                }
-            }
-        } else {
-            in_block = if after_lead_in_block {
-                true
-            } else {
-                advance_block_comment_state(line[ls..line.len()], false)
-            }
-        }
-        if !matched_line {
-            cur_line = add_u32_sat(cur_line, span.phys_lines)
-        }
-        if span.next_pos >= n {
-            break
-        }
-        phys_line = add_u32_sat(phys_line, span.phys_lines)
-        pos = span.next_pos
-    }
-    (fallback.clone(), cur_line)
+    let empty_env: Map<str, str> = Map.new<str, str>()
+    let empty_gen: Vec<GeneratedLineMarker> = Vec.new<GeneratedLineMarker>()
+    let markers: Vec<SourceLineMarker> = Vec.new<SourceLineMarker>()
+    let _: Result<str, GlslCondErr> = pg_filter_active_glsl_inner(
+        src,
+        empty_env,
+        empty_gen.view_of(),
+        false,
+        true,
+        mut markers,
+    )
+    pg_resolve_line_from_markers(markers.view_of(), file_table, fallback, target_line)
 }
 
 /// Validates active preprocessor conditionals in `src` using `macro_env` and scans `const`
 /// directives from the active branches, returning `Err(GlslErr.BadConditional)` with
-/// `file_table`-resolved coordinates when an active `#if` or `#elif` expression fails.
+/// `file_table`-resolved coordinates from active `#line` directives and generated include
+/// boundaries when an active `#if` or `#elif` expression fails.
 /// Skips `scan_const_directives` when the filtered source contains no `const`.
 priv fn pg_scan_active_const_directives(
     src: str,
     file_table: [str],
     fallback_path: str,
+    gen_markers: [GeneratedLineMarker],
     macro_env: Map<str, str>,
     mut consts: ConstDirectives,
 ) -> Result<(), GlslErr> {
     if src.is_empty() {
         return .Ok(())
     }
-    let active: str = match filter_active_glsl_with_env_checked(src, macro_env) {
+    let markers: Vec<SourceLineMarker> = Vec.new<SourceLineMarker>()
+    let active: str = match pg_filter_active_glsl_inner(src, macro_env, gen_markers, true, true, mut markers) {
         .Ok(s) => move s,
         .Err(err) => {
-            let loc: (str, u32) = pg_resolve_line_loc(src, file_table, fallback_path, err.line)
+            let loc: (str, u32) = pg_resolve_line_from_markers(markers.view_of(), file_table, fallback_path, err.line)
             return .Err(.BadConditional {
                 file: move loc.0,
                 line: loc.1,
@@ -2131,39 +2167,42 @@ pub fn build_pass_graph_with_env(
                 let g_opt: Option<ResolvedStageFile> = pick_stage_file(files, dim_prefix, stage, ".gsh")
                 let is_dim: bool = vf.from_dim || ff.from_dim
 
-                let v_pre: PreprocOutput = match resolve_includes(files, vf.path) {
+                let v_pre: PreprocExpanded = match resolve_includes_with_markers(files, vf.path) {
                     .Ok(p) => move p,
                     .Err(err) => return .Err(move err),
                 }
-                let f_pre: PreprocOutput = match resolve_includes(files, ff.path) {
+                let f_pre: PreprocExpanded = match resolve_includes_with_markers(files, ff.path) {
                     .Ok(p) => move p,
                     .Err(err) => return .Err(move err),
                 }
-                let v_src: str = apply_option_overrides(v_pre.source, overrides)
-                let f_src: str = apply_option_overrides(f_pre.source, overrides)
+                let v_src: str = apply_option_overrides(v_pre.output.source, overrides)
+                let f_src: str = apply_option_overrides(f_pre.output.source, overrides)
 
                 let g_path: Option<str> = .None
                 let g_src: Option<str> = .None
                 let g_files: Vec<str> = Vec.new<str>()
+                let g_markers: Vec<GeneratedLineMarker> = Vec.new<GeneratedLineMarker>()
                 if g_opt is .Some(gf) {
                     if gf.from_dim {
                         is_dim = true
                     }
-                    let g_pre: PreprocOutput = match resolve_includes(files, gf.path) {
+                    let g_pre: PreprocExpanded = match resolve_includes_with_markers(files, gf.path) {
                         .Ok(p) => move p,
                         .Err(err) => return .Err(move err),
                     }
                     g_path = .Some(move gf.path)
-                    g_files = move g_pre.file_table
-                    g_src = .Some(apply_option_overrides(g_pre.source, overrides))
+                    g_files = move g_pre.output.file_table
+                    g_markers = move g_pre.line_markers
+                    g_src = .Some(apply_option_overrides(g_pre.output.source, overrides))
                 }
 
                 // Extract `const` directives from active preprocessor branches of overridden sources
                 // (so profile/user overrides and `#if`/`#elif`/`#else` guards take effect).
                 if pg_scan_active_const_directives(
                     v_src,
-                    v_pre.file_table.view_of(),
+                    v_pre.output.file_table.view_of(),
                     vf.path,
+                    v_pre.line_markers.view_of(),
                     macro_env,
                     mut consts,
                 ) is .Err(err) {
@@ -2171,8 +2210,9 @@ pub fn build_pass_graph_with_env(
                 }
                 if pg_scan_active_const_directives(
                     f_src,
-                    f_pre.file_table.view_of(),
+                    f_pre.output.file_table.view_of(),
                     ff.path,
+                    f_pre.line_markers.view_of(),
                     macro_env,
                     mut consts,
                 ) is .Err(err) {
@@ -2184,6 +2224,7 @@ pub fn build_pass_graph_with_env(
                         gs,
                         g_files.view_of(),
                         gp,
+                        g_markers.view_of(),
                         macro_env,
                         mut consts,
                     ) is .Err(err) {
@@ -2264,8 +2305,8 @@ pub fn build_pass_graph_with_env(
                     vertex_src: move v_src,
                     fragment_src: move f_src,
                     geometry_src: move g_src,
-                    vertex_files: move v_pre.file_table,
-                    fragment_files: move f_pre.file_table,
+                    vertex_files: move v_pre.output.file_table,
+                    fragment_files: move f_pre.output.file_table,
                     draw_buffers: db.buffers,
                     draw_buffer_count: db.count,
                     flip_mask: flip_mask,

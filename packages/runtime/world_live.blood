@@ -32,7 +32,7 @@ pub struct WorldSaveBlobs {
     priv bound_world_dir: str
     priv bound_from_core_cfg: bool
     priv access_blocked: bool
-    priv failed_load_dir: str
+    priv failed_load_dirs: Vec<str>
 }
 
 /// Constructs an empty 256-slot `WorldSaveBlobs` store.
@@ -59,7 +59,7 @@ pub fn WorldSaveBlobs.new() -> WorldSaveBlobs {
         bound_world_dir: "",
         bound_from_core_cfg: false,
         access_blocked: false,
-        failed_load_dir: "",
+        failed_load_dirs: Vec.new<str>(),
     }
 }
 
@@ -178,35 +178,73 @@ priv fn wsave_reset_store(mut blobs: WorldSaveBlobs, mut dirty: save.DirtySaveTr
     blobs.bound_world_dir = ""
     blobs.bound_from_core_cfg = false
     blobs.access_blocked = false
-    blobs.failed_load_dir = ""
     save.DirtySaveTracker.clear_all(mut dirty)
 }
 
+priv fn wsave_add_failed_load_dir(mut blobs: WorldSaveBlobs, dir: str) {
+    let norm: str = wsave_normalize_dir(dir)
+    if norm.len() == 0u64 {
+        return
+    }
+    if !wsave_has_str(blobs.failed_load_dirs.view_of(), norm) {
+        blobs.failed_load_dirs.push(move norm)
+    }
+}
+
+priv fn wsave_clear_load_blocked(mut blobs: WorldSaveBlobs, dir: str) {
+    let norm: str = wsave_normalize_dir(dir)
+    if norm.len() == 0u64 || blobs.failed_load_dirs.len() == 0u64 {
+        return
+    }
+    let i: u64 = 0u64
+    while i < blobs.failed_load_dirs.len() {
+        if blobs.failed_load_dirs[i] == norm {
+            let last: u64 = blobs.failed_load_dirs.len() - 1u64
+            if i < last {
+                let tail: str = std.mem.replace<str>(mut blobs.failed_load_dirs[last], "")
+                blobs.failed_load_dirs[i] = move tail
+            }
+            blobs.failed_load_dirs.truncate(last)
+            return
+        }
+        i += 1u64
+    }
+}
+
 priv fn wsave_is_load_blocked(blobs: WorldSaveBlobs, dir: str) -> bool {
-    if blobs.failed_load_dir.len() == 0u64 {
+    if blobs.failed_load_dirs.len() == 0u64 {
         return false
     }
     let raw: [u8] = dir
     if wsave_trimmed_dir_len(raw) == 0u64 {
         return false
     }
-    wsave_dir_eq_normalized(dir, blobs.failed_load_dir)
+    let i: u64 = 0u64
+    while i < blobs.failed_load_dirs.len() {
+        if wsave_dir_eq_normalized(dir, blobs.failed_load_dirs[i]) {
+            return true
+        }
+        i += 1u64
+    }
+    false
 }
 
 priv fn wsave_mark_load_blocked(mut blobs: WorldSaveBlobs, norm_dir: str) {
-    if norm_dir.len() == 0u64 {
+    let norm: str = wsave_normalize_dir(norm_dir)
+    if norm.len() == 0u64 {
         return
     }
-    blobs.failed_load_dir = norm_dir.clone()
-    if blobs.bound_world_dir.len() == 0u64 || blobs.bound_world_dir == norm_dir {
+    wsave_add_failed_load_dir(mut blobs, norm)
+    if blobs.bound_world_dir.len() == 0u64 || blobs.bound_world_dir == norm {
         blobs.access_blocked = true
     }
 }
 
 priv fn wsave_bind_blocked_target(mut blobs: WorldSaveBlobs, norm_target: str, core_world_dir: str) {
-    blobs.bound_world_dir = norm_target.clone()
-    blobs.bound_from_core_cfg = wsave_dir_eq_normalized(core_world_dir, norm_target)
-    blobs.failed_load_dir = norm_target.clone()
+    let norm: str = wsave_normalize_dir(norm_target)
+    blobs.bound_world_dir = norm.clone()
+    blobs.bound_from_core_cfg = wsave_dir_eq_normalized(core_world_dir, norm)
+    wsave_add_failed_load_dir(mut blobs, norm)
     blobs.access_blocked = true
 }
 
@@ -234,9 +272,7 @@ priv fn wsave_sync_store_to_core_dir(
         if save.DirtySaveTracker.any_dirty(dirty) {
             return false
         }
-        let saved_failed: str = blobs.failed_load_dir.clone()
         wsave_reset_store(mut blobs, mut dirty)
-        blobs.failed_load_dir = move saved_failed
         if core_nonempty {
             blobs.bound_world_dir = wsave_normalize_dir(core_world_dir)
             blobs.bound_from_core_cfg = true
@@ -278,6 +314,7 @@ priv fn wsave_sync_borrowed_bridge(mut core: RuntimeCore, mut b: HostBridge) {
         std.mem.swap<WorldSaveBlobs>(mut core.save_blobs, mut b.save_blobs)
         std.mem.swap<save.DirtySaveTracker>(mut core.dirty_saves, mut b.dirty_saves)
         wsave_reset_store(mut b.save_blobs, mut b.dirty_saves)
+        b.save_blobs.failed_load_dirs.clear()
         b.save_blobs.access_blocked = true
     }
 }
@@ -601,6 +638,7 @@ pub fn rt_borrow_live_world(mut core: RuntimeCore, mut b: HostBridge) {
         std.mem.swap<save.DirtySaveTracker>(mut core.dirty_saves, mut b.dirty_saves)
     } else {
         wsave_reset_store(mut b.save_blobs, mut b.dirty_saves)
+        b.save_blobs.failed_load_dirs.clear()
         b.save_blobs.access_blocked = true
     }
     core.world_borrowed_to_bridge = true
@@ -1120,10 +1158,8 @@ pub fn rt_save_world_blobs(
     let norm_target: str = wsave_normalize_dir(world_dir)
     if norm_target.len() == 0u64 {
         if wsave_dir_mismatch_for(core.save_blobs, core.world_dir) {
-            let saved_failed: str = core.save_blobs.failed_load_dir.clone()
             if wsave_flush_bound_for_transition(mut core) {
                 wsave_reset_store(mut core.save_blobs, mut core.dirty_saves)
-                core.save_blobs.failed_load_dir = move saved_failed
             }
         }
         return 0u32
@@ -1133,6 +1169,8 @@ pub fn rt_save_world_blobs(
         if wsave_flush_bound_for_transition(mut core) {
             wsave_reset_store(mut core.save_blobs, mut core.dirty_saves)
             wsave_bind_blocked_target(mut core.save_blobs, norm_target, core.world_dir)
+        } else {
+            wsave_mark_load_blocked(mut core.save_blobs, norm_target)
         }
         return 0u32
     }
@@ -1254,10 +1292,8 @@ pub fn rt_load_world_blob_slot(
     let norm_target: str = wsave_normalize_dir(world_dir)
     if norm_target.len() == 0u64 {
         if core.save_blobs.bound_world_dir.len() > 0u64 {
-            let saved_failed: str = core.save_blobs.failed_load_dir.clone()
             if wsave_flush_bound_for_transition(mut core) {
                 wsave_reset_store(mut core.save_blobs, mut core.dirty_saves)
-                core.save_blobs.failed_load_dir = move saved_failed
             }
         }
         return WORLD_LOAD_NONE
@@ -1272,13 +1308,11 @@ pub fn rt_load_world_blob_slot(
             return WORLD_LOAD_NONE
         }
         let target_blocked: bool = wsave_is_load_blocked(core.save_blobs, norm_target)
-        let saved_failed: str = core.save_blobs.failed_load_dir.clone()
         wsave_reset_store(mut core.save_blobs, mut core.dirty_saves)
         if target_blocked {
             wsave_bind_blocked_target(mut core.save_blobs, norm_target, core.world_dir)
             return WORLD_LOAD_NONE
         }
-        core.save_blobs.failed_load_dir = move saved_failed
     }
     if core.save_blobs.access_blocked || wsave_is_load_blocked(core.save_blobs, norm_target) {
         return WORLD_LOAD_NONE
@@ -1478,9 +1512,7 @@ pub fn rt_load_world_blobs(mut core: RuntimeCore, world_dir: str) -> u32 needs {
                 return 0u32
             }
         }
-        let saved_failed: str = core.save_blobs.failed_load_dir.clone()
         wsave_reset_store(mut core.save_blobs, mut core.dirty_saves)
-        core.save_blobs.failed_load_dir = move saved_failed
         return 0u32
     }
     let same_world: bool = prev_dir.len() > 0u64 && prev_dir == norm_target
@@ -1522,6 +1554,7 @@ pub fn rt_load_world_blobs(mut core: RuntimeCore, world_dir: str) -> u32 needs {
         }
     }
     wsave_reset_store(mut core.save_blobs, mut core.dirty_saves)
+    wsave_clear_load_blocked(mut core.save_blobs, norm_target)
     core.save_blobs.bound_world_dir = norm_target.clone()
     core.save_blobs.bound_from_core_cfg = wsave_dir_eq_normalized(core.world_dir, norm_target)
 
