@@ -187,6 +187,9 @@ pub struct BloodstreamState {
     priv has_pending_msfu: bool
     priv cached_old_lighting_disabled: bool
     priv cached_separate_ao: bool
+    priv gpu_lighting_gate_handle: u64
+    priv gpu_old_lighting_disabled: bool
+    priv gpu_separate_ao: bool
     priv host_old_lighting_disabled: bool
     priv host_separate_ao: bool
 }
@@ -272,6 +275,9 @@ pub fn BloodstreamState.new() -> BloodstreamState {
         has_pending_msfu: false,
         cached_old_lighting_disabled: false,
         cached_separate_ao: false,
+        gpu_lighting_gate_handle: 0u64,
+        gpu_old_lighting_disabled: false,
+        gpu_separate_ao: false,
         host_old_lighting_disabled: false,
         host_separate_ao: false,
     }
@@ -855,6 +861,7 @@ priv fn clear_hover_and_revert(mut st: BloodstreamState) {
     if st.committed_zip_pack is .Some(zidx) {
         if st.active_zip_pack != .Some(zidx) {
             let _: bool = select_zip_pack(mut st, zidx, false)
+            bs_reset_frame_gate(mut st)
             bs_refresh_lighting_flags(mut st)
         }
     } else if st.active_pack != st.committed_pack || st.active_zip_pack.is_some() {
@@ -1375,6 +1382,9 @@ priv fn bs_select_zip_pack_dedup(mut st: BloodstreamState, zidx: u32) -> bool {
         return false
     }
     let ok: bool = select_zip_pack(mut st, zidx, true)
+    if ok {
+        bs_reset_frame_gate(mut st)
+    }
     bs_refresh_lighting_flags(mut st)
     ok
 }
@@ -1637,7 +1647,9 @@ pub fn bs_autoscan_shaderpacks_dir(mut st: BloodstreamState, game_dir: str) -> u
                         if st.active_zip_pack == .Some(slot) {
                             st.pending_zip_pack_id = ""
                         } else if st.active_zip_pack.is_none() {
-                            let _: bool = select_zip_pack(mut st, slot, true)
+                            if select_zip_pack(mut st, slot, true) {
+                                bs_reset_frame_gate(mut st)
+                            }
                         }
                     }
                 }
@@ -1815,7 +1827,7 @@ priv fn bs_as_flush_core_logs(mut st: BloodstreamState) needs { marrow.Core } {
 priv fn bs_as_log_quarantine(mut st: BloodstreamState, reason: str) needs { gl_api.GlDispatch } {
     let msg: str = reason.clone()
     quarantine_to_off_gpu(mut st, msg)
-    bs_clear_lighting_flags(mut st)
+    bs_reset_gpu_lighting_flags(mut st)
     st.pending_zip_pack_id = ""
     st.pending_zip_recompile = false
     st.pending_gbuffer_sync = false
@@ -1844,7 +1856,7 @@ priv fn bs_teardown_pass_rt(mut st: BloodstreamState) needs { gl_api.GlDispatch 
     if st.active_compiled_pack.is_some() {
         st.active_compiled_pack = .None
     }
-    bs_clear_lighting_flags(mut st)
+    bs_reset_gpu_lighting_flags(mut st)
     st.pending_gbuffer_sync = false
 }
 
@@ -1914,6 +1926,7 @@ priv fn bs_as_activate_and_log(
     st.pending_zip_pack_id = ""
     st.pending_zip_recompile = false
     st.zip_activation_count += 1u64
+    bs_reset_gpu_lighting_flags(mut st)
     let res: Result<u32, StageDiagnostic> = activate_zip_pack_gpu(mut st, name, path, zip_bytes, dim_id, opts, cfg, vw, vh)
     st.pending_zip_pack_id = ""
     st.pending_zip_recompile = false
@@ -1926,7 +1939,7 @@ priv fn bs_as_activate_and_log(
             bs_as_log_zip_activated(mut st, slot)
         },
         .Err(diag) => {
-            bs_clear_lighting_flags(mut st)
+            bs_reset_gpu_lighting_flags(mut st)
             let reason: str = format_stage_diagnostic(diag)
             let q: str = if !fail_query.trim().is_empty() {
                 fail_query
@@ -1963,6 +1976,7 @@ priv fn bs_try_reuse_compiled_pack(
     st.pending_zip_pack_id = ""
     st.pending_zip_recompile = false
     st.zip_activation_count += 1u64
+    bs_reset_gpu_lighting_flags(mut st)
     let init_err: Option<str> = .None
     if st.active_compiled_pack is .Some(cp) {
         if PassGraphRuntime.init(mut st.pass_rt, cp, vw, vh) is .Err(diag) {
@@ -2066,6 +2080,7 @@ priv fn maybe_activate_pending_zip_gpu(
             let _: bool = select_zip_pack(mut st, zidx, true)
             let target_id: str = st.zip_packs[zi].id.clone()
             if st.pass_rt.ready && !st.pending_zip_recompile && st.pass_rt.pack_id == target_id {
+                reset_frame_gate(mut st.pass_rt)
                 bs_refresh_lighting_flags(mut st)
                 return
             }
@@ -2371,6 +2386,7 @@ pub fn legacy_on_world_post(
                     if st.active_zip_pack is .Some(zidx) && zidx.to_u64() < st.zip_packs.len() {
                         st.pass_rt.pack_id = st.zip_packs[zidx.to_u64()].id.clone()
                     }
+                    bs_reset_gpu_lighting_flags(mut st)
                     bs_refresh_lighting_flags(mut st)
                 }
             }
@@ -3901,7 +3917,7 @@ pub fn destroy(mut st: BloodstreamState) needs { gl_api.GlDispatch } {
     if st.prog_trans != 0u32 { gl_api.GlDispatch.delete_program(st.prog_trans) }
     PassGraphRuntime.destroy(mut st.pass_rt)
     st.active_compiled_pack = .None
-    bs_clear_lighting_flags(mut st)
+    bs_reset_gpu_lighting_flags(mut st)
     st.prog_composite = 0u32
     st.prog_bloom_down = 0u32
     st.prog_bloom_up = 0u32
@@ -3926,6 +3942,14 @@ pub fn destroy(mut st: BloodstreamState) needs { gl_api.GlDispatch } {
     st.has_pending_msfu = false
 }
 
+/// Releases all GPU resources owned by `st` via `destroy` and immediately publishes
+/// cleared lighting flags (`"0"`) to `marrow.Host` so shutdown does not leave stale
+/// `"1"` entries in host config. Safe to call repeatedly.
+pub fn bs_destroy_with_host(mut st: BloodstreamState) needs { gl_api.GlDispatch, marrow.Host } {
+    destroy(mut st)
+    bs_sync_host_lighting_cfg(mut st)
+}
+
 /// Serialized byte length of the little-endian `QUERY_SHADER_STATE` wire payload (`16 + 27 * 4`).
 pub const BS_SHADER_STATE_WIRE_BYTES: u64 = 124u64
 
@@ -3936,29 +3960,54 @@ pub const BS_SHADER_STAGE_TABLE_LEN: u64 = 27u64
 /// requests vanilla clouds off (`clouds = off` in `shaders/shaders.properties`, matches `wire.SHADER_STATE_FLAG_SUPPRESS_CLOUDS`).
 pub const BS_SHADER_FLAG_SUPPRESS_CLOUDS: u8 = wire.SHADER_STATE_FLAG_SUPPRESS_CLOUDS
 
+priv fn bs_pass_rt_active(st: BloodstreamState) -> bool {
+    st.pass_rt.ready && active_source_kind(st) == .ExternalZipPack && !bs_pass_rt_pack_mismatch(st)
+}
+
 priv fn bs_clear_lighting_flags(mut st: BloodstreamState) {
     st.cached_old_lighting_disabled = false
     st.cached_separate_ao = false
 }
 
+priv fn bs_reset_gpu_lighting_flags(mut st: BloodstreamState) {
+    st.cached_old_lighting_disabled = false
+    st.cached_separate_ao = false
+    st.gpu_lighting_gate_handle = 0u64
+    st.gpu_old_lighting_disabled = false
+    st.gpu_separate_ao = false
+}
+
 priv fn bs_lighting_flags_active(st: BloodstreamState) -> bool {
-    active_source_kind(st) == .ExternalZipPack && st.pass_rt.ready && !bs_pass_rt_pack_mismatch(st)
+    bs_pass_rt_active(st)
 }
 
 priv fn bs_refresh_lighting_flags(mut st: BloodstreamState) {
+    if !st.pass_rt.ready {
+        bs_reset_gpu_lighting_flags(mut st)
+        return
+    }
     if !bs_lighting_flags_active(st) {
-        st.cached_old_lighting_disabled = false
-        st.cached_separate_ao = false
+        bs_clear_lighting_flags(mut st)
+        return
+    }
+    let gh: u64 = st.pass_rt.stage_gate_handle
+    if gh != 0u64 && st.gpu_lighting_gate_handle == gh {
+        st.cached_old_lighting_disabled = st.gpu_old_lighting_disabled
+        st.cached_separate_ao = st.gpu_separate_ao
         return
     }
     match st.active_compiled_pack {
         .Some(cp) => {
-            st.cached_old_lighting_disabled = compiled_pack_old_lighting_disabled(cp)
-            st.cached_separate_ao = compiled_pack_separate_ao(cp)
+            let old_l: bool = compiled_pack_old_lighting_disabled(cp)
+            let sep_ao: bool = compiled_pack_separate_ao(cp)
+            st.cached_old_lighting_disabled = old_l
+            st.cached_separate_ao = sep_ao
+            st.gpu_lighting_gate_handle = gh
+            st.gpu_old_lighting_disabled = old_l
+            st.gpu_separate_ao = sep_ao
         },
         .None => {
-            st.cached_old_lighting_disabled = false
-            st.cached_separate_ao = false
+            bs_reset_gpu_lighting_flags(mut st)
         },
     }
 }
@@ -3982,12 +4031,18 @@ priv fn bs_sync_host_lighting_cfg(mut st: BloodstreamState) needs { marrow.Host 
 }
 
 /// Returns `true` only when an active external `.zip` shaderpack is ready on `pass_rt`
-/// (matching the selected pack ID when populated) and its parsed `shaders/shaders.properties`
-/// sets `oldLighting = false`. Returns `false` when no `.zip` pack is active or `pass_rt`
-/// is not ready. Performs zero heap allocations.
+/// (matching the selected pack ID when populated) and its GPU-initialized
+/// `shaders/shaders.properties` sets `oldLighting = false`. Returns `false` when no
+/// `.zip` pack is active or `pass_rt` is not ready. Keeps the latched `pass_rt` flag across
+/// a same-ID CPU-only reload via `load_and_select_zip_pack` until `pass_rt` is replaced.
+/// Performs zero heap allocations.
 pub fn bs_old_lighting_disabled(st: BloodstreamState) -> bool {
     if !bs_lighting_flags_active(st) {
         return false
+    }
+    let gh: u64 = st.pass_rt.stage_gate_handle
+    if gh != 0u64 && st.gpu_lighting_gate_handle == gh {
+        return st.gpu_old_lighting_disabled
     }
     match st.active_compiled_pack {
         .Some(cp) => compiled_pack_old_lighting_disabled(cp),
@@ -3996,12 +4051,18 @@ pub fn bs_old_lighting_disabled(st: BloodstreamState) -> bool {
 }
 
 /// Returns `true` only when an active external `.zip` shaderpack is ready on `pass_rt`
-/// (matching the selected pack ID when populated) and its parsed `shaders/shaders.properties`
-/// sets `separateAo = true`. Returns `false` when no `.zip` pack is active or `pass_rt`
-/// is not ready. Performs zero heap allocations.
+/// (matching the selected pack ID when populated) and its GPU-initialized
+/// `shaders/shaders.properties` sets `separateAo = true`. Returns `false` when no
+/// `.zip` pack is active or `pass_rt` is not ready. Keeps the latched `pass_rt` flag across
+/// a same-ID CPU-only reload via `load_and_select_zip_pack` until `pass_rt` is replaced.
+/// Performs zero heap allocations.
 pub fn bs_separate_ao_enabled(st: BloodstreamState) -> bool {
     if !bs_lighting_flags_active(st) {
         return false
+    }
+    let gh: u64 = st.pass_rt.stage_gate_handle
+    if gh != 0u64 && st.gpu_lighting_gate_handle == gh {
+        return st.gpu_separate_ao
     }
     match st.active_compiled_pack {
         .Some(cp) => compiled_pack_separate_ao(cp),
@@ -4141,6 +4202,61 @@ pub fn bs_has_pending_msfu(st: BloodstreamState) -> bool {
 /// (all zeros when `bs_has_pending_msfu(st)` is `false`).
 pub fn bs_pending_msfu_bytes(st: BloodstreamState) -> [u8; 992] {
     st.pending_msfu_bytes
+}
+
+/// Resets unfinished per-frame gate flags, host geometry-bound markers, staged frame
+/// inputs, and provisional custom-uniform buffers on `st.pass_rt` via `reset_frame_gate`
+/// when an external `.zip` shaderpack is active and ready (matching the selected pack ID
+/// when populated). Safe no-op performing zero heap allocations when inactive, mismatched,
+/// or on a steady-state runtime whose custom-uniform scratch buffers match.
+pub fn bs_reset_frame_gate(mut st: BloodstreamState) {
+    if !bs_pass_rt_active(st) {
+        return
+    }
+    reset_frame_gate(mut st.pass_rt)
+}
+
+/// Binds active shaderpack read textures for geometry (`gbuffers_*`) stages onto canonical
+/// Iris texture units `>= 4` via `pr_bind_gbuffer_read_samplers`, leaving vanilla units
+/// `0..3` untouched. Safe no-op performing zero heap allocations when no external `.zip`
+/// shaderpack is active and ready on `st.pass_rt`, when the runtime pack ID mismatches the
+/// selected pack, or when `gbuffers_enabled`, `gbuffer_ready`, or `gl_api.GlDispatch` is
+/// inactive.
+pub fn bs_bind_gbuffer_read_samplers(st: BloodstreamState) needs { gl_api.GlDispatch } {
+    if !bs_pass_rt_active(st) || !st.pass_rt.gbuffers_enabled || !st.pass_rt.gbuffer_ready {
+        return
+    }
+    pr_bind_gbuffer_read_samplers(st.pass_rt)
+}
+
+/// Runs fullscreen `.Deferred` passes once per frame before translucent geometry via
+/// `pr_run_deferred_before_water` when an external `.zip` shaderpack is active and ready
+/// on `st.pass_rt` (matching the selected pack ID when populated) with `gbuffers_enabled`,
+/// `gbuffer_ready`, and `gl_api.GlDispatch` active. Returns `true` only on the first call
+/// that closes the frame's `.Deferred` gate, and `false` when inactive, mismatched, or
+/// already executed earlier in the same frame until `bs_reset_frame_gate` or
+/// `PassGraphRuntime.execute_with_targets` resets the gate. Performs zero heap allocations
+/// when inactive, mismatched, or already executed this frame.
+pub fn bs_run_deferred_before_water(mut st: BloodstreamState) -> bool needs { gl_api.GlDispatch } {
+    if !bs_pass_rt_active(st) || !st.pass_rt.gbuffers_enabled || !st.pass_rt.gbuffer_ready {
+        return false
+    }
+    if pr_gate_read(st.pass_rt.stage_gate_handle).deferred_done {
+        return false
+    }
+    pr_run_deferred_before_water(mut st.pass_rt)
+}
+
+/// Prepares the G-buffer frame before the first geometry draw via
+/// `PassGraphRuntime.begin_gbuffer_frame` when an external `.zip` shaderpack is active and
+/// ready on `st.pass_rt` (matching the selected pack ID when populated) with
+/// `gbuffers_enabled`, `gbuffer_ready`, and `gl_api.GlDispatch` active. Returns `true`
+/// when active, or `false` with zero heap allocations when inactive or mismatched.
+pub fn bs_begin_gbuffer_frame(mut st: BloodstreamState) -> bool needs { gl_api.GlDispatch } {
+    if !bs_pass_rt_active(st) || !st.pass_rt.gbuffers_enabled || !st.pass_rt.gbuffer_ready {
+        return false
+    }
+    PassGraphRuntime.begin_gbuffer_frame(mut st.pass_rt)
 }
 
 // ---------------------------------------------------------------------------
@@ -4360,6 +4476,9 @@ pub fn resize_v2(mut st: BloodstreamV2State) needs { marrow.Core, marrow.UiV2 } 
     if w != st.last_view_w || h != st.last_view_h {
         if st.last_view_w != 0u32 || st.last_view_h != 0u32 {
             pr_reset_aux_cleared(mut st.bs.pass_rt)
+            if st.bs.pass_rt.ready {
+                reset_frame_gate(mut st.bs.pass_rt)
+            }
         }
         st.last_view_w = w
         st.last_view_h = h

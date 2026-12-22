@@ -5103,11 +5103,339 @@ test "bs_old_lighting_disabled and bs_separate_ao_enabled sync host config on tr
         assert sim_t_cfg_get(sim, "bloodstream.old_lighting_disabled") == .Some("1")
         assert sim_t_cfg_get(sim, "bloodstream.separate_ao") == .Some("1")
 
-        destroy(mut st)
+        bs_destroy_with_host(mut st)
+        assert !st.pass_rt.ready
         assert !st.cached_old_lighting_disabled && !st.cached_separate_ao
         assert !zero_alloc_old_lighting_disabled(st)
         assert !zero_alloc_separate_ao_enabled(st)
+        assert sim_t_cfg_get(sim, "bloodstream.old_lighting_disabled") == .Some("0")
+        assert sim_t_cfg_get(sim, "bloodstream.separate_ao") == .Some("0")
+    }
+    assert gl_api.mock_gl_is_clean(mock)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_reset_frame_gate(mut st: BloodstreamState) {
+    bs_reset_frame_gate(mut st)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_bind_gbuffer_read_samplers(st: BloodstreamState) needs { gl_api.GlDispatch } {
+    bs_bind_gbuffer_read_samplers(st)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_run_deferred_before_water(mut st: BloodstreamState) -> bool needs { gl_api.GlDispatch } {
+    bs_run_deferred_before_water(mut st)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_begin_gbuffer_frame(mut st: BloodstreamState) -> bool needs { gl_api.GlDispatch } {
+    bs_begin_gbuffer_frame(mut st)
+}
+
+priv fn bs_t_clear_gl_log(s: view std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>>) {
+    std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut ms: gl_api.MockGlState| {
+        ms.call_log.clear()
+        ms.sampler_binds.clear()
+    })
+}
+
+priv fn bs_t_gl_log_len(s: view std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>>) -> u64 {
+    std.sync.Shared.with_mutex<gl_api.MockGlState, u64>(s, |mut ms: gl_api.MockGlState| -> u64 {
+        ms.call_log.len()
+    })
+}
+
+priv fn bs_t_block_comment(inner: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(inner.len() + 6u64)
+    b.push_byte(47u8)
+    b.push_byte(42u8)
+    b.push_byte(32u8)
+    b.push_str(inner)
+    b.push_byte(32u8)
+    b.push_byte(42u8)
+    b.push_byte(47u8)
+    b.to_str() ?? ""
+}
+
+priv fn bs_t_make_deferred_geom_zip() -> Vec<u8> {
+    let w: zip.ZipWriter = zip.ZipWriter.new()
+    let v_fs: str = "#version 120\nvoid main() { gl_Position = ftransform(); }\n"
+    let db17: str = bs_t_block_comment("DRAWBUFFERS:17")
+    let db14: str = bs_t_block_comment("DRAWBUFFERS:14")
+    let db0: str = bs_t_block_comment("DRAWBUFFERS:0")
+    let db1: str = bs_t_block_comment("DRAWBUFFERS:1")
+    let v_bytes: [u8] = v_fs
+    let sh_f: str = "#version 120\nvoid main() { gl_FragData[0] = vec4(1.0); }\n"
+    let prep_f: str = "#version 120\n${db17}\nvoid main() { gl_FragData[0] = vec4(0.2); gl_FragData[1] = vec4(0.4); }\n"
+    let ter_f: str = "#version 120\n${db0}\nuniform sampler2D shadowtex0;\nuniform sampler2D noisetex;\nvoid main() { gl_FragData[0] = texture2D(shadowtex0, vec2(0.5)) + texture2D(noisetex, vec2(0.5)); }\n"
+    let wat_f: str = "#version 120\n${db1}\nuniform sampler2D gaux1;\nuniform sampler2D depthtex1;\nvoid main() { gl_FragData[0] = texture2D(gaux1, vec2(0.5)) + texture2D(depthtex1, vec2(0.5)); }\n"
+    let def_f: str = "#version 120\n${db14}\nuniform sampler2D colortex0;\nvoid main() { gl_FragData[0] = texture2D(colortex0, vec2(0.5)); gl_FragData[1] = vec4(0.5); }\n"
+    let comp_f: str = "#version 120\n${db0}\nuniform sampler2D colortex1;\nvoid main() { gl_FragData[0] = texture2D(colortex1, vec2(0.5)); }\n"
+    let fin_f: str = "#version 120\n${db0}\nuniform sampler2D colortex0;\nvoid main() { gl_FragColor = texture2D(colortex0, vec2(0.5)); }\n"
+    let sh_fb: [u8] = sh_f
+    let prep_fb: [u8] = prep_f
+    let ter_fb: [u8] = ter_f
+    let wat_fb: [u8] = wat_f
+    let def_fb: [u8] = def_f
+    let comp_fb: [u8] = comp_f
+    let fin_fb: [u8] = fin_f
+    try {
+        w.add_file("shaders/shadow.vsh", v_bytes, false)?
+        w.add_file("shaders/shadow.fsh", sh_fb, false)?
+        w.add_file("shaders/prepare.vsh", v_bytes, false)?
+        w.add_file("shaders/prepare.fsh", prep_fb, false)?
+        w.add_file("shaders/gbuffers_terrain.vsh", v_bytes, false)?
+        w.add_file("shaders/gbuffers_terrain.fsh", ter_fb, false)?
+        w.add_file("shaders/gbuffers_water.vsh", v_bytes, false)?
+        w.add_file("shaders/gbuffers_water.fsh", wat_fb, false)?
+        w.add_file("shaders/deferred.vsh", v_bytes, false)?
+        w.add_file("shaders/deferred.fsh", def_fb, false)?
+        w.add_file("shaders/composite.vsh", v_bytes, false)?
+        w.add_file("shaders/composite.fsh", comp_fb, false)?
+        w.add_file("shaders/final.vsh", v_bytes, false)?
+        w.add_file("shaders/final.fsh", fin_fb, false)?
+    } catch {
+        _e => assert false,
+    }
+    w.finish()
+}
+
+test "BloodstreamState pass_rt frame-gate facade guards inactive, mismatch, single-shot deferred, and reuse resets" {
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let raw_zip: Vec<u8> = bs_t_make_deferred_geom_zip()
+    let opts: ShaderPackOptions = ShaderPackOptions.new()
+    let cfg: CoreUpgradeConfig = CoreUpgradeConfig.default_330()
+    let st: BloodstreamState = BloodstreamState.new()
+
+    provide { gl_api.MockGlDispatch(mock) } {
+        // Off and built-in preset stay zero-alloc no-ops without touching GlDispatch.
+        bs_t_clear_gl_log(mock)
+        zero_alloc_reset_frame_gate(mut st)
+        zero_alloc_bind_gbuffer_read_samplers(st)
+        assert !zero_alloc_begin_gbuffer_frame(mut st)
+        assert !zero_alloc_run_deferred_before_water(mut st)
+        assert bs_t_gl_log_len(mock) == 0u64
+
+        st.active_pack = 2u32
+        st.pass_rt.ready = true
+        zero_alloc_reset_frame_gate(mut st)
+        zero_alloc_bind_gbuffer_read_samplers(st)
+        assert !zero_alloc_begin_gbuffer_frame(mut st)
+        assert !zero_alloc_run_deferred_before_water(mut st)
+        assert bs_t_gl_log_len(mock) == 0u64
+        st.pass_rt.ready = false
+        st.active_pack = 0u32
+
+        // Activate real pack in composite-only mode (gbuffers_enabled = false).
+        assert activate_zip_pack_gpu(mut st, "DefPack", "shaderpacks/DefPack.zip", raw_zip.view_of(), 0i32, opts, cfg, 320u32, 180u32) is .Ok(_)
+        assert st.pass_rt.ready && !st.pass_rt.gbuffers_enabled && !st.pass_rt.gbuffer_ready
+        let fg_comp0: u64 = pr_gate_read(st.pass_rt.stage_gate_handle).frame_gen
+        bs_t_clear_gl_log(mock)
+        zero_alloc_reset_frame_gate(mut st)
+        assert pr_gate_read(st.pass_rt.stage_gate_handle).frame_gen != fg_comp0
+        zero_alloc_bind_gbuffer_read_samplers(st)
+        assert !zero_alloc_begin_gbuffer_frame(mut st)
+        assert !zero_alloc_run_deferred_before_water(mut st)
+        assert bs_t_gl_log_len(mock) == 0u64
+
+        // Enable gbuffers and ensure targets.
+        pr_set_gbuffers_enabled(mut st.pass_rt, true)
+        assert pr_ensure_gbuffer_targets(mut st.pass_rt)
+        assert st.pass_rt.gbuffer_ready
+
+        // Unready GlDispatch fails closed without marking deferred_done.
+        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(mock, |mut ms: gl_api.MockGlState| { ms.is_ready = false })
+        bs_t_clear_gl_log(mock)
+        bs_bind_gbuffer_read_samplers(st)
+        assert !bs_begin_gbuffer_frame(mut st)
+        assert !bs_run_deferred_before_water(mut st)
+        assert !pr_gate_read(st.pass_rt.stage_gate_handle).deferred_done
+        assert bs_t_count_gl(mock, gl_api.GlCallTag.BindTex2d) == 0u64
+        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(mock, |mut ms: gl_api.MockGlState| { ms.is_ready = true })
+
+        // Active bs_begin_gbuffer_frame runs Prepare once and binds read samplers.
+        bs_t_clear_gl_log(mock)
+        assert bs_begin_gbuffer_frame(mut st)
+        assert pr_gate_read(st.pass_rt.stage_gate_handle).pre_gbuf_done
+        assert bs_t_count_gl(mock, gl_api.GlCallTag.DrawFullscreen) == 1u64
+        assert bs_t_count_gl(mock, gl_api.GlCallTag.BindTex2d) > 0u64
+        assert gl_api.mock_gl_is_balanced(mock)
+
+        // Repeated bs_begin_gbuffer_frame in the same frame skips Prepare.
+        bs_t_clear_gl_log(mock)
+        assert bs_begin_gbuffer_frame(mut st)
+        assert bs_t_count_gl(mock, gl_api.GlCallTag.DrawFullscreen) == 0u64
+
+        // Direct bs_bind_gbuffer_read_samplers emits texture and sampler binds on units >= 4.
+        bs_t_clear_gl_log(mock)
+        bs_bind_gbuffer_read_samplers(st)
+        assert bs_t_count_gl(mock, gl_api.GlCallTag.BindTex2d) > 0u64
+        assert bs_t_count_gl(mock, gl_api.GlCallTag.BindSamplerUnit) > 0u64
+
+        // Single-shot bs_run_deferred_before_water: true once, then false (zero alloc, zero GL calls) in same frame.
+        bs_t_clear_gl_log(mock)
+        assert bs_run_deferred_before_water(mut st)
+        assert pr_gate_read(st.pass_rt.stage_gate_handle).deferred_done
+        assert bs_t_count_gl(mock, gl_api.GlCallTag.DrawFullscreen) == 1u64
+        assert bs_t_count_gl(mock, gl_api.GlCallTag.BindTex2d) > 0u64
+        assert gl_api.mock_gl_is_balanced(mock)
+
+        bs_t_clear_gl_log(mock)
+        assert !zero_alloc_run_deferred_before_water(mut st)
+        assert bs_t_gl_log_len(mock) == 0u64
+        assert pr_gate_read(st.pass_rt.stage_gate_handle).deferred_done
+
+        // Invalid MSFU hex leaves the current frame gate intact.
+        assert !bs_apply_msfu_config_hex(mut st, "not-valid-msfu")
+        assert pr_gate_read(st.pass_rt.stage_gate_handle).deferred_done
+
+        // Pack-ID mismatch turns all four helpers into zero-alloc no-ops without mutating the gate.
+        st.zip_packs.push(bs_t_make_zip_meta("other-pack"))
+        st.active_zip_pack = .Some(1u32)
+        let fg_mm: u64 = pr_gate_read(st.pass_rt.stage_gate_handle).frame_gen
+        bs_t_clear_gl_log(mock)
+        zero_alloc_reset_frame_gate(mut st)
+        assert pr_gate_read(st.pass_rt.stage_gate_handle).frame_gen == fg_mm
+        assert pr_gate_read(st.pass_rt.stage_gate_handle).deferred_done
+        zero_alloc_bind_gbuffer_read_samplers(st)
+        assert !zero_alloc_begin_gbuffer_frame(mut st)
+        assert !zero_alloc_run_deferred_before_water(mut st)
+        assert bs_t_gl_log_len(mock) == 0u64
+        st.active_zip_pack = .Some(0u32)
+
+        // bs_reset_frame_gate clears the gate with zero allocs so deferred returns true again.
+        zero_alloc_reset_frame_gate(mut st)
+        assert pr_gate_read(st.pass_rt.stage_gate_handle).frame_gen != fg_mm
+        assert !pr_gate_read(st.pass_rt.stage_gate_handle).deferred_done
+        assert !pr_gate_read(st.pass_rt.stage_gate_handle).pre_gbuf_done
+        bs_t_clear_gl_log(mock)
+        assert bs_run_deferred_before_water(mut st)
+        assert bs_t_count_gl(mock, gl_api.GlCallTag.DrawFullscreen) == 1u64
+        assert !zero_alloc_run_deferred_before_water(mut st)
+
+        // Hover-revert and dedup re-selection reset the gate when reusing an existing pass_rt.
+        st.committed_zip_pack = .Some(0u32)
+        select_pack_logical(mut st, 2u32, false, false)
+        assert st.active_zip_pack is .None && st.pass_rt.ready
+        assert pr_gate_read(st.pass_rt.stage_gate_handle).deferred_done
+        clear_hover_and_revert(mut st)
+        assert st.active_zip_pack == .Some(0u32) && st.pass_rt.ready
+        assert !pr_gate_read(st.pass_rt.stage_gate_handle).deferred_done
+
+        assert bs_run_deferred_before_water(mut st)
+        assert pr_gate_read(st.pass_rt.stage_gate_handle).deferred_done
+        select_pack_logical(mut st, 0u32, false, true)
+        assert bs_select_zip_pack_dedup(mut st, 0u32)
+        assert !pr_gate_read(st.pass_rt.stage_gate_handle).deferred_done
+
+        // execute_with_targets skips already-run deferred (composite + final = 2) and clears the gate.
+        assert bs_begin_gbuffer_frame(mut st)
+        assert bs_run_deferred_before_water(mut st)
+        let u: gpu.IrisUniformBlock = gpu.IrisUniformBlock.defaults()
+        bs_t_clear_gl_log(mock)
+        assert PassGraphRuntime.execute_with_targets(mut st.pass_rt, u, 1u32, 0u32, 0u32, true)
+        assert bs_t_count_gl(mock, gl_api.GlCallTag.DrawFullscreen) == 2u64
+        assert !pr_gate_read(st.pass_rt.stage_gate_handle).deferred_done
+
+        // resize_v2 resets the gate on a real dimension change when pass_rt stays ready.
+        assert bs_run_deferred_before_water(mut st)
+        let v2: BloodstreamV2State = BloodstreamV2State.new()
+        v2.bs = move st
+        v2.last_view_w = 320u32
+        v2.last_view_h = 180u32
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.viewport_w = 640i32
+            s.viewport_h = 360i32
+        })
+        provide { marrow.SimHostV2(sim) } {
+            resize_v2(mut v2)
+        }
+        assert !pr_gate_read(v2.bs.pass_rt.stage_gate_handle).deferred_done
+
+        destroy(mut v2.bs)
+    }
+    assert gl_api.mock_gl_is_clean(mock)
+}
+
+test "same-ID CPU reload preserves latched GPU lighting flags until pass_rt replacement and bs_destroy_with_host clears host cfg" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.dt = 0.016f32
+        s.viewport_w = 640i32
+        s.viewport_h = 360i32
+    })
+
+    let zip_both: Vec<u8> = bs_t_make_zip_with_props("oldLighting = false\nseparateAo = true\n")
+    let zip_default: Vec<u8> = bs_t_make_zip_with_props("oldLighting = true\nseparateAo = false\n")
+    let opts: ShaderPackOptions = ShaderPackOptions.new()
+    let cfg: CoreUpgradeConfig = CoreUpgradeConfig.default_330()
+    let g: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+    g.width = 640i32
+    g.height = 360i32
+    let frame: [u8; 4096] = [0u8; 4096]
+    wire.put_i32_le(mut frame, wire.HF_FB_WIDTH, 640i32)
+    wire.put_i32_le(mut frame, wire.HF_FB_HEIGHT, 360i32)
+    let st: BloodstreamState = BloodstreamState.new()
+
+    provide { marrow.SimHost(sim), std.sys.MemFs(), gl_api.MockGlDispatch(mock) } {
+        std.sys.Fs.make_dir_all("rl_mc/shaderpacks")?
+        std.sys.Fs.write_atomic("rl_mc/shaderpacks/Same.zip", zip_both.view_of())?
+        sim_v2_set_cfg(sim, "game_dir", "rl_mc")
+        sim_v2_set_cfg(sim, "bloodstream.zip_pack", "same")
+        on_tick(mut st)
+        let _: u64 = legacy_on_world_post(mut st, mut g, frame, 0u32, 0u32, 0u32)
+        on_tick(mut st)
+        assert st.pass_rt.ready
+        assert zero_alloc_old_lighting_disabled(st) && zero_alloc_separate_ao_enabled(st)
+        assert sim_t_cfg_get(sim, "bloodstream.old_lighting_disabled") == .Some("1")
+        assert sim_t_cfg_get(sim, "bloodstream.separate_ao") == .Some("1")
+        let gh_first: u64 = st.pass_rt.stage_gate_handle
+        assert gh_first != 0u64
+
+        // CPU-only reload at the same path/ID leaves the old pass_rt ready on the GPU; keep latched flags.
+        assert load_and_select_zip_pack(mut st, "Same", "rl_mc/shaderpacks/Same.zip", zip_default.view_of(), 0i32, opts, cfg) is .Ok(_)
+        assert st.pass_rt.ready && st.pass_rt.stage_gate_handle == gh_first
+        assert zero_alloc_old_lighting_disabled(st) && zero_alloc_separate_ao_enabled(st)
         bs_sync_host_lighting_cfg(mut st)
+        assert sim_t_cfg_get(sim, "bloodstream.old_lighting_disabled") == .Some("1")
+        assert sim_t_cfg_get(sim, "bloodstream.separate_ao") == .Some("1")
+
+        // Replacing pass_rt via resize picks up the newly GPU-initialized pack's lighting flags.
+        g.width = 644i32
+        wire.put_i32_le(mut frame, wire.HF_FB_WIDTH, 644i32)
+        let _: u64 = legacy_on_world_post(mut st, mut g, frame, 0u32, 0u32, 0u32)
+        assert st.pass_rt.ready && !zero_alloc_old_lighting_disabled(st) && !zero_alloc_separate_ao_enabled(st)
+        bs_sync_host_lighting_cfg(mut st)
+        assert sim_t_cfg_get(sim, "bloodstream.old_lighting_disabled") == .Some("0")
+        assert sim_t_cfg_get(sim, "bloodstream.separate_ao") == .Some("0")
+
+        // Reverse CPU-only reload (Default -> Both) stays false until pass_rt is replaced.
+        let gh_second: u64 = st.pass_rt.stage_gate_handle
+        assert load_and_select_zip_pack(mut st, "Same", "rl_mc/shaderpacks/Same.zip", zip_both.view_of(), 0i32, opts, cfg) is .Ok(_)
+        assert st.pass_rt.ready && st.pass_rt.stage_gate_handle == gh_second
+        assert !zero_alloc_old_lighting_disabled(st) && !zero_alloc_separate_ao_enabled(st)
+
+        // Direct GPU replacement immediately flips to true, and bs_destroy_with_host clears host config immediately.
+        assert activate_zip_pack_gpu(mut st, "Same", "rl_mc/shaderpacks/Same.zip", zip_both.view_of(), 0i32, opts, cfg, 640u32, 360u32) is .Ok(_)
+        assert st.pass_rt.stage_gate_handle != gh_second
+        assert zero_alloc_old_lighting_disabled(st) && zero_alloc_separate_ao_enabled(st)
+        bs_sync_host_lighting_cfg(mut st)
+        assert sim_t_cfg_get(sim, "bloodstream.old_lighting_disabled") == .Some("1")
+        assert sim_t_cfg_get(sim, "bloodstream.separate_ao") == .Some("1")
+
+        bs_destroy_with_host(mut st)
+        assert !st.pass_rt.ready
+        assert sim_t_cfg_get(sim, "bloodstream.old_lighting_disabled") == .Some("0")
+        assert sim_t_cfg_get(sim, "bloodstream.separate_ao") == .Some("0")
+        bs_destroy_with_host(mut st)
         assert sim_t_cfg_get(sim, "bloodstream.old_lighting_disabled") == .Some("0")
         assert sim_t_cfg_get(sim, "bloodstream.separate_ao") == .Some("0")
     }
