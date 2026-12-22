@@ -457,6 +457,111 @@ pub fn bs_export_shader_state_wire(st: BloodstreamState) -> [u8; 124] {
     )
 }
 
+@budget(max_heap_allocs: 0)
+priv fn bs_compat_lookup_bare_block_entity_u16(idx: glsl.FastBlockIdIndex, block_id: str) -> u16 {
+    let empty_arr: [glsl.BlockPropFilter; 1] = [glsl.BlockPropFilter { key: "", value: "" }]
+    match idx.lookup(block_id, empty_arr[0u64..0u64]) {
+        .Some(v) => gpu.sh_clamp_mc_entity_u16(v),
+        .None => wire.MC_ENTITY_UNMAPPED,
+    }
+}
+
+/// Packs active external `.zip` shaderpack `mc_Entity` metadata into the canonical
+/// `16`-byte little-endian `QUERY_SHADER_PACK_META` wire layout (`water_entity_id`,
+/// `lava_entity_id`, `block_map_epoch`, `block_rule_count`) inside `out`.
+///
+/// Unmapped entity IDs are emitted as `0` (never `-1`). Writes all zeros when
+/// `!bs_compat_pass_rt_active(st)` or `st.inner.active_compiled_pack` is absent.
+/// Returns `wire.SHADER_PACK_META_BYTES` (`16`) on success, or `0` without mutating
+/// `out` when `out.len() < 16`. Performs zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn bs_export_shader_pack_meta_wire(st: BloodstreamState, mut out: [u8]) -> u64 {
+    if !bs_compat_pass_rt_active(st) || !st.inner.active_compiled_pack.is_some() {
+        return wire.encode_shader_pack_meta_wire(wire.ShaderPackMetaWire.empty(), mut out)
+    }
+    let water: i32 = 0i32
+    let lava: i32 = 0i32
+    let rules: u32 = 0u32
+    let gh: u64 = st.pass_rt.inner.stage_gate_handle
+    if gh != 0u64
+        && st.inner.gpu_lighting_gate_handle == gh
+        && st.inner.active_zip_pack == st.active_zip_pack
+        && st.inner.block_map_epoch != 0u32
+    {
+        water = st.inner.pack_water_entity_id.to_i32()
+        lava = st.inner.pack_lava_entity_id.to_i32()
+        rules = st.inner.pack_block_rule_count
+    } else if st.inner.active_compiled_pack is .Some(cp) {
+        water = bs_compat_lookup_bare_block_entity_u16(cp.block_index, "minecraft:water").to_i32()
+        lava = bs_compat_lookup_bare_block_entity_u16(cp.block_index, "minecraft:lava").to_i32()
+        let rc: u64 = cp.block_index.rule_count()
+        rules = if rc > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { rc.to_u32() }
+    }
+    let meta: wire.ShaderPackMetaWire = wire.ShaderPackMetaWire {
+        water_entity_id: water,
+        lava_entity_id: lava,
+        block_map_epoch: st.inner.block_map_epoch,
+        block_rule_count: rules,
+    }
+    wire.encode_shader_pack_meta_wire(meta, mut out)
+}
+
+/// Returns the packed little-endian byte size of `st`'s baked `mc_Entity` lookup table
+/// (`len * 2`). Performs zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn bs_block_entity_lut_byte_len(st: BloodstreamState) -> u64 {
+    gpu.sh_block_entity_lut_byte_len(st.inner)
+}
+
+/// Encodes `st`'s baked `mc_Entity` lookup table as packed little-endian `u16` entries
+/// (`len * 2` bytes) into `out` for `QUERY_SHADER_BLOCK_ENTITY_LUT`.
+///
+/// Writes `0u16` (`wire.MC_ENTITY_UNMAPPED`) for every entry when
+/// `!bs_compat_pass_rt_active(st)` or `st.inner.active_compiled_pack` is absent.
+/// Returns `len * 2` on success, or `0` without mutating `out` when `out.len() < len * 2`.
+/// Performs zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn bs_export_block_entity_lut_bytes(st: BloodstreamState, mut out: [u8]) -> u64 {
+    let lut: [u16] = st.inner.block_entity_lut.view_of()
+    let count: u64 = lut.len()
+    let need: u64 = count * 2u64
+    if out.len() < need {
+        return 0u64
+    }
+    let active: bool = bs_compat_pass_rt_active(st) && st.inner.active_compiled_pack.is_some()
+    let i: u64 = 0u64
+    while i < count {
+        let v: u16 = if active { lut[i] } else { wire.MC_ENTITY_UNMAPPED }
+        wire.put_u16_le(mut out, i * 2u64, v)
+        i += 1u64
+    }
+    need
+}
+
+/// Replaces the host-registered block-state table on `st` and rebakes its `mc_Entity`
+/// lookup table against the currently active shaderpack (or all zeros when inactive).
+pub fn bs_set_block_state_registry(mut st: BloodstreamState, states: [str]) {
+    bs_compat_enter(mut st)
+    gpu.sh_set_block_state_registry(mut st.inner, states)
+    bs_compat_leave(mut st)
+}
+
+/// Clears the host-registered block-state table and baked `mc_Entity` lookup table on `st`.
+pub fn bs_clear_block_state_registry(mut st: BloodstreamState) {
+    bs_compat_enter(mut st)
+    gpu.sh_clear_block_state_registry(mut st.inner)
+    bs_compat_leave(mut st)
+}
+
+/// Rebakes `st`'s `mc_Entity` lookup table from the active shaderpack's `block.properties`
+/// index and registered block-state strings whenever stale. Returns `true` if rebuilt.
+pub fn bs_rebake_block_entity_lut(mut st: BloodstreamState) -> bool {
+    bs_compat_enter(mut st)
+    let rebuilt: bool = gpu.sh_rebake_block_entity_lut(mut st.inner)
+    bs_compat_leave(mut st)
+    rebuilt
+}
+
 /// Synchronizes and drains pending shader-host diagnostic logs to `marrow.Host.log`.
 pub fn bs_flush_host_logs(mut st: BloodstreamState) needs { marrow.Host } {
     bs_compat_enter(mut st)
