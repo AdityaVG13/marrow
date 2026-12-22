@@ -2,7 +2,7 @@
 /**
  * Deterministic seeded property-based test runner for Marrow.
  *
- * 1. Copies `packages/core/{wire,pack,semver,zip,manifest,math,image}` and `packages/game/sim` `.blood` files into an
+ * 1. Copies `packages/core/{wire,pack,semver,zip,manifest,math,image}` and `packages/game/{sim,graph,resource}` `.blood` files into an
  *    isolated temp workspace under `Temp\opencode\e2e-prop-<seed>-<pid>`, injects
  *    the requested `--seed` and `--cases` into `prop_test.blood`, and executes
  *    `blood --db <temp>/db test e2e_prop` (zero edits to root `workspace.blood`).
@@ -62,6 +62,23 @@ const TEMP_BASE =
     ? "C:\\Users\\Lukem\\AppData\\Local\\Temp\\opencode"
     : join(tmpdir(), "opencode");
 
+// Canonical Marrow 64-bit seed: ASCII "marrow" (0x6D6172726F77 = 120265299357559).
+const CANONICAL_SEED = 0x6d6172726f77;
+
+function normalizeSeed(raw: number): number {
+  if (!Number.isFinite(raw) || raw < 0) return CANONICAL_SEED;
+  return Math.floor(raw);
+}
+
+function foldSeed32(seed: number): number {
+  const s = normalizeSeed(seed);
+  return (Math.floor(s / 0x100000000) ^ s) >>> 0;
+}
+
+function formatSeedHex(seed: number): string {
+  return "0x" + normalizeSeed(seed).toString(16).toUpperCase();
+}
+
 const PROP_CORE_PKGS: readonly { name: string; rel: string }[] = [
   { name: "wire", rel: "packages/core/wire" },
   { name: "pack", rel: "packages/core/pack" },
@@ -71,6 +88,8 @@ const PROP_CORE_PKGS: readonly { name: string; rel: string }[] = [
   { name: "math", rel: "packages/core/math" },
   { name: "image", rel: "packages/core/image" },
   { name: "sim", rel: "packages/game/sim" },
+  { name: "graph", rel: "packages/game/graph" },
+  { name: "resource", rel: "packages/game/resource" },
 ];
 
 const PACKAGE_TIERS: Record<string, number> = {
@@ -146,7 +165,7 @@ const PACKAGE_TIERS: Record<string, number> = {
 };
 
 function makeRng(seed: number): () => number {
-  let s = seed >>> 0;
+  let s = foldSeed32(seed);
   return () => {
     s = (s + 0x6d2b79f5) >>> 0;
     let t = Math.imul(s ^ (s >>> 15), 1 | s);
@@ -236,10 +255,11 @@ function scaleCases(total: number): {
   math: number;
   image: number;
   sim: number;
+  graph: number;
   sum: number;
 } {
-  const base = { wire: 60, pack: 60, manifest: 50, math: 40, image: 25, sim: 25 };
-  const baseSum = 260;
+  const base = { wire: 60, pack: 60, manifest: 50, math: 40, image: 25, sim: 25, graph: 25 };
+  const baseSum = 285;
   const target = Math.max(12, total);
   const f = target / baseSum;
   const wire = Math.max(2, Math.round(base.wire * f));
@@ -248,7 +268,8 @@ function scaleCases(total: number): {
   const math = Math.max(2, Math.round(base.math * f));
   const image = Math.max(2, Math.round(base.image * f));
   const sim = Math.max(2, Math.round(base.sim * f));
-  return { wire, pack, manifest, math, image, sim, sum: wire + pack + manifest + math + image + sim };
+  const graph = Math.max(2, Math.round(base.graph * f));
+  return { wire, pack, manifest, math, image, sim, graph, sum: wire + pack + manifest + math + image + sim + graph };
 }
 
 function runBloodPropTests(workDir: string, seed: number, cases: number): PropCheckResult {
@@ -284,15 +305,17 @@ function runBloodPropTests(workDir: string, seed: number, cases: number): PropCh
     "utf8"
   );
 
+  const seedLit = formatSeedHex(seed);
   let src = readFileSync(join(E2E_DIR, "prop_test.blood"), "utf8");
   src = src
-    .replace(/priv const PROP_SEED: u64 = \d+u64/, `priv const PROP_SEED: u64 = ${seed >>> 0}u64`)
+    .replace(/priv const PROP_SEED: u64 = (?:0x[0-9a-fA-F_]+|\d+)u64/, `priv const PROP_SEED: u64 = ${seedLit}u64`)
     .replace(/priv const PROP_CASES_WIRE: u64 = \d+u64/, `priv const PROP_CASES_WIRE: u64 = ${counts.wire}u64`)
     .replace(/priv const PROP_CASES_PACK: u64 = \d+u64/, `priv const PROP_CASES_PACK: u64 = ${counts.pack}u64`)
     .replace(/priv const PROP_CASES_MANIFEST: u64 = \d+u64/, `priv const PROP_CASES_MANIFEST: u64 = ${counts.manifest}u64`)
     .replace(/priv const PROP_CASES_MATH: u64 = \d+u64/, `priv const PROP_CASES_MATH: u64 = ${counts.math}u64`)
     .replace(/priv const PROP_CASES_IMAGE: u64 = \d+u64/, `priv const PROP_CASES_IMAGE: u64 = ${counts.image}u64`)
-    .replace(/priv const PROP_CASES_SIM: u64 = \d+u64/, `priv const PROP_CASES_SIM: u64 = ${counts.sim}u64`);
+    .replace(/priv const PROP_CASES_SIM: u64 = \d+u64/, `priv const PROP_CASES_SIM: u64 = ${counts.sim}u64`)
+    .replace(/priv const PROP_CASES_GRAPH: u64 = \d+u64/, `priv const PROP_CASES_GRAPH: u64 = ${counts.graph}u64`);
   writeFileSync(join(propDir, "prop_test.blood"), src, "utf8");
 
   const dbDir = join(workDir, "db-prop");
@@ -310,7 +333,7 @@ function runBloodPropTests(workDir: string, seed: number, cases: number): PropCh
       status: "pass",
       cases: counts.sum,
       elapsedMs,
-      detail: `${okMatch[1]} tests passed, ${counts.sum} randomized cases (seed=${seed}, wire=${counts.wire} pack=${counts.pack} manifest=${counts.manifest} math=${counts.math} image=${counts.image} sim=${counts.sim})`,
+      detail: `${okMatch[1]} tests passed, ${counts.sum} randomized cases (seed=${seedLit}, wire=${counts.wire} pack=${counts.pack} manifest=${counts.manifest} math=${counts.math} image=${counts.image} sim=${counts.sim} graph=${counts.graph})`,
     };
   }
   const snippet = combined.split(/\r?\n/).slice(0, 12).join(" | ");
@@ -473,7 +496,7 @@ function runCliPropTests(
   seed: number,
   trials: number
 ): PropCheckResult[] {
-  const rng = makeRng(seed ^ 0x517cc1b7);
+  const rng = makeRng((foldSeed32(seed) ^ 0x517cc1b7) >>> 0);
   const cliDir = join(workDir, "cli-props");
   mkdirSync(cliDir, { recursive: true });
 
@@ -640,8 +663,9 @@ function runCliPropTests(
 }
 
 export function runPropSuite(opts: PropSuiteOptions): PropSuiteReport {
+  const seed = normalizeSeed(opts.seed);
   mkdirSync(TEMP_BASE, { recursive: true });
-  const workDir = join(TEMP_BASE, `e2e-prop-${opts.seed >>> 0}-${process.pid}`);
+  const workDir = join(TEMP_BASE, `e2e-prop-${formatSeedHex(seed)}-${process.pid}`);
   rmSync(workDir, { recursive: true, force: true });
   mkdirSync(workDir, { recursive: true });
 
@@ -650,10 +674,10 @@ export function runPropSuite(opts: PropSuiteOptions): PropSuiteReport {
 
   try {
     checks.push(runWorkspaceDagAudit());
-    checks.push(runBloodPropTests(workDir, opts.seed, opts.cases));
+    checks.push(runBloodPropTests(workDir, seed, opts.cases));
     if (marrowExe) {
       const cliTrials = Math.max(4, Math.min(12, Math.round(opts.cases / 30)));
-      checks.push(...runCliPropTests(marrowExe, workDir, opts.seed, cliTrials));
+      checks.push(...runCliPropTests(marrowExe, workDir, seed, cliTrials));
     } else {
       checks.push({
         name: "cli_fuse_inspect_props",
@@ -671,7 +695,7 @@ export function runPropSuite(opts: PropSuiteOptions): PropSuiteReport {
 
   const ok = checks.every((c) => c.status !== "fail");
   return {
-    seed: opts.seed >>> 0,
+    seed,
     cases: opts.cases,
     ok,
     marrowExe,
@@ -681,7 +705,7 @@ export function runPropSuite(opts: PropSuiteOptions): PropSuiteReport {
 
 if (import.meta.main) {
   const args = process.argv.slice(2);
-  let seed = 20261222;
+  let seed = CANONICAL_SEED;
   let cases = 260;
   let requireCli = false;
   let marrowExe: string | null = null;
@@ -690,7 +714,11 @@ if (import.meta.main) {
 
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!;
-    if (a === "--seed" && args[i + 1]) seed = Number.parseInt(args[++i]!, 10) >>> 0;
+    if (a === "--seed" && args[i + 1]) {
+      const raw = args[++i]!.trim();
+      const parsed = /^0x/i.test(raw) ? Number.parseInt(raw, 16) : Number.parseInt(raw, 10);
+      seed = normalizeSeed(parsed);
+    }
     else if (a === "--cases" && args[i + 1]) cases = Math.max(12, Number.parseInt(args[++i]!, 10) || 260);
     else if (a === "--require-cli") requireCli = true;
     else if (a === "--marrow-exe" && args[i + 1]) marrowExe = args[++i]!;
@@ -704,7 +732,7 @@ if (import.meta.main) {
   } else {
     console.log(`[prop] seed=${report.seed} target_cases=${report.cases} cli=${report.marrowExe ?? "pending"}`);
     for (const c of report.checks) {
-      console.log(`  [${c.status.toUpperCase().padEnd(11)}] ${c.name} (${c.elapsedMs} ms) — ${c.detail}`);
+      console.log(`  [${c.status.toUpperCase().padEnd(11)}] ${c.name} (${c.elapsedMs} ms) - ${c.detail}`);
     }
   }
   process.exit(report.ok ? 0 : 1);

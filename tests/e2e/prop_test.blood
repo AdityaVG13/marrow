@@ -1,19 +1,23 @@
 namespace e2e_prop
 
-// Deterministic seeded property-based tests spanning all 6 Tier-0 Marrow packages:
-// wire, pack, manifest, math, image, and sim.
+// Deterministic seeded property-based tests spanning core Marrow packages:
+// wire, pack, manifest, math, image, sim, graph, and resource.
 //
 // `prop_suite.ts` substitutes the `PROP_*` constants below inside an isolated
 // temporary workspace copy so `--seed` and `--cases` control every run without
 // mutating this file or the root `workspace.blood`.
 
-priv const PROP_SEED: u64 = 20261222u64
+// Canonical Marrow seed: ASCII "marrow" (0x6D6172726F77 = 120265299357559).
+priv const PROP_SEED: u64 = 0x6D6172726F77u64
+// Full 40-hook bitmask (bits 0..39, matching manifest.HOOK_COUNT = 40).
+priv const PROP_HOOK_MASK: u64 = 0x00FF_FFFF_FFFFu64
 priv const PROP_CASES_WIRE: u64 = 60u64
 priv const PROP_CASES_PACK: u64 = 60u64
 priv const PROP_CASES_MANIFEST: u64 = 50u64
 priv const PROP_CASES_MATH: u64 = 40u64
 priv const PROP_CASES_IMAGE: u64 = 25u64
 priv const PROP_CASES_SIM: u64 = 25u64
+priv const PROP_CASES_GRAPH: u64 = 25u64
 
 priv struct Rng {
     pub state: u64
@@ -249,7 +253,7 @@ priv fn build_random_clot(seed: u64, n_mods: u64, n_assets: u64) -> Vec<u8> {
         let id: str = fmt_id("pmod", mi)
         let side: u8 = (rng_next(mut r) % 3u64).to_u8()
         let caps: u64 = rng_next(mut r) & manifest.CAP_ENGINE_MASK
-        let hooks: u64 = rng_next(mut r) & 0x0007_FFFFu64
+        let hooks: u64 = rng_next(mut r) & PROP_HOOK_MASK
         let _slot: u32 = pack.ClotBuilder.add_mod(mut cb, id, "0.1.0", side, caps, hooks)
         mi += 1u64
     }
@@ -296,6 +300,15 @@ test "prop_pack_determinism_and_bitflip_rejection" {
         assert pack.verify_digest(img1).is_ok()
         assert pack.mod_count(img1).to_u64() == n_mods
         assert pack.asset_count(img1).to_u64() == n_assets
+        let mvi: u32 = 0u32
+        while mvi < n_mods.to_u32() {
+            let me1: pack.ModEntryView = pack.mod_entry(img1, mvi)
+            let me2: pack.ModEntryView = pack.mod_entry(img2, mvi)
+            assert me1.hooks_mask == me2.hooks_mask
+            assert (me1.hooks_mask & PROP_HOOK_MASK) == me1.hooks_mask
+            assert (me1.hooks_mask >> manifest.HOOK_COUNT.to_u64()) == 0u64
+            mvi += 1u32
+        }
 
         // Verify asset lookup + content bytes
         let ai: u64 = 0u64
@@ -349,7 +362,7 @@ test "prop_pack_determinism_and_bitflip_rejection" {
 // 3. Manifest parser round-trip, Kahn DAG topo order, cycle & host-cap rejection
 // ---------------------------------------------------------------------------
 
-priv fn render_manifest_src(id: str, deps: [str], extra_host_cap: str) -> str {
+priv fn render_manifest_src(id: str, deps: [str], hooks_mask: u64, extra_host_cap: str) -> str {
     let b: std.bytes.Bytes = std.bytes.Bytes.new()
     b.push_str("Mod {\n    id: \"")
     b.push_str(id)
@@ -360,7 +373,9 @@ priv fn render_manifest_src(id: str, deps: [str], extra_host_cap: str) -> str {
         b.push_str(", .")
         b.push_str(extra_host_cap)
     }
-    b.push_str("]\n    hooks: [.ClientTick]\n    deps: [")
+    b.push_str("]\n    hooks: ")
+    b.push_str(manifest.format_hooks(hooks_mask))
+    b.push_str("\n    deps: [")
     let i: u64 = 0u64
     while i < deps.len() {
         if i > 0u64 {
@@ -407,6 +422,7 @@ priv fn find_pos(order: [u32], target: u32) -> u64 {
 }
 
 test "prop_manifest_dag_cycles_and_host_caps" {
+    assert manifest.HOOK_COUNT == 40u32
     let r: Rng = rng_new(PROP_SEED, 3u64)
     let c: u64 = 0u64
     while c < PROP_CASES_MANIFEST {
@@ -422,7 +438,13 @@ test "prop_manifest_dag_cycles_and_host_caps" {
                 }
                 j += 1u64
             }
-            let src: str = render_manifest_src(fmt_id("m", i), deps, "")
+            // Exercise the full 40-hook mask on case 0 mod 0, then fuzz all bits 0..39.
+            let hooks_mask: u64 = if c == 0u64 && i == 0u64 {
+                PROP_HOOK_MASK
+            } else {
+                rng_next(mut r) & PROP_HOOK_MASK
+            }
+            let src: str = render_manifest_src(fmt_id("m", i), deps, hooks_mask, "")
             let parsed: manifest.ModManifest = try {
                 manifest.parse_manifest(src)?
             } catch {
@@ -433,7 +455,7 @@ test "prop_manifest_dag_cycles_and_host_caps" {
             }
             assert parsed.id == fmt_id("m", i)
             assert parsed.caps_mask == manifest.CAP_HUD
-            assert parsed.hooks_mask == manifest.HOOK_CLIENT_TICK
+            assert parsed.hooks_mask == hooks_mask
             mods.push(move parsed)
             i += 1u64
         }
@@ -477,7 +499,7 @@ test "prop_manifest_dag_cycles_and_host_caps" {
         while ci < n {
             let next_i: u64 = if ci + 1u64 < n { ci + 1u64 } else { 0u64 }
             let dvec: Vec<str> = [fmt_id("m", next_i)]
-            let csrc: str = render_manifest_src(fmt_id("m", ci), dvec, "")
+            let csrc: str = render_manifest_src(fmt_id("m", ci), dvec, manifest.HOOK_CLIENT_TICK, "")
             let cp: manifest.ModManifest = try {
                 manifest.parse_manifest(csrc)?
             } catch {
@@ -498,7 +520,7 @@ test "prop_manifest_dag_cycles_and_host_caps" {
             _ => "Process",
         }
         let empty_deps: Vec<str> = []
-        let hsrc: str = render_manifest_src("priv_mod", empty_deps, hcap)
+        let hsrc: str = render_manifest_src("priv_mod", empty_deps, manifest.HOOK_CLIENT_TICK, hcap)
         let hm: manifest.ModManifest = try {
             manifest.parse_manifest(hsrc)?
         } catch {
@@ -639,10 +661,10 @@ test "prop_image_png_roundtrip" {
 }
 
 // ---------------------------------------------------------------------------
-// 6. Sim recipes, trigram recall, worldgen determinism, MachineWorld ticking
+// 6. Sim recipes, trigram recall, and worldgen determinism
 // ---------------------------------------------------------------------------
 
-test "prop_sim_recipes_noise_and_machines" {
+test "prop_sim_recipes_trigrams_and_noise" {
     let r: Rng = rng_new(PROP_SEED, 6u64)
     let c: u64 = 0u64
     while c < PROP_CASES_SIM {
@@ -700,15 +722,336 @@ test "prop_sim_recipes_noise_and_machines" {
         let n2: f32 = sim.fbm_2d(wseed, bx.to_f32() * 0.01f32, bz.to_f32() * 0.01f32, 3u32)
         assert n1 == n2
 
-        // MachineWorld determinism on random chain length
-        let mw1: sim.MachineWorld = sim.build_demo_factory((4u64 + (c % 12u64)).to_u32())
-        let mw2: sim.MachineWorld = sim.build_demo_factory((4u64 + (c % 12u64)).to_u32())
-        let ticks: u32 = rng_range(mut r, 1u64, 25u64).to_u32()
-        let m1: u64 = sim.MachineWorld.tick_step(mut mw1, ticks)
-        let m2: u64 = sim.MachineWorld.tick_step(mut mw2, ticks)
-        assert m1 == m2
-        assert sim.MachineWorld.total_energy(mw1) == sim.MachineWorld.total_energy(mw2)
-        assert sim.MachineWorld.total_items(mw1) == sim.MachineWorld.total_items(mw2)
+        c += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Graph CSR construction, adjacency degree invariants, and mass conservation
+// ---------------------------------------------------------------------------
+
+priv fn step_csr_inventories(g: graph.CsrGraph, mut invs: Vec<resource.Inventory>) {
+    let n: u32 = graph.CsrGraph.node_count(g)
+    let u: u32 = 0u32
+    while u < n {
+        let (lo, hi) = graph.CsrGraph.neighbors_range(g, u)
+        let ei: u32 = lo
+        while ei < hi {
+            let v: u32 = g.col_idx[ei.to_u64()]
+            let cap: i64 = g.edge_w[ei.to_u64()].to_i64()
+            if v != u && cap > 0i64 {
+                let slots: u64 = resource.Inventory.slot_count(invs[u.to_u64()])
+                let remaining: i64 = cap
+                let s: u64 = 0u64
+                while s < slots && remaining > 0i64 {
+                    let st: resource.ResourceStack = resource.Inventory.extract_at(mut invs[u.to_u64()], s, remaining, false)
+                    if st.amount > 0i64 {
+                        let put: i64 = resource.Inventory.insert(mut invs[v.to_u64()], st.key, st.amount, false)
+                        let left: i64 = st.amount - put
+                        if left > 0i64 {
+                            let back: i64 = resource.Inventory.insert_at(mut invs[u.to_u64()], s, st.key, left, false)
+                            assert back == left
+                        }
+                        remaining -= put
+                    }
+                    s += 1u64
+                }
+            }
+            ei += 1u32
+        }
+        u += 1u32
+    }
+}
+
+priv fn total_key_across(invs: Vec<resource.Inventory>, key: resource.ResourceKey) -> i64 {
+    let sum: i64 = 0i64
+    let i: u64 = 0u64
+    while i < invs.len() {
+        sum += resource.Inventory.count_of(invs[i], key, true)
+        i += 1u64
+    }
+    sum
+}
+
+priv fn total_all_across(invs: Vec<resource.Inventory>) -> i64 {
+    let sum: i64 = 0i64
+    let i: u64 = 0u64
+    while i < invs.len() {
+        sum += resource.Inventory.total_amount(invs[i])
+        i += 1u64
+    }
+    sum
+}
+
+test "prop_graph_csr_and_resource_conservation" {
+    let r: Rng = rng_new(PROP_SEED, 7u64)
+    let keys: [resource.ResourceKey; 4] = [
+        resource.key_new(resource.ResourceKind.Item, 1u32, 0u32),
+        resource.key_new(resource.ResourceKind.Fluid, 2u32, 0u32),
+        resource.key_new(resource.ResourceKind.Chemical, 3u32, 7u32),
+        resource.key_new(resource.ResourceKind.Energy, 4u32, 0u32),
+    ]
+    let g_reuse: graph.CsrGraph = graph.CsrGraph.new()
+    let scratch: Vec<u32> = Vec.with_capacity<u32>(32u64)
+
+    let c: u64 = 0u64
+    while c < PROP_CASES_GRAPH {
+        // Always include the canonical 0x6D6172726F77u64 seed on case 0.
+        let case_seed: u64 = if c == 0u64 { 0x6D6172726F77u64 } else { rng_next(mut r) }
+        let cr: Rng = rng_new(case_seed, 700u64)
+
+        let n_nodes: u32 = rng_range(mut cr, 2u64, 18u64).to_u32()
+        let nu: u64 = n_nodes.to_u64()
+        let n_raw_edges: u64 = rng_range(mut cr, 0u64, 48u64)
+
+        let exp_out: Vec<u32> = Vec.with_capacity<u32>(nu)
+        let exp_in: Vec<u32> = Vec.with_capacity<u32>(nu)
+        let act_in: Vec<u32> = Vec.with_capacity<u32>(nu)
+        let ni: u64 = 0u64
+        while ni < nu {
+            exp_out.push(0u32)
+            exp_in.push(0u32)
+            act_in.push(0u32)
+            ni += 1u64
+        }
+
+        let edges: Vec<graph.CsrEdge> = Vec.with_capacity<graph.CsrEdge>(n_raw_edges + 2u64)
+        let sym_edges: Vec<graph.CsrEdge> = Vec.with_capacity<graph.CsrEdge>(n_raw_edges * 2u64)
+        let exp_valid: u32 = 0u32
+        let ei: u64 = 0u64
+        while ei < n_raw_edges {
+            let src: u32 = rng_range(mut cr, 0u64, nu).to_u32()
+            let dst: u32 = rng_range(mut cr, 0u64, nu).to_u32()
+            let w: u32 = rng_range(mut cr, 1u64, 33u64).to_u32()
+            let fl: u16 = (rng_next(mut cr) & 0x0Fu64).to_u16()
+            edges.push(graph.CsrEdge { src: src, dst: dst, w: w, flags: fl })
+            sym_edges.push(graph.CsrEdge { src: src, dst: dst, w: w, flags: fl })
+            sym_edges.push(graph.CsrEdge { src: dst, dst: src, w: w, flags: fl })
+            exp_out[src.to_u64()] += 1u32
+            exp_in[dst.to_u64()] += 1u32
+            exp_valid += 1u32
+            ei += 1u64
+        }
+        // Inject out-of-bounds edges; CsrGraph must discard them.
+        edges.push(graph.CsrEdge { src: n_nodes, dst: 0u32, w: 5u32, flags: 0u16 })
+        edges.push(graph.CsrEdge { src: 0u32, dst: n_nodes + 3u32, w: 5u32, flags: 0u16 })
+
+        let g1: graph.CsrGraph = graph.CsrGraph.from_edges(n_nodes, edges.view_of())
+        graph.CsrGraph.rebuild_with_scratch(mut g_reuse, n_nodes, edges.view_of(), mut scratch)
+
+        assert graph.CsrGraph.node_count(g1) == n_nodes
+        assert graph.CsrGraph.edge_count(g1) == exp_valid
+        assert g1.row_ptr.len() == nu + 1u64
+        assert g1.row_ptr[0] == 0u32
+        assert g1.row_ptr[nu] == exp_valid
+        assert g1.col_idx.len() == exp_valid.to_u64()
+        assert g1.edge_w.len() == exp_valid.to_u64()
+        assert g1.edge_flags.len() == exp_valid.to_u64()
+
+        // Monotonic row_ptr, exact out-degree, in-degree, and handshaking sum.
+        let sum_out: u32 = 0u32
+        let u: u32 = 0u32
+        while u < n_nodes {
+            let uu: u64 = u.to_u64()
+            let (lo, hi) = graph.CsrGraph.neighbors_range(g1, u)
+            assert lo == g1.row_ptr[uu]
+            assert hi == g1.row_ptr[uu + 1u64]
+            assert lo <= hi && hi <= exp_valid
+            assert hi - lo == exp_out[uu]
+            assert g_reuse.row_ptr[uu] == g1.row_ptr[uu]
+            sum_out += hi - lo
+            let k: u32 = lo
+            while k < hi {
+                let ku: u64 = k.to_u64()
+                let v: u32 = g1.col_idx[ku]
+                assert v < n_nodes
+                assert g_reuse.col_idx[ku] == v
+                assert g_reuse.edge_w[ku] == g1.edge_w[ku]
+                assert g_reuse.edge_flags[ku] == g1.edge_flags[ku]
+                act_in[v.to_u64()] += 1u32
+                k += 1u32
+            }
+            u += 1u32
+        }
+        assert g_reuse.row_ptr[nu] == g1.row_ptr[nu]
+        assert sum_out == exp_valid
+        let (oob_lo, oob_hi) = graph.CsrGraph.neighbors_range(g1, n_nodes)
+        assert oob_lo == 0u32 && oob_hi == 0u32
+
+        let sum_in: u32 = 0u32
+        let di: u64 = 0u64
+        while di < nu {
+            assert act_in[di] == exp_in[di]
+            sum_in += act_in[di]
+            di += 1u64
+        }
+        assert sum_in == exp_valid
+
+        // Connected components on the symmetrized graph stay consistent along every edge.
+        let gs: graph.CsrGraph = graph.CsrGraph.from_edges(n_nodes, sym_edges.view_of())
+        graph.CsrGraph.compute_components(mut gs)
+        assert gs.comp_count >= 1u32 && gs.comp_count <= n_nodes
+        let su: u32 = 0u32
+        while su < n_nodes {
+            let cu: u32 = gs.comp_id[su.to_u64()]
+            assert cu < gs.comp_count
+            let (slo, shi) = graph.CsrGraph.neighbors_range(gs, su)
+            let se: u32 = slo
+            while se < shi {
+                let sv: u32 = gs.col_idx[se.to_u64()]
+                assert gs.comp_id[sv.to_u64()] == cu
+                se += 1u32
+            }
+            su += 1u32
+        }
+
+        // Seed twin inventory networks over g1 and verify per-key mass conservation + determinism.
+        let invs1: Vec<resource.Inventory> = Vec.with_capacity<resource.Inventory>(nu)
+        let invs2: Vec<resource.Inventory> = Vec.with_capacity<resource.Inventory>(nu)
+        let init_key_totals: [i64; 4] = [0i64, 0i64, 0i64, 0i64]
+        let init_total: i64 = 0i64
+        let iv: u64 = 0u64
+        while iv < nu {
+            let a: resource.Inventory = resource.Inventory.new(4u64, 128i64)
+            let b: resource.Inventory = resource.Inventory.new(4u64, 128i64)
+            let ki: u64 = 0u64
+            while ki < 4u64 {
+                if (rng_next(mut cr) & 1u64) == 1u64 {
+                    let qty: i64 = rng_range(mut cr, 1u64, 65u64).to_i64()
+                    let p1: i64 = resource.Inventory.insert(mut a, keys[ki], qty, false)
+                    let p2: i64 = resource.Inventory.insert(mut b, keys[ki], qty, false)
+                    assert p1 == qty && p2 == qty
+                    init_key_totals[ki] += qty
+                    init_total += qty
+                }
+                ki += 1u64
+            }
+            invs1.push(move a)
+            invs2.push(move b)
+            iv += 1u64
+        }
+
+        let steps: u64 = rng_range(mut cr, 1u64, 7u64)
+        let st: u64 = 0u64
+        while st < steps {
+            step_csr_inventories(g1, mut invs1)
+            step_csr_inventories(g_reuse, mut invs2)
+            assert total_all_across(invs1) == init_total
+            assert total_all_across(invs2) == init_total
+            let ki2: u64 = 0u64
+            while ki2 < 4u64 {
+                assert total_key_across(invs1, keys[ki2]) == init_key_totals[ki2]
+                assert total_key_across(invs2, keys[ki2]) == init_key_totals[ki2]
+                ki2 += 1u64
+            }
+            st += 1u64
+        }
+
+        // Exact node-by-node replay equality.
+        let cmp_i: u64 = 0u64
+        while cmp_i < nu {
+            assert resource.Inventory.total_amount(invs1[cmp_i]) == resource.Inventory.total_amount(invs2[cmp_i])
+            let ki3: u64 = 0u64
+            while ki3 < 4u64 {
+                assert resource.Inventory.count_of(invs1[cmp_i], keys[ki3], true) == resource.Inventory.count_of(invs2[cmp_i], keys[ki3], true)
+                ki3 += 1u64
+            }
+            cmp_i += 1u64
+        }
+
+        // Pairwise move_between conservation and binary serialization round-trip.
+        let src_inv: resource.Inventory = resource.Inventory.new(4u64, 64i64)
+        let dst_inv: resource.Inventory = resource.Inventory.new(4u64, 64i64)
+        let pair_key_totals: [i64; 4] = [0i64, 0i64, 0i64, 0i64]
+        let pk: u64 = 0u64
+        while pk < 4u64 {
+            let qa: i64 = rng_range(mut cr, 0u64, 40u64).to_i64()
+            let qb: i64 = rng_range(mut cr, 0u64, 40u64).to_i64()
+            let ia: i64 = resource.Inventory.insert(mut src_inv, keys[pk], qa, false)
+            let ib: i64 = resource.Inventory.insert(mut dst_inv, keys[pk], qb, false)
+            assert ia == qa && ib == qb
+            pair_key_totals[pk] = qa + qb
+            pk += 1u64
+        }
+        let allow: resource.ResourceFilter = resource.ResourceFilter.allow_all()
+        let mi: u64 = 0u64
+        while mi < 8u64 {
+            let want: i64 = rng_range(mut cr, 1u64, 50u64).to_i64()
+            if (mi & 1u64) == 0u64 {
+                let _: i64 = resource.move_between(mut src_inv, mut dst_inv, allow, want)
+            } else {
+                let _: i64 = resource.move_between(mut dst_inv, mut src_inv, allow, want)
+            }
+            let pk2: u64 = 0u64
+            while pk2 < 4u64 {
+                let both: i64 = resource.Inventory.count_of(src_inv, keys[pk2], true) + resource.Inventory.count_of(dst_inv, keys[pk2], true)
+                assert both == pair_key_totals[pk2]
+                pk2 += 1u64
+            }
+            mi += 1u64
+        }
+        let ser: Vec<u8> = resource.Inventory.serialize_bin(src_inv)
+        match resource.Inventory.deserialize_bin(ser.view_of()) {
+            .Some(dec) => assert resource.Inventory.total_amount(dec) == resource.Inventory.total_amount(src_inv),
+            .None => assert false,
+        }
+
+        // StorageLedger conservation across insert, reserve, unreserve, commit, and extract.
+        let ledger: resource.StorageLedger = resource.StorageLedger.new()
+        let ref_amt: [i64; 4] = [0i64, 0i64, 0i64, 0i64]
+        let ref_res: [i64; 4] = [0i64, 0i64, 0i64, 0i64]
+        let ref_total: i64 = 0i64
+        let ref_res_total: i64 = 0i64
+        let li: u64 = 0u64
+        while li < 24u64 {
+            let idx: u64 = rng_range(mut cr, 0u64, 4u64)
+            let key: resource.ResourceKey = keys[idx]
+            let op: u64 = rng_range(mut cr, 0u64, 5u64)
+            let amt: i64 = rng_range(mut cr, 1u64, 50u64).to_i64()
+            if op == 0u64 {
+                let added: i64 = resource.StorageLedger.insert(mut ledger, key, amt)
+                assert added == amt
+                ref_amt[idx] += added
+                ref_total += added
+            } else if op == 1u64 {
+                let avail: i64 = ref_amt[idx] - ref_res[idx]
+                let ok: bool = resource.StorageLedger.reserve(mut ledger, key, amt)
+                assert ok == (amt <= avail)
+                if ok {
+                    ref_res[idx] += amt
+                    ref_res_total += amt
+                }
+            } else if op == 2u64 {
+                let ok: bool = resource.StorageLedger.unreserve(mut ledger, key, amt)
+                assert ok == (amt <= ref_res[idx])
+                if ok {
+                    ref_res[idx] -= amt
+                    ref_res_total -= amt
+                }
+            } else if op == 3u64 {
+                let ok: bool = resource.StorageLedger.commit_reserved(mut ledger, key, amt)
+                assert ok == (amt <= ref_res[idx])
+                if ok {
+                    ref_res[idx] -= amt
+                    ref_amt[idx] -= amt
+                    ref_res_total -= amt
+                    ref_total -= amt
+                }
+            } else {
+                let avail: i64 = ref_amt[idx] - ref_res[idx]
+                let exp_take: i64 = if amt < avail { amt } else { avail }
+                let took: i64 = resource.StorageLedger.extract(mut ledger, key, amt)
+                assert took == exp_take
+                ref_amt[idx] -= took
+                ref_total -= took
+            }
+            assert resource.StorageLedger.total_amount(ledger) == ref_total
+            assert resource.StorageLedger.reserved_total(ledger) == ref_res_total
+            assert resource.StorageLedger.get(ledger, key) == ref_amt[idx]
+            assert resource.StorageLedger.reserved_of(ledger, key) == ref_res[idx]
+            assert resource.StorageLedger.available(ledger, key) == ref_amt[idx] - ref_res[idx]
+            li += 1u64
+        }
 
         c += 1u64
     }

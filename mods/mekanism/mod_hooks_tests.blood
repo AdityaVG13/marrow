@@ -1,0 +1,402 @@
+namespace mekanism
+
+// Tests for `mods/mekanism/mod_hooks.blood`: `MekModState.new()` / `with_demo()`,
+// `open_screen` / `close_screen`, deterministic `on_server_tick`, `on_client_tick`
+// `KEY_ESCAPE` dismissal under `marrow.SimHost`, zero instances when `None`,
+// all 7 `on_hud_2d` screens in light and dark mode (`radius_px == 0`), and widget
+// interaction round-trips back into `MekModState`.
+
+priv fn mmh_test_read_u32_le(raw: [u8], off: u64) -> u32 {
+    raw[off].to_u32()
+        | (raw[off + 1u64].to_u32() << 8u32)
+        | (raw[off + 2u64].to_u32() << 16u32)
+        | (raw[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn mmh_test_read_f32_le(raw: [u8], off: u64) -> f32 {
+    std.f32.from_bits(mmh_test_read_u32_le(raw, off))
+}
+
+priv fn mmh_test_is_whole_px(v: f32) -> bool {
+    std.f32.is_finite(v) && std.f32.abs(v - std.f32.round(v)) <= 0.0001f32
+}
+
+priv fn mmh_test_assert_sharp(mut ctx: ui.UiContext) {
+    ui.assemble_layers(mut ctx)
+    let count: u64 = ctx.inst_count.to_u64()
+    let raw: [u8] = ctx.inst_bytes.view_of()
+    assert raw.len() == count * 40u64
+    let i: u64 = 0u64
+    while i < count {
+        let base: u64 = i * 40u64
+        assert raw[base + 28u64] == 0u8
+        let flags: u8 = raw[base + 31u64]
+        let x: f32 = mmh_test_read_f32_le(raw, base)
+        let y: f32 = mmh_test_read_f32_le(raw, base + 4u64)
+        let w: f32 = mmh_test_read_f32_le(raw, base + 8u64)
+        let h: f32 = mmh_test_read_f32_le(raw, base + 12u64)
+        assert std.f32.is_finite(x) && std.f32.is_finite(y)
+        assert std.f32.is_finite(w) && std.f32.is_finite(h)
+        if (flags & ui.FLAG_GLYPH) == 0u8 {
+            assert mmh_test_is_whole_px(x)
+            assert mmh_test_is_whole_px(y)
+        }
+        i += 1u64
+    }
+}
+
+priv fn mmh_test_has_node(ctx: ui.UiContext, id: str) -> bool {
+    let i: u64 = 0u64
+    while i < ctx.nodes.len() {
+        if ctx.nodes[i].id == id {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn mmh_test_click_node(mut st: MekModState, node_id: str) {
+    let probe: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut probe, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    on_hud_2d(mut st, mut probe)
+    let .Some(r) = ui.find_node_bounds(probe, node_id) else {
+        assert false
+        return
+    }
+    let click_ctx: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(
+        mut click_ctx,
+        640i32,
+        360i32,
+        1.0f32,
+        r.x + r.w * 0.5f32,
+        r.y + r.h * 0.5f32,
+        true,
+        true,
+        0.0f32,
+    )
+    on_hud_2d(mut st, mut click_ctx)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mmh_test_server_tick_budget(mut st: MekModState) {
+    on_server_tick(mut st)
+}
+
+test "mek_mod_hooks_new_and_with_demo" {
+    let empty: MekModState = MekModState.new()
+    assert empty.active_screen == .None
+    assert empty.selected_id == 0u32
+    assert !empty.temp_celsius
+    assert !empty.dark
+    assert empty.tick == 0u64
+    assert MekMachinePool.len(empty.machines) == 0u64
+    assert empty.multiblocks.fissions.len() == 0u64
+    assert empty.multiblocks.turbines.len() == 0u64
+    assert empty.multiblocks.fusions.len() == 0u64
+    assert empty.miners.len() == 0u64
+    assert QioManager.freq_count(empty.qio) == 0u64
+    assert empty.assemblicators.len() == 0u64
+    assert empty.robits.len() == 0u64
+    assert TeleporterRegistry.count(empty.teleporters) == 0u64
+
+    let demo: MekModState = MekModState.with_demo()
+    assert demo.active_screen == .None
+    assert demo.selected_id == 0u32
+    assert !demo.temp_celsius
+    assert !demo.dark
+    assert demo.tick == 0u64
+    assert MekMachinePool.len(demo.machines) == 3u64
+    assert craft.RecipeIndex.recipe_count(demo.recipes) > 0u32
+    assert demo.multiblocks.fissions.len() == 1u64
+    assert demo.multiblocks.fissions[0u64].inner.active
+    assert demo.multiblocks.turbines.len() == 1u64
+    assert demo.multiblocks.fusions.len() == 1u64
+    assert demo.multiblocks.fusions[0u64].ignited
+    assert demo.miners.len() == 1u64
+    assert demo.miners[0u64].running
+    assert QioManager.freq_count(demo.qio) == 2u64
+    assert QioManager.total_items(demo.qio, demo.qio.keys[0u64]) == 5_376i64
+    assert QioManager.unique_types(demo.qio, demo.qio.keys[0u64]) == 3u64
+
+    open_screen(mut demo, .Qio)
+    demo.ui.qio_freq_dropdown_open = true
+    assert demo.active_screen == .Qio
+    close_screen(mut demo)
+    assert demo.active_screen == .None
+    assert !demo.ui.qio_freq_dropdown_open
+}
+
+test "mek_mod_hooks_server_tick_steps_deterministically" {
+    let empty: MekModState = MekModState.new()
+    on_server_tick(mut empty)
+    assert empty.tick == 1u64
+    assert empty.env.world_tick == 1u64
+
+    let a: MekModState = MekModState.with_demo()
+    let b: MekModState = MekModState.with_demo()
+    let init_fis_fuel: i64 = a.multiblocks.fissions[0u64].inner.fuel
+    let init_fus_dt: i64 = a.multiblocks.fusions[0u64].dt_fuel
+
+    // Exercise transmitter dirty rebuild, miner scan budget reset, and radiation decay.
+    let _tx_node: Option<u32> = TransmitterGrid.place_transmitter(
+        mut a.transmitters,
+        0i32,
+        marrow.pack_block_pos(0i32, 64i32, 0i32),
+        .UniversalCable,
+        .Basic,
+    )
+    let _tx_node_b: Option<u32> = TransmitterGrid.place_transmitter(
+        mut b.transmitters,
+        0i32,
+        marrow.pack_block_pos(0i32, 64i32, 0i32),
+        .UniversalCable,
+        .Basic,
+    )
+    assert a.transmitters.dirty
+    a.miners[0u64].sections_scanned_this_tick = 4u8
+    thermo.RadiationField.emit(mut a.radiation, 0i32, 0i32, 0i32, 10_000i64)
+    thermo.RadiationField.emit(mut b.radiation, 0i32, 0i32, 0i32, 10_000i64)
+
+    on_server_tick(mut a)
+    on_server_tick(mut b)
+    assert !a.transmitters.dirty
+    assert a.miners[0u64].sections_scanned_this_tick == 0u8
+    assert thermo.RadiationField.get_chunk(a.radiation, 0i32, 0i32, 0i32) == 10_000i64
+
+    // Steady-state tick is allocation-free once warmup completes.
+    mmh_test_server_tick_budget(mut a)
+    on_server_tick(mut b)
+
+    let i: u32 = 2u32
+    while i < 20u32 {
+        on_server_tick(mut a)
+        on_server_tick(mut b)
+        i += 1u32
+    }
+
+    assert a.tick == 20u64
+    assert a.env.world_tick == 20u64
+    assert a.machines.energy[2u64] > 0i64
+    assert a.multiblocks.fissions[0u64].inner.fuel < init_fis_fuel
+    assert a.multiblocks.turbines[0u64].inner.rpm > 0i64
+    assert a.multiblocks.turbines[0u64].stored_energy > 0i64
+    assert a.multiblocks.fusions[0u64].dt_fuel < init_fus_dt
+    assert a.multiblocks.fusions[0u64].energy > 0i64
+    assert thermo.RadiationField.get_chunk(a.radiation, 0i32, 0i32, 0i32) == 9_999i64
+
+    // Deterministic equivalence across two independent instances.
+    assert a.tick == b.tick
+    assert a.machines.energy[2u64] == b.machines.energy[2u64]
+    assert a.multiblocks.fissions[0u64] == b.multiblocks.fissions[0u64]
+    assert a.multiblocks.turbines[0u64] == b.multiblocks.turbines[0u64]
+    assert a.multiblocks.fusions[0u64] == b.multiblocks.fusions[0u64]
+    assert thermo.RadiationField.get_chunk(a.radiation, 0i32, 0i32, 0i32)
+        == thermo.RadiationField.get_chunk(b.radiation, 0i32, 0i32, 0i32)
+}
+
+test "mek_mod_hooks_client_tick_escape_under_sim_host" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let st: MekModState = MekModState.with_demo()
+
+    provide { marrow.SimHost(sim) } {
+        // Escape tap while closed stays closed.
+        marrow.sim_tap_key(sim, marrow.KEY_ESCAPE)
+        on_client_tick(mut st)
+        assert st.active_screen == .None
+        marrow.sim_advance_frame(sim)
+
+        // Holding Escape without tapping does not dismiss an open screen.
+        open_screen(mut st, .Fission)
+        marrow.sim_set_key(sim, marrow.KEY_ESCAPE, true)
+        on_client_tick(mut st)
+        assert st.active_screen == .Fission
+        marrow.sim_set_key(sim, marrow.KEY_ESCAPE, false)
+
+        // Tapping Escape dismisses every active screen and clears dropdown state.
+        let screens: [MekActiveScreen; 7] = [
+            .Machine,
+            .Factory,
+            .Fission,
+            .Turbine,
+            .Fusion,
+            .Miner,
+            .Qio,
+        ]
+        let si: u64 = 0u64
+        while si < 7u64 {
+            open_screen(mut st, screens[si])
+            st.ui.qio_freq_dropdown_open = true
+            on_client_tick(mut st)
+            assert st.active_screen == screens[si]
+            marrow.sim_tap_key(sim, marrow.KEY_ESCAPE)
+            on_client_tick(mut st)
+            assert st.active_screen == .None
+            assert !st.ui.qio_freq_dropdown_open
+            marrow.sim_advance_frame(sim)
+            si += 1u64
+        }
+    }
+
+    marrow.sim_close(move sim)
+}
+
+test "mek_mod_hooks_hud_2d_none_emits_zero_instances" {
+    let empty: MekModState = MekModState.new()
+    let demo: MekModState = MekModState.with_demo()
+    let polarities: [bool; 2] = [false, true]
+    let pi: u64 = 0u64
+    while pi < 2u64 {
+        empty.dark = polarities[pi]
+        let ce: ui.UiContext = ui.UiContext.new()
+        ui.begin_frame(mut ce, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        on_hud_2d(mut empty, mut ce)
+        ui.assemble_layers(mut ce)
+        assert ce.inst_count == 0u32
+        assert ce.inst_bytes.view_of().len() == 0u64
+        assert ce.nodes.len() == 0u64
+
+        demo.dark = polarities[pi]
+        let cd: ui.UiContext = ui.UiContext.new()
+        ui.begin_frame(mut cd, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        on_hud_2d(mut demo, mut cd)
+        ui.assemble_layers(mut cd)
+        assert cd.inst_count == 0u32
+        assert cd.inst_bytes.view_of().len() == 0u64
+        assert cd.nodes.len() == 0u64
+        pi += 1u64
+    }
+    assert pi == 2u64
+}
+
+test "mek_mod_hooks_hud_2d_all_7_screens_light_and_dark" {
+    let screens: [MekActiveScreen; 7] = [
+        .Machine,
+        .Factory,
+        .Fission,
+        .Turbine,
+        .Fusion,
+        .Miner,
+        .Qio,
+    ]
+    let panel_ids: [str; 7] = [
+        "mod:mekanism/mek_machine_panel",
+        "mod:mekanism/mek_factory_panel",
+        "mod:mekanism/mek_fission_panel",
+        "mod:mekanism/mek_turbine_panel",
+        "mod:mekanism/mek_fusion_panel",
+        "mod:mekanism/mek_miner_panel",
+        "mod:mekanism/mek_qio_panel",
+    ]
+    let polarities: [bool; 2] = [false, true]
+    let demo: MekModState = MekModState.with_demo()
+    let empty: MekModState = MekModState.new()
+
+    let pi: u64 = 0u64
+    while pi < 2u64 {
+        demo.dark = polarities[pi]
+        empty.dark = polarities[pi]
+        let si: u64 = 0u64
+        while si < 7u64 {
+            open_screen(mut demo, screens[si])
+            let cd: ui.UiContext = ui.UiContext.new()
+            ui.begin_frame(mut cd, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+            on_hud_2d(mut demo, mut cd)
+            assert cd.owner_mod == "mekanism"
+            assert mmh_test_has_node(cd, panel_ids[si])
+            mmh_test_assert_sharp(mut cd)
+            assert cd.inst_count > 50u32
+
+            // Empty state also renders cleanly with sharp pixel edges.
+            open_screen(mut empty, screens[si])
+            let ce: ui.UiContext = ui.UiContext.new()
+            ui.begin_frame(mut ce, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+            on_hud_2d(mut empty, mut ce)
+            assert mmh_test_has_node(ce, panel_ids[si])
+            mmh_test_assert_sharp(mut ce)
+            assert ce.inst_count > 20u32
+
+            si += 1u64
+        }
+        assert si == 7u64
+        pi += 1u64
+    }
+    assert pi == 2u64
+}
+
+test "mek_mod_hooks_hud_2d_actions_update_state" {
+    let st: MekModState = MekModState.with_demo()
+    st.dark = true
+
+    // Machine: side tab, upgrade tab, and redstone button.
+    open_screen(mut st, .Machine)
+    mmh_test_click_node(mut st, "mod:mekanism/mek_machine_side_tab")
+    assert st.ui.machine_side_config_open
+    mmh_test_click_node(mut st, "mod:mekanism/mek_machine_upgrade_tab")
+    assert st.ui.machine_upgrades_open
+    let prev_top: SideMode = get_side_mode(st.machines.side_cfg[0u64], 0u8)
+    mmh_test_click_node(mut st, "mod:mekanism/mek_machine_sides_top")
+    assert get_side_mode(st.machines.side_cfg[0u64], 0u8) != prev_top
+    let prev_rs: u8 = st.ui.machine_redstone_mode
+    mmh_test_click_node(mut st, "mod:mekanism/mek_machine_redstone")
+    assert st.ui.machine_redstone_mode != prev_rs
+
+    // Factory: auto-sort toggle (dispatches to machine row 1).
+    open_screen(mut st, .Factory)
+    assert st.machines.auto_sort[1u64]
+    mmh_test_click_node(mut st, "mod:mekanism/mek_factory_autosort")
+    assert !st.machines.auto_sort[1u64]
+
+    // Fission: temperature unit toggle, SCRAM, and ACTIVATE recovery.
+    open_screen(mut st, .Fission)
+    assert !st.temp_celsius
+    mmh_test_click_node(mut st, "mod:mekanism/mek_fission_temp_unit")
+    assert st.temp_celsius
+    mmh_test_click_node(mut st, "mod:mekanism/mek_fission_scram")
+    assert st.multiblocks.fissions[0u64].inner.scram
+    assert !st.multiblocks.fissions[0u64].inner.active
+    mmh_test_click_node(mut st, "mod:mekanism/mek_fission_activate")
+    assert !st.multiblocks.fissions[0u64].inner.scram
+    assert st.multiblocks.fissions[0u64].inner.active
+
+    // Turbine: vent mode cycle syncs to TurbineWrap.inner.vent_excess.
+    open_screen(mut st, .Turbine)
+    assert st.ui.turbine_vent_mode == MEK_GUI_VENT_DUMP_EXCESS
+    mmh_test_click_node(mut st, "mod:mekanism/mek_turbine_vent_btn")
+    assert st.ui.turbine_vent_mode == MEK_GUI_VENT_DUMPING
+    assert st.multiblocks.turbines[0u64].inner.vent_excess
+    mmh_test_click_node(mut st, "mod:mekanism/mek_turbine_vent_btn")
+    assert st.ui.turbine_vent_mode == MEK_GUI_VENT_IDLE
+    assert !st.multiblocks.turbines[0u64].inner.vent_excess
+
+    // Fusion: injection rate stepper and temperature unit toggle.
+    open_screen(mut st, .Fusion)
+    assert st.multiblocks.fusions[0u64].injection_rate == 16u8
+    mmh_test_click_node(mut st, "mod:mekanism/mek_fusion_inj_inc")
+    assert st.multiblocks.fusions[0u64].injection_rate == 18u8
+    mmh_test_click_node(mut st, "mod:mekanism/mek_fusion_temp_unit")
+    assert !st.temp_celsius
+
+    // Miner: stop, start, and reset.
+    open_screen(mut st, .Miner)
+    assert st.miners[0u64].running
+    mmh_test_click_node(mut st, "mod:mekanism/mek_miner_stop")
+    assert !st.miners[0u64].running
+    mmh_test_click_node(mut st, "mod:mekanism/mek_miner_start")
+    assert st.miners[0u64].running
+    mmh_test_click_node(mut st, "mod:mekanism/mek_miner_reset")
+    assert !st.miners[0u64].running
+    assert st.miners[0u64].found_queue.len() == 0u64
+
+    // QIO: sort cycle and frequency dropdown selection.
+    open_screen(mut st, .Qio)
+    let prev_sort: u8 = st.ui.qio_sort_mode
+    mmh_test_click_node(mut st, "mod:mekanism/mek_qio_sort_btn")
+    assert st.ui.qio_sort_mode != prev_sort
+    mmh_test_click_node(mut st, "mod:mekanism/mek_qio_freq_btn")
+    assert st.ui.qio_freq_dropdown_open
+    mmh_test_click_node(mut st, "mod:mekanism/mek_qio_freq_opt_1")
+    assert st.ui.qio_selected_freq == 1u32
+    assert !st.ui.qio_freq_dropdown_open
+}

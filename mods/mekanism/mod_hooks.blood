@@ -1,0 +1,1261 @@
+namespace mekanism
+
+// Unified `MekModState` and canonical Marrow lifecycle hooks matching
+// `mods/mekanism/marrow.blood` (`hooks: [.ServerTick, .ClientTick, .Hud2d]`).
+//
+// `MekModState` intentionally omits `@derive(Copy)` because it owns heap-backed
+// subsystem pools and vectors. All private items use the `mmh_` / `MMH_` prefix
+// to avoid collisions inside `namespace mekanism`.
+
+priv const MMH_DROPLETS_PER_MB: i64 = 81i64
+priv const MMH_DROPLETS_PER_MB_F32: f32 = 81.0f32
+priv const MMH_TURBINE_MAX_RPM: i64 = 10_000i64
+priv const MMH_TURBINE_FLOW_PER_PART: i64 = 100_000i64
+priv const MMH_RAD_DECAY_INTERVAL: u64 = 20u64
+priv const MMH_RAD_KEEP_PPM: i64 = 999_900i64
+priv const MMH_LEDGER_EMPTY: u64 = 0u64
+priv const MMH_LEDGER_TOMB: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+priv const MMH_INDEX_NONE: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+priv const MMH_I16_MIN_I32: i32 = -32_768i32
+priv const MMH_I16_MAX_I32: i32 = 32_767i32
+priv const MMH_I64_MAX_U64: u64 = 9_223_372_036_854_775_807u64
+priv const MMH_COLOR_REDSTONE: u32 = 0xCC1111FFu32
+
+/// Active Mekanism screen currently dispatched by `on_hud_2d`.
+@derive(Copy, Eq)
+pub enum MekActiveScreen {
+    /// No Mekanism screen is open (`on_hud_2d` emits `0` instances).
+    None,
+    /// Single-block Mekanism machine or generator screen.
+    Machine,
+    /// Multi-lane Mekanism Factory screen (`3`, `5`, `7`, or `9` lanes).
+    Factory,
+    /// Fission Reactor multiblock screen.
+    Fission,
+    /// Industrial Turbine multiblock screen.
+    Turbine,
+    /// Fusion Reactor multiblock screen.
+    Fusion,
+    /// Digital Miner controller screen.
+    Miner,
+    /// QIO Dashboard storage screen.
+    Qio,
+}
+
+/// Persistent per-screen UI drawer, scroll, sort, and redstone state held by `MekModState`.
+pub struct MekUiState {
+    /// Mirrored `9x3 + 9x1` player inventory item keys displayed in container screens.
+    pub player_inv_keys: [u64; 36],
+    /// Mirrored `9x3 + 9x1` player inventory stack counts displayed in container screens.
+    pub player_inv_amounts: [i64; 36],
+    /// `true` when the machine side-configuration drawer is expanded.
+    pub machine_side_config_open: bool,
+    /// `true` when the machine upgrades drawer is expanded.
+    pub machine_upgrades_open: bool,
+    /// Redstone control mode shown on the single-machine screen (`kit_vanilla.REDSTONE_*`).
+    pub machine_redstone_mode: u8,
+    /// Redstone control mode shown on the factory screen (`kit_vanilla.REDSTONE_*`).
+    pub factory_redstone_mode: u8,
+    /// Selected Industrial Turbine vent mode (`MEK_GUI_VENT_*`).
+    pub turbine_vent_mode: u8,
+    /// Redstone control mode shown on the Digital Miner screen (`kit_vanilla.REDSTONE_*`).
+    pub miner_redstone_mode: u8,
+    /// Vertical scroll offset for the Digital Miner filter list in logical pixels.
+    pub miner_filter_scroll_y: f32,
+    /// Selected row index inside the Digital Miner filter list, or `-1`.
+    pub miner_selected_filter: i32,
+    /// Display labels for Digital Miner filter rows.
+    pub miner_filter_labels: Vec<str>,
+    /// Human-readable QIO frequency labels aligned with `MekModState.qio.keys`.
+    pub qio_freq_names: Vec<str>,
+    /// Zero-based index of the active frequency inside `MekModState.qio.keys`.
+    pub qio_selected_freq: u32,
+    /// Active QIO Dashboard search query text.
+    pub qio_search_query: str,
+    /// Vertical scroll offset for the QIO Dashboard virtual grid in logical pixels.
+    pub qio_scroll_y: f32,
+    /// Active QIO Dashboard sort column (`MEK_GUI_SORT_*`).
+    pub qio_sort_mode: u8,
+    /// `true` when the QIO Dashboard sorts entries in descending order.
+    pub qio_sort_desc: bool,
+    /// `true` when the QIO Dashboard frequency dropdown popover is open.
+    pub qio_freq_dropdown_open: bool,
+    /// Reusable scratch buffer holding flattened entries for `render_qio_gui`.
+    pub qio_entry_scratch: Vec<MekQioEntry>,
+}
+
+/// Creates a default empty `MekUiState`.
+pub fn MekUiState.new() -> MekUiState {
+    MekUiState {
+        player_inv_keys: [0u64; 36],
+        player_inv_amounts: [0i64; 36],
+        machine_side_config_open: false,
+        machine_upgrades_open: false,
+        machine_redstone_mode: kit_vanilla.REDSTONE_IGNORE,
+        factory_redstone_mode: kit_vanilla.REDSTONE_IGNORE,
+        turbine_vent_mode: MEK_GUI_VENT_IDLE,
+        miner_redstone_mode: kit_vanilla.REDSTONE_IGNORE,
+        miner_filter_scroll_y: 0.0f32,
+        miner_selected_filter: -1i32,
+        miner_filter_labels: Vec.new<str>(),
+        qio_freq_names: Vec.new<str>(),
+        qio_selected_freq: 0u32,
+        qio_search_query: "",
+        qio_scroll_y: 0.0f32,
+        qio_sort_mode: MEK_GUI_SORT_NAME,
+        qio_sort_desc: false,
+        qio_freq_dropdown_open: false,
+        qio_entry_scratch: Vec.new<MekQioEntry>(),
+    }
+}
+
+/// Unified runtime state owning all core Mekanism world subsystems and active UI selection.
+pub struct MekModState {
+    /// SoA pool of single-block machines, factories, and generators.
+    pub machines: MekMachinePool,
+    /// Indexed crafting and processing recipes shared by machines and assemblicators.
+    pub recipes: craft.RecipeIndex,
+    /// Environment snapshot passed to machine and evaporation tower ticks.
+    pub env: MekEnv,
+    /// Unified transmitter grid covering cables, pipes, tubes, transporters, and conductors.
+    pub transmitters: TransmitterGrid,
+    /// Single-authority ring buffer of in-flight Logistical Transporter packets.
+    pub transit: TransitRing,
+    /// Reusable buffer collecting `TransitArrival` records emitted during `on_server_tick`.
+    pub transit_arrivals: Vec<TransitArrival>,
+    /// Spatial multiblock registry tracking formed structures and chunk-unload freezing.
+    pub mb_pool: MekMbPool,
+    /// Owned multiblock instances and radioactive waste barrels.
+    pub multiblocks: MultiblockSnapshot,
+    /// Chunk and entity radiation field updated by fission meltdowns and waste decay.
+    pub radiation: thermo.RadiationField,
+    /// Placed Digital Miner controller states.
+    pub miners: Vec<MinerState>,
+    /// Cross-dimensional QIO storage manager indexed by `QioFreqKey`.
+    pub qio: QioManager,
+    /// Placed QIO Drive Arrays linked to frequencies in `qio`.
+    pub qio_arrays: Vec<QioDriveArray>,
+    /// Placed Formulaic Assemblicator states.
+    pub assemblicators: Vec<FormulaicAssemblicator>,
+    /// Active Robit entity states.
+    pub robits: Vec<RobitState>,
+    /// Registered teleporter pads across dimensions.
+    pub teleporters: TeleporterRegistry,
+    /// Currently open Mekanism screen rendered by `on_hud_2d`.
+    pub active_screen: MekActiveScreen,
+    /// Zero-based index selecting the active machine, multiblock, or miner row.
+    pub selected_id: u32,
+    /// `true` to display reactor temperatures in Celsius (`C`), `false` for Kelvin (`K`).
+    pub temp_celsius: bool,
+    /// `true` to render screens with the dark-slate `kit_vanilla` theme.
+    pub dark: bool,
+    /// Monotonic count of completed `on_server_tick` steps.
+    pub tick: u64,
+    /// Persistent per-screen UI drawer, scroll, sort, and redstone state.
+    pub ui: MekUiState,
+}
+
+priv fn mmh_clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if !std.f32.is_finite(v) || v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+priv fn mmh_clamp_i32_to_i16(v: i32) -> i16 {
+    if v < MMH_I16_MIN_I32 {
+        MMH_I16_MIN_I32.to_i16()
+    } else if v > MMH_I16_MAX_I32 {
+        MMH_I16_MAX_I32.to_i16()
+    } else {
+        v.to_i16()
+    }
+}
+
+priv fn mmh_nonneg_i64(v: i64) -> i64 {
+    if v < 0i64 { 0i64 } else { v }
+}
+
+priv fn mmh_u64_to_i64_sat(v: u64) -> i64 {
+    if v > MMH_I64_MAX_U64 {
+        MMH_I64_MAX_U64.to_i64()
+    } else {
+        v.to_i64()
+    }
+}
+
+priv fn mmh_droplets_to_mb(droplets: i64) -> i64 {
+    mmh_nonneg_i64(droplets) / MMH_DROPLETS_PER_MB
+}
+
+priv fn mmh_make_mb_res(
+    min_x: i32,
+    min_y: i32,
+    min_z: i32,
+    sx: u32,
+    sy: u32,
+    sz: u32,
+    valves: u32,
+) -> graph.MbResult {
+    let ivol: u32 = if sx >= 3u32 && sy >= 3u32 && sz >= 3u32 {
+        (sx - 2u32) * (sy - 2u32) * (sz - 2u32)
+    } else {
+        0u32
+    }
+    graph.MbResult {
+        valid: true,
+        min_x: min_x,
+        min_y: min_y,
+        min_z: min_z,
+        max_x: min_x + (sx - 1u32).to_i32(),
+        max_y: min_y + (sy - 1u32).to_i32(),
+        max_z: min_z + (sz - 1u32).to_i32(),
+        volume: sx * sy * sz,
+        interior_vol: ivol,
+        valve_count: valves,
+        err_code: graph.MB_OK,
+        err_x: 0i32,
+        err_y: 0i32,
+        err_z: 0i32,
+    }
+}
+
+priv fn mmh_select_idx(len: u64, selected_id: u32) -> u64 {
+    if len == 0u64 {
+        return MMH_INDEX_NONE
+    }
+    let idx: u64 = selected_id.to_u64()
+    if idx < len { idx } else { 0u64 }
+}
+
+priv fn mmh_find_machine_idx(pool: MekMachinePool, selected_id: u32, want_factory: bool) -> u64 {
+    let n: u64 = pool.kind.len()
+    if n == 0u64 {
+        return MMH_INDEX_NONE
+    }
+    let sel: u64 = selected_id.to_u64()
+    if sel < n && pool.is_factory[sel] == want_factory {
+        return sel
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if pool.is_factory[i] == want_factory {
+            return i
+        }
+        i += 1u64
+    }
+    if sel < n { sel } else { 0u64 }
+}
+
+priv fn mmh_side_mode_to_kit(mode: SideMode) -> u8 {
+    match mode {
+        .None => kit_vanilla.SIDE_NONE,
+        .Input => kit_vanilla.SIDE_IN,
+        .Output => kit_vanilla.SIDE_OUT,
+        .InputOutput => kit_vanilla.SIDE_BOTH,
+        .Energy => kit_vanilla.SIDE_ENERGY,
+        .Extra => kit_vanilla.SIDE_IN,
+    }
+}
+
+priv fn mmh_side_mode_from_kit(raw: u8) -> SideMode {
+    if raw == kit_vanilla.SIDE_IN {
+        .Input
+    } else if raw == kit_vanilla.SIDE_OUT {
+        .Output
+    } else if raw == kit_vanilla.SIDE_BOTH {
+        .InputOutput
+    } else if raw == kit_vanilla.SIDE_ENERGY {
+        .Energy
+    } else {
+        .None
+    }
+}
+
+priv fn mmh_machine_title(kind: MekMachineKind, is_factory: bool) -> str {
+    if is_factory {
+        return match kind {
+            .EnergizedSmelter => "Smelting Factory",
+            .EnrichmentChamber => "Enriching Factory",
+            .Crusher => "Crushing Factory",
+            .OsmiumCompressor => "Compressing Factory",
+            .Combiner => "Combining Factory",
+            .PurificationChamber => "Purifying Factory",
+            .ChemicalInjectionChamber => "Injecting Factory",
+            .MetallurgicInfuser => "Infusing Factory",
+            .PrecisionSawmill => "Sawing Factory",
+            _ => "Factory",
+        }
+    }
+    match kind {
+        .EnergizedSmelter => "Energized Smelter",
+        .EnrichmentChamber => "Enrichment Chamber",
+        .Crusher => "Crusher",
+        .MetallurgicInfuser => "Metallurgic Infuser",
+        .PurificationChamber => "Purification Chamber",
+        .OsmiumCompressor => "Osmium Compressor",
+        .ChemicalInjectionChamber => "Injection Chamber",
+        .Combiner => "Combiner",
+        .PrecisionSawmill => "Precision Sawmill",
+        .ElectrolyticSeparator => "Electrolytic Separator",
+        .RotaryCondensentrator => "Condensentrator",
+        .ChemicalOxidizer => "Chemical Oxidizer",
+        .ChemicalInfuser => "Chemical Infuser",
+        .ChemicalDissolution => "Dissolution Chamber",
+        .ChemicalWasher => "Chemical Washer",
+        .ChemicalCrystallizer => "Crystallizer",
+        .PressurizedReaction => "PRC",
+        .IsotopicCentrifuge => "Isotopic Centrifuge",
+        .SolarNeutronActivator => "Neutron Activator",
+        .HeatGen => "Heat Generator",
+        .SolarGen => "Solar Generator",
+        .WindGen => "Wind Generator",
+        .BioGen => "Bio-Generator",
+        .GasBurningGen => "Gas-Burning Gen",
+    }
+}
+
+priv fn mmh_chem_color(chem_id: u16, fallback: u32) -> u32 {
+    if lookup_chemical(chem_id) is .Some(meta) {
+        meta.color_rgba
+    } else {
+        fallback
+    }
+}
+
+priv fn mmh_fluid_color(fluid_id: u16, fallback: u32) -> u32 {
+    if lookup_fluid(fluid_id) is .Some(meta) {
+        meta.color_rgba
+    } else {
+        fallback
+    }
+}
+
+priv fn mmh_chem_label(chem_id: u16) -> str {
+    if chem_id == CHEM_REDSTONE {
+        "Redstone"
+    } else if chem_id == CHEM_CARBON {
+        "Carbon"
+    } else if chem_id == CHEM_DIAMOND {
+        "Diamond"
+    } else if chem_id == CHEM_HYDROGEN {
+        "Hydrogen"
+    } else if chem_id == CHEM_OXYGEN {
+        "Oxygen"
+    } else if chem_id == CHEM_SULFURIC_ACID {
+        "Sulfuric Acid"
+    } else if chem_id == CHEM_HYDROGEN_CHLORIDE {
+        "HCl"
+    } else if chem_id == CHEM_ETHENE {
+        "Ethene"
+    } else if chem_id == CHEM_FISSILE_FUEL {
+        "Fissile Fuel"
+    } else {
+        "Chemical"
+    }
+}
+
+priv fn mmh_fluid_label(fluid_id: u16) -> str {
+    if fluid_id == FLUID_WATER {
+        "Water"
+    } else if fluid_id == FLUID_LAVA {
+        "Lava"
+    } else if fluid_id == FLUID_STEAM {
+        "Steam"
+    } else if fluid_id == FLUID_BRINE {
+        "Brine"
+    } else if fluid_id == FLUID_LITHIUM {
+        "Lithium"
+    } else if fluid_id == FLUID_SODIUM {
+        "Sodium"
+    } else if fluid_id == FLUID_SUPERHEATED_SODIUM {
+        "SH Sodium"
+    } else {
+        "Fluid"
+    }
+}
+
+priv fn mmh_lane_progress(lane: FactoryLane, slot: u64) -> f32 {
+    if slot >= 9u64 {
+        return 0.0f32
+    }
+    let dur: i32 = lane.duration[slot]
+    if dur <= 0i32 {
+        return 0.0f32
+    }
+    mmh_clamp_f32(lane.progress[slot].to_f32() / dur.to_f32(), 0.0f32, 1.0f32)
+}
+
+priv fn mmh_qio_entry_before(a: MekQioEntry, b: MekQioEntry, sort_mode: u8, desc: bool) -> bool {
+    let cmp: i32 = if sort_mode == MEK_GUI_SORT_COUNT {
+        if a.amount < b.amount {
+            -1i32
+        } else if a.amount > b.amount {
+            1i32
+        } else if a.item_key < b.item_key {
+            -1i32
+        } else if a.item_key > b.item_key {
+            1i32
+        } else {
+            0i32
+        }
+    } else {
+        if a.item_key < b.item_key {
+            -1i32
+        } else if a.item_key > b.item_key {
+            1i32
+        } else {
+            0i32
+        }
+    }
+    if desc { cmp > 0i32 } else { cmp < 0i32 }
+}
+
+priv fn mmh_sort_qio_entries(mut entries: Vec<MekQioEntry>, sort_mode: u8, desc: bool) {
+    let n: u64 = entries.len()
+    let gap: u64 = n / 2u64
+    while gap > 0u64 {
+        let i: u64 = gap
+        while i < n {
+            let tmp: MekQioEntry = entries[i]
+            let j: u64 = i
+            while j >= gap && mmh_qio_entry_before(tmp, entries[j - gap], sort_mode, desc) {
+                entries[j] = entries[j - gap]
+                j -= gap
+            }
+            entries[j] = tmp
+            i += 1u64
+        }
+        gap = gap / 2u64
+    }
+}
+
+priv fn mmh_fill_qio_entries(ledger: resource.StorageLedger, mut out: Vec<MekQioEntry>) {
+    out.clear()
+    let n: u64 = ledger.keys.len()
+    let i: u64 = 0u64
+    while i < n {
+        let k: u64 = ledger.keys[i]
+        if k != MMH_LEDGER_EMPTY && k != MMH_LEDGER_TOMB {
+            let amt: i64 = ledger.amounts[i]
+            if amt > 0i64 {
+                out.push(MekQioEntry { item_key: k, amount: amt })
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn mmh_qio_capacities(net: storage.StorageNetwork) -> (i64, i64) {
+    let item_cap: i64 = 0i64
+    let type_cap: i64 = 0i64
+    let i: u64 = 0u64
+    while i < net.disks.len() {
+        let d_cap: i64 = net.disks[i].capacity
+        if d_cap > 0i64 {
+            item_cap = thermo.sat_add_i64(item_cap, d_cap)
+        }
+        let d_types: i64 = net.disks[i].max_types.to_i64()
+        if d_types > 0i64 {
+            type_cap = thermo.sat_add_i64(type_cap, d_types)
+        }
+        i += 1u64
+    }
+    (item_cap, type_cap)
+}
+
+priv fn mmh_build_machine_view(st: MekModState, idx: u64) -> MekMachineView {
+    if idx == MMH_INDEX_NONE {
+        return MekMachineView {
+            title: "Machine",
+            input_key: 0u64,
+            input_amount: 0i64,
+            extra_key: 0u64,
+            extra_amount: 0i64,
+            output_key: 0u64,
+            output_amount: 0i64,
+            progress01: 0.0f32,
+            tank_label: "Tank",
+            tank_amount: 0i64,
+            tank_cap: 10_000i64,
+            tank_color_rgba: 0x3B82F6FFu32,
+            tank_is_fluid: true,
+            energy: 0i64,
+            energy_cap: 20_000i64,
+            side_modes: [kit_vanilla.SIDE_NONE; 6],
+            redstone_mode: st.ui.machine_redstone_mode,
+            side_config_open: st.ui.machine_side_config_open,
+            upgrades_open: st.ui.machine_upgrades_open,
+            speed_upgrades: 0u8,
+            energy_upgrades: 0u8,
+            muffling_upgrades: 0u8,
+        }
+    }
+    let in_s: resource.ResourceStack = resource.Inventory.get(st.machines.input_inv[idx], 0u64)
+    let ex_s: resource.ResourceStack = resource.Inventory.get(st.machines.input_inv[idx], 1u64)
+    let out_s: resource.ResourceStack = resource.Inventory.get(st.machines.output_inv[idx], 0u64)
+    let cfg: u32 = st.machines.side_cfg[idx]
+    let sides: [u8; 6] = [
+        mmh_side_mode_to_kit(get_side_mode(cfg, 0u8)),
+        mmh_side_mode_to_kit(get_side_mode(cfg, 1u8)),
+        mmh_side_mode_to_kit(get_side_mode(cfg, 2u8)),
+        mmh_side_mode_to_kit(get_side_mode(cfg, 3u8)),
+        mmh_side_mode_to_kit(get_side_mode(cfg, 4u8)),
+        mmh_side_mode_to_kit(get_side_mode(cfg, 5u8)),
+    ]
+    let ck: u64 = st.machines.chem_in_key[idx]
+    let ca: i64 = st.machines.chem_in_mb[idx]
+    let fk: u64 = st.machines.fluid_in_key[idx]
+    let fa: i64 = st.machines.fluid_in_mb[idx]
+    let (t_lbl, t_amt, t_cap, t_col): (str, i64, i64, u32) = if ck != 0u64 || ca > 0i64 {
+        let cid: u16 = resource.key_id(resource.key_from_bits(ck)).to_u16()
+        (mmh_chem_label(cid), ca, st.machines.chem_in_cap[idx], mmh_chem_color(cid, MMH_COLOR_REDSTONE))
+    } else if fk != 0u64 || fa > 0i64 {
+        let fid: u16 = resource.key_id(resource.key_from_bits(fk)).to_u16()
+        (mmh_fluid_label(fid), fa, st.machines.fluid_in_cap[idx], mmh_fluid_color(fid, 0x3B82F6FFu32))
+    } else {
+        ("Tank", 0i64, st.machines.chem_in_cap[idx], 0x3B82F6FFu32)
+    }
+    let upg: UpgradeCounts = st.machines.upgrades[idx]
+    MekMachineView {
+        title: mmh_machine_title(st.machines.kind[idx], st.machines.is_factory[idx]),
+        input_key: in_s.key.bits,
+        input_amount: in_s.amount,
+        extra_key: ex_s.key.bits,
+        extra_amount: ex_s.amount,
+        output_key: out_s.key.bits,
+        output_amount: out_s.amount,
+        progress01: mmh_lane_progress(st.machines.lanes[idx], 0u64),
+        tank_label: t_lbl,
+        tank_amount: t_amt,
+        tank_cap: t_cap,
+        tank_color_rgba: t_col,
+        tank_is_fluid: true,
+        energy: st.machines.energy[idx],
+        energy_cap: st.machines.energy_cap[idx],
+        side_modes: sides,
+        redstone_mode: st.ui.machine_redstone_mode,
+        side_config_open: st.ui.machine_side_config_open,
+        upgrades_open: st.ui.machine_upgrades_open,
+        speed_upgrades: upg.speed,
+        energy_upgrades: upg.energy,
+        muffling_upgrades: upg.muffling,
+    }
+}
+
+priv fn mmh_build_factory_view(st: MekModState, idx: u64) -> MekFactoryView {
+    let in_k: [u64; 9] = [0u64; 9]
+    let in_a: [i64; 9] = [0i64; 9]
+    let out_k: [u64; 9] = [0u64; 9]
+    let out_a: [i64; 9] = [0i64; 9]
+    let prog: [f32; 9] = [0.0f32; 9]
+    if idx == MMH_INDEX_NONE {
+        return MekFactoryView {
+            title: "Factory",
+            lanes: 3u8,
+            input_keys: in_k,
+            input_amounts: in_a,
+            output_keys: out_k,
+            output_amounts: out_a,
+            lane_progress01: prog,
+            extra_key: 0u64,
+            extra_amount: 0i64,
+            energy: 0i64,
+            energy_cap: 60_000i64,
+            auto_sort: false,
+            redstone_mode: st.ui.factory_redstone_mode,
+        }
+    }
+    let i: u64 = 0u64
+    while i < 9u64 {
+        let is_s: resource.ResourceStack = resource.Inventory.get(st.machines.input_inv[idx], i)
+        let os_s: resource.ResourceStack = resource.Inventory.get(st.machines.output_inv[idx], i)
+        in_k[i] = is_s.key.bits
+        in_a[i] = is_s.amount
+        out_k[i] = os_s.key.bits
+        out_a[i] = os_s.amount
+        prog[i] = mmh_lane_progress(st.machines.lanes[idx], i)
+        i += 1u64
+    }
+    let lane_n: u8 = mek_gui_normalize_lanes(MekMachinePool.lane_count(st.machines, idx))
+    MekFactoryView {
+        title: mmh_machine_title(st.machines.kind[idx], true),
+        lanes: lane_n,
+        input_keys: in_k,
+        input_amounts: in_a,
+        output_keys: out_k,
+        output_amounts: out_a,
+        lane_progress01: prog,
+        extra_key: 0u64,
+        extra_amount: 0i64,
+        energy: st.machines.energy[idx],
+        energy_cap: st.machines.energy_cap[idx],
+        auto_sort: st.machines.auto_sort[idx],
+        redstone_mode: st.ui.factory_redstone_mode,
+    }
+}
+
+priv fn mmh_build_fission_view(st: MekModState, idx: u64) -> MekReactorView {
+    let v: MekReactorView = MekReactorView.empty("Fission Reactor")
+    v.show_celsius = st.temp_celsius
+    if idx == MMH_INDEX_NONE {
+        v.coolant_label = "Water"
+        v.heated_label = "Steam"
+        return v
+    }
+    let f: FissionWrap = st.multiblocks.fissions[idx]
+    v.active = f.inner.active
+    v.scrammed = f.inner.scram
+    v.casing_temp_mk = f.inner.temp_mk
+    v.burn_rate_mb_t = f.inner.burn_rate_target.to_f32() / MMH_DROPLETS_PER_MB_F32
+    v.max_burn_rate_mb_t = FissionWrap.max_burn_rate(f).to_f32() / MMH_DROPLETS_PER_MB_F32
+    if f.inner.coolant_kind == thermo.COOLANT_SODIUM {
+        v.coolant_label = "Sodium"
+        v.heated_label = "SH Sodium"
+        v.coolant_color_rgba = mmh_fluid_color(FLUID_SODIUM, 0u32)
+        v.heated_color_rgba = mmh_fluid_color(FLUID_SUPERHEATED_SODIUM, 0u32)
+    } else {
+        v.coolant_label = "Water"
+        v.heated_label = "Steam"
+    }
+    v.coolant_amount = mmh_droplets_to_mb(f.inner.coolant)
+    v.coolant_cap = mmh_droplets_to_mb(f.inner.coolant_cap)
+    v.heated_amount = mmh_droplets_to_mb(f.inner.heated_coolant)
+    v.heated_cap = mmh_droplets_to_mb(f.inner.heated_cap)
+    v.fuel_amount = mmh_droplets_to_mb(f.inner.fuel)
+    v.fuel_cap = mmh_droplets_to_mb(f.fuel_cap)
+    v.waste_amount = mmh_droplets_to_mb(f.inner.waste)
+    v.waste_cap = mmh_droplets_to_mb(f.inner.waste_cap)
+    v.damage_pct = mmh_clamp_f32(f.inner.damage_bps.to_f32() / 100.0f32, 0.0f32, 100.0f32)
+    v
+}
+
+priv fn mmh_build_turbine_view(st: MekModState, idx: u64) -> MekTurbineView {
+    if idx == MMH_INDEX_NONE {
+        return MekTurbineView {
+            title: "Industrial Turbine",
+            steam_amount: 0i64,
+            steam_cap: 100_000i64,
+            energy: 0i64,
+            energy_cap: 16_000_000i64,
+            rpm: 0i64,
+            max_rpm: MMH_TURBINE_MAX_RPM,
+            energy_per_tick: 0i64,
+            flow_rate_mb_t: 0i64,
+            max_flow_rate_mb_t: 0i64,
+            vent_mode: st.ui.turbine_vent_mode,
+            blades: 0u32,
+            coils: 0u32,
+            vents: 0u32,
+        }
+    }
+    let t: TurbineWrap = st.multiblocks.turbines[idx]
+    let disp_flow: i64 = thermo.sat_mul_i64(t.inner.dispersers.to_i64(), MMH_TURBINE_FLOW_PER_PART)
+    let vent_flow: i64 = thermo.sat_mul_i64(t.inner.vents.to_i64(), MMH_TURBINE_FLOW_PER_PART)
+    let base_flow: i64 = if disp_flow < vent_flow { disp_flow } else { vent_flow }
+    let vent_mode: u8 = if st.ui.turbine_vent_mode == MEK_GUI_VENT_IDLE && t.inner.vent_excess {
+        MEK_GUI_VENT_DUMP_EXCESS
+    } else if st.ui.turbine_vent_mode < MEK_GUI_VENT_MODE_COUNT {
+        st.ui.turbine_vent_mode
+    } else {
+        MEK_GUI_VENT_IDLE
+    }
+    MekTurbineView {
+        title: "Industrial Turbine",
+        steam_amount: mmh_droplets_to_mb(t.inner.steam),
+        steam_cap: mmh_droplets_to_mb(t.inner.steam_cap),
+        energy: t.stored_energy,
+        energy_cap: t.energy_cap,
+        rpm: t.inner.rpm,
+        max_rpm: MMH_TURBINE_MAX_RPM,
+        energy_per_tick: t.inner.energy_per_tick,
+        flow_rate_mb_t: mmh_droplets_to_mb(t.inner.last_steam_used),
+        max_flow_rate_mb_t: mmh_droplets_to_mb(base_flow),
+        vent_mode: vent_mode,
+        blades: t.inner.blades,
+        coils: t.inner.coils,
+        vents: t.inner.vents,
+    }
+}
+
+priv fn mmh_build_fusion_view(st: MekModState, idx: u64) -> MekReactorView {
+    let v: MekReactorView = MekReactorView.empty("Fusion Reactor")
+    v.show_celsius = st.temp_celsius
+    if idx == MMH_INDEX_NONE {
+        return v
+    }
+    let f: FusionReactor = st.multiblocks.fusions[idx]
+    v.ignited = f.ignited
+    v.active = f.ignited
+    v.plasma_temp_mk = f.plasma_temp_mk
+    v.casing_temp_mk = f.case_temp_mk
+    v.injection_rate = f.injection_rate
+    v.deuterium_amount = mmh_droplets_to_mb(f.deuterium)
+    v.deuterium_cap = mmh_droplets_to_mb(f.fuel_cap)
+    v.tritium_amount = mmh_droplets_to_mb(f.tritium)
+    v.tritium_cap = mmh_droplets_to_mb(f.fuel_cap)
+    v.dt_fuel_amount = mmh_droplets_to_mb(f.dt_fuel)
+    v.dt_fuel_cap = mmh_droplets_to_mb(f.fuel_cap)
+    v.water_amount = mmh_droplets_to_mb(f.water)
+    v.water_cap = mmh_droplets_to_mb(f.water_cap)
+    v.steam_amount = mmh_droplets_to_mb(f.steam)
+    v.steam_cap = mmh_droplets_to_mb(f.steam_cap)
+    v.energy = f.energy
+    v.energy_cap = f.energy_cap
+    v
+}
+
+priv fn mmh_build_miner_view(st: MekModState, idx: u64) -> MekMinerView {
+    if idx == MMH_INDEX_NONE {
+        return MekMinerView {
+            title: "Digital Miner",
+            running: false,
+            mined_count: 0i64,
+            to_mine_count: 0i64,
+            radius: 1u8,
+            min_y: 0i32,
+            max_y: 64i32,
+            radius_text: "",
+            min_y_text: "",
+            max_y_text: "",
+            silk_touch: false,
+            inverse_mode: false,
+            auto_pull: false,
+            auto_eject: false,
+            energy: 0i64,
+            energy_cap: 1_000_000i64,
+            energy_per_tick: 0i64,
+            redstone_mode: st.ui.miner_redstone_mode,
+            filter_scroll_y: st.ui.miner_filter_scroll_y,
+            selected_filter: st.ui.miner_selected_filter,
+        }
+    }
+    MekMinerView {
+        title: "Digital Miner",
+        running: st.miners[idx].running,
+        mined_count: mmh_u64_to_i64_sat(st.miners[idx].mined_count),
+        to_mine_count: mmh_u64_to_i64_sat(st.miners[idx].found_queue.len()),
+        radius: st.miners[idx].config.radius,
+        min_y: st.miners[idx].config.min_y.to_i32(),
+        max_y: st.miners[idx].config.max_y.to_i32(),
+        radius_text: "",
+        min_y_text: "",
+        max_y_text: "",
+        silk_touch: st.miners[idx].config.silk_touch,
+        inverse_mode: st.miners[idx].config.inverse_mode,
+        auto_pull: st.miners[idx].config.auto_pull,
+        auto_eject: st.miners[idx].config.auto_eject,
+        energy: st.miners[idx].energy,
+        energy_cap: st.miners[idx].energy_cap,
+        energy_per_tick: miner_energy_per_block(st.miners[idx].config, st.miners[idx].upgrades),
+        redstone_mode: st.ui.miner_redstone_mode,
+        filter_scroll_y: st.ui.miner_filter_scroll_y,
+        selected_filter: st.ui.miner_selected_filter,
+    }
+}
+
+priv fn mmh_render_qio(mut st: MekModState, mut ctx: ui.UiContext, th: kit_vanilla.VanillaTheme) {
+    let fidx: u64 = mmh_select_idx(st.qio.keys.len(), st.ui.qio_selected_freq)
+    let freq_name: str = ""
+    let freq_public: bool = false
+    let item_count: i64 = 0i64
+    let item_cap: i64 = 0i64
+    let type_count: i64 = 0i64
+    let type_cap: i64 = 0i64
+    if fidx != MMH_INDEX_NONE {
+        freq_public = st.qio.keys[fidx].is_public
+        freq_name = if fidx < st.ui.qio_freq_names.len() {
+            st.ui.qio_freq_names[fidx].clone()
+        } else {
+            "Freq"
+        }
+        item_count = storage.StorageNetwork.total_amount(st.qio.networks[fidx])
+        type_count = mmh_u64_to_i64_sat(storage.StorageNetwork.unique_count(st.qio.networks[fidx]))
+        let (ic, tc): (i64, i64) = mmh_qio_capacities(st.qio.networks[fidx])
+        item_cap = ic
+        type_cap = tc
+        mmh_fill_qio_entries(st.qio.networks[fidx].view, mut st.ui.qio_entry_scratch)
+        mmh_sort_qio_entries(mut st.ui.qio_entry_scratch, st.ui.qio_sort_mode, st.ui.qio_sort_desc)
+    } else {
+        st.ui.qio_entry_scratch.clear()
+    }
+    let view: MekQioView = MekQioView {
+        title: "QIO Dashboard",
+        search_query: st.ui.qio_search_query.clone(),
+        frequency: move freq_name,
+        frequency_public: freq_public,
+        scroll_y: st.ui.qio_scroll_y,
+        item_count: item_count,
+        item_capacity: item_cap,
+        type_count: type_count,
+        type_capacity: type_cap,
+        sort_mode: st.ui.qio_sort_mode,
+        sort_desc: st.ui.qio_sort_desc,
+        freq_dropdown_open: st.ui.qio_freq_dropdown_open,
+        virtual_total: 0u32,
+    }
+    let act: MekQioAction = render_qio_gui(
+        mut ctx,
+        th,
+        view,
+        st.ui.qio_entry_scratch.view_of(),
+        st.ui.qio_freq_names.view_of(),
+        st.ui.player_inv_keys,
+        st.ui.player_inv_amounts,
+    )
+    if act.search_clear_clicked {
+        st.ui.qio_search_query = ""
+    }
+    if act.freq_toggle_clicked {
+        st.ui.qio_freq_dropdown_open = !st.ui.qio_freq_dropdown_open
+    }
+    if act.selected_freq >= 0i32 {
+        let pick: u64 = act.selected_freq.to_u64()
+        if pick < st.qio.keys.len() {
+            st.ui.qio_selected_freq = pick.to_u32()
+            st.ui.qio_freq_dropdown_open = false
+        }
+    }
+    st.ui.qio_sort_mode = act.sort_mode
+    st.ui.qio_sort_desc = act.sort_desc
+    st.ui.qio_scroll_y = act.scroll_y
+}
+
+/// Creates a new empty `MekModState` with no active screen (`active_screen == .None`).
+pub fn MekModState.new() -> MekModState {
+    MekModState {
+        machines: MekMachinePool.new(),
+        recipes: craft.RecipeIndex.new(),
+        env: MekEnv.default(),
+        transmitters: TransmitterGrid.new(0u64),
+        transit: TransitRing.new(0u32),
+        transit_arrivals: Vec.new<TransitArrival>(),
+        mb_pool: MekMbPool.new(),
+        multiblocks: MultiblockSnapshot.new(),
+        radiation: thermo.RadiationField.new(),
+        miners: Vec.new<MinerState>(),
+        qio: QioManager.new(),
+        qio_arrays: Vec.new<QioDriveArray>(),
+        assemblicators: Vec.new<FormulaicAssemblicator>(),
+        robits: Vec.new<RobitState>(),
+        teleporters: TeleporterRegistry.new(),
+        active_screen: .None,
+        selected_id: 0u32,
+        temp_celsius: false,
+        dark: false,
+        tick: 0u64,
+        ui: MekUiState.new(),
+    }
+}
+
+/// Creates a populated deterministic `MekModState` ready to exercise `on_server_tick`
+/// and all seven `kit_vanilla` screens in `on_hud_2d`.
+pub fn MekModState.with_demo() -> MekModState {
+    let st: MekModState = MekModState.new()
+    st.transmitters = TransmitterGrid.new(8u64)
+    st.transit = TransitRing.new(16u32)
+    st.transit_arrivals = Vec.with_capacity<TransitArrival>(16u64)
+    st.ui.qio_entry_scratch = Vec.with_capacity<MekQioEntry>(16u64)
+    st.env.is_day = true
+    st.env.sky_visible = true
+    st.env.rain_pct = 0u8
+
+    register_ore_5x_recipes(mut st.recipes, osmium_chain_keys())
+    craft.RecipeIndex.build(mut st.recipes)
+
+    // Machine 0: single Metallurgic Infuser.
+    let m0: u64 = MekMachinePool.add_machine(mut st.machines, .MetallurgicInfuser, .Basic, false, 0i32, 64i32, 0i32)
+    let upg: UpgradeCounts = UpgradeCounts.none()
+    upg.speed = 4u8
+    upg.energy = 4u8
+    MekMachinePool.set_upgrades(mut st.machines, m0, upg)
+    let _e0: i64 = MekMachinePool.insert_energy(mut st.machines, m0, 12_000i64)
+    let _c0: i64 = MekMachinePool.insert_chem_in(mut st.machines, m0, chemical_key(CHEM_REDSTONE).bits, 400i64)
+    let scfg: u32 = set_side_mode(0u32, 0u8, .Input)
+    scfg = set_side_mode(scfg, 3u8, .Output)
+    scfg = set_side_mode(scfg, 4u8, .Energy)
+    scfg = set_side_mode(scfg, 5u8, .InputOutput)
+    st.machines.side_cfg[m0] = scfg
+    let in0: resource.Inventory = st.machines.input_inv[m0].clone()
+    resource.Inventory.set(mut in0, 0u64, resource.ResourceStack { key: item_key(101u32), amount: 32i64 })
+    resource.Inventory.set(mut in0, 1u64, resource.ResourceStack { key: item_key(202u32), amount: 16i64 })
+    st.machines.input_inv[m0] = move in0
+    let out0: resource.Inventory = st.machines.output_inv[m0].clone()
+    resource.Inventory.set(mut out0, 0u64, resource.ResourceStack { key: item_key(303u32), amount: 8i64 })
+    st.machines.output_inv[m0] = move out0
+    let l0: FactoryLane = st.machines.lanes[m0]
+    l0.progress[0u64] = 90i32
+    l0.duration[0u64] = 200i32
+    st.machines.lanes[m0] = l0
+
+    // Machine 1: Advanced Smelting Factory (5 lanes).
+    let m1: u64 = MekMachinePool.add_machine(mut st.machines, .EnergizedSmelter, .Advanced, true, 2i32, 64i32, 0i32)
+    let _e1: i64 = MekMachinePool.insert_energy(mut st.machines, m1, 64_000i64)
+    st.machines.auto_sort[m1] = true
+    let in1: resource.Inventory = st.machines.input_inv[m1].clone()
+    let out1: resource.Inventory = st.machines.output_inv[m1].clone()
+    let l1: FactoryLane = st.machines.lanes[m1]
+    let in_amts: [i64; 5] = [64i64, 32i64, 16i64, 8i64, 4i64]
+    let out_amts: [i64; 5] = [16i64, 8i64, 4i64, 2i64, 1i64]
+    let progs: [i32; 5] = [40i32, 80i32, 120i32, 160i32, 190i32]
+    let li: u64 = 0u64
+    while li < 5u64 {
+        resource.Inventory.set(mut in1, li, resource.ResourceStack { key: item_key((li + 1u64).to_u32()), amount: in_amts[li] })
+        resource.Inventory.set(mut out1, li, resource.ResourceStack { key: item_key((li + 11u64).to_u32()), amount: out_amts[li] })
+        l1.progress[li] = progs[li]
+        l1.duration[li] = 200i32
+        li += 1u64
+    }
+    st.machines.input_inv[m1] = move in1
+    st.machines.output_inv[m1] = move out1
+    st.machines.lanes[m1] = l1
+
+    // Machine 2: Solar Generator (exercises generator stepping under daylight).
+    let _m2: u64 = MekMachinePool.add_machine(mut st.machines, .SolarGen, .Basic, false, 4i32, 64i32, 0i32)
+
+    // Fission Reactor (3x4x3, water-cooled, active).
+    let fis_res: graph.MbResult = mmh_make_mb_res(10i32, 64i32, 0i32, 3u32, 4u32, 3u32, 4u32)
+    let fis: FissionWrap = FissionWrap.new(0i32, fis_res, 2u32, 2u32, thermo.COOLANT_WATER)
+    let _fc: i64 = FissionWrap.insert_coolant(mut fis, 80_000i64 * MMH_DROPLETS_PER_MB)
+    let _ff: i64 = FissionWrap.insert_fuel(mut fis, 5_000i64 * MMH_DROPLETS_PER_MB)
+    FissionWrap.set_burn_rate(mut fis, 4i64 * MMH_DROPLETS_PER_MB)
+    let _fa: bool = FissionWrap.set_active(mut fis, true)
+    st.multiblocks.fissions.push(fis)
+
+    // Industrial Turbine (5x5x5, steam-fed, dump excess).
+    let tur_res: graph.MbResult = mmh_make_mb_res(20i32, 64i32, 0i32, 5u32, 5u32, 5u32, 4u32)
+    let tur: TurbineWrap = TurbineWrap.new(0i32, tur_res, 8u32, 4u32, 16u32, 8u32, 2u32)
+    let _ts: i64 = TurbineWrap.insert_steam(mut tur, 500_000i64 * MMH_DROPLETS_PER_MB)
+    TurbineWrap.set_vent_excess(mut tur, true)
+    st.ui.turbine_vent_mode = MEK_GUI_VENT_DUMP_EXCESS
+    st.multiblocks.turbines.push(tur)
+
+    // Fusion Reactor (5x5x5, ignited).
+    let fus_res: graph.MbResult = mmh_make_mb_res(30i32, 64i32, 0i32, 5u32, 5u32, 5u32, 3u32)
+    let fus: FusionReactor = FusionReactor.new(0i32, fus_res)
+    FusionReactor.set_injection_rate(mut fus, 16u8)
+    let _fdt: i64 = FusionReactor.insert_dt_fuel(mut fus, 500i64 * MMH_DROPLETS_PER_MB)
+    let _fd: i64 = FusionReactor.insert_deuterium(mut fus, 200i64 * MMH_DROPLETS_PER_MB)
+    let _ft: i64 = FusionReactor.insert_tritium(mut fus, 200i64 * MMH_DROPLETS_PER_MB)
+    let _fw: i64 = FusionReactor.insert_water(mut fus, 10_000i64 * MMH_DROPLETS_PER_MB)
+    let _fh: bool = FusionReactor.load_hohlraum(mut fus)
+    let _fl: i64 = FusionReactor.receive_laser_j(mut fus, FUSION_IGNITION_LASER_J)
+    let _fi: bool = FusionReactor.try_ignite(mut fus)
+    st.multiblocks.fusions.push(fus)
+
+    // Digital Miner.
+    let mcfg: MinerConfig = MinerConfig.default()
+    mcfg.radius = 16u8
+    mcfg.min_y = -64i16
+    mcfg.max_y = 128i16
+    mcfg.auto_pull = true
+    mcfg.auto_eject = true
+    MinerConfig.add_filter(mut mcfg, 1u32)
+    let miner: MinerState = MinerState.new(move mcfg)
+    miner.running = true
+    miner.energy = 150_000i64
+    miner.mined_count = 1_240u64
+    miner.found_queue.push(pack_block_pos(1i32, 12i32, 1i32))
+    miner.found_queue.push(pack_block_pos(2i32, 12i32, 1i32))
+    st.miners.push(move miner)
+    st.ui.miner_filter_labels.push("Tag: ores")
+
+    // QIO Manager with public "Main" and private "Ore" frequencies.
+    let main_key: QioFreqKey = QioFreqKey.public(qio_hash_name("Main"))
+    let ore_key: QioFreqKey = QioFreqKey.private(qio_hash_name("Ore"), 1u64, 2u64)
+    let _q0: u64 = QioManager.get_or_create_freq(mut st.qio, main_key)
+    let _q1: u64 = QioManager.get_or_create_freq(mut st.qio, ore_key)
+    let drive: storage.StorageDisk = qio_new_drive(.Base, 1u64, 1u64)
+    let _md: u32 = QioManager.mount_drive(mut st.qio, main_key, move drive)
+    let _qi0: i64 = QioManager.insert(mut st.qio, main_key, item_key(1u32), 4_096i64, false)
+    let _qi1: i64 = QioManager.insert(mut st.qio, main_key, item_key(2u32), 1_024i64, false)
+    let _qi2: i64 = QioManager.insert(mut st.qio, main_key, item_key(3u32), 256i64, false)
+    st.ui.qio_freq_names.push("Main")
+    st.ui.qio_freq_names.push("Ore")
+    st.ui.qio_sort_mode = MEK_GUI_SORT_COUNT
+    st.ui.qio_sort_desc = true
+
+    st
+}
+
+/// Opens `scr` as the active Mekanism screen rendered by `on_hud_2d`.
+pub fn open_screen(mut st: MekModState, scr: MekActiveScreen) {
+    st.active_screen = scr
+}
+
+/// Closes the active Mekanism screen and dismisses any open frequency popover.
+pub fn close_screen(mut st: MekModState) {
+    st.active_screen = .None
+    st.ui.qio_freq_dropdown_open = false
+}
+
+/// Advances all unified Mekanism server-side subsystems by one deterministic tick.
+pub fn on_server_tick(mut st: MekModState) {
+    st.tick = st.tick + 1u64
+    st.env.world_tick = st.tick
+
+    let _rebuilt: bool = TransmitterGrid.rebuild_if_dirty(mut st.transmitters)
+    st.transit_arrivals.clear()
+    if st.transit.capacity > 0u32 && st.transit.active_count > 0u32 {
+        TransitRing.step_all_colored(
+            mut st.transit,
+            TRANSIT_Q16_ONE,
+            st.transmitters.node_color.view_of(),
+            mut st.transit_arrivals,
+            st.transmitters.gm,
+        )
+    }
+
+    step_all(mut st.machines, st.recipes, st.env)
+
+    let mi: u64 = 0u64
+    while mi < st.multiblocks.matrices.len() {
+        let mat: InductionMatrix = st.multiblocks.matrices[mi]
+        InductionMatrix.begin_tick(mut mat)
+        st.multiblocks.matrices[mi] = mat
+        mi += 1u64
+    }
+
+    let fi: u64 = 0u64
+    while fi < st.multiblocks.fissions.len() {
+        let fis: FissionWrap = st.multiblocks.fissions[fi]
+        let _lo: FissionLogicOut = FissionWrap.step(mut fis, mut st.radiation)
+        st.multiblocks.fissions[fi] = fis
+        fi += 1u64
+    }
+
+    let bi: u64 = 0u64
+    while bi < st.multiblocks.boilers.len() {
+        let b: BoilerWrap = st.multiblocks.boilers[bi]
+        let _bs: i64 = BoilerWrap.step(mut b)
+        st.multiblocks.boilers[bi] = b
+        bi += 1u64
+    }
+
+    let ti: u64 = 0u64
+    while ti < st.multiblocks.turbines.len() {
+        let t: TurbineWrap = st.multiblocks.turbines[ti]
+        let _te: i64 = TurbineWrap.step(mut t)
+        st.multiblocks.turbines[ti] = t
+        ti += 1u64
+    }
+
+    let ei: u64 = 0u64
+    while ei < st.multiblocks.evaps.len() {
+        let ev: EvapWrap = st.multiblocks.evaps[ei]
+        let _eo: i64 = EvapWrap.step(mut ev, st.env.is_day)
+        st.multiblocks.evaps[ei] = ev
+        ei += 1u64
+    }
+
+    let ui_i: u64 = 0u64
+    while ui_i < st.multiblocks.fusions.len() {
+        let fus: FusionReactor = st.multiblocks.fusions[ui_i]
+        let _fe: i64 = FusionReactor.step(mut fus)
+        st.multiblocks.fusions[ui_i] = fus
+        ui_i += 1u64
+    }
+
+    let si: u64 = 0u64
+    while si < st.multiblocks.sps_list.len() {
+        let sps: Sps = st.multiblocks.sps_list[si]
+        let _sa: i64 = Sps.step(mut sps)
+        st.multiblocks.sps_list[si] = sps
+        si += 1u64
+    }
+
+    let wi: u64 = 0u64
+    while wi < st.multiblocks.barrels.len() {
+        let wb: WasteBarrel = st.multiblocks.barrels[wi]
+        let _wd: i64 = WasteBarrel.step(mut wb, 1u32)
+        st.multiblocks.barrels[wi] = wb
+        wi += 1u64
+    }
+
+    if st.tick % MMH_RAD_DECAY_INTERVAL == 0u64 {
+        thermo.RadiationField.step_decay(mut st.radiation, MMH_RAD_KEEP_PPM, 1u32)
+        thermo.RadiationField.decay_entities(mut st.radiation, MMH_RAD_KEEP_PPM, 1u32)
+    }
+
+    let di: u64 = 0u64
+    while di < st.miners.len() {
+        begin_miner_tick(mut st.miners[di])
+        di += 1u64
+    }
+
+    let ai_i: u64 = 0u64
+    while ai_i < st.assemblicators.len() {
+        let _ac: bool = FormulaicAssemblicator.step(mut st.assemblicators[ai_i], st.recipes)
+        ai_i += 1u64
+    }
+}
+
+/// Runs one client-side tick, closing the active Mekanism screen when `KEY_ESCAPE` is tapped.
+pub fn on_client_tick(mut st: MekModState) needs { marrow.Host } {
+    if st.active_screen != .None && marrow.Host.tapped(marrow.KEY_ESCAPE) {
+        close_screen(mut st)
+    }
+}
+
+/// Dispatches the active Mekanism `kit_vanilla` screen onto `ctx` from `st` and writes
+/// widget interactions back into `st`. Emits `0` instances when `active_screen == .None`.
+pub fn on_hud_2d(mut st: MekModState, mut ctx: ui.UiContext) {
+    if st.active_screen == .None {
+        return
+    }
+    if ctx.owner_mod.len() == 0u64 {
+        ui.set_owner_mod(mut ctx, "mekanism")
+    }
+    let th: kit_vanilla.VanillaTheme = if st.dark {
+        kit_vanilla.VanillaTheme.dark()
+    } else {
+        kit_vanilla.VanillaTheme.light()
+    }
+    match st.active_screen {
+        .None => {},
+        .Machine => {
+            let idx: u64 = mmh_find_machine_idx(st.machines, st.selected_id, false)
+            let view: MekMachineView = mmh_build_machine_view(st, idx)
+            let act: MekMachineAction = render_machine_gui(
+                mut ctx,
+                th,
+                view,
+                st.ui.player_inv_keys,
+                st.ui.player_inv_amounts,
+            )
+            if act.side_tab_clicked {
+                st.ui.machine_side_config_open = !st.ui.machine_side_config_open
+            }
+            if act.upgrade_tab_clicked {
+                st.ui.machine_upgrades_open = !st.ui.machine_upgrades_open
+            }
+            if act.redstone_clicked {
+                st.ui.machine_redstone_mode = act.redstone_mode
+            }
+            if idx != MMH_INDEX_NONE && act.clicked_side_face >= 0i32 && act.clicked_side_face < 6i32 {
+                let face: u8 = act.clicked_side_face.to_u8()
+                st.machines.side_cfg[idx] = set_side_mode(
+                    st.machines.side_cfg[idx],
+                    face,
+                    mmh_side_mode_from_kit(act.next_side_mode),
+                )
+            }
+        },
+        .Factory => {
+            let idx: u64 = mmh_find_machine_idx(st.machines, st.selected_id, true)
+            let view: MekFactoryView = mmh_build_factory_view(st, idx)
+            let act: MekFactoryAction = render_factory_gui(
+                mut ctx,
+                th,
+                view,
+                st.ui.player_inv_keys,
+                st.ui.player_inv_amounts,
+            )
+            if idx != MMH_INDEX_NONE && act.auto_sort_changed {
+                st.machines.auto_sort[idx] = act.auto_sort
+            }
+            st.ui.factory_redstone_mode = act.redstone_mode
+        },
+        .Fission => {
+            let idx: u64 = mmh_select_idx(st.multiblocks.fissions.len(), st.selected_id)
+            let view: MekReactorView = mmh_build_fission_view(st, idx)
+            let act: MekReactorAction = render_fission_gui(mut ctx, th, view)
+            if act.temp_unit_clicked {
+                st.temp_celsius = act.show_celsius
+            }
+            if idx != MMH_INDEX_NONE {
+                let fis: FissionWrap = st.multiblocks.fissions[idx]
+                if act.burn_rate_changed {
+                    let rate_mb: f32 = mmh_clamp_f32(act.burn_rate_mb_t, 0.0f32, 1_000_000.0f32)
+                    let rate_drop: i64 = std.f32.round(rate_mb * MMH_DROPLETS_PER_MB_F32).to_i64()
+                    FissionWrap.set_burn_rate(mut fis, rate_drop)
+                }
+                if act.scram_clicked {
+                    FissionWrap.trigger_scram(mut fis)
+                } else if act.activate_clicked {
+                    if fis.inner.scram {
+                        FissionWrap.reset_scram(mut fis)
+                    }
+                    let _ok: bool = FissionWrap.set_active(mut fis, true)
+                }
+                st.multiblocks.fissions[idx] = fis
+            }
+        },
+        .Turbine => {
+            let idx: u64 = mmh_select_idx(st.multiblocks.turbines.len(), st.selected_id)
+            let view: MekTurbineView = mmh_build_turbine_view(st, idx)
+            let act: MekTurbineAction = render_turbine_gui(mut ctx, th, view)
+            if act.vent_clicked {
+                st.ui.turbine_vent_mode = act.vent_mode
+                if idx != MMH_INDEX_NONE {
+                    let tur: TurbineWrap = st.multiblocks.turbines[idx]
+                    TurbineWrap.set_vent_excess(mut tur, act.vent_mode != MEK_GUI_VENT_IDLE)
+                    st.multiblocks.turbines[idx] = tur
+                }
+            }
+        },
+        .Fusion => {
+            let idx: u64 = mmh_select_idx(st.multiblocks.fusions.len(), st.selected_id)
+            let view: MekReactorView = mmh_build_fusion_view(st, idx)
+            let act: MekFusionAction = render_fusion_gui(mut ctx, th, view)
+            if act.temp_unit_clicked {
+                st.temp_celsius = act.show_celsius
+            }
+            if idx != MMH_INDEX_NONE && act.injection_rate_changed {
+                let fus: FusionReactor = st.multiblocks.fusions[idx]
+                FusionReactor.set_injection_rate(mut fus, act.injection_rate)
+                st.multiblocks.fusions[idx] = fus
+            }
+        },
+        .Miner => {
+            let idx: u64 = mmh_select_idx(st.miners.len(), st.selected_id)
+            let view: MekMinerView = mmh_build_miner_view(st, idx)
+            let act: MekMinerAction = render_miner_gui(
+                mut ctx,
+                th,
+                view,
+                st.ui.miner_filter_labels.view_of(),
+            )
+            st.ui.miner_redstone_mode = act.redstone_mode
+            st.ui.miner_filter_scroll_y = act.filter_scroll_y
+            if act.clicked_filter >= 0i32 {
+                st.ui.miner_selected_filter = act.clicked_filter
+            }
+            if idx != MMH_INDEX_NONE {
+                if act.stop_clicked {
+                    st.miners[idx].running = false
+                } else if act.start_clicked {
+                    st.miners[idx].running = true
+                }
+                if act.reset_clicked {
+                    st.miners[idx].running = false
+                    st.miners[idx].scanned_sections = 0u32
+                    st.miners[idx].found_queue.clear()
+                    st.miners[idx].tick_acc = 0u32
+                    st.miners[idx].sections_scanned_this_tick = 0u8
+                }
+                let next_min: i16 = mmh_clamp_i32_to_i16(act.min_y)
+                let next_max: i16 = mmh_clamp_i32_to_i16(act.max_y)
+                let bounds_changed: bool = st.miners[idx].config.radius != act.radius
+                    || st.miners[idx].config.min_y != next_min
+                    || st.miners[idx].config.max_y != next_max
+                st.miners[idx].config.radius = act.radius
+                st.miners[idx].config.min_y = next_min
+                st.miners[idx].config.max_y = next_max
+                if bounds_changed {
+                    st.miners[idx].total_sections = MinerConfig.total_sections(st.miners[idx].config)
+                }
+                st.miners[idx].config.silk_touch = act.silk_touch
+                st.miners[idx].config.inverse_mode = act.inverse_mode
+                st.miners[idx].config.auto_pull = act.auto_pull
+                st.miners[idx].config.auto_eject = act.auto_eject
+            }
+        },
+        .Qio => {
+            mmh_render_qio(mut st, mut ctx, th)
+        },
+    }
+}
