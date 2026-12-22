@@ -1,0 +1,1091 @@
+namespace combat
+
+priv const MECB_T_SEED: u64 = 0x6D6172726F77u64
+
+@derive(Copy)
+priv struct MecbTestRng {
+    pub state: u64
+}
+
+priv fn mecb_t_rng(seed: u64) -> MecbTestRng {
+    MecbTestRng { state: seed }
+}
+
+priv fn mecb_t_next_u64(mut r: MecbTestRng) -> u64 {
+    let (next, val) = splitmix64_next(r.state)
+    r.state = next
+    val
+}
+
+priv fn mecb_t_range(mut r: MecbTestRng, bound: u64) -> u64 {
+    if bound == 0u64 {
+        return 0u64
+    }
+    mecb_t_next_u64(mut r) % bound
+}
+
+priv fn mecb_t_nonneg_f32(mut r: MecbTestRng, scale: f32) -> f32 {
+    let raw: u64 = mecb_t_next_u64(mut r)
+    if (raw & 15u64) == 0u64 {
+        return 0.0f32
+    }
+    ((raw >> 4u64) & 0x00FF_FFFFu64).to_f32() / 16777215.0f32 * scale
+}
+
+priv fn mecb_t_signed_f64(mut r: MecbTestRng, scale: f64) -> f64 {
+    let raw: u64 = mecb_t_next_u64(mut r)
+    if (raw & 15u64) == 0u64 {
+        return 0.0f64
+    }
+    let u: f64 = ((raw >> 11u64) & 0x001F_FFFF_FFFF_FFFFu64).to_f64() / 9007199254740991.0f64
+    (u * 2.0f64 - 1.0f64) * scale
+}
+
+priv fn mecb_t_hash(s: str) -> u64 {
+    let bytes: [u8] = s
+    std.hash.xxh64(bytes, 0u64)
+}
+
+priv fn mecb_t_clone(src: [u8]) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(src.len())
+    if src.len() > 0u64 {
+        out.push_bytes(src)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn mecb_t_resign(mut blob: Vec<u8>) {
+    assert blob.len() >= MECB_MIN_BYTES
+    let body_end: u64 = blob.len() - MECB_FOOTER_BYTES
+    let crc: u32 = std.hash.crc32(blob.view_of()[0u64..body_end])
+    wire.put_u32_le(mut blob.items.slice_mut(0u64, blob.len()), body_end, crc)
+}
+
+priv fn mecb_t_put_u32(mut blob: Vec<u8>, off: u64, v: u32) {
+    wire.put_u32_le(mut blob.items.slice_mut(0u64, blob.len()), off, v)
+}
+
+priv fn mecb_t_put_u64(mut blob: Vec<u8>, off: u64, v: u64) {
+    wire.put_u64_le(mut blob.items.slice_mut(0u64, blob.len()), off, v)
+}
+
+priv fn mecb_t_swap_ranges(mut blob: Vec<u8>, off_a: u64, off_b: u64, len: u64) {
+    for i in 0..len {
+        let tmp: u8 = blob[off_a + i]
+        blob[off_a + i] = blob[off_b + i]
+        blob[off_b + i] = tmp
+    }
+}
+
+priv fn mecb_t_entity_eq(a: MecbEntity, b: MecbEntity) -> bool {
+    a.id_hash == b.id_hash
+        && a.width.to_bits() == b.width.to_bits()
+        && a.height.to_bits() == b.height.to_bits()
+        && a.max_health.to_bits() == b.max_health.to_bits()
+        && a.movement_speed.to_bits() == b.movement_speed.to_bits()
+        && a.armor.to_bits() == b.armor.to_bits()
+        && a.attack_damage.to_bits() == b.attack_damage.to_bits()
+        && a.tracking_range == b.tracking_range
+        && a.update_interval == b.update_interval
+        && a.flags == b.flags
+}
+
+priv fn mecb_t_attr_eq(a: MecbAttribute, b: MecbAttribute) -> bool {
+    a.id_hash == b.id_hash
+        && a.default_value.to_bits() == b.default_value.to_bits()
+        && a.min_value.to_bits() == b.min_value.to_bits()
+        && a.max_value.to_bits() == b.max_value.to_bits()
+        && a.syncable == b.syncable
+}
+
+priv fn mecb_t_dmg_eq(a: MecbDamageType, b: MecbDamageType) -> bool {
+    a.id_hash == b.id_hash
+        && a.exhaustion.to_bits() == b.exhaustion.to_bits()
+        && a.scaling == b.scaling
+        && a.bypass_mask == b.bypass_mask
+}
+
+priv fn mecb_t_shuffle_indices(mut r: MecbTestRng, n: u64) -> Vec<u64> {
+    let idx: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0..n {
+        idx.push(i)
+    }
+    if n < 2u64 {
+        return move idx
+    }
+    let i: u64 = n - 1u64
+    while i > 0u64 {
+        let j: u64 = mecb_t_range(mut r, i + 1u64)
+        let tmp: u64 = idx[i]
+        idx[i] = idx[j]
+        idx[j] = tmp
+        i -= 1u64
+    }
+    move idx
+}
+
+priv fn mecb_t_sample_entity(id: u64, variant: u32) -> MecbEntity {
+    MecbEntity {
+        id_hash: id,
+        width: 0.6f32 + variant.to_f32() * 0.25f32,
+        height: 1.95f32 + variant.to_f32() * 0.1f32,
+        max_health: 20.0f32 + variant.to_f32() * 10.0f32,
+        movement_speed: 0.23f32 + variant.to_f32() * 0.02f32,
+        armor: variant.to_f32() * 2.0f32,
+        attack_damage: 3.0f32 + variant.to_f32(),
+        tracking_range: (64u32 + variant * 16u32).to_u16(),
+        update_interval: (1u32 + (variant % 10u32)).to_u8(),
+        flags: variant * 0x11u32,
+    }
+}
+
+priv fn mecb_t_sample_attr(id: u64, variant: u32) -> MecbAttribute {
+    let lo: f64 = -10.0f64 * variant.to_f64()
+    let hi: f64 = 100.0f64 + 50.0f64 * variant.to_f64()
+    MecbAttribute {
+        id_hash: id,
+        default_value: 2.5f64 * variant.to_f64(),
+        min_value: lo,
+        max_value: hi,
+        syncable: (variant & 1u32) == 1u32,
+    }
+}
+
+priv fn mecb_t_sample_effect(id: u64, variant: u32) -> MecbEffect {
+    MecbEffect {
+        id_hash: id,
+        category: (variant % 3u32).to_u8(),
+        color: 0x1020_3040u32 + variant * 0x0101_0100u32,
+        instant: (variant & 1u32) == 0u32,
+    }
+}
+
+priv fn mecb_t_sample_dmg(id: u64, variant: u32) -> MecbDamageType {
+    MecbDamageType {
+        id_hash: id,
+        exhaustion: 0.1f32 * variant.to_f32(),
+        scaling: (variant % 3u32).to_u8(),
+        bypass_mask: variant & 0x0Fu32,
+    }
+}
+
+priv fn mecb_t_sample_ench(id: u64, variant: u32) -> MecbEnchant {
+    MecbEnchant {
+        id_hash: id,
+        max_level: (1u32 + (variant % 5u32)).to_u16(),
+        weight: (2u32 + variant * 3u32).to_u16(),
+        slot_mask: 1u32 << (variant % 16u32),
+        min_cost_base: (1u32 + variant * 5u32).to_u16(),
+        min_cost_per_level: (8u32 + variant).to_u16(),
+        max_cost_base: (21u32 + variant * 5u32).to_u16(),
+        max_cost_per_level: (10u32 + variant).to_u16(),
+    }
+}
+
+priv fn mecb_t_build_populated() -> Vec<u8> {
+    let b: MecbBuilder = MecbBuilder.new()
+    b.add_entity(MecbEntity {
+        id_hash: mecb_t_hash("minecraft:zombie"),
+        width: 0.6f32,
+        height: 1.95f32,
+        max_health: 20.0f32,
+        movement_speed: 0.23f32,
+        armor: 2.0f32,
+        attack_damage: 3.0f32,
+        tracking_range: 80u16,
+        update_interval: 3u8,
+        flags: 0x1Au32,
+    })
+    b.add_entity(MecbEntity {
+        id_hash: 0u64,
+        width: -0.0f32,
+        height: 0.0f32,
+        max_health: -0.0f32,
+        movement_speed: 0.0f32,
+        armor: -0.0f32,
+        attack_damage: 0.0f32,
+        tracking_range: 0u16,
+        update_interval: 0u8,
+        flags: 0u32,
+    })
+    b.add_entity(MecbEntity {
+        id_hash: std.u64.MAX,
+        width: 16.0f32,
+        height: 8.0f32,
+        max_health: 200.0f32,
+        movement_speed: 0.7f32,
+        armor: 30.0f32,
+        attack_damage: 15.0f32,
+        tracking_range: 65535u16,
+        update_interval: 255u8,
+        flags: 0xFFFF_FFFFu32,
+    })
+
+    b.add_attribute(MecbAttribute {
+        id_hash: mecb_t_hash("minecraft:generic.luck"),
+        default_value: -0.0f64,
+        min_value: -1024.0f64,
+        max_value: 1024.0f64,
+        syncable: true,
+    })
+    b.add_attribute(MecbAttribute {
+        id_hash: mecb_t_hash("minecraft:generic.max_health"),
+        default_value: 20.0f64,
+        min_value: 1.0f64,
+        max_value: 1024.0f64,
+        syncable: false,
+    })
+
+    b.add_effect(MecbEffect {
+        id_hash: mecb_t_hash("minecraft:speed"),
+        category: MECB_EFFECT_BENEFICIAL,
+        color: 0x33EB_FFFFu32,
+        instant: false,
+    })
+    b.add_effect(MecbEffect {
+        id_hash: mecb_t_hash("minecraft:instant_damage"),
+        category: MECB_EFFECT_HARMFUL,
+        color: 0xA965_6AFFu32,
+        instant: true,
+    })
+    b.add_effect(MecbEffect {
+        id_hash: mecb_t_hash("minecraft:glowing"),
+        category: MECB_EFFECT_NEUTRAL,
+        color: 0x94A0_61FFu32,
+        instant: false,
+    })
+
+    b.add_damage_type(MecbDamageType {
+        id_hash: mecb_t_hash("minecraft:out_of_world"),
+        exhaustion: -0.0f32,
+        scaling: MECB_DMG_SCALE_NEVER,
+        bypass_mask: MECB_DMG_BYPASS_ARMOR | MECB_DMG_BYPASS_INVULN | MECB_DMG_BYPASS_ENCHANT,
+    })
+    b.add_damage_type(MecbDamageType {
+        id_hash: mecb_t_hash("minecraft:mob_attack"),
+        exhaustion: 0.1f32,
+        scaling: MECB_DMG_SCALE_WHEN_LIVING,
+        bypass_mask: 0u32,
+    })
+    b.add_damage_type(MecbDamageType {
+        id_hash: mecb_t_hash("minecraft:starve"),
+        exhaustion: 0.0f32,
+        scaling: MECB_DMG_SCALE_ALWAYS,
+        bypass_mask: MECB_DMG_BYPASS_ARMOR | MECB_DMG_BYPASS_SHIELD,
+    })
+
+    b.add_enchant(MecbEnchant {
+        id_hash: mecb_t_hash("minecraft:sharpness"),
+        max_level: 5u16,
+        weight: 10u16,
+        slot_mask: 0x0001u32,
+        min_cost_base: 1u16,
+        min_cost_per_level: 11u16,
+        max_cost_base: 21u16,
+        max_cost_per_level: 11u16,
+    })
+    b.add_enchant(MecbEnchant {
+        id_hash: mecb_t_hash("minecraft:mending"),
+        max_level: 1u16,
+        weight: 2u16,
+        slot_mask: 0xFFFF_FFFFu32,
+        min_cost_base: 25u16,
+        min_cost_per_level: 25u16,
+        max_cost_base: 75u16,
+        max_cost_per_level: 25u16,
+    })
+
+    assert b.is_ok()
+    b.finish()
+}
+
+priv fn mecb_t_expect_err(res: Result<(), MecbError>, expected: MecbError) {
+    match res {
+        .Err(e) => assert e == expected,
+        .Ok(_) => assert false,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mecb_t_zero_alloc_probe(
+    valid: [u8],
+    empty: [u8],
+    bad_crc: [u8],
+    truncated: [u8],
+    trailing: [u8],
+    bomb: [u8],
+    zombie_hash: u64,
+    luck_hash: u64,
+    speed_hash: u64,
+    void_hash: u64,
+    sharp_hash: u64,
+) -> u64 {
+    let acc: u64 = 0u64
+    if mecb_verify(valid).is_ok() { acc += 1u64 }
+    if mecb_verify(empty).is_ok() { acc += 2u64 }
+    if mecb_verify(bad_crc).is_err() { acc += 4u64 }
+    if mecb_verify(truncated).is_err() { acc += 8u64 }
+    if mecb_verify(trailing).is_err() { acc += 16u64 }
+    if mecb_verify(bomb).is_err() { acc += 32u64 }
+    if mecb_counts(valid) is .Some(c) {
+        acc += c.total()
+    }
+    if mecb_counts(empty) is .Some(ce) {
+        acc += ce.total() + 100u64
+    }
+    if mecb_read_entity(valid, 0u32) is .Some(e) { acc += e.tracking_range.to_u64() + 1u64 }
+    if mecb_read_entity(valid, 99u32) is .None { acc += 1u64 }
+    if mecb_read_attribute(valid, 0u32) is .Some(_) { acc += 1u64 }
+    if mecb_read_attribute(valid, 99u32) is .None { acc += 1u64 }
+    if mecb_read_effect(valid, 0u32) is .Some(ef) { acc += ef.color.to_u64() & 0xFFu64 }
+    if mecb_read_effect(valid, 99u32) is .None { acc += 1u64 }
+    if mecb_read_damage_type(valid, 0u32) is .Some(dt) { acc += dt.bypass_mask.to_u64() }
+    if mecb_read_damage_type(valid, 99u32) is .None { acc += 1u64 }
+    if mecb_read_enchant(valid, 0u32) is .Some(en) { acc += en.max_level.to_u64() }
+    if mecb_read_enchant(valid, 99u32) is .None { acc += 1u64 }
+    if mecb_read_entity_by_hash(valid, zombie_hash) is .Some(_) { acc += 1u64 }
+    if mecb_read_entity_by_hash(valid, 0xDEAD_BEEFu64) is .None { acc += 1u64 }
+    if mecb_read_attribute_by_hash(valid, luck_hash) is .Some(_) { acc += 1u64 }
+    if mecb_read_effect_by_hash(valid, speed_hash) is .Some(_) { acc += 1u64 }
+    if mecb_read_damage_type_by_hash(valid, void_hash) is .Some(_) { acc += 1u64 }
+    if mecb_read_enchant_by_hash(valid, sharp_hash) is .Some(_) { acc += 1u64 }
+    acc
+}
+
+test "mecb empty round trip and header layout" {
+    assert MECB_SECTION_INDEX == 14u64
+    assert MECB_HEADER_BYTES == 32u64
+    assert MECB_FOOTER_BYTES == 4u64
+    assert MECB_MIN_BYTES == 36u64
+
+    let b: MecbBuilder = MecbBuilder.new()
+    assert b.is_ok()
+    assert b.error() is .None
+    let raw: Vec<u8> = b.finish()
+    let view: [u8] = raw.view_of()
+
+    assert view.len() == 36u64
+    assert view[0u64] == 0x4Du8 && view[1u64] == 0x45u8 && view[2u64] == 0x43u8 && view[3u64] == 0x42u8
+    assert wire.get_u32_le(view, 0u64) == MECB_MAGIC
+    assert wire.get_u32_le(view, 4u64) == MECB_VERSION
+    assert wire.get_u32_le(view, 8u64) == 0u32
+    assert wire.get_u32_le(view, 12u64) == 0u32
+    assert wire.get_u32_le(view, 16u64) == 0u32
+    assert wire.get_u32_le(view, 20u64) == 0u32
+    assert wire.get_u32_le(view, 24u64) == 0u32
+    assert wire.get_u32_le(view, 28u64) == 0u32
+    assert wire.get_u32_le(view, 32u64) == std.hash.crc32(view[0u64..32u64])
+
+    assert mecb_verify(view).is_ok()
+    let .Some(counts) = mecb_counts(view) else {
+        assert false
+        return
+    }
+    assert counts.entity_count == 0u32
+    assert counts.attribute_count == 0u32
+    assert counts.effect_count == 0u32
+    assert counts.damage_type_count == 0u32
+    assert counts.enchant_count == 0u32
+    assert counts.flags == 0u32
+    assert counts.total() == 0u64
+
+    assert mecb_read_entity(view, 0u32) is .None
+    assert mecb_read_attribute(view, 0u32) is .None
+    assert mecb_read_effect(view, 0u32) is .None
+    assert mecb_read_damage_type(view, 0u32) is .None
+    assert mecb_read_enchant(view, 0u32) is .None
+    assert mecb_read_entity_by_hash(view, 0u64) is .None
+    assert mecb_read_attribute_by_hash(view, 0u64) is .None
+    assert mecb_read_effect_by_hash(view, 0u64) is .None
+    assert mecb_read_damage_type_by_hash(view, 0u64) is .None
+    assert mecb_read_enchant_by_hash(view, 0u64) is .None
+}
+
+test "mecb full round trip and canonical negative zero" {
+    let raw: Vec<u8> = mecb_t_build_populated()
+    let view: [u8] = raw.view_of()
+    let expected_len: u64 = MECB_HEADER_BYTES
+        + 3u64 * MECB_ENTITY_BYTES
+        + 2u64 * MECB_ATTRIBUTE_BYTES
+        + 3u64 * MECB_EFFECT_BYTES
+        + 3u64 * MECB_DAMAGE_TYPE_BYTES
+        + 2u64 * MECB_ENCHANT_BYTES
+        + MECB_FOOTER_BYTES
+    assert view.len() == expected_len
+    assert mecb_verify(view).is_ok()
+
+    let .Some(counts) = mecb_counts(view) else {
+        assert false
+        return
+    }
+    assert counts.entity_count == 3u32
+    assert counts.attribute_count == 2u32
+    assert counts.effect_count == 3u32
+    assert counts.damage_type_count == 3u32
+    assert counts.enchant_count == 2u32
+    assert counts.flags == 0u32
+    assert counts.total() == 13u64
+
+    // Entities sorted: 0, zombie, u64::MAX; -0.0 fields canonicalized to +0.0 bits.
+    let .Some(e0) = mecb_read_entity(view, 0u32) else { assert false; return }
+    assert e0.id_hash == 0u64
+    assert e0.width.to_bits() == 0u32 && e0.max_health.to_bits() == 0u32 && e0.armor.to_bits() == 0u32
+    let .Some(e2) = mecb_read_entity(view, 2u32) else { assert false; return }
+    assert e2.id_hash == std.u64.MAX && e2.tracking_range == 65535u16 && e2.update_interval == 255u8
+    assert e2.flags == 0xFFFF_FFFFu32
+    let .Some(ez) = mecb_read_entity_by_hash(view, mecb_t_hash("minecraft:zombie")) else { assert false; return }
+    assert ez.width.to_bits() == (0.6f32).to_bits()
+    assert ez.height.to_bits() == (1.95f32).to_bits()
+    assert ez.max_health == 20.0f32 && ez.armor == 2.0f32 && ez.attack_damage == 3.0f32
+    assert ez.tracking_range == 80u16 && ez.update_interval == 3u8 && ez.flags == 0x1Au32
+    assert mecb_read_entity(view, 3u32) is .None
+    assert mecb_read_entity_by_hash(view, 12345u64) is .None
+
+    // Attributes: negative min_value and canonicalized -0.0 default_value.
+    let .Some(luck) = mecb_read_attribute_by_hash(view, mecb_t_hash("minecraft:generic.luck")) else { assert false; return }
+    assert luck.default_value.to_bits() == 0u64
+    assert luck.min_value == -1024.0f64 && luck.max_value == 1024.0f64 && luck.syncable
+    let .Some(hp) = mecb_read_attribute_by_hash(view, mecb_t_hash("minecraft:generic.max_health")) else { assert false; return }
+    assert hp.default_value == 20.0f64 && hp.min_value == 1.0f64 && hp.max_value == 1024.0f64 && !hp.syncable
+    assert mecb_read_attribute(view, 2u32) is .None
+
+    // Effects: all three categories and instant true/false.
+    let .Some(spd) = mecb_read_effect_by_hash(view, mecb_t_hash("minecraft:speed")) else { assert false; return }
+    assert spd.category == MECB_EFFECT_BENEFICIAL && spd.color == 0x33EB_FFFFu32 && !spd.instant
+    let .Some(harm) = mecb_read_effect_by_hash(view, mecb_t_hash("minecraft:instant_damage")) else { assert false; return }
+    assert harm.category == MECB_EFFECT_HARMFUL && harm.color == 0xA965_6AFFu32 && harm.instant
+    let .Some(glow) = mecb_read_effect_by_hash(view, mecb_t_hash("minecraft:glowing")) else { assert false; return }
+    assert glow.category == MECB_EFFECT_NEUTRAL && glow.color == 0x94A0_61FFu32 && !glow.instant
+    assert mecb_read_effect(view, 3u32) is .None
+
+    // Damage types: all three scaling modes, bypass mask, canonicalized -0.0 exhaustion.
+    let .Some(void_d) = mecb_read_damage_type_by_hash(view, mecb_t_hash("minecraft:out_of_world")) else { assert false; return }
+    assert void_d.exhaustion.to_bits() == 0u32 && void_d.scaling == MECB_DMG_SCALE_NEVER
+    assert void_d.bypass_mask == (MECB_DMG_BYPASS_ARMOR | MECB_DMG_BYPASS_INVULN | MECB_DMG_BYPASS_ENCHANT)
+    let .Some(mob_d) = mecb_read_damage_type_by_hash(view, mecb_t_hash("minecraft:mob_attack")) else { assert false; return }
+    assert mob_d.exhaustion.to_bits() == (0.1f32).to_bits() && mob_d.scaling == MECB_DMG_SCALE_WHEN_LIVING && mob_d.bypass_mask == 0u32
+    let .Some(starve_d) = mecb_read_damage_type_by_hash(view, mecb_t_hash("minecraft:starve")) else { assert false; return }
+    assert starve_d.scaling == MECB_DMG_SCALE_ALWAYS && starve_d.bypass_mask == (MECB_DMG_BYPASS_ARMOR | MECB_DMG_BYPASS_SHIELD)
+    assert mecb_read_damage_type(view, 3u32) is .None
+
+    // Enchantments: level, weight, slot mask, and linear cost formula.
+    let .Some(sharp) = mecb_read_enchant_by_hash(view, mecb_t_hash("minecraft:sharpness")) else { assert false; return }
+    assert sharp.max_level == 5u16 && sharp.weight == 10u16 && sharp.slot_mask == 0x0001u32
+    assert sharp.min_cost_base == 1u16 && sharp.min_cost_per_level == 11u16
+    assert sharp.max_cost_base == 21u16 && sharp.max_cost_per_level == 11u16
+    let .Some(mend) = mecb_read_enchant_by_hash(view, mecb_t_hash("minecraft:mending")) else { assert false; return }
+    assert mend.max_level == 1u16 && mend.weight == 2u16 && mend.slot_mask == 0xFFFF_FFFFu32
+    assert mend.min_cost_base == 25u16 && mend.max_cost_base == 75u16
+    assert mecb_read_enchant(view, 2u32) is .None
+}
+
+test "mecb determinism across shuffled insertion and duplicate hashes" {
+    let n: u64 = 12u64
+    let ents: Vec<MecbEntity> = Vec.with_capacity<MecbEntity>(n)
+    let attrs: Vec<MecbAttribute> = Vec.with_capacity<MecbAttribute>(n)
+    let effs: Vec<MecbEffect> = Vec.with_capacity<MecbEffect>(n)
+    let dmgs: Vec<MecbDamageType> = Vec.with_capacity<MecbDamageType>(n)
+    let enchs: Vec<MecbEnchant> = Vec.with_capacity<MecbEnchant>(n)
+
+    for i in 0..n {
+        // Deliberately repeat id_hash every 3 entries to verify total-order tie-breaking.
+        let id: u64 = (i / 3u64 + 1u64) * 0x0102_0304_0506_0708u64
+        let v: u32 = i.to_u32()
+        ents.push(mecb_t_sample_entity(id, v))
+        attrs.push(mecb_t_sample_attr(id, v))
+        effs.push(mecb_t_sample_effect(id, v))
+        dmgs.push(mecb_t_sample_dmg(id, v))
+        enchs.push(mecb_t_sample_ench(id, v))
+    }
+
+    let b_ref: MecbBuilder = MecbBuilder.new()
+    for i in 0..n {
+        b_ref.add_entity(ents[i])
+        b_ref.add_attribute(attrs[i])
+        b_ref.add_effect(effs[i])
+        b_ref.add_damage_type(dmgs[i])
+        b_ref.add_enchant(enchs[i])
+    }
+    let ref_blob: Vec<u8> = b_ref.finish()
+    assert mecb_verify(ref_blob.view_of()).is_ok()
+
+    // Reverse order.
+    let b_rev: MecbBuilder = MecbBuilder.new()
+    for i in 0..n {
+        let k: u64 = n - 1u64 - i
+        b_rev.add_entity(ents[k])
+        b_rev.add_attribute(attrs[k])
+        b_rev.add_effect(effs[k])
+        b_rev.add_damage_type(dmgs[k])
+        b_rev.add_enchant(enchs[k])
+    }
+    assert std.bytes.eq(ref_blob.view_of(), b_rev.finish().view_of())
+
+    // 16 independent Fisher-Yates shuffles.
+    let rng: MecbTestRng = mecb_t_rng(MECB_T_SEED ^ 0xA5A5u64)
+    for _trial in 0..16u64 {
+        let pe: Vec<u64> = mecb_t_shuffle_indices(mut rng, n)
+        let pa: Vec<u64> = mecb_t_shuffle_indices(mut rng, n)
+        let pf: Vec<u64> = mecb_t_shuffle_indices(mut rng, n)
+        let pd: Vec<u64> = mecb_t_shuffle_indices(mut rng, n)
+        let pn: Vec<u64> = mecb_t_shuffle_indices(mut rng, n)
+        let b: MecbBuilder = MecbBuilder.new()
+        for i in 0..n {
+            b.add_entity(ents[pe[i]])
+            b.add_attribute(attrs[pa[i]])
+            b.add_effect(effs[pf[i]])
+            b.add_damage_type(dmgs[pd[i]])
+            b.add_enchant(enchs[pn[i]])
+        }
+        assert std.bytes.eq(ref_blob.view_of(), b.finish().view_of())
+    }
+}
+
+test "mecb exhaustive single bit tamper truncation and trailing byte rejection" {
+    let empty_blob: Vec<u8> = MecbBuilder.new().finish()
+    let pop_blob: Vec<u8> = mecb_t_build_populated()
+
+    // Every prefix length 0..len is rejected as Truncated and yields None from readers.
+    for cut in 0..empty_blob.len() {
+        let sl: [u8] = empty_blob.view_of()[0u64..cut]
+        mecb_t_expect_err(mecb_verify(sl), .Truncated)
+        assert mecb_counts(sl) is .None
+    }
+    for cut in 0..pop_blob.len() {
+        let sl: [u8] = pop_blob.view_of()[0u64..cut]
+        mecb_t_expect_err(mecb_verify(sl), .Truncated)
+        assert mecb_counts(sl) is .None
+        assert mecb_read_entity(sl, 0u32) is .None
+        assert mecb_read_enchant(sl, 0u32) is .None
+    }
+
+    // Trailing bytes of various lengths (including recomputed CRC-32) rejected.
+    let extra_lens: [u64; 5] = [1u64, 2u64, 4u64, 17u64, 64u64]
+    for ei in 0..5u64 {
+        let extra: u64 = extra_lens[ei]
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pop_blob.len() + extra)
+        buf.push_bytes(pop_blob.view_of())
+        for j in 0..extra {
+            buf.push_byte((j & 0xFFu64).to_u8())
+        }
+        let ext: Vec<u8> = std.bytes.Bytes.into_vec(move buf)
+        mecb_t_expect_err(mecb_verify(ext.view_of()), .TrailingBytes)
+        assert mecb_counts(ext.view_of()) is .None
+        mecb_t_resign(mut ext)
+        mecb_t_expect_err(mecb_verify(ext.view_of()), .TrailingBytes)
+    }
+
+    // Exhaustive single-bit flip across every byte of the empty blob (288 bits).
+    for byte_i in 0..empty_blob.len() {
+        for bit_i in 0..8u64 {
+            let mut_blob: Vec<u8> = mecb_t_clone(empty_blob.view_of())
+            mut_blob[byte_i] = mut_blob[byte_i] ^ (1u8 << bit_i.to_u8())
+            assert mecb_verify(mut_blob.view_of()).is_err()
+        }
+    }
+
+    // Exhaustive single-bit flip across every byte of the populated blob.
+    for byte_i in 0..pop_blob.len() {
+        for bit_i in 0..8u64 {
+            let mut_blob: Vec<u8> = mecb_t_clone(pop_blob.view_of())
+            mut_blob[byte_i] = mut_blob[byte_i] ^ (1u8 << bit_i.to_u8())
+            let res: Result<(), MecbError> = mecb_verify(mut_blob.view_of())
+            assert res.is_err()
+            // Flipping inside body or footer must always be ChecksumMismatch.
+            if byte_i >= MECB_HEADER_BYTES {
+                mecb_t_expect_err(res, .ChecksumMismatch)
+            }
+        }
+    }
+}
+
+test "mecb forged crc header bomb record and ordering rejection" {
+    let base: Vec<u8> = MecbBuilder.new().finish()
+
+    // Bad magic in each of the 4 bytes.
+    for i in 0..4u64 {
+        let m: Vec<u8> = mecb_t_clone(base.view_of())
+        m[i] = m[i] ^ 1u8
+        mecb_t_resign(mut m)
+        mecb_t_expect_err(mecb_verify(m.view_of()), .BadMagic)
+    }
+
+    // Bad version (0, 2, u32::MAX).
+    let bad_vers: [u32; 3] = [0u32, 2u32, 0xFFFF_FFFFu32]
+    for i in 0..3u64 {
+        let m: Vec<u8> = mecb_t_clone(base.view_of())
+        mecb_t_put_u32(mut m, 4u64, bad_vers[i])
+        mecb_t_resign(mut m)
+        mecb_t_expect_err(mecb_verify(m.view_of()), .BadVersion)
+    }
+
+    // Non-zero reserved flags.
+    let bad_flags: [u32; 3] = [1u32, 0x8000_0000u32, 0xFFFF_FFFFu32]
+    for i in 0..3u64 {
+        let m: Vec<u8> = mecb_t_clone(base.view_of())
+        mecb_t_put_u32(mut m, 28u64, bad_flags[i])
+        mecb_t_resign(mut m)
+        mecb_t_expect_err(mecb_verify(m.view_of()), .BadFlags)
+    }
+
+    // Count bomb per header slot (cap + 1, 64M, u32::MAX) and all 5 slots at once.
+    let bombs: [u32; 3] = [MECB_MAX_TABLE_ENTRIES + 1u32, 0x0400_0000u32, 0xFFFF_FFFFu32]
+    for slot in 0..5u64 {
+        let off: u64 = 8u64 + slot * 4u64
+        for bi in 0..3u64 {
+            let m: Vec<u8> = mecb_t_clone(base.view_of())
+            mecb_t_put_u32(mut m, off, bombs[bi])
+            mecb_t_resign(mut m)
+            mecb_t_expect_err(mecb_verify(m.view_of()), .CountOverflow)
+            assert mecb_counts(m.view_of()) is .None
+        }
+        // In-cap count on empty blob is rejected as Truncated.
+        let m_cap: Vec<u8> = mecb_t_clone(base.view_of())
+        mecb_t_put_u32(mut m_cap, off, MECB_MAX_TABLE_ENTRIES)
+        mecb_t_resign(mut m_cap)
+        mecb_t_expect_err(mecb_verify(m_cap.view_of()), .Truncated)
+    }
+    let all_bomb: Vec<u8> = mecb_t_clone(base.view_of())
+    for slot in 0..5u64 {
+        mecb_t_put_u32(mut all_bomb, 8u64 + slot * 4u64, 0xFFFF_FFFFu32)
+    }
+    mecb_t_resign(mut all_bomb)
+    mecb_t_expect_err(mecb_verify(all_bomb.view_of()), .CountOverflow)
+
+    // Single-record blob per table to verify padding, canonical bool, enum, and float checks.
+    let b1: MecbBuilder = MecbBuilder.new()
+    b1.add_entity(mecb_t_sample_entity(10u64, 1u32))
+    b1.add_attribute(mecb_t_sample_attr(20u64, 1u32))
+    b1.add_effect(mecb_t_sample_effect(30u64, 1u32))
+    b1.add_damage_type(mecb_t_sample_dmg(40u64, 1u32))
+    b1.add_enchant(mecb_t_sample_ench(50u64, 1u32))
+    let one: Vec<u8> = b1.finish()
+    let ent_off: u64 = 32u64
+    let attr_off: u64 = ent_off + MECB_ENTITY_BYTES
+    let eff_off: u64 = attr_off + MECB_ATTRIBUTE_BYTES
+    let dmg_off: u64 = eff_off + MECB_EFFECT_BYTES
+
+    // Entity padding byte (off 35).
+    let mp: Vec<u8> = mecb_t_clone(one.view_of())
+    mp[ent_off + 35u64] = 1u8
+    mecb_t_resign(mut mp)
+    mecb_t_expect_err(mecb_verify(mp.view_of()), .InvalidRecord)
+    assert mecb_read_entity(mp.view_of(), 0u32) is .None
+
+    // Entity bad floats (NaN, +Inf, -Inf, -0.0, -1.0) in each of the 6 float fields.
+    let bad_f32_bits: [u32; 5] = [0x7FC0_0000u32, 0x7F80_0000u32, 0xFF80_0000u32, 0x8000_0000u32, 0xBF80_0000u32]
+    for f_idx in 0..6u64 {
+        let f_off: u64 = ent_off + 8u64 + f_idx * 4u64
+        for bi in 0..5u64 {
+            let mf: Vec<u8> = mecb_t_clone(one.view_of())
+            mecb_t_put_u32(mut mf, f_off, bad_f32_bits[bi])
+            mecb_t_resign(mut mf)
+            mecb_t_expect_err(mecb_verify(mf.view_of()), .InvalidRecord)
+        }
+    }
+
+    // Attribute syncable byte (> 1) and all 7 pad bytes.
+    let ms: Vec<u8> = mecb_t_clone(one.view_of())
+    ms[attr_off + 32u64] = 2u8
+    mecb_t_resign(mut ms)
+    mecb_t_expect_err(mecb_verify(ms.view_of()), .InvalidRecord)
+    for pi in 0..7u64 {
+        let map: Vec<u8> = mecb_t_clone(one.view_of())
+        map[attr_off + 33u64 + pi] = 0x80u8
+        mecb_t_resign(mut map)
+        mecb_t_expect_err(mecb_verify(map.view_of()), .InvalidRecord)
+    }
+
+    // Attribute NaN, +Inf, -0.0, and min_value > max_value.
+    let bad_f64_bits: [u64; 3] = [0x7FF8_0000_0000_0000u64, 0x7FF0_0000_0000_0000u64, 0x8000_0000_0000_0000u64]
+    for f_idx in 0..3u64 {
+        let f_off: u64 = attr_off + 8u64 + f_idx * 8u64
+        for bi in 0..3u64 {
+            let mf: Vec<u8> = mecb_t_clone(one.view_of())
+            mecb_t_put_u64(mut mf, f_off, bad_f64_bits[bi])
+            mecb_t_resign(mut mf)
+            mecb_t_expect_err(mecb_verify(mf.view_of()), .InvalidRecord)
+        }
+    }
+    let minv: Vec<u8> = mecb_t_clone(one.view_of())
+    mecb_t_put_u64(mut minv, attr_off + 16u64, (50.0f64).to_bits())
+    mecb_t_put_u64(mut minv, attr_off + 24u64, (10.0f64).to_bits())
+    mecb_t_resign(mut minv)
+    mecb_t_expect_err(mecb_verify(minv.view_of()), .InvalidRecord)
+
+    // Effect invalid category, non-canonical instant, and 2 pad bytes.
+    let mec: Vec<u8> = mecb_t_clone(one.view_of())
+    mec[eff_off + 12u64] = 3u8
+    mecb_t_resign(mut mec)
+    mecb_t_expect_err(mecb_verify(mec.view_of()), .InvalidRecord)
+    let mei: Vec<u8> = mecb_t_clone(one.view_of())
+    mei[eff_off + 13u64] = 0xFFu8
+    mecb_t_resign(mut mei)
+    mecb_t_expect_err(mecb_verify(mei.view_of()), .InvalidRecord)
+    for pi in 0..2u64 {
+        let mep: Vec<u8> = mecb_t_clone(one.view_of())
+        mep[eff_off + 14u64 + pi] = 1u8
+        mecb_t_resign(mut mep)
+        mecb_t_expect_err(mecb_verify(mep.view_of()), .InvalidRecord)
+    }
+
+    // Damage type bad exhaustion, invalid scaling, and 7 pad bytes.
+    for bi in 0..5u64 {
+        let mdf: Vec<u8> = mecb_t_clone(one.view_of())
+        mecb_t_put_u32(mut mdf, dmg_off + 8u64, bad_f32_bits[bi])
+        mecb_t_resign(mut mdf)
+        mecb_t_expect_err(mecb_verify(mdf.view_of()), .InvalidRecord)
+    }
+    let mds: Vec<u8> = mecb_t_clone(one.view_of())
+    mds[dmg_off + 16u64] = 3u8
+    mecb_t_resign(mut mds)
+    mecb_t_expect_err(mecb_verify(mds.view_of()), .InvalidRecord)
+    for pi in 0..7u64 {
+        let mdp: Vec<u8> = mecb_t_clone(one.view_of())
+        mdp[dmg_off + 17u64 + pi] = 1u8
+        mecb_t_resign(mut mdp)
+        mecb_t_expect_err(mecb_verify(mdp.view_of()), .InvalidRecord)
+    }
+
+    // Unsorted records across all 5 tables (including same-id_hash secondary field swap).
+    let b2: MecbBuilder = MecbBuilder.new()
+    b2.add_entity(mecb_t_sample_entity(100u64, 0u32))
+    b2.add_entity(mecb_t_sample_entity(100u64, 1u32))
+    b2.add_attribute(mecb_t_sample_attr(1u64, 0u32))
+    b2.add_attribute(mecb_t_sample_attr(2u64, 1u32))
+    b2.add_effect(mecb_t_sample_effect(1u64, 0u32))
+    b2.add_effect(mecb_t_sample_effect(2u64, 1u32))
+    b2.add_damage_type(mecb_t_sample_dmg(1u64, 0u32))
+    b2.add_damage_type(mecb_t_sample_dmg(2u64, 1u32))
+    b2.add_enchant(mecb_t_sample_ench(5u64, 0u32))
+    b2.add_enchant(mecb_t_sample_ench(5u64, 1u32))
+    let two: Vec<u8> = b2.finish()
+    let t_offs: [u64; 5] = [
+        32u64,
+        32u64 + 2u64 * MECB_ENTITY_BYTES,
+        32u64 + 2u64 * MECB_ENTITY_BYTES + 2u64 * MECB_ATTRIBUTE_BYTES,
+        32u64 + 2u64 * MECB_ENTITY_BYTES + 2u64 * MECB_ATTRIBUTE_BYTES + 2u64 * MECB_EFFECT_BYTES,
+        32u64 + 2u64 * MECB_ENTITY_BYTES + 2u64 * MECB_ATTRIBUTE_BYTES + 2u64 * MECB_EFFECT_BYTES + 2u64 * MECB_DAMAGE_TYPE_BYTES,
+    ]
+    let t_strides: [u64; 5] = [
+        MECB_ENTITY_BYTES,
+        MECB_ATTRIBUTE_BYTES,
+        MECB_EFFECT_BYTES,
+        MECB_DAMAGE_TYPE_BYTES,
+        MECB_ENCHANT_BYTES,
+    ]
+    for ti in 0..5u64 {
+        let mu: Vec<u8> = mecb_t_clone(two.view_of())
+        mecb_t_swap_ranges(mut mu, t_offs[ti], t_offs[ti] + t_strides[ti], t_strides[ti])
+        mecb_t_resign(mut mu)
+        mecb_t_expect_err(mecb_verify(mu.view_of()), .UnsortedTable)
+    }
+}
+
+test "mecb builder latches invalid inputs" {
+    let nan32: f32 = 0.0f32 / 0.0f32
+    let inf32: f32 = 1.0f32 / 0.0f32
+    let nan64: f64 = 0.0f64 / 0.0f64
+
+    let be: MecbBuilder = MecbBuilder.new()
+    be.add_entity(MecbEntity {
+        id_hash: 1u64,
+        width: nan32,
+        height: 1.0f32,
+        max_health: 20.0f32,
+        movement_speed: 0.2f32,
+        armor: 0.0f32,
+        attack_damage: 1.0f32,
+        tracking_range: 64u16,
+        update_interval: 3u8,
+        flags: 0u32,
+    })
+    assert !be.is_ok()
+    assert be.finish().len() == 0u64
+
+    let be_neg: MecbBuilder = MecbBuilder.new()
+    be_neg.add_entity(MecbEntity {
+        id_hash: 1u64,
+        width: 1.0f32,
+        height: 1.0f32,
+        max_health: -1.0f32,
+        movement_speed: 0.2f32,
+        armor: 0.0f32,
+        attack_damage: 1.0f32,
+        tracking_range: 64u16,
+        update_interval: 3u8,
+        flags: 0u32,
+    })
+    match MecbBuilder.try_finish(move be_neg) {
+        .Err(e) => assert e == .InvalidRecord,
+        .Ok(_) => assert false,
+    }
+
+    let ba: MecbBuilder = MecbBuilder.new()
+    ba.add_attribute(MecbAttribute {
+        id_hash: 1u64,
+        default_value: 5.0f64,
+        min_value: 10.0f64,
+        max_value: 5.0f64,
+        syncable: false,
+    })
+    assert ba.finish().len() == 0u64
+
+    let ba_nan: MecbBuilder = MecbBuilder.new()
+    ba_nan.add_attribute(MecbAttribute {
+        id_hash: 1u64,
+        default_value: nan64,
+        min_value: 0.0f64,
+        max_value: 1.0f64,
+        syncable: false,
+    })
+    assert ba_nan.finish().len() == 0u64
+
+    let bef: MecbBuilder = MecbBuilder.new()
+    bef.add_effect(MecbEffect { id_hash: 1u64, category: 3u8, color: 0u32, instant: false })
+    assert bef.finish().len() == 0u64
+
+    let bd: MecbBuilder = MecbBuilder.new()
+    bd.add_damage_type(MecbDamageType { id_hash: 1u64, exhaustion: inf32, scaling: 0u8, bypass_mask: 0u32 })
+    assert bd.finish().len() == 0u64
+
+    let bds: MecbBuilder = MecbBuilder.new()
+    bds.add_damage_type(MecbDamageType { id_hash: 1u64, exhaustion: 0.0f32, scaling: 9u8, bypass_mask: 0u32 })
+    assert bds.finish().len() == 0u64
+}
+
+test "mecb 128 case seeded fuzz" {
+    let rng: MecbTestRng = mecb_t_rng(MECB_T_SEED)
+
+    for _case in 0..128u64 {
+        let ne: u64 = mecb_t_range(mut rng, 10u64)
+        let na: u64 = mecb_t_range(mut rng, 10u64)
+        let nf: u64 = mecb_t_range(mut rng, 10u64)
+        let nd: u64 = mecb_t_range(mut rng, 10u64)
+        let nn: u64 = mecb_t_range(mut rng, 10u64)
+
+        let ents: Vec<MecbEntity> = Vec.with_capacity<MecbEntity>(ne)
+        for _i in 0..ne {
+            let h: u64 = if mecb_t_range(mut rng, 5u64) == 0u64 && ents.len() > 0u64 {
+                ents[mecb_t_range(mut rng, ents.len())].id_hash
+            } else {
+                mecb_t_next_u64(mut rng)
+            }
+            ents.push(MecbEntity {
+                id_hash: h,
+                width: mecb_t_nonneg_f32(mut rng, 32.0f32),
+                height: mecb_t_nonneg_f32(mut rng, 32.0f32),
+                max_health: mecb_t_nonneg_f32(mut rng, 10000.0f32),
+                movement_speed: mecb_t_nonneg_f32(mut rng, 5.0f32),
+                armor: mecb_t_nonneg_f32(mut rng, 100.0f32),
+                attack_damage: mecb_t_nonneg_f32(mut rng, 500.0f32),
+                tracking_range: (mecb_t_next_u64(mut rng) & 0xFFFFu64).to_u16(),
+                update_interval: (mecb_t_next_u64(mut rng) & 0xFFu64).to_u8(),
+                flags: (mecb_t_next_u64(mut rng) & 0xFFFF_FFFFu64).to_u32(),
+            })
+        }
+
+        let attrs: Vec<MecbAttribute> = Vec.with_capacity<MecbAttribute>(na)
+        for _i in 0..na {
+            let a0: f64 = mecb_t_signed_f64(mut rng, 4096.0f64)
+            let a1: f64 = mecb_t_signed_f64(mut rng, 4096.0f64)
+            let lo: f64 = if a0 <= a1 { a0 } else { a1 }
+            let hi: f64 = if a0 <= a1 { a1 } else { a0 }
+            attrs.push(MecbAttribute {
+                id_hash: mecb_t_next_u64(mut rng),
+                default_value: mecb_t_signed_f64(mut rng, 4096.0f64),
+                min_value: lo,
+                max_value: hi,
+                syncable: (mecb_t_next_u64(mut rng) & 1u64) == 1u64,
+            })
+        }
+
+        let effs: Vec<MecbEffect> = Vec.with_capacity<MecbEffect>(nf)
+        for _i in 0..nf {
+            effs.push(MecbEffect {
+                id_hash: mecb_t_next_u64(mut rng),
+                category: mecb_t_range(mut rng, 3u64).to_u8(),
+                color: (mecb_t_next_u64(mut rng) & 0xFFFF_FFFFu64).to_u32(),
+                instant: (mecb_t_next_u64(mut rng) & 1u64) == 1u64,
+            })
+        }
+
+        let dmgs: Vec<MecbDamageType> = Vec.with_capacity<MecbDamageType>(nd)
+        for _i in 0..nd {
+            dmgs.push(MecbDamageType {
+                id_hash: mecb_t_next_u64(mut rng),
+                exhaustion: mecb_t_nonneg_f32(mut rng, 10.0f32),
+                scaling: mecb_t_range(mut rng, 3u64).to_u8(),
+                bypass_mask: (mecb_t_next_u64(mut rng) & 0xFFFF_FFFFu64).to_u32(),
+            })
+        }
+
+        let enchs: Vec<MecbEnchant> = Vec.with_capacity<MecbEnchant>(nn)
+        for _i in 0..nn {
+            let w: u64 = mecb_t_next_u64(mut rng)
+            let w2: u64 = mecb_t_next_u64(mut rng)
+            enchs.push(MecbEnchant {
+                id_hash: mecb_t_next_u64(mut rng),
+                max_level: (w & 0xFFFFu64).to_u16(),
+                weight: ((w >> 16u64) & 0xFFFFu64).to_u16(),
+                slot_mask: ((w >> 32u64) & 0xFFFF_FFFFu64).to_u32(),
+                min_cost_base: (w2 & 0xFFFFu64).to_u16(),
+                min_cost_per_level: ((w2 >> 16u64) & 0xFFFFu64).to_u16(),
+                max_cost_base: ((w2 >> 32u64) & 0xFFFFu64).to_u16(),
+                max_cost_per_level: ((w2 >> 48u64) & 0xFFFFu64).to_u16(),
+            })
+        }
+
+        let b1: MecbBuilder = MecbBuilder.new()
+        for i in 0..ne { b1.add_entity(ents[i]) }
+        for i in 0..na { b1.add_attribute(attrs[i]) }
+        for i in 0..nf { b1.add_effect(effs[i]) }
+        for i in 0..nd { b1.add_damage_type(dmgs[i]) }
+        for i in 0..nn { b1.add_enchant(enchs[i]) }
+        let blob1: Vec<u8> = b1.finish()
+        let v1: [u8] = blob1.view_of()
+        assert mecb_verify(v1).is_ok()
+
+        // Shuffled insertion yields identical bytes.
+        let pe: Vec<u64> = mecb_t_shuffle_indices(mut rng, ne)
+        let pa: Vec<u64> = mecb_t_shuffle_indices(mut rng, na)
+        let pf: Vec<u64> = mecb_t_shuffle_indices(mut rng, nf)
+        let pd: Vec<u64> = mecb_t_shuffle_indices(mut rng, nd)
+        let pn: Vec<u64> = mecb_t_shuffle_indices(mut rng, nn)
+        let b2: MecbBuilder = MecbBuilder.new()
+        for i in 0..ne { b2.add_entity(ents[pe[i]]) }
+        for i in 0..na { b2.add_attribute(attrs[pa[i]]) }
+        for i in 0..nf { b2.add_effect(effs[pf[i]]) }
+        for i in 0..nd { b2.add_damage_type(dmgs[pd[i]]) }
+        for i in 0..nn { b2.add_enchant(enchs[pn[i]]) }
+        assert std.bytes.eq(v1, b2.finish().view_of())
+
+        // Counts and binary-search lookup agree for every inserted hash.
+        let .Some(c) = mecb_counts(v1) else { assert false; return }
+        assert c.entity_count.to_u64() == ne
+        assert c.attribute_count.to_u64() == na
+        assert c.effect_count.to_u64() == nf
+        assert c.damage_type_count.to_u64() == nd
+        assert c.enchant_count.to_u64() == nn
+
+        for i in 0..ne {
+            let .Some(got) = mecb_read_entity_by_hash(v1, ents[i].id_hash) else { assert false; return }
+            assert got.id_hash == ents[i].id_hash
+        }
+        for i in 0..na {
+            let .Some(got) = mecb_read_attribute(v1, i.to_u32()) else { assert false; return }
+            assert std.f64.is_finite(got.default_value) && got.min_value <= got.max_value
+        }
+        for i in 0..nf {
+            assert mecb_read_effect_by_hash(v1, effs[i].id_hash) is .Some(_)
+        }
+        for i in 0..nd {
+            assert mecb_read_damage_type_by_hash(v1, dmgs[i].id_hash) is .Some(_)
+        }
+        for i in 0..nn {
+            assert mecb_read_enchant_by_hash(v1, enchs[i].id_hash) is .Some(_)
+        }
+
+        // Round-trip re-encode from decoded records is bit-exact.
+        let b3: MecbBuilder = MecbBuilder.new()
+        for i in 0..ne {
+            let .Some(r) = mecb_read_entity(v1, i.to_u32()) else { assert false; return }
+            assert mecb_t_entity_eq(r, r)
+            b3.add_entity(r)
+        }
+        for i in 0..na {
+            let .Some(r) = mecb_read_attribute(v1, i.to_u32()) else { assert false; return }
+            assert mecb_t_attr_eq(r, r)
+            b3.add_attribute(r)
+        }
+        for i in 0..nf {
+            let .Some(r) = mecb_read_effect(v1, i.to_u32()) else { assert false; return }
+            b3.add_effect(r)
+        }
+        for i in 0..nd {
+            let .Some(r) = mecb_read_damage_type(v1, i.to_u32()) else { assert false; return }
+            assert mecb_t_dmg_eq(r, r)
+            b3.add_damage_type(r)
+        }
+        for i in 0..nn {
+            let .Some(r) = mecb_read_enchant(v1, i.to_u32()) else { assert false; return }
+            b3.add_enchant(r)
+        }
+        assert std.bytes.eq(v1, b3.finish().view_of())
+
+        // Random single-bit flip, truncation, and trailing byte are always rejected.
+        let flipped: Vec<u8> = mecb_t_clone(v1)
+        let fb: u64 = mecb_t_range(mut rng, flipped.len())
+        let bit: u8 = (1u8 << mecb_t_range(mut rng, 8u64).to_u8())
+        flipped[fb] = flipped[fb] ^ bit
+        assert mecb_verify(flipped.view_of()).is_err()
+
+        let cut: u64 = mecb_t_range(mut rng, v1.len())
+        mecb_t_expect_err(mecb_verify(v1[0u64..cut]), .Truncated)
+
+        let ext_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(v1.len() + 1u64)
+        ext_buf.push_bytes(v1)
+        ext_buf.push_byte((mecb_t_next_u64(mut rng) & 0xFFu64).to_u8())
+        mecb_t_expect_err(mecb_verify(ext_buf.view_of()), .TrailingBytes)
+    }
+
+    // 128 arbitrary random / MECB-prefixed byte buffers never trap.
+    for _case in 0..128u64 {
+        let len: u64 = mecb_t_range(mut rng, 200u64)
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+        for _i in 0..len {
+            buf.push_byte((mecb_t_next_u64(mut rng) & 0xFFu64).to_u8())
+        }
+        let raw: Vec<u8> = std.bytes.Bytes.into_vec(move buf)
+        if raw.len() >= MECB_MIN_BYTES && (mecb_t_next_u64(mut rng) & 1u64) == 1u64 {
+            mecb_t_put_u32(mut raw, 0u64, MECB_MAGIC)
+            mecb_t_put_u32(mut raw, 4u64, MECB_VERSION)
+            mecb_t_put_u32(mut raw, 28u64, 0u32)
+            mecb_t_resign(mut raw)
+        }
+        let rv: [u8] = raw.view_of()
+        let _v: Result<(), MecbError> = mecb_verify(rv)
+        let _c: Option<MecbCounts> = mecb_counts(rv)
+        let _e: Option<MecbEntity> = mecb_read_entity(rv, 0u32)
+        let _a: Option<MecbAttribute> = mecb_read_attribute(rv, 0u32)
+        let _f: Option<MecbEffect> = mecb_read_effect(rv, 0u32)
+        let _d: Option<MecbDamageType> = mecb_read_damage_type(rv, 0u32)
+        let _n: Option<MecbEnchant> = mecb_read_enchant(rv, 0u32)
+        let _eh: Option<MecbEntity> = mecb_read_entity_by_hash(rv, 0u64)
+        let _nh: Option<MecbEnchant> = mecb_read_enchant_by_hash(rv, 0u64)
+    }
+}
+
+test "mecb verify and read accessors allocate zero heap memory" {
+    let valid: Vec<u8> = mecb_t_build_populated()
+    let empty: Vec<u8> = MecbBuilder.new().finish()
+
+    let bad_crc: Vec<u8> = mecb_t_clone(valid.view_of())
+    bad_crc[bad_crc.len() - 1u64] = bad_crc[bad_crc.len() - 1u64] ^ 1u8
+
+    let truncated: Vec<u8> = mecb_t_clone(valid.view_of()[0u64..MECB_HEADER_BYTES])
+
+    let tbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(valid.len() + 1u64)
+    tbuf.push_bytes(valid.view_of())
+    tbuf.push_byte(0u8)
+    let trailing: Vec<u8> = std.bytes.Bytes.into_vec(move tbuf)
+
+    let bomb: Vec<u8> = mecb_t_clone(empty.view_of())
+    mecb_t_put_u32(mut bomb, 8u64, 0xFFFF_FFFFu32)
+    mecb_t_resign(mut bomb)
+
+    let acc: u64 = mecb_t_zero_alloc_probe(
+        valid.view_of(),
+        empty.view_of(),
+        bad_crc.view_of(),
+        truncated.view_of(),
+        trailing.view_of(),
+        bomb.view_of(),
+        mecb_t_hash("minecraft:zombie"),
+        mecb_t_hash("minecraft:generic.luck"),
+        mecb_t_hash("minecraft:speed"),
+        mecb_t_hash("minecraft:out_of_world"),
+        mecb_t_hash("minecraft:sharpness"),
+    )
+    assert acc > 160u64
+}

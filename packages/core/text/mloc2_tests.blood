@@ -1,0 +1,320 @@
+namespace text
+
+priv fn mloc2_clone_bytes(src: [u8]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(src.len())
+    if src.len() > 0u64 {
+        b.push_bytes(src)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn mloc2_write_u32_le(mut buf: Vec<u8>, off: u64, v: u32) {
+    buf[off] = (v & 0xFFu32).to_u8()
+    buf[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    buf[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    buf[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn mloc2_write_u64_le(mut buf: Vec<u8>, off: u64, v: u64) {
+    let i: u64 = 0u64
+    while i < 8u64 {
+        buf[off + i] = ((v >> (i * 8u64)) & 0xFFu64).to_u8()
+        i += 1u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_mloc2_probe(raw: [u8], reader: Mloc2Reader, h_sword: u64, h_shield: u64) -> u64 {
+    let acc: u64 = 0u64
+    if verify_mloc2(raw) { acc += 1u64 }
+    acc += mloc2_locale_count(raw).to_u64()
+    if reader.find_locale("FR_FR") is .Some(i) { acc += i.to_u64() + 10u64 }
+    if reader.get("fr_fr", "item.sword") is .Some(v) { acc += v.len() }
+    if reader.get("fr_fr", "item.shield") is .Some(v2) { acc += v2.len() }
+    if reader.get_exact("fr_fr", "item.shield").is_none() { acc += 100u64 }
+    if reader.get("de_de", "item.sword") is .Some(v3) { acc += v3.len() }
+    if reader.get_hash("fr_fr", h_sword) is .Some(v4) { acc += v4.len() }
+    if reader.get_span("fr_fr", h_shield) is .Some(sp) { acc += sp.1.to_u64() }
+    if mloc2_get(raw, "fr_fr", "item.sword") is .Some(v5) { acc += v5.len() }
+    if mloc2_get_hash(raw, "ja_jp", h_shield) is .Some(v6) { acc += v6.len() }
+    acc
+}
+
+test "mloc2 build, multi-locale lookup, en_us fallback, determinism, and last-write-wins" {
+    // Empty table has valid 24-byte header and NO_LOCALE sentinel.
+    let empty_raw: Vec<u8> = Mloc2Builder.new().finish()
+    assert empty_raw.len() == MLOC2_HEADER_BYTES
+    assert std.bytes.load_u32_le(empty_raw.view_of(), 0u64) == MLOC2_MAGIC
+    assert std.bytes.load_u32_le(empty_raw.view_of(), 4u64) == MLOC2_VERSION
+    assert verify_mloc2(empty_raw.view_of())
+    assert mloc2_locale_count(empty_raw.view_of()) == 0u32
+    let .Some(er) = Mloc2Reader.open(empty_raw.view_of()) else { assert false; return }
+    assert er.locale_count() == 0u32
+    assert er.entry_count() == 0u32
+    assert er.default_locale_index() == MLOC2_NO_LOCALE
+    assert !er.has_default_locale()
+    assert er.get("en_us", "any").is_none()
+
+    // Build table with out-of-order locales, mixed-case tags, duplicates, and invalid tags ignored.
+    let ba: Mloc2Builder = Mloc2Builder.new()
+    ba.add("fr_fr", "item.sword", "Old Sword")
+    ba.add("FR_FR", "item.sword", "Epee")
+    ba.add("en_us", "item.sword", "Iron Sword")
+    ba.add("EN_US", "item.shield", "Oak Shield")
+    ba.add("en_us", "item.empty", "")
+    ba.add("zh_hans_cn", "item.sword", "Tie Jian")
+    ba.add("", "bad.empty", "ignored")
+    ba.add("this_locale_tag_is_too_long", "bad.long", "ignored")
+    ba.add(std.text.from_utf8_lossy([0x65u8, 0x00u8, 0x6Eu8]), "bad.nul", "ignored")
+    ba.add(make_utf8_accent(), "bad.nonascii", "ignored")
+    let raw_a: Vec<u8> = ba.finish()
+
+    // Same surviving entries in reversed insertion order produce byte-identical output.
+    let bb: Mloc2Builder = Mloc2Builder.new()
+    bb.add("zh_hans_cn", "item.sword", "Tie Jian")
+    bb.add("en_us", "item.empty", "")
+    bb.add("en_us", "item.shield", "Oak Shield")
+    bb.add("en_us", "item.sword", "Iron Sword")
+    bb.add("fr_fr", "item.sword", "Epee")
+    let raw_b: Vec<u8> = bb.finish()
+    assert std.bytes.eq(raw_a.view_of(), raw_b.view_of())
+
+    let .Some(r) = Mloc2Reader.open(raw_a.view_of()) else { assert false; return }
+    assert r.locale_count() == 3u32
+    assert r.entry_count() == 5u32
+    assert r.has_default_locale()
+    assert r.default_locale_index() == 0u32
+    assert r.locale_entry_count(0u32) == 3u32
+    assert r.locale_entry_count(1u32) == 1u32
+    assert r.locale_entry_count(2u32) == 1u32
+    assert r.locale_entry_count(3u32) == 0u32
+
+    if r.locale_tag(0u32) is .Some(t0) { assert std.bytes.eq(t0, "en_us") } else { assert false }
+    if r.locale_tag(1u32) is .Some(t1) { assert std.bytes.eq(t1, "fr_fr") } else { assert false }
+    if r.locale_tag(2u32) is .Some(t2) { assert std.bytes.eq(t2, "zh_hans_cn") } else { assert false }
+    assert r.locale_tag(3u32).is_none()
+
+    // Exact match overrides en_us; missing key falls back to en_us; unknown locale falls back to en_us.
+    assert r.get_str("fr_fr", "item.sword") == .Some("Epee")
+    assert r.get_str("FR_FR", "item.sword") == .Some("Epee")
+    assert r.get_str("fr_fr", "item.shield") == .Some("Oak Shield")
+    assert r.get_exact("fr_fr", "item.shield").is_none()
+    assert r.get_str("de_de", "item.sword") == .Some("Iron Sword")
+    assert r.get_exact("de_de", "item.sword").is_none()
+    assert r.get_str("zh_hans_cn", "item.sword") == .Some("Tie Jian")
+    assert r.get_str("fr_fr", "item.empty") == .Some("")
+    assert r.get_str("fr_fr", "item.missing").is_none()
+    assert r.get_str("", "item.sword") == .Some("Iron Sword")
+
+    // Zero-alloc read probe.
+    let zacc: u64 = zero_alloc_mloc2_probe(
+        raw_a.view_of(),
+        r,
+        mloc2_key_hash("item.sword"),
+        mloc2_key_hash("item.shield"),
+    )
+    assert zacc > 100u64
+
+    // Table without en_us returns None on missing keys and unknown locales.
+    let no_en_b: Mloc2Builder = Mloc2Builder.new()
+    no_en_b.add("ja_jp", "k.hi", "Konnichiwa")
+    let no_en_raw: Vec<u8> = no_en_b.finish()
+    let .Some(nr) = Mloc2Reader.open(no_en_raw.view_of()) else { assert false; return }
+    assert !nr.has_default_locale()
+    assert nr.get_str("ja_jp", "k.hi") == .Some("Konnichiwa")
+    assert nr.get_str("ja_jp", "k.missing").is_none()
+    assert nr.get_str("en_us", "k.hi").is_none()
+
+    // Composes with parse_mc_lang_json and parse_mc_lang_17.
+    let jb: LocaleBuilder = parse_mc_lang_json("{\"a\":\"Alpha\",\"b\":\"Beta\"}")
+    let lb: LocaleBuilder = parse_mc_lang_17("# comment\na=Uno\n")
+    let cb: Mloc2Builder = Mloc2Builder.new()
+    cb.add_locale_builder("en_us", jb)
+    cb.add_locale_builder("es_es", lb)
+    let craw: Vec<u8> = cb.finish()
+    let .Some(cr) = Mloc2Reader.open(craw.view_of()) else { assert false; return }
+    assert cr.get_str("es_es", "a") == .Some("Uno")
+    assert cr.get_str("es_es", "b") == .Some("Beta")
+}
+
+test "mloc2 rejects truncated, trailing, corrupt, unsorted, overflow, and bad UTF-8 buffers" {
+    let b: Mloc2Builder = Mloc2Builder.new()
+    b.add("en_us", "k1", make_sample_utf8())
+    b.add("en_us", "k2", "two")
+    b.add("fr_fr", "k1", "un")
+    let good: Vec<u8> = b.finish()
+    assert verify_mloc2(good.view_of())
+
+    // Every truncation is rejected.
+    let cut: u64 = 0u64
+    while cut < good.len() {
+        assert !verify_mloc2(good.view_of()[0u64..cut])
+        assert Mloc2Reader.open(good.view_of()[0u64..cut]).is_none()
+        assert mloc2_get(good.view_of()[0u64..cut], "en_us", "k1").is_none()
+        cut += 1u64
+    }
+
+    // Trailing byte rejected.
+    let trail: Vec<u8> = mloc2_clone_bytes(good.view_of())
+    trail.push(0u8)
+    assert !verify_mloc2(trail.view_of())
+    assert Mloc2Reader.open(trail.view_of()).is_none()
+
+    // Bad magic and wrong version rejected.
+    let bad_magic: Vec<u8> = mloc2_clone_bytes(good.view_of())
+    bad_magic[3u64] = '1'
+    assert !verify_mloc2(bad_magic.view_of())
+
+    let bad_ver: Vec<u8> = mloc2_clone_bytes(good.view_of())
+    mloc2_write_u32_le(mut bad_ver, 4u64, 1u32)
+    assert !verify_mloc2(bad_ver.view_of())
+
+    // Wrong default_idx (pointing to fr_fr instead of en_us) rejected.
+    let bad_def: Vec<u8> = mloc2_clone_bytes(good.view_of())
+    mloc2_write_u32_le(mut bad_def, 12u64, 1u32)
+    assert !verify_mloc2(bad_def.view_of())
+    // Raw mloc2_get also refuses to fall back to non-en_us default_idx.
+    assert mloc2_get(bad_def.view_of(), "de_de", "k1").is_none()
+
+    // Uppercase tag or interior NUL in directory tag rejected.
+    let bad_case: Vec<u8> = mloc2_clone_bytes(good.view_of())
+    bad_case[24u64] = 'E'
+    assert !verify_mloc2(bad_case.view_of())
+
+    let bad_pad: Vec<u8> = mloc2_clone_bytes(good.view_of())
+    bad_pad[24u64 + 6u64] = 'x'
+    assert !verify_mloc2(bad_pad.view_of())
+
+    // Duplicate/unsorted key hashes within a locale rejected.
+    let entries_off: u64 = MLOC2_HEADER_BYTES + 2u64 * MLOC2_LOCALE_BYTES
+    let h0: u64 = std.bytes.load_u64_le(good.view_of(), entries_off)
+    let dup_hash: Vec<u8> = mloc2_clone_bytes(good.view_of())
+    mloc2_write_u64_le(mut dup_hash, entries_off + MLOC2_ENTRY_BYTES, h0)
+    assert !verify_mloc2(dup_hash.view_of())
+
+    let uns_hash: Vec<u8> = mloc2_clone_bytes(good.view_of())
+    mloc2_write_u64_le(mut uns_hash, entries_off + MLOC2_ENTRY_BYTES, h0 - 1u64)
+    assert !verify_mloc2(uns_hash.view_of())
+
+    // Out-of-bounds val_off / val_len and mid-UTF-8-codepoint slice rejected.
+    let oob_val: Vec<u8> = mloc2_clone_bytes(good.view_of())
+    mloc2_write_u32_le(mut oob_val, entries_off + 12u64, 9999u32)
+    assert !verify_mloc2(oob_val.view_of())
+
+    // Find entry for k1 in en_us ("aé日😀" = 10 bytes); slice starting at byte 2 (mid-codepoint).
+    let hk1: u64 = mloc2_key_hash("k1")
+    let k1_eoff: u64 = if h0 == hk1 { entries_off } else { entries_off + MLOC2_ENTRY_BYTES }
+    let orig_vo: u32 = std.bytes.load_u32_le(good.view_of(), k1_eoff + 8u64)
+    let split_utf8: Vec<u8> = mloc2_clone_bytes(good.view_of())
+    mloc2_write_u32_le(mut split_utf8, k1_eoff + 8u64, orig_vo + 2u32)
+    mloc2_write_u32_le(mut split_utf8, k1_eoff + 12u64, 2u32)
+    assert !verify_mloc2(split_utf8.view_of())
+    assert mloc2_get(split_utf8.view_of(), "en_us", "k1").is_none()
+
+    // Non-empty pool when total_entries == 0 rejected.
+    let non_empty_pool: std.bytes.Bytes = std.bytes.Bytes.new()
+    non_empty_pool.push_u32_le(MLOC2_MAGIC)
+    non_empty_pool.push_u32_le(MLOC2_VERSION)
+    non_empty_pool.push_u32_le(0u32)
+    non_empty_pool.push_u32_le(MLOC2_NO_LOCALE)
+    non_empty_pool.push_u32_le(0u32)
+    non_empty_pool.push_u32_le(2u32)
+    non_empty_pool.push_bytes(['o', 'k'])
+    assert !verify_mloc2(non_empty_pool.view_of())
+
+    // u32::MAX locale_count overflow rejected cleanly.
+    let ov: Vec<u8> = mloc2_clone_bytes(good.view_of())
+    mloc2_write_u32_le(mut ov, 8u64, 0xFFFF_FFFFu32)
+    assert !verify_mloc2(ov.view_of())
+    assert mloc2_get(ov.view_of(), "en_us", "k1").is_none()
+}
+
+test "TextComponent render_plain handles all variants, locales, placeholders, and missing args" {
+    let b: Mloc2Builder = Mloc2Builder.new()
+    b.add("en_us", "chat.greet", "Hello %s, welcome to %s!")
+    b.add("fr_fr", "chat.greet", "Bonjour %2$$s et %1$$s!")
+    b.add("en_us", "chat.swap", "%2$$s before %1$$s (100%%) [%1$$s]")
+    b.add("en_us", "chat.only_en", "Fallback: %s")
+    b.add("en_us", "item.gem", "Diamond")
+    b.add("fr_fr", "item.gem", "Diamant")
+    b.add("en_us", "chat.need3", "A=%s B=%2$$s C=%3$$s D=%s")
+    let raw: Vec<u8> = b.finish()
+    let .Some(mloc) = Mloc2Reader.open(raw.view_of()) else { assert false; return }
+
+    // Literal, Keybind, and all 5 style wrappers flatten cleanly.
+    assert render_plain(TextComponent.literal("plain text"), mloc, "en_us") == "plain text"
+    assert render_plain(TextComponent.keybind("key.inventory"), mloc, "en_us") == "key.inventory"
+    let styled: TextComponent = TextComponent.color(
+        0xFF5555FFu32,
+        TextComponent.bold(
+            TextComponent.italic(
+                TextComponent.underlined(
+                    TextComponent.strikethrough(TextComponent.literal("styled")),
+                ),
+            ),
+        ),
+    )
+    assert render_plain(styled, mloc, "en_us") == "styled"
+
+    // Translatable with %s and positional %1$s/%2$s and nested translated/styled/keybind args.
+    let args1: Vec<TextComponent> = Vec.new<TextComponent>()
+    args1.push(TextComponent.bold(TextComponent.translatable("item.gem", Vec.new<TextComponent>())))
+    args1.push(TextComponent.keybind("key.jump"))
+    let c1: TextComponent = TextComponent.translatable("chat.greet", move args1)
+    assert render_plain(c1, mloc, "en_us") == "Hello Diamond, welcome to key.jump!"
+    assert render_plain(c1, mloc, "fr_fr") == "Bonjour key.jump et Diamant!"
+    assert render_plain(c1, mloc, "de_de") == "Hello Diamond, welcome to key.jump!"
+
+    // Escaped %% and repeated positional placeholders.
+    let args_swap: Vec<TextComponent> = Vec.new<TextComponent>()
+    args_swap.push(TextComponent.literal("first"))
+    args_swap.push(TextComponent.literal("second"))
+    let c_swap: TextComponent = TextComponent.translatable("chat.swap", move args_swap)
+    assert render_plain(c_swap, mloc, "en_us") == "second before first (100%) [first]"
+
+    // Missing key in fr_fr falls back to en_us; missing everywhere falls back to raw key.
+    let args_fb: Vec<TextComponent> = Vec.new<TextComponent>()
+    args_fb.push(TextComponent.literal("ok"))
+    let c_fb: TextComponent = TextComponent.translatable("chat.only_en", move args_fb)
+    assert render_plain(c_fb, mloc, "fr_fr") == "Fallback: ok"
+
+    let c_miss: TextComponent = TextComponent.translatable("unknown.key", Vec.new<TextComponent>())
+    assert render_plain(c_miss, mloc, "en_us") == "unknown.key"
+
+    let args_miss_tmpl: Vec<TextComponent> = Vec.new<TextComponent>()
+    args_miss_tmpl.push(TextComponent.literal("42"))
+    let c_miss_tmpl: TextComponent = TextComponent.translatable("Raw %s!", move args_miss_tmpl)
+    assert render_plain(c_miss_tmpl, mloc, "en_us") == "Raw 42!"
+
+    // Missing / out-of-range / zero / overflowing args never crash and stay verbatim.
+    let one_arg: Vec<TextComponent> = Vec.new<TextComponent>()
+    one_arg.push(TextComponent.literal("X"))
+    let c_short: TextComponent = TextComponent.translatable("chat.need3", move one_arg)
+    assert render_plain(c_short, mloc, "en_us") == "A=X B=%2$$s C=%3$$s D=%s"
+
+    let zero_args: TextComponent = TextComponent.translatable("chat.need3", Vec.new<TextComponent>())
+    assert render_plain(zero_args, mloc, "en_us") == "A=%s B=%2$$s C=%3$$s D=%s"
+
+    let bad_pos: TextComponent = TextComponent.translatable("%0$$s %99999999999999999999999$$s %", Vec.new<TextComponent>())
+    assert render_plain(bad_pos, mloc, "en_us") == "%0$$s %99999999999999999999999$$s %"
+
+    // Substituted argument containing %s is not re-expanded.
+    let inj: Vec<TextComponent> = Vec.new<TextComponent>()
+    inj.push(TextComponent.literal("%s"))
+    inj.push(TextComponent.literal("safe"))
+    let c_inj: TextComponent = TextComponent.translatable("chat.greet", move inj)
+    assert render_plain(c_inj, mloc, "en_us") == "Hello %s, welcome to safe!"
+
+    // Empty reader opened from MLOC2_EMPTY_BLOB works without panic.
+    let .Some(empty_r) = Mloc2Reader.open(MLOC2_EMPTY_BLOB) else { assert false; return }
+    assert render_plain(TextComponent.translatable("chat.greet", Vec.new<TextComponent>()), empty_r, "en_us") == "chat.greet"
+
+    // Depth guard terminates deeply nested wrappers cleanly.
+    let deep: TextComponent = TextComponent.literal("bottom")
+    let d: u32 = 0u32
+    while d < MLOC2_MAX_COMPONENT_DEPTH + 8u32 {
+        deep = TextComponent.bold(move deep)
+        d += 1u32
+    }
+    assert render_plain(deep, mloc, "en_us") == ""
+}

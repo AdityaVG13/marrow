@@ -414,68 +414,50 @@ priv fn format_dup_merge_warning(
     bytes_to_str_lossy(wb)
 }
 
-priv fn plan_open_archive(
-    kind: UpstreamKind,
-    zip_bytes: [u8],
-    arch: zip.ZipArchive,
-) -> ImportPlan {
-    let n: u64 = arch.entries.len()
-    let prefix_len: u64 = detect_wrapper_prefix_len(zip_bytes, arch)
-    let raw_planned: Vec<RawPlanned> = Vec.new<RawPlanned>()
-    let warnings: Vec<str> = Vec.new<str>()
-    let excluded_count: u64 = 0u64
-    let skipped_non_asset: u64 = 0u64
-    let merged_duplicate_entries: u64 = 0u64
-
-    let i: u64 = 0u64
-    while i < n {
-        let e: zip.ZipEntry = arch.entries[i]
-        let raw_name: [u8] = zip.entry_name(zip_bytes, e)
-        if e.is_symlink {
-            excluded_count += 1u64
-            warnings.push(concat_two("excluded symlink entry: ", sanitize_path_for_warning(raw_name)))
-        } else if !is_safe_import_path(raw_name) {
-            excluded_count += 1u64
-            warnings.push(concat_two("excluded unsafe path entry: ", sanitize_path_for_warning(raw_name)))
-        } else if e.is_dir {
-            skipped_non_asset += 1u64
-        } else if raw_name.len() <= prefix_len {
-            skipped_non_asset += 1u64
-        } else {
-            let stripped: [u8] = raw_name[prefix_len..raw_name.len()]
-            match try_slice_to_str(stripped) {
-                .None => {
-                    excluded_count += 1u64
-                    warnings.push("excluded non-UTF-8 path entry")
-                },
-                .Some(norm_path) => {
-                    match classify_path(kind, norm_path) {
-                        .Excluded => excluded_count += 1u64,
-                        .SkippedNonAsset => skipped_non_asset += 1u64,
-                        .Allowed => {
-                            match normalize_resource_path(norm_path) {
-                                .None => skipped_non_asset += 1u64,
-                                .Some(canon) => {
-                                    let ak: AssetKind = classify_asset_kind(canon)
-                                    let gr: u8 = source_gen_rank(raw_name)
-                                    raw_planned.push(RawPlanned {
-                                        entry_idx: i,
-                                        gen_rank: gr,
-                                        canon: move canon,
-                                        kind: ak,
-                                    })
-                                },
-                            }
-                        },
-                    }
+priv fn append_scanned_entry(
+    i: u64,
+    raw_name: [u8],
+    verdict: PathVerdict,
+    norm_path: str,
+    mut raw_planned: Vec<RawPlanned>,
+    mut excluded_count: u64,
+    mut skipped_non_asset: u64,
+) {
+    match verdict {
+        .Excluded => excluded_count += 1u64,
+        .SkippedNonAsset => skipped_non_asset += 1u64,
+        .Allowed => {
+            match normalize_resource_path(norm_path) {
+                .None => skipped_non_asset += 1u64,
+                .Some(canon) => {
+                    let ak: AssetKind = classify_asset_kind(canon)
+                    let gr: u8 = source_gen_rank(raw_name)
+                    raw_planned.push(RawPlanned {
+                        entry_idx: i,
+                        gen_rank: gr,
+                        canon: move canon,
+                        kind: ak,
+                    })
                 },
             }
-        }
-        i += 1u64
+        },
     }
+}
+
+priv fn finalize_import_plan(
+    zip_bytes: [u8],
+    arch: zip.ZipArchive,
+    raw_planned: [RawPlanned],
+    excluded_count: u64,
+    initial_skipped: u64,
+    move warnings: Vec<str>,
+) -> ImportPlan {
+    let n: u64 = arch.entries.len()
+    let skipped_non_asset: u64 = initial_skipped
+    let merged_duplicate_entries: u64 = 0u64
 
     // Sort by (canon, gen_rank, raw_name, entry_idx) in worst-case O(N log N) (no hash map).
-    let order: Vec<u64> = sort_planned_order(zip_bytes, arch, raw_planned.view_of())
+    let order: Vec<u64> = sort_planned_order(zip_bytes, arch, raw_planned)
     let dedup: Vec<PlannedEntry> = Vec.with_capacity<PlannedEntry>(order.len())
     let included_textures: u64 = 0u64
     let included_models: u64 = 0u64
@@ -515,7 +497,7 @@ priv fn plan_open_archive(
                 warnings.push(format_dup_merge_warning(
                     zip_bytes,
                     arch,
-                    raw_planned.view_of(),
+                    raw_planned,
                     order.view_of(),
                     run_start,
                     run_end,
@@ -598,6 +580,121 @@ priv fn plan_open_archive(
     }
 }
 
+priv fn plan_open_archive(
+    kind: UpstreamKind,
+    zip_bytes: [u8],
+    arch: zip.ZipArchive,
+) -> ImportPlan {
+    let n: u64 = arch.entries.len()
+    let prefix_len: u64 = detect_wrapper_prefix_len(zip_bytes, arch)
+    let raw_planned: Vec<RawPlanned> = Vec.new<RawPlanned>()
+    let warnings: Vec<str> = Vec.new<str>()
+    let excluded_count: u64 = 0u64
+    let skipped_non_asset: u64 = 0u64
+
+    let i: u64 = 0u64
+    while i < n {
+        let e: zip.ZipEntry = arch.entries[i]
+        let raw_name: [u8] = zip.entry_name(zip_bytes, e)
+        if e.is_symlink {
+            excluded_count += 1u64
+            warnings.push(concat_two("excluded symlink entry: ", sanitize_path_for_warning(raw_name)))
+        } else if !is_safe_import_path(raw_name) {
+            excluded_count += 1u64
+            warnings.push(concat_two("excluded unsafe path entry: ", sanitize_path_for_warning(raw_name)))
+        } else if e.is_dir || raw_name.len() <= prefix_len {
+            skipped_non_asset += 1u64
+        } else {
+            let stripped: [u8] = raw_name[prefix_len..raw_name.len()]
+            match try_slice_to_str(stripped) {
+                .None => {
+                    excluded_count += 1u64
+                    warnings.push("excluded non-UTF-8 path entry")
+                },
+                .Some(norm_path) => {
+                    let v: PathVerdict = classify_path(kind, norm_path)
+                    append_scanned_entry(
+                        i,
+                        raw_name,
+                        v,
+                        norm_path,
+                        mut raw_planned,
+                        mut excluded_count,
+                        mut skipped_non_asset,
+                    )
+                },
+            }
+        }
+        i += 1u64
+    }
+
+    finalize_import_plan(
+        zip_bytes,
+        arch,
+        raw_planned.view_of(),
+        excluded_count,
+        skipped_non_asset,
+        move warnings,
+    )
+}
+
+priv fn plan_open_archive_with_policy(
+    policy: ImportPolicy,
+    zip_bytes: [u8],
+    arch: zip.ZipArchive,
+) -> ImportPlan {
+    let n: u64 = arch.entries.len()
+    let prefix_len: u64 = detect_wrapper_prefix_len(zip_bytes, arch)
+    let raw_planned: Vec<RawPlanned> = Vec.new<RawPlanned>()
+    let warnings: Vec<str> = Vec.new<str>()
+    let excluded_count: u64 = 0u64
+    let skipped_non_asset: u64 = 0u64
+
+    let i: u64 = 0u64
+    while i < n {
+        let e: zip.ZipEntry = arch.entries[i]
+        let raw_name: [u8] = zip.entry_name(zip_bytes, e)
+        if e.is_symlink {
+            excluded_count += 1u64
+            warnings.push(concat_two("excluded symlink entry: ", sanitize_path_for_warning(raw_name)))
+        } else if !is_safe_import_path(raw_name) {
+            excluded_count += 1u64
+            warnings.push(concat_two("excluded unsafe path entry: ", sanitize_path_for_warning(raw_name)))
+        } else if e.is_dir || raw_name.len() <= prefix_len {
+            skipped_non_asset += 1u64
+        } else {
+            let stripped: [u8] = raw_name[prefix_len..raw_name.len()]
+            match try_slice_to_str(stripped) {
+                .None => {
+                    excluded_count += 1u64
+                    warnings.push("excluded non-UTF-8 path entry")
+                },
+                .Some(norm_path) => {
+                    let v: PathVerdict = classify_path_with_policy(policy, norm_path)
+                    append_scanned_entry(
+                        i,
+                        raw_name,
+                        v,
+                        norm_path,
+                        mut raw_planned,
+                        mut excluded_count,
+                        mut skipped_non_asset,
+                    )
+                },
+            }
+        }
+        i += 1u64
+    }
+
+    finalize_import_plan(
+        zip_bytes,
+        arch,
+        raw_planned.view_of(),
+        excluded_count,
+        skipped_non_asset,
+        move warnings,
+    )
+}
 /// Inspects `zip_bytes` without decompressing any entry payload, stripping an optional
 /// GitHub `<repo>-<sha>/` top-level directory prefix and classifying every entry under `kind`.
 pub fn inspect_archive(

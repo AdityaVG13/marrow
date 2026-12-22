@@ -176,9 +176,6 @@ public final class Adapter17 implements MarrowBridge.Dispatcher, MarrowBridge17.
         if (pt >= 0f) {
             rt.frame.putFloat(OFF_PARTIAL_TICK, pt);
         }
-        if (rt.agent && rt.isInitialized()) {
-            rt.pollControl();
-        }
         applyOut(rt.dispatchIfActive(HOOK_FRAME_BEGIN));
     }
 

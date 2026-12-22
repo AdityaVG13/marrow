@@ -1,0 +1,1939 @@
+namespace chunk
+
+// Baked-model chunk-section mesher (`BakedModelChunkMesher`), variable-rect atlas sprite
+// table (`SpriteRect`), flat CSR block-model registry (`BakedModelTable`), packed 16-byte
+// `TerrainVertex` (`Q10.6` sub-voxel fixed-point, GL 3.2 Core / macOS GL 4.1 safe),
+// vanilla-faithful 4-corner smooth AO + lightmap averaging (`compute_vertex_ao_light`),
+// diagonal-flip triangle emission, 7-facing-bucket output (`mesh_section_baked`), and
+// `8x4x8` (`256`-section) `RegionOriginTable` sub-allocator emitting parallel arrays for
+// `msys_gl_multi_draw_elements_base_vertex`.
+//
+// Pure package (`caps: []`). All coordinates and winding match `section.blood`,
+// `mesher.blood`, `translucent_sort.blood`, and `perf_terrain`.
+
+/// Fixed-point `Q10.6` scale factor: `64` units equal `1.0` block (`1` unit = `1/64` block = `0.25 px`).
+pub const BAKED_SUBVOXEL_SCALE: i16 = 64i16
+
+/// Unsigned bias added to each signed `Q10.6` coordinate when packing into `TerrainVertex`
+/// (`12` bits represent `[-512..=3583]`, covering `[-8.0..+55.984]` blocks).
+pub const BAKED_POS_BIAS: i32 = 512i32
+
+/// Minimum signed `Q10.6` coordinate representable in `TerrainVertex` (`-512` = `-8.0` blocks).
+pub const BAKED_POS_MIN: i16 = -512i16
+
+/// Maximum signed `Q10.6` coordinate representable in `TerrainVertex` (`3583` = `+55.984` blocks).
+pub const BAKED_POS_MAX: i16 = 3583i16
+
+/// Number of terrain render passes (`LAYER_SOLID`, `LAYER_CUTOUT`, `LAYER_TRANSLUCENT`).
+pub const BAKED_PASS_COUNT: u32 = 3u32
+
+/// Number of per-section facing buckets (`6` cardinal faces plus `BAKED_BUCKET_UNASSIGNED`).
+pub const BAKED_FACE_BUCKET_COUNT: u32 = 7u32
+
+/// Total `(render_pass, facing_bucket)` slots per section (`3 * 7 = 21`).
+pub const BAKED_TOTAL_BUCKETS: u32 = 21u32
+
+/// Facing bucket `0`: downward (`-Y`), matching `FACE_DOWN`.
+pub const BAKED_BUCKET_DOWN: u8 = 0u8
+
+/// Facing bucket `1`: upward (`+Y`), matching `FACE_UP`.
+pub const BAKED_BUCKET_UP: u8 = 1u8
+
+/// Facing bucket `2`: northward (`-Z`), matching `FACE_NORTH`.
+pub const BAKED_BUCKET_NORTH: u8 = 2u8
+
+/// Facing bucket `3`: southward (`+Z`), matching `FACE_SOUTH`.
+pub const BAKED_BUCKET_SOUTH: u8 = 3u8
+
+/// Facing bucket `4`: westward (`-X`), matching `FACE_WEST`.
+pub const BAKED_BUCKET_WEST: u8 = 4u8
+
+/// Facing bucket `5`: eastward (`+X`), matching `FACE_EAST`.
+pub const BAKED_BUCKET_EAST: u8 = 5u8
+
+/// Facing bucket `6`: non-axis-aligned, sloped, or double-sided quads (never backface-culled).
+pub const BAKED_BUCKET_UNASSIGNED: u8 = 6u8
+
+/// `BakedModelQuad.cull_face` value indicating an uncullable interior or diagonal quad (`-1`).
+pub const BAKED_CULL_NONE: i8 = -1i8
+
+/// `BakedModelQuad.tint_index` value indicating an untinted quad (`-1`).
+pub const BAKED_TINT_NONE: i8 = -1i8
+
+/// Number of supported layered tint channels per voxel (`tint_index` in `0..=3`).
+pub const BAKED_MAX_TINT_LAYERS: u32 = 4u32
+
+/// Maximum vanilla fluid level (`0` = source, `1..=7` = flowing, `8` = falling full block).
+pub const BAKED_FLUID_LEVEL_MAX: u8 = 8u8
+
+/// Exact byte size of one `@repr(C)` `TerrainVertex` (`16` bytes; one quad = one 64-byte cache line).
+pub const TERRAIN_VERTEX_BYTES: u64 = 16u64
+
+/// Number of vertices emitted per baked quad (`4`).
+pub const TERRAIN_VERTS_PER_QUAD: u32 = 4u32
+
+/// Number of `u32` CCW triangle indices emitted per baked quad (`6`).
+pub const TERRAIN_INDICES_PER_QUAD: u32 = 6u32
+
+/// Region arena width in chunk sections (`8`).
+pub const REGION_DIM_X: u32 = 8u32
+
+/// Region arena height in chunk sections (`4`).
+pub const REGION_DIM_Y: u32 = 4u32
+
+/// Region arena depth in chunk sections (`8`).
+pub const REGION_DIM_Z: u32 = 8u32
+
+/// Total chunk sections tracked by one `8x4x8` `RegionOriginTable` (`256`).
+pub const REGION_SECTION_COUNT: u32 = 256u32
+
+/// Sentinel slot index returned when no region slot matches (`0xFFFF`).
+pub const REGION_SLOT_INVALID: u16 = 0xFFFFu16
+
+priv const BM_STRIDE_X: i64 = 1i64
+priv const BM_STRIDE_Z: i64 = 18i64
+priv const BM_STRIDE_Y: i64 = 324i64
+priv const BM_INT32_MAX_U32: u32 = 0x7FFF_FFFFu32
+priv const BM_INT32_MAX_U64: u64 = 0x7FFF_FFFFu64
+priv const BM_POS_MASK: u32 = 0x0FFFu32
+priv const BM_LIGHT_SUM_MAX: u32 = 60u32
+priv const BM_FACE_MASK_ALL: u8 = 0x7Fu8
+priv const BM_SECTION_EXTENT_F64: f64 = 16.0f64
+priv const BM_BUCKET_COUNT_U64: u64 = 21u64
+priv const BM_REGION_COUNT_U64: u64 = 256u64
+
+/// Variable-size normalized `[0..=65535]` UV rectangle for one stitched `TextureAtlasSprite`.
+@repr(C)
+@derive(Copy, Eq)
+pub struct SpriteRect {
+    /// Minimum normalized U coordinate (`0..=65535`).
+    pub u0: u16,
+    /// Minimum normalized V coordinate (`0..=65535`).
+    pub v0: u16,
+    /// Maximum normalized U coordinate (`0..=65535`).
+    pub u1: u16,
+    /// Maximum normalized V coordinate (`0..=65535`).
+    pub v1: u16,
+}
+
+/// Returns the identity `SpriteRect` spanning `[0..=65535]` on both axes.
+pub fn sprite_rect_full() -> SpriteRect {
+    SpriteRect { u0: 0u16, v0: 0u16, u1: 65535u16, v1: 65535u16 }
+}
+
+priv fn bm_lerp_u16(a: u16, b: u16, t: u16) -> u16 {
+    let diff: i64 = b.to_i64() - a.to_i64()
+    let num: i64 = diff * t.to_i64()
+    let delta: i64 = if num >= 0i64 {
+        (num + 32767i64) / 65535i64
+    } else {
+        (num - 32767i64) / 65535i64
+    }
+    std.num.clamp<i64>(a.to_i64() + delta, 0i64, 65535i64).to_u16()
+}
+
+/// Remaps sprite-local normalized `[0..=65535]` coordinates `(local_u, local_v)` into
+/// the atlas sub-rectangle `rect`, preserving exact endpoints and supporting flipped rects.
+pub fn sprite_rect_remap_uv(rect: SpriteRect, local_u: u16, local_v: u16) -> (u16, u16) {
+    (bm_lerp_u16(rect.u0, rect.u1, local_u), bm_lerp_u16(rect.v0, rect.v1, local_v))
+}
+
+/// Pre-baked block-model quad template in block-local `Q10.6` fixed-point coordinates
+/// (`64 = 1.0` block, `1 = 1/64` block = `0.25 px` on a 16-texel face).
+///
+/// Corners `0..4` follow right-handed CCW order around the outward normal so default
+/// triangulation emits `(0, 1, 2, 2, 3, 0)` and AO-flipped triangulation emits
+/// `(1, 2, 3, 3, 0, 1)`.
+@derive(Copy, Eq)
+pub struct BakedModelQuad {
+    /// Block-local corner X coordinates in `Q10.6` (`0..=64` for a unit voxel).
+    pub x: [i16; 4],
+    /// Block-local corner Y coordinates in `Q10.6` (`0..=64` for a unit voxel).
+    pub y: [i16; 4],
+    /// Block-local corner Z coordinates in `Q10.6` (`0..=64` for a unit voxel).
+    pub z: [i16; 4],
+    /// Sprite-local normalized `[0..=65535]` corner UVs `[u0, v0, u1, v1, u2, v2, u3, v3]`.
+    pub uv: [u16; 8],
+    /// Index into the caller's `SpriteRect` slice (out-of-range defaults to full `[0..=65535]`).
+    pub sprite_id: u32,
+    /// Neighbor face checked for occlusion culling (`BAKED_CULL_NONE = -1` or `0..=5` `FACE_*`).
+    pub cull_face: i8,
+    /// Outward normal face (`0..=5` `FACE_*`, or `BAKED_BUCKET_UNASSIGNED = 6` for diagonal/sloped).
+    pub normal_face: u8,
+    /// Layered tint channel (`BAKED_TINT_NONE = -1` untinted, or `0..=3` for overlays).
+    pub tint_index: i8,
+    /// Whether Minecraft directional face shading and smooth AO modulate this quad.
+    pub shade: bool,
+    /// Render pass (`LAYER_SOLID = 0`, `LAYER_CUTOUT = 1`, `LAYER_TRANSLUCENT = 2`).
+    pub render_pass: u8,
+}
+
+priv fn bm_q6_to_uv(v: i16) -> u16 {
+    let clamped: i64 = std.num.clamp<i64>(v.to_i64(), 0i64, 64i64)
+    ((clamped * 65535i64 + 32i64) / 64i64).to_u16()
+}
+
+/// Builds one axis-aligned box face quad in block-local `Q10.6` coordinates (`[x0..x1]`,
+/// `[y0..y1]`, `[z0..z1]`) with exact right-handed CCW outward winding matching
+/// `mesher.blood` and proportional sprite-local UVs.
+pub fn baked_quad_box_face(
+    x0: i16,
+    y0: i16,
+    z0: i16,
+    x1: i16,
+    y1: i16,
+    z1: i16,
+    face: u8,
+    sprite_id: u32,
+    cull_face: i8,
+    tint_index: i8,
+    shade: bool,
+    render_pass: u8,
+) -> BakedModelQuad {
+    let ux0: u16 = bm_q6_to_uv(x0)
+    let ux1: u16 = bm_q6_to_uv(x1)
+    let uy0: u16 = 65535u16 - bm_q6_to_uv(y0)
+    let uy1: u16 = 65535u16 - bm_q6_to_uv(y1)
+    let uz0: u16 = bm_q6_to_uv(z0)
+    let uz1: u16 = bm_q6_to_uv(z1)
+    let qx: [i16; 4] = [x0, x1, x1, x0]
+    let qy: [i16; 4] = [y0, y0, y0, y0]
+    let qz: [i16; 4] = [z0, z0, z1, z1]
+    let quv: [u16; 8] = [ux0, uz0, ux1, uz0, ux1, uz1, ux0, uz1]
+    if face == FACE_DOWN {
+        qx = [x0, x1, x1, x0]
+        qy = [y0, y0, y0, y0]
+        qz = [z0, z0, z1, z1]
+        quv = [ux0, uz0, ux1, uz0, ux1, uz1, ux0, uz1]
+    } else if face == FACE_UP {
+        qx = [x0, x0, x1, x1]
+        qy = [y1, y1, y1, y1]
+        qz = [z0, z1, z1, z0]
+        quv = [ux0, uz0, ux0, uz1, ux1, uz1, ux1, uz0]
+    } else if face == FACE_NORTH {
+        qx = [x0, x0, x1, x1]
+        qy = [y0, y1, y1, y0]
+        qz = [z0, z0, z0, z0]
+        quv = [ux0, uy0, ux0, uy1, ux1, uy1, ux1, uy0]
+    } else if face == FACE_SOUTH {
+        qx = [x0, x1, x1, x0]
+        qy = [y0, y0, y1, y1]
+        qz = [z1, z1, z1, z1]
+        quv = [ux0, uy0, ux1, uy0, ux1, uy1, ux0, uy1]
+    } else if face == FACE_WEST {
+        qx = [x0, x0, x0, x0]
+        qy = [y0, y0, y1, y1]
+        qz = [z0, z1, z1, z0]
+        quv = [uz0, uy0, uz1, uy0, uz1, uy1, uz0, uy1]
+    } else {
+        qx = [x1, x1, x1, x1]
+        qy = [y0, y1, y1, y0]
+        qz = [z0, z0, z1, z1]
+        quv = [uz0, uy0, uz0, uy1, uz1, uy1, uz1, uy0]
+    }
+    let nf: u8 = if face < FACE_COUNT { face } else { FACE_EAST }
+    BakedModelQuad {
+        x: qx,
+        y: qy,
+        z: qz,
+        uv: quv,
+        sprite_id: sprite_id,
+        cull_face: cull_face,
+        normal_face: nf,
+        tint_index: tint_index,
+        shade: shade,
+        render_pass: render_pass,
+    }
+}
+
+/// Builds one diagonal X-quad for cross foliage (tall grass, flowers, saplings, cobwebs).
+///
+/// `plane` (`0..=3`, masked mod 4): `0` front `(0,0)->(64,64)`, `1` back `(64,64)->(0,0)`,
+/// `2` front `(64,0)->(0,64)`, `3` back `(0,64)->(64,0)`. Uses `cull_face = BAKED_CULL_NONE`,
+/// `normal_face = BAKED_BUCKET_UNASSIGNED`, and `shade = false` matching vanilla cross models.
+pub fn baked_quad_cross(
+    plane: u8,
+    sprite_id: u32,
+    tint_index: i8,
+    render_pass: u8,
+) -> BakedModelQuad {
+    let p: u8 = plane & 3u8
+    let qx: [i16; 4] = [0i16, 64i16, 64i16, 0i16]
+    let qz: [i16; 4] = [0i16, 64i16, 64i16, 0i16]
+    if p == 0u8 {
+        qx = [0i16, 64i16, 64i16, 0i16]
+        qz = [0i16, 64i16, 64i16, 0i16]
+    } else if p == 1u8 {
+        qx = [64i16, 0i16, 0i16, 64i16]
+        qz = [64i16, 0i16, 0i16, 64i16]
+    } else if p == 2u8 {
+        qx = [64i16, 0i16, 0i16, 64i16]
+        qz = [0i16, 64i16, 64i16, 0i16]
+    } else {
+        qx = [0i16, 64i16, 64i16, 0i16]
+        qz = [64i16, 0i16, 0i16, 64i16]
+    }
+    BakedModelQuad {
+        x: qx,
+        y: [0i16, 0i16, 64i16, 64i16],
+        z: qz,
+        uv: [0u16, 65535u16, 65535u16, 65535u16, 65535u16, 0u16, 0u16, 0u16],
+        sprite_id: sprite_id,
+        cull_face: BAKED_CULL_NONE,
+        normal_face: BAKED_BUCKET_UNASSIGNED,
+        tint_index: tint_index,
+        shade: false,
+        render_pass: render_pass,
+    }
+}
+
+/// Maps a vanilla fluid level (`0..=8`) to its top-surface height in `Q10.6` (`0..=64`).
+///
+/// Level `0` (source) returns `56` (`14/16` block), flowing levels `1..=7` step down
+/// monotonically (`(8 - level) * 7`: `49, 42, 35, 28, 21, 14, 7`), and level `>= 8`
+/// (falling fluid) returns `64` (full block height).
+pub fn baked_fluid_top_height_q6(fluid_level: u8) -> i16 {
+    if fluid_level >= BAKED_FLUID_LEVEL_MAX {
+        return BAKED_SUBVOXEL_SCALE
+    }
+    ((8u16 - fluid_level.to_u16()) * 7u16).to_i16()
+}
+
+/// Builds a sloped or flat translucent fluid top quad with CCW `+Y` winding from four
+/// `Q10.6` corner heights: `h00` at `(0, 0)`, `h01` at `(0, 64)`, `h11` at `(64, 64)`,
+/// and `h10` at `(64, 0)`.
+///
+/// Flat surfaces use `normal_face = FACE_UP`; full-height `64` flat surfaces allow
+/// upward culling (`cull_face = FACE_UP`). Sloped surfaces use `BAKED_BUCKET_UNASSIGNED`
+/// and `BAKED_CULL_NONE` so tilted water planes are never spuriously backface-culled.
+pub fn baked_quad_fluid_top(
+    h00: i16,
+    h01: i16,
+    h11: i16,
+    h10: i16,
+    sprite_id: u32,
+    tint_index: i8,
+) -> BakedModelQuad {
+    let is_flat: bool = h00 == h01 && h01 == h11 && h11 == h10
+    let is_full: bool = is_flat && h00 >= BAKED_SUBVOXEL_SCALE
+    BakedModelQuad {
+        x: [0i16, 0i16, 64i16, 64i16],
+        y: [h00, h01, h11, h10],
+        z: [0i16, 64i16, 64i16, 0i16],
+        uv: [0u16, 0u16, 0u16, 65535u16, 65535u16, 65535u16, 65535u16, 0u16],
+        sprite_id: sprite_id,
+        cull_face: if is_full { FACE_UP.to_i8() } else { BAKED_CULL_NONE },
+        normal_face: if is_flat { FACE_UP } else { BAKED_BUCKET_UNASSIGNED },
+        tint_index: tint_index,
+        shade: true,
+        render_pass: LAYER_TRANSLUCENT,
+    }
+}
+
+/// Returns the canonical `0..=6` facing bucket for `q` (`0..=5` matching `FACE_*`,
+/// `BAKED_BUCKET_UNASSIGNED = 6` otherwise), matching `perf_terrain.FacingBucket`.
+pub fn baked_facing_bucket(q: BakedModelQuad) -> u8 {
+    if q.normal_face < FACE_COUNT {
+        q.normal_face
+    } else {
+        BAKED_BUCKET_UNASSIGNED
+    }
+}
+
+/// CSR slice span into `BakedModelTable.quads` for one block `state_id`.
+@derive(Copy, Eq)
+pub struct ModelQuadSpan {
+    /// First quad index inside `BakedModelTable.quads`.
+    pub quad_start: u32,
+    /// Number of quads emitted for this block state (`0` for air or invisible states).
+    pub quad_count: u32,
+}
+
+/// Flat CSR registry mapping `state_id: u32` to its `BakedModelQuad` slice plus packed
+/// 1-bit-per-state `is_full_opaque` and `is_cull_self` bitsets.
+pub struct BakedModelTable {
+    /// Per-state CSR `(quad_start, quad_count)` entries indexed by `state_id`.
+    pub spans: Vec<ModelQuadSpan>,
+    /// Flat contiguous array of all baked block-model quads across registered states.
+    pub quads: Vec<BakedModelQuad>,
+    /// Packed 1-bit-per-state full-opaque occluder bitset (`(bits[id >> 3] >> (id & 7)) & 1`).
+    pub is_full_opaque: Vec<u8>,
+    /// Packed 1-bit-per-state self-cull bitset (e.g. water, ice, stained glass).
+    pub is_cull_self: Vec<u8>,
+}
+
+priv fn bm_empty_span() -> ModelQuadSpan {
+    ModelQuadSpan { quad_start: 0u32, quad_count: 0u32 }
+}
+
+/// Allocates an empty `BakedModelTable` supporting block state IDs `0..state_count`.
+pub fn baked_model_table_new(state_count: u32) -> BakedModelTable {
+    let n: u64 = state_count.to_u64()
+    let bit_bytes: u64 = (n + 7u64) >> 3u64
+    BakedModelTable {
+        spans: Vec.filled<ModelQuadSpan>(n, bm_empty_span()),
+        quads: Vec.new<BakedModelQuad>(),
+        is_full_opaque: Vec.filled<u8>(bit_bytes, 0u8),
+        is_cull_self: Vec.filled<u8>(bit_bytes, 0u8),
+    }
+}
+
+priv fn bm_set_bit(mut bits: [u8], id: u32, value: bool) {
+    let byte_i: u64 = (id >> 3u32).to_u64()
+    if byte_i >= bits.len() {
+        return
+    }
+    let mask: u8 = 1u8 << (id & 7u32).to_u8()
+    if value {
+        bits[byte_i] = bits[byte_i] | mask
+    } else {
+        bits[byte_i] = bits[byte_i] & (255u8 ^ mask)
+    }
+}
+
+/// Returns `true` when `state_id` is marked full-opaque in the packed `is_full_opaque` bitset.
+/// Out-of-range state IDs return `false`.
+pub fn baked_model_is_full_opaque(is_full_opaque: [u8], state_id: u32) -> bool {
+    let byte_i: u64 = (state_id >> 3u32).to_u64()
+    if byte_i >= is_full_opaque.len() {
+        return false
+    }
+    ((is_full_opaque[byte_i] >> (state_id & 7u32).to_u8()) & 1u8) != 0u8
+}
+
+/// Returns `true` when `state_id` is marked self-culling in the packed `is_cull_self` bitset.
+/// Out-of-range state IDs return `false`.
+pub fn baked_model_is_cull_self(is_cull_self: [u8], state_id: u32) -> bool {
+    let byte_i: u64 = (state_id >> 3u32).to_u64()
+    if byte_i >= is_cull_self.len() {
+        return false
+    }
+    ((is_cull_self[byte_i] >> (state_id & 7u32).to_u8()) & 1u8) != 0u8
+}
+
+/// Occlusion and face-culling classification for a registered block state.
+@derive(Copy, Eq)
+pub enum BakedOcclusion {
+    /// Non-opaque and non-self-culling (slabs, stairs, fences, torches, cross foliage).
+    None
+    /// Non-opaque block that culls touching faces of the identical state (glass, water, ice).
+    CullSelf
+    /// Full opaque `1x1x1` cube that culls adjacent faces and contributes ambient occlusion.
+    FullOpaque
+}
+
+/// Registers (or replaces) the baked quad list and `occlusion` mode for `state_id`.
+///
+/// Appends `quads` to `tbl.quads` and updates `tbl.spans[state_id]`, `is_full_opaque`,
+/// and `is_cull_self`. Returns `false` without mutating `tbl` when `state_id` is out of
+/// range or appending would exceed `u32` quad indexing.
+pub fn baked_model_table_set_state(
+    mut tbl: BakedModelTable,
+    state_id: u32,
+    quads: [BakedModelQuad],
+    occlusion: BakedOcclusion,
+) -> bool {
+    let sid: u64 = state_id.to_u64()
+    if sid >= tbl.spans.len() {
+        return false
+    }
+    let start: u64 = tbl.quads.len()
+    let add: u64 = quads.len()
+    if add > 0xFFFF_FFFFu64 || start > 0xFFFF_FFFFu64 - add {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < add {
+        tbl.quads.push(quads[i])
+        i += 1u64
+    }
+    tbl.spans[sid] = ModelQuadSpan { quad_start: start.to_u32(), quad_count: add.to_u32() }
+    let full_opaque: bool = match occlusion {
+        .FullOpaque => true,
+        .None => false,
+        .CullSelf => false,
+    }
+    let cull_self: bool = match occlusion {
+        .CullSelf => true,
+        .None => false,
+        .FullOpaque => false,
+    }
+    bm_set_bit(mut tbl.is_full_opaque.view_of_mut(), state_id, full_opaque)
+    bm_set_bit(mut tbl.is_cull_self.view_of_mut(), state_id, cull_self)
+    true
+}
+
+/// Looks up the validated CSR quad span for `state_id`. Returns an empty span when
+/// `state_id` is out of range, and clamps `quad_count` to `tbl.quads.len() - quad_start`.
+pub fn baked_model_table_span(tbl: BakedModelTable, state_id: u32) -> ModelQuadSpan {
+    let sid: u64 = state_id.to_u64()
+    if sid >= tbl.spans.len() {
+        return bm_empty_span()
+    }
+    let s: ModelQuadSpan = tbl.spans[sid]
+    let total: u64 = tbl.quads.len()
+    let start: u64 = s.quad_start.to_u64()
+    if start >= total {
+        return bm_empty_span()
+    }
+    let avail: u64 = total - start
+    let count: u64 = if s.quad_count.to_u64() <= avail { s.quad_count.to_u64() } else { avail }
+    ModelQuadSpan { quad_start: s.quad_start, quad_count: count.to_u32() }
+}
+
+/// Packed `16`-byte (`@repr(C)`, 4-byte aligned) terrain vertex for OpenGL 3.2 Core and
+/// macOS OpenGL 4.1 Core `glMultiDrawElementsBaseVertex` rendering (four vertices = one
+/// 64-byte cache line).
+///
+/// Storing the six logical fields unpacked (`3 x i16` + `u16` + `2 x u16` + `u32` +
+/// `2 x u8` + `u16`) would require `20` bytes, so `TerrainVertex` packs them losslessly
+/// into `16` bytes:
+/// - `pos_xy_sec` (offset `0`, `u32`, `GL_UNSIGNED_INT` integer attrib):
+///   `[x_q10_6 + 512: 12 | y_q10_6 + 512: 12 | section_id: 8]`
+///   covering `[-512..=3583]` (`[-8.0..+55.984]` blocks) and `256` region sections.
+/// - `pos_z_light_flags` (offset `4`, `u32`, `GL_UNSIGNED_INT` integer attrib):
+///   `[z_q10_6 + 512: 12 | light_block_sum: 6 | light_sky_sum: 6 | normal_face: 3 | facing_bucket: 3 | render_pass: 2]`
+///   where each 6-bit light field stores the exact 4-corner sum `0..=60` (expanded via
+///   `<< 2` to Minecraft's `0..=240` `uLightmap` coordinate with zero precision loss).
+/// - `u`, `v` (offsets `8`, `10`, `u16`, `GL_UNSIGNED_SHORT` normalized): atlas UVs.
+/// - `color_rgba8` (offset `12`, `u32`, canonical `0xRRGGBBAA`): pre-baked
+///   `directional_shade * smooth_ao * biome_tint`.
+@repr(C)
+@derive(Copy, Eq)
+pub struct TerrainVertex {
+    /// Packed `[x_q10_6 + 512: 12 | y_q10_6 + 512: 12 | section_id: 8]`.
+    pub pos_xy_sec: u32,
+    /// Packed `[z_q10_6 + 512: 12 | light_blk_sum: 6 | light_sky_sum: 6 | normal_face: 3 | facing_bucket: 3 | render_pass: 2]`.
+    pub pos_z_light_flags: u32,
+    /// Normalized atlas U coordinate (`0..=65535`).
+    pub u: u16,
+    /// Normalized atlas V coordinate (`0..=65535`).
+    pub v: u16,
+    /// Pre-baked vertex color in canonical Marrow `0xRRGGBBAA` order.
+    pub color_rgba8: u32,
+}
+
+/// Returns a zero-initialized `TerrainVertex`.
+pub fn terrain_vertex_empty() -> TerrainVertex {
+    TerrainVertex {
+        pos_xy_sec: 0u32,
+        pos_z_light_flags: 0u32,
+        u: 0u16,
+        v: 0u16,
+        color_rgba8: 0u32,
+    }
+}
+
+priv fn bm_pack_coord(c: i16) -> u32 {
+    let clamped: i32 = std.num.clamp<i32>(c.to_i32(), BAKED_POS_MIN.to_i32(), BAKED_POS_MAX.to_i32())
+    (clamped + BAKED_POS_BIAS).to_u32() & BM_POS_MASK
+}
+
+priv fn bm_unpack_coord(raw: u32) -> i16 {
+    ((raw & BM_POS_MASK).to_i32() - BAKED_POS_BIAS).to_i16()
+}
+
+/// Packs one `16`-byte `TerrainVertex`, clamping all fields safely into their bit ranges.
+///
+/// `light_block` and `light_sky` accept `uLightmap` coordinates in `0..=240` (exact
+/// multiples of `4` round-trip losslessly as 6-bit 4-corner sums `0..=60`; arbitrary
+/// `0..=255` values round to the nearest step of `4` clamped to `240`).
+pub fn terrain_vertex_pack(
+    x_q6: i16,
+    y_q6: i16,
+    z_q6: i16,
+    section_id: u16,
+    u: u16,
+    v: u16,
+    color_rgba8: u32,
+    light_block: u8,
+    light_sky: u8,
+    normal_face: u8,
+    facing_bucket: u8,
+    render_pass: u8,
+) -> TerrainVertex {
+    let px: u32 = bm_pack_coord(x_q6)
+    let py: u32 = bm_pack_coord(y_q6)
+    let pz: u32 = bm_pack_coord(z_q6)
+    let sid: u32 = if section_id < REGION_SECTION_COUNT.to_u16() { section_id.to_u32() } else { 255u32 }
+    let lb: u32 = std.num.min<u32>((light_block.to_u32() + 2u32) >> 2u32, BM_LIGHT_SUM_MAX)
+    let ls: u32 = std.num.min<u32>((light_sky.to_u32() + 2u32) >> 2u32, BM_LIGHT_SUM_MAX)
+    let nf: u32 = std.num.min<u32>(normal_face.to_u32(), BAKED_BUCKET_UNASSIGNED.to_u32())
+    let fb: u32 = std.num.min<u32>(facing_bucket.to_u32(), BAKED_BUCKET_UNASSIGNED.to_u32())
+    let rp: u32 = if render_pass <= LAYER_TRANSLUCENT { render_pass.to_u32() } else { LAYER_SOLID.to_u32() }
+    TerrainVertex {
+        pos_xy_sec: px | (py << 12u32) | (sid << 24u32),
+        pos_z_light_flags: pz | (lb << 12u32) | (ls << 18u32) | (nf << 24u32) | (fb << 27u32) | (rp << 30u32),
+        u: u,
+        v: v,
+        color_rgba8: color_rgba8,
+    }
+}
+
+/// Unpacks the section-local `Q10.6` `(x, y, z)` coordinates from `vert`.
+pub fn terrain_vertex_pos(vert: TerrainVertex) -> (i16, i16, i16) {
+    (
+        bm_unpack_coord(vert.pos_xy_sec),
+        bm_unpack_coord(vert.pos_xy_sec >> 12u32),
+        bm_unpack_coord(vert.pos_z_light_flags),
+    )
+}
+
+/// Unpacks the `section_id` (`0..=255`) indexing the owning `RegionOriginTable`.
+pub fn terrain_vertex_section_id(vert: TerrainVertex) -> u16 {
+    ((vert.pos_xy_sec >> 24u32) & 0xFFu32).to_u16()
+}
+
+/// Unpacks the raw 4-corner `(block_sum, sky_sum)` light sums in `0..=60`.
+pub fn terrain_vertex_light_sum(vert: TerrainVertex) -> (u8, u8) {
+    (
+        ((vert.pos_z_light_flags >> 12u32) & 0x3Fu32).to_u8(),
+        ((vert.pos_z_light_flags >> 18u32) & 0x3Fu32).to_u8(),
+    )
+}
+
+/// Unpacks the interpolated `(light_block, light_sky)` `uLightmap` coordinates in `0..=240`.
+pub fn terrain_vertex_light(vert: TerrainVertex) -> (u8, u8) {
+    let sums: (u8, u8) = terrain_vertex_light_sum(vert)
+    (sums.0 << 2u8, sums.1 << 2u8)
+}
+
+/// Unpacks the packed flags word `[normal_face: 3 | facing_bucket: 3 | render_pass: 2]`.
+pub fn terrain_vertex_flags(vert: TerrainVertex) -> u16 {
+    ((vert.pos_z_light_flags >> 24u32) & 0xFFu32).to_u16()
+}
+
+/// Unpacks the `normal_face` (`0..=6`) from `vert`.
+pub fn terrain_vertex_normal_face(vert: TerrainVertex) -> u8 {
+    ((vert.pos_z_light_flags >> 24u32) & 7u32).to_u8()
+}
+
+/// Unpacks the `facing_bucket` (`0..=6`) from `vert`.
+pub fn terrain_vertex_facing_bucket(vert: TerrainVertex) -> u8 {
+    ((vert.pos_z_light_flags >> 27u32) & 7u32).to_u8()
+}
+
+/// Unpacks the `render_pass` (`0..=2`) from `vert`.
+pub fn terrain_vertex_render_pass(vert: TerrainVertex) -> u8 {
+    ((vert.pos_z_light_flags >> 30u32) & 3u32).to_u8()
+}
+
+/// Serializes `vert` into `dst[off..off + 16]` in little-endian wire order without allocating.
+/// Returns `false` without writing when `dst` has fewer than `TERRAIN_VERTEX_BYTES` remaining.
+pub fn terrain_vertex_write_le(vert: TerrainVertex, mut dst: [u8], off: u64) -> bool {
+    if off > dst.len() || dst.len() - off < TERRAIN_VERTEX_BYTES {
+        return false
+    }
+    std.bytes.store_u32_le_slice(mut dst, off, vert.pos_xy_sec)
+    std.bytes.store_u32_le_slice(mut dst, off + 4u64, vert.pos_z_light_flags)
+    std.bytes.store_u16_le_slice(mut dst, off + 8u64, vert.u)
+    std.bytes.store_u16_le_slice(mut dst, off + 10u64, vert.v)
+    std.bytes.store_u32_le_slice(mut dst, off + 12u64, vert.color_rgba8)
+    true
+}
+
+/// Result of sampling vanilla-faithful smooth ambient occlusion and 4-neighbor lightmap
+/// coordinates at one baked quad corner.
+@derive(Copy, Eq)
+pub struct VertexAoLight {
+    /// Ambient occlusion level in `0..=3` (`0` = `0.5`, `1` = `0.65`, `2` = `0.8`, `3` = `1.0`).
+    pub ao: u8,
+    /// Smooth 4-neighbor block light in `0..=240` (`sum4 * 4`, step `4`, for `uLightmap`).
+    pub block_light: u8,
+    /// Smooth 4-neighbor sky light in `0..=240` (`sum4 * 4`, step `4`, for `uLightmap`).
+    pub sky_light: u8,
+}
+
+/// Maps AO level (`0..=3`, clamped) to exact per-mille brightness (`500, 650, 800, 1000`).
+pub fn baked_ao_factor_permille(ao: u8) -> u32 {
+    if ao == 0u8 {
+        500u32
+    } else if ao == 1u8 {
+        650u32
+    } else if ao == 2u8 {
+        800u32
+    } else {
+        1000u32
+    }
+}
+
+/// Maps AO level (`0..=3`, clamped) to its `f32` brightness multiplier (`0.5, 0.65, 0.8, 1.0`).
+pub fn baked_ao_factor_f32(ao: u8) -> f32 {
+    if ao == 0u8 {
+        0.5f32
+    } else if ao == 1u8 {
+        0.65f32
+    } else if ao == 2u8 {
+        0.8f32
+    } else {
+        1.0f32
+    }
+}
+
+/// Maps a canonical face index (`0..=6`) to vanilla Overworld directional face shading
+/// in per-mille (`DOWN = 500`, `UP = 1000`, `NORTH/SOUTH = 800`, `WEST/EAST = 600`,
+/// `UNASSIGNED = 1000`).
+pub fn baked_face_shade_permille(face: u8) -> u32 {
+    if face == FACE_DOWN {
+        500u32
+    } else if face == FACE_NORTH || face == FACE_SOUTH {
+        800u32
+    } else if face == FACE_WEST || face == FACE_EAST {
+        600u32
+    } else {
+        1000u32
+    }
+}
+
+/// Maps a canonical face index (`0..=6`) to vanilla Overworld directional face shading
+/// (`0.5, 1.0, 0.8, 0.8, 0.6, 0.6`, or `1.0` for `UNASSIGNED`).
+pub fn baked_face_shade_f32(face: u8) -> f32 {
+    if face == FACE_DOWN {
+        0.5f32
+    } else if face == FACE_NORTH || face == FACE_SOUTH {
+        0.8f32
+    } else if face == FACE_WEST || face == FACE_EAST {
+        0.6f32
+    } else {
+        1.0f32
+    }
+}
+
+/// Multiplies the RGB channels of `tint_rgba` (`0xRRGGBBAA`) by `shade_pm` and `ao_pm`
+/// (each in per-mille `0..=1000`, clamped), preserving the alpha byte untouched.
+pub fn baked_modulate_color_rgba8(tint_rgba: u32, shade_pm: u32, ao_pm: u32) -> u32 {
+    let sp: u32 = std.num.min<u32>(shade_pm, 1000u32)
+    let ap: u32 = std.num.min<u32>(ao_pm, 1000u32)
+    let factor: u32 = (sp * ap + 500u32) / 1000u32
+    let r: u32 = std.num.min<u32>((((tint_rgba >> 24u32) & 0xFFu32) * factor + 500u32) / 1000u32, 255u32)
+    let g: u32 = std.num.min<u32>((((tint_rgba >> 16u32) & 0xFFu32) * factor + 500u32) / 1000u32, 255u32)
+    let b: u32 = std.num.min<u32>((((tint_rgba >> 8u32) & 0xFFu32) * factor + 500u32) / 1000u32, 255u32)
+    let a: u32 = tint_rgba & 0xFFu32
+    (r << 24u32) | (g << 16u32) | (b << 8u32) | a
+}
+
+@derive(Copy)
+priv struct BmBasis {
+    pub dn: i64,
+    pub du: i64,
+    pub dv: i64,
+}
+
+priv fn bm_face_dn(face: u8) -> i64 {
+    if face == FACE_DOWN {
+        -BM_STRIDE_Y
+    } else if face == FACE_UP {
+        BM_STRIDE_Y
+    } else if face == FACE_NORTH {
+        -BM_STRIDE_Z
+    } else if face == FACE_SOUTH {
+        BM_STRIDE_Z
+    } else if face == FACE_WEST {
+        -BM_STRIDE_X
+    } else {
+        BM_STRIDE_X
+    }
+}
+
+priv fn bm_face_basis(face: u8) -> BmBasis {
+    if face == FACE_DOWN {
+        BmBasis { dn: -BM_STRIDE_Y, du: BM_STRIDE_X, dv: BM_STRIDE_Z }
+    } else if face == FACE_UP {
+        BmBasis { dn: BM_STRIDE_Y, du: BM_STRIDE_Z, dv: BM_STRIDE_X }
+    } else if face == FACE_NORTH {
+        BmBasis { dn: -BM_STRIDE_Z, du: BM_STRIDE_Y, dv: BM_STRIDE_X }
+    } else if face == FACE_SOUTH {
+        BmBasis { dn: BM_STRIDE_Z, du: BM_STRIDE_X, dv: BM_STRIDE_Y }
+    } else if face == FACE_WEST {
+        BmBasis { dn: -BM_STRIDE_X, du: BM_STRIDE_Z, dv: BM_STRIDE_Y }
+    } else {
+        BmBasis { dn: BM_STRIDE_X, du: BM_STRIDE_Y, dv: BM_STRIDE_Z }
+    }
+}
+
+/// Samples the center voxel and 3 adjacent halo neighbors `(side1, side2, corner)` for
+/// one corner of cardinal `face` (`0..=5`) at interior coordinate `(x, y, z)` (`0..16`)
+/// with tangent signs `sign_u` and `sign_v` (`< 0` selects `-u`/`-v`, `>= 0` selects `+u`/`+v`
+/// along `mesher.blood`'s canonical `(u, v)` basis).
+///
+/// Computes exact Minecraft ambient occlusion `(side1 && side2) ? 0 : 3 - (s1 + s2 + c)`
+/// using `is_full_opaque`, and averages non-opaque block and sky light nibbles across the
+/// 4 neighbors (substituting the center non-opaque light for opaque neighbors and blocking
+/// diagonal corner light when both `side1` and `side2` occlude). When `on_boundary` is
+/// `false` (an inset face such as a slab top at `y = 0.5`), samples inside the block's own
+/// voxel plane instead of stepping outward along `face`.
+///
+/// Returns unoccluded zero light without trapping when `sec` is invalid, `x/y/z >= 16`,
+/// or `face >= FACE_COUNT`.
+pub fn compute_vertex_ao_light(
+    sec: PaddedSection,
+    is_full_opaque: [u8],
+    x: u32,
+    y: u32,
+    z: u32,
+    face: u8,
+    sign_u: i8,
+    sign_v: i8,
+    on_boundary: bool,
+) -> VertexAoLight {
+    if !padded_section_is_valid(sec)
+        || x >= SECTION_SIZE
+        || y >= SECTION_SIZE
+        || z >= SECTION_SIZE
+        || face >= FACE_COUNT
+    {
+        return VertexAoLight { ao: 3u8, block_light: 0u8, sky_light: 0u8 }
+    }
+    let states: [u16] = sec.states.view_of()
+    let blk: [u8] = sec.block_light.view_of()
+    let sky: [u8] = sec.sky_light.view_of()
+    let basis: BmBasis = bm_face_basis(face)
+    let cur_i: i64 = padded_idx(x + 1u32, y + 1u32, z + 1u32).to_i64()
+    let base_i: i64 = if on_boundary { cur_i + basis.dn } else { cur_i }
+    let su: i64 = if sign_u < 0i8 { -basis.du } else { basis.du }
+    let sv: i64 = if sign_v < 0i8 { -basis.dv } else { basis.dv }
+
+    let i1: u64 = (base_i + su).to_u64()
+    let i2: u64 = (base_i + sv).to_u64()
+    let ic: u64 = (base_i + su + sv).to_u64()
+    let ib: u64 = base_i.to_u64()
+
+    let occ1: bool = baked_model_is_full_opaque(is_full_opaque, states[i1].to_u32())
+    let occ2: bool = baked_model_is_full_opaque(is_full_opaque, states[i2].to_u32())
+    let occc: bool = baked_model_is_full_opaque(is_full_opaque, states[ic].to_u32())
+    let ao: u8 = compute_corner_ao(occ1, occ2, occc)
+
+    let occ_b: bool = baked_model_is_full_opaque(is_full_opaque, states[ib].to_u32())
+    let light_src: u64 = if on_boundary && occ_b { cur_i.to_u64() } else { ib }
+    let bc: u32 = (blk[light_src] & 0x0Fu8).to_u32()
+    let sc: u32 = (sky[light_src] & 0x0Fu8).to_u32()
+
+    let b1: u32 = if occ1 { bc } else { (blk[i1] & 0x0Fu8).to_u32() }
+    let b2: u32 = if occ2 { bc } else { (blk[i2] & 0x0Fu8).to_u32() }
+    let bk: u32 = if (occ1 && occ2) || occc { bc } else { (blk[ic] & 0x0Fu8).to_u32() }
+
+    let s1: u32 = if occ1 { sc } else { (sky[i1] & 0x0Fu8).to_u32() }
+    let s2: u32 = if occ2 { sc } else { (sky[i2] & 0x0Fu8).to_u32() }
+    let sk: u32 = if (occ1 && occ2) || occc { sc } else { (sky[ic] & 0x0Fu8).to_u32() }
+
+    let b_sum: u32 = bc + b1 + b2 + bk
+    let s_sum: u32 = sc + s1 + s2 + sk
+    VertexAoLight {
+        ao: ao,
+        block_light: (b_sum << 2u32).to_u8(),
+        sky_light: (s_sum << 2u32).to_u8(),
+    }
+}
+
+/// Returns `true` when flipping a baked quad's triangle diagonal from `(0, 1, 2, 2, 3, 0)`
+/// to `(1, 2, 3, 3, 0, 1)` eliminates AO interpolation anisotropy (`ao0 + ao2 < ao1 + ao3`).
+pub fn baked_should_flip_quad(ao0: u8, ao1: u8, ao2: u8, ao3: u8) -> bool {
+    ao0.to_u16() + ao2.to_u16() < ao1.to_u16() + ao3.to_u16()
+}
+
+/// Writes the 6 CCW `u32` triangle indices for a baked quad starting at `base_vert` into
+/// `out[off..off + 6]`: `(0, 1, 2, 2, 3, 0)` when `flip == false`, or `(1, 2, 3, 3, 0, 1)`
+/// when `flip == true`. Returns `false` without writing if `out` has fewer than 6 slots left.
+pub fn baked_quad_emit_indices(flip: bool, base_vert: u32, mut out: [u32], off: u64) -> bool {
+    if off > out.len() || out.len() - off < 6u64 {
+        return false
+    }
+    if flip {
+        out[off] = base_vert + 1u32
+        out[off + 1u64] = base_vert + 2u32
+        out[off + 2u64] = base_vert + 3u32
+        out[off + 3u64] = base_vert + 3u32
+        out[off + 4u64] = base_vert
+        out[off + 5u64] = base_vert + 1u32
+    } else {
+        out[off] = base_vert
+        out[off + 1u64] = base_vert + 1u32
+        out[off + 2u64] = base_vert + 2u32
+        out[off + 3u64] = base_vert + 2u32
+        out[off + 4u64] = base_vert + 3u32
+        out[off + 5u64] = base_vert
+    }
+    true
+}
+
+/// How `mesh_section_baked` reads layered `tint_index` (`0..=3`) colors from `tints`.
+@derive(Copy, Eq)
+pub enum BakedTintMode {
+    /// Reads one uniform `[u32; 4]` palette from `BakedMeshOptions.uniform_tints` (ignores `tints`).
+    Uniform
+    /// Reads `tints[section_idx(x, y, z) * 4 + tint_index]` per voxel without corner blending.
+    PerVoxel
+    /// Reads `tints[padded_idx(px, py, pz) * 4 + tint_index]` (`5,832 * 4 = 23,328` entries)
+    /// and averages the 4 coplanar tangent neighbors at each quad corner for smooth biome transitions.
+    SmoothPadded
+}
+
+/// Per-call options controlling `mesh_section_baked`.
+@derive(Copy, Eq)
+pub struct BakedMeshOptions {
+    /// Region slot index (`0..=255`) embedded into every emitted `TerrainVertex`.
+    pub section_id: u16,
+    /// Selects how layered `tint_index` (`0..=3`) colors are resolved.
+    pub tint_mode: BakedTintMode,
+    /// Uniform `0xRRGGBBAA` tints for `tint_index` `0..=3` when `tint_mode` is `.Uniform`.
+    pub uniform_tints: [u32; 4],
+}
+
+/// Returns default `BakedMeshOptions` (`section_id`, `.PerVoxel`, opaque white tints).
+pub fn baked_mesh_options_default(section_id: u16) -> BakedMeshOptions {
+    BakedMeshOptions {
+        section_id: section_id,
+        tint_mode: BakedTintMode.PerVoxel,
+        uniform_tints: [TINT_WHITE; 4],
+    }
+}
+
+/// Contiguous vertex and index range for one `(render_pass, facing_bucket)` slice inside
+/// a `BakedSectionMesh`.
+@derive(Copy, Eq)
+pub struct BakedBucketRange {
+    /// First `u32` index in `BakedSectionMesh.indices` (multiply by `4` for EBO byte offset).
+    pub first_index: u32,
+    /// Number of `u32` triangle indices (`quad_count * 6`).
+    pub index_count: u32,
+    /// First vertex in `BakedSectionMesh.vertices`.
+    pub first_vertex: u32,
+    /// Number of `TerrainVertex` records (`quad_count * 4`).
+    pub vertex_count: u32,
+}
+
+priv fn bm_empty_bucket() -> BakedBucketRange {
+    BakedBucketRange { first_index: 0u32, index_count: 0u32, first_vertex: 0u32, vertex_count: 0u32 }
+}
+
+/// Reusable bucket-grouped geometry buffer produced by `mesh_section_baked`.
+///
+/// Vertices and indices are stored contiguously by bucket index `pass * 7 + facing_bucket`
+/// (`0..21`). Indices reference section-local vertices `0..vertices.len()` so the same
+/// index buffer uploads directly into a shared region EBO for `glMultiDrawElementsBaseVertex`
+/// and passes directly into `sort_translucent_indices`.
+pub struct BakedSectionMesh {
+    /// Packed `16`-byte vertices grouped by `(render_pass, facing_bucket)`.
+    pub vertices: Vec<TerrainVertex>,
+    /// Section-local `u32` CCW triangle indices grouped by `(render_pass, facing_bucket)`.
+    pub indices: Vec<u32>,
+    /// Translucent quad centroids and section-local `base_vert` entries (`pass == LAYER_TRANSLUCENT`),
+    /// ordered to match buckets `14..21` for direct use with `sort_translucent_indices`.
+    pub translucent_quads: Vec<TranslucentQuad>,
+    /// Per-bucket vertex/index ranges indexed by `baked_mesh_bucket_index(pass, facing)`.
+    pub buckets: [BakedBucketRange; 21],
+    /// Emitted per-pass quad counts and culled quad count from the last mesh call.
+    pub stats: MeshStats,
+}
+
+/// Allocates an empty `BakedSectionMesh` with reserved capacity for `quad_capacity` quads.
+pub fn baked_section_mesh_with_capacity(quad_capacity: u64) -> BakedSectionMesh {
+    BakedSectionMesh {
+        vertices: Vec.with_capacity<TerrainVertex>(quad_capacity * 4u64),
+        indices: Vec.with_capacity<u32>(quad_capacity * 6u64),
+        translucent_quads: Vec.new<TranslucentQuad>(),
+        buckets: [bm_empty_bucket(); 21],
+        stats: MeshStats { solid: 0u32, cutout: 0u32, translucent: 0u32, culled_faces: 0u32 },
+    }
+}
+
+/// Allocates an empty reusable `BakedSectionMesh`.
+pub fn baked_section_mesh_new() -> BakedSectionMesh {
+    baked_section_mesh_with_capacity(0u64)
+}
+
+/// Clears `mesh` while preserving backing `Vec` capacities.
+pub fn baked_section_mesh_clear(mut mesh: BakedSectionMesh) {
+    mesh.vertices.clear()
+    mesh.indices.clear()
+    mesh.translucent_quads.clear()
+    let i: u64 = 0u64
+    while i < BM_BUCKET_COUNT_U64 {
+        mesh.buckets[i] = bm_empty_bucket()
+        i += 1u64
+    }
+    mesh.stats = MeshStats { solid: 0u32, cutout: 0u32, translucent: 0u32, culled_faces: 0u32 }
+}
+
+/// Returns the flat bucket index `pass * 7 + facing` in `0..21`, clamping invalid values.
+pub fn baked_mesh_bucket_index(pass: u8, facing: u8) -> u64 {
+    let p: u64 = if pass <= LAYER_TRANSLUCENT { pass.to_u64() } else { LAYER_SOLID.to_u64() }
+    let f: u64 = if facing <= BAKED_BUCKET_UNASSIGNED { facing.to_u64() } else { BAKED_BUCKET_UNASSIGNED.to_u64() }
+    p * 7u64 + f
+}
+
+priv fn bm_quad_culled(
+    states: [u16],
+    is_full_opaque: [u8],
+    is_cull_self: [u8],
+    cur_i: i64,
+    self_state: u16,
+    cull_face: i8,
+) -> bool {
+    if cull_face < 0i8 || cull_face >= 6i8 {
+        return false
+    }
+    let nb_i: u64 = (cur_i + bm_face_dn(cull_face.to_u8())).to_u64()
+    let nb_state: u16 = states[nb_i]
+    if baked_model_is_full_opaque(is_full_opaque, nb_state.to_u32()) {
+        return true
+    }
+    nb_state == self_state && baked_model_is_cull_self(is_cull_self, self_state.to_u32())
+}
+
+priv fn bm_corner_uv_axes(face: u8, qx: i16, qy: i16, qz: i16) -> (i16, i16, bool) {
+    if face == FACE_DOWN {
+        (qx, qz, qy <= 0i16)
+    } else if face == FACE_UP {
+        (qz, qx, qy >= BAKED_SUBVOXEL_SCALE)
+    } else if face == FACE_NORTH {
+        (qy, qx, qz <= 0i16)
+    } else if face == FACE_SOUTH {
+        (qx, qy, qz >= BAKED_SUBVOXEL_SCALE)
+    } else if face == FACE_WEST {
+        (qz, qy, qx <= 0i16)
+    } else {
+        (qy, qz, qx >= BAKED_SUBVOXEL_SCALE)
+    }
+}
+
+priv fn bm_lookup_padded_tint(tints: [u32], p_idx: u64, layer: u64) -> u32 {
+    let off: u64 = (p_idx << 2u64) + layer
+    if off < tints.len() { tints[off] } else { TINT_WHITE }
+}
+
+priv fn bm_avg4_rgba(c0: u32, c1: u32, c2: u32, c3: u32) -> u32 {
+    let r: u32 = (((c0 >> 24u32) & 0xFFu32) + ((c1 >> 24u32) & 0xFFu32) + ((c2 >> 24u32) & 0xFFu32) + ((c3 >> 24u32) & 0xFFu32) + 2u32) >> 2u32
+    let g: u32 = (((c0 >> 16u32) & 0xFFu32) + ((c1 >> 16u32) & 0xFFu32) + ((c2 >> 16u32) & 0xFFu32) + ((c3 >> 16u32) & 0xFFu32) + 2u32) >> 2u32
+    let b: u32 = (((c0 >> 8u32) & 0xFFu32) + ((c1 >> 8u32) & 0xFFu32) + ((c2 >> 8u32) & 0xFFu32) + ((c3 >> 8u32) & 0xFFu32) + 2u32) >> 2u32
+    let a: u32 = ((c0 & 0xFFu32) + (c1 & 0xFFu32) + (c2 & 0xFFu32) + (c3 & 0xFFu32) + 2u32) >> 2u32
+    (r << 24u32) | (g << 16u32) | (b << 8u32) | a
+}
+
+priv fn bm_sample_tint(
+    tints: [u32],
+    opts: BakedMeshOptions,
+    tint_index: i8,
+    x: u32,
+    y: u32,
+    z: u32,
+    cur_i: i64,
+    face: u8,
+    sign_u: i8,
+    sign_v: i8,
+) -> u32 {
+    if tint_index < 0i8 || tint_index >= 4i8 {
+        return TINT_WHITE
+    }
+    let layer: u64 = tint_index.to_u64()
+    match opts.tint_mode {
+        .Uniform => opts.uniform_tints[layer],
+        .PerVoxel => {
+            let off: u64 = (section_idx(x, y, z).to_u64() << 2u64) + layer
+            if off < tints.len() { tints[off] } else { TINT_WHITE }
+        },
+        .SmoothPadded => {
+            let need: u64 = PADDED_VOL.to_u64() << 2u64
+            if tints.len() < need {
+                return TINT_WHITE
+            }
+            if face >= FACE_COUNT {
+                return bm_lookup_padded_tint(tints, cur_i.to_u64(), layer)
+            }
+            let basis: BmBasis = bm_face_basis(face)
+            let su: i64 = if sign_u < 0i8 { -basis.du } else { basis.du }
+            let sv: i64 = if sign_v < 0i8 { -basis.dv } else { basis.dv }
+            let c0: u32 = bm_lookup_padded_tint(tints, cur_i.to_u64(), layer)
+            let c1: u32 = bm_lookup_padded_tint(tints, (cur_i + su).to_u64(), layer)
+            let c2: u32 = bm_lookup_padded_tint(tints, (cur_i + sv).to_u64(), layer)
+            let c3: u32 = bm_lookup_padded_tint(tints, (cur_i + su + sv).to_u64(), layer)
+            bm_avg4_rgba(c0, c1, c2, c3)
+        },
+    }
+}
+
+priv fn bm_sample_corner_lighting(
+    sec: PaddedSection,
+    is_full_opaque: [u8],
+    x: u32,
+    y: u32,
+    z: u32,
+    face: u8,
+    qx: i16,
+    qy: i16,
+    qz: i16,
+    on_boundary: bool,
+) -> (u32, u32, u8, u8) {
+    let axes: (i16, i16, bool) = bm_corner_uv_axes(face, qx, qy, qz)
+    let cu: i64 = std.num.clamp<i64>(axes.0.to_i64(), 0i64, 64i64)
+    let cv: i64 = std.num.clamp<i64>(axes.1.to_i64(), 0i64, 64i64)
+    if (cu == 0i64 || cu == 64i64) && (cv == 0i64 || cv == 64i64) {
+        let su: i8 = if cu == 0i64 { -1i8 } else { 1i8 }
+        let sv: i8 = if cv == 0i64 { -1i8 } else { 1i8 }
+        let v: VertexAoLight = compute_vertex_ao_light(sec, is_full_opaque, x, y, z, face, su, sv, on_boundary)
+        return (v.ao.to_u32() * 4096u32, baked_ao_factor_permille(v.ao), v.block_light, v.sky_light)
+    }
+    let c00: VertexAoLight = compute_vertex_ao_light(sec, is_full_opaque, x, y, z, face, -1i8, -1i8, on_boundary)
+    let c10: VertexAoLight = compute_vertex_ao_light(sec, is_full_opaque, x, y, z, face, 1i8, -1i8, on_boundary)
+    let c01: VertexAoLight = compute_vertex_ao_light(sec, is_full_opaque, x, y, z, face, -1i8, 1i8, on_boundary)
+    let c11: VertexAoLight = compute_vertex_ao_light(sec, is_full_opaque, x, y, z, face, 1i8, 1i8, on_boundary)
+    let iu: u32 = cu.to_u32()
+    let iv: u32 = cv.to_u32()
+    let w00: u32 = (64u32 - iu) * (64u32 - iv)
+    let w10: u32 = iu * (64u32 - iv)
+    let w01: u32 = (64u32 - iu) * iv
+    let w11: u32 = iu * iv
+    let ao_q12: u32 = w00 * c00.ao.to_u32() + w10 * c10.ao.to_u32() + w01 * c01.ao.to_u32() + w11 * c11.ao.to_u32()
+    let ao_pm: u32 = (w00 * baked_ao_factor_permille(c00.ao)
+        + w10 * baked_ao_factor_permille(c10.ao)
+        + w01 * baked_ao_factor_permille(c01.ao)
+        + w11 * baked_ao_factor_permille(c11.ao)
+        + 2048u32) >> 12u32
+    let bl: u8 = ((w00 * c00.block_light.to_u32()
+        + w10 * c10.block_light.to_u32()
+        + w01 * c01.block_light.to_u32()
+        + w11 * c11.block_light.to_u32()
+        + 2048u32) >> 12u32).to_u8()
+    let sl: u8 = ((w00 * c00.sky_light.to_u32()
+        + w10 * c10.sky_light.to_u32()
+        + w01 * c01.sky_light.to_u32()
+        + w11 * c11.sky_light.to_u32()
+        + 2048u32) >> 12u32).to_u8()
+    (ao_q12, ao_pm, bl, sl)
+}
+
+priv fn bm_ensure_verts(mut v: Vec<TerrainVertex>, target: u64) {
+    v.clear()
+    let zero: TerrainVertex = terrain_vertex_empty()
+    let i: u64 = 0u64
+    while i < target {
+        v.push(zero)
+        i += 1u64
+    }
+}
+
+priv fn bm_ensure_u32(mut v: Vec<u32>, target: u64) {
+    v.clear()
+    let i: u64 = 0u64
+    while i < target {
+        v.push(0u32)
+        i += 1u64
+    }
+}
+
+priv fn bm_ensure_tquads(mut v: Vec<TranslucentQuad>, target: u64) {
+    v.clear()
+    let zero: TranslucentQuad = TranslucentQuad { cx: 0.0f32, cy: 0.0f32, cz: 0.0f32, base_vert: 0u32 }
+    let i: u64 = 0u64
+    while i < target {
+        v.push(zero)
+        i += 1u64
+    }
+}
+
+/// Meshes `sec` using baked block models in `table` and variable-rect atlas `sprites`,
+/// writing packed `16`-byte `TerrainVertex` records and `u32` CCW triangle indices grouped
+/// by all `3 passes x 7 facing buckets` (`21` buckets) into `out`.
+///
+/// Clears `out` while preserving capacity (zero heap allocation once `out` is pre-sized
+/// via `baked_section_mesh_with_capacity` and `out.translucent_quads` is pre-reserved).
+/// Also populates `out.translucent_quads` for direct index-only sorting via
+/// `sort_translucent_indices`.
+pub fn mesh_section_baked(
+    sec: PaddedSection,
+    table: BakedModelTable,
+    sprites: [SpriteRect],
+    tints: [u32],
+    opts: BakedMeshOptions,
+    mut out: BakedSectionMesh,
+) -> MeshStats {
+    baked_section_mesh_clear(mut out)
+    if sec.non_air_count == 0u16 || table.spans.len() == 0u64 || !padded_section_is_valid(sec) {
+        return out.stats
+    }
+    let states: [u16] = sec.states.view_of()
+    let blk: [u8] = sec.block_light.view_of()
+    let sky: [u8] = sec.sky_light.view_of()
+    let opaque: [u8] = table.is_full_opaque.view_of()
+    let cull_self: [u8] = table.is_cull_self.view_of()
+    let quads: [BakedModelQuad] = table.quads.view_of()
+
+    // Pass 1: count visible quads per (render_pass, facing_bucket).
+    let counts: [u64; 21] = [0u64; 21]
+    let culled: u32 = 0u32
+    let y: u32 = 0u32
+    while y < SECTION_SIZE {
+        let z: u32 = 0u32
+        while z < SECTION_SIZE {
+            let row_i: i64 = padded_idx(1u32, y + 1u32, z + 1u32).to_i64()
+            let x: u32 = 0u32
+            while x < SECTION_SIZE {
+                let cur_i: i64 = row_i + x.to_i64()
+                let st: u16 = states[cur_i.to_u64()]
+                if st != 0u16 {
+                    let span: ModelQuadSpan = baked_model_table_span(table, st.to_u32())
+                    let qi: u32 = 0u32
+                    while qi < span.quad_count {
+                        let q: BakedModelQuad = quads[(span.quad_start + qi).to_u64()]
+                        if bm_quad_culled(states, opaque, cull_self, cur_i, st, q.cull_face) {
+                            culled += 1u32
+                        } else {
+                            let bi: u64 = baked_mesh_bucket_index(q.render_pass, baked_facing_bucket(q))
+                            counts[bi] += 1u64
+                        }
+                        qi += 1u32
+                    }
+                }
+                x += 1u32
+            }
+            z += 1u32
+        }
+        y += 1u32
+    }
+
+    let max_quads: u64 = BM_INT32_MAX_U64 / 6u64
+    let v_cur: [u32; 21] = [0u32; 21]
+    let i_cur: [u32; 21] = [0u32; 21]
+    let total_quads: u64 = 0u64
+    let solid_q: u32 = 0u32
+    let cutout_q: u32 = 0u32
+    let trans_q: u32 = 0u32
+    let b: u64 = 0u64
+    while b < BM_BUCKET_COUNT_U64 {
+        let c64: u64 = counts[b]
+        if c64 > max_quads - total_quads {
+            baked_section_mesh_clear(mut out)
+            return out.stats
+        }
+        let c: u32 = c64.to_u32()
+        let vf: u32 = (total_quads * 4u64).to_u32()
+        let fi: u32 = (total_quads * 6u64).to_u32()
+        out.buckets[b] = BakedBucketRange {
+            first_index: fi,
+            index_count: c * 6u32,
+            first_vertex: vf,
+            vertex_count: c * 4u32,
+        }
+        v_cur[b] = vf
+        i_cur[b] = fi
+        total_quads += c64
+        if b < 7u64 {
+            solid_q += c
+        } else if b < 14u64 {
+            cutout_q += c
+        } else {
+            trans_q += c
+        }
+        b += 1u64
+    }
+    out.stats = MeshStats {
+        solid: solid_q,
+        cutout: cutout_q,
+        translucent: trans_q,
+        culled_faces: culled,
+    }
+    if total_quads == 0u64 {
+        return out.stats
+    }
+
+    bm_ensure_verts(mut out.vertices, total_quads * 4u64)
+    bm_ensure_u32(mut out.indices, total_quads * 6u64)
+    bm_ensure_tquads(mut out.translucent_quads, trans_q.to_u64())
+
+    let t_cur: [u32; 7] = [0u32; 7]
+    let t_off: u32 = 0u32
+    let tf: u64 = 0u64
+    while tf < 7u64 {
+        t_cur[tf] = t_off
+        t_off += counts[14u64 + tf].to_u32()
+        tf += 1u64
+    }
+
+    // Pass 2: emit vertices, AO-flipped indices, and translucent sort descriptors.
+    // Write directly into pre-sized out buffers.
+    let full_rect: SpriteRect = sprite_rect_full()
+    let y2: u32 = 0u32
+    while y2 < SECTION_SIZE {
+        let by: i16 = (y2 * 64u32).to_i16()
+        let z2: u32 = 0u32
+        while z2 < SECTION_SIZE {
+            let bz: i16 = (z2 * 64u32).to_i16()
+            let row_i: i64 = padded_idx(1u32, y2 + 1u32, z2 + 1u32).to_i64()
+            let x2: u32 = 0u32
+            while x2 < SECTION_SIZE {
+                let cur_i: i64 = row_i + x2.to_i64()
+                let st: u16 = states[cur_i.to_u64()]
+                if st != 0u16 {
+                    let bx: i16 = (x2 * 64u32).to_i16()
+                    let self_opaque: bool = baked_model_is_full_opaque(opaque, st.to_u32())
+                    let span: ModelQuadSpan = baked_model_table_span(table, st.to_u32())
+                    let qi: u32 = 0u32
+                    while qi < span.quad_count {
+                        let q: BakedModelQuad = quads[(span.quad_start + qi).to_u64()]
+                        if !bm_quad_culled(states, opaque, cull_self, cur_i, st, q.cull_face) {
+                            let pass: u8 = if q.render_pass <= LAYER_TRANSLUCENT { q.render_pass } else { LAYER_SOLID }
+                            let bucket_f: u8 = baked_facing_bucket(q)
+                            let bi: u64 = pass.to_u64() * 7u64 + bucket_f.to_u64()
+                            let base_v: u32 = v_cur[bi]
+                            let base_i: u32 = i_cur[bi]
+                            v_cur[bi] = base_v + 4u32
+                            i_cur[bi] = base_i + 6u32
+
+                            let sid_u64: u64 = q.sprite_id.to_u64()
+                            let rect: SpriteRect = if sid_u64 < sprites.len() { sprites[sid_u64] } else { full_rect }
+                            let is_cardinal: bool = q.normal_face < FACE_COUNT
+                            let shade_pm: u32 = if q.shade { baked_face_shade_permille(q.normal_face) } else { 1000u32 }
+
+                            let on_boundary: bool = false
+                            if is_cardinal {
+                                let a0: (i16, i16, bool) = bm_corner_uv_axes(q.normal_face, q.x[0u64], q.y[0u64], q.z[0u64])
+                                let a1: (i16, i16, bool) = bm_corner_uv_axes(q.normal_face, q.x[1u64], q.y[1u64], q.z[1u64])
+                                let a2: (i16, i16, bool) = bm_corner_uv_axes(q.normal_face, q.x[2u64], q.y[2u64], q.z[2u64])
+                                let a3: (i16, i16, bool) = bm_corner_uv_axes(q.normal_face, q.x[3u64], q.y[3u64], q.z[3u64])
+                                on_boundary = a0.2 && a1.2 && a2.2 && a3.2
+                            }
+
+                            let flat_src: u64 = if self_opaque && q.cull_face >= 0i8 && q.cull_face < 6i8 {
+                                (cur_i + bm_face_dn(q.cull_face.to_u8())).to_u64()
+                            } else {
+                                cur_i.to_u64()
+                            }
+                            let flat_bl: u8 = (blk[flat_src] & 0x0Fu8) << 4u8
+                            let flat_sl: u8 = (sky[flat_src] & 0x0Fu8) << 4u8
+
+                            let ao_q12: [u32; 4] = [12288u32; 4]
+                            let sum_x: i32 = 0i32
+                            let sum_y: i32 = 0i32
+                            let sum_z: i32 = 0i32
+                            let ci: u64 = 0u64
+                            while ci < 4u64 {
+                                let lx: i16 = q.x[ci]
+                                let ly: i16 = q.y[ci]
+                                let lz: i16 = q.z[ci]
+                                let sx_q6: i16 = std.num.clamp<i32>(bx.to_i32() + lx.to_i32(), BAKED_POS_MIN.to_i32(), BAKED_POS_MAX.to_i32()).to_i16()
+                                let sy_q6: i16 = std.num.clamp<i32>(by.to_i32() + ly.to_i32(), BAKED_POS_MIN.to_i32(), BAKED_POS_MAX.to_i32()).to_i16()
+                                let sz_q6: i16 = std.num.clamp<i32>(bz.to_i32() + lz.to_i32(), BAKED_POS_MIN.to_i32(), BAKED_POS_MAX.to_i32()).to_i16()
+                                sum_x += sx_q6.to_i32()
+                                sum_y += sy_q6.to_i32()
+                                sum_z += sz_q6.to_i32()
+
+                                let su: i8 = 1i8
+                                let sv: i8 = 1i8
+                                if is_cardinal {
+                                    let ca: (i16, i16, bool) = bm_corner_uv_axes(q.normal_face, lx, ly, lz)
+                                    su = if ca.0 < 32i16 { -1i8 } else { 1i8 }
+                                    sv = if ca.1 < 32i16 { -1i8 } else { 1i8 }
+                                }
+                                let ao_pm: u32 = 1000u32
+                                let v_bl: u8 = flat_bl
+                                let v_sl: u8 = flat_sl
+                                if q.shade && is_cardinal {
+                                    let lit: (u32, u32, u8, u8) = bm_sample_corner_lighting(
+                                        sec, opaque, x2, y2, z2, q.normal_face, lx, ly, lz, on_boundary,
+                                    )
+                                    ao_q12[ci] = lit.0
+                                    ao_pm = lit.1
+                                    v_bl = lit.2
+                                    v_sl = lit.3
+                                } else {
+                                    ao_q12[ci] = 12288u32
+                                }
+                                let tint: u32 = bm_sample_tint(
+                                    tints, opts, q.tint_index, x2, y2, z2, cur_i, q.normal_face, su, sv,
+                                )
+                                let color: u32 = baked_modulate_color_rgba8(tint, shade_pm, ao_pm)
+                                let uv: (u16, u16) = sprite_rect_remap_uv(rect, q.uv[ci << 1u64], q.uv[(ci << 1u64) + 1u64])
+                                out.vertices[base_v.to_u64() + ci] = terrain_vertex_pack(
+                                    sx_q6, sy_q6, sz_q6, opts.section_id,
+                                    uv.0, uv.1, color, v_bl, v_sl,
+                                    q.normal_face, bucket_f, pass,
+                                )
+                                ci += 1u64
+                            }
+
+                            let flip: bool = ao_q12[0u64] + ao_q12[2u64] < ao_q12[1u64] + ao_q12[3u64]
+                            let _ok_idx: bool = baked_quad_emit_indices(flip, base_v, mut out.indices.view_of_mut(), base_i.to_u64())
+
+                            if pass == LAYER_TRANSLUCENT {
+                                let t_slot: u32 = t_cur[bucket_f.to_u64()]
+                                t_cur[bucket_f.to_u64()] = t_slot + 1u32
+                                out.translucent_quads[t_slot.to_u64()] = TranslucentQuad {
+                                    cx: sum_x.to_f32() / 256.0f32,
+                                    cy: sum_y.to_f32() / 256.0f32,
+                                    cz: sum_z.to_f32() / 256.0f32,
+                                    base_vert: base_v,
+                                }
+                            }
+                        }
+                        qi += 1u32
+                    }
+                }
+                x2 += 1u32
+            }
+            z2 += 1u32
+        }
+        y2 += 1u32
+    }
+    out.stats
+}
+
+/// Stateful bundle pairing a `BakedModelTable` and stitched atlas `SpriteRect` table
+/// to mesh `PaddedSection` snapshots via `mesh_section_baked`.
+pub struct BakedModelChunkMesher {
+    /// Flat CSR block-model registry mapping `state_id` to `BakedModelQuad` slices.
+    pub models: BakedModelTable,
+    /// Stitched atlas sprite UV rectangles indexed by `BakedModelQuad.sprite_id`.
+    pub sprites: Vec<SpriteRect>,
+}
+
+/// Constructs a `BakedModelChunkMesher` owning `models` and `sprites`.
+pub fn baked_mesher_new(
+    move models: BakedModelTable,
+    move sprites: Vec<SpriteRect>,
+) -> BakedModelChunkMesher {
+    BakedModelChunkMesher { models: move models, sprites: move sprites }
+}
+
+/// Meshes `sec` using `mesher`'s registered models and sprite table into `out`.
+pub fn BakedModelChunkMesher.mesh_section(
+    mesher: BakedModelChunkMesher,
+    sec: PaddedSection,
+    tints: [u32],
+    opts: BakedMeshOptions,
+    mut out: BakedSectionMesh,
+) -> MeshStats {
+    mesh_section_baked(sec, mesher.models, mesher.sprites.view_of(), tints, opts, mut out)
+}
+
+/// One `glMultiDrawElementsBaseVertex` draw slice for a single `(section, pass, facing_bucket)`.
+@derive(Copy, Eq)
+pub struct RegionBucketDraw {
+    /// First `u32` index in the shared region EBO (byte offset is `first_index * 4`).
+    pub first_index: u32,
+    /// Number of `u32` triangle indices (`0` when empty).
+    pub index_count: u32,
+    /// Base vertex offset in the shared region VBO added to every index in this draw.
+    pub base_vertex: i32,
+}
+
+priv fn bm_empty_draw() -> RegionBucketDraw {
+    RegionBucketDraw { first_index: 0u32, index_count: 0u32, base_vertex: 0i32 }
+}
+
+/// Compact per-slot origin and arena span metadata inside an `8x4x8` `RegionOriginTable`.
+///
+/// The `3 x 7 = 21` per-bucket draw ranges live in the flat SoA `RegionOriginTable.buckets`
+/// array (`slot * 21 + pass * 7 + facing`) so scanning section origins stays cache-tight.
+@derive(Copy, Eq)
+pub struct RegionSectionEntry {
+    /// World section X coordinate (`block_x / 16`).
+    pub sx: i32,
+    /// World section Y coordinate (`block_y / 16`).
+    pub sy: i32,
+    /// World section Z coordinate (`block_z / 16`).
+    pub sz: i32,
+    /// `true` when this slot (`0..256`) currently holds an uploaded section.
+    pub occupied: bool,
+    /// First `u32` index reserved for this section in the shared region EBO.
+    pub index_span_start: u32,
+    /// Total `u32` index count reserved for this section in the shared region EBO.
+    pub index_span_len: u32,
+    /// First `TerrainVertex` reserved for this section in the shared region VBO.
+    pub vertex_span_start: u32,
+    /// Total `TerrainVertex` count reserved for this section in the shared region VBO.
+    pub vertex_span_len: u32,
+}
+
+priv fn bm_empty_entry() -> RegionSectionEntry {
+    RegionSectionEntry {
+        sx: 0i32,
+        sy: 0i32,
+        sz: 0i32,
+        occupied: false,
+        index_span_start: 0u32,
+        index_span_len: 0u32,
+        vertex_span_start: 0u32,
+        vertex_span_len: 0u32,
+    }
+}
+
+/// Contiguous free span inside a region's linear VBO or EBO sub-allocator.
+@derive(Copy, Eq)
+pub struct RegionFreeSpan {
+    /// First free element index.
+    pub start: u32,
+    /// Number of contiguous free elements (`> 0`).
+    pub len: u32,
+}
+
+/// Parallel command slices ready for `sys.SysC.msys_gl_multi_draw_elements_base_vertex`.
+///
+/// Pass `counts.view_of()`, `byte_offsets.view_of()`, `base_vertices.view_of()`, and
+/// `counts.len().to_i32()` directly to OpenGL `GL_UNSIGNED_INT` multi-draw.
+pub struct MultiDrawBatch {
+    /// Per-draw `u32` index counts (`GLsizei`).
+    pub counts: Vec<i32>,
+    /// Per-draw byte offsets into the shared `GL_UNSIGNED_INT` EBO (`first_index * 4`).
+    pub byte_offsets: Vec<u64>,
+    /// Per-draw base vertex offsets into the shared VBO (`GLint`).
+    pub base_vertices: Vec<i32>,
+}
+
+/// Allocates a reusable `MultiDrawBatch` with initial capacity for `draw_capacity` draws.
+pub fn multi_draw_batch_new(draw_capacity: u64) -> MultiDrawBatch {
+    MultiDrawBatch {
+        counts: Vec.with_capacity<i32>(draw_capacity),
+        byte_offsets: Vec.with_capacity<u64>(draw_capacity),
+        base_vertices: Vec.with_capacity<i32>(draw_capacity),
+    }
+}
+
+/// `8x4x8` (`256`-section) region arena origin table and coalescing best-fit VBO/EBO
+/// sub-allocator.
+///
+/// Tracks each section's `(sx, sy, sz)` origin (uploaded to a `samplerBuffer` or UBO
+/// indexed by `TerrainVertex` `section_id`) and all `3 passes x 7 facing buckets`
+/// `(first_index, index_count, base_vertex)` slices with zero overlap.
+pub struct RegionOriginTable {
+    /// Dense `256`-entry section table indexed by `region_section_slot(sx, sy, sz)`.
+    pub entries: Vec<RegionSectionEntry>,
+    /// Flat SoA draw slices (`256 * 21 = 5,376`) indexed by `slot * 21 + pass * 7 + facing`.
+    pub buckets: Vec<RegionBucketDraw>,
+    /// Total vertex capacity of the shared region VBO (clamped to `INT32_MAX`).
+    pub vertex_capacity: u32,
+    /// Total `u32` index capacity of the shared region EBO (clamped to `INT32_MAX`).
+    pub index_capacity: u32,
+    /// Currently allocated vertices across all occupied sections.
+    pub vertex_used: u32,
+    /// Currently allocated `u32` indices across all occupied sections.
+    pub index_used: u32,
+    /// Sorted, coalesced free spans inside `[0, vertex_capacity)`.
+    pub free_vertices: Vec<RegionFreeSpan>,
+    /// Sorted, coalesced free spans inside `[0, index_capacity)`.
+    pub free_indices: Vec<RegionFreeSpan>,
+    /// Count of occupied section slots (`0..=256`).
+    pub active_count: u32,
+}
+
+priv fn bm_floor_mod(v: i32, m: u32) -> u32 {
+    let mi: i64 = m.to_i64()
+    let r: i64 = v.to_i64() % mi
+    if r < 0i64 { (r + mi).to_u32() } else { r.to_u32() }
+}
+
+/// Maps world section coordinate `(sx, sy, sz)` to its dense `0..256` slot inside an
+/// `8x4x8` region: `(ly << 6) | (lz << 3) | lx`, matching `perf_terrain.region_local_slot`.
+pub fn region_section_slot(sx: i32, sy: i32, sz: i32) -> u16 {
+    let lx: u32 = bm_floor_mod(sx, REGION_DIM_X)
+    let ly: u32 = bm_floor_mod(sy, REGION_DIM_Y)
+    let lz: u32 = bm_floor_mod(sz, REGION_DIM_Z)
+    ((ly << 6u32) | (lz << 3u32) | lx).to_u16()
+}
+
+/// Allocates a fresh `256`-section `RegionOriginTable` managing `vertex_capacity` vertices
+/// and `index_capacity` `u32` indices (both clamped to `INT32_MAX` for GL `i32` safety).
+pub fn region_origin_table_new(vertex_capacity: u32, index_capacity: u32) -> RegionOriginTable {
+    let v_cap: u32 = std.num.min<u32>(vertex_capacity, BM_INT32_MAX_U32)
+    let i_cap: u32 = std.num.min<u32>(index_capacity, BM_INT32_MAX_U32)
+    let fv: Vec<RegionFreeSpan> = Vec.with_capacity<RegionFreeSpan>(257u64)
+    let fi: Vec<RegionFreeSpan> = Vec.with_capacity<RegionFreeSpan>(257u64)
+    if v_cap > 0u32 {
+        fv.push(RegionFreeSpan { start: 0u32, len: v_cap })
+    }
+    if i_cap > 0u32 {
+        fi.push(RegionFreeSpan { start: 0u32, len: i_cap })
+    }
+    RegionOriginTable {
+        entries: Vec.filled<RegionSectionEntry>(BM_REGION_COUNT_U64, bm_empty_entry()),
+        buckets: Vec.filled<RegionBucketDraw>(BM_REGION_COUNT_U64 * BM_BUCKET_COUNT_U64, bm_empty_draw()),
+        vertex_capacity: v_cap,
+        index_capacity: i_cap,
+        vertex_used: 0u32,
+        index_used: 0u32,
+        free_vertices: move fv,
+        free_indices: move fi,
+        active_count: 0u32,
+    }
+}
+
+priv fn bm_pop_span(mut free: Vec<RegionFreeSpan>) {
+    let _ignored: RegionFreeSpan = try {
+        free.pop()?
+    } catch {
+        std.NotFound { .. } => RegionFreeSpan { start: 0u32, len: 0u32 }
+    }
+}
+
+priv fn bm_remove_span_at(mut free: Vec<RegionFreeSpan>, idx: u64) {
+    let n: u64 = free.len()
+    if idx >= n {
+        return
+    }
+    let i: u64 = idx
+    while i + 1u64 < n {
+        free[i] = free[i + 1u64]
+        i += 1u64
+    }
+    bm_pop_span(mut free)
+}
+
+priv fn bm_insert_span_at(mut free: Vec<RegionFreeSpan>, idx: u64, span: RegionFreeSpan) {
+    let n: u64 = free.len()
+    free.push(span)
+    let i: u64 = n
+    while i > idx {
+        free[i] = free[i - 1u64]
+        i -= 1u64
+    }
+    free[idx] = span
+}
+
+priv fn bm_alloc_span(mut free: Vec<RegionFreeSpan>, need: u32) -> Option<u32> {
+    if need == 0u32 {
+        return .Some(0u32)
+    }
+    let n: u64 = free.len()
+    let best_i: u64 = n
+    let best_len: u32 = 0xFFFF_FFFFu32
+    let i: u64 = 0u64
+    while i < n {
+        let s: RegionFreeSpan = free[i]
+        if s.len >= need && s.len < best_len {
+            best_len = s.len
+            best_i = i
+        }
+        i += 1u64
+    }
+    if best_i >= n {
+        return .None
+    }
+    let chosen: RegionFreeSpan = free[best_i]
+    let start: u32 = chosen.start
+    if chosen.len == need {
+        bm_remove_span_at(mut free, best_i)
+    } else {
+        free[best_i] = RegionFreeSpan { start: chosen.start + need, len: chosen.len - need }
+    }
+    .Some(start)
+}
+
+priv fn bm_free_span(mut free: Vec<RegionFreeSpan>, start: u32, len: u32) {
+    if len == 0u32 {
+        return
+    }
+    let n: u64 = free.len()
+    let pos: u64 = 0u64
+    while pos < n && free[pos].start < start {
+        pos += 1u64
+    }
+    bm_insert_span_at(mut free, pos, RegionFreeSpan { start: start, len: len })
+    if pos + 1u64 < free.len() {
+        let cur: RegionFreeSpan = free[pos]
+        let nxt: RegionFreeSpan = free[pos + 1u64]
+        if cur.start + cur.len == nxt.start {
+            free[pos] = RegionFreeSpan { start: cur.start, len: cur.len + nxt.len }
+            bm_remove_span_at(mut free, pos + 1u64)
+        }
+    }
+    if pos > 0u64 {
+        let prev: RegionFreeSpan = free[pos - 1u64]
+        let cur: RegionFreeSpan = free[pos]
+        if prev.start + prev.len == cur.start {
+            free[pos - 1u64] = RegionFreeSpan { start: prev.start, len: prev.len + cur.len }
+            bm_remove_span_at(mut free, pos)
+        }
+    }
+}
+
+priv fn bm_reserve_exact(mut free: Vec<RegionFreeSpan>, start: u32, len: u32) {
+    if len == 0u32 {
+        return
+    }
+    let end: u32 = start + len
+    let n: u64 = free.len()
+    let i: u64 = 0u64
+    while i < n {
+        let s: RegionFreeSpan = free[i]
+        let s_end: u32 = s.start + s.len
+        if s.start <= start && s_end >= end {
+            let left_len: u32 = start - s.start
+            let right_len: u32 = s_end - end
+            if left_len == 0u32 && right_len == 0u32 {
+                bm_remove_span_at(mut free, i)
+            } else if left_len == 0u32 {
+                free[i] = RegionFreeSpan { start: end, len: right_len }
+            } else if right_len == 0u32 {
+                free[i] = RegionFreeSpan { start: s.start, len: left_len }
+            } else {
+                free[i] = RegionFreeSpan { start: s.start, len: left_len }
+                bm_insert_span_at(mut free, i + 1u64, RegionFreeSpan { start: end, len: right_len })
+            }
+            return
+        }
+        i += 1u64
+    }
+}
+
+priv fn bm_validate_mesh_buckets(mesh: BakedSectionMesh, need_verts: u32, need_indices: u32) -> bool {
+    let b: u64 = 0u64
+    while b < BM_BUCKET_COUNT_U64 {
+        let r: BakedBucketRange = mesh.buckets[b]
+        if r.first_index > need_indices || need_indices - r.first_index < r.index_count {
+            return false
+        }
+        if r.first_vertex > need_verts || need_verts - r.first_vertex < r.vertex_count {
+            return false
+        }
+        b += 1u64
+    }
+    true
+}
+
+/// Inserts or replaces section `(sx, sy, sz)` in `tbl`, allocating contiguous non-overlapping
+/// vertex and index spans for `mesh` and populating all `21` `(pass, facing_bucket)` draws.
+///
+/// Atomic on failure: if either arena lacks contiguous space (or `mesh` exceeds `INT32_MAX`
+/// or has malformed bucket ranges), any previous entry at the slot is restored untouched and
+/// `.None` is returned. Returns `.Some(slot)` (`0..=255`) on success.
+pub fn region_origin_table_upsert(
+    mut tbl: RegionOriginTable,
+    sx: i32,
+    sy: i32,
+    sz: i32,
+    mesh: BakedSectionMesh,
+) -> Option<u16> {
+    if tbl.entries.len() < BM_REGION_COUNT_U64
+        || tbl.buckets.len() < BM_REGION_COUNT_U64 * BM_BUCKET_COUNT_U64
+    {
+        return .None
+    }
+    let nv_u64: u64 = mesh.vertices.len()
+    let ni_u64: u64 = mesh.indices.len()
+    if nv_u64 > BM_INT32_MAX_U64 || ni_u64 > BM_INT32_MAX_U64 {
+        return .None
+    }
+    let need_verts: u32 = nv_u64.to_u32()
+    let need_indices: u32 = ni_u64.to_u32()
+    if !bm_validate_mesh_buckets(mesh, need_verts, need_indices) {
+        return .None
+    }
+    let slot: u16 = region_section_slot(sx, sy, sz)
+    let slot_i: u64 = slot.to_u64()
+    let old: RegionSectionEntry = tbl.entries[slot_i]
+    if old.occupied {
+        bm_free_span(mut tbl.free_vertices, old.vertex_span_start, old.vertex_span_len)
+        bm_free_span(mut tbl.free_indices, old.index_span_start, old.index_span_len)
+    }
+
+    let v_alloc: Option<u32> = bm_alloc_span(mut tbl.free_vertices, need_verts)
+    let v_start: u32 = match v_alloc {
+        .Some(v) => v,
+        .None => {
+            if old.occupied {
+                bm_reserve_exact(mut tbl.free_vertices, old.vertex_span_start, old.vertex_span_len)
+                bm_reserve_exact(mut tbl.free_indices, old.index_span_start, old.index_span_len)
+            }
+            return .None
+        },
+    }
+    let i_alloc: Option<u32> = bm_alloc_span(mut tbl.free_indices, need_indices)
+    let i_start: u32 = match i_alloc {
+        .Some(v) => v,
+        .None => {
+            bm_free_span(mut tbl.free_vertices, v_start, need_verts)
+            if old.occupied {
+                bm_reserve_exact(mut tbl.free_vertices, old.vertex_span_start, old.vertex_span_len)
+                bm_reserve_exact(mut tbl.free_indices, old.index_span_start, old.index_span_len)
+            }
+            return .None
+        },
+    }
+
+    let entry: RegionSectionEntry = RegionSectionEntry {
+        sx: sx,
+        sy: sy,
+        sz: sz,
+        occupied: true,
+        index_span_start: i_start,
+        index_span_len: need_indices,
+        vertex_span_start: v_start,
+        vertex_span_len: need_verts,
+    }
+    let bv_i32: i32 = v_start.to_i32()
+    let slot_bucket_base: u64 = slot_i * BM_BUCKET_COUNT_U64
+    let b: u64 = 0u64
+    while b < BM_BUCKET_COUNT_U64 {
+        let mb: BakedBucketRange = mesh.buckets[b]
+        if mb.index_count > 0u32 {
+            tbl.buckets[slot_bucket_base + b] = RegionBucketDraw {
+                first_index: i_start + mb.first_index,
+                index_count: mb.index_count,
+                base_vertex: bv_i32,
+            }
+        } else {
+            tbl.buckets[slot_bucket_base + b] = bm_empty_draw()
+        }
+        b += 1u64
+    }
+    tbl.entries[slot_i] = entry
+    if old.occupied {
+        tbl.vertex_used = tbl.vertex_used - old.vertex_span_len + need_verts
+        tbl.index_used = tbl.index_used - old.index_span_len + need_indices
+    } else {
+        tbl.vertex_used += need_verts
+        tbl.index_used += need_indices
+        tbl.active_count += 1u32
+    }
+    .Some(slot)
+}
+
+/// Removes the section stored at `slot` (`0..256`), releasing and coalescing its VBO/EBO
+/// spans. Returns `false` if `slot` is out of range or unoccupied.
+pub fn region_origin_table_remove(mut tbl: RegionOriginTable, slot: u16) -> bool {
+    let slot_i: u64 = slot.to_u64()
+    if slot_i >= BM_REGION_COUNT_U64
+        || slot_i >= tbl.entries.len()
+        || tbl.buckets.len() < BM_REGION_COUNT_U64 * BM_BUCKET_COUNT_U64
+    {
+        return false
+    }
+    let old: RegionSectionEntry = tbl.entries[slot_i]
+    if !old.occupied {
+        return false
+    }
+    bm_free_span(mut tbl.free_vertices, old.vertex_span_start, old.vertex_span_len)
+    bm_free_span(mut tbl.free_indices, old.index_span_start, old.index_span_len)
+    tbl.vertex_used -= old.vertex_span_len
+    tbl.index_used -= old.index_span_len
+    tbl.active_count -= 1u32
+    let slot_bucket_base: u64 = slot_i * BM_BUCKET_COUNT_U64
+    let b: u64 = 0u64
+    while b < BM_BUCKET_COUNT_U64 {
+        tbl.buckets[slot_bucket_base + b] = bm_empty_draw()
+        b += 1u64
+    }
+    tbl.entries[slot_i] = bm_empty_entry()
+    true
+}
+
+/// Returns the `RegionBucketDraw` slice for `(slot, pass, facing)`, or an empty zero
+/// draw when any index is out of range or the table is undersized.
+pub fn region_origin_table_bucket(
+    tbl: RegionOriginTable,
+    slot: u16,
+    pass: u8,
+    facing: u8,
+) -> RegionBucketDraw {
+    let slot_i: u64 = slot.to_u64()
+    if slot_i >= BM_REGION_COUNT_U64
+        || pass > LAYER_TRANSLUCENT
+        || facing > BAKED_BUCKET_UNASSIGNED
+        || tbl.buckets.len() < BM_REGION_COUNT_U64 * BM_BUCKET_COUNT_U64
+    {
+        return bm_empty_draw()
+    }
+    tbl.buckets[slot_i * BM_BUCKET_COUNT_U64 + pass.to_u64() * 7u64 + facing.to_u64()]
+}
+
+/// Emits parallel `counts`, `byte_offsets` (`first_index * 4`), and `base_vertices` into
+/// `out` for all occupied sections matching `pass` (`0..=2`) and their 7-bit facing mask
+/// in `face_mask_by_slot` (matching `perf_terrain.section_visible_face_mask`).
+///
+/// Clears `out` while preserving capacity (zero heap allocation when pre-reserved). When
+/// `face_mask_by_slot` is shorter than `slot + 1` (for example empty), all 7 buckets
+/// (`0x7F`) are emitted for that slot. Returns the exact `draw_count` written.
+pub fn region_origin_table_emit_pass(
+    tbl: RegionOriginTable,
+    pass: u8,
+    face_mask_by_slot: [u8],
+    mut out: MultiDrawBatch,
+) -> u32 {
+    out.counts.clear()
+    out.byte_offsets.clear()
+    out.base_vertices.clear()
+    if pass > LAYER_TRANSLUCENT
+        || tbl.entries.len() < BM_REGION_COUNT_U64
+        || tbl.buckets.len() < BM_REGION_COUNT_U64 * BM_BUCKET_COUNT_U64
+    {
+        return 0u32
+    }
+    let pass_base: u64 = pass.to_u64() * 7u64
+    let mask_len: u64 = face_mask_by_slot.len()
+    let buckets: [RegionBucketDraw] = tbl.buckets.view_of()
+    let slot: u64 = 0u64
+    while slot < BM_REGION_COUNT_U64 {
+        let e: RegionSectionEntry = tbl.entries[slot]
+        if e.occupied {
+            let mask: u8 = if slot < mask_len { face_mask_by_slot[slot] } else { BM_FACE_MASK_ALL }
+            if mask != 0u8 {
+                let row: u64 = slot * BM_BUCKET_COUNT_U64 + pass_base
+                let f: u64 = 0u64
+                while f < 7u64 {
+                    if (mask & (1u8 << f.to_u8())) != 0u8 {
+                        let d: RegionBucketDraw = buckets[row + f]
+                        if d.index_count > 0u32 {
+                            out.counts.push(d.index_count.to_i32())
+                            out.byte_offsets.push(d.first_index.to_u64() << 2u64)
+                            out.base_vertices.push(d.base_vertex)
+                        }
+                    }
+                    f += 1u64
+                }
+            }
+        }
+        slot += 1u64
+    }
+    out.counts.len().to_u32()
+}
+
+/// Packs all `256` section origins as `ivec4(sx, sy, sz, occupied ? 1 : 0)` into
+/// `out_1024[0..1024]` without allocating, ready for upload to a `samplerBuffer` or UBO.
+/// Returns `false` without writing when `tbl` or `out_1024` is undersized.
+pub fn region_origin_table_pack_origins_i32(tbl: RegionOriginTable, mut out_1024: [i32]) -> bool {
+    if tbl.entries.len() < BM_REGION_COUNT_U64 || out_1024.len() < BM_REGION_COUNT_U64 * 4u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < BM_REGION_COUNT_U64 {
+        let e: RegionSectionEntry = tbl.entries[i]
+        let off: u64 = i << 2u64
+        out_1024[off] = e.sx
+        out_1024[off + 1u64] = e.sy
+        out_1024[off + 2u64] = e.sz
+        out_1024[off + 3u64] = if e.occupied { 1i32 } else { 0i32 }
+        i += 1u64
+    }
+    true
+}
+
+/// Packs all `256` camera-relative section origins in blocks into `out_1024[0..1024]` as
+/// `vec4(sx*16 - cam_x, sy*16 - cam_y, sz*16 - cam_z, occupied ? 1.0 : 0.0)`, subtracting
+/// the camera in `f64` before narrowing to `f32` so coordinates stay jitter-free past
+/// `100,000` blocks. Returns `false` without writing when undersized or `cam` is non-finite.
+pub fn region_origin_table_pack_origins_rel_f32(
+    tbl: RegionOriginTable,
+    cam_x: f64,
+    cam_y: f64,
+    cam_z: f64,
+    mut out_1024: [f32],
+) -> bool {
+    if tbl.entries.len() < BM_REGION_COUNT_U64
+        || out_1024.len() < BM_REGION_COUNT_U64 * 4u64
+        || !std.f64.is_finite(cam_x)
+        || !std.f64.is_finite(cam_y)
+        || !std.f64.is_finite(cam_z)
+    {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < BM_REGION_COUNT_U64 {
+        let e: RegionSectionEntry = tbl.entries[i]
+        let off: u64 = i << 2u64
+        out_1024[off] = (e.sx.to_f64() * BM_SECTION_EXTENT_F64 - cam_x).to_f32()
+        out_1024[off + 1u64] = (e.sy.to_f64() * BM_SECTION_EXTENT_F64 - cam_y).to_f32()
+        out_1024[off + 2u64] = (e.sz.to_f64() * BM_SECTION_EXTENT_F64 - cam_z).to_f32()
+        out_1024[off + 3u64] = if e.occupied { 1.0f32 } else { 0.0f32 }
+        i += 1u64
+    }
+    true
+}

@@ -1,0 +1,929 @@
+namespace text
+
+// Multi-locale `MLOC` v2 zero-copy binary reader and minimal `TextComponent` flattener.
+//
+// Wire layout (all multi-byte integers are little-endian):
+//   Header (24 bytes, offsets 0x00..0x18):
+//     0x00..0x04  magic          u32 LE   0x32434C4D ("MLC2")
+//     0x04..0x08  version        u32 LE   2
+//     0x08..0x0C  locale_count   u32 LE   number of locales L
+//     0x0C..0x10  default_idx    u32 LE   directory index of "en_us", or 0xFFFFFFFF if absent
+//     0x10..0x14  total_entries  u32 LE   sum of entry_count across all locales N
+//     0x14..0x18  pool_bytes     u32 LE   byte length of shared UTF-8 string pool P
+//   Locale directory (L * 24 bytes, strictly ascending by ASCII-lowercased zero-padded tag):
+//     0x00..0x10  tag            [u8; 16] 1..=16 ASCII lowercase bytes (no NUL), zero-padded
+//     0x10..0x14  first_entry    u32 LE   contiguous start index into the entry table
+//     0x14..0x18  entry_count    u32 LE   number of sorted entries for this locale
+//   Entry table (N * 16 bytes, strictly ascending `key_hash` within each locale):
+//     0x00..0x08  key_hash       u64 LE   std.hash.xxh64(key, 0)
+//     0x08..0x0C  val_off        u32 LE   byte offset into the UTF-8 pool
+//     0x0C..0x10  val_len        u32 LE   byte length in the UTF-8 pool
+//   UTF-8 string pool (P bytes):
+//     Concatenated UTF-8 value slices referenced by `(val_off, val_len)`.
+
+/// Little-endian magic tag `"MLC2"` (`0x32434C4D`) for multi-locale `MLOC` v2 tables.
+pub const MLOC2_MAGIC: u32 = 0x32434C4Du32
+
+/// Binary format version emitted and accepted by the `MLOC` v2 builder and reader.
+pub const MLOC2_VERSION: u32 = 2u32
+
+/// Canonical fallback locale tag checked automatically when a key is absent from the requested locale.
+pub const MLOC2_DEFAULT_LOCALE: str = "en_us"
+
+/// Fixed byte length of the `MLOC` v2 header (`24` bytes).
+pub const MLOC2_HEADER_BYTES: u64 = 24u64
+
+/// Fixed byte length of one `MLOC` v2 locale directory record (`24` bytes).
+pub const MLOC2_LOCALE_BYTES: u64 = 24u64
+
+/// Fixed byte length of one `MLOC` v2 hash-to-span entry (`16` bytes).
+pub const MLOC2_ENTRY_BYTES: u64 = 16u64
+
+/// Maximum byte length of an ASCII locale tag stored inline in the directory (`16` bytes).
+pub const MLOC2_MAX_TAG_BYTES: u64 = 16u64
+
+/// Sentinel `default_idx` indicating that no `"en_us"` fallback locale exists in the table.
+pub const MLOC2_NO_LOCALE: u32 = 0xFFFF_FFFFu32
+
+/// Maximum nesting depth evaluated by `render_plain` before stopping to prevent stack overflow.
+pub const MLOC2_MAX_COMPONENT_DEPTH: u32 = 64u32
+
+priv const MLOC2_U32_MAX: u64 = 0xFFFF_FFFFu64
+
+/// Canonical empty 24-byte `MLOC` v2 table (zero locales, zero entries, `MLOC2_NO_LOCALE`).
+pub const MLOC2_EMPTY_BLOB: [u8; 24] = [
+    0x4Du8, 0x4Cu8, 0x43u8, 0x32u8,
+    0x02u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8,
+]
+
+@derive(Copy, Eq)
+priv struct Mloc2Header {
+    pub locale_count: u64
+    pub default_idx: u32
+    pub entries_off: u64
+    pub total_entries: u64
+    pub pool_off: u64
+    pub pool_len: u64
+}
+
+@derive(Copy, Eq)
+priv struct Mloc2Rec {
+    pub tag: [u8; 16]
+    pub key_hash: u64
+    pub seq: u64
+    pub val_off: u32
+    pub val_len: u32
+}
+
+@derive(Copy, Eq)
+priv struct Mloc2DirRec {
+    pub tag: [u8; 16]
+    pub first_entry: u32
+    pub entry_count: u32
+}
+
+/// Computes the canonical `MLOC` v2 key hash `std.hash.xxh64(key, 0)`.
+pub fn mloc2_key_hash(key: str) -> u64 {
+    std.hash.xxh64(key, 0u64)
+}
+
+priv fn pack_locale_tag(locale: str) -> Option<[u8; 16]> {
+    let raw: [u8] = locale
+    let n: u64 = raw.len()
+    if n == 0u64 || n > MLOC2_MAX_TAG_BYTES {
+        return .None
+    }
+    let tag: [u8; 16] = [0u8; 16]
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = raw[i]
+        if b == 0u8 || b >= 128u8 {
+            return .None
+        }
+        tag[i] = ascii_lower(b)
+        i += 1u64
+    }
+    .Some(tag)
+}
+
+priv fn cmp_tag16(a: [u8; 16], b: [u8; 16]) -> Ordering {
+    let i: u64 = 0u64
+    while i < MLOC2_MAX_TAG_BYTES {
+        if a[i] < b[i] {
+            return Ordering.Less
+        }
+        if a[i] > b[i] {
+            return Ordering.Greater
+        }
+        i += 1u64
+    }
+    Ordering.Equal
+}
+
+priv fn is_default_tag_slice(raw: [u8], off: u64) -> bool {
+    if raw[off] != 'e'
+        || raw[off + 1u64] != 'n'
+        || raw[off + 2u64] != '_'
+        || raw[off + 3u64] != 'u'
+        || raw[off + 4u64] != 's'
+    {
+        return false
+    }
+    let i: u64 = 5u64
+    while i < MLOC2_MAX_TAG_BYTES {
+        if raw[off + i] != 0u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_default_tag16(tag: [u8; 16]) -> bool {
+    if tag[0u64] != 'e'
+        || tag[1u64] != 'n'
+        || tag[2u64] != '_'
+        || tag[3u64] != 'u'
+        || tag[4u64] != 's'
+    {
+        return false
+    }
+    let i: u64 = 5u64
+    while i < MLOC2_MAX_TAG_BYTES {
+        if tag[i] != 0u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn cmp_dir_tag_to_target(raw: [u8], off: u64, target: [u8; 16]) -> Ordering {
+    let i: u64 = 0u64
+    while i < MLOC2_MAX_TAG_BYTES {
+        let a: u8 = raw[off + i]
+        let b: u8 = target[i]
+        if a < b {
+            return Ordering.Less
+        }
+        if a > b {
+            return Ordering.Greater
+        }
+        i += 1u64
+    }
+    Ordering.Equal
+}
+
+priv fn cmp_dir_tags(raw: [u8], off_a: u64, off_b: u64) -> Ordering {
+    let i: u64 = 0u64
+    while i < MLOC2_MAX_TAG_BYTES {
+        let a: u8 = raw[off_a + i]
+        let b: u8 = raw[off_b + i]
+        if a < b {
+            return Ordering.Less
+        }
+        if a > b {
+            return Ordering.Greater
+        }
+        i += 1u64
+    }
+    Ordering.Equal
+}
+
+priv fn validate_dir_tag(raw: [u8], off: u64) -> bool {
+    let saw_zero: bool = false
+    let len: u64 = 0u64
+    let i: u64 = 0u64
+    while i < MLOC2_MAX_TAG_BYTES {
+        let b: u8 = raw[off + i]
+        if b == 0u8 {
+            saw_zero = true
+        } else {
+            if saw_zero || b >= 128u8 || ascii_lower(b) != b {
+                return false
+            }
+            len += 1u64
+        }
+        i += 1u64
+    }
+    len > 0u64
+}
+
+priv fn dir_tag_len(raw: [u8], off: u64) -> u64 {
+    let i: u64 = 0u64
+    while i < MLOC2_MAX_TAG_BYTES && raw[off + i] != 0u8 {
+        i += 1u64
+    }
+    i
+}
+
+priv fn cmp_mloc2_rec(a: Mloc2Rec, b: Mloc2Rec) -> Ordering {
+    let tc: Ordering = cmp_tag16(a.tag, b.tag)
+    if tc != Ordering.Equal {
+        return tc
+    }
+    if a.key_hash < b.key_hash {
+        Ordering.Less
+    } else if a.key_hash > b.key_hash {
+        Ordering.Greater
+    } else if a.seq < b.seq {
+        Ordering.Less
+    } else if a.seq > b.seq {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+priv fn validate_mloc2_header(raw: [u8]) -> Option<Mloc2Header> {
+    let nbytes: u64 = raw.len()
+    if nbytes < MLOC2_HEADER_BYTES {
+        return .None
+    }
+    if std.bytes.load_u32_le(raw, 0u64) != MLOC2_MAGIC {
+        return .None
+    }
+    if std.bytes.load_u32_le(raw, 4u64) != MLOC2_VERSION {
+        return .None
+    }
+    let locale_count: u64 = std.bytes.load_u32_le(raw, 8u64).to_u64()
+    let default_idx: u32 = std.bytes.load_u32_le(raw, 12u64)
+    let total_entries: u64 = std.bytes.load_u32_le(raw, 16u64).to_u64()
+    let pool_len: u64 = std.bytes.load_u32_le(raw, 20u64).to_u64()
+
+    if default_idx != MLOC2_NO_LOCALE && default_idx.to_u64() >= locale_count {
+        return .None
+    }
+    let after_hdr: u64 = nbytes - MLOC2_HEADER_BYTES
+    if locale_count > after_hdr / MLOC2_LOCALE_BYTES {
+        return .None
+    }
+    let dir_bytes: u64 = locale_count * MLOC2_LOCALE_BYTES
+    let entries_off: u64 = MLOC2_HEADER_BYTES + dir_bytes
+    let after_dir: u64 = nbytes - entries_off
+    if total_entries > after_dir / MLOC2_ENTRY_BYTES {
+        return .None
+    }
+    let entry_bytes: u64 = total_entries * MLOC2_ENTRY_BYTES
+    let pool_off: u64 = entries_off + entry_bytes
+    if pool_len != nbytes - pool_off {
+        return .None
+    }
+    .Some(Mloc2Header {
+        locale_count: locale_count
+        default_idx: default_idx
+        entries_off: entries_off
+        total_entries: total_entries
+        pool_off: pool_off
+        pool_len: pool_len
+    })
+}
+
+priv fn verify_mloc2_inner(raw: [u8]) -> Option<Mloc2Header> {
+    let hdr: Mloc2Header = match validate_mloc2_header(raw) {
+        .Some(h) => h,
+        .None => return .None,
+    }
+    if hdr.total_entries == 0u64 && hdr.pool_len != 0u64 {
+        return .None
+    }
+    if hdr.pool_len > 0u64 {
+        if !std.bytes.is_valid_utf8(raw[hdr.pool_off..hdr.pool_off + hdr.pool_len]) {
+            return .None
+        }
+    }
+    let expected_first: u64 = 0u64
+    let found_default: u32 = MLOC2_NO_LOCALE
+    let li: u64 = 0u64
+    while li < hdr.locale_count {
+        let doff: u64 = MLOC2_HEADER_BYTES + li * MLOC2_LOCALE_BYTES
+        if !validate_dir_tag(raw, doff) {
+            return .None
+        }
+        if li > 0u64 {
+            let prev_off: u64 = doff - MLOC2_LOCALE_BYTES
+            if cmp_dir_tags(raw, prev_off, doff) != Ordering.Less {
+                return .None
+            }
+        }
+        if is_default_tag_slice(raw, doff) {
+            found_default = li.to_u32()
+        }
+        let first: u64 = std.bytes.load_u32_le(raw, doff + 16u64).to_u64()
+        let count: u64 = std.bytes.load_u32_le(raw, doff + 20u64).to_u64()
+        if first != expected_first || count > hdr.total_entries - first {
+            return .None
+        }
+        let prev_hash: u64 = 0u64
+        let ei: u64 = 0u64
+        while ei < count {
+            let eoff: u64 = hdr.entries_off + (first + ei) * MLOC2_ENTRY_BYTES
+            let h: u64 = std.bytes.load_u64_le(raw, eoff)
+            if ei > 0u64 && h <= prev_hash {
+                return .None
+            }
+            let val_off: u64 = std.bytes.load_u32_le(raw, eoff + 8u64).to_u64()
+            let val_len: u64 = std.bytes.load_u32_le(raw, eoff + 12u64).to_u64()
+            if val_off > hdr.pool_len || val_len > hdr.pool_len - val_off {
+                return .None
+            }
+            if val_len > 0u64 {
+                let vs: u64 = hdr.pool_off + val_off
+                if !std.bytes.is_valid_utf8(raw[vs..vs + val_len]) {
+                    return .None
+                }
+            }
+            prev_hash = h
+            ei += 1u64
+        }
+        expected_first += count
+        li += 1u64
+    }
+    if expected_first != hdr.total_entries {
+        return .None
+    }
+    if hdr.default_idx != found_default {
+        return .None
+    }
+    .Some(hdr)
+}
+
+priv fn find_locale_in_raw(raw: [u8], locale_count: u64, locale: str) -> Option<u32> {
+    if locale_count == 0u64 {
+        return .None
+    }
+    let target: [u8; 16] = match pack_locale_tag(locale) {
+        .Some(t) => t,
+        .None => return .None,
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = locale_count
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let doff: u64 = MLOC2_HEADER_BYTES + mid * MLOC2_LOCALE_BYTES
+        let ord: Ordering = cmp_dir_tag_to_target(raw, doff, target)
+        if ord == Ordering.Less {
+            lo = mid + 1u64
+        } else if ord == Ordering.Greater {
+            hi = mid
+        } else {
+            return .Some(mid.to_u32())
+        }
+    }
+    .None
+}
+
+priv fn lookup_span_in_locale(
+    raw: [u8],
+    locale_count: u64,
+    entries_off: u64,
+    total_entries: u64,
+    pool_len: u64,
+    locale_idx: u32,
+    key_hash: u64,
+) -> Option<(u32, u32)> {
+    let li: u64 = locale_idx.to_u64()
+    if li >= locale_count {
+        return .None
+    }
+    let doff: u64 = MLOC2_HEADER_BYTES + li * MLOC2_LOCALE_BYTES
+    let first: u64 = std.bytes.load_u32_le(raw, doff + 16u64).to_u64()
+    let count: u64 = std.bytes.load_u32_le(raw, doff + 20u64).to_u64()
+    if count == 0u64 || first > total_entries || count > total_entries - first {
+        return .None
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = count
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let eoff: u64 = entries_off + (first + mid) * MLOC2_ENTRY_BYTES
+        let h: u64 = std.bytes.load_u64_le(raw, eoff)
+        if h < key_hash {
+            lo = mid + 1u64
+        } else if h > key_hash {
+            hi = mid
+        } else {
+            let val_off: u32 = std.bytes.load_u32_le(raw, eoff + 8u64)
+            let val_len: u32 = std.bytes.load_u32_le(raw, eoff + 12u64)
+            let vo64: u64 = val_off.to_u64()
+            let vl64: u64 = val_len.to_u64()
+            if vo64 > pool_len || vl64 > pool_len - vo64 {
+                return .None
+            }
+            return .Some((val_off, val_len))
+        }
+    }
+    .None
+}
+
+priv fn slice_pool_utf8(raw: [u8], pool_off: u64, pool_len: u64, span: (u32, u32)) -> Option<[u8]> from { raw } {
+    let vo: u64 = span.0.to_u64()
+    let vl: u64 = span.1.to_u64()
+    if vo > pool_len || vl > pool_len - vo {
+        return .None
+    }
+    let start: u64 = pool_off + vo
+    let out: [u8] = raw[start..start + vl]
+    if vl > 0u64 && !std.bytes.is_valid_utf8(out) {
+        return .None
+    }
+    .Some(out)
+}
+
+/// Deterministic builder for compact, sorted, multi-locale `MLOC` v2 binary tables.
+///
+/// Locale tags are normalized to ASCII lowercase (`1..=16` bytes, no NUL or non-ASCII bytes).
+/// Duplicate `(locale, xxh64(key, 0))` entries collapse with last-write-wins semantics.
+/// When `"en_us"` is present, its sorted directory index is recorded in `default_idx` for
+/// automatic fallback lookups.
+pub struct Mloc2Builder {
+    priv entries: Vec<Mloc2Rec>
+    priv pool: std.bytes.Bytes
+}
+
+/// Creates an empty `Mloc2Builder`.
+pub fn Mloc2Builder.new() -> Mloc2Builder {
+    Mloc2Builder {
+        entries: Vec.new<Mloc2Rec>()
+        pool: std.bytes.Bytes.new()
+    }
+}
+
+priv fn mloc2_push_raw(mut b: Mloc2Builder, locale: str, key_hash: u64, val: [u8]) {
+    let tag: [u8; 16] = match pack_locale_tag(locale) {
+        .Some(t) => t,
+        .None => return,
+    }
+    let seq: u64 = b.entries.len()
+    let val_off: u64 = b.pool.len()
+    let val_len: u64 = val.len()
+    if seq >= MLOC2_U32_MAX || val_len > MLOC2_U32_MAX - val_off {
+        return
+    }
+    if val_len > 0u64 {
+        b.pool.push_bytes(val)
+    }
+    b.entries.push(Mloc2Rec {
+        tag: tag
+        key_hash: key_hash
+        seq: seq
+        val_off: val_off.to_u32()
+        val_len: val_len.to_u32()
+    })
+}
+
+/// Appends a `(locale, key) -> val` translation entry to `b`.
+/// Invalid locale tags (empty, longer than `16` bytes, containing NUL, or non-ASCII) and
+/// entries exceeding the 32-bit `MLOC` v2 count or pool-byte limit are ignored.
+pub fn Mloc2Builder.add(mut b: Mloc2Builder, locale: str, key: str, val: str) {
+    let raw_val: [u8] = val
+    mloc2_push_raw(mut b, locale, mloc2_key_hash(key), raw_val)
+}
+
+/// Appends a pre-hashed `(locale, key_hash) -> val` translation entry to `b`.
+pub fn Mloc2Builder.add_hash(mut b: Mloc2Builder, locale: str, key_hash: u64, val: str) {
+    let raw_val: [u8] = val
+    mloc2_push_raw(mut b, locale, key_hash, raw_val)
+}
+
+/// Copies all entries from a single-locale `LocaleBuilder` (for example from
+/// `parse_mc_lang_json` or `parse_mc_lang_17`) into `b` under `locale`.
+pub fn Mloc2Builder.add_locale_builder(mut b: Mloc2Builder, locale: str, lb: LocaleBuilder) {
+    if pack_locale_tag(locale).is_none() {
+        return
+    }
+    let pool_view: [u8] = lb.pool.view_of()
+    let n: u64 = lb.entries.len()
+    let i: u64 = 0u64
+    while i < n {
+        let rec: LocaleRec = lb.entries[i]
+        let vo: u64 = rec.val_off.to_u64()
+        let vl: u64 = rec.val_len.to_u64()
+        if vo <= pool_view.len() && vl <= pool_view.len() - vo {
+            mloc2_push_raw(mut b, locale, rec.key_hash, pool_view[vo..vo + vl])
+        }
+        i += 1u64
+    }
+}
+
+/// Finalizes `b` into an immutable, canonical `MLOC` v2 binary table.
+pub fn Mloc2Builder.finish(move b: Mloc2Builder) -> Vec<u8> {
+    let n: u64 = b.entries.len()
+    if n > 1u64 {
+        let slice = b.entries.items.slice_mut(0u64, n)
+        std.slice.sort_by(mut slice, |a: Mloc2Rec, c: Mloc2Rec| -> Ordering {
+            cmp_mloc2_rec(a, c)
+        })
+    }
+
+    let pool_view: [u8] = b.pool.view_of()
+    let kept: Vec<Mloc2Rec> = Vec.with_capacity<Mloc2Rec>(n)
+    let dirs: Vec<Mloc2DirRec> = Vec.new<Mloc2DirRec>()
+    let out_pool: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pool_view.len())
+    let default_idx: u32 = MLOC2_NO_LOCALE
+
+    let i: u64 = 0u64
+    while i < n {
+        let loc_tag: [u8; 16] = b.entries[i].tag
+        let first_entry: u32 = kept.len().to_u32()
+        while i < n && cmp_tag16(b.entries[i].tag, loc_tag) == Ordering.Equal {
+            let h: u64 = b.entries[i].key_hash
+            let run_end: u64 = i + 1u64
+            while run_end < n
+                && cmp_tag16(b.entries[run_end].tag, loc_tag) == Ordering.Equal
+                && b.entries[run_end].key_hash == h
+            {
+                run_end += 1u64
+            }
+            // Last-write-wins: entries in this run are sorted by ascending `seq`.
+            let win: Mloc2Rec = b.entries[run_end - 1u64]
+            let vo: u64 = win.val_off.to_u64()
+            let vl: u64 = win.val_len.to_u64()
+            let new_vo: u64 = out_pool.len()
+            if vl > 0u64 {
+                out_pool.push_bytes(pool_view[vo..vo + vl])
+            }
+            kept.push(Mloc2Rec {
+                tag: win.tag
+                key_hash: win.key_hash
+                seq: win.seq
+                val_off: new_vo.to_u32()
+                val_len: win.val_len
+            })
+            i = run_end
+        }
+        let entry_count: u32 = kept.len().to_u32() - first_entry
+        if entry_count > 0u32 {
+            if is_default_tag16(loc_tag) {
+                default_idx = dirs.len().to_u32()
+            }
+            dirs.push(Mloc2DirRec {
+                tag: loc_tag
+                first_entry: first_entry
+                entry_count: entry_count
+            })
+        }
+    }
+
+    let loc_n: u64 = dirs.len()
+    let ent_n: u64 = kept.len()
+    let pool_len: u64 = out_pool.len()
+    let total: u64 = MLOC2_HEADER_BYTES
+        + loc_n * MLOC2_LOCALE_BYTES
+        + ent_n * MLOC2_ENTRY_BYTES
+        + pool_len
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
+    out.push_u32_le(MLOC2_MAGIC)
+    out.push_u32_le(MLOC2_VERSION)
+    out.push_u32_le(loc_n.to_u32())
+    out.push_u32_le(default_idx)
+    out.push_u32_le(ent_n.to_u32())
+    out.push_u32_le(pool_len.to_u32())
+
+    let d: u64 = 0u64
+    while d < loc_n {
+        let dir: Mloc2DirRec = dirs[d]
+        out.push_bytes(dir.tag)
+        out.push_u32_le(dir.first_entry)
+        out.push_u32_le(dir.entry_count)
+        d += 1u64
+    }
+    let e: u64 = 0u64
+    while e < ent_n {
+        let rec: Mloc2Rec = kept[e]
+        out.push_u64_le(rec.key_hash)
+        out.push_u32_le(rec.val_off)
+        out.push_u32_le(rec.val_len)
+        e += 1u64
+    }
+    if pool_len > 0u64 {
+        out.push_bytes(out_pool.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Validates an `MLOC` v2 binary buffer in full with zero heap allocations.
+///
+/// Checks magic `"MLC2"`, version `2`, overflow-safe exact buffer sizing (rejecting truncation,
+/// trailing bytes, and non-empty pools when `total_entries == 0`), `default_idx` agreement with
+/// `"en_us"`, strictly ascending zero-padded ASCII lowercase locale tags, contiguous entry ranges,
+/// strictly ascending `key_hash` per locale, in-bounds `(val_off, val_len)` spans, and UTF-8
+/// validity of both the pool and every individual value slice.
+pub fn verify_mloc2(raw: [u8]) -> bool {
+    verify_mloc2_inner(raw).is_some()
+}
+
+/// Returns the number of locales in an `MLOC` v2 buffer with valid header framing, or `0` on error.
+pub fn mloc2_locale_count(raw: [u8]) -> u32 {
+    match validate_mloc2_header(raw) {
+        .Some(h) => h.locale_count.to_u32(),
+        .None => 0u32,
+    }
+}
+
+/// Looks up UTF-8 value bytes by `key_hash` in `locale` (falling back to `"en_us"` when present)
+/// directly on a raw `MLOC` v2 buffer in `O(log L + log N)` time with zero heap allocations.
+pub fn mloc2_get_hash(raw: [u8], locale: str, key_hash: u64) -> Option<[u8]> from { raw } {
+    let hdr: Mloc2Header = match validate_mloc2_header(raw) {
+        .Some(h) => h,
+        .None => return .None,
+    }
+    let matched: u32 = MLOC2_NO_LOCALE
+    if find_locale_in_raw(raw, hdr.locale_count, locale) is .Some(idx) {
+        matched = idx
+        if lookup_span_in_locale(
+            raw,
+            hdr.locale_count,
+            hdr.entries_off,
+            hdr.total_entries,
+            hdr.pool_len,
+            idx,
+            key_hash,
+        ) is .Some(span) {
+            return slice_pool_utf8(raw, hdr.pool_off, hdr.pool_len, span)
+        }
+    }
+    if hdr.default_idx != MLOC2_NO_LOCALE && hdr.default_idx != matched {
+        let doff: u64 = MLOC2_HEADER_BYTES + hdr.default_idx.to_u64() * MLOC2_LOCALE_BYTES
+        if is_default_tag_slice(raw, doff) {
+            if lookup_span_in_locale(
+                raw,
+                hdr.locale_count,
+                hdr.entries_off,
+                hdr.total_entries,
+                hdr.pool_len,
+                hdr.default_idx,
+                key_hash,
+            ) is .Some(span) {
+                return slice_pool_utf8(raw, hdr.pool_off, hdr.pool_len, span)
+            }
+        }
+    }
+    .None
+}
+
+/// Looks up UTF-8 value bytes by `key` in `locale` (falling back to `"en_us"` when present)
+/// directly on a raw `MLOC` v2 buffer in `O(log L + log N)` time with zero heap allocations.
+pub fn mloc2_get(raw: [u8], locale: str, key: str) -> Option<[u8]> from { raw } {
+    mloc2_get_hash(raw, locale, mloc2_key_hash(key))
+}
+
+/// Zero-copy reader over a validated `MLOC` v2 multi-locale string table.
+@derive(Copy)
+pub struct Mloc2Reader {
+    priv raw: [u8]
+    priv locale_count: u32
+    priv default_idx: u32
+    priv entries_off: u64
+    priv total_entries: u64
+    priv pool_off: u64
+    priv pool_len: u64
+}
+
+/// Validates and opens a zero-copy `Mloc2Reader` over `raw` with zero heap allocations.
+/// Returns `.None` if `raw` fails any `verify_mloc2` structural, ordering, or UTF-8 check.
+pub fn Mloc2Reader.open(raw: [u8]) -> Option<Mloc2Reader> {
+    let hdr: Mloc2Header = match verify_mloc2_inner(raw) {
+        .Some(h) => h,
+        .None => return .None,
+    }
+    .Some(Mloc2Reader {
+        raw: raw
+        locale_count: hdr.locale_count.to_u32()
+        default_idx: hdr.default_idx
+        entries_off: hdr.entries_off
+        total_entries: hdr.total_entries
+        pool_off: hdr.pool_off
+        pool_len: hdr.pool_len
+    })
+}
+
+/// Returns the number of locales in `r`.
+pub fn Mloc2Reader.locale_count(r: Mloc2Reader) -> u32 {
+    r.locale_count
+}
+
+/// Returns the total number of entries across all locales in `r`.
+pub fn Mloc2Reader.entry_count(r: Mloc2Reader) -> u32 {
+    r.total_entries.to_u32()
+}
+
+/// Returns the directory index of `"en_us"`, or `MLOC2_NO_LOCALE` (`0xFFFFFFFF`) if absent.
+pub fn Mloc2Reader.default_locale_index(r: Mloc2Reader) -> u32 {
+    r.default_idx
+}
+
+/// Returns `true` when `r` contains an `"en_us"` fallback locale.
+pub fn Mloc2Reader.has_default_locale(r: Mloc2Reader) -> bool {
+    r.default_idx != MLOC2_NO_LOCALE
+}
+
+/// Returns the shared UTF-8 string pool backing `r` as a zero-copy byte slice.
+pub fn Mloc2Reader.pool(r: Mloc2Reader) -> [u8] {
+    r.raw[r.pool_off..r.pool_off + r.pool_len]
+}
+
+/// Returns the zero-copy ASCII lowercase tag bytes (without trailing NUL padding) for `locale_idx`.
+pub fn Mloc2Reader.locale_tag(r: Mloc2Reader, locale_idx: u32) -> Option<[u8]> {
+    if locale_idx >= r.locale_count {
+        return .None
+    }
+    let doff: u64 = MLOC2_HEADER_BYTES + locale_idx.to_u64() * MLOC2_LOCALE_BYTES
+    let tlen: u64 = dir_tag_len(r.raw, doff)
+    .Some(r.raw[doff..doff + tlen])
+}
+
+/// Returns the number of entries stored for `locale_idx`, or `0` if out of bounds.
+pub fn Mloc2Reader.locale_entry_count(r: Mloc2Reader, locale_idx: u32) -> u32 {
+    if locale_idx >= r.locale_count {
+        return 0u32
+    }
+    let doff: u64 = MLOC2_HEADER_BYTES + locale_idx.to_u64() * MLOC2_LOCALE_BYTES
+    std.bytes.load_u32_le(r.raw, doff + 20u64)
+}
+
+/// Finds the sorted directory index of `locale` (ASCII case-insensitive) in `O(log L)` time.
+pub fn Mloc2Reader.find_locale(r: Mloc2Reader, locale: str) -> Option<u32> {
+    find_locale_in_raw(r.raw, r.locale_count.to_u64(), locale)
+}
+
+/// Looks up the pool `(off, len)` span for `key_hash` strictly inside `locale_idx`.
+pub fn Mloc2Reader.get_span_in(r: Mloc2Reader, locale_idx: u32, key_hash: u64) -> Option<(u32, u32)> {
+    lookup_span_in_locale(
+        r.raw,
+        r.locale_count.to_u64(),
+        r.entries_off,
+        r.total_entries,
+        r.pool_len,
+        locale_idx,
+        key_hash,
+    )
+}
+
+/// Looks up the pool `(off, len)` span for `key_hash` in `locale` without fallback.
+pub fn Mloc2Reader.get_span_exact(r: Mloc2Reader, locale: str, key_hash: u64) -> Option<(u32, u32)> {
+    let idx: u32 = match Mloc2Reader.find_locale(r, locale) {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    Mloc2Reader.get_span_in(r, idx, key_hash)
+}
+
+/// Looks up the pool `(off, len)` span for `key_hash` in `locale`, automatically falling back
+/// to `"en_us"` when the locale or key is absent.
+pub fn Mloc2Reader.get_span(r: Mloc2Reader, locale: str, key_hash: u64) -> Option<(u32, u32)> {
+    let matched: u32 = MLOC2_NO_LOCALE
+    if Mloc2Reader.find_locale(r, locale) is .Some(idx) {
+        matched = idx
+        if Mloc2Reader.get_span_in(r, idx, key_hash) is .Some(span) {
+            return .Some(span)
+        }
+    }
+    if r.default_idx != MLOC2_NO_LOCALE && r.default_idx != matched {
+        return Mloc2Reader.get_span_in(r, r.default_idx, key_hash)
+    }
+    .None
+}
+
+/// Looks up the zero-copy UTF-8 slice for `key_hash` in `locale` without fallback.
+pub fn Mloc2Reader.get_hash_exact(r: Mloc2Reader, locale: str, key_hash: u64) -> Option<[u8]> {
+    let span: (u32, u32) = match Mloc2Reader.get_span_exact(r, locale, key_hash) {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let start: u64 = r.pool_off + span.0.to_u64()
+    .Some(r.raw[start..start + span.1.to_u64()])
+}
+
+/// Looks up the zero-copy UTF-8 slice for `key_hash` in `locale`, falling back to `"en_us"`.
+pub fn Mloc2Reader.get_hash(r: Mloc2Reader, locale: str, key_hash: u64) -> Option<[u8]> {
+    let span: (u32, u32) = match Mloc2Reader.get_span(r, locale, key_hash) {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let start: u64 = r.pool_off + span.0.to_u64()
+    .Some(r.raw[start..start + span.1.to_u64()])
+}
+
+/// Looks up the zero-copy UTF-8 slice for `key` in `locale` without fallback.
+pub fn Mloc2Reader.get_exact(r: Mloc2Reader, locale: str, key: str) -> Option<[u8]> {
+    Mloc2Reader.get_hash_exact(r, locale, mloc2_key_hash(key))
+}
+
+/// Looks up the zero-copy UTF-8 slice for `key` in `locale`, falling back to `"en_us"`.
+pub fn Mloc2Reader.get(r: Mloc2Reader, locale: str, key: str) -> Option<[u8]> {
+    Mloc2Reader.get_hash(r, locale, mloc2_key_hash(key))
+}
+
+/// Looks up `key` in `locale` (falling back to `"en_us"`) and returns an owned UTF-8 `str`.
+pub fn Mloc2Reader.get_str(r: Mloc2Reader, locale: str, key: str) -> Option<str> {
+    let slice: [u8] = match Mloc2Reader.get(r, locale, key) {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    .Some(slice_to_owned_str(slice))
+}
+
+/// Minimal structured text component tree for plain-text flattening.
+///
+/// Style wrappers (`Color`, `Bold`, `Italic`, `Underlined`, `Strikethrough`) carry their wrapped
+/// child component; `render_plain` strips styling and flattens text recursively.
+pub enum TextComponent {
+    /// Raw UTF-8 literal text.
+    Literal(str)
+    /// Localized translation key paired with ordered substitution arguments.
+    Translatable(str, Vec<TextComponent>)
+    /// Keybind identifier (for example `"key.inventory"`), emitted as its identifier in plain text.
+    Keybind(str)
+    /// Foreground color wrapper (`0xRRGGBB` or `0xRRGGBBFF` packed color) around a child component.
+    Color(u32, TextComponent)
+    /// Bold formatting wrapper around a child component.
+    Bold(TextComponent)
+    /// Italic formatting wrapper around a child component.
+    Italic(TextComponent)
+    /// Underlined formatting wrapper around a child component.
+    Underlined(TextComponent)
+    /// Strikethrough formatting wrapper around a child component.
+    Strikethrough(TextComponent)
+}
+
+/// Constructs a `TextComponent.Literal` from `s`.
+pub fn TextComponent.literal(s: str) -> TextComponent {
+    TextComponent.Literal(s.clone())
+}
+
+/// Constructs a `TextComponent.Translatable` with `key` and ordered `args`.
+pub fn TextComponent.translatable(key: str, move args: Vec<TextComponent>) -> TextComponent {
+    TextComponent.Translatable(key.clone(), move args)
+}
+
+/// Constructs a `TextComponent.Keybind` from `id`.
+pub fn TextComponent.keybind(id: str) -> TextComponent {
+    TextComponent.Keybind(id.clone())
+}
+
+/// Wraps `inner` in a `TextComponent.Color(rgba, inner)` node.
+pub fn TextComponent.color(rgba: u32, move inner: TextComponent) -> TextComponent {
+    TextComponent.Color(rgba, move inner)
+}
+
+/// Wraps `inner` in a `TextComponent.Bold(inner)` node.
+pub fn TextComponent.bold(move inner: TextComponent) -> TextComponent {
+    TextComponent.Bold(move inner)
+}
+
+/// Wraps `inner` in a `TextComponent.Italic(inner)` node.
+pub fn TextComponent.italic(move inner: TextComponent) -> TextComponent {
+    TextComponent.Italic(move inner)
+}
+
+/// Wraps `inner` in a `TextComponent.Underlined(inner)` node.
+pub fn TextComponent.underlined(move inner: TextComponent) -> TextComponent {
+    TextComponent.Underlined(move inner)
+}
+
+/// Wraps `inner` in a `TextComponent.Strikethrough(inner)` node.
+pub fn TextComponent.strikethrough(move inner: TextComponent) -> TextComponent {
+    TextComponent.Strikethrough(move inner)
+}
+
+priv fn render_plain_depth(comp: TextComponent, mloc: Mloc2Reader, locale: str, depth: u32) -> str {
+    if depth >= MLOC2_MAX_COMPONENT_DEPTH {
+        return ""
+    }
+    match comp {
+        .Literal(s) => s.clone(),
+        .Keybind(id) => id.clone(),
+        .Color(_, inner) => render_plain_depth(inner, mloc, locale, depth + 1u32),
+        .Bold(inner) => render_plain_depth(inner, mloc, locale, depth + 1u32),
+        .Italic(inner) => render_plain_depth(inner, mloc, locale, depth + 1u32),
+        .Underlined(inner) => render_plain_depth(inner, mloc, locale, depth + 1u32),
+        .Strikethrough(inner) => render_plain_depth(inner, mloc, locale, depth + 1u32),
+        .Translatable(key, args) => {
+            let tmpl: str = match Mloc2Reader.get_str(mloc, locale, key) {
+                .Some(v) => move v,
+                .None => key.clone(),
+            }
+            let argc: u64 = args.len()
+            let flat: Vec<str> = Vec.with_capacity<str>(argc)
+            let i: u64 = 0u64
+            while i < argc {
+                flat.push(render_plain_depth(args[i], mloc, locale, depth + 1u32))
+                i += 1u64
+            }
+            format_template(tmpl, flat.view_of())
+        },
+    }
+}
+
+/// Flattens `comp` to plain UTF-8 text by resolving `Translatable` keys against `mloc` for
+/// `locale` (with automatic `"en_us"` fallback, or the raw `key` when absent), formatting
+/// `%%`, `%s`, and 1-based `%1$s` placeholders safely without failing on missing arguments,
+/// emitting `Keybind` identifiers verbatim, and stripping style wrappers.
+pub fn render_plain(comp: TextComponent, mloc: Mloc2Reader, locale: str) -> str {
+    render_plain_depth(comp, mloc, locale, 0u32)
+}

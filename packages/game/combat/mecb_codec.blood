@@ -1,0 +1,1166 @@
+namespace combat
+
+// Deterministic binary `MECB` v1 section codec for `.clot` slot 14
+// (`pack.SECT_ENTITIES_COMBAT`, `0x4243454D` little-endian `"MECB"`).
+//
+// Wire layout (all multi-byte integers and IEEE-754 floats are little-endian via `wire`):
+//   Header (32 bytes, 0x00..0x20):
+//     0x00..0x04  magic              [u8; 4]  "MECB" (0x4243454D LE)
+//     0x04..0x08  version            u32 LE   1 (`MECB_VERSION`)
+//     0x08..0x0C  entity_count       u32 LE   number of `MecbEntity` records (<= 65536)
+//     0x0C..0x10  attribute_count    u32 LE   number of `MecbAttribute` records (<= 65536)
+//     0x10..0x14  effect_count       u32 LE   number of `MecbEffect` records (<= 65536)
+//     0x14..0x18  damage_type_count  u32 LE   number of `MecbDamageType` records (<= 65536)
+//     0x18..0x1C  enchant_count      u32 LE   number of `MecbEnchant` records (<= 65536)
+//     0x1C..0x20  flags              u32 LE   reserved header flags (must be 0 in v1)
+//   Tables (contiguous, each 8-byte aligned and sorted in canonical ascending order):
+//     1. entities      entity_count      * 40 bytes (`MecbEntity`)
+//     2. attributes    attribute_count   * 40 bytes (`MecbAttribute`)
+//     3. effects       effect_count      * 16 bytes (`MecbEffect`)
+//     4. damage_types  damage_type_count * 24 bytes (`MecbDamageType`)
+//     5. enchants      enchant_count     * 24 bytes (`MecbEnchant`)
+//   Footer (4 bytes, len - 4..len):
+//     len-4..len  crc32              u32 LE   IEEE CRC-32 over bytes `0 .. len - 4`
+
+/// Target `.clot` section directory slot (`pack.SECT_ENTITIES_COMBAT`).
+///
+/// When attaching a non-empty `MECB` blob to a `.clot` image with
+/// `pack.ClotBuilder.set_section_bytes`, pass a non-zero `elem_count` (for example `1`
+/// for an empty header-only blob or `MecbCounts.total` clamped to `u32`).
+pub const MECB_SECTION_INDEX: u64 = 14u64
+
+/// Little-endian magic word for `"MECB"` (`[0x4D, 0x45, 0x43, 0x42]`).
+pub const MECB_MAGIC: u32 = 0x4243_454Du32
+
+/// Format version stored at header offset `0x04`.
+pub const MECB_VERSION: u32 = 1u32
+
+/// Fixed byte length of the `MECB` v1 header (`0x00..0x20`).
+pub const MECB_HEADER_BYTES: u64 = 32u64
+
+/// Fixed byte length of the trailing IEEE CRC-32 footer.
+pub const MECB_FOOTER_BYTES: u64 = 4u64
+
+/// Minimum valid byte length of an `MECB` v1 blob (header plus CRC-32 footer).
+pub const MECB_MIN_BYTES: u64 = 36u64
+
+/// Maximum permitted record count per table (`65536`), guarding against count bombs.
+pub const MECB_MAX_TABLE_ENTRIES: u32 = 65536u32
+
+/// Serialized byte stride of one `MecbEntity` record.
+pub const MECB_ENTITY_BYTES: u64 = 40u64
+
+/// Serialized byte stride of one `MecbAttribute` record.
+pub const MECB_ATTRIBUTE_BYTES: u64 = 40u64
+
+/// Serialized byte stride of one `MecbEffect` record.
+pub const MECB_EFFECT_BYTES: u64 = 16u64
+
+/// Serialized byte stride of one `MecbDamageType` record.
+pub const MECB_DAMAGE_TYPE_BYTES: u64 = 24u64
+
+/// Serialized byte stride of one `MecbEnchant` record.
+pub const MECB_ENCHANT_BYTES: u64 = 24u64
+
+/// Status effect polarity: beneficial (matches `content.EFF_BENEFICIAL`).
+pub const MECB_EFFECT_BENEFICIAL: u8 = 0u8
+
+/// Status effect polarity: harmful (matches `content.EFF_HARMFUL`).
+pub const MECB_EFFECT_HARMFUL: u8 = 1u8
+
+/// Status effect polarity: neutral (matches `content.EFF_NEUTRAL`).
+pub const MECB_EFFECT_NEUTRAL: u8 = 2u8
+
+/// Damage difficulty scaling: never scales (matches `content.DMG_SCALE_NEVER`).
+pub const MECB_DMG_SCALE_NEVER: u8 = 0u8
+
+/// Damage difficulty scaling: scales when caused by a living entity (matches `content.DMG_SCALE_WHEN_LIVING`).
+pub const MECB_DMG_SCALE_WHEN_LIVING: u8 = 1u8
+
+/// Damage difficulty scaling: always scales with difficulty (matches `content.DMG_SCALE_ALWAYS`).
+pub const MECB_DMG_SCALE_ALWAYS: u8 = 2u8
+
+/// Damage bypass mask bit: bypasses armor (matches `content.DMG_BYPASS_ARMOR`).
+pub const MECB_DMG_BYPASS_ARMOR: u32 = 1u32 << 0u32
+
+/// Damage bypass mask bit: bypasses invulnerability (matches `content.DMG_BYPASS_INVUL`).
+pub const MECB_DMG_BYPASS_INVULN: u32 = 1u32 << 1u32
+
+/// Damage bypass mask bit: bypasses shields (matches `content.DMG_BYPASS_SHIELD`).
+pub const MECB_DMG_BYPASS_SHIELD: u32 = 1u32 << 2u32
+
+/// Damage bypass mask bit: bypasses enchantment protection (matches `content.DMG_BYPASS_ENCHANT`).
+pub const MECB_DMG_BYPASS_ENCHANT: u32 = 1u32 << 3u32
+
+priv const MECB_F32_NEG_ZERO_BITS: u32 = 0x8000_0000u32
+priv const MECB_F64_NEG_ZERO_BITS: u64 = 0x8000_0000_0000_0000u64
+
+/// Validation errors returned when verifying or finalizing an `MECB` v1 blob.
+@derive(Copy, Eq)
+pub enum MecbError {
+    /// Input ended before the header, declared tables, or CRC-32 footer.
+    Truncated,
+    /// Leading four bytes did not match `"MECB"`.
+    BadMagic,
+    /// Header version did not equal `MECB_VERSION` (`1`).
+    BadVersion,
+    /// Header flags contained unsupported non-zero bits.
+    BadFlags,
+    /// A table count exceeded `MECB_MAX_TABLE_ENTRIES`.
+    CountOverflow,
+    /// Input contained unexpected bytes after the CRC-32 footer.
+    TrailingBytes,
+    /// Trailing IEEE CRC-32 did not match the preceding bytes.
+    ChecksumMismatch,
+    /// A record contained non-finite, out-of-range, non-canonical, or non-zero padding data.
+    InvalidRecord,
+    /// Records inside a table were not in canonical ascending order.
+    UnsortedTable,
+}
+
+/// Decoded `MECB` v1 header counts and flags.
+@derive(Copy, Eq)
+pub struct MecbCounts {
+    /// Number of `MecbEntity` records in the blob.
+    pub entity_count: u32
+    /// Number of `MecbAttribute` records in the blob.
+    pub attribute_count: u32
+    /// Number of `MecbEffect` records in the blob.
+    pub effect_count: u32
+    /// Number of `MecbDamageType` records in the blob.
+    pub damage_type_count: u32
+    /// Number of `MecbEnchant` records in the blob.
+    pub enchant_count: u32
+    /// Header flags bitmask (`0` in `MECB` v1).
+    pub flags: u32
+}
+
+/// Returns the total number of records across all five `MECB` tables.
+pub fn MecbCounts.total(c: MecbCounts) -> u64 {
+    c.entity_count.to_u64()
+        + c.attribute_count.to_u64()
+        + c.effect_count.to_u64()
+        + c.damage_type_count.to_u64()
+        + c.enchant_count.to_u64()
+}
+
+/// Entity type blueprint encoded in an `MECB` v1 blob (`40` bytes on wire).
+///
+/// All six floating-point fields must be finite and non-negative. Negative zero is
+/// canonicalized to `+0.0` on encode and rejected on decode.
+@derive(Copy)
+pub struct MecbEntity {
+    /// Deterministic 64-bit identifier hash (for example `xxh64("ns:path", 0)`).
+    pub id_hash: u64
+    /// Axis-aligned bounding box width in blocks.
+    pub width: f32
+    /// Axis-aligned bounding box height in blocks.
+    pub height: f32
+    /// Base maximum health points.
+    pub max_health: f32
+    /// Base movement speed.
+    pub movement_speed: f32
+    /// Base armor points.
+    pub armor: f32
+    /// Base melee attack damage.
+    pub attack_damage: f32
+    /// Client tracking range in blocks or chunks per host convention.
+    pub tracking_range: u16
+    /// Position synchronization interval in server ticks.
+    pub update_interval: u8
+    /// Entity behavior flags bitmask (matches `content.ENT_*` bits).
+    pub flags: u32
+}
+
+/// Attribute blueprint encoded in an `MECB` v1 blob (`40` bytes on wire).
+///
+/// Uses `f64` values matching `AttributeSet`. All three floats must be finite with
+/// `min_value <= max_value`. Negative zero is canonicalized to `+0.0` on encode.
+@derive(Copy)
+pub struct MecbAttribute {
+    /// Deterministic 64-bit identifier hash (for example `xxh64("ns:path", 0)`).
+    pub id_hash: u64
+    /// Default base value before modifiers.
+    pub default_value: f64
+    /// Inclusive lower clamp bound.
+    pub min_value: f64
+    /// Inclusive upper clamp bound.
+    pub max_value: f64
+    /// True when the server synchronizes this attribute to tracking clients.
+    pub syncable: bool
+}
+
+/// Status effect blueprint encoded in an `MECB` v1 blob (`16` bytes on wire).
+@derive(Copy, Eq)
+pub struct MecbEffect {
+    /// Deterministic 64-bit identifier hash (for example `xxh64("ns:path", 0)`).
+    pub id_hash: u64
+    /// Effect polarity (`MECB_EFFECT_BENEFICIAL`, `MECB_EFFECT_HARMFUL`, or `MECB_EFFECT_NEUTRAL`).
+    pub category: u8
+    /// Particle and UI tint color (`0xRRGGBBAA` or `0x00RRGGBB` per host convention).
+    pub color: u32
+    /// True when the effect applies instantaneously instead of over ticks.
+    pub instant: bool
+}
+
+/// Damage type blueprint encoded in an `MECB` v1 blob (`24` bytes on wire).
+///
+/// `exhaustion` must be finite and non-negative. Negative zero is canonicalized to
+/// `+0.0` on encode.
+@derive(Copy)
+pub struct MecbDamageType {
+    /// Deterministic 64-bit identifier hash (for example `xxh64("ns:path", 0)`).
+    pub id_hash: u64
+    /// Hunger exhaustion added when an entity takes this damage.
+    pub exhaustion: f32
+    /// Difficulty scaling mode (`MECB_DMG_SCALE_NEVER`, `MECB_DMG_SCALE_WHEN_LIVING`, or `MECB_DMG_SCALE_ALWAYS`).
+    pub scaling: u8
+    /// Damage bypass bitmask (`MECB_DMG_BYPASS_*`).
+    pub bypass_mask: u32
+}
+
+/// Enchantment blueprint encoded in an `MECB` v1 blob (`24` bytes on wire).
+///
+/// The enchanting cost formula evaluates linear bounds for a 1-based level `l`:
+/// `min_cost(l) = min_cost_base + min_cost_per_level * (l - 1)` and
+/// `max_cost(l) = max_cost_base + max_cost_per_level * (l - 1)`.
+@derive(Copy, Eq)
+pub struct MecbEnchant {
+    /// Deterministic 64-bit identifier hash (for example `xxh64("ns:path", 0)`).
+    pub id_hash: u64
+    /// Maximum enchantment level (`u16` accommodates `ENCH_LEVEL_MASK = 4095`).
+    pub max_level: u16
+    /// Selection rarity weight.
+    pub weight: u16
+    /// Eligible equipment or item slot bitmask.
+    pub slot_mask: u32
+    /// Base minimum enchanting cost at level 1.
+    pub min_cost_base: u16
+    /// Additional minimum enchanting cost per level above 1.
+    pub min_cost_per_level: u16
+    /// Base maximum enchanting cost at level 1.
+    pub max_cost_base: u16
+    /// Additional maximum enchanting cost per level above 1.
+    pub max_cost_per_level: u16
+}
+
+/// Deterministic builder for an immutable, CRC-32-authenticated `MECB` v1 blob.
+///
+/// Records are sorted in canonical ascending order on finalization, so output bytes are
+/// independent of insertion order even when two records share the same `id_hash`.
+/// Validation or capacity errors are latched in `error` until finalization.
+pub struct MecbBuilder {
+    priv entities: Vec<MecbEntity>
+    priv attributes: Vec<MecbAttribute>
+    priv effects: Vec<MecbEffect>
+    priv damage_types: Vec<MecbDamageType>
+    priv enchants: Vec<MecbEnchant>
+    priv err: Option<MecbError>
+}
+
+priv struct MecbLayout {
+    pub counts: MecbCounts
+    pub ent_off: u64
+    pub attr_off: u64
+    pub eff_off: u64
+    pub dmg_off: u64
+    pub ench_off: u64
+    pub body_end: u64
+}
+
+// ---------------------------------------------------------------------------
+// Internal validation, canonicalization, and ordering helpers
+// ---------------------------------------------------------------------------
+
+priv fn mecb_latch_err(mut b: MecbBuilder, e: MecbError) {
+    if b.err is .None {
+        b.err = .Some(e)
+    }
+}
+
+priv fn mecb_canon_f32(v: f32) -> f32 {
+    if v == 0.0f32 { 0.0f32 } else { v }
+}
+
+priv fn mecb_canon_f64(v: f64) -> f64 {
+    if v == 0.0f64 { 0.0f64 } else { v }
+}
+
+priv fn mecb_is_nonneg_f32(v: f32) -> bool {
+    std.f32.is_finite(v) && v >= 0.0f32
+}
+
+priv fn mecb_is_canon_nonneg_f32(v: f32) -> bool {
+    std.f32.is_finite(v) && v >= 0.0f32 && v.to_bits() != MECB_F32_NEG_ZERO_BITS
+}
+
+priv fn mecb_is_canon_finite_f64(v: f64) -> bool {
+    std.f64.is_finite(v) && v.to_bits() != MECB_F64_NEG_ZERO_BITS
+}
+
+priv fn mecb_zeros_ok(raw: [u8], start: u64, count: u64) -> bool {
+    let i: u64 = 0u64
+    while i < count {
+        if raw[start + i] != 0u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn mecb_bool_u8(v: bool) -> u8 {
+    if v { 1u8 } else { 0u8 }
+}
+
+priv fn mecb_cmp_u64(a: u64, b: u64) -> Ordering {
+    if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+}
+
+priv fn mecb_cmp_u32(a: u32, b: u32) -> Ordering {
+    if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+}
+
+priv fn mecb_cmp_u16(a: u16, b: u16) -> Ordering {
+    if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+}
+
+priv fn mecb_cmp_u8(a: u8, b: u8) -> Ordering {
+    if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+}
+
+priv fn mecb_cmp_entity(a: MecbEntity, b: MecbEntity) -> Ordering {
+    let c: Ordering = mecb_cmp_u64(a.id_hash, b.id_hash)
+    if c != Ordering.Equal { return c }
+    c = mecb_cmp_u32(a.width.to_bits(), b.width.to_bits())
+    if c != Ordering.Equal { return c }
+    c = mecb_cmp_u32(a.height.to_bits(), b.height.to_bits())
+    if c != Ordering.Equal { return c }
+    c = mecb_cmp_u32(a.max_health.to_bits(), b.max_health.to_bits())
+    if c != Ordering.Equal { return c }
+    c = mecb_cmp_u32(a.movement_speed.to_bits(), b.movement_speed.to_bits())
+    if c != Ordering.Equal { return c }
+    c = mecb_cmp_u32(a.armor.to_bits(), b.armor.to_bits())
+    if c != Ordering.Equal { return c }
+    c = mecb_cmp_u32(a.attack_damage.to_bits(), b.attack_damage.to_bits())
+    if c != Ordering.Equal { return c }
+    c = mecb_cmp_u16(a.tracking_range, b.tracking_range)
+    if c != Ordering.Equal { return c }
+    c = mecb_cmp_u8(a.update_interval, b.update_interval)
+    if c != Ordering.Equal { return c }
+    mecb_cmp_u32(a.flags, b.flags)
+}
+
+priv fn mecb_cmp_attribute(a: MecbAttribute, b: MecbAttribute) -> Ordering {
+    let c: Ordering = mecb_cmp_u64(a.id_hash, b.id_hash)
+    if c != Ordering.Equal { return c }
+    c = mecb_cmp_u64(a.default_value.to_bits(), b.default_value.to_bits())
+    if c != Ordering.Equal { return c }
+    c = mecb_cmp_u64(a.min_value.to_bits(), b.min_value.to_bits())
+    if c != Ordering.Equal { return c }
+    c = mecb_cmp_u64(a.max_value.to_bits(), b.max_value.to_bits())
+    if c != Ordering.Equal { return c }
+    mecb_cmp_u8(mecb_bool_u8(a.syncable), mecb_bool_u8(b.syncable))
+}
+
+priv fn mecb_cmp_effect(a: MecbEffect, b: MecbEffect) -> Ordering {
+    let c: Ordering = mecb_cmp_u64(a.id_hash, b.id_hash)
+    if c != Ordering.Equal { return c }
+    c = mecb_cmp_u32(a.color, b.color)
+    if c != Ordering.Equal { return c }
+    c = mecb_cmp_u8(a.category, b.category)
+    if c != Ordering.Equal { return c }
+    mecb_cmp_u8(mecb_bool_u8(a.instant), mecb_bool_u8(b.instant))
+}
+
+priv fn mecb_cmp_damage_type(a: MecbDamageType, b: MecbDamageType) -> Ordering {
+    let c: Ordering = mecb_cmp_u64(a.id_hash, b.id_hash)
+    if c != Ordering.Equal { return c }
+    c = mecb_cmp_u32(a.exhaustion.to_bits(), b.exhaustion.to_bits())
+    if c != Ordering.Equal { return c }
+    c = mecb_cmp_u32(a.bypass_mask, b.bypass_mask)
+    if c != Ordering.Equal { return c }
+    mecb_cmp_u8(a.scaling, b.scaling)
+}
+
+priv fn mecb_cmp_enchant(a: MecbEnchant, b: MecbEnchant) -> Ordering {
+    let c: Ordering = mecb_cmp_u64(a.id_hash, b.id_hash)
+    if c != Ordering.Equal { return c }
+    c = mecb_cmp_u16(a.max_level, b.max_level)
+    if c != Ordering.Equal { return c }
+    c = mecb_cmp_u16(a.weight, b.weight)
+    if c != Ordering.Equal { return c }
+    c = mecb_cmp_u32(a.slot_mask, b.slot_mask)
+    if c != Ordering.Equal { return c }
+    c = mecb_cmp_u16(a.min_cost_base, b.min_cost_base)
+    if c != Ordering.Equal { return c }
+    c = mecb_cmp_u16(a.min_cost_per_level, b.min_cost_per_level)
+    if c != Ordering.Equal { return c }
+    c = mecb_cmp_u16(a.max_cost_base, b.max_cost_base)
+    if c != Ordering.Equal { return c }
+    mecb_cmp_u16(a.max_cost_per_level, b.max_cost_per_level)
+}
+
+priv fn mecb_parse_layout(raw: [u8]) -> Result<MecbLayout, MecbError> {
+    if raw.len() < MECB_MIN_BYTES {
+        return .Err(.Truncated)
+    }
+    if wire.get_u32_le(raw, 0u64) != MECB_MAGIC {
+        return .Err(.BadMagic)
+    }
+    if wire.get_u32_le(raw, 4u64) != MECB_VERSION {
+        return .Err(.BadVersion)
+    }
+    let ent_n: u32 = wire.get_u32_le(raw, 8u64)
+    let attr_n: u32 = wire.get_u32_le(raw, 12u64)
+    let eff_n: u32 = wire.get_u32_le(raw, 16u64)
+    let dmg_n: u32 = wire.get_u32_le(raw, 20u64)
+    let ench_n: u32 = wire.get_u32_le(raw, 24u64)
+    let flags: u32 = wire.get_u32_le(raw, 28u64)
+    if flags != 0u32 {
+        return .Err(.BadFlags)
+    }
+    if ent_n > MECB_MAX_TABLE_ENTRIES
+        || attr_n > MECB_MAX_TABLE_ENTRIES
+        || eff_n > MECB_MAX_TABLE_ENTRIES
+        || dmg_n > MECB_MAX_TABLE_ENTRIES
+        || ench_n > MECB_MAX_TABLE_ENTRIES
+    {
+        return .Err(.CountOverflow)
+    }
+    let ent_off: u64 = MECB_HEADER_BYTES
+    let attr_off: u64 = ent_off + ent_n.to_u64() * MECB_ENTITY_BYTES
+    let eff_off: u64 = attr_off + attr_n.to_u64() * MECB_ATTRIBUTE_BYTES
+    let dmg_off: u64 = eff_off + eff_n.to_u64() * MECB_EFFECT_BYTES
+    let ench_off: u64 = dmg_off + dmg_n.to_u64() * MECB_DAMAGE_TYPE_BYTES
+    let body_end: u64 = ench_off + ench_n.to_u64() * MECB_ENCHANT_BYTES
+    let total_bytes: u64 = body_end + MECB_FOOTER_BYTES
+    if raw.len() < total_bytes {
+        return .Err(.Truncated)
+    }
+    if raw.len() > total_bytes {
+        return .Err(.TrailingBytes)
+    }
+    .Ok(MecbLayout {
+        counts: MecbCounts {
+            entity_count: ent_n,
+            attribute_count: attr_n,
+            effect_count: eff_n,
+            damage_type_count: dmg_n,
+            enchant_count: ench_n,
+            flags: flags,
+        },
+        ent_off: ent_off,
+        attr_off: attr_off,
+        eff_off: eff_off,
+        dmg_off: dmg_off,
+        ench_off: ench_off,
+        body_end: body_end,
+    })
+}
+
+priv fn mecb_decode_entity(raw: [u8], off: u64) -> Option<MecbEntity> {
+    if raw[off + 35u64] != 0u8 {
+        return .None
+    }
+    let width: f32 = wire.get_f32_le(raw, off + 8u64)
+    let height: f32 = wire.get_f32_le(raw, off + 12u64)
+    let max_health: f32 = wire.get_f32_le(raw, off + 16u64)
+    let movement_speed: f32 = wire.get_f32_le(raw, off + 20u64)
+    let armor: f32 = wire.get_f32_le(raw, off + 24u64)
+    let attack_damage: f32 = wire.get_f32_le(raw, off + 28u64)
+    if !mecb_is_canon_nonneg_f32(width)
+        || !mecb_is_canon_nonneg_f32(height)
+        || !mecb_is_canon_nonneg_f32(max_health)
+        || !mecb_is_canon_nonneg_f32(movement_speed)
+        || !mecb_is_canon_nonneg_f32(armor)
+        || !mecb_is_canon_nonneg_f32(attack_damage)
+    {
+        return .None
+    }
+    .Some(MecbEntity {
+        id_hash: wire.get_u64_le(raw, off),
+        width: width,
+        height: height,
+        max_health: max_health,
+        movement_speed: movement_speed,
+        armor: armor,
+        attack_damage: attack_damage,
+        tracking_range: wire.get_u16_le(raw, off + 32u64),
+        update_interval: raw[off + 34u64],
+        flags: wire.get_u32_le(raw, off + 36u64),
+    })
+}
+
+priv fn mecb_decode_attribute(raw: [u8], off: u64) -> Option<MecbAttribute> {
+    let sync_raw: u8 = raw[off + 32u64]
+    if sync_raw > 1u8 || !mecb_zeros_ok(raw, off + 33u64, 7u64) {
+        return .None
+    }
+    let default_value: f64 = wire.get_f64_le(raw, off + 8u64)
+    let min_value: f64 = wire.get_f64_le(raw, off + 16u64)
+    let max_value: f64 = wire.get_f64_le(raw, off + 24u64)
+    if !mecb_is_canon_finite_f64(default_value)
+        || !mecb_is_canon_finite_f64(min_value)
+        || !mecb_is_canon_finite_f64(max_value)
+        || min_value > max_value
+    {
+        return .None
+    }
+    .Some(MecbAttribute {
+        id_hash: wire.get_u64_le(raw, off),
+        default_value: default_value,
+        min_value: min_value,
+        max_value: max_value,
+        syncable: sync_raw == 1u8,
+    })
+}
+
+priv fn mecb_decode_effect(raw: [u8], off: u64) -> Option<MecbEffect> {
+    let category: u8 = raw[off + 12u64]
+    let inst_raw: u8 = raw[off + 13u64]
+    if category > MECB_EFFECT_NEUTRAL || inst_raw > 1u8 || !mecb_zeros_ok(raw, off + 14u64, 2u64) {
+        return .None
+    }
+    .Some(MecbEffect {
+        id_hash: wire.get_u64_le(raw, off),
+        category: category,
+        color: wire.get_u32_le(raw, off + 8u64),
+        instant: inst_raw == 1u8,
+    })
+}
+
+priv fn mecb_decode_damage_type(raw: [u8], off: u64) -> Option<MecbDamageType> {
+    let scaling: u8 = raw[off + 16u64]
+    if scaling > MECB_DMG_SCALE_ALWAYS || !mecb_zeros_ok(raw, off + 17u64, 7u64) {
+        return .None
+    }
+    let exhaustion: f32 = wire.get_f32_le(raw, off + 8u64)
+    if !mecb_is_canon_nonneg_f32(exhaustion) {
+        return .None
+    }
+    .Some(MecbDamageType {
+        id_hash: wire.get_u64_le(raw, off),
+        exhaustion: exhaustion,
+        scaling: scaling,
+        bypass_mask: wire.get_u32_le(raw, off + 12u64),
+    })
+}
+
+priv fn mecb_decode_enchant(raw: [u8], off: u64) -> MecbEnchant {
+    MecbEnchant {
+        id_hash: wire.get_u64_le(raw, off),
+        max_level: wire.get_u16_le(raw, off + 8u64),
+        weight: wire.get_u16_le(raw, off + 10u64),
+        slot_mask: wire.get_u32_le(raw, off + 12u64),
+        min_cost_base: wire.get_u16_le(raw, off + 16u64),
+        min_cost_per_level: wire.get_u16_le(raw, off + 18u64),
+        max_cost_base: wire.get_u16_le(raw, off + 20u64),
+        max_cost_per_level: wire.get_u16_le(raw, off + 22u64),
+    }
+}
+
+priv fn mecb_lower_bound(raw: [u8], base: u64, count: u64, stride: u64, target: u64) -> Option<u32> {
+    let lo: u64 = 0u64
+    let hi: u64 = count
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let h: u64 = wire.get_u64_le(raw, base + mid * stride)
+        if h < target {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo < count && wire.get_u64_le(raw, base + lo * stride) == target {
+        .Some(lo.to_u32())
+    } else {
+        .None
+    }
+}
+
+priv fn mecb_write_payload(
+    mut dst: [u8],
+    entities: [MecbEntity],
+    attributes: [MecbAttribute],
+    effects: [MecbEffect],
+    damage_types: [MecbDamageType],
+    enchants: [MecbEnchant],
+) {
+    wire.put_u32_le(mut dst, 0u64, MECB_MAGIC)
+    wire.put_u32_le(mut dst, 4u64, MECB_VERSION)
+    wire.put_u32_le(mut dst, 8u64, entities.len().to_u32())
+    wire.put_u32_le(mut dst, 12u64, attributes.len().to_u32())
+    wire.put_u32_le(mut dst, 16u64, effects.len().to_u32())
+    wire.put_u32_le(mut dst, 20u64, damage_types.len().to_u32())
+    wire.put_u32_le(mut dst, 24u64, enchants.len().to_u32())
+    wire.put_u32_le(mut dst, 28u64, 0u32)
+
+    let pos: u64 = MECB_HEADER_BYTES
+    for i in 0..entities.len() {
+        let e: MecbEntity = entities[i]
+        wire.put_u64_le(mut dst, pos, e.id_hash)
+        wire.put_f32_le(mut dst, pos + 8u64, e.width)
+        wire.put_f32_le(mut dst, pos + 12u64, e.height)
+        wire.put_f32_le(mut dst, pos + 16u64, e.max_health)
+        wire.put_f32_le(mut dst, pos + 20u64, e.movement_speed)
+        wire.put_f32_le(mut dst, pos + 24u64, e.armor)
+        wire.put_f32_le(mut dst, pos + 28u64, e.attack_damage)
+        wire.put_u16_le(mut dst, pos + 32u64, e.tracking_range)
+        dst[pos + 34u64] = e.update_interval
+        dst[pos + 35u64] = 0u8
+        wire.put_u32_le(mut dst, pos + 36u64, e.flags)
+        pos += MECB_ENTITY_BYTES
+    }
+
+    for i in 0..attributes.len() {
+        let a: MecbAttribute = attributes[i]
+        wire.put_u64_le(mut dst, pos, a.id_hash)
+        wire.put_f64_le(mut dst, pos + 8u64, a.default_value)
+        wire.put_f64_le(mut dst, pos + 16u64, a.min_value)
+        wire.put_f64_le(mut dst, pos + 24u64, a.max_value)
+        dst[pos + 32u64] = mecb_bool_u8(a.syncable)
+        pos += MECB_ATTRIBUTE_BYTES
+    }
+
+    for i in 0..effects.len() {
+        let ef: MecbEffect = effects[i]
+        wire.put_u64_le(mut dst, pos, ef.id_hash)
+        wire.put_u32_le(mut dst, pos + 8u64, ef.color)
+        dst[pos + 12u64] = ef.category
+        dst[pos + 13u64] = mecb_bool_u8(ef.instant)
+        pos += MECB_EFFECT_BYTES
+    }
+
+    for i in 0..damage_types.len() {
+        let dt: MecbDamageType = damage_types[i]
+        wire.put_u64_le(mut dst, pos, dt.id_hash)
+        wire.put_f32_le(mut dst, pos + 8u64, dt.exhaustion)
+        wire.put_u32_le(mut dst, pos + 12u64, dt.bypass_mask)
+        dst[pos + 16u64] = dt.scaling
+        pos += MECB_DAMAGE_TYPE_BYTES
+    }
+
+    for i in 0..enchants.len() {
+        let en: MecbEnchant = enchants[i]
+        wire.put_u64_le(mut dst, pos, en.id_hash)
+        wire.put_u16_le(mut dst, pos + 8u64, en.max_level)
+        wire.put_u16_le(mut dst, pos + 10u64, en.weight)
+        wire.put_u32_le(mut dst, pos + 12u64, en.slot_mask)
+        wire.put_u16_le(mut dst, pos + 16u64, en.min_cost_base)
+        wire.put_u16_le(mut dst, pos + 18u64, en.min_cost_per_level)
+        wire.put_u16_le(mut dst, pos + 20u64, en.max_cost_base)
+        wire.put_u16_le(mut dst, pos + 22u64, en.max_cost_per_level)
+        pos += MECB_ENCHANT_BYTES
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public builder API
+// ---------------------------------------------------------------------------
+
+/// Creates an empty `MecbBuilder`.
+pub fn MecbBuilder.new() -> MecbBuilder {
+    MecbBuilder {
+        entities: Vec.new<MecbEntity>(),
+        attributes: Vec.new<MecbAttribute>(),
+        effects: Vec.new<MecbEffect>(),
+        damage_types: Vec.new<MecbDamageType>(),
+        enchants: Vec.new<MecbEnchant>(),
+        err: .None,
+    }
+}
+
+/// Returns `true` when no validation or capacity error has been recorded on `b`.
+pub fn MecbBuilder.is_ok(b: MecbBuilder) -> bool {
+    b.err is .None
+}
+
+/// Returns the first validation or capacity error recorded on `b`, if any.
+pub fn MecbBuilder.error(b: MecbBuilder) -> Option<MecbError> {
+    b.err
+}
+
+/// Adds an entity type blueprint to `b`.
+///
+/// Latches `MecbError.InvalidRecord` if any float field is non-finite or negative, or
+/// `MecbError.CountOverflow` if `MECB_MAX_TABLE_ENTRIES` would be exceeded.
+pub fn MecbBuilder.add_entity(mut b: MecbBuilder, rec: MecbEntity) {
+    if b.err is .Some(_) {
+        return
+    }
+    if b.entities.len() >= MECB_MAX_TABLE_ENTRIES.to_u64() {
+        mecb_latch_err(mut b, .CountOverflow)
+        return
+    }
+    if !mecb_is_nonneg_f32(rec.width)
+        || !mecb_is_nonneg_f32(rec.height)
+        || !mecb_is_nonneg_f32(rec.max_health)
+        || !mecb_is_nonneg_f32(rec.movement_speed)
+        || !mecb_is_nonneg_f32(rec.armor)
+        || !mecb_is_nonneg_f32(rec.attack_damage)
+    {
+        mecb_latch_err(mut b, .InvalidRecord)
+        return
+    }
+    b.entities.push(MecbEntity {
+        id_hash: rec.id_hash,
+        width: mecb_canon_f32(rec.width),
+        height: mecb_canon_f32(rec.height),
+        max_health: mecb_canon_f32(rec.max_health),
+        movement_speed: mecb_canon_f32(rec.movement_speed),
+        armor: mecb_canon_f32(rec.armor),
+        attack_damage: mecb_canon_f32(rec.attack_damage),
+        tracking_range: rec.tracking_range,
+        update_interval: rec.update_interval,
+        flags: rec.flags,
+    })
+}
+
+/// Adds an attribute blueprint to `b`.
+///
+/// Latches `MecbError.InvalidRecord` if any float field is non-finite or
+/// `min_value > max_value`, or `MecbError.CountOverflow` if `MECB_MAX_TABLE_ENTRIES`
+/// would be exceeded.
+pub fn MecbBuilder.add_attribute(mut b: MecbBuilder, rec: MecbAttribute) {
+    if b.err is .Some(_) {
+        return
+    }
+    if b.attributes.len() >= MECB_MAX_TABLE_ENTRIES.to_u64() {
+        mecb_latch_err(mut b, .CountOverflow)
+        return
+    }
+    if !std.f64.is_finite(rec.default_value)
+        || !std.f64.is_finite(rec.min_value)
+        || !std.f64.is_finite(rec.max_value)
+        || rec.min_value > rec.max_value
+    {
+        mecb_latch_err(mut b, .InvalidRecord)
+        return
+    }
+    b.attributes.push(MecbAttribute {
+        id_hash: rec.id_hash,
+        default_value: mecb_canon_f64(rec.default_value),
+        min_value: mecb_canon_f64(rec.min_value),
+        max_value: mecb_canon_f64(rec.max_value),
+        syncable: rec.syncable,
+    })
+}
+
+/// Adds a status effect blueprint to `b`.
+///
+/// Latches `MecbError.InvalidRecord` if `category > MECB_EFFECT_NEUTRAL`, or
+/// `MecbError.CountOverflow` if `MECB_MAX_TABLE_ENTRIES` would be exceeded.
+pub fn MecbBuilder.add_effect(mut b: MecbBuilder, rec: MecbEffect) {
+    if b.err is .Some(_) {
+        return
+    }
+    if b.effects.len() >= MECB_MAX_TABLE_ENTRIES.to_u64() {
+        mecb_latch_err(mut b, .CountOverflow)
+        return
+    }
+    if rec.category > MECB_EFFECT_NEUTRAL {
+        mecb_latch_err(mut b, .InvalidRecord)
+        return
+    }
+    b.effects.push(rec)
+}
+
+/// Adds a damage type blueprint to `b`.
+///
+/// Latches `MecbError.InvalidRecord` if `exhaustion` is non-finite or negative or if
+/// `scaling > MECB_DMG_SCALE_ALWAYS`, or `MecbError.CountOverflow` if
+/// `MECB_MAX_TABLE_ENTRIES` would be exceeded.
+pub fn MecbBuilder.add_damage_type(mut b: MecbBuilder, rec: MecbDamageType) {
+    if b.err is .Some(_) {
+        return
+    }
+    if b.damage_types.len() >= MECB_MAX_TABLE_ENTRIES.to_u64() {
+        mecb_latch_err(mut b, .CountOverflow)
+        return
+    }
+    if !mecb_is_nonneg_f32(rec.exhaustion) || rec.scaling > MECB_DMG_SCALE_ALWAYS {
+        mecb_latch_err(mut b, .InvalidRecord)
+        return
+    }
+    b.damage_types.push(MecbDamageType {
+        id_hash: rec.id_hash,
+        exhaustion: mecb_canon_f32(rec.exhaustion),
+        scaling: rec.scaling,
+        bypass_mask: rec.bypass_mask,
+    })
+}
+
+/// Adds an enchantment blueprint to `b`.
+///
+/// Latches `MecbError.CountOverflow` if `MECB_MAX_TABLE_ENTRIES` would be exceeded.
+pub fn MecbBuilder.add_enchant(mut b: MecbBuilder, rec: MecbEnchant) {
+    if b.err is .Some(_) {
+        return
+    }
+    if b.enchants.len() >= MECB_MAX_TABLE_ENTRIES.to_u64() {
+        mecb_latch_err(mut b, .CountOverflow)
+        return
+    }
+    b.enchants.push(rec)
+}
+
+/// Finalizes `b` into a deterministic, CRC-32-authenticated `MECB` v1 blob.
+///
+/// Returns the first latched `MecbError` if any earlier `add_*` call failed validation
+/// or exceeded `MECB_MAX_TABLE_ENTRIES`.
+pub fn MecbBuilder.try_finish(move b: MecbBuilder) -> Result<Vec<u8>, MecbError> {
+    if b.err is .Some(e) {
+        return .Err(e)
+    }
+    let ent_n: u64 = b.entities.len()
+    let attr_n: u64 = b.attributes.len()
+    let eff_n: u64 = b.effects.len()
+    let dmg_n: u64 = b.damage_types.len()
+    let ench_n: u64 = b.enchants.len()
+
+    if ent_n > 1u64 {
+        let sl = b.entities.items.slice_mut(0u64, ent_n)
+        std.slice.sort_by(mut sl, |a: MecbEntity, c: MecbEntity| -> Ordering {
+            mecb_cmp_entity(a, c)
+        })
+    }
+    if attr_n > 1u64 {
+        let sl = b.attributes.items.slice_mut(0u64, attr_n)
+        std.slice.sort_by(mut sl, |a: MecbAttribute, c: MecbAttribute| -> Ordering {
+            mecb_cmp_attribute(a, c)
+        })
+    }
+    if eff_n > 1u64 {
+        let sl = b.effects.items.slice_mut(0u64, eff_n)
+        std.slice.sort_by(mut sl, |a: MecbEffect, c: MecbEffect| -> Ordering {
+            mecb_cmp_effect(a, c)
+        })
+    }
+    if dmg_n > 1u64 {
+        let sl = b.damage_types.items.slice_mut(0u64, dmg_n)
+        std.slice.sort_by(mut sl, |a: MecbDamageType, c: MecbDamageType| -> Ordering {
+            mecb_cmp_damage_type(a, c)
+        })
+    }
+    if ench_n > 1u64 {
+        let sl = b.enchants.items.slice_mut(0u64, ench_n)
+        std.slice.sort_by(mut sl, |a: MecbEnchant, c: MecbEnchant| -> Ordering {
+            mecb_cmp_enchant(a, c)
+        })
+    }
+
+    let body_end: u64 = MECB_HEADER_BYTES
+        + ent_n * MECB_ENTITY_BYTES
+        + attr_n * MECB_ATTRIBUTE_BYTES
+        + eff_n * MECB_EFFECT_BYTES
+        + dmg_n * MECB_DAMAGE_TYPE_BYTES
+        + ench_n * MECB_ENCHANT_BYTES
+    let total: u64 = body_end + MECB_FOOTER_BYTES
+    let out: Vec<u8> = Vec.filled<u8>(total, 0u8)
+    let dst = out.items.slice_mut(0u64, total)
+    mecb_write_payload(
+        mut dst,
+        b.entities.view_of(),
+        b.attributes.view_of(),
+        b.effects.view_of(),
+        b.damage_types.view_of(),
+        b.enchants.view_of(),
+    )
+    let crc: u32 = std.hash.crc32(out.view_of()[0u64..body_end])
+    let dst2 = out.items.slice_mut(0u64, total)
+    wire.put_u32_le(mut dst2, body_end, crc)
+    .Ok(move out)
+}
+
+/// Finalizes `b` into a deterministic `MECB` v1 blob.
+///
+/// Returns an empty `Vec<u8>` (rejected by `mecb_verify`) if any latched error occurred;
+/// call `MecbBuilder.try_finish` to inspect the exact `MecbError`.
+pub fn MecbBuilder.finish(move b: MecbBuilder) -> Vec<u8> {
+    match MecbBuilder.try_finish(move b) {
+        .Ok(bytes) => move bytes,
+        .Err(_) => Vec.new<u8>(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public zero-allocation verification, header, and read accessors
+// ---------------------------------------------------------------------------
+
+/// Verifies an `MECB` v1 blob without allocating on the heap.
+///
+/// Checks minimum length, `"MECB"` magic, version `1`, zero reserved flags, per-table
+/// count caps (`<= MECB_MAX_TABLE_ENTRIES`), exact total length (rejecting truncation and
+/// trailing bytes), trailing IEEE CRC-32 checksum, per-record field invariants (finite
+/// canonical floats, canonical booleans, valid discriminants, zero padding), and
+/// canonical non-decreasing record ordering within each table.
+pub fn mecb_verify(raw: [u8]) -> Result<(), MecbError> {
+    let layout: MecbLayout = match mecb_parse_layout(raw) {
+        .Ok(l) => l,
+        .Err(e) => return .Err(e),
+    }
+    let stored_crc: u32 = wire.get_u32_le(raw, layout.body_end)
+    let actual_crc: u32 = std.hash.crc32(raw[0u64..layout.body_end])
+    if stored_crc != actual_crc {
+        return .Err(.ChecksumMismatch)
+    }
+
+    let ent_n: u64 = layout.counts.entity_count.to_u64()
+    if ent_n > 0u64 {
+        let prev: MecbEntity = match mecb_decode_entity(raw, layout.ent_off) {
+            .Some(v) => v,
+            .None => return .Err(.InvalidRecord),
+        }
+        let i: u64 = 1u64
+        while i < ent_n {
+            let cur: MecbEntity = match mecb_decode_entity(raw, layout.ent_off + i * MECB_ENTITY_BYTES) {
+                .Some(v) => v,
+                .None => return .Err(.InvalidRecord),
+            }
+            if mecb_cmp_entity(prev, cur) == Ordering.Greater {
+                return .Err(.UnsortedTable)
+            }
+            prev = cur
+            i += 1u64
+        }
+    }
+
+    let attr_n: u64 = layout.counts.attribute_count.to_u64()
+    if attr_n > 0u64 {
+        let prev: MecbAttribute = match mecb_decode_attribute(raw, layout.attr_off) {
+            .Some(v) => v,
+            .None => return .Err(.InvalidRecord),
+        }
+        let i: u64 = 1u64
+        while i < attr_n {
+            let cur: MecbAttribute = match mecb_decode_attribute(raw, layout.attr_off + i * MECB_ATTRIBUTE_BYTES) {
+                .Some(v) => v,
+                .None => return .Err(.InvalidRecord),
+            }
+            if mecb_cmp_attribute(prev, cur) == Ordering.Greater {
+                return .Err(.UnsortedTable)
+            }
+            prev = cur
+            i += 1u64
+        }
+    }
+
+    let eff_n: u64 = layout.counts.effect_count.to_u64()
+    if eff_n > 0u64 {
+        let prev: MecbEffect = match mecb_decode_effect(raw, layout.eff_off) {
+            .Some(v) => v,
+            .None => return .Err(.InvalidRecord),
+        }
+        let i: u64 = 1u64
+        while i < eff_n {
+            let cur: MecbEffect = match mecb_decode_effect(raw, layout.eff_off + i * MECB_EFFECT_BYTES) {
+                .Some(v) => v,
+                .None => return .Err(.InvalidRecord),
+            }
+            if mecb_cmp_effect(prev, cur) == Ordering.Greater {
+                return .Err(.UnsortedTable)
+            }
+            prev = cur
+            i += 1u64
+        }
+    }
+
+    let dmg_n: u64 = layout.counts.damage_type_count.to_u64()
+    if dmg_n > 0u64 {
+        let prev: MecbDamageType = match mecb_decode_damage_type(raw, layout.dmg_off) {
+            .Some(v) => v,
+            .None => return .Err(.InvalidRecord),
+        }
+        let i: u64 = 1u64
+        while i < dmg_n {
+            let cur: MecbDamageType = match mecb_decode_damage_type(raw, layout.dmg_off + i * MECB_DAMAGE_TYPE_BYTES) {
+                .Some(v) => v,
+                .None => return .Err(.InvalidRecord),
+            }
+            if mecb_cmp_damage_type(prev, cur) == Ordering.Greater {
+                return .Err(.UnsortedTable)
+            }
+            prev = cur
+            i += 1u64
+        }
+    }
+
+    let ench_n: u64 = layout.counts.enchant_count.to_u64()
+    if ench_n > 0u64 {
+        let prev: MecbEnchant = mecb_decode_enchant(raw, layout.ench_off)
+        let i: u64 = 1u64
+        while i < ench_n {
+            let cur: MecbEnchant = mecb_decode_enchant(raw, layout.ench_off + i * MECB_ENCHANT_BYTES)
+            if mecb_cmp_enchant(prev, cur) == Ordering.Greater {
+                return .Err(.UnsortedTable)
+            }
+            prev = cur
+            i += 1u64
+        }
+    }
+
+    .Ok(())
+}
+
+/// Decodes `MecbCounts` from `raw` in `O(1)` time without allocating on the heap.
+///
+/// Validates the header magic, version, flags, count caps, and exact byte length,
+/// returning `.None` if malformed. Does not verify the CRC-32 footer; call
+/// `mecb_verify` once upfront when authenticating untrusted input.
+pub fn mecb_counts(raw: [u8]) -> Option<MecbCounts> {
+    match mecb_parse_layout(raw) {
+        .Ok(layout) => .Some(layout.counts),
+        .Err(_) => .None,
+    }
+}
+
+/// Reads the `idx`-th sorted `MecbEntity` record in `O(1)` time without allocating.
+///
+/// Returns `.None` if the header or length is invalid, `idx` is out of bounds, or the
+/// target record fails field validation. Call `mecb_verify` once upfront for untrusted input.
+pub fn mecb_read_entity(raw: [u8], idx: u32) -> Option<MecbEntity> {
+    let layout: MecbLayout = match mecb_parse_layout(raw) {
+        .Ok(l) => l,
+        .Err(_) => return .None,
+    }
+    if idx >= layout.counts.entity_count {
+        return .None
+    }
+    mecb_decode_entity(raw, layout.ent_off + idx.to_u64() * MECB_ENTITY_BYTES)
+}
+
+/// Reads the `idx`-th sorted `MecbAttribute` record in `O(1)` time without allocating.
+///
+/// Returns `.None` if the header or length is invalid, `idx` is out of bounds, or the
+/// target record fails field validation. Call `mecb_verify` once upfront for untrusted input.
+pub fn mecb_read_attribute(raw: [u8], idx: u32) -> Option<MecbAttribute> {
+    let layout: MecbLayout = match mecb_parse_layout(raw) {
+        .Ok(l) => l,
+        .Err(_) => return .None,
+    }
+    if idx >= layout.counts.attribute_count {
+        return .None
+    }
+    mecb_decode_attribute(raw, layout.attr_off + idx.to_u64() * MECB_ATTRIBUTE_BYTES)
+}
+
+/// Reads the `idx`-th sorted `MecbEffect` record in `O(1)` time without allocating.
+///
+/// Returns `.None` if the header or length is invalid, `idx` is out of bounds, or the
+/// target record fails field validation. Call `mecb_verify` once upfront for untrusted input.
+pub fn mecb_read_effect(raw: [u8], idx: u32) -> Option<MecbEffect> {
+    let layout: MecbLayout = match mecb_parse_layout(raw) {
+        .Ok(l) => l,
+        .Err(_) => return .None,
+    }
+    if idx >= layout.counts.effect_count {
+        return .None
+    }
+    mecb_decode_effect(raw, layout.eff_off + idx.to_u64() * MECB_EFFECT_BYTES)
+}
+
+/// Reads the `idx`-th sorted `MecbDamageType` record in `O(1)` time without allocating.
+///
+/// Returns `.None` if the header or length is invalid, `idx` is out of bounds, or the
+/// target record fails field validation. Call `mecb_verify` once upfront for untrusted input.
+pub fn mecb_read_damage_type(raw: [u8], idx: u32) -> Option<MecbDamageType> {
+    let layout: MecbLayout = match mecb_parse_layout(raw) {
+        .Ok(l) => l,
+        .Err(_) => return .None,
+    }
+    if idx >= layout.counts.damage_type_count {
+        return .None
+    }
+    mecb_decode_damage_type(raw, layout.dmg_off + idx.to_u64() * MECB_DAMAGE_TYPE_BYTES)
+}
+
+/// Reads the `idx`-th sorted `MecbEnchant` record in `O(1)` time without allocating.
+///
+/// Returns `.None` if the header or length is invalid or `idx` is out of bounds. Call
+/// `mecb_verify` once upfront for untrusted input.
+pub fn mecb_read_enchant(raw: [u8], idx: u32) -> Option<MecbEnchant> {
+    let layout: MecbLayout = match mecb_parse_layout(raw) {
+        .Ok(l) => l,
+        .Err(_) => return .None,
+    }
+    if idx >= layout.counts.enchant_count {
+        return .None
+    }
+    .Some(mecb_decode_enchant(raw, layout.ench_off + idx.to_u64() * MECB_ENCHANT_BYTES))
+}
+
+/// Looks up the first `MecbEntity` matching `id_hash` in `O(log N)` time without allocating.
+///
+/// Assumes the table is canonically sorted; call `mecb_verify` once upfront for untrusted input.
+pub fn mecb_read_entity_by_hash(raw: [u8], id_hash: u64) -> Option<MecbEntity> {
+    let layout: MecbLayout = match mecb_parse_layout(raw) {
+        .Ok(l) => l,
+        .Err(_) => return .None,
+    }
+    let idx: u32 = match mecb_lower_bound(raw, layout.ent_off, layout.counts.entity_count.to_u64(), MECB_ENTITY_BYTES, id_hash) {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    mecb_decode_entity(raw, layout.ent_off + idx.to_u64() * MECB_ENTITY_BYTES)
+}
+
+/// Looks up the first `MecbAttribute` matching `id_hash` in `O(log N)` time without allocating.
+///
+/// Assumes the table is canonically sorted; call `mecb_verify` once upfront for untrusted input.
+pub fn mecb_read_attribute_by_hash(raw: [u8], id_hash: u64) -> Option<MecbAttribute> {
+    let layout: MecbLayout = match mecb_parse_layout(raw) {
+        .Ok(l) => l,
+        .Err(_) => return .None,
+    }
+    let idx: u32 = match mecb_lower_bound(raw, layout.attr_off, layout.counts.attribute_count.to_u64(), MECB_ATTRIBUTE_BYTES, id_hash) {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    mecb_decode_attribute(raw, layout.attr_off + idx.to_u64() * MECB_ATTRIBUTE_BYTES)
+}
+
+/// Looks up the first `MecbEffect` matching `id_hash` in `O(log N)` time without allocating.
+///
+/// Assumes the table is canonically sorted; call `mecb_verify` once upfront for untrusted input.
+pub fn mecb_read_effect_by_hash(raw: [u8], id_hash: u64) -> Option<MecbEffect> {
+    let layout: MecbLayout = match mecb_parse_layout(raw) {
+        .Ok(l) => l,
+        .Err(_) => return .None,
+    }
+    let idx: u32 = match mecb_lower_bound(raw, layout.eff_off, layout.counts.effect_count.to_u64(), MECB_EFFECT_BYTES, id_hash) {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    mecb_decode_effect(raw, layout.eff_off + idx.to_u64() * MECB_EFFECT_BYTES)
+}
+
+/// Looks up the first `MecbDamageType` matching `id_hash` in `O(log N)` time without allocating.
+///
+/// Assumes the table is canonically sorted; call `mecb_verify` once upfront for untrusted input.
+pub fn mecb_read_damage_type_by_hash(raw: [u8], id_hash: u64) -> Option<MecbDamageType> {
+    let layout: MecbLayout = match mecb_parse_layout(raw) {
+        .Ok(l) => l,
+        .Err(_) => return .None,
+    }
+    let idx: u32 = match mecb_lower_bound(raw, layout.dmg_off, layout.counts.damage_type_count.to_u64(), MECB_DAMAGE_TYPE_BYTES, id_hash) {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    mecb_decode_damage_type(raw, layout.dmg_off + idx.to_u64() * MECB_DAMAGE_TYPE_BYTES)
+}
+
+/// Looks up the first `MecbEnchant` matching `id_hash` in `O(log N)` time without allocating.
+///
+/// Assumes the table is canonically sorted; call `mecb_verify` once upfront for untrusted input.
+pub fn mecb_read_enchant_by_hash(raw: [u8], id_hash: u64) -> Option<MecbEnchant> {
+    let layout: MecbLayout = match mecb_parse_layout(raw) {
+        .Ok(l) => l,
+        .Err(_) => return .None,
+    }
+    let idx: u32 = match mecb_lower_bound(raw, layout.ench_off, layout.counts.enchant_count.to_u64(), MECB_ENCHANT_BYTES, id_hash) {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    .Some(mecb_decode_enchant(raw, layout.ench_off + idx.to_u64() * MECB_ENCHANT_BYTES))
+}

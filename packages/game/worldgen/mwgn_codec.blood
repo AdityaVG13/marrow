@@ -1,0 +1,928 @@
+namespace worldgen
+
+// Deterministic binary `MWGN` v1 codec for `.clot` slot 15 (`pack.SECT_WORLDGEN_DIMS`).
+//
+// Wire layout (all multi-byte integers and IEEE-754 floats are little-endian via `wire`):
+//   Header (32 bytes, 0x00..0x20):
+//     0x00..0x04  magic            u32 LE   0x4E47574D (ASCII "MWGN")
+//     0x04..0x08  version          u32 LE   1 (`MWGN_VERSION`)
+//     0x08..0x0C  dim_count        u32 LE   D (`<= MWGN_MAX_TABLE_RECORDS`)
+//     0x0C..0x10  biome_count      u32 LE   B (`<= MWGN_MAX_TABLE_RECORDS`)
+//     0x10..0x14  ore_count        u32 LE   O (`<= MWGN_MAX_TABLE_RECORDS`)
+//     0x14..0x18  structure_count  u32 LE   S (`<= MWGN_MAX_TABLE_RECORDS`)
+//     0x18..0x1C  flags            u32 LE   reserved in v1, must be 0
+//     0x1C..0x20  reserved         u32 LE   reserved in v1, must be 0
+//   Dimensions table (D * 48 bytes, sorted ascending across all fields):
+//     0x00 id_hash: u64, 0x08 name_off: u32, 0x0C name_len: u32,
+//     0x10 min_y: i32, 0x14 height: u32, 0x18 coord_scale: f64 (canonical bits),
+//     0x20 fixed_time: i64, 0x28 flags: u32, 0x2C pad: u32 (0)
+//   Biomes table (B * 56 bytes, sorted ascending across all fields):
+//     0x00 biome_id: u16, 0x02 pad: u16 (0),
+//     0x04 temp.min: i32, 0x08 temp.max: i32, 0x0C humid.min: i32, 0x10 humid.max: i32,
+//     0x14 cont.min: i32, 0x18 cont.max: i32, 0x1C erosion.min: i32, 0x20 erosion.max: i32,
+//     0x24 depth.min: i32, 0x28 depth.max: i32, 0x2C weird.min: i32, 0x30 weird.max: i32,
+//     0x34 offset: i32
+//   Ores table (O * 32 bytes, sorted ascending across all fields):
+//     0x00 salt: u64, 0x08 block_state: u32, 0x0C replace_state: u32,
+//     0x10 biome_filter: i32, 0x14 min_y_tag: u8 (0..=2), 0x15 max_y_tag: u8 (0..=2),
+//     0x16 min_y_val: u16, 0x18 max_y_val: u16, 0x1A count_per_chunk: u8,
+//     0x1B vein_size: u8, 0x1C triangle_peak: u8 (0|1), 0x1D..0x20 pad: [u8; 3] (0)
+//   Structures table (S * 40 bytes, sorted ascending across all fields):
+//     0x00 asset_hash: u64, 0x08 salt: u64, 0x10 arena_off: u32, 0x14 arena_len: u32,
+//     0x18 spacing_chunks: i32, 0x1C separation_chunks: i32, 0x20 biome_filter: i32,
+//     0x24 y_offset: i16, 0x26 anchor_surface: u8 (0|1), 0x27 skip_air: u8 (0|1)
+//   Footer (4 bytes, len - 4 .. len):
+//     crc32: u32 LE  IEEE CRC-32 (`std.hash.crc32`) over bytes `0 .. len - 4`
+
+/// Canonical `.clot` section directory index for `MWGN` payloads (`pack.SECT_WORLDGEN_DIMS`).
+pub const MWGN_SECT_INDEX: u64 = pack.SECT_WORLDGEN_DIMS
+
+/// Little-endian ASCII magic tag `"MWGN"` (`0x4E47574D`) at byte offset `0x00`.
+pub const MWGN_MAGIC: u32 = 0x4E47574Du32
+
+/// Binary format version emitted and accepted by this `MWGN` v1 codec (`1`).
+pub const MWGN_VERSION: u32 = 1u32
+
+/// Fixed byte length of the `MWGN` v1 header (`32` bytes).
+pub const MWGN_HEADER_BYTES: u64 = 32u64
+
+/// Fixed byte length of the trailing IEEE CRC-32 footer (`4` bytes).
+pub const MWGN_FOOTER_BYTES: u64 = 4u64
+
+/// Minimum valid byte length of an `MWGN` v1 blob (empty tables: header plus footer).
+pub const MWGN_MIN_BYTES: u64 = 36u64
+
+/// Serialized byte stride of one `content.DimensionDef` record (`48` bytes).
+pub const MWGN_DIM_STRIDE: u64 = 48u64
+
+/// Serialized byte stride of one `noise.BiomeTarget` record (`56` bytes).
+pub const MWGN_BIOME_STRIDE: u64 = 56u64
+
+/// Serialized byte stride of one `OreRule` record (`32` bytes).
+pub const MWGN_ORE_STRIDE: u64 = 32u64
+
+/// Serialized byte stride of one `MwgnStructure` record (`40` bytes).
+pub const MWGN_STRUCTURE_STRIDE: u64 = 40u64
+
+/// Maximum number of records permitted in a single `MWGN` v1 table (`65,536`).
+pub const MWGN_MAX_TABLE_RECORDS: u32 = 65_536u32
+
+priv const MWGN_MAX_TABLE_U64: u64 = 65_536u64
+priv const MWGN_ANCHOR_ABSOLUTE: u8 = 0u8
+priv const MWGN_ANCHOR_ABOVE_BOTTOM: u8 = 1u8
+priv const MWGN_ANCHOR_BELOW_TOP: u8 = 2u8
+priv const MWGN_F64_ABS_MASK: u64 = 0x7FFF_FFFF_FFFF_FFFFu64
+priv const MWGN_F64_EXP_MASK: u64 = 0x7FF0_0000_0000_0000u64
+priv const MWGN_F64_FRAC_MASK: u64 = 0x000F_FFFF_FFFF_FFFFu64
+priv const MWGN_F64_CANON_NAN: u64 = 0x7FF8_0000_0000_0000u64
+
+/// Validation errors returned by `mwgn_verify` when checking an `MWGN` v1 blob.
+@derive(Copy, Eq)
+pub enum MwgnError {
+    /// Input ended before the 32-byte header, declared tables, or 4-byte CRC-32 footer.
+    Truncated,
+    /// Input contained trailing bytes past the declared tables and 4-byte CRC-32 footer.
+    TrailingBytes,
+    /// Leading 4 bytes did not match `MWGN_MAGIC` (`"MWGN"`).
+    BadMagic,
+    /// Format version field did not equal `MWGN_VERSION` (`1`).
+    BadVersion,
+    /// Reserved header `flags` or `reserved` word was non-zero.
+    MalformedHeader,
+    /// A declared table record count exceeded `MWGN_MAX_TABLE_RECORDS`.
+    TooManyRecords,
+    /// Trailing IEEE CRC-32 footer did not match the recomputed checksum of the preceding bytes.
+    BadChecksum,
+    /// A record contained non-zero padding, an invalid `YAnchor` tag, a non-canonical bool, or non-canonical float bits.
+    InvalidRecord,
+    /// A table was not ordered in canonical ascending deterministic sequence.
+    Unsorted,
+}
+
+/// Record counts decoded from a validated 32-byte `MWGN` v1 header.
+@derive(Copy, Eq)
+pub struct MwgnCounts {
+    /// Number of `content.DimensionDef` records.
+    pub dims: u32
+    /// Number of `noise.BiomeTarget` records.
+    pub biomes: u32
+    /// Number of `OreRule` records.
+    pub ores: u32
+    /// Number of `MwgnStructure` records.
+    pub structures: u32
+}
+
+/// Returns the overflow-free total number of records across all four `MWGN` tables.
+pub fn MwgnCounts.total(c: MwgnCounts) -> u64 {
+    c.dims.to_u64() + c.biomes.to_u64() + c.ores.to_u64() + c.structures.to_u64()
+}
+
+/// Decoded 32-byte `MWGN` v1 header.
+@derive(Copy, Eq)
+pub struct MwgnHeader {
+    /// Format version (`MWGN_VERSION`).
+    pub version: u32
+    /// Per-table record counts.
+    pub counts: MwgnCounts
+    /// Reserved header flags (`0` in v1).
+    pub flags: u32
+}
+
+/// Fixed-size zero-copy descriptor for a grid-jittered `StructurePlacement` stored in `MWGN` v1.
+///
+/// References the normalized schematic asset by `asset_hash` and optional `.clot`
+/// `SECT_DATA_ARENA` byte span (`arena_off`, `arena_len`), paired with the exact placement
+/// scalars of `StructurePlacement`.
+@derive(Copy, Eq)
+pub struct MwgnStructure {
+    /// Canonical `xxh64` identifier hash of the schematic or structure asset.
+    pub asset_hash: u64
+    /// Byte offset of the normalized schematic payload in `.clot` `SECT_DATA_ARENA` (`0` if unused).
+    pub arena_off: u32
+    /// Byte length of the normalized schematic payload in `.clot` `SECT_DATA_ARENA` (`0` if unused).
+    pub arena_len: u32
+    /// Average grid cell spacing in chunks (`spacing_chunks > separation_chunks >= 0` when active).
+    pub spacing_chunks: i32
+    /// Minimum separation in chunks inside each spacing cell.
+    pub separation_chunks: i32
+    /// Required biome ID at the placement origin, or `< 0` for any biome.
+    pub biome_filter: i32
+    /// Vertical offset added to surface height (or absolute Y when `anchor_surface` is `false`).
+    pub y_offset: i16
+    /// When `true`, anchors placement Y directly above the column's topmost solid voxel.
+    pub anchor_surface: bool
+    /// When `true`, skips writing schematic voxels equal to `GenConfig.air_state`.
+    pub skip_air: bool
+    /// Unique deterministic salt mixed with seed and spacing cell coordinates.
+    pub salt: u64
+}
+
+/// Extracts the fixed-size `MwgnStructure` placement descriptor from a `StructurePlacement`.
+pub fn MwgnStructure.from_placement(
+    asset_hash: u64,
+    arena_off: u32,
+    arena_len: u32,
+    p: StructurePlacement,
+) -> MwgnStructure {
+    MwgnStructure {
+        asset_hash: asset_hash,
+        arena_off: arena_off,
+        arena_len: arena_len,
+        spacing_chunks: p.spacing_chunks,
+        separation_chunks: p.separation_chunks,
+        biome_filter: p.biome_filter,
+        y_offset: p.y_offset,
+        anchor_surface: p.anchor_surface,
+        skip_air: p.skip_air,
+        salt: p.salt,
+    }
+}
+
+/// Deterministic builder emitting an `MWGN` v1 binary section for `.clot` slot 15.
+///
+/// All four tables are sorted in canonical ascending total order inside `finish` so the
+/// emitted bytes are independent of insertion order. Entries added beyond
+/// `MWGN_MAX_TABLE_RECORDS` for a given table are ignored.
+pub struct MwgnBuilder {
+    priv dims: Vec<content.DimensionDef>
+    priv biomes: Vec<noise.BiomeTarget>
+    priv ores: Vec<OreRule>
+    priv structures: Vec<MwgnStructure>
+}
+
+/// Creates an empty `MwgnBuilder`.
+pub fn MwgnBuilder.new() -> MwgnBuilder {
+    MwgnBuilder {
+        dims: Vec.new<content.DimensionDef>(),
+        biomes: Vec.new<noise.BiomeTarget>(),
+        ores: Vec.new<OreRule>(),
+        structures: Vec.new<MwgnStructure>(),
+    }
+}
+
+/// Appends a `content.DimensionDef` to `b`.
+/// Entries beyond `MWGN_MAX_TABLE_RECORDS` are ignored.
+pub fn MwgnBuilder.add_dim(mut b: MwgnBuilder, dim: content.DimensionDef) {
+    if b.dims.len() < MWGN_MAX_TABLE_U64 {
+        b.dims.push(dim)
+    }
+}
+
+/// Appends a `noise.BiomeTarget` climate-placement rule to `b`.
+/// Entries beyond `MWGN_MAX_TABLE_RECORDS` are ignored.
+pub fn MwgnBuilder.add_biome(mut b: MwgnBuilder, biome: noise.BiomeTarget) {
+    if b.biomes.len() < MWGN_MAX_TABLE_U64 {
+        b.biomes.push(biome)
+    }
+}
+
+/// Appends an `OreRule` placement entry to `b`.
+/// Entries beyond `MWGN_MAX_TABLE_RECORDS` are ignored.
+pub fn MwgnBuilder.add_ore(mut b: MwgnBuilder, ore: OreRule) {
+    if b.ores.len() < MWGN_MAX_TABLE_U64 {
+        b.ores.push(ore)
+    }
+}
+
+/// Appends a fixed-size `MwgnStructure` placement descriptor to `b`.
+/// Entries beyond `MWGN_MAX_TABLE_RECORDS` are ignored.
+pub fn MwgnBuilder.add_structure(mut b: MwgnBuilder, entry: MwgnStructure) {
+    if b.structures.len() < MWGN_MAX_TABLE_U64 {
+        b.structures.push(entry)
+    }
+}
+
+/// Returns the current queued per-table counts in `b`.
+pub fn MwgnBuilder.counts(b: MwgnBuilder) -> MwgnCounts {
+    MwgnCounts {
+        dims: b.dims.len().to_u32(),
+        biomes: b.biomes.len().to_u32(),
+        ores: b.ores.len().to_u32(),
+        structures: b.structures.len().to_u32(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal canonicalization, total ordering, and framed layout helpers
+// ---------------------------------------------------------------------------
+
+priv fn mwgn_canon_f64_bits(bits: u64) -> u64 {
+    if (bits & MWGN_F64_ABS_MASK) == 0u64 {
+        0u64
+    } else if (bits & MWGN_F64_EXP_MASK) == MWGN_F64_EXP_MASK && (bits & MWGN_F64_FRAC_MASK) != 0u64 {
+        MWGN_F64_CANON_NAN
+    } else {
+        bits
+    }
+}
+
+priv fn mwgn_anchor_parts(a: YAnchor) -> (u8, u16) {
+    match a {
+        .Absolute(y) => (MWGN_ANCHOR_ABSOLUTE, i16_to_le_u16(y)),
+        .AboveBottom(dy) => (MWGN_ANCHOR_ABOVE_BOTTOM, dy),
+        .BelowTop(dy) => (MWGN_ANCHOR_BELOW_TOP, dy),
+    }
+}
+
+priv fn mwgn_decode_anchor(tag: u8, val: u16) -> Option<YAnchor> {
+    if tag == MWGN_ANCHOR_ABSOLUTE {
+        .Some(.Absolute(val.to_i16()))
+    } else if tag == MWGN_ANCHOR_ABOVE_BOTTOM {
+        .Some(.AboveBottom(val))
+    } else if tag == MWGN_ANCHOR_BELOW_TOP {
+        .Some(.BelowTop(val))
+    } else {
+        .None
+    }
+}
+
+priv fn mwgn_bool_u8(v: bool) -> u8 {
+    if v { 1u8 } else { 0u8 }
+}
+
+priv fn mwgn_decode_bool(b: u8) -> Option<bool> {
+    if b == 0u8 {
+        .Some(false)
+    } else if b == 1u8 {
+        .Some(true)
+    } else {
+        .None
+    }
+}
+
+priv fn mwgn_cmp_u8(a: u8, b: u8) -> Ordering {
+    if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+}
+
+priv fn mwgn_cmp_u16(a: u16, b: u16) -> Ordering {
+    if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+}
+
+priv fn mwgn_cmp_i16(a: i16, b: i16) -> Ordering {
+    if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+}
+
+priv fn mwgn_cmp_u32(a: u32, b: u32) -> Ordering {
+    if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+}
+
+priv fn mwgn_cmp_i32(a: i32, b: i32) -> Ordering {
+    if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+}
+
+priv fn mwgn_cmp_u64(a: u64, b: u64) -> Ordering {
+    if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+}
+
+priv fn mwgn_cmp_i64(a: i64, b: i64) -> Ordering {
+    if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+}
+
+priv fn mwgn_cmp_bool(a: bool, b: bool) -> Ordering {
+    mwgn_cmp_u8(mwgn_bool_u8(a), mwgn_bool_u8(b))
+}
+
+priv fn mwgn_cmp_dim(a: content.DimensionDef, b: content.DimensionDef) -> Ordering {
+    let c: Ordering = mwgn_cmp_u64(a.id_hash, b.id_hash)
+    if c != Ordering.Equal { return c }
+    c = mwgn_cmp_u32(a.name_off, b.name_off)
+    if c != Ordering.Equal { return c }
+    c = mwgn_cmp_u32(a.name_len, b.name_len)
+    if c != Ordering.Equal { return c }
+    c = mwgn_cmp_i32(a.min_y, b.min_y)
+    if c != Ordering.Equal { return c }
+    c = mwgn_cmp_u32(a.height, b.height)
+    if c != Ordering.Equal { return c }
+    c = mwgn_cmp_u64(mwgn_canon_f64_bits(a.coord_scale.to_bits()), mwgn_canon_f64_bits(b.coord_scale.to_bits()))
+    if c != Ordering.Equal { return c }
+    c = mwgn_cmp_i64(a.fixed_time, b.fixed_time)
+    if c != Ordering.Equal { return c }
+    mwgn_cmp_u32(a.flags, b.flags)
+}
+
+priv fn mwgn_cmp_span(a: noise.ClimateSpan, b: noise.ClimateSpan) -> Ordering {
+    let c: Ordering = mwgn_cmp_i32(a.min, b.min)
+    if c != Ordering.Equal { return c }
+    mwgn_cmp_i32(a.max, b.max)
+}
+
+priv fn mwgn_cmp_biome(a: noise.BiomeTarget, b: noise.BiomeTarget) -> Ordering {
+    let c: Ordering = mwgn_cmp_u16(a.biome_id, b.biome_id)
+    if c != Ordering.Equal { return c }
+    c = mwgn_cmp_span(a.range.temp, b.range.temp)
+    if c != Ordering.Equal { return c }
+    c = mwgn_cmp_span(a.range.humid, b.range.humid)
+    if c != Ordering.Equal { return c }
+    c = mwgn_cmp_span(a.range.cont, b.range.cont)
+    if c != Ordering.Equal { return c }
+    c = mwgn_cmp_span(a.range.erosion, b.range.erosion)
+    if c != Ordering.Equal { return c }
+    c = mwgn_cmp_span(a.range.depth, b.range.depth)
+    if c != Ordering.Equal { return c }
+    c = mwgn_cmp_span(a.range.weird, b.range.weird)
+    if c != Ordering.Equal { return c }
+    mwgn_cmp_i32(a.range.offset, b.range.offset)
+}
+
+priv fn mwgn_cmp_anchor(a: YAnchor, b: YAnchor) -> Ordering {
+    let pa: (u8, u16) = mwgn_anchor_parts(a)
+    let pb: (u8, u16) = mwgn_anchor_parts(b)
+    let c: Ordering = mwgn_cmp_u8(pa.0, pb.0)
+    if c != Ordering.Equal { return c }
+    mwgn_cmp_u16(pa.1, pb.1)
+}
+
+priv fn mwgn_cmp_ore(a: OreRule, b: OreRule) -> Ordering {
+    let c: Ordering = mwgn_cmp_u64(a.salt, b.salt)
+    if c != Ordering.Equal { return c }
+    c = mwgn_cmp_u32(a.block_state, b.block_state)
+    if c != Ordering.Equal { return c }
+    c = mwgn_cmp_u32(a.replace_state, b.replace_state)
+    if c != Ordering.Equal { return c }
+    c = mwgn_cmp_i32(a.biome_filter, b.biome_filter)
+    if c != Ordering.Equal { return c }
+    c = mwgn_cmp_anchor(a.min_y, b.min_y)
+    if c != Ordering.Equal { return c }
+    c = mwgn_cmp_anchor(a.max_y, b.max_y)
+    if c != Ordering.Equal { return c }
+    c = mwgn_cmp_u8(a.count_per_chunk, b.count_per_chunk)
+    if c != Ordering.Equal { return c }
+    c = mwgn_cmp_u8(a.vein_size, b.vein_size)
+    if c != Ordering.Equal { return c }
+    mwgn_cmp_bool(a.triangle_peak, b.triangle_peak)
+}
+
+priv fn mwgn_cmp_structure(a: MwgnStructure, b: MwgnStructure) -> Ordering {
+    let c: Ordering = mwgn_cmp_u64(a.asset_hash, b.asset_hash)
+    if c != Ordering.Equal { return c }
+    c = mwgn_cmp_u64(a.salt, b.salt)
+    if c != Ordering.Equal { return c }
+    c = mwgn_cmp_u32(a.arena_off, b.arena_off)
+    if c != Ordering.Equal { return c }
+    c = mwgn_cmp_u32(a.arena_len, b.arena_len)
+    if c != Ordering.Equal { return c }
+    c = mwgn_cmp_i32(a.spacing_chunks, b.spacing_chunks)
+    if c != Ordering.Equal { return c }
+    c = mwgn_cmp_i32(a.separation_chunks, b.separation_chunks)
+    if c != Ordering.Equal { return c }
+    c = mwgn_cmp_i32(a.biome_filter, b.biome_filter)
+    if c != Ordering.Equal { return c }
+    c = mwgn_cmp_i16(a.y_offset, b.y_offset)
+    if c != Ordering.Equal { return c }
+    c = mwgn_cmp_bool(a.anchor_surface, b.anchor_surface)
+    if c != Ordering.Equal { return c }
+    mwgn_cmp_bool(a.skip_air, b.skip_air)
+}
+
+@derive(Copy, Eq)
+priv struct MwgnLayout {
+    pub version: u32
+    pub flags: u32
+    pub counts: MwgnCounts
+    pub dims_off: u64
+    pub biomes_off: u64
+    pub ores_off: u64
+    pub structs_off: u64
+    pub footer_off: u64
+}
+
+priv fn mwgn_parse_layout(raw: [u8]) -> Result<MwgnLayout, MwgnError> {
+    let len: u64 = raw.len()
+    if len < MWGN_MIN_BYTES {
+        return .Err(.Truncated)
+    }
+    let magic: u32 = wire.get_u32_le(raw, 0u64)
+    if magic != MWGN_MAGIC {
+        return .Err(.BadMagic)
+    }
+    let version: u32 = wire.get_u32_le(raw, 4u64)
+    if version != MWGN_VERSION {
+        return .Err(.BadVersion)
+    }
+    let dim_count: u32 = wire.get_u32_le(raw, 8u64)
+    let biome_count: u32 = wire.get_u32_le(raw, 12u64)
+    let ore_count: u32 = wire.get_u32_le(raw, 16u64)
+    let struct_count: u32 = wire.get_u32_le(raw, 20u64)
+    let flags: u32 = wire.get_u32_le(raw, 24u64)
+    let reserved: u32 = wire.get_u32_le(raw, 28u64)
+    if flags != 0u32 || reserved != 0u32 {
+        return .Err(.MalformedHeader)
+    }
+    if dim_count > MWGN_MAX_TABLE_RECORDS
+        || biome_count > MWGN_MAX_TABLE_RECORDS
+        || ore_count > MWGN_MAX_TABLE_RECORDS
+        || struct_count > MWGN_MAX_TABLE_RECORDS
+    {
+        return .Err(.TooManyRecords)
+    }
+    let dims_off: u64 = MWGN_HEADER_BYTES
+    let biomes_off: u64 = dims_off + dim_count.to_u64() * MWGN_DIM_STRIDE
+    let ores_off: u64 = biomes_off + biome_count.to_u64() * MWGN_BIOME_STRIDE
+    let structs_off: u64 = ores_off + ore_count.to_u64() * MWGN_ORE_STRIDE
+    let footer_off: u64 = structs_off + struct_count.to_u64() * MWGN_STRUCTURE_STRIDE
+    let expected: u64 = footer_off + MWGN_FOOTER_BYTES
+    if len < expected {
+        return .Err(.Truncated)
+    }
+    if len > expected {
+        return .Err(.TrailingBytes)
+    }
+    .Ok(MwgnLayout {
+        version: version,
+        flags: flags,
+        counts: MwgnCounts {
+            dims: dim_count,
+            biomes: biome_count,
+            ores: ore_count,
+            structures: struct_count,
+        },
+        dims_off: dims_off,
+        biomes_off: biomes_off,
+        ores_off: ores_off,
+        structs_off: structs_off,
+        footer_off: footer_off,
+    })
+}
+
+priv fn mwgn_write_dim(mut out: [u8], at: u64, d: content.DimensionDef) {
+    wire.put_u64_le(mut out, at + 0u64, d.id_hash)
+    wire.put_u32_le(mut out, at + 8u64, d.name_off)
+    wire.put_u32_le(mut out, at + 12u64, d.name_len)
+    wire.put_i32_le(mut out, at + 16u64, d.min_y)
+    wire.put_u32_le(mut out, at + 20u64, d.height)
+    wire.put_f64_le(mut out, at + 24u64, std.f64.from_bits(mwgn_canon_f64_bits(d.coord_scale.to_bits())))
+    wire.put_i64_le(mut out, at + 32u64, d.fixed_time)
+    wire.put_u32_le(mut out, at + 40u64, d.flags)
+    wire.put_u32_le(mut out, at + 44u64, 0u32)
+}
+
+priv fn mwgn_decode_dim_at(raw: [u8], at: u64) -> Option<content.DimensionDef> {
+    if wire.get_u32_le(raw, at + 44u64) != 0u32 {
+        return .None
+    }
+    let scale_bits: u64 = wire.get_u64_le(raw, at + 24u64)
+    if scale_bits != mwgn_canon_f64_bits(scale_bits) {
+        return .None
+    }
+    .Some(content.DimensionDef {
+        id_hash: wire.get_u64_le(raw, at + 0u64),
+        name_off: wire.get_u32_le(raw, at + 8u64),
+        name_len: wire.get_u32_le(raw, at + 12u64),
+        min_y: wire.get_i32_le(raw, at + 16u64),
+        height: wire.get_u32_le(raw, at + 20u64),
+        coord_scale: wire.get_f64_le(raw, at + 24u64),
+        fixed_time: wire.get_i64_le(raw, at + 32u64),
+        flags: wire.get_u32_le(raw, at + 40u64),
+    })
+}
+
+priv fn mwgn_write_biome(mut out: [u8], at: u64, b: noise.BiomeTarget) {
+    wire.put_u16_le(mut out, at + 0u64, b.biome_id)
+    wire.put_u16_le(mut out, at + 2u64, 0u16)
+    wire.put_i32_le(mut out, at + 4u64, b.range.temp.min)
+    wire.put_i32_le(mut out, at + 8u64, b.range.temp.max)
+    wire.put_i32_le(mut out, at + 12u64, b.range.humid.min)
+    wire.put_i32_le(mut out, at + 16u64, b.range.humid.max)
+    wire.put_i32_le(mut out, at + 20u64, b.range.cont.min)
+    wire.put_i32_le(mut out, at + 24u64, b.range.cont.max)
+    wire.put_i32_le(mut out, at + 28u64, b.range.erosion.min)
+    wire.put_i32_le(mut out, at + 32u64, b.range.erosion.max)
+    wire.put_i32_le(mut out, at + 36u64, b.range.depth.min)
+    wire.put_i32_le(mut out, at + 40u64, b.range.depth.max)
+    wire.put_i32_le(mut out, at + 44u64, b.range.weird.min)
+    wire.put_i32_le(mut out, at + 48u64, b.range.weird.max)
+    wire.put_i32_le(mut out, at + 52u64, b.range.offset)
+}
+
+priv fn mwgn_decode_biome_at(raw: [u8], at: u64) -> Option<noise.BiomeTarget> {
+    if wire.get_u16_le(raw, at + 2u64) != 0u16 {
+        return .None
+    }
+    .Some(noise.BiomeTarget {
+        range: noise.ClimateRange {
+            temp: noise.ClimateSpan {
+                min: wire.get_i32_le(raw, at + 4u64),
+                max: wire.get_i32_le(raw, at + 8u64),
+            },
+            humid: noise.ClimateSpan {
+                min: wire.get_i32_le(raw, at + 12u64),
+                max: wire.get_i32_le(raw, at + 16u64),
+            },
+            cont: noise.ClimateSpan {
+                min: wire.get_i32_le(raw, at + 20u64),
+                max: wire.get_i32_le(raw, at + 24u64),
+            },
+            erosion: noise.ClimateSpan {
+                min: wire.get_i32_le(raw, at + 28u64),
+                max: wire.get_i32_le(raw, at + 32u64),
+            },
+            depth: noise.ClimateSpan {
+                min: wire.get_i32_le(raw, at + 36u64),
+                max: wire.get_i32_le(raw, at + 40u64),
+            },
+            weird: noise.ClimateSpan {
+                min: wire.get_i32_le(raw, at + 44u64),
+                max: wire.get_i32_le(raw, at + 48u64),
+            },
+            offset: wire.get_i32_le(raw, at + 52u64),
+        },
+        biome_id: wire.get_u16_le(raw, at + 0u64),
+    })
+}
+
+priv fn mwgn_write_ore(mut out: [u8], at: u64, o: OreRule) {
+    let min_p: (u8, u16) = mwgn_anchor_parts(o.min_y)
+    let max_p: (u8, u16) = mwgn_anchor_parts(o.max_y)
+    wire.put_u64_le(mut out, at + 0u64, o.salt)
+    wire.put_u32_le(mut out, at + 8u64, o.block_state)
+    wire.put_u32_le(mut out, at + 12u64, o.replace_state)
+    wire.put_i32_le(mut out, at + 16u64, o.biome_filter)
+    out[at + 20u64] = min_p.0
+    out[at + 21u64] = max_p.0
+    wire.put_u16_le(mut out, at + 22u64, min_p.1)
+    wire.put_u16_le(mut out, at + 24u64, max_p.1)
+    out[at + 26u64] = o.count_per_chunk
+    out[at + 27u64] = o.vein_size
+    out[at + 28u64] = mwgn_bool_u8(o.triangle_peak)
+    out[at + 29u64] = 0u8
+    out[at + 30u64] = 0u8
+    out[at + 31u64] = 0u8
+}
+
+priv fn mwgn_decode_ore_at(raw: [u8], at: u64) -> Option<OreRule> {
+    if raw[at + 29u64] != 0u8 || raw[at + 30u64] != 0u8 || raw[at + 31u64] != 0u8 {
+        return .None
+    }
+    let min_y: YAnchor = match mwgn_decode_anchor(raw[at + 20u64], wire.get_u16_le(raw, at + 22u64)) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let max_y: YAnchor = match mwgn_decode_anchor(raw[at + 21u64], wire.get_u16_le(raw, at + 24u64)) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let tri: bool = match mwgn_decode_bool(raw[at + 28u64]) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    .Some(OreRule {
+        block_state: wire.get_u32_le(raw, at + 8u64),
+        replace_state: wire.get_u32_le(raw, at + 12u64),
+        min_y: min_y,
+        max_y: max_y,
+        count_per_chunk: raw[at + 26u64],
+        vein_size: raw[at + 27u64],
+        triangle_peak: tri,
+        biome_filter: wire.get_i32_le(raw, at + 16u64),
+        salt: wire.get_u64_le(raw, at + 0u64),
+    })
+}
+
+priv fn mwgn_write_structure(mut out: [u8], at: u64, s: MwgnStructure) {
+    wire.put_u64_le(mut out, at + 0u64, s.asset_hash)
+    wire.put_u64_le(mut out, at + 8u64, s.salt)
+    wire.put_u32_le(mut out, at + 16u64, s.arena_off)
+    wire.put_u32_le(mut out, at + 20u64, s.arena_len)
+    wire.put_i32_le(mut out, at + 24u64, s.spacing_chunks)
+    wire.put_i32_le(mut out, at + 28u64, s.separation_chunks)
+    wire.put_i32_le(mut out, at + 32u64, s.biome_filter)
+    wire.put_u16_le(mut out, at + 36u64, i16_to_le_u16(s.y_offset))
+    out[at + 38u64] = mwgn_bool_u8(s.anchor_surface)
+    out[at + 39u64] = mwgn_bool_u8(s.skip_air)
+}
+
+priv fn mwgn_decode_structure_at(raw: [u8], at: u64) -> Option<MwgnStructure> {
+    let anchor: bool = match mwgn_decode_bool(raw[at + 38u64]) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let skip: bool = match mwgn_decode_bool(raw[at + 39u64]) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    .Some(MwgnStructure {
+        asset_hash: wire.get_u64_le(raw, at + 0u64),
+        arena_off: wire.get_u32_le(raw, at + 16u64),
+        arena_len: wire.get_u32_le(raw, at + 20u64),
+        spacing_chunks: wire.get_i32_le(raw, at + 24u64),
+        separation_chunks: wire.get_i32_le(raw, at + 28u64),
+        biome_filter: wire.get_i32_le(raw, at + 32u64),
+        y_offset: wire.get_u16_le(raw, at + 36u64).to_i16(),
+        anchor_surface: anchor,
+        skip_air: skip,
+        salt: wire.get_u64_le(raw, at + 8u64),
+    })
+}
+
+priv fn mwgn_verify_tables(raw: [u8], lay: MwgnLayout) -> Result<(), MwgnError> {
+    let dn: u64 = lay.counts.dims.to_u64()
+    if dn > 0u64 {
+        let prev_d: content.DimensionDef = match mwgn_decode_dim_at(raw, lay.dims_off) {
+            .Some(v) => v,
+            .None => return .Err(.InvalidRecord),
+        }
+        let i: u64 = 1u64
+        while i < dn {
+            let cur_d: content.DimensionDef = match mwgn_decode_dim_at(raw, lay.dims_off + i * MWGN_DIM_STRIDE) {
+                .Some(v) => v,
+                .None => return .Err(.InvalidRecord),
+            }
+            if mwgn_cmp_dim(prev_d, cur_d) == Ordering.Greater {
+                return .Err(.Unsorted)
+            }
+            prev_d = cur_d
+            i += 1u64
+        }
+    }
+
+    let bn: u64 = lay.counts.biomes.to_u64()
+    if bn > 0u64 {
+        let prev_b: noise.BiomeTarget = match mwgn_decode_biome_at(raw, lay.biomes_off) {
+            .Some(v) => v,
+            .None => return .Err(.InvalidRecord),
+        }
+        let i: u64 = 1u64
+        while i < bn {
+            let cur_b: noise.BiomeTarget = match mwgn_decode_biome_at(raw, lay.biomes_off + i * MWGN_BIOME_STRIDE) {
+                .Some(v) => v,
+                .None => return .Err(.InvalidRecord),
+            }
+            if mwgn_cmp_biome(prev_b, cur_b) == Ordering.Greater {
+                return .Err(.Unsorted)
+            }
+            prev_b = cur_b
+            i += 1u64
+        }
+    }
+
+    let on: u64 = lay.counts.ores.to_u64()
+    if on > 0u64 {
+        let prev_o: OreRule = match mwgn_decode_ore_at(raw, lay.ores_off) {
+            .Some(v) => v,
+            .None => return .Err(.InvalidRecord),
+        }
+        let i: u64 = 1u64
+        while i < on {
+            let cur_o: OreRule = match mwgn_decode_ore_at(raw, lay.ores_off + i * MWGN_ORE_STRIDE) {
+                .Some(v) => v,
+                .None => return .Err(.InvalidRecord),
+            }
+            if mwgn_cmp_ore(prev_o, cur_o) == Ordering.Greater {
+                return .Err(.Unsorted)
+            }
+            prev_o = cur_o
+            i += 1u64
+        }
+    }
+
+    let sn: u64 = lay.counts.structures.to_u64()
+    if sn > 0u64 {
+        let prev_s: MwgnStructure = match mwgn_decode_structure_at(raw, lay.structs_off) {
+            .Some(v) => v,
+            .None => return .Err(.InvalidRecord),
+        }
+        let i: u64 = 1u64
+        while i < sn {
+            let cur_s: MwgnStructure = match mwgn_decode_structure_at(raw, lay.structs_off + i * MWGN_STRUCTURE_STRIDE) {
+                .Some(v) => v,
+                .None => return .Err(.InvalidRecord),
+            }
+            if mwgn_cmp_structure(prev_s, cur_s) == Ordering.Greater {
+                return .Err(.Unsorted)
+            }
+            prev_s = cur_s
+            i += 1u64
+        }
+    }
+
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Public encode, verify, inspect, and zero-allocation read API
+// ---------------------------------------------------------------------------
+
+/// Finalizes `b` into a deterministic `MWGN` v1 byte blob with a 32-byte header,
+/// canonically sorted tables, and a trailing IEEE CRC-32 footer.
+///
+/// IEEE-754 `-0.0` is canonicalized to `+0.0` and all NaN payloads are canonicalized
+/// to `0x7FF8_0000_0000_0000` so output bytes stay identical across platforms.
+pub fn MwgnBuilder.finish(move b: MwgnBuilder) -> Vec<u8> {
+    let dn: u64 = b.dims.len()
+    let bn: u64 = b.biomes.len()
+    let on: u64 = b.ores.len()
+    let sn: u64 = b.structures.len()
+
+    if dn > 1u64 {
+        let sl = b.dims.items.slice_mut(0u64, dn)
+        std.slice.sort_by(mut sl, |a: content.DimensionDef, c: content.DimensionDef| -> Ordering {
+            mwgn_cmp_dim(a, c)
+        })
+    }
+    if bn > 1u64 {
+        let sl = b.biomes.items.slice_mut(0u64, bn)
+        std.slice.sort_by(mut sl, |a: noise.BiomeTarget, c: noise.BiomeTarget| -> Ordering {
+            mwgn_cmp_biome(a, c)
+        })
+    }
+    if on > 1u64 {
+        let sl = b.ores.items.slice_mut(0u64, on)
+        std.slice.sort_by(mut sl, |a: OreRule, c: OreRule| -> Ordering {
+            mwgn_cmp_ore(a, c)
+        })
+    }
+    if sn > 1u64 {
+        let sl = b.structures.items.slice_mut(0u64, sn)
+        std.slice.sort_by(mut sl, |a: MwgnStructure, c: MwgnStructure| -> Ordering {
+            mwgn_cmp_structure(a, c)
+        })
+    }
+
+    let footer_off: u64 = MWGN_HEADER_BYTES
+        + dn * MWGN_DIM_STRIDE
+        + bn * MWGN_BIOME_STRIDE
+        + on * MWGN_ORE_STRIDE
+        + sn * MWGN_STRUCTURE_STRIDE
+    let total: u64 = footer_off + MWGN_FOOTER_BYTES
+    let out: Vec<u8> = Vec.filled<u8>(total, 0u8)
+
+    let dst = out.items.slice_mut(0u64, total)
+    wire.put_u32_le(mut dst, 0u64, MWGN_MAGIC)
+    wire.put_u32_le(mut dst, 4u64, MWGN_VERSION)
+    wire.put_u32_le(mut dst, 8u64, dn.to_u32())
+    wire.put_u32_le(mut dst, 12u64, bn.to_u32())
+    wire.put_u32_le(mut dst, 16u64, on.to_u32())
+    wire.put_u32_le(mut dst, 20u64, sn.to_u32())
+    wire.put_u32_le(mut dst, 24u64, 0u32)
+    wire.put_u32_le(mut dst, 28u64, 0u32)
+
+    let off: u64 = MWGN_HEADER_BYTES
+    let i: u64 = 0u64
+    while i < dn {
+        mwgn_write_dim(mut dst, off, b.dims[i])
+        off += MWGN_DIM_STRIDE
+        i += 1u64
+    }
+    i = 0u64
+    while i < bn {
+        mwgn_write_biome(mut dst, off, b.biomes[i])
+        off += MWGN_BIOME_STRIDE
+        i += 1u64
+    }
+    i = 0u64
+    while i < on {
+        mwgn_write_ore(mut dst, off, b.ores[i])
+        off += MWGN_ORE_STRIDE
+        i += 1u64
+    }
+    i = 0u64
+    while i < sn {
+        mwgn_write_structure(mut dst, off, b.structures[i])
+        off += MWGN_STRUCTURE_STRIDE
+        i += 1u64
+    }
+
+    let crc: u32 = std.hash.crc32(out.items.slice(0u64, footer_off))
+    let fdst = out.items.slice_mut(footer_off, total)
+    wire.put_u32_le(mut fdst, 0u64, crc)
+    out
+}
+
+/// Validates an `MWGN` v1 blob in full: header framing, count bounds, exact byte length,
+/// trailing IEEE CRC-32 checksum, per-record invariants (padding, `YAnchor` tags, canonical
+/// booleans, and canonical `f64` bits), and canonical ascending sort order.
+///
+/// Performs zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn mwgn_verify(raw: [u8]) -> Result<(), MwgnError> {
+    let lay: MwgnLayout = match mwgn_parse_layout(raw) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let stored_crc: u32 = wire.get_u32_le(raw, lay.footer_off)
+    let actual_crc: u32 = std.hash.crc32(raw[0u64..lay.footer_off])
+    if stored_crc != actual_crc {
+        return .Err(.BadChecksum)
+    }
+    mwgn_verify_tables(raw, lay)
+}
+
+/// Returns the per-table record counts from an `MWGN` v1 buffer with valid header framing
+/// and exact byte length, or `.None` if malformed, truncated, oversized, or carrying
+/// trailing bytes. Does not recompute CRC-32; performs zero heap allocations.
+pub fn mwgn_count(raw: [u8]) -> Option<MwgnCounts> {
+    match mwgn_parse_layout(raw) {
+        .Ok(lay) => .Some(lay.counts),
+        .Err(_) => .None,
+    }
+}
+
+/// Decodes the 32-byte `MWGN` v1 header after checking framing, count bounds, and exact
+/// byte length, or `.None` on invalid input. Does not recompute CRC-32; performs zero
+/// heap allocations.
+pub fn mwgn_header(raw: [u8]) -> Option<MwgnHeader> {
+    match mwgn_parse_layout(raw) {
+        .Ok(lay) => .Some(MwgnHeader {
+            version: lay.version,
+            counts: lay.counts,
+            flags: lay.flags,
+        }),
+        .Err(_) => .None,
+    }
+}
+
+/// Reads the `content.DimensionDef` at sorted index `idx` from `raw` with zero heap
+/// allocations, returning `.None` if framing is invalid, `idx` is out of bounds, or
+/// the record contains non-zero padding or non-canonical `coord_scale` bits.
+pub fn mwgn_read_dim(raw: [u8], idx: u32) -> Option<content.DimensionDef> {
+    let lay: MwgnLayout = match mwgn_parse_layout(raw) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    if idx >= lay.counts.dims {
+        return .None
+    }
+    mwgn_decode_dim_at(raw, lay.dims_off + idx.to_u64() * MWGN_DIM_STRIDE)
+}
+
+/// Reads the `noise.BiomeTarget` at sorted index `idx` from `raw` with zero heap
+/// allocations, returning `.None` if framing is invalid, `idx` is out of bounds, or
+/// the record contains non-zero padding.
+pub fn mwgn_read_biome(raw: [u8], idx: u32) -> Option<noise.BiomeTarget> {
+    let lay: MwgnLayout = match mwgn_parse_layout(raw) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    if idx >= lay.counts.biomes {
+        return .None
+    }
+    mwgn_decode_biome_at(raw, lay.biomes_off + idx.to_u64() * MWGN_BIOME_STRIDE)
+}
+
+/// Reads the `OreRule` at sorted index `idx` from `raw` with zero heap allocations,
+/// returning `.None` if framing is invalid, `idx` is out of bounds, or the record
+/// contains invalid `YAnchor` tags, a non-canonical bool, or non-zero padding.
+pub fn mwgn_read_ore(raw: [u8], idx: u32) -> Option<OreRule> {
+    let lay: MwgnLayout = match mwgn_parse_layout(raw) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    if idx >= lay.counts.ores {
+        return .None
+    }
+    mwgn_decode_ore_at(raw, lay.ores_off + idx.to_u64() * MWGN_ORE_STRIDE)
+}
+
+/// Reads the `MwgnStructure` at sorted index `idx` from `raw` with zero heap
+/// allocations, returning `.None` if framing is invalid, `idx` is out of bounds, or
+/// the record contains a non-canonical bool.
+pub fn mwgn_read_structure(raw: [u8], idx: u32) -> Option<MwgnStructure> {
+    let lay: MwgnLayout = match mwgn_parse_layout(raw) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    if idx >= lay.counts.structures {
+        return .None
+    }
+    mwgn_decode_structure_at(raw, lay.structs_off + idx.to_u64() * MWGN_STRUCTURE_STRIDE)
+}

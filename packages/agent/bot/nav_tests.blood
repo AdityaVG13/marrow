@@ -1,0 +1,468 @@
+namespace bot
+
+priv fn nav_is_solid(grid: GotoGrid, wx: i32, wy: i32, wz: i32) -> bool {
+    let lx: i32 = wx - grid.ox
+    let ly: i32 = wy - grid.oy
+    let lz: i32 = wz - grid.oz
+    if lx < 0i32 || lx >= grid.sx.to_i32()
+        || ly < 0i32 || ly >= grid.sy.to_i32()
+        || lz < 0i32 || lz >= grid.sz.to_i32()
+    {
+        return true
+    }
+    grid.solid[ai.voxel_index(lx.to_u32(), ly.to_u32(), lz.to_u32(), grid.sx, grid.sz)] != 0u8
+}
+
+priv fn nav_fill_floor(mut solid: Vec<u8>, sx: u32, sz: u32, y: u32) {
+    let x: u32 = 0u32
+    while x < sx {
+        let z: u32 = 0u32
+        while z < sz {
+            set_solid(mut solid, sx, sz, x, y, z)
+            z += 1u32
+        }
+        x += 1u32
+    }
+}
+
+priv fn nav_step_voxel_bot(
+    mut ctrl: BotController,
+    grid: GotoGrid,
+    pose: BotPose,
+    tick: u64,
+    fly: bool,
+) -> (BotPose, VirtualInput) {
+    let vi: VirtualInput = step_tick(mut ctrl, pose, false, tick)
+    assert_vi_finite(vi)
+    let next: BotPose = pose
+    if vi.set_angles {
+        next.yaw = vi.yaw
+        next.pitch = vi.pitch
+    }
+    let cur_y: i32 = std.f64.floor(next.y).to_i32()
+    if vi.jump && (next.on_ground || fly) {
+        let cx: i32 = std.f64.floor(next.x).to_i32()
+        let cz: i32 = std.f64.floor(next.z).to_i32()
+        if !nav_is_solid(grid, cx, cur_y + 1i32, cz) {
+            next.y = (cur_y + 1i32).to_f64()
+            next.eye_y = next.y + 1.62f64
+            next.on_ground = false
+        }
+    }
+    if vi.forward {
+        let spd: f64 = if vi.sprint { 0.28f64 } else { 0.22f64 }
+        let dir: math.V3 = look_direction(next.yaw, 0.0f32)
+        let nx: f64 = next.x + dir.x.to_f64() * spd
+        let nz: f64 = next.z + dir.z.to_f64() * spd
+        let gx: i32 = std.f64.floor(nx).to_i32()
+        let gy: i32 = std.f64.floor(next.y).to_i32()
+        let gz: i32 = std.f64.floor(nz).to_i32()
+        if !nav_is_solid(grid, gx, gy, gz) {
+            next.x = nx
+            next.z = nz
+        }
+    }
+    if !fly {
+        // Gravity: settle straight down onto the nearest solid floor below (if any).
+        let fx: i32 = std.f64.floor(next.x).to_i32()
+        let fz: i32 = std.f64.floor(next.z).to_i32()
+        let fy: i32 = std.f64.floor(next.y).to_i32()
+        let landed: bool = nav_is_solid(grid, fx, fy - 1i32, fz)
+        if !landed && !vi.jump {
+            while fy > grid.oy && !nav_is_solid(grid, fx, fy - 1i32, fz) {
+                fy -= 1i32
+            }
+            next.y = fy.to_f64()
+            next.eye_y = next.y + 1.62f64
+            landed = nav_is_solid(grid, fx, fy - 1i32, fz)
+        }
+        next.on_ground = landed
+    } else {
+        next.on_ground = true
+    }
+    let vx: i32 = std.f64.floor(next.x).to_i32()
+    let vy: i32 = std.f64.floor(next.y).to_i32()
+    let vz: i32 = std.f64.floor(next.z).to_i32()
+    assert !nav_is_solid(grid, vx, vy, vz)
+    (next, vi)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_nav_plan_and_step(
+    mut ctrl: BotController,
+    grid: GotoGrid,
+    start: ai.BlockPos,
+    goal_ok: ai.BlockPos,
+    goal_bad: ai.BlockPos,
+    opts: GotoPlanOptions,
+    mut scratch: Vec<ai.BlockPos>,
+) -> u32 {
+    let pr: ai.PathResult = plan_goto(mut ctrl, grid, start, goal_ok, opts, mut scratch)
+    let out_bad: GotoPlanOutcome = enqueue_goto_goal(mut ctrl, grid, start, goal_bad, opts)
+    let out_ok: GotoPlanOutcome = enqueue_goto_goal(mut ctrl, grid, start, goal_ok, opts)
+    let pose: BotPose = bot_pose(
+        start.x.to_f64() + 0.5f64,
+        start.y.to_f64(),
+        start.z.to_f64() + 0.5f64,
+        0.0f32,
+        0.0f32,
+    )
+    let _: VirtualInput = step_tick(mut ctrl, pose, false, 1u64)
+    let rep: GotoPlanOutcome = replan_goto(mut ctrl, grid, start, goal_ok, opts)
+    let _: VirtualInput = step_tick(mut ctrl, pose, false, 2u64)
+    if pr.reached && out_bad.status == .Unreachable && out_ok.status == .Queued && rep.status == .Queued {
+        out_ok.job_id
+    } else {
+        0u32
+    }
+}
+
+test "nav_3d_wall_avoidance_and_live_replan" {
+    // 9x5x7 grid with solid floor at y=0 and 2-high dividing wall at x=4, z=0..5 (doorway at z=6).
+    let sx: u32 = 9u32
+    let sy: u32 = 5u32
+    let sz: u32 = 7u32
+    let solid: Vec<u8> = Vec.filled<u8>((sx * sy * sz).to_u64(), 0u8)
+    nav_fill_floor(mut solid, sx, sz, 0u32)
+    let z: u32 = 0u32
+    while z <= 5u32 {
+        set_solid(mut solid, sx, sz, 4u32, 1u32, z)
+        set_solid(mut solid, sx, sz, 4u32, 2u32, z)
+        z += 1u32
+    }
+
+    let grid: GotoGrid = goto_grid(0i32, 0i32, 0i32, sx, sy, sz, solid.view_of())
+    let ctrl: BotController = BotController.new()
+    let opts: GotoPlanOptions = GotoPlanOptions.default()
+    opts.sprint = true
+    opts.timeout_ticks = 400u32
+
+    let start: ai.BlockPos = ai.block_pos(1i32, 1i32, 1i32)
+    let goal: ai.BlockPos = ai.block_pos(7i32, 1i32, 1i32)
+    let out: GotoPlanOutcome = enqueue_goto_goal(mut ctrl, grid, start, goal, opts)
+    assert out.status == .Queued
+    assert out.job_id == 1u32
+    assert out.path.reached
+
+    let pose: BotPose = bot_pose(1.5f64, 1.0f64, 1.5f64, 0.0f32, 0.0f32)
+    let went_through_door: bool = false
+    let tick: u64 = 1u64
+    while tick <= 400u64 && !is_idle(ctrl) {
+        let (np, _): (BotPose, VirtualInput) = nav_step_voxel_bot(mut ctrl, grid, pose, tick, false)
+        pose = np
+        if tick == 1u64 {
+            assert active_goto_goal(ctrl) == .Some(goal)
+        }
+        if std.f64.floor(pose.x).to_i32() == 4i32 && std.f64.floor(pose.z).to_i32() == 6i32 {
+            went_through_door = true
+        }
+        tick += 1u64
+    }
+    assert went_through_door
+    let .Some(r1) = job_result(ctrl, out.job_id) else { assert false; return }
+    assert r1.state == .Succeeded
+
+    // Live replan: start heading back through z=6, then block z=6 and open z=0 instead.
+    let back_goal: ai.BlockPos = start
+    let out2: GotoPlanOutcome = enqueue_goto_from_pose(mut ctrl, grid, pose, back_goal, opts)
+    assert out2.status == .Queued
+    let (p1, _): (BotPose, VirtualInput) = nav_step_voxel_bot(mut ctrl, grid, pose, 500u64, false)
+    pose = p1
+
+    set_solid(mut solid, sx, sz, 4u32, 1u32, 6u32)
+    set_solid(mut solid, sx, sz, 4u32, 2u32, 6u32)
+    solid[ai.voxel_index(4u32, 1u32, 0u32, sx, sz)] = 0u8
+    solid[ai.voxel_index(4u32, 2u32, 0u32, sx, sz)] = 0u8
+    let grid2: GotoGrid = goto_grid(0i32, 0i32, 0i32, sx, sy, sz, solid.view_of())
+
+    let rep: GotoPlanOutcome = replan_goto_from_pose(mut ctrl, grid2, pose, back_goal, opts)
+    assert rep.status == .Queued
+    assert rep.job_id == out2.job_id
+
+    let went_north: bool = false
+    let t2: u64 = 501u64
+    while t2 <= 900u64 && !is_idle(ctrl) {
+        let (np, _): (BotPose, VirtualInput) = nav_step_voxel_bot(mut ctrl, grid2, pose, t2, false)
+        pose = np
+        if std.f64.floor(pose.x).to_i32() == 4i32 && std.f64.floor(pose.z).to_i32() == 0i32 {
+            went_north = true
+        }
+        t2 += 1u64
+    }
+    assert went_north
+    let .Some(r2) = job_result(ctrl, out2.job_id) else { assert false; return }
+    assert r2.state == .Succeeded
+}
+
+test "nav_stair_stepping_plus_one_jump_and_2_block_ledge_rejected" {
+    // 7x7x3 ascending staircase: x=1 y=0 floor, x=2 y=1 step, x=3 y=2 step, x=4..5 y=3 plateau.
+    let sx: u32 = 7u32
+    let sy: u32 = 7u32
+    let sz: u32 = 3u32
+    let solid: Vec<u8> = Vec.filled<u8>((sx * sy * sz).to_u64(), 0u8)
+    nav_fill_floor(mut solid, sx, sz, 0u32)
+    let z: u32 = 0u32
+    while z < sz {
+        set_solid(mut solid, sx, sz, 2u32, 1u32, z)
+        set_solid(mut solid, sx, sz, 3u32, 1u32, z)
+        set_solid(mut solid, sx, sz, 3u32, 2u32, z)
+        set_solid(mut solid, sx, sz, 4u32, 1u32, z)
+        set_solid(mut solid, sx, sz, 4u32, 2u32, z)
+        set_solid(mut solid, sx, sz, 4u32, 3u32, z)
+        set_solid(mut solid, sx, sz, 5u32, 1u32, z)
+        set_solid(mut solid, sx, sz, 5u32, 2u32, z)
+        set_solid(mut solid, sx, sz, 5u32, 3u32, z)
+        z += 1u32
+    }
+    let grid: GotoGrid = goto_grid(0i32, 0i32, 0i32, sx, sy, sz, solid.view_of())
+    let ctrl: BotController = BotController.new()
+    let opts: GotoPlanOptions = GotoPlanOptions.default()
+    opts.timeout_ticks = 300u32
+
+    let start: ai.BlockPos = ai.block_pos(0i32, 1i32, 1i32)
+    let goal: ai.BlockPos = ai.block_pos(5i32, 4i32, 1i32)
+    let planned: Vec<ai.BlockPos> = Vec.new<ai.BlockPos>()
+    let pr: ai.PathResult = plan_goto(mut ctrl, grid, start, goal, opts, mut planned)
+    assert pr.reached
+    let pi: u64 = 1u64
+    let step_ups: u32 = 0u32
+    while pi < planned.len() {
+        let dy: i32 = planned[pi].y - planned[pi - 1u64].y
+        assert dy <= 1i32 && dy >= 0i32
+        if dy == 1i32 { step_ups += 1u32 }
+        pi += 1u64
+    }
+    assert step_ups == 3u32
+
+    let out: GotoPlanOutcome = enqueue_goto_goal(mut ctrl, grid, start, goal, opts)
+    assert out.status == .Queued
+    let pose: BotPose = bot_pose(0.5f64, 1.0f64, 1.5f64, 0.0f32, 0.0f32)
+    let jumps_emitted: u32 = 0u32
+    let tick: u64 = 1u64
+    while tick <= 300u64 && !is_idle(ctrl) {
+        let (np, vi): (BotPose, VirtualInput) = nav_step_voxel_bot(mut ctrl, grid, pose, tick, false)
+        if vi.jump && pose.on_ground { jumps_emitted += 1u32 }
+        pose = np
+        tick += 1u64
+    }
+    assert jumps_emitted >= 3u32
+    assert std.f64.floor(pose.y).to_i32() == 4i32
+    let .Some(res) = job_result(ctrl, out.job_id) else { assert false; return }
+    assert res.state == .Succeeded
+
+    // Remove the intermediate step at x=2 so the rise from y=1 to y=3 is 2 blocks (unclimbable).
+    let rz: u32 = 0u32
+    while rz < sz {
+        solid[ai.voxel_index(2u32, 1u32, rz, sx, sz)] = 0u8
+        rz += 1u32
+    }
+    let broken_grid: GotoGrid = goto_grid(0i32, 0i32, 0i32, sx, sy, sz, solid.view_of())
+    let fail_out: GotoPlanOutcome = enqueue_goto_goal(mut ctrl, broken_grid, start, goal, opts)
+    assert fail_out.status == .Unreachable
+    assert fail_out.job_id == 0u32
+    assert is_idle(ctrl)
+}
+
+test "nav_gap_handling_shallow_trench_deep_chasm_bridge_and_fly" {
+    // 1. Shallow 1-block-deep trench at x=3 (floor at y=1, trench bottom at y=0).
+    let sx: u32 = 7u32
+    let sy: u32 = 7u32
+    let sz: u32 = 5u32
+    let solid: Vec<u8> = Vec.filled<u8>((sx * sy * sz).to_u64(), 0u8)
+    nav_fill_floor(mut solid, sx, sz, 0u32)
+    nav_fill_floor(mut solid, sx, sz, 1u32)
+    let z: u32 = 0u32
+    while z < sz {
+        solid[ai.voxel_index(3u32, 1u32, z, sx, sz)] = 0u8
+        z += 1u32
+    }
+    let trench_grid: GotoGrid = goto_grid(0i32, 0i32, 0i32, sx, sy, sz, solid.view_of())
+    let ctrl: BotController = BotController.new()
+    let start: ai.BlockPos = ai.block_pos(1i32, 2i32, 2i32)
+    let goal: ai.BlockPos = ai.block_pos(5i32, 2i32, 2i32)
+
+    // With max_drop = 0, the bot refuses to drop into the 1-block trench.
+    let no_drop: GotoPlanOptions = GotoPlanOptions.default()
+    no_drop.max_drop = 0u32
+    assert enqueue_goto_goal(mut ctrl, trench_grid, start, goal, no_drop).status == .Unreachable
+
+    // With max_drop = 1, the bot drops into the trench and climbs +1 back out.
+    let drop1: GotoPlanOptions = GotoPlanOptions.default()
+    drop1.max_drop = 1u32
+    drop1.timeout_ticks = 300u32
+    let out_trench: GotoPlanOutcome = enqueue_goto_goal(mut ctrl, trench_grid, start, goal, drop1)
+    assert out_trench.status == .Queued
+    let pose: BotPose = bot_pose(1.5f64, 2.0f64, 2.5f64, 0.0f32, 0.0f32)
+    let dipped: bool = false
+    let tick: u64 = 1u64
+    while tick <= 300u64 && !is_idle(ctrl) {
+        let (np, _): (BotPose, VirtualInput) = nav_step_voxel_bot(mut ctrl, trench_grid, pose, tick, false)
+        pose = np
+        if std.f64.floor(pose.y).to_i32() == 1i32 { dipped = true }
+        tick += 1u64
+    }
+    assert dipped
+    assert std.f64.floor(pose.y).to_i32() == 2i32
+    let .Some(rt) = job_result(ctrl, out_trench.job_id) else { assert false; return }
+    assert rt.state == .Succeeded
+
+    // 2. Deep void chasm at x=3 (deck at y=4, bottom at y=0 -> 4-block drop > max_drop=3).
+    let chasm: Vec<u8> = Vec.filled<u8>((sx * sy * sz).to_u64(), 0u8)
+    nav_fill_floor(mut chasm, sx, sz, 0u32)
+    nav_fill_floor(mut chasm, sx, sz, 4u32)
+    z = 0u32
+    while z < sz {
+        chasm[ai.voxel_index(3u32, 4u32, z, sx, sz)] = 0u8
+        z += 1u32
+    }
+    let chasm_grid: GotoGrid = goto_grid(0i32, 0i32, 0i32, sx, sy, sz, chasm.view_of())
+    let hs: ai.BlockPos = ai.block_pos(1i32, 5i32, 2i32)
+    let hg: ai.BlockPos = ai.block_pos(5i32, 5i32, 2i32)
+    let def_opts: GotoPlanOptions = GotoPlanOptions.default()
+    assert enqueue_goto_goal(mut ctrl, chasm_grid, hs, hg, def_opts).status == .Unreachable
+
+    // Flying mode crosses the void chasm directly.
+    let fly_opts: GotoPlanOptions = GotoPlanOptions.default()
+    fly_opts.fly = true
+    let out_fly: GotoPlanOutcome = enqueue_goto_goal(mut ctrl, chasm_grid, hs, hg, fly_opts)
+    assert out_fly.status == .Queued
+    cancel_all(mut ctrl)
+
+    // Adding a single-block bridge at z=4 lets grounded navigation detour safely over it.
+    set_solid(mut chasm, sx, sz, 3u32, 4u32, 4u32)
+    let bridge_grid: GotoGrid = goto_grid(0i32, 0i32, 0i32, sx, sy, sz, chasm.view_of())
+    let out_bridge: GotoPlanOutcome = enqueue_goto_goal(mut ctrl, bridge_grid, hs, hg, def_opts)
+    assert out_bridge.status == .Queued
+    let bp: BotPose = bot_pose(1.5f64, 5.0f64, 2.5f64, 0.0f32, 0.0f32)
+    let used_bridge: bool = false
+    let bt: u64 = 1u64
+    while bt <= 400u64 && !is_idle(ctrl) {
+        let (np, _): (BotPose, VirtualInput) = nav_step_voxel_bot(mut ctrl, bridge_grid, bp, bt, false)
+        bp = np
+        assert std.f64.floor(bp.y).to_i32() == 5i32
+        if std.f64.floor(bp.x).to_i32() == 3i32 && std.f64.floor(bp.z).to_i32() == 4i32 {
+            used_bridge = true
+        }
+        bt += 1u64
+    }
+    assert used_bridge
+    let .Some(rb) = job_result(ctrl, out_bridge.job_id) else { assert false; return }
+    assert rb.state == .Succeeded
+
+    // 3. Safe cliff drop of 2 blocks (y=5 -> y=3) succeeds with max_drop=3.
+    let cliff: Vec<u8> = Vec.filled<u8>((sx * sy * sz).to_u64(), 0u8)
+    let cx: u32 = 0u32
+    while cx < sx {
+        let cz: u32 = 0u32
+        while cz < sz {
+            let fy: u32 = if cx < 3u32 { 4u32 } else { 2u32 }
+            set_solid(mut cliff, sx, sz, cx, fy, cz)
+            cz += 1u32
+        }
+        cx += 1u32
+    }
+    let cliff_grid: GotoGrid = goto_grid(0i32, 0i32, 0i32, sx, sy, sz, cliff.view_of())
+    let out_cliff: GotoPlanOutcome = enqueue_goto_goal(
+        mut ctrl,
+        cliff_grid,
+        ai.block_pos(1i32, 5i32, 2i32),
+        ai.block_pos(5i32, 3i32, 2i32),
+        def_opts,
+    )
+    assert out_cliff.status == .Queued
+    let cp: BotPose = bot_pose(1.5f64, 5.0f64, 2.5f64, 0.0f32, 0.0f32)
+    let ct: u64 = 1u64
+    while ct <= 300u64 && !is_idle(ctrl) {
+        let (np, _): (BotPose, VirtualInput) = nav_step_voxel_bot(mut ctrl, cliff_grid, cp, ct, false)
+        cp = np
+        ct += 1u64
+    }
+    assert std.f64.floor(cp.y).to_i32() == 3i32
+    let .Some(rc) = job_result(ctrl, out_cliff.job_id) else { assert false; return }
+    assert rc.state == .Succeeded
+}
+
+test "nav_unreachable_exhausted_invalid_pose_queue_full_and_zero_alloc_budget" {
+    let sx: u32 = 8u32
+    let sy: u32 = 4u32
+    let sz: u32 = 8u32
+    let solid: Vec<u8> = Vec.filled<u8>((sx * sy * sz).to_u64(), 0u8)
+    nav_fill_floor(mut solid, sx, sz, 0u32)
+    // Seal off corner (6, 1, 6) with 2-high walls on (5,6), (6,5), (5,7), (7,5), (7,7).
+    let wz: u32 = 5u32
+    while wz <= 7u32 {
+        set_solid(mut solid, sx, sz, 5u32, 1u32, wz)
+        set_solid(mut solid, sx, sz, 5u32, 2u32, wz)
+        wz += 1u32
+    }
+    let wx: u32 = 5u32
+    while wx <= 7u32 {
+        set_solid(mut solid, sx, sz, wx, 1u32, 5u32)
+        set_solid(mut solid, sx, sz, wx, 2u32, 5u32)
+        wx += 1u32
+    }
+    let grid: GotoGrid = goto_grid(0i32, 0i32, 0i32, sx, sy, sz, solid.view_of())
+    let ctrl: BotController = BotController.new()
+    let opts: GotoPlanOptions = GotoPlanOptions.default()
+    let start: ai.BlockPos = ai.block_pos(1i32, 1i32, 1i32)
+
+    // Sealed room -> Unreachable, solid goal -> Unreachable, solid/OOB start -> Unreachable.
+    assert enqueue_goto_goal(mut ctrl, grid, start, ai.block_pos(6i32, 1i32, 6i32), opts).status == .Unreachable
+    assert enqueue_goto_goal(mut ctrl, grid, start, ai.block_pos(5i32, 1i32, 6i32), opts).status == .Unreachable
+    assert enqueue_goto_goal(mut ctrl, grid, ai.block_pos(5i32, 1i32, 6i32), start, opts).status == .Unreachable
+    assert enqueue_goto_goal(mut ctrl, grid, ai.block_pos(-1i32, 1i32, 1i32), start, opts).status == .Unreachable
+    assert is_idle(ctrl)
+
+    // Tiny expansion budget -> Exhausted.
+    let tight: GotoPlanOptions = GotoPlanOptions.default()
+    tight.max_expansions = 1u32
+    let exh: GotoPlanOutcome = enqueue_goto_goal(mut ctrl, grid, start, ai.block_pos(4i32, 1i32, 4i32), tight)
+    assert exh.status == .Exhausted
+    assert exh.job_id == 0u32
+    assert is_idle(ctrl)
+
+    // Non-finite and out-of-i32 poses -> InvalidPose.
+    let bad_nan: BotPose = bot_pose(std.f64.NAN, 1.0f64, 1.0f64, 0.0f32, 0.0f32)
+    let bad_big: BotPose = bot_pose(1.0e12f64, 1.0f64, 1.0f64, 0.0f32, 0.0f32)
+    assert enqueue_goto_from_pose(mut ctrl, grid, bad_nan, start, opts).status == .InvalidPose
+    assert enqueue_goto_from_pose(mut ctrl, grid, bad_big, start, opts).status == .InvalidPose
+
+    // Replan with no active Goto returns QueueFull.
+    assert replan_goto(mut ctrl, grid, start, start, opts).status == .QueueFull
+
+    // Failed replan keeps active waypoints intact.
+    let ok_out: GotoPlanOutcome = enqueue_goto_goal(mut ctrl, grid, start, ai.block_pos(3i32, 1i32, 3i32), opts)
+    assert ok_out.status == .Queued
+    let _: VirtualInput = step_tick(mut ctrl, bot_pose(1.5f64, 1.0f64, 1.5f64, 0.0f32, 0.0f32), false, 1u64)
+    let prev_len: u64 = ctrl.waypoints.len()
+    assert replan_goto(mut ctrl, grid, start, ai.block_pos(6i32, 1i32, 6i32), opts).status == .Unreachable
+    assert ctrl.waypoints.len() == prev_len
+    cancel_all(mut ctrl)
+
+    // Full queue rejects without planning.
+    let fi: u64 = 0u64
+    while fi < MAX_QUEUED_JOBS {
+        assert enqueue_move(mut ctrl, false, false, false, false, false, false, false, 1u32) != 0u32
+        fi += 1u64
+    }
+    let full_out: GotoPlanOutcome = enqueue_goto_goal(mut ctrl, grid, start, start, opts)
+    assert full_out.status == .QueueFull
+    assert full_out.job_id == 0u32
+    assert full_out.path.expansions == 0u32
+    cancel_all(mut ctrl)
+
+    // Zero-allocation budget after reserve_pathfinder.
+    let bctrl: BotController = BotController.new()
+    reserve_pathfinder(mut bctrl, (sx * sy * sz).to_u64(), 64u64)
+    let scratch: Vec<ai.BlockPos> = Vec.with_capacity<ai.BlockPos>(64u64)
+    let jid: u32 = zero_alloc_nav_plan_and_step(
+        mut bctrl,
+        grid,
+        start,
+        ai.block_pos(3i32, 1i32, 3i32),
+        ai.block_pos(6i32, 1i32, 6i32),
+        opts,
+        mut scratch,
+    )
+    assert jid == 1u32
+}

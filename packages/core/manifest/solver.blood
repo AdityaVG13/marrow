@@ -57,6 +57,10 @@ priv fn heap_pop(mut heap: Vec<u32>, mods: Vec<ModManifest>) -> Option<u32> {
     .Some(top)
 }
 
+/// Deprecated: use `solve_pack_v2` for SemVer constraint resolution, `breaks`,
+/// `provides`, `optional_deps`, Minecraft version compatibility, hook capability
+/// gates, and `marrow.lock` v2 emission. Kept as a Wave 1 compatibility wrapper.
+///
 /// Computes a deterministic lexicographic Kahn topological ordering of `mods`.
 ///
 /// Dependencies always precede the mods that require them, and ties among ready
@@ -69,6 +73,8 @@ pub fn solve_topo(mods: Vec<ModManifest>, allow_host_caps: bool) -> Vec<u32> fai
     solve_topo_with_allow_caps(mods, allowed)?
 }
 
+/// Deprecated: use `solve_pack_v2` instead. Kept as a Wave 1 compatibility wrapper.
+///
 /// Computes a deterministic lexicographic Kahn topological ordering of `mods`,
 /// authorizing only the privileged host capability bits present in `root_allow_caps`.
 ///
@@ -217,4 +223,825 @@ pub fn check_package_dag(names: Vec<str>, tiers: [u32], dep_edges: Vec<(u32, u32
         return false
     }
     find_dag_violation(names, tiers, dep_edges).is_none()
+}
+
+/// Detailed error returned by `solve_pack_v2` and `verify_lockfile_v2`.
+@derive(Eq)
+pub enum SolveError {
+    /// A manifest is missing a required non-empty field (`id` or `version`).
+    MissingField {
+        /// Zero-based index of the offending manifest in the input list.
+        mod_idx: u32
+        /// Name of the missing required field.
+        field: str
+    }
+    /// A manifest contains invalid syntax, unsafe identifiers, invalid SemVer
+    /// syntax, duplicate/overlapping dependency lists, or unassigned hook bits.
+    InvalidManifest {
+        /// Zero-based index of the offending manifest in the input list.
+        mod_idx: u32
+        /// Short description of the validation failure.
+        detail: str
+    }
+    /// Two manifests share the same package identifier and SemVer precedence.
+    DuplicateId {
+        /// Zero-based index of the duplicate manifest in the input list.
+        mod_idx: u32
+        /// Duplicate package identifier.
+        mod_id: str
+    }
+    /// A manifest declares unassigned capability bits outside `CAP_VALID_MASK`.
+    UnknownCap {
+        /// Identifier of the offending manifest.
+        mod_id: str
+        /// Bitmask of unassigned capability bits.
+        unknown_mask: u64
+    }
+    /// A manifest requests privileged host capabilities (`.Fs`, `.NetRaw`,
+    /// `.Process`) absent from `allowed_caps_default`.
+    HostCapDenied {
+        /// Identifier of the offending manifest.
+        mod_id: str
+        /// Bitmask of denied host capability bits.
+        denied_mask: u64
+    }
+    /// A manifest subscribes to a hook whose required capability is missing from `caps`.
+    MissingHookCap {
+        /// Identifier of the offending mod.
+        mod_id: str
+        /// Canonical dot-free hook name (for example `"Hud2d"`).
+        hook_name: str
+        /// Dot-free missing capability name or comma-separated names (for example `"Hud"`).
+        required_cap: str
+    }
+    /// No release of `mod_id` declares compatibility with `mc_code`.
+    McVersionMismatch {
+        /// Identifier of the incompatible mod.
+        mod_id: str
+        /// Requested Minecraft target version (for example `"1.21.1"`).
+        mc_code: str
+        /// Comma-separated list of Minecraft versions declared by the mod.
+        supported: str
+    }
+    /// The caller passed a Minecraft target outside Marrow's supported set
+    /// (`"1.7.10"`, `"1.21.1"`, `"26.1.2"`).
+    UnsupportedMcVersion {
+        /// Rejected Minecraft target string.
+        mc_code: str
+    }
+    /// Active packages conflict via a `breaks` constraint.
+    BreaksConflict {
+        /// Human-readable conflict explanation from `semver.resolve`.
+        detail: str
+    }
+    /// A required dependency is missing or has unsatisfiable SemVer constraints.
+    VersionConflict {
+        /// Human-readable conflict explanation from `semver.resolve`.
+        detail: str
+    }
+    /// The dependency graph contains an unavoidable directed cycle.
+    Cycle {
+        /// Human-readable cycle explanation from `semver.resolve`.
+        detail: str
+    }
+    /// A requested virtual `provides` alias resolves to more than one provider.
+    AmbiguousProvides {
+        /// Ambiguous virtual alias token.
+        alias: str
+        /// First provider identifier in sorted order.
+        first_provider: str
+        /// Second provider identifier in sorted order.
+        second_provider: str
+    }
+    /// `semver.resolve` hit its backtracking search step limit.
+    StepLimit {
+        /// Human-readable step-limit explanation from `semver.resolve`.
+        detail: str
+    }
+    /// An emitted or supplied `marrow.lock` v2 document failed verification.
+    LockfileInvalid {
+        /// Short description of the lockfile mismatch or parse failure.
+        detail: str
+    }
+}
+
+/// Deterministic resolution output returned by `solve_pack_v2`.
+pub struct ResolvedPackV2 {
+    /// Zero-based indices into the input `mods` vector in topological order (dependencies first).
+    pub order: Vec<u32>
+    /// Locked package records in exact topological `order`.
+    pub entries: Vec<LockEntryV2>
+    /// Serialized and round-trip verified `marrow.lock` v2 text.
+    pub lockfile: str
+    /// Union of all assigned capability bits across the resolved packages.
+    pub union_caps_mask: u64
+    /// Union of all assigned hook bits across the resolved packages.
+    pub union_hooks_mask: u64
+    /// Validated Minecraft target version used during resolution.
+    pub mc_code: str
+}
+
+/// Formats a `SolveError` as a concise single-line diagnostic string.
+pub fn format_solve_error(err: SolveError) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    match err {
+        SolveError.MissingField { mod_idx, field } => {
+            b.push_str("mod[")
+            push_dec_u64(mut b, mod_idx.to_u64())
+            b.push_str("]: missing required field '")
+            b.push_str(field)
+            b.push_byte('\'')
+        },
+        SolveError.InvalidManifest { mod_idx, detail } => {
+            b.push_str("mod[")
+            push_dec_u64(mut b, mod_idx.to_u64())
+            b.push_str("]: invalid manifest: ")
+            b.push_str(detail)
+        },
+        SolveError.DuplicateId { mod_idx, mod_id } => {
+            b.push_str("mod[")
+            push_dec_u64(mut b, mod_idx.to_u64())
+            b.push_str("]: duplicate package '")
+            b.push_str(mod_id)
+            b.push_byte('\'')
+        },
+        SolveError.UnknownCap { mod_id, unknown_mask } => {
+            b.push_str("mod '")
+            b.push_str(mod_id)
+            b.push_str("': unknown capability bits ")
+            push_hex_u64(mut b, unknown_mask)
+        },
+        SolveError.HostCapDenied { mod_id, denied_mask } => {
+            b.push_str("mod '")
+            b.push_str(mod_id)
+            b.push_str("': host capability denied ")
+            b.push_str(format_caps(denied_mask))
+        },
+        SolveError.MissingHookCap { mod_id, hook_name, required_cap } => {
+            b.push_str("mod '")
+            b.push_str(mod_id)
+            b.push_str("': hook '")
+            b.push_str(hook_name)
+            b.push_str("' requires capability '")
+            b.push_str(required_cap)
+            b.push_byte('\'')
+        },
+        SolveError.McVersionMismatch { mod_id, mc_code, supported } => {
+            b.push_str("mod '")
+            b.push_str(mod_id)
+            b.push_str("': incompatible with Minecraft ")
+            b.push_str(mc_code)
+            b.push_str(" (supports: [")
+            b.push_str(supported)
+            b.push_str("])")
+        },
+        SolveError.UnsupportedMcVersion { mc_code } => {
+            b.push_str("unsupported Minecraft version '")
+            b.push_str(mc_code)
+            b.push_str("' (expected 1.7.10, 1.21.1, or 26.1.2)")
+        },
+        SolveError.BreaksConflict { detail } => {
+            b.push_str("breaks conflict: ")
+            b.push_str(detail)
+        },
+        SolveError.VersionConflict { detail } => {
+            b.push_str("version conflict: ")
+            b.push_str(detail)
+        },
+        SolveError.Cycle { detail } => {
+            b.push_str("dependency cycle: ")
+            b.push_str(detail)
+        },
+        SolveError.AmbiguousProvides { alias, first_provider, second_provider } => {
+            b.push_str("ambiguous provides alias '")
+            b.push_str(alias)
+            b.push_str("' provided by '")
+            b.push_str(first_provider)
+            b.push_str("' and '")
+            b.push_str(second_provider)
+            b.push_byte('\'')
+        },
+        SolveError.StepLimit { detail } => {
+            b.push_str("resolver step limit: ")
+            b.push_str(detail)
+        },
+        SolveError.LockfileInvalid { detail } => {
+            b.push_str("invalid lockfile v2: ")
+            b.push_str(detail)
+        },
+    }
+    finish_utf8(b)
+}
+
+/// Returns `true` when `mc_code` is one of Marrow's supported Minecraft targets
+/// (`"1.7.10"`, `"1.21.1"`, or `"26.1.2"`).
+pub fn is_supported_mc_version(mc_code: str) -> bool {
+    mc_code == "1.7.10" || mc_code == "1.21.1" || mc_code == "26.1.2"
+}
+
+priv fn to_semver_kind(kind: PkgKind) -> semver.PkgKind {
+    match kind {
+        PkgKind.Mod => semver.PkgKind.Mod,
+        PkgKind.Library => semver.PkgKind.Library,
+        PkgKind.Kit => semver.PkgKind.Kit,
+        PkgKind.Pack => semver.PkgKind.Pack,
+    }
+}
+
+priv fn has_range_operator(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        if c == '*' || c == 'x' || c == 'X' || c == '^' || c == '~' || c == '=' || c == '>' || c == '<' || c == ',' || c == '|' {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn mc_entry_matches(entry: str, mc_code: str, mc_ver: semver.Version) -> bool {
+    if entry == mc_code {
+        return true
+    }
+    if entry.len() == 0u64 || !has_range_operator(entry) {
+        return false
+    }
+    let parsed: Result<semver.VersionReq, semver.SemverError> = try semver.parse_req(entry)
+    match parsed {
+        .Ok { value } => semver.matches(value, mc_ver),
+        .Err { .. } => false,
+    }
+}
+
+priv fn mod_supports_mc(m: ModManifest, mc_code: str, mc_ver: semver.Version) -> bool {
+    let i: u64 = 0u64
+    while i < m.mc.len() {
+        if mc_entry_matches(m.mc[i], mc_code, mc_ver) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn join_str_csv(xs: Vec<str>) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if i > 0u64 {
+            b.push_str(", ")
+        }
+        b.push_str(xs[i])
+        i += 1u64
+    }
+    finish_utf8(b)
+}
+
+priv fn sort_strings_asc(mut xs: Vec<str>) {
+    let n: u64 = xs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j: u64 = i
+        while j > 0u64 && str_lt(xs[j], xs[j - 1u64]) {
+            let tmp: str = xs[j].clone()
+            xs[j] = xs[j - 1u64].clone()
+            xs[j - 1u64] = tmp
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn parse_req_v2(raw: str, mod_idx: u32) -> Result<semver.VersionReq, SolveError> {
+    try {
+        .Ok(semver.parse_req(raw)?)
+    } catch {
+        _ => .Err(SolveError.InvalidManifest { mod_idx: mod_idx, detail: "invalid SemVer requirement" }),
+    }
+}
+
+priv fn parse_ver_v2(raw: str, mod_idx: u32) -> Result<semver.Version, SolveError> {
+    try {
+        .Ok(semver.parse_version(raw)?)
+    } catch {
+        _ => .Err(SolveError.InvalidManifest { mod_idx: mod_idx, detail: "invalid SemVer version" }),
+    }
+}
+
+priv fn resolve_dep_target(
+    target: str,
+    real_ids: Set<str>,
+    alias_to_idx: Map<str, u32>,
+    alias_providers: Vec<Vec<str>>,
+) -> Result<str, SolveError> {
+    if real_ids.contains(target) {
+        return .Ok(target.clone())
+    }
+    match alias_to_idx.lookup(target) {
+        .Some(aidx) => {
+            let provs: Vec<str> = alias_providers[aidx.to_u64()]
+            if provs.len() == 1u64 {
+                .Ok(provs[0u64].clone())
+            } else if provs.len() > 1u64 {
+                .Err(SolveError.AmbiguousProvides {
+                    alias: target.clone()
+                    first_provider: provs[0u64].clone()
+                    second_provider: provs[1u64].clone()
+                })
+            } else {
+                .Ok(target.clone())
+            }
+        },
+        .None => .Ok(target.clone()),
+    }
+}
+
+priv fn check_manifest_v2(m: ModManifest, mod_idx: u32) -> Result<(), SolveError> {
+    if m.id.len() == 0u64 {
+        return .Err(SolveError.MissingField { mod_idx: mod_idx, field: "id" })
+    }
+    if m.version.len() == 0u64 {
+        return .Err(SolveError.MissingField { mod_idx: mod_idx, field: "version" })
+    }
+    let val_res: Result<(), SolveError> = try {
+        validate_dep_reqs(m)?
+        .Ok(())
+    } catch {
+        _ => .Err(SolveError.InvalidManifest {
+            mod_idx: mod_idx
+            detail: "unsafe id, invalid SemVer version/req, or duplicate/overlapping deps"
+        }),
+    }
+    match val_res {
+        .Ok { value } => {
+            let _ok: () = value
+        },
+        .Err { error } => return .Err(error),
+    }
+    if m.provides.len() > 0u64 {
+        let seen_p: Set<str> = Set.new<str>()
+        let pi: u64 = 0u64
+        while pi < m.provides.len() {
+            let tok: str = m.provides[pi]
+            if !is_safe_pkg_id(tok) {
+                return .Err(SolveError.InvalidManifest {
+                    mod_idx: mod_idx
+                    detail: "provides alias is empty or unsafe"
+                })
+            }
+            if tok == m.id {
+                return .Err(SolveError.InvalidManifest {
+                    mod_idx: mod_idx
+                    detail: "provides alias must not duplicate package id"
+                })
+            }
+            if seen_p.contains(tok) {
+                return .Err(SolveError.InvalidManifest {
+                    mod_idx: mod_idx
+                    detail: "duplicate provides alias"
+                })
+            }
+            let _ins: bool = seen_p.insert(tok.clone())
+            pi += 1u64
+        }
+    }
+    let unk_caps: u64 = m.caps_mask & (~CAP_VALID_MASK)
+    if unk_caps != 0u64 {
+        return .Err(SolveError.UnknownCap { mod_id: m.id.clone(), unknown_mask: unk_caps })
+    }
+    if has_unknown_hooks(m.hooks_mask) {
+        return .Err(SolveError.InvalidManifest {
+            mod_idx: mod_idx
+            detail: "hooks_mask contains unassigned hook bits"
+        })
+    }
+    .Ok(())
+}
+
+priv fn check_cap_gate_v2(m: ModManifest, allowed_host: u64) -> Result<(), SolveError> {
+    let denied_host: u64 = (m.caps_mask & CAP_HOST_MASK) & (~allowed_host)
+    if denied_host != 0u64 {
+        return .Err(SolveError.HostCapDenied { mod_id: m.id.clone(), denied_mask: denied_host })
+    }
+    let bit: u32 = 0u32
+    while bit < HOOK_COUNT {
+        let hmask: u64 = 1u64 << bit.to_u64()
+        if (m.hooks_mask & hmask) != 0u64 {
+            let req: u64 = hook_required_caps(bit)
+            let missing: u64 = req & (~m.caps_mask)
+            if missing != 0u64 {
+                return .Err(SolveError.MissingHookCap {
+                    mod_id: m.id.clone()
+                    hook_name: hook_name(bit)
+                    required_cap: format_cap_names_csv(missing)
+                })
+            }
+        }
+        bit += 1u32
+    }
+    .Ok(())
+}
+
+priv fn verify_lockfile_entries_eq(lockfile_src: str, expected: Vec<LockEntryV2>) -> Result<(), SolveError> {
+    let parsed: Vec<LockEntryV2> = try {
+        parse_lockfile_v2(lockfile_src)?
+    } catch {
+        _ => return .Err(SolveError.LockfileInvalid { detail: "failed to parse marrow.lock v2" }),
+    }
+    if parsed.len() != expected.len() {
+        return .Err(SolveError.LockfileInvalid { detail: "entry count mismatch" })
+    }
+    let i: u64 = 0u64
+    while i < parsed.len() {
+        let a: LockEntryV2 = parsed[i]
+        let b: LockEntryV2 = expected[i]
+        if a.id != b.id || a.version != b.version || a.kind != b.kind || a.caps_mask != b.caps_mask || a.hooks_mask != b.hooks_mask {
+            return .Err(SolveError.LockfileInvalid { detail: "entry metadata mismatch" })
+        }
+        if a.blake3_hex.len() != b.blake3_hex.len() {
+            return .Err(SolveError.LockfileInvalid { detail: "entry blake3_hex length mismatch" })
+        }
+        if a.blake3_hex.len() > 0u64 && !std.crypto.ct_eq(a.blake3_hex, b.blake3_hex) {
+            return .Err(SolveError.LockfileInvalid { detail: "entry blake3_hex digest mismatch" })
+        }
+        if a.deps.len() != b.deps.len() {
+            return .Err(SolveError.LockfileInvalid { detail: "entry dependency count mismatch" })
+        }
+        let d: u64 = 0u64
+        while d < a.deps.len() {
+            if a.deps[d] != b.deps[d] {
+                return .Err(SolveError.LockfileInvalid { detail: "entry dependency mismatch" })
+            }
+            d += 1u64
+        }
+        i += 1u64
+    }
+    .Ok(())
+}
+
+/// Verifies that `lockfile_src` parses as a valid `marrow.lock` v2 document and
+/// matches `resolved.entries` in exact slot order, metadata, dependencies, and digests.
+pub fn verify_lockfile_v2(lockfile_src: str, resolved: ResolvedPackV2) -> Result<(), SolveError> {
+    verify_lockfile_entries_eq(lockfile_src, resolved.entries)
+}
+
+/// Resolves `mods` for Minecraft target `mc_code` using `semver.resolve`, enforcing
+/// SemVer constraints, `breaks`, `provides` virtual aliases, `optional_deps`,
+/// Minecraft version compatibility (`"1.7.10"`, `"1.21.1"`, `"26.1.2"`), and the
+/// per-hook Cap Gate (`hook_required_caps`).
+///
+/// Engine capabilities (`CAP_ENGINE_MASK`) are enforced per mod via the hook Cap
+/// Gate and lexical `provide` sandboxes. Privileged host capabilities
+/// (`CAP_HOST_MASK`: `.Fs`, `.NetRaw`, `.Process`) are denied unless enabled in
+/// `allowed_caps_default` (each manifest's own `allow_caps` field is ignored).
+/// Produces a deterministic topological ordering and emits plus round-trip verifies
+/// a canonical `marrow.lock` v2 string.
+pub fn solve_pack_v2(mods: Vec<ModManifest>, mc_code: str, allowed_caps_default: u64) -> Result<ResolvedPackV2, SolveError> {
+    if !is_supported_mc_version(mc_code) {
+        return .Err(SolveError.UnsupportedMcVersion { mc_code: mc_code.clone() })
+    }
+    let mc_ver: semver.Version = match parse_ver_v2(mc_code, 0u32) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(error),
+    }
+    let n: u64 = mods.len()
+
+    let versions: Vec<semver.Version> = Vec.with_capacity<semver.Version>(n)
+    let i: u64 = 0u64
+    while i < n {
+        match check_manifest_v2(mods[i], i.to_u32()) {
+            .Ok { value } => {
+                let _ok: () = value
+            },
+            .Err { error } => return .Err(error),
+        }
+        let ver: semver.Version = match parse_ver_v2(mods[i].version, i.to_u32()) {
+            .Ok { value } => move value,
+            .Err { error } => return .Err(error),
+        }
+        let j: u64 = 0u64
+        while j < i {
+            if mods[j].id == mods[i].id && semver.equal_precedence(versions[j], ver) {
+                return .Err(SolveError.DuplicateId {
+                    mod_idx: i.to_u32()
+                    mod_id: mods[i].id.clone()
+                })
+            }
+            j += 1u64
+        }
+        versions.push(move ver)
+        i += 1u64
+    }
+
+    if n == 0u64 {
+        let empty_entries: Vec<LockEntryV2> = []
+        let empty_lock: str = encode_lockfile_v2(empty_entries)
+        match verify_lockfile_entries_eq(empty_lock, empty_entries) {
+            .Ok { value } => {
+                let _ok: () = value
+            },
+            .Err { error } => return .Err(error),
+        }
+        return .Ok(ResolvedPackV2 {
+            order: []
+            entries: move empty_entries
+            lockfile: empty_lock
+            union_caps_mask: 0u64
+            union_hooks_mask: 0u64
+            mc_code: mc_code.clone()
+        })
+    }
+
+    // Track distinct package IDs and enforce Minecraft target compatibility.
+    let all_ids: Vec<str> = []
+    let seen_ids: Set<str> = Set.new<str>()
+    let id_first_idx: Map<str, u32> = Map.new<str, u32>()
+    let compat_ids: Set<str> = Set.new<str>()
+    let compat_indices: Vec<u32> = []
+
+    let k: u64 = 0u64
+    while k < n {
+        let mid: str = mods[k].id
+        if !seen_ids.contains(mid) {
+            let _ins: bool = seen_ids.insert(mid.clone())
+            id_first_idx.insert(mid.clone(), k.to_u32())
+            all_ids.push(mid.clone())
+        }
+        if mod_supports_mc(mods[k], mc_code, mc_ver) {
+            let _ins_c: bool = compat_ids.insert(mid.clone())
+            compat_indices.push(k.to_u32())
+        }
+        k += 1u64
+    }
+
+    sort_strings_asc(mut all_ids)
+    let ai: u64 = 0u64
+    while ai < all_ids.len() {
+        let pid: str = all_ids[ai]
+        if !compat_ids.contains(pid) {
+            let first_i: u64 = match id_first_idx.lookup(pid) {
+                .Some(idx) => idx.to_u64(),
+                .None => 0u64,
+            }
+            return .Err(SolveError.McVersionMismatch {
+                mod_id: pid.clone()
+                mc_code: mc_code.clone()
+                supported: join_str_csv(mods[first_i].mc)
+            })
+        }
+        ai += 1u64
+    }
+
+    // Index virtual `provides` aliases across MC-compatible candidates.
+    let alias_to_idx: Map<str, u32> = Map.new<str, u32>()
+    let alias_providers: Vec<Vec<str>> = []
+    let ci: u64 = 0u64
+    while ci < compat_indices.len() {
+        let mi: u64 = compat_indices[ci].to_u64()
+        let mid: str = mods[mi].id
+        let pi: u64 = 0u64
+        while pi < mods[mi].provides.len() {
+            let tok: str = mods[mi].provides[pi]
+            match alias_to_idx.lookup(tok) {
+                .Some(slot) => {
+                    let s_u64: u64 = slot.to_u64()
+                    let exists: bool = false
+                    let qi: u64 = 0u64
+                    while qi < alias_providers[s_u64].len() {
+                        if alias_providers[s_u64][qi] == mid {
+                            exists = true
+                            break
+                        }
+                        qi += 1u64
+                    }
+                    if !exists {
+                        alias_providers[s_u64].push(mid.clone())
+                    }
+                },
+                .None => {
+                    let slot: u32 = alias_providers.len().to_u32()
+                    alias_to_idx.insert(tok.clone(), slot)
+                    let row: Vec<str> = [mid.clone()]
+                    alias_providers.push(move row)
+                },
+            }
+            pi += 1u64
+        }
+        ci += 1u64
+    }
+    let si: u64 = 0u64
+    while si < alias_providers.len() {
+        sort_strings_asc(mut alias_providers[si])
+        si += 1u64
+    }
+
+    // Build `semver.resolve` catalog and deterministic sorted roots.
+    let catalog: Vec<semver.PkgRelease> = Vec.with_capacity<semver.PkgRelease>(compat_indices.len())
+    let bi: u64 = 0u64
+    while bi < compat_indices.len() {
+        let mi: u64 = compat_indices[bi].to_u64()
+        let m: ModManifest = mods[mi]
+        let edges: Vec<semver.DepEdge> = Vec.with_capacity<semver.DepEdge>(
+            m.deps.len() + m.optional_deps.len() + m.breaks.len()
+        )
+
+        let di: u64 = 0u64
+        while di < m.deps.len() {
+            let resolved_id: str = match resolve_dep_target(m.deps[di].id, compat_ids, alias_to_idx, alias_providers) {
+                .Ok { value } => move value,
+                .Err { error } => return .Err(error),
+            }
+            let dep_req: semver.VersionReq = match parse_req_v2(m.deps[di].req, mi.to_u32()) {
+                .Ok { value } => move value,
+                .Err { error } => return .Err(error),
+            }
+            edges.push(semver.DepEdge {
+                pkg_name: resolved_id
+                req: move dep_req
+                optional: false
+                breaks: false
+            })
+            di += 1u64
+        }
+
+        let oi: u64 = 0u64
+        while oi < m.optional_deps.len() {
+            let resolved_id: str = match resolve_dep_target(m.optional_deps[oi].id, compat_ids, alias_to_idx, alias_providers) {
+                .Ok { value } => move value,
+                .Err { error } => return .Err(error),
+            }
+            let opt_req: semver.VersionReq = match parse_req_v2(m.optional_deps[oi].req, mi.to_u32()) {
+                .Ok { value } => move value,
+                .Err { error } => return .Err(error),
+            }
+            edges.push(semver.DepEdge {
+                pkg_name: resolved_id
+                req: move opt_req
+                optional: true
+                breaks: false
+            })
+            oi += 1u64
+        }
+
+        let bri: u64 = 0u64
+        while bri < m.breaks.len() {
+            let btarget: str = m.breaks[bri].id
+            let breq: semver.VersionReq = match parse_req_v2(m.breaks[bri].req, mi.to_u32()) {
+                .Ok { value } => move value,
+                .Err { error } => return .Err(error),
+            }
+            if compat_ids.contains(btarget) && btarget != m.id {
+                edges.push(semver.DepEdge {
+                    pkg_name: btarget.clone()
+                    req: semver.clone_req(breq)
+                    optional: false
+                    breaks: true
+                })
+            }
+            match alias_to_idx.lookup(btarget) {
+                .Some(aidx) => {
+                    let provs: Vec<str> = alias_providers[aidx.to_u64()]
+                    let qi: u64 = 0u64
+                    while qi < provs.len() {
+                        if provs[qi] != m.id && provs[qi] != btarget {
+                            edges.push(semver.DepEdge {
+                                pkg_name: provs[qi].clone()
+                                req: semver.clone_req(breq)
+                                optional: false
+                                breaks: true
+                            })
+                        }
+                        qi += 1u64
+                    }
+                },
+                .None => {},
+            }
+            bri += 1u64
+        }
+
+        catalog.push(semver.PkgRelease {
+            name: m.id.clone()
+            version: semver.clone_version(versions[mi])
+            kind: to_semver_kind(m.kind)
+            caps_mask: m.caps_mask
+            deps: move edges
+            blake3_hex: ""
+        })
+        bi += 1u64
+    }
+
+    let any_req: semver.VersionReq = match parse_req_v2("*", 0u32) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(error),
+    }
+    let roots: Vec<semver.DepEdge> = Vec.with_capacity<semver.DepEdge>(all_ids.len())
+    let ri: u64 = 0u64
+    while ri < all_ids.len() {
+        roots.push(semver.DepEdge {
+            pkg_name: all_ids[ri].clone()
+            req: semver.clone_req(any_req)
+            optional: false
+            breaks: false
+        })
+        ri += 1u64
+    }
+
+    let res: semver.ResolveResult = semver.resolve(roots, catalog, semver.DEFAULT_MAX_STEPS)
+    if !res.ok {
+        let msg: str = res.explanation
+        if msg.contains("breaks conflict") {
+            return .Err(SolveError.BreaksConflict { detail: msg })
+        }
+        if msg.contains("dependency cycle") {
+            return .Err(SolveError.Cycle { detail: msg })
+        }
+        if msg.contains("step limit") {
+            return .Err(SolveError.StepLimit { detail: msg })
+        }
+        return .Err(SolveError.VersionConflict { detail: msg })
+    }
+
+    // Map selected releases back to input indices, check Cap Gate, and emit lockfile v2.
+    let sel_len: u64 = res.selected.len()
+    let order: Vec<u32> = Vec.with_capacity<u32>(sel_len)
+    let entries: Vec<LockEntryV2> = Vec.with_capacity<LockEntryV2>(sel_len)
+    let allowed_host: u64 = allowed_caps_default & CAP_HOST_MASK
+    let union_caps: u64 = 0u64
+    let union_hooks: u64 = 0u64
+
+    let s: u64 = 0u64
+    while s < sel_len {
+        let rel: semver.PkgRelease = res.selected[s]
+        let found_idx: i32 = -1i32
+        let ci2: u64 = 0u64
+        while ci2 < compat_indices.len() {
+            let mi: u64 = compat_indices[ci2].to_u64()
+            if mods[mi].id == rel.name && semver.equal_precedence(versions[mi], rel.version) {
+                found_idx = mi.to_i32()
+                break
+            }
+            ci2 += 1u64
+        }
+        if found_idx < 0i32 {
+            return .Err(SolveError.VersionConflict { detail: "selected release missing from catalog" })
+        }
+        let f_u64: u64 = found_idx.to_u64()
+        let m: ModManifest = mods[f_u64]
+        match check_cap_gate_v2(m, allowed_host) {
+            .Ok { value } => {
+                let _ok: () = value
+            },
+            .Err { error } => return .Err(error),
+        }
+
+        let clean_caps: u64 = m.caps_mask & CAP_VALID_MASK
+        let clean_hooks: u64 = m.hooks_mask & HOOK_VALID_MASK
+        union_caps = union_caps | clean_caps
+        union_hooks = union_hooks | clean_hooks
+
+        let lock_deps: Vec<str> = Vec.with_capacity<str>(m.deps.len())
+        let seen_ld: Set<str> = Set.new<str>()
+        let di: u64 = 0u64
+        while di < m.deps.len() {
+            let dep_id: str = match resolve_dep_target(m.deps[di].id, compat_ids, alias_to_idx, alias_providers) {
+                .Ok { value } => move value,
+                .Err { error } => return .Err(error),
+            }
+            if dep_id != m.id && !seen_ld.contains(dep_id) {
+                let _ins_ld: bool = seen_ld.insert(dep_id.clone())
+                lock_deps.push(dep_id)
+            }
+            di += 1u64
+        }
+
+        order.push(f_u64.to_u32())
+        entries.push(LockEntryV2 {
+            id: m.id.clone()
+            version: m.version.clone()
+            kind: m.kind
+            blake3_hex: ""
+            caps_mask: clean_caps
+            hooks_mask: clean_hooks
+            deps: move lock_deps
+        })
+        s += 1u64
+    }
+
+    let lockfile: str = encode_lockfile_v2(entries)
+    match verify_lockfile_entries_eq(lockfile, entries) {
+        .Ok { value } => {
+            let _ok: () = value
+        },
+        .Err { error } => return .Err(error),
+    }
+
+    .Ok(ResolvedPackV2 {
+        order: move order
+        entries: move entries
+        lockfile: lockfile
+        union_caps_mask: union_caps
+        union_hooks_mask: union_hooks
+        mc_code: mc_code.clone()
+    })
 }

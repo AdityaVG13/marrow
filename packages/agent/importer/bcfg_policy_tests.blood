@@ -1,0 +1,440 @@
+namespace importer
+
+priv fn read_repo_text(path: str) -> str needs { std.sys.Fs } {
+    let bytes: Vec<u8> = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        err => {
+            let _ = err
+            assert false
+            Vec.new<u8>()
+        },
+    }
+    match try_slice_to_str(bytes.view_of()) {
+        .Some(s) => s,
+        .None => {
+            assert false
+            ""
+        },
+    }
+}
+
+priv fn assert_str_vec_eq(a: [str], b: [str]) {
+    assert a.len() == b.len()
+    let i: u64 = 0u64
+    while i < a.len() {
+        assert std.bytes.eq(a[i], b[i])
+        i += 1u64
+    }
+}
+
+priv fn assert_policy_eq(a: ImportPolicy, b: ImportPolicy) {
+    assert std.bytes.eq(a.mod_id, b.mod_id)
+    assert std.bytes.eq(a.display_name, b.display_name)
+    assert std.bytes.eq(a.license, b.license)
+    assert std.bytes.eq(a.upstream_repo, b.upstream_repo)
+    assert std.bytes.eq(a.upstream_sha, b.upstream_sha)
+    assert std.bytes.eq(a.upstream_mc, b.upstream_mc)
+    assert std.bytes.eq(a.authors, b.authors)
+    assert_str_vec_eq(a.allowed_asset_ns.view_of(), b.allowed_asset_ns.view_of())
+    assert_str_vec_eq(a.allowed_data_ns.view_of(), b.allowed_data_ns.view_of())
+    assert_str_vec_eq(a.denied_prefixes.view_of(), b.denied_prefixes.view_of())
+    assert_str_vec_eq(a.denied_exts.view_of(), b.denied_exts.view_of())
+    assert a.include_c_tags == b.include_c_tags
+    assert a.normalize_recipes_26 == b.normalize_recipes_26
+    assert a.synthesize_26_items == b.synthesize_26_items
+    assert a.mc_sha_overrides.len() == b.mc_sha_overrides.len()
+    let i: u64 = 0u64
+    while i < a.mc_sha_overrides.len() {
+        assert std.bytes.eq(a.mc_sha_overrides[i].0, b.mc_sha_overrides[i].0)
+        assert std.bytes.eq(a.mc_sha_overrides[i].1, b.mc_sha_overrides[i].1)
+        i += 1u64
+    }
+}
+
+priv fn unwrap_policy(raw: str) -> ImportPolicy {
+    match parse_import_policy_bcfg(raw) {
+        .Ok(p) => move p,
+        .Err(msg) => {
+            let _ = msg
+            assert false
+            ImportPolicy {
+                mod_id: "",
+                display_name: "",
+                license: "",
+                upstream_repo: "",
+                upstream_sha: "",
+                upstream_mc: "",
+                authors: "",
+                allowed_asset_ns: Vec.new<str>(),
+                allowed_data_ns: Vec.new<str>(),
+                denied_prefixes: Vec.new<str>(),
+                denied_exts: Vec.new<str>(),
+                include_c_tags: false,
+                normalize_recipes_26: false,
+                synthesize_26_items: false,
+                mc_sha_overrides: Vec.new<(str, str)>(),
+            }
+        },
+    }
+}
+
+priv fn assert_parse_err(raw: str) {
+    match parse_import_policy_bcfg(raw) {
+        .Ok(p) => {
+            let _ = p
+            assert false
+        },
+        .Err(msg) => assert msg.len() > 0u64,
+    }
+}
+
+priv fn make_minimal_policy(license: str) -> str {
+    concat_two("mod_id = sample_mod\nlicense = ", license)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_policy_probe(p: ImportPolicy, ok_a: str, ok_b: str, bad_a: str, bad_b: str) -> u64 {
+    let acc: u64 = 0u64
+    if policy_allows_path(p, ok_a) {
+        acc += 1u64
+    }
+    if policy_allows_path(p, ok_b) {
+        acc += 2u64
+    }
+    if !policy_allows_path(p, bad_a) {
+        acc += 4u64
+    }
+    if classify_path_with_policy(p, bad_b) == .Excluded {
+        acc += 8u64
+    }
+    acc
+}
+
+test "bcfg_policy parse round trip and field validation" {
+    let raw: str = "# Sample policy\r\nmod_id = sample_tech\r\ndisplay_name = Sample Tech\r\nlicense = Apache-2.0\r\nupstream_repo = org/sample-tech\r\nupstream_sha = 0123456789abcdef0123456789abcdef01234567\r\nupstream_mc = 1.21.1\r\nauthors = \"Copyright (c) 2026 Sample Team, Inc.\"\r\nallowed_asset_ns = sample_tech, sample_core\r\nallowed_data_ns = sample_tech, c\r\ndenied_prefixes = assets/sample_tech/wip/, banner.png\r\ndenied_exts = .ogg, psd\r\ninclude_c_tags = true\r\nnormalize_recipes_26 = true\r\nsynthesize_26_items = false\r\n\r\n[mc_sha_overrides]\r\n26.1.2 = fedcba9876543210fedcba9876543210fedcba98\r\n26.1 = 1111111111111111111111111111111111111111\r\n"
+    let p: ImportPolicy = unwrap_policy(raw)
+    assert std.bytes.eq(p.mod_id, "sample_tech")
+    assert std.bytes.eq(p.display_name, "Sample Tech")
+    assert std.bytes.eq(p.license, "Apache-2.0")
+    assert std.bytes.eq(p.upstream_repo, "org/sample-tech")
+    assert std.bytes.eq(p.upstream_sha, "0123456789abcdef0123456789abcdef01234567")
+    assert std.bytes.eq(p.upstream_mc, "1.21.1")
+    assert std.bytes.eq(p.authors, "Copyright (c) 2026 Sample Team, Inc.")
+    assert p.allowed_asset_ns.len() == 2u64
+    assert p.allowed_data_ns.len() == 2u64
+    assert p.denied_prefixes.len() == 2u64
+    assert p.denied_exts.len() == 2u64
+    assert p.include_c_tags
+    assert p.normalize_recipes_26
+    assert !p.synthesize_26_items
+    assert p.mc_sha_overrides.len() == 2u64
+
+    let encoded: str = encode_import_policy_bcfg(p)
+    let p2: ImportPolicy = unwrap_policy(encoded)
+    assert_policy_eq(p, p2)
+
+    // Defaults when optional fields are omitted.
+    let min_p: ImportPolicy = unwrap_policy("mod_id = tiny_mod\nlicense = MIT\n")
+    assert std.bytes.eq(min_p.display_name, "tiny_mod")
+    assert min_p.allowed_asset_ns.len() == 0u64
+    assert !min_p.include_c_tags
+    assert !min_p.normalize_recipes_26
+    assert min_p.synthesize_26_items
+
+    // Reject missing/invalid required fields and syntax errors.
+    assert_parse_err("license = MIT\n")
+    assert_parse_err("mod_id =   \nlicense = MIT\n")
+    assert_parse_err("mod_id = bad/mod\nlicense = MIT\n")
+    assert_parse_err("mod_id = ..\nlicense = MIT\n")
+    assert_parse_err("mod_id = a..b\nlicense = MIT\n")
+    assert_parse_err("mod_id = sample\n")
+    assert_parse_err("mod_id = sample\nlicense =   \n")
+    assert_parse_err("mod_id = sample\nlicense = MIT\ninclude_c_tags = maybe\n")
+    assert_parse_err("mod_id = sample\nlicense = MIT\nallowed_asset_ns = bad/ns\n")
+    assert_parse_err("mod_id = sample\nlicense = MIT\n[mc_sha_overrides]\n26.1.2 =\n")
+    assert_parse_err("mod_id = sample\nlicense = MIT\n[unclosed\n")
+}
+
+test "bcfg_policy license firewall allowlist and rejections" {
+    let allowed: [str; 10] = [
+        "MIT",
+        "BSD-2-Clause",
+        "BSD-3-Clause",
+        "Apache-2.0",
+        "CC0-1.0",
+        "Unlicense",
+        "ISC",
+        "Zlib",
+        "Unlicense OR CC0-1.0",
+        "MIT AND Apache-2.0",
+    ]
+    let i: u64 = 0u64
+    while i < 10u64 {
+        assert is_permissive_license(allowed[i])
+        let p: ImportPolicy = unwrap_policy(make_minimal_policy(allowed[i]))
+        assert std.bytes.eq(p.license, allowed[i])
+        i += 1u64
+    }
+
+    let rejected: [str; 16] = [
+        "GPL-3.0",
+        "LGPL-3.0",
+        "ARR",
+        "CC-BY-NC-4.0",
+        "All Rights Reserved",
+        "AGPL-3.0-only",
+        "GPL-2.0-only",
+        "LGPL-2.1-or-later",
+        "MPL-2.0",
+        "MIT OR GPL-3.0",
+        "MIT AND LGPL-3.0",
+        "MIT OR",
+        "OR MIT",
+        "MIT Apache-2.0",
+        "mit",
+        "",
+    ]
+    let j: u64 = 0u64
+    while j < 16u64 {
+        assert !is_permissive_license(rejected[j])
+        assert_parse_err(make_minimal_policy(rejected[j]))
+        j += 1u64
+    }
+    assert i == 10u64
+    assert j == 16u64
+}
+
+test "bcfg_policy path allow deny matrix and zero heap alloc budget" {
+    let raw: str = "mod_id = very_long_custom_mod_identifier_for_heap_test\nlicense = MIT\nallowed_asset_ns = very_long_custom_mod_identifier_for_heap_test\nallowed_data_ns = very_long_custom_mod_identifier_for_heap_test\ndenied_prefixes = assets/very_long_custom_mod_identifier_for_heap_test/secret_directory_name/, assets/very_long_custom_mod_identifier_for_heap_test/block, *forbidden_brand_logo*.png\ndenied_exts = .ogg, rawbin\ninclude_c_tags = true\n"
+    let p: ImportPolicy = unwrap_policy(raw)
+
+    let ok_a: str = "src/main/resources/assets/very_long_custom_mod_identifier_for_heap_test/textures/item/widget.png"
+    let ok_b: str = "src/generated/resources/data/c/tags/item/ingots/osmium.json"
+    let ok_boundary: str = "assets/very_long_custom_mod_identifier_for_heap_test/blockbench_safe.json"
+    let bad_a: str = "assets/very_long_custom_mod_identifier_for_heap_test/secret_directory_name/key.png"
+    let bad_b: str = "assets/very_long_custom_mod_identifier_for_heap_test/textures/my_forbidden_brand_logo_2.png"
+
+    assert policy_allows_path(p, ok_a)
+    assert policy_allows_path(p, ok_b)
+    assert policy_allows_path(p, ok_boundary)
+    assert !policy_allows_path(p, bad_a)
+    assert !policy_allows_path(p, bad_b)
+    assert !policy_allows_path(p, "assets/very_long_custom_mod_identifier_for_heap_test/block/a.json")
+    assert !policy_allows_path(p, "assets/c/textures/item/osmium.png")
+    assert !policy_allows_path(p, "assets/other_mod/textures/a.png")
+    assert !policy_allows_path(p, "assets/very_long_custom_mod_identifier_for_heap_test/sounds/hum.OGG")
+    assert !policy_allows_path(p, "assets/very_long_custom_mod_identifier_for_heap_test/data.rawbin")
+    assert !policy_allows_path(p, "assets/very_long_custom_mod_identifier_for_heap_test/Bad.JAVA")
+    assert !policy_allows_path(p, "../assets/very_long_custom_mod_identifier_for_heap_test/a.png")
+    assert !policy_allows_path(p, "META-INF/assets/very_long_custom_mod_identifier_for_heap_test/a.png")
+    assert classify_path_with_policy(p, "README.md") == .SkippedNonAsset
+
+    // `include_c_tags = false` blocks `data/c/...` unless `"c"` is in `allowed_data_ns`.
+    let no_c: ImportPolicy = unwrap_policy("mod_id = noc\nlicense = MIT\nallowed_data_ns = noc\ninclude_c_tags = false\n")
+    assert !policy_allows_path(no_c, "data/c/tags/item/ingots/osmium.json")
+    assert policy_allows_path(no_c, "data/noc/tags/item/foo.json")
+
+    // Zero heap allocations verified at runtime with >23-byte heap strings.
+    assert zero_alloc_policy_probe(p, ok_a, ok_b, bad_a, bad_b) == 15u64
+}
+
+test "bcfg_policy mc_sha_overrides resolution" {
+    let raw: str = "mod_id = ov_mod\nlicense = MIT\nupstream_sha = aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nupstream_mc = 1.21.1\n\n[mc_sha_overrides]\n26 = bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n26.1 = cccccccccccccccccccccccccccccccccccccccc\n26.1.2 = dddddddddddddddddddddddddddddddddddddddd\n"
+    let p: ImportPolicy = unwrap_policy(raw)
+    assert std.bytes.eq(policy_sha_for_mc(p, "26.1.2"), "dddddddddddddddddddddddddddddddddddddddd")
+    assert std.bytes.eq(policy_sha_for_mc(p, "26.1.5"), "cccccccccccccccccccccccccccccccccccccccc")
+    assert std.bytes.eq(policy_sha_for_mc(p, "26.1"), "cccccccccccccccccccccccccccccccccccccccc")
+    assert std.bytes.eq(policy_sha_for_mc(p, "26.4.0"), "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    assert std.bytes.eq(policy_sha_for_mc(p, "260.0.0"), "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    assert std.bytes.eq(policy_sha_for_mc(p, "1.21.1"), "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    assert std.bytes.eq(policy_sha_for_mc(p, ""), "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+}
+
+test "bcfg_policy compiles arbitrary sixth mod applied_custom without UpstreamKind" {
+    let raw_policy: str = "mod_id = applied_custom\ndisplay_name = Applied Custom\nlicense = BSD-3-Clause\nupstream_repo = example/applied-custom\nupstream_sha = 1111111111111111111111111111111111111111\nupstream_mc = 1.21.1\nauthors = Copyright (c) 2026 Example Authors\nallowed_asset_ns = applied_custom\nallowed_data_ns = applied_custom\ndenied_prefixes = assets/applied_custom/wip/\ndenied_exts = .ogg\ninclude_c_tags = true\nnormalize_recipes_26 = true\nsynthesize_26_items = true\n\n[mc_sha_overrides]\n26.1.2 = 2222222222222222222222222222222222222222\n"
+    let p: ImportPolicy = unwrap_policy(raw_policy)
+
+    let w: zip.ZipWriter = zip.ZipWriter.new()
+    let tex: Vec<u8> = make_solid_png(8u32, 8u32, 32u8, 192u8, 224u8, 255u8)
+    w.add_file("applied-custom-22222222/src/main/resources/assets/applied_custom/textures/item/drive.png", tex.view_of(), true)?
+    w.add_file("applied-custom-22222222/src/main/resources/assets/applied_custom/models/item/drive.json", "{\"parent\":\"minecraft:item/generated\"}", false)?
+    w.add_file("applied-custom-22222222/src/main/resources/assets/applied_custom/lang/en_us.json", "{\"item.applied_custom.drive\":\"ME Drive\"}", false)?
+    w.add_file("applied-custom-22222222/src/generated/resources/data/c/tags/item/drives.json", "{\"values\":[\"applied_custom:drive\"]}", false)?
+    // Excluded entries.
+    w.add_file("applied-custom-22222222/src/main/resources/assets/applied_custom/wip/draft.png", tex.view_of(), false)?
+    w.add_file("applied-custom-22222222/src/main/resources/assets/applied_custom/sounds/hum.ogg", "OggS-NO", false)?
+    w.add_file("applied-custom-22222222/src/main/resources/assets/other/textures/x.png", tex.view_of(), false)?
+    w.add_file("applied-custom-22222222/src/main/java/Example.java", "class Example {}", false)?
+    w.add_file("applied-custom-22222222/README.md", "# Applied Custom", false)?
+    let z: Vec<u8> = w.finish()
+
+    let insp: ImportReport = inspect_archive_with_policy(p, z.view_of(), 64u32, 1_048_576u64)?
+    assert insp.total_entries == 9u32
+    assert insp.included_total == 4u32
+    assert insp.excluded_count == 4u32
+    assert insp.skipped_non_asset == 1u32
+
+    let out26: ImportOutput = compile_archive_with_policy(p, "26.1.2", z.view_of(), 256u32, 64u32, 1_048_576u64)?
+    let raw26: [u8] = out26.clot_bytes.view_of()
+    match pack.verify_digest(raw26) {
+        .Ok { value } => { let _ = value },
+        .Err { error } => {
+            let _ = error
+            assert false
+        },
+    }
+    assert pack.mod_count(raw26) == 1u32
+    assert std.bytes.eq(pack.mod_id_slice(raw26, 0u32), "applied_custom")
+    assert std.bytes.eq(pack.mod_ver_slice(raw26, 0u32), "2222222222222222222222222222222222222222")
+    assert pack.lookup_asset(raw26, "assets/applied_custom/textures/item/drive.png").is_some()
+    assert pack.lookup_asset(raw26, "assets/applied_custom/items/drive.json").is_some()
+    assert pack.lookup_asset(raw26, "data/c/tags/item/drives.json").is_some()
+    assert pack.lookup_asset(raw26, "assets/applied_custom/wip/draft.png").is_none()
+    assert pack.lookup_asset(raw26, "assets/applied_custom/sounds/hum.ogg").is_none()
+    assert pack.lookup_asset(raw26, "assets/other/textures/x.png").is_none()
+    assert pack.lookup_asset(raw26, ATLAS_PNG_PATH).is_some()
+    assert contains_bytes(out26.license_md, "BSD-3-Clause")
+    assert contains_bytes(out26.license_md, "2222222222222222222222222222222222222222")
+    assert contains_bytes(out26.license_md, "example/applied-custom")
+
+    let loc_sec: [u8] = content.clot_localization(raw26)
+    assert text.locale_count(loc_sec) == 1u32
+
+    // Default MC version stamps `upstream_sha`, and `synthesize_26_items = false` skips item def synthesis.
+    let p_nosyn_raw: str = "mod_id = applied_custom\nlicense = BSD-3-Clause\nupstream_repo = example/applied-custom\nupstream_sha = 1111111111111111111111111111111111111111\nallowed_asset_ns = applied_custom\nallowed_data_ns = applied_custom\ndenied_prefixes = assets/applied_custom/wip/\ndenied_exts = .ogg\ninclude_c_tags = true\nsynthesize_26_items = false\n"
+    let p_nosyn: ImportPolicy = unwrap_policy(p_nosyn_raw)
+    let out21: ImportOutput = compile_archive_with_policy(p_nosyn, "1.21.1", z.view_of(), 256u32, 64u32, 1_048_576u64)?
+    let raw21: [u8] = out21.clot_bytes.view_of()
+    assert std.bytes.eq(pack.mod_ver_slice(raw21, 0u32), "1111111111111111111111111111111111111111")
+    assert pack.lookup_asset(raw21, "assets/applied_custom/items/drive.json").is_none()
+}
+
+priv fn assert_matches_profile(p: ImportPolicy, kind: UpstreamKind) {
+    let prof: UpstreamProfile = upstream_profile(kind)
+    assert std.bytes.eq(p.mod_id, prof.id)
+    assert std.bytes.eq(p.upstream_repo, prof.repo)
+    assert std.bytes.eq(p.upstream_sha, prof.pinned_sha)
+    assert std.bytes.eq(p.license, prof.spdx)
+    assert std.bytes.eq(p.authors, prof.copyright_line)
+}
+
+priv fn assert_path_parity(p: ImportPolicy, kind: UpstreamKind, paths: [str]) {
+    let i: u64 = 0u64
+    while i < paths.len() {
+        let want: PathVerdict = classify_path(kind, paths[i])
+        let got: PathVerdict = classify_path_with_policy(p, paths[i])
+        assert got == want
+        assert policy_allows_path(p, paths[i]) == is_path_allowed(kind, paths[i])
+        i += 1u64
+    }
+}
+
+test "bcfg_policy all five real mod manifests parse round trip and match profiles" {
+    let lio: ImportPolicy = unwrap_policy(provide { std.sys.SystemFs } { read_repo_text("mods/laserio/import.bcfg") })
+    let eio: ImportPolicy = unwrap_policy(provide { std.sys.SystemFs } { read_repo_text("mods/enderio/import.bcfg") })
+    let rs: ImportPolicy = unwrap_policy(provide { std.sys.SystemFs } { read_repo_text("mods/refinedstorage/import.bcfg") })
+    let mek: ImportPolicy = unwrap_policy(provide { std.sys.SystemFs } { read_repo_text("mods/mekanism/import.bcfg") })
+    let jei: ImportPolicy = unwrap_policy(provide { std.sys.SystemFs } { read_repo_text("mods/jei/import.bcfg") })
+
+    assert_policy_eq(lio, unwrap_policy(encode_import_policy_bcfg(lio)))
+    assert_policy_eq(eio, unwrap_policy(encode_import_policy_bcfg(eio)))
+    assert_policy_eq(rs, unwrap_policy(encode_import_policy_bcfg(rs)))
+    assert_policy_eq(mek, unwrap_policy(encode_import_policy_bcfg(mek)))
+    assert_policy_eq(jei, unwrap_policy(encode_import_policy_bcfg(jei)))
+
+    assert_matches_profile(lio, .LaserIo)
+    assert_matches_profile(eio, .EnderIo)
+    assert_matches_profile(rs, .RefinedStorage)
+    assert_matches_profile(mek, .Mekanism)
+    assert_matches_profile(jei, .Jei)
+
+    let mek_lic: str = render_policy_license(mek, mek.upstream_sha, 10u32, 2u32)
+    assert contains_bytes(mek_lic, "Permission is hereby granted, free of charge")
+    assert contains_bytes(mek_lic, mek.upstream_sha)
+    let eio_lic: str = render_policy_license(eio, eio.upstream_sha, 5u32, 3u32)
+    assert contains_bytes(eio_lic, "public domain")
+    assert contains_bytes(eio_lic, eio.upstream_sha)
+
+    // LaserIO 26.1.2 SHA override parity.
+    assert std.bytes.eq(policy_sha_for_mc(lio, "1.21.1"), LASERIO_PINNED_SHA_1_21_1)
+    assert std.bytes.eq(policy_sha_for_mc(lio, "26.1.2"), LASERIO_PINNED_SHA_26_1_2)
+    assert std.bytes.eq(
+        policy_sha_for_mc(lio, "26.1.2"),
+        upstream_profile_for_mc(.LaserIo, "26.1.2").pinned_sha,
+    )
+
+    // Mekanism `data/c` allowance (from `imp-recipe-norm`).
+    assert is_path_allowed(.Mekanism, "src/datagen/generated/mekanism/data/c/tags/item/ingots/osmium.json")
+    assert policy_allows_path(mek, "data/c/tags/item/ingots/osmium.json")
+    assert !policy_allows_path(mek, "assets/c/textures/item/osmium.png")
+    assert mek.include_c_tags
+
+    let mek_paths: [str; 12] = [
+        "assets/mekanism/textures/block/osmium_block.png",
+        "src/generators/resources/assets/mekanismgenerators/lang/en_us.json",
+        "src/tools/resources/assets/mekanismtools/models/item/osmium_pickaxe.json",
+        "src/additions/resources/data/mekanismadditions/recipe/plastic.json",
+        "data/c/tags/item/ingots/osmium.json",
+        "assets/mekanism/sounds/tile/enrichment.ogg",
+        "assets/mekanism/shaders/core/mekasuit.json",
+        "assets/mekanism/banner.png",
+        "assets/mekanism/textures/mekanism_logo.png",
+        "assets/mekanism/computer_help/en_us.json",
+        "data/mekanism/pe_custom_conversions/default.json",
+        "assets/emi/recipe/defaults/mekanism.json",
+    ]
+    assert_path_parity(mek, .Mekanism, mek_paths)
+
+    let eio_paths: [str; 10] = [
+        "enderio/src/main/resources/assets/enderio/textures/block/alloy_smelter.png",
+        "endercore/src/main/resources/assets/endercore/textures/gui/widgets.png",
+        "assets/enderio/lang/en_us.json",
+        "assets/enderio/textures/lang/icon_en.png",
+        "data/c/tags/item/ingots/dark_steel.json",
+        "assets/enderio/sounds/machine/grind.ogg",
+        "assets/enderio/sounds.json",
+        "assets/enderio/lang/fr_fr.json",
+        "assets/enderio/textures/gui/IOConfigWidget.png",
+        "assets/patchouli/textures/a.png",
+    ]
+    assert_path_parity(eio, .EnderIo, eio_paths)
+
+    let rs_paths: [str; 6] = [
+        "refinedstorage-common/src/main/resources/assets/refinedstorage/textures/block/controller.png",
+        "refinedstorage-common/src/main/resources/assets/refinedstorage/sounds/wrench.ogg",
+        "refinedstorage-common/src/main/resources/data/c/tags/item/silicon.json",
+        "abego/treelayout/assets/refinedstorage/textures/a.png",
+        "docs/assets/a.png",
+        "assets/jei/textures/a.png",
+    ]
+    assert_path_parity(rs, .RefinedStorage, rs_paths)
+
+    let jei_paths: [str; 4] = [
+        "Common/src/main/resources/assets/jei/textures/gui/icons/info.png",
+        "Common/src/main/resources/assets/jei/lang/en_us.json",
+        "assets/emi/textures/gui/icons/info.png",
+        "Debug/src/main/resources/assets/jei/textures/debug.png",
+    ]
+    assert_path_parity(jei, .Jei, jei_paths)
+
+    let lio_paths: [str; 16] = [
+        "src/main/resources/assets/laserio/textures/block/laser_node.png",
+        "src/main/resources/assets/laserio/textures/gui/buttons/allowlisttrue.png",
+        "src/generated/resources/assets/laserio/lang/en_us.json",
+        "src/generated/resources/data/minecraft/tags/block/mineable/pickaxe.json",
+        "CREDITS.txt",
+        "src/main/resources/pack.mcmeta",
+        "src/main/resources/assets/laserio/patchouli_books/laseriobook/en_us/entries/basics.json",
+        "src/main/resources/assets/laserio/textures/book/entries/basics1.png",
+        "src/main/resources/assets/laserio/textures/gui/laser_node.png",
+        "src/main/resources/assets/laserio/textures/gui/buttons/allowlistfalse_old.png",
+        "src/main/resources/assets/laserio/textures/gui/buttons/allowlisttrueold.png",
+        "src/main/resources/assets/laserio/textures/gui/buttons/foo.old.png",
+        "src/main/resources/assets/laserio/textures/block/laser_node.png.old",
+        "src/main/resources/assets/laserio/lang/zh_cn.json",
+        "src/generated/resources/data/c/tags/item/wrenches.json",
+        "data/minecraft/recipe/data/minecraft/tags/block/mineable/pickaxe.json",
+    ]
+    assert_path_parity(lio, .LaserIo, lio_paths)
+}

@@ -1,0 +1,977 @@
+namespace storage
+
+// Comprehensive unit tests, atomic JEI `[+]` rollback checks, `@budget(max_heap_allocs: 0)`
+// pure-helper verification, and a 1,000-click seeded mass-conservation fuzz test
+// (`0x6D6172726F77u64`) for `container_screen.blood`.
+
+priv const CST_FUZZ_SEED: u64 = 0x6D6172726F77u64
+priv const CST_FUZZ_CLICKS: u64 = 1000u64
+
+priv const CST_ITEM_STONE: u64 = 1001u64
+priv const CST_ITEM_ORE: u64 = 1002u64
+priv const CST_ITEM_COAL: u64 = 1003u64
+priv const CST_ITEM_INGOT: u64 = 1004u64
+priv const CST_ITEM_SWORD: u64 = 1005u64
+priv const CST_ITEM_PEARL: u64 = 1006u64
+priv const CST_ITEM_DIRT: u64 = 1007u64
+priv const CST_ITEM_OAK: u64 = 1008u64
+priv const CST_ITEM_BIRCH: u64 = 1009u64
+priv const CST_ITEM_STICK: u64 = 1010u64
+priv const CST_ITEM_UPGRADE: u64 = 1011u64
+priv const CST_ITEM_BUCKET: u64 = 1012u64
+
+priv const CST_TAG_ORE: u64 = 0x7A60_0001u64
+priv const CST_TAG_FUEL: u64 = 0x7A60_0002u64
+priv const CST_TAG_PLANKS: u64 = 0x7A60_0003u64
+priv const CST_TAG_UPGRADE: u64 = 0x7A60_0004u64
+
+priv const CST_GRP_INPUT: u8 = 0u8
+priv const CST_GRP_FUEL: u8 = 1u8
+priv const CST_GRP_OUTPUT: u8 = 2u8
+priv const CST_GRP_HOTBAR: u8 = 3u8
+priv const CST_GRP_MAIN: u8 = 4u8
+priv const CST_GRP_GHOST: u8 = 5u8
+priv const CST_GRP_UPGRADE: u8 = 6u8
+priv const CST_GRP_ARMOR: u8 = 7u8
+priv const CST_GRP_OFFHAND: u8 = 8u8
+priv const CST_GRP_FLUID: u8 = 9u8
+
+@overflow(wrap)
+priv fn cst_rng_next(mut state: u64) -> u64 {
+    state = state + 0x9E37_79B9_7F4A_7C15u64
+    let z: u64 = state
+    z = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z ^ (z >> 31u64)
+}
+
+priv fn cst_rng_below(mut state: u64, bound: u64) -> u64 {
+    if bound <= 1u64 {
+        return 0u64
+    }
+    cst_rng_next(mut state) % bound
+}
+
+priv fn cst_snapshot_slots(s: ContainerSession) -> Vec<SlotStack> {
+    let out: Vec<SlotStack> = Vec.with_capacity<SlotStack>(s.slots.len())
+    let i: u64 = 0u64
+    while i < s.slots.len() {
+        out.push(s.slots[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn cst_assert_slots_eq(s: ContainerSession, expected: [SlotStack]) {
+    assert s.slots.len() == expected.len()
+    let i: u64 = 0u64
+    while i < expected.len() {
+        assert s.slots[i] == expected[i]
+        i += 1u64
+    }
+}
+
+priv fn cst_build_furnace_session() -> ContainerSession {
+    let s: ContainerSession = ContainerSession.new(42u64, 7u32, 0i32, 10i32, 64i32, -5i32)
+    // 0: input (ore tag), 1: fuel (fuel tag), 2: output (take-only), 3: ghost filter
+    let _: u16 = ContainerSession.add_slot(mut s, .MachineInput, CST_GRP_INPUT, 56i16, 17i16, 0i32, CST_TAG_ORE)
+    let _: u16 = ContainerSession.add_slot(mut s, .MachineFuel, CST_GRP_FUEL, 56i16, 53i16, 0i32, CST_TAG_FUEL)
+    let _: u16 = ContainerSession.add_slot(mut s, .MachineOutput, CST_GRP_OUTPUT, 116i16, 35i16, 0i32, 0u64)
+    let _: u16 = ContainerSession.add_slot(mut s, .GhostFilter, CST_GRP_GHOST, 8i16, 8i16, 128i32, 0u64)
+    // 4..8: main (4 slots)
+    let m: i16 = 0i16
+    while m < 4i16 {
+        let _: u16 = ContainerSession.add_slot(mut s, .PlayerMain, CST_GRP_MAIN, 8i16 + m * 18i16, 84i16, 0i32, 0u64)
+        m += 1i16
+    }
+    // 8..12: hotbar (4 slots)
+    let h: i16 = 0i16
+    while h < 4i16 {
+        let _: u16 = ContainerSession.add_slot(mut s, .PlayerHotbar, CST_GRP_HOTBAR, 8i16 + h * 18i16, 142i16, 0i32, 0u64)
+        h += 1i16
+    }
+    // 12: upgrade (max_stack_override = 4)
+    let _: u16 = ContainerSession.add_slot(mut s, .Upgrade, CST_GRP_UPGRADE, 152i16, 8i16, 4i32, 0u64)
+    // 13: offhand
+    let _: u16 = ContainerSession.add_slot(mut s, .PlayerOffhand, CST_GRP_OFFHAND, 152i16, 53i16, 0i32, 0u64)
+
+    ContainerSession.add_item_tag(mut s, CST_ITEM_ORE, CST_TAG_ORE)
+    ContainerSession.add_item_tag(mut s, CST_ITEM_COAL, CST_TAG_FUEL)
+    ContainerSession.add_item_tag(mut s, CST_ITEM_OAK, CST_TAG_PLANKS)
+    ContainerSession.add_item_tag(mut s, CST_ITEM_BIRCH, CST_TAG_PLANKS)
+    ContainerSession.add_item_tag(mut s, CST_ITEM_UPGRADE, CST_TAG_UPGRADE)
+
+    // Intentionally insert rules out of priority order to verify deterministic sorting.
+    ContainerSession.add_rule(mut s, CST_GRP_OUTPUT, CST_GRP_MAIN, 1u8, true)
+    ContainerSession.add_rule(mut s, CST_GRP_OUTPUT, CST_GRP_HOTBAR, 0u8, true)
+    ContainerSession.add_rule(mut s, CST_GRP_OUTPUT, CST_GRP_GHOST, 0u8, false)
+    ContainerSession.add_rule(mut s, CST_GRP_MAIN, CST_GRP_HOTBAR, 2u8, false)
+    ContainerSession.add_rule(mut s, CST_GRP_MAIN, CST_GRP_FUEL, 1u8, false)
+    ContainerSession.add_rule(mut s, CST_GRP_MAIN, CST_GRP_INPUT, 0u8, false)
+    ContainerSession.add_rule(mut s, CST_GRP_MAIN, CST_GRP_OUTPUT, 0u8, false)
+    ContainerSession.add_rule(mut s, CST_GRP_HOTBAR, CST_GRP_MAIN, 2u8, false)
+    ContainerSession.add_rule(mut s, CST_GRP_HOTBAR, CST_GRP_INPUT, 0u8, false)
+    ContainerSession.add_rule(mut s, CST_GRP_HOTBAR, CST_GRP_FUEL, 1u8, false)
+    ContainerSession.add_rule(mut s, CST_GRP_INPUT, CST_GRP_MAIN, 0u8, false)
+    ContainerSession.add_rule(mut s, CST_GRP_INPUT, CST_GRP_HOTBAR, 1u8, false)
+    ContainerSession.add_rule(mut s, CST_GRP_FUEL, CST_GRP_MAIN, 0u8, false)
+    ContainerSession.add_rule(mut s, CST_GRP_FUEL, CST_GRP_HOTBAR, 1u8, false)
+    s
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cst_zero_alloc_hot_helpers(s: ContainerSession) -> u64 {
+    let acc: u64 = 0u64
+    let a: SlotStack = SlotStack.new(CST_ITEM_STONE, 12i32, 64i32, 0xCAFEu32)
+    let b: SlotStack = SlotStack.new(CST_ITEM_STONE, 8i32, 64i32, 0xCAFEu32)
+    let c: SlotStack = SlotStack.new(CST_ITEM_STONE, 8i32, 64i32, 0xBEEFu32)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        if is_within_reach(10.5f64, 64.5f64, -4.5f64, 10i32, 64i32, -5i32) {
+            acc += 1u64
+        }
+        if ContainerSession.can_player_reach(s, 0i32, 18.5f64, 64.5f64, -4.5f64) {
+            acc += 2u64
+        }
+        if SlotStack.can_merge(a, b) && !SlotStack.can_merge(a, c) {
+            acc += 4u64
+        }
+        let m: MirrorSlot = slot_stack_to_mirror(a)
+        let rt: SlotStack = slot_stack_from_mirror(m)
+        if rt == a {
+            acc += 8u64
+        }
+        if SlotKind.is_player_inv(.PlayerHotbar) && !SlotKind.is_writable(.MachineOutput) {
+            acc += 16u64
+        }
+        i += 1u64
+    }
+    acc
+}
+
+test "cs_slot_stack_and_mirror_roundtrip" {
+    let empty: SlotStack = SlotStack.empty()
+    assert SlotStack.is_empty(empty)
+    assert SlotStack.new(0u64, 10i32, 64i32, 99u32) == empty
+    assert SlotStack.new(CST_ITEM_STONE, 0i32, 64i32, 99u32) == empty
+    assert SlotStack.new(CST_ITEM_STONE, -5i32, 64i32, 99u32) == empty
+
+    let def_max: SlotStack = SlotStack.new(CST_ITEM_STONE, 5i32, 0i32, 0u32)
+    assert def_max.max_stack == MIRROR_DEFAULT_MAX_STACK
+    assert SlotStack.effective_max(def_max) == MIRROR_DEFAULT_MAX_STACK
+
+    let full_meta: SlotStack = SlotStack.new(CST_ITEM_SWORD, 1i32, 1i32, 0xFFFF_FFFFu32)
+    let m: MirrorSlot = slot_stack_to_mirror(full_meta)
+    assert m.item_key == CST_ITEM_SWORD
+    assert m.amount == 1i32
+    assert m.max_stack == 1i32
+    assert m.meta_hash == 0xFFFF_FFFFu64
+    assert slot_stack_from_mirror(m) == full_meta
+    assert slot_stack_from_mirror(mirror_slot_empty()) == empty
+
+    let s1: SlotStack = SlotStack.new(CST_ITEM_STONE, 4i32, 64i32, 7u32)
+    let s2: SlotStack = SlotStack.new(CST_ITEM_STONE, 9i32, 64i32, 7u32)
+    let s3: SlotStack = SlotStack.new(CST_ITEM_STONE, 9i32, 64i32, 8u32)
+    let s4: SlotStack = SlotStack.new(CST_ITEM_DIRT, 9i32, 64i32, 7u32)
+    assert SlotStack.can_merge(s1, s2)
+    assert !SlotStack.can_merge(s1, s3)
+    assert !SlotStack.can_merge(s1, s4)
+    assert !SlotStack.can_merge(s1, empty)
+}
+
+test "cs_reach_checks_and_dimensions" {
+    assert is_within_reach(0.5f64, 0.5f64, 0.5f64, 0i32, 0i32, 0i32)
+    // Exact boundary: dx = 8.0 -> dist_sq = 64.0
+    assert is_within_reach(8.5f64, 0.5f64, 0.5f64, 0i32, 0i32, 0i32)
+    assert is_within_reach(-7.5f64, 0.5f64, 0.5f64, 0i32, 0i32, 0i32)
+    assert !is_within_reach(8.5001f64, 0.5f64, 0.5f64, 0i32, 0i32, 0i32)
+    assert !is_within_reach(0.5f64, 8.51f64, 0.5f64, 0i32, 0i32, 0i32)
+    // 3D diagonal: 3 * 4.6^2 = 63.48 <= 64, 3 * 4.7^2 = 66.27 > 64
+    assert is_within_reach(5.1f64, 5.1f64, 5.1f64, 0i32, 0i32, 0i32)
+    assert !is_within_reach(5.2f64, 5.2f64, 5.2f64, 0i32, 0i32, 0i32)
+    // Negative block coordinates: center of (-10, -2, -3) is (-9.5, -1.5, -2.5)
+    assert is_within_reach(-9.5f64, -1.5f64, 5.5f64, -10i32, -2i32, -3i32)
+    assert !is_within_reach(-9.5f64, -1.5f64, 5.6f64, -10i32, -2i32, -3i32)
+    // Huge coordinate rejected
+    assert !is_within_reach(1.0e200f64, 0.0f64, 0.0f64, 0i32, 0i32, 0i32)
+
+    let s: ContainerSession = ContainerSession.new(1u64, 1u32, -1i32, 0i32, 0i32, 0i32)
+    assert ContainerSession.can_player_reach(s, -1i32, 0.5f64, 0.5f64, 0.5f64)
+    assert !ContainerSession.can_player_reach(s, 0i32, 0.5f64, 0.5f64, 0.5f64)
+}
+
+test "cs_pickup_left_right_override_and_tags" {
+    let s: ContainerSession = cst_build_furnace_session()
+    assert ContainerSession.set_slot(mut s, 4u16, SlotStack.new(CST_ITEM_STONE, 7i32, 64i32, 0u32))
+    assert ContainerSession.set_slot(mut s, 5u16, SlotStack.new(CST_ITEM_STONE, 60i32, 64i32, 0u32))
+    assert ContainerSession.set_slot(mut s, 6u16, SlotStack.new(CST_ITEM_DIRT, 3i32, 64i32, 0u32))
+    let m0: Vec<(u64, u32, i64)> = compute_total_mass(s)
+
+    // Right-click 7 -> ceil(7/2) = 4 carried, 3 left
+    let r1: ClickResult = apply_click(mut s, 0u32, 4i32, .PickupRight, 0i32, false, true)
+    assert r1.status == .Applied && r1.changed && r1.carried_changed && r1.new_rev == 1u32
+    assert s.carried == SlotStack.new(CST_ITEM_STONE, 4i32, 64i32, 0u32)
+    assert ContainerSession.get_slot(s, 4u16).count == 3i32
+
+    // Left-click into 60 -> merges 4 to 64
+    let r2: ClickResult = apply_click(mut s, 1u32, 5i32, .PickupLeft, 0i32, false, true)
+    assert r2.status == .Applied && r2.new_rev == 2u32
+    assert SlotStack.is_empty(s.carried)
+    assert ContainerSession.get_slot(s, 5u16).count == 64i32
+
+    // Pick up remaining 3 from slot 4, try placing into full slot 5 -> NoChange
+    let r3: ClickResult = apply_click(mut s, 2u32, 4i32, .PickupLeft, 0i32, false, true)
+    assert r3.status == .Applied
+    let r4: ClickResult = apply_click(mut s, 3u32, 5i32, .PickupLeft, 0i32, false, true)
+    assert r4.status == .NoChange && !r4.changed && s.screen_rev == 3u32
+
+    // Swap 3 stone with 3 dirt in slot 6 via right-click
+    let r5: ClickResult = apply_click(mut s, 3u32, 6i32, .PickupRight, 0i32, false, true)
+    assert r5.status == .Applied
+    assert ContainerSession.get_slot(s, 6u16) == SlotStack.new(CST_ITEM_STONE, 3i32, 64i32, 0u32)
+    assert s.carried == SlotStack.new(CST_ITEM_DIRT, 3i32, 64i32, 0u32)
+
+    // Place 1 dirt into empty slot 4 via right-click
+    let r6: ClickResult = apply_click(mut s, 4u32, 4i32, .PickupRight, 0i32, false, true)
+    assert r6.status == .Applied
+    assert ContainerSession.get_slot(s, 4u16).count == 1i32
+    assert s.carried.count == 2i32
+
+    // Tag restriction: slot 0 requires CST_TAG_ORE, rejects dirt
+    let r7: ClickResult = apply_click(mut s, 5u32, 0i32, .PickupLeft, 0i32, false, true)
+    assert r7.status == .NoChange
+    assert SlotStack.is_empty(ContainerSession.get_slot(s, 0u16))
+
+    // Drop 1 dirt outside (-999) via right-click, then drop remaining 1 via left-click
+    let r8: ClickResult = apply_click(mut s, 5u32, CONTAINER_SLOT_OUTSIDE, .PickupRight, 0i32, false, true)
+    assert r8.status == .Applied && r8.dropped.count == 1i32 && s.carried.count == 1i32
+    let r9: ClickResult = apply_click(mut s, 6u32, CONTAINER_SLOT_OUTSIDE, .PickupLeft, 0i32, false, true)
+    assert r9.status == .Applied && r9.dropped.count == 1i32 && SlotStack.is_empty(s.carried)
+    let r10: ClickResult = apply_click(mut s, 7u32, CONTAINER_SLOT_OUTSIDE, .PickupLeft, 0i32, false, true)
+    assert r10.status == .NoChange
+
+    // max_stack_override = 4 on slot 12: pick up 64 stone, left-click slot 12 -> places 4, keeps 60, preserves max_stack=64
+    let r11: ClickResult = apply_click(mut s, 7u32, 5i32, .PickupLeft, 0i32, false, true)
+    assert r11.status == .Applied && s.carried.count == 64i32
+    let r12: ClickResult = apply_click(mut s, 8u32, 12i32, .PickupLeft, 0i32, false, true)
+    assert r12.status == .Applied
+    assert ContainerSession.get_slot(s, 12u16) == SlotStack.new(CST_ITEM_STONE, 4i32, 64i32, 0u32)
+    assert s.carried == SlotStack.new(CST_ITEM_STONE, 60i32, 64i32, 0u32)
+
+    // Refuse swapping 60 stone into full 4-cap slot 12 (different item)
+    assert ContainerSession.set_slot(mut s, 7u16, SlotStack.new(CST_ITEM_COAL, 6i32, 64i32, 0u32))
+    let m1: Vec<(u64, u32, i64)> = compute_total_mass(s)
+    let r13: ClickResult = apply_click(mut s, 9u32, 7i32, .PickupLeft, 0i32, false, true)
+    assert r13.status == .Applied && s.carried == SlotStack.new(CST_ITEM_COAL, 6i32, 64i32, 0u32)
+    let r14: ClickResult = apply_click(mut s, 10u32, 12i32, .PickupLeft, 0i32, false, true)
+    assert r14.status == .NoChange
+    // Split coal to 3 (<= 4) in slot 8 via right-click, swap succeeds
+    let _: ClickResult = apply_click(mut s, 10u32, 8i32, .PickupLeft, 0i32, false, true)
+    let _: ClickResult = apply_click(mut s, 11u32, 8i32, .PickupRight, 0i32, false, true)
+    assert s.carried.count == 3i32
+    let r15: ClickResult = apply_click(mut s, 12u32, 12i32, .PickupLeft, 0i32, false, true)
+    assert r15.status == .Applied
+    assert ContainerSession.get_slot(s, 12u16) == SlotStack.new(CST_ITEM_COAL, 3i32, 64i32, 0u32)
+    assert s.carried == SlotStack.new(CST_ITEM_STONE, 4i32, 64i32, 0u32)
+
+    // Verify ore tag accepted by slot 0 and coal tag accepted by slot 1
+    assert ContainerSession.set_slot(mut s, 9u16, SlotStack.new(CST_ITEM_ORE, 2i32, 64i32, 0u32))
+    let _: ClickResult = apply_click(mut s, 13u32, 9i32, .PickupLeft, 0i32, false, true)
+    assert s.carried == SlotStack.new(CST_ITEM_ORE, 2i32, 64i32, 0u32)
+    let r16: ClickResult = apply_click(mut s, 14u32, 0i32, .PickupLeft, 0i32, false, true)
+    assert r16.status == .Applied
+    assert ContainerSession.get_slot(s, 0u16) == SlotStack.new(CST_ITEM_ORE, 2i32, 64i32, 0u32)
+
+    assert mass_of(m0.view_of(), CST_ITEM_STONE, 0u32) == 67i64
+    assert mass_of(m1.view_of(), CST_ITEM_COAL, 0u32) == 6i64
+    let m_end: Vec<(u64, u32, i64)> = compute_total_mass(s)
+    assert mass_of(m_end.view_of(), CST_ITEM_STONE, 0u32) == 67i64
+    assert mass_of(m_end.view_of(), CST_ITEM_DIRT, 0u32) == 3i64
+    assert mass_of(m_end.view_of(), CST_ITEM_COAL, 0u32) == 6i64
+    assert mass_of(m_end.view_of(), CST_ITEM_ORE, 0u32) == 2i64
+}
+
+test "cs_meta_id_isolation_and_preservation" {
+    let s: ContainerSession = cst_build_furnace_session()
+    let plain_sword: SlotStack = SlotStack.new(CST_ITEM_SWORD, 1i32, 1i32, 0u32)
+    let ench_sword: SlotStack = SlotStack.new(CST_ITEM_SWORD, 1i32, 1i32, 0xE1C4_0001u32)
+    let plain_ingot: SlotStack = SlotStack.new(CST_ITEM_INGOT, 5i32, 64i32, 0u32)
+    let named_ingot: SlotStack = SlotStack.new(CST_ITEM_INGOT, 5i32, 64i32, 0xDEAD_BEEFu32)
+    assert ContainerSession.set_slot(mut s, 4u16, plain_sword)
+    assert ContainerSession.set_slot(mut s, 5u16, ench_sword)
+    assert ContainerSession.set_slot(mut s, 6u16, plain_ingot)
+    assert ContainerSession.set_slot(mut s, 7u16, named_ingot)
+    let init_mass: Vec<(u64, u32, i64)> = compute_total_mass(s)
+
+    // Enchanted sword swaps instead of merging with plain sword
+    let _: ClickResult = apply_click(mut s, 0u32, 5i32, .PickupLeft, 0i32, false, true)
+    assert s.carried.meta_id == 0xE1C4_0001u32
+    let _: ClickResult = apply_click(mut s, 1u32, 4i32, .PickupLeft, 0i32, false, true)
+    assert ContainerSession.get_slot(s, 4u16) == ench_sword
+    assert s.carried == plain_sword
+    let _: ClickResult = apply_click(mut s, 2u32, 5i32, .PickupLeft, 0i32, false, true)
+
+    // Stackable item with different meta_id never merges on QuickMove
+    let _: ClickResult = apply_click(mut s, 3u32, 6i32, .QuickMove, 0i32, false, true)
+    assert ContainerSession.get_slot(s, 8u16) == plain_ingot
+    let _: ClickResult = apply_click(mut s, 4u32, 7i32, .QuickMove, 0i32, false, true)
+    assert ContainerSession.get_slot(s, 8u16) == plain_ingot
+    assert ContainerSession.get_slot(s, 9u16) == named_ingot
+
+    // PickupAll never gathers mismatched meta_id
+    let _: ClickResult = apply_click(mut s, 5u32, 8i32, .PickupLeft, 0i32, false, true)
+    let pa: ClickResult = apply_click(mut s, 6u32, 8i32, .PickupAll, 0i32, false, true)
+    assert pa.status == .NoChange
+    assert s.carried == plain_ingot
+    assert ContainerSession.get_slot(s, 9u16) == named_ingot
+    let _: ClickResult = apply_click(mut s, 6u32, 8i32, .PickupLeft, 0i32, false, true)
+
+    // Drag-split skips slot with mismatched meta_id
+    let _: ClickResult = apply_click(mut s, 7u32, 8i32, .PickupLeft, 0i32, false, true)
+    let _: ClickResult = apply_click(mut s, 8u32, CONTAINER_SLOT_OUTSIDE, .QuickCraft, QUICK_CRAFT_BEGIN_LEFT, false, true)
+    let _: ClickResult = apply_click(mut s, 8u32, 9i32, .QuickCraft, QUICK_CRAFT_ADD_LEFT, false, true)
+    let _: ClickResult = apply_click(mut s, 8u32, 10i32, .QuickCraft, QUICK_CRAFT_ADD_LEFT, false, true)
+    let _: ClickResult = apply_click(mut s, 8u32, CONTAINER_SLOT_OUTSIDE, .QuickCraft, QUICK_CRAFT_END_LEFT, false, true)
+    assert ContainerSession.get_slot(s, 9u16) == named_ingot
+    assert ContainerSession.get_slot(s, 10u16) == plain_ingot
+
+    // Drop preserves meta_id in dropped_items
+    let dr: ClickResult = apply_click(mut s, 9u32, 9i32, .ThrowOne, 0i32, false, true)
+    assert dr.status == .Applied
+    assert dr.dropped == SlotStack.new(CST_ITEM_INGOT, 1i32, 64i32, 0xDEAD_BEEFu32)
+    assert ContainerSession.get_slot(s, 9u16) == SlotStack.new(CST_ITEM_INGOT, 4i32, 64i32, 0xDEAD_BEEFu32)
+    let dr2: ClickResult = apply_click(mut s, 10u32, 4i32, .ThrowAll, 0i32, false, true)
+    assert dr2.status == .Applied && dr2.dropped == ench_sword
+
+    assert mass_totals_equal(compute_total_mass(s).view_of(), init_mass.view_of())
+}
+
+test "cs_ghost_filter_semantics_and_zero_mass" {
+    let s: ContainerSession = cst_build_furnace_session()
+    let tagged_ghost: u16 = ContainerSession.add_slot(mut s, .GhostFilter, CST_GRP_GHOST, 26i16, 8i16, 0i32, CST_TAG_ORE)
+    let ench_gem: SlotStack = SlotStack.new(CST_ITEM_INGOT, 12i32, 64i32, 0xABCDu32)
+    s.carried = ench_gem
+    let init_mass: Vec<(u64, u32, i64)> = compute_total_mass(s)
+
+    // Scroll on empty ghost -> NoChange
+    assert apply_click(mut s, 0u32, 3i32, .Scroll, 5i32, false, true).status == .NoChange
+    // Right-click on empty ghost -> NoChange
+    assert apply_click(mut s, 0u32, 3i32, .PickupRight, 0i32, false, true).status == .NoChange
+    // Tagged ghost rejects non-ore
+    assert apply_click(mut s, 0u32, tagged_ghost.to_i32(), .PickupLeft, 0i32, false, true).status == .NoChange
+
+    // Left-click sets 1x template copying item_hash + meta_id without consuming carried
+    let r1: ClickResult = apply_click(mut s, 0u32, 3i32, .PickupLeft, 0i32, false, true)
+    assert r1.status == .Applied && !r1.carried_changed
+    assert s.carried == ench_gem
+    assert ContainerSession.get_slot(s, 3u16) == SlotStack.new(CST_ITEM_INGOT, 1i32, 64i32, 0xABCDu32)
+    assert mass_totals_equal(compute_total_mass(s).view_of(), init_mass.view_of())
+
+    // Scroll adjusts counting-filter target count (slot 3 has max_stack_override = 128)
+    let r2: ClickResult = apply_click(mut s, 1u32, 3i32, .Scroll, 99i32, false, true)
+    assert r2.status == .Applied && ContainerSession.get_slot(s, 3u16).count == 100i32
+    let r3: ClickResult = apply_click(mut s, 2u32, 3i32, .Scroll, 0x7FFF_FFFFi32, false, true)
+    assert r3.status == .Applied && ContainerSession.get_slot(s, 3u16).count == 128i32
+    let r4: ClickResult = apply_click(mut s, 3u32, 3i32, .Scroll, -500i32, false, true)
+    assert r4.status == .Applied && ContainerSession.get_slot(s, 3u16).count == 1i32
+    // Scroll on non-ghost slot -> NoChange
+    assert apply_click(mut s, 4u32, 4i32, .Scroll, 5i32, false, true).status == .NoChange
+
+    // Put carried down in slot 4; verify QuickMove, SwapHotbar, Throw, PickupAll, Drag, Survival Clone cannot extract from ghost
+    let _: ClickResult = apply_click(mut s, 4u32, 4i32, .PickupLeft, 0i32, false, true)
+    assert apply_click(mut s, 5u32, 3i32, .QuickMove, 0i32, false, true).status == .NoChange
+    assert apply_click(mut s, 5u32, 3i32, .SwapHotbar, 0i32, false, true).status == .NoChange
+    assert apply_click(mut s, 5u32, 3i32, .ThrowOne, 0i32, false, true).status == .NoChange
+    assert apply_click(mut s, 5u32, 3i32, .ThrowAll, 0i32, false, true).status == .NoChange
+    assert apply_click(mut s, 5u32, 3i32, .CloneCreative, 0i32, false, true).status == .NotCreative
+
+    // PickupAll on empty slot 4 with 12 in carried must NOT gather from ghost slot 3
+    let _: ClickResult = apply_click(mut s, 5u32, 4i32, .PickupLeft, 0i32, false, true)
+    assert apply_click(mut s, 6u32, 4i32, .PickupAll, 0i32, false, true).status == .NoChange
+    assert s.carried.count == 12i32
+
+    // Drag across ghost slot 3 ignores it completely
+    let _: ClickResult = apply_click(mut s, 6u32, CONTAINER_SLOT_OUTSIDE, .QuickCraft, QUICK_CRAFT_BEGIN_RIGHT, false, true)
+    let _: ClickResult = apply_click(mut s, 6u32, 3i32, .QuickCraft, QUICK_CRAFT_ADD_RIGHT, false, true)
+    let dr: ClickResult = apply_click(mut s, 6u32, CONTAINER_SLOT_OUTSIDE, .QuickCraft, QUICK_CRAFT_END_RIGHT, false, true)
+    assert dr.status == .NoChange && s.carried.count == 12i32
+
+    // Right-click clears ghost template without altering carried
+    let r5: ClickResult = apply_click(mut s, 6u32, 3i32, .PickupRight, 0i32, false, true)
+    assert r5.status == .Applied && SlotStack.is_empty(ContainerSession.get_slot(s, 3u16))
+    assert s.carried == ench_gem
+
+    // Left-click sets again, then left-click with empty cursor clears
+    let _: ClickResult = apply_click(mut s, 7u32, 3i32, .PickupLeft, 0i32, false, true)
+    let _: ClickResult = apply_click(mut s, 8u32, 4i32, .PickupLeft, 0i32, false, true)
+    assert mass_totals_equal(compute_total_mass(s).view_of(), init_mass.view_of())
+
+    // Creative clone from ghost gives full stack with meta_id
+    let rc: ClickResult = apply_click(mut s, 9u32, 3i32, .CloneCreative, 0i32, true, true)
+    assert rc.status == .Applied && s.carried == SlotStack.new(CST_ITEM_INGOT, 64i32, 64i32, 0xABCDu32)
+    s.carried = SlotStack.empty()
+    let r6: ClickResult = apply_click(mut s, 10u32, 3i32, .PickupLeft, 0i32, false, true)
+    assert r6.status == .Applied && SlotStack.is_empty(ContainerSession.get_slot(s, 3u16))
+    assert mass_totals_equal(compute_total_mass(s).view_of(), init_mass.view_of())
+}
+
+test "cs_machine_output_take_only" {
+    let s: ContainerSession = cst_build_furnace_session()
+    s.carried = SlotStack.new(CST_ITEM_INGOT, 10i32, 64i32, 0u32)
+
+    // Blocks placing into empty MachineOutput (slot 2)
+    assert apply_click(mut s, 0u32, 2i32, .PickupLeft, 0i32, false, true).status == .NoChange
+    assert apply_click(mut s, 0u32, 2i32, .PickupRight, 0i32, false, true).status == .NoChange
+
+    // Blocks drag into MachineOutput
+    let _: ClickResult = apply_click(mut s, 0u32, CONTAINER_SLOT_OUTSIDE, .QuickCraft, QUICK_CRAFT_BEGIN_LEFT, false, true)
+    let _: ClickResult = apply_click(mut s, 0u32, 2i32, .QuickCraft, QUICK_CRAFT_ADD_LEFT, false, true)
+    assert apply_click(mut s, 0u32, CONTAINER_SLOT_OUTSIDE, .QuickCraft, QUICK_CRAFT_END_LEFT, false, true).status == .NoChange
+
+    // Populate output with 5 ingots
+    assert ContainerSession.set_slot(mut s, 2u16, SlotStack.new(CST_ITEM_INGOT, 5i32, 64i32, 0u32))
+
+    // PickupAll on empty slot 4 must NOT pull from MachineOutput
+    assert apply_click(mut s, 0u32, 4i32, .PickupAll, 0i32, false, true).status == .NoChange
+    assert ContainerSession.get_slot(s, 2u16).count == 5i32
+
+    // Holding 10 ingots + clicking output of 5 -> 15 in carried (fits <= 64)
+    let r1: ClickResult = apply_click(mut s, 0u32, 2i32, .PickupLeft, 0i32, false, true)
+    assert r1.status == .Applied && s.carried.count == 15i32
+    assert SlotStack.is_empty(ContainerSession.get_slot(s, 2u16))
+
+    // Holding 15 + output of 60 -> would overflow 64 -> blocked
+    assert ContainerSession.set_slot(mut s, 2u16, SlotStack.new(CST_ITEM_INGOT, 60i32, 64i32, 0u32))
+    assert apply_click(mut s, 1u32, 2i32, .PickupLeft, 0i32, false, true).status == .NoChange
+
+    // Holding different item -> blocked (no swap)
+    s.carried = SlotStack.new(CST_ITEM_STONE, 1i32, 64i32, 0u32)
+    assert apply_click(mut s, 1u32, 2i32, .PickupLeft, 0i32, false, true).status == .NoChange
+
+    // SwapHotbar with non-empty hotbar slot 0 (index 8) -> blocked
+    assert ContainerSession.set_slot(mut s, 8u16, SlotStack.new(CST_ITEM_DIRT, 1i32, 64i32, 0u32))
+    assert apply_click(mut s, 1u32, 2i32, .SwapHotbar, 0i32, false, true).status == .NoChange
+
+    // SwapHotbar with empty hotbar slot 1 (index 9) -> takes full stack
+    let r2: ClickResult = apply_click(mut s, 1u32, 2i32, .SwapHotbar, 1i32, false, true)
+    assert r2.status == .Applied && ContainerSession.get_slot(s, 9u16).count == 60i32
+    assert SlotStack.is_empty(ContainerSession.get_slot(s, 2u16))
+
+    // Empty cursor right-click takes FULL stack from MachineOutput
+    s.carried = SlotStack.empty()
+    assert ContainerSession.set_slot(mut s, 2u16, SlotStack.new(CST_ITEM_INGOT, 7i32, 64i32, 0u32))
+    let r3: ClickResult = apply_click(mut s, 2u32, 2i32, .PickupRight, 0i32, false, true)
+    assert r3.status == .Applied && s.carried.count == 7i32 && SlotStack.is_empty(ContainerSession.get_slot(s, 2u16))
+
+    // QuickMove out works; ThrowOne out works
+    s.carried = SlotStack.empty()
+    assert ContainerSession.set_slot(mut s, 2u16, SlotStack.new(CST_ITEM_INGOT, 3i32, 64i32, 0u32))
+    let r4: ClickResult = apply_click(mut s, 3u32, 2i32, .ThrowOne, 0i32, false, true)
+    assert r4.status == .Applied && r4.dropped.count == 1i32 && ContainerSession.get_slot(s, 2u16).count == 2i32
+    let r5: ClickResult = apply_click(mut s, 4u32, 2i32, .QuickMove, 0i32, false, true)
+    assert r5.status == .Applied && SlotStack.is_empty(ContainerSession.get_slot(s, 2u16))
+    // Hotbar reverse merges into existing ingot stack at slot 9 (60 + 2 = 62)
+    assert ContainerSession.get_slot(s, 9u16).count == 62i32
+}
+
+test "cs_route_quick_move_priority_and_reverse" {
+    let s: ContainerSession = cst_build_furnace_session()
+    assert ContainerSession.set_slot(mut s, 2u16, SlotStack.new(CST_ITEM_INGOT, 10i32, 64i32, 0u32))
+    assert ContainerSession.set_slot(mut s, 4u16, SlotStack.new(CST_ITEM_ORE, 4i32, 64i32, 0u32))
+    assert ContainerSession.set_slot(mut s, 5u16, SlotStack.new(CST_ITEM_COAL, 8i32, 64i32, 0u32))
+    assert ContainerSession.set_slot(mut s, 3u16, SlotStack.new(CST_ITEM_INGOT, 1i32, 64i32, 0u32))
+
+    // Empty or ghost slot routes to empty vec
+    assert route_quick_move(s, 6u16).len() == 0u64
+    assert route_quick_move(s, 3u16).len() == 0u64
+    assert route_quick_move(s, 99u16).len() == 0u64
+
+    // Output -> Hotbar reverse (11, 10, 9, 8) then Main reverse (7, 6, 5, 4); ghost excluded
+    let out_route: Vec<u16> = route_quick_move(s, 2u16)
+    assert out_route.len() == 8u64
+    assert out_route[0] == 11u16 && out_route[1] == 10u16 && out_route[2] == 9u16 && out_route[3] == 8u16
+    assert out_route[4] == 7u16 && out_route[5] == 6u16 && out_route[6] == 5u16 && out_route[7] == 4u16
+
+    // Ore from main -> input (0) first, skips fuel (1) and output (2), then hotbar (8, 9, 10, 11)
+    let ore_route: Vec<u16> = route_quick_move(s, 4u16)
+    assert ore_route.len() == 5u64
+    assert ore_route[0] == 0u16 && ore_route[1] == 8u16
+
+    // Coal from main -> skips input (0) and output (2), goes to fuel (1) first, then hotbar (8..12)
+    let coal_route: Vec<u16> = route_quick_move(s, 5u16)
+    assert coal_route.len() == 5u64
+    assert coal_route[0] == 1u16 && coal_route[1] == 8u16
+
+    // Actual shift-clicks
+    assert apply_click(mut s, 0u32, 4i32, .QuickMove, 0i32, false, true).status == .Applied
+    assert ContainerSession.get_slot(s, 0u16) == SlotStack.new(CST_ITEM_ORE, 4i32, 64i32, 0u32)
+    assert SlotStack.is_empty(ContainerSession.get_slot(s, 4u16))
+
+    assert apply_click(mut s, 1u32, 5i32, .QuickMove, 0i32, false, true).status == .Applied
+    assert ContainerSession.get_slot(s, 1u16) == SlotStack.new(CST_ITEM_COAL, 8i32, 64i32, 0u32)
+    assert SlotStack.is_empty(ContainerSession.get_slot(s, 5u16))
+
+    assert apply_click(mut s, 2u32, 2i32, .QuickMove, 0i32, false, true).status == .Applied
+    assert ContainerSession.get_slot(s, 11u16) == SlotStack.new(CST_ITEM_INGOT, 10i32, 64i32, 0u32)
+    assert SlotStack.is_empty(ContainerSession.get_slot(s, 2u16))
+}
+
+test "cs_swap_hotbar_throw_pickup_all_and_clone" {
+    let s: ContainerSession = cst_build_furnace_session()
+    assert ContainerSession.set_slot(mut s, 8u16, SlotStack.new(CST_ITEM_STONE, 10i32, 64i32, 0u32))
+    assert ContainerSession.set_slot(mut s, 4u16, SlotStack.new(CST_ITEM_DIRT, 5i32, 64i32, 0u32))
+
+    // Swap main slot 4 with hotbar index 0 (slot 8)
+    let r1: ClickResult = apply_click(mut s, 0u32, 4i32, .SwapHotbar, 0i32, false, true)
+    assert r1.status == .Applied
+    assert ContainerSession.get_slot(s, 4u16) == SlotStack.new(CST_ITEM_STONE, 10i32, 64i32, 0u32)
+    assert ContainerSession.get_slot(s, 8u16) == SlotStack.new(CST_ITEM_DIRT, 5i32, 64i32, 0u32)
+
+    // Swap with offhand (param = 40 -> slot 13)
+    let r2: ClickResult = apply_click(mut s, 1u32, 4i32, .SwapHotbar, CONTAINER_SWAP_OFFHAND_PARAM, false, true)
+    assert r2.status == .Applied
+    assert ContainerSession.get_slot(s, 13u16) == SlotStack.new(CST_ITEM_STONE, 10i32, 64i32, 0u32)
+    assert SlotStack.is_empty(ContainerSession.get_slot(s, 4u16))
+
+    // Invalid hotbar params -> NoChange
+    assert apply_click(mut s, 2u32, 8i32, .SwapHotbar, -1i32, false, true).status == .NoChange
+    assert apply_click(mut s, 2u32, 8i32, .SwapHotbar, 9i32, false, true).status == .NoChange
+    assert apply_click(mut s, 2u32, 8i32, .SwapHotbar, 41i32, false, true).status == .NoChange
+    assert apply_click(mut s, 2u32, 8i32, .SwapHotbar, 0i32, false, true).status == .NoChange
+
+    // SwapHotbar into empty upgrade slot 12 (max_stack_override = 4) splits 5 dirt -> 4 in slot 12, 1 left in hotbar 0
+    let r3: ClickResult = apply_click(mut s, 2u32, 12i32, .SwapHotbar, 0i32, false, true)
+    assert r3.status == .Applied
+    assert ContainerSession.get_slot(s, 12u16) == SlotStack.new(CST_ITEM_DIRT, 4i32, 64i32, 0u32)
+    assert ContainerSession.get_slot(s, 8u16) == SlotStack.new(CST_ITEM_DIRT, 1i32, 64i32, 0u32)
+
+    // ThrowOne / ThrowAll blocked on slot when carried is non-empty
+    s.carried = SlotStack.new(CST_ITEM_COAL, 3i32, 64i32, 0u32)
+    assert apply_click(mut s, 3u32, 12i32, .ThrowOne, 0i32, false, true).status == .NoChange
+    assert apply_click(mut s, 3u32, 12i32, .ThrowAll, 0i32, false, true).status == .NoChange
+    // ThrowOne outside drops 1 from carried, ThrowAll outside drops remaining 2
+    let r4: ClickResult = apply_click(mut s, 3u32, CONTAINER_SLOT_OUTSIDE, .ThrowOne, 0i32, false, true)
+    assert r4.status == .Applied && r4.dropped.count == 1i32 && s.carried.count == 2i32
+    let r5: ClickResult = apply_click(mut s, 4u32, CONTAINER_SLOT_OUTSIDE, .ThrowAll, 0i32, false, true)
+    assert r5.status == .Applied && r5.dropped.count == 2i32 && SlotStack.is_empty(s.carried)
+
+    // PickupAll gathers partials before full stacks
+    assert ContainerSession.set_slot(mut s, 5u16, SlotStack.new(CST_ITEM_STONE, 64i32, 64i32, 0u32))
+    assert ContainerSession.set_slot(mut s, 6u16, SlotStack.new(CST_ITEM_STONE, 30i32, 64i32, 0u32))
+    assert ContainerSession.set_slot(mut s, 7u16, SlotStack.new(CST_ITEM_STONE, 25i32, 64i32, 0u32))
+    // Pick up 10 from offhand 13 -> double click empty slot 4
+    let _: ClickResult = apply_click(mut s, 5u32, 13i32, .PickupLeft, 0i32, false, true)
+    let r6: ClickResult = apply_click(mut s, 6u32, 4i32, .PickupAll, 0i32, false, true)
+    assert r6.status == .Applied && s.carried.count == 64i32
+    assert SlotStack.is_empty(ContainerSession.get_slot(s, 6u16))
+    assert ContainerSession.get_slot(s, 7u16).count == 1i32
+    assert ContainerSession.get_slot(s, 5u16).count == 64i32
+
+    // CloneCreative requires is_creative and empty carried
+    assert apply_click(mut s, 7u32, 5i32, .CloneCreative, 0i32, false, true).status == .NotCreative
+    assert apply_click(mut s, 7u32, 5i32, .CloneCreative, 0i32, true, true).status == .NoChange
+    s.carried = SlotStack.empty()
+    assert ContainerSession.set_slot(mut s, 10u16, SlotStack.new(CST_ITEM_PEARL, 2i32, 16i32, 55u32))
+    let r7: ClickResult = apply_click(mut s, 7u32, 10i32, .CloneCreative, 0i32, true, true)
+    assert r7.status == .Applied && s.carried == SlotStack.new(CST_ITEM_PEARL, 16i32, 16i32, 55u32)
+}
+
+test "cs_quick_craft_drag_lifecycle" {
+    let s: ContainerSession = cst_build_furnace_session()
+    s.carried = SlotStack.new(CST_ITEM_STONE, 10i32, 64i32, 0u32)
+
+    // Left-drag even split: 10 across slots 4, 5, 6 (with duplicate 5) -> 3, 3, 3 + 1 carried
+    assert apply_click(mut s, 0u32, CONTAINER_SLOT_OUTSIDE, .QuickCraft, QUICK_CRAFT_BEGIN_LEFT, false, true).status == .NoChange
+    assert s.drag_state.active && s.drag_state.mode == .EvenSplit && s.screen_rev == 0u32
+    assert apply_click(mut s, 0u32, 4i32, .QuickCraft, QUICK_CRAFT_ADD_LEFT, false, true).status == .NoChange
+    assert apply_click(mut s, 0u32, 5i32, .QuickCraft, QUICK_CRAFT_ADD_LEFT, false, true).status == .NoChange
+    assert apply_click(mut s, 0u32, 5i32, .QuickCraft, QUICK_CRAFT_ADD_LEFT, false, true).status == .NoChange
+    assert apply_click(mut s, 0u32, 6i32, .QuickCraft, QUICK_CRAFT_ADD_LEFT, false, true).status == .NoChange
+    assert s.drag_state.slots.len() == 3u64
+    let r1: ClickResult = apply_click(mut s, 0u32, CONTAINER_SLOT_OUTSIDE, .QuickCraft, QUICK_CRAFT_END_LEFT, false, true)
+    assert r1.status == .Applied && r1.new_rev == 1u32 && !s.drag_state.active && s.drag_state.slots.len() == 0u64
+    assert ContainerSession.get_slot(s, 4u16).count == 3i32
+    assert ContainerSession.get_slot(s, 5u16).count == 3i32
+    assert ContainerSession.get_slot(s, 6u16).count == 3i32
+    assert s.carried.count == 1i32
+
+    // k > carried.count on left-drag -> NoChange
+    let _: ClickResult = apply_click(mut s, 1u32, CONTAINER_SLOT_OUTSIDE, .QuickCraft, QUICK_CRAFT_BEGIN_LEFT, false, true)
+    let _: ClickResult = apply_click(mut s, 1u32, 7i32, .QuickCraft, QUICK_CRAFT_ADD_LEFT, false, true)
+    let _: ClickResult = apply_click(mut s, 1u32, 8i32, .QuickCraft, QUICK_CRAFT_ADD_LEFT, false, true)
+    assert apply_click(mut s, 1u32, CONTAINER_SLOT_OUTSIDE, .QuickCraft, QUICK_CRAFT_END_LEFT, false, true).status == .NoChange
+    assert s.carried.count == 1i32
+
+    // Right-drag single each: 2 across 3 slots -> 1, 1, 0
+    s.carried = SlotStack.new(CST_ITEM_DIRT, 2i32, 64i32, 0u32)
+    let _: ClickResult = apply_click(mut s, 1u32, CONTAINER_SLOT_OUTSIDE, .QuickCraft, QUICK_CRAFT_BEGIN_RIGHT, false, true)
+    let _: ClickResult = apply_click(mut s, 1u32, 7i32, .QuickCraft, QUICK_CRAFT_ADD_RIGHT, false, true)
+    let _: ClickResult = apply_click(mut s, 1u32, 8i32, .QuickCraft, QUICK_CRAFT_ADD_RIGHT, false, true)
+    let _: ClickResult = apply_click(mut s, 1u32, 9i32, .QuickCraft, QUICK_CRAFT_ADD_RIGHT, false, true)
+    let r2: ClickResult = apply_click(mut s, 1u32, CONTAINER_SLOT_OUTSIDE, .QuickCraft, QUICK_CRAFT_END_RIGHT, false, true)
+    assert r2.status == .Applied
+    assert ContainerSession.get_slot(s, 7u16).count == 1i32
+    assert ContainerSession.get_slot(s, 8u16).count == 1i32
+    assert SlotStack.is_empty(ContainerSession.get_slot(s, 9u16))
+    assert SlotStack.is_empty(s.carried)
+
+    // Left-drag with tight max_stack_override = 4 on slot 12: 20 across [12, 10] -> share=10, slot 12 capped at 4, slot 10 gets 10, 6 carried
+    s.carried = SlotStack.new(CST_ITEM_COAL, 20i32, 64i32, 0u32)
+    let m_before: Vec<(u64, u32, i64)> = compute_total_mass(s)
+    let _: ClickResult = apply_click(mut s, 2u32, CONTAINER_SLOT_OUTSIDE, .QuickCraft, QUICK_CRAFT_BEGIN_LEFT, false, true)
+    let _: ClickResult = apply_click(mut s, 2u32, 12i32, .QuickCraft, QUICK_CRAFT_ADD_LEFT, false, true)
+    let _: ClickResult = apply_click(mut s, 2u32, 10i32, .QuickCraft, QUICK_CRAFT_ADD_LEFT, false, true)
+    let r3: ClickResult = apply_click(mut s, 2u32, CONTAINER_SLOT_OUTSIDE, .QuickCraft, QUICK_CRAFT_END_LEFT, false, true)
+    assert r3.status == .Applied
+    assert ContainerSession.get_slot(s, 12u16) == SlotStack.new(CST_ITEM_COAL, 4i32, 64i32, 0u32)
+    assert ContainerSession.get_slot(s, 10u16) == SlotStack.new(CST_ITEM_COAL, 10i32, 64i32, 0u32)
+    assert s.carried == SlotStack.new(CST_ITEM_COAL, 6i32, 64i32, 0u32)
+    assert mass_totals_equal(compute_total_mass(s).view_of(), m_before.view_of())
+
+    // Mismatched mode ADD resets active drag cleanly without moving items
+    let _: ClickResult = apply_click(mut s, 3u32, CONTAINER_SLOT_OUTSIDE, .QuickCraft, QUICK_CRAFT_BEGIN_LEFT, false, true)
+    let _: ClickResult = apply_click(mut s, 3u32, 11i32, .QuickCraft, QUICK_CRAFT_ADD_RIGHT, false, true)
+    assert !s.drag_state.active
+    assert apply_click(mut s, 3u32, CONTAINER_SLOT_OUTSIDE, .QuickCraft, QUICK_CRAFT_END_LEFT, false, true).status == .NoChange
+
+    // Creative clone drag: rejected in survival, allowed in creative
+    assert apply_click(mut s, 3u32, CONTAINER_SLOT_OUTSIDE, .QuickCraft, QUICK_CRAFT_BEGIN_CLONE, false, true).status == .NotCreative
+    assert apply_click(mut s, 3u32, CONTAINER_SLOT_OUTSIDE, .QuickCraft, QUICK_CRAFT_BEGIN_CLONE, true, true).status == .NoChange
+    assert apply_click(mut s, 3u32, 11i32, .QuickCraft, QUICK_CRAFT_ADD_CLONE, true, true).status == .NoChange
+    let r4: ClickResult = apply_click(mut s, 3u32, CONTAINER_SLOT_OUTSIDE, .QuickCraft, QUICK_CRAFT_END_CLONE, true, true)
+    assert r4.status == .Applied
+    assert ContainerSession.get_slot(s, 11u16) == SlotStack.new(CST_ITEM_COAL, 64i32, 64i32, 0u32)
+    assert s.carried.count == 6i32
+
+    // Non-QuickCraft action aborts active drag
+    let _: ClickResult = apply_click(mut s, 4u32, CONTAINER_SLOT_OUTSIDE, .QuickCraft, QUICK_CRAFT_BEGIN_RIGHT, false, true)
+    assert s.drag_state.active
+    let _: ClickResult = apply_click(mut s, 4u32, 9i32, .PickupRight, 0i32, false, true)
+    assert !s.drag_state.active && ContainerSession.get_slot(s, 9u16).count == 1i32
+}
+
+test "cs_rejections_stale_rev_reach_and_invalid_slot" {
+    let s: ContainerSession = cst_build_furnace_session()
+    assert ContainerSession.set_slot(mut s, 4u16, SlotStack.new(CST_ITEM_STONE, 10i32, 64i32, 0u32))
+    s.carried = SlotStack.new(CST_ITEM_DIRT, 5i32, 64i32, 0u32)
+    s.screen_rev = 7u32
+    // Start an active drag and verify rejected clicks do NOT clear it
+    let _: ClickResult = apply_click(mut s, 7u32, CONTAINER_SLOT_OUTSIDE, .QuickCraft, QUICK_CRAFT_BEGIN_LEFT, false, true)
+    let _: ClickResult = apply_click(mut s, 7u32, 5i32, .QuickCraft, QUICK_CRAFT_ADD_LEFT, false, true)
+    let snap: Vec<SlotStack> = cst_snapshot_slots(s)
+
+    assert apply_click(mut s, 7u32, 4i32, .PickupLeft, 0i32, false, false).status == .OutOfReach
+    assert apply_click(mut s, 6u32, 4i32, .PickupLeft, 0i32, false, true).status == .StaleRevision
+    assert apply_click(mut s, 8u32, 4i32, .PickupLeft, 0i32, false, true).status == .StaleRevision
+    assert apply_click(mut s, 7u32, -1i32, .PickupLeft, 0i32, false, true).status == .InvalidSlot
+    assert apply_click(mut s, 7u32, 14i32, .PickupLeft, 0i32, false, true).status == .InvalidSlot
+    assert apply_click(mut s, 7u32, 9999i32, .PickupLeft, 0i32, false, true).status == .InvalidSlot
+    assert apply_click(mut s, 7u32, CONTAINER_SLOT_OUTSIDE, .QuickMove, 0i32, false, true).status == .InvalidSlot
+    assert apply_click(mut s, 7u32, CONTAINER_SLOT_OUTSIDE, .SwapHotbar, 0i32, false, true).status == .InvalidSlot
+    assert apply_click(mut s, 7u32, CONTAINER_SLOT_OUTSIDE, .Scroll, 1i32, false, true).status == .InvalidSlot
+    assert apply_click(mut s, 7u32, CONTAINER_SLOT_OUTSIDE, .PickupAll, 0i32, false, true).status == .InvalidSlot
+    assert apply_click(mut s, 7u32, CONTAINER_SLOT_OUTSIDE, .CloneCreative, 0i32, true, true).status == .InvalidSlot
+    assert apply_click(mut s, 7u32, CONTAINER_SLOT_OUTSIDE, .QuickCraft, QUICK_CRAFT_ADD_LEFT, false, true).status == .InvalidSlot
+
+    cst_assert_slots_eq(s, snap.view_of())
+    assert s.carried == SlotStack.new(CST_ITEM_DIRT, 5i32, 64i32, 0u32)
+    assert s.screen_rev == 7u32
+    assert s.dirty_slots.len() == 0u64
+    assert s.dropped_items.len() == 0u64
+    assert s.drag_state.active && s.drag_state.slots.len() == 1u64
+}
+
+test "cs_jei_recipe_transfer_single_max_tags_and_rollback" {
+    let s: ContainerSession = ContainerSession.new(99u64, 3u32, 0i32, 0i32, 64i32, 0i32)
+    // 0, 1: crafting inputs (unrestricted), 2: crafting input (max_stack_override = 16), 3: output, 4: ghost
+    let _: u16 = ContainerSession.add_slot(mut s, .MachineInput, CST_GRP_INPUT, 0i16, 0i16, 0i32, 0u64)
+    let _: u16 = ContainerSession.add_slot(mut s, .MachineInput, CST_GRP_INPUT, 18i16, 0i16, 0i32, 0u64)
+    let _: u16 = ContainerSession.add_slot(mut s, .MachineInput, CST_GRP_INPUT, 36i16, 0i16, 16i32, 0u64)
+    let _: u16 = ContainerSession.add_slot(mut s, .MachineOutput, CST_GRP_OUTPUT, 90i16, 0i16, 0i32, 0u64)
+    let _: u16 = ContainerSession.add_slot(mut s, .GhostFilter, CST_GRP_GHOST, 108i16, 0i16, 0i32, 0u64)
+    // 5, 6: PlayerMain; 7, 8: PlayerHotbar
+    let _: u16 = ContainerSession.add_slot(mut s, .PlayerMain, CST_GRP_MAIN, 0i16, 40i16, 0i32, 0u64)
+    let _: u16 = ContainerSession.add_slot(mut s, .PlayerMain, CST_GRP_MAIN, 18i16, 40i16, 0i32, 0u64)
+    let _: u16 = ContainerSession.add_slot(mut s, .PlayerHotbar, CST_GRP_HOTBAR, 0i16, 60i16, 0i32, 0u64)
+    let _: u16 = ContainerSession.add_slot(mut s, .PlayerHotbar, CST_GRP_HOTBAR, 18i16, 60i16, 0i32, 0u64)
+
+    ContainerSession.add_item_tag(mut s, CST_ITEM_OAK, CST_TAG_PLANKS)
+    ContainerSession.add_item_tag(mut s, CST_ITEM_BIRCH, CST_TAG_PLANKS)
+
+    // Exact-before-tag ordering: recipe needs (#planks, 1) and (oak, 1); player has 1 oak + 1 birch
+    assert ContainerSession.set_slot(mut s, 5u16, SlotStack.new(CST_ITEM_OAK, 1i32, 64i32, 0u32))
+    assert ContainerSession.set_slot(mut s, 6u16, SlotStack.new(CST_ITEM_BIRCH, 1i32, 64i32, 0u32))
+    let req_tag: [(u64, i32, bool); 2] = [(CST_TAG_PLANKS, 1i32, true), (CST_ITEM_OAK, 1i32, false)]
+    let tgt2: [u16; 2] = [0u16, 1u16]
+    let t1: TransferResult = apply_jei_recipe_transfer(mut s, 0u32, req_tag, tgt2, false, true)
+    assert TransferResult.is_ok(t1) && t1.changed && t1.craft_count == 1u32
+    assert ContainerSession.get_slot(s, 0u16) == SlotStack.new(CST_ITEM_BIRCH, 1i32, 64i32, 0u32)
+    assert ContainerSession.get_slot(s, 1u16) == SlotStack.new(CST_ITEM_OAK, 1i32, 64i32, 0u32)
+
+    // Already satisfied with no spare stock -> NoChange
+    let t2: TransferResult = apply_jei_recipe_transfer(mut s, 1u32, req_tag, tgt2, false, true)
+    assert t2.status == .NoChange && !t2.changed && t2.craft_count == 1u32
+
+    // Return mismatched items first (swapping backwards-placed items in target slots!)
+    assert ContainerSession.set_slot(mut s, 0u16, SlotStack.new(CST_ITEM_STICK, 1i32, 64i32, 0u32))
+    assert ContainerSession.set_slot(mut s, 1u16, SlotStack.new(CST_ITEM_INGOT, 1i32, 64i32, 0u32))
+    let req_swap: [(u64, i32, bool); 2] = [(CST_ITEM_INGOT, 1i32, false), (CST_ITEM_STICK, 1i32, false)]
+    let t3: TransferResult = apply_jei_recipe_transfer(mut s, 1u32, req_swap, tgt2, false, true)
+    assert TransferResult.is_ok(t3) && t3.craft_count == 1u32
+    assert ContainerSession.get_slot(s, 0u16) == SlotStack.new(CST_ITEM_INGOT, 1i32, 64i32, 0u32)
+    assert ContainerSession.get_slot(s, 1u16) == SlotStack.new(CST_ITEM_STICK, 1i32, 64i32, 0u32)
+
+    // max_craft = true: 20 planks split across 2 slots -> 10 each
+    assert ContainerSession.set_slot(mut s, 0u16, SlotStack.empty())
+    assert ContainerSession.set_slot(mut s, 1u16, SlotStack.empty())
+    assert ContainerSession.set_slot(mut s, 5u16, SlotStack.new(CST_ITEM_OAK, 20i32, 64i32, 0u32))
+    let req_sticks: [(u64, i32, bool); 2] = [(CST_ITEM_OAK, 1i32, false), (CST_ITEM_OAK, 1i32, false)]
+    let t4: TransferResult = apply_jei_recipe_transfer(mut s, 2u32, req_sticks, tgt2, true, true)
+    assert TransferResult.is_ok(t4) && t4.craft_count == 10u32
+    assert ContainerSession.get_slot(s, 0u16).count == 10i32
+    assert ContainerSession.get_slot(s, 1u16).count == 10i32
+    assert SlotStack.is_empty(ContainerSession.get_slot(s, 5u16))
+
+    // max_craft capped by target slot max_stack_override = 16 (slot 2)
+    assert ContainerSession.set_slot(mut s, 5u16, SlotStack.new(CST_ITEM_STONE, 64i32, 64i32, 0u32))
+    let req_one: [(u64, i32, bool); 1] = [(CST_ITEM_STONE, 1i32, false)]
+    let tgt_cap: [u16; 1] = [2u16]
+    let t5: TransferResult = apply_jei_recipe_transfer(mut s, 3u32, req_one, tgt_cap, true, true)
+    assert TransferResult.is_ok(t5) && t5.craft_count == 16u32
+    assert ContainerSession.get_slot(s, 2u16) == SlotStack.new(CST_ITEM_STONE, 16i32, 64i32, 0u32)
+    assert ContainerSession.get_slot(s, 5u16).count == 48i32
+
+    // Atomic rollback on missing ingredient (even with mismatched item present in target slot!)
+    assert ContainerSession.set_slot(mut s, 0u16, SlotStack.new(CST_ITEM_DIRT, 3i32, 64i32, 0u32))
+    assert ContainerSession.set_slot(mut s, 1u16, SlotStack.empty())
+    assert ContainerSession.set_slot(mut s, 5u16, SlotStack.new(CST_ITEM_INGOT, 1i32, 64i32, 0u32))
+    assert ContainerSession.set_slot(mut s, 6u16, SlotStack.empty())
+    assert ContainerSession.set_slot(mut s, 7u16, SlotStack.empty())
+    assert ContainerSession.set_slot(mut s, 8u16, SlotStack.empty())
+    ContainerSession.clear_dirty(mut s)
+    let snap_miss: Vec<SlotStack> = cst_snapshot_slots(s)
+    let tm: TransferResult = apply_jei_recipe_transfer(mut s, 4u32, req_swap, tgt2, false, true)
+    assert tm.status == .MissingIngredients && !tm.changed && tm.missing_index == 1i32
+    cst_assert_slots_eq(s, snap_miss.view_of())
+    assert s.screen_rev == 4u32 && s.dirty_slots.len() == 0u64
+
+    // Atomic rollback on meta_id mismatch (2 plain + 2 named != 4 in one slot)
+    assert ContainerSession.set_slot(mut s, 0u16, SlotStack.empty())
+    assert ContainerSession.set_slot(mut s, 5u16, SlotStack.new(CST_ITEM_INGOT, 2i32, 64i32, 0u32))
+    assert ContainerSession.set_slot(mut s, 6u16, SlotStack.new(CST_ITEM_INGOT, 2i32, 64i32, 99u32))
+    let snap_meta: Vec<SlotStack> = cst_snapshot_slots(s)
+    let req_4: [(u64, i32, bool); 1] = [(CST_ITEM_INGOT, 4i32, false)]
+    let tgt_0: [u16; 1] = [0u16]
+    let tmeta: TransferResult = apply_jei_recipe_transfer(mut s, 4u32, req_4, tgt_0, false, true)
+    assert tmeta.status == .MissingIngredients && !tmeta.changed
+    cst_assert_slots_eq(s, snap_meta.view_of())
+
+    // Atomic rollback on full inventory (displaced mismatched dirt cannot fit)
+    assert ContainerSession.set_slot(mut s, 0u16, SlotStack.new(CST_ITEM_DIRT, 1i32, 64i32, 0u32))
+    assert ContainerSession.set_slot(mut s, 5u16, SlotStack.new(CST_ITEM_INGOT, 1i32, 64i32, 0u32))
+    assert ContainerSession.set_slot(mut s, 6u16, SlotStack.new(CST_ITEM_STONE, 64i32, 64i32, 0u32))
+    assert ContainerSession.set_slot(mut s, 7u16, SlotStack.new(CST_ITEM_COAL, 64i32, 64i32, 0u32))
+    assert ContainerSession.set_slot(mut s, 8u16, SlotStack.new(CST_ITEM_ORE, 64i32, 64i32, 0u32))
+    let snap_full: Vec<SlotStack> = cst_snapshot_slots(s)
+    let req_ing: [(u64, i32, bool); 1] = [(CST_ITEM_INGOT, 1i32, false)]
+    let tf: TransferResult = apply_jei_recipe_transfer(mut s, 4u32, req_ing, tgt_0, false, true)
+    assert tf.status == .InventoryFull && !tf.changed
+    cst_assert_slots_eq(s, snap_full.view_of())
+    assert s.screen_rev == 4u32 && s.dirty_slots.len() == 0u64
+
+    // Rejections: reach, stale rev, length mismatch, negative count, bad targets
+    assert apply_jei_recipe_transfer(mut s, 4u32, req_ing, tgt_0, false, false).status == .OutOfReach
+    assert apply_jei_recipe_transfer(mut s, 3u32, req_ing, tgt_0, false, true).status == .StaleRevision
+    assert apply_jei_recipe_transfer(mut s, 4u32, req_ing, tgt2, false, true).status == .InvalidRequest
+    let req_neg: [(u64, i32, bool); 1] = [(CST_ITEM_INGOT, -1i32, false)]
+    assert apply_jei_recipe_transfer(mut s, 4u32, req_neg, tgt_0, false, true).status == .InvalidRequest
+    let req_zero_h: [(u64, i32, bool); 1] = [(0u64, 1i32, false)]
+    assert apply_jei_recipe_transfer(mut s, 4u32, req_zero_h, tgt_0, false, true).status == .InvalidRequest
+    let tgt_dup: [u16; 2] = [0u16, 0u16]
+    assert apply_jei_recipe_transfer(mut s, 4u32, req_swap, tgt_dup, false, true).status == .InvalidTarget
+    let tgt_oob: [u16; 1] = [99u16]
+    assert apply_jei_recipe_transfer(mut s, 4u32, req_ing, tgt_oob, false, true).status == .InvalidTarget
+    let tgt_out: [u16; 1] = [3u16]
+    assert apply_jei_recipe_transfer(mut s, 4u32, req_ing, tgt_out, false, true).status == .InvalidTarget
+    let tgt_ghost: [u16; 1] = [4u16]
+    assert apply_jei_recipe_transfer(mut s, 4u32, req_ing, tgt_ghost, false, true).status == .InvalidTarget
+    let tgt_pl: [u16; 1] = [5u16]
+    assert apply_jei_recipe_transfer(mut s, 4u32, req_ing, tgt_pl, false, true).status == .InvalidTarget
+    cst_assert_slots_eq(s, snap_full.view_of())
+
+    // Already-present 1 craft + spare stock + max_craft=false -> increments to 2 crafts
+    assert ContainerSession.set_slot(mut s, 0u16, SlotStack.new(CST_ITEM_INGOT, 1i32, 64i32, 0u32))
+    assert ContainerSession.set_slot(mut s, 5u16, SlotStack.new(CST_ITEM_INGOT, 5i32, 64i32, 0u32))
+    let t_inc: TransferResult = apply_jei_recipe_transfer(mut s, 4u32, req_ing, tgt_0, false, true)
+    assert TransferResult.is_ok(t_inc) && t_inc.craft_count == 2u32
+    assert ContainerSession.get_slot(s, 0u16).count == 2i32
+    assert ContainerSession.get_slot(s, 5u16).count == 4i32
+
+    // All-zero required clears mismatched slot when space exists
+    assert ContainerSession.set_slot(mut s, 6u16, SlotStack.empty())
+    let req_clr: [(u64, i32, bool); 1] = [(0u64, 0i32, false)]
+    let t_clr: TransferResult = apply_jei_recipe_transfer(mut s, 5u32, req_clr, tgt_0, false, true)
+    assert TransferResult.is_ok(t_clr) && t_clr.craft_count == 0u32
+    assert SlotStack.is_empty(ContainerSession.get_slot(s, 0u16))
+}
+
+test "cs_session_isolation_and_revision_wrap" {
+    let a: ContainerSession = ContainerSession.new(10u64, 1u32, 0i32, 0i32, 0i32, 0i32)
+    let b: ContainerSession = ContainerSession.new(20u64, 2u32, 0i32, 0i32, 0i32, 0i32)
+    let _: u16 = ContainerSession.add_slot(mut a, .PlayerHotbar, 0u8, 0i16, 0i16, 0i32, 0u64)
+    let _: u16 = ContainerSession.add_slot(mut b, .PlayerHotbar, 0u8, 0i16, 0i16, 0i32, 0u64)
+    assert ContainerSession.set_slot(mut a, 0u16, SlotStack.new(CST_ITEM_STONE, 5i32, 64i32, 0u32))
+    assert ContainerSession.set_slot(mut b, 0u16, SlotStack.new(CST_ITEM_DIRT, 9i32, 64i32, 0u32))
+    a.screen_rev = 0xFFFF_FFFFu32
+    let r: ClickResult = apply_click(mut a, 0xFFFF_FFFFu32, 0i32, .PickupLeft, 0i32, false, true)
+    assert r.status == .Applied && r.new_rev == 0u32 && a.screen_rev == 0u32
+    assert b.player_entity_id == 20u64 && b.screen_rev == 0u32
+    assert ContainerSession.get_slot(b, 0u16) == SlotStack.new(CST_ITEM_DIRT, 9i32, 64i32, 0u32)
+}
+
+test "cs_fuzz_1000_clicks_mass_conservation" {
+    let s: ContainerSession = cst_build_furnace_session()
+    // Add armor (14) and fluid bucket (15) slots so all 10 SlotKind variants are present.
+    let _: u16 = ContainerSession.add_slot(mut s, .PlayerArmor, CST_GRP_ARMOR, 152i16, 84i16, 1i32, 0u64)
+    let _: u16 = ContainerSession.add_slot(mut s, .FluidBucket, CST_GRP_FLUID, 152i16, 102i16, 1i32, 0u64)
+
+    // Populate diverse stacks including identical item_hash with distinct meta_id.
+    assert ContainerSession.set_slot(mut s, 0u16, SlotStack.new(CST_ITEM_ORE, 12i32, 64i32, 0u32))
+    assert ContainerSession.set_slot(mut s, 1u16, SlotStack.new(CST_ITEM_COAL, 18i32, 64i32, 0u32))
+    assert ContainerSession.set_slot(mut s, 2u16, SlotStack.new(CST_ITEM_INGOT, 24i32, 64i32, 0u32))
+    assert ContainerSession.set_slot(mut s, 3u16, SlotStack.new(CST_ITEM_INGOT, 50i32, 64i32, 0x99u32))
+    assert ContainerSession.set_slot(mut s, 4u16, SlotStack.new(CST_ITEM_INGOT, 15i32, 64i32, 0x99u32))
+    assert ContainerSession.set_slot(mut s, 5u16, SlotStack.new(CST_ITEM_ORE, 20i32, 64i32, 0u32))
+    assert ContainerSession.set_slot(mut s, 6u16, SlotStack.new(CST_ITEM_PEARL, 11i32, 16i32, 0u32))
+    assert ContainerSession.set_slot(mut s, 7u16, SlotStack.new(CST_ITEM_PEARL, 7i32, 16i32, 3u32))
+    assert ContainerSession.set_slot(mut s, 8u16, SlotStack.new(CST_ITEM_SWORD, 1i32, 1i32, 0u32))
+    assert ContainerSession.set_slot(mut s, 9u16, SlotStack.new(CST_ITEM_SWORD, 1i32, 1i32, 0xE1C4u32))
+    assert ContainerSession.set_slot(mut s, 10u16, SlotStack.new(CST_ITEM_COAL, 30i32, 64i32, 0u32))
+    assert ContainerSession.set_slot(mut s, 11u16, SlotStack.new(CST_ITEM_STONE, 45i32, 64i32, 0u32))
+    assert ContainerSession.set_slot(mut s, 12u16, SlotStack.new(CST_ITEM_UPGRADE, 3i32, 64i32, 0u32))
+    assert ContainerSession.set_slot(mut s, 15u16, SlotStack.new(CST_ITEM_BUCKET, 1i32, 16i32, 0u32))
+
+    let initial_mass: Vec<(u64, u32, i64)> = compute_total_mass(s)
+    // Ghost slot 3 (count 50) must NOT be included in initial mass of (INGOT, 0x99) = 15.
+    assert mass_of(initial_mass.view_of(), CST_ITEM_INGOT, 0x99u32) == 15i64
+
+    let rng: u64 = CST_FUZZ_SEED
+    let action_hits: [u32; 10] = [0u32; 10]
+    let applied_count: u64 = 0u64
+    let rejected_count: u64 = 0u64
+    let prev_output_count: i32 = ContainerSession.get_slot(s, 2u16).count
+
+    let step: u64 = 0u64
+    while step < CST_FUZZ_CLICKS {
+        let pick: u64 = cst_rng_below(mut rng, 10u64)
+        let action: SlotAction = match pick {
+            0u64 => .PickupLeft,
+            1u64 => .PickupRight,
+            2u64 => .QuickMove,
+            3u64 => .SwapHotbar,
+            4u64 => .CloneCreative,
+            5u64 => .ThrowOne,
+            6u64 => .ThrowAll,
+            7u64 => .QuickCraft,
+            8u64 => .PickupAll,
+            _ => .Scroll,
+        }
+        action_hits[pick] += 1u32
+
+        let slot_id: i32 = if action == .QuickCraft {
+            let phase: u64 = cst_rng_below(mut rng, 6u64)
+            if phase == 1u64 || phase == 4u64 {
+                cst_rng_below(mut rng, 16u64).to_i32()
+            } else {
+                CONTAINER_SLOT_OUTSIDE
+            }
+        } else if cst_rng_below(mut rng, 25u64) == 0u64 {
+            CONTAINER_SLOT_OUTSIDE
+        } else if cst_rng_below(mut rng, 40u64) == 0u64 {
+            if cst_rng_below(mut rng, 2u64) == 0u64 { -1i32 } else { 20i32 }
+        } else {
+            cst_rng_below(mut rng, 16u64).to_i32()
+        }
+
+        let param: i32 = match action {
+            .SwapHotbar => {
+                let p: u64 = cst_rng_below(mut rng, 6u64)
+                if p == 5u64 { CONTAINER_SWAP_OFFHAND_PARAM } else { p.to_i32() }
+            }
+            .QuickCraft => {
+                if slot_id == CONTAINER_SLOT_OUTSIDE {
+                    let choices: [i32; 4] = [QUICK_CRAFT_BEGIN_LEFT, QUICK_CRAFT_END_LEFT, QUICK_CRAFT_BEGIN_RIGHT, QUICK_CRAFT_END_RIGHT]
+                    choices[cst_rng_below(mut rng, 4u64)]
+                } else if s.drag_state.active && s.drag_state.mode == .SingleEach {
+                    QUICK_CRAFT_ADD_RIGHT
+                } else {
+                    QUICK_CRAFT_ADD_LEFT
+                }
+            }
+            .PickupAll => cst_rng_below(mut rng, 2u64).to_i32(),
+            .Scroll => cst_rng_below(mut rng, 11u64).to_i32() - 5i32,
+            _ => 0i32,
+        }
+
+        let can_reach: bool = cst_rng_below(mut rng, 30u64) != 0u64
+        let rev: u32 = if cst_rng_below(mut rng, 30u64) == 0u64 {
+            s.screen_rev + 1u32
+        } else {
+            s.screen_rev
+        }
+
+        let pre_rev: u32 = s.screen_rev
+        let pre_drops: u64 = s.dropped_items.len()
+        let pre_dirty: u64 = s.dirty_slots.len()
+
+        let res: ClickResult = apply_click(mut s, rev, slot_id, action, param, false, can_reach)
+        if res.status == .Applied {
+            applied_count += 1u64
+        } else if res.status == .OutOfReach || res.status == .StaleRevision || res.status == .InvalidSlot || res.status == .NotCreative {
+            rejected_count += 1u64
+            assert s.screen_rev == pre_rev
+            assert s.dropped_items.len() == pre_drops
+            assert s.dirty_slots.len() == pre_dirty
+        }
+
+        // Exact conservation of EVERY (item_hash, meta_id) pair across slots + carried + dropped_items.
+        let cur_mass: Vec<(u64, u32, i64)> = compute_total_mass(s)
+        assert mass_totals_equal(cur_mass.view_of(), initial_mass.view_of())
+
+        // MachineOutput (slot 2) is strictly take-only: never gains items.
+        let cur_out: i32 = ContainerSession.get_slot(s, 2u16).count
+        assert cur_out <= prev_output_count
+        prev_output_count = cur_out
+
+        // Slot invariants: non-negative counts and per-slot max_stack_override respected on real slots.
+        assert s.slots.len() == s.defs.len()
+        let si: u64 = 0u64
+        while si < s.slots.len() {
+            let st: SlotStack = s.slots[si]
+            assert st.count >= 0i32
+            if !SlotStack.is_empty(st) && s.defs[si].kind != .GhostFilter {
+                let ov: i32 = s.defs[si].max_stack_override
+                let cap: i32 = if ov > 0i32 && ov < st.max_stack { ov } else { st.max_stack }
+                assert st.count <= cap
+            }
+            si += 1u64
+        }
+
+        step += 1u64
+    }
+
+    assert step == CST_FUZZ_CLICKS
+    assert applied_count > 50u64
+    assert rejected_count > 50u64
+    let a: u64 = 0u64
+    while a < 10u64 {
+        assert action_hits[a] > 0u32
+        a += 1u64
+    }
+}
+
+test "cs_zero_heap_allocs_hot_helpers" {
+    let s: ContainerSession = ContainerSession.new(1u64, 1u32, 0i32, 10i32, 64i32, -5i32)
+    let score: u64 = cst_zero_alloc_hot_helpers(s)
+    assert score == 16u64 * 31u64
+}

@@ -1,0 +1,886 @@
+namespace chunk
+
+// Unit, geometry, halo, AO/flip, layered tint, fluid, region arena, and
+// `@budget(max_heap_allocs: 0)` tests for `padded_snapshot.blood` edge/corner/light
+// helpers and `baked_mesher.blood`.
+
+priv fn bmt_make_cube_quads(sprite_id: u32, tint_index: i8, shade: bool, pass: u8) -> [BakedModelQuad; 6] {
+    [
+        baked_quad_box_face(0i16, 0i16, 0i16, 64i16, 64i16, 64i16, FACE_DOWN, sprite_id, FACE_DOWN.to_i8(), tint_index, shade, pass),
+        baked_quad_box_face(0i16, 0i16, 0i16, 64i16, 64i16, 64i16, FACE_UP, sprite_id, FACE_UP.to_i8(), tint_index, shade, pass),
+        baked_quad_box_face(0i16, 0i16, 0i16, 64i16, 64i16, 64i16, FACE_NORTH, sprite_id, FACE_NORTH.to_i8(), tint_index, shade, pass),
+        baked_quad_box_face(0i16, 0i16, 0i16, 64i16, 64i16, 64i16, FACE_SOUTH, sprite_id, FACE_SOUTH.to_i8(), tint_index, shade, pass),
+        baked_quad_box_face(0i16, 0i16, 0i16, 64i16, 64i16, 64i16, FACE_WEST, sprite_id, FACE_WEST.to_i8(), tint_index, shade, pass),
+        baked_quad_box_face(0i16, 0i16, 0i16, 64i16, 64i16, 64i16, FACE_EAST, sprite_id, FACE_EAST.to_i8(), tint_index, shade, pass),
+    ]
+}
+
+priv fn bmt_set_nibble(mut buf: [u8], x: u32, y: u32, z: u32, val: u8) {
+    let idx: u64 = section_idx(x, y, z).to_u64()
+    let bi: u64 = idx >> 1u64
+    let v: u8 = val & 0x0Fu8
+    if (idx & 1u64) == 0u64 {
+        buf[bi] = (buf[bi] & 0xF0u8) | v
+    } else {
+        buf[bi] = (buf[bi] & 0x0Fu8) | (v << 4u8)
+    }
+}
+
+priv fn bmt_assert_edge_written(
+    pad: PaddedSection,
+    fa: u8,
+    fb: u8,
+    base_val: u16,
+) {
+    let t: u32 = 0u32
+    while t < 16u32 {
+        let px: u32 = t + 1u32
+        let py: u32 = t + 1u32
+        let pz: u32 = t + 1u32
+        if fa == FACE_DOWN || fb == FACE_DOWN { py = 0u32 }
+        if fa == FACE_UP || fb == FACE_UP { py = 17u32 }
+        if fa == FACE_NORTH || fb == FACE_NORTH { pz = 0u32 }
+        if fa == FACE_SOUTH || fb == FACE_SOUTH { pz = 17u32 }
+        if fa == FACE_WEST || fb == FACE_WEST { px = 0u32 }
+        if fa == FACE_EAST || fb == FACE_EAST { px = 17u32 }
+        assert padded_section_get_padded(pad, px, py, pz) == base_val + t.to_u16()
+        t += 1u32
+    }
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn bmt_budget_compute_ao_light(
+    sec: PaddedSection,
+    opaque: [u8],
+) -> u64 {
+    let acc: u64 = 0u64
+    let f: u8 = 0u8
+    while f <= FACE_COUNT {
+        let su: i8 = -1i8
+        while su <= 1i8 {
+            let sv: i8 = -1i8
+            while sv <= 1i8 {
+                let a: VertexAoLight = compute_vertex_ao_light(sec, opaque, 0u32, 0u32, 0u32, f, su, sv, true)
+                let b: VertexAoLight = compute_vertex_ao_light(sec, opaque, 15u32, 15u32, 15u32, f, su, sv, false)
+                acc += a.ao.to_u64() + a.block_light.to_u64() + a.sky_light.to_u64()
+                acc += b.ao.to_u64() + b.block_light.to_u64() + b.sky_light.to_u64()
+                sv += 2i8
+            }
+            su += 2i8
+        }
+        f += 1u8
+    }
+    acc
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn bmt_budget_halo_copy(
+    mut pad: PaddedSection,
+    edge_le: [u8],
+    blk_2048: [u8],
+    sky_2048: [u8],
+) -> u64 {
+    let acc: u64 = 0u64
+    let fa: u8 = 0u8
+    while fa < FACE_COUNT {
+        if copy_neighbor_face_light_nibbles(mut pad, fa, blk_2048, sky_2048) {
+            acc += 1u64
+        }
+        let fb: u8 = 0u8
+        while fb < FACE_COUNT {
+            if copy_neighbor_edge_u16_le(mut pad, fa, fb, edge_le) {
+                acc += 1u64
+            }
+            if copy_neighbor_edge_light_nibbles(mut pad, fa, fb, blk_2048, sky_2048) {
+                acc += 1u64
+            }
+            fb += 1u8
+        }
+        fa += 1u8
+    }
+    let c: u8 = 0u8
+    while c <= CORNER_COUNT {
+        if copy_neighbor_corner_u16_le(mut pad, c, c.to_u16() + 1u16) {
+            acc += 1u64
+        }
+        if copy_neighbor_corner_light(mut pad, c, 7u8, 13u8) {
+            acc += 1u64
+        }
+        c += 1u8
+    }
+    if copy_center_light_nibbles(mut pad, blk_2048, sky_2048) {
+        acc += 1u64
+    }
+    acc
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn bmt_budget_mesh_and_emit(
+    sec: PaddedSection,
+    tbl: BakedModelTable,
+    sprites: [SpriteRect],
+    tints: [u32],
+    opts: BakedMeshOptions,
+    mut out: BakedSectionMesh,
+    reg: RegionOriginTable,
+    masks: [u8],
+    mut batch: MultiDrawBatch,
+) -> u64 {
+    let st: MeshStats = mesh_section_baked(sec, tbl, sprites, tints, opts, mut out)
+    let draws: u32 = region_origin_table_emit_pass(reg, LAYER_SOLID, masks, mut batch)
+    st.solid.to_u64() + st.cutout.to_u64() + st.translucent.to_u64() + draws.to_u64()
+}
+
+test "halo 12 edges and 8 corners partition cleanly without overlap" {
+    let pad: PaddedSection = padded_section_new()
+    padded_section_fill(mut pad, 0xAAAAu16, 5u8, 9u8)
+    let orig_non_air: u16 = pad.non_air_count
+
+    let pairs: [(u8, u8); 12] = [
+        (FACE_DOWN, FACE_NORTH),
+        (FACE_DOWN, FACE_SOUTH),
+        (FACE_DOWN, FACE_WEST),
+        (FACE_DOWN, FACE_EAST),
+        (FACE_UP, FACE_NORTH),
+        (FACE_UP, FACE_SOUTH),
+        (FACE_UP, FACE_WEST),
+        (FACE_UP, FACE_EAST),
+        (FACE_NORTH, FACE_WEST),
+        (FACE_NORTH, FACE_EAST),
+        (FACE_SOUTH, FACE_WEST),
+        (FACE_SOUTH, FACE_EAST),
+    ]
+    let edge_buf: [u8; 32] = [0u8; 32]
+    let pi: u64 = 0u64
+    while pi < 12u64 {
+        let base_val: u16 = 100u16 + (pi * 32u64).to_u16()
+        let t: u64 = 0u64
+        while t < 16u64 {
+            std.bytes.store_u16_le_slice(mut edge_buf, t * 2u64, base_val + t.to_u16())
+            t += 1u64
+        }
+        let p: (u8, u8) = pairs[pi]
+        assert copy_neighbor_edge_u16_le(mut pad, p.0, p.1, edge_buf)
+        pi += 1u64
+    }
+
+    // Verify all 12 edges remained distinct and uncorrupted.
+    let vj: u64 = 0u64
+    while vj < 12u64 {
+        let p: (u8, u8) = pairs[vj]
+        bmt_assert_edge_written(pad, p.0, p.1, 100u16 + (vj * 32u64).to_u16())
+        vj += 1u64
+    }
+
+    // Order independence: (FACE_NORTH, FACE_UP) writes the same edge as (FACE_UP, FACE_NORTH).
+    let rev_buf: [u8; 32] = [0u8; 32]
+    let rt: u64 = 0u64
+    while rt < 16u64 {
+        std.bytes.store_u16_le_slice(mut rev_buf, rt * 2u64, 900u16 + rt.to_u16())
+        rt += 1u64
+    }
+    assert copy_neighbor_edge_u16_le(mut pad, FACE_NORTH, FACE_UP, rev_buf)
+    bmt_assert_edge_written(pad, FACE_UP, FACE_NORTH, 900u16)
+
+    // Invalid pairs (same, opposite, out-of-range, short buffer) fail closed.
+    let short_edge: [u8; 31] = [0u8; 31]
+    assert !copy_neighbor_edge_u16_le(mut pad, FACE_UP, FACE_UP, rev_buf)
+    assert !copy_neighbor_edge_u16_le(mut pad, FACE_DOWN, FACE_UP, rev_buf)
+    assert !copy_neighbor_edge_u16_le(mut pad, FACE_NORTH, FACE_SOUTH, rev_buf)
+    assert !copy_neighbor_edge_u16_le(mut pad, FACE_WEST, FACE_EAST, rev_buf)
+    assert !copy_neighbor_edge_u16_le(mut pad, FACE_COUNT, FACE_UP, rev_buf)
+    assert !copy_neighbor_edge_u16_le(mut pad, FACE_UP, FACE_COUNT, rev_buf)
+    assert !copy_neighbor_edge_u16_le(mut pad, FACE_UP, FACE_NORTH, short_edge)
+
+    // Write all 8 diagonal corners with unique IDs.
+    let c: u8 = 0u8
+    while c < CORNER_COUNT {
+        assert copy_neighbor_corner_u16_le(mut pad, c, 2000u16 + c.to_u16())
+        c += 1u8
+    }
+    assert !copy_neighbor_corner_u16_le(mut pad, CORNER_COUNT, 9999u16)
+
+    // Check corner_index_from_faces in multiple permutations and invalid triples.
+    assert corner_index_from_faces(FACE_WEST, FACE_DOWN, FACE_NORTH) == .Some(0u8)
+    assert corner_index_from_faces(FACE_SOUTH, FACE_EAST, FACE_UP) == .Some(CORNER_POS_X | CORNER_POS_Y | CORNER_POS_Z)
+    assert corner_index_from_faces(FACE_UP, FACE_DOWN, FACE_EAST) == .None
+    assert corner_index_from_faces(FACE_COUNT, FACE_UP, FACE_NORTH) == .None
+
+    // Verify exact partition count: 192 edge voxels, 8 corner voxels, 5632 untouched (4096 + 1536).
+    let untouched: u32 = 0u32
+    let edge_v: u32 = 0u32
+    let corner_v: u32 = 0u32
+    let py: u32 = 0u32
+    while py < PADDED_SIZE {
+        let pz: u32 = 0u32
+        while pz < PADDED_SIZE {
+            let px: u32 = 0u32
+            while px < PADDED_SIZE {
+                let st: u16 = padded_section_get_padded(pad, px, py, pz)
+                let bx: u32 = if px == 0u32 || px == 17u32 { 1u32 } else { 0u32 }
+                let by: u32 = if py == 0u32 || py == 17u32 { 1u32 } else { 0u32 }
+                let bz: u32 = if pz == 0u32 || pz == 17u32 { 1u32 } else { 0u32 }
+                let bsum: u32 = bx + by + bz
+                if bsum == 3u32 {
+                    let ci: u16 = (if px == 17u32 { 1u16 } else { 0u16 })
+                        | (if py == 17u32 { 2u16 } else { 0u16 })
+                        | (if pz == 17u32 { 4u16 } else { 0u16 })
+                    assert st == 2000u16 + ci
+                    corner_v += 1u32
+                } else if bsum == 2u32 {
+                    assert st != 0xAAAAu16
+                    edge_v += 1u32
+                } else {
+                    assert st == 0xAAAAu16
+                    untouched += 1u32
+                }
+                let pi_idx: u64 = padded_idx(px, py, pz).to_u64()
+                assert pad.block_light[pi_idx] == 5u8
+                assert pad.sky_light[pi_idx] == 9u8
+                px += 1u32
+            }
+            pz += 1u32
+        }
+        py += 1u32
+    }
+    assert edge_v == 192u32
+    assert corner_v == 8u32
+    assert untouched == 5632u32
+    assert pad.non_air_count == orig_non_air
+}
+
+test "halo light nibbles center faces edges and corners unpack accurately" {
+    let pad: PaddedSection = padded_section_new()
+    padded_section_fill_light(mut pad, 14u8, 13u8)
+
+    let c_blk: Vec<u8> = Vec.filled<u8>(SNAPSHOT_LIGHT_SECTION_BYTES, 0u8)
+    let c_sky: Vec<u8> = Vec.filled<u8>(SNAPSHOT_LIGHT_SECTION_BYTES, 0u8)
+    let y: u32 = 0u32
+    while y < 16u32 {
+        let z: u32 = 0u32
+        while z < 16u32 {
+            let x: u32 = 0u32
+            while x < 16u32 {
+                let bv: u8 = ((x * 3u32 + y * 5u32 + z * 7u32) & 15u32).to_u8()
+                let sv: u8 = ((x + y * 2u32 + z * 11u32) & 15u32).to_u8()
+                bmt_set_nibble(mut c_blk.view_of_mut(), x, y, z, bv)
+                bmt_set_nibble(mut c_sky.view_of_mut(), x, y, z, sv)
+                x += 1u32
+            }
+            z += 1u32
+        }
+        y += 1u32
+    }
+    assert copy_center_light_nibbles(mut pad, c_blk.view_of(), c_sky.view_of())
+
+    // Short slices fail closed.
+    let short_l: [u8; 2047] = [0u8; 2047]
+    assert !copy_center_light_nibbles(mut pad, short_l, c_sky.view_of())
+    assert !copy_center_light_nibbles(mut pad, c_blk.view_of(), short_l)
+    assert !copy_neighbor_face_light_nibbles(mut pad, FACE_UP, short_l, c_sky.view_of())
+    assert !copy_neighbor_face_light_nibbles(mut pad, FACE_COUNT, c_blk.view_of(), c_sky.view_of())
+    assert !copy_neighbor_edge_light_nibbles(mut pad, FACE_UP, FACE_DOWN, c_blk.view_of(), c_sky.view_of())
+    assert !copy_neighbor_corner_light(mut pad, CORNER_COUNT, 1u8, 2u8)
+
+    // Verify interior matched and halo stayed sentinel (14, 13).
+    assert pad.block_light[padded_idx(0u32, 1u32, 1u32).to_u64()] == 14u8
+    assert pad.sky_light[padded_idx(17u32, 17u32, 17u32).to_u64()] == 13u8
+    assert pad.block_light[padded_idx(4u32, 8u32, 6u32).to_u64()] == ((3u32 * 3u32 + 7u32 * 5u32 + 5u32 * 7u32) & 15u32).to_u8()
+    assert pad.sky_light[padded_idx(4u32, 8u32, 6u32).to_u64()] == ((3u32 + 7u32 * 2u32 + 5u32 * 11u32) & 15u32).to_u8()
+
+    // Copy each face from c_blk/c_sky and verify the touching neighbor slice was read.
+    let f: u8 = 0u8
+    while f < FACE_COUNT {
+        assert copy_neighbor_face_light_nibbles(mut pad, f, c_blk.view_of(), c_sky.view_of())
+        f += 1u8
+    }
+    // FACE_WEST reads neighbor nx = 15 (high nibble) into px = 0.
+    let exp_west_b: u8 = ((15u32 * 3u32 + 4u32 * 5u32 + 9u32 * 7u32) & 15u32).to_u8()
+    assert pad.block_light[padded_idx(0u32, 5u32, 10u32).to_u64()] == exp_west_b
+    // FACE_EAST reads neighbor nx = 0 (low nibble) into px = 17.
+    let exp_east_s: u8 = ((0u32 + 4u32 * 2u32 + 9u32 * 11u32) & 15u32).to_u8()
+    assert pad.sky_light[padded_idx(17u32, 5u32, 10u32).to_u64()] == exp_east_s
+    // FACE_DOWN reads neighbor ny = 15 into py = 0.
+    let exp_down_b: u8 = ((2u32 * 3u32 + 15u32 * 5u32 + 6u32 * 7u32) & 15u32).to_u8()
+    assert pad.block_light[padded_idx(3u32, 0u32, 7u32).to_u64()] == exp_down_b
+    // FACE_UP reads neighbor ny = 0 into py = 17.
+    let exp_up_s: u8 = ((2u32 + 0u32 + 6u32 * 11u32) & 15u32).to_u8()
+    assert pad.sky_light[padded_idx(3u32, 17u32, 7u32).to_u64()] == exp_up_s
+
+    // Edge and corner light keep smooth AO corners from reading 0.
+    assert copy_neighbor_edge_light_nibbles(mut pad, FACE_UP, FACE_EAST, c_blk.view_of(), c_sky.view_of())
+    let exp_edge_b: u8 = ((0u32 + 0u32 + 5u32 * 7u32) & 15u32).to_u8()
+    assert pad.block_light[padded_idx(17u32, 17u32, 6u32).to_u64()] == exp_edge_b
+    assert copy_neighbor_corner_light(mut pad, CORNER_POS_X | CORNER_POS_Y | CORNER_POS_Z, 0xFB, 0xEA)
+    assert pad.block_light[padded_idx(17u32, 17u32, 17u32).to_u64()] == 0x0Bu8
+    assert pad.sky_light[padded_idx(17u32, 17u32, 17u32).to_u64()] == 0x0Au8
+}
+
+test "terrain vertex exact 16 byte layout round trip and sprite rect remap" {
+    assert std.mem.size_of<TerrainVertex>() == 16u64
+    assert std.mem.size_of<TerrainVertex>() == TERRAIN_VERTEX_BYTES
+    assert std.mem.size_of<SpriteRect>() == 8u64
+
+    let v: TerrainVertex = terrain_vertex_pack(
+        1024i16, -64i16, 3583i16,
+        255u16,
+        12345u16, 54321u16,
+        0x11223344u32,
+        240u8, 132u8,
+        FACE_NORTH, BAKED_BUCKET_UNASSIGNED, LAYER_TRANSLUCENT,
+    )
+    assert terrain_vertex_pos(v) == (1024i16, -64i16, 3583i16)
+    assert terrain_vertex_section_id(v) == 255u16
+    assert v.u == 12345u16
+    assert v.v == 54321u16
+    assert v.color_rgba8 == 0x11223344u32
+    assert terrain_vertex_light(v) == (240u8, 132u8)
+    assert terrain_vertex_light_sum(v) == (60u8, 33u8)
+    assert terrain_vertex_normal_face(v) == FACE_NORTH
+    assert terrain_vertex_facing_bucket(v) == BAKED_BUCKET_UNASSIGNED
+    assert terrain_vertex_render_pass(v) == LAYER_TRANSLUCENT
+
+    let wire: [u8; 16] = [0u8; 16]
+    assert terrain_vertex_write_le(v, mut wire, 0u64)
+    assert !terrain_vertex_write_le(v, mut wire, 1u64)
+    assert std.bytes.load_u32_le(wire, 0u64) == v.pos_xy_sec
+    assert std.bytes.load_u32_le(wire, 4u64) == v.pos_z_light_flags
+    assert std.bytes.load_u16_le(wire, 8u64) == 12345u16
+    assert std.bytes.load_u16_le(wire, 10u64) == 54321u16
+    assert std.bytes.load_u32_le(wire, 12u64) == 0x11223344u32
+
+    // SpriteRect remaps endpoints identically, handles midpoints and flipped rects.
+    let rect: SpriteRect = SpriteRect { u0: 1000u16, v0: 4000u16, u1: 5000u16, v1: 2000u16 }
+    assert sprite_rect_remap_uv(rect, 0u16, 0u16) == (1000u16, 4000u16)
+    assert sprite_rect_remap_uv(rect, 65535u16, 65535u16) == (5000u16, 2000u16)
+    let mid: (u16, u16) = sprite_rect_remap_uv(rect, 32768u16, 32768u16)
+    assert mid == (3000u16, 3000u16)
+}
+
+test "interior opaque face culling emits 10 quads for 2 adjacent stone cubes" {
+    let tbl: BakedModelTable = baked_model_table_new(4u32)
+    let stone_q: [BakedModelQuad; 6] = bmt_make_cube_quads(0u32, BAKED_TINT_NONE, true, LAYER_SOLID)
+    assert baked_model_table_set_state(mut tbl, 1u32, stone_q, BakedOcclusion.FullOpaque)
+
+    let pad: PaddedSection = padded_section_new()
+    padded_section_fill_light(mut pad, 0u8, 15u8)
+    padded_section_set(mut pad, 5u32, 5u32, 5u32, 1u16)
+    padded_section_set(mut pad, 6u32, 5u32, 5u32, 1u16)
+
+    let sprites: [SpriteRect; 1] = [sprite_rect_full()]
+    let no_tints: [u32] = []
+    let out: BakedSectionMesh = baked_section_mesh_with_capacity(16u64)
+    let stats: MeshStats = mesh_section_baked(pad, tbl, sprites, no_tints, baked_mesh_options_default(7u16), mut out)
+
+    assert stats.solid == 10u32
+    assert stats.cutout == 0u32
+    assert stats.translucent == 0u32
+    assert stats.culled_faces == 2u32
+    assert out.vertices.len() == 40u64
+    assert out.indices.len() == 60u64
+
+    // DOWN/UP/NORTH/SOUTH each have 2 quads (12 indices); WEST/EAST each have 1 quad (6 indices).
+    assert out.buckets[baked_mesh_bucket_index(LAYER_SOLID, BAKED_BUCKET_DOWN)].index_count == 12u32
+    assert out.buckets[baked_mesh_bucket_index(LAYER_SOLID, BAKED_BUCKET_UP)].index_count == 12u32
+    assert out.buckets[baked_mesh_bucket_index(LAYER_SOLID, BAKED_BUCKET_NORTH)].index_count == 12u32
+    assert out.buckets[baked_mesh_bucket_index(LAYER_SOLID, BAKED_BUCKET_SOUTH)].index_count == 12u32
+    assert out.buckets[baked_mesh_bucket_index(LAYER_SOLID, BAKED_BUCKET_WEST)].index_count == 6u32
+    assert out.buckets[baked_mesh_bucket_index(LAYER_SOLID, BAKED_BUCKET_EAST)].index_count == 6u32
+    assert out.buckets[baked_mesh_bucket_index(LAYER_SOLID, BAKED_BUCKET_UNASSIGNED)].index_count == 0u32
+}
+
+test "non-cubic slab stair cross foliage and sloped fluid quad emission" {
+    let tbl: BakedModelTable = baked_model_table_new(8u32)
+    // State 1: bottom slab (y in 0..32 = 0.5 block), top face uncullable (inset at y=32).
+    let slab: [BakedModelQuad; 6] = [
+        baked_quad_box_face(0i16, 0i16, 0i16, 64i16, 32i16, 64i16, FACE_DOWN, 0u32, FACE_DOWN.to_i8(), BAKED_TINT_NONE, true, LAYER_SOLID),
+        baked_quad_box_face(0i16, 0i16, 0i16, 64i16, 32i16, 64i16, FACE_UP, 0u32, BAKED_CULL_NONE, BAKED_TINT_NONE, true, LAYER_SOLID),
+        baked_quad_box_face(0i16, 0i16, 0i16, 64i16, 32i16, 64i16, FACE_NORTH, 0u32, FACE_NORTH.to_i8(), BAKED_TINT_NONE, true, LAYER_SOLID),
+        baked_quad_box_face(0i16, 0i16, 0i16, 64i16, 32i16, 64i16, FACE_SOUTH, 0u32, FACE_SOUTH.to_i8(), BAKED_TINT_NONE, true, LAYER_SOLID),
+        baked_quad_box_face(0i16, 0i16, 0i16, 64i16, 32i16, 64i16, FACE_WEST, 0u32, FACE_WEST.to_i8(), BAKED_TINT_NONE, true, LAYER_SOLID),
+        baked_quad_box_face(0i16, 0i16, 0i16, 64i16, 32i16, 64i16, FACE_EAST, 0u32, FACE_EAST.to_i8(), BAKED_TINT_NONE, true, LAYER_SOLID),
+    ]
+    assert baked_model_table_set_state(mut tbl, 1u32, slab, BakedOcclusion.None)
+
+    // State 2: stair upper step (2 extra quads shown here: top step + inner riser).
+    let stair: [BakedModelQuad; 2] = [
+        baked_quad_box_face(0i16, 32i16, 0i16, 32i16, 64i16, 64i16, FACE_UP, 1u32, FACE_UP.to_i8(), BAKED_TINT_NONE, true, LAYER_SOLID),
+        baked_quad_box_face(0i16, 32i16, 0i16, 32i16, 64i16, 64i16, FACE_EAST, 1u32, BAKED_CULL_NONE, BAKED_TINT_NONE, true, LAYER_SOLID),
+    ]
+    assert baked_model_table_set_state(mut tbl, 2u32, stair, BakedOcclusion.None)
+
+    // State 3: cross foliage (4 double-sided diagonal X-quads, cutout pass, UNASSIGNED bucket).
+    let cross: [BakedModelQuad; 4] = [
+        baked_quad_cross(0u8, 2u32, 0i8, LAYER_CUTOUT),
+        baked_quad_cross(1u8, 2u32, 0i8, LAYER_CUTOUT),
+        baked_quad_cross(2u8, 2u32, 0i8, LAYER_CUTOUT),
+        baked_quad_cross(3u8, 2u32, 0i8, LAYER_CUTOUT),
+    ]
+    assert baked_model_table_set_state(mut tbl, 3u32, cross, BakedOcclusion.None)
+
+    // State 4: sloped fluid top (source level 0 -> 56 sloping down to level 4 -> 28).
+    assert baked_fluid_top_height_q6(0u8) == 56i16
+    assert baked_fluid_top_height_q6(1u8) == 49i16
+    assert baked_fluid_top_height_q6(4u8) == 28i16
+    assert baked_fluid_top_height_q6(7u8) == 7i16
+    assert baked_fluid_top_height_q6(8u8) == 64i16
+    let fluid: [BakedModelQuad; 1] = [
+        baked_quad_fluid_top(
+            baked_fluid_top_height_q6(0u8),
+            baked_fluid_top_height_q6(0u8),
+            baked_fluid_top_height_q6(4u8),
+            baked_fluid_top_height_q6(4u8),
+            3u32,
+            1i8,
+        ),
+    ]
+    assert baked_model_table_set_state(mut tbl, 4u32, fluid, BakedOcclusion.CullSelf)
+
+    let sprites: [SpriteRect; 4] = [
+        SpriteRect { u0: 0u16, v0: 0u16, u1: 16384u16, v1: 16384u16 },
+        SpriteRect { u0: 16384u16, v0: 0u16, u1: 32768u16, v1: 16384u16 },
+        SpriteRect { u0: 0u16, v0: 16384u16, u1: 16384u16, v1: 32768u16 },
+        SpriteRect { u0: 32768u16, v0: 32768u16, u1: 65535u16, v1: 65535u16 },
+    ]
+    let sprite_vec: Vec<SpriteRect> = Vec.with_capacity<SpriteRect>(4u64)
+    let spi: u64 = 0u64
+    while spi < 4u64 {
+        sprite_vec.push(sprites[spi])
+        spi += 1u64
+    }
+    let mesher: BakedModelChunkMesher = baked_mesher_new(move tbl, move sprite_vec)
+
+    let pad: PaddedSection = padded_section_new()
+    padded_section_fill_light(mut pad, 12u8, 15u8)
+    padded_section_set(mut pad, 1u32, 0u32, 1u32, 1u16)
+    padded_section_set(mut pad, 3u32, 0u32, 1u32, 2u16)
+    padded_section_set(mut pad, 5u32, 0u32, 1u32, 3u16)
+    padded_section_set(mut pad, 7u32, 0u32, 1u32, 4u16)
+
+    let opts: BakedMeshOptions = BakedMeshOptions {
+        section_id: 3u16,
+        tint_mode: BakedTintMode.Uniform,
+        uniform_tints: [0x64C832FFu32, 0x3F76E4C0u32, TINT_WHITE, TINT_WHITE],
+    }
+    let no_tints: [u32] = []
+    let out: BakedSectionMesh = baked_section_mesh_new()
+    let stats: MeshStats = mesher.mesh_section(pad, no_tints, opts, mut out)
+
+    assert stats.solid == 8u32
+    assert stats.cutout == 4u32
+    assert stats.translucent == 1u32
+    assert stats.culled_faces == 0u32
+    assert out.buckets[baked_mesh_bucket_index(LAYER_CUTOUT, BAKED_BUCKET_UNASSIGNED)].index_count == 24u32
+    assert out.buckets[baked_mesh_bucket_index(LAYER_TRANSLUCENT, BAKED_BUCKET_UNASSIGNED)].index_count == 6u32
+    assert out.translucent_quads.len() == 1u64
+
+    // Verify sloped fluid quad centroid: x in [7, 8] -> 7.5, y = (56+56+28+28)/256 = 0.65625, z = 1.5.
+    let tq: TranslucentQuad = out.translucent_quads[0u64]
+    assert tq.cx == 7.5f32
+    assert tq.cy == 168.0f32 / 256.0f32
+    assert tq.cz == 1.5f32
+
+    // Verify slab top quad vertices sit at y = 32 (0.5 block) and stair riser sits at x = 3*64 + 32 = 224.
+    let up_r: BakedBucketRange = out.buckets[baked_mesh_bucket_index(LAYER_SOLID, BAKED_BUCKET_UP)]
+    assert up_r.vertex_count == 8u32
+    let p_slab: (i16, i16, i16) = terrain_vertex_pos(out.vertices[up_r.first_vertex.to_u64()])
+    assert p_slab.1 == 32i16
+    assert out.vertices[up_r.first_vertex.to_u64()].u <= 16384u16
+
+    // Cross foliage keeps exact unshaded tint_index 0 color.
+    let cut_r: BakedBucketRange = out.buckets[baked_mesh_bucket_index(LAYER_CUTOUT, BAKED_BUCKET_UNASSIGNED)]
+    assert out.vertices[cut_r.first_vertex.to_u64()].color_rgba8 == 0x64C832FFu32
+
+    // Sloped fluid passes cleanly through sort_translucent_indices.
+    let skeys: [u64; 1] = [0u64; 1]
+    let sord: [u32; 1] = [0u32; 1]
+    let sout: [u32; 6] = [0u32; 6]
+    assert sort_translucent_indices(out.translucent_quads.view_of(), 0.0f64, 0.0f64, 0.0f64, mut skeys, mut sord, mut sout) == 6u64
+    assert sout[0u64] == tq.base_vert
+    assert sout[5u64] == tq.base_vert
+}
+
+test "grass_block_side_overlay dual tint_index -1 vs 0" {
+    let tbl: BakedModelTable = baked_model_table_new(4u32)
+    // Two coplanar SOUTH quads: untinted dirt base (tint_index = -1) and tinted grass overlay (tint_index = 0).
+    let grass_side: [BakedModelQuad; 2] = [
+        baked_quad_box_face(0i16, 0i16, 0i16, 64i16, 64i16, 64i16, FACE_SOUTH, 0u32, FACE_SOUTH.to_i8(), BAKED_TINT_NONE, true, LAYER_SOLID),
+        baked_quad_box_face(0i16, 0i16, 0i16, 64i16, 64i16, 64i16, FACE_SOUTH, 1u32, FACE_SOUTH.to_i8(), 0i8, true, LAYER_CUTOUT),
+    ]
+    assert baked_model_table_set_state(mut tbl, 1u32, grass_side, BakedOcclusion.FullOpaque)
+
+    let pad: PaddedSection = padded_section_new()
+    padded_section_fill_light(mut pad, 0u8, 15u8)
+    padded_section_set(mut pad, 4u32, 4u32, 4u32, 1u16)
+
+    let tints: Vec<u32> = Vec.filled<u32>(SECTION_VOL.to_u64() * 4u64, TINT_WHITE)
+    tints[section_idx(4u32, 4u32, 4u32).to_u64() * 4u64 + 0u64] = 0x50A020FFu32
+
+    let sprites: [SpriteRect; 2] = [sprite_rect_full(), sprite_rect_full()]
+    let out: BakedSectionMesh = baked_section_mesh_new()
+    let stats: MeshStats = mesh_section_baked(pad, tbl, sprites, tints.view_of(), baked_mesh_options_default(0u16), mut out)
+    assert stats.solid == 1u32
+    assert stats.cutout == 1u32
+
+    // FACE_SOUTH directional shade is 0.8 (800 per-mille), AO is 3 (1000 per-mille).
+    let base_r: BakedBucketRange = out.buckets[baked_mesh_bucket_index(LAYER_SOLID, BAKED_BUCKET_SOUTH)]
+    let over_r: BakedBucketRange = out.buckets[baked_mesh_bucket_index(LAYER_CUTOUT, BAKED_BUCKET_SOUTH)]
+    assert out.vertices[base_r.first_vertex.to_u64()].color_rgba8 == baked_modulate_color_rgba8(TINT_WHITE, 800u32, 1000u32)
+    assert out.vertices[over_r.first_vertex.to_u64()].color_rgba8 == baked_modulate_color_rgba8(0x50A020FFu32, 800u32, 1000u32)
+    assert out.vertices[base_r.first_vertex.to_u64()].color_rgba8 != out.vertices[over_r.first_vertex.to_u64()].color_rgba8
+}
+
+test "ao values 0..3 smooth light averaging and diagonal flip rule" {
+    let tbl: BakedModelTable = baked_model_table_new(4u32)
+    let cube: [BakedModelQuad; 6] = bmt_make_cube_quads(0u32, BAKED_TINT_NONE, true, LAYER_SOLID)
+    assert baked_model_table_set_state(mut tbl, 1u32, cube, BakedOcclusion.FullOpaque)
+
+    // Verify AO brightness factors.
+    assert baked_ao_factor_f32(0u8) == 0.5f32
+    assert baked_ao_factor_f32(1u8) == 0.65f32
+    assert baked_ao_factor_f32(2u8) == 0.8f32
+    assert baked_ao_factor_f32(3u8) == 1.0f32
+
+    // Verify flip predicate across all symmetric and asymmetric cases.
+    assert baked_should_flip_quad(0u8, 3u8, 3u8, 3u8)
+    assert !baked_should_flip_quad(3u8, 0u8, 3u8, 3u8)
+    assert !baked_should_flip_quad(3u8, 3u8, 3u8, 3u8)
+    assert !baked_should_flip_quad(1u8, 0u8, 2u8, 3u8)
+
+    // Place a single opaque block at (5, 5, 5) and test all 4 AO levels on FACE_UP (+Y, corner (-Z, -X)).
+    let pad: PaddedSection = padded_section_new()
+    padded_section_fill_light(mut pad, 0u8, 12u8)
+    padded_section_set(mut pad, 5u32, 5u32, 5u32, 1u16)
+    let op: [u8] = tbl.is_full_opaque.view_of()
+
+    // 0 occluders -> AO = 3, light = 12 * 16 = 192.
+    let r3: VertexAoLight = compute_vertex_ao_light(pad, op, 5u32, 5u32, 5u32, FACE_UP, -1i8, -1i8, true)
+    assert r3.ao == 3u8
+    assert r3.sky_light == 192u8
+
+    // 1 corner occluder at (4, 6, 4) -> AO = 2.
+    padded_section_set(mut pad, 4u32, 6u32, 4u32, 1u16)
+    padded_section_set_light(mut pad, 5u32, 7u32, 5u32, 0u8, 0u8)
+    let r2: VertexAoLight = compute_vertex_ao_light(pad, op, 5u32, 5u32, 5u32, FACE_UP, -1i8, -1i8, true)
+    assert r2.ao == 2u8
+    // Opaque corner light 0 is substituted with center 12, so sky_light stays 192.
+    assert r2.sky_light == 192u8
+
+    // 1 side + 1 corner -> AO = 1.
+    padded_section_set(mut pad, 5u32, 6u32, 4u32, 1u16)
+    let r1: VertexAoLight = compute_vertex_ao_light(pad, op, 5u32, 5u32, 5u32, FACE_UP, -1i8, -1i8, true)
+    assert r1.ao == 1u8
+
+    // Both sides occluded (even without corner!) -> AO = 0, and bright corner light is blocked.
+    padded_section_set(mut pad, 4u32, 6u32, 4u32, 0u16)
+    padded_section_set_light(mut pad, 5u32, 7u32, 5u32, 15u8, 15u8)
+    padded_section_set(mut pad, 4u32, 6u32, 5u32, 1u16)
+    let r0: VertexAoLight = compute_vertex_ao_light(pad, op, 5u32, 5u32, 5u32, FACE_UP, -1i8, -1i8, true)
+    assert r0.ao == 0u8
+    assert r0.block_light == 0u8
+    assert r0.sky_light == 192u8
+
+    // Non-opaque halo corner reads via copy_neighbor_corner_u16_le at chunk corner (0, 0, 0) FACE_DOWN.
+    let edge_pad: PaddedSection = padded_section_new()
+    padded_section_fill_light(mut edge_pad, 8u8, 8u8)
+    padded_section_set(mut edge_pad, 0u32, 0u32, 0u32, 1u16)
+    assert copy_neighbor_corner_u16_le(mut edge_pad, 0u8, 1u16)
+    let rc: VertexAoLight = compute_vertex_ao_light(edge_pad, op, 0u32, 0u32, 0u32, FACE_DOWN, -1i8, -1i8, true)
+    assert rc.ao == 2u8
+
+    // Meshing the flipped quad emits (1, 2, 3, 3, 0, 1) when c0 is darkened, and (0, 1, 2, 2, 3, 0) when c1 is darkened.
+    let single_pad: PaddedSection = padded_section_new()
+    padded_section_fill_light(mut single_pad, 0u8, 15u8)
+    padded_section_set(mut single_pad, 0u32, 15u32, 0u32, 1u16)
+    // Corner (px=0, py=17, pz=0) = CORNER_POS_Y darkens FACE_UP c0 of block (0, 15, 0)!
+    assert copy_neighbor_corner_u16_le(mut single_pad, CORNER_POS_Y, 1u16)
+    let sprites: [SpriteRect; 1] = [sprite_rect_full()]
+    let no_tints: [u32] = []
+    let out: BakedSectionMesh = baked_section_mesh_new()
+    let _s1: MeshStats = mesh_section_baked(single_pad, tbl, sprites, no_tints, baked_mesh_options_default(0u16), mut out)
+    let up_r: BakedBucketRange = out.buckets[baked_mesh_bucket_index(LAYER_SOLID, BAKED_BUCKET_UP)]
+    assert up_r.index_count == 6u32
+    let bv: u32 = up_r.first_vertex
+    let fi: u64 = up_r.first_index.to_u64()
+    assert out.indices[fi] == bv + 1u32
+    assert out.indices[fi + 1u64] == bv + 2u32
+    assert out.indices[fi + 2u64] == bv + 3u32
+    assert out.indices[fi + 3u64] == bv + 3u32
+    assert out.indices[fi + 4u64] == bv
+    assert out.indices[fi + 5u64] == bv + 1u32
+
+    // Remove CORNER_POS_Y and place halo occluder at (px=0, py=17, pz=2) to darken c1 = (0, 64, 64) -> ao0+ao2=6 > 5 -> NO FLIP!
+    assert copy_neighbor_corner_u16_le(mut single_pad, CORNER_POS_Y, 0u16)
+    padded_section_set_padded(mut single_pad, 0u32, 17u32, 2u32, 1u16)
+    let _s2: MeshStats = mesh_section_baked(single_pad, tbl, sprites, no_tints, baked_mesh_options_default(0u16), mut out)
+    let up_r2: BakedBucketRange = out.buckets[baked_mesh_bucket_index(LAYER_SOLID, BAKED_BUCKET_UP)]
+    let bv2: u32 = up_r2.first_vertex
+    let fi2: u64 = up_r2.first_index.to_u64()
+    assert out.indices[fi2] == bv2
+    assert out.indices[fi2 + 1u64] == bv2 + 1u32
+    assert out.indices[fi2 + 2u64] == bv2 + 2u32
+    assert out.indices[fi2 + 3u64] == bv2 + 2u32
+    assert out.indices[fi2 + 4u64] == bv2 + 3u32
+    assert out.indices[fi2 + 5u64] == bv2
+}
+
+test "region origin table 256 distinct sections and zero-overlap multi-draw math" {
+    let tbl: BakedModelTable = baked_model_table_new(2u32)
+    let cube: [BakedModelQuad; 6] = bmt_make_cube_quads(0u32, BAKED_TINT_NONE, true, LAYER_SOLID)
+    assert baked_model_table_set_state(mut tbl, 1u32, cube, BakedOcclusion.FullOpaque)
+
+    let pad: PaddedSection = padded_section_new()
+    padded_section_set(mut pad, 8u32, 8u32, 8u32, 1u16)
+    let sprites: [SpriteRect; 1] = [sprite_rect_full()]
+    let no_tints: [u32] = []
+    let mesh: BakedSectionMesh = baked_section_mesh_with_capacity(8u64)
+
+    // Each section has 6 quads = 24 verts, 36 indices. 256 sections = 6144 verts, 9216 indices.
+    let reg: RegionOriginTable = region_origin_table_new(6144u32, 9216u32)
+    let seen_slot: [bool; 256] = [false; 256]
+    let seen_v: Vec<u8> = Vec.filled<u8>(6144u64, 0u8)
+    let seen_i: Vec<u8> = Vec.filled<u8>(9216u64, 0u8)
+
+    let ly: i32 = 0i32
+    while ly < 4i32 {
+        let lz: i32 = 0i32
+        while lz < 8i32 {
+            let lx: i32 = 0i32
+            while lx < 8i32 {
+                // Include negative region coordinates to exercise Euclidean slot modulo.
+                let sx: i32 = lx - 16i32
+                let sy: i32 = ly - 4i32
+                let sz: i32 = lz + 8i32
+                let expected_slot: u16 = region_section_slot(sx, sy, sz)
+                let _st: MeshStats = mesh_section_baked(pad, tbl, sprites, no_tints, baked_mesh_options_default(expected_slot), mut mesh)
+                assert terrain_vertex_section_id(mesh.vertices[0u64]) == expected_slot
+                let inserted: Option<u16> = region_origin_table_upsert(mut reg, sx, sy, sz, mesh)
+                assert inserted == .Some(expected_slot)
+                assert !seen_slot[expected_slot.to_u64()]
+                seen_slot[expected_slot.to_u64()] = true
+
+                let e: RegionSectionEntry = reg.entries[expected_slot.to_u64()]
+                assert e.occupied
+                assert e.sx == sx && e.sy == sy && e.sz == sz
+                assert e.vertex_span_len == 24u32
+                assert e.index_span_len == 36u32
+                let k: u32 = 0u32
+                while k < 24u32 {
+                    let vi: u64 = (e.vertex_span_start + k).to_u64()
+                    assert seen_v[vi] == 0u8
+                    seen_v[vi] = 1u8
+                    k += 1u32
+                }
+                let m: u32 = 0u32
+                while m < 36u32 {
+                    let ii: u64 = (e.index_span_start + m).to_u64()
+                    assert seen_i[ii] == 0u8
+                    seen_i[ii] = 1u8
+                    m += 1u32
+                }
+                lx += 1i32
+            }
+            lz += 1i32
+        }
+        ly += 1i32
+    }
+    assert reg.active_count == 256u32
+    assert reg.vertex_used == 6144u32
+    assert reg.index_used == 9216u32
+    assert reg.free_vertices.len() == 0u64
+    assert reg.free_indices.len() == 0u64
+
+    // Pack origins for UBO/samplerBuffer and verify jitter-free f64-relative packing.
+    let origins_i32: Vec<i32> = Vec.filled<i32>(1024u64, 0i32)
+    assert region_origin_table_pack_origins_i32(reg, mut origins_i32.view_of_mut())
+    let s0: u64 = region_section_slot(-16i32, -4i32, 8i32).to_u64() * 4u64
+    assert origins_i32[s0] == -16i32
+    assert origins_i32[s0 + 1u64] == -4i32
+    assert origins_i32[s0 + 2u64] == 8i32
+    assert origins_i32[s0 + 3u64] == 1i32
+
+    let origins_f32: Vec<f32> = Vec.filled<f32>(1024u64, 0.0f32)
+    assert region_origin_table_pack_origins_rel_f32(reg, -256.0f64, -64.0f64, 128.0f64, mut origins_f32.view_of_mut())
+    assert origins_f32[s0] == 0.0f32
+    assert origins_f32[s0 + 1u64] == 0.0f32
+    assert origins_f32[s0 + 2u64] == 0.0f32
+    assert origins_f32[s0 + 3u64] == 1.0f32
+    assert !region_origin_table_pack_origins_rel_f32(reg, std.f64.NAN, 0.0f64, 0.0f64, mut origins_f32.view_of_mut())
+
+    // Emit all 6 solid faces across all 256 sections -> 1536 draws, non-overlapping byte offsets.
+    let batch: MultiDrawBatch = multi_draw_batch_new(2048u64)
+    let no_masks: [u8] = []
+    let dc: u32 = region_origin_table_emit_pass(reg, LAYER_SOLID, no_masks, mut batch)
+    assert dc == 1536u32
+    assert batch.counts.len() == 1536u64
+    assert batch.byte_offsets.len() == 1536u64
+    assert batch.base_vertices.len() == 1536u64
+    let draw_seen_i: Vec<u8> = Vec.filled<u8>(9216u64, 0u8)
+    let di: u64 = 0u64
+    while di < 1536u64 {
+        assert batch.counts[di] == 6i32
+        assert (batch.byte_offsets[di] & 3u64) == 0u64
+        let first_idx: u64 = batch.byte_offsets[di] >> 2u64
+        let bv: i32 = batch.base_vertices[di]
+        assert bv >= 0i32 && bv <= 6120i32
+        let j: u64 = 0u64
+        while j < 6u64 {
+            assert draw_seen_i[first_idx + j] == 0u8
+            draw_seen_i[first_idx + j] = 1u8
+            j += 1u64
+        }
+        di += 1u64
+    }
+
+    // Remove and verify atomic rollback on oversized upsert + full coalescing on removal.
+    let big_pad: PaddedSection = padded_section_new()
+    padded_section_set(mut big_pad, 1u32, 1u32, 1u32, 1u16)
+    padded_section_set(mut big_pad, 4u32, 1u32, 1u32, 1u16)
+    let big_mesh: BakedSectionMesh = baked_section_mesh_new()
+    let _bs: MeshStats = mesh_section_baked(big_pad, tbl, sprites, no_tints, baked_mesh_options_default(0u16), mut big_mesh)
+    assert big_mesh.vertices.len() == 48u64
+    // Only 24 verts freed on replace, so 48-vert upsert must fail and keep slot 0 intact!
+    assert region_origin_table_upsert(mut reg, -16i32, -4i32, 8i32, big_mesh) == .None
+    assert reg.active_count == 256u32
+    assert reg.entries[0u64].occupied && reg.entries[0u64].vertex_span_len == 24u32
+
+    // Remove two adjacent slots -> coalesced 48-vert span accepts big_mesh!
+    assert region_origin_table_remove(mut reg, 0u16)
+    assert region_origin_table_remove(mut reg, 1u16)
+    assert region_origin_table_upsert(mut reg, -16i32, -4i32, 8i32, big_mesh) == .Some(0u16)
+    assert reg.vertex_used == 6144u32
+    assert reg.index_used == 9216u32
+
+    // Remove all remaining slots -> single coalesced free span per arena.
+    let r: u16 = 0u16
+    while r < 256u16 {
+        let _rm: bool = region_origin_table_remove(mut reg, r)
+        r += 1u16
+    }
+    assert reg.active_count == 0u32
+    assert reg.vertex_used == 0u32
+    assert reg.index_used == 0u32
+    assert reg.free_vertices.len() == 1u64
+    assert reg.free_vertices[0u64] == RegionFreeSpan { start: 0u32, len: 6144u32 }
+    assert reg.free_indices.len() == 1u64
+    assert reg.free_indices[0u64] == RegionFreeSpan { start: 0u32, len: 9216u32 }
+}
+
+test "zero heap allocation budget on ao light halo edge copy and mesher" {
+    let tbl: BakedModelTable = baked_model_table_new(2u32)
+    let cube: [BakedModelQuad; 6] = bmt_make_cube_quads(0u32, BAKED_TINT_NONE, true, LAYER_SOLID)
+    assert baked_model_table_set_state(mut tbl, 1u32, cube, BakedOcclusion.FullOpaque)
+
+    let pad: PaddedSection = padded_section_new()
+    padded_section_set(mut pad, 0u32, 0u32, 0u32, 1u16)
+    padded_section_set(mut pad, 15u32, 15u32, 15u32, 1u16)
+    let edge_le: [u8; 32] = [1u8; 32]
+    let blk_2048: Vec<u8> = Vec.filled<u8>(SNAPSHOT_LIGHT_SECTION_BYTES, 0x5Au8)
+    let sky_2048: Vec<u8> = Vec.filled<u8>(SNAPSHOT_LIGHT_SECTION_BYTES, 0xFFu8)
+
+    let h: u64 = bmt_budget_halo_copy(mut pad, edge_le, blk_2048.view_of(), sky_2048.view_of())
+    assert h == 6u64 + 24u64 + 24u64 + 8u64 + 8u64 + 1u64
+
+    let a: u64 = bmt_budget_compute_ao_light(pad, tbl.is_full_opaque.view_of())
+    assert a > 0u64
+
+    let sprites: [SpriteRect; 1] = [sprite_rect_full()]
+    let no_tints: [u32] = []
+    let out: BakedSectionMesh = baked_section_mesh_with_capacity(32u64)
+    let reg: RegionOriginTable = region_origin_table_new(256u32, 384u32)
+    let _st: MeshStats = mesh_section_baked(pad, tbl, sprites, no_tints, baked_mesh_options_default(0u16), mut out)
+    assert region_origin_table_upsert(mut reg, 0i32, 0i32, 0i32, out) == .Some(0u16)
+    let masks: [u8; 256] = [0x7Fu8; 256]
+    let batch: MultiDrawBatch = multi_draw_batch_new(64u64)
+    let m: u64 = bmt_budget_mesh_and_emit(
+        pad, tbl, sprites, no_tints, baked_mesh_options_default(0u16),
+        mut out, reg, masks, mut batch,
+    )
+    assert m == 12u64 + 6u64
+}
+test "smooth padded biome tint cull self inset slab light and selective face masks" {
+    assert std.mem.size_of<RegionSectionEntry>() == 32u64
+
+    let tbl: BakedModelTable = baked_model_table_new(4u32)
+    let glass_q: [BakedModelQuad; 6] = bmt_make_cube_quads(0u32, BAKED_TINT_NONE, true, LAYER_TRANSLUCENT)
+    let stone_q: [BakedModelQuad; 6] = bmt_make_cube_quads(0u32, 0i8, true, LAYER_SOLID)
+    let slab_top: [BakedModelQuad; 1] = [
+        baked_quad_box_face(0i16, 0i16, 0i16, 64i16, 32i16, 64i16, FACE_UP, 0u32, BAKED_CULL_NONE, BAKED_TINT_NONE, true, LAYER_SOLID),
+    ]
+    assert baked_model_table_set_state(mut tbl, 1u32, glass_q, BakedOcclusion.CullSelf)
+    assert baked_model_table_set_state(mut tbl, 2u32, stone_q, BakedOcclusion.FullOpaque)
+    assert baked_model_table_set_state(mut tbl, 3u32, slab_top, BakedOcclusion.None)
+
+    // 2 adjacent CullSelf glass cubes cull shared face (10 quads), and do NOT occlude AO or adjacent stone.
+    let pad: PaddedSection = padded_section_new()
+    padded_section_fill_light(mut pad, 0u8, 15u8)
+    padded_section_set(mut pad, 4u32, 4u32, 4u32, 1u16)
+    padded_section_set(mut pad, 5u32, 4u32, 4u32, 1u16)
+    let sprites: [SpriteRect; 1] = [sprite_rect_full()]
+    let no_tints: [u32] = []
+    let out: BakedSectionMesh = baked_section_mesh_new()
+    let gs: MeshStats = mesh_section_baked(pad, tbl, sprites, no_tints, baked_mesh_options_default(0u16), mut out)
+    assert gs.translucent == 10u32
+    assert gs.culled_faces == 2u32
+
+    // Mixed non-opaque light averaging: center=12, side1=opaque(0), side2=8, corner=4 -> sum=12+12+8+4=36 -> 144.
+    let lpad: PaddedSection = padded_section_new()
+    padded_section_fill_light(mut lpad, 0u8, 0u8)
+    padded_section_set(mut lpad, 5u32, 5u32, 5u32, 2u16)
+    padded_section_set_light(mut lpad, 6u32, 7u32, 6u32, 12u8, 12u8)
+    // FACE_UP (-u = -Z, -v = -X): side1=(6,7,5) opaque light 0, side2=(5,7,6) air light 8, corner=(5,7,5) air light 4.
+    padded_section_set_padded(mut lpad, 6u32, 7u32, 5u32, 2u16)
+    padded_section_set_light(mut lpad, 6u32, 7u32, 5u32, 0u8, 0u8)
+    padded_section_set_light(mut lpad, 5u32, 7u32, 6u32, 8u8, 8u8)
+    padded_section_set_light(mut lpad, 5u32, 7u32, 5u32, 4u8, 4u8)
+    let mix: VertexAoLight = compute_vertex_ao_light(lpad, tbl.is_full_opaque.view_of(), 5u32, 5u32, 5u32, FACE_UP, -1i8, -1i8, true)
+    assert mix.ao == 2u8
+    assert mix.block_light == 144u8
+    assert mix.sky_light == 144u8
+
+    // Inset slab top (y=32) samples light inside its own voxel plane (y=5) rather than y=6.
+    let spad: PaddedSection = padded_section_new()
+    padded_section_fill_light(mut spad, 10u8, 10u8)
+    padded_section_set(mut spad, 5u32, 5u32, 5u32, 3u16)
+    // Darken plane y=6 (py=7) completely; slab's own plane y=5 (py=6) stays 10 -> sky_light = 160.
+    padded_section_set_light(mut spad, 6u32, 7u32, 6u32, 0u8, 0u8)
+    let _ss: MeshStats = mesh_section_baked(spad, tbl, sprites, no_tints, baked_mesh_options_default(0u16), mut out)
+    let slab_r: BakedBucketRange = out.buckets[baked_mesh_bucket_index(LAYER_SOLID, BAKED_BUCKET_UP)]
+    assert terrain_vertex_light(out.vertices[slab_r.first_vertex.to_u64()]) == (160u8, 160u8)
+
+    // SmoothPadded 4-corner biome tint averages across the halo boundary for block (0, 5, 0) FACE_UP c0.
+    let tpad: PaddedSection = padded_section_new()
+    padded_section_fill_light(mut tpad, 0u8, 15u8)
+    padded_section_set(mut tpad, 0u32, 5u32, 0u32, 2u16)
+    let ptints: Vec<u32> = Vec.filled<u32>(PADDED_VOL.to_u64() * 4u64, 0x000000FFu32)
+    ptints[padded_idx(1u32, 6u32, 1u32).to_u64() * 4u64] = 0xFF0000FFu32
+    ptints[padded_idx(0u32, 6u32, 1u32).to_u64() * 4u64] = 0x00FF00FFu32
+    ptints[padded_idx(1u32, 6u32, 0u32).to_u64() * 4u64] = 0x0000FFFFu32
+    ptints[padded_idx(0u32, 6u32, 0u32).to_u64() * 4u64] = 0xFFFFFFFFu32
+    let topts: BakedMeshOptions = BakedMeshOptions {
+        section_id: 1u16,
+        tint_mode: BakedTintMode.SmoothPadded,
+        uniform_tints: [TINT_WHITE; 4],
+    }
+    let _ts: MeshStats = mesh_section_baked(tpad, tbl, sprites, ptints.view_of(), topts, mut out)
+    let up_r: BakedBucketRange = out.buckets[baked_mesh_bucket_index(LAYER_SOLID, BAKED_BUCKET_UP)]
+    // Average of (255,0,0), (0,255,0), (0,0,255), (255,255,255) = (510+2)/4 = 128 per channel.
+    assert out.vertices[up_r.first_vertex.to_u64()].color_rgba8 == 0x808080FFu32
+
+    // Selective face_mask_by_slot culling and region_origin_table_bucket accessor.
+    let reg: RegionOriginTable = region_origin_table_new(128u32, 192u32)
+    assert region_origin_table_upsert(mut reg, 0i32, 0i32, 0i32, out) == .Some(0u16)
+    let d_up: RegionBucketDraw = region_origin_table_bucket(reg, 0u16, LAYER_SOLID, BAKED_BUCKET_UP)
+    assert d_up.index_count == 6u32
+    assert d_up.base_vertex == 0i32
+    let batch: MultiDrawBatch = multi_draw_batch_new(16u64)
+    let mask_zero: [u8; 1] = [0u8]
+    assert region_origin_table_emit_pass(reg, LAYER_SOLID, mask_zero, mut batch) == 0u32
+    let mask_up: [u8; 1] = [1u8 << BAKED_BUCKET_UP]
+    assert region_origin_table_emit_pass(reg, LAYER_SOLID, mask_up, mut batch) == 1u32
+    assert batch.counts[0u64] == 6i32
+    assert batch.byte_offsets[0u64] == d_up.first_index.to_u64() * 4u64
+}

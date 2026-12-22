@@ -1,0 +1,382 @@
+namespace bot
+
+// `ai.AStar3D`-backed 3D waypoint planning, goal enqueueing, and live replanning for
+// `BotController`. Reuses the controller's internal generation-stamped `AStar3D` solver and
+// scratch waypoint buffer so steady-state planning performs zero heap allocations after warmup.
+
+/// Default maximum safe vertical drop in blocks for grounded `AStar3D` navigation.
+pub const DEFAULT_GOTO_MAX_DROP: u32 = 3u32
+
+/// Default maximum `AStar3D` node expansions when `GotoPlanOptions.max_expansions` is `0`.
+pub const DEFAULT_GOTO_MAX_EXPANSIONS: u32 = 4096u32
+
+priv const I32_MIN_F64: f64 = -2147483648.0f64
+priv const I32_MAX_F64: f64 = 2147483647.0f64
+
+/// Borrowed YZX voxel passability grid passed to `AStar3D`-backed `goto` planners.
+///
+/// Uses `ai.AStar3D` indexing: `idx = ((ly * sz) + lz) * sx + lx`, where `solid[idx] == 0`
+/// is passable and any non-zero byte is solid.
+@derive(Copy)
+pub struct GotoGrid {
+    /// World X coordinate of local voxel `(0, 0, 0)`.
+    pub ox: i32
+    /// World Y coordinate of local voxel `(0, 0, 0)`.
+    pub oy: i32
+    /// World Z coordinate of local voxel `(0, 0, 0)`.
+    pub oz: i32
+    /// Grid extent along the X axis in blocks.
+    pub sx: u32
+    /// Grid extent along the Y axis in blocks.
+    pub sy: u32
+    /// Grid extent along the Z axis in blocks.
+    pub sz: u32
+    /// Flattened YZX passability bytes (`0` = passable, non-zero = solid).
+    pub solid: [u8]
+}
+
+/// Constructs a `GotoGrid` over world-origin `(ox, oy, oz)` with dimensions `(sx, sy, sz)`.
+pub fn goto_grid(ox: i32, oy: i32, oz: i32, sx: u32, sy: u32, sz: u32, solid: [u8]) -> GotoGrid {
+    GotoGrid {
+        ox: ox
+        oy: oy
+        oz: oz
+        sx: sx
+        sy: sy
+        sz: sz
+        solid: solid
+    }
+}
+
+/// Pathfinding and locomotion parameters for `AStar3D`-backed `goto` jobs.
+@derive(Copy, Eq)
+pub struct GotoPlanOptions {
+    /// Arrival stop radius in blocks (`<= 0.0` or non-finite uses the default `0.35`).
+    pub radius: f32
+    /// When `true`, hold sprint while steering along aligned path segments.
+    pub sprint: bool
+    /// When `true`, search with 6-neighbor `ai.AStar3D.find_path_fly`; otherwise use grounded `find_path`.
+    pub fly: bool
+    /// Maximum safe vertical drop in blocks for grounded planning (`0` forbids all drops).
+    pub max_drop: u32
+    /// Maximum `AStar3D` node expansions (`0` defaults to `DEFAULT_GOTO_MAX_EXPANSIONS`).
+    pub max_expansions: u32
+    /// Maximum execution ticks (`0` uses `max_job_ticks` or `DEFAULT_MAX_JOB_TICKS`).
+    pub timeout_ticks: u32
+}
+
+/// Returns default grounded `GotoPlanOptions` (`radius = 0.35`, `sprint = false`, `fly = false`,
+/// `max_drop = DEFAULT_GOTO_MAX_DROP`, `max_expansions = DEFAULT_GOTO_MAX_EXPANSIONS`, `timeout_ticks = 0`).
+pub fn GotoPlanOptions.default() -> GotoPlanOptions {
+    GotoPlanOptions {
+        radius: 0.35f32
+        sprint: false
+        fly: false
+        max_drop: DEFAULT_GOTO_MAX_DROP
+        max_expansions: DEFAULT_GOTO_MAX_EXPANSIONS
+        timeout_ticks: 0u32
+    }
+}
+
+/// Outcome category returned by `enqueue_goto_goal`, `enqueue_goto_from_pose`, and `replan_goto`.
+@derive(Copy, Eq)
+pub enum GotoPlanStatus {
+    /// Exact goal was reached and waypoints were queued (or replaced on the active `Goto` job).
+    Queued
+    /// Goal could not be reached within the voxel grid (blocked by walls, cliffs, gaps, or solid/OOB start).
+    Unreachable
+    /// Search stopped at `max_expansions` before reaching `goal`.
+    Exhausted
+    /// Planned path exceeded `MAX_WAYPOINTS` (`4096`).
+    PathTooLong
+    /// FIFO job queue is full (`MAX_QUEUED_JOBS`), or no `Goto` job is active when replanning.
+    QueueFull
+    /// Caller-supplied `BotPose` had non-finite or out-of-`i32` block coordinates.
+    InvalidPose
+}
+
+/// Combined status, assigned `job_id`, and raw `ai.PathResult` for an `AStar3D`-backed `goto` request.
+@derive(Copy, Eq)
+pub struct GotoPlanOutcome {
+    /// High-level planning and enqueue/replan status.
+    pub status: GotoPlanStatus
+    /// Assigned 1-based `job_id` when `status == .Queued` (or active `job_id` on replan); `0` otherwise.
+    pub job_id: u32
+    /// Raw summary returned by `ai.AStar3D` (zeroed when rejected before searching).
+    pub path: ai.PathResult
+}
+
+priv fn empty_path_result() -> ai.PathResult {
+    ai.PathResult { reached: false, exhausted: false, len: 0u32, expansions: 0u32 }
+}
+
+priv fn plan_outcome(status: GotoPlanStatus, job_id: u32, path: ai.PathResult) -> GotoPlanOutcome {
+    GotoPlanOutcome { status: status, job_id: job_id, path: path }
+}
+
+priv fn effective_max_expansions(opts: GotoPlanOptions) -> u32 {
+    if opts.max_expansions == 0u32 { DEFAULT_GOTO_MAX_EXPANSIONS } else { opts.max_expansions }
+}
+
+priv fn pose_to_block_pos(pose: BotPose) -> Option<ai.BlockPos> {
+    if !vec3_finite(pose.x, pose.y, pose.z) {
+        return .None
+    }
+    let fx: f64 = std.f64.floor(pose.x)
+    let fy: f64 = std.f64.floor(pose.y)
+    let fz: f64 = std.f64.floor(pose.z)
+    if fx < I32_MIN_F64 || fx > I32_MAX_F64
+        || fy < I32_MIN_F64 || fy > I32_MAX_F64
+        || fz < I32_MIN_F64 || fz > I32_MAX_F64
+    {
+        return .None
+    }
+    .Some(ai.block_pos(fx.to_i32(), fy.to_i32(), fz.to_i32()))
+}
+
+priv fn run_solver_into(
+    mut solver: ai.AStar3D,
+    grid: GotoGrid,
+    start: ai.BlockPos,
+    goal: ai.BlockPos,
+    opts: GotoPlanOptions,
+    mut out_path: Vec<ai.BlockPos>,
+) -> ai.PathResult {
+    let max_exp: u32 = effective_max_expansions(opts)
+    if opts.fly {
+        ai.AStar3D.find_path_fly(
+            mut solver,
+            grid.ox,
+            grid.oy,
+            grid.oz,
+            grid.sx,
+            grid.sy,
+            grid.sz,
+            grid.solid,
+            start,
+            goal,
+            max_exp,
+            mut out_path,
+        )
+    } else {
+        ai.AStar3D.find_path(
+            mut solver,
+            grid.ox,
+            grid.oy,
+            grid.oz,
+            grid.sx,
+            grid.sy,
+            grid.sz,
+            grid.solid,
+            start,
+            goal,
+            opts.max_drop,
+            max_exp,
+            mut out_path,
+        )
+    }
+}
+
+priv fn reserve_vec_cap_to<T>(mut v: Vec<T>, target: u64) {
+    let cur: u64 = v.len()
+    if target > cur {
+        v.reserve(target - cur)
+    }
+}
+
+/// Pre-allocates `b`'s internal `ai.AStar3D` tables and waypoint scratch buffers for grids of
+/// up to `grid_cells` voxels and paths of up to `max_path_len` waypoints (clamped to `MAX_WAYPOINTS`).
+///
+/// Calling this once before entering a tick loop keeps subsequent `plan_goto`, `enqueue_goto_goal`,
+/// and `replan_goto` calls strictly allocation-free within those bounds.
+pub fn reserve_pathfinder(mut b: BotController, grid_cells: u64, max_path_len: u64) {
+    let capped_path: u64 = if max_path_len > MAX_WAYPOINTS { MAX_WAYPOINTS } else { max_path_len }
+    if b.solver.seen.len() < grid_cells {
+        b.solver = ai.AStar3D.new(grid_cells)
+    }
+    let heap_cap: u64 = if grid_cells > 256u64 { grid_cells * 2u64 } else { 256u64 }
+    reserve_vec_cap_to<u32>(mut b.solver.heap_node, heap_cap)
+    reserve_vec_cap_to<f32>(mut b.solver.heap_f, heap_cap)
+    reserve_vec_cap_to<ai.BlockPos>(mut b.path_scratch, capped_path)
+    reserve_vec_cap_to<(i32, i32, i32)>(mut b.waypoints, capped_path)
+    reserve_vec_cap_to<(i32, i32, i32)>(mut b.queued_waypoints, capped_path)
+}
+
+/// Replaces the waypoint list of an active `Goto` job directly from an `ai.BlockPos` slice
+/// and resets its waypoint index and stuck counter.
+///
+/// Returns `true` when an active `Goto` job was updated, or `false` when no `Goto` job is
+/// active or `waypoints.len() > MAX_WAYPOINTS`.
+pub fn replace_goto_blocks(mut b: BotController, waypoints: [ai.BlockPos]) -> bool {
+    if !b.has_active || b.active.kind != .Goto || waypoints.len() > MAX_WAYPOINTS {
+        return false
+    }
+    b.waypoints.clear()
+    let i: u64 = 0u64
+    while i < waypoints.len() {
+        let bp: ai.BlockPos = waypoints[i]
+        b.waypoints.push((bp.x, bp.y, bp.z))
+        i += 1u64
+    }
+    b.wp_index = 0u32
+    b.stuck_ticks = 0u32
+    b.active.has_goal = false
+    true
+}
+
+/// Returns the target `ai.BlockPos` of the currently active `Goto` job, or `.None` if no
+/// `Goto` job with a goal or non-empty waypoint list is active.
+pub fn active_goto_goal(b: BotController) -> Option<ai.BlockPos> {
+    if !b.has_active || b.active.kind != .Goto {
+        return .None
+    }
+    if b.active.has_goal {
+        return .Some(ai.block_pos(b.active.bx, b.active.by, b.active.bz))
+    }
+    let n: u64 = b.waypoints.len()
+    if n == 0u64 {
+        return .None
+    }
+    let (wx, wy, wz): (i32, i32, i32) = b.waypoints[n - 1u64]
+    .Some(ai.block_pos(wx, wy, wz))
+}
+
+/// Runs `b`'s reusable `ai.AStar3D` solver from `start` to `goal` over `grid`, writing the
+/// resulting path (or closest reachable partial path when `reached == false`) into `out_path`.
+pub fn plan_goto(
+    mut b: BotController,
+    grid: GotoGrid,
+    start: ai.BlockPos,
+    goal: ai.BlockPos,
+    opts: GotoPlanOptions,
+    mut out_path: Vec<ai.BlockPos>,
+) -> ai.PathResult {
+    run_solver_into(mut b.solver, grid, start, goal, opts, mut out_path)
+}
+
+/// Plans a path from `start` to `goal` over `grid` using `ai.AStar3D` and enqueues a `Goto` job
+/// when `goal` is reached within `MAX_WAYPOINTS`.
+///
+/// When `goal` is unreachable, the expansion budget is exhausted, the path exceeds
+/// `MAX_WAYPOINTS`, or the job queue is full, no job is enqueued and `job_id` is `0`.
+pub fn enqueue_goto_goal(
+    mut b: BotController,
+    grid: GotoGrid,
+    start: ai.BlockPos,
+    goal: ai.BlockPos,
+    opts: GotoPlanOptions,
+) -> GotoPlanOutcome {
+    if b.queue.len() >= MAX_QUEUED_JOBS {
+        return plan_outcome(.QueueFull, 0u32, empty_path_result())
+    }
+    let pr: ai.PathResult = run_solver_into(mut b.solver, grid, start, goal, opts, mut b.path_scratch)
+    if !pr.reached {
+        let st: GotoPlanStatus = if pr.exhausted { .Exhausted } else { .Unreachable }
+        return plan_outcome(st, 0u32, pr)
+    }
+    let wlen: u64 = b.path_scratch.len()
+    if wlen == 0u64 {
+        return plan_outcome(.Unreachable, 0u32, pr)
+    }
+    if wlen > MAX_WAYPOINTS {
+        return plan_outcome(.PathTooLong, 0u32, pr)
+    }
+    ensure_queued_waypoint_room(mut b, wlen)
+    let start_off: u32 = b.queued_waypoints.len().to_u32()
+    let i: u64 = 0u64
+    while i < wlen {
+        let bp: ai.BlockPos = b.path_scratch[i]
+        b.queued_waypoints.push((bp.x, bp.y, bp.z))
+        i += 1u64
+    }
+    let job: BotJob = idle_job()
+    job.kind = .Goto
+    job.radius = opts.radius
+    job.sprint = opts.sprint
+    job.timeout_ticks = opts.timeout_ticks
+    job.wp_start = start_off
+    job.wp_len = wlen.to_u32()
+    job.has_goal = true
+    job.bx = goal.x
+    job.by = goal.y
+    job.bz = goal.z
+    let jid: u32 = push_job(mut b, job)
+    if jid == 0u32 {
+        return plan_outcome(.QueueFull, 0u32, pr)
+    }
+    plan_outcome(.Queued, jid, pr)
+}
+
+/// Converts `pose`'s floored feet position to an `ai.BlockPos` and calls `enqueue_goto_goal`.
+/// Returns `GotoPlanStatus.InvalidPose` when `pose` has non-finite or out-of-`i32` coordinates.
+pub fn enqueue_goto_from_pose(
+    mut b: BotController,
+    grid: GotoGrid,
+    pose: BotPose,
+    goal: ai.BlockPos,
+    opts: GotoPlanOptions,
+) -> GotoPlanOutcome {
+    let start: ai.BlockPos = match pose_to_block_pos(pose) {
+        .Some(p) => p,
+        .None => return plan_outcome(.InvalidPose, 0u32, empty_path_result()),
+    }
+    enqueue_goto_goal(mut b, grid, start, goal, opts)
+}
+
+/// Replans the currently active `Goto` job from `start` to `goal` over `grid` using `ai.AStar3D`.
+///
+/// On success (`GotoPlanStatus.Queued`), replaces `b.waypoints`, resets `wp_index` and
+/// `stuck_ticks`, updates the stored goal, and returns the active `job_id`. On failure, the
+/// existing active waypoints remain intact and `job_id` is `0`.
+pub fn replan_goto(
+    mut b: BotController,
+    grid: GotoGrid,
+    start: ai.BlockPos,
+    goal: ai.BlockPos,
+    opts: GotoPlanOptions,
+) -> GotoPlanOutcome {
+    if !b.has_active || b.active.kind != .Goto {
+        return plan_outcome(.QueueFull, 0u32, empty_path_result())
+    }
+    let pr: ai.PathResult = run_solver_into(mut b.solver, grid, start, goal, opts, mut b.path_scratch)
+    if !pr.reached {
+        let st: GotoPlanStatus = if pr.exhausted { .Exhausted } else { .Unreachable }
+        return plan_outcome(st, 0u32, pr)
+    }
+    let wlen: u64 = b.path_scratch.len()
+    if wlen == 0u64 {
+        return plan_outcome(.Unreachable, 0u32, pr)
+    }
+    if wlen > MAX_WAYPOINTS {
+        return plan_outcome(.PathTooLong, 0u32, pr)
+    }
+    b.waypoints.clear()
+    let i: u64 = 0u64
+    while i < wlen {
+        let bp: ai.BlockPos = b.path_scratch[i]
+        b.waypoints.push((bp.x, bp.y, bp.z))
+        i += 1u64
+    }
+    b.wp_index = 0u32
+    b.stuck_ticks = 0u32
+    b.active.has_goal = true
+    b.active.bx = goal.x
+    b.active.by = goal.y
+    b.active.bz = goal.z
+    plan_outcome(.Queued, b.active.job_id, pr)
+}
+
+/// Converts `pose`'s floored feet position to an `ai.BlockPos` and calls `replan_goto`.
+pub fn replan_goto_from_pose(
+    mut b: BotController,
+    grid: GotoGrid,
+    pose: BotPose,
+    goal: ai.BlockPos,
+    opts: GotoPlanOptions,
+) -> GotoPlanOutcome {
+    let start: ai.BlockPos = match pose_to_block_pos(pose) {
+        .Some(p) => p,
+        .None => return plan_outcome(.InvalidPose, 0u32, empty_path_result()),
+    }
+    replan_goto(mut b, grid, start, goal, opts)
+}

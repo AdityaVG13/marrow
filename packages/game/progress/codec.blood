@@ -231,3 +231,512 @@ pub fn decode_progress(raw: [u8], max_bytes: u32) -> (PlayerProgress, StatTable)
     }
     (move prog, move stats)
 }
+
+// Forward/backward-compatible `MTLV` (`save.SaveWriter` / `save.SaveReader`) snapshot layout:
+//   Container schema_ver: `PROGRESS_TLV_SCHEMA_VERSION` (`1`)
+//   Root fields:
+//     tag 1  U32     node_count   total dense `PlayerProgress` slot count N (required, unique)
+//     tag 2  Nested  node         sparse non-default node record (repeated, zero or more):
+//       tag 1  U32   node_idx     dense index in `0..N` (required for index-keyed reads)
+//       tag 2  U64   criteria     criteria bitmask (omitted when 0)
+//       tag 3  Bool  done         completion flag (omitted when false)
+//       tag 4  U64   tick         completion server tick (omitted when 0)
+//       tag 5  Bool  claimed      idempotent reward-claim latch (omitted when false)
+//       tag 6  U64   id_hash      `xxh64(id, 0)` (emitted by `*_keyed` helpers for reorder safety)
+//     tag 3  U32     toast        pending toast `node_idx` in FIFO order (repeated, `< N`)
+//     tag 4  Nested  stat         non-zero stat entry (repeated, strictly ascending `key`):
+//       tag 1  U64   key          packed stat key (required)
+//       tag 2  I64   value        counter value (required)
+//     tag 5  U64     toast_hash   pending toast `xxh64(id, 0)` in FIFO order (`*_keyed` helpers)
+
+/// Caller-defined `MTLV` schema version written by `encode_progress_tlv` and `encode_progress_tlv_keyed`.
+pub const PROGRESS_TLV_SCHEMA_VERSION: u16 = 1u16
+
+priv const TLV_TAG_NODE_COUNT: u16 = 1u16
+priv const TLV_TAG_NODE: u16 = 2u16
+priv const TLV_TAG_TOAST: u16 = 3u16
+priv const TLV_TAG_STAT: u16 = 4u16
+priv const TLV_TAG_TOAST_HASH: u16 = 5u16
+
+priv const NODE_TAG_IDX: u16 = 1u16
+priv const NODE_TAG_CRITERIA: u16 = 2u16
+priv const NODE_TAG_DONE: u16 = 3u16
+priv const NODE_TAG_TICK: u16 = 4u16
+priv const NODE_TAG_CLAIMED: u16 = 5u16
+priv const NODE_TAG_ID_HASH: u16 = 6u16
+
+priv const STAT_TAG_KEY: u16 = 1u16
+priv const STAT_TAG_VALUE: u16 = 2u16
+
+priv const NODE_BIT_IDX: u8 = 1u8
+priv const NODE_BIT_CRITERIA: u8 = 2u8
+priv const NODE_BIT_DONE: u8 = 4u8
+priv const NODE_BIT_TICK: u8 = 8u8
+priv const NODE_BIT_CLAIMED: u8 = 16u8
+priv const NODE_BIT_ID_HASH: u8 = 32u8
+
+priv const STAT_BIT_KEY: u8 = 1u8
+priv const STAT_BIT_VALUE: u8 = 2u8
+
+@derive(Copy, Eq)
+priv struct KeyedNodeOrder {
+    pub id_hash: u64,
+    pub node_idx: u32,
+}
+
+@derive(Copy, Eq)
+priv struct DecodedTlvNode {
+    pub has_idx: bool,
+    pub has_hash: bool,
+    pub node_idx: u32,
+    pub id_hash: u64,
+    pub criteria: u64,
+    pub done: u8,
+    pub tick: u64,
+    pub claimed: u8,
+}
+
+priv fn cmp_keyed_node_order(a: KeyedNodeOrder, b: KeyedNodeOrder) -> Ordering {
+    if a.id_hash < b.id_hash {
+        Ordering.Less
+    } else if a.id_hash > b.id_hash {
+        Ordering.Greater
+    } else if a.node_idx < b.node_idx {
+        Ordering.Less
+    } else if a.node_idx > b.node_idx {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+priv fn node_is_non_default(prog: PlayerProgress, i: u64) -> bool {
+    prog.criteria_mask[i] != 0u64
+        || prog.done[i] != 0u8
+        || prog.completed_tick[i] != 0u64
+        || prog.reward_claimed[i] != 0u8
+}
+
+priv fn write_tlv_node_record(
+    mut w: save.SaveWriter,
+    prog: PlayerProgress,
+    i: u64,
+    emit_hash: bool,
+    id_hash: u64,
+) {
+    w.begin_nested(TLV_TAG_NODE)
+    w.put_u32(NODE_TAG_IDX, i.to_u32())
+    if prog.criteria_mask[i] != 0u64 {
+        w.put_u64(NODE_TAG_CRITERIA, prog.criteria_mask[i])
+    }
+    if prog.done[i] != 0u8 {
+        w.put_bool(NODE_TAG_DONE, true)
+    }
+    if prog.completed_tick[i] != 0u64 {
+        w.put_u64(NODE_TAG_TICK, prog.completed_tick[i])
+    }
+    if prog.reward_claimed[i] != 0u8 {
+        w.put_bool(NODE_TAG_CLAIMED, true)
+    }
+    if emit_hash {
+        w.put_u64(NODE_TAG_ID_HASH, id_hash)
+    }
+    w.end_nested()
+}
+
+priv fn write_tlv_stats(mut w: save.SaveWriter, stats: StatTable) {
+    let sorted_stats: Vec<StatEntry> = stat_collect_sorted(stats)
+    let s: u64 = sorted_stats.len()
+    let i: u64 = 0u64
+    while i < s {
+        let ent: StatEntry = sorted_stats[i]
+        w.begin_nested(TLV_TAG_STAT)
+        w.put_u64(STAT_TAG_KEY, ent.key)
+        w.put_i64(STAT_TAG_VALUE, ent.value)
+        w.end_nested()
+        i += 1u64
+    }
+}
+
+priv fn read_tlv_node_record(sub: save.SaveReader) -> DecodedTlvNode fails { save.SaveError } {
+    let cur: save.SaveReader = sub
+    let out: DecodedTlvNode = DecodedTlvNode {
+        has_idx: false,
+        has_hash: false,
+        node_idx: 0u32,
+        id_hash: 0u64,
+        criteria: 0u64,
+        done: 0u8,
+        tick: 0u64,
+        claimed: 0u8,
+    }
+    let seen: u8 = 0u8
+    while true {
+        let f: save.SaveField = match cur.next_field() {
+            .Some(field) => field,
+            .None => break,
+        }
+        if f.tag == NODE_TAG_IDX {
+            if (seen & NODE_BIT_IDX) != 0u8 { fail save.SaveError.DuplicateKey }
+            let v: u32 = match cur.read_u32(f) { .Some(x) => x, .None => fail save.SaveError.BadHeader }
+            out.has_idx = true
+            out.node_idx = v
+            seen = seen | NODE_BIT_IDX
+        } else if f.tag == NODE_TAG_CRITERIA {
+            if (seen & NODE_BIT_CRITERIA) != 0u8 { fail save.SaveError.DuplicateKey }
+            let v: u64 = match cur.read_u64(f) { .Some(x) => x, .None => fail save.SaveError.BadHeader }
+            out.criteria = v
+            seen = seen | NODE_BIT_CRITERIA
+        } else if f.tag == NODE_TAG_DONE {
+            if (seen & NODE_BIT_DONE) != 0u8 { fail save.SaveError.DuplicateKey }
+            let v: bool = match cur.read_bool(f) { .Some(x) => x, .None => fail save.SaveError.BadHeader }
+            out.done = if v { 1u8 } else { 0u8 }
+            seen = seen | NODE_BIT_DONE
+        } else if f.tag == NODE_TAG_TICK {
+            if (seen & NODE_BIT_TICK) != 0u8 { fail save.SaveError.DuplicateKey }
+            let v: u64 = match cur.read_u64(f) { .Some(x) => x, .None => fail save.SaveError.BadHeader }
+            out.tick = v
+            seen = seen | NODE_BIT_TICK
+        } else if f.tag == NODE_TAG_CLAIMED {
+            if (seen & NODE_BIT_CLAIMED) != 0u8 { fail save.SaveError.DuplicateKey }
+            let v: bool = match cur.read_bool(f) { .Some(x) => x, .None => fail save.SaveError.BadHeader }
+            out.claimed = if v { 1u8 } else { 0u8 }
+            seen = seen | NODE_BIT_CLAIMED
+        } else if f.tag == NODE_TAG_ID_HASH {
+            if (seen & NODE_BIT_ID_HASH) != 0u8 { fail save.SaveError.DuplicateKey }
+            let v: u64 = match cur.read_u64(f) { .Some(x) => x, .None => fail save.SaveError.BadHeader }
+            out.has_hash = true
+            out.id_hash = v
+            seen = seen | NODE_BIT_ID_HASH
+        } else {
+            cur.skip_field(f)
+        }
+    }
+    out
+}
+
+priv fn read_tlv_stat_record(sub: save.SaveReader) -> (u64, i64) fails { save.SaveError } {
+    let cur: save.SaveReader = sub
+    let key: u64 = 0u64
+    let val: i64 = 0i64
+    let seen: u8 = 0u8
+    while true {
+        let f: save.SaveField = match cur.next_field() {
+            .Some(field) => field,
+            .None => break,
+        }
+        if f.tag == STAT_TAG_KEY {
+            if (seen & STAT_BIT_KEY) != 0u8 { fail save.SaveError.DuplicateKey }
+            key = match cur.read_u64(f) { .Some(x) => x, .None => fail save.SaveError.BadHeader }
+            seen = seen | STAT_BIT_KEY
+        } else if f.tag == STAT_TAG_VALUE {
+            if (seen & STAT_BIT_VALUE) != 0u8 { fail save.SaveError.DuplicateKey }
+            val = match cur.read_i64(f) { .Some(x) => x, .None => fail save.SaveError.BadHeader }
+            seen = seen | STAT_BIT_VALUE
+        } else {
+            cur.skip_field(f)
+        }
+    }
+    if seen != (STAT_BIT_KEY | STAT_BIT_VALUE) {
+        fail save.SaveError.BadHeader
+    }
+    (key, val)
+}
+
+priv fn classify_open_tlv_error(raw: [u8]) -> save.SaveError {
+    if raw.len() >= 4u64
+        && (raw[0u64] != 0x4Du8 || raw[1u64] != 0x54u8 || raw[2u64] != 0x4Cu8 || raw[3u64] != 0x56u8)
+    {
+        return save.SaveError.BadMagic
+    }
+    if raw.len() < save.TLV_MIN_BYTES {
+        return save.SaveError.Truncated
+    }
+    let ver: u16 = std.bytes.load_u16_le(raw, 4u64)
+    if ver != save.TLV_FORMAT_VERSION {
+        return save.SaveError.UnsupportedVersion
+    }
+    let body_end: u64 = raw.len() - save.TLV_FOOTER_BYTES
+    let stored_crc: u32 = std.bytes.load_u32_le(raw, body_end)
+    if stored_crc != std.hash.crc32(raw[0u64..body_end]) {
+        return save.SaveError.BadChecksum
+    }
+    save.SaveError.BadHeader
+}
+
+priv fn open_progress_tlv(raw: [u8]) -> save.SaveReader fails { save.SaveError } {
+    let reader: save.SaveReader = match save.SaveReader.open(raw) {
+        .Some(r) => r,
+        .None => fail classify_open_tlv_error(raw),
+    }
+    if reader.schema_ver() != PROGRESS_TLV_SCHEMA_VERSION {
+        fail save.SaveError.UnsupportedVersion
+    }
+    reader
+}
+
+/// Writes `prog` and `stats` as sparse, deterministic `MTLV` tagged fields directly into `w`.
+///
+/// Only non-default nodes and non-zero stats (sorted by ascending `key`) are emitted, while
+/// `node_count` preserves `prog.len()`. Callers may write at the root of `w` or wrap the call
+/// inside `w.begin_nested(tag)` / `w.end_nested()` when embedding into a larger save container.
+pub fn write_progress_tlv(mut w: save.SaveWriter, prog: PlayerProgress, stats: StatTable) {
+    let n: u64 = prog.done.len()
+    assert prog.criteria_mask.len() == n
+    assert prog.completed_tick.len() == n
+    assert prog.reward_claimed.len() == n
+    assert n <= U32_MAX_U64
+
+    w.put_u32(TLV_TAG_NODE_COUNT, n.to_u32())
+    let i: u64 = 0u64
+    while i < n {
+        if node_is_non_default(prog, i) {
+            write_tlv_node_record(mut w, prog, i, false, 0u64)
+        }
+        i += 1u64
+    }
+    let t: u64 = prog.toasts.len()
+    let ti: u64 = 0u64
+    while ti < t {
+        assert prog.toasts[ti].to_u64() < n
+        w.put_u32(TLV_TAG_TOAST, prog.toasts[ti])
+        ti += 1u64
+    }
+    write_tlv_stats(mut w, stats)
+}
+
+/// Reads an index-keyed progression snapshot written by `write_progress_tlv` (or
+/// `write_progress_tlv_keyed`) from `r`, enforcing `node_count <= max_nodes`.
+///
+/// Unknown tags at the root, node, or stat level are skipped for forward compatibility.
+/// Duplicate `node_count`, `node_idx`, or stat keys fail with `SaveError.DuplicateKey`;
+/// non-ascending stat keys, out-of-bounds indices, or malformed fields fail with `BadHeader`.
+/// Returned stats start clean with `dirty_count() == 0`.
+pub fn read_progress_tlv(r: save.SaveReader, max_nodes: u32) -> (PlayerProgress, StatTable) fails { save.SaveError } {
+    let node_count_u32: u32 = match r.get_optional_u32(TLV_TAG_NODE_COUNT) {
+        .Some(c) => c,
+        .None => fail save.SaveError.BadHeader,
+    }
+    if node_count_u32 > max_nodes {
+        fail save.SaveError.TooLarge
+    }
+    let n: u64 = node_count_u32.to_u64()
+    let prog: PlayerProgress = PlayerProgress.new(n)
+    let seen_node: Vec<u8> = Vec.filled<u8>(n, 0u8)
+    let stats: StatTable = StatTable.new()
+    let seen_count: bool = false
+    let has_prev_stat: bool = false
+    let prev_stat_key: u64 = 0u64
+
+    let cur: save.SaveReader = r
+    cur.rewind()
+    while true {
+        let f: save.SaveField = match cur.next_field() {
+            .Some(field) => field,
+            .None => break,
+        }
+        if f.tag == TLV_TAG_NODE_COUNT {
+            if seen_count { fail save.SaveError.DuplicateKey }
+            if f.wire_type != .U32 { fail save.SaveError.BadHeader }
+            seen_count = true
+        } else if f.tag == TLV_TAG_NODE {
+            let sub: save.SaveReader = match cur.read_nested(f) {
+                .Some(sr) => sr,
+                .None => fail save.SaveError.BadHeader,
+            }
+            let rec: DecodedTlvNode = read_tlv_node_record(sub)?
+            if !rec.has_idx { fail save.SaveError.BadHeader }
+            let idx: u64 = rec.node_idx.to_u64()
+            if idx >= n { fail save.SaveError.BadHeader }
+            if seen_node[idx] != 0u8 { fail save.SaveError.DuplicateKey }
+            seen_node[idx] = 1u8
+            prog.criteria_mask[idx] = rec.criteria
+            prog.done[idx] = rec.done
+            prog.completed_tick[idx] = rec.tick
+            prog.reward_claimed[idx] = rec.claimed
+        } else if f.tag == TLV_TAG_TOAST {
+            let tid: u32 = match cur.read_u32(f) {
+                .Some(v) => v,
+                .None => fail save.SaveError.BadHeader,
+            }
+            if tid.to_u64() >= n { fail save.SaveError.BadHeader }
+            prog.toasts.push(tid)
+        } else if f.tag == TLV_TAG_STAT {
+            let sub: save.SaveReader = match cur.read_nested(f) {
+                .Some(sr) => sr,
+                .None => fail save.SaveError.BadHeader,
+            }
+            let (k, v): (u64, i64) = read_tlv_stat_record(sub)?
+            if has_prev_stat {
+                if k == prev_stat_key { fail save.SaveError.DuplicateKey }
+                if k < prev_stat_key { fail save.SaveError.BadHeader }
+            }
+            has_prev_stat = true
+            prev_stat_key = k
+            stat_insert_clean(mut stats, k, v)
+        } else {
+            cur.skip_field(f)
+        }
+    }
+    (move prog, move stats)
+}
+
+/// Encodes `prog` and `stats` into a standalone CRC-32-checked `MTLV` snapshot frame.
+pub fn encode_progress_tlv(prog: PlayerProgress, stats: StatTable) -> Vec<u8> {
+    let w: save.SaveWriter = save.SaveWriter.new(PROGRESS_TLV_SCHEMA_VERSION)
+    write_progress_tlv(mut w, prog, stats)
+    w.finish()
+}
+
+/// Decodes and validates a standalone `MTLV` snapshot frame produced by `encode_progress_tlv`
+/// (or `encode_progress_tlv_keyed`), enforcing `node_count <= max_nodes`.
+pub fn decode_progress_tlv(raw: [u8], max_nodes: u32) -> (PlayerProgress, StatTable) fails { save.SaveError } {
+    let reader: save.SaveReader = open_progress_tlv(raw)?
+    read_progress_tlv(reader, max_nodes)?
+}
+
+/// Writes `prog` and `stats` into `w` tagged with each node's `AdvNode.id_hash` (`xxh64(id, 0)`),
+/// sorted by ascending `id_hash` so snapshots are reorder-safe across `AdvTree` changes.
+///
+/// Also emits dense `node_idx` and `toast` fields so older `read_progress_tlv` readers can still
+/// decode the snapshot against an unchanged tree.
+pub fn write_progress_tlv_keyed(
+    mut w: save.SaveWriter,
+    tree: AdvTree,
+    prog: PlayerProgress,
+    stats: StatTable,
+) {
+    let n: u64 = prog.done.len()
+    assert prog.criteria_mask.len() == n
+    assert prog.completed_tick.len() == n
+    assert prog.reward_claimed.len() == n
+    assert n <= tree.nodes.len()
+    assert n <= U32_MAX_U64
+
+    w.put_u32(TLV_TAG_NODE_COUNT, n.to_u32())
+    let order: Vec<KeyedNodeOrder> = Vec.new<KeyedNodeOrder>()
+    let i: u64 = 0u64
+    while i < n {
+        if node_is_non_default(prog, i) {
+            order.push(KeyedNodeOrder {
+                id_hash: tree.nodes[i].id_hash,
+                node_idx: i.to_u32(),
+            })
+        }
+        i += 1u64
+    }
+    let on: u64 = order.len()
+    if on > 1u64 {
+        let slice = order.items.slice_mut(0u64, on)
+        std.slice.sort_by(mut slice, |a: KeyedNodeOrder, b: KeyedNodeOrder| -> Ordering {
+            cmp_keyed_node_order(a, b)
+        })
+    }
+    i = 0u64
+    while i < on {
+        let ent: KeyedNodeOrder = order[i]
+        write_tlv_node_record(mut w, prog, ent.node_idx.to_u64(), true, ent.id_hash)
+        i += 1u64
+    }
+    let t: u64 = prog.toasts.len()
+    let ti: u64 = 0u64
+    while ti < t {
+        let tid: u32 = prog.toasts[ti]
+        assert tid.to_u64() < n
+        w.put_u32(TLV_TAG_TOAST, tid)
+        w.put_u64(TLV_TAG_TOAST_HASH, tree.nodes[tid.to_u64()].id_hash)
+        ti += 1u64
+    }
+    write_tlv_stats(mut w, stats)
+}
+
+/// Reads a hash-keyed progression snapshot written by `write_progress_tlv_keyed` and remaps
+/// each record into `tree` via `O(1)` `AdvTree.find_by_hash` lookup.
+///
+/// Entries and pending toast hashes absent from `tree` (for example after removing a mod) are
+/// skipped cleanly; newly added nodes start incomplete. Fails with `SaveError.BadHeader` if a
+/// node record omits `id_hash` or has wrong wire types, and `DuplicateKey` if two node records
+/// resolve to the same `node_idx`.
+pub fn read_progress_tlv_keyed(
+    r: save.SaveReader,
+    tree: AdvTree,
+) -> (PlayerProgress, StatTable) fails { save.SaveError } {
+    let n: u64 = tree.nodes.len()
+    let prog: PlayerProgress = PlayerProgress.new(n)
+    let seen_node: Vec<u8> = Vec.filled<u8>(n, 0u8)
+    let stats: StatTable = StatTable.new()
+    let seen_count: bool = false
+    let has_prev_stat: bool = false
+    let prev_stat_key: u64 = 0u64
+
+    let cur: save.SaveReader = r
+    cur.rewind()
+    while true {
+        let f: save.SaveField = match cur.next_field() {
+            .Some(field) => field,
+            .None => break,
+        }
+        if f.tag == TLV_TAG_NODE_COUNT {
+            if seen_count { fail save.SaveError.DuplicateKey }
+            if f.wire_type != .U32 { fail save.SaveError.BadHeader }
+            seen_count = true
+        } else if f.tag == TLV_TAG_NODE {
+            let sub: save.SaveReader = match cur.read_nested(f) {
+                .Some(sr) => sr,
+                .None => fail save.SaveError.BadHeader,
+            }
+            let rec: DecodedTlvNode = read_tlv_node_record(sub)?
+            if !rec.has_hash { fail save.SaveError.BadHeader }
+            if AdvTree.find_by_hash(tree, rec.id_hash) is .Some(mapped) {
+                let idx: u64 = mapped.to_u64()
+                if seen_node[idx] != 0u8 { fail save.SaveError.DuplicateKey }
+                seen_node[idx] = 1u8
+                prog.criteria_mask[idx] = rec.criteria
+                prog.done[idx] = rec.done
+                prog.completed_tick[idx] = rec.tick
+                prog.reward_claimed[idx] = rec.claimed
+            }
+        } else if f.tag == TLV_TAG_TOAST_HASH {
+            let th: u64 = match cur.read_u64(f) {
+                .Some(v) => v,
+                .None => fail save.SaveError.BadHeader,
+            }
+            if AdvTree.find_by_hash(tree, th) is .Some(mapped) {
+                prog.toasts.push(mapped)
+            }
+        } else if f.tag == TLV_TAG_STAT {
+            let sub: save.SaveReader = match cur.read_nested(f) {
+                .Some(sr) => sr,
+                .None => fail save.SaveError.BadHeader,
+            }
+            let (k, v): (u64, i64) = read_tlv_stat_record(sub)?
+            if has_prev_stat {
+                if k == prev_stat_key { fail save.SaveError.DuplicateKey }
+                if k < prev_stat_key { fail save.SaveError.BadHeader }
+            }
+            has_prev_stat = true
+            prev_stat_key = k
+            stat_insert_clean(mut stats, k, v)
+        } else {
+            cur.skip_field(f)
+        }
+    }
+    if !seen_count {
+        fail save.SaveError.BadHeader
+    }
+    (move prog, move stats)
+}
+
+/// Encodes `prog` and `stats` into a standalone, reorder-safe, hash-keyed `MTLV` snapshot frame.
+pub fn encode_progress_tlv_keyed(tree: AdvTree, prog: PlayerProgress, stats: StatTable) -> Vec<u8> {
+    let w: save.SaveWriter = save.SaveWriter.new(PROGRESS_TLV_SCHEMA_VERSION)
+    write_progress_tlv_keyed(mut w, tree, prog, stats)
+    w.finish()
+}
+
+/// Decodes and validates a standalone hash-keyed `MTLV` snapshot frame, remapping entries into
+/// `tree` via `O(1)` `AdvTree.find_by_hash` lookup.
+pub fn decode_progress_tlv_keyed(raw: [u8], tree: AdvTree) -> (PlayerProgress, StatTable) fails { save.SaveError } {
+    let reader: save.SaveReader = open_progress_tlv(raw)?
+    read_progress_tlv_keyed(reader, tree)?
+}

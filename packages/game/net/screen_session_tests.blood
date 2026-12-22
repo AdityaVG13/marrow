@@ -1,0 +1,867 @@
+namespace net
+
+// Tests for `MarrowHandshake` (SemVer compat, wire bounds, kick summary) and
+// `ScreenSessionTable` + typed screen packet codecs (multi-player isolation, anti-dupe,
+// lossless `meta_id`, 256-case seeded fuzz, and zero-allocation hot-path budgets).
+//
+// Private helpers use the `sst_` (`SST_` for constants) prefix to avoid collisions in `namespace net`.
+
+priv const SST_FUZZ_SEED: u64 = 0x6D6172726F77u64
+priv const SST_FUZZ_CASES: u64 = 256u64
+
+@overflow(wrap)
+priv fn sst_rng_next(mut state: u64) -> u64 {
+    state = state + 0x9E37_79B9_7F4A_7C15u64
+    let z: u64 = state
+    z = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z ^ (z >> 31u64)
+}
+
+priv fn sst_rng_range(mut state: u64, lo: u64, hi_excl: u64) -> u64 {
+    if hi_excl <= lo {
+        return lo
+    }
+    lo + (sst_rng_next(mut state) % (hi_excl - lo))
+}
+
+priv fn sst_copy_bytes(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled<u8>(src.len(), 0u8)
+    let i: u64 = 0u64
+    while i < src.len() {
+        out[i] = src[i]
+        i += 1u64
+    }
+    out
+}
+
+priv fn sst_decode_hs_err(raw: [u8]) -> Option<NetError> {
+    let res: Result<MarrowHandshake, NetError> = try { decode_handshake(raw)? }
+    match res {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
+priv fn sst_encode_hs_err(hs: MarrowHandshake) -> Option<NetError> {
+    let res: Result<Vec<u8>, NetError> = try { encode_handshake(hs)? }
+    match res {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
+priv fn sst_open_err(
+    mut table: ScreenSessionTable,
+    player_id: u64,
+    kind_id: u32,
+    dim: i32,
+    bx: i32,
+    by: i32,
+    bz: i32,
+    schema_hash: u64
+) -> Option<SessionErr> {
+    let res: Result<ScreenSession, SessionErr> = try {
+        table.open(player_id, kind_id, dim, bx, by, bz, schema_hash)?
+    }
+    match res {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
+priv fn sst_make_mod(name: str, major: u16, minor: u16, patch: u16, req: bool) -> ModVerEntry {
+    ModVerEntry {
+        id_hash: channel_hash(name),
+        major: major,
+        minor: minor,
+        patch: patch,
+        required_both_sides: req,
+    }
+}
+
+priv fn sst_hs_with_mods(abi: u64, mc: u32, list: [ModVerEntry]) -> MarrowHandshake {
+    let mods: Vec<ModVerEntry> = Vec.with_capacity<ModVerEntry>(list.len())
+    let i: u64 = 0u64
+    while i < list.len() {
+        mods.push(list[i])
+        i += 1u64
+    }
+    MarrowHandshake {
+        abi_schema_hash: abi,
+        mc_code: mc,
+        mods: move mods,
+    }
+}
+
+priv fn sst_hex64(v: u64) -> str {
+    "0x${std.text.fmt_hex_u64(v, 16u64)}"
+}
+
+// ---------------------------------------------------------------------------
+// 1. MarrowHandshake codec & SemVer compatibility tests
+// ---------------------------------------------------------------------------
+
+test "handshake_semver_exact_compat_and_rejections" {
+    assert NET_PROTO_MAGIC == 0x4D4E_4554u32
+    assert NET_PROTO_VER == 1u16
+    assert NET_PROTO_MAGIC != HELLO_MAGIC
+
+    let abi: u64 = 0x1122_3344_5566_7788u64
+    let m_core_s: ModVerEntry = sst_make_mod("marrow:core", 2u16, 3u16, 1u16, true)
+    let m_core_c_exact: ModVerEntry = sst_make_mod("marrow:core", 2u16, 3u16, 1u16, true)
+    let m_core_c_newer: ModVerEntry = sst_make_mod("marrow:core", 2u16, 5u16, 0u16, true)
+    let m_core_c_patch: ModVerEntry = sst_make_mod("marrow:core", 2u16, 3u16, 99u16, true)
+    let m_core_c_old_minor: ModVerEntry = sst_make_mod("marrow:core", 2u16, 2u16, 9u16, true)
+    let m_core_c_bad_major: ModVerEntry = sst_make_mod("marrow:core", 3u16, 0u16, 0u16, true)
+    let m_srv_only: ModVerEntry = sst_make_mod("marrow:admin_tools", 1u16, 0u16, 0u16, false)
+    let m_cli_only: ModVerEntry = sst_make_mod("marrow:vitals", 1u16, 2u16, 0u16, false)
+    let m_opt_a: ModVerEntry = sst_make_mod("marrow:optic", 1u16, 0u16, 0u16, false)
+    let m_opt_b: ModVerEntry = sst_make_mod("marrow:optic", 9u16, 4u16, 2u16, false)
+    let m_req_srv: ModVerEntry = sst_make_mod("marrow:siphon", 1u16, 4u16, 0u16, true)
+    let m_req_cli: ModVerEntry = sst_make_mod("marrow:extra_req", 0u16, 9u16, 1u16, true)
+
+    // Exact match.
+    let srv_exact: MarrowHandshake = sst_hs_with_mods(abi, wire.MC_1_21_1, [m_core_s])
+    let cli_exact: MarrowHandshake = sst_hs_with_mods(abi, wire.MC_1_21_1, [m_core_c_exact])
+    let r_exact: HandshakeReport = check_handshake_compat(srv_exact, cli_exact)
+    assert r_exact.compatible && r_exact.is_compatible()
+    assert !r_exact.proto_mismatch && !r_exact.abi_mismatch
+    assert r_exact.missing_on_client.len() == 0u64
+    assert r_exact.missing_on_server.len() == 0u64
+    assert r_exact.mismatched.len() == 0u64
+    assert r_exact.summary == ""
+
+    // Compatible: client minor > server minor, patch drift, server-only, client-only, both-optional major drift.
+    let srv_compat: MarrowHandshake = sst_hs_with_mods(abi, wire.MC_1_21_1, [m_core_s, m_srv_only, m_opt_a])
+    let cli_compat: MarrowHandshake = sst_hs_with_mods(abi, wire.MC_1_21_1, [m_core_c_newer, m_cli_only, m_opt_b])
+    assert check_handshake_compat(srv_compat, cli_compat).is_compatible()
+    let cli_patch: MarrowHandshake = sst_hs_with_mods(abi, wire.MC_1_21_1, [m_core_c_patch, m_cli_only])
+    assert check_handshake_compat(srv_compat, cli_patch).is_compatible()
+
+    // Client-only mod with empty server list is compatible.
+    let srv_empty: MarrowHandshake = sst_hs_with_mods(abi, wire.MC_26_1_2, [])
+    let cli_only_hs: MarrowHandshake = sst_hs_with_mods(abi, wire.MC_26_1_2, [m_cli_only])
+    assert check_handshake_compat(srv_empty, cli_only_hs).is_compatible()
+
+    // Missing required server mod.
+    let srv_miss: MarrowHandshake = sst_hs_with_mods(abi, wire.MC_1_21_1, [m_core_s, m_req_srv])
+    let r_miss: HandshakeReport = check_handshake_compat(srv_miss, cli_exact)
+    assert !r_miss.compatible
+    assert r_miss.missing_on_client.len() == 1u64
+    assert r_miss.missing_on_client[0u64].id_hash == m_req_srv.id_hash
+    assert r_miss.summary.contains(sst_hex64(m_req_srv.id_hash))
+    assert r_miss.summary.contains("1.4.0")
+
+    // Extra required mod on client absent from server.
+    let cli_extra: MarrowHandshake = sst_hs_with_mods(abi, wire.MC_1_21_1, [m_core_c_exact, m_req_cli])
+    let r_extra: HandshakeReport = check_handshake_compat(srv_exact, cli_extra)
+    assert !r_extra.compatible
+    assert r_extra.missing_on_server.len() == 1u64
+    assert r_extra.missing_on_server[0u64].id_hash == m_req_cli.id_hash
+    assert r_extra.summary.contains(sst_hex64(m_req_cli.id_hash))
+
+    // Major mismatch.
+    let cli_maj: MarrowHandshake = sst_hs_with_mods(abi, wire.MC_1_21_1, [m_core_c_bad_major])
+    let r_maj: HandshakeReport = check_handshake_compat(srv_exact, cli_maj)
+    assert !r_maj.compatible
+    assert r_maj.mismatched.len() == 1u64
+    assert r_maj.mismatched[0u64].reason == ModCompatReason.MajorMismatch
+    assert r_maj.summary.contains(sst_hex64(m_core_s.id_hash))
+    assert r_maj.summary.contains("major")
+
+    // Client minor < server required minor.
+    let cli_min: MarrowHandshake = sst_hs_with_mods(abi, wire.MC_1_21_1, [m_core_c_old_minor])
+    let r_min: HandshakeReport = check_handshake_compat(srv_exact, cli_min)
+    assert !r_min.compatible
+    assert r_min.mismatched.len() == 1u64
+    assert r_min.mismatched[0u64].reason == ModCompatReason.MinorTooOld
+    assert r_min.summary.contains(sst_hex64(m_core_s.id_hash))
+    assert r_min.summary.contains("minor too old")
+
+    // Duplicate id_hash uses first entry (first entry is old major -> rejected).
+    let cli_dup: MarrowHandshake = sst_hs_with_mods(abi, wire.MC_1_21_1, [m_core_c_bad_major, m_core_c_exact])
+    assert !check_handshake_compat(srv_exact, cli_dup).compatible
+
+    // Protocol version mismatch.
+    let cli_pv: MarrowHandshake = MarrowHandshake {
+        magic: NET_PROTO_MAGIC,
+        proto_ver: NET_PROTO_VER + 1u16,
+        abi_schema_hash: abi,
+        mc_code: wire.MC_1_21_1,
+        mods: Vec.new<ModVerEntry>(),
+    }
+    let r_pv: HandshakeReport = check_handshake_compat(srv_empty, cli_pv)
+    assert !r_pv.compatible && r_pv.proto_mismatch && !r_pv.abi_mismatch
+    assert r_pv.summary.contains("protocol mismatch")
+
+    // Protocol magic mismatch.
+    let cli_pm: MarrowHandshake = MarrowHandshake {
+        magic: HELLO_MAGIC,
+        proto_ver: NET_PROTO_VER,
+        abi_schema_hash: abi,
+        mc_code: wire.MC_1_21_1,
+        mods: Vec.new<ModVerEntry>(),
+    }
+    let r_pm: HandshakeReport = check_handshake_compat(srv_empty, cli_pm)
+    assert !r_pm.compatible && r_pm.proto_mismatch
+    assert r_pm.summary.contains("magic")
+
+    // ABI schema hash mismatch.
+    let bad_abi: u64 = 0xDEAD_BEEF_CAFE_BABEu64
+    let cli_abi: MarrowHandshake = sst_hs_with_mods(bad_abi, wire.MC_26_1_2, [])
+    let r_abi: HandshakeReport = check_handshake_compat(srv_empty, cli_abi)
+    assert !r_abi.compatible && !r_abi.proto_mismatch && r_abi.abi_mismatch
+    assert r_abi.summary.contains(sst_hex64(abi))
+    assert r_abi.summary.contains(sst_hex64(bad_abi))
+}
+
+test "handshake_codec_roundtrip_and_bomb_rejection" {
+    let m1: ModVerEntry = sst_make_mod("marrow:core", 1u16, 2u16, 3u16, true)
+    let m2: ModVerEntry = sst_make_mod("marrow:vitals", 0u16, 7u16, 42u16, false)
+    let hs: MarrowHandshake = sst_hs_with_mods(0xABCD_EF01_2345_6789u64, wire.MC_1_21_1, [m1, m2])
+    let raw: Vec<u8> = encode_handshake(hs)?
+    assert raw.len() == HANDSHAKE_HEADER_BYTES + 2u64 * HANDSHAKE_MOD_BYTES
+
+    let dec: MarrowHandshake = decode_handshake(raw.view_of())?
+    assert dec.magic == NET_PROTO_MAGIC
+    assert dec.proto_ver == NET_PROTO_VER
+    assert dec.abi_schema_hash == 0xABCD_EF01_2345_6789u64
+    assert dec.mc_code == wire.MC_1_21_1
+    assert dec.mods.len() == 2u64
+    assert dec.mods[0u64] == m1
+    assert dec.mods[1u64] == m2
+
+    // Empty mod list round-trip.
+    let hs0: MarrowHandshake = sst_hs_with_mods(0u64, wire.MC_1_7_10, [])
+    let raw0: Vec<u8> = encode_handshake(hs0)?
+    assert raw0.len() == HANDSHAKE_HEADER_BYTES
+    let dec0: MarrowHandshake = decode_handshake(raw0.view_of())?
+    assert dec0.mods.len() == 0u64 && dec0.mc_code == wire.MC_1_7_10
+
+    // Every truncated prefix fails with Eof.
+    let t: u64 = 0u64
+    while t < raw.len() {
+        assert sst_decode_hs_err(raw.view_of()[0u64..t]) == .Some(NetError.Eof)
+        t += 1u64
+    }
+
+    // Trailing byte fails with TooLong.
+    let trailing: Vec<u8> = sst_copy_bytes(raw.view_of())
+    trailing.push(0u8)
+    assert sst_decode_hs_err(trailing.view_of()) == .Some(NetError.TooLong)
+
+    // Bad magic (including legacy HELLO_MAGIC), bad version, and reserved flag bits.
+    let bad_magic: Vec<u8> = sst_copy_bytes(raw.view_of())
+    wire.put_u32_le(mut bad_magic.view_of_mut(), 0u64, HELLO_MAGIC)
+    assert sst_decode_hs_err(bad_magic.view_of()) == .Some(NetError.BadMagic)
+
+    let bad_ver: Vec<u8> = sst_copy_bytes(raw.view_of())
+    wire.put_u16_le(mut bad_ver.view_of_mut(), 4u64, 2u16)
+    assert sst_decode_hs_err(bad_ver.view_of()) == .Some(NetError.BadMagic)
+
+    let bad_flag: Vec<u8> = sst_copy_bytes(raw.view_of())
+    bad_flag[HANDSHAKE_HEADER_BYTES + 14u64] = 0x02u8
+    assert sst_decode_hs_err(bad_flag.view_of()) == .Some(NetError.BadMagic)
+
+    // Allocation bomb: mod_count = HANDSHAKE_MAX_MODS + 1 and u32.MAX.
+    let bomb: Vec<u8> = Vec.filled<u8>(HANDSHAKE_HEADER_BYTES, 0u8)
+    wire.put_u32_le(mut bomb.view_of_mut(), 0u64, NET_PROTO_MAGIC)
+    wire.put_u16_le(mut bomb.view_of_mut(), 4u64, NET_PROTO_VER)
+    wire.put_u32_le(mut bomb.view_of_mut(), 18u64, HANDSHAKE_MAX_MODS + 1u32)
+    assert sst_decode_hs_err(bomb.view_of()) == .Some(NetError.TooLong)
+
+    wire.put_u32_le(mut bomb.view_of_mut(), 18u64, std.u32.MAX)
+    assert sst_decode_hs_err(bomb.view_of()) == .Some(NetError.TooLong)
+
+    // Valid count within cap but missing body bytes fails Eof without allocating.
+    wire.put_u32_le(mut bomb.view_of_mut(), 18u64, 1000u32)
+    assert sst_decode_hs_err(bomb.view_of()) == .Some(NetError.Eof)
+
+    // Encoder rejects mod count > HANDSHAKE_MAX_MODS and bad magic/proto_ver.
+    let too_many: MarrowHandshake = MarrowHandshake {
+        abi_schema_hash: 1u64,
+        mc_code: wire.MC_1_21_1,
+        mods: Vec.filled<ModVerEntry>(HANDSHAKE_MAX_MODS.to_u64() + 1u64, m1),
+    }
+    assert sst_encode_hs_err(too_many) == .Some(NetError.TooLong)
+
+    let bad_enc: MarrowHandshake = MarrowHandshake {
+        magic: 0u32,
+        proto_ver: NET_PROTO_VER,
+        abi_schema_hash: 1u64,
+        mc_code: wire.MC_1_21_1,
+        mods: Vec.new<ModVerEntry>(),
+    }
+    assert sst_encode_hs_err(bad_enc) == .Some(NetError.BadMagic)
+}
+
+// ---------------------------------------------------------------------------
+// 2. ScreenSessionTable multi-player concurrency, validation & capacity tests
+// ---------------------------------------------------------------------------
+
+test "screen_session_multiplayer_same_block_and_close_all" {
+    let table: ScreenSessionTable = ScreenSessionTable.new()
+    assert table.is_empty() && table.len() == 0u64
+
+    let p1: u64 = 1001u64
+    let p2: u64 = 2002u64
+    let p3: u64 = 3003u64
+    let p4: u64 = 4004u64
+    let schema: u64 = 0x55AA_1234_9988_7766u64
+
+    // Player 1 and Player 2 open the exact same furnace simultaneously.
+    let s1: ScreenSession = table.open(p1, 10u32, 0i32, 12i32, 64i32, -8i32, schema)?
+    let s2: ScreenSession = table.open(p2, 10u32, 0i32, 12i32, 64i32, -8i32, schema)?
+    // Player 3 opens the same coordinates in the Nether (different dimension).
+    let s3: ScreenSession = table.open(p3, 10u32, -1i32, 12i32, 64i32, -8i32, schema)?
+    // Player 4 opens a neighboring block in the Overworld.
+    let _: ScreenSession = table.open(p4, 11u32, 0i32, 13i32, 64i32, -8i32, schema)?
+
+    assert table.len() == 4u64
+    assert s1.open && s2.open
+    assert s1.player_entity_id == p1 && s2.player_entity_id == p2
+    assert s1.screen_id != s2.screen_id
+    assert s1.screen_rev() == 1u32 && s1.revision == 1u32
+    assert s2.screen_rev() == 1u32 && s2.revision == 1u32
+    assert s1.kind_id == 10u32 && s1.schema_hash == schema
+
+    // Bumping Player 1's revision does not mutate Player 2's session.
+    let r1_b: u32 = table.bump_rev(p1)
+    assert r1_b == 2u32
+    let .Some(g1) = table.get(p1) else { assert false; return }
+    let .Some(g2) = table.get(p2) else { assert false; return }
+    assert g1.screen_rev() == 2u32 && g1.revision == 2u32
+    assert g2.screen_rev() == 1u32 && g2.revision == 1u32
+    assert table.bump_rev(999_999u64) == 0u32
+
+    // watchers_of_block returns both p1 and p2 (sorted), excluding p3 (other dim) and p4 (other pos).
+    let watchers: Vec<u64> = Vec.with_capacity<u64>(8u64)
+    watchers.push(777u64)
+    let wc: u32 = table.watchers_of_block(0i32, 12i32, 64i32, -8i32, mut watchers)
+    assert wc == 2u32 && watchers.len() == 2u64
+    assert watchers[0u64] == p1 && watchers[1u64] == p2
+
+    let wc_nether: u32 = table.watchers_of_block(-1i32, 12i32, 64i32, -8i32, mut watchers)
+    assert wc_nether == 1u32 && watchers[0u64] == p3
+
+    // Validation: accept valid, reject stale rev, future rev, out of reach, spoofed player/screen.
+    assert table.validate_c2s(p1, s1.screen_id, 2u32, true) == SessionErr.Ok
+    assert table.validate_c2s(p2, s2.screen_id, 1u32, true) == SessionErr.Ok
+    assert table.validate_c2s(p1, s1.screen_id, 1u32, true) == SessionErr.StaleRevision
+    assert table.validate_c2s(p1, s1.screen_id, 3u32, true) == SessionErr.StaleRevision
+    assert table.validate_c2s(p1, s1.screen_id, 0u32, true) == SessionErr.StaleRevision
+    assert table.validate_c2s(p1, s1.screen_id, 2u32, false) == SessionErr.OutOfReach
+    // Spoofed player_id using p1's valid screen_id/rev.
+    assert table.validate_c2s(p2, s1.screen_id, 2u32, true) == SessionErr.ScreenMismatch
+    assert table.validate_c2s(p1, s2.screen_id, 1u32, true) == SessionErr.ScreenMismatch
+    assert table.validate_c2s(888_888u64, s1.screen_id, 2u32, true) == SessionErr.NotOpen
+    assert table.validate_c2s(p1, 0u32, 2u32, true) == SessionErr.ScreenMismatch
+
+    // Breaking the Overworld furnace closes both p1 and p2, leaving p3 and p4 open.
+    let closed: Vec<u64> = Vec.with_capacity<u64>(8u64)
+    let cc: u32 = table.close_all_at_block(0i32, 12i32, 64i32, -8i32, mut closed)
+    assert cc == 2u32 && closed.len() == 2u64
+    assert closed[0u64] == p1 && closed[1u64] == p2
+    assert table.len() == 2u64
+    assert table.get(p1) is .None && table.get(p2) is .None
+    assert table.validate_c2s(p1, s1.screen_id, 2u32, true) == SessionErr.NotOpen
+    assert table.validate_c2s(p2, s2.screen_id, 1u32, true) == SessionErr.NotOpen
+    assert table.watchers_of_block(0i32, 12i32, 64i32, -8i32, mut watchers) == 0u32
+    assert table.validate_c2s(p3, s3.screen_id, 1u32, true) == SessionErr.Ok
+    assert !table.close(p1)
+
+    // Reopening p3 at a new block replaces in place and updates watchers.
+    let s3_new: ScreenSession = table.open(p3, 12u32, 0i32, 13i32, 64i32, -8i32, schema)?
+    assert s3_new.screen_id != s3.screen_id
+    assert s3_new.screen_rev() == 2u32
+    assert table.len() == 2u64
+    assert table.validate_c2s(p3, s3.screen_id, 1u32, true) == SessionErr.ScreenMismatch
+    assert table.validate_c2s(p3, s3_new.screen_id, 2u32, true) == SessionErr.Ok
+    assert table.watchers_of_block(-1i32, 12i32, 64i32, -8i32, mut watchers) == 0u32
+    assert table.watchers_of_block(0i32, 13i32, 64i32, -8i32, mut watchers) == 2u32
+    assert watchers[0u64] == p3 && watchers[1u64] == p4
+}
+
+test "screen_session_capacity_1024_and_churn" {
+    let table: ScreenSessionTable = ScreenSessionTable.new()
+    // Fill to 1024 including sentinel boundary IDs 0 and u64.MAX.
+    let s0: ScreenSession = table.open(0u64, 1u32, 0i32, 0i32, 64i32, 0i32, 1u64)?
+    let smax: ScreenSession = table.open(std.u64.MAX, 1u32, 0i32, 0i32, 64i32, 0i32, 1u64)?
+    let i: u64 = 2u64
+    while i < SCREEN_SESSION_CAP.to_u64() {
+        let _: ScreenSession = table.open(i, 1u32, 0i32, (i % 16u64).to_i32(), 64i32, 0i32, i)?
+        i += 1u64
+    }
+    assert table.len() == SCREEN_SESSION_CAP.to_u64()
+
+    // 1025th distinct player fails with TableFull.
+    assert sst_open_err(mut table, 50_000u64, 1u32, 0i32, 0i32, 64i32, 0i32, 1u64) == .Some(SessionErr.TableFull)
+
+    // Existing player can reopen in place while at capacity.
+    let s0_re: ScreenSession = table.open(0u64, 2u32, 0i32, 5i32, 64i32, 0i32, 2u64)?
+    assert s0_re.screen_id != s0.screen_id && table.len() == SCREEN_SESSION_CAP.to_u64()
+
+    // Closing one frees a slot.
+    assert table.close(std.u64.MAX)
+    assert table.validate_c2s(std.u64.MAX, smax.screen_id, 1u32, true) == SessionErr.NotOpen
+    let s_new: ScreenSession = table.open(50_000u64, 3u32, 1i32, 0i32, 64i32, 0i32, 3u64)?
+    assert table.validate_c2s(50_000u64, s_new.screen_id, 1u32, true) == SessionErr.Ok
+
+    // Close all even IDs and verify every remaining odd ID stays reachable (backward-shift check).
+    let k: u64 = 2u64
+    while k < SCREEN_SESSION_CAP.to_u64() {
+        if (k & 1u64) == 0u64 {
+            assert table.close(k)
+        }
+        k += 1u64
+    }
+    let v: u64 = 2u64
+    while v < SCREEN_SESSION_CAP.to_u64() {
+        if (v & 1u64) == 1u64 {
+            let .Some(gs) = table.get(v) else { assert false; return }
+            assert gs.player_entity_id == v
+        } else {
+            assert table.get(v) is .None
+        }
+        v += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Typed packet codecs & lossless meta_id round-trip tests
+// ---------------------------------------------------------------------------
+
+test "screen_codecs_roundtrip_and_lossless_meta_id" {
+    assert PKT_SCREEN_OPEN == 1u8
+    assert PKT_SCREEN_CLOSE == 2u8
+    assert PKT_SCREEN_SYNC_S2C == 3u8
+    assert PKT_SCREEN_SYNC_C2S == 4u8
+    assert PKT_SLOT_CLICK_C2S == 5u8
+    assert PKT_SLOT_DELTA_S2C == 6u8
+    assert PKT_JEI_TRANSFER_C2S == 7u8
+    assert PKT_GHOST_SET_C2S == 8u8
+    assert PKT_COMP_INTERN_SYNC == 9u8
+
+    let w: BitWriter = BitWriter.new()
+    let open_pkt: ScreenOpenS2c = ScreenOpenS2c {
+        player_entity_id: 0x0102_0304_0506_0708u64,
+        screen_id: 42u32,
+        screen_rev: 7u32,
+        kind_id: 99u32,
+        dim: -1i32,
+        bx: std.i32.MIN,
+        by: 320i32,
+        bz: std.i32.MAX,
+        schema_hash: 0xFEDC_BA98_7654_3210u64,
+    }
+    let close_pkt: ScreenClosePkt = ScreenClosePkt {
+        player_entity_id: 77u64,
+        screen_id: 42u32,
+        screen_rev: 8u32,
+    }
+    let click_pkt: SlotClickC2s = SlotClickC2s {
+        player_entity_id: 88u64,
+        screen_id: 12u32,
+        screen_rev: 3u32,
+        slot_id: -999i16,
+        button: 1u8,
+        click_kind: 4u8,
+    }
+    let jei_pkt: JeiTransferC2s = JeiTransferC2s {
+        player_entity_id: 99u64,
+        screen_id: 15u32,
+        screen_rev: 9u32,
+        recipe_id: 123_456u32,
+        max_transfer: true,
+    }
+
+    encode_screen_open_s2c(open_pkt, mut w)
+    encode_screen_close(close_pkt, mut w)
+    encode_slot_click_c2s(click_pkt, mut w)?
+    encode_jei_transfer_c2s(jei_pkt, mut w)
+
+    let r: BitReader = BitReader.new(w.flush_view())
+    assert peek_screen_opcode(r)? == PKT_SCREEN_OPEN
+    assert decode_screen_open_s2c(mut r)? == open_pkt
+    assert peek_screen_opcode(r)? == PKT_SCREEN_CLOSE
+    assert decode_screen_close(mut r)? == close_pkt
+    assert peek_screen_opcode(r)? == PKT_SLOT_CLICK_C2S
+    assert decode_slot_click_c2s(mut r)? == click_pkt
+    assert peek_screen_opcode(r)? == PKT_JEI_TRANSFER_C2S
+    assert decode_jei_transfer_c2s(mut r)? == jei_pkt
+    assert r.is_eof()
+
+    // Lossless 32-bit meta_id across SlotDeltaS2c and GhostSetC2s at all bit offsets 0..=7.
+    let metas: [u32; 6] = [0u32, 1u32, 0x7FFF_FFFFu32, 0x8000_0000u32, 0xDEAD_BEEFu32, 0xFFFF_FFFFu32]
+    let mi: u64 = 0u64
+    while mi < 6u64 {
+        let off: u8 = 0u8
+        while off <= 7u8 {
+            w.clear()
+            if off > 0u8 {
+                w.write_bits(0x5Au64, off)?
+            }
+            let dp: SlotDeltaS2c = SlotDeltaS2c {
+                player_entity_id: 0xAAAA_0000_0000_0001u64 + mi,
+                screen_id: 5u32,
+                screen_rev: 10u32 + off.to_u32(),
+                slot_id: 65_535u16,
+                item_hash: 0x1357_9BDF_2468_ACE0u64 ^ mi,
+                count: 64i32,
+                max_stack: 64i32,
+                meta_id: metas[mi],
+            }
+            let gp: GhostSetC2s = GhostSetC2s {
+                player_entity_id: 0xBBBB_0000_0000_0001u64 + mi,
+                screen_id: 6u32,
+                screen_rev: 20u32 + off.to_u32(),
+                slot_id: 14u16,
+                item_hash: 0x2468_ACE0_1357_9BDFu64 ^ mi,
+                count: 1i32,
+                meta_id: metas[mi],
+            }
+            encode_slot_delta_s2c(dp, mut w)?
+            encode_ghost_set_c2s(gp, mut w)?
+            let ru: BitReader = BitReader.new(w.flush_view())
+            if off > 0u8 {
+                let _: u64 = ru.read_bits(off)?
+            }
+            let dd: SlotDeltaS2c = decode_slot_delta_s2c(mut ru)?
+            let dg: GhostSetC2s = decode_ghost_set_c2s(mut ru)?
+            assert dd == dp && dd.meta_id == metas[mi]
+            assert dg == gp && dg.meta_id == metas[mi]
+            off += 1u8
+        }
+        mi += 1u64
+    }
+
+    // Wrong opcode, invalid click_kind, reserved JEI flag, negative count/max_stack, and truncation.
+    w.clear()
+    let bad_click: SlotClickC2s = SlotClickC2s { click_kind: SLOT_CLICK_KIND_MAX + 1u8, ..click_pkt }
+    let r_bc: Result<u32, NetError> = try { encode_slot_click_c2s(bad_click, mut w)?; 0u32 }
+    assert r_bc == .Err(NetError.BadMagic) && w.bit_len() == 0u64
+
+    let bad_delta: SlotDeltaS2c = SlotDeltaS2c {
+        player_entity_id: 1u64,
+        screen_id: 1u32,
+        screen_rev: 1u32,
+        slot_id: 0u16,
+        item_hash: 1u64,
+        count: -1i32,
+        max_stack: 64i32,
+        meta_id: 0u32,
+    }
+    let r_bd: Result<u32, NetError> = try { encode_slot_delta_s2c(bad_delta, mut w)?; 0u32 }
+    assert r_bd == .Err(NetError.Overflow) && w.bit_len() == 0u64
+
+    let bad_ghost: GhostSetC2s = GhostSetC2s {
+        player_entity_id: 1u64,
+        screen_id: 1u32,
+        screen_rev: 1u32,
+        slot_id: 0u16,
+        item_hash: 1u64,
+        count: -5i32,
+        meta_id: 0u32,
+    }
+    let r_bg: Result<u32, NetError> = try { encode_ghost_set_c2s(bad_ghost, mut w)?; 0u32 }
+    assert r_bg == .Err(NetError.Overflow) && w.bit_len() == 0u64
+
+    // Opcode mismatch leaves cursor at 0.
+    w.clear()
+    encode_screen_close(close_pkt, mut w)
+    let r_op: BitReader = BitReader.new(w.flush_view())
+    let ro_res: Result<ScreenOpenS2c, NetError> = try { decode_screen_open_s2c(mut r_op)? }
+    assert ro_res == .Err(NetError.BadMagic) && r_op.bit_pos() == 0u64
+
+    // Reserved JEI flag bit rejected without moving cursor.
+    w.clear()
+    encode_jei_transfer_c2s(jei_pkt, mut w)
+    let jbuf: Vec<u8> = sst_copy_bytes(w.flush_view())
+    jbuf[jbuf.len() - 1u64] = 0x04u8
+    let r_jf: BitReader = BitReader.new(jbuf.view_of())
+    let rj_res: Result<JeiTransferC2s, NetError> = try { decode_jei_transfer_c2s(mut r_jf)? }
+    assert rj_res == .Err(NetError.BadMagic) && r_jf.bit_pos() == 0u64
+
+    // Every truncated prefix of SlotDeltaS2c leaves cursor untouched.
+    w.clear()
+    encode_slot_delta_s2c(
+        SlotDeltaS2c {
+            player_entity_id: 1u64,
+            screen_id: 2u32,
+            screen_rev: 3u32,
+            slot_id: 4u16,
+            item_hash: 5u64,
+            count: 6i32,
+            max_stack: 64i32,
+            meta_id: 7u32,
+        },
+        mut w
+    )?
+    let dbuf: Vec<u8> = sst_copy_bytes(w.flush_view())
+    let tp: u64 = 0u64
+    while tp < dbuf.len() {
+        let rt: BitReader = BitReader.new(dbuf.view_of()[0u64..tp])
+        let res: Result<SlotDeltaS2c, NetError> = try { decode_slot_delta_s2c(mut rt)? }
+        assert res == .Err(NetError.Eof) && rt.bit_pos() == 0u64
+        tp += 1u64
+    }
+}
+
+test "screen_sync_envelope_roundtrip_and_spoof_rejection" {
+    let schema: SyncSchema = SyncSchema.new()
+    let f_prog: SyncI64 = schema.add_i64("progress")?
+    let f_mode: SyncBool = schema.add_bool_with("mode", SyncAccess.ClientWritable)?
+
+    let srv: SyncState = SyncState.new(schema, 50u32, 1u32)
+    let cli: SyncState = SyncState.new(schema, 50u32, 1u32)
+    let _: bool = srv.set_i64(f_prog, 180i64)
+    let _: u32 = srv.bump_rev()
+
+    let w: BitWriter = BitWriter.new()
+    assert encode_screen_sync_s2c(42u64, mut srv, false, mut w) == 1u32
+    let raw: Vec<u8> = sst_copy_bytes(w.flush_view())
+
+    // Wrong recipient player ID rejected atomically.
+    let r_bad: BitReader = BitReader.new(raw.view_of())
+    assert decode_screen_sync_s2c(schema, 99u64, mut cli, mut r_bad) == SyncErr.ScreenMismatch
+    assert r_bad.bit_pos() == 0u64 && cli.get_i64(f_prog) == 0i64 && cli.screen_rev == 1u32
+
+    // Correct recipient applies cleanly.
+    let r_ok: BitReader = BitReader.new(raw.view_of())
+    assert decode_screen_sync_s2c(schema, 42u64, mut cli, mut r_ok) == SyncErr.Ok
+    assert cli.get_i64(f_prog) == 180i64 && cli.screen_rev == 2u32
+
+    // C2S envelope: invalid read-only field leaves BitWriter empty.
+    w.clear()
+    assert encode_screen_sync_c2s(42u64, schema, 50u32, 2u32, f_prog.id, SyncValue.I64(9i64), mut w)
+        == SyncErr.ReadOnlyField
+    assert w.bit_len() == 0u64
+
+    assert encode_screen_sync_c2s(42u64, schema, 50u32, 2u32, f_mode.id, SyncValue.Bool(true), mut w)
+        == SyncErr.Ok
+    let craw: Vec<u8> = sst_copy_bytes(w.flush_view())
+    let rc_spoof: BitReader = BitReader.new(craw.view_of())
+    assert decode_screen_sync_c2s(schema, 43u64, cli, true, mut rc_spoof) is .Err(SyncErr.ScreenMismatch)
+    assert rc_spoof.bit_pos() == 0u64
+    let rc_ok: BitReader = BitReader.new(craw.view_of())
+    match decode_screen_sync_c2s(schema, 42u64, cli, true, mut rc_ok) {
+        .Ok(act) => assert act.field_id == f_mode.id && act.value is .Bool(true),
+        .Err(_) => assert false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. 256-case seeded codec fuzz (`0x6D6172726F77u64`)
+// ---------------------------------------------------------------------------
+
+test "screen_session_and_handshake_fuzz_256" {
+    let rng: u64 = SST_FUZZ_SEED
+    let w: BitWriter = BitWriter.with_capacity(256u64)
+    let err_count: u64 = 0u64
+    let ok_count: u64 = 0u64
+
+    let i: u64 = 0u64
+    while i < SST_FUZZ_CASES {
+        let kind: u64 = i % 6u64
+        w.clear()
+        let pid: u64 = sst_rng_next(mut rng)
+        let sid: u32 = (sst_rng_next(mut rng) & 0xFFFF_FFFFu64).to_u32()
+        let rev: u32 = (sst_rng_next(mut rng) & 0xFFFF_FFFFu64).to_u32()
+
+        if kind == 0u64 {
+            let p: ScreenOpenS2c = ScreenOpenS2c {
+                player_entity_id: pid,
+                screen_id: sid,
+                screen_rev: rev,
+                kind_id: sst_rng_next(mut rng).to_u32(),
+                dim: sst_rng_next(mut rng).to_i32(),
+                bx: sst_rng_next(mut rng).to_i32(),
+                by: sst_rng_next(mut rng).to_i32(),
+                bz: sst_rng_next(mut rng).to_i32(),
+                schema_hash: sst_rng_next(mut rng),
+            }
+            encode_screen_open_s2c(p, mut w)
+            let r: BitReader = BitReader.new(w.flush_view())
+            assert decode_screen_open_s2c(mut r)? == p
+        } else if kind == 1u64 {
+            let p: SlotClickC2s = SlotClickC2s {
+                player_entity_id: pid,
+                screen_id: sid,
+                screen_rev: rev,
+                slot_id: sst_rng_next(mut rng).to_u16().to_i16(),
+                button: (sst_rng_next(mut rng) & 0xFFu64).to_u8(),
+                click_kind: (sst_rng_next(mut rng) % (SLOT_CLICK_KIND_MAX.to_u64() + 1u64)).to_u8(),
+            }
+            encode_slot_click_c2s(p, mut w)?
+            let r: BitReader = BitReader.new(w.flush_view())
+            assert decode_slot_click_c2s(mut r)? == p
+        } else if kind == 2u64 {
+            let p: SlotDeltaS2c = SlotDeltaS2c {
+                player_entity_id: pid,
+                screen_id: sid,
+                screen_rev: rev,
+                slot_id: (sst_rng_next(mut rng) & 0xFFFFu64).to_u16(),
+                item_hash: sst_rng_next(mut rng),
+                count: (sst_rng_next(mut rng) & 0x7FFF_FFFFu64).to_i32(),
+                max_stack: (sst_rng_next(mut rng) & 0x7FFF_FFFFu64).to_i32(),
+                meta_id: sst_rng_next(mut rng).to_u32(),
+            }
+            encode_slot_delta_s2c(p, mut w)?
+            let r: BitReader = BitReader.new(w.flush_view())
+            assert decode_slot_delta_s2c(mut r)? == p
+        } else if kind == 3u64 {
+            let p: GhostSetC2s = GhostSetC2s {
+                player_entity_id: pid,
+                screen_id: sid,
+                screen_rev: rev,
+                slot_id: (sst_rng_next(mut rng) & 0xFFFFu64).to_u16(),
+                item_hash: sst_rng_next(mut rng),
+                count: (sst_rng_next(mut rng) & 0x7FFF_FFFFu64).to_i32(),
+                meta_id: sst_rng_next(mut rng).to_u32(),
+            }
+            encode_ghost_set_c2s(p, mut w)?
+            let r: BitReader = BitReader.new(w.flush_view())
+            assert decode_ghost_set_c2s(mut r)? == p
+        } else if kind == 4u64 {
+            let p: JeiTransferC2s = JeiTransferC2s {
+                player_entity_id: pid,
+                screen_id: sid,
+                screen_rev: rev,
+                recipe_id: sst_rng_next(mut rng).to_u32(),
+                max_transfer: (sst_rng_next(mut rng) & 1u64) != 0u64,
+            }
+            encode_jei_transfer_c2s(p, mut w)
+            let r: BitReader = BitReader.new(w.flush_view())
+            assert decode_jei_transfer_c2s(mut r)? == p
+        } else {
+            let mc: u64 = sst_rng_range(mut rng, 0u64, 6u64)
+            let mods: Vec<ModVerEntry> = Vec.with_capacity<ModVerEntry>(mc)
+            let mi: u64 = 0u64
+            while mi < mc {
+                mods.push(ModVerEntry {
+                    id_hash: sst_rng_next(mut rng),
+                    major: sst_rng_next(mut rng).to_u16(),
+                    minor: sst_rng_next(mut rng).to_u16(),
+                    patch: sst_rng_next(mut rng).to_u16(),
+                    required_both_sides: (sst_rng_next(mut rng) & 1u64) != 0u64,
+                })
+                mi += 1u64
+            }
+            let hs: MarrowHandshake = MarrowHandshake {
+                abi_schema_hash: pid,
+                mc_code: sid,
+                mods: move mods,
+            }
+            let enc: Vec<u8> = encode_handshake(hs)?
+            let dec: MarrowHandshake = decode_handshake(enc.view_of())?
+            assert dec.abi_schema_hash == hs.abi_schema_hash
+            assert dec.mc_code == hs.mc_code
+            assert dec.mods.len() == hs.mods.len()
+            let ci: u64 = 0u64
+            while ci < dec.mods.len() {
+                assert dec.mods[ci] == hs.mods[ci]
+                ci += 1u64
+            }
+        }
+
+        // Adversarial arbitrary byte buffer tested against all decoders.
+        let glen: u64 = sst_rng_range(mut rng, 0u64, 80u64)
+        let gbuf: Vec<u8> = Vec.filled<u8>(glen, 0u8)
+        let gi: u64 = 0u64
+        while gi < glen {
+            gbuf[gi] = (sst_rng_next(mut rng) & 0xFFu64).to_u8()
+            gi += 1u64
+        }
+        if (i % 4u64) == 0u64 && glen >= 1u64 {
+            gbuf[0u64] = (1u64 + (sst_rng_next(mut rng) % 8u64)).to_u8()
+        }
+        let gview: [u8] = gbuf.view_of()
+        let r0: BitReader = BitReader.new(gview)
+        if try { decode_screen_open_s2c(mut r0)? } is .Ok(_) { ok_count += 1u64 } else {
+            assert r0.bit_pos() == 0u64
+            err_count += 1u64
+        }
+        let r1: BitReader = BitReader.new(gview)
+        if try { decode_slot_click_c2s(mut r1)? } is .Ok(_) { ok_count += 1u64 } else {
+            assert r1.bit_pos() == 0u64
+            err_count += 1u64
+        }
+        let r2: BitReader = BitReader.new(gview)
+        if try { decode_slot_delta_s2c(mut r2)? } is .Ok(_) { ok_count += 1u64 } else {
+            assert r2.bit_pos() == 0u64
+            err_count += 1u64
+        }
+        let r3: BitReader = BitReader.new(gview)
+        if try { decode_ghost_set_c2s(mut r3)? } is .Ok(_) { ok_count += 1u64 } else {
+            assert r3.bit_pos() == 0u64
+            err_count += 1u64
+        }
+        let r4: BitReader = BitReader.new(gview)
+        if try { decode_jei_transfer_c2s(mut r4)? } is .Ok(_) { ok_count += 1u64 } else {
+            assert r4.bit_pos() == 0u64
+            err_count += 1u64
+        }
+        let r5: Result<MarrowHandshake, NetError> = try { decode_handshake(gview)? }
+        if r5 is .Ok(_) { ok_count += 1u64 } else { err_count += 1u64 }
+
+        i += 1u64
+    }
+    assert ok_count + err_count == SST_FUZZ_CASES * 6u64
+    assert err_count > SST_FUZZ_CASES * 5u64
+}
+
+// ---------------------------------------------------------------------------
+// 5. Zero-allocation hot-path verification (`@budget(max_heap_allocs: 0)`)
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn sst_budget_hot_paths(
+    table: ScreenSessionTable,
+    p1: u64,
+    sid1: u32,
+    rev1: u32,
+    mut out_players: Vec<u64>,
+    bomb_hdr: [u8]
+) -> bool {
+    if table.validate_c2s(p1, sid1, rev1, true) != SessionErr.Ok {
+        return false
+    }
+    if table.validate_c2s(p1, sid1, rev1 + 1u32, true) != SessionErr.StaleRevision {
+        return false
+    }
+    if table.validate_c2s(p1, sid1 + 1u32, rev1, true) != SessionErr.ScreenMismatch {
+        return false
+    }
+    if table.validate_c2s(p1, sid1, rev1, false) != SessionErr.OutOfReach {
+        return false
+    }
+    if table.validate_c2s(999_999u64, sid1, rev1, true) != SessionErr.NotOpen {
+        return false
+    }
+    if table.watchers_of_block(0i32, 10i32, 64i32, 10i32, mut out_players) != 2u32 {
+        return false
+    }
+    if table.watchers_of_block(0i32, 99i32, 64i32, 99i32, mut out_players) != 0u32 {
+        return false
+    }
+    if sst_decode_hs_err(bomb_hdr) != .Some(NetError.TooLong) {
+        return false
+    }
+    true
+}
+
+test "screen_session_zero_alloc_hot_paths" {
+    let table: ScreenSessionTable = ScreenSessionTable.new()
+    let s1: ScreenSession = table.open(10u64, 1u32, 0i32, 10i32, 64i32, 10i32, 0x1234u64)?
+    let _: ScreenSession = table.open(20u64, 1u32, 0i32, 10i32, 64i32, 10i32, 0x1234u64)?
+    let _: ScreenSession = table.open(30u64, 2u32, 1i32, 10i32, 64i32, 10i32, 0x1234u64)?
+    let out_players: Vec<u64> = Vec.with_capacity<u64>(16u64)
+
+    let bomb: Vec<u8> = Vec.filled<u8>(HANDSHAKE_HEADER_BYTES, 0u8)
+    wire.put_u32_le(mut bomb.view_of_mut(), 0u64, NET_PROTO_MAGIC)
+    wire.put_u16_le(mut bomb.view_of_mut(), 4u64, NET_PROTO_VER)
+    wire.put_u32_le(mut bomb.view_of_mut(), 18u64, HANDSHAKE_MAX_MODS + 1u32)
+
+    assert sst_budget_hot_paths(table, 10u64, s1.screen_id, s1.screen_rev(), mut out_players, bomb.view_of())
+}

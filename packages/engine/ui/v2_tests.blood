@@ -1,0 +1,581 @@
+namespace ui
+
+// Pure non-SysC tests for UI v2 upgrades: emit-time ThemeTokens, shared
+// draw_nine_slice_snapped and push_ui_node clip visibility, live char_queue and
+// key_queue editing in input, live measure_text_ctx advances across widgets,
+// and persisted scroll_offset / scroll_well clipping.
+
+priv fn v2_approx(a: f32, b: f32, eps: f32) -> bool {
+    let d: f32 = a - b
+    (if d < 0.0f32 { 0.0f32 - d } else { d }) <= eps
+}
+
+priv fn v2_whole(v: f32) -> bool {
+    std.f32.is_finite(v) && std.f32.floor(v) == v
+}
+
+priv fn v2_f32_at(raw: [u8], idx: u64, off: u64) -> f32 {
+    wire.get_f32_le(raw, idx * UI_INSTANCE_BYTES + off)
+}
+
+priv fn v2_u16_at(raw: [u8], idx: u64, off: u64) -> u16 {
+    wire.get_u16_le(raw, idx * UI_INSTANCE_BYTES + off)
+}
+
+priv fn v2_rgba_at(raw: [u8], idx: u64) -> u32 {
+    unpack_rgba_le(wire.get_u32_le(raw, idx * UI_INSTANCE_BYTES + 24u64))
+}
+
+priv fn v2_radius_at(raw: [u8], idx: u64) -> u8 {
+    raw[idx * UI_INSTANCE_BYTES + 28u64]
+}
+
+priv fn v2_clip_at(raw: [u8], idx: u64) -> u8 {
+    raw[idx * UI_INSTANCE_BYTES + 30u64]
+}
+
+priv fn v2_flags_at(raw: [u8], idx: u64) -> u8 {
+    raw[idx * UI_INSTANCE_BYTES + 31u64]
+}
+
+priv fn v2_has_rgba(raw: [u8], count: u32, target: u32) -> bool {
+    let i: u64 = 0u64
+    while i < count.to_u64() {
+        if v2_rgba_at(raw, i) == target {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn v2_first_kit_uv(raw: [u8], count: u32) -> (u16, u16) {
+    let i: u64 = 0u64
+    while i < count.to_u64() {
+        if (v2_flags_at(raw, i) & FLAG_KIT_TEX) != 0u8 {
+            return (v2_u16_at(raw, i, 16u64), v2_u16_at(raw, i, 18u64))
+        }
+        i += 1u64
+    }
+    (0u16, 0u16)
+}
+
+priv fn v2_last_glyph_x_with_rgba(raw: [u8], count: u32, target: u32) -> f32 {
+    let i: u64 = count.to_u64()
+    while i > 0u64 {
+        i -= 1u64
+        if (v2_flags_at(raw, i) & FLAG_GLYPH) != 0u8 && v2_rgba_at(raw, i) == target {
+            return v2_f32_at(raw, i, 0u64)
+        }
+    }
+    -1.0f32
+}
+
+priv fn v2_first_glyph_x_with_rgba(raw: [u8], count: u32, target: u32) -> f32 {
+    let i: u64 = 0u64
+    while i < count.to_u64() {
+        if (v2_flags_at(raw, i) & FLAG_GLYPH) != 0u8 && v2_rgba_at(raw, i) == target {
+            return v2_f32_at(raw, i, 0u64)
+        }
+        i += 1u64
+    }
+    -1.0f32
+}
+
+priv fn v2_assert_all_sharp(raw: [u8], count: u32) {
+    let i: u64 = 0u64
+    while i < count.to_u64() {
+        assert v2_radius_at(raw, i) == 0u8
+        i += 1u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn v2_hot_nine_slice_snapped(mut ctx: UiContext, r: marrow.Rect) {
+    draw_nine_slice_snapped(mut ctx, theme.SPR_PANEL_DARK, r, 0xFFFFFFFFu32)
+}
+
+test "theme tokens default persist resolve skins and emit at draw time" {
+    let ctx: UiContext = UiContext.new()
+    assert active_tokens(ctx) == theme.vanilla_dark()
+    assert ctx.active_theme_gen == 0u32
+
+    // set_skin_from_id resolves built-in skins and bumps gen only when tokens change.
+    set_skin_from_id(mut ctx, "marrow:light")
+    assert active_tokens(ctx) == theme.vanilla_light()
+    assert ctx.active_theme_gen == 1u32
+    set_skin_from_id(mut ctx, "marrow:light")
+    assert ctx.active_theme_gen == 1u32
+
+    set_skin_from_id(mut ctx, "marrow:high_contrast")
+    assert active_tokens(ctx) == theme.vanilla_high_contrast()
+    assert ctx.active_theme_gen == 2u32
+
+    set_skin_from_id(mut ctx, "marrow:studio_dark")
+    assert active_tokens(ctx) == theme.studio_dark()
+    assert ctx.active_theme_gen == 3u32
+
+    set_skin_from_id(mut ctx, "marrow:dark")
+    assert active_tokens(ctx) == theme.vanilla_dark()
+    assert ctx.active_theme_gen == 4u32
+
+    // Unknown ID defaults cleanly to vanilla_dark().
+    set_skin_from_id(mut ctx, "marrow:light")
+    assert ctx.active_theme_gen == 5u32
+    set_skin_from_id(mut ctx, "unknown:theme_id")
+    assert active_tokens(ctx) == theme.vanilla_dark()
+    assert ctx.active_theme_gen == 6u32
+
+    // Generation counter wraps safely from u32.MAX to 1 instead of trapping.
+    set_theme_tokens(mut ctx, theme.vanilla_dark(), std.u32.MAX)
+    assert ctx.active_theme_gen == std.u32.MAX
+    set_skin_from_id(mut ctx, "marrow:light")
+    assert ctx.active_theme_gen == 1u32
+
+    // Active tokens persist across begin_frame.
+    begin_frame(mut ctx, 400i32, 300i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    assert active_tokens(ctx) == theme.vanilla_light()
+    assert ctx.active_theme_gen == 1u32
+
+    // Dark vs light panels emit distinct 9-slice atlas UVs (SPR_PANEL_DARK vs SPR_PANEL_LIGHT).
+    let pr: marrow.Rect = marrow.rect(10.0f32, 10.0f32, 160.0f32, 100.0f32)
+    set_skin_from_id(mut ctx, "marrow:dark")
+    begin_frame(mut ctx, 400i32, 300i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _pd: bool = panel(mut ctx, "p", "Title", pr)
+    assemble_layers(mut ctx)
+    let uv_dark: (u16, u16) = v2_first_kit_uv(ctx.inst_bytes.view_of(), ctx.inst_count)
+
+    set_skin_from_id(mut ctx, "marrow:light")
+    begin_frame(mut ctx, 400i32, 300i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _pl: bool = panel(mut ctx, "p", "Title", pr)
+    assemble_layers(mut ctx)
+    let uv_light: (u16, u16) = v2_first_kit_uv(ctx.inst_bytes.view_of(), ctx.inst_count)
+    assert uv_dark.0 != uv_light.0 || uv_dark.1 != uv_light.1
+
+    // Custom ThemeTokens emit directly at draw time without buffer post-patching.
+    let custom: theme.ThemeTokens = theme.vanilla_dark()
+    custom.text_primary = 0x11EE77FFu32
+    custom.border_focus = 0xFF44AAFFu32
+    custom.slot_bg = 0x223344FFu32
+    custom.accent = 0xCC8811FFu32
+    custom.surface_3 = 0x334455FFu32
+    set_theme_tokens(mut ctx, custom, 42u32)
+    assert ctx.active_theme_gen == 42u32
+
+    begin_frame(mut ctx, 400i32, 300i32, 1.0f32, 20.0f32, 20.0f32, true, true, 0.0f32)
+    let _iv: str = input(mut ctx, "q", "abc", marrow.rect(10.0f32, 10.0f32, 120.0f32, 20.0f32))
+    let _lr: (bool, bool) = list_row(mut ctx, "r0", "Item", "01", true, marrow.rect(10.0f32, 40.0f32, 120.0f32, 18.0f32))
+    let _bt: bool = button(mut ctx, "b0", "OK", marrow.rect(10.0f32, 70.0f32, 60.0f32, 20.0f32))
+    let _tb: bool = tab(mut ctx, "t0", "Main", true, marrow.rect(80.0f32, 70.0f32, 50.0f32, 18.0f32))
+    let _tg: bool = toggle(mut ctx, "g0", "On", true, marrow.rect(10.0f32, 100.0f32, 100.0f32, 16.0f32))
+    let _sl: f32 = slider(mut ctx, "s0", "Vol", 0.5f32, 0.0f32, 1.0f32, marrow.rect(10.0f32, 124.0f32, 120.0f32, 18.0f32))
+    hud_plate(mut ctx, marrow.rect(150.0f32, 10.0f32, 80.0f32, 24.0f32))
+    assemble_layers(mut ctx)
+    let raw: [u8] = ctx.inst_bytes.view_of()
+    assert v2_has_rgba(raw, ctx.inst_count, 0x11EE77FFu32)
+    assert v2_has_rgba(raw, ctx.inst_count, 0xFF44AAFFu32)
+    assert v2_has_rgba(raw, ctx.inst_count, 0x223344FFu32)
+    assert v2_has_rgba(raw, ctx.inst_count, 0xCC8811FFu32)
+    assert v2_has_rgba(raw, ctx.inst_count, 0x334455FFu32)
+    v2_assert_all_sharp(raw, ctx.inst_count)
+
+    // High-contrast mode adds outer crisp border on panels and tooltip border; studio_dark picks SPR_TOOLTIP_DARK.
+    set_skin_from_id(mut ctx, "marrow:high_contrast")
+    begin_frame(mut ctx, 400i32, 300i32, 1.0f32, 50.0f32, 50.0f32, false, false, 0.0f32)
+    let _phc: bool = panel(mut ctx, "hc", "HC", pr)
+    let _bhc: bool = button(mut ctx, "bhc", "Go", marrow.rect(20.0f32, 40.0f32, 60.0f32, 20.0f32))
+    begin_tooltip(mut ctx)
+    push_tooltip_line(mut ctx, "Info", 0xFFFFFFFFu32)
+    end_tooltip(mut ctx)
+    assemble_layers(mut ctx)
+    let hc_raw: [u8] = ctx.inst_bytes.view_of()
+    assert v2_has_rgba(hc_raw, ctx.inst_count, theme.vanilla_high_contrast().border_outer)
+    v2_assert_all_sharp(hc_raw, ctx.inst_count)
+
+    set_skin_from_id(mut ctx, "marrow:dark")
+    begin_frame(mut ctx, 400i32, 300i32, 1.0f32, 50.0f32, 50.0f32, false, false, 0.0f32)
+    begin_tooltip(mut ctx)
+    push_tooltip_line(mut ctx, "Tip", 0xFFFFFFFFu32)
+    end_tooltip(mut ctx)
+    assemble_layers(mut ctx)
+    let tt_uv_vanilla: (u16, u16) = v2_first_kit_uv(ctx.inst_bytes.view_of(), ctx.inst_count)
+
+    set_skin_from_id(mut ctx, "marrow:studio_dark")
+    begin_frame(mut ctx, 400i32, 300i32, 1.0f32, 50.0f32, 50.0f32, false, false, 0.0f32)
+    begin_tooltip(mut ctx)
+    push_tooltip_line(mut ctx, "Tip", 0xFFFFFFFFu32)
+    end_tooltip(mut ctx)
+    assemble_layers(mut ctx)
+    let tt_uv_studio: (u16, u16) = v2_first_kit_uv(ctx.inst_bytes.view_of(), ctx.inst_count)
+    assert tt_uv_vanilla.0 != tt_uv_studio.0 || tt_uv_vanilla.1 != tt_uv_studio.1
+}
+
+test "char_queue and key_queue live typing utf8 backspace escape enter and clamp" {
+    let ctx: UiContext = UiContext.new()
+    let r: marrow.Rect = marrow.rect(10.0f32, 10.0f32, 160.0f32, 20.0f32)
+
+    // key_queue caps at 16 FIFO entries and clears on begin_frame.
+    begin_frame(mut ctx, 400i32, 300i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let ki: u32 = 0u32
+    while ki < 20u32 {
+        push_key_input(mut ctx, 100u32 + ki)
+        ki += 1u32
+    }
+    assert ctx.key_count == 16u8
+    let drained_k: Vec<u32> = drain_keys(mut ctx)
+    assert drained_k.len() == 16u64
+    assert drained_k[0u64] == 100u32 && drained_k[15u64] == 115u32
+    assert ctx.key_count == 0u8
+    assert drain_keys(mut ctx).len() == 0u64
+    push_key_input(mut ctx, marrow.KEY_BACKSPACE)
+    begin_frame(mut ctx, 400i32, 300i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    assert ctx.key_count == 0u8 && ctx.key_queue[0u64] == 0u32
+
+    // Unfocused input ignores and does NOT consume char_queue or key_queue.
+    push_char_input(mut ctx, 0x68u32) // 'h'
+    push_key_input(mut ctx, marrow.KEY_BACKSPACE)
+    let un_out: str = input(mut ctx, "search", "seed", r)
+    assert un_out == "seed"
+    assert ctx.char_count == 1u8
+    assert ctx.key_count == 1u8
+    // Empty-ID input also stays unfocused when focused_id is empty.
+    let empty_id_out: str = input(mut ctx, "", "keep", marrow.rect(10.0f32, 40.0f32, 100.0f32, 20.0f32))
+    assert empty_id_out == "keep"
+    assert ctx.char_count == 1u8
+
+    // Click to focus, then type "hi" + UTF-8 'e' acute (U+00E9) + fire emoji (U+1F525).
+    begin_frame(mut ctx, 400i32, 300i32, 1.0f32, 20.0f32, 20.0f32, true, true, 0.0f32)
+    let s0: str = input(mut ctx, "search", "", r)
+    assert s0 == "" && ctx.focused_id == "search"
+
+    begin_frame(mut ctx, 400i32, 300i32, 1.0f32, 20.0f32, 20.0f32, false, false, 0.0f32)
+    push_char_input(mut ctx, 0x68u32)    // 'h'
+    push_char_input(mut ctx, 0x69u32)    // 'i'
+    push_char_input(mut ctx, 0x00E9u32)  // 'e' acute (2 bytes)
+    push_char_input(mut ctx, 0x1F525u32) // fire emoji (4 bytes)
+    // Invalid codepoints are silently skipped.
+    push_char_input(mut ctx, 0u32)
+    push_char_input(mut ctx, 0x09u32)
+    push_char_input(mut ctx, 0x7Fu32)
+    push_char_input(mut ctx, 0x85u32)
+    push_char_input(mut ctx, 0xD800u32)
+    push_char_input(mut ctx, 0xDFFFu32)
+    push_char_input(mut ctx, 0x110000u32)
+    let s1: str = input(mut ctx, "search", s0, r)
+    assert s1 == "hié🔥"
+    assert ctx.char_count == 0u8
+    assert ctx.focused_id == "search"
+
+    // KEY_BACKSPACE deletes the entire 4-byte emoji codepoint, then ASCII BS (0x08) deletes 2-byte 'e' acute.
+    begin_frame(mut ctx, 400i32, 300i32, 1.0f32, 20.0f32, 20.0f32, false, false, 0.0f32)
+    push_key_input(mut ctx, marrow.KEY_BACKSPACE)
+    let s2: str = input(mut ctx, "search", s1, r)
+    assert s2 == "hié"
+    assert ctx.key_count == 0u8
+
+    begin_frame(mut ctx, 400i32, 300i32, 1.0f32, 20.0f32, 20.0f32, false, false, 0.0f32)
+    push_char_input(mut ctx, 0x08u32)
+    let s3: str = input(mut ctx, "search", s2, r)
+    assert s3 == "hi"
+
+    // Backspace on empty string is a safe no-op.
+    begin_frame(mut ctx, 400i32, 300i32, 1.0f32, 20.0f32, 20.0f32, false, false, 0.0f32)
+    push_key_input(mut ctx, marrow.KEY_BACKSPACE)
+    assert input(mut ctx, "search", "", r) == ""
+
+    // Escape clears focus and leaves unrelated keys (KEY_TAB) in key_queue.
+    begin_frame(mut ctx, 400i32, 300i32, 1.0f32, 20.0f32, 20.0f32, false, false, 0.0f32)
+    push_char_input(mut ctx, 0x21u32) // '!'
+    push_key_input(mut ctx, marrow.KEY_ESCAPE)
+    push_key_input(mut ctx, marrow.KEY_TAB)
+    let s4: str = input(mut ctx, "search", s3, r)
+    assert s4 == "hi!"
+    assert ctx.focused_id == ""
+    assert !ctx.nodes[0u64].focused
+    assert ctx.key_count == 1u8 && ctx.key_queue[0u64] == marrow.KEY_TAB
+
+    // Refocus with Enter via KEY_ENTER and via char_queue 0x1B (ignoring chars after Escape).
+    ctx.focused_id = "search"
+    begin_frame(mut ctx, 400i32, 300i32, 1.0f32, 20.0f32, 20.0f32, false, false, 0.0f32)
+    push_key_input(mut ctx, marrow.KEY_ENTER)
+    let s5: str = input(mut ctx, "search", s4, r)
+    assert s5 == "hi!" && ctx.focused_id == ""
+
+    ctx.focused_id = "search"
+    begin_frame(mut ctx, 400i32, 300i32, 1.0f32, 20.0f32, 20.0f32, false, false, 0.0f32)
+    push_char_input(mut ctx, 0x31u32) // '1'
+    push_char_input(mut ctx, 0x1Bu32) // ESC
+    push_char_input(mut ctx, 0x32u32) // '2' ignored after ESC
+    let s6: str = input(mut ctx, "search", "x", r)
+    assert s6 == "x1" && ctx.focused_id == "" && ctx.char_count == 0u8
+
+    // Owner-mod prefixing and unfocused-before-focused ordering in the same frame.
+    ctx.focused_id = "mod:rs/second"
+    begin_frame(mut ctx, 400i32, 300i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    set_owner_mod(mut ctx, "rs")
+    push_char_input(mut ctx, 0x41u32) // 'A'
+    assert input(mut ctx, "first", "a", r) == "a"
+    assert input(mut ctx, "second", "b", marrow.rect(10.0f32, 40.0f32, 160.0f32, 20.0f32)) == "bA"
+
+    // UTF-8 char-boundary clamping via apply_text_input.
+    begin_frame(mut ctx, 400i32, 300i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    assert apply_text_input(mut ctx, "héllo", 2u64) == "h"
+    push_char_input(mut ctx, 0x00E9u32) // 2 bytes does not fit in remaining 1 byte
+    assert apply_text_input(mut ctx, "hi", 3u64) == "hi"
+    push_char_input(mut ctx, 0x00E9u32) // 2 bytes fits exactly in 4
+    push_char_input(mut ctx, 0x21u32)   // dropped at cap
+    assert apply_text_input(mut ctx, "hi", 4u64) == "hié"
+
+    // Synthetic inject_text still wins and focuses.
+    inject_text(mut ctx, "search", "override")
+    begin_frame(mut ctx, 400i32, 300i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    assert input(mut ctx, "search", "old", r) == "override"
+    assert ctx.focused_id == "search"
+}
+
+test "measure_text_ctx honors live glyph advances across input button tooltip and list_row" {
+    let ctx: UiContext = UiContext.new()
+    let a_slot: u64 = (65u32 - 32u32).to_u64()
+    let static_w: f32 = measure_text("AAAA", 1.0f32)
+    assert v2_approx(measure_text_ctx(ctx, "AAAA", 1.0f32), static_w, 0.001f32)
+
+    // Baseline button, input caret, tooltip width, and list_row meta X with default advances.
+    let txt_col: u32 = active_tokens(ctx).text_primary
+    let muted_col: u32 = active_tokens(ctx).text_muted
+    begin_frame(mut ctx, 500i32, 300i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    ctx.focused_id = "inp"
+    let _i0: str = input(mut ctx, "inp", "AAAA", marrow.rect(10.0f32, 10.0f32, 200.0f32, 20.0f32))
+    assemble_layers(mut ctx)
+    let caret0: f32 = v2_f32_at(ctx.inst_bytes.view_of(), ctx.inst_count.to_u64() - 1u64, 0u64)
+
+    begin_frame(mut ctx, 500i32, 300i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _b0: bool = button(mut ctx, "btn", "AAAA", marrow.rect(10.0f32, 40.0f32, 200.0f32, 20.0f32))
+    assemble_layers(mut ctx)
+    let btn_x0: f32 = v2_first_glyph_x_with_rgba(ctx.inst_bytes.view_of(), ctx.inst_count, txt_col)
+
+    begin_frame(mut ctx, 500i32, 300i32, 1.0f32, 10.0f32, 10.0f32, false, false, 0.0f32)
+    begin_tooltip(mut ctx)
+    push_tooltip_line(mut ctx, "AAAA", 0xFFFFFFFFu32)
+    end_tooltip(mut ctx)
+    let tt_w0: f32 = ctx.last_tooltip_rect.w
+
+    begin_frame(mut ctx, 500i32, 300i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _r0: (bool, bool) = list_row(mut ctx, "row", "Item", "AAAA", false, marrow.rect(10.0f32, 80.0f32, 200.0f32, 18.0f32))
+    assemble_layers(mut ctx)
+    let meta_x0: f32 = v2_first_glyph_x_with_rgba(ctx.inst_bytes.view_of(), ctx.inst_count, muted_col)
+
+    // Widen 'A' advance from 6.0 to 12.0 (simulating loaded Mojangles/custom font glyph metrics).
+    ctx.glyph_advances[a_slot] = 12.0f32
+    assert v2_approx(measure_text("AAAA", 1.0f32), static_w, 0.001f32)
+    assert v2_approx(measure_text_ctx(ctx, "AAAA", 1.0f32), 48.0f32, 0.001f32)
+    assert v2_approx(measure_rich_text_ctx(ctx, "§aAAAA", 1.0f32), 48.0f32, 0.001f32)
+    assert v2_approx(measure_rich_text_ctx(ctx, "§lAAAA", 1.0f32), 52.0f32, 0.001f32)
+
+    let delta: f32 = 48.0f32 - static_w
+    begin_frame(mut ctx, 500i32, 300i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    ctx.focused_id = "inp"
+    let _i1: str = input(mut ctx, "inp", "AAAA", marrow.rect(10.0f32, 10.0f32, 200.0f32, 20.0f32))
+    assemble_layers(mut ctx)
+    let caret1: f32 = v2_f32_at(ctx.inst_bytes.view_of(), ctx.inst_count.to_u64() - 1u64, 0u64)
+    assert v2_approx(caret1 - caret0, delta, 0.01f32)
+
+    begin_frame(mut ctx, 500i32, 300i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _b1: bool = button(mut ctx, "btn", "AAAA", marrow.rect(10.0f32, 40.0f32, 200.0f32, 20.0f32))
+    assemble_layers(mut ctx)
+    let btn_x1: f32 = v2_first_glyph_x_with_rgba(ctx.inst_bytes.view_of(), ctx.inst_count, txt_col)
+    assert v2_approx(btn_x0 - btn_x1, delta * 0.5f32, 1.0f32)
+
+    begin_frame(mut ctx, 500i32, 300i32, 1.0f32, 10.0f32, 10.0f32, false, false, 0.0f32)
+    begin_tooltip(mut ctx)
+    push_tooltip_line(mut ctx, "AAAA", 0xFFFFFFFFu32)
+    end_tooltip(mut ctx)
+    assert v2_approx(ctx.last_tooltip_rect.w - tt_w0, delta, 0.01f32)
+
+    begin_frame(mut ctx, 500i32, 300i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _r1: (bool, bool) = list_row(mut ctx, "row", "Item", "AAAA", false, marrow.rect(10.0f32, 80.0f32, 200.0f32, 18.0f32))
+    assemble_layers(mut ctx)
+    let meta_x1: f32 = v2_first_glyph_x_with_rgba(ctx.inst_bytes.view_of(), ctx.inst_count, muted_col)
+    assert v2_approx(meta_x0 - meta_x1, delta, 0.01f32)
+
+    // Tab truncates long text using live glyph advances so glyphs stay inside tab bounds.
+    begin_frame(mut ctx, 500i32, 300i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _tb: bool = tab(mut ctx, "t_narrow", "AAAAAAAA", true, marrow.rect(10.0f32, 120.0f32, 40.0f32, 18.0f32))
+    assemble_layers(mut ctx)
+    let last_gx: f32 = v2_last_glyph_x_with_rgba(ctx.inst_bytes.view_of(), ctx.inst_count, txt_col)
+    assert last_gx < 50.0f32
+}
+
+test "draw_nine_slice_snapped clip skip collapsed snapping and push_ui_node" {
+    let ctx: UiContext = UiContext.new()
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+
+    // Completely outside active clip emits 0 instances (both uncollapsed and collapsed).
+    let clip_id: u8 = push_clip(mut ctx, marrow.rect(10.0f32, 10.0f32, 50.0f32, 50.0f32))
+    draw_nine_slice_snapped(mut ctx, theme.SPR_PANEL_DARK, marrow.rect(100.0f32, 100.0f32, 40.0f32, 40.0f32), 0xFFFFFFFFu32)
+    draw_nine_slice_snapped(mut ctx, theme.SPR_PANEL_LIGHT, marrow.rect(100.0f32, 100.0f32, 4.0f32, 4.0f32), 0xFFFFFFFFu32)
+    assert ctx.inst_count == 0u32
+
+    // Disjoint nested clip emits 0 instances even for a rect inside the outer clip.
+    let _: u8 = push_clip(mut ctx, marrow.rect(200.0f32, 200.0f32, 10.0f32, 10.0f32))
+    draw_nine_slice_snapped(mut ctx, theme.SPR_PANEL_DARK, marrow.rect(15.0f32, 15.0f32, 30.0f32, 30.0f32), 0xFFFFFFFFu32)
+    assert ctx.inst_count == 0u32
+    pop_clip(mut ctx)
+
+    // Visible uncollapsed rect emits 9 sharp whole-pixel quads tagged with clip_id.
+    draw_nine_slice_snapped(mut ctx, theme.SPR_PANEL_DARK, marrow.rect(12.0f32, 14.0f32, 40.0f32, 36.0f32), 0xFFFFFFFFu32)
+    assert ctx.inst_count == 9u32
+    assemble_layers(mut ctx)
+    let raw: [u8] = ctx.inst_bytes.view_of()
+    let i: u64 = 0u64
+    while i < 9u64 {
+        assert v2_flags_at(raw, i) == FLAG_KIT_TEX
+        assert v2_radius_at(raw, i) == 0u8
+        assert v2_clip_at(raw, i) == clip_id
+        i += 1u64
+    }
+    pop_clip(mut ctx)
+
+    // Collapsed rect with fractional origin snaps to contiguous whole pixels summing to exact 5x20 area.
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    draw_nine_slice_snapped(mut ctx, theme.SPR_PANEL_LIGHT, marrow.rect(10.4f32, 20.6f32, 5.0f32, 20.0f32), 0xFFFFFFFFu32)
+    assemble_layers(mut ctx)
+    let cr: [u8] = ctx.inst_bytes.view_of()
+    let area: f32 = 0.0f32
+    let ci: u64 = 0u64
+    while ci < ctx.inst_count.to_u64() {
+        let qx: f32 = v2_f32_at(cr, ci, 0u64)
+        let qy: f32 = v2_f32_at(cr, ci, 4u64)
+        let qw: f32 = v2_f32_at(cr, ci, 8u64)
+        let qh: f32 = v2_f32_at(cr, ci, 12u64)
+        assert v2_whole(qx) && v2_whole(qy) && v2_whole(qw) && v2_whole(qh)
+        assert qw > 0.0f32 && qh > 0.0f32
+        area += qw * qh
+        ci += 1u64
+    }
+    assert v2_approx(area, 100.0f32, 0.01f32)
+
+    // Both-axes collapsed (3x3) and degenerate inputs stay valid.
+    let nan: f32 = 0.0f32 / 0.0f32
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    draw_nine_slice_snapped(mut ctx, theme.SPR_PANEL_LIGHT, marrow.rect(5.0f32, 5.0f32, 3.0f32, 3.0f32), 0xFFFFFFFFu32)
+    assert ctx.inst_count == 4u32
+    let before_bad: u32 = ctx.inst_count
+    draw_nine_slice_snapped(mut ctx, 9999u32, marrow.rect(5.0f32, 5.0f32, 20.0f32, 20.0f32), 0xFFFFFFFFu32)
+    draw_nine_slice_snapped(mut ctx, theme.SPR_PANEL_LIGHT, marrow.rect(5.0f32, 5.0f32, 20.0f32, 20.0f32), 0xFFFFFF00u32)
+    draw_nine_slice_snapped(mut ctx, theme.SPR_PANEL_LIGHT, marrow.rect(nan, 5.0f32, 20.0f32, 20.0f32), 0xFFFFFFFFu32)
+    assert ctx.inst_count == before_bad
+
+    // Zero heap allocations on draw_nine_slice_snapped hot path (visible and clipped).
+    v2_hot_nine_slice_snapped(mut ctx, marrow.rect(10.0f32, 10.0f32, 40.0f32, 40.0f32))
+    v2_hot_nine_slice_snapped(mut ctx, marrow.rect(10.0f32, 10.0f32, 5.0f32, 5.0f32))
+    let _: u8 = push_clip(mut ctx, marrow.rect(0.0f32, 0.0f32, 2.0f32, 2.0f32))
+    v2_hot_nine_slice_snapped(mut ctx, marrow.rect(50.0f32, 50.0f32, 40.0f32, 40.0f32))
+    pop_clip(mut ctx)
+
+    // push_ui_node respects owner_mod qualification, enabled flag, NaN sanitization, current_clip visibility, and popover occlusion.
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    set_owner_mod(mut ctx, "jei")
+    let _: u8 = push_clip(mut ctx, marrow.rect(0.0f32, 0.0f32, 80.0f32, 80.0f32))
+    push_ui_node(mut ctx, "vis", marrow.UiRole.Button, "In", nan, true, false, false, marrow.rect(10.0f32, 10.0f32, 20.0f32, 20.0f32))
+    push_ui_node(mut ctx, "hid", marrow.UiRole.Button, "Out", 3.5f32, false, true, true, marrow.rect(120.0f32, 120.0f32, 20.0f32, 20.0f32))
+    pop_clip(mut ctx)
+    assert ctx.nodes.len() == 2u64
+    assert ctx.nodes[0u64].id == "mod:jei/vis"
+    assert ctx.nodes[0u64].value == 0.0f32
+    assert ctx.nodes[0u64].checked && !ctx.nodes[0u64].enabled && ctx.nodes[0u64].visible
+    assert ctx.nodes[1u64].id == "mod:jei/hid"
+    assert !ctx.nodes[1u64].visible && ctx.nodes[1u64].enabled && ctx.nodes[1u64].focused
+
+    push_layer(mut ctx, LAYER_POPOVER)
+    push_ui_node(mut ctx, "pop", marrow.UiRole.Popover, "Menu", 0.0f32, true, true, false, marrow.rect(20.0f32, 20.0f32, 60.0f32, 40.0f32))
+    pop_layer(mut ctx)
+    assert ctx.popover_rects.len() == 1u64
+}
+
+test "scroll offset clamping persistence wheel input and scroll_well clipping" {
+    let ctx: UiContext = UiContext.new()
+    let nan: f32 = 0.0f32 / 0.0f32
+    let pinf: f32 = 1.0f32 / 0.0f32
+    let ninf: f32 = -1.0f32 / 0.0f32
+
+    // Basic get/set, sanitization, and mod-ID isolation.
+    assert scroll_offset(ctx, "mods") == 0.0f32
+    set_scroll_offset(mut ctx, "mods", -15.0f32)
+    assert scroll_offset(ctx, "mods") == 0.0f32
+    set_scroll_offset(mut ctx, "mods", nan)
+    assert scroll_offset(ctx, "mods") == 0.0f32
+    set_scroll_offset(mut ctx, "mods", pinf)
+    assert scroll_offset(ctx, "mods") == 0.0f32
+    set_scroll_offset(mut ctx, "mods", ninf)
+    assert scroll_offset(ctx, "mods") == 0.0f32
+    set_scroll_offset(mut ctx, "mods", 48.0f32)
+    assert v2_approx(scroll_offset(ctx, "mods"), 48.0f32, 0.001f32)
+
+    // Persists across begin_frame and isolates across owner_mod.
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    assert v2_approx(scroll_offset(ctx, "mods"), 48.0f32, 0.001f32)
+    set_owner_mod(mut ctx, "other")
+    assert scroll_offset(ctx, "mods") == 0.0f32
+    set_scroll_offset(mut ctx, "mods", 12.0f32)
+    assert v2_approx(scroll_offset(ctx, "mods"), 12.0f32, 0.001f32)
+    set_owner_mod(mut ctx, "")
+    assert v2_approx(scroll_offset(ctx, "mods"), 48.0f32, 0.001f32)
+
+    // Over-range offset clamps to max_offset = content_h - viewport_h.
+    let well_r: marrow.Rect = marrow.rect(10.0f32, 10.0f32, 120.0f32, 52.0f32) // inner_h = 50 at scale 1
+    set_scroll_offset(mut ctx, "mods", 999.0f32)
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 250.0f32, 180.0f32, false, false, -5.0f32)
+    let clamped: f32 = update_scroll_offset(mut ctx, "mods", well_r, 150.0f32, 50.0f32, 20.0f32)
+    assert v2_approx(clamped, 100.0f32, 0.001f32)
+    assert v2_approx(scroll_offset(ctx, "mods"), 100.0f32, 0.001f32)
+    // Unhovered wheel delta is untouched.
+    assert v2_approx(ctx.scroll_y, -5.0f32, 0.001f32)
+
+    // Wheel down (negative) while hovered increases offset and consumes scroll_y; wheel up decreases.
+    set_scroll_offset(mut ctx, "mods", 0.0f32)
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 40.0f32, 30.0f32, false, false, -2.0f32)
+    let w1: ScrollWell = begin_scroll_well(mut ctx, "mods", well_r, 200.0f32, 15.0f32)
+    assert w1.clipped && w1.has_scrollbar
+    assert v2_approx(w1.inner.h, 50.0f32, 0.001f32)
+    assert v2_approx(w1.offset_y, 30.0f32, 0.001f32)
+    assert v2_approx(w1.max_offset, 150.0f32, 0.001f32)
+    assert ctx.scroll_y == 0.0f32
+
+    // Row 0 at y = inner.y - 30 with h = 20 is fully above the well (clip-skipped: 0 quads, visible == false).
+    let before_row0: u32 = ctx.inst_count
+    let _lr0: (bool, bool) = list_row(mut ctx, "r0", "Hidden Top", "", false, marrow.rect(w1.inner.x, w1.inner.y - w1.offset_y, w1.inner.w, 20.0f32))
+    assert ctx.inst_count == before_row0
+    assert !ctx.nodes[0u64].visible
+
+    // Row 2 at y = inner.y + 40 - 30 = inner.y + 10 is visible inside the well.
+    let before_row2: u32 = ctx.inst_count
+    let _lr2: (bool, bool) = list_row(mut ctx, "r2", "Visible", "", false, marrow.rect(w1.inner.x, w1.inner.y + 40.0f32 - w1.offset_y, w1.inner.w, 20.0f32))
+    assert ctx.inst_count > before_row2
+    assert ctx.nodes[1u64].visible
+
+    end_scroll_well(mut ctx, w1)
+    // Clip stack is restored to root so a node outside the well is visible again.
+    push_ui_node(mut ctx, "after", marrow.UiRole.Region, "", 0.0f32, false, true, false, marrow.rect(200.0f32, 150.0f32, 20.0f32, 20.0f32))
+    assert ctx.nodes[2u64].visible
+
+    // Wheel up at top edge (offset == 0) preserves scroll_y for outer containers.
+    set_scroll_offset(mut ctx, "mods", 0.0f32)
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 40.0f32, 30.0f32, false, false, 1.0f32)
+    let w_top: ScrollWell = begin_scroll_well(mut ctx, "mods", well_r, 200.0f32, 15.0f32)
+    assert w_top.offset_y == 0.0f32
+    assert v2_approx(ctx.scroll_y, 1.0f32, 0.001f32)
+    end_scroll_well(mut ctx, w_top)
+
+    // Shrinking content below viewport hides scrollbar and clamps stored offset back to 0.
+    set_scroll_offset(mut ctx, "mods", 80.0f32)
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 40.0f32, 30.0f32, false, false, -1.0f32)
+    let w_fit: ScrollWell = begin_scroll_well(mut ctx, "mods", well_r, 30.0f32, 15.0f32)
+    assert !w_fit.has_scrollbar && w_fit.offset_y == 0.0f32 && scroll_offset(ctx, "mods") == 0.0f32
+    end_scroll_well(mut ctx, w_fit)
+
+    // Degenerate zero-area well does not push a clip and resets offset safely.
+    set_scroll_offset(mut ctx, "bad", 20.0f32)
+    let w_bad: ScrollWell = begin_scroll_well(mut ctx, "bad", marrow.rect(10.0f32, 10.0f32, 0.0f32, 0.0f32), 100.0f32, 10.0f32)
+    assert !w_bad.clipped && !w_bad.has_scrollbar && scroll_offset(ctx, "bad") == 0.0f32
+    end_scroll_well(mut ctx, w_bad)
+}

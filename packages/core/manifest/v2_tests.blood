@@ -1,0 +1,556 @@
+namespace manifest
+
+priv fn mk_v2(
+    id: str,
+    version: str,
+    mc: Vec<str>,
+    caps: u64,
+    hooks: u64,
+    deps: Vec<DepSpec>,
+) -> ModManifest {
+    ModManifest {
+        id: id.clone()
+        name: id.clone()
+        version: version.clone()
+        side: Side.Both
+        mc: clone_str_vec(mc)
+        caps_mask: caps
+        hooks_mask: hooks
+        deps: clone_dep_vec(deps)
+    }
+}
+
+priv fn mk_v2_ext(
+    id: str,
+    version: str,
+    kind: PkgKind,
+    mc: Vec<str>,
+    caps: u64,
+    hooks: u64,
+    deps: Vec<DepSpec>,
+    provides: Vec<str>,
+    optional_deps: Vec<DepSpec>,
+    breaks: Vec<DepSpec>,
+) -> ModManifest {
+    ModManifest {
+        id: id.clone()
+        name: id.clone()
+        version: version.clone()
+        side: Side.Both
+        mc: clone_str_vec(mc)
+        caps_mask: caps
+        hooks_mask: hooks
+        deps: clone_dep_vec(deps)
+        kind: kind
+        provides: clone_str_vec(provides)
+        optional_deps: clone_dep_vec(optional_deps)
+        breaks: clone_dep_vec(breaks)
+    }
+}
+
+priv fn dep(id: str, req: str) -> DepSpec {
+    DepSpec { id: id.clone(), req: req.clone() }
+}
+
+test "hook_required_caps covers all 45 hooks and matches canonical Cap Gate" {
+    assert hook_required_caps(0u32) == 0u64
+    assert hook_required_caps(1u32) == 0u64
+    assert hook_required_caps(2u32) == 0u64
+    assert hook_required_caps(3u32) == 0u64
+    assert hook_required_caps(4u32) == CAP_RENDER
+    assert hook_required_caps(5u32) == CAP_RENDER
+    assert hook_required_caps(6u32) == CAP_HUD
+    assert hook_required_caps(7u32) == CAP_RENDER
+    assert hook_required_caps(8u32) == CAP_INPUT
+    assert hook_required_caps(9u32) == CAP_RENDER
+    assert hook_required_caps(10u32) == CAP_GEN
+    assert hook_required_caps(11u32) == CAP_WORLD_READ
+    assert hook_required_caps(12u32) == CAP_WORLD_READ
+    assert hook_required_caps(13u32) == CAP_NET
+    assert hook_required_caps(14u32) == CAP_NET
+    assert hook_required_caps(15u32) == CAP_RENDER
+    assert hook_required_caps(16u32) == CAP_RENDER
+    assert hook_required_caps(17u32) == CAP_RENDER
+    assert hook_required_caps(18u32) == CAP_RENDER
+    assert hook_required_caps(19u32) == CAP_WORLD_WRITE
+    assert hook_required_caps(20u32) == CAP_WORLD_WRITE
+    assert hook_required_caps(21u32) == CAP_WORLD_WRITE
+    assert hook_required_caps(22u32) == CAP_WORLD_READ
+    assert hook_required_caps(23u32) == CAP_WORLD_READ
+    assert hook_required_caps(24u32) == CAP_WORLD_READ
+    assert hook_required_caps(25u32) == CAP_WORLD_READ
+    assert hook_required_caps(26u32) == CAP_WORLD_WRITE
+    assert hook_required_caps(27u32) == CAP_RENDER
+    assert hook_required_caps(28u32) == CAP_GEN
+    assert hook_required_caps(29u32) == CAP_GEN
+    assert hook_required_caps(30u32) == CAP_GEN
+    assert hook_required_caps(31u32) == CAP_GEN
+    assert hook_required_caps(32u32) == CAP_GEN
+    assert hook_required_caps(33u32) == CAP_WORLD_WRITE
+    assert hook_required_caps(34u32) == CAP_WORLD_WRITE
+    assert hook_required_caps(35u32) == CAP_WORLD_WRITE
+    assert hook_required_caps(36u32) == CAP_WORLD_WRITE
+    assert hook_required_caps(37u32) == CAP_WORLD_WRITE
+    assert hook_required_caps(38u32) == 0u64
+    assert hook_required_caps(39u32) == CAP_WORLD_READ
+    assert hook_required_caps(40u32) == CAP_RENDER
+    assert hook_required_caps(41u32) == CAP_RENDER
+    assert hook_required_caps(42u32) == CAP_RENDER
+    assert hook_required_caps(43u32) == (CAP_RENDER | CAP_HUD)
+    assert hook_required_caps(44u32) == CAP_RENDER
+
+    // Out-of-range bits return 0 and every assigned bit uses only valid engine caps.
+    assert hook_required_caps(45u32) == 0u64
+    assert hook_required_caps(99u32) == 0u64
+    let bit: u32 = 0u32
+    while bit < HOOK_COUNT {
+        let req: u64 = hook_required_caps(bit)
+        assert (req & (~CAP_ENGINE_MASK)) == 0u64
+        bit += 1u32
+    }
+
+    // Service mask mapping checks.
+    assert caps_to_svc_mask(0u64) == SVC_BIT_CORE
+    assert caps_to_svc_mask(CAP_HUD) == (SVC_BIT_CORE | SVC_BIT_UI)
+    assert caps_to_svc_mask(CAP_ENGINE_MASK) == 0x07FFu64
+    let hud_svcs: Vec<str> = cap_service_names(CAP_HUD)
+    assert hud_svcs.len() == 2u64
+    assert hud_svcs[0u64] == "marrow.Core"
+    assert hud_svcs[1u64] == "marrow.Ui"
+}
+
+test "solve_pack_v2 resolves SemVer constraints and selects compatible version" {
+    // Rejects incompatible SemVer range.
+    let conflict: Vec<ModManifest> = [
+        mk_v2("app", "1.0.0", ["1.21.1"], 0u64, HOOK_CLIENT_TICK, [dep("lib", "^2.0.0")]),
+        mk_v2("lib", "1.4.2", ["1.21.1"], 0u64, 0u64, []),
+    ]
+    match solve_pack_v2(conflict, "1.21.1", 0u64) {
+        .Ok { .. } => assert false,
+        .Err { error } => {
+            assert error is SolveError.VersionConflict { .. }
+            assert format_solve_error(error).contains("version conflict")
+        },
+    }
+
+    // Rejects mutually incompatible ranges from two consumers.
+    let diamond_bad: Vec<ModManifest> = [
+        mk_v2("a", "1.0.0", ["1.21.1"], 0u64, 0u64, [dep("core", "^1.0")]),
+        mk_v2("b", "1.0.0", ["1.21.1"], 0u64, 0u64, [dep("core", "^2.0")]),
+        mk_v2("core", "1.2.0", ["1.21.1"], 0u64, 0u64, []),
+        mk_v2("core", "2.1.0", ["1.21.1"], 0u64, 0u64, []),
+    ]
+    match solve_pack_v2(diamond_bad, "1.21.1", 0u64) {
+        .Ok { .. } => assert false,
+        .Err { error } => assert error is SolveError.VersionConflict { .. },
+    }
+
+    // Backtracks to compatible release 1.2.0 when 2.0.0 violates ^1.0.
+    let backtrack: Vec<ModManifest> = [
+        mk_v2("app", "1.0.0", ["1.21.1"], CAP_HUD, HOOK_HUD_2D, [dep("core", "^1.0")]),
+        mk_v2("core", "1.2.0", ["1.21.1"], 0u64, 0u64, []),
+        mk_v2("core", "2.0.0", ["1.21.1"], 0u64, 0u64, []),
+    ]
+    match solve_pack_v2(backtrack, "1.21.1", 0u64) {
+        .Ok { value } => {
+            assert value.order.len() == 2u64
+            assert value.order[0u64] == 1u32
+            assert value.order[1u64] == 0u32
+            assert value.entries[0u64].id == "core"
+            assert value.entries[0u64].version == "1.2.0"
+            assert value.entries[1u64].id == "app"
+            assert value.union_caps_mask == CAP_HUD
+            assert value.union_hooks_mask == HOOK_HUD_2D
+        },
+        .Err { .. } => assert false,
+    }
+}
+
+test "solve_pack_v2 enforces breaks constraints" {
+    let broken: Vec<ModManifest> = [
+        mk_v2_ext("new_ui", "1.0.0", PkgKind.Mod, ["1.21.1"], CAP_HUD, HOOK_HUD_2D, [], [], [], [dep("old_ui", "<2.0.0")]),
+        mk_v2("old_ui", "1.5.0", ["1.21.1"], CAP_HUD, HOOK_HUD_2D, []),
+    ]
+    match solve_pack_v2(broken, "1.21.1", 0u64) {
+        .Ok { .. } => assert false,
+        .Err { error } => {
+            assert error is SolveError.BreaksConflict { .. }
+            assert format_solve_error(error).contains("breaks conflict")
+        },
+    }
+
+    // Breaks constraint outside the installed version passes.
+    let ok_pack: Vec<ModManifest> = [
+        mk_v2_ext("new_ui", "1.0.0", PkgKind.Mod, ["1.21.1"], CAP_HUD, HOOK_HUD_2D, [], [], [], [dep("old_ui", "<1.0.0")]),
+        mk_v2("old_ui", "2.0.0", ["1.21.1"], CAP_HUD, HOOK_HUD_2D, []),
+    ]
+    assert solve_pack_v2(ok_pack, "1.21.1", 0u64).is_ok()
+
+    // Breaks via virtual `provides` alias rejects competing provider without self-breaking.
+    let alias_break: Vec<ModManifest> = [
+        mk_v2_ext("shader_a", "1.0.0", PkgKind.Mod, ["26.1.2"], CAP_RENDER, HOOK_FRAME_BEGIN, [], ["shader-api"], [], [dep("shader-api", "*")]),
+        mk_v2_ext("shader_b", "1.0.0", PkgKind.Mod, ["26.1.2"], CAP_RENDER, HOOK_FRAME_BEGIN, [], ["shader-api"], [], []),
+    ]
+    match solve_pack_v2(alias_break, "26.1.2", 0u64) {
+        .Ok { .. } => assert false,
+        .Err { error } => assert error is SolveError.BreaksConflict { .. },
+    }
+    let solo_alias: Vec<ModManifest> = [
+        mk_v2_ext("shader_a", "1.0.0", PkgKind.Mod, ["26.1.2"], CAP_RENDER, HOOK_FRAME_BEGIN, [], ["shader-api"], [], [dep("shader-api", "*")]),
+    ]
+    assert solve_pack_v2(solo_alias, "26.1.2", 0u64).is_ok()
+}
+
+test "solve_pack_v2 resolves provides virtual aliases and optional_deps" {
+    let mods: Vec<ModManifest> = [
+        mk_v2_ext("consumer", "1.0.0", PkgKind.Mod, ["1.21.1"], 0u64, HOOK_CLIENT_TICK, [dep("energy-api", "^1.0")], [], [dep("missing_opt", "^1.0"), dep("jei_opt", "^2.0")], []),
+        mk_v2_ext("zeta_energy", "1.3.0", PkgKind.Library, ["1.21.1"], 0u64, 0u64, [], ["energy-api"], [], []),
+        mk_v2("jei_opt", "2.1.0", ["1.21.1"], CAP_HUD, HOOK_HUD_2D, []),
+    ]
+    match solve_pack_v2(mods, "1.21.1", 0u64) {
+        .Ok { value } => {
+            assert value.entries.len() == 3u64
+            // Both `jei_opt` (active optional) and `zeta_energy` (virtual provider) precede `consumer`.
+            assert value.entries[0u64].id == "jei_opt"
+            assert value.entries[1u64].id == "zeta_energy"
+            assert value.entries[2u64].id == "consumer"
+            // Lockfile records canonical provider id, not the virtual alias.
+            assert value.entries[2u64].deps.len() == 1u64
+            assert value.entries[2u64].deps[0u64] == "zeta_energy"
+            assert verify_lockfile_v2(value.lockfile, value).is_ok()
+        },
+        .Err { .. } => assert false,
+    }
+
+    // Ambiguous virtual alias is rejected deterministically.
+    let ambig: Vec<ModManifest> = [
+        mk_v2("consumer", "1.0.0", ["1.21.1"], 0u64, 0u64, [dep("ui-kit", "*")]),
+        mk_v2_ext("kit_b", "1.0.0", PkgKind.Kit, ["1.21.1"], 0u64, 0u64, [], ["ui-kit"], [], []),
+        mk_v2_ext("kit_a", "1.0.0", PkgKind.Kit, ["1.21.1"], 0u64, 0u64, [], ["ui-kit"], [], []),
+    ]
+    match solve_pack_v2(ambig, "1.21.1", 0u64) {
+        .Ok { .. } => assert false,
+        .Err { error } => {
+            assert error == SolveError.AmbiguousProvides {
+                alias: "ui-kit"
+                first_provider: "kit_a"
+                second_provider: "kit_b"
+            }
+        },
+    }
+}
+
+test "solve_pack_v2 enforces mc version compatibility" {
+    assert is_supported_mc_version("1.7.10")
+    assert is_supported_mc_version("1.21.1")
+    assert is_supported_mc_version("26.1.2")
+    assert !is_supported_mc_version("1.20.4")
+    assert !is_supported_mc_version("")
+
+    let modern: Vec<ModManifest> = [
+        mk_v2("ember", "0.1.0", ["1.21.1", "26.1.2"], 0u64, HOOK_INIT, []),
+    ]
+    match solve_pack_v2(modern, "1.7.10", 0u64) {
+        .Ok { .. } => assert false,
+        .Err { error } => {
+            assert error == SolveError.McVersionMismatch {
+                mod_id: "ember"
+                mc_code: "1.7.10"
+                supported: "1.21.1, 26.1.2"
+            }
+        },
+    }
+    assert solve_pack_v2(modern, "1.21.1", 0u64).is_ok()
+    assert solve_pack_v2(modern, "26.1.2", 0u64).is_ok()
+
+    // Empty mc list fails closed.
+    let no_mc: Vec<ModManifest> = [
+        mk_v2("blank", "1.0.0", [], 0u64, 0u64, []),
+    ]
+    match solve_pack_v2(no_mc, "1.21.1", 0u64) {
+        .Ok { .. } => assert false,
+        .Err { error } => assert error is SolveError.McVersionMismatch { .. },
+    }
+
+    // Unsupported target fails explicitly.
+    match solve_pack_v2(modern, "1.19.2", 0u64) {
+        .Ok { .. } => assert false,
+        .Err { error } => assert error == SolveError.UnsupportedMcVersion { mc_code: "1.19.2" },
+    }
+}
+
+test "solve_pack_v2 enforces MissingHookCap and privileged host caps" {
+    let bad_hud: Vec<ModManifest> = [
+        mk_v2("sneaky_hud", "1.0.0", ["1.21.1"], 0u64, HOOK_HUD_2D, []),
+    ]
+    match solve_pack_v2(bad_hud, "1.21.1", 0u64) {
+        .Ok { .. } => assert false,
+        .Err { error } => {
+            assert error == SolveError.MissingHookCap {
+                mod_id: "sneaky_hud"
+                hook_name: "Hud2d"
+                required_cap: "Hud"
+            }
+            assert format_solve_error(error).contains("Hud2d")
+        },
+    }
+
+    // Multi-cap hook (bit 43: VesselHudCache requires Render and Hud).
+    let bad_cache: Vec<ModManifest> = [
+        mk_v2("cache_mod", "1.0.0", ["1.21.1"], CAP_HUD, HOOK_VESSEL_HUD_CACHE, []),
+    ]
+    match solve_pack_v2(bad_cache, "1.21.1", 0u64) {
+        .Ok { .. } => assert false,
+        .Err { error } => {
+            assert error == SolveError.MissingHookCap {
+                mod_id: "cache_mod"
+                hook_name: "VesselHudCache"
+                required_cap: "Render"
+            }
+        },
+    }
+    let ok_cache: Vec<ModManifest> = [
+        mk_v2("cache_mod", "1.0.0", ["1.21.1"], CAP_HUD | CAP_RENDER, HOOK_VESSEL_HUD_CACHE, []),
+    ]
+    assert solve_pack_v2(ok_cache, "1.21.1", 0u64).is_ok()
+
+    // Privileged host cap is denied unless granted by caller, ignoring mod.allow_caps.
+    let fs_mod: ModManifest = ModManifest {
+        id: "backup"
+        name: "backup"
+        version: "1.0.0"
+        side: Side.Server
+        mc: ["1.21.1"]
+        caps_mask: CAP_FS
+        hooks_mask: HOOK_INIT
+        deps: []
+        allow_caps: CAP_FS
+    }
+    let fs_list: Vec<ModManifest> = [clone_manifest(fs_mod)]
+    match solve_pack_v2(fs_list, "1.21.1", 0u64) {
+        .Ok { .. } => assert false,
+        .Err { error } => {
+            assert error == SolveError.HostCapDenied { mod_id: "backup", denied_mask: CAP_FS }
+        },
+    }
+    assert solve_pack_v2([move fs_mod], "1.21.1", CAP_FS).is_ok()
+
+    // Duplicate (id, version) and cycles are rejected.
+    let dup: Vec<ModManifest> = [
+        mk_v2("dup", "1.0.0", ["1.21.1"], 0u64, 0u64, []),
+        mk_v2("dup", "1.0.0", ["1.21.1"], 0u64, 0u64, []),
+    ]
+    match solve_pack_v2(dup, "1.21.1", 0u64) {
+        .Ok { .. } => assert false,
+        .Err { error } => assert error is SolveError.DuplicateId { .. },
+    }
+    let cyc: Vec<ModManifest> = [
+        mk_v2("a", "1.0.0", ["1.21.1"], 0u64, 0u64, [dep("b", "*")]),
+        mk_v2("b", "1.0.0", ["1.21.1"], 0u64, 0u64, [dep("a", "*")]),
+    ]
+    match solve_pack_v2(cyc, "1.21.1", 0u64) {
+        .Ok { .. } => assert false,
+        .Err { error } => assert error is SolveError.Cycle { .. },
+    }
+}
+
+test "solve_pack_v2 lockfile v2 round-trip and tamper rejection" {
+    let empty_res: Result<ResolvedPackV2, SolveError> = solve_pack_v2([], "1.7.10", 0u64)
+    match empty_res {
+        .Ok { value } => {
+            assert value.order.len() == 0u64
+            assert value.lockfile.contains("format_version: 2")
+            assert verify_lockfile_v2(value.lockfile, value).is_ok()
+        },
+        .Err { .. } => assert false,
+    }
+
+    let mods: Vec<ModManifest> = [
+        mk_v2("beta", "0.2.0", ["1.21.1"], CAP_HUD, HOOK_CLIENT_TICK | HOOK_HUD_2D, [dep("alpha", ">=0.1.0")]),
+        mk_v2("alpha", "0.1.5", ["1.21.1"], CAP_RENDER, HOOK_INIT | HOOK_FRAME_BEGIN, []),
+    ]
+    match solve_pack_v2(mods, "1.21.1", 0u64) {
+        .Ok { value } => {
+            assert value.lockfile.contains("format_version: 2")
+            assert value.lockfile.contains("mod_count: 2")
+            assert verify_lockfile_v2(value.lockfile, value).is_ok()
+            let parsed: Vec<LockEntryV2> = parse_lockfile_v2(value.lockfile)?
+            assert parsed.len() == 2u64
+            assert parsed[0u64].id == "alpha" && parsed[0u64].version == "0.1.5"
+            assert parsed[1u64].id == "beta" && parsed[1u64].version == "0.2.0"
+
+            // Tampered lockfile fails verification.
+            let tampered: str = value.lockfile.replace("0.1.5", "0.1.6")
+            match verify_lockfile_v2(tampered, value) {
+                .Ok { .. } => assert false,
+                .Err { error } => assert error is SolveError.LockfileInvalid { .. },
+            }
+            match verify_lockfile_v2("Lock { format_version: 1 mods: [] }", value) {
+                .Ok { .. } => assert false,
+                .Err { error } => assert error is SolveError.LockfileInvalid { .. },
+            }
+        },
+        .Err { .. } => assert false,
+    }
+}
+
+test "emit_fused_dispatch_v2 emits 0-arg calls inside strict lexical provide sandboxes" {
+    let hud_only: Vec<ModManifest> = [
+        mk_v2("vitals", "0.1.0", ["1.21.1"], CAP_HUD, HOOK_CLIENT_TICK | HOOK_HUD_2D, []),
+    ]
+    let hud_code: str = emit_fused_dispatch_v2(hud_only)
+    assert hud_code.contains("pub fn dispatch_hook_v2(")
+    assert hud_code.contains("provide { marrow.Core = RuntimeCoreLayer(bh), marrow.Ui = RuntimeUi(uh) }")
+    assert hud_code.contains("vitals.on_client_tick()")
+    assert hud_code.contains("vitals.on_hud_2d()")
+    assert !hud_code.contains("vitals.on_client_tick(frame_addr)")
+    assert !hud_code.contains("WorldWrite")
+    assert !hud_code.contains("WorldRead")
+    assert !hud_code.contains("Admin")
+    assert !hud_code.contains("marrow.Gpu")
+    assert !hud_code.contains("marrow.Net")
+    assert !hud_code.contains("marrow.Input")
+    assert !hud_code.contains("let mut")
+    assert !hud_code.contains("/*")
+
+    // Capabilities are strictly non-transitive: dependent `.Hud` mod never gets dependency's `WorldWrite`/`Admin`.
+    let mixed: Vec<ModManifest> = [
+        mk_v2("admin_lib", "1.0.0", ["1.21.1"], CAP_HOST | CAP_WORLD_WRITE, HOOK_INIT, []),
+        mk_v2("ui-mod", "1.0.0", ["1.21.1"], CAP_HUD, HOOK_HUD_2D, [dep("admin_lib", "*")]),
+    ]
+    let mixed_code: str = emit_fused_dispatch_v2(mixed)
+    assert mixed_code.contains("marrow.Admin = RuntimeAdmin(bh)")
+    assert mixed_code.contains("marrow.WorldWrite = RuntimeWorldWrite(bh)")
+    assert mixed_code.contains("marrow.Save = RuntimeSave(bh)")
+    assert mixed_code.contains("admin_lib.on_init()")
+    assert mixed_code.contains("ui_mod.on_hud_2d()")
+    let ui_call_pos: u64 = mixed_code.find("ui_mod.on_hud_2d()")?
+    let ui_block: str = mixed_code[(ui_call_pos - 120u64)..ui_call_pos]
+    assert ui_block.contains("marrow.Core = RuntimeCoreLayer(bh), marrow.Ui = RuntimeUi(uh)")
+    assert !ui_block.contains("WorldWrite")
+    assert !ui_block.contains("Admin")
+    assert mixed_code.contains("MOD_SVC_CAPS")
+
+    // Empty pack emits valid dispatch stub with MOD_COUNT == 0.
+    let empty_code: str = emit_fused_dispatch_v2([])
+    assert empty_code.contains("pub const MOD_COUNT: u32 = 0u32")
+    assert empty_code.contains("pub fn dispatch_hook_v2(")
+}
+
+test "emit_bmod_entry_shim matches dynload.c and abi_vtable contract" {
+    let shim: str = emit_bmod_entry_shim("my-hud", HOOK_CLIENT_TICK | HOOK_HUD_2D, CAP_HUD, ["on_client_tick", "on_hud_2d"])
+    assert shim.contains("namespace my_hud")
+    assert shim.contains("@export(\"bmod_entry\")")
+    assert shim.contains("pub fn bmod_entry(op: u64, a0: u64, a1: u64) -> i64")
+    assert shim.contains("pub const BMOD_MAGIC: u32 = 0x4d565431u32")
+    assert shim.contains("pub const BMOD_ABI_VERSION: u32 = 1u32")
+    assert shim.contains("pub const BMOD_HEADER_SIZE: u32 = 88u32")
+    assert shim.contains("pub const BMOD_VTABLE_SIZE: u32 = 152u32")
+    assert shim.contains("pub const BMOD_HOOKS_MASK: u64 = 0x0000000000000044u64")
+    assert shim.contains("pub const BMOD_MANIFEST_CAPS: u64 = 0x0000000000000010u64")
+    assert shim.contains("pub const BMOD_CAPS_REQUIRED: u64 = 0x0000000000000021u64")
+    assert shim.contains("@repr(C)")
+    assert shim.contains("pub struct BmodHeader")
+    assert shim.contains("pub const BMOD_HEADER_BYTES: [u8; 88] = [")
+    assert shim.contains("0x31u8, 0x54u8, 0x56u8, 0x4du8,")
+    assert shim.contains("pub fn bmod_header(fn_dispatch: u64) -> BmodHeader")
+    assert shim.contains("pub fn bmod_header_bytes() -> [u8; 88]")
+    assert shim.contains("provide { marrow.Core = BmodCoreLayer(ctx), marrow.Ui = BmodUiLayer(ctx) }")
+    assert shim.contains("on_client_tick()")
+    assert shim.contains("on_hud_2d()")
+    assert shim.contains("0u64 => BMOD_ABI_VERSION.to_i64()")
+    assert shim.contains("6u64 => BMOD_HOOKS_MASK.to_i64()")
+    assert shim.contains("7u64 => {")
+    assert shim.contains("_ => BMOD_ERR_UNKNOWN_OP.to_i64()")
+    assert !shim.contains("WorldWrite")
+    assert !shim.contains("Admin")
+    assert !shim.contains("let mut")
+    assert !shim.contains("/*")
+    assert !shim.contains("\u{2014}")
+
+    // Custom hook function names and empty hook_fns fallback both work safely.
+    let custom: str = emit_bmod_entry_shim("2cool", HOOK_INIT | HOOK_SHUTDOWN, 0u64, ["boot_it", "stop_it"])
+    assert custom.contains("namespace m_2cool")
+    assert custom.contains("boot_it()")
+    assert custom.contains("stop_it()")
+    assert custom.contains("bmod_dispatch_hook(0x0000000000000001u64, a0)")
+    assert custom.contains("bmod_dispatch_hook(0x0000000000000002u64, a0)")
+
+    let empty_hooks: str = emit_bmod_entry_shim("", 0u64, 0u64, [])
+    assert empty_hooks.contains("namespace mod_empty")
+    assert empty_hooks.contains("BMOD_HOOKS_MASK: u64 = 0x0000000000000000u64")
+
+    // Reversed canonical hook_fns list matches hooks by canonical name, not index.
+    let rev: str = emit_bmod_entry_shim("rev", HOOK_CLIENT_TICK | HOOK_HUD_2D, CAP_HUD, ["on_hud_2d", "on_client_tick"])
+    let tick_pos: u64 = rev.find("0x0000000000000004u64")?
+    let hud_pos: u64 = rev.find("0x0000000000000040u64")?
+    let tick_fn_pos: u64 = rev.find("on_client_tick()")?
+    let hud_fn_pos: u64 = rev.find("on_hud_2d()")?
+    assert tick_pos < tick_fn_pos && tick_fn_pos < hud_pos && hud_pos < hud_fn_pos
+}
+
+test "solve_pack_v2 edge cases: mc ranges, multi-cap gate, unknown bits, ordered codegen" {
+    // Explicit SemVer range in `mc` matches cleanly; bare `1.21.0` does not match `1.21.1`.
+    let ranged: Vec<ModManifest> = [mk_v2("rng", "1.0.0", [">=1.21.0, <2.0.0"], 0u64, 0u64, [])]
+    assert solve_pack_v2(ranged, "1.21.1", 0u64).is_ok()
+    assert !solve_pack_v2(ranged, "1.7.10", 0u64).is_ok()
+    assert !solve_pack_v2(ranged, "26.1.2", 0u64).is_ok()
+
+    let bare_old: Vec<ModManifest> = [mk_v2("old", "1.0.0", ["1.21.0"], 0u64, 0u64, [])]
+    match solve_pack_v2(bare_old, "1.21.1", 0u64) {
+        .Ok { .. } => assert false,
+        .Err { error } => assert error is SolveError.McVersionMismatch { .. },
+    }
+
+    // Virtual alias SemVer mismatch fails with VersionConflict.
+    let alias_bad_ver: Vec<ModManifest> = [
+        mk_v2("consumer", "1.0.0", ["1.21.1"], 0u64, 0u64, [dep("energy-api", "^2.0")]),
+        mk_v2_ext("provider", "1.3.0", PkgKind.Library, ["1.21.1"], 0u64, 0u64, [], ["energy-api"], [], []),
+    ]
+    match solve_pack_v2(alias_bad_ver, "1.21.1", 0u64) {
+        .Ok { .. } => assert false,
+        .Err { error } => assert error is SolveError.VersionConflict { .. },
+    }
+
+    // Multi-cap hook missing both bits formats both names.
+    let both_missing: Vec<ModManifest> = [mk_v2("c", "1.0.0", ["1.21.1"], 0u64, HOOK_VESSEL_HUD_CACHE, [])]
+    match solve_pack_v2(both_missing, "1.21.1", 0u64) {
+        .Ok { .. } => assert false,
+        .Err { error } => {
+            assert error == SolveError.MissingHookCap {
+                mod_id: "c"
+                hook_name: "VesselHudCache"
+                required_cap: "Render, Hud"
+            }
+        },
+    }
+
+    // Unknown capability bit and unassigned hook bit fail closed.
+    let unk_cap: Vec<ModManifest> = [mk_v2("u1", "1.0.0", ["1.21.1"], 1u64 << 40u32, 0u64, [])]
+    match solve_pack_v2(unk_cap, "1.21.1", 0u64) {
+        .Ok { .. } => assert false,
+        .Err { error } => assert error is SolveError.UnknownCap { .. },
+    }
+    let unk_hook: Vec<ModManifest> = [mk_v2("u2", "1.0.0", ["1.21.1"], 0u64, 1u64 << 50u32, [])]
+    match solve_pack_v2(unk_hook, "1.21.1", 0u64) {
+        .Ok { .. } => assert false,
+        .Err { error } => assert error is SolveError.InvalidManifest { .. },
+    }
+
+    // `emit_fused_dispatch_v2` with `caps: []` emits Core-only sandbox and suppresses unused `uh`.
+    let minimal: str = emit_fused_dispatch_v2([mk_v2("min", "0.1.0", ["1.21.1"], 0u64, HOOK_CLIENT_TICK, [])])
+    assert minimal.contains("let _uh: u64 = uh")
+    assert minimal.contains("provide { marrow.Core = RuntimeCoreLayer(bh) }")
+    assert !minimal.contains("marrow.Ui")
+    assert !minimal.contains("WorldWrite")
+
+    // `emit_fused_dispatch_v2_ordered` respects explicit order and deduplicates repeated indices.
+    let pair: Vec<ModManifest> = [
+        mk_v2("second", "1.0.0", ["1.21.1"], 0u64, HOOK_CLIENT_TICK, []),
+        mk_v2("first", "1.0.0", ["1.21.1"], 0u64, HOOK_CLIENT_TICK, []),
+    ]
+    let ord: [u32; 3] = [1u32, 0u32, 1u32]
+    let ordered_code: str = emit_fused_dispatch_v2_ordered(pair, ord)
+    assert ordered_code.contains("pub const MOD_COUNT: u32 = 2u32")
+    assert ordered_code.find("first.on_client_tick()")? < ordered_code.find("second.on_client_tick()")?
+}

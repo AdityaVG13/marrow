@@ -1,0 +1,275 @@
+namespace progress
+
+priv fn snap_must_decode_tlv(raw: [u8], max_nodes: u32) -> (PlayerProgress, StatTable) {
+    let res: Result<(PlayerProgress, StatTable), save.SaveError> = try decode_progress_tlv(raw, max_nodes)
+    match res {
+        .Ok { value } => move value,
+        .Err { error } => {
+            let _ = error
+            assert false
+            (PlayerProgress.new(0u64), StatTable.new())
+        },
+    }
+}
+
+priv fn snap_must_decode_keyed(raw: [u8], tree: AdvTree) -> (PlayerProgress, StatTable) {
+    let res: Result<(PlayerProgress, StatTable), save.SaveError> = try decode_progress_tlv_keyed(raw, tree)
+    match res {
+        .Ok { value } => move value,
+        .Err { error } => {
+            let _ = error
+            assert false
+            (PlayerProgress.new(0u64), StatTable.new())
+        },
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_adv_lookup_probe(tree: AdvTree, h_hit: u64, h_miss: u64, id_hit: u32) -> u64 {
+    let acc: u64 = 0u64
+    if tree.find_by_hash(h_hit) is .Some(i) { acc += i.to_u64() + 1u64 }
+    if tree.find_by_hash(h_miss).is_none() { acc += 10u64 }
+    if tree.find_by_key("marrow:adv_123") is .Some(j) { acc += j.to_u64() + 1u64 }
+    if tree.find_by_key("marrow:missing").is_none() { acc += 100u64 }
+    if tree.find_by_id(id_hit) is .Some(k) { acc += k.to_u64() + 1u64 }
+    if tree.find_by_id(99999u32).is_none() { acc += 1000u64 }
+    acc
+}
+
+test "hash-keyed AdvTree lookup, zero-alloc probe, duplicates, zero hash, and rebuild_index" {
+    assert adv_id_hash("minecraft:story/root") == std.hash.xxh64("minecraft:story/root", 0u64)
+
+    // Empty tree lookup is safe and zero-alloc.
+    let empty: AdvTree = AdvTree.new()
+    assert empty.find_by_hash(0u64).is_none()
+    assert empty.find_by_key("minecraft:story/root").is_none()
+    assert empty.find_by_id(0u32).is_none()
+
+    // Populate 300 nodes to trigger multiple open-addressed rehashes.
+    let tree: AdvTree = AdvTree.new()
+    let i: u32 = 0u32
+    while i < 300u32 {
+        let key: str = "marrow:adv_${i}"
+        let nd: AdvNode = AdvNode.task_for_key(i + 1000u32, key, 2u8)
+        assert tree.add(nd) == i
+        i += 1u32
+    }
+
+    // Verify exact lookup for every node by key, hash, and dense id.
+    i = 0u32
+    while i < 300u32 {
+        let key: str = "marrow:adv_${i}"
+        let h: u64 = adv_id_hash(key)
+        assert tree.find_by_key(key) == .Some(i)
+        assert tree.find_by_hash(h) == .Some(i)
+        assert tree.find_by_id(i + 1000u32) == .Some(i)
+        i += 1u32
+    }
+    assert tree.find_by_key("marrow:adv_300").is_none()
+    assert tree.find_by_id(999u32).is_none()
+
+    // Zero-alloc lookup probe.
+    let probe: u64 = zero_alloc_adv_lookup_probe(tree, adv_id_hash("marrow:adv_250"), adv_id_hash("nope"), 1050u32)
+    assert probe == 251u64 + 10u64 + 124u64 + 100u64 + 51u64 + 1000u64
+
+    // First-match-wins on duplicate id_hash and duplicate id (including hash 0).
+    let dup: AdvTree = AdvTree.with_capacity(8u64)
+    assert dup.add(AdvNode.task(7u32, 0u64, 1u8)) == 0u32
+    assert dup.add(AdvNode.task(7u32, 0u64, 1u8)) == 1u32
+    assert dup.add(AdvNode.task(8u32, 0xCAFEu64, 1u8)) == 2u32
+    assert dup.add(AdvNode.task(9u32, 0xCAFEu64, 1u8)) == 3u32
+    assert dup.find_by_hash(0u64) == .Some(0u32)
+    assert dup.find_by_id(7u32) == .Some(0u32)
+    assert dup.find_by_hash(0xCAFEu64) == .Some(2u32)
+
+    // Direct push to `tree.nodes` is still found on unindexed tail and synced on rebuild_index.
+    dup.nodes.push(AdvNode.task(10u32, 0xBEEFu64, 1u8))
+    assert dup.find_by_hash(0xBEEFu64) == .Some(4u32)
+    assert dup.find_by_id(10u32) == .Some(4u32)
+    dup.nodes[2u64].id_hash = 0x1234u64
+    dup.rebuild_index()
+    assert dup.find_by_hash(0x1234u64) == .Some(2u32)
+    assert dup.find_by_hash(0xCAFEu64) == .Some(3u32)
+    assert dup.find_by_hash(0xBEEFu64) == .Some(4u32)
+
+    // PlayerProgress hash-keyed and string-keyed helpers + stat_key_str.
+    let prog: PlayerProgress = PlayerProgress.new(tree.len())
+    let k0: str = "marrow:adv_5"
+    let h0: u64 = adv_id_hash(k0)
+    assert !prog.is_done_by_key(tree, k0)
+    assert !prog.grant_criterion_by_key(tree, k0, 0u8, 10u64)
+    assert prog.grant_criterion_by_hash(tree, h0, 1u8, 15u64)
+    assert prog.is_done_by_hash(tree, h0)
+    assert prog.is_done_by_key(tree, k0)
+    assert prog.claim_reward_by_key(tree, k0)
+    assert !prog.claim_reward_by_hash(tree, h0)
+    assert prog.grant_all_by_key(tree, "marrow:adv_6", 20u64)
+    assert prog.is_done_by_key(tree, "marrow:adv_6")
+    assert !prog.grant_all_by_key(tree, "marrow:nope", 20u64)
+    assert !prog.claim_reward_by_key(tree, "marrow:nope")
+    assert stat_key_str(STAT_MINED, "minecraft:stone") == stat_key(STAT_MINED, adv_id_hash("minecraft:stone"))
+}
+
+test "TLV snapshot round-trip, determinism, embedded container, forward-compat, and validation" {
+    let tree: AdvTree = AdvTree.new()
+    let _: u32 = tree.add(AdvNode.task_for_key(1u32, "m:a", 4u8))
+    let _: u32 = tree.add(AdvNode.task_for_key(2u32, "m:b", 2u8))
+    let _: u32 = tree.add(AdvNode.task_for_key(3u32, "m:c", 1u8))
+    let _: u32 = tree.add(AdvNode.task_for_key(4u32, "m:d", 64u8))
+
+    let prog: PlayerProgress = PlayerProgress.new(4u64)
+    let _: bool = prog.grant_all(tree, 0u32, 100u64)
+    let _: bool = prog.claim_reward(0u32)
+    // Node 1 stays default (should be omitted for sparse compactness).
+    let _: bool = prog.grant_criterion(tree, 3u32, 63u8, 200u64)
+
+    let stats_a: StatTable = StatTable.new()
+    let _: i64 = stats_a.add(stat_key(STAT_MINED, 0u64), 7i64)
+    let _: i64 = stats_a.add(stat_key(STAT_CUSTOM, 99u64), I64_MIN)
+    let _: i64 = stats_a.add(stat_key(STAT_KILLED, 12u64), I64_MAX)
+    stats_a.set(stat_key(STAT_USED, 5u64), 3i64)
+    stats_a.set(stat_key(STAT_USED, 5u64), 0i64)
+
+    let stats_b: StatTable = StatTable.new()
+    let _: i64 = stats_b.add(stat_key(STAT_KILLED, 12u64), I64_MAX)
+    let _: i64 = stats_b.add(stat_key(STAT_CUSTOM, 99u64), I64_MIN)
+    let _: i64 = stats_b.add(stat_key(STAT_MINED, 0u64), 7i64)
+
+    let raw_a: Vec<u8> = encode_progress_tlv(prog, stats_a)
+    let raw_b: Vec<u8> = encode_progress_tlv(prog, stats_b)
+    assert std.bytes.eq(raw_a.view_of(), raw_b.view_of())
+
+    let (dp, ds): (PlayerProgress, StatTable) = snap_must_decode_tlv(raw_a.view_of(), 1024u32)
+    assert dp.len() == 4u64
+    assert dp.criteria_mask[0u64] == 0xFu64 && dp.done[0u64] == 1u8 && dp.completed_tick[0u64] == 100u64 && dp.reward_claimed[0u64] == 1u8
+    assert dp.criteria_mask[1u64] == 0u64 && dp.done[1u64] == 0u8
+    assert dp.criteria_mask[3u64] == (1u64 << 63u64) && dp.done[3u64] == 0u8
+    assert dp.toasts.len() == 1u64 && dp.toasts[0u64] == 0u32
+    assert ds.dirty_count() == 0u64
+    assert ds.len() == 3u64
+    assert ds.get(stat_key(STAT_MINED, 0u64)) == 7i64
+    assert ds.get(stat_key(STAT_CUSTOM, 99u64)) == I64_MIN
+    assert ds.get(stat_key(STAT_KILLED, 12u64)) == I64_MAX
+
+    // Empty round-trip.
+    let eraw: Vec<u8> = encode_progress_tlv(PlayerProgress.new(0u64), StatTable.new())
+    let (ep, es): (PlayerProgress, StatTable) = snap_must_decode_tlv(eraw.view_of(), 0u32)
+    assert ep.len() == 0u64 && es.is_empty()
+
+    // Embedded inside an outer SaveWriter nested container with unknown sibling tags.
+    let outer: save.SaveWriter = save.SaveWriter.new(1u16)
+    outer.put_str(90u16, "player-uuid")
+    outer.begin_nested(100u16)
+    write_progress_tlv(mut outer, prog, stats_a)
+    outer.put_u64(999u16, 0xDEADBEEFu64)
+    outer.end_nested()
+    let outer_raw: Vec<u8> = outer.finish()
+    let .Some(or) = save.SaveReader.open(outer_raw.view_of()) else { assert false; return }
+    let .Some(sub) = or.get_optional_nested(100u16) else { assert false; return }
+    let emb_res: Result<(PlayerProgress, StatTable), save.SaveError> = try read_progress_tlv(sub, 64u32)
+    assert emb_res is .Ok
+
+    // Unknown tags inside node and stat records and arbitrary field order (node before node_count).
+    let fw: save.SaveWriter = save.SaveWriter.new(PROGRESS_TLV_SCHEMA_VERSION)
+    fw.begin_nested(TLV_TAG_NODE)
+    fw.put_u32(NODE_TAG_IDX, 0u32)
+    fw.put_bool(NODE_TAG_DONE, true)
+    fw.put_str(777u16, "future-node-field")
+    fw.end_nested()
+    fw.begin_nested(TLV_TAG_STAT)
+    fw.put_u64(STAT_TAG_KEY, 42u64)
+    fw.put_i64(STAT_TAG_VALUE, -5i64)
+    fw.put_u8(888u16, 9u8)
+    fw.end_nested()
+    fw.put_u32(TLV_TAG_NODE_COUNT, 1u32)
+    let fw_raw: Vec<u8> = fw.finish()
+    let (fp, fs): (PlayerProgress, StatTable) = snap_must_decode_tlv(fw_raw.view_of(), 8u32)
+    assert fp.is_done(0u32) && fs.get(42u64) == -5i64
+
+    // Bomb guard rejects node_count > max_nodes.
+    assert (try decode_progress_tlv(raw_a.view_of(), 3u32)) is .Err(.TooLarge)
+
+    // Every single byte flip fails cleanly.
+    let bi: u64 = 0u64
+    while bi < raw_a.len() {
+        let mut_copy: Vec<u8> = clone_bytes(raw_a.view_of())
+        mut_copy[bi] = mut_copy[bi] ^ 0x01u8
+        let r: Result<(PlayerProgress, StatTable), save.SaveError> = try decode_progress_tlv(mut_copy.view_of(), 64u32)
+        assert r is .Err
+        bi += 1u64
+    }
+
+    // Wrong schema version, duplicate node_count, duplicate node_idx, duplicate/unsorted stats, OOB toast.
+    let bad_ver: Vec<u8> = save.SaveWriter.new(99u16).finish()
+    assert (try decode_progress_tlv(bad_ver.view_of(), 64u32)) is .Err(.UnsupportedVersion)
+
+    let dup_cnt_w: save.SaveWriter = save.SaveWriter.new(PROGRESS_TLV_SCHEMA_VERSION)
+    dup_cnt_w.put_u32(TLV_TAG_NODE_COUNT, 1u32)
+    dup_cnt_w.put_u32(TLV_TAG_NODE_COUNT, 1u32)
+    assert (try decode_progress_tlv(dup_cnt_w.finish().view_of(), 64u32)) is .Err(.DuplicateKey)
+
+    let dup_node_w: save.SaveWriter = save.SaveWriter.new(PROGRESS_TLV_SCHEMA_VERSION)
+    dup_node_w.put_u32(TLV_TAG_NODE_COUNT, 2u32)
+    dup_node_w.begin_nested(TLV_TAG_NODE); dup_node_w.put_u32(NODE_TAG_IDX, 0u32); dup_node_w.end_nested()
+    dup_node_w.begin_nested(TLV_TAG_NODE); dup_node_w.put_u32(NODE_TAG_IDX, 0u32); dup_node_w.end_nested()
+    assert (try decode_progress_tlv(dup_node_w.finish().view_of(), 64u32)) is .Err(.DuplicateKey)
+
+    let dup_stat_w: save.SaveWriter = save.SaveWriter.new(PROGRESS_TLV_SCHEMA_VERSION)
+    dup_stat_w.put_u32(TLV_TAG_NODE_COUNT, 0u32)
+    dup_stat_w.begin_nested(TLV_TAG_STAT); dup_stat_w.put_u64(STAT_TAG_KEY, 5u64); dup_stat_w.put_i64(STAT_TAG_VALUE, 1i64); dup_stat_w.end_nested()
+    dup_stat_w.begin_nested(TLV_TAG_STAT); dup_stat_w.put_u64(STAT_TAG_KEY, 5u64); dup_stat_w.put_i64(STAT_TAG_VALUE, 2i64); dup_stat_w.end_nested()
+    assert (try decode_progress_tlv(dup_stat_w.finish().view_of(), 64u32)) is .Err(.DuplicateKey)
+
+    let uns_stat_w: save.SaveWriter = save.SaveWriter.new(PROGRESS_TLV_SCHEMA_VERSION)
+    uns_stat_w.put_u32(TLV_TAG_NODE_COUNT, 0u32)
+    uns_stat_w.begin_nested(TLV_TAG_STAT); uns_stat_w.put_u64(STAT_TAG_KEY, 9u64); uns_stat_w.put_i64(STAT_TAG_VALUE, 1i64); uns_stat_w.end_nested()
+    uns_stat_w.begin_nested(TLV_TAG_STAT); uns_stat_w.put_u64(STAT_TAG_KEY, 3u64); uns_stat_w.put_i64(STAT_TAG_VALUE, 2i64); uns_stat_w.end_nested()
+    assert (try decode_progress_tlv(uns_stat_w.finish().view_of(), 64u32)) is .Err(.BadHeader)
+
+    let oob_toast_w: save.SaveWriter = save.SaveWriter.new(PROGRESS_TLV_SCHEMA_VERSION)
+    oob_toast_w.put_u32(TLV_TAG_NODE_COUNT, 1u32)
+    oob_toast_w.put_u32(TLV_TAG_TOAST, 1u32)
+    assert (try decode_progress_tlv(oob_toast_w.finish().view_of(), 64u32)) is .Err(.BadHeader)
+}
+
+test "hash-keyed TLV snapshot survives AdvTree reordering, removal, and plain decode" {
+    let t1: AdvTree = AdvTree.new()
+    let _: u32 = t1.add(AdvNode.task_for_key(1u32, "mod:alpha", 2u8))
+    let _: u32 = t1.add(AdvNode.task_for_key(2u32, "mod:removed", 1u8))
+    let _: u32 = t1.add(AdvNode.task_for_key(3u32, "mod:beta", 3u8))
+
+    let p1: PlayerProgress = PlayerProgress.new(3u64)
+    let _: bool = p1.grant_all_by_key(t1, "mod:alpha", 50u64)
+    let _: bool = p1.claim_reward_by_key(t1, "mod:alpha")
+    let _: bool = p1.grant_all_by_key(t1, "mod:removed", 60u64)
+    let _: bool = p1.grant_criterion_by_key(t1, "mod:beta", 2u8, 70u64)
+
+    let st: StatTable = StatTable.new()
+    let _: i64 = st.add(stat_key_str(STAT_CRAFTED, "mod:ingot"), 11i64)
+
+    let keyed_raw: Vec<u8> = encode_progress_tlv_keyed(t1, p1, st)
+
+    // Plain index-keyed decode still reads keyed snapshot cleanly (backward/forward compat).
+    let (plain_p, plain_s): (PlayerProgress, StatTable) = snap_must_decode_tlv(keyed_raw.view_of(), 16u32)
+    assert plain_p.is_done(0u32) && plain_p.is_done(1u32) && !plain_p.is_done(2u32)
+    assert plain_s.get(stat_key_str(STAT_CRAFTED, "mod:ingot")) == 11i64
+
+    // Reordered tree with "mod:removed" dropped and "mod:gamma" inserted first.
+    let t2: AdvTree = AdvTree.new()
+    let _: u32 = t2.add(AdvNode.task_for_key(10u32, "mod:gamma", 1u8))
+    let _: u32 = t2.add(AdvNode.task_for_key(20u32, "mod:beta", 3u8))
+    let _: u32 = t2.add(AdvNode.task_for_key(30u32, "mod:alpha", 2u8))
+
+    let (p2, s2): (PlayerProgress, StatTable) = snap_must_decode_keyed(keyed_raw.view_of(), t2)
+    assert p2.len() == 3u64
+    assert !p2.is_done(0u32)
+    assert p2.criteria_mask[1u64] == 4u64 && !p2.is_done(1u32)
+    assert p2.is_done(2u32) && p2.completed_tick[2u64] == 50u64 && p2.is_reward_claimed(2u32)
+    // Only surviving toast ("mod:alpha" -> remapped to index 2) remains.
+    assert p2.toasts.len() == 1u64 && p2.toasts[0u64] == 2u32
+    assert s2.get(stat_key_str(STAT_CRAFTED, "mod:ingot")) == 11i64
+
+    // Un-keyed snapshot is rejected by decode_progress_tlv_keyed with BadHeader.
+    let unkeyed: Vec<u8> = encode_progress_tlv(p1, st)
+    assert (try decode_progress_tlv_keyed(unkeyed.view_of(), t1)) is .Err(.BadHeader)
+}

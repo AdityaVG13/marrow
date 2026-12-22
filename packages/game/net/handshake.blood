@@ -193,13 +193,21 @@ pub fn diff_hello(server: [HandshakeMod], client: [HandshakeMod]) -> HelloDiff {
     }
 }
 
-/// Server-authoritative state for one player's currently bound container screen.
+/// Server-authoritative state for one player's currently bound container screen (64 bytes).
 @derive(Copy)
 pub struct ScreenSession {
-    /// Registered screen type identifier.
+    /// 64-bit entity identifier of the player owning this session (`0` when unset).
+    pub player_entity_id: u64 = 0u64
+    /// Canonical `SyncSchema.schema_hash` bound to this screen (`0` when unset).
+    pub schema_hash: u64 = 0u64
+    /// Maximum allowed squared Euclidean distance in blocks from player position to block center.
+    pub max_dist_sq: f64
+    /// Registered screen type identifier (legacy `ScreenTable`) or per-open id (`ScreenSessionTable`).
     pub screen_id: u32
     /// Per-open container instance identifier synced to the client.
     pub container_id: u32
+    /// Registered screen kind identifier (`0` when unset).
+    pub kind_id: u32 = 0u32
     /// Dimension containing the backing container block.
     pub dim: i32
     /// Backing block X coordinate (reach is measured to block center `bx + 0.5`).
@@ -208,14 +216,17 @@ pub struct ScreenSession {
     pub by: i32
     /// Backing block Z coordinate (reach is measured to block center `bz + 0.5`).
     pub bz: i32
-    /// Maximum allowed squared Euclidean distance in blocks from player position to block center.
-    pub max_dist_sq: f64
     /// Total valid clickable slot count (`0..slot_count`).
     pub slot_count: u32
-    /// Whether the container screen is currently open on the server.
-    pub open: bool
     /// Monotonically incremented revision bumped on every open, close, or server-side mutation.
     pub revision: u32
+    /// Whether the container screen is currently open on the server.
+    pub open: bool
+}
+
+/// Returns `s.revision`, the active monotonic screen revision for `s`.
+pub fn ScreenSession.screen_rev(s: ScreenSession) -> u32 {
+    s.revision
 }
 
 /// Server-authoritative table mapping `player_id` to their active anti-dupe `ScreenSession`.
@@ -273,6 +284,9 @@ pub fn ScreenTable.open_screen(
             slot_count: slot_count,
             open: true,
             revision: rev,
+            player_entity_id: player_id.to_u64(),
+            kind_id: screen_id,
+            schema_hash: 0u64,
         }
     )
     rev
@@ -324,6 +338,9 @@ pub fn ScreenTable.get(table: ScreenTable, player_id: u32) -> Option<ScreenSessi
             slot_count: s.slot_count,
             open: s.open,
             revision: s.revision,
+            player_entity_id: s.player_entity_id,
+            kind_id: s.kind_id,
+            schema_hash: s.schema_hash,
         }),
         .None => .None,
     }
@@ -401,4 +418,376 @@ pub fn validate_click(
     let dz: f64 = (s.bz.to_f64() + 0.5f64) - pz
     let dist_sq: f64 = dx * dx + dy * dy + dz * dz
     std.f64.is_finite(dist_sq) && dist_sq <= s.max_dist_sq
+}
+
+/// Big-endian-ordered magic word (`"MNET"`) identifying `MarrowHandshake` frames.
+pub const NET_PROTO_MAGIC: u32 = 0x4D4E_4554u32
+/// Current `MarrowHandshake` protocol version.
+pub const NET_PROTO_VER: u16 = 1u16
+/// Maximum number of mod entries permitted in a single `MarrowHandshake` frame.
+pub const HANDSHAKE_MAX_MODS: u32 = HELLO_MAX_MODS
+/// Fixed header size in bytes (`magic`, `proto_ver`, `abi_schema_hash`, `mc_code`, `mod_count`).
+pub const HANDSHAKE_HEADER_BYTES: u64 = 22u64
+/// Fixed encoded record size in bytes per `ModVerEntry` (`8 + 2 + 2 + 2 + 1`).
+pub const HANDSHAKE_MOD_BYTES: u64 = HELLO_MOD_BYTES
+
+/// Single mod SemVer entry carried in a `MarrowHandshake` frame.
+@derive(Copy, Eq)
+pub struct ModVerEntry {
+    /// Canonical 64-bit `xxh64` hash of the mod identifier.
+    pub id_hash: u64
+    /// Semantic version major component.
+    pub major: u16
+    /// Semantic version minor component.
+    pub minor: u16
+    /// Semantic version patch component.
+    pub patch: u16
+    /// When `true`, both client and server must install this mod with compatible SemVer.
+    pub required_both_sides: bool
+}
+
+/// Versioned multiplayer handshake carrying protocol version, ABI hash, MC code, and mod list.
+pub struct MarrowHandshake {
+    /// Framing magic (`NET_PROTO_MAGIC`).
+    pub magic: u32 = NET_PROTO_MAGIC
+    /// Handshake protocol version (`NET_PROTO_VER`).
+    pub proto_ver: u16 = NET_PROTO_VER
+    /// Canonical 64-bit ABI schema fingerprint that must match between server and client.
+    pub abi_schema_hash: u64
+    /// Minecraft version code (such as `wire.MC_1_7_10`, `wire.MC_1_21_1`, or `wire.MC_26_1_2`).
+    pub mc_code: u32
+    /// Mod version list advertised by this peer (capped at `HANDSHAKE_MAX_MODS`).
+    pub mods: Vec<ModVerEntry>
+}
+
+/// Reason a mod present on both peers failed SemVer compatibility during handshake.
+@derive(Copy, Eq)
+pub enum ModCompatReason {
+    /// Server and client reported different SemVer major versions.
+    MajorMismatch
+    /// Client minor version is older than the server's required minor version.
+    MinorTooOld
+}
+
+/// Incompatible pair of `ModVerEntry` records reported by `check_handshake_compat`.
+@derive(Copy, Eq)
+pub struct ModCompatMismatch {
+    /// Mod entry advertised by the server.
+    pub server: ModVerEntry
+    /// Mod entry advertised by the client.
+    pub client: ModVerEntry
+    /// Reason the client mod version was rejected.
+    pub reason: ModCompatReason
+}
+
+/// Compatibility result and formatted kick-screen summary produced by `check_handshake_compat`.
+pub struct HandshakeReport {
+    /// `true` when protocol, ABI hash, and all required mods are compatible.
+    pub compatible: bool
+    /// `true` when handshake magic or protocol version did not match (or magic was invalid).
+    pub proto_mismatch: bool
+    /// `true` when `server.abi_schema_hash != client.abi_schema_hash`.
+    pub abi_mismatch: bool
+    /// Server protocol version observed during the check.
+    pub server_proto_ver: u16
+    /// Client protocol version observed during the check.
+    pub client_proto_ver: u16
+    /// Server ABI schema hash observed during the check.
+    pub server_abi_hash: u64
+    /// Client ABI schema hash observed during the check.
+    pub client_abi_hash: u64
+    /// Server mods marked `required_both_sides` that the client did not advertise.
+    pub missing_on_client: Vec<ModVerEntry>
+    /// Client mods marked `required_both_sides` that the server did not advertise.
+    pub missing_on_server: Vec<ModVerEntry>
+    /// Mods present on both sides that failed SemVer compatibility.
+    pub mismatched: Vec<ModCompatMismatch>
+    /// Human-readable newline-separated mismatch summary for kick screens (empty when compatible).
+    pub summary: str
+}
+
+/// Returns `true` when `report` accepted the client handshake.
+pub fn HandshakeReport.is_compatible(report: HandshakeReport) -> bool {
+    report.compatible
+}
+
+/// Encodes `hs` into a canonical little-endian `MarrowHandshake` frame using `wire` helpers.
+///
+/// Fails with `NetError.BadMagic` if `magic` or `proto_ver` is invalid, or `NetError.TooLong`
+/// if `hs.mods.len() > HANDSHAKE_MAX_MODS`.
+pub fn encode_handshake(hs: MarrowHandshake) -> Vec<u8> fails { NetError } {
+    if hs.magic != NET_PROTO_MAGIC || hs.proto_ver != NET_PROTO_VER {
+        fail NetError.BadMagic
+    }
+    let n: u64 = hs.mods.len()
+    if n > HANDSHAKE_MAX_MODS.to_u64() {
+        fail NetError.TooLong
+    }
+    let total: u64 = HANDSHAKE_HEADER_BYTES + n * HANDSHAKE_MOD_BYTES
+    let buf: Vec<u8> = Vec.filled<u8>(total, 0u8)
+    let out: [u8] = buf.view_of_mut()
+    wire.put_u32_le(mut out, 0u64, hs.magic)
+    wire.put_u16_le(mut out, 4u64, hs.proto_ver)
+    wire.put_u64_le(mut out, 6u64, hs.abi_schema_hash)
+    wire.put_u32_le(mut out, 14u64, hs.mc_code)
+    wire.put_u32_le(mut out, 18u64, n.to_u32())
+
+    let i: u64 = 0u64
+    while i < n {
+        let m: ModVerEntry = hs.mods[i]
+        let off: u64 = HANDSHAKE_HEADER_BYTES + i * HANDSHAKE_MOD_BYTES
+        wire.put_u64_le(mut out, off, m.id_hash)
+        wire.put_u16_le(mut out, off + 8u64, m.major)
+        wire.put_u16_le(mut out, off + 10u64, m.minor)
+        wire.put_u16_le(mut out, off + 12u64, m.patch)
+        out[off + 14u64] = if m.required_both_sides { 1u8 } else { 0u8 }
+        i += 1u64
+    }
+    buf
+}
+
+/// Decodes a `MarrowHandshake` frame produced by `encode_handshake`.
+///
+/// Validates header bounds, exact payload length, and reserved flag bits before allocating
+/// `mods` so malformed frames or oversized `mod_count` bombs perform zero heap allocations.
+/// Fails with `NetError.Eof` on truncation, `NetError.BadMagic` on magic/version/flag mismatch,
+/// or `NetError.TooLong` if `mod_count > HANDSHAKE_MAX_MODS` or trailing bytes are present.
+pub fn decode_handshake(raw: [u8]) -> MarrowHandshake fails { NetError } {
+    if raw.len() < HANDSHAKE_HEADER_BYTES {
+        fail NetError.Eof
+    }
+    let magic: u32 = wire.get_u32_le(raw, 0u64)
+    let proto_ver: u16 = wire.get_u16_le(raw, 4u64)
+    if magic != NET_PROTO_MAGIC || proto_ver != NET_PROTO_VER {
+        fail NetError.BadMagic
+    }
+    let abi_schema_hash: u64 = wire.get_u64_le(raw, 6u64)
+    let mc_code: u32 = wire.get_u32_le(raw, 14u64)
+    let count: u64 = wire.get_u32_le(raw, 18u64).to_u64()
+    if count > HANDSHAKE_MAX_MODS.to_u64() {
+        fail NetError.TooLong
+    }
+    let expected: u64 = HANDSHAKE_HEADER_BYTES + count * HANDSHAKE_MOD_BYTES
+    if raw.len() < expected {
+        fail NetError.Eof
+    }
+    if raw.len() > expected {
+        fail NetError.TooLong
+    }
+    let fi: u64 = 0u64
+    while fi < count {
+        let foff: u64 = HANDSHAKE_HEADER_BYTES + fi * HANDSHAKE_MOD_BYTES
+        if (raw[foff + 14u64] & 0xFEu8) != 0u8 {
+            fail NetError.BadMagic
+        }
+        fi += 1u64
+    }
+    let mods: Vec<ModVerEntry> = Vec.with_capacity<ModVerEntry>(count)
+    let i: u64 = 0u64
+    while i < count {
+        let off: u64 = HANDSHAKE_HEADER_BYTES + i * HANDSHAKE_MOD_BYTES
+        let flags: u8 = raw[off + 14u64]
+        mods.push(ModVerEntry {
+            id_hash: wire.get_u64_le(raw, off),
+            major: wire.get_u16_le(raw, off + 8u64),
+            minor: wire.get_u16_le(raw, off + 10u64),
+            patch: wire.get_u16_le(raw, off + 12u64),
+            required_both_sides: (flags & 1u8) != 0u8,
+        })
+        i += 1u64
+    }
+    MarrowHandshake {
+        magic: magic,
+        proto_ver: proto_ver,
+        abi_schema_hash: abi_schema_hash,
+        mc_code: mc_code,
+        mods: move mods,
+    }
+}
+
+priv fn hs_push_line_sep(mut b: std.bytes.Bytes) {
+    if b.len() > 0u64 {
+        b.push_byte('\n')
+    }
+}
+
+priv fn hs_push_hex64(mut b: std.bytes.Bytes, v: u64) {
+    b.push_str("0x")
+    b.push_hex(v, 16u64, std.enc.Case.Lower)
+}
+
+priv fn hs_push_ver(mut b: std.bytes.Bytes, major: u16, minor: u16, patch: u16) {
+    b.push_u64(major.to_u64())
+    b.push_byte('.')
+    b.push_u64(minor.to_u64())
+    b.push_byte('.')
+    b.push_u64(patch.to_u64())
+}
+
+/// Checks SemVer and protocol compatibility between `server` and `client` handshakes.
+///
+/// Rejects when:
+/// 1. `magic` differs or does not equal `NET_PROTO_MAGIC`, or `proto_ver` differs,
+/// 2. `abi_schema_hash` differs,
+/// 3. a mod with `required_both_sides == true` is missing from either peer,
+/// 4. a mod required on either side has differing `major` versions, or
+/// 5. a mod required by the server has `client.minor < server.minor`.
+///
+/// Duplicate `id_hash` entries follow first-entry-wins order. Populates `summary` with exact
+/// lowercase `0x`-prefixed 64-bit hashes and versions for display on a kick screen.
+pub fn check_handshake_compat(server: MarrowHandshake, client: MarrowHandshake) -> HandshakeReport {
+    let proto_mismatch: bool = server.magic != NET_PROTO_MAGIC
+        || client.magic != NET_PROTO_MAGIC
+        || server.proto_ver != client.proto_ver
+    let abi_mismatch: bool = server.abi_schema_hash != client.abi_schema_hash
+
+    let client_idx: Map<u64, u64> = Map.with_capacity<u64, u64>(client.mods.len())
+    let ci: u64 = 0u64
+    while ci < client.mods.len() {
+        let id: u64 = client.mods[ci].id_hash
+        if !client_idx.contains(id) {
+            client_idx.insert(id, ci)
+        }
+        ci += 1u64
+    }
+
+    let server_idx: Map<u64, u64> = Map.with_capacity<u64, u64>(server.mods.len())
+    let missing_on_client: Vec<ModVerEntry> = Vec.new<ModVerEntry>()
+    let mismatched: Vec<ModCompatMismatch> = Vec.new<ModCompatMismatch>()
+
+    let si: u64 = 0u64
+    while si < server.mods.len() {
+        let sm: ModVerEntry = server.mods[si]
+        if !server_idx.contains(sm.id_hash) {
+            server_idx.insert(sm.id_hash, si)
+            match client_idx.lookup(sm.id_hash) {
+                .Some(idx) => {
+                    let cm: ModVerEntry = client.mods[idx]
+                    if sm.required_both_sides || cm.required_both_sides {
+                        if sm.major != cm.major {
+                            mismatched.push(ModCompatMismatch {
+                                server: sm,
+                                client: cm,
+                                reason: ModCompatReason.MajorMismatch,
+                            })
+                        } else if sm.required_both_sides && cm.minor < sm.minor {
+                            mismatched.push(ModCompatMismatch {
+                                server: sm,
+                                client: cm,
+                                reason: ModCompatReason.MinorTooOld,
+                            })
+                        }
+                    }
+                }
+                .None => {
+                    if sm.required_both_sides {
+                        missing_on_client.push(sm)
+                    }
+                }
+            }
+        }
+        si += 1u64
+    }
+
+    let missing_on_server: Vec<ModVerEntry> = Vec.new<ModVerEntry>()
+    let seen_client: Map<u64, bool> = Map.with_capacity<u64, bool>(client.mods.len())
+    let ei: u64 = 0u64
+    while ei < client.mods.len() {
+        let cm: ModVerEntry = client.mods[ei]
+        if !seen_client.contains(cm.id_hash) {
+            seen_client.insert(cm.id_hash, true)
+            if cm.required_both_sides && !server_idx.contains(cm.id_hash) {
+                missing_on_server.push(cm)
+            }
+        }
+        ei += 1u64
+    }
+
+    let compatible: bool = !proto_mismatch
+        && !abi_mismatch
+        && missing_on_client.len() == 0u64
+        && missing_on_server.len() == 0u64
+        && mismatched.len() == 0u64
+
+    let summary: str = if compatible {
+        ""
+    } else {
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        if proto_mismatch {
+            hs_push_line_sep(mut out)
+            if server.magic != NET_PROTO_MAGIC || client.magic != NET_PROTO_MAGIC {
+                out.push_str("protocol magic mismatch")
+            } else {
+                out.push_str("protocol mismatch: server=v")
+                out.push_u64(server.proto_ver.to_u64())
+                out.push_str(" client=v")
+                out.push_u64(client.proto_ver.to_u64())
+            }
+        }
+        if abi_mismatch {
+            hs_push_line_sep(mut out)
+            out.push_str("abi mismatch: server=")
+            hs_push_hex64(mut out, server.abi_schema_hash)
+            out.push_str(" client=")
+            hs_push_hex64(mut out, client.abi_schema_hash)
+        }
+        let mi: u64 = 0u64
+        while mi < missing_on_client.len() {
+            let m: ModVerEntry = missing_on_client[mi]
+            hs_push_line_sep(mut out)
+            out.push_str("missing mod ")
+            hs_push_hex64(mut out, m.id_hash)
+            out.push_str(" (requires ")
+            hs_push_ver(mut out, m.major, m.minor, m.patch)
+            out.push_byte(')')
+            mi += 1u64
+        }
+        let xi: u64 = 0u64
+        while xi < missing_on_server.len() {
+            let m: ModVerEntry = missing_on_server[xi]
+            hs_push_line_sep(mut out)
+            out.push_str("extra required mod ")
+            hs_push_hex64(mut out, m.id_hash)
+            out.push_str(" (client ")
+            hs_push_ver(mut out, m.major, m.minor, m.patch)
+            out.push_byte(')')
+            xi += 1u64
+        }
+        let vi: u64 = 0u64
+        while vi < mismatched.len() {
+            let mm: ModCompatMismatch = mismatched[vi]
+            hs_push_line_sep(mut out)
+            out.push_str("mod mismatch ")
+            hs_push_hex64(mut out, mm.server.id_hash)
+            if mm.reason == ModCompatReason.MajorMismatch {
+                out.push_str(": major (server ")
+            } else {
+                out.push_str(": minor too old (server ")
+            }
+            hs_push_ver(mut out, mm.server.major, mm.server.minor, mm.server.patch)
+            out.push_str(", client ")
+            hs_push_ver(mut out, mm.client.major, mm.client.minor, mm.client.patch)
+            out.push_byte(')')
+            vi += 1u64
+        }
+        try {
+            out.to_str_ascii()?
+        } catch {
+            std.Malformed { .. } => "handshake mismatch",
+        }
+    }
+
+    HandshakeReport {
+        compatible: compatible,
+        proto_mismatch: proto_mismatch,
+        abi_mismatch: abi_mismatch,
+        server_proto_ver: server.proto_ver,
+        client_proto_ver: client.proto_ver,
+        server_abi_hash: server.abi_schema_hash,
+        client_abi_hash: client.abi_schema_hash,
+        missing_on_client: move missing_on_client,
+        missing_on_server: move missing_on_server,
+        mismatched: move mismatched,
+        summary: summary,
+    }
 }

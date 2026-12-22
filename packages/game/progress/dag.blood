@@ -55,10 +55,28 @@ pub struct AdvNode {
     pub pos_y: i16,
 }
 
+/// Computes the canonical 64-bit advancement or quest hash `std.hash.xxh64(id, 0)`.
+pub fn adv_id_hash(id: str) -> u64 {
+    std.hash.xxh64(id, 0u64)
+}
+
 /// Flat-storage directed acyclic graph of advancement and quest `AdvNode` definitions.
+///
+/// Maintains internal open-addressed hash tables mapping `id_hash` and `id` to the first
+/// matching dense `node_idx` for `O(1)` zero-allocation lookup. `AdvTree.add` keeps these
+/// indices current automatically; call `rebuild_index` after mutating `nodes` directly.
 pub struct AdvTree {
     /// Dense node table indexed by `node_idx: u32`.
     pub nodes: Vec<AdvNode>,
+    priv hash_keys: Vec<u64>,
+    priv hash_vals: Vec<u32>,
+    priv hash_used: Vec<u8>,
+    priv hash_count: u64,
+    priv id_keys: Vec<u32>,
+    priv id_vals: Vec<u32>,
+    priv id_used: Vec<u8>,
+    priv id_count: u64,
+    priv indexed_len: u64,
 }
 
 /// Creates a default `AdvFrame.Task` root node with `ReqMode.All` and toasts enabled.
@@ -82,14 +100,165 @@ pub fn AdvNode.task(id: u32, id_hash: u64, criteria_count: u8) -> AdvNode {
     }
 }
 
-/// Creates an empty `AdvTree`.
-pub fn AdvTree.new() -> AdvTree {
-    AdvTree { nodes: Vec.new<AdvNode>() }
+/// Creates a default `AdvFrame.Task` root node whose `id_hash` is `adv_id_hash(key)`.
+pub fn AdvNode.task_for_key(id: u32, key: str, criteria_count: u8) -> AdvNode {
+    AdvNode.task(id, adv_id_hash(key), criteria_count)
 }
 
-/// Creates an empty `AdvTree` with pre-allocated capacity for `cap` nodes.
+priv fn adv_table_cap(expected: u64) -> u64 {
+    if expected == 0u64 {
+        return 0u64
+    }
+    next_pow2_min16((expected * 10u64 + 6u64) / 7u64 + 1u64)
+}
+
+priv fn hash_idx_rehash(mut tree: AdvTree, new_cap: u64) {
+    let nk: Vec<u64> = Vec.filled<u64>(new_cap, 0u64)
+    let nv: Vec<u32> = Vec.filled<u32>(new_cap, 0u32)
+    let nu: Vec<u8> = Vec.filled<u8>(new_cap, 0u8)
+    let mask: u64 = new_cap - 1u64
+    let old_cap: u64 = tree.hash_keys.len()
+    let i: u64 = 0u64
+    while i < old_cap {
+        if tree.hash_used[i] != 0u8 {
+            let k: u64 = tree.hash_keys[i]
+            let slot: u64 = mix_u64(k) & mask
+            while nu[slot] != 0u8 {
+                slot = (slot + 1u64) & mask
+            }
+            nk[slot] = k
+            nv[slot] = tree.hash_vals[i]
+            nu[slot] = 1u8
+        }
+        i += 1u64
+    }
+    tree.hash_keys = move nk
+    tree.hash_vals = move nv
+    tree.hash_used = move nu
+}
+
+priv fn hash_idx_insert_first(mut tree: AdvTree, key: u64, val: u32) {
+    let cap: u64 = tree.hash_keys.len()
+    if cap == 0u64 {
+        hash_idx_rehash(mut tree, 16u64)
+    } else if (tree.hash_count + 1u64) * 10u64 > cap * 7u64 {
+        hash_idx_rehash(mut tree, next_pow2_min16(cap * 2u64))
+    }
+    let mask: u64 = tree.hash_keys.len() - 1u64
+    let slot: u64 = mix_u64(key) & mask
+    while tree.hash_used[slot] != 0u8 {
+        if tree.hash_keys[slot] == key {
+            return
+        }
+        slot = (slot + 1u64) & mask
+    }
+    tree.hash_keys[slot] = key
+    tree.hash_vals[slot] = val
+    tree.hash_used[slot] = 1u8
+    tree.hash_count += 1u64
+}
+
+priv fn id_idx_rehash(mut tree: AdvTree, new_cap: u64) {
+    let nk: Vec<u32> = Vec.filled<u32>(new_cap, 0u32)
+    let nv: Vec<u32> = Vec.filled<u32>(new_cap, 0u32)
+    let nu: Vec<u8> = Vec.filled<u8>(new_cap, 0u8)
+    let mask: u64 = new_cap - 1u64
+    let old_cap: u64 = tree.id_keys.len()
+    let i: u64 = 0u64
+    while i < old_cap {
+        if tree.id_used[i] != 0u8 {
+            let k: u32 = tree.id_keys[i]
+            let slot: u64 = mix_u64(k.to_u64()) & mask
+            while nu[slot] != 0u8 {
+                slot = (slot + 1u64) & mask
+            }
+            nk[slot] = k
+            nv[slot] = tree.id_vals[i]
+            nu[slot] = 1u8
+        }
+        i += 1u64
+    }
+    tree.id_keys = move nk
+    tree.id_vals = move nv
+    tree.id_used = move nu
+}
+
+priv fn id_idx_insert_first(mut tree: AdvTree, key: u32, val: u32) {
+    let cap: u64 = tree.id_keys.len()
+    if cap == 0u64 {
+        id_idx_rehash(mut tree, 16u64)
+    } else if (tree.id_count + 1u64) * 10u64 > cap * 7u64 {
+        id_idx_rehash(mut tree, next_pow2_min16(cap * 2u64))
+    }
+    let mask: u64 = tree.id_keys.len() - 1u64
+    let slot: u64 = mix_u64(key.to_u64()) & mask
+    while tree.id_used[slot] != 0u8 {
+        if tree.id_keys[slot] == key {
+            return
+        }
+        slot = (slot + 1u64) & mask
+    }
+    tree.id_keys[slot] = key
+    tree.id_vals[slot] = val
+    tree.id_used[slot] = 1u8
+    tree.id_count += 1u64
+}
+
+/// Creates an empty `AdvTree`.
+pub fn AdvTree.new() -> AdvTree {
+    AdvTree {
+        nodes: Vec.new<AdvNode>(),
+        hash_keys: Vec.new<u64>(),
+        hash_vals: Vec.new<u32>(),
+        hash_used: Vec.new<u8>(),
+        hash_count: 0u64,
+        id_keys: Vec.new<u32>(),
+        id_vals: Vec.new<u32>(),
+        id_used: Vec.new<u8>(),
+        id_count: 0u64,
+        indexed_len: 0u64,
+    }
+}
+
+/// Creates an empty `AdvTree` with pre-allocated capacity for `cap` nodes and lookup buckets.
 pub fn AdvTree.with_capacity(cap: u64) -> AdvTree {
-    AdvTree { nodes: Vec.with_capacity<AdvNode>(cap) }
+    let tcap: u64 = adv_table_cap(cap)
+    AdvTree {
+        nodes: Vec.with_capacity<AdvNode>(cap),
+        hash_keys: Vec.filled<u64>(tcap, 0u64),
+        hash_vals: Vec.filled<u32>(tcap, 0u32),
+        hash_used: Vec.filled<u8>(tcap, 0u8),
+        hash_count: 0u64,
+        id_keys: Vec.filled<u32>(tcap, 0u32),
+        id_vals: Vec.filled<u32>(tcap, 0u32),
+        id_used: Vec.filled<u8>(tcap, 0u8),
+        id_count: 0u64,
+        indexed_len: 0u64,
+    }
+}
+
+/// Rebuilds the internal `id_hash` and `id` lookup indices from `tree.nodes`.
+///
+/// Call this only if `tree.nodes` was mutated directly without going through `AdvTree.add`.
+pub fn AdvTree.rebuild_index(mut tree: AdvTree) {
+    let n: u64 = tree.nodes.len()
+    let tcap: u64 = adv_table_cap(n)
+    tree.hash_keys = Vec.filled<u64>(tcap, 0u64)
+    tree.hash_vals = Vec.filled<u32>(tcap, 0u32)
+    tree.hash_used = Vec.filled<u8>(tcap, 0u8)
+    tree.hash_count = 0u64
+    tree.id_keys = Vec.filled<u32>(tcap, 0u32)
+    tree.id_vals = Vec.filled<u32>(tcap, 0u32)
+    tree.id_used = Vec.filled<u8>(tcap, 0u8)
+    tree.id_count = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let nd: AdvNode = tree.nodes[i]
+        hash_idx_insert_first(mut tree, nd.id_hash, i.to_u32())
+        id_idx_insert_first(mut tree, nd.id, i.to_u32())
+        i += 1u64
+    }
+    tree.indexed_len = n
 }
 
 /// Returns the number of nodes registered in `tree`.
@@ -102,10 +271,16 @@ pub fn AdvTree.is_empty(tree: AdvTree) -> bool {
     tree.nodes.len() == 0u64
 }
 
-/// Appends `node` to `tree` and returns its dense `node_idx`.
+/// Appends `node` to `tree`, indexes its `id_hash` and `id`, and returns its dense `node_idx`.
 pub fn AdvTree.add(mut tree: AdvTree, node: AdvNode) -> u32 {
+    if tree.indexed_len != tree.nodes.len() {
+        AdvTree.rebuild_index(mut tree)
+    }
     let idx: u32 = tree.nodes.len().to_u32()
     tree.nodes.push(node)
+    hash_idx_insert_first(mut tree, node.id_hash, idx)
+    id_idx_insert_first(mut tree, node.id, idx)
+    tree.indexed_len = tree.nodes.len()
     idx
 }
 
@@ -119,9 +294,33 @@ pub fn AdvTree.get(tree: AdvTree, node_idx: u32) -> Option<AdvNode> {
 }
 
 /// Returns the first `node_idx` whose `AdvNode.id` matches `id`, or `.None`.
+/// `O(1)` zero-allocation hash-table lookup.
 pub fn AdvTree.find_by_id(tree: AdvTree, id: u32) -> Option<u32> {
     let n: u64 = tree.nodes.len()
-    let i: u64 = 0u64
+    if n == 0u64 {
+        return .None
+    }
+    let cap: u64 = tree.id_keys.len()
+    if cap > 0u64 {
+        let mask: u64 = cap - 1u64
+        let slot: u64 = mix_u64(id.to_u64()) & mask
+        let step: u64 = 0u64
+        while step < cap {
+            if tree.id_used[slot] == 0u8 {
+                break
+            }
+            if tree.id_keys[slot] == id {
+                let idx: u32 = tree.id_vals[slot]
+                if idx.to_u64() < n && tree.nodes[idx.to_u64()].id == id {
+                    return .Some(idx)
+                }
+                break
+            }
+            slot = (slot + 1u64) & mask
+            step += 1u64
+        }
+    }
+    let i: u64 = if tree.indexed_len < n { tree.indexed_len } else { n }
     while i < n {
         if tree.nodes[i].id == id {
             return .Some(i.to_u32())
@@ -132,9 +331,33 @@ pub fn AdvTree.find_by_id(tree: AdvTree, id: u32) -> Option<u32> {
 }
 
 /// Returns the first `node_idx` whose `AdvNode.id_hash` matches `id_hash`, or `.None`.
+/// `O(1)` zero-allocation hash-table lookup.
 pub fn AdvTree.find_by_hash(tree: AdvTree, id_hash: u64) -> Option<u32> {
     let n: u64 = tree.nodes.len()
-    let i: u64 = 0u64
+    if n == 0u64 {
+        return .None
+    }
+    let cap: u64 = tree.hash_keys.len()
+    if cap > 0u64 {
+        let mask: u64 = cap - 1u64
+        let slot: u64 = mix_u64(id_hash) & mask
+        let step: u64 = 0u64
+        while step < cap {
+            if tree.hash_used[slot] == 0u8 {
+                break
+            }
+            if tree.hash_keys[slot] == id_hash {
+                let idx: u32 = tree.hash_vals[slot]
+                if idx.to_u64() < n && tree.nodes[idx.to_u64()].id_hash == id_hash {
+                    return .Some(idx)
+                }
+                break
+            }
+            slot = (slot + 1u64) & mask
+            step += 1u64
+        }
+    }
+    let i: u64 = if tree.indexed_len < n { tree.indexed_len } else { n }
     while i < n {
         if tree.nodes[i].id_hash == id_hash {
             return .Some(i.to_u32())
@@ -142,6 +365,12 @@ pub fn AdvTree.find_by_hash(tree: AdvTree, id_hash: u64) -> Option<u32> {
         i += 1u64
     }
     .None
+}
+
+/// Returns the first `node_idx` whose `AdvNode.id_hash` equals `xxh64(id, 0)`, or `.None`.
+/// `O(1)` zero-allocation lookup.
+pub fn AdvTree.find_by_key(tree: AdvTree, id: str) -> Option<u32> {
+    AdvTree.find_by_hash(tree, adv_id_hash(id))
 }
 
 priv fn cmp_u32(a: u32, b: u32) -> Ordering {

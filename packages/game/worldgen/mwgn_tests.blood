@@ -1,0 +1,968 @@
+namespace worldgen
+
+priv const MWGN_T_SEED: u64 = 0x6D6172726F77u64
+
+@overflow(wrap)
+priv fn mwgn_t_next(mut rng: u64) -> u64 {
+    rng = rng + 0x9E37_79B9_7F4A_7C15u64
+    let z: u64 = (rng ^ (rng >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z ^ (z >> 31u64)
+}
+
+priv fn mwgn_t_clone_bytes(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        out.push(src[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn mwgn_t_patch_crc(mut buf: Vec<u8>) {
+    let n: u64 = buf.len()
+    assert n >= MWGN_FOOTER_BYTES
+    let body_len: u64 = n - MWGN_FOOTER_BYTES
+    let crc: u32 = std.hash.crc32(buf.items.slice(0u64, body_len))
+    let fdst = buf.items.slice_mut(body_len, n)
+    wire.put_u32_le(mut fdst, 0u64, crc)
+}
+
+priv fn mwgn_t_dim_eq(a: content.DimensionDef, b: content.DimensionDef) -> bool {
+    a.id_hash == b.id_hash
+        && a.name_off == b.name_off
+        && a.name_len == b.name_len
+        && a.min_y == b.min_y
+        && a.height == b.height
+        && a.coord_scale.to_bits() == b.coord_scale.to_bits()
+        && a.fixed_time == b.fixed_time
+        && a.flags == b.flags
+}
+
+priv fn mwgn_t_is_err(r: Result<(), MwgnError>, want: MwgnError) -> bool {
+    match r {
+        .Err(e) => e == want,
+        .Ok(_) => false,
+    }
+}
+
+priv fn mwgn_t_sample_dims() -> Vec<content.DimensionDef> {
+    let v: Vec<content.DimensionDef> = Vec.new<content.DimensionDef>()
+    v.push(content.DimensionDef {
+        id_hash: content.id_hash("minecraft", "overworld"),
+        name_off: 16u32,
+        name_len: 19u32,
+        min_y: -64i32,
+        height: 384u32,
+        coord_scale: 1.0f64,
+        fixed_time: -1i64,
+        flags: content.DIM_HAS_SKYLIGHT | content.DIM_NATURAL | content.DIM_BED_WORKS,
+    })
+    v.push(content.DimensionDef {
+        id_hash: content.id_hash("minecraft", "the_nether"),
+        name_off: 64u32,
+        name_len: 20u32,
+        min_y: 0i32,
+        height: 256u32,
+        coord_scale: 8.0f64,
+        fixed_time: 18000i64,
+        flags: content.DIM_HAS_CEILING | content.DIM_ULTRAWARM | content.DIM_ANCHOR_WORKS,
+    })
+    // Same id_hash as the first entry to exercise full tie-break ordering and float canonicalization.
+    v.push(content.DimensionDef {
+        id_hash: content.id_hash("minecraft", "overworld"),
+        name_off: 16u32,
+        name_len: 19u32,
+        min_y: -2147483648i32,
+        height: 0u32,
+        coord_scale: std.f64.from_bits(0x8000_0000_0000_0000u64),
+        fixed_time: 9223372036854775807i64,
+        flags: 0xFFFF_FFFFu32,
+    })
+    v
+}
+
+priv fn mwgn_t_sample_biomes() -> Vec<noise.BiomeTarget> {
+    let v: Vec<noise.BiomeTarget> = Vec.new<noise.BiomeTarget>()
+    v.push(noise.BiomeTarget {
+        range: noise.ClimateRange {
+            temp: noise.ClimateSpan.new(-4500i32, 2000i32),
+            humid: noise.ClimateSpan.new(-1000i32, 3000i32),
+            cont: noise.ClimateSpan.new(-1100i32, 10000i32),
+            erosion: noise.ClimateSpan.new(-7800i32, 5500i32),
+            depth: noise.ClimateSpan.point(0i32),
+            weird: noise.ClimateSpan.new(-10000i32, 10000i32),
+            offset: 0i32,
+        },
+        biome_id: BIOME_PLAINS,
+    })
+    v.push(noise.BiomeTarget {
+        range: noise.ClimateRange {
+            temp: noise.ClimateSpan.new(5500i32, 10000i32),
+            humid: noise.ClimateSpan.new(-10000i32, -3500i32),
+            cont: noise.ClimateSpan.new(300i32, 10000i32),
+            erosion: noise.ClimateSpan.new(-3750i32, 500i32),
+            depth: noise.ClimateSpan.new(0i32, 2000i32),
+            weird: noise.ClimateSpan.new(-500i32, 500i32),
+            offset: 500i32,
+        },
+        biome_id: BIOME_DESERT,
+    })
+    v.push(noise.BiomeTarget {
+        range: noise.ClimateRange {
+            temp: noise.ClimateSpan { min: -2147483648i32, max: 2147483647i32 },
+            humid: noise.ClimateSpan.new(-5000i32, -4000i32),
+            cont: noise.ClimateSpan.new(-10000i32, -1900i32),
+            erosion: noise.ClimateSpan.point(-1i32),
+            depth: noise.ClimateSpan.new(2000i32, 9000i32),
+            weird: noise.ClimateSpan.point(42i32),
+            offset: -777i32,
+        },
+        biome_id: BIOME_OCEAN,
+    })
+    v
+}
+
+priv fn mwgn_t_sample_ores() -> Vec<OreRule> {
+    let v: Vec<OreRule> = Vec.new<OreRule>()
+    v.push(OreRule {
+        block_state: STATE_COAL_ORE,
+        replace_state: STATE_STONE,
+        min_y: .AboveBottom(8u16),
+        max_y: .BelowTop(20u16),
+        count_per_chunk: 8u8,
+        vein_size: 17u8,
+        triangle_peak: true,
+        biome_filter: -1i32,
+        salt: 0xC0A1_0001u64,
+    })
+    v.push(OreRule {
+        block_state: STATE_IRON_ORE,
+        replace_state: STATE_DEEPSLATE,
+        min_y: .Absolute(-64i16),
+        max_y: .Absolute(72i16),
+        count_per_chunk: 10u8,
+        vein_size: 9u8,
+        triangle_peak: false,
+        biome_filter: BIOME_FOREST.to_i32(),
+        salt: 0x120A_0002u64,
+    })
+    v.push(OreRule {
+        block_state: 999u32,
+        replace_state: STATE_STONE,
+        min_y: .Absolute(-32768i16),
+        max_y: .BelowTop(65535u16),
+        count_per_chunk: 255u8,
+        vein_size: 255u8,
+        triangle_peak: true,
+        biome_filter: 2147483647i32,
+        salt: 0xC0A1_0001u64,
+    })
+    v
+}
+
+priv fn mwgn_t_sample_structures() -> Vec<MwgnStructure> {
+    let v: Vec<MwgnStructure> = Vec.new<MwgnStructure>()
+    v.push(MwgnStructure {
+        asset_hash: std.hash.xxh64(b"siphon:structures/ichor_shrine", 0u64),
+        arena_off: 4096u32,
+        arena_len: 1280u32,
+        spacing_chunks: 24i32,
+        separation_chunks: 8i32,
+        biome_filter: BIOME_PLAINS.to_i32(),
+        y_offset: -3i16,
+        anchor_surface: true,
+        skip_air: true,
+        salt: 0x51F0_0001u64,
+    })
+    let empty_schem: schematic.Schematic = schematic.Schematic {
+        width: 0u16,
+        height: 0u16,
+        length: 0u16,
+        offset_x: 0i32,
+        offset_y: 0i32,
+        offset_z: 0i32,
+        palette: Vec.new<str>(),
+        blocks: Vec.new<u16>(),
+        data_version: 0i32,
+    }
+    let placement: StructurePlacement = StructurePlacement {
+        schem: move empty_schem,
+        palette_map: Vec.new<u32>(),
+        spacing_chunks: 12i32,
+        separation_chunks: 4i32,
+        biome_filter: -1i32,
+        y_offset: 64i16,
+        anchor_surface: false,
+        skip_air: false,
+        salt: 0xABCD_EF01u64,
+    }
+    v.push(MwgnStructure.from_placement(
+        std.hash.xxh64(b"ember:structures/cinder_tower", 0u64),
+        0u32,
+        0u32,
+        placement,
+    ))
+    v
+}
+
+priv fn mwgn_t_build_sample() -> Vec<u8> {
+    let dims: Vec<content.DimensionDef> = mwgn_t_sample_dims()
+    let biomes: Vec<noise.BiomeTarget> = mwgn_t_sample_biomes()
+    let ores: Vec<OreRule> = mwgn_t_sample_ores()
+    let structs: Vec<MwgnStructure> = mwgn_t_sample_structures()
+    let b: MwgnBuilder = MwgnBuilder.new()
+    let i: u64 = 0u64
+    while i < dims.len() { b.add_dim(dims[i]); i += 1u64 }
+    i = 0u64
+    while i < biomes.len() { b.add_biome(biomes[i]); i += 1u64 }
+    i = 0u64
+    while i < ores.len() { b.add_ore(ores[i]); i += 1u64 }
+    i = 0u64
+    while i < structs.len() { b.add_structure(structs[i]); i += 1u64 }
+    b.finish()
+}
+
+priv fn mwgn_t_shuffle_indices(n: u64, mut rng: u64) -> Vec<u64> {
+    let idx: Vec<u64> = Vec.with_capacity<u64>(n)
+    let i: u64 = 0u64
+    while i < n {
+        idx.push(i)
+        i += 1u64
+    }
+    if n > 1u64 {
+        let j: u64 = n - 1u64
+        while j > 0u64 {
+            let k: u64 = mwgn_t_next(mut rng) % (j + 1u64)
+            let tmp: u64 = idx[j]
+            idx[j] = idx[k]
+            idx[k] = tmp
+            j -= 1u64
+        }
+    }
+    idx
+}
+
+priv fn mwgn_t_rand_anchor(mut rng: u64) -> YAnchor {
+    let tag: u64 = mwgn_t_next(mut rng) % 3u64
+    let v: u16 = (mwgn_t_next(mut rng) & 0xFFFFu64).to_u16()
+    if tag == 0u64 {
+        .Absolute(v.to_i16())
+    } else if tag == 1u64 {
+        .AboveBottom(v)
+    } else {
+        .BelowTop(v)
+    }
+}
+
+priv fn mwgn_t_rand_span(mut rng: u64) -> noise.ClimateSpan {
+    let a: i32 = (mwgn_t_next(mut rng) & 0xFFFF_FFFFu64).to_u32().to_i32()
+    let b: i32 = (mwgn_t_next(mut rng) & 0xFFFF_FFFFu64).to_u32().to_i32()
+    noise.ClimateSpan.new(a, b)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mwgn_t_zero_alloc_probe(
+    valid: [u8],
+    empty: [u8],
+    tampered: [u8],
+    bomb: [u8],
+) -> u64 {
+    let acc: u64 = 0u64
+    if mwgn_verify(valid).is_ok() { acc += 1u64 }
+    if mwgn_verify(empty).is_ok() { acc += 2u64 }
+    if mwgn_verify(tampered).is_err() { acc += 4u64 }
+    if mwgn_verify(bomb).is_err() { acc += 8u64 }
+    if mwgn_header(valid) is .Some(h) {
+        acc += h.version.to_u64()
+    }
+    if mwgn_count(valid) is .Some(c) {
+        acc += c.total()
+    }
+    if mwgn_read_dim(valid, 0u32) is .Some(d) {
+        acc += d.height.to_u64()
+    }
+    if mwgn_read_biome(valid, 0u32) is .Some(bm) {
+        acc += bm.biome_id.to_u64()
+    }
+    if mwgn_read_ore(valid, 0u32) is .Some(o) {
+        acc += o.block_state.to_u64()
+    }
+    if mwgn_read_structure(valid, 0u32) is .Some(s) {
+        acc += s.arena_len.to_u64()
+    }
+    if mwgn_read_dim(valid, 99u32).is_none() { acc += 16u64 }
+    if mwgn_count(bomb).is_none() { acc += 32u64 }
+    acc
+}
+
+test "mwgn_wire_and_pack_constants_match" {
+    assert MWGN_SECT_INDEX == pack.SECT_WORLDGEN_DIMS
+    assert MWGN_SECT_INDEX == 15u64
+    assert SECTION_VOXELS == wire.CB_SECTION_VOXELS
+    assert MAX_SECTIONS == wire.CB_MAX_SECTIONS
+    assert MAX_OVERFLOW_VOXELS == wire.CB_OVERFLOW_CAP
+    assert MAX_BLOCK_ENTITY_STAMPS == wire.CB_BE_STAMP_CAP
+    assert MAX_SPAWN_STAMPS == wire.CB_SPAWN_STAMP_CAP
+    assert MCHK_MAGIC == wire.CHUNK_BUF_MAGIC
+    assert MCHK_ABI_VERSION == wire.ABI_VERSION.to_u32()
+    assert MCHK_HEADER_BYTES == wire.CB_HEADER_BYTES
+    assert MCHK_TOTAL_BYTES == wire.CHUNK_BUF_BYTES
+    assert MCHK_OFF_MAGIC == wire.CB_MAGIC
+    assert MCHK_OFF_ABI_VER == wire.CB_ABI_VERSION
+    assert MCHK_OFF_STAGE_NS == wire.CB_STAGE_NS
+    assert CHUNK_FLAG_OWNS_GEN == wire.CB_FLAG_OWNS_GEN
+    assert CHUNK_FLAG_HAS_HALO == wire.CB_FLAG_HAS_HALO
+    assert CHUNK_FLAG_DIRTY_VOXELS == wire.CB_FLAG_DIRTY_VOXELS
+    assert CHUNK_FLAG_DIRTY_BIOMES == wire.CB_FLAG_DIRTY_BIOMES
+}
+
+test "mwgn_empty_roundtrip" {
+    let b: MwgnBuilder = MwgnBuilder.new()
+    let queued: MwgnCounts = b.counts()
+    assert queued.total() == 0u64
+    let raw: Vec<u8> = b.finish()
+    let v: [u8] = raw.view_of()
+    assert v.len() == MWGN_MIN_BYTES
+    assert v.len() == 36u64
+    assert v[0u64] == 'M' && v[1u64] == 'W' && v[2u64] == 'G' && v[3u64] == 'N'
+    assert wire.get_u32_le(v, 0u64) == MWGN_MAGIC
+    assert wire.get_u32_le(v, 4u64) == MWGN_VERSION
+    assert wire.get_u32_le(v, 24u64) == 0u32
+    assert wire.get_u32_le(v, 28u64) == 0u32
+    assert mwgn_verify(v).is_ok()
+    if mwgn_header(v) is .Some(hdr) {
+        assert hdr.version == 1u32
+        assert hdr.flags == 0u32
+        assert hdr.counts.total() == 0u64
+    } else {
+        assert false
+    }
+    if mwgn_count(v) is .Some(c) {
+        assert c.dims == 0u32 && c.biomes == 0u32 && c.ores == 0u32 && c.structures == 0u32
+    } else {
+        assert false
+    }
+    assert mwgn_read_dim(v, 0u32).is_none()
+    assert mwgn_read_biome(v, 0u32).is_none()
+    assert mwgn_read_ore(v, 0u32).is_none()
+    assert mwgn_read_structure(v, 0u32).is_none()
+}
+
+test "mwgn_full_roundtrip_and_clot_slot_15" {
+    let raw: Vec<u8> = mwgn_t_build_sample()
+    let v: [u8] = raw.view_of()
+    let expected_len: u64 = 32u64 + 3u64 * 48u64 + 3u64 * 56u64 + 3u64 * 32u64 + 2u64 * 40u64 + 4u64
+    assert v.len() == expected_len
+    assert mwgn_verify(v).is_ok()
+
+    let c: MwgnCounts = match mwgn_count(v) {
+        .Some(x) => x,
+        .None => {
+            assert false
+            MwgnCounts { dims: 0u32, biomes: 0u32, ores: 0u32, structures: 0u32 }
+        }
+    }
+    assert c.dims == 3u32 && c.biomes == 3u32 && c.ores == 3u32 && c.structures == 2u32
+    assert c.total() == 11u64
+
+    // Verify canonicalized -0.0 -> +0.0 and exact field round-trip on all decoded records.
+    let found_neg_zero: bool = false
+    let found_nether: bool = false
+    let i: u32 = 0u32
+    while i < c.dims {
+        let d: content.DimensionDef = match mwgn_read_dim(v, i) {
+            .Some(x) => x,
+            .None => {
+                assert false
+                content.DimensionDef {
+                    id_hash: 0u64, name_off: 0u32, name_len: 0u32,
+                    min_y: 0i32, height: 0u32, coord_scale: 0.0f64, fixed_time: 0i64, flags: 0u32,
+                }
+            }
+        }
+        if d.min_y == -2147483648i32 {
+            assert d.coord_scale.to_bits() == 0u64
+            assert d.fixed_time == 9223372036854775807i64
+            assert d.flags == 0xFFFF_FFFFu32
+            found_neg_zero = true
+        }
+        if d.height == 256u32 {
+            assert d.coord_scale == 8.0f64
+            assert d.fixed_time == 18000i64
+            let (my, ht): (i16, u16) = dimension_bounds(d)
+            assert my == 0i16 && ht == 256u16
+            found_nether = true
+        }
+        i += 1u32
+    }
+    assert found_neg_zero && found_nether
+    assert mwgn_read_dim(v, 3u32).is_none()
+    assert mwgn_read_dim(v, 0xFFFF_FFFFu32).is_none()
+
+    // Biomes are sorted by biome_id (1 = plains, 3 = desert, 4 = ocean).
+    let biomes_orig: Vec<noise.BiomeTarget> = mwgn_t_sample_biomes()
+    assert mwgn_read_biome(v, 0u32) == .Some(biomes_orig[0u64])
+    assert mwgn_read_biome(v, 1u32) == .Some(biomes_orig[1u64])
+    assert mwgn_read_biome(v, 2u32) == .Some(biomes_orig[2u64])
+    assert mwgn_read_biome(v, 3u32).is_none()
+
+    // Ores sorted by (salt, block_state, ...): iron (0x120A_0002) first, then coal/999 (0xC0A1_0001).
+    let ores_orig: Vec<OreRule> = mwgn_t_sample_ores()
+    assert mwgn_read_ore(v, 0u32) == .Some(ores_orig[1u64])
+    assert mwgn_read_ore(v, 1u32) == .Some(ores_orig[0u64])
+    assert mwgn_read_ore(v, 2u32) == .Some(ores_orig[2u64])
+    assert mwgn_read_ore(v, 3u32).is_none()
+
+    // Structures round-trip cleanly.
+    let structs_orig: Vec<MwgnStructure> = mwgn_t_sample_structures()
+    let s0_opt: Option<MwgnStructure> = mwgn_read_structure(v, 0u32)
+    let s1_opt: Option<MwgnStructure> = mwgn_read_structure(v, 1u32)
+    let matched_pair: bool = (s0_opt == .Some(structs_orig[0u64]) && s1_opt == .Some(structs_orig[1u64]))
+        || (s0_opt == .Some(structs_orig[1u64]) && s1_opt == .Some(structs_orig[0u64]))
+    assert matched_pair
+    assert mwgn_read_structure(v, 2u32).is_none()
+
+    // Re-encode the decoded records and confirm byte-exact idempotence.
+    let rb: MwgnBuilder = MwgnBuilder.new()
+    i = 0u32
+    while i < c.dims {
+        if mwgn_read_dim(v, i) is .Some(d) { rb.add_dim(d) }
+        i += 1u32
+    }
+    i = 0u32
+    while i < c.biomes {
+        if mwgn_read_biome(v, i) is .Some(bm) { rb.add_biome(bm) }
+        i += 1u32
+    }
+    i = 0u32
+    while i < c.ores {
+        if mwgn_read_ore(v, i) is .Some(o) { rb.add_ore(o) }
+        i += 1u32
+    }
+    i = 0u32
+    while i < c.structures {
+        if mwgn_read_structure(v, i) is .Some(s) { rb.add_structure(s) }
+        i += 1u32
+    }
+    let reencoded: Vec<u8> = rb.finish()
+    assert std.bytes.eq(v, reencoded.view_of())
+
+    // Embed into `.clot` slot 15 (`pack.SECT_WORLDGEN_DIMS`) and verify end-to-end.
+    let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+    pack.ClotBuilder.set_section_bytes(mut cb, MWGN_SECT_INDEX, c.total().to_u32(), v)
+    let clot: Vec<u8> = pack.ClotBuilder.finish(move cb)
+    let cv: [u8] = clot.view_of()
+    assert pack.verify_header(cv).is_ok()
+    assert pack.verify_digest(cv).is_ok()
+    assert pack.section_elem_count(cv, pack.SECT_WORLDGEN_DIMS) == 11u32
+    let sec: [u8] = pack.section_slice(cv, pack.SECT_WORLDGEN_DIMS)
+    assert std.bytes.eq(sec, v)
+    assert mwgn_verify(sec).is_ok()
+}
+
+test "mwgn_preset_overworld_and_nan_canonicalization" {
+    let cfg: GenConfig = preset_overworld_demo(MWGN_T_SEED)
+    let b: MwgnBuilder = MwgnBuilder.new()
+    let i: u64 = 0u64
+    while i < cfg.biomes.targets.len() {
+        b.add_biome(cfg.biomes.targets[i])
+        i += 1u64
+    }
+    i = 0u64
+    while i < cfg.ores.len() {
+        b.add_ore(cfg.ores[i])
+        i += 1u64
+    }
+    let raw: Vec<u8> = b.finish()
+    assert mwgn_verify(raw.view_of()).is_ok()
+    if mwgn_count(raw.view_of()) is .Some(c) {
+        assert c.biomes == 4u32 && c.ores == 2u32
+    } else {
+        assert false
+    }
+
+    // Distinct NaN payloads and -0.0/+0.0 produce identical canonical output bytes.
+    let b1: MwgnBuilder = MwgnBuilder.new()
+    b1.add_dim(content.DimensionDef {
+        id_hash: 1u64, name_off: 0u32, name_len: 0u32, min_y: 0i32, height: 128u32,
+        coord_scale: std.f64.from_bits(0x7FF8_0000_0000_0001u64), fixed_time: 0i64, flags: 0u32,
+    })
+    b1.add_dim(content.DimensionDef {
+        id_hash: 2u64, name_off: 0u32, name_len: 0u32, min_y: 0i32, height: 128u32,
+        coord_scale: std.f64.from_bits(0x8000_0000_0000_0000u64), fixed_time: 0i64, flags: 0u32,
+    })
+    let b2: MwgnBuilder = MwgnBuilder.new()
+    b2.add_dim(content.DimensionDef {
+        id_hash: 2u64, name_off: 0u32, name_len: 0u32, min_y: 0i32, height: 128u32,
+        coord_scale: 0.0f64, fixed_time: 0i64, flags: 0u32,
+    })
+    b2.add_dim(content.DimensionDef {
+        id_hash: 1u64, name_off: 0u32, name_len: 0u32, min_y: 0i32, height: 128u32,
+        coord_scale: std.f64.from_bits(0xFFFF_1234_5678_9ABCu64), fixed_time: 0i64, flags: 0u32,
+    })
+    let r1: Vec<u8> = b1.finish()
+    let r2: Vec<u8> = b2.finish()
+    assert std.bytes.eq(r1.view_of(), r2.view_of())
+    assert mwgn_verify(r1.view_of()).is_ok()
+}
+
+test "mwgn_determinism_shuffled_insertion" {
+    let baseline: Vec<u8> = mwgn_t_build_sample()
+    let dims: Vec<content.DimensionDef> = mwgn_t_sample_dims()
+    let biomes: Vec<noise.BiomeTarget> = mwgn_t_sample_biomes()
+    let ores: Vec<OreRule> = mwgn_t_sample_ores()
+    let structs: Vec<MwgnStructure> = mwgn_t_sample_structures()
+
+    // Reverse insertion order.
+    let rev: MwgnBuilder = MwgnBuilder.new()
+    let i: u64 = dims.len()
+    while i > 0u64 { i -= 1u64; rev.add_dim(dims[i]) }
+    i = biomes.len()
+    while i > 0u64 { i -= 1u64; rev.add_biome(biomes[i]) }
+    i = ores.len()
+    while i > 0u64 { i -= 1u64; rev.add_ore(ores[i]) }
+    i = structs.len()
+    while i > 0u64 { i -= 1u64; rev.add_structure(structs[i]) }
+    let rev_bytes: Vec<u8> = rev.finish()
+    assert std.bytes.eq(baseline.view_of(), rev_bytes.view_of())
+
+    // 32 distinct seeded permutations.
+    let rng: u64 = MWGN_T_SEED
+    let trial: u64 = 0u64
+    while trial < 32u64 {
+        let pd: Vec<u64> = mwgn_t_shuffle_indices(dims.len(), mut rng)
+        let pb: Vec<u64> = mwgn_t_shuffle_indices(biomes.len(), mut rng)
+        let po: Vec<u64> = mwgn_t_shuffle_indices(ores.len(), mut rng)
+        let ps: Vec<u64> = mwgn_t_shuffle_indices(structs.len(), mut rng)
+        let b: MwgnBuilder = MwgnBuilder.new()
+        let k: u64 = 0u64
+        while k < pd.len() { b.add_dim(dims[pd[k]]); k += 1u64 }
+        k = 0u64
+        while k < pb.len() { b.add_biome(biomes[pb[k]]); k += 1u64 }
+        k = 0u64
+        while k < po.len() { b.add_ore(ores[po[k]]); k += 1u64 }
+        k = 0u64
+        while k < ps.len() { b.add_structure(structs[ps[k]]); k += 1u64 }
+        let out: Vec<u8> = b.finish()
+        assert std.bytes.eq(baseline.view_of(), out.view_of())
+        trial += 1u64
+    }
+}
+
+test "mwgn_rejects_every_single_bit_tamper" {
+    let orig: Vec<u8> = mwgn_t_build_sample()
+    let work: Vec<u8> = mwgn_t_clone_bytes(orig.view_of())
+    let n: u64 = work.len()
+    let bi: u64 = 0u64
+    while bi < n {
+        let bit: u8 = 0u8
+        while bit < 8u8 {
+            let mask: u8 = 1u8 << bit
+            work[bi] = work[bi] ^ mask
+            assert mwgn_verify(work.view_of()).is_err()
+            work[bi] = work[bi] ^ mask
+            bit += 1u8
+        }
+        bi += 1u64
+    }
+    assert mwgn_verify(work.view_of()).is_ok()
+}
+
+test "mwgn_rejects_truncation_trailing_header_and_bombs" {
+    let orig: Vec<u8> = mwgn_t_build_sample()
+    let n: u64 = orig.len()
+
+    // Every strict prefix is rejected as Truncated.
+    let cut: u64 = 0u64
+    while cut < n {
+        let sl: [u8] = orig.items.slice(0u64, cut)
+        assert mwgn_t_is_err(mwgn_verify(sl), .Truncated)
+        assert mwgn_count(sl).is_none()
+        assert mwgn_read_dim(sl, 0u32).is_none()
+        cut += 1u64
+    }
+
+    // Trailing bytes (1, 4, 64) are rejected as TrailingBytes.
+    let extra_sizes: [u64; 3] = [1u64, 4u64, 64u64]
+    let ei: u64 = 0u64
+    while ei < 3u64 {
+        let ext: Vec<u8> = mwgn_t_clone_bytes(orig.view_of())
+        let k: u64 = 0u64
+        while k < extra_sizes[ei] {
+            ext.push(0u8)
+            k += 1u64
+        }
+        assert mwgn_t_is_err(mwgn_verify(ext.view_of()), .TrailingBytes)
+        assert mwgn_count(ext.view_of()).is_none()
+        ei += 1u64
+    }
+
+    // Magic, version, flags, and reserved errors even with a valid recomputed CRC-32.
+    let bad_magic: Vec<u8> = MwgnBuilder.new().finish()
+    bad_magic[0u64] = 'X'
+    mwgn_t_patch_crc(mut bad_magic)
+    assert mwgn_t_is_err(mwgn_verify(bad_magic.view_of()), .BadMagic)
+
+    let bad_ver: Vec<u8> = MwgnBuilder.new().finish()
+    wire.put_u32_le(mut bad_ver.items.slice_mut(0u64, 36u64), 4u64, 2u32)
+    mwgn_t_patch_crc(mut bad_ver)
+    assert mwgn_t_is_err(mwgn_verify(bad_ver.view_of()), .BadVersion)
+
+    let bad_flags: Vec<u8> = MwgnBuilder.new().finish()
+    wire.put_u32_le(mut bad_flags.items.slice_mut(0u64, 36u64), 24u64, 1u32)
+    mwgn_t_patch_crc(mut bad_flags)
+    assert mwgn_t_is_err(mwgn_verify(bad_flags.view_of()), .MalformedHeader)
+
+    let bad_res: Vec<u8> = MwgnBuilder.new().finish()
+    wire.put_u32_le(mut bad_res.items.slice_mut(0u64, 36u64), 28u64, 0x8000_0000u32)
+    mwgn_t_patch_crc(mut bad_res)
+    assert mwgn_t_is_err(mwgn_verify(bad_res.view_of()), .MalformedHeader)
+
+    // Count-bomb headers (with valid recomputed CRC-32).
+    let count_offs: [u64; 4] = [8u64, 12u64, 16u64, 20u64]
+    let ci: u64 = 0u64
+    while ci < 4u64 {
+        let bomb_max: Vec<u8> = MwgnBuilder.new().finish()
+        wire.put_u32_le(mut bomb_max.items.slice_mut(0u64, 36u64), count_offs[ci], 0xFFFF_FFFFu32)
+        mwgn_t_patch_crc(mut bomb_max)
+        assert mwgn_t_is_err(mwgn_verify(bomb_max.view_of()), .TooManyRecords)
+        assert mwgn_count(bomb_max.view_of()).is_none()
+
+        let bomb_over: Vec<u8> = MwgnBuilder.new().finish()
+        wire.put_u32_le(mut bomb_over.items.slice_mut(0u64, 36u64), count_offs[ci], MWGN_MAX_TABLE_RECORDS + 1u32)
+        mwgn_t_patch_crc(mut bomb_over)
+        assert mwgn_t_is_err(mwgn_verify(bomb_over.view_of()), .TooManyRecords)
+
+        let bomb_at_cap: Vec<u8> = MwgnBuilder.new().finish()
+        wire.put_u32_le(mut bomb_at_cap.items.slice_mut(0u64, 36u64), count_offs[ci], MWGN_MAX_TABLE_RECORDS)
+        mwgn_t_patch_crc(mut bomb_at_cap)
+        assert mwgn_t_is_err(mwgn_verify(bomb_at_cap.view_of()), .Truncated)
+        ci += 1u64
+    }
+
+    let bomb_all: Vec<u8> = MwgnBuilder.new().finish()
+    wire.put_u32_le(mut bomb_all.items.slice_mut(0u64, 36u64), 8u64, 0xFFFF_FFFFu32)
+    wire.put_u32_le(mut bomb_all.items.slice_mut(0u64, 36u64), 12u64, 0xFFFF_FFFFu32)
+    wire.put_u32_le(mut bomb_all.items.slice_mut(0u64, 36u64), 16u64, 0xFFFF_FFFFu32)
+    wire.put_u32_le(mut bomb_all.items.slice_mut(0u64, 36u64), 20u64, 0xFFFF_FFFFu32)
+    mwgn_t_patch_crc(mut bomb_all)
+    assert mwgn_t_is_err(mwgn_verify(bomb_all.view_of()), .TooManyRecords)
+}
+
+test "mwgn_rejects_record_corruption_and_unsorted_tables_with_valid_crc" {
+    let orig: Vec<u8> = mwgn_t_build_sample()
+    let dims_off: u64 = 32u64
+    let biomes_off: u64 = dims_off + 3u64 * 48u64
+    let ores_off: u64 = biomes_off + 3u64 * 56u64
+    let structs_off: u64 = ores_off + 3u64 * 32u64
+
+    // Non-zero dim pad.
+    let bad_dp: Vec<u8> = mwgn_t_clone_bytes(orig.view_of())
+    bad_dp[dims_off + 47u64] = 1u8
+    mwgn_t_patch_crc(mut bad_dp)
+    assert mwgn_t_is_err(mwgn_verify(bad_dp.view_of()), .InvalidRecord)
+    assert mwgn_read_dim(bad_dp.view_of(), 0u32).is_none()
+
+    // Non-canonical -0.0 coord_scale.
+    let bad_nz: Vec<u8> = mwgn_t_clone_bytes(orig.view_of())
+    wire.put_u64_le(mut bad_nz.items.slice_mut(0u64, bad_nz.len()), dims_off + 24u64, 0x8000_0000_0000_0000u64)
+    mwgn_t_patch_crc(mut bad_nz)
+    assert mwgn_t_is_err(mwgn_verify(bad_nz.view_of()), .InvalidRecord)
+    assert mwgn_read_dim(bad_nz.view_of(), 0u32).is_none()
+
+    // Non-canonical NaN coord_scale.
+    let bad_nan: Vec<u8> = mwgn_t_clone_bytes(orig.view_of())
+    wire.put_u64_le(mut bad_nan.items.slice_mut(0u64, bad_nan.len()), dims_off + 24u64, 0x7FF8_0000_0000_0007u64)
+    mwgn_t_patch_crc(mut bad_nan)
+    assert mwgn_t_is_err(mwgn_verify(bad_nan.view_of()), .InvalidRecord)
+    assert mwgn_read_dim(bad_nan.view_of(), 0u32).is_none()
+
+    // Non-zero biome pad.
+    let bad_bp: Vec<u8> = mwgn_t_clone_bytes(orig.view_of())
+    bad_bp[biomes_off + 2u64] = 0x80u8
+    mwgn_t_patch_crc(mut bad_bp)
+    assert mwgn_t_is_err(mwgn_verify(bad_bp.view_of()), .InvalidRecord)
+    assert mwgn_read_biome(bad_bp.view_of(), 0u32).is_none()
+
+    // Invalid ore min_y_tag, max_y_tag, triangle_peak, and pad.
+    let bad_ot1: Vec<u8> = mwgn_t_clone_bytes(orig.view_of())
+    bad_ot1[ores_off + 20u64] = 3u8
+    mwgn_t_patch_crc(mut bad_ot1)
+    assert mwgn_t_is_err(mwgn_verify(bad_ot1.view_of()), .InvalidRecord)
+    assert mwgn_read_ore(bad_ot1.view_of(), 0u32).is_none()
+
+    let bad_ot2: Vec<u8> = mwgn_t_clone_bytes(orig.view_of())
+    bad_ot2[ores_off + 21u64] = 255u8
+    mwgn_t_patch_crc(mut bad_ot2)
+    assert mwgn_t_is_err(mwgn_verify(bad_ot2.view_of()), .InvalidRecord)
+
+    let bad_ob: Vec<u8> = mwgn_t_clone_bytes(orig.view_of())
+    bad_ob[ores_off + 28u64] = 2u8
+    mwgn_t_patch_crc(mut bad_ob)
+    assert mwgn_t_is_err(mwgn_verify(bad_ob.view_of()), .InvalidRecord)
+
+    let bad_op: Vec<u8> = mwgn_t_clone_bytes(orig.view_of())
+    bad_op[ores_off + 30u64] = 1u8
+    mwgn_t_patch_crc(mut bad_op)
+    assert mwgn_t_is_err(mwgn_verify(bad_op.view_of()), .InvalidRecord)
+
+    // Invalid structure booleans.
+    let bad_sa: Vec<u8> = mwgn_t_clone_bytes(orig.view_of())
+    bad_sa[structs_off + 38u64] = 2u8
+    mwgn_t_patch_crc(mut bad_sa)
+    assert mwgn_t_is_err(mwgn_verify(bad_sa.view_of()), .InvalidRecord)
+    assert mwgn_read_structure(bad_sa.view_of(), 0u32).is_none()
+
+    let bad_ss: Vec<u8> = mwgn_t_clone_bytes(orig.view_of())
+    bad_ss[structs_off + 39u64] = 9u8
+    mwgn_t_patch_crc(mut bad_ss)
+    assert mwgn_t_is_err(mwgn_verify(bad_ss.view_of()), .InvalidRecord)
+
+    // Swapping records 0 and 1 in each table yields `.Err(.Unsorted)`.
+    let swap_specs_off: [u64; 4] = [dims_off, biomes_off, ores_off, structs_off]
+    let swap_specs_str: [u64; 4] = [48u64, 56u64, 32u64, 40u64]
+    let ti: u64 = 0u64
+    while ti < 4u64 {
+        let sw: Vec<u8> = mwgn_t_clone_bytes(orig.view_of())
+        let base: u64 = swap_specs_off[ti]
+        let st: u64 = swap_specs_str[ti]
+        let k: u64 = 0u64
+        while k < st {
+            let tmp: u8 = sw[base + k]
+            sw[base + k] = sw[base + st + k]
+            sw[base + st + k] = tmp
+            k += 1u64
+        }
+        mwgn_t_patch_crc(mut sw)
+        assert mwgn_t_is_err(mwgn_verify(sw.view_of()), .Unsorted)
+        ti += 1u64
+    }
+}
+
+test "mwgn_fuzz_128_roundtrip_and_untrusted_bytes" {
+    let rng: u64 = MWGN_T_SEED
+    let case_i: u64 = 0u64
+    while case_i < 128u64 {
+        let dn: u64 = mwgn_t_next(mut rng) % 6u64
+        let bn: u64 = mwgn_t_next(mut rng) % 6u64
+        let on: u64 = mwgn_t_next(mut rng) % 6u64
+        let sn: u64 = mwgn_t_next(mut rng) % 6u64
+
+        let dims: Vec<content.DimensionDef> = Vec.with_capacity<content.DimensionDef>(dn)
+        let i: u64 = 0u64
+        while i < dn {
+            let scale_sel: u64 = mwgn_t_next(mut rng) & 7u64
+            let scale: f64 = if scale_sel == 0u64 {
+                std.f64.from_bits(0x8000_0000_0000_0000u64)
+            } else if scale_sel == 1u64 {
+                std.f64.from_bits(0x7FF8_0000_0000_0000u64 | (mwgn_t_next(mut rng) & 0xFFFFu64))
+            } else {
+                std.f64.from_bits(mwgn_t_next(mut rng))
+            }
+            dims.push(content.DimensionDef {
+                id_hash: if (mwgn_t_next(mut rng) & 3u64) == 0u64 { 0u64 } else { mwgn_t_next(mut rng) },
+                name_off: (mwgn_t_next(mut rng) & 0xFFFF_FFFFu64).to_u32(),
+                name_len: (mwgn_t_next(mut rng) & 0xFFFF_FFFFu64).to_u32(),
+                min_y: (mwgn_t_next(mut rng) & 0xFFFF_FFFFu64).to_u32().to_i32(),
+                height: (mwgn_t_next(mut rng) & 0xFFFF_FFFFu64).to_u32(),
+                coord_scale: scale,
+                fixed_time: mwgn_t_next(mut rng).to_i64(),
+                flags: (mwgn_t_next(mut rng) & 0xFFFF_FFFFu64).to_u32(),
+            })
+            i += 1u64
+        }
+
+        let biomes: Vec<noise.BiomeTarget> = Vec.with_capacity<noise.BiomeTarget>(bn)
+        i = 0u64
+        while i < bn {
+            biomes.push(noise.BiomeTarget {
+                range: noise.ClimateRange {
+                    temp: mwgn_t_rand_span(mut rng),
+                    humid: mwgn_t_rand_span(mut rng),
+                    cont: mwgn_t_rand_span(mut rng),
+                    erosion: mwgn_t_rand_span(mut rng),
+                    depth: mwgn_t_rand_span(mut rng),
+                    weird: mwgn_t_rand_span(mut rng),
+                    offset: (mwgn_t_next(mut rng) & 0xFFFF_FFFFu64).to_u32().to_i32(),
+                },
+                biome_id: (mwgn_t_next(mut rng) & 0xFFFFu64).to_u16(),
+            })
+            i += 1u64
+        }
+
+        let ores: Vec<OreRule> = Vec.with_capacity<OreRule>(on)
+        i = 0u64
+        while i < on {
+            ores.push(OreRule {
+                block_state: (mwgn_t_next(mut rng) & 0xFFFF_FFFFu64).to_u32(),
+                replace_state: (mwgn_t_next(mut rng) & 0xFFFF_FFFFu64).to_u32(),
+                min_y: mwgn_t_rand_anchor(mut rng),
+                max_y: mwgn_t_rand_anchor(mut rng),
+                count_per_chunk: (mwgn_t_next(mut rng) & 0xFFu64).to_u8(),
+                vein_size: (mwgn_t_next(mut rng) & 0xFFu64).to_u8(),
+                triangle_peak: (mwgn_t_next(mut rng) & 1u64) != 0u64,
+                biome_filter: (mwgn_t_next(mut rng) & 0xFFFF_FFFFu64).to_u32().to_i32(),
+                salt: mwgn_t_next(mut rng),
+            })
+            i += 1u64
+        }
+
+        let structs: Vec<MwgnStructure> = Vec.with_capacity<MwgnStructure>(sn)
+        i = 0u64
+        while i < sn {
+            structs.push(MwgnStructure {
+                asset_hash: mwgn_t_next(mut rng),
+                arena_off: (mwgn_t_next(mut rng) & 0xFFFF_FFFFu64).to_u32(),
+                arena_len: (mwgn_t_next(mut rng) & 0xFFFF_FFFFu64).to_u32(),
+                spacing_chunks: (mwgn_t_next(mut rng) & 0xFFFF_FFFFu64).to_u32().to_i32(),
+                separation_chunks: (mwgn_t_next(mut rng) & 0xFFFF_FFFFu64).to_u32().to_i32(),
+                biome_filter: (mwgn_t_next(mut rng) & 0xFFFF_FFFFu64).to_u32().to_i32(),
+                y_offset: (mwgn_t_next(mut rng) & 0xFFFFu64).to_u16().to_i16(),
+                anchor_surface: (mwgn_t_next(mut rng) & 1u64) != 0u64,
+                skip_air: (mwgn_t_next(mut rng) & 1u64) != 0u64,
+                salt: mwgn_t_next(mut rng),
+            })
+            i += 1u64
+        }
+
+        let b1: MwgnBuilder = MwgnBuilder.new()
+        i = 0u64
+        while i < dn { b1.add_dim(dims[i]); i += 1u64 }
+        i = 0u64
+        while i < bn { b1.add_biome(biomes[i]); i += 1u64 }
+        i = 0u64
+        while i < on { b1.add_ore(ores[i]); i += 1u64 }
+        i = 0u64
+        while i < sn { b1.add_structure(structs[i]); i += 1u64 }
+        let r1: Vec<u8> = b1.finish()
+
+        let pd: Vec<u64> = mwgn_t_shuffle_indices(dn, mut rng)
+        let pb: Vec<u64> = mwgn_t_shuffle_indices(bn, mut rng)
+        let po: Vec<u64> = mwgn_t_shuffle_indices(on, mut rng)
+        let ps: Vec<u64> = mwgn_t_shuffle_indices(sn, mut rng)
+        let b2: MwgnBuilder = MwgnBuilder.new()
+        i = 0u64
+        while i < dn { b2.add_dim(dims[pd[i]]); i += 1u64 }
+        i = 0u64
+        while i < bn { b2.add_biome(biomes[pb[i]]); i += 1u64 }
+        i = 0u64
+        while i < on { b2.add_ore(ores[po[i]]); i += 1u64 }
+        i = 0u64
+        while i < sn { b2.add_structure(structs[ps[i]]); i += 1u64 }
+        let r2: Vec<u8> = b2.finish()
+
+        assert std.bytes.eq(r1.view_of(), r2.view_of())
+        assert mwgn_verify(r1.view_of()).is_ok()
+        let v: [u8] = r1.view_of()
+        let c: MwgnCounts = match mwgn_count(v) {
+            .Some(x) => x,
+            .None => {
+                assert false
+                MwgnCounts { dims: 0u32, biomes: 0u32, ores: 0u32, structures: 0u32 }
+            }
+        }
+        assert c.dims == dn.to_u32() && c.biomes == bn.to_u32()
+        assert c.ores == on.to_u32() && c.structures == sn.to_u32()
+
+        // Re-encode decoded output and verify byte equality + exact dim round-trip.
+        let b3: MwgnBuilder = MwgnBuilder.new()
+        let di: u32 = 0u32
+        while di < c.dims {
+            if mwgn_read_dim(v, di) is .Some(d) {
+                assert mwgn_t_dim_eq(d, d)
+                b3.add_dim(d)
+            } else {
+                assert false
+            }
+            di += 1u32
+        }
+        let bi: u32 = 0u32
+        while bi < c.biomes {
+            if mwgn_read_biome(v, bi) is .Some(bm) { b3.add_biome(bm) } else { assert false }
+            bi += 1u32
+        }
+        let oi: u32 = 0u32
+        while oi < c.ores {
+            if mwgn_read_ore(v, oi) is .Some(o) { b3.add_ore(o) } else { assert false }
+            oi += 1u32
+        }
+        let si: u32 = 0u32
+        while si < c.structures {
+            if mwgn_read_structure(v, si) is .Some(s) { b3.add_structure(s) } else { assert false }
+            si += 1u32
+        }
+        let r3: Vec<u8> = b3.finish()
+        assert std.bytes.eq(v, r3.view_of())
+
+        // Untrusted mutated buffer fuzz (must never trap and must keep verify/count consistent).
+        let fuzz_len: u64 = mwgn_t_next(mut rng) % 320u64
+        let raw: Vec<u8> = Vec.filled<u8>(fuzz_len, 0u8)
+        let fi: u64 = 0u64
+        while fi < fuzz_len {
+            raw[fi] = (mwgn_t_next(mut rng) & 0xFFu64).to_u8()
+            fi += 1u64
+        }
+        if fuzz_len >= MWGN_MIN_BYTES && (case_i & 1u64) == 0u64 {
+            let sl = raw.items.slice_mut(0u64, fuzz_len)
+            wire.put_u32_le(mut sl, 0u64, MWGN_MAGIC)
+            wire.put_u32_le(mut sl, 4u64, MWGN_VERSION)
+            wire.put_u32_le(mut sl, 24u64, 0u32)
+            wire.put_u32_le(mut sl, 28u64, 0u32)
+            if (case_i & 3u64) == 0u64 {
+                mwgn_t_patch_crc(mut raw)
+            }
+        }
+        let fv: [u8] = raw.view_of()
+        let ok: bool = mwgn_verify(fv).is_ok()
+        let cnt_opt: Option<MwgnCounts> = mwgn_count(fv)
+        if ok {
+            if cnt_opt is .Some(fc) {
+                let exp: u64 = MWGN_MIN_BYTES
+                    + fc.dims.to_u64() * MWGN_DIM_STRIDE
+                    + fc.biomes.to_u64() * MWGN_BIOME_STRIDE
+                    + fc.ores.to_u64() * MWGN_ORE_STRIDE
+                    + fc.structures.to_u64() * MWGN_STRUCTURE_STRIDE
+                assert fv.len() == exp
+                let qi: u32 = 0u32
+                while qi < fc.dims { assert mwgn_read_dim(fv, qi).is_some(); qi += 1u32 }
+                qi = 0u32
+                while qi < fc.biomes { assert mwgn_read_biome(fv, qi).is_some(); qi += 1u32 }
+                qi = 0u32
+                while qi < fc.ores { assert mwgn_read_ore(fv, qi).is_some(); qi += 1u32 }
+                qi = 0u32
+                while qi < fc.structures { assert mwgn_read_structure(fv, qi).is_some(); qi += 1u32 }
+            } else {
+                assert false
+            }
+        } else {
+            let _ = mwgn_header(fv)
+            let _ = mwgn_read_dim(fv, 0u32)
+            let _ = mwgn_read_biome(fv, 0u32)
+            let _ = mwgn_read_ore(fv, 0u32)
+            let _ = mwgn_read_structure(fv, 0u32)
+        }
+
+        case_i += 1u64
+    }
+    assert case_i == 128u64
+}
+
+test "mwgn_zero_alloc_budget_verify_and_reads" {
+    let valid: Vec<u8> = mwgn_t_build_sample()
+    let empty: Vec<u8> = MwgnBuilder.new().finish()
+    let tampered: Vec<u8> = mwgn_t_clone_bytes(valid.view_of())
+    tampered[valid.len() - 1u64] = tampered[valid.len() - 1u64] ^ 1u8
+    let bomb: Vec<u8> = MwgnBuilder.new().finish()
+    wire.put_u32_le(mut bomb.items.slice_mut(0u64, 36u64), 8u64, 0xFFFF_FFFFu32)
+    mwgn_t_patch_crc(mut bomb)
+
+    let score: u64 = mwgn_t_zero_alloc_probe(
+        valid.view_of(),
+        empty.view_of(),
+        tampered.view_of(),
+        bomb.view_of(),
+    )
+    assert score > 60u64
+}

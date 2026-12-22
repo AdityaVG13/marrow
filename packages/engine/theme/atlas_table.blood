@@ -1,0 +1,452 @@
+namespace theme
+
+// Canonical sorted GUI atlas table, normalized UV conversion, integer panel
+// centering, and exact integer progress-bar clipping helpers (Tier 0, caps: []).
+//
+// Replaces per-mod duplicated screen/sprite coordinate tables across ported
+// container screens (such as Ender IO, Mekanism, Refined Storage, and JEI).
+// All steady-state lookup and geometry helpers execute with zero heap allocations.
+
+/// Canonical static layout descriptor for a single container or mod GUI screen.
+/// Coordinates are in logical Minecraft GUI pixels relative to the screen's
+/// centered `(left_pos, top_pos)` origin.
+@derive(Copy, Eq)
+pub struct ScreenSpec {
+    /// Unique screen identifier within a `GuiAtlasTable`.
+    pub id: u16,
+    /// Hash key of the primary background texture sheet asset.
+    pub sheet_hash: u64,
+    /// Backing texture sheet width in texels.
+    pub sheet_w: u16,
+    /// Backing texture sheet height in texels.
+    pub sheet_h: u16,
+    /// Rendered panel width (`imageWidth`) in logical GUI pixels.
+    pub panel_w: u16,
+    /// Rendered panel height (`imageHeight`) in logical GUI pixels.
+    pub panel_h: u16,
+    /// Title label X offset relative to the panel's left edge.
+    pub title_x: i16,
+    /// Title label Y offset relative to the panel's top edge.
+    pub title_y: i16,
+    /// Player inventory label X offset relative to the panel's left edge.
+    pub inv_label_x: i16,
+    /// Player inventory label Y offset relative to the panel's top edge.
+    pub inv_label_y: i16,
+}
+
+/// Canonical rectangular sprite blit descriptor bound to a `ScreenSpec`.
+/// Destination offsets are relative to the screen's centered `(left_pos, top_pos)`
+/// origin; source coordinates and texture dimensions are in integer texels.
+@derive(Copy, Eq)
+pub struct SpriteBlit {
+    /// Unique sprite identifier within `screen_id`.
+    pub id: u16,
+    /// Identifier of the owning `ScreenSpec`.
+    pub screen_id: u16,
+    /// Caller-defined semantic sprite role tag (for example background, gauge, or icon).
+    pub kind: u8,
+    /// Destination X offset relative to the screen panel's left edge in logical pixels.
+    pub dst_x: i16,
+    /// Destination Y offset relative to the screen panel's top edge in logical pixels.
+    pub dst_y: i16,
+    /// Source left texel coordinate in the backing texture.
+    pub src_u: u16,
+    /// Source top texel coordinate in the backing texture.
+    pub src_v: u16,
+    /// Blit width in texels and logical pixels.
+    pub w: u16,
+    /// Blit height in texels and logical pixels.
+    pub h: u16,
+    /// Backing texture width in texels (used to normalize `src_u` and `w`).
+    pub tex_w: u16,
+    /// Backing texture height in texels (used to normalize `src_v` and `h`).
+    pub tex_h: u16,
+}
+
+/// Direction in which a progress bar, flame, or gauge sprite expands as `ratio`
+/// grows from `0.0` (empty) to `1.0` (full).
+@derive(Copy, Eq)
+pub enum FillDir {
+    /// Unmasks from the left edge rightward (for example a furnace smelting arrow).
+    LeftToRight,
+    /// Unmasks from the right edge leftward, anchored to the right edge of the sprite.
+    RightToLeft,
+    /// Unmasks from the bottom edge upward (for example a furnace flame or energy bar).
+    BottomToTop,
+    /// Unmasks from the top edge downward, anchored to the top edge of the sprite.
+    TopToBottom,
+}
+
+/// Canonical sorted GUI atlas table storing screens and sprite blits for
+/// zero-allocation binary-search lookup.
+///
+/// Screens are kept sorted by `id` ascending with unique IDs. Sprites are kept
+/// sorted by `(screen_id, id)` ascending with unique `(screen_id, id)` pairs so
+/// every screen's sprites occupy one contiguous slice range `[start, end)`.
+/// Call `GuiAtlasTable.canonicalize` after mutating `screens` or `sprites` directly.
+@derive(Eq)
+pub struct GuiAtlasTable {
+    /// Screens sorted by `id` ascending.
+    pub screens: Vec<ScreenSpec>,
+    /// Sprite blits sorted by `(screen_id, id)` ascending.
+    pub sprites: Vec<SpriteBlit>,
+}
+
+/// Packs `(screen_id, id)` into a single order-preserving `u32` composite key.
+priv fn at_sprite_key(screen_id: u16, id: u16) -> u32 {
+    (screen_id.to_u32() << 16u32) | id.to_u32()
+}
+
+/// Returns the first index `i` in `screens` with `screens[i].id >= id`.
+priv fn at_screen_lower_bound(screens: [ScreenSpec], id: u16) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = screens.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if screens[mid].id < id {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// Returns the first index `i` in `sprites` whose `(screen_id, id)` key is `>= target`.
+priv fn at_sprite_lower_bound(sprites: [SpriteBlit], target: u32) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = sprites.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let k: u32 = at_sprite_key(sprites[mid].screen_id, sprites[mid].id)
+        if k < target {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// Sorts `screens` stably by `id` ascending and keeps the last entry for duplicate IDs.
+priv fn at_canonicalize_screens(mut screens: Vec<ScreenSpec>) {
+    let n: u64 = screens.len()
+    if n <= 1u64 {
+        return
+    }
+    screens.sort_by(|a: ScreenSpec, b: ScreenSpec| -> Ordering {
+        if a.id < b.id {
+            Ordering.Less
+        } else if a.id > b.id {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    })
+    let write: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let cur: ScreenSpec = screens[i]
+        if i + 1u64 == n || screens[i + 1u64].id != cur.id {
+            if write != i {
+                screens[write] = cur
+            }
+            write += 1u64
+        }
+        i += 1u64
+    }
+    screens.truncate(write)
+}
+
+/// Sorts `sprites` stably by `(screen_id, id)` ascending and keeps the last entry for duplicates.
+priv fn at_canonicalize_sprites(mut sprites: Vec<SpriteBlit>) {
+    let n: u64 = sprites.len()
+    if n <= 1u64 {
+        return
+    }
+    sprites.sort_by(|a: SpriteBlit, b: SpriteBlit| -> Ordering {
+        let ka: u32 = at_sprite_key(a.screen_id, a.id)
+        let kb: u32 = at_sprite_key(b.screen_id, b.id)
+        if ka < kb {
+            Ordering.Less
+        } else if ka > kb {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    })
+    let write: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let cur: SpriteBlit = sprites[i]
+        let cur_k: u32 = at_sprite_key(cur.screen_id, cur.id)
+        if i + 1u64 == n || at_sprite_key(sprites[i + 1u64].screen_id, sprites[i + 1u64].id) != cur_k {
+            if write != i {
+                sprites[write] = cur
+            }
+            write += 1u64
+        }
+        i += 1u64
+    }
+    sprites.truncate(write)
+}
+
+/// Returns the clamped integer pixel fill length `floor(clamp(ratio, 0, 1) * extent)`.
+/// `NaN`, `-0.0`, and negative values map to `0`; values `>= 1.0` (including `+inf`) map to `extent`.
+priv fn at_fill_px(extent: u16, ratio: f32) -> u16 {
+    if extent == 0u16 || !(ratio > 0.0f32) {
+        return 0u16
+    }
+    if ratio >= 1.0f32 {
+        return extent
+    }
+    let scaled: f32 = ratio * extent.to_u32().to_f32()
+    let px: u16 = scaled.to_u16()
+    if px > extent { extent } else { px }
+}
+
+/// Adds an unsigned offset `delta` to `base`, saturating at `32767i16`.
+priv fn at_add_i16_u16_sat(base: i16, delta: u16) -> i16 {
+    let sum: i32 = base.to_i32() + delta.to_i32()
+    if sum > 32767i32 { 32767i16 } else { sum.to_i16() }
+}
+
+/// Adds `delta` to `base`, saturating at `65535u16`.
+priv fn at_add_u16_sat(base: u16, delta: u16) -> u16 {
+    let sum: u32 = base.to_u32() + delta.to_u32()
+    if sum > 65535u32 { 65535u16 } else { sum.to_u16() }
+}
+
+/// Returns an empty `GuiAtlasTable`.
+pub fn GuiAtlasTable.new() -> GuiAtlasTable {
+    GuiAtlasTable {
+        screens: Vec.new<ScreenSpec>(),
+        sprites: Vec.new<SpriteBlit>(),
+    }
+}
+
+/// Returns an empty `GuiAtlasTable` with preallocated backing capacity.
+pub fn GuiAtlasTable.with_capacity(screen_cap: u64, sprite_cap: u64) -> GuiAtlasTable {
+    GuiAtlasTable {
+        screens: Vec.with_capacity<ScreenSpec>(screen_cap),
+        sprites: Vec.with_capacity<SpriteBlit>(sprite_cap),
+    }
+}
+
+/// Builds a canonicalized `GuiAtlasTable` from owned vectors (sorted ascending with
+/// last-writer-wins deduplication on `ScreenSpec.id` and `(SpriteBlit.screen_id, SpriteBlit.id)`).
+pub fn GuiAtlasTable.from_vecs(move screens: Vec<ScreenSpec>, move sprites: Vec<SpriteBlit>) -> GuiAtlasTable {
+    let table: GuiAtlasTable = GuiAtlasTable {
+        screens: move screens,
+        sprites: move sprites,
+    }
+    GuiAtlasTable.canonicalize(mut table)
+    table
+}
+
+/// Builds a canonicalized `GuiAtlasTable` by copying unsorted slices (sorted ascending with
+/// last-writer-wins deduplication on `ScreenSpec.id` and `(SpriteBlit.screen_id, SpriteBlit.id)`).
+pub fn GuiAtlasTable.from_slices(screens: [ScreenSpec], sprites: [SpriteBlit]) -> GuiAtlasTable {
+    let sv: Vec<ScreenSpec> = Vec.with_capacity<ScreenSpec>(screens.len())
+    let i: u64 = 0u64
+    while i < screens.len() {
+        sv.push(screens[i])
+        i += 1u64
+    }
+    let bv: Vec<SpriteBlit> = Vec.with_capacity<SpriteBlit>(sprites.len())
+    i = 0u64
+    while i < sprites.len() {
+        bv.push(sprites[i])
+        i += 1u64
+    }
+    GuiAtlasTable.from_vecs(move sv, move bv)
+}
+
+/// Restores canonical sorted order and removes duplicate keys (last entry wins) in place.
+pub fn GuiAtlasTable.canonicalize(mut table: GuiAtlasTable) {
+    at_canonicalize_screens(mut table.screens)
+    at_canonicalize_sprites(mut table.sprites)
+}
+
+/// Removes all screens and sprites while retaining allocated capacity.
+pub fn GuiAtlasTable.clear(mut table: GuiAtlasTable) {
+    table.screens.clear()
+    table.sprites.clear()
+}
+
+/// Returns the number of screens stored in `table`.
+pub fn GuiAtlasTable.screen_count(table: GuiAtlasTable) -> u64 {
+    table.screens.len()
+}
+
+/// Returns the number of sprites stored in `table`.
+pub fn GuiAtlasTable.sprite_count(table: GuiAtlasTable) -> u64 {
+    table.sprites.len()
+}
+
+/// Returns `true` when `table` contains neither screens nor sprites.
+pub fn GuiAtlasTable.is_empty(table: GuiAtlasTable) -> bool {
+    table.screens.len() == 0u64 && table.sprites.len() == 0u64
+}
+
+/// Inserts or replaces `spec` in `table`, preserving ascending `id` order.
+pub fn GuiAtlasTable.insert_screen(mut table: GuiAtlasTable, spec: ScreenSpec) {
+    let pos: u64 = at_screen_lower_bound(table.screens, spec.id)
+    if pos < table.screens.len() && table.screens[pos].id == spec.id {
+        table.screens[pos] = spec
+        return
+    }
+    table.screens.push(spec)
+    let i: u64 = table.screens.len() - 1u64
+    while i > pos {
+        table.screens[i] = table.screens[i - 1u64]
+        i -= 1u64
+    }
+    table.screens[pos] = spec
+}
+
+/// Inserts or replaces `blit` in `table`, preserving ascending `(screen_id, id)` order.
+pub fn GuiAtlasTable.insert_sprite(mut table: GuiAtlasTable, blit: SpriteBlit) {
+    let key: u32 = at_sprite_key(blit.screen_id, blit.id)
+    let pos: u64 = at_sprite_lower_bound(table.sprites, key)
+    if pos < table.sprites.len() {
+        let cur: SpriteBlit = table.sprites[pos]
+        if at_sprite_key(cur.screen_id, cur.id) == key {
+            table.sprites[pos] = blit
+            return
+        }
+    }
+    table.sprites.push(blit)
+    let i: u64 = table.sprites.len() - 1u64
+    while i > pos {
+        table.sprites[i] = table.sprites[i - 1u64]
+        i -= 1u64
+    }
+    table.sprites[pos] = blit
+}
+
+/// Returns the screen at canonical index `idx`, or `.None` when out of bounds.
+pub fn GuiAtlasTable.screen_at(table: GuiAtlasTable, idx: u64) -> Option<ScreenSpec> {
+    if idx < table.screens.len() {
+        .Some(table.screens[idx])
+    } else {
+        .None
+    }
+}
+
+/// Returns the sprite at canonical index `idx`, or `.None` when out of bounds.
+pub fn GuiAtlasTable.sprite_at(table: GuiAtlasTable, idx: u64) -> Option<SpriteBlit> {
+    if idx < table.sprites.len() {
+        .Some(table.sprites[idx])
+    } else {
+        .None
+    }
+}
+
+/// Binary-searches `table` for the `ScreenSpec` matching `id`. Zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn GuiAtlasTable.find_screen(table: GuiAtlasTable, id: u16) -> Option<ScreenSpec> {
+    let pos: u64 = at_screen_lower_bound(table.screens, id)
+    if pos < table.screens.len() && table.screens[pos].id == id {
+        .Some(table.screens[pos])
+    } else {
+        .None
+    }
+}
+
+/// Binary-searches `table` for the `SpriteBlit` matching `(screen_id, id)`. Zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn GuiAtlasTable.find_sprite(table: GuiAtlasTable, screen_id: u16, id: u16) -> Option<SpriteBlit> {
+    let key: u32 = at_sprite_key(screen_id, id)
+    let pos: u64 = at_sprite_lower_bound(table.sprites, key)
+    if pos < table.sprites.len() {
+        let cur: SpriteBlit = table.sprites[pos]
+        if at_sprite_key(cur.screen_id, cur.id) == key {
+            return .Some(cur)
+        }
+    }
+    .None
+}
+
+/// Returns the half-open slice range `(start, end)` inside `table.sprites` holding all
+/// sprites belonging to `screen_id`, sorted by `id` ascending. Returns `(0, 0)` when
+/// `screen_id` has no sprites. Zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn GuiAtlasTable.sprites_for_screen(table: GuiAtlasTable, screen_id: u16) -> (u64, u64) {
+    let n: u64 = table.sprites.len()
+    let start: u64 = at_sprite_lower_bound(table.sprites, at_sprite_key(screen_id, 0u16))
+    if start >= n || table.sprites[start].screen_id != screen_id {
+        return (0u64, 0u64)
+    }
+    let lo: u64 = start + 1u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if table.sprites[mid].screen_id == screen_id {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    (start, lo)
+}
+
+/// Converts `b`'s integer texel rectangle into normalized `(u0, v0, u1, v1)` coordinates.
+/// Returns `(0.0, 0.0, 0.0, 0.0)` whenever `b.tex_w == 0` or `b.tex_h == 0` so division by
+/// zero never occurs. Uses `u32` addition so `src_u + w` and `src_v + h` cannot overflow.
+@budget(max_heap_allocs: 0)
+pub fn sprite_uv_norm(b: SpriteBlit) -> (f32, f32, f32, f32) {
+    if b.tex_w == 0u16 || b.tex_h == 0u16 {
+        return (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    }
+    let tw: f32 = b.tex_w.to_u32().to_f32()
+    let th: f32 = b.tex_h.to_u32().to_f32()
+    let u0: f32 = b.src_u.to_u32().to_f32() / tw
+    let v0: f32 = b.src_v.to_u32().to_f32() / th
+    let u1: f32 = (b.src_u.to_u32() + b.w.to_u32()).to_f32() / tw
+    let v1: f32 = (b.src_v.to_u32() + b.h.to_u32()).to_f32() / th
+    (u0, v0, u1, v1)
+}
+
+/// Computes the canonical centered `(left_pos, top_pos)` origin for a container panel
+/// inside a logical GUI viewport (`(vp - panel) / 2`), clamped to `>= 0` on each axis
+/// when the viewport is smaller than the panel. Uses `i64` subtraction to avoid overflow.
+@budget(max_heap_allocs: 0)
+pub fn center_panel_px(vp_w: i32, vp_h: i32, panel_w: u16, panel_h: u16) -> (i32, i32) {
+    let dx: i64 = vp_w.to_i64() - panel_w.to_i64()
+    let dy: i64 = vp_h.to_i64() - panel_h.to_i64()
+    let x: i32 = if dx > 0i64 { (dx / 2i64).to_i32() } else { 0i32 }
+    let y: i32 = if dy > 0i64 { (dy / 2i64).to_i32() } else { 0i32 }
+    (x, y)
+}
+
+/// Computes the clipped `(dst_x, dst_y, src_u, src_v, w, h)` integer rectangle for a
+/// progress sprite filled to `ratio` in direction `dir`.
+///
+/// The filled span is `floor(clamp(ratio, 0.0, 1.0) * extent)` (matching integer vanilla
+/// Minecraft furnace flame, arrow, and energy bar clipping). `NaN`, `-0.0`, and negative
+/// ratios clamp to `0`; ratios `>= 1.0` (including `+inf`) clamp to the full span.
+/// Shifted origin coordinates saturate rather than overflowing `i16` or `u16`.
+@budget(max_heap_allocs: 0)
+pub fn progress_fill_rect(b: SpriteBlit, ratio: f32, dir: FillDir) -> (i16, i16, u16, u16, u16, u16) {
+    match dir {
+        .LeftToRight => {
+            let filled: u16 = at_fill_px(b.w, ratio)
+            (b.dst_x, b.dst_y, b.src_u, b.src_v, filled, b.h)
+        },
+        .RightToLeft => {
+            let filled: u16 = at_fill_px(b.w, ratio)
+            let skip: u16 = b.w - filled
+            (at_add_i16_u16_sat(b.dst_x, skip), b.dst_y, at_add_u16_sat(b.src_u, skip), b.src_v, filled, b.h)
+        },
+        .BottomToTop => {
+            let filled: u16 = at_fill_px(b.h, ratio)
+            let skip: u16 = b.h - filled
+            (b.dst_x, at_add_i16_u16_sat(b.dst_y, skip), b.src_u, at_add_u16_sat(b.src_v, skip), b.w, filled)
+        },
+        .TopToBottom => {
+            let filled: u16 = at_fill_px(b.h, ratio)
+            (b.dst_x, b.dst_y, b.src_u, b.src_v, b.w, filled)
+        },
+    }
+}

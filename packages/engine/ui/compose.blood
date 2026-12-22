@@ -150,6 +150,13 @@ priv fn measure_rich_width_ctx(ctx: UiContext, rich: str, default_rgba: u32, sca
     max_w
 }
 
+/// Measures the maximum single-line width of legacy-formatted rich text `rich` at
+/// `scale` using the active per-context `ctx.glyph_advances` table (accounting for
+/// bold `§l` widening).
+pub fn measure_rich_text_ctx(ctx: UiContext, rich: str, scale: f32) -> f32 {
+    measure_rich_width_ctx(ctx, rich, COLOR_WHITE, scale)
+}
+
 priv fn measure_rich_width(rich: str, default_rgba: u32, scale: f32) -> f32 {
     if !(scale > 0.0f32) || !std.f32.is_finite(scale) {
         return 0.0f32
@@ -589,6 +596,138 @@ pub fn draw_nine_slice(mut ctx: UiContext, sprite_id: u32, r: marrow.Rect, tint:
             },
         )
         i += 1u64
+    }
+}
+
+/// Draws a pixel-snapped 9-slice sprite from `uKit` into `r`, skipping emission
+/// completely when `r` does not intersect the active scissor clip (`ctx.current_clip`).
+///
+/// Delegates to `draw_nine_slice` whenever both axes fit their uncollapsed borders,
+/// and splits collapsed axes on whole logical pixels so narrow rectangles never emit
+/// fractional quads. Strictly zero heap allocations when the active layer buffer has
+/// headroom.
+pub fn draw_nine_slice_snapped(mut ctx: UiContext, sprite_id: u32, r: marrow.Rect, tint: u32) {
+    if !is_valid_rect(r) || (tint & 0xFFu32) == 0u32 {
+        return
+    }
+    let sr: marrow.Rect = snap_rect(r)
+    if !(sr.w > 0.0f32) || !(sr.h > 0.0f32) || !rect_visible(ctx, sr) {
+        return
+    }
+    let ns: theme.NineSlice = theme.sprite_slice(sprite_id)
+    if ns.w == 0u16 || ns.h == 0u16 {
+        return
+    }
+    let sw: u32 = ns.w.to_u32()
+    let sh: u32 = ns.h.to_u32()
+    let sl: u32 = ns.left.to_u32()
+    let sr_in: u32 = ns.right.to_u32()
+    let st: u32 = ns.top.to_u32()
+    let sb: u32 = ns.bottom.to_u32()
+    if sl + sr_in > sw {
+        let sum_x: u32 = sl + sr_in
+        sl = (sl * sw) / sum_x
+        sr_in = sw - sl
+    }
+    if st + sb > sh {
+        let sum_y: u32 = st + sb
+        st = (st * sh) / sum_y
+        sb = sh - st
+    }
+    let sum_x_f: f32 = (sl + sr_in).to_f32()
+    let sum_y_f: f32 = (st + sb).to_f32()
+    if sr.w >= sum_x_f && sr.h >= sum_y_f {
+        draw_nine_slice(mut ctx, sprite_id, sr, tint)
+        return
+    }
+    let collapsed_x: bool = sr.w < sum_x_f
+    let collapsed_y: bool = sr.h < sum_y_f
+    let dl: f32 = if collapsed_x && sl + sr_in > 0u32 {
+        let rw_u: u32 = std.f32.round(sr.w).to_u32()
+        let sum_x: u32 = sl + sr_in
+        let left_u: u32 = (rw_u * sl + sum_x / 2u32) / sum_x
+        (if left_u > rw_u { rw_u } else { left_u }).to_f32()
+    } else {
+        sl.to_f32()
+    }
+    let dr: f32 = if collapsed_x { sr.w - dl } else { sr_in.to_f32() }
+    let dt: f32 = if collapsed_y && st + sb > 0u32 {
+        let rh_u: u32 = std.f32.round(sr.h).to_u32()
+        let sum_y: u32 = st + sb
+        let top_u: u32 = (rh_u * st + sum_y / 2u32) / sum_y
+        (if top_u > rh_u { rh_u } else { top_u }).to_f32()
+    } else {
+        st.to_f32()
+    }
+    let db: f32 = if collapsed_y { sr.h - dt } else { sb.to_f32() }
+
+    let x0: f32 = sr.x
+    let x3: f32 = sr.x + sr.w
+    let x1: f32 = min_f32(max_f32(x0 + dl, x0), x3)
+    let x2: f32 = if collapsed_x { x1 } else { max_f32(min_f32(x3 - dr, x3), x1) }
+    let y0: f32 = sr.y
+    let y3: f32 = sr.y + sr.h
+    let y1: f32 = min_f32(max_f32(y0 + dt, y0), y3)
+    let y2: f32 = if collapsed_y { y1 } else { max_f32(min_f32(y3 - db, y3), y1) }
+    let xs: [f32; 4] = [x0, x1, x2, x3]
+    let ys: [f32; 4] = [y0, y1, y2, y3]
+
+    let sx: u32 = ns.x.to_u32()
+    let sy: u32 = ns.y.to_u32()
+    let us: [u16; 4] = [
+        norm_uv_u16(sx, theme.ATLAS_DIM),
+        norm_uv_u16(sx + sl, theme.ATLAS_DIM),
+        norm_uv_u16(sx + sw - sr_in, theme.ATLAS_DIM),
+        norm_uv_u16(sx + sw, theme.ATLAS_DIM),
+    ]
+    let vs: [u16; 4] = [
+        norm_uv_u16(sy, theme.ATLAS_DIM),
+        norm_uv_u16(sy + st, theme.ATLAS_DIM),
+        norm_uv_u16(sy + sh - sb, theme.ATLAS_DIM),
+        norm_uv_u16(sy + sh, theme.ATLAS_DIM),
+    ]
+    let packed: u32 = pack_rgba_le(tint)
+    let row: u64 = 0u64
+    while row < 3u64 {
+        let qy: f32 = ys[row]
+        let qh: f32 = ys[row + 1u64] - qy
+        if qh > 0.0f32 {
+            let col: u64 = 0u64
+            while col < 3u64 {
+                let qx: f32 = xs[col]
+                let qw: f32 = xs[col + 1u64] - qx
+                if qw > 0.0f32 {
+                    let qr: marrow.Rect = marrow.Rect { x: qx, y: qy, w: qw, h: qh }
+                    if rect_visible(ctx, qr) {
+                        emit_inst(
+                            mut ctx,
+                            UiInstance {
+                                x: qx
+                                y: qy
+                                w: qw
+                                h: qh
+                                u0: us[col]
+                                v0: vs[row]
+                                u1: us[col + 1u64]
+                                v1: vs[row + 1u64]
+                                rgba: packed
+                                radius_px: 0u8
+                                border_px: 0u8
+                                clip_idx: ctx.current_clip
+                                flags: FLAG_KIT_TEX
+                                rgba1: 0u32
+                                aux0: ns.left
+                                aux1: ns.top
+                                aux2: ns.right
+                                aux3: ns.bottom
+                            },
+                        )
+                    }
+                }
+                col += 1u64
+            }
+        }
+        row += 1u64
     }
 }
 
@@ -1289,7 +1428,12 @@ pub fn end_tooltip(mut ctx: UiContext) {
     }
 
     push_layer(mut ctx, LAYER_TOOLTIP)
-    draw_nine_slice(mut ctx, theme.SPR_TOOLTIP, tr, COLOR_WHITE)
+    let tok: theme.ThemeTokens = ctx.active_tokens
+    let tt_spr: u32 = if !tok.use_bevels { theme.SPR_TOOLTIP_DARK } else { theme.SPR_TOOLTIP }
+    draw_nine_slice(mut ctx, tt_spr, tr, COLOR_WHITE)
+    if theme_is_high_contrast(tok) {
+        rect_border(mut ctx, tr, tok.tooltip_border_top, 0u8, 1u8)
+    }
     let ty: f32 = tr.y + TOOLTIP_PAD_Y
     let li: u64 = 0u64
     while li < n {

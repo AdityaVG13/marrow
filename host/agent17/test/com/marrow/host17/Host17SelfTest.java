@@ -1007,7 +1007,7 @@ public final class Host17SelfTest {
         ad.onFrameBegin(null);
         ad.onFrameEnd(null);
         check(rt.frame.getLong(OFF_FRAME_INDEX) == 1L, "frame index incremented");
-        check(mb.pollCalls == 1, "pollControl called in agent mode");
+        check(mb.pollCalls == 0, "pollControl deferred from onFrameBegin to HOOK_HUD_2D");
         rt.shutdown();
     }
 }

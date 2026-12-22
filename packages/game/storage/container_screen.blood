@@ -1,0 +1,2125 @@
+namespace storage
+
+// Canonical authoritative `ContainerScreen` and `SlotGroup` transaction engine shared by
+// all ported mods (`LaserIO`, `JEI`, `RS2`, `Ender IO`, and `Mekanism`).
+//
+// Reuses `player_inv.blood`'s `MirrorSlot` stack rules and `apply_container_click` solver while
+// adding per-player session scoping, revision and reach gating, `meta_id: u32` preservation,
+// `SlotKind` semantics (`MachineOutput` take-only, `GhostFilter` zero-mass templates),
+// per-slot `max_stack_override` and `allowed_tag_hash` checks, priority-ordered `QuickMoveRule`
+// routing, stateful `QuickCraft` drag-split, atomic JEI `[+]` recipe transfer, and exact
+// `(item_hash, meta_id)` mass conservation accounting.
+
+/// Squared vanilla container interaction reach (`8.0 * 8.0 = 64.0`) from block center.
+pub const CONTAINER_REACH_DIST_SQ: f64 = 64.0f64
+
+/// Maximum number of slots supported by a single `ContainerSession` (`u16` index space).
+pub const CONTAINER_MAX_SLOTS: u64 = 65535u64
+
+/// Vanilla `SlotAction.SwapHotbar` parameter selecting the player offhand slot (`F` key).
+pub const CONTAINER_SWAP_OFFHAND_PARAM: i32 = 40i32
+
+/// `SlotAction.QuickCraft` parameter beginning a left-button even-split drag.
+pub const QUICK_CRAFT_BEGIN_LEFT: i32 = 0i32
+
+/// `SlotAction.QuickCraft` parameter adding `slot_id` to an active left-button even-split drag.
+pub const QUICK_CRAFT_ADD_LEFT: i32 = 1i32
+
+/// `SlotAction.QuickCraft` parameter committing an active left-button even-split drag.
+pub const QUICK_CRAFT_END_LEFT: i32 = 2i32
+
+/// `SlotAction.QuickCraft` parameter beginning a right-button single-item-per-slot drag.
+pub const QUICK_CRAFT_BEGIN_RIGHT: i32 = 4i32
+
+/// `SlotAction.QuickCraft` parameter adding `slot_id` to an active right-button single-item drag.
+pub const QUICK_CRAFT_ADD_RIGHT: i32 = 5i32
+
+/// `SlotAction.QuickCraft` parameter committing an active right-button single-item drag.
+pub const QUICK_CRAFT_END_RIGHT: i32 = 6i32
+
+/// `SlotAction.QuickCraft` parameter beginning a creative middle-button full-stack clone drag.
+pub const QUICK_CRAFT_BEGIN_CLONE: i32 = 8i32
+
+/// `SlotAction.QuickCraft` parameter adding `slot_id` to an active creative clone drag.
+pub const QUICK_CRAFT_ADD_CLONE: i32 = 9i32
+
+/// `SlotAction.QuickCraft` parameter committing an active creative clone drag.
+pub const QUICK_CRAFT_END_CLONE: i32 = 10i32
+
+priv const CS_I32_MAX: i32 = 0x7FFF_FFFFi32
+priv const CS_U32_MAX: u32 = 0xFFFF_FFFFu32
+priv const CS_U32_MASK_U64: u64 = 0xFFFF_FFFFu64
+priv const CS_DRAG_HEADER_BEGIN: i32 = 0i32
+priv const CS_DRAG_HEADER_ADD: i32 = 1i32
+priv const CS_DRAG_HEADER_END: i32 = 2i32
+
+/// Single item stack stored in a `ContainerSession` slot, cursor, or dropped-item list.
+///
+/// Two stacks may merge only when both `item_hash` and `meta_id` match identically so
+/// enchanted, renamed, or damaged items never merge with mismatched metadata.
+@derive(Copy, Eq)
+pub struct SlotStack {
+    /// Canonical 64-bit item identifier (`0` when empty).
+    pub item_hash: u64
+    /// Stack quantity (`<= 0` represents an empty stack).
+    pub count: i32
+    /// Maximum stack size for this item (`<= 0` resolves to `MIRROR_DEFAULT_MAX_STACK`).
+    pub max_stack: i32
+    /// Metadata, durability, or enchantment identifier distinguishing otherwise equal items.
+    pub meta_id: u32
+}
+
+/// Semantic role of one slot inside a `ContainerSession`.
+@derive(Copy, Eq)
+pub enum SlotKind {
+    /// Player hotbar slot (`0..9` in vanilla player inventory order).
+    PlayerHotbar,
+    /// Player main storage slot (`9..36` in vanilla player inventory order).
+    PlayerMain,
+    /// Player armor equipment slot.
+    PlayerArmor,
+    /// Player offhand equipment slot.
+    PlayerOffhand,
+    /// Machine ingredient or processing input slot.
+    MachineInput,
+    /// Machine fuel input slot.
+    MachineFuel,
+    /// Machine result slot (take-only; blocks placing or swapping items in).
+    MachineOutput,
+    /// Machine or card upgrade slot.
+    Upgrade,
+    /// Virtual zero-mass filter template slot (never consumes or creates real items).
+    GhostFilter,
+    /// Fluid container or bucket slot.
+    FluidBucket,
+}
+
+/// Static layout, slot-group membership, and validation metadata for one container slot.
+@derive(Copy, Eq)
+pub struct SlotDef {
+    /// Zero-based slot identifier matching its index in `ContainerSession.slots`.
+    pub id: u16
+    /// Behavioral role controlling insertion, extraction, and ghost filtering.
+    pub kind: SlotKind
+    /// Logical `SlotGroup` identifier matched against `QuickMoveRule`.
+    pub group_id: u8
+    /// Horizontal slot position in container GUI pixels.
+    pub x: i16
+    /// Vertical slot position in container GUI pixels.
+    pub y: i16
+    /// Optional per-slot stack cap (`<= 0` uses the item's own `max_stack`).
+    pub max_stack_override: i32
+    /// Required item or tag hash for insertion (`0` accepts any item).
+    pub allowed_tag_hash: u64
+}
+
+/// Deterministic routing rule governing `SlotAction.QuickMove` transfers between slot groups.
+@derive(Copy, Eq)
+pub struct QuickMoveRule {
+    /// Source `SlotDef.group_id` triggering this rule.
+    pub from_group: u8
+    /// Destination `SlotDef.group_id` targeted by this rule.
+    pub to_group: u8
+    /// Rule precedence (`0` runs first, `255` runs last; ties break by insertion index).
+    pub priority: u8
+    /// When `true`, scans destination group slots from highest index down to lowest.
+    pub reverse: bool
+}
+
+/// Minecraft container interaction action dispatched by `apply_click`.
+@derive(Copy, Eq)
+pub enum SlotAction {
+    /// Left-click a slot to pick up, place all, merge, or swap (or drop all of `carried` outside).
+    PickupLeft,
+    /// Right-click a slot to take `ceil(n / 2)`, place `1`, or swap (or drop `1` outside).
+    PickupRight,
+    /// Shift-click a slot to move its stack along matching `QuickMoveRule` entries.
+    QuickMove,
+    /// Swap the clicked slot with hotbar slot `param` (`0..=8`) or offhand (`40`).
+    SwapHotbar,
+    /// Middle-click in creative mode to copy a full stack onto an empty cursor.
+    CloneCreative,
+    /// Drop `1` item from the clicked slot (when `carried` is empty) or from `carried` outside.
+    ThrowOne,
+    /// Drop the entire clicked slot (when `carried` is empty) or all of `carried` outside.
+    ThrowAll,
+    /// Drag-split gesture driven by `QUICK_CRAFT_*` parameters (left, right, or creative clone).
+    QuickCraft,
+    /// Double-click an empty slot to gather matching stacks up to `max_stack` (partial first).
+    PickupAll,
+    /// Mouse-wheel delta (`param`) adjusting a `GhostFilter` counting-filter target count.
+    Scroll,
+}
+
+/// Active drag-distribution mode tracked by `DragState`.
+@derive(Copy, Eq)
+pub enum DragMode {
+    /// No drag gesture is active.
+    None,
+    /// Left-button drag distributing `floor(carried / k)` evenly across unique compatible slots.
+    EvenSplit,
+    /// Right-button drag placing `1` item into each unique compatible slot while `carried` lasts.
+    SingleEach,
+    /// Creative middle-button drag placing a full stack copy into each compatible slot.
+    CloneCreative,
+}
+
+/// In-progress `SlotAction.QuickCraft` drag state owned by a `ContainerSession`.
+pub struct DragState {
+    /// Current drag distribution mode (`DragMode.None` when idle).
+    pub mode: DragMode
+    /// `true` while a drag gesture is actively collecting slot indices.
+    pub active: bool
+    /// Deduplicated slot indices visited during the active drag, in visit order.
+    pub slots: Vec<u16>
+}
+
+/// Authoritative per-player container session holding slots, cursor, drag state, and deltas.
+pub struct ContainerSession {
+    /// Entity identifier of the player owning this open container session.
+    pub player_entity_id: u64
+    /// Unique screen identifier assigned when this container session opened.
+    pub screen_id: u32
+    /// Monotonic wrapping revision incremented whenever slots, `carried`, or drops change.
+    pub screen_rev: u32
+    /// Dimension identifier of the backing block container.
+    pub dim: i32
+    /// World block X coordinate of the backing block container.
+    pub bx: i32
+    /// World block Y coordinate of the backing block container.
+    pub by: i32
+    /// World block Z coordinate of the backing block container.
+    pub bz: i32
+    /// Item stack currently held on the player's cursor.
+    pub carried: SlotStack
+    /// Current contents of every slot in the container, indexed by `SlotDef.id`.
+    pub slots: Vec<SlotStack>
+    /// Static slot definitions parallel to `slots`.
+    pub defs: Vec<SlotDef>
+    /// Deterministic shift-click routing rules evaluated by `route_quick_move`.
+    pub rules: Vec<QuickMoveRule>
+    /// Active left, right, or creative drag-split state.
+    pub drag_state: DragState
+    /// Deduplicated slot indices modified since the last `ContainerSession.clear_dirty`.
+    pub dirty_slots: Vec<u16>
+    /// Real item stacks thrown out of the container since the last `ContainerSession.clear_dropped`.
+    pub dropped_items: Vec<SlotStack>
+    /// Registered `(item_hash, tag_hash)` pairs used for `allowed_tag_hash` and JEI tag matching.
+    pub item_tags: Vec<(u64, u64)>
+}
+
+/// Outcome status returned by `apply_click`.
+@derive(Copy, Eq)
+pub enum ClickStatus {
+    /// Click changed at least one slot, `carried`, or `dropped_items`.
+    Applied,
+    /// Click was valid and handled without changing any slot or `carried`.
+    NoChange,
+    /// Rejected because `can_reach` was `false`; no session state changed.
+    OutOfReach,
+    /// Rejected because `rev != s.screen_rev`; no session state changed.
+    StaleRevision,
+    /// Rejected because `slot_id` was out of range for `action`; no session state changed.
+    InvalidSlot,
+    /// Rejected because `action` requires creative mode (`is_creative == true`).
+    NotCreative,
+}
+
+/// Summary returned by `apply_click`.
+@derive(Copy, Eq)
+pub struct ClickResult {
+    /// Outcome status for the click.
+    pub status: ClickStatus
+    /// `true` when at least one slot, `carried`, or `dropped_items` changed.
+    pub changed: bool
+    /// `true` when `ContainerSession.carried` changed during this click.
+    pub carried_changed: bool
+    /// Number of container slots modified during this click.
+    pub dirty_count: u32
+    /// Real item stack appended to `ContainerSession.dropped_items` (empty if none).
+    pub dropped: SlotStack
+    /// Post-click `ContainerSession.screen_rev` (incremented on `Applied`, unchanged otherwise).
+    pub new_rev: u32
+}
+
+/// Outcome status returned by `apply_jei_recipe_transfer`.
+@derive(Copy, Eq)
+pub enum TransferStatus {
+    /// Transfer succeeded and updated `ContainerSession.slots` atomically.
+    Ok,
+    /// Request was valid and already satisfied with no slot changes.
+    NoChange,
+    /// Rejected because `can_reach` was `false`; no session state changed.
+    OutOfReach,
+    /// Rejected because `rev != s.screen_rev`; no session state changed.
+    StaleRevision,
+    /// Rejected because `required` and `target_slots` disagreed in length or held invalid counts.
+    InvalidRequest,
+    /// Rejected because a target slot was out of range, duplicated, read-only, or in player inventory.
+    InvalidTarget,
+    /// Rejected because displaced mismatched items could not fit into `PlayerMain` or `PlayerHotbar`.
+    InventoryFull,
+    /// Rejected because at least one required ingredient was missing for a single craft.
+    MissingIngredients,
+}
+
+/// Summary returned by `apply_jei_recipe_transfer`.
+@derive(Copy, Eq)
+pub struct TransferResult {
+    /// Outcome status (`Ok` on commit; all error variants guarantee zero mutation).
+    pub status: TransferStatus
+    /// `true` when at least one slot in `ContainerSession.slots` changed.
+    pub changed: bool
+    /// Total complete craft batch count satisfied in `target_slots` (`0` on failure).
+    pub craft_count: u32
+    /// Number of container slots modified during this transfer.
+    pub dirty_count: u32
+    /// Index of the first missing entry in `required` on `MissingIngredients` (`-1` otherwise).
+    pub missing_index: i32
+    /// Post-transfer `ContainerSession.screen_rev` (incremented on change, unchanged otherwise).
+    pub new_rev: u32
+}
+
+/// Returns an empty `SlotStack` with all fields set to zero.
+pub fn SlotStack.empty() -> SlotStack {
+    SlotStack {
+        item_hash: 0u64,
+        count: 0i32,
+        max_stack: 0i32,
+        meta_id: 0u32,
+    }
+}
+
+/// Returns `true` when `stack` has `item_hash == 0` or `count <= 0`.
+pub fn SlotStack.is_empty(stack: SlotStack) -> bool {
+    stack.item_hash == 0u64 || stack.count <= 0i32
+}
+
+/// Constructs a normalized `SlotStack`, returning `SlotStack.empty()` when empty.
+pub fn SlotStack.new(item_hash: u64, count: i32, max_stack: i32, meta_id: u32) -> SlotStack {
+    if item_hash == 0u64 || count <= 0i32 {
+        return SlotStack.empty()
+    }
+    let eff_max: i32 = if max_stack > 0i32 { max_stack } else { MIRROR_DEFAULT_MAX_STACK }
+    SlotStack {
+        item_hash: item_hash,
+        count: count,
+        max_stack: eff_max,
+        meta_id: meta_id,
+    }
+}
+
+/// Returns `stack.max_stack` when positive, otherwise `MIRROR_DEFAULT_MAX_STACK`.
+pub fn SlotStack.effective_max(stack: SlotStack) -> i32 {
+    if stack.max_stack > 0i32 { stack.max_stack } else { MIRROR_DEFAULT_MAX_STACK }
+}
+
+/// Converts a `SlotStack` into a normalized `player_inv.blood` `MirrorSlot`.
+pub fn slot_stack_to_mirror(stack: SlotStack) -> MirrorSlot {
+    mirror_slot_new(stack.item_hash, stack.count, stack.max_stack, stack.meta_id.to_u64())
+}
+
+/// Converts a `player_inv.blood` `MirrorSlot` into a normalized `SlotStack`.
+pub fn slot_stack_from_mirror(slot: MirrorSlot) -> SlotStack {
+    if mirror_slot_is_empty(slot) {
+        return SlotStack.empty()
+    }
+    SlotStack.new(slot.item_key, slot.amount, slot.max_stack, (slot.meta_hash & CS_U32_MASK_U64).to_u32())
+}
+
+/// Returns `true` when `a` and `b` are both non-empty and match on both `item_hash` and `meta_id`.
+pub fn SlotStack.can_merge(a: SlotStack, b: SlotStack) -> bool {
+    mirror_slot_can_stack(slot_stack_to_mirror(a), slot_stack_to_mirror(b))
+}
+
+/// Returns `true` when `kind` is `SlotKind.PlayerHotbar` or `SlotKind.PlayerMain`.
+pub fn SlotKind.is_player_inv(kind: SlotKind) -> bool {
+    kind == .PlayerHotbar || kind == .PlayerMain
+}
+
+/// Returns `true` when items may be inserted into a slot of role `kind`.
+pub fn SlotKind.is_writable(kind: SlotKind) -> bool {
+    kind != .MachineOutput && kind != .GhostFilter
+}
+
+/// Constructs a `SlotDef` from explicit layout and rule fields.
+pub fn SlotDef.new(
+    id: u16,
+    kind: SlotKind,
+    group_id: u8,
+    x: i16,
+    y: i16,
+    max_stack_override: i32,
+    allowed_tag_hash: u64,
+) -> SlotDef {
+    SlotDef {
+        id: id,
+        kind: kind,
+        group_id: group_id,
+        x: x,
+        y: y,
+        max_stack_override: max_stack_override,
+        allowed_tag_hash: allowed_tag_hash,
+    }
+}
+
+/// Constructs a `QuickMoveRule`.
+pub fn QuickMoveRule.new(from_group: u8, to_group: u8, priority: u8, reverse: bool) -> QuickMoveRule {
+    QuickMoveRule {
+        from_group: from_group,
+        to_group: to_group,
+        priority: priority,
+        reverse: reverse,
+    }
+}
+
+/// Constructs an idle `DragState` with an empty visited-slot list.
+pub fn DragState.new() -> DragState {
+    DragState {
+        mode: .None,
+        active: false,
+        slots: Vec.new<u16>(),
+    }
+}
+
+/// Resets `drag` back to the idle state and clears its visited-slot list.
+pub fn DragState.clear(mut drag: DragState) {
+    drag.mode = .None
+    drag.active = false
+    drag.slots.clear()
+}
+
+/// Returns `true` when player position `(px, py, pz)` is within `8.0` blocks (`dist_sq <= 64.0`)
+/// of block center `(bx + 0.5, by + 0.5, bz + 0.5)`.
+pub fn is_within_reach(px: f64, py: f64, pz: f64, bx: i32, by: i32, bz: i32) -> bool {
+    let dx: f64 = px - (bx.to_f64() + 0.5f64)
+    let dy: f64 = py - (by.to_f64() + 0.5f64)
+    let dz: f64 = pz - (bz.to_f64() + 0.5f64)
+    (dx * dx + dy * dy + dz * dz) <= CONTAINER_REACH_DIST_SQ
+}
+
+/// Returns `true` when `res.status == TransferStatus.Ok`.
+pub fn TransferResult.is_ok(res: TransferResult) -> bool {
+    res.status == .Ok
+}
+
+/// Creates an empty `ContainerSession` scoped to `player_entity_id`, `screen_id`, and `(dim, bx, by, bz)`.
+pub fn ContainerSession.new(
+    player_entity_id: u64,
+    screen_id: u32,
+    dim: i32,
+    bx: i32,
+    by: i32,
+    bz: i32,
+) -> ContainerSession {
+    ContainerSession {
+        player_entity_id: player_entity_id,
+        screen_id: screen_id,
+        screen_rev: 0u32,
+        dim: dim,
+        bx: bx,
+        by: by,
+        bz: bz,
+        carried: SlotStack.empty(),
+        slots: Vec.new<SlotStack>(),
+        defs: Vec.new<SlotDef>(),
+        rules: Vec.new<QuickMoveRule>(),
+        drag_state: DragState.new(),
+        dirty_slots: Vec.new<u16>(),
+        dropped_items: Vec.new<SlotStack>(),
+        item_tags: Vec.new<(u64, u64)>(),
+    }
+}
+
+/// Appends a new empty slot definition to `s` and returns its assigned `u16` slot identifier.
+pub fn ContainerSession.add_slot(
+    mut s: ContainerSession,
+    kind: SlotKind,
+    group_id: u8,
+    x: i16,
+    y: i16,
+    max_stack_override: i32,
+    allowed_tag_hash: u64,
+) -> u16 {
+    let idx: u64 = s.defs.len()
+    let id: u16 = if idx < CONTAINER_MAX_SLOTS { idx.to_u16() } else { 65535u16 }
+    s.defs.push(SlotDef.new(id, kind, group_id, x, y, max_stack_override, allowed_tag_hash))
+    s.slots.push(SlotStack.empty())
+    id
+}
+
+/// Appends a deterministic shift-click routing rule to `s`.
+pub fn ContainerSession.add_rule(
+    mut s: ContainerSession,
+    from_group: u8,
+    to_group: u8,
+    priority: u8,
+    reverse: bool,
+) {
+    s.rules.push(QuickMoveRule.new(from_group, to_group, priority, reverse))
+}
+
+/// Registers `(item_hash, tag_hash)` membership for `allowed_tag_hash` and JEI tag matching.
+pub fn ContainerSession.add_item_tag(mut s: ContainerSession, item_hash: u64, tag_hash: u64) {
+    if item_hash == 0u64 || tag_hash == 0u64 {
+        return
+    }
+    let i: u64 = 0u64
+    while i < s.item_tags.len() {
+        let (ih, th): (u64, u64) = s.item_tags[i]
+        if ih == item_hash && th == tag_hash {
+            return
+        }
+        i += 1u64
+    }
+    s.item_tags.push((item_hash, tag_hash))
+}
+
+/// Returns the normalized stack at `slot_id`, or `SlotStack.empty()` if out of range.
+pub fn ContainerSession.get_slot(s: ContainerSession, slot_id: u16) -> SlotStack {
+    let idx: u64 = slot_id.to_u64()
+    if idx >= cs_slot_count(s) {
+        return SlotStack.empty()
+    }
+    cs_norm_stack(s.slots[idx])
+}
+
+/// Replaces the stack at `slot_id` with normalized `stack`, returning `false` if out of range.
+pub fn ContainerSession.set_slot(mut s: ContainerSession, slot_id: u16, stack: SlotStack) -> bool {
+    let idx: u64 = slot_id.to_u64()
+    if idx >= cs_slot_count(s) {
+        return false
+    }
+    s.slots[idx] = cs_norm_stack(stack)
+    true
+}
+
+/// Clears all accumulated dirty slot identifiers in `s`.
+pub fn ContainerSession.clear_dirty(mut s: ContainerSession) {
+    s.dirty_slots.clear()
+}
+
+/// Clears all accumulated dropped real item stacks in `s`.
+pub fn ContainerSession.clear_dropped(mut s: ContainerSession) {
+    s.dropped_items.clear()
+}
+
+/// Resets `s.drag_state` back to idle without modifying any slot or revision.
+pub fn ContainerSession.reset_drag(mut s: ContainerSession) {
+    DragState.clear(mut s.drag_state)
+}
+
+/// Returns `true` when `(dim, px, py, pz)` is in the same dimension and within reach of `s`.
+pub fn ContainerSession.can_player_reach(s: ContainerSession, dim: i32, px: f64, py: f64, pz: f64) -> bool {
+    dim == s.dim && is_within_reach(px, py, pz, s.bx, s.by, s.bz)
+}
+
+priv fn cs_slot_count(s: ContainerSession) -> u64 {
+    min_u64(min_u64(s.slots.len(), s.defs.len()), CONTAINER_MAX_SLOTS)
+}
+
+priv fn cs_min_i32(a: i32, b: i32) -> i32 {
+    if a < b { a } else { b }
+}
+
+priv fn cs_norm_stack(stack: SlotStack) -> SlotStack {
+    if SlotStack.is_empty(stack) {
+        return SlotStack.empty()
+    }
+    SlotStack.new(stack.item_hash, stack.count, stack.max_stack, stack.meta_id)
+}
+
+priv fn cs_slot_cap(def: SlotDef, stack: SlotStack) -> i32 {
+    let eff: i32 = SlotStack.effective_max(stack)
+    if def.max_stack_override > 0i32 && def.max_stack_override < eff {
+        return def.max_stack_override
+    }
+    eff
+}
+
+priv fn cs_with_count(stack: SlotStack, count: i32) -> SlotStack {
+    if stack.item_hash == 0u64 || count <= 0i32 {
+        return SlotStack.empty()
+    }
+    SlotStack.new(stack.item_hash, count, SlotStack.effective_max(stack), stack.meta_id)
+}
+
+priv fn cs_with_max(stack: SlotStack, max_stack: i32) -> SlotStack {
+    if SlotStack.is_empty(stack) {
+        return SlotStack.empty()
+    }
+    SlotStack.new(stack.item_hash, stack.count, max_stack, stack.meta_id)
+}
+
+priv fn cs_to_mirror_capped(stack: SlotStack, cap: i32) -> MirrorSlot {
+    if SlotStack.is_empty(stack) {
+        return mirror_slot_empty()
+    }
+    let eff: i32 = if cap > 0i32 { cap } else { SlotStack.effective_max(stack) }
+    mirror_slot_new(stack.item_hash, stack.count, eff, stack.meta_id.to_u64())
+}
+
+priv fn cs_tag_matches(s: ContainerSession, item_hash: u64, tag_hash: u64) -> bool {
+    if tag_hash == 0u64 {
+        return true
+    }
+    if item_hash == 0u64 {
+        return false
+    }
+    if item_hash == tag_hash {
+        return true
+    }
+    let i: u64 = 0u64
+    while i < s.item_tags.len() {
+        let (ih, th): (u64, u64) = s.item_tags[i]
+        if ih == item_hash && th == tag_hash {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn cs_slot_accepts_item(s: ContainerSession, def: SlotDef, item_hash: u64) -> bool {
+    if !SlotKind.is_writable(def.kind) {
+        return false
+    }
+    cs_tag_matches(s, item_hash, def.allowed_tag_hash)
+}
+
+priv fn cs_req_matches(s: ContainerSession, item_hash: u64, req_hash: u64, is_tag: bool) -> bool {
+    if item_hash == 0u64 || req_hash == 0u64 {
+        return false
+    }
+    if is_tag {
+        cs_tag_matches(s, item_hash, req_hash)
+    } else {
+        item_hash == req_hash
+    }
+}
+
+priv fn cs_vec_u16_contains(xs: [u16], target: u16) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == target {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn cs_mark_dirty(mut s: ContainerSession, slot_id: u16, mut dirty_count: u32) {
+    if dirty_count < CS_U32_MAX {
+        dirty_count += 1u32
+    }
+    if !cs_vec_u16_contains(s.dirty_slots.view_of(), slot_id) {
+        s.dirty_slots.push(slot_id)
+    }
+}
+
+priv fn cs_push_dropped(mut s: ContainerSession, stack: SlotStack, mut dropped_out: SlotStack) {
+    let norm: SlotStack = cs_norm_stack(stack)
+    if !SlotStack.is_empty(norm) {
+        s.dropped_items.push(norm)
+        dropped_out = norm
+    }
+}
+
+priv fn cs_click_result(
+    status: ClickStatus,
+    changed: bool,
+    carried_changed: bool,
+    dirty_count: u32,
+    dropped: SlotStack,
+    new_rev: u32,
+) -> ClickResult {
+    ClickResult {
+        status: status,
+        changed: changed,
+        carried_changed: carried_changed,
+        dirty_count: dirty_count,
+        dropped: dropped,
+        new_rev: new_rev,
+    }
+}
+
+priv fn cs_click_rejected(status: ClickStatus, rev: u32) -> ClickResult {
+    cs_click_result(status, false, false, 0u32, SlotStack.empty(), rev)
+}
+
+priv fn cs_decode_drag_param(param: i32) -> (bool, DragMode, i32) {
+    if param < 0i32 || param > 10i32 {
+        return (false, .None, -1i32)
+    }
+    let kind_bits: i32 = (param >> 2i32) & 3i32
+    let header: i32 = param & 3i32
+    if header > CS_DRAG_HEADER_END {
+        return (false, .None, -1i32)
+    }
+    let mode: DragMode = match kind_bits {
+        0i32 => .EvenSplit,
+        1i32 => .SingleEach,
+        2i32 => .CloneCreative,
+        _ => .None,
+    }
+    if mode == .None {
+        return (false, .None, -1i32)
+    }
+    (true, mode, header)
+}
+
+priv fn cs_action_allows_outside(action: SlotAction, param: i32) -> bool {
+    match action {
+        .PickupLeft => true,
+        .PickupRight => true,
+        .ThrowOne => true,
+        .ThrowAll => true,
+        .QuickCraft => {
+            let (ok, _, header): (bool, DragMode, i32) = cs_decode_drag_param(param)
+            ok && (header == CS_DRAG_HEADER_BEGIN || header == CS_DRAG_HEADER_END)
+        }
+        _ => false,
+    }
+}
+
+priv fn cs_sorted_rule_indices(s: ContainerSession, from_group: u8) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    let i: u64 = 0u64
+    while i < s.rules.len() {
+        if s.rules[i].from_group == from_group {
+            out.push(i)
+        }
+        i += 1u64
+    }
+    let n: u64 = out.len()
+    let k: u64 = 1u64
+    while k < n {
+        let cur: u64 = out[k]
+        let cur_prio: u8 = s.rules[cur].priority
+        let j: u64 = k
+        while j > 0u64 {
+            let prev: u64 = out[j - 1u64]
+            let prev_prio: u8 = s.rules[prev].priority
+            let before: bool = if cur_prio != prev_prio { cur_prio < prev_prio } else { cur < prev }
+            if !before {
+                break
+            }
+            out[j] = prev
+            j -= 1u64
+        }
+        out[j] = cur
+        k += 1u64
+    }
+    out
+}
+
+priv fn cs_collect_group_slots_into(s: ContainerSession, group_id: u8, reverse: bool, mut out: Vec<u64>) {
+    out.clear()
+    let count: u64 = cs_slot_count(s)
+    if reverse {
+        let cur: u64 = count
+        while cur > 0u64 {
+            cur -= 1u64
+            if s.defs[cur].group_id == group_id {
+                out.push(cur)
+            }
+        }
+    } else {
+        let cur: u64 = 0u64
+        while cur < count {
+            if s.defs[cur].group_id == group_id {
+                out.push(cur)
+            }
+            cur += 1u64
+        }
+    }
+}
+
+/// Returns the deterministic, prioritized, deduplicated list of destination slot identifiers for
+/// shift-clicking `src_slot`.
+///
+/// Matching `QuickMoveRule` entries are ordered by ascending `priority` (breaking ties by
+/// insertion index). Within each rule, destination slots in `to_group` are scanned forward or in
+/// reverse according to `rule.reverse`, excluding `src_slot`, `GhostFilter`, `MachineOutput`, and
+/// slots whose `allowed_tag_hash` rejects the source item.
+pub fn route_quick_move(s: ContainerSession, src_slot: u16) -> Vec<u16> {
+    let out: Vec<u16> = Vec.new<u16>()
+    let count: u64 = cs_slot_count(s)
+    let src_idx: u64 = src_slot.to_u64()
+    if src_idx >= count {
+        return out
+    }
+    let src_def: SlotDef = s.defs[src_idx]
+    let src_stack: SlotStack = cs_norm_stack(s.slots[src_idx])
+    if src_def.kind == .GhostFilter || SlotStack.is_empty(src_stack) {
+        return out
+    }
+    let rule_ids: Vec<u64> = cs_sorted_rule_indices(s, src_def.group_id)
+    let candidates: Vec<u64> = Vec.with_capacity<u64>(count)
+    let ri: u64 = 0u64
+    while ri < rule_ids.len() {
+        let rule: QuickMoveRule = s.rules[rule_ids[ri]]
+        cs_collect_group_slots_into(s, rule.to_group, rule.reverse, mut candidates)
+        let ci: u64 = 0u64
+        while ci < candidates.len() {
+            let dst_idx: u64 = candidates[ci]
+            if dst_idx != src_idx {
+                let dst_def: SlotDef = s.defs[dst_idx]
+                if cs_slot_accepts_item(s, dst_def, src_stack.item_hash) {
+                    let dst_u16: u16 = dst_idx.to_u16()
+                    if !cs_vec_u16_contains(out.view_of(), dst_u16) {
+                        out.push(dst_u16)
+                    }
+                }
+            }
+            ci += 1u64
+        }
+        ri += 1u64
+    }
+    out
+}
+
+priv fn cs_find_swap_target(s: ContainerSession, param: i32) -> i32 {
+    let count: u64 = cs_slot_count(s)
+    if param >= 0i32 && param <= PLAYER_HOTBAR_MAX_BUTTON.to_i32() {
+        let seen: i32 = 0i32
+        let i: u64 = 0u64
+        while i < count {
+            if s.defs[i].kind == .PlayerHotbar {
+                if seen == param {
+                    return i.to_i32()
+                }
+                seen += 1i32
+            }
+            i += 1u64
+        }
+        return -1i32
+    }
+    if param == CONTAINER_SWAP_OFFHAND_PARAM {
+        let i: u64 = 0u64
+        while i < count {
+            if s.defs[i].kind == .PlayerOffhand {
+                return i.to_i32()
+            }
+            i += 1u64
+        }
+    }
+    -1i32
+}
+
+priv fn cs_restore_max_after_single(
+    next_raw: SlotStack,
+    orig_slot: SlotStack,
+    orig_carried: SlotStack,
+    is_slot_side: bool,
+) -> SlotStack {
+    if SlotStack.is_empty(next_raw) {
+        return SlotStack.empty()
+    }
+    let slot_max: i32 = SlotStack.effective_max(orig_slot)
+    let carried_max: i32 = SlotStack.effective_max(orig_carried)
+    let both_same: bool = SlotStack.can_merge(orig_slot, orig_carried)
+    if is_slot_side {
+        if !SlotStack.is_empty(orig_slot) && next_raw.item_hash == orig_slot.item_hash && next_raw.meta_id == orig_slot.meta_id {
+            if both_same && next_raw.count > orig_slot.count {
+                return cs_with_max(next_raw, cs_min_i32(slot_max, carried_max))
+            }
+            return cs_with_max(next_raw, slot_max)
+        }
+        return cs_with_max(next_raw, carried_max)
+    }
+    if !SlotStack.is_empty(orig_carried) && next_raw.item_hash == orig_carried.item_hash && next_raw.meta_id == orig_carried.meta_id {
+        return cs_with_max(next_raw, carried_max)
+    }
+    cs_with_max(next_raw, slot_max)
+}
+
+priv fn cs_run_outside_throw(
+    mut s: ContainerSession,
+    kind: ContainerClickKind,
+    mut carried_changed: bool,
+    mut dropped_out: SlotStack,
+) -> bool {
+    let inv: PlayerInvMirror = PlayerInvMirror.new()
+    inv.carried = slot_stack_to_mirror(cs_norm_stack(s.carried))
+    let extra: [MirrorSlot; 1] = [mirror_slot_empty(); 1]
+    let drag: [i32; 1] = [0i32; 1]
+    let rules: [SlotGroupRule; 1] = [SlotGroupRule { src_start: 0i32, src_end: 0i32, dst_start: 0i32, dst_end: 0i32, reverse: false }; 1]
+    let deltas: [InvDelta; 4] = [inv_delta_empty(); 4]
+    let out: ClickOutcome = apply_container_click(
+        mut inv,
+        mut extra[0..0],
+        CONTAINER_SLOT_OUTSIDE,
+        kind,
+        0u8,
+        drag[0..0],
+        rules[0..0],
+        mut deltas,
+    )
+    if !out.changed {
+        return false
+    }
+    s.carried = slot_stack_from_mirror(inv.carried)
+    carried_changed = true
+    cs_push_dropped(mut s, slot_stack_from_mirror(out.thrown), mut dropped_out)
+    true
+}
+
+priv fn cs_apply_ghost_click(
+    mut s: ContainerSession,
+    idx: u64,
+    action: SlotAction,
+    param: i32,
+    is_creative: bool,
+    mut carried_changed: bool,
+    mut dirty_count: u32,
+) -> ClickStatus {
+    let def: SlotDef = s.defs[idx]
+    let cur: SlotStack = cs_norm_stack(s.slots[idx])
+    let carried: SlotStack = cs_norm_stack(s.carried)
+    let sid_u16: u16 = idx.to_u16()
+    match action {
+        .PickupLeft => {
+            if SlotStack.is_empty(carried) {
+                if SlotStack.is_empty(cur) {
+                    return .NoChange
+                }
+                s.slots[idx] = SlotStack.empty()
+                cs_mark_dirty(mut s, sid_u16, mut dirty_count)
+                return .Applied
+            }
+            if !cs_tag_matches(s, carried.item_hash, def.allowed_tag_hash) {
+                return .NoChange
+            }
+            let next: SlotStack = SlotStack.new(carried.item_hash, 1i32, SlotStack.effective_max(carried), carried.meta_id)
+            if next == cur {
+                return .NoChange
+            }
+            s.slots[idx] = next
+            cs_mark_dirty(mut s, sid_u16, mut dirty_count)
+            .Applied
+        }
+        .PickupRight => {
+            if SlotStack.is_empty(cur) {
+                return .NoChange
+            }
+            s.slots[idx] = SlotStack.empty()
+            cs_mark_dirty(mut s, sid_u16, mut dirty_count)
+            .Applied
+        }
+        .Scroll => {
+            if param == 0i32 || SlotStack.is_empty(cur) {
+                return .NoChange
+            }
+            let cap: i32 = if def.max_stack_override > 0i32 { def.max_stack_override } else { SlotStack.effective_max(cur) }
+            let cap_i64: i64 = if cap > 0i32 { cap.to_i64() } else { 1i64 }
+            let raw: i64 = cur.count.to_i64() + param.to_i64()
+            let clamped: i64 = if raw < 1i64 { 1i64 } else if raw > cap_i64 { cap_i64 } else { raw }
+            let next: SlotStack = SlotStack.new(cur.item_hash, clamped.to_i32(), cur.max_stack, cur.meta_id)
+            if next == cur {
+                return .NoChange
+            }
+            s.slots[idx] = next
+            cs_mark_dirty(mut s, sid_u16, mut dirty_count)
+            .Applied
+        }
+        .CloneCreative => {
+            if !is_creative {
+                return .NotCreative
+            }
+            if !SlotStack.is_empty(carried) || SlotStack.is_empty(cur) {
+                return .NoChange
+            }
+            let cloned: SlotStack = SlotStack.new(cur.item_hash, SlotStack.effective_max(cur), SlotStack.effective_max(cur), cur.meta_id)
+            s.carried = cloned
+            carried_changed = true
+            .Applied
+        }
+        _ => .NoChange,
+    }
+}
+
+priv fn cs_apply_output_pickup(
+    mut s: ContainerSession,
+    idx: u64,
+    mut carried_changed: bool,
+    mut dirty_count: u32,
+) -> bool {
+    let cur: SlotStack = cs_norm_stack(s.slots[idx])
+    if SlotStack.is_empty(cur) {
+        return false
+    }
+    let carried: SlotStack = cs_norm_stack(s.carried)
+    let sid_u16: u16 = idx.to_u16()
+    if SlotStack.is_empty(carried) {
+        s.carried = cur
+        s.slots[idx] = SlotStack.empty()
+        cs_mark_dirty(mut s, sid_u16, mut dirty_count)
+        carried_changed = true
+        return true
+    }
+    if SlotStack.can_merge(carried, cur) {
+        let cap: i32 = cs_min_i32(SlotStack.effective_max(carried), SlotStack.effective_max(cur))
+        let total: i64 = carried.count.to_i64() + cur.count.to_i64()
+        if total <= cap.to_i64() {
+            s.carried = SlotStack.new(carried.item_hash, total.to_i32(), cap, carried.meta_id)
+            s.slots[idx] = SlotStack.empty()
+            cs_mark_dirty(mut s, sid_u16, mut dirty_count)
+            carried_changed = true
+            return true
+        }
+    }
+    false
+}
+
+priv fn cs_apply_single_via_pim(
+    mut s: ContainerSession,
+    idx: u64,
+    kind: ContainerClickKind,
+    is_pickup: bool,
+    mut carried_changed: bool,
+    mut dirty_count: u32,
+    mut dropped_out: SlotStack,
+) -> bool {
+    let def: SlotDef = s.defs[idx]
+    let orig_slot: SlotStack = cs_norm_stack(s.slots[idx])
+    let orig_carried: SlotStack = cs_norm_stack(s.carried)
+    if is_pickup && !SlotStack.is_empty(orig_carried) && !cs_slot_accepts_item(s, def, orig_carried.item_hash) {
+        return false
+    }
+    let inv: PlayerInvMirror = PlayerInvMirror.new()
+    if is_pickup {
+        let c_cap: i32 = cs_slot_cap(def, orig_carried)
+        let s_cap: i32 = cs_slot_cap(def, orig_slot)
+        inv.carried = cs_to_mirror_capped(orig_carried, c_cap)
+        let extra: [MirrorSlot; 1] = [cs_to_mirror_capped(orig_slot, s_cap); 1]
+        let drag: [i32; 1] = [0i32; 1]
+        let rules: [SlotGroupRule; 1] = [SlotGroupRule { src_start: 0i32, src_end: 0i32, dst_start: 0i32, dst_end: 0i32, reverse: false }; 1]
+        let deltas: [InvDelta; 4] = [inv_delta_empty(); 4]
+        let out: ClickOutcome = apply_container_click(
+            mut inv,
+            mut extra,
+            PLAYER_INV_SLOT_COUNT,
+            kind,
+            0u8,
+            drag[0..0],
+            rules[0..0],
+            mut deltas,
+        )
+        if !out.changed {
+            return false
+        }
+        let next_slot: SlotStack = cs_restore_max_after_single(slot_stack_from_mirror(extra[0]), orig_slot, orig_carried, true)
+        let next_carried: SlotStack = cs_restore_max_after_single(slot_stack_from_mirror(inv.carried), orig_slot, orig_carried, false)
+        if next_slot != orig_slot {
+            s.slots[idx] = next_slot
+            cs_mark_dirty(mut s, idx.to_u16(), mut dirty_count)
+        }
+        if next_carried != orig_carried {
+            s.carried = next_carried
+            carried_changed = true
+        }
+        cs_push_dropped(mut s, slot_stack_from_mirror(out.thrown), mut dropped_out)
+        return true
+    }
+
+    inv.carried = slot_stack_to_mirror(orig_carried)
+    let extra2: [MirrorSlot; 1] = [slot_stack_to_mirror(orig_slot); 1]
+    let drag2: [i32; 1] = [0i32; 1]
+    let rules2: [SlotGroupRule; 1] = [SlotGroupRule { src_start: 0i32, src_end: 0i32, dst_start: 0i32, dst_end: 0i32, reverse: false }; 1]
+    let deltas2: [InvDelta; 4] = [inv_delta_empty(); 4]
+    let out2: ClickOutcome = apply_container_click(
+        mut inv,
+        mut extra2,
+        PLAYER_INV_SLOT_COUNT,
+        kind,
+        0u8,
+        drag2[0..0],
+        rules2[0..0],
+        mut deltas2,
+    )
+    if !out2.changed {
+        return false
+    }
+    let next_slot2: SlotStack = slot_stack_from_mirror(extra2[0])
+    let next_carried2: SlotStack = slot_stack_from_mirror(inv.carried)
+    if next_slot2 != orig_slot {
+        s.slots[idx] = next_slot2
+        cs_mark_dirty(mut s, idx.to_u16(), mut dirty_count)
+    }
+    if next_carried2 != orig_carried {
+        s.carried = next_carried2
+        carried_changed = true
+    }
+    cs_push_dropped(mut s, slot_stack_from_mirror(out2.thrown), mut dropped_out)
+    true
+}
+
+priv fn cs_move_one_via_pim(
+    mut inv: PlayerInvMirror,
+    mut src: SlotStack,
+    mut dst: SlotStack,
+    dst_def: SlotDef,
+    allow_empty: bool,
+) -> bool {
+    if SlotStack.is_empty(src) {
+        return false
+    }
+    let dst_empty: bool = SlotStack.is_empty(dst)
+    if allow_empty && !dst_empty {
+        return false
+    }
+    if !allow_empty && dst_empty {
+        return false
+    }
+    if !dst_empty && !SlotStack.can_merge(dst, src) {
+        return false
+    }
+    let orig_src_max: i32 = SlotStack.effective_max(src)
+    let orig_dst_max: i32 = SlotStack.effective_max(dst)
+    let cap: i32 = cs_slot_cap(dst_def, src)
+    let extra: [MirrorSlot; 2] = [cs_to_mirror_capped(src, cap), cs_to_mirror_capped(dst, cap)]
+    let drag: [i32; 1] = [0i32; 1]
+    let rules: [SlotGroupRule; 1] = [SlotGroupRule {
+        src_start: PLAYER_INV_SLOT_COUNT,
+        src_end: PLAYER_INV_SLOT_COUNT + 1i32,
+        dst_start: PLAYER_INV_SLOT_COUNT + 1i32,
+        dst_end: PLAYER_INV_SLOT_COUNT + 2i32,
+        reverse: false,
+    }]
+    let deltas: [InvDelta; 4] = [inv_delta_empty(); 4]
+    let out: ClickOutcome = apply_container_click(
+        mut inv,
+        mut extra,
+        PLAYER_INV_SLOT_COUNT,
+        .QuickMoveShift,
+        0u8,
+        drag[0..0],
+        rules,
+        mut deltas,
+    )
+    if !out.changed {
+        return false
+    }
+    let raw_src: SlotStack = slot_stack_from_mirror(extra[0])
+    let raw_dst: SlotStack = slot_stack_from_mirror(extra[1])
+    src = cs_with_max(raw_src, orig_src_max)
+    let final_dst_max: i32 = if dst_empty { orig_src_max } else { cs_min_i32(orig_dst_max, orig_src_max) }
+    dst = cs_with_max(raw_dst, final_dst_max)
+    true
+}
+
+priv fn cs_apply_quick_move(mut s: ContainerSession, src_idx: u64, mut dirty_count: u32) -> bool {
+    let src_def: SlotDef = s.defs[src_idx]
+    if src_def.kind == .GhostFilter {
+        return false
+    }
+    let initial: SlotStack = cs_norm_stack(s.slots[src_idx])
+    if SlotStack.is_empty(initial) {
+        return false
+    }
+    let src: SlotStack = initial
+    let rule_ids: Vec<u64> = cs_sorted_rule_indices(s, src_def.group_id)
+    let candidates: Vec<u64> = Vec.with_capacity<u64>(cs_slot_count(s))
+    let inv: PlayerInvMirror = PlayerInvMirror.new()
+    let moved_any: bool = false
+    let ri: u64 = 0u64
+    while ri < rule_ids.len() && !SlotStack.is_empty(src) {
+        let rule: QuickMoveRule = s.rules[rule_ids[ri]]
+        cs_collect_group_slots_into(s, rule.to_group, rule.reverse, mut candidates)
+        let pass: u8 = 0u8
+        while pass < 2u8 && !SlotStack.is_empty(src) {
+            let allow_empty: bool = pass == 1u8
+            let ci: u64 = 0u64
+            while ci < candidates.len() && !SlotStack.is_empty(src) {
+                let dst_idx: u64 = candidates[ci]
+                if dst_idx != src_idx {
+                    let dst_def: SlotDef = s.defs[dst_idx]
+                    if cs_slot_accepts_item(s, dst_def, src.item_hash) {
+                        let dst: SlotStack = cs_norm_stack(s.slots[dst_idx])
+                        if cs_move_one_via_pim(mut inv, mut src, mut dst, dst_def, allow_empty) {
+                            s.slots[dst_idx] = dst
+                            cs_mark_dirty(mut s, dst_idx.to_u16(), mut dirty_count)
+                            moved_any = true
+                        }
+                    }
+                }
+                ci += 1u64
+            }
+            pass += 1u8
+        }
+        ri += 1u64
+    }
+    if moved_any {
+        s.slots[src_idx] = src
+        cs_mark_dirty(mut s, src_idx.to_u16(), mut dirty_count)
+    }
+    moved_any
+}
+
+priv fn cs_apply_swap_hotbar(
+    mut s: ContainerSession,
+    idx: u64,
+    param: i32,
+    mut dirty_count: u32,
+) -> bool {
+    let def: SlotDef = s.defs[idx]
+    if def.kind == .GhostFilter {
+        return false
+    }
+    let hb_i32: i32 = cs_find_swap_target(s, param)
+    if hb_i32 < 0i32 {
+        return false
+    }
+    let hb_idx: u64 = hb_i32.to_u64()
+    if hb_idx == idx {
+        return false
+    }
+    let hb_def: SlotDef = s.defs[hb_idx]
+    let slot: SlotStack = cs_norm_stack(s.slots[idx])
+    let hb: SlotStack = cs_norm_stack(s.slots[hb_idx])
+    if slot == hb {
+        return false
+    }
+    let slot_empty: bool = SlotStack.is_empty(slot)
+    let hb_empty: bool = SlotStack.is_empty(hb)
+    if def.kind == .MachineOutput {
+        if slot_empty || !hb_empty {
+            return false
+        }
+        if !cs_slot_accepts_item(s, hb_def, slot.item_hash) {
+            return false
+        }
+        if slot.count > cs_slot_cap(hb_def, slot) {
+            return false
+        }
+        s.slots[hb_idx] = slot
+        s.slots[idx] = SlotStack.empty()
+        cs_mark_dirty(mut s, idx.to_u16(), mut dirty_count)
+        cs_mark_dirty(mut s, hb_idx.to_u16(), mut dirty_count)
+        return true
+    }
+    if !slot_empty && !cs_slot_accepts_item(s, hb_def, slot.item_hash) {
+        return false
+    }
+    if !hb_empty && !cs_slot_accepts_item(s, def, hb.item_hash) {
+        return false
+    }
+    if !slot_empty && slot.count > cs_slot_cap(hb_def, slot) {
+        return false
+    }
+    let orig_slot_max: i32 = SlotStack.effective_max(slot)
+    let orig_hb_max: i32 = SlotStack.effective_max(hb)
+    let inv: PlayerInvMirror = PlayerInvMirror.new()
+    inv.slots[0] = cs_to_mirror_capped(hb, cs_slot_cap(def, hb))
+    let extra: [MirrorSlot; 1] = [slot_stack_to_mirror(slot); 1]
+    let drag: [i32; 1] = [0i32; 1]
+    let rules: [SlotGroupRule; 1] = [SlotGroupRule { src_start: 0i32, src_end: 0i32, dst_start: 0i32, dst_end: 0i32, reverse: false }; 1]
+    let deltas: [InvDelta; 4] = [inv_delta_empty(); 4]
+    let out: ClickOutcome = apply_container_click(
+        mut inv,
+        mut extra,
+        PLAYER_INV_SLOT_COUNT,
+        .SwapHotbar,
+        0u8,
+        drag[0..0],
+        rules[0..0],
+        mut deltas,
+    )
+    if !out.changed {
+        return false
+    }
+    let next_slot: SlotStack = cs_with_max(slot_stack_from_mirror(extra[0]), orig_hb_max)
+    let raw_hb: SlotStack = slot_stack_from_mirror(inv.slots[0])
+    let next_hb: SlotStack = if slot_empty { cs_with_max(raw_hb, orig_hb_max) } else { cs_with_max(raw_hb, orig_slot_max) }
+    s.slots[idx] = next_slot
+    s.slots[hb_idx] = next_hb
+    cs_mark_dirty(mut s, idx.to_u16(), mut dirty_count)
+    cs_mark_dirty(mut s, hb_idx.to_u16(), mut dirty_count)
+    true
+}
+
+priv fn cs_apply_pickup_all(
+    mut s: ContainerSession,
+    clicked_idx: u64,
+    param: i32,
+    mut carried_changed: bool,
+    mut dirty_count: u32,
+) -> bool {
+    let clicked_def: SlotDef = s.defs[clicked_idx]
+    if !SlotKind.is_writable(clicked_def.kind) {
+        return false
+    }
+    let carried: SlotStack = cs_norm_stack(s.carried)
+    if SlotStack.is_empty(carried) || carried.count >= SlotStack.effective_max(carried) {
+        return false
+    }
+    if !SlotStack.is_empty(s.slots[clicked_idx]) {
+        return false
+    }
+    let count: u64 = cs_slot_count(s)
+    let orig_ids: Vec<u16> = Vec.with_capacity<u16>(count)
+    let extra: Vec<MirrorSlot> = Vec.with_capacity<MirrorSlot>(count)
+    let mapped_clicked: i32 = -1i32
+    let i: u64 = 0u64
+    while i < count {
+        if SlotKind.is_writable(s.defs[i].kind) {
+            if i == clicked_idx {
+                mapped_clicked = extra.len().to_i32()
+            }
+            orig_ids.push(i.to_u16())
+            extra.push(slot_stack_to_mirror(cs_norm_stack(s.slots[i])))
+        }
+        i += 1u64
+    }
+    if mapped_clicked < 0i32 {
+        return false
+    }
+    let inv: PlayerInvMirror = PlayerInvMirror.new()
+    inv.carried = slot_stack_to_mirror(carried)
+    let drag: [i32; 1] = [0i32; 1]
+    let rules: [SlotGroupRule; 1] = [SlotGroupRule { src_start: 0i32, src_end: 0i32, dst_start: 0i32, dst_end: 0i32, reverse: false }; 1]
+    let deltas: Vec<InvDelta> = Vec.filled<InvDelta>(extra.len() + 2u64, inv_delta_empty())
+    let btn: u8 = if param == 0i32 { 0u8 } else { 1u8 }
+    let out: ClickOutcome = apply_container_click(
+        mut inv,
+        mut extra.view_of_mut(),
+        PLAYER_INV_SLOT_COUNT + mapped_clicked,
+        .PickupAllDouble,
+        btn,
+        drag[0..0],
+        rules[0..0],
+        mut deltas.view_of_mut(),
+    )
+    if !out.changed {
+        return false
+    }
+    let k: u64 = 0u64
+    while k < orig_ids.len() {
+        let sid: u16 = orig_ids[k]
+        let next: SlotStack = slot_stack_from_mirror(extra[k])
+        let prev: SlotStack = cs_norm_stack(s.slots[sid.to_u64()])
+        if next != prev {
+            s.slots[sid.to_u64()] = next
+            cs_mark_dirty(mut s, sid, mut dirty_count)
+        }
+        k += 1u64
+    }
+    s.carried = slot_stack_from_mirror(inv.carried)
+    carried_changed = true
+    true
+}
+
+priv fn cs_drag_slot_accepts(s: ContainerSession, idx: u64, carried: SlotStack) -> bool {
+    let def: SlotDef = s.defs[idx]
+    if !cs_slot_accepts_item(s, def, carried.item_hash) {
+        return false
+    }
+    let cur: SlotStack = cs_norm_stack(s.slots[idx])
+    SlotStack.is_empty(cur) || SlotStack.can_merge(cur, carried)
+}
+
+priv fn cs_apply_quick_craft(
+    mut s: ContainerSession,
+    slot_id: i32,
+    param: i32,
+    is_creative: bool,
+    mut carried_changed: bool,
+    mut dirty_count: u32,
+) -> ClickStatus {
+    let (ok, mode, header): (bool, DragMode, i32) = cs_decode_drag_param(param)
+    if !ok {
+        DragState.clear(mut s.drag_state)
+        return .NoChange
+    }
+    if mode == .CloneCreative && !is_creative {
+        if header == CS_DRAG_HEADER_BEGIN {
+            return .NotCreative
+        }
+        DragState.clear(mut s.drag_state)
+        return .NotCreative
+    }
+    let carried: SlotStack = cs_norm_stack(s.carried)
+    if header == CS_DRAG_HEADER_BEGIN {
+        DragState.clear(mut s.drag_state)
+        if !SlotStack.is_empty(carried) {
+            s.drag_state.mode = mode
+            s.drag_state.active = true
+        }
+        return .NoChange
+    }
+    if header == CS_DRAG_HEADER_ADD {
+        if !s.drag_state.active || s.drag_state.mode != mode || SlotStack.is_empty(carried) {
+            DragState.clear(mut s.drag_state)
+            return .NoChange
+        }
+        let idx: u64 = slot_id.to_u64()
+        let sid_u16: u16 = idx.to_u16()
+        if cs_drag_slot_accepts(s, idx, carried) && !cs_vec_u16_contains(s.drag_state.slots.view_of(), sid_u16) {
+            s.drag_state.slots.push(sid_u16)
+        }
+        return .NoChange
+    }
+    // `header == CS_DRAG_HEADER_END`
+    if !s.drag_state.active || s.drag_state.mode != mode || SlotStack.is_empty(carried) {
+        DragState.clear(mut s.drag_state)
+        return .NoChange
+    }
+    let count: u64 = cs_slot_count(s)
+    let targets: Vec<u16> = Vec.with_capacity<u16>(s.drag_state.slots.len())
+    let has_tight_override: bool = false
+    let carried_max: i32 = SlotStack.effective_max(carried)
+    let ti: u64 = 0u64
+    while ti < s.drag_state.slots.len() {
+        let sid: u16 = s.drag_state.slots[ti]
+        let idx: u64 = sid.to_u64()
+        if idx < count && cs_drag_slot_accepts(s, idx, carried) && !cs_vec_u16_contains(targets.view_of(), sid) {
+            let ov: i32 = s.defs[idx].max_stack_override
+            if ov > 0i32 && ov < carried_max {
+                has_tight_override = true
+            }
+            targets.push(sid)
+        }
+        ti += 1u64
+    }
+    DragState.clear(mut s.drag_state)
+    let k: u64 = targets.len()
+    if k == 0u64 {
+        return .NoChange
+    }
+    if mode == .CloneCreative {
+        let moved: bool = false
+        let i: u64 = 0u64
+        while i < k {
+            let sid: u16 = targets[i]
+            let idx: u64 = sid.to_u64()
+            let cap: i32 = cs_slot_cap(s.defs[idx], carried)
+            let next: SlotStack = SlotStack.new(carried.item_hash, cap, carried_max, carried.meta_id)
+            if next != cs_norm_stack(s.slots[idx]) {
+                s.slots[idx] = next
+                cs_mark_dirty(mut s, sid, mut dirty_count)
+                moved = true
+            }
+            i += 1u64
+        }
+        return if moved { .Applied } else { .NoChange }
+    }
+    if !has_tight_override {
+        let inv: PlayerInvMirror = PlayerInvMirror.new()
+        inv.carried = slot_stack_to_mirror(carried)
+        let extra: Vec<MirrorSlot> = Vec.with_capacity<MirrorSlot>(k)
+        let drag_ids: Vec<i32> = Vec.with_capacity<i32>(k)
+        let i: u64 = 0u64
+        while i < k {
+            extra.push(slot_stack_to_mirror(cs_norm_stack(s.slots[targets[i].to_u64()])))
+            drag_ids.push(PLAYER_INV_SLOT_COUNT + i.to_i32())
+            i += 1u64
+        }
+        let rules: [SlotGroupRule; 1] = [SlotGroupRule { src_start: 0i32, src_end: 0i32, dst_start: 0i32, dst_end: 0i32, reverse: false }; 1]
+        let deltas: Vec<InvDelta> = Vec.filled<InvDelta>(k + 2u64, inv_delta_empty())
+        let pim_kind: ContainerClickKind = if mode == .EvenSplit { .DragEndEven } else { .DragEndOne }
+        let out: ClickOutcome = apply_container_click(
+            mut inv,
+            mut extra.view_of_mut(),
+            CONTAINER_SLOT_OUTSIDE,
+            pim_kind,
+            0u8,
+            drag_ids.view_of(),
+            rules[0..0],
+            mut deltas.view_of_mut(),
+        )
+        if !out.changed {
+            return .NoChange
+        }
+        let j: u64 = 0u64
+        while j < k {
+            let sid: u16 = targets[j]
+            let next: SlotStack = slot_stack_from_mirror(extra[j])
+            if next != cs_norm_stack(s.slots[sid.to_u64()]) {
+                s.slots[sid.to_u64()] = next
+                cs_mark_dirty(mut s, sid, mut dirty_count)
+            }
+            j += 1u64
+        }
+        s.carried = slot_stack_from_mirror(inv.carried)
+        carried_changed = true
+        return .Applied
+    }
+    let share: i32 = if mode == .EvenSplit {
+        let carried_u: u64 = carried.count.to_u64()
+        if k > carried_u {
+            return .NoChange
+        }
+        (carried_u / k).to_i32()
+    } else {
+        1i32
+    }
+    if share <= 0i32 {
+        return .NoChange
+    }
+    let rem: i32 = carried.count
+    let inv2: PlayerInvMirror = PlayerInvMirror.new()
+    let m: u64 = 0u64
+    while m < k && rem > 0i32 {
+        let sid: u16 = targets[m]
+        let idx: u64 = sid.to_u64()
+        let def: SlotDef = s.defs[idx]
+        let dst: SlotStack = cs_norm_stack(s.slots[idx])
+        let give: i32 = cs_min_i32(share, rem)
+        let chunk: SlotStack = cs_with_count(carried, give)
+        if cs_move_one_via_pim(mut inv2, mut chunk, mut dst, def, SlotStack.is_empty(dst)) {
+            let placed: i32 = give - chunk.count
+            rem -= placed
+            s.slots[idx] = dst
+            cs_mark_dirty(mut s, sid, mut dirty_count)
+        }
+        m += 1u64
+    }
+    if rem == carried.count {
+        return .NoChange
+    }
+    s.carried = cs_with_count(carried, rem)
+    carried_changed = true
+    .Applied
+}
+
+/// Applies one authoritative container click to `s`.
+///
+/// Rejects `!can_reach` (`OutOfReach`), `rev != s.screen_rev` (`StaleRevision`), and out-of-range
+/// `slot_id` (`InvalidSlot`) without mutating any field of `s`. Pass `CONTAINER_SLOT_OUTSIDE`
+/// (`-999`) for outside clicks on `PickupLeft`, `PickupRight`, `ThrowOne`, `ThrowAll`, and
+/// `QuickCraft` begin/end steps.
+pub fn apply_click(
+    mut s: ContainerSession,
+    rev: u32,
+    slot_id: i32,
+    action: SlotAction,
+    param: i32,
+    is_creative: bool,
+    can_reach: bool,
+) -> ClickResult {
+    if !can_reach {
+        return cs_click_rejected(.OutOfReach, s.screen_rev)
+    }
+    if rev != s.screen_rev {
+        return cs_click_rejected(.StaleRevision, s.screen_rev)
+    }
+    let count: u64 = cs_slot_count(s)
+    let is_outside: bool = slot_id == CONTAINER_SLOT_OUTSIDE
+    if is_outside {
+        if !cs_action_allows_outside(action, param) {
+            return cs_click_rejected(.InvalidSlot, s.screen_rev)
+        }
+    } else if slot_id < 0i32 || slot_id.to_u64() >= count {
+        return cs_click_rejected(.InvalidSlot, s.screen_rev)
+    }
+
+    if action != .QuickCraft && s.drag_state.active {
+        DragState.clear(mut s.drag_state)
+    }
+
+    let carried_changed: bool = false
+    let dirty_count: u32 = 0u32
+    let dropped: SlotStack = SlotStack.empty()
+
+    if action == .QuickCraft {
+        let status: ClickStatus = cs_apply_quick_craft(mut s, slot_id, param, is_creative, mut carried_changed, mut dirty_count)
+        if status == .Applied {
+            s.screen_rev = wrap_inc_u32(s.screen_rev)
+            return cs_click_result(.Applied, true, carried_changed, dirty_count, dropped, s.screen_rev)
+        }
+        return cs_click_result(status, false, false, 0u32, dropped, s.screen_rev)
+    }
+
+    if is_outside {
+        let pim_kind: ContainerClickKind = match action {
+            .PickupLeft => .PickupLeft,
+            .PickupRight => .PickupRight,
+            .ThrowOne => .ThrowOne,
+            _ => .ThrowAll,
+        }
+        let changed: bool = cs_run_outside_throw(mut s, pim_kind, mut carried_changed, mut dropped)
+        if changed {
+            s.screen_rev = wrap_inc_u32(s.screen_rev)
+            return cs_click_result(.Applied, true, carried_changed, dirty_count, dropped, s.screen_rev)
+        }
+        return cs_click_result(.NoChange, false, false, 0u32, dropped, s.screen_rev)
+    }
+
+    let idx: u64 = slot_id.to_u64()
+    let def: SlotDef = s.defs[idx]
+    if def.kind == .GhostFilter {
+        let g_status: ClickStatus = cs_apply_ghost_click(mut s, idx, action, param, is_creative, mut carried_changed, mut dirty_count)
+        if g_status == .Applied {
+            s.screen_rev = wrap_inc_u32(s.screen_rev)
+            return cs_click_result(.Applied, true, carried_changed, dirty_count, dropped, s.screen_rev)
+        }
+        return cs_click_result(g_status, false, false, 0u32, dropped, s.screen_rev)
+    }
+
+    let changed: bool = match action {
+        .PickupLeft => {
+            if def.kind == .MachineOutput {
+                cs_apply_output_pickup(mut s, idx, mut carried_changed, mut dirty_count)
+            } else {
+                cs_apply_single_via_pim(mut s, idx, .PickupLeft, true, mut carried_changed, mut dirty_count, mut dropped)
+            }
+        }
+        .PickupRight => {
+            if def.kind == .MachineOutput {
+                cs_apply_output_pickup(mut s, idx, mut carried_changed, mut dirty_count)
+            } else {
+                cs_apply_single_via_pim(mut s, idx, .PickupRight, true, mut carried_changed, mut dirty_count, mut dropped)
+            }
+        }
+        .QuickMove => cs_apply_quick_move(mut s, idx, mut dirty_count),
+        .SwapHotbar => cs_apply_swap_hotbar(mut s, idx, param, mut dirty_count),
+        .CloneCreative => {
+            if !is_creative {
+                return cs_click_rejected(.NotCreative, s.screen_rev)
+            }
+            cs_apply_single_via_pim(mut s, idx, .CloneCreative, false, mut carried_changed, mut dirty_count, mut dropped)
+        }
+        .ThrowOne => cs_apply_single_via_pim(mut s, idx, .ThrowOne, false, mut carried_changed, mut dirty_count, mut dropped),
+        .ThrowAll => cs_apply_single_via_pim(mut s, idx, .ThrowAll, false, mut carried_changed, mut dirty_count, mut dropped),
+        .PickupAll => cs_apply_pickup_all(mut s, idx, param, mut carried_changed, mut dirty_count),
+        .Scroll => false,
+        .QuickCraft => false,
+    }
+
+    if changed {
+        s.screen_rev = wrap_inc_u32(s.screen_rev)
+        return cs_click_result(.Applied, true, carried_changed, dirty_count, dropped, s.screen_rev)
+    }
+    cs_click_result(.NoChange, false, false, 0u32, dropped, s.screen_rev)
+}
+
+priv fn cs_transfer_result(
+    status: TransferStatus,
+    changed: bool,
+    craft_count: u32,
+    dirty_count: u32,
+    missing_index: i32,
+    new_rev: u32,
+) -> TransferResult {
+    TransferResult {
+        status: status,
+        changed: changed,
+        craft_count: craft_count,
+        dirty_count: dirty_count,
+        missing_index: missing_index,
+        new_rev: new_rev,
+    }
+}
+
+priv fn cs_clone_slots(s: ContainerSession, count: u64) -> Vec<SlotStack> {
+    let out: Vec<SlotStack> = Vec.with_capacity<SlotStack>(count)
+    let i: u64 = 0u64
+    while i < count {
+        out.push(cs_norm_stack(s.slots[i]))
+        i += 1u64
+    }
+    out
+}
+
+priv fn cs_copy_slots(src: [SlotStack], mut dst: Vec<SlotStack>) {
+    dst.clear()
+    let i: u64 = 0u64
+    while i < src.len() {
+        dst.push(src[i])
+        i += 1u64
+    }
+}
+
+priv fn cs_return_stack_to_player(
+    s: ContainerSession,
+    mut work: Vec<SlotStack>,
+    count: u64,
+    stack_in: SlotStack,
+    mut inv: PlayerInvMirror,
+) -> bool {
+    let stack: SlotStack = stack_in
+    let kind_pass: u8 = 0u8
+    while kind_pass < 2u8 && !SlotStack.is_empty(stack) {
+        let want_kind: SlotKind = if kind_pass == 0u8 { .PlayerMain } else { .PlayerHotbar }
+        let mode_pass: u8 = 0u8
+        while mode_pass < 2u8 && !SlotStack.is_empty(stack) {
+            let allow_empty: bool = mode_pass == 1u8
+            let i: u64 = 0u64
+            while i < count && !SlotStack.is_empty(stack) {
+                let def: SlotDef = s.defs[i]
+                if def.kind == want_kind && cs_slot_accepts_item(s, def, stack.item_hash) {
+                    let dst: SlotStack = work[i]
+                    if cs_move_one_via_pim(mut inv, mut stack, mut dst, def, allow_empty) {
+                        work[i] = dst
+                    }
+                }
+                i += 1u64
+            }
+            mode_pass += 1u8
+        }
+        kind_pass += 1u8
+    }
+    SlotStack.is_empty(stack)
+}
+
+priv fn cs_count_player_exact(
+    s: ContainerSession,
+    work: [SlotStack],
+    count: u64,
+    item_hash: u64,
+    meta_id: u32,
+) -> i64 {
+    let total: i64 = 0i64
+    let i: u64 = 0u64
+    while i < count {
+        if SlotKind.is_player_inv(s.defs[i].kind) {
+            let st: SlotStack = work[i]
+            if !SlotStack.is_empty(st) && st.item_hash == item_hash && st.meta_id == meta_id {
+                total += st.count.to_i64()
+            }
+        }
+        i += 1u64
+    }
+    total
+}
+
+priv fn cs_pick_jei_candidate(
+    s: ContainerSession,
+    work: [SlotStack],
+    count: u64,
+    target_def: SlotDef,
+    req_hash: u64,
+    is_tag: bool,
+    need: i64,
+) -> (bool, u64, u32) {
+    let meta_pass: u8 = 0u8
+    while meta_pass < 2u8 {
+        let kind_pass: u8 = 0u8
+        while kind_pass < 2u8 {
+            let want_kind: SlotKind = if kind_pass == 0u8 { .PlayerMain } else { .PlayerHotbar }
+            let i: u64 = 0u64
+            while i < count {
+                if s.defs[i].kind == want_kind {
+                    let st: SlotStack = work[i]
+                    if !SlotStack.is_empty(st) {
+                        let meta_ok: bool = if meta_pass == 0u8 { st.meta_id == 0u32 } else { st.meta_id != 0u32 }
+                        if meta_ok
+                            && cs_req_matches(s, st.item_hash, req_hash, is_tag)
+                            && cs_slot_accepts_item(s, target_def, st.item_hash)
+                            && need <= cs_slot_cap(target_def, st).to_i64()
+                            && cs_count_player_exact(s, work, count, st.item_hash, st.meta_id) >= need
+                        {
+                            return (true, st.item_hash, st.meta_id)
+                        }
+                    }
+                }
+                i += 1u64
+            }
+            kind_pass += 1u8
+        }
+        meta_pass += 1u8
+    }
+    (false, 0u64, 0u32)
+}
+
+priv fn cs_pull_exact_into_target(
+    s: ContainerSession,
+    mut work: Vec<SlotStack>,
+    count: u64,
+    tid: u64,
+    item_hash: u64,
+    meta_id: u32,
+    to_pull_in: i64,
+    mut inv: PlayerInvMirror,
+) -> bool {
+    let to_pull: i64 = to_pull_in
+    let target_def: SlotDef = s.defs[tid]
+    let kind_pass: u8 = 0u8
+    while kind_pass < 2u8 && to_pull > 0i64 {
+        let want_kind: SlotKind = if kind_pass == 0u8 { .PlayerMain } else { .PlayerHotbar }
+        let i: u64 = 0u64
+        while i < count && to_pull > 0i64 {
+            if s.defs[i].kind == want_kind {
+                let src: SlotStack = work[i]
+                if !SlotStack.is_empty(src) && src.item_hash == item_hash && src.meta_id == meta_id {
+                    let take_i64: i64 = if src.count.to_i64() < to_pull { src.count.to_i64() } else { to_pull }
+                    let take: i32 = take_i64.to_i32()
+                    let chunk: SlotStack = cs_with_count(src, take)
+                    let dst: SlotStack = work[tid]
+                    if cs_move_one_via_pim(mut inv, mut chunk, mut dst, target_def, SlotStack.is_empty(dst)) {
+                        let moved: i32 = take - chunk.count
+                        work[tid] = dst
+                        work[i] = cs_with_count(src, src.count - moved)
+                        to_pull -= moved.to_i64()
+                    }
+                }
+            }
+            i += 1u64
+        }
+        kind_pass += 1u8
+    }
+    to_pull == 0i64
+}
+
+priv fn cs_try_fill_jei_batch(
+    s: ContainerSession,
+    base: [SlotStack],
+    count: u64,
+    required: [(u64, i32, bool)],
+    target_slots: [u16],
+    order: [u64],
+    batch_k: u32,
+    mut trial: Vec<SlotStack>,
+    mut inv: PlayerInvMirror,
+) -> i32 {
+    cs_copy_slots(base, mut trial)
+    let k_i64: i64 = batch_k.to_i64()
+    let oi: u64 = 0u64
+    while oi < order.len() {
+        let ri: u64 = order[oi]
+        let (req_hash, req_count, is_tag): (u64, i32, bool) = required[ri]
+        if req_count > 0i32 && req_hash != 0u64 {
+            let need: i64 = req_count.to_i64() * k_i64
+            let tid: u64 = target_slots[ri].to_u64()
+            let target_def: SlotDef = s.defs[tid]
+            let cur: SlotStack = trial[tid]
+            if SlotStack.is_empty(cur) {
+                let (found, ih, mid): (bool, u64, u32) = cs_pick_jei_candidate(s, trial.view_of(), count, target_def, req_hash, is_tag, need)
+                if !found {
+                    return ri.to_i32()
+                }
+                if !cs_pull_exact_into_target(s, mut trial, count, tid, ih, mid, need, mut inv) {
+                    return ri.to_i32()
+                }
+            } else {
+                let cur_i64: i64 = cur.count.to_i64()
+                if cur_i64 < need {
+                    let cap_i64: i64 = cs_slot_cap(target_def, cur).to_i64()
+                    if need > cap_i64 {
+                        return ri.to_i32()
+                    }
+                    let extra: i64 = need - cur_i64
+                    if cs_count_player_exact(s, trial.view_of(), count, cur.item_hash, cur.meta_id) < extra {
+                        return ri.to_i32()
+                    }
+                    if !cs_pull_exact_into_target(s, mut trial, count, tid, cur.item_hash, cur.meta_id, extra, mut inv) {
+                        return ri.to_i32()
+                    }
+                }
+            }
+        }
+        oi += 1u64
+    }
+    -1i32
+}
+
+priv fn cs_commit_jei_work(mut s: ContainerSession, work: [SlotStack], count: u64) -> u32 {
+    let dirty_count: u32 = 0u32
+    let i: u64 = 0u64
+    while i < count {
+        let prev: SlotStack = cs_norm_stack(s.slots[i])
+        let next: SlotStack = work[i]
+        if next != prev {
+            s.slots[i] = next
+            cs_mark_dirty(mut s, i.to_u16(), mut dirty_count)
+        }
+        i += 1u64
+    }
+    if dirty_count > 0u32 {
+        DragState.clear(mut s.drag_state)
+        s.screen_rev = wrap_inc_u32(s.screen_rev)
+    }
+    dirty_count
+}
+
+/// Atomically transfers matching ingredients from `PlayerMain` and `PlayerHotbar` into
+/// `target_slots` for a JEI `[+]` recipe request.
+///
+/// Each entry in `required` is `(item_or_tag_hash, count_per_craft, is_tag)` paired with the
+/// matching slot identifier in `target_slots`. Previous mismatched items occupying `target_slots`
+/// are returned to `PlayerMain` and `PlayerHotbar` first. Exact items (`is_tag == false`) are
+/// allocated before tag wildcards (`is_tag == true`), and `meta_id` is preserved without mixing
+/// incompatible metadata within a slot. When `max_craft` is `true`, binary search finds the
+/// largest feasible batch count. Any error (`OutOfReach`, `StaleRevision`, `InvalidRequest`,
+/// `InvalidTarget`, `InventoryFull`, or `MissingIngredients`) aborts with zero mutation to `s`.
+pub fn apply_jei_recipe_transfer(
+    mut s: ContainerSession,
+    rev: u32,
+    required: [(u64, i32, bool)],
+    target_slots: [u16],
+    max_craft: bool,
+    can_reach: bool,
+) -> TransferResult {
+    if !can_reach {
+        return cs_transfer_result(.OutOfReach, false, 0u32, 0u32, -1i32, s.screen_rev)
+    }
+    if rev != s.screen_rev {
+        return cs_transfer_result(.StaleRevision, false, 0u32, 0u32, -1i32, s.screen_rev)
+    }
+    let req_len: u64 = required.len()
+    if req_len != target_slots.len() {
+        return cs_transfer_result(.InvalidRequest, false, 0u32, 0u32, -1i32, s.screen_rev)
+    }
+    if req_len == 0u64 {
+        return cs_transfer_result(.NoChange, false, 0u32, 0u32, -1i32, s.screen_rev)
+    }
+    let count: u64 = cs_slot_count(s)
+    let has_required: bool = false
+    let vi: u64 = 0u64
+    while vi < req_len {
+        let (rh, rc, _): (u64, i32, bool) = required[vi]
+        if rc < 0i32 || (rc > 0i32 && rh == 0u64) {
+            return cs_transfer_result(.InvalidRequest, false, 0u32, 0u32, -1i32, s.screen_rev)
+        }
+        if rc > 0i32 {
+            has_required = true
+        }
+        let tid_u16: u16 = target_slots[vi]
+        let tid: u64 = tid_u16.to_u64()
+        if tid >= count {
+            return cs_transfer_result(.InvalidTarget, false, 0u32, 0u32, -1i32, s.screen_rev)
+        }
+        let tdef: SlotDef = s.defs[tid]
+        if !SlotKind.is_writable(tdef.kind) || SlotKind.is_player_inv(tdef.kind) {
+            return cs_transfer_result(.InvalidTarget, false, 0u32, 0u32, -1i32, s.screen_rev)
+        }
+        let dj: u64 = 0u64
+        while dj < vi {
+            if target_slots[dj] == tid_u16 {
+                return cs_transfer_result(.InvalidTarget, false, 0u32, 0u32, -1i32, s.screen_rev)
+            }
+            dj += 1u64
+        }
+        vi += 1u64
+    }
+
+    let base: Vec<SlotStack> = cs_clone_slots(s, count)
+    let inv: PlayerInvMirror = PlayerInvMirror.new()
+    let ci: u64 = 0u64
+    while ci < req_len {
+        let (rh, rc, is_tag): (u64, i32, bool) = required[ci]
+        let tid: u64 = target_slots[ci].to_u64()
+        let cur: SlotStack = base[tid]
+        if !SlotStack.is_empty(cur) {
+            let matches: bool = rc > 0i32 && cs_req_matches(s, cur.item_hash, rh, is_tag) && cs_slot_accepts_item(s, s.defs[tid], cur.item_hash)
+            if !matches {
+                base[tid] = SlotStack.empty()
+                if !cs_return_stack_to_player(s, mut base, count, cur, mut inv) {
+                    return cs_transfer_result(.InventoryFull, false, 0u32, 0u32, -1i32, s.screen_rev)
+                }
+            }
+        }
+        ci += 1u64
+    }
+
+    if !has_required {
+        let dirty: u32 = cs_commit_jei_work(mut s, base.view_of(), count)
+        if dirty > 0u32 {
+            return cs_transfer_result(.Ok, true, 0u32, dirty, -1i32, s.screen_rev)
+        }
+        return cs_transfer_result(.NoChange, false, 0u32, 0u32, -1i32, s.screen_rev)
+    }
+
+    let order: Vec<u64> = Vec.with_capacity<u64>(req_len)
+    let pass: u8 = 0u8
+    while pass < 2u8 {
+        let oi: u64 = 0u64
+        while oi < req_len {
+            let (_, rc, is_tag): (u64, i32, bool) = required[oi]
+            if rc > 0i32 && ((pass == 0u8 && !is_tag) || (pass == 1u8 && is_tag)) {
+                order.push(oi)
+            }
+            oi += 1u64
+        }
+        pass += 1u8
+    }
+
+    let min_existing: u32 = CS_U32_MAX
+    let hi_bound: u32 = CS_U32_MAX
+    let ei: u64 = 0u64
+    while ei < req_len {
+        let (rh, rc, is_tag): (u64, i32, bool) = required[ei]
+        if rc > 0i32 {
+            let tid: u64 = target_slots[ei].to_u64()
+            let tdef: SlotDef = s.defs[tid]
+            let cur: SlotStack = base[tid]
+            let cur_sets: u32 = if SlotStack.is_empty(cur) { 0u32 } else { (cur.count / rc).to_u32() }
+            if cur_sets < min_existing {
+                min_existing = cur_sets
+            }
+            let max_cap: i32 = if !SlotStack.is_empty(cur) {
+                cs_slot_cap(tdef, cur)
+            } else {
+                let best_c: i32 = 0i32
+                let pi: u64 = 0u64
+                while pi < count {
+                    if SlotKind.is_player_inv(s.defs[pi].kind) {
+                        let ps: SlotStack = base[pi]
+                        if !SlotStack.is_empty(ps) && cs_req_matches(s, ps.item_hash, rh, is_tag) && cs_slot_accepts_item(s, tdef, ps.item_hash) {
+                            let c: i32 = cs_slot_cap(tdef, ps)
+                            if c > best_c {
+                                best_c = c
+                            }
+                        }
+                    }
+                    pi += 1u64
+                }
+                best_c
+            }
+            let slot_hi: u32 = if max_cap <= 0i32 { 0u32 } else { (max_cap / rc).to_u32() }
+            if slot_hi < hi_bound {
+                hi_bound = slot_hi
+            }
+        }
+        ei += 1u64
+    }
+    if min_existing == CS_U32_MAX {
+        min_existing = 0u32
+    }
+    if hi_bound == CS_U32_MAX {
+        hi_bound = 0u32
+    }
+    if hi_bound > CS_I32_MAX.to_u32() {
+        hi_bound = CS_I32_MAX.to_u32()
+    }
+
+    let best_work: Vec<SlotStack> = Vec.with_capacity<SlotStack>(count)
+    let trial: Vec<SlotStack> = Vec.with_capacity<SlotStack>(count)
+    let best_k: u32 = 0u32
+
+    if min_existing == 0u32 {
+        let miss: i32 = cs_try_fill_jei_batch(s, base.view_of(), count, required, target_slots, order.view_of(), 1u32, mut best_work, mut inv)
+        if miss >= 0i32 {
+            return cs_transfer_result(.MissingIngredients, false, 0u32, 0u32, miss, s.screen_rev)
+        }
+        best_k = 1u32
+    } else {
+        cs_copy_slots(base.view_of(), mut best_work)
+        best_k = min_existing
+        if !max_craft && min_existing < hi_bound {
+            let miss_next: i32 = cs_try_fill_jei_batch(s, base.view_of(), count, required, target_slots, order.view_of(), min_existing + 1u32, mut trial, mut inv)
+            if miss_next < 0i32 {
+                best_k = min_existing + 1u32
+                let prev: Vec<SlotStack> = std.mem.replace<Vec<SlotStack>>(mut best_work, move trial)
+                trial = move prev
+            }
+        }
+    }
+
+    if max_craft && hi_bound > best_k {
+        let lo: u32 = best_k + 1u32
+        let hi: u32 = hi_bound
+        while lo <= hi {
+            let mid: u32 = lo + (hi - lo) / 2u32
+            let miss_m: i32 = cs_try_fill_jei_batch(s, base.view_of(), count, required, target_slots, order.view_of(), mid, mut trial, mut inv)
+            if miss_m < 0i32 {
+                best_k = mid
+                let prev: Vec<SlotStack> = std.mem.replace<Vec<SlotStack>>(mut best_work, move trial)
+                trial = move prev
+                lo = mid + 1u32
+            } else {
+                hi = mid - 1u32
+            }
+        }
+    }
+
+    let dirty: u32 = cs_commit_jei_work(mut s, best_work.view_of(), count)
+    if dirty > 0u32 {
+        return cs_transfer_result(.Ok, true, best_k, dirty, -1i32, s.screen_rev)
+    }
+    cs_transfer_result(.NoChange, false, best_k, 0u32, -1i32, s.screen_rev)
+}
+
+priv fn cs_mass_add(mut totals: Vec<(u64, u32, i64)>, stack: SlotStack) {
+    let norm: SlotStack = cs_norm_stack(stack)
+    if SlotStack.is_empty(norm) {
+        return
+    }
+    let add: i64 = norm.count.to_i64()
+    let i: u64 = 0u64
+    while i < totals.len() {
+        let (ih, mid, sum): (u64, u32, i64) = totals[i]
+        if ih == norm.item_hash && mid == norm.meta_id {
+            totals[i] = (ih, mid, sum + add)
+            return
+        }
+        i += 1u64
+    }
+    totals.push((norm.item_hash, norm.meta_id, add))
+}
+
+priv fn cs_mass_sort(mut totals: Vec<(u64, u32, i64)>) {
+    let n: u64 = totals.len()
+    let i: u64 = 1u64
+    while i < n {
+        let cur: (u64, u32, i64) = totals[i]
+        let (ch, cm, _): (u64, u32, i64) = cur
+        let j: u64 = i
+        while j > 0u64 {
+            let prev: (u64, u32, i64) = totals[j - 1u64]
+            let (ph, pm, _): (u64, u32, i64) = prev
+            let before: bool = if ch != ph { ch < ph } else { cm < pm }
+            if !before {
+                break
+            }
+            totals[j] = prev
+            j -= 1u64
+        }
+        totals[j] = cur
+        i += 1u64
+    }
+}
+
+/// Computes the exact sorted `(item_hash, meta_id, total_count)` mass inventory across all real
+/// slots in `s.slots`, `s.carried`, and `s.dropped_items`, excluding `SlotKind.GhostFilter` slots.
+pub fn compute_total_mass(s: ContainerSession) -> Vec<(u64, u32, i64)> {
+    let totals: Vec<(u64, u32, i64)> = Vec.new<(u64, u32, i64)>()
+    let i: u64 = 0u64
+    while i < s.slots.len() {
+        let is_ghost: bool = i < s.defs.len() && s.defs[i].kind == .GhostFilter
+        if !is_ghost {
+            cs_mass_add(mut totals, s.slots[i])
+        }
+        i += 1u64
+    }
+    cs_mass_add(mut totals, s.carried)
+    let d: u64 = 0u64
+    while d < s.dropped_items.len() {
+        cs_mass_add(mut totals, s.dropped_items[d])
+        d += 1u64
+    }
+    cs_mass_sort(mut totals)
+    totals
+}
+
+/// Returns `true` when two sorted mass vectors returned by `compute_total_mass` match identically.
+pub fn mass_totals_equal(a: [(u64, u32, i64)], b: [(u64, u32, i64)]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        let (ah, am, ac): (u64, u32, i64) = a[i]
+        let (bh, bm, bc): (u64, u32, i64) = b[i]
+        if ah != bh || am != bm || ac != bc {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Returns the recorded mass for `(item_hash, meta_id)` in a slice produced by `compute_total_mass`.
+pub fn mass_of(totals: [(u64, u32, i64)], item_hash: u64, meta_id: u32) -> i64 {
+    let i: u64 = 0u64
+    while i < totals.len() {
+        let (ih, mid, sum): (u64, u32, i64) = totals[i]
+        if ih == item_hash && mid == meta_id {
+            return sum
+        }
+        i += 1u64
+    }
+    0i64
+}

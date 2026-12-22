@@ -1,0 +1,2094 @@
+namespace font
+
+// Minecraft font definition parser, bitmap width scanner, GNU Unifont `.hex` decoder,
+// paged `GL_TEXTURE_2D_ARRAY` RGBA8 glyph atlas, and unified `FontSystem` (`caps: []`).
+
+/// Width and height in texels of each square RGBA8 atlas page.
+pub const ATLAS_PAGE_SIZE: u16 = 512u16
+
+/// Maximum number of `512x512` RGBA8 pages stored in one `FontAtlasPages` array.
+pub const ATLAS_MAX_PAGES: u16 = 32u16
+
+/// Byte size of one `512x512` RGBA8 atlas page (`1,048,576` bytes).
+pub const ATLAS_PAGE_BYTES: u64 = 512u64 * 512u64 * 4u64
+
+/// Unicode replacement character (`U+FFFD`) used as the missing-glyph (tofu) slot.
+pub const TOFU_CODEPOINT: u32 = 0xFFFDu32
+
+/// Default logical pixel advance for a missing glyph when `U+FFFD` is not packed in the atlas.
+pub const TOFU_FALLBACK_ADVANCE: i32 = 6i32
+
+/// Default height in logical pixels for a Minecraft `bitmap` font provider.
+pub const DEFAULT_BITMAP_HEIGHT: i32 = 8i32
+
+/// Default point size for a Minecraft `ttf` font provider.
+pub const DEFAULT_TTF_SIZE: f32 = 11.0f32
+
+/// Default oversample factor for a Minecraft `ttf` font provider.
+pub const DEFAULT_TTF_OVERSAMPLE: f32 = 1.0f32
+
+priv const SECTION_CODEPOINT: u32 = 0x00A7u32
+priv const MAX_UNICODE_SCALAR: u32 = 0x10FFFFu32
+priv const SURROGATE_LO: u32 = 0xD800u32
+priv const SURROGATE_HI: u32 = 0xDFFFu32
+priv const UNIHEX_HEIGHT: u8 = 16u8
+priv const UNIHEX_MAX_COL: i64 = 31i64
+priv const HASH_SEED: u64 = 0x9E37_79B9_7F4A_7C15u64
+priv const INITIAL_SLOT_CAP: u64 = 32u64
+
+priv const MAX_FONT_PROVIDERS: u64 = 1024u64
+priv const MAX_SPACE_ADVANCES: u64 = 65536u64
+priv const MAX_BITMAP_ROWS: u64 = 1024u64
+priv const MAX_BITMAP_COLS: u64 = 1024u64
+priv const MAX_BITMAP_CELLS: u64 = 65536u64
+priv const MAX_UNIHEX_OVERRIDES: u64 = 16384u64
+priv const MAX_TTF_SKIP: u64 = 65536u64
+priv const MAX_REF_DEPTH: u32 = 32u32
+priv const MAX_RESOLVED_PROVIDERS: u64 = 4096u64
+priv const MAX_ATLAS_GLYPHS: u64 = 131072u64
+
+/// Errors returned while parsing Minecraft font definitions, resolving references, or packing glyphs.
+@derive(Copy, Eq)
+pub enum McFontError {
+    /// Input JSON failed RFC 8259 syntax validation or contained an invalid escape or UTF-8 sequence.
+    InvalidJson,
+    /// Input contained unexpected non-whitespace tokens after the root JSON value.
+    TrailingData,
+    /// A JSON value had an unexpected type (for example a string where an object or integer was required).
+    InvalidType,
+    /// A required JSON object field was absent.
+    MissingField,
+    /// A JSON object declared the same field more than once.
+    DuplicateField,
+    /// A provider declared a `type` outside `space`, `bitmap`, `unihex`, `reference`, and `ttf`.
+    UnknownProviderType,
+    /// A provider `filter` declared an option key outside `uniform` and `jp`.
+    UnknownFilterOption,
+    /// A field value was empty, non-finite, out of range, or violated an invariant such as `ascent <= height`.
+    InvalidValue,
+    /// A bitmap `chars` grid was empty, had an empty row, or had mismatched codepoint counts across rows.
+    InvalidCharGrid,
+    /// A `reference` provider pointed to a font ID that was not registered in the provided definitions.
+    MissingReference,
+    /// Resolving `reference` providers encountered a direct or indirect cycle.
+    ReferenceCycle,
+    /// Input exceeded a safety bound on provider count, grid size, reference depth, or glyph table size.
+    LimitExceeded,
+    /// A glyph exceeded `ATLAS_PAGE_SIZE` (`512x512`) in width or height.
+    GlyphTooLarge,
+    /// A caller-supplied RGBA8 or alpha pixel buffer was shorter than `w * h` pixels.
+    TruncatedBitmap,
+    /// All `ATLAS_MAX_PAGES` (`32`) atlas pages are full and cannot fit another glyph.
+    AtlasFull,
+}
+
+/// Filter predicate for a single Minecraft font option (`uniform` or `jp`).
+@derive(Copy, Eq)
+pub enum FilterMatch {
+    /// Provider is active regardless of the option state.
+    Any,
+    /// Provider is active only when the option is enabled.
+    RequireTrue,
+    /// Provider is active only when the option is disabled.
+    RequireFalse,
+}
+
+/// Provider-level `filter` conditions matching Minecraft `FontOption` flags.
+@derive(Copy, Eq)
+pub struct FontFilter {
+    /// Condition on the `uniform` font option.
+    pub uniform: FilterMatch,
+    /// Condition on the `jp` (Japanese glyph variants) font option.
+    pub jp: FilterMatch,
+}
+
+/// Active client font option flags evaluated when resolving provider `filter` rules.
+@derive(Copy, Eq)
+pub struct FontOptions {
+    /// Whether the Force Unicode (`uniform`) option is enabled.
+    pub uniform: bool,
+    /// Whether the Japanese Glyph Variants (`jp`) option is enabled.
+    pub jp: bool,
+}
+
+/// Single codepoint advance entry from a `type: "space"` font provider.
+@derive(Copy, Eq)
+pub struct SpaceAdvance {
+    /// Unicode scalar codepoint (`0x0000..=0x10FFFF`, excluding surrogates).
+    pub codepoint: u32,
+    /// Horizontal advance in logical pixels (may be zero, negative, or fractional).
+    pub advance: f32,
+}
+
+/// Parsed Minecraft `type: "space"` font provider definition.
+pub struct SpaceProvider {
+    /// Explicit per-codepoint horizontal advances in declaration order.
+    pub advances: Vec<SpaceAdvance>,
+}
+
+/// Parsed Minecraft `type: "bitmap"` font provider definition.
+pub struct BitmapProvider {
+    /// Resource location of the bitmap texture (for example `"minecraft:font/ascii.png"`).
+    pub file: str,
+    /// Vertical baseline offset in logical pixels (guaranteed `ascent <= height`).
+    pub ascent: i32,
+    /// Nominal glyph height in logical pixels (defaults to `8`, guaranteed `> 0`).
+    pub height: i32,
+    /// Number of rows in the `chars` grid (guaranteed `> 0`).
+    pub rows: u32,
+    /// Number of Unicode codepoints per row (guaranteed `> 0`, uniform across all rows).
+    pub cols: u32,
+    /// Row-major decoded Unicode scalar codepoints (`rows * cols` entries; `0` denotes an empty `\u0000` slot).
+    pub codepoints: Vec<u32>,
+}
+
+/// Inclusive codepoint range override for a `type: "unihex"` font provider.
+@derive(Copy, Eq)
+pub struct UnihexSizeOverride {
+    /// First Unicode scalar codepoint in the inclusive range.
+    pub from: u32,
+    /// Last Unicode scalar codepoint in the inclusive range (guaranteed `from <= to`).
+    pub to: u32,
+    /// Inclusive leftmost column (`0..=31`).
+    pub left: u8,
+    /// Inclusive rightmost column (`left..=31`).
+    pub right: u8,
+}
+
+/// Parsed Minecraft `type: "unihex"` font provider definition.
+pub struct UnihexProvider {
+    /// Resource location of the Unifont `.hex.zip` archive.
+    pub hex_file: str,
+    /// Explicit glyph width overrides applied in declaration order.
+    pub size_overrides: Vec<UnihexSizeOverride>,
+}
+
+/// Parsed Minecraft `type: "reference"` font provider definition.
+pub struct ReferenceProvider {
+    /// Referenced font definition ID (for example `"minecraft:include/default"`).
+    pub id: str,
+}
+
+/// Parsed Minecraft `type: "ttf"` font provider definition.
+pub struct TtfProvider {
+    /// Resource location of the TrueType font file.
+    pub file: str,
+    /// Point size (defaults to `11.0`, guaranteed finite and `> 0`).
+    pub size: f32,
+    /// Rasterization oversample factor (defaults to `1.0`, guaranteed finite and `> 0`).
+    pub oversample: f32,
+    /// Horizontal placement shift in logical pixels (defaults to `0.0`).
+    pub shift_x: f32,
+    /// Vertical placement shift in logical pixels (defaults to `0.0`).
+    pub shift_y: f32,
+    /// Codepoints excluded from this TrueType provider.
+    pub skip: Vec<u32>,
+}
+
+/// Typed payload of a single provider entry inside a Minecraft font JSON file.
+pub enum McFontProviderKind {
+    /// Explicit invisible codepoint advances (`type: "space"`).
+    Space(SpaceProvider),
+    /// Fixed-grid bitmap sprite sheet (`type: "bitmap"`).
+    Bitmap(BitmapProvider),
+    /// GNU Unifont `.hex` archive (`type: "unihex"`).
+    Unihex(UnihexProvider),
+    /// Nested reference to another font definition (`type: "reference"`).
+    Reference(ReferenceProvider),
+    /// TrueType outline font (`type: "ttf"`).
+    Ttf(TtfProvider),
+}
+
+/// One provider entry in a Minecraft font JSON `providers` array with its optional filter.
+pub struct McFontProvider {
+    /// Active `uniform`/`jp` filter predicate (defaults to matching all options).
+    pub filter: FontFilter,
+    /// Provider kind and validated configuration payload.
+    pub kind: McFontProviderKind,
+}
+
+/// Parsed contents of a Minecraft `assets/minecraft/font/*.json` file.
+pub struct McFontDef {
+    /// Ordered provider entries from the `providers` array.
+    pub providers: Vec<McFontProvider>,
+}
+
+/// A parsed Minecraft font definition paired with its resource ID for reference resolution.
+pub struct NamedFontDef {
+    /// Resource ID (for example `"minecraft:default"` or `"minecraft:include/space"`).
+    pub id: str,
+    /// Parsed provider list for this font definition.
+    pub def: McFontDef,
+}
+
+/// Decoded GNU Unifont `.hex` glyph bitmap (16 pixels tall; 8, 12, 16, 24, or 32 pixels wide).
+pub struct UnihexGlyph {
+    /// Unicode scalar codepoint (`0x0000..=0x10FFFF`, excluding surrogates).
+    pub codepoint: u32,
+    /// Bitmap width in pixels (`8`, `12`, `16`, `24`, or `32`).
+    pub width: u8,
+    /// Bitmap height in pixels (always `16`).
+    pub height: u8,
+    /// Leftmost inked column index (`0..width-1`), or `0` when `has_ink` is `false`.
+    pub left: u8,
+    /// Rightmost inked column index (`0..width-1`), or `0` when `has_ink` is `false`.
+    pub right: u8,
+    /// Whether the bitmap contains at least one inked pixel.
+    pub has_ink: bool,
+    /// Row-major alpha pixels (`width * 16` bytes; `255` = inked, `0` = transparent).
+    pub alpha: Vec<u8>,
+}
+
+/// Packed glyph record inside a `FontAtlasPages` `GL_TEXTURE_2D_ARRAY`.
+@derive(Copy, Eq)
+pub struct GlyphEntry {
+    /// Unicode scalar codepoint (`0x0000..=0x10FFFF`).
+    pub codepoint: u32,
+    /// Zero-based texture array layer index (`0..31`).
+    pub page: u16,
+    /// Left normalized atlas UV coordinate (`0..65535`).
+    pub u0: u16,
+    /// Top normalized atlas UV coordinate (`0..65535`).
+    pub v0: u16,
+    /// Right normalized atlas UV coordinate (`0..65535`).
+    pub u1: u16,
+    /// Bottom normalized atlas UV coordinate (`0..65535`).
+    pub v1: u16,
+    /// Packed bitmap width in texels (`0` for invisible space glyphs).
+    pub w: u16,
+    /// Packed bitmap height in texels (`0` for invisible space glyphs).
+    pub h: u16,
+    /// Vertical baseline offset in logical pixels.
+    pub ascent: i16,
+    /// Horizontal pen advance in logical pixels (excluding bold `+1px`).
+    pub advance: u16,
+}
+
+/// Shelf-packed multi-page RGBA8 glyph atlas backed by up to 32 `512x512` `GL_TEXTURE_2D_ARRAY` layers.
+pub struct FontAtlasPages {
+    /// Lazily allocated `512x512` RGBA8 page buffers (each `ATLAS_PAGE_BYTES` bytes).
+    pub pages: Vec<Vec<u8>>,
+    /// Bitmask of pages modified since the last `clear_atlas_dirty` call (bit `i` = page `i`).
+    pub dirty_mask: u32,
+    /// Zero-based index of the active shelf-packing page.
+    pub cur_page: u16,
+    /// Next horizontal cursor position in texels on `cur_page`.
+    pub cursor_x: u16,
+    /// Top vertical coordinate in texels of the active shelf on `cur_page`.
+    pub cursor_y: u16,
+    /// Height in texels of the tallest glyph placed on the active shelf.
+    pub shelf_h: u16,
+    /// Dense array of all registered glyph entries in insertion order.
+    pub entries: Vec<GlyphEntry>,
+    /// Open-addressed hash table storing `entry_index + 1` (`0` indicates an empty slot).
+    pub slots: Vec<u32>,
+}
+
+/// Unified multi-page Minecraft font loader holding parsed definitions, resolved providers, and the glyph atlas.
+pub struct FontSystem {
+    /// Registered raw font definitions keyed by resource ID.
+    pub defs: Vec<NamedFontDef>,
+    /// Active `uniform`/`jp` filter options used during `font_system_resolve`.
+    pub opts: FontOptions,
+    /// Flattened, cycle-checked, filter-matched provider list in lookup priority order.
+    pub providers: Vec<McFontProvider>,
+    /// Backing paged `GL_TEXTURE_2D_ARRAY` RGBA8 glyph atlas.
+    pub atlas: FontAtlasPages,
+}
+
+/// Returns a permissive `FontFilter` that matches any `uniform` and `jp` state.
+pub fn any_font_filter() -> FontFilter {
+    FontFilter {
+        uniform: .Any,
+        jp: .Any,
+    }
+}
+
+/// Returns default `FontOptions` (`uniform = false`, `jp = false`).
+pub fn default_font_options() -> FontOptions {
+    FontOptions {
+        uniform: false,
+        jp: false,
+    }
+}
+
+priv fn filter_rule_matches(rule: FilterMatch, active: bool) -> bool {
+    match rule {
+        .Any => true,
+        .RequireTrue => active,
+        .RequireFalse => !active,
+    }
+}
+
+/// Returns `true` when `filter` permits a provider under `opts`.
+pub fn font_filter_matches(filter: FontFilter, opts: FontOptions) -> bool {
+    filter_rule_matches(filter.uniform, opts.uniform) && filter_rule_matches(filter.jp, opts.jp)
+}
+
+/// Computes the exact Minecraft text drop-shadow color for canonical `0xRRGGBBAA`
+/// by dividing each RGB channel by 4 while preserving alpha (`(rgb & 0xFCFCFC) >> 2`).
+pub fn mc_shadow_color(rgba: u32) -> u32 {
+    ((rgba & 0xFCFC_FC00u32) >> 2u32) | (rgba & 0xFFu32)
+}
+
+/// Normalizes a Minecraft font resource ID, prepending `"minecraft:"` when no namespace is present.
+pub fn normalize_font_id(id: str) -> str {
+    let raw: [u8] = id
+    let n: u64 = raw.len()
+    let has_colon: bool = false
+    for i in 0u64..n {
+        if raw[i] == ':' {
+            has_colon = true
+            break
+        }
+    }
+    if has_colon {
+        return id.clone()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(10u64 + n)
+    out.push_str("minecraft:")
+    out.push_bytes(raw)
+    try { out.to_str()? } catch { std.Malformed { .. } => id.clone() }
+}
+
+priv fn is_safe_resource_str(s: str) -> bool {
+    let raw: [u8] = s
+    let n: u64 = raw.len()
+    if n == 0u64 {
+        return false
+    }
+    for i in 0u64..n {
+        let b: u8 = raw[i]
+        if b < 0x20u8 || b == 0x7Fu8 || b == '\\' {
+            return false
+        }
+    }
+    if n >= 2u64 {
+        for i in 0u64..(n - 1u64) {
+            if raw[i] == '.' && raw[i + 1u64] == '.' {
+                let prev_ok: bool = i == 0u64 || raw[i - 1u64] == '/' || raw[i - 1u64] == ':'
+                let next_ok: bool = i + 2u64 == n || raw[i + 2u64] == '/'
+                if prev_ok && next_ok {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn is_valid_scalar(cp: u32) -> bool {
+    cp <= MAX_UNICODE_SCALAR && !(cp >= SURROGATE_LO && cp <= SURROGATE_HI)
+}
+
+priv fn j_kind(c: std.json.Cursor) -> std.json.Kind fails { McFontError } {
+    try { c.kind()? } catch { std.json.Bad { .. } => fail .InvalidJson }
+}
+
+priv fn parse_hex4(raw: [u8], at: u64) -> u16 fails { McFontError } {
+    if at + 4u64 > raw.len() {
+        fail .InvalidJson
+    }
+    let v: u16 = 0u16
+    for k in 0u64..4u64 {
+        let nib: u8 = match std.enc.hex_nibble(raw[at + k]) {
+            .Some(d) => d,
+            .None => fail .InvalidJson,
+        }
+        v = (v << 4u16) | nib.to_u16()
+    }
+    v
+}
+
+priv fn check_no_lone_surrogates(raw: [u8]) fails { McFontError } {
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        if raw[i] != '\\' {
+            i += 1u64
+            continue
+        }
+        if i + 1u64 >= n {
+            fail .InvalidJson
+        }
+        if raw[i + 1u64] != 'u' {
+            i += 2u64
+            continue
+        }
+        let code: u16 = parse_hex4(raw, i + 2u64)?
+        i += 6u64
+        if code >= 0xDC00u16 && code <= 0xDFFFu16 {
+            fail .InvalidJson
+        }
+        if code >= 0xD800u16 && code <= 0xDBFFu16 {
+            if i + 6u64 > n || raw[i] != '\\' || raw[i + 1u64] != 'u' {
+                fail .InvalidJson
+            }
+            let low: u16 = parse_hex4(raw, i + 2u64)?
+            if low < 0xDC00u16 || low > 0xDFFFu16 {
+                fail .InvalidJson
+            }
+            i += 6u64
+        }
+    }
+}
+
+priv fn j_str(c: std.json.Cursor) -> str fails { McFontError } {
+    let k: std.json.Kind = j_kind(c)?
+    if !(k is .Str) {
+        fail .InvalidType
+    }
+    let raw: [u8] = try { c.as_str_raw()? } catch { std.json.Bad { .. } => fail .InvalidJson }
+    check_no_lone_surrogates(raw)?
+    try { c.as_str()? } catch { std.json.Bad { .. } => fail .InvalidJson }
+}
+
+priv fn j_i32(c: std.json.Cursor) -> i32 fails { McFontError } {
+    let k: std.json.Kind = j_kind(c)?
+    if !(k is .Number) {
+        fail .InvalidType
+    }
+    let v: i64 = try { c.as_i64()? } catch { std.json.Bad { .. } => fail .InvalidType }
+    if v < -2147483648i64 || v > 2147483647i64 {
+        fail .InvalidValue
+    }
+    v.to_i32()
+}
+
+priv fn j_f32(c: std.json.Cursor) -> f32 fails { McFontError } {
+    let k: std.json.Kind = j_kind(c)?
+    if !(k is .Number) {
+        fail .InvalidType
+    }
+    let v: f64 = try { c.as_f64()? } catch { std.json.Bad { .. } => fail .InvalidJson }
+    if !std.f64.is_finite(v) {
+        fail .InvalidValue
+    }
+    let f: f32 = v.to_f32()
+    if !std.f32.is_finite(f) {
+        fail .InvalidValue
+    }
+    f
+}
+
+priv fn j_bool(c: std.json.Cursor) -> bool fails { McFontError } {
+    let k: std.json.Kind = j_kind(c)?
+    if !(k is .Bool) {
+        fail .InvalidType
+    }
+    try { c.as_bool()? } catch { std.json.Bad { .. } => fail .InvalidJson }
+}
+
+priv fn j_next_field(mut c: std.json.Cursor) -> Option<std.json.Field> fails { McFontError } {
+    try { c.next_field()? } catch { std.json.Bad { .. } => fail .InvalidJson }
+}
+
+priv fn j_next_elem(mut c: std.json.Cursor) -> Option<std.json.Cursor> fails { McFontError } {
+    try { c.next_elem()? } catch { std.json.Bad { .. } => fail .InvalidJson }
+}
+
+priv fn j_key_str(f: std.json.Field) -> str fails { McFontError } {
+    check_no_lone_surrogates(f.key_raw)?
+    try { f.key_str()? } catch { std.json.Bad { .. } => fail .InvalidJson }
+}
+
+priv fn decode_single_codepoint(s: str) -> u32 fails { McFontError } {
+    let raw: [u8] = s
+    if raw.len() == 0u64 {
+        fail .InvalidValue
+    }
+    let dec: std.text.Decoded = try {
+        std.bytes.decode_utf8_at(raw, 0u64)?
+    } catch {
+        std.Malformed { .. } => fail .InvalidJson,
+    }
+    if dec.len != raw.len() {
+        fail .InvalidValue
+    }
+    let cp: u32 = dec.c
+    if !is_valid_scalar(cp) {
+        fail .InvalidValue
+    }
+    cp
+}
+
+priv fn append_str_codepoints(s: str, mut out: Vec<u32>, limit: u64) -> u64 fails { McFontError } {
+    let raw: [u8] = s
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    let count: u64 = 0u64
+    while i < n {
+        if out.len() >= limit {
+            fail .LimitExceeded
+        }
+        let dec: std.text.Decoded = try {
+            std.bytes.decode_utf8_at(raw, i)?
+        } catch {
+            std.Malformed { .. } => fail .InvalidJson,
+        }
+        let cp: u32 = dec.c
+        if !is_valid_scalar(cp) {
+            fail .InvalidValue
+        }
+        out.push(cp)
+        count += 1u64
+        i += dec.len
+    }
+    count
+}
+
+priv fn parse_filter(c: std.json.Cursor) -> FontFilter fails { McFontError } {
+    let k: std.json.Kind = j_kind(c)?
+    if !(k is .Object) {
+        fail .InvalidType
+    }
+    let it: std.json.Cursor = c
+    let uniform: FilterMatch = .Any
+    let jp: FilterMatch = .Any
+    let saw_uniform: bool = false
+    let saw_jp: bool = false
+    loop {
+        match j_next_field(mut it)? {
+            .None => break,
+            .Some(f) => {
+                if f.key_eq("uniform") {
+                    if saw_uniform {
+                        fail .DuplicateField
+                    }
+                    saw_uniform = true
+                    uniform = if j_bool(f.value)? { .RequireTrue } else { .RequireFalse }
+                } else if f.key_eq("jp") {
+                    if saw_jp {
+                        fail .DuplicateField
+                    }
+                    saw_jp = true
+                    jp = if j_bool(f.value)? { .RequireTrue } else { .RequireFalse }
+                } else {
+                    fail .UnknownFilterOption
+                }
+            },
+        }
+    }
+    FontFilter { uniform: uniform, jp: jp }
+}
+
+@overflow(wrap)
+priv fn hash_codepoint(cp: u32) -> u64 {
+    std.hash.mix64(cp.to_u64() ^ HASH_SEED)
+}
+
+priv fn cp_set_insert(mut keys: Vec<u32>, mut used: Vec<u8>, mut count: u64, cp: u32) -> bool {
+    if (count + 1u64) * 10u64 >= keys.len() * 7u64 {
+        let new_cap: u64 = if keys.len() == 0u64 { INITIAL_SLOT_CAP } else { keys.len() * 2u64 }
+        let nk: Vec<u32> = Vec.filled<u32>(new_cap, 0u32)
+        let nu: Vec<u8> = Vec.filled<u8>(new_cap, 0u8)
+        let nk_m: [u32] = nk.items.slice_mut(0u64, new_cap)
+        let nu_m: [u8] = nu.items.slice_mut(0u64, new_cap)
+        let nmask: u64 = new_cap - 1u64
+        let old_len: u64 = keys.len()
+        for i in 0u64..old_len {
+            if used[i] != 0u8 {
+                let k: u32 = keys[i]
+                let pos: u64 = hash_codepoint(k) & nmask
+                while nu_m[pos] != 0u8 {
+                    pos = (pos + 1u64) & nmask
+                }
+                nk_m[pos] = k
+                nu_m[pos] = 1u8
+            }
+        }
+        keys = move nk
+        used = move nu
+    }
+    let cap: u64 = keys.len()
+    let mask: u64 = cap - 1u64
+    let pos: u64 = hash_codepoint(cp) & mask
+    let k_m: [u32] = keys.items.slice_mut(0u64, cap)
+    let u_m: [u8] = used.items.slice_mut(0u64, cap)
+    while u_m[pos] != 0u8 {
+        if k_m[pos] == cp {
+            return false
+        }
+        pos = (pos + 1u64) & mask
+    }
+    k_m[pos] = cp
+    u_m[pos] = 1u8
+    count += 1u64
+    true
+}
+
+priv fn parse_space_provider(c: std.json.Cursor) -> (FontFilter, SpaceProvider) fails { McFontError } {
+    let it: std.json.Cursor = c
+    let filter: FontFilter = any_font_filter()
+    let saw_filter: bool = false
+    let saw_adv: bool = false
+    let advances: Vec<SpaceAdvance> = Vec.new<SpaceAdvance>()
+    let seen_keys: Vec<u32> = Vec.new<u32>()
+    let seen_used: Vec<u8> = Vec.new<u8>()
+    let seen_count: u64 = 0u64
+    loop {
+        match j_next_field(mut it)? {
+            .None => break,
+            .Some(f) => {
+                if f.key_eq("type") {
+                    let _ = j_str(f.value)?
+                } else if f.key_eq("filter") {
+                    if saw_filter {
+                        fail .DuplicateField
+                    }
+                    saw_filter = true
+                    filter = parse_filter(f.value)?
+                } else if f.key_eq("advances") {
+                    if saw_adv {
+                        fail .DuplicateField
+                    }
+                    saw_adv = true
+                    let ak: std.json.Kind = j_kind(f.value)?
+                    if !(ak is .Object) {
+                        fail .InvalidType
+                    }
+                    let ait: std.json.Cursor = f.value
+                    loop {
+                        match j_next_field(mut ait)? {
+                            .None => break,
+                            .Some(af) => {
+                                if advances.len() >= MAX_SPACE_ADVANCES {
+                                    fail .LimitExceeded
+                                }
+                                let key_s: str = j_key_str(af)?
+                                let cp: u32 = decode_single_codepoint(key_s)?
+                                if !cp_set_insert(mut seen_keys, mut seen_used, mut seen_count, cp) {
+                                    fail .DuplicateField
+                                }
+                                let adv: f32 = j_f32(af.value)?
+                                advances.push(SpaceAdvance { codepoint: cp, advance: adv })
+                            },
+                        }
+                    }
+                } else {
+                    let _ = f.value
+                }
+            },
+        }
+    }
+    if !saw_adv {
+        fail .MissingField
+    }
+    (filter, SpaceProvider { advances: move advances })
+}
+
+priv fn parse_bitmap_provider(c: std.json.Cursor) -> (FontFilter, BitmapProvider) fails { McFontError } {
+    let it: std.json.Cursor = c
+    let filter: FontFilter = any_font_filter()
+    let saw_filter: bool = false
+    let file: str = ""
+    let saw_file: bool = false
+    let ascent: i32 = 0i32
+    let saw_ascent: bool = false
+    let height: i32 = DEFAULT_BITMAP_HEIGHT
+    let saw_height: bool = false
+    let saw_chars: bool = false
+    let rows: u64 = 0u64
+    let cols: u64 = 0u64
+    let codepoints: Vec<u32> = Vec.new<u32>()
+    loop {
+        match j_next_field(mut it)? {
+            .None => break,
+            .Some(f) => {
+                if f.key_eq("type") {
+                    let _ = j_str(f.value)?
+                } else if f.key_eq("filter") {
+                    if saw_filter {
+                        fail .DuplicateField
+                    }
+                    saw_filter = true
+                    filter = parse_filter(f.value)?
+                } else if f.key_eq("file") {
+                    if saw_file {
+                        fail .DuplicateField
+                    }
+                    saw_file = true
+                    file = j_str(f.value)?
+                } else if f.key_eq("ascent") {
+                    if saw_ascent {
+                        fail .DuplicateField
+                    }
+                    saw_ascent = true
+                    ascent = j_i32(f.value)?
+                } else if f.key_eq("height") {
+                    if saw_height {
+                        fail .DuplicateField
+                    }
+                    saw_height = true
+                    height = j_i32(f.value)?
+                } else if f.key_eq("chars") {
+                    if saw_chars {
+                        fail .DuplicateField
+                    }
+                    saw_chars = true
+                    let ck: std.json.Kind = j_kind(f.value)?
+                    if !(ck is .Array) {
+                        fail .InvalidType
+                    }
+                    let cit: std.json.Cursor = f.value
+                    loop {
+                        match j_next_elem(mut cit)? {
+                            .None => break,
+                            .Some(elem) => {
+                                if rows >= MAX_BITMAP_ROWS {
+                                    fail .LimitExceeded
+                                }
+                                let row_s: str = j_str(elem)?
+                                let row_len: u64 = append_str_codepoints(row_s, mut codepoints, MAX_BITMAP_CELLS)?
+                                if row_len == 0u64 {
+                                    fail .InvalidCharGrid
+                                }
+                                if row_len > MAX_BITMAP_COLS {
+                                    fail .LimitExceeded
+                                }
+                                if rows == 0u64 {
+                                    cols = row_len
+                                } else if row_len != cols {
+                                    fail .InvalidCharGrid
+                                }
+                                rows += 1u64
+                            },
+                        }
+                    }
+                } else {
+                    let _ = f.value
+                }
+            },
+        }
+    }
+    if !saw_file || !saw_ascent || !saw_chars {
+        fail .MissingField
+    }
+    if !is_safe_resource_str(file) || height <= 0i32 || ascent > height {
+        fail .InvalidValue
+    }
+    if rows == 0u64 || cols == 0u64 {
+        fail .InvalidCharGrid
+    }
+    (
+        filter,
+        BitmapProvider {
+            file: move file,
+            ascent: ascent,
+            height: height,
+            rows: rows.to_u32(),
+            cols: cols.to_u32(),
+            codepoints: move codepoints,
+        },
+    )
+}
+
+priv fn parse_unihex_override(c: std.json.Cursor) -> UnihexSizeOverride fails { McFontError } {
+    let k: std.json.Kind = j_kind(c)?
+    if !(k is .Object) {
+        fail .InvalidType
+    }
+    let it: std.json.Cursor = c
+    let from_cp: u32 = 0u32
+    let to_cp: u32 = 0u32
+    let left_v: i32 = 0i32
+    let right_v: i32 = 0i32
+    let saw_from: bool = false
+    let saw_to: bool = false
+    let saw_left: bool = false
+    let saw_right: bool = false
+    loop {
+        match j_next_field(mut it)? {
+            .None => break,
+            .Some(f) => {
+                if f.key_eq("from") {
+                    if saw_from {
+                        fail .DuplicateField
+                    }
+                    saw_from = true
+                    from_cp = decode_single_codepoint(j_str(f.value)?)?
+                } else if f.key_eq("to") {
+                    if saw_to {
+                        fail .DuplicateField
+                    }
+                    saw_to = true
+                    to_cp = decode_single_codepoint(j_str(f.value)?)?
+                } else if f.key_eq("left") {
+                    if saw_left {
+                        fail .DuplicateField
+                    }
+                    saw_left = true
+                    left_v = j_i32(f.value)?
+                } else if f.key_eq("right") {
+                    if saw_right {
+                        fail .DuplicateField
+                    }
+                    saw_right = true
+                    right_v = j_i32(f.value)?
+                } else {
+                    let _ = f.value
+                }
+            },
+        }
+    }
+    if !saw_from || !saw_to || !saw_left || !saw_right {
+        fail .MissingField
+    }
+    if from_cp > to_cp || left_v < 0i32 || right_v < left_v || right_v.to_i64() > UNIHEX_MAX_COL {
+        fail .InvalidValue
+    }
+    UnihexSizeOverride {
+        from: from_cp,
+        to: to_cp,
+        left: left_v.to_u8(),
+        right: right_v.to_u8(),
+    }
+}
+
+priv fn parse_unihex_provider(c: std.json.Cursor) -> (FontFilter, UnihexProvider) fails { McFontError } {
+    let it: std.json.Cursor = c
+    let filter: FontFilter = any_font_filter()
+    let saw_filter: bool = false
+    let hex_file: str = ""
+    let saw_file: bool = false
+    let saw_overrides: bool = false
+    let overrides: Vec<UnihexSizeOverride> = Vec.new<UnihexSizeOverride>()
+    loop {
+        match j_next_field(mut it)? {
+            .None => break,
+            .Some(f) => {
+                if f.key_eq("type") {
+                    let _ = j_str(f.value)?
+                } else if f.key_eq("filter") {
+                    if saw_filter {
+                        fail .DuplicateField
+                    }
+                    saw_filter = true
+                    filter = parse_filter(f.value)?
+                } else if f.key_eq("hex_file") {
+                    if saw_file {
+                        fail .DuplicateField
+                    }
+                    saw_file = true
+                    hex_file = j_str(f.value)?
+                } else if f.key_eq("size_overrides") {
+                    if saw_overrides {
+                        fail .DuplicateField
+                    }
+                    saw_overrides = true
+                    let ok: std.json.Kind = j_kind(f.value)?
+                    if !(ok is .Array) {
+                        fail .InvalidType
+                    }
+                    let oit: std.json.Cursor = f.value
+                    loop {
+                        match j_next_elem(mut oit)? {
+                            .None => break,
+                            .Some(elem) => {
+                                if overrides.len() >= MAX_UNIHEX_OVERRIDES {
+                                    fail .LimitExceeded
+                                }
+                                overrides.push(parse_unihex_override(elem)?)
+                            },
+                        }
+                    }
+                } else {
+                    let _ = f.value
+                }
+            },
+        }
+    }
+    if !saw_file {
+        fail .MissingField
+    }
+    if !is_safe_resource_str(hex_file) {
+        fail .InvalidValue
+    }
+    (filter, UnihexProvider { hex_file: move hex_file, size_overrides: move overrides })
+}
+
+priv fn parse_reference_provider(c: std.json.Cursor) -> (FontFilter, ReferenceProvider) fails { McFontError } {
+    let it: std.json.Cursor = c
+    let filter: FontFilter = any_font_filter()
+    let saw_filter: bool = false
+    let id: str = ""
+    let saw_id: bool = false
+    loop {
+        match j_next_field(mut it)? {
+            .None => break,
+            .Some(f) => {
+                if f.key_eq("type") {
+                    let _ = j_str(f.value)?
+                } else if f.key_eq("filter") {
+                    if saw_filter {
+                        fail .DuplicateField
+                    }
+                    saw_filter = true
+                    filter = parse_filter(f.value)?
+                } else if f.key_eq("id") {
+                    if saw_id {
+                        fail .DuplicateField
+                    }
+                    saw_id = true
+                    id = j_str(f.value)?
+                } else {
+                    let _ = f.value
+                }
+            },
+        }
+    }
+    if !saw_id {
+        fail .MissingField
+    }
+    if !is_safe_resource_str(id) {
+        fail .InvalidValue
+    }
+    (filter, ReferenceProvider { id: move id })
+}
+
+priv fn parse_ttf_provider(c: std.json.Cursor) -> (FontFilter, TtfProvider) fails { McFontError } {
+    let it: std.json.Cursor = c
+    let filter: FontFilter = any_font_filter()
+    let saw_filter: bool = false
+    let file: str = ""
+    let saw_file: bool = false
+    let size: f32 = DEFAULT_TTF_SIZE
+    let saw_size: bool = false
+    let oversample: f32 = DEFAULT_TTF_OVERSAMPLE
+    let saw_over: bool = false
+    let shift_x: f32 = 0.0f32
+    let shift_y: f32 = 0.0f32
+    let saw_shift: bool = false
+    let saw_skip: bool = false
+    let skip: Vec<u32> = Vec.new<u32>()
+    loop {
+        match j_next_field(mut it)? {
+            .None => break,
+            .Some(f) => {
+                if f.key_eq("type") {
+                    let _ = j_str(f.value)?
+                } else if f.key_eq("filter") {
+                    if saw_filter {
+                        fail .DuplicateField
+                    }
+                    saw_filter = true
+                    filter = parse_filter(f.value)?
+                } else if f.key_eq("file") {
+                    if saw_file {
+                        fail .DuplicateField
+                    }
+                    saw_file = true
+                    file = j_str(f.value)?
+                } else if f.key_eq("size") {
+                    if saw_size {
+                        fail .DuplicateField
+                    }
+                    saw_size = true
+                    size = j_f32(f.value)?
+                } else if f.key_eq("oversample") {
+                    if saw_over {
+                        fail .DuplicateField
+                    }
+                    saw_over = true
+                    oversample = j_f32(f.value)?
+                } else if f.key_eq("shift") {
+                    if saw_shift {
+                        fail .DuplicateField
+                    }
+                    saw_shift = true
+                    let sk: std.json.Kind = j_kind(f.value)?
+                    if !(sk is .Array) {
+                        fail .InvalidType
+                    }
+                    let sit: std.json.Cursor = f.value
+                    let idx: u64 = 0u64
+                    loop {
+                        match j_next_elem(mut sit)? {
+                            .None => break,
+                            .Some(elem) => {
+                                let v: f32 = j_f32(elem)?
+                                if idx == 0u64 {
+                                    shift_x = v
+                                } else if idx == 1u64 {
+                                    shift_y = v
+                                } else {
+                                    fail .InvalidValue
+                                }
+                                idx += 1u64
+                            },
+                        }
+                    }
+                    if idx != 2u64 {
+                        fail .InvalidValue
+                    }
+                } else if f.key_eq("skip") {
+                    if saw_skip {
+                        fail .DuplicateField
+                    }
+                    saw_skip = true
+                    let sk: std.json.Kind = j_kind(f.value)?
+                    if sk is .Str {
+                        let _ = append_str_codepoints(j_str(f.value)?, mut skip, MAX_TTF_SKIP)?
+                    } else if sk is .Array {
+                        let sit: std.json.Cursor = f.value
+                        loop {
+                            match j_next_elem(mut sit)? {
+                                .None => break,
+                                .Some(elem) => {
+                                    let _ = append_str_codepoints(j_str(elem)?, mut skip, MAX_TTF_SKIP)?
+                                },
+                            }
+                        }
+                    } else {
+                        fail .InvalidType
+                    }
+                } else {
+                    let _ = f.value
+                }
+            },
+        }
+    }
+    if !saw_file {
+        fail .MissingField
+    }
+    if !is_safe_resource_str(file) || !(size > 0.0f32) || !(oversample > 0.0f32) {
+        fail .InvalidValue
+    }
+    (
+        filter,
+        TtfProvider {
+            file: move file,
+            size: size,
+            oversample: oversample,
+            shift_x: shift_x,
+            shift_y: shift_y,
+            skip: move skip,
+        },
+    )
+}
+
+priv fn parse_provider(c: std.json.Cursor) -> McFontProvider fails { McFontError } {
+    let k: std.json.Kind = j_kind(c)?
+    if !(k is .Object) {
+        fail .InvalidType
+    }
+    let scan: std.json.Cursor = c
+    let ptype: str = ""
+    let saw_type: bool = false
+    loop {
+        match j_next_field(mut scan)? {
+            .None => break,
+            .Some(f) => {
+                if f.key_eq("type") {
+                    if saw_type {
+                        fail .DuplicateField
+                    }
+                    saw_type = true
+                    ptype = j_str(f.value)?
+                }
+            },
+        }
+    }
+    if !saw_type {
+        fail .MissingField
+    }
+    let pt_raw: [u8] = ptype
+    if std.bytes.eq(pt_raw, "space") {
+        let (filter, p) = parse_space_provider(c)?
+        return McFontProvider { filter: filter, kind: .Space(move p) }
+    }
+    if std.bytes.eq(pt_raw, "bitmap") {
+        let (filter, p) = parse_bitmap_provider(c)?
+        return McFontProvider { filter: filter, kind: .Bitmap(move p) }
+    }
+    if std.bytes.eq(pt_raw, "unihex") {
+        let (filter, p) = parse_unihex_provider(c)?
+        return McFontProvider { filter: filter, kind: .Unihex(move p) }
+    }
+    if std.bytes.eq(pt_raw, "reference") {
+        let (filter, p) = parse_reference_provider(c)?
+        return McFontProvider { filter: filter, kind: .Reference(move p) }
+    }
+    if std.bytes.eq(pt_raw, "ttf") {
+        let (filter, p) = parse_ttf_provider(c)?
+        return McFontProvider { filter: filter, kind: .Ttf(move p) }
+    }
+    fail .UnknownProviderType
+}
+
+/// Strictly parses a Minecraft `assets/minecraft/font/*.json` document using `std.json.Cursor`.
+///
+/// Validates RFC 8259 syntax, rejects trailing non-whitespace tokens, duplicate fields, unknown
+/// provider types, invalid numeric ranges, and ragged `bitmap` `chars` rows. Decodes full UTF-8,
+/// `\uXXXX` escapes, UTF-16 surrogate pairs, and `\u0000` empty bitmap slots.
+pub fn parse_mc_font_json(src: [u8]) -> McFontDef fails { McFontError } {
+    let chk: std.json.Cursor = std.json.Cursor.new(src)
+    try { chk.skip_value()? } catch { std.json.Bad { .. } => fail .InvalidJson }
+    if !chk.at_end() {
+        fail .TrailingData
+    }
+    let root: std.json.Cursor = std.json.Cursor.new(src)
+    let rk: std.json.Kind = j_kind(root)?
+    if !(rk is .Object) {
+        fail .InvalidType
+    }
+    let it: std.json.Cursor = root
+    let saw_providers: bool = false
+    let providers: Vec<McFontProvider> = Vec.new<McFontProvider>()
+    loop {
+        match j_next_field(mut it)? {
+            .None => break,
+            .Some(f) => {
+                if f.key_eq("providers") {
+                    if saw_providers {
+                        fail .DuplicateField
+                    }
+                    saw_providers = true
+                    let pk: std.json.Kind = j_kind(f.value)?
+                    if !(pk is .Array) {
+                        fail .InvalidType
+                    }
+                    let pit: std.json.Cursor = f.value
+                    loop {
+                        match j_next_elem(mut pit)? {
+                            .None => break,
+                            .Some(elem) => {
+                                if providers.len() >= MAX_FONT_PROVIDERS {
+                                    fail .LimitExceeded
+                                }
+                                providers.push(parse_provider(elem)?)
+                            },
+                        }
+                    }
+                } else {
+                    let _ = f.value
+                }
+            },
+        }
+    }
+    if !saw_providers {
+        fail .MissingField
+    }
+    McFontDef { providers: move providers }
+}
+
+priv fn clone_u32_vec(xs: Vec<u32>) -> Vec<u32> {
+    let n: u64 = xs.len()
+    let out: Vec<u32> = Vec.with_capacity<u32>(n)
+    out.append_copy(xs)
+    out
+}
+
+priv fn clone_space_vec(xs: Vec<SpaceAdvance>) -> Vec<SpaceAdvance> {
+    let out: Vec<SpaceAdvance> = Vec.with_capacity<SpaceAdvance>(xs.len())
+    out.append_copy(xs)
+    out
+}
+
+priv fn clone_override_vec(xs: Vec<UnihexSizeOverride>) -> Vec<UnihexSizeOverride> {
+    let out: Vec<UnihexSizeOverride> = Vec.with_capacity<UnihexSizeOverride>(xs.len())
+    out.append_copy(xs)
+    out
+}
+
+priv fn clone_provider(p: McFontProvider) -> McFontProvider {
+    let kind: McFontProviderKind = match p.kind {
+        .Space(sp) => .Space(SpaceProvider { advances: clone_space_vec(sp.advances) }),
+        .Bitmap(bp) => .Bitmap(BitmapProvider {
+            file: bp.file.clone(),
+            ascent: bp.ascent,
+            height: bp.height,
+            rows: bp.rows,
+            cols: bp.cols,
+            codepoints: clone_u32_vec(bp.codepoints),
+        }),
+        .Unihex(up) => .Unihex(UnihexProvider {
+            hex_file: up.hex_file.clone(),
+            size_overrides: clone_override_vec(up.size_overrides),
+        }),
+        .Reference(rp) => .Reference(ReferenceProvider { id: rp.id.clone() }),
+        .Ttf(tp) => .Ttf(TtfProvider {
+            file: tp.file.clone(),
+            size: tp.size,
+            oversample: tp.oversample,
+            shift_x: tp.shift_x,
+            shift_y: tp.shift_y,
+            skip: clone_u32_vec(tp.skip),
+        }),
+    }
+    McFontProvider { filter: p.filter, kind: move kind }
+}
+
+priv fn find_norm_def(norm_ids: [str], target: str) -> Option<u64> {
+    let n: u64 = norm_ids.len()
+    let i: u64 = n
+    while i > 0u64 {
+        let idx: u64 = i - 1u64
+        if std.bytes.eq(norm_ids[idx], target) {
+            return .Some(idx)
+        }
+        i = idx
+    }
+    .None
+}
+
+priv fn resolve_font_rec(
+    def_idx: u64,
+    defs: [NamedFontDef],
+    norm_ids: [str],
+    opts: FontOptions,
+    depth: u32,
+    mut on_stack: Vec<u8>,
+    mut out: Vec<McFontProvider>,
+) fails { McFontError } {
+    if on_stack[def_idx] != 0u8 {
+        fail .ReferenceCycle
+    }
+    if depth > MAX_REF_DEPTH {
+        fail .LimitExceeded
+    }
+    let stack_m: [u8] = on_stack.items.slice_mut(0u64, on_stack.len())
+    stack_m[def_idx] = 1u8
+    let provs: [McFontProvider] = defs[def_idx].def.providers.view_of()
+    let pn: u64 = provs.len()
+    for i in 0u64..pn {
+        if !font_filter_matches(provs[i].filter, opts) {
+            continue
+        }
+        match provs[i].kind {
+            .Reference(rp) => {
+                let target: str = normalize_font_id(rp.id)
+                let next_idx: u64 = match find_norm_def(norm_ids, target) {
+                    .Some(idx) => idx,
+                    .None => fail .MissingReference,
+                }
+                resolve_font_rec(next_idx, defs, norm_ids, opts, depth + 1u32, mut on_stack, mut out)?
+            },
+            .Space(_) => {
+                if out.len() >= MAX_RESOLVED_PROVIDERS {
+                    fail .LimitExceeded
+                }
+                out.push(clone_provider(provs[i]))
+            },
+            .Bitmap(_) => {
+                if out.len() >= MAX_RESOLVED_PROVIDERS {
+                    fail .LimitExceeded
+                }
+                out.push(clone_provider(provs[i]))
+            },
+            .Unihex(_) => {
+                if out.len() >= MAX_RESOLVED_PROVIDERS {
+                    fail .LimitExceeded
+                }
+                out.push(clone_provider(provs[i]))
+            },
+            .Ttf(_) => {
+                if out.len() >= MAX_RESOLVED_PROVIDERS {
+                    fail .LimitExceeded
+                }
+                out.push(clone_provider(provs[i]))
+            },
+        }
+    }
+    let stack_end: [u8] = on_stack.items.slice_mut(0u64, on_stack.len())
+    stack_end[def_idx] = 0u8
+}
+
+/// Flattens `root_id` and all active `reference` sub-fonts from `defs` under `opts`.
+///
+/// Providers whose `filter` does not match `opts` are skipped before recursing. Diamond DAG
+/// sharing is allowed, while direct and indirect cycles fail with `McFontError.ReferenceCycle`
+/// and unresolved IDs fail with `McFontError.MissingReference`. Resource IDs without a namespace
+/// normalize to `"minecraft:<id>"`; when duplicate IDs exist in `defs`, the last entry wins.
+pub fn resolve_font_def(
+    root_id: str,
+    defs: [NamedFontDef],
+    opts: FontOptions,
+) -> Vec<McFontProvider> fails { McFontError } {
+    let n: u64 = defs.len()
+    let norm_ids: Vec<str> = Vec.with_capacity<str>(n)
+    for i in 0u64..n {
+        norm_ids.push(normalize_font_id(defs[i].id))
+    }
+    let root_norm: str = normalize_font_id(root_id)
+    let root_idx: u64 = match find_norm_def(norm_ids.view_of(), root_norm) {
+        .Some(idx) => idx,
+        .None => fail .MissingReference,
+    }
+    let on_stack: Vec<u8> = Vec.filled<u8>(n, 0u8)
+    let out: Vec<McFontProvider> = Vec.new<McFontProvider>()
+    resolve_font_rec(root_idx, defs, norm_ids.view_of(), opts, 0u32, mut on_stack, mut out)?
+    out
+}
+
+/// Scans a single RGBA8 glyph cell (`cell_x, cell_y, cell_w, cell_h`) in a sheet of width `sheet_w`
+/// and returns 1 plus the index of the rightmost column containing any pixel with `alpha > 0`,
+/// matching vanilla Minecraft `BitmapProvider.getActualGlyphWidth` (`0` when completely transparent).
+///
+/// Returns `0` for invalid dimensions or negative offsets, clamps reads against `sheet_w`, and
+/// treats missing trailing bytes in truncated buffers as transparent.
+pub fn actual_glyph_width(
+    rgba: [u8],
+    sheet_w: i32,
+    cell_x: i32,
+    cell_y: i32,
+    cell_w: i32,
+    cell_h: i32,
+) -> i32 {
+    if sheet_w <= 0i32 || cell_w <= 0i32 || cell_h <= 0i32 || cell_x < 0i32 || cell_y < 0i32 {
+        return 0i32
+    }
+    let sw: u64 = sheet_w.to_u64()
+    let cx0: u64 = cell_x.to_u64()
+    let cy0: u64 = cell_y.to_u64()
+    let cw: u64 = cell_w.to_u64()
+    let ch: u64 = cell_h.to_u64()
+    if cx0 >= sw {
+        return 0i32
+    }
+    let max_cols: u64 = if cx0 + cw > sw { sw - cx0 } else { cw }
+    let avail: u64 = rgba.len()
+    let row_stride: u64 = sw * 4u64
+    let col_rem: u64 = max_cols
+    while col_rem > 0u64 {
+        let col: u64 = col_rem - 1u64
+        let px: u64 = cx0 + col
+        for row in 0u64..ch {
+            let py: u64 = cy0 + row
+            let alpha_off: u64 = py * row_stride + px * 4u64 + 3u64
+            if alpha_off < avail && rgba[alpha_off] > 0u8 {
+                return col_rem.to_i32()
+            }
+        }
+        col_rem = col
+    }
+    0i32
+}
+
+/// Computes the bitmap glyph horizontal advance `floor(actual * (height / cell_h)) + 1`
+/// using exact 64-bit integer division (avoiding floating-point rounding drift).
+///
+/// Returns `0` when `actual < 0`, `height <= 0`, or `cell_h <= 0`.
+pub fn bitmap_glyph_advance(actual: i32, height: i32, cell_h: i32) -> i32 {
+    if actual < 0i32 || height <= 0i32 || cell_h <= 0i32 {
+        return 0i32
+    }
+    let scaled: i64 = (actual.to_i64() * height.to_i64()) / cell_h.to_i64()
+    let adv: i64 = scaled + 1i64
+    if adv > 2147483647i64 {
+        2147483647i32
+    } else {
+        adv.to_i32()
+    }
+}
+
+/// Parses one GNU Unifont `.hex` line (`XXXX:...`) into crisp row-major alpha pixels (`0` or `255`).
+///
+/// Supports `4..=6` hex-digit scalar codepoints (`0x0000..=0x10FFFF`, excluding UTF-16 surrogates)
+/// and bitmap payload lengths `32` (8x16), `48` (12x16), `64` (16x16), `96` (24x16), and `128`
+/// (32x16) hex digits, decoded MSB-first. Strips trailing `\r`/`\n` and returns `.None` on invalid lines.
+pub fn parse_unihex_line(line: [u8]) -> Option<UnihexGlyph> {
+    let end: u64 = line.len()
+    while end > 0u64 && (line[end - 1u64] == 10u8 || line[end - 1u64] == 13u8) {
+        end -= 1u64
+    }
+    if end == 0u64 {
+        return .None
+    }
+    let colon: u64 = std.bytes.find_byte(line, 0u64, end, ':')
+    if colon >= end || colon < 4u64 || colon > 6u64 {
+        return .None
+    }
+    let cp: u32 = 0u32
+    for i in 0u64..colon {
+        let nib: u8 = match std.enc.hex_nibble(line[i]) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        cp = (cp << 4u32) | nib.to_u32()
+    }
+    if !is_valid_scalar(cp) {
+        return .None
+    }
+    let hex_start: u64 = colon + 1u64
+    let hex_len: u64 = end - hex_start
+    if hex_len != 32u64 && hex_len != 48u64 && hex_len != 64u64 && hex_len != 96u64 && hex_len != 128u64 {
+        return .None
+    }
+    let width: u64 = hex_len / 4u64
+    let nibs_per_row: u64 = hex_len / 16u64
+    let total: u64 = width * 16u64
+    let alpha: Vec<u8> = Vec.filled<u8>(total, 0u8)
+    let out_m: [u8] = alpha.items.slice_mut(0u64, total)
+    let has_ink: bool = false
+    let min_x: u64 = width
+    let max_x: u64 = 0u64
+    for row in 0u64..16u64 {
+        let row_hex: u64 = hex_start + row * nibs_per_row
+        let row_px: u64 = row * width
+        for ni in 0u64..nibs_per_row {
+            let nib: u8 = match std.enc.hex_nibble(line[row_hex + ni]) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            let base_x: u64 = ni * 4u64
+            if (nib & 8u8) != 0u8 {
+                let x: u64 = base_x
+                out_m[row_px + x] = 255u8
+                if !has_ink || x < min_x { min_x = x }
+                if !has_ink || x > max_x { max_x = x }
+                has_ink = true
+            }
+            if (nib & 4u8) != 0u8 {
+                let x: u64 = base_x + 1u64
+                out_m[row_px + x] = 255u8
+                if !has_ink || x < min_x { min_x = x }
+                if !has_ink || x > max_x { max_x = x }
+                has_ink = true
+            }
+            if (nib & 2u8) != 0u8 {
+                let x: u64 = base_x + 2u64
+                out_m[row_px + x] = 255u8
+                if !has_ink || x < min_x { min_x = x }
+                if !has_ink || x > max_x { max_x = x }
+                has_ink = true
+            }
+            if (nib & 1u8) != 0u8 {
+                let x: u64 = base_x + 3u64
+                out_m[row_px + x] = 255u8
+                if !has_ink || x < min_x { min_x = x }
+                if !has_ink || x > max_x { max_x = x }
+                has_ink = true
+            }
+        }
+    }
+    .Some(UnihexGlyph {
+        codepoint: cp,
+        width: width.to_u8(),
+        height: UNIHEX_HEIGHT,
+        left: if has_ink { min_x.to_u8() } else { 0u8 },
+        right: if has_ink { max_x.to_u8() } else { 0u8 },
+        has_ink: has_ink,
+        alpha: move alpha,
+    })
+}
+
+/// Computes the trimmed inclusive `(left, right)` columns and logical advance for a `UnihexGlyph`
+/// after applying matching `size_overrides` (first match wins).
+///
+/// Unifont bitmaps are 16 pixels tall and scaled by 0.5 to Minecraft's 8-pixel GUI line height,
+/// yielding `advance = (right - left + 1) / 2 + 1` (or `4` for an un-overridden blank glyph).
+pub fn unihex_trimmed_bounds(g: UnihexGlyph, overrides: [UnihexSizeOverride]) -> (u8, u8, u16) {
+    let max_col: u8 = if g.width > 0u8 { g.width - 1u8 } else { 0u8 }
+    let left: u8 = g.left
+    let right: u8 = g.right
+    let matched: bool = false
+    for i in 0u64..overrides.len() {
+        let ov: UnihexSizeOverride = overrides[i]
+        if g.codepoint >= ov.from && g.codepoint <= ov.to {
+            left = if ov.left > max_col { max_col } else { ov.left }
+            right = if ov.right > max_col { max_col } else { ov.right }
+            if right < left {
+                right = left
+            }
+            matched = true
+            break
+        }
+    }
+    if !matched && !g.has_ink {
+        return (0u8, 0u8, 4u16)
+    }
+    let span: u16 = (right - left).to_u16() + 1u16
+    let adv: u16 = (span / 2u16) + 1u16
+    (left, right, adv)
+}
+
+/// Creates an empty `FontAtlasPages` with zero allocated `512x512` pages (allocated lazily on pack).
+pub fn new_font_atlas_pages() -> FontAtlasPages {
+    FontAtlasPages {
+        pages: Vec.new<Vec<u8>>(),
+        dirty_mask: 0u32,
+        cur_page: 0u16,
+        cursor_x: 0u16,
+        cursor_y: 0u16,
+        shelf_h: 0u16,
+        entries: Vec.new<GlyphEntry>(),
+        slots: Vec.new<u32>(),
+    }
+}
+
+/// Returns `true` if page `page` was written since the last `clear_atlas_dirty` call.
+pub fn is_atlas_page_dirty(atlas: FontAtlasPages, page: u16) -> bool {
+    if page >= ATLAS_MAX_PAGES {
+        return false
+    }
+    (atlas.dirty_mask & (1u32 << page.to_u32())) != 0u32
+}
+
+/// Clears all dirty-page flags after uploading modified layers to `GL_TEXTURE_2D_ARRAY`.
+pub fn clear_atlas_dirty(mut atlas: FontAtlasPages) {
+    atlas.dirty_mask = 0u32
+}
+
+/// Looks up `cp` in `atlas` using its open-addressed hash table with zero heap allocations.
+pub fn lookup_glyph(atlas: FontAtlasPages, cp: u32) -> Option<GlyphEntry> {
+    let cap: u64 = atlas.slots.len()
+    if cap == 0u64 {
+        return .None
+    }
+    let mask: u64 = cap - 1u64
+    let pos: u64 = hash_codepoint(cp) & mask
+    let probes: u64 = 0u64
+    while probes < cap {
+        let slot: u32 = atlas.slots[pos]
+        if slot == 0u32 {
+            return .None
+        }
+        let idx: u64 = (slot - 1u32).to_u64()
+        let entry: GlyphEntry = atlas.entries[idx]
+        if entry.codepoint == cp {
+            return .Some(entry)
+        }
+        pos = (pos + 1u64) & mask
+        probes += 1u64
+    }
+    .None
+}
+
+priv fn atlas_rehash(mut atlas: FontAtlasPages) {
+    let new_cap: u64 = if atlas.slots.len() == 0u64 {
+        INITIAL_SLOT_CAP
+    } else {
+        atlas.slots.len() * 2u64
+    }
+    let new_slots: Vec<u32> = Vec.filled<u32>(new_cap, 0u32)
+    let sm: [u32] = new_slots.items.slice_mut(0u64, new_cap)
+    let mask: u64 = new_cap - 1u64
+    let n: u64 = atlas.entries.len()
+    for i in 0u64..n {
+        let cp: u32 = atlas.entries[i].codepoint
+        let pos: u64 = hash_codepoint(cp) & mask
+        while sm[pos] != 0u32 {
+            pos = (pos + 1u64) & mask
+        }
+        sm[pos] = (i + 1u64).to_u32()
+    }
+    atlas.slots = move new_slots
+}
+
+priv fn atlas_record_entry(mut atlas: FontAtlasPages, entry: GlyphEntry) fails { McFontError } {
+    if atlas.entries.len() >= MAX_ATLAS_GLYPHS {
+        fail .LimitExceeded
+    }
+    if (atlas.entries.len() + 1u64) * 10u64 >= atlas.slots.len() * 7u64 {
+        atlas_rehash(mut atlas)
+    }
+    let idx: u64 = atlas.entries.len()
+    atlas.entries.push(entry)
+    let cap: u64 = atlas.slots.len()
+    let mask: u64 = cap - 1u64
+    let pos: u64 = hash_codepoint(entry.codepoint) & mask
+    let sm: [u32] = atlas.slots.items.slice_mut(0u64, cap)
+    while sm[pos] != 0u32 {
+        pos = (pos + 1u64) & mask
+    }
+    sm[pos] = (idx + 1u64).to_u32()
+}
+
+priv fn atlas_alloc_rect(mut atlas: FontAtlasPages, w: u16, h: u16) -> (u16, u16, u16) fails { McFontError } {
+    if w > ATLAS_PAGE_SIZE || h > ATLAS_PAGE_SIZE {
+        fail .GlyphTooLarge
+    }
+    let page_sz: u32 = ATLAS_PAGE_SIZE.to_u32()
+    if atlas.pages.len() == 0u64 {
+        atlas.pages.push(Vec.filled<u8>(ATLAS_PAGE_BYTES, 0u8))
+        atlas.cur_page = 0u16
+        atlas.cursor_x = 0u16
+        atlas.cursor_y = 0u16
+        atlas.shelf_h = 0u16
+    }
+    let cx: u32 = atlas.cursor_x.to_u32()
+    let cy: u32 = atlas.cursor_y.to_u32()
+    let sh: u32 = atlas.shelf_h.to_u32()
+    let w32: u32 = w.to_u32()
+    let h32: u32 = h.to_u32()
+    if cx + w32 > page_sz {
+        cy += sh
+        cx = 0u32
+        sh = 0u32
+    }
+    if cy + h32 > page_sz {
+        if atlas.cur_page + 1u16 >= ATLAS_MAX_PAGES {
+            fail .AtlasFull
+        }
+        atlas.pages.push(Vec.filled<u8>(ATLAS_PAGE_BYTES, 0u8))
+        atlas.cur_page += 1u16
+        cx = 0u32
+        cy = 0u32
+        sh = 0u32
+    }
+    let dst_x: u16 = cx.to_u16()
+    let dst_y: u16 = cy.to_u16()
+    atlas.cursor_x = (cx + w32).to_u16()
+    atlas.cursor_y = dst_y
+    atlas.shelf_h = if h32 > sh { h } else { sh.to_u16() }
+    (atlas.cur_page, dst_x, dst_y)
+}
+
+/// Inserts an invisible zero-size glyph (such as space or `U+200C`) into `atlas` without
+/// allocating or consuming atlas texture space. If `cp` is already present, returns the existing entry.
+pub fn insert_space_glyph(mut atlas: FontAtlasPages, cp: u32, advance: u16) -> GlyphEntry fails { McFontError } {
+    if lookup_glyph(atlas, cp) is .Some(existing) {
+        return existing
+    }
+    let entry: GlyphEntry = GlyphEntry {
+        codepoint: cp,
+        page: 0u16,
+        u0: 0u16,
+        v0: 0u16,
+        u1: 0u16,
+        v1: 0u16,
+        w: 0u16,
+        h: 0u16,
+        ascent: 0i16,
+        advance: advance,
+    }
+    atlas_record_entry(mut atlas, entry)?
+    entry
+}
+
+/// Shelf-packs a `w x h` RGBA8 glyph bitmap into `atlas` and returns its `GlyphEntry`.
+///
+/// If `cp` is already present, returns the existing entry without modifying any page (matching
+/// Minecraft's first-provider-wins precedence). When `w == 0` or `h == 0`, registers an invisible
+/// entry without allocating texture space.
+pub fn pack_glyph_rgba(
+    mut atlas: FontAtlasPages,
+    cp: u32,
+    w: u16,
+    h: u16,
+    ascent: i16,
+    advance: u16,
+    rgba: [u8],
+) -> GlyphEntry fails { McFontError } {
+    if lookup_glyph(atlas, cp) is .Some(existing) {
+        return existing
+    }
+    if atlas.entries.len() >= MAX_ATLAS_GLYPHS {
+        fail .LimitExceeded
+    }
+    if w == 0u16 || h == 0u16 {
+        return insert_space_glyph(mut atlas, cp, advance)?
+    }
+    if w > ATLAS_PAGE_SIZE || h > ATLAS_PAGE_SIZE {
+        fail .GlyphTooLarge
+    }
+    let w64: u64 = w.to_u64()
+    let h64: u64 = h.to_u64()
+    let need: u64 = w64 * h64 * 4u64
+    if rgba.len() < need {
+        fail .TruncatedBitmap
+    }
+    let (page, dx, dy) = atlas_alloc_rect(mut atlas, w, h)?
+    let p_idx: u64 = page.to_u64()
+    let page_m: [u8] = atlas.pages[p_idx].items.slice_mut(0u64, ATLAS_PAGE_BYTES)
+    let page_stride: u64 = ATLAS_PAGE_SIZE.to_u64() * 4u64
+    let src_stride: u64 = w64 * 4u64
+    for row in 0u64..h64 {
+        let dst_off: u64 = (dy.to_u64() + row) * page_stride + dx.to_u64() * 4u64
+        let src_off: u64 = row * src_stride
+        for bx in 0u64..src_stride {
+            page_m[dst_off + bx] = rgba[src_off + bx]
+        }
+    }
+    atlas.dirty_mask |= 1u32 << page.to_u32()
+    let total: u64 = ATLAS_PAGE_SIZE.to_u64()
+    let entry: GlyphEntry = GlyphEntry {
+        codepoint: cp,
+        page: page,
+        u0: norm_uv(dx.to_u64(), total),
+        v0: norm_uv(dy.to_u64(), total),
+        u1: norm_uv(dx.to_u64() + w64, total),
+        v1: norm_uv(dy.to_u64() + h64, total),
+        w: w,
+        h: h,
+        ascent: ascent,
+        advance: advance,
+    }
+    atlas_record_entry(mut atlas, entry)?
+    entry
+}
+
+/// Shelf-packs a `w x h` 8-bit alpha mask into `atlas` as white RGB `(255, 255, 255, a)` RGBA8
+/// pixels without allocating an intermediate RGBA8 buffer.
+pub fn pack_glyph_alpha(
+    mut atlas: FontAtlasPages,
+    cp: u32,
+    w: u16,
+    h: u16,
+    ascent: i16,
+    advance: u16,
+    alpha: [u8],
+) -> GlyphEntry fails { McFontError } {
+    if lookup_glyph(atlas, cp) is .Some(existing) {
+        return existing
+    }
+    if atlas.entries.len() >= MAX_ATLAS_GLYPHS {
+        fail .LimitExceeded
+    }
+    if w == 0u16 || h == 0u16 {
+        return insert_space_glyph(mut atlas, cp, advance)?
+    }
+    if w > ATLAS_PAGE_SIZE || h > ATLAS_PAGE_SIZE {
+        fail .GlyphTooLarge
+    }
+    let w64: u64 = w.to_u64()
+    let h64: u64 = h.to_u64()
+    if alpha.len() < w64 * h64 {
+        fail .TruncatedBitmap
+    }
+    let (page, dx, dy) = atlas_alloc_rect(mut atlas, w, h)?
+    let p_idx: u64 = page.to_u64()
+    let page_m: [u8] = atlas.pages[p_idx].items.slice_mut(0u64, ATLAS_PAGE_BYTES)
+    let page_stride: u64 = ATLAS_PAGE_SIZE.to_u64() * 4u64
+    for row in 0u64..h64 {
+        let dst_row: u64 = (dy.to_u64() + row) * page_stride + dx.to_u64() * 4u64
+        let src_row: u64 = row * w64
+        for col in 0u64..w64 {
+            let d: u64 = dst_row + col * 4u64
+            page_m[d] = 255u8
+            page_m[d + 1u64] = 255u8
+            page_m[d + 2u64] = 255u8
+            page_m[d + 3u64] = alpha[src_row + col]
+        }
+    }
+    atlas.dirty_mask |= 1u32 << page.to_u32()
+    let total: u64 = ATLAS_PAGE_SIZE.to_u64()
+    let entry: GlyphEntry = GlyphEntry {
+        codepoint: cp,
+        page: page,
+        u0: norm_uv(dx.to_u64(), total),
+        v0: norm_uv(dy.to_u64(), total),
+        u1: norm_uv(dx.to_u64() + w64, total),
+        v1: norm_uv(dy.to_u64() + h64, total),
+        w: w,
+        h: h,
+        ascent: ascent,
+        advance: advance,
+    }
+    atlas_record_entry(mut atlas, entry)?
+    entry
+}
+
+/// Packs a crisp 5x8 hollow tofu box at `U+FFFD` (`advance = 6`, `ascent = 7`) when not already present.
+pub fn pack_tofu_fallback(mut atlas: FontAtlasPages) -> GlyphEntry fails { McFontError } {
+    if lookup_glyph(atlas, TOFU_CODEPOINT) is .Some(existing) {
+        return existing
+    }
+    let box_alpha: [u8; 40] = [
+        255u8, 255u8, 255u8, 255u8, 255u8,
+        255u8, 0u8,   0u8,   0u8,   255u8,
+        255u8, 0u8,   0u8,   0u8,   255u8,
+        255u8, 0u8,   0u8,   0u8,   255u8,
+        255u8, 0u8,   0u8,   0u8,   255u8,
+        255u8, 0u8,   0u8,   0u8,   255u8,
+        255u8, 0u8,   0u8,   0u8,   255u8,
+        255u8, 255u8, 255u8, 255u8, 255u8,
+    ]
+    pack_glyph_alpha(
+        mut atlas,
+        TOFU_CODEPOINT,
+        5u16,
+        8u16,
+        7i16,
+        TOFU_FALLBACK_ADVANCE.to_u16(),
+        box_alpha,
+    )?
+}
+
+priv fn is_legacy_reset_or_color(cp: u32) -> bool {
+    (cp >= 0x30u32 && cp <= 0x39u32)
+        || (cp >= 0x61u32 && cp <= 0x66u32)
+        || (cp >= 0x41u32 && cp <= 0x46u32)
+        || cp == 0x72u32
+        || cp == 0x52u32
+}
+
+/// Measures the maximum single-line width in logical pixels of UTF-8 `text` using `atlas`
+/// with zero heap allocations.
+///
+/// Decodes full multi-byte UTF-8, splits lines on `\n` (ignoring `\r`), skips legacy `§` formatting
+/// codes (toggling bold on `§l`/`§L` and clearing bold on `§0..§f` and `§r`/`§R`), adds `+1px` per
+/// positive-advance glyph while bold is active, and falls back to `U+FFFD` (or
+/// `TOFU_FALLBACK_ADVANCE` when `U+FFFD` is not packed) for missing glyphs and invalid UTF-8 bytes.
+pub fn measure_text_px(atlas: FontAtlasPages, text: str, bold: bool) -> i32 {
+    let raw: [u8] = text
+    let n: u64 = raw.len()
+    let tofu_adv: i64 = match lookup_glyph(atlas, TOFU_CODEPOINT) {
+        .Some(g) => g.advance.to_i64(),
+        .None => TOFU_FALLBACK_ADVANCE.to_i64(),
+    }
+    let max_w: i64 = 0i64
+    let cur_w: i64 = 0i64
+    let is_bold: bool = bold
+    let i: u64 = 0u64
+    while i < n {
+        let dec_res: (u32, u64) = try {
+            let d: std.text.Decoded = std.bytes.decode_utf8_at(raw, i)?
+            let dc: u32 = d.c
+            (dc, d.len)
+        } catch {
+            std.Malformed { .. } => (TOFU_CODEPOINT, 1u64),
+        }
+        let cp: u32 = dec_res.0
+        let step: u64 = dec_res.1
+        i += step
+        if cp == 10u32 {
+            if cur_w > max_w {
+                max_w = cur_w
+            }
+            cur_w = 0i64
+            continue
+        }
+        if cp == 13u32 {
+            continue
+        }
+        if cp == SECTION_CODEPOINT {
+            if i < n {
+                let next_res: (u32, u64) = try {
+                    let nd: std.text.Decoded = std.bytes.decode_utf8_at(raw, i)?
+                    let ndc: u32 = nd.c
+                    (ndc, nd.len)
+                } catch {
+                    std.Malformed { .. } => (0u32, 1u64),
+                }
+                let code: u32 = next_res.0
+                i += next_res.1
+                if code == 0x6Cu32 || code == 0x4Cu32 {
+                    is_bold = true
+                } else if is_legacy_reset_or_color(code) {
+                    is_bold = false
+                }
+            }
+            continue
+        }
+        let adv: i64 = match lookup_glyph(atlas, cp) {
+            .Some(g) => g.advance.to_i64(),
+            .None => tofu_adv,
+        }
+        if adv > 0i64 {
+            cur_w += adv
+            if is_bold {
+                cur_w += 1i64
+            }
+        }
+    }
+    if cur_w > max_w {
+        max_w = cur_w
+    }
+    if max_w > 2147483647i64 {
+        2147483647i32
+    } else {
+        max_w.to_i32()
+    }
+}
+
+priv fn clamp_i16(v: i32) -> i16 {
+    if v < -32768i32 {
+        -32768i16
+    } else if v > 32767i32 {
+        32767i16
+    } else {
+        v.to_i16()
+    }
+}
+
+priv fn clamp_u16_i32(v: i32) -> u16 {
+    if v <= 0i32 {
+        0u16
+    } else if v > 65535i32 {
+        65535u16
+    } else {
+        v.to_u16()
+    }
+}
+
+/// Creates a new `FontSystem` with default `FontOptions` and an empty lazy `FontAtlasPages`.
+pub fn new_font_system() -> FontSystem {
+    FontSystem {
+        defs: Vec.new<NamedFontDef>(),
+        opts: default_font_options(),
+        providers: Vec.new<McFontProvider>(),
+        atlas: new_font_atlas_pages(),
+    }
+}
+
+/// Parses a Minecraft font JSON document and registers it on `fs` under `id`.
+pub fn font_system_load_json(mut fs: FontSystem, id: str, src: [u8]) fails { McFontError } {
+    if !is_safe_resource_str(id) {
+        fail .InvalidValue
+    }
+    let def: McFontDef = parse_mc_font_json(src)?
+    fs.defs.push(NamedFontDef { id: id.clone(), def: move def })
+}
+
+/// Resolves `root_id` against `fs.defs` using `fs.opts` and stores the flattened provider list.
+pub fn font_system_resolve(mut fs: FontSystem, root_id: str) fails { McFontError } {
+    let resolved: Vec<McFontProvider> = resolve_font_def(root_id, fs.defs.view_of(), fs.opts)?
+    fs.providers = move resolved
+}
+
+/// Registers all `space` provider advances from `fs.providers` into `fs.atlas` (first provider wins).
+///
+/// Negative advances are clamped to `0` in `GlyphEntry.advance`; raw signed values remain on `SpaceProvider`.
+pub fn font_system_apply_spaces(mut fs: FontSystem) fails { McFontError } {
+    let pn: u64 = fs.providers.len()
+    for i in 0u64..pn {
+        match fs.providers[i].kind {
+            .Space(sp) => {
+                for j in 0u64..sp.advances.len() {
+                    let sa: SpaceAdvance = sp.advances[j]
+                    let rounded: f32 = std.f32.round(sa.advance)
+                    let adv: u16 = if !(rounded > 0.0f32) {
+                        0u16
+                    } else if rounded >= 65535.0f32 {
+                        65535u16
+                    } else {
+                        rounded.to_u16()
+                    }
+                    let _ = insert_space_glyph(mut fs.atlas, sa.codepoint, adv)?
+                }
+            },
+            .Bitmap(_) => {},
+            .Unihex(_) => {},
+            .Reference(_) => {},
+            .Ttf(_) => {},
+        }
+    }
+}
+
+/// Packs all non-empty (`cp != 0`) glyphs from a `BitmapProvider` RGBA8 sprite sheet into `atlas`.
+///
+/// Uses `actual_glyph_width` and `bitmap_glyph_advance`, skipping already-packed codepoints
+/// (first provider wins). Returns the number of newly packed glyphs.
+pub fn ingest_bitmap_sheet(
+    mut atlas: FontAtlasPages,
+    provider: BitmapProvider,
+    rgba: [u8],
+    sheet_w: i32,
+    sheet_h: i32,
+) -> u32 fails { McFontError } {
+    if provider.rows == 0u32 || provider.cols == 0u32 || sheet_w <= 0i32 || sheet_h <= 0i32 {
+        fail .InvalidValue
+    }
+    let rows_i: i32 = provider.rows.to_i32()
+    let cols_i: i32 = provider.cols.to_i32()
+    if provider.codepoints.len() != provider.rows.to_u64() * provider.cols.to_u64() {
+        fail .InvalidCharGrid
+    }
+    let cell_w: i32 = sheet_w / cols_i
+    let cell_h: i32 = sheet_h / rows_i
+    if cell_w <= 0i32 || cell_h <= 0i32 {
+        fail .InvalidValue
+    }
+    if cell_w > ATLAS_PAGE_SIZE.to_i32() || cell_h > ATLAS_PAGE_SIZE.to_i32() {
+        fail .GlyphTooLarge
+    }
+    let sw64: u64 = sheet_w.to_u64()
+    let sh64: u64 = sheet_h.to_u64()
+    if rgba.len() < sw64 * sh64 * 4u64 {
+        fail .TruncatedBitmap
+    }
+    let cw64: u64 = cell_w.to_u64()
+    let ch64: u64 = cell_h.to_u64()
+    let scratch: Vec<u8> = Vec.filled<u8>(cw64 * ch64 * 4u64, 0u8)
+    let ascent: i16 = clamp_i16(provider.ascent)
+    let sheet_stride: u64 = sw64 * 4u64
+    let added: u32 = 0u32
+    for r in 0u64..provider.rows.to_u64() {
+        let cy: i32 = r.to_i32() * cell_h
+        for c in 0u64..provider.cols.to_u64() {
+            let cp: u32 = provider.codepoints[r * provider.cols.to_u64() + c]
+            if cp == 0u32 {
+                continue
+            }
+            if lookup_glyph(atlas, cp) is .Some(_) {
+                continue
+            }
+            let cx: i32 = c.to_i32() * cell_w
+            let actual: i32 = actual_glyph_width(rgba, sheet_w, cx, cy, cell_w, cell_h)
+            let adv: u16 = clamp_u16_i32(bitmap_glyph_advance(actual, provider.height, cell_h))
+            if actual == 0i32 {
+                let _ = insert_space_glyph(mut atlas, cp, adv)?
+                added += 1u32
+                continue
+            }
+            let act64: u64 = actual.to_u64()
+            let row_bytes: u64 = act64 * 4u64
+            let sm: [u8] = scratch.items.slice_mut(0u64, row_bytes * ch64)
+            for py in 0u64..ch64 {
+                let src_off: u64 = (cy.to_u64() + py) * sheet_stride + cx.to_u64() * 4u64
+                let dst_off: u64 = py * row_bytes
+                for bx in 0u64..row_bytes {
+                    sm[dst_off + bx] = rgba[src_off + bx]
+                }
+            }
+            let _ = pack_glyph_rgba(
+                mut atlas,
+                cp,
+                actual.to_u16(),
+                cell_h.to_u16(),
+                ascent,
+                adv,
+                scratch.view_of(),
+            )?
+            added += 1u32
+        }
+    }
+    added
+}
+
+/// Parses one GNU Unifont `.hex` line and packs its trimmed alpha bitmap into `atlas`.
+///
+/// Returns `true` when a new glyph was packed, or `false` when the line was invalid or the
+/// codepoint was already present in `atlas`.
+pub fn ingest_unihex_line(
+    mut atlas: FontAtlasPages,
+    line: [u8],
+    overrides: [UnihexSizeOverride],
+) -> bool fails { McFontError } {
+    let g: UnihexGlyph = match parse_unihex_line(line) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if lookup_glyph(atlas, g.codepoint) is .Some(_) {
+        return false
+    }
+    let (left, right, adv) = unihex_trimmed_bounds(g, overrides)
+    if !g.has_ink {
+        let mut_matched: bool = false
+        for i in 0u64..overrides.len() {
+            if g.codepoint >= overrides[i].from && g.codepoint <= overrides[i].to {
+                mut_matched = true
+                break
+            }
+        }
+        if !mut_matched {
+            let _ = insert_space_glyph(mut atlas, g.codepoint, adv)?
+            return true
+        }
+    }
+    let trim_w: u64 = (right - left).to_u64() + 1u64
+    let gw: u64 = g.width.to_u64()
+    let trimmed: Vec<u8> = Vec.filled<u8>(trim_w * 16u64, 0u8)
+    let tm: [u8] = trimmed.items.slice_mut(0u64, trim_w * 16u64)
+    for row in 0u64..16u64 {
+        let src_row: u64 = row * gw + left.to_u64()
+        let dst_row: u64 = row * trim_w
+        for col in 0u64..trim_w {
+            tm[dst_row + col] = g.alpha[src_row + col]
+        }
+    }
+    let _ = pack_glyph_alpha(mut atlas, g.codepoint, trim_w.to_u16(), 16u16, 7i16, adv, trimmed.view_of())?
+    true
+}

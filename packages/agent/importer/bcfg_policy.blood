@@ -1,0 +1,785 @@
+namespace importer
+
+// Declarative `.bcfg`-driven upstream mod import policy, permissive SPDX
+// license firewall, zero-allocation path matcher, and `.clot` compilation
+// entry point (reusing `packages/core/bcfg` and the `plan.blood` /
+// `compile.blood` pipeline).
+
+/// Declarative upstream mod import policy parsed from a mod's `import.bcfg`.
+pub struct ImportPolicy {
+    /// Primary compatibility mod and namespace identifier (for example `"laserio"`).
+    pub mod_id: str,
+    /// Human-readable display name (defaults to `mod_id` when omitted).
+    pub display_name: str,
+    /// Verified permissive SPDX license identifier or `OR`/`AND` expression.
+    pub license: str,
+    /// Upstream repository slug (for example `"Direwolf20-MC/LaserIO"`).
+    pub upstream_repo: str,
+    /// Default pinned upstream Git commit SHA.
+    pub upstream_sha: str,
+    /// Default upstream Minecraft version or branch associated with `upstream_sha`.
+    pub upstream_mc: str,
+    /// Upstream author, copyright, or public-domain attribution line.
+    pub authors: str,
+    /// Allowed `assets/<ns>/` resource namespaces.
+    pub allowed_asset_ns: Vec<str>,
+    /// Allowed `data/<ns>/` data-pack namespaces.
+    pub allowed_data_ns: Vec<str>,
+    /// Denied path prefixes, subpaths, filenames, or `*` globs (ASCII case-insensitive).
+    ///
+    /// Rules are evaluated in order (last match wins). Prefixing an entry with `!`
+    /// creates a scoped allow override (for example `data/minecraft/` followed by
+    /// `!data/minecraft/tags/`); overrides never bypass global safety denies,
+    /// `denied_exts`, or namespace allowlists.
+    pub denied_prefixes: Vec<str>,
+    /// Denied file extensions (with or without a leading `.`, ASCII case-insensitive).
+    pub denied_exts: Vec<str>,
+    /// Whether `data/c/` common tag and convention namespace files are allowed.
+    pub include_c_tags: bool,
+    /// Whether vanilla `26.1` recipe compatibility normalization is requested for this mod.
+    pub normalize_recipes_26: bool,
+    /// Whether missing vanilla `26.1` client item definitions (`assets/<ns>/items/<id>.json`) are synthesized.
+    pub synthesize_26_items: bool,
+    /// Per-Minecraft-version pinned commit SHA overrides as `(mc_version, sha)` pairs.
+    pub mc_sha_overrides: Vec<(str, str)>,
+}
+
+priv const MC_OVERRIDE_PREFIX: str = "mc_sha_overrides."
+priv const MC_OVERRIDE_PREFIX_LEN: u64 = 17u64
+
+priv fn is_ascii_space(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\r' || c == '\n'
+}
+
+priv fn trim_ascii_bounds(raw: [u8]) -> (u64, u64) {
+    let lo: u64 = 0u64
+    let hi: u64 = raw.len()
+    while lo < hi && is_ascii_space(raw[lo]) {
+        lo += 1u64
+    }
+    while hi > lo && is_ascii_space(raw[hi - 1u64]) {
+        hi -= 1u64
+    }
+    (lo, hi)
+}
+
+priv fn trim_str(s: str) -> str {
+    let raw: [u8] = s
+    let b: (u64, u64) = trim_ascii_bounds(raw)
+    if b.0 == 0u64 && b.1 == raw.len() {
+        return s.clone()
+    }
+    if b.0 >= b.1 {
+        return ""
+    }
+    match try_slice_to_str(raw[b.0..b.1]) {
+        .Some(v) => v,
+        .None => "",
+    }
+}
+
+priv fn is_verified_spdx_atom(atom: [u8]) -> bool {
+    std.bytes.eq(atom, "MIT")
+        || std.bytes.eq(atom, "BSD-2-Clause")
+        || std.bytes.eq(atom, "BSD-3-Clause")
+        || std.bytes.eq(atom, "Apache-2.0")
+        || std.bytes.eq(atom, "CC0-1.0")
+        || std.bytes.eq(atom, "Unlicense")
+        || std.bytes.eq(atom, "ISC")
+        || std.bytes.eq(atom, "Zlib")
+}
+
+/// Returns `true` when `license` is strictly composed of verified permissive SPDX
+/// identifiers (`MIT`, `BSD-2-Clause`, `BSD-3-Clause`, `Apache-2.0`, `CC0-1.0`,
+/// `Unlicense`, `ISC`, `Zlib`), optionally joined by `OR` or `AND`.
+///
+/// Rejects empty strings, `ARR`, `GPL-*`, `LGPL-*`, `CC-BY-NC-*`, malformed operators,
+/// and any expression containing an unverified identifier.
+@budget(max_heap_allocs: 0)
+pub fn is_permissive_license(license: str) -> bool {
+    let raw: [u8] = license
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    let expect_atom: bool = true
+    while i < n {
+        while i < n && is_ascii_space(raw[i]) {
+            i += 1u64
+        }
+        if i >= n {
+            break
+        }
+        let start: u64 = i
+        while i < n && !is_ascii_space(raw[i]) {
+            i += 1u64
+        }
+        let tok: [u8] = raw[start..i]
+        if expect_atom {
+            if !is_verified_spdx_atom(tok) {
+                return false
+            }
+            expect_atom = false
+        } else {
+            if !std.bytes.eq(tok, "OR") && !std.bytes.eq(tok, "AND") {
+                return false
+            }
+            expect_atom = true
+        }
+    }
+    !expect_atom
+}
+
+priv fn is_valid_mod_ident(raw: [u8]) -> bool {
+    let n: u64 = raw.len()
+    if n == 0u64 {
+        return false
+    }
+    if std.bytes.eq(raw, ".") || std.bytes.eq(raw, "..") {
+        return false
+    }
+    let prev_dot: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = raw[i]
+        let ok: bool = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c == '_'
+            || c == '-'
+            || c == '.'
+        if !ok {
+            return false
+        }
+        if c == '.' && prev_dot {
+            return false
+        }
+        prev_dot = c == '.'
+        i += 1u64
+    }
+    true
+}
+
+priv fn parse_csv_list(raw_str: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let raw: [u8] = raw_str
+    let n: u64 = raw.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || raw[i] == ',' {
+            let b: (u64, u64) = trim_ascii_bounds(raw[start..i])
+            if b.1 > b.0 {
+                match try_slice_to_str(raw[start + b.0..start + b.1]) {
+                    .Some(item) => out.push(move item),
+                    .None => (),
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn parse_ns_list(doc: bcfg.BcfgDoc, key: str) -> Result<Vec<str>, str> {
+    let raw: str = doc.get_or(key, "")
+    let items: Vec<str> = parse_csv_list(raw)
+    let i: u64 = 0u64
+    while i < items.len() {
+        let item_bytes: [u8] = items[i]
+        if !is_valid_mod_ident(item_bytes) {
+            return .Err(concat_two(
+                concat_two("invalid namespace in ", key),
+                concat_two(": ", items[i]),
+            ))
+        }
+        i += 1u64
+    }
+    .Ok(move items)
+}
+
+priv fn parse_bool_field(doc: bcfg.BcfgDoc, key: str, default: bool) -> Result<bool, str> {
+    match doc.get(key) {
+        .None => .Ok(default),
+        .Some(raw) => {
+            let trimmed: str = trim_str(raw)
+            if trimmed.len() == 0u64 {
+                return .Ok(default)
+            }
+            match bcfg.parse_bool_scalar(trimmed) {
+                .Some(v) => .Ok(v),
+                .None => .Err(concat_two(
+                    concat_two("invalid boolean for ", key),
+                    concat_two(": ", trimmed),
+                )),
+            }
+        },
+    }
+}
+
+priv fn format_bcfg_error(line: u64, msg: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(msg.len() + 48u64)
+    out.push_str("bcfg parse error at line ")
+    push_u64_dec(mut out, line)
+    out.push_str(": ")
+    out.push_str(msg)
+    bytes_to_str_lossy(out)
+}
+
+/// Parses and validates a declarative `import.bcfg` policy document using `bcfg.parse_strict`.
+///
+/// Rejects malformed `.bcfg` syntax, empty or unsafe `mod_id` values, non-permissive
+/// `license` expressions outside `MIT | BSD-2-Clause | BSD-3-Clause | Apache-2.0 |
+/// CC0-1.0 | Unlicense | ISC | Zlib` (optionally joined by `OR` or `AND`), invalid
+/// namespace identifiers, invalid booleans, and empty `[mc_sha_overrides]` entries.
+pub fn parse_import_policy_bcfg(raw: str) -> Result<ImportPolicy, str> {
+    let doc: bcfg.BcfgDoc = try {
+        bcfg.parse_strict(raw)?
+    } catch {
+        bcfg.BcfgError { line, msg } => return .Err(format_bcfg_error(line, msg)),
+    }
+
+    let mod_id: str = trim_str(doc.get_or("mod_id", ""))
+    if mod_id.len() == 0u64 {
+        return .Err("missing or empty required field: mod_id")
+    }
+    if !is_valid_mod_ident(mod_id) {
+        return .Err(concat_two("invalid mod_id: ", mod_id))
+    }
+
+    let license: str = trim_str(doc.get_or("license", ""))
+    if license.len() == 0u64 {
+        return .Err("missing or empty required field: license")
+    }
+    if !is_permissive_license(license) {
+        return .Err(concat_two("rejected non-permissive license: ", license))
+    }
+
+    let raw_display: str = trim_str(doc.get_or("display_name", ""))
+    let display_name: str = if raw_display.len() > 0u64 {
+        move raw_display
+    } else {
+        mod_id.clone()
+    }
+    let upstream_repo: str = trim_str(doc.get_or("upstream_repo", ""))
+    let upstream_sha: str = trim_str(doc.get_or("upstream_sha", ""))
+    let upstream_mc: str = trim_str(doc.get_or("upstream_mc", ""))
+    let authors: str = trim_str(doc.get_or("authors", ""))
+
+    let allowed_asset_ns: Vec<str> = match parse_ns_list(doc, "allowed_asset_ns") {
+        .Ok(v) => move v,
+        .Err(e) => return .Err(move e),
+    }
+    let allowed_data_ns: Vec<str> = match parse_ns_list(doc, "allowed_data_ns") {
+        .Ok(v) => move v,
+        .Err(e) => return .Err(move e),
+    }
+    let denied_prefixes: Vec<str> = parse_csv_list(doc.get_or("denied_prefixes", ""))
+    let denied_exts: Vec<str> = parse_csv_list(doc.get_or("denied_exts", ""))
+
+    let include_c_tags: bool = match parse_bool_field(doc, "include_c_tags", false) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(move e),
+    }
+    let normalize_recipes_26: bool = match parse_bool_field(doc, "normalize_recipes_26", false) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(move e),
+    }
+    let synthesize_26_items: bool = match parse_bool_field(doc, "synthesize_26_items", true) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(move e),
+    }
+
+    let ov_keys: Vec<str> = doc.keys_with_prefix(MC_OVERRIDE_PREFIX)
+    let mc_sha_overrides: Vec<(str, str)> = Vec.with_capacity<(str, str)>(ov_keys.len())
+    let i: u64 = 0u64
+    while i < ov_keys.len() {
+        let full_key: [u8] = ov_keys[i]
+        let mc_ver: str = if full_key.len() > MC_OVERRIDE_PREFIX_LEN {
+            match try_slice_to_str(full_key[MC_OVERRIDE_PREFIX_LEN..full_key.len()]) {
+                .Some(s) => trim_str(s),
+                .None => "",
+            }
+        } else {
+            ""
+        }
+        if mc_ver.len() == 0u64 {
+            return .Err("empty mc_sha_overrides version key")
+        }
+        let sha: str = trim_str(doc.get_or(ov_keys[i], ""))
+        if sha.len() == 0u64 {
+            return .Err(concat_two("empty mc_sha_overrides sha for ", mc_ver))
+        }
+        mc_sha_overrides.push((move mc_ver, move sha))
+        i += 1u64
+    }
+
+    .Ok(ImportPolicy {
+        mod_id: move mod_id,
+        display_name: move display_name,
+        license: move license,
+        upstream_repo: move upstream_repo,
+        upstream_sha: move upstream_sha,
+        upstream_mc: move upstream_mc,
+        authors: move authors,
+        allowed_asset_ns: move allowed_asset_ns,
+        allowed_data_ns: move allowed_data_ns,
+        denied_prefixes: move denied_prefixes,
+        denied_exts: move denied_exts,
+        include_c_tags: include_c_tags,
+        normalize_recipes_26: normalize_recipes_26,
+        synthesize_26_items: synthesize_26_items,
+        mc_sha_overrides: move mc_sha_overrides,
+    })
+}
+
+priv fn join_csv_list(items: [str]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < items.len() {
+        if i > 0u64 {
+            out.push_str(", ")
+        }
+        out.push_str(items[i])
+        i += 1u64
+    }
+    bytes_to_str_lossy(out)
+}
+
+/// Encodes an `ImportPolicy` back into canonical flat `.bcfg` text using `bcfg.encode_with`.
+///
+/// The emitted text round-trips losslessly through `parse_import_policy_bcfg` when
+/// list items contain no commas and all required fields are valid.
+pub fn encode_import_policy_bcfg(p: ImportPolicy) -> str {
+    let doc: bcfg.BcfgDoc = bcfg.BcfgDoc.new()
+    doc.set("mod_id", p.mod_id)
+    doc.set("display_name", p.display_name)
+    doc.set("license", p.license)
+    doc.set("upstream_repo", p.upstream_repo)
+    doc.set("upstream_sha", p.upstream_sha)
+    doc.set("upstream_mc", p.upstream_mc)
+    doc.set("authors", p.authors)
+    doc.set("allowed_asset_ns", join_csv_list(p.allowed_asset_ns.view_of()))
+    doc.set("allowed_data_ns", join_csv_list(p.allowed_data_ns.view_of()))
+    doc.set("denied_prefixes", join_csv_list(p.denied_prefixes.view_of()))
+    doc.set("denied_exts", join_csv_list(p.denied_exts.view_of()))
+    doc.set_bool("include_c_tags", p.include_c_tags)
+    doc.set_bool("normalize_recipes_26", p.normalize_recipes_26)
+    doc.set_bool("synthesize_26_items", p.synthesize_26_items)
+    let i: u64 = 0u64
+    while i < p.mc_sha_overrides.len() {
+        let key: str = concat_two(MC_OVERRIDE_PREFIX, p.mc_sha_overrides[i].0)
+        doc.set(key, p.mc_sha_overrides[i].1)
+        i += 1u64
+    }
+    bcfg.encode_with(doc, false, .Insertion)
+}
+
+priv fn contains_byte(raw: [u8], needle: u8) -> bool {
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if raw[i] == needle {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn glob_match_ascii_ci(text: [u8], pat: [u8]) -> bool {
+    let tn: u64 = text.len()
+    let pn: u64 = pat.len()
+    let ti: u64 = 0u64
+    let pi: u64 = 0u64
+    let star_pi: u64 = pn
+    let match_ti: u64 = 0u64
+    while ti < tn {
+        if pi < pn && pat[pi] == '*' {
+            star_pi = pi
+            match_ti = ti
+            pi += 1u64
+        } else if pi < pn && ascii_lower(pat[pi]) == ascii_lower(text[ti]) {
+            pi += 1u64
+            ti += 1u64
+        } else if star_pi < pn {
+            pi = star_pi + 1u64
+            match_ti += 1u64
+            ti = match_ti
+        } else {
+            return false
+        }
+    }
+    while pi < pn && pat[pi] == '*' {
+        pi += 1u64
+    }
+    pi == pn
+}
+
+priv fn pat_ends_with_delim(pat: [u8]) -> bool {
+    let n: u64 = pat.len()
+    if n == 0u64 {
+        return false
+    }
+    let last: u8 = pat[n - 1u64]
+    last == '/' || last == '.' || last == '_' || last == '-'
+}
+
+priv fn has_prefix_boundary_ci(target: [u8], pat: [u8]) -> bool {
+    let pn: u64 = pat.len()
+    let tn: u64 = target.len()
+    if pn == 0u64 || pn > tn {
+        return false
+    }
+    if !bytes_eq_ascii_ci(target[0u64..pn], pat) {
+        return false
+    }
+    pn == tn || pat_ends_with_delim(pat) || target[pn] == '/'
+}
+
+priv fn has_subpath_boundary_ci(target: [u8], pat: [u8]) -> bool {
+    let tn: u64 = target.len()
+    let pn: u64 = pat.len()
+    if pn == 0u64 || pn > tn {
+        return false
+    }
+    let open_end: bool = pat_ends_with_delim(pat)
+    let lim: u64 = tn - pn + 1u64
+    let i: u64 = 0u64
+    while i < lim {
+        if (i == 0u64 || target[i - 1u64] == '/') && bytes_eq_ascii_ci(target[i..i + pn], pat) {
+            let end: u64 = i + pn
+            if end == tn || open_end || target[end] == '/' {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn matches_denied_ext(base: [u8], exts: [str]) -> bool {
+    let i: u64 = 0u64
+    while i < exts.len() {
+        let ext: [u8] = exts[i]
+        let en: u64 = ext.len()
+        if en > 0u64 {
+            if ext[0u64] == '.' {
+                if ends_with_ascii_ci(base, ext) {
+                    return true
+                }
+            } else if base.len() > en
+                && base[base.len() - en - 1u64] == '.'
+                && ends_with_ascii_ci(base, ext)
+            {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn matches_single_rule(raw: [u8], canon: [u8], base: [u8], pat: [u8]) -> bool {
+    let anchored: bool = starts_with_ascii_ci(pat, "assets/") || starts_with_ascii_ci(pat, "data/")
+    if contains_byte(pat, '*') {
+        if contains_byte(pat, '/') {
+            if anchored {
+                glob_match_ascii_ci(canon, pat)
+            } else {
+                glob_match_ascii_ci(raw, pat)
+            }
+        } else {
+            glob_match_ascii_ci(base, pat)
+        }
+    } else if anchored {
+        has_prefix_boundary_ci(canon, pat)
+    } else {
+        has_subpath_boundary_ci(raw, pat)
+    }
+}
+
+priv fn matches_denied_prefixes(raw: [u8], canon: [u8], base: [u8], rules: [str]) -> bool {
+    let denied: bool = false
+    let i: u64 = 0u64
+    while i < rules.len() {
+        let entry: [u8] = rules[i]
+        let en: u64 = entry.len()
+        if en > 0u64 {
+            if entry[0u64] == '!' {
+                if en > 1u64 && matches_single_rule(raw, canon, base, entry[1u64..en]) {
+                    denied = false
+                }
+            } else if matches_single_rule(raw, canon, base, entry) {
+                denied = true
+            }
+        }
+        i += 1u64
+    }
+    denied
+}
+
+priv fn slice_contains_ns(allowed: [str], ns: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < allowed.len() {
+        if std.bytes.eq(allowed[i], ns) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Classifies a normalized or canonical archive path under `p` and the global
+/// importer deny rules without allocating on the heap.
+@budget(max_heap_allocs: 0)
+pub fn classify_path_with_policy(p: ImportPolicy, norm_path: str) -> PathVerdict {
+    let raw: [u8] = norm_path
+    let n: u64 = raw.len()
+    if n == 0u64 {
+        return .Excluded
+    }
+    if !is_safe_import_path(raw) {
+        return .Excluded
+    }
+    if raw[n - 1u64] == '/' {
+        return .SkippedNonAsset
+    }
+
+    let base: [u8] = base_name_slice(raw)
+    if is_denied_global_ext(base) {
+        return .Excluded
+    }
+
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || raw[i] == '/' {
+            if is_denied_global_segment(raw[seg_start..i]) {
+                return .Excluded
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+
+    if matches_denied_ext(base, p.denied_exts.view_of()) {
+        return .Excluded
+    }
+
+    let parts_opt: Option<(u64, bool, u64, u64)> = find_resource_parts(raw)
+    let canon: [u8] = match parts_opt {
+        .None => raw[0u64..n],
+        .Some(v) => raw[v.0..n],
+    }
+
+    if matches_denied_prefixes(raw, canon, base, p.denied_prefixes.view_of()) {
+        return .Excluded
+    }
+
+    let parts: (u64, bool, u64, u64) = match parts_opt {
+        .None => {
+            if has_segment_ci(raw, "java")
+                || has_segment_ci(raw, "kotlin")
+                || has_segment_ci(raw, "scala")
+            {
+                return .Excluded
+            }
+            return .SkippedNonAsset
+        },
+        .Some(v) => v,
+    }
+
+    let root_off: u64 = parts.0
+    if root_off > 0u64 {
+        let p_start: u64 = 0u64
+        let j: u64 = 0u64
+        while j < root_off {
+            if raw[j] == '/' {
+                if is_denied_prefix_segment(raw[p_start..j]) {
+                    return .Excluded
+                }
+                p_start = j + 1u64
+            }
+            j += 1u64
+        }
+    }
+
+    let is_data: bool = parts.1
+    let ns: [u8] = raw[parts.2..parts.3]
+    let ns_ok: bool = if is_data {
+        slice_contains_ns(p.allowed_data_ns.view_of(), ns)
+            || (p.include_c_tags && std.bytes.eq(ns, "c"))
+    } else {
+        slice_contains_ns(p.allowed_asset_ns.view_of(), ns)
+    }
+    if !ns_ok {
+        return .Excluded
+    }
+
+    if !is_allowed_runtime_ext(base) {
+        return .SkippedNonAsset
+    }
+
+    .Allowed
+}
+
+/// Returns `true` when `canon_path` is strictly permitted for import under `p`.
+///
+/// Checks `assets/<ns>/` against `allowed_asset_ns`, `data/<ns>/` against
+/// `allowed_data_ns` (plus `c` when `include_c_tags` is `true`), global safety
+/// and deny rules, `denied_exts`, `denied_prefixes`, and the runtime asset
+/// extension allowlist. Performs zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn policy_allows_path(p: ImportPolicy, canon_path: str) -> bool {
+    classify_path_with_policy(p, canon_path) == .Allowed
+}
+
+/// Resolves the pinned upstream commit SHA in `p` for `mc_version`.
+///
+/// Prefers an exact match in `p.mc_sha_overrides`, then the longest dot-boundary
+/// prefix match (for example `"26.1"` matching `"26.1.2"`), and falls back to
+/// `p.upstream_sha` when no override applies.
+pub fn policy_sha_for_mc(p: ImportPolicy, mc_version: str) -> str {
+    let mc: [u8] = mc_version
+    if mc.len() > 0u64 {
+        let best_idx: u64 = p.mc_sha_overrides.len()
+        let best_len: u64 = 0u64
+        let i: u64 = 0u64
+        while i < p.mc_sha_overrides.len() {
+            let key: [u8] = p.mc_sha_overrides[i].0
+            let kn: u64 = key.len()
+            if kn > 0u64 {
+                if std.bytes.eq(key, mc) {
+                    return p.mc_sha_overrides[i].1.clone()
+                }
+                if kn < mc.len() && starts_with_bytes(mc, key) {
+                    let on_boundary: bool = key[kn - 1u64] == '.' || mc[kn] == '.'
+                    if on_boundary && kn > best_len {
+                        best_len = kn
+                        best_idx = i
+                    }
+                }
+            }
+            i += 1u64
+        }
+        if best_idx < p.mc_sha_overrides.len() {
+            return p.mc_sha_overrides[best_idx].1.clone()
+        }
+    }
+    p.upstream_sha.clone()
+}
+
+/// Renders an attribution and unofficial-port `THIRD_PARTY_LICENSES.md` document
+/// from a declarative `ImportPolicy` and its resolved `resolved_sha`.
+pub fn render_policy_license(
+    policy: ImportPolicy,
+    resolved_sha: str,
+    included_count: u32,
+    excluded_count: u32,
+) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048u64)
+    out.push_str("# Third-Party Licenses & Attribution - ")
+    out.push_str(policy.mod_id)
+    out.push_str(" (Unofficial Marrow Port)\n\n")
+    out.push_str("> **Unofficial Port Disclaimer:** This is an unofficial clean-room Blood port built for Marrow.\n")
+    out.push_str("> It is not affiliated with, sponsored by, or endorsed by the upstream authors.\n")
+    out.push_str("> Zero upstream Java/Kotlin source or build scripts are imported.\n\n")
+
+    out.push_str("## Upstream Source\n\n")
+    if policy.display_name.len() > 0u64 {
+        out.push_str("- **Mod:** ")
+        out.push_str(policy.display_name)
+        out.push_str("\n")
+    }
+    out.push_str("- **Repository:** `")
+    out.push_str(policy.upstream_repo)
+    out.push_str("`\n")
+    out.push_str("- **Pinned Commit SHA:** `")
+    out.push_str(resolved_sha)
+    out.push_str("`\n")
+    out.push_str("- **SPDX License:** `")
+    out.push_str(policy.license)
+    out.push_str("`\n")
+    if policy.authors.len() > 0u64 {
+        out.push_str("- **Copyright / Notice:** ")
+        out.push_str(policy.authors)
+        out.push_str("\n")
+    }
+    out.push_str("- **Imported Assets:** ")
+    push_u64_dec(mut out, included_count.to_u64())
+    out.push_str("\n")
+    out.push_str("- **Excluded Entries:** ")
+    push_u64_dec(mut out, excluded_count.to_u64())
+    out.push_str("\n\n")
+
+    out.push_str("## License Text\n\n")
+    if std.bytes.eq(policy.license, "MIT") {
+        let copy_line: str = if policy.authors.len() > 0u64 {
+            policy.authors
+        } else {
+            "Copyright (c) upstream authors"
+        }
+        push_mit_text(mut out, copy_line)
+    } else if contains_bytes(policy.license, "Unlicense") || contains_bytes(policy.license, "CC0-1.0") {
+        push_unlicense_cc0_text(mut out)
+    } else {
+        out.push_str("Imported runtime assets are redistributed under the verified upstream SPDX license: ")
+        out.push_str(policy.license)
+        out.push_str(".\n")
+        if policy.authors.len() > 0u64 {
+            out.push_str("Upstream notice: ")
+            out.push_str(policy.authors)
+            out.push_str("\n")
+        }
+    }
+
+    bytes_to_str_lossy(out)
+}
+
+/// Inspects `zip_bytes` without decompressing any entry payload under a declarative `ImportPolicy`.
+pub fn inspect_archive_with_policy(
+    policy: ImportPolicy,
+    zip_bytes: [u8],
+    max_entries: u32,
+    max_total_uncomp: u64,
+) -> ImportReport fails { zip.ZipError } {
+    let arch: zip.ZipArchive = zip.open_zip(zip_bytes, max_entries, max_total_uncomp)?
+    let plan: ImportPlan = plan_open_archive_with_policy(policy, zip_bytes, arch)
+    plan.report
+}
+
+/// Compiles allowed runtime assets from `zip_bytes` into a deterministic,
+/// BLAKE3-256-verified `.clot` image driven by a declarative `ImportPolicy`.
+///
+/// Reuses the same planning, deduplication, tag/lang merge, atlas packing,
+/// optional `26.1` client item synthesis (controlled by `policy.synthesize_26_items`),
+/// and localization pipeline as `compile_archive_to_clot_for_mc`, without
+/// referencing `UpstreamKind`.
+pub fn compile_archive_with_policy(
+    policy: ImportPolicy,
+    mc_version: str,
+    zip_bytes: [u8],
+    max_atlas_dim: u32,
+    max_entries: u32,
+    max_total_uncomp: u64,
+) -> ImportOutput fails { zip.ZipError } {
+    let arch: zip.ZipArchive = zip.open_zip(zip_bytes, max_entries, max_total_uncomp)?
+    let plan: ImportPlan = plan_open_archive_with_policy(policy, zip_bytes, arch)
+    let resolved_sha: str = policy_sha_for_mc(policy, mc_version)
+    let body: CompiledBody = compile_planned_body(
+        arch,
+        move plan,
+        policy.mod_id,
+        resolved_sha,
+        policy.synthesize_26_items,
+        zip_bytes,
+        max_atlas_dim,
+        max_total_uncomp,
+    )?
+    let license_md: str = render_policy_license(
+        policy,
+        resolved_sha,
+        body.report.included_total,
+        body.report.excluded_count,
+    )
+    finalize_compiled_clot(move body, move license_md)
+}

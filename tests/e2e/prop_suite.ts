@@ -94,64 +94,26 @@ const PROP_CORE_PKGS: readonly { name: string; rel: string }[] = [
 ];
 
 const PACKAGE_TIERS: Record<string, number> = {
-  // Tier 0: zero-dep leaves
-  wire: 0,
-  pack: 0,
-  math: 0,
-  image: 0,
-  sys: 0,
-  resource: 0,
-  graph: 0,
-  thermo: 0,
-  nbt: 0,
-  text: 0,
-  cmd: 0,
-  semver: 0,
-  audio: 0,
-  font: 0,
-  zip: 0,
-  input: 0,
-  expr: 0,
-  theme: 0,
-  http: 0,
-  bcfg: 0,
-  // Tier 1: depends only on Tier 0
-  manifest: 1,
-  save: 1,
-  craft: 1,
-  layout: 1,
-  mesh: 1,
-  content: 1,
-  combat: 1,
-  ai: 1,
-  net: 1,
-  noise: 1,
-  anim: 1,
-  schematic: 1,
-  particle: 1,
-  diag: 1,
-  portal: 1,
-  chunk: 1,
-  video: 1,
-  launcher: 1,
+  // Tier 0: universal zero-dep bedrock
+  prim: 0,
+  // Tier 1: core codecs, FFI shim, domain algebra, GL dispatch service
+  wire: 1, pack: 1, math: 1, image: 1, sys: 1, resource: 1, graph: 1, thermo: 1,
+  nbt: 1, text: 1, cmd: 1, semver: 1, audio: 1, font: 1, zip: 1, input: 1,
+  expr: 1, theme: 1, http: 1, bcfg: 1, gl_api: 1,
   // Tier 2: depends on Tier <= 1
-  marrow: 2,
-  storage: 2,
-  progress: 2,
-  worldgen: 2,
-  bot: 2,
-  importer: 2,
-  gpu: 2,
+  manifest: 2, save: 2, craft: 2, layout: 2, mesh: 2, content: 2, combat: 2,
+  ai: 2, net: 2, noise: 2, anim: 2, schematic: 2, particle: 2, diag: 2,
+  portal: 2, chunk: 2, video: 2, launcher: 2,
+  mappings: 2, abi_vtable: 2, patch: 2, glsl: 2, component: 2, datapack: 2,
   // Tier 3: depends on Tier <= 2
-  ui: 3,
-  // Tier 4: depends on Tier <= 3 (no intra-tier edges)
-  agent: 4,
-  kit_studio: 4,
-  kit_vanilla: 4,
-  mui: 4,
-  cli: 4,
-  // Tier 6: native fused runtime (Tier 5 mods/examples are derived directly from workspace.blood)
-  runtime: 6,
+  marrow: 3, storage: 3, progress: 3, worldgen: 3, bot: 3, importer: 3, gpu: 3,
+  world_mirror: 3, world_pool: 3,
+  // Tier 4: depends on Tier <= 3
+  ui: 4,
+  // Tier 5: depends on Tier <= 4
+  agent: 5, kit_studio: 5, kit_vanilla: 5, cli: 5,
+  // Tier 7: native runtime (Tier 6 mods/examples are derived directly from workspace.blood)
+  runtime: 7,
 };
 
 function makeRng(seed: number): () => number {
@@ -373,7 +335,7 @@ function runWorkspaceDagAudit(): PropCheckResult {
     const nameMatch = src.match(/Package\s*\{[\s\S]*?name\s*:\s*"([^"]+)"/);
     const pkgName = nameMatch ? nameMatch[1]! : rel.split("/").pop()!;
     const isMod = rel.startsWith("mods/") || rel.startsWith("examples/");
-    const pkgTier = isMod ? 5 : rel.startsWith("kits/") ? 4 : PACKAGE_TIERS[pkgName];
+    const pkgTier = isMod ? 6 : rel.startsWith("kits/") ? 5 : PACKAGE_TIERS[pkgName];
     if (pkgTier === undefined) {
       violations.push(`unclassified tier for ${rel} (${pkgName})`);
       continue;
@@ -408,7 +370,7 @@ function runWorkspaceDagAudit(): PropCheckResult {
         violations.push(`unknown or external dep in ${pkgName}: ${dep}`);
         continue;
       }
-      if (pkgTier === 5 && depTier === 5 && isMod) {
+      if (pkgTier === 6 && depTier === 6 && isMod) {
         const list = modAdj.get(pkgName) ?? [];
         list.push(dep);
         modAdj.set(pkgName, list);

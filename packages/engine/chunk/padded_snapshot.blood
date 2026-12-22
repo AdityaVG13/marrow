@@ -18,6 +18,24 @@ pub const SNAPSHOT_FACE_BYTES: u64 = 512u64
 /// Number of `u64` words in a `4,096`-voxel packed opaque bitset (`4,096 / 64 = 64`).
 pub const SNAPSHOT_OPAQUE_WORDS: u64 = 64u64
 
+/// Byte length of one `16`-voxel neighbor halo edge of little-endian `u16` state IDs (`16 * 2`).
+pub const SNAPSHOT_EDGE_BYTES: u64 = 32u64
+
+/// Byte length of one `16x16x16` Minecraft `DataLayer` packed 4-bit light nibble array (`4,096 / 2`).
+pub const SNAPSHOT_LIGHT_SECTION_BYTES: u64 = 2048u64
+
+/// Number of diagonal halo corners in an `18x18x18` `PaddedSection` (`8`).
+pub const CORNER_COUNT: u8 = 8u8
+
+/// Corner mask bit selecting `px = 17` (`FACE_EAST`); when clear selects `px = 0` (`FACE_WEST`).
+pub const CORNER_POS_X: u8 = 1u8
+
+/// Corner mask bit selecting `py = 17` (`FACE_UP`); when clear selects `py = 0` (`FACE_DOWN`).
+pub const CORNER_POS_Y: u8 = 2u8
+
+/// Corner mask bit selecting `pz = 17` (`FACE_SOUTH`); when clear selects `pz = 0` (`FACE_NORTH`).
+pub const CORNER_POS_Z: u8 = 4u8
+
 priv const PS_SECTION_SIZE: u64 = 16u64
 priv const PS_SECTION_VOL: u64 = 4096u64
 priv const PS_STRIDE_Z: u64 = 18u64
@@ -401,4 +419,297 @@ pub fn extract_opaque_bitset(src_4096: [u16], state_flags: [u8], mut out_64: [u6
         w += 1u64
     }
     total
+}
+
+priv fn ps_nibble(buf: [u8], idx: u64) -> u8 {
+    let b: u8 = buf[idx >> 1u64]
+    if (idx & 1u64) == 0u64 {
+        b & 0x0Fu8
+    } else {
+        (b >> 4u8) & 0x0Fu8
+    }
+}
+
+priv fn ps_edge_params(face_a: u8, face_b: u8) -> (i64, i64, i64) {
+    let px: i64 = -1i64
+    let py: i64 = -1i64
+    let pz: i64 = -1i64
+    let va: i64 = if (face_a & 1u8) == 0u8 { 0i64 } else { 17i64 }
+    let vb: i64 = if (face_b & 1u8) == 0u8 { 0i64 } else { 17i64 }
+    let ax_a: u8 = face_a >> 1u8
+    let ax_b: u8 = face_b >> 1u8
+    if ax_a == 0u8 { py = va } else if ax_a == 1u8 { pz = va } else { px = va }
+    if ax_b == 0u8 { py = vb } else if ax_b == 1u8 { pz = vb } else { px = vb }
+    (px, py, pz)
+}
+
+/// Converts three orthogonal cardinal faces (one each from `{FACE_WEST, FACE_EAST}`,
+/// `{FACE_DOWN, FACE_UP}`, and `{FACE_NORTH, FACE_SOUTH}`, in any order) into a corner
+/// index in `0..CORNER_COUNT` combining `CORNER_POS_X`, `CORNER_POS_Y`, and `CORNER_POS_Z`.
+/// Returns `.None` when any face is out of range or two faces share an axis.
+pub fn corner_index_from_faces(face_a: u8, face_b: u8, face_c: u8) -> Option<u8> {
+    if face_a >= FACE_COUNT || face_b >= FACE_COUNT || face_c >= FACE_COUNT {
+        return .None
+    }
+    let aa: u8 = face_a >> 1u8
+    let ab: u8 = face_b >> 1u8
+    let ac: u8 = face_c >> 1u8
+    if aa == ab || aa == ac || ab == ac {
+        return .None
+    }
+    let mask: u8 = 0u8
+    let faces: [u8; 3] = [face_a, face_b, face_c]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let f: u8 = faces[i]
+        if f == FACE_EAST {
+            mask = mask | CORNER_POS_X
+        } else if f == FACE_UP {
+            mask = mask | CORNER_POS_Y
+        } else if f == FACE_SOUTH {
+            mask = mask | CORNER_POS_Z
+        }
+        i += 1u64
+    }
+    .Some(mask)
+}
+
+/// Copies one `16`-voxel (`32`-byte) little-endian `u16` diagonal-edge strip from
+/// `src_16_le` into the `18x18x18` halo edge shared by orthogonal faces `face_a` and
+/// `face_b` without allocating.
+///
+/// The pair `(face_a, face_b)` is order-independent and covers all 12 cardinal-pair
+/// edges (`(face_a >> 1) != (face_b >> 1)`). Entry `t` in `0..16` runs along the single
+/// remaining unpinned axis at padded coordinate `t + 1`. The interior, `non_air_count`,
+/// all 6 halo faces, other 11 edges, all 8 corners, and light arrays stay untouched.
+///
+/// Returns `true` on success, or `false` without mutating `dst` when `dst` is undersized,
+/// either face is `>= FACE_COUNT`, the faces are identical or opposite, or
+/// `src_16_le.len() < SNAPSHOT_EDGE_BYTES`.
+pub fn copy_neighbor_edge_u16_le(
+    mut dst: PaddedSection,
+    face_a: u8,
+    face_b: u8,
+    src_16_le: [u8],
+) -> bool {
+    if !padded_section_is_valid(dst)
+        || face_a >= FACE_COUNT
+        || face_b >= FACE_COUNT
+        || (face_a >> 1u8) == (face_b >> 1u8)
+        || src_16_le.len() < SNAPSHOT_EDGE_BYTES
+    {
+        return false
+    }
+    let coords: (i64, i64, i64) = ps_edge_params(face_a, face_b)
+    let px: i64 = coords.0
+    let py: i64 = coords.1
+    let pz: i64 = coords.2
+    let base: u64 = 0u64
+    let stride: u64 = 1u64
+    if px < 0i64 {
+        base = py.to_u64() * PS_STRIDE_Y + pz.to_u64() * PS_STRIDE_Z + 1u64
+        stride = 1u64
+    } else if pz < 0i64 {
+        base = py.to_u64() * PS_STRIDE_Y + PS_STRIDE_Z + px.to_u64()
+        stride = PS_STRIDE_Z
+    } else {
+        base = PS_STRIDE_Y + pz.to_u64() * PS_STRIDE_Z + px.to_u64()
+        stride = PS_STRIDE_Y
+    }
+    let t: u64 = 0u64
+    while t < PS_SECTION_SIZE {
+        dst.states[base + t * stride] = std.bytes.load_u16_le(src_16_le, t << 1u64)
+        t += 1u64
+    }
+    true
+}
+
+/// Writes a single decoded little-endian `u16` block `state` into one of the 8 diagonal
+/// halo corners of `dst` without allocating.
+///
+/// `corner` uses bit flags `CORNER_POS_X` (`1`, `px = 17` vs `0`), `CORNER_POS_Y` (`2`,
+/// `py = 17` vs `0`), and `CORNER_POS_Z` (`4`, `pz = 17` vs `0`). Leaves the interior,
+/// `non_air_count`, all other halo voxels, and light arrays untouched.
+///
+/// Returns `true` on success, or `false` without mutating `dst` when `dst` is undersized
+/// or `corner >= CORNER_COUNT`.
+pub fn copy_neighbor_corner_u16_le(mut dst: PaddedSection, corner: u8, state: u16) -> bool {
+    if !padded_section_is_valid(dst) || corner >= CORNER_COUNT {
+        return false
+    }
+    let px: u64 = if (corner & CORNER_POS_X) != 0u8 { 17u64 } else { 0u64 }
+    let py: u64 = if (corner & CORNER_POS_Y) != 0u8 { 17u64 } else { 0u64 }
+    let pz: u64 = if (corner & CORNER_POS_Z) != 0u8 { 17u64 } else { 0u64 }
+    dst.states[py * PS_STRIDE_Y + pz * PS_STRIDE_Z + px] = state
+    true
+}
+
+/// Unpacks `2,048`-byte Minecraft `DataLayer` 4-bit `block_2048` and `sky_2048` nibble
+/// arrays (`YZX` order matching `section_idx`, low nibble = even `x`, high nibble = odd `x`)
+/// into the `16x16x16` interior (`[1..=16]^3`) of `dst` without allocating.
+///
+/// Halo light voxels, `states`, and `non_air_count` stay untouched. Returns `true` on
+/// success, or `false` without mutating `dst` when `dst` is undersized or either slice
+/// is shorter than `SNAPSHOT_LIGHT_SECTION_BYTES` (`2,048`).
+pub fn copy_center_light_nibbles(
+    mut dst: PaddedSection,
+    block_2048: [u8],
+    sky_2048: [u8],
+) -> bool {
+    if !padded_section_is_valid(dst)
+        || block_2048.len() < SNAPSHOT_LIGHT_SECTION_BYTES
+        || sky_2048.len() < SNAPSHOT_LIGHT_SECTION_BYTES
+    {
+        return false
+    }
+    let src_off: u64 = 0u64
+    let dst_y: u64 = PS_INTERIOR_BASE
+    let y: u64 = 0u64
+    while y < PS_SECTION_SIZE {
+        let dst_row: u64 = dst_y
+        let z: u64 = 0u64
+        while z < PS_SECTION_SIZE {
+            let bx: u64 = 0u64
+            while bx < 8u64 {
+                let bb: u8 = block_2048[src_off]
+                let sb: u8 = sky_2048[src_off]
+                let di: u64 = dst_row + (bx << 1u64)
+                dst.block_light[di] = bb & 0x0Fu8
+                dst.block_light[di + 1u64] = (bb >> 4u8) & 0x0Fu8
+                dst.sky_light[di] = sb & 0x0Fu8
+                dst.sky_light[di + 1u64] = (sb >> 4u8) & 0x0Fu8
+                src_off += 1u64
+                bx += 1u64
+            }
+            dst_row += PS_STRIDE_Z
+            z += 1u64
+        }
+        dst_y += PS_STRIDE_Y
+        y += 1u64
+    }
+    true
+}
+
+/// Copies the adjacent `16x16` boundary plane of 4-bit block and sky light nibbles from
+/// a neighbor section's full `2,048`-byte `DataLayer` arrays into the `face` halo plane
+/// of `dst` without allocating.
+///
+/// Selects the touching boundary slice of the neighbor (`FACE_DOWN` reads `ny = 15`,
+/// `FACE_UP` reads `ny = 0`, `FACE_NORTH` reads `nz = 15`, `FACE_SOUTH` reads `nz = 0`,
+/// `FACE_WEST` reads `nx = 15`, `FACE_EAST` reads `nx = 0`), matching
+/// `section_set_halo_face`. Leaves interior light, other halo voxels, `states`, and
+/// `non_air_count` untouched.
+///
+/// Returns `true` on success, or `false` without mutating `dst` when `dst` is undersized,
+/// `face >= FACE_COUNT`, or either slice is shorter than `SNAPSHOT_LIGHT_SECTION_BYTES`.
+pub fn copy_neighbor_face_light_nibbles(
+    mut dst: PaddedSection,
+    face: u8,
+    block_2048: [u8],
+    sky_2048: [u8],
+) -> bool {
+    if !padded_section_is_valid(dst)
+        || face >= FACE_COUNT
+        || block_2048.len() < SNAPSHOT_LIGHT_SECTION_BYTES
+        || sky_2048.len() < SNAPSHOT_LIGHT_SECTION_BYTES
+    {
+        return false
+    }
+    let a: u64 = 0u64
+    while a < PS_SECTION_SIZE {
+        let b: u64 = 0u64
+        while b < PS_SECTION_SIZE {
+            let si: u64 = 0u64
+            let di: u64 = 0u64
+            if face == FACE_DOWN {
+                si = (15u64 << 8u64) | (a << 4u64) | b
+                di = (a + 1u64) * PS_STRIDE_Z + (b + 1u64)
+            } else if face == FACE_UP {
+                si = (a << 4u64) | b
+                di = 17u64 * PS_STRIDE_Y + (a + 1u64) * PS_STRIDE_Z + (b + 1u64)
+            } else if face == FACE_NORTH {
+                si = (a << 8u64) | (15u64 << 4u64) | b
+                di = (a + 1u64) * PS_STRIDE_Y + (b + 1u64)
+            } else if face == FACE_SOUTH {
+                si = (a << 8u64) | b
+                di = (a + 1u64) * PS_STRIDE_Y + 17u64 * PS_STRIDE_Z + (b + 1u64)
+            } else if face == FACE_WEST {
+                si = (a << 8u64) | (b << 4u64) | 15u64
+                di = (a + 1u64) * PS_STRIDE_Y + (b + 1u64) * PS_STRIDE_Z
+            } else {
+                si = (a << 8u64) | (b << 4u64)
+                di = (a + 1u64) * PS_STRIDE_Y + (b + 1u64) * PS_STRIDE_Z + 17u64
+            }
+            dst.block_light[di] = ps_nibble(block_2048, si)
+            dst.sky_light[di] = ps_nibble(sky_2048, si)
+            b += 1u64
+        }
+        a += 1u64
+    }
+    true
+}
+
+/// Copies the adjacent `16`-voxel edge of 4-bit block and sky light nibbles from a
+/// diagonal edge neighbor's full `2,048`-byte `DataLayer` arrays into the halo edge
+/// shared by orthogonal faces `face_a` and `face_b` without allocating.
+///
+/// Order-independent in `(face_a, face_b)`. Returns `false` without mutating `dst` when
+/// `dst` is undersized, either face is invalid, the faces share an axis, or either slice
+/// is shorter than `SNAPSHOT_LIGHT_SECTION_BYTES`.
+pub fn copy_neighbor_edge_light_nibbles(
+    mut dst: PaddedSection,
+    face_a: u8,
+    face_b: u8,
+    block_2048: [u8],
+    sky_2048: [u8],
+) -> bool {
+    if !padded_section_is_valid(dst)
+        || face_a >= FACE_COUNT
+        || face_b >= FACE_COUNT
+        || (face_a >> 1u8) == (face_b >> 1u8)
+        || block_2048.len() < SNAPSHOT_LIGHT_SECTION_BYTES
+        || sky_2048.len() < SNAPSHOT_LIGHT_SECTION_BYTES
+    {
+        return false
+    }
+    let coords: (i64, i64, i64) = ps_edge_params(face_a, face_b)
+    let px: i64 = coords.0
+    let py: i64 = coords.1
+    let pz: i64 = coords.2
+    let t: u64 = 0u64
+    while t < PS_SECTION_SIZE {
+        let dx: u64 = if px < 0i64 { t + 1u64 } else { px.to_u64() }
+        let dy: u64 = if py < 0i64 { t + 1u64 } else { py.to_u64() }
+        let dz: u64 = if pz < 0i64 { t + 1u64 } else { pz.to_u64() }
+        let nx: u64 = if px < 0i64 { t } else if px == 0i64 { 15u64 } else { 0u64 }
+        let ny: u64 = if py < 0i64 { t } else if py == 0i64 { 15u64 } else { 0u64 }
+        let nz: u64 = if pz < 0i64 { t } else if pz == 0i64 { 15u64 } else { 0u64 }
+        let si: u64 = (ny << 8u64) | (nz << 4u64) | nx
+        let di: u64 = dy * PS_STRIDE_Y + dz * PS_STRIDE_Z + dx
+        dst.block_light[di] = ps_nibble(block_2048, si)
+        dst.sky_light[di] = ps_nibble(sky_2048, si)
+        t += 1u64
+    }
+    true
+}
+
+/// Writes `block_light` and `sky_light` (masked to `0..15`) into one of the 8 diagonal
+/// halo corners of `dst` without allocating. Returns `false` without mutating `dst`
+/// when `dst` is undersized or `corner >= CORNER_COUNT`.
+pub fn copy_neighbor_corner_light(
+    mut dst: PaddedSection,
+    corner: u8,
+    block_light: u8,
+    sky_light: u8,
+) -> bool {
+    if !padded_section_is_valid(dst) || corner >= CORNER_COUNT {
+        return false
+    }
+    let px: u64 = if (corner & CORNER_POS_X) != 0u8 { 17u64 } else { 0u64 }
+    let py: u64 = if (corner & CORNER_POS_Y) != 0u8 { 17u64 } else { 0u64 }
+    let pz: u64 = if (corner & CORNER_POS_Z) != 0u8 { 17u64 } else { 0u64 }
+    let di: u64 = py * PS_STRIDE_Y + pz * PS_STRIDE_Z + px
+    dst.block_light[di] = block_light & 0x0Fu8
+    dst.sky_light[di] = sky_light & 0x0Fu8
+    true
 }

@@ -675,42 +675,23 @@ pub fn compile_archive_to_clot(
     )?
 }
 
-/// Compiles allowed runtime assets from `zip_bytes` for target `mc_version` into a deterministic,
-/// BLAKE3-256-verified `.clot` image along with `THIRD_PARTY_LICENSES.md` and an `ImportReport`.
-///
-/// Resolves the pinned upstream commit SHA and license URL with
-/// `upstream_profile_for_mc(kind, mc_version)` (passing `""` selects the default profile) and
-/// stamps that SHA into both `mods[0].version` in `SECT_MOD_TABLE` and the generated
-/// `THIRD_PARTY_LICENSES.md` embedded in `SECT_ASSET_VFS`.
-///
-/// - Automatically strips an optional GitHub `<repo>-<sha>/` top-level wrapper directory.
-/// - Never decompresses or includes excluded entries; counts them in `report.excluded_count`.
-/// - Merges colliding `lang/*.json` / `*.lang`, `data/<ns>/tags/**/*.json`, and
-///   `data/<ns>/data_maps/**/*.json` files deterministically across source and generated trees.
-/// - Prefers `src/generated/`, `src/generated_resources/`, `src/generated-client/`, and
-///   `src/generated-data/` over `src/main/` for colliding non-mergeable assets (such as
-///   `blockstates/*.json` and `models/*.json`).
-/// - Compiles allowed `en_us.json` (and `en_us.lang`) tables into `.clot` `SECT_LOCALIZATION` (`13`).
-/// - Synthesizes minimal vanilla `26.1` client item definitions (`assets/<ns>/items/<id>.json`)
-///   for each included `assets/<ns>/models/item/<id>.json` when not already present in the VFS,
-///   without altering archive entry reconciliation counts in `ImportReport`.
-/// - Decodes allowed `textures/**/*.png` images: sprites up to `ATLAS_MAX_SPRITE_DIM` (`256x256`)
-///   are stored with their original PNG bytes at their canonical `assets/<ns>/textures/**/*.png`
-///   paths in `SECT_ASSET_VFS` (`4`) and packed into one or more DEFLATE-compressed PNG atlas
-///   pages (`ATLAS_PNG_PATH` or `marrow/atlas_0.png`, `marrow/atlas_1.png`, ...) with
-///   `ATLAS_MANIFEST_PATH`; larger standalone sheets are stored directly as PNGs in `SECT_ASSET_VFS`.
-/// - Stores allowed models, blockstates, recipes, tags, sounds, metadata, and generated
-///   `THIRD_PARTY_LICENSES.md` normalized inside `SECT_ASSET_VFS` (`4`).
-pub fn compile_archive_to_clot_for_mc(
-    kind: UpstreamKind,
-    mc_version: str,
+priv struct CompiledBody {
+    pub clot: pack.ClotBuilder,
+    pub report: ImportReport,
+    pub locale: text.LocaleBuilder,
+    pub locale_entries_merged: u64,
+}
+
+priv fn compile_planned_body(
+    arch: zip.ZipArchive,
+    move plan: ImportPlan,
+    mod_id: str,
+    mod_version: str,
+    synthesize_26_items: bool,
     zip_bytes: [u8],
     max_atlas_dim: u32,
-    max_entries: u32,
     max_total_uncomp: u64,
-) -> ImportOutput fails { zip.ZipError } {
-    let arch: zip.ZipArchive = zip.open_zip(zip_bytes, max_entries, max_total_uncomp)?
-    let plan: ImportPlan = plan_open_archive(kind, zip_bytes, arch)
+) -> CompiledBody fails { zip.ZipError } {
     let report: ImportReport = move plan.report
 
     let max_entry_bytes: u64 = if max_total_uncomp < DEFAULT_MAX_ENTRY_BYTES {
@@ -719,9 +700,8 @@ pub fn compile_archive_to_clot_for_mc(
         DEFAULT_MAX_ENTRY_BYTES
     }
 
-    let profile: UpstreamProfile = upstream_profile_for_mc(kind, mc_version)
     let clot: pack.ClotBuilder = pack.ClotBuilder.new()
-    let _mod_idx: u32 = clot.add_mod(profile.id, profile.pinned_sha, 2u8, 0u64, 0u64)
+    let _mod_idx: u32 = clot.add_mod(mod_id, mod_version, 2u8, 0u64, 0u64)
 
     let locale: text.LocaleBuilder = text.LocaleBuilder.new()
     let locale_entries_merged: u64 = 0u64
@@ -866,7 +846,9 @@ pub fn compile_archive_to_clot_for_mc(
         i += 1u64
     }
 
-    synthesize_missing_client_item_defs(plan.entries.view_of(), mut clot)
+    if synthesize_26_items {
+        synthesize_missing_client_item_defs(plan.entries.view_of(), mut clot)
+    }
 
     let atlas_dims: (u32, u32) = pack_and_attach_sprites(
         mut clot,
@@ -879,11 +861,23 @@ pub fn compile_archive_to_clot_for_mc(
     report.atlas_w = atlas_dims.0
     report.atlas_h = atlas_dims.1
 
-    let license_md: str = render_third_party_license(
-        profile,
-        report.included_total,
-        report.excluded_count,
-    )
+    CompiledBody {
+        clot: move clot,
+        report: move report,
+        locale: move locale,
+        locale_entries_merged: locale_entries_merged,
+    }
+}
+
+priv fn finalize_compiled_clot(
+    move body: CompiledBody,
+    move license_md: str,
+) -> ImportOutput {
+    let clot: pack.ClotBuilder = move body.clot
+    let report: ImportReport = move body.report
+    let locale: text.LocaleBuilder = move body.locale
+    let locale_entries_merged: u64 = body.locale_entries_merged
+
     clot.add_asset(LICENSE_ASSET_PATH, license_md)
 
     let base_clot: Vec<u8> = clot.finish()
@@ -913,4 +907,59 @@ pub fn compile_archive_to_clot_for_mc(
         license_md: move license_md,
         report: move report,
     }
+}
+
+/// Compiles allowed runtime assets from `zip_bytes` for target `mc_version` into a deterministic,
+/// BLAKE3-256-verified `.clot` image along with `THIRD_PARTY_LICENSES.md` and an `ImportReport`.
+///
+/// Resolves the pinned upstream commit SHA and license URL with
+/// `upstream_profile_for_mc(kind, mc_version)` (passing `""` selects the default profile) and
+/// stamps that SHA into both `mods[0].version` in `SECT_MOD_TABLE` and the generated
+/// `THIRD_PARTY_LICENSES.md` embedded in `SECT_ASSET_VFS`.
+///
+/// - Automatically strips an optional GitHub `<repo>-<sha>/` top-level wrapper directory.
+/// - Never decompresses or includes excluded entries; counts them in `report.excluded_count`.
+/// - Merges colliding `lang/*.json` / `*.lang`, `data/<ns>/tags/**/*.json`, and
+///   `data/<ns>/data_maps/**/*.json` files deterministically across source and generated trees.
+/// - Prefers `src/generated/`, `src/generated_resources/`, `src/generated-client/`, and
+///   `src/generated-data/` over `src/main/` for colliding non-mergeable assets (such as
+///   `blockstates/*.json` and `models/*.json`).
+/// - Compiles allowed `en_us.json` (and `en_us.lang`) tables into `.clot` `SECT_LOCALIZATION` (`13`).
+/// - Synthesizes minimal vanilla `26.1` client item definitions (`assets/<ns>/items/<id>.json`)
+///   for each included `assets/<ns>/models/item/<id>.json` when not already present in the VFS,
+///   without altering archive entry reconciliation counts in `ImportReport`.
+/// - Decodes allowed `textures/**/*.png` images: sprites up to `ATLAS_MAX_SPRITE_DIM` (`256x256`)
+///   are stored with their original PNG bytes at their canonical `assets/<ns>/textures/**/*.png`
+///   paths in `SECT_ASSET_VFS` (`4`) and packed into one or more DEFLATE-compressed PNG atlas
+///   pages (`ATLAS_PNG_PATH` or `marrow/atlas_0.png`, `marrow/atlas_1.png`, ...) with
+///   `ATLAS_MANIFEST_PATH`; larger standalone sheets are stored directly as PNGs in `SECT_ASSET_VFS`.
+/// - Stores allowed models, blockstates, recipes, tags, sounds, metadata, and generated
+///   `THIRD_PARTY_LICENSES.md` normalized inside `SECT_ASSET_VFS` (`4`).
+pub fn compile_archive_to_clot_for_mc(
+    kind: UpstreamKind,
+    mc_version: str,
+    zip_bytes: [u8],
+    max_atlas_dim: u32,
+    max_entries: u32,
+    max_total_uncomp: u64,
+) -> ImportOutput fails { zip.ZipError } {
+    let arch: zip.ZipArchive = zip.open_zip(zip_bytes, max_entries, max_total_uncomp)?
+    let plan: ImportPlan = plan_open_archive(kind, zip_bytes, arch)
+    let profile: UpstreamProfile = upstream_profile_for_mc(kind, mc_version)
+    let body: CompiledBody = compile_planned_body(
+        arch,
+        move plan,
+        profile.id,
+        profile.pinned_sha,
+        true,
+        zip_bytes,
+        max_atlas_dim,
+        max_total_uncomp,
+    )?
+    let license_md: str = render_third_party_license(
+        profile,
+        body.report.included_total,
+        body.report.excluded_count,
+    )
+    finalize_compiled_clot(move body, move license_md)
 }
