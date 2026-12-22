@@ -97,6 +97,7 @@ public final class MinecraftAdapter26Test {
             testV20JeiDefaultsUninstallAndSenderDeferral(tmp);
             testV29VesselReadersMouseButtonsCommandExecAndCleanup(tmp);
             testV46DefaultsKnownPackCommandExecAndEffectSync(tmp);
+            testV60FogSkyEffectsAndBlockInteractDefId(tmp);
         } finally {
             deleteRecursive(tmp);
             MinecraftAdapter26 cur = MinecraftAdapter26.active();
@@ -4511,12 +4512,9 @@ public final class MinecraftAdapter26Test {
     }
     public static final class V46EffReg26 {
         public static final V46EffReg26 MOB_EFFECT = new V46EffReg26();
-        public final Map<Integer, Object> byIdMap = new HashMap<Integer, Object>();
-        public Object byId(int id) { return byIdMap.get(Integer.valueOf(id)); }
-        public java.util.Optional<V46Holder26> get(int id) {
-            Object v = byIdMap.get(Integer.valueOf(id));
-            return v != null ? java.util.Optional.of(new V46Holder26(v)) : java.util.Optional.<V46Holder26>empty();
-        }
+        public final Map<String, Object> byKey = new HashMap<String, Object>();
+        public boolean containsKey(W8Id26 id) { return id != null && byKey.containsKey(id.id); }
+        public Object getValue(W8Id26 id) { return id != null ? byKey.get(id.id) : null; }
         public V46Holder26 wrapAsHolder(Object v) { return new V46Holder26(v); }
     }
     public static final class V46Lvl26 {
@@ -4713,6 +4711,7 @@ public final class MinecraftAdapter26Test {
                 { Mc26PatchPlan.CLS_BUILT_IN_REGISTRIES, cEreg },
                 { "net/minecraft/core/Registry", cEreg },
                 { "net/minecraft/core/IdMap", cEreg },
+                { "net/minecraft/resources/Identifier", W8Id26.class.getName().replace('.', '/') },
                 { Mc26PatchPlan.CLS_LEVEL, cLvl },
                 { Mc26PatchPlan.CLS_SERVER_LEVEL, cLvl },
                 { Mc26PatchPlan.CLS_MINECRAFT_SERVER, cSrv },
@@ -4725,8 +4724,9 @@ public final class MinecraftAdapter26Test {
                 { "net/minecraft/world/entity/Entity", "getId", "()I", "getId", "()I" },
                 { "net/minecraft/world/entity/LivingEntity", "addEffect", "(Lnet/minecraft/world/effect/MobEffectInstance;)Z", "addEffect", "(L" + cMei + ";)Z" },
                 { "net/minecraft/world/entity/LivingEntity", "removeEffect", "(Lnet/minecraft/core/Holder;)Z", "removeEffect", "(L" + cHol + ";)Z" },
-                { "net/minecraft/core/Registry", "get", "(I)Ljava/util/Optional;", "get", "(I)Ljava/util/Optional;" },
-                { "net/minecraft/core/IdMap", "byId", "(I)Ljava/lang/Object;", "byId", "(I)Ljava/lang/Object;" },
+                { "net/minecraft/resources/Identifier", "tryParse", "(Ljava/lang/String;)Lnet/minecraft/resources/Identifier;", "tryParse", "(Ljava/lang/String;)L" + W8Id26.class.getName().replace('.', '/') + ";" },
+                { "net/minecraft/core/Registry", "containsKey", "(Lnet/minecraft/resources/Identifier;)Z", "containsKey", "(L" + W8Id26.class.getName().replace('.', '/') + ";)Z" },
+                { "net/minecraft/core/Registry", "getValue", "(Lnet/minecraft/resources/Identifier;)Ljava/lang/Object;", "getValue", "(L" + W8Id26.class.getName().replace('.', '/') + ";)Ljava/lang/Object;" },
                 { "net/minecraft/core/Registry", "wrapAsHolder", "(Ljava/lang/Object;)Lnet/minecraft/core/Holder;", "wrapAsHolder", "(Ljava/lang/Object;)L" + cHol + ";" },
                 { "net/minecraft/core/Holder", "direct", "(Ljava/lang/Object;)Lnet/minecraft/core/Holder;", "direct", "(Ljava/lang/Object;)L" + cHol + ";" },
                 { Mc26PatchPlan.CLS_LEVEL, "getEntity", "(I)Lnet/minecraft/world/entity/Entity;", "getEntity", "(I)L" + cEnt + ";" },
@@ -4768,15 +4768,16 @@ public final class MinecraftAdapter26Test {
             check("ember status".equals(seenCmd[0]), "v46-26: command text stripped '/'");
             checkEq(0L, rt.hostFrame().getInt(HostAbi.HF_STATUS_LEN), "v46-26: HF_STATUS_LEN zeroed");
 
-            V46EffReg26.MOB_EFFECT.byIdMap.clear();
+            V46EffReg26.MOB_EFFECT.byKey.clear();
             Object hasteObj = "haste";
             Object wardObj = "ward";
-            V46EffReg26.MOB_EFFECT.byIdMap.put(Integer.valueOf(2), hasteObj);
+            V46EffReg26.MOB_EFFECT.byKey.put("minecraft:haste", hasteObj);
+            V46EffReg26.MOB_EFFECT.byKey.put("minecraft:slowness", "slowness");
             ad.registerCustomEffect(1005, wardObj);
 
             byte[] pAdd = new byte[16];
             Xxh64.putLe32(pAdd, 0, 88);
-            pAdd[4] = 2; pAdd[5] = 0; pAdd[6] = 3; pAdd[7] = 1;
+            pAdd[4] = 3; pAdd[5] = 0; pAdd[6] = 3; pAdd[7] = 1;
             Xxh64.putLe32(pAdd, 8, 150);
             byte[] rAdd = HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_EFFECT_SYNC, 0, pAdd, 0, 16);
             rt.rings().serverCmd.tryPush(rAdd, 0, rAdd.length);
@@ -4797,13 +4798,296 @@ public final class MinecraftAdapter26Test {
 
             byte[] pRem = new byte[16];
             Xxh64.putLe32(pRem, 0, 88);
-            pRem[4] = 2; pRem[5] = 0;
+            pRem[4] = 3; pRem[5] = 0;
             Xxh64.putLe32(pRem, 8, -1);
             check(ad.onServerCommand(HostAbi.CMD_EFFECT_SYNC, 0, pRem, 0, 16), "v46-26: remove effect handled");
             checkEq(1L, liv.removed.size(), "v46-26: effect removed");
             check(hasteObj.equals(liv.removed.get(0).val), "v46-26: removed haste");
         } finally {
             rt.shutdown();
+        }
+    }
+
+    public static final class V60Vec4f26 {
+        public float x, y, z, w;
+        public V60Vec4f26(float x, float y, float z, float w) { this.x = x; this.y = y; this.z = z; this.w = w; }
+    }
+    public static final class V60FogData26 {
+        public V60Vec4f26 color = new V60Vec4f26(0.1f, 0.2f, 0.3f, 1.0f);
+        public float environmentalStart = 8.0f;
+        public float environmentalEnd = 64.0f;
+    }
+    public static final class V60SkyRs26 { public int skyColor = 0x3366CC; }
+    public static final class V60CamRs26 { public V60FogData26 fogData = new V60FogData26(); }
+    public static final class V60LvlRs26 {
+        public V60CamRs26 cameraRenderState = new V60CamRs26();
+        public V60SkyRs26 skyRenderState = new V60SkyRs26();
+    }
+    public static final class V60GameRs26 { public V60LvlRs26 levelRenderState = new V60LvlRs26(); }
+    public static final class V60Gr26 {
+        public final V60GameRs26 grs = new V60GameRs26();
+        public V60GameRs26 getGameRenderState() { return grs; }
+    }
+    public static final class V60Mc26 { public final V60Gr26 gameRenderer = new V60Gr26(); }
+    public enum V60EffCat26 { BENEFICIAL, HARMFUL, NEUTRAL }
+    public static class V60MobEffect26 {
+        protected V60MobEffect26(V60EffCat26 cat, int color) {}
+    }
+    public static final class V60EffReg26 {
+        public static final V60EffReg26 MOB_EFFECT = new V60EffReg26();
+        public final Map<String, Object> byKey = new LinkedHashMap<String, Object>();
+        public boolean containsKey(W8Id26 id) { return id != null && byKey.containsKey(id.id); }
+        public Object getValue(W8Id26 id) { return id != null ? byKey.get(id.id) : null; }
+        public static Object register(V60EffReg26 r, W8Id26 id, Object v) { r.byKey.put(id.id, v); return v; }
+        public V46Holder26 wrapAsHolder(Object v) { return new V46Holder26(v); }
+    }
+    public static final class V60ProxyBlk26 {
+        public final int marrowDefId;
+        public V60ProxyBlk26(int id) { this.marrowDefId = id; }
+    }
+    public static final class V60Bs26 {
+        public final V60ProxyBlk26 blk;
+        public V60Bs26(V60ProxyBlk26 blk) { this.blk = blk; }
+        public V60ProxyBlk26 getBlock() { return blk; }
+    }
+    public static final class V60Pos26 {
+        public final long packed;
+        public V60Pos26(long packed) { this.packed = packed; }
+        public long asLong() { return packed; }
+    }
+    public static final class V60Hit26 {
+        public final V60Pos26 pos;
+        public V60Hit26(V60Pos26 pos) { this.pos = pos; }
+        public V60Pos26 getBlockPos() { return pos; }
+    }
+    public static final class V60Lvl26 {
+        public boolean clientSide;
+        public V60Bs26 state;
+        public final List<V46Ent26> ents = new ArrayList<V46Ent26>();
+        public boolean isClientSide() { return clientSide; }
+        public V60Bs26 getBlockState(V60Pos26 p) { return state; }
+        public V46Ent26 getEntity(int id) {
+            for (V46Ent26 e : ents) { if (e.id == id) { return e; } }
+            return null;
+        }
+    }
+    public static final class V60Srv26 {
+        public final V60Lvl26 lvl;
+        public V60Srv26(V60Lvl26 lvl) { this.lvl = lvl; }
+        public Iterable<V60Lvl26> getAllLevels() { return Collections.singletonList(lvl); }
+    }
+
+    private static byte[] buildMcntEffects26(String[] ids, long[] hashes) {
+        ByteArrayOutputStream pool = new ByteArrayOutputStream();
+        int[] offs = new int[ids.length];
+        int[] lens = new int[ids.length];
+        for (int i = 0; i < ids.length; i++) {
+            byte[] b = ids[i].getBytes(StandardCharsets.UTF_8);
+            offs[i] = pool.size(); lens[i] = b.length;
+            pool.write(b, 0, b.length);
+        }
+        byte[] pb = pool.toByteArray();
+        int poolOff = ProxyEntityFactory.MCNT_HEADER_AND_DIR_BYTES;
+        int effOff = poolOff + pb.length;
+        int total = effOff + ids.length * ProxyEntityFactory.STRIDE_EFFECT;
+        byte[] raw = new byte[total];
+        Xxh64.putLe32(raw, 0, ProxyEntityFactory.MCNT_MAGIC);
+        Xxh64.putLe32(raw, 4, ProxyEntityFactory.MCNT_VERSION);
+        Xxh64.putLe32(raw, 12, ProxyEntityFactory.MCNT_TABLE_COUNT);
+        HostCoreRuntime.putLe64(raw, 16, total);
+        Xxh64.putLe32(raw, 24, poolOff);
+        Xxh64.putLe32(raw, 28, pb.length);
+        int db = ProxyEntityFactory.MCNT_HEADER_BYTES + ProxyEntityFactory.TBL_EFFECT * ProxyEntityFactory.MCNT_DIR_ENTRY_BYTES;
+        Xxh64.putLe32(raw, db, effOff);
+        Xxh64.putLe32(raw, db + 4, ids.length);
+        Xxh64.putLe32(raw, db + 8, ProxyEntityFactory.STRIDE_EFFECT);
+        System.arraycopy(pb, 0, raw, poolOff, pb.length);
+        for (int i = 0; i < ids.length; i++) {
+            int at = effOff + i * ProxyEntityFactory.STRIDE_EFFECT;
+            HostCoreRuntime.putLe64(raw, at, hashes[i]);
+            Xxh64.putLe32(raw, at + 8, offs[i]);
+            Xxh64.putLe32(raw, at + 12, lens[i]);
+            Xxh64.putLe32(raw, at + 16, 0xFF00FF00);
+        }
+        return raw;
+    }
+
+    private static void testV60FogSkyEffectsAndBlockInteractDefId(Path tmp) throws Exception {
+        ProxyEntityFactory.resetForTest();
+        V60EffReg26.MOB_EFFECT.byKey.clear();
+        try {
+            String cId = W8Id26.class.getName().replace('.', '/');
+            String cV4 = V60Vec4f26.class.getName().replace('.', '/');
+            String cFd = V60FogData26.class.getName().replace('.', '/');
+            String cSrs = V60SkyRs26.class.getName().replace('.', '/');
+            String cCrs = V60CamRs26.class.getName().replace('.', '/');
+            String cLrs = V60LvlRs26.class.getName().replace('.', '/');
+            String cGrs = V60GameRs26.class.getName().replace('.', '/');
+            String cGr = V60Gr26.class.getName().replace('.', '/');
+            String cMc = V60Mc26.class.getName().replace('.', '/');
+            String cReg = V60EffReg26.class.getName().replace('.', '/');
+            String cEnt = V46Ent26.class.getName().replace('.', '/');
+            String cLiv = V46Liv26.class.getName().replace('.', '/');
+            String cHol = V46Holder26.class.getName().replace('.', '/');
+            String cMei = V46Mei26.class.getName().replace('.', '/');
+            String cBlk = V60ProxyBlk26.class.getName().replace('.', '/');
+            String cBs = V60Bs26.class.getName().replace('.', '/');
+            String cPos = V60Pos26.class.getName().replace('.', '/');
+            String cHit = V60Hit26.class.getName().replace('.', '/');
+            String cLvl = V60Lvl26.class.getName().replace('.', '/');
+            String cSrv = V60Srv26.class.getName().replace('.', '/');
+            byte[] mv = buildV13Mvmap26(
+                new String[][] {
+                    { Mc26PatchPlan.CLS_MINECRAFT, cMc },
+                    { Mc26PatchPlan.CLS_GAME_RENDERER, cGr },
+                    { "net/minecraft/client/renderer/state/GameRenderState", cGrs },
+                    { "net/minecraft/client/renderer/state/level/LevelRenderState", cLrs },
+                    { "net/minecraft/client/renderer/state/level/CameraRenderState", cCrs },
+                    { "net/minecraft/client/renderer/state/level/SkyRenderState", cSrs },
+                    { "net/minecraft/client/renderer/fog/FogData", cFd },
+                    { "org/joml/Vector4f", cV4 },
+                    { Mc26PatchPlan.CLS_BUILT_IN_REGISTRIES, cReg },
+                    { "net/minecraft/core/Registry", cReg },
+                    { "net/minecraft/resources/Identifier", cId },
+                    { "net/minecraft/world/effect/MobEffect", V60MobEffect26.class.getName().replace('.', '/') },
+                    { "net/minecraft/world/effect/MobEffectCategory", V60EffCat26.class.getName().replace('.', '/') },
+                    { "net/minecraft/world/effect/MobEffectInstance", cMei },
+                    { "net/minecraft/core/Holder", cHol },
+                    { "net/minecraft/world/entity/Entity", cEnt },
+                    { "net/minecraft/world/entity/LivingEntity", cLiv },
+                    { Mc26PatchPlan.CLS_LEVEL, cLvl },
+                    { Mc26PatchPlan.CLS_SERVER_LEVEL, cLvl },
+                    { Mc26PatchPlan.CLS_MINECRAFT_SERVER, cSrv },
+                    { "net/minecraft/core/BlockPos", cPos },
+                    { "net/minecraft/world/phys/BlockHitResult", cHit },
+                    { "net/minecraft/world/level/block/Block", cBlk },
+                    { "net/minecraft/world/level/block/state/BlockState", cBs },
+                    { "net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase", cBs },
+                },
+                new String[][] {
+                    { Mc26PatchPlan.CLS_MINECRAFT, "gameRenderer", "gameRenderer", "L" + cGr + ";" },
+                    { "net/minecraft/client/renderer/state/GameRenderState", "levelRenderState", "levelRenderState", "L" + cLrs + ";" },
+                    { "net/minecraft/client/renderer/state/level/LevelRenderState", "cameraRenderState", "cameraRenderState", "L" + cCrs + ";" },
+                    { "net/minecraft/client/renderer/state/level/LevelRenderState", "skyRenderState", "skyRenderState", "L" + cSrs + ";" },
+                    { "net/minecraft/client/renderer/state/level/SkyRenderState", "skyColor", "skyColor", "I" },
+                    { "net/minecraft/client/renderer/state/level/CameraRenderState", "fogData", "fogData", "L" + cFd + ";" },
+                    { "net/minecraft/client/renderer/fog/FogData", "color", "color", "L" + cV4 + ";" },
+                    { "net/minecraft/client/renderer/fog/FogData", "environmentalStart", "environmentalStart", "F" },
+                    { "net/minecraft/client/renderer/fog/FogData", "environmentalEnd", "environmentalEnd", "F" },
+                    { "org/joml/Vector4f", "x", "x", "F" },
+                    { "org/joml/Vector4f", "y", "y", "F" },
+                    { "org/joml/Vector4f", "z", "z", "F" },
+                    { Mc26PatchPlan.CLS_BUILT_IN_REGISTRIES, "MOB_EFFECT", "MOB_EFFECT", "L" + cReg + ";" },
+                },
+                new String[][] {
+                    { Mc26PatchPlan.CLS_GAME_RENDERER, "getGameRenderState", "()Lnet/minecraft/client/renderer/state/GameRenderState;", "getGameRenderState", "()L" + cGrs + ";" },
+                    { "net/minecraft/resources/Identifier", "tryParse", "(Ljava/lang/String;)Lnet/minecraft/resources/Identifier;", "tryParse", "(Ljava/lang/String;)L" + cId + ";" },
+                    { "net/minecraft/core/Registry", "containsKey", "(Lnet/minecraft/resources/Identifier;)Z", "containsKey", "(L" + cId + ";)Z" },
+                    { "net/minecraft/core/Registry", "getValue", "(Lnet/minecraft/resources/Identifier;)Ljava/lang/Object;", "getValue", "(L" + cId + ";)Ljava/lang/Object;" },
+                    { "net/minecraft/core/Registry", "register", "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/Identifier;Ljava/lang/Object;)Ljava/lang/Object;", "register", "(L" + cReg + ";L" + cId + ";Ljava/lang/Object;)Ljava/lang/Object;" },
+                    { "net/minecraft/core/Registry", "wrapAsHolder", "(Ljava/lang/Object;)Lnet/minecraft/core/Holder;", "wrapAsHolder", "(Ljava/lang/Object;)L" + cHol + ";" },
+                    { "net/minecraft/world/entity/Entity", "getId", "()I", "getId", "()I" },
+                    { "net/minecraft/world/entity/LivingEntity", "addEffect", "(Lnet/minecraft/world/effect/MobEffectInstance;)Z", "addEffect", "(L" + cMei + ";)Z" },
+                    { "net/minecraft/world/entity/LivingEntity", "removeEffect", "(Lnet/minecraft/core/Holder;)Z", "removeEffect", "(L" + cHol + ";)Z" },
+                    { Mc26PatchPlan.CLS_LEVEL, "isClientSide", "()Z", "isClientSide", "()Z" },
+                    { Mc26PatchPlan.CLS_LEVEL, "getBlockState", "(Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/level/block/state/BlockState;", "getBlockState", "(L" + cPos + ";)L" + cBs + ";" },
+                    { Mc26PatchPlan.CLS_LEVEL, "getEntity", "(I)Lnet/minecraft/world/entity/Entity;", "getEntity", "(I)L" + cEnt + ";" },
+                    { Mc26PatchPlan.CLS_MINECRAFT_SERVER, "getAllLevels", "()Ljava/lang/Iterable;", "getAllLevels", "()Ljava/lang/Iterable;" },
+                    { "net/minecraft/core/BlockPos", "asLong", "()J", "asLong", "()J" },
+                    { "net/minecraft/world/phys/BlockHitResult", "getBlockPos", "()Lnet/minecraft/core/BlockPos;", "getBlockPos", "()L" + cPos + ";" },
+                    { "net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase", "getBlock", "()Lnet/minecraft/world/level/block/Block;", "getBlock", "()L" + cBlk + ";" },
+                }
+            );
+            Path cA = writeClot26(tmp.resolve("v60_a.clot"),
+                buildMcntEffects26(new String[] { "x:hi" }, new long[] { 0x9000_0000_0000_0001L }));
+            Path cB = writeClot26(tmp.resolve("v60_b.clot"),
+                buildMcntEffects26(new String[] { "y:lo" }, new long[] { 3L }));
+
+            MockBackend b = new MockBackend();
+            b.hooksMask = HostAbi.HOOK_BLOCK_INTERACT;
+            HostCoreRuntime rt = new HostCoreRuntime(b, tmp.resolve("v60-rt"), HostAbi.MC_26_1_2, true, false, false);
+            try {
+                rt.loadMappings(mv);
+                rt.mountClots(Arrays.asList(cA, cB));
+                rt.init(0L);
+                MinecraftAdapter26 ad = new MinecraftAdapter26(rt);
+                V60Mc26 mc = new V60Mc26();
+                V60Lvl26 lvl = new V60Lvl26();
+                V46Liv26 liv = new V46Liv26(33);
+                lvl.ents.add(liv);
+                Field fMc = MinecraftAdapter26.class.getDeclaredField("minecraftInstance");
+                fMc.setAccessible(true); fMc.set(ad, mc);
+                Field fSrv = MinecraftAdapter26.class.getDeclaredField("serverInstance");
+                fSrv.setAccessible(true); fSrv.set(ad, new V60Srv26(lvl));
+                ad.install();
+                try {
+                    // 1. SkyRenderState.skyColor + FogData.color populate uniforms when enabled.
+                    rt.shaderGbufferBridge().setEnabled(true);
+                    MinecraftAdapter26.onLevelRenderTail(null, null, mc.gameRenderer.grs.levelRenderState.cameraRenderState, null, null);
+                    ShaderGbufferBridge.ShaderFrameUniforms u = rt.shaderGbufferBridge().getUniforms();
+                    check(Math.abs(u.fogColor[0] - 0.1f) < 1e-6f && Math.abs(u.fogColor[2] - 0.3f) < 1e-6f, "v60-26: FogData.color synced");
+                    check(Math.abs(u.skyColor[0] - (0x33 / 255.0f)) < 1e-6f && Math.abs(u.skyColor[2] - (0xCC / 255.0f)) < 1e-6f, "v60-26: SkyRenderState.skyColor synced");
+                    check(Float.compare(8.0f, u.fogStart) == 0 && Float.compare(64.0f, u.fogEnd) == 0, "v60-26: FogData range synced");
+
+                    // 2. Canonical effect IDs (0 rejected, 1 -> minecraft:speed) + MCNT registration order.
+                    V60EffReg26.MOB_EFFECT.byKey.put("minecraft:speed", "sp26");
+                    V60EffReg26.MOB_EFFECT.byKey.put("minecraft:slowness", "sl26");
+                    MinecraftAdapter26.onRegisterContentHook();
+
+                    byte[] p0 = new byte[16];
+                    Xxh64.putLe32(p0, 0, 33); Xxh64.putLe32(p0, 8, 100);
+                    ad.onServerCommand(HostAbi.CMD_EFFECT_SYNC, 0, p0, 0, 16);
+                    checkEq(0L, liv.added.size(), "v60-26: EFFECT_NONE rejected");
+
+                    byte[] p1 = new byte[16];
+                    Xxh64.putLe32(p1, 0, 33); p1[4] = 1; Xxh64.putLe32(p1, 8, 100);
+                    ad.onServerCommand(HostAbi.CMD_EFFECT_SYNC, 0, p1, 0, 16);
+                    check("sp26".equals(liv.added.get(0).holder.val), "v60-26: EFFECT_SPEED (1) -> minecraft:speed");
+
+                    byte[] p1000 = new byte[16];
+                    Xxh64.putLe32(p1000, 0, 33);
+                    p1000[4] = (byte) (1000 & 0xFF); p1000[5] = (byte) ((1000 >>> 8) & 0xFF);
+                    Xxh64.putLe32(p1000, 8, 100);
+                    ad.onServerCommand(HostAbi.CMD_EFFECT_SYNC, 0, p1000, 0, 16);
+                    check(V60EffReg26.MOB_EFFECT.byKey.get("y:lo") == liv.added.get(1).holder.val, "v60-26: 1000 -> y:lo (hash 3)");
+
+                    // Reload replaces stale mappings (1001 gone when only cA mounted).
+                    rt.mountClots(Collections.singletonList(cA));
+                    Field fBoot = MinecraftAdapter26.class.getDeclaredField("registriesBootstrapped");
+                    fBoot.setAccessible(true); fBoot.setBoolean(ad, false);
+                    MinecraftAdapter26.onRegisterContentHook();
+                    ad.onServerCommand(HostAbi.CMD_EFFECT_SYNC, 0, p1000, 0, 16);
+                    check(V60EffReg26.MOB_EFFECT.byKey.get("x:hi") == liv.added.get(2).holder.val, "v60-26: reload remaps 1000 -> x:hi");
+                    byte[] p1001 = new byte[16];
+                    Xxh64.putLe32(p1001, 0, 33);
+                    p1001[4] = (byte) (1001 & 0xFF); p1001[5] = (byte) ((1001 >>> 8) & 0xFF);
+                    Xxh64.putLe32(p1001, 8, 100);
+                    ad.onServerCommand(HostAbi.CMD_EFFECT_SYNC, 0, p1001, 0, 16);
+                    checkEq(3L, liv.added.size(), "v60-26: stale 1001 cleared on reload");
+
+                    // 3. useItemOn HEAD + onBlockInteract resolve ProxyBlock marrowDefId=17 once.
+                    V60Pos26 bp = new V60Pos26(WorldEventGate.packBlockPos(3, 65, 9));
+                    lvl.state = new V60Bs26(new V60ProxyBlk26(17));
+                    V60Hit26 hit = new V60Hit26(bp);
+                    MinecraftAdapter26.onUseItemOnHead(null, liv, lvl, null, null, hit);
+                    ad.onBlockInteract(17, null, lvl.state, lvl, bp, liv, null, hit, HostAbi.MC_26_1_2);
+                    byte[] rec = new byte[16];
+                    checkEq(16L, rt.rings().serverEvent.tryPop(rec, 0, 16), "v60-26: one EV_BLOCK_INTERACT emitted");
+                    checkEq(17L, Xxh64.le32(rec, 12) & WorldEventGate.DEF_ID_MASK, "v60-26: resolved defId=17");
+                    checkEq(-1L, rt.rings().serverEvent.tryPop(rec, 0, 16), "v60-26: follow-up interact deduplicated");
+
+                    V60Pos26 bp2 = new V60Pos26(WorldEventGate.packBlockPos(4, 65, 9));
+                    ad.onBlockInteract(0, null, null, lvl, bp2, liv, null, new V60Hit26(bp2), HostAbi.MC_26_1_2);
+                    checkEq(16L, rt.rings().serverEvent.tryPop(rec, 0, 16), "v60-26: defId=0 interact emitted");
+                    checkEq(17L, Xxh64.le32(rec, 12) & WorldEventGate.DEF_ID_MASK, "v60-26: defId=0 resolved to 17");
+                } finally {
+                    ad.uninstall();
+                }
+            } finally {
+                rt.shutdown();
+            }
+        } finally {
+            ProxyEntityFactory.resetForTest();
         }
     }
 

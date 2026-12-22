@@ -97,6 +97,8 @@ public final class MinecraftAdapter21
     private static final MethodType MT_O_S = MethodType.methodType(Object.class, String.class);
     private static final MethodType MT_I_O = MethodType.methodType(int.class, Object.class);
     private static final MethodType MT_J_O = MethodType.methodType(long.class, Object.class);
+    private static final MethodType MT_F_ = MethodType.methodType(float.class);
+    private static final MethodType MT_FA_ = MethodType.methodType(float[].class);
     private static final MethodType MT_F_OF = MethodType.methodType(float.class, Object.class, float.class);
     private static final MethodType MT_F_OOF = MethodType.methodType(float.class, Object.class, Object.class, float.class);
     private static final MethodType MT_D_O = MethodType.methodType(double.class, Object.class);
@@ -326,6 +328,8 @@ public final class MinecraftAdapter21
 
     private final ConcurrentHashMap<Integer, Object> registeredBlocksByDef = new ConcurrentHashMap<Integer, Object>();
     private final ConcurrentHashMap<Integer, Object> registeredEffectsByWireId = new ConcurrentHashMap<Integer, Object>();
+    private volatile boolean customEffectsFromMcnt;
+    private volatile boolean entityRenderersRegistered;
     private final ConcurrentHashMap<String, Object> registeredBlocksById = new ConcurrentHashMap<String, Object>();
     private final ConcurrentHashMap<String, Object> registeredItemsById = new ConcurrentHashMap<String, Object>();
     private final Map<Object, Integer> blockRenderLayers =
@@ -820,6 +824,9 @@ public final class MinecraftAdapter21
             attachVesselSuiteReaders(initCl, initHnd);
         }
         applyClientRenderLayersIfNeeded(initCl);
+        if (!runtime.isDedicatedServer()) {
+            registerEntityClientRenderersIfNeeded(initCl);
+        }
         publishVanillaRegistryCatalogIfNeeded(initCl);
     }
 
@@ -1496,7 +1503,7 @@ public final class MinecraftAdapter21
             }
             shadowGlLoader = cl;
             shadowGlProbed = true;
-            shadowGl = ShaderShadowPassDriver.Lwjgl3ShadowGl.bind(cl, diag);
+            shadowGl = ShaderShadowPassDriver.Lwjgl3ShadowGl.bind(HostAbi.MC_1_21_1, cl, diag);
             return shadowGl;
         }
     }
@@ -2673,17 +2680,28 @@ public final class MinecraftAdapter21
         int defId, Object stack, Object state, Object level, Object pos,
         Object player, Object hand, Object hit, int tag
     ) {
-        if (level == null || pos == null) {
+        if (level == null) {
             return 0;
         }
         Handles hnd = ensureHandles(level);
         if (hnd == null) {
             return 0;
         }
+        Object effectivePos = pos;
+        if (effectivePos == null && hit != null && hnd.mHitPos != null) {
+            try {
+                effectivePos = hnd.mHitPos.invoke(hit);
+            } catch (Throwable t) {
+                handleInvokeError("BlockHitResult.getBlockPos", t);
+            }
+        }
+        if (effectivePos == null) {
+            return 0;
+        }
         boolean clientSide = isClientSide(hnd, level);
         long playerId = readEntityId(hnd, player);
         int dim = readDimensionId(hnd, level);
-        long pos64 = readBlockPos64(hnd, pos);
+        long pos64 = readBlockPos64(hnd, effectivePos);
         int face = 0;
         if (hit != null && hnd.mHitDir != null && hnd.mDir3d != null) {
             try {
@@ -2700,9 +2718,35 @@ public final class MinecraftAdapter21
         if (player != null) {
             syncHeldItem(hnd, player, stack, runtime.hostFrame());
         }
+        Object effectiveState = (state != null) ? state : readBlockState(hnd, level, effectivePos);
+        return dispatchBlockInteractEvent(
+            hnd, clientSide, playerId, dim, pos64, face, defId, effectiveState, handOrd, sneaking, stack);
+    }
+
+    private int dispatchBlockInteractEvent(
+        Handles hnd, boolean clientSide, long playerId, int dim, long pos64, int face,
+        int defId, Object state, int handOrd, boolean sneaking, Object stack
+    ) {
+        int x = WorldEventGate.unpackX(pos64);
+        int y = WorldEventGate.unpackY(pos64);
+        int z = WorldEventGate.unpackZ(pos64);
+        WorldEventGate.DefIdResolver resolver = runtime.blockDefIdResolver();
+        int effectiveDefId = defId;
+        if (effectiveDefId == 0 && state != null) {
+            if (resolver != null) {
+                effectiveDefId = resolver.resolveDefId(state);
+            }
+            if (effectiveDefId == 0) {
+                effectiveDefId = resolveBlockDefId(hnd, state);
+            }
+        }
+        if (effectiveDefId > 0) {
+            int stateMeta = (resolver != null && state != null) ? (resolver.resolveStateMeta(state) & 0xFFFF) : 0;
+            return runtime.onBlockEvent(clientSide, false, HostAbi.EV_BLOCK_INTERACT, playerId, dim,
+                WorldEventGate.packBlockPos(x, y, z), face, effectiveDefId, stateMeta, handOrd, sneaking, stack);
+        }
         return runtime.onBlockEvent(clientSide, false, HostAbi.EV_BLOCK_INTERACT, playerId, dim,
-            WorldEventGate.unpackX(pos64), WorldEventGate.unpackY(pos64), WorldEventGate.unpackZ(pos64),
-            face, state, handOrd, sneaking, stack);
+            x, y, z, face, state, handOrd, sneaking, stack);
     }
 
     @Override
@@ -2862,21 +2906,27 @@ public final class MinecraftAdapter21
         Object blockState = readBlockState(hnd, level, blockPos);
         Object heldStack = readHeldStack(hnd, player, handOrdinal);
 
-        int out = runtime.onBlockEvent(
-            clientSide,
-            false,
-            kind,
-            playerId,
-            dim,
-            WorldEventGate.unpackX(pos64),
-            WorldEventGate.unpackY(pos64),
-            WorldEventGate.unpackZ(pos64),
-            face,
-            blockState,
-            handOrdinal,
-            sneaking,
-            heldStack
-        );
+        int out;
+        if (kind == HostAbi.EV_BLOCK_INTERACT) {
+            out = dispatchBlockInteractEvent(
+                hnd, clientSide, playerId, dim, pos64, face, 0, blockState, handOrdinal, sneaking, heldStack);
+        } else {
+            out = runtime.onBlockEvent(
+                clientSide,
+                false,
+                kind,
+                playerId,
+                dim,
+                WorldEventGate.unpackX(pos64),
+                WorldEventGate.unpackY(pos64),
+                WorldEventGate.unpackZ(pos64),
+                face,
+                blockState,
+                handOrdinal,
+                sneaking,
+                heldStack
+            );
+        }
         if (kind == HostAbi.EV_BLOCK_BREAK) {
             // HEAD_VETO on destroyBlock branches on any non-zero value; only forward actual cancel bits.
             return WorldEventGate.isVetoed(out) ? HostAbi.OUT_CANCEL_EVENT : 0;
@@ -3084,20 +3134,36 @@ public final class MinecraftAdapter21
         try {
             Object reg = hnd.gMobEffectRegistry != null ? hnd.gMobEffectRegistry.invoke() : null;
             if (effectId >= ProxyEntityFactory.EFFECT_WIRE_ID_BASE) {
-                Object custom = registeredEffectsByWireId.get(Integer.valueOf(effectId));
+                Object custom;
+                if (customEffectsFromMcnt) {
+                    custom = registeredEffectsByWireId.get(Integer.valueOf(effectId));
+                } else {
+                    custom = ProxyEntityFactory.registeredEffect(effectId);
+                    if (custom == null) {
+                        custom = registeredEffectsByWireId.get(Integer.valueOf(effectId));
+                    }
+                }
                 return wrapEffectHolder(hnd, reg, custom);
             }
-            if (reg == null) {
+            String resourceKey = HostCoreRuntime.canonicalVanillaEffectId(effectId);
+            if (resourceKey == null || reg == null || hnd.mRlTryParse == null) {
                 return null;
             }
-            if (hnd.mRegGetHolderById != null) {
-                Object opt = hnd.mRegGetHolderById.invoke(reg, effectId);
+            Object rl = hnd.mRlTryParse.invokeExact(resourceKey);
+            if (rl == null) {
+                return null;
+            }
+            if (hnd.mRegGetHolderByRl != null) {
+                Object opt = hnd.mRegGetHolderByRl.invoke(reg, rl);
                 if (opt instanceof Optional<?> && ((Optional<?>) opt).isPresent()) {
                     return ((Optional<?>) opt).get();
                 }
             }
-            if (hnd.mIdMapById != null) {
-                Object eff = hnd.mIdMapById.invoke(reg, effectId);
+            if (hnd.mRegGet != null) {
+                if (hnd.mRegContains != null && !(boolean) hnd.mRegContains.invoke(reg, rl)) {
+                    return null;
+                }
+                Object eff = hnd.mRegGet.invoke(reg, rl);
                 return wrapEffectHolder(hnd, reg, eff);
             }
         } catch (Throwable t) {
@@ -4198,6 +4264,86 @@ public final class MinecraftAdapter21
             if (shadersOn && invertMatrix4f(proj, invScratch)) {
                 writeFloatArray(frame, HostAbi.HF_GBUFFER_PROJ_INV, invScratch);
             }
+        }
+        if (shadersOn || runtime.isShaderPackActive()) {
+            syncShaderEnvironmentColors();
+        }
+    }
+
+    private void syncShaderEnvironmentColors() {
+        Handles hnd = handles;
+        if (hnd == null && minecraftInstance != null) {
+            hnd = ensureHandles(minecraftInstance);
+        }
+        if (hnd == null) {
+            return;
+        }
+        ShaderGbufferBridge.ShaderFrameUniforms u = runtime.shaderGbufferBridge().getUniforms();
+        float fogR = u.fogColor[0];
+        float fogG = u.fogColor[1];
+        float fogB = u.fogColor[2];
+        float skyR = u.skyColor[0];
+        float skyG = u.skyColor[1];
+        float skyB = u.skyColor[2];
+        float fogStart = u.fogStart;
+        float fogEnd = u.fogEnd;
+        boolean anyRead = false;
+        try {
+            boolean readFog = false;
+            if (hnd.mRsGetShaderFogColor != null) {
+                float[] fc = (float[]) hnd.mRsGetShaderFogColor.invokeExact();
+                if (fc != null && fc.length >= 3) {
+                    fogR = fc[0];
+                    fogG = fc[1];
+                    fogB = fc[2];
+                    readFog = true;
+                    anyRead = true;
+                }
+            }
+            if (!readFog && hnd.gFogRed != null && hnd.gFogGreen != null && hnd.gFogBlue != null) {
+                fogR = (float) hnd.gFogRed.invoke();
+                fogG = (float) hnd.gFogGreen.invoke();
+                fogB = (float) hnd.gFogBlue.invoke();
+                anyRead = true;
+            }
+            if (hnd.mRsGetShaderFogStart != null) {
+                fogStart = (float) hnd.mRsGetShaderFogStart.invokeExact();
+                anyRead = true;
+            }
+            if (hnd.mRsGetShaderFogEnd != null) {
+                fogEnd = (float) hnd.mRsGetShaderFogEnd.invokeExact();
+                anyRead = true;
+            }
+            Object mc = minecraftInstance;
+            if (mc != null && hnd.mClientLevelGetSkyColor != null && hnd.gMcLevel != null
+                && hnd.gMcGameRenderer != null && hnd.mGrMainCamera != null && hnd.mCamPos != null
+                && hnd.gVecX != null && hnd.gVecY != null && hnd.gVecZ != null) {
+                Object lvl = hnd.gMcLevel.invoke(mc);
+                if (lvl != null && (hnd.clsClientLevel == null || hnd.clsClientLevel.isInstance(lvl))) {
+                    Object gr = hnd.gMcGameRenderer.invokeExact(mc);
+                    Object cam = gr != null ? hnd.mGrMainCamera.invoke(gr) : null;
+                    Object camPos = cam != null ? hnd.mCamPos.invoke(cam) : null;
+                    if (camPos != null) {
+                        float pt = runtime.renderFrameSync().getPartialTick();
+                        float clampedPt = Float.isFinite(pt) ? Math.max(0.0f, Math.min(1.0f, pt)) : 0.0f;
+                        Object skyVec = hnd.mClientLevelGetSkyColor.invoke(lvl, camPos, clampedPt);
+                        if (skyVec != null) {
+                            skyR = (float) (double) hnd.gVecX.invoke(skyVec);
+                            skyG = (float) (double) hnd.gVecY.invoke(skyVec);
+                            skyB = (float) (double) hnd.gVecZ.invoke(skyVec);
+                            anyRead = true;
+                        }
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            logOnceInfo("MC21_SHADER_ENV_COLOR_ERR", "Failed reading shader fog/sky colors: " + t.getMessage());
+        }
+        if (anyRead) {
+            runtime.setShaderEnvironmentColors(fogR, fogG, fogB, skyR, skyG, skyB, fogStart, fogEnd);
         }
     }
 
@@ -5631,9 +5777,17 @@ public final class MinecraftAdapter21
                     "Merged " + validMcnts.size() + " MCNT sections: blocks=" + blocks.length + " items=" + items.length);
             }
         }
+        List<ProxyEntityFactory.EntityDef> entities =
+            HostCoreRuntime.mergeMcntEntities(validMcnts, diag, "MC21_MCNT_ENT_ERR");
+        List<ProxyEntityFactory.EffectDef> effects =
+            HostCoreRuntime.mergeMcntEffectsInRuntimeOrder(validMcnts, diag, "MC21_MCNT_EFF_ERR");
         runtime.syncProxyFactories();
         installProxyBlockCallbacks();
-        if (blocks.length == 0 && items.length == 0) {
+        if (blocks.length == 0 && items.length == 0 && entities.isEmpty() && effects.isEmpty()) {
+            if (customEffectsFromMcnt) {
+                registeredEffectsByWireId.clear();
+                customEffectsFromMcnt = false;
+            }
             return true;
         }
         SymbolTable sym = runtime.symbolTable();
@@ -5650,10 +5804,20 @@ public final class MinecraftAdapter21
                 addNamespace(namespaces, items[i].id);
             }
         }
+        for (int i = 0; i < entities.size(); i++) {
+            addNamespace(namespaces, entities.get(i).id);
+        }
+        for (int i = 0; i < effects.size(); i++) {
+            addNamespace(namespaces, effects.get(i).id);
+        }
         VirtualPackV2 vpack = runtime.getVirtualPack();
         if (vpack != null && !namespaces.isEmpty()) {
             vpack.setExtraNamespaces(false, namespaces);
             vpack.setExtraNamespaces(true, namespaces);
+        }
+        registerEntitiesAndEffects(cl, sym, entities, effects);
+        if (blocks.length == 0 && items.length == 0) {
+            return true;
         }
 
         Object blkReg = readStaticField(cl, sym, Mc21PatchPlan.MOJANG_BUILT_IN_REGISTRIES, "BLOCK");
@@ -6187,6 +6351,77 @@ public final class MinecraftAdapter21
             appliedRenderLayerDefs.add(Integer.valueOf(defId));
         }
         return applied;
+    }
+
+    private void registerEntitiesAndEffects(
+        ClassLoader cl,
+        SymbolTable sym,
+        List<ProxyEntityFactory.EntityDef> entities,
+        List<ProxyEntityFactory.EffectDef> effects
+    ) {
+        if (!entities.isEmpty()) {
+            ProxyEntityFactory.RegisteredEntity[] regEnt =
+                ProxyEntityFactory.registerEntitiesModern(HostAbi.MC_1_21_1, sym, cl, entities);
+            if (regEnt.length > 0) {
+                diag.info("MC21_ENTITIES_REGISTERED", "Registered custom entities: count=" + regEnt.length);
+            }
+        }
+        if (effects.isEmpty()) {
+            if (customEffectsFromMcnt) {
+                registeredEffectsByWireId.clear();
+                customEffectsFromMcnt = false;
+            }
+            return;
+        }
+        Map<Integer, Object> newlyReg =
+            ProxyEntityFactory.registerMobEffectsModern(HostAbi.MC_1_21_1, sym, cl, effects);
+        Map<String, Object> byId = HostCoreRuntime.indexRegisteredEffectsById();
+        registeredEffectsByWireId.clear();
+        int mapped = 0;
+        for (int i = 0; i < effects.size(); i++) {
+            ProxyEntityFactory.EffectDef def = effects.get(i);
+            if (def == null) {
+                continue;
+            }
+            int wireId = ProxyEntityFactory.EFFECT_WIRE_ID_BASE + i;
+            if (wireId > ProxyEntityFactory.EFFECT_WIRE_ID_MAX) {
+                break;
+            }
+            String norm = HostCoreRuntime.normalizeContentId(def.id);
+            Object eff = norm != null ? byId.get(norm) : null;
+            if (eff == null) {
+                eff = newlyReg.get(Integer.valueOf(wireId));
+            }
+            if (eff != null) {
+                registeredEffectsByWireId.put(Integer.valueOf(wireId), eff);
+                mapped++;
+            }
+        }
+        customEffectsFromMcnt = true;
+        if (mapped > 0 || !newlyReg.isEmpty()) {
+            diag.info("MC21_EFFECTS_REGISTERED",
+                "Registered custom mob effects: registered=" + newlyReg.size() + " mapped=" + mapped);
+        }
+    }
+
+    private synchronized void registerEntityClientRenderersIfNeeded(ClassLoader cl) {
+        if (entityRenderersRegistered || runtime.isDedicatedServer()) {
+            return;
+        }
+        Map<Object, ProxyEntityFactory.EntityDef> registered = ProxyEntityFactory.registeredEntityMap();
+        if (registered.isEmpty()) {
+            return;
+        }
+        ClassLoader use = cl != null ? cl : resolveGameClassLoader();
+        SymbolTable sym = runtime.symbolTable();
+        if (use == null || sym == null) {
+            return;
+        }
+        int added = ProxyEntityFactory.registerNoopClientRenderersModern(HostAbi.MC_1_21_1, sym, use, registered);
+        entityRenderersRegistered = true;
+        if (added > 0) {
+            diag.info("MC21_ENTITY_RENDERERS_REGISTERED", "Registered noop entity renderers: count=" + added);
+        }
     }
 
     private synchronized void applyClientRenderLayersIfNeeded(ClassLoader cl) {
@@ -7058,33 +7293,48 @@ public final class MinecraftAdapter21
     // ProxyBlock callbacks, CMD_STORAGE_TRANSFER, CMD_PORT_MIRROR_SYNC
     // -------------------------------------------------------------------------
 
+    private int resolveBlockDefId(Handles hnd, Object blockStateOrBlock) {
+        if (blockStateOrBlock == null) {
+            return 0;
+        }
+        Integer direct = defIdByBlock.get(blockStateOrBlock);
+        if (direct != null) {
+            return direct.intValue();
+        }
+        int directField = HostCoreRuntime.readProxyDefIdField(blockStateOrBlock);
+        if (directField != 0) {
+            defIdByBlock.put(blockStateOrBlock, Integer.valueOf(directField));
+            return directField;
+        }
+        if (hnd != null && hnd.mStateGetBlock != null) {
+            try {
+                Object blk = hnd.mStateGetBlock.invoke(blockStateOrBlock);
+                if (blk != null) {
+                    Integer mapped = defIdByBlock.get(blk);
+                    if (mapped != null) {
+                        return mapped.intValue();
+                    }
+                    int blkField = HostCoreRuntime.readProxyDefIdField(blk);
+                    if (blkField != 0) {
+                        defIdByBlock.put(blk, Integer.valueOf(blkField));
+                        return blkField;
+                    }
+                }
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                logOnceInfo("MC21_DEFID_RESOLVE_ERR", "DefIdResolver failed: " + t.getMessage());
+            }
+        }
+        return 0;
+    }
+
     private void installProxyBlockCallbacks() {
         runtime.setBlockDefIdResolver(new WorldEventGate.DefIdResolver() {
             @Override
             public int resolveDefId(Object blockStateOrBlock) {
-                if (blockStateOrBlock == null) {
-                    return 0;
-                }
-                Integer direct = defIdByBlock.get(blockStateOrBlock);
-                if (direct != null) {
-                    return direct.intValue();
-                }
-                Handles hnd = handles;
-                if (hnd != null && hnd.mStateGetBlock != null) {
-                    try {
-                        Object blk = hnd.mStateGetBlock.invoke(blockStateOrBlock);
-                        Integer mapped = blk != null ? defIdByBlock.get(blk) : null;
-                        if (mapped != null) {
-                            return mapped.intValue();
-                        }
-                    } catch (Throwable t) {
-                        if (t instanceof VirtualMachineError) {
-                            throw (VirtualMachineError) t;
-                        }
-                        logOnceInfo("MC21_DEFID_RESOLVE_ERR", "DefIdResolver failed: " + t.getMessage());
-                    }
-                }
-                return 0;
+                return resolveBlockDefId(handles, blockStateOrBlock);
             }
         });
         proxyCallbacksInstalled = true;
@@ -8460,6 +8710,10 @@ public final class MinecraftAdapter21
         final MethodHandle sFogGreen;
         final MethodHandle sFogBlue;
         final MethodHandle mRsClearColor;
+        final MethodHandle mRsGetShaderFogColor;
+        final MethodHandle mRsGetShaderFogStart;
+        final MethodHandle mRsGetShaderFogEnd;
+        final MethodHandle mClientLevelGetSkyColor;
 
         // Server, PlayerList, Levels, Chunks
         final MethodHandle mSrvOverworld;
@@ -8537,6 +8791,7 @@ public final class MinecraftAdapter21
         final MethodHandle mEffectCtor3;
         final MethodHandle gMobEffectRegistry;
         final MethodHandle mRegGetHolderById;
+        final MethodHandle mRegGetHolderByRl;
         final MethodHandle mRegWrapAsHolder;
         final MethodHandle mHolderDirect;
         final MethodHandle mLivingMainHand;
@@ -8683,7 +8938,6 @@ public final class MinecraftAdapter21
             clsEntity = a.resolveClass(cl, s, MOJANG_ENTITY);
             clsLivingEntity = a.resolveClass(cl, s, MOJANG_LIVING_ENTITY);
             clsCommandSourceStack = a.resolveClass(cl, s, MOJANG_COMMAND_SOURCE_STACK);
-            clsHolder = a.resolveClass(cl, s, MOJANG_HOLDER);
             clsBlockEntity = a.resolveClass(cl, s, MOJANG_BLOCK_ENTITY);
 
             gMcLevelRenderer = a.bindFieldGetter(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT, "levelRenderer", false);
@@ -8794,6 +9048,11 @@ public final class MinecraftAdapter21
             MethodHandle rsClear = a.bindMethod(cl, s, MOJANG_RENDER_SYSTEM, "clearColor", "(FFFF)V", true);
             mRsClearColor = rsClear != null ? rsClear
                 : a.bindExternalStaticMethod(cl, MOJANG_RENDER_SYSTEM, "clearColor", "(FFFF)V");
+            mRsGetShaderFogColor = adapt(a.bindMethod(cl, s, MOJANG_RENDER_SYSTEM, "getShaderFogColor", "()[F", true), MT_FA_);
+            mRsGetShaderFogStart = adapt(a.bindMethod(cl, s, MOJANG_RENDER_SYSTEM, "getShaderFogStart", "()F", true), MT_F_);
+            mRsGetShaderFogEnd = adapt(a.bindMethod(cl, s, MOJANG_RENDER_SYSTEM, "getShaderFogEnd", "()F", true), MT_F_);
+            mClientLevelGetSkyColor = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_CLIENT_LEVEL, "getSkyColor",
+                "(L" + MOJANG_VEC3 + ";F)L" + MOJANG_VEC3 + ";", false);
 
             mSrvOverworld = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT_SERVER, "overworld",
                 "()L" + Mc21PatchPlan.MOJANG_SERVER_LEVEL + ";", false);
@@ -8892,8 +9151,27 @@ public final class MinecraftAdapter21
                 "(L" + Mc21PatchPlan.MOJANG_BLOCK_POS + ";L" + MOJANG_BLOCK_STATE + ";I)Z", false);
             mLevelRemoveBlock = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_LEVEL, "removeBlock",
                 "(L" + Mc21PatchPlan.MOJANG_BLOCK_POS + ";Z)Z", false);
-            mLevelGetBlockState = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_LEVEL, "getBlockState",
+            MethodHandle lvlGetBs = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_LEVEL, "getBlockState",
                 "(L" + Mc21PatchPlan.MOJANG_BLOCK_POS + ";)L" + MOJANG_BLOCK_STATE + ";", false);
+            if (lvlGetBs == null) {
+                lvlGetBs = a.bindMethod(cl, s, "net/minecraft/world/level/BlockGetter", "getBlockState",
+                    "(L" + Mc21PatchPlan.MOJANG_BLOCK_POS + ";)L" + MOJANG_BLOCK_STATE + ";", false);
+            }
+            if (lvlGetBs == null) {
+                Class<?> clsBg = a.resolveClass(cl, s, "net/minecraft/world/level/BlockGetter");
+                Class<?> clsLvl = a.resolveClass(cl, s, Mc21PatchPlan.MOJANG_LEVEL);
+                Class<?> clsBp = a.resolveClass(cl, s, Mc21PatchPlan.MOJANG_BLOCK_POS);
+                Class<?> clsBs = a.resolveClass(cl, s, MOJANG_BLOCK_STATE);
+                if (clsBp != null && clsBs != null) {
+                    if (clsBg != null) {
+                        lvlGetBs = findUniquePublicMethod(a.lookup, clsBg, false, false, clsBs, null, clsBp);
+                    }
+                    if (lvlGetBs == null && clsLvl != null) {
+                        lvlGetBs = findUniquePublicMethod(a.lookup, clsLvl, false, false, clsBs, null, clsBp);
+                    }
+                }
+            }
+            mLevelGetBlockState = lvlGetBs;
             MethodHandle lvlEnt = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_LEVEL, "getEntity",
                 "(I)L" + MOJANG_ENTITY + ";", false);
             mLevelGetEntity = lvlEnt != null ? lvlEnt
@@ -8947,23 +9225,73 @@ public final class MinecraftAdapter21
                 "(L" + MOJANG_LIVING_ENTITY + ";F)F", false), MT_F_OOF);
             mLivingHasEffect = a.bindMethod(cl, s, MOJANG_LIVING_ENTITY, "hasEffect",
                 "(L" + MOJANG_HOLDER + ";)Z", false);
+            Class<?> resolvedHolder = a.resolveClass(cl, s, MOJANG_HOLDER);
+            if (resolvedHolder == null && mLivingHasEffect != null && mLivingHasEffect.type().parameterCount() == 2) {
+                resolvedHolder = mLivingHasEffect.type().parameterType(1);
+            }
+            if (resolvedHolder == null && gMobEffectsNightVision != null) {
+                Class<?> rtCls = gMobEffectsNightVision.type().returnType();
+                if (rtCls != Object.class && !rtCls.isPrimitive()) {
+                    resolvedHolder = rtCls;
+                }
+            }
+            clsHolder = resolvedHolder;
+            Class<?> clsMei = a.resolveClass(cl, s, MOJANG_MOB_EFFECT_INSTANCE);
+            Class<?> clsReg = a.resolveClass(cl, s, MOJANG_REGISTRY);
             mLivingGetEffect = a.bindMethod(cl, s, MOJANG_LIVING_ENTITY, "getEffect",
                 "(L" + MOJANG_HOLDER + ";)L" + MOJANG_MOB_EFFECT_INSTANCE + ";", false);
-            mLivingAddEffect = a.bindMethod(cl, s, MOJANG_LIVING_ENTITY, "addEffect",
+            MethodHandle addEff = a.bindMethod(cl, s, MOJANG_LIVING_ENTITY, "addEffect",
                 "(L" + MOJANG_MOB_EFFECT_INSTANCE + ";)Z", false);
-            mLivingRemoveEffect = a.bindMethod(cl, s, MOJANG_LIVING_ENTITY, "removeEffect",
+            if (addEff == null && clsLivingEntity != null && clsMei != null) {
+                addEff = findUniquePublicMethod(a.lookup, clsLivingEntity, false, true, boolean.class, null, clsMei);
+                if (addEff == null) {
+                    addEff = findUniquePublicMethod(a.lookup, clsLivingEntity, false, false, boolean.class, null, clsMei);
+                }
+            }
+            mLivingAddEffect = addEff;
+            MethodHandle remEff = a.bindMethod(cl, s, MOJANG_LIVING_ENTITY, "removeEffect",
                 "(L" + MOJANG_HOLDER + ";)Z", false);
+            if (remEff == null && clsLivingEntity != null && resolvedHolder != null) {
+                SymbolTable.Entry hasEnt = s.findMethod(MOJANG_LIVING_ENTITY, "hasEffect",
+                    "(L" + MOJANG_HOLDER + ";)Z");
+                String excludeName = hasEnt != null ? hasEnt.name() : null;
+                remEff = findUniquePublicMethod(
+                    a.lookup, clsLivingEntity, false, false, boolean.class, excludeName, resolvedHolder);
+            }
+            mLivingRemoveEffect = remEff;
             mEffectGetDuration = a.bindMethod(cl, s, MOJANG_MOB_EFFECT_INSTANCE, "getDuration", "()I", false);
-            mEffectCtor5 = a.bindMethod(cl, s, MOJANG_MOB_EFFECT_INSTANCE, "<init>",
+            MethodHandle ctor5 = a.bindMethod(cl, s, MOJANG_MOB_EFFECT_INSTANCE, "<init>",
                 "(L" + MOJANG_HOLDER + ";IIZZ)V", false);
-            mEffectCtor3 = a.bindMethod(cl, s, MOJANG_MOB_EFFECT_INSTANCE, "<init>",
+            if (ctor5 == null && clsMei != null && resolvedHolder != null) {
+                ctor5 = findPublicCtor(a.lookup, clsMei, resolvedHolder, int.class, int.class, boolean.class, boolean.class);
+            }
+            mEffectCtor5 = ctor5;
+            MethodHandle ctor3 = a.bindMethod(cl, s, MOJANG_MOB_EFFECT_INSTANCE, "<init>",
                 "(L" + MOJANG_HOLDER + ";II)V", false);
+            if (ctor3 == null && clsMei != null && resolvedHolder != null) {
+                ctor3 = findPublicCtor(a.lookup, clsMei, resolvedHolder, int.class, int.class);
+            }
+            mEffectCtor3 = ctor3;
             gMobEffectRegistry = a.bindFieldGetter(cl, s, Mc21PatchPlan.MOJANG_BUILT_IN_REGISTRIES, "MOB_EFFECT", true);
-            mRegGetHolderById = a.bindMethod(cl, s, MOJANG_REGISTRY, "getHolder", "(I)Ljava/util/Optional;", false);
-            mRegWrapAsHolder = a.bindMethod(cl, s, MOJANG_REGISTRY, "wrapAsHolder",
+            MethodHandle getHolderById = a.bindMethod(cl, s, MOJANG_REGISTRY, "getHolder", "(I)Ljava/util/Optional;", false);
+            if (getHolderById == null && clsReg != null) {
+                getHolderById = findUniquePublicMethod(a.lookup, clsReg, false, false, Optional.class, null, int.class);
+            }
+            mRegGetHolderById = getHolderById;
+            mRegGetHolderByRl = a.bindMethod(cl, s, MOJANG_REGISTRY, "getHolder",
+                "(L" + MOJANG_RESOURCE_LOCATION + ";)Ljava/util/Optional;", false);
+            MethodHandle wrapHolder = a.bindMethod(cl, s, MOJANG_REGISTRY, "wrapAsHolder",
                 "(Ljava/lang/Object;)L" + MOJANG_HOLDER + ";", false);
-            mHolderDirect = a.bindMethod(cl, s, MOJANG_HOLDER, "direct",
+            if (wrapHolder == null && clsReg != null && resolvedHolder != null) {
+                wrapHolder = findUniquePublicMethod(a.lookup, clsReg, false, false, resolvedHolder, null, Object.class);
+            }
+            mRegWrapAsHolder = wrapHolder;
+            MethodHandle holderDir = a.bindMethod(cl, s, MOJANG_HOLDER, "direct",
                 "(Ljava/lang/Object;)L" + MOJANG_HOLDER + ";", true);
+            if (holderDir == null && resolvedHolder != null) {
+                holderDir = findUniquePublicMethod(a.lookup, resolvedHolder, true, false, resolvedHolder, null, Object.class);
+            }
+            mHolderDirect = holderDir;
             mLivingMainHand = a.bindMethod(cl, s, MOJANG_LIVING_ENTITY, "getMainHandItem",
                 "()L" + Mc21PatchPlan.MOJANG_ITEM_STACK + ";", false);
             mLivingOffhand = a.bindMethod(cl, s, MOJANG_LIVING_ENTITY, "getOffhandItem",
@@ -9532,6 +9860,77 @@ public final class MinecraftAdapter21
             try {
                 best.setAccessible(true);
                 return lk.unreflect(best);
+            } catch (ReflectiveOperationException | SecurityException e) {
+                return null;
+            }
+        }
+
+        private static MethodHandle findUniquePublicMethod(
+            MethodHandles.Lookup lk,
+            Class<?> owner,
+            boolean isStatic,
+            boolean requireFinal,
+            Class<?> retType,
+            String excludeName,
+            Class<?>... params
+        ) {
+            if (owner == null || retType == null) {
+                return null;
+            }
+            Map<String, Method> matches = new LinkedHashMap<String, Method>();
+            for (Class<?> c = owner; c != null && c != Object.class; c = c.getSuperclass()) {
+                collectUniquePublic(c.getDeclaredMethods(), isStatic, requireFinal, retType, excludeName, params, matches);
+            }
+            if (owner.isInterface()) {
+                collectUniquePublic(owner.getMethods(), isStatic, requireFinal, retType, excludeName, params, matches);
+            }
+            if (matches.size() != 1) {
+                return null;
+            }
+            Method target = matches.values().iterator().next();
+            try {
+                target.setAccessible(true);
+                return lk.unreflect(target);
+            } catch (ReflectiveOperationException | SecurityException e) {
+                return null;
+            }
+        }
+
+        private static void collectUniquePublic(
+            Method[] methods,
+            boolean isStatic,
+            boolean requireFinal,
+            Class<?> retType,
+            String excludeName,
+            Class<?>[] params,
+            Map<String, Method> out
+        ) {
+            for (int i = 0; i < methods.length; i++) {
+                Method m = methods[i];
+                int mod = m.getModifiers();
+                if (m.isSynthetic() || m.isBridge()
+                    || !Modifier.isPublic(mod)
+                    || Modifier.isStatic(mod) != isStatic
+                    || (requireFinal && !Modifier.isFinal(mod))
+                    || m.getReturnType() != retType) {
+                    continue;
+                }
+                if (excludeName != null && excludeName.equals(m.getName())) {
+                    continue;
+                }
+                if (Arrays.equals(m.getParameterTypes(), params) && !out.containsKey(m.getName())) {
+                    out.put(m.getName(), m);
+                }
+            }
+        }
+
+        private static MethodHandle findPublicCtor(MethodHandles.Lookup lk, Class<?> owner, Class<?>... params) {
+            if (owner == null) {
+                return null;
+            }
+            try {
+                Constructor<?> c = owner.getConstructor(params);
+                return lk.unreflectConstructor(c);
             } catch (ReflectiveOperationException | SecurityException e) {
                 return null;
             }

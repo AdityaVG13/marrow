@@ -188,6 +188,7 @@ public final class MinecraftAdapter17Test {
             testV20JeiDefaultsSenderDeferralAndServerRef(tmpRoot);
             testV29VesselReadersRenderDistAndCleanup(tmpRoot);
             testV46CommandExecAndEffectSync(tmpRoot);
+            testV60FogSkyEffectsAndBlockInteractDefId(tmpRoot);
 
             System.out.println("[MinecraftAdapter17Test] ALL PASS (" + checks + " checks, java="
                 + System.getProperty("java.version") + ")");
@@ -3328,6 +3329,205 @@ public final class MinecraftAdapter17Test {
             checkEq(0, rt.hostFrame().getInt(HostAbi.HF_STATUS_LEN), "v46-17: HF_STATUS_LEN zeroed");
         } finally {
             rt.shutdown();
+        }
+    }
+
+    public static final class V60Vec3_17 {
+        public final double xCoord, yCoord, zCoord;
+        public V60Vec3_17(double x, double y, double z) { this.xCoord = x; this.yCoord = y; this.zCoord = z; }
+    }
+    public static final class V60Er17 {
+        public float fogColorRed = 0.2f;
+        public float fogColorGreen = 0.4f;
+        public float fogColorBlue = 0.6f;
+    }
+    public static class V60Potion17 {
+        public static final V60Potion17[] potionTypes = new V60Potion17[32];
+        static {
+            potionTypes[1] = new V60Potion17(1, false, 0x7CAFC6);
+        }
+        public final int id;
+        protected V60Potion17(int id, boolean bad, int color) { this.id = id; }
+    }
+    public static final class V60Pe17 {
+        public final int id;
+        public V60Pe17(int id, int dur, int amp, boolean amb) { this.id = id; }
+    }
+    public static class V60Ent17 {
+        public final int entityId;
+        public V60Ent17(int id) { this.entityId = id; }
+        public int getEntityId() { return entityId; }
+    }
+    public static final class V60Liv17 extends V60Ent17 {
+        public final List<Integer> added = new ArrayList<Integer>();
+        public final List<Integer> removedClient = new ArrayList<Integer>();
+        public final List<Integer> removedServer = new ArrayList<Integer>();
+        public final Map<Integer, Object> map = new HashMap<Integer, Object>();
+        public V60Liv17(int id) { super(id); }
+        protected void onAdded(V60Pe17 p) {}
+        public void addEff(V60Pe17 p) { added.add(Integer.valueOf(p.id)); }
+        public void remClient(int id) { map.remove(Integer.valueOf(id)); removedClient.add(Integer.valueOf(id)); }
+        public void remServer(int id) {
+            V60Pe17 pe = (V60Pe17) map.remove(Integer.valueOf(id));
+            if (pe != null) { onAdded(pe); }
+            removedServer.add(Integer.valueOf(id));
+        }
+    }
+    public static final class V60ProxyBlk17 {
+        public final int marrowDefId;
+        public V60ProxyBlk17(int id) { this.marrowDefId = id; }
+    }
+    public static final class V60World17 {
+        public boolean isRemote;
+        public Object block;
+        public final List<V60Ent17> entities = new ArrayList<V60Ent17>();
+        public V60Vec3_17 getSkyColor(V60Ent17 e, float pt) { return new V60Vec3_17(0.15, 0.35, 0.85); }
+        public Object getBlock(int x, int y, int z) { return block; }
+        public V60Ent17 getEntityByID(int id) {
+            for (V60Ent17 e : entities) { if (e.entityId == id) { return e; } }
+            return null;
+        }
+    }
+    public static final class V60Mc17 {
+        public final V60World17 theWorld = new V60World17();
+        public final V60Er17 entityRenderer = new V60Er17();
+        public final V60Ent17 renderViewEntity = new V60Ent17(1);
+    }
+    public static final class V60Srv17 {
+        public final V60World17[] worldServers;
+        public V60Srv17(V60World17 w) { this.worldServers = new V60World17[] { w }; }
+    }
+
+    private static byte[] buildMcntEffects17(String[] ids, long[] hashes) {
+        ByteArrayOutputStream pool = new ByteArrayOutputStream();
+        int[] offs = new int[ids.length];
+        int[] lens = new int[ids.length];
+        for (int i = 0; i < ids.length; i++) {
+            byte[] b = ids[i].getBytes(StandardCharsets.UTF_8);
+            offs[i] = pool.size(); lens[i] = b.length;
+            pool.write(b, 0, b.length);
+        }
+        byte[] pb = pool.toByteArray();
+        int poolOff = ProxyEntityFactory.MCNT_HEADER_AND_DIR_BYTES;
+        int effOff = poolOff + pb.length;
+        int total = effOff + ids.length * ProxyEntityFactory.STRIDE_EFFECT;
+        byte[] raw = new byte[total];
+        Xxh64.putLe32(raw, 0, ProxyEntityFactory.MCNT_MAGIC);
+        Xxh64.putLe32(raw, 4, ProxyEntityFactory.MCNT_VERSION);
+        Xxh64.putLe32(raw, 12, ProxyEntityFactory.MCNT_TABLE_COUNT);
+        HostCoreRuntime.putLe64(raw, 16, total);
+        Xxh64.putLe32(raw, 24, poolOff);
+        Xxh64.putLe32(raw, 28, pb.length);
+        int db = ProxyEntityFactory.MCNT_HEADER_BYTES + ProxyEntityFactory.TBL_EFFECT * ProxyEntityFactory.MCNT_DIR_ENTRY_BYTES;
+        Xxh64.putLe32(raw, db, effOff);
+        Xxh64.putLe32(raw, db + 4, ids.length);
+        Xxh64.putLe32(raw, db + 8, ProxyEntityFactory.STRIDE_EFFECT);
+        System.arraycopy(pb, 0, raw, poolOff, pb.length);
+        for (int i = 0; i < ids.length; i++) {
+            int at = effOff + i * ProxyEntityFactory.STRIDE_EFFECT;
+            HostCoreRuntime.putLe64(raw, at, hashes[i]);
+            Xxh64.putLe32(raw, at + 8, offs[i]);
+            Xxh64.putLe32(raw, at + 12, lens[i]);
+            Xxh64.putLe32(raw, at + 16, 0xFF3399FF);
+        }
+        return raw;
+    }
+
+    private static void testV60FogSkyEffectsAndBlockInteractDefId(Path tmpRoot) throws Exception {
+        ProxyEntityFactory.resetForTest();
+        for (int i = 24; i < 32; i++) { V60Potion17.potionTypes[i] = null; }
+        try {
+            String cMc = V60Mc17.class.getName().replace('.', '/');
+            String cEr = V60Er17.class.getName().replace('.', '/');
+            String cV3 = V60Vec3_17.class.getName().replace('.', '/');
+            String cPot = V60Potion17.class.getName().replace('.', '/');
+            String cPe = V60Pe17.class.getName().replace('.', '/');
+            String cEnt = V60Ent17.class.getName().replace('.', '/');
+            String cLiv = V60Liv17.class.getName().replace('.', '/');
+            String cWld = V60World17.class.getName().replace('.', '/');
+            String cSrv = V60Srv17.class.getName().replace('.', '/');
+            String cBlk = Object.class.getName().replace('.', '/');
+            List<RawEntry> es = new ArrayList<RawEntry>();
+            addClass(es, "net/minecraft/client/Minecraft", cMc);
+            addClass(es, "net/minecraft/client/renderer/EntityRenderer", cEr);
+            addClass(es, "net/minecraft/util/Vec3", cV3);
+            addClass(es, "net/minecraft/potion/Potion", cPot);
+            addClass(es, "net/minecraft/potion/PotionEffect", cPe);
+            addClass(es, "net/minecraft/entity/Entity", cEnt);
+            addClass(es, "net/minecraft/entity/EntityLivingBase", cLiv);
+            addClass(es, "net/minecraft/world/World", cWld);
+            addClass(es, "net/minecraft/server/MinecraftServer", cSrv);
+            addClass(es, "net/minecraft/block/Block", cBlk);
+            addField(es, "net/minecraft/client/Minecraft", "theWorld", "theWorld", "L" + cWld + ";");
+            addField(es, "net/minecraft/client/Minecraft", "entityRenderer", "entityRenderer", "L" + cEr + ";");
+            addField(es, "net/minecraft/client/Minecraft", "renderViewEntity", "renderViewEntity", "L" + cEnt + ";");
+            addField(es, "net/minecraft/client/renderer/EntityRenderer", "fogColorRed", "fogColorRed", "F");
+            addField(es, "net/minecraft/client/renderer/EntityRenderer", "fogColorGreen", "fogColorGreen", "F");
+            addField(es, "net/minecraft/client/renderer/EntityRenderer", "fogColorBlue", "fogColorBlue", "F");
+            addField(es, "net/minecraft/util/Vec3", "xCoord", "xCoord", "D");
+            addField(es, "net/minecraft/util/Vec3", "yCoord", "yCoord", "D");
+            addField(es, "net/minecraft/util/Vec3", "zCoord", "zCoord", "D");
+            addField(es, "net/minecraft/world/World", "isRemote", "isRemote", "Z");
+            addMethod(es, "net/minecraft/world/World", "getSkyColor",
+                "(Lnet/minecraft/entity/Entity;F)Lnet/minecraft/util/Vec3;", "getSkyColor", "(L" + cEnt + ";F)L" + cV3 + ";");
+            addMethod(es, "net/minecraft/world/World", "getBlock",
+                "(III)Lnet/minecraft/block/Block;", "getBlock", "(III)L" + cBlk + ";");
+            addMethod(es, "net/minecraft/world/World", "getEntityByID",
+                "(I)Lnet/minecraft/entity/Entity;", "getEntityByID", "(I)L" + cEnt + ";");
+            addField(es, "net/minecraft/server/MinecraftServer", "worldServers", "worldServers", "[L" + cWld + ";");
+            addMethod(es, "net/minecraft/entity/Entity", "getEntityId", "()I", "getEntityId", "()I");
+            addField(es, "net/minecraft/potion/Potion", "potionTypes", "potionTypes", "[L" + cPot + ";");
+            addField(es, "net/minecraft/potion/Potion", "id", "id", "I");
+            // Intentionally OMIT addPotionEffect and removePotionEffect to verify fallback bindings!
+
+            MockBackend b = new MockBackend();
+            b.hooksMask = HostAbi.HOOK_BLOCK_INTERACT;
+            b.clotSections.put(Long.valueOf(HostCoreRuntime.SECT_CONTENT_DEFS),
+                buildMcntEffects17(new String[] { "legacy:ember_aura" }, new long[] { 77L }));
+            HostCoreRuntime rt = new HostCoreRuntime(b, tmpRoot.resolve("v60-17"), HostAbi.MC_1_7_10, true, false, false);
+            try {
+                rt.loadMappings(encodeMvmap(HostAbi.MC_1_7_10, es));
+                rt.init(0L);
+                MinecraftAdapter17 ad = new MinecraftAdapter17(rt);
+                V60Mc17 mc = new V60Mc17();
+                V60Liv17 liv = new V60Liv17(51);
+                mc.theWorld.entities.add(liv);
+                ad.onInit(mc, HostAbi.MC_1_7_10);
+                ad.onServerTick(new V60Srv17(mc.theWorld));
+
+                // 1. Fog/sky colors populated in onWorldPre when shaders active.
+                rt.shaderGbufferBridge().setEnabled(true);
+                ad.onWorldPre(mc.entityRenderer, 0.5f);
+                ShaderGbufferBridge.ShaderFrameUniforms u = rt.shaderGbufferBridge().getUniforms();
+                check(Float.compare(0.2f, u.fogColor[0]) == 0 && Float.compare(0.6f, u.fogColor[2]) == 0, "v60-17: fogColor synced");
+                check(Math.abs(u.skyColor[0] - 0.15f) < 1e-6f && Math.abs(u.skyColor[2] - 0.85f) < 1e-6f, "v60-17: skyColor synced");
+
+                // 2. Custom MCNT effect registered on init + unmapped add/remove bindings resolved (remServer, not remClient).
+                check(V60Potion17.potionTypes[24] != null, "v60-17: custom potion registered into slot 24");
+                byte[] addCus = encodeEffectSync17(51, 1000, 0, 0, 100);
+                check(ad.onServerCommand(HostAbi.CMD_EFFECT_SYNC, 0, addCus, 0, addCus.length), "v60-17: custom 1000 handled");
+                checkEq(1, liv.added.size(), "v60-17: addPotionEffect bound via unique public fallback");
+                checkEq(24, liv.added.get(0).intValue(), "v60-17: custom 1000 mapped to slot 24");
+                byte[] remCus = encodeEffectSync17(51, 1000, 0, 0, 0);
+                ad.onServerCommand(HostAbi.CMD_EFFECT_SYNC, 0, remCus, 0, remCus.length);
+                checkEq(0, liv.removedClient.size(), "v60-17: client-only (I)V stub NOT called");
+                checkEq(1, liv.removedServer.size(), "v60-17: removePotionEffect (checkcast PotionEffect) called");
+                checkEq(24, liv.removedServer.get(0).intValue(), "v60-17: removed slot 24");
+
+                // 3. onBlockInteract resolves ProxyBlock marrowDefId=29 and deduplicates follow-up.
+                mc.theWorld.block = new V60ProxyBlk17(29);
+                ad.onBlockInteract(liv, mc.theWorld, null, 7, 64, 8, 1);
+                ad.onBlockInteract(29, null, mc.theWorld.block, mc.theWorld, new int[] { 7, 64, 8 }, liv, null, Integer.valueOf(1), HostAbi.MC_1_7_10);
+                byte[] rec = new byte[16];
+                checkEq(16, rt.rings().serverEvent.tryPop(rec, 0, 16), "v60-17: one EV_BLOCK_INTERACT emitted");
+                checkEq(29, Xxh64.le32(rec, 12) & WorldEventGate.DEF_ID_MASK, "v60-17: resolved defId=29");
+                checkEq(-1, rt.rings().serverEvent.tryPop(rec, 0, 16), "v60-17: follow-up interact deduplicated");
+            } finally {
+                rt.shutdown();
+            }
+        } finally {
+            for (int i = 24; i < 32; i++) { V60Potion17.potionTypes[i] = null; }
+            ProxyEntityFactory.resetForTest();
         }
     }
 

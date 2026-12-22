@@ -104,6 +104,7 @@ public final class MinecraftAdapter21Test {
         testV29VesselReadersRenderDistAndLocalS2c();
         testPackRepositoryWrapExecution();
         testV46DefaultsKnownPackRemoveVetoAndEffectSync();
+        testV60FogSkyEffectsAndBlockInteractDefId();
         testRealMvmapAndJarVerification(repoRoot, explicitMvmap, requireReal);
 
         System.out.println("[MinecraftAdapter21Test] passed=" + passed + " failed=" + failed);
@@ -4625,12 +4626,9 @@ public final class MinecraftAdapter21Test {
     }
     public static final class V46EffReg21 {
         public static final V46EffReg21 MOB_EFFECT = new V46EffReg21();
-        public final Map<Integer, Object> byIdMap = new HashMap<Integer, Object>();
-        public Object byId(int id) { return byIdMap.get(Integer.valueOf(id)); }
-        public java.util.Optional<V46Holder21> getHolder(int id) {
-            Object v = byIdMap.get(Integer.valueOf(id));
-            return v != null ? java.util.Optional.of(new V46Holder21(v)) : java.util.Optional.<V46Holder21>empty();
-        }
+        public final Map<String, Object> byKey = new HashMap<String, Object>();
+        public boolean containsKey(W8Rl21 rl) { return rl != null && byKey.containsKey(rl.id); }
+        public Object get(W8Rl21 rl) { return rl != null ? byKey.get(rl.id) : null; }
         public V46Holder21 wrapAsHolder(Object v) { return new V46Holder21(v); }
     }
     public static final class V46Lvl21 {
@@ -4805,6 +4803,7 @@ public final class MinecraftAdapter21Test {
             ee.add(rawClass(Mc21PatchPlan.MOJANG_BUILT_IN_REGISTRIES, iname(V46EffReg21.class)));
             ee.add(rawClass("net/minecraft/core/Registry", iname(V46EffReg21.class)));
             ee.add(rawClass("net/minecraft/core/IdMap", iname(V46EffReg21.class)));
+            ee.add(rawClass("net/minecraft/resources/ResourceLocation", iname(W8Rl21.class)));
             ee.add(rawClass(Mc21PatchPlan.MOJANG_LEVEL, iname(V46Lvl21.class)));
             ee.add(rawClass(Mc21PatchPlan.MOJANG_SERVER_LEVEL, iname(V46Lvl21.class)));
             ee.add(rawClass(Mc21PatchPlan.MOJANG_MINECRAFT_SERVER, iname(V46Srv21.class)));
@@ -4816,10 +4815,12 @@ public final class MinecraftAdapter21Test {
             ee.add(rawMethod("net/minecraft/world/entity/LivingEntity", "removeEffect",
                 "(Lnet/minecraft/core/Holder;)Z", "removeEffect", "(" + ldesc(V46Holder21.class) + ")Z"));
             ee.add(rawField(Mc21PatchPlan.MOJANG_BUILT_IN_REGISTRIES, "MOB_EFFECT", "MOB_EFFECT", ldesc(V46EffReg21.class)));
-            ee.add(rawMethod("net/minecraft/core/Registry", "getHolder",
-                "(I)Ljava/util/Optional;", "getHolder", "(I)Ljava/util/Optional;"));
-            ee.add(rawMethod("net/minecraft/core/IdMap", "byId",
-                "(I)Ljava/lang/Object;", "byId", "(I)Ljava/lang/Object;"));
+            ee.add(rawMethod("net/minecraft/resources/ResourceLocation", "tryParse",
+                "(Ljava/lang/String;)Lnet/minecraft/resources/ResourceLocation;", "tryParse", "(Ljava/lang/String;)" + ldesc(W8Rl21.class)));
+            ee.add(rawMethod("net/minecraft/core/Registry", "containsKey",
+                "(Lnet/minecraft/resources/ResourceLocation;)Z", "containsKey", "(" + ldesc(W8Rl21.class) + ")Z"));
+            ee.add(rawMethod("net/minecraft/core/Registry", "get",
+                "(Lnet/minecraft/resources/ResourceLocation;)Ljava/lang/Object;", "get", "(" + ldesc(W8Rl21.class) + ")Ljava/lang/Object;"));
             ee.add(rawMethod("net/minecraft/core/Registry", "wrapAsHolder",
                 "(Ljava/lang/Object;)Lnet/minecraft/core/Holder;", "wrapAsHolder", "(Ljava/lang/Object;)" + ldesc(V46Holder21.class)));
             ee.add(rawMethod("net/minecraft/core/Holder", "direct",
@@ -4887,16 +4888,22 @@ public final class MinecraftAdapter21Test {
                 checkEq("marrow test", seenCmd[0], "v46-21: command text stripped '/'");
                 checkEq(0, rt.hostFrame().getInt(HostAbi.HF_STATUS_LEN), "v46-21: HF_STATUS_LEN zeroed");
 
-                // CMD_EFFECT_SYNC via drainServerCommands (vanilla + custom + remove, no CMD_SERVER_UNHANDLED).
-                V46EffReg21.MOB_EFFECT.byIdMap.clear();
+                // CMD_EFFECT_SYNC via drainServerCommands (EFFECT_NONE rejected, canonical 1-based vanilla + custom + remove).
+                V46EffReg21.MOB_EFFECT.byKey.clear();
                 Object speedObj = "speed";
                 Object customObj = "radiance";
-                V46EffReg21.MOB_EFFECT.byIdMap.put(Integer.valueOf(0), speedObj);
+                V46EffReg21.MOB_EFFECT.byKey.put("minecraft:speed", speedObj);
                 ad.registerCustomEffect(1002, customObj);
+
+                byte[] pNone = new byte[16];
+                Xxh64.putLe32(pNone, 0, 55);
+                Xxh64.putLe32(pNone, 8, 200);
+                check(ad.onServerCommand(HostAbi.CMD_EFFECT_SYNC, 0, pNone, 0, 16), "v46-21: EFFECT_NONE handled fail-closed");
+                checkEq(0, liv.added.size(), "v46-21: EFFECT_NONE (0) rejected");
 
                 byte[] pAdd = new byte[16];
                 Xxh64.putLe32(pAdd, 0, 55);
-                pAdd[4] = 0; pAdd[5] = 0; pAdd[6] = 1; pAdd[7] = 3;
+                pAdd[4] = 1; pAdd[5] = 0; pAdd[6] = 1; pAdd[7] = 3;
                 Xxh64.putLe32(pAdd, 8, 200);
                 byte[] rAdd = HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_EFFECT_SYNC, 0, pAdd, 0, 16);
                 rt.rings().serverCmd.tryPush(rAdd, 0, rAdd.length);
@@ -4918,7 +4925,7 @@ public final class MinecraftAdapter21Test {
 
                 byte[] pRem = new byte[16];
                 Xxh64.putLe32(pRem, 0, 55);
-                pRem[4] = 0; pRem[5] = 0;
+                pRem[4] = 1; pRem[5] = 0;
                 Xxh64.putLe32(pRem, 8, 0);
                 check(ad.onServerCommand(HostAbi.CMD_EFFECT_SYNC, 0, pRem, 0, 16), "v46-21: remove effect handled");
                 checkEq(1, liv.removed.size(), "v46-21: effect removed");
@@ -4927,6 +4934,320 @@ public final class MinecraftAdapter21Test {
                 rt.shutdown();
             }
         } finally {
+            deleteRecursive(tmp);
+        }
+    }
+
+    public static final class V60Rs21 {
+        public static float[] fogColor = new float[] { 0.3f, 0.5f, 0.7f, 1.0f };
+        public static float fogStart = 24.0f;
+        public static float fogEnd = 128.0f;
+        public static float[] getShaderFogColor() { return fogColor; }
+        public static float getShaderFogStart() { return fogStart; }
+        public static float getShaderFogEnd() { return fogEnd; }
+    }
+    public static final class V60Vec21 {
+        public final double x, y, z;
+        public V60Vec21(double x, double y, double z) { this.x = x; this.y = y; this.z = z; }
+    }
+    public static final class V60Cam21 {
+        public V60Vec21 pos = new V60Vec21(1.0, 64.0, 2.0);
+        public V60Vec21 getPosition() { return pos; }
+    }
+    public static final class V60Gr21 {
+        public final V60Cam21 cam = new V60Cam21();
+        public V60Cam21 getMainCamera() { return cam; }
+    }
+    public static final class V60Cl21 {
+        public V60Vec21 sky = new V60Vec21(0.25, 0.5, 0.9);
+        public V60Vec21 getSkyColor(V60Vec21 p, float pt) { return sky; }
+    }
+    public static final class V60Mc21 {
+        public final V60Cl21 level = new V60Cl21();
+        public final V60Gr21 gameRenderer = new V60Gr21();
+    }
+    public enum V60EffCat21 { BENEFICIAL, HARMFUL, NEUTRAL }
+    public static class V60MobEffect21 {
+        public final int color;
+        protected V60MobEffect21(V60EffCat21 cat, int color) { this.color = color; }
+    }
+    public interface V60Holder21 {
+        Object val();
+        static V60Holder21 dir(final Object v) {
+            return new V60Holder21() { @Override public Object val() { return v; } };
+        }
+    }
+    public static final class V60MobEffects21 {
+        public static final V60Holder21 NIGHT_VISION = V60Holder21.dir("nv");
+    }
+    public static final class V60Mei21 {
+        public final V60Holder21 holder;
+        public V60Mei21(V60Holder21 h, int d, int a, boolean amb, boolean vis) { this.holder = h; }
+    }
+    public static class V60Ent21 {
+        public final int id;
+        public V60Ent21(int id) { this.id = id; }
+        public int getId() { return id; }
+    }
+    public static final class V60Liv21 extends V60Ent21 {
+        public final List<V60Holder21> added = new ArrayList<V60Holder21>();
+        public final List<V60Holder21> removed = new ArrayList<V60Holder21>();
+        public V60Liv21(int id) { super(id); }
+        public boolean hasFx(V60Holder21 h) { return false; }
+        public boolean canAff(V60Mei21 m) { return true; }
+        public final boolean addFx(V60Mei21 m) { added.add(m.holder); return true; }
+        public boolean remFx(V60Holder21 h) { removed.add(h); return true; }
+    }
+    public static final class V60EffReg21 {
+        public static final V60EffReg21 MOB_EFFECT = new V60EffReg21();
+        public final Map<String, Object> byKey = new LinkedHashMap<String, Object>();
+        public boolean containsKey(W8Rl21 rl) { return rl != null && byKey.containsKey(rl.id); }
+        public Object get(W8Rl21 rl) { return rl != null ? byKey.get(rl.id) : null; }
+        public static Object register(V60EffReg21 r, W8Rl21 rl, Object v) { r.byKey.put(rl.id, v); return v; }
+        public V60Holder21 wrap(Object v) { return V60Holder21.dir(v); }
+    }
+    public static final class V60ProxyBlk21 {
+        public final int marrowDefId;
+        public V60ProxyBlk21(int id) { this.marrowDefId = id; }
+    }
+    public static final class V60Bs21 {
+        public final V60ProxyBlk21 blk;
+        public V60Bs21(V60ProxyBlk21 blk) { this.blk = blk; }
+        public V60ProxyBlk21 getBlock() { return blk; }
+    }
+    public interface V60Bg21 {
+        V60Bs21 fetchState(V46Pos21 pos);
+    }
+    public static final class V60Lvl21 implements V60Bg21 {
+        public boolean isClientSide;
+        public V60Bs21 state;
+        public final List<V60Ent21> ents = new ArrayList<V60Ent21>();
+        @Override public V60Bs21 fetchState(V46Pos21 pos) { return state; }
+        public V60Ent21 getEntity(int id) {
+            for (V60Ent21 e : ents) { if (e.id == id) { return e; } }
+            return null;
+        }
+    }
+    public static final class V60Srv21 {
+        public final V60Lvl21 lvl;
+        public V60Srv21(V60Lvl21 lvl) { this.lvl = lvl; }
+        public Iterable<V60Lvl21> getAllLevels() { return Collections.singletonList(lvl); }
+    }
+    public static final class V60Hit21 {
+        public final V46Pos21 pos;
+        public V60Hit21(V46Pos21 pos) { this.pos = pos; }
+        public V46Pos21 getBlockPos() { return pos; }
+    }
+
+    private static byte[] buildMcntEffects21(String[] ids, long[] hashes, int[] colors) {
+        ByteArrayOutputStream pool = new ByteArrayOutputStream();
+        int[] offs = new int[ids.length];
+        int[] lens = new int[ids.length];
+        for (int i = 0; i < ids.length; i++) {
+            byte[] b = ids[i].getBytes(StandardCharsets.UTF_8);
+            offs[i] = pool.size(); lens[i] = b.length;
+            pool.write(b, 0, b.length);
+        }
+        byte[] pb = pool.toByteArray();
+        int poolOff = ProxyEntityFactory.MCNT_HEADER_AND_DIR_BYTES;
+        int effOff = poolOff + pb.length;
+        int total = effOff + ids.length * ProxyEntityFactory.STRIDE_EFFECT;
+        byte[] raw = new byte[total];
+        Xxh64.putLe32(raw, 0, ProxyEntityFactory.MCNT_MAGIC);
+        Xxh64.putLe32(raw, 4, ProxyEntityFactory.MCNT_VERSION);
+        Xxh64.putLe32(raw, 12, ProxyEntityFactory.MCNT_TABLE_COUNT);
+        HostCoreRuntime.putLe64(raw, 16, total);
+        Xxh64.putLe32(raw, 24, poolOff);
+        Xxh64.putLe32(raw, 28, pb.length);
+        int db = ProxyEntityFactory.MCNT_HEADER_BYTES + ProxyEntityFactory.TBL_EFFECT * ProxyEntityFactory.MCNT_DIR_ENTRY_BYTES;
+        Xxh64.putLe32(raw, db, effOff);
+        Xxh64.putLe32(raw, db + 4, ids.length);
+        Xxh64.putLe32(raw, db + 8, ProxyEntityFactory.STRIDE_EFFECT);
+        System.arraycopy(pb, 0, raw, poolOff, pb.length);
+        for (int i = 0; i < ids.length; i++) {
+            int at = effOff + i * ProxyEntityFactory.STRIDE_EFFECT;
+            HostCoreRuntime.putLe64(raw, at, hashes[i]);
+            Xxh64.putLe32(raw, at + 8, offs[i]);
+            Xxh64.putLe32(raw, at + 12, lens[i]);
+            Xxh64.putLe32(raw, at + 16, colors[i]);
+        }
+        return raw;
+    }
+
+    private static void testV60FogSkyEffectsAndBlockInteractDefId() throws Exception {
+        Path tmp = Files.createTempDirectory("marrow-ad21-v60-");
+        ProxyEntityFactory.resetForTest();
+        V60EffReg21.MOB_EFFECT.byKey.clear();
+        try {
+            // 1. Fog/sky sync from RenderSystem + ClientLevel.getSkyColor.
+            List<RawEntry> fe = new ArrayList<RawEntry>();
+            fe.add(rawClass(Mc21PatchPlan.MOJANG_MINECRAFT, iname(V60Mc21.class)));
+            fe.add(rawClass(Mc21PatchPlan.MOJANG_CLIENT_LEVEL, iname(V60Cl21.class)));
+            fe.add(rawClass(Mc21PatchPlan.MOJANG_GAME_RENDERER, iname(V60Gr21.class)));
+            fe.add(rawClass(Mc21PatchPlan.MOJANG_CAMERA, iname(V60Cam21.class)));
+            fe.add(rawClass("net/minecraft/world/phys/Vec3", iname(V60Vec21.class)));
+            fe.add(rawClass("com/mojang/blaze3d/systems/RenderSystem", iname(V60Rs21.class)));
+            fe.add(rawField(Mc21PatchPlan.MOJANG_MINECRAFT, "level", "level", ldesc(V60Cl21.class)));
+            fe.add(rawField(Mc21PatchPlan.MOJANG_MINECRAFT, "gameRenderer", "gameRenderer", ldesc(V60Gr21.class)));
+            fe.add(rawMethod(Mc21PatchPlan.MOJANG_GAME_RENDERER, "getMainCamera",
+                "()Lnet/minecraft/client/Camera;", "getMainCamera", "()" + ldesc(V60Cam21.class)));
+            fe.add(rawMethod(Mc21PatchPlan.MOJANG_CAMERA, "getPosition",
+                "()Lnet/minecraft/world/phys/Vec3;", "getPosition", "()" + ldesc(V60Vec21.class)));
+            fe.add(rawField("net/minecraft/world/phys/Vec3", "x", "x", "D"));
+            fe.add(rawField("net/minecraft/world/phys/Vec3", "y", "y", "D"));
+            fe.add(rawField("net/minecraft/world/phys/Vec3", "z", "z", "D"));
+            fe.add(rawMethod("com/mojang/blaze3d/systems/RenderSystem", "getShaderFogColor", "()[F", "getShaderFogColor", "()[F"));
+            fe.add(rawMethod("com/mojang/blaze3d/systems/RenderSystem", "getShaderFogStart", "()F", "getShaderFogStart", "()F"));
+            fe.add(rawMethod("com/mojang/blaze3d/systems/RenderSystem", "getShaderFogEnd", "()F", "getShaderFogEnd", "()F"));
+            fe.add(rawMethod(Mc21PatchPlan.MOJANG_CLIENT_LEVEL, "getSkyColor",
+                "(Lnet/minecraft/world/phys/Vec3;F)Lnet/minecraft/world/phys/Vec3;",
+                "getSkyColor", "(" + ldesc(V60Vec21.class) + "F)" + ldesc(V60Vec21.class)));
+            // Notice: Level.getBlockState, Holder, addEffect, removeEffect, wrapAsHolder are intentionally OMITTED
+            // to prove unique-signature fallback matches the shipped 1.21.1 MVMAP.
+            fe.add(rawClass("net/minecraft/world/entity/Entity", iname(V60Ent21.class)));
+            fe.add(rawClass("net/minecraft/world/entity/LivingEntity", iname(V60Liv21.class)));
+            fe.add(rawClass("net/minecraft/world/effect/MobEffect", iname(V60MobEffect21.class)));
+            fe.add(rawClass("net/minecraft/world/effect/MobEffectCategory", iname(V60EffCat21.class)));
+            fe.add(rawClass("net/minecraft/world/effect/MobEffectInstance", iname(V60Mei21.class)));
+            fe.add(rawClass("net/minecraft/world/effect/MobEffects", iname(V60MobEffects21.class)));
+            fe.add(rawClass(Mc21PatchPlan.MOJANG_BUILT_IN_REGISTRIES, iname(V60EffReg21.class)));
+            fe.add(rawClass("net/minecraft/core/Registry", iname(V60EffReg21.class)));
+            fe.add(rawClass("net/minecraft/resources/ResourceLocation", iname(W8Rl21.class)));
+            fe.add(rawClass("net/minecraft/world/level/BlockGetter", iname(V60Bg21.class)));
+            fe.add(rawClass(Mc21PatchPlan.MOJANG_LEVEL, iname(V60Lvl21.class)));
+            fe.add(rawClass(Mc21PatchPlan.MOJANG_SERVER_LEVEL, iname(V60Lvl21.class)));
+            fe.add(rawClass(Mc21PatchPlan.MOJANG_MINECRAFT_SERVER, iname(V60Srv21.class)));
+            fe.add(rawClass(Mc21PatchPlan.MOJANG_BLOCK_POS, iname(V46Pos21.class)));
+            fe.add(rawClass("net/minecraft/world/phys/BlockHitResult", iname(V60Hit21.class)));
+            fe.add(rawClass("net/minecraft/world/level/block/Block", iname(V60ProxyBlk21.class)));
+            fe.add(rawClass("net/minecraft/world/level/block/state/BlockState", iname(V60Bs21.class)));
+            fe.add(rawClass("net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase", iname(V60Bs21.class)));
+            fe.add(rawMethod("net/minecraft/world/entity/Entity", "getId", "()I", "getId", "()I"));
+            fe.add(rawField("net/minecraft/world/effect/MobEffects", "NIGHT_VISION", "NIGHT_VISION", ldesc(V60Holder21.class)));
+            fe.add(rawMethod("net/minecraft/world/entity/LivingEntity", "hasEffect",
+                "(Lnet/minecraft/core/Holder;)Z", "hasFx", "(" + ldesc(V60Holder21.class) + ")Z"));
+            fe.add(rawField(Mc21PatchPlan.MOJANG_BUILT_IN_REGISTRIES, "MOB_EFFECT", "MOB_EFFECT", ldesc(V60EffReg21.class)));
+            fe.add(rawMethod("net/minecraft/resources/ResourceLocation", "tryParse",
+                "(Ljava/lang/String;)Lnet/minecraft/resources/ResourceLocation;", "tryParse", "(Ljava/lang/String;)" + ldesc(W8Rl21.class)));
+            fe.add(rawMethod("net/minecraft/core/Registry", "containsKey",
+                "(Lnet/minecraft/resources/ResourceLocation;)Z", "containsKey", "(" + ldesc(W8Rl21.class) + ")Z"));
+            fe.add(rawMethod("net/minecraft/core/Registry", "get",
+                "(Lnet/minecraft/resources/ResourceLocation;)Ljava/lang/Object;", "get", "(" + ldesc(W8Rl21.class) + ")Ljava/lang/Object;"));
+            fe.add(rawMethod("net/minecraft/core/Registry", "register",
+                "(Lnet/minecraft/core/Registry;Lnet/minecraft/resources/ResourceLocation;Ljava/lang/Object;)Ljava/lang/Object;",
+                "register", "(" + ldesc(V60EffReg21.class) + ldesc(W8Rl21.class) + "Ljava/lang/Object;)Ljava/lang/Object;"));
+            fe.add(rawField(Mc21PatchPlan.MOJANG_LEVEL, "isClientSide", "isClientSide", "Z"));
+            fe.add(rawMethod(Mc21PatchPlan.MOJANG_LEVEL, "getEntity",
+                "(I)Lnet/minecraft/world/entity/Entity;", "getEntity", "(I)" + ldesc(V60Ent21.class)));
+            fe.add(rawMethod(Mc21PatchPlan.MOJANG_MINECRAFT_SERVER, "getAllLevels",
+                "()Ljava/lang/Iterable;", "getAllLevels", "()Ljava/lang/Iterable;"));
+            fe.add(rawMethod(Mc21PatchPlan.MOJANG_BLOCK_POS, "asLong", "()J", "asLong", "()J"));
+            fe.add(rawMethod("net/minecraft/world/phys/BlockHitResult", "getBlockPos",
+                "()Lnet/minecraft/core/BlockPos;", "getBlockPos", "()" + ldesc(V46Pos21.class)));
+            fe.add(rawMethod("net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase", "getBlock",
+                "()Lnet/minecraft/world/level/block/Block;", "getBlock", "()" + ldesc(V60ProxyBlk21.class)));
+
+            Path clotA = writeClotWithMcnt(tmp.resolve("eff_a.clot"),
+                buildMcntEffects21(new String[] { "a:hi", "a:mid" },
+                    new long[] { 0x8000_0000_0000_0005L, 10L },
+                    new int[] { 0xFF110000, 0xFF002200 }));
+            Path clotB = writeClotWithMcnt(tmp.resolve("eff_b.clot"),
+                buildMcntEffects21(new String[] { "b:lo", "b:dup" },
+                    new long[] { 2L, 10L },
+                    new int[] { 0xFF000033, 0xFF444444 }));
+
+            MockBackend b = new MockBackend();
+            b.hooksMask = HostAbi.HOOK_BLOCK_INTERACT;
+            HostCoreRuntime rt = new HostCoreRuntime(b, tmp.resolve("rt"), HostAbi.MC_1_21_1, true, false, false);
+            try {
+                rt.loadMappings(buildMvmap(HostAbi.MC_1_21_1, fe));
+                rt.mountClots(Arrays.asList(clotA, clotB));
+                rt.init(0L);
+                MinecraftAdapter21 ad = new MinecraftAdapter21(rt);
+                V60Mc21 mc = new V60Mc21();
+                V60Lvl21 lvl = new V60Lvl21();
+                V60Liv21 liv = new V60Liv21(12);
+                lvl.ents.add(liv);
+                Field fMc = MinecraftAdapter21.class.getDeclaredField("minecraftInstance");
+                fMc.setAccessible(true); fMc.set(ad, mc);
+                Field fSrv = MinecraftAdapter21.class.getDeclaredField("serverInstance");
+                fSrv.setAccessible(true); fSrv.set(ad, new V60Srv21(lvl));
+
+                // Inactive: onWorldRenderInstanced leaves fog/sky at 0.
+                ad.onWorldRenderInstanced(null, null, null, HostAbi.MC_1_21_1);
+                ShaderGbufferBridge.ShaderFrameUniforms u = rt.shaderGbufferBridge().getUniforms();
+                checkEq(0.0f, u.fogColor[0], "v60-21: inactive fogR untouched");
+
+                // Active: reads RenderSystem fogColor/Start/End and ClientLevel.getSkyColor.
+                rt.shaderGbufferBridge().setEnabled(true);
+                ad.onWorldRenderInstanced(null, null, null, HostAbi.MC_1_21_1);
+                checkEq(0.3f, u.fogColor[0], "v60-21: fogR synced");
+                checkEq(0.5f, u.fogColor[1], "v60-21: fogG synced");
+                checkEq(0.7f, u.fogColor[2], "v60-21: fogB synced");
+                checkEq(0.25f, u.skyColor[0], "v60-21: skyR synced");
+                checkEq(0.5f, u.skyColor[1], "v60-21: skyG synced");
+                checkEq(0.9f, u.skyColor[2], "v60-21: skyB synced");
+                checkEq(24.0f, u.fogStart, "v60-21: fogStart synced");
+                checkEq(128.0f, u.fogEnd, "v60-21: fogEnd synced");
+
+                // 2. MCNT custom effect registration in unsigned hash order + unmapped effect binding fallbacks.
+                ad.onRegisterContent(HostAbi.MC_1_21_1);
+                V60EffReg21.MOB_EFFECT.byKey.put("minecraft:speed", "vanilla_speed");
+                // 1000 -> b:lo (hash 2), 1001 -> a:mid (hash 10), 1002 -> a:hi (hash 0x8000..05)
+                byte[] p1000 = new byte[16];
+                Xxh64.putLe32(p1000, 0, 12);
+                p1000[4] = (byte) (1000 & 0xFF); p1000[5] = (byte) ((1000 >>> 8) & 0xFF);
+                Xxh64.putLe32(p1000, 8, 80);
+                check(ad.onServerCommand(HostAbi.CMD_EFFECT_SYNC, 0, p1000, 0, 16), "v60-21: custom 1000 handled");
+                checkEq(1, liv.added.size(), "v60-21: custom 1000 applied via unique-sig fallback");
+                checkEq(V60EffReg21.MOB_EFFECT.byKey.get("b:lo"), liv.added.get(0).val(), "v60-21: 1000 is b:lo (hash 2)");
+
+                byte[] p1002 = new byte[16];
+                Xxh64.putLe32(p1002, 0, 12);
+                p1002[4] = (byte) (1002 & 0xFF); p1002[5] = (byte) ((1002 >>> 8) & 0xFF);
+                Xxh64.putLe32(p1002, 8, 80);
+                ad.onServerCommand(HostAbi.CMD_EFFECT_SYNC, 0, p1002, 0, 16);
+                checkEq(V60EffReg21.MOB_EFFECT.byKey.get("a:hi"), liv.added.get(1).val(), "v60-21: 1002 is a:hi (unsigned high bit)");
+
+                byte[] pRem = new byte[16];
+                Xxh64.putLe32(pRem, 0, 12);
+                pRem[4] = 1; pRem[5] = 0;
+                Xxh64.putLe32(pRem, 8, 0);
+                ad.onServerCommand(HostAbi.CMD_EFFECT_SYNC, 0, pRem, 0, 16);
+                checkEq(1, liv.removed.size(), "v60-21: removeEffect bound via unique-sig excluding hasEffect");
+                checkEq("vanilla_speed", liv.removed.get(0).val(), "v60-21: removed canonical EFFECT_SPEED");
+
+                // Direct ProxyEntityFactory.registeredEffect lookup when customEffectsFromMcnt is false.
+                Field fFrom = MinecraftAdapter21.class.getDeclaredField("customEffectsFromMcnt");
+                fFrom.setAccessible(true); fFrom.setBoolean(ad, false);
+                Field fMap = MinecraftAdapter21.class.getDeclaredField("registeredEffectsByWireId");
+                fMap.setAccessible(true); ((Map<?, ?>) fMap.get(ad)).clear();
+                ad.onServerCommand(HostAbi.CMD_EFFECT_SYNC, 0, p1000, 0, 16);
+                checkEq(3, liv.added.size(), "v60-21: resolved directly from ProxyEntityFactory.registeredEffect");
+
+                // 3. onBlockEvent (useItemOn HEAD) + onBlockInteract resolve ProxyBlock marrowDefId=42 without duplicating.
+                V46Pos21 bp = new V46Pos21(WorldEventGate.packBlockPos(10, 70, -5));
+                lvl.state = new V60Bs21(new V60ProxyBlk21(42));
+                V60Hit21 hit = new V60Hit21(bp);
+                ad.onBlockEvent(HostAbi.EV_BLOCK_INTERACT, lvl, hit, liv, null, HostAbi.MC_1_21_1);
+                // Follow-up ProxyBlock.useWithoutItem on the same tick must deduplicate.
+                ad.onBlockInteract(42, null, lvl.state, lvl, bp, liv, null, hit, HostAbi.MC_1_21_1);
+                byte[] rec = new byte[16];
+                checkEq(16, rt.rings().serverEvent.tryPop(rec, 0, 16), "v60-21: one EV_BLOCK_INTERACT emitted");
+                checkEq(HostAbi.EV_BLOCK_INTERACT, HostCoreRuntime.readU16Le(rec, 0), "v60-21: event kind");
+                checkEq(42, Xxh64.le32(rec, 12) & WorldEventGate.DEF_ID_MASK, "v60-21: resolved defId=42 via BlockGetter fallback");
+                checkEq(-1, rt.rings().serverEvent.tryPop(rec, 0, 16), "v60-21: duplicate interact deduplicated");
+
+                // Direct onBlockInteract with defId=0 and null state also resolves marrowDefId.
+                V46Pos21 bp2 = new V46Pos21(WorldEventGate.packBlockPos(11, 70, -5));
+                ad.onBlockInteract(0, null, null, lvl, bp2, liv, null, new V60Hit21(bp2), HostAbi.MC_1_21_1);
+                checkEq(16, rt.rings().serverEvent.tryPop(rec, 0, 16), "v60-21: direct defId=0 interact emitted");
+                checkEq(42, Xxh64.le32(rec, 12) & WorldEventGate.DEF_ID_MASK, "v60-21: direct defId=0 resolved to 42");
+            } finally {
+                rt.shutdown();
+            }
+        } finally {
+            ProxyEntityFactory.resetForTest();
             deleteRecursive(tmp);
         }
     }

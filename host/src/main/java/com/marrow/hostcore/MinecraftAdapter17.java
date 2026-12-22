@@ -199,6 +199,7 @@ public final class MinecraftAdapter17 implements
     private static final String MC_NET_HANDLER = Mc17PatchPlan.MC_NET_HANDLER_PLAY_SERVER;
     private static final String MC_PACKET = "net/minecraft/network/Packet";
     private static final String MC_S3F_CUSTOM_PAYLOAD = "net/minecraft/network/play/server/S3FPacketCustomPayload";
+    private static final String MC_VEC3 = "net/minecraft/util/Vec3";
     private static final String MC_ENTITY = "net/minecraft/entity/Entity";
     private static final String MC_ENTITY_LIVING = "net/minecraft/entity/EntityLivingBase";
     private static final String MC_ENTITY_PLAYER = "net/minecraft/entity/player/EntityPlayer";
@@ -538,6 +539,10 @@ public final class MinecraftAdapter17 implements
     private volatile Path lastLoadedWorldDir;
     private volatile Path lastPreLoadedWorldDir;
     private volatile long lastLoadedMcntHash;
+    private volatile boolean legacyEntitiesRegistered;
+    private volatile long lastLegacyMcntHash;
+    private volatile boolean legacyEntityRenderersRegistered;
+    private volatile boolean customEffectsFromMcnt;
     private volatile boolean vanillaCatalogPublished;
     private final Object portBusLock = new Object();
     private volatile VanillaPortBusBridge portBusBridge;
@@ -1113,7 +1118,9 @@ public final class MinecraftAdapter17 implements
         if (justInitialized) {
             rt.setClientInstance(mcInst);
         }
+        registerLegacyEntitiesAndEffectsIfNeeded(cl);
         if (!rt.isDedicatedServer()) {
+            registerLegacyEntityRenderersIfNeeded(cl);
             attachVesselSuiteReaders(cl, sh);
         }
         publishVanillaRegistryCatalogIfNeeded(cl);
@@ -1582,6 +1589,9 @@ public final class MinecraftAdapter17 implements
         extractWorld(partialTick);
         applyActiveCameraOverrideFromFrame();
         captureGlMatrices();
+        if (rt.isShaderPackActive()) {
+            syncShaderEnvironmentColors17(entityRenderer, partialTick);
+        }
         rt.flushRenderToHostFrame();
         rt.syncShaderUniforms();
         maybeRunShadowPass(partialTick);
@@ -1792,11 +1802,80 @@ public final class MinecraftAdapter17 implements
         extractWorld(pt >= 0.0f ? pt : 0.0f);
         applyActiveCameraOverrideFromFrame();
         captureGlMatrices();
+        if (rt.isShaderPackActive()) {
+            syncShaderEnvironmentColors17(target, pt >= 0.0f ? pt : 0.0f);
+        }
         rt.flushRenderToHostFrame();
         rt.syncShaderUniforms();
         applyOut(rt.dispatchIfActive(HostAbi.HOOK_WORLD_RENDER_INSTANCED));
         int out = rt.onWorldPost(target, mv, proj, HostAbi.MC_1_7_10);
         applyOut(out);
+    }
+
+    private void syncShaderEnvironmentColors17(Object entityRendererHint, float partialTick) {
+        SymHandles sh = this.h;
+        if (sh == null) {
+            return;
+        }
+        ShaderGbufferBridge.ShaderFrameUniforms u = rt.shaderGbufferBridge().getUniforms();
+        float fogR = u.fogColor[0];
+        float fogG = u.fogColor[1];
+        float fogB = u.fogColor[2];
+        float skyR = u.skyColor[0];
+        float skyG = u.skyColor[1];
+        float skyB = u.skyColor[2];
+        float fogStart = u.fogStart;
+        float fogEnd = u.fogEnd;
+        float clampedPt = Float.isFinite(partialTick) ? Math.max(0.0f, Math.min(1.0f, partialTick)) : 0.0f;
+        Object inst = this.mc;
+        Object world = (inst != null && sh.mcTheWorld != null) ? readObjField(sh.mcTheWorld, inst) : null;
+        boolean readFog = false;
+        boolean readSky = false;
+        try {
+            Object er = entityRendererHint;
+            if ((er == null || (sh.clsEntityRenderer != null && !sh.clsEntityRenderer.isInstance(er)))
+                && inst != null && sh.mcEntityRenderer != null) {
+                er = readObjField(sh.mcEntityRenderer, inst);
+            }
+            if (er != null && sh.erFogRGet != null && sh.erFogGGet != null && sh.erFogBGet != null
+                && (sh.clsEntityRenderer == null || sh.clsEntityRenderer.isInstance(er))) {
+                fogR = readFloatField(sh.erFogRGet, er, fogR);
+                fogG = readFloatField(sh.erFogGGet, er, fogG);
+                fogB = readFloatField(sh.erFogBGet, er, fogB);
+                readFog = true;
+            } else if (world != null && sh.worldGetFogColor != null
+                && sh.vec3X != null && sh.vec3Y != null && sh.vec3Z != null) {
+                Object fv = sh.worldGetFogColor.invoke(world, clampedPt);
+                if (fv != null) {
+                    fogR = (float) readDoubleField(sh.vec3X, fv, fogR);
+                    fogG = (float) readDoubleField(sh.vec3Y, fv, fogG);
+                    fogB = (float) readDoubleField(sh.vec3Z, fv, fogB);
+                    readFog = true;
+                }
+            }
+            if (world != null && inst != null && sh.worldGetSkyColor != null
+                && sh.vec3X != null && sh.vec3Y != null && sh.vec3Z != null) {
+                Object view = sh.mcRenderViewEntity != null ? readObjField(sh.mcRenderViewEntity, inst) : null;
+                Object cam = view != null ? view : (sh.mcThePlayer != null ? readObjField(sh.mcThePlayer, inst) : null);
+                if (cam != null) {
+                    Object sv = sh.worldGetSkyColor.invoke(world, cam, clampedPt);
+                    if (sv != null) {
+                        skyR = (float) readDoubleField(sh.vec3X, sv, skyR);
+                        skyG = (float) readDoubleField(sh.vec3Y, sv, skyG);
+                        skyB = (float) readDoubleField(sh.vec3Z, sv, skyB);
+                        readSky = true;
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            reportInvokeErrorOnce("syncShaderEnvironmentColors17", t);
+        }
+        if (readFog || readSky) {
+            rt.setShaderEnvironmentColors(fogR, fogG, fogB, skyR, skyG, skyB, fogStart, fogEnd);
+        }
     }
 
     @Override
@@ -5166,6 +5245,12 @@ public final class MinecraftAdapter17 implements
 
     @Override
     public int onBlockInteract(Object player, Object world, Object stack, int x, int y, int z, int face) {
+        return onBlockInteractInternal(0, player, world, null, stack, x, y, z, face);
+    }
+
+    private int onBlockInteractInternal(
+        int defId, Object player, Object world, Object stateHint, Object stack, int x, int y, int z, int face
+    ) {
         if (world != null) {
             ensureHandles(world.getClass().getClassLoader());
         } else if (player != null) {
@@ -5178,6 +5263,9 @@ public final class MinecraftAdapter17 implements
         int validFace = (face >= 0 && face <= 5) ? face : -1;
         boolean sneaking = isSneaking(player);
         Object blockObj = readBlockAt(world, x, y, z);
+        if (blockObj == null) {
+            blockObj = stateHint;
+        }
 
         syncHeldItem(player, stack);
         OffHeapRegion frame = rt.hostFrame();
@@ -5192,20 +5280,47 @@ public final class MinecraftAdapter17 implements
             frame.putInt(HostAbi.HF_OUT_FLAGS, prevOut & ~cancelMask);
         }
 
-        int out = rt.onBlockEvent(
-            isClient,
-            false,
-            WorldEventGate.EV_BLOCK_INTERACT,
-            readEntityId(player),
-            readWorldDimId(world),
-            x,
-            y,
-            z,
-            validFace >= 0 ? validFace : 0,
-            blockObj,
-            0,
-            sneaking,
-            stack);
+        int effectiveDefId = defId;
+        if (effectiveDefId == 0 && blockObj != null) {
+            WorldEventGate.DefIdResolver resolver = rt.blockDefIdResolver();
+            if (resolver != null) {
+                effectiveDefId = resolver.resolveDefId(blockObj);
+            }
+            if (effectiveDefId == 0) {
+                effectiveDefId = lookupBlockDefId(blockObj);
+            }
+        }
+        int out;
+        if (effectiveDefId > 0) {
+            out = rt.onBlockEvent(
+                isClient,
+                false,
+                WorldEventGate.EV_BLOCK_INTERACT,
+                readEntityId(player),
+                readWorldDimId(world),
+                WorldEventGate.packBlockPos(x, y, z),
+                validFace >= 0 ? validFace : 0,
+                effectiveDefId,
+                0,
+                0,
+                sneaking,
+                stack);
+        } else {
+            out = rt.onBlockEvent(
+                isClient,
+                false,
+                WorldEventGate.EV_BLOCK_INTERACT,
+                readEntityId(player),
+                readWorldDimId(world),
+                x,
+                y,
+                z,
+                validFace >= 0 ? validFace : 0,
+                blockObj,
+                0,
+                sneaking,
+                stack);
+        }
 
         int postOut = frame.getInt(HostAbi.HF_OUT_FLAGS);
         int frameCancel = postOut & cancelMask;
@@ -5225,14 +5340,14 @@ public final class MinecraftAdapter17 implements
     ) {
         int[] xyz = unpackPosArg(pos);
         int face = (hit instanceof Integer) ? ((Integer) hit).intValue() : -1;
-        return onBlockInteract(player, level, stack, xyz[0], xyz[1], xyz[2], face);
+        return onBlockInteractInternal(defId, player, level, state, stack, xyz[0], xyz[1], xyz[2], face);
     }
 
     @Override
     public int onBlockUse(int defId, Object state, Object level, Object pos, Object player, Object hit, int tag) {
         int[] xyz = unpackPosArg(pos);
         int face = (hit instanceof Integer) ? ((Integer) hit).intValue() : -1;
-        return onBlockInteract(player, level, null, xyz[0], xyz[1], xyz[2], face);
+        return onBlockInteractInternal(defId, player, level, state, null, xyz[0], xyz[1], xyz[2], face);
     }
 
     @Override
@@ -5933,6 +6048,7 @@ public final class MinecraftAdapter17 implements
         try {
             onRegisterBlocks(cl);
             onRegisterItems(cl);
+            registerLegacyEntitiesAndEffectsIfNeeded(cl);
         } finally {
             inRegisterContentBatch = prevBatch;
         }
@@ -6336,12 +6452,93 @@ public final class MinecraftAdapter17 implements
         syncVirtualPackNamespaces();
         indexVanillaItemRegistry();
         registerMrcpRecipesFromClot();
+        registerLegacyEntitiesAndEffectsIfNeeded(use);
         if (rt.isDedicatedServer() && !rt.isInitialized() && rt.backend().isBound()) {
             ensureDedicatedServerInitialized(serverRef);
         }
         applyServerOut(rt.dispatchIfActive(HostAbi.HOOK_REGISTER_CONTENT));
         if (!inRegisterContentBatch && creativeTabsDirty) {
             populateCreativeTabs(use);
+        }
+    }
+
+    private synchronized void registerLegacyEntitiesAndEffectsIfNeeded(ClassLoader cl) {
+        List<byte[]> mcnts = ensureAllContentDefsLoaded();
+        long curHash = lastLoadedMcntHash;
+        if (legacyEntitiesRegistered && curHash == lastLegacyMcntHash) {
+            return;
+        }
+        List<ProxyEntityFactory.EntityDef> entities =
+            HostCoreRuntime.mergeMcntEntities(mcnts, diag, "MC17_MCNT_ENT_ERR");
+        List<ProxyEntityFactory.EffectDef> effects =
+            HostCoreRuntime.mergeMcntEffectsInRuntimeOrder(mcnts, diag, "MC17_MCNT_EFF_ERR");
+        List<ProxyEntityFactory.EnchantmentDef> enchants =
+            HostCoreRuntime.mergeMcntEnchantments(mcnts, diag, "MC17_MCNT_ENCH_ERR");
+        if (entities.isEmpty() && effects.isEmpty() && enchants.isEmpty()) {
+            if (customEffectsFromMcnt) {
+                registeredEffectsByWireId.clear();
+                customEffectsFromMcnt = false;
+            }
+            legacyEntitiesRegistered = true;
+            lastLegacyMcntHash = curHash;
+            return;
+        }
+        SymbolTable sym = rt.symbolTable();
+        if (sym == null) {
+            return;
+        }
+        ClassLoader use = loader != null ? loader : (cl != null ? cl : MinecraftAdapter17.class.getClassLoader());
+        ProxyEntityFactory.Legacy17Registration reg =
+            ProxyEntityFactory.registerLegacy17(sym, use, entities, effects, enchants);
+        if (!effects.isEmpty()) {
+            Map<String, Object> byId = HostCoreRuntime.indexRegisteredEffectsById();
+            registeredEffectsByWireId.clear();
+            for (int i = 0; i < effects.size(); i++) {
+                ProxyEntityFactory.EffectDef def = effects.get(i);
+                if (def == null) {
+                    continue;
+                }
+                int wireId = ProxyEntityFactory.EFFECT_WIRE_ID_BASE + i;
+                if (wireId > ProxyEntityFactory.EFFECT_WIRE_ID_MAX) {
+                    break;
+                }
+                String norm = HostCoreRuntime.normalizeContentId(def.id);
+                Object eff = norm != null ? byId.get(norm) : null;
+                if (eff != null) {
+                    registeredEffectsByWireId.put(Integer.valueOf(wireId), eff);
+                }
+            }
+            customEffectsFromMcnt = true;
+        } else if (customEffectsFromMcnt) {
+            registeredEffectsByWireId.clear();
+            customEffectsFromMcnt = false;
+        }
+        legacyEntitiesRegistered = true;
+        lastLegacyMcntHash = curHash;
+        if (reg.entityCount > 0 || reg.effectCount > 0 || reg.enchantmentCount > 0) {
+            diag.info("MC17_LEGACY_CONTENT_REGISTERED",
+                "Registered legacy content: entities=" + reg.entityCount
+                    + " effects=" + reg.effectCount + " enchantments=" + reg.enchantmentCount);
+        }
+    }
+
+    private synchronized void registerLegacyEntityRenderersIfNeeded(ClassLoader cl) {
+        if (legacyEntityRenderersRegistered || rt.isDedicatedServer()) {
+            return;
+        }
+        ProxyEntityFactory.RegisteredEntity[] ents = ProxyEntityFactory.registeredEntities();
+        if (ents.length == 0) {
+            return;
+        }
+        SymbolTable sym = rt.symbolTable();
+        if (sym == null) {
+            return;
+        }
+        ClassLoader use = loader != null ? loader : (cl != null ? cl : MinecraftAdapter17.class.getClassLoader());
+        int added = ProxyEntityFactory.registerNoopClientRenderers17(sym, use, Arrays.asList(ents));
+        legacyEntityRenderersRegistered = true;
+        if (added > 0) {
+            diag.info("MC17_ENTITY_RENDERERS_REGISTERED", "Registered legacy noop entity renderers: count=" + added);
         }
     }
 
@@ -7931,21 +8128,36 @@ public final class MinecraftAdapter17 implements
             }
         }
         if (effectId >= ProxyEntityFactory.EFFECT_WIRE_ID_BASE) {
-            Object custom = registeredEffectsByWireId.get(Integer.valueOf(effectId));
+            Object custom;
+            if (customEffectsFromMcnt) {
+                custom = registeredEffectsByWireId.get(Integer.valueOf(effectId));
+            } else {
+                custom = ProxyEntityFactory.registeredEffect(effectId);
+                if (custom == null) {
+                    custom = registeredEffectsByWireId.get(Integer.valueOf(effectId));
+                }
+            }
+            if (custom != null && sh.clsPotion != null && !sh.clsPotion.isInstance(custom)) {
+                custom = null;
+            }
             if (custom != null) {
+                Object potion = sh.clsPotion != null ? sh.clsPotion.cast(custom) : custom;
                 if (sh.potionIdField != null) {
-                    int pid = readIntField(sh.potionIdField, custom, -1);
+                    int pid = readIntField(sh.potionIdField, potion, -1);
                     if (pid > 0) {
                         return pid;
                     }
                 }
                 if (potionTypes != null) {
                     for (int i = 0; i < potionTypes.length; i++) {
-                        if (potionTypes[i] == custom) {
+                        if (potionTypes[i] == potion) {
                             return i;
                         }
                     }
                 }
+            }
+            if (customEffectsFromMcnt) {
+                return -1;
             }
             int slot = ProxyEntityFactory.POTION_17_MIN_SLOT + (effectId - ProxyEntityFactory.EFFECT_WIRE_ID_BASE);
             if (potionTypes != null
@@ -8327,17 +8539,11 @@ public final class MinecraftAdapter17 implements
         if (cached != null) {
             return cached.intValue();
         }
-        try {
-            Field f = blockObj.getClass().getField("marrowDefId");
-            int id = f.getInt(blockObj);
+        int id = HostCoreRuntime.readProxyDefIdField(blockObj);
+        if (id != 0) {
             blockObjToDefId.put(blockObj, Integer.valueOf(id));
-            return id;
-        } catch (NoSuchFieldException notProxy) {
-            return 0;
-        } catch (IllegalAccessException e) {
-            diag.warn("MC17_PROXY_DEFID_ACCESS", "Cannot read marrowDefId on " + blockObj.getClass().getName());
-            return 0;
         }
+        return id;
     }
 
     private int readWorldDimId(Object world) {
@@ -8966,7 +9172,7 @@ public final class MinecraftAdapter17 implements
         final MethodHandles.Lookup lookup = MethodHandles.lookup();
 
         Class<?> clsBlock, clsItemBlock, clsItemStack, clsMaterial, clsArmorMaterial;
-        Class<?> clsEntity, clsEntityLiving, clsTileEntity, clsIInventory, clsISidedInventory, clsISaveHandler;
+        Class<?> clsEntity, clsEntityLiving, clsEntityRenderer, clsPotion, clsTileEntity, clsIInventory, clsISidedInventory, clsISaveHandler;
         Class<?> clsIResourcePack, clsReloadListener, clsResourceLocation, clsMetadataSerializer;
         Object matRock, matGlass, matWater, matLava, tabBlock, tabMisc, tabTools, tabCombat;
 
@@ -9007,6 +9213,8 @@ public final class MinecraftAdapter17 implements
         MethodHandle worldProvider, providerDimId, providerHasNoSky, worldIsRemote;
         MethodHandle worldGetBlock, worldSetBlock, worldGetTime, worldGetRain, worldGetThunder, worldLastLightningBolt;
         MethodHandle worldGetCelestialAngleRad, worldGetCelestialAngle;
+        MethodHandle worldGetSkyColor, worldGetFogColor;
+        MethodHandle vec3X, vec3Y, vec3Z;
         MethodHandle worldGetTileEntity, worldGetChunkFromChunkCoords, worldGetEntityById, worldLoadedEntityList;
         MethodHandle worldGetSaveHandler, worldSaveHandlerField, saveHandlerGetWorldDir;
         MethodHandle chunkWorldObj, chunkX, chunkZ, chunkGetStorageArrays, chunkStorageArrays;
@@ -9076,6 +9284,8 @@ public final class MinecraftAdapter17 implements
             clsArmorMaterial = loadMappedOrFallbackClass(cl, MC_ITEM_ARMOR_MATERIAL, isyms.armorMaterial17);
             clsEntity = loadMappedClass(cl, MC_ENTITY, false);
             clsEntityLiving = loadMappedClass(cl, MC_ENTITY_LIVING, false);
+            clsEntityRenderer = loadMappedClass(cl, MC_ENTITY_RENDERER, false);
+            clsPotion = loadMappedClass(cl, MC_POTION, false);
             clsTileEntity = loadMappedClass(cl, MC_TILE_ENTITY, false);
             clsIInventory = loadMappedClass(cl, MC_IINVENTORY, false);
             clsISidedInventory = loadMappedOrFallbackClass(cl, MC_ISIDED_INVENTORY, bsyms.sidedInventory17);
@@ -9250,6 +9460,11 @@ public final class MinecraftAdapter17 implements
             worldLastLightningBolt = fieldGet(cl, MC_WORLD, "lastLightningBolt", false);
             worldGetCelestialAngleRad = method(cl, MC_WORLD, "getCelestialAngleRadians", "(F)F", false);
             worldGetCelestialAngle = method(cl, MC_WORLD, "getCelestialAngle", "(F)F", false);
+            worldGetSkyColor = method(cl, MC_WORLD, "getSkyColor", "(L" + MC_ENTITY + ";F)L" + MC_VEC3 + ";", false);
+            worldGetFogColor = method(cl, MC_WORLD, "getFogColor", "(F)L" + MC_VEC3 + ";", false);
+            vec3X = fieldGet(cl, MC_VEC3, "xCoord", false);
+            vec3Y = fieldGet(cl, MC_VEC3, "yCoord", false);
+            vec3Z = fieldGet(cl, MC_VEC3, "zCoord", false);
             worldGetTileEntity = method(cl, MC_WORLD, "getTileEntity", "(III)L" + MC_TILE_ENTITY + ";", false);
             worldGetChunkFromChunkCoords = method(
                 cl, MC_WORLD, "getChunkFromChunkCoords", "(II)L" + MC_CHUNK + ";", false);
@@ -9383,9 +9598,20 @@ public final class MinecraftAdapter17 implements
             livingIsPotionActive = method(cl, MC_ENTITY_LIVING, "isPotionActive", "(L" + MC_POTION + ";)Z", false);
             livingGetActivePotionEffect = method(
                 cl, MC_ENTITY_LIVING, "getActivePotionEffect", "(L" + MC_POTION + ";)L" + MC_POTION_EFFECT + ";", false);
-            livingAddPotionEffect = method(
+            MethodHandle addPe = method(
                 cl, MC_ENTITY_LIVING, "addPotionEffect", "(L" + MC_POTION_EFFECT + ";)V", false);
-            livingRemovePotionEffect = method(cl, MC_ENTITY_LIVING, "removePotionEffect", "(I)V", false);
+            MethodHandle remPe = method(cl, MC_ENTITY_LIVING, "removePotionEffect", "(I)V", false);
+            if ((addPe == null || remPe == null) && clsEntityLiving != null) {
+                Class<?> clsPe = loadMappedClass(cl, MC_POTION_EFFECT, false);
+                if (addPe == null && clsPe != null) {
+                    addPe = findUniquePublicMethodBySig(clsEntityLiving, false, void.class, clsPe);
+                }
+                if (remPe == null) {
+                    remPe = findRemovePotionEffectMethod(clsEntityLiving, clsPe);
+                }
+            }
+            livingAddPotionEffect = addPe;
+            livingRemovePotionEffect = remPe;
             potionEffectGetDuration = method(cl, MC_POTION_EFFECT, "getDuration", "()I", false);
             potionEffectCtor4 = ctor(cl, MC_POTION_EFFECT, "(IIIZ)V");
             potionEffectCtor3 = ctor(cl, MC_POTION_EFFECT, "(III)V");
@@ -9613,6 +9839,203 @@ public final class MinecraftAdapter17 implements
             } catch (IllegalAccessException | SecurityException e) {
                 logMiss(ownerCls.getName() + "." + found.getName(), e.toString());
                 return null;
+            }
+        }
+
+        private MethodHandle findUniquePublicMethodBySig(
+            Class<?> ownerCls, boolean isStatic, Class<?> retType, Class<?>... params
+        ) {
+            Method found = null;
+            int count = 0;
+            Method[] ms = ownerCls.getDeclaredMethods();
+            for (int i = 0; i < ms.length; i++) {
+                Method m = ms[i];
+                int mod = m.getModifiers();
+                if (!m.isSynthetic() && !m.isBridge()
+                    && Modifier.isPublic(mod)
+                    && Modifier.isStatic(mod) == isStatic
+                    && m.getReturnType() == retType
+                    && Arrays.equals(m.getParameterTypes(), params)) {
+                    found = m;
+                    count++;
+                }
+            }
+            if (count != 1 || found == null) {
+                return null;
+            }
+            try {
+                found.setAccessible(true);
+                return lookup.unreflect(found);
+            } catch (IllegalAccessException | SecurityException e) {
+                logMiss(ownerCls.getName() + "." + found.getName(), e.toString());
+                return null;
+            }
+        }
+
+        private MethodHandle findRemovePotionEffectMethod(Class<?> ownerCls, Class<?> clsPotionEffect) {
+            List<Method> cands = new ArrayList<Method>();
+            Method[] ms = ownerCls.getDeclaredMethods();
+            for (int i = 0; i < ms.length; i++) {
+                Method m = ms[i];
+                int mod = m.getModifiers();
+                if (!m.isSynthetic() && !m.isBridge()
+                    && Modifier.isPublic(mod) && !Modifier.isStatic(mod) && !Modifier.isFinal(mod)
+                    && m.getReturnType() == void.class) {
+                    Class<?>[] ps = m.getParameterTypes();
+                    if (ps.length == 1 && ps[0] == int.class) {
+                        cands.add(m);
+                    }
+                }
+            }
+            if (cands.isEmpty()) {
+                return null;
+            }
+            Method chosen = null;
+            if (cands.size() == 1) {
+                chosen = cands.get(0);
+            } else if (clsPotionEffect != null) {
+                Set<String> names = new HashSet<String>(cands.size() * 2);
+                for (int i = 0; i < cands.size(); i++) {
+                    names.add(cands.get(i).getName());
+                }
+                String matchName = findUniqueIntVoidMethodCastingClass(
+                    ownerCls, names, clsPotionEffect.getName().replace('.', '/'));
+                if (matchName != null) {
+                    for (int i = 0; i < cands.size(); i++) {
+                        if (matchName.equals(cands.get(i).getName())) {
+                            chosen = cands.get(i);
+                            break;
+                        }
+                    }
+                }
+            }
+            if (chosen == null) {
+                return null;
+            }
+            try {
+                chosen.setAccessible(true);
+                return lookup.unreflect(chosen);
+            } catch (IllegalAccessException | SecurityException e) {
+                logMiss(ownerCls.getName() + "." + chosen.getName(), e.toString());
+                return null;
+            }
+        }
+
+        private String findUniqueIntVoidMethodCastingClass(
+            Class<?> ownerCls, Set<String> candidateNames, String targetInternalName
+        ) {
+            ClassLoader cl = ownerCls.getClassLoader();
+            String resName = ownerCls.getName().replace('.', '/') + ".class";
+            InputStream in = cl != null ? cl.getResourceAsStream(resName) : ClassLoader.getSystemResourceAsStream(resName);
+            if (in == null) {
+                return null;
+            }
+            try {
+                ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                byte[] buf = new byte[4096];
+                int n;
+                while ((n = in.read(buf)) >= 0) {
+                    bos.write(buf, 0, n);
+                }
+                byte[] cf = bos.toByteArray();
+                DataInputStream dis = new DataInputStream(new ByteArrayInputStream(cf));
+                if (dis.readInt() != 0xCAFEBABE) {
+                    return null;
+                }
+                dis.readUnsignedShort();
+                dis.readUnsignedShort();
+                int cpCount = dis.readUnsignedShort();
+                String[] utf8 = new String[cpCount];
+                int[] classNameIdx = new int[cpCount];
+                for (int i = 1; i < cpCount; i++) {
+                    int tag = dis.readUnsignedByte();
+                    switch (tag) {
+                        case 1: utf8[i] = dis.readUTF(); break;
+                        case 3: case 4: dis.readInt(); break;
+                        case 5: case 6: dis.readLong(); i++; break;
+                        case 7: classNameIdx[i] = dis.readUnsignedShort(); break;
+                        case 8: case 16: case 19: case 20: dis.readUnsignedShort(); break;
+                        case 9: case 10: case 11: case 12: case 17: case 18: dis.readInt(); break;
+                        case 15: dis.readUnsignedByte(); dis.readUnsignedShort(); break;
+                        default: return null;
+                    }
+                }
+                dis.readUnsignedShort();
+                dis.readUnsignedShort();
+                dis.readUnsignedShort();
+                int ifaces = dis.readUnsignedShort();
+                for (int i = 0; i < ifaces; i++) {
+                    dis.readUnsignedShort();
+                }
+                int fields = dis.readUnsignedShort();
+                for (int i = 0; i < fields; i++) {
+                    dis.readUnsignedShort();
+                    dis.readUnsignedShort();
+                    dis.readUnsignedShort();
+                    int ac = dis.readUnsignedShort();
+                    for (int a = 0; a < ac; a++) {
+                        dis.readUnsignedShort();
+                        int len = dis.readInt();
+                        dis.skipBytes(len);
+                    }
+                }
+                int methods = dis.readUnsignedShort();
+                String matched = null;
+                int matchCount = 0;
+                for (int i = 0; i < methods; i++) {
+                    dis.readUnsignedShort();
+                    int nameIdx = dis.readUnsignedShort();
+                    int descIdx = dis.readUnsignedShort();
+                    int ac = dis.readUnsignedShort();
+                    String mName = (nameIdx > 0 && nameIdx < cpCount) ? utf8[nameIdx] : null;
+                    String mDesc = (descIdx > 0 && descIdx < cpCount) ? utf8[descIdx] : null;
+                    boolean isCand = mName != null && candidateNames.contains(mName) && "(I)V".equals(mDesc);
+                    boolean castsTarget = false;
+                    for (int a = 0; a < ac; a++) {
+                        int anIdx = dis.readUnsignedShort();
+                        int len = dis.readInt();
+                        String aName = (anIdx > 0 && anIdx < cpCount) ? utf8[anIdx] : null;
+                        if (isCand && "Code".equals(aName) && len >= 12) {
+                            dis.readUnsignedShort();
+                            dis.readUnsignedShort();
+                            int codeLen = dis.readInt();
+                            if (codeLen >= 0 && codeLen <= len - 8) {
+                                byte[] code = new byte[codeLen];
+                                dis.readFully(code);
+                                for (int pc = 0; pc + 2 < code.length; pc++) {
+                                    if ((code[pc] & 0xFF) == 0xC0) {
+                                        int cIdx = ((code[pc + 1] & 0xFF) << 8) | (code[pc + 2] & 0xFF);
+                                        if (cIdx > 0 && cIdx < cpCount) {
+                                            int uIdx = classNameIdx[cIdx];
+                                            if (uIdx > 0 && uIdx < cpCount && targetInternalName.equals(utf8[uIdx])) {
+                                                castsTarget = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                dis.skipBytes(len - 8 - codeLen);
+                            } else {
+                                dis.skipBytes(len - 8);
+                            }
+                        } else {
+                            dis.skipBytes(len);
+                        }
+                    }
+                    if (castsTarget) {
+                        matched = mName;
+                        matchCount++;
+                    }
+                }
+                return matchCount == 1 ? matched : null;
+            } catch (IOException e) {
+                logMiss(ownerCls.getName() + ".removePotionEffect", e.toString());
+                return null;
+            } finally {
+                try {
+                    in.close();
+                } catch (IOException e) {
+                    logMiss(ownerCls.getName() + ".close", e.toString());
+                }
             }
         }
 

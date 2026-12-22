@@ -64,6 +64,7 @@ public final class HostCoreRuntimeTest {
             testV20ProductionFixes(tmp);
             testV29VesselShaderUniformsRenderDistAndMrcpAtomic(tmp);
             testV46StageFbosGeomDrawnCommandExecAndInPlaceRebind(tmp);
+            testV60ShaderEnvColorsRenderTypeAndEffectHelpers(tmp);
             System.out.println("[HostCoreRuntimeTest] PASS (" + passed + " checks)");
         } finally {
             deleteRecursive(tmp);
@@ -1642,6 +1643,11 @@ public final class HostCoreRuntimeTest {
         passed++;
     }
 
+    private static void checkEq(float expected, float actual, String msg) {
+        if (Float.compare(expected, actual) != 0) throw new AssertionError("FAIL: " + msg + " expected=" + expected + " actual=" + actual);
+        passed++;
+    }
+
     private static void checkEq(long expected, long actual, String msg) {
         if (expected != actual) throw new AssertionError("FAIL: " + msg + " expected=" + expected + " actual=" + actual);
         passed++;
@@ -3119,16 +3125,28 @@ public final class HostCoreRuntimeTest {
             checkEq("1", b.configs.get(HostCoreRuntime.CFG_BLOODSTREAM_GEOM_DRAWN), "v46: geom_drawn=1 after one draw");
             rt.onShaderFrameEnd();
 
+            // Non-draw-scoped G-buffer frames skip redundant "0" when undrawn (runtime resets flag each frame)
+            // and report "1" once a G-buffer stage redirects a draw program into a cleared G-buffer.
             b.configs.remove(HostCoreRuntime.CFG_BLOODSTREAM_GEOM_DRAWN);
             rt.gbufferBridge().setDrawScopedSwap(false);
             rt.onFrameBegin(null);
             rt.onShaderFrameBegin(addr);
             rt.onWorldPost();
             check(!b.configs.containsKey(HostCoreRuntime.CFG_BLOODSTREAM_GEOM_DRAWN),
-                "v46: geom_drawn not emitted when draw-scoped swap is off");
+                "v46: geom_drawn omitted when draw-scoped swap is off and zero draws");
             rt.onShaderFrameEnd();
 
-            // Disable shaders clears stage FBOs.
+            rt.onFrameBegin(null);
+            rt.onShaderFrameBegin(addr);
+            rt.onShaderGbufferStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+            rt.gbufferBridge().interceptUseProgram(99);
+            rt.onShaderGbufferStage(ShaderGbufferBridge.STAGE_NONE);
+            rt.onWorldPost();
+            checkEq("1", b.configs.get(HostCoreRuntime.CFG_BLOODSTREAM_GEOM_DRAWN),
+                "v46: geom_drawn=1 when draw-scoped swap is off after redirected program");
+            rt.onShaderFrameEnd();
+
+            // Disable shaders clears stage FBOs and omits geom_drawn on onWorldPost.
             checkEq(42, rt.gbufferBridge().getStageFbo(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN), "v46: terrain FBO active before disable");
             b.shaderStateResponse = null;
             rt.onFrameBegin(null);
@@ -3136,6 +3154,10 @@ public final class HostCoreRuntimeTest {
             check(!rt.gbufferBridge().isEnabled(), "v46: gbufferBridge disabled");
             checkEq(0, rt.gbufferBridge().getStageFbo(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN), "v46: disable clears terrain FBO");
             checkEq(0, rt.gbufferBridge().getStageFbo(ShaderGbufferBridge.STAGE_GBUFFERS_WATER), "v46: disable clears water FBO");
+            b.configs.remove(HostCoreRuntime.CFG_BLOODSTREAM_GEOM_DRAWN);
+            rt.onWorldPost();
+            check(!b.configs.containsKey(HostCoreRuntime.CFG_BLOODSTREAM_GEOM_DRAWN),
+                "v46: geom_drawn omitted when gbufferBridge is disabled");
             rt.onShaderFrameEnd();
         } finally {
             rt.shutdown();
@@ -3303,6 +3325,215 @@ public final class HostCoreRuntimeTest {
                 "v46: OFFHEAP_REBOUND not logged when no region was replaced");
         } finally {
             rtIp.shutdown();
+        }
+    }
+
+    private static byte[] buildMcntWithEffects(String[] ids, long[] hashes) {
+        ByteArrayOutputStream pool = new ByteArrayOutputStream();
+        int[] offs = new int[ids.length];
+        int[] lens = new int[ids.length];
+        for (int i = 0; i < ids.length; i++) {
+            byte[] b = ids[i].getBytes(StandardCharsets.UTF_8);
+            offs[i] = pool.size();
+            lens[i] = b.length;
+            pool.write(b, 0, b.length);
+        }
+        byte[] poolBytes = pool.toByteArray();
+        int poolOff = ProxyEntityFactory.MCNT_HEADER_AND_DIR_BYTES;
+        int effOff = poolOff + poolBytes.length;
+        int total = effOff + ids.length * ProxyEntityFactory.STRIDE_EFFECT;
+        byte[] raw = new byte[total];
+        Xxh64.putLe32(raw, 0, ProxyEntityFactory.MCNT_MAGIC);
+        Xxh64.putLe32(raw, 4, ProxyEntityFactory.MCNT_VERSION);
+        Xxh64.putLe32(raw, 12, ProxyEntityFactory.MCNT_TABLE_COUNT);
+        HostCoreRuntime.putLe64(raw, 16, total);
+        Xxh64.putLe32(raw, 24, poolOff);
+        Xxh64.putLe32(raw, 28, poolBytes.length);
+        int dirBase = ProxyEntityFactory.MCNT_HEADER_BYTES
+            + ProxyEntityFactory.TBL_EFFECT * ProxyEntityFactory.MCNT_DIR_ENTRY_BYTES;
+        Xxh64.putLe32(raw, dirBase, effOff);
+        Xxh64.putLe32(raw, dirBase + 4, ids.length);
+        Xxh64.putLe32(raw, dirBase + 8, ProxyEntityFactory.STRIDE_EFFECT);
+        System.arraycopy(poolBytes, 0, raw, poolOff, poolBytes.length);
+        for (int i = 0; i < ids.length; i++) {
+            int at = effOff + i * ProxyEntityFactory.STRIDE_EFFECT;
+            HostCoreRuntime.putLe64(raw, at, hashes[i]);
+            Xxh64.putLe32(raw, at + 8, offs[i]);
+            Xxh64.putLe32(raw, at + 12, lens[i]);
+            Xxh64.putLe32(raw, at + 16, 0xFF3366FF);
+            raw[at + 20] = 0;
+            raw[at + 21] = 0;
+            Xxh64.putLe32(raw, at + 24, 20);
+        }
+        return raw;
+    }
+
+    private static void testV60ShaderEnvColorsRenderTypeAndEffectHelpers(Path tmp) throws Exception {
+        MockBackend b = new MockBackend();
+        HostCoreRuntime rt = new HostCoreRuntime(b, tmp.resolve("v60-shader"), HostAbi.MC_1_21_1, true, false, false);
+        try {
+            StubGl gl = new StubGl();
+            rt.setGbufferGlCallbacksForTest(gl);
+            rt.init(0L);
+            ShaderGbufferBridge.ShaderFrameUniforms u = rt.gbufferBridge().getUniforms();
+
+            // Inactive: setShaderEnvironmentColors leaves existing values untouched.
+            u.fogColor[0] = 0.11f; u.fogColor[1] = 0.22f; u.fogColor[2] = 0.33f;
+            u.skyColor[0] = 0.44f; u.skyColor[1] = 0.55f; u.skyColor[2] = 0.66f;
+            u.fogStart = 12.0f; u.fogEnd = 64.0f;
+            rt.setShaderEnvironmentColors(0.9f, 0.8f, 0.7f, 0.1f, 0.2f, 0.3f, 5.0f, 20.0f);
+            checkEq(0.11f, u.fogColor[0], "v60: inactive fogR untouched");
+            checkEq(0.55f, u.skyColor[1], "v60: inactive skyG untouched");
+            checkEq(12.0f, u.fogStart, "v60: inactive fogStart untouched");
+            checkEq(64.0f, u.fogEnd, "v60: inactive fogEnd untouched");
+
+            // Even with a disabled NativeShaderBridge instance, still inactive.
+            NativeShaderBridge nsb = rt.nativeShaderBridge();
+            rt.setShaderEnvironmentColors(0.9f, 0.8f, 0.7f, 0.1f, 0.2f, 0.3f, 5.0f, 20.0f);
+            checkEq(0.11f, u.fogColor[0], "v60: disabled nsb fogR untouched");
+
+            // Enable bridge and verify auto-population from HostFrame is NOT tripped by setShaderEnvironmentColors.
+            int[] progs = new int[ShaderGbufferBridge.STAGE_TABLE_SIZE];
+            progs[ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN] = 17;
+            progs[ShaderGbufferBridge.STAGE_GBUFFERS_WATER] = 19;
+            rt.gbufferBridge().setStagePrograms(progs);
+            rt.gbufferBridge().setEnabled(true);
+            OffHeapRegion hf = rt.hostFrame();
+            float[] mv1 = new float[] {
+                1.0f, 0.0f, 0.0f, 0.0f,
+                0.0f, 1.0f, 0.0f, 0.0f,
+                0.0f, 0.0f, 1.0f, 0.0f,
+                0.0f, -1.62f, 0.0f, 1.0f
+            };
+            float[] proj1 = new float[] {
+                1.0f, 0.0f, 0.0f, 0.0f,
+                0.0f, 1.732f, 0.0f, 0.0f,
+                0.0f, 0.0f, -1.001f, -1.0f,
+                0.0f, 0.0f, -0.1f, 0.0f
+            };
+            float[] proj2 = new float[] {
+                1.2f, 0.0f, 0.0f, 0.0f,
+                0.0f, 2.0f, 0.0f, 0.0f,
+                0.0f, 0.0f, -1.002f, -1.0f,
+                0.0f, 0.0f, -0.2f, 0.0f
+            };
+            for (int i = 0; i < 16; i++) {
+                hf.putFloat(HostAbi.HF_GBUFFER_MV + i * 4L, mv1[i]);
+                hf.putFloat(HostAbi.HF_GBUFFER_PROJ + i * 4L, proj1[i]);
+            }
+            check(nsb.pushUniforms(rt), "v60: initial nsb auto-populate push succeeds");
+            checkEq(1.0f, u.gbufferProjection[0], "v60: proj1 auto-populated");
+            rt.setShaderEnvironmentColors(0.2f, 0.4f, 0.8f, 0.1f, 0.5f, 0.9f, 15.0f, 96.0f);
+            checkEq(0.2f, u.fogColor[0], "v60: fogR set");
+            checkEq(0.4f, u.fogColor[1], "v60: fogG set");
+            checkEq(0.8f, u.fogColor[2], "v60: fogB set");
+            checkEq(0.1f, u.skyColor[0], "v60: skyR set");
+            checkEq(0.5f, u.skyColor[1], "v60: skyG set");
+            checkEq(0.9f, u.skyColor[2], "v60: skyB set");
+            checkEq(15.0f, u.fogStart, "v60: fogStart set");
+            checkEq(96.0f, u.fogEnd, "v60: fogEnd set");
+            // Update projection in HostFrame; nsb must still auto-populate (matrices were NOT marked caller-owned).
+            for (int i = 0; i < 16; i++) {
+                hf.putFloat(HostAbi.HF_GBUFFER_PROJ + i * 4L, proj2[i]);
+            }
+            check(nsb.pushUniforms(rt), "v60: nsb still auto-populates proj2 after setShaderEnvironmentColors");
+            checkEq(1.2f, u.gbufferProjection[0], "v60: proj2 auto-populated");
+
+            // syncShaderUniforms preserves explicit fogStart/fogEnd within the frame; onShaderFrameBegin resets it.
+            rt.renderFrameSync().setProjection(proj2);
+            rt.renderFrameSync().setModelView(mv1);
+            rt.renderFrameSync().setRenderDistanceBlocks(256.0f);
+            rt.setShaderEnvironmentColors(0.2f, 0.4f, 0.8f, 0.1f, 0.5f, 0.9f, -4.0f, 48.0f);
+            rt.syncShaderUniforms();
+            checkEq(-4.0f, u.fogStart, "v60: syncShaderUniforms preserves explicit fogStart");
+            checkEq(48.0f, u.fogEnd, "v60: syncShaderUniforms preserves explicit fogEnd");
+            rt.onShaderFrameBegin(hf.address());
+            checkEq(192.0f, u.fogStart, "v60: onShaderFrameBegin restores default fogStart=0.75*far");
+            checkEq(256.0f, u.fogEnd, "v60: onShaderFrameBegin restores default fogEnd=far");
+
+            // Clamp [0, 1] on colors and sanitize NaN/Infinity to 0.0f.
+            rt.setShaderEnvironmentColors(
+                Float.NaN, Float.POSITIVE_INFINITY, -0.5f,
+                2.5f, Float.NEGATIVE_INFINITY, 0.25f,
+                Float.NaN, Float.POSITIVE_INFINITY);
+            checkEq(0.0f, u.fogColor[0], "v60: NaN fogR -> 0");
+            checkEq(0.0f, u.fogColor[1], "v60: +Inf fogG -> 0");
+            checkEq(0.0f, u.fogColor[2], "v60: -0.5 fogB -> 0");
+            checkEq(1.0f, u.skyColor[0], "v60: 2.5 skyR -> 1");
+            checkEq(0.0f, u.skyColor[1], "v60: -Inf skyG -> 0");
+            checkEq(0.25f, u.skyColor[2], "v60: 0.25 skyB preserved");
+            checkEq(0.0f, u.fogStart, "v60: NaN fogStart -> 0");
+            checkEq(0.0f, u.fogEnd, "v60: +Inf fogEnd -> 0");
+
+            rt.onShaderFrameEnd();
+
+            // onGbufferRenderType sets defaultAlphaTestRef and renderStageForRenderType.
+            MarrowBridge.GbufferListener prevGb = MarrowBridge.gbufferListener;
+            rt.installIntoBridge();
+            rt.setGbufferShaderPrograms(true, progs, 10, 0, 1024, 0, 0, 0);
+            rt.onShaderFrameBegin(hf.address());
+            try {
+                rt.onShaderGbufferStage(ShaderGbufferBridge.STAGE_NONE);
+                MarrowBridge.onGbufferRenderType("cutout_mipped", true);
+                checkEq(0.5f, rt.gbufferBridge().getAlphaTestRef(), "v60: cutout_mipped alphaTestRef=0.5");
+                checkEq(ShaderGbufferBridge.MC_RENDER_STAGE_TERRAIN_CUTOUT_MIPPED,
+                    rt.gbufferBridge().getLayerRenderStage(), "v60: cutout_mipped renderStage=9");
+                MarrowBridge.onGbufferRenderType("cutout_mipped", false);
+
+                MarrowBridge.onGbufferRenderType("cutout", true);
+                checkEq(0.1f, rt.gbufferBridge().getAlphaTestRef(), "v60: cutout alphaTestRef=0.1");
+                checkEq(ShaderGbufferBridge.MC_RENDER_STAGE_TERRAIN_CUTOUT,
+                    rt.gbufferBridge().getLayerRenderStage(), "v60: cutout renderStage=10");
+                MarrowBridge.onGbufferRenderType("cutout", false);
+
+                MarrowBridge.onGbufferRenderType("tripwire", true);
+                checkEq(ShaderGbufferBridge.defaultAlphaTestRef("tripwire"),
+                    rt.gbufferBridge().getAlphaTestRef(), "v60: tripwire alphaTestRef matches defaultAlphaTestRef");
+                checkEq(ShaderGbufferBridge.MC_RENDER_STAGE_TRIPWIRE,
+                    rt.gbufferBridge().getLayerRenderStage(), "v60: tripwire renderStage=18");
+                MarrowBridge.onGbufferRenderType("tripwire", false);
+
+                MarrowBridge.onGbufferRenderType("solid", true);
+                checkEq(0.0f, rt.gbufferBridge().getAlphaTestRef(), "v60: solid alphaTestRef=0.0");
+                MarrowBridge.onGbufferRenderType("solid", false);
+            } finally {
+                MarrowBridge.setGbufferListener(prevGb);
+                rt.onShaderFrameEnd();
+            }
+
+            // Canonical vanilla effect ID translation rejects EFFECT_NONE and maps 1-based IDs.
+            check(HostCoreRuntime.canonicalVanillaEffectId(0) == null, "v60: EFFECT_NONE rejected");
+            check(HostCoreRuntime.canonicalVanillaEffectId(-1) == null, "v60: negative effect rejected");
+            check(HostCoreRuntime.canonicalVanillaEffectId(999) == null, "v60: unknown effect rejected");
+            checkEq("minecraft:speed", HostCoreRuntime.canonicalVanillaEffectId(1), "v60: 1 -> speed");
+            checkEq("minecraft:slowness", HostCoreRuntime.canonicalVanillaEffectId(2), "v60: 2 -> slowness");
+            checkEq("minecraft:haste", HostCoreRuntime.canonicalVanillaEffectId(3), "v60: 3 -> haste");
+            checkEq("minecraft:absorption", HostCoreRuntime.canonicalVanillaEffectId(22), "v60: 22 -> absorption");
+
+            // mergeMcntEffectsInRuntimeOrder: single pack preserves index order; multi-pack sorts unsigned & deduplicates.
+            byte[] pSingle = buildMcntWithEffects(
+                new String[] { "mod:hi", "mod:lo" },
+                new long[] { -1L, 5L });
+            List<ProxyEntityFactory.EffectDef> single =
+                HostCoreRuntime.mergeMcntEffectsInRuntimeOrder(Collections.singletonList(pSingle), rt.diagnostics(), "T");
+            checkEq(2, single.size(), "v60: single pack effect count");
+            checkEq("mod:hi", single.get(0).id, "v60: single pack keeps index 0");
+            checkEq("mod:lo", single.get(1).id, "v60: single pack keeps index 1");
+
+            byte[] pA = buildMcntWithEffects(
+                new String[] { "a:hi", "a:mid" },
+                new long[] { 0x8000_0000_0000_0001L, 10L });
+            byte[] pB = buildMcntWithEffects(
+                new String[] { "b:lo", "b:dup_mid" },
+                new long[] { 2L, 10L });
+            List<ProxyEntityFactory.EffectDef> multi =
+                HostCoreRuntime.mergeMcntEffectsInRuntimeOrder(Arrays.asList(pA, pB), rt.diagnostics(), "T");
+            checkEq(3, multi.size(), "v60: multi-pack deduplicated effect count");
+            checkEq("b:lo", multi.get(0).id, "v60: unsigned hash 2 first");
+            checkEq("a:mid", multi.get(1).id, "v60: unsigned hash 10 second (first pack kept)");
+            checkEq("a:hi", multi.get(2).id, "v60: unsigned hash 0x8000..01 last (not negative)");
+        } finally {
+            rt.shutdown();
         }
     }
 

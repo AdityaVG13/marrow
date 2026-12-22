@@ -10,6 +10,7 @@ import java.io.InputStream;
 import java.io.RandomAccessFile;
 import java.lang.invoke.MethodHandles;
 import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
@@ -29,12 +30,15 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Properties;
+import java.util.Set;
 import java.util.function.Supplier;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
@@ -319,6 +323,7 @@ public final class HostCoreRuntime {
     private volatile boolean pendingShaderDisableResetGl;
     private volatile boolean pendingShaderDisableClearFrame;
     private volatile boolean worldGbufferDispatchedThisFrame;
+    private volatile boolean explicitShaderFogRange;
     private volatile Runnable shaderDisableListener;
     private volatile ShadowPass121Hook shadowPass121Hook;
     private final SoundCommandQueue soundQueue;
@@ -696,6 +701,10 @@ public final class HostCoreRuntime {
     /** Sets the optional block defId resolver used by {@link WorldEventGate}. */
     public void setBlockDefIdResolver(WorldEventGate.DefIdResolver resolver) {
         this.blockDefIdResolver = resolver;
+    }
+
+    WorldEventGate.DefIdResolver blockDefIdResolver() {
+        return this.blockDefIdResolver;
     }
 
     /** Overrides per-item max stack size resolution for {@link PlayerInvSync} command validation. */
@@ -2973,8 +2982,14 @@ public final class HostCoreRuntime {
         flushRenderToHostFrame();
         if (gbufferBridge.isEnabled()) {
             syncShaderUniforms();
-            if (gbufferBridge.isDrawScopedSwap() && backend.isBound()) {
-                setConfig(CFG_BLOODSTREAM_GEOM_DRAWN, gbufferBridge.hasRenderedGbufferThisFrame() ? "1" : "0");
+            if (backend.isBound()) {
+                boolean drawScoped = gbufferBridge.isDrawScopedSwap();
+                boolean drawn = gbufferBridge.hasRenderedGbufferThisFrame()
+                    || (!drawScoped && gbufferBridge.isGeometryDrawnThisFrame()
+                        && (gbufferBridge.isGbufferClearedThisFrame() || gbufferBridge.getGbufferFbo() <= 0));
+                if (drawScoped || drawn) {
+                    setConfig(CFG_BLOODSTREAM_GEOM_DRAWN, drawn ? "1" : "0");
+                }
             }
         }
         int out = dispatchClientHookWithDimension(HostAbi.HOOK_WORLD_POST);
@@ -4531,6 +4546,75 @@ public final class HostCoreRuntime {
         syncGbufferInterceptActive();
     }
 
+    private boolean isShaderEnvironmentActive() {
+        if (shutdownDone) {
+            return false;
+        }
+        if (gbufferBridge.isEnabled()) {
+            return true;
+        }
+        NativeShaderBridge nsb = this.nativeShaderBridge;
+        return nsb != null && (nsb.isShaderEnabled() || nsb.shouldSuppressVanillaClouds());
+    }
+
+    private static float clampColor01(float v) {
+        if (!Float.isFinite(v) || v <= 0.0f) {
+            return 0.0f;
+        }
+        return v >= 1.0f ? 1.0f : v;
+    }
+
+    private static float sanitizeFiniteFloat(float v) {
+        if (!Float.isFinite(v) || v == 0.0f) {
+            return 0.0f;
+        }
+        return v;
+    }
+
+    /**
+     * Updates the shader {@code MSFU} environment colors ({@code fogColor}, {@code skyColor}) and
+     * fog distance bounds ({@code fogStart}, {@code fogEnd}) without touching model-view or
+     * projection matrices. Non-finite inputs are sanitized to {@code 0.0f} and RGB channels are
+     * clamped to {@code [0, 1]}. Leaves existing values untouched when shaders are inactive.
+     */
+    public void setShaderEnvironmentColors(
+        float fogR,
+        float fogG,
+        float fogB,
+        float skyR,
+        float skyG,
+        float skyB,
+        float fogStart,
+        float fogEnd
+    ) {
+        if (!isShaderEnvironmentActive()) {
+            return;
+        }
+        float fr = clampColor01(fogR);
+        float fg = clampColor01(fogG);
+        float fb = clampColor01(fogB);
+        float sr = clampColor01(skyR);
+        float sg = clampColor01(skyG);
+        float sb = clampColor01(skyB);
+        float fs = sanitizeFiniteFloat(fogStart);
+        float fe = sanitizeFiniteFloat(fogEnd);
+        synchronized (this) {
+            if (!isShaderEnvironmentActive()) {
+                return;
+            }
+            ShaderGbufferBridge.ShaderFrameUniforms u = gbufferBridge.getUniforms();
+            u.fogColor[0] = fr;
+            u.fogColor[1] = fg;
+            u.fogColor[2] = fb;
+            u.skyColor[0] = sr;
+            u.skyColor[1] = sg;
+            u.skyColor[2] = sb;
+            u.fogStart = fs;
+            u.fogEnd = fe;
+            this.explicitShaderFogRange = true;
+        }
+    }
+
     /**
      * Returns {@code true} when any shader pack is active, including composite-only packs where
      * {@link #shaderGbufferBridge()} remains disabled, and {@code false} when off or shut down.
@@ -4654,6 +4738,7 @@ public final class HostCoreRuntime {
             }
             this.shaderRenderThread = Thread.currentThread();
             this.worldGbufferDispatchedThisFrame = false;
+            this.explicitShaderFogRange = false;
             try {
                 if (frameAddr != 0L && hostFrame != null && hostFrame.address() == frameAddr) {
                     gbufferBridge.syncRenderDistanceFromHostFrame(hostFrame);
@@ -4776,6 +4861,10 @@ public final class HostCoreRuntime {
      * once per frame on the first G-buffer geometry stage when active and enabled. Fast no-op when disabled.
      */
     public void onShaderGbufferStage(int stage) {
+        onShaderGbufferStage(stage, -2);
+    }
+
+    private void onShaderGbufferStage(int stage, int layerRenderStage) {
         if (shutdownDone || !gbufferBridge.isEnabled()) {
             syncGbufferInterceptActive();
             return;
@@ -4794,7 +4883,11 @@ public final class HostCoreRuntime {
                     worldGbufferDispatchedThisFrame = true;
                     dispatch(HostAbi.HOOK_WORLD_GBUFFER);
                 }
-                gbufferBridge.beginStage(stage);
+                if (layerRenderStage >= -1) {
+                    gbufferBridge.beginStage(stage, layerRenderStage);
+                } else {
+                    gbufferBridge.beginStage(stage);
+                }
             }
         } finally {
             syncGbufferInterceptActive();
@@ -4818,7 +4911,19 @@ public final class HostCoreRuntime {
             }
             syncGbufferUniformsFromHostFrameLocked(0.0f);
             NativeShaderBridge nsb = this.nativeShaderBridge;
-            if (nsb != null && isPopulatedProjectionMatrix(gbufferBridge.getUniforms().gbufferProjection)) {
+            ShaderGbufferBridge.ShaderFrameUniforms u = gbufferBridge.getUniforms();
+            if (nsb != null && isPopulatedProjectionMatrix(u.gbufferProjection)) {
+                if (this.explicitShaderFogRange) {
+                    float savedStart = u.fogStart;
+                    float savedEnd = u.fogEnd;
+                    boolean pushed = nsb.pushUniforms(this);
+                    if (Float.compare(u.fogStart, savedStart) != 0 || Float.compare(u.fogEnd, savedEnd) != 0) {
+                        u.fogStart = savedStart;
+                        u.fogEnd = savedEnd;
+                        pushed = nsb.pushUniforms(gbufferBridge, backend) || pushed;
+                    }
+                    return pushed;
+                }
                 return nsb.pushUniforms(this);
             }
             return false;
@@ -4906,8 +5011,10 @@ public final class HostCoreRuntime {
         }
         if (Float.isFinite(far) && far > u.near) {
             u.far = far;
-            u.fogEnd = far;
-            u.fogStart = far * 0.75f;
+            if (!this.explicitShaderFogRange) {
+                u.fogEnd = far;
+                u.fogStart = far * 0.75f;
+            }
         }
 
         if (hasFrame) {
@@ -5086,6 +5193,7 @@ public final class HostCoreRuntime {
         this.pendingShaderDisableResetGl = false;
         this.pendingShaderDisableClearFrame = false;
         this.worldGbufferDispatchedThisFrame = false;
+        this.explicitShaderFogRange = false;
         this.shaderRenderThread = null;
         gbufferBridge.setEnabled(false);
         gbufferBridge.clearStagePrograms();
@@ -6928,8 +7036,292 @@ public final class HostCoreRuntime {
         }
     }
 
+    private static final String[] CANONICAL_VANILLA_EFFECTS = new String[] {
+        null,
+        "minecraft:speed",
+        "minecraft:slowness",
+        "minecraft:haste",
+        "minecraft:mining_fatigue",
+        "minecraft:strength",
+        "minecraft:instant_health",
+        "minecraft:instant_damage",
+        "minecraft:jump_boost",
+        "minecraft:nausea",
+        "minecraft:regeneration",
+        "minecraft:resistance",
+        "minecraft:fire_resistance",
+        "minecraft:water_breathing",
+        "minecraft:invisibility",
+        "minecraft:blindness",
+        "minecraft:night_vision",
+        "minecraft:hunger",
+        "minecraft:weakness",
+        "minecraft:poison",
+        "minecraft:wither",
+        "minecraft:health_boost",
+        "minecraft:absorption",
+        "minecraft:saturation",
+        "minecraft:glowing",
+        "minecraft:levitation",
+        "minecraft:luck",
+        "minecraft:unluck",
+        "minecraft:slow_falling",
+        "minecraft:conduit_power",
+        "minecraft:dolphins_grace",
+        "minecraft:bad_omen",
+        "minecraft:hero_of_the_village",
+        "minecraft:darkness"
+    };
+
+    /**
+     * Translates a canonical 1-based status effect ID from {@code combat.EFFECT_*} into its
+     * vanilla resource key (for example {@code 1 -> "minecraft:speed"}). Returns {@code null} for
+     * {@code EFFECT_NONE} ({@code 0}) and any unknown or out-of-range ID.
+     */
+    static String canonicalVanillaEffectId(int effectId) {
+        if (effectId <= 0 || effectId >= CANONICAL_VANILLA_EFFECTS.length) {
+            return null;
+        }
+        return CANONICAL_VANILLA_EFFECTS[effectId];
+    }
+
+    static boolean mcntTableNonEmpty(byte[] sec, int tableIdx) {
+        if (sec == null || tableIdx < 0 || tableIdx >= ProxyEntityFactory.MCNT_TABLE_COUNT
+            || sec.length < ProxyEntityFactory.MCNT_HEADER_AND_DIR_BYTES) {
+            return false;
+        }
+        int dirBase = ProxyEntityFactory.MCNT_HEADER_BYTES + tableIdx * ProxyEntityFactory.MCNT_DIR_ENTRY_BYTES;
+        return Xxh64.le32(sec, dirBase + 4) != 0;
+    }
+
+    static String normalizeContentId(String raw) {
+        if (raw == null) {
+            return null;
+        }
+        String trimmed = raw.trim().toLowerCase(Locale.ROOT);
+        if (trimmed.isEmpty()) {
+            return null;
+        }
+        return trimmed.indexOf(':') >= 0 ? trimmed : ("minecraft:" + trimmed);
+    }
+
+    static List<ProxyEntityFactory.EntityDef> mergeMcntEntities(
+        List<byte[]> validMcnts, HostDiagRing diag, String errCode
+    ) {
+        if (validMcnts == null || validMcnts.isEmpty()) {
+            return Collections.emptyList();
+        }
+        Map<String, ProxyEntityFactory.EntityDef> merged = new LinkedHashMap<String, ProxyEntityFactory.EntityDef>();
+        int offset = 0;
+        for (int i = 0; i < validMcnts.size(); i++) {
+            byte[] sec = validMcnts.get(i);
+            if (!mcntTableNonEmpty(sec, ProxyEntityFactory.TBL_ENTITY)) {
+                continue;
+            }
+            try {
+                ProxyEntityFactory.EntityDef[] part = ProxyEntityFactory.parseEntities(sec, offset);
+                for (int j = 0; j < part.length; j++) {
+                    ProxyEntityFactory.EntityDef d = part[j];
+                    if (d == null || d.id == null || d.id.isEmpty()) {
+                        continue;
+                    }
+                    String key = normalizeContentId(d.id);
+                    if (key == null) {
+                        key = d.id;
+                    }
+                    if (!merged.containsKey(key)) {
+                        merged.put(key, d);
+                    }
+                }
+                offset += part.length;
+            } catch (IllegalArgumentException e) {
+                if (diag != null) {
+                    diag.warn(errCode, "Invalid MCNT entity table: " + e.getMessage());
+                }
+            }
+        }
+        return merged.isEmpty()
+            ? Collections.<ProxyEntityFactory.EntityDef>emptyList()
+            : new ArrayList<ProxyEntityFactory.EntityDef>(merged.values());
+    }
+
+    static List<ProxyEntityFactory.EnchantmentDef> mergeMcntEnchantments(
+        List<byte[]> validMcnts, HostDiagRing diag, String errCode
+    ) {
+        if (validMcnts == null || validMcnts.isEmpty()) {
+            return Collections.emptyList();
+        }
+        Map<String, ProxyEntityFactory.EnchantmentDef> merged =
+            new LinkedHashMap<String, ProxyEntityFactory.EnchantmentDef>();
+        int offset = 0;
+        for (int i = 0; i < validMcnts.size(); i++) {
+            byte[] sec = validMcnts.get(i);
+            if (!mcntTableNonEmpty(sec, ProxyEntityFactory.TBL_ENCHANTMENT)) {
+                continue;
+            }
+            try {
+                ProxyEntityFactory.EnchantmentDef[] part = ProxyEntityFactory.parseEnchantments(sec, offset);
+                for (int j = 0; j < part.length; j++) {
+                    ProxyEntityFactory.EnchantmentDef d = part[j];
+                    if (d == null || d.id == null || d.id.isEmpty()) {
+                        continue;
+                    }
+                    String key = normalizeContentId(d.id);
+                    if (key == null) {
+                        key = d.id;
+                    }
+                    if (!merged.containsKey(key)) {
+                        merged.put(key, d);
+                    }
+                }
+                offset += part.length;
+            } catch (IllegalArgumentException e) {
+                if (diag != null) {
+                    diag.warn(errCode, "Invalid MCNT enchantment table: " + e.getMessage());
+                }
+            }
+        }
+        return merged.isEmpty()
+            ? Collections.<ProxyEntityFactory.EnchantmentDef>emptyList()
+            : new ArrayList<ProxyEntityFactory.EnchantmentDef>(merged.values());
+    }
+
+    /**
+     * Collects custom {@code TBL_EFFECT} entries across mounted {@code MCNT} sections in the exact
+     * order used by {@code rtw_resolve_mcnt_effect_id}: exact table index order when a single pack
+     * declares effects, or deduplicated unsigned {@code idHash} ascending order when multiple packs
+     * declare effects.
+     */
+    static List<ProxyEntityFactory.EffectDef> mergeMcntEffectsInRuntimeOrder(
+        List<byte[]> validMcnts, HostDiagRing diag, String errCode
+    ) {
+        if (validMcnts == null || validMcnts.isEmpty()) {
+            return Collections.emptyList();
+        }
+        int nonEmptyPacks = 0;
+        ProxyEntityFactory.EffectDef[] singlePack = null;
+        List<ProxyEntityFactory.EffectDef> all = null;
+        for (int i = 0; i < validMcnts.size(); i++) {
+            byte[] sec = validMcnts.get(i);
+            if (!mcntTableNonEmpty(sec, ProxyEntityFactory.TBL_EFFECT)) {
+                continue;
+            }
+            ProxyEntityFactory.EffectDef[] part;
+            try {
+                part = ProxyEntityFactory.parseEffects(sec, 0);
+            } catch (IllegalArgumentException e) {
+                if (diag != null) {
+                    diag.warn(errCode, "Invalid MCNT effect table: " + e.getMessage());
+                }
+                continue;
+            }
+            if (part.length == 0) {
+                continue;
+            }
+            nonEmptyPacks++;
+            if (nonEmptyPacks == 1) {
+                singlePack = part;
+            } else {
+                if (all == null) {
+                    all = new ArrayList<ProxyEntityFactory.EffectDef>(singlePack.length + part.length);
+                    for (int j = 0; j < singlePack.length; j++) {
+                        all.add(singlePack[j]);
+                    }
+                }
+                for (int j = 0; j < part.length; j++) {
+                    all.add(part[j]);
+                }
+            }
+        }
+        if (nonEmptyPacks == 0) {
+            return Collections.emptyList();
+        }
+        if (nonEmptyPacks == 1) {
+            List<ProxyEntityFactory.EffectDef> out =
+                new ArrayList<ProxyEntityFactory.EffectDef>(singlePack.length);
+            for (int i = 0; i < singlePack.length; i++) {
+                out.add(singlePack[i]);
+            }
+            return out;
+        }
+        Collections.sort(all, new Comparator<ProxyEntityFactory.EffectDef>() {
+            @Override
+            public int compare(ProxyEntityFactory.EffectDef a, ProxyEntityFactory.EffectDef b) {
+                if (a == null && b == null) {
+                    return 0;
+                }
+                if (a == null) {
+                    return 1;
+                }
+                if (b == null) {
+                    return -1;
+                }
+                return Long.compareUnsigned(a.idHash, b.idHash);
+            }
+        });
+        List<ProxyEntityFactory.EffectDef> deduped = new ArrayList<ProxyEntityFactory.EffectDef>(all.size());
+        Set<Long> seenHashes = new HashSet<Long>(all.size() * 2);
+        for (int i = 0; i < all.size(); i++) {
+            ProxyEntityFactory.EffectDef d = all.get(i);
+            if (d != null && seenHashes.add(Long.valueOf(d.idHash))) {
+                deduped.add(d);
+            }
+        }
+        return deduped;
+    }
+
+    static Map<String, Object> indexRegisteredEffectsById() {
+        ProxyEntityFactory.RegisteredEffect[] reg = ProxyEntityFactory.registeredEffects();
+        if (reg.length == 0) {
+            return Collections.emptyMap();
+        }
+        Map<String, Object> byId = new HashMap<String, Object>(reg.length * 2);
+        for (int i = 0; i < reg.length; i++) {
+            ProxyEntityFactory.RegisteredEffect re = reg[i];
+            if (re != null && re.id != null && re.effect != null) {
+                String norm = normalizeContentId(re.id);
+                if (norm != null) {
+                    byId.put(norm, re.effect);
+                }
+            }
+        }
+        return byId;
+    }
+
+    private static final ClassValue<Optional<Field>> PROXY_DEF_ID_FIELDS = new ClassValue<Optional<Field>>() {
+        @Override
+        protected Optional<Field> computeValue(Class<?> type) {
+            try {
+                Field f = type.getField(ProxyBlockFactory.FIELD_DEF_ID);
+                if (f.getType() == int.class && !Modifier.isStatic(f.getModifiers())) {
+                    f.setAccessible(true);
+                    return Optional.of(f);
+                }
+            } catch (NoSuchFieldException | SecurityException e) {
+                return Optional.empty();
+            }
+            return Optional.empty();
+        }
+    };
+
+    /** Reads a generated proxy block's public {@code int marrowDefId} field, or {@code 0} if absent. */
+    static int readProxyDefIdField(Object blockOrState) {
+        if (blockOrState == null) {
+            return 0;
+        }
+        Optional<Field> opt = PROXY_DEF_ID_FIELDS.get(blockOrState.getClass());
+        if (!opt.isPresent()) {
+            return 0;
+        }
+        try {
+            return opt.get().getInt(blockOrState);
+        } catch (IllegalAccessException e) {
+            return 0;
+        }
+    }
+
     private static int classifyGbufferRenderType(Object renderTypeOrName, boolean shadowPass) {
-        String name = String.valueOf(renderTypeOrName);
+        String name = (renderTypeOrName instanceof String) ? (String) renderTypeOrName : String.valueOf(renderTypeOrName);
         int stage = ShaderGbufferBridge.classifyRenderTypeName(name, shadowPass);
         if (stage == ShaderGbufferBridge.STAGE_NONE && "OPAQUE".equalsIgnoreCase(name.trim())) {
             return shadowPass
@@ -7016,11 +7408,19 @@ public final class HostCoreRuntime {
             if (renderTypeOrName == null) {
                 return;
             }
-            int stage = classifyGbufferRenderType(renderTypeOrName, rt.gbufferBridge.isInShadowPass());
+            String renderTypeName = String.valueOf(renderTypeOrName);
+            int stage = classifyGbufferRenderType(renderTypeName, rt.gbufferBridge.isInShadowPass());
             if (stage == ShaderGbufferBridge.STAGE_NONE) {
                 return;
             }
-            rt.onShaderGbufferStage(enter ? stage : ShaderGbufferBridge.STAGE_NONE);
+            if (enter) {
+                if (rt.gbufferBridge.isEnabled()) {
+                    rt.gbufferBridge.setAlphaTestRef(ShaderGbufferBridge.defaultAlphaTestRef(renderTypeName));
+                }
+                rt.onShaderGbufferStage(stage, ShaderGbufferBridge.renderStageForRenderType(renderTypeName, stage));
+            } else {
+                rt.onShaderGbufferStage(ShaderGbufferBridge.STAGE_NONE);
+            }
         }
 
         @Override
