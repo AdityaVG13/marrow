@@ -444,6 +444,7 @@ public final class NativeShaderBridge {
     // -----------------------------------------------------------------------
 
     private final HostDiagRing diag;
+    private final Object uniformLock = new Object();
 
     private final byte[] scratchMsfu = new byte[MSFU_BYTES];
     private final byte[] lastSentMsfu = new byte[MSFU_BYTES];
@@ -459,7 +460,7 @@ public final class NativeShaderBridge {
     private int appliedFlags;
     private int appliedDepthSnapshotFbo;
     private volatile boolean suppressVanillaClouds;
-    private boolean appliedPipelineActive;
+    private volatile boolean appliedPipelineActive;
     private final StateTarget reusableRuntimeTarget = new StateTarget() {
         @Override public void apply(
                 boolean enabled, int[] stagePrograms, int gbufferFbo, int shadowFbo,
@@ -493,10 +494,13 @@ public final class NativeShaderBridge {
     private boolean hasLastSentMsfu;
     private WeakReference<Object> lastSentDestination;
     private boolean lastSentViaSink;
+    private long uniformCacheRevision;
+    private int uniformDispatchDepth;
+    volatile Runnable afterAutoPopulateLookupForTest;
     private boolean warnedInvalidMatrix;
     private boolean warnedIdentityProjection;
     private boolean warnedAutoPopulateFailed;
-    private boolean hasAppliedState;
+    private volatile boolean hasAppliedState;
     private long uniformPushCount;
     private long uniformSkipCount;
     private long uniformFailCount;
@@ -518,16 +522,22 @@ public final class NativeShaderBridge {
         if (configKey == null || configKey.isEmpty()) {
             throw new IllegalArgumentException("configKey must not be null or empty");
         }
-        if (!this.configKey.equals(configKey)) {
-            this.configKey = configKey;
-            if (!this.lastSentViaSink) {
-                this.lastSentDestination = null;
+        synchronized (uniformLock) {
+            if (!this.configKey.equals(configKey)) {
+                this.configKey = configKey;
+                if (!this.lastSentViaSink || this.msfuSink == null) {
+                    this.lastSentDestination = null;
+                    this.lastSentViaSink = false;
+                    this.uniformCacheRevision++;
+                }
             }
         }
     }
 
     public String configKey() {
-        return configKey;
+        synchronized (uniformLock) {
+            return configKey;
+        }
     }
 
     /** Sets the {@code marrow_query} kind used to fetch shader state (default {@value #QUERY_SHADER_STATE}). */
@@ -544,11 +554,15 @@ public final class NativeShaderBridge {
 
     /** Controls whether identical consecutive 992-byte {@code MSFU} snapshots are skipped (default {@code true}). */
     public void setDeduplicateUniforms(boolean deduplicateUniforms) {
-        this.deduplicateUniforms = deduplicateUniforms;
+        synchronized (uniformLock) {
+            this.deduplicateUniforms = deduplicateUniforms;
+        }
     }
 
     public boolean isDeduplicateUniforms() {
-        return deduplicateUniforms;
+        synchronized (uniformLock) {
+            return deduplicateUniforms;
+        }
     }
 
     /**
@@ -558,23 +572,30 @@ public final class NativeShaderBridge {
      * non-finite G-buffer matrices are always skipped regardless of this flag.
      */
     public void setRequirePopulatedProjection(boolean requirePopulatedProjection) {
-        this.requirePopulatedProjection = requirePopulatedProjection;
-        if (!requirePopulatedProjection) {
-            this.warnedIdentityProjection = false;
-            this.warnedAutoPopulateFailed = false;
+        synchronized (uniformLock) {
+            this.requirePopulatedProjection = requirePopulatedProjection;
+            if (!requirePopulatedProjection) {
+                this.warnedIdentityProjection = false;
+                this.warnedAutoPopulateFailed = false;
+            }
         }
     }
 
     public boolean isRequirePopulatedProjection() {
-        return requirePopulatedProjection;
+        synchronized (uniformLock) {
+            return requirePopulatedProjection;
+        }
     }
 
     /** Installs an optional zero-copy {@link MsfuSink}, or {@code null} to use {@code setConfig} hex. */
     public void setMsfuSink(MsfuSink msfuSink) {
-        if (this.msfuSink != msfuSink) {
-            this.msfuSink = msfuSink;
-            this.lastSentDestination = null;
-            this.lastSentViaSink = false;
+        synchronized (uniformLock) {
+            if (this.msfuSink != msfuSink) {
+                this.msfuSink = msfuSink;
+                this.lastSentDestination = null;
+                this.lastSentViaSink = false;
+                this.uniformCacheRevision++;
+            }
         }
     }
 
@@ -585,9 +606,16 @@ public final class NativeShaderBridge {
      * that instance's matrices or calls {@link #reset()}.
      */
     public void invalidateUniformCache() {
+        synchronized (uniformLock) {
+            invalidateUniformCacheLocked();
+        }
+    }
+
+    private void invalidateUniformCacheLocked() {
         this.hasLastSentMsfu = false;
         this.lastSentDestination = null;
         this.lastSentViaSink = false;
+        this.uniformCacheRevision++;
         this.warnedInvalidMatrix = false;
         this.warnedIdentityProjection = false;
         this.warnedAutoPopulateFailed = false;
@@ -605,12 +633,14 @@ public final class NativeShaderBridge {
 
     /** Resets cached state, cached uniform snapshot, and off-heap scratch bindings (preserves config). */
     public void reset() {
-        invalidateUniformCache();
-        clearLastAutoPopulated();
-        invalidateStateCache();
-        this.offHeapBackend = null;
-        this.offHeapMsfu = null;
-        this.offHeapQuery = null;
+        synchronized (uniformLock) {
+            invalidateUniformCacheLocked();
+            clearLastAutoPopulated();
+            invalidateStateCache();
+            this.offHeapBackend = null;
+            this.offHeapMsfu = null;
+            this.offHeapQuery = null;
+        }
     }
 
     /**
@@ -648,34 +678,36 @@ public final class NativeShaderBridge {
         if (runtime == null) {
             return false;
         }
-        ShaderGbufferBridge bridge = runtime.gbufferBridge();
-        NativeBackend backend = runtime.backend();
-        if (bridge == null || !bridge.isEnabled() || (hasAppliedState && !appliedPipelineActive)) {
-            return false;
-        }
-        if (this.msfuSink == null && (backend == null || !backend.isBound())) {
-            return false;
-        }
-        OffHeapRegion hf = runtime.hostFrame();
-        ShaderFrameUniforms uniforms = bridge.getUniforms();
-        if (hf != null && shouldAutoPopulateFromHostFrame(uniforms)) {
-            if (populateUniformsFromHostFrame(hf, uniforms, hostFrameScratch)) {
-                recordLastAutoPopulated(uniforms);
-                warnedAutoPopulateFailed = false;
-            } else if (requirePopulatedProjection) {
-                uniformSkipCount++;
-                if (!warnedAutoPopulateFailed) {
-                    warnedAutoPopulateFailed = true;
-                    logWarn(diag, "SHADER_MSFU_HOST_FRAME_UNPOPULATED",
-                            "Skipped MSFU upload: HostFrame projection is missing or invalid while requirePopulatedProjection is enabled");
-                }
+        synchronized (uniformLock) {
+            ShaderGbufferBridge bridge = runtime.gbufferBridge();
+            NativeBackend backend = runtime.backend();
+            if (bridge == null || !bridge.isEnabled() || (hasAppliedState && !appliedPipelineActive)) {
                 return false;
             }
+            if (this.msfuSink == null && (backend == null || !backend.isBound())) {
+                return false;
+            }
+            OffHeapRegion hf = runtime.hostFrame();
+            ShaderFrameUniforms uniforms = bridge.getUniforms();
+            if (hf != null && shouldAutoPopulateFromHostFrame(uniforms)) {
+                if (populateUniformsFromHostFrame(hf, uniforms, hostFrameScratch)) {
+                    recordLastAutoPopulated(uniforms);
+                    warnedAutoPopulateFailed = false;
+                } else if (requirePopulatedProjection) {
+                    uniformSkipCount++;
+                    if (!warnedAutoPopulateFailed) {
+                        warnedAutoPopulateFailed = true;
+                        logWarn(diag, "SHADER_MSFU_HOST_FRAME_UNPOPULATED",
+                                "Skipped MSFU upload: HostFrame projection is missing or invalid while requirePopulatedProjection is enabled");
+                    }
+                    return false;
+                }
+            }
+            return pushUniformsLocked(bridge, backend);
         }
-        return pushUniforms(bridge, backend);
     }
 
-    private static int mixIdentityHash(int h) {
+    static int mixIdentityHash(int h) {
         int x = h * 0x9E3779B9;
         return x ^ (x >>> 16);
     }
@@ -818,8 +850,10 @@ public final class NativeShaderBridge {
     }
 
     int autoPopulatedCountForTest() {
-        pruneAutoPopulated();
-        return this.autoPopulatedCount;
+        synchronized (uniformLock) {
+            pruneAutoPopulated();
+            return this.autoPopulatedCount;
+        }
     }
 
     private boolean shouldAutoPopulateFromHostFrame(ShaderFrameUniforms uniforms) {
@@ -833,6 +867,10 @@ public final class NativeShaderBridge {
         int slot = findAutoPopulatedSlot(uniforms);
         if (slot < 0) {
             return false;
+        }
+        Runnable hook = this.afterAutoPopulateLookupForTest;
+        if (hook != null) {
+            hook.run();
         }
         AutoPopulatedEntry entry = this.autoPopulatedTable[slot];
         if (entry.matches(uniforms)) {
@@ -859,6 +897,12 @@ public final class NativeShaderBridge {
      * @return {@code true} when a packet was transmitted and accepted.
      */
     public boolean pushUniforms(ShaderGbufferBridge bridge, NativeBackend backend) {
+        synchronized (uniformLock) {
+            return pushUniformsLocked(bridge, backend);
+        }
+    }
+
+    private boolean pushUniformsLocked(ShaderGbufferBridge bridge, NativeBackend backend) {
         if (bridge == null || !bridge.isEnabled() || (hasAppliedState && !appliedPipelineActive)) {
             return false;
         }
@@ -891,6 +935,15 @@ public final class NativeShaderBridge {
         }
         warnedIdentityProjection = false;
 
+        if (uniformDispatchDepth > 0) {
+            // Re-entrant dispatch is about to overwrite scratchMsfu while an outer callback is in
+            // flight; drop any prior cached packet and advance the revision so the outer call
+            // cannot publish overwritten bytes on return.
+            hasLastSentMsfu = false;
+            lastSentDestination = null;
+            lastSentViaSink = false;
+            uniformCacheRevision++;
+        }
         uniforms.serializeToLittleEndian(scratchMsfu, 0);
         sanitizeSerializedCameraCoords(scratchMsfu, uniforms);
         final boolean viaSink = sink != null;
@@ -916,7 +969,7 @@ public final class NativeShaderBridge {
 
         long offHeapAddr = 0L;
         if (backend != null && backend.isBound()) {
-            ensureOffHeapBuffers(backend);
+            ensureOffHeapBuffersLocked(backend);
             if (offHeapMsfu != null && offHeapMsfu.address() != 0L && offHeapMsfu.byteSize() >= MSFU_BYTES) {
                 offHeapMsfu.putBytes(0L, scratchMsfu, 0, MSFU_BYTES);
                 backend.releaseFence();
@@ -924,37 +977,46 @@ public final class NativeShaderBridge {
             }
         }
 
+        final long dispatchRevision = uniformCacheRevision;
+        final String dispatchConfigKey = viaSink ? null : this.configKey;
         boolean accepted;
-        if (sink != null) {
-            try {
-                accepted = sink.writeMsfu(scratchMsfu, 0, MSFU_BYTES, directMsfu, offHeapAddr);
-            } catch (Throwable t) {
-                if (t instanceof VirtualMachineError) {
-                    throw (VirtualMachineError) t;
+        uniformDispatchDepth++;
+        try {
+            if (sink != null) {
+                try {
+                    accepted = sink.writeMsfu(scratchMsfu, 0, MSFU_BYTES, directMsfu, offHeapAddr);
+                } catch (Throwable t) {
+                    if (t instanceof VirtualMachineError) {
+                        throw (VirtualMachineError) t;
+                    }
+                    uniformFailCount++;
+                    logWarn(diag, "SHADER_MSFU_SINK_FAILED", "MSFU sink write failed: " + t);
+                    return false;
                 }
-                uniformFailCount++;
-                logWarn(diag, "SHADER_MSFU_SINK_FAILED", "MSFU sink write failed: " + t);
-                return false;
+            } else {
+                encodeHex(scratchMsfu, 0, MSFU_BYTES, hexChars, 0);
+                int rc = backend.setConfig(0L, dispatchConfigKey, new String(hexChars));
+                accepted = rc >= 0;
+                if (!accepted) {
+                    uniformFailCount++;
+                    logWarn(diag, "SHADER_MSFU_SEND_FAILED",
+                            "setConfig('" + dispatchConfigKey + "') rejected MSFU packet rc=" + rc);
+                    return false;
+                }
             }
-        } else {
-            encodeHex(scratchMsfu, 0, MSFU_BYTES, hexChars, 0);
-            int rc = backend.setConfig(0L, configKey, new String(hexChars));
-            accepted = rc >= 0;
-            if (!accepted) {
-                uniformFailCount++;
-                logWarn(diag, "SHADER_MSFU_SEND_FAILED",
-                        "setConfig('" + configKey + "') rejected MSFU packet rc=" + rc);
-                return false;
-            }
+        } finally {
+            uniformDispatchDepth--;
         }
 
         if (accepted) {
-            System.arraycopy(scratchMsfu, 0, lastSentMsfu, 0, MSFU_BYTES);
-            hasLastSentMsfu = true;
-            if (lastSentDestination == null || lastSentDestination.get() != destination) {
-                lastSentDestination = new WeakReference<Object>(destination);
+            if (uniformCacheRevision == dispatchRevision) {
+                System.arraycopy(scratchMsfu, 0, lastSentMsfu, 0, MSFU_BYTES);
+                hasLastSentMsfu = true;
+                if (lastSentDestination == null || lastSentDestination.get() != destination) {
+                    lastSentDestination = new WeakReference<Object>(destination);
+                }
+                lastSentViaSink = viaSink;
             }
-            lastSentViaSink = viaSink;
             uniformPushCount++;
         } else {
             uniformFailCount++;
@@ -1064,11 +1126,11 @@ public final class NativeShaderBridge {
         if (backend == null || !backend.isBound()) {
             return applyDisabled(target, fallbackEnabled);
         }
-        ensureOffHeapBuffers(backend);
-        if (offHeapQuery != null && offHeapQuery.address() != 0L
-                && offHeapQuery.byteSize() >= HostAbi.SHADER_STATE_WIRE_BYTES) {
+        OffHeapRegion queryBuf = ensureOffHeapQueryBuffer(backend);
+        if (queryBuf != null && queryBuf.address() != 0L
+                && queryBuf.byteSize() >= HostAbi.SHADER_STATE_WIRE_BYTES) {
             stateQueryCount++;
-            long got = backend.query(queryKind, 0L, offHeapQuery.address(), HostAbi.SHADER_STATE_WIRE_BYTES);
+            long got = backend.query(queryKind, 0L, queryBuf.address(), HostAbi.SHADER_STATE_WIRE_BYTES);
             if (got <= 0L) {
                 return applyDisabled(target, fallbackEnabled);
             }
@@ -1079,7 +1141,7 @@ public final class NativeShaderBridge {
                 return applyDisabled(target, fallbackEnabled);
             }
             backend.acquireFence();
-            offHeapQuery.getBytes(0L, scratchQuery, 0, HostAbi.SHADER_STATE_WIRE_BYTES);
+            queryBuf.getBytes(0L, scratchQuery, 0, HostAbi.SHADER_STATE_WIRE_BYTES);
             return applyParsedSlice(scratchQuery, 0, HostAbi.SHADER_STATE_WIRE_BYTES,
                     target, mainColorTex, mainDepthTex, depthSnapshotFbo, fallbackEnabled);
         }
@@ -1216,7 +1278,14 @@ public final class NativeShaderBridge {
         return true;
     }
 
-    private void ensureOffHeapBuffers(NativeBackend backend) {
+    private OffHeapRegion ensureOffHeapQueryBuffer(NativeBackend backend) {
+        synchronized (uniformLock) {
+            ensureOffHeapBuffersLocked(backend);
+            return offHeapQuery;
+        }
+    }
+
+    private void ensureOffHeapBuffersLocked(NativeBackend backend) {
         if (offHeapBackend == backend) {
             return;
         }
@@ -1246,15 +1315,21 @@ public final class NativeShaderBridge {
     // -----------------------------------------------------------------------
 
     public long uniformPushCount() {
-        return uniformPushCount;
+        synchronized (uniformLock) {
+            return uniformPushCount;
+        }
     }
 
     public long uniformSkipCount() {
-        return uniformSkipCount;
+        synchronized (uniformLock) {
+            return uniformSkipCount;
+        }
     }
 
     public long uniformFailCount() {
-        return uniformFailCount;
+        synchronized (uniformLock) {
+            return uniformFailCount;
+        }
     }
 
     public long stateQueryCount() {
@@ -1328,7 +1403,9 @@ public final class NativeShaderBridge {
 
     /** Returns a read-only view of the reusable 992-byte direct {@code MSFU} buffer. */
     public ByteBuffer directMsfuBuffer() {
-        return directMsfu.asReadOnlyBuffer().order(ByteOrder.LITTLE_ENDIAN);
+        synchronized (uniformLock) {
+            return directMsfu.asReadOnlyBuffer().order(ByteOrder.LITTLE_ENDIAN);
+        }
     }
 
     /** Copies the most recently accepted 992-byte {@code MSFU} packet into {@code dst}. */
@@ -1337,11 +1414,13 @@ public final class NativeShaderBridge {
             throw new IllegalArgumentException(
                     "dst must have at least " + MSFU_BYTES + " bytes from offset " + offset);
         }
-        if (!hasLastSentMsfu) {
-            return false;
+        synchronized (uniformLock) {
+            if (!hasLastSentMsfu) {
+                return false;
+            }
+            System.arraycopy(lastSentMsfu, 0, dst, offset, MSFU_BYTES);
+            return true;
         }
-        System.arraycopy(lastSentMsfu, 0, dst, offset, MSFU_BYTES);
-        return true;
     }
 
     // -----------------------------------------------------------------------

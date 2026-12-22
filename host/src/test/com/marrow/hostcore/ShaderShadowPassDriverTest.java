@@ -37,7 +37,11 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Pure Java 8 standalone test suite for {@link ShaderShadowPassDriver}
@@ -77,6 +81,7 @@ public final class ShaderShadowPassDriverTest {
         testNativeShaderBridgePushUniformsGuardsAndAutoPopulate();
         testNativeShaderBridgeReview8236Regressions();
         testNativeShaderBridgeMultiRuntimeAutoPopulateAndDestinationDedup();
+        testNativeShaderBridgeConcurrentPushAndCallbackInvalidation();
         System.out.println("[ShaderShadowPassDriverTest] PASS (" + passed + " checks)");
     }
 
@@ -2847,6 +2852,328 @@ public final class ShaderShadowPassDriverTest {
         checkEq(6, backend2.setConfigCalls, "backend2 received packet after reset");
     }
 
+    private static HostCoreRuntime findRuntimeWithMixedHashMod8(
+            int targetMod8,
+            List<MockBackend> backendsOut,
+            List<Path> dirsOut,
+            List<HostCoreRuntime> allRuntimesOut) throws IOException {
+        for (int attempt = 0; attempt < 4096; attempt++) {
+            Path dir = Files.createTempDirectory("marrow-nsb-hash");
+            MockBackend backend = new MockBackend();
+            HostCoreRuntime rt = new HostCoreRuntime(backend, dir, HostAbi.MC_1_21_1, true, false, false);
+            rt.setGbufferGlCallbacksForTest(new FakeShadowGl());
+            rt.gbufferBridge().setEnabled(true);
+            int bucket = NativeShaderBridge.mixIdentityHash(
+                    System.identityHashCode(rt.gbufferBridge().getUniforms())) & 7;
+            if (bucket == targetMod8) {
+                backendsOut.add(backend);
+                dirsOut.add(dir);
+                allRuntimesOut.add(rt);
+                return rt;
+            }
+            rt.shutdown();
+            Files.deleteIfExists(dir);
+        }
+        throw new AssertionError("Failed to allocate runtime with mixed hash mod 8 == " + targetMod8);
+    }
+
+    private static boolean waitUntilBlockedOrDone(Thread thread, long timeoutNanos) {
+        long deadline = System.nanoTime() + timeoutNanos;
+        while (System.nanoTime() < deadline) {
+            Thread.State state = thread.getState();
+            if (state == Thread.State.BLOCKED) {
+                return true;
+            }
+            if (state == Thread.State.TERMINATED) {
+                return false;
+            }
+            Thread.yield();
+        }
+        return thread.getState() == Thread.State.BLOCKED;
+    }
+
+    private static void testNativeShaderBridgeConcurrentPushAndCallbackInvalidation()
+            throws IOException, InterruptedException {
+        final float[] projA = makePerspective(70.0f, 16.0f / 9.0f, 0.05f, 512.0f);
+        final float[] projB = makePerspective(60.0f, 4.0f / 3.0f, 0.1f, 256.0f);
+        final float[] projC = makePerspective(85.0f, 1.5f, 0.05f, 384.0f);
+        final float[] mvA = makeYawRotation(20.0f);
+        final float[] mvB = makeYawRotation(110.0f);
+        final float[] mvC = makeYawRotation(200.0f);
+        ShaderFrameUniforms dec = new ShaderFrameUniforms();
+
+        // 1. Concurrent pushUniforms(runtime) callers sharing a bridge are serialized across table
+        // growth (4 -> 8 slots) so A cannot read a stale slot index while C inserts.
+        List<MockBackend> backends = new ArrayList<MockBackend>();
+        List<Path> dirs = new ArrayList<Path>();
+        List<HostCoreRuntime> runtimes = new ArrayList<HostCoreRuntime>();
+        final NativeShaderBridge shared = new NativeShaderBridge();
+        try {
+            final HostCoreRuntime rtA = findRuntimeWithMixedHashMod8(4, backends, dirs, runtimes);
+            MockBackend bA = backends.get(0);
+            HostCoreRuntime rtB = findRuntimeWithMixedHashMod8(1, backends, dirs, runtimes);
+            final HostCoreRuntime rtC = findRuntimeWithMixedHashMod8(2, backends, dirs, runtimes);
+            MockBackend bC = backends.get(2);
+
+            writeMat4(rtA.hostFrame(), HostAbi.HF_GBUFFER_PROJ, projA);
+            writeMat4(rtA.hostFrame(), HostAbi.HF_GBUFFER_MV, mvA);
+            writeMat4(rtB.hostFrame(), HostAbi.HF_GBUFFER_PROJ, projB);
+            writeMat4(rtB.hostFrame(), HostAbi.HF_GBUFFER_MV, mvB);
+            writeMat4(rtC.hostFrame(), HostAbi.HF_GBUFFER_PROJ, projB);
+            writeMat4(rtC.hostFrame(), HostAbi.HF_GBUFFER_MV, mvC);
+
+            check(shared.pushUniforms(rtA), "initial push for runtime A (hash mod 8 == 4)");
+            check(shared.pushUniforms(rtB), "initial push for runtime B (hash mod 8 == 1)");
+            checkEq(2, shared.autoPopulatedCountForTest(), "table holds A and B before growth");
+
+            // Update A's HostFrame so A must refresh after lookup hits slot 0.
+            writeMat4(rtA.hostFrame(), HostAbi.HF_GBUFFER_PROJ, projC);
+            writeMat4(rtA.hostFrame(), HostAbi.HF_GBUFFER_MV, mvC);
+
+            final CountDownLatch aLookedUp = new CountDownLatch(1);
+            final CountDownLatch releaseA = new CountDownLatch(1);
+            final AtomicBoolean armed = new AtomicBoolean(true);
+            final AtomicBoolean timedOut = new AtomicBoolean();
+            shared.afterAutoPopulateLookupForTest = new Runnable() {
+                @Override
+                public void run() {
+                    if (armed.compareAndSet(true, false)) {
+                        aLookedUp.countDown();
+                        try {
+                            if (!releaseA.await(5L, TimeUnit.SECONDS)) {
+                                timedOut.set(true);
+                            }
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            timedOut.set(true);
+                        }
+                    }
+                }
+            };
+
+            final AtomicBoolean resA = new AtomicBoolean();
+            final AtomicReference<Throwable> errA = new AtomicReference<Throwable>();
+            Thread tA = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        resA.set(shared.pushUniforms(rtA));
+                    } catch (Throwable t) {
+                        errA.set(t);
+                    }
+                }
+            }, "nsb-push-a");
+            tA.setDaemon(true);
+            tA.start();
+
+            final AtomicBoolean resC = new AtomicBoolean();
+            final AtomicReference<Throwable> errC = new AtomicReference<Throwable>();
+            Thread tC = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        resC.set(shared.pushUniforms(rtC));
+                    } catch (Throwable t) {
+                        errC.set(t);
+                    }
+                }
+            }, "nsb-push-c");
+            tC.setDaemon(true);
+
+            final ShaderGbufferBridge directGb = new ShaderGbufferBridge(new FakeShadowGl());
+            directGb.setEnabled(true);
+            directGb.getUniforms().setGbufferProjection(projA);
+            directGb.getUniforms().setGbufferModelView(mvB);
+            final MockBackend directBackend = new MockBackend();
+            final AtomicBoolean resDirect = new AtomicBoolean();
+            final AtomicReference<Throwable> errDirect = new AtomicReference<Throwable>();
+            Thread tDirect = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        resDirect.set(shared.pushUniforms(directGb, directBackend));
+                    } catch (Throwable t) {
+                        errDirect.set(t);
+                    }
+                }
+            }, "nsb-push-direct");
+            tDirect.setDaemon(true);
+
+            try {
+                check(aLookedUp.await(5L, TimeUnit.SECONDS), "thread A paused right after slot lookup");
+                tC.start();
+                tDirect.start();
+                check(waitUntilBlockedOrDone(tC, TimeUnit.SECONDS.toNanos(5L)),
+                        "thread C blocks while thread A holds bridge uniform lock");
+                check(waitUntilBlockedOrDone(tDirect, TimeUnit.SECONDS.toNanos(5L)),
+                        "2-arg pushUniforms blocks while thread A holds bridge uniform lock");
+            } finally {
+                releaseA.countDown();
+                tA.join(5000L);
+                tC.join(5000L);
+                tDirect.join(5000L);
+                shared.afterAutoPopulateLookupForTest = null;
+            }
+            check(!tA.isAlive() && !tC.isAlive() && !tDirect.isAlive() && !timedOut.get(),
+                    "all concurrent push threads completed cleanly");
+            check(errA.get() == null, "thread A threw no exception: " + errA.get());
+            check(errC.get() == null, "thread C threw no exception: " + errC.get());
+            check(errDirect.get() == null, "direct push threw no exception: " + errDirect.get());
+            check(resA.get(), "thread A refreshed successfully");
+            check(resC.get(), "thread C inserted and grew table successfully");
+            check(resDirect.get(), "direct 2-arg push completed successfully");
+            checkEq(3, shared.autoPopulatedCountForTest(), "all 3 runtimes tracked after growth");
+            dec.deserializeFromLittleEndian(NativeShaderBridge.decodeHex(bA.lastConfigVal), 0);
+            check(Arrays.equals(projC, dec.gbufferProjection), "runtime A refreshed to projC");
+            check(Arrays.equals(mvC, dec.gbufferModelView), "runtime A refreshed to mvC");
+            dec.deserializeFromLittleEndian(NativeShaderBridge.decodeHex(bC.lastConfigVal), 0);
+            check(Arrays.equals(projB, dec.gbufferProjection), "runtime C received projB");
+            dec.deserializeFromLittleEndian(NativeShaderBridge.decodeHex(directBackend.lastConfigVal), 0);
+            check(Arrays.equals(projA, dec.gbufferProjection), "direct backend received projA");
+        } finally {
+            shared.afterAutoPopulateLookupForTest = null;
+            for (int i = 0; i < runtimes.size(); i++) {
+                runtimes.get(i).shutdown();
+            }
+            for (int i = 0; i < dirs.size(); i++) {
+                Files.deleteIfExists(dirs.get(i));
+            }
+        }
+
+        // 2. Callback changing configKey, invalidating, resetting, or switching sink before
+        // returning success must not be undone by the outer push updating the dedup cache.
+        final ShaderGbufferBridge gb = new ShaderGbufferBridge(new FakeShadowGl());
+        gb.setEnabled(true);
+        final ShaderFrameUniforms u = gb.getUniforms();
+        u.setGbufferProjection(projA);
+        u.setGbufferModelView(mvA);
+        u.worldTime = 100;
+
+        final NativeShaderBridge nsb = new NativeShaderBridge();
+        final MockBackend backend = new MockBackend();
+        nsb.setConfigKey("shader.msfu_hex.a");
+        final AtomicBoolean switchToB = new AtomicBoolean(true);
+        backend.onSetConfig = new Runnable() {
+            @Override
+            public void run() {
+                if (switchToB.compareAndSet(true, false)) {
+                    nsb.setConfigKey("shader.msfu_hex.b");
+                }
+            }
+        };
+        check(nsb.pushUniforms(gb, backend), "initial push under key A succeeds");
+        checkEq(1, backend.setConfigCalls, "key A received 1 call");
+        checkEq("shader.msfu_hex.a", backend.lastConfigKey, "first call targeted key A");
+        check(nsb.pushUniforms(gb, backend), "identical push after in-callback setConfigKey(B) reaches B");
+        checkEq(2, backend.setConfigCalls, "key B received its first call");
+        checkEq("shader.msfu_hex.b", backend.lastConfigKey, "second call targeted key B");
+        check(!nsb.pushUniforms(gb, backend), "subsequent identical push under key B deduplicates");
+        checkEq(2, backend.setConfigCalls, "key B still has 2 total calls");
+
+        // Changing configKey during a push after a prior packet does not leave the prior packet
+        // cached under the new key.
+        u.worldTime = 200;
+        final AtomicBoolean switchToC = new AtomicBoolean(true);
+        backend.onSetConfig = new Runnable() {
+            @Override
+            public void run() {
+                if (switchToC.compareAndSet(true, false)) {
+                    nsb.setConfigKey("shader.msfu_hex.c");
+                }
+            }
+        };
+        check(nsb.pushUniforms(gb, backend), "push P2 under key B succeeds while switching to C");
+        u.worldTime = 100;
+        check(nsb.pushUniforms(gb, backend), "pushing prior P1 under key C is not suppressed");
+        checkEq("shader.msfu_hex.c", backend.lastConfigKey, "P1 targeted key C");
+        backend.onSetConfig = null;
+
+        // Sink calling invalidateUniformCache() before returning true forces resend.
+        final AtomicInteger sinkCalls = new AtomicInteger();
+        final AtomicBoolean doInvalidate = new AtomicBoolean();
+        final AtomicBoolean doReset = new AtomicBoolean();
+        final AtomicInteger sink2Calls = new AtomicInteger();
+        final MsfuSink sink2 = new MsfuSink() {
+            @Override
+            public boolean writeMsfu(byte[] bytes, int offset, int length, ByteBuffer directView, long offHeapAddr) {
+                sink2Calls.incrementAndGet();
+                return true;
+            }
+        };
+        final AtomicBoolean doSwitchKeyOnSink = new AtomicBoolean();
+        final AtomicBoolean doSwitchSink = new AtomicBoolean();
+        final AtomicBoolean doReentrantFail = new AtomicBoolean();
+        final AtomicBoolean rejectNext = new AtomicBoolean();
+        MsfuSink sink1 = new MsfuSink() {
+            @Override
+            public boolean writeMsfu(byte[] bytes, int offset, int length, ByteBuffer directView, long offHeapAddr) {
+                sinkCalls.incrementAndGet();
+                if (rejectNext.compareAndSet(true, false)) {
+                    return false;
+                }
+                if (doInvalidate.compareAndSet(true, false)) {
+                    nsb.invalidateUniformCache();
+                } else if (doReset.compareAndSet(true, false)) {
+                    nsb.reset();
+                } else if (doSwitchKeyOnSink.compareAndSet(true, false)) {
+                    nsb.setConfigKey("shader.msfu_hex.d");
+                } else if (doSwitchSink.compareAndSet(true, false)) {
+                    nsb.setMsfuSink(sink2);
+                } else if (doReentrantFail.compareAndSet(true, false)) {
+                    u.worldTime = 300;
+                    rejectNext.set(true);
+                    check(!nsb.pushUniforms(gb, backend), "re-entrant rejected push returns false");
+                }
+                return true;
+            }
+        };
+        nsb.setMsfuSink(sink1);
+        doInvalidate.set(true);
+        check(nsb.pushUniforms(gb, backend), "sink push calling invalidateUniformCache returns true");
+        checkEq(1, sinkCalls.get(), "sink called once");
+        check(nsb.pushUniforms(gb, backend), "identical push after in-callback invalidateUniformCache resends");
+        checkEq(2, sinkCalls.get(), "sink called twice");
+        check(!nsb.pushUniforms(gb, backend), "repeat push after resend deduplicates");
+
+        doReset.set(true);
+        u.worldTime = 150;
+        check(nsb.pushUniforms(gb, backend), "sink push calling reset returns true");
+        checkEq(3, sinkCalls.get(), "sink called 3 times");
+        check(nsb.pushUniforms(gb, backend), "identical push after in-callback reset resends");
+        checkEq(4, sinkCalls.get(), "sink called 4 times");
+
+        // Re-entrant failed push inside sink must neither cache the rejected bytes nor retain
+        // the older cached packet.
+        doReentrantFail.set(true);
+        u.worldTime = 250;
+        check(nsb.pushUniforms(gb, backend), "outer sink push succeeds around rejected inner push");
+        checkEq(6, sinkCalls.get(), "sink saw outer push and rejected inner push");
+        u.worldTime = 150;
+        check(nsb.pushUniforms(gb, backend), "prior packet 150 is not suppressed after re-entrant overwrite");
+        u.worldTime = 300;
+        check(nsb.pushUniforms(gb, backend), "rejected inner packet 300 is not falsely cached");
+        checkEq(8, sinkCalls.get(), "both 150 and 300 delivered cleanly");
+
+        // Changing configKey while staying on sink1 keeps sink1's latest packet cached cleanly.
+        doSwitchKeyOnSink.set(true);
+        u.worldTime = 350;
+        check(nsb.pushUniforms(gb, backend), "sink1 push calling setConfigKey(d) succeeds");
+        checkEq(9, sinkCalls.get(), "sink1 received packet 350");
+        check(!nsb.pushUniforms(gb, backend), "repeat packet 350 on sink1 deduplicates");
+        u.worldTime = 300;
+        check(nsb.pushUniforms(gb, backend), "earlier packet 300 is not falsely cached on sink1");
+        checkEq(10, sinkCalls.get(), "sink1 received packet 300 again");
+
+        // Sink calling setMsfuSink(sink2) before returning true lets identical push reach sink2.
+        doSwitchSink.set(true);
+        u.worldTime = 400;
+        check(nsb.pushUniforms(gb, backend), "sink1 push switching to sink2 succeeds");
+        checkEq(11, sinkCalls.get(), "sink1 received packet 400");
+        check(nsb.pushUniforms(gb, backend), "identical push reaches sink2 after in-callback switch");
+        checkEq(1, sink2Calls.get(), "sink2 received its first packet");
+        check(!nsb.pushUniforms(gb, backend), "repeat push to sink2 deduplicates");
+    }
+
     // -----------------------------------------------------------------------
     // Helpers & test doubles
     // -----------------------------------------------------------------------
@@ -3377,6 +3704,7 @@ public final class ShaderShadowPassDriverTest {
         int setConfigRc;
         String lastConfigKey;
         String lastConfigVal;
+        volatile Runnable onSetConfig;
         byte[] shaderStateResponse;
 
         HeapRegion find(long addr) { return regions.get(Long.valueOf(addr)); }
@@ -3405,6 +3733,10 @@ public final class ShaderShadowPassDriverTest {
             setConfigCalls++;
             lastConfigKey = key;
             lastConfigVal = val;
+            Runnable hook = this.onSetConfig;
+            if (hook != null) {
+                hook.run();
+            }
             return setConfigRc;
         }
         @Override public long query(long kind, long arg, long outAddr, long outCap) {
