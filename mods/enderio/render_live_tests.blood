@@ -1,0 +1,801 @@
+namespace enderio
+
+// Unit and `marrow.SimHostV2` integration tests for `render_live.blood`.
+
+priv fn erw_t_approx_f32(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+priv fn erw_t_sim_counts(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> (u64, u64, u64, u64, u64) {
+    std.sync.Shared.with_mutex<marrow.SimState, (u64, u64, u64, u64, u64)>(s, |mut st: marrow.SimState| -> (u64, u64, u64, u64, u64) {
+        let total_insts: u64 = 0u64
+        let i: u64 = 0u64
+        while i < st.mesh_draws.len() {
+            total_insts += st.mesh_draws[i].instances.len()
+            i += 1u64
+        }
+        let total_lines: u64 = 0u64
+        i = 0u64
+        while i < st.beam_draws.len() {
+            total_lines += st.beam_draws[i].segments.len()
+            i += 1u64
+        }
+        let total_beams: u64 = 0u64
+        i = 0u64
+        while i < st.volumetric_beams.len() {
+            total_beams += st.volumetric_beams[i].segments.len()
+            i += 1u64
+        }
+        (st.mesh_hashes.len(), st.mesh_draws.len(), total_insts, total_lines, total_beams)
+    })
+}
+
+priv fn erw_t_find_first_tag(
+    s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    tag: u16,
+) -> Option<marrow.MeshInstance> {
+    std.sync.Shared.with_mutex<marrow.SimState, Option<marrow.MeshInstance>>(s, |mut st: marrow.SimState| -> Option<marrow.MeshInstance> {
+        let di: u64 = 0u64
+        while di < st.mesh_draws.len() {
+            let ii: u64 = 0u64
+            while ii < st.mesh_draws[di].instances.len() {
+                let inst: marrow.MeshInstance = st.mesh_draws[di].instances[ii]
+                if inst.meta[3] == tag {
+                    return .Some(inst)
+                }
+                ii += 1u64
+            }
+            di += 1u64
+        }
+        .None
+    })
+}
+
+priv fn erw_t_build_mmdl_cube(
+    block_id: str,
+    model_id: str,
+    sprite_id: str,
+    render_type: u8,
+) -> Vec<u8> {
+    let w: prim.ByteWriter = prim.ByteWriter.with_capacity(256u64)
+    let bs_off: u32 = 48u32 + 64u32
+    let tex_off: u32 = bs_off + 24u32
+    let var_off: u32 = tex_off + 24u32
+    // Header (48 B)
+    w.push_u32_le(0x4C444D4Du32)
+    w.push_u32_le(1u32)
+    w.push_u32_le(1u32)
+    w.push_u32_le(1u32)
+    w.push_u32_le(1u32)
+    w.push_u32_le(0u32)
+    w.push_u32_le(1u32)
+    w.push_u32_le(1u32)
+    w.push_u32_le(bs_off)
+    w.push_u32_le(tex_off)
+    w.push_u32_le(var_off)
+    w.push_u32_le(var_off)
+    // ModelRecord (64 B)
+    w.push_u64_le(content.id_hash_full(model_id))
+    w.push_u64_le(0u64)
+    w.push_u32_le(0u32)
+    w.push_u32_le(0u32)
+    w.push_u16_le(1u16)
+    w.push_u16_le(0u16)
+    w.push_u16_le(1u16)
+    w.push_u8(render_type)
+    w.push_u8(0u8)
+    let zi: u64 = 0u64
+    while zi < 8u64 {
+        w.push_u32_le(0u32)
+        zi += 1u64
+    }
+    // BlockstateRecord (24 B)
+    w.push_u64_le(content.id_hash_full(block_id))
+    w.push_u32_le(0u32)
+    w.push_u32_le(1u32)
+    w.push_u32_le(0u32)
+    w.push_u32_le(0u32)
+    // ModelTexture (24 B)
+    w.push_u64_le(std.hash.xxh64("all", 0u64))
+    w.push_u64_le(content.id_hash_full(sprite_id))
+    w.push_u8(0u8)
+    let pi: u64 = 0u64
+    while pi < 7u64 {
+        w.push_u8(0u8)
+        pi += 1u64
+    }
+    // BlockstateVariant (32 B)
+    w.push_u64_le(std.hash.xxh64("", 0u64))
+    w.push_u64_le(content.id_hash_full(model_id))
+    w.push_u64_le(0u64)
+    w.push_u16_le(0u16)
+    w.push_u16_le(0u16)
+    w.push_u16_le(1u16)
+    w.push_u16_le(0u16)
+    w.into_vec()
+}
+
+priv fn erw_t_v32_min_max_y(v32: mesh.Vertex32Builder) -> (f32, f32) {
+    let vc: u64 = mesh.Vertex32Builder.vertex_count(v32)
+    let lo: f32 = 1.0e9f32
+    let hi: f32 = -1.0e9f32
+    let i: u64 = 0u64
+    while i < vc {
+        if mesh.read_vertex32_le(v32.verts.view_of(), i * mesh.VERTEX32_BYTES) is .Some(v) {
+            if v.pos[1] < lo { lo = v.pos[1] }
+            if v.pos[1] > hi { hi = v.pos[1] }
+        }
+        i += 1u64
+    }
+    (lo, hi)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn erw_t_zero_alloc_sig_probe(
+    cw: ConduitWorld,
+    b: ConduitBundle,
+    pool: CapacitorBankPool,
+    pos: world_pool.DimPos,
+    atlas: EioRenderAtlas,
+    v32: mesh.Vertex32Builder,
+) -> u64 {
+    let probe_frame: EioRenderFrame = EioRenderFrame.new(0i32, 0.0f64, 0.0f64, 0.0f64)
+    let s1: u64 = eio_bundle_render_sig(cw, 0u32, b, atlas, probe_frame, false)
+    let s2: u64 = eio_capbank_render_sig(
+        pool,
+        pos,
+        .Vibrant,
+        EIO_RENDER_CAPBANK_GAUGE_ALL,
+        128u16,
+        mesh.SpriteUv.full(),
+        mesh.SpriteUv.full(),
+    )
+    let s3: u64 = erw_hash_v32("enderio:mesh/bundle_opaque", v32)
+    s1 ^ s2 ^ s3
+}
+
+test "erw_bundles_cache_dirty_gen_on_conn_facade_and_io_changes" {
+    let st: EnderIoModState = EnderIoModState.new()
+    ConduitWorld.on_chunk_loaded(mut st.conduits, 0i32, 0i32, 0i32, true)
+    let p0: u64 = graph.pack_pos(2i32, 64i32, 2i32)
+    let .Some(b0) = ConduitWorld.add_conduit(mut st.conduits, 0i32, p0, COND_ENERGY, COND_TIER_BASIC) else {
+        assert false
+        return
+    }
+    let _ = ConduitWorld.add_conduit(mut st.conduits, 0i32, p0, COND_FLUID, COND_TIER_BASIC)
+    let _ = ConduitWorld.add_conduit(mut st.conduits, 0i32, p0, COND_ITEM, COND_TIER_ENHANCED)
+    let _ = ConduitWorld.add_conduit(mut st.conduits, 0i32, p0, COND_REDSTONE, COND_TIER_BASIC)
+    let _ = ConduitWorld.rebuild_if_dirty(mut st.conduits)
+
+    let atlas: EioRenderAtlas = EioRenderAtlas.full()
+    let cache: EioRenderCache = EioRenderCache.new()
+    let frame: EioRenderFrame = EioRenderFrame.new(0i32, 2.5f64, 65.5f64, 6.5f64)
+
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    // Frame 1: builds and registers the 4-in-1 bundle once.
+    let r1: EioRenderStats = provide { marrow.SimHostV2(sim) } {
+        eio_submit_world_render(mut cache, st, atlas, frame)
+    }
+    assert r1.bundles_visible == 1u32
+    assert r1.bundle_rebuilds == 1u32
+    assert r1.meshes_registered == 1u32
+    assert r1.opaque_instances == 1u32
+    assert r1.mesh_draw_calls == 1u32
+    assert EioRenderCache.bundle_dirty_gen(cache, 0i32, p0) == .Some(1u64)
+
+    let (h1, dc1, inst1, _, _): (u64, u64, u64, u64, u64) = erw_t_sim_counts(sim)
+    assert h1 == 1u64 && dc1 == 1u64 && inst1 == 1u64
+
+    // Frame 2: unchanged state -> 0 rebuilds, 0 new mesh registrations, same dirty_gen.
+    marrow.sim_advance_frame(sim)
+    let r2: EioRenderStats = provide { marrow.SimHostV2(sim) } {
+        eio_submit_world_render(mut cache, st, atlas, frame)
+    }
+    assert r2.bundles_visible == 1u32
+    assert r2.bundle_rebuilds == 0u32
+    assert r2.meshes_registered == 0u32
+    assert r2.opaque_instances == 1u32
+    assert EioRenderCache.bundle_dirty_gen(cache, 0i32, p0) == .Some(1u64)
+
+    // Frame 3: neighbor connection changes conn_masks -> rebuilds p0 and bumps dirty_gen to 2.
+    let p1: u64 = graph.pack_pos(3i32, 64i32, 2i32)
+    let _ = ConduitWorld.add_conduit(mut st.conduits, 0i32, p1, COND_ENERGY, COND_TIER_BASIC)
+    let _ = ConduitWorld.rebuild_if_dirty(mut st.conduits)
+    marrow.sim_advance_frame(sim)
+    let r3: EioRenderStats = provide { marrow.SimHostV2(sim) } {
+        eio_submit_world_render(mut cache, st, atlas, frame)
+    }
+    assert r3.bundles_visible == 2u32
+    assert r3.bundle_rebuilds == 2u32
+    assert EioRenderCache.bundle_dirty_gen(cache, 0i32, p0) == .Some(2u64)
+    assert EioRenderCache.bundle_dirty_gen(cache, 0i32, p1) == .Some(1u64)
+
+    // Frame 4: endpoint IO change on p0 rebuilds only p0 (p1 stays cached at gen 1).
+    let ep: FaceConduitEndpoint = FaceConduitEndpoint {
+        bundle_idx: b0,
+        face: FACE_UP,
+        cond_type: COND_ITEM,
+        mode: EP_MODE_IN,
+        channel: 3u8,
+        priority: 0i16,
+        flags: 0u8,
+        speed_upg: 0u8,
+        filter_id: 0u32,
+    }
+    assert ConduitWorld.set_endpoint(mut st.conduits, b0, ep)
+    let _ = ConduitWorld.rebuild_if_dirty(mut st.conduits)
+    marrow.sim_advance_frame(sim)
+    let r4: EioRenderStats = provide { marrow.SimHostV2(sim) } {
+        eio_submit_world_render(mut cache, st, atlas, frame)
+    }
+    assert r4.bundle_rebuilds == 1u32
+    assert EioRenderCache.bundle_dirty_gen(cache, 0i32, p0) == .Some(3u64)
+    assert EioRenderCache.bundle_dirty_gen(cache, 0i32, p1) == .Some(1u64)
+
+    // Frame 5: toggling endpoint mode from IN to OUT bumps p0 dirty_gen to 4.
+    ep.mode = EP_MODE_OUT
+    assert ConduitWorld.set_endpoint(mut st.conduits, b0, ep)
+    marrow.sim_advance_frame(sim)
+    let r5: EioRenderStats = provide { marrow.SimHostV2(sim) } {
+        eio_submit_world_render(mut cache, st, atlas, frame)
+    }
+    assert r5.bundle_rebuilds == 1u32
+    assert EioRenderCache.bundle_dirty_gen(cache, 0i32, p0) == .Some(4u64)
+
+    // Frame 6: clearing GPU handles re-registers without rebuilding vertex buffers.
+    let gen_before: u64 = EioRenderCache.bundle_dirty_gen(cache, 0i32, p0) ?? 0u64
+    EioRenderCache.clear_gpu_handles(mut cache)
+    marrow.sim_advance_frame(sim)
+    let r6: EioRenderStats = provide { marrow.SimHostV2(sim) } {
+        eio_submit_world_render(mut cache, st, atlas, frame)
+    }
+    assert r6.bundle_rebuilds == 0u32
+    assert r6.meshes_registered == 2u32
+    assert EioRenderCache.bundle_dirty_gen(cache, 0i32, p0) == .Some(gen_before)
+
+    // Frame 7: applying a facade on p0 bumps p0 dirty_gen to 5 (p1 untouched).
+    assert ConduitWorld.set_facade(mut st.conduits, 0i32, p0, 1u16, FACADE_FLAG_STANDARD)
+    marrow.sim_advance_frame(sim)
+    let r7: EioRenderStats = provide { marrow.SimHostV2(sim) } {
+        eio_submit_world_render(mut cache, st, atlas, frame)
+    }
+    assert r7.bundle_rebuilds == 1u32
+    assert EioRenderCache.bundle_dirty_gen(cache, 0i32, p0) == .Some(5u64)
+    assert EioRenderCache.bundle_dirty_gen(cache, 0i32, p1) == .Some(1u64)
+
+    // Frame 8: invalidate_all rebuilds both bundles; unloading chunk drops visibility to 0.
+    EioRenderCache.invalidate_all(mut cache)
+    marrow.sim_advance_frame(sim)
+    let r8: EioRenderStats = provide { marrow.SimHostV2(sim) } {
+        eio_submit_world_render(mut cache, st, atlas, frame)
+    }
+    assert r8.bundle_rebuilds == 2u32
+    assert EioRenderCache.bundle_dirty_gen(cache, 0i32, p0) == .Some(6u64)
+
+    ConduitWorld.on_chunk_loaded(mut st.conduits, 0i32, 0i32, 0i32, false)
+    marrow.sim_advance_frame(sim)
+    let r9: EioRenderStats = provide { marrow.SimHostV2(sim) } {
+        eio_submit_world_render(mut cache, st, atlas, frame)
+    }
+    assert r9.bundles_visible == 0u32 && r9.opaque_instances == 0u32
+}
+
+test "erw_yeta_wrench_filter_hide_and_dim_alpha" {
+    let st: EnderIoModState = EnderIoModState.new()
+    ConduitWorld.on_chunk_loaded(mut st.conduits, 0i32, 0i32, 0i32, true)
+    let p_mix: u64 = graph.pack_pos(0i32, 64i32, 0i32)
+    let .Some(bm) = ConduitWorld.add_conduit(mut st.conduits, 0i32, p_mix, COND_ENERGY, COND_TIER_BASIC) else {
+        assert false
+        return
+    }
+    let _ = ConduitWorld.add_conduit(mut st.conduits, 0i32, p_mix, COND_ITEM, COND_TIER_BASIC)
+    let _ = ConduitWorld.add_conduit(mut st.conduits, 0i32, p_mix, COND_FLUID, COND_TIER_BASIC)
+    assert ConduitWorld.set_endpoint(mut st.conduits, bm, FaceConduitEndpoint {
+        bundle_idx: bm,
+        face: FACE_EAST,
+        cond_type: COND_ENERGY,
+        mode: EP_MODE_OUT,
+        channel: 0u8,
+        priority: 0i16,
+        flags: 0u8,
+        speed_upg: 0u8,
+        filter_id: 0u32,
+    })
+    assert ConduitWorld.set_facade(mut st.conduits, 0i32, p_mix, 1u16, FACADE_FLAG_STANDARD)
+
+    // Bundle with only fluid conduit (completely hidden under energy-only HideOthers).
+    let p_fluid: u64 = graph.pack_pos(1i32, 64i32, 0i32)
+    let _ = ConduitWorld.add_conduit(mut st.conduits, 0i32, p_fluid, COND_FLUID, COND_TIER_BASIC)
+    let _ = ConduitWorld.rebuild_if_dirty(mut st.conduits)
+
+    let atlas: EioRenderAtlas = EioRenderAtlas.full()
+    let cache: EioRenderCache = EioRenderCache.new()
+    let base: EioRenderFrame = EioRenderFrame.new(0i32, 0.5f64, 65.5f64, 4.0f64)
+
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    // HideOthers (energy only): facade hidden, p_mix keeps energy + collar/IO, p_fluid omitted.
+    let f_hide: EioRenderFrame = EioRenderFrame.with_yeta(move base, COND_BIT_ENERGY, .HideOthers)
+    let rh: EioRenderStats = provide { marrow.SimHostV2(sim) } {
+        eio_submit_world_render(mut cache, st, atlas, f_hide)
+    }
+    assert rh.bundles_visible == 2u32
+    assert rh.opaque_instances == 1u32
+    assert rh.yeta_ghost_instances == 0u32
+    let .Some(ei_mix) = EioRenderCache.find_bundle_entry(cache, 0i32, p_mix) else { assert false; return }
+    assert !cache.bundles[ei_mix].has_facade
+    // Energy cube (6 quads) + collar (6 quads) + IO stripe (5 quads) = 17 quads.
+    assert cache.bundles[ei_mix].opaque.quad_count > 6u32
+    assert cache.bundles[ei_mix].yeta_ghost.quad_count == 0u32
+
+    // DimOthers (energy only, alpha 0x33): p_mix gets opaque energy + ghost fluid/item; p_fluid gets ghost only.
+    marrow.sim_advance_frame(sim)
+    let f_dim: EioRenderFrame = EioRenderFrame.with_yeta(move f_hide, COND_BIT_ENERGY, .DimOthers)
+    f_dim.yeta_dim_alpha = 0x33u8
+    let rd: EioRenderStats = provide { marrow.SimHostV2(sim) } {
+        eio_submit_world_render(mut cache, st, atlas, f_dim)
+    }
+    assert rd.opaque_instances == 1u32
+    assert rd.yeta_ghost_instances == 2u32
+    let .Some(ghost_inst) = erw_t_find_first_tag(sim, EIO_RENDER_TAG_BUNDLE_YETA_GHOST) else {
+        assert false
+        return
+    }
+    assert ghost_inst.rgba_le == bundle_pack_rgba_le(0xFFFF_FF33u32)
+}
+
+test "erw_painted_facades_route_to_opaque_cutout_and_translucent_buckets" {
+    let st: EnderIoModState = EnderIoModState.new()
+    ConduitWorld.on_chunk_loaded(mut st.conduits, 0i32, 0i32, 0i32, true)
+    let p_o: u64 = graph.pack_pos(0i32, 64i32, 0i32)
+    let p_c: u64 = graph.pack_pos(2i32, 64i32, 0i32)
+    let p_t: u64 = graph.pack_pos(4i32, 64i32, 0i32)
+    let _ = ConduitWorld.add_conduit(mut st.conduits, 0i32, p_o, COND_ENERGY, COND_TIER_BASIC)
+    let _ = ConduitWorld.add_conduit(mut st.conduits, 0i32, p_c, COND_ITEM, COND_TIER_BASIC)
+    let _ = ConduitWorld.add_conduit(mut st.conduits, 0i32, p_t, COND_FLUID, COND_TIER_BASIC)
+
+    let atlas: EioRenderAtlas = EioRenderAtlas.full()
+    let k_cutout: content.CanonicalKey = content.CanonicalKey.block("minecraft", "oak_leaves")
+    let sid_cut: u16 = EioFacadeSkinPalette.intern(mut atlas.facade_palette, k_cutout)
+    assert sid_cut == 1u16
+    atlas.mmdl = erw_t_build_mmdl_cube("minecraft:oak_leaves", "minecraft:block/oak_leaves", "minecraft:block/oak_leaves", 1u8)
+    atlas.sprites.push(EioSpriteUvEntry {
+        sprite_hash: content.id_hash_full("minecraft:block/oak_leaves"),
+        uv: mesh.SpriteUv.new(0.25f32, 0.25f32, 0.5f32, 0.5f32),
+    })
+
+    // p_o: opaque facade (unregistered skin 2 -> fallback unpainted opaque CC0 facade, skips internals).
+    assert ConduitWorld.set_facade(mut st.conduits, 0i32, p_o, 2u16, FACADE_FLAG_STANDARD)
+    // p_c: cutout painted facade (MMDL render_type 1 -> cutout shell + internal opaque conduit).
+    assert ConduitWorld.set_facade(mut st.conduits, 0i32, p_c, sid_cut, FACADE_FLAG_STANDARD)
+    // p_t: transparent facade -> translucent shell + internal opaque conduit.
+    assert ConduitWorld.set_facade(mut st.conduits, 0i32, p_t, 2u16, FACADE_FLAG_TRANSPARENT)
+
+    let cache: EioRenderCache = EioRenderCache.new()
+    let frame: EioRenderFrame = EioRenderFrame.new(0i32, 2.0f64, 65.0f64, 6.0f64)
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    let r: EioRenderStats = provide { marrow.SimHostV2(sim) } {
+        eio_submit_world_render(mut cache, st, atlas, frame)
+    }
+    assert r.bundles_visible == 3u32
+    // Opaque: p_o facade + p_c internals + p_t internals = 3.
+    assert r.opaque_instances == 3u32
+    assert r.cutout_instances == 1u32
+    assert r.translucent_instances == 1u32
+
+    let .Some(ei_o) = EioRenderCache.find_bundle_entry(cache, 0i32, p_o) else { assert false; return }
+    assert cache.bundles[ei_o].facade_bucket == EIO_FACADE_BUCKET_OPAQUE
+    assert cache.bundles[ei_o].opaque.quad_count == 6u32
+
+    let .Some(ei_c) = EioRenderCache.find_bundle_entry(cache, 0i32, p_c) else { assert false; return }
+    assert cache.bundles[ei_c].facade_bucket == EIO_FACADE_BUCKET_CUTOUT
+    assert cache.bundles[ei_c].cutout.quad_count == 6u32
+    assert cache.bundles[ei_c].opaque.quad_count == 6u32
+
+    let .Some(ei_t) = EioRenderCache.find_bundle_entry(cache, 0i32, p_t) else { assert false; return }
+    assert cache.bundles[ei_t].facade_bucket == EIO_FACADE_BUCKET_TRANSLUCENT
+    assert cache.bundles[ei_t].translucent.quad_count == 6u32
+    assert cache.bundles[ei_t].opaque.quad_count == 6u32
+
+    let .Some(cut_inst) = erw_t_find_first_tag(sim, EIO_RENDER_TAG_BUNDLE_CUTOUT) else { assert false; return }
+    assert (cut_inst.meta[2] & EIO_RENDER_MESH_FLAG_CUTOUT) != 0u16
+
+    let .Some(trn_inst) = erw_t_find_first_tag(sim, EIO_RENDER_TAG_BUNDLE_TRANSLUCENT) else { assert false; return }
+    assert trn_inst.rgba_le == bundle_pack_rgba_le(0xFFFF_FF00u32 | BUNDLE_FACADE_ALPHA_TRANSPARENT.to_u32())
+
+    // Verify bucket submission order: opaque before cutout before translucent.
+    let order_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut ss: marrow.SimState| -> bool {
+        let last_o: u64 = 0u64
+        let first_c: u64 = 9999u64
+        let first_t: u64 = 9999u64
+        let di: u64 = 0u64
+        while di < ss.mesh_draws.len() {
+            if ss.mesh_draws[di].instances.len() > 0u64 {
+                let tag: u16 = ss.mesh_draws[di].instances[0u64].meta[3]
+                if tag == EIO_RENDER_TAG_BUNDLE_OPAQUE { last_o = di }
+                if tag == EIO_RENDER_TAG_BUNDLE_CUTOUT && di < first_c { first_c = di }
+                if tag == EIO_RENDER_TAG_BUNDLE_TRANSLUCENT && di < first_t { first_t = di }
+            }
+            di += 1u64
+        }
+        last_o < first_c && first_c < first_t
+    })
+    assert order_ok
+}
+
+test "erw_capbank_ctm47_cluster_and_live_fill_gauge_rebuild" {
+    let st: EnderIoModState = EnderIoModState.new()
+    let p0: world_pool.DimPos = world_pool.DimPos.new(0i32, 0i32, 64i32, 0i32)
+    let p1: world_pool.DimPos = world_pool.DimPos.new(0i32, 1i32, 64i32, 0i32)
+    let .Some(_) = CapacitorBankPool.place_at(mut st.world.banks, p0, .Vibrant, 0i64) else { assert false; return }
+    let .Some(ci) = CapacitorBankPool.place_at(mut st.world.banks, p1, .Vibrant, 0i64) else { assert false; return }
+
+    let atlas: EioRenderAtlas = EioRenderAtlas.full()
+    let cache: EioRenderCache = EioRenderCache.new()
+    let frame: EioRenderFrame = EioRenderFrame.new(0i32, 0.5f64, 65.5f64, 5.0f64)
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    // Empty cluster: 5 exposed CTM faces per member (interior east/west culled), 0 gauge bars.
+    let r1: EioRenderStats = provide { marrow.SimHostV2(sim) } {
+        eio_submit_world_render(mut cache, st, atlas, frame)
+    }
+    assert r1.capbanks_visible == 2u32
+    assert r1.capbank_rebuilds == 2u32
+    assert r1.opaque_instances == 2u32
+    assert cache.capbanks[0u64].mesh.quad_count == 5u32
+    assert cache.capbanks[1u64].mesh.quad_count == 5u32
+    assert EioRenderCache.capbank_dirty_gen(cache, p0) == .Some(1u64)
+
+    // Steady-state frame: 0 rebuilds.
+    marrow.sim_advance_frame(sim)
+    let r2: EioRenderStats = provide { marrow.SimHostV2(sim) } {
+        eio_submit_world_render(mut cache, st, atlas, frame)
+    }
+    assert r2.capbank_rebuilds == 0u32
+    assert EioRenderCache.capbank_dirty_gen(cache, p0) == .Some(1u64)
+
+    // Charge cluster to 50%: rebuilds both members with 3 exposed horizontal gauge bar quads each (5 + 3 = 8).
+    st.world.banks.clusters[ci].energy = st.world.banks.clusters[ci].capacity / 2i64
+    marrow.sim_advance_frame(sim)
+    let r3: EioRenderStats = provide { marrow.SimHostV2(sim) } {
+        eio_submit_world_render(mut cache, st, atlas, frame)
+    }
+    assert r3.capbank_rebuilds == 2u32
+    assert cache.capbanks[0u64].mesh.quad_count == 8u32
+    assert cache.capbanks[1u64].mesh.quad_count == 8u32
+    assert EioRenderCache.capbank_dirty_gen(cache, p0) == .Some(2u64)
+}
+
+test "erw_enchanter_book_bobs_and_rotates_and_tanks_render_liquid_and_gas" {
+    let st: EnderIoModState = EnderIoModState.new()
+    let enc_idx: u64 = MachinePool.add(mut st.world.machines, .Enchanter, CapacitorSlot.none(), 0i32, 64i32, 0i32, 0i32)
+    st.world.machines.sub_mode[enc_idx] = mesh.FACE_SOUTH
+    st.world.machines.active[enc_idx] = true
+
+    // Empty tank (skipped), water basic tank (bottom-up), vapor_of_levity pressurized tank (top-down gas).
+    let _: u64 = MachinePool.add_fluid_tank(mut st.world.machines, false, 2i32, 64i32, 0i32, 0i32)
+    let t_water: u64 = MachinePool.add_fluid_tank(mut st.world.machines, false, 3i32, 64i32, 0i32, 0i32)
+    let _: i64 = MachinePool.tank_fill(mut st.world.machines, t_water, eio_fluid_key(ID_FLUID_WATER), 4_000i64, false)
+    let t_gas: u64 = MachinePool.add_fluid_tank(mut st.world.machines, true, 4i32, 64i32, 0i32, 0i32)
+    let _: i64 = MachinePool.tank_fill(mut st.world.machines, t_gas, eio_fluid_key(ID_FLUID_VAPOR_OF_LEVITY), 8_000i64, false)
+
+    let atlas: EioRenderAtlas = EioRenderAtlas.full()
+    let cache: EioRenderCache = EioRenderCache.new()
+    let frame: EioRenderFrame = EioRenderFrame.new(0i32, 2.0f64, 65.0f64, 5.0f64)
+    frame.time_sec = 0.0f64
+
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    let r1: EioRenderStats = provide { marrow.SimHostV2(sim) } {
+        eio_submit_world_render(mut cache, st, atlas, frame)
+    }
+    assert r1.enchanters_visible == 1u32
+    assert r1.tanks_visible == 2u32
+    assert r1.opaque_instances == 1u32
+    assert r1.translucent_instances == 2u32
+    assert cache.enchanters.len() == 1u64
+    assert cache.enchanters[0u64].mesh.quad_count == 12u32
+    assert cache.tanks.len() == 2u64
+    assert cache.tanks[0u64].mesh.quad_count == 6u32
+    assert cache.tanks[1u64].mesh.quad_count == 6u32
+
+    // Water rises from bottom (~1.25/16); buoyant gas descends from top (~14.75/16).
+    let (w_lo, w_hi): (f32, f32) = erw_t_v32_min_max_y(cache.tanks[0u64].mesh.v32)
+    let (g_lo, g_hi): (f32, f32) = erw_t_v32_min_max_y(cache.tanks[1u64].mesh.v32)
+    assert w_lo < 0.2f32 && w_hi < 0.5f32
+    assert g_hi > 0.8f32 && g_lo > 0.5f32
+
+    let .Some(b1) = erw_t_find_first_tag(sim, EIO_RENDER_TAG_ENCHANTER_BOOK) else { assert false; return }
+    let qlen1: f32 = b1.quat[0] * b1.quat[0] + b1.quat[1] * b1.quat[1] + b1.quat[2] * b1.quat[2] + b1.quat[3] * b1.quat[3]
+    assert erw_t_approx_f32(qlen1, 1.0f32, 0.0001f32)
+
+    // Advance time: book bobs and rotates smoothly without rebuilding cached mesh.
+    marrow.sim_advance_frame(sim)
+    frame.time_sec = 0.75f64
+    let r2: EioRenderStats = provide { marrow.SimHostV2(sim) } {
+        eio_submit_world_render(mut cache, st, atlas, frame)
+    }
+    assert r2.meshes_registered == 0u32
+    assert cache.enchanters.len() == 1u64
+    let .Some(b2) = erw_t_find_first_tag(sim, EIO_RENDER_TAG_ENCHANTER_BOOK) else { assert false; return }
+    assert b2.rel_pos_sx[1] != b1.rel_pos_sx[1]
+    assert b2.quat[1] != b1.quat[1]
+    let qlen2: f32 = b2.quat[0] * b2.quat[0] + b2.quat[1] * b2.quat[1] + b2.quat[2] * b2.quat[2] + b2.quat[3] * b2.quat[3]
+    assert erw_t_approx_f32(qlen2, 1.0f32, 0.0001f32)
+}
+
+test "erw_obelisk_heads_range_boxes_and_vacuum_wireframes" {
+    let st: EnderIoModState = EnderIoModState.new()
+    st.obelisks.obelisks.push(Obelisk {
+        kind: .Aversion,
+        dim: 0i32,
+        x: 0i32,
+        y: 64i32,
+        z: 0i32,
+        range: 8u8,
+        energy: 10_000i64,
+        active: true,
+        mob_filter_mask: 1u64,
+    })
+    st.obelisks.obelisks.push(Obelisk {
+        kind: .Inhibitor,
+        dim: 0i32,
+        x: 3i32,
+        y: 64i32,
+        z: 0i32,
+        range: 12u8,
+        energy: 0i64,
+        active: false,
+        mob_filter_mask: 0u64,
+    })
+    // Standalone XpObelisk machine renders floating head (deduplicated against obelisks list).
+    let _: u64 = MachinePool.add(mut st.world.machines, .XpObelisk, CapacitorSlot.none(), 5i32, 64i32, 0i32, 0i32)
+
+    let vac_i: u64 = MachinePool.add(mut st.world.machines, .VacuumChest, CapacitorSlot.none(), -2i32, 64i32, 0i32, 0i32)
+    MachinePool.set_range(mut st.world.machines, vac_i, 4u8)
+    let vac_x: u64 = MachinePool.add(mut st.world.machines, .XpVacuum, CapacitorSlot.none(), -4i32, 64i32, 0i32, 0i32)
+    MachinePool.set_range(mut st.world.machines, vac_x, 3u8)
+
+    let atlas: EioRenderAtlas = EioRenderAtlas.full()
+    let cache: EioRenderCache = EioRenderCache.new()
+    let frame: EioRenderFrame = EioRenderFrame.new(0i32, 0.0f64, 65.0f64, 8.0f64)
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    // Default: 3 floating heads, 0 wireframe boxes.
+    let r1: EioRenderStats = provide { marrow.SimHostV2(sim) } {
+        eio_submit_world_render(mut cache, st, atlas, frame)
+    }
+    assert r1.obelisks_visible == 3u32
+    assert r1.range_boxes_drawn == 0u32
+    assert r1.line_segments == 0u32
+
+    // Enable Aversion Obelisk range via cache helper + VacuumChest range via sub_mode bit + XpVacuum via cache.
+    let ob_pos: world_pool.DimPos = world_pool.DimPos.new(0i32, 0i32, 64i32, 0i32)
+    let vx_pos: world_pool.DimPos = world_pool.DimPos.new(0i32, -4i32, 64i32, 0i32)
+    EioRenderCache.set_range_visible(mut cache, ob_pos, true)
+    EioRenderCache.set_range_visible(mut cache, vx_pos, true)
+    st.world.machines.sub_mode[vac_i] = EIO_RENDER_SHOW_RANGE_BIT
+    assert EioRenderCache.is_range_visible(cache, ob_pos)
+
+    marrow.sim_advance_frame(sim)
+    let r2: EioRenderStats = provide { marrow.SimHostV2(sim) } {
+        eio_submit_world_render(mut cache, st, atlas, frame)
+    }
+    assert r2.range_boxes_drawn == 3u32
+    assert r2.line_segments == 36u32
+    let (_, _, _, lines2, _): (u64, u64, u64, u64, u64) = erw_t_sim_counts(sim)
+    assert lines2 == 36u64
+
+    // Turn off Aversion range box -> drops to 2 boxes (24 lines).
+    EioRenderCache.set_range_visible(mut cache, ob_pos, false)
+    assert !EioRenderCache.is_range_visible(cache, ob_pos)
+    marrow.sim_advance_frame(sim)
+    let r3: EioRenderStats = provide { marrow.SimHostV2(sim) } {
+        eio_submit_world_render(mut cache, st, atlas, frame)
+    }
+    assert r3.range_boxes_drawn == 2u32
+    assert r3.line_segments == 24u32
+}
+
+test "erw_staff_of_travelling_highlight_outline_and_beam" {
+    let st: EnderIoModState = EnderIoModState.new()
+    // Looking along +Z (yaw = 0, pitch = 0) from (0.5, 64.5, 0.5).
+    st.travel_anchors.push(TravelAnchor.new(11u32, 0i32, 0i32, 64i32, 10i32, "Main", 1u64, 2u64, .Public))
+    st.travel_anchors.push(TravelAnchor.new(22u32, 0i32, 0i32, 64i32, 6i32, "Secret", 99u64, 88u64, .Private))
+    st.travel_anchors.push(TravelAnchor.new(33u32, 0i32, 20i32, 64i32, 0i32, "Side", 1u64, 2u64, .Public))
+
+    let atlas: EioRenderAtlas = EioRenderAtlas.full()
+    let cache: EioRenderCache = EioRenderCache.new()
+    let eye: marrow.Vec3d = marrow.Vec3d { x: 0.5f64, y: 64.5f64, z: 0.5f64 }
+    let frame: EioRenderFrame = EioRenderFrame.new(0i32, eye.x, eye.y, eye.z)
+
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    // Not holding staff -> no highlight, no beam.
+    let r0: EioRenderStats = provide { marrow.SimHostV2(sim) } {
+        eio_submit_world_render(mut cache, st, atlas, frame)
+    }
+    assert r0.highlighted_anchor_id == 0u32 && r0.line_segments == 0u32 && r0.beam_segments == 0u32
+
+    // Holding staff aimed at +Z: skips closer private anchor 22, locks public anchor 11.
+    marrow.sim_advance_frame(sim)
+    frame.staff = EioStaffRenderAim.looking(eye, 0.0f64, 0.0f64)
+    frame.staff.player_hi = 1u64
+    frame.staff.player_lo = 2u64
+    let r1: EioRenderStats = provide { marrow.SimHostV2(sim) } {
+        eio_submit_world_render(mut cache, st, atlas, frame)
+    }
+    assert r1.highlighted_anchor_id == 11u32
+    assert r1.range_boxes_drawn == 1u32
+    assert r1.line_segments == 12u32
+    assert r1.beam_segments == 1u32
+
+    let (lines, beams, additive, hdr_flag): (u64, u64, bool, bool) = std.sync.Shared.with_mutex<marrow.SimState, (u64, u64, bool, bool)>(
+        sim,
+        |mut ss: marrow.SimState| -> (u64, u64, bool, bool) {
+            let add: bool = ss.volumetric_beams.len() > 0u64 && ss.volumetric_beams[0u64].additive
+            let hdr: bool = ss.volumetric_beams.len() > 0u64
+                && ss.volumetric_beams[0u64].segments.len() > 0u64
+                && (ss.volumetric_beams[0u64].segments[0u64].uv_flags[0] & EIO_RENDER_BEAM_ADDITIVE_HDR) != 0u16
+            let lc: u64 = if ss.beam_draws.len() > 0u64 { ss.beam_draws[0u64].segments.len() } else { 0u64 }
+            let bc: u64 = if ss.volumetric_beams.len() > 0u64 { ss.volumetric_beams[0u64].segments.len() } else { 0u64 }
+            (lc, bc, add, hdr)
+        },
+    )
+    assert lines == 12u64 && beams == 1u64 && additive && hdr_flag
+}
+
+test "erw_distance_culling_nonfinite_guards_and_zero_alloc_sig" {
+    let st: EnderIoModState = EnderIoModState.new()
+    ConduitWorld.on_chunk_loaded(mut st.conduits, 0i32, 0i32, 0i32, true)
+    ConduitWorld.on_chunk_loaded(mut st.conduits, 0i32, 4i32, 0i32, true)
+    let p_near: u64 = graph.pack_pos(2i32, 64i32, 0i32)
+    let p_far: u64 = graph.pack_pos(70i32, 64i32, 0i32)
+    let _ = ConduitWorld.add_conduit(mut st.conduits, 0i32, p_near, COND_ENERGY, COND_TIER_BASIC)
+    let _ = ConduitWorld.add_conduit(mut st.conduits, 0i32, p_far, COND_ENERGY, COND_TIER_BASIC)
+    let p_cb_near: world_pool.DimPos = world_pool.DimPos.new(0i32, 3i32, 64i32, 0i32)
+    let _ = CapacitorBankPool.place_at(mut st.world.banks, p_cb_near, .Vibrant, 1_000_000i64)
+    let _ = CapacitorBankPool.place_at(mut st.world.banks, world_pool.DimPos.new(0i32, 80i32, 64i32, 0i32), .Vibrant, 0i64)
+    let _ = MachinePool.add(mut st.world.machines, .Enchanter, CapacitorSlot.none(), 90i32, 64i32, 0i32, 0i32)
+    st.obelisks.obelisks.push(Obelisk {
+        kind: .Attractor,
+        dim: 0i32,
+        x: 100i32,
+        y: 64i32,
+        z: 0i32,
+        range: 6u8,
+        energy: 1_000i64,
+        active: true,
+        mob_filter_mask: 0u64,
+    })
+
+    let atlas: EioRenderAtlas = EioRenderAtlas.full()
+    let cache: EioRenderCache = EioRenderCache.new()
+    let frame: EioRenderFrame = EioRenderFrame.new(0i32, 0.5f64, 64.5f64, 0.5f64)
+    frame.max_dist = 16.0f64
+    frame.show_all_obelisk_ranges = true
+
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    let r: EioRenderStats = provide { marrow.SimHostV2(sim) } {
+        eio_submit_world_render(mut cache, st, atlas, frame)
+    }
+    assert r.bundles_visible == 1u32
+    assert r.capbanks_visible == 1u32
+    assert r.enchanters_visible == 0u32
+    assert r.obelisks_visible == 0u32
+    assert r.range_boxes_drawn == 0u32
+    assert r.culled_count == 4u32
+
+    // Non-finite camera or non-positive max_dist emits zero GPU calls.
+    marrow.sim_advance_frame(sim)
+    let bad: EioRenderFrame = move frame
+    bad.camera.x = std.f64.NAN
+    let rb: EioRenderStats = provide { marrow.SimHostV2(sim) } {
+        eio_submit_world_render(mut cache, st, atlas, bad)
+    }
+    assert rb.mesh_draw_calls == 0u32 && rb.line_segments == 0u32 && rb.beam_segments == 0u32
+    let (_, dc_b, _, _, _): (u64, u64, u64, u64, u64) = erw_t_sim_counts(sim)
+    assert dc_b == 0u64
+
+    bad.camera.x = 0.0f64
+    bad.max_dist = 0.0f64
+    let rz: EioRenderStats = provide { marrow.SimHostV2(sim) } {
+        eio_submit_world_render(mut cache, st, atlas, bad)
+    }
+    assert rz.mesh_draw_calls == 0u32
+
+    // Zero-allocation signature & vertex hash probe.
+    let .Some(ei_near) = EioRenderCache.find_bundle_entry(cache, 0i32, p_near) else { assert false; return }
+    let probe: u64 = erw_t_zero_alloc_sig_probe(
+        st.conduits,
+        st.conduits.bundles[0u64],
+        st.world.banks,
+        p_cb_near,
+        atlas,
+        cache.bundles[ei_near].opaque.v32,
+    )
+    assert probe != 0u64
+}
+
+test "erw_capbank_interior_cull_obelisk_dedup_staff_override_and_atlas_resolve" {
+    let st: EnderIoModState = EnderIoModState.new()
+    // 3x3x3 Activated CapBank cluster: 26 exposed shell members, 1 fully occluded interior member.
+    let dx: i32 = 0i32
+    while dx < 3i32 {
+        let dy: i32 = 0i32
+        while dy < 3i32 {
+            let dz: i32 = 0i32
+            while dz < 3i32 {
+                let _ = CapacitorBankPool.place_at(
+                    mut st.world.banks,
+                    world_pool.DimPos.new(0i32, dx, 64i32 + dy, dz),
+                    .Activated,
+                    1_000_000i64,
+                )
+                dz += 1i32
+            }
+            dy += 1i32
+        }
+        dx += 1i32
+    }
+
+    // Duplicate XpObelisk at (10, 64, 0) in both obelisks and machines; range 0 emits no wireframe box.
+    st.obelisks.obelisks.push(Obelisk {
+        kind: .Experience,
+        dim: 0i32,
+        x: 10i32,
+        y: 64i32,
+        z: 0i32,
+        range: 0u8,
+        energy: 0i64,
+        active: true,
+        mob_filter_mask: 0u64,
+    })
+    let _: u64 = MachinePool.add(mut st.world.machines, .XpObelisk, CapacitorSlot.none(), 10i32, 64i32, 0i32, 0i32)
+
+    // Staff override anchor ID in-range vs out-of-range.
+    st.travel_anchors.push(TravelAnchor.new(55u32, 0i32, -8i32, 64i32, 0i32, "West", 0u64, 0u64, .Public))
+
+    let custom_uv: mesh.SpriteUv = mesh.SpriteUv.new(0.125f32, 0.125f32, 0.25f32, 0.25f32)
+    let atlas: EioRenderAtlas = EioRenderAtlas.from_sprites(
+        [EioSpriteUvEntry {
+            sprite_hash: content.id_hash_full("enderio:block/conduit_connector"),
+            uv: custom_uv,
+        }],
+        mesh.SpriteUv.full(),
+    )
+    assert atlas.conduits.connector.u0 == 0.125f32
+
+    let cache: EioRenderCache = EioRenderCache.new()
+    let frame: EioRenderFrame = EioRenderFrame.new(0i32, 1.5f64, 65.5f64, 12.0f64)
+    frame.show_all_obelisk_ranges = true
+    frame.staff = EioStaffRenderAim.looking(marrow.Vec3d { x: 1.5f64, y: 65.5f64, z: 12.0f64 }, 0.0f64, 0.0f64)
+    frame.staff.override_anchor_id = 55u32
+
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    let r: EioRenderStats = provide { marrow.SimHostV2(sim) } {
+        eio_submit_world_render(mut cache, st, atlas, frame)
+    }
+    assert r.capbanks_visible == 27u32
+    assert r.obelisks_visible == 1u32
+    // 26 exposed capbank blocks + 1 obelisk head = 27 opaque instances (interior block skipped).
+    assert r.opaque_instances == 27u32
+    // Only the overridden travel anchor outline box (12 lines), not the range==0 obelisk.
+    assert r.highlighted_anchor_id == 55u32
+    assert r.range_boxes_drawn == 1u32
+    assert r.line_segments == 12u32
+    assert r.beam_segments == 1u32
+}

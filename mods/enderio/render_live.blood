@@ -1,0 +1,2426 @@
+namespace enderio
+
+// Live world-render caching and `marrow.GpuV2` submission for Ender IO.
+//
+// Builds canonical 32-byte `mesh.Vertex32` geometry via `bundle_render.blood` and
+// `conduit_mesh.blood` emitters, caches per-bundle and per-member meshes behind
+// content/state fingerprints so steady-state frames perform zero rebuilds or
+// duplicate `GpuV2.mesh_register` calls, culls by squared camera distance in
+// `f64`, and submits batched camera-relative `marrow.MeshInstance` and
+// `marrow.BeamSegment` records through `marrow.GpuV2`.
+//
+// All private items use the `erw_` / `ERW_` prefix. `mods/enderio` does not
+// depend on `gpu`, so the ABI flag bit values below mirror `packages/engine/gpu`.
+
+/// Default world-render culling radius in blocks (matches `TRAVEL_DEFAULT_STAFF_RANGE`).
+pub const EIO_RENDER_DEFAULT_MAX_DIST: f64 = TRAVEL_DEFAULT_STAFF_RANGE
+
+/// Default alpha byte (`0..255`) for dimmed non-selected conduits under `EioYetaMode.DimOthers`.
+pub const EIO_RENDER_YETA_DIM_ALPHA: u8 = 0x40u8
+
+/// Bit inside `MachinePool.sub_mode` enabling range wireframe display for vacuum machines
+/// (matches the `PoweredSpawner` `show_range` bit convention in `mod_hooks.blood`).
+pub const EIO_RENDER_SHOW_RANGE_BIT: u8 = 2u8
+
+/// Default horizontal face mask for Capacitor Bank live vertical energy gauge bars.
+pub const EIO_RENDER_CAPBANK_GAUGE_ALL: u8 =
+    mesh.FACE_MASK_NORTH | mesh.FACE_MASK_SOUTH | mesh.FACE_MASK_WEST | mesh.FACE_MASK_EAST
+
+/// Vertical bob amplitude in block pixels (`1/16` block) for the floating Enchanter book.
+pub const EIO_RENDER_BOOK_BOB_PX: f32 = 1.0f32
+
+/// Angular speed in radians per second for the Enchanter book vertical bob oscillation.
+pub const EIO_RENDER_BOOK_BOB_RAD_S: f32 = 2.0f32
+
+/// Gentle continuous yaw rotation speed in radians per second for the Enchanter book.
+pub const EIO_RENDER_BOOK_YAW_RAD_S: f32 = 0.6f32
+
+/// Vertical bob amplitude in world blocks for floating Obelisk head icons.
+pub const EIO_RENDER_HEAD_BOB_BLOCKS: f32 = 0.0625f32
+
+/// Gentle continuous yaw rotation speed in radians per second for Obelisk head icons.
+pub const EIO_RENDER_HEAD_YAW_RAD_S: f32 = 1.2f32
+
+/// Logical pixel width for Obelisk and Vacuum range wireframe bounding boxes.
+pub const EIO_RENDER_RANGE_LINE_PX: f32 = 1.5f32
+
+/// Logical pixel width for the highlighted Travel Anchor selection wireframe outline.
+pub const EIO_RENDER_ANCHOR_LINE_PX: f32 = 2.5f32
+
+/// World-block thickness for the Staff of Travelling targeting beam.
+pub const EIO_RENDER_STAFF_BEAM_WIDTH: f32 = 0.055f32
+
+/// Additive HDR glow strength for the Staff of Travelling targeting beam.
+pub const EIO_RENDER_STAFF_BEAM_GLOW: f32 = 1.35f32
+
+/// Instance flag (`MeshInstance.meta[2]`) enabling cutout alpha-test discard in `FSH_INSTANCED_MESH`.
+pub const EIO_RENDER_MESH_FLAG_CUTOUT: u16 = 8u16
+
+/// Beam segment flag (`BeamSegment.uv_flags[0]`) selecting screen-space pixel width.
+pub const EIO_RENDER_BEAM_PIXEL_WIDTH: u16 = 1u16
+
+/// Beam segment flag (`BeamSegment.uv_flags[0]`) enabling dashed wireframe stipple.
+pub const EIO_RENDER_BEAM_XRAY_DASH: u16 = 2u16
+
+/// Beam segment flag (`BeamSegment.uv_flags[0]`) selecting additive HDR beam shading.
+pub const EIO_RENDER_BEAM_ADDITIVE_HDR: u16 = 4u16
+
+/// Draw-order bucket index for opaque geometry (matches `EIO_FACADE_BUCKET_OPAQUE`).
+pub const EIO_RENDER_BUCKET_OPAQUE: u8 = EIO_FACADE_BUCKET_OPAQUE
+
+/// Draw-order bucket index for cutout geometry (matches `EIO_FACADE_BUCKET_CUTOUT`).
+pub const EIO_RENDER_BUCKET_CUTOUT: u8 = EIO_FACADE_BUCKET_CUTOUT
+
+/// Draw-order bucket index for translucent geometry (matches `EIO_FACADE_BUCKET_TRANSLUCENT`).
+pub const EIO_RENDER_BUCKET_TRANSLUCENT: u8 = EIO_FACADE_BUCKET_TRANSLUCENT
+
+/// Draw-order bucket index for dimmed Yeta Wrench ghost conduits (submitted after translucent).
+pub const EIO_RENDER_BUCKET_YETA_GHOST: u8 = 3u8
+
+/// `Vertex32.joints[1]` material identifier for Capacitor Bank CTM casing faces.
+pub const EIO_RENDER_MAT_CAPBANK: u8 = 11u8
+
+/// `Vertex32.joints[1]` material identifier for Capacitor Bank energy gauge bars.
+pub const EIO_RENDER_MAT_CAPBANK_BAR: u8 = 12u8
+
+/// `Vertex32.joints[1]` material identifier for Enchanter floating book pages.
+pub const EIO_RENDER_MAT_BOOK_PAGE: u8 = 13u8
+
+/// `Vertex32.joints[1]` material identifier for Enchanter floating book covers.
+pub const EIO_RENDER_MAT_BOOK_COVER: u8 = 14u8
+
+/// `Vertex32.joints[1]` material identifier for Fluid Tank inner liquid volumes.
+pub const EIO_RENDER_MAT_TANK_FLUID: u8 = 15u8
+
+/// `Vertex32.joints[1]` material identifier for floating Obelisk head icons.
+pub const EIO_RENDER_MAT_OBELISK_HEAD: u8 = 16u8
+
+/// `MeshInstance.meta[3]` tag for an opaque conduit bundle mesh instance.
+pub const EIO_RENDER_TAG_BUNDLE_OPAQUE: u16 = 200u16
+
+/// `MeshInstance.meta[3]` tag for a cutout conduit facade mesh instance.
+pub const EIO_RENDER_TAG_BUNDLE_CUTOUT: u16 = 201u16
+
+/// `MeshInstance.meta[3]` tag for a translucent conduit facade mesh instance.
+pub const EIO_RENDER_TAG_BUNDLE_TRANSLUCENT: u16 = 202u16
+
+/// `MeshInstance.meta[3]` tag for a dimmed Yeta Wrench ghost conduit instance.
+pub const EIO_RENDER_TAG_BUNDLE_YETA_GHOST: u16 = 203u16
+
+/// `MeshInstance.meta[3]` tag for a 47-tile CTM Capacitor Bank member instance.
+pub const EIO_RENDER_TAG_CAPBANK: u16 = 210u16
+
+/// `MeshInstance.meta[3]` tag for a floating Enchanter 3D book instance.
+pub const EIO_RENDER_TAG_ENCHANTER_BOOK: u16 = 220u16
+
+/// `MeshInstance.meta[3]` tag for a Fluid Tank inner liquid volume instance.
+pub const EIO_RENDER_TAG_FLUID_TANK: u16 = 230u16
+
+/// `MeshInstance.meta[3]` tag for a floating Obelisk head icon instance.
+pub const EIO_RENDER_TAG_OBELISK_HEAD: u16 = 240u16
+
+priv const ERW_TWO_PI: f64 = 6.283185307179586f64
+priv const ERW_INV16: f32 = 0.0625f32
+priv const ERW_DEFAULT_LIGHT: u8 = 240u8
+priv const ERW_DEFAULT_AO: u8 = 255u8
+priv const ERW_HASH_SEED_MIX: u64 = 0x9E37_79B9_7F4A_7C15u64
+priv const ERW_AUX_CONDUIT_MASK: u8 = 0xF0u8
+priv const ERW_BUCKET_COUNT: u8 = 4u8
+priv const ERW_FILL_QUANT_STEPS: f32 = 256.0f32
+priv const ERW_BOOK_OPEN_IDLE: f32 = 0.65f32
+priv const ERW_BOOK_OPEN_ACTIVE: f32 = 1.0f32
+priv const ERW_BOOK_OPEN_Q_IDLE: u8 = 10u8
+priv const ERW_BOOK_OPEN_Q_ACTIVE: u8 = 16u8
+priv const ERW_BOOK_EMISSIVE_IDLE: u8 = 24u8
+priv const ERW_BOOK_EMISSIVE_ACTIVE: u8 = 96u8
+priv const ERW_HEAD_BASE_Y: f64 = 0.72f64
+priv const ERW_HEAD_MIN_PX: f32 = 4.0f32
+priv const ERW_HEAD_MAX_PX: f32 = 12.0f32
+priv const ERW_HEAD_EMISSIVE_ACTIVE: u8 = 96u8
+priv const ERW_HEAD_EMISSIVE_IDLE: u8 = 16u8
+priv const ERW_RANGE_DASH_PX: f32 = 12.0f32
+priv const ERW_ANCHOR_PAD: f64 = 0.02f64
+priv const ERW_STAFF_EYE_DROP_Y: f64 = 0.25f64
+priv const ERW_COLOR_ANCHOR_LINE: u32 = 0x38F2D0FFu32
+priv const ERW_COLOR_STAFF_BEAM_START: u32 = 0x38F2D0CCu32
+priv const ERW_COLOR_STAFF_BEAM_END: u32 = 0x9EFFEEFFu32
+priv const ERW_COLOR_VACUUM_ITEM: u32 = 0x4DA6FFFFu32
+priv const ERW_COLOR_VACUUM_XP: u32 = 0x7FFF2AFFu32
+priv const ERW_TANK_ALPHA_LIQUID: u32 = 0xD8u32
+priv const ERW_TANK_ALPHA_GAS: u32 = 0xB0u32
+
+// ---------------------------------------------------------------------------
+// Public configuration, atlas, state-handle, and per-frame telemetry types
+// ---------------------------------------------------------------------------
+
+/// Controls how non-selected conduit types are rendered while holding the Yeta Wrench.
+@derive(Copy, Eq)
+pub enum EioYetaMode {
+    /// Hide facades while keeping every conduit type opaque and visible.
+    ShowAll,
+    /// Hide facades, keep conduits matching `yeta_mask` opaque, and omit non-matching conduits.
+    HideOthers,
+    /// Hide facades, keep conduits matching `yeta_mask` opaque, and render non-matching conduits
+    /// as translucent ghosts using `yeta_dim_alpha`.
+    DimOthers,
+}
+
+/// Optional Staff of Travelling aiming parameters for a single rendered frame.
+pub struct EioStaffRenderAim {
+    /// `true` when the viewing player is holding `enderio:staff_of_travelling`.
+    pub holding_staff: bool
+    /// Player eye world-space position used for aim-cone testing and targeting beam origin.
+    pub eye: marrow.Vec3d
+    /// Player horizontal look yaw in degrees (Minecraft convention: `0` = `+Z`, `-90` = `+X`).
+    pub yaw_deg: f64
+    /// Player vertical look pitch in degrees (`-90` = up, `+90` = down).
+    pub pitch_deg: f64
+    /// Maximum anchor lock distance in blocks (clamped to `EioRenderFrame.max_dist`).
+    pub max_anchor_dist: f64
+    /// Minimum cosine between look direction and vector to anchor center.
+    pub cone_cos: f64
+    /// Upper 64 bits of the viewing player's UUID for anchor access checks.
+    pub player_hi: u64
+    /// Lower 64 bits of the viewing player's UUID for anchor access checks.
+    pub player_lo: u64
+    /// `true` when the viewing player supplies the target anchor's passcode.
+    pub has_passcode: bool
+    /// Optional explicit `TravelAnchor.id` to highlight (`0` auto-selects via aim cone).
+    pub override_anchor_id: u32
+}
+
+/// Returns a disabled `EioStaffRenderAim` (`holding_staff = false`).
+pub fn EioStaffRenderAim.none() -> EioStaffRenderAim {
+    EioStaffRenderAim {
+        holding_staff: false,
+        eye: marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 },
+        yaw_deg: 0.0f64,
+        pitch_deg: 0.0f64,
+        max_anchor_dist: TRAVEL_DEFAULT_STAFF_RANGE,
+        cone_cos: STAFF_ANCHOR_CONE_COS,
+        player_hi: 0u64,
+        player_lo: 0u64,
+        has_passcode: false,
+        override_anchor_id: 0u32,
+    }
+}
+
+/// Returns an active `EioStaffRenderAim` aiming from `eye` along `(yaw_deg, pitch_deg)`
+/// with default Staff of Travelling range and aim-cone cosine.
+pub fn EioStaffRenderAim.looking(eye: marrow.Vec3d, yaw_deg: f64, pitch_deg: f64) -> EioStaffRenderAim {
+    EioStaffRenderAim {
+        holding_staff: true,
+        eye: eye,
+        yaw_deg: yaw_deg,
+        pitch_deg: pitch_deg,
+        max_anchor_dist: TRAVEL_DEFAULT_STAFF_RANGE,
+        cone_cos: STAFF_ANCHOR_CONE_COS,
+        player_hi: 0u64,
+        player_lo: 0u64,
+        has_passcode: false,
+        override_anchor_id: 0u32,
+    }
+}
+
+/// Per-frame camera, culling, animation, Yeta Wrench, and overlay parameters for
+/// `eio_submit_world_render`.
+pub struct EioRenderFrame {
+    /// Active dimension and camera world-space origin (subtracted in `f64`).
+    pub camera: EioRenderCamera
+    /// Maximum Euclidean render distance in blocks (evaluated via squared distance).
+    pub max_dist: f64
+    /// Elapsed client render time in seconds driving Enchanter book and Obelisk head motion.
+    pub time_sec: f64
+    /// Bitmask of conduit types (`COND_BIT_*`) selected by the Yeta Wrench (`YETA_MASK_ALL` = all).
+    pub yeta_mask: u8
+    /// `true` while the player is actively holding the Yeta Wrench (hides facades and enables filtering).
+    pub yeta_active: bool
+    /// Filtering mode applied to non-selected conduits when `yeta_active` is `true`.
+    pub yeta_mode: EioYetaMode
+    /// Alpha byte (`0..255`) applied to dimmed conduits under `EioYetaMode.DimOthers`.
+    pub yeta_dim_alpha: u8
+    /// Horizontal face mask selecting which exposed Capacitor Bank faces show live gauge bars.
+    pub capbank_gauge_mask: u8
+    /// When `true`, renders range wireframe boxes for every visible Obelisk with `range > 0`.
+    pub show_all_obelisk_ranges: bool
+    /// When `true`, renders range wireframe boxes for every visible `VacuumChest` and `XpVacuum`.
+    pub show_all_vacuum_ranges: bool
+    /// Staff of Travelling highlight aim parameters.
+    pub staff: EioStaffRenderAim
+}
+
+/// Constructs an `EioRenderFrame` at `(dim, x, y, z)` with `EIO_RENDER_DEFAULT_MAX_DIST`,
+/// Yeta Wrench inactive, all Capacitor Bank gauges enabled, and overlays off.
+pub fn EioRenderFrame.new(dim: i32, x: f64, y: f64, z: f64) -> EioRenderFrame {
+    EioRenderFrame {
+        camera: EioRenderCamera { dim: dim, x: x, y: y, z: z },
+        max_dist: EIO_RENDER_DEFAULT_MAX_DIST,
+        time_sec: 0.0f64,
+        yeta_mask: YETA_MASK_ALL,
+        yeta_active: false,
+        yeta_mode: .ShowAll,
+        yeta_dim_alpha: EIO_RENDER_YETA_DIM_ALPHA,
+        capbank_gauge_mask: EIO_RENDER_CAPBANK_GAUGE_ALL,
+        show_all_obelisk_ranges: false,
+        show_all_vacuum_ranges: false,
+        staff: EioStaffRenderAim.none(),
+    }
+}
+
+/// Returns `frame` with the Yeta Wrench active for `mask` and `mode`.
+pub fn EioRenderFrame.with_yeta(move frame: EioRenderFrame, mask: u8, mode: EioYetaMode) -> EioRenderFrame {
+    let next: EioRenderFrame = move frame
+    next.yeta_active = true
+    next.yeta_mask = mask
+    next.yeta_mode = mode
+    next
+}
+
+/// Resolved atlas `mesh.SpriteUv` table and painted-facade lookup tables supplied to
+/// `eio_submit_world_render`.
+pub struct EioRenderAtlas {
+    /// CC0 conduit, connector collar, IO overlay, and unpainted facade UVs.
+    pub conduits: EioConduitMeshUvs
+    /// `12x4` 47-tile CTM sheet UV for Basic Capacitor Banks.
+    pub capbank_basic_ctm: mesh.SpriteUv
+    /// `12x4` 47-tile CTM sheet UV for Activated Capacitor Banks.
+    pub capbank_activated_ctm: mesh.SpriteUv
+    /// `12x4` 47-tile CTM sheet UV for Vibrant Capacitor Banks.
+    pub capbank_vibrant_ctm: mesh.SpriteUv
+    /// Vertical energy gauge bar sprite UV for Capacitor Banks.
+    pub capbank_bar: mesh.SpriteUv
+    /// Enchanter floating book page texture UV.
+    pub enchanter_page: mesh.SpriteUv
+    /// Enchanter floating book cover texture UV.
+    pub enchanter_cover: mesh.SpriteUv
+    /// Fallback fluid sprite UV when a specific fluid sprite is absent from `sprites`.
+    pub fluid_default: mesh.SpriteUv
+    /// Fallback floating Obelisk head sprite UV when a kind-specific sprite is absent.
+    pub obelisk_head: mesh.SpriteUv
+    /// Per-world palette mapping `ConduitBundle.facade_skin_id` to target block keys.
+    pub facade_palette: EioFacadeSkinPalette
+    /// Optional `MMDL` v1 descriptor bytes used to resolve painted facade face sprites and render type.
+    pub mmdl: Vec<u8>
+    /// Flat atlas sprite table mapping `xxh64("ns:path", 0)` to normalized `mesh.SpriteUv`.
+    pub sprites: Vec<EioSpriteUvEntry>
+}
+
+/// Creates an `EioRenderAtlas` initialized with full `[0.0, 1.0]^2` UVs and empty facade tables.
+pub fn EioRenderAtlas.full() -> EioRenderAtlas {
+    let full: mesh.SpriteUv = mesh.SpriteUv.full()
+    EioRenderAtlas {
+        conduits: EioConduitMeshUvs.full(),
+        capbank_basic_ctm: full,
+        capbank_activated_ctm: full,
+        capbank_vibrant_ctm: full,
+        capbank_bar: full,
+        enchanter_page: full,
+        enchanter_cover: full,
+        fluid_default: full,
+        obelisk_head: full,
+        facade_palette: EioFacadeSkinPalette.new(),
+        mmdl: Vec.new<u8>(),
+        sprites: Vec.new<EioSpriteUvEntry>(),
+    }
+}
+
+priv fn erw_lookup_uv(sprites: [EioSpriteUvEntry], id: str, fallback: mesh.SpriteUv) -> mesh.SpriteUv {
+    match eio_find_sprite_uv(sprites, content.id_hash_full(id)) {
+        .Some(uv) => uv,
+        .None => fallback,
+    }
+}
+
+/// Resolves an `EioRenderAtlas` from stitched atlas `sprites`, falling back to `fallback`
+/// for any sprite absent from the slice.
+pub fn EioRenderAtlas.from_sprites(
+    sprites: [EioSpriteUvEntry],
+    fallback: mesh.SpriteUv,
+) -> EioRenderAtlas {
+    let copied: Vec<EioSpriteUvEntry> = Vec.with_capacity<EioSpriteUvEntry>(sprites.len())
+    let i: u64 = 0u64
+    while i < sprites.len() {
+        copied.push(sprites[i])
+        i += 1u64
+    }
+    EioRenderAtlas {
+        conduits: EioConduitMeshUvs.resolve(sprites, fallback),
+        capbank_basic_ctm: erw_lookup_uv(sprites, "enderio:block/basic_capacitor_bank_ctm", fallback),
+        capbank_activated_ctm: erw_lookup_uv(sprites, "enderio:block/advanced_capacitor_bank_ctm", fallback),
+        capbank_vibrant_ctm: erw_lookup_uv(sprites, "enderio:block/vibrant_capacitor_bank_ctm", fallback),
+        capbank_bar: erw_lookup_uv(sprites, "enderio:block/capacitor_bank_gauge", fallback),
+        enchanter_page: erw_lookup_uv(sprites, "enderio:block/enchanter", fallback),
+        enchanter_cover: erw_lookup_uv(sprites, "minecraft:item/book", fallback),
+        fluid_default: erw_lookup_uv(sprites, "minecraft:block/water_still", fallback),
+        obelisk_head: erw_lookup_uv(sprites, "enderio:block/obelisk", fallback),
+        facade_palette: EioFacadeSkinPalette.new(),
+        mmdl: Vec.new<u8>(),
+        sprites: move copied,
+    }
+}
+
+/// Cached packed `32 B` `mesh.Vertex32` mesh paired with its content hash and `GpuV2` handle.
+pub struct EioCachedMesh {
+    /// Packed `32 B` little-endian vertices and `u32` CCW triangle indices.
+    pub v32: mesh.Vertex32Builder
+    /// Total quads stored in `v32` (`0` when empty).
+    pub quad_count: u32
+    /// Deterministic non-zero `xxh64` digest of domain tag + `v32` bytes (`0` when empty).
+    pub asset_hash: u64
+    /// Registered `marrow.GpuV2.mesh_register` handle (`0` when empty or unregistered).
+    pub mesh_id: u32
+    /// Render bucket discriminant (`EIO_RENDER_BUCKET_*`).
+    pub bucket: u8
+    /// Monotonic generation incremented each time this buffer is rebuilt.
+    pub generation: u64
+}
+
+priv fn erw_cached_mesh_empty(bucket: u8) -> EioCachedMesh {
+    EioCachedMesh {
+        v32: mesh.Vertex32Builder.new(),
+        quad_count: 0u32,
+        asset_hash: 0u64,
+        mesh_id: 0u32,
+        bucket: bucket,
+        generation: 0u64,
+    }
+}
+
+priv fn erw_cached_mesh_reset(mut m: EioCachedMesh) {
+    mesh.Vertex32Builder.clear(mut m.v32)
+    m.quad_count = 0u32
+    m.asset_hash = 0u64
+    m.mesh_id = 0u32
+}
+
+/// Cached per-bundle mesh entry storing opaque, cutout, translucent, and Yeta ghost buckets.
+pub struct EioBundleMeshEntry {
+    /// Dimension identifier of the cached `ConduitBundle`.
+    pub dim: i32
+    /// Packed block coordinate (`graph.pack_pos`) of the cached `ConduitBundle`.
+    pub pos: u64
+    /// Last-seen `ConduitWorld.bundles` slab index (informational; lookup keys on `(dim, pos)`).
+    pub bundle_idx: u32
+    /// Fingerprint of connection masks, endpoints, facade, Yeta filter, and resolved UVs.
+    pub state_sig: u64
+    /// Monotonic dirty generation incremented only when the bundle mesh is rebuilt.
+    pub dirty_gen: u64
+    /// Last render frame number on which this bundle was visited.
+    pub last_frame: u64
+    /// Resolved facade bucket (`EIO_FACADE_BUCKET_*`) when `has_facade` is `true`.
+    pub facade_bucket: u8
+    /// `true` when the bundle currently renders a visible facade shell.
+    pub has_facade: bool
+    /// Canonical `0xRRGGBBAA` tint applied to visible facade instances.
+    pub facade_rgba: u32
+    /// Alpha byte applied to `yeta_ghost` instances.
+    pub yeta_ghost_alpha: u8
+    /// Opaque bucket (internal CC0 conduits or opaque painted facade shell).
+    pub opaque: EioCachedMesh
+    /// Cutout bucket (cutout painted facade shell, drawn with `EIO_RENDER_MESH_FLAG_CUTOUT`).
+    pub cutout: EioCachedMesh
+    /// Translucent bucket (transparent or `render_type == 3` facade shell).
+    pub translucent: EioCachedMesh
+    /// Dimmed Yeta Wrench ghost bucket for non-selected conduits under `EioYetaMode.DimOthers`.
+    pub yeta_ghost: EioCachedMesh
+}
+
+/// Cached per-member 47-tile CTM Capacitor Bank mesh entry.
+pub struct EioCapBankMeshEntry {
+    /// Dimension-qualified block coordinate of the Capacitor Bank member.
+    pub pos: world_pool.DimPos
+    /// Fingerprint of tier, occlusion, 6-face CTM masks, gauge mask, quantized fill, and UVs.
+    pub state_sig: u64
+    /// Monotonic dirty generation incremented only when this member mesh is rebuilt.
+    pub dirty_gen: u64
+    /// Last render frame number on which this member was visited.
+    pub last_frame: u64
+    /// Cached CTM casing and vertical gauge bar mesh.
+    pub mesh: EioCachedMesh
+}
+
+/// Shared keyed cached mesh entry used for Enchanter books, Fluid Tank liquids, and Obelisk heads.
+pub struct EioKeyedMeshEntry {
+    /// Deterministic 64-bit state key identifying this cached mesh variant.
+    pub key: u64
+    /// Monotonic generation incremented when rebuilt (`1` for immutable keyed variants).
+    pub dirty_gen: u64
+    /// Cached packed `Vertex32` mesh and `GpuV2` handle.
+    pub mesh: EioCachedMesh
+}
+
+priv struct ErwDrawGroup {
+    /// Render bucket discriminant (`0..3`).
+    pub bucket: u8
+    /// Registered `marrow.GpuV2` mesh handle.
+    pub mesh_id: u32
+    /// Accumulated camera-relative instances for the current frame.
+    pub instances: Vec<marrow.MeshInstance>
+}
+
+/// Persistent world-render mesh cache and reusable per-frame scratch buffers for Ender IO.
+pub struct EioRenderCache {
+    /// Monotonic count of `eio_submit_world_render` invocations (with valid camera).
+    pub frame: u64
+    /// Cached per-`ConduitBundle` mesh entries.
+    pub bundles: Vec<EioBundleMeshEntry>
+    /// Cached per-`CapacitorBank` member mesh entries.
+    pub capbanks: Vec<EioCapBankMeshEntry>
+    /// Shared cached Enchanter floating book meshes keyed by `(facing, open_q, uvs)`.
+    pub enchanters: Vec<EioKeyedMeshEntry>
+    /// Shared cached Fluid Tank liquid meshes keyed by `(pressurized, is_gas, fill_q, uv)`.
+    pub tanks: Vec<EioKeyedMeshEntry>
+    /// Shared cached Obelisk floating head meshes keyed by `(obelisk_kind, uv)`.
+    pub obelisk_heads: Vec<EioKeyedMeshEntry>
+    /// Block coordinates whose range wireframe overlay is toggled on.
+    pub range_overlay_blocks: Vec<world_pool.DimPos>
+    /// Lifetime count of `ConduitBundle` mesh rebuilds.
+    pub total_bundle_rebuilds: u64
+    /// Lifetime count of `CapacitorBank` member mesh rebuilds.
+    pub total_capbank_rebuilds: u64
+    /// Lifetime count of distinct `marrow.GpuV2.mesh_register` calls issued by this cache.
+    pub total_mesh_registrations: u64
+    /// Fast lookup from `(dim, bx, by, bz)` to `bundles` index.
+    priv bundle_index: Map<world_pool.DimPos, u64>
+    /// Fast lookup from `(dim, bx, by, bz)` to `capbanks` index.
+    priv capbank_index: Map<world_pool.DimPos, u64>
+    /// Fast lookup from content `asset_hash` to registered `marrow.GpuV2` mesh handle.
+    priv mesh_handles: Map<u64, u32>
+    /// Fast lookup from `(bucket << 32) | mesh_id` to active `draw_groups` slot for the frame.
+    priv group_index: Map<u64, u64>
+    /// Reusable per-frame instance draw batches grouped by `(bucket, mesh_id)`.
+    priv draw_groups: Vec<ErwDrawGroup>
+    /// Number of active slots inside `draw_groups` for the current frame.
+    priv active_groups: u64
+    /// Reusable wireframe line segment scratch buffer submitted via `GpuV2.line_draw`.
+    priv line_scratch: Vec<marrow.BeamSegment>
+    /// Reusable volumetric beam segment scratch buffer submitted via `GpuV2.beam_draw`.
+    priv beam_scratch: Vec<marrow.BeamSegment>
+}
+
+/// Summary telemetry returned by `eio_submit_world_render` for one submitted frame.
+@derive(Eq)
+pub struct EioRenderStats {
+    /// Loaded in-dimension `ConduitBundle`s that passed distance culling.
+    pub bundles_visible: u32
+    /// `ConduitBundle`s whose cached `Vertex32` mesh was rebuilt this frame.
+    pub bundle_rebuilds: u32
+    /// In-dimension `CapacitorBank` member blocks that passed distance culling.
+    pub capbanks_visible: u32
+    /// `CapacitorBank` member blocks whose cached CTM mesh was rebuilt this frame.
+    pub capbank_rebuilds: u32
+    /// In-dimension `Enchanter` machines whose floating book was submitted this frame.
+    pub enchanters_visible: u32
+    /// In-dimension non-empty `FluidTank` / `PressurizedFluidTank` volumes submitted this frame.
+    pub tanks_visible: u32
+    /// In-dimension Obelisk floating head icons submitted this frame (including deduplicated `XpObelisk`).
+    pub obelisks_visible: u32
+    /// Total wireframe bounding boxes emitted (Obelisk/Vacuum ranges plus highlighted Travel Anchor).
+    pub range_boxes_drawn: u32
+    /// Highlighted `TravelAnchor.id` targeted by the Staff of Travelling (`0` when none).
+    pub highlighted_anchor_id: u32
+    /// Total instances submitted in `EIO_RENDER_BUCKET_OPAQUE`.
+    pub opaque_instances: u32
+    /// Total instances submitted in `EIO_RENDER_BUCKET_CUTOUT`.
+    pub cutout_instances: u32
+    /// Total instances submitted in `EIO_RENDER_BUCKET_TRANSLUCENT`.
+    pub translucent_instances: u32
+    /// Total instances submitted in `EIO_RENDER_BUCKET_YETA_GHOST`.
+    pub yeta_ghost_instances: u32
+    /// Total `marrow.GpuV2.mesh_draw_instanced` batches issued this frame.
+    pub mesh_draw_calls: u32
+    /// Total new `marrow.GpuV2.mesh_register` calls issued this frame.
+    pub meshes_registered: u32
+    /// Total `marrow.BeamSegment` wireframe edges submitted via `GpuV2.line_draw`.
+    pub line_segments: u32
+    /// Total `marrow.BeamSegment` volumetric beams submitted via `GpuV2.beam_draw`.
+    pub beam_segments: u32
+    /// Total candidate world entries skipped by squared-distance culling.
+    pub culled_count: u32
+}
+
+/// Returns a zero-initialized `EioRenderStats`.
+pub fn EioRenderStats.zero() -> EioRenderStats {
+    EioRenderStats {
+        bundles_visible: 0u32,
+        bundle_rebuilds: 0u32,
+        capbanks_visible: 0u32,
+        capbank_rebuilds: 0u32,
+        enchanters_visible: 0u32,
+        tanks_visible: 0u32,
+        obelisks_visible: 0u32,
+        range_boxes_drawn: 0u32,
+        highlighted_anchor_id: 0u32,
+        opaque_instances: 0u32,
+        cutout_instances: 0u32,
+        translucent_instances: 0u32,
+        yeta_ghost_instances: 0u32,
+        mesh_draw_calls: 0u32,
+        meshes_registered: 0u32,
+        line_segments: 0u32,
+        beam_segments: 0u32,
+        culled_count: 0u32,
+    }
+}
+
+/// Creates an empty `EioRenderCache` with default initial capacities.
+pub fn EioRenderCache.new() -> EioRenderCache {
+    EioRenderCache.with_capacity(64u64, 32u64)
+}
+
+/// Creates an empty `EioRenderCache` pre-reserved for `bundle_cap` bundles and `capbank_cap`
+/// Capacitor Bank members.
+pub fn EioRenderCache.with_capacity(bundle_cap: u64, capbank_cap: u64) -> EioRenderCache {
+    EioRenderCache {
+        frame: 0u64,
+        bundles: Vec.with_capacity<EioBundleMeshEntry>(bundle_cap),
+        capbanks: Vec.with_capacity<EioCapBankMeshEntry>(capbank_cap),
+        enchanters: Vec.with_capacity<EioKeyedMeshEntry>(8u64),
+        tanks: Vec.with_capacity<EioKeyedMeshEntry>(32u64),
+        obelisk_heads: Vec.with_capacity<EioKeyedMeshEntry>(6u64),
+        range_overlay_blocks: Vec.new<world_pool.DimPos>(),
+        total_bundle_rebuilds: 0u64,
+        total_capbank_rebuilds: 0u64,
+        total_mesh_registrations: 0u64,
+        bundle_index: Map.new<world_pool.DimPos, u64>(),
+        capbank_index: Map.new<world_pool.DimPos, u64>(),
+        mesh_handles: Map.new<u64, u32>(),
+        group_index: Map.new<u64, u64>(),
+        draw_groups: Vec.with_capacity<ErwDrawGroup>(32u64),
+        active_groups: 0u64,
+        line_scratch: Vec.with_capacity<marrow.BeamSegment>(128u64),
+        beam_scratch: Vec.with_capacity<marrow.BeamSegment>(8u64),
+    }
+}
+
+/// Enables or disables the wireframe range bounding-box overlay for the block at `pos`.
+pub fn EioRenderCache.set_range_visible(
+    mut cache: EioRenderCache,
+    pos: world_pool.DimPos,
+    visible: bool,
+) {
+    let i: u64 = 0u64
+    let n: u64 = cache.range_overlay_blocks.len()
+    while i < n {
+        if cache.range_overlay_blocks[i] == pos {
+            if !visible {
+                let _ = try { cache.range_overlay_blocks.swap_remove(i)? } catch { std.NotFound { .. } => pos }
+            }
+            return
+        }
+        i += 1u64
+    }
+    if visible {
+        cache.range_overlay_blocks.push(pos)
+    }
+}
+
+/// Returns `true` when `pos` is registered in `cache.range_overlay_blocks`.
+pub fn EioRenderCache.is_range_visible(cache: EioRenderCache, pos: world_pool.DimPos) -> bool {
+    let i: u64 = 0u64
+    let n: u64 = cache.range_overlay_blocks.len()
+    while i < n {
+        if cache.range_overlay_blocks[i] == pos {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns the cached dirty generation of the `ConduitBundle` at `(dim, pos)`, or `.None`
+/// if not currently cached.
+pub fn EioRenderCache.bundle_dirty_gen(cache: EioRenderCache, dim: i32, pos: u64) -> Option<u64> {
+    let (bx, by, bz): (i32, i32, i32) = graph.unpack_pos(pos)
+    let key: world_pool.DimPos = world_pool.DimPos.new(dim, bx, by, bz)
+    match cache.bundle_index.lookup(key) {
+        .Some(idx) => {
+            if idx < cache.bundles.len() {
+                .Some(cache.bundles[idx].dirty_gen)
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}
+
+/// Returns the cached dirty generation of the `CapacitorBank` member at `pos`, or `.None`
+/// if not currently cached.
+pub fn EioRenderCache.capbank_dirty_gen(cache: EioRenderCache, pos: world_pool.DimPos) -> Option<u64> {
+    match cache.capbank_index.lookup(pos) {
+        .Some(idx) => {
+            if idx < cache.capbanks.len() {
+                .Some(cache.capbanks[idx].dirty_gen)
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}
+
+/// Returns the index inside `cache.bundles` for `(dim, pos)`, or `.None` if absent.
+pub fn EioRenderCache.find_bundle_entry(cache: EioRenderCache, dim: i32, pos: u64) -> Option<u64> {
+    let (bx, by, bz): (i32, i32, i32) = graph.unpack_pos(pos)
+    let key: world_pool.DimPos = world_pool.DimPos.new(dim, bx, by, bz)
+    match cache.bundle_index.lookup(key) {
+        .Some(idx) => if idx < cache.bundles.len() { .Some(idx) } else { .None },
+        .None => .None,
+    }
+}
+
+/// Forces every cached bundle and Capacitor Bank entry to rebuild on the next visible frame
+/// while preserving registered GPU handles and allocated backing buffers.
+pub fn EioRenderCache.invalidate_all(mut cache: EioRenderCache) {
+    let i: u64 = 0u64
+    while i < cache.bundles.len() {
+        cache.bundles[i].state_sig = 0u64
+        i += 1u64
+    }
+    i = 0u64
+    while i < cache.capbanks.len() {
+        cache.capbanks[i].state_sig = 0u64
+        i += 1u64
+    }
+}
+
+/// Clears all cached `marrow.GpuV2` handles (for OpenGL context recreation or hot reload)
+/// so subsequent frames re-register active meshes without discarding `range_overlay_blocks`.
+pub fn EioRenderCache.clear_gpu_handles(mut cache: EioRenderCache) {
+    cache.mesh_handles = Map.new<u64, u32>()
+    let i: u64 = 0u64
+    while i < cache.bundles.len() {
+        cache.bundles[i].opaque.mesh_id = 0u32
+        cache.bundles[i].cutout.mesh_id = 0u32
+        cache.bundles[i].translucent.mesh_id = 0u32
+        cache.bundles[i].yeta_ghost.mesh_id = 0u32
+        i += 1u64
+    }
+    i = 0u64
+    while i < cache.capbanks.len() {
+        cache.capbanks[i].mesh.mesh_id = 0u32
+        i += 1u64
+    }
+    i = 0u64
+    while i < cache.enchanters.len() {
+        cache.enchanters[i].mesh.mesh_id = 0u32
+        i += 1u64
+    }
+    i = 0u64
+    while i < cache.tanks.len() {
+        cache.tanks[i].mesh.mesh_id = 0u32
+        i += 1u64
+    }
+    i = 0u64
+    while i < cache.obelisk_heads.len() {
+        cache.obelisk_heads[i].mesh.mesh_id = 0u32
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-allocation hashing, culling, math, and geometry helpers
+// ---------------------------------------------------------------------------
+
+priv fn erw_nonzero_hash(h: u64) -> u64 {
+    if h == 0u64 { 1u64 } else { h }
+}
+
+priv fn erw_hash_u64_pair(seed: u64, a: u64, b: u64) -> u64 {
+    let buf: [u8; 16] = [0u8; 16]
+    wire.put_u64_le(mut buf, 0u64, a)
+    wire.put_u64_le(mut buf, 8u64, b)
+    std.hash.xxh64(buf, seed)
+}
+
+priv fn erw_hash_sprite_uv(seed: u64, uv: mesh.SpriteUv) -> u64 {
+    let buf: [u8; 16] = [0u8; 16]
+    wire.put_f32_le(mut buf, 0u64, uv.u0)
+    wire.put_f32_le(mut buf, 4u64, uv.v0)
+    wire.put_f32_le(mut buf, 8u64, uv.u1)
+    wire.put_f32_le(mut buf, 12u64, uv.v1)
+    std.hash.xxh64(buf, seed)
+}
+
+priv fn erw_hash_v32(domain: str, v32: mesh.Vertex32Builder) -> u64 {
+    let seed: u64 = content.id_hash_full(domain)
+    let h: u64 = std.hash.xxh64(v32.verts.view_of(), seed)
+    let chunk: [u8; 64] = [0u8; 64]
+    let n: u64 = v32.indices.len()
+    let i: u64 = 0u64
+    while i < n {
+        let take: u64 = if n - i < 16u64 { n - i } else { 16u64 }
+        let k: u64 = 0u64
+        while k < take {
+            wire.put_u32_le(mut chunk, k * 4u64, v32.indices[i + k])
+            k += 1u64
+        }
+        h = std.hash.xxh64(chunk[0u64..take * 4u64], h ^ ERW_HASH_SEED_MIX)
+        i += take
+    }
+    erw_nonzero_hash(erw_hash_u64_pair(h, v32.verts.len(), n))
+}
+
+priv fn erw_is_culled(
+    bx: i32,
+    by: i32,
+    bz: i32,
+    cam: EioRenderCamera,
+    max_dist_sq: f64,
+) -> bool {
+    let dx: f64 = (bx.to_f64() + 0.5f64) - cam.x
+    let dy: f64 = (by.to_f64() + 0.5f64) - cam.y
+    let dz: f64 = (bz.to_f64() + 0.5f64) - cam.z
+    let d2: f64 = dx * dx + dy * dy + dz * dz
+    !std.f64.is_finite(d2) || d2 > max_dist_sq
+}
+
+priv fn erw_wrap_angle_rad(rad: f64) -> f32 {
+    if !std.f64.is_finite(rad) {
+        return 0.0f32
+    }
+    let turns: f64 = std.f64.floor(rad / ERW_TWO_PI)
+    (rad - turns * ERW_TWO_PI).to_f32()
+}
+
+priv fn erw_quantize_fill(fill_ratio: f32) -> u16 {
+    if !std.f32.is_finite(fill_ratio) || fill_ratio <= 0.0f32 {
+        return 0u16
+    }
+    let r: f32 = std.num.clamp<f32>(fill_ratio, 0.0f32, 1.0f32)
+    let q: u16 = (r * ERW_FILL_QUANT_STEPS + 0.5f32).to_u16()
+    if q == 0u16 {
+        1u16
+    } else if q > 256u16 {
+        256u16
+    } else {
+        q
+    }
+}
+
+priv fn erw_ratio_i64(num: i64, den: i64) -> f32 {
+    if num <= 0i64 || den <= 0i64 {
+        return 0.0f32
+    }
+    if num >= den {
+        return 1.0f32
+    }
+    std.num.clamp<f32>((num.to_f64() / den.to_f64()).to_f32(), 0.0f32, 1.0f32)
+}
+
+priv fn erw_yeta_mode_u8(mode: EioYetaMode) -> u8 {
+    match mode {
+        .ShowAll => 0u8,
+        .HideOthers => 1u8,
+        .DimOthers => 2u8,
+    }
+}
+
+priv fn erw_translate_v32(mut v32: mesh.Vertex32Builder, dx: f32, dy: f32, dz: f32) {
+    let vc: u64 = mesh.Vertex32Builder.vertex_count(v32)
+    let i: u64 = 0u64
+    while i < vc {
+        let off: u64 = i * mesh.VERTEX32_BYTES
+        let px: f32 = wire.get_f32_le(v32.verts.view_of(), off + 0u64) + dx
+        let py: f32 = wire.get_f32_le(v32.verts.view_of(), off + 4u64) + dy
+        let pz: f32 = wire.get_f32_le(v32.verts.view_of(), off + 8u64) + dz
+        wire.put_f32_le(mut v32.verts.view_of_mut(), off + 0u64, px)
+        wire.put_f32_le(mut v32.verts.view_of_mut(), off + 4u64, py)
+        wire.put_f32_le(mut v32.verts.view_of_mut(), off + 8u64, pz)
+        i += 1u64
+    }
+}
+
+priv fn erw_clone_conduit_uvs(src: EioConduitMeshUvs, redstone_active: bool) -> EioConduitMeshUvs {
+    EioConduitMeshUvs {
+        conduits: EioConduitAtlasUvs {
+            energy: src.conduits.energy,
+            fluid: src.conduits.fluid,
+            item: src.conduits.item,
+            redstone: src.conduits.redstone,
+            redstone_active: src.conduits.redstone_active,
+            fallback: src.conduits.fallback,
+        },
+        connector: src.connector,
+        io_pull: src.io_pull,
+        io_push: src.io_push,
+        io_both: src.io_both,
+        io_disabled: src.io_disabled,
+        facade_standard: src.facade_standard,
+        facade_hardened: src.facade_hardened,
+        facade_transparent: src.facade_transparent,
+        facade_transparent_hardened: src.facade_transparent_hardened,
+        redstone_active: redstone_active,
+    }
+}
+
+priv fn erw_make_instance(
+    rx: f32,
+    ry: f32,
+    rz: f32,
+    quat: [f32; 4],
+    rgba: u32,
+    emissive: u8,
+    flags: u16,
+    part_tag: u16,
+) -> marrow.MeshInstance {
+    marrow.MeshInstance {
+        rel_pos_sx: [rx, ry, rz, 1.0f32],
+        quat: quat,
+        scale_yz: [1.0f32, 1.0f32],
+        uv_rect: [0u16, 0u16, 65535u16, 65535u16],
+        rgba_le: bundle_pack_rgba_le(rgba),
+        light_mat: [ERW_DEFAULT_LIGHT, ERW_DEFAULT_LIGHT, emissive, ERW_DEFAULT_AO],
+        meta: [0u16, 0u16, flags, part_tag],
+    }
+}
+
+priv fn erw_register_hash(
+    mut cache: EioRenderCache,
+    asset_hash: u64,
+    mut stats: EioRenderStats,
+) -> u32 needs { marrow.GpuV2 } {
+    if asset_hash == 0u64 {
+        return 0u32
+    }
+    if cache.mesh_handles.lookup(asset_hash) is .Some(existing) {
+        if existing != 0u32 {
+            return existing
+        }
+    }
+    let id: u32 = marrow.GpuV2.mesh_register(asset_hash)
+    if id != 0u32 {
+        cache.mesh_handles.insert(asset_hash, id)
+        cache.total_mesh_registrations += 1u64
+        stats.meshes_registered += 1u32
+    }
+    id
+}
+
+priv fn erw_resolve_handle(
+    mut cache: EioRenderCache,
+    quad_count: u32,
+    asset_hash: u64,
+    cur_id: u32,
+    mut stats: EioRenderStats,
+) -> u32 needs { marrow.GpuV2 } {
+    if quad_count == 0u32 || asset_hash == 0u64 {
+        return 0u32
+    }
+    if cur_id != 0u32 {
+        return cur_id
+    }
+    erw_register_hash(mut cache, asset_hash, mut stats)
+}
+
+priv fn erw_begin_frame(mut cache: EioRenderCache) {
+    cache.frame += 1u64
+    let i: u64 = 0u64
+    while i < cache.active_groups {
+        cache.draw_groups[i].instances.clear()
+        i += 1u64
+    }
+    cache.active_groups = 0u64
+    cache.group_index.clear()
+    cache.line_scratch.clear()
+    cache.beam_scratch.clear()
+}
+
+priv fn erw_queue_instance(
+    mut cache: EioRenderCache,
+    bucket: u8,
+    mesh_id: u32,
+    inst: marrow.MeshInstance,
+    mut stats: EioRenderStats,
+) {
+    if mesh_id == 0u32 {
+        return
+    }
+    let gkey: u64 = (bucket.to_u64() << 32u64) | mesh_id.to_u64()
+    if cache.group_index.lookup(gkey) is .Some(gi) {
+        if gi < cache.active_groups {
+            cache.draw_groups[gi].instances.push(inst)
+        }
+    } else {
+        let gi: u64 = cache.active_groups
+        if gi < cache.draw_groups.len() {
+            cache.draw_groups[gi].bucket = bucket
+            cache.draw_groups[gi].mesh_id = mesh_id
+            cache.draw_groups[gi].instances.clear()
+            cache.draw_groups[gi].instances.push(inst)
+        } else {
+            let insts: Vec<marrow.MeshInstance> = Vec.with_capacity<marrow.MeshInstance>(8u64)
+            insts.push(inst)
+            cache.draw_groups.push(ErwDrawGroup {
+                bucket: bucket,
+                mesh_id: mesh_id,
+                instances: move insts,
+            })
+        }
+        cache.group_index.insert(gkey, gi)
+        cache.active_groups += 1u64
+    }
+    if bucket == EIO_RENDER_BUCKET_OPAQUE {
+        stats.opaque_instances += 1u32
+    } else if bucket == EIO_RENDER_BUCKET_CUTOUT {
+        stats.cutout_instances += 1u32
+    } else if bucket == EIO_RENDER_BUCKET_TRANSLUCENT {
+        stats.translucent_instances += 1u32
+    } else {
+        stats.yeta_ghost_instances += 1u32
+    }
+}
+
+priv fn erw_flush_draws(
+    cache: EioRenderCache,
+    mut stats: EioRenderStats,
+) needs { marrow.GpuV2 } {
+    let b: u8 = 0u8
+    while b < ERW_BUCKET_COUNT {
+        let gi: u64 = 0u64
+        while gi < cache.active_groups {
+            if cache.draw_groups[gi].bucket == b
+                && cache.draw_groups[gi].mesh_id != 0u32
+                && cache.draw_groups[gi].instances.len() > 0u64
+            {
+                marrow.GpuV2.mesh_draw_instanced(
+                    cache.draw_groups[gi].mesh_id,
+                    cache.draw_groups[gi].instances.view_of(),
+                )
+                stats.mesh_draw_calls += 1u32
+            }
+            gi += 1u64
+        }
+        b += 1u8
+    }
+    if cache.line_scratch.len() > 0u64 {
+        marrow.GpuV2.line_draw(cache.line_scratch.view_of(), false)
+        stats.line_segments = cache.line_scratch.len().to_u32()
+    }
+    if cache.beam_scratch.len() > 0u64 {
+        marrow.GpuV2.beam_draw(cache.beam_scratch.view_of(), true)
+        stats.beam_segments = cache.beam_scratch.len().to_u32()
+    }
+}
+
+priv fn erw_push_line(
+    mut out: Vec<marrow.BeamSegment>,
+    cam: EioRenderCamera,
+    x0: f64,
+    y0: f64,
+    z0: f64,
+    x1: f64,
+    y1: f64,
+    z1: f64,
+    rgba_le: u32,
+    width_px: f32,
+    dash_px: f32,
+    flags: u16,
+) {
+    out.push(marrow.BeamSegment {
+        rel_start: [(x0 - cam.x).to_f32(), (y0 - cam.y).to_f32(), (z0 - cam.z).to_f32()],
+        width: width_px,
+        rel_end: [(x1 - cam.x).to_f32(), (y1 - cam.y).to_f32(), (z1 - cam.z).to_f32()],
+        glow_or_dash: dash_px,
+        rgba_start: rgba_le,
+        rgba_end: rgba_le,
+        uv_flags: [flags, 0u16, 0u16, 0u16],
+    })
+}
+
+priv fn erw_push_box_wireframe(
+    mut out: Vec<marrow.BeamSegment>,
+    cam: EioRenderCamera,
+    min_x: f64,
+    min_y: f64,
+    min_z: f64,
+    max_x: f64,
+    max_y: f64,
+    max_z: f64,
+    rgba: u32,
+    width_px: f32,
+    dash_px: f32,
+    flags: u16,
+) {
+    let col: u32 = bundle_pack_rgba_le(rgba)
+    // Bottom ring (4 edges at min_y).
+    erw_push_line(mut out, cam, min_x, min_y, min_z, max_x, min_y, min_z, col, width_px, dash_px, flags)
+    erw_push_line(mut out, cam, max_x, min_y, min_z, max_x, min_y, max_z, col, width_px, dash_px, flags)
+    erw_push_line(mut out, cam, max_x, min_y, max_z, min_x, min_y, max_z, col, width_px, dash_px, flags)
+    erw_push_line(mut out, cam, min_x, min_y, max_z, min_x, min_y, min_z, col, width_px, dash_px, flags)
+    // Top ring (4 edges at max_y).
+    erw_push_line(mut out, cam, min_x, max_y, min_z, max_x, max_y, min_z, col, width_px, dash_px, flags)
+    erw_push_line(mut out, cam, max_x, max_y, min_z, max_x, max_y, max_z, col, width_px, dash_px, flags)
+    erw_push_line(mut out, cam, max_x, max_y, max_z, min_x, max_y, max_z, col, width_px, dash_px, flags)
+    erw_push_line(mut out, cam, min_x, max_y, max_z, min_x, max_y, min_z, col, width_px, dash_px, flags)
+    // Vertical corner pillars (4 edges).
+    erw_push_line(mut out, cam, min_x, min_y, min_z, min_x, max_y, min_z, col, width_px, dash_px, flags)
+    erw_push_line(mut out, cam, max_x, min_y, min_z, max_x, max_y, min_z, col, width_px, dash_px, flags)
+    erw_push_line(mut out, cam, max_x, min_y, max_z, max_x, max_y, max_z, col, width_px, dash_px, flags)
+    erw_push_line(mut out, cam, min_x, min_y, max_z, min_x, max_y, max_z, col, width_px, dash_px, flags)
+}
+
+// ---------------------------------------------------------------------------
+// 1. 4-in-1 ConduitBundle caching, Yeta Wrench filter, and facade buckets
+// ---------------------------------------------------------------------------
+
+priv fn erw_bundle_endpoints_io(
+    world: ConduitWorld,
+    bundle_idx: u32,
+    bundle: ConduitBundle,
+    type_mask: u8,
+) -> (u32, u64) {
+    let face_bits: [u8; 6] = [0u8; 6]
+    let slot_bytes: [u8; 48] = [0u8; 48]
+    let bu: u64 = bundle_idx.to_u64()
+    if bu < world.ep_head.len() {
+        let cur: u32 = world.ep_head[bu]
+        let limit: u64 = world.endpoints.len()
+        let steps: u64 = 0u64
+        while cur != COND_EP_NONE && steps < limit {
+            let cu: u64 = cur.to_u64()
+            if cu >= limit || cu >= world.endpoint_alive.len() || cu >= world.ep_next.len() {
+                break
+            }
+            if world.endpoint_alive[cu] != 0u8 {
+                let ep: FaceConduitEndpoint = world.endpoints[cu]
+                if ep.face < FACE_COUNT && ep.cond_type < COND_TYPE_COUNT {
+                    let ct_bit: u8 = 1u8 << ep.cond_type
+                    let f_bit: u8 = graph.dir_bit(ep.face)
+                    if (type_mask & ct_bit) != 0u8
+                        && (bundle.end_masks[ep.cond_type.to_u64()] & f_bit) != 0u8
+                    {
+                        let slot: u64 = ep.face.to_u64() * 8u64 + ep.cond_type.to_u64()
+                        slot_bytes[slot] = ((ep.mode & 3u8) << 6u8) | (ep.channel & 0x0Fu8) | 0x20u8
+                        if ep.cond_type < EIO_CONDUIT_PRIMARY_COUNT {
+                            let fi: u64 = ep.face.to_u64()
+                            face_bits[fi] = face_bits[fi] | (ep.mode & 3u8)
+                        }
+                    }
+                }
+            }
+            cur = world.ep_next[cu]
+            steps += 1u64
+        }
+    }
+    let cfg: u32 = io_config_all(.Disabled)
+    let f: u8 = 0u8
+    while f < FACE_COUNT {
+        let bits: u8 = face_bits[f.to_u64()]
+        let mode: IoMode = if bits == EP_MODE_IN {
+            .Pull
+        } else if bits == EP_MODE_OUT {
+            .Push
+        } else if bits == EP_MODE_BOTH {
+            .PullPush
+        } else {
+            .Disabled
+        }
+        cfg = io_config_set(cfg, f, mode)
+        f += 1u8
+    }
+    let ep_sig: u64 = std.hash.xxh64(slot_bytes, 0x4549_4F45_5053_4947u64)
+    (cfg, ep_sig)
+}
+
+/// Computes the deterministic state fingerprint for a `ConduitBundle` including its
+/// type mask, tiers, neighbor connections, external endpoints, facade skin/flags,
+/// resolved facade target block, redstone active state, and Yeta Wrench filter.
+///
+/// Zero-allocation and always returns a non-zero `u64`.
+pub fn eio_bundle_render_sig(
+    world: ConduitWorld,
+    bundle_idx: u32,
+    bundle: ConduitBundle,
+    atlas: EioRenderAtlas,
+    frame: EioRenderFrame,
+    redstone_active: bool,
+) -> u64 {
+    let eff_mask: u8 = if frame.yeta_active && frame.yeta_mode != .ShowAll {
+        bundle.type_mask & frame.yeta_mask
+    } else {
+        bundle.type_mask
+    }
+    let (io_cfg, ep_sig): (u32, u64) = erw_bundle_endpoints_io(world, bundle_idx, bundle, eff_mask)
+    let buf: [u8; 40] = [0u8; 40]
+    buf[0u64] = bundle.type_mask
+    buf[1u64] = bundle.facade_flags
+    buf[2u64] = if frame.yeta_active { 1u8 } else { 0u8 }
+    buf[3u64] = if frame.yeta_active { frame.yeta_mask } else { YETA_MASK_ALL }
+    buf[4u64] = if frame.yeta_active { erw_yeta_mode_u8(frame.yeta_mode) } else { 0u8 }
+    buf[5u64] = if frame.yeta_active && frame.yeta_mode == .DimOthers { frame.yeta_dim_alpha } else { 0u8 }
+    buf[6u64] = if redstone_active { 1u8 } else { 0u8 }
+    buf[7u64] = 0u8
+    wire.put_u16_le(mut buf, 8u64, bundle.tier_bits)
+    wire.put_u16_le(mut buf, 10u64, bundle.facade_skin_id)
+    wire.put_u32_le(mut buf, 12u64, io_cfg)
+    let i: u64 = 0u64
+    while i < 8u64 {
+        buf[16u64 + i] = bundle.conn_masks[i]
+        buf[24u64 + i] = bundle.end_masks[i]
+        i += 1u64
+    }
+    wire.put_u64_le(mut buf, 32u64, ep_sig)
+    let h: u64 = std.hash.xxh64(buf, 0x4549_4F42_4E44_4C45u64)
+    if bundle.facade_skin_id != 0u16 && !frame.yeta_active {
+        let target_hash: u64 = match EioFacadeSkinPalette.lookup_key(atlas.facade_palette, bundle.facade_skin_id) {
+            .Some(tk) => tk.id_hash,
+            .None => 0u64,
+        }
+        let (fuv, rt): (mesh.FaceUvs, u8) = eio_resolve_bundle_facade_uvs(
+            bundle,
+            atlas.facade_palette,
+            atlas.mmdl.view_of(),
+            atlas.sprites.view_of(),
+            atlas.conduits,
+        )
+        h = erw_hash_u64_pair(h, target_hash, rt.to_u64())
+        let fi: u64 = 0u64
+        while fi < 6u64 {
+            h = erw_hash_sprite_uv(h, fuv.faces[fi])
+            fi += 1u64
+        }
+    }
+    h = erw_hash_sprite_uv(h, atlas.conduits.connector)
+    erw_nonzero_hash(h)
+}
+
+priv fn erw_zero_conduit_box() -> EioConduitBox {
+    EioConduitBox {
+        min_x: 0.0f32,
+        min_y: 0.0f32,
+        min_z: 0.0f32,
+        max_x: 0.0f32,
+        max_y: 0.0f32,
+        max_z: 0.0f32,
+        mat_id: EIO_CONDUIT_MAT_HUB,
+        face_mask: 0u8,
+    }
+}
+
+priv fn erw_emit_filtered_collars(
+    filtered_bundle: ConduitBundle,
+    io_cfg: u32,
+    uvs: EioConduitMeshUvs,
+    mut out: mesh.Vertex32Builder,
+) -> u32 {
+    let scratch: [EioConduitBox; 37] = [erw_zero_conduit_box(); 37]
+    let no_fac: EioFacadeOptions = EioFacadeOptions { facade_active: false, yeta_hide: true }
+    let cnt: u32 = eio_collect_bundle_boxes(filtered_bundle, no_fac, io_cfg, mut scratch)
+    let quads: u32 = 0u32
+    let i: u32 = 0u32
+    while i < cnt {
+        let bx: EioConduitBox = scratch[i.to_u64()]
+        if bx.mat_id == EIO_CONDUIT_MAT_COLLAR {
+            quads += eio_push_conduit_box_v32(bx, mesh.FaceUvs.uniform(uvs.connector), false, mut out)
+        } else if bx.mat_id == EIO_CONDUIT_MAT_IO_PULL {
+            quads += eio_push_conduit_box_v32(bx, mesh.FaceUvs.uniform(uvs.io_pull), false, mut out)
+        } else if bx.mat_id == EIO_CONDUIT_MAT_IO_PUSH {
+            quads += eio_push_conduit_box_v32(bx, mesh.FaceUvs.uniform(uvs.io_push), false, mut out)
+        } else if bx.mat_id == EIO_CONDUIT_MAT_IO_BOTH {
+            quads += eio_push_conduit_box_v32(bx, mesh.FaceUvs.uniform(uvs.io_both), false, mut out)
+        } else if bx.mat_id == EIO_CONDUIT_MAT_IO_DISABLED {
+            quads += eio_push_conduit_box_v32(bx, mesh.FaceUvs.uniform(uvs.io_disabled), false, mut out)
+        }
+        i += 1u32
+    }
+    quads
+}
+
+priv fn erw_finalize_bundle_bucket(
+    mut m: EioCachedMesh,
+    domain: str,
+    quads: u32,
+) -> u64 {
+    m.quad_count = quads
+    if quads == 0u32 {
+        m.asset_hash = 0u64
+        m.mesh_id = 0u32
+        return 0u64
+    }
+    let h: u64 = erw_hash_v32(domain, m.v32)
+    m.asset_hash = h
+    m.mesh_id = 0u32
+    m.generation += 1u64
+    h
+}
+
+priv fn erw_rebuild_bundle_entry(
+    mut cache: EioRenderCache,
+    eidx: u64,
+    world: ConduitWorld,
+    bundle_idx: u32,
+    bundle: ConduitBundle,
+    atlas: EioRenderAtlas,
+    frame: EioRenderFrame,
+    redstone_active: bool,
+    sig: u64,
+    mut stats: EioRenderStats,
+) needs { marrow.GpuV2 } {
+    erw_cached_mesh_reset(mut cache.bundles[eidx].opaque)
+    erw_cached_mesh_reset(mut cache.bundles[eidx].cutout)
+    erw_cached_mesh_reset(mut cache.bundles[eidx].translucent)
+    erw_cached_mesh_reset(mut cache.bundles[eidx].yeta_ghost)
+
+    let uvs: EioConduitMeshUvs = erw_clone_conduit_uvs(atlas.conduits, redstone_active)
+    let has_facade: bool = bundle.facade_skin_id != 0u16
+    let show_facade: bool = has_facade && !frame.yeta_active
+    let filter_active: bool = frame.yeta_active && frame.yeta_mode != .ShowAll
+
+    let q_opaque: u32 = 0u32
+    let q_cutout: u32 = 0u32
+    let q_translucent: u32 = 0u32
+    let q_ghost: u32 = 0u32
+    let facade_bucket: u8 = EIO_FACADE_BUCKET_OPAQUE
+    let emit_internals: bool = true
+
+    if show_facade {
+        let (io_cfg, _): (u32, u64) = erw_bundle_endpoints_io(world, bundle_idx, bundle, bundle.type_mask)
+        let fopts: EioFacadeOptions = EioFacadeOptions { facade_active: true, yeta_hide: false }
+        let (fq, fbucket): (u32, u8) = eio_emit_bundle_mesh_with_palette_v32(
+            bundle,
+            fopts,
+            io_cfg,
+            uvs,
+            atlas.facade_palette,
+            atlas.mmdl.view_of(),
+            atlas.sprites.view_of(),
+            mut cache.bundles[eidx].opaque.v32,
+            mut cache.bundles[eidx].cutout.v32,
+            mut cache.bundles[eidx].translucent.v32,
+        )
+        facade_bucket = fbucket
+        if fbucket == EIO_FACADE_BUCKET_OPAQUE {
+            q_opaque += fq
+            emit_internals = false
+        } else if fbucket == EIO_FACADE_BUCKET_CUTOUT {
+            q_cutout += fq
+        } else {
+            q_translucent += fq
+        }
+    }
+
+    if emit_internals {
+        let vis_mask: u8 = if filter_active { bundle.type_mask & frame.yeta_mask } else { bundle.type_mask }
+        let hid_mask: u8 = if filter_active { bundle.type_mask & (0xFFu8 ^ frame.yeta_mask) } else { 0u8 }
+
+        if vis_mask != 0u8 {
+            let (vis_io, _): (u32, u64) = erw_bundle_endpoints_io(world, bundle_idx, bundle, vis_mask)
+            if filter_active && hid_mask != 0u8 {
+                // Keep original 4-in-1 parallel conduit slot offsets so tubes do not jump while filtering,
+                // then add matching CC0 connector collars and IO overlay stripes.
+                q_opaque += emit_conduit_bundle_v32_textured(
+                    bundle,
+                    uvs.conduits,
+                    vis_mask,
+                    EIO_CONDUIT_MAT_HUB,
+                    mut cache.bundles[eidx].opaque.v32,
+                )
+                let vis_b: ConduitBundle = bundle
+                vis_b.type_mask = vis_mask
+                vis_b.facade_skin_id = 0u16
+                q_opaque += erw_emit_filtered_collars(
+                    vis_b,
+                    vis_io,
+                    uvs,
+                    mut cache.bundles[eidx].opaque.v32,
+                )
+            } else {
+                let no_fac: EioFacadeOptions = EioFacadeOptions { facade_active: false, yeta_hide: true }
+                let (iq, _): (u32, u8) = eio_emit_bundle_mesh_with_palette_v32(
+                    bundle,
+                    no_fac,
+                    vis_io,
+                    uvs,
+                    atlas.facade_palette,
+                    atlas.mmdl.view_of(),
+                    atlas.sprites.view_of(),
+                    mut cache.bundles[eidx].opaque.v32,
+                    mut cache.bundles[eidx].cutout.v32,
+                    mut cache.bundles[eidx].translucent.v32,
+                )
+                q_opaque += iq
+                let aux_mask: u8 = vis_mask & ERW_AUX_CONDUIT_MASK
+                if aux_mask != 0u8 {
+                    q_opaque += emit_conduit_bundle_v32_textured(
+                        bundle,
+                        uvs.conduits,
+                        aux_mask,
+                        EIO_CONDUIT_MAT_HUB,
+                        mut cache.bundles[eidx].opaque.v32,
+                    )
+                }
+            }
+        }
+
+        if filter_active && hid_mask != 0u8 && frame.yeta_mode == .DimOthers && frame.yeta_dim_alpha > 0u8 {
+            q_ghost += emit_conduit_bundle_v32_textured(
+                bundle,
+                uvs.conduits,
+                hid_mask,
+                EIO_CONDUIT_MAT_HUB,
+                mut cache.bundles[eidx].yeta_ghost.v32,
+            )
+        }
+    }
+
+    let h_o: u64 = erw_finalize_bundle_bucket(mut cache.bundles[eidx].opaque, "enderio:mesh/bundle_opaque", q_opaque)
+    let h_c: u64 = erw_finalize_bundle_bucket(mut cache.bundles[eidx].cutout, "enderio:mesh/bundle_cutout", q_cutout)
+    let h_t: u64 = erw_finalize_bundle_bucket(mut cache.bundles[eidx].translucent, "enderio:mesh/bundle_translucent", q_translucent)
+    let h_g: u64 = erw_finalize_bundle_bucket(mut cache.bundles[eidx].yeta_ghost, "enderio:mesh/bundle_yeta_ghost", q_ghost)
+
+    if h_o != 0u64 {
+        cache.bundles[eidx].opaque.mesh_id = erw_register_hash(mut cache, h_o, mut stats)
+    }
+    if h_c != 0u64 {
+        cache.bundles[eidx].cutout.mesh_id = erw_register_hash(mut cache, h_c, mut stats)
+    }
+    if h_t != 0u64 {
+        cache.bundles[eidx].translucent.mesh_id = erw_register_hash(mut cache, h_t, mut stats)
+    }
+    if h_g != 0u64 {
+        cache.bundles[eidx].yeta_ghost.mesh_id = erw_register_hash(mut cache, h_g, mut stats)
+    }
+
+    let fac_alpha: u32 = if (bundle.facade_flags & FACADE_FLAG_TRANSPARENT) != 0u8 {
+        BUNDLE_FACADE_ALPHA_TRANSPARENT.to_u32()
+    } else {
+        0xFFu32
+    }
+    cache.bundles[eidx].bundle_idx = bundle_idx
+    cache.bundles[eidx].state_sig = sig
+    cache.bundles[eidx].dirty_gen += 1u64
+    cache.bundles[eidx].has_facade = show_facade
+    cache.bundles[eidx].facade_bucket = facade_bucket
+    cache.bundles[eidx].facade_rgba = 0xFFFF_FF00u32 | fac_alpha
+    cache.bundles[eidx].yeta_ghost_alpha = frame.yeta_dim_alpha
+    cache.total_bundle_rebuilds += 1u64
+    stats.bundle_rebuilds += 1u32
+}
+
+priv fn erw_submit_bundles(
+    mut cache: EioRenderCache,
+    world: ConduitWorld,
+    atlas: EioRenderAtlas,
+    frame: EioRenderFrame,
+    max_dist_sq: f64,
+    mut stats: EioRenderStats,
+) needs { marrow.GpuV2 } {
+    let nb: u64 = world.bundles.len()
+    let bi: u64 = 0u64
+    while bi < nb {
+        let b: ConduitBundle = world.bundles[bi]
+        if bundle_is_loaded(b) && b.dim == frame.camera.dim && b.type_mask != 0u8 {
+            let (bx, by, bz): (i32, i32, i32) = graph.unpack_pos(b.pos)
+            if erw_is_culled(bx, by, bz, frame.camera, max_dist_sq) {
+                stats.culled_count += 1u32
+            } else {
+                stats.bundles_visible += 1u32
+                let bidx: u32 = bi.to_u32()
+                let rs_active: bool = (b.type_mask & COND_BIT_REDSTONE) != 0u8
+                    && ConduitWorld.redstone_bundle_packed(world, bidx) != 0u64
+                let sig: u64 = eio_bundle_render_sig(world, bidx, b, atlas, frame, rs_active)
+                let key: world_pool.DimPos = world_pool.DimPos.new(b.dim, bx, by, bz)
+                let eidx: u64 = match cache.bundle_index.lookup(key) {
+                    .Some(existing) => existing,
+                    .None => {
+                        let ni: u64 = cache.bundles.len()
+                        cache.bundles.push(EioBundleMeshEntry {
+                            dim: b.dim,
+                            pos: b.pos,
+                            bundle_idx: bidx,
+                            state_sig: 0u64,
+                            dirty_gen: 0u64,
+                            last_frame: 0u64,
+                            facade_bucket: EIO_FACADE_BUCKET_OPAQUE,
+                            has_facade: false,
+                            facade_rgba: 0xFFFF_FFFFu32,
+                            yeta_ghost_alpha: frame.yeta_dim_alpha,
+                            opaque: erw_cached_mesh_empty(EIO_RENDER_BUCKET_OPAQUE),
+                            cutout: erw_cached_mesh_empty(EIO_RENDER_BUCKET_CUTOUT),
+                            translucent: erw_cached_mesh_empty(EIO_RENDER_BUCKET_TRANSLUCENT),
+                            yeta_ghost: erw_cached_mesh_empty(EIO_RENDER_BUCKET_YETA_GHOST),
+                        })
+                        cache.bundle_index.insert(key, ni)
+                        ni
+                    }
+                }
+                if cache.bundles[eidx].state_sig != sig {
+                    erw_rebuild_bundle_entry(
+                        mut cache,
+                        eidx,
+                        world,
+                        bidx,
+                        b,
+                        atlas,
+                        frame,
+                        rs_active,
+                        sig,
+                        mut stats,
+                    )
+                } else {
+                    cache.bundles[eidx].bundle_idx = bidx
+                    let qo_c: u32 = cache.bundles[eidx].opaque.quad_count
+                    let ho_c: u64 = cache.bundles[eidx].opaque.asset_hash
+                    let io_c: u32 = cache.bundles[eidx].opaque.mesh_id
+                    cache.bundles[eidx].opaque.mesh_id = erw_resolve_handle(mut cache, qo_c, ho_c, io_c, mut stats)
+                    let qc_c: u32 = cache.bundles[eidx].cutout.quad_count
+                    let hc_c: u64 = cache.bundles[eidx].cutout.asset_hash
+                    let ic_c: u32 = cache.bundles[eidx].cutout.mesh_id
+                    cache.bundles[eidx].cutout.mesh_id = erw_resolve_handle(mut cache, qc_c, hc_c, ic_c, mut stats)
+                    let qt_c: u32 = cache.bundles[eidx].translucent.quad_count
+                    let ht_c: u64 = cache.bundles[eidx].translucent.asset_hash
+                    let it_c: u32 = cache.bundles[eidx].translucent.mesh_id
+                    cache.bundles[eidx].translucent.mesh_id = erw_resolve_handle(mut cache, qt_c, ht_c, it_c, mut stats)
+                    let qg_c: u32 = cache.bundles[eidx].yeta_ghost.quad_count
+                    let hg_c: u64 = cache.bundles[eidx].yeta_ghost.asset_hash
+                    let ig_c: u32 = cache.bundles[eidx].yeta_ghost.mesh_id
+                    cache.bundles[eidx].yeta_ghost.mesh_id = erw_resolve_handle(mut cache, qg_c, hg_c, ig_c, mut stats)
+                }
+                cache.bundles[eidx].last_frame = cache.frame
+
+                let rx: f32 = (bx.to_f64() - frame.camera.x).to_f32()
+                let ry: f32 = (by.to_f64() - frame.camera.y).to_f32()
+                let rz: f32 = (bz.to_f64() - frame.camera.z).to_f32()
+                let id_q: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+                let fac_rgba: u32 = cache.bundles[eidx].facade_rgba
+                let ghost_alpha: u32 = cache.bundles[eidx].yeta_ghost_alpha.to_u32()
+
+                let mid_o: u32 = cache.bundles[eidx].opaque.mesh_id
+                if mid_o != 0u32 {
+                    let inst_o: marrow.MeshInstance = erw_make_instance(
+                        rx, ry, rz, id_q, 0xFFFF_FFFFu32, 0u8, 0u16, EIO_RENDER_TAG_BUNDLE_OPAQUE,
+                    )
+                    erw_queue_instance(mut cache, EIO_RENDER_BUCKET_OPAQUE, mid_o, inst_o, mut stats)
+                }
+                let mid_c: u32 = cache.bundles[eidx].cutout.mesh_id
+                if mid_c != 0u32 {
+                    let inst_c: marrow.MeshInstance = erw_make_instance(
+                        rx, ry, rz, id_q, fac_rgba, 0u8, EIO_RENDER_MESH_FLAG_CUTOUT, EIO_RENDER_TAG_BUNDLE_CUTOUT,
+                    )
+                    erw_queue_instance(mut cache, EIO_RENDER_BUCKET_CUTOUT, mid_c, inst_c, mut stats)
+                }
+                let mid_t: u32 = cache.bundles[eidx].translucent.mesh_id
+                if mid_t != 0u32 {
+                    let inst_t: marrow.MeshInstance = erw_make_instance(
+                        rx, ry, rz, id_q, fac_rgba, 0u8, 0u16, EIO_RENDER_TAG_BUNDLE_TRANSLUCENT,
+                    )
+                    erw_queue_instance(mut cache, EIO_RENDER_BUCKET_TRANSLUCENT, mid_t, inst_t, mut stats)
+                }
+                let mid_g: u32 = cache.bundles[eidx].yeta_ghost.mesh_id
+                if mid_g != 0u32 {
+                    let inst_g: marrow.MeshInstance = erw_make_instance(
+                        rx, ry, rz, id_q, 0xFFFF_FF00u32 | ghost_alpha, 0u8, 0u16, EIO_RENDER_TAG_BUNDLE_YETA_GHOST,
+                    )
+                    erw_queue_instance(mut cache, EIO_RENDER_BUCKET_YETA_GHOST, mid_g, inst_g, mut stats)
+                }
+            }
+        }
+        bi += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. 47-tile CTM Capacitor Bank clusters with live fill-scaled gauge bars
+// ---------------------------------------------------------------------------
+
+priv fn erw_capbank_has_tier(pool: CapacitorBankPool, pos: world_pool.DimPos, tier_u8: u8) -> bool {
+    let .Some(h) = world_pool.WorldPool.get_at(pool.spatial, pos) else {
+        return false
+    }
+    let .Some(d) = world_pool.WorldPool.dense_of(pool.spatial, h) else {
+        return false
+    }
+    let du: u64 = d.to_u64()
+    du < pool.member_tier.len() && pool.member_tier[du] == tier_u8
+}
+
+priv fn erw_capbank_sheet_uv(atlas: EioRenderAtlas, tier: BankTier) -> mesh.SpriteUv {
+    match tier {
+        .Basic => atlas.capbank_basic_ctm,
+        .Activated => atlas.capbank_activated_ctm,
+        .Vibrant => atlas.capbank_vibrant_ctm,
+    }
+}
+
+priv fn erw_capbank_domain(tier: BankTier) -> str {
+    match tier {
+        .Basic => "enderio:mesh/capbank_basic",
+        .Activated => "enderio:mesh/capbank_activated",
+        .Vibrant => "enderio:mesh/capbank_vibrant",
+    }
+}
+
+/// Computes the deterministic state fingerprint for one `CapacitorBank` member block
+/// (tier, 6-face neighbor occlusion, 6 coplanar 8-bit CTM neighbor masks, gauge mask,
+/// quantized fill ratio, and atlas UVs).
+///
+/// Zero-allocation and always returns a non-zero `u64`.
+pub fn eio_capbank_render_sig(
+    pool: CapacitorBankPool,
+    pos: world_pool.DimPos,
+    tier: BankTier,
+    gauge_mask: u8,
+    fill_q: u16,
+    sheet_uv: mesh.SpriteUv,
+    bar_uv: mesh.SpriteUv,
+) -> u64 {
+    let tu8: u8 = bank_tier_to_u8(tier)
+    let buf: [u8; 12] = [0u8; 12]
+    let occ_mask: u8 = 0u8
+    let f: u8 = 0u8
+    while f < 6u8 {
+        let occ: bool = match world_pool.DimPos.offset(pos, f) {
+            .Some(nb) => erw_capbank_has_tier(pool, nb, tu8),
+            .None => false,
+        }
+        if occ {
+            occ_mask = occ_mask | mesh.face_bit(f)
+            buf[f.to_u64()] = 0u8
+        } else {
+            buf[f.to_u64()] = capbank_face_neighbor_mask_8(pool, pos, tier, f)
+        }
+        f += 1u8
+    }
+    buf[6u64] = tu8
+    buf[7u64] = occ_mask
+    buf[8u64] = gauge_mask
+    buf[9u64] = 0u8
+    wire.put_u16_le(mut buf, 10u64, fill_q)
+    let h: u64 = std.hash.xxh64(buf, 0x4549_4F43_4241_4E4Bu64)
+    h = erw_hash_sprite_uv(h, sheet_uv)
+    h = erw_hash_sprite_uv(h, bar_uv)
+    erw_nonzero_hash(h)
+}
+
+priv fn erw_submit_capbanks(
+    mut cache: EioRenderCache,
+    pool: CapacitorBankPool,
+    atlas: EioRenderAtlas,
+    frame: EioRenderFrame,
+    max_dist_sq: f64,
+    mut stats: EioRenderStats,
+) needs { marrow.GpuV2 } {
+    let n: u64 = pool.spatial.dense_pos.len()
+    let di: u64 = 0u64
+    while di < n && di < pool.member_cluster_id.len() && di < pool.member_tier.len() {
+        let pos: world_pool.DimPos = pool.spatial.dense_pos[di]
+        if pos.dim == frame.camera.dim {
+            if erw_is_culled(pos.x, pos.y, pos.z, frame.camera, max_dist_sq) {
+                stats.culled_count += 1u32
+            } else {
+                stats.capbanks_visible += 1u32
+                let tier: BankTier = match bank_tier_from_u8(pool.member_tier[di]) {
+                    .Some(t) => t,
+                    .None => .Basic,
+                }
+                let cid: u32 = pool.member_cluster_id[di]
+                let fill_ratio: f32 = match CapacitorBankPool.find_cluster(pool, cid) {
+                    .Some(ci) => {
+                        let c: CapacitorBankCluster = pool.clusters[ci]
+                        erw_ratio_i64(c.energy, c.capacity)
+                    }
+                    .None => 0.0f32,
+                }
+                let fill_q: u16 = erw_quantize_fill(fill_ratio)
+                let sheet_uv: mesh.SpriteUv = erw_capbank_sheet_uv(atlas, tier)
+                let sig: u64 = eio_capbank_render_sig(
+                    pool,
+                    pos,
+                    tier,
+                    frame.capbank_gauge_mask,
+                    fill_q,
+                    sheet_uv,
+                    atlas.capbank_bar,
+                )
+                let eidx: u64 = match cache.capbank_index.lookup(pos) {
+                    .Some(existing) => existing,
+                    .None => {
+                        let ni: u64 = cache.capbanks.len()
+                        cache.capbanks.push(EioCapBankMeshEntry {
+                            pos: pos,
+                            state_sig: 0u64,
+                            dirty_gen: 0u64,
+                            last_frame: 0u64,
+                            mesh: erw_cached_mesh_empty(EIO_RENDER_BUCKET_OPAQUE),
+                        })
+                        cache.capbank_index.insert(pos, ni)
+                        ni
+                    }
+                }
+                if cache.capbanks[eidx].state_sig != sig {
+                    erw_cached_mesh_reset(mut cache.capbanks[eidx].mesh)
+                    let quads: u32 = emit_capbank_member_v32(
+                        pool,
+                        pos,
+                        tier,
+                        sheet_uv,
+                        atlas.capbank_bar,
+                        frame.capbank_gauge_mask,
+                        fill_ratio,
+                        EIO_RENDER_MAT_CAPBANK,
+                        EIO_RENDER_MAT_CAPBANK_BAR,
+                        mut cache.capbanks[eidx].mesh.v32,
+                    )
+                    let h: u64 = erw_finalize_bundle_bucket(
+                        mut cache.capbanks[eidx].mesh,
+                        erw_capbank_domain(tier),
+                        quads,
+                    )
+                    if h != 0u64 {
+                        cache.capbanks[eidx].mesh.mesh_id = erw_register_hash(mut cache, h, mut stats)
+                    }
+                    cache.capbanks[eidx].state_sig = sig
+                    cache.capbanks[eidx].dirty_gen += 1u64
+                    cache.total_capbank_rebuilds += 1u64
+                    stats.capbank_rebuilds += 1u32
+                } else {
+                    let qcb: u32 = cache.capbanks[eidx].mesh.quad_count
+                    let hcb: u64 = cache.capbanks[eidx].mesh.asset_hash
+                    let icb: u32 = cache.capbanks[eidx].mesh.mesh_id
+                    cache.capbanks[eidx].mesh.mesh_id = erw_resolve_handle(mut cache, qcb, hcb, icb, mut stats)
+                }
+                cache.capbanks[eidx].last_frame = cache.frame
+                let mid: u32 = cache.capbanks[eidx].mesh.mesh_id
+                if mid != 0u32 {
+                    let rx: f32 = (pos.x.to_f64() - frame.camera.x).to_f32()
+                    let ry: f32 = (pos.y.to_f64() - frame.camera.y).to_f32()
+                    let rz: f32 = (pos.z.to_f64() - frame.camera.z).to_f32()
+                    let inst: marrow.MeshInstance = erw_make_instance(
+                        rx,
+                        ry,
+                        rz,
+                        [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+                        0xFFFF_FFFFu32,
+                        if fill_q > 0u16 { 32u8 } else { 0u8 },
+                        0u16,
+                        EIO_RENDER_TAG_CAPBANK,
+                    )
+                    erw_queue_instance(mut cache, EIO_RENDER_BUCKET_OPAQUE, mid, inst, mut stats)
+                }
+            }
+        }
+        di += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Shared keyed mesh lookups (Enchanter book, FluidTank liquid, Obelisk head)
+// ---------------------------------------------------------------------------
+
+priv fn erw_find_keyed(entries: Vec<EioKeyedMeshEntry>, key: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    let n: u64 = entries.len()
+    while i < n {
+        if entries[i].key == key {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn erw_get_or_build_enchanter_book(
+    mut cache: EioRenderCache,
+    facing: u8,
+    active: bool,
+    page_uv: mesh.SpriteUv,
+    cover_uv: mesh.SpriteUv,
+    mut stats: EioRenderStats,
+) -> u32 needs { marrow.GpuV2 } {
+    let open_q: u8 = if active { ERW_BOOK_OPEN_Q_ACTIVE } else { ERW_BOOK_OPEN_Q_IDLE }
+    let key: u64 = erw_hash_u64_pair(0x4549_4F42_4F4F_4B31u64, facing.to_u64(), open_q.to_u64())
+    key = erw_hash_sprite_uv(key, page_uv)
+    key = erw_nonzero_hash(erw_hash_sprite_uv(key, cover_uv))
+    if erw_find_keyed(cache.enchanters, key) is .Some(idx) {
+        let qk: u32 = cache.enchanters[idx].mesh.quad_count
+        let hk: u64 = cache.enchanters[idx].mesh.asset_hash
+        let ik: u32 = cache.enchanters[idx].mesh.mesh_id
+        let mid: u32 = erw_resolve_handle(mut cache, qk, hk, ik, mut stats)
+        cache.enchanters[idx].mesh.mesh_id = mid
+        return mid
+    }
+    let m: EioCachedMesh = erw_cached_mesh_empty(EIO_RENDER_BUCKET_OPAQUE)
+    let open_amt: f32 = if active { ERW_BOOK_OPEN_ACTIVE } else { ERW_BOOK_OPEN_IDLE }
+    let quads: u32 = emit_enchanter_book_v32(
+        facing,
+        open_amt,
+        0.0f32,
+        page_uv,
+        cover_uv,
+        EIO_RENDER_MAT_BOOK_PAGE,
+        EIO_RENDER_MAT_BOOK_COVER,
+        mut m.v32,
+    )
+    let h: u64 = erw_finalize_bundle_bucket(mut m, "enderio:mesh/enchanter_book", quads)
+    let mid: u32 = erw_register_hash(mut cache, h, mut stats)
+    m.mesh_id = mid
+    cache.enchanters.push(EioKeyedMeshEntry {
+        key: key,
+        dirty_gen: 1u64,
+        mesh: move m,
+    })
+    mid
+}
+
+priv fn erw_fluid_matches(fid: u32, raw_id: u32) -> bool {
+    fid == raw_id || fid == resource.key_id(eio_fluid_key(raw_id))
+}
+
+priv fn erw_fluid_visual(fluid_key: u64) -> (bool, u32, u8, str) {
+    let fid: u32 = resource.key_id(resource.key_from_bits(fluid_key))
+    if erw_fluid_matches(fid, ID_FLUID_WATER) {
+        (false, 0x3F76E400u32 | ERW_TANK_ALPHA_LIQUID, 0u8, "minecraft:block/water_still")
+    } else if erw_fluid_matches(fid, ID_FLUID_LAVA) {
+        (false, 0xFF6B1A00u32 | 0xFFu32, 200u8, "minecraft:block/lava_still")
+    } else if erw_fluid_matches(fid, ID_FLUID_XP_JUICE) {
+        (false, 0x7FFF2A00u32 | ERW_TANK_ALPHA_LIQUID, 128u8, "enderio:block/fluid_xp_juice_still")
+    } else if erw_fluid_matches(fid, ID_FLUID_NUTRIENT_DISTILLATION) {
+        (false, 0x4C5C1E00u32 | ERW_TANK_ALPHA_LIQUID, 0u8, "enderio:block/fluid_nutrient_distillation_still")
+    } else if erw_fluid_matches(fid, ID_FLUID_DEW_OF_THE_VOID) {
+        (false, 0x0F2B2800u32 | ERW_TANK_ALPHA_LIQUID, 48u8, "enderio:block/fluid_dew_of_the_void_still")
+    } else if erw_fluid_matches(fid, ID_FLUID_VAPOR_OF_LEVITY) {
+        (true, 0x6E8E8B00u32 | ERW_TANK_ALPHA_GAS, 32u8, "enderio:block/fluid_vapor_of_levity_still")
+    } else if erw_fluid_matches(fid, ID_FLUID_HOOTCH) {
+        (false, 0xC49A3C00u32 | ERW_TANK_ALPHA_LIQUID, 0u8, "enderio:block/fluid_hootch_still")
+    } else if erw_fluid_matches(fid, ID_FLUID_ROCKET_FUEL) {
+        (false, 0x70633800u32 | ERW_TANK_ALPHA_LIQUID, 0u8, "enderio:block/fluid_rocket_fuel_still")
+    } else if erw_fluid_matches(fid, ID_FLUID_FIRE_WATER) {
+        (false, 0xD4401800u32 | ERW_TANK_ALPHA_LIQUID, 96u8, "enderio:block/fluid_fire_water_still")
+    } else if erw_fluid_matches(fid, ID_FLUID_LIQUID_SUNSHINE) {
+        (false, 0xFFE84A00u32 | ERW_TANK_ALPHA_LIQUID, 224u8, "enderio:block/fluid_liquid_sunshine_still")
+    } else if erw_fluid_matches(fid, ID_FLUID_LIQUID_DARKNESS) {
+        (false, 0x16121E00u32 | ERW_TANK_ALPHA_LIQUID, 0u8, "enderio:block/fluid_liquid_darkness_still")
+    } else if erw_fluid_matches(fid, ID_FLUID_CLOUD_SEED) {
+        (false, 0x8FA8B800u32 | ERW_TANK_ALPHA_LIQUID, 0u8, "enderio:block/fluid_cloud_seed_still")
+    } else if erw_fluid_matches(fid, ID_FLUID_CLOUD_SEED_CONCENTRATED) {
+        (false, 0x4A6B8200u32 | ERW_TANK_ALPHA_LIQUID, 0u8, "enderio:block/fluid_cloud_seed_concentrated_still")
+    } else {
+        (false, 0x7AC5FF00u32 | ERW_TANK_ALPHA_LIQUID, 0u8, "minecraft:block/water_still")
+    }
+}
+
+priv fn erw_get_or_build_tank_liquid(
+    mut cache: EioRenderCache,
+    pressurized: bool,
+    is_gas: bool,
+    fill_ratio: f32,
+    fill_q: u16,
+    fluid_uv: mesh.SpriteUv,
+    mut stats: EioRenderStats,
+) -> u32 needs { marrow.GpuV2 } {
+    if fill_q == 0u16 {
+        return 0u32
+    }
+    let flags_u64: u64 = (if pressurized { 2u64 } else { 0u64 }) | (if is_gas { 1u64 } else { 0u64 })
+    let key: u64 = erw_hash_u64_pair(0x4549_4F54_414E_4B31u64, flags_u64, fill_q.to_u64())
+    key = erw_nonzero_hash(erw_hash_sprite_uv(key, fluid_uv))
+    if erw_find_keyed(cache.tanks, key) is .Some(idx) {
+        let qk: u32 = cache.tanks[idx].mesh.quad_count
+        let hk: u64 = cache.tanks[idx].mesh.asset_hash
+        let ik: u32 = cache.tanks[idx].mesh.mesh_id
+        let mid: u32 = erw_resolve_handle(mut cache, qk, hk, ik, mut stats)
+        cache.tanks[idx].mesh.mesh_id = mid
+        return mid
+    }
+    let m: EioCachedMesh = erw_cached_mesh_empty(EIO_RENDER_BUCKET_TRANSLUCENT)
+    let quads: u32 = emit_fluid_tank_liquid_v32(
+        fill_ratio,
+        is_gas,
+        fluid_uv,
+        EIO_RENDER_MAT_TANK_FLUID,
+        mut m.v32,
+    )
+    let domain: str = if pressurized {
+        "enderio:mesh/pressurized_fluid_tank_liquid"
+    } else {
+        "enderio:mesh/fluid_tank_liquid"
+    }
+    let h: u64 = erw_finalize_bundle_bucket(mut m, domain, quads)
+    let mid: u32 = erw_register_hash(mut cache, h, mut stats)
+    m.mesh_id = mid
+    cache.tanks.push(EioKeyedMeshEntry {
+        key: key,
+        dirty_gen: 1u64,
+        mesh: move m,
+    })
+    mid
+}
+
+priv fn erw_obelisk_visual(kind: ObeliskKind) -> (str, str, u32) {
+    match kind {
+        .Weather => ("enderio:mesh/obelisk_head_weather", "enderio:block/weather_obelisk", 0x6EB5FFFFu32),
+        .Aversion => ("enderio:mesh/obelisk_head_aversion", "enderio:block/aversion_obelisk", 0xD9534FFFu32),
+        .Inhibitor => ("enderio:mesh/obelisk_head_inhibitor", "enderio:block/inhibitor_obelisk", 0x38D9C0FFu32),
+        .Relocator => ("enderio:mesh/obelisk_head_relocator", "enderio:block/relocator_obelisk", 0xB266FFFFu32),
+        .Attractor => ("enderio:mesh/obelisk_head_attractor", "enderio:block/attractor_obelisk", 0xF2C94CFFu32),
+        .Experience => ("enderio:mesh/obelisk_head_experience", "enderio:block/xp_obelisk", 0x7FFF2AFFu32),
+    }
+}
+
+priv fn erw_dim_rgba(rgba: u32) -> u32 {
+    let r: u32 = ((rgba >> 24u32) & 0xFFu32) >> 1u32
+    let g: u32 = ((rgba >> 16u32) & 0xFFu32) >> 1u32
+    let b: u32 = ((rgba >> 8u32) & 0xFFu32) >> 1u32
+    let a: u32 = rgba & 0xFFu32
+    (r << 24u32) | (g << 16u32) | (b << 8u32) | a
+}
+
+priv fn erw_get_or_build_obelisk_head(
+    mut cache: EioRenderCache,
+    kind: ObeliskKind,
+    atlas: EioRenderAtlas,
+    mut stats: EioRenderStats,
+) -> (u32, u32) needs { marrow.GpuV2 } {
+    let (domain, sprite_id, rgba): (str, str, u32) = erw_obelisk_visual(kind)
+    let uv: mesh.SpriteUv = erw_lookup_uv(atlas.sprites.view_of(), sprite_id, atlas.obelisk_head)
+    let ku8: u8 = obelisk_kind_to_u8(kind)
+    let key: u64 = erw_hash_u64_pair(0x4549_4F4F_424C_4B31u64, ku8.to_u64(), 0u64)
+    key = erw_nonzero_hash(erw_hash_sprite_uv(key, uv))
+    if erw_find_keyed(cache.obelisk_heads, key) is .Some(idx) {
+        let qk: u32 = cache.obelisk_heads[idx].mesh.quad_count
+        let hk: u64 = cache.obelisk_heads[idx].mesh.asset_hash
+        let ik: u32 = cache.obelisk_heads[idx].mesh.mesh_id
+        let mid: u32 = erw_resolve_handle(mut cache, qk, hk, ik, mut stats)
+        cache.obelisk_heads[idx].mesh.mesh_id = mid
+        return (mid, rgba)
+    }
+    let m: EioCachedMesh = erw_cached_mesh_empty(EIO_RENDER_BUCKET_OPAQUE)
+    let quads: u32 = mesh.Vertex32Builder.emit_box_px(
+        mut m.v32,
+        ERW_HEAD_MIN_PX,
+        ERW_HEAD_MIN_PX,
+        ERW_HEAD_MIN_PX,
+        ERW_HEAD_MAX_PX,
+        ERW_HEAD_MAX_PX,
+        ERW_HEAD_MAX_PX,
+        mesh.FaceUvs.uniform(uv),
+        mesh.FACE_MASK_ALL,
+        EIO_RENDER_MAT_OBELISK_HEAD,
+        0u8,
+    )
+    // Center the 8x8x8 px head cube on the origin so Y-axis rotation spins in place.
+    erw_translate_v32(mut m.v32, -0.5f32, -0.5f32, -0.5f32)
+    let h: u64 = erw_finalize_bundle_bucket(mut m, domain, quads)
+    let mid: u32 = erw_register_hash(mut cache, h, mut stats)
+    m.mesh_id = mid
+    cache.obelisk_heads.push(EioKeyedMeshEntry {
+        key: key,
+        dirty_gen: 1u64,
+        mesh: move m,
+    })
+    (mid, rgba)
+}
+
+priv fn erw_has_obelisk_at(obelisks: [Obelisk], dim: i32, x: i32, y: i32, z: i32) -> bool {
+    let i: u64 = 0u64
+    let n: u64 = obelisks.len()
+    while i < n {
+        let ob: Obelisk = obelisks[i]
+        if ob.dim == dim && ob.x == x && ob.y == y && ob.z == z {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn erw_block_phase_offset(x: i32, z: i32) -> f64 {
+    let raw: i64 = (x.to_i64() * 17i64 + z.to_i64() * 31i64) % 628i64
+    raw.to_f64() * 0.01f64
+}
+
+priv fn erw_submit_obelisk_head_instance(
+    mut cache: EioRenderCache,
+    kind: ObeliskKind,
+    x: i32,
+    y: i32,
+    z: i32,
+    active: bool,
+    atlas: EioRenderAtlas,
+    frame: EioRenderFrame,
+    safe_time: f64,
+    mut stats: EioRenderStats,
+) -> u32 needs { marrow.GpuV2 } {
+    let (mid, base_rgba): (u32, u32) = erw_get_or_build_obelisk_head(mut cache, kind, atlas, mut stats)
+    let rgba: u32 = if active { base_rgba } else { erw_dim_rgba(base_rgba) }
+    if mid != 0u32 {
+        let phase: f64 = safe_time + erw_block_phase_offset(x, z)
+        let bob_y: f64 = if active {
+            (std.f32.sin(erw_wrap_angle_rad(phase * EIO_RENDER_BOOK_BOB_RAD_S.to_f64())) * EIO_RENDER_HEAD_BOB_BLOCKS).to_f64()
+        } else {
+            0.0f64
+        }
+        let yaw_rad: f32 = if active {
+            erw_wrap_angle_rad(phase * EIO_RENDER_HEAD_YAW_RAD_S.to_f64())
+        } else {
+            0.0f32
+        }
+        let half: f32 = yaw_rad * 0.5f32
+        let quat: [f32; 4] = [0.0f32, std.f32.sin(half), 0.0f32, std.f32.cos(half)]
+        let rx: f32 = ((x.to_f64() - frame.camera.x) + 0.5f64).to_f32()
+        let ry: f32 = ((y.to_f64() - frame.camera.y) + ERW_HEAD_BASE_Y + bob_y).to_f32()
+        let rz: f32 = ((z.to_f64() - frame.camera.z) + 0.5f64).to_f32()
+        let em: u8 = if active { ERW_HEAD_EMISSIVE_ACTIVE } else { ERW_HEAD_EMISSIVE_IDLE }
+        let inst: marrow.MeshInstance = erw_make_instance(
+            rx, ry, rz, quat, rgba, em, 0u16, EIO_RENDER_TAG_OBELISK_HEAD,
+        )
+        erw_queue_instance(mut cache, EIO_RENDER_BUCKET_OPAQUE, mid, inst, mut stats)
+        stats.obelisks_visible += 1u32
+    }
+    base_rgba
+}
+
+// ---------------------------------------------------------------------------
+// 4. Machines (Enchanter, FluidTank, VacuumChest, XpVacuum, XpObelisk) & Obelisks
+// ---------------------------------------------------------------------------
+
+priv fn erw_submit_machines(
+    mut cache: EioRenderCache,
+    machines: MachinePool,
+    obelisks: [Obelisk],
+    atlas: EioRenderAtlas,
+    frame: EioRenderFrame,
+    max_dist_sq: f64,
+    safe_time: f64,
+    mut stats: EioRenderStats,
+) needs { marrow.GpuV2 } {
+    let n: u64 = machines.kind.len()
+    let i: u64 = 0u64
+    while i < n {
+        let dim: i32 = machines.dim[i]
+        if dim == frame.camera.dim {
+            let kind: MachineKind = machines.kind[i]
+            match kind {
+                .Enchanter => {
+                    let x: i32 = machines.pos_x[i]
+                    let y: i32 = machines.pos_y[i]
+                    let z: i32 = machines.pos_z[i]
+                    if erw_is_culled(x, y, z, frame.camera, max_dist_sq) {
+                        stats.culled_count += 1u32
+                    } else {
+                        let sm: u8 = machines.sub_mode[i]
+                        let facing: u8 = if sm >= mesh.FACE_NORTH && sm <= mesh.FACE_EAST {
+                            sm
+                        } else {
+                            mesh.FACE_NORTH
+                        }
+                        let active: bool = machines.active[i]
+                        let mid: u32 = erw_get_or_build_enchanter_book(
+                            mut cache,
+                            facing,
+                            active,
+                            atlas.enchanter_page,
+                            atlas.enchanter_cover,
+                            mut stats,
+                        )
+                        if mid != 0u32 {
+                            let phase: f64 = safe_time + erw_block_phase_offset(x, z)
+                            let bob_angle: f32 = erw_wrap_angle_rad(phase * EIO_RENDER_BOOK_BOB_RAD_S.to_f64())
+                            let bob_blocks: f32 = std.f32.sin(bob_angle) * EIO_RENDER_BOOK_BOB_PX * ERW_INV16
+                            let yaw_rad: f32 = erw_wrap_angle_rad(phase * EIO_RENDER_BOOK_YAW_RAD_S.to_f64())
+                            let half: f32 = yaw_rad * 0.5f32
+                            let quat: [f32; 4] = [0.0f32, std.f32.sin(half), 0.0f32, std.f32.cos(half)]
+                            // Rotate the [0, 1]^3 book mesh around the block horizontal center (0.5, y, 0.5).
+                            let cy: f32 = std.f32.cos(yaw_rad)
+                            let sy: f32 = std.f32.sin(yaw_rad)
+                            let rx: f32 = (x.to_f64() - frame.camera.x).to_f32() + 0.5f32 - (0.5f32 * cy + 0.5f32 * sy)
+                            let ry: f32 = (y.to_f64() - frame.camera.y).to_f32() + bob_blocks
+                            let rz: f32 = (z.to_f64() - frame.camera.z).to_f32() + 0.5f32 - (-0.5f32 * sy + 0.5f32 * cy)
+                            let em: u8 = if active { ERW_BOOK_EMISSIVE_ACTIVE } else { ERW_BOOK_EMISSIVE_IDLE }
+                            let inst: marrow.MeshInstance = erw_make_instance(
+                                rx, ry, rz, quat, 0xFFFF_FFFFu32, em, 0u16, EIO_RENDER_TAG_ENCHANTER_BOOK,
+                            )
+                            erw_queue_instance(mut cache, EIO_RENDER_BUCKET_OPAQUE, mid, inst, mut stats)
+                            stats.enchanters_visible += 1u32
+                        }
+                    }
+                }
+                .FluidTank => {
+                    let x: i32 = machines.pos_x[i]
+                    let y: i32 = machines.pos_y[i]
+                    let z: i32 = machines.pos_z[i]
+                    if erw_is_culled(x, y, z, frame.camera, max_dist_sq) {
+                        stats.culled_count += 1u32
+                    } else {
+                        let fkey: u64 = machines.fluid_key[i]
+                        let famt: i64 = machines.fluid_amount[i]
+                        let fcap: i64 = machines.fluid_cap[i]
+                        if fkey != 0u64 && famt > 0i64 && fcap > 0i64 {
+                            let fill_ratio: f32 = erw_ratio_i64(famt, fcap)
+                            let fill_q: u16 = erw_quantize_fill(fill_ratio)
+                            let (is_gas, rgba, em, sprite_id): (bool, u32, u8, str) = erw_fluid_visual(fkey)
+                            let fuv: mesh.SpriteUv = erw_lookup_uv(atlas.sprites.view_of(), sprite_id, atlas.fluid_default)
+                            let pressurized: bool = machines.sub_mode[i] != 0u8
+                            let mid: u32 = erw_get_or_build_tank_liquid(
+                                mut cache,
+                                pressurized,
+                                is_gas,
+                                fill_ratio,
+                                fill_q,
+                                fuv,
+                                mut stats,
+                            )
+                            if mid != 0u32 {
+                                let rx: f32 = (x.to_f64() - frame.camera.x).to_f32()
+                                let ry: f32 = (y.to_f64() - frame.camera.y).to_f32()
+                                let rz: f32 = (z.to_f64() - frame.camera.z).to_f32()
+                                let inst: marrow.MeshInstance = erw_make_instance(
+                                    rx,
+                                    ry,
+                                    rz,
+                                    [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+                                    rgba,
+                                    em,
+                                    0u16,
+                                    EIO_RENDER_TAG_FLUID_TANK,
+                                )
+                                erw_queue_instance(mut cache, EIO_RENDER_BUCKET_TRANSLUCENT, mid, inst, mut stats)
+                                stats.tanks_visible += 1u32
+                            }
+                        }
+                    }
+                }
+                .VacuumChest => {
+                    let x: i32 = machines.pos_x[i]
+                    let y: i32 = machines.pos_y[i]
+                    let z: i32 = machines.pos_z[i]
+                    if erw_is_culled(x, y, z, frame.camera, max_dist_sq) {
+                        stats.culled_count += 1u32
+                    } else {
+                        let pos: world_pool.DimPos = world_pool.DimPos.new(dim, x, y, z)
+                        let show: bool = frame.show_all_vacuum_ranges
+                            || (machines.sub_mode[i] & EIO_RENDER_SHOW_RANGE_BIT) != 0u8
+                            || EioRenderCache.is_range_visible(cache, pos)
+                        if show {
+                            let r: f64 = std.num.clamp<u8>(machines.range[i], VACUUM_RANGE_MIN, VACUUM_RANGE_MAX).to_f64()
+                            erw_push_box_wireframe(
+                                mut cache.line_scratch,
+                                frame.camera,
+                                x.to_f64() - r,
+                                y.to_f64() - r,
+                                z.to_f64() - r,
+                                x.to_f64() + r + 1.0f64,
+                                y.to_f64() + r + 1.0f64,
+                                z.to_f64() + r + 1.0f64,
+                                ERW_COLOR_VACUUM_ITEM,
+                                EIO_RENDER_RANGE_LINE_PX,
+                                ERW_RANGE_DASH_PX,
+                                EIO_RENDER_BEAM_PIXEL_WIDTH | EIO_RENDER_BEAM_XRAY_DASH,
+                            )
+                            stats.range_boxes_drawn += 1u32
+                        }
+                    }
+                }
+                .XpVacuum => {
+                    let x: i32 = machines.pos_x[i]
+                    let y: i32 = machines.pos_y[i]
+                    let z: i32 = machines.pos_z[i]
+                    if erw_is_culled(x, y, z, frame.camera, max_dist_sq) {
+                        stats.culled_count += 1u32
+                    } else {
+                        let pos: world_pool.DimPos = world_pool.DimPos.new(dim, x, y, z)
+                        let show: bool = frame.show_all_vacuum_ranges
+                            || (machines.sub_mode[i] & EIO_RENDER_SHOW_RANGE_BIT) != 0u8
+                            || EioRenderCache.is_range_visible(cache, pos)
+                        if show {
+                            let r: f64 = std.num.clamp<u8>(machines.range[i], VACUUM_RANGE_MIN, VACUUM_RANGE_MAX).to_f64()
+                            erw_push_box_wireframe(
+                                mut cache.line_scratch,
+                                frame.camera,
+                                x.to_f64() - r,
+                                y.to_f64() - r,
+                                z.to_f64() - r,
+                                x.to_f64() + r + 1.0f64,
+                                y.to_f64() + r + 1.0f64,
+                                z.to_f64() + r + 1.0f64,
+                                ERW_COLOR_VACUUM_XP,
+                                EIO_RENDER_RANGE_LINE_PX,
+                                ERW_RANGE_DASH_PX,
+                                EIO_RENDER_BEAM_PIXEL_WIDTH | EIO_RENDER_BEAM_XRAY_DASH,
+                            )
+                            stats.range_boxes_drawn += 1u32
+                        }
+                    }
+                }
+                .XpObelisk => {
+                    let x: i32 = machines.pos_x[i]
+                    let y: i32 = machines.pos_y[i]
+                    let z: i32 = machines.pos_z[i]
+                    if !erw_has_obelisk_at(obelisks, dim, x, y, z) {
+                        if erw_is_culled(x, y, z, frame.camera, max_dist_sq) {
+                            stats.culled_count += 1u32
+                        } else {
+                            let _: u32 = erw_submit_obelisk_head_instance(
+                                mut cache,
+                                .Experience,
+                                x,
+                                y,
+                                z,
+                                true,
+                                atlas,
+                                frame,
+                                safe_time,
+                                mut stats,
+                            )
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn erw_submit_obelisks(
+    mut cache: EioRenderCache,
+    obelisks: [Obelisk],
+    atlas: EioRenderAtlas,
+    frame: EioRenderFrame,
+    max_dist_sq: f64,
+    safe_time: f64,
+    mut stats: EioRenderStats,
+) needs { marrow.GpuV2 } {
+    let i: u64 = 0u64
+    let n: u64 = obelisks.len()
+    while i < n {
+        let ob: Obelisk = obelisks[i]
+        if ob.dim == frame.camera.dim {
+            if erw_is_culled(ob.x, ob.y, ob.z, frame.camera, max_dist_sq) {
+                stats.culled_count += 1u32
+            } else {
+                let color: u32 = erw_submit_obelisk_head_instance(
+                    mut cache,
+                    ob.kind,
+                    ob.x,
+                    ob.y,
+                    ob.z,
+                    ob.active,
+                    atlas,
+                    frame,
+                    safe_time,
+                    mut stats,
+                )
+                let pos: world_pool.DimPos = world_pool.DimPos.new(ob.dim, ob.x, ob.y, ob.z)
+                let show: bool = ob.range > 0u8
+                    && (frame.show_all_obelisk_ranges || EioRenderCache.is_range_visible(cache, pos))
+                if show {
+                    let r: f64 = ob.range.to_f64()
+                    erw_push_box_wireframe(
+                        mut cache.line_scratch,
+                        frame.camera,
+                        ob.x.to_f64() - r,
+                        ob.y.to_f64() - r,
+                        ob.z.to_f64() - r,
+                        ob.x.to_f64() + r + 1.0f64,
+                        ob.y.to_f64() + r + 1.0f64,
+                        ob.z.to_f64() + r + 1.0f64,
+                        color,
+                        EIO_RENDER_RANGE_LINE_PX,
+                        ERW_RANGE_DASH_PX,
+                        EIO_RENDER_BEAM_PIXEL_WIDTH | EIO_RENDER_BEAM_XRAY_DASH,
+                    )
+                    stats.range_boxes_drawn += 1u32
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Staff of Travelling highlighted TravelAnchor outline + HDR beam
+// ---------------------------------------------------------------------------
+
+priv fn erw_find_anchor_by_id(anchors: [TravelAnchor], id: u32) -> Option<u64> {
+    if id == 0u32 {
+        return .None
+    }
+    let i: u64 = 0u64
+    let n: u64 = anchors.len()
+    while i < n {
+        if anchors[i].id == id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn erw_submit_staff_highlight(
+    mut cache: EioRenderCache,
+    anchors: [TravelAnchor],
+    frame: EioRenderFrame,
+    max_dist_sq: f64,
+    mut stats: EioRenderStats,
+) {
+    if !frame.staff.holding_staff || anchors.len() == 0u64 {
+        return
+    }
+    let eye: marrow.Vec3d = frame.staff.eye
+    if !std.f64.is_finite(eye.x)
+        || !std.f64.is_finite(eye.y)
+        || !std.f64.is_finite(eye.z)
+    {
+        return
+    }
+    let eff_dist: f64 = if !std.f64.is_finite(frame.staff.max_anchor_dist)
+        || frame.staff.max_anchor_dist <= 0.0f64
+    {
+        return
+    } else if frame.staff.max_anchor_dist < frame.max_dist {
+        frame.staff.max_anchor_dist
+    } else {
+        frame.max_dist
+    }
+    let target_id: u32 = if frame.staff.override_anchor_id != 0u32 {
+        frame.staff.override_anchor_id
+    } else {
+        match find_travel_anchor_target_for_player(
+            anchors,
+            frame.camera.dim,
+            eye.x,
+            eye.y,
+            eye.z,
+            frame.staff.yaw_deg,
+            frame.staff.pitch_deg,
+            eff_dist,
+            frame.staff.cone_cos,
+            frame.staff.player_hi,
+            frame.staff.player_lo,
+            frame.staff.has_passcode,
+        ) {
+            .Some(id) => id,
+            .None => return,
+        }
+    }
+    let .Some(idx) = erw_find_anchor_by_id(anchors, target_id) else {
+        return
+    }
+    let a: TravelAnchor = anchors[idx]
+    if a.dim != frame.camera.dim || !a.visible {
+        return
+    }
+    if !TravelAnchor.can_access(a, frame.staff.player_hi, frame.staff.player_lo, frame.staff.has_passcode) {
+        return
+    }
+    let eff_sq: f64 = eff_dist * eff_dist
+    let cull_sq: f64 = if std.f64.is_finite(eff_sq) && eff_sq < max_dist_sq { eff_sq } else { max_dist_sq }
+    if erw_is_culled(a.x, a.y, a.z, frame.camera, cull_sq) {
+        stats.culled_count += 1u32
+        return
+    }
+    let ax: f64 = a.x.to_f64()
+    let ay: f64 = a.y.to_f64()
+    let az: f64 = a.z.to_f64()
+    erw_push_box_wireframe(
+        mut cache.line_scratch,
+        frame.camera,
+        ax - ERW_ANCHOR_PAD,
+        ay - ERW_ANCHOR_PAD,
+        az - ERW_ANCHOR_PAD,
+        ax + 1.0f64 + ERW_ANCHOR_PAD,
+        ay + 1.0f64 + ERW_ANCHOR_PAD,
+        az + 1.0f64 + ERW_ANCHOR_PAD,
+        ERW_COLOR_ANCHOR_LINE,
+        EIO_RENDER_ANCHOR_LINE_PX,
+        0.0f32,
+        EIO_RENDER_BEAM_PIXEL_WIDTH,
+    )
+    stats.range_boxes_drawn += 1u32
+    let start_y: f64 = eye.y - ERW_STAFF_EYE_DROP_Y
+    cache.beam_scratch.push(marrow.BeamSegment {
+        rel_start: [
+            (eye.x - frame.camera.x).to_f32(),
+            (start_y - frame.camera.y).to_f32(),
+            (eye.z - frame.camera.z).to_f32(),
+        ],
+        width: EIO_RENDER_STAFF_BEAM_WIDTH,
+        rel_end: [
+            ((ax - frame.camera.x) + 0.5f64).to_f32(),
+            ((ay - frame.camera.y) + 0.5f64).to_f32(),
+            ((az - frame.camera.z) + 0.5f64).to_f32(),
+        ],
+        glow_or_dash: EIO_RENDER_STAFF_BEAM_GLOW,
+        rgba_start: bundle_pack_rgba_le(ERW_COLOR_STAFF_BEAM_START),
+        rgba_end: bundle_pack_rgba_le(ERW_COLOR_STAFF_BEAM_END),
+        uv_flags: [EIO_RENDER_BEAM_ADDITIVE_HDR, 0u16, 0u16, 0u16],
+    })
+    stats.highlighted_anchor_id = a.id
+}
+
+// ---------------------------------------------------------------------------
+// Public entry point
+// ---------------------------------------------------------------------------
+
+/// Updates `cache` lazily for every visible in-dimension Ender IO renderable in `state`
+/// and submits batched `marrow.GpuV2.mesh_draw_instanced`, `line_draw`, and `beam_draw`
+/// calls (ordered opaque -> cutout -> translucent -> Yeta ghost, followed by lines and beams).
+///
+/// Covers:
+/// - 4-in-1 `ConduitBundle`s (CC0 hubs/arms/IO overlays, Yeta Wrench filter alpha/hiding,
+///   and painted facades routed to opaque, cutout, or translucent buckets).
+/// - 47-tile CTM `CapacitorBank` clusters with live fill-scaled vertical energy gauge bars.
+/// - `Enchanter` floating, gently bobbing and rotating 3D book (`emit_enchanter_book_v32`).
+/// - `FluidTank` and `PressurizedFluidTank` inner liquid volume (`emit_fluid_tank_liquid_v32`).
+/// - `Obelisk` floating bobbing/rotating head icons and optional show-range wireframe boxes.
+/// - `VacuumChest` and `XpVacuum` show-range wireframe boxes.
+/// - `StaffOfTravelling` aim-cone highlighted `TravelAnchor` wireframe outline and HDR beam.
+///
+/// Returns zero stats without calling `marrow.GpuV2` when the camera or `max_dist` is
+/// non-finite or `max_dist <= 0.0`.
+pub fn eio_submit_world_render(
+    mut cache: EioRenderCache,
+    state: EnderIoModState,
+    atlas: EioRenderAtlas,
+    frame: EioRenderFrame,
+) -> EioRenderStats needs { marrow.GpuV2 } {
+    let stats: EioRenderStats = EioRenderStats.zero()
+    if !std.f64.is_finite(frame.camera.x)
+        || !std.f64.is_finite(frame.camera.y)
+        || !std.f64.is_finite(frame.camera.z)
+        || !std.f64.is_finite(frame.max_dist)
+        || frame.max_dist <= 0.0f64
+    {
+        return stats
+    }
+    let max_dist_sq: f64 = frame.max_dist * frame.max_dist
+    if !std.f64.is_finite(max_dist_sq) {
+        max_dist_sq = std.f64.INFINITY
+    }
+    let safe_time: f64 = if std.f64.is_finite(frame.time_sec) { frame.time_sec } else { 0.0f64 }
+
+    erw_begin_frame(mut cache)
+    erw_submit_bundles(mut cache, state.conduits, atlas, frame, max_dist_sq, mut stats)
+    erw_submit_capbanks(mut cache, state.world.banks, atlas, frame, max_dist_sq, mut stats)
+    erw_submit_machines(
+        mut cache,
+        state.world.machines,
+        state.obelisks.obelisks.view_of(),
+        atlas,
+        frame,
+        max_dist_sq,
+        safe_time,
+        mut stats,
+    )
+    erw_submit_obelisks(
+        mut cache,
+        state.obelisks.obelisks.view_of(),
+        atlas,
+        frame,
+        max_dist_sq,
+        safe_time,
+        mut stats,
+    )
+    erw_submit_staff_highlight(
+        mut cache,
+        state.travel_anchors.view_of(),
+        frame,
+        max_dist_sq,
+        mut stats,
+    )
+    erw_flush_draws(cache, mut stats)
+    stats
+}
