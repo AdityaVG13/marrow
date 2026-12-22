@@ -438,3 +438,127 @@ test "bcfg_policy all five real mod manifests parse round trip and match profile
     ]
     assert_path_parity(lio, .LaserIo, lio_paths)
 }
+
+test "bcfg_policy normalize_recipes_26 converts 1.21 ingredients and remaps custom recipes" {
+    assert !targets_mc_26_1_plus("")
+    assert !targets_mc_26_1_plus("1.7.10")
+    assert !targets_mc_26_1_plus("1.21.1")
+    assert !targets_mc_26_1_plus("26")
+    assert !targets_mc_26_1_plus("26.")
+    assert !targets_mc_26_1_plus("26.0")
+    assert !targets_mc_26_1_plus("26.0.9")
+    assert !targets_mc_26_1_plus("26w14a")
+    assert targets_mc_26_1_plus("26.1")
+    assert targets_mc_26_1_plus("26.1.2")
+    assert targets_mc_26_1_plus("26.4")
+    assert targets_mc_26_1_plus("26.1-pre1")
+    assert targets_mc_26_1_plus("27.0")
+
+    let raw_on: str = "mod_id = enderio\ndisplay_name = Ender IO\nlicense = Unlicense\nupstream_repo = Team-EnderIO/EnderIO\nupstream_sha = 1111111111111111111111111111111111111111\nupstream_mc = 1.21.1\nallowed_asset_ns = enderio\nallowed_data_ns = enderio\nnormalize_recipes_26 = true\nsynthesize_26_items = false\n"
+    let raw_off: str = "mod_id = enderio\ndisplay_name = Ender IO\nlicense = Unlicense\nupstream_repo = Team-EnderIO/EnderIO\nupstream_sha = 1111111111111111111111111111111111111111\nupstream_mc = 1.21.1\nallowed_asset_ns = enderio\nallowed_data_ns = enderio\nnormalize_recipes_26 = false\nsynthesize_26_items = false\n"
+    let p_on: ImportPolicy = unwrap_policy(raw_on)
+    let p_off: ImportPolicy = unwrap_policy(raw_off)
+
+    let vanilla_121: str = "{\"type\":\"minecraft:crafting_shaped\",\"pattern\":[\" I \",\"I S\",\" I \"],\"key\":{\"I\":{\"item\":\"minecraft:iron_ingot\"},\"S\":[{\"item\":\"minecraft:stick\"},{\"tag\":\"c:rods/wooden\"}]},\"result\":{\"id\":\"enderio:iron_gear\",\"count\":1}}"
+    let vanilla_want: str = "{\"type\":\"minecraft:crafting_shaped\",\"pattern\":[\" I \",\"I S\",\" I \"],\"key\":{\"I\":\"minecraft:iron_ingot\",\"S\":[\"minecraft:stick\",\"#c:rods/wooden\"]},\"result\":{\"id\":\"enderio:iron_gear\",\"count\":1}}"
+    let alloy_raw: str = "{\"type\":\"enderio:alloy_smelting\",\"energy\":3200,\"inputs\":[{\"count\":1,\"ingredient\":{\"item\":\"minecraft:iron_ingot\"}}],\"output\":{\"count\":1,\"id\":\"enderio:conductive_alloy_ingot\"}}"
+    let legacy_raw: str = "{\"type\":\"enderio:alloy_smelting\",\"energy\":1600}"
+    let compat_ae2: str = "{\"type\":\"minecraft:crafting_shapeless\",\"neoforge:conditions\":[{\"type\":\"neoforge:mod_loaded\",\"modid\":\"ae2\"}],\"ingredients\":[{\"item\":\"minecraft:iron_ingot\"}],\"result\":{\"id\":\"enderio:ae2_compat\"}}"
+    let self_cond: str = "{\"type\":\"minecraft:crafting_shapeless\",\"neoforge:conditions\":[{\"type\":\"neoforge:mod_loaded\",\"modid\":\"enderio\"}],\"ingredients\":[{\"item\":\"minecraft:iron_ingot\"}],\"result\":{\"id\":\"enderio:self_item\"}}"
+    let self_want: str = "{\"type\":\"minecraft:crafting_shapeless\",\"neoforge:conditions\":[{\"type\":\"neoforge:mod_loaded\",\"modid\":\"enderio\"}],\"ingredients\":[\"minecraft:iron_ingot\"],\"result\":{\"id\":\"enderio:self_item\"}}"
+    let broken_raw: str = "{\"missing_type\":true}"
+    let existing_marrow: str = "{\"type\":\"enderio:alloy_smelting\",\"kept\":true}"
+    let colliding_alloy: str = "{\"type\":\"enderio:alloy_smelting\",\"kept\":false}"
+
+    let w: zip.ZipWriter = zip.ZipWriter.new()
+    w.add_file("EnderIO-11111111/src/generated/resources/data/enderio/recipe/iron_gear.json", vanilla_121, false)?
+    w.add_file("EnderIO-11111111/src/generated/resources/data/enderio/recipe/alloy_smelting/conductive_alloy.json", alloy_raw, false)?
+    w.add_file("EnderIO-11111111/src/generated/resources/data/enderio/recipes/legacy_alloy.json", legacy_raw, false)?
+    w.add_file("EnderIO-11111111/src/generated/resources/data/enderio/recipe/compat_ae2.json", compat_ae2, false)?
+    w.add_file("EnderIO-11111111/src/generated/resources/data/enderio/recipe/self_cond.json", self_cond, false)?
+    w.add_file("EnderIO-11111111/src/generated/resources/data/enderio/recipe/broken.json", broken_raw, false)?
+    w.add_file("EnderIO-11111111/src/generated/resources/data/enderio/marrow_recipe/existing.json", existing_marrow, false)?
+    w.add_file("EnderIO-11111111/src/generated/resources/data/enderio/recipe/existing.json", colliding_alloy, false)?
+    let z: Vec<u8> = w.finish()
+
+    // Enabled by `normalize_recipes_26 = true` even when targeting `1.21.1`.
+    let out_on: ImportOutput = compile_archive_with_policy(p_on, "1.21.1", z.view_of(), 64u32, 32u32, 1_048_576u64)?
+    let raw_clot: [u8] = out_on.clot_bytes.view_of()
+    verify_clot_ok(raw_clot)
+    assert_report_reconciles(out_on.report)
+
+    match pack.lookup_asset(raw_clot, "data/enderio/recipe/iron_gear.json") {
+        .Some(v) => {
+            assert std.bytes.eq(v, vanilla_want)
+            assert contains_bytes(v, "\"minecraft:iron_ingot\"")
+            assert !contains_bytes(v, "{\"item\"")
+        },
+        .None => assert false,
+    }
+    assert pack.lookup_asset(raw_clot, "data/enderio/recipe/alloy_smelting/conductive_alloy.json").is_none()
+    match pack.lookup_asset(raw_clot, "data/enderio/marrow_recipe/alloy_smelting/conductive_alloy.json") {
+        .Some(v) => assert std.bytes.eq(v, alloy_raw),
+        .None => assert false,
+    }
+    assert pack.lookup_asset(raw_clot, "data/enderio/recipes/legacy_alloy.json").is_none()
+    match pack.lookup_asset(raw_clot, "data/enderio/marrow_recipe/legacy_alloy.json") {
+        .Some(v) => assert std.bytes.eq(v, legacy_raw),
+        .None => assert false,
+    }
+    assert pack.lookup_asset(raw_clot, "data/enderio/recipe/compat_ae2.json").is_none()
+    match pack.lookup_asset(raw_clot, "data/enderio/marrow_recipe/compat_ae2.json") {
+        .Some(v) => assert std.bytes.eq(v, compat_ae2),
+        .None => assert false,
+    }
+    match pack.lookup_asset(raw_clot, "data/enderio/recipe/self_cond.json") {
+        .Some(v) => assert std.bytes.eq(v, self_want),
+        .None => assert false,
+    }
+    assert pack.lookup_asset(raw_clot, "data/enderio/recipe/broken.json").is_none()
+    assert pack.lookup_asset(raw_clot, "data/enderio/marrow_recipe/broken.json").is_some()
+    assert has_warning_containing(out_on.report.warnings.view_of(), "remapped malformed recipe: data/enderio/recipe/broken.json")
+    assert pack.lookup_asset(raw_clot, "data/enderio/recipe/existing.json").is_none()
+    match pack.lookup_asset(raw_clot, "data/enderio/marrow_recipe/existing.json") {
+        .Some(v) => assert std.bytes.eq(v, existing_marrow),
+        .None => assert false,
+    }
+    assert has_warning_containing(out_on.report.warnings.view_of(), "skipped colliding remapped recipe: data/enderio/marrow_recipe/existing.json")
+
+    // Determinism across repeated runs and when targeting `26.1.2` with `normalize_recipes_26 = false`.
+    let out_on_rep: ImportOutput = compile_archive_with_policy(p_on, "1.21.1", z.view_of(), 64u32, 32u32, 1_048_576u64)?
+    assert std.bytes.eq(raw_clot, out_on_rep.clot_bytes.view_of())
+    let out_off_26: ImportOutput = compile_archive_with_policy(p_off, "26.1.2", z.view_of(), 64u32, 32u32, 1_048_576u64)?
+    assert std.bytes.eq(raw_clot, out_off_26.clot_bytes.view_of())
+
+    // Disabled when `normalize_recipes_26 = false` and targeting `1.21.1`.
+    let out_off_21: ImportOutput = compile_archive_with_policy(p_off, "1.21.1", z.view_of(), 64u32, 32u32, 1_048_576u64)?
+    let raw_off: [u8] = out_off_21.clot_bytes.view_of()
+    match pack.lookup_asset(raw_off, "data/enderio/recipe/iron_gear.json") {
+        .Some(v) => assert std.bytes.eq(v, vanilla_121),
+        .None => assert false,
+    }
+    match pack.lookup_asset(raw_off, "data/enderio/recipe/alloy_smelting/conductive_alloy.json") {
+        .Some(v) => assert std.bytes.eq(v, alloy_raw),
+        .None => assert false,
+    }
+    assert pack.lookup_asset(raw_off, "data/enderio/marrow_recipe/alloy_smelting/conductive_alloy.json").is_none()
+
+    // `compile_archive_to_clot_for_mc` activates normalization when targeting `26.1+` and preserves `1.21.1`.
+    let out_mc_26: ImportOutput = compile_archive_to_clot_for_mc(.EnderIo, "26.1.2", z.view_of(), 64u32, 32u32, 1_048_576u64)?
+    let raw_mc_26: [u8] = out_mc_26.clot_bytes.view_of()
+    match pack.lookup_asset(raw_mc_26, "data/enderio/recipe/iron_gear.json") {
+        .Some(v) => assert std.bytes.eq(v, vanilla_want),
+        .None => assert false,
+    }
+    assert pack.lookup_asset(raw_mc_26, "data/enderio/recipe/alloy_smelting/conductive_alloy.json").is_none()
+    match pack.lookup_asset(raw_mc_26, "data/enderio/marrow_recipe/alloy_smelting/conductive_alloy.json") {
+        .Some(v) => assert std.bytes.eq(v, alloy_raw),
+        .None => assert false,
+    }
+    let out_mc_21: ImportOutput = compile_archive_to_clot_for_mc(.EnderIo, "1.21.1", z.view_of(), 64u32, 32u32, 1_048_576u64)?
+    match pack.lookup_asset(out_mc_21.clot_bytes.view_of(), "data/enderio/recipe/iron_gear.json") {
+        .Some(v) => assert std.bytes.eq(v, vanilla_121),
+        .None => assert false,
+    }
+    assert pack.lookup_asset(out_mc_21.clot_bytes.view_of(), "data/enderio/marrow_recipe/alloy_smelting/conductive_alloy.json").is_none()
+}

@@ -1,0 +1,1180 @@
+namespace marrow
+
+// Pure (`caps: []`) unit tests for the 11 `Bmod*Layer` vtable proxy layers,
+// `VtableInvoker`, capability gating, error/truncation isolation, dynamic
+// response growth, codec round-trips, zero-allocation hot paths, and exact
+// `provide { ... }` layer-name parity with `manifest.emit_bmod_entry_shim`.
+
+priv struct RecordedCall {
+    priv ctx: VtableCallCtx
+    priv svc_id: u32
+    priv op: u32
+    priv req: Vec<u8>
+}
+
+priv struct MockInvokerState {
+    priv calls: Vec<RecordedCall>
+    priv return_len_mode: bool
+    priv force_rc: i32
+    priv use_force_rc: bool
+    priv force_truncated: bool
+    priv force_oob_rc: bool
+    priv long_dyn_reply: bool
+    priv return_absent: bool
+}
+
+priv fn mock_invoker_new() -> std.sync.Shared<std.sync.Mutex<MockInvokerState>> {
+    std.sync.Shared.new_mutex<MockInvokerState>(MockInvokerState {
+        calls: Vec.new<RecordedCall>()
+        return_len_mode: true
+        force_rc: abi_vtable.SVC_ERR_OK
+        use_force_rc: false
+        force_truncated: false
+        force_oob_rc: false
+        long_dyn_reply: false
+        return_absent: false
+    })
+}
+
+priv fn mock_call_count(s: std.sync.Shared<std.sync.Mutex<MockInvokerState>>) -> u64 {
+    std.sync.Shared.with_mutex<MockInvokerState, u64>(s, |mut st: MockInvokerState| -> u64 {
+        st.calls.len()
+    })
+}
+
+priv fn mock_clear(s: std.sync.Shared<std.sync.Mutex<MockInvokerState>>) {
+    std.sync.Shared.with_mutex<MockInvokerState, ()>(s, |mut st: MockInvokerState| {
+        st.calls.clear()
+    })
+}
+
+priv fn mock_last_op(s: std.sync.Shared<std.sync.Mutex<MockInvokerState>>) -> (u32, u32) {
+    std.sync.Shared.with_mutex<MockInvokerState, (u32, u32)>(s, |mut st: MockInvokerState| -> (u32, u32) {
+        if st.calls.len() == 0u64 {
+            return (999u32, 0u32)
+        }
+        let idx: u64 = st.calls.len() - 1u64
+        (st.calls[idx].svc_id, st.calls[idx].op)
+    })
+}
+
+priv fn mock_last_req(s: std.sync.Shared<std.sync.Mutex<MockInvokerState>>) -> Vec<u8> {
+    std.sync.Shared.with_mutex<MockInvokerState, Vec<u8>>(s, |mut st: MockInvokerState| -> Vec<u8> {
+        if st.calls.len() == 0u64 {
+            return Vec.new<u8>()
+        }
+        let idx: u64 = st.calls.len() - 1u64
+        copy_slice_to_vec(st.calls[idx].req.view_of())
+    })
+}
+
+priv fn mock_ctx(granted: u64) -> VtableCallCtx {
+    VtableCallCtx {
+        vtable_addr: 0x0000_7000_0000_1000u64
+        host_ctx: 0xCAFE_BABE_1234_5678u64
+        mod_slot: 7u32
+        granted_caps: granted
+    }
+}
+
+priv fn mock_finish(return_len_mode: bool, written: u64) -> i32 {
+    if return_len_mode { written.to_i32() } else { abi_vtable.SVC_ERR_OK }
+}
+
+priv fn mock_write_vec(return_len_mode: bool, data: [u8], mut out: [u8]) -> i32 {
+    if out.len() < data.len() {
+        return abi_vtable.SVC_ERR_TOO_SMALL
+    }
+    let _w: u64 = copy_bytes_into(data, mut out)
+    mock_finish(return_len_mode, data.len())
+}
+
+priv fn make_repeated_str(unit: str, n: u64) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < n {
+        out.push(unit)
+        i += 1u64
+    }
+    out
+}
+
+priv fn mock_dispatch(
+    mut st: MockInvokerState,
+    ctx: VtableCallCtx,
+    svc_id: u32,
+    op: u32,
+    in_bytes: [u8],
+    mut out: [u8],
+) -> i32 {
+    st.calls.push(RecordedCall {
+        ctx
+        svc_id
+        op
+        req: copy_slice_to_vec(in_bytes)
+    })
+    if st.use_force_rc {
+        return st.force_rc
+    }
+    if st.force_oob_rc {
+        return (out.len() + 17u64).to_i32()
+    }
+    if st.force_truncated {
+        if out.len() > 0u64 {
+            out[0u64] = 0x7Fu8
+            return 1i32
+        }
+        return abi_vtable.SVC_ERR_TOO_SMALL
+    }
+    let lm: bool = st.return_len_mode
+    let absent: bool = st.return_absent
+    let long_dyn: bool = st.long_dyn_reply
+
+    match op {
+        // 0: Core
+        0x0001u32 => { let _ = encode_u64_resp(mut out, 4242u64); mock_finish(lm, 8u64) },
+        0x0002u32 => { let _ = encode_f32_resp(mut out, 0.015625f32); mock_finish(lm, 4u64) },
+        0x0003u32 => { let _ = encode_u64_resp(mut out, 9_876_543_210u64); mock_finish(lm, 8u64) },
+        0x0004u32 => { let _ = encode_u32_resp(mut out, 12101u32); mock_finish(lm, 4u64) },
+        0x0005u32 => { let _ = encode_u64_resp(mut out, 0x0555u64); mock_finish(lm, 8u64) },
+        0x0006u32 => abi_vtable.SVC_ERR_OK,
+        0x0007u32 => {
+            let slot: u32 = decode_u32_resp(in_bytes) ?? 0u32
+            let mi: ModInfo = ModInfo {
+                slot
+                caps_mask: 0x07FFu64
+                hooks_mask: 0x0Fu64
+                traps: 1u32
+                enabled: true
+                last_us: 37u32
+            }
+            let _ = encode_mod_info(mut out, mi)
+            mock_finish(lm, MOD_INFO_WIRE_BYTES)
+        },
+        0x0008u32 => { let _ = encode_u64_resp(mut out, 0x6D61_7272_6F77u64); mock_finish(lm, 8u64) },
+
+        // 1: Input
+        0x0101u32 => {
+            let code: u32 = decode_u32_resp(in_bytes) ?? 0u32
+            let _ = encode_bool_resp(mut out, code == KEY_SPACE)
+            mock_finish(lm, 1u64)
+        },
+        0x0102u32 => { let _ = encode_f32_pair(mut out, 128.5f32, 64.25f32); mock_finish(lm, 8u64) },
+        0x0103u32 => { let _ = encode_u32_resp(mut out, 5u32); mock_finish(lm, 4u64) },
+        0x0104u32 => { let _ = encode_f32_resp(mut out, -2.5f32); mock_finish(lm, 4u64) },
+        0x0105u32 => {
+            let cap: u32 = decode_u32_resp(in_bytes) ?? 0u32
+            let n: u64 = if cap.to_u64() < 70u64 { cap.to_u64() } else { 70u64 }
+            let want: u64 = 4u64 + n * 4u64
+            if out.len() < want { return abi_vtable.SVC_ERR_TOO_SMALL }
+            wire.put_u32_le(mut out, 0u64, n.to_u32())
+            let i: u64 = 0u64
+            while i < n {
+                wire.put_u32_le(mut out, 4u64 + i * 4u64, 0x41u32 + (i % 26u64).to_u32())
+                i += 1u64
+            }
+            mock_finish(lm, want)
+        },
+        0x0106u32 => { let _ = prim.write_u8(mut out, 0u64, MOD_SHIFT | MOD_CTRL); mock_finish(lm, 1u64) },
+
+        // 2: Assets
+        0x0201u32 => {
+            if absent {
+                wire.put_i64_le(mut out, 0u64, -1i64)
+                return mock_finish(lm, 8u64)
+            }
+            let max_b: u32 = prim.read_u32_le(in_bytes, 8u64) ?? 0u32
+            let total: u64 = 300u64
+            let copy_n: u64 = if max_b.to_u64() < total { max_b.to_u64() } else { total }
+            wire.put_i64_le(mut out, 0u64, total.to_i64())
+            wire.put_u32_le(mut out, 8u64, copy_n.to_u32())
+            let i: u64 = 0u64
+            while i < copy_n {
+                out[12u64 + i] = ((i * 3u64) & 0xFFu64).to_u8()
+                i += 1u64
+            }
+            mock_finish(lm, 12u64 + copy_n)
+        },
+        0x0202u32 => {
+            let text: [u8] = "Iron Ingot"
+            let max_b: u32 = prim.read_u32_le(in_bytes, 8u64) ?? 0u32
+            let copy_n: u64 = if max_b.to_u64() < text.len() { max_b.to_u64() } else { text.len() }
+            wire.put_u32_le(mut out, 0u64, text.len().to_u32())
+            wire.put_u32_le(mut out, 4u64, copy_n.to_u32())
+            let _ = copy_bytes_into(text[0u64..copy_n], mut out[8u64..(8u64 + copy_n)])
+            mock_finish(lm, 8u64 + copy_n)
+        },
+        0x0203u32 => {
+            let h: u64 = decode_u64_resp(in_bytes) ?? 0u64
+            let _ = encode_bool_resp(mut out, h == 0x1111u64)
+            mock_finish(lm, 1u64)
+        },
+
+        // 3: Net
+        0x0301u32 => { let _ = encode_bool_resp(mut out, true); mock_finish(lm, 1u64) },
+        0x0302u32 => { let _ = encode_bool_resp(mut out, true); mock_finish(lm, 1u64) },
+        0x0303u32 => { let _ = encode_bool_resp(mut out, true); mock_finish(lm, 1u64) },
+        0x0304u32 => {
+            if absent {
+                let enc: Vec<u8> = encode_net_recv_resp(.None, "")
+                return mock_write_vec(lm, enc.view_of(), mut out)
+            }
+            let max_b: u32 = prim.read_u32_le(in_bytes, 8u64) ?? 0u32
+            let payload: Vec<u8> = Vec.filled<u8>(280u64, 0x5Au8)
+            let copy_n: u64 = if max_b.to_u64() < payload.len() { max_b.to_u64() } else { payload.len() }
+            let enc: Vec<u8> = encode_net_recv_resp(.Some((19u32, 280u32)), payload.view_of()[0u64..copy_n])
+            mock_write_vec(lm, enc.view_of(), mut out)
+        },
+
+        // 4: Admin
+        0x0401u32 => abi_vtable.SVC_ERR_OK,
+        0x0402u32 => abi_vtable.SVC_ERR_OK,
+        0x0403u32 => abi_vtable.SVC_ERR_OK,
+        0x0404u32 => abi_vtable.SVC_ERR_OK,
+
+        // 5: UiV2
+        0x0501u32 => { let _ = encode_f32_pair(mut out, 640.0f32, 360.0f32); mock_finish(lm, 8u64) },
+        0x0502u32 => { let _ = encode_theme_tokens(mut out, theme.vanilla_dark()); mock_finish(lm, THEME_TOKENS_WIRE_BYTES) },
+        0x0503u32 => { let _ = encode_f32_resp(mut out, 54.5f32); mock_finish(lm, 4u64) },
+        0x0504u32 => { let _ = encode_f32_resp(mut out, 18.0f32); mock_finish(lm, 4u64) },
+        0x0505u32 => abi_vtable.SVC_ERR_OK,
+        0x0506u32 => abi_vtable.SVC_ERR_OK,
+        0x0507u32 => abi_vtable.SVC_ERR_OK,
+        0x0508u32 => abi_vtable.SVC_ERR_OK,
+        0x0509u32 => { let _ = encode_bool_resp(mut out, true); mock_finish(lm, 1u64) },
+        0x050Au32 => abi_vtable.SVC_ERR_OK,
+        0x050Bu32 => abi_vtable.SVC_ERR_OK,
+        0x050Cu32 => {
+            let txt: str = if long_dyn { make_repeated_str("Q", 700u64) } else { "edited" }
+            let ir: InputResult = InputResult {
+                value: move txt
+                changed: true
+                submitted: false
+                focused: true
+                hovered: true
+                right_clicked: false
+                double_clicked: true
+            }
+            let enc: Vec<u8> = encode_input_result(ir)
+            mock_write_vec(lm, enc.view_of(), mut out)
+        },
+        0x050Du32 => {
+            let inter: Interaction = Interaction {
+                hovered: true, held: false, clicked: true, right_clicked: false,
+                double_clicked: false, focused: false, hover_ms: 120u32,
+            }
+            let _ = encode_interaction(mut out, inter)
+            mock_finish(lm, INTERACTION_WIRE_BYTES)
+        },
+        0x050Eu32 => {
+            let inter: Interaction = Interaction {
+                hovered: false, held: true, clicked: false, right_clicked: true,
+                double_clicked: true, focused: true, hover_ms: 250u32,
+            }
+            let _ = encode_interaction(mut out, inter)
+            mock_finish(lm, INTERACTION_WIRE_BYTES)
+        },
+        0x050Fu32 => { let _ = encode_bool_resp(mut out, true); mock_finish(lm, 1u64) },
+        0x0510u32 => { let _ = encode_slot_action(mut out, SlotAction.QuickMove); mock_finish(lm, SLOT_ACTION_WIRE_BYTES) },
+        0x0511u32 => { let _ = encode_slot_action(mut out, SlotAction.HotbarSwap { bar_slot: 3u8 }); mock_finish(lm, SLOT_ACTION_WIRE_BYTES) },
+        0x0512u32 => {
+            let val: Option<ItemView> = if absent {
+                .None
+            } else {
+                let id_s: str = if long_dyn { make_repeated_str("m", 620u64) } else { "minecraft:diamond" }
+                .Some(ItemView {
+                    id: move id_s
+                    nbt_hash: 0x99u64
+                    count: 16u32
+                    max_damage: 100u32
+                    damage: 12u32
+                    cooldown01: 0.25f32
+                    glint: true
+                    is_fluid: false
+                })
+            }
+            let enc: Vec<u8> = encode_opt_item_view_resp(val)
+            mock_write_vec(lm, enc.view_of(), mut out)
+        },
+        0x0513u32 => {
+            let cap: u32 = decode_u32_resp(in_bytes) ?? 0u32
+            let n: u64 = if cap.to_u64() < 18u64 { cap.to_u64() } else { 18u64 }
+            let want: u64 = 4u64 + n * RECT_WIRE_BYTES
+            if out.len() < want { return abi_vtable.SVC_ERR_TOO_SMALL }
+            wire.put_u32_le(mut out, 0u64, n.to_u32())
+            let i: u64 = 0u64
+            while i < n {
+                let _ = wr_rect_at(mut out, 4u64 + i * RECT_WIRE_BYTES, rect(i.to_f32() * 10.0f32, 1.0f32, 20.0f32, 30.0f32))
+                i += 1u64
+            }
+            mock_finish(lm, want)
+        },
+        0x0514u32 => {
+            let dp: DragPayload = DragPayload { kind: DRAG_KIND_ITEM, key: 0xABu64, meta_hash: 0xCDu64, amount: 32i64 }
+            let _ = encode_drag_payload(mut out, dp)
+            mock_finish(lm, DRAG_PAYLOAD_WIRE_BYTES)
+        },
+        0x0515u32 => abi_vtable.SVC_ERR_OK,
+        0x0516u32 => {
+            let cap: u32 = decode_u32_resp(in_bytes) ?? 0u32
+            let n: u64 = if cap.to_u64() < 3u64 { cap.to_u64() } else { 3u64 }
+            wire.put_u32_le(mut out, 0u64, n.to_u32())
+            let i: u64 = 0u64
+            while i < n {
+                wire.put_u32_le(mut out, 4u64 + i * 4u64, 10u32 + i.to_u32())
+                i += 1u64
+            }
+            mock_finish(lm, 4u64 + n * 4u64)
+        },
+        0x0517u32 => {
+            wire.put_f32_le(mut out, 0u64, 0.75f32)
+            let inter: Interaction = Interaction {
+                hovered: true, held: true, clicked: false, right_clicked: false,
+                double_clicked: false, focused: true, hover_ms: 88u32,
+            }
+            let _ = encode_interaction(mut out[4u64..12u64], inter)
+            mock_finish(lm, 12u64)
+        },
+        0x0518u32 => abi_vtable.SVC_ERR_OK,
+        0x0519u32 => abi_vtable.SVC_ERR_OK,
+        0x051Au32 => abi_vtable.SVC_ERR_OK,
+        0x051Bu32 => abi_vtable.SVC_ERR_OK,
+        0x051Cu32 => { let _ = encode_rect(mut out, rect(12.0f32, 24.0f32, 80.0f32, 40.0f32)); mock_finish(lm, RECT_WIRE_BYTES) },
+        0x051Du32 => abi_vtable.SVC_ERR_OK,
+
+        // 6: GpuV2
+        0x0601u32 => { let _ = encode_u32_resp(mut out, 99u32); mock_finish(lm, 4u64) },
+        0x0602u32 => abi_vtable.SVC_ERR_OK,
+        0x0603u32 => { let _ = encode_bool_resp(mut out, true); mock_finish(lm, 1u64) },
+        0x0604u32 => { let _ = encode_bool_resp(mut out, true); mock_finish(lm, 1u64) },
+        0x0605u32 => abi_vtable.SVC_ERR_OK,
+        0x0606u32 => abi_vtable.SVC_ERR_OK,
+        0x0607u32 => { let _ = encode_bool_resp(mut out, true); mock_finish(lm, 1u64) },
+        0x0608u32 => abi_vtable.SVC_ERR_OK,
+        0x0609u32 => abi_vtable.SVC_ERR_OK,
+
+        // 7: WorldRead
+        0x0701u32 => { let _ = encode_u32_resp(mut out, 17u32); mock_finish(lm, 4u64) },
+        0x0702u32 => { let _ = encode_bool_resp(mut out, true); mock_finish(lm, 1u64) },
+        0x0703u32 => {
+            if absent {
+                out[0u64] = 0u8
+                return mock_finish(lm, 1u64)
+            }
+            out[0u64] = 1u8
+            let hit: BlockHit = BlockHit {
+                dim: 0i32, x: 4i32, y: 65i32, z: -2i32, face: 1u8, block_id: 9u32,
+                hit_pos: Vec3d { x: 4.5f64, y: 66.0f64, z: -1.5f64 }, dist: 3.25f32,
+            }
+            let _ = encode_block_hit(mut out[1u64..53u64], hit)
+            mock_finish(lm, 53u64)
+        },
+        0x0704u32 => { out[0u64] = 11u8; out[1u64] = 14u8; mock_finish(lm, 2u64) },
+        0x0705u32 => { let _ = encode_bool_resp(mut out, true); mock_finish(lm, 1u64) },
+        0x0706u32 => { let _ = encode_u32_resp(mut out, 42u32); mock_finish(lm, 4u64) },
+        0x0707u32 => { out[0u64] = 13u8; mock_finish(lm, 1u64) },
+        0x0708u32 => {
+            let cap: u32 = prim.read_u32_le(in_bytes, 52u64) ?? 0u32
+            let n: u64 = if cap.to_u64() < 36u64 { cap.to_u64() } else { 36u64 }
+            let want: u64 = 4u64 + n * 8u64
+            if out.len() < want { return abi_vtable.SVC_ERR_TOO_SMALL }
+            wire.put_u32_le(mut out, 0u64, n.to_u32())
+            let i: u64 = 0u64
+            while i < n {
+                wire.put_u64_le(mut out, 4u64 + i * 8u64, 0x0000_0001_0000_0000u64 | i)
+                i += 1u64
+            }
+            mock_finish(lm, want)
+        },
+        0x0709u32 => {
+            wire.put_u32_le(mut out, 0u64, 2u32)
+            wire.put_u32_le(mut out, 4u64, 101u32)
+            wire.put_u32_le(mut out, 8u64, 202u32)
+            mock_finish(lm, 12u64)
+        },
+        0x070Au32 => {
+            let sh: StackHandle = StackHandle { key: resource.key_from_bits(0x1234u64), amount: 64i64, aux_val: 5u64 }
+            let _ = encode_stack_handle(mut out, sh)
+            mock_finish(lm, STACK_HANDLE_WIRE_BYTES)
+        },
+        0x070Bu32 => {
+            let sh: StackHandle = StackHandle { key: resource.key_from_bits(0x5678u64), amount: 12i64, aux_val: 9u64 }
+            let _ = encode_stack_handle(mut out, sh)
+            mock_finish(lm, STACK_HANDLE_WIRE_BYTES)
+        },
+
+        // 8: WorldWrite
+        0x0801u32 => abi_vtable.SVC_ERR_OK,
+        0x0802u32 => abi_vtable.SVC_ERR_OK,
+        0x0803u32 => { let _ = encode_u64_resp(mut out, 0x0000_0002_0000_000Au64); mock_finish(lm, 8u64) },
+        0x0804u32 => {
+            let ev: DamageEvent = DamageEvent {
+                target: ai.EntityId { bits: 0x10u64 }
+                attacker: ai.EntityId { bits: 0x20u64 }
+                damage_type: 77u64
+                amount: 10.0f32
+                mitigated: 4.0f32
+                final_damage: 6.0f32
+                cancelled: false
+            }
+            let _ = encode_damage_event(mut out, ev)
+            mock_finish(lm, DAMAGE_EVENT_WIRE_BYTES)
+        },
+        0x0805u32 => abi_vtable.SVC_ERR_OK,
+        0x0806u32 => { let _ = encode_bool_resp(mut out, true); mock_finish(lm, 1u64) },
+        0x0807u32 => { let _ = encode_bool_resp(mut out, true); mock_finish(lm, 1u64) },
+        0x0808u32 => { let _ = encode_u64_resp(mut out, 0x0000_0003_0000_000Bu64); mock_finish(lm, 8u64) },
+        0x0809u32 => {
+            let tr: TransferResult = TransferResult { moved: 16i64, remaining: 48i64, simulated: false }
+            let _ = encode_transfer_result(mut out, tr)
+            mock_finish(lm, TRANSFER_RESULT_WIRE_BYTES)
+        },
+        0x080Au32 => abi_vtable.SVC_ERR_OK,
+        0x080Bu32 => { let _ = encode_bool_resp(mut out, true); mock_finish(lm, 1u64) },
+
+        // 9: Save
+        0x0901u32 => { let _ = encode_bool_resp(mut out, true); mock_finish(lm, 1u64) },
+        0x0902u32 => {
+            let blob: [u8] = "save!"
+            let max_b: u32 = prim.read_u32_le(in_bytes, 8u64) ?? 0u32
+            let copy_n: u64 = if max_b.to_u64() < blob.len() { max_b.to_u64() } else { blob.len() }
+            wire.put_i64_le(mut out, 0u64, blob.len().to_i64())
+            wire.put_u32_le(mut out, 8u64, copy_n.to_u32())
+            let _ = copy_bytes_into(blob[0u64..copy_n], mut out[12u64..(12u64 + copy_n)])
+            mock_finish(lm, 12u64 + copy_n)
+        },
+        0x0903u32 => abi_vtable.SVC_ERR_OK,
+        0x0904u32 => {
+            let val: Option<str> = if absent {
+                .None
+            } else if long_dyn {
+                .Some(make_repeated_str("Z", 800u64))
+            } else {
+                .Some("configured")
+            }
+            let enc: Vec<u8> = encode_opt_str_resp(val)
+            mock_write_vec(lm, enc.view_of(), mut out)
+        },
+        0x0905u32 => abi_vtable.SVC_ERR_OK,
+
+        // 10: DataV2
+        0x0A01u32 => { let _ = encode_bool_resp(mut out, true); mock_finish(lm, 1u64) },
+        0x0A02u32 => { let _ = encode_u32_resp(mut out, 123u32); mock_finish(lm, 4u64) },
+        0x0A03u32 => {
+            if absent { out[0u64] = 0u8; return mock_finish(lm, 1u64) }
+            out[0u64] = 1u8
+            wire.put_u32_le(mut out, 1u64, 55u32)
+            mock_finish(lm, 5u64)
+        },
+        0x0A04u32 => {
+            if absent { out[0u64] = 0u8; return mock_finish(lm, 1u64) }
+            out[0u64] = 1u8
+            wire.put_u64_le(mut out, 1u64, 0xFACE_FEED_1234_5678u64)
+            mock_finish(lm, 9u64)
+        },
+        _ => abi_vtable.SVC_ERR_UNKNOWN_OP,
+    }
+}
+
+priv layer MockVtableInvoker(s: std.sync.Shared<std.sync.Mutex<MockInvokerState>>): VtableInvoker {
+    fn call(ctx: VtableCallCtx, svc_id: u32, op: u32, in_bytes: [u8], mut out_buf: [u8]) -> i32 {
+        let cap: u64 = out_buf.len()
+        let (rc, reply): (i32, Vec<u8>) = std.sync.Shared.with_mutex<MockInvokerState, (i32, Vec<u8>)>(s, |mut st: MockInvokerState| -> (i32, Vec<u8>) {
+            let tmp: Vec<u8> = Vec.filled<u8>(cap, 0u8)
+            let r: i32 = mock_dispatch(mut st, ctx, svc_id, op, in_bytes, mut tmp.view_of_mut())
+            (r, move tmp)
+        })
+        let _w: u64 = copy_bytes_into(reply.view_of(), mut out_buf)
+        rc
+    }
+}
+
+priv fn sample_surface_style() -> SurfaceStyle {
+    SurfaceStyle {
+        mode: SURF_NINE_SLICE
+        rgba0: 0x1122_3344u32
+        rgba1: 0x5566_7788u32
+        radius_px: 2u8
+        border_half_px: 4u8
+        uv: (10u16, 20u16, 30u16, 40u16)
+        aux: (1u8, 2u8, 3u8, 4u8)
+        flags: SURF_FLAG_BORDER | SURF_FLAG_TILE_CENTER
+    }
+}
+
+priv fn sample_mesh_instance() -> MeshInstance {
+    MeshInstance {
+        rel_pos_sx: [1.0f32, 2.0f32, 3.0f32, 1.5f32]
+        quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        scale_yz: [2.0f32, 3.0f32]
+        uv_rect: [0u16, 1u16, 65535u16, 65534u16]
+        rgba_le: 0xAABB_CCDDu32
+        light_mat: [15u8, 12u8, 3u8, 7u8]
+        meta: [4u16, 5u16, 6u16, 0u16]
+    }
+}
+
+priv fn sample_beam_segment() -> BeamSegment {
+    BeamSegment {
+        rel_start: [0.0f32, 1.0f32, 2.0f32]
+        width: 0.25f32
+        rel_end: [3.0f32, 4.0f32, 5.0f32]
+        glow_or_dash: 1.5f32
+        rgba_start: 0xFF00_00FFu32
+        rgba_end: 0x00FF_00FFu32
+        uv_flags: [1u16, 2u16, 3u16, 4u16]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. All 11 layers and all 94 methods loopback (both byte-count & SVC_ERR_OK)
+// ---------------------------------------------------------------------------
+
+priv fn run_all_94_methods(s: std.sync.Shared<std.sync.Mutex<MockInvokerState>>, len_mode: bool) -> bool {
+    std.sync.Shared.with_mutex<MockInvokerState, ()>(s, |mut st: MockInvokerState| {
+        st.calls.clear()
+        st.return_len_mode = len_mode
+        st.use_force_rc = false
+        st.force_truncated = false
+        st.force_oob_rc = false
+        st.long_dyn_reply = false
+        st.return_absent = false
+    })
+    let ctx: VtableCallCtx = mock_ctx(abi_vtable.SVC_ALL_MASK)
+    let r0: Rect = rect(2.0f32, 4.0f32, 32.0f32, 16.0f32)
+    let r1: Rect = rect(8.0f32, 12.0f32, 48.0f32, 24.0f32)
+    let iv: ItemView = ItemView {
+        id: "minecraft:stone", nbt_hash: 5u64, count: 8u32, max_damage: 0u32,
+        damage: 0u32, cooldown01: 0.0f32, glint: false, is_fluid: false,
+    }
+    let sh: StackHandle = StackHandle { key: resource.key_from_bits(0x44u64), amount: 3i64, aux_val: 1u64 }
+    let v0: Vec3d = Vec3d { x: 1.0f64, y: 64.0f64, z: -2.0f64 }
+    let v1: Vec3d = Vec3d { x: 0.0f64, y: 0.0f64, z: 1.0f64 }
+    let mi_arr: [MeshInstance; 1] = [sample_mesh_instance()]
+    let bm_arr: [BeamSegment; 1] = [sample_beam_segment()]
+    let bones: [f32; 12] = [1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32]
+    let parts: [u8; 32] = [7u8; 32]
+
+    // Exact `provide { marrow.<Svc> = Bmod<Name>Layer(ctx) }` syntax matching
+    // `manifest.emit_bmod_entry_shim` (`push_bmod_provide_list`), using Wave 2A
+    // `UiV2`/`GpuV2`/`DataV2` service targets for `BmodUiLayer`/`BmodGpuLayer`/`BmodDataLayer`.
+    provide { marrow.VtableInvoker = MockVtableInvoker(s) } {
+        provide {
+            marrow.Core = BmodCoreLayer(ctx),
+            marrow.Input = BmodInputLayer(ctx),
+            marrow.Assets = BmodAssetsLayer(ctx),
+            marrow.Net = BmodNetLayer(ctx),
+            marrow.Admin = BmodAdminLayer(ctx),
+            marrow.UiV2 = BmodUiLayer(ctx),
+            marrow.GpuV2 = BmodGpuLayer(ctx),
+            marrow.WorldRead = BmodWorldReadLayer(ctx),
+            marrow.WorldWrite = BmodWorldWriteLayer(ctx),
+            marrow.Save = BmodSaveLayer(ctx),
+            marrow.DataV2 = BmodDataLayer(ctx),
+        } {
+            // 0: Core (8)
+            assert Core.tick() == 4242u64
+            assert Core.dt() == 0.015625f32
+            assert Core.wall_time_ns() == 9_876_543_210u64
+            assert Core.mc_code() == 12101u32
+            assert Core.host_caps_mask() == 0x0555u64
+            Core.log(LogLevel.Warn, "hello")
+            assert decode_log_req(mock_last_req(s).view_of()) == .Some((LogLevel.Warn, "hello"))
+            let meta: ModInfo = Core.mod_meta(4u32)
+            assert meta.slot == 4u32 && meta.enabled && meta.last_us == 37u32
+            assert Core.rng_seed() == 0x6D61_7272_6F77u64
+
+            // 1: Input (6)
+            assert Input.key_down(KEY_SPACE)
+            let (mx, my): (f32, f32) = Input.mouse_pos()
+            assert mx == 128.5f32 && my == 64.25f32
+            assert Input.mouse_buttons() == 5u32
+            assert Input.scroll_delta() == -2.5f32
+            let chars_buf: [u32; 4] = [0u32; 4]
+            assert Input.typed_chars(mut chars_buf) == 4u32 && chars_buf[0u64] == 0x41u32 && chars_buf[3u64] == 0x44u32
+            assert Input.mods_mask() == (MOD_SHIFT | MOD_CTRL)
+
+            // 2: Assets (3)
+            let abuf: [u8; 16] = [0u8; 16]
+            assert Assets.read_asset(0x1111u64, mut abuf) == 300i64 && abuf[2u64] == 6u8
+            let lbuf: [u8; 16] = [0u8; 16]
+            assert Assets.localize(0x2222u64, mut lbuf) == 10u32 && lbuf[0u64] == 'I'
+            assert Assets.asset_exists(0x1111u64)
+
+            // 3: Net (4)
+            assert Net.send_server(10u64, "ping")
+            let .Some((ch, pl)) = decode_channel_payload_req(mock_last_req(s).view_of()) else { return false }
+            assert ch == 10u64 && pl.len() == 4u64
+            assert Net.send_player(3u32, 11u64, "hi")
+            assert Net.send_tracking(0i32, 1i32, -2i32, 12u64, "tr")
+            let nbuf: [u8; 8] = [0u8; 8]
+            assert Net.recv(10u64, mut nbuf) == .Some((19u32, 280u32)) && nbuf[0u64] == 0x5Au8
+
+            // 4: Admin (4)
+            Admin.exec_cmd("/time set day")
+            Admin.set_weather(0i32, 0.5f32, 0.25f32)
+            assert decode_weather_req(mock_last_req(s).view_of()) == .Some((0i32, 0.5f32, 0.25f32))
+            Admin.set_time(-1i32, 6000i64)
+            assert decode_set_time_req(mock_last_req(s).view_of()) == .Some((-1i32, 6000i64))
+            Admin.broadcast("ready")
+
+            // 5: UiV2 (29)
+            let (vw, vh): (f32, f32) = UiV2.viewport()
+            assert vw == 640.0f32 && vh == 360.0f32
+            assert UiV2.tokens() == theme.vanilla_dark()
+            assert UiV2.measure_text("abc", 0u8, 1.0f32, GLYPH_FLAG_SHADOW) == 54.5f32
+            assert UiV2.line_height(0u8, 2.0f32) == 18.0f32
+            UiV2.surface(r0, sample_surface_style())
+            UiV2.glyph_run("g1", "hi", 1.0f32, 2.0f32, 0u8, 1.0f32, 0xFFFF_FFFFu32, 0u8)
+            UiV2.item("i1", iv, r0)
+            UiV2.r#region("reg1", r0, true)
+            assert UiV2.sprite(7u64, r0, r1, 0xFFFF_FFFFu32)
+            UiV2.nine_slice(2u32, r0, 1.0f32, true, 0xFFFF_FFFFu32)
+            UiV2.tiled_sprite(3u32, r0, 12.0f32, false, 1.0f32, 0xFFFF_FFFFu32)
+            let ed: InputResult = UiV2.text_edit("ed1", "init", "ph", 32u32, r0, 0u8)
+            assert ed.value == "edited" && ed.changed && ed.double_clicked
+            let se: Interaction = UiV2.sense("b1", UiRole.Button, "Go", r0)
+            assert se.clicked && se.hover_ms == 120u32
+            let sex: Interaction = UiV2.sense_ex("b2", UiRole.Toggle, "On", 1.0f32, true, true, r0)
+            assert sex.held && sex.right_clicked && sex.hover_ms == 250u32
+            assert UiV2.hit_test(r0)
+            assert UiV2.slot("s1", iv, r0) == SlotAction.QuickMove
+            assert UiV2.slot_ex("s2", iv, r0, SLOT_FLAG_DARK) == SlotAction.HotbarSwap { bar_slot: 3u8 }
+            let .Some(hov) = UiV2.hovered_ingredient() else { return false }
+            assert hov.id == "minecraft:diamond" && hov.count == 16u32 && hov.glint
+            let ex: [Rect; 2] = [r0, r0]
+            assert UiV2.exclusions(mut ex) == 2u32 && ex[1u64].x == 10.0f32
+            let dp: DragPayload = UiV2.drag_payload()
+            assert dp.kind == DRAG_KIND_ITEM && dp.amount == 32i64
+            UiV2.set_drag_payload(dp)
+            let ds: [u32; 4] = [0u32; 4]
+            assert UiV2.drag_slots(mut ds) == 3u32 && ds[2u64] == 12u32
+            let (av, ai_inter): (f32, Interaction) = UiV2.drag_axis("ax", "Vol", 0.5f32, 0.0f32, 1.0f32, 0.1f32, false, r0)
+            assert av == 0.75f32 && ai_inter.hover_ms == 88u32
+            UiV2.push_clip(r0)
+            UiV2.pop_clip()
+            UiV2.push_layer(UiLayer.Popover)
+            UiV2.pop_layer()
+            let ttr: Rect = UiV2.begin_tooltip("tt", 80.0f32, 40.0f32)
+            assert ttr.x == 12.0f32 && ttr.y == 24.0f32
+            UiV2.tooltip("tt2", "tip")
+
+            // 6: GpuV2 (9)
+            assert GpuV2.mesh_register(0xBEEFu64) == 99u32
+            GpuV2.mesh_draw_instanced(99u32, mi_arr)
+            assert decode_mesh_draw_req(mock_last_req(s).view_of()).is_some()
+            assert GpuV2.bones_upload(0u16, bones)
+            assert GpuV2.particles_draw(1u8, parts)
+            GpuV2.set_camera(true, 1.0f64, 2.0f64, 3.0f64, 45.0f32, -10.0f32)
+            GpuV2.set_fov(1.25f32)
+            assert GpuV2.tex_destroy(5u32)
+            GpuV2.line_draw(bm_arr, false)
+            GpuV2.beam_draw(bm_arr, true)
+
+            // 7: WorldRead (11)
+            assert WorldRead.get_block(0i32, 1i32, 2i32, 3i32) == 17u32
+            assert WorldRead.is_loaded(0i32, 0i32, 0i32)
+            let .Some(hit) = WorldRead.raycast(0i32, v0, v1, 16.0f32) else { return false }
+            assert hit.x == 4i32 && hit.block_id == 9u32
+            let (bl, sl): (u8, u8) = WorldRead.light_at(0i32, 1i32, 2i32, 3i32)
+            assert bl == 11u8 && sl == 14u8
+            assert WorldRead.sees_sky(0i32, 1i32, 2i32, 3i32)
+            assert WorldRead.biome_at(0i32, 1i32, 2i32, 3i32) == 42u32
+            assert WorldRead.redstone_get(0i32, 1i32, 2i32, 3i32) == 13u8
+            let ents: [ai.EntityId; 4] = [ai.ENTITY_NULL; 4]
+            assert WorldRead.entity_query_box(0i32, v0, v1, mut ents) == 4u32 && ents[2u64].bits == 0x0000_0001_0000_0002u64
+            let pl_buf: [u32; 4] = [0u32; 4]
+            assert WorldRead.player_list(mut pl_buf) == 2u32 && pl_buf[0u64] == 101u32 && pl_buf[1u64] == 202u32
+            assert WorldRead.player_slot_get(1u32, 0u16).amount == 64i64
+            assert WorldRead.port_slot_get(0i32, 1i32, 2i32, 3i32, 0u8, 0u16).amount == 12i64
+
+            // 8: WorldWrite (11)
+            WorldWrite.set_block(0i32, 1i32, 2i32, 3i32, 5u32)
+            let .Some((sbd, sbx, sby, sbz, sbs)) = decode_set_block_req(mock_last_req(s).view_of()) else { return false }
+            assert sbd == 0i32 && sbx == 1i32 && sby == 2i32 && sbz == 3i32 && sbs == 5u32
+            WorldWrite.fill_box(0i32, 0i32, 0i32, 0i32, 2i32, 2i32, 2i32, 1u32)
+            assert WorldWrite.spawn_entity(1u32, 0i32, v0, 0.3f32, 1.8f32, 20.0f32).bits == 0x0000_0002_0000_000Au64
+            let dev: DamageEvent = WorldWrite.apply_damage(ai.EntityId { bits: 0x10u64 }, 77u64, 10.0f32, ai.EntityId { bits: 0x20u64 })
+            assert dev.final_damage == 6.0f32 && !dev.cancelled
+            WorldWrite.play_sound(1u64, 2u64, 0i32, v0, 1.0f32, 1.0f32, 0u16)
+            assert WorldWrite.set_player_slot(1u32, 0u16, sh)
+            assert WorldWrite.set_carried(1u32, sh)
+            assert WorldWrite.drop_item(0i32, v0, resource.stack_new(sh.key, 2i64)).bits == 0x0000_0003_0000_000Bu64
+            let tr: TransferResult = WorldWrite.storage_transfer(0i32, 1i32, 2i32, 3i32, 0u8, sh.key, 64i64, false)
+            assert tr.moved == 16i64 && tr.remaining == 48i64 && !tr.simulated
+            WorldWrite.mark_section_dirty(0i32, 0i32, 4i32, 0i32)
+            assert WorldWrite.open_screen(1u32, 9u16, 0i32, 1i32, 2i32, 3i32)
+
+            // 9: Save (5)
+            assert Save.save_blob(0xAAu64, "data")
+            let sbuf: [u8; 8] = [0u8; 8]
+            assert Save.load_blob(0xAAu64, mut sbuf) == 5i64 && sbuf[4u64] == '!'
+            Save.mark_dirty()
+            assert Save.cfg_get("k", "fb") == "configured"
+            Save.cfg_set("k", "v")
+            assert decode_str_pair_req(mock_last_req(s).view_of()) == .Some(("k", "v"))
+
+            // 10: DataV2 (4)
+            assert DataV2.tag_has(0x10u64, sh.key)
+            assert DataV2.recipe_count() == 123u32
+            assert DataV2.find_def_id(1u8, 0x20u64) == .Some(55u32)
+            assert DataV2.canonical_hash(1u8, 55u32) == .Some(0xFACE_FEED_1234_5678u64)
+        }
+    }
+
+    // Verify all 94 distinct opcodes ran and every call forwarded `ctx` + valid `(svc_id, op)`.
+    let ok: bool = std.sync.Shared.with_mutex<MockInvokerState, bool>(s, |mut st: MockInvokerState| -> bool {
+        if st.calls.len() != 94u64 {
+            return false
+        }
+        let i: u64 = 0u64
+        while i < st.calls.len() {
+            let c_ctx: VtableCallCtx = st.calls[i].ctx
+            let c_svc: u32 = st.calls[i].svc_id
+            let c_op: u32 = st.calls[i].op
+            if c_ctx != ctx || !op_is_valid(c_svc, c_op) {
+                return false
+            }
+            let j: u64 = i + 1u64
+            while j < st.calls.len() {
+                if st.calls[j].op == c_op {
+                    return false
+                }
+                j += 1u64
+            }
+            i += 1u64
+        }
+        true
+    })
+    ok
+}
+
+test "bmod_layers_all_11_services_94_methods_loopback" {
+    let s = mock_invoker_new()
+    // Positive byte-count return mode and SVC_ERR_OK (0) return mode.
+    let ok_len: bool = run_all_94_methods(s, true)
+    let ok_zero: bool = run_all_94_methods(s, false)
+    std.sync.Shared.release_mutex(move s)
+    assert ok_len
+    assert ok_zero
+}
+
+// ---------------------------------------------------------------------------
+// 2. Per-service capability denial and unbound context (zero trampoline calls)
+// ---------------------------------------------------------------------------
+
+test "bmod_layers_reject_ungranted_and_unbound_without_calling_trampoline" {
+    let s = mock_invoker_new()
+
+    // Single-bit denial for every one of the 11 services while the other 10 are granted.
+    let svc: u32 = 0u32
+    while svc < abi_vtable.SVC_COUNT {
+        mock_clear(s)
+        let bit: u64 = 1u64 << svc.to_u64()
+        let ctx: VtableCallCtx = mock_ctx(abi_vtable.SVC_ALL_MASK & (~bit))
+        let r0: Rect = rect(0.0f32, 0.0f32, 10.0f32, 10.0f32)
+        let v0: Vec3d = Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+        provide { marrow.VtableInvoker = MockVtableInvoker(s) } {
+            provide {
+                marrow.Core = BmodCoreLayer(ctx),
+                marrow.Input = BmodInputLayer(ctx),
+                marrow.Assets = BmodAssetsLayer(ctx),
+                marrow.Net = BmodNetLayer(ctx),
+                marrow.Admin = BmodAdminLayer(ctx),
+                marrow.UiV2 = BmodUiLayer(ctx),
+                marrow.GpuV2 = BmodGpuLayer(ctx),
+                marrow.WorldRead = BmodWorldReadLayer(ctx),
+                marrow.WorldWrite = BmodWorldWriteLayer(ctx),
+                marrow.Save = BmodSaveLayer(ctx),
+                marrow.DataV2 = BmodDataLayer(ctx),
+            } {
+                match svc {
+                    0u32 => {
+                        assert Core.tick() == 0u64
+                        assert Core.dt() == 0.0f32
+                        assert !Core.mod_meta(2u32).enabled
+                        Core.log(LogLevel.Error, "blocked")
+                    },
+                    1u32 => {
+                        assert !Input.key_down(KEY_SPACE)
+                        let (mx, my): (f32, f32) = Input.mouse_pos()
+                        assert mx == 0.0f32 && my == 0.0f32
+                        assert Input.mods_mask() == 0u8
+                    },
+                    2u32 => {
+                        let b: [u8; 8] = [0u8; 8]
+                        assert Assets.read_asset(1u64, mut b) == -1i64
+                        assert Assets.localize(1u64, mut b) == 0u32
+                        assert !Assets.asset_exists(1u64)
+                    },
+                    3u32 => {
+                        let b: [u8; 8] = [0u8; 8]
+                        assert !Net.send_server(1u64, "x")
+                        assert Net.recv(1u64, mut b).is_none()
+                    },
+                    4u32 => {
+                        Admin.exec_cmd("/op me")
+                        Admin.set_weather(0i32, 1.0f32, 1.0f32)
+                    },
+                    5u32 => {
+                        assert UiV2.tokens() == theme.vanilla_light()
+                        assert !UiV2.hit_test(r0)
+                        assert UiV2.text_edit("e", "keep", "", 8u32, r0, 0u8).value == "keep"
+                        let (av, _): (f32, Interaction) = UiV2.drag_axis("a", "A", 0.4f32, 0.0f32, 1.0f32, 0.1f32, false, r0)
+                        assert av == 0.4f32
+                        assert UiV2.hovered_ingredient().is_none()
+                        assert UiV2.slot("s", item_view_empty(), r0) == SlotAction.None
+                    },
+                    6u32 => {
+                        assert GpuV2.mesh_register(1u64) == 0u32
+                        assert !GpuV2.tex_destroy(1u32)
+                    },
+                    7u32 => {
+                        assert WorldRead.get_block(0i32, 0i32, 0i32, 0i32) == 0u32
+                        assert WorldRead.raycast(0i32, v0, v0, 5.0f32).is_none()
+                        assert stack_handle_is_empty(WorldRead.player_slot_get(0u32, 0u16))
+                    },
+                    8u32 => {
+                        WorldWrite.set_block(0i32, 0i32, 0i32, 0i32, 1u32)
+                        assert WorldWrite.spawn_entity(1u32, 0i32, v0, 0.5f32, 1.0f32, 10.0f32).bits == 0u64
+                        let ev: DamageEvent = WorldWrite.apply_damage(ai.ENTITY_NULL, 1u64, 5.0f32, ai.ENTITY_NULL)
+                        assert ev.cancelled && ev.final_damage == 0.0f32
+                        let tr: TransferResult = WorldWrite.storage_transfer(0i32, 0i32, 0i32, 0i32, 0u8, resource.key_empty(), 10i64, true)
+                        assert tr.moved == 0i64 && tr.remaining == 10i64 && tr.simulated
+                    },
+                    9u32 => {
+                        let b: [u8; 8] = [0u8; 8]
+                        assert !Save.save_blob(1u64, "x")
+                        assert Save.load_blob(1u64, mut b) == -1i64
+                        assert Save.cfg_get("k", "fallback") == "fallback"
+                    },
+                    10u32 => {
+                        assert !DataV2.tag_has(1u64, resource.key_empty())
+                        assert DataV2.recipe_count() == 0u32
+                        assert DataV2.find_def_id(0u8, 1u64).is_none()
+                        assert DataV2.canonical_hash(0u8, 1u32).is_none()
+                    },
+                    _ => { assert false },
+                }
+            }
+        }
+        assert mock_call_count(s) == 0u64
+        svc += 1u32
+    }
+
+    // Unbound context (`vtable_addr == 0`) with all bits set must also never invoke the trampoline.
+    mock_clear(s)
+    let unbound: VtableCallCtx = VtableCallCtx {
+        vtable_addr: 0u64
+        host_ctx: 1u64
+        mod_slot: 0u32
+        granted_caps: abi_vtable.SVC_ALL_MASK
+    }
+    provide { marrow.VtableInvoker = MockVtableInvoker(s) } {
+        provide { marrow.Core = BmodCoreLayer(unbound), marrow.Save = BmodSaveLayer(unbound) } {
+            assert Core.tick() == 0u64
+            assert Save.cfg_get("k", "fb") == "fb"
+        }
+    }
+    assert mock_call_count(s) == 0u64
+    std.sync.Shared.release_mutex(move s)
+}
+
+// ---------------------------------------------------------------------------
+// 3. Host errors, truncation, OOB length, absence, dynamic growth, heap paths
+// ---------------------------------------------------------------------------
+
+test "bmod_layers_host_errors_truncation_dyn_growth_and_large_buffers" {
+    let s = mock_invoker_new()
+    let ctx: VtableCallCtx = mock_ctx(abi_vtable.SVC_ALL_MASK)
+    let r0: Rect = rect(0.0f32, 0.0f32, 16.0f32, 16.0f32)
+    let v0: Vec3d = Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+
+    // Host returns SVC_ERR_DENIED / SVC_ERR_TRAP / SVC_ERR_UNSUPPORTED -> safe defaults.
+    let errs: [i32; 3] = [abi_vtable.SVC_ERR_DENIED, abi_vtable.SVC_ERR_TRAP, abi_vtable.SVC_ERR_UNSUPPORTED]
+    let ei: u64 = 0u64
+    while ei < 3u64 {
+        let code: i32 = errs[ei]
+        std.sync.Shared.with_mutex<MockInvokerState, ()>(s, |mut st: MockInvokerState| {
+            st.calls.clear()
+            st.use_force_rc = true
+            st.force_rc = code
+            st.force_truncated = false
+            st.force_oob_rc = false
+        })
+        provide { marrow.VtableInvoker = MockVtableInvoker(s) } {
+            provide {
+                marrow.Core = BmodCoreLayer(ctx),
+                marrow.Assets = BmodAssetsLayer(ctx),
+                marrow.UiV2 = BmodUiLayer(ctx),
+                marrow.Save = BmodSaveLayer(ctx),
+            } {
+                assert Core.tick() == 0u64
+                assert Core.dt() == 0.0f32
+                let b: [u8; 4] = [0u8; 4]
+                assert Assets.read_asset(1u64, mut b) == -1i64
+                assert UiV2.tokens() == theme.vanilla_light()
+                assert UiV2.text_edit("e", "v", "", 4u32, r0, 0u8).value == "v"
+                assert Save.cfg_get("k", "d") == "d"
+            }
+        }
+        assert mock_call_count(s) == 6u64
+        ei += 1u64
+    }
+
+    // Truncated and out-of-bounds positive return lengths are rejected cleanly.
+    std.sync.Shared.with_mutex<MockInvokerState, ()>(s, |mut st: MockInvokerState| {
+        st.use_force_rc = false
+        st.force_truncated = true
+        st.force_oob_rc = false
+    })
+    provide { marrow.VtableInvoker = MockVtableInvoker(s) } {
+        provide { marrow.Core = BmodCoreLayer(ctx), marrow.WorldRead = BmodWorldReadLayer(ctx) } {
+            assert Core.tick() == 0u64
+            let (bl, sl): (u8, u8) = WorldRead.light_at(0i32, 0i32, 0i32, 0i32)
+            assert bl == 0u8 && sl == 0u8
+            assert WorldRead.raycast(0i32, v0, v0, 1.0f32).is_none()
+        }
+    }
+    std.sync.Shared.with_mutex<MockInvokerState, ()>(s, |mut st: MockInvokerState| {
+        st.force_truncated = false
+        st.force_oob_rc = true
+    })
+    provide { marrow.VtableInvoker = MockVtableInvoker(s) } {
+        provide { marrow.Core = BmodCoreLayer(ctx), marrow.DataV2 = BmodDataLayer(ctx) } {
+            assert Core.mc_code() == 0u32
+            assert DataV2.find_def_id(0u8, 1u64).is_none()
+        }
+    }
+
+    // Dynamic buffer growth (> BMOD_DYN_INIT_BYTES triggers SVC_ERR_TOO_SMALL retry).
+    std.sync.Shared.with_mutex<MockInvokerState, ()>(s, |mut st: MockInvokerState| {
+        st.force_oob_rc = false
+        st.long_dyn_reply = true
+        st.return_absent = false
+        st.return_len_mode = true
+    })
+    provide { marrow.VtableInvoker = MockVtableInvoker(s) } {
+        provide { marrow.UiV2 = BmodUiLayer(ctx), marrow.Save = BmodSaveLayer(ctx) } {
+            assert UiV2.text_edit("e", "", "", 1000u32, r0, 0u8).value.len() == 700u64
+            match UiV2.hovered_ingredient() {
+                .Some(hov) => { assert hov.id.len() == 620u64 },
+                .None => { assert false },
+            }
+            assert Save.cfg_get("big", "fb").len() == 800u64
+        }
+    }
+
+    // Absent optional/negative replies.
+    std.sync.Shared.with_mutex<MockInvokerState, ()>(s, |mut st: MockInvokerState| {
+        st.long_dyn_reply = false
+        st.return_absent = true
+    })
+    provide { marrow.VtableInvoker = MockVtableInvoker(s) } {
+        provide {
+            marrow.Assets = BmodAssetsLayer(ctx),
+            marrow.Net = BmodNetLayer(ctx),
+            marrow.UiV2 = BmodUiLayer(ctx),
+            marrow.WorldRead = BmodWorldReadLayer(ctx),
+            marrow.Save = BmodSaveLayer(ctx),
+            marrow.DataV2 = BmodDataLayer(ctx),
+        } {
+            let b: [u8; 4] = [0u8; 4]
+            assert Assets.read_asset(1u64, mut b) == -1i64
+            assert Net.recv(1u64, mut b).is_none()
+            assert UiV2.hovered_ingredient().is_none()
+            assert WorldRead.raycast(0i32, v0, v0, 1.0f32).is_none()
+            assert Save.cfg_get("missing", "def") == "def"
+            assert DataV2.find_def_id(0u8, 1u64).is_none()
+            assert DataV2.canonical_hash(0u8, 1u32).is_none()
+        }
+    }
+
+    // Large caller buffers (heap paths) and zero-length caller buffers.
+    std.sync.Shared.with_mutex<MockInvokerState, ()>(s, |mut st: MockInvokerState| {
+        st.return_absent = false
+        st.calls.clear()
+    })
+    provide { marrow.VtableInvoker = MockVtableInvoker(s) } {
+        provide {
+            marrow.Input = BmodInputLayer(ctx),
+            marrow.Assets = BmodAssetsLayer(ctx),
+            marrow.Net = BmodNetLayer(ctx),
+            marrow.UiV2 = BmodUiLayer(ctx),
+            marrow.WorldRead = BmodWorldReadLayer(ctx),
+        } {
+            let big_chars: [u32; 80] = [0u32; 80]
+            assert Input.typed_chars(mut big_chars) == 70u32
+            let big_ex: [Rect; 20] = [r0; 20]
+            assert UiV2.exclusions(mut big_ex) == 18u32 && big_ex[17u64].x == 170.0f32
+            let big_ents: [ai.EntityId; 40] = [ai.ENTITY_NULL; 40]
+            assert WorldRead.entity_query_box(0i32, v0, v0, mut big_ents) == 36u32
+            let big_asset: [u8; 320] = [0u8; 320]
+            assert Assets.read_asset(1u64, mut big_asset) == 300i64 && big_asset[299u64] == ((299u64 * 3u64) & 0xFFu64).to_u8()
+            let big_loc: [u8; 300] = [0u8; 300]
+            assert Assets.localize(1u64, mut big_loc) == 10u32
+            let big_net: [u8; 300] = [0u8; 300]
+            assert Net.recv(1u64, mut big_net) == .Some((19u32, 280u32)) && big_net[279u64] == 0x5Au8
+
+            // Zero-length probe buffers for length-reporting ops still return total length.
+            let empty_u8: [u8; 1] = [0u8; 1]
+            assert Assets.read_asset(1u64, mut empty_u8[0u64..0u64]) == 300i64
+            assert Assets.localize(1u64, mut empty_u8[0u64..0u64]) == 10u32
+            assert Net.recv(1u64, mut empty_u8[0u64..0u64]) == .Some((19u32, 280u32))
+
+            // Zero-length list buffers short-circuit without invoking the trampoline.
+            let before: u64 = mock_call_count(s)
+            let empty_u32: [u32; 1] = [0u32; 1]
+            let empty_r: [Rect; 1] = [r0; 1]
+            let empty_e: [ai.EntityId; 1] = [ai.ENTITY_NULL; 1]
+            assert Input.typed_chars(mut empty_u32[0u64..0u64]) == 0u32
+            assert UiV2.exclusions(mut empty_r[0u64..0u64]) == 0u32
+            assert WorldRead.entity_query_box(0i32, v0, v0, mut empty_e[0u64..0u64]) == 0u32
+            assert mock_call_count(s) == before
+        }
+    }
+
+    // Also verify `mock_last_op` sanity on last call.
+    let (lsvc, lop): (u32, u32) = mock_last_op(s)
+    assert lsvc == abi_vtable.SVC_NET && lop == OP_NET_RECV
+    std.sync.Shared.release_mutex(move s)
+}
+
+// ---------------------------------------------------------------------------
+// 4. Codec round-trips and malformed rejection
+// ---------------------------------------------------------------------------
+
+test "bmod_layers_wire_codecs_round_trip" {
+    // UiRole 0..=11 and invalid
+    let r: u8 = 0u8
+    while r <= 11u8 {
+        let .Some(role) = ui_role_from_u8(r) else { assert false; return }
+        assert ui_role_to_u8(role) == r
+        r += 1u8
+    }
+    assert ui_role_from_u8(12u8).is_none()
+
+    // UiLayer 0..=4 and invalid
+    let l: u8 = 0u8
+    while l <= 4u8 {
+        let .Some(layer) = ui_layer_from_u8(l) else { assert false; return }
+        assert ui_layer_to_u8(layer) == l
+        l += 1u8
+    }
+    assert ui_layer_from_u8(5u8).is_none()
+
+    // SurfaceStyle
+    let sbuf: [u8; 24] = [0u8; 24]
+    let tiny: [u8; 2] = [0u8; 2]
+    assert encode_surface_style(mut sbuf, sample_surface_style())
+    assert !encode_surface_style(mut tiny, sample_surface_style())
+    assert decode_surface_style(tiny).is_none()
+    let .Some(ds) = decode_surface_style(sbuf) else { assert false; return }
+    assert ds.mode == SURF_NINE_SLICE && ds.rgba0 == 0x1122_3344u32 && ds.flags == (SURF_FLAG_BORDER | SURF_FLAG_TILE_CENTER)
+
+    // ItemView + opt ItemView + opt str
+    let iv: ItemView = ItemView {
+        id: "minecraft:gold", nbt_hash: 99u64, count: 64u32, max_damage: 32u32,
+        damage: 3u32, cooldown01: 0.5f32, glint: true, is_fluid: true,
+    }
+    let iv_b: Vec<u8> = encode_item_view(iv)
+    let .Some(div) = decode_item_view(iv_b.view_of()) else { assert false; return }
+    assert div.id == "minecraft:gold" && div.count == 64u32 && div.glint && div.is_fluid
+    assert decode_item_view(tiny).is_none()
+
+    let bad_tag: [u8; 1] = [9u8]
+    assert decode_opt_str_resp(bad_tag).is_none()
+    assert decode_opt_item_view_resp(bad_tag).is_none()
+    assert decode_opt_str_resp(encode_opt_str_resp(.None).view_of()) is .Some(.None)
+    assert decode_opt_str_resp(encode_opt_str_resp(.Some("ok")).view_of()) == .Some(.Some("ok"))
+
+    // MeshInstance and BeamSegment batches + inflated count rejection
+    let mi_b: Vec<u8> = encode_mesh_draw_req(7u32, [sample_mesh_instance()])
+    let .Some((mid, mis)) = decode_mesh_draw_req(mi_b.view_of()) else { assert false; return }
+    assert mid == 7u32 && mis.len() == 1u64 && mis[0u64].rgba_le == 0xAABB_CCDDu32
+    let bad_mi: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]
+    assert decode_mesh_draw_req(bad_mi).is_none()
+
+    let bm_b: Vec<u8> = encode_beam_batch_req([sample_beam_segment()], true)
+    let .Some((bms, add)) = decode_beam_batch_req(bm_b.view_of()) else { assert false; return }
+    assert add && bms.len() == 1u64 && bms[0u64].rgba_start == 0xFF00_00FFu32
+    assert decode_beam_batch_req(bad_mi).is_none()
+}
+
+// ---------------------------------------------------------------------------
+// 5. Zero-allocation hot paths (fixed-size calls & denied variable-length calls)
+// ---------------------------------------------------------------------------
+
+priv layer ZeroAllocInvoker(): VtableInvoker {
+    fn call(_ctx: VtableCallCtx, _svc_id: u32, op: u32, _in_bytes: [u8], mut out: [u8]) -> i32 {
+        match op {
+            0x0001u32 => { let _ = encode_u64_resp(mut out, 77u64); 8i32 },
+            0x0101u32 => { let _ = encode_bool_resp(mut out, true); 1i32 },
+            0x0501u32 => { let _ = encode_f32_pair(mut out, 320.0f32, 240.0f32); 8i32 },
+            0x0701u32 => { let _ = encode_u32_resp(mut out, 4u32); 4i32 },
+            0x0A03u32 => { out[0u64] = 1u8; wire.put_u32_le(mut out, 1u64, 9u32); 5i32 },
+            _ => abi_vtable.SVC_ERR_OK,
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bmod_zero_alloc_hot_paths() -> bool {
+    let ctx_all: VtableCallCtx = mock_ctx(abi_vtable.SVC_ALL_MASK)
+    let ctx_none: VtableCallCtx = mock_ctx(0u64)
+    let ok: bool = true
+    provide { marrow.VtableInvoker = ZeroAllocInvoker() } {
+        provide {
+            marrow.Core = BmodCoreLayer(ctx_all),
+            marrow.Input = BmodInputLayer(ctx_all),
+            marrow.UiV2 = BmodUiLayer(ctx_all),
+            marrow.WorldRead = BmodWorldReadLayer(ctx_all),
+            marrow.WorldWrite = BmodWorldWriteLayer(ctx_all),
+            marrow.DataV2 = BmodDataLayer(ctx_all),
+        } {
+            if Core.tick() != 77u64 { ok = false }
+            if !Input.key_down(KEY_SPACE) { ok = false }
+            let (w, h): (f32, f32) = UiV2.viewport()
+            if w != 320.0f32 || h != 240.0f32 { ok = false }
+            if WorldRead.get_block(0i32, 1i32, 2i32, 3i32) != 4u32 { ok = false }
+            WorldWrite.set_block(0i32, 1i32, 2i32, 3i32, 2u32)
+            if DataV2.find_def_id(0u8, 1u64) != .Some(9u32) { ok = false }
+        }
+        // Denied variable-length calls must return before allocating request buffers.
+        provide {
+            marrow.Core = BmodCoreLayer(ctx_none),
+            marrow.Net = BmodNetLayer(ctx_none),
+            marrow.Save = BmodSaveLayer(ctx_none),
+        } {
+            Core.log(LogLevel.Info, "a string that is definitely longer than inline sso storage capacity")
+            if Net.send_server(1u64, "another payload that must not allocate when denied") { ok = false }
+            Save.cfg_set("k", "v")
+        }
+    }
+    ok
+}
+
+test "bmod_layers_zero_alloc_hot_paths" {
+    assert bmod_zero_alloc_hot_paths()
+}
+
+// ---------------------------------------------------------------------------
+// 6. Narrow capability-subset `provide { ... }` parity with emit_bmod_entry_shim
+// ---------------------------------------------------------------------------
+
+priv fn bmod_hud_hook() -> u64 needs { marrow.Core, marrow.UiV2 } {
+    let (w, _h): (f32, f32) = marrow.UiV2.viewport()
+    if w > 0.0f32 { marrow.Core.tick() } else { 0u64 }
+}
+
+test "bmod_layers_narrow_provide_matches_emit_bmod_entry_shim_syntax" {
+    let s = mock_invoker_new()
+    let ctx: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_UI)
+    provide { marrow.VtableInvoker = MockVtableInvoker(s) } {
+        provide { marrow.Core = BmodCoreLayer(ctx), marrow.UiV2 = BmodUiLayer(ctx) } {
+            assert bmod_hud_hook() == 4242u64
+        }
+    }
+    assert mock_call_count(s) == 2u64
+    std.sync.Shared.release_mutex(move s)
+}
