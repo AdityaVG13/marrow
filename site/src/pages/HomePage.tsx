@@ -136,7 +136,7 @@ export function HomePage() {
             <p className="sec-sub">
               Built-in LDR grading presets render live with no reload pause. Across 5 external packs
               x 3 dimensions, 1,200/1,200 pass pairs (2,400/2,400 stages) pass glslangValidator at
-              GLSL 330/410 Core, with 22/22 geometry stages compiling behind opt-in gbuffers_enabled.
+              GLSL 330/410 Core. 100% of live gbuffers_* and shadow stages compile and link cleanly; live G-buffer and shadow frame wiring is still in progress.
             </p>
           </div>
           <ShaderWipeBeat />
@@ -161,7 +161,7 @@ export function HomePage() {
           <div className="sec-head">
             <h2 className="sec-title">1.7.10 to 26.1.2. One codebase.</h2>
             <p className="sec-sub">
-              One multi-release host JAR covers Java 8 on 1.7.10 and Java 25 on 1.21.1 and 26.1.2, backed by 2,163 MVMAP entries.
+              One multi-release host JAR covers Java 8 on 1.7.10 and Java 25 on 1.21.1 and 26.1.2, backed by 2,295 MVMAP entries.
             </p>
           </div>
           <ErasBeat />
@@ -222,15 +222,15 @@ export function HomePage() {
               <dt className="home-stat-label">200-mod offline archive pack</dt>
             </div>
             <div className="home-stat">
-              <dd className="home-stat-val">1.42 MiB</dd>
-              <dt className="home-stat-label">Core native runtime library</dt>
+              <dd className="home-stat-val">3.63 MiB</dd>
+              <dt className="home-stat-label">Win x64 runtime (3.57 MiB macOS ARM64)</dt>
             </div>
           </dl>
 
           <div className="home-stats-note">
             <span>
-              Offline measurements on Windows 11. In-game performance runs are in progress across
-              three machines.
+              Offline measurements on Windows 11 and macOS ARM64 (fused pack.clot size pending).
+              In-game performance runs are in progress across three machines.
             </span>
             <Link href="/docs/vessel-and-aot-patching" className="text-link">
               <span>Performance docs</span>

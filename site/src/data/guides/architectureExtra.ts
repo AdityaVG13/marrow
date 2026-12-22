@@ -21,7 +21,7 @@ export const ARCHITECTURE_EXTRA_GUIDES: DocPage[] = [
         type: "callout",
         tone: "status",
         title: "Bloodstream presets vs. glsl Core-profile compiler",
-        text: "`mods/bloodstream` defaults to **Off** (`0`) and ships **30** built-in 28-float LDR grading presets (`31` catalog entries total) uploaded straight into `BloodUbo` for instant swapping with zero GLSL recompilation on standalone vanilla `1.21.1` and `26.1.2`. Those presets are original single-pass LDR grading approximations, not upstream third-party `.zip` shaderpacks. `packages/core/glsl` is the separate clean-room compiler for multi-pass OptiFine and Iris style `.zip` archives, including the GLSL `120` to `330` / `410` Core upgrader (`compat.blood`). Across 5 external packs x 3 dimensions, **1,200/1,200** pass pairs (**2,400/2,400** stages) pass `glslangValidator -l` at GLSL `330`/`410` Core over **101** `GlDispatch` ops; composite `BSL` renders live today, **22/22** canonical geometry stages compile and deduplicate behind opt-in `bloodstream.gbuffers_enabled`, and the `-2` slug recompile loop is fixed (controlled standalone FPS receipts remain pending).",
+        text: "`mods/bloodstream` defaults to **Off** (`0`) and ships **30** built-in 28-float LDR grading presets (`31` catalog entries total) uploaded straight into `BloodUbo` for instant swapping with zero GLSL recompilation on standalone vanilla `1.21.1` and `26.1.2`. Those presets are original single-pass LDR grading approximations, not upstream third-party `.zip` shaderpacks. `packages/core/glsl` is the separate clean-room compiler for multi-pass OptiFine and Iris style `.zip` archives, including the GLSL `120` to `330` / `410` Core upgrader (`compat.blood`). Across 5 external packs x 3 dimensions, **1,200/1,200** pass pairs (**2,400/2,400** stages) pass `glslangValidator -l` at GLSL `330`/`410` Core over **101** `GlDispatch` ops; composite `BSL` renders live today, **100%** of live `gbuffers_*` and `shadow` stages compile and link cleanly (**22/22** canonical geometry stages compile and deduplicate behind opt-in `bloodstream.gbuffers_enabled`), and the `-2` slug recompile loop is fixed. Live G-buffer and shadow frame wiring is still in progress, so live cast shadows are not visible yet (controlled standalone FPS receipts remain pending).",
       },
       {
         type: "table",
@@ -37,7 +37,7 @@ export const ARCHITECTURE_EXTRA_GUIDES: DocPage[] = [
             "glsl PassGraph compiler",
             "Multi-pass `.zip` archives under `shaders/` (`shaders.properties`, `block.properties`, `.vsh`/`.fsh`/`.gsh`)",
             "Full `#include` expansion, option scanning, stage fallback resolution, and 7-phase `CompiledPassGraph`",
-            "Composite `BSL` live; `22/22` geometry stages compile behind opt-in `bloodstream.gbuffers_enabled`; full parity in rollout",
+            "Composite `BSL` live; `100%` of live `gbuffers_*` + `shadow` stages compile and link (`22/22` geometry stages behind opt-in `bloodstream.gbuffers_enabled`); live G-buffer/shadow frame wiring in progress",
           ],
           [
             "glsl Core upgrader",
@@ -215,17 +215,17 @@ pub fn inspect_graph(g: glsl.CompiledPassGraph) {
       },
       {
         type: "table",
-        headers: ["Shaderpack", "Shadow map", "Core 330 & 410", "Runtime status"],
+        headers: ["Shaderpack", "Shadow map config", "Core 330 & 410", "Runtime status"],
         rows: [
-          ["BSL", "`2048 px`", "Compiles & links", "Composite live; `22/22` geometry stages behind opt-in `bloodstream.gbuffers_enabled`"],
-          ["Complementary Reimagined", "`2048 px`", "Compiles & links", "Voxel clouds fixed visually; `-2` slug recompile loop fixed; parity re-verification in progress"],
-          ["MakeUp-UltraFast", "`840 px`", "Compiles & links", "`840 px` active; `-2` slug recompile loop fixed; fog and parity re-verification in progress"],
-          ["Bliss", "`2048 px`", "Compiles & links", "`-2` slug recompile loop fixed; sky and parity re-verification in progress"],
+          ["BSL", "`2048 px`", "Compiles & links (100%)", "Composite live; `22/22` geometry stages opt-in; live G-buffer/shadow frame wiring in progress"],
+          ["Complementary Reimagined", "`2048 px`", "Compiles & links (100%)", "Voxel clouds and `-2` slug loop fixed; live wiring and parity re-verification in progress"],
+          ["MakeUp-UltraFast", "`840 px`", "Compiles & links (100%)", "`840 px` config; `-2` slug loop fixed; live wiring and fog parity re-verification in progress"],
+          ["Bliss", "`2048 px`", "Compiles & links (100%)", "`-2` slug loop fixed; live wiring and sky parity re-verification in progress"],
         ],
       },
       {
         type: "p",
-        text: "Across 5 packs x 3 dimensions, `glsl.upgrade_to_core` (`packages/core/glsl/compat.blood`) passes **1,200/1,200** pass pairs (**2,400/2,400** stages) through `glslangValidator -l` from legacy GLSL `120` compatibility syntax to `#version 330 core` / `#version 410 core`. Composite `BSL` renders live today, **22/22** canonical geometry stages compile and deduplicate behind opt-in `bloodstream.gbuffers_enabled`, and the `-2` slug recompile loop is fixed while full `gbuffers_*` and `shadow` pass parity rolls out. Because macOS caps OpenGL at `4.1 Core` (where `layout(binding = N)` is rejected on samplers and UBOs), `glsl.UpgradeOpts.new(410u16)` enables `strip_layout_binding` automatically whenever `target_version <= 410` and returns the stripped `(uniform_name, binding)` pairs in `UpgradeResult.bindings` for `glUniform1i` and `glUniformBlockBinding`.",
+        text: "Across 5 packs x 3 dimensions, `glsl.upgrade_to_core` (`packages/core/glsl/compat.blood`) passes **1,200/1,200** pass pairs (**2,400/2,400** stages) through `glslangValidator -l` from legacy GLSL `120` compatibility syntax to `#version 330 core` / `#version 410 core`. Composite `BSL` renders live today, **100%** of live `gbuffers_*` and `shadow` stages compile and link cleanly (**22/22** canonical geometry stages compile and deduplicate behind opt-in `bloodstream.gbuffers_enabled`), and the `-2` slug recompile loop is fixed while live G-buffer and shadow frame wiring is still in progress (live cast shadows are not visible yet). Because macOS caps OpenGL at `4.1 Core` (where `layout(binding = N)` is rejected on samplers and UBOs), `glsl.UpgradeOpts.new(410u16)` enables `strip_layout_binding` automatically whenever `target_version <= 410` and returns the stripped `(uniform_name, binding)` pairs in `UpgradeResult.bindings` for `glUniform1i` and `glUniformBlockBinding`.",
       },
       {
         type: "code",
@@ -249,7 +249,7 @@ pub fn upgrade_for_macos(legacy_fsh: str) -> glsl.UpgradeResult {
       },
       {
         type: "p",
-        text: "While full `gbuffers_*` and `shadow` pass parity rolls out alongside live composite `BSL`, you can compare Marrow's live single-pass Bloodstream LDR grading presets right now on unmodified standalone vanilla Minecraft `26.1.2`. The capture below contrasts untouched vanilla (`Off`) against Bloodstream's built-in **Complementary Reimagined** LDR grading preset.",
+        text: "While live G-buffer and shadow frame wiring rolls out alongside live composite `BSL`, you can compare Marrow's live single-pass Bloodstream LDR grading presets right now on unmodified standalone vanilla Minecraft `26.1.2`. The capture below contrasts untouched vanilla (`Off`) against Bloodstream's built-in **Complementary Reimagined** LDR grading preset.",
       },
       {
         type: "demo",
@@ -354,7 +354,7 @@ test "minimal shaderpack resolves fallback and formats" {
         type: "callout",
         tone: "status",
         title: "Build and benchmark status",
-        text: "`mods/vessel`, `packages/core/patch` (`MCPT1`, `15` targets), and `packages/core/mappings` (`MVMAP`) compile and pass unit and property tests today, and `marrow fuse --compile` embeds `MCPT1` (`marrow/mcpt1`) directly into `.clot`. The unified multi-release `host-core` agent (`marrow-agent-core.jar`) passes all **29/29** `host-core` suites across all 3 Minecraft versions (`1.7.10`, `1.21.1`, `26.1.2`, including the 15-target `PatcherV2Test` golden, `ShaderGbufferBridgeTest`, `ShaderShadowPassDriverTest`, and `VanillaPortBusBridgeTest`) on JDK 25 and JRE 8, backed by byte-exact `CrossLangWireTest` checks and **2,163** `javap`-verified `MVMAP` entries across `1.7.10`, `1.21.1`, and `26.1.2`. Live JVM/OpenGL hookup and multi-machine hardware A/B parity runs are still pending, so no FPS or heap-reduction numbers are published yet.",
+        text: "`mods/vessel`, `packages/core/patch` (`MCPT1`, `15` targets), and `packages/core/mappings` (`MVMAP`) compile and pass unit and property tests today, and `marrow fuse --compile` embeds `MCPT1` (`marrow/mcpt1`) directly into `.clot`. The unified multi-release `host-core` agent (`marrow-agent-core.jar`) passes all **36/36** registered `host-core` suites (`0` unregistered) across all 3 Minecraft versions (`1.7.10`, `1.21.1`, `26.1.2`, including the 15-target `PatcherV2Test` golden, `ShaderGbufferBridgeTest`, `ShaderShadowPassDriverTest`, and `VanillaPortBusBridgeTest`) on JDK 25 (**0** `sun.misc.Unsafe` warnings) and JRE 8, backed by byte-exact `CrossLangWireTest` checks and **2,295** `javap`-verified `MVMAP` entries across `1.7.10`, `1.21.1`, and `26.1.2`. Live JVM/OpenGL hookup and multi-machine hardware A/B parity runs are still pending, so no FPS or heap-reduction numbers are published yet.",
       },
       {
         type: "h2",
@@ -470,7 +470,7 @@ pub fn build_patch_table() -> Vec<u8> fails { patch.PatchError } {
       },
       {
         type: "p",
-        text: "`MCPT1` always records Mojang internal names (slash-separated, never `.`-separated). To rewrite obfuscated targets without shipping text parsers inside `marrow-agent-core.jar`, `packages/core/mappings` (`mvmap.blood`, Tier 2) compiles mappings into the compact `MVMAP` v1 binary table: an 8-byte magic header (`\"MVMAP\\0\\0\\1\"`), a `32 B` `MVMAP_HEADER_BYTES` header, `36 B` `MVMAP_ENTRY_BYTES` records sorted by `xxh64(canonical_key, 0)` for `O(log N)` binary search, a UTF-8 string pool, and a trailing `32 B` `MVMAP_CHECKSUM_BYTES` BLAKE3-256 digest. Built-in tables (`packages/core/mappings/builtin.blood`) ship **2,163** `javap`-verified entries across `1.7.10`, `1.21.1`, and `26.1.2`.",
+        text: "`MCPT1` always records Mojang internal names (slash-separated, never `.`-separated). To rewrite obfuscated targets without shipping text parsers inside `marrow-agent-core.jar`, `packages/core/mappings` (`mvmap.blood`, Tier 2) compiles mappings into the compact `MVMAP` v1 binary table: an 8-byte magic header (`\"MVMAP\\0\\0\\1\"`), a `32 B` `MVMAP_HEADER_BYTES` header, `36 B` `MVMAP_ENTRY_BYTES` records sorted by `xxh64(canonical_key, 0)` for `O(log N)` binary search, a UTF-8 string pool, and a trailing `32 B` `MVMAP_CHECKSUM_BYTES` BLAKE3-256 digest. Built-in tables (`packages/core/mappings/builtin.blood`) ship **2,295** `javap`-verified entries across `1.7.10` (`577`), `1.21.1` (`842`), and `26.1.2` (`876`).",
       },
       {
         type: "p",
@@ -709,10 +709,11 @@ marrow check --strict-wiring --json`,
           ["Workspace DAG", "`84` packages (`Tier 0..7`), `408` edges, `0` cycles, `0` upward deps"],
           ["Test suite & strict wiring", "`0` refused tests; `0` strict-wiring violations (all 6 legacy harness scripts retired); `8` `marrow prop` suites"],
           ["Single native CLI", "`40` CLI commands (including `e2e`, `record`, `mc-driver`, `test-tiers`, `bench-ab`, `bench-all`, `mod-parity`, `capture-site`, `extract-baselines`, `prop`, `parity`, `snapshot`, `sdk install`, `audit-mods`, `gen-200-mods`)"],
-          ["OpenGL dispatch & shaders", "`101` `GlDispatch` GL 3.3/4.1 Core ops; `1,200/1,200` pass pairs (`2,400/2,400` stages) pass `glslangValidator -l` across 5 packs x 3 dimensions at GLSL 330/410 Core; `22/22` geometry stages behind opt-in `bloodstream.gbuffers_enabled`"],
-          ["MVMAP mappings", "`2,163` `javap`-verified entries across `1.7.10` (`533`), `1.21.1` (`794`), and `26.1.2` (`836`)"],
+          ["OpenGL dispatch & shaders", "`101` `GlDispatch` GL 3.3/4.1 Core ops; `4,096`-slot lazy multi-layer item icon atlas; zero-GL empty `HOOK_HUD_2D`; `1,200/1,200` pass pairs (`2,400/2,400` stages) pass `glslangValidator -l` across 5 packs x 3 dimensions at GLSL 330/410 Core; `100%` of live `gbuffers_*` + `shadow` stages compile and link (`22/22` geometry stages behind opt-in `bloodstream.gbuffers_enabled`; live G-buffer/shadow frame wiring in progress)"],
+          ["MVMAP mappings", "`2,295` `javap`-verified entries across `1.7.10` (`577`), `1.21.1` (`842`), and `26.1.2` (`876`)"],
           ["Vanilla recipes & fonts", "`2,805/2,805` vanilla `1.21.1` + `26.1.2` recipes compiled (`0` dropped); active `ascii.png`, `nonlatin_european.png`, and `default.json` fonts from `ResourceManager` / JAR"],
-          ["Host bridge & wire ABI", "`29/29` `host-core` suites (`marrow-agent-core.jar`) across all 3 MC versions (legacy `host/agent*` retired)"],
+          ["Host bridge & wire ABI", "`36/36` registered `host-core` suites (`marrow-agent-core.jar`, `0` unregistered, `0` JDK 25 `sun.misc.Unsafe` warnings) across all 3 MC versions (legacy `host/agent*` retired)"],
+          ["Native runtime sizes", "Win x64 `marrow.dll` `3.63 MiB` (`3,804,672 B`); macOS ARM64 `libmarrow.dylib` `3.57 MiB` (`3,744,176 B`, `blood 0.0.13`, `cfb58fa`); `pack_clot` pending (`bundle_sizes.json`)"],
         ],
       },
       {

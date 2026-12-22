@@ -75,8 +75,8 @@ export const SITE_COUNTS = {
   workspacePackages: 84,
   hooks: 45,
   sdkV2Opcodes: 118,
-  mvmapEntries: 2163,
-  hostCoreSuites: 29,
+  mvmapEntries: 2295,
+  hostCoreSuites: 36,
   clotSections: 16,
   gradingPresets: 30,
   modPorts: 5,
@@ -490,58 +490,59 @@ export interface GlslVerifiedPack {
 }
 
 // External OptiFine/Iris shaderpacks: 1,200/1,200 pass pairs (2,400/2,400 stages) pass
-// glslangValidator -l across 5 packs x 3 dimensions at GLSL 330/410 Core. Built-in LDR grading
-// presets render live. 22/22 canonical geometry stages compile and deduplicate behind opt-in
-// bloodstream.gbuffers_enabled, and the -2 slug recompile loop is fixed. Uncontrolled dev-machine
-// FPS numbers are omitted; standalone A/B receipts stay pending until matched idle runs complete.
+// glslangValidator -l across 5 packs x 3 dimensions at GLSL 330/410 Core, and 100% of live
+// gbuffers_* and shadow stages compile and link cleanly (22/22 canonical geometry stages compile
+// and deduplicate behind opt-in bloodstream.gbuffers_enabled). Built-in LDR grading presets render
+// live; live G-buffer and shadow frame wiring is still in progress (no live cast shadows yet).
+// Uncontrolled dev-machine FPS numbers are omitted; standalone A/B receipts stay pending.
 export const GLSL_VERIFIED_PACKS: readonly GlslVerifiedPack[] = [
   {
     id: "bsl",
     name: "BSL",
     shadowResPx: 2048,
-    summary: "Compiles and links at GLSL 330/410 Core with a 2048px shadow map. Composite pass is live; 22/22 geometry stages compile behind opt-in bloodstream.gbuffers_enabled.",
+    summary: "100% of gbuffers_* and shadow stages compile and link at GLSL 330/410 Core (2048px shadow map config). Composite pass is live; 22/22 geometry stages compile behind opt-in bloodstream.gbuffers_enabled while live G-buffer and shadow frame wiring is still in progress.",
     highlights: [
       "RGBA16F and R11F_G11F_B10F buffer formats",
-      "Composite pass live; gbuffers_* and shadow parity behind opt-in bloodstream.gbuffers_enabled",
+      "Composite live; 22/22 geometry stages opt-in (live G-buffer/shadow wiring in progress)",
       "#line-accurate #include expansion",
     ],
-    status: "Composite live; gbuffers opt-in",
+    status: "Composite live; wiring in progress",
   },
   {
     id: "comp-reimagined",
     name: "Complementary Reimagined",
     shadowResPx: 2048,
-    summary: "Compiles and links at GLSL 330/410 Core with a 2048px shadow map. Voxel clouds are fixed visually and the -2 slug recompile loop is fixed; live visual parity re-verification is in progress.",
+    summary: "100% of gbuffers_* and shadow stages compile and link at GLSL 330/410 Core (2048px shadow map config). Voxel clouds and the -2 slug recompile loop are fixed; live G-buffer/shadow frame wiring and parity re-verification are in progress.",
     highlights: [
       "Voxel clouds fixed visually; -2 slug recompile loop fixed",
-      "Live visual parity re-verification in progress; controlled A/B FPS pending",
+      "Live G-buffer/shadow wiring and parity re-verification in progress; controlled A/B FPS pending",
       "Conditional DRAWBUFFERS and RENDERTARGETS",
     ],
-    status: "Slug loop fixed; re-verifying",
+    status: "Compiles 100%; wiring in progress",
   },
   {
     id: "makeup-ultrafast",
     name: "MakeUp-UltraFast",
     shadowResPx: 840,
-    summary: "Compiles and links at GLSL 330/410 Core with an 840px shadow map. The -2 slug recompile loop is fixed; live fog and visual parity re-verification is in progress.",
+    summary: "100% of gbuffers_* and shadow stages compile and link at GLSL 330/410 Core (840px shadow map config). The -2 slug recompile loop is fixed; live G-buffer/shadow frame wiring and fog parity re-verification are in progress.",
     highlights: [
-      "Conditional shadowMapResolution (840px active)",
-      "-2 slug recompile loop fixed; fog and parity re-verification in progress",
+      "Conditional shadowMapResolution (840px config)",
+      "-2 slug recompile loop fixed; live wiring and fog parity in progress",
       "Custom RPN uniform evaluation",
     ],
-    status: "Slug loop fixed; re-verifying",
+    status: "Compiles 100%; wiring in progress",
   },
   {
     id: "bliss",
     name: "Bliss",
     shadowResPx: 2048,
-    summary: "Compiles and links at GLSL 330/410 Core with a 2048px shadow map. The -2 slug recompile loop is fixed; live sky and visual parity re-verification is in progress.",
+    summary: "100% of gbuffers_* and shadow stages compile and link at GLSL 330/410 Core (2048px shadow map config). The -2 slug recompile loop is fixed; live G-buffer/shadow frame wiring and sky parity re-verification are in progress.",
     highlights: [
       "R11F_G11F_B10F colortex targets",
-      "-2 slug recompile loop fixed; sky and parity re-verification in progress",
+      "-2 slug recompile loop fixed; live wiring and sky parity in progress",
       "Phase-scoped texture overrides",
     ],
-    status: "Slug loop fixed; re-verifying",
+    status: "Compiles 100%; wiring in progress",
   },
 ];
 
@@ -987,7 +988,7 @@ export const TIER_DAG_LAYERS: readonly TierDagLayer[] = [
   {
     tier: 4,
     name: "Native Pixel UI",
-    role: "Constraint, flex, grid, scroll, and 9-slice immediate-mode widget engine snapped to integer GUI scale.",
+    role: "Constraint, flex, grid, scroll, and 9-slice immediate-mode widget engine snapped to integer GUI scale, with a 4,096-slot lazy multi-layer item icon atlas.",
     ceiling: "Depends on Tiers 0..3",
     packages: ["ui"],
   },
@@ -1013,7 +1014,7 @@ export const TIER_DAG_LAYERS: readonly TierDagLayer[] = [
   {
     tier: 7,
     name: "Host Runtime",
-    role: "Native C ABI shared library (marrow.dll, libmarrow.dylib, libmarrow.so) bridging the JVM host to fused mods.",
+    role: "Native C ABI shared library (marrow.dll 3.63 MiB Win x64, libmarrow.dylib 3.57 MiB macOS ARM64, libmarrow.so; pack_clot pending) bridging the JVM host to fused mods.",
     ceiling: "Top-level orchestrator · 0 dependents",
     packages: ["runtime"],
   },
@@ -1265,7 +1266,7 @@ export interface EraComparison {
 }
 
 // Mapping counts verified directly against packages/core/mappings/builtin.blood
-// (2,163 javap-verified MVMAP entries total: 533 + 794 + 836).
+// (2,295 javap-verified MVMAP entries total: 577 + 842 + 876).
 export const ERA_COMPARISONS: readonly EraComparison[] = [
   {
     version: "1.7.10",
@@ -1274,7 +1275,7 @@ export const ERA_COMPARISONS: readonly EraComparison[] = [
     adapter: "host-core (--release 8)",
     status: "10/10 captures live",
     tone: "live",
-    mappings: { classes: 104, fields: 167, methods: 262 },
+    mappings: { classes: 112, fields: 171, methods: 294 },
     imageSrc: "/media/standalone-1710-title.webp",
     imageAlt: "Unmodified vanilla Minecraft 1.7.10 title screen running Marrow's Mojangles vitals HUD with zero Forge or LWJGL3ify",
     note: "10/10 cold-start 200 OK PNG captures (fboEnable:true, zero Forge, zero traps, clean exit 0 in 6.16 s) on unified host-core with Java 8 JNI and LWJGL 2.",
@@ -1286,7 +1287,7 @@ export const ERA_COMPARISONS: readonly EraComparison[] = [
     adapter: "host-core (versions/25)",
     status: "Runtime live",
     tone: "live",
-    mappings: { classes: 187, fields: 167, methods: 440 },
+    mappings: { classes: 201, fields: 169, methods: 472 },
     note: "Java 25 ClassFile API + Linker.Option.critical(false) FFM bridge with official mappings and DataComponent wire.",
   },
   {
@@ -1296,7 +1297,7 @@ export const ERA_COMPARISONS: readonly EraComparison[] = [
     adapter: "host-core (versions/25)",
     status: "Runtime live",
     tone: "live",
-    mappings: { classes: 214, fields: 164, methods: 458 },
+    mappings: { classes: 228, fields: 167, methods: 481 },
     imageSrc: "/media/docs/quickstart-title.webp",
     imageAlt: "Unmodified vanilla Minecraft 26.1.2 cherry-blossom title screen running Marrow's vitals HUD",
     note: "Unobfuscated vanilla host with native FFM fast-path and standalone E2E capture baseline.",
