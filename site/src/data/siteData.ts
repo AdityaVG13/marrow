@@ -13,8 +13,8 @@ export const VANILLA_LOOK: CompareLook = {
 };
 
 export const COMPARE_LOOKS: CompareLook[] = [
-  { id: "comp", name: "Comp. Reimagined", short: "Reimagined", src: "/media/rtx-sunset-comp.webp" },
-  { id: "unbound", name: "Comp. Unbound", short: "Unbound", src: "/media/rtx-sunset-unbound.webp" },
+  { id: "comp", name: "Complementary Reimagined", short: "Reimagined", src: "/media/rtx-sunset-comp.webp" },
+  { id: "unbound", name: "Complementary Unbound", short: "Unbound", src: "/media/rtx-sunset-unbound.webp" },
   { id: "bsl", name: "BSL", short: "BSL", src: "/media/rtx-sunset-bsl.webp" },
   { id: "solas", name: "Solas", short: "Solas", src: "/media/rtx-sunset-solas.webp" },
 ];
