@@ -264,11 +264,44 @@ public final class ItemDef88 {
     }
 
     /**
-     * Decodes the entire {@code TBL_ITEM} table from an {@code MCNT} v1 blob.
+     * Returns a copy of this record with {@link #defId} set to {@code newDefId}, or {@code this}
+     * when {@code this.defId == newDefId}.
+     */
+    public ItemDef88 withDefId(int newDefId) {
+        if (this.defId == newDefId) {
+            return this;
+        }
+        return new ItemDef88(
+                newDefId, id, idHash, nameOff, nameLen, maxStack, enchantability, durability,
+                rarity, category, harvestTier, armorSlot, attackDamage, attackSpeed, miningSpeed,
+                armorDefense, armorToughness, knockbackRes, nutrition, reserved54, saturation,
+                flags, energyCap, blockId, modelId, tabId, reserved84);
+    }
+
+    /**
+     * Decodes the entire {@code TBL_ITEM} table from an {@code MCNT} v1 blob starting at
+     * definition index {@code 0}.
      *
      * @throws IllegalArgumentException if the MCNT header, string pool, or item table directory is invalid
      */
     public static ItemDef88[] decodeTableFromMcnt(byte[] mcntRaw) {
+        return decodeTableFromMcnt(mcntRaw, 0);
+    }
+
+    /**
+     * Decodes the entire {@code TBL_ITEM} table from an {@code MCNT} v1 blob, assigning sequential
+     * {@link #defId} values starting at {@code baseDefIndex} so multiple unmerged {@code .clot}
+     * sections do not collide at index {@code 0}.
+     *
+     * @param mcntRaw      raw {@code MCNT} v1 bytes.
+     * @param baseDefIndex non-negative cumulative offset added to each row's zero-based index.
+     * @throws IllegalArgumentException if {@code baseDefIndex} is negative, overflows {@code int},
+     *                                  or the MCNT header, string pool, or item table directory is invalid
+     */
+    public static ItemDef88[] decodeTableFromMcnt(byte[] mcntRaw, int baseDefIndex) {
+        if (baseDefIndex < 0) {
+            throw new IllegalArgumentException("invalid MCNT: negative baseDefIndex " + baseDefIndex);
+        }
         if (mcntRaw == null || mcntRaw.length < MCNT_HEADER_AND_DIR_BYTES) {
             throw new IllegalArgumentException("invalid MCNT: truncated header");
         }
@@ -298,6 +331,10 @@ public final class ItemDef88 {
         if (itemCnt > MAX_ITEMS) {
             throw new IllegalArgumentException("invalid MCNT: TBL_ITEM too large " + itemCnt);
         }
+        if ((long) baseDefIndex + itemCnt > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException(
+                    "invalid MCNT: defId overflow for baseDefIndex=" + baseDefIndex + " count=" + itemCnt);
+        }
         checkRange(itemOff, itemCnt * STRIDE, total, "TBL_ITEM");
         int count = (int) itemCnt;
         ItemDef88[] out = new ItemDef88[count];
@@ -305,7 +342,7 @@ public final class ItemDef88 {
         int po = (int) poolOff;
         int pl = (int) poolLen;
         for (int i = 0; i < count; i++) {
-            out[i] = decodeRecord(mcntRaw, base + i * STRIDE, i, mcntRaw, po, pl);
+            out[i] = decodeRecord(mcntRaw, base + i * STRIDE, baseDefIndex + i, mcntRaw, po, pl);
         }
         return out;
     }

@@ -111,6 +111,8 @@ public final class ShaderGbufferBridge {
     public static final int GL_CURRENT_PROGRAM = 0x8B8D;
     /** {@code GL_DRAW_FRAMEBUFFER_BINDING} / {@code GL_FRAMEBUFFER_BINDING}. */
     public static final int GL_FRAMEBUFFER_BINDING = 0x8CA6;
+    /** {@code GL_DRAW_FRAMEBUFFER_BINDING} (alias of {@link #GL_FRAMEBUFFER_BINDING}). */
+    public static final int GL_DRAW_FRAMEBUFFER_BINDING = GL_FRAMEBUFFER_BINDING;
     /** {@code GL_READ_FRAMEBUFFER}. */
     public static final int GL_READ_FRAMEBUFFER = 0x8CA8;
     /** {@code GL_DRAW_FRAMEBUFFER}. */
@@ -119,6 +121,8 @@ public final class ShaderGbufferBridge {
     public static final int GL_READ_FRAMEBUFFER_BINDING = 0x8CAA;
     /** {@code GL_COLOR_ATTACHMENT0}. */
     public static final int GL_COLOR_ATTACHMENT0 = 0x8CE0;
+    /** {@code GL_DEPTH_ATTACHMENT}. */
+    public static final int GL_DEPTH_ATTACHMENT = 0x8D00;
     /** {@code GL_FRAMEBUFFER}. */
     public static final int GL_FRAMEBUFFER = 0x8D40;
 
@@ -152,6 +156,8 @@ public final class ShaderGbufferBridge {
     public static final int DEFAULT_VIEW_HEIGHT = 720;
     /** Maximum number of MRT draw buffers accepted in a single {@code drawBuffers} call. */
     public static final int MAX_DRAW_BUFFERS = 16;
+    /** Maximum failed {@code depthtex1} depth-blit attempts permitted in a single frame. */
+    public static final int MAX_DEPTH_BLIT_FAILURES_PER_FRAME = 2;
 
     private static final double LN2 = Math.log(2.0);
     private static final float FRAME_TIME_COUNTER_WRAP = 3600.0f;
@@ -180,6 +186,10 @@ public final class ShaderGbufferBridge {
 
     private int gbufferFbo;
     private int depthtex1Fbo;
+    private int depthtex1Tex;
+    private int ownedDepthScratchFbo;
+    private int ownedDepthScratchAttachedTex;
+    private boolean depthScratchFboFailed;
     private int shadowFbo;
     private int shadowResolution = DEFAULT_SHADOW_RESOLUTION;
     private float shadowDistance = DEFAULT_SHADOW_DISTANCE;
@@ -196,15 +206,19 @@ public final class ShaderGbufferBridge {
     private int currentProgram;
     private boolean sawOpaqueStageThisFrame;
     private boolean depthtex1CopiedThisFrame;
+    private int depthtex1BlitFailuresThisFrame;
+    private boolean depthtex1BlitWarnedThisFrame;
     private long depthtex1CopyCount;
 
     private int savedFrameFbo;
+    private int savedFrameReadFbo;
     private int savedFrameProgram;
     private final int[] savedFrameViewport = new int[4];
     private boolean hasSavedFrameViewport;
     private int activeGbufferFbo;
 
     private int savedShadowFbo;
+    private int savedShadowReadFbo;
     private int savedShadowProgram;
     private final int[] savedShadowViewport = new int[4];
     private boolean hasSavedShadowViewport;
@@ -665,6 +679,8 @@ public final class ShaderGbufferBridge {
             currentProgram = 0;
             sawOpaqueStageThisFrame = false;
             depthtex1CopiedThisFrame = false;
+            depthtex1BlitFailuresThisFrame = 0;
+            depthtex1BlitWarnedThisFrame = false;
             hasSavedFrameViewport = false;
             hasSavedShadowViewport = false;
             activeGbufferFbo = 0;
@@ -701,6 +717,58 @@ public final class ShaderGbufferBridge {
             throw new IllegalArgumentException("depthtex1Fbo must be non-negative: " + depthtex1Fbo);
         }
         this.depthtex1Fbo = depthtex1Fbo;
+    }
+
+    /** Returns the explicitly configured {@code depthtex1} framebuffer handle ({@code 0} if unset). */
+    public int getDepthtex1Fbo() {
+        return depthtex1Fbo;
+    }
+
+    /**
+     * Sets the {@code depthtex1} 2D depth texture handle used to lazily create and attach a
+     * dedicated scratch framebuffer on the OpenGL thread when {@link #getDepthtex1Fbo()} is
+     * {@code 0}.
+     */
+    public void setDepthtex1Texture(int depthtex1Tex) {
+        if (depthtex1Tex < 0) {
+            throw new IllegalArgumentException("depthtex1Tex must be non-negative: " + depthtex1Tex);
+        }
+        if (this.depthtex1Tex != depthtex1Tex) {
+            this.depthtex1Tex = depthtex1Tex;
+            this.depthScratchFboFailed = false;
+        }
+    }
+
+    /** Returns the configured {@code depthtex1} texture handle ({@code 0} if unset). */
+    public int getDepthtex1Texture() {
+        return depthtex1Tex;
+    }
+
+    /** Returns the lazily allocated scratch framebuffer handle for {@code depthtex1}, or {@code 0}. */
+    public int getOwnedDepthScratchFbo() {
+        return ownedDepthScratchFbo;
+    }
+
+    /**
+     * Deletes any OpenGL resources owned lazily by this bridge (such as the scratch
+     * {@code depthtex1} snapshot framebuffer). Safe to invoke repeatedly and during shutdown.
+     */
+    public void releaseGlResources() {
+        int scratch = ownedDepthScratchFbo;
+        ownedDepthScratchFbo = 0;
+        ownedDepthScratchAttachedTex = 0;
+        depthScratchFboFailed = false;
+        if (scratch > 0) {
+            try {
+                gl.deleteFramebuffer(scratch);
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                logWarn(diag, "GBUFFER_SCRATCH_FBO_DELETE_FAILED",
+                        "deleteFramebuffer(" + scratch + ") failed: " + t);
+            }
+        }
     }
 
     /** Sets the shadow pass framebuffer handle ({@code 0} disables shadow binding). */
@@ -823,9 +891,14 @@ public final class ShaderGbufferBridge {
         return depthtex1CopiedThisFrame;
     }
 
-    /** Returns the cumulative number of {@code depthtex1} depth blits issued by this bridge. */
+    /** Returns the cumulative number of {@code depthtex1} depth blits that succeeded. */
     public long getDepthtex1CopyCount() {
         return depthtex1CopyCount;
+    }
+
+    /** Returns the number of failed {@code depthtex1} depth-blit attempts in the current frame. */
+    public int getDepthtex1BlitFailuresThisFrame() {
+        return depthtex1BlitFailuresThisFrame;
     }
 
     // -----------------------------------------------------------------------
@@ -845,13 +918,8 @@ public final class ShaderGbufferBridge {
             logWarn(diag, "GBUFFER_FRAME_REENTRANT", "beginFrame called while already inside a frame");
             return;
         }
-        inFrame = true;
-        inShadowPass = false;
-        currentStage = STAGE_NONE;
-        sawOpaqueStageThisFrame = false;
-        depthtex1CopiedThisFrame = false;
-
         savedFrameFbo = gl.getBoundFramebuffer();
+        savedFrameReadFbo = gl.getBoundReadFramebuffer();
         savedFrameProgram = gl.getBoundProgram();
         currentProgram = savedFrameProgram;
 
@@ -869,8 +937,17 @@ public final class ShaderGbufferBridge {
         hasSavedFrameViewport = true;
         uniforms.setViewport(viewportWidth, viewportHeight);
 
+        // Mark active before mutating GL state so a try/finally endFrame always restores.
+        inFrame = true;
+        inShadowPass = false;
+        currentStage = STAGE_NONE;
+        sawOpaqueStageThisFrame = false;
+        depthtex1CopiedThisFrame = false;
+        depthtex1BlitFailuresThisFrame = 0;
+        depthtex1BlitWarnedThisFrame = false;
+
         activeGbufferFbo = gbufferFbo > 0 ? gbufferFbo : savedFrameFbo;
-        if (gbufferFbo > 0 && gbufferFbo != savedFrameFbo) {
+        if (gbufferFbo > 0 && (gbufferFbo != savedFrameFbo || gbufferFbo != savedFrameReadFbo)) {
             gl.bindFramebuffer(GL_FRAMEBUFFER, gbufferFbo);
         }
         if (defaultDrawBuffers != null && gbufferFbo > 0) {
@@ -917,6 +994,7 @@ public final class ShaderGbufferBridge {
         }
 
         savedShadowFbo = gl.getBoundFramebuffer();
+        savedShadowReadFbo = gl.getBoundReadFramebuffer();
         savedShadowProgram = gl.getBoundProgram();
         currentProgram = savedShadowProgram;
         if (!gl.getViewport(savedShadowViewport)) {
@@ -967,27 +1045,26 @@ public final class ShaderGbufferBridge {
         }
         Throwable firstError = null;
         try {
-            gl.bindFramebuffer(GL_FRAMEBUFFER, savedShadowFbo);
-        } catch (Throwable t) {
-            firstError = recordRestoreFailure("endShadowPass.bindFramebuffer", firstError, t);
-        }
-        if (hasSavedShadowViewport) {
-            try {
-                gl.viewport(
-                        savedShadowViewport[0],
-                        savedShadowViewport[1],
-                        savedShadowViewport[2],
-                        savedShadowViewport[3]);
-            } catch (Throwable t) {
-                firstError = recordRestoreFailure("endShadowPass.viewport", firstError, t);
+            if (hasSavedShadowViewport) {
+                try {
+                    gl.viewport(
+                            savedShadowViewport[0],
+                            savedShadowViewport[1],
+                            savedShadowViewport[2],
+                            savedShadowViewport[3]);
+                } catch (Throwable t) {
+                    firstError = recordRestoreFailure("endShadowPass.viewport", firstError, t);
+                }
             }
-        }
-        try {
-            gl.useProgram(savedShadowProgram);
-            currentProgram = savedShadowProgram;
-        } catch (Throwable t) {
-            firstError = recordRestoreFailure("endShadowPass.useProgram", firstError, t);
+            try {
+                gl.useProgram(savedShadowProgram);
+                currentProgram = savedShadowProgram;
+            } catch (Throwable t) {
+                firstError = recordRestoreFailure("endShadowPass.useProgram", firstError, t);
+            }
         } finally {
+            firstError = restoreReadDrawFramebuffers(
+                    "endShadowPass", savedShadowReadFbo, savedShadowFbo, firstError);
             currentStage = STAGE_NONE;
             inShadowPass = false;
             hasSavedShadowViewport = false;
@@ -1020,12 +1097,28 @@ public final class ShaderGbufferBridge {
                 && isTranslucentWaterStage(stage)
                 && sawOpaqueStageThisFrame
                 && !depthtex1CopiedThisFrame
-                && depthtex1Fbo > 0) {
-            int srcFbo = inFrame ? activeGbufferFbo : (gbufferFbo > 0 ? gbufferFbo : gl.getBoundFramebuffer());
-            if (srcFbo != depthtex1Fbo && viewportWidth > 0 && viewportHeight > 0) {
-                depthtex1CopiedThisFrame = true;
-                gl.blitDepth(srcFbo, depthtex1Fbo, viewportWidth, viewportHeight, viewportWidth, viewportHeight);
-                depthtex1CopyCount++;
+                && depthtex1BlitFailuresThisFrame < MAX_DEPTH_BLIT_FAILURES_PER_FRAME) {
+            int dstFbo = resolveDepthtex1TargetFbo();
+            if (dstFbo > 0) {
+                int srcFbo = inFrame ? activeGbufferFbo : (gbufferFbo > 0 ? gbufferFbo : gl.getBoundFramebuffer());
+                if (srcFbo != dstFbo && viewportWidth > 0 && viewportHeight > 0) {
+                    try {
+                        gl.blitDepth(srcFbo, dstFbo, viewportWidth, viewportHeight, viewportWidth, viewportHeight);
+                        depthtex1CopiedThisFrame = true;
+                        depthtex1CopyCount++;
+                    } catch (Throwable t) {
+                        if (t instanceof VirtualMachineError) {
+                            throw (VirtualMachineError) t;
+                        }
+                        depthtex1BlitFailuresThisFrame++;
+                        if (!depthtex1BlitWarnedThisFrame) {
+                            depthtex1BlitWarnedThisFrame = true;
+                            logWarn(diag, "GBUFFER_DEPTHTEX1_BLIT_FAILED",
+                                    "depthtex1 blitDepth(" + srcFbo + " -> " + dstFbo + ", "
+                                            + viewportWidth + "x" + viewportHeight + ") failed: " + t);
+                        }
+                    }
+                }
             }
         }
 
@@ -1101,50 +1194,124 @@ public final class ShaderGbufferBridge {
             return;
         }
         Throwable firstError = null;
-        if (inShadowPass) {
-            try {
-                endShadowPass();
-            } catch (Throwable t) {
-                firstError = recordRestoreFailure("endFrame.endShadowPass", firstError, t);
-            }
-        }
-        if (currentStage != STAGE_NONE) {
-            try {
-                endStage();
-            } catch (Throwable t) {
-                firstError = recordRestoreFailure("endFrame.endStage", firstError, t);
-            }
-        }
         try {
-            gl.useProgram(savedFrameProgram);
-            currentProgram = savedFrameProgram;
-        } catch (Throwable t) {
-            firstError = recordRestoreFailure("endFrame.useProgram", firstError, t);
-        }
-        if (gbufferFbo > 0 || activeGbufferFbo != savedFrameFbo) {
-            try {
-                gl.bindFramebuffer(GL_FRAMEBUFFER, savedFrameFbo);
-            } catch (Throwable t) {
-                firstError = recordRestoreFailure("endFrame.bindFramebuffer", firstError, t);
+            if (inShadowPass) {
+                try {
+                    endShadowPass();
+                } catch (Throwable t) {
+                    firstError = recordRestoreFailure("endFrame.endShadowPass", firstError, t);
+                }
             }
-        }
-        if (hasSavedFrameViewport) {
-            try {
-                gl.viewport(
-                        savedFrameViewport[0],
-                        savedFrameViewport[1],
-                        savedFrameViewport[2],
-                        savedFrameViewport[3]);
-            } catch (Throwable t) {
-                firstError = recordRestoreFailure("endFrame.viewport", firstError, t);
+            if (currentStage != STAGE_NONE) {
+                try {
+                    endStage();
+                } catch (Throwable t) {
+                    firstError = recordRestoreFailure("endFrame.endStage", firstError, t);
+                }
             }
+            try {
+                gl.useProgram(savedFrameProgram);
+                currentProgram = savedFrameProgram;
+            } catch (Throwable t) {
+                firstError = recordRestoreFailure("endFrame.useProgram", firstError, t);
+            }
+            if (hasSavedFrameViewport) {
+                try {
+                    gl.viewport(
+                            savedFrameViewport[0],
+                            savedFrameViewport[1],
+                            savedFrameViewport[2],
+                            savedFrameViewport[3]);
+                } catch (Throwable t) {
+                    firstError = recordRestoreFailure("endFrame.viewport", firstError, t);
+                }
+            }
+        } finally {
+            if (gbufferFbo > 0 || activeGbufferFbo != savedFrameFbo || activeGbufferFbo != savedFrameReadFbo) {
+                firstError = restoreReadDrawFramebuffers(
+                        "endFrame", savedFrameReadFbo, savedFrameFbo, firstError);
+            }
+            uniforms.rotatePrevious();
+            inFrame = false;
+            currentStage = STAGE_NONE;
+            activeGbufferFbo = 0;
+            hasSavedFrameViewport = false;
         }
-        uniforms.rotatePrevious();
-        inFrame = false;
-        currentStage = STAGE_NONE;
-        activeGbufferFbo = 0;
-        hasSavedFrameViewport = false;
         rethrowIfPresent(firstError);
+    }
+
+    private int resolveDepthtex1TargetFbo() {
+        if (depthtex1Fbo > 0) {
+            return depthtex1Fbo;
+        }
+        int tex = depthtex1Tex;
+        if (tex <= 0 || depthScratchFboFailed) {
+            return 0;
+        }
+        if (ownedDepthScratchFbo > 0 && ownedDepthScratchAttachedTex == tex) {
+            return ownedDepthScratchFbo;
+        }
+        int prevRead = gl.getBoundReadFramebuffer();
+        int prevDraw = gl.getBoundFramebuffer();
+        boolean createdNew = false;
+        int fbo = ownedDepthScratchFbo;
+        try {
+            if (fbo <= 0) {
+                fbo = gl.genFramebuffer();
+                if (fbo <= 0) {
+                    depthScratchFboFailed = true;
+                    logWarn(diag, "GBUFFER_SCRATCH_FBO_UNAVAILABLE",
+                            "Could not allocate scratch FBO for depthtex1 texture " + tex);
+                    return 0;
+                }
+                createdNew = true;
+                ownedDepthScratchFbo = fbo;
+            }
+            gl.bindFramebuffer(GL_FRAMEBUFFER, fbo);
+            gl.framebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, tex, 0);
+            gl.drawBuffers(null);
+            ownedDepthScratchAttachedTex = tex;
+            return fbo;
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            depthScratchFboFailed = true;
+            if (createdNew && fbo > 0) {
+                ownedDepthScratchFbo = 0;
+                ownedDepthScratchAttachedTex = 0;
+                try {
+                    gl.deleteFramebuffer(fbo);
+                } catch (Throwable dt) {
+                    if (dt instanceof VirtualMachineError) {
+                        throw (VirtualMachineError) dt;
+                    }
+                    logWarn(diag, "GBUFFER_SCRATCH_FBO_DELETE_FAILED",
+                            "deleteFramebuffer(" + fbo + ") cleanup failed: " + dt);
+                }
+            }
+            logWarn(diag, "GBUFFER_SCRATCH_FBO_FAILED",
+                    "Failed configuring scratch FBO for depthtex1 texture " + tex + ": " + t);
+            return 0;
+        } finally {
+            restoreReadDrawFbos(gl, prevRead, prevDraw, diag);
+        }
+    }
+
+    private Throwable restoreReadDrawFramebuffers(String site, int readFbo, int drawFbo, Throwable firstError) {
+        Throwable err = firstError;
+        try {
+            gl.bindFramebuffer(GL_READ_FRAMEBUFFER, readFbo);
+        } catch (Throwable t) {
+            err = recordRestoreFailure(site + ".bindReadFramebuffer", err, t);
+        } finally {
+            try {
+                gl.bindFramebuffer(GL_DRAW_FRAMEBUFFER, drawFbo);
+            } catch (Throwable t) {
+                err = recordRestoreFailure(site + ".bindDrawFramebuffer", err, t);
+            }
+        }
+        return err;
     }
 
     private Throwable recordRestoreFailure(String site, Throwable firstError, Throwable t) {
@@ -2091,8 +2258,29 @@ public final class ShaderGbufferBridge {
         /** Copies the depth attachment from {@code srcFbo} into {@code dstFbo} using nearest filtering. */
         void blitDepth(int srcFbo, int dstFbo, int srcWidth, int srcHeight, int dstWidth, int dstHeight);
 
-        /** Returns the currently bound draw framebuffer name. */
+        /** Returns the currently bound draw framebuffer name ({@link #GL_DRAW_FRAMEBUFFER_BINDING}). */
         int getBoundFramebuffer();
+
+        /** Returns the currently bound read framebuffer name ({@link #GL_READ_FRAMEBUFFER_BINDING}). */
+        default int getBoundReadFramebuffer() {
+            return getBoundFramebuffer();
+        }
+
+        /** Allocates a new framebuffer object name, or returns {@code 0} when unsupported. */
+        default int genFramebuffer() {
+            return 0;
+        }
+
+        /** Deletes a framebuffer object previously allocated by {@link #genFramebuffer()}. */
+        default void deleteFramebuffer(int framebuffer) {
+        }
+
+        /**
+         * Attaches a 2D texture to {@code attachment} (such as {@link #GL_DEPTH_ATTACHMENT}) on
+         * the framebuffer currently bound to {@code target}.
+         */
+        default void framebufferTexture2D(int target, int attachment, int textarget, int texture, int level) {
+        }
 
         /** Returns the currently installed shader program name. */
         int getBoundProgram();
@@ -2124,6 +2312,9 @@ public final class ShaderGbufferBridge {
         private final MethodHandle glBindTexture;
         private final MethodHandle glGetInteger;
         private final MethodHandle glGetIntegerv;
+        private final MethodHandle glGenFramebuffers;
+        private final MethodHandle glDeleteFramebuffers;
+        private final MethodHandle glFramebufferTexture2D;
         private final HostDiagRing diag;
 
         private Lwjgl3GlCallbacks(
@@ -2136,6 +2327,9 @@ public final class ShaderGbufferBridge {
                 MethodHandle glBindTexture,
                 MethodHandle glGetInteger,
                 MethodHandle glGetIntegerv,
+                MethodHandle glGenFramebuffers,
+                MethodHandle glDeleteFramebuffers,
+                MethodHandle glFramebufferTexture2D,
                 HostDiagRing diag) {
             this.glBindFramebuffer = glBindFramebuffer;
             this.glBlitFramebuffer = glBlitFramebuffer;
@@ -2146,6 +2340,9 @@ public final class ShaderGbufferBridge {
             this.glBindTexture = glBindTexture;
             this.glGetInteger = glGetInteger;
             this.glGetIntegerv = glGetIntegerv;
+            this.glGenFramebuffers = glGenFramebuffers;
+            this.glDeleteFramebuffers = glDeleteFramebuffers;
+            this.glFramebufferTexture2D = glFramebufferTexture2D;
             this.diag = diag;
         }
 
@@ -2199,8 +2396,16 @@ public final class ShaderGbufferBridge {
                         gl11, "glGetInteger", MethodType.methodType(int.class, int.class));
                 MethodHandle getIntv = pub.findStatic(
                         gl11, "glGetIntegerv", MethodType.methodType(void.class, int.class, int[].class));
+                MethodHandle genFbo = findStaticOptional(
+                        pub, gl30, "glGenFramebuffers", MethodType.methodType(int.class));
+                MethodHandle delFbo = findStaticOptional(
+                        pub, gl30, "glDeleteFramebuffers", MethodType.methodType(void.class, int.class));
+                MethodHandle fboTex2D = findStaticOptional(
+                        pub, gl30, "glFramebufferTexture2D",
+                        MethodType.methodType(void.class, int.class, int.class, int.class, int.class, int.class));
                 return new Lwjgl3GlCallbacks(
-                        bindFbo, blitFbo, drawBufs, useProg, viewport, activeTex, bindTex, getInt, getIntv, diag);
+                        bindFbo, blitFbo, drawBufs, useProg, viewport, activeTex, bindTex, getInt, getIntv,
+                        genFbo, delFbo, fboTex2D, diag);
             } catch (NoSuchMethodException | IllegalAccessException | LinkageError e) {
                 logInfo(diag, "GBUFFER_LWJGL3_BIND_FAILED", "LWJGL 3 OpenGL method binding failed: " + e);
                 return null;
@@ -2289,6 +2494,47 @@ public final class ShaderGbufferBridge {
         }
 
         @Override
+        public int getBoundReadFramebuffer() {
+            return getInteger(GL_READ_FRAMEBUFFER_BINDING);
+        }
+
+        @Override
+        public int genFramebuffer() {
+            if (glGenFramebuffers == null || glDeleteFramebuffers == null || glFramebufferTexture2D == null) {
+                return 0;
+            }
+            try {
+                return (int) glGenFramebuffers.invokeExact();
+            } catch (Throwable t) {
+                throw wrapGlFailure(diag, "LWJGL3.glGenFramebuffers", t);
+            }
+        }
+
+        @Override
+        public void deleteFramebuffer(int framebuffer) {
+            if (glDeleteFramebuffers == null || framebuffer <= 0) {
+                return;
+            }
+            try {
+                glDeleteFramebuffers.invokeExact(framebuffer);
+            } catch (Throwable t) {
+                throw wrapGlFailure(diag, "LWJGL3.glDeleteFramebuffers", t);
+            }
+        }
+
+        @Override
+        public void framebufferTexture2D(int target, int attachment, int textarget, int texture, int level) {
+            if (glFramebufferTexture2D == null) {
+                return;
+            }
+            try {
+                glFramebufferTexture2D.invokeExact(target, attachment, textarget, texture, level);
+            } catch (Throwable t) {
+                throw wrapGlFailure(diag, "LWJGL3.glFramebufferTexture2D", t);
+            }
+        }
+
+        @Override
         public int getBoundProgram() {
             return getInteger(GL_CURRENT_PROGRAM);
         }
@@ -2336,6 +2582,9 @@ public final class ShaderGbufferBridge {
         private final MethodHandle glBindTexture;
         private final MethodHandle glGetInteger;
         private final MethodHandle glGetIntegerBuf;
+        private final MethodHandle glGenFramebuffers;
+        private final MethodHandle glDeleteFramebuffers;
+        private final MethodHandle glFramebufferTexture2D;
         private final IntBuffer drawBuffersBuf;
         private final IntBuffer intScratchBuf;
         private final HostDiagRing diag;
@@ -2350,6 +2599,9 @@ public final class ShaderGbufferBridge {
                 MethodHandle glBindTexture,
                 MethodHandle glGetInteger,
                 MethodHandle glGetIntegerBuf,
+                MethodHandle glGenFramebuffers,
+                MethodHandle glDeleteFramebuffers,
+                MethodHandle glFramebufferTexture2D,
                 HostDiagRing diag) {
             this.glBindFramebuffer = glBindFramebuffer;
             this.glBlitFramebuffer = glBlitFramebuffer;
@@ -2360,6 +2612,9 @@ public final class ShaderGbufferBridge {
             this.glBindTexture = glBindTexture;
             this.glGetInteger = glGetInteger;
             this.glGetIntegerBuf = glGetIntegerBuf;
+            this.glGenFramebuffers = glGenFramebuffers;
+            this.glDeleteFramebuffers = glDeleteFramebuffers;
+            this.glFramebufferTexture2D = glFramebufferTexture2D;
             this.drawBuffersBuf = ByteBuffer.allocateDirect(SCRATCH_INTS * 4)
                     .order(ByteOrder.nativeOrder())
                     .asIntBuffer();
@@ -2439,8 +2694,31 @@ public final class ShaderGbufferBridge {
                         gl11, "glGetInteger", MethodType.methodType(int.class, int.class));
                 MethodHandle getIntBuf = pub.findStatic(
                         gl11, "glGetInteger", MethodType.methodType(void.class, int.class, IntBuffer.class));
+                MethodType genType = MethodType.methodType(int.class);
+                MethodType delType = MethodType.methodType(void.class, int.class);
+                MethodType fboTexType = MethodType.methodType(
+                        void.class, int.class, int.class, int.class, int.class, int.class);
+                MethodHandle genFbo = gl30 != null
+                        ? findStaticOptional(pub, gl30, "glGenFramebuffers", genType)
+                        : null;
+                if (genFbo == null && extFbo != null) {
+                    genFbo = findStaticOptional(pub, extFbo, "glGenFramebuffersEXT", genType);
+                }
+                MethodHandle delFbo = gl30 != null
+                        ? findStaticOptional(pub, gl30, "glDeleteFramebuffers", delType)
+                        : null;
+                if (delFbo == null && extFbo != null) {
+                    delFbo = findStaticOptional(pub, extFbo, "glDeleteFramebuffersEXT", delType);
+                }
+                MethodHandle fboTex2D = gl30 != null
+                        ? findStaticOptional(pub, gl30, "glFramebufferTexture2D", fboTexType)
+                        : null;
+                if (fboTex2D == null && extFbo != null) {
+                    fboTex2D = findStaticOptional(pub, extFbo, "glFramebufferTexture2DEXT", fboTexType);
+                }
                 return new Lwjgl2GlCallbacks(
-                        bindFbo, blitFbo, drawBufs, useProg, viewport, activeTex, bindTex, getInt, getIntBuf, diag);
+                        bindFbo, blitFbo, drawBufs, useProg, viewport, activeTex, bindTex, getInt, getIntBuf,
+                        genFbo, delFbo, fboTex2D, diag);
             } catch (NoSuchMethodException | IllegalAccessException | LinkageError e) {
                 logInfo(diag, "GBUFFER_LWJGL2_BIND_FAILED", "LWJGL 2 OpenGL method binding failed: " + e);
                 return null;
@@ -2532,6 +2810,47 @@ public final class ShaderGbufferBridge {
         @Override
         public int getBoundFramebuffer() {
             return getInteger(GL_FRAMEBUFFER_BINDING);
+        }
+
+        @Override
+        public int getBoundReadFramebuffer() {
+            return getInteger(GL_READ_FRAMEBUFFER_BINDING);
+        }
+
+        @Override
+        public int genFramebuffer() {
+            if (glGenFramebuffers == null || glDeleteFramebuffers == null || glFramebufferTexture2D == null) {
+                return 0;
+            }
+            try {
+                return (int) glGenFramebuffers.invokeExact();
+            } catch (Throwable t) {
+                throw wrapGlFailure(diag, "LWJGL2.glGenFramebuffers", t);
+            }
+        }
+
+        @Override
+        public void deleteFramebuffer(int framebuffer) {
+            if (glDeleteFramebuffers == null || framebuffer <= 0) {
+                return;
+            }
+            try {
+                glDeleteFramebuffers.invokeExact(framebuffer);
+            } catch (Throwable t) {
+                throw wrapGlFailure(diag, "LWJGL2.glDeleteFramebuffers", t);
+            }
+        }
+
+        @Override
+        public void framebufferTexture2D(int target, int attachment, int textarget, int texture, int level) {
+            if (glFramebufferTexture2D == null) {
+                return;
+            }
+            try {
+                glFramebufferTexture2D.invokeExact(target, attachment, textarget, texture, level);
+            } catch (Throwable t) {
+                throw wrapGlFailure(diag, "LWJGL2.glFramebufferTexture2D", t);
+            }
         }
 
         @Override

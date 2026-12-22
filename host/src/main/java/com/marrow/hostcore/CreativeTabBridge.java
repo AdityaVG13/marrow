@@ -17,6 +17,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Pure Java 8 reflection and {@link MethodHandle} helper that exposes registered Marrow items
@@ -84,7 +85,33 @@ public final class CreativeTabBridge {
     private static final String TAB_INVENTORY = "inventory";
     private static final String TAB_OP_BLOCKS = "op_blocks";
 
+    private static final AtomicLong CONNECTION_SYNC_EPOCH = new AtomicLong(0L);
+    private static final AtomicLong LAST_REFRESHED_SYNC_EPOCH = new AtomicLong(0L);
+
     private CreativeTabBridge() {}
+
+    /**
+     * Advances the client connection sync epoch so the next modern {@link #populateCreativeTabs}
+     * call refreshes cached tab parameters and client search trees (tags and tooltips) even when
+     * zero new items are added.
+     *
+     * @return the updated monotonic connection sync epoch.
+     */
+    public static long markConnectionSynced() {
+        return CONNECTION_SYNC_EPOCH.incrementAndGet();
+    }
+
+    private static void advanceRefreshedSyncEpoch(long epoch) {
+        while (true) {
+            long cur = LAST_REFRESHED_SYNC_EPOCH.get();
+            if (epoch <= cur) {
+                return;
+            }
+            if (LAST_REFRESHED_SYNC_EPOCH.compareAndSet(cur, epoch)) {
+                return;
+            }
+        }
+    }
 
     /**
      * Appends every supplied item (such as {@code ProxyItem}, {@code ProxyBlockItem}, or
@@ -122,6 +149,22 @@ public final class CreativeTabBridge {
         HostDiagRing diag,
         ClassLoader loader
     ) {
+        return populateCreativeTabs(mcVersion, syms, items, diag, loader, false);
+    }
+
+    /**
+     * Overload of {@link #populateCreativeTabs(int, SymbolTable, List, HostDiagRing, ClassLoader)}
+     * that optionally forces a refresh of cached tab parameters and client search trees (tags and
+     * tooltips) even when zero new items are added.
+     */
+    public static int populateCreativeTabs(
+        int mcVersion,
+        SymbolTable syms,
+        List<Object> items,
+        HostDiagRing diag,
+        ClassLoader loader,
+        boolean forceRefresh
+    ) {
         if (items == null || items.isEmpty()) {
             return 0;
         }
@@ -137,7 +180,7 @@ public final class CreativeTabBridge {
         if (mcVersion == HostAbi.MC_1_7_10) {
             return populateLegacy17(mcVersion, syms, unique, diag, cl);
         }
-        return populateModern(mcVersion, syms, unique, diag, cl);
+        return populateModern(mcVersion, syms, unique, diag, cl, forceRefresh);
     }
 
     // -------------------------------------------------------------------------
@@ -309,7 +352,8 @@ public final class CreativeTabBridge {
         SymbolTable syms,
         List<Object> items,
         HostDiagRing diag,
-        ClassLoader cl
+        ClassLoader cl,
+        boolean forceRefresh
     ) {
         Class<?> clsBuiltIn = loadMappedClass(syms, cl, MC_BUILT_IN_REGISTRIES);
         Class<?> clsRegistry = loadMappedClass(syms, cl, MC_REGISTRY);
@@ -363,12 +407,14 @@ public final class CreativeTabBridge {
         }
 
         Map<Object, List<Object>> buckets = new IdentityHashMap<Object, List<Object>>();
+        List<Object> allResolvedItems = new ArrayList<Object>(items.size());
         for (int i = 0; i < items.size(); i++) {
             Object raw = items.get(i);
             Object item = unwrapItem(raw, clsItem, clsItemLike, clsItemStack, stackGetItem, stackFactory, diag);
             if (item == null) {
                 continue;
             }
+            allResolvedItems.add(item);
             ItemDef88 def = readItemDef(item);
             boolean isBlockItem = (clsBlockItem != null && clsBlockItem.isInstance(item))
                 || (def != null && def.category == ItemDef88.ITEM_BLOCK_ITEM);
@@ -384,6 +430,8 @@ public final class CreativeTabBridge {
             return 0;
         }
 
+        long syncEpoch = CONNECTION_SYNC_EPOCH.get();
+        boolean shouldRefresh = forceRefresh || (syncEpoch != LAST_REFRESHED_SYNC_EPOCH.get());
         boolean searchTabHadItems = hasExistingDisplayItems(targets.search, layout.displayItemsField);
         int totalAdded = 0;
         List<Object> allAddedItems = new ArrayList<Object>();
@@ -403,26 +451,30 @@ public final class CreativeTabBridge {
             }
         }
 
-        if (totalAdded == 0) {
+        if (totalAdded == 0 && !shouldRefresh) {
             return 0;
         }
 
         if (targets.search != null) {
+            List<Object> searchItems = totalAdded > 0 ? allAddedItems : allResolvedItems;
             appendItemsToCollectionField(
-                targets.search, layout.displayItemsField, allAddedItems,
+                targets.search, layout.displayItemsField, searchItems,
                 clsItemStack, stackGetItem, stackFactory, diag);
             appendItemsToCollectionField(
-                targets.search, layout.displayItemsSearchField, allAddedItems,
+                targets.search, layout.displayItemsSearchField, searchItems,
                 clsItemStack, stackGetItem, stackFactory, diag);
         }
 
         boolean hadCachedParams = clearCachedTabParameters(syms, clsTabs, layout.paramsType, diag);
-        if (hadCachedParams || searchTabHadItems) {
+        if (shouldRefresh || hadCachedParams || searchTabHadItems) {
             refreshClientSearchTrees(syms, cl, targets.search, layout.displayItemsField, diag);
         }
+        advanceRefreshedSyncEpoch(syncEpoch);
 
-        info(diag, DIAG_POPULATED,
-            "Added " + totalAdded + " item(s) to Creative tabs (mc=" + mcVersion + ")");
+        if (totalAdded > 0) {
+            info(diag, DIAG_POPULATED,
+                "Added " + totalAdded + " item(s) to Creative tabs (mc=" + mcVersion + ")");
+        }
         return totalAdded;
     }
 

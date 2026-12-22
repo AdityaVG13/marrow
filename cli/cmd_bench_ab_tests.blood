@@ -1,0 +1,822 @@
+namespace cli
+
+// Unit tests for `cli/cmd_bench_ab.blood` (strict 3-machine A/B parity runner).
+
+priv layer BabCaptureStdio(buf: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>>): std.sys.Stdio {
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex(buf) { mut b =>
+            let i: u64 = 0u64
+            while i < bytes.len() {
+                b.push_byte(bytes[i])
+                i += 1u64
+            }
+        }
+    }
+    fn write_err_bytes(_bytes: [u8]) fails { std.sys.IoError } { () }
+    fn eprintln(_s: str) { () }
+    fn is_tty(_fd: i32) -> bool { false }
+}
+
+priv fn bab_test_take(buf: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>>) -> str {
+    std.sync.Shared.with_mutex(buf) { mut b =>
+        let s: str = bytes_to_str_lossy(b)
+        b.clear()
+        s
+    }
+}
+
+priv fn bab_test_close(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+priv fn bab_test_default_plan_opts(machine: BenchAbMachine, arm: BenchAbArm) -> BenchAbPlanOptions {
+    BenchAbPlanOptions {
+        machine: machine
+        arm: arm
+        width: 1920u32
+        height: 1080u32
+        display_scale: .None
+        no_dgpu: false
+        render_distance: BENCH_AB_DEFAULT_RD
+        simulation_distance: BENCH_AB_DEFAULT_RD
+        warmup_frames: BENCH_AB_DEFAULT_WARMUP
+        measured_frames: BENCH_AB_DEFAULT_FRAMES
+        heap_mb: BENCH_AB_DEFAULT_HEAP_MB
+        fullscreen: .None
+        shader_pack: .None
+        has_shader_pack: false
+        shaderpacks_dir: .None
+        prism_root: .None
+        temp_root: .None
+        world_source: .None
+        game_dir: .None
+        java_slot: .None
+        lwjgl_version: .None
+        java_exe: .None
+        marrow_dll: .None
+        clot_path: .None
+        agent_jar: .None
+        probe_jar: .None
+    }
+}
+
+priv fn bab_test_make_trial(status: str, fps: f64, p50_ms: f64, native: Option<bool>, java_v: str, lwjgl_v: str) -> BenchAbTrialRecord {
+    BenchAbTrialRecord {
+        trial_index: 0u32
+        schedule_index: 0u32
+        status: status.clone()
+        error: .None
+        actual_gl_res: .Some("1920x1080")
+        frame_count: 300u64
+        avg_fps: .Some(fps)
+        median_fps: .Some(fps)
+        p1_low_fps: .Some(fps * 0.8f64)
+        p5_low_fps: .Some(fps * 0.9f64)
+        p95_low_fps: .Some(fps * 1.1f64)
+        p1_ms: .Some(p50_ms * 0.8f64)
+        p5_ms: .Some(p50_ms * 0.9f64)
+        p50_ms: .Some(p50_ms)
+        p95_ms: .Some(p50_ms * 1.1f64)
+        p99_ms: .Some(p50_ms * 1.25f64)
+        rss_mb_steady: .Some(2048.5f64)
+        rss_mb_peak: .Some(2560.0f64)
+        cold_startup_ms: .Some(1800.0f64)
+        world_join_ms: .Some(420.0f64)
+        draw_calls_per_frame: .Some(500.0f64)
+        native_active: native
+        gl_vendor: .Some("NVIDIA Corporation")
+        gl_renderer: .Some("NVIDIA GeForce RTX 5070 Ti")
+        gl_version: .Some("4.6.0 NVIDIA 617.42")
+        verify_png_written: true
+        verify_png_sha256: .Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        verify_png_path: .Some("t0-verify.png")
+        verify_mae_vs_arm_a: .Some(0.0f64)
+        verify_rgb_mae_vs_arm_a: .Some(0.0f64)
+        verify_rgba_mae_vs_arm_a: .Some(0.0f64)
+        arm_java_version: .Some(java_v.clone())
+        arm_lwjgl_version: .Some(lwjgl_v.clone())
+        hud_hidden: .Some(true)
+        hand_hidden: .Some(true)
+        idle_cpu_pct: .Some(1.2f64)
+        idle_gpu_pct: .Some(0.0f64)
+        thermal_pressure: .None
+        elapsed_ms: 5000u64
+    }
+}
+
+priv fn bab_test_make_arm_entry(arm: BenchAbArm, machine: BenchAbMachine, status: str, java_v: str, lwjgl_v: str) -> BenchAbArmEntry {
+    let spec: BenchAbArmSpec = bench_ab_arm_spec(arm)
+    let tr: BenchAbTrialRecord = bab_test_make_trial("ok", 100.0f64, 10.0f64, if spec.requires_native_active { .Some(true) } else { .None }, java_v, lwjgl_v)
+    let trials: Vec<BenchAbTrialRecord> = [move tr]
+    let med: BenchAbMedianMetrics = bench_ab_aggregate_trials(trials, spec.requires_native_active)
+    BenchAbArmEntry {
+        arm: arm
+        machine: machine
+        label: spec.label
+        short_label: spec.short_label
+        mc_version: bench_ab_mc_version_name(spec.mc_version)
+        loader: spec.loader
+        world: spec.world
+        gc: bench_ab_gc_name(spec.gc)
+        heap_mb: 4096u32
+        shader_pack: .None
+        requested_res: "1920x1080"
+        actual_gl_res: if status == "complete" { .Some("1920x1080") } else { .None }
+        status: status.clone()
+        blocker: spec.blocker
+        mods_sha256: Vec.new<BenchAbEnvEntry>()
+        expected_mods: Vec.new<str>()
+        median: move med
+        trials: move trials
+    }
+}
+
+priv fn bab_test_is_valid_json(raw: str) -> bool {
+    let bytes: [u8] = raw
+    let c: std.json.Cursor = std.json.Cursor.new(bytes)
+    try {
+        let _r: [u8] = c.raw()?
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+priv fn bab_test_arg_after(args: Vec<str>, flag: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i + 1u64 < args.len() {
+        if args[i] == flag {
+            return .Some(args[i + 1u64].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+test "bench_ab_arg_parsing_and_rejection" {
+    let empty: [str; 0] = []
+    match parse_bench_ab_args(empty) {
+        .Ok(o) => assert o.show_help,
+        .Err(_) => assert false,
+    }
+    match parse_bench_ab_args(["bench-ab", "-h"]) {
+        .Ok(o) => assert o.show_help,
+        .Err(_) => assert false,
+    }
+    match parse_bench_ab_args(["--help"]) {
+        .Ok(o) => assert o.show_help,
+        .Err(_) => assert false,
+    }
+    match parse_bench_ab_args([
+        "bench-ab", "--run",
+        "--arms", "A,D",
+        "--machine", "air",
+        "--runs", "5",
+        "--width", "2560",
+        "--height", "1440",
+        "--res", "1920x1080,2560X1440",
+        "--display-scale", "2",
+        "--warmup", "60",
+        "--frames", "120",
+        "--rd", "16",
+        "--heap-mb", "6144",
+        "--cooldown-sec", "200",
+        "--timeout-sec", "300",
+        "--pack", "BSL_v10.1.1.zip",
+        "--shaderpacks-dir", "bench/mc-run/shaderpacks",
+        "--no-dgpu",
+        "--fullscreen",
+        "--clean-verify",
+        "--force",
+        "--allow-busy",
+        "--sample-ms", "1500",
+        "--max-cpu", "12.5",
+        "--max-gpu", "7.5",
+        "--strict",
+        "--interleave",
+        "--out", "out/receipt.json",
+        "--json",
+    ]) {
+        .Ok(o) => {
+            assert o.mode == BenchAbMode.Run
+            assert o.runs == 5u32
+            assert o.width == 2560u32 && o.height == 1440u32
+            assert o.display_scale == .Some(2u32)
+            assert o.warmup == 60u32 && o.frames == 120u32 && o.rd == 16u32
+            assert o.heap_mb == 6144u32 && o.cooldown_sec == .Some(200u32) && o.timeout_sec == 300u32
+            assert o.no_dgpu && o.fullscreen == .Some(true) && o.clean_verify && o.force && o.allow_busy
+            assert o.strict && o.as_json && o.sample_ms == 1500u64
+            assert bab_test_close(o.max_cpu, 12.5f64, 1.0e-9f64)
+            assert bab_test_close(o.max_gpu, 7.5f64, 1.0e-9f64)
+            assert o.pack_filter == .Some("BSL_v10.1.1.zip")
+            assert o.out_path == .Some("out/receipt.json")
+        },
+        .Err(_) => assert false,
+    }
+    match parse_bench_ab_args(["--check-idle", "--strict", "--sample-ms", "250", "--json"]) {
+        .Ok(o) => assert o.mode == BenchAbMode.CheckIdle && o.strict && o.sample_ms == 250u64 && o.as_json,
+        .Err(_) => assert false,
+    }
+    match parse_bench_ab_args(["--list-arms"]) {
+        .Ok(o) => assert o.mode == BenchAbMode.ListArms,
+        .Err(_) => assert false,
+    }
+    match parse_bench_ab_args(["--dry-run", "--arm", "c", "--windowed"]) {
+        .Ok(o) => assert o.mode == BenchAbMode.DryRun && o.arm_raw == .Some("c") && o.fullscreen == .Some(false),
+        .Err(_) => assert false,
+    }
+
+    // Reject unknown flags, missing mode, conflicting modes, missing values, invalid values, and traversal.
+    assert parse_bench_ab_args(["--unknown"]) is .Err
+    assert parse_bench_ab_args(["--json"]) is .Err
+    assert parse_bench_ab_args(["--dry-run", "--run", "--arm", "A", "--out", "r.json"]) is .Err
+    assert parse_bench_ab_args(["--dry-run"]) is .Err
+    assert parse_bench_ab_args(["--dry-run", "--arm"]) is .Err
+    assert parse_bench_ab_args(["--dry-run", "--arm", "--json"]) is .Err
+    assert parse_bench_ab_args(["--dry-run", "--arm", "Z"]) is .Err
+    assert parse_bench_ab_args(["--dry-run", "--arms", "A,Z"]) is .Err
+    assert parse_bench_ab_args(["--dry-run", "--arm", "A", "--machine", "linux"]) is .Err
+    assert parse_bench_ab_args(["--dry-run", "--arm", "A", "--runs", "0"]) is .Err
+    assert parse_bench_ab_args(["--dry-run", "--arm", "A", "--runs", "101"]) is .Err
+    assert parse_bench_ab_args(["--dry-run", "--arm", "A", "--width", "100"]) is .Err
+    assert parse_bench_ab_args(["--dry-run", "--arm", "A", "--height", "100"]) is .Err
+    assert parse_bench_ab_args(["--dry-run", "--arm", "A", "--res", "1920"]) is .Err
+    assert parse_bench_ab_args(["--dry-run", "--arm", "A", "--res", "100x100"]) is .Err
+    assert parse_bench_ab_args(["--dry-run", "--arm", "A", "--display-scale", "0"]) is .Err
+    assert parse_bench_ab_args(["--dry-run", "--arm", "A", "--rd", "0"]) is .Err
+    assert parse_bench_ab_args(["--dry-run", "--arm", "A", "--rd", "65"]) is .Err
+    assert parse_bench_ab_args(["--dry-run", "--arm", "A", "--frames", "0"]) is .Err
+    assert parse_bench_ab_args(["--check-idle", "--sample-ms", "0"]) is .Err
+    assert parse_bench_ab_args(["--check-idle", "--max-cpu", "101"]) is .Err
+    assert parse_bench_ab_args(["--check-idle", "--max-gpu", "-1"]) is .Err
+    assert parse_bench_ab_args(["--run", "--out", "r.json"]) is .Err
+    assert parse_bench_ab_args(["--run", "--arms", "A"]) is .Err
+    assert parse_bench_ab_args(["--run", "--arms", "A", "--out", "../escape.json"]) is .Err
+    assert parse_bench_ab_args(["--run", "--arms", "A", "--out", "a/../b.json"]) is .Err
+    assert parse_bench_ab_args(["--dry-run", "--arm", "E", "--shaderpacks-dir", "../packs"]) is .Err
+    assert parse_bench_ab_args(["--dry-run", "--arm", "E", "--pack", "../evil.zip"]) is .Err
+    assert parse_bench_ab_args(["--dry-run", "--arm", "E", "--pack", "sub/evil.zip"]) is .Err
+    assert parse_bench_ab_args(["--dry-run", "--arm", "A", "--prism", "../prism"]) is .Err
+    assert parse_bench_ab_args(["--dry-run", "--arm", "A", "--java", "../java"]) is .Err
+    assert parse_bench_ab_args(["--summarize", "../../secret.json"]) is .Err
+}
+
+test "bench_ab_fml_toml_and_probe_metadata" {
+    assert bench_ab_ensure_fml_early_window_disabled(.None) == "earlyWindowControl = false\n"
+    assert bench_ab_ensure_fml_early_window_disabled(.Some("")) == "earlyWindowControl = false\n"
+    assert bench_ab_ensure_fml_early_window_disabled(.Some("   \n\t\n")) == "earlyWindowControl = false\n"
+    assert bench_ab_ensure_fml_early_window_disabled(.Some("earlyWindowControl = false\n")) == "earlyWindowControl = false\n"
+    assert bench_ab_ensure_fml_early_window_disabled(.Some("maxThreads = -1\nearlyWindowControl = true\nversionCheck = true\n")) == "maxThreads = -1\nearlyWindowControl = false\nversionCheck = true\n"
+    assert bench_ab_ensure_fml_early_window_disabled(.Some("earlyWindowControl=true\n")) == "earlyWindowControl = false\n"
+    assert bench_ab_ensure_fml_early_window_disabled(.Some("#earlyWindowControl = false\nmaxThreads = -1\n")) == "#earlyWindowControl = false\nmaxThreads = -1\nearlyWindowControl = false\n"
+    assert bench_ab_ensure_fml_early_window_disabled(.Some("# comment\n[section]\nearlyWindowControl = true\n")) == "# comment\nearlyWindowControl = false\n[section]\nearlyWindowControl = true\n"
+    assert bench_ab_ensure_fml_early_window_disabled(.Some("a = 1\r\nearlyWindowControl = true\r\n[tbl]\r\nearlyWindowControl = true\r\n")) == "a = 1\r\nearlyWindowControl = false\r\n[tbl]\r\nearlyWindowControl = true\r\n"
+
+    let probe_json: str = "{\"gl_vendor\":\"Apple\",\"gl_renderer\":\"Apple M4\",\"gl_version\":\"4.1 Metal\",\"verify_png_written\":true,\"verify_png_sha256\":\"deadbeef\",\"hud_hidden\":true,\"hand_hidden\":false}"
+    match bench_ab_extract_probe_meta(probe_json) {
+        .Ok(m) => {
+            assert m.gl_vendor == .Some("Apple")
+            assert m.gl_renderer == .Some("Apple M4")
+            assert m.gl_version == .Some("4.1 Metal")
+            assert m.verify_png_written
+            assert m.verify_png_sha256 == .Some("deadbeef")
+            assert m.hud_hidden == .Some(true)
+            assert m.hand_hidden == .Some(false)
+        },
+        .Err(_) => assert false,
+    }
+    match bench_ab_extract_probe_meta("{\"gl_vendor\":123,\"verify_png_written\":\"yes\",\"hud_hidden\":1}") {
+        .Ok(m) => {
+            assert m.gl_vendor is .None
+            assert !m.verify_png_written
+            assert m.hud_hidden is .None
+            assert m.hand_hidden is .None
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "bench_ab_interleaved_schedule_ordering" {
+    let arms: [BenchAbArm; 2] = [BenchAbArm.A, BenchAbArm.D]
+    let res: [str; 1] = ["1920x1080"]
+    match bench_ab_build_schedule(arms, res, 3u32, .None) {
+        .Ok(s) => {
+            assert s.len() == 6u64
+            assert s[0u64].tag == "t0-A-1920x1080" && s[0u64].schedule_index == 0u32 && s[0u64].trial_index == 0u32
+            assert s[1u64].tag == "t0-D-1920x1080" && s[1u64].schedule_index == 1u32
+            assert s[2u64].tag == "t1-A-1920x1080" && s[2u64].trial_index == 1u32
+            assert s[3u64].tag == "t1-D-1920x1080"
+            assert s[4u64].tag == "t2-A-1920x1080" && s[4u64].trial_index == 2u32
+            assert s[5u64].tag == "t2-D-1920x1080" && s[5u64].schedule_index == 5u32
+        },
+        .Err(_) => assert false,
+    }
+    let multi_res: [str; 2] = ["1920x1080", "2560x1440"]
+    match bench_ab_build_schedule(arms, multi_res, 2u32, .None) {
+        .Ok(s) => {
+            assert s.len() == 8u64
+            assert s[0u64].tag == "t0-A-1920x1080"
+            assert s[1u64].tag == "t0-D-1920x1080"
+            assert s[2u64].tag == "t0-A-2560x1440"
+            assert s[3u64].tag == "t0-D-2560x1440"
+            assert s[4u64].tag == "t1-A-1920x1080"
+        },
+        .Err(_) => assert false,
+    }
+    let arm_e: [BenchAbArm; 1] = [BenchAbArm.E]
+    match bench_ab_build_schedule(arm_e, res, 1u32, .None) {
+        .Ok(s) => assert s.len() == 3u64 && s[0u64].shader_pack == .Some("Complementary Reimagined"),
+        .Err(_) => assert false,
+    }
+    match bench_ab_build_schedule(arm_e, res, 1u32, .Some("bsl")) {
+        .Ok(s) => assert s.len() == 1u64 && s[0u64].shader_pack == .Some("BSL") && s[0u64].tag == "t0-E-1920x1080-bsl",
+        .Err(_) => assert false,
+    }
+    assert bench_ab_build_schedule(arm_e, res, 1u32, .Some("nonexistent")) is .Err
+    assert bench_ab_build_schedule(arms, res, 0u32, .None) is .Err
+    assert bench_ab_build_schedule(arms, res, 101u32, .None) is .Err
+}
+
+test "bench_ab_hostname_rules_env_options_and_matrix" {
+    // Hostname normalization (.localdomain, .local, trailing dot).
+    assert bench_ab_detect_local_machine("Lukes-Air.localdomain") == .Some(BenchAbMachine.Air)
+    assert bench_ab_detect_local_machine("Lukes-Air.local") == .Some(BenchAbMachine.Air)
+    assert bench_ab_detect_local_machine("Lukes-Air.localdomain.") == .Some(BenchAbMachine.Air)
+    assert bench_ab_detect_local_machine("MacBook-Air") == .Some(BenchAbMachine.Air)
+    assert bench_ab_detect_local_machine("BLADE.localdomain") == .Some(BenchAbMachine.Blade)
+    assert bench_ab_detect_local_machine("adais.local") == .Some(BenchAbMachine.Adais)
+    assert bench_ab_detect_local_machine("unknown-host.localdomain") is .None
+
+    // Prism OS/arch rules.
+    let r_osx_arm: [BenchAbPrismRule; 1] = [BenchAbPrismRule { action: "allow", os_name: .Some("osx-arm64"), os_arch: .None }]
+    let r_osx: [BenchAbPrismRule; 1] = [BenchAbPrismRule { action: "allow", os_name: .Some("osx"), os_arch: .None }]
+    let r_win_x64: [BenchAbPrismRule; 1] = [BenchAbPrismRule { action: "allow", os_name: .Some("windows-x64"), os_arch: .None }]
+    let r_win_arm: [BenchAbPrismRule; 1] = [BenchAbPrismRule { action: "allow", os_name: .Some("windows-arm64"), os_arch: .None }]
+    assert bench_ab_rule_allows_profile(r_osx_arm, "darwin", "arm64")
+    assert !bench_ab_rule_allows_profile(r_osx_arm, "darwin", "x64")
+    assert bench_ab_rule_allows_profile(r_osx, "darwin", "arm64")
+    assert bench_ab_rule_allows_profile(r_win_x64, "win32", "x64")
+    assert !bench_ab_rule_allows_profile(r_win_x64, "win32", "arm64")
+    assert bench_ab_rule_allows_profile(r_win_arm, "win32", "arm64")
+
+    // Trial env: ALSOFT_DRIVERS=null always, SHIM_MCCOMPAT on Windows unless --no-dgpu or preset.
+    let w_env: Vec<BenchAbEnvEntry> = bench_ab_build_trial_env(Vec.new<BenchAbEnvEntry>(), "win32", false)
+    assert bab_env_get(w_env, "ALSOFT_DRIVERS") == .Some("null")
+    assert bab_env_get(w_env, "MARROW_BENCH_AB") == .Some("1")
+    assert bab_env_get(w_env, "SHIM_MCCOMPAT") == .Some(WINDOWS_DGPU_SHIM_MCCOMPAT)
+    let w_nodgpu: Vec<BenchAbEnvEntry> = bench_ab_build_trial_env(Vec.new<BenchAbEnvEntry>(), "win32", true)
+    assert bab_env_get(w_nodgpu, "SHIM_MCCOMPAT") is .None
+    let w_custom: Vec<BenchAbEnvEntry> = bench_ab_build_trial_env([BenchAbEnvEntry { key: "SHIM_MCCOMPAT", value: "0x123" }], "win32", false)
+    assert bab_env_get(w_custom, "SHIM_MCCOMPAT") == .Some("0x123")
+    let w_empty_ci: Vec<BenchAbEnvEntry> = bench_ab_build_trial_env([BenchAbEnvEntry { key: "shim_mccompat", value: "" }], "win32", false)
+    assert bab_env_get(w_empty_ci, "shim_mccompat") == .Some(WINDOWS_DGPU_SHIM_MCCOMPAT)
+    let m_env: Vec<BenchAbEnvEntry> = bench_ab_build_trial_env(Vec.new<BenchAbEnvEntry>(), "darwin", false)
+    assert bab_env_get(m_env, "SHIM_MCCOMPAT") is .None
+
+    // options.txt and marrow.bcfg.
+    let opt21: str = bench_ab_render_options_txt(BenchAbMcVersion.V1_21_1, 1920u32, 1080u32, false, 12u32, 12u32)
+    assert opt21.contains("version:3955\n")
+    assert opt21.contains("onboardAccessibility:false\n")
+    assert opt21.contains("inactivityFpsLimit:\"minimized\"\n")
+    assert opt21.contains("soundCategory_master:0.0\n")
+    assert opt21.contains("tutorialStep:none\n")
+    assert opt21.contains("narrator:0\n")
+    let opt26: str = bench_ab_render_options_txt(BenchAbMcVersion.V26_1_2, 1920u32, 1080u32, true, 12u32, 12u32)
+    assert opt26.contains("version:4790\n") && opt26.contains("fullscreen:true\n")
+    let opt17: str = bench_ab_render_options_txt(BenchAbMcVersion.V1_7_10, 1280u32, 720u32, false, 10u32, 10u32)
+    assert !opt17.contains("version:")
+    assert !opt17.contains("onboardAccessibility")
+
+    assert bench_ab_resolve_pack_index(.Some("Complementary Reimagined")) == .Ok(1u32)
+    assert bench_ab_resolve_pack_index(.Some("bsl")) == .Ok(3u32)
+    assert bench_ab_resolve_pack_index(.Some("MakeUp Ultra Fast")) == .Ok(7u32)
+    assert bench_ab_resolve_pack_index(.Some("off")) == .Ok(0u32)
+    assert bench_ab_resolve_pack_index(.Some("unknown-pack")) is .Err
+    match bench_ab_render_marrow_bcfg(BenchAbBcfgOptions { perf_enabled: true, bloodstream_enabled: false, shader_pack: .Some("BSL") }) {
+        .Ok(s) => assert s.contains("active_pack=0\n") && s.contains("marrow.perf.enabled=true\n"),
+        .Err(_) => assert false,
+    }
+    match bench_ab_render_marrow_bcfg(BenchAbBcfgOptions { perf_enabled: true, bloodstream_enabled: true, shader_pack: .Some("BSL") }) {
+        .Ok(s) => assert s.contains("active_pack=3\n") && s.contains("bloodstream.enabled=true\n"),
+        .Err(_) => assert false,
+    }
+
+    // Path safety and mod isolation.
+    assert bench_ab_assert_safe_game_dir("/tmp/ab/run/t0", "/tmp/ab", ["/opt/prism"], "darwin") is .Ok
+    assert bench_ab_assert_safe_game_dir("/tmp/ab", "/tmp/ab", Vec.new<str>(), "darwin") is .Err
+    assert bench_ab_assert_safe_game_dir("/tmp/other/t0", "/tmp/ab", Vec.new<str>(), "darwin") is .Err
+    assert bench_ab_assert_safe_game_dir("/tmp/ab/../other/t0", "/tmp/ab", Vec.new<str>(), "darwin") is .Err
+    assert bench_ab_assert_safe_game_dir("/", "/", Vec.new<str>(), "darwin") is .Err
+    assert bench_ab_assert_safe_game_dir("C:\\", "C:\\", Vec.new<str>(), "win32") is .Err
+    assert bench_ab_assert_safe_game_dir("/tmp/ab/prism/t0", "/tmp/ab", ["/tmp/ab/prism"], "darwin") is .Err
+    assert bench_ab_assert_safe_world_name("blood_bench_1_7_10") is .Ok
+    assert bench_ab_assert_safe_world_name("../evil") is .Err
+    assert bench_ab_assert_safe_world_name("") is .Err
+    assert bench_ab_assert_no_forbidden_mods(BenchAbArm.D, ["sodium-neoforge-0.6.13+mc1.21.1.jar"]) is .Ok
+    assert bench_ab_assert_no_forbidden_mods(BenchAbArm.D, ["iris-neoforge-1.8.12+mc1.21.1.jar"]) is .Err
+    assert bench_ab_assert_no_forbidden_mods(BenchAbArm.H, ["DistantHorizons-2.0.jar"]) is .Err
+    assert bench_ab_assert_no_forbidden_mods(BenchAbArm.J, ["gtnh-unimixins-all-0.3.1.jar"]) is .Err
+
+    // Full 11 x 3 dry-run matrix + Retina scale + temp Prism native-only lib & shaderpack staging.
+    provide { std.sys.SystemFs, std.sys.SystemEnv, sys.SysC } {
+        let machines: Vec<BenchAbMachine> = bench_ab_all_machines()
+        let arms: Vec<BenchAbArm> = bench_ab_all_arms()
+        let mi: u64 = 0u64
+        while mi < machines.len() {
+            let ai: u64 = 0u64
+            while ai < arms.len() {
+                match bench_ab_build_launch_plan(bab_test_default_plan_opts(machines[mi], arms[ai])) {
+                    .Ok(p) => {
+                        if machines[mi] == BenchAbMachine.Air {
+                            assert p.display_scale == 2u32 && p.logical_width == 960u32 && p.logical_height == 540u32
+                            assert p.cooldown_sec == 180u32
+                            assert bab_env_get(p.env, "SHIM_MCCOMPAT") is .None
+                            assert bab_test_arg_after(p.game_args, "--width") == .Some("960")
+                            assert bab_test_arg_after(p.game_args, "--height") == .Some("540")
+                        } else {
+                            assert p.display_scale == 1u32 && p.logical_width == 1920u32 && p.logical_height == 1080u32
+                            assert p.cooldown_sec == 0u32
+                            assert bab_env_get(p.env, "SHIM_MCCOMPAT") == .Some(WINDOWS_DGPU_SHIM_MCCOMPAT)
+                        }
+                        if arms[ai] == BenchAbArm.D || arms[ai] == BenchAbArm.F {
+                            assert p.fml_toml == .Some("earlyWindowControl = false\n")
+                        } else {
+                            assert p.fml_toml is .None
+                        }
+                    },
+                    .Err(_) => assert false,
+                }
+                ai += 1u64
+            }
+            mi += 1u64
+        }
+
+        // Synthetic local PrismLauncher test for 1.7.10 native-only classifier + shaderpack staging.
+        let scratch: str = pjoin(std.sys.temp_dir(), "marrow-bab-unit-prism-${sys.SysC.msys_pid()}")
+        fs_remove_tree_quiet(scratch)
+        defer fs_remove_tree_quiet(scratch)
+        let sp_dir: str = pjoin(scratch, "shaderpacks")
+        let gd: str = pjoin(scratch, "tmp/gd")
+        let pk_stub: [u8; 4] = [0x50u8, 0x4Bu8, 0x05u8, 0x06u8]
+        assert fs_write_bytes(pjoin(sp_dir, "BSL_v10.1.1.zip"), pk_stub)
+        match bench_ab_stage_shader_pack(BenchAbArm.F, .Some("BSL_v10.1.1.zip"), sp_dir, gd) {
+            .Ok(sr) => assert sr.staged is .Some(_) && sr.warning is .None && fs_exists(pjoin(gd, "shaderpacks/BSL_v10.1.1.zip")),
+            .Err(_) => assert false,
+        }
+        match bench_ab_stage_shader_pack(BenchAbArm.F, .Some("Missing.zip"), sp_dir, gd) {
+            .Ok(sr) => assert sr.staged is .None && sr.warning is .Some(_),
+            .Err(_) => assert false,
+        }
+
+        // 1.7.10 native-only classifier library (22-byte empty artifact without path) must not count as missing.
+        let prism: str = pjoin(scratch, "prism")
+        let jar_rel: str = "org/lwjgl/lwjgl/lwjgl/2.9.4-nightly-20150209/lwjgl-2.9.4-nightly-20150209.jar"
+        let nat_rel: str = "org/lwjgl/lwjgl/lwjgl-platform/2.9.4-nightly-20150209/lwjgl-platform-2.9.4-nightly-20150209-natives-windows.jar"
+        let mc_rel: str = "com/mojang/minecraft/1.7.10/minecraft-1.7.10-client.jar"
+        assert fs_write_text(pjoin(prism, "libraries/${jar_rel}"), "jar")
+        assert fs_write_text(pjoin(prism, "libraries/${nat_rel}"), "nat")
+        assert fs_write_text(pjoin(prism, "libraries/${mc_rel}"), "mc")
+        let lwjgl_meta: str = "{\"libraries\":[{\"name\":\"org.lwjgl.lwjgl:lwjgl:2.9.4-nightly-20150209\",\"downloads\":{\"artifact\":{\"path\":\"${jar_rel}\"}}},{\"name\":\"org.lwjgl.lwjgl:lwjgl-platform:2.9.4-nightly-20150209\",\"natives\":{\"windows\":\"natives-windows\"},\"downloads\":{\"artifact\":{\"size\":22},\"classifiers\":{\"natives-windows\":{\"path\":\"${nat_rel}\"}}}}]}"
+        let mc_meta: str = "{\"mainClass\":\"net.minecraft.client.main.Main\",\"assetIndex\":{\"id\":\"1.7.10\"},\"mainJar\":{\"name\":\"com.mojang:minecraft:1.7.10\",\"downloads\":{\"artifact\":{\"path\":\"${mc_rel}\"}}}}"
+        assert fs_write_text(pjoin(prism, "meta/org.lwjgl/2.9.4-nightly-20150209.json"), lwjgl_meta)
+        assert fs_write_text(pjoin(prism, "meta/net.minecraft/1.7.10.json"), mc_meta)
+        if is_win() {
+            let po: BenchAbPlanOptions = bab_test_default_plan_opts(BenchAbMachine.Adais, BenchAbArm.I)
+            po.prism_root = .Some(prism.clone())
+            po.temp_root = .Some(pjoin(scratch, "ab-tmp"))
+            match bench_ab_build_launch_plan(po) {
+                .Ok(p) => assert !p.remote_plan && p.missing_jars.len() == 0u64 && p.native_jars.len() == 1u64,
+                .Err(_) => assert false,
+            }
+        }
+    }
+}
+
+test "bench_ab_runtime_pairing_and_mismatch_warnings" {
+    let ad: [BenchAbArm; 2] = [BenchAbArm.A, BenchAbArm.D]
+    let p_ad: BenchAbPairedOverrides = bench_ab_resolve_paired_runtime_overrides(ad, BenchAbRuntimeAvail { has_java21: true, has_lwjgl333: true, explicit_java: false })
+    assert p_ad.overrides.len() == 1u64
+    assert p_ad.overrides[0u64].arm == BenchAbArm.A
+    assert p_ad.overrides[0u64].java_slot == .Some(BenchAbJavaSlot.Java21)
+    assert p_ad.overrides[0u64].lwjgl_version == .Some("3.3.3")
+    assert p_ad.notes.len() >= 1u64
+
+    let abcd: [BenchAbArm; 4] = [BenchAbArm.A, BenchAbArm.B, BenchAbArm.C, BenchAbArm.D]
+    let p_abcd: BenchAbPairedOverrides = bench_ab_resolve_paired_runtime_overrides(abcd, BenchAbRuntimeAvail { has_java21: true, has_lwjgl333: true, explicit_java: false })
+    assert p_abcd.overrides.len() == 0u64
+
+    let p_exp: BenchAbPairedOverrides = bench_ab_resolve_paired_runtime_overrides(ad, BenchAbRuntimeAvail { has_java21: true, has_lwjgl333: true, explicit_java: true })
+    assert p_exp.overrides.len() == 1u64
+    assert p_exp.overrides[0u64].java_slot is .None
+    assert p_exp.overrides[0u64].lwjgl_version == .Some("3.3.3")
+
+    let p_miss: BenchAbPairedOverrides = bench_ab_resolve_paired_runtime_overrides(ad, BenchAbRuntimeAvail { has_java21: false, has_lwjgl333: false, explicit_java: false })
+    assert p_miss.overrides.len() == 0u64 && p_miss.notes.len() == 2u64
+
+    // Mismatch detection.
+    let e_a: BenchAbArmEntry = bab_test_make_arm_entry(BenchAbArm.A, BenchAbMachine.Air, "complete", "25.0.1", "3.4.1")
+    let e_d: BenchAbArmEntry = bab_test_make_arm_entry(BenchAbArm.D, BenchAbMachine.Air, "complete", "21.0.5", "3.3.3")
+    let warns: Vec<str> = bench_ab_detect_runtime_mismatches([move e_a, move e_d])
+    assert warns.len() == 1u64
+    assert warns[0u64].contains("Runtime mismatch on 1.21.1 (air)")
+    assert warns[0u64].contains("Java differs")
+    assert warns[0u64].contains("LWJGL differs")
+
+    let e_a2: BenchAbArmEntry = bab_test_make_arm_entry(BenchAbArm.A, BenchAbMachine.Air, "complete", "21.0.5", "3.3.3")
+    let e_d2: BenchAbArmEntry = bab_test_make_arm_entry(BenchAbArm.D, BenchAbMachine.Air, "complete", "21.0.5", "3.3.3")
+    assert bench_ab_detect_runtime_mismatches([move e_a2, move e_d2]).len() == 0u64
+
+    // Different machines should not trigger a mismatch.
+    let e_a3: BenchAbArmEntry = bab_test_make_arm_entry(BenchAbArm.A, BenchAbMachine.Adais, "complete", "25.0.1", "3.4.1")
+    let e_d3: BenchAbArmEntry = bab_test_make_arm_entry(BenchAbArm.D, BenchAbMachine.Blade, "complete", "21.0.5", "3.3.3")
+    assert bench_ab_detect_runtime_mismatches([move e_a3, move e_d3]).len() == 0u64
+}
+
+test "bench_ab_stats_and_median_math" {
+    let empty: [f64; 0] = []
+    assert bench_ab_nearest_rank(empty, 50.0f64) is .Err
+    assert bench_ab_median_of(empty) is .Err
+    assert bench_ab_compute_frame_stats(empty) is .Err
+    let bad_delta: [f64; 1] = [0.0f64]
+    assert bench_ab_compute_frame_stats(bad_delta) is .Err
+
+    let odd: [f64; 5] = [50.0f64, 10.0f64, 30.0f64, 20.0f64, 40.0f64]
+    match bench_ab_median_of(odd) {
+        .Ok(m) => assert bab_test_close(m, 30.0f64, 1.0e-12f64),
+        .Err(_) => assert false,
+    }
+    let even: [f64; 4] = [40.0f64, 10.0f64, 30.0f64, 20.0f64]
+    match bench_ab_median_of(even) {
+        .Ok(m) => assert bab_test_close(m, 25.0f64, 1.0e-12f64),
+        .Err(_) => assert false,
+    }
+    let sorted100: Vec<f64> = Vec.with_capacity<f64>(100u64)
+    let i: u64 = 1u64
+    while i <= 100u64 {
+        sorted100.push((i.to_f64()) * 1000000.0f64)
+        i += 1u64
+    }
+    match bench_ab_compute_frame_stats(sorted100.view_of()) {
+        .Ok(st) => {
+            assert st.count == 100u64
+            assert bab_test_close(st.p1_ms, 1.0f64, 1.0e-12f64)
+            assert bab_test_close(st.p5_ms, 5.0f64, 1.0e-12f64)
+            assert bab_test_close(st.p50_ms, 50.0f64, 1.0e-12f64)
+            assert bab_test_close(st.p95_ms, 95.0f64, 1.0e-12f64)
+            assert bab_test_close(st.p99_ms, 99.0f64, 1.0e-12f64)
+            assert bab_test_close(st.median_fps, 20.0f64, 1.0e-12f64)
+            assert bab_test_close(st.p1_low_fps, 1000.0f64 / 99.0f64, 1.0e-9f64)
+        },
+        .Err(_) => assert false,
+    }
+
+    let t1: BenchAbTrialRecord = bab_test_make_trial("ok", 100.0f64, 10.0f64, .Some(true), "25", "3.4.1")
+    let t2: BenchAbTrialRecord = bab_test_make_trial("ok", 120.0f64, 8.0f64, .Some(true), "25", "3.4.1")
+    let t3: BenchAbTrialRecord = bab_test_make_trial("error", 999.0f64, 1.0f64, .Some(false), "25", "3.4.1")
+    let med: BenchAbMedianMetrics = bench_ab_aggregate_trials([move t1, move t2, move t3], true)
+    assert med.avg_fps == .Some(110.0f64)
+    assert med.p50_ms == .Some(9.0f64)
+    assert med.native_active == .Some(true)
+}
+
+test "bench_ab_png_rgb_vs_rgba_mae_diff" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir: str = pjoin(std.sys.temp_dir(), "marrow-bab-png-unit-tmp")
+        fs_remove_tree_quiet(dir)
+        defer fs_remove_tree_quiet(dir)
+
+        let px_a0: Vec<u8> = [
+            10u8, 20u8, 30u8, 0u8,
+            40u8, 50u8, 60u8, 0u8,
+            70u8, 80u8, 90u8, 0u8,
+            100u8, 110u8, 120u8, 0u8,
+        ]
+        let px_a255: Vec<u8> = [
+            10u8, 20u8, 30u8, 255u8,
+            40u8, 50u8, 60u8, 255u8,
+            70u8, 80u8, 90u8, 255u8,
+            100u8, 110u8, 120u8, 255u8,
+        ]
+        let px_rgb10: Vec<u8> = [
+            20u8, 20u8, 30u8, 255u8,
+            40u8, 50u8, 60u8, 255u8,
+            70u8, 80u8, 90u8, 255u8,
+            100u8, 110u8, 120u8, 255u8,
+        ]
+        let px_small: Vec<u8> = [1u8, 2u8, 3u8, 255u8]
+
+        let p_a0: str = pjoin(dir, "a0.png")
+        let p_a255: str = pjoin(dir, "a255.png")
+        let p_rgb10: str = pjoin(dir, "rgb10.png")
+        let p_small: str = pjoin(dir, "small.png")
+        assert fs_write_bytes(p_a0, image.encode_png_rgba8(2u32, 2u32, px_a0.view_of(), false).view_of())
+        assert fs_write_bytes(p_a255, image.encode_png_rgba8(2u32, 2u32, px_a255.view_of(), false).view_of())
+        assert fs_write_bytes(p_rgb10, image.encode_png_rgba8(2u32, 2u32, px_rgb10.view_of(), false).view_of())
+        assert fs_write_bytes(p_small, image.encode_png_rgba8(1u32, 1u32, px_small.view_of(), false).view_of())
+
+        // alpha=0 vs alpha=255: RGB MAE must be 0.0, RGBA MAE must be 0.25.
+        match bench_ab_compare_png_files(p_a0, p_a255, .Some(dir.clone())) {
+            .Ok(d) => {
+                assert !d.dimension_mismatch
+                assert bab_test_close(d.rgb_mae, 0.0f64, 1.0e-12f64)
+                assert bab_test_close(d.rgba_mae, 0.25f64, 1.0e-12f64)
+                assert bab_test_close(d.mae, 0.25f64, 1.0e-12f64)
+            },
+            .Err(_) => assert false,
+        }
+        // Single RGB channel delta +10 on 2x2 image.
+        match bench_ab_compare_png_files(p_a255, p_rgb10, .Some(dir.clone())) {
+            .Ok(d) => {
+                assert !d.dimension_mismatch
+                assert bab_test_close(d.rgb_mae, 10.0f64 / (4.0f64 * 3.0f64 * 255.0f64), 1.0e-12f64)
+                assert bab_test_close(d.rgba_mae, 10.0f64 / (4.0f64 * 4.0f64 * 255.0f64), 1.0e-12f64)
+            },
+            .Err(_) => assert false,
+        }
+        // Dimension mismatch returns 1.0.
+        match bench_ab_compare_png_files(p_a0, p_small, .Some(dir.clone())) {
+            .Ok(d) => assert d.dimension_mismatch && d.rgb_mae == 1.0f64 && d.rgba_mae == 1.0f64,
+            .Err(_) => assert false,
+        }
+        // Confinement rejects paths outside allowed_root.
+        let sub: str = pjoin(dir, "sub")
+        assert fs_mkdir_all(sub)
+        assert bench_ab_compare_png_files(p_a0, p_a255, .Some(sub.clone())) is .Err
+    }
+}
+
+test "bench_ab_conflicting_process_scanner" {
+    let targets: [str; 23] = [
+        "java", "javaw", "minecraft", "blood", "cargo", "rustc", "rustup",
+        "cl", "clang", "clang-cl", "gcc", "lld", "lld-link", "link",
+        "msbuild", "ninja", "cmake", "javac", "cc1", "ld", "bun", "node", "ffmpeg",
+    ]
+    let i: u64 = 0u64
+    while i < 23u64 {
+        let name: str = targets[i]
+        let up: str = bab_upper(name)
+        assert bench_ab_is_conflicting_process(name)
+        assert bench_ab_is_conflicting_process(up)
+        assert bench_ab_is_conflicting_process("${name}.exe")
+        assert bench_ab_is_conflicting_process("${up}.EXE")
+        i += 1u64
+    }
+    let entries: [BenchAbProcEntry; 8] = [
+        BenchAbProcEntry { name: "C:\\toolchain\\bin\\RUSTC.EXE", pid: 10u64 },
+        BenchAbProcEntry { name: "/usr/bin/clang-cl", pid: 11u64 },
+        BenchAbProcEntry { name: "cargo.exe", pid: 99u64 },
+        BenchAbProcEntry { name: "bun.exe", pid: 12u64 },
+        BenchAbProcEntry { name: "ffmpeg.exe", pid: 16u64 },
+        BenchAbProcEntry { name: "explorer.exe", pid: 13u64 },
+        BenchAbProcEntry { name: "linker.exe", pid: 14u64 },
+        BenchAbProcEntry { name: "clippy", pid: 15u64 },
+    ]
+    let hits: Vec<str> = bench_ab_find_conflicting_processes(entries, 99u64)
+    assert hits.len() == 4u64
+    assert hits[0u64] == "C:\\toolchain\\bin\\RUSTC.EXE (pid 10)"
+    assert hits[1u64] == "/usr/bin/clang-cl (pid 11)"
+    assert hits[2u64] == "bun.exe (pid 12)"
+    assert hits[3u64] == "ffmpeg.exe (pid 16)"
+}
+
+test "bench_ab_receipt_validation_and_cli_smoke" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let init: BenchAbReceipt = bench_ab_build_initial_receipt("5eef7cf", "2026-12-22T00:00:00Z")
+        let init_json: str = bench_ab_format_receipt_json(init)
+        assert bab_test_is_valid_json(init_json)
+        let init_errs: Vec<str> = validate_bench_receipt(init_json)
+        assert init_errs.len() == 0u64
+
+        // Valid complete receipt with 1 run per cell and Marrow Arm C native_active=true.
+        let e_c: BenchAbArmEntry = bab_test_make_arm_entry(BenchAbArm.C, BenchAbMachine.Adais, "complete", "25.0.1", "3.4.1")
+        let comp: BenchAbReceipt = BenchAbReceipt {
+            schema_version: BENCH_AB_SCHEMA_VERSION
+            generated_at: "2026-12-22T01:00:00Z"
+            repo_head: "abcdef1"
+            repo_dirty: false
+            status: "complete"
+            notes: Vec.new<str>()
+            protocol: BenchAbProtocol {
+                world: "blood_bench"
+                cam_x: 16.5f64, cam_y: 84.0f64, cam_z: -95.5f64, cam_yaw: -88.0f64, cam_pitch: 5.0f64
+                world_time_ticks: 4500u32
+                render_distance: 12u32, simulation_distance: 12u32
+                warmup_frames: 120u32, measured_frames: 300u32
+                runs_per_cell: 1u32
+                interleaved: true, audio_driver: "null", hide_hud: true, hide_hand: true
+                heap_mb: 4096u32, gc: "g1"
+            }
+            host: BenchAbHostInfo {
+                machine: "adais"
+                os: .Some("Windows 11 x86_64")
+                gpu: .Some("NVIDIA GeForce RTX 5070 Ti")
+                gl_version: .Some("4.6.0 NVIDIA 617.42")
+                java_version: .Some("25.0.1")
+                cpu: .None, logical_cores: .None, memory_mb: .Some(65536u64)
+                blood_version: .None, fanless: .Some(false), cooldown_sec: .Some(0u32), probed: true
+            }
+            hosts: Vec.new<BenchAbHostInfo>()
+            arms: [move e_c]
+        }
+        let comp_json: str = bench_ab_format_receipt_json(comp)
+        assert validate_bench_receipt(comp_json).len() == 0u64
+
+        // Zero-fabrication and schema guards.
+        assert validate_bench_receipt("[]").len() > 0u64
+        assert validate_bench_receipt(bab_replace_str(init_json, "marrow.ab_receipt/1", "marrow.receipt/1")).len() > 0u64
+        assert validate_bench_receipt(bab_replace_str(init_json, "\"avg_fps\": null", "\"avg_fps\": 120.0")).len() > 0u64
+        assert validate_bench_receipt(bab_replace_str(comp_json, "\"audio_driver\": \"null\"", "\"audio_driver\": \"wasapi\"")).len() > 0u64
+        assert validate_bench_receipt(bab_replace_str(comp_json, "\"native_active\": true", "\"native_active\": false")).len() > 0u64
+        assert validate_bench_receipt(bab_replace_str(comp_json, "\"actual_gl_res\": \"1920x1080\"", "\"actual_gl_res\": \"1280x720\"")).len() > 0u64
+        assert validate_bench_receipt(bab_replace_str(comp_json, "\"runs_per_cell\": 1", "\"runs_per_cell\": 3")).len() > 0u64
+        assert validate_bench_receipt(bab_replace_str(comp_json, "\"verify_png_written\": true", "\"verify_png_written\": \"yes\"")).len() > 0u64
+
+        // Check committed vessel_ab_parity.json validates cleanly if running from repo root.
+        match fs_read_text("tests/bench/receipts/vessel_ab_parity.json") {
+            .Some(raw) => assert validate_bench_receipt(raw).len() == 0u64,
+            .None => (),
+        }
+
+        // Strict-wiring self-check on both new files (0 violations).
+        let violations: Vec<WiringViolation> = Vec.new<WiringViolation>()
+        match fs_read_text("cli/cmd_bench_ab.blood") {
+            .Some(src) => scan_strict_wiring_blood("cli/cmd_bench_ab.blood", src, mut violations),
+            .None => assert false,
+        }
+        match fs_read_text("cli/cmd_bench_ab_tests.blood") {
+            .Some(src) => scan_strict_wiring_blood("cli/cmd_bench_ab_tests.blood", src, mut violations),
+            .None => assert false,
+        }
+        assert violations.len() == 0u64
+    }
+
+    // End-to-end cmd_bench_ab CLI dispatch with captured stdout.
+    let cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+    defer std.sync.Shared.release_mutex(move cap)
+    provide {
+        BabCaptureStdio(cap),
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemClock,
+        std.sys.SystemProcess,
+        sys.SysC,
+    } {
+        assert cmd_bench_ab(["bench-ab", "--help"]) == 0i32
+        assert bab_test_take(cap).contains("marrow bench-ab --list-arms")
+
+        assert cmd_bench_ab(["bench-ab", "--list-arms", "--json"]) == 0i32
+        let list_out: str = bab_test_take(cap)
+        assert bab_test_is_valid_json(list_out) && list_out.contains("neoforge-21.1.250") && list_out.contains("BLK-009")
+
+        assert cmd_bench_ab(["bench-ab", "--dry-run", "--arm", "D", "--machine", "air", "--json"]) == 0i32
+        let dry_out: str = bab_test_take(cap)
+        assert bab_test_is_valid_json(dry_out) && dry_out.contains("\"displayScale\": 2") && dry_out.contains("\"logicalWidth\": 960") && dry_out.contains("earlyWindowControl = false")
+
+        assert cmd_bench_ab(["bench-ab", "--dry-run", "--arm", "Z"]) == 2i32
+        assert cmd_bench_ab(["bench-ab", "--run", "--arms", "A", "--out", "../bad.json"]) == 2i32
+        assert cmd_bench_ab(["bench-ab", "--summarize", "nonexistent_receipt_xyz.json"]) == 2i32
+
+        let tmp_dir: str = pjoin(std.sys.temp_dir(), "marrow-bab-cli-smoke-tmp")
+        fs_remove_tree_quiet(tmp_dir)
+        defer fs_remove_tree_quiet(tmp_dir)
+        let rec_path: str = pjoin(tmp_dir, "init.json")
+        let init_r: BenchAbReceipt = bench_ab_build_initial_receipt("5eef7cf", "2026-12-22T00:00:00Z")
+        assert fs_write_text(rec_path, bench_ab_format_receipt_json(init_r))
+        assert cmd_bench_ab(["bench-ab", "--summarize", rec_path.clone()]) == 0i32
+        let sum_out: str = bab_test_take(cap)
+        assert sum_out.contains("# Marrow A/B Performance Parity Summary") && sum_out.contains("Minecraft 1.21.1")
+        // Refuse overwrite without --force.
+        assert cmd_bench_ab(["bench-ab", "--run", "--arms", "A", "--machine", "adais", "--out", rec_path.clone()]) == 2i32
+
+        // --init-receipt prints a valid pending template and refuses overwrite without --force.
+        assert cmd_bench_ab(["bench-ab", "--init-receipt"]) == 0i32
+        let init_cli_out: str = bab_test_take(cap)
+        assert validate_bench_receipt(init_cli_out).len() == 0u64
+        assert cmd_bench_ab(["bench-ab", "--init-receipt", "--out", rec_path]) == 2i32
+
+        // Live --check-idle --sample-ms 60 --json emits exact schema matching bench_ab.ts.
+        assert cmd_bench_ab(["bench-ab", "--check-idle", "--sample-ms", "60", "--max-cpu", "100", "--max-gpu", "100", "--json"]) == 0i32
+        let idle_out: str = bab_test_take(cap)
+        assert bab_test_is_valid_json(idle_out)
+        assert idle_out.contains("\"sample_ms\": 60")
+        assert idle_out.contains("\"cpu_busy_pct\":")
+        assert idle_out.contains("\"ram_total_mb\":")
+        assert idle_out.contains("\"ram_used_pct\":")
+        assert idle_out.contains("\"gpu_util_pct\":")
+        assert idle_out.contains("\"thermal_pressure\":")
+        assert idle_out.contains("\"conflicting_processes\":")
+        assert idle_out.contains("\"warnings\":")
+        assert idle_out.contains("\"ok\":")
+
+        // Strict mode with max-cpu=0 returns 0 or 1 cleanly depending on live host CPU.
+        let strict_rc: i32 = cmd_bench_ab(["bench-ab", "--check-idle", "--strict", "--sample-ms", "50", "--max-cpu", "0", "--json"])
+        let strict_out: str = bab_test_take(cap)
+        assert strict_rc == 0i32 || strict_rc == 1i32
+        if strict_out.contains("\"ok\": false") {
+            assert strict_rc == 1i32
+        } else {
+            assert strict_rc == 0i32
+        }
+    }
+}

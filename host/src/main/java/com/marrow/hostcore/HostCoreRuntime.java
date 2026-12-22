@@ -322,6 +322,14 @@ public final class HostCoreRuntime {
     private boolean hasDefaultFontJsonHash;
     private long lastDefaultFontJsonHash;
     private String lastMcJarPathSent;
+    private final Object vcatPublishLock = new Object();
+    private boolean hasPublishedVcat;
+    private int lastVcatEntryCount;
+    private long lastVcatHash;
+    private final Object portBusLock = new Object();
+    private volatile VanillaPortBusBridge portBusBridge;
+    private volatile SymbolTable portBusBoundSymbols;
+    private volatile ClassLoader portBusBoundLoader;
 
     private volatile int activeScreenPlayer;
     private volatile int activeScreenId;
@@ -793,8 +801,12 @@ public final class HostCoreRuntime {
                 + " clots=" + mountedClotCount
                 + " hooks=0x" + Long.toHexString(activeHooksMask)
         );
-        if (!dedicatedServer && glLoaderAddr != 0L) {
-            streamMinecraftFontsFromContext(this.lastClientInstance, true);
+        Object initClient = this.lastClientInstance;
+        if (!dedicatedServer && (glLoaderAddr != 0L || initClient != null)) {
+            if (initClient != null) {
+                this.mcFontsAttemptedWithClient = true;
+            }
+            streamMinecraftFontsFromContext(initClient, true);
         }
         return true;
     }
@@ -892,7 +904,67 @@ public final class HostCoreRuntime {
         this.lastClientInstance = mc;
         if (mc != null && !dedicatedServer && initialized && backend.isBound() && !shutdownDone) {
             this.mcFontsAttemptedWithClient = true;
-            streamMinecraftFontsFromContext(mc, lastInitGlLoaderAddr != 0L);
+            streamMinecraftFontsFromContext(mc, shouldLogMissingAsciiFont(mc));
+        }
+    }
+
+    private boolean shouldLogMissingAsciiFont(Object mc) {
+        return !dedicatedServer && (lastInitGlLoaderAddr != 0L || mc != null || this.lastClientInstance != null);
+    }
+
+    private static ClassLoader resolveClientClassLoader(Object mc) {
+        if (mc != null && mc.getClass().getClassLoader() != null) {
+            return mc.getClass().getClassLoader();
+        }
+        return resolveDefaultSoundClassLoader();
+    }
+
+    /**
+     * Collects the live vanilla item and fluid registry catalog, encodes it as lowercase hex
+     * {@code VCAT} v1, and publishes it under {@link VanillaRegistryCatalog#CONFIG_KEY_VCAT_HEX}
+     * via {@code backend.setConfig}. Deduplicated by {@code entryCount} and {@link Xxh64} so
+     * unchanged repeat calls skip hex encoding and backend writes. Safe when {@code backend} is
+     * {@code null}, unbound, or already shut down.
+     *
+     * @return number of catalog entries published on this call, or {@code 0} when empty, skipped,
+     *         or deduplicated.
+     */
+    public int publishVanillaCatalog(int mcVersion, SymbolTable syms, ClassLoader loader) {
+        NativeBackend b = this.backend;
+        if (b == null || !b.isBound() || shutdownDone) {
+            return 0;
+        }
+        List<VanillaRegistryCatalog.CatalogEntry> entries =
+            VanillaRegistryCatalog.collectFromRegistries(mcVersion, syms, loader, diagRing);
+        if (entries == null || entries.isEmpty()) {
+            return 0;
+        }
+        byte[] encoded = VanillaRegistryCatalog.encode(entries);
+        int count = entries.size();
+        long hash = Xxh64.hash(encoded, 0, encoded.length, 0L);
+        synchronized (vcatPublishLock) {
+            if (shutdownDone || !b.isBound()) {
+                return 0;
+            }
+            if (hasPublishedVcat && lastVcatEntryCount == count && lastVcatHash == hash) {
+                return 0;
+            }
+            String hex = VanillaRegistryCatalog.encodeHex(encoded);
+            int rc = b.setConfig(0L, VanillaRegistryCatalog.CONFIG_KEY_VCAT_HEX, hex);
+            if (rc == 0) {
+                hasPublishedVcat = true;
+                lastVcatEntryCount = count;
+                lastVcatHash = hash;
+                return count;
+            }
+            if (rc < 0) {
+                diagRing.warn(
+                    "VCAT_CONFIG_REJECTED",
+                    "setConfig rejected key='" + VanillaRegistryCatalog.CONFIG_KEY_VCAT_HEX
+                        + "' entries=" + count + " bytes=" + encoded.length + " rc=" + rc
+                );
+            }
+            return 0;
         }
     }
 
@@ -942,14 +1014,12 @@ public final class HostCoreRuntime {
      * @return number of config entries uploaded on this call
      */
     public int streamMinecraftFonts(ClassLoader loader, Object resourceManager, Path mcJarPath) {
-        return streamMinecraftFontsInternal(loader, resourceManager, mcJarPath, !dedicatedServer && lastInitGlLoaderAddr != 0L);
+        return streamMinecraftFontsInternal(loader, resourceManager, mcJarPath, shouldLogMissingAsciiFont(null));
     }
 
     private int streamMinecraftFontsFromContext(Object mc, boolean logMissingAscii) {
         Object mcRef = mc != null ? mc : this.lastClientInstance;
-        ClassLoader cl = mcRef != null && mcRef.getClass().getClassLoader() != null
-            ? mcRef.getClass().getClassLoader()
-            : resolveDefaultSoundClassLoader();
+        ClassLoader cl = resolveClientClassLoader(mcRef);
         Object rm = mcRef != null ? resolveClientResourceManager(mcRef, cl) : null;
         Path jar = discoverMcJarPath(cl, mcRef);
         return streamMinecraftFontsInternal(cl, rm, jar, logMissingAscii && !dedicatedServer);
@@ -983,13 +1053,29 @@ public final class HostCoreRuntime {
                         );
                     }
                 }
-            } else if (logMissingAscii && !hasAsciiFontHash) {
-                diagRing.error(
-                    "MC_FONT_MISSING",
-                    "Failed to load " + FONT_ASCII_FULL_PATH
-                        + " from resourceManager, ClassLoader, or mcJarPath=" + resolvedJar
-                        + "; UI will fall back to built-in bitmap font"
-                );
+            } else {
+                boolean wasLoaded = hasAsciiFontHash;
+                if (wasLoaded) {
+                    hasAsciiFontHash = false;
+                    lastAsciiFontHash = 0L;
+                    if (clearFontConfigKey(CFG_MC_FONT_ASCII_HEX)) {
+                        sent++;
+                    }
+                }
+                if (logMissingAscii || wasLoaded) {
+                    String msg = (wasLoaded ? "Previously loaded " : "Failed to load ")
+                        + FONT_ASCII_FULL_PATH
+                        + (wasLoaded ? " is now missing from " : " from ")
+                        + "resourceManager, ClassLoader, or mcJarPath=" + resolvedJar
+                        + "; UI will fall back to built-in bitmap font";
+                    // 1.7.10 passes gl_loader=0 on live LWJGL 2 clients (native wgl/glX/dlsym);
+                    // modern versions with gl_loader=0 are headless/pre-GL, so log at WARN there.
+                    if (lastInitGlLoaderAddr != 0L || mcVersion == HostAbi.MC_1_7_10) {
+                        diagRing.error("MC_FONT_MISSING", msg);
+                    } else {
+                        diagRing.warn("MC_FONT_MISSING", msg);
+                    }
+                }
             }
 
             byte[] nonlatin = readMinecraftAsset(
@@ -1010,6 +1096,17 @@ public final class HostCoreRuntime {
                         );
                     }
                 }
+            } else if (hasNonlatinFontHash) {
+                hasNonlatinFontHash = false;
+                lastNonlatinFontHash = 0L;
+                if (clearFontConfigKey(CFG_MC_FONT_NONLATIN_HEX)) {
+                    sent++;
+                }
+                diagRing.warn(
+                    "MC_FONT_MISSING",
+                    "Previously loaded assets/minecraft/" + FONT_NONLATIN_REL_PATH
+                        + " is now missing; cleared stale font hash and config"
+                );
             }
 
             byte[] defJson = readMinecraftAsset(
@@ -1030,6 +1127,17 @@ public final class HostCoreRuntime {
                         );
                     }
                 }
+            } else if (hasDefaultFontJsonHash) {
+                hasDefaultFontJsonHash = false;
+                lastDefaultFontJsonHash = 0L;
+                if (clearFontConfigKey(CFG_MC_FONT_DEFAULT_JSON_HEX)) {
+                    sent++;
+                }
+                diagRing.warn(
+                    "MC_FONT_MISSING",
+                    "Previously loaded assets/minecraft/" + FONT_DEFAULT_JSON_REL_PATH
+                        + " is now missing; cleared stale font hash and config"
+                );
             }
 
             if (resolvedJar != null && Files.isRegularFile(resolvedJar)) {
@@ -1049,6 +1157,20 @@ public final class HostCoreRuntime {
             }
             return sent;
         }
+    }
+
+    private boolean clearFontConfigKey(String key) {
+        int rc = backend.setConfig(0L, key, "");
+        if (rc == 0) {
+            return true;
+        }
+        if (rc < 0) {
+            diagRing.info(
+                "MC_FONT_CLEAR_REJECTED",
+                "setConfig clear returned rc=" + rc + " for key='" + key + "'"
+            );
+        }
+        return false;
     }
 
     private Object resolveClientResourceManager(Object mc, ClassLoader cl) {
@@ -1820,16 +1942,35 @@ public final class HostCoreRuntime {
         return table;
     }
 
-    /** Loads {@link ItemDef88} records and optional {@link Msh2ShapeReader} shapes from an {@code MCNT} section. */
+    /** Loads {@link ItemDef88} records and optional {@link Msh2ShapeReader} shapes from an {@code MCNT} section at base index {@code 0}. */
     public void loadContentDefs(byte[] mcntRaw) {
+        loadContentDefs(mcntRaw, 0);
+    }
+
+    /**
+     * Loads {@link ItemDef88} records and optional {@link Msh2ShapeReader} shapes from an
+     * {@code MCNT} section, assigning item {@code defId} values starting at {@code baseDefIndex}.
+     * When {@code baseDefIndex == 0}, replaces prior item definitions; when
+     * {@code baseDefIndex > 0}, appends to the existing definitions without clearing prior entries.
+     *
+     * @return the next cumulative definition index ({@code baseDefIndex + decodedCount}), or
+     *         {@code baseDefIndex} if the section was empty, invalid, or failed to parse.
+     */
+    public int loadContentDefs(byte[] mcntRaw, int baseDefIndex) {
+        if (baseDefIndex < 0) {
+            throw new IllegalArgumentException("baseDefIndex must be non-negative: " + baseDefIndex);
+        }
         if (mcntRaw == null || mcntRaw.length < ItemDef88.MCNT_HEADER_BYTES) {
-            return;
+            return baseDefIndex;
         }
         if (Xxh64.le32(mcntRaw, 0) != ItemDef88.MCNT_MAGIC) {
-            return;
+            return baseDefIndex;
         }
+        int nextBase = baseDefIndex;
         try {
-            loadItemDefs(ItemDef88.decodeTableFromMcnt(mcntRaw));
+            ItemDef88[] decoded = ItemDef88.decodeTableFromMcnt(mcntRaw, baseDefIndex);
+            installItemDefs(decoded, baseDefIndex == 0);
+            nextBase = baseDefIndex + decoded.length;
         } catch (IllegalArgumentException e) {
             diagRing.warn("MCNT_ITEM_PARSE_FAIL", "Failed parsing MCNT item table: " + e.getMessage());
         }
@@ -1849,6 +1990,7 @@ public final class HostCoreRuntime {
         }
         this.hasContentDefs = true;
         this.contentLoaded = true;
+        return nextBase;
     }
 
     /**
@@ -1876,48 +2018,127 @@ public final class HostCoreRuntime {
         }
     }
 
-    /** Attempts to load optional {@code MCNT} content definitions from the first mounted {@code .clot} containing them. */
+    /**
+     * Loads optional {@code MCNT} content definitions from the merged native query section when
+     * available, or from every mounted {@code .clot} containing {@code MCNT} using cumulative
+     * {@code baseDefIndex} offsets so later sections do not overwrite index {@code 0}.
+     */
     public void loadContentDefsFromMountedClots() {
         byte[] raw = queryBytes(HostAbi.QUERY_CLOT_SECTION, SECT_CONTENT_DEFS);
-        if (raw == null || raw.length == 0) {
-            List<Path> clots = activeClotPaths();
-            for (int i = 0; i < clots.size(); i++) {
-                Path clot = clots.get(i);
-                try {
-                    byte[] sec = ClotReader.readSection(clot, SECT_CONTENT_DEFS);
-                    if (sec != null && sec.length >= ItemDef88.MCNT_HEADER_BYTES
-                        && Xxh64.le32(sec, 0) == ItemDef88.MCNT_MAGIC) {
-                        raw = sec;
-                        break;
-                    }
-                } catch (IOException | IllegalArgumentException e) {
-                    diagRing.warn("CLOT_MCNT_READ_FAIL", "Failed reading MCNT from " + clot + ": " + e.getMessage());
-                }
-            }
-        }
         if (raw != null && raw.length > 0) {
-            loadContentDefs(raw);
+            loadContentDefs(raw, 0);
+            return;
+        }
+        List<Path> clots = activeClotPaths();
+        int nextBase = 0;
+        for (int i = 0; i < clots.size(); i++) {
+            Path clot = clots.get(i);
+            try {
+                byte[] sec = ClotReader.readSection(clot, SECT_CONTENT_DEFS);
+                if (sec != null && sec.length >= ItemDef88.MCNT_HEADER_BYTES
+                    && Xxh64.le32(sec, 0) == ItemDef88.MCNT_MAGIC) {
+                    nextBase = loadContentDefs(sec, nextBase);
+                }
+            } catch (IOException | IllegalArgumentException e) {
+                diagRing.warn("CLOT_MCNT_READ_FAIL", "Failed reading MCNT from " + clot + ": " + e.getMessage());
+            }
         }
     }
 
     /** Installs decoded {@link ItemDef88} metadata for max-stack validation and content queries. */
     public void loadItemDefs(ItemDef88[] defs) {
-        ProxyItemFactory.clearItemDefs();
+        installItemDefs(defs, true);
+    }
+
+    /**
+     * Installs decoded {@link ItemDef88} metadata with a cumulative {@code baseDefIndex} offset.
+     * When {@code baseDefIndex == 0}, replaces prior entries verbatim; when
+     * {@code baseDefIndex > 0}, shifts each entry's {@code defId} by {@code baseDefIndex} and
+     * appends without clearing existing entries.
+     *
+     * @return {@code baseDefIndex + (defs == null ? 0 : defs.length)}.
+     */
+    public int loadItemDefs(ItemDef88[] defs, int baseDefIndex) {
+        if (baseDefIndex < 0) {
+            throw new IllegalArgumentException("baseDefIndex must be non-negative: " + baseDefIndex);
+        }
         if (defs == null || defs.length == 0) {
-            this.itemDefs = new ItemDef88[0];
-            this.itemDefsByHash = Collections.emptyMap();
+            if (baseDefIndex == 0) {
+                installItemDefs(null, true);
+            }
+            return baseDefIndex;
+        }
+        long next = (long) baseDefIndex + defs.length;
+        if (next > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException(
+                "defId overflow for baseDefIndex=" + baseDefIndex + " count=" + defs.length);
+        }
+        if (baseDefIndex == 0) {
+            installItemDefs(defs, true);
+            return defs.length;
+        }
+        ItemDef88[] rebased = new ItemDef88[defs.length];
+        for (int i = 0; i < defs.length; i++) {
+            ItemDef88 d = defs[i];
+            if (d == null) {
+                continue;
+            }
+            int shifted;
+            if (d.defId < 0) {
+                shifted = baseDefIndex + i;
+            } else {
+                long target = (long) d.defId + baseDefIndex;
+                if (target > Integer.MAX_VALUE) {
+                    throw new IllegalArgumentException(
+                        "defId overflow for defId=" + d.defId + " baseDefIndex=" + baseDefIndex);
+                }
+                shifted = (int) target;
+            }
+            rebased[i] = d.withDefId(shifted);
+        }
+        installItemDefs(rebased, false);
+        return (int) next;
+    }
+
+    private synchronized void installItemDefs(ItemDef88[] defs, boolean clearExisting) {
+        if (clearExisting) {
+            ProxyItemFactory.clearItemDefs();
+            if (defs == null || defs.length == 0) {
+                this.itemDefs = new ItemDef88[0];
+                this.itemDefsByHash = Collections.emptyMap();
+                return;
+            }
+            ItemDef88[] copy = defs.clone();
+            Map<Long, ItemDef88> map = new HashMap<Long, ItemDef88>(copy.length * 2);
+            for (int i = 0; i < copy.length; i++) {
+                ItemDef88 d = copy[i];
+                if (d != null) {
+                    map.put(Long.valueOf(d.idHash), d);
+                    ProxyItemFactory.registerItemDef(d);
+                }
+            }
+            this.itemDefs = copy;
+            this.itemDefsByHash = Collections.unmodifiableMap(map);
             return;
         }
-        ItemDef88[] copy = defs.clone();
-        Map<Long, ItemDef88> map = new HashMap<Long, ItemDef88>(copy.length * 2);
-        for (int i = 0; i < copy.length; i++) {
-            ItemDef88 d = copy[i];
+        if (defs == null || defs.length == 0) {
+            return;
+        }
+        ItemDef88[] prev = this.itemDefs;
+        ItemDef88[] combined = Arrays.copyOf(prev, prev.length + defs.length);
+        System.arraycopy(defs, 0, combined, prev.length, defs.length);
+        Map<Long, ItemDef88> map = new HashMap<Long, ItemDef88>(this.itemDefsByHash);
+        for (int i = 0; i < defs.length; i++) {
+            ItemDef88 d = defs[i];
             if (d != null) {
-                map.put(Long.valueOf(d.idHash), d);
+                Long key = Long.valueOf(d.idHash);
+                if (!map.containsKey(key)) {
+                    map.put(key, d);
+                }
                 ProxyItemFactory.registerItemDef(d);
             }
         }
-        this.itemDefs = copy;
+        this.itemDefs = combined;
         this.itemDefsByHash = Collections.unmodifiableMap(map);
     }
 
@@ -2084,7 +2305,7 @@ public final class HostCoreRuntime {
             this.lastClientInstance = mc;
             if ((changed || !mcFontsAttemptedWithClient) && !dedicatedServer && initialized && backend.isBound() && !shutdownDone) {
                 this.mcFontsAttemptedWithClient = true;
-                streamMinecraftFontsFromContext(mc, lastInitGlLoaderAddr != 0L);
+                streamMinecraftFontsFromContext(mc, shouldLogMissingAsciiFont(mc));
             }
         }
         clientTickCount++;
@@ -2137,7 +2358,7 @@ public final class HostCoreRuntime {
             this.lastClientInstance = mc;
             if ((changed || !mcFontsAttemptedWithClient) && !dedicatedServer && initialized && backend.isBound() && !shutdownDone) {
                 this.mcFontsAttemptedWithClient = true;
-                streamMinecraftFontsFromContext(mc, lastInitGlLoaderAddr != 0L);
+                streamMinecraftFontsFromContext(mc, shouldLogMissingAsciiFont(mc));
             }
         }
         inputNormalizer.beginFrame();
@@ -2377,8 +2598,18 @@ public final class HostCoreRuntime {
             dispatcher.refreshMinecraftSoundIndex();
         }
         if (!dedicatedServer && initialized && backend.isBound() && !shutdownDone) {
-            streamMinecraftFontsFromContext(this.lastClientInstance, lastInitGlLoaderAddr != 0L);
+            Object mc = this.lastClientInstance;
+            streamMinecraftFontsFromContext(mc, shouldLogMissingAsciiFont(mc));
+            SymbolTable syms = this.symbolTable;
+            if (mc != null && mcVersion != 0 && syms != null) {
+                publishVanillaCatalog(mcVersion, syms, resolveClientClassLoader(mc));
+            }
         }
+    }
+
+    /** Notifies the runtime that a resource reload has finished; delegates to {@link #endResourceReload()}. */
+    public void onResourceReloadComplete() {
+        endResourceReload();
     }
 
     /** Shuts down the runtime cleanly (idempotent). */
@@ -2431,6 +2662,16 @@ public final class HostCoreRuntime {
             hasDefaultFontJsonHash = false;
             lastDefaultFontJsonHash = 0L;
             lastMcJarPathSent = null;
+        }
+        synchronized (vcatPublishLock) {
+            hasPublishedVcat = false;
+            lastVcatEntryCount = 0;
+            lastVcatHash = 0L;
+        }
+        synchronized (portBusLock) {
+            portBusBridge = null;
+            portBusBoundSymbols = null;
+            portBusBoundLoader = null;
         }
         SoundCommandQueue.MinecraftSoundDispatcher extraOwned;
         synchronized (soundPlayerLock) {
@@ -3123,6 +3364,30 @@ public final class HostCoreRuntime {
         int mainDepthTex,
         int depthTex1
     ) {
+        setGbufferShaderPrograms(
+            enabled, stagePrograms, gbufferFbo, shadowFbo, shadowRes,
+            mainColorTex, mainDepthTex, depthTex1, 0
+        );
+    }
+
+    /**
+     * Enables or disables standalone OptiFine/Iris G-buffer and shadow stage switching with an
+     * explicit destination framebuffer {@code depthSnapshotFbo} for pre-translucent
+     * {@code depthtex1} snapshots. When {@code depthSnapshotFbo == 0} and {@code depthTex1 > 0},
+     * {@link ShaderGbufferBridge} lazily creates and caches a scratch FBO on the OpenGL thread and
+     * destroys it when disabled or shut down.
+     */
+    public synchronized void setGbufferShaderPrograms(
+        boolean enabled,
+        int[] stagePrograms,
+        int gbufferFbo,
+        int shadowFbo,
+        int shadowRes,
+        int mainColorTex,
+        int mainDepthTex,
+        int depthTex1,
+        int depthSnapshotFbo
+    ) {
         if (!enabled || shutdownDone) {
             disableGbufferBridgeLocked(false, !shutdownDone);
             return;
@@ -3130,15 +3395,17 @@ public final class HostCoreRuntime {
         gbufferGl.ensureBound(this.lastClientInstance);
         int resolvedGbufferFbo = Math.max(0, gbufferFbo);
         int resolvedShadowFbo = Math.max(0, shadowFbo);
+        int resolvedDepthSnapshotFbo = Math.max(0, depthSnapshotFbo);
         int resolvedShadowRes = shadowRes > 0
             ? Math.min(shadowRes, ShaderGbufferBridge.MAX_SHADOW_RESOLUTION)
             : ShaderGbufferBridge.DEFAULT_SHADOW_RESOLUTION;
-        // depthTex1 is a texture name rather than an FBO; keep depthtex1Fbo at 0 unless bound explicitly.
-        gbufferBridge.configureFramebuffers(resolvedGbufferFbo, 0, resolvedShadowFbo, resolvedShadowRes);
-        gbufferBridge.setStagePrograms(stagePrograms);
         gbufferMainColorTex = Math.max(0, mainColorTex);
         gbufferMainDepthTex = Math.max(0, mainDepthTex);
         gbufferDepthTex1 = Math.max(0, depthTex1);
+        gbufferBridge.configureFramebuffers(
+            resolvedGbufferFbo, resolvedDepthSnapshotFbo, resolvedShadowFbo, resolvedShadowRes);
+        gbufferBridge.setDepthtex1Texture(gbufferDepthTex1);
+        gbufferBridge.setStagePrograms(stagePrograms);
         if (hostFrame != null && hostFrame.address() != 0L) {
             hostFrame.putInt(HostAbi.HF_GBUFFER_FBO, resolvedGbufferFbo);
             hostFrame.putInt(HostAbi.HF_SHADOW_FBO, resolvedShadowFbo);
@@ -3154,9 +3421,60 @@ public final class HostCoreRuntime {
         syncGbufferBridgeListener(true);
     }
 
+    /**
+     * Begins a shader-wrapped frame on {@link ShaderGbufferBridge} using {@code frameAddr} to sync
+     * fallback framebuffer dimensions when matching {@link #hostFrame()}. Fast no-op when disabled.
+     */
+    public void onShaderFrameBegin(long frameAddr) {
+        if (shutdownDone || !gbufferBridge.isEnabled()) {
+            return;
+        }
+        if (frameAddr != 0L && hostFrame != null && hostFrame.address() == frameAddr) {
+            int w = hostFrame.getInt(HostAbi.HF_FB_WIDTH);
+            int h = hostFrame.getInt(HostAbi.HF_FB_HEIGHT);
+            if (w > 0 && h > 0) {
+                gbufferBridge.setViewportSize(w, h);
+            }
+        }
+        Object mc = this.lastClientInstance;
+        if (!gbufferGl.isBoundFor(mc)) {
+            gbufferGl.ensureBound(mc);
+        }
+        gbufferBridge.beginFrame();
+    }
+
+    /** Ends the active shader-wrapped frame on {@link ShaderGbufferBridge}. Fast no-op when disabled. */
+    public void onShaderFrameEnd() {
+        if (!gbufferBridge.isEnabled()) {
+            return;
+        }
+        gbufferBridge.endFrame();
+    }
+
+    /**
+     * Enters {@code stage} on {@link ShaderGbufferBridge}, or exits the active stage when
+     * {@code stage == ShaderGbufferBridge.STAGE_NONE}. Fast no-op when disabled.
+     */
+    public void onShaderGbufferStage(int stage) {
+        if (shutdownDone || !gbufferBridge.isEnabled()) {
+            return;
+        }
+        if (stage == ShaderGbufferBridge.STAGE_NONE) {
+            gbufferBridge.endStage();
+        } else {
+            gbufferBridge.beginStage(stage);
+        }
+    }
+
+    void setGbufferGlCallbacksForTest(ShaderGbufferBridge.GlCallbacks callbacks) {
+        gbufferGl.setDelegateForTest(callbacks);
+    }
+
     private void disableGbufferBridgeLocked(boolean resetGl, boolean clearFrame) {
         gbufferBridge.setEnabled(false);
         gbufferBridge.clearStagePrograms();
+        gbufferBridge.releaseGlResources();
+        gbufferBridge.setDepthtex1Texture(0);
         gbufferBridge.configureFramebuffers(0, 0, 0, ShaderGbufferBridge.DEFAULT_SHADOW_RESOLUTION);
         gbufferMainColorTex = 0;
         gbufferMainDepthTex = 0;
@@ -3353,6 +3671,35 @@ public final class HostCoreRuntime {
     public InputDpiNormalizer inputNormalizer() { return inputNormalizer; }
     public RenderFrameSync renderFrameSync() { return renderFrameSync; }
     public ShaderGbufferBridge gbufferBridge() { return gbufferBridge; }
+    public ShaderGbufferBridge shaderGbufferBridge() { return gbufferBridge; }
+
+    /**
+     * Returns the runtime's reflectively bound {@link VanillaPortBusBridge}, lazily constructed and
+     * re-bound whenever the active {@link SymbolTable} or client {@link ClassLoader} changes.
+     */
+    public VanillaPortBusBridge portBusBridge() {
+        SymbolTable syms = this.symbolTable;
+        ClassLoader cl = resolveClientClassLoader(this.lastClientInstance);
+        VanillaPortBusBridge existing = this.portBusBridge;
+        if (existing != null && this.portBusBoundSymbols == syms && this.portBusBoundLoader == cl) {
+            return existing;
+        }
+        synchronized (portBusLock) {
+            syms = this.symbolTable;
+            cl = resolveClientClassLoader(this.lastClientInstance);
+            existing = this.portBusBridge;
+            if (existing != null && this.portBusBoundSymbols == syms && this.portBusBoundLoader == cl) {
+                return existing;
+            }
+            VanillaPortBusBridge created = VanillaPortBusBridge.createReflective(
+                mcVersion, syms, cl, null, componentBridge, null, diagRing
+            );
+            this.portBusBoundSymbols = syms;
+            this.portBusBoundLoader = cl;
+            this.portBusBridge = created;
+            return created;
+        }
+    }
     public SoundCommandQueue soundQueue() { return soundQueue; }
     public SoundCommandQueue.SoundPlayer soundPlayer() { return soundPlayer; }
     public int activeScreenPlayer() { return activeScreenPlayer; }
@@ -3511,12 +3858,26 @@ public final class HostCoreRuntime {
         private final int mcVersion;
         private final HostDiagRing diag;
         private volatile ShaderGbufferBridge.GlCallbacks delegate;
-        private boolean bindAttempted;
-        private boolean boundWithClient;
+        private volatile boolean bindAttempted;
+        private volatile boolean boundWithClient;
 
         LazyGbufferGlCallbacks(int mcVersion, HostDiagRing diag) {
             this.mcVersion = mcVersion;
             this.diag = diag;
+        }
+
+        boolean isBoundFor(Object clientInstance) {
+            boolean hasClient = clientInstance != null;
+            if (delegate != null && boundWithClient) {
+                return true;
+            }
+            return bindAttempted && (!hasClient || boundWithClient);
+        }
+
+        synchronized void setDelegateForTest(ShaderGbufferBridge.GlCallbacks cb) {
+            this.delegate = cb;
+            this.bindAttempted = (cb != null);
+            this.boundWithClient = (cb != null);
         }
 
         synchronized void ensureBound(Object clientInstance) {
@@ -3608,6 +3969,34 @@ public final class HostCoreRuntime {
         public int getBoundFramebuffer() {
             ShaderGbufferBridge.GlCallbacks d = delegate;
             return d != null ? d.getBoundFramebuffer() : 0;
+        }
+
+        @Override
+        public int getBoundReadFramebuffer() {
+            ShaderGbufferBridge.GlCallbacks d = delegate;
+            return d != null ? d.getBoundReadFramebuffer() : 0;
+        }
+
+        @Override
+        public int genFramebuffer() {
+            ShaderGbufferBridge.GlCallbacks d = delegate;
+            return d != null ? d.genFramebuffer() : 0;
+        }
+
+        @Override
+        public void deleteFramebuffer(int framebuffer) {
+            ShaderGbufferBridge.GlCallbacks d = delegate;
+            if (d != null) {
+                d.deleteFramebuffer(framebuffer);
+            }
+        }
+
+        @Override
+        public void framebufferTexture2D(int target, int attachment, int textarget, int texture, int level) {
+            ShaderGbufferBridge.GlCallbacks d = delegate;
+            if (d != null) {
+                d.framebufferTexture2D(target, attachment, textarget, texture, level);
+            }
         }
 
         @Override

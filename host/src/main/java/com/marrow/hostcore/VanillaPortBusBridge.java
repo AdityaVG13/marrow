@@ -90,6 +90,11 @@ public final class VanillaPortBusBridge {
 
     // Canonical Mojang internal names (1.21.1 / 26.1.2).
     private static final String MC_CONTAINER = "net/minecraft/world/Container";
+    private static final String MC_COMPOUND_CONTAINER = "net/minecraft/world/CompoundContainer";
+    private static final String MC_RANDOMIZABLE_CONTAINER = "net/minecraft/world/RandomizableContainer";
+    private static final String MC_RANDOMIZABLE_CONTAINER_BE =
+        "net/minecraft/world/level/block/entity/RandomizableContainerBlockEntity";
+    private static final String MC_RESOURCE_KEY = "net/minecraft/resources/ResourceKey";
     private static final String MC_WORLDLY_CONTAINER = "net/minecraft/world/WorldlyContainer";
     private static final String MC_WORLDLY_CONTAINER_HOLDER = "net/minecraft/world/WorldlyContainerHolder";
     private static final String MC_CHEST_BLOCK = "net/minecraft/world/level/block/ChestBlock";
@@ -177,6 +182,15 @@ public final class VanillaPortBusBridge {
 
         /** Returns {@code true} when {@code container} implements {@code WorldlyContainer} or {@code ISidedInventory}. */
         boolean isSided(Object container);
+
+        /**
+         * Returns {@code true} when {@code container} still has a pending (un-unpacked) loot table
+         * such as {@code RandomizableContainerBlockEntity} with {@code lootTable != null}, where
+         * calling {@link #getItem(Object, int)} would trigger loot generation as a side effect.
+         */
+        default boolean hasPendingLootTable(Object container) {
+            return false;
+        }
 
         /** Returns the total slot count of {@code container}, or {@code 0} when unavailable. */
         int getContainerSize(Object container);
@@ -1110,12 +1124,13 @@ public final class VanillaPortBusBridge {
 
             long rem = amount;
             int probeLimit = ops.getMaxStackSizeForStack(container, probe);
+            boolean skipLootReads = simulate && ops.hasPendingLootTable(container);
 
             // Pass 0: merge into matching partial stacks first.
             if (probeLimit > 0) {
                 for (int i = 0; i < slots.length && rem > 0L; i++) {
                     int slot = slots[i];
-                    Object cur = ops.getItem(container, slot);
+                    Object cur = skipLootReads ? ops.emptyStack() : ops.getItem(container, slot);
                     if (ops.isStackEmpty(cur)) {
                         continue;
                     }
@@ -1123,7 +1138,7 @@ public final class VanillaPortBusBridge {
                     if (!normId.equals(curId)) {
                         continue;
                     }
-                    int curMeta = internStackMeta(cur);
+                    int curMeta = resolveStackMeta(cur, simulate);
                     if (curMeta == ComponentInternBridge.META_ID_INVALID || curMeta != effectiveMeta) {
                         continue;
                     }
@@ -1154,7 +1169,7 @@ public final class VanillaPortBusBridge {
                 // Pass 1: fill empty allowed slots.
                 for (int i = 0; i < slots.length && rem > 0L; i++) {
                     int slot = slots[i];
-                    Object cur = ops.getItem(container, slot);
+                    Object cur = skipLootReads ? ops.emptyStack() : ops.getItem(container, slot);
                     if (!ops.isStackEmpty(cur)) {
                         continue;
                     }
@@ -1287,10 +1302,11 @@ public final class VanillaPortBusBridge {
                     RejectReason.NO_ACCESSIBLE_SLOTS);
             }
 
+            boolean skipLootReads = simulate && ops.hasPendingLootTable(container);
             long rem = amount;
             for (int i = 0; i < slots.length && rem > 0L; i++) {
                 int slot = slots[i];
-                Object cur = ops.getItem(container, slot);
+                Object cur = skipLootReads ? ops.emptyStack() : ops.getItem(container, slot);
                 if (ops.isStackEmpty(cur)) {
                     continue;
                 }
@@ -1301,7 +1317,7 @@ public final class VanillaPortBusBridge {
                 if (!lockedId.isEmpty() && !lockedId.equals(curId)) {
                     continue;
                 }
-                int curMeta = internStackMeta(cur);
+                int curMeta = resolveStackMeta(cur, simulate);
                 if (exactMeta && (curMeta == ComponentInternBridge.META_ID_INVALID || curMeta != metaId)) {
                     continue;
                 }
@@ -1423,9 +1439,19 @@ public final class VanillaPortBusBridge {
 
     /**
      * Queries a face-filtered snapshot, item totals, access bitmask, and deterministic 64-bit
-     * fingerprint for {@code container} through {@code face}.
+     * fingerprint for {@code container} through {@code face}. Skips reading slots of containers
+     * with a pending (un-unpacked) loot table so querying never triggers loot generation.
      */
     public ContainerSummary querySummary(Object container, int face) {
+        return querySummary(container, face, false);
+    }
+
+    /**
+     * Overload of {@link #querySummary(Object, int)}. When {@code readOnlyMeta} is {@code true},
+     * looks up existing component metadata IDs without inserting new entries into
+     * {@link ComponentInternBridge}.
+     */
+    public ContainerSummary querySummary(Object container, int face, boolean readOnlyMeta) {
         if (!isValidFace(face) || container == null) {
             return ContainerSummary.absent(face, false);
         }
@@ -1436,6 +1462,7 @@ public final class VanillaPortBusBridge {
             int totalSlots = Math.max(0, ops.getContainerSize(container));
             int containerMax = Math.max(0, ops.getMaxStackSize(container));
             boolean sidedFace = isDirectionalFace(face) && ops.isSided(container);
+            boolean skipLootReads = ops.hasPendingLootTable(container);
             int[] accessible = totalSlots > 0
                 ? resolveAccessibleSlots(container, totalSlots, face, sidedFace)
                 : EMPTY_INTS;
@@ -1447,7 +1474,7 @@ public final class VanillaPortBusBridge {
 
             for (int i = 0; i < accessible.length; i++) {
                 int slot = accessible[i];
-                Object cur = ops.getItem(container, slot);
+                Object cur = skipLootReads ? ops.emptyStack() : ops.getItem(container, slot);
                 if (ops.isStackEmpty(cur)) {
                     list.add(new SlotSnapshot(slot, "", 0L, ComponentInternBridge.META_ID_EMPTY,
                         0, containerMax, true, false));
@@ -1456,7 +1483,7 @@ public final class VanillaPortBusBridge {
                 }
                 String curId = normalizeItemId(ops.getStackItemId(cur));
                 long curHash = curId.isEmpty() ? 0L : Xxh64.hash(curId);
-                int curMeta = internStackMeta(cur);
+                int curMeta = resolveStackMeta(cur, readOnlyMeta);
                 int count = Math.max(0, ops.getStackCount(cur));
                 int maxStack = Math.max(0, Math.min(containerMax, ops.getStackMaxSize(cur)));
                 boolean canExtract = !sidedFace || ops.canTakeItemThroughFace(container, slot, cur, face);
@@ -1776,9 +1803,16 @@ public final class VanillaPortBusBridge {
         return false;
     }
 
-    private int internStackMeta(Object stack) {
+    private int resolveStackMeta(Object stack, boolean readOnly) {
         if (stack == null || stackSerializer == null) {
             return ComponentInternBridge.META_ID_EMPTY;
+        }
+        if (readOnly) {
+            byte[] raw = stackSerializer.encodeComponents(stack);
+            if (raw == null || raw.length == 0) {
+                return ComponentInternBridge.META_ID_EMPTY;
+            }
+            return componentBridge.lookupIdByBytes(raw, 0, raw.length);
         }
         int metaId = componentBridge.internStack(stack, stackSerializer);
         if (metaId == ComponentInternBridge.META_ID_INVALID) {
@@ -1980,8 +2014,42 @@ public final class VanillaPortBusBridge {
         private final ItemResolver itemResolver;
         private final HostDiagRing diag;
 
+        private static final MethodHandle NO_LOOT_PROBE = MethodHandles.constant(Object.class, null);
+        private static final ClassValue<MethodHandle> LOOT_TABLE_PROBE_CACHE = new ClassValue<MethodHandle>() {
+            @Override
+            protected MethodHandle computeValue(Class<?> type) {
+                MethodHandles.Lookup lookup = MethodHandles.lookup();
+                Method m = findMethodInHierarchy(type, "getLootTable", false, new Class<?>[0]);
+                if (m != null && !m.getReturnType().isPrimitive()) {
+                    MethodHandle mh = unreflectMethod(lookup, m, null);
+                    if (mh != null) {
+                        return mh;
+                    }
+                }
+                for (Class<?> c = type; c != null && c != Object.class; c = c.getSuperclass()) {
+                    try {
+                        Field f = c.getDeclaredField("lootTable");
+                        if (!Modifier.isStatic(f.getModifiers()) && !f.getType().isPrimitive()) {
+                            tryMakeAccessible(f);
+                            return lookup.unreflectGetter(f);
+                        }
+                    } catch (NoSuchFieldException | IllegalAccessException | RuntimeException miss) {
+                        // Continue scanning superclass chain.
+                    }
+                }
+                return NO_LOOT_PROBE;
+            }
+        };
+
         // Modern (1.21.1 / 26.1.2) bindings.
         private final Class<?> clsContainer;
+        private final Class<?> clsCompoundContainer;
+        private final Class<?> clsRandomizableContainer;
+        private final Class<?> clsRandomizableContainerBe;
+        private final MethodHandle mRandGetLootTable;
+        private final MethodHandle fRandLootTable;
+        private final MethodHandle fCompound1;
+        private final MethodHandle fCompound2;
         private final Class<?> clsWorldlyContainer;
         private final Class<?> clsWorldlyContainerHolder;
         private final Class<?> clsChestBlock;
@@ -2045,6 +2113,13 @@ public final class VanillaPortBusBridge {
             this.itemResolver = b.itemResolver;
             this.diag = b.diag;
             this.clsContainer = b.clsContainer;
+            this.clsCompoundContainer = b.clsCompoundContainer;
+            this.clsRandomizableContainer = b.clsRandomizableContainer;
+            this.clsRandomizableContainerBe = b.clsRandomizableContainerBe;
+            this.mRandGetLootTable = b.mRandGetLootTable;
+            this.fRandLootTable = b.fRandLootTable;
+            this.fCompound1 = b.fCompound1;
+            this.fCompound2 = b.fCompound2;
             this.clsWorldlyContainer = b.clsWorldlyContainer;
             this.clsWorldlyContainerHolder = b.clsWorldlyContainerHolder;
             this.clsChestBlock = b.clsChestBlock;
@@ -2108,6 +2183,13 @@ public final class VanillaPortBusBridge {
             final HostDiagRing diag;
 
             Class<?> clsContainer;
+            Class<?> clsCompoundContainer;
+            Class<?> clsRandomizableContainer;
+            Class<?> clsRandomizableContainerBe;
+            MethodHandle mRandGetLootTable;
+            MethodHandle fRandLootTable;
+            MethodHandle fCompound1;
+            MethodHandle fCompound2;
             Class<?> clsWorldlyContainer;
             Class<?> clsWorldlyContainerHolder;
             Class<?> clsChestBlock;
@@ -2205,6 +2287,10 @@ public final class VanillaPortBusBridge {
             Builder b, SymbolTable syms, ClassLoader cl, MethodHandles.Lookup lookup, HostDiagRing diag
         ) {
             Class<?> clsCont = loadMappedClass(syms, cl, MC_CONTAINER);
+            Class<?> clsCompound = loadMappedClass(syms, cl, MC_COMPOUND_CONTAINER);
+            Class<?> clsRandIface = loadMappedClass(syms, cl, MC_RANDOMIZABLE_CONTAINER);
+            Class<?> clsRandBe = loadMappedClass(syms, cl, MC_RANDOMIZABLE_CONTAINER_BE);
+            Class<?> clsResourceKey = loadMappedClass(syms, cl, MC_RESOURCE_KEY);
             Class<?> clsWCont = loadMappedClass(syms, cl, MC_WORLDLY_CONTAINER);
             Class<?> clsWch = loadMappedClass(syms, cl, MC_WORLDLY_CONTAINER_HOLDER);
             Class<?> clsChest = loadMappedClass(syms, cl, MC_CHEST_BLOCK);
@@ -2222,6 +2308,41 @@ public final class VanillaPortBusBridge {
             Class<?> clsItemLike = loadMappedClass(syms, cl, MC_ITEM_LIKE);
 
             b.clsContainer = clsCont;
+            b.clsCompoundContainer = clsCompound;
+            b.clsRandomizableContainer = clsRandIface;
+            b.clsRandomizableContainerBe = clsRandBe;
+            if (clsRandBe != null) {
+                b.mRandGetLootTable = bindMappedMethod(syms, cl, lookup, clsRandBe,
+                    MC_RANDOMIZABLE_CONTAINER_BE, "getLootTable", "()L" + MC_RESOURCE_KEY + ";",
+                    false, new Class<?>[0], diag);
+                b.fRandLootTable = bindMappedFieldGetter(syms, lookup, clsRandBe,
+                    MC_RANDOMIZABLE_CONTAINER_BE, "lootTable", false, diag);
+            }
+            if (b.mRandGetLootTable == null && clsRandIface != null) {
+                b.mRandGetLootTable = bindMappedMethod(syms, cl, lookup, clsRandIface,
+                    MC_RANDOMIZABLE_CONTAINER, "getLootTable", "()L" + MC_RESOURCE_KEY + ";",
+                    false, new Class<?>[0], diag);
+            }
+            if (b.mRandGetLootTable == null && clsRandBe != null && clsResourceKey != null) {
+                b.mRandGetLootTable = bindUniqueMethod(lookup, clsRandBe, false, clsResourceKey,
+                    new Class<?>[0], diag);
+            }
+            if (b.fRandLootTable == null && clsRandBe != null && clsResourceKey != null) {
+                b.fRandLootTable = bindUniqueFieldGetter(lookup, clsRandBe, clsResourceKey);
+            }
+            if (clsCompound != null) {
+                b.fCompound1 = bindMappedFieldGetter(syms, lookup, clsCompound,
+                    MC_COMPOUND_CONTAINER, "container1", false, diag);
+                b.fCompound2 = bindMappedFieldGetter(syms, lookup, clsCompound,
+                    MC_COMPOUND_CONTAINER, "container2", false, diag);
+                if (b.fCompound1 == null && b.fCompound2 == null && clsCont != null) {
+                    MethodHandle[] pair = bindTwoFieldGetters(lookup, clsCompound, clsCont);
+                    if (pair != null) {
+                        b.fCompound1 = pair[0];
+                        b.fCompound2 = pair[1];
+                    }
+                }
+            }
             b.clsWorldlyContainer = clsWCont;
             b.clsWorldlyContainerHolder = clsWch;
             b.clsChestBlock = clsChest;
@@ -2609,6 +2730,45 @@ public final class VanillaPortBusBridge {
                 rethrowIfFatal(t);
                 warn(DIAG_INVOKE_ERROR, "Reflective resolveContainer failed: " + t);
                 return null;
+            }
+        }
+
+        @Override
+        public boolean hasPendingLootTable(Object container) {
+            return hasPendingLootTableDepth(container, 0);
+        }
+
+        private boolean hasPendingLootTableDepth(Object container, int depth) {
+            if (container == null || legacy17 || depth > 4) {
+                return false;
+            }
+            try {
+                if (clsCompoundContainer != null && clsCompoundContainer.isInstance(container)) {
+                    Object c1 = fCompound1 != null ? fCompound1.invoke(container) : null;
+                    if (hasPendingLootTableDepth(c1, depth + 1)) {
+                        return true;
+                    }
+                    Object c2 = fCompound2 != null ? fCompound2.invoke(container) : null;
+                    return hasPendingLootTableDepth(c2, depth + 1);
+                }
+                if ((clsRandomizableContainerBe != null && clsRandomizableContainerBe.isInstance(container))
+                        || (clsRandomizableContainer != null && clsRandomizableContainer.isInstance(container))) {
+                    if (mRandGetLootTable != null) {
+                        return mRandGetLootTable.invoke(container) != null;
+                    }
+                    if (fRandLootTable != null) {
+                        return fRandLootTable.invoke(container) != null;
+                    }
+                }
+                MethodHandle probe = LOOT_TABLE_PROBE_CACHE.get(container.getClass());
+                if (probe != NO_LOOT_PROBE) {
+                    return probe.invoke(container) != null;
+                }
+                return false;
+            } catch (Throwable t) {
+                rethrowIfFatal(t);
+                warn(DIAG_INVOKE_ERROR, "hasPendingLootTable probe failed: " + t);
+                return true;
             }
         }
 
@@ -3132,6 +3292,66 @@ public final class VanillaPortBusBridge {
                 }
             }
             return null;
+        }
+
+        private static MethodHandle bindUniqueFieldGetter(
+            MethodHandles.Lookup lookup, Class<?> owner, Class<?> fieldType
+        ) {
+            Field found = null;
+            for (Class<?> c = owner; c != null && c != Object.class; c = c.getSuperclass()) {
+                Field[] fields = c.getDeclaredFields();
+                for (int i = 0; i < fields.length; i++) {
+                    Field f = fields[i];
+                    if (f.isSynthetic() || Modifier.isStatic(f.getModifiers())) {
+                        continue;
+                    }
+                    if (f.getType() == fieldType) {
+                        if (found != null) {
+                            return null;
+                        }
+                        found = f;
+                    }
+                }
+            }
+            if (found == null) {
+                return null;
+            }
+            try {
+                tryMakeAccessible(found);
+                return lookup.unreflectGetter(found);
+            } catch (IllegalAccessException | RuntimeException e) {
+                return null;
+            }
+        }
+
+        private static MethodHandle[] bindTwoFieldGetters(
+            MethodHandles.Lookup lookup, Class<?> owner, Class<?> fieldType
+        ) {
+            List<Field> matches = new ArrayList<Field>(2);
+            for (Class<?> c = owner; c != null && c != Object.class; c = c.getSuperclass()) {
+                Field[] fields = c.getDeclaredFields();
+                for (int i = 0; i < fields.length; i++) {
+                    Field f = fields[i];
+                    if (f.isSynthetic() || Modifier.isStatic(f.getModifiers())) {
+                        continue;
+                    }
+                    if (fieldType.isAssignableFrom(f.getType())) {
+                        matches.add(f);
+                    }
+                }
+            }
+            if (matches.size() != 2) {
+                return null;
+            }
+            try {
+                Field f0 = matches.get(0);
+                Field f1 = matches.get(1);
+                tryMakeAccessible(f0);
+                tryMakeAccessible(f1);
+                return new MethodHandle[] { lookup.unreflectGetter(f0), lookup.unreflectGetter(f1) };
+            } catch (IllegalAccessException | RuntimeException e) {
+                return null;
+            }
         }
 
         private static MethodHandle bindMappedFieldGetter(

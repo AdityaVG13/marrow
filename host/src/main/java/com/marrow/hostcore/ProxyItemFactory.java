@@ -809,8 +809,72 @@ public final class ProxyItemFactory {
 
     /** Registers an {@link ItemDef88} keyed by {@code def.defId}. */
     public static void registerItemDef(ItemDef88 def) {
+        registerItemDef(def, 0);
+    }
+
+    /**
+     * Registers an {@link ItemDef88} with a non-negative cumulative {@code baseDefIndex} offset
+     * added to {@code def.defId} so multiple unmerged {@code MCNT} sections do not overwrite index
+     * {@code 0}. When {@code baseDefIndex == 0}, {@code def} is stored verbatim under
+     * {@code def.defId}.
+     */
+    public static void registerItemDef(ItemDef88 def, int baseDefIndex) {
         Objects.requireNonNull(def, "def");
-        ITEM_DEFS.put(Integer.valueOf(def.defId), def);
+        if (baseDefIndex < 0) {
+            throw new IllegalArgumentException("baseDefIndex must be non-negative: " + baseDefIndex);
+        }
+        if (baseDefIndex == 0) {
+            ITEM_DEFS.put(Integer.valueOf(def.defId), def);
+            return;
+        }
+        if (def.defId < 0) {
+            throw new IllegalArgumentException(
+                    "Cannot offset negative defId=" + def.defId + " by baseDefIndex=" + baseDefIndex);
+        }
+        long target = (long) def.defId + baseDefIndex;
+        if (target > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException(
+                    "defId overflow for defId=" + def.defId + " baseDefIndex=" + baseDefIndex);
+        }
+        ItemDef88 rebased = def.withDefId((int) target);
+        ITEM_DEFS.put(Integer.valueOf(rebased.defId), rebased);
+    }
+
+    /**
+     * Registers every non-null entry of {@code defs} with {@code baseDefIndex} applied and returns
+     * the next cumulative definition index ({@code baseDefIndex + defs.length}, or higher if any
+     * entry's offset {@code defId} exceeds that range).
+     */
+    public static int registerItemDefs(ItemDef88[] defs, int baseDefIndex) {
+        if (baseDefIndex < 0) {
+            throw new IllegalArgumentException("baseDefIndex must be non-negative: " + baseDefIndex);
+        }
+        if (defs == null || defs.length == 0) {
+            return baseDefIndex;
+        }
+        long next = (long) baseDefIndex + defs.length;
+        if (next > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException(
+                    "defId overflow for baseDefIndex=" + baseDefIndex + " count=" + defs.length);
+        }
+        int maxNext = (int) next;
+        for (int i = 0; i < defs.length; i++) {
+            ItemDef88 d = defs[i];
+            if (d == null) {
+                continue;
+            }
+            if (d.defId < 0) {
+                ItemDef88 assigned = d.withDefId(baseDefIndex + i);
+                ITEM_DEFS.put(Integer.valueOf(assigned.defId), assigned);
+            } else {
+                registerItemDef(d, baseDefIndex);
+                long after = (long) d.defId + baseDefIndex + 1L;
+                if (after > maxNext && after <= Integer.MAX_VALUE) {
+                    maxNext = (int) after;
+                }
+            }
+        }
+        return maxNext;
     }
 
     /** Returns the registered {@link ItemDef88} for {@code defId}, or {@code null} if absent. */

@@ -170,6 +170,8 @@ pub struct BloodstreamState {
     priv last_logged_zip_id: str
     priv last_logged_error: str
     priv last_logged_active_zip_key: str
+    priv pending_msfu_bytes: [u8; 992]
+    priv has_pending_msfu: bool
 }
 
 /// Creates a fresh `BloodstreamState` initialized to preset `0` (`Off`),
@@ -243,6 +245,8 @@ pub fn BloodstreamState.new() -> BloodstreamState {
         last_logged_zip_id: "",
         last_logged_error: "",
         last_logged_active_zip_key: "",
+        pending_msfu_bytes: [0u8; 992],
+        has_pending_msfu: false,
     }
 }
 
@@ -3063,6 +3067,141 @@ pub fn destroy(mut st: BloodstreamState) needs { gl_api.GlDispatch } {
     st.last_trans_h = 0i32
     st.last_host_zip_cfg = ""
     st.last_host_zip_prof_cfg = ""
+    st.pending_msfu_bytes = [0u8; 992]
+    st.has_pending_msfu = false
+}
+
+/// Serialized byte length of the little-endian `QUERY_SHADER_STATE` wire payload (`16 + 27 * 4`).
+pub const BS_SHADER_STATE_WIRE_BYTES: u64 = 124u64
+
+/// Dense stage-program table length matching `ShaderGbufferBridge.STAGE_TABLE_SIZE`.
+pub const BS_SHADER_STAGE_TABLE_LEN: u64 = 27u64
+
+priv fn bs_u32_to_gl_i32(v: u32) -> i32 {
+    if v > 0x7FFF_FFFFu32 { 0i32 } else { v.to_i32() }
+}
+
+priv fn bs_stage_wire_index(stage: str) -> u64 {
+    match stage {
+        "shadow" => 1u64,
+        "shadow_solid" => 2u64,
+        "shadow_cutout" => 3u64,
+        "shadow_water" => 4u64,
+        "shadow_entities" => 5u64,
+        "gbuffers_basic" => 10u64,
+        "gbuffers_skybasic" => 11u64,
+        "gbuffers_skytextured" => 12u64,
+        "gbuffers_clouds" => 13u64,
+        "gbuffers_terrain" => 14u64,
+        "gbuffers_damagedblock" => 15u64,
+        "gbuffers_block" => 16u64,
+        "gbuffers_beaconbeam" => 17u64,
+        "gbuffers_item" => 18u64,
+        "gbuffers_entities" => 19u64,
+        "gbuffers_armor_glint" => 20u64,
+        "gbuffers_weather" => 21u64,
+        "gbuffers_hand" => 22u64,
+        "gbuffers_water" => 23u64,
+        "gbuffers_hand_water" => 24u64,
+        "gbuffers_textured" => 25u64,
+        "gbuffers_textured_lit" => 26u64,
+        _ => 0u64,
+    }
+}
+
+/// Packs Bloodstream's active external `.zip` shaderpack GPU state into the canonical
+/// `124`-byte little-endian `QUERY_SHADER_STATE` wire layout:
+/// `enabled: u8` (`0`), `flags: u8` (`1`, reserved `0`), `shadow_res: u16` (`2..4`),
+/// `gbuffer_fbo: i32` (`4..8`), `shadow_fbo: i32` (`8..12`), `depthtex1: i32` (`12..16`),
+/// and `stage_programs[27]: i32` (`16..124`, indexed by `ShaderGbufferBridge.STAGE_*`).
+///
+/// Returns an all-zero buffer when no external `.zip` shaderpack is active and ready
+/// (including `Off` and built-in LDR presets). Uses `wire.put_*_le` (backed directly by
+/// `prim.write_*_le`) and performs zero heap allocations.
+pub fn bs_export_shader_state_wire(st: BloodstreamState) -> [u8; 124] {
+    let out: [u8; 124] = [0u8; 124]
+    if active_source_kind(st) != .ExternalZipPack || !st.pass_rt.ready {
+        return out
+    }
+    out[0u64] = 1u8
+    out[1u64] = 0u8
+    let sres_u16: u16 = if st.pass_rt.pool.shadow_res > 0xFFFFu32 {
+        0xFFFFu16
+    } else {
+        st.pass_rt.pool.shadow_res.to_u16()
+    }
+    let gbuf_terrain_fbo: u32 = 0u32
+    let gbuf_basic_fbo: u32 = 0u32
+    let gbuf_any_fbo: u32 = 0u32
+    let i: u64 = 0u64
+    while i < st.pass_rt.passes.len() {
+        let stage_idx: u64 = bs_stage_wire_index(st.pass_rt.passes[i].stage)
+        let pfbo: u32 = st.pass_rt.passes[i].fbo
+        if stage_idx > 0u64 && stage_idx < BS_SHADER_STAGE_TABLE_LEN {
+            wire.put_i32_le(mut out, 16u64 + stage_idx * 4u64, bs_u32_to_gl_i32(st.pass_rt.passes[i].program))
+            if stage_idx == 14u64 && pfbo != 0u32 && gbuf_terrain_fbo == 0u32 {
+                gbuf_terrain_fbo = pfbo
+            } else if stage_idx == 10u64 && pfbo != 0u32 && gbuf_basic_fbo == 0u32 {
+                gbuf_basic_fbo = pfbo
+            }
+        }
+        if st.pass_rt.passes[i].kind == .Gbuffers && pfbo != 0u32 && gbuf_any_fbo == 0u32 {
+            gbuf_any_fbo = pfbo
+        }
+        i += 1u64
+    }
+    let gbuf_fbo: u32 = if gbuf_terrain_fbo != 0u32 {
+        gbuf_terrain_fbo
+    } else if gbuf_basic_fbo != 0u32 {
+        gbuf_basic_fbo
+    } else if gbuf_any_fbo != 0u32 {
+        gbuf_any_fbo
+    } else {
+        st.pass_rt.pool.colortex0_fbo
+    }
+    wire.put_u16_le(mut out, 2u64, sres_u16)
+    wire.put_i32_le(mut out, 4u64, bs_u32_to_gl_i32(gbuf_fbo))
+    wire.put_i32_le(mut out, 8u64, bs_u32_to_gl_i32(st.pass_rt.pool.shadow_fbo))
+    wire.put_i32_le(mut out, 12u64, bs_u32_to_gl_i32(st.pass_rt.pool.depthtex[1u64]))
+    out
+}
+
+/// Decodes and validates a hex-encoded `992`-byte `MSFU` v1 shader-frame uniform packet
+/// (`1,984` hexadecimal ASCII characters) and stores the decoded bytes on `st` for
+/// forwarding into `pass_runner`. Returns `false` without mutating any previously stored
+/// packet when `hex` has the wrong length, contains a non-hex byte, or fails
+/// `gpu.parse_msfu_uniforms` header/payload validation. Performs zero heap allocations.
+pub fn bs_apply_msfu_config_hex(mut st: BloodstreamState, hex: str) -> bool {
+    let raw: [u8] = hex
+    if raw.len() != gpu.MSFU_TOTAL_BYTES * 2u64 {
+        return false
+    }
+    let decoded: [u8; 992] = [0u8; 992]
+    let i: u64 = 0u64
+    while i < gpu.MSFU_TOTAL_BYTES {
+        let .Some(hi) = std.enc.hex_nibble(raw[i * 2u64]) else { return false }
+        let .Some(lo) = std.enc.hex_nibble(raw[i * 2u64 + 1u64]) else { return false }
+        decoded[i] = (hi << 4u8) | lo
+        i += 1u64
+    }
+    if gpu.parse_msfu_uniforms(decoded) is .None {
+        return false
+    }
+    st.pending_msfu_bytes = decoded
+    st.has_pending_msfu = true
+    true
+}
+
+/// Returns `true` when `st` currently holds a validated `992`-byte `MSFU` v1 packet
+/// applied via `bs_apply_msfu_config_hex`.
+pub fn bs_has_pending_msfu(st: BloodstreamState) -> bool {
+    st.has_pending_msfu
+}
+
+/// Returns the most recently validated `992`-byte `MSFU` v1 packet stored on `st`
+/// (all zeros when `bs_has_pending_msfu(st)` is `false`).
+pub fn bs_pending_msfu_bytes(st: BloodstreamState) -> [u8; 992] {
+    st.pending_msfu_bytes
 }
 
 // ---------------------------------------------------------------------------

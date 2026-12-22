@@ -217,10 +217,10 @@ pub fn inspect_graph(g: glsl.CompiledPassGraph) {
         type: "table",
         headers: ["Shaderpack", "Shadow map", "Core 330 & 410", "Runtime status"],
         rows: [
-          ["BSL", "`2048 px`", "Compiles & links", "Composite pass live today; `gbuffers_*` + `shadow` in rollout"],
-          ["Complementary Reimagined", "`2048 px`", "Compiles & links", "`gbuffers_*` + `shadow` pass parity in active rollout"],
-          ["MakeUp-UltraFast", "`840 px`", "Compiles & links", "`gbuffers_*` + `shadow` pass parity in active rollout"],
-          ["Bliss", "`2048 px`", "Compiles & links", "`gbuffers_*` + `shadow` pass parity in active rollout"],
+          ["BSL", "`2048 px`", "Compiles & links", "Composite live (`178.1 FPS` / `2.25 ms`); `gbuffers_*` + `shadow` in rollout"],
+          ["Complementary Reimagined", "`2048 px`", "Compiles & links", "Voxel clouds fixed visually; `2.0 FPS` (`474.9 ms`) regression fix in progress"],
+          ["MakeUp-UltraFast", "`840 px`", "Compiles & links", "`840 px` active; dark teal fog + `7.0 FPS` fixes in progress"],
+          ["Bliss", "`2048 px`", "Compiles & links", "`3.3 FPS` white sky/dark void fixes in progress"],
         ],
       },
       {
@@ -354,7 +354,7 @@ test "minimal shaderpack resolves fallback and formats" {
         type: "callout",
         tone: "status",
         title: "Build and benchmark status",
-        text: "`mods/vessel`, `packages/core/patch` (`MCPT1`, `15` targets), and `packages/core/mappings` (`MVMAP`) compile and pass unit and property tests today, and `marrow fuse --compile` embeds `MCPT1` (`marrow/mcpt1`) directly into `.clot`. The unified multi-release `host-core` agent (`marrow-agent-core.jar`) passes all **19/19** `host-core` suites across all 3 Minecraft versions (`1.7.10`, `1.21.1`, `26.1.2`, including the 15-target `PatcherV2Test` golden and `ShaderGbufferBridgeTest`) on JDK 25 and JRE 8, backed by byte-exact `CrossLangWireTest` checks and **2,067** `javap`-verified `MVMAP` entries across `1.7.10`, `1.21.1`, and `26.1.2`. Live JVM/OpenGL hookup and multi-machine hardware A/B parity runs are still pending, so no FPS or heap-reduction numbers are published yet.",
+        text: "`mods/vessel`, `packages/core/patch` (`MCPT1`, `15` targets), and `packages/core/mappings` (`MVMAP`) compile and pass unit and property tests today, and `marrow fuse --compile` embeds `MCPT1` (`marrow/mcpt1`) directly into `.clot`. The unified multi-release `host-core` agent (`marrow-agent-core.jar`) passes all **19/19** `host-core` suites across all 3 Minecraft versions (`1.7.10`, `1.21.1`, `26.1.2`, including the 15-target `PatcherV2Test` golden and `ShaderGbufferBridgeTest`) on JDK 25 and JRE 8, backed by byte-exact `CrossLangWireTest` checks and **2,083** `javap`-verified `MVMAP` entries across `1.7.10`, `1.21.1`, and `26.1.2`. Live JVM/OpenGL hookup and multi-machine hardware A/B parity runs are still pending, so no FPS or heap-reduction numbers are published yet.",
       },
       {
         type: "h2",
@@ -470,7 +470,7 @@ pub fn build_patch_table() -> Vec<u8> fails { patch.PatchError } {
       },
       {
         type: "p",
-        text: "`MCPT1` always records Mojang internal names (slash-separated, never `.`-separated). To rewrite obfuscated targets without shipping text parsers inside `marrow-agent-core.jar`, `packages/core/mappings` (`mvmap.blood`, Tier 2) compiles mappings into the compact `MVMAP` v1 binary table: an 8-byte magic header (`\"MVMAP\\0\\0\\1\"`), a `32 B` `MVMAP_HEADER_BYTES` header, `36 B` `MVMAP_ENTRY_BYTES` records sorted by `xxh64(canonical_key, 0)` for `O(log N)` binary search, a UTF-8 string pool, and a trailing `32 B` `MVMAP_CHECKSUM_BYTES` BLAKE3-256 digest. Built-in tables (`packages/core/mappings/builtin.blood`) ship **2,067** `javap`-verified entries across `1.7.10`, `1.21.1`, and `26.1.2`.",
+        text: "`MCPT1` always records Mojang internal names (slash-separated, never `.`-separated). To rewrite obfuscated targets without shipping text parsers inside `marrow-agent-core.jar`, `packages/core/mappings` (`mvmap.blood`, Tier 2) compiles mappings into the compact `MVMAP` v1 binary table: an 8-byte magic header (`\"MVMAP\\0\\0\\1\"`), a `32 B` `MVMAP_HEADER_BYTES` header, `36 B` `MVMAP_ENTRY_BYTES` records sorted by `xxh64(canonical_key, 0)` for `O(log N)` binary search, a UTF-8 string pool, and a trailing `32 B` `MVMAP_CHECKSUM_BYTES` BLAKE3-256 digest. Built-in tables (`packages/core/mappings/builtin.blood`) ship **2,083** `javap`-verified entries across `1.7.10`, `1.21.1`, and `26.1.2`.",
       },
       {
         type: "p",
@@ -633,7 +633,7 @@ test "vessel vanilla parity disables all ten modules" {
             "Tier 3",
             "`9`",
             "Mod SDK, storage, GPU renderer, and world runtime",
-            "`marrow` (11-service capability-split mod SDK v2, 115 opcodes across `Core`, `Input`, `Assets`, `Net`, `Admin`, `UiV2`, `GpuV2`, `WorldRead`, `WorldWrite`, `Save`, `DataV2`, including `PortBus`, `Core.state_handle_{get,set}`, `Core.cfg_get_str`, `Core.event_context`, `Core.gui_screen_open/id`, `Core.camera_pose`, and `GpuV2.mesh_upload_v32/unregister`; plus deprecated v1 compatibility wrappers), `storage`, `progress`, `worldgen`, `bot`, `importer`, `gpu`, `world_mirror`, `world_pool`",
+            "`marrow` (11-service capability-split mod SDK v2, 118 opcodes across `Core`, `Input`, `Assets`, `Net`, `Admin`, `UiV2`, `GpuV2`, `WorldRead`, `WorldWrite`, `Save`, `DataV2`, including `PortBus`, `Core.state_handle_{get,set}`, `Core.cfg_get_str`, `Core.event_context`, `Core.gui_screen_open/id`, `Core.camera_pose`, `WorldWrite.port_sync_state`, `WorldWrite.close_screen`, `DataV2.read_clot_section`, and `GpuV2.mesh_upload_v32/unregister`; plus deprecated v1 compatibility wrappers), `storage`, `progress`, `worldgen`, `bot`, `importer`, `gpu`, `world_mirror`, `world_pool`",
           ],
           [
             "Tier 4",
@@ -710,7 +710,7 @@ marrow check --strict-wiring --json`,
           ["Test suite & strict wiring", "`0` refused tests; `0` Blood strict-wiring violations; `8` `marrow prop` suites"],
           ["Single native CLI", "`34` CLI commands (including `e2e`, `record`, `extract-baselines`, `prop`, `parity`, `snapshot`, `sdk install`, `audit-mods`, `gen-200-mods`)"],
           ["OpenGL dispatch & shaders", "`101` `GlDispatch` GL 3.3/4.1 Core ops; `140/140` stages compile & link at GLSL 330/410 Core across `BSL`, `Complementary Reimagined`, `MakeUp-UltraFast`, and `Bliss` (composite `BSL` live)"],
-          ["MVMAP mappings", "`2,067` `javap`-verified entries across `1.7.10`, `1.21.1`, and `26.1.2`"],
+          ["MVMAP mappings", "`2,083` `javap`-verified entries across `1.7.10`, `1.21.1`, and `26.1.2`"],
           ["Vanilla recipes & fonts", "`2,805/2,805` vanilla `1.21.1` + `26.1.2` recipes compiled (`0` dropped); active `ascii.png`, `nonlatin_european.png`, and `default.json` fonts from `ResourceManager` / JAR"],
           ["Host bridge & wire ABI", "`19/19` `host-core` suites (`marrow-agent-core.jar`) across all 3 MC versions"],
         ],

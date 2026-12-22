@@ -286,7 +286,7 @@ Package {
       { type: "h2", id: "test", text: "3. Test in memory with SimHostV2" },
       {
         type: "p",
-        text: "`marrow.SimHostV2` implements all 115 opcodes across the 11 capability-split SDK v2 services in memory (`Core`, `Input`, `Assets`, `Net`, `Admin`, `UiV2`, `GpuV2`, `WorldRead`, `WorldWrite`, `Save`, `DataV2`, including `PortBus`) with no JVM or window needed. Wrapping the idle tick check in `@budget(max_heap_allocs: 0)` proves it allocates zero heap bytes.",
+        text: "`marrow.SimHostV2` implements all 118 opcodes across the 11 capability-split SDK v2 services in memory (`Core`, `Input`, `Assets`, `Net`, `Admin`, `UiV2`, `GpuV2`, `WorldRead`, `WorldWrite`, `Save`, `DataV2`, including `PortBus`) with no JVM or window needed. Wrapping the idle tick check in `@budget(max_heap_allocs: 0)` proves it allocates zero heap bytes.",
       },
       {
         type: "code",

@@ -31,7 +31,7 @@ export const COMING_FROM_ECOSYSTEM: DocPage[] = [
         type: "callout",
         tone: "info",
         title: "One API across 1.7.10, 1.21.1, and 26.1.2",
-        text: "Marrow attaches straight to unmodified vanilla Minecraft on `1.7.10`, `1.21.1`, and `26.1.2` with no Baubles, Curios, or Trinkets wrapper layer (`1.7.10` standalone live capture verified `10/10` cold-start `200 OK`, `fboEnable:true`, zero Forge; full mod parity continues expanding). Declare target versions in `marrow.blood` (`mc: [\"1.7.10\", \"1.21.1\", \"26.1.2\"]`) and branch on `marrow.Core.mc_code()` (`10710`, `12101`, or `260102`) in the 11-service capability-split mod SDK v2 (**115 opcodes**). `marrow fuse --compile` defaults to `--release`, auto-harvests `MCNT`, and embeds compiled `.bmod` payloads today (use `marrow sdk install` or `--sdk` / `MARROW_SDK` out-of-tree); full live `marrow.World` host mirroring continues expanding.",
+        text: "Marrow attaches straight to unmodified vanilla Minecraft on `1.7.10`, `1.21.1`, and `26.1.2` with no Baubles, Curios, or Trinkets wrapper layer (`1.7.10` standalone live capture verified `10/10` cold-start `200 OK`, `fboEnable:true`, zero Forge; full mod parity continues expanding). Declare target versions in `marrow.blood` (`mc: [\"1.7.10\", \"1.21.1\", \"26.1.2\"]`) and branch on `marrow.Core.mc_code()` (`10710`, `12101`, or `260102`) in the 11-service capability-split mod SDK v2 (**118 opcodes**). `marrow fuse --compile` defaults to `--release`, auto-harvests `MCNT`, and embeds compiled `.bmod` payloads today (use `marrow sdk install` or `--sdk` / `MARROW_SDK` out-of-tree); full live `marrow.World` host mirroring continues expanding.",
       },
       { type: "h2", id: "curios-map", text: "At a glance" },
       {

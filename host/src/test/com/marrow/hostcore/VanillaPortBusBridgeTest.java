@@ -65,6 +65,7 @@ public final class VanillaPortBusBridgeTest {
         testReflectiveIdentityMissingClasses();
         testStorageTransferRequestCodec();
         testRandomConservation1500Ops();
+        testN10SimulateLootChestAndInternBridgeReadOnly();
 
         System.out.println("[VanillaPortBusBridgeTest] passed=" + passed + " failed=" + failed);
         if (failed > 0) {
@@ -1499,6 +1500,225 @@ public final class VanillaPortBusBridgeTest {
         eq(64, bridge.extractItem(chest, VanillaPortBusBridge.FACE_DOWN, "minecraft:stone", 0, 64, false, true).moved, "26.1.2 extract 64");
         check(chest.getItem(0) == Mod26Stack.EMPTY, "26.1.2 slot 0 cleared to EMPTY");
         eq(2, chest.changed, "26.1.2 setChanged called twice");
+    }
+
+    public static class Mod26LootChest implements Mod26Cont {
+        public Object lootTable;
+        public final Mod26Stack[] slots = new Mod26Stack[27];
+        public int unpackCalls;
+        public int getItemCalls;
+        private final Mod26Item lootItem;
+
+        Mod26LootChest(Object lootTable, Mod26Item lootItem) {
+            this.lootTable = lootTable;
+            this.lootItem = lootItem;
+            Arrays.fill(slots, Mod26Stack.EMPTY);
+        }
+
+        public Object getLootTable() {
+            return lootTable;
+        }
+
+        private void unpackIfNeeded() {
+            if (lootTable != null) {
+                unpackCalls++;
+                lootTable = null;
+                slots[0] = new Mod26Stack(lootItem, 3);
+            }
+        }
+
+        @Override public int getContainerSize() { return 27; }
+        @Override public Mod26Stack getItem(int s) { getItemCalls++; unpackIfNeeded(); return slots[s]; }
+        @Override public void setItem(int s, Mod26Stack st) { unpackIfNeeded(); slots[s] = st; }
+        @Override public int getMaxStackSize() { return 64; }
+        @Override public boolean canPlaceItem(int s, Mod26Stack st) { return true; }
+        @Override public void setChanged() {}
+    }
+
+    public static final class Mod26FieldOnlyLootChest implements Mod26Cont {
+        private Object lootTable;
+        public int getItemCalls;
+        Mod26FieldOnlyLootChest(Object lootTable) { this.lootTable = lootTable; }
+        @Override public int getContainerSize() { return 9; }
+        @Override public Mod26Stack getItem(int s) { getItemCalls++; return Mod26Stack.EMPTY; }
+        @Override public void setItem(int s, Mod26Stack st) {}
+        @Override public int getMaxStackSize() { return 64; }
+        @Override public boolean canPlaceItem(int s, Mod26Stack st) { return true; }
+        @Override public void setChanged() {}
+    }
+
+    public static final class Mod26ResKey {
+        final String id;
+        Mod26ResKey(String id) { this.id = id; }
+    }
+
+    public static final class ObfLootChest implements Mod26Cont {
+        public Mod26ResKey lt;
+        public int getItemCalls;
+        ObfLootChest(Mod26ResKey lt) { this.lt = lt; }
+        public Mod26ResKey k() { return lt; }
+        @Override public int getContainerSize() { return 9; }
+        @Override public Mod26Stack getItem(int s) { getItemCalls++; return Mod26Stack.EMPTY; }
+        @Override public void setItem(int s, Mod26Stack st) {}
+        @Override public int getMaxStackSize() { return 64; }
+        @Override public boolean canPlaceItem(int s, Mod26Stack st) { return true; }
+        @Override public void setChanged() {}
+    }
+
+    public static final class Mod26Compound implements Mod26Cont {
+        private final Mod26Cont container1;
+        private final Mod26Cont container2;
+        Mod26Compound(Mod26Cont a, Mod26Cont b) { this.container1 = a; this.container2 = b; }
+        @Override public int getContainerSize() { return container1.getContainerSize() + container2.getContainerSize(); }
+        @Override public Mod26Stack getItem(int s) {
+            return s < container1.getContainerSize() ? container1.getItem(s) : container2.getItem(s - container1.getContainerSize());
+        }
+        @Override public void setItem(int s, Mod26Stack st) {}
+        @Override public int getMaxStackSize() { return 64; }
+        @Override public boolean canPlaceItem(int s, Mod26Stack st) { return true; }
+        @Override public void setChanged() {}
+    }
+
+    private static void testN10SimulateLootChestAndInternBridgeReadOnly() throws Throwable {
+        // 1. Un-unpacked loot chest via ReflectiveContainerOps (26.1.2 Mojang names + field-only + CompoundContainer).
+        List<RawSym> syms = new ArrayList<RawSym>();
+        addClass(syms, "net/minecraft/world/Container", Mod26Cont.class);
+        addClass(syms, "net/minecraft/world/CompoundContainer", Mod26Compound.class);
+        addClass(syms, "net/minecraft/core/Direction", Mod26Dir.class);
+        addClass(syms, "net/minecraft/world/item/ItemStack", Mod26Stack.class);
+        addClass(syms, "net/minecraft/world/item/Item", Mod26Item.class);
+        SymbolTable st = buildSymbolTable(HostAbi.MC_26_1_2, syms);
+        final Mod26Item diamond = new Mod26Item("minecraft:diamond");
+        final Mod26Item stone = new Mod26Item("minecraft:stone");
+        ItemResolver res = new ItemResolver() {
+            @Override public String getItemId(Object item) { return ((Mod26Item) item).id; }
+            @Override public Object resolveItem(String id) {
+                if ("minecraft:diamond".equals(id)) return diamond;
+                if ("minecraft:stone".equals(id)) return stone;
+                return null;
+            }
+        };
+        VanillaPortBusBridge bridge = VanillaPortBusBridge.createReflective(
+            HostAbi.MC_26_1_2, st, VanillaPortBusBridgeTest.class.getClassLoader(), res, null, null, new HostDiagRing());
+
+        Mod26LootChest lootChest = new Mod26LootChest("minecraft:chests/simple_dungeon", diamond);
+        TransferResult simExt = bridge.extractItem(lootChest, VanillaPortBusBridge.FACE_DOWN, "minecraft:diamond", 0, 5, true, true);
+        eq(0L, simExt.moved, "sim extract on unopened loot chest moves 0");
+        eq(RejectReason.NOT_FOUND, simExt.rejectReason, "sim extract on unopened loot chest reports NOT_FOUND");
+        eq(0, lootChest.getItemCalls, "sim extract made 0 getItem calls on unopened loot chest");
+        eq(0, lootChest.unpackCalls, "sim extract made 0 unpackLootTable calls");
+
+        TransferResult simIns = bridge.insertItem(lootChest, VanillaPortBusBridge.FACE_UP, "minecraft:stone", 0, 10, true, true);
+        eq(10L, simIns.moved, "sim insert treats unopened loot chest slots as empty");
+        eq(0, lootChest.getItemCalls, "sim insert made 0 getItem calls on unopened loot chest");
+        eq(0, lootChest.unpackCalls, "sim insert made 0 unpackLootTable calls");
+
+        ContainerSummary sum = bridge.querySummary(lootChest, VanillaPortBusBridge.FACE_UP);
+        eq(0L, sum.totalItemCount, "querySummary on unopened loot chest reports empty");
+        eq(0, lootChest.getItemCalls, "querySummary made 0 getItem calls on unopened loot chest");
+        eq(0, lootChest.unpackCalls, "querySummary made 0 unpackLootTable calls");
+
+        // Field-only lootTable variant (no getLootTable getter).
+        Mod26FieldOnlyLootChest fieldOnly = new Mod26FieldOnlyLootChest("minecraft:chests/abandoned_mineshaft");
+        bridge.extractItem(fieldOnly, VanillaPortBusBridge.FACE_DOWN, "", 0, 1, true, false);
+        bridge.insertItem(fieldOnly, VanillaPortBusBridge.FACE_UP, "minecraft:stone", 0, 1, true, true);
+        eq(0, fieldOnly.getItemCalls, "field-only lootTable skipped getItem on simulate");
+
+        // CompoundContainer double chest where second half is unopened.
+        Mod26Chest openHalf = new Mod26Chest();
+        Mod26Compound dblLoot = new Mod26Compound(openHalf, lootChest);
+        bridge.extractItem(dblLoot, VanillaPortBusBridge.FACE_DOWN, "", 0, 1, true, false);
+        eq(0, lootChest.getItemCalls, "double chest with unopened half skipped getItem on simulate");
+        eq(0, lootChest.unpackCalls, "double chest with unopened half did not unpack");
+
+        // Real (simulate == false) extract unpacks and pulls the 3 diamonds.
+        TransferResult realExt = bridge.extractItem(lootChest, VanillaPortBusBridge.FACE_DOWN, "minecraft:diamond", 0, 5, false, true);
+        eq(3L, realExt.moved, "real extract unpacked 3 diamonds");
+        eq(1, lootChest.unpackCalls, "real extract unpacked exactly once");
+
+        // Obfuscated RandomizableContainerBlockEntity mapped via SymbolTable (1.21.1).
+        List<RawSym> obfSyms = new ArrayList<RawSym>();
+        addClass(obfSyms, "net/minecraft/world/Container", Mod26Cont.class);
+        addClass(obfSyms, "net/minecraft/world/level/block/entity/RandomizableContainerBlockEntity", ObfLootChest.class);
+        addClass(obfSyms, "net/minecraft/resources/ResourceKey", Mod26ResKey.class);
+        addClass(obfSyms, "net/minecraft/world/item/ItemStack", Mod26Stack.class);
+        addClass(obfSyms, "net/minecraft/world/item/Item", Mod26Item.class);
+        addMethod(obfSyms, "net/minecraft/world/Container", "getContainerSize", "()I", "getContainerSize", "()I");
+        addMethod(obfSyms, "net/minecraft/world/Container", "getItem", "(I)Lnet/minecraft/world/item/ItemStack;", "getItem", "(I)" + desc(Mod26Stack.class));
+        addMethod(obfSyms, "net/minecraft/world/Container", "setItem", "(ILnet/minecraft/world/item/ItemStack;)V", "setItem", "(I" + desc(Mod26Stack.class) + ")V");
+        addMethod(obfSyms, "net/minecraft/world/Container", "getMaxStackSize", "()I", "getMaxStackSize", "()I");
+        addMethod(obfSyms, "net/minecraft/world/Container", "canPlaceItem", "(ILnet/minecraft/world/item/ItemStack;)Z", "canPlaceItem", "(I" + desc(Mod26Stack.class) + ")Z");
+        addMethod(obfSyms, "net/minecraft/world/Container", "setChanged", "()V", "setChanged", "()V");
+        addMethod(obfSyms, "net/minecraft/world/level/block/entity/RandomizableContainerBlockEntity", "getLootTable",
+            "()Lnet/minecraft/resources/ResourceKey;", "k", "()" + desc(Mod26ResKey.class));
+        addField(obfSyms, "net/minecraft/world/item/ItemStack", "EMPTY", "EMPTY", desc(Mod26Stack.class));
+        addMethod(obfSyms, "net/minecraft/world/item/ItemStack", "isEmpty", "()Z", "isEmpty", "()Z");
+        addMethod(obfSyms, "net/minecraft/world/item/ItemStack", "getCount", "()I", "getCount", "()I");
+        addMethod(obfSyms, "net/minecraft/world/item/ItemStack", "getMaxStackSize", "()I", "getMaxStackSize", "()I");
+        addMethod(obfSyms, "net/minecraft/world/item/ItemStack", "getItem", "()Lnet/minecraft/world/item/Item;", "getItem", "()" + desc(Mod26Item.class));
+        VanillaPortBusBridge obfBridge = VanillaPortBusBridge.createReflective(
+            HostAbi.MC_1_21_1, buildSymbolTable(HostAbi.MC_1_21_1, obfSyms),
+            VanillaPortBusBridgeTest.class.getClassLoader(), res, null, null, new HostDiagRing());
+        ObfLootChest obfChest = new ObfLootChest(new Mod26ResKey("minecraft:chests/end_city"));
+        obfBridge.extractItem(obfChest, VanillaPortBusBridge.FACE_DOWN, "", 0, 1, true, false);
+        eq(0, obfChest.getItemCalls, "obfuscated mapped RandomizableContainerBlockEntity skipped getItem on simulate");
+        obfChest.lt = null;
+        obfBridge.extractItem(obfChest, VanillaPortBusBridge.FACE_DOWN, "", 0, 1, true, false);
+        check(obfChest.getItemCalls > 0, "once lootTable is null, getItem runs normally");
+
+        // 2. ComponentInternBridge receives 0 new entries and 0 delta emissions on simulate == true.
+        final int[] deltas = { 0 };
+        ComponentInternBridge cib = new ComponentInternBridge(new ComponentInternBridge.DeltaSink() {
+            @Override
+            public boolean onDelta(long channelHash, int metaId, byte[] frame, int off, int len) {
+                deltas[0]++;
+                return true;
+            }
+        });
+        int knownMeta = cib.internCanonical(makePatch("Known Ticket", 1));
+        int knownRefsBefore = cib.refCount(knownMeta);
+        int sizeBefore = cib.size();
+        int deltasBefore = deltas[0];
+
+        MockOps ops = new MockOps();
+        VanillaPortBusBridge metaBridge = newMockBridge(ops, cib, new HostDiagRing());
+        SimpleMockContainer chest = new SimpleMockContainer(4);
+        chest.putRaw(0, new MockStack("minecraft:paper", 5, 64, makePatch("Uninterned Relic", 77)));
+        chest.putRaw(1, new MockStack("minecraft:paper", 4, 64, makePatch("Known Ticket", 1)));
+
+        TransferResult sInsPlain = metaBridge.insertItem(chest, VanillaPortBusBridge.FACE_UP, "minecraft:paper", 0, 10, true, true);
+        eq(10L, sInsPlain.moved, "sim insert plain into remaining empty slots");
+        eq(sizeBefore, cib.size(), "sim insert plain added 0 ComponentInternBridge entries");
+        eq(deltasBefore, deltas[0], "sim insert plain emitted 0 deltas");
+        eq(knownRefsBefore, cib.refCount(knownMeta), "sim insert plain left knownMeta refCount unchanged");
+
+        TransferResult sInsKnown = metaBridge.insertItem(chest, VanillaPortBusBridge.FACE_UP, "minecraft:paper", knownMeta, 10, true, true);
+        eq(10L, sInsKnown.moved, "sim insert knownMeta merges into slot 1");
+        eq(sizeBefore, cib.size(), "sim insert knownMeta added 0 entries");
+        eq(deltasBefore, deltas[0], "sim insert knownMeta emitted 0 deltas");
+        eq(knownRefsBefore, cib.refCount(knownMeta), "sim insert knownMeta left refCount unchanged");
+
+        TransferResult sExtExact = metaBridge.extractItem(chest, VanillaPortBusBridge.FACE_DOWN, "minecraft:paper", 0, 10, true, true);
+        eq(0L, sExtExact.moved, "sim extract exact plain skips both meta stacks");
+        eq(sizeBefore, cib.size(), "sim extract exact added 0 entries");
+
+        TransferResult sExtKnown = metaBridge.extractItem(chest, VanillaPortBusBridge.FACE_DOWN, "minecraft:paper", knownMeta, 10, true, true);
+        eq(4L, sExtKnown.moved, "sim extract exact knownMeta finds 4");
+        eq(sizeBefore, cib.size(), "sim extract exact knownMeta added 0 entries");
+
+        TransferResult sExtFuzzy = metaBridge.extractItem(chest, VanillaPortBusBridge.FACE_DOWN, "minecraft:paper", 0, 10, true, false);
+        eq(9L, sExtFuzzy.moved, "sim extract fuzzy counts both stacks without interning");
+        eq(sizeBefore, cib.size(), "sim extract fuzzy added 0 entries");
+        eq(deltasBefore, deltas[0], "sim extract fuzzy emitted 0 deltas");
+
+        ContainerSummary roSum = metaBridge.querySummary(chest, VanillaPortBusBridge.FACE_UP, true);
+        eq(9L, roSum.totalItemCount, "read-only querySummary counts both stacks");
+        eq(sizeBefore, cib.size(), "read-only querySummary added 0 entries");
+
+        // Real extract interns the previously un-interned stack.
+        TransferResult rExtFuzzy = metaBridge.extractItem(chest, VanillaPortBusBridge.FACE_DOWN, "minecraft:paper", 0, 5, false, false);
+        eq(5L, rExtFuzzy.moved, "real extract moved 5");
+        eq(sizeBefore + 1, cib.size(), "real extract interned the new stack");
     }
 
     // -------------------------------------------------------------------------

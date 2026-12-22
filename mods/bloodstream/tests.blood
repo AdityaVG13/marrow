@@ -1584,3 +1584,237 @@ test "should_skip_world_post and on_world_post drain pending autoscan once with 
     }
     assert gl_api.mock_gl_is_clean(mock)
 }
+
+priv fn bs_t_make_zip_meta(id: str) -> ZipPackMeta {
+    ZipPackMeta {
+        id: id.clone(),
+        name: id.clone(),
+        path: "shaderpacks/test.zip",
+        dim_id: 0i32,
+        active_profile: "",
+        target_version: 330u16,
+        pass_count: 1u32,
+        upgraded_stages: 2u32,
+        warnings_count: 0u32,
+        override_count: 0u32,
+        pass_stages: Vec.new<str>(),
+        has_shadow_pass: true,
+        used_colortex_mask: 1u16,
+        any_flipped_mask: 0u16,
+        used_shadow_mask: 1u8,
+        used_depth_mask: 3u8,
+        shadow_map_resolution: 2048i32,
+        shadow_distance: 160.0f32,
+        sun_path_rotation: 0.0f32,
+        options: Vec.new<glsl.ShaderOption>(),
+        profiles: Vec.new<str>(),
+        sliders: Vec.new<str>(),
+    }
+}
+
+priv fn bs_t_make_pass(stage: str, kind: glsl.PassKind, program: u32, fbo: u32) -> CompiledPassGpu {
+    CompiledPassGpu {
+        stage: stage.clone(),
+        kind: kind,
+        is_fullscreen: false,
+        program: program,
+        fbo: fbo,
+        owns_fbo: false,
+        bindings: gpu.PassBindingPlan.empty(),
+        target_w: 1280u32,
+        target_h: 720u32,
+        blend: .None,
+        buffer_blends: Vec.new<gpu.BufferBlendSlot>(),
+        applied_bindings: Vec.new<StrippedBinding>(),
+        cached_bindings: Vec.new<CachedPassBinding>(),
+        uniform_locs: gpu.PassUniformCache.empty(),
+        shadow_raw_mask: 0u8,
+        shadow_pcf_mask: 0u8,
+        layout_shadow_units: Vec.new<LayoutShadowUnit>(),
+        truncated_mrt: false,
+        uses_noisetex: false,
+        custom_binds: Vec.new<(u32, u32)>(),
+        colortex_custom_overrides: [-1i16; 16],
+    }
+}
+
+priv fn bs_t_assert_all_zero_124(buf: [u8; 124]) {
+    let i: u64 = 0u64
+    while i < 124u64 {
+        assert buf[i] == 0u8
+        i += 1u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_export_shader_state_wire(st: BloodstreamState) -> [u8; 124] {
+    bs_export_shader_state_wire(st)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_apply_msfu_config_hex(mut st: BloodstreamState, hex: str) -> bool {
+    bs_apply_msfu_config_hex(mut st, hex)
+}
+
+priv fn bs_t_make_valid_msfu_pkt(dim_id: i32, moon_phase: i32) -> [u8; 992] {
+    let pkt: [u8; 992] = [0u8; 992]
+    wire.put_u32_le(mut pkt, gpu.MSFU_OFF_MAGIC, gpu.MSFU_MAGIC)
+    wire.put_u16_le(mut pkt, gpu.MSFU_OFF_VERSION, gpu.MSFU_VERSION)
+    wire.put_u16_le(mut pkt, gpu.MSFU_OFF_FIELD_COUNT, gpu.MSFU_FIELD_COUNT)
+    wire.put_u32_le(mut pkt, gpu.MSFU_OFF_TOTAL_BYTES, gpu.MSFU_TOTAL_BYTES.to_u32())
+    wire.put_u32_le(mut pkt, gpu.MSFU_OFF_FLAGS, gpu.MSFU_FLAG_HAS_PREVIOUS)
+    wire.put_i32_le(mut pkt, gpu.MSFU_OFF_EXT_MOON_PHASE, moon_phase)
+    wire.put_i32_le(mut pkt, gpu.MSFU_OFF_EXT_DIMENSION_ID, dim_id)
+    pkt
+}
+
+test "bs_export_shader_state_wire packs 124B LE layout for off, active, precedence, and zero-alloc" {
+    assert BS_SHADER_STATE_WIRE_BYTES == 124u64
+    assert BS_SHADER_STAGE_TABLE_LEN == 27u64
+
+    let st: BloodstreamState = BloodstreamState.new()
+    bs_t_assert_all_zero_124(bs_export_shader_state_wire(st))
+
+    // Built-in LDR preset is not an external zip shaderpack and stays all zeros.
+    st.active_pack = 2u32
+    bs_t_assert_all_zero_124(bs_export_shader_state_wire(st))
+
+    // Active zip pack before pass_rt.ready stays all zeros.
+    st.zip_packs.push(bs_t_make_zip_meta("bsl"))
+    st.active_zip_pack = .Some(0u32)
+    st.pass_rt.pool.shadow_res = 2048u32
+    st.pass_rt.pool.shadow_fbo = 77u32
+    st.pass_rt.pool.depthtex[1u64] = 88u32
+    st.pass_rt.pool.colortex0_fbo = 55u32
+    bs_t_assert_all_zero_124(bs_export_shader_state_wire(st))
+
+    // Ready pass_rt with active_zip_pack cleared stays all zeros.
+    st.pass_rt.ready = true
+    st.active_zip_pack = .None
+    bs_t_assert_all_zero_124(bs_export_shader_state_wire(st))
+
+    // Ready + active external zip with no gbuffers passes falls back to pool.colortex0_fbo.
+    st.active_zip_pack = .Some(0u32)
+    let w_fb0: [u8; 124] = bs_export_shader_state_wire(st)
+    assert w_fb0[0u64] == 1u8
+    assert w_fb0[1u64] == 0u8
+    assert wire.get_u16_le(w_fb0, 2u64) == 2048u16
+    assert wire.get_i32_le(w_fb0, 4u64) == 55i32
+    assert wire.get_i32_le(w_fb0, 8u64) == 77i32
+    assert wire.get_i32_le(w_fb0, 12u64) == 88i32
+
+    // Verify gbuffer_fbo precedence: generic .Gbuffers < gbuffers_basic < gbuffers_terrain.
+    st.pass_rt.passes.push(bs_t_make_pass("gbuffers_water", .Gbuffers, 223u32, 323u32))
+    assert wire.get_i32_le(bs_export_shader_state_wire(st), 4u64) == 323i32
+    st.pass_rt.passes.push(bs_t_make_pass("gbuffers_basic", .Gbuffers, 210u32, 310u32))
+    assert wire.get_i32_le(bs_export_shader_state_wire(st), 4u64) == 310i32
+    st.pass_rt.passes.clear()
+
+    // Populate all 22 canonical stage programs plus non-geometry passes (must leave slot 0 zero).
+    let stages: [(str, glsl.PassKind, u64, u32, u32); 22] = [
+        ("shadow", .Shadow, 1u64, 101u32, 77u32),
+        ("shadow_solid", .Shadow, 2u64, 102u32, 77u32),
+        ("shadow_cutout", .Shadow, 3u64, 103u32, 77u32),
+        ("shadow_water", .Shadow, 4u64, 104u32, 77u32),
+        ("shadow_entities", .Shadow, 5u64, 105u32, 77u32),
+        ("gbuffers_basic", .Gbuffers, 10u64, 210u32, 310u32),
+        ("gbuffers_skybasic", .Gbuffers, 11u64, 211u32, 311u32),
+        ("gbuffers_skytextured", .Gbuffers, 12u64, 212u32, 312u32),
+        ("gbuffers_clouds", .Gbuffers, 13u64, 213u32, 313u32),
+        ("gbuffers_terrain", .Gbuffers, 14u64, 214u32, 314u32),
+        ("gbuffers_damagedblock", .Gbuffers, 15u64, 215u32, 315u32),
+        ("gbuffers_block", .Gbuffers, 16u64, 216u32, 316u32),
+        ("gbuffers_beaconbeam", .Gbuffers, 17u64, 217u32, 317u32),
+        ("gbuffers_item", .Gbuffers, 18u64, 218u32, 318u32),
+        ("gbuffers_entities", .Gbuffers, 19u64, 219u32, 319u32),
+        ("gbuffers_armor_glint", .Gbuffers, 20u64, 220u32, 320u32),
+        ("gbuffers_weather", .Gbuffers, 21u64, 221u32, 321u32),
+        ("gbuffers_hand", .Gbuffers, 22u64, 222u32, 322u32),
+        ("gbuffers_water", .Gbuffers, 23u64, 223u32, 323u32),
+        ("gbuffers_hand_water", .Gbuffers, 24u64, 224u32, 324u32),
+        ("gbuffers_textured", .Gbuffers, 25u64, 225u32, 325u32),
+        ("gbuffers_textured_lit", .Gbuffers, 26u64, 226u32, 326u32),
+    ]
+    st.pass_rt.passes.push(bs_t_make_pass("composite", .Composite, 999u32, 998u32))
+    st.pass_rt.passes.push(bs_t_make_pass("final", .Final, 997u32, 0u32))
+    let si: u64 = 0u64
+    while si < stages.len() {
+        let entry: (str, glsl.PassKind, u64, u32, u32) = stages[si]
+        st.pass_rt.passes.push(bs_t_make_pass(entry.0, entry.1, entry.3, entry.4))
+        si += 1u64
+    }
+
+    let w: [u8; 124] = zero_alloc_export_shader_state_wire(st)
+    assert w[0u64] == 1u8
+    assert w[1u64] == 0u8
+    assert wire.get_u16_le(w, 2u64) == 2048u16
+    assert wire.get_i32_le(w, 4u64) == 314i32
+    assert wire.get_i32_le(w, 8u64) == 77i32
+    assert wire.get_i32_le(w, 12u64) == 88i32
+    assert wire.get_i32_le(w, 16u64) == 0i32
+    let gap: u64 = 6u64
+    while gap <= 9u64 {
+        assert wire.get_i32_le(w, 16u64 + gap * 4u64) == 0i32
+        gap += 1u64
+    }
+    let ci: u64 = 0u64
+    while ci < stages.len() {
+        let entry: (str, glsl.PassKind, u64, u32, u32) = stages[ci]
+        assert wire.get_i32_le(w, 16u64 + entry.2 * 4u64) == entry.3.to_i32()
+        ci += 1u64
+    }
+
+    // Clamp oversized shadow_res and mask > i32::MAX GL handles to 0.
+    st.pass_rt.pool.shadow_res = 70_000u32
+    st.pass_rt.pool.shadow_fbo = 0x8000_0001u32
+    let w_hi: [u8; 124] = zero_alloc_export_shader_state_wire(st)
+    assert wire.get_u16_le(w_hi, 2u64) == 0xFFFFu16
+    assert wire.get_i32_le(w_hi, 8u64) == 0i32
+}
+
+test "bs_apply_msfu_config_hex validates, stores, preserves prior on failure, and is zero-alloc" {
+    let st: BloodstreamState = BloodstreamState.new()
+    assert !bs_has_pending_msfu(st)
+    assert !bs_apply_msfu_config_hex(mut st, "")
+    assert !bs_apply_msfu_config_hex(mut st, "deadbeef")
+    assert !bs_has_pending_msfu(st)
+
+    let pkt1: [u8; 992] = bs_t_make_valid_msfu_pkt(-1i32, 5i32)
+    let hex1: str = std.enc.hex_str(pkt1)
+    assert hex1.len() == 1984u64
+    assert zero_alloc_apply_msfu_config_hex(mut st, hex1)
+    assert bs_has_pending_msfu(st)
+    let stored1: [u8; 992] = bs_pending_msfu_bytes(st)
+    assert std.bytes.eq(stored1, pkt1)
+    let .Some((_, dim1)) = gpu.parse_msfu_uniforms(stored1) else { assert false; return }
+    assert dim1 == -1i32
+
+    // Bad magic or bad version returns false and preserves pkt1.
+    let bad_pkt: [u8; 992] = pkt1
+    wire.put_u32_le(mut bad_pkt, gpu.MSFU_OFF_MAGIC, 0x1234_5678u32)
+    let bad_hex: str = std.enc.hex_str(bad_pkt)
+    assert !zero_alloc_apply_msfu_config_hex(mut st, bad_hex)
+    assert std.bytes.eq(bs_pending_msfu_bytes(st), pkt1)
+
+    let bad_ver: [u8; 992] = pkt1
+    wire.put_u16_le(mut bad_ver, gpu.MSFU_OFF_VERSION, 2u16)
+    assert !bs_apply_msfu_config_hex(mut st, std.enc.hex_str(bad_ver))
+    assert std.bytes.eq(bs_pending_msfu_bytes(st), pkt1)
+
+    // Uppercase hex with a new dimension succeeds and replaces pkt1.
+    let pkt2: [u8; 992] = bs_t_make_valid_msfu_pkt(1i32, 2i32)
+    let hex2_upper: str = std.enc.hex_str_in(pkt2, std.enc.Case.Upper)
+    assert zero_alloc_apply_msfu_config_hex(mut st, hex2_upper)
+    let .Some((_, dim2)) = gpu.parse_msfu_uniforms(bs_pending_msfu_bytes(st)) else { assert false; return }
+    assert dim2 == 1i32
+
+    // destroy() clears the stored MSFU packet.
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { gl_api.MockGlDispatch(mock) } {
+        destroy(mut st)
+    }
+    assert gl_api.mock_gl_is_clean(mock)
+    assert !bs_has_pending_msfu(st)
+    assert wire.get_u32_le(bs_pending_msfu_bytes(st), gpu.MSFU_OFF_MAGIC) == 0u32
+}

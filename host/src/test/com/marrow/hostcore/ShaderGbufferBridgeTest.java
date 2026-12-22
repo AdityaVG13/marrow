@@ -36,6 +36,9 @@ public final class ShaderGbufferBridgeTest {
         testShadowPassResolutionsAndExceptionSafety();
         testDisabledZeroOverheadBypass();
         testReflectiveLwjgl3AndLwjgl2Callbacks();
+        testDistinctReadDrawFramebufferRestore();
+        testDepthScratchFboLazyCreateAndRelease();
+        testFailedDepthBlitRetryBoundedAndLoggedOnce();
         System.out.println("[ShaderGbufferBridgeTest] PASS (" + passed + " checks)");
     }
 
@@ -1024,12 +1027,228 @@ public final class ShaderGbufferBridgeTest {
         checkEq(15, FakeLwjgl2.drawFbo, "LWJGL2 drawFbo restored");
     }
 
+    private static void testDistinctReadDrawFramebufferRestore() {
+        HostDiagRing diag = new HostDiagRing();
+        FakeGl gl = new FakeGl();
+        gl.boundFbo = 7;
+        gl.boundReadFbo = 19;
+        gl.boundProgram = 3;
+        ShaderGbufferBridge bridge = new ShaderGbufferBridge(gl, new ShaderFrameUniforms(), diag);
+        bridge.configureFramebuffers(11, 0, 23, 1024);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_SHADOW, 41);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN, 42);
+        bridge.setEnabled(true);
+
+        bridge.beginFrame();
+        checkEq(11, gl.boundFbo, "frame bound draw FBO");
+        checkEq(11, gl.boundReadFbo, "frame bound read FBO");
+
+        // Distinct read/draw right before shadow pass.
+        gl.boundFbo = 11;
+        gl.boundReadFbo = 29;
+        check(bridge.beginShadowPass(), "entered shadow pass");
+        checkEq(23, gl.boundFbo, "shadow bound draw FBO");
+        checkEq(23, gl.boundReadFbo, "shadow bound read FBO");
+        bridge.endShadowPass();
+        checkEq(11, gl.boundFbo, "shadow restored draw FBO");
+        checkEq(29, gl.boundReadFbo, "shadow restored distinct read FBO");
+
+        // Exception when restoring read FBO still restores draw FBO.
+        gl.boundFbo = 11;
+        gl.boundReadFbo = 31;
+        bridge.beginShadowPass();
+        gl.throwOnBindFbo = 31;
+        boolean threw = false;
+        try {
+            bridge.endShadowPass();
+        } catch (RuntimeException expected) {
+            threw = true;
+        } finally {
+            gl.throwOnBindFbo = -1;
+        }
+        check(threw, "read FBO restore failure propagated");
+        checkEq(11, gl.boundFbo, "draw FBO still restored when read FBO restore throws");
+
+        // endFrame restores original distinct frame read/draw FBOs even if useProgram throws.
+        gl.throwOnUseProgram = 3;
+        threw = false;
+        try {
+            bridge.endFrame();
+        } catch (RuntimeException expected) {
+            threw = true;
+        } finally {
+            gl.throwOnUseProgram = -1;
+        }
+        check(threw, "useProgram failure propagated from endFrame");
+        check(!bridge.isInFrame(), "inFrame cleared in finally");
+        checkEq(7, gl.boundFbo, "frame restored draw FBO in finally");
+        checkEq(19, gl.boundReadFbo, "frame restored distinct read FBO in finally");
+
+        // Verify LWJGL 3 and LWJGL 2 reflective callbacks report distinct read binding.
+        FakeLwjgl3.reset();
+        FakeLwjgl3.drawFbo = 12;
+        FakeLwjgl3.readFbo = 34;
+        Lwjgl3GlCallbacks cb3 = Lwjgl3GlCallbacks.bindFromClasses(
+                FakeLwjgl3.class, FakeLwjgl3.class, FakeLwjgl3.class, FakeLwjgl3.class, diag);
+        checkEq(12, cb3.getBoundFramebuffer(), "LWJGL3 draw binding");
+        checkEq(34, cb3.getBoundReadFramebuffer(), "LWJGL3 read binding");
+
+        FakeLwjgl2.reset();
+        FakeLwjgl2.drawFbo = 15;
+        FakeLwjgl2.readFbo = 47;
+        Lwjgl2GlCallbacks cb2 = Lwjgl2GlCallbacks.bindFromClasses(
+                FakeLwjgl2.class, FakeLwjgl2.class, FakeLwjgl2.class,
+                null, FakeLwjgl2Ext.class, FakeLwjgl2Ext.class, diag);
+        checkEq(15, cb2.getBoundFramebuffer(), "LWJGL2 draw binding");
+        checkEq(47, cb2.getBoundReadFramebuffer(), "LWJGL2 read binding");
+    }
+
+    private static void testDepthScratchFboLazyCreateAndRelease() {
+        HostDiagRing diag = new HostDiagRing();
+        FakeGl gl = new FakeGl();
+        gl.boundFbo = 5;
+        gl.boundReadFbo = 17;
+        gl.nextGenFbo = 90;
+        ShaderGbufferBridge bridge = new ShaderGbufferBridge(gl, new ShaderFrameUniforms(), diag);
+        bridge.configureFramebuffers(10, 0, 0, 1024);
+        bridge.setDepthtex1Texture(55);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN, 101);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_GBUFFERS_WATER, 102);
+        bridge.setEnabled(true);
+
+        checkEq(0, bridge.getOwnedDepthScratchFbo(), "scratch FBO not created until translucent transition");
+        bridge.beginFrame();
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+        checkEq(0, gl.genFboCount, "no scratch FBO during opaque stage");
+        gl.boundReadFbo = 44;
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_WATER);
+        checkEq(1, gl.genFboCount, "scratch FBO lazily created once");
+        checkEq(90, bridge.getOwnedDepthScratchFbo(), "owned scratch FBO cached");
+        checkEq(ShaderGbufferBridge.GL_DEPTH_ATTACHMENT, gl.lastAttachedPoint, "attached GL_DEPTH_ATTACHMENT");
+        checkEq(55, gl.lastAttachedTex, "attached depthtex1 texture 55");
+        checkEq(10, gl.boundFbo, "draw FBO restored after scratch FBO setup");
+        checkEq(44, gl.boundReadFbo, "read FBO restored after scratch FBO setup");
+        checkEq(1, gl.blitCount, "blit executed into scratch FBO");
+        checkEq(10, gl.lastBlitSrcFbo, "blit src is gbuffer FBO");
+        checkEq(90, gl.lastBlitDstFbo, "blit dst is scratch FBO");
+        bridge.endFrame();
+
+        // Frame 2 reuses cached scratch FBO without regenerating or re-attaching.
+        bridge.beginFrame();
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_WATER);
+        checkEq(1, gl.genFboCount, "scratch FBO reused on frame 2");
+        checkEq(1, gl.attachCount, "depth attachment reused when texture unchanged");
+        checkEq(2, gl.blitCount, "second frame blitted");
+        bridge.endFrame();
+
+        // Changing depthtex1 texture re-attaches on existing scratch FBO.
+        bridge.setDepthtex1Texture(66);
+        bridge.beginFrame();
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_WATER);
+        checkEq(1, gl.genFboCount, "scratch FBO kept when texture swaps");
+        checkEq(2, gl.attachCount, "depth attachment updated for new texture");
+        checkEq(66, gl.lastAttachedTex, "new depthtex1 texture 66 attached");
+        bridge.endFrame();
+
+        // releaseGlResources destroys scratch FBO cleanly and is idempotent.
+        bridge.releaseGlResources();
+        checkEq(0, bridge.getOwnedDepthScratchFbo(), "owned scratch FBO cleared");
+        checkEq(1, gl.deletedFbos.size(), "scratch FBO deleted once");
+        checkEq(90, gl.deletedFbos.get(0).intValue(), "deleted scratch FBO 90");
+        bridge.releaseGlResources();
+        checkEq(1, gl.deletedFbos.size(), "second releaseGlResources is idempotent");
+
+        // When genFramebuffer returns 0 (unsupported), fail gracefully without spamming.
+        FakeGl noGen = new FakeGl();
+        noGen.nextGenFbo = 0;
+        HostDiagRing noGenDiag = new HostDiagRing();
+        ShaderGbufferBridge noGenBridge = new ShaderGbufferBridge(noGen, new ShaderFrameUniforms(), noGenDiag);
+        noGenBridge.configureFramebuffers(10, 0, 0, 1024);
+        noGenBridge.setDepthtex1Texture(55);
+        noGenBridge.setEnabled(true);
+        noGenBridge.beginFrame();
+        noGenBridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+        noGenBridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_WATER);
+        noGenBridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_HAND_WATER);
+        noGenBridge.endFrame();
+        checkEq(1, noGen.genFboCount, "genFramebuffer not spammed after returning 0");
+        checkEq(0, noGen.blitCount, "no blit without scratch FBO");
+    }
+
+    private static void testFailedDepthBlitRetryBoundedAndLoggedOnce() {
+        HostDiagRing diag = new HostDiagRing();
+        FakeGl gl = new FakeGl();
+        ShaderGbufferBridge bridge = new ShaderGbufferBridge(gl, new ShaderFrameUniforms(), diag);
+        bridge.configureFramebuffers(10, 25, 0, 1024);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN, 101);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_GBUFFERS_WATER, 102);
+        bridge.setEnabled(true);
+
+        // Transient failure on attempt 1: guard NOT consumed; attempt 2 succeeds.
+        gl.blitFailuresRemaining = 1;
+        bridge.beginFrame();
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+        checkEq(102, bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_WATER), "stage still bound after blit fail");
+        check(!bridge.isDepthtex1CopiedThisFrame(), "failed blit does NOT mark copied");
+        checkEq(0L, bridge.getDepthtex1CopyCount(), "failed blit does NOT increment copy count");
+        checkEq(1, bridge.getDepthtex1BlitFailuresThisFrame(), "failure counter is 1");
+        bridge.endStage();
+
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_HAND_WATER);
+        check(bridge.isDepthtex1CopiedThisFrame(), "retry succeeded and marked copied");
+        checkEq(1L, bridge.getDepthtex1CopyCount(), "copy count is 1 after retry success");
+        checkEq(2, gl.blitCount, "total 2 blit calls (1 fail + 1 success)");
+        bridge.endStage();
+
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_WATER);
+        checkEq(2, gl.blitCount, "no 3rd blit after success");
+        bridge.endFrame();
+
+        // Persistent failure: bounded at MAX_DEPTH_BLIT_FAILURES_PER_FRAME (2) and logged once per frame.
+        HostDiagRing diag2 = new HostDiagRing();
+        FakeGl gl2 = new FakeGl();
+        gl2.blitFailuresRemaining = 100;
+        ShaderGbufferBridge b2 = new ShaderGbufferBridge(gl2, new ShaderFrameUniforms(), diag2);
+        b2.configureFramebuffers(10, 25, 0, 1024);
+        b2.setEnabled(true);
+        b2.beginFrame();
+        b2.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+        for (int i = 0; i < 5; i++) {
+            b2.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_WATER);
+            b2.endStage();
+        }
+        check(!b2.isDepthtex1CopiedThisFrame(), "still not copied after persistent failure");
+        checkEq(ShaderGbufferBridge.MAX_DEPTH_BLIT_FAILURES_PER_FRAME, gl2.blitCount, "bounded at 2 attempts");
+        checkEq(ShaderGbufferBridge.MAX_DEPTH_BLIT_FAILURES_PER_FRAME, b2.getDepthtex1BlitFailuresThisFrame(), "failures == 2");
+        int blitWarns = 0;
+        for (HostDiagRing.Entry e : diag2.snapshot()) {
+            if ("GBUFFER_DEPTHTEX1_BLIT_FAILED".equals(e.code())) {
+                blitWarns++;
+            }
+        }
+        checkEq(1, blitWarns, "logged GBUFFER_DEPTHTEX1_BLIT_FAILED exactly once in frame");
+        b2.endFrame();
+
+        // Next frame resets failure counter and succeeds when blit stops throwing.
+        gl2.blitFailuresRemaining = 0;
+        b2.beginFrame();
+        checkEq(0, b2.getDepthtex1BlitFailuresThisFrame(), "failure counter reset at beginFrame");
+        b2.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+        b2.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_WATER);
+        check(b2.isDepthtex1CopiedThisFrame(), "next frame succeeded");
+        checkEq(1L, b2.getDepthtex1CopyCount(), "copy count 1 on next frame");
+        b2.endFrame();
+    }
+
     // -----------------------------------------------------------------------
     // Test doubles & assertions
     // -----------------------------------------------------------------------
 
     private static final class FakeGl implements GlCallbacks {
         int boundFbo;
+        int boundReadFbo = -1;
         int boundProgram;
         int viewportX;
         int viewportY;
@@ -1037,10 +1256,17 @@ public final class ShaderGbufferBridgeTest {
         int viewportH = 720;
         int[] lastDrawBuffers;
         int blitCount;
+        int blitFailuresRemaining;
         int lastBlitSrcFbo;
         int lastBlitDstFbo;
         int lastBlitSrcW;
         int lastBlitSrcH;
+        int nextGenFbo = 80;
+        int genFboCount;
+        int attachCount;
+        int lastAttachedPoint;
+        int lastAttachedTex;
+        final List<Integer> deletedFbos = new ArrayList<Integer>();
         int totalCalls;
         int throwOnUseProgram = -1;
         int throwOnBindFbo = -1;
@@ -1053,7 +1279,16 @@ public final class ShaderGbufferBridgeTest {
             if (framebuffer == throwOnBindFbo) {
                 throw new RuntimeException("boom bindFramebuffer");
             }
-            boundFbo = framebuffer;
+            if (target == ShaderGbufferBridge.GL_READ_FRAMEBUFFER) {
+                boundReadFbo = framebuffer;
+            } else if (target == ShaderGbufferBridge.GL_DRAW_FRAMEBUFFER) {
+                boundFbo = framebuffer;
+            } else {
+                boundFbo = framebuffer;
+                if (boundReadFbo >= 0) {
+                    boundReadFbo = framebuffer;
+                }
+            }
         }
 
         @Override
@@ -1099,12 +1334,46 @@ public final class ShaderGbufferBridgeTest {
             lastBlitDstFbo = dstFbo;
             lastBlitSrcW = srcWidth;
             lastBlitSrcH = srcHeight;
+            if (blitFailuresRemaining > 0) {
+                blitFailuresRemaining--;
+                throw new RuntimeException("simulated blitDepth failure");
+            }
         }
 
         @Override
         public int getBoundFramebuffer() {
             totalCalls++;
             return boundFbo;
+        }
+
+        @Override
+        public int getBoundReadFramebuffer() {
+            totalCalls++;
+            return boundReadFbo >= 0 ? boundReadFbo : boundFbo;
+        }
+
+        @Override
+        public int genFramebuffer() {
+            totalCalls++;
+            genFboCount++;
+            if (nextGenFbo <= 0) {
+                return 0;
+            }
+            return nextGenFbo++;
+        }
+
+        @Override
+        public void deleteFramebuffer(int framebuffer) {
+            totalCalls++;
+            deletedFbos.add(Integer.valueOf(framebuffer));
+        }
+
+        @Override
+        public void framebufferTexture2D(int target, int attachment, int textarget, int texture, int level) {
+            totalCalls++;
+            attachCount++;
+            lastAttachedPoint = attachment;
+            lastAttachedTex = texture;
         }
 
         @Override

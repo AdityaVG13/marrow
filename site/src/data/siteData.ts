@@ -486,17 +486,18 @@ export interface GlslVerifiedPack {
 }
 
 // External OptiFine/Iris packs verified to compile and link 140/140 stages at GLSL 330/410 Core.
-// Built-in LDR grading presets render live; composite BSL is live today, while full gbuffers_*
-// and shadow pass parity across all packs is in active rollout.
+// Built-in LDR grading presets render live (preset 1 Euclidean horizon fog fixed). W7-LIVE-SHADER-V3:
+// composite BSL measured 178.1 FPS / 2.25 ms; Complementary Reimagined, MakeUp-UltraFast, and Bliss
+// live regressions are under active fix alongside full gbuffers_* + shadow pass parity.
 export const GLSL_VERIFIED_PACKS: readonly GlslVerifiedPack[] = [
   {
     id: "bsl",
     name: "BSL",
     shadowResPx: 2048,
-    summary: "Compiles and links at GLSL 330/410 Core with a 2048px shadow map. Composite pass renders live today.",
+    summary: "Compiles and links at GLSL 330/410 Core with a 2048px shadow map. Composite pass measured 178.1 FPS / 2.25 ms live.",
     highlights: [
       "RGBA16F and R11F_G11F_B10F buffer formats",
-      "Composite pass live today; gbuffers_* and shadow in rollout",
+      "Composite pass live (178.1 FPS / 2.25 ms); gbuffers_* and shadow in rollout",
       "#line-accurate #include expansion",
     ],
     status: "Composite live",
@@ -505,37 +506,37 @@ export const GLSL_VERIFIED_PACKS: readonly GlslVerifiedPack[] = [
     id: "comp-reimagined",
     name: "Complementary Reimagined",
     shadowResPx: 2048,
-    summary: "Compiles and links at GLSL 330/410 Core with conditional DRAWBUFFERS/RENDERTARGETS and a 2048px shadow map.",
+    summary: "Compiles and links at GLSL 330/410 Core with a 2048px shadow map. Voxel clouds are fixed visually; 2.0 FPS (474.9 ms) regression fix is in progress.",
     highlights: [
-      "Shadow, deferred, and composite stages resolved",
+      "Voxel clouds fixed visually in W7-LIVE-SHADER-V3",
+      "2.0 FPS (474.9 ms) perf regression fix in progress",
       "Conditional DRAWBUFFERS and RENDERTARGETS",
-      "Ping-pong colortex flip_mask tracking",
     ],
-    status: "gbuffers_* / shadow in rollout",
+    status: "Perf fix in progress",
   },
   {
     id: "makeup-ultrafast",
     name: "MakeUp-UltraFast",
     shadowResPx: 840,
-    summary: "Compiles and links at GLSL 330/410 Core with an 840px shadow map and custom RPN uniform expressions.",
+    summary: "Compiles and links at GLSL 330/410 Core with an 840px shadow map. Dark teal fog and 7.0 FPS regression fixes are in progress.",
     highlights: [
       "Conditional shadowMapResolution (840px active)",
-      "Lazy MRT bitmask pruning for unused colortex slots",
+      "Dark teal fog and 7.0 FPS fixes in progress",
       "Custom RPN uniform evaluation",
     ],
-    status: "gbuffers_* / shadow in rollout",
+    status: "Fog / perf fix in progress",
   },
   {
     id: "bliss",
     name: "Bliss",
     shadowResPx: 2048,
-    summary: "Compiles and links at GLSL 330/410 Core with a 2048px shadow map and phase-scoped custom textures.",
+    summary: "Compiles and links at GLSL 330/410 Core with a 2048px shadow map. White sky/dark void and 3.3 FPS regression fixes are in progress.",
     highlights: [
       "R11F_G11F_B10F colortex targets",
+      "White sky/dark void and 3.3 FPS fixes in progress",
       "Phase-scoped texture overrides",
-      "Custom RPN uniform evaluation",
     ],
-    status: "gbuffers_* / shadow in rollout",
+    status: "Visual / perf fix in progress",
   },
 ];
 
