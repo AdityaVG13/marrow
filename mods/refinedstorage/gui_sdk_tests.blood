@@ -1248,3 +1248,128 @@ test "rs_gui_sdk_unfolds_canonical_item_view_keys_and_preserves_player_hotbar_sl
     })
     assert on_base
 }
+
+test "rs_gui_sdk_raw_player_inv_hashes_clear_spurious_glint_and_preserve_packed_meta" {
+    let st: RsLiveState = RsLiveState.new()
+    assert RsGridMetaTable.len(st.grid.meta) == 0u64
+
+    let oak_log: u64 = 0x762f_6acf_6382_8ce3u64
+    let disassembler: u64 = 0x163c_ed7b_d445_9cd8u64
+    let enderman_head: u64 = 0xace2_b0c7_e08d_4d4eu64
+    let spruce_trapdoor: u64 = 0xb2e6_3af1_f35c_62b1u64
+
+    assert content.CanonicalKey.item("minecraft", "oak_log").id_hash == oak_log
+    assert content.CanonicalKey.item("mekanism", "atomic_disassembler").id_hash == disassembler
+    assert content.CanonicalKey.item("enderio", "enderman_head").id_hash == enderman_head
+    assert content.CanonicalKey.item("minecraft", "spruce_trapdoor").id_hash == spruce_trapdoor
+
+    // Unindexed raw 64-bit XXH64 hashes (top nibbles 1..15) with force_item=true and empty meta
+    // must keep `key` verbatim and emit is_fluid=false, nbt_hash=0, glint=false.
+    let raw_hashes: [u64; 4] = [oak_log, disassembler, enderman_head, spruce_trapdoor]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let h: u64 = raw_hashes[i]
+        let iv: marrow.ItemView = rgs_stack_to_view_with_meta(
+            st.grid.meta,
+            resource.stack_new(resource.key_from_bits(h), 4i64),
+            true,
+        )
+        assert iv.key == h
+        assert iv.id == ""
+        assert !iv.is_fluid
+        assert iv.nbt_hash == 0u64
+        assert !iv.glint
+        assert iv.count == 4u32 && iv.count_i64 == 4i64
+        i += 1u64
+    }
+
+    // Packed ResourceKind.Item (top nibble 0) with explicit non-zero meta_id preserves glint,
+    // while meta_id=0 stays unglinted.
+    let packed_ench: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, 777u32, 99u32)
+    let iv_ench: marrow.ItemView = rgs_stack_to_view_with_meta(
+        st.grid.meta,
+        resource.stack_new(packed_ench, 1i64),
+        true,
+    )
+    assert iv_ench.key == packed_ench.bits
+    assert !iv_ench.is_fluid
+    assert iv_ench.nbt_hash == 99u64
+    assert iv_ench.glint
+
+    let packed_plain: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, 777u32, 0u32)
+    let iv_plain: marrow.ItemView = rgs_stack_to_view_with_meta(
+        st.grid.meta,
+        resource.stack_new(packed_plain, 3i64),
+        true,
+    )
+    assert iv_plain.key == packed_plain.bits
+    assert !iv_plain.is_fluid
+    assert iv_plain.nbt_hash == 0u64
+    assert !iv_plain.glint
+
+    // Folded RS2 item with explicit non-zero meta_id unfolds to full 64-bit hash and keeps glint.
+    let cgrid_ck: content.CanonicalKey = rs_canonical_block_item_key(RS_CRAFTING_GRID, RS_COLOR_DEFAULT_NETWORK)
+    let cgrid_ench: resource.ResourceKey = rs_canonical_to_resource_key(cgrid_ck, 42u32)
+    let iv_rs: marrow.ItemView = rgs_stack_to_view_with_meta(
+        st.grid.meta,
+        resource.stack_new(cgrid_ench, 1i64),
+        true,
+    )
+    assert iv_rs.key == cgrid_ck.id_hash
+    assert iv_rs.id == "refinedstorage:crafting_grid"
+    assert !iv_rs.is_fluid
+    assert iv_rs.nbt_hash == 42u64
+    assert iv_rs.glint
+
+    // End-to-end Crafting Grid render with empty st.grid.meta suppresses spurious glint on
+    // raw player_inv hotbar slots while preserving glint on packed ResourceKind.Item slots.
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = rgst_sim(640i32, 360i32)
+    defer marrow.sim_close(move sim)
+    let ui_st: RsGuiSdkUiState = RsGuiSdkUiState.new()
+    st.active_screen = RsActiveScreen.Grid
+    st.grid_kind = RsGridKind.Crafting
+    st.grid_visible_rows = 4u32
+    resource.Inventory.set(mut st.player_inv, 27u64, resource.stack_new(resource.key_from_bits(oak_log), 4i64))
+    resource.Inventory.set(mut st.player_inv, 28u64, resource.stack_new(resource.key_from_bits(disassembler), 1i64))
+    resource.Inventory.set(mut st.player_inv, 29u64, resource.stack_new(packed_ench, 1i64))
+
+    rgst_clear_frame(sim)
+    provide { marrow.SimHostV2(sim) } {
+        let act: RsGuiSdkAction = rs_gui_sdk_render(st, mut ui_st)
+        assert rs_gui_sdk_action_rendered(act)
+    }
+
+    let .Some(r27) = rgst_find_item_draw(sim, "inv_27") else { assert false; return }
+    assert r27.key == oak_log && !r27.is_fluid && r27.nbt_hash == 0u64 && !r27.glint
+
+    let .Some(r28) = rgst_find_item_draw(sim, "inv_28") else { assert false; return }
+    assert r28.key == disassembler && !r28.is_fluid && r28.nbt_hash == 0u64 && !r28.glint
+
+    let .Some(r29) = rgst_find_item_draw(sim, "inv_29") else { assert false; return }
+    assert r29.key == packed_ench.bits && !r29.is_fluid && r29.nbt_hash == 99u64 && r29.glint
+
+    // rgs_draw_player_inv_raw_views preserves full 64-bit hashes (including top nibbles >= 8)
+    // and exact explicit meta_id values from storage.SlotStack.
+    let raw_slots: [storage.SlotStack; 36] = [storage.SlotStack.empty(); 36]
+    raw_slots[27u64] = storage.SlotStack.new(oak_log, 4i32, 64i32, 0u32)
+    raw_slots[28u64] = storage.SlotStack.new(disassembler, 1i32, 1i32, 0u32)
+    raw_slots[29u64] = storage.SlotStack.new(enderman_head, 1i32, 64i32, 0u32)
+    raw_slots[30u64] = storage.SlotStack.new(spruce_trapdoor, 2i32, 64i32, 77u32)
+    rgst_clear_frame(sim)
+    provide { marrow.SimHostV2(sim) } {
+        let (hs, hc): (i32, u8) = rgs_draw_player_inv_raw_views(false, st.grid.meta, raw_slots, 8.0f32, 140.0f32, mut ui_st)
+        assert hs == -1i32 && hc == 0u8
+    }
+
+    let .Some(p27) = rgst_find_item_draw(sim, "inv_27") else { assert false; return }
+    assert p27.key == oak_log && !p27.is_fluid && p27.nbt_hash == 0u64 && !p27.glint
+
+    let .Some(p28) = rgst_find_item_draw(sim, "inv_28") else { assert false; return }
+    assert p28.key == disassembler && !p28.is_fluid && p28.nbt_hash == 0u64 && !p28.glint
+
+    let .Some(p29) = rgst_find_item_draw(sim, "inv_29") else { assert false; return }
+    assert p29.key == enderman_head && !p29.is_fluid && p29.nbt_hash == 0u64 && !p29.glint
+
+    let .Some(p30) = rgst_find_item_draw(sim, "inv_30") else { assert false; return }
+    assert p30.key == spruce_trapdoor && !p30.is_fluid && p30.nbt_hash == 77u64 && p30.glint
+}

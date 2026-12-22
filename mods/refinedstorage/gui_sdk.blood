@@ -1127,13 +1127,19 @@ priv fn rgs_stack_to_view_with_meta(
             return rgs_build_item_view(bits, rs_exact, 0u32, stack.amount, false, false)
         }
     }
+    let is_item_kind: bool = resource.key_kind(stack.key) == .Some(resource.ResourceKind.Item)
+    // Player-inventory slots (`force_item`) only hold items. A non-zero top nibble (`1..15`)
+    // means `bits` is an unindexed raw 64-bit XXH64 host item hash rather than a packed
+    // `ResourceKind.Item`, so clear `meta_id` (`0`) to suppress spurious `nbt_hash`/glint while
+    // preserving `key` verbatim.
+    if force_item && !is_item_kind {
+        return rgs_build_item_view(bits, "", 0u32, stack.amount, false, false)
+    }
     let meta_id: u32 = resource.key_meta_hash(stack.key)
     if RsGridMetaTable.len(meta) > 0u64 {
-        if !force_item || resource.key_kind(stack.key) == .Some(resource.ResourceKind.Item) {
-            if RsGridMetaTable.resolve_by_key_bits(meta, bits) is .Some(rec) {
-                let use_key: u64 = if rec.key.id_hash != 0u64 { rec.key.id_hash } else { bits }
-                return rgs_build_item_view(use_key, rec.full_id, meta_id, stack.amount, is_fl, false)
-            }
+        if RsGridMetaTable.resolve_by_key_bits(meta, bits) is .Some(rec) {
+            let use_key: u64 = if rec.key.id_hash != 0u64 { rec.key.id_hash } else { bits }
+            return rgs_build_item_view(use_key, rec.full_id, meta_id, stack.amount, is_fl, false)
         }
     }
     let rs_folded: str = if !is_fl { rgs_known_canonical_id_by_id28(bits) } else { "" }
@@ -1216,6 +1222,22 @@ priv fn rgs_slot(
     (act, dropped_key)
 }
 
+priv fn rgs_player_inv_slot_rect(ox: f32, oy: f32, idx: u64) -> marrow.Rect {
+    let col: u64 = idx % 9u64
+    // 27 main slots (3 rows x 9 cols) followed by 9 hotbar slots after a 4px gap.
+    let y: f32 = if idx < 27u64 {
+        oy + (idx / 9u64).to_f32() * kit_vanilla.SLOT_SIZE
+    } else {
+        oy + 3.0f32 * kit_vanilla.SLOT_SIZE + 4.0f32
+    }
+    marrow.rect(
+        ox + col.to_f32() * kit_vanilla.SLOT_SIZE,
+        y,
+        kit_vanilla.SLOT_SIZE,
+        kit_vanilla.SLOT_SIZE,
+    )
+}
+
 priv fn rgs_draw_player_inv(
     dark: bool,
     meta: RsGridMetaTable,
@@ -1228,17 +1250,9 @@ priv fn rgs_draw_player_inv(
     let hit_slot: i32 = -1i32
     let hit_code: u8 = 0u8
     let total: u64 = resource.Inventory.slot_count(inv)
-    // 27 main inventory slots (3 rows x 9 cols).
     let i: u64 = 0u64
-    while i < 27u64 {
-        let col: u64 = i % 9u64
-        let row: u64 = i / 9u64
-        let sr: marrow.Rect = marrow.rect(
-            ox + col.to_f32() * kit_vanilla.SLOT_SIZE,
-            oy + row.to_f32() * kit_vanilla.SLOT_SIZE,
-            kit_vanilla.SLOT_SIZE,
-            kit_vanilla.SLOT_SIZE,
-        )
+    while i < 36u64 {
+        let sr: marrow.Rect = rgs_player_inv_slot_rect(ox, oy, i)
         let iv: marrow.ItemView = if i < total {
             rgs_stack_to_view_with_meta(meta, resource.Inventory.get(inv, i), true)
         } else {
@@ -1252,29 +1266,39 @@ priv fn rgs_draw_player_inv(
         }
         i += 1u64
     }
-    // 9 hotbar slots separated by 4px gap.
-    let hy: f32 = oy + 3.0f32 * kit_vanilla.SLOT_SIZE + 4.0f32
-    let h: u64 = 0u64
-    while h < 9u64 {
-        let idx: u64 = 27u64 + h
-        let sr: marrow.Rect = marrow.rect(
-            ox + h.to_f32() * kit_vanilla.SLOT_SIZE,
-            hy,
-            kit_vanilla.SLOT_SIZE,
-            kit_vanilla.SLOT_SIZE,
-        )
-        let iv: marrow.ItemView = if idx < total {
-            rgs_stack_to_view_with_meta(meta, resource.Inventory.get(inv, idx), true)
+    (hit_slot, hit_code)
+}
+
+/// Draws the 36-slot player inventory grid (27 main + 9 hotbar) from raw `storage.SlotStack`
+/// entries so callers can pass full 64-bit `item_hash` and explicit `meta_id` pairs directly
+/// without losing metadata or high-nibble hashes to `resource.ResourceKey` packing.
+priv fn rgs_draw_player_inv_raw_views(
+    dark: bool,
+    meta: RsGridMetaTable,
+    slots: [storage.SlotStack],
+    ox: f32,
+    oy: f32,
+    mut ui_st: RsGuiSdkUiState,
+) -> (i32, u8) needs { marrow.UiV2 } {
+    rgs_label("", "Inventory", ox, oy - 11.0f32, dark)
+    let hit_slot: i32 = -1i32
+    let hit_code: u8 = 0u8
+    let total: u64 = slots.len()
+    let i: u64 = 0u64
+    while i < 36u64 {
+        let sr: marrow.Rect = rgs_player_inv_slot_rect(ox, oy, i)
+        let iv: marrow.ItemView = if i < total {
+            rgs_slot_stack_to_view_with_meta(meta, slots[i], false)
         } else {
             marrow.item_view_empty()
         }
-        let (act, _): (marrow.SlotAction, u64) = rgs_slot(dark, "inv_${idx}", iv, sr, false, mut ui_st)
+        let (act, _): (marrow.SlotAction, u64) = rgs_slot(dark, "inv_${i}", iv, sr, false, mut ui_st)
         let code: u8 = rgs_encode_slot_action(act)
         if hit_slot < 0i32 && code != 0u8 {
-            hit_slot = idx.to_i32()
+            hit_slot = i.to_i32()
             hit_code = code
         }
-        h += 1u64
+        i += 1u64
     }
     (hit_slot, hit_code)
 }
