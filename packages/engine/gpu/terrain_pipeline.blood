@@ -72,6 +72,14 @@ pub const VTP_GRID_BUCKETS: u64 = 28u64
 /// Maximum accepted encoded `MMDL2` region payload length in bytes (`64 MiB`).
 pub const MMDL2_REGION_MAX_BYTES: u64 = 67_108_864u64
 
+priv const VTP_RAW_NONE: u64 = std.u64.MAX
+priv const VTP_RAW_EMPTY: u32 = std.u32.MAX
+priv const VTP_RAW_MIN_BUCKETS: u64 = 16u64
+priv const VTP_RAW_SECTION_VOL: u64 = 4096u64
+priv const VTP_RAW_MAX_STATES: u64 = 65_536u64
+priv const VTP_PADDED_STRIDE_Z: u64 = 18u64
+priv const VTP_PADDED_STRIDE_Y: u64 = 324u64
+
 priv const VTP_LEGACY_FAST_BUCKETS_24: u64 = 24u64
 priv const VTP_UNIFORM_ABSENT: i32 = -1i32
 priv const VTP_COPY_OPS_CAP: u64 = 512u64
@@ -434,6 +442,500 @@ priv fn vtp_empty_locs() -> VtpUniformLocs {
     }
 }
 
+/// Compact interior-only voxel snapshot stored for `chunk`-free raw section ingestion.
+priv struct VtpRawSection {
+    /// Dimension-qualified section coordinate key.
+    pub key: chunk.SectionKey,
+    /// Interior `16x16x16` resolved block state IDs in `YZX` order (`0 = air`).
+    pub block_id: [u16; 4096],
+    /// Interior `16x16x16` packed light nibbles (low = block, high = sky) in `YZX` order.
+    pub light: [u8; 4096],
+    /// Optional `4x4x4` `YZX` biome IDs resolved against `Mmdl2Pack.biomes` during rebuild.
+    pub biome_ids: [u32; 64],
+    /// True when `biome_ids` contains valid biome IDs from the ingested section.
+    pub has_biomes: bool,
+}
+
+/// Lazily allocated open-addressed store of staged raw sections keyed by `chunk.SectionKey`.
+priv struct VtpRawSectionStore {
+    /// Dense array of live staged sections.
+    pub entries: Vec<VtpRawSection>,
+    /// Power-of-two linear-probing index table mapping `SectionKey` to `entries` index (or `VTP_RAW_EMPTY`).
+    pub buckets: Vec<u32>,
+}
+
+priv fn vtp_raw_store_new() -> VtpRawSectionStore {
+    VtpRawSectionStore {
+        entries: Vec.new<VtpRawSection>(),
+        buckets: Vec.new<u32>(),
+    }
+}
+
+priv fn vtp_raw_section_empty(key: chunk.SectionKey) -> VtpRawSection {
+    VtpRawSection {
+        key: key,
+        block_id: [0u16; 4096],
+        light: [0u8; 4096],
+        biome_ids: [0u32; 64],
+        has_biomes: false,
+    }
+}
+
+priv fn vtp_raw_clear(mut store: VtpRawSectionStore) {
+    store.entries.clear()
+    store.buckets.clear()
+}
+
+priv fn vtp_raw_find(store: VtpRawSectionStore, key: chunk.SectionKey) -> u64 {
+    let cap: u64 = store.buckets.len()
+    if cap == 0u64 || store.entries.is_empty() {
+        return VTP_RAW_NONE
+    }
+    let mask: u64 = cap - 1u64
+    let slot: u64 = chunk.SectionKey.hash_u64(key) & mask
+    let probes: u64 = 0u64
+    while probes < cap {
+        let idx: u32 = store.buckets[slot]
+        if idx == VTP_RAW_EMPTY {
+            return VTP_RAW_NONE
+        }
+        let iu: u64 = idx.to_u64()
+        if iu < store.entries.len() && store.entries[iu].key == key {
+            return iu
+        }
+        slot = (slot + 1u64) & mask
+        probes += 1u64
+    }
+    VTP_RAW_NONE
+}
+
+priv fn vtp_raw_rehash(mut store: VtpRawSectionStore, target_cap: u64) {
+    let cap: u64 = VTP_RAW_MIN_BUCKETS
+    while cap < target_cap && cap <= (std.u64.MAX >> 1u64) {
+        cap = cap << 1u64
+    }
+    let next_buckets: Vec<u32> = Vec.filled<u32>(cap, VTP_RAW_EMPTY)
+    let mask: u64 = cap - 1u64
+    let n: u64 = store.entries.len()
+    let i: u64 = 0u64
+    while i < n {
+        let slot: u64 = chunk.SectionKey.hash_u64(store.entries[i].key) & mask
+        while next_buckets[slot] != VTP_RAW_EMPTY {
+            slot = (slot + 1u64) & mask
+        }
+        next_buckets[slot] = i.to_u32()
+        i += 1u64
+    }
+    store.buckets = move next_buckets
+}
+
+priv fn vtp_raw_can_insert(store: VtpRawSectionStore, key: chunk.SectionKey, max_sections: u64) -> bool {
+    if vtp_raw_find(store, key) != VTP_RAW_NONE {
+        return true
+    }
+    store.entries.len() < max_sections
+}
+
+priv fn vtp_raw_write_entry(
+    mut entry: VtpRawSection,
+    key: chunk.SectionKey,
+    src: chunk.PaddedSection18,
+    biome_ids_64: [u32],
+    has_biomes: bool,
+) {
+    entry.key = key
+    let y: u64 = 0u64
+    while y < 16u64 {
+        let src_y: u64 = (y + 1u64) * VTP_PADDED_STRIDE_Y
+        let dst_y: u64 = y << 8u64
+        let z: u64 = 0u64
+        while z < 16u64 {
+            let src_z: u64 = src_y + (z + 1u64) * VTP_PADDED_STRIDE_Z + 1u64
+            let dst_z: u64 = dst_y | (z << 4u64)
+            let x: u64 = 0u64
+            while x < 16u64 {
+                entry.block_id[dst_z | x] = src.block_id[src_z + x]
+                entry.light[dst_z | x] = src.light[src_z + x]
+                x += 1u64
+            }
+            z += 1u64
+        }
+        y += 1u64
+    }
+    entry.has_biomes = has_biomes
+    if has_biomes {
+        let bi: u64 = 0u64
+        while bi < 64u64 {
+            entry.biome_ids[bi] = biome_ids_64[bi]
+            bi += 1u64
+        }
+    }
+}
+
+priv fn vtp_raw_upsert(
+    mut store: VtpRawSectionStore,
+    key: chunk.SectionKey,
+    src: chunk.PaddedSection18,
+    biome_ids_64: [u32],
+    has_biomes: bool,
+) {
+    let existing: u64 = vtp_raw_find(store, key)
+    if existing != VTP_RAW_NONE {
+        vtp_raw_write_entry(mut store.entries[existing], key, src, biome_ids_64, has_biomes)
+        return
+    }
+    let need_buckets: u64 = (store.entries.len() + 1u64) << 1u64
+    if store.buckets.len() < need_buckets {
+        let next_cap: u64 = if store.buckets.is_empty() {
+            VTP_RAW_MIN_BUCKETS
+        } else {
+            store.buckets.len() << 1u64
+        }
+        vtp_raw_rehash(mut store, if next_cap > need_buckets { next_cap } else { need_buckets })
+    }
+    let new_idx: u64 = store.entries.len()
+    store.entries.push(vtp_raw_section_empty(key))
+    vtp_raw_write_entry(mut store.entries[new_idx], key, src, biome_ids_64, has_biomes)
+    let mask: u64 = store.buckets.len() - 1u64
+    let slot: u64 = chunk.SectionKey.hash_u64(key) & mask
+    while store.buckets[slot] != VTP_RAW_EMPTY {
+        slot = (slot + 1u64) & mask
+    }
+    store.buckets[slot] = new_idx.to_u32()
+}
+
+priv fn vtp_raw_swap_remove(mut store: VtpRawSectionStore, idx: u64) {
+    let last_idx: u64 = store.entries.len() - 1u64
+    let fallback_key: chunk.SectionKey = chunk.SectionKey.new(0i32, 0i32, 0i32, 0i32)
+    let last_val: VtpRawSection = try {
+        store.entries.pop()?
+    } catch {
+        std.NotFound { .. } => vtp_raw_section_empty(fallback_key),
+    }
+    if idx < last_idx {
+        store.entries[idx] = move last_val
+    }
+}
+
+priv fn vtp_raw_remove_chunk(mut store: VtpRawSectionStore, dim: i32, cx: i32, cz: i32) -> u32 {
+    if store.entries.is_empty() {
+        return 0u32
+    }
+    let removed: u32 = 0u32
+    let i: u64 = 0u64
+    while i < store.entries.len() {
+        let k: chunk.SectionKey = store.entries[i].key
+        if k.dim == dim && k.sx == cx && k.sz == cz {
+            vtp_raw_swap_remove(mut store, i)
+            removed += 1u32
+        } else {
+            i += 1u64
+        }
+    }
+    if removed > 0u32 {
+        if store.entries.is_empty() {
+            store.buckets.clear()
+        } else {
+            vtp_raw_rehash(mut store, store.buckets.len())
+        }
+    }
+    removed
+}
+
+priv fn vtp_raw_remove_world(mut store: VtpRawSectionStore, dim: i32) -> u32 {
+    if store.entries.is_empty() {
+        return 0u32
+    }
+    let removed: u32 = 0u32
+    let i: u64 = 0u64
+    while i < store.entries.len() {
+        if store.entries[i].key.dim == dim {
+            vtp_raw_swap_remove(mut store, i)
+            removed += 1u32
+        } else {
+            i += 1u64
+        }
+    }
+    if removed > 0u32 {
+        if store.entries.is_empty() {
+            store.buckets.clear()
+        } else {
+            vtp_raw_rehash(mut store, store.buckets.len())
+        }
+    }
+    removed
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vtp_lookup_mmdl2_flag(flags_lut: [u8], has_pack: bool, state_id: u16) -> u8 {
+    if state_id == 0u16 {
+        return 0u8
+    }
+    let idx: u64 = state_id.to_u64()
+    if idx < flags_lut.len() {
+        flags_lut[idx]
+    } else if has_pack {
+        // Route states outside the installed MMDL2 pack through the custom branch so
+        // emit_mmdl2_state_quads emits zero quads instead of a fallback solid cube.
+        chunk.VOXEL_FLAG_NON_AIR | chunk.VOXEL_FLAG_CUSTOM
+    } else {
+        chunk.VOXEL_FLAG_NON_AIR
+    }
+}
+
+priv fn vtp_mmdl2_state_has_emissive(pack: chunk.Mmdl2Pack, entry: chunk.Mmdl2StateEntry) -> bool {
+    let fv: u64 = entry.first_variant.to_u64()
+    let vc: u64 = entry.variant_count.to_u64()
+    if vc == 0u64 || !prim.has_range(pack.variants.len(), fv, vc) {
+        return false
+    }
+    let vi: u64 = 0u64
+    while vi < vc {
+        let v: chunk.Mmdl2Variant = pack.variants[fv + vi]
+        let fq: u64 = v.first_quad.to_u64()
+        let qc: u64 = v.quad_count.to_u64()
+        if prim.has_range(pack.quads.len(), fq, qc) {
+            let qi: u64 = 0u64
+            while qi < qc {
+                if (pack.quads[fq + qi].sprite_flags & chunk.MMDL2_SPRITE_EMISSIVE) != 0u8 {
+                    return true
+                }
+                qi += 1u64
+            }
+        }
+        vi += 1u64
+    }
+    false
+}
+
+priv fn vtp_voxel_flags_for_mmdl2_state(
+    sid: u64,
+    pack: chunk.Mmdl2Pack,
+    entry: chunk.Mmdl2StateEntry,
+) -> u8 {
+    if sid == 0u64 {
+        return 0u8
+    }
+    let has_variants: bool = entry.variant_count > 0u16
+    let is_fast_cube: bool = !has_variants && entry.fast_cube_id != chunk.MMDL2_FAST_CUBE_NONE
+    if !has_variants && !is_fast_cube {
+        // Empty baked state (for example cave_air, void_air, or barrier): emit zero quads
+        // via the custom branch without occluding neighboring faces.
+        return chunk.VOXEL_FLAG_NON_AIR | chunk.VOXEL_FLAG_CUSTOM
+    }
+    let f: u8 = chunk.VOXEL_FLAG_NON_AIR
+    if !is_fast_cube {
+        f = f | chunk.VOXEL_FLAG_CUSTOM
+    }
+    if (entry.flags & chunk.MMDL2_STATE_OPAQUE_FULL) != 0u8
+        || (is_fast_cube && entry.render_pass == chunk.FAST_PASS_SOLID)
+    {
+        f = f | chunk.VOXEL_FLAG_OPAQUE_FULL | chunk.VOXEL_FLAG_OCCLUDES_LIGHT
+    }
+    if entry.render_pass == chunk.FAST_PASS_CUTOUT
+        || entry.render_pass == chunk.FAST_PASS_CUTOUT_MIPPED
+    {
+        f = f | chunk.VOXEL_FLAG_CUTOUT
+    } else if entry.render_pass == chunk.FAST_PASS_TRANSLUCENT {
+        f = f | chunk.VOXEL_FLAG_TRANSLUCENT | chunk.VOXEL_FLAG_CULL_SELF
+    }
+    if vtp_mmdl2_state_has_emissive(pack, entry) {
+        f = f | chunk.VOXEL_FLAG_EMISSIVE
+    }
+    f
+}
+
+priv fn vtp_raw_halo_axis(d: i32) -> (u64, u64, u64) {
+    if d < 0i32 {
+        (0u64, 15u64, 1u64)
+    } else if d > 0i32 {
+        (17u64, 0u64, 1u64)
+    } else {
+        (1u64, 0u64, 16u64)
+    }
+}
+
+priv fn vtp_raw_copy_neighbor_halo(
+    nb: VtpRawSection,
+    dx: i32,
+    dy: i32,
+    dz: i32,
+    flags_lut: [u8],
+    mut dst: chunk.PaddedSection18,
+) {
+    let sx_sp: (u64, u64, u64) = vtp_raw_halo_axis(dx)
+    let sy_sp: (u64, u64, u64) = vtp_raw_halo_axis(dy)
+    let sz_sp: (u64, u64, u64) = vtp_raw_halo_axis(dz)
+    let ty: u64 = 0u64
+    while ty < sy_sp.2 {
+        let dy_off: u64 = (sy_sp.0 + ty) * VTP_PADDED_STRIDE_Y
+        let ny_off: u64 = (sy_sp.1 + ty) << 8u64
+        let tz: u64 = 0u64
+        while tz < sz_sp.2 {
+            let dz_off: u64 = dy_off + (sz_sp.0 + tz) * VTP_PADDED_STRIDE_Z + sx_sp.0
+            let nz_off: u64 = ny_off | ((sz_sp.1 + tz) << 4u64) | sx_sp.1
+            let tx: u64 = 0u64
+            while tx < sx_sp.2 {
+                let sid: u16 = nb.block_id[nz_off + tx]
+                let di: u64 = dz_off + tx
+                dst.block_id[di] = sid
+                dst.flags[di] = vtp_lookup_mmdl2_flag(flags_lut, true, sid)
+                dst.light[di] = nb.light[nz_off + tx]
+                tx += 1u64
+            }
+            tz += 1u64
+        }
+        ty += 1u64
+    }
+}
+
+priv fn vtp_raw_fill_padded_with_halos(
+    store: VtpRawSectionStore,
+    idx: u64,
+    key: chunk.SectionKey,
+    flags_lut: [u8],
+    mut dst: chunk.PaddedSection18,
+) {
+    let non_air: u16 = 0u16
+    let opaque: u16 = 0u16
+    let y: u64 = 0u64
+    while y < 16u64 {
+        let dst_y: u64 = (y + 1u64) * VTP_PADDED_STRIDE_Y
+        let src_y: u64 = y << 8u64
+        let z: u64 = 0u64
+        while z < 16u64 {
+            let dst_z: u64 = dst_y + (z + 1u64) * VTP_PADDED_STRIDE_Z + 1u64
+            let src_z: u64 = src_y | (z << 4u64)
+            let x: u64 = 0u64
+            while x < 16u64 {
+                let sid: u16 = store.entries[idx].block_id[src_z | x]
+                let fl: u8 = vtp_lookup_mmdl2_flag(flags_lut, true, sid)
+                let di: u64 = dst_z + x
+                dst.block_id[di] = sid
+                dst.flags[di] = fl
+                dst.light[di] = store.entries[idx].light[src_z | x]
+                if sid != 0u16 {
+                    non_air += 1u16
+                }
+                if (fl & chunk.VOXEL_FLAG_OPAQUE_FULL) != 0u8 {
+                    opaque += 1u16
+                }
+                x += 1u64
+            }
+            z += 1u64
+        }
+        y += 1u64
+    }
+    dst.non_air_count = non_air
+    dst.opaque_count = opaque
+
+    let dy: i32 = -1i32
+    while dy <= 1i32 {
+        let y_ok: bool = !((dy < 0i32 && key.sy == std.i32.MIN) || (dy > 0i32 && key.sy == std.i32.MAX))
+        if y_ok {
+            let dz: i32 = -1i32
+            while dz <= 1i32 {
+                let z_ok: bool = !((dz < 0i32 && key.sz == std.i32.MIN) || (dz > 0i32 && key.sz == std.i32.MAX))
+                if z_ok {
+                    let dx: i32 = -1i32
+                    while dx <= 1i32 {
+                        let x_ok: bool = (dx != 0i32 || dy != 0i32 || dz != 0i32)
+                            && !((dx < 0i32 && key.sx == std.i32.MIN) || (dx > 0i32 && key.sx == std.i32.MAX))
+                        if x_ok {
+                            let nb_key: chunk.SectionKey = chunk.SectionKey.new(
+                                key.dim,
+                                key.sx + dx,
+                                key.sy + dy,
+                                key.sz + dz,
+                            )
+                            let nb_idx: u64 = vtp_raw_find(store, nb_key)
+                            if nb_idx != VTP_RAW_NONE {
+                                vtp_raw_copy_neighbor_halo(
+                                    store.entries[nb_idx],
+                                    dx,
+                                    dy,
+                                    dz,
+                                    flags_lut,
+                                    mut dst,
+                                )
+                            }
+                        }
+                        dx += 1i32
+                    }
+                }
+                dz += 1i32
+            }
+        }
+        dy += 1i32
+    }
+}
+
+priv fn vtp_raw_fill_biome_columns(
+    entry: VtpRawSection,
+    pack: chunk.Mmdl2Pack,
+    mut grass: [u32; 256],
+    mut foliage: [u32; 256],
+    mut water: [u32; 256],
+) {
+    let z: u64 = 0u64
+    while z < 16u64 {
+        let qz: u64 = (z >> 2u64) << 2u64
+        let row: u64 = z << 4u64
+        let x: u64 = 0u64
+        while x < 16u64 {
+            let col: u64 = row | x
+            let bc: chunk.Mmdl2BiomeColor = chunk.Mmdl2Pack.biome_or_white(
+                pack,
+                entry.biome_ids[qz | (x >> 2u64)],
+            )
+            grass[col] = bc.grass_abgr8
+            foliage[col] = bc.foliage_abgr8
+            water[col] = bc.water_abgr8
+            x += 1u64
+        }
+        z += 1u64
+    }
+}
+
+priv fn vtp_apply_uniform_section_light(
+    mut dst: chunk.PaddedSection18,
+    block_light_2048: [u8],
+    sky_light_2048: [u8],
+    uniform_block_light: u8,
+    uniform_sky_light: u8,
+) {
+    let has_bl: bool = block_light_2048.len() >= chunk.INGEST_LIGHT_ARRAY_BYTES
+    let has_sl: bool = sky_light_2048.len() >= chunk.INGEST_LIGHT_ARRAY_BYTES
+    if !has_bl && !has_sl {
+        return
+    }
+    let uni_bl: u8 = uniform_block_light & 0x0Fu8
+    let uni_sl: u8 = uniform_sky_light & 0x0Fu8
+    let idx: u64 = 0u64
+    while idx < VTP_RAW_SECTION_VOL {
+        let byte_i: u64 = idx >> 1u64
+        let odd: bool = (idx & 1u64) != 0u64
+        let bl: u8 = if has_bl {
+            let b: u8 = block_light_2048[byte_i]
+            if odd { (b >> 4u8) & 0x0Fu8 } else { b & 0x0Fu8 }
+        } else {
+            uni_bl
+        }
+        let sl: u8 = if has_sl {
+            let s: u8 = sky_light_2048[byte_i]
+            if odd { (s >> 4u8) & 0x0Fu8 } else { s & 0x0Fu8 }
+        } else {
+            uni_sl
+        }
+        let y: u64 = idx >> 8u64
+        let z: u64 = (idx >> 4u64) & 15u64
+        let x: u64 = idx & 15u64
+        let di: u64 = (y + 1u64) * VTP_PADDED_STRIDE_Y + (z + 1u64) * VTP_PADDED_STRIDE_Z + (x + 1u64)
+        dst.light[di] = chunk.pack_light_nibble(bl, sl)
+        idx += 1u64
+    }
+}
+
 /// Unified, zero-allocation steady-state terrain engine facade gluing Vessel's chunk pipeline
 /// with `RegionArena`, `CaveGraphCuller`, `TranslucentSubCellSorter`, and `MdiCommandEncoder`.
 pub struct VesselTerrainPipeline {
@@ -479,6 +981,18 @@ pub struct VesselTerrainPipeline {
     pub last_frame_stats: MdiFrameStats,
     /// Optional `MMDL2` custom-model pack used by `rebuild_and_upload_budgeted` when non-empty.
     priv mmdl2_pack: chunk.Mmdl2Pack,
+    /// Per-state `VOXEL_FLAG_*` lookup derived from `mmdl2_pack` for `chunk`-free rebuilds.
+    priv mmdl2_flags_lut: Vec<u8>,
+    /// Minimal `BlockModelTable` populated for `mmdl2_pack` entries using `fast_cube_id`.
+    priv mmdl2_table: chunk.BlockModelTable,
+    /// Lazily populated interior voxel store for `ingest_section_mc17_raw` / `ingest_section_mc21_raw`.
+    priv raw_sections: VtpRawSectionStore,
+    /// Mirror of `scheduler`'s last camera section X coordinate for `rebuild_and_upload_mmdl2_budgeted`.
+    priv cam_sx: i32,
+    /// Mirror of `scheduler`'s last camera section Y coordinate for `rebuild_and_upload_mmdl2_budgeted`.
+    priv cam_sy: i32,
+    /// Mirror of `scheduler`'s last camera section Z coordinate for `rebuild_and_upload_mmdl2_budgeted`.
+    priv cam_sz: i32,
     /// Cached link-time uniform locations for `shader_program`.
     priv locs: VtpUniformLocs,
     /// Host-owned terrain block atlas texture handle bound to unit `0` during `render_pass` (`0` skips binding).
@@ -853,6 +1367,12 @@ pub fn VesselTerrainPipeline.with_config(raw_cfg: TerrainPipelineConfig) -> Vess
         stats: TerrainPipelineStats.zero(),
         last_frame_stats: MdiFrameStats.new(),
         mmdl2_pack: chunk.Mmdl2Pack.new(),
+        mmdl2_flags_lut: Vec.new<u8>(),
+        mmdl2_table: chunk.BlockModelTable.new(),
+        raw_sections: vtp_raw_store_new(),
+        cam_sx: 0i32,
+        cam_sy: 0i32,
+        cam_sz: 0i32,
         locs: vtp_empty_locs(),
         atlas_tex: 0u32,
         lightmap_tex: 0u32,
@@ -1070,6 +1590,10 @@ pub fn VesselTerrainPipeline.destroy(mut pipe: VesselTerrainPipeline) needs { gl
         pipe.shader_program = 0u32
     }
     pipe.scheduler = chunk.MeshScheduler.new(cfg.max_sections)
+    vtp_raw_clear(mut pipe.raw_sections)
+    pipe.cam_sx = 0i32
+    pipe.cam_sy = 0i32
+    pipe.cam_sz = 0i32
     pipe.active_region_count = 0u32
     pipe.active_sections = 0u32
     pipe.locs = vtp_empty_locs()
@@ -1102,6 +1626,9 @@ pub fn VesselTerrainPipeline.set_camera(
     cam_sy: i32,
     cam_sz: i32,
 ) {
+    pipe.cam_sx = cam_sx
+    pipe.cam_sy = cam_sy
+    pipe.cam_sz = cam_sz
     pipe.scheduler.set_camera(cam_sx, cam_sy, cam_sz)
 }
 
@@ -1117,6 +1644,33 @@ pub fn VesselTerrainPipeline.set_sort_mode(
     pipe.sort_mode = mode
 }
 
+priv fn vtp_rebuild_mmdl2_tables(mut pipe: VesselTerrainPipeline) {
+    pipe.mmdl2_flags_lut.clear()
+    pipe.mmdl2_table = chunk.BlockModelTable.new()
+    let n: u64 = std.num.min<u64>(pipe.mmdl2_pack.states.len(), VTP_RAW_MAX_STATES)
+    if n == 0u64 {
+        return
+    }
+    pipe.mmdl2_flags_lut.reserve(n)
+    let uv: chunk.SpriteRect = chunk.sprite_rect_full()
+    let i: u64 = 0u64
+    while i < n {
+        let entry: chunk.Mmdl2StateEntry = pipe.mmdl2_pack.states[i]
+        let fl: u8 = vtp_voxel_flags_for_mmdl2_state(i, pipe.mmdl2_pack, entry)
+        pipe.mmdl2_flags_lut.push(fl)
+        if i != 0u64 && entry.variant_count == 0u16 && entry.fast_cube_id != chunk.MMDL2_FAST_CUBE_NONE {
+            let pass: u8 = if entry.render_pass < 4u8 { entry.render_pass } else { chunk.FAST_PASS_SOLID }
+            let ao: u8 = if pass == chunk.FAST_PASS_SOLID { 1u8 } else { 0u8 }
+            let fluid_h: u8 = if (entry.flags & chunk.MMDL2_STATE_FLUID) != 0u8 { 14u8 } else { 0u8 }
+            pipe.mmdl2_table.set(
+                i.to_u16(),
+                chunk.block_appearance_uniform(uv, pass, 0u8, ao, 0u8, fluid_h),
+            )
+        }
+        i += 1u64
+    }
+}
+
 /// Attaches or replaces the optional `MMDL2` custom-model pack used by
 /// `rebuild_and_upload_budgeted`. Passing an empty pack reverts to `chunk.mesh_section_fast`.
 /// Holds no GPU handles and is preserved across `destroy` and `init`.
@@ -1125,12 +1679,15 @@ pub fn VesselTerrainPipeline.set_mmdl2_pack(
     move pack: chunk.Mmdl2Pack,
 ) {
     pipe.mmdl2_pack = move pack
+    vtp_rebuild_mmdl2_tables(mut pipe)
 }
 
 /// Clears any attached `MMDL2` custom-model pack so subsequent `rebuild_and_upload_budgeted`
 /// calls use the standard `chunk.mesh_section_fast` path.
 pub fn VesselTerrainPipeline.clear_mmdl2_pack(mut pipe: VesselTerrainPipeline) {
     pipe.mmdl2_pack = chunk.Mmdl2Pack.new()
+    pipe.mmdl2_flags_lut.clear()
+    pipe.mmdl2_table = chunk.BlockModelTable.new()
 }
 
 /// Returns `true` when a non-empty `MMDL2` custom-model pack is currently attached to `pipe`.
@@ -1202,7 +1759,8 @@ priv fn vtp_parse_u64_dec_range(raw: [u8], start: u64, end: u64) -> Option<u64> 
 ///
 /// Requires three non-empty ASCII decimal unsigned integers separated by exactly two `:`
 /// characters with no whitespace, signs, prefixes, trailing garbage, or integer overflow.
-/// Enforces `addr != 0`, `1 <= len <= MMDL2_REGION_MAX_BYTES`, and `crc32 <= std.u32.MAX`.
+/// Enforces `addr != 0`, `1 <= len <= MMDL2_REGION_MAX_BYTES`, `addr + len - 1 <= std.u64.MAX`,
+/// and `crc32 <= std.u32.MAX`.
 @budget(max_heap_allocs: 0)
 pub fn parse_mmdl2_region_cfg(val: str) -> Option<Mmdl2RegionDesc> {
     let raw: [u8] = val
@@ -1234,7 +1792,7 @@ pub fn parse_mmdl2_region_cfg(val: str) -> Option<Mmdl2RegionDesc> {
     let .Some(len) = vtp_parse_u64_dec_range(raw, c1 + 1u64, c2) else {
         return .None
     }
-    if len == 0u64 || len > MMDL2_REGION_MAX_BYTES {
+    if len == 0u64 || len > MMDL2_REGION_MAX_BYTES || len - 1u64 > std.u64.MAX - addr {
         return .None
     }
     let .Some(crc_u64) = vtp_parse_u64_dec_range(raw, c2 + 1u64, n) else {
@@ -1360,6 +1918,193 @@ pub fn VesselTerrainPipeline.ingest_section_mc21(
         return 0u64
     }
     VesselTerrainPipeline.ingest_section_data(mut pipe, key, immediate)
+}
+
+/// Unpacks and stages a Minecraft `1.7.10` `ExtendedBlockStorage` section from raw primitive
+/// slices without requiring `chunk` types, delegates unpacking to `ingest_section_mc17`, and
+/// marks `(dim, sx, sy, sz)` dirty in `pipe.scheduler`.
+///
+/// Requires `lsb_4096.len() >= 4096`, `meta_2048.len() >= 2048`, `add_opt` either empty or
+/// `>= 2048`, `block_light_2048.len() >= 2048`, and `sky_light_2048.len() >= 2048`. When
+/// `palette_lut` is empty, raw 16-bit `(add << 12) | (lsb << 4) | meta` IDs are kept directly.
+/// Voxel flags and geometry are resolved from the installed `MMDL2` pack during
+/// `rebuild_and_upload_mmdl2_budgeted`.
+///
+/// Returns the assigned monotonic scheduler generation, or `0` on invalid/undersized slices or
+/// capacity overflow without mutating previously staged section data.
+pub fn VesselTerrainPipeline.ingest_section_mc17_raw(
+    mut pipe: VesselTerrainPipeline,
+    dim: i32,
+    sx: i32,
+    sy: i32,
+    sz: i32,
+    lsb_4096: [u8],
+    meta_2048: [u8],
+    add_opt: [u8],
+    block_light_2048: [u8],
+    sky_light_2048: [u8],
+    palette_lut: [u16],
+    immediate: bool,
+) -> u64 {
+    if lsb_4096.len() < chunk.INGEST_LEGACY_LSB_BYTES
+        || meta_2048.len() < chunk.INGEST_LEGACY_META_BYTES
+        || (add_opt.len() > 0u64 && add_opt.len() < chunk.INGEST_LEGACY_MSB_BYTES)
+        || block_light_2048.len() < chunk.INGEST_LIGHT_ARRAY_BYTES
+        || sky_light_2048.len() < chunk.INGEST_LIGHT_ARRAY_BYTES
+    {
+        return 0u64
+    }
+    let key: chunk.SectionKey = chunk.SectionKey.new(dim, sx, sy, sz)
+    if !vtp_raw_can_insert(pipe.raw_sections, key, pipe.config.max_sections) {
+        return 0u64
+    }
+    let scratch_vec: Vec<chunk.PaddedSection18> = std.mem.replace<Vec<chunk.PaddedSection18>>(
+        mut pipe.section_scratch,
+        Vec.new<chunk.PaddedSection18>(),
+    )
+    if scratch_vec.is_empty() {
+        scratch_vec.push(chunk.PaddedSection18.new())
+    }
+    let flags_lut: Vec<u8> = std.mem.replace<Vec<u8>>(
+        mut pipe.mmdl2_flags_lut,
+        Vec.new<u8>(),
+    )
+    let empty_tints: [u32; 0] = []
+    scratch_vec[0u64].clear()
+    let gen: u64 = VesselTerrainPipeline.ingest_section_mc17(
+        mut pipe,
+        key,
+        mut scratch_vec[0u64],
+        lsb_4096,
+        meta_2048,
+        add_opt,
+        block_light_2048,
+        sky_light_2048,
+        palette_lut,
+        flags_lut.view_of(),
+        empty_tints,
+        immediate,
+    )
+    pipe.mmdl2_flags_lut = move flags_lut
+    if gen > 0u64 {
+        vtp_raw_upsert(mut pipe.raw_sections, key, scratch_vec[0u64], empty_tints, false)
+    }
+    pipe.section_scratch = move scratch_vec
+    gen
+}
+
+/// Unpacks and stages a Minecraft `1.21.1` / `26.1.2` `ChunkIngestBridge` section from raw
+/// primitive slices without requiring `chunk` types and marks `(dim, sx, sy, sz)` dirty in
+/// `pipe.scheduler`.
+///
+/// Accepts uniform single-value sections (`bits_per_entry == 0`, `palette_len == 1`,
+/// `palette_lut.len() >= 1`, `data_u64.len() == 0`) via `ingest_section_single_val` and packed
+/// `SimpleBitStorage` sections (`bits_per_entry` in `4..=15`) via `ingest_section_mc21`.
+/// `block_light_2048` and `sky_light_2048` may each be empty (using `uniform_block_light` /
+/// `uniform_sky_light` masked to `0..=15`) or at least `2,048` bytes. `biome_ids_64` may be
+/// empty (neutral white tint) or at least `64` `4x4x4` `YZX` biome IDs resolved against
+/// `Mmdl2Pack.biomes` during `rebuild_and_upload_mmdl2_budgeted`.
+///
+/// Returns the assigned monotonic scheduler generation, or `0` on invalid/undersized slices or
+/// capacity overflow without mutating previously staged section data.
+pub fn VesselTerrainPipeline.ingest_section_mc21_raw(
+    mut pipe: VesselTerrainPipeline,
+    dim: i32,
+    sx: i32,
+    sy: i32,
+    sz: i32,
+    bits_per_entry: u8,
+    data_u64: [u64],
+    palette_len: u32,
+    palette_lut: [u16],
+    block_light_2048: [u8],
+    sky_light_2048: [u8],
+    uniform_block_light: u8,
+    uniform_sky_light: u8,
+    biome_ids_64: [u32],
+    immediate: bool,
+) -> u64 {
+    if (block_light_2048.len() > 0u64 && block_light_2048.len() < chunk.INGEST_LIGHT_ARRAY_BYTES)
+        || (sky_light_2048.len() > 0u64 && sky_light_2048.len() < chunk.INGEST_LIGHT_ARRAY_BYTES)
+        || (biome_ids_64.len() > 0u64 && biome_ids_64.len() < chunk.INGEST_BIOME_COUNT)
+    {
+        return 0u64
+    }
+    if bits_per_entry == 0u8 {
+        if palette_len != 1u32 || palette_lut.is_empty() || !data_u64.is_empty() {
+            return 0u64
+        }
+    }
+    let key: chunk.SectionKey = chunk.SectionKey.new(dim, sx, sy, sz)
+    if !vtp_raw_can_insert(pipe.raw_sections, key, pipe.config.max_sections) {
+        return 0u64
+    }
+    let has_biomes: bool = biome_ids_64.len() >= chunk.INGEST_BIOME_COUNT
+    let has_pack: bool = VesselTerrainPipeline.has_mmdl2_pack(pipe)
+    let scratch_vec: Vec<chunk.PaddedSection18> = std.mem.replace<Vec<chunk.PaddedSection18>>(
+        mut pipe.section_scratch,
+        Vec.new<chunk.PaddedSection18>(),
+    )
+    if scratch_vec.is_empty() {
+        scratch_vec.push(chunk.PaddedSection18.new())
+    }
+    let flags_lut: Vec<u8> = std.mem.replace<Vec<u8>>(
+        mut pipe.mmdl2_flags_lut,
+        Vec.new<u8>(),
+    )
+    scratch_vec[0u64].clear()
+    let gen: u64 = if bits_per_entry == 0u8 {
+        let state_id: u16 = palette_lut[0u64]
+        let fl: u8 = vtp_lookup_mmdl2_flag(flags_lut.view_of(), has_pack, state_id)
+        let uni_light: u8 = chunk.pack_light_nibble(
+            uniform_block_light & 0x0Fu8,
+            uniform_sky_light & 0x0Fu8,
+        )
+        let g: u64 = VesselTerrainPipeline.ingest_section_single_val(
+            mut pipe,
+            key,
+            mut scratch_vec[0u64],
+            state_id,
+            fl,
+            uni_light,
+            chunk.TINT_WHITE,
+            immediate,
+        )
+        if g > 0u64 {
+            vtp_apply_uniform_section_light(
+                mut scratch_vec[0u64],
+                block_light_2048,
+                sky_light_2048,
+                uniform_block_light,
+                uniform_sky_light,
+            )
+        }
+        g
+    } else {
+        let empty_tints: [u32; 0] = []
+        VesselTerrainPipeline.ingest_section_mc21(
+            mut pipe,
+            key,
+            mut scratch_vec[0u64],
+            bits_per_entry,
+            data_u64,
+            palette_len,
+            palette_lut,
+            flags_lut.view_of(),
+            block_light_2048,
+            sky_light_2048,
+            uniform_block_light,
+            uniform_sky_light,
+            empty_tints,
+            immediate,
+        )
+    }
+    pipe.mmdl2_flags_lut = move flags_lut
+    if gen > 0u64 {
+        vtp_raw_upsert(mut pipe.raw_sections, key, scratch_vec[0u64], biome_ids_64, has_biomes)
+    }
+    pipe.section_scratch = move scratch_vec
+    gen
 }
 
 /// Marks the section containing world block `(bx, by, bz)` in `dim` dirty along with any
@@ -2470,6 +3215,9 @@ pub fn VesselTerrainPipeline.rebuild_and_upload_budgeted_with_mmdl2(
     section_provider: |chunk.SectionKey, mut chunk.PaddedSection18| -> bool,
 ) -> TerrainRebuildStats needs { gl_api.GlDispatch } {
     let rstats: TerrainRebuildStats = TerrainRebuildStats.zero()
+    pipe.cam_sx = cam_sx
+    pipe.cam_sy = cam_sy
+    pipe.cam_sz = cam_sz
     pipe.scheduler.set_camera(cam_sx, cam_sy, cam_sz)
     pipe.budget.begin_frame()
     if !pipe.initialized || pipe.shared_ebo.buf == 0u32 {
@@ -2634,6 +3382,171 @@ pub fn VesselTerrainPipeline.rebuild_and_upload_budgeted_with_mmdl2(
     rstats
 }
 
+/// Rebuilds and uploads up to `max_sections` queued dirty sections from `pipe`'s internal
+/// staged store using the `MMDL2` pack attached via `set_mmdl2_bytes_with_crc32` (or
+/// `set_mmdl2_pack`), without requiring `chunk` imports or a caller-owned `BlockModelTable`.
+///
+/// Returns `0` without popping queued jobs when `!pipe.initialized`, the shared quad EBO is
+/// absent, no non-empty `MMDL2` pack is loaded, `max_sections == 0`, or no sections are queued.
+/// Prioritizes immediate-lane edits ahead of async-lane builds around the last camera section
+/// set via `set_camera`, populates 26-neighbor halos from staged sections, resolves optional
+/// `4x4x4` biome IDs against `Mmdl2Pack.biomes`, and enforces `pipe.budget` on async uploads.
+/// Returns the number of sections committed.
+pub fn VesselTerrainPipeline.rebuild_and_upload_mmdl2_budgeted(
+    mut pipe: VesselTerrainPipeline,
+    max_sections: u32,
+) -> u32 needs { gl_api.GlDispatch } {
+    if !pipe.initialized
+        || pipe.shared_ebo.buf == 0u32
+        || !VesselTerrainPipeline.has_mmdl2_pack(pipe)
+        || max_sections == 0u32
+    {
+        return 0u32
+    }
+    if pipe.scheduler.stats.queued_immediate == 0u64 && pipe.scheduler.stats.queued_async == 0u64 {
+        return 0u32
+    }
+    pipe.budget.begin_frame()
+    let .Some(scratch_val) = pipe.scratch_pool.acquire() else {
+        return 0u32
+    }
+    if pipe.section_scratch.is_empty() {
+        pipe.section_scratch.push(chunk.PaddedSection18.new())
+    }
+    let scratch: chunk.MesherScratch = move scratch_val
+    let pack: chunk.Mmdl2Pack = std.mem.replace<chunk.Mmdl2Pack>(
+        mut pipe.mmdl2_pack,
+        chunk.Mmdl2Pack.new(),
+    )
+    let table: chunk.BlockModelTable = std.mem.replace<chunk.BlockModelTable>(
+        mut pipe.mmdl2_table,
+        chunk.BlockModelTable.new(),
+    )
+    let flags_lut: Vec<u8> = std.mem.replace<Vec<u8>>(
+        mut pipe.mmdl2_flags_lut,
+        Vec.new<u8>(),
+    )
+    let raw_store: VtpRawSectionStore = std.mem.replace<VtpRawSectionStore>(
+        mut pipe.raw_sections,
+        vtp_raw_store_new(),
+    )
+
+    let cam_sx: i32 = pipe.cam_sx
+    let cam_sy: i32 = pipe.cam_sy
+    let cam_sz: i32 = pipe.cam_sz
+    let white: [u32; 256] = [chunk.TINT_WHITE; 256]
+    let grass: [u32; 256] = [chunk.TINT_WHITE; 256]
+    let foliage: [u32; 256] = [chunk.TINT_WHITE; 256]
+    let water: [u32; 256] = [chunk.TINT_WHITE; 256]
+    let tried: u32 = 0u32
+    let rebuilt: u32 = 0u32
+    let last_dim: i32 = pipe.cull_grid_dim
+    let any_committed: bool = false
+
+    while tried < max_sections {
+        let has_imm: bool = pipe.scheduler.stats.queued_immediate > 0u64
+        let has_async: bool = pipe.scheduler.stats.queued_async > 0u64
+            && pipe.budget.remaining_async_sections() > 0u32
+        if !has_imm && !has_async {
+            break
+        }
+        let one: [chunk.MeshJob; 1] = [chunk.MeshJob.empty()]
+        let popped: u32 = chunk.pop_next_batch(
+            mut pipe.scheduler,
+            cam_sx,
+            cam_sy,
+            cam_sz,
+            1u32,
+            mut one,
+        )
+        if popped == 0u32 {
+            break
+        }
+        let job: chunk.MeshJob = one[0u64]
+        tried += 1u32
+        let raw_idx: u64 = vtp_raw_find(raw_store, job.key)
+        if raw_idx == VTP_RAW_NONE {
+            if !vtp_is_section_tracked(pipe, job.key) {
+                let _: bool = chunk.on_section_unload(mut pipe.scheduler, job.key)
+            }
+            continue
+        }
+        pipe.section_scratch[0u64].clear()
+        vtp_raw_fill_padded_with_halos(
+            raw_store,
+            raw_idx,
+            job.key,
+            flags_lut.view_of(),
+            mut pipe.section_scratch[0u64],
+        )
+        let _: u32 = if raw_store.entries[raw_idx].has_biomes && !pack.biomes.is_empty() {
+            vtp_raw_fill_biome_columns(
+                raw_store.entries[raw_idx],
+                pack,
+                mut grass,
+                mut foliage,
+                mut water,
+            )
+            vtp_mesh_job_section(
+                pipe.section_scratch[0u64],
+                table,
+                pack,
+                job.key,
+                grass,
+                foliage,
+                water,
+                mut scratch,
+            )
+        } else {
+            vtp_mesh_job_section(
+                pipe.section_scratch[0u64],
+                table,
+                pack,
+                job.key,
+                white,
+                white,
+                white,
+                mut scratch,
+            )
+        }
+        let bytes: u64 = scratch.total_bytes()
+        if job.immediate {
+            let _: bool = pipe.budget.try_consume(bytes, true)
+        } else if !pipe.budget.try_consume(bytes, false) {
+            let _: u64 = chunk.mark_dirty_async(mut pipe.scheduler, job.key)
+            break
+        }
+        let vis: u64 = chunk.compute_cave_visibility_36bit(pipe.section_scratch[0u64])
+        let cres: (bool, u64, u32, u32, bool) = VesselTerrainPipeline.commit_section_mesh(
+            mut pipe,
+            job.key,
+            job.generation,
+            vis,
+            scratch,
+        )
+        if cres.0 {
+            if job.immediate {
+                pipe.stats.rebuilds_immediate = prim.sat_add_u64(pipe.stats.rebuilds_immediate, 1u64)
+            } else {
+                pipe.stats.rebuilds_async = prim.sat_add_u64(pipe.stats.rebuilds_async, 1u64)
+            }
+            rebuilt += 1u32
+            last_dim = job.key.dim
+            any_committed = true
+        }
+    }
+
+    pipe.raw_sections = move raw_store
+    pipe.mmdl2_flags_lut = move flags_lut
+    pipe.mmdl2_table = move table
+    pipe.mmdl2_pack = move pack
+    let _: bool = pipe.scratch_pool.release(move scratch)
+    if any_committed {
+        vtp_rebuild_cull_grid(mut pipe, last_dim)
+    }
+    rebuilt
+}
+
 /// Drops all scheduler entries for chunk column `(dim, cx, cz)`, frees every `RegionArena`
 /// slice in that column, deletes now-empty region GPU buffers (`0` leaked handles), and
 /// clears matching CaveGraph visibility entries. Returns the number of tracked sections removed.
@@ -2644,6 +3557,7 @@ pub fn VesselTerrainPipeline.on_chunk_unload(
     cz: i32,
 ) -> u32 needs { gl_api.GlDispatch } {
     let sched_removed: u32 = chunk.on_chunk_unload(mut pipe.scheduler, dim, cx, cz)
+    let raw_removed: u32 = vtp_raw_remove_chunk(mut pipe.raw_sections, dim, cx, cz)
     let rx: i32 = prim.floor_div_i32(cx, VTP_REGION_DIM_X)
     let rz: i32 = prim.floor_div_i32(cz, VTP_REGION_DIM_Z)
     let lx: u64 = prim.floor_mod_i32(cx, VTP_REGION_DIM_X).to_u64()
@@ -2687,7 +3601,13 @@ pub fn VesselTerrainPipeline.on_chunk_unload(
         }
         vtp_sync_vram_stats(mut pipe)
     }
-    if removed > 0u32 { removed } else { sched_removed }
+    if removed > 0u32 {
+        removed
+    } else if sched_removed > 0u32 {
+        sched_removed
+    } else {
+        raw_removed
+    }
 }
 
 /// Drops all scheduler entries, frees all `RegionArena` slices, deletes all region GPU buffers
@@ -2698,6 +3618,7 @@ pub fn VesselTerrainPipeline.on_world_unload(
     dim: i32,
 ) -> u32 needs { gl_api.GlDispatch } {
     let sched_removed: u32 = chunk.on_world_unload(mut pipe.scheduler, dim)
+    let raw_removed: u32 = vtp_raw_remove_world(mut pipe.raw_sections, dim)
     let removed: u32 = 0u32
     let cfg: TerrainPipelineConfig = TerrainPipelineConfig.copy_of(pipe.config)
 
@@ -2732,7 +3653,13 @@ pub fn VesselTerrainPipeline.on_world_unload(
     }
     pipe.cull_grid_dirty = true
     vtp_sync_vram_stats(mut pipe)
-    if removed > 0u32 { removed } else { sched_removed }
+    if removed > 0u32 {
+        removed
+    } else if sched_removed > 0u32 {
+        sched_removed
+    } else {
+        raw_removed
+    }
 }
 
 priv fn vtp_populate_grid_slot(
@@ -4020,6 +4947,9 @@ pub fn VesselTerrainPipeline.render_pass(
     let cam_sx: i32 = vtp_floor_section_coord(cam_x)
     let cam_sy: i32 = vtp_floor_section_coord(cam_y)
     let cam_sz: i32 = vtp_floor_section_coord(cam_z)
+    pipe.cam_sx = cam_sx
+    pipe.cam_sy = cam_sy
+    pipe.cam_sz = cam_sz
     pipe.scheduler.set_camera(cam_sx, cam_sy, cam_sz)
 
     // Level 1: coarse 8x4x8 region frustum test across active renderable regions in `dim`.
