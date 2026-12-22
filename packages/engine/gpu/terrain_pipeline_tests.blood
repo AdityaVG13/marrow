@@ -3812,3 +3812,462 @@ test "VesselTerrainPipeline ingest_section_mc21_raw and mc17_raw fail closed on 
     gl_api.mock_gl_close(move s)
 }
 
+test "VesselTerrainPipeline parks oversized async meshes without starving smaller uploads and wakes on budget, data, pack, or halo change" {
+    let raw_pack: Vec<u8> = vtp_t_encode_mmdl2(vtp_t_make_mmdl2_pack())
+    let crc_pack: u32 = std.hash.crc32(raw_pack.view_of())
+    let palette: [u16; 2] = [VTP_T_AIR, VTP_T_STONE]
+    let stone_pal: [u16; 1] = [VTP_T_STONE]
+    let empty_u8: [u8; 0] = []
+    let empty_u64: [u64; 0] = []
+    let empty_u32: [u32; 0] = []
+
+    let vox_one: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    vox_one[(8u64 << 8u64) | (8u64 << 4u64) | 8u64] = 1u8
+    let packed_one: Vec<u64> = vtp_t_pack_mc21_bpe4(vox_one.view_of())
+
+    let vox_two: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    vox_two[(2u64 << 8u64) | (2u64 << 4u64) | 2u64] = 1u8
+    vox_two[(10u64 << 8u64) | (10u64 << 4u64) | 10u64] = 1u8
+    let packed_two: Vec<u64> = vtp_t_pack_mc21_bpe4(vox_two.view_of())
+
+    // Replacement pack where state 1 is empty (0 quads) so a parked solid section shrinks to fit.
+    let empty_state_pack: chunk.Mmdl2Pack = chunk.Mmdl2Pack.new()
+    empty_state_pack.states.push(chunk.Mmdl2StateEntry.new(
+        0u32, 0u16, chunk.FAST_PASS_SOLID, 0u8, chunk.MMDL2_FAST_CUBE_NONE, chunk.TINT_WHITE,
+    ))
+    empty_state_pack.states.push(chunk.Mmdl2StateEntry.new(
+        0u32, 0u16, chunk.FAST_PASS_SOLID, 0u8, chunk.MMDL2_FAST_CUBE_NONE, chunk.TINT_WHITE,
+    ))
+    let raw_empty_state: Vec<u8> = vtp_t_encode_mmdl2(empty_state_pack)
+    let crc_empty_state: u32 = std.hash.crc32(raw_empty_state.view_of())
+
+    let k_big: chunk.SectionKey = chunk.SectionKey.new(0i32, 0i32, 0i32, 0i32)
+    let k_small: chunk.SectionKey = chunk.SectionKey.new(0i32, 2i32, 0i32, 0i32)
+    let k_big2: chunk.SectionKey = chunk.SectionKey.new(0i32, 0i32, 0i32, 4i32)
+    let k_small2: chunk.SectionKey = chunk.SectionKey.new(0i32, 0i32, 0i32, 6i32)
+    let k_p1: chunk.SectionKey = chunk.SectionKey.new(0i32, 4i32, 0i32, 0i32)
+    let k_p2: chunk.SectionKey = chunk.SectionKey.new(0i32, 6i32, 0i32, 0i32)
+    let k_drop: chunk.SectionKey = chunk.SectionKey.new(0i32, 4i32, 0i32, 4i32)
+    let k_n1: chunk.SectionKey = chunk.SectionKey.new(0i32, 0i32, 2i32, 0i32)
+    let k_n2: chunk.SectionKey = chunk.SectionKey.new(0i32, 1i32, 2i32, 0i32)
+    let k_pk: chunk.SectionKey = chunk.SectionKey.new(0i32, 6i32, 0i32, 6i32)
+
+    let s = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(s) } {
+        let pipe: VesselTerrainPipeline = VesselTerrainPipeline.with_config(vtp_t_small_cfg())
+        assert pipe.init(true)
+        assert pipe.set_mmdl2_bytes_with_crc32(raw_pack.view_of(), crc_pack)
+        pipe.set_camera(0i32, 0i32, 0i32)
+        pipe.budget = chunk.UploadBudget.new(1_024u64, 32u32)
+
+        // Nearby uniform stone (1,536 quads = 122,880 B) and farther cube (6 quads = 480 B).
+        assert pipe.ingest_section_mc21_raw(
+            0i32, 0i32, 0i32, 0i32,
+            0u8, empty_u64, 1u32, stone_pal,
+            empty_u8, empty_u8, 0u8, 15u8, empty_u32, false,
+        ) > 0u64
+        assert pipe.ingest_section_mc21_raw(
+            0i32, 2i32, 0i32, 0i32,
+            4u8, packed_one.view_of(), 2u32, palette,
+            empty_u8, empty_u8, 0u8, 15u8, empty_u32, false,
+        ) > 0u64
+
+        assert pipe.rebuild_and_upload_mmdl2_budgeted(4u32) == 1u32
+        assert pipe.active_sections == 1u32
+        assert pipe.is_ready_to_render()
+        assert !pipe.scheduler.is_queued(k_big) && !pipe.scheduler.is_in_flight(k_big)
+        assert !pipe.scheduler.is_queued(k_small) && !pipe.scheduler.is_in_flight(k_small)
+        assert pipe.scheduler.stats.queued_async == 0u64
+        assert pipe.scheduler.quad_count_of(k_big) == 0u32
+        assert pipe.scheduler.quad_count_of(k_small) == 6u32
+        assert pipe.scheduler.stats.committed == 1u64
+        assert pipe.scheduler.stats.stale_dropped == 0u64
+
+        // Parked section is not re-dispatched while max_async_bytes stays below 122,880 B.
+        let disp_parked: u64 = pipe.scheduler.stats.dispatched
+        assert pipe.rebuild_and_upload_mmdl2_budgeted(4u32) == 0u32
+        assert pipe.scheduler.stats.dispatched == disp_parked
+        pipe.budget.max_async_bytes = 122_879u64
+        assert pipe.rebuild_and_upload_mmdl2_budgeted(4u32) == 0u32
+        assert pipe.scheduler.stats.dispatched == disp_parked
+
+        // Raising max_async_bytes to exact 122,880 B wakes and uploads k_big.
+        pipe.budget.max_async_bytes = 122_880u64
+        assert pipe.rebuild_and_upload_mmdl2_budgeted(4u32) == 1u32
+        assert pipe.active_sections == 2u32
+        assert pipe.scheduler.quad_count_of(k_big) == 1_536u32
+        assert !pipe.scheduler.is_in_flight(k_big)
+
+        // max_sections == 1 parks k_big2 on frame 1 and uploads k_small2 on frame 2;
+        // shrinking k_big2's voxel data wakes it under the same 1,024 B cap.
+        pipe.budget = chunk.UploadBudget.new(1_024u64, 32u32)
+        assert pipe.ingest_section_mc21_raw(
+            0i32, 0i32, 0i32, 4i32,
+            0u8, empty_u64, 1u32, stone_pal,
+            empty_u8, empty_u8, 0u8, 15u8, empty_u32, false,
+        ) > 0u64
+        assert pipe.ingest_section_mc21_raw(
+            0i32, 0i32, 0i32, 6i32,
+            4u8, packed_one.view_of(), 2u32, palette,
+            empty_u8, empty_u8, 0u8, 15u8, empty_u32, false,
+        ) > 0u64
+        assert pipe.rebuild_and_upload_mmdl2_budgeted(1u32) == 0u32
+        assert !pipe.scheduler.is_queued(k_big2) && !pipe.scheduler.is_in_flight(k_big2)
+        assert pipe.scheduler.is_queued(k_small2)
+        assert pipe.rebuild_and_upload_mmdl2_budgeted(1u32) == 1u32
+        assert pipe.scheduler.quad_count_of(k_small2) == 6u32
+        assert pipe.ingest_section_mc21_raw(
+            0i32, 0i32, 0i32, 4i32,
+            4u8, packed_one.view_of(), 2u32, palette,
+            empty_u8, empty_u8, 0u8, 15u8, empty_u32, false,
+        ) > 0u64
+        assert pipe.rebuild_and_upload_mmdl2_budgeted(4u32) == 1u32
+        assert pipe.scheduler.quad_count_of(k_big2) == 6u32
+
+        // Partial-frame deferral (960 B <= 1,024 B cap, but > 544 B remaining) stays queued
+        // with its dispatch retired and uploads on the next frame.
+        assert pipe.ingest_section_mc21_raw(
+            0i32, 4i32, 0i32, 0i32,
+            4u8, packed_one.view_of(), 2u32, palette,
+            empty_u8, empty_u8, 0u8, 15u8, empty_u32, false,
+        ) > 0u64
+        assert pipe.ingest_section_mc21_raw(
+            0i32, 6i32, 0i32, 0i32,
+            4u8, packed_two.view_of(), 2u32, palette,
+            empty_u8, empty_u8, 0u8, 15u8, empty_u32, false,
+        ) > 0u64
+        assert pipe.rebuild_and_upload_mmdl2_budgeted(4u32) == 1u32
+        assert pipe.scheduler.quad_count_of(k_p1) == 6u32
+        assert pipe.scheduler.is_queued(k_p2) && !pipe.scheduler.is_in_flight(k_p2)
+        assert pipe.rebuild_and_upload_mmdl2_budgeted(4u32) == 1u32
+        assert pipe.scheduler.quad_count_of(k_p2) == 12u32
+
+        // Unloading a parked section prevents resurrection when the budget later increases.
+        assert pipe.ingest_section_mc21_raw(
+            0i32, 4i32, 0i32, 4i32,
+            0u8, empty_u64, 1u32, stone_pal,
+            empty_u8, empty_u8, 0u8, 15u8, empty_u32, false,
+        ) > 0u64
+        assert pipe.rebuild_and_upload_mmdl2_budgeted(4u32) == 0u32
+        assert pipe.on_chunk_unload(0i32, 4i32, 4i32) >= 1u32
+        pipe.budget.max_async_bytes = 256_000u64
+        assert pipe.rebuild_and_upload_mmdl2_budgeted(4u32) == 0u32
+        assert !pipe.scheduler.contains(k_drop)
+
+        // Neighbor halo culling shrinks parked k_n1 (122,880 B -> 102,400 B <= 110,000 B) and wakes it.
+        pipe.budget = chunk.UploadBudget.new(110_000u64, 32u32)
+        assert pipe.ingest_section_mc21_raw(
+            0i32, 0i32, 2i32, 0i32,
+            0u8, empty_u64, 1u32, stone_pal,
+            empty_u8, empty_u8, 0u8, 0u8, empty_u32, false,
+        ) > 0u64
+        assert pipe.rebuild_and_upload_mmdl2_budgeted(4u32) == 0u32
+        assert !pipe.scheduler.is_queued(k_n1)
+        assert pipe.ingest_section_mc21_raw(
+            0i32, 1i32, 2i32, 0i32,
+            0u8, empty_u64, 1u32, stone_pal,
+            empty_u8, empty_u8, 0u8, 0u8, empty_u32, false,
+        ) > 0u64
+        assert pipe.scheduler.is_queued(k_n1)
+        assert pipe.rebuild_and_upload_mmdl2_budgeted(4u32) == 1u32
+        assert pipe.rebuild_and_upload_mmdl2_budgeted(4u32) == 1u32
+        assert pipe.scheduler.quad_count_of(k_n1) == 1_280u32
+        assert pipe.scheduler.quad_count_of(k_n2) == 1_280u32
+
+        // Replacing the attached MMDL2 pack wakes a parked section so it can re-mesh.
+        pipe.budget = chunk.UploadBudget.new(1_024u64, 32u32)
+        assert pipe.ingest_section_mc21_raw(
+            0i32, 6i32, 0i32, 6i32,
+            0u8, empty_u64, 1u32, stone_pal,
+            empty_u8, empty_u8, 0u8, 0u8, empty_u32, false,
+        ) > 0u64
+        assert pipe.rebuild_and_upload_mmdl2_budgeted(4u32) == 0u32
+        assert !pipe.scheduler.is_queued(k_pk)
+        assert pipe.set_mmdl2_bytes_with_crc32(raw_empty_state.view_of(), crc_empty_state)
+        assert pipe.scheduler.is_queued(k_pk)
+        assert pipe.rebuild_and_upload_mmdl2_budgeted(4u32) == 1u32
+        assert pipe.scheduler.quad_count_of(k_pk) == 0u32
+
+        pipe.destroy()
+        assert gl_api.mock_gl_live_count(s) == 0u64
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
+
+test "VesselTerrainPipeline marks affected face, edge, and corner neighbors dirty on unload and raw replacement" {
+    let raw_pack: Vec<u8> = vtp_t_encode_mmdl2(vtp_t_make_baked_cube_mmdl2_pack())
+    let crc_pack: u32 = std.hash.crc32(raw_pack.view_of())
+    let palette: [u16; 2] = [0u16, 1u16]
+    let air_pal: [u16; 1] = [0u16]
+    let empty_u8: [u8; 0] = []
+    let empty_u16: [u16; 0] = []
+    let empty_u64: [u64; 0] = []
+    let empty_u32: [u32; 0] = []
+
+    let vox_a: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    vox_a[(0u64 << 8u64) | (0u64 << 4u64) | 15u64] = 1u8
+    let packed_a: Vec<u64> = vtp_t_pack_mc21_bpe4(vox_a.view_of())
+
+    let vox_b: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    vox_b[(0u64 << 8u64) | (0u64 << 4u64) | 0u64] = 1u8
+    let packed_b: Vec<u64> = vtp_t_pack_mc21_bpe4(vox_b.view_of())
+
+    let vox_mid: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    vox_mid[(8u64 << 8u64) | (8u64 << 4u64) | 8u64] = 1u8
+    let packed_mid: Vec<u64> = vtp_t_pack_mc21_bpe4(vox_mid.view_of())
+
+    let lsb_zero: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    let meta_zero: Vec<u8> = Vec.filled<u8>(2048u64, 0u8)
+    let meta_b: Vec<u8> = Vec.filled<u8>(2048u64, 0u8)
+    meta_b[0u64] = 1u8
+    let light_zero: Vec<u8> = Vec.filled<u8>(2048u64, 0u8)
+    let light_corner: Vec<u8> = Vec.filled<u8>(2048u64, 0u8)
+    // Corner voxel (x=0, y=15, z=0) -> YZX index 3840 -> byte 1920, low nibble 15.
+    light_corner[1920u64] = 0x0Fu8
+
+    let k_a: chunk.SectionKey = chunk.SectionKey.new(0i32, 0i32, 0i32, 0i32)
+    let k_far: chunk.SectionKey = chunk.SectionKey.new(0i32, 2i32, 0i32, 0i32)
+    let k_other_dim: chunk.SectionKey = chunk.SectionKey.new(1i32, 0i32, 0i32, 0i32)
+    let k_edge: chunk.SectionKey = chunk.SectionKey.new(0i32, 3i32, 1i32, 4i32)
+    let k_corner: chunk.SectionKey = chunk.SectionKey.new(0i32, 3i32, 1i32, 3i32)
+    let k_unadj: chunk.SectionKey = chunk.SectionKey.new(0i32, 5i32, 0i32, 4i32)
+
+    let s = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(s) } {
+        let pipe: VesselTerrainPipeline = VesselTerrainPipeline.with_config(vtp_t_small_cfg())
+        assert pipe.init(true)
+        assert pipe.set_mmdl2_bytes_with_crc32(raw_pack.view_of(), crc_pack)
+        pipe.set_camera(0i32, 0i32, 0i32)
+
+        assert pipe.ingest_section_mc21_raw(
+            0i32, 0i32, 0i32, 0i32,
+            4u8, packed_a.view_of(), 2u32, palette,
+            empty_u8, empty_u8, 0u8, 0u8, empty_u32, true,
+        ) > 0u64
+        assert pipe.ingest_section_mc21_raw(
+            0i32, 1i32, 0i32, 0i32,
+            4u8, packed_b.view_of(), 2u32, palette,
+            empty_u8, empty_u8, 0u8, 0u8, empty_u32, true,
+        ) > 0u64
+        assert pipe.ingest_section_mc21_raw(
+            0i32, 2i32, 0i32, 0i32,
+            4u8, packed_mid.view_of(), 2u32, palette,
+            empty_u8, empty_u8, 0u8, 0u8, empty_u32, true,
+        ) > 0u64
+        assert pipe.ingest_section_mc21_raw(
+            1i32, 0i32, 0i32, 0i32,
+            4u8, packed_a.view_of(), 2u32, palette,
+            empty_u8, empty_u8, 0u8, 0u8, empty_u32, true,
+        ) > 0u64
+        assert pipe.rebuild_and_upload_mmdl2_budgeted(8u32) == 4u32
+        assert pipe.scheduler.quad_count_of(k_a) == 5u32
+        assert pipe.regions[0u64].sec_total_quads[0u64] == 5u32
+        assert pipe.regions[0u64].sec_total_quads[1u64] == 5u32
+
+        // Unloading chunk (0, 1, 0) queues k_a (exposing its 6th face) without dirtying k_far or dim 1.
+        assert pipe.on_chunk_unload(0i32, 1i32, 0i32) == 1u32
+        assert pipe.scheduler.is_queued(k_a)
+        assert !pipe.scheduler.is_queued(k_far)
+        assert !pipe.scheduler.is_queued(k_other_dim)
+        assert pipe.rebuild_and_upload_mmdl2_budgeted(4u32) == 1u32
+        assert pipe.scheduler.quad_count_of(k_a) == 6u32
+        assert pipe.regions[0u64].sec_total_quads[0u64] == 6u32
+
+        // Re-inserting k_b with a touching cube re-culls k_a; replacing k_b with air exposes k_a again.
+        assert pipe.ingest_section_mc21_raw(
+            0i32, 1i32, 0i32, 0i32,
+            4u8, packed_b.view_of(), 2u32, palette,
+            empty_u8, empty_u8, 0u8, 0u8, empty_u32, true,
+        ) > 0u64
+        assert pipe.scheduler.is_queued(k_a)
+        assert pipe.rebuild_and_upload_mmdl2_budgeted(4u32) == 2u32
+        assert pipe.scheduler.quad_count_of(k_a) == 5u32
+        assert pipe.regions[0u64].sec_total_quads[0u64] == 5u32
+
+        assert pipe.ingest_section_mc21_raw(
+            0i32, 1i32, 0i32, 0i32,
+            0u8, empty_u64, 1u32, air_pal,
+            empty_u8, empty_u8, 0u8, 0u8, empty_u32, true,
+        ) > 0u64
+        assert pipe.scheduler.is_queued(k_a)
+        assert pipe.rebuild_and_upload_mmdl2_budgeted(4u32) == 2u32
+        assert pipe.scheduler.quad_count_of(k_a) == 6u32
+        assert pipe.regions[0u64].sec_total_quads[0u64] == 6u32
+
+        // Same boundary dirtying for MC 1.7.10 raw replacement; interior-only and invalid edits do not dirty k_a.
+        assert pipe.ingest_section_mc17_raw(
+            0i32, 1i32, 0i32, 0i32,
+            lsb_zero.view_of(), meta_b.view_of(), empty_u8,
+            light_zero.view_of(), light_zero.view_of(), empty_u16, true,
+        ) > 0u64
+        assert pipe.scheduler.is_queued(k_a)
+        assert pipe.rebuild_and_upload_mmdl2_budgeted(4u32) == 2u32
+        assert pipe.scheduler.quad_count_of(k_a) == 5u32
+
+        assert pipe.ingest_section_mc17_raw(
+            0i32, 1i32, 0i32, 0i32,
+            lsb_zero.view_of(), meta_zero.view_of(), empty_u8,
+            light_zero.view_of(), light_zero.view_of(), empty_u16, true,
+        ) > 0u64
+        assert pipe.scheduler.is_queued(k_a)
+        assert pipe.rebuild_and_upload_mmdl2_budgeted(4u32) == 2u32
+        assert pipe.scheduler.quad_count_of(k_a) == 6u32
+
+        assert pipe.ingest_section_mc21_raw(
+            0i32, 1i32, 0i32, 0i32,
+            4u8, packed_mid.view_of(), 2u32, palette,
+            empty_u8, empty_u8, 0u8, 0u8, empty_u32, true,
+        ) > 0u64
+        assert !pipe.scheduler.is_queued(k_a)
+        assert pipe.rebuild_and_upload_mmdl2_budgeted(4u32) == 1u32
+        assert pipe.ingest_section_mc21_raw(
+            0i32, 1i32, 0i32, 0i32,
+            4u8, empty_u64, 2u32, palette,
+            empty_u8, empty_u8, 0u8, 0u8, empty_u32, true,
+        ) == 0u64
+        assert !pipe.scheduler.is_queued(k_a)
+
+        // Edge (-1, +1, 0) and corner (-1, +1, -1) neighbors are dirtied on corner light change and unload.
+        assert pipe.ingest_section_mc21_raw(
+            0i32, 4i32, 0i32, 4i32,
+            0u8, empty_u64, 1u32, air_pal,
+            empty_u8, empty_u8, 0u8, 0u8, empty_u32, true,
+        ) > 0u64
+        assert pipe.ingest_section_mc21_raw(
+            0i32, 3i32, 1i32, 4i32,
+            0u8, empty_u64, 1u32, air_pal,
+            empty_u8, empty_u8, 0u8, 0u8, empty_u32, true,
+        ) > 0u64
+        assert pipe.ingest_section_mc21_raw(
+            0i32, 3i32, 1i32, 3i32,
+            0u8, empty_u64, 1u32, air_pal,
+            empty_u8, empty_u8, 0u8, 0u8, empty_u32, true,
+        ) > 0u64
+        assert pipe.ingest_section_mc21_raw(
+            0i32, 5i32, 0i32, 4i32,
+            0u8, empty_u64, 1u32, air_pal,
+            empty_u8, empty_u8, 0u8, 0u8, empty_u32, true,
+        ) > 0u64
+        assert pipe.rebuild_and_upload_mmdl2_budgeted(8u32) == 4u32
+
+        assert pipe.ingest_section_mc21_raw(
+            0i32, 4i32, 0i32, 4i32,
+            0u8, empty_u64, 1u32, air_pal,
+            light_corner.view_of(), empty_u8, 0u8, 0u8, empty_u32, false,
+        ) > 0u64
+        assert pipe.scheduler.is_queued(k_edge)
+        assert pipe.scheduler.is_queued(k_corner)
+        assert !pipe.scheduler.is_queued(k_unadj)
+        assert pipe.rebuild_and_upload_mmdl2_budgeted(8u32) == 3u32
+
+        assert pipe.on_chunk_unload(0i32, 4i32, 4i32) == 1u32
+        assert pipe.scheduler.is_queued(k_edge)
+        assert pipe.scheduler.is_queued(k_corner)
+        assert !pipe.scheduler.is_queued(k_unadj)
+
+        pipe.destroy()
+        assert gl_api.mock_gl_live_count(s) == 0u64
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
+
+test "VesselTerrainPipeline retires and requeues retryable commit failures without re-selecting in the same call" {
+    let raw_pack: Vec<u8> = vtp_t_encode_mmdl2(vtp_t_make_baked_cube_mmdl2_pack())
+    let crc_pack: u32 = std.hash.crc32(raw_pack.view_of())
+    let palette: [u16; 2] = [0u16, 1u16]
+    let empty_u8: [u8; 0] = []
+    let empty_u32: [u32; 0] = []
+
+    let vox_mid: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    vox_mid[(8u64 << 8u64) | (8u64 << 4u64) | 8u64] = 1u8
+    let packed_mid: Vec<u64> = vtp_t_pack_mc21_bpe4(vox_mid.view_of())
+
+    let cfg: TerrainPipelineConfig = vtp_t_small_cfg()
+    cfg.max_regions = 1u64
+
+    let k0: chunk.SectionKey = chunk.SectionKey.new(0i32, 0i32, 0i32, 0i32)
+    let k8: chunk.SectionKey = chunk.SectionKey.new(0i32, 8i32, 0i32, 0i32)
+
+    let s = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(s) } {
+        let pipe: VesselTerrainPipeline = VesselTerrainPipeline.with_config(cfg)
+        assert pipe.init(true)
+        assert pipe.set_mmdl2_bytes_with_crc32(raw_pack.view_of(), crc_pack)
+        pipe.set_camera(0i32, 0i32, 0i32)
+
+        assert pipe.ingest_section_mc21_raw(
+            0i32, 0i32, 0i32, 0i32,
+            4u8, packed_mid.view_of(), 2u32, palette,
+            empty_u8, empty_u8, 0u8, 0u8, empty_u32, true,
+        ) > 0u64
+        assert pipe.rebuild_and_upload_mmdl2_budgeted(4u32) == 1u32
+        assert pipe.active_region_count == 1u32 && pipe.active_sections == 1u32
+
+        // Move camera to X=8 so k8 (different region) pops before k1 (same region as k0).
+        // With max_async_sections == 1, k8's failed commit must also refund its async slot so k1 uploads.
+        pipe.set_camera(8i32, 0i32, 0i32)
+        pipe.budget = chunk.UploadBudget.new(1_024u64, 1u32)
+        assert pipe.ingest_section_mc21_raw(
+            0i32, 8i32, 0i32, 0i32,
+            4u8, packed_mid.view_of(), 2u32, palette,
+            empty_u8, empty_u8, 0u8, 0u8, empty_u32, false,
+        ) > 0u64
+        assert pipe.ingest_section_mc21_raw(
+            0i32, 1i32, 0i32, 0i32,
+            4u8, packed_mid.view_of(), 2u32, palette,
+            empty_u8, empty_u8, 0u8, 0u8, empty_u32, false,
+        ) > 0u64
+
+        let disp_0: u64 = pipe.scheduler.stats.dispatched
+        let stale_0: u64 = pipe.scheduler.stats.stale_dropped
+        assert pipe.rebuild_and_upload_mmdl2_budgeted(8u32) == 1u32
+        assert pipe.scheduler.stats.dispatched - disp_0 == 2u64
+        assert pipe.scheduler.stats.stale_dropped == stale_0
+        assert !pipe.scheduler.is_in_flight(k8)
+        assert pipe.scheduler.is_queued(k8)
+
+        // Retrying while the single region stays occupied attempts k8 only once per call.
+        let disp_1: u64 = pipe.scheduler.stats.dispatched
+        assert pipe.rebuild_and_upload_mmdl2_budgeted(8u32) == 0u32
+        assert pipe.scheduler.stats.dispatched - disp_1 == 1u64
+        assert !pipe.scheduler.is_in_flight(k8)
+        assert pipe.scheduler.is_queued(k8)
+
+        // Unloading X=0 and X=1 frees the region slot so queued k8 commits on the next call.
+        assert pipe.on_chunk_unload(0i32, 0i32, 0i32) == 1u32
+        assert pipe.on_chunk_unload(0i32, 1i32, 0i32) == 1u32
+        assert pipe.active_region_count == 0u32 && pipe.active_sections == 0u32
+        assert pipe.rebuild_and_upload_mmdl2_budgeted(4u32) == 1u32
+        assert pipe.active_region_count == 1u32 && pipe.active_sections == 1u32
+        assert pipe.is_ready_to_render()
+        assert !pipe.scheduler.is_queued(k8) && !pipe.scheduler.is_in_flight(k8)
+        assert pipe.scheduler.quad_count_of(k8) == 6u32
+
+        // Immediate-lane region exhaustion also retires and requeues without spinning in one call.
+        pipe.set_camera(0i32, 0i32, 0i32)
+        assert pipe.ingest_section_mc21_raw(
+            0i32, 0i32, 0i32, 0i32,
+            4u8, packed_mid.view_of(), 2u32, palette,
+            empty_u8, empty_u8, 0u8, 0u8, empty_u32, true,
+        ) > 0u64
+        assert pipe.scheduler.is_immediate_queued(k0)
+        let disp_2: u64 = pipe.scheduler.stats.dispatched
+        assert pipe.rebuild_and_upload_mmdl2_budgeted(8u32) == 0u32
+        assert pipe.scheduler.stats.dispatched - disp_2 == 1u64
+        assert !pipe.scheduler.is_in_flight(k0)
+        assert pipe.scheduler.is_immediate_queued(k0)
+
+        assert pipe.on_chunk_unload(0i32, 8i32, 0i32) == 1u32
+        assert pipe.rebuild_and_upload_mmdl2_budgeted(4u32) == 1u32
+        assert pipe.active_sections == 1u32
+        assert pipe.scheduler.quad_count_of(k0) == 6u32
+
+        pipe.destroy()
+        assert gl_api.mock_gl_live_count(s) == 0u64
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
+

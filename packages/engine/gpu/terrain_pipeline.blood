@@ -79,6 +79,8 @@ priv const VTP_RAW_SECTION_VOL: u64 = 4096u64
 priv const VTP_RAW_MAX_STATES: u64 = 65_536u64
 priv const VTP_PADDED_STRIDE_Z: u64 = 18u64
 priv const VTP_PADDED_STRIDE_Y: u64 = 324u64
+priv const VTP_HALO_CENTER_BIT: u32 = 1u32 << 13u32
+priv const VTP_HALO_ALL_MASK: u32 = 0x07FF_FFFFu32 ^ VTP_HALO_CENTER_BIT
 
 priv const VTP_LEGACY_FAST_BUCKETS_24: u64 = 24u64
 priv const VTP_UNIFORM_ABSENT: i32 = -1i32
@@ -529,6 +531,221 @@ priv fn vtp_raw_rehash(mut store: VtpRawSectionStore, target_cap: u64) {
     store.buckets = move next_buckets
 }
 
+/// Oversized async raw section parked outside `MeshScheduler`'s priority queue until its
+/// voxel data, touching neighbor halos, attached `MMDL2` pack, or `max_async_bytes` changes.
+@derive(Copy, Eq)
+priv struct VtpParkedSection {
+    /// Dimension-qualified section coordinate key.
+    pub key: chunk.SectionKey,
+    /// Scheduler generation at the time this section was parked.
+    pub generation: u64,
+    /// Encoded async upload byte count that exceeded `UploadBudget.max_async_bytes`.
+    pub required_bytes: u64,
+}
+
+/// Dispatched section job held outside `MeshScheduler` until the active rebuild call finishes
+/// so it cannot be re-selected in the same call.
+@derive(Copy, Eq)
+priv struct VtpDeferredJob {
+    /// Dimension-qualified section coordinate key.
+    pub key: chunk.SectionKey,
+    /// Dispatched scheduler generation to retire when requeuing.
+    pub generation: u64,
+    /// Original lane flag (`true` = immediate, `false` = async).
+    pub immediate: bool,
+}
+
+/// Section Y coordinate and 26-neighbor halo-change bitmask recorded when unloading a column.
+@derive(Copy, Eq)
+priv struct VtpRemovedSectionHalo {
+    /// Section Y coordinate removed from the unloaded chunk column.
+    pub sy: i32,
+    /// 26-neighbor bitmask (`(ny + 1) * 9 + (nz + 1) * 3 + (nx + 1)`, center bit cleared).
+    pub halo_mask: u32,
+}
+
+priv fn vtp_parked_swap_remove(mut parked: Vec<VtpParkedSection>, idx: u64) {
+    let last_idx: u64 = parked.len() - 1u64
+    let fallback: VtpParkedSection = VtpParkedSection {
+        key: chunk.SectionKey.new(0i32, 0i32, 0i32, 0i32),
+        generation: 0u64,
+        required_bytes: 0u64,
+    }
+    let last_val: VtpParkedSection = try {
+        parked.pop()?
+    } catch {
+        std.NotFound { .. } => fallback,
+    }
+    if idx < last_idx {
+        parked[idx] = last_val
+    }
+}
+
+priv fn vtp_parked_upsert(
+    mut parked: Vec<VtpParkedSection>,
+    key: chunk.SectionKey,
+    generation: u64,
+    required_bytes: u64,
+) {
+    let i: u64 = 0u64
+    while i < parked.len() {
+        if parked[i].key == key {
+            parked[i].generation = generation
+            parked[i].required_bytes = required_bytes
+            return
+        }
+        i += 1u64
+    }
+    parked.push(VtpParkedSection {
+        key: key,
+        generation: generation,
+        required_bytes: required_bytes,
+    })
+}
+
+priv fn vtp_parked_remove_key(mut parked: Vec<VtpParkedSection>, key: chunk.SectionKey) {
+    let i: u64 = 0u64
+    while i < parked.len() {
+        if parked[i].key == key {
+            vtp_parked_swap_remove(mut parked, i)
+            return
+        }
+        i += 1u64
+    }
+}
+
+priv fn vtp_parked_remove_chunk(mut parked: Vec<VtpParkedSection>, dim: i32, cx: i32, cz: i32) {
+    let i: u64 = 0u64
+    while i < parked.len() {
+        let k: chunk.SectionKey = parked[i].key
+        if k.dim == dim && k.sx == cx && k.sz == cz {
+            vtp_parked_swap_remove(mut parked, i)
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+priv fn vtp_parked_remove_world(mut parked: Vec<VtpParkedSection>, dim: i32) {
+    let i: u64 = 0u64
+    while i < parked.len() {
+        if parked[i].key.dim == dim {
+            vtp_parked_swap_remove(mut parked, i)
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vtp_refund_async_budget(mut budget: chunk.UploadBudget, bytes: u64) {
+    budget.used_async_bytes = prim.sat_sub_u64(budget.used_async_bytes, bytes)
+    if budget.used_async_sections > 0u32 {
+        budget.used_async_sections -= 1u32
+    }
+}
+
+priv fn vtp_retire_parked_job(
+    mut sched: chunk.MeshScheduler,
+    key: chunk.SectionKey,
+    gen: u64,
+) {
+    if gen == 0u64 || gen == std.u64.MAX || sched.generation_of(key) != gen {
+        return
+    }
+    let prev_vis: u64 = sched.vis_mask_of(key)
+    let prev_quads: u32 = sched.quad_count_of(key)
+    let prev_committed: u64 = sched.stats.committed
+    let prev_stale: u64 = sched.stats.stale_dropped
+    let ok: bool = chunk.commit_result(mut sched, key, gen, prev_vis, prev_quads)
+    if ok {
+        sched.stats.committed = prev_committed
+    } else {
+        sched.stats.stale_dropped = prev_stale
+    }
+}
+
+priv fn vtp_retire_and_requeue_job(
+    mut sched: chunk.MeshScheduler,
+    key: chunk.SectionKey,
+    gen: u64,
+    immediate: bool,
+) {
+    if gen == 0u64 || sched.generation_of(key) != gen {
+        return
+    }
+    let next_gen: u64 = if immediate {
+        chunk.mark_dirty_immediate(mut sched, key)
+    } else {
+        chunk.mark_dirty_async(mut sched, key)
+    }
+    if next_gen != 0u64 && next_gen != gen {
+        let prev_stale: u64 = sched.stats.stale_dropped
+        let _: bool = chunk.commit_result(mut sched, key, gen, 0u64, 0u32)
+        sched.stats.stale_dropped = prev_stale
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vtp_halo_voxel_mask(x: u64, y: u64, z: u64) -> u32 {
+    if x != 0u64 && x != 15u64 && y != 0u64 && y != 15u64 && z != 0u64 && z != 15u64 {
+        return 0u32
+    }
+    let mx: u32 = 2u32
+    if x == 0u64 {
+        mx = mx | 1u32
+    } else if x == 15u64 {
+        mx = mx | 4u32
+    }
+    let mxz: u32 = mx << 3u32
+    if z == 0u64 {
+        mxz = mxz | mx
+    } else if z == 15u64 {
+        mxz = mxz | (mx << 6u32)
+    }
+    let mxyz: u32 = mxz << 9u32
+    if y == 0u64 {
+        mxyz = mxyz | mxz
+    } else if y == 15u64 {
+        mxyz = mxyz | (mxz << 18u32)
+    }
+    mxyz & VTP_HALO_ALL_MASK
+}
+
+priv fn vtp_raw_entry_nonzero_halo_mask(entry: VtpRawSection) -> u32 {
+    let dirty_mask: u32 = 0u32
+    let y: u64 = 0u64
+    while y < 16u64 {
+        let dst_y: u64 = y << 8u64
+        let y_edge: bool = y == 0u64 || y == 15u64
+        let z: u64 = 0u64
+        while z < 16u64 {
+            let dst_z: u64 = dst_y | (z << 4u64)
+            if y_edge || z == 0u64 || z == 15u64 {
+                let x: u64 = 0u64
+                while x < 16u64 {
+                    let di: u64 = dst_z | x
+                    if entry.block_id[di] != 0u16 || entry.light[di] != 0u8 {
+                        dirty_mask = dirty_mask | vtp_halo_voxel_mask(x, y, z)
+                    }
+                    x += 1u64
+                }
+            } else {
+                if entry.block_id[dst_z] != 0u16 || entry.light[dst_z] != 0u8 {
+                    dirty_mask = dirty_mask | vtp_halo_voxel_mask(0u64, y, z)
+                }
+                let d15: u64 = dst_z | 15u64
+                if entry.block_id[d15] != 0u16 || entry.light[d15] != 0u8 {
+                    dirty_mask = dirty_mask | vtp_halo_voxel_mask(15u64, y, z)
+                }
+            }
+            z += 1u64
+        }
+        y += 1u64
+    }
+    dirty_mask
+}
+
 priv fn vtp_raw_can_insert(store: VtpRawSectionStore, key: chunk.SectionKey, max_sections: u64) -> bool {
     if vtp_raw_find(store, key) != VTP_RAW_NONE {
         return true
@@ -542,20 +759,37 @@ priv fn vtp_raw_write_entry(
     src: chunk.PaddedSection18,
     biome_ids_64: [u32],
     has_biomes: bool,
-) {
+    had_existing: bool,
+) -> u32 {
     entry.key = key
+    let dirty_mask: u32 = 0u32
     let y: u64 = 0u64
     while y < 16u64 {
         let src_y: u64 = (y + 1u64) * VTP_PADDED_STRIDE_Y
         let dst_y: u64 = y << 8u64
+        let y_edge: bool = y == 0u64 || y == 15u64
         let z: u64 = 0u64
         while z < 16u64 {
             let src_z: u64 = src_y + (z + 1u64) * VTP_PADDED_STRIDE_Z + 1u64
             let dst_z: u64 = dst_y | (z << 4u64)
+            let yz_edge: bool = y_edge || z == 0u64 || z == 15u64
             let x: u64 = 0u64
             while x < 16u64 {
-                entry.block_id[dst_z | x] = src.block_id[src_z + x]
-                entry.light[dst_z | x] = src.light[src_z + x]
+                let di: u64 = dst_z | x
+                let sid: u16 = src.block_id[src_z + x]
+                let lt: u8 = src.light[src_z + x]
+                if yz_edge || x == 0u64 || x == 15u64 {
+                    let changed: bool = if had_existing {
+                        entry.block_id[di] != sid || entry.light[di] != lt
+                    } else {
+                        sid != 0u16 || lt != 0u8
+                    }
+                    if changed {
+                        dirty_mask = dirty_mask | vtp_halo_voxel_mask(x, y, z)
+                    }
+                }
+                entry.block_id[di] = sid
+                entry.light[di] = lt
                 x += 1u64
             }
             z += 1u64
@@ -570,6 +804,7 @@ priv fn vtp_raw_write_entry(
             bi += 1u64
         }
     }
+    dirty_mask
 }
 
 priv fn vtp_raw_upsert(
@@ -578,11 +813,17 @@ priv fn vtp_raw_upsert(
     src: chunk.PaddedSection18,
     biome_ids_64: [u32],
     has_biomes: bool,
-) {
+) -> u32 {
     let existing: u64 = vtp_raw_find(store, key)
     if existing != VTP_RAW_NONE {
-        vtp_raw_write_entry(mut store.entries[existing], key, src, biome_ids_64, has_biomes)
-        return
+        return vtp_raw_write_entry(
+            mut store.entries[existing],
+            key,
+            src,
+            biome_ids_64,
+            has_biomes,
+            true,
+        )
     }
     let need_buckets: u64 = (store.entries.len() + 1u64) << 1u64
     if store.buckets.len() < need_buckets {
@@ -595,13 +836,21 @@ priv fn vtp_raw_upsert(
     }
     let new_idx: u64 = store.entries.len()
     store.entries.push(vtp_raw_section_empty(key))
-    vtp_raw_write_entry(mut store.entries[new_idx], key, src, biome_ids_64, has_biomes)
+    let halo_mask: u32 = vtp_raw_write_entry(
+        mut store.entries[new_idx],
+        key,
+        src,
+        biome_ids_64,
+        has_biomes,
+        false,
+    )
     let mask: u64 = store.buckets.len() - 1u64
     let slot: u64 = chunk.SectionKey.hash_u64(key) & mask
     while store.buckets[slot] != VTP_RAW_EMPTY {
         slot = (slot + 1u64) & mask
     }
     store.buckets[slot] = new_idx.to_u32()
+    halo_mask
 }
 
 priv fn vtp_raw_swap_remove(mut store: VtpRawSectionStore, idx: u64) {
@@ -617,7 +866,13 @@ priv fn vtp_raw_swap_remove(mut store: VtpRawSectionStore, idx: u64) {
     }
 }
 
-priv fn vtp_raw_remove_chunk(mut store: VtpRawSectionStore, dim: i32, cx: i32, cz: i32) -> u32 {
+priv fn vtp_raw_remove_chunk(
+    mut store: VtpRawSectionStore,
+    dim: i32,
+    cx: i32,
+    cz: i32,
+    mut removed_halos: Vec<VtpRemovedSectionHalo>,
+) -> u32 {
     if store.entries.is_empty() {
         return 0u32
     }
@@ -626,6 +881,13 @@ priv fn vtp_raw_remove_chunk(mut store: VtpRawSectionStore, dim: i32, cx: i32, c
     while i < store.entries.len() {
         let k: chunk.SectionKey = store.entries[i].key
         if k.dim == dim && k.sx == cx && k.sz == cz {
+            let halo_mask: u32 = vtp_raw_entry_nonzero_halo_mask(store.entries[i])
+            if halo_mask != 0u32 {
+                removed_halos.push(VtpRemovedSectionHalo {
+                    sy: k.sy,
+                    halo_mask: halo_mask,
+                })
+            }
             vtp_raw_swap_remove(mut store, i)
             removed += 1u32
         } else {
@@ -987,6 +1249,10 @@ pub struct VesselTerrainPipeline {
     priv mmdl2_table: chunk.BlockModelTable,
     /// Lazily populated interior voxel store for `ingest_section_mc17_raw` / `ingest_section_mc21_raw`.
     priv raw_sections: VtpRawSectionStore,
+    /// Oversized async raw sections parked outside `scheduler` until data, pack, or budget changes.
+    priv parked_oversized: Vec<VtpParkedSection>,
+    /// Reusable scratch list of jobs deferred until the end of `rebuild_and_upload_mmdl2_budgeted`.
+    priv retry_jobs: Vec<VtpDeferredJob>,
     /// Mirror of `scheduler`'s last camera section X coordinate for `rebuild_and_upload_mmdl2_budgeted`.
     priv cam_sx: i32,
     /// Mirror of `scheduler`'s last camera section Y coordinate for `rebuild_and_upload_mmdl2_budgeted`.
@@ -1370,6 +1636,8 @@ pub fn VesselTerrainPipeline.with_config(raw_cfg: TerrainPipelineConfig) -> Vess
         mmdl2_flags_lut: Vec.new<u8>(),
         mmdl2_table: chunk.BlockModelTable.new(),
         raw_sections: vtp_raw_store_new(),
+        parked_oversized: Vec.new<VtpParkedSection>(),
+        retry_jobs: Vec.new<VtpDeferredJob>(),
         cam_sx: 0i32,
         cam_sy: 0i32,
         cam_sz: 0i32,
@@ -1591,6 +1859,8 @@ pub fn VesselTerrainPipeline.destroy(mut pipe: VesselTerrainPipeline) needs { gl
     }
     pipe.scheduler = chunk.MeshScheduler.new(cfg.max_sections)
     vtp_raw_clear(mut pipe.raw_sections)
+    pipe.parked_oversized.clear()
+    pipe.retry_jobs.clear()
     pipe.cam_sx = 0i32
     pipe.cam_sy = 0i32
     pipe.cam_sz = 0i32
@@ -1671,6 +1941,83 @@ priv fn vtp_rebuild_mmdl2_tables(mut pipe: VesselTerrainPipeline) {
     }
 }
 
+priv fn vtp_unpark_oversized(mut pipe: VesselTerrainPipeline, force_all: bool) {
+    if pipe.parked_oversized.is_empty() {
+        return
+    }
+    let cap_bytes: u64 = pipe.budget.max_async_bytes
+    let i: u64 = 0u64
+    while i < pipe.parked_oversized.len() {
+        let entry: VtpParkedSection = pipe.parked_oversized[i]
+        let cur_gen: u64 = pipe.scheduler.generation_of(entry.key)
+        let still_staged: bool = vtp_raw_find(pipe.raw_sections, entry.key) != VTP_RAW_NONE
+        if !still_staged || cur_gen != entry.generation {
+            vtp_parked_swap_remove(mut pipe.parked_oversized, i)
+        } else if force_all || entry.required_bytes <= cap_bytes {
+            vtp_parked_swap_remove(mut pipe.parked_oversized, i)
+            vtp_retire_and_requeue_job(mut pipe.scheduler, entry.key, entry.generation, false)
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+priv fn vtp_mark_raw_neighbors_dirty(
+    mut pipe: VesselTerrainPipeline,
+    key: chunk.SectionKey,
+    halo_mask: u32,
+    immediate: bool,
+    include_same_col: bool,
+) {
+    if halo_mask == 0u32 || pipe.raw_sections.entries.is_empty() {
+        return
+    }
+    let ny: i32 = -1i32
+    while ny <= 1i32 {
+        let y_ok: bool = !((ny < 0i32 && key.sy == std.i32.MIN) || (ny > 0i32 && key.sy == std.i32.MAX))
+        if y_ok {
+            let y_bit: u32 = (ny + 1i32).to_u32() * 9u32
+            let nz: i32 = -1i32
+            while nz <= 1i32 {
+                let z_ok: bool = !((nz < 0i32 && key.sz == std.i32.MIN) || (nz > 0i32 && key.sz == std.i32.MAX))
+                if z_ok {
+                    let yz_bit: u32 = y_bit + (nz + 1i32).to_u32() * 3u32
+                    let nx: i32 = -1i32
+                    while nx <= 1i32 {
+                        let x_ok: bool = (nx != 0i32 || ny != 0i32 || nz != 0i32)
+                            && (include_same_col || nx != 0i32 || nz != 0i32)
+                            && !((nx < 0i32 && key.sx == std.i32.MIN) || (nx > 0i32 && key.sx == std.i32.MAX))
+                        if x_ok {
+                            let bit: u32 = yz_bit + (nx + 1i32).to_u32()
+                            if (halo_mask & (1u32 << bit)) != 0u32 {
+                                let nb_key: chunk.SectionKey = chunk.SectionKey.new(
+                                    key.dim,
+                                    key.sx + nx,
+                                    key.sy + ny,
+                                    key.sz + nz,
+                                )
+                                if vtp_raw_find(pipe.raw_sections, nb_key) != VTP_RAW_NONE
+                                    && pipe.scheduler.contains(nb_key)
+                                {
+                                    vtp_parked_remove_key(mut pipe.parked_oversized, nb_key)
+                                    let _: u64 = VesselTerrainPipeline.ingest_section_data(
+                                        mut pipe,
+                                        nb_key,
+                                        immediate,
+                                    )
+                                }
+                            }
+                        }
+                        nx += 1i32
+                    }
+                }
+                nz += 1i32
+            }
+        }
+        ny += 1i32
+    }
+}
+
 /// Attaches or replaces the optional `MMDL2` custom-model pack used by
 /// `rebuild_and_upload_budgeted`. Passing an empty pack reverts to `chunk.mesh_section_fast`.
 /// Holds no GPU handles and is preserved across `destroy` and `init`.
@@ -1680,6 +2027,9 @@ pub fn VesselTerrainPipeline.set_mmdl2_pack(
 ) {
     pipe.mmdl2_pack = move pack
     vtp_rebuild_mmdl2_tables(mut pipe)
+    if !pipe.mmdl2_pack.states.is_empty() {
+        vtp_unpark_oversized(mut pipe, true)
+    }
 }
 
 /// Clears any attached `MMDL2` custom-model pack so subsequent `rebuild_and_upload_budgeted`
@@ -1987,7 +2337,17 @@ pub fn VesselTerrainPipeline.ingest_section_mc17_raw(
     )
     pipe.mmdl2_flags_lut = move flags_lut
     if gen > 0u64 {
-        vtp_raw_upsert(mut pipe.raw_sections, key, scratch_vec[0u64], empty_tints, false)
+        vtp_parked_remove_key(mut pipe.parked_oversized, key)
+        let halo_mask: u32 = vtp_raw_upsert(
+            mut pipe.raw_sections,
+            key,
+            scratch_vec[0u64],
+            empty_tints,
+            false,
+        )
+        if halo_mask != 0u32 {
+            vtp_mark_raw_neighbors_dirty(mut pipe, key, halo_mask, immediate, true)
+        }
     }
     pipe.section_scratch = move scratch_vec
     gen
@@ -2101,7 +2461,17 @@ pub fn VesselTerrainPipeline.ingest_section_mc21_raw(
     }
     pipe.mmdl2_flags_lut = move flags_lut
     if gen > 0u64 {
-        vtp_raw_upsert(mut pipe.raw_sections, key, scratch_vec[0u64], biome_ids_64, has_biomes)
+        vtp_parked_remove_key(mut pipe.parked_oversized, key)
+        let halo_mask: u32 = vtp_raw_upsert(
+            mut pipe.raw_sections,
+            key,
+            scratch_vec[0u64],
+            biome_ids_64,
+            has_biomes,
+        )
+        if halo_mask != 0u32 {
+            vtp_mark_raw_neighbors_dirty(mut pipe, key, halo_mask, immediate, true)
+        }
     }
     pipe.section_scratch = move scratch_vec
     gen
@@ -3403,6 +3773,7 @@ pub fn VesselTerrainPipeline.rebuild_and_upload_mmdl2_budgeted(
     {
         return 0u32
     }
+    vtp_unpark_oversized(mut pipe, false)
     if pipe.scheduler.stats.queued_immediate == 0u64 && pipe.scheduler.stats.queued_async == 0u64 {
         return 0u32
     }
@@ -3430,6 +3801,11 @@ pub fn VesselTerrainPipeline.rebuild_and_upload_mmdl2_budgeted(
         mut pipe.raw_sections,
         vtp_raw_store_new(),
     )
+    let retry_jobs: Vec<VtpDeferredJob> = std.mem.replace<Vec<VtpDeferredJob>>(
+        mut pipe.retry_jobs,
+        Vec.new<VtpDeferredJob>(),
+    )
+    retry_jobs.clear()
 
     let cam_sx: i32 = pipe.cam_sx
     let cam_sy: i32 = pipe.cam_sy
@@ -3513,7 +3889,16 @@ pub fn VesselTerrainPipeline.rebuild_and_upload_mmdl2_budgeted(
         if job.immediate {
             let _: bool = pipe.budget.try_consume(bytes, true)
         } else if !pipe.budget.try_consume(bytes, false) {
-            let _: u64 = chunk.mark_dirty_async(mut pipe.scheduler, job.key)
+            if bytes > pipe.budget.max_async_bytes {
+                vtp_retire_parked_job(mut pipe.scheduler, job.key, job.generation)
+                vtp_parked_upsert(mut pipe.parked_oversized, job.key, job.generation, bytes)
+                continue
+            }
+            retry_jobs.push(VtpDeferredJob {
+                key: job.key,
+                generation: job.generation,
+                immediate: false,
+            })
             break
         }
         let vis: u64 = chunk.compute_cave_visibility_36bit(pipe.section_scratch[0u64])
@@ -3533,9 +3918,28 @@ pub fn VesselTerrainPipeline.rebuild_and_upload_mmdl2_budgeted(
             rebuilt += 1u32
             last_dim = job.key.dim
             any_committed = true
+        } else {
+            if !job.immediate {
+                vtp_refund_async_budget(mut pipe.budget, bytes)
+            }
+            if !cres.4 && pipe.scheduler.generation_of(job.key) == job.generation {
+                retry_jobs.push(VtpDeferredJob {
+                    key: job.key,
+                    generation: job.generation,
+                    immediate: job.immediate,
+                })
+            }
         }
     }
 
+    let rj_i: u64 = 0u64
+    while rj_i < retry_jobs.len() {
+        let dj: VtpDeferredJob = retry_jobs[rj_i]
+        vtp_retire_and_requeue_job(mut pipe.scheduler, dj.key, dj.generation, dj.immediate)
+        rj_i += 1u64
+    }
+    retry_jobs.clear()
+    pipe.retry_jobs = move retry_jobs
     pipe.raw_sections = move raw_store
     pipe.mmdl2_flags_lut = move flags_lut
     pipe.mmdl2_table = move table
@@ -3557,7 +3961,29 @@ pub fn VesselTerrainPipeline.on_chunk_unload(
     cz: i32,
 ) -> u32 needs { gl_api.GlDispatch } {
     let sched_removed: u32 = chunk.on_chunk_unload(mut pipe.scheduler, dim, cx, cz)
-    let raw_removed: u32 = vtp_raw_remove_chunk(mut pipe.raw_sections, dim, cx, cz)
+    vtp_parked_remove_chunk(mut pipe.parked_oversized, dim, cx, cz)
+    let removed_halos: Vec<VtpRemovedSectionHalo> = Vec.new<VtpRemovedSectionHalo>()
+    let raw_removed: u32 = vtp_raw_remove_chunk(
+        mut pipe.raw_sections,
+        dim,
+        cx,
+        cz,
+        mut removed_halos,
+    )
+    if !removed_halos.is_empty() && !pipe.raw_sections.entries.is_empty() {
+        let hi: u64 = 0u64
+        while hi < removed_halos.len() {
+            let rh: VtpRemovedSectionHalo = removed_halos[hi]
+            vtp_mark_raw_neighbors_dirty(
+                mut pipe,
+                chunk.SectionKey.new(dim, cx, rh.sy, cz),
+                rh.halo_mask,
+                false,
+                false,
+            )
+            hi += 1u64
+        }
+    }
     let rx: i32 = prim.floor_div_i32(cx, VTP_REGION_DIM_X)
     let rz: i32 = prim.floor_div_i32(cz, VTP_REGION_DIM_Z)
     let lx: u64 = prim.floor_mod_i32(cx, VTP_REGION_DIM_X).to_u64()
@@ -3618,6 +4044,7 @@ pub fn VesselTerrainPipeline.on_world_unload(
     dim: i32,
 ) -> u32 needs { gl_api.GlDispatch } {
     let sched_removed: u32 = chunk.on_world_unload(mut pipe.scheduler, dim)
+    vtp_parked_remove_world(mut pipe.parked_oversized, dim)
     let raw_removed: u32 = vtp_raw_remove_world(mut pipe.raw_sections, dim)
     let removed: u32 = 0u32
     let cfg: TerrainPipelineConfig = TerrainPipelineConfig.copy_of(pipe.config)
