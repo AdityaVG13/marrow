@@ -5518,3 +5518,97 @@ test "bs_reset_frame_gate drops pending MSFU on active reset while keeping init 
     }
     assert gl_api.mock_gl_is_clean(mock)
 }
+
+test "execute_command zip reselection resets frame gate on switch-back and keeps same-pack gate and pending MSFU" {
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    let raw_zip: Vec<u8> = bs_t_make_deferred_geom_zip()
+    let opts: ShaderPackOptions = ShaderPackOptions.new()
+    let cfg: CoreUpgradeConfig = CoreUpgradeConfig.default_330()
+    let g: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+    g.width = 320i32
+    g.height = 180i32
+    let frame: [u8; 4096] = [0u8; 4096]
+    wire.put_i32_le(mut frame, wire.HF_FB_WIDTH, 320i32)
+    wire.put_i32_le(mut frame, wire.HF_FB_HEIGHT, 180i32)
+    let pkt_same: [u8; 992] = bs_t_make_valid_msfu_pkt(1i32, 2i32)
+    let pkt_replay: [u8; 992] = bs_t_make_valid_msfu_pkt(-1i32, 5i32)
+    let st: BloodstreamState = BloodstreamState.new()
+
+    provide { std.sys.MemFs(), gl_api.MockGlDispatch(mock) } {
+        assert activate_zip_pack_gpu(mut st, "DefPackA", "shaderpacks/DefPackA.zip", raw_zip.view_of(), 0i32, opts, cfg, 320u32, 180u32) is .Ok(_)
+        assert st.pass_rt.ready
+        let id_a: str = st.zip_packs[0u64].id.clone()
+        pr_set_gbuffers_enabled(mut st.pass_rt, true)
+        assert pr_ensure_gbuffer_targets(mut st.pass_rt)
+        assert st.pass_rt.gbuffer_ready
+        st.zip_packs.push(bs_t_make_zip_meta("other-pack"))
+
+        // Close both the prepare and deferred gates on pack A without calling execute_with_targets.
+        assert bs_begin_gbuffer_frame(mut st)
+        assert bs_run_deferred_before_water(mut st)
+        assert pr_gate_read(st.pass_rt.stage_gate_handle).pre_gbuf_done
+        assert pr_gate_read(st.pass_rt.stage_gate_handle).deferred_done
+        assert bs_apply_msfu_config_hex(mut st, std.enc.hex_str(pkt_same))
+        assert bs_has_pending_msfu(st) && st.pass_rt.msfu_pending
+
+        // Re-selecting the already active pack via command or commit stays a no-op on the frame gate.
+        let fg_same: u64 = pr_gate_read(st.pass_rt.stage_gate_handle).frame_gen
+        assert execute_command(mut st, "zip ${id_a}") is .Ok(_)
+        assert pr_gate_read(st.pass_rt.stage_gate_handle).frame_gen == fg_same
+        assert pr_gate_read(st.pass_rt.stage_gate_handle).deferred_done
+        assert pr_gate_read(st.pass_rt.stage_gate_handle).pre_gbuf_done
+        assert st.pass_rt.msfu_pending && st.pass_rt.gbuffer_ready
+        assert !zero_alloc_run_deferred_before_water(mut st)
+
+        st.committed_zip_pack = .None
+        assert select_zip_pack(mut st, 0u32, true)
+        assert st.committed_zip_pack == .Some(0u32)
+        assert pr_gate_read(st.pass_rt.stage_gate_handle).frame_gen == fg_same
+        assert pr_gate_read(st.pass_rt.stage_gate_handle).deferred_done
+
+        // Switching to B before GPU replacement clears exports and leaves A's gate untouched.
+        assert execute_command(mut st, "zip other-pack") is .Ok(_)
+        assert st.active_zip_pack == .Some(1u32) && st.pass_rt.ready && !st.pass_rt.gbuffer_ready
+        assert pr_gate_read(st.pass_rt.stage_gate_handle).frame_gen == fg_same
+        assert pr_gate_read(st.pass_rt.stage_gate_handle).deferred_done
+        zero_alloc_reset_frame_gate(mut st)
+        assert pr_gate_read(st.pass_rt.stage_gate_handle).frame_gen == fg_same
+        assert pr_gate_read(st.pass_rt.stage_gate_handle).deferred_done
+
+        // Switching back to A resets the active frame gate while keeping staged outer MSFU replay.
+        assert bs_apply_msfu_config_hex(mut st, std.enc.hex_str(pkt_replay))
+        assert bs_has_pending_msfu(st) && st.pass_rt.msfu_pending
+        assert execute_command(mut st, "zip ${id_a}") is .Ok(_)
+        assert st.active_zip_pack == .Some(0u32) && st.pass_rt.ready && st.pass_rt.gbuffer_ready
+        assert pr_gate_read(st.pass_rt.stage_gate_handle).frame_gen != fg_same
+        assert !pr_gate_read(st.pass_rt.stage_gate_handle).deferred_done
+        assert !pr_gate_read(st.pass_rt.stage_gate_handle).pre_gbuf_done
+        assert bs_has_pending_msfu(st) && !st.pass_rt.msfu_pending
+        assert std.bytes.eq(bs_pending_msfu_bytes(st), pkt_replay)
+
+        // Next frame runs deferred once again, and world post replays the retained MSFU packet.
+        bs_t_clear_gl_log(mock)
+        assert bs_run_deferred_before_water(mut st)
+        assert bs_t_count_gl(mock, gl_api.GlCallTag.DrawFullscreen) == 1u64
+        assert !zero_alloc_run_deferred_before_water(mut st)
+        let _: u64 = legacy_on_world_post(mut st, mut g, frame, 0u32, 0u32, 0u32)
+        assert !bs_has_pending_msfu(st) && !st.pass_rt.msfu_pending
+        assert st.pass_rt.dimension_id == -1i32
+
+        // Switching away to Off and back via execute_command also resets the reused frame gate.
+        assert bs_run_deferred_before_water(mut st)
+        assert pr_gate_read(st.pass_rt.stage_gate_handle).deferred_done
+        let fg_off: u64 = pr_gate_read(st.pass_rt.stage_gate_handle).frame_gen
+        assert execute_command(mut st, "off") is .Ok(_)
+        assert st.active_zip_pack is .None && !st.pass_rt.gbuffer_ready
+        assert pr_gate_read(st.pass_rt.stage_gate_handle).frame_gen == fg_off
+        assert execute_command(mut st, "zip ${id_a}") is .Ok(_)
+        assert st.active_zip_pack == .Some(0u32) && st.pass_rt.gbuffer_ready
+        assert pr_gate_read(st.pass_rt.stage_gate_handle).frame_gen != fg_off
+        assert !pr_gate_read(st.pass_rt.stage_gate_handle).deferred_done
+
+        destroy(mut st)
+    }
+    assert gl_api.mock_gl_is_clean(mock)
+}
