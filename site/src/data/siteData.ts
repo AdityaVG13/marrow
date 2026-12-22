@@ -75,7 +75,7 @@ export const SITE_COUNTS = {
   workspacePackages: 84,
   hooks: 45,
   sdkV2Opcodes: 118,
-  mvmapEntries: 2103,
+  mvmapEntries: 2163,
   hostCoreSuites: 29,
   clotSections: 16,
   gradingPresets: 30,
@@ -489,58 +489,59 @@ export interface GlslVerifiedPack {
   status: string;
 }
 
-// External OptiFine/Iris packs verified to compile and link 140/140 stages at GLSL 330/410 Core.
-// Built-in LDR grading presets render live (preset 1 Euclidean horizon fog fixed). W7-LIVE-SHADER-V3:
-// composite BSL measured 178.1 FPS / 2.25 ms; Complementary Reimagined, MakeUp-UltraFast, and Bliss
-// live regressions are under active fix alongside full gbuffers_* + shadow pass parity.
+// External OptiFine/Iris shaderpacks: 1,200/1,200 pass pairs (2,400/2,400 stages) pass
+// glslangValidator -l across 5 packs x 3 dimensions at GLSL 330/410 Core. Built-in LDR grading
+// presets render live. 22/22 canonical geometry stages compile and deduplicate behind opt-in
+// bloodstream.gbuffers_enabled, and the -2 slug recompile loop is fixed. Uncontrolled dev-machine
+// FPS numbers are omitted; standalone A/B receipts stay pending until matched idle runs complete.
 export const GLSL_VERIFIED_PACKS: readonly GlslVerifiedPack[] = [
   {
     id: "bsl",
     name: "BSL",
     shadowResPx: 2048,
-    summary: "Compiles and links at GLSL 330/410 Core with a 2048px shadow map. Composite pass measured 178.1 FPS / 2.25 ms live.",
+    summary: "Compiles and links at GLSL 330/410 Core with a 2048px shadow map. Composite pass is live; 22/22 geometry stages compile behind opt-in bloodstream.gbuffers_enabled.",
     highlights: [
       "RGBA16F and R11F_G11F_B10F buffer formats",
-      "Composite pass live (178.1 FPS / 2.25 ms); gbuffers_* and shadow in rollout",
+      "Composite pass live; gbuffers_* and shadow parity behind opt-in bloodstream.gbuffers_enabled",
       "#line-accurate #include expansion",
     ],
-    status: "Composite live",
+    status: "Composite live; gbuffers opt-in",
   },
   {
     id: "comp-reimagined",
     name: "Complementary Reimagined",
     shadowResPx: 2048,
-    summary: "Compiles and links at GLSL 330/410 Core with a 2048px shadow map. Voxel clouds are fixed visually; 2.0 FPS (474.9 ms) regression fix is in progress.",
+    summary: "Compiles and links at GLSL 330/410 Core with a 2048px shadow map. Voxel clouds are fixed visually and the -2 slug recompile loop is fixed; live visual parity re-verification is in progress.",
     highlights: [
-      "Voxel clouds fixed visually in W7-LIVE-SHADER-V3",
-      "2.0 FPS (474.9 ms) perf regression fix in progress",
+      "Voxel clouds fixed visually; -2 slug recompile loop fixed",
+      "Live visual parity re-verification in progress; controlled A/B FPS pending",
       "Conditional DRAWBUFFERS and RENDERTARGETS",
     ],
-    status: "Perf fix in progress",
+    status: "Slug loop fixed; re-verifying",
   },
   {
     id: "makeup-ultrafast",
     name: "MakeUp-UltraFast",
     shadowResPx: 840,
-    summary: "Compiles and links at GLSL 330/410 Core with an 840px shadow map. Dark teal fog and 7.0 FPS regression fixes are in progress.",
+    summary: "Compiles and links at GLSL 330/410 Core with an 840px shadow map. The -2 slug recompile loop is fixed; live fog and visual parity re-verification is in progress.",
     highlights: [
       "Conditional shadowMapResolution (840px active)",
-      "Dark teal fog and 7.0 FPS fixes in progress",
+      "-2 slug recompile loop fixed; fog and parity re-verification in progress",
       "Custom RPN uniform evaluation",
     ],
-    status: "Fog / perf fix in progress",
+    status: "Slug loop fixed; re-verifying",
   },
   {
     id: "bliss",
     name: "Bliss",
     shadowResPx: 2048,
-    summary: "Compiles and links at GLSL 330/410 Core with a 2048px shadow map. White sky/dark void and 3.3 FPS regression fixes are in progress.",
+    summary: "Compiles and links at GLSL 330/410 Core with a 2048px shadow map. The -2 slug recompile loop is fixed; live sky and visual parity re-verification is in progress.",
     highlights: [
       "R11F_G11F_B10F colortex targets",
-      "White sky/dark void and 3.3 FPS fixes in progress",
+      "-2 slug recompile loop fixed; sky and parity re-verification in progress",
       "Phase-scoped texture overrides",
     ],
-    status: "Visual / perf fix in progress",
+    status: "Slug loop fixed; re-verifying",
   },
 ];
 
@@ -1264,7 +1265,7 @@ export interface EraComparison {
 }
 
 // Mapping counts verified directly against packages/core/mappings/builtin.blood
-// (2,103 javap-verified MVMAP entries total: 515 + 775 + 813).
+// (2,163 javap-verified MVMAP entries total: 533 + 794 + 836).
 export const ERA_COMPARISONS: readonly EraComparison[] = [
   {
     version: "1.7.10",
@@ -1273,7 +1274,7 @@ export const ERA_COMPARISONS: readonly EraComparison[] = [
     adapter: "host-core (--release 8)",
     status: "10/10 captures live",
     tone: "live",
-    mappings: { classes: 102, fields: 160, methods: 253 },
+    mappings: { classes: 104, fields: 167, methods: 262 },
     imageSrc: "/media/standalone-1710-title.webp",
     imageAlt: "Unmodified vanilla Minecraft 1.7.10 title screen running Marrow's Mojangles vitals HUD with zero Forge or LWJGL3ify",
     note: "10/10 cold-start 200 OK PNG captures (fboEnable:true, zero Forge, zero traps, clean exit 0 in 6.16 s) on unified host-core with Java 8 JNI and LWJGL 2.",
@@ -1285,7 +1286,7 @@ export const ERA_COMPARISONS: readonly EraComparison[] = [
     adapter: "host-core (versions/25)",
     status: "Runtime live",
     tone: "live",
-    mappings: { classes: 183, fields: 166, methods: 426 },
+    mappings: { classes: 187, fields: 167, methods: 440 },
     note: "Java 25 ClassFile API + Linker.Option.critical(false) FFM bridge with official mappings and DataComponent wire.",
   },
   {
@@ -1295,7 +1296,7 @@ export const ERA_COMPARISONS: readonly EraComparison[] = [
     adapter: "host-core (versions/25)",
     status: "Runtime live",
     tone: "live",
-    mappings: { classes: 208, fields: 163, methods: 442 },
+    mappings: { classes: 214, fields: 164, methods: 458 },
     imageSrc: "/media/docs/quickstart-title.webp",
     imageAlt: "Unmodified vanilla Minecraft 26.1.2 cherry-blossom title screen running Marrow's vitals HUD",
     note: "Unobfuscated vanilla host with native FFM fast-path and standalone E2E capture baseline.",

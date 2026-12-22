@@ -7,7 +7,7 @@ export const DEEP_DIVE_GUIDES: DocPage[] = [
     title: "Architecture",
     short: "Architecture",
     readTime: "4 min",
-    summary: "How Marrow keeps startup and frame overhead tiny using the unified multi-release host-core agent (29/29 suites, 2,103 MVMAP entries), the 118-opcode SDK v2, 16-slot .clot images, a 4,096-byte HostFrame with 5 disjoint SPSC rings, and flat zero-allocation arrays.",
+    summary: "How Marrow keeps startup and frame overhead tiny using the unified multi-release host-core agent (29/29 suites, 2,163 MVMAP entries), the 118-opcode SDK v2, 16-slot .clot images, a 4,096-byte HostFrame with 5 disjoint SPSC rings, and flat zero-allocation arrays.",
     blocks: [
       {
         type: "p",
@@ -43,7 +43,7 @@ export const DEEP_DIVE_GUIDES: DocPage[] = [
           ["2", "`SECT_HOOK_TABLES`", "64-slot lifecycle and frame dispatch tables."],
           ["3", "`SECT_CAP_BITMAP`", "Resolved deny-by-default capability masks."],
           ["4", "`SECT_ASSET_VFS`", "Sorted `xxh64` asset index (`12.26 ns` lookup)."],
-          ["5", "`SECT_BIN_TABLES`", "Subtables indexed by FourCC: `MMAP` (`MVMAP` v1 symbol table, **2,103** `javap`-verified entries across `1.7.10`, `1.21.1`, and `26.1.2`) and `BWIN`/`BMAC`/`BLNX` plus `BMOD` alias."],
+          ["5", "`SECT_BIN_TABLES`", "Subtables indexed by FourCC: `MMAP` (`MVMAP` v1 symbol table, **2,163** `javap`-verified entries across `1.7.10`, `1.21.1`, and `26.1.2`) and `BWIN`/`BMAC`/`BLNX` plus `BMOD` alias."],
           ["6", "`SECT_CLASS_PATCHES`", "Declarative `MCPT1` AOT bytecode patch table (`marrow/mcpt1`, `15` built-in Vessel targets)."],
           ["7", "`SECT_TEX_ATLAS`", "Packed texture atlas pages and UV coordinates."],
           ["8", "`SECT_SHADER_CACHE`", "Pre-validated shader program cache."],
@@ -82,10 +82,10 @@ export const DEEP_DIVE_GUIDES: DocPage[] = [
       {
         type: "list",
         items: [
-          "All **84** workspace packages (**408** edges, **0** cycles, **0** upward deps, **0** refused tests, **0** Blood strict-wiring violations) obey `Tier(dep) < Tier(pkg)` across Tiers `0..7` (verified by `marrow check`, with zero-dependency `prim` at Tier `0`). Low-level math, `resource`, `graph`, `noise`, and `wire` packages stay completely free of OS or GPU dependencies. See [Multi-tier packages](/docs/multi-tier-packages).",
+          "All **84** workspace packages (**408** edges, **0** cycles, **0** upward deps, **0** refused tests, **0** strict-wiring violations) obey `Tier(dep) < Tier(pkg)` across Tiers `0..7` (verified by `marrow check`, with zero-dependency `prim` at Tier `0`). Low-level math, `resource`, `graph`, `noise`, and `wire` packages stay completely free of OS or GPU dependencies. See [Multi-tier packages](/docs/multi-tier-packages).",
           "Custom machines, cables, and chests use `BLK_TICKLESS`, so zero Java `BlockEntity` objects tick on the JVM heap. Simulation runs in flat SoA and CSR arrays inside Blood. See [Vessel & AOT patching](/docs/vessel-and-aot-patching) for the `15` `MCPT1` AOT bytecode targets.",
           "The **11-service capability-split mod SDK v2** exposes **118 opcodes** across `Core`, `Input`, `Assets`, `Net`, `Admin`, `UiV2`, `GpuV2`, `WorldRead`, `WorldWrite`, `Save`, and `DataV2` (including `PortBus`, `Core.state_handle_get`/`set`, `Core.cfg_get_str`, `Core.event_context`, `Core.gui_screen_open`/`id`, `Core.camera_pose`, `WorldWrite.port_sync_state`/`close_screen`, `DataV2.read_clot_section`, and `GpuV2.mesh_upload_v32`/`unregister`), paired with **40 CLI commands** (including `marrow e2e`, `marrow record`, `marrow extract-baselines`, `marrow prop` across 8 suites, `marrow sdk install`, `marrow parity`, `marrow snapshot`, `marrow audit-mods`, and `marrow gen-200-mods`).",
-          "Engine and asset facts: **101** `GlDispatch` GL 3.3/4.1 Core ops (`packages/engine/gl_api`), **140/140** external OptiFine/Iris shaderpack stages compiled and linked at GLSL 330/410 Core across `BSL`, `Complementary Reimagined`, `MakeUp-UltraFast`, and `Bliss` (composite `BSL` live at `178.1 FPS` / `2.25 ms` in `W7-LIVE-SHADER-V3`; `Complementary Reimagined`, `MakeUp-UltraFast`, and `Bliss` regressions under active fix alongside full `gbuffers_*` + `shadow` pass parity), **2,103** `javap`-verified `MVMAP` entries across `1.7.10`, `1.21.1`, and `26.1.2`, **2,805/2,805** vanilla `1.21.1` + `26.1.2` recipes compiled (`0` dropped), and in-game fonts loaded straight from Minecraft's active `ascii.png`, `nonlatin_european.png`, and `default.json` via the `ResourceManager` or running JAR (zero fake embedded fallback).",
+          "Engine and asset facts: **101** `GlDispatch` GL 3.3/4.1 Core ops (`packages/engine/gl_api`), **1,200/1,200** external shaderpack pass pairs (**2,400/2,400** stages) passing `glslangValidator -l` across 5 packs x 3 dimensions at GLSL 330/410 Core (`22/22` canonical geometry stages compile and deduplicate behind opt-in `bloodstream.gbuffers_enabled`; `-2` slug recompile loop fixed; controlled standalone FPS receipts pending), **2,163** `javap`-verified `MVMAP` entries across `1.7.10` (`533`), `1.21.1` (`794`), and `26.1.2` (`836`), **2,805/2,805** vanilla `1.21.1` + `26.1.2` recipes compiled (`0` dropped), and in-game fonts loaded straight from Minecraft's active `ascii.png`, `nonlatin_european.png`, and `default.json` via the `ResourceManager` or running JAR (zero fake embedded fallback).",
           "On Windows x64, a 10,000-node flat-array tick ran in **35.56 µs** (`0 B` allocated, 7,500 edges, **5.10x** faster than OpenJDK 25 `HashMap<Long, BlockEntity>` at **181.44 µs** / `180.0 KB/tick`, and **2.25x** faster than cached direct-ref OOP at **80.03 µs**), all with the same 7,500-edge topology and bit-exact checksum `62670352`.",
         ],
       },

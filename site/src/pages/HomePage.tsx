@@ -134,8 +134,9 @@ export function HomePage() {
           <div className="sec-head">
             <h2 className="sec-title">Instant shader presets.</h2>
             <p className="sec-sub">
-              Built-in LDR grading presets render live with no reload pause. External shaderpacks
-              compile and link to GLSL 330/410 Core, with composite BSL live today.
+              Built-in LDR grading presets render live with no reload pause. Across 5 external packs
+              x 3 dimensions, 1,200/1,200 pass pairs (2,400/2,400 stages) pass glslangValidator at
+              GLSL 330/410 Core, with 22/22 geometry stages compiling behind opt-in gbuffers_enabled.
             </p>
           </div>
           <ShaderWipeBeat />
@@ -160,7 +161,7 @@ export function HomePage() {
           <div className="sec-head">
             <h2 className="sec-title">1.7.10 to 26.1.2. One codebase.</h2>
             <p className="sec-sub">
-              One multi-release host JAR covers Java 8 on 1.7.10 and Java 25 on 1.21.1 and 26.1.2, backed by 2,103 MVMAP entries.
+              One multi-release host JAR covers Java 8 on 1.7.10 and Java 25 on 1.21.1 and 26.1.2, backed by 2,163 MVMAP entries.
             </p>
           </div>
           <ErasBeat />
