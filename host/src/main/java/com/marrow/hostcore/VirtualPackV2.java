@@ -1343,77 +1343,46 @@ public final class VirtualPackV2 {
                 }
             }
 
-            Set<String> vfsItemTags = mcVersion >= HostAbi.MC_26_1_2 ? collectVfsItemTags(serverMap) : null;
-
-            // Evaluate RegistryDataLoader and non-minecraft recipe/advancement/loot_table JSON payloads
-            // against the winning slot (slot-0 precedence).
-            Iterator<Map.Entry<String, TreeSet<String>>> nsIt = serverMap.entrySet().iterator();
-            while (nsIt.hasNext()) {
-                Map.Entry<String, TreeSet<String>> nsEntry = nsIt.next();
+            // Evaluate RegistryDataLoader JSON payloads against the winning slot (slot-0 precedence)
+            // before synthesizing missing MCNT enchantments and generated item tags.
+            Iterator<Map.Entry<String, TreeSet<String>>> regNsIt = serverMap.entrySet().iterator();
+            while (regNsIt.hasNext()) {
+                Map.Entry<String, TreeSet<String>> nsEntry = regNsIt.next();
                 String ns = nsEntry.getKey();
                 TreeSet<String> rels = nsEntry.getValue();
                 Iterator<String> relIt = rels.iterator();
                 while (relIt.hasNext()) {
                     String rel = relIt.next();
-                    if (isRegistryDataLoaderPath(rel)) {
-                        String fullKey = PFX_DATA + ns + "/" + rel;
-                        boolean isEnchantment = rel.startsWith(PFX_ENCHANTMENT);
-                        if (isEnchantment && !isValidEnchantmentJson(ns, rel)) {
-                            relIt.remove();
-                            excludedServerKeys.add(fullKey);
-                            deferredRegistry++;
-                            continue;
-                        }
-                        byte[] payload = lookupExactAcrossSlots(snap, fullKey);
-                        RegistryJsonScan scan = scanRegistryJson(payload, isEnchantment, mcVersion);
-                        if (scan.invalid || scan.hasCustomCodec) {
-                            relIt.remove();
-                            excludedServerKeys.add(fullKey);
-                            deferredCodec++;
-                            String cfgId = extractRegistryId(ns, rel, PFX_WG_CONFIGURED);
-                            if (cfgId != null) {
-                                excludedConfiguredFeatures.add(cfgId);
-                            }
-                        } else if (rel.startsWith(PFX_WG_PLACED) && scan.topLevelFeature != null) {
-                            String targetId = normalizeResourceId(scan.topLevelFeature);
-                            if (targetId != null) {
-                                keptPlacedFeatures.add(new PlacedFeatureRef(ns, rel, fullKey, targetId));
-                            }
-                        }
+                    if (!isRegistryDataLoaderPath(rel)) {
                         continue;
                     }
-                    int kind = classifyServerDataEntry(ns, rel);
-                    if (kind != SD_KIND_NONE) {
-                        String fullKey = PFX_DATA + ns + "/" + rel;
-                        byte[] payload = lookupExactAcrossSlots(snap, fullKey);
-                        String[] outAdvParent = kind == SD_KIND_ADVANCEMENT ? new String[1] : null;
-                        if (shouldDeferServerDataEntry(kind, payload, mcVersion, knownItemIds, knownItemNamespaces, vfsItemTags, outAdvParent)) {
-                            relIt.remove();
-                            excludedServerKeys.add(fullKey);
-                            if (kind == SD_KIND_RECIPE) {
-                                deferredRecipe++;
-                            } else if (kind == SD_KIND_ADVANCEMENT) {
-                                deferredAdvancement++;
-                                String advId = extractAdvancementId(ns, rel);
-                                if (advId != null) {
-                                    excludedAdvancements.add(advId);
-                                }
-                            } else {
-                                deferredLoot++;
-                            }
-                        } else if (outAdvParent != null && outAdvParent[0] != null) {
-                            String parentId = normalizeResourceId(outAdvParent[0]);
-                            if (parentId != null && !parentId.startsWith(NS_MINECRAFT + ":")) {
-                                String advId = extractAdvancementId(ns, rel);
-                                if (advId != null) {
-                                    keptAdvancements.add(new AdvancementRef(ns, rel, fullKey, advId, parentId));
-                                }
-                            }
+                    String fullKey = PFX_DATA + ns + "/" + rel;
+                    boolean isEnchantment = rel.startsWith(PFX_ENCHANTMENT);
+                    if (isEnchantment && !isValidEnchantmentJson(ns, rel)) {
+                        relIt.remove();
+                        excludedServerKeys.add(fullKey);
+                        deferredRegistry++;
+                        continue;
+                    }
+                    byte[] payload = lookupExactAcrossSlots(snap, fullKey);
+                    RegistryJsonScan scan = scanRegistryJson(payload, isEnchantment, mcVersion);
+                    if (scan.invalid || scan.hasCustomCodec) {
+                        relIt.remove();
+                        excludedServerKeys.add(fullKey);
+                        deferredCodec++;
+                        String cfgId = extractRegistryId(ns, rel, PFX_WG_CONFIGURED);
+                        if (cfgId != null) {
+                            excludedConfiguredFeatures.add(cfgId);
+                        }
+                    } else if (rel.startsWith(PFX_WG_PLACED) && scan.topLevelFeature != null) {
+                        String targetId = normalizeResourceId(scan.topLevelFeature);
+                        if (targetId != null) {
+                            keptPlacedFeatures.add(new PlacedFeatureRef(ns, rel, fullKey, targetId));
                         }
                     }
                 }
                 if (rels.isEmpty()) {
-                    nsIt.remove();
+                    regNsIt.remove();
                 }
             }
 
@@ -1429,30 +1398,6 @@ public final class VirtualPackV2 {
                         if (excludedServerKeys.add(ref.fullKey)) {
                             deferredTransitive++;
                         }
-                    }
-                }
-            }
-
-            // Cascade-defer non-minecraft advancements whose transitive non-minecraft parent was deferred.
-            if (!excludedAdvancements.isEmpty() && !keptAdvancements.isEmpty()) {
-                boolean progressed = true;
-                while (progressed) {
-                    progressed = false;
-                    for (int i = 0; i < keptAdvancements.size(); i++) {
-                        AdvancementRef ref = keptAdvancements.get(i);
-                        if (ref == null || !excludedAdvancements.contains(ref.parentId)) {
-                            continue;
-                        }
-                        keptAdvancements.set(i, null);
-                        excludedAdvancements.add(ref.id);
-                        TreeSet<String> rels = serverMap.get(ref.namespace);
-                        if (rels != null && rels.remove(ref.rel) && rels.isEmpty()) {
-                            serverMap.remove(ref.namespace);
-                        }
-                        if (excludedServerKeys.add(ref.fullKey)) {
-                            deferredAdvancement++;
-                        }
-                        progressed = true;
                     }
                 }
             }
@@ -1544,6 +1489,79 @@ public final class VirtualPackV2 {
                         }
                         synthesizedServerData.put(tagKey, utf8(tagJson));
                         addPath(serverMap, tagNs, tagRel);
+                    }
+                }
+            }
+
+            // Collect item tags after enchantment synthesis so recipes and advancements can reference
+            // generated #marrow:enchantable/mask_XX tags without requiring an explicit tag file.
+            Set<String> vfsItemTags = mcVersion >= HostAbi.MC_26_1_2 ? collectVfsItemTags(serverMap) : null;
+
+            // Evaluate non-minecraft recipe/advancement/loot_table JSON payloads against the winning slot.
+            Iterator<Map.Entry<String, TreeSet<String>>> nsIt = serverMap.entrySet().iterator();
+            while (nsIt.hasNext()) {
+                Map.Entry<String, TreeSet<String>> nsEntry = nsIt.next();
+                String ns = nsEntry.getKey();
+                TreeSet<String> rels = nsEntry.getValue();
+                Iterator<String> relIt = rels.iterator();
+                while (relIt.hasNext()) {
+                    String rel = relIt.next();
+                    int kind = classifyServerDataEntry(ns, rel);
+                    if (kind == SD_KIND_NONE) {
+                        continue;
+                    }
+                    String fullKey = PFX_DATA + ns + "/" + rel;
+                    byte[] payload = lookupExactAcrossSlots(snap, fullKey);
+                    String[] outAdvParent = kind == SD_KIND_ADVANCEMENT ? new String[1] : null;
+                    if (shouldDeferServerDataEntry(kind, payload, mcVersion, knownItemIds, knownItemNamespaces, vfsItemTags, outAdvParent)) {
+                        relIt.remove();
+                        excludedServerKeys.add(fullKey);
+                        if (kind == SD_KIND_RECIPE) {
+                            deferredRecipe++;
+                        } else if (kind == SD_KIND_ADVANCEMENT) {
+                            deferredAdvancement++;
+                            String advId = extractAdvancementId(ns, rel);
+                            if (advId != null) {
+                                excludedAdvancements.add(advId);
+                            }
+                        } else {
+                            deferredLoot++;
+                        }
+                    } else if (outAdvParent != null && outAdvParent[0] != null) {
+                        String parentId = normalizeResourceId(outAdvParent[0]);
+                        if (parentId != null && !parentId.startsWith(NS_MINECRAFT + ":")) {
+                            String advId = extractAdvancementId(ns, rel);
+                            if (advId != null) {
+                                keptAdvancements.add(new AdvancementRef(ns, rel, fullKey, advId, parentId));
+                            }
+                        }
+                    }
+                }
+                if (rels.isEmpty()) {
+                    nsIt.remove();
+                }
+            }
+
+            // Cascade-defer non-minecraft advancements whose transitive non-minecraft parent was deferred.
+            if (!excludedAdvancements.isEmpty() && !keptAdvancements.isEmpty()) {
+                boolean progressed = true;
+                while (progressed) {
+                    progressed = false;
+                    for (int i = 0; i < keptAdvancements.size(); i++) {
+                        AdvancementRef ref = keptAdvancements.get(i);
+                        if (ref == null || !excludedAdvancements.contains(ref.parentId)) {
+                            continue;
+                        }
+                        keptAdvancements.set(i, null);
+                        excludedAdvancements.add(ref.id);
+                        TreeSet<String> rels = serverMap.get(ref.namespace);
+                        if (rels != null && rels.remove(ref.rel) && rels.isEmpty()) {
+                            serverMap.remove(ref.namespace);
+                        }
+                        if (excludedServerKeys.add(ref.fullKey)) {
+                            deferredAdvancement++;
+                        }
+                        progressed = true;
                     }
                 }
             }
@@ -2679,7 +2697,845 @@ public final class VirtualPackV2 {
             return false;
         }
         JsonVal effects = root.get("effects");
-        return effects == null || effects instanceof JsonObj;
+        return effects == null || (effects instanceof JsonObj && isValidEnchantmentEffects((JsonObj) effects, mcVersion));
+    }
+
+    private static final int ENCH_EFFECT_VALUE = 1;
+    private static final int ENCH_EFFECT_ENTITY = 2;
+    private static final int ENCH_EFFECT_LOCATION = 3;
+    private static final int ENCH_EFFECT_DAMAGE_IMMUNITY = 4;
+
+    private static final int ENCH_TARGET_NONE = 0;
+    private static final int ENCH_TARGET_BOTH = 1;
+    private static final int ENCH_TARGET_NON_DAMAGE = 2;
+
+    private static final float PLAY_SOUND_MIN = 1.0E-5f;
+    private static final float PLAY_SOUND_MAX_VOLUME = 10.0f;
+    private static final float PLAY_SOUND_MAX_PITCH = 2.0f;
+    private static final int PLAY_SOUND_MAX_LIST = 255;
+
+    private static boolean allowsMc21EnchantmentCodec(int mcVersion) {
+        return mcVersion == 0 || mcVersion == HostAbi.MC_1_21_1;
+    }
+
+    private static boolean allowsMc26EnchantmentCodec(int mcVersion) {
+        return mcVersion == 0 || mcVersion >= HostAbi.MC_26_1_2;
+    }
+
+    private static String vanillaRegistryPath(String raw) {
+        if (!isValidMcResourceLocation(raw)) {
+            return null;
+        }
+        int colon = raw.indexOf(':');
+        if (colon < 0) {
+            return raw;
+        }
+        return NS_MINECRAFT.equals(raw.substring(0, colon)) ? raw.substring(colon + 1) : null;
+    }
+
+    private static boolean isValidEnchantmentEffects(JsonObj effects, int mcVersion) {
+        for (Map.Entry<String, JsonVal> entry : effects.fields.entrySet()) {
+            String key = vanillaRegistryPath(entry.getKey());
+            if (key == null || !isValidEnchantmentEffectComponent(key, entry.getValue(), mcVersion, 0)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isValidEnchantmentEffectComponent(String key, JsonVal val, int mcVersion, int depth) {
+        if (val == null || depth > MAX_REGISTRY_JSON_DEPTH) {
+            return false;
+        }
+        switch (key) {
+            case "damage_protection":
+            case "damage":
+            case "smash_damage_per_fallen_block":
+            case "knockback":
+            case "armor_effectiveness":
+            case "item_damage":
+            case "ammo_use":
+            case "projectile_piercing":
+            case "projectile_spread":
+            case "projectile_count":
+            case "trident_return_acceleration":
+            case "fishing_time_reduction":
+            case "fishing_luck_bonus":
+            case "block_experience":
+            case "mob_experience":
+            case "repair_with_xp":
+                return isValidConditionalEffectList(val, ENCH_EFFECT_VALUE, ENCH_TARGET_NONE, mcVersion, depth + 1);
+            case "damage_immunity":
+                return isValidConditionalEffectList(val, ENCH_EFFECT_DAMAGE_IMMUNITY, ENCH_TARGET_NONE, mcVersion, depth + 1);
+            case "post_attack":
+                return isValidConditionalEffectList(val, ENCH_EFFECT_ENTITY, ENCH_TARGET_BOTH, mcVersion, depth + 1);
+            case "post_piercing_attack":
+                return allowsMc26EnchantmentCodec(mcVersion)
+                    && isValidConditionalEffectList(val, ENCH_EFFECT_ENTITY, ENCH_TARGET_NONE, mcVersion, depth + 1);
+            case "hit_block":
+            case "tick":
+            case "projectile_spawned":
+                return isValidConditionalEffectList(val, ENCH_EFFECT_ENTITY, ENCH_TARGET_NONE, mcVersion, depth + 1);
+            case "equipment_drops":
+                return isValidConditionalEffectList(val, ENCH_EFFECT_VALUE, ENCH_TARGET_NON_DAMAGE, mcVersion, depth + 1);
+            case "location_changed":
+                return isValidConditionalEffectList(val, ENCH_EFFECT_LOCATION, ENCH_TARGET_NONE, mcVersion, depth + 1);
+            case "attributes":
+                if (!(val instanceof JsonArr)) {
+                    return false;
+                }
+                JsonArr attrs = (JsonArr) val;
+                for (int i = 0; i < attrs.items.size(); i++) {
+                    if (!isValidEnchantmentAttributeEffect(attrs.items.get(i), mcVersion, depth + 1)) {
+                        return false;
+                    }
+                }
+                return true;
+            case "crossbow_charge_time":
+            case "trident_spin_attack_strength":
+                return isValidEnchantmentValueEffect(val, mcVersion, depth + 1);
+            case "crossbow_charging_sounds":
+                if (!(val instanceof JsonArr)) {
+                    return false;
+                }
+                JsonArr sounds = (JsonArr) val;
+                for (int i = 0; i < sounds.items.size(); i++) {
+                    if (!isValidChargingSounds(sounds.items.get(i))) {
+                        return false;
+                    }
+                }
+                return true;
+            case "trident_sound":
+                if (!(val instanceof JsonArr)) {
+                    return false;
+                }
+                JsonArr tridentSounds = (JsonArr) val;
+                for (int i = 0; i < tridentSounds.items.size(); i++) {
+                    if (!isValidSoundEventRef(tridentSounds.items.get(i))) {
+                        return false;
+                    }
+                }
+                return true;
+            case "prevent_equipment_drop":
+            case "prevent_armor_change":
+                return val instanceof JsonObj;
+            default:
+                return false;
+        }
+    }
+
+    private static boolean isValidConditionalEffectList(
+        JsonVal val,
+        int effectKind,
+        int targetMode,
+        int mcVersion,
+        int depth
+    ) {
+        if (!(val instanceof JsonArr) || depth > MAX_REGISTRY_JSON_DEPTH) {
+            return false;
+        }
+        JsonArr arr = (JsonArr) val;
+        for (int i = 0; i < arr.items.size(); i++) {
+            JsonVal item = arr.items.get(i);
+            if (!(item instanceof JsonObj)) {
+                return false;
+            }
+            JsonObj obj = (JsonObj) item;
+            if (targetMode == ENCH_TARGET_BOTH) {
+                if (!isValidEnchantmentTarget(obj.getString("enchanted"), true)
+                    || !isValidEnchantmentTarget(obj.getString("affected"), true)) {
+                    return false;
+                }
+            } else if (targetMode == ENCH_TARGET_NON_DAMAGE) {
+                if (!isValidEnchantmentTarget(obj.getString("enchanted"), false)) {
+                    return false;
+                }
+            }
+            JsonVal effect = obj.get("effect");
+            boolean ok;
+            switch (effectKind) {
+                case ENCH_EFFECT_VALUE:
+                    ok = isValidEnchantmentValueEffect(effect, mcVersion, depth + 1);
+                    break;
+                case ENCH_EFFECT_ENTITY:
+                    ok = isValidEnchantmentEntityEffect(effect, mcVersion, depth + 1);
+                    break;
+                case ENCH_EFFECT_LOCATION:
+                    ok = isValidEnchantmentLocationEffect(effect, mcVersion, depth + 1);
+                    break;
+                case ENCH_EFFECT_DAMAGE_IMMUNITY:
+                    ok = effect instanceof JsonObj;
+                    break;
+                default:
+                    ok = false;
+                    break;
+            }
+            if (!ok) {
+                return false;
+            }
+            JsonVal req = obj.get("requirements");
+            if (req != null && !isValidLootCondition(req, mcVersion, depth + 1)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isValidEnchantmentTarget(String target, boolean allowDamagingEntity) {
+        if ("attacker".equals(target) || "victim".equals(target)) {
+            return true;
+        }
+        return allowDamagingEntity && "damaging_entity".equals(target);
+    }
+
+    private static boolean isValidEnchantmentValueEffect(JsonVal val, int mcVersion, int depth) {
+        if (!(val instanceof JsonObj) || depth > MAX_REGISTRY_JSON_DEPTH) {
+            return false;
+        }
+        JsonObj obj = (JsonObj) val;
+        String type = vanillaRegistryPath(obj.getString("type"));
+        if (type == null) {
+            return false;
+        }
+        switch (type) {
+            case "add":
+            case "set":
+                return isValidLevelBasedValue(obj.get("value"), mcVersion, depth + 1);
+            case "multiply":
+                return isValidLevelBasedValue(obj.get("factor"), mcVersion, depth + 1);
+            case "remove_binomial":
+                return isValidLevelBasedValue(obj.get("chance"), mcVersion, depth + 1);
+            case "exponential":
+                return allowsMc26EnchantmentCodec(mcVersion)
+                    && isValidLevelBasedValue(obj.get("base"), mcVersion, depth + 1)
+                    && isValidLevelBasedValue(obj.get("exponent"), mcVersion, depth + 1);
+            case "all_of":
+                JsonVal nested = obj.get("effects");
+                if (!(nested instanceof JsonArr)) {
+                    return false;
+                }
+                JsonArr arr = (JsonArr) nested;
+                for (int i = 0; i < arr.items.size(); i++) {
+                    if (!isValidEnchantmentValueEffect(arr.items.get(i), mcVersion, depth + 1)) {
+                        return false;
+                    }
+                }
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private static boolean isValidEnchantmentEntityEffect(JsonVal val, int mcVersion, int depth) {
+        if (!(val instanceof JsonObj) || depth > MAX_REGISTRY_JSON_DEPTH) {
+            return false;
+        }
+        JsonObj obj = (JsonObj) val;
+        String type = vanillaRegistryPath(obj.getString("type"));
+        if (type == null) {
+            return false;
+        }
+        if ("all_of".equals(type)) {
+            JsonVal nested = obj.get("effects");
+            if (!(nested instanceof JsonArr)) {
+                return false;
+            }
+            JsonArr arr = (JsonArr) nested;
+            for (int i = 0; i < arr.items.size(); i++) {
+                if (!isValidEnchantmentEntityEffect(arr.items.get(i), mcVersion, depth + 1)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return isValidEnchantmentEntityEffectBody(type, obj, mcVersion, depth);
+    }
+
+    private static boolean isValidEnchantmentLocationEffect(JsonVal val, int mcVersion, int depth) {
+        if (!(val instanceof JsonObj) || depth > MAX_REGISTRY_JSON_DEPTH) {
+            return false;
+        }
+        JsonObj obj = (JsonObj) val;
+        String type = vanillaRegistryPath(obj.getString("type"));
+        if (type == null) {
+            return false;
+        }
+        if ("all_of".equals(type)) {
+            JsonVal nested = obj.get("effects");
+            if (!(nested instanceof JsonArr)) {
+                return false;
+            }
+            JsonArr arr = (JsonArr) nested;
+            for (int i = 0; i < arr.items.size(); i++) {
+                if (!isValidEnchantmentLocationEffect(arr.items.get(i), mcVersion, depth + 1)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if ("attribute".equals(type)) {
+            return isValidEnchantmentAttributeEffect(obj, mcVersion, depth + 1);
+        }
+        return isValidEnchantmentEntityEffectBody(type, obj, mcVersion, depth);
+    }
+
+    private static boolean isValidEnchantmentEntityEffectBody(String type, JsonObj obj, int mcVersion, int depth) {
+        switch (type) {
+            case "apply_mob_effect":
+                return isValidHolderSet(obj.get("to_apply"))
+                    && isValidLevelBasedValue(obj.get("min_duration"), mcVersion, depth + 1)
+                    && isValidLevelBasedValue(obj.get("max_duration"), mcVersion, depth + 1)
+                    && isValidLevelBasedValue(obj.get("min_amplifier"), mcVersion, depth + 1)
+                    && isValidLevelBasedValue(obj.get("max_amplifier"), mcVersion, depth + 1);
+            case "damage_item":
+                return allowsMc21EnchantmentCodec(mcVersion)
+                    && isValidLevelBasedValue(obj.get("amount"), mcVersion, depth + 1);
+            case "change_item_damage":
+                return allowsMc26EnchantmentCodec(mcVersion)
+                    && isValidLevelBasedValue(obj.get("amount"), mcVersion, depth + 1);
+            case "damage_entity":
+                return isValidLevelBasedValue(obj.get("min_damage"), mcVersion, depth + 1)
+                    && isValidLevelBasedValue(obj.get("max_damage"), mcVersion, depth + 1)
+                    && isValidMcResourceLocation(obj.getString("damage_type"));
+            case "explode":
+                return isValidExplodeEffect(obj, mcVersion, depth);
+            case "ignite":
+                return isValidLevelBasedValue(obj.get("duration"), mcVersion, depth + 1);
+            case "apply_impulse":
+                return allowsMc26EnchantmentCodec(mcVersion)
+                    && isValidVec3(obj.get("direction"))
+                    && isValidVec3(obj.get("coordinate_scale"))
+                    && isValidLevelBasedValue(obj.get("magnitude"), mcVersion, depth + 1);
+            case "apply_exhaustion":
+                return allowsMc26EnchantmentCodec(mcVersion)
+                    && isValidLevelBasedValue(obj.get("amount"), mcVersion, depth + 1);
+            case "play_sound":
+                JsonVal sound = obj.get("sound");
+                if (allowsMc26EnchantmentCodec(mcVersion) && sound instanceof JsonArr) {
+                    JsonArr arr = (JsonArr) sound;
+                    if (arr.items.size() > PLAY_SOUND_MAX_LIST) {
+                        return false;
+                    }
+                    for (int i = 0; i < arr.items.size(); i++) {
+                        if (!isValidSoundEventRef(arr.items.get(i))) {
+                            return false;
+                        }
+                    }
+                } else if (!isValidSoundEventRef(sound)) {
+                    return false;
+                }
+                return isValidFloatProvider(obj.get("volume"), PLAY_SOUND_MIN, PLAY_SOUND_MAX_VOLUME, true)
+                    && isValidFloatProvider(obj.get("pitch"), PLAY_SOUND_MIN, PLAY_SOUND_MAX_PITCH, true);
+            case "replace_block":
+                JsonVal rbPred = obj.get("predicate");
+                return isOptionalVec3i(obj, "offset")
+                    && (rbPred == null || isValidBlockPredicate(rbPred, depth + 1))
+                    && isValidBlockStateProvider(obj.get("block_state"), mcVersion)
+                    && isOptionalResourceLocation(obj, "trigger_game_event");
+            case "replace_disk":
+                JsonVal rdPred = obj.get("predicate");
+                return isValidLevelBasedValue(obj.get("radius"), mcVersion, depth + 1)
+                    && isValidLevelBasedValue(obj.get("height"), mcVersion, depth + 1)
+                    && isOptionalVec3i(obj, "offset")
+                    && (rdPred == null || isValidBlockPredicate(rdPred, depth + 1))
+                    && isValidBlockStateProvider(obj.get("block_state"), mcVersion)
+                    && isOptionalResourceLocation(obj, "trigger_game_event");
+            case "run_function":
+                return isValidMcResourceLocation(obj.getString("function"));
+            case "set_block_properties":
+                return isValidBlockStatePropertiesMap(obj.get("properties"))
+                    && isOptionalVec3i(obj, "offset")
+                    && isOptionalResourceLocation(obj, "trigger_game_event");
+            case "spawn_particles":
+                JsonVal speed = obj.get("speed");
+                return isValidParticleOptions(obj.get("particle"))
+                    && isValidPositionSource(obj.get("horizontal_position"))
+                    && isValidPositionSource(obj.get("vertical_position"))
+                    && isValidVelocitySource(obj.get("horizontal_velocity"))
+                    && isValidVelocitySource(obj.get("vertical_velocity"))
+                    && (speed == null || isValidFloatProvider(speed, 0.0f, 0.0f, false));
+            case "summon_entity":
+                return isValidHolderSet(obj.get("entity"))
+                    && isOptionalBool(obj, "join_team");
+            default:
+                return false;
+        }
+    }
+
+    private static boolean isValidExplodeEffect(JsonObj obj, int mcVersion, int depth) {
+        if (!isOptionalBool(obj, "attribute_to_user")
+            || !isOptionalResourceLocation(obj, "damage_type")
+            || !isOptionalVec3(obj, "offset")
+            || !isOptionalBool(obj, "create_fire")) {
+            return false;
+        }
+        JsonVal kb = obj.get("knockback_multiplier");
+        if (kb != null && !isValidLevelBasedValue(kb, mcVersion, depth + 1)) {
+            return false;
+        }
+        JsonVal immune = obj.get("immune_blocks");
+        if (immune != null && !isValidHolderSet(immune)) {
+            return false;
+        }
+        if (!isValidLevelBasedValue(obj.get("radius"), mcVersion, depth + 1)) {
+            return false;
+        }
+        String interaction = obj.getString("block_interaction");
+        if (!"none".equals(interaction)
+            && !"block".equals(interaction)
+            && !"mob".equals(interaction)
+            && !"tnt".equals(interaction)
+            && !"trigger".equals(interaction)) {
+            return false;
+        }
+        if (!isValidParticleOptions(obj.get("small_particle"))
+            || !isValidParticleOptions(obj.get("large_particle"))
+            || !isValidSoundEventRef(obj.get("sound"))) {
+            return false;
+        }
+        if (allowsMc26EnchantmentCodec(mcVersion)) {
+            JsonVal blockParticles = obj.get("block_particles");
+            if (blockParticles != null) {
+                if (!(blockParticles instanceof JsonArr)) {
+                    return false;
+                }
+                JsonArr arr = (JsonArr) blockParticles;
+                for (int i = 0; i < arr.items.size(); i++) {
+                    JsonVal item = arr.items.get(i);
+                    if (!(item instanceof JsonObj)) {
+                        return false;
+                    }
+                    JsonObj entry = (JsonObj) item;
+                    JsonVal scaling = entry.get("scaling");
+                    JsonVal speed = entry.get("speed");
+                    if (!isJsonIntInRange(entry.get("weight"), 0, Integer.MAX_VALUE)
+                        || !isValidParticleOptions(entry.get("particle"))
+                        || (scaling != null && !isJsonFloat(scaling))
+                        || (speed != null && !isJsonFloat(speed))) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    private static boolean isValidEnchantmentAttributeEffect(JsonVal val, int mcVersion, int depth) {
+        if (!(val instanceof JsonObj) || depth > MAX_REGISTRY_JSON_DEPTH) {
+            return false;
+        }
+        JsonObj obj = (JsonObj) val;
+        if (!isValidMcResourceLocation(obj.getString("id"))
+            || !isValidMcResourceLocation(obj.getString("attribute"))
+            || !isValidLevelBasedValue(obj.get("amount"), mcVersion, depth + 1)) {
+            return false;
+        }
+        String op = obj.getString("operation");
+        return "add_value".equals(op)
+            || "add_multiplied_base".equals(op)
+            || "add_multiplied_total".equals(op);
+    }
+
+    private static boolean isValidLevelBasedValue(JsonVal val, int mcVersion, int depth) {
+        if (val == null || depth > MAX_REGISTRY_JSON_DEPTH) {
+            return false;
+        }
+        if (val instanceof JsonNum) {
+            return isJsonFloat(val);
+        }
+        if (!(val instanceof JsonObj)) {
+            return false;
+        }
+        JsonObj obj = (JsonObj) val;
+        String type = vanillaRegistryPath(obj.getString("type"));
+        if (type == null) {
+            return false;
+        }
+        switch (type) {
+            case "linear":
+                return isJsonFloat(obj.get("base")) && isJsonFloat(obj.get("per_level_above_first"));
+            case "levels_squared":
+                return isJsonFloat(obj.get("added"));
+            case "clamped":
+                float[] bounds = new float[2];
+                return isValidLevelBasedValue(obj.get("value"), mcVersion, depth + 1)
+                    && parseJsonFloat(obj.get("min"), bounds, 0)
+                    && parseJsonFloat(obj.get("max"), bounds, 1)
+                    && bounds[1] > bounds[0];
+            case "fraction":
+                return isValidLevelBasedValue(obj.get("numerator"), mcVersion, depth + 1)
+                    && isValidLevelBasedValue(obj.get("denominator"), mcVersion, depth + 1);
+            case "lookup":
+                JsonVal values = obj.get("values");
+                if (!(values instanceof JsonArr) || !isValidLevelBasedValue(obj.get("fallback"), mcVersion, depth + 1)) {
+                    return false;
+                }
+                JsonArr arr = (JsonArr) values;
+                for (int i = 0; i < arr.items.size(); i++) {
+                    if (!isJsonFloat(arr.items.get(i))) {
+                        return false;
+                    }
+                }
+                return true;
+            case "exponent":
+                return allowsMc26EnchantmentCodec(mcVersion)
+                    && isValidLevelBasedValue(obj.get("base"), mcVersion, depth + 1)
+                    && isValidLevelBasedValue(obj.get("power"), mcVersion, depth + 1);
+            default:
+                return false;
+        }
+    }
+
+    private static boolean isValidChargingSounds(JsonVal val) {
+        if (!(val instanceof JsonObj)) {
+            return false;
+        }
+        JsonObj obj = (JsonObj) val;
+        JsonVal start = obj.get("start");
+        JsonVal mid = obj.get("mid");
+        JsonVal end = obj.get("end");
+        return (start == null || isValidSoundEventRef(start))
+            && (mid == null || isValidSoundEventRef(mid))
+            && (end == null || isValidSoundEventRef(end));
+    }
+
+    private static boolean isValidSoundEventRef(JsonVal val) {
+        if (val instanceof JsonStr) {
+            return isValidMcResourceLocation(((JsonStr) val).value);
+        }
+        if (!(val instanceof JsonObj)) {
+            return false;
+        }
+        JsonObj obj = (JsonObj) val;
+        if (!isValidMcResourceLocation(obj.getString("sound_id"))) {
+            return false;
+        }
+        JsonVal range = obj.get("range");
+        return range == null || isJsonFloat(range);
+    }
+
+    private static boolean isValidFloatProvider(JsonVal val, float minBound, float maxBound, boolean bounded) {
+        float[] tmp = new float[4];
+        float pMin;
+        float pMax;
+        if (val instanceof JsonNum) {
+            if (!parseJsonFloat(val, tmp, 0)) {
+                return false;
+            }
+            pMin = tmp[0];
+            pMax = tmp[0];
+        } else if (val instanceof JsonObj) {
+            JsonObj obj = (JsonObj) val;
+            String type = vanillaRegistryPath(obj.getString("type"));
+            if (type == null) {
+                return false;
+            }
+            switch (type) {
+                case "constant":
+                    if (!parseJsonFloat(obj.get("value"), tmp, 0)) {
+                        return false;
+                    }
+                    pMin = tmp[0];
+                    pMax = tmp[0];
+                    break;
+                case "uniform":
+                    if (!parseJsonFloat(obj.get("min_inclusive"), tmp, 0)
+                        || !parseJsonFloat(obj.get("max_exclusive"), tmp, 1)
+                        || !(tmp[1] > tmp[0])) {
+                        return false;
+                    }
+                    pMin = tmp[0];
+                    pMax = tmp[1];
+                    break;
+                case "clamped_normal":
+                    if (!isJsonFloat(obj.get("mean"))
+                        || !isJsonFloat(obj.get("deviation"))
+                        || !parseJsonFloat(obj.get("min"), tmp, 0)
+                        || !parseJsonFloat(obj.get("max"), tmp, 1)
+                        || tmp[1] < tmp[0]) {
+                        return false;
+                    }
+                    pMin = tmp[0];
+                    pMax = tmp[1];
+                    break;
+                case "trapezoid":
+                    if (!parseJsonFloat(obj.get("min"), tmp, 0)
+                        || !parseJsonFloat(obj.get("max"), tmp, 1)
+                        || !parseJsonFloat(obj.get("plateau"), tmp, 2)
+                        || tmp[1] < tmp[0]
+                        || tmp[2] > tmp[1] - tmp[0]) {
+                        return false;
+                    }
+                    pMin = tmp[0];
+                    pMax = tmp[1];
+                    break;
+                default:
+                    return false;
+            }
+        } else {
+            return false;
+        }
+        return !bounded || (pMin >= minBound && pMax <= maxBound);
+    }
+
+    private static boolean isValidPositionSource(JsonVal val) {
+        if (!(val instanceof JsonObj)) {
+            return false;
+        }
+        JsonObj obj = (JsonObj) val;
+        String type = obj.getString("type");
+        if (!"entity_position".equals(type) && !"in_bounding_box".equals(type)) {
+            return false;
+        }
+        JsonVal offset = obj.get("offset");
+        if (offset != null && !isJsonFloat(offset)) {
+            return false;
+        }
+        JsonVal scale = obj.get("scale");
+        if (scale != null) {
+            float[] out = new float[1];
+            if (!parseJsonFloat(scale, out, 0) || !(out[0] > 0.0f)) {
+                return false;
+            }
+            if ("entity_position".equals(type) && out[0] != 1.0f) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isValidVelocitySource(JsonVal val) {
+        if (!(val instanceof JsonObj)) {
+            return false;
+        }
+        JsonObj obj = (JsonObj) val;
+        JsonVal moveScale = obj.get("movement_scale");
+        if (moveScale != null && !isJsonFloat(moveScale)) {
+            return false;
+        }
+        JsonVal base = obj.get("base");
+        return base == null || isValidFloatProvider(base, 0.0f, 0.0f, false);
+    }
+
+    private static boolean isValidParticleOptions(JsonVal val) {
+        if (!(val instanceof JsonObj)) {
+            return false;
+        }
+        return vanillaRegistryPath(((JsonObj) val).getString("type")) != null;
+    }
+
+    private static boolean isValidBlockStatePropertiesMap(JsonVal val) {
+        if (!(val instanceof JsonObj)) {
+            return false;
+        }
+        for (JsonVal entry : ((JsonObj) val).fields.values()) {
+            if (!(entry instanceof JsonStr)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isValidBlockStateProvider(JsonVal val, int mcVersion) {
+        if (!(val instanceof JsonObj)) {
+            return false;
+        }
+        String type = vanillaRegistryPath(((JsonObj) val).getString("type"));
+        if (type == null) {
+            return false;
+        }
+        switch (type) {
+            case "simple_state_provider":
+            case "weighted_state_provider":
+            case "noise_threshold_provider":
+            case "noise_provider":
+            case "dual_noise_provider":
+            case "rotated_block_provider":
+            case "randomized_int_state_provider":
+                return true;
+            case "rule_based_state_provider":
+                return allowsMc26EnchantmentCodec(mcVersion);
+            default:
+                return false;
+        }
+    }
+
+    private static boolean isValidBlockPredicate(JsonVal val, int depth) {
+        if (!(val instanceof JsonObj) || depth > MAX_REGISTRY_JSON_DEPTH) {
+            return false;
+        }
+        JsonObj obj = (JsonObj) val;
+        String type = vanillaRegistryPath(obj.getString("type"));
+        if (type == null) {
+            return false;
+        }
+        switch (type) {
+            case "matching_blocks":
+            case "matching_block_tag":
+            case "matching_fluids":
+            case "has_sturdy_face":
+            case "solid":
+            case "replaceable":
+            case "would_survive":
+            case "inside_world_bounds":
+            case "unobstructed":
+                return isOptionalVec3i(obj, "offset");
+            case "not":
+                return isValidBlockPredicate(obj.get("predicate"), depth + 1);
+            case "any_of":
+            case "all_of":
+                JsonVal preds = obj.get("predicates");
+                if (!(preds instanceof JsonArr)) {
+                    return false;
+                }
+                JsonArr arr = (JsonArr) preds;
+                for (int i = 0; i < arr.items.size(); i++) {
+                    if (!isValidBlockPredicate(arr.items.get(i), depth + 1)) {
+                        return false;
+                    }
+                }
+                return true;
+            case "true":
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private static boolean isValidLootCondition(JsonVal val, int mcVersion, int depth) {
+        if (val == null || depth > MAX_REGISTRY_JSON_DEPTH) {
+            return false;
+        }
+        if (val instanceof JsonArr) {
+            JsonArr arr = (JsonArr) val;
+            for (int i = 0; i < arr.items.size(); i++) {
+                if (!isValidLootCondition(arr.items.get(i), mcVersion, depth + 1)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (!(val instanceof JsonObj)) {
+            return false;
+        }
+        JsonObj obj = (JsonObj) val;
+        String cond = vanillaRegistryPath(obj.getString("condition"));
+        if (cond == null) {
+            return false;
+        }
+        switch (cond) {
+            case "inverted":
+                return isValidLootCondition(obj.get("term"), mcVersion, depth + 1);
+            case "any_of":
+            case "all_of":
+                JsonVal terms = obj.get("terms");
+                if (!(terms instanceof JsonArr)) {
+                    return false;
+                }
+                JsonArr arr = (JsonArr) terms;
+                for (int i = 0; i < arr.items.size(); i++) {
+                    if (!isValidLootCondition(arr.items.get(i), mcVersion, depth + 1)) {
+                        return false;
+                    }
+                }
+                return true;
+            case "enchantment_active_check":
+                return obj.get("active") instanceof JsonBool;
+            case "reference":
+                return isValidMcResourceLocation(obj.getString("name"));
+            case "environment_attribute_check":
+                return allowsMc26EnchantmentCodec(mcVersion);
+            case "random_chance":
+            case "random_chance_with_enchanted_bonus":
+            case "entity_properties":
+            case "killed_by_player":
+            case "entity_scores":
+            case "block_state_property":
+            case "match_tool":
+            case "table_bonus":
+            case "survives_explosion":
+            case "damage_source_properties":
+            case "location_check":
+            case "weather_check":
+            case "time_check":
+            case "value_check":
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private static boolean isValidVec3(JsonVal val) {
+        if (!(val instanceof JsonArr)) {
+            return false;
+        }
+        JsonArr arr = (JsonArr) val;
+        if (arr.items.size() != 3) {
+            return false;
+        }
+        double[] out = new double[3];
+        for (int i = 0; i < 3; i++) {
+            if (!parseJsonDouble(arr.items.get(i), out, i) || !Double.isFinite(out[i])) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isValidVec3i(JsonVal val) {
+        if (!(val instanceof JsonArr)) {
+            return false;
+        }
+        JsonArr arr = (JsonArr) val;
+        if (arr.items.size() != 3) {
+            return false;
+        }
+        for (int i = 0; i < 3; i++) {
+            if (!isJsonIntInRange(arr.items.get(i), Integer.MIN_VALUE, Integer.MAX_VALUE)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isOptionalBool(JsonObj obj, String key) {
+        JsonVal val = obj.get(key);
+        return val == null || val instanceof JsonBool;
+    }
+
+    private static boolean isOptionalResourceLocation(JsonObj obj, String key) {
+        JsonVal val = obj.get(key);
+        return val == null || (val instanceof JsonStr && isValidMcResourceLocation(((JsonStr) val).value));
+    }
+
+    private static boolean isOptionalVec3(JsonObj obj, String key) {
+        JsonVal val = obj.get(key);
+        return val == null || isValidVec3(val);
+    }
+
+    private static boolean isOptionalVec3i(JsonObj obj, String key) {
+        JsonVal val = obj.get(key);
+        return val == null || isValidVec3i(val);
+    }
+
+    private static boolean isJsonFloat(JsonVal val) {
+        return parseJsonFloat(val, new float[1], 0);
+    }
+
+    private static boolean parseJsonFloat(JsonVal val, float[] out, int idx) {
+        if (!(val instanceof JsonNum)) {
+            return false;
+        }
+        try {
+            float parsed = Float.parseFloat(((JsonNum) val).raw);
+            if (!Float.isFinite(parsed)) {
+                return false;
+            }
+            out[idx] = parsed;
+            return true;
+        } catch (NumberFormatException e) {
+            return false;
+        }
     }
 
     private static boolean isValidTextComponent(JsonVal val, int depth) {

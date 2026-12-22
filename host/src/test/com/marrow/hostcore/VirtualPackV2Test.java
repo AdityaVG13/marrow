@@ -6,10 +6,12 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.Enumeration;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -17,6 +19,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.BiConsumer;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
 
 /**
  * Pure Java 8 verification suite for {@link VirtualPackV2} and
@@ -2471,6 +2475,318 @@ public final class VirtualPackV2Test {
         vpNoUnusedTag.mountClotImage(0, buildClotImageWithMcnt(vfsExplicitCombo.vfs, vfsExplicitCombo.count, vfsExplicitCombo.arena, buildMcntWithEnchantments(combo)), true);
         checkEq(setOf("ember"), vpNoUnusedTag.getNamespaces(true), "explicit valid enchantment does not synthesize unused marrow mask tag");
         check(!vpNoUnusedTag.resourceExists(true, "marrow", comboTagRel), "unused mask_21 tag absent when explicit enchantment won");
+
+        // 11. Enchantment effect component codec validation and version gating (invalid overrides defer to synthesis).
+        String badDamageScalar = buildEnchantJson(baseDesc, baseItems, "5", "2", baseMinCost, baseMaxCost, "2", baseSlots, "\"effects\":{\"minecraft:damage\":42}");
+        String postPiercing = buildEnchantJson(baseDesc, baseItems, "5", "2", baseMinCost, baseMaxCost, "2", baseSlots, "\"effects\":{\"minecraft:post_piercing_attack\":[{\"effect\":{\"type\":\"minecraft:ignite\",\"duration\":2}}]}");
+        String damageItem = buildEnchantJson(baseDesc, baseItems, "5", "2", baseMinCost, baseMaxCost, "2", baseSlots, "\"effects\":{\"minecraft:post_attack\":[{\"enchanted\":\"attacker\",\"affected\":\"victim\",\"effect\":{\"type\":\"minecraft:damage_item\",\"amount\":1}}]}");
+        String changeItemDamage = buildEnchantJson(baseDesc, baseItems, "5", "2", baseMinCost, baseMaxCost, "2", baseSlots, "\"effects\":{\"minecraft:post_attack\":[{\"enchanted\":\"attacker\",\"affected\":\"victim\",\"effect\":{\"type\":\"minecraft:change_item_damage\",\"amount\":1}}]}");
+        String applyImpulse = buildEnchantJson(baseDesc, baseItems, "5", "2", baseMinCost, baseMaxCost, "2", baseSlots, "\"effects\":{\"minecraft:tick\":[{\"effect\":{\"type\":\"minecraft:apply_impulse\",\"direction\":[0,0,1],\"coordinate_scale\":[1,0,1],\"magnitude\":0.5}}]}");
+        String applyExhaustion = buildEnchantJson(baseDesc, baseItems, "5", "2", baseMinCost, baseMaxCost, "2", baseSlots, "\"effects\":{\"minecraft:tick\":[{\"effect\":{\"type\":\"minecraft:apply_exhaustion\",\"amount\":1}}]}");
+        String exponentialFx = buildEnchantJson(baseDesc, baseItems, "5", "2", baseMinCost, baseMaxCost, "2", baseSlots, "\"effects\":{\"minecraft:damage\":[{\"effect\":{\"type\":\"minecraft:exponential\",\"base\":2,\"exponent\":1}}]}");
+        String exponentLbv = buildEnchantJson(baseDesc, baseItems, "5", "2", baseMinCost, baseMaxCost, "2", baseSlots, "\"effects\":{\"minecraft:damage\":[{\"effect\":{\"type\":\"minecraft:add\",\"value\":{\"type\":\"minecraft:exponent\",\"base\":2,\"power\":1}}}]}");
+        String playSoundList = buildEnchantJson(baseDesc, baseItems, "5", "2", baseMinCost, baseMaxCost, "2", baseSlots, "\"effects\":{\"minecraft:tick\":[{\"effect\":{\"type\":\"minecraft:play_sound\",\"sound\":[\"minecraft:entity.experience_orb.pickup\"],\"volume\":1,\"pitch\":1}}]}");
+        String envAttrCond = buildEnchantJson(baseDesc, baseItems, "5", "2", baseMinCost, baseMaxCost, "2", baseSlots, "\"effects\":{\"minecraft:damage\":[{\"effect\":{\"type\":\"minecraft:add\",\"value\":1},\"requirements\":{\"condition\":\"minecraft:environment_attribute_check\"}}]}");
+        String ruleStateProv = buildEnchantJson(baseDesc, baseItems, "5", "2", baseMinCost, baseMaxCost, "2", baseSlots, "\"effects\":{\"minecraft:hit_block\":[{\"effect\":{\"type\":\"minecraft:replace_block\",\"block_state\":{\"type\":\"minecraft:rule_based_state_provider\"}}}]}");
+        String explodeBadBlockParticles = buildEnchantJson(baseDesc, baseItems, "5", "2", baseMinCost, baseMaxCost, "2", baseSlots,
+            "\"effects\":{\"minecraft:hit_block\":[{\"effect\":{\"type\":\"minecraft:explode\",\"radius\":2,\"block_interaction\":\"none\","
+                + "\"small_particle\":{\"type\":\"minecraft:cloud\"},\"large_particle\":{\"type\":\"minecraft:cloud\"},"
+                + "\"sound\":\"minecraft:entity.generic.explode\",\"block_particles\":[{\"weight\":-1,\"particle\":{\"type\":\"minecraft:cloud\"}}]}}]}");
+        String explodeGoodBlockParticles = buildEnchantJson(baseDesc, baseItems, "5", "2", baseMinCost, baseMaxCost, "2", baseSlots,
+            "\"effects\":{\"minecraft:hit_block\":[{\"effect\":{\"type\":\"minecraft:explode\",\"radius\":2,\"block_interaction\":\"none\","
+                + "\"small_particle\":{\"type\":\"minecraft:cloud\"},\"large_particle\":{\"type\":\"minecraft:cloud\"},"
+                + "\"sound\":\"minecraft:entity.generic.explode\",\"block_particles\":[{\"weight\":1,\"particle\":{\"type\":\"minecraft:cloud\"},\"scaling\":1.0,\"speed\":0.5}]}}]}");
+
+        String[][] validEffects = {
+            {"unprefixed component and type", "{\"damage\":[{\"effect\":{\"type\":\"add\",\"value\":1.5}}]}"},
+            {"single crossbow_charge_time", "{\"minecraft:crossbow_charge_time\":{\"type\":\"minecraft:add\",\"value\":{\"type\":\"minecraft:linear\",\"base\":-0.25,\"per_level_above_first\":-0.25}}}"},
+            {"single trident_spin_attack_strength", "{\"minecraft:trident_spin_attack_strength\":{\"type\":\"minecraft:set\",\"value\":2}}"},
+            {"charging sounds empty and inline", "{\"minecraft:crossbow_charging_sounds\":[{},{\"start\":{\"sound_id\":\"minecraft:item.crossbow.loading_start\",\"range\":16.0}}]}"},
+            {"trident_sound list", "{\"minecraft:trident_sound\":[\"minecraft:item.trident.riptide_1\",{\"sound_id\":\"ember:custom_spin\"}]}"},
+            {"unit effects", "{\"minecraft:prevent_equipment_drop\":{},\"minecraft:prevent_armor_change\":{}}"},
+            {"damage_immunity unit", "{\"minecraft:damage_immunity\":[{\"effect\":{}}]}"},
+            {"location_changed attribute", "{\"minecraft:location_changed\":[{\"effect\":{\"type\":\"minecraft:attribute\",\"id\":\"ember:speed\",\"attribute\":\"minecraft:movement_speed\",\"amount\":0.1,\"operation\":\"add_value\"}}]}"},
+            {"attributes list", "{\"minecraft:attributes\":[{\"id\":\"ember:armor\",\"attribute\":\"minecraft:armor\",\"amount\":{\"type\":\"minecraft:clamped\",\"value\":{\"type\":\"minecraft:levels_squared\",\"added\":1},\"min\":0,\"max\":10},\"operation\":\"add_multiplied_base\"}]}"},
+            {"equipment_drops attacker", "{\"minecraft:equipment_drops\":[{\"enchanted\":\"attacker\",\"effect\":{\"type\":\"minecraft:multiply\",\"factor\":{\"type\":\"minecraft:fraction\",\"numerator\":1,\"denominator\":2}}}]}"},
+            {"inline array requirements", "{\"minecraft:damage\":[{\"effect\":{\"type\":\"minecraft:remove_binomial\",\"chance\":{\"type\":\"minecraft:lookup\",\"values\":[0.2,0.4],\"fallback\":0.5}},\"requirements\":[{\"condition\":\"minecraft:inverted\",\"term\":{\"condition\":\"minecraft:enchantment_active_check\",\"active\":true}}]}]}"},
+            {"play_sound uniform provider", "{\"minecraft:tick\":[{\"effect\":{\"type\":\"minecraft:play_sound\",\"sound\":\"minecraft:particle.soul_escape\",\"volume\":{\"type\":\"minecraft:constant\",\"value\":1},\"pitch\":{\"type\":\"minecraft:uniform\",\"min_inclusive\":0.6,\"max_exclusive\":1.0}}}]}"},
+            {"play_sound clamped_normal and trapezoid", "{\"minecraft:tick\":[{\"effect\":{\"type\":\"minecraft:play_sound\",\"sound\":\"minecraft:particle.soul_escape\",\"volume\":{\"type\":\"minecraft:clamped_normal\",\"mean\":1,\"deviation\":0.2,\"min\":0.5,\"max\":1.5},\"pitch\":{\"type\":\"minecraft:trapezoid\",\"min\":0.5,\"max\":1.5,\"plateau\":0.5}}}]}"},
+            {"spawn_particles valid", "{\"minecraft:tick\":[{\"effect\":{\"type\":\"minecraft:spawn_particles\",\"particle\":{\"type\":\"minecraft:soul\"},\"horizontal_position\":{\"type\":\"in_bounding_box\",\"scale\":0.5},\"vertical_position\":{\"type\":\"entity_position\",\"offset\":0.1,\"scale\":1},\"horizontal_velocity\":{\"movement_scale\":-0.2},\"vertical_velocity\":{\"base\":0.1},\"speed\":1}}]}"},
+            {"set_block_properties and run_function", "{\"minecraft:hit_block\":[{\"effect\":{\"type\":\"minecraft:all_of\",\"effects\":[{\"type\":\"minecraft:set_block_properties\",\"properties\":{\"lit\":\"true\"},\"offset\":[0,1,0]},{\"type\":\"minecraft:run_function\",\"function\":\"minecraft:ignite_hook\"}]}}]}"}
+        };
+        for (int i = 0; i < validEffects.length; i++) {
+            String json = buildEnchantJson(baseDesc, baseItems, "5", "2", baseMinCost, baseMaxCost, "2", baseSlots, "\"effects\":" + validEffects[i][1]);
+            check(
+                VirtualPackV2.isSafeVanillaServerData("data/ember/enchantment/good_fx_" + i + ".json", json.getBytes(StandardCharsets.UTF_8)),
+                "valid enchantment effects accepted: " + validEffects[i][0]
+            );
+        }
+
+        StringBuilder tooManySounds = new StringBuilder("[");
+        for (int i = 0; i < 256; i++) {
+            if (i > 0) {
+                tooManySounds.append(',');
+            }
+            tooManySounds.append("\"minecraft:entity.experience_orb.pickup\"");
+        }
+        tooManySounds.append(']');
+
+        String[][] invalidEffects = {
+            {"scalar damage", "{\"minecraft:damage\":42}"},
+            {"object damage", "{\"minecraft:damage\":{}}"},
+            {"unknown vanilla component", "{\"minecraft:bogus_component\":[]}"},
+            {"unknown unprefixed component", "{\"bogus_component\":[]}"},
+            {"list for crossbow_charge_time", "{\"minecraft:crossbow_charge_time\":[]}"},
+            {"list for trident_spin_attack_strength", "{\"minecraft:trident_spin_attack_strength\":[]}"},
+            {"bool for prevent_equipment_drop", "{\"minecraft:prevent_equipment_drop\":true}"},
+            {"array for prevent_armor_change", "{\"minecraft:prevent_armor_change\":[]}"},
+            {"scalar damage_immunity effect", "{\"minecraft:damage_immunity\":[{\"effect\":42}]}"},
+            {"missing effect field", "{\"minecraft:damage\":[{}]}"},
+            {"add missing value", "{\"minecraft:damage\":[{\"effect\":{\"type\":\"minecraft:add\"}}]}"},
+            {"multiply missing factor", "{\"minecraft:damage\":[{\"effect\":{\"type\":\"minecraft:multiply\",\"value\":2}}]}"},
+            {"set string value", "{\"minecraft:damage\":[{\"effect\":{\"type\":\"minecraft:set\",\"value\":\"bad\"}}]}"},
+            {"remove_binomial missing chance", "{\"minecraft:damage\":[{\"effect\":{\"type\":\"minecraft:remove_binomial\"}}]}"},
+            {"entity effect in value slot", "{\"minecraft:damage\":[{\"effect\":{\"type\":\"minecraft:ignite\",\"duration\":4}}]}"},
+            {"value effect in entity slot", "{\"minecraft:tick\":[{\"effect\":{\"type\":\"minecraft:add\",\"value\":1}}]}"},
+            {"attribute in post_attack", "{\"minecraft:post_attack\":[{\"enchanted\":\"attacker\",\"affected\":\"victim\",\"effect\":{\"type\":\"minecraft:attribute\",\"id\":\"ember:a\",\"attribute\":\"minecraft:armor\",\"amount\":1,\"operation\":\"add_value\"}}]}"},
+            {"post_attack missing targets", "{\"minecraft:post_attack\":[{\"effect\":{\"type\":\"minecraft:ignite\",\"duration\":4}}]}"},
+            {"post_attack bad affected", "{\"minecraft:post_attack\":[{\"enchanted\":\"attacker\",\"affected\":\"bogus\",\"effect\":{\"type\":\"minecraft:ignite\",\"duration\":4}}]}"},
+            {"equipment_drops damaging_entity", "{\"minecraft:equipment_drops\":[{\"enchanted\":\"damaging_entity\",\"effect\":{\"type\":\"minecraft:add\",\"value\":0.1}}]}"},
+            {"lbv constant object", "{\"minecraft:damage\":[{\"effect\":{\"type\":\"minecraft:add\",\"value\":{\"type\":\"minecraft:constant\",\"value\":1}}}]}"},
+            {"lbv clamped min equals max", "{\"minecraft:damage\":[{\"effect\":{\"type\":\"minecraft:add\",\"value\":{\"type\":\"minecraft:clamped\",\"value\":1,\"min\":2,\"max\":2}}}]}"},
+            {"lbv linear missing per_level", "{\"minecraft:damage\":[{\"effect\":{\"type\":\"minecraft:add\",\"value\":{\"type\":\"minecraft:linear\",\"base\":1}}}]}"},
+            {"lbv lookup bad element", "{\"minecraft:damage\":[{\"effect\":{\"type\":\"minecraft:add\",\"value\":{\"type\":\"minecraft:lookup\",\"values\":[\"x\"],\"fallback\":1}}}]}"},
+            {"attributes non-array", "{\"minecraft:attributes\":{}}"},
+            {"attributes bad operation", "{\"minecraft:attributes\":[{\"id\":\"ember:a\",\"attribute\":\"minecraft:armor\",\"amount\":1,\"operation\":\"addition\"}]}"},
+            {"charging sounds non-array", "{\"minecraft:crossbow_charging_sounds\":{}}"},
+            {"charging sounds numeric start", "{\"minecraft:crossbow_charging_sounds\":[{\"start\":123}]}"},
+            {"trident_sound string", "{\"minecraft:trident_sound\":\"minecraft:item.trident.riptide_1\"}"},
+            {"trident_sound missing sound_id", "{\"minecraft:trident_sound\":[{\"range\":16}]}"},
+            {"play_sound volume zero", "{\"minecraft:tick\":[{\"effect\":{\"type\":\"minecraft:play_sound\",\"sound\":\"minecraft:particle.soul_escape\",\"volume\":0,\"pitch\":1}}]}"},
+            {"play_sound pitch over max", "{\"minecraft:tick\":[{\"effect\":{\"type\":\"minecraft:play_sound\",\"sound\":\"minecraft:particle.soul_escape\",\"volume\":1,\"pitch\":2.5}}]}"},
+            {"play_sound uniform inverted", "{\"minecraft:tick\":[{\"effect\":{\"type\":\"minecraft:play_sound\",\"sound\":\"minecraft:particle.soul_escape\",\"volume\":1,\"pitch\":{\"type\":\"minecraft:uniform\",\"min_inclusive\":1,\"max_exclusive\":1}}}]}"},
+            {"play_sound trapezoid plateau too wide", "{\"minecraft:tick\":[{\"effect\":{\"type\":\"minecraft:play_sound\",\"sound\":\"minecraft:particle.soul_escape\",\"volume\":1,\"pitch\":{\"type\":\"minecraft:trapezoid\",\"min\":0.5,\"max\":1.0,\"plateau\":0.6}}}]}"},
+            {"play_sound over 255 entries", "{\"minecraft:tick\":[{\"effect\":{\"type\":\"minecraft:play_sound\",\"sound\":" + tooManySounds + ",\"volume\":1,\"pitch\":1}}]}"},
+            {"explode bad block_interaction", "{\"minecraft:hit_block\":[{\"effect\":{\"type\":\"minecraft:explode\",\"radius\":1,\"block_interaction\":\"bogus\",\"small_particle\":{\"type\":\"minecraft:cloud\"},\"large_particle\":{\"type\":\"minecraft:cloud\"},\"sound\":\"minecraft:entity.generic.explode\"}}]}"},
+            {"explode bad offset len", "{\"minecraft:hit_block\":[{\"effect\":{\"type\":\"minecraft:explode\",\"offset\":[0,1],\"radius\":1,\"block_interaction\":\"none\",\"small_particle\":{\"type\":\"minecraft:cloud\"},\"large_particle\":{\"type\":\"minecraft:cloud\"},\"sound\":\"minecraft:entity.generic.explode\"}}]}"},
+            {"spawn_particles entity scale not 1", "{\"minecraft:tick\":[{\"effect\":{\"type\":\"minecraft:spawn_particles\",\"particle\":{\"type\":\"minecraft:soul\"},\"horizontal_position\":{\"type\":\"entity_position\",\"scale\":2},\"vertical_position\":{\"type\":\"entity_position\"},\"horizontal_velocity\":{},\"vertical_velocity\":{}}}]}"},
+            {"spawn_particles zero scale", "{\"minecraft:tick\":[{\"effect\":{\"type\":\"minecraft:spawn_particles\",\"particle\":{\"type\":\"minecraft:soul\"},\"horizontal_position\":{\"type\":\"in_bounding_box\",\"scale\":0},\"vertical_position\":{\"type\":\"entity_position\"},\"horizontal_velocity\":{},\"vertical_velocity\":{}}}]}"},
+            {"replace_disk float offset", "{\"minecraft:location_changed\":[{\"effect\":{\"type\":\"minecraft:replace_disk\",\"radius\":1,\"height\":1,\"offset\":[0,0.5,0],\"block_state\":{\"type\":\"minecraft:simple_state_provider\"}}}]}"},
+            {"replace_block unknown provider", "{\"minecraft:hit_block\":[{\"effect\":{\"type\":\"minecraft:replace_block\",\"block_state\":{\"type\":\"minecraft:bogus\"}}}]}"},
+            {"replace_block unknown predicate", "{\"minecraft:hit_block\":[{\"effect\":{\"type\":\"minecraft:replace_block\",\"predicate\":{\"type\":\"minecraft:bogus\"},\"block_state\":{\"type\":\"minecraft:simple_state_provider\"}}}]}"},
+            {"set_block_properties non-string", "{\"minecraft:hit_block\":[{\"effect\":{\"type\":\"minecraft:set_block_properties\",\"properties\":{\"lit\":true}}}]}"},
+            {"requirements scalar", "{\"minecraft:damage\":[{\"effect\":{\"type\":\"minecraft:add\",\"value\":1},\"requirements\":42}]}"},
+            {"requirements unknown condition", "{\"minecraft:damage\":[{\"effect\":{\"type\":\"minecraft:add\",\"value\":1},\"requirements\":{\"condition\":\"minecraft:bogus\"}}]}"},
+            {"requirements inverted missing term", "{\"minecraft:damage\":[{\"effect\":{\"type\":\"minecraft:add\",\"value\":1},\"requirements\":{\"condition\":\"minecraft:inverted\"}}]}"},
+            {"requirements active check non-bool", "{\"minecraft:damage\":[{\"effect\":{\"type\":\"minecraft:add\",\"value\":1},\"requirements\":{\"condition\":\"minecraft:enchantment_active_check\",\"active\":\"yes\"}}]}"},
+            {"requirements reference bad name", "{\"minecraft:damage\":[{\"effect\":{\"type\":\"minecraft:add\",\"value\":1},\"requirements\":{\"condition\":\"minecraft:reference\",\"name\":\"Bad:Id\"}}]}"}
+        };
+        for (int i = 0; i < invalidEffects.length; i++) {
+            String json = buildEnchantJson(baseDesc, baseItems, "5", "2", baseMinCost, baseMaxCost, "2", baseSlots, "\"effects\":" + invalidEffects[i][1]);
+            check(
+                !VirtualPackV2.isSafeVanillaServerData("data/ember/enchantment/bad_fx_" + i + ".json", json.getBytes(StandardCharsets.UTF_8)),
+                "invalid enchantment effects rejected: " + invalidEffects[i][0]
+            );
+        }
+
+        // Version-agnostic isSafeVanillaServerData accepts both 1.21.1-only and 26.1.2-only valid effect codecs.
+        String[] versionedValid = {
+            postPiercing, damageItem, changeItemDamage, applyImpulse, applyExhaustion,
+            exponentialFx, exponentLbv, playSoundList, envAttrCond, ruleStateProv, explodeGoodBlockParticles
+        };
+        for (int i = 0; i < versionedValid.length; i++) {
+            check(
+                VirtualPackV2.isSafeVanillaServerData("data/ember/enchantment/ver_fx_" + i + ".json", versionedValid[i].getBytes(StandardCharsets.UTF_8)),
+                "version-agnostic check accepts valid versioned effect #" + i
+            );
+        }
+        check(
+            !VirtualPackV2.isSafeVanillaServerData("data/ember/enchantment/bad_bp.json", explodeBadBlockParticles.getBytes(StandardCharsets.UTF_8)),
+            "version-agnostic check rejects negative explode block_particles weight"
+        );
+
+        // Mounted fallback: invalid explicit effects defer and fall back to MCNT synthesis across 1.21.1 and 26.1.2.
+        ProxyEntityFactory.EnchantmentDef[] fxDefs = {
+            makeEnchantDef("ember:fx_scalar", 5, ProxyEntityFactory.TOOL_SWORD),
+            makeEnchantDef("ember:fx_pierce", 5, ProxyEntityFactory.TOOL_SWORD),
+            makeEnchantDef("ember:fx_dmg_item", 5, ProxyEntityFactory.TOOL_SWORD),
+            makeEnchantDef("ember:fx_chg_dmg", 5, ProxyEntityFactory.TOOL_SWORD),
+            makeEnchantDef("ember:fx_impulse", 5, ProxyEntityFactory.TOOL_SWORD),
+            makeEnchantDef("ember:fx_exhaust", 5, ProxyEntityFactory.TOOL_SWORD),
+            makeEnchantDef("ember:fx_exp", 5, ProxyEntityFactory.TOOL_SWORD),
+            makeEnchantDef("ember:fx_exp_lbv", 5, ProxyEntityFactory.TOOL_SWORD),
+            makeEnchantDef("ember:fx_snd_list", 5, ProxyEntityFactory.TOOL_SWORD),
+            makeEnchantDef("ember:fx_env_cond", 5, ProxyEntityFactory.TOOL_SWORD),
+            makeEnchantDef("ember:fx_rule_prov", 5, ProxyEntityFactory.TOOL_SWORD),
+            makeEnchantDef("ember:fx_bad_bp", 5, ProxyEntityFactory.TOOL_SWORD)
+        };
+        String[] fxOverrides = {
+            badDamageScalar, postPiercing, damageItem, changeItemDamage, applyImpulse,
+            applyExhaustion, exponentialFx, exponentLbv, playSoundList, envAttrCond,
+            ruleStateProv, explodeBadBlockParticles
+        };
+        boolean[] expectKeep21 = { false, false, true, false, false, false, false, false, false, false, false, true };
+        boolean[] expectKeep26 = { false, true, false, true, true, true, true, true, true, true, true, false };
+        RawEntry[] fxEntries = new RawEntry[fxDefs.length + 1];
+        for (int i = 0; i < fxDefs.length; i++) {
+            fxEntries[i] = entry("data/ember/enchantment/" + fxDefs[i].id.substring("ember:".length()) + ".json", fxOverrides[i]);
+        }
+        fxEntries[fxDefs.length] = entry("data/ember/enchantment/fx_orphan_bad.json", badDamageScalar);
+        VfsSection vfsFx = buildVfs(fxEntries);
+        byte[] clotFx = buildClotImageWithMcnt(vfsFx.vfs, vfsFx.count, vfsFx.arena, buildMcntWithEnchantments(fxDefs));
+        VirtualPackV2 vpFx21 = new VirtualPackV2(HostAbi.MC_1_21_1);
+        vpFx21.mountClotImage(0, clotFx, true);
+        VirtualPackV2 vpFx26 = new VirtualPackV2(HostAbi.MC_26_1_2);
+        vpFx26.mountClotImage(0, clotFx, true);
+        for (int i = 0; i < fxDefs.length; i++) {
+            String stem = fxDefs[i].id.substring("ember:".length());
+            String rel = "enchantment/" + stem + ".json";
+            String exp21 = expectKeep21[i] ? fxOverrides[i] : ProxyEntityFactory.synthesizeEnchantmentJson(fxDefs[i], HostAbi.MC_1_21_1, fxDefs[i].id);
+            String exp26 = expectKeep26[i] ? fxOverrides[i] : ProxyEntityFactory.synthesizeEnchantmentJson(fxDefs[i], HostAbi.MC_26_1_2, fxDefs[i].id);
+            checkStr(exp21, vpFx21.getResource(true, "ember", rel), "1.21.1 effect override check for " + stem);
+            checkStr(exp26, vpFx26.getResource(true, "ember", rel), "26.1.2 effect override check for " + stem);
+        }
+        checkStr(badDamageScalar, vpFx21.getRaw("data/ember/enchantment/fx_scalar.json"), "1.21.1 getRaw retains invalid effect override");
+        checkStr(badDamageScalar, vpFx26.getRaw("data/ember/enchantment/fx_scalar.json"), "26.1.2 getRaw retains invalid effect override");
+        check(vpFx26.getResource(true, "ember", "enchantment/fx_orphan_bad.json") == null, "26.1.2 orphan invalid effect override hidden");
+        check(!vpFx26.resourceExists(true, "ember", "enchantment/fx_orphan_bad.json"), "26.1.2 orphan invalid effect resourceExists false");
+
+        // 12. Real vanilla 1.21.1 (42/42) and 26.1.2 (43/43) enchantment JSON corpus verification when JARs exist.
+        verifyVanillaEnchantmentCorpus("1.21.1", HostAbi.MC_1_21_1, 42, HostAbi.MC_26_1_2, "thorns.json");
+        verifyVanillaEnchantmentCorpus("26.1.2", HostAbi.MC_26_1_2, 43, HostAbi.MC_1_21_1, "lunge.json");
+
+        // 13. On 26.1.2, recipes and advancements referencing synthesized #marrow:enchantable/mask_XX tags stay visible.
+        String maskRecipe = "{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"#marrow:enchantable/mask_21\"],\"result\":{\"id\":\"minecraft:iron_ingot\",\"count\":1}}";
+        String missingMaskRecipe = "{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"#marrow:enchantable/mask_99\"],\"result\":{\"id\":\"minecraft:iron_ingot\",\"count\":1}}";
+        String maskAdv = "{\"criteria\":{\"got\":{\"trigger\":\"minecraft:inventory_changed\",\"conditions\":{\"items\":[{\"items\":\"#marrow:enchantable/mask_21\"}]}}}}";
+        VfsSection vfsMaskUsers = buildVfs(
+            entry("data/ember/recipe/test.json", maskRecipe),
+            entry("data/ember/recipe/missing_mask.json", missingMaskRecipe),
+            entry("data/ember/advancement/got_combo.json", maskAdv)
+        );
+        byte[] mcntCombo = buildMcntWithEnchantments(combo);
+        VirtualPackV2 vpMaskRecipe26 = new VirtualPackV2(HostAbi.MC_26_1_2);
+        vpMaskRecipe26.mountClotImage(0, buildClotImageWithMcnt(vfsMaskUsers.vfs, vfsMaskUsers.count, vfsMaskUsers.arena, mcntCombo), true);
+        check(vpMaskRecipe26.resourceExists(true, "marrow", comboTagRel), "26.1.2 synthesized mask_21 tag visible");
+        checkStr(maskRecipe, vpMaskRecipe26.getResource(true, "ember", "recipe/test.json"), "26.1.2 recipe using synthesized #marrow:enchantable/mask_21 stays visible");
+        check(vpMaskRecipe26.resourceExists(true, "ember", "recipe/test.json"), "26.1.2 recipe resourceExists true");
+        checkStr(maskAdv, vpMaskRecipe26.getResource(true, "ember", "advancement/got_combo.json"), "26.1.2 advancement using synthesized #marrow:enchantable/mask_21 stays visible");
+        check(vpMaskRecipe26.getResource(true, "ember", "recipe/missing_mask.json") == null, "26.1.2 recipe using unsynthesized mask_99 still deferred");
+        checkEq(Collections.singletonList("recipe/test.json"), vpMaskRecipe26.listPaths(true, "ember", "recipe"), "26.1.2 recipe listPaths keeps mask_21 recipe only");
+
+        // Invalid explicit override defers to MCNT synthesis, emits mask_21, and keeps the dependent recipe visible.
+        VfsSection vfsBadOverrideRecipe = buildVfs(
+            entry("data/ember/enchantment/combo.json", badDamageScalar),
+            entry("data/ember/recipe/test.json", maskRecipe)
+        );
+        VirtualPackV2 vpMaskFallback26 = new VirtualPackV2(HostAbi.MC_26_1_2);
+        vpMaskFallback26.mountClotImage(0, buildClotImageWithMcnt(vfsBadOverrideRecipe.vfs, vfsBadOverrideRecipe.count, vfsBadOverrideRecipe.arena, mcntCombo), true);
+        checkStr(
+            ProxyEntityFactory.synthesizeEnchantmentJson(combo, HostAbi.MC_26_1_2, "ember:combo"),
+            vpMaskFallback26.getResource(true, "ember", "enchantment/combo.json"),
+            "26.1.2 invalid override falls back to synthesized combo enchantment"
+        );
+        check(vpMaskFallback26.resourceExists(true, "marrow", comboTagRel), "26.1.2 fallback synthesis emits mask_21 tag");
+        checkStr(maskRecipe, vpMaskFallback26.getResource(true, "ember", "recipe/test.json"), "26.1.2 fallback synthesis keeps mask_21 recipe visible");
+
+        // Valid explicit override suppresses synthesis, omits mask_21, and defers the dependent recipe.
+        VfsSection vfsValidOverrideRecipe = buildVfs(
+            entry("data/ember/enchantment/combo.json", validEnch),
+            entry("data/ember/recipe/test.json", maskRecipe)
+        );
+        VirtualPackV2 vpMaskSuppressed26 = new VirtualPackV2(HostAbi.MC_26_1_2);
+        vpMaskSuppressed26.mountClotImage(0, buildClotImageWithMcnt(vfsValidOverrideRecipe.vfs, vfsValidOverrideRecipe.count, vfsValidOverrideRecipe.arena, mcntCombo), true);
+        check(!vpMaskSuppressed26.resourceExists(true, "marrow", comboTagRel), "26.1.2 valid explicit override suppresses unused mask_21 tag");
+        check(vpMaskSuppressed26.getResource(true, "ember", "recipe/test.json") == null, "26.1.2 recipe using unsynthesized mask_21 deferred when explicit override won");
+    }
+
+    private static void verifyVanillaEnchantmentCorpus(
+        String mcLabel,
+        int targetVersion,
+        int expectedCount,
+        int otherVersion,
+        String expectedRejectedOnOther
+    ) throws IOException {
+        Path prismDir = locatePrismDir();
+        if (prismDir == null) {
+            return;
+        }
+        Path jarPath = prismDir.resolve("libraries").resolve("com").resolve("mojang").resolve("minecraft")
+            .resolve(mcLabel).resolve("minecraft-" + mcLabel + "-client.jar");
+        if (!Files.isRegularFile(jarPath)) {
+            return;
+        }
+        List<RawEntry> entries = new ArrayList<RawEntry>();
+        List<String> names = new ArrayList<String>();
+        try (ZipFile zip = new ZipFile(jarPath.toFile(), StandardCharsets.UTF_8)) {
+            Enumeration<? extends ZipEntry> en = zip.entries();
+            while (en.hasMoreElements()) {
+                ZipEntry ze = en.nextElement();
+                String name = ze.getName();
+                if (!ze.isDirectory() && name.startsWith("data/minecraft/enchantment/") && name.endsWith(".json")) {
+                    byte[] raw;
+                    try (InputStream in = zip.getInputStream(ze)) {
+                        raw = readAllStream(in);
+                    }
+                    String text = new String(raw, StandardCharsets.UTF_8);
+                    String fileName = name.substring("data/minecraft/enchantment/".length());
+                    check(
+                        VirtualPackV2.isSafeVanillaServerData(name, raw),
+                        "version-agnostic check accepts vanilla " + mcLabel + " enchantment: " + fileName
+                    );
+                    entries.add(entry(name, text));
+                    names.add(fileName);
+                }
+            }
+        }
+        checkEq(expectedCount, entries.size(), "vanilla " + mcLabel + " enchantment count");
+        VfsSection vfs = buildVfs(entries.toArray(new RawEntry[0]));
+        VirtualPackV2 vpTarget = new VirtualPackV2(targetVersion);
+        vpTarget.mountSlot(0, vfs.vfs, vfs.arena);
+        VirtualPackV2 vpOther = new VirtualPackV2(otherVersion);
+        vpOther.mountSlot(0, vfs.vfs, vfs.arena);
+        for (int i = 0; i < names.size(); i++) {
+            String fileName = names.get(i);
+            check(
+                vpTarget.resourceExists(true, "minecraft", "enchantment/" + fileName),
+                "target " + mcLabel + " accepts vanilla enchantment: " + fileName
+            );
+        }
+        check(
+            !vpOther.resourceExists(true, "minecraft", "enchantment/" + expectedRejectedOnOther),
+            "other version rejects incompatible vanilla " + mcLabel + " enchantment: " + expectedRejectedOnOther
+        );
+        System.out.println("[VirtualPackV2Test] vanilla " + mcLabel + " enchantments: " + names.size() + "/" + expectedCount + " accepted");
+    }
+
+    private static Path locatePrismDir() {
+        String env = System.getenv("MARROW_PRISM_DIR");
+        if (env != null && !env.trim().isEmpty()) {
+            Path p = Paths.get(env.trim());
+            if (Files.isDirectory(p)) {
+                return p;
+            }
+        }
+        String appData = System.getenv("APPDATA");
+        if (appData != null && !appData.trim().isEmpty()) {
+            Path p = Paths.get(appData.trim(), "PrismLauncher");
+            if (Files.isDirectory(p)) {
+                return p;
+            }
+        }
+        String home = System.getenv("HOME");
+        if (home != null && !home.trim().isEmpty()) {
+            Path h = Paths.get(home.trim());
+            Path linux = h.resolve(".local").resolve("share").resolve("PrismLauncher");
+            if (Files.isDirectory(linux)) {
+                return linux;
+            }
+            Path mac = h.resolve("Library").resolve("Application Support").resolve("PrismLauncher");
+            if (Files.isDirectory(mac)) {
+                return mac;
+            }
+        }
+        return null;
     }
 
     private static byte[] buildMinimalMcnt(String... itemIds) {
