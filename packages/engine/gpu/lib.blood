@@ -1437,6 +1437,7 @@ pub fn MeshRenderer.upload_mesh_with_meta(
         mr.meta.push(info)
         next
     }
+    mesh_clear_slot_texture(mut mr, slot.to_u64())
     mr.live_count += 1u32
     slot + 1u32
 }
@@ -1476,6 +1477,7 @@ pub fn MeshRenderer.unregister_mesh(mut mr: MeshRenderer, mesh_id: u32) -> bool 
     gl_api.GlDispatch.delete_buffer(m.idx_ebo)
     mr.meshes[idx] = empty_gpu_mesh()
     mr.meta[idx] = empty_mesh_slot_info()
+    mesh_clear_slot_texture(mut mr, idx)
     mr.free_slots.push(idx.to_u32())
     if mr.live_count > 0u32 {
         mr.live_count -= 1u32
@@ -1501,6 +1503,158 @@ pub fn MeshRenderer.unregister_mod_meshes(
         i += 1u64
     }
     removed
+}
+
+/// Allocates and uploads an owned `GL_RGBA8` 2D texture from tightly packed row-major
+/// top-down `rgba` pixels (no vertical flip; row `0` maps to `v = 0.0`).
+/// Validates `1 <= width <= BATCH3D_TEX_MAX_DIM`, `1 <= height <= BATCH3D_TEX_MAX_DIM`,
+/// exact `rgba.len() == width * height * 4`, and `live_tex_count < BATCH3D_MAX_TEXTURES`.
+/// `flags` bit `0` selects `GL_LINEAR` (else `GL_NEAREST`) and bit `1` selects
+/// `GL_REPEAT` (else `GL_CLAMP_TO_EDGE`). Recycles freed slots from `delete_texture`.
+/// Returns a 1-based `tex_id`, or `0` on invalid input, capacity overflow, or GL failure.
+pub fn MeshRenderer.upload_texture_rgba8(
+    mut mr: MeshRenderer,
+    width: u32,
+    height: u32,
+    rgba: [u8],
+    flags: u32,
+) -> u32 needs { gl_api.GlDispatch } {
+    if !mr.ready || !gl_api.GlDispatch.ready() {
+        return 0u32
+    }
+    let .Some(need) = batch3d_rgba8_byte_len(width, height) else {
+        return 0u32
+    }
+    if rgba.len() != need || mr.live_tex_count >= BATCH3D_MAX_TEXTURES {
+        return 0u32
+    }
+    let recycled: u32 = std.u32.MAX
+    while mr.tex_free_slots.len() > 0u64 {
+        let cand: u32 = try { mr.tex_free_slots.pop()? } catch { std.NotFound { .. } => std.u32.MAX }
+        if cand != std.u32.MAX && cand.to_u64() < mr.textures.len() && !mr.textures[cand.to_u64()].alive {
+            recycled = cand
+            break
+        }
+    }
+    if recycled == std.u32.MAX && mr.textures.len() >= BATCH3D_MAX_TEXTURES.to_u64() {
+        return 0u32
+    }
+    let norm_flags: u32 = flags & BATCH3D_TEX_FLAG_MASK
+    let linear: bool = (norm_flags & BATCH3D_TEX_FLAG_LINEAR) != 0u32
+    let repeat: bool = (norm_flags & BATCH3D_TEX_FLAG_REPEAT) != 0u32
+    let gl_tex: u32 = upload_rgba8(width, height, linear, repeat, rgba)
+    if gl_tex == 0u32 {
+        if recycled != std.u32.MAX {
+            mr.tex_free_slots.push(recycled)
+        }
+        return 0u32
+    }
+    let info: GpuTextureInfo = GpuTextureInfo {
+        gl_tex: gl_tex,
+        width: width,
+        height: height,
+        flags: norm_flags,
+        alive: true,
+    }
+    let slot: u32 = if recycled != std.u32.MAX {
+        mr.textures[recycled.to_u64()] = info
+        recycled
+    } else {
+        let next: u32 = mr.textures.len().to_u32()
+        mr.textures.push(info)
+        next
+    }
+    mr.live_tex_count += 1u32
+    slot + 1u32
+}
+
+/// Replaces the pixels (and, when changed, dimensions or sampler flags) of a live
+/// 1-based `tex_id`. When dimensions and canonical flags match, uploads in place via
+/// `upload_tex2d` without reallocating the GL handle; otherwise allocates the new
+/// texture first so the previous texture remains intact on allocation failure.
+/// Returns `false` on invalid input, missing `tex_id`, unready GL, or allocation failure.
+pub fn MeshRenderer.update_texture_rgba8(
+    mut mr: MeshRenderer,
+    tex_id: u32,
+    width: u32,
+    height: u32,
+    rgba: [u8],
+    flags: u32,
+) -> bool needs { gl_api.GlDispatch } {
+    if !mr.ready || !gl_api.GlDispatch.ready() || tex_id == 0u32 {
+        return false
+    }
+    let idx: u64 = (tex_id - 1u32).to_u64()
+    if !tex_slot_is_alive(mr, idx) {
+        return false
+    }
+    let .Some(need) = batch3d_rgba8_byte_len(width, height) else {
+        return false
+    }
+    if rgba.len() != need {
+        return false
+    }
+    let norm_flags: u32 = flags & BATCH3D_TEX_FLAG_MASK
+    let cur: GpuTextureInfo = mr.textures[idx]
+    if cur.width == width && cur.height == height && cur.flags == norm_flags {
+        gl_api.GlDispatch.upload_tex2d(cur.gl_tex, width.to_i32(), height.to_i32(), GL_RGBA, GL_UNSIGNED_BYTE, rgba)
+        return true
+    }
+    let linear: bool = (norm_flags & BATCH3D_TEX_FLAG_LINEAR) != 0u32
+    let repeat: bool = (norm_flags & BATCH3D_TEX_FLAG_REPEAT) != 0u32
+    let new_gl: u32 = upload_rgba8(width, height, linear, repeat, rgba)
+    if new_gl == 0u32 {
+        return false
+    }
+    gl_api.GlDispatch.delete_tex2d(cur.gl_tex)
+    mr.textures[idx] = GpuTextureInfo {
+        gl_tex: new_gl,
+        width: width,
+        height: height,
+        flags: norm_flags,
+        alive: true,
+    }
+    true
+}
+
+/// Deletes the live 1-based `tex_id`, releases its GL texture handle, recycles its
+/// slot, and detaches every mesh referencing `tex_id` back to `0`. Idempotent:
+/// returns `false` without issuing double-deletes when absent or already deleted.
+pub fn MeshRenderer.delete_texture(mut mr: MeshRenderer, tex_id: u32) -> bool needs { gl_api.GlDispatch } {
+    if tex_id == 0u32 {
+        return false
+    }
+    let idx: u64 = (tex_id - 1u32).to_u64()
+    if !tex_slot_is_alive(mr, idx) {
+        return false
+    }
+    let gl_tex: u32 = mr.textures[idx].gl_tex
+    gl_api.GlDispatch.delete_tex2d(gl_tex)
+    mr.textures[idx] = empty_gpu_texture_info()
+    mr.tex_free_slots.push(idx.to_u32())
+    if mr.live_tex_count > 0u32 {
+        mr.live_tex_count -= 1u32
+    }
+    mesh_detach_texture_refs(mut mr, tex_id)
+    true
+}
+
+/// Deletes every live custom 2D texture owned by `mr` and resets all per-mesh texture
+/// bindings back to `0`. Safe to call repeatedly.
+pub fn MeshRenderer.delete_all_textures(mut mr: MeshRenderer) needs { gl_api.GlDispatch } {
+    let i: u64 = 0u64
+    let n: u64 = mr.textures.len()
+    while i < n {
+        let info: GpuTextureInfo = mr.textures[i]
+        if info.alive && info.gl_tex != 0u32 {
+            gl_api.GlDispatch.delete_tex2d(info.gl_tex)
+        }
+        i += 1u64
+    }
+    mr.textures.clear()
+    mr.tex_free_slots.clear()
+    mr.live_tex_count = 0u32
+    mr.mesh_tex_ids.clear()
 }
 
 /// Uploads up to `BONE_PALETTE_BYTES` (`12,288 B`, `256` affine `mat3x4` bones)
@@ -1537,6 +1691,7 @@ priv fn draw_mesh_groups(
                 let byte_len: u64 = g.instance_count.to_u64() * MESH_INSTANCE_BYTES
                 if m.vao != 0u32 && m.idx_count > 0u32 && g.byte_offset <= total_len && byte_len <= total_len - g.byte_offset {
                     let slice: [u8] = all_bytes[g.byte_offset .. g.byte_offset + byte_len]
+                    let bind_tex: u32 = mesh_resolve_atlas_tex(mr, g.mesh_id, atlas_tex)
                     gl_api.GlDispatch.draw_meshes_instanced(
                         mr.prog,
                         m.vao,
@@ -1546,7 +1701,7 @@ priv fn draw_mesh_groups(
                         g.instance_count,
                         ubo_buf,
                         bone_buf,
-                        atlas_tex,
+                        bind_tex,
                         mat_lut_tex,
                         lightmap_tex,
                     )
@@ -1588,8 +1743,8 @@ pub fn MeshRenderer.flush(
     mr.batch.clear()
 }
 
-/// Releases all OpenGL objects owned by `mr` (including every uploaded mesh)
-/// and clears queued instances. Safe to call multiple times or when uninitialized.
+/// Releases all OpenGL objects owned by `mr` (including every uploaded mesh and
+/// custom 2D texture) and clears queued instances. Safe to call repeatedly.
 pub fn MeshRenderer.destroy(mut mr: MeshRenderer) needs { gl_api.GlDispatch } {
     let i: u64 = 0u64
     let n: u64 = mr.meshes.len()
@@ -1606,6 +1761,7 @@ pub fn MeshRenderer.destroy(mut mr: MeshRenderer) needs { gl_api.GlDispatch } {
     mr.meta.clear()
     mr.free_slots.clear()
     mr.live_count = 0u32
+    mr.delete_all_textures()
     gl_api.GlDispatch.delete_buffer(mr.inst_vbo)
     mr.inst_vbo = 0u32
     gl_api.GlDispatch.delete_buffer(mr.bone_ubo)
@@ -2134,6 +2290,54 @@ pub fn Batch3D.unregister_mod_meshes(
     removed
 }
 
+/// Allocates and uploads an owned `GL_RGBA8` 2D texture from tightly packed row-major
+/// top-down `rgba` pixels (no vertical flip; row `0` maps to `v = 0.0`).
+/// Validates `1 <= width <= BATCH3D_TEX_MAX_DIM`, `1 <= height <= BATCH3D_TEX_MAX_DIM`,
+/// exact `rgba.len() == width * height * 4`, and `live_texture_count < BATCH3D_MAX_TEXTURES`.
+/// `flags` bit `0` selects `GL_LINEAR` (else `GL_NEAREST`) and bit `1` selects
+/// `GL_REPEAT` (else `GL_CLAMP_TO_EDGE`). Returns a 1-based `tex_id`, or `0` on failure.
+pub fn Batch3D.texture_upload_rgba8(
+    mut b: Batch3D,
+    width: u32,
+    height: u32,
+    rgba: [u8],
+    flags: u32,
+) -> u32 needs { gl_api.GlDispatch } {
+    if !b.ready {
+        return 0u32
+    }
+    b.meshes.upload_texture_rgba8(width, height, rgba, flags)
+}
+
+/// Replaces the pixels (and, when changed, dimensions or sampler flags) of a live
+/// 1-based `tex_id` owned by `b`. Returns `false` on invalid input, missing `tex_id`,
+/// unready renderer, or allocation failure (preserving the prior texture on failure).
+pub fn Batch3D.texture_update_rgba8(
+    mut b: Batch3D,
+    tex_id: u32,
+    width: u32,
+    height: u32,
+    rgba: [u8],
+    flags: u32,
+) -> bool needs { gl_api.GlDispatch } {
+    if !b.ready {
+        return false
+    }
+    b.meshes.update_texture_rgba8(tex_id, width, height, rgba, flags)
+}
+
+/// Deletes a live 1-based `tex_id` owned by `b`, freeing its GL handle and detaching
+/// every mesh bound to it back to `0`. Idempotent; returns `false` when absent.
+pub fn Batch3D.texture_delete(mut b: Batch3D, tex_id: u32) -> bool needs { gl_api.GlDispatch } {
+    b.meshes.delete_texture(tex_id)
+}
+
+/// Deletes every live custom 2D texture owned by `b` and resets all per-mesh texture
+/// bindings back to `0`. Safe to call repeatedly.
+pub fn Batch3D.texture_delete_all(mut b: Batch3D) needs { gl_api.GlDispatch } {
+    b.meshes.delete_all_textures()
+}
+
 /// Uploads up to `BONE_PALETTE_BYTES` (`12,288 B`, `256` affine `mat3x4` bones) into
 /// `b.meshes.bone_ubo` while preserving caller GL state.
 pub fn Batch3D.upload_bones(b: Batch3D, bone_bytes: [u8]) needs { gl_api.GlDispatch } {
@@ -2273,6 +2477,7 @@ priv fn batch3d_draw_opaque_pass(
                 let byte_len: u64 = g.instance_count.to_u64() * MESH_INSTANCE_BYTES
                 if m.vao != 0u32 && m.idx_count > 0u32 && g.byte_offset <= total_len && byte_len <= total_len - g.byte_offset {
                     let slice: [u8] = all_bytes[g.byte_offset .. g.byte_offset + byte_len]
+                    let bind_tex: u32 = mesh_resolve_atlas_tex(b.meshes, g.mesh_id, target.atlas_tex)
                     gl_api.GlDispatch.draw_meshes_instanced(
                         b.meshes.prog,
                         m.vao,
@@ -2282,7 +2487,7 @@ priv fn batch3d_draw_opaque_pass(
                         g.instance_count,
                         target.ubo_buf,
                         bone_buf,
-                        target.atlas_tex,
+                        bind_tex,
                         target.mat_lut_tex,
                         target.lightmap_tex,
                     )
@@ -2331,7 +2536,6 @@ priv fn batch3d_draw_translucent_pass(
     if bone_buf != 0u32 {
         gl_api.GlDispatch.bind_ubo_base(BONE_PALETTE_UBO_SLOT, bone_buf, 0u64, 0u64)
     }
-    gl_api.GlDispatch.bind_tex2d(0u32, target.atlas_tex)
     gl_api.GlDispatch.bind_tex2d(1u32, target.mat_lut_tex)
     gl_api.GlDispatch.bind_tex2d(2u32, target.lightmap_tex)
     gl_api.GlDispatch.bind_tex2d(3u32, depth_bind_tex)
@@ -2340,6 +2544,8 @@ priv fn batch3d_draw_translucent_pass(
     let total_len: u64 = packed.len()
     let mesh_len: u64 = b.meshes.meshes.len()
     let cur_blend: u8 = 0u8
+    let cur_tex: u32 = target.atlas_tex
+    let tex_bound: bool = false
     let drawn_inst: u32 = 0u32
     let draws: u32 = 0u32
     let i: u64 = 0u64
@@ -2374,6 +2580,12 @@ priv fn batch3d_draw_translucent_pass(
                         }
                         cur_blend = blend
                     }
+                    let want_tex: u32 = mesh_resolve_atlas_tex(b.meshes, mid, target.atlas_tex)
+                    if !tex_bound || want_tex != cur_tex {
+                        gl_api.GlDispatch.bind_tex2d(0u32, want_tex)
+                        cur_tex = want_tex
+                        tex_bound = true
+                    }
                     gl_api.GlDispatch.update_buffer(
                         b.meshes.inst_vbo,
                         GL_ARRAY_BUFFER,
@@ -2401,6 +2613,9 @@ priv fn batch3d_draw_translucent_pass(
     }
     if hw_depth {
         gl_api.GlDispatch.set_depth_state(1i32, 1i32)
+    }
+    if tex_bound && cur_tex != target.atlas_tex {
+        gl_api.GlDispatch.bind_tex2d(0u32, target.atlas_tex)
     }
     gl_api.GlDispatch.bind_tex2d(3u32, 0u32)
     gl_api.GlDispatch.set_blend(0i32, gl_api.GL_ONE, gl_api.GL_ZERO, gl_api.GL_ONE, gl_api.GL_ZERO)
@@ -2722,8 +2937,8 @@ pub fn Batch3D.flush(mut b: Batch3D, target: Batch3DTarget) -> Batch3DStats need
     stats
 }
 
-/// Releases every OpenGL object owned by `b` (meshes, beams, particles, translucent
-/// shader program, wrapper FBO, and depth snapshot FBO/texture) without touching
+/// Releases every OpenGL object owned by `b` (meshes, custom 2D textures, beams,
+/// particles, translucent shader program, wrapper FBO, and depth snapshot) without touching
 /// host-owned `wrap_color` or `wrap_depth`. Clears all queued and sorted buffers.
 /// Idempotent: safe to call repeatedly or on an uninitialized `Batch3D`.
 pub fn Batch3D.destroy(mut b: Batch3D) needs { gl_api.GlDispatch } {
