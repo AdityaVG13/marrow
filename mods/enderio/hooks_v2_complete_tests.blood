@@ -396,6 +396,7 @@ test "hv2_full_live_vertical_slice_and_save_roundtrip" {
     assert drops_after > drops_before
 
     // Staff of Travelling aimed at TravelAnchor at (1, 64, 15) from (1.5, 63.0, 3.0) facing +Z (yaw 0, pitch 0).
+    let _: u32 = hv2_equip_staff_with_fe(s, HV2_PID, 0u16, 50_000i64, false)
     marrow.sim_set_camera_pose(s, hv2_cam(0i32, 1.5f64, 63.0f64, 3.0f64, 0.0f32, 0.0f32))
     marrow.sim_set_event_context(
         s,
@@ -1657,7 +1658,7 @@ test "hv2_client_tick_polls_toggle_magnet_and_travel_staff_keybinds" {
     marrow.sim_set_key(s, EIO_KEY_TRAVEL_STAFF, false)
     provide { marrow.SimHostV2(s) } { let _ = on_client_tick() }
 
-    // With charged StaffOfTravelling, rising edge of V teleports to the aimed TravelAnchor.
+    // Non-staff item in slot 0 is still ignored even when cached StaffState holds energy.
     let h0: u64 = hv2_read_box_handle(s)
     match std.hot.try_box_claim<EhkLiveBox>(h0) {
         .Claimed { value } => {
@@ -1668,6 +1669,13 @@ test "hv2_client_tick_polls_toggle_magnet_and_travel_staff_keybinds" {
         },
         _ => { assert false; return },
     }
+    marrow.sim_set_key(s, EIO_KEY_TRAVEL_STAFF, true)
+    provide { marrow.SimHostV2(s) } { assert !on_client_tick() }
+    marrow.sim_set_key(s, EIO_KEY_TRAVEL_STAFF, false)
+    provide { marrow.SimHostV2(s) } { let _ = on_client_tick() }
+
+    // With charged StaffOfTravelling in slot 0, rising edge of V teleports to the aimed TravelAnchor.
+    let _: u32 = hv2_equip_staff_with_fe(s, 1u32, 0u16, 50_000i64, false)
     marrow.sim_set_key(s, EIO_KEY_TRAVEL_STAFF, true)
     provide { marrow.SimHostV2(s) } {
         assert on_client_tick()
@@ -1720,10 +1728,26 @@ test "hv2_promoted_11_extended_machines_lifecycle_and_save" {
         _ => { assert false; return },
     }
 
-    // Install capacitors via right-click on Vat, SoulEngine, and FarmingStation.
+    // Install capacitors via right-click on Vat, SoulEngine, and FarmingStation (consuming from main hand).
+    let k_oct_cap: resource.ResourceKey = resource.key_from_bits(content.id_hash_full("enderio:octadic_capacitor"))
+    let k_bas_cap: resource.ResourceKey = resource.key_from_bits(content.id_hash_full("enderio:basic_capacitor"))
+    provide { marrow.SimHostV2(s) } {
+        assert marrow.WorldWrite.set_player_slot(HV2_PID, 0u16, marrow.StackHandle { key: k_oct_cap, amount: 1i64, aux_val: 0u64 })
+    }
     assert hv2_interact(s, 0i32, 64i32, 0i32, "enderio:octadic_capacitor", FACE_UP, 0u32)
+    provide { marrow.SimHostV2(s) } {
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(HV2_PID, 0u16))
+        assert marrow.WorldWrite.set_player_slot(HV2_PID, 0u16, marrow.StackHandle { key: k_bas_cap, amount: 1i64, aux_val: 0u64 })
+    }
     assert hv2_interact(s, 2i32, 64i32, 0i32, "enderio:basic_capacitor", FACE_UP, 0u32)
+    provide { marrow.SimHostV2(s) } {
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(HV2_PID, 0u16))
+        assert marrow.WorldWrite.set_player_slot(HV2_PID, 0u16, marrow.StackHandle { key: k_oct_cap, amount: 1i64, aux_val: 0u64 })
+    }
     assert hv2_interact(s, 18i32, 64i32, 0i32, "enderio:octadic_capacitor", FACE_UP, 0u32)
+    provide { marrow.SimHostV2(s) } {
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(HV2_PID, 0u16))
+    }
 
     // Bind Blaze soul vial to SoulEngine and load Vat + SoulEngine + WirelessCharger inputs.
     let blaze_meta: u32 = 0u32
@@ -1886,3 +1910,932 @@ test "hv2_promoted_11_extended_machines_lifecycle_and_save" {
     }
     provide { marrow.SimHostV2(s2) } { on_shutdown() }
 }
+
+priv fn hv2_interact_hand(
+    s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    x: i32,
+    y: i32,
+    z: i32,
+    item_id: str,
+    face: u8,
+    hand: u8,
+    flags: u32,
+) -> bool {
+    let ih: u64 = if item_id.len() > 0u64 { content.id_hash_full(item_id) } else { 0u64 }
+    let ev: marrow.EventContext = hv2_ev(HV2_HOOK_INTERACT, 0i32, x, y, z, face, HV2_PID, 0u64, ih, 0u32, flags)
+    ev.hand = hand
+    marrow.sim_set_event_context(s, ev)
+    let ok: bool = provide { marrow.SimHostV2(s) } { on_block_interact() }
+    marrow.sim_set_event_context(s, marrow.event_context_empty())
+    ok
+}
+
+priv fn hv2_reject_slots_enabled(flag: std.sync.Shared<std.sync.Mutex<bool>>) -> bool {
+    std.sync.Shared.with_mutex<bool, bool>(flag, |mut v: bool| -> bool { v })
+}
+
+priv layer Hv2RejectSlotWrite(
+    s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    reject: std.sync.Shared<std.sync.Mutex<bool>>,
+): marrow.WorldWrite {
+    fn set_block(dim: i32, x: i32, y: i32, z: i32, state_id: u32) {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.set_block(dim, x, y, z, state_id) }
+    }
+    fn fill_box(dim: i32, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, state_id: u32) {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.fill_box(dim, x0, y0, z0, x1, y1, z1, state_id) }
+    }
+    fn spawn_entity(def_id: u32, dim: i32, pos: marrow.Vec3d, half_w: f32, height: f32, max_hp: f32) -> ai.EntityId {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.spawn_entity(def_id, dim, pos, half_w, height, max_hp) }
+    }
+    fn apply_damage(target: ai.EntityId, damage_type: u64, amount: f32, attacker: ai.EntityId) -> marrow.DamageEvent {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.apply_damage(target, damage_type, amount, attacker) }
+    }
+    fn play_sound(sound_hash: u64, voice_id: u64, dim: i32, pos: marrow.Vec3d, volume: f32, pitch: f32, flags: u16) {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.play_sound(sound_hash, voice_id, dim, pos, volume, pitch, flags) }
+    }
+    fn set_player_slot(player_id: u32, slot: u16, stack: marrow.StackHandle) -> bool {
+        if hv2_reject_slots_enabled(reject) {
+            return false
+        }
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.set_player_slot(player_id, slot, stack) }
+    }
+    fn set_carried(player_id: u32, stack: marrow.StackHandle) -> bool {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.set_carried(player_id, stack) }
+    }
+    fn drop_item(dim: i32, pos: marrow.Vec3d, stack: resource.ResourceStack) -> ai.EntityId {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.drop_item(dim, pos, stack) }
+    }
+    fn storage_transfer(
+        dim: i32,
+        x: i32,
+        y: i32,
+        z: i32,
+        face: u8,
+        key: resource.ResourceKey,
+        signed_delta: i64,
+        simulate: bool,
+    ) -> marrow.TransferResult {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.storage_transfer(dim, x, y, z, face, key, signed_delta, simulate) }
+    }
+    fn mark_section_dirty(dim: i32, sx: i32, sy: i32, sz: i32) {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.mark_section_dirty(dim, sx, sy, sz) }
+    }
+    fn open_screen(player_id: u32, screen_id: u16, dim: i32, x: i32, y: i32, z: i32) -> bool {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.open_screen(player_id, screen_id, dim, x, y, z) }
+    }
+    fn port_register(dim: i32, x: i32, y: i32, z: i32, face: u8, domain: u8, access: u8, capacity: i64) -> bool {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.port_register(dim, x, y, z, face, domain, access, capacity) }
+    }
+    fn port_unregister(dim: i32, x: i32, y: i32, z: i32, face: u8, domain: u8) -> bool {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.port_unregister(dim, x, y, z, face, domain) }
+    }
+    fn port_insert(
+        dim: i32,
+        x: i32,
+        y: i32,
+        z: i32,
+        face: u8,
+        domain: u8,
+        resource_hash: u64,
+        meta_id: u32,
+        amount: i64,
+        simulate: bool,
+    ) -> i64 {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.port_insert(dim, x, y, z, face, domain, resource_hash, meta_id, amount, simulate) }
+    }
+    fn port_extract(
+        dim: i32,
+        x: i32,
+        y: i32,
+        z: i32,
+        face: u8,
+        domain: u8,
+        resource_hash: u64,
+        meta_id: u32,
+        max_amount: i64,
+        simulate: bool,
+    ) -> i64 {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.port_extract(dim, x, y, z, face, domain, resource_hash, meta_id, max_amount, simulate) }
+    }
+    fn port_transfer(
+        src_dim: i32,
+        sx: i32,
+        sy: i32,
+        sz: i32,
+        sface: u8,
+        dst_dim: i32,
+        dx: i32,
+        dy: i32,
+        dz: i32,
+        dface: u8,
+        domain: u8,
+        resource_hash: u64,
+        meta_id: u32,
+        max_amount: i64,
+    ) -> i64 {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.port_transfer(src_dim, sx, sy, sz, sface, dst_dim, dx, dy, dz, dface, domain, resource_hash, meta_id, max_amount) }
+    }
+    fn player_effect(
+        player_entity_id: u64,
+        effect_hash: u64,
+        duration_ticks: i32,
+        amplifier: u8,
+        ambient: bool,
+        show_particles: bool,
+    ) -> bool {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.player_effect(player_entity_id, effect_hash, duration_ticks, amplifier, ambient, show_particles) }
+    }
+    fn port_sync_state(
+        dim: i32,
+        x: i32,
+        y: i32,
+        z: i32,
+        face: u8,
+        domain: u8,
+        resource_hash: u64,
+        meta_id: u32,
+        amount: i64,
+    ) -> bool {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.port_sync_state(dim, x, y, z, face, domain, resource_hash, meta_id, amount) }
+    }
+    fn close_screen() -> bool {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.close_screen() }
+    }
+}
+
+priv fn hv2_farm_seed_total(fm: EhkFarmingStation) -> i64 {
+    let sum: i64 = 0i64
+    let i: u64 = 0u64
+    while i < EHK_FARM_SEEDS {
+        if !storage.SlotStack.is_empty(fm.seeds[i]) {
+            sum += fm.seeds[i].count.to_i64()
+        }
+        i += 1u64
+    }
+    sum
+}
+
+priv fn hv2_equip_staff_with_fe(
+    s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    pid: u32,
+    slot: u16,
+    fe: i64,
+    packed_key: bool,
+) -> u32 {
+    let h0: u64 = hv2_read_box_handle(s)
+    let mid: u32 = 0u32
+    match std.hot.try_box_claim<EhkLiveBox>(h0) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            let .Some(m) = eio_intern_energy_meta(mut bv.live.host.components, fe) else {
+                let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h0, move bv)
+                assert false
+                return 0u32
+            }
+            mid = m
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h0, move bv)
+        },
+        _ => { assert false; return 0u32 },
+    }
+    let key: resource.ResourceKey = if packed_key {
+        resource.key_with_meta(eio_item_key(ID_ITEM_STAFF_OF_TRAVELLING), mid)
+    } else {
+        resource.key_from_bits(content.id_hash_full("enderio:staff_of_travelling"))
+    }
+    provide { marrow.SimHostV2(s) } {
+        assert marrow.WorldWrite.set_player_slot(pid, slot, marrow.StackHandle {
+            key: key,
+            amount: 1i64,
+            aux_val: mid.to_u64(),
+        })
+    }
+    mid
+}
+
+test "hv2_ext_right_click_capacitor_debits_hand_and_prevents_dupe" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    marrow.sim_set_active_mod_slot(s, HV2_SLOT_EIO)
+    let _ = marrow.sim_add_player(s, HV2_PID, 0i32, marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 })
+    provide { marrow.SimHostV2(s) } { on_init() }
+
+    assert hv2_place(s, 0i32, 64i32, 0i32, "enderio:vat")
+    assert hv2_place(s, 2i32, 64i32, 0i32, "enderio:soul_engine")
+    assert hv2_place(s, 4i32, 64i32, 0i32, "enderio:drain")
+    assert hv2_place(s, 6i32, 64i32, 0i32, "enderio:niard")
+    assert hv2_place(s, 8i32, 64i32, 0i32, "enderio:farming_station")
+
+    let k_basic: resource.ResourceKey = resource.key_from_bits(content.id_hash_full("enderio:basic_capacitor"))
+    let k_dbl: resource.ResourceKey = resource.key_from_bits(content.id_hash_full("enderio:double_layer_capacitor"))
+    let k_oct: resource.ResourceKey = resource.key_from_bits(content.id_hash_full("enderio:octadic_capacitor"))
+
+    // 1. Empty main hand: every machine rejects a capacitor event hash with zero drops.
+    // Place decoy capacitors in slot 1 and slot 9 to verify non-hand slots are untouched.
+    provide { marrow.SimHostV2(s) } {
+        assert marrow.WorldWrite.set_player_slot(HV2_PID, 1u16, marrow.StackHandle { key: k_basic, amount: 1i64, aux_val: 0u64 })
+        assert marrow.WorldWrite.set_player_slot(HV2_PID, 9u16, marrow.StackHandle { key: k_basic, amount: 1i64, aux_val: 0u64 })
+    }
+    hv2_clear_drops(s)
+    assert !hv2_interact(s, 0i32, 64i32, 0i32, "enderio:basic_capacitor", FACE_UP, 0u32)
+    assert !hv2_interact(s, 2i32, 64i32, 0i32, "enderio:basic_capacitor", FACE_UP, 0u32)
+    assert !hv2_interact(s, 4i32, 64i32, 0i32, "enderio:basic_capacitor", FACE_UP, 0u32)
+    assert !hv2_interact(s, 6i32, 64i32, 0i32, "enderio:basic_capacitor", FACE_UP, 0u32)
+    assert !hv2_interact(s, 8i32, 64i32, 0i32, "enderio:basic_capacitor", FACE_UP, 0u32)
+    assert hv2_drop_count(s) == 0u64
+    provide { marrow.SimHostV2(s) } {
+        assert marrow.WorldRead.player_slot_get(HV2_PID, 1u16).amount == 1i64
+        assert marrow.WorldRead.player_slot_get(HV2_PID, 9u16).amount == 1i64
+    }
+
+    // 2. Wrong tier in main hand: basic held, octadic claimed -> rejected, slot unchanged.
+    provide { marrow.SimHostV2(s) } {
+        assert marrow.WorldWrite.set_player_slot(HV2_PID, 0u16, marrow.StackHandle { key: k_basic, amount: 1i64, aux_val: 0u64 })
+    }
+    assert !hv2_interact(s, 0i32, 64i32, 0i32, "enderio:octadic_capacitor", FACE_UP, 0u32)
+    provide { marrow.SimHostV2(s) } {
+        assert marrow.WorldRead.player_slot_get(HV2_PID, 0u16).amount == 1i64
+    }
+
+    // 3. Right-click Vat twice with 1 basic capacitor: first consumes and installs, second rejects with 0 drops.
+    assert hv2_interact(s, 0i32, 64i32, 0i32, "enderio:basic_capacitor", FACE_UP, 0u32)
+    provide { marrow.SimHostV2(s) } {
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(HV2_PID, 0u16))
+    }
+    assert !hv2_interact(s, 0i32, 64i32, 0i32, "enderio:basic_capacitor", FACE_UP, 0u32)
+    assert hv2_drop_count(s) == 0u64
+
+    // 4. Stack of 2 double-layer capacitors: consumes 1, leaves 1, installs double-layer, drops 1 basic.
+    provide { marrow.SimHostV2(s) } {
+        assert marrow.WorldWrite.set_player_slot(HV2_PID, 0u16, marrow.StackHandle { key: k_dbl, amount: 2i64, aux_val: 0u64 })
+    }
+    assert hv2_interact(s, 0i32, 64i32, 0i32, "enderio:double_layer_capacitor", FACE_UP, 0u32)
+    provide { marrow.SimHostV2(s) } {
+        assert marrow.WorldRead.player_slot_get(HV2_PID, 0u16).amount == 1i64
+    }
+    assert hv2_drop_count(s) == 1u64
+
+    // 5. Rejected set_player_slot aborts before replacing capacitor or dropping the old one.
+    provide { marrow.SimHostV2(s) } {
+        assert marrow.WorldWrite.set_player_slot(HV2_PID, 0u16, marrow.StackHandle { key: k_oct, amount: 1i64, aux_val: 0u64 })
+    }
+    hv2_clear_drops(s)
+    let rej: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(true)
+    defer std.sync.Shared.release_mutex<bool>(move rej)
+    marrow.sim_set_event_context(
+        s,
+        hv2_ev(HV2_HOOK_INTERACT, 0i32, 0i32, 64i32, 0i32, FACE_UP, HV2_PID, 0u64, k_oct.bits, 0u32, 0u32),
+    )
+    let rej_ok: bool = provide { marrow.SimHostV2(s) } {
+        provide { Hv2RejectSlotWrite(s, rej) } { on_block_interact() }
+    }
+    marrow.sim_set_event_context(s, marrow.event_context_empty())
+    assert !rej_ok
+    assert hv2_drop_count(s) == 0u64
+    provide { marrow.SimHostV2(s) } {
+        assert marrow.WorldRead.player_slot_get(HV2_PID, 0u16).amount == 1i64
+        assert marrow.WorldWrite.set_player_slot(HV2_PID, 0u16, marrow.stack_handle_empty())
+    }
+
+    // 6. Offhand (slot 40) installs on Soul Engine and rejects a second click.
+    provide { marrow.SimHostV2(s) } {
+        assert marrow.WorldWrite.set_player_slot(HV2_PID, 40u16, marrow.StackHandle { key: k_oct, amount: 1i64, aux_val: 0u64 })
+    }
+    assert hv2_interact_hand(s, 2i32, 64i32, 0i32, "enderio:octadic_capacitor", FACE_UP, 1u8, EHK_EV_FLAG_OFFHAND)
+    provide { marrow.SimHostV2(s) } {
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(HV2_PID, 40u16))
+    }
+    assert !hv2_interact_hand(s, 2i32, 64i32, 0i32, "enderio:octadic_capacitor", FACE_UP, 1u8, EHK_EV_FLAG_OFFHAND)
+
+    // 7. Drain, Niard, and Farming Station each consume 1 from main hand and reject replay.
+    let xs: [i32; 3] = [4i32, 6i32, 8i32]
+    let xi: u64 = 0u64
+    while xi < 3u64 {
+        provide { marrow.SimHostV2(s) } {
+            assert marrow.WorldWrite.set_player_slot(HV2_PID, 0u16, marrow.StackHandle { key: k_basic, amount: 1i64, aux_val: 0u64 })
+        }
+        assert hv2_interact(s, xs[xi], 64i32, 0i32, "enderio:basic_capacitor", FACE_UP, 0u32)
+        assert !hv2_interact(s, xs[xi], 64i32, 0i32, "enderio:basic_capacitor", FACE_UP, 0u32)
+        xi += 1u64
+    }
+    assert hv2_drop_count(s) == 0u64
+
+    let h0: u64 = hv2_read_box_handle(s)
+    match std.hot.try_box_claim<EhkLiveBox>(h0) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            assert bv.ext.vats.cap_slot[0u64].kind == .DoubleLayer
+            assert bv.ext.soul_engines[0u64].cap.kind == .Octadic
+            assert bv.ext.drains[0u64].cap.kind == .Basic
+            assert bv.ext.niards[0u64].cap.kind == .Basic
+            assert bv.ext.farms[0u64].cap.kind == .Basic
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h0, move bv)
+        },
+        _ => { assert false; return },
+    }
+    provide { marrow.SimHostV2(s) } { on_shutdown() }
+}
+
+test "hv2_vat_reagent_click_rejected_slot_write_leaves_both_unchanged" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    hv2_set_viewport(s, 1280i32, 720i32)
+    marrow.sim_set_active_mod_slot(s, HV2_SLOT_EIO)
+    let _ = marrow.sim_add_player(s, HV2_PID, 0i32, marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 })
+    provide { marrow.SimHostV2(s) } { on_init() }
+
+    assert hv2_place(s, 0i32, 64i32, 0i32, "enderio:vat")
+    assert hv2_interact(s, 0i32, 64i32, 0i32, "", FACE_UP, 0u32)
+    marrow.sim_advance_frame(s)
+    provide { marrow.SimHostV2(s) } { let _ = on_hud_2d() }
+
+    let sugar_k: resource.ResourceKey = resource.key_from_bits(content.id_hash_full("minecraft:sugar"))
+    let sugar_rk: resource.ResourceKey = resource.key_from_bits(ehk_drop_hash(sugar_k.bits))
+    let flesh_k: resource.ResourceKey = resource.key_from_bits(content.id_hash_full("minecraft:rotten_flesh"))
+    provide { marrow.SimHostV2(s) } {
+        assert marrow.WorldWrite.set_player_slot(HV2_PID, 0u16, marrow.StackHandle { key: sugar_k, amount: 16i64, aux_val: 0u64 })
+    }
+
+    let rej: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(true)
+    defer std.sync.Shared.release_mutex<bool>(move rej)
+
+    // Hotbar slot 0 maps to Vat GUI slot_id = 3 + 27 = 30 ("eio.vat.inv_30").
+    marrow.sim_advance_frame(s)
+    marrow.sim_click(s, "eio.vat.inv_30")
+    provide { marrow.SimHostV2(s) } {
+        provide { Hv2RejectSlotWrite(s, rej) } { let _ = on_hud_2d() }
+    }
+    provide { marrow.SimHostV2(s) } {
+        assert marrow.WorldRead.player_slot_get(HV2_PID, 0u16).amount == 16i64
+    }
+    let h0: u64 = hv2_read_box_handle(s)
+    match std.hot.try_box_claim<EhkLiveBox>(h0) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            assert resource.stack_is_empty(VatPool.get_reagent(bv.ext.vats, 0u64, 0u64))
+            assert resource.stack_is_empty(VatPool.get_reagent(bv.ext.vats, 0u64, 1u64))
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h0, move bv)
+        },
+        _ => { assert false; return },
+    }
+
+    // Allowing the write commits all 16 to reagent slot 0 and clears player slot 0.
+    std.sync.Shared.with_mutex<bool, ()>(rej, |mut v: bool| { v = false })
+    marrow.sim_advance_frame(s)
+    marrow.sim_click(s, "eio.vat.inv_30")
+    provide { marrow.SimHostV2(s) } {
+        provide { Hv2RejectSlotWrite(s, rej) } { let _ = on_hud_2d() }
+    }
+    provide { marrow.SimHostV2(s) } {
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(HV2_PID, 0u16))
+    }
+    match std.hot.try_box_claim<EhkLiveBox>(h0) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            assert VatPool.get_reagent(bv.ext.vats, 0u64, 0u64).amount == 16i64
+            // Fill slot 0 to 60 and put 10 in player slot 0 for a partial transfer test.
+            assert VatPool.insert_reagent(mut bv.ext.vats, 0u64, 0u64, sugar_rk, 44i64, false) == 44i64
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h0, move bv)
+        },
+        _ => { assert false; return },
+    }
+    provide { marrow.SimHostV2(s) } {
+        assert marrow.WorldWrite.set_player_slot(HV2_PID, 0u16, marrow.StackHandle { key: sugar_k, amount: 10i64, aux_val: 0u64 })
+    }
+    std.sync.Shared.with_mutex<bool, ()>(rej, |mut v: bool| { v = true })
+    marrow.sim_advance_frame(s)
+    marrow.sim_click(s, "eio.vat.inv_30")
+    provide { marrow.SimHostV2(s) } {
+        provide { Hv2RejectSlotWrite(s, rej) } { let _ = on_hud_2d() }
+    }
+    provide { marrow.SimHostV2(s) } {
+        assert marrow.WorldRead.player_slot_get(HV2_PID, 0u16).amount == 10i64
+    }
+    match std.hot.try_box_claim<EhkLiveBox>(h0) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            assert VatPool.get_reagent(bv.ext.vats, 0u64, 0u64).amount == 60i64
+            assert resource.stack_is_empty(VatPool.get_reagent(bv.ext.vats, 0u64, 1u64))
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h0, move bv)
+        },
+        _ => { assert false; return },
+    }
+    std.sync.Shared.with_mutex<bool, ()>(rej, |mut v: bool| { v = false })
+    marrow.sim_advance_frame(s)
+    marrow.sim_click(s, "eio.vat.inv_30")
+    provide { marrow.SimHostV2(s) } {
+        provide { Hv2RejectSlotWrite(s, rej) } { let _ = on_hud_2d() }
+    }
+    provide { marrow.SimHostV2(s) } {
+        assert marrow.WorldRead.player_slot_get(HV2_PID, 0u16).amount == 6i64
+        // Fallback to reagent slot 1 when slot 0 is occupied by a different reagent.
+        assert marrow.WorldWrite.set_player_slot(HV2_PID, 0u16, marrow.StackHandle { key: flesh_k, amount: 8i64, aux_val: 0u64 })
+    }
+    match std.hot.try_box_claim<EhkLiveBox>(h0) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            assert VatPool.get_reagent(bv.ext.vats, 0u64, 0u64).amount == 64i64
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h0, move bv)
+        },
+        _ => { assert false; return },
+    }
+    std.sync.Shared.with_mutex<bool, ()>(rej, |mut v: bool| { v = true })
+    marrow.sim_advance_frame(s)
+    marrow.sim_click(s, "eio.vat.inv_30")
+    provide { marrow.SimHostV2(s) } {
+        provide { Hv2RejectSlotWrite(s, rej) } { let _ = on_hud_2d() }
+    }
+    provide { marrow.SimHostV2(s) } {
+        assert marrow.WorldRead.player_slot_get(HV2_PID, 0u16).amount == 8i64
+    }
+    std.sync.Shared.with_mutex<bool, ()>(rej, |mut v: bool| { v = false })
+    marrow.sim_advance_frame(s)
+    marrow.sim_click(s, "eio.vat.inv_30")
+    provide { marrow.SimHostV2(s) } {
+        provide { Hv2RejectSlotWrite(s, rej) } { let _ = on_hud_2d() }
+    }
+    provide { marrow.SimHostV2(s) } {
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(HV2_PID, 0u16))
+    }
+    match std.hot.try_box_claim<EhkLiveBox>(h0) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            assert VatPool.get_reagent(bv.ext.vats, 0u64, 1u64).amount == 8i64
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h0, move bv)
+        },
+        _ => { assert false; return },
+    }
+    provide { marrow.SimHostV2(s) } { on_shutdown() }
+}
+
+test "hv2_farming_station_portbus_items_reclaimed_and_overflow_persisted" {
+    let seed_h: u64 = content.id_hash_full("minecraft:wheat_seeds")
+    let wkey: u64 = ehk_world_blob_key()
+    let ekey: u64 = EIO_SAVE_KEY_EXT_MACHINES
+    let pkey: u64 = EIO_SAVE_KEY_PENDING_RECLAIM
+
+    // 1. Insert 16 seeds through unsided PortBus item port, save, quit, and reload.
+    let s1: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s1)
+    marrow.sim_set_active_mod_slot(s1, HV2_SLOT_EIO)
+    provide { marrow.SimHostV2(s1) } { on_init() }
+    assert hv2_place(s1, 0i32, 64i32, 0i32, "enderio:farming_station")
+    marrow.sim_set_active_mod_slot(s1, HV2_SLOT_RS2)
+    provide { marrow.SimHostV2(s1) } {
+        assert marrow.WorldWrite.port_insert(0i32, 0i32, 64i32, 0i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_ITEM, seed_h, 0u32, 16i64, false) == 16i64
+    }
+    marrow.sim_set_active_mod_slot(s1, HV2_SLOT_EIO)
+    provide { marrow.SimHostV2(s1) } {
+        assert on_world_save()
+        on_shutdown()
+    }
+    let .Some(wb1) = hv2_read_save_blob(s1, wkey) else { assert false; return }
+    let .Some(eb1) = hv2_read_save_blob(s1, ekey) else { assert false; return }
+    let pb1_opt: Option<Vec<u8>> = hv2_read_save_blob(s1, pkey)
+
+    let s2: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s2)
+    marrow.sim_set_active_mod_slot(s2, HV2_SLOT_EIO)
+    provide { marrow.SimHostV2(s2) } {
+        assert marrow.Save.save_blob(wkey, wb1.view_of())
+        assert marrow.Save.save_blob(ekey, eb1.view_of())
+        if pb1_opt is .Some(pb1) {
+            assert marrow.Save.save_blob(pkey, pb1.view_of())
+        }
+        assert on_world_load()
+        let pv: marrow.PortView = ehk_query_unsided_port(0i32, 0i32, 64i32, 0i32, marrow.PORT_DOMAIN_ITEM)
+        assert pv.amount == 0i64
+    }
+    let h2: u64 = hv2_read_box_handle(s2)
+    match std.hot.try_box_claim<EhkLiveBox>(h2) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            assert bv.ext.farms.len() == 1u64
+            assert hv2_farm_seed_total(bv.ext.farms[0u64]) == 16i64
+            assert bv.ext.farms[0u64].seeds[0u64].item_hash == seed_h
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h2, move bv)
+        },
+        _ => { assert false; return },
+    }
+    provide { marrow.SimHostV2(s2) } { on_shutdown() }
+
+    // 2. Overflow beyond 256 (4 x 64) seed slots persists as pending reclaim and replays across reload.
+    let s3: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s3)
+    marrow.sim_set_active_mod_slot(s3, HV2_SLOT_EIO)
+    provide { marrow.SimHostV2(s3) } { on_init() }
+    assert hv2_place(s3, 2i32, 64i32, 0i32, "enderio:farming_station")
+    marrow.sim_set_active_mod_slot(s3, HV2_SLOT_RS2)
+    provide { marrow.SimHostV2(s3) } {
+        assert marrow.WorldWrite.port_insert(0i32, 2i32, 64i32, 0i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_ITEM, seed_h, 0u32, 300i64, false) == 300i64
+    }
+    marrow.sim_set_active_mod_slot(s3, HV2_SLOT_EIO)
+    provide { marrow.SimHostV2(s3) } {
+        assert on_world_save()
+        on_shutdown()
+    }
+    let .Some(wb3) = hv2_read_save_blob(s3, wkey) else { assert false; return }
+    let .Some(eb3) = hv2_read_save_blob(s3, ekey) else { assert false; return }
+    let .Some(pb3) = hv2_read_save_blob(s3, pkey) else { assert false; return }
+    assert pb3.len() > 4u64
+
+    let s4: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s4)
+    marrow.sim_set_active_mod_slot(s4, HV2_SLOT_EIO)
+    provide { marrow.SimHostV2(s4) } {
+        assert marrow.Save.save_blob(wkey, wb3.view_of())
+        assert marrow.Save.save_blob(ekey, eb3.view_of())
+        assert marrow.Save.save_blob(pkey, pb3.view_of())
+        assert on_world_load()
+    }
+    let port_rem: i64 = provide { marrow.SimHostV2(s4) } {
+        ehk_query_unsided_port(0i32, 2i32, 64i32, 0i32, marrow.PORT_DOMAIN_ITEM).amount
+    }
+    let h4: u64 = hv2_read_box_handle(s4)
+    match std.hot.try_box_claim<EhkLiveBox>(h4) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            let pend_rem: i64 = 0i64
+            let pi: u64 = 0u64
+            while pi < bv.pending_reclaim.len() {
+                pend_rem += bv.pending_reclaim[pi].amount
+                pi += 1u64
+            }
+            assert hv2_farm_seed_total(bv.ext.farms[0u64]) == 256i64
+            assert port_rem + pend_rem == 44i64
+            // Free 20 seed slots and verify the next server tick pulls 20 of the 44 in.
+            bv.ext.farms[0u64].seeds[0u64].count = 44i32
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h4, move bv)
+        },
+        _ => { assert false; return },
+    }
+    provide { marrow.SimHostV2(s4) } { let _ = on_server_tick() }
+    let port_rem2: i64 = provide { marrow.SimHostV2(s4) } {
+        ehk_query_unsided_port(0i32, 2i32, 64i32, 0i32, marrow.PORT_DOMAIN_ITEM).amount
+    }
+    match std.hot.try_box_claim<EhkLiveBox>(h4) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            assert hv2_farm_seed_total(bv.ext.farms[0u64]) == 256i64
+            assert port_rem2 == 24i64
+            assert bv.pending_reclaim.len() == 0u64
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h4, move bv)
+        },
+        _ => { assert false; return },
+    }
+    hv2_clear_drops(s4)
+    assert hv2_break(s4, 2i32, 64i32, 0i32)
+    let seed_drop_h: u64 = ehk_drop_hash(seed_h)
+    let dropped_seeds: i64 = std.sync.Shared.with_mutex<marrow.SimState, i64>(s4, |mut st: marrow.SimState| -> i64 {
+        let sum: i64 = 0i64
+        let i: u64 = 0u64
+        while i < st.dropped_items.len() {
+            let kb: u64 = st.dropped_items[i].stack.key.bits
+            if kb == seed_h || kb == seed_drop_h {
+                sum += st.dropped_items[i].stack.amount
+            }
+            i += 1u64
+        }
+        sum
+    })
+    assert dropped_seeds == 280i64
+    provide { marrow.SimHostV2(s4) } { on_shutdown() }
+
+    // 3. Direct shutdown without prior on_world_save also preserves accepted seeds.
+    let s5: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s5)
+    marrow.sim_set_active_mod_slot(s5, HV2_SLOT_EIO)
+    provide { marrow.SimHostV2(s5) } { on_init() }
+    assert hv2_place(s5, 4i32, 64i32, 0i32, "enderio:farming_station")
+    marrow.sim_set_active_mod_slot(s5, HV2_SLOT_RS2)
+    provide { marrow.SimHostV2(s5) } {
+        assert marrow.WorldWrite.port_insert(0i32, 4i32, 64i32, 0i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_ITEM, seed_h, 0u32, 16i64, false) == 16i64
+    }
+    marrow.sim_set_active_mod_slot(s5, HV2_SLOT_EIO)
+    provide { marrow.SimHostV2(s5) } { on_shutdown() }
+    let .Some(wb5) = hv2_read_save_blob(s5, wkey) else { assert false; return }
+    let .Some(eb5) = hv2_read_save_blob(s5, ekey) else { assert false; return }
+    let s6: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s6)
+    marrow.sim_set_active_mod_slot(s6, HV2_SLOT_EIO)
+    provide { marrow.SimHostV2(s6) } {
+        assert marrow.Save.save_blob(wkey, wb5.view_of())
+        assert marrow.Save.save_blob(ekey, eb5.view_of())
+        assert on_world_load()
+    }
+    let h6: u64 = hv2_read_box_handle(s6)
+    match std.hot.try_box_claim<EhkLiveBox>(h6) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            assert hv2_farm_seed_total(bv.ext.farms[0u64]) == 16i64
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h6, move bv)
+        },
+        _ => { assert false; return },
+    }
+    provide { marrow.SimHostV2(s6) } { on_shutdown() }
+}
+
+test "hv2_travel_staff_writes_reduced_charge_and_clears_zero_meta" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    marrow.sim_set_active_mod_slot(s, HV2_SLOT_EIO)
+    let _ = marrow.sim_add_player(s, 1u32, 0i32, marrow.Vec3d { x: 0.5f64, y: 63.0f64, z: 0.5f64 })
+    marrow.sim_set_camera_pose(s, hv2_cam(0i32, 0.5f64, 63.0f64, 0.5f64, 0.0f32, 0.0f32))
+    provide { marrow.SimHostV2(s) } { on_init() }
+
+    // 1. 4,000 FE interned on slot-0 staff: Shift+V 16-block blink drains to 0 and clears metadata.
+    let mid_4k: u32 = hv2_equip_staff_with_fe(s, 1u32, 0u16, 4_000i64, false)
+    assert mid_4k != component.META_ID_EMPTY
+    marrow.sim_set_key(s, marrow.KEY_LEFT_SHIFT, true)
+    marrow.sim_set_key(s, EIO_KEY_TRAVEL_STAFF, true)
+    provide { marrow.SimHostV2(s) } {
+        assert on_client_tick()
+        let tp: [u8; 36] = [0u8; 36]
+        assert marrow.Save.load_blob(EIO_SAVE_KEY_STAFF_TELEPORT, mut tp) == 36i64
+        let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(1u32, 0u16)
+        assert sh.aux_val == 0u64
+        assert marrow.Save.save_blob(EIO_SAVE_KEY_STAFF_TELEPORT, [0u8; 4])
+    }
+    let h0: u64 = hv2_read_box_handle(s)
+    match std.hot.try_box_claim<EhkLiveBox>(h0) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            assert eio_live_get_staff_state(bv.live.host, 1u32).energy == 0i64
+            assert !component.ComponentInternTable.contains(bv.live.host.components, mid_4k)
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h0, move bv)
+        },
+        _ => { assert false; return },
+    }
+    marrow.sim_set_key(s, EIO_KEY_TRAVEL_STAFF, false)
+    provide { marrow.SimHostV2(s) } { let _ = on_client_tick() }
+    let t: u32 = 0u32
+    while t < 12u32 {
+        provide { marrow.SimHostV2(s) } { let _ = on_server_tick() }
+        t += 1u32
+    }
+    // Second Shift+V after cooldown must fail and not write a teleport blob.
+    marrow.sim_set_key(s, EIO_KEY_TRAVEL_STAFF, true)
+    provide { marrow.SimHostV2(s) } {
+        assert !on_client_tick()
+        let tp_chk: [u8; 36] = [0u8; 36]
+        assert marrow.Save.load_blob(EIO_SAVE_KEY_STAFF_TELEPORT, mut tp_chk) == 4i64
+    }
+    marrow.sim_set_key(s, EIO_KEY_TRAVEL_STAFF, false)
+    provide { marrow.SimHostV2(s) } { let _ = on_client_tick() }
+
+    // 2. Raw 4,000 FE aux_val (not interned) is also cleared to 0 and cannot be reused.
+    provide { marrow.SimHostV2(s) } {
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, marrow.StackHandle {
+            key: resource.key_from_bits(content.id_hash_full("enderio:staff_of_travelling")),
+            amount: 1i64,
+            aux_val: 4_000u64,
+        })
+    }
+    marrow.sim_set_key(s, EIO_KEY_TRAVEL_STAFF, true)
+    provide { marrow.SimHostV2(s) } {
+        assert on_client_tick()
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val == 0u64
+        assert marrow.Save.save_blob(EIO_SAVE_KEY_STAFF_TELEPORT, [0u8; 4])
+    }
+    marrow.sim_set_key(s, EIO_KEY_TRAVEL_STAFF, false)
+    provide { marrow.SimHostV2(s) } { let _ = on_client_tick() }
+    t = 0u32
+    while t < 12u32 {
+        provide { marrow.SimHostV2(s) } { let _ = on_server_tick() }
+        t += 1u32
+    }
+    marrow.sim_set_key(s, EIO_KEY_TRAVEL_STAFF, true)
+    provide { marrow.SimHostV2(s) } { assert !on_client_tick() }
+    marrow.sim_set_key(s, EIO_KEY_TRAVEL_STAFF, false)
+    provide { marrow.SimHostV2(s) } { let _ = on_client_tick() }
+
+    // 3. Partial drain with packed ResourceKey (10,000 -> 6,000 -> 2,000 -> rejected).
+    let mid_10k: u32 = hv2_equip_staff_with_fe(s, 1u32, 0u16, 10_000i64, true)
+    marrow.sim_set_key(s, EIO_KEY_TRAVEL_STAFF, true)
+    provide { marrow.SimHostV2(s) } { assert on_client_tick() }
+    let sh_6k: marrow.StackHandle = provide { marrow.SimHostV2(s) } { marrow.WorldRead.player_slot_get(1u32, 0u16) }
+    assert sh_6k.aux_val != 0u64
+    assert resource.key_meta_hash(sh_6k.key) == sh_6k.aux_val.to_u32()
+    match std.hot.try_box_claim<EhkLiveBox>(h0) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            assert !component.ComponentInternTable.contains(bv.live.host.components, mid_10k)
+            assert ehk_decode_energy_meta(bv.live.host.components, sh_6k.aux_val.to_u32()) == 6_000i64
+            assert eio_live_get_staff_state(bv.live.host, 1u32).energy == 6_000i64
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h0, move bv)
+        },
+        _ => { assert false; return },
+    }
+    marrow.sim_set_key(s, EIO_KEY_TRAVEL_STAFF, false)
+    provide { marrow.SimHostV2(s) } { let _ = on_client_tick() }
+    t = 0u32
+    while t < 12u32 {
+        provide { marrow.SimHostV2(s) } { let _ = on_server_tick() }
+        t += 1u32
+    }
+    marrow.sim_set_key(s, EIO_KEY_TRAVEL_STAFF, true)
+    provide { marrow.SimHostV2(s) } { assert on_client_tick() }
+    let sh_2k: marrow.StackHandle = provide { marrow.SimHostV2(s) } { marrow.WorldRead.player_slot_get(1u32, 0u16) }
+    match std.hot.try_box_claim<EhkLiveBox>(h0) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            assert ehk_decode_energy_meta(bv.live.host.components, sh_2k.aux_val.to_u32()) == 2_000i64
+            assert eio_live_get_staff_state(bv.live.host, 1u32).energy == 2_000i64
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h0, move bv)
+        },
+        _ => { assert false; return },
+    }
+    marrow.sim_set_key(s, EIO_KEY_TRAVEL_STAFF, false)
+    provide { marrow.SimHostV2(s) } { let _ = on_client_tick() }
+    t = 0u32
+    while t < 12u32 {
+        provide { marrow.SimHostV2(s) } { let _ = on_server_tick() }
+        t += 1u32
+    }
+    marrow.sim_set_key(s, EIO_KEY_TRAVEL_STAFF, true)
+    provide { marrow.SimHostV2(s) } { assert !on_client_tick() }
+    marrow.sim_set_key(s, EIO_KEY_TRAVEL_STAFF, false)
+    provide { marrow.SimHostV2(s) } { let _ = on_client_tick() }
+
+    // 4. Rejected set_player_slot aborts before teleporting or modifying staff metadata.
+    let mid_rej: u32 = hv2_equip_staff_with_fe(s, 1u32, 0u16, 4_000i64, false)
+    provide { marrow.SimHostV2(s) } {
+        assert marrow.Save.save_blob(EIO_SAVE_KEY_STAFF_TELEPORT, [0u8; 4])
+    }
+    let rej: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(true)
+    defer std.sync.Shared.release_mutex<bool>(move rej)
+    marrow.sim_set_key(s, EIO_KEY_TRAVEL_STAFF, true)
+    let rej_tp: bool = provide { marrow.SimHostV2(s) } {
+        provide { Hv2RejectSlotWrite(s, rej) } { on_client_tick() }
+    }
+    assert !rej_tp
+    provide { marrow.SimHostV2(s) } {
+        assert marrow.WorldRead.player_slot_get(1u32, 0u16).aux_val == mid_rej.to_u64()
+        let tp_chk: [u8; 36] = [0u8; 36]
+        assert marrow.Save.load_blob(EIO_SAVE_KEY_STAFF_TELEPORT, mut tp_chk) == 4i64
+    }
+    marrow.sim_set_key(s, EIO_KEY_TRAVEL_STAFF, false)
+    provide { marrow.SimHostV2(s) } { let _ = on_client_tick() }
+
+    // 5. Swapping to an empty staff when cache still held 50,000 FE fails and syncs cache to 0.
+    match std.hot.try_box_claim<EhkLiveBox>(h0) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            let st: StaffState = eio_live_get_staff_state(bv.live.host, 1u32)
+            st.energy = 50_000i64
+            eio_live_set_staff_state(mut bv.live.host, 1u32, st)
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h0, move bv)
+        },
+        _ => { assert false; return },
+    }
+    let _: u32 = hv2_equip_staff_with_fe(s, 1u32, 0u16, 0i64, false)
+    marrow.sim_set_key(s, EIO_KEY_TRAVEL_STAFF, true)
+    provide { marrow.SimHostV2(s) } { assert !on_client_tick() }
+    match std.hot.try_box_claim<EhkLiveBox>(h0) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            assert eio_live_get_staff_state(bv.live.host, 1u32).energy == 0i64
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h0, move bv)
+        },
+        _ => { assert false; return },
+    }
+    marrow.sim_set_key(s, EIO_KEY_TRAVEL_STAFF, false)
+    marrow.sim_set_key(s, marrow.KEY_LEFT_SHIFT, false)
+    provide { marrow.SimHostV2(s) } { on_shutdown() }
+}
+
+test "hv2_ext_machines_enforce_per_kind_limit_on_place_and_save" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    marrow.sim_set_active_mod_slot(s, HV2_SLOT_EIO)
+    provide { marrow.SimHostV2(s) } { on_init() }
+
+    // Seed 16,383 mixed-tier antennas in the shared antenna pool, then place the 16,384th via hook.
+    let h0: u64 = hv2_read_box_handle(s)
+    match std.hot.try_box_claim<EhkLiveBox>(h0) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            let i: u64 = 0u64
+            while i < EHK_MAX_EXT_PER_KIND - 1u64 {
+                let dp: world_pool.DimPos = world_pool.DimPos.new(0i32, (i % 256u64).to_i32(), 64i32, (i / 256u64).to_i32())
+                assert world_pool.WorldPool.insert(mut bv.ext.antennas_pos, dp, EHK_SPATIAL_KIND_ANTENNA, 0u16).is_some()
+                bv.ext.antenna_tiers.push(if (i & 1u64) == 0u64 { 1u8 } else { 2u8 })
+                i += 1u64
+            }
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h0, move bv)
+        },
+        _ => { assert false; return },
+    }
+    assert hv2_place(s, 0i32, 65i32, 0i32, "enderio:wireless_charger_antenna")
+    // Both antenna tiers share one pool and must be rejected once 16,384 are present.
+    assert !hv2_place(s, 1i32, 65i32, 0i32, "enderio:wireless_charger_antenna")
+    assert !hv2_place(s, 2i32, 65i32, 0i32, "enderio:wireless_charger_antenna_advanced")
+    match std.hot.try_box_claim<EhkLiveBox>(h0) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            assert bv.ext.antenna_tiers.len() == EHK_MAX_EXT_PER_KIND
+            assert bv.simple_block_hashes.len() == 0u64
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h0, move bv)
+        },
+        _ => { assert false; return },
+    }
+
+    let wkey: u64 = ehk_world_blob_key()
+    let ekey: u64 = EIO_SAVE_KEY_EXT_MACHINES
+    provide { marrow.SimHostV2(s) } { assert on_world_save() }
+    let .Some(good_wb) = hv2_read_save_blob(s, wkey) else { assert false; return }
+    let .Some(good_eb) = hv2_read_save_blob(s, ekey) else { assert false; return }
+
+    // Inject a 16,385th antenna directly into memory: save and shutdown must refuse to overwrite
+    // the last readable blob, and encoder must refuse to emit an over-limit blob.
+    match std.hot.try_box_claim<EhkLiveBox>(h0) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            let extra_dp: world_pool.DimPos = world_pool.DimPos.new(0i32, 3i32, 65i32, 0i32)
+            assert world_pool.WorldPool.insert(mut bv.ext.antennas_pos, extra_dp, EHK_SPATIAL_KIND_ANTENNA, 0u16).is_some()
+            bv.ext.antenna_tiers.push(2u8)
+            assert ehk_encode_ext_machines(bv.ext).len() == 0u64
+            provide { marrow.SimHostV2(s) } {
+                let (wok, wchg): (bool, bool) = ehk_write_ext_machines(bv.ext)
+                assert !wok && !wchg
+            }
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h0, move bv)
+        },
+        _ => { assert false; return },
+    }
+    provide { marrow.SimHostV2(s) } {
+        assert !on_world_save()
+        on_shutdown()
+    }
+    let .Some(after_eb) = hv2_read_save_blob(s, ekey) else { assert false; return }
+    assert hv2_bytes_eq(good_eb.view_of(), after_eb.view_of())
+
+    // Reloading the preserved 16,384-antenna blob succeeds, allows further writes, and breaking one
+    // antenna frees capacity for an advanced antenna.
+    let s2: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s2)
+    marrow.sim_set_active_mod_slot(s2, HV2_SLOT_EIO)
+    provide { marrow.SimHostV2(s2) } {
+        assert marrow.Save.save_blob(wkey, good_wb.view_of())
+        assert marrow.Save.save_blob(ekey, after_eb.view_of())
+        assert on_world_load()
+    }
+    assert hv2_break(s2, 0i32, 65i32, 0i32)
+    assert hv2_place(s2, 0i32, 65i32, 0i32, "enderio:wireless_charger_antenna_advanced")
+    assert !hv2_place(s2, 9i32, 65i32, 0i32, "enderio:wireless_charger_antenna")
+    assert hv2_place(s2, 0i32, 66i32, 0i32, "enderio:vat")
+    provide { marrow.SimHostV2(s2) } { on_shutdown() }
+
+    // Verify all other extended machine pools enforce EHK_MAX_EXT_PER_KIND before placement.
+    let s3: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s3)
+    marrow.sim_set_active_mod_slot(s3, HV2_SLOT_EIO)
+    provide { marrow.SimHostV2(s3) } { on_init() }
+    let h3: u64 = hv2_read_box_handle(s3)
+    match std.hot.try_box_claim<EhkLiveBox>(h3) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            let i: u64 = 0u64
+            while i < EHK_MAX_EXT_PER_KIND {
+                let x: i32 = (i % 256u64).to_i32()
+                let z: i32 = (i / 256u64).to_i32()
+                let dp: world_pool.DimPos = world_pool.DimPos.new(1i32, x, 64i32, z)
+                let _: u64 = VatPool.add(mut bv.ext.vats, CapacitorSlot.from_kind(.None), x, 64i32, z, 1i32)
+                bv.ext.vat_io_cfg.push(io_config_default())
+                bv.ext.vat_rs_never.push(false)
+                bv.ext.vat_staged_key.push(0u64)
+                bv.ext.vat_staged_mb.push(0i64)
+                let _ = world_pool.WorldPool.insert(mut bv.ext.soul_engines_pos, dp, EHK_SPATIAL_KIND_SOUL_ENGINE, 0u16)
+                bv.ext.soul_engines.push(EhkSoulEngine { energy: 0i64, energy_cap: 0i64, fluid_key: 0u64, fluid_amt: 0i64, fluid_cap: 0i64, burn_ticks: 0i32, fe_per_tick: 0i64, soul_entity: "", cap: CapacitorSlot.from_kind(.None), rs_mode: 0u8, io_cfg: 0u32, active: false })
+                let _ = world_pool.WorldPool.insert(mut bv.ext.drains_pos, dp, EHK_SPATIAL_KIND_DRAIN, 0u16)
+                bv.ext.drains.push(EhkFluidMachine { energy: 0i64, energy_cap: 0i64, fluid_key: 0u64, fluid_amt: 0i64, fluid_cap: 0i64, range: 1u8, show_range: false, cap: CapacitorSlot.from_kind(.None), rs_mode: 0u8, io_cfg: 0u32, scan_cursor: 0u32, is_niard: false })
+                let _ = world_pool.WorldPool.insert(mut bv.ext.niards_pos, dp, EHK_SPATIAL_KIND_NIARD, 0u16)
+                bv.ext.niards.push(EhkFluidMachine { energy: 0i64, energy_cap: 0i64, fluid_key: 0u64, fluid_amt: 0i64, fluid_cap: 0i64, range: 1u8, show_range: false, cap: CapacitorSlot.from_kind(.None), rs_mode: 0u8, io_cfg: 0u32, scan_cursor: 0u32, is_niard: true })
+                let _ = world_pool.WorldPool.insert(mut bv.ext.wchargers_pos, dp, EHK_SPATIAL_KIND_WCHARGER, 0u16)
+                bv.ext.wchargers.push(EhkWirelessCharger { energy: 0i64, energy_cap: 0i64, show_range: false, rs_mode: 0u8, last_charged: 0u32 })
+                let _ = world_pool.WorldPool.insert(mut bv.ext.detectors_pos, dp, EHK_SPATIAL_KIND_DETECTOR, 0u16)
+                bv.ext.detectors.push(EhkBlockDetector { facing: 0u8, inverted: false, target_state: 0u32, detected: false, power: 0u8, last_seen: 0u32 })
+                let _ = world_pool.WorldPool.insert(mut bv.ext.mind_killers_pos, dp, EHK_SPATIAL_KIND_MIND_KILLER, 0u16)
+                bv.ext.mind_killers.push(EhkMindKiller { energy: 0i64, energy_cap: 0i64, range: 1u8, cooldown: 0u16, rs_mode: 0u8, show_range: false, active: false, targets_in_range: 0u32 })
+                let _ = world_pool.WorldPool.insert(mut bv.ext.enderfaces_pos, dp, EHK_SPATIAL_KIND_ENDERFACE, 0u16)
+                bv.ext.enderfaces.push(EhkEnderface { has_target: false, target_dim: 0i32, target_x: 0i32, target_y: 0i32, target_z: 0i32, range: 1u8 })
+                let _ = world_pool.WorldPool.insert(mut bv.ext.farms_pos, dp, EHK_SPATIAL_KIND_FARM, 0u16)
+                bv.ext.farms.push(EhkFarmingStation { energy: 0i64, energy_cap: 0i64, cap: CapacitorSlot.from_kind(.None), tools: [storage.SlotStack.empty(); 2], seeds: [storage.SlotStack.empty(); 4], outputs: [storage.SlotStack.empty(); 6], rs_mode: 0u8, io_cfg: 0u32, show_range: false, scan_cursor: 0u32, active: false, range: 3u8 })
+                i += 1u64
+            }
+            assert ehk_ext_machines_within_limits(bv.ext)
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h3, move bv)
+        },
+        _ => { assert false; return },
+    }
+    assert !hv2_place(s3, 0i32, 70i32, 0i32, "enderio:vat")
+    assert !hv2_place(s3, 1i32, 70i32, 0i32, "enderio:soul_engine")
+    assert !hv2_place(s3, 2i32, 70i32, 0i32, "enderio:drain")
+    assert !hv2_place(s3, 3i32, 70i32, 0i32, "enderio:niard")
+    assert !hv2_place(s3, 4i32, 70i32, 0i32, "enderio:wireless_charger")
+    assert !hv2_place(s3, 5i32, 70i32, 0i32, "enderio:block_detector")
+    assert !hv2_place(s3, 6i32, 70i32, 0i32, "enderio:mind_killer")
+    assert !hv2_place(s3, 7i32, 70i32, 0i32, "enderio:enderface")
+    assert !hv2_place(s3, 8i32, 70i32, 0i32, "enderio:farming_station")
+    provide { marrow.SimHostV2(s3) } { reset_eio_live_state() }
+}
+
