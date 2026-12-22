@@ -402,6 +402,44 @@ public final class MarrowBridge {
         }
     }
 
+    /**
+     * Terrain draw head-veto delegate for Minecraft 1.21.1 {@code LevelRenderer.renderSectionLayer}.
+     * Forwards directly to {@link VesselRuntime#onTerrainDraw} after the {@link #activeHooksMask} fast-path.
+     */
+    public static boolean onTerrainDraw(
+        Object levelRenderer,
+        Object renderType,
+        double camX,
+        double camY,
+        double camZ,
+        Object modelView,
+        Object projection,
+        int versionTag
+    ) {
+        if ((activeHooksMask & VesselRuntime.HOOK_TERRAIN_DRAW) == 0L) {
+            return false;
+        }
+        return VesselRuntime.onTerrainDraw(
+            levelRenderer, renderType, camX, camY, camZ, modelView, projection, versionTag
+        );
+    }
+
+    /**
+     * Terrain draw head-veto delegate for Minecraft 26.1.2 {@code ChunkSectionsToRender.renderGroup}.
+     * Forwards directly to {@link VesselRuntime#onTerrainDraw} after the {@link #activeHooksMask} fast-path.
+     */
+    public static boolean onTerrainDraw(
+        Object sectionsToRender,
+        Object layerGroup,
+        Object sampler,
+        int versionTag
+    ) {
+        if ((activeHooksMask & VesselRuntime.HOOK_TERRAIN_DRAW) == 0L) {
+            return false;
+        }
+        return VesselRuntime.onTerrainDraw(sectionsToRender, layerGroup, sampler, versionTag);
+    }
+
     public static void onScreenOverlay(Object screen, Object gfx, int mx, int my, float pt, int tag) {
         if ((activeHooksMask & (1L << 6)) == 0L) {
             return;

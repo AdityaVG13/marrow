@@ -12,12 +12,9 @@ import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
 import java.security.CodeSource;
 import java.security.ProtectionDomain;
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.Comparator;
 import java.util.HashMap;
-import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
@@ -367,18 +364,17 @@ public final class HostCoreAgent {
     }
 
     /**
-     * Single-pass {@link ClassFileTransformer} backed by {@link ClassFilePatcherV2},
-     * {@link SymbolTable}, {@link McptPatchReader}, and {@link TransformCache}.
+     * Single-pass {@link ClassFileTransformer} backed by {@link McptLowerer}
+     * (covering all eight {@link McptPatchReader.PatchKind} variants with zero
+     * deferred patch kinds), {@link SymbolTable}, and {@link TransformCache}.
      *
      * <p>Never swallows exceptions silently: every unresolved target, skipped patch, or
      * bytecode transform failure is recorded to {@link HostDiagRing}.
      */
     public static final class CoreClassTransformer implements ClassFileTransformer {
-        private final int mcVersion;
-        private final SymbolTable symbols;
+        private final McptLowerer lowerer;
         private final TransformCache cache;
         private final HostDiagRing diag;
-        private final Map<String, List<McptPatchReader.PatchEntry>> byRuntimeOwner;
         private final AtomicLong transformedCount = new AtomicLong();
         private final AtomicLong skippedCount = new AtomicLong();
         private final AtomicLong errorCount = new AtomicLong();
@@ -392,76 +388,36 @@ public final class HostCoreAgent {
             TransformCache cache,
             HostDiagRing diag
         ) {
-            this.mcVersion = mcVersion;
-            this.symbols = Objects.requireNonNull(symbols, "symbols");
+            Objects.requireNonNull(symbols, "symbols");
             this.cache = cache;
             this.diag = Objects.requireNonNull(diag, "diag");
-            this.byRuntimeOwner = indexPatches(
-                mcVersion, dedicatedServer, symbols,
+            this.lowerer = McptLowerer.compile(
+                mcVersion,
+                dedicatedServer,
+                symbols,
                 patches != null ? patches : McptPatchReader.PatchTable.EMPTY,
-                diag
+                this.diag
             );
         }
 
-        private static Map<String, List<McptPatchReader.PatchEntry>> indexPatches(
-            int mcVersion,
-            boolean dedicatedServer,
-            SymbolTable symbols,
-            McptPatchReader.PatchTable patches,
-            HostDiagRing diag
-        ) {
-            List<McptPatchReader.PatchEntry> active = patches.filterForMc(mcVersion);
-            if (active.isEmpty()) {
-                return Collections.emptyMap();
-            }
-            Map<String, List<McptPatchReader.PatchEntry>> map = new HashMap<String, List<McptPatchReader.PatchEntry>>();
-            for (int i = 0; i < active.size(); i++) {
-                McptPatchReader.PatchEntry e = active.get(i);
-                if (dedicatedServer && e.hasFlag(McptPatchReader.FLAG_CLIENT_ONLY)) {
-                    continue;
-                }
-                String runtimeOwner = symbols.findClass(e.owner);
-                if (runtimeOwner == null || runtimeOwner.isEmpty()) {
-                    if (e.hasFlag(McptPatchReader.FLAG_OPTIONAL)) {
-                        diag.info("PATCH_OWNER_OPTIONAL_MISS", "Optional patch owner unmapped: " + e.owner);
-                    } else {
-                        diag.warn("PATCH_OWNER_UNRESOLVED", "Patch owner unmapped for mc=" + mcVersion + ": " + e.owner);
-                    }
-                    continue;
-                }
-                List<McptPatchReader.PatchEntry> bucket = map.get(runtimeOwner);
-                if (bucket == null) {
-                    bucket = new ArrayList<McptPatchReader.PatchEntry>(4);
-                    map.put(runtimeOwner, bucket);
-                }
-                bucket.add(e);
-            }
-            Comparator<McptPatchReader.PatchEntry> byPriority = new Comparator<McptPatchReader.PatchEntry>() {
-                @Override
-                public int compare(McptPatchReader.PatchEntry a, McptPatchReader.PatchEntry b) {
-                    return Short.compare(a.priority, b.priority);
-                }
-            };
-            Map<String, List<McptPatchReader.PatchEntry>> frozen =
-                new HashMap<String, List<McptPatchReader.PatchEntry>>(map.size() * 2);
-            for (Map.Entry<String, List<McptPatchReader.PatchEntry>> kv : map.entrySet()) {
-                List<McptPatchReader.PatchEntry> list = kv.getValue();
-                if (list.size() > 1) {
-                    Collections.sort(list, byPriority);
-                }
-                frozen.put(kv.getKey(), Collections.unmodifiableList(list));
-            }
-            return Collections.unmodifiableMap(frozen);
+        /** Returns the compiled {@link McptLowerer} backing this transformer. */
+        public McptLowerer lowerer() {
+            return lowerer;
         }
 
-        /** Returns the number of distinct runtime class names scheduled for transformation. */
+        /** Returns the number of distinct runtime class names with owner-scoped transforms. */
         public int targetClassCount() {
-            return byRuntimeOwner.size();
+            return lowerer.targetClassCount();
         }
 
-        /** Returns {@code true} if {@code internalName} has at least one active patch entry. */
+        /** Returns {@code true} if {@code internalName} has at least one owner-scoped patch entry. */
         public boolean targetsClass(String internalName) {
-            return internalName != null && byRuntimeOwner.containsKey(internalName);
+            return lowerer.targetsClass(internalName);
+        }
+
+        /** Returns {@code true} if {@code internalName} has owner-scoped patches or global redirects exist. */
+        public boolean mayTransformClass(String internalName) {
+            return lowerer.mayTransformClass(internalName);
         }
 
         /** Returns the total number of classes returned as transformed (including cache hits). */
@@ -490,28 +446,35 @@ public final class HostCoreAgent {
             if (className == null || classfileBuffer == null || isExcludedClass(className)) {
                 return null;
             }
-            List<McptPatchReader.PatchEntry> entries = byRuntimeOwner.get(className);
-            if (entries == null || entries.isEmpty()) {
+            if (!lowerer.mayTransformClass(className)) {
                 return null;
             }
+            boolean targeted = lowerer.targetsClass(className);
             try {
-                if (cache != null) {
-                    byte[] cached = cache.get(className, classfileBuffer);
-                    if (cached != null) {
-                        transformedCount.incrementAndGet();
-                        return cached;
+                byte[] patched;
+                if (targeted) {
+                    if (cache != null) {
+                        byte[] cached = cache.get(className, classfileBuffer);
+                        if (cached != null) {
+                            transformedCount.incrementAndGet();
+                            return cached;
+                        }
                     }
+                    patched = lowerer.transform(className, classfileBuffer);
+                } else {
+                    McptLowerer.ClassPlan plan = lowerer.lower(className, classfileBuffer);
+                    if (plan.isEmpty()) {
+                        return null;
+                    }
+                    if (cache != null) {
+                        byte[] cached = cache.get(className, classfileBuffer);
+                        if (cached != null) {
+                            transformedCount.incrementAndGet();
+                            return cached;
+                        }
+                    }
+                    patched = plan.apply(classfileBuffer);
                 }
-                List<ClassFilePatcherV2.MethodHook> hooks = new ArrayList<ClassFilePatcherV2.MethodHook>();
-                List<ClassFilePatcherV2.InjectField> fields = new ArrayList<ClassFilePatcherV2.InjectField>();
-                for (int i = 0; i < entries.size(); i++) {
-                    compileEntry(entries.get(i), hooks, fields);
-                }
-                if (hooks.isEmpty() && fields.isEmpty()) {
-                    skippedCount.incrementAndGet();
-                    return null;
-                }
-                byte[] patched = ClassFilePatcherV2.patch(classfileBuffer, hooks, fields);
                 if (patched == null) {
                     skippedCount.incrementAndGet();
                     return null;
@@ -530,126 +493,92 @@ public final class HostCoreAgent {
                 return null;
             }
         }
+    }
 
-        private void compileEntry(
-            McptPatchReader.PatchEntry e,
-            List<ClassFilePatcherV2.MethodHook> hooks,
-            List<ClassFilePatcherV2.InjectField> fields
-        ) {
-            boolean isStatic = e.hasFlag(McptPatchReader.FLAG_STATIC_TARGET);
-            boolean optional = e.hasFlag(McptPatchReader.FLAG_OPTIONAL);
-            switch (e.kind) {
-                case INJECT_CACHED_FIELD: {
-                    String fDesc = remapDescriptor(e.desc, symbols);
-                    fields.add(isStatic
-                        ? ClassFilePatcherV2.InjectField.syntheticStatic(e.member, fDesc)
-                        : ClassFilePatcherV2.InjectField.synthetic(e.member, fDesc));
-                    return;
-                }
-                case HEAD_HOOK:
-                case HEAD_VETO:
-                case TAIL_HOOK: {
-                    SymbolTable.Entry mapped = symbols.findMethod(e.owner, e.member, e.desc);
-                    if (mapped == null) {
-                        if (optional) {
-                            diag.info("PATCH_METHOD_OPTIONAL_MISS", "Optional method unmapped: " + e.owner + "." + e.member + e.desc);
-                        } else {
-                            diag.warn("PATCH_METHOD_UNRESOLVED", "Method unmapped: " + e.owner + "." + e.member + e.desc);
-                        }
-                        return;
-                    }
-                    String mName = mapped.name();
-                    String mDesc = (mapped.desc() != null && !mapped.desc().isEmpty())
-                        ? mapped.desc()
-                        : remapDescriptor(e.desc, symbols);
-                    ClassFilePatcherV2.Arg[] args = buildHookArgs(e, isStatic, mDesc, optional);
-                    if (args == null) {
-                        return;
-                    }
-                    if (e.kind == McptPatchReader.PatchKind.HEAD_HOOK) {
-                        hooks.add(ClassFilePatcherV2.MethodHook.head(mName, mDesc, e.helperClass, e.helperMethod, e.helperDesc, args));
-                    } else if (e.kind == McptPatchReader.PatchKind.HEAD_VETO) {
-                        hooks.add(ClassFilePatcherV2.MethodHook.headVeto(mName, mDesc, e.helperClass, e.helperMethod, e.helperDesc, args));
-                    } else {
-                        hooks.add(ClassFilePatcherV2.MethodHook.tail(mName, mDesc, e.helperClass, e.helperMethod, e.helperDesc, args));
-                    }
-                    return;
-                }
-                default:
-                    if (optional) {
-                        diag.info("PATCH_KIND_DEFERRED", "Skipping optional " + e.kind + " on " + e.owner + "." + e.member);
-                    } else {
-                        diag.warn("PATCH_KIND_DEFERRED", "PatchKind " + e.kind + " awaiting patcher IR support on " + e.owner + "." + e.member);
-                    }
-                    return;
-            }
+    /**
+     * {@link ClassFileTransformer} applying {@link Mc26PatchPlan} hooks for Minecraft 26.1.2
+     * with optional persistent {@link TransformCache} reuse and {@link HostDiagRing} error reporting.
+     */
+    public static final class Mc26PlanTransformer implements ClassFileTransformer {
+        private final boolean dedicatedServer;
+        private final TransformCache cache;
+        private final HostDiagRing diag;
+        private final AtomicLong transformedCount = new AtomicLong();
+        private final AtomicLong skippedCount = new AtomicLong();
+        private final AtomicLong errorCount = new AtomicLong();
+
+        /** Creates a transformer for the supplied process mode, optional cache, and diagnostic ring. */
+        public Mc26PlanTransformer(boolean dedicatedServer, TransformCache cache, HostDiagRing diag) {
+            this.dedicatedServer = dedicatedServer;
+            this.cache = cache;
+            this.diag = Objects.requireNonNull(diag, "diag");
         }
 
-        private ClassFilePatcherV2.Arg[] buildHookArgs(
-            McptPatchReader.PatchEntry e, boolean isStatic, String methodDesc, boolean optional
-        ) {
-            boolean passThis = e.hasFlag(McptPatchReader.FLAG_PASS_THIS);
-            boolean passArgs = e.hasFlag(McptPatchReader.FLAG_PASS_ARGS);
-            ClassFilePatcherV2.Arg[] base =
-                ClassFilePatcherV2.Arg.argsForParams(isStatic, methodDesc, passThis, passArgs);
-            int baseSlots = 0;
-            for (int i = 0; i < base.length; i++) {
-                baseSlots += base[i].stackSlots();
-            }
-            int needSlots = ClassFilePatcherV2.descriptorParamSlots(e.helperDesc);
-            if (baseSlots == needSlots) {
-                return base;
-            }
-            if (baseSlots + 1 == needSlots && endsWithIntParam(e.helperDesc)) {
-                ClassFilePatcherV2.Arg[] extended = Arrays.copyOf(base, base.length + 1);
-                extended[base.length] = ClassFilePatcherV2.Arg.intConst(mcVersion);
-                return extended;
-            }
-            String msg = "Arg slot mismatch for " + e.owner + "." + e.member + methodDesc
-                + " -> " + e.helperClass + "." + e.helperMethod + e.helperDesc
-                + " (have " + baseSlots + ", need " + needSlots + ")";
-            if (optional) {
-                diag.info("PATCH_ARG_MISMATCH", msg);
-            } else {
-                diag.warn("PATCH_ARG_MISMATCH", msg);
-            }
-            return null;
+        /** Returns the number of distinct 26.1.2 runtime classes targeted by this transformer. */
+        public int targetClassCount() {
+            return Mc26PatchPlan.targetClasses(dedicatedServer).size();
         }
 
-        private static boolean endsWithIntParam(String methodDesc) {
-            int close = methodDesc.indexOf(')');
-            if (close < 2 || methodDesc.charAt(close - 1) != 'I') {
-                return false;
+        /** Returns {@code true} if {@code internalName} is targeted by {@link Mc26PatchPlan}. */
+        public boolean targetsClass(String internalName) {
+            return Mc26PatchPlan.isTargetClass(internalName, dedicatedServer);
+        }
+
+        /** Returns the total number of classes returned as transformed (including cache hits). */
+        public long transformedCount() {
+            return transformedCount.get();
+        }
+
+        /** Returns the total number of targeted classes where no bytecode change was emitted. */
+        public long skippedCount() {
+            return skippedCount.get();
+        }
+
+        /** Returns the total number of non-fatal transform errors recorded to {@link HostDiagRing}. */
+        public long errorCount() {
+            return errorCount.get();
+        }
+
+        @Override
+        public byte[] transform(
+            ClassLoader loader,
+            String className,
+            Class<?> classBeingRedefined,
+            ProtectionDomain protectionDomain,
+            byte[] classfileBuffer
+        ) {
+            if (className == null || classfileBuffer == null || isExcludedClass(className)) {
+                return null;
             }
-            int i = 1;
-            int lastStart = -1;
-            while (i < close) {
-                lastStart = i;
-                char c = methodDesc.charAt(i);
-                if (c == '[') {
-                    while (i < close && methodDesc.charAt(i) == '[') {
-                        i++;
+            if (!Mc26PatchPlan.isTargetClass(className, dedicatedServer)) {
+                return null;
+            }
+            try {
+                if (cache != null) {
+                    byte[] cached = cache.get(className, classfileBuffer);
+                    if (cached != null) {
+                        transformedCount.incrementAndGet();
+                        return cached;
                     }
-                    if (i < close && methodDesc.charAt(i) == 'L') {
-                        int semi = methodDesc.indexOf(';', i + 1);
-                        if (semi < 0 || semi >= close) {
-                            return false;
-                        }
-                        i = semi + 1;
-                    } else {
-                        i++;
-                    }
-                } else if (c == 'L') {
-                    int semi = methodDesc.indexOf(';', i + 1);
-                    if (semi < 0 || semi >= close) {
-                        return false;
-                    }
-                    i = semi + 1;
-                } else {
-                    i++;
                 }
+                byte[] patched = Mc26PatchPlan.patchClass(className, classfileBuffer, dedicatedServer);
+                if (patched == null) {
+                    skippedCount.incrementAndGet();
+                    return null;
+                }
+                if (cache != null) {
+                    cache.put(className, classfileBuffer, patched);
+                }
+                transformedCount.incrementAndGet();
+                return patched;
+            } catch (Throwable t) {
+                errorCount.incrementAndGet();
+                diag.error("MC26_TRANSFORM_ERROR", "Failed patching " + className + ": " + t);
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                return null;
             }
-            return lastStart == close - 1 && methodDesc.charAt(lastStart) == 'I';
         }
     }
 
@@ -660,6 +589,8 @@ public final class HostCoreAgent {
     public static final class Boot {
         private static volatile HostCoreRuntime activeRuntime;
         private static volatile CoreClassTransformer activeTransformer;
+        private static volatile ClassFileTransformer activeAdapterTransformer;
+        private static volatile Object activeAdapter;
 
         private Boot() {}
 
@@ -671,6 +602,16 @@ public final class HostCoreAgent {
         /** Returns the installed classfile transformer, or {@code null} if {@link #install} has not run. */
         public static CoreClassTransformer activeTransformer() {
             return activeTransformer;
+        }
+
+        /** Returns the version-specific adapter transformer, or {@code null} when none is active. */
+        public static ClassFileTransformer activeAdapterTransformer() {
+            return activeAdapterTransformer;
+        }
+
+        /** Returns the active version-specific Minecraft adapter, or {@code null} when using the base bridge adapter. */
+        public static Object activeAdapter() {
+            return activeAdapter;
         }
 
         /** Installs {@link HostCoreRuntime}, wires {@code MarrowBridge}, and registers {@link CoreClassTransformer}. */
@@ -685,7 +626,10 @@ public final class HostCoreAgent {
 
             NativeBackend backend = NativeBackend.create();
             HostCoreRuntime runtime = new HostCoreRuntime(backend, gameDir, mcVersion, headless, agent, server);
-            runtime.setStrictSchemaHash(boolOption("marrow.abi.strict", parsedArgs, "abi_strict"));
+            String strictProp = option("marrow.abi.strict", parsedArgs, "abi_strict");
+            boolean strictAbi = strictProp == null
+                || (!"false".equalsIgnoreCase(strictProp) && !"0".equals(strictProp));
+            runtime.setStrictSchemaHash(strictAbi);
 
             Path agentDir = agentJar != null ? agentJar.getParent() : null;
             String dllProp = option("marrow.dll", parsedArgs, "dll");
@@ -737,19 +681,146 @@ public final class HostCoreAgent {
             }
             TransformCache cache = runtime.openTransformCache(cacheDir, agentDigest);
 
+            final HostCoreRuntime rtRef = runtime;
             CoreClassTransformer transformer = new CoreClassTransformer(
                 mcVersion, server, runtime.symbolTable(), runtime.patchTable(), cache, runtime.diagnostics()
             );
-            inst.addTransformer(transformer, false);
-            runtime.installIntoBridge();
+
+            ClassFileTransformer adapterTransformer = null;
+            Object adapter = null;
+            Runnable adapterCleanup = null;
+
+            if (mcVersion == HostAbi.MC_1_21_1) {
+                final MinecraftAdapter21 adapter21 = new MinecraftAdapter21(runtime);
+                adapter21.setComponentMetaCodec(new MinecraftAdapter21.ComponentMetaCodec() {
+                    @Override
+                    public int internPatch(Object componentPatch, ComponentInternBridge bridge) {
+                        byte[] mcp1 = rtRef.encodeHostComponentPatch(componentPatch);
+                        if (mcp1 == null || mcp1.length <= ComponentInternBridge.PATCH_HEADER_BYTES || bridge == null) {
+                            return ComponentInternBridge.META_ID_EMPTY;
+                        }
+                        return bridge.internCanonical(mcp1);
+                    }
+                });
+                Mc21PatchPlan plan21 = adapter21.buildPatchPlan(headless);
+                runtime.diagnostics().info(
+                    "MC21_PLAN_READY",
+                    "Resolved 1.21.1 patch plan: classes=" + plan21.targetClassCount()
+                        + " hooks=" + plan21.totalHooks()
+                        + " missingRequired=" + plan21.unresolvedRequired().size()
+                        + " missingOptional=" + plan21.unresolvedOptional().size()
+                );
+                if (plan21.hasMissingRequired()) {
+                    runtime.diagnostics().warn(
+                        "MC21_PLAN_INCOMPLETE",
+                        "1.21.1 patch plan has " + plan21.unresolvedRequired().size() + " unresolved required hooks"
+                    );
+                }
+                if (plan21.targetClassCount() > 0) {
+                    adapterTransformer = plan21.toClassFileTransformer(cache, runtime.diagnostics());
+                    inst.addTransformer(adapterTransformer, false);
+                }
+                inst.addTransformer(transformer, false);
+                adapter21.install();
+                final com.marrow.bridge.VesselRuntime.TerrainDrawHandler terrain21 =
+                    new com.marrow.bridge.VesselRuntime.TerrainDrawHandler() {
+                        @Override
+                        public boolean onTerrainDraw(
+                            Object levelRenderer,
+                            Object renderType,
+                            double camX,
+                            double camY,
+                            double camZ,
+                            Object modelView,
+                            Object projection,
+                            int versionTag
+                        ) {
+                            return adapter21.onTerrainDraw(
+                                levelRenderer, renderType, camX, camY, camZ, modelView, projection, versionTag
+                            );
+                        }
+                    };
+                com.marrow.bridge.VesselRuntime.terrainDrawHandler = terrain21;
+                adapter = adapter21;
+                adapterCleanup = new Runnable() {
+                    @Override
+                    public void run() {
+                        if (com.marrow.bridge.VesselRuntime.terrainDrawHandler == terrain21) {
+                            com.marrow.bridge.VesselRuntime.terrainDrawHandler = null;
+                        }
+                        adapter21.uninstall();
+                    }
+                };
+            } else if (mcVersion == HostAbi.MC_26_1_2) {
+                final MinecraftAdapter26 adapter26 = new MinecraftAdapter26(runtime);
+                adapter26.setComponentPatchSerializer(new MinecraftAdapter26.ComponentPatchSerializer() {
+                    @Override
+                    public byte[] encode(Object dataComponentPatch) {
+                        return rtRef.encodeHostComponentPatch(dataComponentPatch);
+                    }
+                });
+                Mc26PlanTransformer planTx = new Mc26PlanTransformer(server, cache, runtime.diagnostics());
+                adapterTransformer = planTx;
+                runtime.diagnostics().info(
+                    "MC26_PLAN_READY",
+                    "Registered 26.1.2 patch plan: classes=" + planTx.targetClassCount()
+                        + " server=" + server
+                );
+                inst.addTransformer(adapterTransformer, false);
+                inst.addTransformer(transformer, false);
+                adapter26.install();
+                final com.marrow.bridge.VesselRuntime.TerrainDrawHandler terrain26 =
+                    new com.marrow.bridge.VesselRuntime.TerrainDrawHandler() {
+                        @Override
+                        public boolean onTerrainDraw(
+                            Object sectionsToRender,
+                            Object layerGroup,
+                            Object sampler,
+                            int versionTag
+                        ) {
+                            return MinecraftAdapter26.onTerrainDraw(sectionsToRender, layerGroup, sampler);
+                        }
+                    };
+                com.marrow.bridge.VesselRuntime.terrainDrawHandler = terrain26;
+                adapter = adapter26;
+                adapterCleanup = new Runnable() {
+                    @Override
+                    public void run() {
+                        if (com.marrow.bridge.VesselRuntime.terrainDrawHandler == terrain26) {
+                            com.marrow.bridge.VesselRuntime.terrainDrawHandler = null;
+                        }
+                        adapter26.uninstall();
+                    }
+                };
+            } else if (mcVersion == HostAbi.MC_1_7_10) {
+                // Reserved hook registration slot for MinecraftAdapter17 once merged.
+                runtime.diagnostics().info("MC17_ADAPTER_SLOT", "Using base bridge adapter for Minecraft 1.7.10");
+                inst.addTransformer(transformer, false);
+                runtime.installIntoBridge();
+            } else {
+                inst.addTransformer(transformer, false);
+                runtime.installIntoBridge();
+            }
 
             activeRuntime = runtime;
             activeTransformer = transformer;
+            activeAdapterTransformer = adapterTransformer;
+            activeAdapter = adapter;
 
-            final HostCoreRuntime rtRef = runtime;
+            final Runnable cleanupRef = adapterCleanup;
             Runtime.getRuntime().addShutdownHook(new Thread(new Runnable() {
                 @Override
                 public void run() {
+                    if (cleanupRef != null) {
+                        try {
+                            cleanupRef.run();
+                        } catch (Throwable t) {
+                            System.err.println("[Marrow] Adapter shutdown cleanup failed: " + t);
+                            if (t instanceof VirtualMachineError) {
+                                throw (VirtualMachineError) t;
+                            }
+                        }
+                    }
                     try {
                         rtRef.shutdown();
                     } catch (Throwable t) {

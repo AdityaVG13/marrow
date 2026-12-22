@@ -1,6 +1,7 @@
 package com.marrow.hostcore;
 
 import com.marrow.bridge.MarrowBridge;
+import com.marrow.bridge.VesselRuntime;
 import java.io.File;
 import java.io.IOException;
 import java.io.RandomAccessFile;
@@ -137,6 +138,13 @@ public final class HostCoreRuntime {
     private final RenderFrameSync renderFrameSync;
     private final SoundCommandQueue soundQueue;
     private final VesselAotRuntime.StartupDeduplicator startupDeduplicator;
+    private final VirtualPackV2 virtualPack;
+    private final Object chunkIngestLock = new Object();
+    private volatile OffHeapRegion chunkIngestRing;
+    private final McComponentSerializers.Legacy1710Serializer legacyComponentSerializer;
+    private volatile McComponentSerializers.ModernComponentSerializer modernComponentSerializer;
+    private volatile boolean modernPatchBridgeBound;
+    private volatile ProxyBlockFactory.StatePropTable blockStateProps;
 
     // Reusable thread-confined scratch buffers (zero allocation on hot paths).
     private final byte[] clientFrameScratch = new byte[(int) HostAbi.HOST_FRAME_BYTES];
@@ -168,6 +176,8 @@ public final class HostCoreRuntime {
     private volatile boolean initialized;
     private volatile boolean shutdownDone;
     private volatile boolean strictSchemaHash;
+    private volatile boolean schemaHashVerified;
+    private volatile boolean vesselReloadActive;
     private volatile boolean bridgeInstalled;
     private volatile long clientTickCount;
     private volatile long serverTickCount;
@@ -296,6 +306,16 @@ public final class HostCoreRuntime {
         this.renderFrameSync = new RenderFrameSync();
         this.soundQueue = new SoundCommandQueue();
         this.startupDeduplicator = new VesselAotRuntime.StartupDeduplicator();
+        this.virtualPack = new VirtualPackV2(mcVersion);
+        if (mcVersion == HostAbi.MC_1_7_10) {
+            this.legacyComponentSerializer = new McComponentSerializers.Legacy1710Serializer(diagRing);
+            this.modernComponentSerializer = null;
+        } else {
+            this.legacyComponentSerializer = null;
+            this.modernComponentSerializer = new McComponentSerializers.ModernComponentSerializer(
+                McComponentSerializers.NbtOpsCodec.DEFAULT, null, diagRing
+            );
+        }
 
         this.symbolTable = defaultSymbolTable(mcVersion);
         this.patchTable = McptPatchReader.PatchTable.EMPTY;
@@ -358,6 +378,16 @@ public final class HostCoreRuntime {
         this.strictSchemaHash = strict;
     }
 
+    /** Returns {@code true} when startup fails if {@link #QUERY_ABI_SCHEMA_HASH} is unavailable. */
+    public boolean isStrictSchemaHash() {
+        return strictSchemaHash;
+    }
+
+    /** Returns {@code true} after the native backend's {@link #QUERY_ABI_SCHEMA_HASH} matches {@link HostAbi#ABI_SCHEMA_HASH}. */
+    public boolean isSchemaHashVerified() {
+        return schemaHashVerified;
+    }
+
     /** Sets the optional block defId resolver used by {@link WorldEventGate}. */
     public void setBlockDefIdResolver(WorldEventGate.DefIdResolver resolver) {
         this.blockDefIdResolver = resolver;
@@ -411,10 +441,12 @@ public final class HostCoreRuntime {
                 diagRing.warn("ABI_SCHEMA_QUERY_SKIPPED", "Skipping native schema hash query (scratch address is 0)");
                 return;
             }
+            schemaHashVerified = false;
             long got = backend.query(QUERY_ABI_SCHEMA_HASH, 0L, queryBuf.address(), 8L);
             if (got == 8L) {
                 long nativeHash = queryBuf.getLong(0L);
                 verifySchemaHash(nativeHash);
+                schemaHashVerified = true;
             } else if (got >= 0L) {
                 String msg = "Unexpected native ABI schema hash byte length: " + got;
                 diagRing.error("ABI_SCHEMA_BAD_LEN", msg);
@@ -440,6 +472,7 @@ public final class HostCoreRuntime {
         try {
             HostAbi.verifySchemaHash(nativeSchemaHash);
         } catch (IllegalStateException mismatch) {
+            schemaHashVerified = false;
             diagRing.error("ABI_SCHEMA_MISMATCH", mismatch.getMessage());
             throw mismatch;
         }
@@ -608,6 +641,7 @@ public final class HostCoreRuntime {
         Arrays.fill(discoveredClots, null);
         mountedClotCount = 0;
         discoveredClotCount = 0;
+        virtualPack.clear();
         if (paths == null || paths.isEmpty()) {
             return 0;
         }
@@ -631,22 +665,27 @@ public final class HostCoreRuntime {
                 diagRing.warn("CLOT_MISSING", "Clot file not found: " + abs);
                 continue;
             }
-            discoveredClots[disc++] = abs;
+            int discSlot = disc++;
+            discoveredClots[discSlot] = abs;
             if (backend.isBound()) {
                 long mapped = backend.mmapClot(mounted, abs.toString());
                 if (mapped > 0L) {
-                    String cfgKey = mounted == 0 ? "clot_path" : ("clot_path." + mounted);
+                    int slot = mounted;
+                    String cfgKey = slot == 0 ? "clot_path" : ("clot_path." + slot);
                     int rc = backend.setConfig(0L, cfgKey, abs.toString());
                     if (rc < 0) {
                         diagRing.warn("CLOT_CONFIG_WARN", "setConfig failed for " + cfgKey + " rc=" + rc);
                     }
                     mountedClots[mounted++] = abs;
+                    mountVirtualPackSlot(slot, abs);
                 } else {
                     diagRing.error(
                         "CLOT_MOUNT_FAIL",
                         "Failed to mount clot slot " + mounted + ": " + abs + " rc=" + mapped
                     );
                 }
+            } else {
+                mountVirtualPackSlot(discSlot, abs);
             }
         }
         discoveredClotCount = disc;
@@ -656,6 +695,17 @@ public final class HostCoreRuntime {
             syncHooksMask();
         }
         return backend.isBound() ? mounted : disc;
+    }
+
+    private void mountVirtualPackSlot(int slot, Path clotPath) {
+        try {
+            virtualPack.mountClotFile(slot, clotPath);
+        } catch (IOException | IllegalArgumentException e) {
+            diagRing.warn(
+                "VPACK_MOUNT_FAIL",
+                "Failed mounting clot slot " + slot + " (" + clotPath + ") into VirtualPackV2: " + e.getMessage()
+            );
+        }
     }
 
     private List<Path> resolveClotPaths(String clotProp) {
@@ -885,9 +935,15 @@ public final class HostCoreRuntime {
             Msh2ShapeReader shapes = Msh2ShapeReader.parseFromMcnt(mcntRaw);
             if (shapes != null) {
                 this.shapeReader = shapes;
+                ProxyBlockFactory.setShapeReader(shapes);
             }
         } catch (IllegalArgumentException e) {
             diagRing.warn("MCNT_SHAPE_PARSE_FAIL", "Failed parsing MCNT shapes: " + e.getMessage());
+        }
+        try {
+            this.blockStateProps = ProxyBlockFactory.registerStatePropsFromMcnt(mcntRaw);
+        } catch (IllegalArgumentException e) {
+            diagRing.warn("MCNT_STATE_PROP_PARSE_FAIL", "Failed parsing MCNT block state props: " + e.getMessage());
         }
     }
 
@@ -917,6 +973,7 @@ public final class HostCoreRuntime {
 
     /** Installs decoded {@link ItemDef88} metadata for max-stack validation and content queries. */
     public void loadItemDefs(ItemDef88[] defs) {
+        ProxyItemFactory.clearItemDefs();
         if (defs == null || defs.length == 0) {
             this.itemDefs = new ItemDef88[0];
             this.itemDefsByHash = Collections.emptyMap();
@@ -928,6 +985,7 @@ public final class HostCoreRuntime {
             ItemDef88 d = copy[i];
             if (d != null) {
                 map.put(Long.valueOf(d.idHash), d);
+                ProxyItemFactory.registerItemDef(d);
             }
         }
         this.itemDefs = copy;
@@ -938,15 +996,31 @@ public final class HostCoreRuntime {
     public Msh2ShapeReader loadShapes(byte[] msh2Raw) {
         if (msh2Raw == null || msh2Raw.length == 0) {
             this.shapeReader = Msh2ShapeReader.empty();
+            ProxyBlockFactory.setShapeReader(this.shapeReader);
             return this.shapeReader;
         }
         try {
             Msh2ShapeReader parsed = Msh2ShapeReader.parse(msh2Raw);
             this.shapeReader = parsed;
+            ProxyBlockFactory.setShapeReader(parsed);
             return parsed;
         } catch (IllegalArgumentException e) {
             diagRing.error("MSH2_INVALID", "Failed to parse MSH2 shape table: " + e.getMessage());
             throw e;
+        }
+    }
+
+    /** Publishes this runtime's shape reader, port store, and item definitions into {@link ProxyBlockFactory} and {@link ProxyItemFactory}. */
+    public synchronized void syncProxyFactories() {
+        ProxyBlockFactory.setShapeReader(shapeReader);
+        ProxyBlockFactory.setPortStore(portStore);
+        ItemDef88[] defs = itemDefs;
+        ProxyItemFactory.clearItemDefs();
+        for (int i = 0; i < defs.length; i++) {
+            ItemDef88 d = defs[i];
+            if (d != null) {
+                ProxyItemFactory.registerItemDef(d);
+            }
         }
     }
 
@@ -1229,14 +1303,19 @@ public final class HostCoreRuntime {
         return false;
     }
 
-    /** Opens a resource-reload deduplication window in {@link VesselAotRuntime.StartupDeduplicator}. */
+    /** Opens a resource-reload deduplication window in {@link VesselAotRuntime.StartupDeduplicator} and {@link VesselRuntime}. */
     public void beginResourceReload() {
         startupDeduplicator.beginReload();
+        vesselReloadActive = true;
+        BridgeAdapter.beginVesselReload();
+        virtualPack.invalidateIndex();
     }
 
-    /** Closes the resource-reload deduplication window and releases its transient maps. */
+    /** Closes the resource-reload deduplication window in {@link VesselAotRuntime.StartupDeduplicator} and {@link VesselRuntime}. */
     public void endResourceReload() {
         startupDeduplicator.endReload();
+        vesselReloadActive = false;
+        BridgeAdapter.endVesselReload();
     }
 
     /** Shuts down the runtime cleanly (idempotent). */
@@ -1246,6 +1325,17 @@ public final class HostCoreRuntime {
         }
         shutdownDone = true;
         startupDeduplicator.endReload();
+        if (vesselReloadActive) {
+            vesselReloadActive = false;
+            BridgeAdapter.endVesselReload();
+        }
+        virtualPack.clear();
+        synchronized (chunkIngestLock) {
+            if (chunkIngestRing != null) {
+                ChunkIngestBridge.resetRing(chunkIngestRing);
+                chunkIngestRing = null;
+            }
+        }
         if (initialized) {
             try {
                 dispatchIfActive(HostAbi.HOOK_SHUTDOWN);
@@ -1731,6 +1821,7 @@ public final class HostCoreRuntime {
 
     /** Wires this runtime's shared addresses, error sink, and hook callbacks into {@code com.marrow.bridge.MarrowBridge}. */
     public synchronized void installIntoBridge() {
+        syncProxyFactories();
         BridgeAdapter adapter = new BridgeAdapter(this);
         this.bridgeAdapter = adapter;
         this.bridgeInstalled = true;
@@ -1748,6 +1839,12 @@ public final class HostCoreRuntime {
         this.bridgeAdapter = null;
         if (adapter instanceof BridgeAdapter) {
             ((BridgeAdapter) adapter).uninstall();
+        }
+        if (ProxyBlockFactory.getPortStore() == portStore) {
+            ProxyBlockFactory.setPortStore(null);
+        }
+        if (ProxyBlockFactory.getShapeReader() == shapeReader) {
+            ProxyBlockFactory.setShapeReader(null);
         }
     }
 
@@ -1916,6 +2013,145 @@ public final class HostCoreRuntime {
     public RenderFrameSync renderFrameSync() { return renderFrameSync; }
     public SoundCommandQueue soundQueue() { return soundQueue; }
     public VesselAotRuntime.StartupDeduplicator startupDeduplicator() { return startupDeduplicator; }
+    public VirtualPackV2 getVirtualPack() { return virtualPack; }
+    public ProxyBlockFactory.StatePropTable blockStateProps() { return blockStateProps; }
+
+    /** Returns the active version-matched {@link ComponentInternBridge.StackSerializer} ({@code Legacy1710Serializer} on 1.7.10, {@code ModernComponentSerializer} on 1.21.1/26.1.2). */
+    public ComponentInternBridge.StackSerializer<?> componentSerializer() {
+        return legacyComponentSerializer != null ? legacyComponentSerializer : modernComponentSerializer;
+    }
+
+    /** Returns the 1.7.10 NBT stack serializer, or {@code null} on modern Minecraft versions. */
+    public McComponentSerializers.Legacy1710Serializer legacyComponentSerializer() {
+        return legacyComponentSerializer;
+    }
+
+    /** Returns the 1.21.1/26.1.2 {@code DataComponentPatch} serializer, or {@code null} on 1.7.10. */
+    public McComponentSerializers.ModernComponentSerializer modernComponentSerializer() {
+        return modernComponentSerializer;
+    }
+
+    /** Installs a host-bound {@link McComponentSerializers.ModernComponentSerializer} on modern Minecraft versions. */
+    public void bindModernComponentPatchBridge(
+        McComponentSerializers.NbtOpsCodec nbtOpsCodec,
+        McComponentSerializers.HostPatchBridge patchBridge
+    ) {
+        if (mcVersion == HostAbi.MC_1_7_10) {
+            throw new IllegalStateException("Modern component serializer is unavailable on Minecraft 1.7.10");
+        }
+        McComponentSerializers.NbtOpsCodec codec =
+            nbtOpsCodec != null ? nbtOpsCodec : McComponentSerializers.NbtOpsCodec.DEFAULT;
+        this.modernComponentSerializer = new McComponentSerializers.ModernComponentSerializer(codec, patchBridge, diagRing);
+        this.modernPatchBridgeBound = patchBridge != null;
+    }
+
+    /** Returns {@code true} when a live {@link McComponentSerializers.HostPatchBridge} has been bound. */
+    public boolean hasModernComponentPatchBridge() {
+        return modernPatchBridgeBound;
+    }
+
+    /** Encodes a host {@code DataComponentPatch} into canonical {@code MCP1} bytes when a host bridge is bound, or returns {@code null}. */
+    public byte[] encodeHostComponentPatch(Object hostPatch) {
+        McComponentSerializers.ModernComponentSerializer ser = modernComponentSerializer;
+        if (hostPatch == null || ser == null || !modernPatchBridgeBound) {
+            return null;
+        }
+        return ser.encodeComponents(McComponentSerializers.ModernStack.ofHostPatch(0L, 1, hostPatch));
+    }
+
+    /** Interns a 1.7.10 stack via {@link #legacyComponentSerializer()} into {@link #componentBridge()}. */
+    public int internLegacyStack(McComponentSerializers.LegacyStack stack) {
+        if (legacyComponentSerializer == null) {
+            throw new IllegalStateException("Legacy 1.7.10 component serializer is unavailable for mc=" + mcVersion);
+        }
+        return componentBridge.internStack(stack, legacyComponentSerializer);
+    }
+
+    /** Decodes a 1.7.10 stack via {@link #legacyComponentSerializer()} from {@link #componentBridge()}. */
+    public McComponentSerializers.LegacyStack decodeLegacyStack(long itemHash, int count, int metaId) {
+        if (legacyComponentSerializer == null) {
+            throw new IllegalStateException("Legacy 1.7.10 component serializer is unavailable for mc=" + mcVersion);
+        }
+        return componentBridge.decodeStack(itemHash, count, metaId, legacyComponentSerializer);
+    }
+
+    /** Interns a modern 1.21.1/26.1.2 stack via {@link #modernComponentSerializer()} into {@link #componentBridge()}. */
+    public int internModernStack(McComponentSerializers.ModernStack stack) {
+        McComponentSerializers.ModernComponentSerializer ser = modernComponentSerializer;
+        if (ser == null) {
+            throw new IllegalStateException("Modern component serializer is unavailable for mc=" + mcVersion);
+        }
+        return componentBridge.internStack(stack, ser);
+    }
+
+    /** Decodes a modern 1.21.1/26.1.2 stack via {@link #modernComponentSerializer()} from {@link #componentBridge()}. */
+    public McComponentSerializers.ModernStack decodeModernStack(long itemHash, int count, int metaId) {
+        McComponentSerializers.ModernComponentSerializer ser = modernComponentSerializer;
+        if (ser == null) {
+            throw new IllegalStateException("Modern component serializer is unavailable for mc=" + mcVersion);
+        }
+        return componentBridge.decodeStack(itemHash, count, metaId, ser);
+    }
+
+    /** Returns the off-heap {@code ChunkIngestRing}, lazily allocating the default 8 MiB ring via {@link ChunkIngestBridge}. */
+    public OffHeapRegion chunkIngestRing() {
+        OffHeapRegion ring = chunkIngestRing;
+        if (ring != null) {
+            return ring;
+        }
+        return initChunkIngestRing(ChunkIngestBridge.DEFAULT_RING_CAPACITY);
+    }
+
+    /** Alias for {@link #chunkIngestRing()}. */
+    public OffHeapRegion getChunkIngestRing() {
+        return chunkIngestRing();
+    }
+
+    /** Allocates and initializes the off-heap {@code ChunkIngestRing} with {@code dataCapacity} bytes if not yet allocated. */
+    public OffHeapRegion initChunkIngestRing(long dataCapacity) {
+        synchronized (chunkIngestLock) {
+            if (shutdownDone) {
+                throw new IllegalStateException("HostCoreRuntime has already been shut down");
+            }
+            if (chunkIngestRing != null) {
+                long existingCap = ChunkIngestBridge.capacity(chunkIngestRing);
+                if (existingCap != dataCapacity) {
+                    throw new IllegalStateException(
+                        "ChunkIngestRing already allocated with capacity=" + existingCap + ", requested=" + dataCapacity
+                    );
+                }
+                return chunkIngestRing;
+            }
+            OffHeapRegion allocated = ChunkIngestBridge.allocateRing(backend, dataCapacity);
+            chunkIngestRing = allocated;
+            return allocated;
+        }
+    }
+
+    /** Returns the {@code ChunkIngestRing} if already allocated, or {@code null} without allocating. */
+    public OffHeapRegion chunkIngestRingIfAllocated() {
+        return chunkIngestRing;
+    }
+
+    /** Returns the native base address of the {@code ChunkIngestRing}, or {@code 0L} when unallocated or unpinned. */
+    public long chunkIngestRingAddress() {
+        OffHeapRegion ring = chunkIngestRing;
+        return ring != null ? ring.address() : 0L;
+    }
+
+    /** Resets the {@code ChunkIngestRing} cursors when allocated. */
+    public void resetChunkIngestRing() {
+        OffHeapRegion ring = chunkIngestRing;
+        if (ring != null) {
+            ChunkIngestBridge.resetRing(ring);
+        }
+    }
+
+    /** Reads the next {@link ChunkIngestBridge.SectionRecord} if the ring is allocated and non-empty. */
+    public boolean readChunkSection(ChunkIngestBridge.SectionRecord out) {
+        OffHeapRegion ring = chunkIngestRing;
+        return ring != null && ChunkIngestBridge.readSection(ring, out);
+    }
 
     /**
      * Isolated nested class referencing {@code com.marrow.bridge.MarrowBridge} so
@@ -1967,6 +2203,14 @@ public final class HostCoreRuntime {
         static void syncFogAndMask(int fogRgba, long mask) {
             MarrowBridge.fogOverrideRgba = fogRgba;
             MarrowBridge.activeHooksMask = mask;
+        }
+
+        static void beginVesselReload() {
+            VesselRuntime.beginReload();
+        }
+
+        static void endVesselReload() {
+            VesselRuntime.endReload();
         }
 
         @Override

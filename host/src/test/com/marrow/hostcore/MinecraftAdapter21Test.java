@@ -294,7 +294,12 @@ public final class MinecraftAdapter21Test {
         }
 
         Verifier24 verifier = Verifier24.create(hierarchyJars);
-        check(verifier != null, "JDK 24+ ClassFile verifier active");
+        if (verifier != null || requireReal) {
+            check(verifier != null, "JDK 24+ ClassFile verifier active");
+        } else {
+            String spec = System.getProperty("java.specification.version", "8");
+            System.out.println("[MinecraftAdapter21Test] SKIP ClassFile.verify (JRE " + spec + " < 24)");
+        }
         Path cacheTmp = Files.createTempDirectory("marrow-mc21-cache-");
         try {
             byte[] agentHash = Blake3.hash("marrow-agent-test".getBytes(StandardCharsets.UTF_8));
@@ -463,7 +468,7 @@ public final class MinecraftAdapter21Test {
                     + "}\n").getBytes(StandardCharsets.UTF_8));
 
             boolean isWin = System.getProperty("os.name", "").toLowerCase().contains("win");
-            Path outBin = tmp.resolve(isWin ? "dumper.exe" : "dumper");
+            Path outBin = tmp.resolve(isWin ? "dumper.exe" : "dumper-bin");
             runProcess(tmp, 120, bloodExe.toString(), "--db", dbDir.toString(),
                 "build", "dumper.main", "--dev", "-o", outBin.toString());
             runProcess(tmp, 30, outBin.toString());
@@ -1264,6 +1269,10 @@ public final class MinecraftAdapter21Test {
             Path unix = r.resolve(".toolchain").resolve("blood").resolve("bin").resolve("blood");
             if (Files.isRegularFile(unix)) {
                 return unix;
+            }
+            Path unixFlat = r.resolve(".toolchain").resolve("blood").resolve("blood");
+            if (Files.isRegularFile(unixFlat)) {
+                return unixFlat;
             }
         }
         String pathEnv = System.getenv("PATH");

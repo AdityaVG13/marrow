@@ -166,7 +166,7 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & $Jar --validate --file $AgentJar
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-# 5. Compile all 8 hostcore test suites (--release 8).
+# 5. Compile all 15 hostcore test suites (--release 8).
 $TestSrc = @(Get-ChildItem -Path (Join-Path $SrcDir "test") -Recurse -Filter "*.java" | Sort-Object FullName | Select-Object -ExpandProperty FullName)
 & $Javac --release 8 -Xlint:all,-options -Werror -cp "$BridgeJar;$AgentJar" -d $TestClasses @TestSrc
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -175,14 +175,21 @@ $Suites = @(
     "com.marrow.hostcore.HostCoreRingTest",
     "com.marrow.hostcore.SymbolTableTest",
     "com.marrow.hostcore.PatcherV2Test",
+    "com.marrow.hostcore.McptLowererTest",
     "com.marrow.hostcore.EventAndComponentTest",
+    "com.marrow.hostcore.McComponentSerializersTest",
     "com.marrow.hostcore.ProxyHelpersTest",
+    "com.marrow.hostcore.ProxyFactoryTest",
     "com.marrow.hostcore.InputDpiSyncTest",
     "com.marrow.hostcore.VesselAotRuntimeTest",
+    "com.marrow.hostcore.VesselRuntimeTest",
+    "com.marrow.hostcore.VirtualPackV2Test",
+    "com.marrow.hostcore.MinecraftAdapter21Test",
+    "com.marrow.hostcore.MinecraftAdapter26Test",
     "com.marrow.hostcore.HostCoreIntegrationTest"
 )
 
-# 6. Run all 8 test suites on JDK 25 (default FFM) plus forced JNI checks and --self-test.
+# 6. Run all 15 test suites on JDK 25 (default FFM) plus forced JNI checks and --self-test.
 $TestCp = "$BridgeJar;$AgentJar;$TestClasses"
 foreach ($suite in $Suites) {
     & $Java --enable-native-access=ALL-UNNAMED -ea -cp $TestCp $suite
@@ -197,7 +204,7 @@ foreach ($suite in @("com.marrow.hostcore.HostCoreRingTest", "com.marrow.hostcor
 & $Java --enable-native-access=ALL-UNNAMED -jar $AgentJar --self-test
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-# 7. Run all 8 test suites and --self-test on JRE 8 if available.
+# 7. Run all 15 test suites and --self-test on JRE 8 if available.
 $Java8 = Find-Java8Exe
 if ($Java8) {
     Write-Output "[build-core] JRE 8: $Java8"

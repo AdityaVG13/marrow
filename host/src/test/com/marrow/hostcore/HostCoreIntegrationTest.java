@@ -323,7 +323,7 @@ public final class HostCoreIntegrationTest {
         check(patched1 != null && !Arrays.equals(rawClass, patched1), "class transformed");
         checkEq(1L, cache.missCount(), "cold miss");
         checkEq(0L, cache.hitCount(), "cold hit");
-        check(hasDiagCode(rt.diagnostics(), "PATCH_KIND_DEFERRED"), "deferred patch kind logged");
+        check(!hasDiagCode(rt.diagnostics(), "PATCH_KIND_DEFERRED") && hasDiagCode(rt.diagnostics(), McptLowerer.DIAG_METHOD_OPTIONAL_MISS), "zero deferred patch kinds");
 
         // Second call hits TransformCache.
         byte[] patched2 = transformer.transform(HostCoreIntegrationTest.class.getClassLoader(), "obf/S", null, null, rawClass);
