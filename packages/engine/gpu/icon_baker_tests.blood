@@ -1812,3 +1812,660 @@ test "ItemIconAtlas LRU eviction across 3,000 items, frame stamps, hole-free mar
     assert gl_api.mock_gl_is_clean(s)
     gl_api.mock_gl_close(move s)
 }
+
+priv struct IbTestVfs {
+    pub idx: IconVfsIndex,
+    pub blobs: Vec<Vec<u8>>,
+    pub map: Map<u64, u64>,
+}
+
+priv fn ib_test_vfs_new() -> IbTestVfs {
+    IbTestVfs {
+        idx: IconVfsIndex.new(),
+        blobs: Vec.new<Vec<u8>>(),
+        map: Map.new<u64, u64>(),
+    }
+}
+
+priv fn ib_test_vfs_put_bytes(mut v: IbTestVfs, path: str, data: [u8]) {
+    let pb: [u8] = path
+    let h: u64 = prim.id_hash_full(pb)
+    v.idx.insert_path(pb, h)
+    let copy: Vec<u8> = Vec.with_capacity<u8>(data.len())
+    let i: u64 = 0u64
+    while i < data.len() {
+        copy.push(data[i])
+        i += 1u64
+    }
+    let pos: u64 = v.blobs.len()
+    v.blobs.push(move copy)
+    v.map.insert(h, pos)
+}
+
+priv fn ib_test_vfs_put_png(mut v: IbTestVfs, path: str) {
+    let pb: [u8] = path
+    v.idx.insert_path(pb, 0u64)
+}
+
+priv fn ib_test_vfs_get(v: IbTestVfs, path_hash: u64) -> Option<Vec<u8>> {
+    let .Some(pos) = v.map.lookup(path_hash) else {
+        return .None
+    }
+    if pos >= v.blobs.len() {
+        return .None
+    }
+    let src: [u8] = v.blobs[pos].view_of()
+    let out: Vec<u8> = Vec.with_capacity<u8>(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        out.push(src[i])
+        i += 1u64
+    }
+    .Some(move out)
+}
+
+priv fn ib_test_vfs_resolve(v: IbTestVfs, ns: str, id: str) -> Option<IconResolvedPlan> {
+    let key: u64 = prim.id_hash(ns, id)
+    let sess: IconResolveSession = v.idx.start_resolve(key)
+    loop {
+        match sess.next_step(v.idx) {
+            .NeedAsset { path: _, path_hash } => {
+                match v.map.lookup(path_hash) {
+                    .Some(pos) => sess.supply_asset(v.blobs[pos].view_of()),
+                    .None => {
+                        let empty: [u8; 0] = []
+                        sess.supply_asset(empty)
+                    }
+                }
+            }
+            .Done { plan } => return plan,
+        }
+    }
+    .None
+}
+
+priv fn ib_test_make_metadata_mmdl(mc: u32, bc: u32, tc: u32, dc: u32, vc: u32) -> Vec<u8> {
+    let bs_off: u64 = 48u64 + mc.to_u64() * 64u64
+    let tex_off: u64 = bs_off + bc.to_u64() * 24u64
+    let disp_off: u64 = tex_off + tc.to_u64() * 24u64
+    let var_off: u64 = disp_off + dc.to_u64() * 40u64
+    let total: u64 = var_off + vc.to_u64() * 32u64
+    let buf: Vec<u8> = Vec.filled<u8>(total, 0u8)
+    wire.put_u32_le(mut buf.view_of_mut(), 0u64, ICON_MMDL_MAGIC)
+    wire.put_u32_le(mut buf.view_of_mut(), 4u64, 1u32)
+    wire.put_u32_le(mut buf.view_of_mut(), 8u64, mc)
+    wire.put_u32_le(mut buf.view_of_mut(), 12u64, bc)
+    wire.put_u32_le(mut buf.view_of_mut(), 16u64, tc)
+    wire.put_u32_le(mut buf.view_of_mut(), 20u64, dc)
+    wire.put_u32_le(mut buf.view_of_mut(), 24u64, vc)
+    wire.put_u32_le(mut buf.view_of_mut(), 28u64, 1u32)
+    wire.put_u32_le(mut buf.view_of_mut(), 32u64, bs_off.to_u32())
+    wire.put_u32_le(mut buf.view_of_mut(), 36u64, tex_off.to_u32())
+    wire.put_u32_le(mut buf.view_of_mut(), 40u64, disp_off.to_u32())
+    wire.put_u32_le(mut buf.view_of_mut(), 44u64, var_off.to_u32())
+    buf
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ib_zero_alloc_remove_reuse_kernel(mut atlas: ItemIconAtlas) -> u16 {
+    let (e1, _): (IconAtlasEntry, bool) = atlas.touch_entry(42u64)
+    let removed: bool = atlas.remove_entry(42u64)
+    if !removed {
+        return 0xFFFFu16
+    }
+    let (e2, _): (IconAtlasEntry, bool) = atlas.touch_entry(99u64)
+    if e1.slot == e2.slot { e2.slot } else { 0xFFFEu16 }
+}
+
+test "IconBaker resource path normalization, namespaced block parent, and MMDL metadata guard" {
+    assert icon_normalize_res_loc("block/stone") == "minecraft:block/stone"
+    assert icon_normalize_res_loc("minecraft:item/stick") == "minecraft:item/stick"
+    assert icon_normalize_res_loc("mekanism:ingot_osmium") == "mekanism:ingot_osmium"
+    assert icon_normalize_res_loc(":foo") == "minecraft:foo"
+    assert icon_normalize_res_loc("") == ""
+
+    assert icon_res_loc_to_model_path("block/stone") == "assets/minecraft/models/block/stone.json"
+    assert icon_res_loc_to_model_path("mekanism:block/casing.json") == "assets/mekanism/models/block/casing.json"
+    assert icon_res_loc_to_model_path("mekanism:models/entity/tool.obj") == ""
+    assert icon_res_loc_to_model_path("demo:../escape") == ""
+    assert icon_res_loc_to_model_path("") == ""
+
+    assert icon_res_loc_to_texture_path("item/diamond") == "assets/minecraft/textures/item/diamond.png"
+    assert icon_res_loc_to_texture_path("demo:block/ore.png") == "assets/demo/textures/block/ore.png"
+    assert icon_res_loc_to_texture_path("#layer0") == ""
+    assert icon_res_loc_to_texture_path("demo:../secret") == ""
+
+    assert icon_model_is_block("block/cube_all")
+    assert icon_model_is_block("minecraft:block/orientable")
+    assert icon_model_is_block("mekanism:block/factory/purifying/elite")
+    assert icon_model_is_block("refinedstorage:block/north_cutout")
+    assert !icon_model_is_block(":block/bad")
+    assert !icon_model_is_block("demo:block/")
+    assert !icon_model_is_block("demo:item/ingot")
+    assert icon_block_kind_from_parent("refinedstorage:block/north_cutout") == .Orientable
+
+    let meta: Vec<u8> = ib_test_make_metadata_mmdl(4u32, 2u32, 5u32, 1u32, 3u32)
+    assert icon_mmdl_is_metadata(meta.view_of())
+    assert locate_mmdl_model_quads(meta.view_of(), 0u64) is .None
+    let bad_meta: Vec<u8> = ib_test_make_metadata_mmdl(2u32, 1u32, 0u32, 0u32, 0u32)
+    wire.put_u32_le(mut bad_meta.view_of_mut(), 32u64, 999u32)
+    assert !icon_mmdl_is_metadata(bad_meta.view_of())
+
+    let legacy: Vec<u8> = ib_test_make_mmdl_blob(0x1234u64, ib_test_make_mmdl_up_quad())
+    assert !icon_mmdl_is_metadata(legacy.view_of())
+    assert locate_mmdl_model_quads(legacy.view_of(), 0x1234u64) is .Some(_)
+    let overlap: Vec<u8> = ib_test_make_mmdl_blob(0x1234u64, ib_test_make_mmdl_up_quad())
+    wire.put_u32_le(mut overlap.view_of_mut(), 12u64, 20u32)
+    assert locate_mmdl_model_quads(overlap.view_of(), 0x1234u64) is .None
+}
+
+test "IconVfsIndex resolves parent chains, #var overrides, depth cap, and texture preference" {
+    let v: IbTestVfs = ib_test_vfs_new()
+    ib_test_vfs_put_png(mut v, "assets/demo/textures/block/cable_pink.png")
+    ib_test_vfs_put_png(mut v, "assets/demo/textures/block/cable_gray.png")
+    ib_test_vfs_put_png(mut v, "assets/demo/textures/block/casing_top.png")
+    ib_test_vfs_put_png(mut v, "assets/demo/textures/block/casing_side.png")
+    ib_test_vfs_put_png(mut v, "assets/demo/textures/block/casing_front.png")
+    ib_test_vfs_put_png(mut v, "assets/demo/textures/block/custom_slot.png")
+    ib_test_vfs_put_png(mut v, "assets/demo/textures/block/obj_sprite.png")
+
+    ib_test_vfs_put_bytes(
+        mut v,
+        "assets/demo/models/item/pink_cable.json",
+        "{\"parent\":\"demo:block/cable_base\",\"textures\":{\"cable\":\"demo:block/cable_pink\"}}",
+    )
+    ib_test_vfs_put_bytes(
+        mut v,
+        "assets/demo/models/block/cable_base.json",
+        "{\"parent\":\"minecraft:block/cube_all\",\"textures\":{\"all\":\"#cable\",\"cable\":\"demo:block/cable_gray\"}}",
+    )
+    let .Some(p_cable) = ib_test_vfs_resolve(v, "demo", "pink_cable") else {
+        assert false
+        return
+    }
+    assert p_cable.is_block && p_cable.kind == .CubeAll
+    assert p_cable.primary_path == "assets/demo/textures/block/cable_pink.png"
+    assert p_cable.primary_hash == prim.id_hash_full("assets/demo/textures/block/cable_pink.png")
+
+    ib_test_vfs_put_bytes(mut v, "assets/demo/models/item/smelter.json", "{\"parent\":\"demo:block/smelter_mid\"}")
+    ib_test_vfs_put_bytes(
+        mut v,
+        "assets/demo/models/block/smelter_mid.json",
+        "{\"parent\":\"demo:block/smelter_base\",\"textures\":{\"face_tex\":\"demo:block/casing_front\"}}",
+    )
+    ib_test_vfs_put_bytes(
+        mut v,
+        "assets/demo/models/block/smelter_base.json",
+        "{\"parent\":\"block/orientable\",\"textures\":{\"top\":\"demo:block/casing_top\",\"side\":\"demo:block/casing_side\",\"front\":\"#face_tex\"}}",
+    )
+    let .Some(p_smelt) = ib_test_vfs_resolve(v, "demo", "smelter") else {
+        assert false
+        return
+    }
+    assert p_smelt.kind == .Orientable
+    assert p_smelt.top_path == "assets/demo/textures/block/casing_top.png"
+    assert p_smelt.side_path == "assets/demo/textures/block/casing_side.png"
+    assert p_smelt.front_path == "assets/demo/textures/block/casing_front.png"
+
+    ib_test_vfs_put_bytes(
+        mut v,
+        "assets/demo/models/item/weird.json",
+        "{\"textures\":{\"layer0\":\"#a\",\"a\":\"#b\",\"b\":\"#a\",\"particle\":\"demo:block/missing\",\"custom_z\":\"demo:block/custom_slot\"}}",
+    )
+    let .Some(p_weird) = ib_test_vfs_resolve(v, "demo", "weird") else {
+        assert false
+        return
+    }
+    assert p_weird.kind == .Flat
+    assert p_weird.primary_path == "assets/demo/textures/block/custom_slot.png"
+
+    ib_test_vfs_put_bytes(mut v, "assets/demo/models/item/loop_a.json", "{\"parent\":\"demo:item/loop_b\"}")
+    ib_test_vfs_put_bytes(mut v, "assets/demo/models/item/loop_b.json", "{\"parent\":\"demo:item/loop_a\"}")
+    assert ib_test_vfs_resolve(v, "demo", "loop_a") is .None
+
+    let d: u32 = 0u32
+    while d < 10u32 {
+        let nxt: u32 = d + 1u32
+        ib_test_vfs_put_bytes(mut v, "assets/demo/models/item/deep_${d}.json", "{\"parent\":\"demo:item/deep_${nxt}\"}")
+        d += 1u32
+    }
+    ib_test_vfs_put_bytes(mut v, "assets/demo/models/item/deep_10.json", "{\"textures\":{\"layer0\":\"demo:block/custom_slot\"}}")
+    assert ib_test_vfs_resolve(v, "demo", "deep_0") is .None
+
+    ib_test_vfs_put_bytes(
+        mut v,
+        "assets/demo/models/item/obj_tex.json",
+        "{\"textures\":{\"layer0\":{\"sprite\":\"demo:block/obj_sprite\",\"force_translucent\":true}}}",
+    )
+    let .Some(p_obj) = ib_test_vfs_resolve(v, "demo", "obj_tex") else {
+        assert false
+        return
+    }
+    assert p_obj.primary_path == "assets/demo/textures/block/obj_sprite.png"
+}
+
+test "IconVfsIndex resolves neoforge:composite, custom loaders, overrides, 26.1.2 items, and marrow_fallback" {
+    let v: IbTestVfs = ib_test_vfs_new()
+    ib_test_vfs_put_png(mut v, "assets/mekanism/textures/block/factory_front.png")
+    ib_test_vfs_put_png(mut v, "assets/mekanism/textures/block/factory_side.png")
+    ib_test_vfs_put_png(mut v, "assets/mekanism/textures/block/energy_cube_particle.png")
+    ib_test_vfs_put_png(mut v, "assets/mekanism/textures/block/energy_cube_sheet.png")
+    ib_test_vfs_put_png(mut v, "assets/refinedstorage/textures/block/disk_drive/front.png")
+    ib_test_vfs_put_png(mut v, "assets/refinedstorage/textures/block/disk_drive/top.png")
+    ib_test_vfs_put_png(mut v, "assets/refinedstorage/textures/block/disk_drive/side.png")
+    ib_test_vfs_put_png(mut v, "assets/refinedstorage/textures/block/disk_interface/front.png")
+    ib_test_vfs_put_png(mut v, "assets/refinedstorage/textures/block/disk_interface/top.png")
+    ib_test_vfs_put_png(mut v, "assets/refinedstorage/textures/block/disk_interface/side.png")
+    ib_test_vfs_put_png(mut v, "assets/refinedstorage/textures/block/cable/red.png")
+    ib_test_vfs_put_png(mut v, "assets/refinedstorage/textures/item/pattern/empty.png")
+    ib_test_vfs_put_png(mut v, "assets/refinedstorage/textures/block/controller/off.png")
+    ib_test_vfs_put_png(mut v, "assets/enderio/textures/block/facade.png")
+    ib_test_vfs_put_png(mut v, "assets/enderio/textures/item/modloaded.png")
+    ib_test_vfs_put_png(mut v, "assets/demo/textures/item/wrapped_icon.png")
+    ib_test_vfs_put_png(mut v, "assets/demo/textures/item/fallback_icon.png")
+    ib_test_vfs_put_png(mut v, "assets/demo/textures/item/default_icon.png")
+
+    ib_test_vfs_put_bytes(
+        mut v,
+        "assets/mekanism/models/item/elite_factory.json",
+        "{\"loader\":\"neoforge:composite\",\"children\":{\"base\":{\"parent\":\"mekanism:block/factory_base\"},\"led\":{\"textures\":{\"overlay\":\"mekanism:block/missing\"}}}}",
+    )
+    ib_test_vfs_put_bytes(
+        mut v,
+        "assets/mekanism/models/block/factory_base.json",
+        "{\"parent\":\"block/orientable\",\"textures\":{\"front\":\"mekanism:block/factory_front\",\"side\":\"mekanism:block/factory_side\"}}",
+    )
+    let .Some(p_comp) = ib_test_vfs_resolve(v, "mekanism", "elite_factory") else {
+        assert false
+        return
+    }
+    assert p_comp.kind == .Orientable
+    assert p_comp.front_path == "assets/mekanism/textures/block/factory_front.png"
+
+    ib_test_vfs_put_bytes(mut v, "assets/mekanism/models/item/basic_energy_cube.json", "{\"parent\":\"builtin/entity\"}")
+    ib_test_vfs_put_bytes(
+        mut v,
+        "assets/mekanism/blockstates/basic_energy_cube.json",
+        "{\"variants\":{\"facing=north\":{\"model\":\"mekanism:block/energy_cube/basic\"}}}",
+    )
+    ib_test_vfs_put_bytes(
+        mut v,
+        "assets/mekanism/models/block/energy_cube/basic.json",
+        "{\"loader\":\"mekanism:energy_cube\",\"textures\":{\"1\":\"mekanism:block/energy_cube_sheet\",\"particle\":\"mekanism:block/energy_cube_particle\"}}",
+    )
+    let .Some(p_ec) = ib_test_vfs_resolve(v, "mekanism", "basic_energy_cube") else {
+        assert false
+        return
+    }
+    assert p_ec.is_block && p_ec.primary_path == "assets/mekanism/textures/block/energy_cube_particle.png"
+
+    ib_test_vfs_put_bytes(mut v, "assets/refinedstorage/models/item/disk_drive.json", "{\"loader\":\"refinedstorage:disk_drive\"}")
+    ib_test_vfs_put_bytes(
+        mut v,
+        "assets/refinedstorage/models/block/disk_drive/base.json",
+        "{\"textures\":{\"front\":\"refinedstorage:block/disk_drive/front\",\"top\":\"refinedstorage:block/disk_drive/top\",\"west\":\"refinedstorage:block/disk_drive/side\"}}",
+    )
+    let .Some(p_dd) = ib_test_vfs_resolve(v, "refinedstorage", "disk_drive") else {
+        assert false
+        return
+    }
+    assert p_dd.kind == .Orientable && p_dd.front_path == "assets/refinedstorage/textures/block/disk_drive/front.png"
+
+    ib_test_vfs_put_bytes(mut v, "assets/refinedstorage/models/item/red_disk_interface.json", "{\"color\":\"red\",\"loader\":\"refinedstorage:disk_interface\"}")
+    ib_test_vfs_put_bytes(
+        mut v,
+        "assets/refinedstorage/models/block/disk_interface/base_red.json",
+        "{\"parent\":\"refinedstorage:block/north_cutout\",\"textures\":{\"north\":\"refinedstorage:block/disk_interface/front\",\"up\":\"refinedstorage:block/disk_interface/top\",\"west\":\"refinedstorage:block/disk_interface/side\"}}",
+    )
+    let .Some(p_di) = ib_test_vfs_resolve(v, "refinedstorage", "red_disk_interface") else {
+        assert false
+        return
+    }
+    assert p_di.kind == .Orientable && p_di.top_path == "assets/refinedstorage/textures/block/disk_interface/top.png"
+
+    ib_test_vfs_put_bytes(mut v, "assets/refinedstorage/models/item/red_cable.json", "{\"color\":\"red\",\"loader\":\"refinedstorage:cable\"}")
+    ib_test_vfs_put_bytes(
+        mut v,
+        "assets/refinedstorage/models/block/cable/core/red.json",
+        "{\"textures\":{\"cable\":\"refinedstorage:block/cable/red\"}}",
+    )
+    let .Some(p_rc) = ib_test_vfs_resolve(v, "refinedstorage", "red_cable") else {
+        assert false
+        return
+    }
+    assert p_rc.is_block && p_rc.primary_path == "assets/refinedstorage/textures/block/cable/red.png"
+
+    ib_test_vfs_put_bytes(mut v, "assets/refinedstorage/models/item/pattern.json", "{\"loader\":\"refinedstorage:pattern\"}")
+    let .Some(p_pat) = ib_test_vfs_resolve(v, "refinedstorage", "pattern") else {
+        assert false
+        return
+    }
+    assert p_pat.primary_path == "assets/refinedstorage/textures/item/pattern/empty.png"
+
+    ib_test_vfs_put_bytes(
+        mut v,
+        "assets/refinedstorage/models/item/red_controller.json",
+        "{\"parent\":\"minecraft:item/generated\",\"overrides\":[{\"model\":\"refinedstorage:block/controller/off\",\"predicate\":{\"stored\":0}}]}",
+    )
+    ib_test_vfs_put_bytes(
+        mut v,
+        "assets/refinedstorage/models/block/controller/off.json",
+        "{\"parent\":\"block/cube_all\",\"textures\":{\"all\":\"refinedstorage:block/controller/off\"}}",
+    )
+    let .Some(p_ctrl) = ib_test_vfs_resolve(v, "refinedstorage", "red_controller") else {
+        assert false
+        return
+    }
+    assert p_ctrl.primary_path == "assets/refinedstorage/textures/block/controller/off.png"
+
+    ib_test_vfs_put_bytes(
+        mut v,
+        "assets/enderio/models/item/hardened_facade.json",
+        "{\"loader\":\"enderio:facades_item\",\"model\":{\"parent\":\"enderio:block/facade_blk\"}}",
+    )
+    ib_test_vfs_put_bytes(mut v, "assets/enderio/models/block/facade_blk.json", "{\"textures\":{\"all\":\"enderio:block/facade\"}}")
+    let .Some(p_fac) = ib_test_vfs_resolve(v, "enderio", "hardened_facade") else {
+        assert false
+        return
+    }
+    assert p_fac.primary_path == "assets/enderio/textures/block/facade.png"
+
+    ib_test_vfs_put_bytes(
+        mut v,
+        "assets/enderio/models/item/compat_part.json",
+        "{\"loader\":\"endercore:modloaded\",\"modid\":\"foo\",\"model\":\"enderio:item/modloaded_inner\"}",
+    )
+    ib_test_vfs_put_bytes(mut v, "assets/enderio/models/item/modloaded_inner.json", "{\"textures\":{\"layer0\":\"enderio:item/modloaded\"}}")
+    let .Some(p_ml) = ib_test_vfs_resolve(v, "enderio", "compat_part") else {
+        assert false
+        return
+    }
+    assert p_ml.primary_path == "assets/enderio/textures/item/modloaded.png"
+
+    ib_test_vfs_put_bytes(
+        mut v,
+        "assets/demo/items/fancy.json",
+        "{\"model\":{\"type\":\"minecraft:model\",\"model\":\"demo:item/wrapped_model\"}}",
+    )
+    ib_test_vfs_put_bytes(mut v, "assets/demo/models/item/wrapped_model.json", "{\"textures\":{\"layer0\":\"demo:item/wrapped_icon\"}}")
+    ib_test_vfs_put_bytes(mut v, "assets/demo/models/item/fancy.json", "{\"textures\":{\"layer0\":\"demo:item/default_icon\"}}")
+    let .Some(p_26) = ib_test_vfs_resolve(v, "demo", "fancy") else {
+        assert false
+        return
+    }
+    assert p_26.primary_path == "assets/demo/textures/item/wrapped_icon.png"
+
+    ib_test_vfs_put_bytes(
+        mut v,
+        "assets/demo/models/item/custom_obj.json",
+        "{\"loader\":\"neoforge:obj\",\"model\":\"demo:models/item/x.obj\",\"marrow_fallback\":\"demo:item/fb_model\"}",
+    )
+    ib_test_vfs_put_bytes(mut v, "assets/demo/models/item/fb_model.json", "{\"textures\":{\"layer0\":\"demo:item/fallback_icon\"}}")
+    let .Some(p_fb) = ib_test_vfs_resolve(v, "demo", "custom_obj") else {
+        assert false
+        return
+    }
+    assert p_fb.primary_path == "assets/demo/textures/item/fallback_icon.png"
+
+    let key_fb: u64 = prim.id_hash("demo", "custom_obj")
+    let .Some(p_cb) = icon_resolve_asset_with(v.idx, key_fb, |h: u64| -> Option<Vec<u8>> { ib_test_vfs_get(v, h) }) else {
+        assert false
+        return
+    }
+    assert p_cb.primary_path == "assets/demo/textures/item/fallback_icon.png"
+
+    // `neoforge:separate_transforms` prefers `perspectives.gui`, `portable_grid` maps to inactive base,
+    // `dark_` strips prefix, and `blockstate` prefers default `""` variant.
+    ib_test_vfs_put_png(mut v, "assets/demo/textures/item/gui_tool.png")
+    ib_test_vfs_put_png(mut v, "assets/refinedstorage/textures/block/portable_grid/base.png")
+    ib_test_vfs_put_png(mut v, "assets/enderio/textures/block/clear_glass.png")
+    ib_test_vfs_put_bytes(
+        mut v,
+        "assets/demo/models/item/sep_tool.json",
+        "{\"loader\":\"neoforge:separate_transforms\",\"perspectives\":{\"gui\":{\"textures\":{\"layer0\":\"demo:item/gui_tool\"}}}}",
+    )
+    ib_test_vfs_put_bytes(mut v, "assets/refinedstorage/models/item/portable_grid.json", "{\"loader\":\"refinedstorage:portable_grid\"}")
+    ib_test_vfs_put_bytes(mut v, "assets/refinedstorage/models/block/portable_grid/base.json", "{\"textures\":{\"all\":\"refinedstorage:block/portable_grid/base\"}}")
+    let _ = v.idx.register_id("enderio", "dark_clear_glass", .Item, 0xFFFF_FFFFu32)
+    let .Some(p_sep) = ib_test_vfs_resolve(v, "demo", "sep_tool") else {
+        assert false
+        return
+    }
+    assert p_sep.primary_path == "assets/demo/textures/item/gui_tool.png"
+    let .Some(p_pg) = ib_test_vfs_resolve(v, "refinedstorage", "portable_grid") else {
+        assert false
+        return
+    }
+    assert p_pg.primary_path == "assets/refinedstorage/textures/block/portable_grid/base.png"
+    let .Some(p_dg) = ib_test_vfs_resolve(v, "enderio", "dark_clear_glass") else {
+        assert false
+        return
+    }
+    assert p_dg.primary_path == "assets/enderio/textures/block/clear_glass.png"
+    let bs_refs: Vec<str> = icon_parse_blockstate_models("{\"variants\":{\"facing=east\":{\"model\":\"demo:block/alt\"},\"\":{\"model\":\"demo:block/default\"}}}")
+    assert bs_refs.len() == 2u64 && bs_refs[0u64] == "demo:block/default"
+    let ij_refs: Vec<str> = icon_parse_items_json_models("{\"model\":{\"type\":\"minecraft:condition\",\"on_false\":{\"type\":\"minecraft:model\",\"model\":\"demo:item/off\"},\"on_true\":{\"type\":\"minecraft:model\",\"model\":\"demo:item/on\"}}}")
+    assert ij_refs.len() == 2u64 && ij_refs[0u64] == "demo:item/off"
+}
+
+test "IconBaker resolves fluids, buckets, animated 16x64 frame-0 strip, layer1 overlay, and tint" {
+    let v: IbTestVfs = ib_test_vfs_new()
+    ib_test_vfs_put_png(mut v, "assets/enderio/textures/block/hootch_still.png")
+    ib_test_vfs_put_png(mut v, "assets/mekanism/textures/liquid/liquid.png")
+    ib_test_vfs_put_png(mut v, "assets/mekanism/textures/slurry/dirty.png")
+    ib_test_vfs_put_png(mut v, "assets/demo/textures/item/potion_liquid.png")
+    ib_test_vfs_put_png(mut v, "assets/demo/textures/item/potion_bottle.png")
+    ib_test_vfs_put_png(mut v, "assets/enderio/textures/gui/sprites/conduit_icon/item.png")
+
+    let _ = v.idx.register_id("enderio", "hootch", .Fluid, 0xC49A_3CFFu32)
+    let _ = v.idx.register_id("mekanism", "heavy_water", .Fluid, 0x2B4C_8CFFu32)
+    let _ = v.idx.register_id("mekanism", "dirty_iron", .ChemSlurry, 0xAF8E_77FFu32)
+    let _ = v.idx.register_id("demo", "tinted_potion", .Item, 0x8040_20FFu32)
+    let _ = v.idx.register_id("enderio", "item_conduit", .Item, 0xFFFF_FFFFu32)
+
+    ib_test_vfs_put_bytes(
+        mut v,
+        "assets/enderio/models/item/hootch_bucket.json",
+        "{\"loader\":\"neoforge:fluid_container\",\"parent\":\"neoforge:item/bucket\",\"fluid\":\"enderio:fluid_hootch_still\"}",
+    )
+    ib_test_vfs_put_bytes(
+        mut v,
+        "assets/demo/models/item/tinted_potion.json",
+        "{\"parent\":\"item/generated\",\"textures\":{\"layer0\":\"demo:item/potion_liquid\",\"layer1\":\"demo:item/potion_bottle\"}}",
+    )
+
+    let .Some(pf1) = ib_test_vfs_resolve(v, "enderio", "hootch") else {
+        assert false
+        return
+    }
+    assert pf1.kind == .Fluid && pf1.tint_rgba == 0xC49A_3CFFu32
+    assert pf1.primary_path == "assets/enderio/textures/block/hootch_still.png"
+
+    let .Some(pf2) = ib_test_vfs_resolve(v, "mekanism", "heavy_water") else {
+        assert false
+        return
+    }
+    assert pf2.kind == .Fluid && pf2.primary_path == "assets/mekanism/textures/liquid/liquid.png"
+
+    let .Some(pc) = ib_test_vfs_resolve(v, "mekanism", "dirty_iron") else {
+        assert false
+        return
+    }
+    assert pc.kind == .Fluid && pc.primary_path == "assets/mekanism/textures/slurry/dirty.png"
+
+    let .Some(pb) = ib_test_vfs_resolve(v, "enderio", "hootch_bucket") else {
+        assert false
+        return
+    }
+    assert pb.kind == .Fluid && pb.primary_path == "assets/enderio/textures/block/hootch_still.png"
+
+    let .Some(pcon) = ib_test_vfs_resolve(v, "enderio", "item_conduit") else {
+        assert false
+        return
+    }
+    assert pcon.kind == .Flat && pcon.primary_path == "assets/enderio/textures/gui/sprites/conduit_icon/item.png"
+
+    let strip: Vec<u8> = Vec.filled<u8>(16u64 * 64u64 * 4u64, 0u8)
+    let y: u64 = 0u64
+    while y < 64u64 {
+        let frame: u64 = y / 16u64
+        let x: u64 = 0u64
+        while x < 16u64 {
+            let o: u64 = (y * 16u64 + x) * 4u64
+            if frame == 0u64 {
+                strip[o] = 255u8
+                strip[o + 1u64] = 255u8
+                strip[o + 2u64] = 255u8
+            } else if frame == 1u64 {
+                strip[o] = 255u8
+            } else if frame == 2u64 {
+                strip[o + 1u64] = 255u8
+            } else {
+                strip[o + 2u64] = 255u8
+            }
+            strip[o + 3u64] = 255u8
+            x += 1u64
+        }
+        y += 1u64
+    }
+    let strip_png: Vec<u8> = image.encode_png_rgba8(16u32, 64u32, strip.view_of(), false)
+    let empty: [u8; 0] = []
+    let baker: IconBaker = IconBaker.new()
+    let atlas: ItemIconAtlas = ItemIconAtlas.new_array()
+    let _ = baker.bake_resolved_into_array_slot(
+        mut atlas,
+        prim.id_hash("enderio", "hootch"),
+        pf1,
+        strip_png.view_of(),
+        empty,
+        empty,
+        empty,
+        empty,
+    )
+    assert !baker.last_baked_was_missing
+    let out64: Vec<u8> = Vec.filled<u8>(ICON_BAKE_BYTES, 0u8)
+    assert baker.copy_last_baked_rgba8(mut out64.view_of_mut()) == ICON_BAKE_BYTES
+    assert out64[0u64] == 0xC4u8 && out64[1u64] == 0x9Au8 && out64[2u64] == 0x3Cu8 && out64[3u64] == 0xFFu8
+
+    let .Some(ppot) = ib_test_vfs_resolve(v, "demo", "tinted_potion") else {
+        assert false
+        return
+    }
+    assert ppot.kind == .Flat && ppot.layer1_path == "assets/demo/textures/item/potion_bottle.png"
+    let base16: Vec<u8> = ib_test_solid_rgba_png(16u32, 16u32, 255u8, 255u8, 255u8, 255u8)
+    let ov_px: Vec<u8> = Vec.filled<u8>(16u64 * 16u64 * 4u64, 0u8)
+    ov_px[0u64] = 0u8
+    ov_px[1u64] = 250u8
+    ov_px[2u64] = 10u8
+    ov_px[3u64] = 255u8
+    let ov16: Vec<u8> = image.encode_png_rgba8(16u32, 16u32, ov_px.view_of(), false)
+    let _ = baker.bake_resolved_into_array_slot(
+        mut atlas,
+        prim.id_hash("demo", "tinted_potion"),
+        ppot,
+        base16.view_of(),
+        ov16.view_of(),
+        empty,
+        empty,
+        empty,
+    )
+    assert !baker.last_baked_was_missing
+    assert baker.copy_last_baked_rgba8(mut out64.view_of_mut()) == ICON_BAKE_BYTES
+    assert out64[0u64] == 0u8 && out64[1u64] == 250u8 && out64[2u64] == 10u8
+    let mid: u64 = ib_test_pixel_off(32u64, 32u64)
+    assert out64[mid] == 0x80u8 && out64[mid + 1u64] == 0x40u8 && out64[mid + 2u64] == 0x20u8
+
+    let blk_plan: IconResolvedPlan = IconResolvedPlan {
+        kind: .Orientable,
+        primary_path: "",
+        layer1_path: "",
+        top_path: "",
+        side_path: "",
+        front_path: "",
+        primary_hash: 0u64,
+        layer1_hash: 0u64,
+        top_hash: 0u64,
+        side_hash: 0u64,
+        front_hash: 0u64,
+        tint_rgba: 0xFFFF_FFFFu32,
+        is_block: true,
+    }
+    let bad: [u8] = "not-png"
+    let _ = baker.bake_resolved_into_array_slot(mut atlas, 777u64, blk_plan, empty, empty, bad, base16.view_of(), bad)
+    assert !baker.last_baked_was_missing
+
+    let _ = baker.bake_resolved_into_array_slot(mut atlas, 778u64, blk_plan, empty, empty, bad, bad, bad)
+    assert baker.last_baked_was_missing && baker.is_missing_cached(778u64)
+    assert atlas.remove_entry(778u64)
+    assert atlas.get_entry(778u64) is .None
+}
+
+test "ItemIconAtlas remove_entry free-list reuse and zero-leak GPU round-trip" {
+    let atlas: ItemIconAtlas = ItemIconAtlas.with_config(1u8, ICON_TILE_SIZE)
+    assert atlas.capacity == 256u16 && atlas.used == 0u16
+    assert !atlas.remove_entry(123u64)
+
+    let gen0: u32 = atlas.generation
+    let i: u64 = 0u64
+    while i < 256u64 {
+        let (_, hit): (IconAtlasEntry, bool) = atlas.touch_entry(1000u64 + i)
+        assert !hit
+        i += 1u64
+    }
+    assert atlas.used == 256u16 && atlas.pending_bake_count() == 256u32
+    i = 0u64
+    while i < 256u64 {
+        assert atlas.remove_entry(1000u64 + i)
+        assert !atlas.remove_entry(1000u64 + i)
+        i += 1u64
+    }
+    assert atlas.used == 0u16 && atlas.pending_bake_count() == 0u32 && atlas.evictions == 0u64
+    assert atlas.generation == gen0
+
+    let reused: u16 = ib_zero_alloc_remove_reuse_kernel(mut atlas)
+    assert reused < 256u16 && atlas.used == 1u16 && atlas.get_entry(42u64) is .None && atlas.get_entry(99u64) is .Some(_)
+    assert atlas.remove_entry(99u64)
+    assert atlas.used == 0u16
+
+    i = 0u64
+    while i < 256u64 {
+        let (e, hit): (IconAtlasEntry, bool) = atlas.touch_entry(5000u64 + i)
+        assert !hit && e.slot < 256u16
+        i += 1u64
+    }
+    assert atlas.used == 256u16 && atlas.evictions == 0u64
+    let (_, hit_ov, ev_ov): (IconAtlasEntry, bool, Option<u64>) = atlas.touch_entry_evicting(9999u64)
+    assert !hit_ov && ev_ov == .Some(5000u64) && atlas.evictions == 1u64
+
+    let s = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(s) } {
+        assert atlas.init_gpu()
+        atlas.clear_all()
+        assert atlas.used == 0u16 && atlas.generation == gen0 + 1u32
+        assert atlas.init_gpu()
+        atlas.destroy_gpu()
+        atlas.destroy_gpu()
+    }
+    assert gl_api.mock_gl_live_count(s) == 0u64
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+
+    let idx: IconVfsIndex = IconVfsIndex.new()
+    let unk: IconResolveSession = idx.start_resolve(0xBEEFu64)
+    assert unk.next_step(idx) is .Done { plan: .None }
+    assert unk.next_step(idx) is .Done { plan: .None }
+    idx.insert_path("assets/demo/models/item/pending.json", 0u64)
+    let ps: IconResolveSession = idx.start_resolve(prim.id_hash("demo", "pending"))
+    let h1: u64 = match ps.next_step(idx) {
+        .NeedAsset { path: _, path_hash } => path_hash,
+        .Done { .. } => 0u64,
+    }
+    let h2: u64 = match ps.next_step(idx) {
+        .NeedAsset { path: _, path_hash } => path_hash,
+        .Done { .. } => 0u64,
+    }
+    assert h1 != 0u64 && h1 == h2
+    let empty: [u8; 0] = []
+    ps.supply_asset(empty)
+    assert ps.next_step(idx) is .Done { plan: .None }
+}

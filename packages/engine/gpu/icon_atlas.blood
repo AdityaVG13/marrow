@@ -328,6 +328,12 @@ pub struct ItemIconAtlas {
     priv lru_head: u16,
     /// Least-recently-used slot index (`ICON_NONE` when empty).
     priv lru_tail: u16,
+    /// Intrusive singly-linked free-slot stack populated by `remove_entry` (`ICON_NONE` when empty).
+    priv free_next: Vec<u16>,
+    /// Head of the free-slot stack (`ICON_NONE` when empty).
+    priv free_head: u16,
+    /// High-water mark of never-allocated slots (`0..=slot_cap`).
+    priv next_fresh: u16,
     /// Configured tile width and height in pixels (power of two in `16..=1024`).
     pub tile_px: u32,
     /// Number of tile columns and rows per `1024x1024` layer (`1024 / tile_px`).
@@ -405,6 +411,9 @@ pub fn ItemIconAtlas.with_config(layers: u8, tile_px: u32) -> ItemIconAtlas {
         bake_len: 0u16,
         lru_head: ICON_NONE,
         lru_tail: ICON_NONE,
+        free_next: Vec.filled<u16>(slot_cap, ICON_NONE),
+        free_head: ICON_NONE,
+        next_fresh: 0u16,
         tile_px: tp,
         grid: grid,
         layers: clamped_layers,
@@ -638,14 +647,25 @@ priv fn touch_slot_u16_evicting(
         return (slot, true, .None)
     }
     atlas.misses = std.u64.saturating_add(atlas.misses, 1u64)
-    if atlas.used.to_u64() < atlas.slot_cap {
-        let slot: u16 = atlas.used
+    if atlas.free_head != ICON_NONE || atlas.next_fresh.to_u64() < atlas.slot_cap {
+        let slot: u16 = if atlas.free_head != ICON_NONE {
+            let s: u16 = atlas.free_head
+            atlas.free_head = atlas.free_next[s.to_u64()]
+            atlas.free_next[s.to_u64()] = ICON_NONE
+            s
+        } else {
+            let s: u16 = atlas.next_fresh
+            atlas.next_fresh += 1u16
+            s
+        }
         let su: u64 = slot.to_u64()
         if atlas.occupied[su] {
             table_remove(mut atlas, atlas.keys[su])
             lru_remove(mut atlas, slot)
+            bake_unlink(mut atlas, slot)
+        } else {
+            atlas.used += 1u16
         }
-        atlas.used += 1u16
         atlas.keys[su] = canonical_key
         atlas.occupied[su] = true
         atlas.last_used_frames[su] = atlas.current_frame
@@ -658,6 +678,7 @@ priv fn touch_slot_u16_evicting(
     if victim == ICON_NONE || victim.to_u64() >= atlas.slot_cap {
         atlas.clear_all()
         atlas.used = 1u16
+        atlas.next_fresh = 1u16
         atlas.keys[0u64] = canonical_key
         atlas.occupied[0u64] = true
         atlas.last_used_frames[0u64] = atlas.current_frame
@@ -1046,6 +1067,7 @@ pub fn ItemIconAtlas.clear_all(mut atlas: ItemIconAtlas) {
         atlas.bake_prev[i] = ICON_NONE
         atlas.bake_next[i] = ICON_NONE
         atlas.pending_bake[i] = false
+        atlas.free_next[i] = ICON_NONE
         i += 1u64
     }
     let j: u64 = 0u64
@@ -1058,9 +1080,34 @@ pub fn ItemIconAtlas.clear_all(mut atlas: ItemIconAtlas) {
     atlas.bake_len = 0u16
     atlas.lru_head = ICON_NONE
     atlas.lru_tail = ICON_NONE
+    atlas.free_head = ICON_NONE
+    atlas.next_fresh = 0u16
     atlas.dirty_layers = 0u64
     atlas.used = 0u16
     atlas.generation = next_generation(atlas.generation)
+}
+
+/// Removes `canonical_key` from `atlas` in O(1), unlinking it from the hash table, LRU list,
+/// and pending bake queue, and returning its slot to the internal free list for reuse without
+/// bumping `generation` or incrementing `evictions`. Returns `false` if absent. Performs zero
+/// heap allocations.
+pub fn ItemIconAtlas.remove_entry(mut atlas: ItemIconAtlas, canonical_key: u64) -> bool {
+    let .Some(slot) = table_find(atlas, canonical_key) else {
+        return false
+    }
+    let su: u64 = slot.to_u64()
+    table_remove(mut atlas, canonical_key)
+    lru_remove(mut atlas, slot)
+    bake_unlink(mut atlas, slot)
+    atlas.occupied[su] = false
+    atlas.keys[su] = 0u64
+    atlas.last_used_frames[su] = 0u64
+    atlas.free_next[su] = atlas.free_head
+    atlas.free_head = slot
+    if atlas.used > 0u16 {
+        atlas.used -= 1u16
+    }
+    true
 }
 
 /// Alias for `ItemIconAtlas.clear_all` (clears all slots and bumps `generation`).

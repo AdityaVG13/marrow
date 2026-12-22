@@ -255,14 +255,26 @@ pub enum IconBlockKind {
     Orientable,
 }
 
-/// Returns `true` when a Minecraft model parent string references a `block/*` model.
+/// Returns `true` when a Minecraft model parent string references a `block/*` or
+/// `<namespace>:block/*` model.
 pub fn icon_model_is_block(parent: str) -> bool {
-    parent.starts_with("block/") || parent.starts_with("minecraft:block/")
+    let raw: [u8] = parent
+    if std.bytes.starts_with(raw, "block/") {
+        return raw.len() > 6u64
+    }
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if raw[i] == ':' {
+            return i > 0u64 && raw.len() > i + 7u64 && std.bytes.starts_with(raw[(i + 1u64)..raw.len()], "block/")
+        }
+        i += 1u64
+    }
+    false
 }
 
 /// Classifies a block model parent string into `CubeAll`, `CubeColumn`, or `Orientable`.
 pub fn icon_block_kind_from_parent(parent: str) -> IconBlockKind {
-    if parent.contains("orientable") {
+    if parent.contains("orientable") || parent.contains("north_cutout") {
         .Orientable
     } else if parent.contains("cube_column")
         || parent.contains("cube_bottom_top")
@@ -933,12 +945,68 @@ pub fn write_mmdl_quad_le(mut buf: [u8], off: u64, q: MmdlQuad) -> bool {
     true
 }
 
+priv const ICON_MMDL_META_HEADER_BYTES: u64 = 48u64
+priv const ICON_MMDL_META_FLAG: u32 = 1u32
+priv const ICON_MMDL_META_MODEL_BYTES: u64 = 64u64
+priv const ICON_MMDL_META_BSTATE_BYTES: u64 = 24u64
+priv const ICON_MMDL_META_TEX_BYTES: u64 = 24u64
+priv const ICON_MMDL_META_DISP_BYTES: u64 = 40u64
+priv const ICON_MMDL_META_VAR_BYTES: u64 = 32u64
+
+/// Returns `true` when `mmdl` encodes a compact `datapack` `MMDL` v1 metadata table
+/// (`48`-byte header with `MMDL_FLAG_METADATA` set and exact section byte bounds) rather
+/// than a legacy `16`-byte-header `BakedQuad` payload.
+pub fn icon_mmdl_is_metadata(mmdl: [u8]) -> bool {
+    let n: u64 = mmdl.len()
+    if n < ICON_MMDL_META_HEADER_BYTES {
+        return false
+    }
+    if wire.get_u32_le(mmdl, 0u64) != ICON_MMDL_MAGIC || wire.get_u32_le(mmdl, 4u64) != 1u32 {
+        return false
+    }
+    if (wire.get_u32_le(mmdl, 28u64) & ICON_MMDL_META_FLAG) == 0u32 {
+        return false
+    }
+    let mc: u64 = wire.get_u32_le(mmdl, 8u64).to_u64()
+    let bc: u64 = wire.get_u32_le(mmdl, 12u64).to_u64()
+    let tc: u64 = wire.get_u32_le(mmdl, 16u64).to_u64()
+    let dc: u64 = wire.get_u32_le(mmdl, 20u64).to_u64()
+    let vc: u64 = wire.get_u32_le(mmdl, 24u64).to_u64()
+    if mc > (n - ICON_MMDL_META_HEADER_BYTES) / ICON_MMDL_META_MODEL_BYTES {
+        return false
+    }
+    let bs_off: u64 = ICON_MMDL_META_HEADER_BYTES + mc * ICON_MMDL_META_MODEL_BYTES
+    if bc > (n - bs_off) / ICON_MMDL_META_BSTATE_BYTES {
+        return false
+    }
+    let tex_off: u64 = bs_off + bc * ICON_MMDL_META_BSTATE_BYTES
+    if tc > (n - tex_off) / ICON_MMDL_META_TEX_BYTES {
+        return false
+    }
+    let disp_off: u64 = tex_off + tc * ICON_MMDL_META_TEX_BYTES
+    if dc > (n - disp_off) / ICON_MMDL_META_DISP_BYTES {
+        return false
+    }
+    let var_off: u64 = disp_off + dc * ICON_MMDL_META_DISP_BYTES
+    if vc > (n - var_off) / ICON_MMDL_META_VAR_BYTES {
+        return false
+    }
+    if var_off + vc * ICON_MMDL_META_VAR_BYTES != n {
+        return false
+    }
+    wire.get_u32_le(mmdl, 32u64).to_u64() == bs_off
+        && wire.get_u32_le(mmdl, 36u64).to_u64() == tex_off
+        && wire.get_u32_le(mmdl, 40u64).to_u64() == disp_off
+        && wire.get_u32_le(mmdl, 44u64).to_u64() == var_off
+}
+
 /// Locates the `(byte_off, byte_len)` slice of `32 B` `MmdlQuad` records keyed by
-/// `model_key` inside a raw `SECT_MODELS_PACK` `"MMDL"` v1 byte slice.
-/// Returns `.None` on malformed headers, out-of-bounds offsets, or missing keys.
+/// `model_key` inside a legacy `SECT_MODELS_PACK` `"MMDL"` v1 `BakedQuad` byte slice.
+/// Returns `.None` for compact `MMDL` v1 metadata tables (`icon_mmdl_is_metadata`),
+/// malformed headers, overlapping or out-of-bounds offsets, or missing keys.
 pub fn locate_mmdl_model_quads(mmdl: [u8], model_key: u64) -> Option<(u64, u64)> {
     let sec_len: u64 = mmdl.len()
-    if sec_len < ICON_MMDL_HEADER_BYTES {
+    if sec_len < ICON_MMDL_HEADER_BYTES || icon_mmdl_is_metadata(mmdl) {
         return .None
     }
     let magic: u32 = wire.get_u32_le(mmdl, 0u64)
@@ -954,13 +1022,14 @@ pub fn locate_mmdl_model_quads(mmdl: [u8], model_key: u64) -> Option<(u64, u64)>
     if entries_bytes > sec_len - ICON_MMDL_HEADER_BYTES {
         return .None
     }
+    let min_quads_base: u64 = ICON_MMDL_HEADER_BYTES + entries_bytes
     let raw_quads_off: u64 = wire.get_u32_le(mmdl, 12u64).to_u64()
     let quads_base: u64 = if raw_quads_off == 0u64 {
-        ICON_MMDL_HEADER_BYTES + entries_bytes
+        min_quads_base
     } else {
         raw_quads_off
     }
-    if quads_base > sec_len {
+    if quads_base < min_quads_base || quads_base > sec_len {
         return .None
     }
     let i: u64 = 0u64
@@ -3220,4 +3289,1930 @@ pub fn IconBaker.destroy_gpu(mut b: IconBaker) needs { gl_api.GlDispatch } {
     gl_api.GlDispatch.delete_program(b.prog)
     b.prog = 0u32
     b.ready = false
+}
+
+// -----------------------------------------------------------------------------
+// Pure-Blood VFS asset index and Minecraft model-chain icon resolver (`caps: []`)
+// -----------------------------------------------------------------------------
+//
+// Resolves canonical `(ns, id)` item, block, fluid, and chemical keys into concrete
+// VFS PNG texture plans without holding OS/FFI capabilities. Supports:
+// - Minecraft `26.1.2` `assets/<ns>/items/<id>.json` wrappers
+// - Recursive `parent` chains and `#var` texture alias resolution (depth <= 8)
+// - Canonical texture key preference (`layer0`, `layer1`, `all`, `front`, `side`,
+//   `top`, `end`, `particle`, `base`, `texture`, `frame`, `0`, `1`, directional/common
+//   keys, then first valid `#`-resolved entry in declaration order)
+// - `26.1+` texture object values (`{"sprite": "ns:path"}`)
+// - `neoforge:composite` (`children`), `neoforge:separate_transforms` (`perspectives.gui`
+//   and `base`), `neoforge:fluid_container` (`fluid`), `endercore:modloaded` (`model`),
+//   `enderio:facades_item` (`model.parent`), `mekanism:energy_cube`,
+//   `refinedstorage:disk_drive`, `refinedstorage:disk_interface`,
+//   `refinedstorage:cable`, `refinedstorage:portable_grid`, `refinedstorage:pattern`,
+//   `marrow_fallback`, and model `overrides`
+// - `models/block/<id>.json`, `blockstates/<id>.json`, and direct PNG/suffix fallbacks
+// - Fluids (`block/<id>_still`, `liquid/<id>`, `liquid/liquid`) and chemicals with tint
+
+/// Maximum recursive model parent, child, and override chain depth (`8`).
+pub const ICON_RESOLVE_MAX_DEPTH: u32 = 8u32
+
+/// Maximum distinct model JSON assets fetched during a single icon resolve (`32`).
+pub const ICON_RESOLVE_MAX_MODELS: u32 = 32u32
+
+/// Maximum `#var` texture alias indirections followed per texture lookup (`8`).
+pub const ICON_RESOLVE_MAX_VAR_HOPS: u32 = 8u32
+
+/// Maximum merged texture bindings retained while resolving one icon (`64`).
+pub const ICON_RESOLVE_MAX_TEXTURES: u32 = 64u32
+
+/// Maximum `overrides` entries inspected on a single item model JSON (`8`).
+pub const ICON_RESOLVE_MAX_OVERRIDES: u32 = 8u32
+
+/// Maximum blockstate variant or multipart model references inspected per block (`4`).
+pub const ICON_RESOLVE_MAX_BS_MODELS: u32 = 4u32
+
+priv const ICON_VFS_MAX_PATH_BYTES: u64 = 512u64
+priv const ICON_RES_MAX_ITEM_JSON_DEPTH: u32 = 8u32
+priv const ICON_RES_MAX_ITEM_JSON_MODELS: u64 = 8u64
+
+priv const IR_PENDING_NONE: u8 = 0u8
+priv const IR_PENDING_ITEM_JSON: u8 = 1u8
+priv const IR_PENDING_MODEL: u8 = 2u8
+priv const IR_PENDING_BLOCKSTATE: u8 = 3u8
+
+priv const IR_PHASE_INIT: u8 = 0u8
+priv const IR_PHASE_MODELS: u8 = 1u8
+priv const IR_PHASE_DONE: u8 = 2u8
+
+/// Semantic catalog entry kind used to steer VFS icon resolution and tinting.
+@derive(Copy, Eq)
+pub enum IconEntryKind {
+    /// Standard inventory item (may wrap a block model or 2D sprite).
+    Item,
+    /// Block definition without a dedicated flat item sprite.
+    Block,
+    /// Fluid definition resolved through block model particle or `*_still` / `liquid/*`.
+    Fluid,
+    /// Gaseous chemical definition (matches `content.CHEM_GAS`).
+    ChemGas,
+    /// Infuse-type chemical definition (matches `content.CHEM_INFUSE`).
+    ChemInfuse,
+    /// Pigment chemical definition (matches `content.CHEM_PIGMENT`).
+    ChemPigment,
+    /// Slurry chemical definition (matches `content.CHEM_SLURRY`).
+    ChemSlurry,
+}
+
+/// Resolved rendering layout for an icon texture plan returned by `IconResolveSession`.
+@derive(Copy, Eq)
+pub enum IconResolvedKind {
+    /// Flat 2D sprite (`primary_path`, plus optional `layer1_path` overlay).
+    Flat,
+    /// Uniform 3D isometric cube (`primary_path` on all visible faces).
+    CubeAll,
+    /// 3D isometric column cube (`top_path` on top, `side_path` on visible sides).
+    CubeColumn,
+    /// 3D isometric orientable cube (`top_path`, `side_path` left, `front_path` right).
+    Orientable,
+    /// Flat 2D tinted fluid or chemical texture (`primary_path` with `tint_rgba`).
+    Fluid,
+}
+
+/// Metadata linking a canonical `xxh64("ns:id", 0)` key to its resource identifier and tint.
+pub struct IconEntryId {
+    /// Canonical `xxh64("ns:id", 0)` key.
+    pub key: u64,
+    /// Resource namespace (for example `"mekanism"`).
+    pub ns: str,
+    /// Resource path without namespace or extension (for example `"ingot_osmium"`).
+    pub id: str,
+    /// Semantic catalog entry kind.
+    pub kind: IconEntryKind,
+    /// Tint color in canonical `0xRRGGBBAA` order (`0` or `0xFFFF_FFFF` = untinted white).
+    pub tint_rgba: u32,
+}
+
+/// Concrete VFS PNG texture paths and hashes selected for baking one icon.
+pub struct IconResolvedPlan {
+    /// Target rasterization layout (`Flat`, `CubeAll`, `CubeColumn`, `Orientable`, or `Fluid`).
+    pub kind: IconResolvedKind,
+    /// Primary PNG VFS path (2D sprite, fluid sprite, or `CubeAll` base).
+    pub primary_path: str,
+    /// Optional second `item/generated` overlay PNG VFS path (empty when absent).
+    pub layer1_path: str,
+    /// Top-face PNG VFS path for block layouts (empty when absent).
+    pub top_path: str,
+    /// Side-face PNG VFS path for block layouts (empty when absent).
+    pub side_path: str,
+    /// Front-face PNG VFS path for `Orientable` layouts (empty when absent).
+    pub front_path: str,
+    /// Precomputed `xxh64(primary_path, 0)` hash (`0` when empty).
+    pub primary_hash: u64,
+    /// Precomputed `xxh64(layer1_path, 0)` hash (`0` when empty).
+    pub layer1_hash: u64,
+    /// Precomputed `xxh64(top_path, 0)` hash (`0` when empty).
+    pub top_hash: u64,
+    /// Precomputed `xxh64(side_path, 0)` hash (`0` when empty).
+    pub side_hash: u64,
+    /// Precomputed `xxh64(front_path, 0)` hash (`0` when empty).
+    pub front_hash: u64,
+    /// Canonical `0xRRGGBBAA` tint multiplier applied to the primary texture.
+    pub tint_rgba: u32,
+    /// `true` when the resolved plan represents a 3D block icon.
+    pub is_block: bool,
+}
+
+/// Single step produced by the sans-I/O `IconResolveSession` state machine.
+pub enum IconResolveStep {
+    /// Caller should load raw UTF-8 JSON bytes for `path` (hash `path_hash`) and call `supply_asset`.
+    NeedAsset {
+        /// Normalized VFS path (for example `"assets/mekanism/models/item/foo.json"`).
+        path: str,
+        /// Precomputed `xxh64(path, 0)` hash matching `.clot` `SECT_ASSET_VFS`.
+        path_hash: u64,
+    },
+    /// Resolution completed with `.Some(plan)` or `.None` when no backing texture exists.
+    Done {
+        /// Resolved texture plan, if any.
+        plan: Option<IconResolvedPlan>,
+    },
+}
+
+priv struct IbTexBinding {
+    pub key: str,
+    pub val: str,
+}
+
+priv struct IbQueuedModel {
+    pub ref_id: str,
+    pub depth: u32,
+}
+
+priv struct IbSubModelInfo {
+    pub parent: str,
+    pub model: str,
+}
+
+/// In-memory VFS index mapping `assets/` PNG/JSON path hashes and canonical `xxh64("ns:id", 0)`
+/// keys to `(ns, id, kind, tint_rgba)` descriptors for zero-I/O existence checks during icon baking.
+pub struct IconVfsIndex {
+    /// All indexed `.png` and `.json` VFS path hashes under `assets/`.
+    priv asset_hashes: Set<u64>,
+    /// All indexed `.png` VFS path hashes under `assets/`.
+    priv png_hashes: Set<u64>,
+    /// Storage for known `IconEntryId` records addressed by `entry_map`.
+    priv entries: Vec<IconEntryId>,
+    /// Maps canonical `xxh64("ns:id", 0)` key to its index in `entries`.
+    priv entry_map: Map<u64, u64>,
+    /// Keys registered explicitly via `register_id` (never overwritten by VFS-path heuristics).
+    priv explicit_keys: Set<u64>,
+}
+
+/// Sans-I/O state machine that walks `items/*.json`, model `parent` chains, custom loaders,
+/// `#var` aliases, `blockstates/*.json`, and direct PNG fallbacks for one icon entry.
+pub struct IconResolveSession {
+    priv ns: str,
+    priv id: str,
+    priv entry_kind: IconEntryKind,
+    priv tint_rgba: u32,
+    priv phase: u8,
+    priv pending_kind: u8,
+    priv pending_depth: u32,
+    priv pending_path: str,
+    priv pending_hash: u64,
+    priv queue: Vec<IbQueuedModel>,
+    priv q_head: u64,
+    priv visited_models: Set<u64>,
+    priv merged: Vec<IbTexBinding>,
+    priv is_block: bool,
+    priv block_kind: IconBlockKind,
+    priv gui_front: bool,
+    priv treat_as_fluid: bool,
+    priv fluid_ref: str,
+    priv fallback_tex: str,
+    priv tried_block_fallback: bool,
+    priv tried_fluid_model: bool,
+    priv done: bool,
+    priv result: Option<IconResolvedPlan>,
+}
+
+priv fn ib_slice_to_str(raw: [u8]) -> str {
+    let opt: Option<str> = try {
+        .Some(std.bytes.to_str(raw)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    match opt {
+        .Some(s) => s,
+        .None => "",
+    }
+}
+
+priv fn ib_cur_str_opt(cur: std.json.Cursor) -> Option<str> {
+    try {
+        if cur.kind()? is .Str {
+            .Some(cur.as_str()?)
+        } else {
+            .None
+        }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn ib_find_byte(raw: [u8], from_idx: u64, target: u8) -> Option<u64> {
+    let i: u64 = from_idx
+    while i < raw.len() {
+        if raw[i] == target {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn ib_is_safe_ident_bytes(raw: [u8]) -> bool {
+    if raw.len() == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let c: u8 = raw[i]
+        let ok: bool = (c >= 'a' && c <= 'z')
+            || (c >= '0' && c <= '9')
+            || c == '_'
+            || c == '-'
+            || c == '.'
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn ib_split_res_loc(raw: str) -> (str, str) {
+    let b: [u8] = raw
+    if b.len() == 0u64 {
+        return ("", "")
+    }
+    match ib_find_byte(b, 0u64, ':') {
+        .Some(c) => {
+            let ns: str = if c == 0u64 {
+                "minecraft"
+            } else {
+                ib_slice_to_str(b[0u64..c])
+            }
+            let path: str = ib_slice_to_str(b[(c + 1u64)..b.len()])
+            (move ns, move path)
+        }
+        .None => ("minecraft", raw.clone()),
+    }
+}
+
+priv fn ib_strip_suffix(raw: [u8], suffix: [u8]) -> [u8] from { raw } {
+    if suffix.len() <= raw.len() && std.bytes.ends_with(raw, suffix) {
+        raw[0u64..(raw.len() - suffix.len())]
+    } else {
+        raw
+    }
+}
+
+priv fn ib_strip_prefix(raw: [u8], prefix: [u8]) -> [u8] from { raw } {
+    if prefix.len() <= raw.len() && std.bytes.starts_with(raw, prefix) {
+        raw[prefix.len()..raw.len()]
+    } else {
+        raw
+    }
+}
+
+priv fn ib_is_builtin_model(ref_id: str) -> bool {
+    let b: [u8] = ref_id
+    std.bytes.starts_with(b, "builtin/") || std.bytes.starts_with(b, "minecraft:builtin/")
+}
+
+priv fn ib_hash_or_zero(path: str) -> u64 {
+    let b: [u8] = path
+    if b.len() == 0u64 {
+        0u64
+    } else {
+        prim.id_hash_full(b)
+    }
+}
+
+priv fn ib_norm_tint(tint_rgba: u32) -> u32 {
+    if tint_rgba == 0u32 { 0xFFFF_FFFFu32 } else { tint_rgba }
+}
+
+priv fn ib_clone_plan(p: IconResolvedPlan) -> IconResolvedPlan {
+    IconResolvedPlan {
+        kind: p.kind,
+        primary_path: p.primary_path.clone(),
+        layer1_path: p.layer1_path.clone(),
+        top_path: p.top_path.clone(),
+        side_path: p.side_path.clone(),
+        front_path: p.front_path.clone(),
+        primary_hash: p.primary_hash,
+        layer1_hash: p.layer1_hash,
+        top_hash: p.top_hash,
+        side_hash: p.side_hash,
+        front_hash: p.front_hash,
+        tint_rgba: p.tint_rgba,
+        is_block: p.is_block,
+    }
+}
+
+priv fn ib_clone_plan_opt(p: Option<IconResolvedPlan>) -> Option<IconResolvedPlan> {
+    match p {
+        .Some(v) => .Some(ib_clone_plan(v)),
+        .None => .None,
+    }
+}
+
+priv fn ib_entry_priority(k: IconEntryKind) -> u8 {
+    match k {
+        .Item => 3u8,
+        .Fluid => 2u8,
+        .ChemGas => 2u8,
+        .ChemInfuse => 2u8,
+        .ChemPigment => 2u8,
+        .ChemSlurry => 2u8,
+        .Block => 1u8,
+    }
+}
+
+priv fn ib_kind_is_chem(k: IconEntryKind) -> bool {
+    match k {
+        .ChemGas => true,
+        .ChemInfuse => true,
+        .ChemPigment => true,
+        .ChemSlurry => true,
+        .Item => false,
+        .Block => false,
+        .Fluid => false,
+    }
+}
+
+priv fn ib_make_flat_plan(kind: IconResolvedKind, primary: str, layer1: str, tint: u32) -> IconResolvedPlan {
+    let ph: u64 = ib_hash_or_zero(primary)
+    let lh: u64 = ib_hash_or_zero(layer1)
+    IconResolvedPlan {
+        kind: kind,
+        primary_path: primary.clone(),
+        layer1_path: layer1.clone(),
+        top_path: "",
+        side_path: "",
+        front_path: "",
+        primary_hash: ph,
+        layer1_hash: lh,
+        top_hash: 0u64,
+        side_hash: 0u64,
+        front_hash: 0u64,
+        tint_rgba: ib_norm_tint(tint),
+        is_block: false,
+    }
+}
+
+priv struct IbBlockFaces {
+    pub primary: str,
+    pub top: str,
+    pub side: str,
+    pub front: str,
+}
+
+priv fn ib_make_block_plan(kind: IconResolvedKind, faces: IbBlockFaces, tint: u32) -> IconResolvedPlan {
+    let ph: u64 = ib_hash_or_zero(faces.primary)
+    let th: u64 = ib_hash_or_zero(faces.top)
+    let sh: u64 = ib_hash_or_zero(faces.side)
+    let fh: u64 = ib_hash_or_zero(faces.front)
+    IconResolvedPlan {
+        kind: kind,
+        primary_path: faces.primary.clone(),
+        layer1_path: "",
+        top_path: faces.top.clone(),
+        side_path: faces.side.clone(),
+        front_path: faces.front.clone(),
+        primary_hash: ph,
+        layer1_hash: 0u64,
+        top_hash: th,
+        side_hash: sh,
+        front_hash: fh,
+        tint_rgba: ib_norm_tint(tint),
+        is_block: true,
+    }
+}
+
+priv fn ib_make_cube_all_plan(path: str, tint: u32) -> IconResolvedPlan {
+    let h: u64 = ib_hash_or_zero(path)
+    IconResolvedPlan {
+        kind: .CubeAll,
+        primary_path: path.clone(),
+        layer1_path: "",
+        top_path: path.clone(),
+        side_path: path.clone(),
+        front_path: path.clone(),
+        primary_hash: h,
+        layer1_hash: 0u64,
+        top_hash: h,
+        side_hash: h,
+        front_hash: h,
+        tint_rgba: ib_norm_tint(tint),
+        is_block: true,
+    }
+}
+
+/// Normalizes a Minecraft resource location to `"<namespace>:<path>"`, defaulting omitted
+/// namespaces to `"minecraft"`. Returns `""` when the path is empty.
+pub fn icon_normalize_res_loc(raw: str) -> str {
+    let (ns, path): (str, str) = ib_split_res_loc(raw)
+    if ns.len() == 0u64 || path.len() == 0u64 {
+        return ""
+    }
+    "${ns}:${path}"
+}
+
+/// Converts a Minecraft model resource location (for example `"block/stone"` or
+/// `"mekanism:block/steel_casing"`) to its VFS path `"assets/<ns>/models/<path>.json"`.
+/// Strips an optional trailing `".json"` and returns `""` on empty, `.obj`, or unsafe paths.
+pub fn icon_res_loc_to_model_path(ref_id: str) -> str {
+    let (ns, path): (str, str) = ib_split_res_loc(ref_id)
+    let nsb: [u8] = ns
+    let pb: [u8] = path
+    if !ib_is_safe_ident_bytes(nsb) || pb.len() == 0u64 || std.bytes.ends_with(pb, ".obj") {
+        return ""
+    }
+    let clean_b: [u8] = ib_strip_suffix(pb, ".json")
+    if clean_b.len() == 0u64 || !prim.is_safe_rel_path(clean_b) {
+        return ""
+    }
+    let clean: str = ib_slice_to_str(clean_b)
+    if clean.len() == 0u64 {
+        return ""
+    }
+    "assets/${ns}/models/${clean}.json"
+}
+
+/// Converts a Minecraft texture resource location (for example `"item/diamond"` or
+/// `"mekanism:block/steel_casing"`) to its VFS path `"assets/<ns>/textures/<path>.png"`.
+/// Strips an optional trailing `".png"` and returns `""` on empty, `#var`, or unsafe paths.
+pub fn icon_res_loc_to_texture_path(ref_id: str) -> str {
+    let raw: [u8] = ref_id
+    if raw.len() == 0u64 || raw[0u64] == '#' {
+        return ""
+    }
+    let (ns, path): (str, str) = ib_split_res_loc(ref_id)
+    let nsb: [u8] = ns
+    let pb: [u8] = path
+    if !ib_is_safe_ident_bytes(nsb) || pb.len() == 0u64 {
+        return ""
+    }
+    let clean_b: [u8] = ib_strip_suffix(pb, ".png")
+    if clean_b.len() == 0u64 || !prim.is_safe_rel_path(clean_b) {
+        return ""
+    }
+    let clean: str = ib_slice_to_str(clean_b)
+    if clean.len() == 0u64 {
+        return ""
+    }
+    "assets/${ns}/textures/${clean}.png"
+}
+
+priv fn ib_push_unique_str(mut out: Vec<str>, val: str, cap: u64) {
+    if val.len() == 0u64 || out.len() >= cap {
+        return
+    }
+    let vb: [u8] = val
+    let i: u64 = 0u64
+    while i < out.len() {
+        let eb: [u8] = out[i]
+        if std.bytes.eq(eb, vb) {
+            return
+        }
+        i += 1u64
+    }
+    out.push(val.clone())
+}
+
+priv fn ib_extract_item_json_cur(cur: std.json.Cursor, mut out: Vec<str>, depth: u32) {
+    if depth > ICON_RES_MAX_ITEM_JSON_DEPTH || out.len() >= ICON_RES_MAX_ITEM_JSON_MODELS {
+        return
+    }
+    let k: std.json.Kind = try { cur.kind()? } catch { std.json.Bad { .. } => return }
+    if k is .Str {
+        let s: str = try { cur.as_str()? } catch { std.json.Bad { .. } => return }
+        ib_push_unique_str(mut out, s, ICON_RES_MAX_ITEM_JSON_MODELS)
+        return
+    }
+    if k is .Array {
+        let ait: std.json.Cursor = cur
+        loop {
+            if out.len() >= ICON_RES_MAX_ITEM_JSON_MODELS {
+                break
+            }
+            let el: Option<std.json.Cursor> = try { ait.next_elem()? } catch { std.json.Bad { .. } => break }
+            match el {
+                .None => break,
+                .Some(ec) => ib_extract_item_json_cur(ec, mut out, depth + 1u32),
+            }
+        }
+        return
+    }
+    if !(k is .Object) {
+        return
+    }
+    let it: std.json.Cursor = cur
+    loop {
+        if out.len() >= ICON_RES_MAX_ITEM_JSON_MODELS {
+            break
+        }
+        let f_opt: Option<std.json.Field> = try { it.next_field()? } catch { std.json.Bad { .. } => break }
+        match f_opt {
+            .None => break,
+            .Some(f) => {
+                if f.key_eq("model")
+                    || f.key_eq("base")
+                    || f.key_eq("fallback")
+                    || f.key_eq("on_false")
+                    || f.key_eq("on_true")
+                    || f.key_eq("models")
+                    || f.key_eq("cases")
+                    || f.key_eq("entries")
+                {
+                    ib_extract_item_json_cur(f.value, mut out, depth + 1u32)
+                }
+            }
+        }
+    }
+}
+
+/// Extracts candidate model resource locations from a Minecraft `26.1.2`
+/// `assets/<ns>/items/<id>.json` definition (`minecraft:model`, `composite`, `condition`,
+/// `select`, `range_dispatch`, `special`). Returns an empty `Vec` on malformed JSON.
+pub fn icon_parse_items_json_models(json_bytes: [u8]) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    if json_bytes.len() == 0u64 {
+        return out
+    }
+    ib_extract_item_json_cur(std.json.Cursor.new(json_bytes), mut out, 0u32)
+    out
+}
+
+priv fn ib_extract_bs_apply(cur: std.json.Cursor, mut out: Vec<str>, cap: u64) {
+    if out.len() >= cap {
+        return
+    }
+    let k: std.json.Kind = try { cur.kind()? } catch { std.json.Bad { .. } => return }
+    if k is .Array {
+        let ait: std.json.Cursor = cur
+        loop {
+            if out.len() >= cap {
+                break
+            }
+            let el: Option<std.json.Cursor> = try { ait.next_elem()? } catch { std.json.Bad { .. } => break }
+            match el {
+                .None => break,
+                .Some(ec) => ib_extract_bs_apply(ec, mut out, cap),
+            }
+        }
+        return
+    }
+    if !(k is .Object) {
+        return
+    }
+    let it: std.json.Cursor = cur
+    loop {
+        let f_opt: Option<std.json.Field> = try { it.next_field()? } catch { std.json.Bad { .. } => break }
+        match f_opt {
+            .None => break,
+            .Some(f) => {
+                if f.key_eq("model") {
+                    let vk: std.json.Kind = try { f.value.kind()? } catch { std.json.Bad { .. } => continue }
+                    if vk is .Str {
+                        let s: str = try { f.value.as_str()? } catch { std.json.Bad { .. } => continue }
+                        ib_push_unique_str(mut out, s, cap)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Extracts up to `ICON_RESOLVE_MAX_BS_MODELS` model resource locations from a Minecraft
+/// `assets/<ns>/blockstates/<id>.json` file, preferring the default `""` variant first.
+pub fn icon_parse_blockstate_models(json_bytes: [u8]) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let deferred: Vec<str> = Vec.new<str>()
+    let cap: u64 = ICON_RESOLVE_MAX_BS_MODELS.to_u64()
+    if json_bytes.len() == 0u64 {
+        return out
+    }
+    let root: std.json.Cursor = std.json.Cursor.new(json_bytes)
+    let rk: std.json.Kind = try { root.kind()? } catch { std.json.Bad { .. } => return out }
+    if !(rk is .Object) {
+        return out
+    }
+    loop {
+        let f_opt: Option<std.json.Field> = try { root.next_field()? } catch { std.json.Bad { .. } => break }
+        match f_opt {
+            .None => break,
+            .Some(f) => {
+                if f.key_eq("variants") {
+                    let vk: std.json.Kind = try { f.value.kind()? } catch { std.json.Bad { .. } => continue }
+                    if vk is .Object {
+                        let vit: std.json.Cursor = f.value
+                        loop {
+                            let vf_opt: Option<std.json.Field> = try { vit.next_field()? } catch { std.json.Bad { .. } => break }
+                            match vf_opt {
+                                .None => break,
+                                .Some(vf) => {
+                                    if vf.key_eq("") {
+                                        ib_extract_bs_apply(vf.value, mut out, cap)
+                                    } else {
+                                        ib_extract_bs_apply(vf.value, mut deferred, cap)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if f.key_eq("multipart") {
+                    let mk: std.json.Kind = try { f.value.kind()? } catch { std.json.Bad { .. } => continue }
+                    if mk is .Array {
+                        let mit: std.json.Cursor = f.value
+                        loop {
+                            if deferred.len() >= cap {
+                                break
+                            }
+                            let el: Option<std.json.Cursor> = try { mit.next_elem()? } catch { std.json.Bad { .. } => break }
+                            match el {
+                                .None => break,
+                                .Some(ec) => {
+                                    let ek: std.json.Kind = try { ec.kind()? } catch { std.json.Bad { .. } => continue }
+                                    if ek is .Object {
+                                        let eit: std.json.Cursor = ec
+                                        loop {
+                                            let ef_opt: Option<std.json.Field> = try { eit.next_field()? } catch { std.json.Bad { .. } => break }
+                                            match ef_opt {
+                                                .None => break,
+                                                .Some(ef) => {
+                                                    if ef.key_eq("apply") {
+                                                        ib_extract_bs_apply(ef.value, mut deferred, cap)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let di: u64 = 0u64
+    while di < deferred.len() && out.len() < cap {
+        ib_push_unique_str(mut out, deferred[di].clone(), cap)
+        di += 1u64
+    }
+    out
+}
+
+/// Allocates an empty `IconVfsIndex`.
+pub fn IconVfsIndex.new() -> IconVfsIndex {
+    IconVfsIndex {
+        asset_hashes: Set.new<u64>(),
+        png_hashes: Set.new<u64>(),
+        entries: Vec.new<IconEntryId>(),
+        entry_map: Map.new<u64, u64>(),
+        explicit_keys: Set.new<u64>(),
+    }
+}
+
+/// Clears all indexed asset hashes and entry mappings (call on resource-pack or `.clot` reload).
+pub fn IconVfsIndex.clear(mut idx: IconVfsIndex) {
+    idx.asset_hashes.clear()
+    idx.png_hashes.clear()
+    idx.entries.clear()
+    idx.entry_map.clear()
+    idx.explicit_keys.clear()
+}
+
+/// Returns the total number of indexed `.png` and `.json` asset hashes.
+pub fn IconVfsIndex.asset_count(idx: IconVfsIndex) -> u64 {
+    idx.asset_hashes.len()
+}
+
+/// Returns the total number of indexed `.png` texture hashes.
+pub fn IconVfsIndex.png_count(idx: IconVfsIndex) -> u64 {
+    idx.png_hashes.len()
+}
+
+/// Returns the number of canonical `(ns, id)` entries indexed.
+pub fn IconVfsIndex.entry_count(idx: IconVfsIndex) -> u64 {
+    idx.entries.len()
+}
+
+/// Returns `true` when `path_hash` (`xxh64(path, 0)`) was indexed as a `.png` or `.json` asset.
+pub fn IconVfsIndex.has_asset_hash(idx: IconVfsIndex, path_hash: u64) -> bool {
+    path_hash != 0u64 && idx.asset_hashes.contains(path_hash)
+}
+
+/// Returns `true` when `path_hash` (`xxh64(path, 0)`) was indexed as a `.png` texture.
+pub fn IconVfsIndex.has_png_hash(idx: IconVfsIndex, path_hash: u64) -> bool {
+    path_hash != 0u64 && idx.png_hashes.contains(path_hash)
+}
+
+/// Returns `true` when `path` was indexed as a `.png` texture.
+pub fn IconVfsIndex.has_png(idx: IconVfsIndex, path: str) -> bool {
+    let h: u64 = ib_hash_or_zero(path)
+    h != 0u64 && idx.png_hashes.contains(h)
+}
+
+priv fn ib_vfs_put_heuristic(mut idx: IconVfsIndex, ns: [u8], id: [u8], kind: IconEntryKind) {
+    if ns.len() == 0u64 || id.len() == 0u64 {
+        return
+    }
+    let key: u64 = prim.id_hash(ns, id)
+    if key == 0u64 || idx.explicit_keys.contains(key) {
+        return
+    }
+    if idx.entry_map.lookup(key) is .Some(slot) {
+        if slot < idx.entries.len() && ib_entry_priority(kind) > ib_entry_priority(idx.entries[slot].kind) {
+            idx.entries[slot].kind = kind
+        }
+        return
+    }
+    let ns_s: str = ib_slice_to_str(ns)
+    let id_s: str = ib_slice_to_str(id)
+    if ns_s.len() == 0u64 || id_s.len() == 0u64 {
+        return
+    }
+    let pos: u64 = idx.entries.len()
+    idx.entries.push(IconEntryId {
+        key: key,
+        ns: move ns_s,
+        id: move id_s,
+        kind: kind,
+        tint_rgba: 0xFFFF_FFFFu32,
+    })
+    idx.entry_map.insert(key, pos)
+}
+
+/// Explicitly registers `(ns, id)` with semantic `kind` and canonical `0xRRGGBBAA` `tint_rgba`
+/// (`0` or `0xFFFF_FFFF` = untinted white), taking precedence over VFS-path heuristics.
+/// Returns the canonical `xxh64("ns:id", 0)` key (or `0` when `ns` or `id` is empty).
+pub fn IconVfsIndex.register_id(
+    mut idx: IconVfsIndex,
+    ns: str,
+    id: str,
+    kind: IconEntryKind,
+    tint_rgba: u32,
+) -> u64 {
+    let nsb: [u8] = ns
+    let idb: [u8] = id
+    if nsb.len() == 0u64 || idb.len() == 0u64 {
+        return 0u64
+    }
+    let key: u64 = prim.id_hash(nsb, idb)
+    if key == 0u64 {
+        return 0u64
+    }
+    let tint: u32 = ib_norm_tint(tint_rgba)
+    let _ = idx.explicit_keys.insert(key)
+    if idx.entry_map.lookup(key) is .Some(slot) {
+        if slot < idx.entries.len() {
+            idx.entries[slot].ns = ns.clone()
+            idx.entries[slot].id = id.clone()
+            idx.entries[slot].kind = kind
+            idx.entries[slot].tint_rgba = tint
+            return key
+        }
+    }
+    let pos: u64 = idx.entries.len()
+    idx.entries.push(IconEntryId {
+        key: key,
+        ns: ns.clone(),
+        id: id.clone(),
+        kind: kind,
+        tint_rgba: tint,
+    })
+    idx.entry_map.insert(key, pos)
+    key
+}
+
+/// Looks up the indexed `(ns, id, kind, tint_rgba)` metadata for canonical `key`.
+pub fn IconVfsIndex.lookup_id(idx: IconVfsIndex, key: u64) -> Option<IconEntryId> {
+    if key == 0u64 {
+        return .None
+    }
+    let .Some(slot) = idx.entry_map.lookup(key) else {
+        return .None
+    }
+    if slot >= idx.entries.len() {
+        return .None
+    }
+    .Some(IconEntryId {
+        key: idx.entries[slot].key,
+        ns: idx.entries[slot].ns.clone(),
+        id: idx.entries[slot].id.clone(),
+        kind: idx.entries[slot].kind,
+        tint_rgba: idx.entries[slot].tint_rgba,
+    })
+}
+
+/// Indexes one VFS entry path under `assets/` (`.png` or `.json`, length `<= 512`).
+/// When `path_hash == 0`, computes `prim.id_hash_full(raw)` automatically.
+pub fn IconVfsIndex.insert_path(mut idx: IconVfsIndex, raw: [u8], path_hash: u64) {
+    let n: u64 = raw.len()
+    if n < 14u64 || n > ICON_VFS_MAX_PATH_BYTES || !std.bytes.starts_with(raw, "assets/") {
+        return
+    }
+    let is_png: bool = std.bytes.ends_with(raw, ".png")
+    let is_json: bool = !is_png && std.bytes.ends_with(raw, ".json")
+    if !is_png && !is_json {
+        return
+    }
+    let h: u64 = if path_hash != 0u64 { path_hash } else { prim.id_hash_full(raw) }
+    if h == 0u64 {
+        return
+    }
+    let .Some(ns_end) = ib_find_byte(raw, 7u64, '/') else {
+        return
+    }
+    if ns_end <= 7u64 || ns_end + 1u64 >= n {
+        return
+    }
+    let _ = idx.asset_hashes.insert(h)
+    if is_png {
+        let _ = idx.png_hashes.insert(h)
+    }
+    let ns: [u8] = raw[7u64..ns_end]
+    let ext_len: u64 = if is_png { 4u64 } else { 5u64 }
+    let body_end: u64 = n - ext_len
+    let tail_start: u64 = ns_end + 1u64
+    if tail_start >= body_end {
+        return
+    }
+    let tail: [u8] = raw[tail_start..body_end]
+    if is_json {
+        if std.bytes.starts_with(tail, "items/") {
+            ib_vfs_put_heuristic(mut idx, ns, tail[6u64..tail.len()], .Item)
+        } else if std.bytes.starts_with(tail, "models/item/") {
+            ib_vfs_put_heuristic(mut idx, ns, tail[12u64..tail.len()], .Item)
+        } else if std.bytes.starts_with(tail, "models/block/") {
+            ib_vfs_put_heuristic(mut idx, ns, tail[13u64..tail.len()], .Block)
+        } else if std.bytes.starts_with(tail, "blockstates/") {
+            ib_vfs_put_heuristic(mut idx, ns, tail[12u64..tail.len()], .Block)
+        }
+        return
+    }
+    if std.bytes.starts_with(tail, "textures/item/") {
+        ib_vfs_put_heuristic(mut idx, ns, tail[14u64..tail.len()], .Item)
+    } else if std.bytes.starts_with(tail, "textures/items/") {
+        ib_vfs_put_heuristic(mut idx, ns, tail[15u64..tail.len()], .Item)
+    } else if std.bytes.starts_with(tail, "textures/block/") || std.bytes.starts_with(tail, "textures/blocks/") {
+        let off: u64 = if std.bytes.starts_with(tail, "textures/block/") { 15u64 } else { 16u64 }
+        let sub: [u8] = tail[off..tail.len()]
+        ib_vfs_put_heuristic(mut idx, ns, sub, .Block)
+        if sub.len() > 4u64 && std.bytes.ends_with(sub, "_top") {
+            ib_vfs_put_heuristic(mut idx, ns, sub[0u64..(sub.len() - 4u64)], .Block)
+        } else if sub.len() > 4u64 && std.bytes.ends_with(sub, "_end") {
+            ib_vfs_put_heuristic(mut idx, ns, sub[0u64..(sub.len() - 4u64)], .Block)
+        } else if sub.len() > 5u64 && std.bytes.ends_with(sub, "_side") {
+            ib_vfs_put_heuristic(mut idx, ns, sub[0u64..(sub.len() - 5u64)], .Block)
+        } else if sub.len() > 6u64 && std.bytes.ends_with(sub, "_front") {
+            ib_vfs_put_heuristic(mut idx, ns, sub[0u64..(sub.len() - 6u64)], .Block)
+        } else if sub.len() > 6u64 && std.bytes.ends_with(sub, "_still") {
+            ib_vfs_put_heuristic(mut idx, ns, sub[0u64..(sub.len() - 6u64)], .Fluid)
+        }
+    } else if std.bytes.starts_with(tail, "textures/liquid/") {
+        ib_vfs_put_heuristic(mut idx, ns, tail[16u64..tail.len()], .Fluid)
+    } else if std.bytes.starts_with(tail, "textures/fluid/") {
+        ib_vfs_put_heuristic(mut idx, ns, tail[15u64..tail.len()], .Fluid)
+    }
+}
+
+/// Starts a sans-I/O `IconResolveSession` for an explicit `(ns, id, kind, tint_rgba)` tuple.
+pub fn IconResolveSession.start_named(
+    ns: str,
+    id: str,
+    kind: IconEntryKind,
+    tint_rgba: u32,
+) -> IconResolveSession {
+    let empty_id: bool = ns.len() == 0u64 || id.len() == 0u64
+    IconResolveSession {
+        ns: ns.clone(),
+        id: id.clone(),
+        entry_kind: kind,
+        tint_rgba: ib_norm_tint(tint_rgba),
+        phase: if empty_id { IR_PHASE_DONE } else { IR_PHASE_INIT },
+        pending_kind: IR_PENDING_NONE,
+        pending_depth: 0u32,
+        pending_path: "",
+        pending_hash: 0u64,
+        queue: Vec.new<IbQueuedModel>(),
+        q_head: 0u64,
+        visited_models: Set.new<u64>(),
+        merged: Vec.new<IbTexBinding>(),
+        is_block: kind == .Block,
+        block_kind: .CubeAll,
+        gui_front: false,
+        treat_as_fluid: kind == .Fluid,
+        fluid_ref: "",
+        fallback_tex: "",
+        tried_block_fallback: false,
+        tried_fluid_model: false,
+        done: empty_id,
+        result: .None,
+    }
+}
+
+/// Starts a sans-I/O `IconResolveSession` for canonical `key` registered in `idx`.
+/// Returns a completed `.None` session when `key` is unknown.
+pub fn IconVfsIndex.start_resolve(idx: IconVfsIndex, key: u64) -> IconResolveSession {
+    match idx.lookup_id(key) {
+        .Some(ent) => IconResolveSession.start_named(ent.ns, ent.id, ent.kind, ent.tint_rgba),
+        .None => IconResolveSession.start_named("", "", .Item, 0xFFFF_FFFFu32),
+    }
+}
+
+priv fn ib_merged_put_absent(mut merged: Vec<IbTexBinding>, key: str, val: str) {
+    if merged.len() >= ICON_RESOLVE_MAX_TEXTURES.to_u64() || key.len() == 0u64 || val.len() == 0u64 {
+        return
+    }
+    let kb: [u8] = key
+    let i: u64 = 0u64
+    while i < merged.len() {
+        let eb: [u8] = merged[i].key
+        if std.bytes.eq(eb, kb) {
+            return
+        }
+        i += 1u64
+    }
+    merged.push(IbTexBinding { key: key.clone(), val: val.clone() })
+}
+
+priv fn ib_merged_find(merged: Vec<IbTexBinding>, key: [u8]) -> Option<str> {
+    let i: u64 = 0u64
+    while i < merged.len() {
+        let eb: [u8] = merged[i].key
+        if std.bytes.eq(eb, key) {
+            return .Some(merged[i].val.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn ib_resolve_tex_var(val: str, merged: Vec<IbTexBinding>) -> str {
+    let cur: str = val.clone()
+    let hop: u32 = 0u32
+    while hop <= ICON_RESOLVE_MAX_VAR_HOPS {
+        let cb: [u8] = cur
+        if cb.len() == 0u64 {
+            return ""
+        }
+        if cb[0u64] != '#' {
+            return cur
+        }
+        if cb.len() == 1u64 {
+            return ""
+        }
+        match ib_merged_find(merged, cb[1u64..cb.len()]) {
+            .Some(next_v) => cur = move next_v,
+            .None => return "",
+        }
+        hop += 1u32
+    }
+    ""
+}
+
+priv fn ib_resolve_key_png(idx: IconVfsIndex, merged: Vec<IbTexBinding>, key: str) -> str {
+    let kb: [u8] = key
+    let .Some(raw_val) = ib_merged_find(merged, kb) else {
+        return ""
+    }
+    let concrete: str = ib_resolve_tex_var(raw_val, merged)
+    if concrete.len() == 0u64 {
+        return ""
+    }
+    let vp: str = icon_res_loc_to_texture_path(concrete)
+    if vp.len() > 0u64 && idx.has_png(vp) {
+        vp
+    } else {
+        ""
+    }
+}
+
+priv fn ib_pick_first_key_png(idx: IconVfsIndex, merged: Vec<IbTexBinding>, keys: [str]) -> str {
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let p: str = ib_resolve_key_png(idx, merged, keys[i])
+        if p.len() > 0u64 {
+            return p
+        }
+        i += 1u64
+    }
+    ""
+}
+
+priv fn ib_pick_any_png(idx: IconVfsIndex, merged: Vec<IbTexBinding>) -> str {
+    let pref: [str; 29] = [
+        "layer0", "layer1", "all", "front", "side", "top", "end",
+        "particle", "base", "texture", "frame", "0", "1",
+        "north", "south", "east", "west", "up", "down",
+        "panel", "wall", "cutout", "overlay", "body", "casing",
+        "glass", "cable", "texture0", "texture1",
+    ]
+    let p: str = ib_pick_first_key_png(idx, merged, pref)
+    if p.len() > 0u64 {
+        return p
+    }
+    let i: u64 = 0u64
+    while i < merged.len() {
+        let concrete: str = ib_resolve_tex_var(merged[i].val.clone(), merged)
+        if concrete.len() > 0u64 {
+            let vp: str = icon_res_loc_to_texture_path(concrete)
+            if vp.len() > 0u64 && idx.has_png(vp) {
+                return vp
+            }
+        }
+        i += 1u64
+    }
+    ""
+}
+
+priv fn ib_pick_plan_from_merged(s: IconResolveSession, idx: IconVfsIndex) -> Option<IconResolvedPlan> {
+    if s.treat_as_fluid {
+        let fp: str = ib_pick_any_png(idx, s.merged)
+        if fp.len() > 0u64 {
+            return .Some(ib_make_flat_plan(.Fluid, fp, "", s.tint_rgba))
+        }
+        return .None
+    }
+    let layer0: str = ib_resolve_key_png(idx, s.merged, "layer0")
+    if layer0.len() > 0u64 {
+        let layer1: str = ib_resolve_key_png(idx, s.merged, "layer1")
+        return .Some(ib_make_flat_plan(.Flat, layer0, layer1, s.tint_rgba))
+    }
+    if s.is_block {
+        let top_keys: [str; 4] = ["top", "up", "end", "panel"]
+        let side_keys: [str; 4] = ["side", "west", "east", "wall"]
+        let front_keys: [str; 3] = ["front", "north", "south"]
+        let top_p: str = ib_pick_first_key_png(idx, s.merged, top_keys)
+        let side_p: str = ib_pick_first_key_png(idx, s.merged, side_keys)
+        let front_p: str = ib_pick_first_key_png(idx, s.merged, front_keys)
+        let all_p: str = ib_resolve_key_png(idx, s.merged, "all")
+        let base_p: str = if all_p.len() > 0u64 { all_p } else { ib_pick_any_png(idx, s.merged) }
+        if base_p.len() == 0u64 {
+            return .None
+        }
+        let has_top: bool = top_p.len() > 0u64
+        let has_side: bool = side_p.len() > 0u64
+        let has_front: bool = front_p.len() > 0u64
+        let front_diff: bool = has_front && !std.bytes.eq(front_p, base_p)
+        let top_diff: bool = has_top && !std.bytes.eq(top_p, base_p)
+        if has_front && (has_top || has_side || front_diff || s.block_kind == .Orientable) {
+            let t_use: str = if has_top { top_p } else { base_p.clone() }
+            let s_use: str = if has_side { side_p } else { base_p.clone() }
+            return .Some(ib_make_block_plan(.Orientable, IbBlockFaces { primary: front_p.clone(), top: move t_use, side: move s_use, front: move front_p }, s.tint_rgba))
+        }
+        if has_top && (has_side || top_diff || s.block_kind == .CubeColumn) {
+            let s_use: str = if has_side { side_p } else { base_p.clone() }
+            return .Some(ib_make_block_plan(.CubeColumn, IbBlockFaces { primary: top_p.clone(), top: move top_p, side: s_use.clone(), front: move s_use }, s.tint_rgba))
+        }
+        return .Some(ib_make_cube_all_plan(base_p, s.tint_rgba))
+    }
+    let any_p: str = ib_pick_any_png(idx, s.merged)
+    if any_p.len() > 0u64 {
+        return .Some(ib_make_flat_plan(.Flat, any_p, "", s.tint_rgba))
+    }
+    if s.fallback_tex.len() > 0u64 {
+        let fb: str = icon_res_loc_to_texture_path(s.fallback_tex)
+        if fb.len() > 0u64 && idx.has_png(fb) {
+            return .Some(ib_make_flat_plan(.Flat, fb, "", s.tint_rgba))
+        }
+    }
+    .None
+}
+
+priv fn ib_probe_png(idx: IconVfsIndex, path: str) -> str {
+    if path.len() > 0u64 && idx.has_png(path) { path.clone() } else { "" }
+}
+
+priv fn ib_fluid_base_id(id: str) -> str {
+    let b: [u8] = id
+    let b1: [u8] = ib_strip_prefix(b, "fluid_")
+    let b2: [u8] = ib_strip_suffix(b1, "_still")
+    let b3: [u8] = ib_strip_suffix(b2, "_flowing")
+    let s: str = ib_slice_to_str(b3)
+    if s.len() > 0u64 { s } else { id.clone() }
+}
+
+priv fn ib_resolve_fluid_tex(idx: IconVfsIndex, ns: str, id: str) -> str {
+    let base: str = ib_fluid_base_id(id)
+    let c0: str = ib_probe_png(idx, "assets/${ns}/textures/block/${base}_still.png")
+    if c0.len() > 0u64 { return c0 }
+    let c1: str = ib_probe_png(idx, "assets/${ns}/textures/block/${id}_still.png")
+    if c1.len() > 0u64 { return c1 }
+    let c2: str = ib_probe_png(idx, "assets/${ns}/textures/block/fluid/${base}_still.png")
+    if c2.len() > 0u64 { return c2 }
+    let c3: str = ib_probe_png(idx, "assets/${ns}/textures/fluid/${base}_still.png")
+    if c3.len() > 0u64 { return c3 }
+    let c4: str = ib_probe_png(idx, "assets/${ns}/textures/liquid/${base}.png")
+    if c4.len() > 0u64 { return c4 }
+    let c5: str = ib_probe_png(idx, "assets/${ns}/textures/liquid/${base}_still.png")
+    if c5.len() > 0u64 { return c5 }
+    let c6: str = ib_probe_png(idx, "assets/${ns}/textures/liquid/liquid.png")
+    if c6.len() > 0u64 { return c6 }
+    let c7: str = ib_probe_png(idx, "assets/${ns}/textures/liquid/liquid_flow.png")
+    if c7.len() > 0u64 { return c7 }
+    let c8: str = ib_probe_png(idx, "assets/${ns}/textures/block/${base}.png")
+    if c8.len() > 0u64 { return c8 }
+    let c9: str = ib_probe_png(idx, "assets/mekanism/textures/liquid/${base}.png")
+    if c9.len() > 0u64 { return c9 }
+    ib_probe_png(idx, "assets/mekanism/textures/liquid/liquid.png")
+}
+
+priv fn ib_resolve_chem_tex(idx: IconVfsIndex, ns: str, id: str, kind: IconEntryKind) -> str {
+    if kind == .ChemInfuse {
+        let a: str = ib_probe_png(idx, "assets/${ns}/textures/infuse_type/${id}.png")
+        if a.len() > 0u64 { return a }
+        let b: str = ib_probe_png(idx, "assets/${ns}/textures/infuse_type/base.png")
+        if b.len() > 0u64 { return b }
+    } else if kind == .ChemPigment {
+        let a: str = ib_probe_png(idx, "assets/${ns}/textures/pigment/${id}.png")
+        if a.len() > 0u64 { return a }
+        let b: str = ib_probe_png(idx, "assets/${ns}/textures/pigment/base.png")
+        if b.len() > 0u64 { return b }
+    } else if kind == .ChemSlurry {
+        let idb: [u8] = id
+        if std.bytes.starts_with(idb, "dirty_") {
+            let d: str = ib_probe_png(idx, "assets/${ns}/textures/slurry/dirty.png")
+            if d.len() > 0u64 { return d }
+        }
+        let c: str = ib_probe_png(idx, "assets/${ns}/textures/slurry/clean.png")
+        if c.len() > 0u64 { return c }
+        let d2: str = ib_probe_png(idx, "assets/${ns}/textures/slurry/dirty.png")
+        if d2.len() > 0u64 { return d2 }
+    }
+    let l0: str = ib_probe_png(idx, "assets/${ns}/textures/liquid/${id}.png")
+    if l0.len() > 0u64 { return l0 }
+    let l1: str = ib_probe_png(idx, "assets/${ns}/textures/liquid/liquid.png")
+    if l1.len() > 0u64 { return l1 }
+    ib_probe_png(idx, "assets/mekanism/textures/liquid/liquid.png")
+}
+
+priv fn ib_resolve_direct_png_fallback(idx: IconVfsIndex, ns: str, id: str, tint: u32) -> Option<IconResolvedPlan> {
+    let base_p: str = ib_probe_png(idx, "assets/${ns}/textures/block/${id}.png")
+    let top_p: str = ib_probe_png(idx, "assets/${ns}/textures/block/${id}_top.png")
+    let end_p: str = if top_p.len() > 0u64 { top_p } else { ib_probe_png(idx, "assets/${ns}/textures/block/${id}_end.png") }
+    let side_p: str = ib_probe_png(idx, "assets/${ns}/textures/block/${id}_side.png")
+    let front_p: str = ib_probe_png(idx, "assets/${ns}/textures/block/${id}_front.png")
+    if base_p.len() > 0u64 || end_p.len() > 0u64 || side_p.len() > 0u64 || front_p.len() > 0u64 {
+        let fb: str = if base_p.len() > 0u64 {
+            base_p.clone()
+        } else if side_p.len() > 0u64 {
+            side_p.clone()
+        } else if front_p.len() > 0u64 {
+            front_p.clone()
+        } else {
+            end_p.clone()
+        }
+        let has_top: bool = end_p.len() > 0u64
+        let has_side: bool = side_p.len() > 0u64
+        let has_front: bool = front_p.len() > 0u64
+        if has_front && (has_top || has_side || base_p.len() > 0u64) {
+            let t_use: str = if has_top { end_p } else { fb.clone() }
+            let s_use: str = if has_side { side_p } else { fb.clone() }
+            return .Some(ib_make_block_plan(.Orientable, IbBlockFaces { primary: front_p.clone(), top: move t_use, side: move s_use, front: move front_p }, tint))
+        }
+        if has_top && (has_side || base_p.len() > 0u64) {
+            let s_use: str = if has_side { side_p } else { fb.clone() }
+            return .Some(ib_make_block_plan(.CubeColumn, IbBlockFaces { primary: end_p.clone(), top: move end_p, side: s_use.clone(), front: move s_use }, tint))
+        }
+        return .Some(ib_make_cube_all_plan(fb, tint))
+    }
+    let leg_b: str = ib_probe_png(idx, "assets/${ns}/textures/blocks/${id}.png")
+    if leg_b.len() > 0u64 {
+        return .Some(ib_make_cube_all_plan(leg_b, tint))
+    }
+    let b_still: str = ib_probe_png(idx, "assets/${ns}/textures/block/${id}_still.png")
+    if b_still.len() > 0u64 {
+        return .Some(ib_make_flat_plan(.Fluid, b_still, "", tint))
+    }
+    let b_off: str = ib_probe_png(idx, "assets/${ns}/textures/block/${id}_off.png")
+    if b_off.len() > 0u64 {
+        return .Some(ib_make_cube_all_plan(b_off, tint))
+    }
+    let flat_cands: [str; 6] = [
+        "assets/${ns}/textures/item/${id}_0.png",
+        "assets/${ns}/textures/item/${id}_1.png",
+        "assets/${ns}/textures/item/${id}_standby.png",
+        "assets/${ns}/textures/item/${id}/empty.png",
+        "assets/${ns}/textures/item/${id}/inactive.png",
+        "assets/${ns}/textures/items/${id}.png",
+    ]
+    let fi: u64 = 0u64
+    while fi < flat_cands.len() {
+        let hit: str = ib_probe_png(idx, flat_cands[fi])
+        if hit.len() > 0u64 {
+            return .Some(ib_make_flat_plan(.Flat, hit, "", tint))
+        }
+        fi += 1u64
+    }
+    let idb: [u8] = id
+    if idb.len() > 8u64 && std.bytes.ends_with(idb, "_conduit") {
+        let stem: str = ib_slice_to_str(idb[0u64..(idb.len() - 8u64)])
+        let c_gui: str = ib_probe_png(idx, "assets/${ns}/textures/gui/sprites/conduit_icon/${stem}.png")
+        if c_gui.len() > 0u64 {
+            return .Some(ib_make_flat_plan(.Flat, c_gui, "", tint))
+        }
+        let c_blk: str = ib_probe_png(idx, "assets/${ns}/textures/block/conduit/${stem}.png")
+        if c_blk.len() > 0u64 {
+            return .Some(ib_make_flat_plan(.Flat, c_blk, "", tint))
+        }
+    }
+    if idb.len() > 5u64 && std.bytes.starts_with(idb, "dark_") {
+        let rest: str = ib_slice_to_str(idb[5u64..idb.len()])
+        let dp: str = ib_probe_png(idx, "assets/${ns}/textures/block/${rest}.png")
+        if dp.len() > 0u64 {
+            return .Some(ib_make_cube_all_plan(dp, tint))
+        }
+    }
+    if idb.len() > 12u64 && std.bytes.starts_with(idb, "enlightened_") {
+        let rest: str = ib_slice_to_str(idb[12u64..idb.len()])
+        let ep: str = ib_probe_png(idx, "assets/${ns}/textures/block/${rest}.png")
+        if ep.len() > 0u64 {
+            return .Some(ib_make_cube_all_plan(ep, tint))
+        }
+    }
+    if idb.len() > 18u64 && std.bytes.ends_with(idb, "_photovoltaic_cell") {
+        let tier: str = ib_slice_to_str(idb[0u64..(idb.len() - 18u64)])
+        let tp: str = ib_probe_png(idx, "assets/${ns}/textures/block/${tier}_top.png")
+        if tp.len() > 0u64 {
+            return .Some(ib_make_cube_all_plan(tp, tint))
+        }
+    }
+    if idb.len() > 7u64 && std.bytes.ends_with(idb, "_bucket") {
+        let stem: str = ib_slice_to_str(idb[0u64..(idb.len() - 7u64)])
+        let ft: str = ib_resolve_fluid_tex(idx, ns, stem)
+        if ft.len() > 0u64 {
+            return .Some(ib_make_flat_plan(.Fluid, ft, "", tint))
+        }
+    }
+    .None
+}
+
+priv fn ib_session_enqueue_model(mut s: IconResolveSession, ref_id: str, depth: u32) {
+    if depth > ICON_RESOLVE_MAX_DEPTH
+        || ref_id.len() == 0u64
+        || ib_is_builtin_model(ref_id)
+        || s.queue.len() >= ICON_RESOLVE_MAX_MODELS.to_u64() * 2u64
+    {
+        return
+    }
+    let vp: str = icon_res_loc_to_model_path(ref_id)
+    if vp.len() == 0u64 {
+        return
+    }
+    if icon_model_is_block(ref_id) && !s.treat_as_fluid {
+        s.is_block = true
+    }
+    let bk: IconBlockKind = icon_block_kind_from_parent(ref_id)
+    if bk == .Orientable {
+        s.block_kind = .Orientable
+    } else if bk == .CubeColumn && s.block_kind == .CubeAll {
+        s.block_kind = .CubeColumn
+    }
+    s.queue.push(IbQueuedModel { ref_id: ref_id.clone(), depth: depth })
+}
+
+priv fn ib_parse_tex_value(cur: std.json.Cursor) -> str {
+    let vk: std.json.Kind = try { cur.kind()? } catch { std.json.Bad { .. } => return "" }
+    if vk is .Str {
+        return match ib_cur_str_opt(cur) { .Some(s) => s, .None => "" }
+    }
+    if vk is .Object {
+        // Minecraft 26.1+ texture object: `{"sprite":"ns:path","force_translucent":true}`.
+        let oit: std.json.Cursor = cur
+        loop {
+            let of_opt: Option<std.json.Field> = try { oit.next_field()? } catch { std.json.Bad { .. } => break }
+            match of_opt {
+                .None => break,
+                .Some(of) => {
+                    if of.key_eq("sprite") {
+                        let sk: std.json.Kind = try { of.value.kind()? } catch { std.json.Bad { .. } => continue }
+                        if sk is .Str {
+                            if ib_cur_str_opt(of.value) is .Some(s) {
+                                return s
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ""
+}
+
+priv fn ib_parse_textures_obj(cur: std.json.Cursor, mut out: Vec<IbTexBinding>) {
+    let k: std.json.Kind = try { cur.kind()? } catch { std.json.Bad { .. } => return }
+    if !(k is .Object) {
+        return
+    }
+    let it: std.json.Cursor = cur
+    loop {
+        if out.len() >= ICON_RESOLVE_MAX_TEXTURES.to_u64() {
+            break
+        }
+        let tf_opt: Option<std.json.Field> = try { it.next_field()? } catch { std.json.Bad { .. } => break }
+        match tf_opt {
+            .None => break,
+            .Some(tf) => {
+                let tk: str = try { tf.key_str()? } catch { std.json.Bad { .. } => continue }
+                let tkb: [u8] = tk
+                let clean_b: [u8] = ib_strip_prefix(tkb, "#")
+                let key_s: str = ib_slice_to_str(clean_b)
+                let val_s: str = ib_parse_tex_value(tf.value)
+                if key_s.len() > 0u64 && val_s.len() > 0u64 {
+                    ib_merged_put_absent(mut out, key_s, val_s)
+                }
+            }
+        }
+    }
+}
+
+priv fn ib_parse_sub_model_obj(cur: std.json.Cursor, mut sub_tex: Vec<IbTexBinding>) -> IbSubModelInfo {
+    let info: IbSubModelInfo = IbSubModelInfo { parent: "", model: "" }
+    let k: std.json.Kind = try { cur.kind()? } catch { std.json.Bad { .. } => return info }
+    if !(k is .Object) {
+        return info
+    }
+    let it: std.json.Cursor = cur
+    loop {
+        let f_opt: Option<std.json.Field> = try { it.next_field()? } catch { std.json.Bad { .. } => break }
+        match f_opt {
+            .None => break,
+            .Some(f) => {
+                if f.key_eq("parent") {
+                    let vk: std.json.Kind = try { f.value.kind()? } catch { std.json.Bad { .. } => continue }
+                    if vk is .Str {
+                        if ib_cur_str_opt(f.value) is .Some(s) { info.parent = move s }
+                    }
+                } else if f.key_eq("model") {
+                    let vk: std.json.Kind = try { f.value.kind()? } catch { std.json.Bad { .. } => continue }
+                    if vk is .Str {
+                        if ib_cur_str_opt(f.value) is .Some(s) { info.model = move s }
+                    }
+                } else if f.key_eq("textures") {
+                    ib_parse_textures_obj(f.value, mut sub_tex)
+                }
+            }
+        }
+    }
+    info
+}
+
+priv fn ib_parse_model_json(mut s: IconResolveSession, bytes: [u8], depth: u32) {
+    if bytes.len() == 0u64 {
+        return
+    }
+    let root: std.json.Cursor = std.json.Cursor.new(bytes)
+    let rk: std.json.Kind = try { root.kind()? } catch { std.json.Bad { .. } => return }
+    if !(rk is .Object) {
+        return
+    }
+    let parent_ref: str = ""
+    let fallback_ref: str = ""
+    let model_ref: str = ""
+    let base_model_ref: str = ""
+    let loader: str = ""
+    let color: str = ""
+    let fluid: str = ""
+    let own_tex: Vec<IbTexBinding> = Vec.new<IbTexBinding>()
+    let sub_tex: Vec<IbTexBinding> = Vec.new<IbTexBinding>()
+    let extra_refs: Vec<str> = Vec.new<str>()
+    let ov_refs: Vec<str> = Vec.new<str>()
+
+    loop {
+        let f_opt: Option<std.json.Field> = try { root.next_field()? } catch { std.json.Bad { .. } => break }
+        match f_opt {
+            .None => break,
+            .Some(f) => {
+                if f.key_eq("parent") {
+                    let vk: std.json.Kind = try { f.value.kind()? } catch { std.json.Bad { .. } => continue }
+                    if vk is .Str {
+                        if ib_cur_str_opt(f.value) is .Some(sv) { parent_ref = move sv }
+                    }
+                } else if f.key_eq("marrow_fallback") {
+                    let vk: std.json.Kind = try { f.value.kind()? } catch { std.json.Bad { .. } => continue }
+                    if vk is .Str {
+                        if ib_cur_str_opt(f.value) is .Some(sv) { fallback_ref = move sv }
+                    }
+                } else if f.key_eq("loader") {
+                    let vk: std.json.Kind = try { f.value.kind()? } catch { std.json.Bad { .. } => continue }
+                    if vk is .Str {
+                        if ib_cur_str_opt(f.value) is .Some(sv) { loader = move sv }
+                    }
+                } else if f.key_eq("color") {
+                    let vk: std.json.Kind = try { f.value.kind()? } catch { std.json.Bad { .. } => continue }
+                    if vk is .Str {
+                        if ib_cur_str_opt(f.value) is .Some(sv) { color = move sv }
+                    }
+                } else if f.key_eq("fluid") {
+                    let vk: std.json.Kind = try { f.value.kind()? } catch { std.json.Bad { .. } => continue }
+                    if vk is .Str {
+                        if ib_cur_str_opt(f.value) is .Some(sv) { fluid = move sv }
+                    }
+                } else if f.key_eq("base_model") {
+                    let vk: std.json.Kind = try { f.value.kind()? } catch { std.json.Bad { .. } => continue }
+                    if vk is .Str {
+                        if ib_cur_str_opt(f.value) is .Some(sv) { base_model_ref = move sv }
+                    }
+                } else if f.key_eq("gui_light") {
+                    let vk: std.json.Kind = try { f.value.kind()? } catch { std.json.Bad { .. } => continue }
+                    if vk is .Str {
+                        if ib_cur_str_opt(f.value) is .Some(gs) {
+                            if std.bytes.eq(gs, "front") {
+                                s.gui_front = true
+                            }
+                        }
+                    }
+                } else if f.key_eq("elements") {
+                    let vk: std.json.Kind = try { f.value.kind()? } catch { std.json.Bad { .. } => continue }
+                    if vk is .Array {
+                        let eit: std.json.Cursor = f.value
+                        let first: Option<std.json.Cursor> = try { eit.next_elem()? } catch { std.json.Bad { .. } => .None }
+                        if first is .Some(_) && !s.treat_as_fluid {
+                            s.is_block = true
+                        }
+                    }
+                } else if f.key_eq("textures") {
+                    ib_parse_textures_obj(f.value, mut own_tex)
+                } else if f.key_eq("model") {
+                    let vk: std.json.Kind = try { f.value.kind()? } catch { std.json.Bad { .. } => continue }
+                    if vk is .Str {
+                        if ib_cur_str_opt(f.value) is .Some(sv) { model_ref = move sv }
+                    } else if vk is .Object {
+                        let sub: IbSubModelInfo = ib_parse_sub_model_obj(f.value, mut sub_tex)
+                        if sub.parent.len() > 0u64 {
+                            ib_push_unique_str(mut extra_refs, sub.parent, 16u64)
+                        }
+                        if sub.model.len() > 0u64 {
+                            ib_push_unique_str(mut extra_refs, sub.model, 16u64)
+                        }
+                    }
+                } else if f.key_eq("base") {
+                    let sub: IbSubModelInfo = ib_parse_sub_model_obj(f.value, mut sub_tex)
+                    if sub.parent.len() > 0u64 {
+                        ib_push_unique_str(mut extra_refs, sub.parent, 16u64)
+                    }
+                    if sub.model.len() > 0u64 {
+                        ib_push_unique_str(mut extra_refs, sub.model, 16u64)
+                    }
+                } else if f.key_eq("perspectives") {
+                    let pk: std.json.Kind = try { f.value.kind()? } catch { std.json.Bad { .. } => continue }
+                    if pk is .Object {
+                        let pit: std.json.Cursor = f.value
+                        loop {
+                            let pf_opt: Option<std.json.Field> = try { pit.next_field()? } catch { std.json.Bad { .. } => break }
+                            match pf_opt {
+                                .None => break,
+                                .Some(pf) => {
+                                    if pf.key_eq("gui") {
+                                        let sub: IbSubModelInfo = ib_parse_sub_model_obj(pf.value, mut own_tex)
+                                        if sub.parent.len() > 0u64 {
+                                            ib_push_unique_str(mut extra_refs, sub.parent, 16u64)
+                                        }
+                                        if sub.model.len() > 0u64 {
+                                            ib_push_unique_str(mut extra_refs, sub.model, 16u64)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if f.key_eq("children") {
+                    let ck: std.json.Kind = try { f.value.kind()? } catch { std.json.Bad { .. } => continue }
+                    if ck is .Object {
+                        let cit: std.json.Cursor = f.value
+                        loop {
+                            let cf_opt: Option<std.json.Field> = try { cit.next_field()? } catch { std.json.Bad { .. } => break }
+                            match cf_opt {
+                                .None => break,
+                                .Some(cf) => {
+                                    let sub: IbSubModelInfo = ib_parse_sub_model_obj(cf.value, mut sub_tex)
+                                    if sub.parent.len() > 0u64 {
+                                        ib_push_unique_str(mut extra_refs, sub.parent, 16u64)
+                                    }
+                                    if sub.model.len() > 0u64 {
+                                        ib_push_unique_str(mut extra_refs, sub.model, 16u64)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if f.key_eq("overrides") {
+                    let ok: std.json.Kind = try { f.value.kind()? } catch { std.json.Bad { .. } => continue }
+                    if ok is .Array {
+                        let oit: std.json.Cursor = f.value
+                        loop {
+                            if ov_refs.len() >= ICON_RESOLVE_MAX_OVERRIDES.to_u64() {
+                                break
+                            }
+                            let el: Option<std.json.Cursor> = try { oit.next_elem()? } catch { std.json.Bad { .. } => break }
+                            match el {
+                                .None => break,
+                                .Some(ec) => {
+                                    let sub: IbSubModelInfo = ib_parse_sub_model_obj(ec, mut sub_tex)
+                                    if sub.model.len() > 0u64 {
+                                        ib_push_unique_str(mut ov_refs, sub.model, ICON_RESOLVE_MAX_OVERRIDES.to_u64())
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Insert own textures before nested child/sub-model textures (child overrides parent via BFS).
+    let oi: u64 = 0u64
+    while oi < own_tex.len() {
+        ib_merged_put_absent(mut s.merged, own_tex[oi].key.clone(), own_tex[oi].val.clone())
+        oi += 1u64
+    }
+    let si: u64 = 0u64
+    while si < sub_tex.len() {
+        ib_merged_put_absent(mut s.merged, sub_tex[si].key.clone(), sub_tex[si].val.clone())
+        si += 1u64
+    }
+
+    let next_d: u32 = depth + 1u32
+    ib_session_enqueue_model(mut s, fallback_ref, next_d)
+    ib_session_enqueue_model(mut s, parent_ref, next_d)
+    ib_session_enqueue_model(mut s, model_ref, next_d)
+    ib_session_enqueue_model(mut s, base_model_ref, next_d)
+
+    // Custom loader canonical fallbacks (evaluated after all fields so `color`/`fluid` are read).
+    let lb: [u8] = loader
+    if std.bytes.eq(lb, "refinedstorage:disk_interface") {
+        s.is_block = true
+        let c_use: str = if color.len() > 0u64 { color } else { "light_blue" }
+        ib_session_enqueue_model(mut s, "refinedstorage:block/disk_interface/base_${c_use}", next_d)
+        ib_session_enqueue_model(mut s, "refinedstorage:block/disk_interface/inactive", next_d)
+    } else if std.bytes.eq(lb, "refinedstorage:disk_drive") {
+        s.is_block = true
+        ib_session_enqueue_model(mut s, "refinedstorage:block/disk_drive/base", next_d)
+    } else if std.bytes.eq(lb, "refinedstorage:cable") {
+        s.is_block = true
+        let c_use: str = if color.len() > 0u64 { color } else { "gray" }
+        ib_session_enqueue_model(mut s, "refinedstorage:block/cable/core/${c_use}", next_d)
+        ib_session_enqueue_model(mut s, "refinedstorage:block/cable/core/gray", next_d)
+    } else if std.bytes.eq(lb, "refinedstorage:portable_grid") {
+        s.is_block = true
+        ib_session_enqueue_model(mut s, "refinedstorage:block/portable_grid/inactive", next_d)
+        ib_session_enqueue_model(mut s, "refinedstorage:block/portable_grid/base", next_d)
+    } else if std.bytes.eq(lb, "refinedstorage:pattern") {
+        if s.fallback_tex.len() == 0u64 {
+            s.fallback_tex = "refinedstorage:item/pattern/empty"
+        }
+    } else if std.bytes.eq(lb, "mekanism:energy_cube") {
+        s.is_block = true
+    } else if std.bytes.eq(lb, "neoforge:fluid_container") {
+        if fluid.len() > 0u64 && s.fluid_ref.len() == 0u64 {
+            s.fluid_ref = move fluid
+        }
+    }
+
+    let ei: u64 = 0u64
+    while ei < extra_refs.len() {
+        ib_session_enqueue_model(mut s, extra_refs[ei].clone(), next_d)
+        ei += 1u64
+    }
+    let vi: u64 = 0u64
+    while vi < ov_refs.len() {
+        ib_session_enqueue_model(mut s, ov_refs[vi].clone(), next_d)
+        vi += 1u64
+    }
+}
+
+priv fn ib_session_finish(mut s: IconResolveSession, plan: Option<IconResolvedPlan>) -> IconResolveStep {
+    s.done = true
+    s.phase = IR_PHASE_DONE
+    s.pending_kind = IR_PENDING_NONE
+    let ret: Option<IconResolvedPlan> = ib_clone_plan_opt(plan)
+    s.result = ib_clone_plan_opt(plan)
+    .Done { plan: move ret }
+}
+
+priv fn ib_session_request(mut s: IconResolveSession, kind: u8, depth: u32, path: str, path_hash: u64) -> IconResolveStep {
+    s.pending_kind = kind
+    s.pending_depth = depth
+    s.pending_path = path.clone()
+    s.pending_hash = path_hash
+    .NeedAsset { path: path.clone(), path_hash: path_hash }
+}
+
+/// Supplies raw UTF-8 JSON bytes for the most recent `IconResolveStep.NeedAsset` request.
+/// Pass an empty slice when the asset could not be read or does not exist.
+pub fn IconResolveSession.supply_asset(mut s: IconResolveSession, bytes: [u8]) {
+    if s.done || s.pending_kind == IR_PENDING_NONE {
+        return
+    }
+    let pk: u8 = s.pending_kind
+    let pd: u32 = s.pending_depth
+    s.pending_kind = IR_PENDING_NONE
+    s.pending_path = ""
+    s.pending_hash = 0u64
+    if pk == IR_PENDING_ITEM_JSON {
+        if bytes.len() > 0u64 {
+            let refs: Vec<str> = icon_parse_items_json_models(bytes)
+            let i: u64 = 0u64
+            while i < refs.len() {
+                ib_session_enqueue_model(mut s, refs[i].clone(), 0u32)
+                i += 1u64
+            }
+        }
+        // Enqueue canonical default model after `items/*.json` refs so 26.1.2 wrappers win.
+        ib_session_enqueue_model(mut s, "${s.ns}:item/${s.id}", 0u32)
+        if s.entry_kind == .Block {
+            ib_session_enqueue_model(mut s, "${s.ns}:block/${s.id}", 0u32)
+        }
+    } else if bytes.len() == 0u64 {
+        return
+    } else if pk == IR_PENDING_MODEL {
+        ib_parse_model_json(mut s, bytes, pd)
+    } else if pk == IR_PENDING_BLOCKSTATE {
+        let refs: Vec<str> = icon_parse_blockstate_models(bytes)
+        let i: u64 = 0u64
+        while i < refs.len() {
+            ib_session_enqueue_model(mut s, refs[i].clone(), 0u32)
+            i += 1u64
+        }
+    }
+}
+
+/// Advances `s` against `idx` until it either needs a JSON asset's bytes or completes.
+/// Calling `next_step` again while a request is pending re-emits the same request.
+pub fn IconResolveSession.next_step(mut s: IconResolveSession, idx: IconVfsIndex) -> IconResolveStep {
+    if s.done {
+        return .Done { plan: ib_clone_plan_opt(s.result) }
+    }
+    if s.pending_kind != IR_PENDING_NONE {
+        return .NeedAsset { path: s.pending_path.clone(), path_hash: s.pending_hash }
+    }
+    if s.phase == IR_PHASE_INIT {
+        s.phase = IR_PHASE_MODELS
+        if ib_kind_is_chem(s.entry_kind) {
+            let cp: str = ib_resolve_chem_tex(idx, s.ns, s.id, s.entry_kind)
+            if cp.len() > 0u64 {
+                return ib_session_finish(mut s, .Some(ib_make_flat_plan(.Fluid, cp, "", s.tint_rgba)))
+            }
+            return ib_session_finish(mut s, .None)
+        }
+        if s.entry_kind == .Fluid {
+            s.treat_as_fluid = true
+            ib_session_enqueue_model(mut s, "${s.ns}:block/${s.id}", 0u32)
+        } else {
+            if s.entry_kind == .Item {
+                let dir_item: str = "assets/${s.ns}/textures/item/${s.id}.png"
+                if idx.has_png(dir_item) {
+                    return ib_session_finish(mut s, .Some(ib_make_flat_plan(.Flat, dir_item, "", s.tint_rgba)))
+                }
+            }
+            let ij_path: str = "assets/${s.ns}/items/${s.id}.json"
+            let ij_hash: u64 = ib_hash_or_zero(ij_path)
+            if idx.has_asset_hash(ij_hash) {
+                return ib_session_request(mut s, IR_PENDING_ITEM_JSON, 0u32, ij_path, ij_hash)
+            }
+            ib_session_enqueue_model(mut s, "${s.ns}:item/${s.id}", 0u32)
+            if s.entry_kind == .Block {
+                ib_session_enqueue_model(mut s, "${s.ns}:block/${s.id}", 0u32)
+            }
+        }
+    }
+
+    loop {
+        while s.q_head < s.queue.len() && s.visited_models.len() < ICON_RESOLVE_MAX_MODELS.to_u64() {
+            let ref_id: str = s.queue[s.q_head].ref_id.clone()
+            let depth: u32 = s.queue[s.q_head].depth
+            s.q_head += 1u64
+            let vp: str = icon_res_loc_to_model_path(ref_id)
+            if vp.len() == 0u64 {
+                continue
+            }
+            let vh: u64 = ib_hash_or_zero(vp)
+            if vh == 0u64 || s.visited_models.contains(vh) || !idx.has_asset_hash(vh) {
+                continue
+            }
+            let _ = s.visited_models.insert(vh)
+            return ib_session_request(mut s, IR_PENDING_MODEL, depth, vp, vh)
+        }
+
+        if ib_pick_plan_from_merged(s, idx) is .Some(plan) {
+            return ib_session_finish(mut s, .Some(plan))
+        }
+
+        if s.entry_kind == .Fluid {
+            let ft: str = ib_resolve_fluid_tex(idx, s.ns, s.id)
+            if ft.len() > 0u64 {
+                return ib_session_finish(mut s, .Some(ib_make_flat_plan(.Fluid, ft, "", s.tint_rgba)))
+            }
+            return ib_session_finish(mut s, .None)
+        }
+
+        if s.fluid_ref.len() > 0u64 {
+            let (fns, fid): (str, str) = ib_split_res_loc(s.fluid_ref)
+            let fbase: str = ib_fluid_base_id(fid)
+            if !s.tried_fluid_model && fns.len() > 0u64 && fbase.len() > 0u64 {
+                s.tried_fluid_model = true
+                s.treat_as_fluid = true
+                let fmp: str = "assets/${fns}/models/block/${fbase}.json"
+                let fmh: u64 = ib_hash_or_zero(fmp)
+                if idx.has_asset_hash(fmh) && !s.visited_models.contains(fmh) {
+                    let _ = s.visited_models.insert(fmh)
+                    return ib_session_request(mut s, IR_PENDING_MODEL, 0u32, fmp, fmh)
+                }
+            }
+            if fns.len() > 0u64 && fbase.len() > 0u64 {
+                let ft: str = ib_resolve_fluid_tex(idx, fns, fbase)
+                if ft.len() > 0u64 {
+                    return ib_session_finish(mut s, .Some(ib_make_flat_plan(.Fluid, ft, "", s.tint_rgba)))
+                }
+            }
+            s.treat_as_fluid = false
+            s.fluid_ref = ""
+        }
+
+        if !s.tried_block_fallback {
+            s.tried_block_fallback = true
+            s.is_block = true
+            ib_session_enqueue_model(mut s, "${s.ns}:block/${s.id}", 0u32)
+            let bs_path: str = "assets/${s.ns}/blockstates/${s.id}.json"
+            let bs_hash: u64 = ib_hash_or_zero(bs_path)
+            if idx.has_asset_hash(bs_hash) {
+                return ib_session_request(mut s, IR_PENDING_BLOCKSTATE, 0u32, bs_path, bs_hash)
+            }
+            continue
+        }
+
+        return ib_session_finish(mut s, ib_resolve_direct_png_fallback(idx, s.ns, s.id, s.tint_rgba))
+    }
+    ib_session_finish(mut s, .None)
+}
+
+/// Runs `IconResolveSession` to completion for canonical `key` using a caller-supplied
+/// `read_asset(path_hash) -> Option<Vec<u8>>` closure (pure callers and unit tests).
+pub fn icon_resolve_asset_with(
+    idx: IconVfsIndex,
+    key: u64,
+    read_asset: |u64| -> Option<Vec<u8>> from { read_asset },
+) -> Option<IconResolvedPlan> {
+    let sess: IconResolveSession = idx.start_resolve(key)
+    loop {
+        match sess.next_step(idx) {
+            .NeedAsset { path: _, path_hash } => {
+                match read_asset(path_hash) {
+                    .Some(buf) => sess.supply_asset(buf.view_of()),
+                    .None => {
+                        let empty: [u8; 0] = []
+                        sess.supply_asset(empty)
+                    }
+                }
+            }
+            .Done { plan } => return plan,
+        }
+    }
+    .None
+}
+
+priv fn ib_decode_or_empty(png_bytes: [u8]) -> image.RgbaImage {
+    match icon_decode_png_frame0(png_bytes) {
+        .Some(v) => v,
+        .None => image.RgbaImage { width: 0u32, height: 0u32, pixels: Vec.new<u8>() },
+    }
+}
+
+priv fn ib_bake_block_plan_rgba8(
+    top_png: [u8],
+    side_png: [u8],
+    front_png: [u8],
+    primary_png: [u8],
+    tint_rgba: u32,
+    dst_px: u32,
+    mut out_rgba: [u8],
+) -> bool {
+    let t_img: image.RgbaImage = ib_decode_or_empty(top_png)
+    let s_img: image.RgbaImage = ib_decode_or_empty(side_png)
+    let f_img: image.RgbaImage = ib_decode_or_empty(front_png)
+    let p_img: image.RgbaImage = ib_decode_or_empty(primary_png)
+    let fb_v: [u8] = if p_img.width > 0u32 {
+        p_img.pixels.view_of()
+    } else if s_img.width > 0u32 {
+        s_img.pixels.view_of()
+    } else if f_img.width > 0u32 {
+        f_img.pixels.view_of()
+    } else if t_img.width > 0u32 {
+        t_img.pixels.view_of()
+    } else {
+        return false
+    }
+    let (fb_w, fb_h): (u32, u32) = if p_img.width > 0u32 {
+        (p_img.width, p_img.height)
+    } else if s_img.width > 0u32 {
+        (s_img.width, s_img.height)
+    } else if f_img.width > 0u32 {
+        (f_img.width, f_img.height)
+    } else {
+        (t_img.width, t_img.height)
+    }
+    let tv: [u8] = if t_img.width > 0u32 { t_img.pixels.view_of() } else { fb_v }
+    let tw: u32 = if t_img.width > 0u32 { t_img.width } else { fb_w }
+    let th: u32 = if t_img.width > 0u32 { t_img.height } else { fb_h }
+    let sv: [u8] = if s_img.width > 0u32 { s_img.pixels.view_of() } else { fb_v }
+    let sw: u32 = if s_img.width > 0u32 { s_img.width } else { fb_w }
+    let sh: u32 = if s_img.width > 0u32 { s_img.height } else { fb_h }
+    let fv: [u8] = if f_img.width > 0u32 { f_img.pixels.view_of() } else { fb_v }
+    let fw: u32 = if f_img.width > 0u32 { f_img.width } else { fb_w }
+    let fh: u32 = if f_img.width > 0u32 { f_img.height } else { fb_h }
+    bake_cube_textured_rgba8(tv, tw, th, sv, sw, sh, fv, fw, fh, tint_rgba, dst_px, mut out_rgba)
+}
+
+priv fn ib_bake_resolved_into_buf(
+    plan: IconResolvedPlan,
+    primary_png: [u8],
+    layer1_png: [u8],
+    top_png: [u8],
+    side_png: [u8],
+    front_png: [u8],
+    tp: u32,
+    mut out_rgba: [u8],
+) -> bool {
+    let tint: u32 = ib_norm_tint(plan.tint_rgba)
+    match plan.kind {
+        .Flat => {
+            if !icon_bake_png_rgba8(primary_png, tint, tp, mut out_rgba) {
+                return false
+            }
+            if layer1_png.len() > 0u64 {
+                if icon_decode_png_frame0(layer1_png) is .Some(ov) {
+                    let _ = icon_composite_sprite_rgba8(ov.pixels.view_of(), ov.width, ov.height, 0xFFFF_FFFFu32, tp, mut out_rgba)
+                }
+            }
+            true
+        }
+        .Fluid => icon_bake_png_rgba8(primary_png, tint, tp, mut out_rgba),
+        .CubeAll => ib_bake_block_plan_rgba8(top_png, side_png, front_png, primary_png, tint, tp, mut out_rgba),
+        .CubeColumn => ib_bake_block_plan_rgba8(top_png, side_png, front_png, primary_png, tint, tp, mut out_rgba),
+        .Orientable => ib_bake_block_plan_rgba8(top_png, side_png, front_png, primary_png, tint, tp, mut out_rgba),
+    }
+}
+
+/// Touches `canonical_key` in `atlas` and bakes `plan` using the decoded PNG slices at
+/// `atlas.tile_px` (cropping animated vertical strips to frame `0`, compositing optional
+/// `layer1_png` untinted over `primary_png` for `Flat` sprites, applying `plan.tint_rgba`,
+/// and degrading gracefully across valid block faces when one optional face PNG is absent
+/// or corrupt). Falls back to `2x2` magenta/black missingno and negative-caches
+/// `canonical_key` when all required PNGs fail to decode.
+pub fn IconBaker.bake_resolved_into_array_slot(
+    mut b: IconBaker,
+    mut atlas: ItemIconAtlas,
+    canonical_key: u64,
+    plan: IconResolvedPlan,
+    primary_png: [u8],
+    layer1_png: [u8],
+    top_png: [u8],
+    side_png: [u8],
+    front_png: [u8],
+) -> IconAtlasEntry {
+    let (entry, _): (IconAtlasEntry, bool) = atlas.touch_entry(canonical_key)
+    let tp: u32 = icon_sanitize_tile_px(atlas.tile_px)
+    let need: u64 = tp.to_u64() * tp.to_u64() * 4u64
+    let ok: bool = false
+    if tp == ICON_TILE_SIZE {
+        ib_ensure_scratch(mut b, ICON_BAKE_BYTES)
+        ok = ib_bake_resolved_into_buf(plan, primary_png, layer1_png, top_png, side_png, front_png, tp, mut b.flip_buf.view_of_mut())
+        if !ok {
+            let _ = icon_fill_missingno_rgba8(tp, mut b.flip_buf.view_of_mut())
+        }
+    } else {
+        ib_ensure_scale_buf(mut b, need)
+        ok = ib_bake_resolved_into_buf(plan, primary_png, layer1_png, top_png, side_png, front_png, tp, mut b.scale_buf.view_of_mut())
+        if !ok {
+            let _ = icon_fill_missingno_rgba8(tp, mut b.scale_buf.view_of_mut())
+        }
+    }
+    if ok {
+        let _: bool = b.missing_keys.remove(canonical_key)
+    } else {
+        b.mark_missing(canonical_key)
+        atlas.mark_slot_baked(entry.slot)
+    }
+    b.last_baked_px = tp
+    b.last_baked_was_missing = !ok
+    b.baked_count = std.u64.saturating_add(b.baked_count, 1u64)
+    atlas.mark_layer_dirty(entry.layer)
+    entry
 }
