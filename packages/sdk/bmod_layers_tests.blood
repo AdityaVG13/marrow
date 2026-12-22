@@ -494,6 +494,8 @@ priv fn mock_dispatch(
         0x080Fu32 => { let _ = encode_i64_resp(mut out, 16i64); mock_finish(lm, 8u64) },
         0x0810u32 => { let _ = encode_i64_resp(mut out, 24i64); mock_finish(lm, 8u64) },
         0x0811u32 => { let _ = encode_bool_resp(mut out, true); mock_finish(lm, 1u64) },
+        0x0812u32 => { let _ = encode_bool_resp(mut out, true); mock_finish(lm, 1u64) },
+        0x0813u32 => { let _ = encode_bool_resp(mut out, true); mock_finish(lm, 1u64) },
 
         // 9: Save
         0x0901u32 => { let _ = encode_bool_resp(mut out, true); mock_finish(lm, 1u64) },
@@ -534,6 +536,27 @@ priv fn mock_dispatch(
             out[0u64] = 1u8
             wire.put_u64_le(mut out, 1u64, 0xFACE_FEED_1234_5678u64)
             mock_finish(lm, 9u64)
+        },
+        0x0A05u32 => {
+            let .Some((sec_id, max_b)) = decode_read_clot_section_req(in_bytes) else {
+                return abi_vtable.SVC_ERR_BAD_ARG
+            }
+            if absent {
+                let code: i64 = if sec_id == 13u8 { -2i64 } else { -1i64 }
+                wire.put_i64_le(mut out, 0u64, code)
+                wire.put_u32_le(mut out, 8u64, 0u32)
+                return mock_finish(lm, 12u64)
+            }
+            let total: u64 = if sec_id == 11u8 { 300u64 } else { 6u64 }
+            let copy_n: u64 = if max_b.to_u64() < total { max_b.to_u64() } else { total }
+            wire.put_i64_le(mut out, 0u64, total.to_i64())
+            wire.put_u32_le(mut out, 8u64, copy_n.to_u32())
+            let bi: u64 = 0u64
+            while bi < copy_n {
+                out[12u64 + bi] = ((bi * 5u64 + 1u64) & 0xFFu64).to_u8()
+                bi += 1u64
+            }
+            mock_finish(lm, 12u64 + copy_n)
         },
         _ => abi_vtable.SVC_ERR_UNKNOWN_OP,
     }
@@ -627,7 +650,7 @@ priv fn sample_camera_pose() -> CameraPose {
     }
 }
 
-priv fn run_all_115_methods(s: std.sync.Shared<std.sync.Mutex<MockInvokerState>>, len_mode: bool) -> bool {
+priv fn run_all_118_methods(s: std.sync.Shared<std.sync.Mutex<MockInvokerState>>, len_mode: bool) -> bool {
     std.sync.Shared.with_mutex<MockInvokerState, ()>(s, |mut st: MockInvokerState| {
         st.calls.clear()
         st.return_len_mode = len_mode
@@ -845,6 +868,11 @@ priv fn run_all_115_methods(s: std.sync.Shared<std.sync.Mutex<MockInvokerState>>
             assert WorldWrite.player_effect(0x99u64, 0xBEEFu64, 400i32, 1u8, true, false)
             let .Some(deff) = decode_player_effect_req(mock_last_req(s).view_of()) else { return false }
             assert deff.player_entity_id == 0x99u64 && deff.effect_hash == 0xBEEFu64 && deff.duration_ticks == 400i32 && deff.amplifier == 1u8 && deff.ambient && !deff.show_particles
+            assert WorldWrite.port_sync_state(0i32, 1i32, 64i32, 2i32, mesh.FACE_EAST, PORT_DOMAIN_ITEM, 0x2222u64, 11u32, 48i64)
+            let .Some(dsync) = decode_port_sync_state_req(mock_last_req(s).view_of()) else { return false }
+            assert dsync.resource_hash == 0x2222u64 && dsync.meta_id == 11u32 && dsync.amount == 48i64
+            assert WorldWrite.close_screen()
+            assert mock_last_req(s).len() == 0u64
 
             // 9: Save (5)
             assert Save.save_blob(0xAAu64, "data")
@@ -855,17 +883,20 @@ priv fn run_all_115_methods(s: std.sync.Shared<std.sync.Mutex<MockInvokerState>>
             Save.cfg_set("k", "v")
             assert decode_str_pair_req(mock_last_req(s).view_of()) == .Some(("k", "v"))
 
-            // 10: DataV2 (4)
+            // 10: DataV2 (5)
             assert DataV2.tag_has(0x10u64, sh.key)
             assert DataV2.recipe_count() == 123u32
             assert DataV2.find_def_id(1u8, 0x20u64) == .Some(55u32)
             assert DataV2.canonical_hash(1u8, 55u32) == .Some(0xFACE_FEED_1234_5678u64)
+            let cbuf: [u8; 8] = [0u8; 8]
+            assert DataV2.read_clot_section(10u8, mut cbuf) == 6i64 && cbuf[0u64] == 1u8 && cbuf[5u64] == 26u8
+            assert decode_read_clot_section_req(mock_last_req(s).view_of()) == .Some((10u8, 8u32))
         }
     }
 
-    // Verify all 115 distinct opcodes ran and every call forwarded `ctx` + valid `(svc_id, op)`.
+    // Verify all 118 distinct opcodes ran and every call forwarded `ctx` + valid `(svc_id, op)`.
     let ok: bool = std.sync.Shared.with_mutex<MockInvokerState, bool>(s, |mut st: MockInvokerState| -> bool {
-        if st.calls.len() != 115u64 {
+        if st.calls.len() != 118u64 {
             return false
         }
         let i: u64 = 0u64
@@ -890,11 +921,11 @@ priv fn run_all_115_methods(s: std.sync.Shared<std.sync.Mutex<MockInvokerState>>
     ok
 }
 
-test "bmod_layers_all_11_services_115_methods_loopback" {
+test "bmod_layers_all_11_services_118_methods_loopback" {
     let s = mock_invoker_new()
     // Positive byte-count return mode and SVC_ERR_OK (0) return mode.
-    let ok_len: bool = run_all_115_methods(s, true)
-    let ok_zero: bool = run_all_115_methods(s, false)
+    let ok_len: bool = run_all_118_methods(s, true)
+    let ok_zero: bool = run_all_118_methods(s, false)
     std.sync.Shared.release_mutex(move s)
     assert ok_len
     assert ok_zero
@@ -1006,6 +1037,8 @@ test "bmod_layers_reject_ungranted_and_unbound_without_calling_trampoline" {
                         assert WorldWrite.port_extract(0i32, 0i32, 0i32, 0i32, mesh.FACE_EAST, PORT_DOMAIN_ITEM, 1u64, 0u32, 1i64, false) == 0i64
                         assert WorldWrite.port_transfer(0i32, 0i32, 0i32, 0i32, mesh.FACE_EAST, 0i32, 1i32, 0i32, 0i32, mesh.FACE_WEST, PORT_DOMAIN_ITEM, 1u64, 0u32, 1i64) == 0i64
                         assert !WorldWrite.player_effect(1u64, 2u64, 100i32, 0u8, false, true)
+                        assert !WorldWrite.port_sync_state(0i32, 0i32, 0i32, 0i32, mesh.FACE_EAST, PORT_DOMAIN_ITEM, 1u64, 0u32, 1i64)
+                        assert !WorldWrite.close_screen()
                     },
                     9u32 => {
                         let b: [u8; 8] = [0u8; 8]
@@ -1014,10 +1047,12 @@ test "bmod_layers_reject_ungranted_and_unbound_without_calling_trampoline" {
                         assert Save.cfg_get("k", "fallback") == "fallback"
                     },
                     10u32 => {
+                        let b: [u8; 8] = [0u8; 8]
                         assert !DataV2.tag_has(1u64, resource.key_empty())
                         assert DataV2.recipe_count() == 0u32
                         assert DataV2.find_def_id(0u8, 1u64).is_none()
                         assert DataV2.canonical_hash(0u8, 1u32).is_none()
+                        assert DataV2.read_clot_section(10u8, mut b) == -1i64
                     },
                     _ => { assert false },
                 }
@@ -1165,6 +1200,8 @@ test "bmod_layers_host_errors_truncation_dyn_growth_and_large_buffers" {
             assert Save.cfg_get("missing", "def") == "def"
             assert DataV2.find_def_id(0u8, 1u64).is_none()
             assert DataV2.canonical_hash(0u8, 1u32).is_none()
+            assert DataV2.read_clot_section(10u8, mut b) == -1i64
+            assert DataV2.read_clot_section(13u8, mut b) == -2i64
         }
     }
 
@@ -1180,6 +1217,7 @@ test "bmod_layers_host_errors_truncation_dyn_growth_and_large_buffers" {
             marrow.Net = BmodNetLayer(ctx),
             marrow.UiV2 = BmodUiLayer(ctx),
             marrow.WorldRead = BmodWorldReadLayer(ctx),
+            marrow.DataV2 = BmodDataLayer(ctx),
         } {
             let big_chars: [u32; 80] = [0u32; 80]
             assert Input.typed_chars(mut big_chars) == 70u32
@@ -1189,6 +1227,8 @@ test "bmod_layers_host_errors_truncation_dyn_growth_and_large_buffers" {
             assert WorldRead.entity_query_box(0i32, v0, v0, mut big_ents) == 36u32
             let big_asset: [u8; 320] = [0u8; 320]
             assert Assets.read_asset(1u64, mut big_asset) == 300i64 && big_asset[299u64] == ((299u64 * 3u64) & 0xFFu64).to_u8()
+            let big_sec: [u8; 320] = [0u8; 320]
+            assert DataV2.read_clot_section(11u8, mut big_sec) == 300i64 && big_sec[299u64] == ((299u64 * 5u64 + 1u64) & 0xFFu64).to_u8()
             let big_loc: [u8; 300] = [0u8; 300]
             assert Assets.localize(1u64, mut big_loc) == 10u32
             let big_net: [u8; 300] = [0u8; 300]
@@ -1197,6 +1237,7 @@ test "bmod_layers_host_errors_truncation_dyn_growth_and_large_buffers" {
             // Zero-length probe buffers for length-reporting ops still return total length.
             let empty_u8: [u8; 1] = [0u8; 1]
             assert Assets.read_asset(1u64, mut empty_u8[0u64..0u64]) == 300i64
+            assert DataV2.read_clot_section(11u8, mut empty_u8[0u64..0u64]) == 300i64
             assert Assets.localize(1u64, mut empty_u8[0u64..0u64]) == 10u32
             assert Net.recv(1u64, mut empty_u8[0u64..0u64]) == .Some((19u32, 280u32))
 
@@ -1433,7 +1474,21 @@ priv layer ZeroAllocInvoker(): VtableInvoker {
             0x080Fu32 => { let _ = encode_i64_resp(mut out, 4i64); 8i32 },
             0x0810u32 => { let _ = encode_i64_resp(mut out, 4i64); 8i32 },
             0x0811u32 => { let _ = encode_bool_resp(mut out, true); 1i32 },
+            0x0812u32 => { let _ = encode_bool_resp(mut out, true); 1i32 },
+            0x0813u32 => { let _ = encode_bool_resp(mut out, true); 1i32 },
             0x0A03u32 => { out[0u64] = 1u8; wire.put_u32_le(mut out, 1u64, 9u32); 5i32 },
+            0x0A05u32 => {
+                wire.put_i64_le(mut out, 0u64, 4i64)
+                let cn: u64 = if out.len() >= 16u64 { 4u64 } else { 0u64 }
+                wire.put_u32_le(mut out, 8u64, cn.to_u32())
+                if cn == 4u64 {
+                    out[12u64] = 0x54u8
+                    out[13u64] = 0x4Eu8
+                    out[14u64] = 0x43u8
+                    out[15u64] = 0x4Du8
+                }
+                (12u64 + cn).to_i32()
+            },
             _ => abi_vtable.SVC_ERR_OK,
         }
     }
@@ -1481,7 +1536,13 @@ priv fn bmod_zero_alloc_hot_paths() -> bool {
             if WorldWrite.port_extract(0i32, 0i32, 0i32, 0i32, mesh.FACE_EAST, PORT_DOMAIN_ITEM, 1u64, 0u32, 4i64, false) != 4i64 { ok = false }
             if WorldWrite.port_transfer(0i32, 0i32, 0i32, 0i32, mesh.FACE_EAST, 0i32, 1i32, 0i32, 0i32, mesh.FACE_WEST, PORT_DOMAIN_ITEM, 1u64, 0u32, 4i64) != 4i64 { ok = false }
             if !WorldWrite.player_effect(1u64, 2u64, 200i32, 0u8, false, true) { ok = false }
+            if !WorldWrite.port_sync_state(0i32, 0i32, 0i32, 0i32, mesh.FACE_EAST, PORT_DOMAIN_ITEM, 1u64, 0u32, 8i64) { ok = false }
+            if !WorldWrite.close_screen() { ok = false }
             if DataV2.find_def_id(0u8, 1u64) != .Some(9u32) { ok = false }
+            let empty_sec: [u8; 0] = []
+            if DataV2.read_clot_section(10u8, mut empty_sec) != 4i64 { ok = false }
+            let small_sec: [u8; 8] = [0u8; 8]
+            if DataV2.read_clot_section(10u8, mut small_sec) != 4i64 || small_sec[0u64] != 0x54u8 { ok = false }
         }
         // Denied variable-length calls must return before allocating request buffers.
         provide {
@@ -1489,7 +1550,9 @@ priv fn bmod_zero_alloc_hot_paths() -> bool {
             marrow.Net = BmodNetLayer(ctx_none),
             marrow.UiV2 = BmodUiLayer(ctx_none),
             marrow.GpuV2 = BmodGpuLayer(ctx_none),
+            marrow.WorldWrite = BmodWorldWriteLayer(ctx_none),
             marrow.Save = BmodSaveLayer(ctx_none),
+            marrow.DataV2 = BmodDataLayer(ctx_none),
         } {
             let v32: [u8; 32] = [0u8; 32]
             let i3: [u32; 3] = [0u32, 0u32, 0u32]
@@ -1506,6 +1569,10 @@ priv fn bmod_zero_alloc_hot_paths() -> bool {
             UiV2.set_scroll_offset("denied.scroll.id.long", 12.0f32)
             UiV2.capture_mouse()
             Save.cfg_set("k", "v")
+            if WorldWrite.port_sync_state(0i32, 0i32, 0i32, 0i32, mesh.FACE_EAST, PORT_DOMAIN_ITEM, 1u64, 0u32, 1i64) { ok = false }
+            if WorldWrite.close_screen() { ok = false }
+            let dsec: [u8; 4] = [0u8; 4]
+            if DataV2.read_clot_section(10u8, mut dsec) != -1i64 { ok = false }
         }
     }
     ok

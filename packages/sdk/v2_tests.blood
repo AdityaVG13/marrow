@@ -435,7 +435,27 @@ priv fn zero_alloc_codec_smoke() -> bool {
     if !encode_camera_pose(mut cbuf, cp) {
         return false
     }
-    decode_camera_pose(cbuf) == .Some(cp)
+    if decode_camera_pose(cbuf) != .Some(cp) {
+        return false
+    }
+    let psr: PortSyncStateReq = PortSyncStateReq {
+        key: port_endpoint_key(0i32, 3i32, 65i32, -7i32, mesh.FACE_NORTH, PORT_DOMAIN_ITEM)
+        meta_id: 19u32
+        resource_hash: 0xDEAD_BEEF_CAFE_0001u64
+        amount: 42i64
+    }
+    let pbuf: [u8; 40] = [0u8; 40]
+    if !encode_port_sync_state_req(mut pbuf, psr) {
+        return false
+    }
+    if decode_port_sync_state_req(pbuf) != .Some(psr) {
+        return false
+    }
+    let rbuf: [u8; 8] = [0u8; 8]
+    if !encode_read_clot_section_req(mut rbuf, 10u8, 4096u32) {
+        return false
+    }
+    decode_read_clot_section_req(rbuf) == .Some((10u8, 4096u32))
 }
 
 test "sdk_v2_vtable_ctx_opcodes_and_codecs" {
@@ -933,6 +953,12 @@ priv fn spb_steady_state_ops(mut bus: SimPortBus, src: PortEndpointKey, dst: Por
     acc += SimPortBus.extract(mut bus, src, 0x101u64, 9u32, 4i64, true)
     acc += SimPortBus.transfer(mut bus, src, dst, 0x101u64, 9u32, 8i64)
     acc += SimPortBus.transfer(mut bus, dst, src, 0x101u64, 9u32, 8i64)
+    if SimPortBus.sync_state(mut bus, src, 1u16, 0x101u64, 9u32, 32i64) {
+        acc += 1i64
+    }
+    if !SimPortBus.sync_state(mut bus, src, 2u16, 0x101u64, 9u32, 1i64) {
+        acc += 1i64
+    }
     acc
 }
 
@@ -940,14 +966,15 @@ test "sdk_v2_op_counts_and_cfg_pos_dim_port_bus_effects" {
     assert op_count_for_service(abi_vtable.SVC_CORE) == 15u32
     assert op_count_for_service(abi_vtable.SVC_GPU) == 11u32
     assert op_count_for_service(abi_vtable.SVC_WORLD_READ) == 14u32
-    assert op_count_for_service(abi_vtable.SVC_WORLD_WRITE) == 17u32
+    assert op_count_for_service(abi_vtable.SVC_WORLD_WRITE) == 19u32
+    assert op_count_for_service(abi_vtable.SVC_DATA) == 5u32
     let total_ops: u32 = 0u32
     let svc: u32 = 0u32
     while svc < abi_vtable.SVC_COUNT {
         total_ops += op_count_for_service(svc)
         svc += 1u32
     }
-    assert total_ops == 115u32
+    assert total_ops == 118u32
     assert OP_CORE_CFG_GET_STR == 0x0009u32
     assert OP_CORE_STATE_HANDLE_GET == 0x000Au32
     assert OP_CORE_STATE_HANDLE_SET == 0x000Bu32
@@ -968,6 +995,13 @@ test "sdk_v2_op_counts_and_cfg_pos_dim_port_bus_effects" {
     assert OP_WW_PORT_EXTRACT == 0x080Fu32
     assert OP_WW_PORT_TRANSFER == 0x0810u32
     assert OP_WW_PLAYER_EFFECT == 0x0811u32
+    assert OP_WW_PORT_SYNC_STATE == 0x0812u32
+    assert OP_WW_CLOSE_SCREEN == 0x0813u32
+    assert OP_DATA_READ_CLOT_SECTION == 0x0A05u32
+    assert std.mem.size_of<PortSyncStateReq>() == PORT_SYNC_STATE_REQ_WIRE_BYTES
+    assert PORT_SYNC_STATE_REQ_WIRE_BYTES == 40u64
+    assert READ_CLOT_SECTION_REQ_WIRE_BYTES == 8u64
+    assert BMOD_MAX_CLOT_SECTION_RESP_BYTES == (32u64 * 1024u64 * 1024u64) + 12u64
 
     let s = sim_new()
     defer sim_close(move s)
@@ -1132,7 +1166,7 @@ test "sdk_v2_op_counts_and_cfg_pos_dim_port_bus_effects" {
     let zdst: PortEndpointKey = port_endpoint_key(0i32, 1i32, 64i32, 0i32, mesh.FACE_WEST, PORT_DOMAIN_ITEM)
     assert SimPortBus.register_full(mut zbus, zsrc, 1u16, PORT_ACCESS_BOTH, 0x101u64, 9u32, 32i64, 64i64, 0u32)
     assert SimPortBus.register_full(mut zbus, zdst, 2u16, PORT_ACCESS_BOTH, 0u64, 0u32, 0i64, 64i64, 0u32)
-    assert spb_steady_state_ops(mut zbus, zsrc, zdst) == 24i64
+    assert spb_steady_state_ops(mut zbus, zsrc, zdst) == 26i64
     assert SimPortBus.unregister_mod(mut zbus, 1u16) == 1u64
     assert SimPortBus.len(zbus) == 1u64
 
@@ -1261,4 +1295,63 @@ test "sdk_v2_op_counts_and_cfg_pos_dim_port_bus_effects" {
         let (pp, pd): (Vec3d, i32) = narrow_world_pose()
         assert pp.x == -24.5f64 && pp.y == 80.25f64 && pp.z == 19.75f64 && pd == -1i32
     }
+
+    // DataV2.read_clot_section, WorldWrite.port_sync_state, and WorldWrite.close_screen on SimHostV2.
+    let probe: [u8; 0] = []
+    let out_buf: [u8; 16] = [0u8; 16]
+    provide { SimHostV2(s2) } {
+        assert DataV2.read_clot_section(10u8, mut probe) == -1i64
+        assert DataV2.read_clot_section(9u8, mut probe) == -1i64
+        assert DataV2.read_clot_section(14u8, mut probe) == -1i64
+    }
+    let mrc_vec: Vec<u8> = [0x4Du8, 0x52u8, 0x43u8, 0x32u8, 0xAAu8, 0xBBu8]
+    sim_set_clot_section(s2, 11u8, move mrc_vec)
+    provide { SimHostV2(s2) } {
+        assert DataV2.read_clot_section(11u8, mut probe) == 6i64
+        let partial: [u8; 3] = [0u8; 3]
+        assert DataV2.read_clot_section(11u8, mut partial) == 6i64
+        assert partial[0u64] == 0x4Du8 && partial[2u64] == 0x43u8
+        assert DataV2.read_clot_section(11u8, mut out_buf) == 6i64
+        assert out_buf[0u64] == 0x4Du8 && out_buf[5u64] == 0xBBu8
+    }
+
+    let k_out: PortEndpointKey = port_endpoint_key(0i32, 4i32, 70i32, -2i32, mesh.FACE_SOUTH, PORT_DOMAIN_ITEM)
+    let dust_h: u64 = 0x504F_5744_4552_0001u64
+    sim_set_active_mod_slot(s2, 8u16)
+    provide { SimHostV2(s2) } {
+        // Unregistered endpoint fails.
+        assert !WorldWrite.port_sync_state(0i32, 4i32, 70i32, -2i32, mesh.FACE_SOUTH, PORT_DOMAIN_ITEM, dust_h, 0u32, 5i64)
+        // Extract-only endpoint rejects port_insert but accepts owner port_sync_state (clamped to capacity).
+        assert WorldWrite.port_register(0i32, 4i32, 70i32, -2i32, mesh.FACE_SOUTH, PORT_DOMAIN_ITEM, PORT_ACCESS_EXTRACT, 64i64)
+        assert WorldWrite.port_insert(0i32, 4i32, 70i32, -2i32, mesh.FACE_SOUTH, PORT_DOMAIN_ITEM, dust_h, 0u32, 10i64, false) == 0i64
+        assert WorldWrite.port_sync_state(0i32, 4i32, 70i32, -2i32, mesh.FACE_SOUTH, PORT_DOMAIN_ITEM, dust_h, 3u32, 120i64)
+        // Positive amount with zero resource_hash is rejected without mutating state.
+        assert !WorldWrite.port_sync_state(0i32, 4i32, 70i32, -2i32, mesh.FACE_SOUTH, PORT_DOMAIN_ITEM, 0u64, 0u32, 4i64)
+    }
+    let .Some(pv1) = sim_port_get(s2, k_out) else { assert false; return }
+    assert pv1.amount == 64i64 && pv1.resource_hash == dust_h && pv1.meta_id == 3u32 && pv1.access == PORT_ACCESS_EXTRACT
+    // Non-owner cannot sync_state, but can extract.
+    sim_set_active_mod_slot(s2, 9u16)
+    provide { SimHostV2(s2) } {
+        assert !WorldWrite.port_sync_state(0i32, 4i32, 70i32, -2i32, mesh.FACE_SOUTH, PORT_DOMAIN_ITEM, dust_h, 3u32, 1i64)
+        assert WorldWrite.port_extract(0i32, 4i32, 70i32, -2i32, mesh.FACE_SOUTH, PORT_DOMAIN_ITEM, dust_h, 3u32, 20i64, false) == 20i64
+    }
+    // Negative amount clamps to 0 and clears identity.
+    sim_set_active_mod_slot(s2, 8u16)
+    provide { SimHostV2(s2) } {
+        assert WorldWrite.port_sync_state(0i32, 4i32, 70i32, -2i32, mesh.FACE_SOUTH, PORT_DOMAIN_ITEM, dust_h, 3u32, -9i64)
+    }
+    let .Some(pv2) = sim_port_get(s2, k_out) else { assert false; return }
+    assert pv2.amount == 0i64 && pv2.resource_hash == 0u64 && pv2.meta_id == 0u32
+
+    // WorldWrite.close_screen clears gui_screen_open, gui_screen_id, and re-grabs cursor.
+    sim_set_gui_screen(s2, true, 77u32)
+    std.sync.Shared.with_mutex<SimState, ()>(s2, |mut st: SimState| { st.cursor_grabbed = false })
+    provide { SimHostV2(s2) } {
+        assert Core.gui_screen_open() && Core.gui_screen_id() == 77u32
+        assert WorldWrite.close_screen()
+        assert !Core.gui_screen_open() && Core.gui_screen_id() == 0u32
+    }
+    let grabbed: bool = std.sync.Shared.with_mutex<SimState, bool>(s2, |mut st: SimState| -> bool { st.cursor_grabbed })
+    assert grabbed
 }

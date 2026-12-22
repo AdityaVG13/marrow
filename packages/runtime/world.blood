@@ -2064,6 +2064,93 @@ pub fn rtw_port_query_neighbor(
     rtw_port_view_from_mirror(v)
 }
 
+/// Closes the active local GUI screen on `b`, clearing `screen_open` and `active_screen_id`,
+/// re-grabbing the cursor, and emitting `wire.CMD_OPEN_SCREEN` (`flags = 0`, 16-byte payload).
+pub fn rtw_close_screen(mut b: HostBridge) -> bool needs { sys.SysC } {
+    b.active_screen_id = 0u32
+    b.screen_open = false
+    b.sim.gui_screen_open = false
+    b.sim.gui_screen_id = 0u32
+    b.out_flags = (b.out_flags & (~wire.OUT_UNGRAB_CURSOR)) | wire.OUT_GRAB_CURSOR
+    if rt_bridge_has_cmd_ring(b) {
+        let payload: [u8; 16] = [0u8; 16]
+        return rt_bridge_cmd_push(b, wire.CMD_OPEN_SCREEN, 0u16, payload)
+    }
+    true
+}
+
+/// Copies compiled `.clot` section `section_id` (`10..=13`) from mounted `.clot` slots into `out`,
+/// failing closed with `CLOT_COPY_STALE` (`-2`) on stale slots and falling back to `b.sim.clot_sections`
+/// only on miss (`-1`). Passing an empty `out` returns the exact total byte length.
+pub fn rtw_read_clot_section(b: HostBridge, section_id: u8, mut out: [u8]) -> i64 needs { sys.SysC } {
+    let rc: i64 = clot_slots_copy_section(b.clot_addrs, b.clot_lens, b.clot_gens, section_id.to_u64(), mut out)
+    if rc >= 0i64 || rc == CLOT_COPY_STALE {
+        return rc
+    }
+    let sec_u64: u64 = section_id.to_u64()
+    if sec_u64 < pack.SECT_CONTENT_DEFS || sec_u64 > pack.SECT_LOCALIZATION {
+        return CLOT_COPY_MISS
+    }
+    if b.sim.clot_sections.get_view(section_id) is .Some(data) {
+        let total: i64 = data.len().to_i64()
+        let _: u64 = rt_copy_bytes_into(data.view_of(), mut out)
+        total
+    } else {
+        CLOT_COPY_MISS
+    }
+}
+
+/// Directly updates the published `(resource_hash, meta_id, amount)` snapshot of an existing
+/// `PortBus` endpoint owned by `owner_mod_slot`, bypassing `PortAccess` direction checks and
+/// clamping `amount` to `[0, capacity]`. Returns `false` when invalid, unregistered, owned by
+/// another mod slot, or given a positive clamped `amount` with `resource_hash == 0`.
+@budget(max_heap_allocs: 0)
+pub fn rtw_port_sync_state_for(
+    mut b: HostBridge,
+    owner_mod_slot: u16,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    face: u8,
+    domain: u8,
+    resource_hash: u64,
+    meta_id: u32,
+    amount: i64,
+) -> bool {
+    let .Some(dom) = world_mirror.PortDomain.from_u8(domain) else {
+        return false
+    }
+    let key: world_mirror.PortEndpointKey = world_mirror.PortEndpointKey.new(dim, x, y, z, face, dom)
+    let .Some(cur) = world_mirror.PortBus.get_port(b.port_bus, key) else {
+        return false
+    }
+    if cur.owner_mod_slot != owner_mod_slot {
+        return false
+    }
+    let clamped: i64 = if amount <= 0i64 {
+        0i64
+    } else if amount > cur.capacity {
+        cur.capacity
+    } else {
+        amount
+    }
+    if clamped > 0i64 && resource_hash == 0u64 {
+        return false
+    }
+    world_mirror.PortBus.register_port(
+        mut b.port_bus,
+        key,
+        owner_mod_slot,
+        cur.access,
+        resource_hash,
+        meta_id,
+        clamped,
+        cur.capacity,
+        cur.flags,
+    )
+}
+
 /// Registers or updates a `PortBus` endpoint on `b.port_bus` enforcing `owner_mod_slot` ownership.
 pub fn rtw_port_register_for(
     mut b: HostBridge,
@@ -2382,7 +2469,7 @@ pub layer RuntimeWorldRead(h: u64): marrow.WorldRead needs { sys.SysC } {
     }
 }
 
-/// Live capability-split implementation of `marrow.WorldWrite` (`SVC_WORLD_WRITE`, 17 methods).
+/// Live capability-split implementation of `marrow.WorldWrite` (`SVC_WORLD_WRITE`, 19 methods).
 pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
     fn set_block(dim: i32, x: i32, y: i32, z: i32, state_id: u32) {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
@@ -2619,6 +2706,27 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
         rtw_player_effect(mut b, player_entity_id, effect_hash, duration_ticks, amplifier, ambient, show_particles)
+    }
+    fn port_sync_state(
+        dim: i32,
+        x: i32,
+        y: i32,
+        z: i32,
+        face: u8,
+        domain: u8,
+        resource_hash: u64,
+        meta_id: u32,
+        amount: i64,
+    ) -> bool {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        let owner: u16 = rtw_active_port_owner(b)
+        rtw_port_sync_state_for(mut b, owner, dim, x, y, z, face, domain, resource_hash, meta_id, amount)
+    }
+    fn close_screen() -> bool {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        rtw_close_screen(mut b)
     }
 }
 

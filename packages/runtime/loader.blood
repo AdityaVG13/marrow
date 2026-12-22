@@ -2959,6 +2959,35 @@ priv fn svc_dispatch_world_write(
             )
         }
         svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op == marrow.OP_WW_PORT_SYNC_STATE {
+        if in_bytes.len() != marrow.PORT_SYNC_STATE_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let .Some(req) = marrow.decode_port_sync_state_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let ok: bool = rtw_port_sync_state_for(
+            mut b,
+            mod_slot.to_u16(),
+            req.key.dim,
+            req.key.x,
+            req.key.y,
+            req.key.z,
+            req.key.face,
+            req.key.domain,
+            req.resource_hash,
+            req.meta_id,
+            req.amount,
+        )
+        std.hot.box_put<HostBridge>(bh, move b)
+        svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op == marrow.OP_WW_CLOSE_SCREEN {
+        if in_bytes.len() != 0u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let ok: bool = rtw_close_screen(mut b)
+        std.hot.box_put<HostBridge>(bh, move b)
+        svc_reply_bool(out_ptr, out_cap, ok)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }
@@ -3125,6 +3154,63 @@ priv fn svc_dispatch_data(
                 svc_reply_bytes(out_ptr, out_cap, out_buf)
             },
         }
+    } else if op == marrow.OP_DATA_READ_CLOT_SECTION {
+        if in_bytes.len() != marrow.READ_CLOT_SECTION_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        let .Some((section_id, max_u32)) = marrow.decode_read_clot_section_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if out_cap < 12u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let mesh_cap: u64 = SVC_MAX_MESH_IN_BYTES.to_u64()
+        let max_resp: u64 = if marrow.BMOD_MAX_CLOT_SECTION_RESP_BYTES < mesh_cap {
+            marrow.BMOD_MAX_CLOT_SECTION_RESP_BYTES
+        } else {
+            mesh_cap
+        }
+        let hard_payload: u64 = max_resp - 12u64
+        let out_avail: u64 = out_cap.to_u64() - 12u64
+        let req_max: u64 = if max_u32.to_u64() < hard_payload { max_u32.to_u64() } else { hard_payload }
+        let cap: u64 = if req_max < out_avail { req_max } else { out_avail }
+        if cap <= 256u64 {
+            let stack_buf: [u8; 268] = [0u8; 268]
+            let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+            let total: i64 = rtw_read_clot_section(b, section_id, mut stack_buf[12u64..(12u64 + cap)])
+            std.hot.box_put<HostBridge>(bh, move b)
+            let want: u64 = if total <= 0i64 {
+                0u64
+            } else {
+                let tu: u64 = total.to_u64()
+                if tu < req_max { tu } else { req_max }
+            }
+            if out_cap.to_u64() < 12u64 + want {
+                return abi_vtable.SVC_ERR_TOO_SMALL
+            }
+            let copy_n: u64 = if want < cap { want } else { cap }
+            wire.put_i64_le(mut stack_buf, 0u64, total)
+            wire.put_u32_le(mut stack_buf, 8u64, copy_n.to_u32())
+            return svc_reply_bytes(out_ptr, out_cap, stack_buf[0u64..(12u64 + copy_n)])
+        }
+        let tmp: Vec<u8> = Vec.filled<u8>(cap, 0u8)
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let total: i64 = rtw_read_clot_section(b, section_id, mut tmp.view_of_mut())
+        std.hot.box_put<HostBridge>(bh, move b)
+        let want: u64 = if total <= 0i64 {
+            0u64
+        } else {
+            let tu: u64 = total.to_u64()
+            if tu < req_max { tu } else { req_max }
+        }
+        if out_cap.to_u64() < 12u64 + want {
+            return abi_vtable.SVC_ERR_TOO_SMALL
+        }
+        let copy_n: u64 = if want < cap { want } else { cap }
+        let hdr: [u8; 12] = [0u8; 12]
+        wire.put_i64_le(mut hdr, 0u64, total)
+        wire.put_u32_le(mut hdr, 8u64, copy_n.to_u32())
+        sys.SysC.msys_mem_write(out_ptr, hdr)
+        if copy_n > 0u64 {
+            sys.SysC.msys_mem_write(out_ptr + 12u64, tmp.view_of()[0u64..copy_n])
+        }
+        (12u64 + copy_n).to_i32()
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
     }

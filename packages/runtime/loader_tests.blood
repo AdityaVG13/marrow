@@ -688,6 +688,13 @@ priv fn lt_sample_beam_seg() -> marrow.BeamSegment {
 test "vtable_dispatch_all_97_ops_and_capability_matrix" {
     provide { sys.SysC, RtC } {
         ensure_slots()
+        let bh: u64 = bridge_handle()
+        let prev_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        std.hot.box_put<HostBridge>(bh, HostBridge.new())
+        defer {
+            let _drop_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+            std.hot.box_put<HostBridge>(bh, move prev_b)
+        }
         let in_addr: u64 = RtC.mrt_alloc_zero(128u64)
         let out_addr: u64 = RtC.mrt_alloc_zero(256u64)
         defer RtC.mrt_free(in_addr)
@@ -741,7 +748,7 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
             assert mrt_svc_dispatch(svc, 0u64, slot, cross_op, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_UNKNOWN_OP
             svc += 1u32
         }
-        assert total_ops == 115u32
+        assert total_ops == 118u32
     }
 }
 
@@ -811,6 +818,8 @@ test "vtable_dispatch_roundtrip_via_all_11_bmod_layers" {
         let dkey: u64 = svc_def_lookup_key(0u8, 0xFACEu64)
         nb.sim.def_ids.insert(dkey, 9u32)
         nb.sim.canonical_hashes.insert(svc_def_hash_key(0u8, 9u32), 0xFACEu64)
+        let sim_mrc: Vec<u8> = [0x4Du8, 0x52u8, 0x43u8, 0x32u8]
+        nb.sim.clot_sections.insert(11u8, move sim_mrc)
         let item_k: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, 3u32, 0u32)
         nb.sim.tag_hashes.push(0x777u64)
         let tset: Set<u64> = Set.new<u64>()
@@ -1078,6 +1087,8 @@ test "vtable_dispatch_roundtrip_via_all_11_bmod_layers" {
                 assert marrow.WorldWrite.port_unregister(0i32, 11i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ITEM)
                 assert marrow.WorldWrite.player_effect(p_eid.bits, 0x5555u64, 120i32, 1u8, false, true)
                 assert marrow.WorldWrite.player_effect(p_eid.bits, 0x5555u64, 0i32, 0u8, false, false)
+                assert !marrow.WorldWrite.port_sync_state(0i32, 10i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ITEM, item_k.bits, 0u32, 4i64)
+                assert marrow.WorldWrite.close_screen()
 
                 // 9: Save (5)
                 assert marrow.Save.save_blob(0x44u64, [7u8, 8u8, 9u8])
@@ -1087,16 +1098,18 @@ test "vtable_dispatch_roundtrip_via_all_11_bmod_layers" {
                 marrow.Save.cfg_set("k1", "v1")
                 assert marrow.Save.cfg_get("k1", "fb") == "v1"
 
-                // 10: DataV2 (4)
+                // 10: DataV2 (5)
                 assert marrow.DataV2.tag_has(0x777u64, item_k)
                 assert marrow.DataV2.recipe_count() == 14u32
                 assert marrow.DataV2.find_def_id(0u8, 0xFACEu64) == .Some(9u32)
                 assert marrow.DataV2.canonical_hash(0u8, 9u32) == .Some(0xFACEu64)
+                let sec_out: [u8; 8] = [0u8; 8]
+                assert marrow.DataV2.read_clot_section(11u8, mut sec_out) == 4i64 && sec_out[0u64] == 0x4Du8 && sec_out[3u64] == 0x32u8
             }
         }
 
         let distinct: u64 = std.sync.Shared.with_mutex<Vec<u32>, u64>(seen, |mut v: Vec<u32>| -> u64 { v.len() })
-        assert distinct == 115u64
+        assert distinct == 118u64
     }
 }
 
@@ -1971,5 +1984,357 @@ test "clot_slots_recipe_count_sums_all_slots_and_fails_closed_on_later_stale_slo
         gens[13u64] = 999_999u64
         lens[13u64] = raw_one.len()
         assert clot_slots_recipe_count(addrs, lens, gens) == CLOT_COPY_STALE
+    }
+}
+
+priv fn lt_make_single_section_clot(sect_idx: u64, elem_count: u32, payload: [u8]) -> Vec<u8> {
+    let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+    pack.ClotBuilder.set_section_bytes(mut cb, sect_idx, elem_count, payload)
+    pack.ClotBuilder.finish(move cb)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lt_zero_alloc_w7_sdk_data(
+    slot_owner: u32,
+    slot_other: u32,
+    req_probe_addr: u64,
+    req_small_addr: u64,
+    req_sync_addr: u64,
+    out_addr: u64,
+    bh: u64,
+    cc_ring: u64,
+) -> bool needs { sys.SysC } {
+    let caps: u64 = abi_vtable.SVC_BIT_DATA | abi_vtable.SVC_BIT_WORLD_WRITE
+    let flags: u32 = BMOD_SLOT_FLAG_ACTIVE
+    let r_probe: i32 = svc_dispatch_with_handles(
+        abi_vtable.SVC_DATA, caps, flags, 0u64, slot_owner,
+        marrow.OP_DATA_READ_CLOT_SECTION, req_probe_addr, 8u32, out_addr, 12u32, 0u64, bh,
+    )
+    let r_small: i32 = svc_dispatch_with_handles(
+        abi_vtable.SVC_DATA, caps, flags, 0u64, slot_owner,
+        marrow.OP_DATA_READ_CLOT_SECTION, req_small_addr, 8u32, out_addr, 268u32, 0u64, bh,
+    )
+    let r_sync_ok: i32 = svc_dispatch_with_handles(
+        abi_vtable.SVC_WORLD_WRITE, caps, flags, 0u64, slot_owner,
+        marrow.OP_WW_PORT_SYNC_STATE, req_sync_addr, 40u32, out_addr, 1u32, 0u64, bh,
+    )
+    let r_sync_no: i32 = svc_dispatch_with_handles(
+        abi_vtable.SVC_WORLD_WRITE, caps, flags, 0u64, slot_other,
+        marrow.OP_WW_PORT_SYNC_STATE, req_sync_addr, 40u32, out_addr, 1u32, 0u64, bh,
+    )
+    let r_close: i32 = svc_dispatch_with_handles(
+        abi_vtable.SVC_WORLD_WRITE, caps, flags, 0u64, slot_owner,
+        marrow.OP_WW_CLOSE_SCREEN, 0u64, 0u32, out_addr, 1u32, 0u64, bh,
+    )
+    let cmd_buf: [u8; 32] = [0u8; 32]
+    let popped: bool = if dual_ring_cmd_pop(cc_ring, mut cmd_buf) is .Some((op, fl, n)) {
+        op == wire.CMD_OPEN_SCREEN && fl == 0u16 && n == 16u64
+    } else {
+        false
+    }
+    r_probe == 12i32 && r_small == 20i32 && r_sync_ok == 1i32 && r_sync_no == 1i32 && r_close == 1i32 && popped
+}
+
+test "mrt_svc_dispatch_read_clot_section_port_sync_state_and_close_screen" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemEnv } {
+        ensure_slots()
+        let bh: u64 = bridge_handle()
+        let prev_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let cc: u64 = lt_alloc_ring(4096u64)
+        let dg: u64 = lt_alloc_ring(4096u64)
+        defer RtC.mrt_free(cc)
+        defer RtC.mrt_free(dg)
+        let nb: HostBridge = HostBridge.new()
+        nb.ring_routes.is_dual = true
+        nb.ring_routes.client_cmd = cc
+        nb.diag_ring_addr = dg
+        std.hot.box_put<HostBridge>(bh, move nb)
+        defer {
+            let _drop_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+            std.hot.box_put<HostBridge>(bh, move prev_b)
+        }
+
+        let slot_a: u32 = BUILTIN_MOD_COUNT
+        let slot_b: u32 = BUILTIN_MOD_COUNT + 1u32
+        defer RtC.mrt_slot_caps_set(slot_a, 0u64, 0u32)
+        defer RtC.mrt_slot_caps_set(slot_b, 0u64, 0u32)
+        let full_caps: u64 = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_WORLD_READ | abi_vtable.SVC_BIT_WORLD_WRITE | abi_vtable.SVC_BIT_DATA
+
+        // Capability denial and argument/buffer-size validation.
+        RtC.mrt_slot_caps_set(slot_a, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE)
+        let probe_req: [u8; 8] = [0u8; 8]
+        assert marrow.encode_read_clot_section_req(mut probe_req, 10u8, 0u32)
+        let small_out: [u8; 32] = [0u8; 32]
+        assert lt_raw_mrt_call(abi_vtable.SVC_DATA, slot_a, marrow.OP_DATA_READ_CLOT_SECTION, probe_req, mut small_out) == abi_vtable.SVC_ERR_DENIED
+        let sync_req_init: [u8; 40] = [0u8; 40]
+        let dust: u64 = 0x4455_5354_0000_0001u64
+        assert marrow.encode_port_sync_state_req(mut sync_req_init, marrow.PortSyncStateReq {
+            key: marrow.port_endpoint_key(0i32, 0i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ITEM)
+            meta_id: 5u32
+            resource_hash: dust
+            amount: 12i64
+        })
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_WRITE, slot_a, marrow.OP_WW_PORT_SYNC_STATE, sync_req_init, mut small_out) == abi_vtable.SVC_ERR_DENIED
+        let empty_in: [u8; 0] = []
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_WRITE, slot_a, marrow.OP_WW_CLOSE_SCREEN, empty_in, mut small_out) == abi_vtable.SVC_ERR_DENIED
+
+        RtC.mrt_slot_caps_set(slot_a, full_caps, BMOD_SLOT_FLAG_ACTIVE)
+        RtC.mrt_slot_caps_set(slot_b, full_caps, BMOD_SLOT_FLAG_ACTIVE)
+        let empty_out: [u8; 0] = []
+        let tiny_out: [u8; 11] = [0u8; 11]
+        assert lt_raw_mrt_call(abi_vtable.SVC_DATA, slot_a, marrow.OP_DATA_READ_CLOT_SECTION, [10u8], mut small_out) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_DATA, slot_a, marrow.OP_DATA_READ_CLOT_SECTION, probe_req, mut tiny_out) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_WRITE, slot_a, marrow.OP_WW_PORT_SYNC_STATE, [1u8], mut small_out) == abi_vtable.SVC_ERR_BAD_ARG
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_WRITE, slot_a, marrow.OP_WW_PORT_SYNC_STATE, sync_req_init, mut empty_out) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_WRITE, slot_a, marrow.OP_WW_CLOSE_SCREEN, [1u8], mut small_out) == abi_vtable.SVC_ERR_BAD_ARG
+
+        let seen: std.sync.Shared<std.sync.Mutex<Vec<u32>>> = std.sync.Shared.new_mutex<Vec<u32>>(Vec.new<u32>())
+        defer std.sync.Shared.release_mutex<Vec<u32>>(move seen)
+        let ctx_a: marrow.VtableCallCtx = marrow.VtableCallCtx {
+            vtable_addr: 0x1000_0000u64, host_ctx: 0u64, mod_slot: slot_a, granted_caps: full_caps,
+        }
+        let ctx_b: marrow.VtableCallCtx = marrow.VtableCallCtx {
+            vtable_addr: 0x1000_0000u64, host_ctx: 0u64, mod_slot: slot_b, granted_caps: full_caps,
+        }
+
+        // (a) read_clot_section: MCNT-vs-MTAG slot-10 filtering, sizing probe, full copy, sections 11..=13, stale fail-closed (-2), and >16 MiB cap.
+        let dir: str = rt_test_temp_dir("w7_sdk_data")
+        let p_mtag: str = path_join(dir, "mtag.clot")
+        let p_mcnt: str = path_join(dir, "mcnt.clot")
+        let p_misc: str = path_join(dir, "misc.clot")
+        let mtag_payload: [u8; 8] = [0x4Du8, 0x54u8, 0x41u8, 0x47u8, 1u8, 0u8, 0u8, 0u8]
+        let mcnt_payload: [u8; 8] = [0u8; 8]
+        wire.put_u32_le(mut mcnt_payload, 0u64, content.CONTENT_MAGIC)
+        wire.put_u32_le(mut mcnt_payload, 4u64, 0xCAFE_0001u32)
+        let raw_mtag: Vec<u8> = lt_make_single_section_clot(pack.SECT_CONTENT_DEFS, 1u32, mtag_payload)
+        let raw_mcnt: Vec<u8> = lt_make_single_section_clot(pack.SECT_CONTENT_DEFS, 1u32, mcnt_payload)
+        let cb_misc: pack.ClotBuilder = pack.ClotBuilder.new()
+        pack.ClotBuilder.set_section_bytes(mut cb_misc, pack.SECT_RECIPE_GRAPH, 2u32, "MRC2-DATA")
+        pack.ClotBuilder.set_section_bytes(mut cb_misc, pack.SECT_MODELS_PACK, 1u32, "MMDL-DATA")
+        pack.ClotBuilder.set_section_bytes(mut cb_misc, pack.SECT_LOCALIZATION, 1u32, "MLOC2-DATA")
+        let raw_misc: Vec<u8> = pack.ClotBuilder.finish(move cb_misc)
+        let _wm1: bool = try { std.sys.Fs.write_atomic(p_mtag, raw_mtag.view_of())?; true } catch { std.sys.IoError { .. } => false }
+        let _wm2: bool = try { std.sys.Fs.write_atomic(p_mcnt, raw_mcnt.view_of())?; true } catch { std.sys.IoError { .. } => false }
+        let _wm3: bool = try { std.sys.Fs.write_atomic(p_misc, raw_misc.view_of())?; true } catch { std.sys.IoError { .. } => false }
+        assert _wm1 && _wm2 && _wm3
+        defer {
+            let _r1: bool = try { std.sys.Fs.remove(p_mtag)?; true } catch { std.sys.IoError { .. } => false }
+            let _r2: bool = try { std.sys.Fs.remove(p_mcnt)?; true } catch { std.sys.IoError { .. } => false }
+            let _r3: bool = try { std.sys.Fs.remove(p_misc)?; true } catch { std.sys.IoError { .. } => false }
+        }
+
+        let ms_tag: u32 = 10u32
+        let ms_cnt: u32 = 11u32
+        let ms_misc: u32 = 12u32
+        sys.SysC.msys_mmap_close(ms_tag)
+        sys.SysC.msys_mmap_close(ms_cnt)
+        sys.SysC.msys_mmap_close(ms_misc)
+        defer {
+            sys.SysC.msys_mmap_close(ms_tag)
+            sys.SysC.msys_mmap_close(ms_cnt)
+            sys.SysC.msys_mmap_close(ms_misc)
+        }
+        let g_tag: u64 = 0u64
+        let g_cnt: u64 = 0u64
+        let g_misc: u64 = 0u64
+        assert sys.SysC.msys_mmap_open_ex(ms_tag, p_mtag, mut g_tag) == raw_mtag.len().to_i64()
+        assert sys.SysC.msys_mmap_open_ex(ms_cnt, p_mcnt, mut g_cnt) == raw_mcnt.len().to_i64()
+        assert sys.SysC.msys_mmap_open_ex(ms_misc, p_misc, mut g_misc) == raw_misc.len().to_i64()
+
+        // MTAG-only mounted in slot 10 returns -1 (miss) for section 10.
+        let b0: HostBridge = std.hot.box_take<HostBridge>(bh)
+        b0.clot_addrs[ms_tag.to_u64()] = sys.SysC.msys_mmap_addr(ms_tag)
+        b0.clot_lens[ms_tag.to_u64()] = raw_mtag.len()
+        b0.clot_gens[ms_tag.to_u64()] = g_tag
+        std.hot.box_put<HostBridge>(bh, move b0)
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.BmodDataLayer(ctx_a) } {
+                let probe: [u8; 0] = []
+                assert marrow.DataV2.read_clot_section(10u8, mut probe) == CLOT_COPY_MISS
+                assert marrow.DataV2.read_clot_section(5u8, mut probe) == CLOT_COPY_MISS
+                assert marrow.DataV2.read_clot_section(14u8, mut probe) == CLOT_COPY_MISS
+            }
+        }
+
+        // Mount MCNT in a later slot (11) after MTAG (10), plus MRC2/MMDL/MLOC2 in slot 12.
+        let b1: HostBridge = std.hot.box_take<HostBridge>(bh)
+        b1.clot_addrs[ms_cnt.to_u64()] = sys.SysC.msys_mmap_addr(ms_cnt)
+        b1.clot_lens[ms_cnt.to_u64()] = raw_mcnt.len()
+        b1.clot_gens[ms_cnt.to_u64()] = g_cnt
+        b1.clot_addrs[ms_misc.to_u64()] = sys.SysC.msys_mmap_addr(ms_misc)
+        b1.clot_lens[ms_misc.to_u64()] = raw_misc.len()
+        b1.clot_gens[ms_misc.to_u64()] = g_misc
+        // Seed sim fallback to verify stale slot fails closed instead of falling back.
+        let fb_vec: Vec<u8> = [9u8, 8u8, 7u8]
+        b1.sim.clot_sections.insert(10u8, move fb_vec)
+        std.hot.box_put<HostBridge>(bh, move b1)
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.BmodDataLayer(ctx_a) } {
+                let probe: [u8; 0] = []
+                assert marrow.DataV2.read_clot_section(10u8, mut probe) == 8i64
+                let got: [u8; 16] = [0u8; 16]
+                assert marrow.DataV2.read_clot_section(10u8, mut got) == 8i64
+                assert wire.get_u32_le(got, 0u64) == content.CONTENT_MAGIC
+                assert wire.get_u32_le(got, 4u64) == 0xCAFE_0001u32
+                let part: [u8; 4] = [0u8; 4]
+                assert marrow.DataV2.read_clot_section(10u8, mut part) == 8i64
+                assert wire.get_u32_le(part, 0u64) == content.CONTENT_MAGIC
+                assert marrow.DataV2.read_clot_section(11u8, mut probe) == 9i64
+                assert marrow.DataV2.read_clot_section(11u8, mut got) == 9i64 && got[0u64] == 'M' && got[3u64] == '2'
+                assert marrow.DataV2.read_clot_section(12u8, mut got) == 9i64 && got[1u64] == 'M' && got[2u64] == 'D'
+                assert marrow.DataV2.read_clot_section(13u8, mut got) == 10i64 && got[4u64] == '2'
+            }
+        }
+        // Undersized out_cap for requested max_bytes returns SVC_ERR_TOO_SMALL.
+        let want8_req: [u8; 8] = [0u8; 8]
+        assert marrow.encode_read_clot_section_req(mut want8_req, 10u8, 8u32)
+        let out16: [u8; 16] = [0u8; 16]
+        assert lt_raw_mrt_call(abi_vtable.SVC_DATA, slot_a, marrow.OP_DATA_READ_CLOT_SECTION, want8_req, mut out16) == abi_vtable.SVC_ERR_TOO_SMALL
+
+        // (b) port_sync_state: owner (slot_a = 8) updates Extract-only endpoint, non-owner (slot_b = 9) rejected, then slot_b extracts.
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.BmodWorldWriteLayer(ctx_a) } {
+                assert !marrow.WorldWrite.port_sync_state(0i32, 0i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ITEM, dust, 5u32, 10i64)
+                assert marrow.WorldWrite.port_register(0i32, 0i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ITEM, marrow.PORT_ACCESS_EXTRACT, 64i64)
+                assert marrow.WorldWrite.port_insert(0i32, 0i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ITEM, dust, 5u32, 10i64, false) == 0i64
+                assert marrow.WorldWrite.port_sync_state(0i32, 0i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ITEM, dust, 5u32, 99i64)
+                assert !marrow.WorldWrite.port_sync_state(0i32, 0i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ITEM, 0u64, 0u32, 3i64)
+            }
+            provide { marrow.BmodWorldReadLayer(ctx_b), marrow.BmodWorldWriteLayer(ctx_b) } {
+                assert !marrow.WorldWrite.port_sync_state(0i32, 0i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ITEM, dust, 5u32, 1i64)
+                let nb_v: marrow.PortView = marrow.WorldRead.port_query_neighbor(0i32, 1i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ITEM)
+                assert nb_v.present && nb_v.owner_mod_slot == slot_a.to_u16() && nb_v.amount == 64i64 && nb_v.meta_id == 5u32
+                assert marrow.WorldWrite.port_extract(0i32, 0i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ITEM, dust, 5u32, 24i64, false) == 24i64
+            }
+        }
+        // TOO_SMALL on port_sync_state leaves endpoint amount at 40.
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_WRITE, slot_a, marrow.OP_WW_PORT_SYNC_STATE, sync_req_init, mut empty_out) == abi_vtable.SVC_ERR_TOO_SMALL
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.BmodWorldReadLayer(ctx_b), marrow.BmodWorldWriteLayer(ctx_a) } {
+                assert marrow.WorldRead.port_query_neighbor(0i32, 1i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ITEM).amount == 40i64
+                assert marrow.WorldWrite.port_sync_state(0i32, 0i32, 64i32, 0i32, mesh.FACE_EAST, marrow.PORT_DOMAIN_ITEM, dust, 5u32, -3i64)
+                let cleared: marrow.PortView = marrow.WorldRead.port_query_neighbor(0i32, 1i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ITEM)
+                assert cleared.present && cleared.amount == 0i64 && cleared.resource_hash == 0u64 && cleared.meta_id == 0u32
+            }
+        }
+
+        // @budget(max_heap_allocs: 0) dispatch probe across all 3 new opcodes (probe, small copy, sync ok/denied, close_screen).
+        let req_probe_addr: u64 = RtC.mrt_alloc_zero(8u64)
+        let req_small_addr: u64 = RtC.mrt_alloc_zero(8u64)
+        let req_sync_addr: u64 = RtC.mrt_alloc_zero(40u64)
+        let za_out_addr: u64 = RtC.mrt_alloc_zero(268u64)
+        defer RtC.mrt_free(req_probe_addr)
+        defer RtC.mrt_free(req_small_addr)
+        defer RtC.mrt_free(req_sync_addr)
+        defer RtC.mrt_free(za_out_addr)
+        sys.SysC.msys_mem_write(req_probe_addr, probe_req)
+        sys.SysC.msys_mem_write(req_small_addr, want8_req)
+        sys.SysC.msys_mem_write(req_sync_addr, sync_req_init)
+        assert lt_zero_alloc_w7_sdk_data(slot_a, slot_b, req_probe_addr, req_small_addr, req_sync_addr, za_out_addr, bh, cc)
+
+        // Closing one tracked mmap slot makes read_clot_section fail closed with CLOT_COPY_STALE (-2) on both probe and copy.
+        sys.SysC.msys_mmap_close(ms_misc)
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.BmodDataLayer(ctx_a) } {
+                let probe: [u8; 0] = []
+                let got: [u8; 16] = [0u8; 16]
+                assert marrow.DataV2.read_clot_section(10u8, mut probe) == CLOT_COPY_STALE
+                assert marrow.DataV2.read_clot_section(10u8, mut got) == CLOT_COPY_STALE
+                assert marrow.DataV2.read_clot_section(11u8, mut probe) == CLOT_COPY_STALE
+            }
+        }
+        // Re-opening at the same slot increments generation; stale cached gen still fails closed with -2.
+        let g_misc2: u64 = 0u64
+        assert sys.SysC.msys_mmap_open_ex(ms_misc, p_misc, mut g_misc2) == raw_misc.len().to_i64()
+        assert g_misc2 != g_misc
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.BmodDataLayer(ctx_a) } {
+                let probe: [u8; 0] = []
+                assert marrow.DataV2.read_clot_section(10u8, mut probe) == CLOT_COPY_STALE
+            }
+        }
+
+        // (c) close_screen: clears screen_open/active_screen_id/sim gui fields, flips cursor flags, emits CMD_OPEN_SCREEN flags = 0.
+        let b2: HostBridge = std.hot.box_take<HostBridge>(bh)
+        b2.screen_open = true
+        b2.active_screen_id = 42u32
+        b2.sim.gui_screen_open = true
+        b2.sim.gui_screen_id = 42u32
+        b2.out_flags = wire.OUT_UNGRAB_CURSOR
+        std.hot.box_put<HostBridge>(bh, move b2)
+        // TOO_SMALL must not clear screen state or push a command.
+        assert lt_raw_mrt_call(abi_vtable.SVC_WORLD_WRITE, slot_a, marrow.OP_WW_CLOSE_SCREEN, empty_in, mut empty_out) == abi_vtable.SVC_ERR_TOO_SMALL
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.BmodCoreLayer(ctx_a), marrow.BmodWorldWriteLayer(ctx_a) } {
+                assert marrow.Core.gui_screen_open() && marrow.Core.gui_screen_id() == 42u32
+                assert marrow.WorldWrite.close_screen()
+                assert !marrow.Core.gui_screen_open() && marrow.Core.gui_screen_id() == 0u32
+            }
+        }
+        let b3: HostBridge = std.hot.box_take<HostBridge>(bh)
+        assert !b3.screen_open && b3.active_screen_id == 0u32
+        assert !b3.sim.gui_screen_open && b3.sim.gui_screen_id == 0u32
+        assert (b3.out_flags & wire.OUT_UNGRAB_CURSOR) == 0u32
+        assert (b3.out_flags & wire.OUT_GRAB_CURSOR) != 0u32
+        std.hot.box_put<HostBridge>(bh, move b3)
+        let cbuf: [u8; 32] = [0xFFu8; 32]
+        let .Some((cop, cflags, clen)) = dual_ring_cmd_pop(cc, mut cbuf) else { assert false; return }
+        assert cop == wire.CMD_OPEN_SCREEN && cflags == 0u16 && clen == 16u64
+        let ci: u64 = 0u64
+        while ci < 16u64 {
+            assert cbuf[ci] == 0u8
+            ci += 1u64
+        }
+
+        // Verify SVC_DATA response cap accepts >16 MiB payloads (up to 32 MiB) when caller supplies a matching buffer.
+        let big_len: u64 = marrow.BMOD_MAX_RESP_BYTES + 4096u64
+        let big_sec: Vec<u8> = Vec.filled<u8>(big_len, 0x5Au8)
+        big_sec[0u64] = 0x11u8
+        big_sec[big_len - 1u64] = 0x99u8
+        let b4: HostBridge = std.hot.box_take<HostBridge>(bh)
+        b4.clot_addrs = [0u64; 16]
+        b4.clot_lens = [0u64; 16]
+        b4.clot_gens = [0u64; 16]
+        b4.sim.clot_sections.insert(11u8, move big_sec)
+        std.hot.box_put<HostBridge>(bh, move b4)
+        let big_probe: [u8; 0] = []
+        let big_out: Vec<u8> = Vec.filled<u8>(big_len, 0u8)
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.BmodDataLayer(ctx_a) } {
+                assert marrow.DataV2.read_clot_section(11u8, mut big_probe) == big_len.to_i64()
+                assert marrow.DataV2.read_clot_section(11u8, mut big_out.view_of_mut()) == big_len.to_i64()
+            }
+        }
+        assert big_out[0u64] == 0x11u8 && big_out[big_len - 1u64] == 0x99u8
+
+        // Multi-slot MCNT merge via read_clot_section(10) skips MTAG and combines distinct blocks.
+        let mb0: content.ContentPackBuilder = content.ContentPackBuilder.new()
+        mb0.add_block("demo", "alpha", test_make_block_def(1.0f32, 0u32))
+        let mc0: Vec<u8> = mb0.finish()
+        let mb1: content.ContentPackBuilder = content.ContentPackBuilder.new()
+        mb1.add_block("demo", "beta", test_make_block_def(1.0f32, 0u32))
+        let mc1: Vec<u8> = mb1.finish()
+        let rc0: Vec<u8> = lt_make_single_section_clot(pack.SECT_CONTENT_DEFS, 1u32, mc0.view_of())
+        let rc1: Vec<u8> = lt_make_single_section_clot(pack.SECT_CONTENT_DEFS, 1u32, mc1.view_of())
+        let pm: u64 = test_alloc_copy(raw_mtag.view_of())
+        let pa: u64 = test_alloc_copy(rc0.view_of())
+        let pb: u64 = test_alloc_copy(rc1.view_of())
+        defer RtC.mrt_free(pm)
+        defer RtC.mrt_free(pa)
+        defer RtC.mrt_free(pb)
+        let m_addrs: [u64; 16] = [0u64; 16]
+        let m_lens: [u64; 16] = [0u64; 16]
+        let m_gens: [u64; 16] = [0u64; 16]
+        m_addrs[0u64] = pm
+        m_lens[0u64] = raw_mtag.len()
+        m_addrs[1u64] = pa
+        m_lens[1u64] = rc0.len()
+        m_addrs[2u64] = pb
+        m_lens[2u64] = rc1.len()
+        let merged_len: i64 = clot_slots_copy_section(m_addrs, m_lens, m_gens, pack.SECT_CONTENT_DEFS, mut big_probe)
+        assert merged_len > 0i64
+        let merged_buf: Vec<u8> = Vec.filled<u8>(merged_len.to_u64(), 0u8)
+        assert clot_slots_copy_section(m_addrs, m_lens, m_gens, pack.SECT_CONTENT_DEFS, mut merged_buf.view_of_mut()) == merged_len
+        assert content.count_of(merged_buf.view_of(), content.TBL_BLOCK) == 2u32
     }
 }

@@ -792,6 +792,50 @@ pub fn SimPortBus.register_full(
     true
 }
 
+/// Directly updates the published `(resource_hash, meta_id, amount)` snapshot of an existing
+/// endpoint owned by `owner_mod_slot`, bypassing access direction flags and clamping `amount`
+/// to `[0, capacity]`. Returns `false` if invalid, unregistered, owned by another slot, or
+/// given a positive clamped `amount` with `resource_hash == 0`.
+@budget(max_heap_allocs: 0)
+pub fn SimPortBus.sync_state(
+    mut bus: SimPortBus,
+    raw_key: PortEndpointKey,
+    owner_mod_slot: u16,
+    resource_hash: u64,
+    meta_id: u32,
+    amount: i64,
+) -> bool {
+    let key: PortEndpointKey = spb_norm_key(raw_key)
+    if !spb_valid_face(key.face) || !spb_valid_domain(key.domain) {
+        return false
+    }
+    let .Some(bi) = spb_find_bucket(bus, key) else {
+        return false
+    }
+    let du: u64 = bus.buckets[bi].dense_idx.to_u64()
+    let cur: PortView = bus.views[du]
+    if cur.owner_mod_slot != owner_mod_slot {
+        return false
+    }
+    let clamped: i64 = if amount <= 0i64 {
+        0i64
+    } else if amount > cur.capacity {
+        cur.capacity
+    } else {
+        amount
+    }
+    if clamped > 0i64 && resource_hash == 0u64 {
+        return false
+    }
+    let keep_id: bool = clamped > 0i64 || (cur.flags & PORT_FLAG_FILTERED) != 0u32
+    bus.next_gen = spb_next_gen(bus.next_gen)
+    bus.views[du].resource_hash = if keep_id { resource_hash } else { 0u64 }
+    bus.views[du].meta_id = if keep_id { meta_id } else { 0u32 }
+    bus.views[du].amount = clamped
+    bus.views[du].generation = bus.next_gen
+    true
+}
+
 /// Registers or resets an empty endpoint at `key` owned by `owner_mod_slot`.
 pub fn SimPortBus.register(
     mut bus: SimPortBus,
@@ -1377,6 +1421,8 @@ pub struct SimState {
     pub gui_screen_id: u32
     /// Frame interpolation fraction within the active tick (`0.0..1.0`) returned by `Core.camera_pose`.
     pub partial_tick: f32
+    /// Raw compiled `.clot` sections (`10..=13`) returned by `DataV2.read_clot_section`.
+    pub clot_sections: Map<u8, Vec<u8>>
 }
 
 /// Creates a fresh `SimState` with clean defaults (`mc_version = 12101`, `dt = 1/60`,
@@ -1502,6 +1548,7 @@ pub fn SimState.new() -> SimState {
         gui_screen_open: false
         gui_screen_id: 0u32
         partial_tick: 0.0f32
+        clot_sections: Map.new<u8, Vec<u8>>()
     }
 }
 
@@ -3296,6 +3343,16 @@ pub fn sim_set_content_pack(s: std.sync.Shared<std.sync.Mutex<SimState>>, move r
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
         if std.mem.take(mut pack) is .Some(bytes) {
             st.content_pack = move bytes
+        }
+    })
+}
+
+/// Replaces simulated `.clot` section `section_id` (`10..=13`) queried by `DataV2.read_clot_section`.
+pub fn sim_set_clot_section(s: std.sync.Shared<std.sync.Mutex<SimState>>, section_id: u8, move raw: Vec<u8>) {
+    let holder: Option<Vec<u8>> = .Some(move raw)
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        if std.mem.take(mut holder) is .Some(bytes) {
+            st.clot_sections.insert(section_id, move bytes)
         }
     })
 }

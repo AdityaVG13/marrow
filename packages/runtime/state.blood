@@ -3087,6 +3087,127 @@ pub fn clot_slots_copy_bin_subtable(
     CLOT_COPY_MISS
 }
 
+/// Scans mounted `.clot` slots `0..15` and copies compiled section `sect_idx` (`10..=13`) into `out`.
+///
+/// When `sect_idx == pack.SECT_CONTENT_DEFS` (`10`), skips non-`MCNT` payloads (such as `MTAG` tag
+/// tables) by verifying the leading `content.CONTENT_MAGIC` word, and merges multiple `MCNT` slots
+/// via `clot_slots_merge_content_defs_with_limits`. For active `msys_mmap`-backed slots
+/// (`gens[slot] != 0`), every header, magic prefix, and payload read uses generation-checked
+/// `sys.SysC.msys_mmap_copy`, failing closed with `CLOT_COPY_STALE` (`-2`) if any tracked slot
+/// was closed or remapped. Passing an empty `out` acts as a sizing probe returning the exact total
+/// byte length; returns `CLOT_COPY_MISS` (`-1`) when absent or outside `10..=13`.
+pub fn clot_slots_copy_section(
+    addrs: [u64; 16],
+    lens: [u64; 16],
+    gens: [u64; 16],
+    sect_idx: u64,
+    mut out: [u8],
+) -> i64 needs { sys.SysC } {
+    if sect_idx < pack.SECT_CONTENT_DEFS || sect_idx > pack.SECT_LOCALIZATION {
+        return CLOT_COPY_MISS
+    }
+    let found: u32 = 0u32
+    let first_slot: u32 = 0u32
+    let first_gen: u64 = 0u64
+    let first_addr: u64 = 0u64
+    let first_off: u64 = 0u64
+    let first_len: u64 = 0u64
+    let hdr: [u8; 320] = [0u8; 320]
+    let magic_buf: [u8; 4] = [0u8; 4]
+    let s: u64 = 0u64
+    while s < MAX_MMAP_SLOTS.to_u64() {
+        let addr: u64 = addrs[s]
+        let len: u64 = lens[s]
+        let gen: u64 = gens[s]
+        if gen != 0u64 {
+            let slot_u: u32 = s.to_u32()
+            let hdr_rc: i64 = mmap_slot_read_hdr(slot_u, gen, len, mut hdr)
+            if hdr_rc == CLOT_COPY_STALE {
+                return CLOT_COPY_STALE
+            }
+            if hdr_rc == 0i64 {
+                if clot_section_bounds_from_hdr(hdr, len, sect_idx) is .Some((sec_off, _elem, byte_len)) {
+                    let keep: bool = if sect_idx == pack.SECT_CONTENT_DEFS {
+                        if byte_len < 4u64 {
+                            false
+                        } else if sys.SysC.msys_mmap_copy(slot_u, gen, sec_off, mut magic_buf) != 4i64 {
+                            return CLOT_COPY_STALE
+                        } else {
+                            std.bytes.load_u32_le(magic_buf, 0u64) == content.CONTENT_MAGIC
+                        }
+                    } else {
+                        true
+                    }
+                    if keep {
+                        if found == 0u32 {
+                            first_slot = slot_u
+                            first_gen = gen
+                            first_addr = addr
+                            first_off = sec_off
+                            first_len = byte_len
+                        }
+                        found += 1u32
+                    }
+                }
+            }
+        } else if addr != 0u64 && len != 0u64 {
+            if clot_section_bounds(addr, len, sect_idx) is .Some((sec_off, _elem, byte_len)) {
+                let keep: bool = if sect_idx == pack.SECT_CONTENT_DEFS {
+                    byte_len >= 4u64 && raw_read_u32(addr + sec_off) == content.CONTENT_MAGIC
+                } else {
+                    true
+                }
+                if keep {
+                    if found == 0u32 {
+                        first_slot = s.to_u32()
+                        first_gen = 0u64
+                        first_addr = addr
+                        first_off = sec_off
+                        first_len = byte_len
+                    }
+                    found += 1u32
+                }
+            }
+        }
+        s += 1u64
+    }
+    if found == 0u32 {
+        return CLOT_COPY_MISS
+    }
+    if sect_idx == pack.SECT_CONTENT_DEFS && found >= 2u32 {
+        match clot_slots_merge_content_defs_with_limits(addrs, lens, gens, MAX_MERGED_BLOCK_PROP_LINKS) {
+            .Merged(merged) => {
+                let total: u64 = merged.len()
+                let copy_n: u64 = if total < out.len() { total } else { out.len() }
+                let ci: u64 = 0u64
+                while ci < copy_n {
+                    out[ci] = merged[ci]
+                    ci += 1u64
+                }
+                return total.to_i64()
+            },
+            .Err(code) => {
+                if code == QUERY_STATUS_UNAVAILABLE {
+                    return CLOT_COPY_STALE
+                }
+                return CLOT_COPY_MISS
+            },
+            .Empty => {},
+        }
+    }
+    if first_gen != 0u64 {
+        return mmap_slot_copy_span(first_slot, first_gen, first_off, first_len, mut out)
+    }
+    if first_len > 0xFFFF_FFFFu64 {
+        return CLOT_COPY_MISS
+    }
+    let copy_n: u64 = if first_len < out.len() { first_len } else { out.len() }
+    if copy_n > 0u64 {
+        sys.SysC.msys_mem_copy(first_addr + first_off, mut out[0u64..copy_n])
+    }
+    first_len.to_i64()
+}
+
 /// Scans mounted `.clot` slots `0..15` in order and returns `(raw_addr, byte_len)`
 /// for the first slot containing asset `path_hash`.
 pub fn clot_slots_locate_asset(addrs: [u64; 16], lens: [u64; 16], path_hash: u64) -> Option<(u64, u64)> needs { sys.SysC } {
