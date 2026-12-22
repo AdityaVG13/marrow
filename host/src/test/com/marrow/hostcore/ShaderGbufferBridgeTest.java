@@ -1,0 +1,1380 @@
+package com.marrow.hostcore;
+
+import com.marrow.hostcore.ShaderGbufferBridge.GlCallbacks;
+import com.marrow.hostcore.ShaderGbufferBridge.Lwjgl2GlCallbacks;
+import com.marrow.hostcore.ShaderGbufferBridge.Lwjgl3GlCallbacks;
+import com.marrow.hostcore.ShaderGbufferBridge.ShaderFrameUniforms;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.IntBuffer;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+
+/**
+ * Pure Java 8 standalone test suite for {@link ShaderGbufferBridge},
+ * {@link ShaderFrameUniforms}, {@link Lwjgl3GlCallbacks}, and
+ * {@link Lwjgl2GlCallbacks}.
+ */
+public final class ShaderGbufferBridgeTest {
+    private static int passed;
+
+    private ShaderGbufferBridgeTest() {
+    }
+
+    /** Runs all verification checks and exits with status 0 on success. */
+    public static void main(String[] args) {
+        testStageConstantsAndMetadata();
+        testOptiFineFallbackChainAllStages();
+        testClassifyRenderTypeName121And261();
+        testMatrixInversionAndMultiply();
+        testComputeShadowMatricesAndCelestial();
+        testWetnessAndEyeBrightnessHalfLifeSmoothing();
+        testPreviousFrameDoubleBuffering();
+        testUniformSerializationDeterminismAndRoundTrip();
+        testStateMachineFullFrameAndDepthtex1Once();
+        testShadowPassResolutionsAndExceptionSafety();
+        testDisabledZeroOverheadBypass();
+        testReflectiveLwjgl3AndLwjgl2Callbacks();
+        System.out.println("[ShaderGbufferBridgeTest] PASS (" + passed + " checks)");
+    }
+
+    // -----------------------------------------------------------------------
+    // 1. Stage constants & fallback chain
+    // -----------------------------------------------------------------------
+
+    private static void testStageConstantsAndMetadata() {
+        checkEq(0, ShaderGbufferBridge.STAGE_NONE, "STAGE_NONE");
+        checkEq(1, ShaderGbufferBridge.STAGE_SHADOW, "STAGE_SHADOW");
+        checkEq(2, ShaderGbufferBridge.STAGE_SHADOW_SOLID, "STAGE_SHADOW_SOLID");
+        checkEq(3, ShaderGbufferBridge.STAGE_SHADOW_CUTOUT, "STAGE_SHADOW_CUTOUT");
+        checkEq(4, ShaderGbufferBridge.STAGE_SHADOW_WATER, "STAGE_SHADOW_WATER");
+        checkEq(5, ShaderGbufferBridge.STAGE_SHADOW_ENTITIES, "STAGE_SHADOW_ENTITIES");
+        checkEq(10, ShaderGbufferBridge.STAGE_GBUFFERS_BASIC, "STAGE_GBUFFERS_BASIC");
+        checkEq(11, ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC, "STAGE_GBUFFERS_SKYBASIC");
+        checkEq(12, ShaderGbufferBridge.STAGE_GBUFFERS_SKYTEXTURED, "STAGE_GBUFFERS_SKYTEXTURED");
+        checkEq(13, ShaderGbufferBridge.STAGE_GBUFFERS_CLOUDS, "STAGE_GBUFFERS_CLOUDS");
+        checkEq(14, ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN, "STAGE_GBUFFERS_TERRAIN");
+        checkEq(15, ShaderGbufferBridge.STAGE_GBUFFERS_DAMAGEDBLOCK, "STAGE_GBUFFERS_DAMAGEDBLOCK");
+        checkEq(16, ShaderGbufferBridge.STAGE_GBUFFERS_BLOCK, "STAGE_GBUFFERS_BLOCK");
+        checkEq(17, ShaderGbufferBridge.STAGE_GBUFFERS_BEACONBEAM, "STAGE_GBUFFERS_BEACONBEAM");
+        checkEq(18, ShaderGbufferBridge.STAGE_GBUFFERS_ITEM, "STAGE_GBUFFERS_ITEM");
+        checkEq(19, ShaderGbufferBridge.STAGE_GBUFFERS_ENTITIES, "STAGE_GBUFFERS_ENTITIES");
+        checkEq(20, ShaderGbufferBridge.STAGE_GBUFFERS_ARMOR_GLINT, "STAGE_GBUFFERS_ARMOR_GLINT");
+        checkEq(21, ShaderGbufferBridge.STAGE_GBUFFERS_WEATHER, "STAGE_GBUFFERS_WEATHER");
+        checkEq(22, ShaderGbufferBridge.STAGE_GBUFFERS_HAND, "STAGE_GBUFFERS_HAND");
+        checkEq(23, ShaderGbufferBridge.STAGE_GBUFFERS_WATER, "STAGE_GBUFFERS_WATER");
+        checkEq(24, ShaderGbufferBridge.STAGE_GBUFFERS_HAND_WATER, "STAGE_GBUFFERS_HAND_WATER");
+        checkEq(25, ShaderGbufferBridge.STAGE_GBUFFERS_TEXTURED, "STAGE_GBUFFERS_TEXTURED");
+        checkEq(26, ShaderGbufferBridge.STAGE_GBUFFERS_TEXTURED_LIT, "STAGE_GBUFFERS_TEXTURED_LIT");
+        checkEq(27, ShaderGbufferBridge.STAGE_TABLE_SIZE, "STAGE_TABLE_SIZE");
+
+        check(!ShaderGbufferBridge.isValidStage(0), "0 invalid");
+        check(!ShaderGbufferBridge.isValidStage(-1), "-1 invalid");
+        check(!ShaderGbufferBridge.isValidStage(6), "6 gap invalid");
+        check(!ShaderGbufferBridge.isValidStage(9), "9 gap invalid");
+        check(!ShaderGbufferBridge.isValidStage(27), "27 invalid");
+        check(ShaderGbufferBridge.isShadowStage(ShaderGbufferBridge.STAGE_SHADOW_WATER), "shadow_water is shadow");
+        check(!ShaderGbufferBridge.isGbufferStage(ShaderGbufferBridge.STAGE_SHADOW), "shadow not gbuffer");
+        check(ShaderGbufferBridge.isGbufferStage(ShaderGbufferBridge.STAGE_GBUFFERS_WATER), "water is gbuffer");
+        check(ShaderGbufferBridge.isOpaqueGbufferStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN), "terrain opaque");
+        check(ShaderGbufferBridge.isOpaqueGbufferStage(ShaderGbufferBridge.STAGE_GBUFFERS_ENTITIES), "entities opaque");
+        check(ShaderGbufferBridge.isOpaqueGbufferStage(ShaderGbufferBridge.STAGE_GBUFFERS_BLOCK), "block opaque");
+        check(!ShaderGbufferBridge.isOpaqueGbufferStage(ShaderGbufferBridge.STAGE_GBUFFERS_WATER), "water not opaque");
+        check(!ShaderGbufferBridge.isOpaqueGbufferStage(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC), "sky not opaque");
+        check(ShaderGbufferBridge.isTranslucentWaterStage(ShaderGbufferBridge.STAGE_GBUFFERS_WATER), "water trans");
+        check(ShaderGbufferBridge.isTranslucentWaterStage(ShaderGbufferBridge.STAGE_GBUFFERS_HAND_WATER), "hand_water trans");
+        checkEq("gbuffers_water", ShaderGbufferBridge.stageName(ShaderGbufferBridge.STAGE_GBUFFERS_WATER), "stageName water");
+        checkEq("shadow_solid", ShaderGbufferBridge.stageName(ShaderGbufferBridge.STAGE_SHADOW_SOLID), "stageName shadow_solid");
+        checkEq("none", ShaderGbufferBridge.stageName(0), "stageName none");
+        checkEq("unknown", ShaderGbufferBridge.stageName(99), "stageName unknown");
+    }
+
+    private static void testOptiFineFallbackChainAllStages() {
+        // Explicit shadow chains.
+        assertChain(ShaderGbufferBridge.STAGE_SHADOW,
+                ShaderGbufferBridge.STAGE_SHADOW);
+        assertChain(ShaderGbufferBridge.STAGE_SHADOW_SOLID,
+                ShaderGbufferBridge.STAGE_SHADOW_SOLID,
+                ShaderGbufferBridge.STAGE_SHADOW);
+        assertChain(ShaderGbufferBridge.STAGE_SHADOW_CUTOUT,
+                ShaderGbufferBridge.STAGE_SHADOW_CUTOUT,
+                ShaderGbufferBridge.STAGE_SHADOW);
+        assertChain(ShaderGbufferBridge.STAGE_SHADOW_WATER,
+                ShaderGbufferBridge.STAGE_SHADOW_WATER,
+                ShaderGbufferBridge.STAGE_SHADOW_SOLID,
+                ShaderGbufferBridge.STAGE_SHADOW);
+        assertChain(ShaderGbufferBridge.STAGE_SHADOW_ENTITIES,
+                ShaderGbufferBridge.STAGE_SHADOW_ENTITIES,
+                ShaderGbufferBridge.STAGE_SHADOW);
+
+        // Explicit gbuffer chains.
+        int basic = ShaderGbufferBridge.STAGE_GBUFFERS_BASIC;
+        int tex = ShaderGbufferBridge.STAGE_GBUFFERS_TEXTURED;
+        int texLit = ShaderGbufferBridge.STAGE_GBUFFERS_TEXTURED_LIT;
+        int terrain = ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN;
+        int water = ShaderGbufferBridge.STAGE_GBUFFERS_WATER;
+
+        assertChain(basic, basic);
+        assertChain(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC,
+                ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC, basic);
+        assertChain(tex, tex, basic);
+        assertChain(ShaderGbufferBridge.STAGE_GBUFFERS_SKYTEXTURED,
+                ShaderGbufferBridge.STAGE_GBUFFERS_SKYTEXTURED, tex, basic);
+        assertChain(ShaderGbufferBridge.STAGE_GBUFFERS_CLOUDS,
+                ShaderGbufferBridge.STAGE_GBUFFERS_CLOUDS, tex, basic);
+        assertChain(texLit, texLit, tex, basic);
+        assertChain(ShaderGbufferBridge.STAGE_GBUFFERS_BEACONBEAM,
+                ShaderGbufferBridge.STAGE_GBUFFERS_BEACONBEAM, tex, basic);
+        assertChain(ShaderGbufferBridge.STAGE_GBUFFERS_ARMOR_GLINT,
+                ShaderGbufferBridge.STAGE_GBUFFERS_ARMOR_GLINT, tex, basic);
+        assertChain(terrain, terrain, texLit, tex, basic);
+        assertChain(ShaderGbufferBridge.STAGE_GBUFFERS_DAMAGEDBLOCK,
+                ShaderGbufferBridge.STAGE_GBUFFERS_DAMAGEDBLOCK, terrain, texLit, tex, basic);
+        assertChain(ShaderGbufferBridge.STAGE_GBUFFERS_BLOCK,
+                ShaderGbufferBridge.STAGE_GBUFFERS_BLOCK, terrain, texLit, tex, basic);
+        assertChain(ShaderGbufferBridge.STAGE_GBUFFERS_ITEM,
+                ShaderGbufferBridge.STAGE_GBUFFERS_ITEM, texLit, tex, basic);
+        assertChain(ShaderGbufferBridge.STAGE_GBUFFERS_ENTITIES,
+                ShaderGbufferBridge.STAGE_GBUFFERS_ENTITIES, texLit, tex, basic);
+        assertChain(ShaderGbufferBridge.STAGE_GBUFFERS_WEATHER,
+                ShaderGbufferBridge.STAGE_GBUFFERS_WEATHER, texLit, tex, basic);
+        assertChain(ShaderGbufferBridge.STAGE_GBUFFERS_HAND,
+                ShaderGbufferBridge.STAGE_GBUFFERS_HAND, texLit, tex, basic);
+        assertChain(water, water, terrain, texLit, tex, basic);
+        assertChain(ShaderGbufferBridge.STAGE_GBUFFERS_HAND_WATER,
+                ShaderGbufferBridge.STAGE_GBUFFERS_HAND_WATER, water, terrain, texLit, tex, basic);
+
+        // Edge cases.
+        int[] progs = new int[ShaderGbufferBridge.STAGE_TABLE_SIZE];
+        progs[basic] = 100;
+        checkEq(0, ShaderGbufferBridge.resolveProgramId(ShaderGbufferBridge.STAGE_NONE, progs), "none resolves 0");
+        checkEq(0, ShaderGbufferBridge.resolveProgramId(-5, progs), "negative resolves 0");
+        checkEq(0, ShaderGbufferBridge.resolveProgramId(7, progs), "gap stage resolves 0");
+        checkEq(0, ShaderGbufferBridge.resolveProgramId(99, progs), "out-of-range resolves 0");
+        checkEq(0, ShaderGbufferBridge.resolveProgramId(terrain, null), "null array resolves 0");
+        int[] shortArr = new int[11];
+        shortArr[basic] = 77;
+        checkEq(77, ShaderGbufferBridge.resolveProgramId(water, shortArr), "short array resolves via parent");
+        progs[terrain] = -3;
+        checkEq(100, ShaderGbufferBridge.resolveProgramId(terrain, progs), "non-positive entry skipped");
+    }
+
+    private static void assertChain(int start, int... expected) {
+        int[] progs = new int[ShaderGbufferBridge.STAGE_TABLE_SIZE];
+        for (int s : expected) {
+            progs[s] = 1000 + s;
+        }
+        String label = ShaderGbufferBridge.stageName(start);
+        for (int i = 0; i < expected.length; i++) {
+            int wantStage = expected[i];
+            checkEq(1000 + wantStage, ShaderGbufferBridge.resolveProgramId(start, progs),
+                    label + " hop " + i + " -> " + ShaderGbufferBridge.stageName(wantStage));
+            progs[wantStage] = 0;
+        }
+        checkEq(0, ShaderGbufferBridge.resolveProgramId(start, progs), label + " exhausted -> 0");
+    }
+
+    // -----------------------------------------------------------------------
+    // 2. RenderType (1.21.1) & RenderPipeline (26.1.2) classification
+    // -----------------------------------------------------------------------
+
+    private static void testClassifyRenderTypeName121And261() {
+        // 1.21.1 RenderType names.
+        checkEq(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN, classify("solid"), "solid");
+        checkEq(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN, classify("cutout_mipped"), "cutout_mipped");
+        checkEq(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN, classify("cutout"), "cutout");
+        checkEq(ShaderGbufferBridge.STAGE_GBUFFERS_WATER, classify("translucent"), "translucent");
+        checkEq(ShaderGbufferBridge.STAGE_GBUFFERS_WATER, classify("tripwire"), "tripwire");
+        checkEq(ShaderGbufferBridge.STAGE_GBUFFERS_WATER, classify("translucent_moving_block"), "translucent_moving_block");
+        checkEq(ShaderGbufferBridge.STAGE_GBUFFERS_ENTITIES, classify("entity_solid"), "entity_solid");
+        checkEq(ShaderGbufferBridge.STAGE_GBUFFERS_ENTITIES, classify("entity_cutout"), "entity_cutout");
+        checkEq(ShaderGbufferBridge.STAGE_GBUFFERS_ENTITIES, classify("entity_cutout_no_cull"), "entity_cutout_no_cull");
+        checkEq(ShaderGbufferBridge.STAGE_GBUFFERS_ENTITIES, classify("entity_cutout_no_cull_z_offset"), "entity_cutout_z");
+        checkEq(ShaderGbufferBridge.STAGE_GBUFFERS_ENTITIES, classify("entity_smooth_cutout"), "entity_smooth_cutout");
+        checkEq(ShaderGbufferBridge.STAGE_GBUFFERS_ENTITIES, classify("entity_translucent"), "entity_translucent");
+        checkEq(ShaderGbufferBridge.STAGE_GBUFFERS_ENTITIES, classify("entity_translucent_cull"), "entity_translucent_cull");
+        checkEq(ShaderGbufferBridge.STAGE_GBUFFERS_ENTITIES, classify("entity_translucent_emissive"), "entity_translucent_emissive");
+        checkEq(ShaderGbufferBridge.STAGE_GBUFFERS_BEACONBEAM, classify("beacon_beam"), "beacon_beam");
+        checkEq(ShaderGbufferBridge.STAGE_GBUFFERS_ARMOR_GLINT, classify("glint"), "glint");
+        checkEq(ShaderGbufferBridge.STAGE_GBUFFERS_ARMOR_GLINT, classify("glint_translucent"), "glint_translucent");
+        checkEq(ShaderGbufferBridge.STAGE_GBUFFERS_ARMOR_GLINT, classify("glint_direct"), "glint_direct");
+        checkEq(ShaderGbufferBridge.STAGE_GBUFFERS_ARMOR_GLINT, classify("entity_glint"), "entity_glint");
+        checkEq(ShaderGbufferBridge.STAGE_GBUFFERS_ARMOR_GLINT, classify("armor_entity_glint"), "armor_entity_glint");
+        checkEq(ShaderGbufferBridge.STAGE_GBUFFERS_WEATHER, classify("weather_depth_write"), "weather_depth_write");
+        checkEq(ShaderGbufferBridge.STAGE_GBUFFERS_WEATHER, classify("weather_no_depth_write"), "weather_no_depth_write");
+        checkEq(ShaderGbufferBridge.STAGE_GBUFFERS_WEATHER, classify("weather"), "weather");
+        checkEq(ShaderGbufferBridge.STAGE_GBUFFERS_CLOUDS, classify("clouds"), "clouds");
+        checkEq(ShaderGbufferBridge.STAGE_GBUFFERS_CLOUDS, classify("flat_clouds"), "flat_clouds");
+        checkEq(ShaderGbufferBridge.STAGE_GBUFFERS_CLOUDS, classify("fancy_clouds"), "fancy_clouds");
+        checkEq(ShaderGbufferBridge.STAGE_GBUFFERS_DAMAGEDBLOCK, classify("crumbling"), "crumbling");
+        checkEq(ShaderGbufferBridge.STAGE_GBUFFERS_ITEM, classify("item_entity_translucent_cull"), "item_entity");
+        checkEq(ShaderGbufferBridge.STAGE_GBUFFERS_BLOCK, classify("end_portal"), "end_portal");
+        checkEq(ShaderGbufferBridge.STAGE_GBUFFERS_BLOCK, classify("end_gateway"), "end_gateway");
+        checkEq(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC, classify("stars"), "stars");
+        checkEq(ShaderGbufferBridge.STAGE_GBUFFERS_SKYTEXTURED, classify("end_sky"), "end_sky");
+        checkEq(ShaderGbufferBridge.STAGE_GBUFFERS_TEXTURED_LIT, classify("text_intensity"), "text_intensity");
+        checkEq(ShaderGbufferBridge.STAGE_GBUFFERS_TEXTURED_LIT, classify("translucent_particle"), "translucent_particle");
+        checkEq(ShaderGbufferBridge.STAGE_GBUFFERS_TEXTURED, classify("world_border"), "world_border");
+        checkEq(ShaderGbufferBridge.STAGE_GBUFFERS_BASIC, classify("lines"), "lines");
+        checkEq(ShaderGbufferBridge.STAGE_GBUFFERS_BASIC, classify("water_mask"), "water_mask");
+        checkEq(ShaderGbufferBridge.STAGE_NONE, classify("gui"), "gui excluded");
+        checkEq(ShaderGbufferBridge.STAGE_NONE, classify("gui_textured"), "gui_textured excluded");
+
+        // 26.1.2 RenderPipeline locations & variants.
+        checkEq(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN, classify("minecraft:pipeline/solid"), "26 solid");
+        checkEq(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN, classify("minecraft:pipeline/solid_terrain"), "26 solid_terrain");
+        checkEq(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN, classify("minecraft:pipeline/cutout_mipped"), "26 cutout_mipped");
+        checkEq(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN, classify("minecraft:pipeline/cutout_terrain"), "26 cutout_terrain");
+        checkEq(ShaderGbufferBridge.STAGE_GBUFFERS_WATER, classify("minecraft:pipeline/translucent_terrain"), "26 translucent_terrain");
+        checkEq(ShaderGbufferBridge.STAGE_GBUFFERS_WATER, classify("minecraft:pipeline/tripwire"), "26 tripwire");
+        checkEq(ShaderGbufferBridge.STAGE_GBUFFERS_ENTITIES, classify("minecraft:pipeline/entity_cutout_no_cull"), "26 entity_cutout");
+        checkEq(ShaderGbufferBridge.STAGE_GBUFFERS_ENTITIES, classify("minecraft:pipeline/entity_translucent_emissive"), "26 entity_trans");
+        checkEq(ShaderGbufferBridge.STAGE_GBUFFERS_BEACONBEAM, classify("minecraft:pipeline/beacon_beam_translucent"), "26 beacon");
+        checkEq(ShaderGbufferBridge.STAGE_GBUFFERS_ARMOR_GLINT, classify("minecraft:pipeline/glint"), "26 glint");
+        checkEq(ShaderGbufferBridge.STAGE_GBUFFERS_ARMOR_GLINT, classify("minecraft:pipeline/entity_glint"), "26 entity_glint");
+        checkEq(ShaderGbufferBridge.STAGE_GBUFFERS_WEATHER, classify("minecraft:pipeline/weather_depth_write"), "26 weather");
+        checkEq(ShaderGbufferBridge.STAGE_GBUFFERS_CLOUDS, classify("minecraft:pipeline/clouds_depth_only"), "26 clouds");
+        checkEq(ShaderGbufferBridge.STAGE_GBUFFERS_DAMAGEDBLOCK, classify("minecraft:pipeline/crumbling"), "26 crumbling");
+        checkEq(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC, classify("minecraft:pipeline/sky"), "26 sky");
+        checkEq(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC, classify("minecraft:pipeline/sunrise_sunset"), "26 sunrise");
+        checkEq(ShaderGbufferBridge.STAGE_GBUFFERS_SKYTEXTURED, classify("minecraft:pipeline/celestial"), "26 celestial");
+        checkEq(ShaderGbufferBridge.STAGE_GBUFFERS_TEXTURED_LIT, classify("minecraft:pipeline/opaque_particle"), "26 particle");
+        checkEq(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN, classify("RenderType[solid:composite(foo)]"), "RenderType toString");
+        checkEq(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN, classify("  minecraft:shaders/core/rendertype_cutout_mipped  "), "core shader path");
+        checkEq(ShaderGbufferBridge.STAGE_GBUFFERS_ENTITIES, classify("MODID:PIPELINE/ENTITY_SOLID"), "uppercase modid");
+        checkEq(ShaderGbufferBridge.STAGE_NONE, classify(null), "null");
+        checkEq(ShaderGbufferBridge.STAGE_NONE, classify(""), "empty");
+        checkEq(ShaderGbufferBridge.STAGE_NONE, classify("   "), "blank");
+        checkEq(ShaderGbufferBridge.STAGE_NONE, classify("minecraft:pipeline/completely_unknown"), "unknown");
+
+        // Shadow pass classification.
+        checkEq(ShaderGbufferBridge.STAGE_SHADOW_SOLID,
+                ShaderGbufferBridge.classifyRenderTypeName("minecraft:pipeline/solid_terrain", true), "shadow solid");
+        checkEq(ShaderGbufferBridge.STAGE_SHADOW_CUTOUT,
+                ShaderGbufferBridge.classifyRenderTypeName("cutout_mipped", true), "shadow cutout");
+        checkEq(ShaderGbufferBridge.STAGE_SHADOW_WATER,
+                ShaderGbufferBridge.classifyRenderTypeName("translucent", true), "shadow water");
+        checkEq(ShaderGbufferBridge.STAGE_SHADOW_ENTITIES,
+                ShaderGbufferBridge.classifyRenderTypeName("entity_solid", true), "shadow entities");
+        checkEq(ShaderGbufferBridge.STAGE_NONE,
+                ShaderGbufferBridge.classifyRenderTypeName("clouds", true), "shadow excludes clouds");
+        checkEq(ShaderGbufferBridge.STAGE_NONE,
+                ShaderGbufferBridge.classifyRenderTypeName("sky", true), "shadow excludes sky");
+    }
+
+    private static int classify(String name) {
+        return ShaderGbufferBridge.classifyRenderTypeName(name);
+    }
+
+    // -----------------------------------------------------------------------
+    // 3. 4x4 matrix math
+    // -----------------------------------------------------------------------
+
+    private static void testMatrixInversionAndMultiply() {
+        // Perspective projection matrix (FOV 70 deg, 16:9, near 0.05, far 512).
+        float[] persp = makePerspective(70.0f, 16.0f / 9.0f, 0.05f, 512.0f);
+        float[] perspInv = new float[16];
+        check(ShaderGbufferBridge.invert4x4(persp, perspInv), "perspective invertible");
+        float[] prod = new float[16];
+        ShaderGbufferBridge.multiply4x4(persp, perspInv, prod);
+        checkNearIdentity(prod, 1.0e-5f, "persp * persp^-1");
+        ShaderGbufferBridge.multiply4x4(perspInv, persp, prod);
+        checkNearIdentity(prod, 1.0e-5f, "persp^-1 * persp");
+
+        // Look-at view matrix.
+        float[] look = makeLookAt(12.5f, 68.25f, -34.75f, 18.0f, 64.0f, -20.0f, 0.0f, 1.0f, 0.0f);
+        float[] lookInv = new float[16];
+        check(ShaderGbufferBridge.invert4x4(look, lookInv), "lookAt invertible");
+        ShaderGbufferBridge.multiply4x4(look, lookInv, prod);
+        checkNearIdentity(prod, 1.0e-5f, "look * look^-1");
+        ShaderGbufferBridge.multiply4x4(lookInv, look, prod);
+        checkNearIdentity(prod, 1.0e-5f, "look^-1 * look");
+
+        // In-place inversion (src == dst) with explicit scratch.
+        float[] vp = new float[16];
+        ShaderGbufferBridge.multiply4x4(persp, look, vp);
+        float[] vpCopy = vp.clone();
+        double[] scratch = new double[32];
+        check(ShaderGbufferBridge.invert4x4(vpCopy, vpCopy, scratch), "in-place VP invertible");
+        ShaderGbufferBridge.multiply4x4(vp, vpCopy, prod);
+        checkNearIdentity(prod, 5.0e-4f, "vp * vp^-1");
+
+        // Aliased multiply4x4(a, b, a).
+        float[] alias = persp.clone();
+        ShaderGbufferBridge.multiply4x4(alias, look, alias);
+        for (int i = 0; i < 16; i++) {
+            checkNear(vp[i], alias[i], 1.0e-6f, "alias mul[" + i + "]");
+        }
+
+        // Singular, NaN, Inf, overflow -> returns false and writes identity.
+        float[] zero = new float[16];
+        float[] out = new float[16];
+        check(!ShaderGbufferBridge.invert4x4(zero, out), "zero matrix rejected");
+        checkNearIdentity(out, 0.0f, "zero -> identity");
+
+        float[] dup = look.clone();
+        System.arraycopy(dup, 0, dup, 4, 4);
+        check(!ShaderGbufferBridge.invert4x4(dup, out), "duplicate column rejected");
+        checkNearIdentity(out, 0.0f, "dup -> identity");
+
+        float[] withNan = look.clone();
+        withNan[7] = Float.NaN;
+        check(!ShaderGbufferBridge.invert4x4(withNan, out), "NaN rejected");
+        checkNearIdentity(out, 0.0f, "NaN -> identity");
+
+        float[] withInf = look.clone();
+        withInf[2] = Float.POSITIVE_INFINITY;
+        check(!ShaderGbufferBridge.invert4x4(withInf, out), "Inf rejected");
+        checkNearIdentity(out, 0.0f, "Inf -> identity");
+
+        float[] tiny = new float[16];
+        tiny[0] = 1.0e-42f;
+        tiny[5] = 1.0e-42f;
+        tiny[10] = 1.0e-42f;
+        tiny[15] = 1.0e-42f;
+        check(!ShaderGbufferBridge.invert4x4(tiny, out), "overflow inverse rejected");
+        checkNearIdentity(out, 0.0f, "overflow -> identity");
+    }
+
+    // -----------------------------------------------------------------------
+    // 4. Shadow matrices (texel snapping & sweep) + celestial positions
+    // -----------------------------------------------------------------------
+
+    private static void testComputeShadowMatricesAndCelestial() {
+        ShaderFrameUniforms u = new ShaderFrameUniforms();
+        u.setCameraPosition(123.45, 64.25, -89.75);
+        float[] rots = new float[] { 0.0f, -35.5f, 40.0f, 90.0f, -90.0f };
+        float[] prod = new float[16];
+
+        for (float rot : rots) {
+            for (int step = 0; step <= 200; step++) {
+                float sa = step / 200.0f;
+                u.computeShadowMatrices(sa, rot, 160.0f, 2.0f);
+                assertAllFinite(u.shadowModelView, "shadowMV sa=" + sa + " rot=" + rot);
+                assertAllFinite(u.shadowModelViewInverse, "shadowMVInv sa=" + sa);
+                assertAllFinite(u.shadowProjection, "shadowProj sa=" + sa);
+                assertAllFinite(u.shadowProjectionInverse, "shadowProjInv sa=" + sa);
+                check(u.shadowAngle >= 0.0f && u.shadowAngle < 0.5f, "shadowAngle in [0, 0.5)");
+                assertOrthonormalDetPlus1(u.shadowModelView, "shadowMV basis sa=" + sa + " rot=" + rot);
+            }
+        }
+
+        // Noon (sunAngle=0.25, rot=0): +Y -> +Z (toward sun), +Z -> -Y, +X -> +X.
+        u.setCameraPosition(0.0, 0.0, 0.0);
+        u.computeShadowMatrices(0.25f, 0.0f, 128.0f, 2.0f);
+        checkNear(1.0f, u.shadowModelView[0], 1.0e-6f, "noon r.x");
+        checkNear(0.0f, u.shadowModelView[4], 1.0e-6f, "noon r.y");
+        checkNear(-1.0f, u.shadowModelView[9], 1.0e-6f, "noon u.z");
+        checkNear(1.0f, u.shadowModelView[6], 1.0e-6f, "noon b.y");
+        checkNear(1.0f / 128.0f, u.shadowProjection[0], 1.0e-7f, "proj m00");
+        checkNear(1.0f / 128.0f, u.shadowProjection[5], 1.0e-7f, "proj m11");
+        checkNear(-1.0f / 128.0f, u.shadowProjection[10], 1.0e-7f, "proj m22");
+        ShaderGbufferBridge.multiply4x4(u.shadowModelView, u.shadowModelViewInverse, prod);
+        checkNearIdentity(prod, 1.0e-5f, "shadowMV * inv");
+        ShaderGbufferBridge.multiply4x4(u.shadowProjection, u.shadowProjectionInverse, prod);
+        checkNearIdentity(prod, 1.0e-5f, "shadowProj * inv");
+
+        // Texel/interval snapping: moving camera within one interval cell leaves world point P
+        // projected to the exact same shadow NDC coordinate (zero shimmer).
+        double px = 100.0;
+        double py = 70.0;
+        double pz = -40.0;
+        float interval = 2.0f;
+        float dist = 160.0f;
+        u.setCameraPosition(10.05, 64.05, -20.05);
+        u.computeShadowMatrices(0.18f, -30.0f, dist, interval);
+        float[] ndc0 = projectShadowWorldPoint(u, px, py, pz);
+        float tx0 = u.shadowModelView[12];
+        float ty0 = u.shadowModelView[13];
+        float tz0 = u.shadowModelView[14];
+        check(Math.abs(tx0) <= interval * 0.5f + 1e-5f, "snap tx bounded by half interval");
+        check(Math.abs(ty0) <= interval * 0.5f + 1e-5f, "snap ty bounded by half interval");
+        check(Math.abs(tz0) <= interval * 0.5f + 1e-5f, "snap tz bounded by half interval");
+
+        // Small sub-interval camera nudge stays in same snapped cell.
+        u.setCameraPosition(10.12, 64.09, -20.01);
+        u.computeShadowMatrices(0.18f, -30.0f, dist, interval);
+        float[] ndc1 = projectShadowWorldPoint(u, px, py, pz);
+        checkNear(ndc0[0], ndc1[0], 1.0e-5f, "snapped shadow NDC x unchanged");
+        checkNear(ndc0[1], ndc1[1], 1.0e-5f, "snapped shadow NDC y unchanged");
+        checkNear(ndc0[2], ndc1[2], 1.0e-5f, "snapped shadow NDC z unchanged");
+
+        // Shifting camera by exactly +1 interval along the shadow right axis repeats tx identically
+        // and steps shadow NDC x by exactly -interval / dist.
+        u.setCameraPosition(10.05, 64.05, -20.05);
+        u.computeShadowMatrices(0.18f, -30.0f, dist, interval);
+        double rx = u.shadowModelView[0];
+        double ry = u.shadowModelView[4];
+        double rz = u.shadowModelView[8];
+        u.setCameraPosition(10.05 + rx * interval, 64.05 + ry * interval, -20.05 + rz * interval);
+        u.computeShadowMatrices(0.18f, -30.0f, dist, interval);
+        checkNear(tx0, u.shadowModelView[12], 1.0e-4f, "tx periodic with intervalSize");
+        float[] ndc2 = projectShadowWorldPoint(u, px, py, pz);
+        checkNear(ndc0[0] - interval / dist, ndc2[0], 1.0e-5f, "NDC x steps by -interval/dist");
+
+        // intervalSize == 0 disables snapping.
+        u.computeShadowMatrices(0.18f, -30.0f, dist, 0.0f);
+        checkNear(0.0f, u.shadowModelView[12], 0.0f, "interval 0 -> tx=0");
+        checkNear(0.0f, u.shadowModelView[13], 0.0f, "interval 0 -> ty=0");
+        checkNear(0.0f, u.shadowModelView[14], 0.0f, "interval 0 -> tz=0");
+
+        // Non-finite and extreme inputs never produce NaN/Inf.
+        u.setCameraPosition(1.0e20, -1.0e20, 1.0e308);
+        u.computeShadowMatrices(Float.NaN, Float.POSITIVE_INFINITY, -5.0f, Float.NaN);
+        assertAllFinite(u.shadowModelView, "extreme shadowMV");
+        assertAllFinite(u.shadowProjection, "extreme shadowProj");
+        u.computeShadowMatrices(-1.0e-10f, 0.0f, 160.0f, 2.0f);
+        check(u.sunAngle >= 0.0f && u.sunAngle < 1.0f, "tiny negative sunAngle wraps cleanly");
+        check(u.shadowAngle >= 0.0f && u.shadowAngle < 0.5f, "tiny negative shadowAngle in [0, 0.5)");
+        assertAllFinite(u.shadowModelView, "tiny negative shadowMV");
+        u.computeShadowMatrices(Math.nextDown(0.5f), 0.0f, 160.0f, 2.0f);
+        check(u.shadowAngle >= 0.0f && u.shadowAngle < 0.5f, "nextDown(0.5) shadowAngle in [0, 0.5)");
+        u.computeShadowMatrices(Math.nextDown(1.0f), 0.0f, 160.0f, 2.0f);
+        check(u.sunAngle >= 0.0f && u.sunAngle < 1.0f, "nextDown(1.0) sunAngle in [0, 1)");
+        check(u.shadowAngle >= 0.0f && u.shadowAngle < 0.5f, "nextDown(1.0) shadowAngle in [0, 0.5)");
+        u.computeShadowMatrices(1.0f, 0.0f, 160.0f, 2.0f);
+        checkNear(0.0f, u.sunAngle, 0.0f, "1.0 wraps to 0.0");
+
+        // Celestial positions switch shadowLightPosition between sun (day) and moon (night).
+        u.reset();
+        u.computeCelestialPositions(0.25f, 0.0f);
+        checkNear(0.0f, u.sunPosition[0], 1.0e-4f, "day sun x");
+        checkNear(100.0f, u.sunPosition[1], 1.0e-4f, "day sun y");
+        checkNear(-100.0f, u.moonPosition[1], 1.0e-4f, "day moon y");
+        checkNear(u.sunPosition[1], u.shadowLightPosition[1], 1.0e-4f, "day shadowLight == sun");
+        checkNear(100.0f, u.upPosition[1], 1.0e-4f, "up y == 100");
+        u.computeCelestialPositions(0.75f, 0.0f);
+        checkNear(-100.0f, u.sunPosition[1], 1.0e-4f, "night sun y");
+        checkNear(100.0f, u.moonPosition[1], 1.0e-4f, "night moon y");
+        checkNear(u.moonPosition[1], u.shadowLightPosition[1], 1.0e-4f, "night shadowLight == moon");
+    }
+
+    private static float[] projectShadowWorldPoint(ShaderFrameUniforms u, double px, double py, double pz) {
+        double dx = px - u.cameraPosition[0];
+        double dy = py - u.cameraPosition[1];
+        double dz = pz - u.cameraPosition[2];
+        float[] mv = u.shadowModelView;
+        float[] pr = u.shadowProjection;
+        double vx = mv[0] * dx + mv[4] * dy + mv[8] * dz + mv[12];
+        double vy = mv[1] * dx + mv[5] * dy + mv[9] * dz + mv[13];
+        double vz = mv[2] * dx + mv[6] * dy + mv[10] * dz + mv[14];
+        return new float[] {
+                (float) (pr[0] * vx + pr[4] * vy + pr[8] * vz + pr[12]),
+                (float) (pr[1] * vx + pr[5] * vy + pr[9] * vz + pr[13]),
+                (float) (pr[2] * vx + pr[6] * vy + pr[10] * vz + pr[14])
+        };
+    }
+
+    // -----------------------------------------------------------------------
+    // 5. Wetness & eye brightness half-life smoothing + double buffering
+    // -----------------------------------------------------------------------
+
+    private static void testWetnessAndEyeBrightnessHalfLifeSmoothing() {
+        ShaderFrameUniforms u = new ShaderFrameUniforms();
+        u.wetnessHalfLife = 600.0f;
+        u.drynessHalfLife = 200.0f;
+        u.rainStrength = 1.0f;
+        u.updateWetness(600.0f);
+        checkNear(0.5f, u.wetness, 1.0e-5f, "wetness after 1 half-life");
+        u.updateWetness(600.0f);
+        checkNear(0.75f, u.wetness, 1.0e-5f, "wetness after 2 half-lives");
+
+        // Multi-step equivalence (600 x 1s == 1 x 600s).
+        u.wetness = 0.0f;
+        for (int i = 0; i < 600; i++) {
+            u.updateWetness(1.0f);
+        }
+        checkNear(0.5f, u.wetness, 1.0e-4f, "wetness 600x1s == 0.5");
+
+        // Asymmetric drying.
+        u.wetness = 1.0f;
+        u.rainStrength = 0.0f;
+        u.updateWetness(200.0f);
+        checkNear(0.5f, u.wetness, 1.0e-5f, "dryness after 1 half-life");
+
+        // Zero half-life snaps immediately.
+        u.wetnessHalfLife = 0.0f;
+        u.rainStrength = 0.8f;
+        u.updateWetness(0.016f);
+        checkNear(0.8f, u.wetness, 1.0e-6f, "zero half-life snaps");
+
+        // Non-positive or NaN dt leaves wetness unchanged; out-of-range rain clamped.
+        u.updateWetness(0.0f);
+        checkNear(0.8f, u.wetness, 1.0e-6f, "dt=0 unchanged");
+        u.updateWetness(-10.0f);
+        checkNear(0.8f, u.wetness, 1.0e-6f, "dt<0 unchanged");
+        u.updateWetness(Float.NaN);
+        checkNear(0.8f, u.wetness, 1.0e-6f, "dt=NaN unchanged");
+        u.rainStrength = 5.0f;
+        u.updateWetness(1.0f);
+        checkNear(1.0f, u.wetness, 1.0e-6f, "rain clamped to 1");
+        u.drynessHalfLife = 0.0f;
+        u.rainStrength = Float.NaN;
+        u.updateWetness(1.0f);
+        checkNear(0.0f, u.wetness, 1.0e-6f, "NaN rain clamped to 0");
+
+        // Eye brightness smoothing progresses smoothly even at 60 FPS without integer quantization stall.
+        u.reset();
+        u.eyeBrightness[0] = 240;
+        u.eyeBrightness[1] = 0;
+        u.eyeBrightnessHalfLife = 10.0f;
+        for (int i = 0; i < 600; i++) {
+            u.updateEyeBrightnessSmooth(1.0f / 60.0f);
+        }
+        checkEq(120, u.eyeBrightnessSmooth[0], "eyeBrightnessSmooth block after 10s");
+        checkEq(120, u.eyeBrightnessSmooth[1], "eyeBrightnessSmooth sky after 10s");
+
+        // frameTimeCounter wraps at 3600s.
+        u.frameTimeCounter = 3599.5f;
+        u.advanceFrame(1.25f);
+        checkNear(0.75f, u.frameTimeCounter, 1.0e-4f, "frameTimeCounter wraps at 3600");
+    }
+
+    private static void testPreviousFrameDoubleBuffering() {
+        FakeGl gl = new FakeGl();
+        ShaderGbufferBridge bridge = new ShaderGbufferBridge(gl);
+        bridge.setEnabled(true);
+        ShaderFrameUniforms u = bridge.getUniforms();
+
+        float[] mv1 = makeLookAt(1, 2, 3, 4, 5, 6, 0, 1, 0);
+        float[] mv2 = makeLookAt(10, 20, 30, 40, 50, 60, 0, 1, 0);
+        float[] mv3 = makeLookAt(-5, 7, 9, 0, 0, 0, 0, 1, 0);
+        float[] p1 = makePerspective(70.0f, 16.0f / 9.0f, 0.05f, 256.0f);
+        float[] p2 = makePerspective(90.0f, 4.0f / 3.0f, 0.05f, 512.0f);
+
+        // Frame 0: previous seeded to current.
+        u.setCameraPosition(100.0, 64.0, -50.0);
+        u.setGbufferModelView(mv1);
+        u.setGbufferProjection(p1);
+        bridge.beginFrame(0.016f);
+        checkEq(0, u.frameCounter, "frame 0 counter");
+        check(Arrays.equals(mv1, u.gbufferPreviousModelView), "frame 0 prevMV == mv1");
+        check(Arrays.equals(p1, u.gbufferPreviousProjection), "frame 0 prevProj == p1");
+        checkNear(100.0, u.previousCameraPosition[0], 0.0, "frame 0 prevCam x");
+        bridge.endFrame();
+
+        // Frame 1 (set before beginFrame): previous retains frame 0.
+        u.setCameraPosition(102.5, 64.0, -49.25);
+        u.setGbufferModelView(mv2);
+        u.setGbufferProjection(p2);
+        bridge.beginFrame(0.016f);
+        checkEq(1, u.frameCounter, "frame 1 counter");
+        check(Arrays.equals(mv1, u.gbufferPreviousModelView), "frame 1 prevMV == mv1");
+        check(Arrays.equals(mv2, u.gbufferModelView), "frame 1 curMV == mv2");
+        check(Arrays.equals(p1, u.gbufferPreviousProjection), "frame 1 prevProj == p1");
+        checkNear(100.0, u.previousCameraPosition[0], 0.0, "frame 1 prevCam x");
+        checkNear(102.5, u.cameraPosition[0], 0.0, "frame 1 curCam x");
+        bridge.endFrame();
+
+        // Frame 2 (set after beginFrame): previous retains frame 1.
+        bridge.beginFrame(0.016f);
+        u.setCameraPosition(105.0, 65.0, -48.0);
+        u.setGbufferModelView(mv3);
+        checkEq(2, u.frameCounter, "frame 2 counter");
+        check(Arrays.equals(mv2, u.gbufferPreviousModelView), "frame 2 prevMV == mv2");
+        check(Arrays.equals(p2, u.gbufferPreviousProjection), "frame 2 prevProj == p2");
+        checkNear(102.5, u.previousCameraPosition[0], 0.0, "frame 2 prevCam x");
+        bridge.endFrame();
+    }
+
+    // -----------------------------------------------------------------------
+    // 6. Deterministic little-endian serialization
+    // -----------------------------------------------------------------------
+
+    private static void testUniformSerializationDeterminismAndRoundTrip() {
+        checkEq(992, ShaderFrameUniforms.SERIALIZED_BYTES, "SERIALIZED_BYTES == 992");
+        checkEq(896, ShaderFrameUniforms.STD_UBO_BYTES, "STD_UBO_BYTES == 896");
+        checkEq(0, ShaderFrameUniforms.SERIALIZED_BYTES % 16, "16-byte aligned total");
+        checkEq(0, ShaderFrameUniforms.OFF_STD_UBO % 16, "16-byte aligned std140 base");
+
+        ShaderFrameUniforms u = new ShaderFrameUniforms();
+        u.setCameraPosition(12345678.901234567, 64.125, -9876543.210987654);
+        u.setGbufferModelView(makeLookAt(1, 2, 3, 7, 8, 9, 0, 1, 0));
+        u.setGbufferProjection(makePerspective(75.0f, 1.5f, 0.05f, 384.0f));
+        u.rotatePrevious();
+        u.setCameraPosition(12345679.123456789, 64.5, -9876543.0);
+        u.setGbufferModelView(makeLookAt(2, 3, 4, 8, 9, 10, 0, 1, 0));
+        u.computeShadowMatrices(0.31f, -25.0f, 192.0f, 2.0f);
+        u.computeCelestialPositions(0.31f, -25.0f);
+        u.fogColor[0] = 0.2f; u.fogColor[1] = 0.4f; u.fogColor[2] = 0.6f;
+        u.skyColor[0] = 0.1f; u.skyColor[1] = 0.3f; u.skyColor[2] = 0.9f;
+        u.entityColor[0] = 1.0f; u.entityColor[1] = 0.0f; u.entityColor[2] = 0.0f; u.entityColor[3] = 0.5f;
+        u.worldTime = 7440;
+        u.worldDay = 42;
+        u.frameTimeCounter = 123.45f;
+        u.frameTime = 0.0166f;
+        u.frameCounter = 9999;
+        u.rainStrength = 0.7f;
+        u.wetness = 0.35f;
+        u.eyeBrightness[0] = 144;
+        u.eyeBrightness[1] = 224;
+        u.eyeBrightnessSmooth[0] = 128;
+        u.eyeBrightnessSmooth[1] = 200;
+        u.nightVision = 0.25f;
+        u.blindness = 0.1f;
+        u.darknessFactor = 0.05f;
+        u.isEyeInWater = 1;
+        u.near = 0.05f;
+        u.far = 384.0f;
+        u.setViewport(1920.0f, 1080.0f);
+        u.screenBrightness = 0.85f;
+        u.heldItemId = 50;
+        u.heldBlockLightValue = 14;
+        u.heldItemId2 = 89;
+        u.heldBlockLightValue2 = 15;
+        u.moonPhase = 6;
+        u.dimensionId = -1;
+
+        int pad = 13;
+        byte[] bufA = new byte[pad + ShaderFrameUniforms.SERIALIZED_BYTES + 11];
+        byte[] bufB = new byte[pad + ShaderFrameUniforms.SERIALIZED_BYTES + 11];
+        Arrays.fill(bufA, (byte) 0xAA);
+        Arrays.fill(bufB, (byte) 0x55);
+
+        checkEq(ShaderFrameUniforms.SERIALIZED_BYTES, u.serializeToLittleEndian(bufA, pad), "write size A");
+        checkEq(ShaderFrameUniforms.SERIALIZED_BYTES, u.serializeToLittleEndian(bufB, pad), "write size B");
+        for (int i = 0; i < pad; i++) {
+            checkEq((byte) 0xAA, bufA[i], "leading guard intact");
+        }
+        for (int i = pad + ShaderFrameUniforms.SERIALIZED_BYTES; i < bufA.length; i++) {
+            checkEq((byte) 0xAA, bufA[i], "trailing guard intact");
+        }
+        for (int i = 0; i < ShaderFrameUniforms.SERIALIZED_BYTES; i++) {
+            checkEq(bufA[pad + i], bufB[pad + i], "deterministic byte[" + i + "]");
+        }
+
+        // Verify exact header and pass_graph_rt.blood std140 offsets via ByteBuffer LE.
+        ByteBuffer bb = ByteBuffer.wrap(bufA, pad, ShaderFrameUniforms.SERIALIZED_BYTES).slice().order(ByteOrder.LITTLE_ENDIAN);
+        checkEq(ShaderFrameUniforms.UNIFORMS_MAGIC, bb.getInt(0), "header magic");
+        checkEq(1, bb.getShort(4) & 0xFFFF, "header version");
+        checkEq(53, bb.getShort(6) & 0xFFFF, "header fieldCount");
+        checkEq(992, bb.getInt(8), "header totalBytes");
+        checkEq(ShaderFrameUniforms.FLAG_HAS_PREVIOUS, bb.getInt(12), "header flags");
+        int std = 16;
+        checkEq(Float.floatToIntBits(u.gbufferModelView[0]), bb.getInt(std), "std gbufferMV[0]");
+        checkEq(Float.floatToIntBits(u.shadowProjection[0]), bb.getInt(std + 448), "std shadowProj[0]");
+        checkEq(Float.floatToIntBits(u.shadowProjectionInverse[0]), bb.getInt(std + 576), "std shadowProjInv[0]");
+        checkEq(0, bb.getInt(std + 640 + 12), "sunPosition pad zero");
+        checkEq(0, bb.getInt(std + 704 + 12), "cameraPosition pad zero");
+        checkEq(0, bb.getInt(std + 876), "std pad0 zero");
+        checkEq(Float.floatToIntBits(64.5f), bb.getInt(std + 824), "eyeAltitude == (float)camY");
+        checkEq(Float.floatToIntBits(0.35f), bb.getInt(std + 832), "std wetness offset");
+        checkEq(144, bb.getInt(std + 880), "std eyeBrightness.x");
+        checkEq(200, bb.getInt(std + 892), "std eyeBrightnessSmooth.y");
+        checkEq(0, bb.getInt(ShaderFrameUniforms.OFF_EXT_PAD0), "ext pad0 zero");
+        checkEq(-1, bb.getInt(ShaderFrameUniforms.OFF_EXT_DIMENSION_ID), "ext dimensionId");
+
+        // Round-trip preserves full f64 camera precision.
+        ShaderFrameUniforms rt = new ShaderFrameUniforms();
+        rt.deserializeFromLittleEndian(bufA, pad);
+        checkEq(Double.doubleToLongBits(12345679.123456789), Double.doubleToLongBits(rt.cameraPosition[0]), "f64 camX");
+        checkEq(Double.doubleToLongBits(12345678.901234567), Double.doubleToLongBits(rt.previousCameraPosition[0]), "f64 prevCamX");
+        checkEq(u.worldTime, rt.worldTime, "rt worldTime");
+        checkEq(u.worldDay, rt.worldDay, "rt worldDay");
+        checkEq(u.frameCounter, rt.frameCounter, "rt frameCounter");
+        checkEq(u.isEyeInWater, rt.isEyeInWater, "rt isEyeInWater");
+        checkEq(Float.floatToIntBits(u.screenBrightness), Float.floatToIntBits(rt.screenBrightness), "rt screenBrightness");
+        checkEq(u.heldItemId, rt.heldItemId, "rt heldItemId");
+        checkEq(u.heldBlockLightValue, rt.heldBlockLightValue, "rt heldBlockLightValue");
+        checkEq(u.heldItemId2, rt.heldItemId2, "rt heldItemId2");
+        checkEq(u.heldBlockLightValue2, rt.heldBlockLightValue2, "rt heldBlockLightValue2");
+        checkEq(u.moonPhase, rt.moonPhase, "rt moonPhase");
+        checkEq(u.dimensionId, rt.dimensionId, "rt dimensionId");
+        check(rt.hasCommittedFrame(), "rt hasCommittedFrame");
+
+        // NaN payload canonicalization.
+        u.wetness = Float.intBitsToFloat(0x7fc01234);
+        byte[] nanA = new byte[ShaderFrameUniforms.SERIALIZED_BYTES];
+        byte[] nanB = new byte[ShaderFrameUniforms.SERIALIZED_BYTES];
+        u.serializeToLittleEndian(nanA, 0);
+        u.wetness = Float.intBitsToFloat(0x7fffffff);
+        u.serializeToLittleEndian(nanB, 0);
+        check(Arrays.equals(nanA, nanB), "NaN payloads canonicalized identically");
+
+        // Invalid slices and headers rejected.
+        expectIllegalArg(() -> u.serializeToLittleEndian(null, 0), "null dst");
+        expectIllegalArg(() -> u.serializeToLittleEndian(nanA, -1), "negative offset");
+        expectIllegalArg(() -> u.serializeToLittleEndian(new byte[100], 0), "short dst");
+        expectIllegalArg(() -> u.serializeToLittleEndian(nanA, 1), "offset overflow");
+        byte[] bad = Arrays.copyOfRange(bufA, pad, pad + ShaderFrameUniforms.SERIALIZED_BYTES);
+        bad[0] ^= 1;
+        expectIllegalArg(() -> rt.deserializeFromLittleEndian(bad, 0), "bad magic");
+        bad[0] ^= 1;
+        bad[4] = 2;
+        expectIllegalArg(() -> rt.deserializeFromLittleEndian(bad, 0), "bad version");
+    }
+
+    // -----------------------------------------------------------------------
+    // 7. State machine & depthtex1 snapshot semantics
+    // -----------------------------------------------------------------------
+
+    private static void testStateMachineFullFrameAndDepthtex1Once() {
+        FakeGl gl = new FakeGl();
+        gl.boundFbo = 7;
+        gl.boundProgram = 3;
+        gl.viewportX = 17;
+        gl.viewportY = 29;
+        gl.viewportW = 1280;
+        gl.viewportH = 720;
+
+        ShaderGbufferBridge bridge = new ShaderGbufferBridge(gl);
+        bridge.configureFramebuffers(10, 11, 20, ShaderGbufferBridge.SHADOW_RES_2048);
+        bridge.setDefaultDrawBuffers(new int[] {
+                ShaderGbufferBridge.GL_COLOR_ATTACHMENT0,
+                ShaderGbufferBridge.GL_COLOR_ATTACHMENT0 + 1
+        });
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_SHADOW, 50);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_SHADOW_SOLID, 51);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_GBUFFERS_BASIC, 100);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN, 104);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_GBUFFERS_WATER, 113);
+        // hand_water intentionally unset -> resolves to water (113).
+        bridge.setStageDrawBuffers(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN, new int[] {
+                ShaderGbufferBridge.GL_COLOR_ATTACHMENT0,
+                ShaderGbufferBridge.GL_COLOR_ATTACHMENT0 + 1,
+                ShaderGbufferBridge.GL_COLOR_ATTACHMENT0 + 2
+        });
+        bridge.setEnabled(true);
+
+        // Frame 1: shadow -> terrain -> water (blit #1) -> hand_water (NO blit #2) -> water again (NO blit).
+        bridge.beginFrame();
+        check(bridge.isInFrame(), "inFrame true");
+        checkEq(10, gl.boundFbo, "gbufferFbo bound");
+
+        check(bridge.beginShadowPass(), "shadow pass entered");
+        checkEq(20, gl.boundFbo, "shadowFbo bound");
+        checkEq(2048, gl.viewportW, "shadow viewport w");
+        checkEq(2048, gl.viewportH, "shadow viewport h");
+        checkEq(50, gl.boundProgram, "shadow program bound");
+
+        checkEq(51, bridge.beginStage(ShaderGbufferBridge.STAGE_SHADOW_SOLID), "shadow_solid prog");
+        checkEq(51, gl.boundProgram, "shadow_solid bound");
+        bridge.endStage();
+        checkEq(50, gl.boundProgram, "shadow root restored after sub-stage");
+        check(bridge.isInShadowPass(), "still in shadow pass");
+
+        bridge.endShadowPass();
+        check(!bridge.isInShadowPass(), "shadow pass ended");
+        checkEq(10, gl.boundFbo, "gbufferFbo restored after shadow");
+        checkEq(17, gl.viewportX, "viewport x restored after shadow");
+        checkEq(29, gl.viewportY, "viewport y restored after shadow");
+        checkEq(1280, gl.viewportW, "viewport w restored after shadow");
+        checkEq(720, gl.viewportH, "viewport h restored after shadow");
+        checkEq(3, gl.boundProgram, "program restored after shadow");
+
+        checkEq(104, bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN), "terrain prog");
+        checkEq(104, gl.boundProgram, "terrain bound");
+        checkEq(0, gl.blitCount, "no blit during terrain");
+        checkEq(3, gl.lastDrawBuffers.length, "terrain MRT draw buffers");
+        bridge.endStage();
+        checkEq(3, gl.boundProgram, "program restored after terrain");
+
+        checkEq(113, bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_WATER), "water prog");
+        checkEq(1, gl.blitCount, "depthtex1 blit triggered ONCE on water");
+        checkEq(10, gl.lastBlitSrcFbo, "blit src == gbufferFbo");
+        checkEq(11, gl.lastBlitDstFbo, "blit dst == depthtex1Fbo");
+        checkEq(1280, gl.lastBlitSrcW, "blit srcW");
+        checkEq(720, gl.lastBlitSrcH, "blit srcH");
+        check(bridge.isDepthtex1CopiedThisFrame(), "depthtex1CopiedThisFrame true");
+        bridge.endStage();
+
+        checkEq(113, bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_HAND_WATER), "hand_water falls back to water");
+        checkEq(1, gl.blitCount, "NO 2nd blit on hand_water");
+        bridge.endStage();
+
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_WATER);
+        checkEq(1, gl.blitCount, "NO 3rd blit on repeated water");
+        bridge.endStage();
+
+        bridge.endFrame();
+        check(!bridge.isInFrame(), "inFrame false");
+        checkEq(7, gl.boundFbo, "host FBO restored on endFrame");
+        checkEq(3, gl.boundProgram, "host program restored on endFrame");
+        checkEq(17, gl.viewportX, "host viewportX restored");
+        checkEq(29, gl.viewportY, "host viewportY restored");
+        checkEq(1280, gl.viewportW, "host viewportW restored");
+        checkEq(720, gl.viewportH, "host viewportH restored");
+        checkEq(1L, bridge.getDepthtex1CopyCount(), "cumulative copy count 1");
+
+        // Frame 2: water without prior opaque stage does NOT trigger blit; then entities -> hand_water triggers blit.
+        bridge.beginFrame();
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC);
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_WATER);
+        checkEq(1, gl.blitCount, "no blit when only sky preceded water");
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_ENTITIES);
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_HAND_WATER);
+        checkEq(2, gl.blitCount, "blit triggered once after entities -> hand_water");
+        // Omit endStage() intentionally: endFrame() must restore program/FBO/viewport anyway.
+        bridge.endFrame();
+        checkEq(7, gl.boundFbo, "host FBO restored without explicit endStage");
+        checkEq(3, gl.boundProgram, "host program restored without explicit endStage");
+        checkEq(2L, bridge.getDepthtex1CopyCount(), "cumulative copy count 2");
+    }
+
+    private static void testShadowPassResolutionsAndExceptionSafety() {
+        HostDiagRing diag = new HostDiagRing();
+        FakeGl gl = new FakeGl();
+        gl.boundFbo = 4;
+        gl.boundProgram = 9;
+        gl.viewportX = 0;
+        gl.viewportY = 0;
+        gl.viewportW = 800;
+        gl.viewportH = 600;
+        ShaderGbufferBridge bridge = new ShaderGbufferBridge(gl, new ShaderFrameUniforms(), diag);
+        bridge.setShadowFbo(30);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_SHADOW, 60);
+        bridge.setEnabled(true);
+
+        // Verify 1024, 2048, 4096 resolutions.
+        for (int res : new int[] {
+                ShaderGbufferBridge.SHADOW_RES_1024,
+                ShaderGbufferBridge.SHADOW_RES_2048,
+                ShaderGbufferBridge.SHADOW_RES_4096 }) {
+            bridge.setShadowResolution(res);
+            check(bridge.beginShadowPass(), "shadow pass enter res=" + res);
+            checkEq(res, gl.viewportW, "shadow viewportW=" + res);
+            checkEq(res, gl.viewportH, "shadow viewportH=" + res);
+            bridge.endShadowPass();
+            checkEq(4, gl.boundFbo, "FBO restored res=" + res);
+            checkEq(800, gl.viewportW, "viewportW restored res=" + res);
+            checkEq(600, gl.viewportH, "viewportH restored res=" + res);
+            checkEq(9, gl.boundProgram, "program restored res=" + res);
+        }
+
+        // Exception inside shadow pass body restores state via try/finally.
+        boolean caught = false;
+        try {
+            bridge.beginShadowPass();
+            throw new IllegalStateException("simulated render error");
+        } catch (IllegalStateException expected) {
+            caught = true;
+        } finally {
+            bridge.endShadowPass();
+        }
+        check(caught, "body exception propagated");
+        check(!bridge.isInShadowPass(), "inShadowPass cleared after body exception");
+        checkEq(4, gl.boundFbo, "FBO restored after body exception");
+        checkEq(800, gl.viewportW, "viewport restored after body exception");
+        checkEq(9, gl.boundProgram, "program restored after body exception");
+
+        // Exception mid-beginShadowPass (during useProgram) still restores FBO & viewport in finally.
+        gl.throwOnUseProgram = 60;
+        caught = false;
+        try {
+            bridge.beginShadowPass();
+        } catch (RuntimeException expected) {
+            caught = true;
+        } finally {
+            gl.throwOnUseProgram = -1;
+            bridge.endShadowPass();
+        }
+        check(caught, "mid-setup exception propagated");
+        check(!bridge.isInShadowPass(), "inShadowPass cleared after mid-setup exception");
+        checkEq(4, gl.boundFbo, "FBO restored after mid-setup exception");
+        checkEq(800, gl.viewportW, "viewport restored after mid-setup exception");
+
+        // Failure inside endShadowPass.bindFramebuffer still restores viewport & program and logs warning.
+        bridge.beginShadowPass();
+        gl.throwOnBindFbo = 4;
+        caught = false;
+        try {
+            bridge.endShadowPass();
+        } catch (RuntimeException expected) {
+            caught = true;
+        } finally {
+            gl.throwOnBindFbo = -1;
+        }
+        check(caught, "restore exception propagated");
+        check(!bridge.isInShadowPass(), "inShadowPass cleared even on restore failure");
+        checkEq(800, gl.viewportW, "viewport still restored despite bindFramebuffer failure");
+        checkEq(9, gl.boundProgram, "program still restored despite bindFramebuffer failure");
+        check(diag.totalRecorded() >= 1L, "diagnostic logged on restore failure");
+        gl.boundFbo = 4;
+
+        // Unclosed shadow pass inside beginFrame/endFrame is unwound automatically.
+        bridge.setGbufferFbo(12);
+        bridge.beginFrame();
+        bridge.beginShadowPass();
+        bridge.endFrame();
+        check(!bridge.isInFrame(), "inFrame cleared");
+        check(!bridge.isInShadowPass(), "unclosed shadow pass cleared by endFrame");
+        checkEq(4, gl.boundFbo, "host FBO restored by endFrame");
+        checkEq(800, gl.viewportW, "host viewport restored by endFrame");
+        checkEq(9, gl.boundProgram, "host program restored by endFrame");
+
+        // Minimal GlCallbacks (default getViewport returns false) falls back to setViewportSize.
+        MinimalFakeGl minGl = new MinimalFakeGl();
+        minGl.fbo = 2;
+        minGl.prog = 1;
+        ShaderGbufferBridge minBridge = new ShaderGbufferBridge(minGl);
+        minBridge.setViewportSize(640, 480);
+        minBridge.setShadowFbo(15);
+        minBridge.setShadowResolution(1024);
+        minBridge.setEnabled(true);
+        minBridge.beginFrame();
+        minBridge.beginShadowPass();
+        checkEq(1024, minGl.vw, "minimal shadow vw");
+        minBridge.endShadowPass();
+        checkEq(640, minGl.vw, "minimal restored vw");
+        checkEq(480, minGl.vh, "minimal restored vh");
+        minBridge.endFrame();
+    }
+
+    // -----------------------------------------------------------------------
+    // 8. Strict zero-overhead bypass when disabled
+    // -----------------------------------------------------------------------
+
+    private static void testDisabledZeroOverheadBypass() {
+        FakeGl gl = new FakeGl();
+        ShaderGbufferBridge bridge = new ShaderGbufferBridge(gl);
+        bridge.configureFramebuffers(10, 11, 20, 2048);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_SHADOW, 50);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN, 104);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_GBUFFERS_WATER, 113);
+        check(!bridge.isEnabled(), "disabled by default");
+
+        runFullCycle(bridge);
+        checkEq(0, gl.totalCalls, "0 GL calls when disabled initially");
+        check(!bridge.isInFrame(), "not inFrame when disabled");
+        check(!bridge.isInShadowPass(), "not inShadowPass when disabled");
+        checkEq(ShaderGbufferBridge.STAGE_NONE, bridge.getCurrentStage(), "stage NONE when disabled");
+        checkEq(0L, bridge.getDepthtex1CopyCount(), "0 copies when disabled");
+        checkEq(0, bridge.getUniforms().frameCounter, "frameCounter unchanged when disabled");
+
+        // Enable then disable again -> back to 0 GL calls.
+        bridge.setEnabled(true);
+        bridge.setEnabled(false);
+        runFullCycle(bridge);
+        checkEq(0, gl.totalCalls, "0 GL calls after toggling off");
+    }
+
+    private static void runFullCycle(ShaderGbufferBridge bridge) {
+        bridge.beginFrame();
+        bridge.beginFrame(0.016f);
+        check(!bridge.beginShadowPass(), "beginShadowPass returns false when disabled");
+        checkEq(0, bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN), "beginStage returns 0 when disabled");
+        bridge.endStage();
+        checkEq(0, bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_WATER), "water returns 0 when disabled");
+        bridge.endStage();
+        bridge.endShadowPass();
+        bridge.endFrame();
+    }
+
+    // -----------------------------------------------------------------------
+    // 9. Reflective LWJGL 3 & LWJGL 2 MethodHandle callbacks
+    // -----------------------------------------------------------------------
+
+    private static void testReflectiveLwjgl3AndLwjgl2Callbacks() {
+        HostDiagRing diag = new HostDiagRing();
+        ClassLoader empty = new ClassLoader(null) {};
+        check(Lwjgl3GlCallbacks.bind(empty, diag) == null, "LWJGL3 absent -> null");
+        check(Lwjgl2GlCallbacks.bind(empty, diag) == null, "LWJGL2 absent -> null");
+        check(diag.totalRecorded() >= 2L, "absent bindings logged to diag");
+
+        FakeLwjgl3.reset();
+        Lwjgl3GlCallbacks cb3 = Lwjgl3GlCallbacks.bindFromClasses(
+                FakeLwjgl3.class, FakeLwjgl3.class, FakeLwjgl3.class, FakeLwjgl3.class, diag);
+        check(cb3 != null, "LWJGL3 bound to fake");
+        cb3.bindFramebuffer(ShaderGbufferBridge.GL_FRAMEBUFFER, 5);
+        checkEq(5, cb3.getBoundFramebuffer(), "LWJGL3 boundFbo");
+        cb3.useProgram(12);
+        checkEq(12, cb3.getBoundProgram(), "LWJGL3 boundProg");
+        cb3.viewport(1, 2, 300, 200);
+        int[] vp = new int[4];
+        check(cb3.getViewport(vp), "LWJGL3 getViewport");
+        checkEq(300, vp[2], "LWJGL3 vp w");
+        checkEq(200, vp[3], "LWJGL3 vp h");
+        cb3.activeTexture(ShaderGbufferBridge.GL_TEXTURE0 + 3);
+        cb3.bindTexture2D(77);
+        checkEq(ShaderGbufferBridge.GL_TEXTURE0 + 3, FakeLwjgl3.activeTex, "LWJGL3 activeTex");
+        checkEq(77, FakeLwjgl3.boundTex2D, "LWJGL3 bindTex2D");
+        cb3.drawBuffers(null);
+        checkEq(ShaderGbufferBridge.GL_NONE, FakeLwjgl3.drawBufs[0], "LWJGL3 null drawBuffers -> GL_NONE");
+        FakeLwjgl3.readFbo = 8;
+        FakeLwjgl3.drawFbo = 9;
+        cb3.blitDepth(10, 11, 640, 480, 640, 480);
+        checkEq(1, FakeLwjgl3.blits, "LWJGL3 blit called");
+        checkEq(8, FakeLwjgl3.readFbo, "LWJGL3 readFbo restored");
+        checkEq(9, FakeLwjgl3.drawFbo, "LWJGL3 drawFbo restored");
+
+        FakeLwjgl2.reset();
+        Lwjgl2GlCallbacks cb2 = Lwjgl2GlCallbacks.bindFromClasses(
+                FakeLwjgl2.class, FakeLwjgl2.class, FakeLwjgl2.class,
+                null, FakeLwjgl2Ext.class, FakeLwjgl2Ext.class, diag);
+        check(cb2 != null, "LWJGL2 bound via EXT fallback");
+        cb2.bindFramebuffer(ShaderGbufferBridge.GL_FRAMEBUFFER, 6);
+        checkEq(6, cb2.getBoundFramebuffer(), "LWJGL2 boundFbo");
+        cb2.useProgram(14);
+        checkEq(14, cb2.getBoundProgram(), "LWJGL2 boundProg");
+        cb2.viewport(3, 4, 500, 400);
+        check(cb2.getViewport(vp), "LWJGL2 getViewport");
+        check(FakeLwjgl2.lastIntBufWasDirectAnd16, "LWJGL2 IntBuffer direct & capacity >= 16");
+        checkEq(500, vp[2], "LWJGL2 vp w");
+        cb2.drawBuffers(new int[] { ShaderGbufferBridge.GL_COLOR_ATTACHMENT0 });
+        checkEq(ShaderGbufferBridge.GL_COLOR_ATTACHMENT0, FakeLwjgl2.lastDrawBuf0, "LWJGL2 drawBuf0");
+        cb2.activeTexture(ShaderGbufferBridge.GL_TEXTURE0 + 1);
+        cb2.bindTexture2D(88);
+        checkEq(88, FakeLwjgl2.boundTex2D, "LWJGL2 bindTex2D");
+        FakeLwjgl2.readFbo = 13;
+        FakeLwjgl2.drawFbo = 15;
+        cb2.blitDepth(20, 21, 320, 240, 320, 240);
+        checkEq(1, FakeLwjgl2Ext.blits, "LWJGL2 EXT blit called");
+        checkEq(13, FakeLwjgl2.readFbo, "LWJGL2 readFbo restored");
+        checkEq(15, FakeLwjgl2.drawFbo, "LWJGL2 drawFbo restored");
+    }
+
+    // -----------------------------------------------------------------------
+    // Test doubles & assertions
+    // -----------------------------------------------------------------------
+
+    private static final class FakeGl implements GlCallbacks {
+        int boundFbo;
+        int boundProgram;
+        int viewportX;
+        int viewportY;
+        int viewportW = 1280;
+        int viewportH = 720;
+        int[] lastDrawBuffers;
+        int blitCount;
+        int lastBlitSrcFbo;
+        int lastBlitDstFbo;
+        int lastBlitSrcW;
+        int lastBlitSrcH;
+        int totalCalls;
+        int throwOnUseProgram = -1;
+        int throwOnBindFbo = -1;
+        final List<String> log = new ArrayList<String>();
+
+        @Override
+        public void bindFramebuffer(int target, int framebuffer) {
+            totalCalls++;
+            log.add("bindFbo:" + target + ":" + framebuffer);
+            if (framebuffer == throwOnBindFbo) {
+                throw new RuntimeException("boom bindFramebuffer");
+            }
+            boundFbo = framebuffer;
+        }
+
+        @Override
+        public void drawBuffers(int[] buffers) {
+            totalCalls++;
+            lastDrawBuffers = buffers != null ? buffers.clone() : null;
+        }
+
+        @Override
+        public void useProgram(int program) {
+            totalCalls++;
+            log.add("useProg:" + program);
+            if (program == throwOnUseProgram) {
+                throw new RuntimeException("boom useProgram");
+            }
+            boundProgram = program;
+        }
+
+        @Override
+        public void viewport(int x, int y, int width, int height) {
+            totalCalls++;
+            viewportX = x;
+            viewportY = y;
+            viewportW = width;
+            viewportH = height;
+        }
+
+        @Override
+        public void activeTexture(int textureUnit) {
+            totalCalls++;
+        }
+
+        @Override
+        public void bindTexture2D(int texture) {
+            totalCalls++;
+        }
+
+        @Override
+        public void blitDepth(int srcFbo, int dstFbo, int srcWidth, int srcHeight, int dstWidth, int dstHeight) {
+            totalCalls++;
+            blitCount++;
+            lastBlitSrcFbo = srcFbo;
+            lastBlitDstFbo = dstFbo;
+            lastBlitSrcW = srcWidth;
+            lastBlitSrcH = srcHeight;
+        }
+
+        @Override
+        public int getBoundFramebuffer() {
+            totalCalls++;
+            return boundFbo;
+        }
+
+        @Override
+        public int getBoundProgram() {
+            totalCalls++;
+            return boundProgram;
+        }
+
+        @Override
+        public boolean getViewport(int[] out4) {
+            totalCalls++;
+            out4[0] = viewportX;
+            out4[1] = viewportY;
+            out4[2] = viewportW;
+            out4[3] = viewportH;
+            return true;
+        }
+    }
+
+    private static final class MinimalFakeGl implements GlCallbacks {
+        int fbo;
+        int prog;
+        int vw;
+        int vh;
+
+        @Override public void bindFramebuffer(int target, int framebuffer) { fbo = framebuffer; }
+        @Override public void drawBuffers(int[] buffers) { }
+        @Override public void useProgram(int program) { prog = program; }
+        @Override public void viewport(int x, int y, int width, int height) { vw = width; vh = height; }
+        @Override public void activeTexture(int textureUnit) { }
+        @Override public void bindTexture2D(int texture) { }
+        @Override public void blitDepth(int s, int d, int sw, int sh, int dw, int dh) { }
+        @Override public int getBoundFramebuffer() { return fbo; }
+        @Override public int getBoundProgram() { return prog; }
+    }
+
+    /** Public static fake matching LWJGL 3 GL11/GL13/GL20/GL30 signatures. */
+    public static final class FakeLwjgl3 {
+        static int readFbo;
+        static int drawFbo;
+        static int prog;
+        static int vx; static int vy; static int vw; static int vh;
+        static int activeTex;
+        static int boundTex2D;
+        static int[] drawBufs;
+        static int blits;
+
+        static void reset() {
+            readFbo = 0; drawFbo = 0; prog = 0;
+            vx = 0; vy = 0; vw = 0; vh = 0;
+            activeTex = 0; boundTex2D = 0; drawBufs = null; blits = 0;
+        }
+
+        public static void glBindFramebuffer(int target, int fbo) {
+            if (target == ShaderGbufferBridge.GL_READ_FRAMEBUFFER) {
+                readFbo = fbo;
+            } else if (target == ShaderGbufferBridge.GL_DRAW_FRAMEBUFFER) {
+                drawFbo = fbo;
+            } else {
+                readFbo = fbo;
+                drawFbo = fbo;
+            }
+        }
+
+        public static void glBlitFramebuffer(int sx0, int sy0, int sx1, int sy1,
+                int dx0, int dy0, int dx1, int dy1, int mask, int filter) {
+            blits++;
+        }
+
+        public static void glDrawBuffers(int[] bufs) { drawBufs = bufs.clone(); }
+        public static void glUseProgram(int p) { prog = p; }
+        public static void glViewport(int x, int y, int w, int h) { vx = x; vy = y; vw = w; vh = h; }
+        public static void glActiveTexture(int unit) { activeTex = unit; }
+        public static void glBindTexture(int target, int tex) { boundTex2D = tex; }
+
+        public static int glGetInteger(int pname) {
+            if (pname == ShaderGbufferBridge.GL_READ_FRAMEBUFFER_BINDING) { return readFbo; }
+            if (pname == ShaderGbufferBridge.GL_FRAMEBUFFER_BINDING) { return drawFbo; }
+            if (pname == ShaderGbufferBridge.GL_CURRENT_PROGRAM) { return prog; }
+            return 0;
+        }
+
+        public static void glGetIntegerv(int pname, int[] out) {
+            out[0] = vx; out[1] = vy; out[2] = vw; out[3] = vh;
+        }
+    }
+
+    /** Public static fake matching LWJGL 2 GL11/GL13/GL20 signatures. */
+    public static final class FakeLwjgl2 {
+        static int readFbo;
+        static int drawFbo;
+        static int prog;
+        static int vx; static int vy; static int vw; static int vh;
+        static int boundTex2D;
+        static int lastDrawBuf0;
+        static boolean lastIntBufWasDirectAnd16;
+
+        static void reset() {
+            readFbo = 0; drawFbo = 0; prog = 0;
+            vx = 0; vy = 0; vw = 0; vh = 0;
+            boundTex2D = 0; lastDrawBuf0 = -1; lastIntBufWasDirectAnd16 = false;
+        }
+
+        public static void glDrawBuffers(IntBuffer bufs) { lastDrawBuf0 = bufs.get(bufs.position()); }
+        public static void glUseProgram(int p) { prog = p; }
+        public static void glViewport(int x, int y, int w, int h) { vx = x; vy = y; vw = w; vh = h; }
+        public static void glActiveTexture(int unit) { }
+        public static void glBindTexture(int target, int tex) { boundTex2D = tex; }
+
+        public static int glGetInteger(int pname) {
+            if (pname == ShaderGbufferBridge.GL_READ_FRAMEBUFFER_BINDING) { return readFbo; }
+            if (pname == ShaderGbufferBridge.GL_FRAMEBUFFER_BINDING) { return drawFbo; }
+            if (pname == ShaderGbufferBridge.GL_CURRENT_PROGRAM) { return prog; }
+            return 0;
+        }
+
+        public static void glGetInteger(int pname, IntBuffer out) {
+            lastIntBufWasDirectAnd16 = out.isDirect() && out.capacity() >= 16;
+            out.put(0, vx); out.put(1, vy); out.put(2, vw); out.put(3, vh);
+        }
+    }
+
+    /** Public static fake matching LWJGL 2 EXT framebuffer signatures. */
+    public static final class FakeLwjgl2Ext {
+        static int blits;
+
+        public static void glBindFramebufferEXT(int target, int fbo) {
+            if (target == ShaderGbufferBridge.GL_READ_FRAMEBUFFER) {
+                FakeLwjgl2.readFbo = fbo;
+            } else if (target == ShaderGbufferBridge.GL_DRAW_FRAMEBUFFER) {
+                FakeLwjgl2.drawFbo = fbo;
+            } else {
+                FakeLwjgl2.readFbo = fbo;
+                FakeLwjgl2.drawFbo = fbo;
+            }
+        }
+
+        public static void glBlitFramebufferEXT(int sx0, int sy0, int sx1, int sy1,
+                int dx0, int dy0, int dx1, int dy1, int mask, int filter) {
+            blits++;
+        }
+    }
+
+    private static float[] makePerspective(float fovDeg, float aspect, float near, float far) {
+        float f = (float) (1.0 / Math.tan(Math.toRadians(fovDeg) * 0.5));
+        float[] m = new float[16];
+        m[0] = f / aspect;
+        m[5] = f;
+        m[10] = (far + near) / (near - far);
+        m[11] = -1.0f;
+        m[14] = (2.0f * far * near) / (near - far);
+        return m;
+    }
+
+    private static float[] makeLookAt(float ex, float ey, float ez,
+            float cx, float cy, float cz, float ux, float uy, float uz) {
+        double fx = cx - ex; double fy = cy - ey; double fz = cz - ez;
+        double fl = Math.sqrt(fx * fx + fy * fy + fz * fz);
+        fx /= fl; fy /= fl; fz /= fl;
+        double sx = fy * uz - fz * uy;
+        double sy = fz * ux - fx * uz;
+        double sz = fx * uy - fy * ux;
+        double sl = Math.sqrt(sx * sx + sy * sy + sz * sz);
+        sx /= sl; sy /= sl; sz /= sl;
+        double vx = sy * fz - sz * fy;
+        double vy = sz * fx - sx * fz;
+        double vz = sx * fy - sy * fx;
+        float[] m = new float[16];
+        m[0] = (float) sx; m[4] = (float) sy; m[8] = (float) sz;
+        m[1] = (float) vx; m[5] = (float) vy; m[9] = (float) vz;
+        m[2] = (float) -fx; m[6] = (float) -fy; m[10] = (float) -fz;
+        m[12] = (float) -(sx * ex + sy * ey + sz * ez);
+        m[13] = (float) -(vx * ex + vy * ey + vz * ez);
+        m[14] = (float) (fx * ex + fy * ey + fz * ez);
+        m[15] = 1.0f;
+        return m;
+    }
+
+    private static void assertAllFinite(float[] m, String msg) {
+        for (int i = 0; i < m.length; i++) {
+            if (!Float.isFinite(m[i])) {
+                throw new AssertionError(msg + ": non-finite at [" + i + "] = " + m[i]);
+            }
+        }
+        passed++;
+    }
+
+    private static void assertOrthonormalDetPlus1(float[] m, String msg) {
+        double r0 = m[0]; double r1 = m[4]; double r2 = m[8];
+        double u0 = m[1]; double u1 = m[5]; double u2 = m[9];
+        double b0 = m[2]; double b1 = m[6]; double b2 = m[10];
+        checkNear(1.0, r0 * r0 + r1 * r1 + r2 * r2, 1.0e-5, msg + " |r|^2");
+        checkNear(1.0, u0 * u0 + u1 * u1 + u2 * u2, 1.0e-5, msg + " |u|^2");
+        checkNear(1.0, b0 * b0 + b1 * b1 + b2 * b2, 1.0e-5, msg + " |b|^2");
+        checkNear(0.0, r0 * u0 + r1 * u1 + r2 * u2, 1.0e-5, msg + " r.u");
+        checkNear(0.0, r0 * b0 + r1 * b1 + r2 * b2, 1.0e-5, msg + " r.b");
+        checkNear(0.0, u0 * b0 + u1 * b1 + u2 * b2, 1.0e-5, msg + " u.b");
+        double det = r0 * (u1 * b2 - u2 * b1) - r1 * (u0 * b2 - u2 * b0) + r2 * (u0 * b1 - u1 * b0);
+        checkNear(1.0, det, 1.0e-5, msg + " det");
+    }
+
+    private static void checkNearIdentity(float[] m, float tol, String msg) {
+        for (int r = 0; r < 4; r++) {
+            for (int c = 0; c < 4; c++) {
+                float want = (r == c) ? 1.0f : 0.0f;
+                float got = m[c * 4 + r];
+                if (!Float.isFinite(got) || Math.abs(got - want) > tol) {
+                    throw new AssertionError(msg + " [" + r + "," + c + "]: want " + want + ", got " + got);
+                }
+            }
+        }
+        passed++;
+    }
+
+    private static void expectIllegalArg(Runnable r, String msg) {
+        try {
+            r.run();
+        } catch (IllegalArgumentException expected) {
+            passed++;
+            return;
+        }
+        throw new AssertionError(msg + ": expected IllegalArgumentException");
+    }
+
+    private static void check(boolean cond, String msg) {
+        if (!cond) {
+            throw new AssertionError(msg);
+        }
+        passed++;
+    }
+
+    private static void checkEq(int want, int got, String msg) {
+        if (want != got) {
+            throw new AssertionError(msg + ": want " + want + ", got " + got);
+        }
+        passed++;
+    }
+
+    private static void checkEq(long want, long got, String msg) {
+        if (want != got) {
+            throw new AssertionError(msg + ": want " + want + ", got " + got);
+        }
+        passed++;
+    }
+
+    private static void checkEq(byte want, byte got, String msg) {
+        if (want != got) {
+            throw new AssertionError(msg + ": want " + (want & 0xFF) + ", got " + (got & 0xFF));
+        }
+        passed++;
+    }
+
+    private static void checkEq(String want, String got, String msg) {
+        if (!want.equals(got)) {
+            throw new AssertionError(msg + ": want '" + want + "', got '" + got + "'");
+        }
+        passed++;
+    }
+
+    private static void checkNear(float want, float got, float tol, String msg) {
+        if (!Float.isFinite(got) || Math.abs(got - want) > tol) {
+            throw new AssertionError(msg + ": want " + want + ", got " + got + " (tol " + tol + ")");
+        }
+        passed++;
+    }
+
+    private static void checkNear(double want, double got, double tol, String msg) {
+        if (!Double.isFinite(got) || Math.abs(got - want) > tol) {
+            throw new AssertionError(msg + ": want " + want + ", got " + got + " (tol " + tol + ")");
+        }
+        passed++;
+    }
+}

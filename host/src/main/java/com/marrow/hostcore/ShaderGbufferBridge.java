@@ -1,0 +1,2823 @@
+package com.marrow.hostcore;
+
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.IntBuffer;
+import java.util.Arrays;
+import java.util.Objects;
+
+/**
+ * Standalone, version-agnostic OptiFine/Iris G-buffer and shadow pass bridge.
+ *
+ * <p>Provides:
+ * <ul>
+ *   <li>Canonical shadow and {@code gbuffers_*} stage IDs plus the OptiFine
+ *       program fallback resolver and render-type/pipeline classifier for
+ *       Minecraft 1.7.10, 1.21.1, and 26.1.2.</li>
+ *   <li>{@link ShaderFrameUniforms}, a zero-allocation per-frame uniform
+ *       container with {@code double}-precision 4x4 matrix inversion,
+ *       interval-snapped orthographic shadow matrices, half-life smoothing,
+ *       previous-frame double buffering, and deterministic little-endian
+ *       serialization matching {@code packages/core/glsl/uniforms.blood} and
+ *       {@code packages/engine/gpu/pass_graph_rt.blood}.</li>
+ *   <li>A minimal {@link GlCallbacks} state machine managing frame, shadow,
+ *       and stage transitions plus a single pre-translucent
+ *       {@code depthtex0 -> depthtex1} snapshot per frame, with a strict
+ *       single-{@code volatile} zero-call bypass when disabled.</li>
+ * </ul>
+ *
+ * <p>Pure Java 8 with zero compile-time references to OpenGL bindings,
+ * Minecraft classes, or third-party mod loaders.
+ */
+public final class ShaderGbufferBridge {
+
+    // -----------------------------------------------------------------------
+    // Canonical stage IDs
+    // -----------------------------------------------------------------------
+
+    /** No active shader stage / fallback root sentinel. */
+    public static final int STAGE_NONE = 0;
+    /** Root shadow pass ({@code shadow}). */
+    public static final int STAGE_SHADOW = 1;
+    /** Opaque solid geometry in the shadow pass ({@code shadow_solid}). */
+    public static final int STAGE_SHADOW_SOLID = 2;
+    /** Alpha-tested cutout geometry in the shadow pass ({@code shadow_cutout}). */
+    public static final int STAGE_SHADOW_CUTOUT = 3;
+    /** Translucent geometry in the shadow pass ({@code shadow_water}). */
+    public static final int STAGE_SHADOW_WATER = 4;
+    /** Entity geometry in the shadow pass ({@code shadow_entities}). */
+    public static final int STAGE_SHADOW_ENTITIES = 5;
+
+    /** Root untextured geometry pass ({@code gbuffers_basic}). */
+    public static final int STAGE_GBUFFERS_BASIC = 10;
+    /** Untextured sky pass ({@code gbuffers_skybasic}). */
+    public static final int STAGE_GBUFFERS_SKYBASIC = 11;
+    /** Textured sky/celestial pass ({@code gbuffers_skytextured}). */
+    public static final int STAGE_GBUFFERS_SKYTEXTURED = 12;
+    /** Clouds pass ({@code gbuffers_clouds}). */
+    public static final int STAGE_GBUFFERS_CLOUDS = 13;
+    /** Solid and cutout terrain pass ({@code gbuffers_terrain}). */
+    public static final int STAGE_GBUFFERS_TERRAIN = 14;
+    /** Block breaking overlay pass ({@code gbuffers_damagedblock}). */
+    public static final int STAGE_GBUFFERS_DAMAGEDBLOCK = 15;
+    /** Block entity pass ({@code gbuffers_block}). */
+    public static final int STAGE_GBUFFERS_BLOCK = 16;
+    /** Beacon beam pass ({@code gbuffers_beaconbeam}). */
+    public static final int STAGE_GBUFFERS_BEACONBEAM = 17;
+    /** Item pass ({@code gbuffers_item}). */
+    public static final int STAGE_GBUFFERS_ITEM = 18;
+    /** Entity pass ({@code gbuffers_entities}). */
+    public static final int STAGE_GBUFFERS_ENTITIES = 19;
+    /** Enchantment glint pass ({@code gbuffers_armor_glint}). */
+    public static final int STAGE_GBUFFERS_ARMOR_GLINT = 20;
+    /** Rain and snow pass ({@code gbuffers_weather}). */
+    public static final int STAGE_GBUFFERS_WEATHER = 21;
+    /** Opaque first-person hand pass ({@code gbuffers_hand}). */
+    public static final int STAGE_GBUFFERS_HAND = 22;
+    /** Translucent water and glass pass ({@code gbuffers_water}). */
+    public static final int STAGE_GBUFFERS_WATER = 23;
+    /** Translucent first-person hand pass ({@code gbuffers_hand_water}). */
+    public static final int STAGE_GBUFFERS_HAND_WATER = 24;
+    /** Textured unlit geometry pass ({@code gbuffers_textured}). */
+    public static final int STAGE_GBUFFERS_TEXTURED = 25;
+    /** Textured lit geometry pass ({@code gbuffers_textured_lit}). */
+    public static final int STAGE_GBUFFERS_TEXTURED_LIT = 26;
+
+    /** Highest canonical stage ID defined by this bridge. */
+    public static final int MAX_STAGE_ID = STAGE_GBUFFERS_TEXTURED_LIT;
+    /** Dense table length required to index all {@code STAGE_*} constants directly. */
+    public static final int STAGE_TABLE_SIZE = MAX_STAGE_ID + 1;
+
+    // -----------------------------------------------------------------------
+    // OpenGL constants (used across GlCallbacks and reflective bindings)
+    // -----------------------------------------------------------------------
+
+    /** {@code GL_NONE}. */
+    public static final int GL_NONE = 0x0000;
+    /** {@code GL_DEPTH_BUFFER_BIT}. */
+    public static final int GL_DEPTH_BUFFER_BIT = 0x0100;
+    /** {@code GL_TEXTURE_2D}. */
+    public static final int GL_TEXTURE_2D = 0x0DE1;
+    /** {@code GL_VIEWPORT}. */
+    public static final int GL_VIEWPORT = 0x0BA2;
+    /** {@code GL_NEAREST}. */
+    public static final int GL_NEAREST = 0x2600;
+    /** {@code GL_TEXTURE0}. */
+    public static final int GL_TEXTURE0 = 0x84C0;
+    /** {@code GL_CURRENT_PROGRAM}. */
+    public static final int GL_CURRENT_PROGRAM = 0x8B8D;
+    /** {@code GL_DRAW_FRAMEBUFFER_BINDING} / {@code GL_FRAMEBUFFER_BINDING}. */
+    public static final int GL_FRAMEBUFFER_BINDING = 0x8CA6;
+    /** {@code GL_READ_FRAMEBUFFER}. */
+    public static final int GL_READ_FRAMEBUFFER = 0x8CA8;
+    /** {@code GL_DRAW_FRAMEBUFFER}. */
+    public static final int GL_DRAW_FRAMEBUFFER = 0x8CA9;
+    /** {@code GL_READ_FRAMEBUFFER_BINDING}. */
+    public static final int GL_READ_FRAMEBUFFER_BINDING = 0x8CAA;
+    /** {@code GL_COLOR_ATTACHMENT0}. */
+    public static final int GL_COLOR_ATTACHMENT0 = 0x8CE0;
+    /** {@code GL_FRAMEBUFFER}. */
+    public static final int GL_FRAMEBUFFER = 0x8D40;
+
+    // -----------------------------------------------------------------------
+    // Shadow, smoothing, and viewport defaults
+    // -----------------------------------------------------------------------
+
+    /** Standard low/default shadow map dimension in texels. */
+    public static final int SHADOW_RES_1024 = 1024;
+    /** Standard medium shadow map dimension in texels. */
+    public static final int SHADOW_RES_2048 = 2048;
+    /** Standard high shadow map dimension in texels. */
+    public static final int SHADOW_RES_4096 = 4096;
+    /** Default shadow map dimension ({@code shadowMapResolution = 1024}). */
+    public static final int DEFAULT_SHADOW_RESOLUTION = SHADOW_RES_1024;
+    /** Maximum accepted shadow map dimension in texels. */
+    public static final int MAX_SHADOW_RESOLUTION = 16384;
+    /** Default shadow frustum half-extent in blocks ({@code shadowDistance = 160.0}). */
+    public static final float DEFAULT_SHADOW_DISTANCE = 160.0f;
+    /** Default shadow grid snap interval in blocks ({@code shadowIntervalSize = 2.0}). */
+    public static final float DEFAULT_SHADOW_INTERVAL_SIZE = 2.0f;
+    /** Default wetness ramp-up half-life in seconds ({@code wetnessHalflife = 600.0}). */
+    public static final float DEFAULT_WETNESS_HALF_LIFE = 600.0f;
+    /** Default wetness dry-out half-life in seconds ({@code drynessHalflife = 200.0}). */
+    public static final float DEFAULT_DRYNESS_HALF_LIFE = 200.0f;
+    /** Default eye brightness smoothing half-life in seconds ({@code eyeBrightnessHalflife = 10.0}). */
+    public static final float DEFAULT_EYE_BRIGHTNESS_HALF_LIFE = 10.0f;
+    /** Default viewport width in pixels before the host reports one. */
+    public static final int DEFAULT_VIEW_WIDTH = 1280;
+    /** Default viewport height in pixels before the host reports one. */
+    public static final int DEFAULT_VIEW_HEIGHT = 720;
+    /** Maximum number of MRT draw buffers accepted in a single {@code drawBuffers} call. */
+    public static final int MAX_DRAW_BUFFERS = 16;
+
+    private static final double LN2 = Math.log(2.0);
+    private static final float FRAME_TIME_COUNTER_WRAP = 3600.0f;
+    private static final int MAX_EYE_LIGHT = 240;
+
+    private static final ThreadLocal<double[]> STATIC_INVERT_SCRATCH = new ThreadLocal<double[]>() {
+        @Override
+        protected double[] initialValue() {
+            return new double[32];
+        }
+    };
+
+    // -----------------------------------------------------------------------
+    // Instance state
+    // -----------------------------------------------------------------------
+
+    private volatile boolean enabled;
+
+    private final GlCallbacks gl;
+    private final ShaderFrameUniforms uniforms;
+    private final HostDiagRing diag;
+
+    private final int[] stagePrograms = new int[STAGE_TABLE_SIZE];
+    private final int[][] stageDrawBuffers = new int[STAGE_TABLE_SIZE][];
+    private int[] defaultDrawBuffers;
+
+    private int gbufferFbo;
+    private int depthtex1Fbo;
+    private int shadowFbo;
+    private int shadowResolution = DEFAULT_SHADOW_RESOLUTION;
+    private float shadowDistance = DEFAULT_SHADOW_DISTANCE;
+    private float shadowIntervalSize = DEFAULT_SHADOW_INTERVAL_SIZE;
+    private float sunPathRotationDeg;
+    private boolean autoComputeShadowMatrices = true;
+
+    private int viewportWidth = DEFAULT_VIEW_WIDTH;
+    private int viewportHeight = DEFAULT_VIEW_HEIGHT;
+
+    private boolean inFrame;
+    private boolean inShadowPass;
+    private int currentStage = STAGE_NONE;
+    private int currentProgram;
+    private boolean sawOpaqueStageThisFrame;
+    private boolean depthtex1CopiedThisFrame;
+    private long depthtex1CopyCount;
+
+    private int savedFrameFbo;
+    private int savedFrameProgram;
+    private final int[] savedFrameViewport = new int[4];
+    private boolean hasSavedFrameViewport;
+    private int activeGbufferFbo;
+
+    private int savedShadowFbo;
+    private int savedShadowProgram;
+    private final int[] savedShadowViewport = new int[4];
+    private boolean hasSavedShadowViewport;
+
+    private int savedStageProgram;
+
+    /**
+     * Creates a disabled bridge with a fresh {@link ShaderFrameUniforms} instance.
+     *
+     * @param gl OpenGL callback implementation (non-null).
+     */
+    public ShaderGbufferBridge(GlCallbacks gl) {
+        this(gl, new ShaderFrameUniforms(), null);
+    }
+
+    /**
+     * Creates a disabled bridge using the supplied callbacks, uniform container,
+     * and optional diagnostic ring.
+     *
+     * @param gl OpenGL callback implementation (non-null).
+     * @param uniforms reusable per-frame uniform snapshot (non-null).
+     * @param diag optional diagnostic ring for warnings (may be {@code null}).
+     */
+    public ShaderGbufferBridge(GlCallbacks gl, ShaderFrameUniforms uniforms, HostDiagRing diag) {
+        this.gl = Objects.requireNonNull(gl, "gl");
+        this.uniforms = Objects.requireNonNull(uniforms, "uniforms");
+        this.diag = diag;
+    }
+
+    // -----------------------------------------------------------------------
+    // Stage metadata, fallback chain, and render-type classification
+    // -----------------------------------------------------------------------
+
+    /**
+     * Returns the immediate parent stage in the OptiFine/Iris fallback chain,
+     * or {@link #STAGE_NONE} for root or unknown stages.
+     *
+     * <p>Follows {@code stage_fallback_name} in {@code packages/core/glsl/pass_graph.blood},
+     * with {@code shadow_water -> shadow_solid -> shadow},
+     * {@code shadow_entities -> shadow}, and
+     * {@code gbuffers_water -> gbuffers_terrain -> gbuffers_textured_lit -> gbuffers_textured -> gbuffers_basic}.
+     */
+    public static int fallbackParent(int stage) {
+        switch (stage) {
+            case STAGE_SHADOW_WATER:
+                return STAGE_SHADOW_SOLID;
+            case STAGE_SHADOW_SOLID:
+            case STAGE_SHADOW_CUTOUT:
+            case STAGE_SHADOW_ENTITIES:
+                return STAGE_SHADOW;
+            case STAGE_GBUFFERS_HAND_WATER:
+                return STAGE_GBUFFERS_WATER;
+            case STAGE_GBUFFERS_WATER:
+            case STAGE_GBUFFERS_DAMAGEDBLOCK:
+            case STAGE_GBUFFERS_BLOCK:
+                return STAGE_GBUFFERS_TERRAIN;
+            case STAGE_GBUFFERS_TERRAIN:
+            case STAGE_GBUFFERS_ITEM:
+            case STAGE_GBUFFERS_ENTITIES:
+            case STAGE_GBUFFERS_WEATHER:
+            case STAGE_GBUFFERS_HAND:
+                return STAGE_GBUFFERS_TEXTURED_LIT;
+            case STAGE_GBUFFERS_TEXTURED_LIT:
+            case STAGE_GBUFFERS_SKYTEXTURED:
+            case STAGE_GBUFFERS_CLOUDS:
+            case STAGE_GBUFFERS_BEACONBEAM:
+            case STAGE_GBUFFERS_ARMOR_GLINT:
+                return STAGE_GBUFFERS_TEXTURED;
+            case STAGE_GBUFFERS_TEXTURED:
+            case STAGE_GBUFFERS_SKYBASIC:
+                return STAGE_GBUFFERS_BASIC;
+            default:
+                return STAGE_NONE;
+        }
+    }
+
+    /**
+     * Resolves the first populated OpenGL program ID ({@code > 0}) along the
+     * OptiFine/Iris fallback chain starting at {@code stage}. Returns {@code 0}
+     * when {@code stagePrograms} is {@code null}, {@code stage} is invalid, or
+     * no program in the chain is populated.
+     */
+    public static int resolveProgramId(int stage, int[] stagePrograms) {
+        int resolvedStage = resolveStageId(stage, stagePrograms);
+        return resolvedStage > STAGE_NONE ? stagePrograms[resolvedStage] : 0;
+    }
+
+    /**
+     * Resolves the canonical {@code STAGE_*} ID providing the program for
+     * {@code stage} via {@link #fallbackParent(int)}, or {@link #STAGE_NONE}
+     * if none is populated ({@code > 0}). Performs zero allocations.
+     */
+    public static int resolveStageId(int stage, int[] stagePrograms) {
+        if (stagePrograms == null || !isValidStage(stage)) {
+            return STAGE_NONE;
+        }
+        int cur = stage;
+        for (int hops = 0; hops < STAGE_TABLE_SIZE; hops++) {
+            if (cur < stagePrograms.length && stagePrograms[cur] > 0) {
+                return cur;
+            }
+            cur = fallbackParent(cur);
+            if (!isValidStage(cur)) {
+                return STAGE_NONE;
+            }
+        }
+        return STAGE_NONE;
+    }
+
+    /** Returns the canonical OptiFine/Iris stage name for {@code stage}. */
+    public static String stageName(int stage) {
+        switch (stage) {
+            case STAGE_NONE: return "none";
+            case STAGE_SHADOW: return "shadow";
+            case STAGE_SHADOW_SOLID: return "shadow_solid";
+            case STAGE_SHADOW_CUTOUT: return "shadow_cutout";
+            case STAGE_SHADOW_WATER: return "shadow_water";
+            case STAGE_SHADOW_ENTITIES: return "shadow_entities";
+            case STAGE_GBUFFERS_BASIC: return "gbuffers_basic";
+            case STAGE_GBUFFERS_SKYBASIC: return "gbuffers_skybasic";
+            case STAGE_GBUFFERS_SKYTEXTURED: return "gbuffers_skytextured";
+            case STAGE_GBUFFERS_CLOUDS: return "gbuffers_clouds";
+            case STAGE_GBUFFERS_TERRAIN: return "gbuffers_terrain";
+            case STAGE_GBUFFERS_DAMAGEDBLOCK: return "gbuffers_damagedblock";
+            case STAGE_GBUFFERS_BLOCK: return "gbuffers_block";
+            case STAGE_GBUFFERS_BEACONBEAM: return "gbuffers_beaconbeam";
+            case STAGE_GBUFFERS_ITEM: return "gbuffers_item";
+            case STAGE_GBUFFERS_ENTITIES: return "gbuffers_entities";
+            case STAGE_GBUFFERS_ARMOR_GLINT: return "gbuffers_armor_glint";
+            case STAGE_GBUFFERS_WEATHER: return "gbuffers_weather";
+            case STAGE_GBUFFERS_HAND: return "gbuffers_hand";
+            case STAGE_GBUFFERS_WATER: return "gbuffers_water";
+            case STAGE_GBUFFERS_HAND_WATER: return "gbuffers_hand_water";
+            case STAGE_GBUFFERS_TEXTURED: return "gbuffers_textured";
+            case STAGE_GBUFFERS_TEXTURED_LIT: return "gbuffers_textured_lit";
+            default: return "unknown";
+        }
+    }
+
+    /** Returns {@code true} when {@code stage} is one of the shadow-pass stages. */
+    public static boolean isShadowStage(int stage) {
+        return stage >= STAGE_SHADOW && stage <= STAGE_SHADOW_ENTITIES;
+    }
+
+    /** Returns {@code true} when {@code stage} is one of the {@code gbuffers_*} stages. */
+    public static boolean isGbufferStage(int stage) {
+        return stage >= STAGE_GBUFFERS_BASIC && stage <= STAGE_GBUFFERS_TEXTURED_LIT;
+    }
+
+    /** Returns {@code true} when {@code stage} is a defined non-empty stage ID. */
+    public static boolean isValidStage(int stage) {
+        return isShadowStage(stage) || isGbufferStage(stage);
+    }
+
+    /**
+     * Returns {@code true} when {@code stage} writes opaque world/entity depth
+     * prior to translucent water/hand rendering (triggering a {@code depthtex1}
+     * snapshot on subsequent entry into a translucent water stage).
+     */
+    public static boolean isOpaqueGbufferStage(int stage) {
+        switch (stage) {
+            case STAGE_GBUFFERS_TERRAIN:
+            case STAGE_GBUFFERS_DAMAGEDBLOCK:
+            case STAGE_GBUFFERS_BLOCK:
+            case STAGE_GBUFFERS_BEACONBEAM:
+            case STAGE_GBUFFERS_ITEM:
+            case STAGE_GBUFFERS_ENTITIES:
+            case STAGE_GBUFFERS_ARMOR_GLINT:
+            case STAGE_GBUFFERS_HAND:
+            case STAGE_GBUFFERS_BASIC:
+            case STAGE_GBUFFERS_TEXTURED:
+            case STAGE_GBUFFERS_TEXTURED_LIT:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    /**
+     * Returns {@code true} for translucent water stages that sample pre-translucent
+     * depth ({@link #STAGE_GBUFFERS_WATER} and {@link #STAGE_GBUFFERS_HAND_WATER}).
+     */
+    public static boolean isTranslucentWaterStage(int stage) {
+        return stage == STAGE_GBUFFERS_WATER || stage == STAGE_GBUFFERS_HAND_WATER;
+    }
+
+    /**
+     * Maps a Minecraft 1.21.1 {@code RenderType} name (for example {@code "solid"},
+     * {@code "entity_cutout_no_cull"}, {@code "beacon_beam"}) or a Minecraft 26.1.2
+     * {@code RenderPipeline} location (for example {@code "minecraft:pipeline/solid"},
+     * {@code "minecraft:pipeline/translucent_terrain"}) to its canonical
+     * {@code STAGE_GBUFFERS_*} constant, or {@link #STAGE_NONE} when unknown or GUI.
+     *
+     * <p>Performs zero heap allocations by scanning index slices with ASCII
+     * case-insensitive matching.
+     */
+    public static int classifyRenderTypeName(String name) {
+        return classifyRenderTypeName(name, false);
+    }
+
+    /**
+     * Maps a Minecraft 1.21.1 {@code RenderType} name or 26.1.2
+     * {@code RenderPipeline} location to its canonical stage constant for either
+     * the G-buffer pass ({@code shadowPass == false}) or the shadow pass
+     * ({@code shadowPass == true}). Performs zero heap allocations.
+     */
+    public static int classifyRenderTypeName(String name, boolean shadowPass) {
+        if (name == null) {
+            return STAGE_NONE;
+        }
+        int start = 0;
+        int end = name.length();
+        while (start < end && name.charAt(start) <= ' ') {
+            start++;
+        }
+        while (end > start && name.charAt(end - 1) <= ' ') {
+            end--;
+        }
+        if (start >= end) {
+            return STAGE_NONE;
+        }
+
+        // Unwrap RenderType.toString() form such as "RenderType[solid:composite(...)]".
+        if (startsWithAscii(name, start, end, "rendertype[")) {
+            start += "rendertype[".length();
+            for (int i = start; i < end; i++) {
+                char c = name.charAt(i);
+                if (c == ':' || c == ',' || c == ']') {
+                    end = i;
+                    break;
+                }
+            }
+        } else {
+            // Strip resource namespace such as "minecraft:" or "modid:".
+            int colon = name.indexOf(':', start);
+            if (colon >= start && colon < end) {
+                start = colon + 1;
+            }
+        }
+
+        // Take trailing path segment (e.g. "pipeline/solid" -> "solid").
+        int slash = name.lastIndexOf('/', end - 1);
+        if (slash >= start && slash < end) {
+            start = slash + 1;
+        }
+
+        // Strip optional "rendertype_" prefix from core shader names.
+        if (startsWithAscii(name, start, end, "rendertype_")) {
+            start += "rendertype_".length();
+        }
+
+        if (start >= end) {
+            return STAGE_NONE;
+        }
+
+        // Exclude 2D GUI/HUD and fullscreen blit pipelines.
+        if (startsWithAscii(name, start, end, "gui")
+                || eqAscii(name, start, end, "vignette")
+                || eqAscii(name, start, end, "crosshair")
+                || startsWithAscii(name, start, end, "blit")) {
+            return STAGE_NONE;
+        }
+
+        // Check glint before entity_ and armor_ so entity_glint/armor_glint map cleanly.
+        if (startsWithAscii(name, start, end, "glint")
+                || startsWithAscii(name, start, end, "entity_glint")
+                || startsWithAscii(name, start, end, "armor_glint")
+                || startsWithAscii(name, start, end, "armor_entity_glint")
+                || eqAscii(name, start, end, "direct_glint")) {
+            return shadowPass ? STAGE_NONE : STAGE_GBUFFERS_ARMOR_GLINT;
+        }
+
+        // Particles before translucent so translucent_particle maps to textured_lit.
+        if (startsWithAscii(name, start, end, "particle")
+                || eqAscii(name, start, end, "opaque_particle")
+                || eqAscii(name, start, end, "translucent_particle")
+                || eqAscii(name, start, end, "textured_lit")) {
+            return shadowPass ? STAGE_NONE : STAGE_GBUFFERS_TEXTURED_LIT;
+        }
+
+        // Hand stages before generic translucent.
+        if (eqAscii(name, start, end, "hand_water")
+                || eqAscii(name, start, end, "translucent_hand")) {
+            return shadowPass ? STAGE_NONE : STAGE_GBUFFERS_HAND_WATER;
+        }
+        if (eqAscii(name, start, end, "hand")) {
+            return shadowPass ? STAGE_NONE : STAGE_GBUFFERS_HAND;
+        }
+
+        // Terrain solid and cutout layers.
+        if (eqAscii(name, start, end, "solid")
+                || eqAscii(name, start, end, "solid_terrain")
+                || eqAscii(name, start, end, "terrain")
+                || eqAscii(name, start, end, "terrain_solid")) {
+            return shadowPass ? STAGE_SHADOW_SOLID : STAGE_GBUFFERS_TERRAIN;
+        }
+        if (eqAscii(name, start, end, "cutout_mipped")
+                || eqAscii(name, start, end, "cutout")
+                || eqAscii(name, start, end, "cutout_terrain")
+                || startsWithAscii(name, start, end, "terrain_cutout")) {
+            return shadowPass ? STAGE_SHADOW_CUTOUT : STAGE_GBUFFERS_TERRAIN;
+        }
+
+        // Translucent terrain / water / tripwire.
+        if (eqAscii(name, start, end, "translucent")
+                || eqAscii(name, start, end, "translucent_terrain")
+                || eqAscii(name, start, end, "translucent_moving_block")
+                || eqAscii(name, start, end, "tripwire")
+                || eqAscii(name, start, end, "tripwire_terrain")
+                || eqAscii(name, start, end, "water")
+                || eqAscii(name, start, end, "translucent_water")) {
+            return shadowPass ? STAGE_SHADOW_WATER : STAGE_GBUFFERS_WATER;
+        }
+
+        // Block breaking overlay.
+        if (eqAscii(name, start, end, "crumbling")
+                || eqAscii(name, start, end, "damagedblock")
+                || eqAscii(name, start, end, "damaged_block")
+                || eqAscii(name, start, end, "block_breaking")) {
+            return shadowPass ? STAGE_SHADOW_CUTOUT : STAGE_GBUFFERS_DAMAGEDBLOCK;
+        }
+
+        // Beacon beam.
+        if (startsWithAscii(name, start, end, "beacon_beam")
+                || eqAscii(name, start, end, "beaconbeam")) {
+            return shadowPass ? STAGE_NONE : STAGE_GBUFFERS_BEACONBEAM;
+        }
+
+        // Weather (rain and snow).
+        if (startsWithAscii(name, start, end, "weather")
+                || eqAscii(name, start, end, "rain")
+                || eqAscii(name, start, end, "snow")) {
+            return shadowPass ? STAGE_NONE : STAGE_GBUFFERS_WEATHER;
+        }
+
+        // Clouds.
+        if (startsWithAscii(name, start, end, "clouds")
+                || eqAscii(name, start, end, "flat_clouds")
+                || eqAscii(name, start, end, "fancy_clouds")) {
+            return shadowPass ? STAGE_NONE : STAGE_GBUFFERS_CLOUDS;
+        }
+
+        // Items.
+        if (eqAscii(name, start, end, "item")
+                || eqAscii(name, start, end, "items")
+                || startsWithAscii(name, start, end, "item_entity")) {
+            return shadowPass ? STAGE_SHADOW_ENTITIES : STAGE_GBUFFERS_ITEM;
+        }
+
+        // Entities, armor, eyes, energy swirls, and leashes.
+        if (eqAscii(name, start, end, "entity_solid")
+                || startsWithAscii(name, start, end, "entity_solid_")
+                || startsWithAscii(name, start, end, "entity_cutout")
+                || startsWithAscii(name, start, end, "entity_smooth_cutout")
+                || startsWithAscii(name, start, end, "entity_translucent")
+                || eqAscii(name, start, end, "entity_no_outline")
+                || eqAscii(name, start, end, "entity_decal")
+                || eqAscii(name, start, end, "entity_shadow")
+                || eqAscii(name, start, end, "entity_alpha")
+                || eqAscii(name, start, end, "entities")
+                || startsWithAscii(name, start, end, "armor_cutout")
+                || startsWithAscii(name, start, end, "armor_decal")
+                || eqAscii(name, start, end, "armor_translucent")
+                || eqAscii(name, start, end, "eyes")
+                || eqAscii(name, start, end, "energy_swirl")
+                || eqAscii(name, start, end, "breeze_wind")
+                || eqAscii(name, start, end, "dragon_explosion_alpha")
+                || eqAscii(name, start, end, "leash")) {
+            return shadowPass ? STAGE_SHADOW_ENTITIES : STAGE_GBUFFERS_ENTITIES;
+        }
+
+        // Block entities and portal surfaces.
+        if (eqAscii(name, start, end, "block")
+                || startsWithAscii(name, start, end, "block_entity")
+                || eqAscii(name, start, end, "end_portal")
+                || eqAscii(name, start, end, "end_gateway")
+                || eqAscii(name, start, end, "end_cube")
+                || startsWithAscii(name, start, end, "banner")
+                || startsWithAscii(name, start, end, "sign")
+                || eqAscii(name, start, end, "chest")
+                || eqAscii(name, start, end, "bed")
+                || eqAscii(name, start, end, "shulker_box")
+                || eqAscii(name, start, end, "conduit")
+                || eqAscii(name, start, end, "bell")
+                || eqAscii(name, start, end, "decorated_pot")
+                || eqAscii(name, start, end, "skull")) {
+            return shadowPass ? STAGE_SHADOW_SOLID : STAGE_GBUFFERS_BLOCK;
+        }
+
+        // Sky (untextured and textured).
+        if (eqAscii(name, start, end, "sky")
+                || eqAscii(name, start, end, "skybasic")
+                || eqAscii(name, start, end, "sky_basic")
+                || eqAscii(name, start, end, "stars")
+                || eqAscii(name, start, end, "sunrise_sunset")
+                || eqAscii(name, start, end, "end_flash")
+                || eqAscii(name, start, end, "dark_sky")) {
+            return shadowPass ? STAGE_NONE : STAGE_GBUFFERS_SKYBASIC;
+        }
+        if (eqAscii(name, start, end, "skytextured")
+                || eqAscii(name, start, end, "sky_textured")
+                || eqAscii(name, start, end, "celestial")
+                || eqAscii(name, start, end, "end_sky")
+                || eqAscii(name, start, end, "sun")
+                || eqAscii(name, start, end, "moon")) {
+            return shadowPass ? STAGE_NONE : STAGE_GBUFFERS_SKYTEXTURED;
+        }
+
+        // In-world text (signs, nameplates, display entities).
+        if (eqAscii(name, start, end, "text")
+                || startsWithAscii(name, start, end, "text_")) {
+            return shadowPass ? STAGE_NONE : STAGE_GBUFFERS_TEXTURED_LIT;
+        }
+
+        // Textured unlit geometry.
+        if (eqAscii(name, start, end, "textured")
+                || eqAscii(name, start, end, "world_border")
+                || eqAscii(name, start, end, "worldborder")) {
+            return shadowPass ? STAGE_NONE : STAGE_GBUFFERS_TEXTURED;
+        }
+
+        // Basic untextured geometry (lines, outlines, lightning, water mask, debug).
+        if (eqAscii(name, start, end, "basic")
+                || eqAscii(name, start, end, "lines")
+                || eqAscii(name, start, end, "line_strip")
+                || eqAscii(name, start, end, "secondary_block_outline")
+                || eqAscii(name, start, end, "outline")
+                || eqAscii(name, start, end, "lightning")
+                || startsWithAscii(name, start, end, "dragon_rays")
+                || eqAscii(name, start, end, "water_mask")
+                || startsWithAscii(name, start, end, "debug_")) {
+            return shadowPass ? STAGE_NONE : STAGE_GBUFFERS_BASIC;
+        }
+
+        return STAGE_NONE;
+    }
+
+    // -----------------------------------------------------------------------
+    // Configuration and accessors
+    // -----------------------------------------------------------------------
+
+    /** Returns whether the bridge is currently enabled. */
+    public boolean isEnabled() {
+        return enabled;
+    }
+
+    /**
+     * Enables or disables the bridge. When disabled, every frame, shadow, and
+     * stage hook exits immediately on a single {@code volatile} read with zero
+     * OpenGL calls and zero allocations.
+     */
+    public void setEnabled(boolean enabled) {
+        this.enabled = enabled;
+        if (!enabled) {
+            inFrame = false;
+            inShadowPass = false;
+            currentStage = STAGE_NONE;
+            currentProgram = 0;
+            sawOpaqueStageThisFrame = false;
+            depthtex1CopiedThisFrame = false;
+            hasSavedFrameViewport = false;
+            hasSavedShadowViewport = false;
+            activeGbufferFbo = 0;
+        }
+    }
+
+    /** Returns the reusable per-frame uniform snapshot owned by this bridge. */
+    public ShaderFrameUniforms getUniforms() {
+        return uniforms;
+    }
+
+    /** Configures G-buffer, {@code depthtex1}, and shadow FBO handles plus shadow resolution. */
+    public void configureFramebuffers(int gbufferFbo, int depthtex1Fbo, int shadowFbo, int shadowResolution) {
+        if (gbufferFbo < 0 || depthtex1Fbo < 0 || shadowFbo < 0) {
+            throw new IllegalArgumentException("Framebuffer IDs must be non-negative");
+        }
+        setShadowResolution(shadowResolution);
+        this.gbufferFbo = gbufferFbo;
+        this.depthtex1Fbo = depthtex1Fbo;
+        this.shadowFbo = shadowFbo;
+    }
+
+    /** Sets the MRT G-buffer framebuffer handle ({@code 0} renders into the host FBO). */
+    public void setGbufferFbo(int gbufferFbo) {
+        if (gbufferFbo < 0) {
+            throw new IllegalArgumentException("gbufferFbo must be non-negative: " + gbufferFbo);
+        }
+        this.gbufferFbo = gbufferFbo;
+    }
+
+    /** Sets the framebuffer owning the {@code depthtex1} pre-translucent depth attachment. */
+    public void setDepthtex1Fbo(int depthtex1Fbo) {
+        if (depthtex1Fbo < 0) {
+            throw new IllegalArgumentException("depthtex1Fbo must be non-negative: " + depthtex1Fbo);
+        }
+        this.depthtex1Fbo = depthtex1Fbo;
+    }
+
+    /** Sets the shadow pass framebuffer handle ({@code 0} disables shadow binding). */
+    public void setShadowFbo(int shadowFbo) {
+        if (shadowFbo < 0) {
+            throw new IllegalArgumentException("shadowFbo must be non-negative: " + shadowFbo);
+        }
+        this.shadowFbo = shadowFbo;
+    }
+
+    /** Sets the square shadow map resolution in texels (typically 1024, 2048, or 4096). */
+    public void setShadowResolution(int shadowResolution) {
+        if (shadowResolution <= 0 || shadowResolution > MAX_SHADOW_RESOLUTION) {
+            throw new IllegalArgumentException(
+                    "shadowResolution must be in [1, " + MAX_SHADOW_RESOLUTION + "]: " + shadowResolution);
+        }
+        this.shadowResolution = shadowResolution;
+    }
+
+    /** Returns the configured shadow map resolution in texels. */
+    public int getShadowResolution() {
+        return shadowResolution;
+    }
+
+    /** Configures shadow projection parameters used by {@link #beginShadowPass()}. */
+    public void configureShadow(float sunPathRotationDeg, float shadowDistance, float shadowIntervalSize) {
+        this.sunPathRotationDeg = Float.isFinite(sunPathRotationDeg) ? sunPathRotationDeg : 0.0f;
+        this.shadowDistance = (Float.isFinite(shadowDistance) && shadowDistance > 0.0f)
+                ? shadowDistance
+                : DEFAULT_SHADOW_DISTANCE;
+        this.shadowIntervalSize = (Float.isFinite(shadowIntervalSize) && shadowIntervalSize >= 0.0f)
+                ? shadowIntervalSize
+                : DEFAULT_SHADOW_INTERVAL_SIZE;
+    }
+
+    /** Controls whether {@link #beginShadowPass()} recomputes shadow matrices automatically. */
+    public void setAutoComputeShadowMatrices(boolean autoCompute) {
+        this.autoComputeShadowMatrices = autoCompute;
+    }
+
+    /** Sets the fallback viewport dimensions used when {@link GlCallbacks#getViewport(int[])} returns {@code false}. */
+    public void setViewportSize(int width, int height) {
+        if (width <= 0 || height <= 0) {
+            throw new IllegalArgumentException("Viewport dimensions must be positive: " + width + "x" + height);
+        }
+        this.viewportWidth = width;
+        this.viewportHeight = height;
+        this.uniforms.setViewport(width, height);
+    }
+
+    /** Assigns an OpenGL program ID ({@code 0} clears) to a canonical {@code STAGE_*}. */
+    public void setStageProgram(int stage, int programId) {
+        if (!isValidStage(stage)) {
+            throw new IllegalArgumentException("Invalid stage ID: " + stage);
+        }
+        if (programId < 0) {
+            throw new IllegalArgumentException("programId must be non-negative: " + programId);
+        }
+        this.stagePrograms[stage] = programId;
+    }
+
+    /** Replaces the entire stage-to-program table (or clears all entries when {@code null}). */
+    public void setStagePrograms(int[] programs) {
+        Arrays.fill(this.stagePrograms, 0);
+        if (programs == null) {
+            return;
+        }
+        int limit = Math.min(programs.length, STAGE_TABLE_SIZE);
+        for (int i = 1; i < limit; i++) {
+            int p = programs[i];
+            if (p < 0) {
+                throw new IllegalArgumentException("programId at stage " + i + " must be non-negative: " + p);
+            }
+            if (isValidStage(i)) {
+                this.stagePrograms[i] = p;
+            }
+        }
+    }
+
+    /** Clears all registered stage programs. */
+    public void clearStagePrograms() {
+        Arrays.fill(this.stagePrograms, 0);
+    }
+
+    /** Resolves the effective program ID for {@code stage} using the current stage table. */
+    public int getResolvedProgramId(int stage) {
+        return resolveProgramId(stage, this.stagePrograms);
+    }
+
+    /** Sets optional MRT {@code glDrawBuffers} attachment enums for a canonical stage. */
+    public void setStageDrawBuffers(int stage, int[] buffers) {
+        if (!isValidStage(stage)) {
+            throw new IllegalArgumentException("Invalid stage ID: " + stage);
+        }
+        this.stageDrawBuffers[stage] = copyDrawBuffers(buffers);
+    }
+
+    /** Sets optional default MRT {@code glDrawBuffers} bound on {@link #beginFrame()}. */
+    public void setDefaultDrawBuffers(int[] buffers) {
+        this.defaultDrawBuffers = copyDrawBuffers(buffers);
+    }
+
+    /** Returns {@code true} between {@link #beginFrame()} and {@link #endFrame()}. */
+    public boolean isInFrame() {
+        return inFrame;
+    }
+
+    /** Returns {@code true} between {@link #beginShadowPass()} and {@link #endShadowPass()}. */
+    public boolean isInShadowPass() {
+        return inShadowPass;
+    }
+
+    /** Returns the currently active {@code STAGE_*} ID, or {@link #STAGE_NONE}. */
+    public int getCurrentStage() {
+        return currentStage;
+    }
+
+    /** Returns {@code true} if {@code depthtex0 -> depthtex1} was copied during the current frame. */
+    public boolean isDepthtex1CopiedThisFrame() {
+        return depthtex1CopiedThisFrame;
+    }
+
+    /** Returns the cumulative number of {@code depthtex1} depth blits issued by this bridge. */
+    public long getDepthtex1CopyCount() {
+        return depthtex1CopyCount;
+    }
+
+    // -----------------------------------------------------------------------
+    // Stage transition state machine
+    // -----------------------------------------------------------------------
+
+    /**
+     * Begins a shader-wrapped frame, saving the host framebuffer, program, and
+     * viewport, binding {@code gbufferFbo} when configured, and resetting
+     * per-frame stage and {@code depthtex1} flags.
+     */
+    public void beginFrame() {
+        if (!enabled) {
+            return;
+        }
+        if (inFrame) {
+            logWarn(diag, "GBUFFER_FRAME_REENTRANT", "beginFrame called while already inside a frame");
+            return;
+        }
+        inFrame = true;
+        inShadowPass = false;
+        currentStage = STAGE_NONE;
+        sawOpaqueStageThisFrame = false;
+        depthtex1CopiedThisFrame = false;
+
+        savedFrameFbo = gl.getBoundFramebuffer();
+        savedFrameProgram = gl.getBoundProgram();
+        currentProgram = savedFrameProgram;
+
+        if (gl.getViewport(savedFrameViewport)) {
+            if (savedFrameViewport[2] > 0 && savedFrameViewport[3] > 0) {
+                viewportWidth = savedFrameViewport[2];
+                viewportHeight = savedFrameViewport[3];
+            }
+        } else {
+            savedFrameViewport[0] = 0;
+            savedFrameViewport[1] = 0;
+            savedFrameViewport[2] = viewportWidth;
+            savedFrameViewport[3] = viewportHeight;
+        }
+        hasSavedFrameViewport = true;
+        uniforms.setViewport(viewportWidth, viewportHeight);
+
+        activeGbufferFbo = gbufferFbo > 0 ? gbufferFbo : savedFrameFbo;
+        if (gbufferFbo > 0 && gbufferFbo != savedFrameFbo) {
+            gl.bindFramebuffer(GL_FRAMEBUFFER, gbufferFbo);
+        }
+        if (defaultDrawBuffers != null && gbufferFbo > 0) {
+            gl.drawBuffers(defaultDrawBuffers);
+        }
+    }
+
+    /**
+     * Advances {@link #getUniforms()} smoothing and timers by {@code frameTimeSec}
+     * and begins the frame. Immediately returns with zero GL calls when disabled.
+     */
+    public void beginFrame(float frameTimeSec) {
+        if (!enabled) {
+            return;
+        }
+        uniforms.advanceFrame(frameTimeSec);
+        beginFrame();
+    }
+
+    /**
+     * Enters the shadow pass: saves the currently bound FBO, program, and
+     * viewport, computes {@code shadowModelView} and {@code shadowProjection}
+     * (when auto-compute is enabled), binds {@code shadowFbo}, sets the square
+     * shadow viewport, and activates the {@link #STAGE_SHADOW} program if present.
+     *
+     * <p>Always pair with {@link #endShadowPass()} inside a {@code try/finally}
+     * block so host FBO, viewport, and program are restored even if an exception
+     * is thrown during rendering or midway through setup.
+     *
+     * @return {@code true} when the shadow pass was entered; {@code false} when
+     *         disabled, already active, or {@code shadowFbo} is not configured.
+     */
+    public boolean beginShadowPass() {
+        if (!enabled) {
+            return false;
+        }
+        if (inShadowPass) {
+            logWarn(diag, "GBUFFER_SHADOW_REENTRANT", "beginShadowPass called while already in shadow pass");
+            return false;
+        }
+        if (shadowFbo <= 0) {
+            logWarn(diag, "GBUFFER_SHADOW_NO_FBO", "beginShadowPass skipped: shadowFbo is not configured");
+            return false;
+        }
+
+        savedShadowFbo = gl.getBoundFramebuffer();
+        savedShadowProgram = gl.getBoundProgram();
+        currentProgram = savedShadowProgram;
+        if (!gl.getViewport(savedShadowViewport)) {
+            if (hasSavedFrameViewport) {
+                savedShadowViewport[0] = savedFrameViewport[0];
+                savedShadowViewport[1] = savedFrameViewport[1];
+                savedShadowViewport[2] = savedFrameViewport[2];
+                savedShadowViewport[3] = savedFrameViewport[3];
+            } else {
+                savedShadowViewport[0] = 0;
+                savedShadowViewport[1] = 0;
+                savedShadowViewport[2] = viewportWidth;
+                savedShadowViewport[3] = viewportHeight;
+            }
+        }
+        hasSavedShadowViewport = true;
+
+        if (autoComputeShadowMatrices) {
+            uniforms.computeShadowMatrices(
+                    uniforms.sunAngle, sunPathRotationDeg, shadowDistance, shadowIntervalSize);
+        }
+
+        // Mark active before mutating GL state so a try/finally endShadowPass always restores.
+        inShadowPass = true;
+        gl.bindFramebuffer(GL_FRAMEBUFFER, shadowFbo);
+        gl.viewport(0, 0, shadowResolution, shadowResolution);
+        int shadowProg = resolveProgramId(STAGE_SHADOW, stagePrograms);
+        if (shadowProg > 0) {
+            gl.useProgram(shadowProg);
+            currentProgram = shadowProg;
+        }
+        int[] shadowBufs = stageDrawBuffers[STAGE_SHADOW];
+        if (shadowBufs != null) {
+            gl.drawBuffers(shadowBufs);
+        }
+        currentStage = STAGE_SHADOW;
+        return true;
+    }
+
+    /**
+     * Exits the shadow pass and restores the FBO, viewport, and program saved by
+     * {@link #beginShadowPass()}. Safe to call in {@code finally} blocks and a
+     * no-op when disabled or when no shadow pass is active.
+     */
+    public void endShadowPass() {
+        if (!enabled || !inShadowPass) {
+            return;
+        }
+        Throwable firstError = null;
+        try {
+            gl.bindFramebuffer(GL_FRAMEBUFFER, savedShadowFbo);
+        } catch (Throwable t) {
+            firstError = recordRestoreFailure("endShadowPass.bindFramebuffer", firstError, t);
+        }
+        if (hasSavedShadowViewport) {
+            try {
+                gl.viewport(
+                        savedShadowViewport[0],
+                        savedShadowViewport[1],
+                        savedShadowViewport[2],
+                        savedShadowViewport[3]);
+            } catch (Throwable t) {
+                firstError = recordRestoreFailure("endShadowPass.viewport", firstError, t);
+            }
+        }
+        try {
+            gl.useProgram(savedShadowProgram);
+            currentProgram = savedShadowProgram;
+        } catch (Throwable t) {
+            firstError = recordRestoreFailure("endShadowPass.useProgram", firstError, t);
+        } finally {
+            currentStage = STAGE_NONE;
+            inShadowPass = false;
+            hasSavedShadowViewport = false;
+        }
+        rethrowIfPresent(firstError);
+    }
+
+    /**
+     * Enters a canonical shader stage, resolving its program through the OptiFine
+     * fallback chain and binding any configured MRT draw buffers.
+     *
+     * <p>When transitioning from any opaque G-buffer stage into
+     * {@link #STAGE_GBUFFERS_WATER} or {@link #STAGE_GBUFFERS_HAND_WATER}, copies
+     * {@code depthtex0 -> depthtex1} at most once per frame before activating the
+     * translucent shader program.
+     *
+     * @return the resolved OpenGL program ID ({@code > 0}), or {@code 0} when
+     *         disabled, invalid, or unresolved.
+     */
+    public int beginStage(int stage) {
+        if (!enabled) {
+            return 0;
+        }
+        if (!isValidStage(stage)) {
+            logWarn(diag, "GBUFFER_STAGE_INVALID", "beginStage ignored invalid stage ID: " + stage);
+            return 0;
+        }
+
+        if (!inShadowPass
+                && isTranslucentWaterStage(stage)
+                && sawOpaqueStageThisFrame
+                && !depthtex1CopiedThisFrame
+                && depthtex1Fbo > 0) {
+            int srcFbo = inFrame ? activeGbufferFbo : (gbufferFbo > 0 ? gbufferFbo : gl.getBoundFramebuffer());
+            if (srcFbo != depthtex1Fbo && viewportWidth > 0 && viewportHeight > 0) {
+                depthtex1CopiedThisFrame = true;
+                gl.blitDepth(srcFbo, depthtex1Fbo, viewportWidth, viewportHeight, viewportWidth, viewportHeight);
+                depthtex1CopyCount++;
+            }
+        }
+
+        if (currentStage == STAGE_NONE) {
+            if (inShadowPass) {
+                savedStageProgram = savedShadowProgram;
+            } else if (inFrame) {
+                savedStageProgram = savedFrameProgram;
+            } else {
+                savedStageProgram = gl.getBoundProgram();
+                currentProgram = savedStageProgram;
+            }
+        }
+
+        int resolvedStage = resolveStageId(stage, stagePrograms);
+        int prog = resolvedStage > STAGE_NONE ? stagePrograms[resolvedStage] : 0;
+        if (prog > 0 && prog != currentProgram) {
+            gl.useProgram(prog);
+            currentProgram = prog;
+        }
+
+        int[] bufs = stageDrawBuffers[stage];
+        if (bufs == null && resolvedStage > STAGE_NONE) {
+            bufs = stageDrawBuffers[resolvedStage];
+        }
+        if (bufs != null) {
+            gl.drawBuffers(bufs);
+        }
+
+        currentStage = stage;
+        if (!inShadowPass && isOpaqueGbufferStage(stage)) {
+            sawOpaqueStageThisFrame = true;
+        }
+        return prog;
+    }
+
+    /**
+     * Exits the active stage and restores the program that was active before the
+     * stage began (or the root {@link #STAGE_SHADOW} program when leaving a shadow
+     * sub-stage). Does not exit an active shadow pass.
+     */
+    public void endStage() {
+        if (!enabled || currentStage == STAGE_NONE) {
+            return;
+        }
+        if (inShadowPass) {
+            if (currentStage == STAGE_SHADOW) {
+                return;
+            }
+            int shadowRoot = resolveProgramId(STAGE_SHADOW, stagePrograms);
+            int targetProg = shadowRoot > 0 ? shadowRoot : savedShadowProgram;
+            if (targetProg != currentProgram) {
+                gl.useProgram(targetProg);
+                currentProgram = targetProg;
+            }
+            currentStage = STAGE_SHADOW;
+            return;
+        }
+        if (savedStageProgram != currentProgram) {
+            gl.useProgram(savedStageProgram);
+            currentProgram = savedStageProgram;
+        }
+        currentStage = STAGE_NONE;
+    }
+
+    /**
+     * Ends the active shader frame, closing any unclosed shadow pass or stage,
+     * restoring the original host framebuffer, program, and viewport, and
+     * rotating current matrices and camera position into previous-frame slots.
+     */
+    public void endFrame() {
+        if (!enabled || !inFrame) {
+            return;
+        }
+        Throwable firstError = null;
+        if (inShadowPass) {
+            try {
+                endShadowPass();
+            } catch (Throwable t) {
+                firstError = recordRestoreFailure("endFrame.endShadowPass", firstError, t);
+            }
+        }
+        if (currentStage != STAGE_NONE) {
+            try {
+                endStage();
+            } catch (Throwable t) {
+                firstError = recordRestoreFailure("endFrame.endStage", firstError, t);
+            }
+        }
+        try {
+            gl.useProgram(savedFrameProgram);
+            currentProgram = savedFrameProgram;
+        } catch (Throwable t) {
+            firstError = recordRestoreFailure("endFrame.useProgram", firstError, t);
+        }
+        if (gbufferFbo > 0 || activeGbufferFbo != savedFrameFbo) {
+            try {
+                gl.bindFramebuffer(GL_FRAMEBUFFER, savedFrameFbo);
+            } catch (Throwable t) {
+                firstError = recordRestoreFailure("endFrame.bindFramebuffer", firstError, t);
+            }
+        }
+        if (hasSavedFrameViewport) {
+            try {
+                gl.viewport(
+                        savedFrameViewport[0],
+                        savedFrameViewport[1],
+                        savedFrameViewport[2],
+                        savedFrameViewport[3]);
+            } catch (Throwable t) {
+                firstError = recordRestoreFailure("endFrame.viewport", firstError, t);
+            }
+        }
+        uniforms.rotatePrevious();
+        inFrame = false;
+        currentStage = STAGE_NONE;
+        activeGbufferFbo = 0;
+        hasSavedFrameViewport = false;
+        rethrowIfPresent(firstError);
+    }
+
+    private Throwable recordRestoreFailure(String site, Throwable firstError, Throwable t) {
+        if (t instanceof VirtualMachineError) {
+            throw (VirtualMachineError) t;
+        }
+        logWarn(diag, "GBUFFER_RESTORE_FAILED", site + " failed: " + t);
+        return firstError != null ? firstError : t;
+    }
+
+    private static void rethrowIfPresent(Throwable t) {
+        if (t == null) {
+            return;
+        }
+        if (t instanceof Error) {
+            throw (Error) t;
+        }
+        if (t instanceof RuntimeException) {
+            throw (RuntimeException) t;
+        }
+        throw new IllegalStateException("Unexpected GL callback failure", t);
+    }
+
+    // -----------------------------------------------------------------------
+    // 4x4 column-major matrix math
+    // -----------------------------------------------------------------------
+
+    /** Writes the 4x4 identity matrix into column-major {@code dst[0..15]}. */
+    public static void setIdentity4x4(float[] dst) {
+        validateMatrix(dst, "dst");
+        Arrays.fill(dst, 0.0f);
+        dst[0] = 1.0f;
+        dst[5] = 1.0f;
+        dst[10] = 1.0f;
+        dst[15] = 1.0f;
+    }
+
+    /**
+     * Multiplies column-major 4x4 matrices {@code dst = a * b}. Safe when
+     * {@code dst} aliases {@code a} or {@code b}.
+     */
+    public static void multiply4x4(float[] a, float[] b, float[] dst) {
+        validateMatrix(a, "a");
+        validateMatrix(b, "b");
+        validateMatrix(dst, "dst");
+        float a00 = a[0]; float a01 = a[4]; float a02 = a[8]; float a03 = a[12];
+        float a10 = a[1]; float a11 = a[5]; float a12 = a[9]; float a13 = a[13];
+        float a20 = a[2]; float a21 = a[6]; float a22 = a[10]; float a23 = a[14];
+        float a30 = a[3]; float a31 = a[7]; float a32 = a[11]; float a33 = a[15];
+        for (int col = 0; col < 4; col++) {
+            int o = col * 4;
+            float b0 = b[o];
+            float b1 = b[o + 1];
+            float b2 = b[o + 2];
+            float b3 = b[o + 3];
+            dst[o] = a00 * b0 + a01 * b1 + a02 * b2 + a03 * b3;
+            dst[o + 1] = a10 * b0 + a11 * b1 + a12 * b2 + a13 * b3;
+            dst[o + 2] = a20 * b0 + a21 * b1 + a22 * b2 + a23 * b3;
+            dst[o + 3] = a30 * b0 + a31 * b1 + a32 * b2 + a33 * b3;
+        }
+    }
+
+    /**
+     * Computes the Gauss-Jordan inverse of column-major 4x4 matrix {@code src}
+     * using partial pivoting in {@code double} precision, matching
+     * {@code math.m4_invert} in {@code packages/core/math/mat.blood}.
+     *
+     * <p>Safe when {@code src == dst}. On singular, severely ill-conditioned,
+     * overflowing, or non-finite input, writes the identity matrix to {@code dst}
+     * and returns {@code false}.
+     */
+    public static boolean invert4x4(float[] src, float[] dst) {
+        return invert4x4(src, dst, STATIC_INVERT_SCRATCH.get());
+    }
+
+    /**
+     * Zero-allocation variant of {@link #invert4x4(float[], float[])} using a
+     * caller-supplied scratch array of length at least 32.
+     */
+    public static boolean invert4x4(float[] src, float[] dst, double[] scratch32) {
+        validateMatrix(src, "src");
+        validateMatrix(dst, "dst");
+        if (scratch32 == null || scratch32.length < 32) {
+            throw new IllegalArgumentException("scratch32 must have length >= 32");
+        }
+        double scale = 0.0;
+        for (int i = 0; i < 16; i++) {
+            double v = Math.abs(src[i]);
+            if (!Double.isFinite(v)) {
+                setIdentity4x4(dst);
+                return false;
+            }
+            if (v > scale) {
+                scale = v;
+            }
+        }
+        if (!(scale > 0.0)) {
+            setIdentity4x4(dst);
+            return false;
+        }
+        double eps = scale * 1.0e-12;
+        for (int r = 0; r < 4; r++) {
+            int row = r * 8;
+            for (int c = 0; c < 4; c++) {
+                scratch32[row + c] = src[c * 4 + r];
+                scratch32[row + 4 + c] = (r == c) ? 1.0 : 0.0;
+            }
+        }
+        for (int col = 0; col < 4; col++) {
+            int piv = col;
+            double best = Math.abs(scratch32[col * 8 + col]);
+            for (int r = col + 1; r < 4; r++) {
+                double v = Math.abs(scratch32[r * 8 + col]);
+                if (v > best) {
+                    best = v;
+                    piv = r;
+                }
+            }
+            if (!(best > eps)) {
+                setIdentity4x4(dst);
+                return false;
+            }
+            if (piv != col) {
+                int rA = col * 8;
+                int rB = piv * 8;
+                for (int c = 0; c < 8; c++) {
+                    double tmp = scratch32[rA + c];
+                    scratch32[rA + c] = scratch32[rB + c];
+                    scratch32[rB + c] = tmp;
+                }
+            }
+            int pivRow = col * 8;
+            double invDiag = 1.0 / scratch32[pivRow + col];
+            for (int c = 0; c < 8; c++) {
+                scratch32[pivRow + c] *= invDiag;
+            }
+            for (int r = 0; r < 4; r++) {
+                if (r != col) {
+                    int row = r * 8;
+                    double factor = scratch32[row + col];
+                    if (factor != 0.0) {
+                        for (int c = 0; c < 8; c++) {
+                            scratch32[row + c] -= factor * scratch32[pivRow + c];
+                        }
+                    }
+                }
+            }
+        }
+        for (int r = 0; r < 4; r++) {
+            for (int c = 0; c < 4; c++) {
+                double sum = 0.0;
+                for (int k = 0; k < 4; k++) {
+                    sum += (double) src[k * 4 + r] * scratch32[k * 8 + 4 + c];
+                }
+                double want = (r == c) ? 1.0 : 0.0;
+                if (!(Math.abs(sum - want) <= 1.0e-2)) {
+                    setIdentity4x4(dst);
+                    return false;
+                }
+            }
+        }
+        for (int r = 0; r < 4; r++) {
+            for (int c = 0; c < 4; c++) {
+                double v = scratch32[r * 8 + 4 + c];
+                if (!Double.isFinite(v) || Math.abs(v) > Float.MAX_VALUE) {
+                    setIdentity4x4(dst);
+                    return false;
+                }
+            }
+        }
+        for (int r = 0; r < 4; r++) {
+            for (int c = 0; c < 4; c++) {
+                dst[c * 4 + r] = (float) scratch32[r * 8 + 4 + c];
+            }
+        }
+        return true;
+    }
+
+    // -----------------------------------------------------------------------
+    // ShaderFrameUniforms (zero-allocation per-frame uniform snapshot)
+    // -----------------------------------------------------------------------
+
+    /**
+     * Reusable per-frame shaderpack uniform snapshot performing zero heap
+     * allocations on steady-state updates and serialization.
+     *
+     * <p>Binary layout of {@link #serializeToLittleEndian(byte[], int)}
+     * ({@value #SERIALIZED_BYTES} bytes, 16-byte aligned):
+     * <ol>
+     *   <li>{@code 0..16}: compact header ({@code u32 magic = "MSFU"},
+     *       {@code u16 version = 1}, {@code u16 fieldCount = 53},
+     *       {@code u32 totalBytes = 992}, {@code u32 flags}).</li>
+     *   <li>{@code 16..912}: exact 896-byte {@code std140} {@code StdUniformFrame}
+     *       block matching {@code pack_std_uniform_frame_std140} in
+     *       {@code packages/engine/gpu/pass_graph_rt.blood} and the canonical
+     *       uniform IDs in {@code packages/core/glsl/uniforms.blood}.</li>
+     *   <li>{@code 912..992}: 80-byte extended block holding full-precision
+     *       {@code f64[3]} {@code cameraPosition} and
+     *       {@code previousCameraPosition}, {@code screenBrightness} (id 40),
+     *       {@code heldItemId} (id 42), {@code heldBlockLightValue} (id 43),
+     *       {@code heldItemId2} (id 44), {@code heldBlockLightValue2} (id 45),
+     *       {@code moonPhase} (id 8), {@code dimensionId}, and 4-byte zero pad.</li>
+     * </ol>
+     */
+    public static final class ShaderFrameUniforms {
+
+        /** Magic word {@code "MSFU"} written at offset 0 (little-endian). */
+        public static final int UNIFORMS_MAGIC = 0x4D534655;
+        /** Wire format version written at offset 4. */
+        public static final int UNIFORMS_VERSION = 1;
+        /** Number of serialized uniform fields (44 {@code std140} + 9 extended). */
+        public static final int UNIFORMS_FIELD_COUNT = 53;
+        /** Header flag bit 0 indicating previous-frame matrices are initialized. */
+        public static final int FLAG_HAS_PREVIOUS = 1;
+
+        /** Compact header byte size. */
+        public static final int HEADER_BYTES = 16;
+        /** Embedded {@code std140} {@code StdUniformFrame} byte size. */
+        public static final int STD_UBO_BYTES = 896;
+        /** Extended block byte size (double camera coords and remaining scalars). */
+        public static final int EXT_BYTES = 80;
+        /** Total serialized byte size ({@code 16 + 896 + 80 = 992}, 16-byte aligned). */
+        public static final int SERIALIZED_BYTES = HEADER_BYTES + STD_UBO_BYTES + EXT_BYTES;
+
+        /** Header {@code u32 magic} offset. */
+        public static final int OFF_MAGIC = 0;
+        /** Header {@code u16 version} offset. */
+        public static final int OFF_VERSION = 4;
+        /** Header {@code u16 fieldCount} offset. */
+        public static final int OFF_FIELD_COUNT = 6;
+        /** Header {@code u32 totalBytes} offset. */
+        public static final int OFF_TOTAL_BYTES = 8;
+        /** Header {@code u32 flags} offset. */
+        public static final int OFF_FLAGS = 12;
+
+        /** Base offset of the embedded 896-byte {@code StdUniformFrame} block. */
+        public static final int OFF_STD_UBO = HEADER_BYTES;
+
+        // Exact StdUniformFrame std140 offsets relative to OFF_STD_UBO (matching pass_graph_rt.blood).
+        public static final int STD_OFF_GBUFFER_MODEL_VIEW = 0;
+        public static final int STD_OFF_GBUFFER_MODEL_VIEW_INV = 64;
+        public static final int STD_OFF_GBUFFER_PROJECTION = 128;
+        public static final int STD_OFF_GBUFFER_PROJECTION_INV = 192;
+        public static final int STD_OFF_GBUFFER_PREV_MODEL_VIEW = 256;
+        public static final int STD_OFF_GBUFFER_PREV_PROJECTION = 320;
+        public static final int STD_OFF_SHADOW_MODEL_VIEW = 384;
+        public static final int STD_OFF_SHADOW_PROJECTION = 448;
+        public static final int STD_OFF_SHADOW_MODEL_VIEW_INV = 512;
+        public static final int STD_OFF_SHADOW_PROJECTION_INV = 576;
+        public static final int STD_OFF_SUN_POSITION = 640;
+        public static final int STD_OFF_MOON_POSITION = 656;
+        public static final int STD_OFF_SHADOW_LIGHT_POSITION = 672;
+        public static final int STD_OFF_UP_POSITION = 688;
+        public static final int STD_OFF_CAMERA_POSITION = 704;
+        public static final int STD_OFF_PREV_CAMERA_POSITION = 720;
+        public static final int STD_OFF_ENTITY_COLOR = 736;
+        public static final int STD_OFF_FOG_COLOR = 752;
+        public static final int STD_OFF_SKY_COLOR = 768;
+        public static final int STD_OFF_VIEW_WIDTH = 784;
+        public static final int STD_OFF_VIEW_HEIGHT = 788;
+        public static final int STD_OFF_ASPECT_RATIO = 792;
+        public static final int STD_OFF_ALPHA_TEST_REF = 796;
+        public static final int STD_OFF_FRAME_TIME = 800;
+        public static final int STD_OFF_FRAME_TIME_COUNTER = 804;
+        public static final int STD_OFF_FRAME_COUNTER = 808;
+        public static final int STD_OFF_WORLD_TIME = 812;
+        public static final int STD_OFF_WORLD_DAY = 816;
+        public static final int STD_OFF_IS_EYE_IN_WATER = 820;
+        public static final int STD_OFF_EYE_ALTITUDE = 824;
+        public static final int STD_OFF_RAIN_STRENGTH = 828;
+        public static final int STD_OFF_WETNESS = 832;
+        public static final int STD_OFF_NEAR = 836;
+        public static final int STD_OFF_FAR = 840;
+        public static final int STD_OFF_CENTER_DEPTH_SMOOTH = 844;
+        public static final int STD_OFF_NIGHT_VISION = 848;
+        public static final int STD_OFF_BLINDNESS = 852;
+        public static final int STD_OFF_DARKNESS_FACTOR = 856;
+        public static final int STD_OFF_SUN_ANGLE = 860;
+        public static final int STD_OFF_SHADOW_ANGLE = 864;
+        public static final int STD_OFF_FOG_START = 868;
+        public static final int STD_OFF_FOG_END = 872;
+        public static final int STD_OFF_PAD0 = 876;
+        public static final int STD_OFF_EYE_BRIGHTNESS = 880;
+        public static final int STD_OFF_EYE_BRIGHTNESS_SMOOTH = 888;
+
+        // Extended block offsets (absolute from payload start).
+        public static final int OFF_EXT_BASE = HEADER_BYTES + STD_UBO_BYTES;
+        public static final int OFF_EXT_CAMERA_POS_F64 = OFF_EXT_BASE;
+        public static final int OFF_EXT_PREV_CAMERA_POS_F64 = OFF_EXT_BASE + 24;
+        public static final int OFF_EXT_SCREEN_BRIGHTNESS = OFF_EXT_BASE + 48;
+        public static final int OFF_EXT_HELD_ITEM_ID = OFF_EXT_BASE + 52;
+        public static final int OFF_EXT_HELD_BLOCK_LIGHT = OFF_EXT_BASE + 56;
+        public static final int OFF_EXT_HELD_ITEM_ID_2 = OFF_EXT_BASE + 60;
+        public static final int OFF_EXT_HELD_BLOCK_LIGHT_2 = OFF_EXT_BASE + 64;
+        public static final int OFF_EXT_MOON_PHASE = OFF_EXT_BASE + 68;
+        public static final int OFF_EXT_DIMENSION_ID = OFF_EXT_BASE + 72;
+        public static final int OFF_EXT_PAD0 = OFF_EXT_BASE + 76;
+
+        // Column-major 4x4 matrices.
+        public final float[] gbufferModelView = new float[16];
+        public final float[] gbufferModelViewInverse = new float[16];
+        public final float[] gbufferPreviousModelView = new float[16];
+        public final float[] gbufferProjection = new float[16];
+        public final float[] gbufferProjectionInverse = new float[16];
+        public final float[] gbufferPreviousProjection = new float[16];
+        public final float[] shadowModelView = new float[16];
+        public final float[] shadowModelViewInverse = new float[16];
+        public final float[] shadowProjection = new float[16];
+        public final float[] shadowProjectionInverse = new float[16];
+
+        // Double-precision camera positions.
+        public final double[] cameraPosition = new double[3];
+        public final double[] previousCameraPosition = new double[3];
+
+        // Celestial and color vectors.
+        public final float[] sunPosition = new float[] { 0.0f, 100.0f, 0.0f };
+        public final float[] moonPosition = new float[] { 0.0f, -100.0f, 0.0f };
+        public final float[] shadowLightPosition = new float[] { 0.0f, 100.0f, 0.0f };
+        public final float[] upPosition = new float[] { 0.0f, 100.0f, 0.0f };
+        public final float[] fogColor = new float[3];
+        public final float[] skyColor = new float[3];
+        public final float[] entityColor = new float[4];
+
+        // Time, weather, and celestial scalars.
+        public float sunAngle = 0.25f;
+        public float shadowAngle = 0.25f;
+        public int worldTime = 6000;
+        public int worldDay;
+        public float frameTimeCounter;
+        public float frameTime = 1.0f / 60.0f;
+        public int frameCounter;
+        public float rainStrength;
+        public float wetness;
+
+        // Lighting and status effects.
+        public final int[] eyeBrightness = new int[] { 0, MAX_EYE_LIGHT };
+        public final int[] eyeBrightnessSmooth = new int[] { 0, MAX_EYE_LIGHT };
+        public float nightVision;
+        public float blindness;
+        public float darknessFactor;
+        public int isEyeInWater;
+        public float centerDepthSmooth = 1.0f;
+
+        // Camera, viewport, fog, and pass scalars.
+        public float near = 0.05f;
+        public float far = 256.0f;
+        public float viewWidth = DEFAULT_VIEW_WIDTH;
+        public float viewHeight = DEFAULT_VIEW_HEIGHT;
+        public float aspectRatio = (float) DEFAULT_VIEW_WIDTH / (float) DEFAULT_VIEW_HEIGHT;
+        public float screenBrightness;
+        public float alphaTestRef = 0.1f;
+        public float fogStart = 192.0f;
+        public float fogEnd = 256.0f;
+
+        // Held items, moon phase, and dimension.
+        public int heldItemId;
+        public int heldBlockLightValue;
+        public int heldItemId2;
+        public int heldBlockLightValue2;
+        public int moonPhase;
+        public int dimensionId;
+
+        // Exponential smoothing half-lives in seconds (matching glsl/preproc.blood).
+        public float wetnessHalfLife = DEFAULT_WETNESS_HALF_LIFE;
+        public float drynessHalfLife = DEFAULT_DRYNESS_HALF_LIFE;
+        public float eyeBrightnessHalfLife = DEFAULT_EYE_BRIGHTNESS_HALF_LIFE;
+
+        private final double[] invertScratch = new double[32];
+        private double eyeBrightnessSmoothBlock;
+        private double eyeBrightnessSmoothSky = MAX_EYE_LIGHT;
+        private boolean hasCommittedFrame;
+
+        /** Creates a uniform snapshot initialized to identity matrices and safe defaults. */
+        public ShaderFrameUniforms() {
+            reset();
+        }
+
+        /** Resets all matrices to identity and scalars to canonical OptiFine/Iris defaults. */
+        public void reset() {
+            setIdentity4x4(gbufferModelView);
+            setIdentity4x4(gbufferModelViewInverse);
+            setIdentity4x4(gbufferPreviousModelView);
+            setIdentity4x4(gbufferProjection);
+            setIdentity4x4(gbufferProjectionInverse);
+            setIdentity4x4(gbufferPreviousProjection);
+            setIdentity4x4(shadowModelView);
+            setIdentity4x4(shadowModelViewInverse);
+            setIdentity4x4(shadowProjection);
+            setIdentity4x4(shadowProjectionInverse);
+            Arrays.fill(cameraPosition, 0.0);
+            Arrays.fill(previousCameraPosition, 0.0);
+            sunPosition[0] = 0.0f; sunPosition[1] = 100.0f; sunPosition[2] = 0.0f;
+            moonPosition[0] = 0.0f; moonPosition[1] = -100.0f; moonPosition[2] = 0.0f;
+            shadowLightPosition[0] = 0.0f; shadowLightPosition[1] = 100.0f; shadowLightPosition[2] = 0.0f;
+            upPosition[0] = 0.0f; upPosition[1] = 100.0f; upPosition[2] = 0.0f;
+            Arrays.fill(fogColor, 0.0f);
+            Arrays.fill(skyColor, 0.0f);
+            Arrays.fill(entityColor, 0.0f);
+            sunAngle = 0.25f;
+            shadowAngle = 0.25f;
+            worldTime = 6000;
+            worldDay = 0;
+            frameTimeCounter = 0.0f;
+            frameTime = 1.0f / 60.0f;
+            frameCounter = 0;
+            rainStrength = 0.0f;
+            wetness = 0.0f;
+            eyeBrightness[0] = 0;
+            eyeBrightness[1] = MAX_EYE_LIGHT;
+            eyeBrightnessSmooth[0] = 0;
+            eyeBrightnessSmooth[1] = MAX_EYE_LIGHT;
+            eyeBrightnessSmoothBlock = 0.0;
+            eyeBrightnessSmoothSky = MAX_EYE_LIGHT;
+            nightVision = 0.0f;
+            blindness = 0.0f;
+            darknessFactor = 0.0f;
+            isEyeInWater = 0;
+            centerDepthSmooth = 1.0f;
+            near = 0.05f;
+            far = 256.0f;
+            viewWidth = DEFAULT_VIEW_WIDTH;
+            viewHeight = DEFAULT_VIEW_HEIGHT;
+            aspectRatio = (float) DEFAULT_VIEW_WIDTH / (float) DEFAULT_VIEW_HEIGHT;
+            screenBrightness = 0.0f;
+            alphaTestRef = 0.1f;
+            fogStart = 192.0f;
+            fogEnd = 256.0f;
+            heldItemId = 0;
+            heldBlockLightValue = 0;
+            heldItemId2 = 0;
+            heldBlockLightValue2 = 0;
+            moonPhase = 0;
+            dimensionId = 0;
+            wetnessHalfLife = DEFAULT_WETNESS_HALF_LIFE;
+            drynessHalfLife = DEFAULT_DRYNESS_HALF_LIFE;
+            eyeBrightnessHalfLife = DEFAULT_EYE_BRIGHTNESS_HALF_LIFE;
+            hasCommittedFrame = false;
+        }
+
+        /** Updates {@link #viewWidth}, {@link #viewHeight}, and {@link #aspectRatio}. */
+        public void setViewport(float width, float height) {
+            float w = (Float.isFinite(width) && width > 0.0f) ? width : DEFAULT_VIEW_WIDTH;
+            float h = (Float.isFinite(height) && height > 0.0f) ? height : DEFAULT_VIEW_HEIGHT;
+            this.viewWidth = w;
+            this.viewHeight = h;
+            this.aspectRatio = w / h;
+        }
+
+        /** Sets {@link #cameraPosition}, also seeding {@link #previousCameraPosition} before frame 0 ends. */
+        public void setCameraPosition(double x, double y, double z) {
+            double cx = Double.isFinite(x) ? x : 0.0;
+            double cy = Double.isFinite(y) ? y : 0.0;
+            double cz = Double.isFinite(z) ? z : 0.0;
+            cameraPosition[0] = cx;
+            cameraPosition[1] = cy;
+            cameraPosition[2] = cz;
+            if (!hasCommittedFrame) {
+                previousCameraPosition[0] = cx;
+                previousCameraPosition[1] = cy;
+                previousCameraPosition[2] = cz;
+            }
+        }
+
+        /**
+         * Copies {@code mv[0..15]} into {@link #gbufferModelView}, updates
+         * {@link #gbufferModelViewInverse} without allocating, and seeds
+         * {@link #gbufferPreviousModelView} before frame 0 ends.
+         */
+        public boolean setGbufferModelView(float[] mv) {
+            validateMatrix(mv, "mv");
+            System.arraycopy(mv, 0, gbufferModelView, 0, 16);
+            boolean ok = invert4x4(gbufferModelView, gbufferModelViewInverse, invertScratch);
+            if (!hasCommittedFrame) {
+                System.arraycopy(gbufferModelView, 0, gbufferPreviousModelView, 0, 16);
+            }
+            return ok;
+        }
+
+        /**
+         * Copies {@code proj[0..15]} into {@link #gbufferProjection}, updates
+         * {@link #gbufferProjectionInverse} without allocating, and seeds
+         * {@link #gbufferPreviousProjection} before frame 0 ends.
+         */
+        public boolean setGbufferProjection(float[] proj) {
+            validateMatrix(proj, "proj");
+            System.arraycopy(proj, 0, gbufferProjection, 0, 16);
+            boolean ok = invert4x4(gbufferProjection, gbufferProjectionInverse, invertScratch);
+            if (!hasCommittedFrame) {
+                System.arraycopy(gbufferProjection, 0, gbufferPreviousProjection, 0, 16);
+            }
+            return ok;
+        }
+
+        /** Recomputes {@link #gbufferModelViewInverse} and {@link #gbufferProjectionInverse} in place. */
+        public void updateGbufferInverses() {
+            invert4x4(gbufferModelView, gbufferModelViewInverse, invertScratch);
+            invert4x4(gbufferProjection, gbufferProjectionInverse, invertScratch);
+        }
+
+        /**
+         * Exponentially smooths {@link #wetness} toward {@link #rainStrength}
+         * over {@code dtSec} seconds using {@link #wetnessHalfLife} when rising
+         * and {@link #drynessHalfLife} when falling.
+         */
+        public void updateWetness(float dtSec) {
+            float target = clamp01(rainStrength);
+            float current = clamp01(wetness);
+            if (!Float.isFinite(dtSec) || dtSec <= 0.0f) {
+                wetness = current;
+                return;
+            }
+            if (target == current) {
+                wetness = current;
+                return;
+            }
+            float halfLife = target > current ? wetnessHalfLife : drynessHalfLife;
+            if (!Float.isFinite(halfLife) || halfLife <= 0.0f) {
+                wetness = target;
+                return;
+            }
+            double alpha = -Math.expm1(-((double) dtSec) * LN2 / (double) halfLife);
+            double next = current + (target - current) * alpha;
+            wetness = clamp01((float) next);
+        }
+
+        /**
+         * Exponentially smooths {@link #eyeBrightnessSmooth} toward
+         * {@link #eyeBrightness} over {@code dtSec} seconds using
+         * {@link #eyeBrightnessHalfLife}.
+         */
+        public void updateEyeBrightnessSmooth(float dtSec) {
+            int targetBlock = clampInt(eyeBrightness[0], 0, MAX_EYE_LIGHT);
+            int targetSky = clampInt(eyeBrightness[1], 0, MAX_EYE_LIGHT);
+            if (!Float.isFinite(dtSec) || dtSec <= 0.0f) {
+                return;
+            }
+            if (!Float.isFinite(eyeBrightnessHalfLife) || eyeBrightnessHalfLife <= 0.0f) {
+                eyeBrightnessSmoothBlock = targetBlock;
+                eyeBrightnessSmoothSky = targetSky;
+            } else {
+                double alpha = -Math.expm1(-((double) dtSec) * LN2 / (double) eyeBrightnessHalfLife);
+                eyeBrightnessSmoothBlock += (targetBlock - eyeBrightnessSmoothBlock) * alpha;
+                eyeBrightnessSmoothSky += (targetSky - eyeBrightnessSmoothSky) * alpha;
+            }
+            eyeBrightnessSmooth[0] = clampInt((int) Math.round(eyeBrightnessSmoothBlock), 0, MAX_EYE_LIGHT);
+            eyeBrightnessSmooth[1] = clampInt((int) Math.round(eyeBrightnessSmoothSky), 0, MAX_EYE_LIGHT);
+        }
+
+        /**
+         * Updates per-frame timers ({@link #frameTime}, {@link #frameTimeCounter}),
+         * {@link #wetness}, and {@link #eyeBrightnessSmooth} for a frame delta of
+         * {@code dtSec} seconds.
+         */
+        public void advanceFrame(float dtSec) {
+            float dt = (Float.isFinite(dtSec) && dtSec >= 0.0f) ? dtSec : 0.0f;
+            this.frameTime = dt;
+            double nextCounter = (Double.isFinite(this.frameTimeCounter) ? this.frameTimeCounter : 0.0) + dt;
+            float wrapped = (float) (nextCounter % FRAME_TIME_COUNTER_WRAP);
+            this.frameTimeCounter = (wrapped >= FRAME_TIME_COUNTER_WRAP || wrapped < 0.0f) ? 0.0f : wrapped;
+            updateWetness(dt);
+            updateEyeBrightnessSmooth(dt);
+        }
+
+        /**
+         * Copies current G-buffer matrices and {@link #cameraPosition} into the
+         * previous-frame double-buffer slots and increments {@link #frameCounter}.
+         */
+        public void rotatePrevious() {
+            System.arraycopy(gbufferModelView, 0, gbufferPreviousModelView, 0, 16);
+            System.arraycopy(gbufferProjection, 0, gbufferPreviousProjection, 0, 16);
+            previousCameraPosition[0] = cameraPosition[0];
+            previousCameraPosition[1] = cameraPosition[1];
+            previousCameraPosition[2] = cameraPosition[2];
+            hasCommittedFrame = true;
+            frameCounter++;
+        }
+
+        /** Returns {@code true} after at least one frame has been committed via {@link #rotatePrevious()}. */
+        public boolean hasCommittedFrame() {
+            return hasCommittedFrame;
+        }
+
+        /**
+         * Computes deterministic view-space {@link #sunPosition},
+         * {@link #moonPosition}, {@link #shadowLightPosition}, and
+         * {@link #upPosition} (scaled by 100.0), plus normalized {@link #sunAngle}
+         * and {@link #shadowAngle}, matching {@code compute_celestial_positions}
+         * in {@code packages/engine/gpu/pass_graph_rt.blood}.
+         */
+        public void computeCelestialPositions(float sunAngle, float sunPathRotationDeg) {
+            float sa = normalizeUnitAngle(sunAngle);
+            boolean isDay = sa < 0.5f;
+            float sha = toShadowAngle(sa);
+            double orbitRad = (double) sa * 2.0 * Math.PI;
+            double rotRad = Float.isFinite(sunPathRotationDeg) ? Math.toRadians(sunPathRotationDeg) : 0.0;
+            double sx0 = Math.cos(orbitRad) * 100.0;
+            double sy0 = Math.sin(orbitRad) * 100.0;
+            double sy = sy0 * Math.cos(rotRad);
+            double sz = sy0 * Math.sin(rotRad);
+
+            float[] mv = gbufferModelView;
+            sunPosition[0] = (float) (mv[0] * sx0 + mv[4] * sy + mv[8] * sz);
+            sunPosition[1] = (float) (mv[1] * sx0 + mv[5] * sy + mv[9] * sz);
+            sunPosition[2] = (float) (mv[2] * sx0 + mv[6] * sy + mv[10] * sz);
+            moonPosition[0] = -sunPosition[0];
+            moonPosition[1] = -sunPosition[1];
+            moonPosition[2] = -sunPosition[2];
+            float[] caster = isDay ? sunPosition : moonPosition;
+            shadowLightPosition[0] = caster[0];
+            shadowLightPosition[1] = caster[1];
+            shadowLightPosition[2] = caster[2];
+            upPosition[0] = mv[4] * 100.0f;
+            upPosition[1] = mv[5] * 100.0f;
+            upPosition[2] = mv[6] * 100.0f;
+            this.sunAngle = sa;
+            this.shadowAngle = sha;
+        }
+
+        /**
+         * Computes right-handed OptiFine-compatible orthographic
+         * {@link #shadowModelView}, {@link #shadowProjection}, and their inverses
+         * using closed-form {@code R_x(90) * R_z(90 - shadowAngle*360) * R_x(-sunPathRotationDeg)}
+         * (gimbal-lock free for all {@code sunAngle} in {@code [0, 1]}) and
+         * {@code double}-precision grid snapping to {@code intervalSize}
+         * ({@code shadowIntervalSize}) in shadow-view space to prevent shadow
+         * shimmer as the camera moves.
+         *
+         * <p>Performs zero heap allocations and guarantees finite output even for
+         * degenerate or non-finite arguments.
+         */
+        public void computeShadowMatrices(
+                float sunAngle,
+                float sunPathRotationDeg,
+                float shadowDistance,
+                float intervalSize) {
+            float sa = normalizeUnitAngle(sunAngle);
+            float sha = toShadowAngle(sa);
+            this.sunAngle = sa;
+            this.shadowAngle = sha;
+
+            double orbitRad = (double) sha * 2.0 * Math.PI;
+            double rotRad = Float.isFinite(sunPathRotationDeg) ? Math.toRadians(sunPathRotationDeg) : 0.0;
+            double ca = Math.cos(orbitRad);
+            double sn = Math.sin(orbitRad);
+            double cr = Math.cos(rotRad);
+            double sr = Math.sin(rotRad);
+
+            // Orthonormal basis rows (r, u, b) with b = light direction (+Z in shadow view) and det = +1.
+            float rx = (float) sn;
+            float ry = (float) (-ca * cr);
+            float rz = (float) (-ca * sr);
+            float ux = 0.0f;
+            float uy = (float) sr;
+            float uz = (float) (-cr);
+            float bx = (float) ca;
+            float by = (float) (sn * cr);
+            float bz = (float) (sn * sr);
+
+            float[] mv = shadowModelView;
+            mv[0] = rx; mv[1] = ux; mv[2] = bx; mv[3] = 0.0f;
+            mv[4] = ry; mv[5] = uy; mv[6] = by; mv[7] = 0.0f;
+            mv[8] = rz; mv[9] = uz; mv[10] = bz; mv[11] = 0.0f;
+            mv[15] = 1.0f;
+
+            // Snap camera-relative shadow origin to multiples of intervalSize in shadow-view space
+            // using the exact published f32 basis rows and f64 camera coordinates.
+            double interval = (Float.isFinite(intervalSize) && intervalSize > 0.0f) ? (double) intervalSize : 0.0;
+            double tx = 0.0;
+            double ty = 0.0;
+            double tz = 0.0;
+            if (interval > 0.0) {
+                double cx = Double.isFinite(cameraPosition[0]) ? cameraPosition[0] : 0.0;
+                double cy = Double.isFinite(cameraPosition[1]) ? cameraPosition[1] : 0.0;
+                double cz = Double.isFinite(cameraPosition[2]) ? cameraPosition[2] : 0.0;
+                double sx = (double) rx * cx + (double) ry * cy + (double) rz * cz;
+                double sy = (double) ux * cx + (double) uy * cy + (double) uz * cz;
+                double sz = (double) bx * cx + (double) by * cy + (double) bz * cz;
+                tx = snapIntervalResidual(sx, interval);
+                ty = snapIntervalResidual(sy, interval);
+                tz = snapIntervalResidual(sz, interval);
+            }
+            mv[12] = (float) tx;
+            mv[13] = (float) ty;
+            mv[14] = (float) tz;
+
+            // Symmetric diagonal orthographic projection matching math.build_shadow_ortho_snapped.
+            double d = (Float.isFinite(shadowDistance) && shadowDistance > 1.0e-6f && shadowDistance < 1.0e12f)
+                    ? (double) shadowDistance
+                    : (double) DEFAULT_SHADOW_DISTANCE;
+            float invD = (float) (1.0 / d);
+            Arrays.fill(shadowProjection, 0.0f);
+            shadowProjection[0] = invD;
+            shadowProjection[5] = invD;
+            shadowProjection[10] = -invD;
+            shadowProjection[15] = 1.0f;
+
+            invert4x4(shadowModelView, shadowModelViewInverse, invertScratch);
+            invert4x4(shadowProjection, shadowProjectionInverse, invertScratch);
+        }
+
+        /**
+         * Serializes this snapshot deterministically in little-endian byte order
+         * into {@code dst[offset .. offset + SERIALIZED_BYTES)}.
+         *
+         * <p>All padding bytes are explicitly zeroed and NaN payloads are
+         * canonicalized via {@link Float#floatToIntBits(float)} and
+         * {@link Double#doubleToLongBits(double)}. Performs zero heap allocations.
+         *
+         * @return {@link #SERIALIZED_BYTES} ({@value #SERIALIZED_BYTES}).
+         * @throws IllegalArgumentException if {@code dst} is {@code null},
+         *         {@code offset < 0}, or {@code dst.length - offset < SERIALIZED_BYTES}.
+         */
+        public int serializeToLittleEndian(byte[] dst, int offset) {
+            validateSlice(dst, offset, SERIALIZED_BYTES, "dst");
+            putIntLe(dst, offset + OFF_MAGIC, UNIFORMS_MAGIC);
+            putShortLe(dst, offset + OFF_VERSION, UNIFORMS_VERSION);
+            putShortLe(dst, offset + OFF_FIELD_COUNT, UNIFORMS_FIELD_COUNT);
+            putIntLe(dst, offset + OFF_TOTAL_BYTES, SERIALIZED_BYTES);
+            putIntLe(dst, offset + OFF_FLAGS, hasCommittedFrame ? FLAG_HAS_PREVIOUS : 0);
+
+            serializeStd140Block(dst, offset + OFF_STD_UBO);
+
+            putDoubleLe(dst, offset + OFF_EXT_CAMERA_POS_F64, cameraPosition[0]);
+            putDoubleLe(dst, offset + OFF_EXT_CAMERA_POS_F64 + 8, cameraPosition[1]);
+            putDoubleLe(dst, offset + OFF_EXT_CAMERA_POS_F64 + 16, cameraPosition[2]);
+            putDoubleLe(dst, offset + OFF_EXT_PREV_CAMERA_POS_F64, previousCameraPosition[0]);
+            putDoubleLe(dst, offset + OFF_EXT_PREV_CAMERA_POS_F64 + 8, previousCameraPosition[1]);
+            putDoubleLe(dst, offset + OFF_EXT_PREV_CAMERA_POS_F64 + 16, previousCameraPosition[2]);
+            putFloatLe(dst, offset + OFF_EXT_SCREEN_BRIGHTNESS, screenBrightness);
+            putIntLe(dst, offset + OFF_EXT_HELD_ITEM_ID, heldItemId);
+            putIntLe(dst, offset + OFF_EXT_HELD_BLOCK_LIGHT, heldBlockLightValue);
+            putIntLe(dst, offset + OFF_EXT_HELD_ITEM_ID_2, heldItemId2);
+            putIntLe(dst, offset + OFF_EXT_HELD_BLOCK_LIGHT_2, heldBlockLightValue2);
+            putIntLe(dst, offset + OFF_EXT_MOON_PHASE, moonPhase);
+            putIntLe(dst, offset + OFF_EXT_DIMENSION_ID, dimensionId);
+            putIntLe(dst, offset + OFF_EXT_PAD0, 0);
+            return SERIALIZED_BYTES;
+        }
+
+        /**
+         * Serializes only the 896-byte {@code std140} {@code StdUniformFrame}
+         * block matching {@code pack_std_uniform_frame_std140} in
+         * {@code packages/engine/gpu/pass_graph_rt.blood}.
+         *
+         * @return {@link #STD_UBO_BYTES} ({@value #STD_UBO_BYTES}).
+         */
+        public int serializeStd140Block(byte[] dst, int offset) {
+            validateSlice(dst, offset, STD_UBO_BYTES, "dst");
+            putMat4Le(dst, offset + STD_OFF_GBUFFER_MODEL_VIEW, gbufferModelView);
+            putMat4Le(dst, offset + STD_OFF_GBUFFER_MODEL_VIEW_INV, gbufferModelViewInverse);
+            putMat4Le(dst, offset + STD_OFF_GBUFFER_PROJECTION, gbufferProjection);
+            putMat4Le(dst, offset + STD_OFF_GBUFFER_PROJECTION_INV, gbufferProjectionInverse);
+            putMat4Le(dst, offset + STD_OFF_GBUFFER_PREV_MODEL_VIEW, gbufferPreviousModelView);
+            putMat4Le(dst, offset + STD_OFF_GBUFFER_PREV_PROJECTION, gbufferPreviousProjection);
+            putMat4Le(dst, offset + STD_OFF_SHADOW_MODEL_VIEW, shadowModelView);
+            putMat4Le(dst, offset + STD_OFF_SHADOW_PROJECTION, shadowProjection);
+            putMat4Le(dst, offset + STD_OFF_SHADOW_MODEL_VIEW_INV, shadowModelViewInverse);
+            putMat4Le(dst, offset + STD_OFF_SHADOW_PROJECTION_INV, shadowProjectionInverse);
+
+            putVec3PaddedLe(dst, offset + STD_OFF_SUN_POSITION, sunPosition[0], sunPosition[1], sunPosition[2]);
+            putVec3PaddedLe(dst, offset + STD_OFF_MOON_POSITION, moonPosition[0], moonPosition[1], moonPosition[2]);
+            putVec3PaddedLe(
+                    dst,
+                    offset + STD_OFF_SHADOW_LIGHT_POSITION,
+                    shadowLightPosition[0],
+                    shadowLightPosition[1],
+                    shadowLightPosition[2]);
+            putVec3PaddedLe(dst, offset + STD_OFF_UP_POSITION, upPosition[0], upPosition[1], upPosition[2]);
+            putVec3PaddedLe(
+                    dst,
+                    offset + STD_OFF_CAMERA_POSITION,
+                    (float) cameraPosition[0],
+                    (float) cameraPosition[1],
+                    (float) cameraPosition[2]);
+            putVec3PaddedLe(
+                    dst,
+                    offset + STD_OFF_PREV_CAMERA_POSITION,
+                    (float) previousCameraPosition[0],
+                    (float) previousCameraPosition[1],
+                    (float) previousCameraPosition[2]);
+
+            putFloatLe(dst, offset + STD_OFF_ENTITY_COLOR, entityColor[0]);
+            putFloatLe(dst, offset + STD_OFF_ENTITY_COLOR + 4, entityColor[1]);
+            putFloatLe(dst, offset + STD_OFF_ENTITY_COLOR + 8, entityColor[2]);
+            putFloatLe(dst, offset + STD_OFF_ENTITY_COLOR + 12, entityColor[3]);
+
+            putVec3PaddedLe(dst, offset + STD_OFF_FOG_COLOR, fogColor[0], fogColor[1], fogColor[2]);
+            putVec3PaddedLe(dst, offset + STD_OFF_SKY_COLOR, skyColor[0], skyColor[1], skyColor[2]);
+
+            putFloatLe(dst, offset + STD_OFF_VIEW_WIDTH, viewWidth);
+            putFloatLe(dst, offset + STD_OFF_VIEW_HEIGHT, viewHeight);
+            putFloatLe(dst, offset + STD_OFF_ASPECT_RATIO, aspectRatio);
+            putFloatLe(dst, offset + STD_OFF_ALPHA_TEST_REF, alphaTestRef);
+            putFloatLe(dst, offset + STD_OFF_FRAME_TIME, frameTime);
+            putFloatLe(dst, offset + STD_OFF_FRAME_TIME_COUNTER, frameTimeCounter);
+            putIntLe(dst, offset + STD_OFF_FRAME_COUNTER, frameCounter);
+            putIntLe(dst, offset + STD_OFF_WORLD_TIME, worldTime);
+            putIntLe(dst, offset + STD_OFF_WORLD_DAY, worldDay);
+            putIntLe(dst, offset + STD_OFF_IS_EYE_IN_WATER, isEyeInWater);
+            putFloatLe(dst, offset + STD_OFF_EYE_ALTITUDE, (float) cameraPosition[1]);
+            putFloatLe(dst, offset + STD_OFF_RAIN_STRENGTH, rainStrength);
+            putFloatLe(dst, offset + STD_OFF_WETNESS, wetness);
+            putFloatLe(dst, offset + STD_OFF_NEAR, near);
+            putFloatLe(dst, offset + STD_OFF_FAR, far);
+            putFloatLe(dst, offset + STD_OFF_CENTER_DEPTH_SMOOTH, centerDepthSmooth);
+            putFloatLe(dst, offset + STD_OFF_NIGHT_VISION, nightVision);
+            putFloatLe(dst, offset + STD_OFF_BLINDNESS, blindness);
+            putFloatLe(dst, offset + STD_OFF_DARKNESS_FACTOR, darknessFactor);
+            putFloatLe(dst, offset + STD_OFF_SUN_ANGLE, sunAngle);
+            putFloatLe(dst, offset + STD_OFF_SHADOW_ANGLE, shadowAngle);
+            putFloatLe(dst, offset + STD_OFF_FOG_START, fogStart);
+            putFloatLe(dst, offset + STD_OFF_FOG_END, fogEnd);
+            putIntLe(dst, offset + STD_OFF_PAD0, 0);
+
+            putIntLe(dst, offset + STD_OFF_EYE_BRIGHTNESS, eyeBrightness[0]);
+            putIntLe(dst, offset + STD_OFF_EYE_BRIGHTNESS + 4, eyeBrightness[1]);
+            putIntLe(dst, offset + STD_OFF_EYE_BRIGHTNESS_SMOOTH, eyeBrightnessSmooth[0]);
+            putIntLe(dst, offset + STD_OFF_EYE_BRIGHTNESS_SMOOTH + 4, eyeBrightnessSmooth[1]);
+            return STD_UBO_BYTES;
+        }
+
+        /**
+         * Reads a payload previously produced by {@link #serializeToLittleEndian(byte[], int)}
+         * into this instance after validating header magic, version, field count,
+         * and total byte length. Performs zero heap allocations.
+         */
+        public void deserializeFromLittleEndian(byte[] src, int offset) {
+            validateSlice(src, offset, SERIALIZED_BYTES, "src");
+            int magic = getIntLe(src, offset + OFF_MAGIC);
+            if (magic != UNIFORMS_MAGIC) {
+                throw new IllegalArgumentException(
+                        "Invalid uniform payload magic: 0x" + Integer.toHexString(magic));
+            }
+            int version = getUnsignedShortLe(src, offset + OFF_VERSION);
+            if (version != UNIFORMS_VERSION) {
+                throw new IllegalArgumentException("Unsupported uniform payload version: " + version);
+            }
+            int fieldCount = getUnsignedShortLe(src, offset + OFF_FIELD_COUNT);
+            if (fieldCount != UNIFORMS_FIELD_COUNT) {
+                throw new IllegalArgumentException("Unexpected uniform field count: " + fieldCount);
+            }
+            int totalBytes = getIntLe(src, offset + OFF_TOTAL_BYTES);
+            if (totalBytes != SERIALIZED_BYTES) {
+                throw new IllegalArgumentException("Unexpected uniform payload size: " + totalBytes);
+            }
+            int flags = getIntLe(src, offset + OFF_FLAGS);
+            int std = offset + OFF_STD_UBO;
+
+            getMat4Le(src, std + STD_OFF_GBUFFER_MODEL_VIEW, gbufferModelView);
+            getMat4Le(src, std + STD_OFF_GBUFFER_MODEL_VIEW_INV, gbufferModelViewInverse);
+            getMat4Le(src, std + STD_OFF_GBUFFER_PROJECTION, gbufferProjection);
+            getMat4Le(src, std + STD_OFF_GBUFFER_PROJECTION_INV, gbufferProjectionInverse);
+            getMat4Le(src, std + STD_OFF_GBUFFER_PREV_MODEL_VIEW, gbufferPreviousModelView);
+            getMat4Le(src, std + STD_OFF_GBUFFER_PREV_PROJECTION, gbufferPreviousProjection);
+            getMat4Le(src, std + STD_OFF_SHADOW_MODEL_VIEW, shadowModelView);
+            getMat4Le(src, std + STD_OFF_SHADOW_PROJECTION, shadowProjection);
+            getMat4Le(src, std + STD_OFF_SHADOW_MODEL_VIEW_INV, shadowModelViewInverse);
+            getMat4Le(src, std + STD_OFF_SHADOW_PROJECTION_INV, shadowProjectionInverse);
+
+            getVec3Le(src, std + STD_OFF_SUN_POSITION, sunPosition);
+            getVec3Le(src, std + STD_OFF_MOON_POSITION, moonPosition);
+            getVec3Le(src, std + STD_OFF_SHADOW_LIGHT_POSITION, shadowLightPosition);
+            getVec3Le(src, std + STD_OFF_UP_POSITION, upPosition);
+            entityColor[0] = getFloatLe(src, std + STD_OFF_ENTITY_COLOR);
+            entityColor[1] = getFloatLe(src, std + STD_OFF_ENTITY_COLOR + 4);
+            entityColor[2] = getFloatLe(src, std + STD_OFF_ENTITY_COLOR + 8);
+            entityColor[3] = getFloatLe(src, std + STD_OFF_ENTITY_COLOR + 12);
+            getVec3Le(src, std + STD_OFF_FOG_COLOR, fogColor);
+            getVec3Le(src, std + STD_OFF_SKY_COLOR, skyColor);
+
+            viewWidth = getFloatLe(src, std + STD_OFF_VIEW_WIDTH);
+            viewHeight = getFloatLe(src, std + STD_OFF_VIEW_HEIGHT);
+            aspectRatio = getFloatLe(src, std + STD_OFF_ASPECT_RATIO);
+            alphaTestRef = getFloatLe(src, std + STD_OFF_ALPHA_TEST_REF);
+            frameTime = getFloatLe(src, std + STD_OFF_FRAME_TIME);
+            frameTimeCounter = getFloatLe(src, std + STD_OFF_FRAME_TIME_COUNTER);
+            frameCounter = getIntLe(src, std + STD_OFF_FRAME_COUNTER);
+            worldTime = getIntLe(src, std + STD_OFF_WORLD_TIME);
+            worldDay = getIntLe(src, std + STD_OFF_WORLD_DAY);
+            isEyeInWater = getIntLe(src, std + STD_OFF_IS_EYE_IN_WATER);
+            rainStrength = getFloatLe(src, std + STD_OFF_RAIN_STRENGTH);
+            wetness = getFloatLe(src, std + STD_OFF_WETNESS);
+            near = getFloatLe(src, std + STD_OFF_NEAR);
+            far = getFloatLe(src, std + STD_OFF_FAR);
+            centerDepthSmooth = getFloatLe(src, std + STD_OFF_CENTER_DEPTH_SMOOTH);
+            nightVision = getFloatLe(src, std + STD_OFF_NIGHT_VISION);
+            blindness = getFloatLe(src, std + STD_OFF_BLINDNESS);
+            darknessFactor = getFloatLe(src, std + STD_OFF_DARKNESS_FACTOR);
+            sunAngle = getFloatLe(src, std + STD_OFF_SUN_ANGLE);
+            shadowAngle = getFloatLe(src, std + STD_OFF_SHADOW_ANGLE);
+            fogStart = getFloatLe(src, std + STD_OFF_FOG_START);
+            fogEnd = getFloatLe(src, std + STD_OFF_FOG_END);
+            eyeBrightness[0] = getIntLe(src, std + STD_OFF_EYE_BRIGHTNESS);
+            eyeBrightness[1] = getIntLe(src, std + STD_OFF_EYE_BRIGHTNESS + 4);
+            eyeBrightnessSmooth[0] = getIntLe(src, std + STD_OFF_EYE_BRIGHTNESS_SMOOTH);
+            eyeBrightnessSmooth[1] = getIntLe(src, std + STD_OFF_EYE_BRIGHTNESS_SMOOTH + 4);
+            eyeBrightnessSmoothBlock = eyeBrightnessSmooth[0];
+            eyeBrightnessSmoothSky = eyeBrightnessSmooth[1];
+
+            cameraPosition[0] = getDoubleLe(src, offset + OFF_EXT_CAMERA_POS_F64);
+            cameraPosition[1] = getDoubleLe(src, offset + OFF_EXT_CAMERA_POS_F64 + 8);
+            cameraPosition[2] = getDoubleLe(src, offset + OFF_EXT_CAMERA_POS_F64 + 16);
+            previousCameraPosition[0] = getDoubleLe(src, offset + OFF_EXT_PREV_CAMERA_POS_F64);
+            previousCameraPosition[1] = getDoubleLe(src, offset + OFF_EXT_PREV_CAMERA_POS_F64 + 8);
+            previousCameraPosition[2] = getDoubleLe(src, offset + OFF_EXT_PREV_CAMERA_POS_F64 + 16);
+            screenBrightness = getFloatLe(src, offset + OFF_EXT_SCREEN_BRIGHTNESS);
+            heldItemId = getIntLe(src, offset + OFF_EXT_HELD_ITEM_ID);
+            heldBlockLightValue = getIntLe(src, offset + OFF_EXT_HELD_BLOCK_LIGHT);
+            heldItemId2 = getIntLe(src, offset + OFF_EXT_HELD_ITEM_ID_2);
+            heldBlockLightValue2 = getIntLe(src, offset + OFF_EXT_HELD_BLOCK_LIGHT_2);
+            moonPhase = getIntLe(src, offset + OFF_EXT_MOON_PHASE);
+            dimensionId = getIntLe(src, offset + OFF_EXT_DIMENSION_ID);
+            hasCommittedFrame = (flags & FLAG_HAS_PREVIOUS) != 0;
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Minimal OpenGL callback interface and reflective LWJGL 3 / 2 bindings
+    // -----------------------------------------------------------------------
+
+    /**
+     * Minimal OpenGL state callback interface. Instances must be called on the
+     * active OpenGL context thread.
+     */
+    public interface GlCallbacks {
+        /** Binds {@code framebuffer} to {@code target} (e.g. {@link #GL_FRAMEBUFFER}). */
+        void bindFramebuffer(int target, int framebuffer);
+
+        /** Sets active MRT draw buffers ({@code glDrawBuffers}). */
+        void drawBuffers(int[] buffers);
+
+        /** Installs shader program {@code program} ({@code 0} unbinds). */
+        void useProgram(int program);
+
+        /** Sets the viewport rectangle. */
+        void viewport(int x, int y, int width, int height);
+
+        /** Selects active texture unit (e.g. {@code GL_TEXTURE0 + unit}). */
+        void activeTexture(int textureUnit);
+
+        /** Binds {@code texture} to {@link #GL_TEXTURE_2D}. */
+        void bindTexture2D(int texture);
+
+        /** Copies the depth attachment from {@code srcFbo} into {@code dstFbo} using nearest filtering. */
+        void blitDepth(int srcFbo, int dstFbo, int srcWidth, int srcHeight, int dstWidth, int dstHeight);
+
+        /** Returns the currently bound draw framebuffer name. */
+        int getBoundFramebuffer();
+
+        /** Returns the currently installed shader program name. */
+        int getBoundProgram();
+
+        /**
+         * Reads the current viewport {@code [x, y, width, height]} into {@code out4}.
+         * Returns {@code false} when unavailable so the bridge falls back to its
+         * configured viewport size.
+         */
+        default boolean getViewport(int[] out4) {
+            return false;
+        }
+    }
+
+    /**
+     * Reflective LWJGL 3 OpenGL callback implementation (Minecraft 1.21.1 and
+     * 26.1.2) resolved once via {@link MethodHandle} with zero compile-time
+     * dependency on {@code org.lwjgl.*}.
+     */
+    public static final class Lwjgl3GlCallbacks implements GlCallbacks {
+        private static final int[] NONE_BUFFER = new int[] { GL_NONE };
+
+        private final MethodHandle glBindFramebuffer;
+        private final MethodHandle glBlitFramebuffer;
+        private final MethodHandle glDrawBuffers;
+        private final MethodHandle glUseProgram;
+        private final MethodHandle glViewport;
+        private final MethodHandle glActiveTexture;
+        private final MethodHandle glBindTexture;
+        private final MethodHandle glGetInteger;
+        private final MethodHandle glGetIntegerv;
+        private final HostDiagRing diag;
+
+        private Lwjgl3GlCallbacks(
+                MethodHandle glBindFramebuffer,
+                MethodHandle glBlitFramebuffer,
+                MethodHandle glDrawBuffers,
+                MethodHandle glUseProgram,
+                MethodHandle glViewport,
+                MethodHandle glActiveTexture,
+                MethodHandle glBindTexture,
+                MethodHandle glGetInteger,
+                MethodHandle glGetIntegerv,
+                HostDiagRing diag) {
+            this.glBindFramebuffer = glBindFramebuffer;
+            this.glBlitFramebuffer = glBlitFramebuffer;
+            this.glDrawBuffers = glDrawBuffers;
+            this.glUseProgram = glUseProgram;
+            this.glViewport = glViewport;
+            this.glActiveTexture = glActiveTexture;
+            this.glBindTexture = glBindTexture;
+            this.glGetInteger = glGetInteger;
+            this.glGetIntegerv = glGetIntegerv;
+            this.diag = diag;
+        }
+
+        /** Binds LWJGL 3 OpenGL entry points from {@code loader}, or returns {@code null} if absent. */
+        public static Lwjgl3GlCallbacks bind(ClassLoader loader) {
+            return bind(loader, null);
+        }
+
+        /** Binds LWJGL 3 OpenGL entry points from {@code loader}, logging failure when {@code diag != null}. */
+        public static Lwjgl3GlCallbacks bind(ClassLoader loader, HostDiagRing diag) {
+            ClassLoader cl = loader != null ? loader : ShaderGbufferBridge.class.getClassLoader();
+            try {
+                Class<?> gl11 = Class.forName("org.lwjgl.opengl.GL11", false, cl);
+                Class<?> gl13 = Class.forName("org.lwjgl.opengl.GL13", false, cl);
+                Class<?> gl20 = Class.forName("org.lwjgl.opengl.GL20", false, cl);
+                Class<?> gl30 = Class.forName("org.lwjgl.opengl.GL30", false, cl);
+                return bindFromClasses(gl11, gl13, gl20, gl30, diag);
+            } catch (ClassNotFoundException | LinkageError e) {
+                logInfo(diag, "GBUFFER_LWJGL3_UNAVAILABLE", "LWJGL 3 OpenGL classes unavailable: " + e);
+                return null;
+            }
+        }
+
+        static Lwjgl3GlCallbacks bindFromClasses(
+                Class<?> gl11, Class<?> gl13, Class<?> gl20, Class<?> gl30, HostDiagRing diag) {
+            MethodHandles.Lookup pub = MethodHandles.publicLookup();
+            try {
+                MethodHandle bindFbo = pub.findStatic(
+                        gl30, "glBindFramebuffer", MethodType.methodType(void.class, int.class, int.class));
+                MethodHandle blitFbo = pub.findStatic(
+                        gl30,
+                        "glBlitFramebuffer",
+                        MethodType.methodType(
+                                void.class,
+                                int.class, int.class, int.class, int.class,
+                                int.class, int.class, int.class, int.class,
+                                int.class, int.class));
+                MethodHandle drawBufs = pub.findStatic(
+                        gl20, "glDrawBuffers", MethodType.methodType(void.class, int[].class));
+                MethodHandle useProg = pub.findStatic(
+                        gl20, "glUseProgram", MethodType.methodType(void.class, int.class));
+                MethodHandle viewport = pub.findStatic(
+                        gl11,
+                        "glViewport",
+                        MethodType.methodType(void.class, int.class, int.class, int.class, int.class));
+                MethodHandle activeTex = pub.findStatic(
+                        gl13, "glActiveTexture", MethodType.methodType(void.class, int.class));
+                MethodHandle bindTex = pub.findStatic(
+                        gl11, "glBindTexture", MethodType.methodType(void.class, int.class, int.class));
+                MethodHandle getInt = pub.findStatic(
+                        gl11, "glGetInteger", MethodType.methodType(int.class, int.class));
+                MethodHandle getIntv = pub.findStatic(
+                        gl11, "glGetIntegerv", MethodType.methodType(void.class, int.class, int[].class));
+                return new Lwjgl3GlCallbacks(
+                        bindFbo, blitFbo, drawBufs, useProg, viewport, activeTex, bindTex, getInt, getIntv, diag);
+            } catch (NoSuchMethodException | IllegalAccessException | LinkageError e) {
+                logInfo(diag, "GBUFFER_LWJGL3_BIND_FAILED", "LWJGL 3 OpenGL method binding failed: " + e);
+                return null;
+            }
+        }
+
+        @Override
+        public void bindFramebuffer(int target, int framebuffer) {
+            try {
+                glBindFramebuffer.invokeExact(target, framebuffer);
+            } catch (Throwable t) {
+                throw wrapGlFailure(diag, "LWJGL3.glBindFramebuffer", t);
+            }
+        }
+
+        @Override
+        public void drawBuffers(int[] buffers) {
+            int[] arg = (buffers == null || buffers.length == 0) ? NONE_BUFFER : buffers;
+            if (arg.length > MAX_DRAW_BUFFERS) {
+                throw new IllegalArgumentException("Too many draw buffers: " + arg.length);
+            }
+            try {
+                glDrawBuffers.invokeExact(arg);
+            } catch (Throwable t) {
+                throw wrapGlFailure(diag, "LWJGL3.glDrawBuffers", t);
+            }
+        }
+
+        @Override
+        public void useProgram(int program) {
+            try {
+                glUseProgram.invokeExact(program);
+            } catch (Throwable t) {
+                throw wrapGlFailure(diag, "LWJGL3.glUseProgram", t);
+            }
+        }
+
+        @Override
+        public void viewport(int x, int y, int width, int height) {
+            try {
+                glViewport.invokeExact(x, y, width, height);
+            } catch (Throwable t) {
+                throw wrapGlFailure(diag, "LWJGL3.glViewport", t);
+            }
+        }
+
+        @Override
+        public void activeTexture(int textureUnit) {
+            try {
+                glActiveTexture.invokeExact(textureUnit);
+            } catch (Throwable t) {
+                throw wrapGlFailure(diag, "LWJGL3.glActiveTexture", t);
+            }
+        }
+
+        @Override
+        public void bindTexture2D(int texture) {
+            try {
+                glBindTexture.invokeExact(GL_TEXTURE_2D, texture);
+            } catch (Throwable t) {
+                throw wrapGlFailure(diag, "LWJGL3.glBindTexture", t);
+            }
+        }
+
+        @Override
+        public void blitDepth(int srcFbo, int dstFbo, int srcWidth, int srcHeight, int dstWidth, int dstHeight) {
+            int prevRead = getInteger(GL_READ_FRAMEBUFFER_BINDING);
+            int prevDraw = getInteger(GL_FRAMEBUFFER_BINDING);
+            try {
+                bindFramebuffer(GL_READ_FRAMEBUFFER, srcFbo);
+                bindFramebuffer(GL_DRAW_FRAMEBUFFER, dstFbo);
+                glBlitFramebuffer.invokeExact(
+                        0, 0, srcWidth, srcHeight,
+                        0, 0, dstWidth, dstHeight,
+                        GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+            } catch (Throwable t) {
+                throw wrapGlFailure(diag, "LWJGL3.glBlitFramebuffer", t);
+            } finally {
+                restoreReadDrawFbos(this, prevRead, prevDraw, diag);
+            }
+        }
+
+        @Override
+        public int getBoundFramebuffer() {
+            return getInteger(GL_FRAMEBUFFER_BINDING);
+        }
+
+        @Override
+        public int getBoundProgram() {
+            return getInteger(GL_CURRENT_PROGRAM);
+        }
+
+        @Override
+        public boolean getViewport(int[] out4) {
+            if (out4 == null || out4.length < 4) {
+                throw new IllegalArgumentException("out4 must have length >= 4");
+            }
+            try {
+                glGetIntegerv.invokeExact(GL_VIEWPORT, out4);
+                return true;
+            } catch (Throwable t) {
+                throw wrapGlFailure(diag, "LWJGL3.glGetIntegerv", t);
+            }
+        }
+
+        private int getInteger(int pname) {
+            try {
+                return (int) glGetInteger.invokeExact(pname);
+            } catch (Throwable t) {
+                throw wrapGlFailure(diag, "LWJGL3.glGetInteger", t);
+            }
+        }
+    }
+
+    /**
+     * Reflective LWJGL 2 OpenGL callback implementation (Minecraft 1.7.10)
+     * resolved once via {@link MethodHandle} with zero compile-time dependency
+     * on {@code org.lwjgl.*}.
+     *
+     * <p>Reuses two direct 16-int scratch {@link IntBuffer}s allocated once at
+     * bind time (satisfying LWJGL 2's 16-element buffer check on
+     * {@code glGetInteger}) so steady-state calls perform zero allocations.
+     */
+    public static final class Lwjgl2GlCallbacks implements GlCallbacks {
+        private static final int SCRATCH_INTS = MAX_DRAW_BUFFERS;
+
+        private final MethodHandle glBindFramebuffer;
+        private final MethodHandle glBlitFramebuffer;
+        private final MethodHandle glDrawBuffers;
+        private final MethodHandle glUseProgram;
+        private final MethodHandle glViewport;
+        private final MethodHandle glActiveTexture;
+        private final MethodHandle glBindTexture;
+        private final MethodHandle glGetInteger;
+        private final MethodHandle glGetIntegerBuf;
+        private final IntBuffer drawBuffersBuf;
+        private final IntBuffer intScratchBuf;
+        private final HostDiagRing diag;
+
+        private Lwjgl2GlCallbacks(
+                MethodHandle glBindFramebuffer,
+                MethodHandle glBlitFramebuffer,
+                MethodHandle glDrawBuffers,
+                MethodHandle glUseProgram,
+                MethodHandle glViewport,
+                MethodHandle glActiveTexture,
+                MethodHandle glBindTexture,
+                MethodHandle glGetInteger,
+                MethodHandle glGetIntegerBuf,
+                HostDiagRing diag) {
+            this.glBindFramebuffer = glBindFramebuffer;
+            this.glBlitFramebuffer = glBlitFramebuffer;
+            this.glDrawBuffers = glDrawBuffers;
+            this.glUseProgram = glUseProgram;
+            this.glViewport = glViewport;
+            this.glActiveTexture = glActiveTexture;
+            this.glBindTexture = glBindTexture;
+            this.glGetInteger = glGetInteger;
+            this.glGetIntegerBuf = glGetIntegerBuf;
+            this.drawBuffersBuf = ByteBuffer.allocateDirect(SCRATCH_INTS * 4)
+                    .order(ByteOrder.nativeOrder())
+                    .asIntBuffer();
+            this.intScratchBuf = ByteBuffer.allocateDirect(SCRATCH_INTS * 4)
+                    .order(ByteOrder.nativeOrder())
+                    .asIntBuffer();
+            this.diag = diag;
+        }
+
+        /** Binds LWJGL 2 OpenGL entry points from {@code loader}, or returns {@code null} if absent. */
+        public static Lwjgl2GlCallbacks bind(ClassLoader loader) {
+            return bind(loader, null);
+        }
+
+        /** Binds LWJGL 2 OpenGL entry points from {@code loader}, logging failure when {@code diag != null}. */
+        public static Lwjgl2GlCallbacks bind(ClassLoader loader, HostDiagRing diag) {
+            ClassLoader cl = loader != null ? loader : ShaderGbufferBridge.class.getClassLoader();
+            try {
+                Class<?> gl11 = Class.forName("org.lwjgl.opengl.GL11", false, cl);
+                Class<?> gl13 = Class.forName("org.lwjgl.opengl.GL13", false, cl);
+                Class<?> gl20 = Class.forName("org.lwjgl.opengl.GL20", false, cl);
+                Class<?> gl30 = loadClassOptional("org.lwjgl.opengl.GL30", cl);
+                Class<?> extFbo = gl30 == null ? loadClassOptional("org.lwjgl.opengl.EXTFramebufferObject", cl) : null;
+                Class<?> extBlit = gl30 == null ? loadClassOptional("org.lwjgl.opengl.EXTFramebufferBlit", cl) : null;
+                return bindFromClasses(gl11, gl13, gl20, gl30, extFbo, extBlit, diag);
+            } catch (ClassNotFoundException | LinkageError e) {
+                logInfo(diag, "GBUFFER_LWJGL2_UNAVAILABLE", "LWJGL 2 OpenGL classes unavailable: " + e);
+                return null;
+            }
+        }
+
+        static Lwjgl2GlCallbacks bindFromClasses(
+                Class<?> gl11,
+                Class<?> gl13,
+                Class<?> gl20,
+                Class<?> gl30,
+                Class<?> extFbo,
+                Class<?> extBlit,
+                HostDiagRing diag) {
+            MethodHandles.Lookup pub = MethodHandles.publicLookup();
+            MethodType bindType = MethodType.methodType(void.class, int.class, int.class);
+            MethodType blitType = MethodType.methodType(
+                    void.class,
+                    int.class, int.class, int.class, int.class,
+                    int.class, int.class, int.class, int.class,
+                    int.class, int.class);
+            try {
+                MethodHandle bindFbo = gl30 != null
+                        ? findStaticOptional(pub, gl30, "glBindFramebuffer", bindType)
+                        : null;
+                if (bindFbo == null && extFbo != null) {
+                    bindFbo = findStaticOptional(pub, extFbo, "glBindFramebufferEXT", bindType);
+                }
+                MethodHandle blitFbo = gl30 != null
+                        ? findStaticOptional(pub, gl30, "glBlitFramebuffer", blitType)
+                        : null;
+                if (blitFbo == null && extBlit != null) {
+                    blitFbo = findStaticOptional(pub, extBlit, "glBlitFramebufferEXT", blitType);
+                }
+                if (bindFbo == null || blitFbo == null) {
+                    logInfo(diag, "GBUFFER_LWJGL2_NO_FBO", "LWJGL 2 framebuffer bind/blit methods not found");
+                    return null;
+                }
+                MethodHandle drawBufs = pub.findStatic(
+                        gl20, "glDrawBuffers", MethodType.methodType(void.class, IntBuffer.class));
+                MethodHandle useProg = pub.findStatic(
+                        gl20, "glUseProgram", MethodType.methodType(void.class, int.class));
+                MethodHandle viewport = pub.findStatic(
+                        gl11,
+                        "glViewport",
+                        MethodType.methodType(void.class, int.class, int.class, int.class, int.class));
+                MethodHandle activeTex = pub.findStatic(
+                        gl13, "glActiveTexture", MethodType.methodType(void.class, int.class));
+                MethodHandle bindTex = pub.findStatic(
+                        gl11, "glBindTexture", MethodType.methodType(void.class, int.class, int.class));
+                MethodHandle getInt = pub.findStatic(
+                        gl11, "glGetInteger", MethodType.methodType(int.class, int.class));
+                MethodHandle getIntBuf = pub.findStatic(
+                        gl11, "glGetInteger", MethodType.methodType(void.class, int.class, IntBuffer.class));
+                return new Lwjgl2GlCallbacks(
+                        bindFbo, blitFbo, drawBufs, useProg, viewport, activeTex, bindTex, getInt, getIntBuf, diag);
+            } catch (NoSuchMethodException | IllegalAccessException | LinkageError e) {
+                logInfo(diag, "GBUFFER_LWJGL2_BIND_FAILED", "LWJGL 2 OpenGL method binding failed: " + e);
+                return null;
+            }
+        }
+
+        @Override
+        public void bindFramebuffer(int target, int framebuffer) {
+            try {
+                glBindFramebuffer.invokeExact(target, framebuffer);
+            } catch (Throwable t) {
+                throw wrapGlFailure(diag, "LWJGL2.glBindFramebuffer", t);
+            }
+        }
+
+        @Override
+        public void drawBuffers(int[] buffers) {
+            drawBuffersBuf.clear();
+            if (buffers == null || buffers.length == 0) {
+                drawBuffersBuf.put(GL_NONE);
+            } else {
+                if (buffers.length > SCRATCH_INTS) {
+                    throw new IllegalArgumentException("Too many draw buffers: " + buffers.length);
+                }
+                drawBuffersBuf.put(buffers);
+            }
+            drawBuffersBuf.flip();
+            try {
+                glDrawBuffers.invokeExact(drawBuffersBuf);
+            } catch (Throwable t) {
+                throw wrapGlFailure(diag, "LWJGL2.glDrawBuffers", t);
+            }
+        }
+
+        @Override
+        public void useProgram(int program) {
+            try {
+                glUseProgram.invokeExact(program);
+            } catch (Throwable t) {
+                throw wrapGlFailure(diag, "LWJGL2.glUseProgram", t);
+            }
+        }
+
+        @Override
+        public void viewport(int x, int y, int width, int height) {
+            try {
+                glViewport.invokeExact(x, y, width, height);
+            } catch (Throwable t) {
+                throw wrapGlFailure(diag, "LWJGL2.glViewport", t);
+            }
+        }
+
+        @Override
+        public void activeTexture(int textureUnit) {
+            try {
+                glActiveTexture.invokeExact(textureUnit);
+            } catch (Throwable t) {
+                throw wrapGlFailure(diag, "LWJGL2.glActiveTexture", t);
+            }
+        }
+
+        @Override
+        public void bindTexture2D(int texture) {
+            try {
+                glBindTexture.invokeExact(GL_TEXTURE_2D, texture);
+            } catch (Throwable t) {
+                throw wrapGlFailure(diag, "LWJGL2.glBindTexture", t);
+            }
+        }
+
+        @Override
+        public void blitDepth(int srcFbo, int dstFbo, int srcWidth, int srcHeight, int dstWidth, int dstHeight) {
+            int prevRead = getInteger(GL_READ_FRAMEBUFFER_BINDING);
+            int prevDraw = getInteger(GL_FRAMEBUFFER_BINDING);
+            try {
+                bindFramebuffer(GL_READ_FRAMEBUFFER, srcFbo);
+                bindFramebuffer(GL_DRAW_FRAMEBUFFER, dstFbo);
+                glBlitFramebuffer.invokeExact(
+                        0, 0, srcWidth, srcHeight,
+                        0, 0, dstWidth, dstHeight,
+                        GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+            } catch (Throwable t) {
+                throw wrapGlFailure(diag, "LWJGL2.glBlitFramebuffer", t);
+            } finally {
+                restoreReadDrawFbos(this, prevRead, prevDraw, diag);
+            }
+        }
+
+        @Override
+        public int getBoundFramebuffer() {
+            return getInteger(GL_FRAMEBUFFER_BINDING);
+        }
+
+        @Override
+        public int getBoundProgram() {
+            return getInteger(GL_CURRENT_PROGRAM);
+        }
+
+        @Override
+        public boolean getViewport(int[] out4) {
+            if (out4 == null || out4.length < 4) {
+                throw new IllegalArgumentException("out4 must have length >= 4");
+            }
+            intScratchBuf.clear();
+            try {
+                glGetIntegerBuf.invokeExact(GL_VIEWPORT, intScratchBuf);
+            } catch (Throwable t) {
+                throw wrapGlFailure(diag, "LWJGL2.glGetInteger(IntBuffer)", t);
+            }
+            out4[0] = intScratchBuf.get(0);
+            out4[1] = intScratchBuf.get(1);
+            out4[2] = intScratchBuf.get(2);
+            out4[3] = intScratchBuf.get(3);
+            return true;
+        }
+
+        private int getInteger(int pname) {
+            try {
+                return (int) glGetInteger.invokeExact(pname);
+            } catch (Throwable t) {
+                throw wrapGlFailure(diag, "LWJGL2.glGetInteger", t);
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Internal helpers
+    // -----------------------------------------------------------------------
+
+    private static void restoreReadDrawFbos(GlCallbacks gl, int prevRead, int prevDraw, HostDiagRing diag) {
+        Throwable first = null;
+        try {
+            gl.bindFramebuffer(GL_READ_FRAMEBUFFER, prevRead);
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            logWarn(diag, "GBUFFER_BLIT_RESTORE_FAILED", "restore GL_READ_FRAMEBUFFER failed: " + t);
+            first = t;
+        }
+        try {
+            gl.bindFramebuffer(GL_DRAW_FRAMEBUFFER, prevDraw);
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            logWarn(diag, "GBUFFER_BLIT_RESTORE_FAILED", "restore GL_DRAW_FRAMEBUFFER failed: " + t);
+            if (first == null) {
+                first = t;
+            }
+        }
+        rethrowIfPresent(first);
+    }
+
+    private static int[] copyDrawBuffers(int[] buffers) {
+        if (buffers == null) {
+            return null;
+        }
+        if (buffers.length > MAX_DRAW_BUFFERS) {
+            throw new IllegalArgumentException("Too many draw buffers: " + buffers.length);
+        }
+        return buffers.clone();
+    }
+
+    private static void validateMatrix(float[] m, String name) {
+        if (m == null || m.length < 16) {
+            throw new IllegalArgumentException(name + " must have length >= 16");
+        }
+    }
+
+    private static void validateSlice(byte[] buf, int offset, int length, String name) {
+        if (buf == null) {
+            throw new IllegalArgumentException(name + " must not be null");
+        }
+        if (offset < 0 || length < 0 || buf.length - offset < length) {
+            throw new IllegalArgumentException(
+                    name + " slice [" + offset + ", " + offset + "+" + length
+                            + ") exceeds length " + buf.length);
+        }
+    }
+
+    private static float normalizeUnitAngle(float angle) {
+        if (!Float.isFinite(angle)) {
+            return 0.25f;
+        }
+        double a = (double) angle - Math.floor(angle);
+        float f = (float) a;
+        if (f >= 1.0f || f <= 0.0f) {
+            return 0.0f;
+        }
+        return f;
+    }
+
+    private static float toShadowAngle(float unitSunAngle) {
+        float sha = unitSunAngle < 0.5f ? unitSunAngle : (unitSunAngle - 0.5f);
+        if (sha >= 0.5f || sha <= 0.0f) {
+            return 0.0f;
+        }
+        return sha;
+    }
+
+    private static double snapIntervalResidual(double s, double interval) {
+        if (!Double.isFinite(s) || !(interval > 0.0) || !Double.isFinite(interval)) {
+            return 0.0;
+        }
+        double q = s / interval;
+        if (Double.isFinite(q) && Math.abs(q) < 4.5e15) {
+            double rem = s - Math.floor(q + 0.5) * interval;
+            return Double.isFinite(rem) ? rem : 0.0;
+        }
+        double r = s % interval;
+        if (!Double.isFinite(r)) {
+            return 0.0;
+        }
+        double half = interval * 0.5;
+        if (r > half) {
+            return r - interval;
+        }
+        if (r < -half) {
+            return r + interval;
+        }
+        return r;
+    }
+
+    private static float clamp01(float v) {
+        if (!Float.isFinite(v) || v <= 0.0f) {
+            return 0.0f;
+        }
+        return v >= 1.0f ? 1.0f : v;
+    }
+
+    private static int clampInt(int v, int min, int max) {
+        if (v < min) {
+            return min;
+        }
+        return v > max ? max : v;
+    }
+
+    private static boolean eqAscii(String s, int start, int end, String lowerLiteral) {
+        int len = lowerLiteral.length();
+        if (end - start != len) {
+            return false;
+        }
+        for (int i = 0; i < len; i++) {
+            char c = s.charAt(start + i);
+            if (c >= 'A' && c <= 'Z') {
+                c = (char) (c + ('a' - 'A'));
+            }
+            if (c != lowerLiteral.charAt(i)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean startsWithAscii(String s, int start, int end, String lowerPrefix) {
+        int len = lowerPrefix.length();
+        if (end - start < len) {
+            return false;
+        }
+        for (int i = 0; i < len; i++) {
+            char c = s.charAt(start + i);
+            if (c >= 'A' && c <= 'Z') {
+                c = (char) (c + ('a' - 'A'));
+            }
+            if (c != lowerPrefix.charAt(i)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static Class<?> loadClassOptional(String binaryName, ClassLoader loader) {
+        try {
+            return Class.forName(binaryName, false, loader);
+        } catch (ClassNotFoundException | LinkageError e) {
+            return null;
+        }
+    }
+
+    private static MethodHandle findStaticOptional(
+            MethodHandles.Lookup lookup, Class<?> owner, String name, MethodType type) {
+        try {
+            return lookup.findStatic(owner, name, type);
+        } catch (NoSuchMethodException | IllegalAccessException | LinkageError e) {
+            return null;
+        }
+    }
+
+    private static RuntimeException wrapGlFailure(HostDiagRing diag, String callName, Throwable t) {
+        if (t instanceof Error) {
+            throw (Error) t;
+        }
+        logWarn(diag, "GBUFFER_GL_CALL_FAILED", callName + " failed: " + t);
+        if (t instanceof RuntimeException) {
+            return (RuntimeException) t;
+        }
+        return new IllegalStateException(callName + " failed", t);
+    }
+
+    private static void logInfo(HostDiagRing diag, String code, String message) {
+        if (diag != null) {
+            diag.info(code, message);
+        }
+    }
+
+    private static void logWarn(HostDiagRing diag, String code, String message) {
+        if (diag != null) {
+            diag.warn(code, message);
+        }
+    }
+
+    private static void putShortLe(byte[] buf, int off, int value) {
+        buf[off] = (byte) (value & 0xFF);
+        buf[off + 1] = (byte) ((value >>> 8) & 0xFF);
+    }
+
+    private static void putIntLe(byte[] buf, int off, int value) {
+        buf[off] = (byte) (value & 0xFF);
+        buf[off + 1] = (byte) ((value >>> 8) & 0xFF);
+        buf[off + 2] = (byte) ((value >>> 16) & 0xFF);
+        buf[off + 3] = (byte) ((value >>> 24) & 0xFF);
+    }
+
+    private static void putFloatLe(byte[] buf, int off, float value) {
+        putIntLe(buf, off, Float.floatToIntBits(value));
+    }
+
+    private static void putDoubleLe(byte[] buf, int off, double value) {
+        long bits = Double.doubleToLongBits(value);
+        putIntLe(buf, off, (int) bits);
+        putIntLe(buf, off + 4, (int) (bits >>> 32));
+    }
+
+    private static void putMat4Le(byte[] buf, int off, float[] m) {
+        for (int i = 0; i < 16; i++) {
+            putFloatLe(buf, off + i * 4, m[i]);
+        }
+    }
+
+    private static void putVec3PaddedLe(byte[] buf, int off, float x, float y, float z) {
+        putFloatLe(buf, off, x);
+        putFloatLe(buf, off + 4, y);
+        putFloatLe(buf, off + 8, z);
+        putIntLe(buf, off + 12, 0);
+    }
+
+    private static int getUnsignedShortLe(byte[] buf, int off) {
+        return (buf[off] & 0xFF) | ((buf[off + 1] & 0xFF) << 8);
+    }
+
+    private static int getIntLe(byte[] buf, int off) {
+        return (buf[off] & 0xFF)
+                | ((buf[off + 1] & 0xFF) << 8)
+                | ((buf[off + 2] & 0xFF) << 16)
+                | ((buf[off + 3] & 0xFF) << 24);
+    }
+
+    private static float getFloatLe(byte[] buf, int off) {
+        return Float.intBitsToFloat(getIntLe(buf, off));
+    }
+
+    private static double getDoubleLe(byte[] buf, int off) {
+        long lo = getIntLe(buf, off) & 0xFFFFFFFFL;
+        long hi = getIntLe(buf, off + 4) & 0xFFFFFFFFL;
+        return Double.longBitsToDouble(lo | (hi << 32));
+    }
+
+    private static void getMat4Le(byte[] buf, int off, float[] m) {
+        for (int i = 0; i < 16; i++) {
+            m[i] = getFloatLe(buf, off + i * 4);
+        }
+    }
+
+    private static void getVec3Le(byte[] buf, int off, float[] v) {
+        v[0] = getFloatLe(buf, off);
+        v[1] = getFloatLe(buf, off + 4);
+        v[2] = getFloatLe(buf, off + 8);
+    }
+}
