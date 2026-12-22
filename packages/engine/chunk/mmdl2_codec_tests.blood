@@ -1,0 +1,697 @@
+namespace chunk
+
+// Unit, round-trip, corruption/overflow rejection, vanilla parity, biome-blend
+// accuracy, and `@budget(max_heap_allocs: 0)` tests for `mmdl2_codec.blood`.
+
+priv fn mmdl2_t_clone_bytes(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        out.push(src[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn mmdl2_t_abs_f32(a: f32) -> f32 {
+    if a < 0.0f32 { -a } else { a }
+}
+
+priv fn mmdl2_t_abs_diff_u8(a: u32, b: u32) -> u32 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn mmdl2_t_max_abgr_err(a: u32, b: u32) -> u32 {
+    let er: u32 = mmdl2_t_abs_diff_u8(a & 0xFFu32, b & 0xFFu32)
+    let eg: u32 = mmdl2_t_abs_diff_u8((a >> 8u32) & 0xFFu32, (b >> 8u32) & 0xFFu32)
+    let eb: u32 = mmdl2_t_abs_diff_u8((a >> 16u32) & 0xFFu32, (b >> 16u32) & 0xFFu32)
+    let ea: u32 = mmdl2_t_abs_diff_u8((a >> 24u32) & 0xFFu32, (b >> 24u32) & 0xFFu32)
+    std.num.max<u32>(std.num.max<u32>(er, eg), std.num.max<u32>(eb, ea))
+}
+
+priv fn mmdl2_t_make_quad(
+    x0: f32,
+    y0: f32,
+    z0: f32,
+    x1: f32,
+    y1: f32,
+    z1: f32,
+    nx: i8,
+    ny: i8,
+    nz: i8,
+    cull_face: u8,
+    tint_channel: u8,
+    shade: u8,
+    sprite_flags: u8,
+) -> Mmdl2Quad {
+    Mmdl2Quad {
+        verts: [
+            Mmdl2Vertex.from_blocks(x0, y0, z0, 0u16, 0u16, nx, ny, nz),
+            Mmdl2Vertex.from_blocks(x1, y0, z1, 65535u16, 0u16, nx, ny, nz),
+            Mmdl2Vertex.from_blocks(x1, y1, z1, 65535u16, 65535u16, nx, ny, nz),
+            Mmdl2Vertex.from_blocks(x0, y1, z0, 0u16, 65535u16, nx, ny, nz),
+        ],
+        cull_face: cull_face,
+        tint_channel: tint_channel,
+        shade: shade,
+        sprite_flags: sprite_flags,
+    }
+}
+
+priv fn mmdl2_t_build_sample_pack() -> Mmdl2Pack {
+    let pack: Mmdl2Pack = Mmdl2Pack.new()
+    pack.flags = MMDL2_PACK_FLAG_NETHER_SHADE
+
+    // Quad 0 & 1: cross-shaped flower (uncullable diagonal quads, cutout, grass-tinted).
+    pack.quads.push(mmdl2_t_make_quad(
+        0.15f32, 0.0f32, 0.15f32, 0.85f32, 0.8f32, 0.85f32,
+        90i8, 0i8, -90i8, MMDL2_CULL_NONE, MMDL2_TINT_GRASS, 1u8, MMDL2_SPRITE_CUTOUT,
+    ))
+    pack.quads.push(mmdl2_t_make_quad(
+        0.85f32, 0.0f32, 0.15f32, 0.15f32, 0.8f32, 0.85f32,
+        -90i8, 0i8, -90i8, MMDL2_CULL_NONE, MMDL2_TINT_GRASS, 1u8, MMDL2_SPRITE_CUTOUT,
+    ))
+
+    // Quad 2 (bottom, culled by FACE_DOWN) & Quad 3 (top at y = 0.5, uncullable).
+    pack.quads.push(Mmdl2Quad {
+        verts: [
+            Mmdl2Vertex.from_blocks(0.0f32, 0.0f32, 0.0f32, 0u16, 0u16, 0i8, -127i8, 0i8),
+            Mmdl2Vertex.from_blocks(1.0f32, 0.0f32, 0.0f32, 32768u16, 0u16, 0i8, -127i8, 0i8),
+            Mmdl2Vertex.from_blocks(1.0f32, 0.0f32, 1.0f32, 32768u16, 32768u16, 0i8, -127i8, 0i8),
+            Mmdl2Vertex.from_blocks(0.0f32, 0.0f32, 1.0f32, 0u16, 32768u16, 0i8, -127i8, 0i8),
+        ],
+        cull_face: FACE_DOWN,
+        tint_channel: MMDL2_TINT_NONE,
+        shade: 1u8,
+        sprite_flags: 0u8,
+    })
+    pack.quads.push(Mmdl2Quad {
+        verts: [
+            Mmdl2Vertex.from_blocks(0.0f32, 0.5f32, 0.0f32, 100u16, 200u16, 0i8, 127i8, 0i8),
+            Mmdl2Vertex.from_blocks(0.0f32, 0.5f32, 1.0f32, 100u16, 400u16, 0i8, 127i8, 0i8),
+            Mmdl2Vertex.from_blocks(1.0f32, 0.5f32, 1.0f32, 300u16, 400u16, 0i8, 127i8, 0i8),
+            Mmdl2Vertex.from_blocks(1.0f32, 0.5f32, 0.0f32, 300u16, 200u16, 0i8, 127i8, 0i8),
+        ],
+        cull_face: MMDL2_CULL_NONE,
+        tint_channel: MMDL2_TINT_CONSTANT,
+        shade: 1u8,
+        sprite_flags: 0u8,
+    })
+
+    // Variant 0: flower (2 quads, mask 0). Variant 1: slab (2 quads, FACE_BIT_DOWN).
+    pack.variants.push(Mmdl2Variant.new(1u16, 0u32, 2u16, mmdl2_variant_cull_mask(pack.quads.view_of()[0u64..2u64])))
+    pack.variants.push(Mmdl2Variant.new(1u16, 2u32, 2u16, mmdl2_variant_cull_mask(pack.quads.view_of()[2u64..4u64])))
+
+    // State 0: flower with XZ offset. State 1: bottom slab with constant tint. State 2: fast cube.
+    pack.states.push(Mmdl2StateEntry.new(
+        0u32, 1u16, FAST_PASS_CUTOUT, MMDL2_STATE_OFFSET_XZ, MMDL2_FAST_CUBE_NONE, TINT_WHITE,
+    ))
+    pack.states.push(Mmdl2StateEntry.new(
+        1u32, 1u16, FAST_PASS_SOLID, 0u8, MMDL2_FAST_CUBE_NONE, 0xFF80A0C0u32,
+    ))
+    pack.states.push(Mmdl2StateEntry.new(
+        0u32, 0u16, FAST_PASS_SOLID, MMDL2_STATE_OPAQUE_FULL, 42u16, TINT_WHITE,
+    ))
+
+    // Two biome colors (plains, swamp).
+    pack.biomes.push(Mmdl2BiomeColor {
+        grass_abgr8: 0xFF55C079u32,
+        foliage_abgr8: 0xFF30B559u32,
+        water_abgr8: 0xFFE4763Fu32,
+    })
+    pack.biomes.push(Mmdl2BiomeColor {
+        grass_abgr8: 0xFF39706Au32,
+        foliage_abgr8: 0xFF39706Au32,
+        water_abgr8: 0xFF647B61u32,
+    })
+    pack
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mmdl2_t_budget_validate_and_encode(pack: Mmdl2Pack, raw: [u8], mut dst: [u8]) -> u64 {
+    let ok_val: u64 = match mmdl2_validate(raw) {
+        .Ok(lay) => lay.header.total_bytes.to_u64(),
+        .Err(_) => 0u64,
+    }
+    let ok_enc: u64 = match mmdl2_encode_into(pack, mut dst) {
+        .Ok(n) => n,
+        .Err(_) => 0u64,
+    }
+    if ok_val == ok_enc { ok_val } else { 0u64 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mmdl2_t_budget_emit(
+    pack: Mmdl2Pack,
+    raw: [u8],
+    lay: Mmdl2Layout,
+    sec: PaddedSection18,
+    biome: Mmdl2BiomeColor,
+    mut scratch: MesherScratch,
+) -> (u32, u32) {
+    scratch.clear()
+    let q_flower: u32 = emit_mmdl2_state_quads(
+        pack, 0u32, sec, 4u32, 2u32, 7u32, 1i32, 64i32, -3i32, biome, 9u16, mut scratch,
+    )
+    let q_slab: u32 = emit_mmdl2_raw_state_quads(
+        raw, lay, 1u32, sec, 4u32, 1u32, 7u32, 1i32, 63i32, -3i32, biome, 9u16, mut scratch,
+    )
+    (q_flower, q_slab)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mmdl2_t_budget_blend(
+    input: [Mmdl2BiomeColor],
+    radius: u32,
+    mut out: [Mmdl2BiomeColor],
+) -> bool {
+    blend_biome_column_grid(input, radius, mut out)
+}
+
+test "mmdl2_pack encode/decode round-trip, fast-cube lookup, and fixed-point precision" {
+    // Exact powers-of-1/16 round-trip and negative vanilla model extent (-1.0..+2.0).
+    assert mmdl2_pos_decode(mmdl2_pos_encode(-1.0f32)) == -1.0f32
+    assert mmdl2_pos_decode(mmdl2_pos_encode(0.0f32)) == 0.0f32
+    assert mmdl2_pos_decode(mmdl2_pos_encode(0.0625f32)) == 0.0625f32
+    assert mmdl2_pos_decode(mmdl2_pos_encode(0.5f32)) == 0.5f32
+    assert mmdl2_pos_decode(mmdl2_pos_encode(1.0f32)) == 1.0f32
+    assert mmdl2_pos_decode(mmdl2_pos_encode(2.0f32)) == 2.0f32
+    assert mmdl2_pos_encode(-100.0f32) == 0u16
+    assert mmdl2_pos_encode(100.0f32) == 65535u16
+    assert mmdl2_normal_encode(1.0f32) == 127i8
+    assert mmdl2_normal_encode(-1.0f32) == -127i8
+    assert mmdl2_normal_encode(0.0f32) == 0i8
+
+    let pack: Mmdl2Pack = mmdl2_t_build_sample_pack()
+    let expected_size: u64 = MMDL2_HEADER_BYTES
+        + 3u64 * MMDL2_STATE_BYTES
+        + 2u64 * MMDL2_VARIANT_BYTES
+        + 4u64 * MMDL2_QUAD_BYTES
+        + 2u64 * MMDL2_BIOME_BYTES
+    assert mmdl2_encoded_size(pack) == .Ok(expected_size)
+
+    let encoded: Vec<u8> = match mmdl2_encode(pack) {
+        .Ok(b) => b,
+        .Err(_) => {
+            assert false
+            Vec.new<u8>()
+        },
+    }
+    assert encoded.len() == expected_size
+    assert prim.read_u32_le(encoded.view_of(), 0u64) == .Some(MMDL2_MAGIC)
+    assert prim.read_u32_le(encoded.view_of(), 4u64) == .Some(MMDL2_VERSION)
+    assert prim.read_u32_le(encoded.view_of(), 28u64) == .Some(expected_size.to_u32())
+
+    // Zero-alloc validate + encode_into check.
+    let dst: [u8; 512] = [0u8; 512]
+    assert mmdl2_t_budget_validate_and_encode(pack, encoded.view_of(), mut dst) == expected_size
+    assert std.bytes.eq(encoded.view_of(), dst[0u64..expected_size])
+
+    // Destination too small returns DestinationTooSmall without panic.
+    let tiny: [u8; 16] = [0u8; 16]
+    assert mmdl2_encode_into(pack, mut tiny) == .Err(Mmdl2Error.DestinationTooSmall)
+
+    // Full decode matches every field.
+    let decoded: Mmdl2Pack = match mmdl2_decode(encoded.view_of()) {
+        .Ok(p) => p,
+        .Err(_) => {
+            assert false
+            Mmdl2Pack.new()
+        },
+    }
+    assert decoded.flags == pack.flags
+    assert decoded.states.len() == pack.states.len()
+    assert decoded.variants.len() == pack.variants.len()
+    assert decoded.quads.len() == pack.quads.len()
+    assert decoded.biomes.len() == pack.biomes.len()
+    let i: u64 = 0u64
+    while i < pack.states.len() {
+        assert decoded.states[i] == pack.states[i]
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < pack.variants.len() {
+        assert decoded.variants[j] == pack.variants[j]
+        j += 1u64
+    }
+    let k: u64 = 0u64
+    while k < pack.quads.len() {
+        assert decoded.quads[k] == pack.quads[k]
+        k += 1u64
+    }
+    let b: u64 = 0u64
+    while b < pack.biomes.len() {
+        assert decoded.biomes[b] == pack.biomes[b]
+        b += 1u64
+    }
+
+    assert mmdl2_state_fast_cube_id(decoded.states[0u64]) is .None
+    assert mmdl2_state_fast_cube_id(decoded.states[2u64]) == .Some(42u16)
+    assert decoded.biome_or_white(0u32) == pack.biomes[0u64]
+    assert decoded.biome_or_white(99u32) == Mmdl2BiomeColor.white()
+
+    // Empty pack round-trips cleanly.
+    let empty: Mmdl2Pack = Mmdl2Pack.new()
+    let empty_bytes: Vec<u8> = match mmdl2_encode(empty) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            Vec.new<u8>()
+        },
+    }
+    assert empty_bytes.len() == MMDL2_HEADER_BYTES
+    assert mmdl2_validate(empty_bytes.view_of()) is .Ok(_)
+}
+
+test "mmdl2_validate rejects every truncated, corrupt, and overflowing blob" {
+    let pack: Mmdl2Pack = mmdl2_t_build_sample_pack()
+    let good: Vec<u8> = match mmdl2_encode(pack) {
+        .Ok(b) => b,
+        .Err(_) => {
+            assert false
+            Vec.new<u8>()
+        },
+    }
+    let gv: [u8] = good.view_of()
+
+    // Empty and every prefix shorter than total_bytes is rejected as Truncated.
+    let t: u64 = 0u64
+    while t < gv.len() {
+        assert mmdl2_validate(gv[0u64..t]) == .Err(Mmdl2Error.Truncated)
+        t += 1u64
+    }
+
+    // Trailing byte is rejected.
+    let with_tail: Vec<u8> = mmdl2_t_clone_bytes(gv)
+    with_tail.push(0u8)
+    assert mmdl2_validate(with_tail.view_of()) == .Err(Mmdl2Error.TrailingBytes)
+
+    // Bad magic.
+    let bad_magic: Vec<u8> = mmdl2_t_clone_bytes(gv)
+    let _ = prim.write_u32_le(mut bad_magic.view_of_mut(), 0u64, 0x4C44_4D4Du32)
+    assert mmdl2_validate(bad_magic.view_of()) == .Err(Mmdl2Error.BadMagic)
+
+    // Bad version.
+    let bad_ver: Vec<u8> = mmdl2_t_clone_bytes(gv)
+    let _ = prim.write_u32_le(mut bad_ver.view_of_mut(), 4u64, 2u32)
+    assert mmdl2_validate(bad_ver.view_of()) == .Err(Mmdl2Error.BadVersion)
+
+    // Count * stride overflow beyond u32::MAX (quad_count = 0xFFFF_FFFF).
+    let ovf_quad: Vec<u8> = mmdl2_t_clone_bytes(gv)
+    let _ = prim.write_u32_le(mut ovf_quad.view_of_mut(), 20u64, std.u32.MAX)
+    assert mmdl2_validate(ovf_quad.view_of()) == .Err(Mmdl2Error.SizeOverflow)
+
+    // Combined table sum overflow beyond u32::MAX (state_count = 0x2000_0000 -> 8 GiB).
+    let ovf_sum: Vec<u8> = mmdl2_t_clone_bytes(gv)
+    let _ = prim.write_u32_le(mut ovf_sum.view_of_mut(), 12u64, 0x2000_0000u32)
+    assert mmdl2_validate(ovf_sum.view_of()) == .Err(Mmdl2Error.SizeOverflow)
+
+    // total_bytes header mismatch.
+    let bad_tot: Vec<u8> = mmdl2_t_clone_bytes(gv)
+    let _ = prim.write_u32_le(mut bad_tot.view_of_mut(), 28u64, (gv.len() + 1u64).to_u32())
+    assert mmdl2_validate(bad_tot.view_of()) == .Err(Mmdl2Error.TotalBytesMismatch)
+
+    // State 0 invalid render_pass (4).
+    let bad_rp: Vec<u8> = mmdl2_t_clone_bytes(gv)
+    bad_rp[MMDL2_HEADER_BYTES + 6u64] = 4u8
+    assert mmdl2_validate(bad_rp.view_of()) == .Err(Mmdl2Error.InvalidRenderPass)
+
+    // State 0 reserved flag bit (0x80).
+    let bad_sf: Vec<u8> = mmdl2_t_clone_bytes(gv)
+    bad_sf[MMDL2_HEADER_BYTES + 7u64] = 0x80u8
+    assert mmdl2_validate(bad_sf.view_of()) == .Err(Mmdl2Error.InvalidStateFlags)
+
+    // State 0 non-zero pad.
+    let bad_sp: Vec<u8> = mmdl2_t_clone_bytes(gv)
+    bad_sp[MMDL2_HEADER_BYTES + 10u64] = 1u8
+    assert mmdl2_validate(bad_sp.view_of()) == .Err(Mmdl2Error.InvalidStatePad)
+
+    // State 0 variant range out of bounds (first_variant + variant_count > 2).
+    let bad_vr: Vec<u8> = mmdl2_t_clone_bytes(gv)
+    let _ = prim.write_u16_le(mut bad_vr.view_of_mut(), MMDL2_HEADER_BYTES + 4u64, 3u16)
+    assert mmdl2_validate(bad_vr.view_of()) == .Err(Mmdl2Error.VariantRangeOutOfBounds)
+
+    // State 0 u32 wraparound first_variant = u32::MAX, count = 2.
+    let bad_vw: Vec<u8> = mmdl2_t_clone_bytes(gv)
+    let _ = prim.write_u32_le(mut bad_vw.view_of_mut(), MMDL2_HEADER_BYTES, std.u32.MAX)
+    let _ = prim.write_u16_le(mut bad_vw.view_of_mut(), MMDL2_HEADER_BYTES + 4u64, 2u16)
+    assert mmdl2_validate(bad_vw.view_of()) == .Err(Mmdl2Error.VariantRangeOutOfBounds)
+
+    let var_off: u64 = MMDL2_HEADER_BYTES + 3u64 * MMDL2_STATE_BYTES
+    // Variant 0 quad range out of bounds.
+    let bad_qr: Vec<u8> = mmdl2_t_clone_bytes(gv)
+    let _ = prim.write_u16_le(mut bad_qr.view_of_mut(), var_off + 6u64, 5u16)
+    assert mmdl2_validate(bad_qr.view_of()) == .Err(Mmdl2Error.QuadRangeOutOfBounds)
+
+    // Variant 0 invalid cull_face_mask (0x40).
+    let bad_cm: Vec<u8> = mmdl2_t_clone_bytes(gv)
+    bad_cm[var_off + 8u64] = 0x40u8
+    assert mmdl2_validate(bad_cm.view_of()) == .Err(Mmdl2Error.InvalidCullFaceMask)
+
+    // Variant 0 non-zero pad.
+    let bad_vp: Vec<u8> = mmdl2_t_clone_bytes(gv)
+    bad_vp[var_off + 9u64] = 1u8
+    assert mmdl2_validate(bad_vp.view_of()) == .Err(Mmdl2Error.InvalidVariantPad)
+
+    let quad_off: u64 = var_off + 2u64 * MMDL2_VARIANT_BYTES
+    // Quad 0 invalid cull_face (7).
+    let bad_cf: Vec<u8> = mmdl2_t_clone_bytes(gv)
+    bad_cf[quad_off + 52u64] = 7u8
+    assert mmdl2_validate(bad_cf.view_of()) == .Err(Mmdl2Error.InvalidCullFace)
+
+    // Quad 0 invalid tint_channel (5).
+    let bad_tc: Vec<u8> = mmdl2_t_clone_bytes(gv)
+    bad_tc[quad_off + 53u64] = 5u8
+    assert mmdl2_validate(bad_tc.view_of()) == .Err(Mmdl2Error.InvalidTintChannel)
+
+    // Quad 0 invalid shade (2).
+    let bad_sh: Vec<u8> = mmdl2_t_clone_bytes(gv)
+    bad_sh[quad_off + 54u64] = 2u8
+    assert mmdl2_validate(bad_sh.view_of()) == .Err(Mmdl2Error.InvalidShadeFlag)
+
+    // Quad 0 invalid sprite_flags (0x08).
+    let bad_spf: Vec<u8> = mmdl2_t_clone_bytes(gv)
+    bad_spf[quad_off + 55u64] = 0x08u8
+    assert mmdl2_validate(bad_spf.view_of()) == .Err(Mmdl2Error.InvalidSpriteFlags)
+    assert mmdl2_decode(bad_spf.view_of()) is .Err(_)
+}
+
+test "mmdl2_get_seed exact vanilla vectors and weighted variant determinism" {
+    // Verified against vanilla Minecraft 1.21.1 and 26.1.2 Mth.getSeed(int, int, int) bytecode
+    // (32-bit wrapping `x * 3129871` sign-extended to i64, arithmetic `>> 16`).
+    assert mmdl2_get_seed(0i32, 0i32, 0i32) == 0i64
+    assert mmdl2_get_seed(1i32, 64i32, -3i32) == -62687207132611i64
+    assert mmdl2_get_seed(-1000i32, 12i32, 9999i32) == 6494722632508i64
+    assert mmdl2_get_seed(1000i32, -64i32, -500i32) == 106094108391851i64
+    assert mmdl2_get_seed(-687i32, 0i32, 0i32) == -31399195787570i64
+    assert mmdl2_get_seed(686i32, 0i32, 0i32) == -36903954281238i64
+    assert mmdl2_get_seed(687i32, 0i32, 0i32) == -31399196507547i64
+
+    // Exact SingleThreadedRandomSource.nextInt draws for power-of-two and general bounds.
+    let s0: i64 = mmdl2_get_seed(1i32, 64i32, -3i32)
+    assert mmdl2_seed_next_int(s0, 10u64) == 4u64
+    assert mmdl2_seed_next_int(s0, 4u64) == 2u64
+    assert mmdl2_seed_next_int(mmdl2_get_seed(-1000i32, 12i32, 9999i32), 10u64) == 8u64
+    assert mmdl2_seed_next_int(mmdl2_get_seed(-1000i32, 12i32, 9999i32), 4u64) == 3u64
+
+    // Weighted selection: weights [1, 0, 3, 6] (total 10). Index 1 (weight 0) must never appear.
+    let vars: [Mmdl2Variant; 4] = [
+        Mmdl2Variant.new(1u16, 0u32, 1u16, 0u8),
+        Mmdl2Variant.new(0u16, 0u32, 1u16, 0u8),
+        Mmdl2Variant.new(3u16, 0u32, 1u16, 0u8),
+        Mmdl2Variant.new(6u16, 0u32, 1u16, 0u8),
+    ]
+    let st_rand: Mmdl2StateEntry = Mmdl2StateEntry.new(
+        0u32, 4u16, FAST_PASS_SOLID, MMDL2_STATE_RANDOM_VARIANT, MMDL2_FAST_CUBE_NONE, TINT_WHITE,
+    )
+    let st_fixed: Mmdl2StateEntry = Mmdl2StateEntry.new(
+        0u32, 4u16, FAST_PASS_SOLID, 0u8, MMDL2_FAST_CUBE_NONE, TINT_WHITE,
+    )
+    assert mmdl2_select_variant_index(vars, st_fixed, 1i32, 64i32, -3i32) == .Some(0u32)
+
+    let counts: [u32; 4] = [0u32; 4]
+    let gz: i32 = -20i32
+    while gz < 20i32 {
+        let gx: i32 = -25i32
+        while gx < 25i32 {
+            let .Some(p1) = mmdl2_select_variant_index(vars, st_rand, gx, 64i32, gz) else {
+                assert false
+                break
+            }
+            let p2: Option<u32> = mmdl2_select_variant_index(vars, st_rand, gx, 64i32, gz)
+            assert p2 == .Some(p1)
+            counts[p1.to_u64()] += 1u32
+            gx += 1i32
+        }
+        gz += 1i32
+    }
+    // 2,000 samples: expected ~200, 0, ~600, ~1200.
+    assert counts[0u64] + counts[1u64] + counts[2u64] + counts[3u64] == 2000u32
+    assert counts[1u64] == 0u32
+    assert counts[0u64] > 140u32 && counts[0u64] < 260u32
+    assert counts[2u64] > 520u32 && counts[2u64] < 680u32
+    assert counts[3u64] > 1100u32 && counts[3u64] < 1300u32
+
+    // All-zero weights fall back cleanly to first_variant.
+    let zero_vars: [Mmdl2Variant; 2] = [
+        Mmdl2Variant.new(0u16, 0u32, 1u16, 0u8),
+        Mmdl2Variant.new(0u16, 0u32, 1u16, 0u8),
+    ]
+    let st_zero: Mmdl2StateEntry = Mmdl2StateEntry.new(
+        0u32, 2u16, FAST_PASS_SOLID, MMDL2_STATE_RANDOM_VARIANT, MMDL2_FAST_CUBE_NONE, TINT_WHITE,
+    )
+    assert mmdl2_select_variant_index(zero_vars, st_zero, 5i32, 10i32, 15i32) == .Some(0u32)
+}
+
+test "mmdl2_block_offset xz and xyz exact values, y-invariance, and clamping" {
+    // At (0, *, 0), seed is 0 -> nibbles (0, 0, 0) -> (-0.25, -0.2, -0.25).
+    let (ox0, oz0): (f32, f32) = mmdl2_block_offset_xz(0i32, 0i32, 0i32, 0.25f32)
+    assert ox0 == -0.25f32 && oz0 == -0.25f32
+    let (ox0b, oy0b, oz0b): (f32, f32, f32) = mmdl2_block_offset_xyz(0i32, 128i32, 0i32, 0.25f32, 0.2f32)
+    assert ox0b == -0.25f32 && oy0b == -0.2f32 && oz0b == -0.25f32
+
+    // At (1, *, -3), seed(1,0,-3) nibbles are x=11, y=10, z=13.
+    let (ox1, oy1, oz1): (f32, f32, f32) = mmdl2_block_offset_xyz(1i32, 64i32, -3i32, 0.25f32, 0.2f32)
+    let (ox1_lo, oy1_lo, oz1_lo): (f32, f32, f32) = mmdl2_block_offset_xyz(1i32, -50i32, -3i32, 0.25f32, 0.2f32)
+    assert ox1 == ox1_lo && oy1 == oy1_lo && oz1 == oz1_lo
+    assert mmdl2_t_abs_f32(ox1 - 0.11666667f32) < 1.0e-6f32
+    assert mmdl2_t_abs_f32(oy1 - (-0.06666667f32)) < 1.0e-6f32
+    assert mmdl2_t_abs_f32(oz1 - 0.18333334f32) < 1.0e-6f32
+
+    // Tight horizontal clamp (e.g. bamboo 0.125) clamps z while preserving x.
+    let (cx, cz): (f32, f32) = mmdl2_block_offset_xz(1i32, 64i32, -3i32, 0.125f32)
+    assert mmdl2_t_abs_f32(cx - 0.11666667f32) < 1.0e-6f32
+    assert cz == 0.125f32
+
+    // Negative bounds clamp to 0.
+    let (nx, ny, nz): (f32, f32, f32) = mmdl2_block_offset_xyz(1i32, 0i32, -3i32, -1.0f32, -0.5f32)
+    assert nx == 0.0f32 && ny == 0.0f32 && nz == 0.0f32
+
+    // Sweep bounds across 400 positions.
+    let z: i32 = -10i32
+    while z < 10i32 {
+        let x: i32 = -10i32
+        while x < 10i32 {
+            let (dx, dy, dz): (f32, f32, f32) = mmdl2_block_offset_xyz(x, 12i32, z, 0.25f32, 0.2f32)
+            assert dx >= -0.25f32 && dx <= 0.25f32
+            assert dz >= -0.25f32 && dz <= 0.25f32
+            assert dy >= -0.200001f32 && dy <= 0.0f32
+            x += 1i32
+        }
+        z += 1i32
+    }
+}
+
+test "blend_biome_column_grid matches brute-force 2D average across sharp 3-biome border" {
+    let plains: Mmdl2BiomeColor = Mmdl2BiomeColor {
+        grass_abgr8: 0xFF55C079u32,
+        foliage_abgr8: 0xFF30B559u32,
+        water_abgr8: 0xFFE4763Fu32,
+    }
+    let swamp: Mmdl2BiomeColor = Mmdl2BiomeColor {
+        grass_abgr8: 0xFF39706Au32,
+        foliage_abgr8: 0xFF39706Au32,
+        water_abgr8: 0xFF647B61u32,
+    }
+    let desert: Mmdl2BiomeColor = Mmdl2BiomeColor {
+        grass_abgr8: 0xFF55B7BFu32,
+        foliage_abgr8: 0xFF2EA4AEu32,
+        water_abgr8: 0xFFCBA532u32,
+    }
+
+    // Test radius 0 (identity), 2 (5x5 default), and 7 (15x15 max).
+    let radii: [u32; 3] = [0u32, MMDL2_BIOME_BLEND_DEFAULT_RADIUS, MMDL2_BIOME_BLEND_MAX_RADIUS]
+    let ri: u64 = 0u64
+    let out: [Mmdl2BiomeColor; 256] = [Mmdl2BiomeColor.white(); 256]
+    while ri < 3u64 {
+        let r: u32 = radii[ri]
+        let ru: u64 = r.to_u64()
+        let in_side: u64 = 16u64 + 2u64 * ru
+        let win: u64 = 2u64 * ru + 1u64
+        let area: u32 = (win * win).to_u32()
+
+        let input: Vec<Mmdl2BiomeColor> = Vec.with_capacity<Mmdl2BiomeColor>(in_side * in_side)
+        let iz: u64 = 0u64
+        while iz < in_side {
+            let ix: u64 = 0u64
+            while ix < in_side {
+                let col: Mmdl2BiomeColor = if ix < ru + 6u64 {
+                    plains
+                } else if iz < ru + 8u64 {
+                    swamp
+                } else {
+                    desert
+                }
+                input.push(col)
+                ix += 1u64
+            }
+            iz += 1u64
+        }
+
+        assert mmdl2_t_budget_blend(input.view_of(), r, mut out)
+
+        // Compare every output cell against brute-force 2D integer average AND rounded float.
+        let max_int_err: u32 = 0u32
+        let max_rnd_err: u32 = 0u32
+        let half: u32 = area / 2u32
+        let oz: u64 = 0u64
+        while oz < 16u64 {
+            let ox: u64 = 0u64
+            while ox < 16u64 {
+                let gr: u32 = 0u32
+                let gg: u32 = 0u32
+                let gb: u32 = 0u32
+                let ga: u32 = 0u32
+                let fr: u32 = 0u32
+                let fg: u32 = 0u32
+                let fb: u32 = 0u32
+                let fa: u32 = 0u32
+                let wr: u32 = 0u32
+                let wg: u32 = 0u32
+                let wb: u32 = 0u32
+                let wa: u32 = 0u32
+                let kz: u64 = 0u64
+                while kz < win {
+                    let kx: u64 = 0u64
+                    while kx < win {
+                        let c: Mmdl2BiomeColor = input[(oz + kz) * in_side + (ox + kx)]
+                        gr += c.grass_abgr8 & 0xFFu32
+                        gg += (c.grass_abgr8 >> 8u32) & 0xFFu32
+                        gb += (c.grass_abgr8 >> 16u32) & 0xFFu32
+                        ga += (c.grass_abgr8 >> 24u32) & 0xFFu32
+                        fr += c.foliage_abgr8 & 0xFFu32
+                        fg += (c.foliage_abgr8 >> 8u32) & 0xFFu32
+                        fb += (c.foliage_abgr8 >> 16u32) & 0xFFu32
+                        fa += (c.foliage_abgr8 >> 24u32) & 0xFFu32
+                        wr += c.water_abgr8 & 0xFFu32
+                        wg += (c.water_abgr8 >> 8u32) & 0xFFu32
+                        wb += (c.water_abgr8 >> 16u32) & 0xFFu32
+                        wa += (c.water_abgr8 >> 24u32) & 0xFFu32
+                        kx += 1u64
+                    }
+                    kz += 1u64
+                }
+                let got: Mmdl2BiomeColor = out[oz * 16u64 + ox]
+                let exp_g: u32 = ((ga / area) << 24u32) | ((gb / area) << 16u32) | ((gg / area) << 8u32) | (gr / area)
+                let exp_f: u32 = ((fa / area) << 24u32) | ((fb / area) << 16u32) | ((fg / area) << 8u32) | (fr / area)
+                let exp_w: u32 = ((wa / area) << 24u32) | ((wb / area) << 16u32) | ((wg / area) << 8u32) | (wr / area)
+                let rnd_g: u32 = (((ga + half) / area) << 24u32) | (((gb + half) / area) << 16u32) | (((gg + half) / area) << 8u32) | ((gr + half) / area)
+                max_int_err = std.num.max<u32>(max_int_err, mmdl2_t_max_abgr_err(got.grass_abgr8, exp_g))
+                max_int_err = std.num.max<u32>(max_int_err, mmdl2_t_max_abgr_err(got.foliage_abgr8, exp_f))
+                max_int_err = std.num.max<u32>(max_int_err, mmdl2_t_max_abgr_err(got.water_abgr8, exp_w))
+                max_rnd_err = std.num.max<u32>(max_rnd_err, mmdl2_t_max_abgr_err(got.grass_abgr8, rnd_g))
+                ox += 1u64
+            }
+            oz += 1u64
+        }
+        assert max_int_err == 0u32
+        assert max_rnd_err <= 1u32
+        ri += 1u64
+    }
+
+    // Invalid radius and undersized slices fail cleanly.
+    let small_in: [Mmdl2BiomeColor; 10] = [plains; 10]
+    let small_out: [Mmdl2BiomeColor; 100] = [plains; 100]
+    assert !blend_biome_column_grid(small_in, 8u32, mut out)
+    assert !blend_biome_column_grid(small_in, 2u32, mut out)
+    assert !blend_biome_column_grid(out, 0u32, mut small_out)
+}
+
+test "emit_mmdl2_state_quads emits cross flower and culled slab under @budget(max_heap_allocs: 0)" {
+    let pack: Mmdl2Pack = mmdl2_t_build_sample_pack()
+    // Use standard Overworld shading for this emission test.
+    pack.flags = 0u32
+    let raw: Vec<u8> = match mmdl2_encode(pack) {
+        .Ok(b) => b,
+        .Err(_) => {
+            assert false
+            Vec.new<u8>()
+        },
+    }
+    let lay: Mmdl2Layout = match mmdl2_validate(raw.view_of()) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            Mmdl2Layout {
+                header: Mmdl2Header {
+                    version: 0u32, flags: 0u32, state_count: 0u32,
+                    variant_count: 0u32, quad_count: 0u32, biome_count: 0u32, total_bytes: 0u32,
+                },
+                states_off: 0u64, variants_off: 0u64, quads_off: 0u64, biomes_off: 0u64,
+            }
+        },
+    }
+
+    let sec: PaddedSection18 = PaddedSection18.new()
+    // Opaque full block at (4, 0, 7) culls the slab's bottom face at (4, 1, 7).
+    sec.set(4i32, 0i32, 7i32, 1u16, VOXEL_FLAG_OPAQUE_FULL, pack_light_nibble(0u8, 0u8), TINT_WHITE)
+    // Slab at (4, 1, 7) with light (block=5, sky=12).
+    sec.set(4i32, 1i32, 7i32, 2u16, VOXEL_FLAG_CUSTOM, pack_light_nibble(5u8, 12u8), TINT_WHITE)
+    // Flower at (4, 2, 7) with light (block=3, sky=15).
+    sec.set(4i32, 2i32, 7i32, 3u16, VOXEL_FLAG_CUSTOM | VOXEL_FLAG_CUTOUT, pack_light_nibble(3u8, 15u8), TINT_WHITE)
+
+    let biome: Mmdl2BiomeColor = pack.biomes[0u64]
+    let scratch: MesherScratch = MesherScratch.with_quad_capacity(16u64)
+
+    let (q_flower, q_slab): (u32, u32) = mmdl2_t_budget_emit(pack, raw.view_of(), lay, sec, biome, mut scratch)
+    assert q_flower == 2u32
+    assert q_slab == 1u32
+    assert scratch.total_quads == 3u32
+    assert scratch.culled_faces == 1u32
+
+    // Flower quads (normal (90,0,-90) and (-90,0,-90) -> FACE_NORTH) land in (Cutout, FACE_NORTH).
+    let b_flower: u64 = fast_bucket_index(FAST_PASS_CUTOUT, FACE_NORTH)
+    assert scratch.quad_counts[b_flower] == 2u32
+    assert scratch.ranges[b_flower].vertex_count == 8u32
+    let .Some(fv0) = fast_vertex_decode_le(scratch.buckets[b_flower].view_of(), 0u64) else {
+        assert false
+        return
+    }
+    let (ox, oz): (f32, f32) = mmdl2_block_offset_xz(1i32, 64i32, -3i32, MMDL2_DEFAULT_MAX_H_OFFSET)
+    let exp_fx: u16 = ((4.0f64 + 0.15000000596f64 + ox.to_f64()) * (65535.0f64 / 16.0f64) + 0.5f64).to_u16()
+    let exp_fz: u16 = ((7.0f64 + 0.15000000596f64 + oz.to_f64()) * (65535.0f64 / 16.0f64) + 0.5f64).to_u16()
+    assert mmdl2_t_abs_diff_u8(fv0.pos_x.to_u32(), exp_fx.to_u32()) <= 1u32
+    assert mmdl2_t_abs_diff_u8(fv0.pos_z.to_u32(), exp_fz.to_u32()) <= 1u32
+    assert fv0.pad_or_chunk_id == 9u16
+    assert fv0.light_block == 48u8 && fv0.light_sky == 240u8
+    assert (fv0.material_bits & FAST_MAT_PASS_MASK) == FAST_PASS_CUTOUT
+    assert (fv0.material_bits & FAST_MAT_TINTED) != 0u8
+    assert fv0.color_abgr8 == fast_modulate_color_abgr8(biome.grass_abgr8, baked_face_shade_permille(FACE_NORTH), 1000u32)
+
+    // Slab top quad (y = 1.5 -> matches fast_pos_from_sub(24), FACE_UP, constant tint).
+    let b_slab: u64 = fast_bucket_index(FAST_PASS_SOLID, FACE_UP)
+    assert scratch.quad_counts[b_slab] == 1u32
+    let .Some(sv0) = fast_vertex_decode_le(scratch.buckets[b_slab].view_of(), 0u64) else {
+        assert false
+        return
+    }
+    assert sv0.pos_x == fast_pos_from_block(4u32)
+    assert sv0.pos_y == fast_pos_from_sub(24u32)
+    assert sv0.pos_z == fast_pos_from_block(7u32)
+    assert sv0.u == 100u16 && sv0.v == 200u16
+    assert sv0.light_block == 80u8 && sv0.light_sky == 192u8
+    assert sv0.color_abgr8 == 0xFF80A0C0u32
+
+    // Slab bottom bucket stayed empty because (4, 0, 7) is opaque.
+    assert scratch.quad_counts[fast_bucket_index(FAST_PASS_SOLID, FACE_DOWN)] == 0u32
+
+    // Removing the opaque block below exposes the slab bottom quad.
+    sec.set(4i32, 0i32, 7i32, 0u16, 0u8, pack_light_nibble(2u8, 10u8), TINT_WHITE)
+    let (_, q_slab_open): (u32, u32) = mmdl2_t_budget_emit(pack, raw.view_of(), lay, sec, biome, mut scratch)
+    assert q_slab_open == 2u32
+    assert scratch.quad_counts[fast_bucket_index(FAST_PASS_SOLID, FACE_DOWN)] == 1u32
+
+    // Multipart state emits all variants together and `mmdl2_state_max_quads` sums them.
+    let mp: Mmdl2Pack = mmdl2_t_build_sample_pack()
+    mp.states.push(Mmdl2StateEntry.new(
+        0u32, 2u16, FAST_PASS_SOLID, MMDL2_STATE_MULTIPART, MMDL2_FAST_CUBE_NONE, TINT_WHITE,
+    ))
+    assert mmdl2_state_max_quads(mp, 3u32) == 4u32
+    scratch.clear()
+    let q_mp: u32 = emit_mmdl2_state_quads(mp, 3u32, sec, 4u32, 1u32, 7u32, 0i32, 0i32, 0i32, biome, 1u16, mut scratch)
+    assert q_mp == 4u32
+
+    // Out-of-bounds local coords or state_id emit 0 safely.
+    assert emit_mmdl2_state_quads(mp, 3u32, sec, 16u32, 0u32, 0u32, 0i32, 0i32, 0i32, biome, 1u16, mut scratch) == 0u32
+    assert emit_mmdl2_state_quads(mp, 99u32, sec, 0u32, 0u32, 0u32, 0i32, 0i32, 0i32, biome, 1u16, mut scratch) == 0u32
+}
