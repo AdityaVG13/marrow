@@ -59,6 +59,7 @@ public final class HostCoreRingTest {
         testJniAllocationTrackingClearedOnShutdown();
         testJniAllocationPausedDuringShutdown();
         testJniPreloadAddressRefresh();
+        testJniPreloadRelocationConcurrency();
         testCursorWrapBoundsAndJniHardening(feature, backend);
         testFfmBackendHardening(feature, backend);
         testMarrowBridgeSmoke();
@@ -777,6 +778,522 @@ public final class HostCoreRingTest {
             check(Arrays.equals(pat, got), "deferred real region bulk bytes preserved");
             checkEq(0x0BADF00D_13572468L, real.loadLongAcquire(addr + 64L), "raw loadLongAcquire hits refreshed region");
             real.shutdown();
+        }
+    }
+
+    private interface RegionOp {
+        void run(OffHeapRegion region);
+    }
+
+    private static final class RelocFixture {
+        final JniNativeBackend jni;
+        final OffHeapRegion region;
+        final ByteBuffer root;
+        final int pad;
+        final boolean usesRealAddr;
+
+        RelocFixture(JniNativeBackend jni, OffHeapRegion region, ByteBuffer root, int pad, boolean usesRealAddr) {
+            this.jni = jni;
+            this.region = region;
+            this.root = root;
+            this.pad = pad;
+            this.usesRealAddr = usesRealAddr;
+        }
+    }
+
+    private static RelocFixture newRelocFixture(final boolean realAddr, final long fixedRawAddr, final long align) {
+        final AtomicBoolean loaded = new AtomicBoolean(false);
+        final AtomicReference<ByteBuffer> targetRoot = new AtomicReference<ByteBuffer>();
+        final JniNativeBackend jni = new JniNativeBackend();
+        jni.libraryLoaderForTest = new JniNativeBackend.LibraryLoaderForTest() {
+            @Override
+            public boolean load(String absDllPath) {
+                loaded.set(true);
+                return true;
+            }
+
+            @Override
+            public boolean isLoaded() {
+                return loaded.get();
+            }
+        };
+        jni.directAddressResolverForTest = new JniNativeBackend.DirectAddressResolverForTest() {
+            @Override
+            public long resolve(ByteBuffer buf) {
+                targetRoot.set(buf);
+                if (!loaded.get()) {
+                    return 0L;
+                }
+                if (realAddr) {
+                    return JniNativeBackend.resolveDirectAddress(buf);
+                }
+                return fixedRawAddr;
+            }
+        };
+        if (!realAddr) {
+            OffHeapRegion region = jni.allocAligned(256L, align);
+            ByteBuffer root = targetRoot.get();
+            check(root != null, "fixture captured backing root buffer");
+            long aligned = (fixedRawAddr + (align - 1L)) & ~(align - 1L);
+            int pad = (int) (aligned - fixedRawAddr);
+            check(pad > 0, "fixture requires positive alignment padding");
+            return new RelocFixture(jni, region, root, pad, false);
+        }
+        long[] aligns = new long[] { 64L, 128L, 256L, 512L, 1024L, 4096L };
+        for (int ai = 0; ai < aligns.length; ai++) {
+            long a = aligns[ai];
+            int tries = (a == 64L) ? 32 : 8;
+            for (int t = 0; t < tries; t++) {
+                targetRoot.set(null);
+                OffHeapRegion region = jni.allocAligned(256L, a);
+                ByteBuffer root = targetRoot.get();
+                long raw = root != null ? JniNativeBackend.resolveDirectAddress(root) : 0L;
+                if (raw != 0L) {
+                    long aligned = (raw + (a - 1L)) & ~(a - 1L);
+                    int pad = (int) (aligned - raw);
+                    if (aligned != 0L && pad > 0) {
+                        return new RelocFixture(jni, region, root, pad, true);
+                    }
+                }
+            }
+        }
+        jni.shutdown();
+        return null;
+    }
+
+    private static void awaitBlocked(Thread thread, String label) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5L);
+        while (thread.getState() != Thread.State.BLOCKED) {
+            if (!thread.isAlive()) {
+                throw new AssertionError("FAIL: expected thread to block on " + label + " but it exited");
+            }
+            if (System.nanoTime() > deadline) {
+                throw new AssertionError(
+                    "FAIL: timed out waiting for thread to block on " + label + " (state=" + thread.getState() + ")"
+                );
+            }
+            Thread.sleep(1L);
+        }
+    }
+
+    private static void runWriteBeforeRelocateCase(
+        String label,
+        boolean realAddr,
+        long fixedRawAddr,
+        long align,
+        byte initial,
+        final RegionOp writer,
+        byte expectedLogical0
+    ) throws Exception {
+        final RelocFixture fx = newRelocFixture(realAddr, fixedRawAddr, align);
+        check(fx != null, label + ": allocated fixture");
+        try {
+            fx.region.fillZero(0L, 16L);
+            for (int i = 0; i < 8; i++) {
+                fx.region.putByte(i, initial);
+            }
+            final CountDownLatch entered = new CountDownLatch(1);
+            final CountDownLatch release = new CountDownLatch(1);
+            final AtomicBoolean armed = new AtomicBoolean(true);
+            final AtomicBoolean bindDone = new AtomicBoolean(false);
+            final AtomicReference<Throwable> err = new AtomicReference<Throwable>();
+            fx.jni.beforePreloadAccessHookForTest = new Runnable() {
+                @Override
+                public void run() {
+                    if (armed.compareAndSet(true, false)) {
+                        entered.countDown();
+                        try {
+                            release.await(5L, TimeUnit.SECONDS);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                }
+            };
+            Thread wt = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        writer.run(fx.region);
+                    } catch (Throwable t) {
+                        err.set(t);
+                    }
+                }
+            }, "jni-reloc-write-a-" + label);
+            Thread bt = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        check(fx.jni.bind("reloc.dll"), label + ": bind succeeds");
+                        bindDone.set(true);
+                    } catch (Throwable t) {
+                        err.compareAndSet(null, t);
+                    }
+                }
+            }, "jni-reloc-bind-a-" + label);
+            wt.start();
+            try {
+                check(entered.await(5L, TimeUnit.SECONDS), label + ": writer paused inside lock");
+                bt.start();
+                awaitBlocked(bt, label + " bind waiting on cursorLock");
+                check(!bindDone.get(), label + ": bind cannot finish while preload write holds lock");
+            } finally {
+                release.countDown();
+            }
+            wt.join(5_000L);
+            bt.join(5_000L);
+            check(!wt.isAlive() && !bt.isAlive(), label + ": worker threads finished");
+            check(err.get() == null, label + ": no error: " + err.get());
+            check(bindDone.get(), label + ": bind completed");
+            check(fx.region.address() != 0L, label + ": region address published");
+            checkEq(expectedLogical0, fx.region.getByte(0L), label + ": logical offset 0 preserves write after shift");
+            checkEq(expectedLogical0, fx.root.get(fx.pad), label + ": shifted raw offset holds write");
+        } finally {
+            fx.jni.shutdown();
+        }
+    }
+
+    private static void runWriteDuringRelocateCase(
+        String label,
+        boolean realAddr,
+        long fixedRawAddr,
+        long align,
+        byte initial,
+        final RegionOp writer,
+        byte expectedLogical0
+    ) throws Exception {
+        final RelocFixture fx = newRelocFixture(realAddr, fixedRawAddr, align);
+        check(fx != null, label + ": allocated fixture");
+        try {
+            fx.region.fillZero(0L, 16L);
+            for (int i = 0; i < 8; i++) {
+                fx.region.putByte(i, initial);
+            }
+            final CountDownLatch relocEntered = new CountDownLatch(1);
+            final CountDownLatch relocRelease = new CountDownLatch(1);
+            final AtomicBoolean writeDone = new AtomicBoolean(false);
+            final AtomicReference<Throwable> err = new AtomicReference<Throwable>();
+            fx.jni.beforeRelocateHookForTest = new Runnable() {
+                @Override
+                public void run() {
+                    relocEntered.countDown();
+                    try {
+                        relocRelease.await(5L, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            };
+            Thread bt = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        check(fx.jni.bind("reloc.dll"), label + ": bind succeeds");
+                    } catch (Throwable t) {
+                        err.compareAndSet(null, t);
+                    }
+                }
+            }, "jni-reloc-bind-b-" + label);
+            Thread wt = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        writer.run(fx.region);
+                        writeDone.set(true);
+                    } catch (Throwable t) {
+                        err.compareAndSet(null, t);
+                    }
+                }
+            }, "jni-reloc-write-b-" + label);
+            bt.start();
+            try {
+                check(relocEntered.await(5L, TimeUnit.SECONDS), label + ": bind paused before shift");
+                wt.start();
+                awaitBlocked(wt, label + " writer waiting on cursorLock");
+                check(!writeDone.get(), label + ": writer cannot proceed while shift holds lock");
+            } finally {
+                relocRelease.countDown();
+            }
+            bt.join(5_000L);
+            wt.join(5_000L);
+            check(!wt.isAlive() && !bt.isAlive(), label + ": worker threads finished");
+            check(err.get() == null, label + ": no error: " + err.get());
+            check(writeDone.get(), label + ": writer completed");
+            checkEq(expectedLogical0, fx.region.getByte(0L), label + ": logical offset 0 has post-shift write");
+            checkEq(expectedLogical0, fx.root.get(fx.pad), label + ": shifted raw offset has post-shift write");
+            checkEq(initial, fx.root.get(0), label + ": stale raw offset 0 was not written");
+        } finally {
+            fx.jni.shutdown();
+        }
+    }
+
+    private static void runOpPausedBeforeLockCase(
+        String label,
+        boolean realAddr,
+        long fixedRawAddr,
+        long align,
+        byte initial,
+        final RegionOp op,
+        byte expectedLogical0
+    ) throws Exception {
+        final RelocFixture fx = newRelocFixture(realAddr, fixedRawAddr, align);
+        check(fx != null, label + ": allocated fixture");
+        try {
+            fx.region.fillZero(0L, 16L);
+            for (int i = 0; i < 8; i++) {
+                fx.region.putByte(i, initial);
+            }
+            final CountDownLatch beforeLock = new CountDownLatch(1);
+            final CountDownLatch resume = new CountDownLatch(1);
+            final AtomicBoolean armed = new AtomicBoolean(true);
+            final AtomicReference<Throwable> err = new AtomicReference<Throwable>();
+            fx.jni.beforePreloadLockHookForTest = new Runnable() {
+                @Override
+                public void run() {
+                    if (armed.compareAndSet(true, false)) {
+                        beforeLock.countDown();
+                        try {
+                            resume.await(5L, TimeUnit.SECONDS);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                }
+            };
+            Thread wt = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        op.run(fx.region);
+                    } catch (Throwable t) {
+                        err.set(t);
+                    }
+                }
+            }, "jni-reloc-write-c-" + label);
+            wt.start();
+            try {
+                check(beforeLock.await(5L, TimeUnit.SECONDS), label + ": op paused before cursorLock");
+                check(fx.jni.bind("reloc.dll"), label + ": bind completed while op waited before lock");
+            } finally {
+                resume.countDown();
+            }
+            wt.join(5_000L);
+            check(!wt.isAlive(), label + ": worker thread finished");
+            check(err.get() == null, label + ": no error: " + err.get());
+            checkEq(expectedLogical0, fx.region.getByte(0L), label + ": logical offset 0 reflects refreshed view");
+            checkEq(expectedLogical0, fx.root.get(fx.pad), label + ": shifted raw offset reflects refreshed view");
+            checkEq(initial, fx.root.get(0), label + ": stale raw offset 0 was not written");
+        } finally {
+            fx.jni.shutdown();
+        }
+    }
+
+    private static void runReadPausedBeforeLockCase(
+        String label,
+        boolean realAddr,
+        long fixedRawAddr,
+        long align,
+        byte initial,
+        byte updatedAfterBind,
+        final RegionOp reader,
+        final AtomicInteger observedByte
+    ) throws Exception {
+        final RelocFixture fx = newRelocFixture(realAddr, fixedRawAddr, align);
+        check(fx != null, label + ": allocated fixture");
+        try {
+            fx.region.fillZero(0L, 16L);
+            for (int i = 0; i < 8; i++) {
+                fx.region.putByte(i, initial);
+            }
+            final CountDownLatch beforeLock = new CountDownLatch(1);
+            final CountDownLatch resume = new CountDownLatch(1);
+            final AtomicBoolean armed = new AtomicBoolean(true);
+            final AtomicReference<Throwable> err = new AtomicReference<Throwable>();
+            fx.jni.beforePreloadLockHookForTest = new Runnable() {
+                @Override
+                public void run() {
+                    if (armed.compareAndSet(true, false)) {
+                        beforeLock.countDown();
+                        try {
+                            resume.await(5L, TimeUnit.SECONDS);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                }
+            };
+            Thread rt = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        reader.run(fx.region);
+                    } catch (Throwable t) {
+                        err.set(t);
+                    }
+                }
+            }, "jni-reloc-read-c-" + label);
+            rt.start();
+            try {
+                check(beforeLock.await(5L, TimeUnit.SECONDS), label + ": reader paused before cursorLock");
+                check(fx.jni.bind("reloc.dll"), label + ": bind completed while reader waited");
+                for (int i = 0; i < 8; i++) {
+                    fx.region.putByte(i, updatedAfterBind);
+                }
+            } finally {
+                resume.countDown();
+            }
+            rt.join(5_000L);
+            check(!rt.isAlive(), label + ": reader thread finished");
+            check(err.get() == null, label + ": no error: " + err.get());
+            checkEq(updatedAfterBind & 0xFF, observedByte.get(), label + ": reader observed refreshed view");
+            checkEq(initial, fx.root.get(0), label + ": raw offset 0 kept pre-shift byte");
+        } finally {
+            fx.jni.shutdown();
+        }
+    }
+
+    private static void runRelocMatrix(String prefix, boolean realAddr, long fixedRawAddr, long align, boolean includeBulkAndCursor)
+        throws Exception {
+        RegionOp putByteOp = new RegionOp() {
+            @Override public void run(OffHeapRegion r) { r.putByte(0L, (byte) 0x7A); }
+        };
+        RegionOp putShortOp = new RegionOp() {
+            @Override public void run(OffHeapRegion r) { r.putShort(0L, (short) 0x127B); }
+        };
+        RegionOp putIntOp = new RegionOp() {
+            @Override public void run(OffHeapRegion r) { r.putInt(0L, 0x1234567C); }
+        };
+        RegionOp putLongOp = new RegionOp() {
+            @Override public void run(OffHeapRegion r) { r.putLong(0L, 0x010203040506077DL); }
+        };
+        RegionOp putFloatOp = new RegionOp() {
+            @Override public void run(OffHeapRegion r) { r.putFloat(0L, Float.intBitsToFloat(0x3F80007E)); }
+        };
+        RegionOp putDoubleOp = new RegionOp() {
+            @Override public void run(OffHeapRegion r) { r.putDouble(0L, Double.longBitsToDouble(0x3FF000000000006FL)); }
+        };
+
+        String[] names = new String[] { "putByte", "putShort", "putInt", "putLong", "putFloat", "putDouble" };
+        RegionOp[] ops = new RegionOp[] { putByteOp, putShortOp, putIntOp, putLongOp, putFloatOp, putDoubleOp };
+        byte[] expected = new byte[] { 0x7A, 0x7B, 0x7C, 0x7D, 0x7E, 0x6F };
+        for (int i = 0; i < ops.length; i++) {
+            String tag = prefix + "-" + names[i];
+            runWriteBeforeRelocateCase(tag, realAddr, fixedRawAddr, align, (byte) 0x11, ops[i], expected[i]);
+            runWriteDuringRelocateCase(tag, realAddr, fixedRawAddr, align, (byte) 0x12, ops[i], expected[i]);
+            runOpPausedBeforeLockCase(tag, realAddr, fixedRawAddr, align, (byte) 0x13, ops[i], expected[i]);
+        }
+
+        final AtomicInteger readByte = new AtomicInteger(-1);
+        runReadPausedBeforeLockCase(prefix + "-getByte", realAddr, fixedRawAddr, align, (byte) 0x21, (byte) 0x51,
+            new RegionOp() { @Override public void run(OffHeapRegion r) { readByte.set(r.getByte(0L) & 0xFF); } }, readByte);
+        readByte.set(-1);
+        runReadPausedBeforeLockCase(prefix + "-getShort", realAddr, fixedRawAddr, align, (byte) 0x22, (byte) 0x52,
+            new RegionOp() { @Override public void run(OffHeapRegion r) { readByte.set(r.getShort(0L) & 0xFF); } }, readByte);
+        readByte.set(-1);
+        runReadPausedBeforeLockCase(prefix + "-getInt", realAddr, fixedRawAddr, align, (byte) 0x23, (byte) 0x53,
+            new RegionOp() { @Override public void run(OffHeapRegion r) { readByte.set(r.getInt(0L) & 0xFF); } }, readByte);
+        readByte.set(-1);
+        runReadPausedBeforeLockCase(prefix + "-getLong", realAddr, fixedRawAddr, align, (byte) 0x24, (byte) 0x54,
+            new RegionOp() { @Override public void run(OffHeapRegion r) { readByte.set((int) (r.getLong(0L) & 0xFFL)); } }, readByte);
+        readByte.set(-1);
+        runReadPausedBeforeLockCase(prefix + "-getFloat", realAddr, fixedRawAddr, align, (byte) 0x25, (byte) 0x55,
+            new RegionOp() { @Override public void run(OffHeapRegion r) { readByte.set(Float.floatToRawIntBits(r.getFloat(0L)) & 0xFF); } }, readByte);
+        readByte.set(-1);
+        runReadPausedBeforeLockCase(prefix + "-getDouble", realAddr, fixedRawAddr, align, (byte) 0x26, (byte) 0x56,
+            new RegionOp() { @Override public void run(OffHeapRegion r) { readByte.set((int) (Double.doubleToRawLongBits(r.getDouble(0L)) & 0xFFL)); } }, readByte);
+
+        if (!includeBulkAndCursor) {
+            return;
+        }
+        RegionOp putBytesOp = new RegionOp() {
+            @Override public void run(OffHeapRegion r) { r.putBytes(0L, new byte[] { 0x6A }, 0, 1); }
+        };
+        RegionOp storeRelOp = new RegionOp() {
+            @Override public void run(OffHeapRegion r) { r.storeLongRelease(0L, 0x0A0B0C0D0E0F106BL); }
+        };
+        RegionOp fillZeroOp = new RegionOp() {
+            @Override public void run(OffHeapRegion r) { r.fillZero(0L, 8L); }
+        };
+        runWriteBeforeRelocateCase(prefix + "-putBytes", realAddr, fixedRawAddr, align, (byte) 0x31, putBytesOp, (byte) 0x6A);
+        runWriteDuringRelocateCase(prefix + "-putBytes", realAddr, fixedRawAddr, align, (byte) 0x32, putBytesOp, (byte) 0x6A);
+        runOpPausedBeforeLockCase(prefix + "-putBytes", realAddr, fixedRawAddr, align, (byte) 0x33, putBytesOp, (byte) 0x6A);
+
+        runWriteBeforeRelocateCase(prefix + "-storeLongRelease", realAddr, fixedRawAddr, align, (byte) 0x34, storeRelOp, (byte) 0x6B);
+        runWriteDuringRelocateCase(prefix + "-storeLongRelease", realAddr, fixedRawAddr, align, (byte) 0x35, storeRelOp, (byte) 0x6B);
+        runOpPausedBeforeLockCase(prefix + "-storeLongRelease", realAddr, fixedRawAddr, align, (byte) 0x36, storeRelOp, (byte) 0x6B);
+
+        runWriteBeforeRelocateCase(prefix + "-fillZero", realAddr, fixedRawAddr, align, (byte) 0x37, fillZeroOp, (byte) 0x00);
+        runWriteDuringRelocateCase(prefix + "-fillZero", realAddr, fixedRawAddr, align, (byte) 0x38, fillZeroOp, (byte) 0x00);
+        runOpPausedBeforeLockCase(prefix + "-fillZero", realAddr, fixedRawAddr, align, (byte) 0x39, fillZeroOp, (byte) 0x00);
+
+        readByte.set(-1);
+        runReadPausedBeforeLockCase(prefix + "-getBytes", realAddr, fixedRawAddr, align, (byte) 0x41, (byte) 0x61,
+            new RegionOp() {
+                @Override
+                public void run(OffHeapRegion r) {
+                    byte[] tmp = new byte[1];
+                    r.getBytes(0L, tmp, 0, 1);
+                    readByte.set(tmp[0] & 0xFF);
+                }
+            }, readByte);
+        readByte.set(-1);
+        runReadPausedBeforeLockCase(prefix + "-loadLongAcquire", realAddr, fixedRawAddr, align, (byte) 0x42, (byte) 0x62,
+            new RegionOp() {
+                @Override
+                public void run(OffHeapRegion r) {
+                    readByte.set((int) (r.loadLongAcquire(0L) & 0xFFL));
+                }
+            }, readByte);
+
+        // Verify the lock-free fast path never enters the preload hooks once alignedAddr is published.
+        RelocFixture fast = newRelocFixture(realAddr, fixedRawAddr, align);
+        check(fast != null, prefix + "-fast: allocated fixture");
+        try {
+            check(fast.jni.bind("fast.dll"), prefix + "-fast: bind succeeds");
+            Runnable forbid = new Runnable() {
+                @Override
+                public void run() {
+                    throw new AssertionError("FAIL: post-bind access unexpectedly hit preload slow path");
+                }
+            };
+            fast.jni.beforePreloadLockHookForTest = forbid;
+            fast.jni.beforePreloadAccessHookForTest = forbid;
+            fast.region.putByte(0L, (byte) 1);
+            checkEq((byte) 1, fast.region.getByte(0L), prefix + "-fast getByte");
+            fast.region.putShort(2L, (short) 2);
+            checkEq((short) 2, fast.region.getShort(2L), prefix + "-fast getShort");
+            fast.region.putInt(4L, 3);
+            checkEq(3, fast.region.getInt(4L), prefix + "-fast getInt");
+            fast.region.putLong(8L, 4L);
+            checkEq(4L, fast.region.getLong(8L), prefix + "-fast getLong");
+            fast.region.putFloat(16L, 5.0f);
+            checkEq(5.0f, fast.region.getFloat(16L), prefix + "-fast getFloat");
+            fast.region.putDouble(24L, 6.0d);
+            checkEq(6.0d, fast.region.getDouble(24L), prefix + "-fast getDouble");
+            byte[] src = new byte[] { 7, 8, 9 };
+            byte[] dst = new byte[3];
+            fast.region.putBytes(32L, src, 0, 3);
+            fast.region.getBytes(32L, dst, 0, 3);
+            check(Arrays.equals(src, dst), prefix + "-fast bulk bytes");
+            fast.region.storeLongRelease(40L, 0x1122334455667788L);
+            checkEq(0x1122334455667788L, fast.region.loadLongAcquire(40L), prefix + "-fast cursor");
+            fast.region.fillZero(48L, 16L);
+            checkEq(0L, fast.region.getLong(48L), prefix + "-fast fillZero");
+        } finally {
+            fast.jni.shutdown();
+        }
+    }
+
+    private static void testJniPreloadRelocationConcurrency() throws Exception {
+        // Exact 0x10000010 raw address with alignment 64 (pad 48). Avoid synthetic addresses on
+        // bulk/cursor Unsafe paths (JRE 8), where Unsafe dereferences alignedAddr directly.
+        runRelocMatrix("fixed-pad48", false, 0x1000_0010L, 64L, !JniNativeBackend.isUnsafeAvailable());
+
+        // Real native address with guaranteed positive padding exercises bulk and cursor paths on
+        // both JRE 8 (Unsafe) and JDK 22+ (VarHandle / ByteBuffer bulk handles).
+        ByteBuffer probe = ByteBuffer.allocateDirect(64);
+        if (JniNativeBackend.resolveDirectAddress(probe) != 0L) {
+            runRelocMatrix("real-pad", true, 0L, 64L, true);
         }
     }
 

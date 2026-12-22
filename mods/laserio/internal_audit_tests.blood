@@ -3193,3 +3193,239 @@ test "lia_meta_ref_validation_shared_across_load_and_save_all_tools" {
         on_shutdown()
     }
 }
+
+test "lia_world_helpers_preserve_inline_metadata_and_validate_refs" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let world_key: u64 = save.world_save_schema_hash(MOD_ID)
+
+    // 1. Save a node, a pending configured card, and a filler patch through the v2 hook (no legacy key).
+    let card_mid: u32 = component.META_ID_EMPTY
+    let filler_mid: u32 = component.META_ID_EMPTY
+    provide { marrow.SimHostV2(sim) } {
+        reset_live_state()
+        on_init()
+        match lhk_acquire_live_state() {
+            .Ready { handle, persisted, state } => {
+                let st: LaserLiveState = move state
+                let _ = LaserWorld.add_node(mut st.world, 0i32, graph.pack_pos(2i32, 64i32, 2i32), .Node, graph.DIR_DOWN)
+                let cfg: CardConfig = CardConfig.new(CARD_ITEM)
+                cfg.mode = MODE_EXTRACT
+                cfg.channel = 7u8
+                cfg.priority = 3i16
+                cfg.extract_amt = 5i64
+                let .Some(mid) = encode_card_component_inline(mut st.meta, cfg, .None) else {
+                    assert false
+                    lhk_release_live_state(handle, persisted, move st)
+                    return
+                }
+                card_mid = mid
+                filler_mid = lia_intern_filler_patch(mut st.meta, 0x5Au8, 32u64)
+                assert card_mid != component.META_ID_EMPTY && filler_mid != component.META_ID_EMPTY
+                st.pending_drops.push(LhkPendingDrop {
+                    dim: 0i32,
+                    x: 2.5f64,
+                    y: 64.5f64,
+                    z: 2.5f64,
+                    stack: resource.stack_new(mod_item_resource_key(ITEM_CARD_ITEM, card_mid), 1i64),
+                })
+                st.dirty = true
+                lhk_release_live_state(handle, persisted, move st)
+            }
+            .Busy => assert false,
+        }
+        on_world_save()
+        assert !live_state_snapshot().dirty
+        assert !lia_live_load_failed()
+    }
+    assert lia_read_sim_blob_len(sim, LASERIO_SAVE_KEY_META) == -1i64
+
+    // 2. Round-trip on the same store through LaserLiveState.load_world_state and save_world_state.
+    provide { marrow.SimHost(sim) } {
+        let w_st: LaserLiveState = LaserLiveState.new()
+        assert w_st.load_world_state()
+        assert !w_st.load_failed
+        assert !w_st.dirty
+        assert LaserWorld.node_count(w_st.world) == 1u32
+        assert w_st.pending_drops.len() == 1u64
+        assert component.ComponentInternTable.len(w_st.meta) == 2u64
+        assert component.ComponentInternTable.contains(w_st.meta, card_mid)
+        assert component.ComponentInternTable.contains(w_st.meta, filler_mid)
+        w_st.dirty = true
+        assert w_st.save_world_state()
+        assert !w_st.dirty
+    }
+    assert lia_read_sim_blob_len(sim, LASERIO_SAVE_KEY_META) == -1i64
+
+    // 3. Reload through on_world_load and confirm the card and its component table survived.
+    provide { marrow.SimHostV2(sim) } {
+        reset_live_state()
+        on_init()
+        on_world_load()
+        assert !lia_live_load_failed()
+        match lhk_acquire_live_state() {
+            .Ready { handle, persisted, state } => {
+                let st: LaserLiveState = move state
+                assert LaserWorld.node_count(st.world) == 1u32
+                assert st.pending_drops.len() == 1u64
+                assert component.ComponentInternTable.len(st.meta) == 2u64
+                assert component.ComponentInternTable.contains(st.meta, filler_mid)
+                let drop_mid: u32 = resource_key_meta_id(st.pending_drops[0u64].stack.key)
+                assert drop_mid == card_mid
+                let .Some(decoded) = decode_card_into_pool(st.meta, drop_mid, CARD_ITEM, mut st.world.filters) else {
+                    assert false
+                    lhk_release_live_state(handle, persisted, move st)
+                    return
+                }
+                assert decoded.mode == MODE_EXTRACT
+                assert decoded.channel == 7u8
+                assert decoded.priority == 3i16
+                assert decoded.extract_amt == 5i64
+                lhk_release_live_state(handle, persisted, move st)
+            }
+            .Busy => assert false,
+        }
+    }
+
+    // 4. Stale corrupt legacy metadata key is ignored when inline tag 15 is present.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| -> () {
+        s.save_blobs.insert(LASERIO_SAVE_KEY_META, lia_make_truncated_meta_blob())
+    })
+    provide { marrow.SimHost(sim) } {
+        let w_st: LaserLiveState = LaserLiveState.new()
+        assert w_st.load_world_state()
+        assert !w_st.load_failed
+        assert component.ComponentInternTable.len(w_st.meta) == 2u64
+    }
+
+    // 5. Corrupt inline tag 15 fails load_world_state closed, preserves state, and blocks save_world_state.
+    let trunc_meta: Vec<u8> = lia_make_truncated_meta_blob()
+    let bad_inline_env: Vec<u8> = encode_laserio_envelope_with_drops_and_meta(
+        LaserWorld.new(4u64),
+        [],
+        true,
+        trunc_meta.view_of(),
+        true,
+    )
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| -> () {
+        s.save_blobs.insert(world_key, lia_copy_vec_u8(bad_inline_env.view_of()))
+        let _: Option<Vec<u8>> = s.save_blobs.remove(LASERIO_SAVE_KEY_META)
+    })
+    provide { marrow.SimHost(sim) } {
+        let w_st: LaserLiveState = LaserLiveState.new()
+        let _ = LaserWorld.add_node(mut w_st.world, 0i32, graph.pack_pos(9i32, 64i32, 9i32), .Node, graph.DIR_UP)
+        w_st.dirty = true
+        assert !w_st.load_world_state()
+        assert w_st.load_failed
+        assert LaserWorld.node_count(w_st.world) == 1u32
+        assert w_st.dirty
+        assert !w_st.save_world_state()
+        assert w_st.dirty
+    }
+    assert std.bytes.eq(lia_copy_sim_blob(sim, world_key).view_of(), bad_inline_env.view_of())
+
+    // 6. Legacy envelope (no tag 15) reads LASERIO_SAVE_KEY_META and upgrades cleanly on save_world_state.
+    let legacy_meta: component.ComponentInternTable = component.ComponentInternTable.new()
+    let legacy_cfg: CardConfig = CardConfig.new(CARD_ITEM)
+    legacy_cfg.mode = MODE_INSERT
+    legacy_cfg.channel = 12u8
+    let .Some(legacy_mid) = encode_card_component_inline(mut legacy_meta, legacy_cfg, .None) else {
+        assert false
+        return
+    }
+    let .Some((legacy_meta_blob, _)) = lhk_encode_meta_v2_bounded(legacy_meta, LHK_META_MAX_BYTES) else {
+        assert false
+        return
+    }
+    let legacy_w: LaserWorld = LaserWorld.new(4u64)
+    let _ = LaserWorld.add_node(mut legacy_w, 0i32, graph.pack_pos(5i32, 64i32, 5i32), .Node, graph.DIR_DOWN)
+    let legacy_drops: [LhkPendingDrop; 1] = [LhkPendingDrop {
+        dim: 0i32,
+        x: 5.5f64,
+        y: 64.5f64,
+        z: 5.5f64,
+        stack: resource.stack_new(mod_item_resource_key(ITEM_CARD_ITEM, legacy_mid), 1i64),
+    }]
+    let legacy_env: Vec<u8> = encode_laserio_envelope_with_drops(legacy_w, legacy_drops, true)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| -> () {
+        s.save_blobs.insert(world_key, lia_copy_vec_u8(legacy_env.view_of()))
+        s.save_blobs.insert(LASERIO_SAVE_KEY_META, lia_copy_vec_u8(legacy_meta_blob.view_of()))
+    })
+    provide { marrow.SimHost(sim) } {
+        let w_st: LaserLiveState = LaserLiveState.new()
+        assert w_st.load_world_state()
+        assert !w_st.load_failed
+        assert component.ComponentInternTable.len(w_st.meta) == 1u64
+        assert component.ComponentInternTable.contains(w_st.meta, legacy_mid)
+        assert w_st.save_world_state()
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| -> () {
+        let _: Option<Vec<u8>> = s.save_blobs.remove(LASERIO_SAVE_KEY_META)
+    })
+    provide { marrow.SimHostV2(sim) } {
+        let v2_st: LaserLiveState = LaserLiveState.new()
+        assert lhk_load_world_v2(mut v2_st)
+        assert !v2_st.load_failed
+        assert component.ComponentInternTable.contains(v2_st.meta, legacy_mid)
+        let .Some(dec) = decode_card_into_pool(v2_st.meta, legacy_mid, CARD_ITEM, mut v2_st.world.filters) else {
+            assert false
+            return
+        }
+        assert dec.mode == MODE_INSERT && dec.channel == 12u8
+    }
+
+    // 7. Legacy envelope without tag 15 and missing legacy key fails when a card references metadata.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| -> () {
+        s.save_blobs.insert(world_key, lia_copy_vec_u8(legacy_env.view_of()))
+        let _: Option<Vec<u8>> = s.save_blobs.remove(LASERIO_SAVE_KEY_META)
+    })
+    provide { marrow.SimHost(sim) } {
+        let w_st: LaserLiveState = LaserLiveState.new()
+        assert !w_st.load_world_state()
+        assert w_st.load_failed
+    }
+
+    // 8. Legacy envelope without tag 15 and zero-byte legacy metadata fails even with zero meta refs.
+    let empty_legacy_env: Vec<u8> = encode_laserio_envelope_with_drops(LaserWorld.new(4u64), [], true)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| -> () {
+        s.save_blobs.insert(world_key, lia_copy_vec_u8(empty_legacy_env.view_of()))
+        s.save_blobs.insert(LASERIO_SAVE_KEY_META, Vec.new<u8>())
+    })
+    provide { marrow.SimHost(sim) } {
+        let w_st: LaserLiveState = LaserLiveState.new()
+        assert !w_st.load_world_state()
+        assert w_st.load_failed
+    }
+
+    // 9. Dangling LaserIO component reference fails save_world_state closed without overwriting storage.
+    provide { marrow.SimHost(sim) } {
+        let bad_st: LaserLiveState = LaserLiveState.new()
+        bad_st.pending_drops.push(LhkPendingDrop {
+            dim: 0i32,
+            x: 0.5f64,
+            y: 64.5f64,
+            z: 0.5f64,
+            stack: resource.stack_new(mod_item_resource_key(ITEM_CARD_ITEM, 444_444u32), 1i64),
+        })
+        bad_st.dirty = true
+        assert !bad_st.save_world_state()
+        assert bad_st.dirty
+    }
+    assert std.bytes.eq(lia_copy_sim_blob(sim, world_key).view_of(), empty_legacy_env.view_of())
+
+    // 10. Missing world key clears load_failed and returns false.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| -> () {
+        let _: Option<Vec<u8>> = s.save_blobs.remove(world_key)
+        let _: Option<Vec<u8>> = s.save_blobs.remove(LASERIO_SAVE_KEY_META)
+    })
+    provide { marrow.SimHost(sim) } {
+        let w_st: LaserLiveState = LaserLiveState.new()
+        w_st.load_failed = true
+        assert !w_st.load_world_state()
+        assert !w_st.load_failed
+    }
+
+    provide { marrow.SimHostV2(sim) } {
+        on_shutdown()
+    }
+}

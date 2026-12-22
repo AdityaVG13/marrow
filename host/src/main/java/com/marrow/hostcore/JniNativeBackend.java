@@ -242,6 +242,9 @@ public final class JniNativeBackend implements NativeBackend {
     private boolean shuttingDown;
     private boolean closed;
     volatile Runnable beforePublishHookForTest;
+    volatile Runnable beforeRelocateHookForTest;
+    volatile Runnable beforePreloadLockHookForTest;
+    volatile Runnable beforePreloadAccessHookForTest;
     volatile DirectAddressResolverForTest directAddressResolverForTest;
     volatile LibraryLoaderForTest libraryLoaderForTest;
     private volatile long fallbackFenceWord;
@@ -776,12 +779,34 @@ public final class JniNativeBackend implements NativeBackend {
                     return cur;
                 }
                 if (pad != 0) {
+                    Runnable hook = owner.beforeRelocateHookForTest;
+                    if (hook != null) {
+                        hook.run();
+                    }
                     shiftPrefixRight(rootBuffer, size, pad);
                     this.view = sliceAligned(rootBuffer, pad, size);
                 }
+                // Publish alignedAddr after shiftPrefixRight and view replacement so threads
+                // observing alignedAddr != 0L take the lock-free fast path against the final view.
                 this.alignedAddr = aligned;
                 return aligned;
             }
+        }
+
+        private void runPreloadLockHook() {
+            Runnable hook = owner.beforePreloadLockHookForTest;
+            if (hook != null) {
+                hook.run();
+            }
+        }
+
+        private ByteBuffer preloadViewForAccess() {
+            ByteBuffer v = this.view;
+            Runnable hook = owner.beforePreloadAccessHookForTest;
+            if (hook != null && this.alignedAddr == 0L) {
+                hook.run();
+            }
+            return v;
         }
 
         private int checkBounds(long offset, long len) {
@@ -814,62 +839,152 @@ public final class JniNativeBackend implements NativeBackend {
 
         @Override
         public byte getByte(long offset) {
-            return view.get(checkBounds(offset, 1L));
+            int pos = checkBounds(offset, 1L);
+            if (this.alignedAddr != 0L) {
+                return this.view.get(pos);
+            }
+            runPreloadLockHook();
+            synchronized (cursorLock) {
+                return preloadViewForAccess().get(pos);
+            }
         }
 
         @Override
         public short getShort(long offset) {
-            return view.getShort(checkBounds(offset, 2L));
+            int pos = checkBounds(offset, 2L);
+            if (this.alignedAddr != 0L) {
+                return this.view.getShort(pos);
+            }
+            runPreloadLockHook();
+            synchronized (cursorLock) {
+                return preloadViewForAccess().getShort(pos);
+            }
         }
 
         @Override
         public int getInt(long offset) {
-            return view.getInt(checkBounds(offset, 4L));
+            int pos = checkBounds(offset, 4L);
+            if (this.alignedAddr != 0L) {
+                return this.view.getInt(pos);
+            }
+            runPreloadLockHook();
+            synchronized (cursorLock) {
+                return preloadViewForAccess().getInt(pos);
+            }
         }
 
         @Override
         public long getLong(long offset) {
-            return view.getLong(checkBounds(offset, 8L));
+            int pos = checkBounds(offset, 8L);
+            if (this.alignedAddr != 0L) {
+                return this.view.getLong(pos);
+            }
+            runPreloadLockHook();
+            synchronized (cursorLock) {
+                return preloadViewForAccess().getLong(pos);
+            }
         }
 
         @Override
         public float getFloat(long offset) {
-            return view.getFloat(checkBounds(offset, 4L));
+            int pos = checkBounds(offset, 4L);
+            if (this.alignedAddr != 0L) {
+                return this.view.getFloat(pos);
+            }
+            runPreloadLockHook();
+            synchronized (cursorLock) {
+                return preloadViewForAccess().getFloat(pos);
+            }
         }
 
         @Override
         public double getDouble(long offset) {
-            return view.getDouble(checkBounds(offset, 8L));
+            int pos = checkBounds(offset, 8L);
+            if (this.alignedAddr != 0L) {
+                return this.view.getDouble(pos);
+            }
+            runPreloadLockHook();
+            synchronized (cursorLock) {
+                return preloadViewForAccess().getDouble(pos);
+            }
         }
 
         @Override
         public void putByte(long offset, byte value) {
-            view.put(checkBounds(offset, 1L), value);
+            int pos = checkBounds(offset, 1L);
+            if (this.alignedAddr != 0L) {
+                this.view.put(pos, value);
+                return;
+            }
+            runPreloadLockHook();
+            synchronized (cursorLock) {
+                preloadViewForAccess().put(pos, value);
+            }
         }
 
         @Override
         public void putShort(long offset, short value) {
-            view.putShort(checkBounds(offset, 2L), value);
+            int pos = checkBounds(offset, 2L);
+            if (this.alignedAddr != 0L) {
+                this.view.putShort(pos, value);
+                return;
+            }
+            runPreloadLockHook();
+            synchronized (cursorLock) {
+                preloadViewForAccess().putShort(pos, value);
+            }
         }
 
         @Override
         public void putInt(long offset, int value) {
-            view.putInt(checkBounds(offset, 4L), value);
+            int pos = checkBounds(offset, 4L);
+            if (this.alignedAddr != 0L) {
+                this.view.putInt(pos, value);
+                return;
+            }
+            runPreloadLockHook();
+            synchronized (cursorLock) {
+                preloadViewForAccess().putInt(pos, value);
+            }
         }
 
         @Override
         public void putLong(long offset, long value) {
-            view.putLong(checkBounds(offset, 8L), value);
+            int pos = checkBounds(offset, 8L);
+            if (this.alignedAddr != 0L) {
+                this.view.putLong(pos, value);
+                return;
+            }
+            runPreloadLockHook();
+            synchronized (cursorLock) {
+                preloadViewForAccess().putLong(pos, value);
+            }
         }
 
         @Override
         public void putFloat(long offset, float value) {
-            view.putFloat(checkBounds(offset, 4L), value);
+            int pos = checkBounds(offset, 4L);
+            if (this.alignedAddr != 0L) {
+                this.view.putFloat(pos, value);
+                return;
+            }
+            runPreloadLockHook();
+            synchronized (cursorLock) {
+                preloadViewForAccess().putFloat(pos, value);
+            }
         }
 
         @Override
         public void putDouble(long offset, double value) {
-            view.putDouble(checkBounds(offset, 8L), value);
+            int pos = checkBounds(offset, 8L);
+            if (this.alignedAddr != 0L) {
+                this.view.putDouble(pos, value);
+                return;
+            }
+            runPreloadLockHook();
+            synchronized (cursorLock) {
+                preloadViewForAccess().putDouble(pos, value);
+            }
         }
 
         @Override
@@ -880,7 +995,18 @@ public final class JniNativeBackend implements NativeBackend {
                 return;
             }
             long addr = this.alignedAddr;
-            ByteBuffer v = this.view;
+            if (addr != 0L) {
+                getBytesUnlocked(this.view, addr, pos, dst, dstOff, len);
+                return;
+            }
+            runPreloadLockHook();
+            synchronized (cursorLock) {
+                ByteBuffer v = preloadViewForAccess();
+                getBytesUnlocked(v, this.alignedAddr, pos, dst, dstOff, len);
+            }
+        }
+
+        private static void getBytesUnlocked(ByteBuffer v, long addr, int pos, byte[] dst, int dstOff, int len) {
             if (MH_BB_GET != null) {
                 try {
                     MH_BB_GET.invokeExact(v, pos, dst, dstOff, len);
@@ -908,7 +1034,18 @@ public final class JniNativeBackend implements NativeBackend {
                 return;
             }
             long addr = this.alignedAddr;
-            ByteBuffer v = this.view;
+            if (addr != 0L) {
+                putBytesUnlocked(this.view, addr, pos, src, srcOff, len);
+                return;
+            }
+            runPreloadLockHook();
+            synchronized (cursorLock) {
+                ByteBuffer v = preloadViewForAccess();
+                putBytesUnlocked(v, this.alignedAddr, pos, src, srcOff, len);
+            }
+        }
+
+        private static void putBytesUnlocked(ByteBuffer v, long addr, int pos, byte[] src, int srcOff, int len) {
             if (MH_BB_PUT != null) {
                 try {
                     MH_BB_PUT.invokeExact(v, pos, src, srcOff, len);
@@ -933,7 +1070,21 @@ public final class JniNativeBackend implements NativeBackend {
                 throw new IllegalArgumentException("loadLongAcquire offset must be 8-byte aligned: " + offset);
             }
             long addr = this.alignedAddr;
-            ByteBuffer v = this.view;
+            if (addr != 0L) {
+                return loadLongAcquireUnlocked(this.view, addr, pos);
+            }
+            runPreloadLockHook();
+            synchronized (cursorLock) {
+                ByteBuffer v = preloadViewForAccess();
+                long lockedAddr = this.alignedAddr;
+                if (lockedAddr != 0L) {
+                    return loadLongAcquireUnlocked(v, lockedAddr, pos);
+                }
+                return v.getLong(pos);
+            }
+        }
+
+        private long loadLongAcquireUnlocked(ByteBuffer v, long addr, int pos) {
             if (HAS_VARHANDLE && (addr & 7L) == 0L) {
                 try {
                     return (long) MH_VH_GET_ACQUIRE.invokeExact(v, pos);
@@ -945,7 +1096,7 @@ public final class JniNativeBackend implements NativeBackend {
                 return unsafeLoadLongAcquire(addr + pos);
             }
             synchronized (cursorLock) {
-                return this.view.getLong(pos);
+                return v.getLong(pos);
             }
         }
 
@@ -956,7 +1107,23 @@ public final class JniNativeBackend implements NativeBackend {
                 throw new IllegalArgumentException("storeLongRelease offset must be 8-byte aligned: " + offset);
             }
             long addr = this.alignedAddr;
-            ByteBuffer v = this.view;
+            if (addr != 0L) {
+                storeLongReleaseUnlocked(this.view, addr, pos, value);
+                return;
+            }
+            runPreloadLockHook();
+            synchronized (cursorLock) {
+                ByteBuffer v = preloadViewForAccess();
+                long lockedAddr = this.alignedAddr;
+                if (lockedAddr != 0L) {
+                    storeLongReleaseUnlocked(v, lockedAddr, pos, value);
+                    return;
+                }
+                v.putLong(pos, value);
+            }
+        }
+
+        private void storeLongReleaseUnlocked(ByteBuffer v, long addr, int pos, long value) {
             if (HAS_VARHANDLE && (addr & 7L) == 0L) {
                 try {
                     MH_VH_SET_RELEASE.invokeExact(v, pos, value);
@@ -970,7 +1137,7 @@ public final class JniNativeBackend implements NativeBackend {
                 return;
             }
             synchronized (cursorLock) {
-                this.view.putLong(pos, value);
+                v.putLong(pos, value);
             }
         }
 
@@ -978,10 +1145,26 @@ public final class JniNativeBackend implements NativeBackend {
         public void fillZero(long offset, long len) {
             int pos = checkBounds(offset, len);
             int rem = (int) len;
+            if (rem == 0) {
+                return;
+            }
+            long addr = this.alignedAddr;
+            if (addr != 0L) {
+                fillZeroUnlocked(this.view, addr, pos, rem);
+                return;
+            }
+            runPreloadLockHook();
+            synchronized (cursorLock) {
+                ByteBuffer v = preloadViewForAccess();
+                fillZeroUnlocked(v, this.alignedAddr, pos, rem);
+            }
+        }
+
+        private static void fillZeroUnlocked(ByteBuffer v, long addr, int pos, int rem) {
             int cur = pos;
             while (rem > 0) {
                 int chunk = Math.min(rem, ZERO_CHUNK.length);
-                putBytes(cur, ZERO_CHUNK, 0, chunk);
+                putBytesUnlocked(v, addr, cur, ZERO_CHUNK, 0, chunk);
                 cur += chunk;
                 rem -= chunk;
             }

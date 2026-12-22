@@ -3685,9 +3685,32 @@ priv fn lhk_decode_meta_v2(raw: [u8]) -> Option<component.ComponentInternTable> 
     .Some(move tbl)
 }
 
-priv fn lhk_load_meta_v2() -> LhkMetaLoad needs { marrow.Save } {
+priv service LhkBlobStore {
+    fn save_blob(key: u64, data: [u8]) -> bool
+    fn load_blob(key: u64, mut out: [u8]) -> i64
+}
+
+priv layer LhkSaveBlobStore(): LhkBlobStore needs { marrow.Save } {
+    fn save_blob(key: u64, data: [u8]) -> bool {
+        marrow.Save.save_blob(key, data)
+    }
+    fn load_blob(key: u64, mut out: [u8]) -> i64 {
+        marrow.Save.load_blob(key, mut out)
+    }
+}
+
+priv layer LhkWorldBlobStore(): LhkBlobStore needs { marrow.World } {
+    fn save_blob(key: u64, data: [u8]) -> bool {
+        marrow.World.save_blob(key, data)
+    }
+    fn load_blob(key: u64, mut out: [u8]) -> i64 {
+        marrow.World.load_blob(key, mut out)
+    }
+}
+
+priv fn lhk_load_meta_store() -> LhkMetaLoad needs { LhkBlobStore } {
     let empty: [u8; 0] = []
-    let total: i64 = marrow.Save.load_blob(LASERIO_SAVE_KEY_META, mut empty)
+    let total: i64 = LhkBlobStore.load_blob(LASERIO_SAVE_KEY_META, mut empty)
     if total == -1i64 {
         return LhkMetaLoad.Missing
     }
@@ -3696,7 +3719,7 @@ priv fn lhk_load_meta_v2() -> LhkMetaLoad needs { marrow.Save } {
     }
     let need: u64 = total.to_u64()
     let buf: Vec<u8> = Vec.filled<u8>(need, 0u8)
-    let got: i64 = marrow.Save.load_blob(LASERIO_SAVE_KEY_META, mut buf.view_of_mut())
+    let got: i64 = LhkBlobStore.load_blob(LASERIO_SAVE_KEY_META, mut buf.view_of_mut())
     if got != total {
         return LhkMetaLoad.Failed
     }
@@ -3859,10 +3882,10 @@ priv fn lhk_republish_loaded_redstone(w: LaserWorld) needs { marrow.WorldWrite, 
     }
 }
 
-priv fn lhk_save_world_v2_with_meta_cap(
+priv fn lhk_save_world_store_with_meta_cap(
     mut st: LaserLiveState,
     max_meta_bytes: u64,
-) -> bool needs { marrow.Save } {
+) -> bool needs { LhkBlobStore } {
     if st.load_failed {
         return false
     }
@@ -3883,21 +3906,30 @@ priv fn lhk_save_world_v2_with_meta_cap(
         return false
     }
     let key: u64 = save.world_save_schema_hash(MOD_ID)
-    let ok: bool = marrow.Save.save_blob(key, blob.view_of())
+    let ok: bool = LhkBlobStore.save_blob(key, blob.view_of())
     if ok {
         st.dirty = false
     }
     ok
 }
 
+priv fn lhk_save_world_v2_with_meta_cap(
+    mut st: LaserLiveState,
+    max_meta_bytes: u64,
+) -> bool needs { marrow.Save } {
+    provide { LhkSaveBlobStore() } {
+        lhk_save_world_store_with_meta_cap(mut st, max_meta_bytes)
+    }
+}
+
 priv fn lhk_save_world_v2(mut st: LaserLiveState) -> bool needs { marrow.Save } {
     lhk_save_world_v2_with_meta_cap(mut st, LHK_META_MAX_BYTES)
 }
 
-priv fn lhk_load_world_v2_status(mut st: LaserLiveState) -> LhkLoadStatus needs { marrow.Save } {
+priv fn lhk_load_world_store_status(mut st: LaserLiveState) -> LhkLoadStatus needs { LhkBlobStore } {
     let key: u64 = save.world_save_schema_hash(MOD_ID)
     let buf: Vec<u8> = Vec.filled<u8>(LHK_INITIAL_LOAD_BUF_BYTES, 0u8)
-    let total: i64 = marrow.Save.load_blob(key, mut buf.view_of_mut())
+    let total: i64 = LhkBlobStore.load_blob(key, mut buf.view_of_mut())
     if total == -1i64 {
         st.load_failed = false
         return LhkLoadStatus.Missing
@@ -3913,7 +3945,7 @@ priv fn lhk_load_world_v2_status(mut st: LaserLiveState) -> LhkLoadStatus needs 
     }
     if need > buf.len() {
         let big: Vec<u8> = Vec.filled<u8>(need, 0u8)
-        let got: i64 = marrow.Save.load_blob(key, mut big.view_of_mut())
+        let got: i64 = LhkBlobStore.load_blob(key, mut big.view_of_mut())
         if got != total {
             st.load_failed = true
             return LhkLoadStatus.Failed
@@ -3935,7 +3967,7 @@ priv fn lhk_load_world_v2_status(mut st: LaserLiveState) -> LhkLoadStatus needs 
                 return LhkLoadStatus.Failed
             }
         },
-        .None => match lhk_load_meta_v2() {
+        .None => match lhk_load_meta_store() {
             .Loaded { table } => move table,
             .Missing => component.ComponentInternTable.new(),
             .Failed => {
@@ -3959,6 +3991,12 @@ priv fn lhk_load_world_v2_status(mut st: LaserLiveState) -> LhkLoadStatus needs 
     st.dirty = false
     st.load_failed = false
     LhkLoadStatus.Loaded
+}
+
+priv fn lhk_load_world_v2_status(mut st: LaserLiveState) -> LhkLoadStatus needs { marrow.Save } {
+    provide { LhkSaveBlobStore() } {
+        lhk_load_world_store_status(mut st)
+    }
 }
 
 priv fn lhk_load_world_v2(mut st: LaserLiveState) -> bool needs { marrow.Save } {
@@ -4939,67 +4977,25 @@ pub fn LaserLiveState.interact_block(
     out
 }
 
-/// Persists `st.world` as a compressed `WorldSaveEnvelope` wrapping `MTLV` via
+/// Persists `st.world`, pending drops, and inline `LIOM1` component metadata as a compressed
+/// `WorldSaveEnvelope` wrapping `MTLV` via
 /// `marrow.World.save_blob(save.world_save_schema_hash("laserio"), ...)`.
+/// Refuses to write while `load_failed` is set, when metadata exceeds limits, or when any
+/// required LaserIO component reference is unresolved.
 pub fn LaserLiveState.save_world_state(mut st: LaserLiveState) -> bool needs { marrow.World } {
-    if st.load_failed {
-        return false
+    provide { LhkWorldBlobStore() } {
+        lhk_save_world_store_with_meta_cap(mut st, LHK_META_MAX_BYTES)
     }
-    let blob: Vec<u8> = encode_laserio_envelope_with_drops(st.world, st.pending_drops.view_of(), true)
-    if blob.len() == 0u64 {
-        return false
-    }
-    let key: u64 = save.world_save_schema_hash(MOD_ID)
-    let ok: bool = marrow.World.save_blob(key, blob.view_of())
-    if ok {
-        st.dirty = false
-    }
-    ok
 }
 
-/// Loads `st.world` from `marrow.World.load_blob(save.world_save_schema_hash("laserio"), ...)`.
-/// Returns `true` when a valid blob was decoded and applied (falling back to empty untouched
-/// state when absent or corrupt).
+/// Loads `st.world`, pending drops, and `LIOM1` component metadata from
+/// `marrow.World.load_blob(save.world_save_schema_hash("laserio"), ...)`, reading legacy
+/// `LASERIO_SAVE_KEY_META` only when inline `MTLV` metadata (tag 15) is absent.
+/// Returns `true` when a valid blob was decoded, validated, and applied; leaves state untouched
+/// when absent or invalid, and marks `load_failed` on corrupt or unresolved-reference data.
 pub fn LaserLiveState.load_world_state(mut st: LaserLiveState) -> bool needs { marrow.World } {
-    let key: u64 = save.world_save_schema_hash(MOD_ID)
-    let buf: Vec<u8> = Vec.filled<u8>(LHK_INITIAL_LOAD_BUF_BYTES, 0u8)
-    let total: i64 = marrow.World.load_blob(key, mut buf.view_of_mut())
-    if total == -1i64 {
-        st.load_failed = false
-        return false
-    }
-    if total <= 0i64 {
-        st.load_failed = true
-        return false
-    }
-    let need: u64 = total.to_u64()
-    if need > LASER_SAVE_MAX_BYTES.to_u64() {
-        st.load_failed = true
-        return false
-    }
-    if need > buf.len() {
-        let big: Vec<u8> = Vec.filled<u8>(need, 0u8)
-        let got: i64 = marrow.World.load_blob(key, mut big.view_of_mut())
-        if got != total {
-            st.load_failed = true
-            return false
-        }
-        buf = move big
-    }
-    match decode_laserio_envelope_with_drops(buf.view_of()[0u64..need]) {
-        .Some((w, drops)) => {
-            st.world = move w
-            st.wrenches.clear()
-            st.pending_drops = move drops
-            lhk_close_screen(mut st)
-            st.dirty = false
-            st.load_failed = false
-            true
-        }
-        .None => {
-            st.load_failed = true
-            false
-        }
+    provide { LhkWorldBlobStore() } {
+        lhk_load_world_store_status(mut st) == LhkLoadStatus.Loaded
     }
 }
 
