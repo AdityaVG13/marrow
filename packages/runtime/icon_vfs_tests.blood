@@ -1423,9 +1423,16 @@ test "v38_icon_pending_alias_retires_confirmed_missing_targets" {
             assert gpu.IconBaker.queue_contains(aux.icon_baker, k_stick)
             assert gpu.IconBaker.is_missing_cached(aux.icon_baker, 0xD000_0000u64)
 
-            // Direct request whose own target is confirmed missing returns .None and caches the alias.
+            // Direct request whose own target is confirmed missing returns .None without
+            // marking k_bad_alias missing prematurely; drain_icons caches it once fallbacks fail.
             gpu.IconBaker.mark_missing(mut aux.icon_baker, k_bad_target)
             assert rt_gl_aux_try_alias_vanilla_icon_status(mut aux, core, mut ctx, k_bad_alias, true) == .None
+            assert !gpu.IconBaker.is_missing_cached(aux.icon_baker, k_bad_alias)
+            assert !rt_gl_aux_pending_alias_contains(aux, k_bad_alias)
+            assert gpu.IconBaker.enqueue_visible(mut aux.icon_baker, k_bad_alias, gpu.IconBakeJob.missing(0u32))
+            std.hot.box_put<RtGlAux>(ah, move aux)
+            assert rt_gl_aux_drain_icons(core, mut ctx) == 1u32
+            aux = std.hot.box_take<RtGlAux>(ah)
             assert gpu.IconBaker.is_missing_cached(aux.icon_baker, k_bad_alias)
             assert !rt_gl_aux_pending_alias_contains(aux, k_bad_alias)
 
@@ -1521,6 +1528,358 @@ test "v38_icon_mc_jar_transient_read_failure_recovers" {
 
             std.hot.box_put<RtGlAux>(ah, move aux)
             rt_gl_aux_destroy_gpu()
+        }
+    }
+    assert gl_api.mock_gl_is_clean(mock)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ivt_steady_sync_screen_hud_zero_alloc(mut srv: agent.AgentServer, open: bool) needs { RtC } {
+    rt_gl_aux_sync_mc_screen_open(mut srv, open, false)
+}
+
+test "v44_icon_mc_jar_unavailable_defers_overlay_and_recovers" {
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemRandom, std.sys.SystemEnv } {
+        provide { gl_api.MockGlDispatch(mock) } {
+            let dir: str = test_temp_subdir("v44-icon-jar-defer")
+            lt_rm_tree_quiet(dir)
+            defer lt_rm_tree_quiet(dir)
+            let mk_res: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(dir)
+            assert mk_res is .Ok
+
+            let jar_path: str = path_join(dir, "vanilla.jar")
+            let green_png: Vec<u8> = ivt_make_solid_png(20u8, 220u8, 40u8)
+            let red_png: Vec<u8> = ivt_make_solid_png(220u8, 30u8, 30u8)
+            let blue_dot_png: Vec<u8> = ivt_make_center_dot_png(30u8, 60u8, 240u8)
+            let zw: zip.ZipWriter = zip.ZipWriter.new()
+            let za: Result<(), zip.ZipError> =
+                try zw.add_file("assets/minecraft/textures/item/stick.png", blue_dot_png.view_of(), true)
+            assert za is .Ok
+            let jar_bytes: Vec<u8> = zw.finish()
+
+            let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+            cb.add_asset("assets/tmod/textures/item/green.png", green_png.view_of())
+            cb.add_asset("assets/tmod/textures/block/red.png", red_png.view_of())
+            cb.add_asset(
+                "assets/tmod/models/item/stick_sword.json",
+                r##"{"parent":"item/generated","textures":{"layer0":"tmod:item/green","layer1":"minecraft:item/stick"}}"##,
+            )
+            cb.add_asset(
+                "assets/tmod/models/item/jar_only.json",
+                r##"{"parent":"item/generated","textures":{"layer0":"minecraft:item/stick"}}"##,
+            )
+            cb.add_asset(
+                "assets/tmod/models/item/sep_jar_gui.json",
+                r##"{"loader":"neoforge:separate_transforms","base":{"elements":[{"from":[0,0,0],"to":[16,16,16],"faces":{"up":{"texture":"tmod:block/red"}}}]},"perspectives":{"gui":{"parent":"item/generated","textures":{"layer0":"minecraft:item/stick"}}}}"##,
+            )
+            cb.add_asset(
+                "assets/tmod/models/item/absent_overlay.json",
+                r##"{"parent":"item/generated","textures":{"layer0":"tmod:item/green","layer1":"minecraft:item/no_such_overlay"}}"##,
+            )
+            let img: Vec<u8> = cb.finish()
+            let addr: u64 = test_alloc_copy(img.view_of())
+            defer RtC.mrt_free(addr)
+
+            let core: RuntimeCore = RuntimeCore.new()
+            core.gl_ready = true
+            core.mc_jar_path = jar_path.clone()
+            core.clot_addrs[0u64] = addr
+            core.clot_lens[0u64] = img.len()
+            wire.put_u32_le(mut core.frame.bytes, wire.HF_TERRAIN_ATLAS_TEX, 7u32)
+            wire.put_u64_le(mut core.frame.bytes, wire.HF_FRAME_INDEX, 5u64)
+
+            rt_gl_aux_reset_offline()
+            let ah: u64 = rt_gl_aux_ensure_slot()
+            let aux: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+            assert gpu.ItemIconAtlas.init_gpu(mut aux.icon_atlas)
+            assert gpu.IconBaker.init_gpu(mut aux.icon_baker)
+            let ctx: ui.UiContext = ui.UiContext.new()
+            ui.set_item_array_tex(mut ctx, aux.icon_atlas.tex_array, aux.icon_atlas.generation)
+            aux.icon_atlas_bound = true
+            aux.icon_sheet_gen = aux.icon_atlas.generation
+            aux.last_terrain_atlas_tex = 7u32
+            rt_gl_aux_sync_mmdl(mut aux, core)
+            std.hot.box_put<RtGlAux>(ah, move aux)
+
+            let k_sword: u64 = content.id_hash_full("tmod:stick_sword")
+            let k_only: u64 = content.id_hash_full("tmod:jar_only")
+            let k_sep: u64 = content.id_hash_full("tmod:sep_jar_gui")
+            let k_abs: u64 = content.id_hash_full("tmod:absent_overlay")
+
+            // Frame 5 with unavailable JAR: defer all three without publishing partials or caching misses.
+            ui.begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+            assert !ui.draw_item_icon_uv_layer(mut ctx, k_sword, 0xFFFFFFFFu32, marrow.rect(0.0f32, 0.0f32, 16.0f32, 16.0f32))
+            assert !ui.draw_item_icon_uv_layer(mut ctx, k_only, 0xFFFFFFFFu32, marrow.rect(20.0f32, 0.0f32, 16.0f32, 16.0f32))
+            assert !ui.draw_item_icon_uv_layer(mut ctx, k_sep, 0xFFFFFFFFu32, marrow.rect(40.0f32, 0.0f32, 16.0f32, 16.0f32))
+            assert rt_gl_aux_drain_icons(core, mut ctx) == 0u32
+            assert ui.lookup_item_icon_uv_layer(ctx, k_sword) is .None
+            assert ui.lookup_item_icon_uv_layer(ctx, k_only) is .None
+            assert ui.lookup_item_icon_uv_layer(ctx, k_sep) is .None
+            aux = std.hot.box_take<RtGlAux>(ah)
+            assert !gpu.IconBaker.is_missing_cached(aux.icon_baker, k_sword)
+            assert !gpu.IconBaker.is_missing_cached(aux.icon_baker, k_only)
+            assert !gpu.IconBaker.is_missing_cached(aux.icon_baker, k_sep)
+            assert aux.deferred_jar_bakes.len() == 3u64
+            std.hot.box_put<RtGlAux>(ah, move aux)
+
+            // Restore the JAR while still on frame 5: retry stays deferred until frame 6.
+            let wr: Result<(), std.sys.IoError> = try std.sys.Fs.write_atomic(jar_path, jar_bytes.view_of())
+            assert wr is .Ok
+            assert !rt_gl_aux_prepare_icon_work(core, mut ctx)
+            assert rt_gl_aux_drain_icons(core, mut ctx) == 0u32
+
+            // Frame 6: all three recover and stick_sword composites the blue JAR overlay over green layer0.
+            wire.put_u64_le(mut core.frame.bytes, wire.HF_FRAME_INDEX, 6u64)
+            assert rt_gl_aux_prepare_icon_work(core, mut ctx)
+            assert rt_gl_aux_drain_icons(core, mut ctx) == 3u32
+            assert ui.lookup_item_icon_uv_layer(ctx, k_sword) is .Some(_)
+            assert ui.lookup_item_icon_uv_layer(ctx, k_only) is .Some(_)
+            assert ui.lookup_item_icon_uv_layer(ctx, k_sep) is .Some(_)
+
+            aux = std.hot.box_take<RtGlAux>(ah)
+            assert aux.deferred_jar_bakes.len() == 0u64
+            assert aux.mc_jar_loaded
+            let tile: Vec<u8> = Vec.filled<u8>(64u64 * 64u64 * 4u64, 0u8)
+            let mid: u64 = (32u64 * 64u64 + 32u64) * 4u64
+            assert rt_gl_aux_try_bake_vfs_icon(mut aux, core, k_sword) is .Some(_)
+            assert gpu.IconBaker.copy_last_baked_rgba8(aux.icon_baker, mut tile.view_of_mut()) == tile.len()
+            assert tile[3u64] == 255u8 && tile[1u64] >= 200u8
+            assert tile[mid + 3u64] == 255u8 && tile[mid + 2u64] >= 210u8 && tile[mid + 0u64] <= 50u8
+
+            // With the JAR loaded, a genuinely absent layer1 still bakes layer0 alone without deferring.
+            assert rt_gl_aux_try_bake_vfs_icon(mut aux, core, k_abs) is .Some(_)
+            assert gpu.IconBaker.copy_last_baked_rgba8(aux.icon_baker, mut tile.view_of_mut()) == tile.len()
+            assert tile[3u64] == 255u8 && tile[1u64] >= 200u8
+            assert tile[mid + 3u64] == 255u8 && tile[mid + 1u64] >= 200u8
+            assert aux.deferred_jar_bakes.len() == 0u64
+
+            std.hot.box_put<RtGlAux>(ah, move aux)
+            rt_gl_aux_destroy_gpu()
+        }
+    }
+    assert gl_api.mock_gl_is_clean(mock)
+}
+
+test "v44_icon_alias_mmdl_fallback_survives_eviction" {
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemRandom } {
+        provide { gl_api.MockGlDispatch(mock) } {
+            let k_alias: u64 = content.id_hash_full("refinedstorage:mmdl_fallback_item")
+            let k_target: u64 = content.id_hash_full("minecraft:no_such_gem")
+            let mmdl: Vec<u8> = ivt_make_single_quad_mmdl(k_alias)
+            let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+            cb.add_asset(
+                "assets/refinedstorage/models/item/mmdl_fallback_item.json",
+                r##"{"parent":"item/generated","textures":{"layer0":"minecraft:item/no_such_gem"}}"##,
+            )
+            cb.set_section_bytes(pack.SECT_MODELS_PACK, 1u32, mmdl.view_of())
+            let img: Vec<u8> = cb.finish()
+            let addr: u64 = test_alloc_copy(img.view_of())
+            defer RtC.mrt_free(addr)
+
+            let core: RuntimeCore = RuntimeCore.new()
+            core.gl_ready = true
+            core.clot_addrs[0u64] = addr
+            core.clot_lens[0u64] = img.len()
+            wire.put_u32_le(mut core.frame.bytes, wire.HF_TERRAIN_ATLAS_TEX, 7u32)
+
+            rt_gl_aux_reset_offline()
+            let ah: u64 = rt_gl_aux_ensure_slot()
+            let aux: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+            assert gpu.ItemIconAtlas.init_gpu(mut aux.icon_atlas)
+            assert gpu.IconBaker.init_gpu(mut aux.icon_baker)
+            let ctx: ui.UiContext = ui.UiContext.new()
+            ui.set_item_array_tex(mut ctx, aux.icon_atlas.tex_array, aux.icon_atlas.generation)
+            aux.icon_atlas_bound = true
+            aux.icon_sheet_gen = aux.icon_atlas.generation
+            aux.last_terrain_atlas_tex = 7u32
+            rt_gl_aux_sync_mmdl(mut aux, core)
+            gpu.IconBaker.mark_missing(mut aux.icon_baker, k_target)
+
+            // Transient MMDL FBO copy failure must not negative-cache k_alias.
+            aux.icon_atlas.tile_px = 32u32
+            std.hot.box_put<RtGlAux>(ah, move aux)
+            ui.begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+            assert !ui.draw_item_icon_uv_layer(mut ctx, k_alias, 0xFFFFFFFFu32, marrow.rect(0.0f32, 0.0f32, 16.0f32, 16.0f32))
+            assert rt_gl_aux_drain_icons(core, mut ctx) == 1u32
+            assert ui.lookup_item_icon_uv_layer(ctx, k_alias) is .None
+            aux = std.hot.box_take<RtGlAux>(ah)
+            assert !gpu.IconBaker.is_missing_cached(aux.icon_baker, k_alias)
+
+            // Restore copying: MMDL fallback bakes and publishes, keeping k_alias out of missing_keys.
+            aux.icon_atlas.tile_px = 64u32
+            std.hot.box_put<RtGlAux>(ah, move aux)
+            ui.begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+            assert !ui.draw_item_icon_uv_layer(mut ctx, k_alias, 0xFFFFFFFFu32, marrow.rect(0.0f32, 0.0f32, 16.0f32, 16.0f32))
+            assert rt_gl_aux_drain_icons(core, mut ctx) == 1u32
+            let .Some(uv1) = ui.lookup_item_icon_uv_layer(ctx, k_alias) else { assert false; return }
+            aux = std.hot.box_take<RtGlAux>(ah)
+            assert !gpu.IconBaker.is_missing_cached(aux.icon_baker, k_alias)
+            let .Some(e1) = gpu.ItemIconAtlas.get_entry(aux.icon_atlas, k_alias) else { assert false; return }
+
+            // Evict k_alias and request it again: enqueue and re-bake succeed.
+            assert gpu.ItemIconAtlas.remove_entry(mut aux.icon_atlas, k_alias)
+            rt_gl_aux_clear_slot_owner(mut aux, e1.slot)
+            rt_gl_aux_flush_evicted_slots(mut aux, mut ctx)
+            assert ui.lookup_item_icon_uv_layer(ctx, k_alias) is .None
+            assert gpu.IconBaker.enqueue(mut aux.icon_baker, k_alias, gpu.IconBakeJob.missing(0u32))
+            std.hot.box_put<RtGlAux>(ah, move aux)
+            assert rt_gl_aux_drain_icons(core, mut ctx) == 1u32
+            let .Some(uv2) = ui.lookup_item_icon_uv_layer(ctx, k_alias) else { assert false; return }
+            assert uv2.u1 > uv2.u0 && uv1.u1 > uv1.u0
+            aux = std.hot.box_take<RtGlAux>(ah)
+            assert !gpu.IconBaker.is_missing_cached(aux.icon_baker, k_alias)
+
+            std.hot.box_put<RtGlAux>(ah, move aux)
+            rt_gl_aux_destroy_gpu()
+        }
+    }
+    assert gl_api.mock_gl_is_clean(mock)
+}
+
+test "v44_icon_pending_aliases_retire_when_missing_cache_full" {
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemRandom } {
+        provide { gl_api.MockGlDispatch(mock) } {
+            let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+            cb.add_asset(
+                "assets/refinedstorage/models/item/debug_stick.json",
+                r##"{"parent":"item/generated","textures":{"layer0":"minecraft:item/stick"}}"##,
+            )
+            let img: Vec<u8> = cb.finish()
+            let addr: u64 = test_alloc_copy(img.view_of())
+            defer RtC.mrt_free(addr)
+
+            let core: RuntimeCore = RuntimeCore.new()
+            core.gl_ready = true
+            core.clot_addrs[0u64] = addr
+            core.clot_lens[0u64] = img.len()
+            wire.put_u32_le(mut core.frame.bytes, wire.HF_TERRAIN_ATLAS_TEX, 7u32)
+
+            rt_gl_aux_reset_offline()
+            let ah: u64 = rt_gl_aux_ensure_slot()
+            let aux: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+            assert gpu.ItemIconAtlas.init_gpu(mut aux.icon_atlas)
+            assert gpu.IconBaker.init_gpu(mut aux.icon_baker)
+            let ctx: ui.UiContext = ui.UiContext.new()
+            ui.set_item_array_tex(mut ctx, aux.icon_atlas.tex_array, aux.icon_atlas.generation)
+            aux.icon_atlas_bound = true
+            aux.icon_sheet_gen = aux.icon_atlas.generation
+            aux.last_terrain_atlas_tex = 7u32
+            rt_gl_aux_sync_mmdl(mut aux, core)
+
+            // Fill the bounded negative missing-key cache completely with unrelated keys.
+            let fi: u32 = 0u32
+            while fi < gpu.ICON_MISSING_CACHE_MAX {
+                gpu.IconBaker.mark_missing(mut aux.icon_baker, 0xF000_0000u64 + fi.to_u64())
+                fi += 1u32
+            }
+            assert gpu.IconBaker.missing_cached_count(aux.icon_baker) == gpu.ICON_MISSING_CACHE_MAX
+
+            let k_absent: u64 = 0xB100_0001u64
+            let k_dbg: u64 = content.id_hash_full("refinedstorage:debug_stick")
+            let k_stick: u64 = content.id_hash_full("minecraft:stick")
+            assert !gpu.IconBaker.is_missing_cached(aux.icon_baker, k_absent)
+            assert gpu.IconBaker.enqueue(mut aux.icon_baker, k_absent, gpu.IconBakeJob.missing(0u32))
+
+            let i: u64 = 0u64
+            while i < RT_MAX_PENDING_VANILLA_ALIASES {
+                assert rt_gl_aux_record_pending_alias(mut aux, 0xC100_0000u64 + i, k_absent)
+                i += 1u64
+            }
+            assert aux.pending_vanilla_aliases.len() == RT_MAX_PENDING_VANILLA_ALIASES
+            assert rt_gl_aux_try_alias_vanilla_icon_status(mut aux, core, mut ctx, k_dbg, true) == .Saturated
+
+            // Draining k_absent hits a definitive failure; even though mark_missing is at capacity,
+            // all 256 pending aliases to k_absent must retire immediately.
+            std.hot.box_put<RtGlAux>(ah, move aux)
+            assert rt_gl_aux_drain_icons(core, mut ctx) == 1u32
+            aux = std.hot.box_take<RtGlAux>(ah)
+            assert gpu.IconBaker.missing_cached_count(aux.icon_baker) == gpu.ICON_MISSING_CACHE_MAX
+            assert !gpu.IconBaker.is_missing_cached(aux.icon_baker, k_absent)
+            assert aux.pending_vanilla_aliases.len() == 0u64
+
+            rt_gl_aux_requeue_pending_alias_targets(mut aux, ctx)
+            assert !gpu.IconBaker.queue_contains(aux.icon_baker, k_absent)
+            assert rt_gl_aux_try_alias_vanilla_icon_status(mut aux, core, mut ctx, k_dbg, true) == .Pending
+            assert gpu.IconBaker.queue_contains(aux.icon_baker, k_stick)
+
+            std.hot.box_put<RtGlAux>(ah, move aux)
+            rt_gl_aux_destroy_gpu()
+        }
+    }
+    assert gl_api.mock_gl_is_clean(mock)
+}
+
+test "v44_rt_state_exposes_hud_hidden_from_bridge_config" {
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemRandom } {
+        provide { gl_api.MockGlDispatch(mock) } {
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(f_addr)
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_1_2, wire.HOST_FLAG_HEADLESS)
+            rt_shutdown()
+            assert rt_init(f_addr, 0u64) == 0i32
+            defer rt_shutdown()
+
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let uh: u64 = ui_handle()
+            let tok: str = "0123456789abcdef0123456789abcdef"
+            let port: u32 = 41299u32
+            let c0: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            c0.agent.ready = true
+            c0.agent.token = tok.clone()
+            c0.agent.port = port
+            let ctx: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+            let req: Vec<u8> = test_http_req("GET", "/state", tok, port, "")
+
+            // Unset hud.hidden keeps the original mc_screen_open-only extra payload.
+            rt_gl_aux_sync_mc_screen_open(mut c0.agent, false, true)
+            let .Some(r0) = dispatch_agent_http(mut c0, mut ctx, 1i32, req.view_of()) else { assert false; return }
+            let (_h0, b0): (str, str) = test_w6_split_http(r0.view_of())
+            assert b0.contains("\"mc_screen_open\":false")
+            assert !b0.contains("\"hud_hidden\"")
+            std.hot.box_put<ui.UiContext>(uh, move ctx)
+            std.hot.box_put<RuntimeCore>(ch, move c0)
+
+            // Host reporting hud.hidden=0 exposes hud_hidden:false with zero-alloc steady sync.
+            assert test_set_cfg(0u64, "hud.hidden", "0") == 0i32
+            let c1: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            let ctx1: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+            rt_gl_aux_sync_mc_screen_open(mut c1.agent, false, false)
+            ivt_steady_sync_screen_hud_zero_alloc(mut c1.agent, false)
+            let .Some(r1) = dispatch_agent_http(mut c1, mut ctx1, 2i32, req.view_of()) else { assert false; return }
+            let (_h1, b1): (str, str) = test_w6_split_http(r1.view_of())
+            assert b1.contains("\"mc_screen_open\":false")
+            assert b1.contains("\"hud_hidden\":false")
+            std.hot.box_put<ui.UiContext>(uh, move ctx1)
+            std.hot.box_put<RuntimeCore>(ch, move c1)
+
+            // Host reporting hud.hidden=1 exposes hud_hidden:true and stays zero-alloc when unchanged.
+            assert test_set_cfg(0u64, "hud.hidden", "1") == 0i32
+            let c2: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            let ctx2: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+            rt_gl_aux_sync_mc_screen_open(mut c2.agent, false, false)
+            ivt_steady_sync_screen_hud_zero_alloc(mut c2.agent, false)
+            let .Some(r2) = dispatch_agent_http(mut c2, mut ctx2, 3i32, req.view_of()) else { assert false; return }
+            let (_h2, b2): (str, str) = test_w6_split_http(r2.view_of())
+            assert b2.contains("\"mc_screen_open\":false")
+            assert b2.contains("\"hud_hidden\":true")
+
+            // Opening a screen preserves hud_hidden:true alongside mc_screen_open:true.
+            rt_gl_aux_sync_mc_screen_open(mut c2.agent, true, false)
+            ivt_steady_sync_screen_hud_zero_alloc(mut c2.agent, true)
+            let .Some(r3) = dispatch_agent_http(mut c2, mut ctx2, 4i32, req.view_of()) else { assert false; return }
+            let (_h3, b3): (str, str) = test_w6_split_http(r3.view_of())
+            assert b3.contains("\"mc_screen_open\":true")
+            assert b3.contains("\"hud_hidden\":true")
+            std.hot.box_put<ui.UiContext>(uh, move ctx2)
+            std.hot.box_put<RuntimeCore>(ch, move c2)
         }
     }
     assert gl_api.mock_gl_is_clean(mock)

@@ -8408,34 +8408,105 @@ priv fn bab_scale_hint(plan: BenchAbLaunchPlan) -> str {
     }
 }
 
-priv struct BabAgentReq {
-    pub method: str
-    pub path: str
-    pub body: str
+priv const BAB_HIDE_HUD_WAIT_ATTEMPTS: u32 = 20u32
+priv const BAB_HIDE_HUD_ACT_BODY: str = "{\"type\":\"key\",\"key\":\"F1\",\"action\":\"tap\"}"
+priv const BAB_HIDE_HUD_CFG_BODY: str = "{\"key\":\"hud.hidden\",\"value\":\"1\"}"
+priv const BAB_HIDE_HUD_WAIT_BODY: str = "{\"frames\":2,\"timeout_ms\":15000}"
+
+priv service BabAgentHttp {
+    fn request(method: str, path: str, body: str, timeout_ms: u32) -> Result<HttpResp, str>
 }
 
-/// Returns the ordered Marrow agent HTTP requests sent before warmup, sampling, and the
-/// verify screenshot to hide the HUD and hand when `--hide-hud` is enabled.
-priv fn bab_marrow_hide_hud_requests(hide_hud: bool) -> Vec<BabAgentReq> {
-    let out: Vec<BabAgentReq> = Vec.new<BabAgentReq>()
-    if hide_hud {
-        out.push(BabAgentReq {
-            method: "POST"
-            path: "/act"
-            body: "{\"type\":\"key\",\"key\":\"F1\",\"action\":\"tap\"}"
-        })
-        out.push(BabAgentReq {
-            method: "POST"
-            path: "/config"
-            body: "{\"key\":\"hud.hidden\",\"value\":\"1\"}"
-        })
-        out.push(BabAgentReq {
-            method: "POST"
-            path: "/wait"
-            body: "{\"frames\":2,\"timeout_ms\":15000}"
-        })
+priv layer BabLiveAgentHttp(port: u32, token: str): BabAgentHttp needs { sys.SysC } {
+    fn request(method: str, path: str, body: str, timeout_ms: u32) -> Result<HttpResp, str> {
+        let ctrl: ControlInfo = ControlInfo { port: port, token: token.clone() }
+        bab_agent_http(ctrl, method, path, body, timeout_ms)
     }
-    out
+}
+
+priv fn bab_marrow_expect_http_ok(
+    method: str,
+    path: str,
+    body: str,
+    timeout_ms: u32,
+) -> Result<HttpResp, str> needs { BabAgentHttp } {
+    match BabAgentHttp.request(method, path, body, timeout_ms) {
+        .Ok(resp) => {
+            if resp.status == 200u32 {
+                .Ok(move resp)
+            } else {
+                .Err("hide-hud setup failed at ${method} ${path}: HTTP ${resp.status}")
+            }
+        },
+        .Err(e) => .Err("hide-hud setup failed at ${method} ${path}: ${e}"),
+    }
+}
+
+priv fn bab_marrow_read_hud_hidden(stage: str) -> Result<bool, str> needs { BabAgentHttp } {
+    let resp: HttpResp = match bab_marrow_expect_http_ok("GET", "/state", "", 15000u32) {
+        .Ok(r) => move r,
+        .Err(e) => return .Err(move e),
+    }
+    let sc: std.json.Cursor = std.json.Cursor.new(resp.body.view_of())
+    match bab_cur_opt_bool(sc, "hud_hidden") {
+        .Some(v) => .Ok(v),
+        .None => .Err("hide-hud setup failed at GET /state (${stage}): missing boolean hud_hidden"),
+    }
+}
+
+/// Checks live HUD visibility before tapping `F1`, verifies `hud_hidden` turns `true`
+/// before writing `hud.hidden=1`, and fails closed on any transport or HTTP error.
+priv fn bab_marrow_apply_hide_hud(hide_hud: bool, max_wait_polls: u32) -> Result<bool, str> needs { BabAgentHttp } {
+    if !hide_hud {
+        return .Ok(false)
+    }
+    let initial_hidden: bool = match bab_marrow_read_hud_hidden("before hide-hud") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(move e),
+    }
+    if !initial_hidden {
+        match bab_marrow_expect_http_ok("POST", "/act", BAB_HIDE_HUD_ACT_BODY, 20000u32) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(move e),
+        }
+        let polls: u32 = if max_wait_polls == 0u32 { 1u32 } else { max_wait_polls }
+        let pi: u32 = 0u32
+        let verified: bool = false
+        while pi < polls {
+            match bab_marrow_expect_http_ok("POST", "/wait", BAB_HIDE_HUD_WAIT_BODY, 20000u32) {
+                .Ok(_) => (),
+                .Err(e) => return .Err(move e),
+            }
+            let now_hidden: bool = match bab_marrow_read_hud_hidden("after F1 tap") {
+                .Ok(v) => v,
+                .Err(e) => return .Err(move e),
+            }
+            if now_hidden {
+                verified = true
+                break
+            }
+            pi += 1u32
+        }
+        if !verified {
+            return .Err("hide-hud setup failed: GET /state reported hud_hidden=false after POST /act F1 tap")
+        }
+    }
+    match bab_marrow_expect_http_ok("POST", "/config", BAB_HIDE_HUD_CFG_BODY, 20000u32) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(move e),
+    }
+    match bab_marrow_expect_http_ok("POST", "/wait", BAB_HIDE_HUD_WAIT_BODY, 20000u32) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(move e),
+    }
+    let final_hidden: bool = match bab_marrow_read_hud_hidden("after hud.hidden config") {
+        .Ok(v) => v,
+        .Err(e) => return .Err(move e),
+    }
+    if !final_hidden {
+        return .Err("hide-hud setup failed: GET /state reported hud_hidden=false after POST /config")
+    }
+    .Ok(true)
 }
 
 priv fn bab_run_marrow_session(
@@ -8578,11 +8649,18 @@ priv fn bab_run_marrow_session(
         return out
     }
 
-    let hide_reqs: Vec<BabAgentReq> = bab_marrow_hide_hud_requests(opts.hide_hud)
-    let hi: u64 = 0u64
-    while hi < hide_reqs.len() {
-        let _hr = bab_agent_http(ctrl, hide_reqs[hi].method, hide_reqs[hi].path, hide_reqs[hi].body, 20000u32)
-        hi += 1u64
+    if opts.hide_hud {
+        let hide_res: Result<bool, str> = provide { BabLiveAgentHttp(ctrl.port, ctrl.token.clone()) } {
+            bab_marrow_apply_hide_hud(true, BAB_HIDE_HUD_WAIT_ATTEMPTS)
+        }
+        match hide_res {
+            .Ok(hidden) => { out.hud_hidden = .Some(hidden) },
+            .Err(e) => {
+                let _rc: u8 = bab_terminate_child(move child, self_pid)
+                out.err = .Some(move e)
+                return out
+            },
+        }
     }
 
     match bab_agent_http(ctrl, "POST", "/wait", "{\"frames\":${opts.warmup},\"timeout_ms\":60000}", 65000u32) {

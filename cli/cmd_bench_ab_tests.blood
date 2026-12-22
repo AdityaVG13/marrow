@@ -3439,17 +3439,275 @@ test "bench_ab_win32_unc_roots_and_verbatim_normalization" {
     ) is .Ok
 }
 
-test "bench_ab_marrow_hide_hud_requests" {
-    assert bab_marrow_hide_hud_requests(false).len() == 0u64
-    let reqs: Vec<BabAgentReq> = bab_marrow_hide_hud_requests(true)
-    assert reqs.len() == 3u64
-    assert reqs[0u64].method == "POST"
-    assert reqs[0u64].path == "/act"
-    assert reqs[0u64].body == "{\"type\":\"key\",\"key\":\"F1\",\"action\":\"tap\"}"
-    assert reqs[1u64].method == "POST"
-    assert reqs[1u64].path == "/config"
-    assert reqs[1u64].body == "{\"key\":\"hud.hidden\",\"value\":\"1\"}"
-    assert reqs[2u64].method == "POST"
-    assert reqs[2u64].path == "/wait"
-    assert reqs[2u64].body == "{\"frames\":2,\"timeout_ms\":15000}"
+priv struct BabMockReq {
+    pub method: str
+    pub path: str
+    pub body: str
+}
+
+priv struct BabMockHttpState {
+    pub reqs: Vec<BabMockReq>
+    pub replies: Vec<Result<HttpResp, str>>
+    pub next_idx: u64
+}
+
+priv fn bab_mock_resp_ok(status: u32, body: str) -> Result<HttpResp, str> {
+    let raw: [u8] = body
+    let out: Vec<u8> = Vec.with_capacity<u8>(raw.len())
+    let i: u64 = 0u64
+    while i < raw.len() {
+        out.push(raw[i])
+        i += 1u64
+    }
+    .Ok(HttpResp { status: status, body: move out })
+}
+
+priv fn bab_mock_http_new(move replies: Vec<Result<HttpResp, str>>) -> std.sync.Shared<std.sync.Mutex<BabMockHttpState>> {
+    std.sync.Shared.new_mutex<BabMockHttpState>(BabMockHttpState {
+        reqs: Vec.new<BabMockReq>()
+        replies: move replies
+        next_idx: 0u64
+    })
+}
+
+priv fn bab_mock_http_reqs(st: std.sync.Shared<std.sync.Mutex<BabMockHttpState>>) -> Vec<BabMockReq> {
+    std.sync.Shared.with_mutex(st) { mut s =>
+        let out: Vec<BabMockReq> = Vec.with_capacity<BabMockReq>(s.reqs.len())
+        let i: u64 = 0u64
+        while i < s.reqs.len() {
+            out.push(BabMockReq {
+                method: s.reqs[i].method.clone()
+                path: s.reqs[i].path.clone()
+                body: s.reqs[i].body.clone()
+            })
+            i += 1u64
+        }
+        out
+    }
+}
+
+priv layer BabMockAgentHttp(st: std.sync.Shared<std.sync.Mutex<BabMockHttpState>>): BabAgentHttp {
+    fn request(method: str, path: str, body: str, _timeout_ms: u32) -> Result<HttpResp, str> {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            s.reqs.push(BabMockReq {
+                method: method.clone()
+                path: path.clone()
+                body: body.clone()
+            })
+            if s.next_idx >= s.replies.len() {
+                return .Err("unexpected extra request")
+            }
+            let idx: u64 = s.next_idx
+            s.next_idx += 1u64
+            match s.replies[idx] {
+                .Ok(r) => {
+                    let b: Vec<u8> = Vec.with_capacity<u8>(r.body.len())
+                    let i: u64 = 0u64
+                    while i < r.body.len() {
+                        b.push(r.body[i])
+                        i += 1u64
+                    }
+                    .Ok(HttpResp { status: r.status, body: move b })
+                },
+                .Err(e) => .Err(e.clone()),
+            }
+        }
+    }
+}
+
+test "bench_ab_marrow_hide_hud_checks_state_and_errors" {
+    // 1. Disabled: sends zero HTTP requests.
+    let s_off = bab_mock_http_new(Vec.new<Result<HttpResp, str>>())
+    defer std.sync.Shared.release_mutex(move s_off)
+    provide { BabMockAgentHttp(s_off) } {
+        assert bab_marrow_apply_hide_hud(false, 4u32) == .Ok(false)
+    }
+    assert bab_mock_http_reqs(s_off).len() == 0u64
+
+    // 2. Visible HUD: queries /state, taps F1 once, waits, verifies hud_hidden=true before /config, then writes /config, waits, verifies.
+    let r_vis: Vec<Result<HttpResp, str>> = [
+        bab_mock_resp_ok(200u32, "{\"hud_hidden\":false}"),
+        bab_mock_resp_ok(200u32, "{\"ok\":true}"),
+        bab_mock_resp_ok(200u32, "{\"ok\":true}"),
+        bab_mock_resp_ok(200u32, "{\"hud_hidden\":true}"),
+        bab_mock_resp_ok(200u32, "{\"ok\":true}"),
+        bab_mock_resp_ok(200u32, "{\"ok\":true}"),
+        bab_mock_resp_ok(200u32, "{\"hud_hidden\":true}"),
+    ]
+    let s_vis = bab_mock_http_new(move r_vis)
+    defer std.sync.Shared.release_mutex(move s_vis)
+    provide { BabMockAgentHttp(s_vis) } {
+        assert bab_marrow_apply_hide_hud(true, 4u32) == .Ok(true)
+    }
+    let q_vis: Vec<BabMockReq> = bab_mock_http_reqs(s_vis)
+    assert q_vis.len() == 7u64
+    assert q_vis[0u64].method == "GET" && q_vis[0u64].path == "/state"
+    assert q_vis[1u64].method == "POST" && q_vis[1u64].path == "/act" && q_vis[1u64].body == BAB_HIDE_HUD_ACT_BODY
+    assert q_vis[2u64].method == "POST" && q_vis[2u64].path == "/wait" && q_vis[2u64].body == BAB_HIDE_HUD_WAIT_BODY
+    assert q_vis[3u64].method == "GET" && q_vis[3u64].path == "/state"
+    assert q_vis[4u64].method == "POST" && q_vis[4u64].path == "/config" && q_vis[4u64].body == BAB_HIDE_HUD_CFG_BODY
+    assert q_vis[5u64].method == "POST" && q_vis[5u64].path == "/wait" && q_vis[5u64].body == BAB_HIDE_HUD_WAIT_BODY
+    assert q_vis[6u64].method == "GET" && q_vis[6u64].path == "/state"
+
+    // 3. Delayed tick after F1: polls wait/state again without sending a second F1 tap.
+    let r_delay: Vec<Result<HttpResp, str>> = [
+        bab_mock_resp_ok(200u32, "{\"hud_hidden\":false}"),
+        bab_mock_resp_ok(200u32, "{\"ok\":true}"),
+        bab_mock_resp_ok(200u32, "{\"ok\":true}"),
+        bab_mock_resp_ok(200u32, "{\"hud_hidden\":false}"),
+        bab_mock_resp_ok(200u32, "{\"ok\":true}"),
+        bab_mock_resp_ok(200u32, "{\"hud_hidden\":true}"),
+        bab_mock_resp_ok(200u32, "{\"ok\":true}"),
+        bab_mock_resp_ok(200u32, "{\"ok\":true}"),
+        bab_mock_resp_ok(200u32, "{\"hud_hidden\":true}"),
+    ]
+    let s_delay = bab_mock_http_new(move r_delay)
+    defer std.sync.Shared.release_mutex(move s_delay)
+    provide { BabMockAgentHttp(s_delay) } {
+        assert bab_marrow_apply_hide_hud(true, 4u32) == .Ok(true)
+    }
+    let q_delay: Vec<BabMockReq> = bab_mock_http_reqs(s_delay)
+    assert q_delay.len() == 9u64
+    let act_count: u64 = 0u64
+    let di: u64 = 0u64
+    while di < q_delay.len() {
+        if q_delay[di].path == "/act" {
+            act_count += 1u64
+        }
+        di += 1u64
+    }
+    assert act_count == 1u64
+
+    // 4. Already hidden HUD: never sends F1 tap; still applies /config, waits, and verifies /state.
+    let r_hid: Vec<Result<HttpResp, str>> = [
+        bab_mock_resp_ok(200u32, "{\"hud_hidden\":true}"),
+        bab_mock_resp_ok(200u32, "{\"ok\":true}"),
+        bab_mock_resp_ok(200u32, "{\"ok\":true}"),
+        bab_mock_resp_ok(200u32, "{\"hud_hidden\":true}"),
+    ]
+    let s_hid = bab_mock_http_new(move r_hid)
+    defer std.sync.Shared.release_mutex(move s_hid)
+    provide { BabMockAgentHttp(s_hid) } {
+        assert bab_marrow_apply_hide_hud(true, 4u32) == .Ok(true)
+    }
+    let q_hid: Vec<BabMockReq> = bab_mock_http_reqs(s_hid)
+    assert q_hid.len() == 4u64
+    assert q_hid[0u64].path == "/state"
+    assert q_hid[1u64].path == "/config"
+    assert q_hid[2u64].path == "/wait"
+    assert q_hid[3u64].path == "/state"
+
+    // 5. Failed /act transport error rejects immediately and names POST /act.
+    let r_act_err: Vec<Result<HttpResp, str>> = [
+        bab_mock_resp_ok(200u32, "{\"hud_hidden\":false}"),
+        .Err("cannot connect to 127.0.0.1:41234"),
+        bab_mock_resp_ok(200u32, "{\"ok\":true}"),
+    ]
+    let s_act_err = bab_mock_http_new(move r_act_err)
+    defer std.sync.Shared.release_mutex(move s_act_err)
+    provide { BabMockAgentHttp(s_act_err) } {
+        match bab_marrow_apply_hide_hud(true, 4u32) {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                assert e.contains("POST /act")
+                assert e.contains("cannot connect")
+            },
+        }
+    }
+    assert bab_mock_http_reqs(s_act_err).len() == 2u64
+
+    // 6. HTTP 408 from two-frame /wait rejects immediately and names POST /wait and 408.
+    let r_w408: Vec<Result<HttpResp, str>> = [
+        bab_mock_resp_ok(200u32, "{\"hud_hidden\":false}"),
+        bab_mock_resp_ok(200u32, "{\"ok\":true}"),
+        bab_mock_resp_ok(408u32, "{\"timeout\":true}"),
+        bab_mock_resp_ok(200u32, "{\"hud_hidden\":true}"),
+    ]
+    let s_w408 = bab_mock_http_new(move r_w408)
+    defer std.sync.Shared.release_mutex(move s_w408)
+    provide { BabMockAgentHttp(s_w408) } {
+        match bab_marrow_apply_hide_hud(true, 4u32) {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                assert e.contains("POST /wait")
+                assert e.contains("408")
+            },
+        }
+    }
+    assert bab_mock_http_reqs(s_w408).len() == 3u64
+
+    // 7. HTTP 500 from /config rejects immediately and names POST /config.
+    let r_cfg500: Vec<Result<HttpResp, str>> = [
+        bab_mock_resp_ok(200u32, "{\"hud_hidden\":true}"),
+        bab_mock_resp_ok(500u32, "{\"error\":\"boom\"}"),
+        bab_mock_resp_ok(200u32, "{\"ok\":true}"),
+    ]
+    let s_cfg500 = bab_mock_http_new(move r_cfg500)
+    defer std.sync.Shared.release_mutex(move s_cfg500)
+    provide { BabMockAgentHttp(s_cfg500) } {
+        match bab_marrow_apply_hide_hud(true, 4u32) {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                assert e.contains("POST /config")
+                assert e.contains("500")
+            },
+        }
+    }
+    assert bab_mock_http_reqs(s_cfg500).len() == 2u64
+
+    // 8. Missing boolean hud_hidden in initial GET /state fails closed without sending F1.
+    let r_miss: Vec<Result<HttpResp, str>> = [
+        bab_mock_resp_ok(200u32, "{\"mc_screen_open\":false}"),
+    ]
+    let s_miss = bab_mock_http_new(move r_miss)
+    defer std.sync.Shared.release_mutex(move s_miss)
+    provide { BabMockAgentHttp(s_miss) } {
+        match bab_marrow_apply_hide_hud(true, 4u32) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.contains("GET /state") && e.contains("hud_hidden"),
+        }
+    }
+    assert bab_mock_http_reqs(s_miss).len() == 1u64
+
+    // 9. HUD stays visible after all polls following F1 tap: fails closed without sending /config.
+    let r_stuck: Vec<Result<HttpResp, str>> = [
+        bab_mock_resp_ok(200u32, "{\"hud_hidden\":false}"),
+        bab_mock_resp_ok(200u32, "{\"ok\":true}"),
+        bab_mock_resp_ok(200u32, "{\"ok\":true}"),
+        bab_mock_resp_ok(200u32, "{\"hud_hidden\":false}"),
+        bab_mock_resp_ok(200u32, "{\"ok\":true}"),
+        bab_mock_resp_ok(200u32, "{\"hud_hidden\":false}"),
+    ]
+    let s_stuck = bab_mock_http_new(move r_stuck)
+    defer std.sync.Shared.release_mutex(move s_stuck)
+    provide { BabMockAgentHttp(s_stuck) } {
+        match bab_marrow_apply_hide_hud(true, 2u32) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.contains("GET /state") && e.contains("hud_hidden=false"),
+        }
+    }
+    let q_stuck: Vec<BabMockReq> = bab_mock_http_reqs(s_stuck)
+    assert q_stuck.len() == 6u64
+    let si: u64 = 0u64
+    while si < q_stuck.len() {
+        assert q_stuck[si].path != "/config"
+        si += 1u64
+    }
+
+    // 10. HUD un-hides during final post-config wait: fails closed.
+    let r_flip: Vec<Result<HttpResp, str>> = [
+        bab_mock_resp_ok(200u32, "{\"hud_hidden\":true}"),
+        bab_mock_resp_ok(200u32, "{\"ok\":true}"),
+        bab_mock_resp_ok(200u32, "{\"ok\":true}"),
+        bab_mock_resp_ok(200u32, "{\"hud_hidden\":false}"),
+    ]
+    let s_flip = bab_mock_http_new(move r_flip)
+    defer std.sync.Shared.release_mutex(move s_flip)
+    provide { BabMockAgentHttp(s_flip) } {
+        match bab_marrow_apply_hide_hud(true, 2u32) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.contains("GET /state") && e.contains("POST /config"),
+        }
+    }
+    assert bab_mock_http_reqs(s_flip).len() == 4u64
 }
