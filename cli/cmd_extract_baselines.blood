@@ -1,7 +1,7 @@
 namespace cli
 
 // Subcommand:
-//   marrow extract-baselines [--out <receiptsDir>] [--prism <prismRoot>] [--root <repoRoot>] [--preserve-marrow]
+//   marrow extract-baselines [--out <receiptsDir>] [--prism <prismRoot>] [--root <repoRoot>] [--dll <path>] [--agent-jar <path>] [--bridge-jar <path>] [--preserve-marrow]
 //
 // Strictly read-only against PrismLauncher instances and existing repo benchmark
 // outputs. Never fabricates missing numbers (emits JSON null when absent) and
@@ -31,6 +31,18 @@ pub struct ExtractBaselinesOptions {
     pub has_root: bool,
     /// Repository root directory containing `bench/`, `docs/`, `shaders/`, and `dist/`.
     pub repo_root: str,
+    /// True when `--dll` was explicitly provided on the command line.
+    pub has_dll: bool,
+    /// Explicit override path to `marrow.dll` (or native runtime library) for `bundle_sizes.json`.
+    pub dll_path: str,
+    /// True when `--agent-jar` was explicitly provided on the command line.
+    pub has_agent_jar: bool,
+    /// Explicit override path to `marrow-agent-core.jar` for `bundle_sizes.json`.
+    pub agent_jar_path: str,
+    /// True when `--bridge-jar` was explicitly provided on the command line.
+    pub has_bridge_jar: bool,
+    /// Explicit override path to `marrow-bridge-core.jar` for `bundle_sizes.json`.
+    pub bridge_jar_path: str,
     /// Keep existing measured/disk-backed fields when source files are absent.
     pub preserve_marrow: bool,
     /// Print subcommand usage and exit `0` when `true`.
@@ -430,9 +442,9 @@ priv fn eb_json_truthy(raw: str) -> bool {
 
 priv fn eb_json_to_string(raw: str) -> str {
     let bytes: [u8] = raw
-    try {
+    let parsed: Option<str> = try {
         let c: std.json.Cursor = std.json.Cursor.new(bytes)
-        match c.kind()? {
+        let val: str = match c.kind()? {
             .Str => c.as_str()?,
             .Null => "null",
             .Bool => if c.as_bool()? { "true" } else { "false" },
@@ -440,9 +452,11 @@ priv fn eb_json_to_string(raw: str) -> str {
             .Object => "[object Object]",
             .Array => slice_to_str_lossy(c.raw()?),
         }
+        .Some(move val)
     } catch {
-        std.json.Bad { .. } => "",
+        std.json.Bad { .. } => .None,
     }
+    parsed ?? ""
 }
 
 priv fn eb_json_field_nonnull_raw(raw_obj: str, key: str) -> Option<str> {
@@ -2978,6 +2992,44 @@ priv struct EbFoundArtifact {
     pub bytes: u64,
 }
 
+priv struct EbArtifactOverrides {
+    pub dll_path: str,
+    pub agent_jar_path: str,
+    pub bridge_jar_path: str,
+}
+
+priv fn eb_artifact_overrides_empty() -> EbArtifactOverrides {
+    EbArtifactOverrides {
+        dll_path: "",
+        agent_jar_path: "",
+        bridge_jar_path: "",
+    }
+}
+
+priv fn eb_resolve_artifact_override(
+    repo_root: str,
+    flag: str,
+    raw_path: str,
+) -> Result<EbFoundArtifact, str> needs { std.sys.Fs, std.sys.Env } {
+    let abs: str = resolve_abs_path(raw_path)
+    if fs_is_dir(abs) {
+        return .Err("${flag} points to a directory, expected a file: ${raw_path}")
+    }
+    let .Some(sz) = eb_safe_stat_size(abs) else {
+        return .Err("${flag} file not found: ${raw_path}")
+    }
+    let home: str = std.sys.home_dir() ?? "."
+    let disp: str = if eb_is_path_inside(repo_root, abs) {
+        eb_rel_posix(repo_root, abs)
+    } else if home.len() > 0u64 && home != "." && eb_is_path_inside(home, abs) {
+        let hrel: str = eb_rel_posix(home, abs)
+        "~/${hrel}"
+    } else {
+        eb_norm_lexical(abs)
+    }
+    .Ok(EbFoundArtifact { path: move disp, abs: move abs, bytes: sz })
+}
+
 priv fn eb_find_first_existing(repo_root: str, candidates: Vec<str>) -> Option<EbFoundArtifact> needs { std.sys.Fs } {
     let i: u64 = 0u64
     while i < candidates.len() {
@@ -3046,6 +3098,7 @@ priv fn eb_build_bundle_sizes(
     existing_path: str,
     preserve: bool,
     generated_at: str,
+    overrides: EbArtifactOverrides,
 ) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let existing: Option<str> = match eb_read_existing_receipt(existing_path, preserve) {
         .Ok { value } => move value,
@@ -3212,12 +3265,19 @@ priv fn eb_build_bundle_sizes(
     let e2e_scan: Option<EbDirScan> = eb_scan_mods_dir(pjoin(inst_root, "Enigmatica2Expert-1.93a/.minecraft/mods"))
     let gtnh_scan: Option<EbDirScan> = eb_scan_mods_dir(pjoin(inst_root, "IE-Expert-GTNH/.minecraft/mods"))
 
-    let m_dll: Option<EbFoundArtifact> = eb_find_first_existing(repo_root, [
-        "dist/marrow.dll",
-        "packages/runtime/build/marrow.dll",
-        "build/marrow.dll",
-        "target/release/marrow.dll",
-    ])
+    let m_dll: Option<EbFoundArtifact> = if overrides.dll_path.len() > 0u64 {
+        match eb_resolve_artifact_override(repo_root, "--dll", overrides.dll_path) {
+            .Ok { value } => .Some(move value),
+            .Err { error } => return .Err(move error),
+        }
+    } else {
+        eb_find_first_existing(repo_root, [
+            "dist/marrow.dll",
+            "packages/runtime/build/marrow.dll",
+            "build/marrow.dll",
+            "target/release/marrow.dll",
+        ])
+    }
     let m_dylib: Option<EbFoundArtifact> = eb_find_first_existing(repo_root, [
         "dist/libmarrow.dylib",
         "packages/runtime/build/libmarrow.dylib",
@@ -3237,16 +3297,30 @@ priv fn eb_build_bundle_sizes(
             .None => .None,
         },
     }
-    let m_bridge: Option<EbFoundArtifact> = eb_find_first_existing(repo_root, [
-        "dist/marrow-bridge-core.jar",
-        "host/build/libs/marrow-bridge-core.jar",
-        "host/build/marrow-bridge-core.jar",
-    ])
-    let m_agent: Option<EbFoundArtifact> = eb_find_first_existing(repo_root, [
-        "dist/marrow-agent-core.jar",
-        "host/build/libs/marrow-agent-core.jar",
-        "host/build/marrow-agent-core.jar",
-    ])
+    let m_bridge: Option<EbFoundArtifact> = if overrides.bridge_jar_path.len() > 0u64 {
+        match eb_resolve_artifact_override(repo_root, "--bridge-jar", overrides.bridge_jar_path) {
+            .Ok { value } => .Some(move value),
+            .Err { error } => return .Err(move error),
+        }
+    } else {
+        eb_find_first_existing(repo_root, [
+            "dist/marrow-bridge-core.jar",
+            "host/build/libs/marrow-bridge-core.jar",
+            "host/build/marrow-bridge-core.jar",
+        ])
+    }
+    let m_agent: Option<EbFoundArtifact> = if overrides.agent_jar_path.len() > 0u64 {
+        match eb_resolve_artifact_override(repo_root, "--agent-jar", overrides.agent_jar_path) {
+            .Ok { value } => .Some(move value),
+            .Err { error } => return .Err(move error),
+        }
+    } else {
+        eb_find_first_existing(repo_root, [
+            "dist/marrow-agent-core.jar",
+            "host/build/libs/marrow-agent-core.jar",
+            "host/build/marrow-agent-core.jar",
+        ])
+    }
     let m_clot: Option<EbFoundArtifact> = eb_find_first_existing(repo_root, [
         "dist/pack.clot",
         "build/pack.clot",
@@ -3738,8 +3812,10 @@ priv fn eb_build_marrow_200mod(
 // CLI argument parsing & entrypoint
 // ---------------------------------------------------------------------------
 
+priv const EB_USAGE_LINE: str = "Usage: marrow extract-baselines [--out <receiptsDir>] [--prism <prismRoot>] [--root <repoRoot>] [--dll <path>] [--agent-jar <path>] [--bridge-jar <path>] [--preserve-marrow]"
+
 priv fn eb_print_usage() needs { std.sys.Stdio } {
-    out_line("Usage: marrow extract-baselines [--out <receiptsDir>] [--prism <prismRoot>] [--root <repoRoot>] [--preserve-marrow]")
+    out_line(EB_USAGE_LINE)
 }
 
 priv fn eb_next_arg(args: Vec<str>, idx: u64, flag: str) -> Result<str, str> {
@@ -3764,6 +3840,12 @@ pub fn parse_extract_baselines_args(args: Vec<str>) -> Result<ExtractBaselinesOp
     let prism_root: str = ""
     let has_root: bool = false
     let repo_root: str = ""
+    let has_dll: bool = false
+    let dll_path: str = ""
+    let has_agent_jar: bool = false
+    let agent_jar_path: str = ""
+    let has_bridge_jar: bool = false
+    let bridge_jar_path: str = ""
     let preserve_marrow: bool = false
 
     let i: u64 = 1u64
@@ -3777,6 +3859,12 @@ pub fn parse_extract_baselines_args(args: Vec<str>) -> Result<ExtractBaselinesOp
                 prism_root: "",
                 has_root: false,
                 repo_root: "",
+                has_dll: false,
+                dll_path: "",
+                has_agent_jar: false,
+                agent_jar_path: "",
+                has_bridge_jar: false,
+                bridge_jar_path: "",
                 preserve_marrow: false,
                 show_help: true,
             })
@@ -3807,6 +3895,33 @@ pub fn parse_extract_baselines_args(args: Vec<str>) -> Result<ExtractBaselinesOp
                 },
                 .Err { error } => return .Err(move error),
             }
+        } else if a == "--dll" {
+            match eb_next_arg(args, i, a) {
+                .Ok { value } => {
+                    dll_path = move value
+                    has_dll = true
+                    i += 1u64
+                },
+                .Err { error } => return .Err(move error),
+            }
+        } else if a == "--agent-jar" {
+            match eb_next_arg(args, i, a) {
+                .Ok { value } => {
+                    agent_jar_path = move value
+                    has_agent_jar = true
+                    i += 1u64
+                },
+                .Err { error } => return .Err(move error),
+            }
+        } else if a == "--bridge-jar" {
+            match eb_next_arg(args, i, a) {
+                .Ok { value } => {
+                    bridge_jar_path = move value
+                    has_bridge_jar = true
+                    i += 1u64
+                },
+                .Err { error } => return .Err(move error),
+            }
         } else if a == "--preserve-marrow" {
             preserve_marrow = true
         } else {
@@ -3822,6 +3937,12 @@ pub fn parse_extract_baselines_args(args: Vec<str>) -> Result<ExtractBaselinesOp
         prism_root,
         has_root,
         repo_root,
+        has_dll,
+        dll_path,
+        has_agent_jar,
+        agent_jar_path,
+        has_bridge_jar,
+        bridge_jar_path,
         preserve_marrow,
         show_help: false,
     })
@@ -3859,6 +3980,22 @@ pub fn run_extract_baselines_at(
     std.sys.Process,
     std.sys.Stdio,
 } {
+    run_extract_baselines_at_with_overrides(repo_root, prism_root, out_dir, preserve_marrow, eb_artifact_overrides_empty())
+}
+
+priv fn run_extract_baselines_at_with_overrides(
+    repo_root: str,
+    prism_root: str,
+    out_dir: str,
+    preserve_marrow: bool,
+    overrides: EbArtifactOverrides,
+) -> Result<Vec<ExtractedReceiptFile>, str> needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Stdio,
+} {
     out_line("[extract_baselines] repo=${eb_to_display_path(repo_root)}")
     out_line("[extract_baselines] prism=${eb_to_display_path(prism_root)} (read-only)")
     out_line("[extract_baselines] out=${eb_to_display_path(out_dir)}")
@@ -3879,7 +4016,7 @@ pub fn run_extract_baselines_at(
         .Err { error } => return .Err(move error),
     }
     let t4: str = std.time.format_rfc3339(std.sys.Clock.wall())
-    let bundles: str = match eb_build_bundle_sizes(repo_root, prism_root, pjoin(out_dir, "bundle_sizes.json"), preserve_marrow, t4) {
+    let bundles: str = match eb_build_bundle_sizes(repo_root, prism_root, pjoin(out_dir, "bundle_sizes.json"), preserve_marrow, t4, overrides) {
         .Ok { value } => move value,
         .Err { error } => return .Err(move error),
     }
@@ -3963,7 +4100,17 @@ pub fn cmd_extract_baselines(args: Vec<str>) -> u8 needs {
     } else {
         eb_default_prism_root()
     }
-    match run_extract_baselines_at(repo_root, prism_root, out_dir, opts.preserve_marrow) {
+    let run_res: Result<Vec<ExtractedReceiptFile>, str> = if opts.has_dll || opts.has_agent_jar || opts.has_bridge_jar {
+        let overrides: EbArtifactOverrides = EbArtifactOverrides {
+            dll_path: if opts.has_dll { resolve_abs_path(opts.dll_path) } else { "" },
+            agent_jar_path: if opts.has_agent_jar { resolve_abs_path(opts.agent_jar_path) } else { "" },
+            bridge_jar_path: if opts.has_bridge_jar { resolve_abs_path(opts.bridge_jar_path) } else { "" },
+        }
+        run_extract_baselines_at_with_overrides(repo_root, prism_root, out_dir, opts.preserve_marrow, overrides)
+    } else {
+        run_extract_baselines_at(repo_root, prism_root, out_dir, opts.preserve_marrow)
+    }
+    match run_res {
         .Ok { .. } => 0u8,
         .Err { error } => {
             err_line("[extract_baselines] ERROR: ${error}")
@@ -4178,5 +4325,109 @@ test "cli_extract_baselines_synthetic_fixture_and_preserve" {
         assert m2_txt.contains("\"generator\": \"marrow bench\"")
         assert m2_txt.contains("\"extra_keep\": \"yes\"")
         assert m2_txt.contains("\"seed\": 42")
+    }
+}
+
+test "cli_extract_baselines_artifact_overrides" {
+    assert EB_USAGE_LINE.contains("--dll <path>")
+    assert EB_USAGE_LINE.contains("--agent-jar <path>")
+    assert EB_USAGE_LINE.contains("--bridge-jar <path>")
+
+    match parse_extract_baselines_args(["extract-baselines"]) {
+        .Ok { value } => {
+            assert !value.has_dll && value.dll_path.len() == 0u64
+            assert !value.has_agent_jar && value.agent_jar_path.len() == 0u64
+            assert !value.has_bridge_jar && value.bridge_jar_path.len() == 0u64
+        },
+        .Err { .. } => assert false,
+    }
+    match parse_extract_baselines_args([
+        "extract-baselines",
+        "--dll",
+        "tmp/marrow.dll",
+        "--agent-jar",
+        "tmp/agent.jar",
+        "--bridge-jar",
+        "tmp/bridge.jar",
+    ]) {
+        .Ok { value } => {
+            assert value.has_dll && value.dll_path == "tmp/marrow.dll"
+            assert value.has_agent_jar && value.agent_jar_path == "tmp/agent.jar"
+            assert value.has_bridge_jar && value.bridge_jar_path == "tmp/bridge.jar"
+        },
+        .Err { .. } => assert false,
+    }
+    assert parse_extract_baselines_args(["extract-baselines", "--dll"]) is .Err
+    assert parse_extract_baselines_args(["extract-baselines", "--dll", "   "]) is .Err
+    assert parse_extract_baselines_args(["extract-baselines", "--agent-jar"]) is .Err
+    assert parse_extract_baselines_args(["extract-baselines", "--bridge-jar"]) is .Err
+
+    provide {
+        std.sys.SystemStdio,
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemClock,
+        std.sys.SystemProcess,
+    } {
+        let salt: u64 = std.sys.Clock.now()
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-extract-baselines-ov-${fmt_u64(salt)}")
+        fs_remove_tree_quiet(base)
+        defer { fs_remove_tree_quiet(base) }
+
+        let repo: str = pjoin(base, "repo")
+        let prism: str = pjoin(base, "prism")
+        let out: str = pjoin(base, "out")
+        let stage: str = pjoin(base, "stage")
+        assert fs_mkdir_all(pjoin(repo, "docs/specs"))
+        assert fs_mkdir_all(pjoin(repo, "shaders"))
+        assert fs_mkdir_all(pjoin(repo, "dist"))
+        assert fs_mkdir_all(pjoin(repo, "bench/mc-run/out"))
+        assert fs_mkdir_all(pjoin(prism, "instances"))
+        assert fs_mkdir_all(pjoin(prism, "libraries"))
+        assert fs_mkdir_all(stage)
+        assert fs_write_text(pjoin(repo, "docs/specs/modrinth-zip-metrics.json"), "[]")
+        assert fs_write_text(pjoin(repo, "bench/combined-30.json"), "[]")
+
+        // Stage DLL, agent JAR, and bridge JAR outside repo_root (no packages/runtime/build/marrow.dll).
+        let dll_f: str = pjoin(stage, "marrow.dll")
+        let agent_f: str = pjoin(stage, "marrow-agent-core.jar")
+        let bridge_f: str = pjoin(stage, "marrow-bridge-core.jar")
+        assert fs_write_text(dll_f, "1234567890")
+        assert fs_write_text(agent_f, "123456")
+        assert fs_write_text(bridge_f, "1234")
+
+        // Default run without overrides leaves all three pending_build.
+        assert run_extract_baselines_at(repo, prism, out, false) is .Ok
+        let b_def: str = fs_read_text(pjoin(out, "bundle_sizes.json")) ?? ""
+        assert b_def.contains("\"status\": \"pending_build\"")
+
+        // Explicit overrides measure the temp-staged files and sum runtime_core_win_bytes (10 + 6 + 4 = 20).
+        let ov: EbArtifactOverrides = EbArtifactOverrides {
+            dll_path: dll_f.clone(),
+            agent_jar_path: agent_f.clone(),
+            bridge_jar_path: bridge_f.clone(),
+        }
+        assert run_extract_baselines_at_with_overrides(repo, prism, out, false, ov) is .Ok
+        let b_ov: str = fs_read_text(pjoin(out, "bundle_sizes.json")) ?? ""
+        assert b_ov.contains("\"runtime_core_win_bytes\": 20")
+        assert b_ov.contains("\"bytes\": 10")
+        assert b_ov.contains("\"bytes\": 6")
+        assert b_ov.contains("\"bytes\": 4")
+        assert !fs_exists(pjoin(repo, "packages/runtime/build/marrow.dll"))
+
+        // Missing or directory override fails explicitly.
+        let bad_missing: EbArtifactOverrides = EbArtifactOverrides {
+            dll_path: pjoin(stage, "missing.dll"),
+            agent_jar_path: "",
+            bridge_jar_path: "",
+        }
+        assert run_extract_baselines_at_with_overrides(repo, prism, out, false, bad_missing) is .Err
+        let bad_dir: EbArtifactOverrides = EbArtifactOverrides {
+            dll_path: stage.clone(),
+            agent_jar_path: "",
+            bridge_jar_path: "",
+        }
+        assert run_extract_baselines_at_with_overrides(repo, prism, out, false, bad_dir) is .Err
+        assert cmd_extract_baselines(["extract-baselines", "--help"]) == 0u8
     }
 }

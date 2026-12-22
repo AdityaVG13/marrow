@@ -451,6 +451,8 @@ priv struct FuseExtraOptions {
     pub auto_clots: Vec<str>
     /// When true (`--no-export-content`), skips auto-exporting mod content-clot builders.
     pub no_export_content: bool
+    /// When true (`--no-vessel-patches`), emits an empty `MCPT1` table (`0` patches) instead of Vessel's AOT targets.
+    pub no_vessel_patches: bool
 }
 
 priv fn fuse_extra_opts_empty() -> FuseExtraOptions {
@@ -460,6 +462,7 @@ priv fn fuse_extra_opts_empty() -> FuseExtraOptions {
         upstream_dirs: Vec.new<str>()
         auto_clots: Vec.new<str>()
         no_export_content: false
+        no_vessel_patches: false
     }
 }
 
@@ -1029,14 +1032,20 @@ priv fn validate_fused_bmod_header(pack_id: str, union_hooks: u64, union_caps: u
     .Ok(())
 }
 
-priv fn build_vessel_mcpt1() -> Result<Vec<u8>, str> {
+priv fn build_vessel_mcpt1(include_vessel: bool) -> Result<Vec<u8>, str> {
     let pb: patch.PatchSetBuilder = patch.PatchSetBuilder.new()
-    let targets: Vec<patch.PatchTarget> = patch.vessel_aot_patch_set()
-    pb.add_all(targets.view_of())
+    if include_vessel {
+        let targets: Vec<patch.PatchTarget> = patch.vessel_aot_patch_set()
+        pb.add_all(targets.view_of())
+    }
     let bytes: Vec<u8> = try {
         patch.PatchSetBuilder.finish(move pb)?
     } catch {
-        _ => return .Err("failed to compile vessel MCPT1 AOT patch set"),
+        patch.PatchError.EmptyField => return .Err("failed to compile MCPT1 AOT patch set: empty field"),
+        patch.PatchError.InvalidVersionRange => return .Err("failed to compile MCPT1 AOT patch set: invalid version range"),
+        patch.PatchError.InvalidIdentifier => return .Err("failed to compile MCPT1 AOT patch set: invalid identifier"),
+        patch.PatchError.Conflict => return .Err("failed to compile MCPT1 AOT patch set: conflicting target"),
+        patch.PatchError.TooLarge => return .Err("failed to compile MCPT1 AOT patch set: table too large"),
     }
     if !patch.mcpt_verify(bytes.view_of()) {
         return .Err("compiled MCPT1 AOT patch table failed verification")
@@ -4197,6 +4206,11 @@ pub fn assemble_compiled_clot(
     assemble_compiled_clot_with_sdk(mods_dir, mc_ver, sdk_root, allow_host_caps, include_c_tags, bmod_bytes)
 }
 
+priv fn fuse_entry_blake3_hex(mod_dir: str, fallback_b3: str) -> str needs { std.sys.Fs } {
+    let mod_b3: str = compute_mod_dir_blake3_hex(mod_dir)
+    if mod_b3.len() == 64u64 { mod_b3 } else { fallback_b3.clone() }
+}
+
 priv fn assemble_compiled_clot_with_sdk(
     mods_dir: str,
     mc_ver: str,
@@ -4274,7 +4288,8 @@ priv fn assemble_compiled_clot_with_opts(
     let .Some(mvmap_bytes) = mappings.builtin_mvmap_for(mc_code) else {
         return .Err("no built-in MVMAP table for mc_code ${mc_code}")
     }
-    let mcpt_bytes: Vec<u8> = match build_vessel_mcpt1() {
+    let embed_vessel_patches: bool = !extra.no_vessel_patches
+    let mcpt_bytes: Vec<u8> = match build_vessel_mcpt1(embed_vessel_patches) {
         .Ok { value } => move value,
         .Err { error } => return .Err(move error),
     }
@@ -4361,8 +4376,7 @@ priv fn assemble_compiled_clot_with_opts(
     while li < solved.entries.len() {
         let entry: manifest.LockEntryV2 = manifest.clone_lock_entry_v2(solved.entries[li])
         let orig_idx: u64 = solved.order[li].to_u64()
-        let mod_b3: str = compute_mod_dir_blake3_hex(mod_dirs[orig_idx])
-        entry.blake3_hex = if mod_b3.len() == 64u64 { move mod_b3 } else { b3_hex.clone() }
+        entry.blake3_hex = fuse_entry_blake3_hex(mod_dirs[orig_idx], b3_hex)
         locked_entries.push(move entry)
         li += 1u64
     }
@@ -4509,8 +4523,20 @@ priv fn fuse_compile_mods_dir_opts(
         upstream_dirs: extra.upstream_dirs.clone()
         auto_clots: move merged_auto
         no_export_content: extra.no_export_content
+        no_vessel_patches: extra.no_vessel_patches
     }
-    match assemble_compiled_clot_with_opts(mods_dir, mc_ver, sdk_root, allow_host_caps, include_c_tags, build_out.bmod_bytes.view_of(), merged_extra) {
+    let default_sdk: str = find_sdk_workspace_ancestor(mods_dir) ?? ""
+    let use_default_assemble: bool = sdk_dir.len() == 0u64
+        && sdk_root == default_sdk
+        && fuse_extra_opts_is_empty(merged_extra)
+        && !merged_extra.no_export_content
+        && !merged_extra.no_vessel_patches
+    let assembled: Result<FuseRunResult, str> = if use_default_assemble {
+        assemble_compiled_clot(mods_dir, mc_ver, allow_host_caps, include_c_tags, build_out.bmod_bytes.view_of())
+    } else {
+        assemble_compiled_clot_with_opts(mods_dir, mc_ver, sdk_root, allow_host_caps, include_c_tags, build_out.bmod_bytes.view_of(), merged_extra)
+    }
+    match assembled {
         .Ok { value } => {
             let out_res: FuseRunResult = move value
             out_res.summary.build_ns += compile_ns
@@ -4580,6 +4606,16 @@ priv fn fuse_apply_profile_arg(
         return .Err("--opt expects 0 or 2 (got '${v}')")
     }
     .Ok(false)
+}
+
+priv fn fuse_image_has_vessel_patches(raw: [u8]) -> bool {
+    if raw.len() < pack.HEADER_BYTES + pack.DIR_BYTES {
+        return false
+    }
+    match pack.lookup_class_patch_hash(raw, std.hash.xxh64(MCPT1_PATCH_ENTRY_NAME, 0u64)) {
+        .Some(mcpt) => patch.mcpt_verify(mcpt) && patch.mcpt_count(mcpt) > 0u32,
+        .None => false,
+    }
 }
 
 priv fn fuse_json_push_str_array(mut jb: std.bytes.Bytes, items: Vec<str>) {
@@ -4679,6 +4715,8 @@ priv fn format_fuse_json_with_upstream(
     fuse_json_push_str_array(mut jb, upstream.unmatched_jars)
     jb.push_str(",\"auto_exported_mcnt_mods\":")
     fuse_json_push_str_array(mut jb, upstream.auto_exported_mcnt_mods)
+    jb.push_str(",\"vessel_patches_embedded\":")
+    jb.push_str(if fuse_image_has_vessel_patches(res.image.view_of()) { "true" } else { "false" })
     jb.push_str(",\"total_ms\":")
     json_push_f64(mut jb, total_ms, 3u8)
     jb.push_str("}")
@@ -4710,9 +4748,11 @@ priv fn fuse_take_flag_val(args: Vec<str>, mut i: u64, flag: str) -> Result<str,
     .Ok(move v)
 }
 
+priv const FUSE_HELP_USAGE: str = "usage: marrow fuse [--compile] <mod-or-mods-dir> -o <out.clot> [--mc 1.7.10|1.21.1|26.1.2] [--sdk <dir>] [--merge-clot <path>]... [--assets-dir <dir>]... [--assets-from <dir>|--include-upstream <dir>]... [--no-export-content] [--no-vessel-patches] [--lock <marrow.lock>] [--dispatch <generated_dispatch.blood>] [--release|--dev] [--opt=0|2] [--allow-host-caps] [--include-c-tags] [--json]"
+
 priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
     if args.len() < 2u64 {
-        err_line("usage: marrow fuse [--compile] <mod-or-mods-dir> -o <out.clot> [--mc 1.7.10|1.21.1|26.1.2] [--sdk <dir>] [--merge-clot <path>]... [--assets-dir <dir>]... [--assets-from <dir>|--include-upstream <dir>]... [--no-export-content] [--lock <marrow.lock>] [--dispatch <generated_dispatch.blood>] [--release|--dev] [--opt=0|2] [--allow-host-caps] [--include-c-tags] [--json] | marrow fuse --c-tags-only -o <out.clot> [--json]")
+        err_line("${FUSE_HELP_USAGE} | marrow fuse --c-tags-only -o <out.clot> [--json]")
         return 2u8
     }
     let mods_dir: str = ""
@@ -4733,7 +4773,7 @@ priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
     while i < args.len() {
         let a: str = args[i].clone()
         if a == "-h" || a == "--help" {
-            out_line("usage: marrow fuse [--compile] <mod-or-mods-dir> -o <out.clot> [--mc 1.7.10|1.21.1|26.1.2] [--sdk <dir>] [--merge-clot <path>]... [--assets-dir <dir>]... [--assets-from <dir>|--include-upstream <dir>]... [--no-export-content] [--lock <marrow.lock>] [--dispatch <generated_dispatch.blood>] [--release|--dev] [--opt=0|2] [--allow-host-caps] [--include-c-tags] [--json]")
+            out_line(FUSE_HELP_USAGE)
             return 0u8
         } else if a == "-o" && i + 1u64 < args.len() {
             i += 1u64
@@ -4820,6 +4860,8 @@ priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
             compile_mode = true
         } else if a == "--no-export-content" {
             extra.no_export_content = true
+        } else if a == "--no-vessel-patches" {
+            extra.no_vessel_patches = true
         } else if a == "--release" || a == "--dev" || a == "--opt" || a.starts_with("--opt=") {
             match fuse_apply_profile_arg(args, mut i, mut release_mode) {
                 .Ok { .. } => (),
@@ -5100,14 +5142,15 @@ priv fn format_inspect_json(
     }
     jb.push_str("],\"class_patches\":[")
     if pack.lookup_class_patch_hash(raw, std.hash.xxh64(MCPT1_PATCH_ENTRY_NAME, 0u64)) is .Some(mcpt) {
-        let tag_s: str = if patch.mcpt_verify(mcpt) {
+        let mcpt_ok: bool = patch.mcpt_verify(mcpt)
+        let tag_s: str = if mcpt_ok {
             "MCPT"
         } else if mcpt.len() >= 4u64 {
             fourcc_to_str(std.bytes.load_u32_le(mcpt, 0u64))
         } else {
             ""
         }
-        let cnt: u32 = if patch.mcpt_verify(mcpt) { patch.mcpt_count(mcpt) } else { 0u32 }
+        let cnt: u32 = if mcpt_ok { patch.mcpt_count(mcpt) } else { 0u32 }
         jb.push_str("{\"name\":")
         json_push_str(mut jb, MCPT1_PATCH_ENTRY_NAME)
         jb.push_str(",\"fourcc\":")
@@ -6137,6 +6180,7 @@ test "cli_fuse_merge_clot_vfs_loc_bwin_and_precedence" {
             upstream_dirs: Vec.new<str>()
             auto_clots: Vec.new<str>()
             no_export_content: false
+            no_vessel_patches: false
         }
         let fresh_bmod: [u8; 4] = [0x4Du8, 0x5Au8, 0xAAu8, 0xBBu8]
         match assemble_compiled_clot_with_opts(mod_dir, "1.21.1", "", false, true, fresh_bmod, extra) {
@@ -6210,7 +6254,7 @@ test "cli_fuse_assets_dir_and_upstream_bcfg" {
             zw.add_file("com/alpha/Secret.class", "CAFEBABE", false)?
             true
         } catch {
-            _ => false,
+            e => { err_line(format_zip_err(e)); false },
         }
         assert zip_ok
         let jar_bytes: Vec<u8> = zip.ZipWriter.finish(move zw)
@@ -6233,6 +6277,7 @@ test "cli_fuse_assets_dir_and_upstream_bcfg" {
             upstream_dirs: [jars_dir.clone()]
             auto_clots: Vec.new<str>()
             no_export_content: false
+            no_vessel_patches: false
         }
         let fake_bmod: [u8; 4] = [0x4Du8, 0x5Au8, 0x11u8, 0x22u8]
         match assemble_compiled_clot_with_opts(pack_dir, "1.21.1", "", false, false, fake_bmod, extra) {
@@ -6293,6 +6338,7 @@ test "cli_fuse_assets_dir_and_upstream_bcfg" {
             upstream_dirs: [jars_dir]
             auto_clots: Vec.new<str>()
             no_export_content: false
+            no_vessel_patches: false
         }
         assert assemble_compiled_clot_with_opts(gpl_dir, "1.21.1", "", false, false, fake_bmod, gpl_extra) is .Err { .. }
     }
@@ -6580,6 +6626,7 @@ test "cli_fuse_release_default_cross_mod_recipes_and_upstream_json" {
             upstream_dirs: [jars_dir]
             auto_clots: Vec.new<str>()
             no_export_content: false
+            no_vessel_patches: false
         }
         let fake_bmod: [u8; 4] = [0x4Du8, 0x5Au8, 0x01u8, 0x02u8]
         match assemble_compiled_clot_with_opts(pack_dir, "1.21.1", "", false, false, fake_bmod, extra) {
@@ -6764,6 +6811,7 @@ test "cli_fuse_content_clot_scanner_and_upstream_precedence" {
             upstream_dirs: [jars_dir.clone()]
             auto_clots: [auto_clot_path.clone()]
             no_export_content: false
+            no_vessel_patches: false
         }
         let fake_bmod: [u8; 4] = [0x4Du8, 0x5Au8, 0x01u8, 0x02u8]
         match assemble_compiled_clot_with_opts(pack_dir, "1.21.1", "", false, false, fake_bmod, extra) {
@@ -6816,8 +6864,107 @@ test "cli_fuse_content_clot_scanner_and_upstream_precedence" {
             upstream_dirs: Vec.new<str>()
             auto_clots: [bad_path]
             no_export_content: false
+            no_vessel_patches: false
         }
         assert assemble_compiled_clot_with_opts(pack_dir, "1.21.1", "", false, false, fake_bmod, bad_extra) is .Err { .. }
         assert cmd_fuse(["fuse", "--help"]) == 0u8
+    }
+}
+
+test "cli_fuse_no_vessel_patches_and_world_hooks" {
+    assert FUSE_HELP_USAGE.contains("--no-vessel-patches")
+    provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemClock, std.sys.SystemProcess } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-fuse-no-vessel-unit-tmp")
+        fs_remove_tree_quiet(base)
+        defer { fs_remove_tree_quiet(base) }
+
+        let mod_dir: str = pjoin(base, "bare")
+        assert fs_mkdir_all(mod_dir)
+        assert fs_write_text(
+            pjoin(mod_dir, "marrow.blood"),
+            "Mod {\n    id: \"bare\"\n    name: \"Bare\"\n    version: \"0.1.0\"\n    side: .Client\n    mc: [\"1.21.1\"]\n    caps: [.Render]\n    hooks: [.WorldShadow, .WorldGbuffer]\n    deps: []\n}\n",
+        )
+        let expected_hooks: u64 = (1u64 << 15u64) | (1u64 << 16u64)
+        let mcpt_key_hash: u64 = std.hash.xxh64(MCPT1_PATCH_ENTRY_NAME, 0u64)
+        let fake_bmod: [u8; 4] = [0x4Du8, 0x5Au8, 0x00u8, 0x01u8]
+
+        // Default compiled fuse embeds all 15 Vessel MCPT1 patches and preserves hook bits 15..16.
+        let def_extra: FuseExtraOptions = fuse_extra_opts_empty()
+        match assemble_compiled_clot_with_opts(mod_dir, "1.21.1", "", false, false, fake_bmod, def_extra) {
+            .Ok { value } => {
+                assert fuse_image_has_vessel_patches(value.summary.image.view_of())
+                assert (value.summary.union_hooks & expected_hooks) == expected_hooks
+                let raw: [u8] = value.summary.image.view_of()
+                assert pack.verify_digest(raw) is .Ok { .. }
+                assert pack.hook_table_slice(raw, 15u64).len() == 2u64
+                assert pack.hook_table_slice(raw, 16u64).len() == 2u64
+                match pack.lookup_class_patch_hash(raw, mcpt_key_hash) {
+                    .Some(mcpt) => {
+                        assert patch.mcpt_verify(mcpt)
+                        assert patch.mcpt_count(mcpt) == 15u32
+                    },
+                    .None => assert false,
+                }
+                let fjson: str = format_fuse_json("def.clot", "marrow.lock", "", value.summary, value.c_tag_count, false, 1.0f64, 0.001f64)
+                assert_valid_json_str(fjson)
+                assert fjson.contains("\"vessel_patches_embedded\":true")
+                let ijson: str = format_inspect_json("def.clot", raw, true, 1.0f64, 1.0f64, inspect_clot_metrics(raw))
+                assert_valid_json_str(ijson)
+                assert ijson.contains("\"name\":\"marrow/mcpt1\"")
+                assert ijson.contains("\"count\":15")
+            },
+            .Err { error } => {
+                err_line(error)
+                assert false
+            },
+        }
+
+        // --no-vessel-patches emits a valid empty MCPT1 table (0 patches, 24 bytes) and preserves hook bits 15..16.
+        let bare_extra: FuseExtraOptions = FuseExtraOptions {
+            merge_clots: Vec.new<str>()
+            assets_dirs: Vec.new<str>()
+            upstream_dirs: Vec.new<str>()
+            auto_clots: Vec.new<str>()
+            no_export_content: false
+            no_vessel_patches: true
+        }
+        match assemble_compiled_clot_with_opts(mod_dir, "1.21.1", "", false, false, fake_bmod, bare_extra) {
+            .Ok { value } => {
+                assert !fuse_image_has_vessel_patches(value.summary.image.view_of())
+                assert (value.summary.union_hooks & expected_hooks) == expected_hooks
+                let raw: [u8] = value.summary.image.view_of()
+                assert pack.verify_digest(raw) is .Ok { .. }
+                assert pack.hook_table_slice(raw, 15u64).len() == 2u64
+                assert pack.hook_table_slice(raw, 16u64).len() == 2u64
+                match pack.lookup_class_patch_hash(raw, mcpt_key_hash) {
+                    .Some(mcpt) => {
+                        assert patch.mcpt_verify(mcpt)
+                        assert patch.mcpt_count(mcpt) == 0u32
+                        assert mcpt.len() == patch.MCPT_HEADER_BYTES
+                    },
+                    .None => assert false,
+                }
+                let fjson: str = format_fuse_json("bare.clot", "marrow.lock", "", value.summary, value.c_tag_count, false, 1.0f64, 0.001f64)
+                assert_valid_json_str(fjson)
+                assert fjson.contains("\"vessel_patches_embedded\":false")
+                let ijson: str = format_inspect_json("bare.clot", raw, true, 1.0f64, 1.0f64, inspect_clot_metrics(raw))
+                assert_valid_json_str(ijson)
+                assert ijson.contains("\"name\":\"marrow/mcpt1\",\"fourcc\":\"MCPT\",\"count\":0,\"bytes\":24")
+            },
+            .Err { error } => {
+                err_line(error)
+                assert false
+            },
+        }
+
+        // Non-compile CLI accepts --no-vessel-patches and preserves hook bits 15..16 with vessel_patches_embedded false.
+        let non_compile_out: str = pjoin(base, "plain.clot")
+        assert cmd_fuse(["fuse", mod_dir.clone(), "-o", non_compile_out.clone(), "--no-vessel-patches", "--json"]) == 0u8
+        let nc_run: FuseRunResult = fuse_mods_from_dir_with_opts(mod_dir, "", "1.21.1", false, false, bare_extra)
+        assert nc_run.summary.err.len() == 0u64
+        assert !fuse_image_has_vessel_patches(nc_run.summary.image.view_of())
+        assert (nc_run.summary.union_hooks & expected_hooks) == expected_hooks
+        let nc_json: str = format_fuse_json(non_compile_out, "marrow.lock", "", nc_run.summary, nc_run.c_tag_count, false, 1.0f64, 0.001f64)
+        assert nc_json.contains("\"vessel_patches_embedded\":false")
     }
 }
