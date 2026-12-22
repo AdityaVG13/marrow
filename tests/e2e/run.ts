@@ -4,7 +4,7 @@
  *
  * Runs (according to `--tier`):
  *   - All `blood test` suites across `packages/**`, `kits/*`, `mods/*`, `examples/*`, and `cli` with an isolated `--db`
- *   - Deterministic seeded property-based suite (`prop_suite.ts`)
+ *   - Deterministic seeded property-based suite (`marrow prop --json`) and workspace DAG check (`marrow check . --json`)
  *   - `host` `HostSelfTest` (unit + `-javaagent` bootstrap smoke)
  *   - Native CLI golden snapshot validation (`marrow snapshot --json`)
  *   - Java 25 FFM native integration test (`NativeE2eTest.java`)
@@ -29,12 +29,11 @@ import {
   DEFAULT_VERSIONS,
   findJava25,
   findMarrowDll,
-  findMarrowExe as findDriverMarrowExe,
+  findMarrowExe,
   type McVersion,
   parseVersions,
   runMcDriver,
 } from "./mc_driver.ts";
-import { findMarrowExe, runPropSuite } from "./prop_suite.ts";
 
 type Tier = "fast" | "full" | "unit" | "props" | "host" | "native" | "mc";
 
@@ -59,6 +58,7 @@ const REPORT_PATH = join(E2E_DIR, "report.json");
 const SNAPSHOTS_DIR = join(E2E_DIR, "snapshots");
 // Canonical Marrow 64-bit seed: ASCII "marrow" (0x6D6172726F77 = 120265299357559).
 const CANONICAL_SEED = 0x6d6172726f77;
+const DEFAULT_PROP_CASES = 100;
 const TEMP_BASE = join(
   process.env.TEMP || process.env.TMP || process.env.TMPDIR || tmpdir(),
   "opencode"
@@ -146,7 +146,7 @@ function printUsage(): void {
       "  --update-snapshots      record new golden PNGs under tests/e2e/snapshots/",
       "  --threshold <mae>       max normalized RGBA MAE in [0, 1] (default: 0.015)",
       `  --seed <N|0xHEX>        PRNG/world seed (default: ${formatSeedHex(CANONICAL_SEED)} / ${CANONICAL_SEED})`,
-      "  --cases <n>             property test case count (min: 12, default: 260)",
+      "  --cases <n>             property test cases per suite (1..1000000, default: 100)",
       "  --require-runtime       fail instead of reporting pending_runtime",
       "  --require-cli           fail instead of reporting pending_cli",
       "  --strict-workspace      fail on check-refused Blood tests (default: on; refused tests always fail)",
@@ -669,6 +669,157 @@ function runNativeFfi(opts: {
   }
 }
 
+function parseJsonRecord(raw: string): Record<string, unknown> | null {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return null;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function summarizeCliError(res: { stdout: string; stderr: string }): string {
+  return (res.stderr.trim() || res.stdout.trim() || "empty output")
+    .split(/\r?\n/)
+    .slice(0, 6)
+    .join(" | ")
+    .slice(0, 260);
+}
+
+function runNativePropSuite(
+  marrowExe: string | null,
+  seed: number,
+  cases: number,
+  requireCli: boolean
+): ReportRow[] {
+  const seedHex = formatSeedHex(seed);
+  if (!marrowExe) {
+    const status = requireCli ? "fail" : "pending_cli";
+    const detail = "marrow CLI binary not found (set --marrow-exe, MARROW_BIN, or build cli)";
+    return ["prop:workspace_dag", "prop:marrow_prop"].map((scenario) => ({
+      version: "core",
+      scenario,
+      status,
+      boot_ms: null,
+      fps: null,
+      traps: null,
+      mae_pct: null,
+      diff_path: null,
+      elapsed_ms: 0,
+      detail,
+    }));
+  }
+
+  const rows: ReportRow[] = [];
+
+  const checkRes = runCmd([marrowExe, "check", ".", "--json"], { cwd: REPO_ROOT });
+  const checkJson = parseJsonRecord(checkRes.stdout);
+  if (checkRes.code === 0 && checkJson?.ok === true) {
+    const pkgs = Number(checkJson.packages ?? 0);
+    const edges = Number(checkJson.edges ?? 0);
+    const cycles = Number(checkJson.cycles ?? 0);
+    const upward = Number(checkJson.upward_deps ?? 0);
+    rows.push({
+      version: "core",
+      scenario: "prop:workspace_dag",
+      status: "pass",
+      boot_ms: null,
+      fps: null,
+      traps: 0,
+      mae_pct: null,
+      diff_path: null,
+      elapsed_ms: checkRes.elapsedMs,
+      detail: `marrow check verified ${pkgs} packages, ${edges} edges (${cycles} cycles, ${upward} upward deps)`,
+    });
+  } else {
+    const violation =
+      checkJson?.violation && typeof checkJson.violation === "object"
+        ? (checkJson.violation as Record<string, unknown>)
+        : null;
+    rows.push({
+      version: "core",
+      scenario: "prop:workspace_dag",
+      status: "fail",
+      boot_ms: null,
+      fps: null,
+      traps: 0,
+      mae_pct: null,
+      diff_path: null,
+      elapsed_ms: checkRes.elapsedMs,
+      detail: violation
+        ? `marrow check DAG ${String(violation.kind ?? "violation")}: ${String(violation.pkg ?? "?")} (tier ${String(violation.pkg_tier ?? "?")}) -> ${String(violation.dep ?? "?")} (tier ${String(violation.dep_tier ?? "?")})`
+        : `marrow check failed (exit ${checkRes.code}): ${summarizeCliError(checkRes)}`,
+    });
+  }
+
+  const propRes = runCmd(
+    [marrowExe, "prop", "--seed", seedHex, "--cases", String(cases), "--json"],
+    { cwd: REPO_ROOT }
+  );
+  const propJson = parseJsonRecord(propRes.stdout);
+  const suites = Array.isArray(propJson?.suites) ? propJson.suites : null;
+  if (suites && suites.length > 0) {
+    let anySuiteFailed = false;
+    for (const rawSuite of suites) {
+      const s =
+        rawSuite && typeof rawSuite === "object" ? (rawSuite as Record<string, unknown>) : {};
+      const name = String(s.name ?? "unknown");
+      const total = Number(s.cases ?? 0);
+      const passed = Number(s.passed ?? 0);
+      const failed = Number(s.failed ?? 0);
+      const ok = s.ok === true && failed === 0;
+      if (!ok) anySuiteFailed = true;
+      rows.push({
+        version: "core",
+        scenario: `prop:${name}`,
+        status: ok ? "pass" : "fail",
+        boot_ms: null,
+        fps: null,
+        traps: 0,
+        mae_pct: null,
+        diff_path: null,
+        elapsed_ms: Math.round(Number(s.elapsed_ms ?? 0)),
+        detail: ok
+          ? `${passed}/${total} cases passed (seed=${seedHex})`
+          : `${passed}/${total} passed, ${failed} failed (seed=${seedHex}): ${String(s.first_failure ?? "unknown failure")}`,
+      });
+    }
+    if ((propRes.code !== 0 || propJson?.ok !== true) && !anySuiteFailed) {
+      rows.push({
+        version: "core",
+        scenario: "prop:marrow_prop",
+        status: "fail",
+        boot_ms: null,
+        fps: null,
+        traps: null,
+        mae_pct: null,
+        diff_path: null,
+        elapsed_ms: propRes.elapsedMs,
+        detail: `marrow prop exited ${propRes.code} with ok=${String(propJson?.ok)}: ${summarizeCliError(propRes)}`,
+      });
+    }
+  } else {
+    rows.push({
+      version: "core",
+      scenario: "prop:marrow_prop",
+      status: "fail",
+      boot_ms: null,
+      fps: null,
+      traps: null,
+      mae_pct: null,
+      diff_path: null,
+      elapsed_ms: propRes.elapsedMs,
+      detail: `marrow prop returned invalid JSON or failed (exit ${propRes.code}): ${summarizeCliError(propRes)}`,
+    });
+  }
+
+  return rows;
+}
+
 function fmtCell(v: number | null, suffix = ""): string {
   return v === null ? "-" : `${v}${suffix}`;
 }
@@ -695,7 +846,7 @@ async function main(): Promise<void> {
   let updateSnapshots = false;
   let threshold = DEFAULT_THRESHOLD;
   let seed = CANONICAL_SEED;
-  let cases = 260;
+  let cases = DEFAULT_PROP_CASES;
   let requireRuntime = false;
   let requireCli = false;
   let strictWorkspace = true;
@@ -732,7 +883,11 @@ async function main(): Promise<void> {
       if (!/^\d+$/.test(raw.trim())) {
         throw new Error(`Invalid --cases value: ${raw}`);
       }
-      cases = Math.max(12, Number.parseInt(raw.trim(), 10));
+      const parsed = Number.parseInt(raw.trim(), 10);
+      if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > 1_000_000) {
+        throw new Error(`Invalid --cases value (expected 1..1000000): ${raw}`);
+      }
+      cases = parsed;
     } else if (a === "--require-runtime") requireRuntime = true;
     else if (a === "--require-cli") requireCli = true;
     else if (a === "--strict-workspace") strictWorkspace = true;
@@ -767,29 +922,7 @@ async function main(): Promise<void> {
   }
 
   if (want("props")) {
-    const prevAlsoft = process.env.ALSOFT_DRIVERS;
-    process.env.ALSOFT_DRIVERS = "null";
-    let propReport: ReturnType<typeof runPropSuite>;
-    try {
-      propReport = runPropSuite({ seed, cases, requireCli, marrowExe, keepTemp });
-    } finally {
-      if (prevAlsoft === undefined) delete process.env.ALSOFT_DRIVERS;
-      else process.env.ALSOFT_DRIVERS = prevAlsoft;
-    }
-    for (const c of propReport.checks) {
-      rows.push({
-        version: "core",
-        scenario: `prop:${c.name}`,
-        status: c.status,
-        boot_ms: null,
-        fps: null,
-        traps: 0,
-        mae_pct: null,
-        diff_path: null,
-        elapsed_ms: c.elapsedMs,
-        detail: c.detail,
-      });
-    }
+    rows.push(...runNativePropSuite(marrowExe, seed, cases, requireCli));
   }
 
   if (want("host")) {
@@ -798,7 +931,7 @@ async function main(): Promise<void> {
 
   if (want("snapshot")) {
     const t0 = performance.now();
-    const snapExe = marrowExe ?? findDriverMarrowExe(marrowExeArg);
+    const snapExe = marrowExe;
     if (!snapExe) {
       rows.push({
         version: "core",
@@ -906,7 +1039,7 @@ async function main(): Promise<void> {
       timeoutSec: 120,
       dryRun,
       marrowDll,
-      marrowExe: marrowExe ?? findDriverMarrowExe(marrowExeArg),
+      marrowExe,
       clotPath: clotArg,
       agentJar,
       javaExe,

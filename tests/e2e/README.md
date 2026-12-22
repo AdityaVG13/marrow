@@ -19,7 +19,7 @@ By default this runs `--tier fast` and writes `tests/e2e/report.json` alongside 
 | `--headless` / `--no-headless` | `--headless` | Pass `-Dmarrow.headless=true` (`GLFW_VISIBLE=GLFW_FALSE`, zero focus steal) |
 | `--update-snapshots` | off | Record new golden PNGs into `tests/e2e/snapshots/<mc-ver>/<keyframe>.png` |
 | `--threshold <mae>` | `0.015` | Maximum normalized RGBA MAE (`0.015` = `1.5%`) before a snapshot fails |
-| `--seed <N\|0xHEX>` / `--cases <n>` | `0x6D6172726F77` / `285` | PRNG/world seed (`120265299357559`) and default case count for `prop_suite.ts` and `run_props.ps1` (`run.ts` defaults `--cases` to `260`) |
+| `--seed <N\|0xHEX>` / `--cases <n>` | `0x6D6172726F77` / `100` | PRNG/world seed (`120265299357559`) and property test cases per suite (`1..1000000`) passed to `marrow prop` |
 | `--require-runtime` / `--require-cli` | off | Fail instead of reporting `pending_runtime` / `pending_cli` |
 | `--marrow-dll <path>` / `--marrow-exe <path>` / `--clot <path>` | auto | Override discovered native runtime, CLI binary, or fused pack image |
 | `--strict-workspace` | on | Kept for compatibility; check-refused Blood tests always fail with status `refused` and exit code `1` |
@@ -36,12 +36,12 @@ By default this runs `--tier fast` and writes `tests/e2e/report.json` alongside 
    ```sh
    bun tests/e2e/run.ts --tier mc --versions 26.1.2,1.21.1,1.7.10 --headless --threshold 0.015
    ```
-3. On mismatch, inspect the 5× amplified diff PNG written to `%TEMP%\opencode\marrow-e2e-diffs\` (or compare two files directly with `bun tests/e2e/snapshot.ts compare <actual.png> <expected.png>`).
+3. On mismatch, inspect the 5x amplified diff PNG written to `%TEMP%\opencode\marrow-e2e-diffs\` (or run `marrow snapshot --actual <dir> --golden <dir>` for a directory or `marrow diff-png <actual.png> <expected.png> --diff-out <diff.png>` for two files).
 
 ## Standalone Entry Points
 
-- `bun tests/e2e/snapshot.ts --self-test`: verifies the pure-Bun PNG codec and 5× diff generator.
-- `pwsh tests/e2e/run_props.ps1`: runs the seeded property-based suite (`prop_suite.ts` + `prop_test.blood`).
+- `marrow snapshot --actual <dir> --golden <dir> [--diff-dir <dir>] [--update] [--max-mae <f64>] [--json]`: verifies captured PNG frames against golden baselines and writes 5x diff PNGs on mismatch.
+- `marrow prop [--seed <N|0xHEX>] [--cases <N>] [--json]`: runs the seeded native Blood property-based suites (pair with `marrow check .` for workspace DAG checks).
 - `java --enable-native-access=ALL-UNNAMED tests/e2e/NativeE2eTest.java --dll <marrow.dll>`: exercises the Java 25 FFM ABI, rings, hot-reload (`v1` -> `v2`), 3-in-60 trap quarantine (`crashy`), and live `packages/agent/agent` HTTP firewall.
 - `bun tests/e2e/mc_driver.ts --versions 26.1.2 --dry-run`: resolves PrismLauncher classpath and mod staging read-only without launching.
 
@@ -49,7 +49,10 @@ By default this runs `--tier fast` and writes `tests/e2e/report.json` alongside 
 
 The native `marrow` CLI (`cli/`) exposes the following Blood-first testing and capture commands:
 
-- `marrow prop [--seed <N|0xHEX>] [--cases <N>] [--json]`: runs deterministic SplitMix64 property-based suites across pure-Blood packages (default seed `0x6D6172726F77`).
+- `marrow prop [--seed <N|0xHEX>] [--cases <N>] [--json]`: runs deterministic SplitMix64 property-based suites across pure-Blood packages (default seed `0x6D6172726F77`, default `100` cases per suite).
+- `marrow snapshot --actual <dir> --golden <dir> [--diff-dir <dir>] [--update] [--max-mae <f64>] [--json]`: compares captured PNG directories against golden baselines and emits 5x diff PNGs on mismatch.
+- `marrow diff-png <a.png> <b.png> [--crop x,y,w,h] [--diff-out <diff.png>] [--max-mae <0..1>] [--json]`: compares two PNG files directly with optional integer crop.
+- `marrow check [workspace-root] [--blood] [--strict-wiring] [--json]`: verifies the strict package dependency DAG and optional strict-wiring rules.
 - `marrow arena-init --version <V> --game-dir <d>`: creates a deterministic superflat arena world for headless runs.
 - `marrow capture-docs [--slug <s>] [--out <d>] [--list]`: captures docs DemoStage media and encodes web assets.
 - `marrow encode-web <in> -o <out.webp|out.webm>`: encodes PNG/MP4/MVID inputs with Pareto WebP/VP9 flags.
@@ -71,10 +74,10 @@ bun tests/e2e/mod_parity.ts --list
 bun tests/e2e/mod_parity.ts --self-test
 bun tests/e2e/mod_parity.ts --check-missing %TEMP%\opencode\parity-ref
 bun tests/e2e/mod_parity.ts --compare %TEMP%\opencode\parity-ref %TEMP%\opencode\parity-marrow --out-report %TEMP%\opencode\parity-report.json --strict
-bun tests/e2e/mod_parity.ts --crop-only frame.png 272,140,544,404 crop.png
+marrow diff-png ref.png actual.png --crop 272,140,544,404 --json
 ```
 
-When a compiled `marrow` CLI binary is present, `mod_parity.ts` runs `marrow diff-png --json` on both the full frame and temporary pure-TypeScript PNG crop pairs (deleted in `finally`). Otherwise it uses the pure-Bun codec and 5x diff generator in `tests/e2e/snapshot.ts`. Exit code is `0` only when every selected case is `PASS`, `1` on `FAIL` (or missing frames without `--strict`), and `2` on invalid arguments or missing frames under `--strict`.
+`mod_parity.ts` delegates full-frame and cropped PNG diffing directly to `marrow diff-png --crop x,y,w,h --json` (use `marrow snapshot` for directory-level golden checks), resolving `--marrow-exe`, `MARROW_BIN`, `MARROW_EXE`, repo-local builds, `PATH`, and `~/.local/bin`. Exit code is `0` only when every selected case is `PASS`, `1` on `FAIL` (or missing frames without `--strict`), and `2` on invalid arguments or missing frames under `--strict`.
 
 ### Capturing Upstream Reference Frames
 

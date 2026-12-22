@@ -41,7 +41,6 @@ import {
 import { homedir, tmpdir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { deflateSync } from "node:zlib";
-import { findMarrowExe as findRepoMarrowExe } from "./prop_suite.ts";
 
 export type CropRect = [number, number, number, number];
 export interface RgbaImage {
@@ -1155,6 +1154,21 @@ function isExecutableFile(filePath: string): boolean {
   }
 }
 
+function findRepoMarrowExe(): string | null {
+  const name = process.platform === "win32" ? "marrow.exe" : "marrow";
+  const candidates = [
+    join(REPO_ROOT, "dist", name),
+    join(REPO_ROOT, "cli", "build", name),
+    join(REPO_ROOT, "cli", name),
+    join(REPO_ROOT, "build", name),
+    join(REPO_ROOT, "target", "release", name),
+  ];
+  for (const candidate of candidates) {
+    if (isExecutableFile(candidate)) return resolve(candidate);
+  }
+  return null;
+}
+
 export function findMarrowExe(explicit?: string | null): string | null {
   const prioritized: Array<[string | undefined | null, string]> = [
     [explicit, "marrow binary"],
@@ -1167,8 +1181,8 @@ export function findMarrowExe(explicit?: string | null): string | null {
     const resolved = resolve(process.cwd(), cleaned);
     if (isExecutableFile(resolved)) return resolved;
   }
-  const repoFound = findRepoMarrowExe(null);
-  if (repoFound && isExecutableFile(repoFound)) {
+  const repoFound = findRepoMarrowExe();
+  if (repoFound) {
     return repoFound;
   }
   const name = process.platform === "win32" ? "marrow.exe" : "marrow";
@@ -2463,7 +2477,7 @@ export function runSelfTest(): {
         delete process.env.MARROW_EXE;
         assert(findMarrowExe(null) === resolve(fakeEnvBin), "findMarrowExe must honor MARROW_BIN");
         checks++;
-        if (!findRepoMarrowExe(null)) {
+        if (!findRepoMarrowExe()) {
           const fakePathDir = join(workDir, "fake-path");
           const fakeHomeDir = join(workDir, "fake-home");
           const fakeLocalBin = join(fakeHomeDir, ".local", "bin");
