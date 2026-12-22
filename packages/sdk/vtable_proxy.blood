@@ -265,6 +265,16 @@ pub const OP_GPU_BEAM_DRAW: u32 = 0x0609u32
 pub const OP_GPU_MESH_UPLOAD_V32: u32 = 0x060Au32
 /// Opcode for `GpuV2.mesh_unregister`.
 pub const OP_GPU_MESH_UNREGISTER: u32 = 0x060Bu32
+/// Opcode for `GpuV2.terrain_region_submit`.
+pub const OP_GPU_TERRAIN_REGION_SUBMIT: u32 = 0x060Cu32
+/// Opcode for `GpuV2.terrain_host_pass`.
+pub const OP_GPU_TERRAIN_HOST_PASS: u32 = 0x060Du32
+/// Opcode for `GpuV2.texture_delete`.
+pub const OP_GPU_TEX_DELETE: u32 = 0x060Eu32
+/// Opcode for `GpuV2.texture_upload_rgba8` (assigned `0x060F` because `0x060A` is `OP_GPU_MESH_UPLOAD_V32`).
+pub const OP_GPU_TEX_UPLOAD_RGBA8: u32 = 0x060Fu32
+/// Opcode for `GpuV2.mesh_set_texture` (assigned `0x0610` because `0x060B` is `OP_GPU_MESH_UNREGISTER`).
+pub const OP_GPU_MESH_BIND_TEX: u32 = 0x0610u32
 
 // --- Service 7: WorldRead (abi_vtable.SVC_WORLD_READ) ---
 
@@ -386,7 +396,7 @@ pub fn op_count_for_service(svc_id: u32) -> u32 {
         3u32 => 4u32,
         4u32 => 4u32,
         5u32 => 32u32,
-        6u32 => 11u32,
+        6u32 => 16u32,
         7u32 => 14u32,
         8u32 => 19u32,
         9u32 => 5u32,
@@ -498,6 +508,46 @@ pub fn mesh_upload_v32_dims_ok(asset_hash: u64, vert_bytes: u64, index_count: u6
         && vert_bytes <= MESH_UPLOAD_MAX_VERT_BYTES
         && index_count > 0u64
         && index_count <= MESH_UPLOAD_MAX_INDICES
+}
+
+/// Encoded header byte length of a `GpuV2.texture_upload_rgba8` request (`16` bytes:
+/// `width: u32`, `height: u32`, `flags: u32`, `byte_len: u32`).
+pub const TEX_UPLOAD_RGBA8_HDR_WIRE_BYTES: u64 = 16u64
+/// Encoded byte length of a `GpuV2.mesh_set_texture` request (`8` bytes: `mesh_id: u32`, `tex_id: u32`).
+pub const MESH_SET_TEX_REQ_WIRE_BYTES: u64 = 8u64
+/// Encoded header byte length of a `GpuV2.terrain_region_submit` request (`8` bytes:
+/// `pass_id: u8`, `pad: [u8; 3]`, `byte_len: u32`).
+pub const TERRAIN_REGION_SUBMIT_HDR_WIRE_BYTES: u64 = 8u64
+/// Encoded byte length of a `GpuV2.terrain_host_pass` request (`4` bytes: `pass_id: u8`, `pad: [u8; 3]`).
+pub const TERRAIN_HOST_PASS_REQ_WIRE_BYTES: u64 = 4u64
+
+/// Returns the overflow-checked RGBA8 byte count `width * height * 4` when both dimensions
+/// lie in `1..=GPU_TEX_MAX_DIM`, or `.None` on invalid dimensions or arithmetic overflow.
+pub fn tex_upload_rgba8_byte_len(width: u32, height: u32) -> Option<u64> {
+    if width == 0u32 || height == 0u32 || width > GPU_TEX_MAX_DIM || height > GPU_TEX_MAX_DIM {
+        return .None
+    }
+    let .Some(pixels) = prim.checked_mul_u64(width.to_u64(), height.to_u64()) else {
+        return .None
+    }
+    prim.checked_mul_u64(pixels, 4u64)
+}
+
+/// Returns `true` when `(width, height)` lie in `1..=GPU_TEX_MAX_DIM` and `byte_len` equals
+/// the overflow-checked RGBA8 size `width * height * 4`.
+pub fn tex_upload_rgba8_dims_ok(width: u32, height: u32, byte_len: u64) -> bool {
+    match tex_upload_rgba8_byte_len(width, height) {
+        .Some(need) => byte_len == need,
+        .None => false,
+    }
+}
+
+/// Returns `true` when `pass_id <= GPU_TERRAIN_MAX_PASS_ID` and `byte_len` lies in
+/// `1..=GPU_TERRAIN_REGION_MAX_BYTES`.
+pub fn terrain_region_submit_ok(pass_id: u8, byte_len: u64) -> bool {
+    pass_id <= GPU_TERRAIN_MAX_PASS_ID
+        && byte_len > 0u64
+        && byte_len <= GPU_TERRAIN_REGION_MAX_BYTES
 }
 
 // ---------------------------------------------------------------------------
@@ -1478,6 +1528,44 @@ pub fn decode_set_camera_req(src: [u8]) -> Option<(bool, Vec3d, f32, f32)> {
     }
     let .Some(pos) = rd_vec3d_at(src, 4u64) else { return .None }
     .Some((byte_bool(src[0u64]), pos, wire.get_f32_le(src, 28u64), wire.get_f32_le(src, 32u64)))
+}
+
+/// Encodes a `GpuV2.mesh_set_texture` request into `out` (`MESH_SET_TEX_REQ_WIRE_BYTES` = `8` bytes).
+pub fn encode_mesh_set_tex_req(mut out: [u8], mesh_id: u32, tex_id: u32) -> bool {
+    if !prim.has_range(out.len(), 0u64, MESH_SET_TEX_REQ_WIRE_BYTES) {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, mesh_id)
+    wire.put_u32_le(mut out, 4u64, tex_id)
+    true
+}
+
+/// Decodes a `GpuV2.mesh_set_texture` request `(mesh_id, tex_id)` from `src` (`8` bytes).
+pub fn decode_mesh_set_tex_req(src: [u8]) -> Option<(u32, u32)> {
+    if !prim.has_range(src.len(), 0u64, MESH_SET_TEX_REQ_WIRE_BYTES) {
+        return .None
+    }
+    .Some((wire.get_u32_le(src, 0u64), wire.get_u32_le(src, 4u64)))
+}
+
+/// Encodes a `GpuV2.terrain_host_pass` request into `out` (`TERRAIN_HOST_PASS_REQ_WIRE_BYTES` = `4` bytes).
+pub fn encode_terrain_host_pass_req(mut out: [u8], pass_id: u8) -> bool {
+    if !prim.has_range(out.len(), 0u64, TERRAIN_HOST_PASS_REQ_WIRE_BYTES) {
+        return false
+    }
+    out[0u64] = pass_id
+    out[1u64] = 0u8
+    out[2u64] = 0u8
+    out[3u64] = 0u8
+    true
+}
+
+/// Decodes a `GpuV2.terrain_host_pass` `pass_id` from `src` (`4` bytes).
+pub fn decode_terrain_host_pass_req(src: [u8]) -> Option<u8> {
+    if !prim.has_range(src.len(), 0u64, TERRAIN_HOST_PASS_REQ_WIRE_BYTES) {
+        return .None
+    }
+    .Some(src[0u64])
 }
 
 /// Encodes an `Admin.set_weather` request into `out` (`12` bytes).
@@ -3054,12 +3142,17 @@ pub layer SimHostV2(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             let .Some(idx) = find_tex_idx(st, tex_id) else {
                 return false
             }
-            try {
+            let ok: bool = try {
                 let _removed: SimTexture = st.textures.swap_remove(idx)?
                 true
             } catch {
                 std.NotFound { .. } => false,
             }
+            if ok {
+                let _was_custom: bool = st.custom_tex_ids.remove(tex_id)
+                sim_detach_all_for_texture(mut st, tex_id)
+            }
+            ok
         })
     }
     fn line_draw(segments: [BeamSegment], additive: bool) {
@@ -3159,7 +3252,116 @@ pub layer SimHostV2(s: std.sync.Shared<std.sync.Mutex<SimState>>):
                 }
                 ui += 1u64
             }
+            sim_detach_mesh_texture(mut st, mesh_id)
             true
+        })
+    }
+    fn texture_upload_rgba8(width: u32, height: u32, rgba: [u8], flags: u32) -> u32 {
+        if !tex_upload_rgba8_dims_ok(width, height, rgba.len()) {
+            return 0u32
+        }
+        let norm_flags: u32 = flags & GPU_TEX_FLAG_MASK
+        let can_alloc: bool = std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            st.custom_tex_ids.len() < GPU_TEX_MAX_LIVE.to_u64() && st.next_tex_id != 0u32
+        })
+        if !can_alloc {
+            return 0u32
+        }
+        let pixels: Vec<u8> = copy_slice_to_vec(rgba)
+        std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+            if st.custom_tex_ids.len() >= GPU_TEX_MAX_LIVE.to_u64() || st.next_tex_id == 0u32 {
+                return 0u32
+            }
+            let id: u32 = st.next_tex_id
+            st.next_tex_id = if id == 0xFFFF_FFFFu32 { 0u32 } else { id + 1u32 }
+            st.textures.push(SimTexture {
+                id
+                width
+                height
+                format: TEX_FMT_RGBA8
+                flags: norm_flags
+                pixels: move pixels
+                uploads: 1u32
+            })
+            st.custom_tex_ids.insert(id)
+            id
+        })
+    }
+    fn mesh_set_texture(mesh_id: u32, tex_id: u32) -> bool {
+        if mesh_id == 0u32 {
+            return false
+        }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if !sim_mesh_is_live(st, mesh_id) {
+                return false
+            }
+            if tex_id != 0u32 && (!st.custom_tex_ids.contains(tex_id) || find_tex_idx(st, tex_id).is_none()) {
+                return false
+            }
+            sim_set_mesh_texture_entry(mut st, mesh_id, tex_id)
+            true
+        })
+    }
+    fn terrain_region_submit(pass_id: u8, batch_bytes: [u8]) -> u32 {
+        if !terrain_region_submit_ok(pass_id, batch_bytes.len()) {
+            return 0u32
+        }
+        let has_room: bool = std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            st.terrain_region_submits.len() < GPU_TERRAIN_REGION_MAX_PENDING.to_u64()
+        })
+        if !has_room {
+            return 0u32
+        }
+        let copied: Vec<u8> = copy_slice_to_vec(batch_bytes)
+        std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+            if st.terrain_region_submits.len() >= GPU_TERRAIN_REGION_MAX_PENDING.to_u64() {
+                return 0u32
+            }
+            st.terrain_region_submits.push(TerrainRegionSubmit {
+                pass_id
+                batch_bytes: move copied
+            })
+            1u32
+        })
+    }
+    fn terrain_host_pass(pass_id: u8) -> u32 {
+        if pass_id > GPU_TERRAIN_MAX_PASS_ID {
+            return 0u32
+        }
+        std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+            if !st.terrain_host_pass_active {
+                return 0u32
+            }
+            st.terrain_host_pass_mask = st.terrain_host_pass_mask | (1u8 << pass_id)
+            st.last_terrain_host_pass = pass_id
+            st.terrain_host_pass_calls = std.u32.saturating_add(st.terrain_host_pass_calls, 1u32)
+            1u32
+        })
+    }
+    fn texture_delete(tex_id: u32) -> bool {
+        if tex_id == 0u32 {
+            return false
+        }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if !st.custom_tex_ids.contains(tex_id) {
+                return false
+            }
+            let .Some(idx) = find_tex_idx(st, tex_id) else {
+                let _ = st.custom_tex_ids.remove(tex_id)
+                sim_detach_all_for_texture(mut st, tex_id)
+                return false
+            }
+            let ok: bool = try {
+                let _removed: SimTexture = st.textures.swap_remove(idx)?
+                true
+            } catch {
+                std.NotFound { .. } => false,
+            }
+            if ok {
+                let _ = st.custom_tex_ids.remove(tex_id)
+                sim_detach_all_for_texture(mut st, tex_id)
+            }
+            ok
         })
     }
 
@@ -3903,5 +4105,57 @@ pub fn sim_set_damage_out(s: std.sync.Shared<std.sync.Mutex<SimState>>, amount: 
 pub fn sim_set_combat_info(s: std.sync.Shared<std.sync.Mutex<SimState>>, info: CombatEventInfo) {
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
         st.current_combat_info = info
+    })
+}
+
+/// Controls whether `GpuV2.terrain_host_pass` reports an active host terrain pipeline on `SimHostV2`.
+pub fn sim_set_terrain_host_pass_active(s: std.sync.Shared<std.sync.Mutex<SimState>>, active: bool) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.terrain_host_pass_active = active
+    })
+}
+
+/// Returns the bitmask of `pass_id` (`0..=4`) values accepted by `GpuV2.terrain_host_pass` this frame.
+pub fn sim_terrain_host_pass_mask(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> u8 {
+    std.sync.Shared.with_mutex<SimState, u8>(s, |mut st: SimState| -> u8 {
+        st.terrain_host_pass_mask
+    })
+}
+
+/// Returns the count of accepted `GpuV2.terrain_host_pass` calls this frame.
+pub fn sim_terrain_host_pass_calls(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> u32 {
+    std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+        st.terrain_host_pass_calls
+    })
+}
+
+/// Returns the live 1-based custom `tex_id` attached to `mesh_id` on `SimHostV2`, or `0` if detached or absent.
+pub fn sim_mesh_texture(s: std.sync.Shared<std.sync.Mutex<SimState>>, mesh_id: u32) -> u32 {
+    if mesh_id == 0u32 {
+        return 0u32
+    }
+    std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+        let i: u64 = 0u64
+        while i < st.mesh_textures.len() {
+            if st.mesh_textures[i].mesh_id == mesh_id {
+                return st.mesh_textures[i].tex_id
+            }
+            i += 1u64
+        }
+        0u32
+    })
+}
+
+/// Returns the number of live custom textures uploaded via `GpuV2.texture_upload_rgba8` on `SimHostV2`.
+pub fn sim_live_custom_tex_count(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> u32 {
+    std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+        st.custom_tex_ids.len().to_u32()
+    })
+}
+
+/// Returns the number of terrain region batches recorded by `GpuV2.terrain_region_submit` this frame.
+pub fn sim_terrain_region_submit_count(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> u32 {
+    std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+        st.terrain_region_submits.len().to_u32()
     })
 }

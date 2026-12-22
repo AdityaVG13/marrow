@@ -446,6 +446,86 @@ pub fn decode_mesh_upload_v32_req(src: [u8]) -> Option<(u64, Vec<u8>, Vec<u32>, 
     .Some((asset_hash, move verts, move indices, flags))
 }
 
+/// Encodes a `GpuV2.texture_upload_rgba8` request (`16`-byte header + raw `rgba` bytes).
+pub fn encode_tex_upload_rgba8_req(width: u32, height: u32, rgba: [u8], flags: u32) -> Vec<u8> {
+    let blen: u64 = rgba.len()
+    if blen > 0xFFFF_FFFFu64 {
+        return Vec.new<u8>()
+    }
+    let w: prim.ByteWriter = prim.ByteWriter.with_capacity(TEX_UPLOAD_RGBA8_HDR_WIRE_BYTES + blen)
+    w.push_u32_le(width)
+    w.push_u32_le(height)
+    w.push_u32_le(flags)
+    w.push_u32_le(blen.to_u32())
+    w.push_bytes(rgba)
+    w.into_vec()
+}
+
+/// Validates framing and decodes the `16`-byte header of a `GpuV2.texture_upload_rgba8` request
+/// as `(width, height, flags, byte_len)` without allocating.
+pub fn decode_tex_upload_rgba8_hdr(src: [u8]) -> Option<(u32, u32, u32, u64)> {
+    let r: prim.ByteReader = prim.ByteReader.new(src)
+    let .Some(width) = r.read_u32_le() else { return .None }
+    let .Some(height) = r.read_u32_le() else { return .None }
+    let .Some(flags) = r.read_u32_le() else { return .None }
+    let .Some(blen_u32) = r.read_u32_le() else { return .None }
+    let blen: u64 = blen_u32.to_u64()
+    if r.remaining() != blen {
+        return .None
+    }
+    .Some((width, height, flags, blen))
+}
+
+/// Decodes a `GpuV2.texture_upload_rgba8` request `(width, height, rgba, flags)` from `src`.
+pub fn decode_tex_upload_rgba8_req(src: [u8]) -> Option<(u32, u32, Vec<u8>, u32)> {
+    let .Some((width, height, flags, blen)) = decode_tex_upload_rgba8_hdr(src) else {
+        return .None
+    }
+    let start: u64 = TEX_UPLOAD_RGBA8_HDR_WIRE_BYTES
+    let rgba: Vec<u8> = copy_slice_to_vec(src[start..(start + blen)])
+    .Some((width, height, move rgba, flags))
+}
+
+/// Encodes a `GpuV2.terrain_region_submit` request (`8`-byte header + raw `batch_bytes`).
+pub fn encode_terrain_region_submit_req(pass_id: u8, batch_bytes: [u8]) -> Vec<u8> {
+    let blen: u64 = batch_bytes.len()
+    if blen > 0xFFFF_FFFFu64 {
+        return Vec.new<u8>()
+    }
+    let w: prim.ByteWriter = prim.ByteWriter.with_capacity(TERRAIN_REGION_SUBMIT_HDR_WIRE_BYTES + blen)
+    w.push_u8(pass_id)
+    w.push_u8(0u8)
+    w.push_u16_le(0u16)
+    w.push_u32_le(blen.to_u32())
+    w.push_bytes(batch_bytes)
+    w.into_vec()
+}
+
+/// Validates framing and decodes the `8`-byte header of a `GpuV2.terrain_region_submit` request
+/// as `(pass_id, byte_len)` without allocating.
+pub fn decode_terrain_region_submit_hdr(src: [u8]) -> Option<(u8, u64)> {
+    let r: prim.ByteReader = prim.ByteReader.new(src)
+    let .Some(pass_id) = r.read_u8() else { return .None }
+    let .Some(_p0) = r.read_u8() else { return .None }
+    let .Some(_p1) = r.read_u16_le() else { return .None }
+    let .Some(blen_u32) = r.read_u32_le() else { return .None }
+    let blen: u64 = blen_u32.to_u64()
+    if r.remaining() != blen {
+        return .None
+    }
+    .Some((pass_id, blen))
+}
+
+/// Decodes a `GpuV2.terrain_region_submit` request `(pass_id, batch_bytes)` from `src`.
+pub fn decode_terrain_region_submit_req(src: [u8]) -> Option<(u8, Vec<u8>)> {
+    let .Some((pass_id, blen)) = decode_terrain_region_submit_hdr(src) else {
+        return .None
+    }
+    let start: u64 = TERRAIN_REGION_SUBMIT_HDR_WIRE_BYTES
+    let body: Vec<u8> = copy_slice_to_vec(src[start..(start + blen)])
+    .Some((pass_id, move body))
+}
+
 /// Encodes a `GpuV2.line_draw` or `GpuV2.beam_draw` request (`u8 additive`, `3` pad, `u32 count`, `48`-byte records).
 pub fn encode_beam_batch_req(segments: [BeamSegment], additive: bool) -> Vec<u8> {
     let w: prim.ByteWriter = prim.ByteWriter.with_capacity(8u64 + segments.len() * wire.BEAM_SEGMENT_BYTES)
@@ -862,9 +942,22 @@ priv fn bmod_call_u32_list(ctx: VtableCallCtx, svc_id: u32, op: u32, mut out: [u
     bmod_decode_u32_list_slice(resp.view_of()[0u64..n], max_out, mut out)
 }
 
+// Poisons the 12-byte `(total: i64, copied: u32)` reply header with `0xFF` bytes before invoking
+// `VtableInvoker` so a truncated status-only (`SVC_ERR_OK = 0`) reply cannot leave a zero-filled
+// `copied = 0` that mimics a confirmed-absent `(-1, 0)` or empty `(0, 0)` header. Reliable payload
+// truncation detection still requires the invoker to return an explicit byte count (`>= 12`), as
+// the runtime loader does.
+priv fn bmod_poison_read_i64_hdr(mut buf: [u8]) {
+    if buf.len() >= 12u64 {
+        wire.put_i64_le(mut buf, 0u64, -1i64)
+        wire.put_u32_le(mut buf, 8u64, 0xFFFF_FFFFu32)
+    }
+}
+
 priv fn bmod_decode_read_i64_slice(
     src: [u8],
     mut out: [u8],
+    max_bytes: u64,
     fail_code: i64,
     oversized_zero_copy_limit: u64,
 ) -> i64 {
@@ -876,14 +969,19 @@ priv fn bmod_decode_read_i64_slice(
     let total_u: u64 = total.to_u64()
     let avail: u64 = src.len() - 12u64
     let c: u64 = copied_u32.to_u64()
-    let expected: u64 = if total_u < out.len() { total_u } else { out.len() }
-    if c > avail || c > expected {
+    // Enforce the oversized zero-copy contract before checking `expected` so malformed
+    // replies carrying a partial prefix above the limit are rejected without touching `out`.
+    if oversized_zero_copy_limit > 0u64 && total_u > oversized_zero_copy_limit {
+        return if c == 0u64 { total } else { fail_code }
+    }
+    let lim: u64 = if max_bytes < out.len() { max_bytes } else { out.len() }
+    if c > avail || c > lim {
         return fail_code
     }
-    if c < expected {
-        if oversized_zero_copy_limit > 0u64 && total_u > oversized_zero_copy_limit && c == 0u64 {
-            return total
-        }
+    // Validate prefix replies (`total_u > out.len()`) against the requested payload cap (`lim`),
+    // while keeping full reads (`total_u <= out.len()`) fail-closed when `total_u > lim`.
+    let expected: u64 = if total_u <= out.len() { total_u } else { lim }
+    if c != expected {
         return fail_code
     }
     if c > 0u64 {
@@ -934,12 +1032,14 @@ priv fn bmod_call_read_i64_bytes(
     let need: u64 = 12u64 + max_bytes
     if max_bytes <= 256u64 {
         let resp: [u8; 268] = [0u8; 268]
+        bmod_poison_read_i64_hdr(mut resp[0u64..12u64])
         let .Some(n) = bmod_call_fixed(ctx, svc_id, op, req, mut resp[0u64..need]) else { return fail_code }
-        return bmod_decode_read_i64_slice(resp[0u64..n], mut out, fail_code, 0u64)
+        return bmod_decode_read_i64_slice(resp[0u64..n], mut out, max_bytes, fail_code, 0u64)
     }
     let resp: Vec<u8> = Vec.filled<u8>(need, 0u8)
+    bmod_poison_read_i64_hdr(mut resp.view_of_mut())
     let .Some(n) = bmod_call_fixed(ctx, svc_id, op, req, mut resp.view_of_mut()) else { return fail_code }
-    bmod_decode_read_i64_slice(resp.view_of()[0u64..n], mut out, fail_code, 0u64)
+    bmod_decode_read_i64_slice(resp.view_of()[0u64..n], mut out, max_bytes, fail_code, 0u64)
 }
 
 priv fn bmod_encode_str_only(s: str) -> Vec<u8> {
@@ -1839,6 +1939,90 @@ pub layer BmodGpuLayer(ctx: VtableCallCtx): GpuV2 needs { VtableInvoker } {
         }
         bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_MESH_UNREGISTER, req)
     }
+    fn texture_upload_rgba8(width: u32, height: u32, rgba: [u8], flags: u32) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) {
+            return 0u32
+        }
+        if !tex_upload_rgba8_dims_ok(width, height, rgba.len()) {
+            return 0u32
+        }
+        let blen: u64 = rgba.len()
+        if blen <= 256u64 - TEX_UPLOAD_RGBA8_HDR_WIRE_BYTES {
+            let stack_req: [u8; 256] = [0u8; 256]
+            wire.put_u32_le(mut stack_req, 0u64, width)
+            wire.put_u32_le(mut stack_req, 4u64, height)
+            wire.put_u32_le(mut stack_req, 8u64, flags)
+            wire.put_u32_le(mut stack_req, 12u64, blen.to_u32())
+            let _w: u64 = copy_bytes_into(rgba, mut stack_req[TEX_UPLOAD_RGBA8_HDR_WIRE_BYTES..(TEX_UPLOAD_RGBA8_HDR_WIRE_BYTES + blen)])
+            return bmod_call_u32(
+                ctx,
+                abi_vtable.SVC_GPU,
+                OP_GPU_TEX_UPLOAD_RGBA8,
+                stack_req[0u64..(TEX_UPLOAD_RGBA8_HDR_WIRE_BYTES + blen)],
+            )
+        }
+        let req: Vec<u8> = encode_tex_upload_rgba8_req(width, height, rgba, flags)
+        bmod_call_u32(ctx, abi_vtable.SVC_GPU, OP_GPU_TEX_UPLOAD_RGBA8, req.view_of())
+    }
+    fn mesh_set_texture(mesh_id: u32, tex_id: u32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) {
+            return false
+        }
+        let req: [u8; 8] = [0u8; 8]
+        if !encode_mesh_set_tex_req(mut req, mesh_id, tex_id) {
+            return false
+        }
+        bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_MESH_BIND_TEX, req)
+    }
+    fn terrain_region_submit(pass_id: u8, batch_bytes: [u8]) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) {
+            return 0u32
+        }
+        if !terrain_region_submit_ok(pass_id, batch_bytes.len()) {
+            return 0u32
+        }
+        let blen: u64 = batch_bytes.len()
+        if blen <= 256u64 - TERRAIN_REGION_SUBMIT_HDR_WIRE_BYTES {
+            let stack_req: [u8; 256] = [0u8; 256]
+            stack_req[0u64] = pass_id
+            wire.put_u32_le(mut stack_req, 4u64, blen.to_u32())
+            let _w: u64 = copy_bytes_into(
+                batch_bytes,
+                mut stack_req[TERRAIN_REGION_SUBMIT_HDR_WIRE_BYTES..(TERRAIN_REGION_SUBMIT_HDR_WIRE_BYTES + blen)],
+            )
+            return bmod_call_u32(
+                ctx,
+                abi_vtable.SVC_GPU,
+                OP_GPU_TERRAIN_REGION_SUBMIT,
+                stack_req[0u64..(TERRAIN_REGION_SUBMIT_HDR_WIRE_BYTES + blen)],
+            )
+        }
+        let req: Vec<u8> = encode_terrain_region_submit_req(pass_id, batch_bytes)
+        bmod_call_u32(ctx, abi_vtable.SVC_GPU, OP_GPU_TERRAIN_REGION_SUBMIT, req.view_of())
+    }
+    fn terrain_host_pass(pass_id: u8) -> u32 {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) {
+            return 0u32
+        }
+        if pass_id > GPU_TERRAIN_MAX_PASS_ID {
+            return 0u32
+        }
+        let req: [u8; 4] = [0u8; 4]
+        if !encode_terrain_host_pass_req(mut req, pass_id) {
+            return 0u32
+        }
+        bmod_call_u32(ctx, abi_vtable.SVC_GPU, OP_GPU_TERRAIN_HOST_PASS, req)
+    }
+    fn texture_delete(tex_id: u32) -> bool {
+        if !bmod_can_call(ctx, abi_vtable.SVC_GPU) {
+            return false
+        }
+        let req: [u8; 4] = [0u8; 4]
+        if !encode_u32_resp(mut req, tex_id) {
+            return false
+        }
+        bmod_call_bool(ctx, abi_vtable.SVC_GPU, OP_GPU_TEX_DELETE, req)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2499,15 +2683,17 @@ pub layer BmodDataLayer(ctx: VtableCallCtx): DataV2 needs { VtableInvoker } {
         let need: u64 = 12u64 + max_bytes
         if max_bytes <= 256u64 {
             let resp: [u8; 268] = [0u8; 268]
+            bmod_poison_read_i64_hdr(mut resp[0u64..12u64])
             let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_DATA, OP_DATA_READ_CLOT_SECTION, req, mut resp[0u64..need]) else {
                 return -1i64
             }
-            return bmod_decode_read_i64_slice(resp[0u64..n], mut out, -1i64, max_payload)
+            return bmod_decode_read_i64_slice(resp[0u64..n], mut out, max_bytes, -1i64, max_payload)
         }
         let resp: Vec<u8> = Vec.filled<u8>(need, 0u8)
+        bmod_poison_read_i64_hdr(mut resp.view_of_mut())
         let .Some(n) = bmod_call_fixed(ctx, abi_vtable.SVC_DATA, OP_DATA_READ_CLOT_SECTION, req, mut resp.view_of_mut()) else {
             return -1i64
         }
-        bmod_decode_read_i64_slice(resp.view_of()[0u64..n], mut out, -1i64, max_payload)
+        bmod_decode_read_i64_slice(resp.view_of()[0u64..n], mut out, max_bytes, -1i64, max_payload)
     }
 }

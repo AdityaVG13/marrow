@@ -964,7 +964,7 @@ priv fn spb_steady_state_ops(mut bus: SimPortBus, src: PortEndpointKey, dst: Por
 
 test "sdk_v2_op_counts_and_cfg_pos_dim_port_bus_effects" {
     assert op_count_for_service(abi_vtable.SVC_CORE) == 18u32
-    assert op_count_for_service(abi_vtable.SVC_GPU) == 11u32
+    assert op_count_for_service(abi_vtable.SVC_GPU) == 16u32
     assert op_count_for_service(abi_vtable.SVC_WORLD_READ) == 14u32
     assert op_count_for_service(abi_vtable.SVC_WORLD_WRITE) == 19u32
     assert op_count_for_service(abi_vtable.SVC_DATA) == 5u32
@@ -974,7 +974,7 @@ test "sdk_v2_op_counts_and_cfg_pos_dim_port_bus_effects" {
         total_ops += op_count_for_service(svc)
         svc += 1u32
     }
-    assert total_ops == 121u32
+    assert total_ops == 126u32
     assert OP_CORE_CFG_GET_STR == 0x0009u32
     assert OP_CORE_STATE_HANDLE_GET == 0x000Au32
     assert OP_CORE_STATE_HANDLE_SET == 0x000Bu32
@@ -990,6 +990,12 @@ test "sdk_v2_op_counts_and_cfg_pos_dim_port_bus_effects" {
     assert std.mem.size_of<CombatEventInfo>() == 32u64
     assert OP_GPU_MESH_UPLOAD_V32 == 0x060Au32
     assert OP_GPU_MESH_UNREGISTER == 0x060Bu32
+    assert OP_GPU_TERRAIN_REGION_SUBMIT == 0x060Cu32
+    assert OP_GPU_TERRAIN_HOST_PASS == 0x060Du32
+    assert OP_GPU_TEX_DELETE == 0x060Eu32
+    assert OP_GPU_TEX_UPLOAD_RGBA8 == 0x060Fu32
+    assert OP_GPU_MESH_BIND_TEX == 0x0610u32
+    assert !op_is_valid(abi_vtable.SVC_GPU, 0x0611u32)
     assert OP_WR_PLAYER_POS == 0x070Cu32
     assert OP_WR_PLAYER_DIM == 0x070Du32
     assert OP_WR_PORT_QUERY_NEIGHBOR == 0x070Eu32
@@ -1623,4 +1629,166 @@ test "v38_sim_host_command_text_cancel_event_and_damage_out" {
     provide { SimHostV2(s) } {
         assert Core.command_text() == ""
     }
+}
+
+priv layer MinimalGpuV2Compat: GpuV2 {
+    fn mesh_register(_asset_hash: u64) -> u32 { 0u32 }
+    fn mesh_draw_instanced(_mesh_id: u32, _instances: [MeshInstance]) {}
+    fn bones_upload(_first_bone: u16, _mats_3x4: [f32]) -> bool { false }
+    fn particles_draw(_blend: u8, _instances_32b: [u8]) -> bool { false }
+    fn set_camera(_active: bool, _x: f64, _y: f64, _z: f64, _yaw: f32, _pitch: f32) {}
+    fn set_fov(_scale: f32) {}
+    fn tex_destroy(_tex_id: u32) -> bool { false }
+    fn line_draw(_segments: [BeamSegment], _additive: bool) {}
+    fn beam_draw(_segments: [BeamSegment], _additive: bool) {}
+    fn mesh_upload_v32(_asset_hash: u64, _verts_32b: [u8], _indices: [u32], _flags: u32) -> u32 { 0u32 }
+    fn mesh_unregister(_mesh_id: u32) -> bool { false }
+}
+
+priv fn v2t_demo_palette_atlas_rgba8() -> [u8; 32] {
+    [
+        0x1Du8, 0x18u8, 0x24u8, 0xFFu8,
+        0x2Fu8, 0x27u8, 0x3Bu8, 0xFFu8,
+        0xB5u8, 0x7Cu8, 0x1Cu8, 0xFFu8,
+        0xF3u8, 0xC4u8, 0x4Du8, 0xFFu8,
+        0xDCu8, 0x26u8, 0x26u8, 0xFFu8,
+        0xFFu8, 0x7Au8, 0x1Au8, 0xFFu8,
+        0xFFu8, 0xF2u8, 0xB2u8, 0xFFu8,
+        0x67u8, 0xE8u8, 0xF9u8, 0xFFu8,
+    ]
+}
+
+test "sdk_v2_gpu_tex_upload_bind_delete_terrain_and_default_compat" {
+    assert abi_vtable.VTABLE_BYTES == 152u64
+    assert std.mem.size_of<abi_vtable.MarrowServiceVtable>() == 152u64
+    assert wire.ABI_SCHEMA_HASH == 0xDDF9_4665_9267_068Cu64
+
+    let pal: [u8; 32] = v2t_demo_palette_atlas_rgba8()
+
+    // External mock GpuV2 layer without the 5 additive methods compiles and returns safe defaults.
+    provide { MinimalGpuV2Compat } {
+        assert GpuV2.texture_upload_rgba8(8u32, 1u32, pal, TEX_FLAG_NEAREST) == 0u32
+        assert !GpuV2.mesh_set_texture(1u32, 1u32)
+        assert GpuV2.terrain_region_submit(0u8, pal) == 0u32
+        assert GpuV2.terrain_host_pass(0u8) == 0u32
+        assert !GpuV2.texture_delete(1u32)
+    }
+
+    let s = sim_new()
+    defer sim_close(move s)
+
+    // Invalid upload dimensions and mismatched byte lengths are rejected cleanly.
+    provide { SimHostV2(s) } {
+        assert GpuV2.texture_upload_rgba8(0u32, 1u32, pal, 0u32) == 0u32
+        assert GpuV2.texture_upload_rgba8(1u32, 0u32, pal, 0u32) == 0u32
+        assert GpuV2.texture_upload_rgba8(2049u32, 1u32, pal, 0u32) == 0u32
+        assert GpuV2.texture_upload_rgba8(1u32, 2049u32, pal, 0u32) == 0u32
+        assert GpuV2.texture_upload_rgba8(0xFFFF_FFFFu32, 0xFFFF_FFFFu32, pal, 0u32) == 0u32
+        assert GpuV2.texture_upload_rgba8(8u32, 1u32, pal[0u64..31u64], 0u32) == 0u32
+        let extra: [u8; 33] = [0u8; 33]
+        assert GpuV2.texture_upload_rgba8(8u32, 1u32, extra, 0u32) == 0u32
+    }
+    assert sim_live_custom_tex_count(s) == 0u32
+
+    // 8x1 palette atlas upload, flag masking, mesh bind, detach, rebind, and delete round-trip.
+    let v32: [u8; 32] = [0x11u8; 32]
+    let i3: [u32; 3] = [0u32, 1u32, 2u32]
+    let (mid, tid): (u32, u32) = provide { SimHostV2(s) } {
+        let m: u32 = GpuV2.mesh_upload_v32(0xE11Bu64, v32, i3, 0u32)
+        let t: u32 = GpuV2.texture_upload_rgba8(8u32, 1u32, pal, TEX_FLAG_LINEAR | 0xFF00u32)
+        assert m != 0u32 && t != 0u32
+        assert !GpuV2.mesh_set_texture(0u32, t)
+        assert !GpuV2.mesh_set_texture(999u32, t)
+        assert !GpuV2.mesh_set_texture(m, 999u32)
+        assert GpuV2.mesh_set_texture(m, t)
+        (m, t)
+    }
+    assert sim_live_custom_tex_count(s) == 1u32
+    assert sim_mesh_texture(s, mid) == tid
+    let stored_ok: bool = std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        st.textures.len() == 1u64
+            && st.textures[0u64].id == tid
+            && st.textures[0u64].width == 8u32
+            && st.textures[0u64].height == 1u32
+            && st.textures[0u64].format == TEX_FMT_RGBA8
+            && st.textures[0u64].flags == TEX_FLAG_LINEAR
+            && std.slice.eq<u8>(st.textures[0u64].pixels.view_of(), pal)
+    })
+    assert stored_ok
+
+    // Detach back to default atlas (0), rebind, then delete (must detach mesh and decrement count).
+    provide { SimHostV2(s) } {
+        assert GpuV2.mesh_set_texture(mid, 0u32)
+    }
+    assert sim_mesh_texture(s, mid) == 0u32
+    provide { SimHostV2(s) } {
+        assert GpuV2.mesh_set_texture(mid, tid)
+        assert GpuV2.texture_delete(tid)
+        assert !GpuV2.texture_delete(tid)
+        assert !GpuV2.texture_delete(0u32)
+        assert !GpuV2.mesh_set_texture(mid, tid)
+    }
+    assert sim_mesh_texture(s, mid) == 0u32
+    assert sim_live_custom_tex_count(s) == 0u32
+
+    // mesh_unregister also clears attached texture entry.
+    provide { SimHostV2(s) } {
+        let t2: u32 = GpuV2.texture_upload_rgba8(8u32, 1u32, pal, TEX_FLAG_NEAREST)
+        assert GpuV2.mesh_set_texture(mid, t2)
+        assert GpuV2.mesh_unregister(mid)
+        assert GpuV2.texture_delete(t2)
+    }
+    assert sim_mesh_texture(s, mid) == 0u32
+    assert sim_live_custom_tex_count(s) == 0u32
+
+    // Enforce 256-texture live cap, then verify deleting one frees a slot.
+    let px1: [u8; 4] = [0xAAu8, 0xBBu8, 0xCCu8, 0xFFu8]
+    let ids: Vec<u32> = Vec.with_capacity<u32>(256u64)
+    provide { SimHostV2(s) } {
+        let k: u32 = 0u32
+        while k < GPU_TEX_MAX_LIVE {
+            let h: u32 = GpuV2.texture_upload_rgba8(1u32, 1u32, px1, 0u32)
+            assert h != 0u32
+            ids.push(h)
+            k += 1u32
+        }
+        assert GpuV2.texture_upload_rgba8(1u32, 1u32, px1, 0u32) == 0u32
+        assert GpuV2.texture_delete(ids[10u64])
+        let extra_id: u32 = GpuV2.texture_upload_rgba8(1u32, 1u32, px1, 0u32)
+        assert extra_id != 0u32
+        assert GpuV2.texture_delete(extra_id)
+        let di: u64 = 0u64
+        while di < ids.len() {
+            if di != 10u64 {
+                assert GpuV2.texture_delete(ids[di])
+            }
+            di += 1u64
+        }
+    }
+    assert sim_live_custom_tex_count(s) == 0u32
+
+    // terrain_host_pass inactive vs active (0..=4), terrain_region_submit, and frame advance clearing.
+    provide { SimHostV2(s) } {
+        assert GpuV2.terrain_host_pass(0u8) == 0u32
+        assert GpuV2.terrain_region_submit(0u8, []) == 0u32
+        assert GpuV2.terrain_region_submit(5u8, px1) == 0u32
+        assert GpuV2.terrain_region_submit(2u8, px1) == 1u32
+    }
+    assert sim_terrain_host_pass_mask(s) == 0u8
+    assert sim_terrain_region_submit_count(s) == 1u32
+    sim_set_terrain_host_pass_active(s, true)
+    provide { SimHostV2(s) } {
+        let p: u8 = 0u8
+        while p <= GPU_TERRAIN_MAX_PASS_ID {
+            assert GpuV2.terrain_host_pass(p) == 1u32
+            p += 1u8
+        }
+        assert GpuV2.terrain_host_pass(5u8) == 0u32
+    }
+    assert sim_terrain_host_pass_mask(s) == 0x1Fu8
+    assert sim_terrain_host_pass_calls(s) == 5u32
+    sim_advance_frame(s)
+    assert sim_terrain_host_pass_mask(s) == 0u8
+    assert sim_terrain_host_pass_calls(s) == 0u32
+    assert sim_terrain_region_submit_count(s) == 0u32
 }

@@ -748,7 +748,7 @@ test "vtable_dispatch_all_97_ops_and_capability_matrix" {
             assert mrt_svc_dispatch(svc, 0u64, slot, cross_op, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_UNKNOWN_OP
             svc += 1u32
         }
-        assert total_ops == 121u32
+        assert total_ops == 126u32
 
         // Sparse additive WorldWrite opcode OP_WW_SET_DAMAGE_OUT (0x0816); 0x0814..=0x0815 stay unassigned.
         let ww_bit: u64 = abi_vtable.svc_cap_bit(abi_vtable.SVC_WORLD_WRITE)
@@ -4713,5 +4713,358 @@ test "core_combat_info_dispatch_scoping_and_zero_alloc" {
         raw_write_f32(frame_addr + wire.HF_COMBAT_LOOT_IN_AMT, std.f32.INFINITY)
         let san: marrow.CombatEventInfo = loader_read_combat_info_from_frame(frame_addr)
         assert san.attacker_id == 77u64 && san.target_id == 888u64 && san.damage_in.to_bits() == 0.0f32.to_bits() && san.flags == 0x13u32
+    }
+}
+
+@derive(Copy)
+priv struct NestedCombatCapture {
+    priv seen_active: bool
+    priv seen_info: marrow.CombatEventInfo
+    priv calls: u32
+}
+
+priv layer NestedCombatDyn(
+    cap: std.sync.Shared<std.sync.Mutex<NestedCombatCapture>>,
+    slot: u32,
+): LoaderDyn needs { sys.SysC, RtC } {
+    fn load_slot(_slot: u32, _path_bytes: [u8], _shadow_bytes: [u8]) -> i32 { -1i32 }
+    fn call(_slot: u32, _op: u64, _a0: u64, _a1: u64, mut _trap_out: [u8]) -> i64 {
+        let bh: u64 = bridge_handle()
+        let active: bool = if bh != 0u64 {
+            let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+            let a: bool = b.in_combat_damage
+            std.hot.box_put<HostBridge>(bh, move b)
+            a
+        } else {
+            false
+        }
+        let empty: [u8; 0] = []
+        let out: [u8; 32] = [0u8; 32]
+        let rc: i32 = lt_raw_mrt_call(abi_vtable.SVC_CORE, slot, marrow.OP_CORE_COMBAT_INFO, empty, mut out)
+        let info: marrow.CombatEventInfo = if rc == 32i32 {
+            marrow.decode_combat_event_info(out) ?? marrow.combat_event_info_empty()
+        } else {
+            marrow.combat_event_info_empty()
+        }
+        std.sync.Shared.with_mutex<NestedCombatCapture, ()>(cap, |mut st: NestedCombatCapture| {
+            st.seen_active = active
+            st.seen_info = info
+            st.calls += 1u32
+        })
+        0i64
+    }
+    fn retire_slot(_slot: u32) {}
+}
+
+test "dispatch_hook_nested_combat_replaces_outer_hit_and_restores" {
+    provide { sys.SysC, RtC, std.sys.SystemClock } {
+        ensure_slots()
+        let bh: u64 = bridge_handle()
+        let prev_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let frame_b: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        defer RtC.mrt_free(frame_b)
+
+        let slot: u32 = BUILTIN_MOD_COUNT + 7u32
+        let hit_a: marrow.CombatEventInfo = marrow.CombatEventInfo {
+            attacker_id: 11u64,
+            target_id: 22u64,
+            weapon_hash: 0xAAAAu64,
+            damage_in: 5.5f32,
+            flags: 0x01u32,
+        }
+        let hit_b: marrow.CombatEventInfo = marrow.CombatEventInfo {
+            attacker_id: 33u64,
+            target_id: 44u64,
+            weapon_hash: 0xBBBBu64,
+            damage_in: 19.25f32,
+            flags: 0x07u32,
+        }
+        raw_write_u64(frame_b + wire.HF_COMBAT_LOOT_ACTOR, hit_b.attacker_id)
+        raw_write_u64(frame_b + wire.HF_COMBAT_LOOT_TARGET, hit_b.target_id)
+        raw_write_u64(frame_b + wire.HF_COMBAT_LOOT_HASH, hit_b.weapon_hash)
+        raw_write_f32(frame_b + wire.HF_COMBAT_LOOT_IN_AMT, hit_b.damage_in)
+        raw_write_u8(frame_b + wire.HF_COMBAT_LOOT_FLAGS, hit_b.flags.to_u8())
+
+        let nb: HostBridge = HostBridge.new()
+        nb.in_combat_damage = true
+        nb.current_combat_info = hit_a
+        std.hot.box_put<HostBridge>(bh, move nb)
+        defer {
+            let _drop_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+            std.hot.box_put<HostBridge>(bh, move prev_b)
+        }
+        RtC.mrt_slot_caps_set(slot, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE)
+        defer RtC.mrt_slot_caps_set(slot, 0u64, 0u32)
+
+        let ldr: BmodLoader = BmodLoader.new()
+        let su: u64 = slot.to_u64()
+        ldr.slots[su].active = true
+        ldr.slots[su].enabled = true
+        ldr.slots[su].dyn_slot = slot
+        ldr.slots[su].hooks_mask = wire.HOOK_COMBAT_DAMAGE | wire.HOOK_CLIENT_TICK
+        ldr.active_hooks_mask = wire.HOOK_COMBAT_DAMAGE | wire.HOOK_CLIENT_TICK
+
+        let cap = std.sync.Shared.new_mutex<NestedCombatCapture>(NestedCombatCapture {
+            seen_active: false,
+            seen_info: marrow.combat_event_info_empty(),
+            calls: 0u32,
+        })
+        defer std.sync.Shared.release_mutex<NestedCombatCapture>(move cap)
+
+        // Nested HOOK_COMBAT_DAMAGE with frame B installs B for the callback, then restores A.
+        provide { NestedCombatDyn(cap, slot) } {
+            let _rc: u32 = dispatch_hook_with_dyn(mut ldr, frame_b, wire.HOOK_COMBAT_DAMAGE)
+        }
+        let got_b: (bool, marrow.CombatEventInfo, u32) = std.sync.Shared.with_mutex<NestedCombatCapture, (bool, marrow.CombatEventInfo, u32)>(cap, |mut st: NestedCombatCapture| -> (bool, marrow.CombatEventInfo, u32) {
+            (st.seen_active, st.seen_info, st.calls)
+        })
+        assert got_b.0 && got_b.1 == hit_b && got_b.2 == 1u32
+        let b_after_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        assert b_after_b.in_combat_damage && b_after_b.current_combat_info == hit_a
+        std.hot.box_put<HostBridge>(bh, move b_after_b)
+
+        // Nested HOOK_COMBAT_DAMAGE with null frame clears active snapshot during callback, then restores A.
+        provide { NestedCombatDyn(cap, slot) } {
+            let _rc: u32 = dispatch_hook_with_dyn(mut ldr, 0u64, wire.HOOK_COMBAT_DAMAGE)
+        }
+        let got_null: (bool, marrow.CombatEventInfo, u32) = std.sync.Shared.with_mutex<NestedCombatCapture, (bool, marrow.CombatEventInfo, u32)>(cap, |mut st: NestedCombatCapture| -> (bool, marrow.CombatEventInfo, u32) {
+            (st.seen_active, st.seen_info, st.calls)
+        })
+        assert !got_null.0 && got_null.1 == marrow.combat_event_info_empty() && got_null.2 == 2u32
+        let b_after_null: HostBridge = std.hot.box_take<HostBridge>(bh)
+        assert b_after_null.in_combat_damage && b_after_null.current_combat_info == hit_a
+        std.hot.box_put<HostBridge>(bh, move b_after_null)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lt_zero_alloc_terrain_host_pass(
+    slot: u32,
+    in_ok: u64,
+    in_bad: u64,
+    out_addr: u64,
+    uh: u64,
+    bh: u64,
+) -> bool needs { sys.SysC } {
+    let caps: u64 = abi_vtable.SVC_BIT_GPU
+    let flags: u32 = BMOD_SLOT_FLAG_ACTIVE
+    let r_ok: i32 = svc_dispatch_with_handles(abi_vtable.SVC_GPU, caps, flags, 0u64, slot, marrow.OP_GPU_TERRAIN_HOST_PASS, in_ok, 4u32, out_addr, 4u32, uh, bh)
+    let r_bad: i32 = svc_dispatch_with_handles(abi_vtable.SVC_GPU, caps, flags, 0u64, slot, marrow.OP_GPU_TERRAIN_HOST_PASS, in_bad, 4u32, out_addr, 4u32, uh, bh)
+    r_ok == 4i32 && r_bad == 4i32
+}
+
+priv fn lt_demo_palette_rgba8() -> [u8; 32] {
+    [
+        0x1Du8, 0x18u8, 0x24u8, 0xFFu8,
+        0x2Fu8, 0x27u8, 0x3Bu8, 0xFFu8,
+        0xB5u8, 0x7Cu8, 0x1Cu8, 0xFFu8,
+        0xF3u8, 0xC4u8, 0x4Du8, 0xFFu8,
+        0xDCu8, 0x26u8, 0x26u8, 0xFFu8,
+        0xFFu8, 0x7Au8, 0x1Au8, 0xFFu8,
+        0xFFu8, 0xF2u8, 0xB2u8, 0xFFu8,
+        0x67u8, 0xE8u8, 0xF9u8, 0xFFu8,
+    ]
+}
+
+test "gpu_v2_custom_tex_and_terrain_dispatch_roundtrip_caps_and_zero_alloc" {
+    provide { sys.SysC, RtC } {
+        ensure_slots()
+        let bh: u64 = bridge_handle()
+        let uh: u64 = ui_handle()
+        let prev_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        std.hot.box_put<HostBridge>(bh, HostBridge.new())
+        defer {
+            let _drop_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+            std.hot.box_put<HostBridge>(bh, move prev_b)
+        }
+
+        let slot: u32 = BUILTIN_MOD_COUNT + 8u32
+        RtC.mrt_slot_caps_set(slot, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE)
+        defer RtC.mrt_slot_caps_set(slot, 0u64, 0u32)
+
+        assert svc_max_in_for_op(abi_vtable.SVC_GPU, marrow.OP_GPU_TEX_UPLOAD_RGBA8) == SVC_MAX_IN_BYTES + 16u32
+        assert svc_max_in_for_op(abi_vtable.SVC_GPU, marrow.OP_GPU_TERRAIN_REGION_SUBMIT) == SVC_MAX_IN_BYTES + 8u32
+        assert svc_validate_call(abi_vtable.SVC_GPU, marrow.OP_GPU_TEX_UPLOAD_RGBA8, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, slot, 0x1000u64, SVC_MAX_IN_BYTES + 16u32, 0x1000u64, 4u32) == abi_vtable.SVC_ERR_OK
+        assert svc_validate_call(abi_vtable.SVC_GPU, marrow.OP_GPU_TEX_UPLOAD_RGBA8, abi_vtable.SVC_BIT_GPU, BMOD_SLOT_FLAG_ACTIVE, slot, 0x1000u64, SVC_MAX_IN_BYTES + 17u32, 0x1000u64, 4u32) == abi_vtable.SVC_ERR_BAD_ARG
+
+        let seen: std.sync.Shared<std.sync.Mutex<Vec<u32>>> = std.sync.Shared.new_mutex<Vec<u32>>(Vec.new<u32>())
+        defer std.sync.Shared.release_mutex<Vec<u32>>(move seen)
+        let vctx: marrow.VtableCallCtx = marrow.VtableCallCtx {
+            vtable_addr: 0x1000_0000u64, host_ctx: 0u64, mod_slot: slot, granted_caps: abi_vtable.SVC_ALL_MASK,
+        }
+
+        let pal: [u8; 32] = lt_demo_palette_rgba8()
+        let v32: [u8; 32] = [0x33u8; 32]
+        let i3: [u32; 3] = [0u32, 1u32, 2u32]
+
+        // Raw invalid/overflow/truncated/too-small upload checks via mrt_svc_dispatch.
+        let out4: [u8; 4] = [0xFFu8; 4]
+        let out3: [u8; 3] = [0xFFu8; 3]
+        let empty: [u8; 0] = []
+        assert lt_raw_mrt_call(abi_vtable.SVC_GPU, slot, marrow.OP_GPU_TEX_UPLOAD_RGBA8, empty, mut out4) == abi_vtable.SVC_ERR_BAD_ARG
+        let ok_req: Vec<u8> = marrow.encode_tex_upload_rgba8_req(8u32, 1u32, pal, marrow.TEX_FLAG_NEAREST)
+        assert lt_raw_mrt_call(abi_vtable.SVC_GPU, slot, marrow.OP_GPU_TEX_UPLOAD_RGBA8, ok_req.view_of(), mut out3) == abi_vtable.SVC_ERR_TOO_SMALL
+        let bad0: Vec<u8> = marrow.encode_tex_upload_rgba8_req(0u32, 1u32, empty, 0u32)
+        assert lt_raw_mrt_call(abi_vtable.SVC_GPU, slot, marrow.OP_GPU_TEX_UPLOAD_RGBA8, bad0.view_of(), mut out4) == 4i32
+        assert marrow.decode_u32_resp(out4) == .Some(0u32)
+        let bad2049: Vec<u8> = marrow.encode_tex_upload_rgba8_req(2049u32, 1u32, pal, 0u32)
+        assert lt_raw_mrt_call(abi_vtable.SVC_GPU, slot, marrow.OP_GPU_TEX_UPLOAD_RGBA8, bad2049.view_of(), mut out4) == 4i32
+        assert marrow.decode_u32_resp(out4) == .Some(0u32)
+        let bad_ovf: Vec<u8> = marrow.encode_tex_upload_rgba8_req(0xFFFF_FFFFu32, 0xFFFF_FFFFu32, empty, 0u32)
+        assert lt_raw_mrt_call(abi_vtable.SVC_GPU, slot, marrow.OP_GPU_TEX_UPLOAD_RGBA8, bad_ovf.view_of(), mut out4) == 4i32
+        assert marrow.decode_u32_resp(out4) == .Some(0u32)
+        let bad_ovf2: Vec<u8> = marrow.encode_tex_upload_rgba8_req(65536u32, 65536u32, empty, 0u32)
+        assert lt_raw_mrt_call(abi_vtable.SVC_GPU, slot, marrow.OP_GPU_TEX_UPLOAD_RGBA8, bad_ovf2.view_of(), mut out4) == 4i32
+        assert marrow.decode_u32_resp(out4) == .Some(0u32)
+        let bad_trunc: Vec<u8> = marrow.encode_tex_upload_rgba8_req(8u32, 1u32, pal[0u64..31u64], 0u32)
+        assert lt_raw_mrt_call(abi_vtable.SVC_GPU, slot, marrow.OP_GPU_TEX_UPLOAD_RGBA8, bad_trunc.view_of(), mut out4) == 4i32
+        assert marrow.decode_u32_resp(out4) == .Some(0u32)
+
+        // Upload 8x1 palette atlas, bind to mesh, detach, rebind, and verify HostBridge queues + SimState.
+        let (mid, tid): (u32, u32) = provide { LiveMrtInvoker(seen) } {
+            provide { marrow.GpuV2 = marrow.BmodGpuLayer(vctx) } {
+                let m: u32 = marrow.GpuV2.mesh_upload_v32(0x4242u64, v32, i3, 0u32)
+                let t: u32 = marrow.GpuV2.texture_upload_rgba8(8u32, 1u32, pal, marrow.TEX_FLAG_REPEAT | 0xF00u32)
+                assert m == 1u32 && t == 1u32
+                assert !marrow.GpuV2.mesh_set_texture(0u32, t)
+                assert !marrow.GpuV2.mesh_set_texture(99u32, t)
+                assert !marrow.GpuV2.mesh_set_texture(m, 99u32)
+                assert marrow.GpuV2.mesh_set_texture(m, t)
+                (m, t)
+            }
+        }
+        let b1: HostBridge = std.hot.box_take<HostBridge>(bh)
+        assert b1.pending_tex_uploads.len() == 1u64
+        assert b1.pending_tex_uploads[0u64].tex_id == tid
+        assert b1.pending_tex_uploads[0u64].width == 8u32 && b1.pending_tex_uploads[0u64].height == 1u32
+        assert b1.pending_tex_uploads[0u64].flags == marrow.TEX_FLAG_REPEAT
+        assert std.slice.eq<u8>(b1.pending_tex_uploads[0u64].rgba.view_of(), pal)
+        assert b1.sim.textures.len() == 1u64 && std.slice.eq<u8>(b1.sim.textures[0u64].pixels.view_of(), pal)
+        assert b1.sim.custom_tex_ids.len() == 1u64
+        assert b1.pending_mesh_tex_binds.len() == 1u64 && b1.pending_mesh_tex_binds[0u64] == marrow.MeshTexBind { mesh_id: mid, tex_id: tid }
+        assert b1.sim.mesh_textures.len() == 1u64 && b1.sim.mesh_textures[0u64] == marrow.MeshTexBind { mesh_id: mid, tex_id: tid }
+        std.hot.box_put<HostBridge>(bh, move b1)
+
+        // Detach (0) coalesces pending bind in place; rebind then delete cleans upload, bind, and queues delete.
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.GpuV2 = marrow.BmodGpuLayer(vctx) } {
+                assert marrow.GpuV2.mesh_set_texture(mid, 0u32)
+            }
+        }
+        let b2: HostBridge = std.hot.box_take<HostBridge>(bh)
+        assert b2.pending_mesh_tex_binds.len() == 1u64 && b2.pending_mesh_tex_binds[0u64].tex_id == 0u32
+        assert b2.sim.mesh_textures.len() == 0u64
+        std.hot.box_put<HostBridge>(bh, move b2)
+
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.GpuV2 = marrow.BmodGpuLayer(vctx) } {
+                assert marrow.GpuV2.mesh_set_texture(mid, tid)
+                assert marrow.GpuV2.texture_delete(tid)
+                assert !marrow.GpuV2.texture_delete(tid)
+                assert !marrow.GpuV2.mesh_set_texture(mid, tid)
+            }
+        }
+        let b3: HostBridge = std.hot.box_take<HostBridge>(bh)
+        assert b3.pending_tex_uploads.len() == 0u64
+        assert b3.pending_tex_deletes.len() == 1u64 && b3.pending_tex_deletes[0u64] == tid
+        assert b3.pending_mesh_tex_binds.len() == 1u64 && b3.pending_mesh_tex_binds[0u64].tex_id == 0u32
+        assert b3.sim.textures.len() == 0u64 && b3.sim.custom_tex_ids.len() == 0u64 && b3.sim.mesh_textures.len() == 0u64
+        b3.pending_tex_deletes.clear()
+        b3.pending_mesh_tex_binds.clear()
+        std.hot.box_put<HostBridge>(bh, move b3)
+
+        // Enforce 256-texture live cap, delete one, confirm 257th then succeeds.
+        let px1: [u8; 4] = [1u8, 2u8, 3u8, 255u8]
+        let ids: Vec<u32> = Vec.with_capacity<u32>(256u64)
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.GpuV2 = marrow.BmodGpuLayer(vctx) } {
+                let k: u32 = 0u32
+                while k < marrow.GPU_TEX_MAX_LIVE {
+                    let h: u32 = marrow.GpuV2.texture_upload_rgba8(1u32, 1u32, px1, 0u32)
+                    assert h != 0u32
+                    ids.push(h)
+                    k += 1u32
+                }
+                assert marrow.GpuV2.texture_upload_rgba8(1u32, 1u32, px1, 0u32) == 0u32
+                assert marrow.GpuV2.texture_delete(ids[0u64])
+                let replacement: u32 = marrow.GpuV2.texture_upload_rgba8(1u32, 1u32, px1, 0u32)
+                assert replacement != 0u32
+                // Legacy tex_destroy on custom texture also cleans up custom tracking.
+                assert marrow.GpuV2.tex_destroy(replacement)
+                // mesh_unregister detaches attached texture and removes pending bind.
+                assert marrow.GpuV2.mesh_set_texture(mid, ids[1u64])
+                assert marrow.GpuV2.mesh_unregister(mid)
+            }
+        }
+        let b4: HostBridge = std.hot.box_take<HostBridge>(bh)
+        assert b4.sim.custom_tex_ids.len() == 255u64
+        assert b4.sim.mesh_textures.len() == 0u64
+        let bi_chk: u64 = 0u64
+        while bi_chk < b4.pending_mesh_tex_binds.len() {
+            assert b4.pending_mesh_tex_binds[bi_chk].mesh_id != mid
+            bi_chk += 1u64
+        }
+        std.hot.box_put<HostBridge>(bh, move b4)
+
+        // terrain_host_pass inactive -> active + zero-alloc raw dispatch check.
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.GpuV2 = marrow.BmodGpuLayer(vctx) } {
+                assert marrow.GpuV2.terrain_host_pass(0u8) == 0u32
+            }
+        }
+        let b5: HostBridge = std.hot.box_take<HostBridge>(bh)
+        assert b5.pending_terrain_host_pass_mask == 0u8
+        b5.terrain_host_pass_active = true
+        std.hot.box_put<HostBridge>(bh, move b5)
+
+        let p_ok: u64 = RtC.mrt_alloc_zero(4u64)
+        let p_bad: u64 = RtC.mrt_alloc_zero(4u64)
+        let p_out: u64 = RtC.mrt_alloc_zero(4u64)
+        defer RtC.mrt_free(p_ok)
+        defer RtC.mrt_free(p_bad)
+        defer RtC.mrt_free(p_out)
+        raw_write_u8(p_ok, 3u8)
+        raw_write_u8(p_bad, 5u8)
+        assert lt_zero_alloc_terrain_host_pass(slot, p_ok, p_bad, p_out, uh, bh)
+        let b6: HostBridge = std.hot.box_take<HostBridge>(bh)
+        assert b6.pending_terrain_host_pass_mask == (1u8 << 3u8)
+        assert b6.last_terrain_host_pass == 3u8
+        std.hot.box_put<HostBridge>(bh, move b6)
+
+        // terrain_region_submit valid + invalid + raw header checks.
+        let bad_tr_empty: Vec<u8> = marrow.encode_terrain_region_submit_req(0u8, empty)
+        assert lt_raw_mrt_call(abi_vtable.SVC_GPU, slot, marrow.OP_GPU_TERRAIN_REGION_SUBMIT, bad_tr_empty.view_of(), mut out4) == 4i32
+        assert marrow.decode_u32_resp(out4) == .Some(0u32)
+        let bad_tr_pass: Vec<u8> = marrow.encode_terrain_region_submit_req(5u8, px1)
+        assert lt_raw_mrt_call(abi_vtable.SVC_GPU, slot, marrow.OP_GPU_TERRAIN_REGION_SUBMIT, bad_tr_pass.view_of(), mut out4) == 4i32
+        assert marrow.decode_u32_resp(out4) == .Some(0u32)
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.GpuV2 = marrow.BmodGpuLayer(vctx) } {
+                assert marrow.GpuV2.terrain_region_submit(1u8, pal) == 1u32
+                let tk: u32 = 1u32
+                while tk < marrow.GPU_TERRAIN_REGION_MAX_PENDING {
+                    assert marrow.GpuV2.terrain_region_submit(0u8, px1) == 1u32
+                    tk += 1u32
+                }
+                assert marrow.GpuV2.terrain_region_submit(0u8, px1) == 0u32
+            }
+        }
+        let b7: HostBridge = std.hot.box_take<HostBridge>(bh)
+        assert b7.pending_terrain_regions.len() == marrow.GPU_TERRAIN_REGION_MAX_PENDING.to_u64()
+        assert b7.pending_terrain_regions[0u64].pass_id == 1u8
+        assert std.slice.eq<u8>(b7.pending_terrain_regions[0u64].batch_bytes.view_of(), pal)
+        std.hot.box_put<HostBridge>(bh, move b7)
+
+        // Capability denial when SVC_BIT_GPU is removed.
+        RtC.mrt_slot_caps_set(slot, abi_vtable.SVC_ALL_MASK & (~abi_vtable.SVC_BIT_GPU), BMOD_SLOT_FLAG_ACTIVE)
+        assert lt_raw_mrt_call(abi_vtable.SVC_GPU, slot, marrow.OP_GPU_TEX_UPLOAD_RGBA8, ok_req.view_of(), mut out4) == abi_vtable.SVC_ERR_DENIED
+        let bind_req: [u8; 8] = [0u8; 8]
+        assert marrow.encode_mesh_set_tex_req(mut bind_req, 1u32, 0u32)
+        let out1: [u8; 1] = [0u8; 1]
+        assert lt_raw_mrt_call(abi_vtable.SVC_GPU, slot, marrow.OP_GPU_MESH_BIND_TEX, bind_req, mut out1) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_GPU, slot, marrow.OP_GPU_TEX_DELETE, bind_req[0u64..4u64], mut out1) == abi_vtable.SVC_ERR_DENIED
+        let hp_req: [u8; 4] = [0u8; 4]
+        assert lt_raw_mrt_call(abi_vtable.SVC_GPU, slot, marrow.OP_GPU_TERRAIN_HOST_PASS, hp_req, mut out4) == abi_vtable.SVC_ERR_DENIED
+        assert lt_raw_mrt_call(abi_vtable.SVC_GPU, slot, marrow.OP_GPU_TERRAIN_REGION_SUBMIT, bad_tr_pass.view_of(), mut out4) == abi_vtable.SVC_ERR_DENIED
     }
 }

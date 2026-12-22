@@ -1206,15 +1206,12 @@ pub fn load_bmod_file(
     load_bmod_file_into(mut ldr, slot, path, frame_addr, allowed_caps, host_caps_mask, mc_code)
 }
 
-/// Dispatches `hook_bit` to every active, enabled, non-quarantined slot subscribed to it.
-///
-/// Records per-slot `last_us` timing and isolates trapping slots via `record_slot_trap`
-/// (quarantining after 3 traps in 60 seconds). Returns the bitwise OR of `wire.OUT_*` flags.
-pub fn dispatch_hook(
+// Shared implementation of `dispatch_hook` parameterized over `LoaderDyn` for unit tests.
+priv fn dispatch_hook_with_dyn(
     mut ldr: BmodLoader,
     frame_addr: u64,
     hook_bit: u64,
-) -> u32 needs { sys.SysC, std.sys.Clock, RtC } {
+) -> u32 needs { sys.SysC, std.sys.Clock, RtC, LoaderDyn } {
     if hook_bit == 0u64 || (ldr.active_hooks_mask & hook_bit) == 0u64 {
         return 0u32
     }
@@ -1227,11 +1224,9 @@ pub fn dispatch_hook(
         has_saved_combat = true
         prev_in_combat = b.in_combat_damage
         prev_combat_info = b.current_combat_info
-        if hook_bit == wire.HOOK_COMBAT_DAMAGE {
-            if !b.in_combat_damage && frame_addr != 0u64 {
-                b.in_combat_damage = true
-                b.current_combat_info = loader_read_combat_info_from_frame(frame_addr)
-            }
+        if hook_bit == wire.HOOK_COMBAT_DAMAGE && frame_addr != 0u64 {
+            b.in_combat_damage = true
+            b.current_combat_info = loader_read_combat_info_from_frame(frame_addr)
         } else {
             b.in_combat_damage = false
             b.current_combat_info = marrow.combat_event_info_empty()
@@ -1281,7 +1276,7 @@ pub fn dispatch_hook(
             let dslot: u32 = ldr.slots[i].dyn_slot
             trap_buf[0u64] = 0u8
             let t0: u64 = std.sys.Clock.now()
-            let rc: i64 = sys.SysC.msys_dyn_call(
+            let rc: i64 = LoaderDyn.call(
                 dslot,
                 wire.BMOD_OP_DISPATCH,
                 frame_addr,
@@ -1300,6 +1295,20 @@ pub fn dispatch_hook(
         i += 1u64
     }
     out_flags
+}
+
+/// Dispatches `hook_bit` to every active, enabled, non-quarantined slot subscribed to it.
+///
+/// Records per-slot `last_us` timing and isolates trapping slots via `record_slot_trap`
+/// (quarantining after 3 traps in 60 seconds). Returns the bitwise OR of `wire.OUT_*` flags.
+pub fn dispatch_hook(
+    mut ldr: BmodLoader,
+    frame_addr: u64,
+    hook_bit: u64,
+) -> u32 needs { sys.SysC, std.sys.Clock, RtC } {
+    provide { LiveLoaderDyn } {
+        dispatch_hook_with_dyn(mut ldr, frame_addr, hook_bit)
+    }
 }
 
 /// Retires every active dynamic `.bmod` slot and resets the 256-slot loader table.
@@ -1722,11 +1731,18 @@ pub fn required_cap_for_op(svc_id: u32, op: u32) -> u64 {
 }
 
 priv fn svc_max_in_for_op(svc_id: u32, op: u32) -> u32 {
-    if svc_id == abi_vtable.SVC_GPU && op == marrow.OP_GPU_MESH_UPLOAD_V32 {
-        SVC_MAX_MESH_IN_BYTES
-    } else {
-        SVC_MAX_IN_BYTES
+    if svc_id == abi_vtable.SVC_GPU {
+        if op == marrow.OP_GPU_MESH_UPLOAD_V32 {
+            return SVC_MAX_MESH_IN_BYTES
+        }
+        if op == marrow.OP_GPU_TEX_UPLOAD_RGBA8 {
+            return SVC_MAX_IN_BYTES + marrow.TEX_UPLOAD_RGBA8_HDR_WIRE_BYTES.to_u32()
+        }
+        if op == marrow.OP_GPU_TERRAIN_REGION_SUBMIT {
+            return SVC_MAX_IN_BYTES + marrow.TERRAIN_REGION_SUBMIT_HDR_WIRE_BYTES.to_u32()
+        }
     }
+    SVC_MAX_IN_BYTES
 }
 
 priv fn svc_read_in_stack(in_ptr: u64, in_len: u32, mut dst: [u8; 256]) -> u64 needs { sys.SysC } {
@@ -3426,6 +3442,9 @@ priv fn svc_dispatch_gpu(
             } else if ok {
                 let _dropped: Option<u32> = b.gpu_gl_textures.remove(tex_id)
             }
+            if ok && b.sim.custom_tex_ids.contains(tex_id) {
+                svc_gpu_cleanup_custom_tex(mut b, tex_id)
+            }
             ok
         } else {
             false
@@ -3469,10 +3488,245 @@ priv fn svc_dispatch_gpu(
         }
         let b: HostBridge = std.hot.box_take<HostBridge>(bh)
         let removed: bool = rt_mesh_unregister(mut b, mesh_id)
+        if removed {
+            svc_gpu_detach_mesh_tex(mut b, mesh_id)
+        }
         std.hot.box_put<HostBridge>(bh, move b)
         svc_reply_bool(out_ptr, out_cap, removed)
+    } else if op == marrow.OP_GPU_TEX_UPLOAD_RGBA8 {
+        let .Some((width, height, flags, blen)) = marrow.decode_tex_upload_rgba8_hdr(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if !marrow.tex_upload_rgba8_dims_ok(width, height, blen) {
+            return svc_reply_u32(out_ptr, out_cap, 0u32)
+        }
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let id: u32 = if b.sim.custom_tex_ids.len() >= marrow.GPU_TEX_MAX_LIVE.to_u64() || b.sim.next_tex_id == 0u32 {
+            0u32
+        } else {
+            let start: u64 = marrow.TEX_UPLOAD_RGBA8_HDR_WIRE_BYTES
+            let raw: [u8] = in_bytes[start..(start + blen)]
+            let sim_pixels: Vec<u8> = svc_copy_vec_from_slice(raw)
+            let gl_pixels: Vec<u8> = svc_copy_vec_from_slice(raw)
+            let norm_flags: u32 = flags & marrow.GPU_TEX_FLAG_MASK
+            let assigned: u32 = b.sim.next_tex_id
+            b.sim.next_tex_id = if assigned == 0xFFFF_FFFFu32 { 0u32 } else { assigned + 1u32 }
+            b.sim.textures.push(marrow.SimTexture {
+                id: assigned,
+                width: width,
+                height: height,
+                format: marrow.TEX_FMT_RGBA8,
+                flags: norm_flags,
+                pixels: move sim_pixels,
+                uploads: 1u32,
+            })
+            b.sim.custom_tex_ids.insert(assigned)
+            b.pending_tex_uploads.push(marrow.TexUploadRgba8 {
+                tex_id: assigned,
+                width: width,
+                height: height,
+                flags: norm_flags,
+                rgba: move gl_pixels,
+            })
+            assigned
+        }
+        std.hot.box_put<HostBridge>(bh, move b)
+        svc_reply_u32(out_ptr, out_cap, id)
+    } else if op == marrow.OP_GPU_MESH_BIND_TEX {
+        if in_bytes.len() != marrow.MESH_SET_TEX_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let .Some((mesh_id, tex_id)) = marrow.decode_mesh_set_tex_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let ok: bool = if svc_gpu_mesh_is_live(b.sim, mesh_id)
+            && (tex_id == 0u32 || (b.sim.custom_tex_ids.contains(tex_id) && rt_find_tex_idx(b.sim, tex_id).is_some()))
+        {
+            svc_gpu_set_sim_mesh_tex(mut b.sim, mesh_id, tex_id)
+            svc_gpu_queue_mesh_tex_bind(mut b, mesh_id, tex_id)
+            true
+        } else {
+            false
+        }
+        std.hot.box_put<HostBridge>(bh, move b)
+        svc_reply_bool(out_ptr, out_cap, ok)
+    } else if op == marrow.OP_GPU_TEX_DELETE {
+        if in_bytes.len() != 4u64 { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 1u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let .Some(tex_id) = marrow.decode_u32_resp(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let removed: bool = if tex_id != 0u32 && b.sim.custom_tex_ids.contains(tex_id) {
+            if rt_find_tex_idx(b.sim, tex_id) is .Some(idx) {
+                let ok: bool = try {
+                    let _old: marrow.SimTexture = b.sim.textures.swap_remove(idx)?
+                    true
+                } catch {
+                    std.NotFound { .. } => false,
+                }
+                if ok {
+                    svc_gpu_cleanup_custom_tex(mut b, tex_id)
+                }
+                ok
+            } else {
+                svc_gpu_cleanup_custom_tex(mut b, tex_id)
+                false
+            }
+        } else {
+            false
+        }
+        std.hot.box_put<HostBridge>(bh, move b)
+        svc_reply_bool(out_ptr, out_cap, removed)
+    } else if op == marrow.OP_GPU_TERRAIN_HOST_PASS {
+        if in_bytes.len() != marrow.TERRAIN_HOST_PASS_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        let .Some(pass_id) = marrow.decode_terrain_host_pass_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if pass_id > marrow.GPU_TERRAIN_MAX_PASS_ID {
+            return svc_reply_u32(out_ptr, out_cap, 0u32)
+        }
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let accepted: u32 = if b.terrain_host_pass_active {
+            b.pending_terrain_host_pass_mask = b.pending_terrain_host_pass_mask | (1u8 << pass_id)
+            b.last_terrain_host_pass = pass_id
+            1u32
+        } else {
+            0u32
+        }
+        std.hot.box_put<HostBridge>(bh, move b)
+        svc_reply_u32(out_ptr, out_cap, accepted)
+    } else if op == marrow.OP_GPU_TERRAIN_REGION_SUBMIT {
+        let .Some((pass_id, blen)) = marrow.decode_terrain_region_submit_hdr(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if out_cap < 4u32 { return abi_vtable.SVC_ERR_TOO_SMALL }
+        if !marrow.terrain_region_submit_ok(pass_id, blen) {
+            return svc_reply_u32(out_ptr, out_cap, 0u32)
+        }
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let accepted: u32 = if b.pending_terrain_regions.len() < marrow.GPU_TERRAIN_REGION_MAX_PENDING.to_u64() {
+            let start: u64 = marrow.TERRAIN_REGION_SUBMIT_HDR_WIRE_BYTES
+            let copied: Vec<u8> = svc_copy_vec_from_slice(in_bytes[start..(start + blen)])
+            b.pending_terrain_regions.push(marrow.TerrainRegionSubmit {
+                pass_id: pass_id,
+                batch_bytes: move copied,
+            })
+            1u32
+        } else {
+            0u32
+        }
+        std.hot.box_put<HostBridge>(bh, move b)
+        svc_reply_u32(out_ptr, out_cap, accepted)
     } else {
         abi_vtable.SVC_ERR_UNKNOWN_OP
+    }
+}
+
+priv fn svc_gpu_mesh_is_live(sim: marrow.SimState, mesh_id: u32) -> bool {
+    if mesh_id == 0u32 {
+        return false
+    }
+    let idx: u64 = (mesh_id - 1u32).to_u64()
+    idx < sim.mesh_hashes.len() && sim.mesh_hashes[idx] != 0u64
+}
+
+priv fn svc_gpu_set_sim_mesh_tex(mut sim: marrow.SimState, mesh_id: u32, tex_id: u32) {
+    let i: u64 = 0u64
+    while i < sim.mesh_textures.len() {
+        if sim.mesh_textures[i].mesh_id == mesh_id {
+            if tex_id == 0u32 {
+                let _: Option<marrow.MeshTexBind> = try {
+                    .Some(sim.mesh_textures.swap_remove(i)?)
+                } catch {
+                    std.NotFound { .. } => .None,
+                }
+            } else {
+                sim.mesh_textures[i].tex_id = tex_id
+            }
+            return
+        }
+        i += 1u64
+    }
+    if tex_id != 0u32 {
+        sim.mesh_textures.push(marrow.MeshTexBind { mesh_id: mesh_id, tex_id: tex_id })
+    }
+}
+
+priv fn svc_gpu_queue_mesh_tex_bind(mut b: HostBridge, mesh_id: u32, tex_id: u32) {
+    let i: u64 = 0u64
+    while i < b.pending_mesh_tex_binds.len() {
+        if b.pending_mesh_tex_binds[i].mesh_id == mesh_id {
+            b.pending_mesh_tex_binds[i].tex_id = tex_id
+            return
+        }
+        i += 1u64
+    }
+    b.pending_mesh_tex_binds.push(marrow.MeshTexBind { mesh_id: mesh_id, tex_id: tex_id })
+}
+
+priv fn svc_gpu_detach_mesh_tex(mut b: HostBridge, mesh_id: u32) {
+    svc_gpu_set_sim_mesh_tex(mut b.sim, mesh_id, 0u32)
+    let i: u64 = 0u64
+    while i < b.pending_mesh_tex_binds.len() {
+        if b.pending_mesh_tex_binds[i].mesh_id == mesh_id {
+            let _: Option<marrow.MeshTexBind> = try {
+                .Some(b.pending_mesh_tex_binds.swap_remove(i)?)
+            } catch {
+                std.NotFound { .. } => .None,
+            }
+            return
+        }
+        i += 1u64
+    }
+}
+
+priv fn svc_gpu_cleanup_custom_tex(mut b: HostBridge, tex_id: u32) {
+    let _ = b.sim.custom_tex_ids.remove(tex_id)
+    let ui: u64 = 0u64
+    while ui < b.pending_tex_uploads.len() {
+        if b.pending_tex_uploads[ui].tex_id == tex_id {
+            let _: Option<marrow.TexUploadRgba8> = try {
+                .Some(b.pending_tex_uploads.swap_remove(ui)?)
+            } catch {
+                std.NotFound { .. } => .None,
+            }
+            break
+        }
+        ui += 1u64
+    }
+    let si: u64 = 0u64
+    while si < b.sim.mesh_textures.len() {
+        if b.sim.mesh_textures[si].tex_id == tex_id {
+            let _: Option<marrow.MeshTexBind> = try {
+                .Some(b.sim.mesh_textures.swap_remove(si)?)
+            } catch {
+                std.NotFound { .. } => .None,
+            }
+        } else {
+            si += 1u64
+        }
+    }
+    let bi: u64 = 0u64
+    while bi < b.pending_mesh_tex_binds.len() {
+        if b.pending_mesh_tex_binds[bi].tex_id == tex_id {
+            b.pending_mesh_tex_binds[bi].tex_id = 0u32
+        }
+        bi += 1u64
+    }
+    let di: u64 = 0u64
+    let already: bool = false
+    while di < b.pending_tex_deletes.len() {
+        if b.pending_tex_deletes[di] == tex_id {
+            already = true
+            break
+        }
+        di += 1u64
+    }
+    if !already {
+        b.pending_tex_deletes.push(tex_id)
     }
 }
 

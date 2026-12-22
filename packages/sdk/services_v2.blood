@@ -434,7 +434,10 @@ pub shareable service Input {
 /// and asset existence probes.
 pub shareable service Assets {
     /// Reads an immutable pack asset identified by `path_hash` into `out`.
-    /// Copies `min(len, out.len())` bytes and returns total byte length, or `-1` if absent.
+    /// A single vtable reply carries at most `BMOD_MAX_RESP_BYTES - 12` payload bytes: prefix reads
+    /// (`total > out.len()`) copy up to that cap and return `total`, while full reads
+    /// (`total <= out.len()`) whose total exceeds the cap return `-1` without writing `out`.
+    /// Returns `-1` when absent or on read error.
     fn read_asset(path_hash: u64, mut out: [u8]) -> i64
     /// Copies localized UTF-8 text for `key_hash` into `out`, returning total byte length (`0` if absent).
     fn localize(key_hash: u64, mut out: [u8]) -> u32
@@ -548,6 +551,18 @@ pub shareable service UiV2 {
 pub const MESH_UPLOAD_MAX_VERT_BYTES: u64 = 16u64 * 1024u64 * 1024u64
 /// Maximum `u32` index count accepted by `GpuV2.mesh_upload_v32` (`16 MiB` of `u32` indices).
 pub const MESH_UPLOAD_MAX_INDICES: u64 = 4u64 * 1024u64 * 1024u64
+/// Maximum width or height in texels accepted by `GpuV2.texture_upload_rgba8` (`2048`).
+pub const GPU_TEX_MAX_DIM: u32 = 2048u32
+/// Maximum number of live custom RGBA8 textures accepted by `GpuV2.texture_upload_rgba8` (`256`).
+pub const GPU_TEX_MAX_LIVE: u32 = 256u32
+/// Canonical `TEX_FLAG_*` bitmask retained by `GpuV2.texture_upload_rgba8` (`LINEAR | REPEAT`).
+pub const GPU_TEX_FLAG_MASK: u32 = TEX_FLAG_LINEAR | TEX_FLAG_REPEAT
+/// Highest valid terrain render pass index accepted by `GpuV2.terrain_host_pass` and `GpuV2.terrain_region_submit` (`4`).
+pub const GPU_TERRAIN_MAX_PASS_ID: u8 = 4u8
+/// Maximum payload byte length accepted by `GpuV2.terrain_region_submit` (`16 MiB`).
+pub const GPU_TERRAIN_REGION_MAX_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+/// Maximum number of queued terrain region batches accepted before the host drains them (`256`).
+pub const GPU_TERRAIN_REGION_MAX_PENDING: u32 = 256u32
 
 /// Service `6` (`abi_vtable.SVC_GPU`): rendering, instanced meshes, skeletal bones,
 /// particles, camera overrides, textures, lines, and volumetric beams.
@@ -578,6 +593,26 @@ pub shareable service GpuV2 {
     fn mesh_upload_v32(asset_hash: u64, verts_32b: [u8], indices: [u32], flags: u32) -> u32
     /// Unregisters and frees a previously registered or uploaded `mesh_id`; returns `true` if removed.
     fn mesh_unregister(mesh_id: u32) -> bool
+    /// Uploads a custom tightly packed RGBA8 2D texture (`1..=GPU_TEX_MAX_DIM` on each axis,
+    /// `rgba.len() == width * height * 4`, up to `GPU_TEX_MAX_LIVE` live textures) and returns
+    /// its 1-based handle (`0` on invalid dimensions, overflow, cap exhaustion, or denial).
+    /// Sampling flags are masked to `GPU_TEX_FLAG_MASK`.
+    fn texture_upload_rgba8(_width: u32, _height: u32, _rgba: [u8], _flags: u32) -> u32 { 0u32 }
+    /// Attaches a live 1-based custom `tex_id` to a live `mesh_id`, or detaches back to the
+    /// default atlas when `tex_id == 0`. Returns `false` if `mesh_id` is not live or `tex_id`
+    /// is non-zero and not live.
+    fn mesh_set_texture(_mesh_id: u32, _tex_id: u32) -> bool { false }
+    /// Submits a packed terrain region batch payload (`1..=GPU_TERRAIN_REGION_MAX_BYTES`) for
+    /// `pass_id` (`0..=GPU_TERRAIN_MAX_PASS_ID`). Returns `1` when accepted or `0` on invalid
+    /// arguments, queue cap exhaustion, or denial.
+    fn terrain_region_submit(_pass_id: u8, _batch_bytes: [u8]) -> u32 { 0u32 }
+    /// Requests the host's canonical `VesselTerrainPipeline` render pass for `pass_id`
+    /// (`0..=GPU_TERRAIN_MAX_PASS_ID`). Returns `1` when accepted/active or `0` when inactive,
+    /// out of range, or denied.
+    fn terrain_host_pass(_pass_id: u8) -> u32 { 0u32 }
+    /// Deletes a live custom texture created by `texture_upload_rgba8` and detaches any meshes
+    /// referencing it; returns `true` if removed.
+    fn texture_delete(_tex_id: u32) -> bool { false }
 }
 
 /// Service `7` (`abi_vtable.SVC_WORLD_READ`): read-only dimension-aware world queries,
@@ -750,6 +785,9 @@ pub shareable service Save {
     fn save_blob(key: u64, data: [u8]) -> bool
     /// Reads the persisted mod save blob for `key` into `out`, returning total byte length on success,
     /// `-1` when confirmed absent by the host, or `<= -2` on read, transport, truncation, or capability error.
+    /// A single vtable reply carries at most `BMOD_MAX_RESP_BYTES - 12` payload bytes: prefix reads
+    /// (`total > out.len()`) copy up to that cap and return `total`, while full reads
+    /// (`total <= out.len()`) whose total exceeds the cap return `-2` without writing `out`.
     fn load_blob(key: u64, mut out: [u8]) -> i64
     /// Marks the active mod's persisted state dirty for inclusion in the next world save flush.
     fn mark_dirty()
@@ -774,8 +812,10 @@ pub shareable service DataV2 {
     /// Returns the canonical `xxh64("ns:path", 0)` hash registered for `(table_idx, def_id)`.
     fn canonical_hash(table_idx: u8, def_id: u32) -> Option<u64>
     /// Copies raw bytes of compiled `.clot` section `section_id` (`10` `MCNT` skipping `MTAG`,
-    /// `11` `MRC2`, `12` `MMDL`, `13` `MLOC2`) into `out`. Returns exact total byte length on hit
-    /// (passing an empty `out` acts as a sizing probe), `-1` on miss or unsupported `section_id`,
-    /// or `-2` when a tracked mapped `.clot` slot became stale.
+    /// `11` `MRC2`, `12` `MMDL`, `13` `MLOC2`) into `out`. A single vtable reply carries at most
+    /// `BMOD_MAX_CLOT_SECTION_RESP_BYTES - 12` (`32 MiB`) bytes; larger sections return the exact
+    /// total byte length with zero bytes copied. Returns exact total byte length on hit (passing
+    /// an empty `out` acts as a sizing probe), `-1` on miss, unsupported `section_id`, or malformed
+    /// reply, or `-2` when a tracked mapped `.clot` slot became stale.
     fn read_clot_section(section_id: u8, mut out: [u8]) -> i64
 }

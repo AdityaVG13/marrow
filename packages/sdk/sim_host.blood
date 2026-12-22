@@ -575,6 +575,37 @@ pub struct MeshUploadV32 {
     pub indices: Vec<u32>
 }
 
+/// Recorded custom RGBA8 2D texture upload emitted via `GpuV2.texture_upload_rgba8`.
+pub struct TexUploadRgba8 {
+    /// Assigned 1-based custom texture handle.
+    pub tex_id: u32
+    /// Texture width in texels (`1..=GPU_TEX_MAX_DIM`).
+    pub width: u32
+    /// Texture height in texels (`1..=GPU_TEX_MAX_DIM`).
+    pub height: u32
+    /// Normalized `TEX_FLAG_*` bitmask (`GPU_TEX_FLAG_MASK`).
+    pub flags: u32
+    /// Copied tightly packed RGBA8 pixel bytes (`width * height * 4`).
+    pub rgba: Vec<u8>
+}
+
+/// Recorded mesh-to-texture binding emitted via `GpuV2.mesh_set_texture`.
+@derive(Copy, Eq)
+pub struct MeshTexBind {
+    /// Target 1-based mesh handle.
+    pub mesh_id: u32
+    /// Attached 1-based custom texture handle, or `0` to detach back to the default atlas.
+    pub tex_id: u32
+}
+
+/// Recorded terrain region batch submission emitted via `GpuV2.terrain_region_submit`.
+pub struct TerrainRegionSubmit {
+    /// Target terrain render pass index (`0..=GPU_TERRAIN_MAX_PASS_ID`).
+    pub pass_id: u8
+    /// Copied opaque terrain region batch payload bytes.
+    pub batch_bytes: Vec<u8>
+}
+
 /// Recorded 3D beam/wireframe draw batch emitted via `Gpu.line_draw` or `GpuV2.beam_draw`.
 pub struct BeamDrawCall {
     /// Copied beam segment records.
@@ -1703,6 +1734,20 @@ pub struct SimState {
     pub damage_out: f32
     /// Active combat damage mailbox snapshot returned by `Core.combat_info`.
     pub current_combat_info: CombatEventInfo
+    /// Live 1-based texture handles created via `GpuV2.texture_upload_rgba8` (bounded by `GPU_TEX_MAX_LIVE`).
+    pub custom_tex_ids: Set<u32>
+    /// Retained non-zero per-mesh custom texture attachments set via `GpuV2.mesh_set_texture`.
+    pub mesh_textures: Vec<MeshTexBind>
+    /// Whether `GpuV2.terrain_host_pass` reports an active host terrain pipeline (`false` initially).
+    pub terrain_host_pass_active: bool
+    /// Bitmask of `pass_id` (`0..=4`) values accepted by `GpuV2.terrain_host_pass` this frame (cleared on `sim_advance_frame`).
+    pub terrain_host_pass_mask: u8
+    /// Count of accepted `GpuV2.terrain_host_pass` calls this frame (cleared on `sim_advance_frame`).
+    pub terrain_host_pass_calls: u32
+    /// Most recent `pass_id` accepted by `GpuV2.terrain_host_pass` this frame (`0xFF` when none; reset on `sim_advance_frame`).
+    pub last_terrain_host_pass: u8
+    /// Recorded terrain region batch submissions emitted via `GpuV2.terrain_region_submit` this frame (cleared on `sim_advance_frame`).
+    pub terrain_region_submits: Vec<TerrainRegionSubmit>
 }
 
 /// Creates a fresh `SimState` with clean defaults (`mc_version = 12101`, `dt = 1/60`,
@@ -1833,6 +1878,13 @@ pub fn SimState.new() -> SimState {
         event_cancelled: false
         damage_out: 0.0f32
         current_combat_info: combat_event_info_empty()
+        custom_tex_ids: Set.new<u32>()
+        mesh_textures: Vec.new<MeshTexBind>()
+        terrain_host_pass_active: false
+        terrain_host_pass_mask: 0u8
+        terrain_host_pass_calls: 0u32
+        last_terrain_host_pass: 0xFFu8
+        terrain_region_submits: Vec.new<TerrainRegionSubmit>()
     }
 }
 
@@ -2045,6 +2097,63 @@ priv fn find_tex_idx(st: SimState, tex_id: u32) -> Option<u64> {
         i += 1u64
     }
     .None
+}
+
+priv fn sim_mesh_is_live(st: SimState, mesh_id: u32) -> bool {
+    if mesh_id == 0u32 {
+        return false
+    }
+    let idx: u64 = (mesh_id - 1u32).to_u64()
+    idx < st.mesh_hashes.len() && st.mesh_hashes[idx] != 0u64
+}
+
+priv fn sim_detach_mesh_texture(mut st: SimState, mesh_id: u32) {
+    let i: u64 = 0u64
+    while i < st.mesh_textures.len() {
+        if st.mesh_textures[i].mesh_id == mesh_id {
+            let _: Option<MeshTexBind> = try {
+                .Some(st.mesh_textures.swap_remove(i)?)
+            } catch {
+                std.NotFound { .. } => .None,
+            }
+            return
+        }
+        i += 1u64
+    }
+}
+
+priv fn sim_detach_all_for_texture(mut st: SimState, tex_id: u32) {
+    if tex_id == 0u32 {
+        return
+    }
+    let i: u64 = 0u64
+    while i < st.mesh_textures.len() {
+        if st.mesh_textures[i].tex_id == tex_id {
+            let _: Option<MeshTexBind> = try {
+                .Some(st.mesh_textures.swap_remove(i)?)
+            } catch {
+                std.NotFound { .. } => .None,
+            }
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+priv fn sim_set_mesh_texture_entry(mut st: SimState, mesh_id: u32, tex_id: u32) {
+    if tex_id == 0u32 {
+        sim_detach_mesh_texture(mut st, mesh_id)
+        return
+    }
+    let i: u64 = 0u64
+    while i < st.mesh_textures.len() {
+        if st.mesh_textures[i].mesh_id == mesh_id {
+            st.mesh_textures[i].tex_id = tex_id
+            return
+        }
+        i += 1u64
+    }
+    st.mesh_textures.push(MeshTexBind { mesh_id, tex_id })
 }
 
 priv fn send_packet_locked(mut st: SimState, target: PacketTarget, channel: u64, payload: [u8]) -> bool {
@@ -3636,6 +3745,10 @@ pub fn sim_advance_frame(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
         st.bone_uploads.clear()
         st.particle_draws.clear()
         st.volumetric_beams.clear()
+        st.terrain_host_pass_mask = 0u8
+        st.terrain_host_pass_calls = 0u32
+        st.last_terrain_host_pass = 0xFFu8
+        st.terrain_region_submits.clear()
         st.mouse_captured = false
         st.scroll = 0.0f32
     })
