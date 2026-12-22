@@ -6767,6 +6767,11 @@ test "lia_cardclear_unwraps_wrapped_card_and_rejects_corrupt" {
                 assert out_f.match_meta && !out_f.allow_list
                 assert out_f.slots[0u64].key.bits == target_key.bits
                 let .Some(rem1_raw) = component.ComponentInternTable.lookup_by_id(st.meta, s1.remainder.meta_id) else { assert false; return }
+                let .Some(rem1_patch) = component.decode_patch(rem1_raw) else { assert false; return }
+                let .Some(rem1_dmg) = component.ComponentPatch.get_payload(rem1_patch, component.KEY_DAMAGE) else { assert false; return }
+                assert component.decode_i32_payload(rem1_dmg) == .Some(5i32)
+                let .Some(rem1_cd) = component.ComponentPatch.get_payload(rem1_patch, component.KEY_CUSTOM_DATA) else { assert false; return }
+                assert std.bytes.eq(rem1_cd, z_cd.view_of())
                 let .Some(rem1_wrap) = lhk_encode_host_safe_mcp1(rem1_raw) else { assert false; return }
                 assert component.ComponentInternTable.insert_with_id(mut st.meta, wrapped_s2_id, rem1_wrap.view_of())
                 lhk_release_live_state(handle, persisted, move st)
@@ -6790,6 +6795,11 @@ test "lia_cardclear_unwraps_wrapped_card_and_rejects_corrupt" {
             .Ready { handle, persisted, state } => {
                 let st: LaserLiveState = move state
                 let .Some(rem2_raw) = component.ComponentInternTable.lookup_by_id(st.meta, s2.remainder.meta_id) else { assert false; return }
+                let .Some(rem2_patch) = component.decode_patch(rem2_raw) else { assert false; return }
+                let .Some(rem2_dmg) = component.ComponentPatch.get_payload(rem2_patch, component.KEY_DAMAGE) else { assert false; return }
+                assert component.decode_i32_payload(rem2_dmg) == .Some(5i32)
+                let .Some(rem2_cd) = component.ComponentPatch.get_payload(rem2_patch, component.KEY_CUSTOM_DATA) else { assert false; return }
+                assert std.bytes.eq(rem2_cd, z_cd.view_of())
                 let .Some(rem2_wrap) = lhk_encode_host_safe_mcp1(rem2_raw) else { assert false; return }
                 assert component.ComponentInternTable.insert_with_id(mut st.meta, wrapped_s3_id, rem2_wrap.view_of())
                 lhk_release_live_state(handle, persisted, move st)
@@ -7073,4 +7083,370 @@ test "lia_custom_data_wrapper_inserts_in_utf8_order" {
     let .Some(rep_keys) = lia_nbt_top_level_keys(rep.view_of()) else { assert false; return }
     assert ci == 6u64 && rep_keys.len() == 2u64
     lia_assert_keys_eq(rep_keys.view_of(), [wkey, kz])
+}
+
+test "lia_shared_wrapper_cardclear_siblings_atomicity_and_nbt_canon" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let mrcp: Vec<u8> = build_laserio_recipe_mrcp_tagged()
+    marrow.sim_set_clot_section(sim, content.SECT_RECIPE_GRAPH.to_u8(), move mrcp)
+    provide { marrow.SimHostV2(sim) } {
+        reset_live_state()
+        on_init()
+    }
+
+    let c: CardConfig = CardConfig.new(CARD_ITEM)
+    c.mode = MODE_INSERT
+    c.channel = 4u8
+    c.overclockers = 2u8
+    let f: FilterDef = FilterDef.new(FILTER_BASIC)
+    f.match_meta = true
+    f.allow_list = false
+    let legacy_flt_ref: u32 = 18u32
+    let target_key: resource.ResourceKey = mod_item_resource_key(ITEM_LOGIC_CHIP, legacy_flt_ref)
+    f.slots[0u64] = FilterSlotEntry { key: target_key, amount: 1i64 }
+
+    let scratch: component.ComponentInternTable = component.ComponentInternTable.new()
+    let .Some(s_mid) = encode_card_component_inline(mut scratch, c, .Some(FilterDef.clone_def(f))) else { assert false; return }
+    let .Some(s_patch) = component.ComponentInternTable.lookup_patch(scratch, s_mid) else { assert false; return }
+    let .Some(card_pl_v) = component.ComponentPatch.get_payload(s_patch, COMP_KEY_CARD_DATA) else { assert false; return }
+    let card_pl: Vec<u8> = lhk_copy_bytes_vec(card_pl_v)
+    let .Some(flt_mid_s) = encode_filter_component(mut scratch, FilterDef.clone_def(f)) else { assert false; return }
+    let .Some(flt_raw_v) = component.ComponentInternTable.lookup_by_id(scratch, flt_mid_s) else { assert false; return }
+    let flt_raw: Vec<u8> = lhk_copy_bytes_vec(flt_raw_v)
+
+    // 1. Shared marrow_mcp1 wrapper interoperability and ownership checks.
+    let kz: [u8] = "z"
+    let ka: [u8] = "a"
+    let z_cd: Vec<u8> = lia_build_int_compound([kz])
+    let mixed: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut mixed, component.KEY_DAMAGE, component.encode_i32_payload(5i32).view_of())
+    component.ComponentPatch.set_key(mut mixed, component.KEY_CUSTOM_DATA, z_cd.view_of())
+    component.ComponentPatch.set_key(mut mixed, COMP_KEY_CARD_DATA, card_pl.view_of())
+    let .Some(mixed_raw) = component.encode_patch_checked(mixed) else { assert false; return }
+    let .Some(shared_wire) = component.wrap_host_custom_data_mcp1(mixed_raw.view_of()) else { assert false; return }
+    let .Some(sw_patch) = component.decode_patch(shared_wire.view_of()) else { assert false; return }
+    let .Some(sw_cd) = component.ComponentPatch.get_payload(sw_patch, component.KEY_CUSTOM_DATA) else { assert false; return }
+    let .Some(sw_keys) = lia_nbt_top_level_keys(sw_cd) else { assert false; return }
+    let skey: [u8] = "marrow_mcp1"
+    lia_assert_keys_eq(sw_keys.view_of(), [skey, kz])
+    assert lhk_is_laserio_owned_mcp1(shared_wire.view_of())
+    let .Some(shared_unw) = lhk_decode_host_mcp1_to_lio(shared_wire.view_of()) else { assert false; return }
+    assert std.bytes.eq(shared_unw.view_of(), mixed_raw.view_of())
+
+    // Foreign marrow_mcp1 wrapper (no laserio:* entries) is not claimed as LaserIO-owned.
+    let foreign_p: component.ComponentPatch = component.ComponentPatch.new()
+    let fe_b: [u8; 8] = [100u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    component.ComponentPatch.set_key(mut foreign_p, "enderio:energy", fe_b)
+    let .Some(foreign_raw) = component.encode_patch_checked(foreign_p) else { assert false; return }
+    let .Some(foreign_shared) = component.wrap_host_custom_data_mcp1(foreign_raw.view_of()) else { assert false; return }
+    assert !lhk_is_laserio_owned_mcp1(foreign_shared.view_of())
+    let .Some(foreign_rt) = lhk_decode_host_mcp1_to_lio(foreign_shared.view_of()) else { assert false; return }
+    assert std.bytes.eq(foreign_rt.view_of(), foreign_shared.view_of())
+
+    // Smuggled vanilla key inside marrow_mcp1 and duplicate wrapper keys fail closed.
+    let smug_in: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut smug_in, component.KEY_DAMAGE, component.encode_i32_payload(7i32).view_of())
+    let .Some(smug_in_raw) = component.encode_patch_checked(smug_in) else { assert false; return }
+    let smug_cd: std.bytes.Bytes = std.bytes.Bytes.new()
+    smug_cd.push_bytes([10u8, 0u8, 0u8])
+    lhk_push_nbt_byte_array_field(mut smug_cd, skey, smug_in_raw.view_of())
+    smug_cd.push_byte(0u8)
+    let smug_out: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut smug_out, component.KEY_CUSTOM_DATA, smug_cd.view_of())
+    let .Some(smug_raw) = component.encode_patch_checked(smug_out) else { assert false; return }
+    assert lhk_decode_host_mcp1_to_lio(smug_raw.view_of()).is_none()
+
+    let wkey: [u8] = "marrow_lio_mcp1"
+    let wrench_p: component.ComponentPatch = component.ComponentPatch.new()
+    let wrench_pl: [u8; 17] = [1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    component.ComponentPatch.set_key(mut wrench_p, COMP_KEY_WRENCH_BOUND, wrench_pl)
+    let .Some(wrench_raw) = component.encode_patch_checked(wrench_p) else { assert false; return }
+    let dual_cd: std.bytes.Bytes = std.bytes.Bytes.new()
+    dual_cd.push_bytes([10u8, 0u8, 0u8])
+    lhk_push_nbt_byte_array_field(mut dual_cd, wkey, wrench_raw.view_of())
+    lhk_push_nbt_byte_array_field(mut dual_cd, skey, wrench_raw.view_of())
+    dual_cd.push_byte(0u8)
+    let dual_out: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut dual_out, component.KEY_CUSTOM_DATA, dual_cd.view_of())
+    let .Some(dual_raw) = component.encode_patch_checked(dual_out) else { assert false; return }
+    assert lhk_decode_host_mcp1_to_lio(dual_raw.view_of()).is_none()
+
+    // 2. Wrong component inside legacy or shared wrapper is rejected by cardclear.
+    let .Some(flt_legacy_wrap) = lhk_encode_host_safe_mcp1(flt_raw.view_of()) else { assert false; return }
+    let .Some(flt_shared_wrap) = component.wrap_host_custom_data_mcp1(flt_raw.view_of()) else { assert false; return }
+    let .Some(wrench_legacy_wrap) = lhk_encode_host_safe_mcp1(wrench_raw.view_of()) else { assert false; return }
+
+    // Default card with only a filter plus sibling components removes card_data while keeping siblings.
+    let def_c: CardConfig = CardConfig.new(CARD_ITEM)
+    let .Some(def_mid) = encode_card_component_inline(mut scratch, def_c, .Some(FilterDef.clone_def(f))) else { assert false; return }
+    let .Some(def_patch) = component.ComponentInternTable.lookup_patch(scratch, def_mid) else { assert false; return }
+    let .Some(def_pl_v) = component.ComponentPatch.get_payload(def_patch, COMP_KEY_CARD_DATA) else { assert false; return }
+    let def_mixed: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut def_mixed, component.KEY_DAMAGE, component.encode_i32_payload(11i32).view_of())
+    component.ComponentPatch.set_key(mut def_mixed, component.KEY_CUSTOM_DATA, z_cd.view_of())
+    component.ComponentPatch.set_key(mut def_mixed, COMP_KEY_CARD_DATA, def_pl_v)
+    let .Some(def_mixed_raw) = component.encode_patch_checked(def_mixed) else { assert false; return }
+    let .Some(def_mixed_wrap) = component.wrap_host_custom_data_mcp1(def_mixed_raw.view_of()) else { assert false; return }
+
+    let .Some(def_plain_v) = component.ComponentInternTable.lookup_by_id(scratch, def_mid) else { assert false; return }
+    let def_plain_raw: Vec<u8> = lhk_copy_bytes_vec(def_plain_v)
+
+    let h_card_item: u64 = mod_item_hash(ITEM_CARD_ITEM)
+    let id_shared: u32 = 70u32
+    let id_flt_leg: u32 = 71u32
+    let id_flt_shr: u32 = 72u32
+    let id_wr_leg: u32 = 73u32
+    let id_def_mix: u32 = 74u32
+    let id_def_plain: u32 = 75u32
+    let id_direct_mix: u32 = 76u32
+    provide { marrow.SimHostV2(sim) } {
+        match lhk_acquire_live_state() {
+            .Ready { handle, persisted, state } => {
+                let st: LaserLiveState = move state
+                assert component.ComponentInternTable.insert_with_id(mut st.meta, id_shared, shared_wire.view_of())
+                assert component.ComponentInternTable.insert_with_id(mut st.meta, id_flt_leg, flt_legacy_wrap.view_of())
+                assert component.ComponentInternTable.insert_with_id(mut st.meta, id_flt_shr, flt_shared_wrap.view_of())
+                assert component.ComponentInternTable.insert_with_id(mut st.meta, id_wr_leg, wrench_legacy_wrap.view_of())
+                assert component.ComponentInternTable.insert_with_id(mut st.meta, id_def_mix, def_mixed_wrap.view_of())
+                assert component.ComponentInternTable.insert_with_id(mut st.meta, id_def_plain, def_plain_raw.view_of())
+                assert component.ComponentInternTable.insert_with_id(mut st.meta, id_direct_mix, mixed_raw.view_of())
+                lhk_release_live_state(handle, persisted, move st)
+            },
+            .Busy => { assert false; return },
+        }
+
+        // Reject wrapped standalone filter and wrench on an item card.
+        assert live_state_apply_cardclear(RECIPE_CARD_ITEM_NBTCLEAR, storage.SlotStack.new(h_card_item, 1i32, 1i32, id_flt_leg)).is_none()
+        assert live_state_apply_cardclear(RECIPE_CARD_ITEM_NBTCLEAR, storage.SlotStack.new(h_card_item, 1i32, 1i32, id_flt_shr)).is_none()
+        assert live_state_apply_cardclear(RECIPE_CARD_ITEM_NBTCLEAR, storage.SlotStack.new(h_card_item, 1i32, 1i32, id_wr_leg)).is_none()
+
+        // Shared-wrapped mixed card: stage 1 pops filter and keeps damage + custom_data.
+        let .Some(s1) = live_state_apply_cardclear(RECIPE_CARD_ITEM_NBTCLEAR, storage.SlotStack.new(h_card_item, 1i32, 1i32, id_shared)) else { assert false; return }
+        assert s1.stage == CARD_CLEAR_STAGE_FILTER
+        assert s1.output.item_hash == mod_item_hash(ITEM_FILTER_BASIC)
+        assert s1.remainder_card.overclockers == 2u8 && s1.remainder_card.channel == 4u8
+        let id_shared_s2: u32 = 77u32
+        match lhk_acquire_live_state() {
+            .Ready { handle, persisted, state } => {
+                let st: LaserLiveState = move state
+                let .Some(out_f) = decode_filter_component(st.meta, s1.output.meta_id, FILTER_BASIC) else { assert false; return }
+                assert out_f.slots[0u64].key.bits == target_key.bits
+                let .Some(r1_raw) = component.ComponentInternTable.lookup_by_id(st.meta, s1.remainder.meta_id) else { assert false; return }
+                let .Some(r1_p) = component.decode_patch(r1_raw) else { assert false; return }
+                let .Some(r1_d) = component.ComponentPatch.get_payload(r1_p, component.KEY_DAMAGE) else { assert false; return }
+                assert component.decode_i32_payload(r1_d) == .Some(5i32)
+                let .Some(r1_c) = component.ComponentPatch.get_payload(r1_p, component.KEY_CUSTOM_DATA) else { assert false; return }
+                assert std.bytes.eq(r1_c, z_cd.view_of())
+                let .Some(r1_sw) = component.wrap_host_custom_data_mcp1(r1_raw) else { assert false; return }
+                assert component.ComponentInternTable.insert_with_id(mut st.meta, id_shared_s2, r1_sw.view_of())
+                lhk_release_live_state(handle, persisted, move st)
+            },
+            .Busy => { assert false; return },
+        }
+
+        // Stage 2 pops overclockers and keeps damage + custom_data.
+        let .Some(s2) = live_state_apply_cardclear(RECIPE_CARD_ITEM_NBTCLEAR, storage.SlotStack.new(h_card_item, 1i32, 1i32, id_shared_s2)) else { assert false; return }
+        assert s2.stage == CARD_CLEAR_STAGE_OVERCLOCKERS && s2.output.count == 2i32
+        match lhk_acquire_live_state() {
+            .Ready { handle, persisted, state } => {
+                let st: LaserLiveState = move state
+                let .Some(r2_p) = component.ComponentInternTable.lookup_patch(st.meta, s2.remainder.meta_id) else { assert false; return }
+                let .Some(r2_d) = component.ComponentPatch.get_payload(r2_p, component.KEY_DAMAGE) else { assert false; return }
+                assert component.decode_i32_payload(r2_d) == .Some(5i32)
+                let .Some(r2_c) = component.ComponentPatch.get_payload(r2_p, component.KEY_CUSTOM_DATA) else { assert false; return }
+                assert std.bytes.eq(r2_c, z_cd.view_of())
+                lhk_release_live_state(handle, persisted, move st)
+            },
+            .Busy => { assert false; return },
+        }
+
+        // Default card with only a filter + sibling data drops card_data but keeps damage=11 and custom_data.
+        let .Some(sd) = live_state_apply_cardclear(RECIPE_CARD_ITEM_NBTCLEAR, storage.SlotStack.new(h_card_item, 1i32, 1i32, id_def_mix)) else { assert false; return }
+        assert sd.stage == CARD_CLEAR_STAGE_FILTER && sd.remainder.meta_id != component.META_ID_EMPTY
+        match lhk_acquire_live_state() {
+            .Ready { handle, persisted, state } => {
+                let st: LaserLiveState = move state
+                let .Some(rd_p) = component.ComponentInternTable.lookup_patch(st.meta, sd.remainder.meta_id) else { assert false; return }
+                assert !component.ComponentPatch.has_key(rd_p, COMP_KEY_CARD_DATA)
+                let .Some(rd_d) = component.ComponentPatch.get_payload(rd_p, component.KEY_DAMAGE) else { assert false; return }
+                assert component.decode_i32_payload(rd_d) == .Some(11i32)
+                let .Some(rd_c) = component.ComponentPatch.get_payload(rd_p, component.KEY_CUSTOM_DATA) else { assert false; return }
+                assert std.bytes.eq(rd_c, z_cd.view_of())
+                lhk_release_live_state(handle, persisted, move st)
+            },
+            .Busy => { assert false; return },
+        }
+
+        // Default card with only a filter and no siblings produces an empty remainder meta_id.
+        let .Some(sp) = live_state_apply_cardclear(RECIPE_CARD_ITEM_NBTCLEAR, storage.SlotStack.new(h_card_item, 1i32, 1i32, id_def_plain)) else { assert false; return }
+        assert sp.stage == CARD_CLEAR_STAGE_FILTER && sp.remainder.meta_id == component.META_ID_EMPTY
+
+        // Direct (unwrapped) mixed card also preserves sibling damage on stage 1.
+        let .Some(sdir) = live_state_apply_cardclear(RECIPE_CARD_ITEM_NBTCLEAR, storage.SlotStack.new(h_card_item, 1i32, 1i32, id_direct_mix)) else { assert false; return }
+        assert sdir.stage == CARD_CLEAR_STAGE_FILTER
+        match lhk_acquire_live_state() {
+            .Ready { handle, persisted, state } => {
+                let st: LaserLiveState = move state
+                let .Some(rdir_p) = component.ComponentInternTable.lookup_patch(st.meta, sdir.remainder.meta_id) else { assert false; return }
+                let .Some(rdir_d) = component.ComponentPatch.get_payload(rdir_p, component.KEY_DAMAGE) else { assert false; return }
+                assert component.decode_i32_payload(rdir_d) == .Some(5i32)
+                lhk_release_live_state(handle, persisted, move st)
+            },
+            .Busy => { assert false; return },
+        }
+
+        // 3. Atomic interning on cardclear: 1 free slot fails without leaking the filter entry.
+        let next_before: u32 = 0u32
+        match lhk_acquire_live_state() {
+            .Ready { handle, persisted, state } => {
+                let st: LaserLiveState = move state
+                st.meta = component.ComponentInternTable.with_limits(2u64, 1_048_576u64)
+                assert component.ComponentInternTable.insert_with_id(mut st.meta, id_shared, shared_wire.view_of())
+                next_before = st.next_mod_meta_id
+                lhk_release_live_state(handle, persisted, move st)
+            },
+            .Busy => { assert false; return },
+        }
+        assert live_state_apply_cardclear(RECIPE_CARD_ITEM_NBTCLEAR, storage.SlotStack.new(h_card_item, 1i32, 1i32, id_shared)).is_none()
+        match lhk_acquire_live_state() {
+            .Ready { handle, persisted, state } => {
+                let st: LaserLiveState = move state
+                assert component.ComponentInternTable.len(st.meta) == 1u64
+                assert component.ComponentInternTable.lookup_id_by_bytes(st.meta, flt_raw.view_of()).is_none()
+                assert st.next_mod_meta_id == next_before
+                // Pre-interned filter with 0 free slots: failure does not increment its refcount.
+                let flt_slot: u32 = LIO_BLOOD_META_ID_MIN + 9u32
+                assert component.ComponentInternTable.insert_with_id(mut st.meta, flt_slot, flt_raw.view_of())
+                lhk_release_live_state(handle, persisted, move st)
+            },
+            .Busy => { assert false; return },
+        }
+        assert live_state_apply_cardclear(RECIPE_CARD_ITEM_NBTCLEAR, storage.SlotStack.new(h_card_item, 1i32, 1i32, id_shared)).is_none()
+        match lhk_acquire_live_state() {
+            .Ready { handle, persisted, state } => {
+                let st: LaserLiveState = move state
+                assert component.ComponentInternTable.len(st.meta) == 2u64
+                assert component.ComponentInternTable.refcount(st.meta, LIO_BLOOD_META_ID_MIN + 9u32) == 1u32
+                // Byte budget sufficient for filter alone but not filter + remainder: no leak.
+                st.meta = component.ComponentInternTable.with_limits(16u64, shared_wire.len() + flt_raw.len())
+                assert component.ComponentInternTable.insert_with_id(mut st.meta, id_shared, shared_wire.view_of())
+                lhk_release_live_state(handle, persisted, move st)
+            },
+            .Busy => { assert false; return },
+        }
+        assert live_state_apply_cardclear(RECIPE_CARD_ITEM_NBTCLEAR, storage.SlotStack.new(h_card_item, 1i32, 1i32, id_shared)).is_none()
+        match lhk_acquire_live_state() {
+            .Ready { handle, persisted, state } => {
+                let st: LaserLiveState = move state
+                assert component.ComponentInternTable.len(st.meta) == 1u64
+                assert component.ComponentInternTable.lookup_id_by_bytes(st.meta, flt_raw.view_of()).is_none()
+                lhk_release_live_state(handle, persisted, move st)
+            },
+            .Busy => { assert false; return },
+        }
+
+        // 4. Migration unwraps marrow_mcp1 cards, moves into LaserIO's range, rewrites embedded
+        // filter meta_ids, and leaves foreign marrow_mcp1 entries untouched.
+        let foreign_id: u32 = 0x9000_0005u32
+        let legacy_card_id: u32 = 55u32
+        let leg_flt: FilterDef = FilterDef.new(FILTER_BASIC)
+        leg_flt.allow_list = false
+        let .Some(lf_m) = encode_filter_component(mut scratch, leg_flt) else { assert false; return }
+        let .Some(lf_raw) = component.ComponentInternTable.lookup_by_id(scratch, lf_m) else { assert false; return }
+        match lhk_acquire_live_state() {
+            .Ready { handle, persisted, state } => {
+                let st: LaserLiveState = move state
+                st.meta = component.ComponentInternTable.new_blood_range()
+                assert component.ComponentInternTable.insert_with_id(mut st.meta, legacy_flt_ref, lf_raw)
+                assert component.ComponentInternTable.insert_with_id(mut st.meta, legacy_card_id, shared_wire.view_of())
+                assert component.ComponentInternTable.insert_with_id(mut st.meta, foreign_id, foreign_shared.view_of())
+                st.dirty = true
+                lhk_release_live_state(handle, persisted, move st)
+            },
+            .Busy => { assert false; return },
+        }
+        on_world_save()
+        reset_live_state()
+        on_world_load()
+        assert !lia_live_load_failed()
+        match lhk_acquire_live_state() {
+            .Ready { handle, persisted, state } => {
+                let st: LaserLiveState = move state
+                assert !component.ComponentInternTable.contains(st.meta, legacy_flt_ref)
+                assert !component.ComponentInternTable.contains(st.meta, legacy_card_id)
+                let .Some(got_for) = component.ComponentInternTable.lookup_by_id(st.meta, foreign_id) else { assert false; return }
+                assert std.bytes.eq(got_for, foreign_shared.view_of())
+                let .Some(new_flt_id) = component.ComponentInternTable.lookup_id_by_bytes(st.meta, lf_raw) else { assert false; return }
+                assert new_flt_id >= LIO_BLOOD_META_ID_MIN && new_flt_id <= LIO_BLOOD_META_ID_MAX
+                let ids: Vec<u32> = component.ComponentInternTable.iter_ids_sorted(st.meta)
+                let found_rewritten: bool = false
+                let ii: u64 = 0u64
+                while ii < ids.len() {
+                    let mid: u32 = ids[ii]
+                    if mid >= LIO_BLOOD_META_ID_MIN && mid <= LIO_BLOOD_META_ID_MAX && mid != new_flt_id {
+                        let .Some(dec) = decode_card_component(st.meta, mid, CARD_ITEM) else { assert false; return }
+                        if dec.filter is .Some(df) {
+                            assert resource_key_meta_id(df.slots[0u64].key) == new_flt_id
+                            found_rewritten = true
+                        }
+                    }
+                    ii += 1u64
+                }
+                assert found_rewritten
+                lhk_release_live_state(handle, persisted, move st)
+            },
+            .Busy => { assert false; return },
+        }
+        reset_live_state()
+    }
+
+    // 5. Unsorted NBT siblings (root, nested compound, and supplementary UTF-8 order) canonicalize,
+    // while duplicate keys and colliding wrapper keys fail closed.
+    let uns_za: Vec<u8> = lia_build_int_compound([kz, ka])
+    let .Some(canon_za) = lhk_encode_custom_data_nbt(wrench_raw.view_of(), .Some(uns_za.view_of())) else { assert false; return }
+    let .Some(za_keys) = lia_nbt_top_level_keys(canon_za.view_of()) else { assert false; return }
+    lia_assert_keys_eq(za_keys.view_of(), [ka, wkey, kz])
+
+    let uns_nested: std.bytes.Bytes = std.bytes.Bytes.new()
+    uns_nested.push_bytes([10u8, 0u8, 0u8])
+    uns_nested.push_bytes([10u8, 0u8, 1u8, 0x6Eu8])
+    uns_nested.push_bytes([3u8, 0u8, 1u8, 0x7Au8, 0u8, 0u8, 0u8, 1u8])
+    uns_nested.push_bytes([3u8, 0u8, 1u8, 0x61u8, 0u8, 0u8, 0u8, 2u8])
+    uns_nested.push_byte(0u8)
+    uns_nested.push_bytes([3u8, 0u8, 1u8, 0x7Au8, 0u8, 0u8, 0u8, 3u8])
+    uns_nested.push_bytes([3u8, 0u8, 1u8, 0x61u8, 0u8, 0u8, 0u8, 4u8])
+    uns_nested.push_byte(0u8)
+    let .Some(canon_nested) = lhk_encode_custom_data_nbt(wrench_raw.view_of(), .Some(uns_nested.view_of())) else { assert false; return }
+    let kn: [u8] = "n"
+    let .Some(cn_keys) = lia_nbt_top_level_keys(canon_nested.view_of()) else { assert false; return }
+    lia_assert_keys_eq(cn_keys.view_of(), [ka, wkey, kn, kz])
+    // Sorted input produces the exact same bytes (idempotent canonical output).
+    let sorted_nested: std.bytes.Bytes = std.bytes.Bytes.new()
+    sorted_nested.push_bytes([10u8, 0u8, 0u8])
+    sorted_nested.push_bytes([3u8, 0u8, 1u8, 0x61u8, 0u8, 0u8, 0u8, 4u8])
+    sorted_nested.push_bytes([10u8, 0u8, 1u8, 0x6Eu8])
+    sorted_nested.push_bytes([3u8, 0u8, 1u8, 0x61u8, 0u8, 0u8, 0u8, 2u8])
+    sorted_nested.push_bytes([3u8, 0u8, 1u8, 0x7Au8, 0u8, 0u8, 0u8, 1u8])
+    sorted_nested.push_byte(0u8)
+    sorted_nested.push_bytes([3u8, 0u8, 1u8, 0x7Au8, 0u8, 0u8, 0u8, 3u8])
+    sorted_nested.push_byte(0u8)
+    let .Some(canon_sorted) = lhk_encode_custom_data_nbt(wrench_raw.view_of(), .Some(sorted_nested.view_of())) else { assert false; return }
+    assert std.bytes.eq(canon_nested.view_of(), canon_sorted.view_of())
+
+    // U+FFFF (0xEF 0xBF 0xBF) sorts before U+1F600 (6-byte CESU-8 0xED 0xA0 0xBD 0xED 0xB8 0x80).
+    let k_supp: [u8] = [0xEDu8, 0xA0u8, 0xBDu8, 0xEDu8, 0xB8u8, 0x80u8]
+    let k_ffff: [u8] = [0xEFu8, 0xBFu8, 0xBFu8]
+    let uns_uni: Vec<u8> = lia_build_int_compound([k_supp, k_ffff])
+    let .Some(canon_uni) = lhk_encode_custom_data_nbt(wrench_raw.view_of(), .Some(uns_uni.view_of())) else { assert false; return }
+    let .Some(uni_keys) = lia_nbt_top_level_keys(canon_uni.view_of()) else { assert false; return }
+    lia_assert_keys_eq(uni_keys.view_of(), [wkey, k_ffff, k_supp])
+
+    let dup_cd: Vec<u8> = lia_build_int_compound([ka, ka])
+    assert lhk_encode_custom_data_nbt(wrench_raw.view_of(), .Some(dup_cd.view_of())).is_none()
+    let has_shared_cd: std.bytes.Bytes = std.bytes.Bytes.new()
+    has_shared_cd.push_bytes([10u8, 0u8, 0u8])
+    lhk_push_nbt_byte_array_field(mut has_shared_cd, skey, wrench_raw.view_of())
+    has_shared_cd.push_byte(0u8)
+    assert lhk_encode_custom_data_nbt(wrench_raw.view_of(), .Some(has_shared_cd.view_of())).is_none()
 }

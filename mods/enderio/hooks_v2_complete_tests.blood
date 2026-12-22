@@ -3654,3 +3654,161 @@ test "hv2_custom_data_wrapper_utf8_order_and_partition_boundaries" {
     }
     provide { marrow.SimHostV2(s) } { on_shutdown() }
 }
+
+test "hv2_shared_wrapper_and_unsorted_custom_data_canonicalization" {
+    let fe_raw: Vec<u8> = hv2_make_fe_patch(100i64)
+    let .Some(fe_shared) = component.wrap_host_custom_data_mcp1(fe_raw.view_of()) else { assert false; return }
+    let .Some(fe_sp) = component.decode_patch(fe_shared.view_of()) else { assert false; return }
+    let .Some(fe_scd) = component.ComponentPatch.get_payload(fe_sp, component.KEY_CUSTOM_DATA) else { assert false; return }
+    let .Some(fe_skeys) = hv2_nbt_top_level_keys(fe_scd) else { assert false; return }
+    let skey: [u8] = "marrow_mcp1"
+    let wkey: [u8] = "marrow_eio_mcp1"
+    let ka: [u8] = "a"
+    let kz: [u8] = "z"
+    let kn: [u8] = "n"
+    hv2_assert_keys_eq(fe_skeys.view_of(), [skey])
+
+    assert eio_is_owned_mcp1(fe_shared.view_of())
+    let .Some(fe_unw) = eio_decode_host_mcp1(fe_shared.view_of()) else { assert false; return }
+    assert std.bytes.eq(fe_unw.view_of(), fe_raw.view_of())
+
+    let wt: component.ComponentInternTable = component.ComponentInternTable.new()
+    assert component.ComponentInternTable.insert_with_id(mut wt, EIO_BLOOD_META_ID_MIN, fe_shared.view_of())
+    assert eio_read_energy_meta(wt, EIO_BLOOD_META_ID_MIN) == 100i64
+    assert ehk_decode_energy_meta(wt, EIO_BLOOD_META_ID_MIN) == 100i64
+
+    // Foreign marrow_mcp1 wrapper (no Ender IO keys) is ignored and not claimed.
+    let lio_p: component.ComponentPatch = component.ComponentPatch.new()
+    let lio_pl: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+    component.ComponentPatch.set_key(mut lio_p, "laserio:wrench_bound", lio_pl)
+    let .Some(lio_raw) = component.encode_patch_checked(lio_p) else { assert false; return }
+    let .Some(lio_shared) = component.wrap_host_custom_data_mcp1(lio_raw.view_of()) else { assert false; return }
+    assert !eio_is_owned_mcp1(lio_shared.view_of())
+    let .Some(lio_rt) = eio_decode_host_mcp1(lio_shared.view_of()) else { assert false; return }
+    assert std.bytes.eq(lio_rt.view_of(), lio_shared.view_of())
+    assert component.ComponentInternTable.insert_with_id(mut wt, EIO_BLOOD_META_ID_MIN + 1u32, lio_shared.view_of())
+    assert eio_read_energy_meta(wt, EIO_BLOOD_META_ID_MIN + 1u32) == 0i64
+
+    // Smuggled vanilla key inside marrow_mcp1 and duplicate wrapper keys fail closed.
+    let smug_in: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut smug_in, component.KEY_DAMAGE, component.encode_i32_payload(5i32).view_of())
+    let .Some(smug_in_raw) = component.encode_patch_checked(smug_in) else { assert false; return }
+    let smug_cd: std.bytes.Bytes = std.bytes.Bytes.new()
+    smug_cd.push_bytes([10u8, 0u8, 0u8])
+    elh_push_nbt_byte_array_field(mut smug_cd, skey, smug_in_raw.view_of())
+    smug_cd.push_byte(0u8)
+    let smug_out: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut smug_out, component.KEY_CUSTOM_DATA, smug_cd.view_of())
+    let .Some(smug_raw) = component.encode_patch_checked(smug_out) else { assert false; return }
+    assert eio_decode_host_mcp1(smug_raw.view_of()).is_none()
+
+    let dual_cd: std.bytes.Bytes = std.bytes.Bytes.new()
+    dual_cd.push_bytes([10u8, 0u8, 0u8])
+    elh_push_nbt_byte_array_field(mut dual_cd, wkey, fe_raw.view_of())
+    elh_push_nbt_byte_array_field(mut dual_cd, skey, fe_raw.view_of())
+    dual_cd.push_byte(0u8)
+    let dual_out: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut dual_out, component.KEY_CUSTOM_DATA, dual_cd.view_of())
+    let .Some(dual_raw) = component.encode_patch_checked(dual_out) else { assert false; return }
+    assert eio_decode_host_mcp1(dual_raw.view_of()).is_none()
+
+    // Combining outer Ender IO energy with a foreign marrow_mcp1 wrapper keeps a single wrapper.
+    let .Some(lio_sp) = component.decode_patch(lio_shared.view_of()) else { assert false; return }
+    let .Some(lio_scd) = component.ComponentPatch.get_payload(lio_sp, component.KEY_CUSTOM_DATA) else { assert false; return }
+    let combo_p: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut combo_p, component.KEY_CUSTOM_DATA, lio_scd)
+    let fe_b: [u8; 8] = [100u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    component.ComponentPatch.set_key(mut combo_p, EIO_COMP_KEY_ENERGY, fe_b)
+    let .Some(combo_raw) = component.encode_patch_checked(combo_p) else { assert false; return }
+    let .Some(combo_wire) = eio_encode_host_safe_mcp1(combo_raw.view_of()) else { assert false; return }
+    let .Some(combo_unw) = component.unwrap_host_custom_data_mcp1(combo_wire.view_of()) else { assert false; return }
+    let .Some(combo_up) = component.decode_patch(combo_unw.view_of()) else { assert false; return }
+    assert component.ComponentPatch.has_key(combo_up, EIO_COMP_KEY_ENERGY)
+    assert component.ComponentPatch.has_key(combo_up, "laserio:wrench_bound")
+
+    // World reload migrates shared-wrapped Ender IO energy and leaves foreign shared wrapper untouched.
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    marrow.sim_set_active_mod_slot(s, HV2_SLOT_EIO)
+    provide { marrow.SimHostV2(s) } {
+        reset_eio_live_state()
+        on_init()
+    }
+    let h1: u64 = hv2_read_box_handle(s)
+    match std.hot.try_box_claim<EhkLiveBox>(h1) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            assert component.ComponentInternTable.insert_with_id(mut bv.live.host.components, 0x8000_0010u32, fe_shared.view_of())
+            assert component.ComponentInternTable.insert_with_id(mut bv.live.host.components, 0xA000_0010u32, lio_shared.view_of())
+            bv.live.dirty = true
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h1, move bv)
+        },
+        _ => { assert false; return },
+    }
+    provide { marrow.SimHostV2(s) } {
+        assert on_world_save()
+        reset_eio_live_state()
+        assert on_world_load()
+    }
+    let h2: u64 = hv2_read_box_handle(s)
+    match std.hot.try_box_claim<EhkLiveBox>(h2) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            assert !component.ComponentInternTable.contains(bv.live.host.components, 0x8000_0010u32)
+            let .Some(got_for) = component.ComponentInternTable.lookup_by_id(bv.live.host.components, 0xA000_0010u32) else { assert false; return }
+            assert std.bytes.eq(got_for, lio_shared.view_of())
+            let .Some(mig_id) = component.ComponentInternTable.lookup_id_by_bytes(bv.live.host.components, fe_raw.view_of()) else { assert false; return }
+            assert ehk_is_eio_blood_id(mig_id)
+            assert eio_read_energy_meta(bv.live.host.components, mig_id) == 100i64
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h2, move bv)
+        },
+        _ => { assert false; return },
+    }
+    provide { marrow.SimHostV2(s) } { on_shutdown() }
+
+    // Unsorted NBT siblings (root, nested compound, and supplementary UTF-8 order) canonicalize,
+    // while duplicate keys and colliding wrapper keys fail closed.
+    let uns_za: Vec<u8> = hv2_build_int_compound([kz, ka])
+    let .Some(canon_za) = elh_encode_custom_data_nbt(fe_raw.view_of(), .Some(uns_za.view_of())) else { assert false; return }
+    let .Some(za_keys) = hv2_nbt_top_level_keys(canon_za.view_of()) else { assert false; return }
+    hv2_assert_keys_eq(za_keys.view_of(), [ka, wkey, kz])
+
+    let uns_nested: std.bytes.Bytes = std.bytes.Bytes.new()
+    uns_nested.push_bytes([10u8, 0u8, 0u8])
+    uns_nested.push_bytes([10u8, 0u8, 1u8, 0x6Eu8])
+    uns_nested.push_bytes([3u8, 0u8, 1u8, 0x7Au8, 0u8, 0u8, 0u8, 1u8])
+    uns_nested.push_bytes([3u8, 0u8, 1u8, 0x61u8, 0u8, 0u8, 0u8, 2u8])
+    uns_nested.push_byte(0u8)
+    uns_nested.push_bytes([3u8, 0u8, 1u8, 0x7Au8, 0u8, 0u8, 0u8, 3u8])
+    uns_nested.push_bytes([3u8, 0u8, 1u8, 0x61u8, 0u8, 0u8, 0u8, 4u8])
+    uns_nested.push_byte(0u8)
+    let .Some(canon_nested) = elh_encode_custom_data_nbt(fe_raw.view_of(), .Some(uns_nested.view_of())) else { assert false; return }
+    let .Some(cn_keys) = hv2_nbt_top_level_keys(canon_nested.view_of()) else { assert false; return }
+    hv2_assert_keys_eq(cn_keys.view_of(), [ka, wkey, kn, kz])
+    let sorted_nested: std.bytes.Bytes = std.bytes.Bytes.new()
+    sorted_nested.push_bytes([10u8, 0u8, 0u8])
+    sorted_nested.push_bytes([3u8, 0u8, 1u8, 0x61u8, 0u8, 0u8, 0u8, 4u8])
+    sorted_nested.push_bytes([10u8, 0u8, 1u8, 0x6Eu8])
+    sorted_nested.push_bytes([3u8, 0u8, 1u8, 0x61u8, 0u8, 0u8, 0u8, 2u8])
+    sorted_nested.push_bytes([3u8, 0u8, 1u8, 0x7Au8, 0u8, 0u8, 0u8, 1u8])
+    sorted_nested.push_byte(0u8)
+    sorted_nested.push_bytes([3u8, 0u8, 1u8, 0x7Au8, 0u8, 0u8, 0u8, 3u8])
+    sorted_nested.push_byte(0u8)
+    let .Some(canon_sorted) = elh_encode_custom_data_nbt(fe_raw.view_of(), .Some(sorted_nested.view_of())) else { assert false; return }
+    assert std.bytes.eq(canon_nested.view_of(), canon_sorted.view_of())
+
+    let k_supp: [u8] = [0xEDu8, 0xA0u8, 0xBDu8, 0xEDu8, 0xB8u8, 0x80u8]
+    let k_ffff: [u8] = [0xEFu8, 0xBFu8, 0xBFu8]
+    let uns_uni: Vec<u8> = hv2_build_int_compound([k_supp, k_ffff])
+    let .Some(canon_uni) = elh_encode_custom_data_nbt(fe_raw.view_of(), .Some(uns_uni.view_of())) else { assert false; return }
+    let .Some(uni_keys) = hv2_nbt_top_level_keys(canon_uni.view_of()) else { assert false; return }
+    hv2_assert_keys_eq(uni_keys.view_of(), [wkey, k_ffff, k_supp])
+
+    let dup_cd: Vec<u8> = hv2_build_int_compound([ka, ka])
+    assert elh_encode_custom_data_nbt(fe_raw.view_of(), .Some(dup_cd.view_of())).is_none()
+    let has_shared_cd: std.bytes.Bytes = std.bytes.Bytes.new()
+    has_shared_cd.push_bytes([10u8, 0u8, 0u8])
+    elh_push_nbt_byte_array_field(mut has_shared_cd, skey, fe_raw.view_of())
+    has_shared_cd.push_byte(0u8)
+    assert elh_encode_custom_data_nbt(fe_raw.view_of(), .Some(has_shared_cd.view_of())).is_none()
+}
