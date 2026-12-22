@@ -73,6 +73,7 @@ public final class ShaderShadowPassDriverTest {
         testNativeShaderBridgeMixedFlagFiltering();
         testNativeShaderBridgePopulateUniformsFromHostFrame();
         testNativeShaderBridgePushUniformsGuardsAndAutoPopulate();
+        testNativeShaderBridgeReview8236Regressions();
         System.out.println("[ShaderShadowPassDriverTest] PASS (" + passed + " checks)");
     }
 
@@ -2245,6 +2246,231 @@ public final class ShaderShadowPassDriverTest {
                 rt.shutdown();
             }
             Files.deleteIfExists(tmp);
+        }
+    }
+
+    private static void testNativeShaderBridgeReview8236Regressions() throws IOException {
+        float[] projA = makePerspective(70.0f, 16.0f / 9.0f, 0.05f, 512.0f);
+        float[] projB = makePerspective(60.0f, 4.0f / 3.0f, 0.1f, 256.0f);
+        float[] projC = makePerspective(85.0f, 1.5f, 0.05f, 384.0f);
+        float[] customProj = makePerspective(45.0f, 1.0f, 0.2f, 128.0f);
+        float[] mvA = makeYawRotation(25.0f);
+        float[] mvB = makeYawRotation(115.0f);
+        float[] mvC = makeYawRotation(210.0f);
+
+        // 1. Float-representability guard in populateUniformsFromHostFrame (std140 narrowing overflow).
+        HeapRegion camHf = new HeapRegion(0L, (int) HostAbi.HF_VIRTUAL_TIME_NS + 16);
+        writeMat4(camHf, HostAbi.HF_GBUFFER_PROJ, projA);
+        writeMat4(camHf, HostAbi.HF_GBUFFER_MV, mvA);
+        camHf.putDouble(HostAbi.HF_CAM_POS, Double.MAX_VALUE);
+        camHf.putDouble(HostAbi.HF_CAM_POS + 8L, 12.5d);
+        camHf.putDouble(HostAbi.HF_CAM_POS + 16L, -Double.MAX_VALUE);
+        camHf.putDouble(HostAbi.HF_PREV_CAM_POS, Double.MAX_VALUE);
+        camHf.putDouble(HostAbi.HF_PREV_CAM_POS + 8L, 3.5e38d);
+        camHf.putDouble(HostAbi.HF_PREV_CAM_POS + 16L, -5.0d);
+        ShaderFrameUniforms camU = new ShaderFrameUniforms();
+        check(NativeShaderBridge.populateUniformsFromHostFrame(camHf, camU), "overflow cam populate succeeds");
+        checkNear(0.0d, camU.cameraPosition[0], 0.0d, "Double.MAX_VALUE camX -> 0");
+        checkNear(12.5d, camU.cameraPosition[1], 0.0d, "finite float-range camY preserved");
+        checkNear(0.0d, camU.cameraPosition[2], 0.0d, "-Double.MAX_VALUE camZ -> 0");
+        checkNear(0.0d, camU.previousCameraPosition[0], 0.0d, "overflow prevCamX -> sanitized camX (0)");
+        checkNear(12.5d, camU.previousCameraPosition[1], 0.0d, "overflow prevCamY -> sanitized camY (12.5)");
+        checkNear(-5.0d, camU.previousCameraPosition[2], 0.0d, "finite float-range prevCamZ preserved");
+
+        byte[] rawCam = new byte[NativeShaderBridge.MSFU_BYTES];
+        camU.serializeToLittleEndian(rawCam, 0);
+        int stdCamOff = ShaderFrameUniforms.OFF_STD_UBO + ShaderFrameUniforms.STD_OFF_CAMERA_POSITION;
+        int stdPrevOff = ShaderFrameUniforms.OFF_STD_UBO + ShaderFrameUniforms.STD_OFF_PREV_CAMERA_POSITION;
+        ByteBuffer rawCamBb = ByteBuffer.wrap(rawCam).order(ByteOrder.LITTLE_ENDIAN);
+        check(Float.isFinite(rawCamBb.getFloat(stdCamOff)) && rawCamBb.getFloat(stdCamOff) == 0.0f, "std140 camX == 0");
+        checkNear(12.5f, rawCamBb.getFloat(stdCamOff + 4), 0.0f, "std140 camY == 12.5");
+        check(Float.isFinite(rawCamBb.getFloat(stdCamOff + 8)) && rawCamBb.getFloat(stdCamOff + 8) == 0.0f, "std140 camZ == 0");
+        check(Float.isFinite(rawCamBb.getFloat(stdPrevOff)) && rawCamBb.getFloat(stdPrevOff) == 0.0f, "std140 prevCamX == 0");
+        checkNear(12.5f, rawCamBb.getFloat(stdPrevOff + 4), 0.0f, "std140 prevCamY == 12.5");
+        checkNear(-5.0f, rawCamBb.getFloat(stdPrevOff + 8), 0.0f, "std140 prevCamZ == -5.0");
+
+        // Large float-representable double retains full f64 precision in extended slot.
+        camHf.putDouble(HostAbi.HF_CAM_POS, 1000000.125d);
+        camHf.putDouble(HostAbi.HF_PREV_CAM_POS, 999999.875d);
+        check(NativeShaderBridge.populateUniformsFromHostFrame(camHf, camU), "large precise f64 populate");
+        checkNear(1000000.125d, camU.cameraPosition[0], 0.0d, "f64 camX precision preserved");
+        checkNear(999999.875d, camU.previousCameraPosition[0], 0.0d, "f64 prevCamX precision preserved");
+
+        // 2-arg pushUniforms also sanitizes std140 vectors when caller supplied Double.MAX_VALUE directly.
+        ShaderGbufferBridge directGb = new ShaderGbufferBridge(new FakeShadowGl());
+        directGb.setEnabled(true);
+        ShaderFrameUniforms directU = directGb.getUniforms();
+        directU.setGbufferProjection(projA);
+        directU.setGbufferModelView(mvA);
+        directU.setCameraPosition(Double.MAX_VALUE, 12.5d, -3.5e38d);
+        directU.previousCameraPosition[0] = -Double.MAX_VALUE;
+        directU.previousCameraPosition[1] = Double.MAX_VALUE;
+        directU.previousCameraPosition[2] = 2.0d;
+        MockBackend directBackend = new MockBackend();
+        NativeShaderBridge directNsb = new NativeShaderBridge();
+        check(directNsb.pushUniforms(directGb, directBackend), "direct push with overflow camera succeeds");
+        ByteBuffer directBb = ByteBuffer.wrap(NativeShaderBridge.decodeHex(directBackend.lastConfigVal))
+                .order(ByteOrder.LITTLE_ENDIAN);
+        check(Float.isFinite(directBb.getFloat(stdCamOff)) && directBb.getFloat(stdCamOff) == 0.0f, "direct std140 camX == 0");
+        checkNear(12.5f, directBb.getFloat(stdCamOff + 4), 0.0f, "direct std140 camY == 12.5");
+        check(Float.isFinite(directBb.getFloat(stdCamOff + 8)) && directBb.getFloat(stdCamOff + 8) == 0.0f, "direct std140 camZ == 0");
+        check(Float.isFinite(directBb.getFloat(stdPrevOff)) && directBb.getFloat(stdPrevOff) == 0.0f, "direct std140 prevCamX == 0");
+        checkNear(12.5f, directBb.getFloat(stdPrevOff + 4), 0.0f, "direct std140 prevCamY == 12.5");
+        checkNear(2.0f, directBb.getFloat(stdPrevOff + 8), 0.0f, "direct std140 prevCamZ == 2.0");
+
+        // 2. invalidateUniformCache and disable/re-enable retain auto-populate ownership for the same uniform object.
+        boolean prevClouds = MarrowBridge.suppressVanillaClouds;
+        Path tmp1 = Files.createTempDirectory("marrow-nsb-rev-1");
+        Path tmp2 = Files.createTempDirectory("marrow-nsb-rev-2");
+        HostCoreRuntime rt1 = null;
+        HostCoreRuntime rt2 = null;
+        try {
+            MockBackend b1 = new MockBackend();
+            rt1 = new HostCoreRuntime(b1, tmp1, HostAbi.MC_1_21_1, true, false, false);
+            rt1.setGbufferGlCallbacksForTest(new FakeShadowGl());
+            NativeShaderBridge nsb = new NativeShaderBridge(rt1.diagnostics());
+            nsb.setRequirePopulatedProjection(true);
+
+            int[] progs = new int[NativeShaderBridge.SHADER_STATE_STAGE_COUNT];
+            progs[ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN] = 104;
+            byte[] gbufPkt = new byte[NativeShaderBridge.SHADER_STATE_BYTES];
+            ShaderState.encode(true, NativeShaderBridge.FLAG_GBUFFERS, 1024, 10, 0, 0, progs, gbufPkt, 0);
+            check(nsb.syncShaderState(gbufPkt, rt1), "rt1 gbuffers enabled");
+
+            OffHeapRegion hf1 = rt1.hostFrame();
+            writeMat4(hf1, HostAbi.HF_GBUFFER_PROJ, projA);
+            writeMat4(hf1, HostAbi.HF_GBUFFER_MV, mvA);
+            check(nsb.pushUniforms(rt1), "auto-populate frame A");
+            ShaderFrameUniforms dec = new ShaderFrameUniforms();
+            dec.deserializeFromLittleEndian(NativeShaderBridge.decodeHex(b1.lastConfigVal), 0);
+            check(Arrays.equals(mvA, dec.gbufferModelView), "frame A mv uploaded");
+            check(Arrays.equals(projA, dec.gbufferProjection), "frame A proj uploaded");
+
+            // Invalidate sent bytes while unchanged -> re-uploads same bytes.
+            nsb.invalidateUniformCache();
+            int callsBeforeReplay = b1.setConfigCalls;
+            check(nsb.pushUniforms(rt1), "invalidateUniformCache forces replay of unchanged frame A");
+            checkEq(callsBeforeReplay + 1, b1.setConfigCalls, "replay incremented setConfigCalls");
+
+            // Invalidate sent bytes, write frame B -> refreshes to B instead of treating A as caller-owned.
+            nsb.invalidateUniformCache();
+            writeMat4(hf1, HostAbi.HF_GBUFFER_PROJ, projB);
+            writeMat4(hf1, HostAbi.HF_GBUFFER_MV, mvB);
+            check(nsb.pushUniforms(rt1), "push after invalidateUniformCache uploads B");
+            dec.deserializeFromLittleEndian(NativeShaderBridge.decodeHex(b1.lastConfigVal), 0);
+            check(Arrays.equals(mvB, dec.gbufferModelView), "frame B mv uploaded after invalidate");
+            check(Arrays.equals(projB, dec.gbufferProjection), "frame B proj uploaded after invalidate");
+
+            // Disable and re-enable shaders, write frame C -> refreshes to C.
+            b1.shaderStateResponse = null;
+            check(nsb.syncShaderState(rt1), "disable shaders");
+            check(!rt1.gbufferBridge().isEnabled(), "rt1 disabled");
+            check(nsb.syncShaderState(gbufPkt, rt1), "re-enable shaders");
+            writeMat4(hf1, HostAbi.HF_GBUFFER_PROJ, projC);
+            writeMat4(hf1, HostAbi.HF_GBUFFER_MV, mvC);
+            check(nsb.pushUniforms(rt1), "push after disable/re-enable uploads C");
+            dec.deserializeFromLittleEndian(NativeShaderBridge.decodeHex(b1.lastConfigVal), 0);
+            check(Arrays.equals(mvC, dec.gbufferModelView), "frame C mv uploaded after re-enable");
+            check(Arrays.equals(projC, dec.gbufferProjection), "frame C proj uploaded after re-enable");
+
+            // 3. Strict mode skips upload when auto-population fails after endFrame() (even though endFrame bumped counter/flags).
+            rt1.gbufferBridge().beginFrame();
+            rt1.gbufferBridge().endFrame();
+            hf1.putFloat(HostAbi.HF_GBUFFER_PROJ + 5L * 4L, Float.NaN);
+            int callsBeforeNan = b1.setConfigCalls;
+            long skipsBeforeNan = nsb.uniformSkipCount();
+            long diagBeforeNan = rt1.diagnostics().totalRecorded();
+            check(!nsb.pushUniforms(rt1), "strict mode skips NaN HostFrame after endFrame");
+            checkEq(callsBeforeNan, b1.setConfigCalls, "no stale packet sent on NaN HostFrame");
+            checkEq(skipsBeforeNan + 1L, nsb.uniformSkipCount(), "skip count incremented on NaN HostFrame");
+            long diagAfterNan1 = rt1.diagnostics().totalRecorded();
+            check(diagAfterNan1 == diagBeforeNan + 1L, "NaN HostFrame warning emitted once");
+            check(!nsb.pushUniforms(rt1), "repeat NaN HostFrame skipped");
+            checkEq(diagAfterNan1, rt1.diagnostics().totalRecorded(), "NaN HostFrame warning throttled");
+            check(Arrays.equals(projC, rt1.gbufferBridge().getUniforms().gbufferProjection), "local proj C retained");
+            check(Arrays.equals(mvC, rt1.gbufferBridge().getUniforms().gbufferModelView), "local mv C retained");
+
+            // Even after invalidateUniformCache, invalid HostFrame in strict mode still skips stale C.
+            nsb.invalidateUniformCache();
+            check(!nsb.pushUniforms(rt1), "strict mode skips stale C after invalidate + NaN HostFrame");
+            checkEq(callsBeforeNan, b1.setConfigCalls, "still no stale packet sent");
+
+            // Recovering HostFrame to frame B resumes auto-population and clears warning latch.
+            writeMat4(hf1, HostAbi.HF_GBUFFER_PROJ, projB);
+            writeMat4(hf1, HostAbi.HF_GBUFFER_MV, mvB);
+            check(nsb.pushUniforms(rt1), "valid frame B resumes upload after NaN streak");
+            dec.deserializeFromLittleEndian(NativeShaderBridge.decodeHex(b1.lastConfigVal), 0);
+            check(Arrays.equals(mvB, dec.gbufferModelView), "recovered mvB uploaded");
+            check(Arrays.equals(projB, dec.gbufferProjection), "recovered projB uploaded");
+
+            // 4. Explicit caller-supplied uniforms are preserved when HostFrame is NaN in strict mode.
+            ShaderFrameUniforms u1 = rt1.gbufferBridge().getUniforms();
+            u1.setGbufferProjection(customProj);
+            u1.worldTime = 4321;
+            hf1.putFloat(HostAbi.HF_GBUFFER_PROJ + 5L * 4L, Float.NaN);
+            rt1.gbufferBridge().beginFrame();
+            rt1.gbufferBridge().endFrame();
+            check(nsb.pushUniforms(rt1), "explicit caller-supplied proj pushed despite NaN HostFrame");
+            dec.deserializeFromLittleEndian(NativeShaderBridge.decodeHex(b1.lastConfigVal), 0);
+            check(Arrays.equals(customProj, dec.gbufferProjection), "explicit customProj preserved");
+            checkEq(4321, dec.worldTime, "explicit worldTime preserved");
+
+            // 5. Different ShaderFrameUniforms instance holding identical matrices is NOT treated as auto-populated.
+            writeMat4(hf1, HostAbi.HF_GBUFFER_PROJ, projC);
+            writeMat4(hf1, HostAbi.HF_GBUFFER_MV, mvC);
+            Arrays.fill(u1.gbufferProjection, 0.0f);
+            check(nsb.pushUniforms(rt1), "re-auto-populate u1 with C");
+
+            MockBackend b2 = new MockBackend();
+            rt2 = new HostCoreRuntime(b2, tmp2, HostAbi.MC_1_21_1, true, false, false);
+            rt2.setGbufferGlCallbacksForTest(new FakeShadowGl());
+            rt2.gbufferBridge().setEnabled(true);
+            ShaderFrameUniforms u2 = rt2.gbufferBridge().getUniforms();
+            u2.setGbufferProjection(projC);
+            u2.setGbufferModelView(mvC);
+            u2.worldTime = 7777;
+            writeMat4(rt2.hostFrame(), HostAbi.HF_GBUFFER_PROJ, projA);
+            writeMat4(rt2.hostFrame(), HostAbi.HF_GBUFFER_MV, mvA);
+            rt2.hostFrame().putLong(HostAbi.HF_WORLD_TIME_TICKS, 9999L);
+            check(nsb.pushUniforms(rt2), "push distinct uniform instance rt2");
+            dec.deserializeFromLittleEndian(NativeShaderBridge.decodeHex(b2.lastConfigVal), 0);
+            check(Arrays.equals(projC, dec.gbufferProjection), "distinct uniform instance u2 proj not overwritten");
+            check(Arrays.equals(mvC, dec.gbufferModelView), "distinct uniform instance u2 mv not overwritten");
+            checkEq(7777, dec.worldTime, "distinct uniform instance u2 worldTime preserved");
+
+            // 6. Frame turn yaw A -> yaw B: flushing matrices and calling syncShaderUniforms uploads yaw B.
+            rt1.init(0x5678L);
+            b1.shaderStateResponse = gbufPkt;
+            rt1.onFrameBegin(null);
+            rt1.onShaderFrameBegin(rt1.hostFrame().address());
+            rt1.renderFrameSync().setProjection(projA);
+            rt1.renderFrameSync().setModelView(mvA);
+            rt1.flushRenderToHostFrame();
+            rt1.syncShaderUniforms();
+            rt1.onShaderFrameEnd();
+
+            rt1.onFrameBegin(null);
+            rt1.onShaderFrameBegin(rt1.hostFrame().address());
+            rt1.renderFrameSync().setProjection(projA);
+            rt1.renderFrameSync().setModelView(mvB);
+            rt1.flushRenderToHostFrame();
+            rt1.syncShaderUniforms();
+            dec.deserializeFromLittleEndian(NativeShaderBridge.decodeHex(b1.lastConfigVal), 0);
+            check(Arrays.equals(mvB, dec.gbufferModelView), "MSFU after frame-B matrix flush carries mvB");
+            rt1.onWorldPost(null, null, null, HostAbi.MC_1_21_1);
+            dec.deserializeFromLittleEndian(NativeShaderBridge.decodeHex(b1.lastConfigVal), 0);
+            check(Arrays.equals(mvB, dec.gbufferModelView), "MSFU at world-post matches mvB");
+            rt1.onShaderFrameEnd();
+        } finally {
+            if (rt1 != null) {
+                rt1.shutdown();
+            }
+            if (rt2 != null) {
+                rt2.shutdown();
+            }
+            MarrowBridge.suppressVanillaClouds = prevClouds;
+            Files.deleteIfExists(tmp1);
+            Files.deleteIfExists(tmp2);
         }
     }
 

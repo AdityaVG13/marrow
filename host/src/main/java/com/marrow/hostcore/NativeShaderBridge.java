@@ -1,6 +1,7 @@
 package com.marrow.hostcore;
 
 import com.marrow.hostcore.ShaderGbufferBridge.ShaderFrameUniforms;
+import java.lang.ref.WeakReference;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.Arrays;
@@ -456,6 +457,7 @@ public final class NativeShaderBridge {
     private final HostFrameScratch hostFrameScratch = new HostFrameScratch();
     private final float[] lastAutoPopulatedMv = new float[16];
     private final float[] lastAutoPopulatedProj = new float[16];
+    private WeakReference<ShaderFrameUniforms> lastAutoPopulatedUniforms;
 
     private String configKey = CFG_SHADER_MSFU_HEX;
     private long queryKind = QUERY_SHADER_STATE;
@@ -467,6 +469,7 @@ public final class NativeShaderBridge {
     private boolean hasLastAutoPopulated;
     private boolean warnedInvalidMatrix;
     private boolean warnedIdentityProjection;
+    private boolean warnedAutoPopulateFailed;
     private boolean hasAppliedState;
     private long uniformPushCount;
     private long uniformSkipCount;
@@ -527,6 +530,7 @@ public final class NativeShaderBridge {
         this.requirePopulatedProjection = requirePopulatedProjection;
         if (!requirePopulatedProjection) {
             this.warnedIdentityProjection = false;
+            this.warnedAutoPopulateFailed = false;
         }
     }
 
@@ -539,12 +543,17 @@ public final class NativeShaderBridge {
         this.msfuSink = msfuSink;
     }
 
-    /** Forces the next enabled {@link #pushUniforms} call to transmit even if bytes are unchanged. */
+    /**
+     * Forces the next enabled {@link #pushUniforms} call to transmit even if bytes are unchanged.
+     * Retains the last auto-populated matrix tracking for the same {@link ShaderFrameUniforms}
+     * instance so disable/re-enable or cache invalidation continues refreshing from
+     * {@code HostFrame} until the caller modifies the matrices or calls {@link #reset()}.
+     */
     public void invalidateUniformCache() {
         this.hasLastSentMsfu = false;
-        this.hasLastAutoPopulated = false;
         this.warnedInvalidMatrix = false;
         this.warnedIdentityProjection = false;
+        this.warnedAutoPopulateFailed = false;
     }
 
     /** Clears the cached shader state so the next {@link #syncShaderState} re-evaluates cleanly. */
@@ -560,6 +569,7 @@ public final class NativeShaderBridge {
     /** Resets cached state, cached uniform snapshot, and off-heap scratch bindings (preserves config). */
     public void reset() {
         invalidateUniformCache();
+        clearLastAutoPopulated();
         invalidateStateCache();
         this.offHeapBackend = null;
         this.offHeapMsfu = null;
@@ -585,11 +595,17 @@ public final class NativeShaderBridge {
      * Packs {@code runtime.gbufferBridge().getUniforms()} into the reusable 992-byte {@code MSFU}
      * buffers and transfers it to {@code runtime.backend()} only when enabled.
      *
-     * <p>When {@code runtime.hostFrame()} carries a valid invertible non-identity projection and
-     * the bridge's uniforms are still unpopulated (or unchanged from the previous auto-population
-     * by this bridge), copies the current frame from {@code HostFrame} via
+     * <p>When {@code runtime.hostFrame()} is present and the bridge's uniforms are still
+     * unpopulated (or unchanged from the previous auto-population of the same
+     * {@link ShaderFrameUniforms} instance by this bridge), copies the current frame from
+     * {@code HostFrame} via
      * {@link #populateUniformsFromHostFrame(OffHeapRegion, ShaderFrameUniforms)} before packing so
-     * default identity matrices cannot overwrite valid native {@code HostFrame} transforms.
+     * default identity matrices cannot overwrite valid native {@code HostFrame} transforms. When
+     * {@link #isRequirePopulatedProjection()} is {@code true} and automatic population is selected
+     * but fails, skips the upload while retaining the previous local uniforms (explicit
+     * caller-supplied uniforms are unaffected). Callers should invoke this after capturing and
+     * flushing the current frame's world matrices into {@code HostFrame}, before the first
+     * consuming draw.
      */
     public boolean pushUniforms(HostCoreRuntime runtime) {
         if (runtime == null) {
@@ -607,12 +623,33 @@ public final class NativeShaderBridge {
         ShaderFrameUniforms uniforms = bridge.getUniforms();
         if (hf != null && shouldAutoPopulateFromHostFrame(uniforms)) {
             if (populateUniformsFromHostFrame(hf, uniforms, hostFrameScratch)) {
-                System.arraycopy(uniforms.gbufferModelView, 0, lastAutoPopulatedMv, 0, 16);
-                System.arraycopy(uniforms.gbufferProjection, 0, lastAutoPopulatedProj, 0, 16);
-                hasLastAutoPopulated = true;
+                recordLastAutoPopulated(uniforms);
+                warnedAutoPopulateFailed = false;
+            } else if (requirePopulatedProjection) {
+                uniformSkipCount++;
+                if (!warnedAutoPopulateFailed) {
+                    warnedAutoPopulateFailed = true;
+                    logWarn(diag, "SHADER_MSFU_HOST_FRAME_UNPOPULATED",
+                            "Skipped MSFU upload: HostFrame projection is missing or invalid while requirePopulatedProjection is enabled");
+                }
+                return false;
             }
         }
         return pushUniforms(bridge, backend);
+    }
+
+    private void recordLastAutoPopulated(ShaderFrameUniforms uniforms) {
+        if (lastAutoPopulatedUniforms == null || lastAutoPopulatedUniforms.get() != uniforms) {
+            lastAutoPopulatedUniforms = new WeakReference<ShaderFrameUniforms>(uniforms);
+        }
+        System.arraycopy(uniforms.gbufferModelView, 0, lastAutoPopulatedMv, 0, 16);
+        System.arraycopy(uniforms.gbufferProjection, 0, lastAutoPopulatedProj, 0, 16);
+        hasLastAutoPopulated = true;
+    }
+
+    private void clearLastAutoPopulated() {
+        this.hasLastAutoPopulated = false;
+        this.lastAutoPopulatedUniforms = null;
     }
 
     private boolean shouldAutoPopulateFromHostFrame(ShaderFrameUniforms uniforms) {
@@ -623,12 +660,16 @@ public final class NativeShaderBridge {
             return true;
         }
         if (hasLastAutoPopulated) {
-            if (Arrays.equals(uniforms.gbufferModelView, lastAutoPopulatedMv)
+            ShaderFrameUniforms owner = lastAutoPopulatedUniforms != null
+                    ? lastAutoPopulatedUniforms.get()
+                    : null;
+            if (owner == uniforms
+                    && Arrays.equals(uniforms.gbufferModelView, lastAutoPopulatedMv)
                     && Arrays.equals(uniforms.gbufferProjection, lastAutoPopulatedProj)) {
                 return true;
             }
-            // Caller explicitly updated matrices; stop overriding them from HostFrame.
-            hasLastAutoPopulated = false;
+            // Different uniform object or caller explicitly updated matrices; stop overriding from HostFrame.
+            clearLastAutoPopulated();
         }
         return false;
     }
@@ -680,6 +721,7 @@ public final class NativeShaderBridge {
         warnedIdentityProjection = false;
 
         uniforms.serializeToLittleEndian(scratchMsfu, 0);
+        sanitizeSerializedCameraVec3(scratchMsfu, uniforms);
         if (deduplicateUniforms && hasLastSentMsfu && Arrays.equals(scratchMsfu, lastSentMsfu)) {
             uniformSkipCount++;
             return false;
@@ -1253,16 +1295,16 @@ public final class NativeShaderBridge {
             dst.fogStart = renderDist * 0.75f;
         }
 
-        double camX = hf.getDouble(HostAbi.HF_CAM_POS);
-        double camY = hf.getDouble(HostAbi.HF_CAM_POS + 8L);
-        double camZ = hf.getDouble(HostAbi.HF_CAM_POS + 16L);
+        double camX = sanitizeCameraCoord(hf.getDouble(HostAbi.HF_CAM_POS), 0.0d);
+        double camY = sanitizeCameraCoord(hf.getDouble(HostAbi.HF_CAM_POS + 8L), 0.0d);
+        double camZ = sanitizeCameraCoord(hf.getDouble(HostAbi.HF_CAM_POS + 16L), 0.0d);
         dst.setCameraPosition(camX, camY, camZ);
-        double prevX = hf.getDouble(HostAbi.HF_PREV_CAM_POS);
-        double prevY = hf.getDouble(HostAbi.HF_PREV_CAM_POS + 8L);
-        double prevZ = hf.getDouble(HostAbi.HF_PREV_CAM_POS + 16L);
-        dst.previousCameraPosition[0] = Double.isFinite(prevX) ? prevX : dst.cameraPosition[0];
-        dst.previousCameraPosition[1] = Double.isFinite(prevY) ? prevY : dst.cameraPosition[1];
-        dst.previousCameraPosition[2] = Double.isFinite(prevZ) ? prevZ : dst.cameraPosition[2];
+        double prevX = sanitizeCameraCoord(hf.getDouble(HostAbi.HF_PREV_CAM_POS), dst.cameraPosition[0]);
+        double prevY = sanitizeCameraCoord(hf.getDouble(HostAbi.HF_PREV_CAM_POS + 8L), dst.cameraPosition[1]);
+        double prevZ = sanitizeCameraCoord(hf.getDouble(HostAbi.HF_PREV_CAM_POS + 16L), dst.cameraPosition[2]);
+        dst.previousCameraPosition[0] = prevX;
+        dst.previousCameraPosition[1] = prevY;
+        dst.previousCameraPosition[2] = prevZ;
 
         long ticks = hf.getLong(HostAbi.HF_WORLD_TIME_TICKS);
         long dayRem = ((ticks % TICKS_PER_DAY) + TICKS_PER_DAY) % TICKS_PER_DAY;
@@ -1418,6 +1460,43 @@ public final class NativeShaderBridge {
             return 0;
         }
         return v >= MAX_EYE_LIGHT ? MAX_EYE_LIGHT : v;
+    }
+
+    private static boolean isFloatRepresentable(double v) {
+        return Double.isFinite(v) && Float.isFinite((float) v);
+    }
+
+    private static double sanitizeCameraCoord(double v, double fallback) {
+        return isFloatRepresentable(v) ? v : fallback;
+    }
+
+    private static void sanitizeSerializedCameraVec3(byte[] msfu, ShaderFrameUniforms uniforms) {
+        int stdCamOff = ShaderFrameUniforms.OFF_STD_UBO + ShaderFrameUniforms.STD_OFF_CAMERA_POSITION;
+        int stdPrevOff = ShaderFrameUniforms.OFF_STD_UBO + ShaderFrameUniforms.STD_OFF_PREV_CAMERA_POSITION;
+        for (int i = 0; i < 3; i++) {
+            double rawCur = uniforms.cameraPosition[i];
+            double rawPrev = uniforms.previousCameraPosition[i];
+            boolean curOk = isFloatRepresentable(rawCur);
+            boolean prevOk = isFloatRepresentable(rawPrev);
+            if (!curOk || !prevOk) {
+                double safeCur = curOk ? rawCur : 0.0d;
+                double safePrev = prevOk ? rawPrev : safeCur;
+                if (!curOk) {
+                    putFloatLe(msfu, stdCamOff + i * 4, (float) safeCur);
+                }
+                if (!prevOk) {
+                    putFloatLe(msfu, stdPrevOff + i * 4, (float) safePrev);
+                }
+            }
+        }
+    }
+
+    private static void putFloatLe(byte[] dst, int off, float value) {
+        int bits = Float.floatToIntBits(value);
+        dst[off] = (byte) bits;
+        dst[off + 1] = (byte) (bits >>> 8);
+        dst[off + 2] = (byte) (bits >>> 16);
+        dst[off + 3] = (byte) (bits >>> 24);
     }
 
     private static double unsignedLongToDouble(long v) {

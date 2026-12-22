@@ -1187,3 +1187,164 @@ test "eiat_on_block_break_capbank_preserves_buffered_port_fe" {
     marrow.sim_set_event_context(sim, marrow.event_context_empty())
     provide { marrow.SimHostV2(sim) } { on_shutdown() }
 }
+
+priv fn eiat_break_out_flags(
+    s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> u32 {
+    marrow.sim_set_event_context(
+        s,
+        hv2_ev(HV2_HOOK_BREAK, 0i32, x, y, z, FACE_UP, HV2_PID, 0u64, 0u64, 0u32, 0u32),
+    )
+    let flags: u32 = provide { marrow.SimHostV2(s) } { on_block_break_out_flags() }
+    marrow.sim_set_event_context(s, marrow.event_context_empty())
+    flags
+}
+
+test "eiat_on_block_break_out_flags_veto_and_neutral" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer std.sync.Shared.release_mutex(move sim)
+    marrow.sim_set_active_mod_slot(sim, HV2_SLOT_EIO)
+
+    // 1. Unrelated neutral non-breaks (missing live box, no world, missing event, empty tile) return 0.
+    assert eiat_break_out_flags(sim, 50i32, 64i32, 0i32) == 0u32
+    provide { marrow.SimHostV2(sim) } { on_init() }
+    assert eiat_break_out_flags(sim, 50i32, 64i32, 0i32) == 0u32
+    marrow.sim_set_event_context(sim, marrow.event_context_empty())
+    assert provide { marrow.SimHostV2(sim) } { on_block_break_out_flags() } == 0u32
+
+    let fe_key: u64 = eio_port_energy_key()
+    assert hv2_place(sim, 50i32, 64i32, 0i32, "enderio:basic_capacitor_bank")
+    assert eiat_break_out_flags(sim, 51i32, 64i32, 0i32) == 0u32
+
+    // 2. Buffered FE > max_in (150 buffered, 100 max_in): reclaims 100, leaves 50, emits OUT_CANCEL_EVENT.
+    let h_box: u64 = hv2_read_box_handle(sim)
+    match std.hot.try_box_claim<EhkLiveBox>(h_box) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            let .Some(cidx) = CapacitorBankPool.cluster_index_at(bv.live.state.world.banks, world_pool.DimPos.new(0i32, 50i32, 64i32, 0i32)) else {
+                let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h_box, move bv)
+                assert false
+                return
+            }
+            CapacitorBankCluster.set_limits(mut bv.live.state.world.banks.clusters[cidx], 100i64, 100i64)
+            bv.live.state.world.banks.clusters[cidx].energy = 0i64
+            bv.live.state.world.banks.clusters[cidx].tick_in = 0i64
+            bv.live.dirty = false
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h_box, move bv)
+        },
+        _ => { assert false; return },
+    }
+    marrow.sim_set_active_mod_slot(sim, HV2_SLOT_RS2)
+    provide { marrow.SimHostV2(sim) } {
+        assert marrow.WorldWrite.port_insert(0i32, 50i32, 64i32, 0i32, FACE_WEST, marrow.PORT_DOMAIN_ENERGY, fe_key, 0u32, 150i64, false) == 150i64
+    }
+    marrow.sim_set_active_mod_slot(sim, HV2_SLOT_EIO)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| -> () {
+        s.dropped_items.clear()
+        s.save_dirty = false
+    })
+    assert eiat_break_out_flags(sim, 50i32, 64i32, 0i32) == wire.OUT_CANCEL_EVENT
+    let (drops1, dirty1): (u64, bool) = std.sync.Shared.with_mutex<marrow.SimState, (u64, bool)>(sim, |mut s: marrow.SimState| -> (u64, bool) {
+        (s.dropped_items.len(), s.save_dirty)
+    })
+    assert drops1 == 0u64 && dirty1
+    let kw: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 50i32, 64i32, 0i32, FACE_WEST, marrow.PORT_DOMAIN_ENERGY)
+    let .Some(pvw) = marrow.sim_port_get(sim, kw) else { assert false; return }
+    assert pvw.amount == 50i64
+    match std.hot.try_box_claim<EhkLiveBox>(h_box) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            let .Some(cidx) = CapacitorBankPool.cluster_index_at(bv.live.state.world.banks, world_pool.DimPos.new(0i32, 50i32, 64i32, 0i32)) else {
+                let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h_box, move bv)
+                assert false
+                return
+            }
+            assert bv.live.state.world.banks.clusters[cidx].energy == 100i64 && bv.live.dirty
+            bv.live.dirty = false
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h_box, move bv)
+        },
+        _ => { assert false; return },
+    }
+
+    // Same-tick retry keeps OUT_CANCEL_EVENT without spuriously setting dirty flags.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| -> () {
+        s.save_dirty = false
+    })
+    assert eiat_break_out_flags(sim, 50i32, 64i32, 0i32) == wire.OUT_CANCEL_EVENT
+    let dirty_retry: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        s.save_dirty
+    })
+    assert !dirty_retry
+    match std.hot.try_box_claim<EhkLiveBox>(h_box) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            assert !bv.live.dirty
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h_box, move bv)
+        },
+        _ => { assert false; return },
+    }
+
+    // 3. Draining across ticks allows a clean break returning 0 (neutral).
+    provide { marrow.SimHostV2(sim) } {
+        let _: u64 = on_server_tick()
+        let _: u64 = on_server_tick()
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| -> () {
+        s.dropped_items.clear()
+    })
+    assert eiat_break_out_flags(sim, 50i32, 64i32, 0i32) == 0u32
+    assert marrow.sim_port_get(sim, kw) is .None
+    let drops_ok: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 {
+        s.dropped_items.len()
+    })
+    assert drops_ok == 1u64
+
+    // 4. Component-table-full refusal also emits OUT_CANCEL_EVENT without removing co-located records.
+    assert hv2_place(sim, 54i32, 64i32, 0i32, "enderio:basic_capacitor_bank")
+    let dp54: world_pool.DimPos = world_pool.DimPos.new(0i32, 54i32, 64i32, 0i32)
+    match std.hot.try_box_claim<EhkLiveBox>(h_box) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            let .Some(cidx) = CapacitorBankPool.cluster_index_at(bv.live.state.world.banks, dp54) else {
+                let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h_box, move bv)
+                assert false
+                return
+            }
+            bv.live.state.world.banks.clusters[cidx].energy = 1_000i64
+            bv.live.host.components = component.ComponentInternTable.with_limits(0u64, 0u64)
+            bv.live.dirty = false
+            if world_pool.WorldPool.insert(mut bv.simple_blocks, dp54, EHK_SPATIAL_KIND_SIMPLE, 0u16) is .Some(_) {
+                bv.simple_block_hashes.push(content.id_hash_full("enderio:reinforced_obsidian_block"))
+            }
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h_box, move bv)
+        },
+        _ => { assert false; return },
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| -> () {
+        s.dropped_items.clear()
+        s.save_dirty = false
+    })
+    assert eiat_break_out_flags(sim, 54i32, 64i32, 0i32) == wire.OUT_CANCEL_EVENT
+    let (drops_full, dirty_full): (u64, bool) = std.sync.Shared.with_mutex<marrow.SimState, (u64, bool)>(sim, |mut s: marrow.SimState| -> (u64, bool) {
+        (s.dropped_items.len(), s.save_dirty)
+    })
+    assert drops_full == 0u64 && !dirty_full
+    match std.hot.try_box_claim<EhkLiveBox>(h_box) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            assert world_pool.WorldPool.get_at(bv.live.state.world.banks.spatial, dp54).is_some()
+            assert world_pool.WorldPool.get_at(bv.simple_blocks, dp54).is_some()
+            assert !bv.live.dirty
+            bv.live.host.components = component.ComponentInternTable.new()
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h_box, move bv)
+        },
+        _ => { assert false; return },
+    }
+    assert eiat_break_out_flags(sim, 54i32, 64i32, 0i32) == 0u32
+
+    marrow.sim_set_event_context(sim, marrow.event_context_empty())
+    provide { marrow.SimHostV2(sim) } { on_shutdown() }
+}

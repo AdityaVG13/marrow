@@ -5344,22 +5344,64 @@ pub fn on_block_place() -> bool needs { marrow.Core, marrow.WorldRead, marrow.Wo
 /// `EIO_SAVE_KEY_BLOCK_EVENT` mailbox only when `hook_id == 0`), reclaims and unregisters
 /// `PortBus` endpoints, spawns lossless drops, and clears any evicted active screen session.
 pub fn on_block_break() -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    ehk_block_break_step().0
+}
+
+/// Companion `HOOK_BLOCK_BREAK` entrypoint returning explicit `HF_OUT_FLAGS` (`OUT_*`).
+/// Returns `wire.OUT_CANCEL_EVENT` only when breaking a capacitor bank is actively refused
+/// (buffered or pending port FE remains, or `EioLiveState.break_block` leaves the bank intact),
+/// and returns `0u32` for both successful breaks and unrelated neutral non-breaks (missing event,
+/// uninitialized world, or non-Ender-IO position).
+pub fn on_block_break_out_flags() -> u32 needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    ehk_block_break_step().1
+}
+
+priv fn ehk_block_break_step() -> (bool, u32) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     let _tick: u64 = marrow.Core.tick()
     let .Some((ev, _)) = ehk_find_block_event(EIO_BLOCK_OP_BREAK) else {
-        return false
+        return (false, 0u32)
     }
     match ehk_acquire_live_box() {
-        .Busy => false,
-        .Missing => false,
+        .Busy => (false, 0u32),
+        .Missing => (false, 0u32),
         .Ready { handle, persisted, slot } => {
             let box_val: EhkLiveBox = move slot
             defer ehk_release_live_box(handle, persisted, move box_val)
             ehk_ensure_world_hydrated(mut box_val)
             if !box_val.has_world {
-                return false
+                return (false, 0u32)
             }
             let broke: bool = false
             let dp: world_pool.DimPos = world_pool.DimPos.new(ev.dim, ev.x, ev.y, ev.z)
+            let had_capbank: bool = world_pool.WorldPool.get_at(box_val.live.state.world.banks.spatial, dp).is_some()
+            let reclaimed_capbank: bool = false
+            let drops: Vec<(u64, i32)> = Vec.new<(u64, i32)>()
+            let evicted: u32 = 0u32
+            // Validate and break capacitor banks before removing any other record at `dp`
+            // so a refused break leaves every pool intact and returns `OUT_CANCEL_EVENT`.
+            if had_capbank {
+                let pend_before: i64 = ehk_pending_energy_at(box_val, ev.dim, ev.x, ev.y, ev.z)
+                let changed_ext: bool = ehk_portbus_reclaim_at_mode(mut box_val, ev.dim, ev.x, ev.y, ev.z, true)
+                let pend_after: i64 = ehk_pending_energy_at(box_val, ev.dim, ev.x, ev.y, ev.z)
+                reclaimed_capbank = changed_ext || pend_after != pend_before
+                if pend_after > 0i64 || ehk_portbus_has_buffered_energy_at(box_val, ev.dim, ev.x, ev.y, ev.z) {
+                    if reclaimed_capbank {
+                        box_val.live.dirty = true
+                        marrow.Save.mark_dirty()
+                    }
+                    return (false, wire.OUT_CANCEL_EVENT)
+                }
+                let (cb_drops, cb_evicted): (Vec<(u64, i32)>, u32) = EioLiveState.break_block(mut box_val.live, ev.dim, ev.x, ev.y, ev.z)
+                if world_pool.WorldPool.get_at(box_val.live.state.world.banks.spatial, dp).is_some() {
+                    if reclaimed_capbank {
+                        box_val.live.dirty = true
+                        marrow.Save.mark_dirty()
+                    }
+                    return (false, wire.OUT_CANCEL_EVENT)
+                }
+                drops = cb_drops
+                evicted = cb_evicted
+            }
             if CreativePowerPool.index_at(box_val.creative_power, ev.dim, ev.x, ev.y, ev.z) is .Some(_) {
                 ehk_unregister_creative_power_at(ev.dim, ev.x, ev.y, ev.z)
                 let _: bool = CreativePowerPool.remove_at(mut box_val.creative_power, ev.dim, ev.x, ev.y, ev.z)
@@ -5407,34 +5449,11 @@ pub fn on_block_break() -> bool needs { marrow.Core, marrow.WorldRead, marrow.Wo
                 }
                 broke = true
             }
-            let had_capbank: bool = world_pool.WorldPool.get_at(box_val.live.state.world.banks.spatial, dp).is_some()
-            let reclaimed_capbank: bool = false
-            let extra_drops: Vec<(u64, i32)> = if had_capbank {
-                let pend_before: i64 = ehk_pending_energy_at(box_val, ev.dim, ev.x, ev.y, ev.z)
-                let changed_ext: bool = ehk_portbus_reclaim_at_mode(mut box_val, ev.dim, ev.x, ev.y, ev.z, true)
-                let pend_after: i64 = ehk_pending_energy_at(box_val, ev.dim, ev.x, ev.y, ev.z)
-                reclaimed_capbank = changed_ext || pend_after != pend_before
-                if pend_after > 0i64 || ehk_portbus_has_buffered_energy_at(box_val, ev.dim, ev.x, ev.y, ev.z) {
-                    if reclaimed_capbank {
-                        box_val.live.dirty = true
-                        marrow.Save.mark_dirty()
-                    }
-                    return false
-                }
-                Vec.new<(u64, i32)>()
-            } else {
-                ehk_portbus_reclaim_and_unregister_at(mut box_val, ev.dim, ev.x, ev.y, ev.z)
-            }
-            let (drops, evicted): (Vec<(u64, i32)>, u32) = EioLiveState.break_block(mut box_val.live, ev.dim, ev.x, ev.y, ev.z)
-            if had_capbank {
-                if world_pool.WorldPool.get_at(box_val.live.state.world.banks.spatial, dp).is_some() {
-                    if reclaimed_capbank {
-                        box_val.live.dirty = true
-                        marrow.Save.mark_dirty()
-                    }
-                    return false
-                }
-                extra_drops = ehk_portbus_reclaim_and_unregister_at(mut box_val, ev.dim, ev.x, ev.y, ev.z)
+            let extra_drops: Vec<(u64, i32)> = ehk_portbus_reclaim_and_unregister_at(mut box_val, ev.dim, ev.x, ev.y, ev.z)
+            if !had_capbank {
+                let (other_drops, other_evicted): (Vec<(u64, i32)>, u32) = EioLiveState.break_block(mut box_val.live, ev.dim, ev.x, ev.y, ev.z)
+                drops = other_drops
+                evicted = other_evicted
             }
             let di: u64 = 0u64
             while di < drops.len() {
@@ -5480,7 +5499,7 @@ pub fn on_block_break() -> bool needs { marrow.Core, marrow.WorldRead, marrow.Wo
                 marrow.WorldWrite.mark_section_dirty(ev.dim, ev.x >> 4i32, ev.y >> 4i32, ev.z >> 4i32)
                 marrow.Save.mark_dirty()
             }
-            broke
+            (broke, 0u32)
         }
     }
 }
