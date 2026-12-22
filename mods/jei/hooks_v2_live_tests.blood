@@ -1581,17 +1581,24 @@ test "jvl_t_search_focus_sync_and_concurrent_inject_text_filter" {
         on_hud_2d()
         assert !jei_load_live_snapshot().search_focused
 
-        // 1. Clicking jei.overlay.search without typing updates key_focus so subsequent typed chars
-        //    update search_query without losing characters to shortcut handling.
+        let uctx: std.sync.Shared<std.sync.Mutex<ui.UiContext>> =
+            std.sync.Shared.new_mutex<ui.UiContext>(ui.UiContext.new())
+        defer std.sync.Shared.release_mutex(move uctx)
+
+        // 1. Clicking jei.overlay.search without typing updates key_focus and transfers typing
+        //    ownership to UiV2.text_edit so tick + HUD forwarding single-types "oak".
         jvl_t_clear_frame_all(sim)
         marrow.sim_click(sim, "jei.overlay.search")
-        on_hud_2d()
+        jvl_t_hud_with_chars(sim, uctx)
         assert jei_load_live_snapshot().search_focused
 
+        jvl_t_clear_frame_all(sim)
         marrow.sim_push_char(sim, 0x6Fu32) // 'o'
         marrow.sim_push_char(sim, 0x61u32) // 'a'
         marrow.sim_push_char(sim, 0x6Bu32) // 'k'
         on_client_tick()
+        assert jei_load_live_snapshot().search_query == ""
+        jvl_t_hud_with_chars(sim, uctx)
         assert jei_load_live_snapshot().search_query == "oak"
 
         // 2. Opening a recipe modal and injecting text on the same frame as clicking jei.recipe.close
@@ -1623,6 +1630,236 @@ test "jvl_t_search_focus_sync_and_concurrent_inject_text_filter" {
         })
         on_hud_2d()
         assert !jei_load_live_snapshot().search_focused
+
+        on_shutdown()
+    }
+}
+
+priv layer JvlCharForwardUi(
+    s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    uctx: std.sync.Shared<std.sync.Mutex<ui.UiContext>>,
+): marrow.UiV2 {
+    fn viewport() -> (f32, f32) { provide { marrow.SimHostV2(s) } { marrow.UiV2.viewport() } }
+    fn tokens() -> theme.ThemeTokens { provide { marrow.SimHostV2(s) } { marrow.UiV2.tokens() } }
+    fn measure_text(content: str, font_page: u8, scale: f32, flags: u8) -> f32 {
+        provide { marrow.SimHostV2(s) } { marrow.UiV2.measure_text(content, font_page, scale, flags) }
+    }
+    fn line_height(font_page: u8, scale: f32) -> f32 {
+        provide { marrow.SimHostV2(s) } { marrow.UiV2.line_height(font_page, scale) }
+    }
+    fn surface(r: marrow.Rect, style: marrow.SurfaceStyle) {
+        provide { marrow.SimHostV2(s) } { marrow.UiV2.surface(r, style) }
+    }
+    fn glyph_run(id: str, content: str, x: f32, y: f32, font_page: u8, scale: f32, rgba: u32, flags: u8) {
+        provide { marrow.SimHostV2(s) } { marrow.UiV2.glyph_run(id, content, x, y, font_page, scale, rgba, flags) }
+    }
+    fn item(id: str, stack: marrow.ItemView, r: marrow.Rect) {
+        provide { marrow.SimHostV2(s) } { marrow.UiV2.item(id, stack, r) }
+    }
+    fn r#region(id: str, r: marrow.Rect, exclude_hud: bool) {
+        provide { marrow.SimHostV2(s) } { marrow.UiV2.r#region(id, r, exclude_hud) }
+    }
+    fn sprite(sprite_key: u64, src: marrow.Rect, dst: marrow.Rect, tint: u32) -> bool {
+        provide { marrow.SimHostV2(s) } { marrow.UiV2.sprite(sprite_key, src, dst, tint) }
+    }
+    fn nine_slice(sprite_id: u32, r: marrow.Rect, scale: f32, tile_center: bool, tint: u32) {
+        provide { marrow.SimHostV2(s) } { marrow.UiV2.nine_slice(sprite_id, r, scale, tile_center, tint) }
+    }
+    fn tiled_sprite(sprite_id: u32, r: marrow.Rect, fill_px: f32, vertical: bool, scroll_y: f32, tint: u32) {
+        provide { marrow.SimHostV2(s) } { marrow.UiV2.tiled_sprite(sprite_id, r, fill_px, vertical, scroll_y, tint) }
+    }
+    fn text_edit(id: str, val: str, placeholder: str, max_bytes: u32, r: marrow.Rect, opts: u8) -> marrow.InputResult {
+        let base: marrow.InputResult = provide { marrow.SimHostV2(s) } {
+            marrow.UiV2.text_edit(id, val, placeholder, max_bytes, r, opts)
+        }
+        let read_only: bool = (opts & marrow.EDIT_FLAG_READ_ONLY) != 0u8
+        if read_only || !base.focused {
+            std.sync.Shared.with_mutex<ui.UiContext, ()>(uctx, |mut ctx: ui.UiContext| {
+                if ctx.focused_id == id {
+                    ctx.focused_id = ""
+                }
+            })
+            return base
+        }
+        let max_chars: u32 = if max_bytes == 0u32 { 1024u32 } else { max_bytes }
+        let ev: ui.TextFieldEvent = std.sync.Shared.with_mutex<ui.UiContext, ui.TextFieldEvent>(
+            uctx,
+            |mut ctx: ui.UiContext| -> ui.TextFieldEvent {
+                ctx.focused_id = id.clone()
+                if ui.text_field_text(ctx, id) != base.value {
+                    ui.text_field_set_text(mut ctx, id, base.value.clone())
+                }
+                ui.draw_text_field(mut ctx, id, r, placeholder, max_chars)
+            },
+        )
+        if !ev.focused {
+            std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+                if st.focused_id == id {
+                    st.focused_id = ""
+                }
+            })
+        }
+        let next_txt: str = ev.text
+        let changed: bool = next_txt != val
+        marrow.InputResult {
+            value: move next_txt,
+            changed: changed,
+            submitted: base.submitted || ev.submitted,
+            focused: ev.focused,
+            hovered: base.hovered,
+            right_clicked: base.right_clicked,
+            double_clicked: base.double_clicked,
+        }
+    }
+    fn sense(id: str, role: marrow.UiRole, label: str, r: marrow.Rect) -> marrow.Interaction {
+        provide { marrow.SimHostV2(s) } { marrow.UiV2.sense(id, role, label, r) }
+    }
+    fn sense_ex(id: str, role: marrow.UiRole, label: str, value: f32, checked: bool, enabled: bool, r: marrow.Rect) -> marrow.Interaction {
+        provide { marrow.SimHostV2(s) } { marrow.UiV2.sense_ex(id, role, label, value, checked, enabled, r) }
+    }
+    fn hit_test(r: marrow.Rect) -> bool { provide { marrow.SimHostV2(s) } { marrow.UiV2.hit_test(r) } }
+    fn slot(id: str, stack: marrow.ItemView, r: marrow.Rect) -> marrow.SlotAction {
+        provide { marrow.SimHostV2(s) } { marrow.UiV2.slot(id, stack, r) }
+    }
+    fn slot_ex(id: str, stack: marrow.ItemView, r: marrow.Rect, flags: u8) -> marrow.SlotAction {
+        provide { marrow.SimHostV2(s) } { marrow.UiV2.slot_ex(id, stack, r, flags) }
+    }
+    fn hovered_ingredient() -> Option<marrow.ItemView> {
+        provide { marrow.SimHostV2(s) } { marrow.UiV2.hovered_ingredient() }
+    }
+    fn exclusions(mut out: [marrow.Rect]) -> u32 {
+        provide { marrow.SimHostV2(s) } { marrow.UiV2.exclusions(mut out) }
+    }
+    fn drag_payload() -> marrow.DragPayload { provide { marrow.SimHostV2(s) } { marrow.UiV2.drag_payload() } }
+    fn set_drag_payload(p: marrow.DragPayload) { provide { marrow.SimHostV2(s) } { marrow.UiV2.set_drag_payload(p) } }
+    fn drag_slots(mut out: [u32]) -> u32 { provide { marrow.SimHostV2(s) } { marrow.UiV2.drag_slots(mut out) } }
+    fn drag_axis(id: str, label: str, val: f32, lo: f32, hi: f32, step: f32, vertical: bool, r: marrow.Rect) -> (f32, marrow.Interaction) {
+        provide { marrow.SimHostV2(s) } { marrow.UiV2.drag_axis(id, label, val, lo, hi, step, vertical, r) }
+    }
+    fn push_clip(r: marrow.Rect) { provide { marrow.SimHostV2(s) } { marrow.UiV2.push_clip(r) } }
+    fn pop_clip() { provide { marrow.SimHostV2(s) } { marrow.UiV2.pop_clip() } }
+    fn push_layer(layer: marrow.UiLayer) { provide { marrow.SimHostV2(s) } { marrow.UiV2.push_layer(layer) } }
+    fn pop_layer() { provide { marrow.SimHostV2(s) } { marrow.UiV2.pop_layer() } }
+    fn begin_tooltip(id: str, w: f32, h: f32) -> marrow.Rect {
+        provide { marrow.SimHostV2(s) } { marrow.UiV2.begin_tooltip(id, w, h) }
+    }
+    fn tooltip(id: str, msg: str) { provide { marrow.SimHostV2(s) } { marrow.UiV2.tooltip(id, msg) } }
+    fn scroll_offset(id: str, area: marrow.Rect, content_h: f32, view_h: f32, step_px: f32) -> f32 {
+        provide { marrow.SimHostV2(s) } { marrow.UiV2.scroll_offset(id, area, content_h, view_h, step_px) }
+    }
+    fn set_scroll_offset(id: str, y: f32) { provide { marrow.SimHostV2(s) } { marrow.UiV2.set_scroll_offset(id, y) } }
+    fn capture_mouse() { provide { marrow.SimHostV2(s) } { marrow.UiV2.capture_mouse() } }
+}
+
+priv fn jvl_t_hud_with_chars(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    uctx: std.sync.Shared<std.sync.Mutex<ui.UiContext>>,
+) needs { marrow.Core, marrow.Input, marrow.Assets, marrow.DataV2, marrow.Net, marrow.WorldWrite, marrow.Save } {
+    let chars: Vec<u32> = std.sync.Shared.with_mutex<marrow.SimState, Vec<u32>>(
+        sim,
+        |mut st: marrow.SimState| -> Vec<u32> {
+            let out: Vec<u32> = Vec.with_capacity<u32>(st.typed_chars.len())
+            let i: u64 = 0u64
+            while i < st.typed_chars.len() {
+                out.push(st.typed_chars[i])
+                i += 1u64
+            }
+            out
+        },
+    )
+    std.sync.Shared.with_mutex<ui.UiContext, ()>(uctx, |mut ctx: ui.UiContext| {
+        ui.begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        let i: u64 = 0u64
+        while i < chars.len() {
+            ui.push_char_input(mut ctx, chars[i])
+            i += 1u64
+        }
+    })
+    provide { JvlCharForwardUi(sim, uctx) } {
+        on_hud_2d()
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+        st.typed_chars.clear()
+    })
+}
+
+test "jvl_t_sdk_search_single_typing_tick_and_hud" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = jvl_t_make_sim()
+    defer marrow.sim_close(move sim)
+    let uctx: std.sync.Shared<std.sync.Mutex<ui.UiContext>> =
+        std.sync.Shared.new_mutex<ui.UiContext>(ui.UiContext.new())
+    defer std.sync.Shared.release_mutex(move uctx)
+
+    let rows: Vec<JvlVcatRow> = Vec.new<JvlVcatRow>()
+    rows.push(JvlVcatRow { kind: 0u8, max_stack: 64u8, max_damage: 0i32, id: "minecraft:oak_planks", name: "Oak Planks", tab: "building_blocks" })
+    rows.push(JvlVcatRow { kind: 0u8, max_stack: 64u8, max_damage: 0i32, id: "minecraft:iron_ingot", name: "Iron Ingot", tab: "ingredients" })
+    let vcat_raw: Vec<u8> = jvl_t_encode_vcat(rows)
+    let vcat_hex: str = prim.encode_hex_bytes(vcat_raw.view_of())
+    marrow.sim_set_clot_section(sim, content.SECT_CONTENT_DEFS.to_u8(), jvl_t_build_mod_mcnt())
+    marrow.sim_set_clot_section(sim, content.SECT_RECIPE_GRAPH.to_u8(), jvl_t_build_mod_mrc2())
+    marrow.sim_set_clot_section(sim, content.SECT_LOCALIZATION.to_u8(), jvl_t_build_mloc2())
+
+    provide { marrow.SimHostV2(sim) } {
+        reset_jei_live_state()
+        marrow.Save.cfg_set(JEI_CFG_VCAT_HEX, vcat_hex)
+        on_init()
+        marrow.sim_set_camera_pose(sim, marrow.CameraPose {
+            x: 0.0f64, y: 64.0f64, z: 0.0f64,
+            yaw: 0.0f32, pitch: 0.0f32, partial_tick: 0.0f32,
+            dim: 0i32, pad: 0u64,
+        })
+        marrow.sim_set_gui_screen(sim, true, 7u32)
+        on_client_tick()
+        jvl_t_hud_with_chars(sim, uctx)
+
+        // Focus jei.overlay.search via HUD click.
+        jvl_t_clear_frame_all(sim)
+        marrow.sim_click(sim, "jei.overlay.search")
+        jvl_t_hud_with_chars(sim, uctx)
+        assert jei_load_live_snapshot().search_focused
+
+        // Type 'o', 'a', 'k' across three tick + HUD frames (must produce "oak", not "ooaakk").
+        let cps: [u32; 3] = [0x6Fu32, 0x61u32, 0x6Bu32]
+        let expected: [str; 3] = ["o", "oa", "oak"]
+        let i: u64 = 0u64
+        while i < 3u64 {
+            jvl_t_clear_frame_all(sim)
+            marrow.sim_push_char(sim, cps[i])
+            on_client_tick()
+            on_client_tick()
+            jvl_t_hud_with_chars(sim, uctx)
+            assert jei_load_live_snapshot().search_query == expected[i]
+            i += 1u64
+        }
+        assert jei_load_live_snapshot().search_query == "oak"
+
+        // Escape still blurs search focus cleanly.
+        marrow.sim_set_key(sim, marrow.KEY_ESCAPE, true)
+        on_client_tick()
+        marrow.sim_set_key(sim, marrow.KEY_ESCAPE, false)
+        on_client_tick()
+        assert !jei_load_live_snapshot().search_focused
+
+        // Enter via UiV2 char_queue submits and blurs, clearing SDK typing ownership.
+        jvl_t_clear_frame_all(sim)
+        marrow.sim_click(sim, "jei.overlay.search")
+        jvl_t_hud_with_chars(sim, uctx)
+        assert jei_load_live_snapshot().search_focused
+        jvl_t_clear_frame_all(sim)
+        marrow.sim_push_char(sim, 0x0Du32)
+        on_client_tick()
+        jvl_t_hud_with_chars(sim, uctx)
+        assert !jei_load_live_snapshot().search_focused
+
+        // Standalone tick-only focus (without HUD rendering text_edit) still reads typed_chars.
+        let staged: JeiLiveSnapshot = jei_load_live_snapshot()
+        staged.search_focused = true
+        staged.search_query = ""
+        assert jei_save_live_snapshot(staged)
+        marrow.sim_push_char(sim, 0x68u32) // 'h'
+        marrow.sim_push_char(sim, 0x69u32) // 'i'
+        on_client_tick()
+        assert jei_load_live_snapshot().search_query == "hi"
 
         on_shutdown()
     }
