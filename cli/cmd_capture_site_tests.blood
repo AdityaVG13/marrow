@@ -1679,3 +1679,52 @@ test "cli_capture_site_requires_clean_exit_before_publishing_staged_audio" {
         assert ok_spans[0u64].wav_path == existing_wav
     }
 }
+
+test "cli_capture_site_external_assets_and_doc_video_validation" {
+    let base_prefix: str = "{\"version\":1,\"seed\":\"0x1\",\"mc_version\":\"26.1.2\",\"width\":1280,\"height\":720,\"gui_scale\":2,\"render_distance\":10,\"max_fps\":120,\"fps\":30,\"pace\":\"fixed_step\",\"default_out_dir\":\"site/public/media\",\"max_webm_bytes\":2097152,\"max_webp_bytes\":204800,\"codec\":{\"video\":\"libvpx-vp9\",\"crf\":29,\"hero_crf\":27,\"hero_crf_max_bytes\":921600,\"deadline\":\"good\",\"pix_fmt\":\"yuv420p\",\"gop\":60,\"row_mt\":1,\"audio\":false,\"webp_quality\":86,\"webp_compression_level\":6},\"sessions\":{\"ember\":{\"clot\":\"ember_full.clot\",\"courtyard\":\"scenic_spruce\"},\"laserio\":{\"clot\":\"laserio_combined.clot\",\"courtyard\":\"scenic_spruce\"}},\"stages\":{\"s\":{\"floor_block\":\"minecraft:stone\",\"wait_ms\":10,\"wait_frames\":1,\"commands\":[]}},\"items\":[{\"id\":\"root-still\",\"kind\":\"still\",\"session\":\"ember\",\"out\":\"root-still.webp\",\"stage\":\"s\",\"time\":1000,\"pack\":0,\"camera\":{\"eye\":[0,0,0],\"target\":[0,0,1]},\"crop\":null,\"setup\":[]},{\"id\":\"doc-vid\",\"kind\":\"video\",\"doc_only\":true,\"out\":\"docs/v.webm\",\"poster\":\"docs/v-poster.webp\",\"poster_frame\":0,\"crop\":null,\"strip_frames\":[],\"segments\":[{\"id\":\"main\",\"session\":\"ember\",\"stage\":\"s\",\"time\":1000,\"pack\":0,\"camera\":{\"eye\":[0,0,0],\"target\":[0,0,1]},\"frames\":30,\"setup\":[],\"cues\":[],\"teardown\":[]}]}],\"docs_copies\":[{\"source_id\":\"root-still\",\"from\":\"root-still.webp\",\"to\":\"docs/copied.webp\"}],\"external_assets\":"
+    let valid_raw: str = "${base_prefix}[{\"id\":\"ext-ok\",\"kind\":\"docs_capture_still\",\"out\":\"docs/ext.webp\"}]}"
+    match site_media_parse_plan(valid_raw, "valid") {
+        .Ok(p) => {
+            assert p.external_assets.len() == 1u64
+            assert p.external_assets[0u64].id == "ext-ok"
+            assert p.external_assets[0u64].out == "docs/ext.webp"
+            match site_media_filter_items(p, .None, true) {
+                .Ok(sel) => {
+                    assert sel.len() == 1u64
+                    assert p.items[sel[0u64]].id == "root-still"
+                },
+                .Err(_) => assert false,
+            }
+        },
+        .Err(_) => assert false,
+    }
+    // Reject non-array external_assets, duplicate IDs, duplicate outputs (including docs_copies & posters), and unsafe paths.
+    assert site_media_parse_plan("${base_prefix}{}}", "bad-type") is .Err(_)
+    assert site_media_parse_plan("${base_prefix}[{\"id\":\"root-still\",\"kind\":\"ext\",\"out\":\"docs/a.webp\"}]}", "dup-id") is .Err(_)
+    assert site_media_parse_plan("${base_prefix}[{\"id\":\"e1\",\"kind\":\"ext\",\"out\":\"docs/v-poster.webp\"}]}", "dup-poster") is .Err(_)
+    assert site_media_parse_plan("${base_prefix}[{\"id\":\"e1\",\"kind\":\"ext\",\"out\":\"docs/copied.webp\"}]}", "dup-copy") is .Err(_)
+    assert site_media_parse_plan("${base_prefix}[{\"id\":\"e1\",\"kind\":\"ext\",\"out\":\"../escape.webp\"}]}", "bad-path") is .Err(_)
+    assert site_media_parse_plan("${base_prefix}[{\"id\":\"\",\"kind\":\"ext\",\"out\":\"docs/a.webp\"}]}", "empty-id") is .Err(_)
+    assert site_media_parse_plan("${base_prefix}[{\"id\":\"e1\",\"kind\":\"\",\"out\":\"docs/a.webp\"}]}", "empty-kind") is .Err(_)
+
+    // Verify repo site_media_plan.json covers all 39 items, 7 docs_copies, and 22 external_assets.
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemClock, std.sys.SystemProcess, sys.SysC } {
+        if fs_exists(SITE_MEDIA_DEFAULT_PLAN_PATH) {
+            let cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+            defer std.sync.Shared.release_mutex(move cap)
+            provide { E2eCaptureStdio(cap) } {
+                assert cmd_capture_site(["capture-site", "--verify-plan", "--json"]) == 0i32
+                let vj: str = cst_read_cap(cap)
+                assert vj.contains("\"items\":39")
+                assert vj.contains("\"docs_copies\":7")
+                assert vj.contains("\"external_assets\":22")
+                assert cmd_capture_site(["capture-site", "--list"]) == 0i32
+                let lt: str = cst_read_cap(cap)
+                assert lt.contains("docs/first-weapon-crimson-poster.webp  [doc]")
+                assert cmd_capture_site(["capture-site", "--dry-run", "--skip-docs", "--json"]) == 0i32
+                let dj: str = cst_read_cap(cap)
+                assert dj.contains("\"selected\":19")
+            }
+        }
+    }
+}

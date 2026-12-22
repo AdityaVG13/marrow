@@ -240,6 +240,16 @@ pub struct SiteMediaDocsCopy {
     pub to: str
 }
 
+/// Companion or derived media output tracked outside executable `items`.
+pub struct SiteMediaExternalAsset {
+    /// Unique identifier across `items` and `external_assets`.
+    pub id: str
+    /// Asset category (for example `"derived_diff"` or `"docs_capture_still"`).
+    pub kind: str
+    /// Relative output path under `default_out_dir`.
+    pub out: str
+}
+
 /// Default codec parameters from `site_media_plan.json`.
 pub struct SiteMediaCodec {
     /// Video encoder name (must be `"libvpx-vp9"`).
@@ -314,6 +324,8 @@ pub struct SiteMediaPlan {
     pub items: Vec<SiteMediaItem>
     /// Post-encode documentation copy specifications.
     pub docs_copies: Vec<SiteMediaDocsCopy>
+    /// Companion or derived outputs validated alongside `items` and `docs_copies`.
+    pub external_assets: Vec<SiteMediaExternalAsset>
 }
 
 /// Stream summary parsed from `ffprobe -of json`.
@@ -1105,6 +1117,29 @@ priv fn cs_parse_plan_raw(raw: str) -> Result<SiteMediaPlan, str> {
         }
     }
 
+    let external_assets: Vec<SiteMediaExternalAsset> = Vec.new<SiteMediaExternalAsset>()
+    let eao: Option<std.json.Cursor> = try { root.opt_field("external_assets")? } catch { std.json.Bad { .. } => return .Err("malformed external_assets") }
+    if eao is .Some(eac) {
+        if (try { eac.kind()? } catch { std.json.Bad { .. } => .Null }) != .Array {
+            return .Err("external_assets: expected array")
+        }
+        let eit: std.json.Cursor = eac
+        while true {
+            let eo: Option<std.json.Cursor> = try { eit.next_elem()? } catch { std.json.Bad { .. } => return .Err("malformed external_assets element") }
+            let .Some(el) = eo else { break }
+            if external_assets.len() >= CS_MAX_ITEMS {
+                return .Err("external_assets exceeds limit ${CS_MAX_ITEMS}")
+            }
+            if (try { el.kind()? } catch { std.json.Bad { .. } => .Null }) != .Object {
+                return .Err("external_assets: expected object element")
+            }
+            let eid: str = mp_str_or(el, "id", "external_asset", "")
+            let ekind: str = mp_str_or(el, "kind", eid, "")
+            let eout: str = mp_str_or(el, "out", eid, "")
+            external_assets.push(SiteMediaExternalAsset { id: move eid, kind: move ekind, out: move eout })
+        }
+    }
+
     .Ok(SiteMediaPlan {
         version: version
         seed: move seed
@@ -1124,6 +1159,7 @@ priv fn cs_parse_plan_raw(raw: str) -> Result<SiteMediaPlan, str> {
         stages: move stages
         items: move items
         docs_copies: move docs_copies
+        external_assets: move external_assets
     })
 }
 
@@ -1344,6 +1380,32 @@ pub fn site_media_validate_plan(plan: SiteMediaPlan) -> Vec<str> {
         if str_vec_contains(outs, dc.to) { errs.push("Duplicate output path: ${dc.to}") }
         outs.push(dc.to.clone())
         di += 1u64
+    }
+
+    let ei: u64 = 0u64
+    while ei < plan.external_assets.len() {
+        let ea: SiteMediaExternalAsset = plan.external_assets[ei]
+        if ea.id.len() == 0u64 {
+            errs.push("external_assets[${ei}]: missing id")
+            ei += 1u64
+            continue
+        }
+        if str_vec_contains(ids, ea.id) { errs.push("Duplicate external asset id: ${ea.id}") }
+        ids.push(ea.id.clone())
+        if ea.kind.len() == 0u64 {
+            errs.push("external_assets.${ea.id}: missing kind")
+        }
+        if ea.out.len() == 0u64 {
+            errs.push("external_assets.${ea.id}: missing out")
+        } else {
+            match site_media_validate_safe_rel_path(ea.out, "external_assets.${ea.id}.out") {
+                .Ok(()) => (),
+                .Err(e) => errs.push(move e),
+            }
+            if str_vec_contains(outs, ea.out) { errs.push("Duplicate output path: ${ea.out}") }
+            outs.push(ea.out.clone())
+        }
+        ei += 1u64
     }
     errs
 }
@@ -2098,13 +2160,20 @@ priv fn cs_set_cam(ctrl: ControlInfo, pose: SiteMediaPose) needs { std.sys.Clock
 }
 
 priv fn cs_reset_overlays(ctrl: ControlInfo) needs { std.sys.Clock, sys.SysC } {
-    cs_cfg(ctrl, "demo.hud", "none")
     cs_cfg(ctrl, "showcase.enabled", "0")
     cs_cfg(ctrl, "laserio.screen", "none")
     cs_cfg(ctrl, "laserio.demo", "0")
     cs_cfg(ctrl, "laserio.enabled", "0")
     cs_cfg(ctrl, "ember.scene", "none")
     cs_cfg(ctrl, "ember.scene_t", "")
+    cs_cfg(ctrl, "ember.inspector", "")
+    cs_cfg(ctrl, "ember.hud_open", "0")
+    cs_cfg(ctrl, "ember.speed", "1.0")
+    cs_cfg(ctrl, "ember.rate", "1.0")
+    cs_cfg(ctrl, "ember.slash_color", "")
+    cs_cfg(ctrl, "ember.forge_smelt_ticks", "")
+    cs_cfg(ctrl, "ember.settings", "")
+    cs_cfg(ctrl, "ember.keys", "")
     cs_set_toggle_widget(ctrl, "bloodstream.drawer", "KeyB", false, 200u64)
     cs_set_toggle_widget(ctrl, "vitals.plate", "F6", false, 180u64)
     cs_wait(ctrl, 140u64, 8u64)
@@ -3982,9 +4051,9 @@ pub fn cmd_capture_site(args: [str]) -> i32 needs {
             i += 1u64
         }
         if opts.as_json {
-            out_line("{\"ok\":true,\"items\":${plan.items.len()},\"stages\":${plan.stages.len()},\"commands\":${cmds.len()},\"outputs\":${out_count},\"docs_copies\":${plan.docs_copies.len()}}")
+            out_line("{\"ok\":true,\"items\":${plan.items.len()},\"stages\":${plan.stages.len()},\"commands\":${cmds.len()},\"outputs\":${out_count},\"docs_copies\":${plan.docs_copies.len()},\"external_assets\":${plan.external_assets.len()}}")
         } else {
-            out_line("PLAN OK: ${plan.items.len()} items, ${plan.stages.len()} stages, ${cmds.len()} commands verified, ${out_count} output paths verified, ${plan.docs_copies.len()} docs copies")
+            out_line("PLAN OK: ${plan.items.len()} items, ${plan.stages.len()} stages, ${cmds.len()} commands verified, ${out_count} output paths verified, ${plan.docs_copies.len()} docs copies, ${plan.external_assets.len()} external assets")
         }
         return 0i32
     }
@@ -4027,6 +4096,7 @@ pub fn cmd_capture_site(args: [str]) -> i32 needs {
                     while gi < it.segments.len() { tf += it.segments[gi].frames.to_u64(); gi += 1u64 }
                     let fps: u32 = if it.has_fps { it.fps } else { plan.fps }
                     lb.push_str("video  ${it.out} (${tf}f @ ${fps}fps) + ${it.poster}")
+                    if it.doc_only { lb.push_str("  [doc]") }
                 }
                 out_line(bytes_to_str_lossy(lb))
                 i += 1u64
