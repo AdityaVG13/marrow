@@ -1,0 +1,557 @@
+namespace mekanism
+
+// Zero-allocation `world_pool.SidePortTable.auto_eject_pairs` bridge connecting
+// `TransmitterGrid` and `TransitRing` to adjacent machines, Energy Cubes, and
+// formed multiblock valves/ports during `on_server_tick`.
+//
+// All private items use the `mpbr_` / `MPBR_` prefix.
+
+priv const MPBR_DROPLETS_PER_MB: i64 = 81i64
+priv const MPBR_DIRECT_ENERGY_RATE: i64 = 1_000_000i64
+priv const MPBR_DIRECT_FLUID_MB: i64 = 1_000i64
+priv const MPBR_DIRECT_CHEM_MB: i64 = 1_000i64
+priv const MPBR_DIRECT_ITEMS: i64 = 64i64
+
+priv fn mpbr_tx_tier(grid: TransmitterGrid, node: u32) -> TxTier {
+    let nu: u64 = node.to_u64()
+    if nu < grid.node_tier.len() {
+        match tx_tier_from_u8(grid.node_tier[nu]) {
+            .Some(t) => t,
+            .None => .Basic,
+        }
+    } else {
+        .Basic
+    }
+}
+
+priv fn mpbr_tx_kind(grid: TransmitterGrid, node: u32) -> Option<TxKind> {
+    let nu: u64 = node.to_u64()
+    if nu < grid.node_kind.len() {
+        tx_kind_from_u8(grid.node_kind[nu])
+    } else {
+        .None
+    }
+}
+
+priv fn mpbr_min_i64(a: i64, b: i64) -> i64 {
+    if a < b { a } else { b }
+}
+
+priv fn mpbr_lookup_formed_mb(st: MekModState, pos: world_pool.DimPos) -> Option<(MbKind, u64)> {
+    let .Some(rec_id) = MekMbPool.lookup_block(st.mb_pool, pos.dim, pos.x, pos.y, pos.z) else {
+        return .None
+    }
+    let .Some(rec) = MekMbPool.get(st.mb_pool, rec_id) else {
+        return .None
+    }
+    .Some((rec.kind, rec.payload_idx.to_u64()))
+}
+
+priv fn mpbr_probe_energy_out(st: MekModState, bk: MekBlockKind, payload: u32, pos: world_pool.DimPos) -> i64 {
+    let pu: u64 = payload.to_u64()
+    if bk == .Machine && pu < st.machines.energy.len() {
+        mpbr_min_i64(st.machines.energy[pu], MPBR_DIRECT_ENERGY_RATE)
+    } else if bk == .EnergyCube && pu < st.energy_cubes.cubes.len() {
+        let cube: EnergyCube = st.energy_cubes.cubes[pu]
+        if cube.tier == .Creative {
+            cube.max_rate
+        } else {
+            mpbr_min_i64(cube.energy, cube.max_rate)
+        }
+    } else if bk == .Transmitter {
+        if mpbr_tx_kind(st.transmitters, payload) == .Some(.UniversalCable) {
+            if TransmitterGrid.cluster_of(st.transmitters, payload) is .Some(cb) {
+                let rate: i64 = tx_pull_rate(.UniversalCable, mpbr_tx_tier(st.transmitters, payload))
+                mpbr_min_i64(cb.stored, rate)
+            } else {
+                0i64
+            }
+        } else {
+            0i64
+        }
+    } else if mek_block_is_mb_port(bk) {
+        if mpbr_lookup_formed_mb(st, pos) is .Some((mk, pidx)) {
+            match mk {
+                .Turbine => if pidx < st.multiblocks.turbines.len() { st.multiblocks.turbines[pidx].stored_energy } else { 0i64 },
+                .FusionReactor => if pidx < st.multiblocks.fusions.len() { st.multiblocks.fusions[pidx].energy } else { 0i64 },
+                .InductionMatrix => if pidx < st.multiblocks.matrices.len() {
+                    let m: InductionMatrix = st.multiblocks.matrices[pidx]
+                    let rem: i64 = if m.transfer_cap > m.last_output { m.transfer_cap - m.last_output } else { 0i64 }
+                    mpbr_min_i64(m.energy, rem)
+                } else { 0i64 },
+                _ => 0i64,
+            }
+        } else {
+            0i64
+        }
+    } else {
+        0i64
+    }
+}
+
+priv fn mpbr_extract_energy_out(mut st: MekModState, bk: MekBlockKind, payload: u32, pos: world_pool.DimPos, amount: i64) {
+    if amount <= 0i64 {
+        return
+    }
+    let pu: u64 = payload.to_u64()
+    if bk == .Machine && pu < st.machines.energy.len() {
+        let _: i64 = MekMachinePool.extract_energy(mut st.machines, pu, amount)
+    } else if bk == .EnergyCube && pu < st.energy_cubes.cubes.len() {
+        let cube: EnergyCube = st.energy_cubes.cubes[pu]
+        let _: i64 = EnergyCube.extract(mut cube, amount, false)
+        st.energy_cubes.cubes[pu] = cube
+    } else if bk == .Transmitter {
+        let _: i64 = TransmitterGrid.extract(mut st.transmitters, payload, tx_energy_key(), amount, false)
+    } else if mek_block_is_mb_port(bk) {
+        if mpbr_lookup_formed_mb(st, pos) is .Some((mk, pidx)) {
+            match mk {
+                .Turbine => if pidx < st.multiblocks.turbines.len() {
+                    let t: TurbineWrap = st.multiblocks.turbines[pidx]
+                    let take: i64 = mpbr_min_i64(amount, t.stored_energy)
+                    t.stored_energy -= take
+                    st.multiblocks.turbines[pidx] = t
+                },
+                .FusionReactor => if pidx < st.multiblocks.fusions.len() {
+                    let f: FusionReactor = st.multiblocks.fusions[pidx]
+                    let _: i64 = FusionReactor.extract_energy(mut f, amount)
+                    st.multiblocks.fusions[pidx] = f
+                },
+                .InductionMatrix => if pidx < st.multiblocks.matrices.len() {
+                    let m: InductionMatrix = st.multiblocks.matrices[pidx]
+                    let _: i64 = InductionMatrix.extract(mut m, amount)
+                    st.multiblocks.matrices[pidx] = m
+                },
+                _ => {},
+            }
+        }
+    }
+}
+
+priv fn mpbr_insert_energy_in(mut st: MekModState, bk: MekBlockKind, payload: u32, pos: world_pool.DimPos, amount: i64) -> i64 {
+    if amount <= 0i64 {
+        return 0i64
+    }
+    let pu: u64 = payload.to_u64()
+    if bk == .Machine && pu < st.machines.energy.len() {
+        MekMachinePool.insert_energy(mut st.machines, pu, amount)
+    } else if bk == .EnergyCube && pu < st.energy_cubes.cubes.len() {
+        let cube: EnergyCube = st.energy_cubes.cubes[pu]
+        let accepted: i64 = EnergyCube.insert(mut cube, amount, false)
+        st.energy_cubes.cubes[pu] = cube
+        accepted
+    } else if bk == .Transmitter {
+        if mpbr_tx_kind(st.transmitters, payload) == .Some(.UniversalCable) {
+            let rate: i64 = tx_pull_rate(.UniversalCable, mpbr_tx_tier(st.transmitters, payload))
+            TransmitterGrid.insert(mut st.transmitters, payload, tx_energy_key(), mpbr_min_i64(amount, rate), false)
+        } else {
+            0i64
+        }
+    } else if mek_block_is_mb_port(bk) {
+        if mpbr_lookup_formed_mb(st, pos) is .Some((mk, pidx)) {
+            match mk {
+                .InductionMatrix => if pidx < st.multiblocks.matrices.len() {
+                    let m: InductionMatrix = st.multiblocks.matrices[pidx]
+                    let accepted: i64 = InductionMatrix.insert(mut m, amount)
+                    st.multiblocks.matrices[pidx] = m
+                    accepted
+                } else { 0i64 },
+                .Sps => if pidx < st.multiblocks.sps_list.len() {
+                    let s: Sps = st.multiblocks.sps_list[pidx]
+                    let accepted: i64 = Sps.insert_energy(mut s, amount)
+                    st.multiblocks.sps_list[pidx] = s
+                    accepted
+                } else { 0i64 },
+                _ => 0i64,
+            }
+        } else {
+            0i64
+        }
+    } else {
+        0i64
+    }
+}
+
+priv fn mpbr_step_energy(
+    mut st: MekModState,
+    src_bk: MekBlockKind,
+    src_p: u32,
+    src_pos: world_pool.DimPos,
+    dst_bk: MekBlockKind,
+    dst_p: u32,
+    dst_pos: world_pool.DimPos,
+) {
+    let avail: i64 = mpbr_probe_energy_out(st, src_bk, src_p, src_pos)
+    if avail <= 0i64 {
+        return
+    }
+    let accepted: i64 = mpbr_insert_energy_in(mut st, dst_bk, dst_p, dst_pos, avail)
+    if accepted > 0i64 {
+        mpbr_extract_energy_out(mut st, src_bk, src_p, src_pos, accepted)
+    }
+}
+
+priv fn mpbr_step_fluid(
+    mut st: MekModState,
+    src_bk: MekBlockKind,
+    src_p: u32,
+    src_pos: world_pool.DimPos,
+    dst_bk: MekBlockKind,
+    dst_p: u32,
+    dst_pos: world_pool.DimPos,
+) {
+    let spu: u64 = src_p.to_u64()
+    let dpu: u64 = dst_p.to_u64()
+    // Determine source fluid `(key_bits, avail_mb)`.
+    let (fk, avail_mb): (u64, i64) = if src_bk == .Machine && spu < st.machines.fluid_out_key.len() {
+        (st.machines.fluid_out_key[spu], mpbr_min_i64(st.machines.fluid_out_mb[spu], MPBR_DIRECT_FLUID_MB))
+    } else if src_bk == .Transmitter {
+        if mpbr_tx_kind(st.transmitters, src_p) == .Some(.MechanicalPipe) {
+            if TransmitterGrid.cluster_of(st.transmitters, src_p) is .Some(cb) {
+                let rate_drop: i64 = tx_pull_rate(.MechanicalPipe, mpbr_tx_tier(st.transmitters, src_p))
+                (cb.stored_key.bits, mpbr_min_i64(cb.stored, rate_drop) / MPBR_DROPLETS_PER_MB)
+            } else {
+                (0u64, 0i64)
+            }
+        } else {
+            (0u64, 0i64)
+        }
+    } else if src_bk == .DynamicValve {
+        if mpbr_lookup_formed_mb(st, src_pos) is .Some((.DynamicTank, tidx)) {
+            if tidx < st.multiblocks.tanks.len() {
+                let t: DynamicTank = st.multiblocks.tanks[tidx]
+                if t.content_kind == TANK_CONTENT_FLUID && t.amount >= MPBR_DROPLETS_PER_MB {
+                    (fluid_key(t.content_id).bits, mpbr_min_i64(t.amount / MPBR_DROPLETS_PER_MB, MPBR_DIRECT_FLUID_MB))
+                } else { (0u64, 0i64) }
+            } else { (0u64, 0i64) }
+        } else { (0u64, 0i64) }
+    } else {
+        (0u64, 0i64)
+    }
+    if fk == 0u64 || avail_mb <= 0i64 {
+        return
+    }
+    let fid: u16 = resource.key_id(resource.key_from_bits(fk)).to_u16()
+    let moved_mb: i64 = if dst_bk == .Machine && dpu < st.machines.fluid_in_key.len() {
+        MekMachinePool.insert_fluid_in(mut st.machines, dpu, fk, avail_mb)
+    } else if dst_bk == .Transmitter {
+        if mpbr_tx_kind(st.transmitters, dst_p) == .Some(.MechanicalPipe) {
+            let rate_mb: i64 = tx_pull_rate(.MechanicalPipe, mpbr_tx_tier(st.transmitters, dst_p)) / MPBR_DROPLETS_PER_MB
+            let want_mb: i64 = mpbr_min_i64(avail_mb, rate_mb)
+            let acc_drop: i64 = TransmitterGrid.insert(mut st.transmitters, dst_p, resource.key_from_bits(fk), want_mb * MPBR_DROPLETS_PER_MB, false)
+            let rem_drop: i64 = acc_drop % MPBR_DROPLETS_PER_MB
+            if rem_drop > 0i64 {
+                let _: i64 = TransmitterGrid.extract(mut st.transmitters, dst_p, resource.key_from_bits(fk), rem_drop, false)
+            }
+            acc_drop / MPBR_DROPLETS_PER_MB
+        } else { 0i64 }
+    } else if dst_bk == .DynamicValve {
+        if mpbr_lookup_formed_mb(st, dst_pos) is .Some((.DynamicTank, tidx)) {
+            if tidx < st.multiblocks.tanks.len() && fid != FLUID_EMPTY {
+                let t: DynamicTank = st.multiblocks.tanks[tidx]
+                let acc_drop: i64 = DynamicTank.insert_fluid(mut t, fid, avail_mb * MPBR_DROPLETS_PER_MB)
+                st.multiblocks.tanks[tidx] = t
+                acc_drop / MPBR_DROPLETS_PER_MB
+            } else { 0i64 }
+        } else { 0i64 }
+    } else {
+        0i64
+    }
+    if moved_mb <= 0i64 {
+        return
+    }
+    if src_bk == .Machine && spu < st.machines.fluid_out_key.len() {
+        let _: i64 = MekMachinePool.extract_fluid_out(mut st.machines, spu, moved_mb)
+    } else if src_bk == .Transmitter {
+        let _: i64 = TransmitterGrid.extract(mut st.transmitters, src_p, resource.key_from_bits(fk), moved_mb * MPBR_DROPLETS_PER_MB, false)
+    } else if src_bk == .DynamicValve {
+        if mpbr_lookup_formed_mb(st, src_pos) is .Some((.DynamicTank, tidx)) {
+            if tidx < st.multiblocks.tanks.len() {
+                let t: DynamicTank = st.multiblocks.tanks[tidx]
+                let _: i64 = DynamicTank.extract_fluid(mut t, fid, moved_mb * MPBR_DROPLETS_PER_MB)
+                st.multiblocks.tanks[tidx] = t
+            }
+        }
+    }
+}
+
+priv fn mpbr_step_chemical(
+    mut st: MekModState,
+    src_bk: MekBlockKind,
+    src_p: u32,
+    src_pos: world_pool.DimPos,
+    dst_bk: MekBlockKind,
+    dst_p: u32,
+    dst_pos: world_pool.DimPos,
+) {
+    let spu: u64 = src_p.to_u64()
+    let dpu: u64 = dst_p.to_u64()
+    let (ck, avail_mb, use_out2): (u64, i64, bool) = if src_bk == .Machine && spu < st.machines.chem_out_key.len() {
+        if st.machines.chem_out_key[spu] != 0u64 && st.machines.chem_out_mb[spu] > 0i64 {
+            (st.machines.chem_out_key[spu], mpbr_min_i64(st.machines.chem_out_mb[spu], MPBR_DIRECT_CHEM_MB), false)
+        } else {
+            (st.machines.chem_out2_key[spu], mpbr_min_i64(st.machines.chem_out2_mb[spu], MPBR_DIRECT_CHEM_MB), true)
+        }
+    } else if src_bk == .Transmitter {
+        if mpbr_tx_kind(st.transmitters, src_p) == .Some(.PressurizedTube) {
+            if TransmitterGrid.cluster_of(st.transmitters, src_p) is .Some(cb) {
+                let rate_drop: i64 = tx_pull_rate(.PressurizedTube, mpbr_tx_tier(st.transmitters, src_p))
+                (cb.stored_key.bits, mpbr_min_i64(cb.stored, rate_drop) / MPBR_DROPLETS_PER_MB, false)
+            } else { (0u64, 0i64, false) }
+        } else { (0u64, 0i64, false) }
+    } else if src_bk == .DynamicValve {
+        if mpbr_lookup_formed_mb(st, src_pos) is .Some((.DynamicTank, tidx)) {
+            if tidx < st.multiblocks.tanks.len() {
+                let t: DynamicTank = st.multiblocks.tanks[tidx]
+                if t.content_kind == TANK_CONTENT_CHEMICAL && t.amount >= MPBR_DROPLETS_PER_MB {
+                    (chemical_key(t.content_id).bits, mpbr_min_i64(t.amount / MPBR_DROPLETS_PER_MB, MPBR_DIRECT_CHEM_MB), false)
+                } else { (0u64, 0i64, false) }
+            } else { (0u64, 0i64, false) }
+        } else { (0u64, 0i64, false) }
+    } else {
+        (0u64, 0i64, false)
+    }
+    if ck == 0u64 || avail_mb <= 0i64 {
+        return
+    }
+    let cid: u16 = resource.key_id(resource.key_from_bits(ck)).to_u16()
+    let moved_mb: i64 = if dst_bk == .Machine && dpu < st.machines.chem_in_key.len() {
+        let added: i64 = MekMachinePool.insert_chem_in(mut st.machines, dpu, ck, avail_mb)
+        if added == 0i64 && st.machines.kind[dpu] == .ChemicalInfuser {
+            MekMachinePool.insert_chem_in2(mut st.machines, dpu, ck, avail_mb)
+        } else {
+            added
+        }
+    } else if dst_bk == .Transmitter {
+        if mpbr_tx_kind(st.transmitters, dst_p) == .Some(.PressurizedTube) {
+            let rate_mb: i64 = tx_pull_rate(.PressurizedTube, mpbr_tx_tier(st.transmitters, dst_p)) / MPBR_DROPLETS_PER_MB
+            let want_mb: i64 = mpbr_min_i64(avail_mb, rate_mb)
+            let acc_drop: i64 = TransmitterGrid.insert(mut st.transmitters, dst_p, resource.key_from_bits(ck), want_mb * MPBR_DROPLETS_PER_MB, false)
+            let rem_drop: i64 = acc_drop % MPBR_DROPLETS_PER_MB
+            if rem_drop > 0i64 {
+                let _: i64 = TransmitterGrid.extract(mut st.transmitters, dst_p, resource.key_from_bits(ck), rem_drop, false)
+            }
+            acc_drop / MPBR_DROPLETS_PER_MB
+        } else { 0i64 }
+    } else if dst_bk == .DynamicValve {
+        if mpbr_lookup_formed_mb(st, dst_pos) is .Some((.DynamicTank, tidx)) {
+            if tidx < st.multiblocks.tanks.len() && cid != CHEM_EMPTY {
+                let t: DynamicTank = st.multiblocks.tanks[tidx]
+                let acc_drop: i64 = DynamicTank.insert_chemical(mut t, cid, avail_mb * MPBR_DROPLETS_PER_MB)
+                st.multiblocks.tanks[tidx] = t
+                acc_drop / MPBR_DROPLETS_PER_MB
+            } else { 0i64 }
+        } else { 0i64 }
+    } else {
+        0i64
+    }
+    if moved_mb <= 0i64 {
+        return
+    }
+    if src_bk == .Machine && spu < st.machines.chem_out_key.len() {
+        if use_out2 {
+            let _: i64 = MekMachinePool.extract_chem_out2(mut st.machines, spu, moved_mb)
+        } else {
+            let _: i64 = MekMachinePool.extract_chem_out(mut st.machines, spu, moved_mb)
+        }
+    } else if src_bk == .Transmitter {
+        let _: i64 = TransmitterGrid.extract(mut st.transmitters, src_p, resource.key_from_bits(ck), moved_mb * MPBR_DROPLETS_PER_MB, false)
+    } else if src_bk == .DynamicValve {
+        if mpbr_lookup_formed_mb(st, src_pos) is .Some((.DynamicTank, tidx)) {
+            if tidx < st.multiblocks.tanks.len() {
+                let t: DynamicTank = st.multiblocks.tanks[tidx]
+                let _: i64 = DynamicTank.extract_chemical(mut t, cid, moved_mb * MPBR_DROPLETS_PER_MB)
+                st.multiblocks.tanks[tidx] = t
+            }
+        }
+    }
+}
+
+priv fn mpbr_deliver_arrivals(mut st: MekModState) {
+    let i: u64 = 0u64
+    while i < st.transit_arrivals.len() {
+        let arr: TransitArrival = st.transit_arrivals[i]
+        let (node, face): (u32, u8) = match arr.kind {
+            .Delivered => (arr.node, arr.face),
+            .Returned => (arr.origin_node, arr.origin_face),
+            .Stranded => (arr.node, arr.face),
+        }
+        let nu: u64 = node.to_u64()
+        if arr.kind != .Stranded && nu < st.transmitters.gm.node_dim.len() && nu < st.transmitters.gm.node_pos.len() {
+            let dim: i32 = st.transmitters.gm.node_dim[nu]
+            let (nx, ny, nz): (i32, i32, i32) = graph.unpack_pos(st.transmitters.gm.node_pos[nu])
+            if world_pool.DimPos.offset(world_pool.DimPos.new(dim, nx, ny, nz), face) is .Some(nb_pos) {
+                if world_pool.WorldPool.get_at(st.world_pool, nb_pos) is .Some(h) {
+                    if world_pool.WorldPool.dense_of(st.world_pool, h) is .Some(d) {
+                        let du: u64 = d.to_u64()
+                        if du < st.world_payload.len() {
+                            let bk_opt: Option<MekBlockKind> = mek_block_kind_from_u16(st.world_pool.dense_kind[du])
+                            if bk_opt == .Some(.Machine) {
+                                let midx: u64 = st.world_payload[du].to_u64()
+                                if midx < st.machines.input_inv.len() {
+                                    if arr.kind == .Delivered {
+                                        let accepted: i64 = resource.Inventory.insert(mut st.machines.input_inv[midx], arr.key, arr.amount, false)
+                                        if accepted < arr.amount {
+                                            let _: Option<u32> = TransitRing.return_arrival(mut st.transit, arr, arr.amount - accepted)
+                                        }
+                                    } else {
+                                        let _: i64 = resource.Inventory.insert(mut st.machines.output_inv[midx], arr.key, arr.amount, false)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn mpbr_step_item_into_transporter(
+    mut st: MekModState,
+    src_h: world_pool.WorldHandle,
+    src_m: u64,
+    src_node: u32,
+    origin_face: u8,
+) {
+    if st.transit.capacity == 0u32 || src_m >= st.machines.output_inv.len() {
+        return
+    }
+    let tier: TxTier = mpbr_tx_tier(st.transmitters, src_node)
+    let pull_max: i64 = tx_transporter_pull_stack(tier)
+    let speed_q16: u32 = tx_transporter_speed_q16(tier)
+    let s: u64 = 0u64
+    let slots: u64 = resource.Inventory.slot_count(st.machines.output_inv[src_m])
+    while s < slots {
+        let stk: resource.ResourceStack = resource.Inventory.get(st.machines.output_inv[src_m], s)
+        if !resource.stack_is_empty(stk) {
+            let want: i64 = mpbr_min_i64(stk.amount, pull_max)
+            // Find the first reachable input-capable machine on the same transporter cluster.
+            let pi: u64 = 0u64
+            while pi < st.eject_pairs.len() {
+                let (tx_h, sink_h, sink_face): (world_pool.WorldHandle, world_pool.WorldHandle, u8) = st.eject_pairs[pi]
+                if sink_h != src_h {
+                    if world_pool.WorldPool.dense_of(st.world_pool, tx_h) is .Some(td) {
+                        if world_pool.WorldPool.dense_of(st.world_pool, sink_h) is .Some(sd) {
+                            let tdu: u64 = td.to_u64()
+                            let sdu: u64 = sd.to_u64()
+                            if tdu < st.world_payload.len() && sdu < st.world_payload.len() {
+                                let tbk: Option<MekBlockKind> = mek_block_kind_from_u16(st.world_pool.dense_kind[tdu])
+                                let sbk: Option<MekBlockKind> = mek_block_kind_from_u16(st.world_pool.dense_kind[sdu])
+                                if tbk == .Some(.Transmitter) && sbk == .Some(.Machine) {
+                                    let dst_node: u32 = st.world_payload[tdu]
+                                    if mpbr_tx_kind(st.transmitters, dst_node) == .Some(.LogisticalTransporter) {
+                                        let connected: bool = src_node == dst_node
+                                            || TransmitterGrid.same_cluster(st.transmitters, src_node, dst_node)
+                                        let s_opp: u8 = graph.dir_opposite(sink_face)
+                                        let item_ok: bool = (world_pool.SidePortTable.get_kind_mask(st.ports, td, sink_face)
+                                            & world_pool.SidePortTable.get_kind_mask(st.ports, sd, s_opp)
+                                            & MEK_PORT_MASK_ITEM) != 0u8
+                                        if connected && item_ok {
+                                            let sink_m: u64 = st.world_payload[sdu].to_u64()
+                                            if sink_m < st.machines.input_inv.len() {
+                                                let can: i64 = resource.Inventory.insert(mut st.machines.input_inv[sink_m], stk.key, want, true)
+                                                if can > 0i64 {
+                                                    let color: u8 = if src_node.to_u64() < st.transmitters.node_color.len() {
+                                                        st.transmitters.node_color[src_node.to_u64()]
+                                                    } else {
+                                                        TRANSIT_COLOR_NONE
+                                                    }
+                                                    if TransitRing.spawn_packet_from(
+                                                        mut st.transit,
+                                                        stk.key,
+                                                        can,
+                                                        color,
+                                                        src_node,
+                                                        origin_face,
+                                                        dst_node,
+                                                        sink_face,
+                                                        speed_q16,
+                                                    ).is_some() {
+                                                        let _: resource.ResourceStack = resource.Inventory.extract_at(mut st.machines.output_inv[src_m], s, can, false)
+                                                    }
+                                                    return
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                pi += 1u64
+            }
+            return
+        }
+        s += 1u64
+    }
+}
+
+/// Bridges `world_pool.SidePortTable.auto_eject_pairs` between placed machines, Energy Cubes,
+/// formed multiblock valves/ports, and `TransmitterGrid` / `TransitRing` with zero heap
+/// allocations once `st.eject_pairs` is warmed up.
+pub fn mek_step_port_transfers(mut st: MekModState) {
+    if st.transit_arrivals.len() > 0u64 {
+        mpbr_deliver_arrivals(mut st)
+    }
+    if world_pool.WorldPool.count(st.world_pool) < 2u32 {
+        return
+    }
+    st.eject_pairs.clear()
+    let _: u32 = world_pool.SidePortTable.auto_eject_pairs(st.ports, st.world_pool, mut st.eject_pairs)
+    let n: u64 = st.eject_pairs.len()
+    let i: u64 = 0u64
+    while i < n {
+        let (src_h, dst_h, face): (world_pool.WorldHandle, world_pool.WorldHandle, u8) = st.eject_pairs[i]
+        let opp: u8 = graph.dir_opposite(face)
+        if world_pool.WorldPool.dense_of(st.world_pool, src_h) is .Some(src_d) {
+            if world_pool.WorldPool.dense_of(st.world_pool, dst_h) is .Some(dst_d) {
+                let sdu: u64 = src_d.to_u64()
+                let ddu: u64 = dst_d.to_u64()
+                if sdu < st.world_payload.len() && ddu < st.world_payload.len() {
+                    let src_rs: u8 = world_pool.SidePortTable.get_redstone_mode(st.ports, src_d, face)
+                    let dst_rs: u8 = world_pool.SidePortTable.get_redstone_mode(st.ports, dst_d, opp)
+                    if world_pool.redstone_allows(src_rs, false) && world_pool.redstone_allows(dst_rs, false) {
+                        let .Some(src_bk) = mek_block_kind_from_u16(st.world_pool.dense_kind[sdu]) else {
+                            i += 1u64
+                            continue
+                        }
+                        let .Some(dst_bk) = mek_block_kind_from_u16(st.world_pool.dense_kind[ddu]) else {
+                            i += 1u64
+                            continue
+                        }
+                        if !(src_bk == .Transmitter && dst_bk == .Transmitter) {
+                            let overlap: u8 = world_pool.SidePortTable.get_kind_mask(st.ports, src_d, face)
+                                & world_pool.SidePortTable.get_kind_mask(st.ports, dst_d, opp)
+                            let src_p: u32 = st.world_payload[sdu]
+                            let dst_p: u32 = st.world_payload[ddu]
+                            let src_pos: world_pool.DimPos = st.world_pool.dense_pos[sdu]
+                            let dst_pos: world_pool.DimPos = st.world_pool.dense_pos[ddu]
+
+                            if (overlap & MEK_PORT_MASK_ENERGY) != 0u8 {
+                                mpbr_step_energy(mut st, src_bk, src_p, src_pos, dst_bk, dst_p, dst_pos)
+                            }
+                            if (overlap & MEK_PORT_MASK_FLUID) != 0u8 {
+                                mpbr_step_fluid(mut st, src_bk, src_p, src_pos, dst_bk, dst_p, dst_pos)
+                            }
+                            if (overlap & MEK_PORT_MASK_CHEMICAL) != 0u8 {
+                                mpbr_step_chemical(mut st, src_bk, src_p, src_pos, dst_bk, dst_p, dst_pos)
+                            }
+                            if (overlap & MEK_PORT_MASK_ITEM) != 0u8 {
+                                if src_bk == .Machine && dst_bk == .Machine {
+                                    let _: i64 = transfer_items_out_to_in(mut st.machines, src_p.to_u64(), dst_p.to_u64(), MPBR_DIRECT_ITEMS)
+                                } else if src_bk == .Machine && dst_bk == .Transmitter {
+                                    if mpbr_tx_kind(st.transmitters, dst_p) == .Some(.LogisticalTransporter) {
+                                        mpbr_step_item_into_transporter(mut st, src_h, src_p.to_u64(), dst_p, opp)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+}

@@ -1153,3 +1153,139 @@ pub fn QioManager.decode_blob(raw: [u8], max_bytes: u32) -> QioManager fails { s
     }
     mgr
 }
+
+/// Archetype of a non-array placed QIO peripheral block (`0` drive slots).
+@derive(Copy, Eq)
+pub enum QioNodeKind {
+    /// Placed QIO Dashboard terminal accessing a bound frequency.
+    Dashboard,
+    /// Placed QIO Importer pulling items from an adjacent inventory into its frequency.
+    Importer,
+    /// Placed QIO Exporter pushing filtered items from its frequency into an adjacent inventory.
+    Exporter,
+    /// Placed QIO Redstone Adapter emitting redstone when a tracked item crosses its threshold.
+    RedstoneAdapter,
+}
+
+/// Converts a `QioNodeKind` to its compact wire discriminant (`0..=3`).
+pub fn qio_node_kind_to_u8(kind: QioNodeKind) -> u8 {
+    match kind {
+        .Dashboard => 0u8,
+        .Importer => 1u8,
+        .Exporter => 2u8,
+        .RedstoneAdapter => 3u8,
+    }
+}
+
+/// Converts a wire discriminant (`0..=3`) back into a `QioNodeKind`.
+pub fn qio_node_kind_from_u8(raw: u8) -> Option<QioNodeKind> {
+    match raw {
+        0u8 => .Some(.Dashboard),
+        1u8 => .Some(.Importer),
+        2u8 => .Some(.Exporter),
+        3u8 => .Some(.RedstoneAdapter),
+        _ => .None,
+    }
+}
+
+/// Dedicated SoA pool of placed QIO peripheral blocks (`Dashboard`, `Importer`, `Exporter`,
+/// `RedstoneAdapter`), replacing the legacy bit-31 `QioDriveArray.array_id` dashboard hack.
+pub struct QioNodePool {
+    /// Spatial `WorldPool` handle per live node row.
+    pub handles: Vec<world_pool.WorldHandle>,
+    /// Peripheral archetype per row.
+    pub kinds: Vec<QioNodeKind>,
+    /// Dimension identifier per row.
+    pub dim: Vec<i32>,
+    /// Block X coordinate per row.
+    pub x: Vec<i32>,
+    /// Block Y coordinate per row.
+    pub y: Vec<i32>,
+    /// Block Z coordinate per row.
+    pub z: Vec<i32>,
+    /// Bound canonical QIO frequency, or `.None` when offline.
+    pub freq: Vec<Option<QioFreqKey>>,
+    /// Target `ResourceKey.bits` used by `RedstoneAdapter` or `Exporter` filter.
+    pub target_key: Vec<u64>,
+    /// Threshold count for `RedstoneAdapter` or per-tick rate for `Importer`/`Exporter`.
+    pub rate_or_threshold: Vec<i64>,
+}
+
+/// Creates an empty `QioNodePool`.
+pub fn QioNodePool.new() -> QioNodePool {
+    QioNodePool {
+        handles: Vec.new<world_pool.WorldHandle>(),
+        kinds: Vec.new<QioNodeKind>(),
+        dim: Vec.new<i32>(),
+        x: Vec.new<i32>(),
+        y: Vec.new<i32>(),
+        z: Vec.new<i32>(),
+        freq: Vec.new<Option<QioFreqKey>>(),
+        target_key: Vec.new<u64>(),
+        rate_or_threshold: Vec.new<i64>(),
+    }
+}
+
+/// Returns the number of placed QIO peripheral nodes stored in `pool`.
+pub fn QioNodePool.len(pool: QioNodePool) -> u64 {
+    pool.kinds.len()
+}
+
+/// Appends a QIO peripheral node of `kind` at `(dim, x, y, z)` and returns its row index.
+pub fn QioNodePool.add(
+    mut pool: QioNodePool,
+    handle: world_pool.WorldHandle,
+    kind: QioNodeKind,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> u64 {
+    let idx: u64 = pool.kinds.len()
+    pool.handles.push(handle)
+    pool.kinds.push(kind)
+    pool.dim.push(dim)
+    pool.x.push(x)
+    pool.y.push(y)
+    pool.z.push(z)
+    pool.freq.push(.None)
+    pool.target_key.push(0u64)
+    pool.rate_or_threshold.push(0i64)
+    idx
+}
+
+/// Swap-removes QIO peripheral node row `idx` using `world_pool.swap_pop_*` and returns the
+/// `WorldHandle` of the former tail row if a row moved into `idx`.
+pub fn QioNodePool.swap_remove(mut pool: QioNodePool, idx: u64) -> Option<world_pool.WorldHandle> {
+    let n: u64 = pool.kinds.len()
+    if idx >= n {
+        return .None
+    }
+    let last: u64 = n - 1u64
+    let has_moved: bool = idx < last
+    let moved_handle: Option<world_pool.WorldHandle> = if has_moved {
+        .Some(pool.handles[last])
+    } else {
+        .None
+    }
+    let sw: world_pool.RemoveSwap = world_pool.RemoveSwap {
+        removed_dense: idx.to_u32(),
+        moved_from_dense: last.to_u32(),
+        has_moved: has_moved,
+        removed_kind: 0u16,
+    }
+    world_pool.swap_pop<world_pool.WorldHandle>(mut pool.handles, sw)
+    world_pool.swap_pop<QioNodeKind>(mut pool.kinds, sw)
+    world_pool.swap_pop_i32(mut pool.dim, sw)
+    world_pool.swap_pop_i32(mut pool.x, sw)
+    world_pool.swap_pop_i32(mut pool.y, sw)
+    world_pool.swap_pop_i32(mut pool.z, sw)
+    let _: Option<Option<QioFreqKey>> = try {
+        .Some(pool.freq.swap_remove(idx)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    world_pool.swap_pop_u64(mut pool.target_key, sw)
+    world_pool.swap_pop_i64(mut pool.rate_or_threshold, sw)
+    moved_handle
+}
