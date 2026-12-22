@@ -293,6 +293,7 @@ pub fn JeiCatalog.search_into(
         return
     }
 
+    let can_trigram: bool = cat.built && cat.name_index.entry_count.to_u64() == n
     let words: u64 = (n + 63u64) >> 6u64
     let seen: Vec<u64> = Vec.filled<u64>(words, 0u64)
     let cand: Vec<u32> = Vec.new<u32>()
@@ -304,18 +305,20 @@ pub fn JeiCatalog.search_into(
         // Pick the longest positive Name term to seed `text.TrigramIndex` candidates.
         let best_ti: u64 = tn
         let best_len: u64 = 0u64
-        let ti: u64 = 0u64
-        while ti < tn {
-            let is_pos_name: bool = !query.clauses[ci].terms[ti].negated
-                && query.clauses[ci].terms[ti].kind == .Name
-            if is_pos_name {
-                let tlen: u64 = query.clauses[ci].terms[ti].text.len()
-                if best_ti == tn || tlen > best_len {
-                    best_ti = ti
-                    best_len = tlen
+        if can_trigram {
+            let ti: u64 = 0u64
+            while ti < tn {
+                let is_pos_name: bool = !query.clauses[ci].terms[ti].negated
+                    && query.clauses[ci].terms[ti].kind == .Name
+                if is_pos_name {
+                    let tlen: u64 = query.clauses[ci].terms[ti].text.len()
+                    if best_ti == tn || tlen > best_len {
+                        best_ti = ti
+                        best_len = tlen
+                    }
                 }
+                ti += 1u64
             }
-            ti += 1u64
         }
 
         if best_ti < tn {
@@ -680,4 +683,155 @@ pub fn HistoryStack.current(h: HistoryStack) -> Option<RecipeView> {
 pub fn HistoryStack.clear(mut h: HistoryStack) {
     h.entries.clear()
     h.cursor = -1i32
+}
+
+// ---------------------------------------------------------------------------
+// SearchHistory (bounded ring of 32 queries navigated with Up/Down)
+// ---------------------------------------------------------------------------
+
+/// Default maximum number of distinct non-empty search queries retained by `SearchHistory`.
+pub const SEARCH_HISTORY_CAPACITY: u32 = 32u32
+
+/// Bounded search query history navigated with `Up` (`prev`) and `Down` (`next`).
+///
+/// Entries are ordered from oldest (`0`) to newest (`entries.len() - 1`). While editing a live
+/// query `cursor` is `-1`; stepping backward saves the live query into `draft` and stepping
+/// forward past the newest entry restores `draft`.
+pub struct SearchHistory {
+    /// Stored non-empty search queries ordered oldest to newest (`<= cap`).
+    pub entries: Vec<str>
+    /// Active browse index (`0..entries.len()`), or `-1` while editing the live draft.
+    pub cursor: i32
+    /// Maximum number of retained queries (defaults to `SEARCH_HISTORY_CAPACITY = 32`).
+    pub cap: u32
+    /// Live in-progress query captured when entering history via `prev` from `cursor == -1`.
+    pub draft: str
+}
+
+/// Creates an empty `SearchHistory` capped at `SEARCH_HISTORY_CAPACITY` (`32`).
+pub fn SearchHistory.new() -> SearchHistory {
+    SearchHistory.with_cap(SEARCH_HISTORY_CAPACITY)
+}
+
+/// Creates an empty `SearchHistory` capped at `cap` (clamped to at least `1`).
+pub fn SearchHistory.with_cap(cap: u32) -> SearchHistory {
+    let eff: u32 = if cap == 0u32 { 1u32 } else { cap }
+    SearchHistory {
+        entries: Vec.with_capacity<str>(eff.to_u64())
+        cursor: -1i32
+        cap: eff
+        draft: ""
+    }
+}
+
+/// Returns the number of queries currently retained in `h`.
+pub fn SearchHistory.len(h: SearchHistory) -> u32 {
+    h.entries.len().to_u32()
+}
+
+priv fn sh_truncate(mut v: Vec<str>, keep: u64) {
+    while v.len() > keep {
+        let _: u64 = try {
+            let dropped: str = v.pop()?
+            dropped.len()
+        } catch {
+            std.NotFound { .. } => 0u64,
+        }
+    }
+}
+
+priv fn sh_remove_at(mut v: Vec<str>, pos: u64) {
+    let n: u64 = v.len()
+    if pos >= n {
+        return
+    }
+    let last: u64 = n - 1u64
+    let i: u64 = pos
+    while i < last {
+        v[i] = v[i + 1u64].clone()
+        i += 1u64
+    }
+    sh_truncate(mut v, last)
+}
+
+/// Records `query` as the newest entry in `h`, deduplicating any earlier identical entry and
+/// evicting the oldest entry past `cap`. Resets `cursor` to `-1` and clears `draft`.
+///
+/// Ignores empty or whitespace-only queries (returning `false`). Returns `true` when `h` changed.
+pub fn SearchHistory.push(mut h: SearchHistory, query: str) -> bool {
+    h.cursor = -1i32
+    h.draft = ""
+    let trimmed: str = query.trim()
+    if trimmed.len() == 0u64 {
+        return false
+    }
+    let n: u64 = h.entries.len()
+    if n > 0u64 && std.bytes.eq(h.entries[n - 1u64], query) {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if std.bytes.eq(h.entries[i], query) {
+            sh_remove_at(mut h.entries, i)
+            break
+        }
+        i += 1u64
+    }
+    let cap_u: u64 = if h.cap == 0u32 { 1u64 } else { h.cap.to_u64() }
+    while h.entries.len() >= cap_u {
+        sh_remove_at(mut h.entries, 0u64)
+    }
+    h.entries.push(query.clone())
+    true
+}
+
+/// Steps backward (older, `Up` arrow) in `h`, returning the selected query or `.None` at the oldest entry.
+///
+/// When called from `cursor == -1`, saves `current` into `h.draft` before jumping to the newest entry.
+pub fn SearchHistory.prev(mut h: SearchHistory, current: str) -> Option<str> {
+    let n: u64 = h.entries.len()
+    if n == 0u64 {
+        return .None
+    }
+    if h.cursor < 0i32 || h.cursor.to_u64() >= n {
+        h.draft = current.clone()
+        h.cursor = (n - 1u64).to_i32()
+        return .Some(h.entries[n - 1u64].clone())
+    }
+    if h.cursor == 0i32 {
+        return .None
+    }
+    h.cursor -= 1i32
+    .Some(h.entries[h.cursor.to_u64()].clone())
+}
+
+/// Steps forward (newer, `Down` arrow) in `h`, returning the next query, restoring `h.draft` when
+/// stepping past the newest entry, or returning `.None` when already at `cursor == -1`.
+pub fn SearchHistory.next(mut h: SearchHistory) -> Option<str> {
+    if h.cursor < 0i32 {
+        return .None
+    }
+    let next_idx: u64 = (h.cursor + 1i32).to_u64()
+    if next_idx < h.entries.len() {
+        h.cursor += 1i32
+        .Some(h.entries[next_idx].clone())
+    } else {
+        h.cursor = -1i32
+        let restored: str = h.draft.clone()
+        h.draft = ""
+        .Some(move restored)
+    }
+}
+
+/// Exits history browse mode without modifying stored queries (resets `cursor` and clears `draft`).
+pub fn SearchHistory.reset_cursor(mut h: SearchHistory) {
+    h.cursor = -1i32
+    h.draft = ""
+}
+
+/// Removes all stored queries and resets `cursor` and `draft`.
+pub fn SearchHistory.clear(mut h: SearchHistory) {
+    h.entries.clear()
+    h.cursor = -1i32
+    h.draft = ""
 }

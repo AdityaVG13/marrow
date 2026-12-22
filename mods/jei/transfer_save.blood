@@ -1290,6 +1290,7 @@ priv const JTS_TLV_TAG_FAVORITES: u16 = 5u16
 priv const JTS_TLV_TAG_HISTORY: u16 = 6u16
 priv const JTS_TLV_TAG_BOOKMARKS_VISIBLE: u16 = 7u16
 priv const JTS_TLV_TAG_DARK: u16 = 8u16
+priv const JTS_TLV_TAG_EDIT_MODE: u16 = 9u16
 
 /// Persisted boolean display preferences stored alongside JEI `MTLV` state.
 @derive(Copy, Eq)
@@ -1318,11 +1319,15 @@ pub struct JeiSavedState {
     pub bookmarks_visible: bool
     /// Whether dark-slate theme polarity is enabled.
     pub dark: bool
+    /// Whether ingredient edit/hide mode is currently enabled.
+    pub edit_mode: bool
 }
 
 /// Encodes `bookmarks`, `groups`, `subsets`, `inv_saves`, `favorites`, `history`,
-/// and display flags into a tagged `save.SaveWriter` (`MTLV` v1) frame.
-pub fn encode_jei_state_tlv_raw(
+/// display flags, and `edit_mode` into a tagged `save.SaveWriter` (`MTLV` v1) frame.
+///
+/// Omits the `edit_mode` tag when `false` so default frames stay byte-identical with v1 writers.
+pub fn encode_jei_state_tlv_with_edit_mode(
     bookmarks: BookmarkList,
     groups: BookmarkGroupBook,
     subsets: SubsetStore,
@@ -1330,6 +1335,7 @@ pub fn encode_jei_state_tlv_raw(
     favorites: FavoriteRecipes,
     history: HistoryStack,
     flags: JeiDisplayFlags,
+    edit_mode: bool,
 ) -> Vec<u8> {
     let w: save.SaveWriter = save.SaveWriter.with_capacity(JEI_STATE_TLV_SCHEMA_VER, 256u64)
 
@@ -1388,7 +1394,24 @@ pub fn encode_jei_state_tlv_raw(
 
     save.SaveWriter.put_bool(mut w, JTS_TLV_TAG_BOOKMARKS_VISIBLE, flags.bookmarks_visible)
     save.SaveWriter.put_bool(mut w, JTS_TLV_TAG_DARK, flags.dark)
+    if edit_mode {
+        save.SaveWriter.put_bool(mut w, JTS_TLV_TAG_EDIT_MODE, true)
+    }
     save.SaveWriter.finish(move w)
+}
+
+/// Encodes `bookmarks`, `groups`, `subsets`, `inv_saves`, `favorites`, `history`,
+/// and display flags into a tagged `save.SaveWriter` (`MTLV` v1) frame.
+pub fn encode_jei_state_tlv_raw(
+    bookmarks: BookmarkList,
+    groups: BookmarkGroupBook,
+    subsets: SubsetStore,
+    inv_saves: InvSaveBank,
+    favorites: FavoriteRecipes,
+    history: HistoryStack,
+    flags: JeiDisplayFlags,
+) -> Vec<u8> {
+    encode_jei_state_tlv_with_edit_mode(bookmarks, groups, subsets, inv_saves, favorites, history, flags, false)
 }
 
 /// Decodes a raw `MTLV` v1 frame written by `encode_jei_state_tlv_raw` using `save.SaveReader`.
@@ -1410,6 +1433,7 @@ pub fn decode_jei_state_tlv_raw(raw: [u8]) -> JeiSavedState fails { save.SaveErr
     let history: HistoryStack = HistoryStack.new()
     let bookmarks_visible: bool = true
     let dark: bool = false
+    let edit_mode: bool = false
     let has_groups: bool = false
 
     loop {
@@ -1526,6 +1550,8 @@ pub fn decode_jei_state_tlv_raw(raw: [u8]) -> JeiSavedState fails { save.SaveErr
             bookmarks_visible = save.SaveReader.read_bool(r, f) ?? true
         } else if f.tag == JTS_TLV_TAG_DARK {
             dark = save.SaveReader.read_bool(r, f) ?? false
+        } else if f.tag == JTS_TLV_TAG_EDIT_MODE {
+            edit_mode = save.SaveReader.read_bool(r, f) ?? false
         }
     }
 
@@ -1550,6 +1576,38 @@ pub fn decode_jei_state_tlv_raw(raw: [u8]) -> JeiSavedState fails { save.SaveErr
         history: move history,
         bookmarks_visible: bookmarks_visible,
         dark: dark,
+        edit_mode: edit_mode,
+    }
+}
+
+/// Encodes JEI runtime state (including `edit_mode`) as an `MTLV` v1 payload wrapped in a
+/// compressed `save.encode_world_save_envelope("jei", ...)` authenticated container.
+pub fn encode_jei_state_envelope_with_edit_mode(
+    bookmarks: BookmarkList,
+    groups: BookmarkGroupBook,
+    subsets: SubsetStore,
+    inv_saves: InvSaveBank,
+    favorites: FavoriteRecipes,
+    history: HistoryStack,
+    flags: JeiDisplayFlags,
+    edit_mode: bool,
+    world_tick: u64,
+) -> Vec<u8> {
+    let tlv: Vec<u8> = encode_jei_state_tlv_with_edit_mode(
+        bookmarks,
+        groups,
+        subsets,
+        inv_saves,
+        favorites,
+        history,
+        flags,
+        edit_mode,
+    )
+    let res: Result<Vec<u8>, save.SaveError> =
+        try save.encode_world_save_envelope("jei", JEI_STATE_ENVELOPE_VER, world_tick, tlv.view_of(), true)
+    match res {
+        .Ok(env) => env,
+        .Err(_) => tlv,
     }
 }
 
@@ -1565,7 +1623,7 @@ pub fn encode_jei_state_envelope(
     flags: JeiDisplayFlags,
     world_tick: u64,
 ) -> Vec<u8> {
-    let tlv: Vec<u8> = encode_jei_state_tlv_raw(
+    encode_jei_state_envelope_with_edit_mode(
         bookmarks,
         groups,
         subsets,
@@ -1573,13 +1631,9 @@ pub fn encode_jei_state_envelope(
         favorites,
         history,
         flags,
+        false,
+        world_tick,
     )
-    let res: Result<Vec<u8>, save.SaveError> =
-        try save.encode_world_save_envelope("jei", JEI_STATE_ENVELOPE_VER, world_tick, tlv.view_of(), true)
-    match res {
-        .Ok(env) => env,
-        .Err(_) => tlv,
-    }
 }
 
 /// Decodes and verifies a JEI world-save `MTLV` envelope (also accepting a raw `MTLV`
@@ -1618,6 +1672,7 @@ pub fn decode_jei_state_envelope(raw: [u8]) -> JeiSavedState fails { save.SaveEr
                         history: HistoryStack.new(),
                         bookmarks_visible: true,
                         dark: false,
+                        edit_mode: false,
                     }
                 },
                 .Err(_) => fail env_err,

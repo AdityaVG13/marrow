@@ -328,6 +328,8 @@ pub struct BookmarkEntry {
     pub key: u64,
     /// Pinned `craft.RecipeDef.id` when `kind` is `Recipe` (`0` for plain items).
     pub recipe_id: u32,
+    /// Canonical recipe category hash (`xxh64("<ns>:<type>", 0)`) when `kind` is `Recipe` (`0` when unspecified).
+    pub category_hash: u64,
     /// Desired target quantity or batch count (always `>= 1` once stored).
     pub count: i64,
 }
@@ -339,17 +341,30 @@ pub fn BookmarkEntry.item(key: u64, count: i64) -> BookmarkEntry {
         kind: .Item,
         key: key,
         recipe_id: 0u32,
+        category_hash: 0u64,
         count: eff,
     }
 }
 
-/// Constructs a pinned-recipe `BookmarkEntry`, clamping `count` to at least `1`.
+/// Constructs a pinned-recipe `BookmarkEntry` with `category_hash = 0`, clamping `count` to at least `1`.
 pub fn BookmarkEntry.recipe(key: u64, recipe_id: u32, count: i64) -> BookmarkEntry {
+    BookmarkEntry.recipe_in_category(key, recipe_id, 0u64, count)
+}
+
+/// Constructs a pinned-recipe `BookmarkEntry` bound to an exact `recipe_id` and `category_hash`,
+/// clamping `count` to at least `1`.
+pub fn BookmarkEntry.recipe_in_category(
+    key: u64,
+    recipe_id: u32,
+    category_hash: u64,
+    count: i64,
+) -> BookmarkEntry {
     let eff: i64 = if count < 1i64 { 1i64 } else { count }
     BookmarkEntry {
         kind: .Recipe,
         key: key,
         recipe_id: recipe_id,
+        category_hash: category_hash,
         count: eff,
     }
 }
@@ -422,7 +437,10 @@ priv fn gs_truncate_groups(mut v: Vec<BookmarkGroup>, keep: u64) {
 }
 
 priv fn gs_entry_same_identity(a: BookmarkEntry, b: BookmarkEntry) -> bool {
-    a.kind == b.kind && a.key == b.key && a.recipe_id == b.recipe_id
+    a.kind == b.kind
+        && a.key == b.key
+        && a.recipe_id == b.recipe_id
+        && (a.kind == .Item || a.category_hash == b.category_hash)
 }
 
 /// Creates a new `BookmarkGroupBook` containing only the empty `"default"` group.
@@ -843,9 +861,10 @@ pub fn BookmarkGroupBook.encode(book: BookmarkGroupBook) -> Vec<u8> {
         let ei: u64 = 0u64
         while ei < write_en {
             let e: BookmarkEntry = book.groups[gi].entries[ei]
+            let has_cat: bool = e.kind == .Recipe && e.category_hash != 0u64
             let kind_b: u8 = match e.kind {
                 .Item => 0u8,
-                .Recipe => 1u8,
+                .Recipe => if has_cat { 2u8 } else { 1u8 },
             }
             buf.push_byte(kind_b)
             buf.push_byte(0u8)
@@ -854,6 +873,9 @@ pub fn BookmarkGroupBook.encode(book: BookmarkGroupBook) -> Vec<u8> {
             buf.push_u32_le(e.recipe_id)
             buf.push_u64_le(e.key)
             buf.push_u64_le(e.count.to_u64())
+            if has_cat {
+                buf.push_u64_le(e.category_hash)
+            }
             ei += 1u64
         }
         gi += 1u64
@@ -950,19 +972,31 @@ priv fn gs_decode_v2_jbm2(data: [u8]) -> BookmarkGroupBook fails { save.SaveErro
         let entries: Vec<BookmarkEntry> = Vec.with_capacity<BookmarkEntry>(entry_count)
         let ei: u64 = 0u64
         while ei < entry_count {
+            if total - cur < 24u64 {
+                fail save.SaveError.Truncated
+            }
             let kind_b: u8 = data[cur]
             if data[cur + 1u64] != 0u8 || data[cur + 2u64] != 0u8 || data[cur + 3u64] != 0u8 {
                 fail save.SaveError.BadHeader
             }
-            let kind: BookmarkEntryKind = match kind_b {
-                0u8 => .Item,
-                1u8 => .Recipe,
+            let (kind, has_cat): (BookmarkEntryKind, bool) = match kind_b {
+                0u8 => (.Item, false),
+                1u8 => (.Recipe, false),
+                2u8 => (.Recipe, true),
                 _ => fail save.SaveError.BadHeader,
             }
             let recipe_id: u32 = std.bytes.load_u32_le(data, cur + 4u64)
             let key: u64 = std.bytes.load_u64_le(data, cur + 8u64)
             let count: i64 = std.bytes.load_i64_le(data, cur + 16u64)
             cur += 24u64
+            let category_hash: u64 = 0u64
+            if has_cat {
+                if total - cur < 8u64 {
+                    fail save.SaveError.Truncated
+                }
+                category_hash = std.bytes.load_u64_le(data, cur)
+                cur += 8u64
+            }
             if key == 0u64 || count < 1i64 {
                 fail save.SaveError.BadHeader
             }
@@ -970,6 +1004,7 @@ priv fn gs_decode_v2_jbm2(data: [u8]) -> BookmarkGroupBook fails { save.SaveErro
                 kind: kind,
                 key: key,
                 recipe_id: recipe_id,
+                category_hash: category_hash,
                 count: count,
             }
             let d: u64 = 0u64
@@ -2238,12 +2273,16 @@ pub enum ExtField {
     Name,
     /// Owning mod identifier (`@mod`).
     Mod,
-    /// Tooltip or lore text (`#tooltip`).
+    /// Tooltip or lore text (`$tooltip`).
     Tooltip,
-    /// Item tag (`$tag` or `%tag`).
+    /// Item tag (`#tag`).
     Tag,
     /// Dominant item color label (`^color`).
     Color,
+    /// Creative tab identifier or title (`%creative_tab`).
+    CreativeTab,
+    /// Canonical resource identifier (`&resource_id`, e.g. `minecraft:iron_ingot`).
+    ResourceId,
 }
 
 /// Matching mode applied to an `ExtQueryTerm`.
@@ -2281,9 +2320,9 @@ pub struct ExtQueryClause {
 
 /// Parsed Extended+ search query in disjunctive normal form (OR of AND clauses).
 ///
-/// Supports `=` exact, `&` explicit AND, whitespace implicit AND, `|` OR, `-` NOT,
-/// `@mod`, `#tooltip`, `$tag`/`%tag`, `^color`, `"quoted phrase"`, wildcard globs
-/// (`*`/`?`), and bounded Thompson-NFA `r/.../` regexes.
+/// Supports `=` exact, whitespace implicit AND, `|` OR, `-` NOT, `@mod`, `#tag`,
+/// `$tooltip`, `%creative_tab`, `^color`, `&resource_id`, `"quoted phrase"`,
+/// wildcard globs (`*`/`?`), and bounded Thompson-NFA `r/.../` regexes.
 pub struct ExtQuery {
     /// Non-empty OR clauses; an empty query matches every item.
     pub clauses: Vec<ExtQueryClause>,
@@ -2297,7 +2336,7 @@ pub struct ExtItemFields {
     pub name: str,
     /// Owning mod identifier matched by `@mod`.
     pub mod_id: str,
-    /// Tooltip or lore text matched by `#tooltip`.
+    /// Tooltip or lore text matched by `$tooltip`.
     pub tooltip: str,
     /// Dominant color label matched by `^color`.
     pub color: str,
@@ -2309,11 +2348,11 @@ pub struct ExtSearchTarget {
     pub name: str,
     /// Owning mod identifier matched by `@mod`.
     pub mod_id: str,
-    /// Tooltip or lore text matched by `#tooltip`.
+    /// Tooltip or lore text matched by `$tooltip`.
     pub tooltip: str,
     /// Dominant color label matched by `^color`.
     pub color: str,
-    /// Tag strings matched by `$tag` and `%tag`.
+    /// Tag strings matched by `#tag`.
     pub tags: Vec<str>,
 }
 
@@ -2323,7 +2362,7 @@ pub fn ExtQuery.is_empty(query: ExtQuery) -> bool {
 }
 
 priv fn gs_is_sep(b: u8) -> bool {
-    gs_is_ws(b) || b == 124u8 || b == 38u8
+    gs_is_ws(b) || b == 124u8
 }
 
 /// Parses an Extended+ search query string into an `ExtQuery`.
@@ -2336,7 +2375,7 @@ pub fn ExtQuery.parse(input: str) -> ExtQuery {
     let i: u64 = 0u64
 
     while i < n {
-        while i < n && (gs_is_ws(raw[i]) || raw[i] == 38u8) {
+        while i < n && gs_is_ws(raw[i]) {
             i += 1u64
         }
         if i >= n {
@@ -2370,13 +2409,19 @@ pub fn ExtQuery.parse(input: str) -> ExtQuery {
                 field = .Mod
                 i += 1u64
             } else if sig == 35u8 {
+                field = .Tag
+                i += 1u64
+            } else if sig == 36u8 {
                 field = .Tooltip
                 i += 1u64
-            } else if sig == 36u8 || sig == 37u8 {
-                field = .Tag
+            } else if sig == 37u8 {
+                field = .CreativeTab
                 i += 1u64
             } else if sig == 94u8 {
                 field = .Color
+                i += 1u64
+            } else if sig == 38u8 {
+                field = .ResourceId
                 i += 1u64
             }
         }
@@ -2520,6 +2565,8 @@ priv fn gs_match_term_fields(
     term: ExtQueryTerm,
     fields: ExtItemFields,
     tags: [str],
+    creative_tab: str,
+    resource_id: str,
 ) -> bool {
     let hit: bool = match term.field {
         .Name => gs_match_value(query, term, fields.name),
@@ -2527,6 +2574,8 @@ priv fn gs_match_term_fields(
         .Tooltip => gs_match_value(query, term, fields.tooltip),
         .Color => gs_match_value(query, term, fields.color),
         .Tag => gs_match_any_tag(query, term, tags),
+        .CreativeTab => gs_match_value(query, term, creative_tab),
+        .ResourceId => gs_match_value(query, term, resource_id),
     }
     if term.negated { !hit } else { hit }
 }
@@ -2542,6 +2591,8 @@ priv fn gs_match_term_target(
         .Tooltip => gs_match_value(query, term, target.tooltip),
         .Color => gs_match_value(query, term, target.color),
         .Tag => gs_match_any_tag(query, term, target.tags.view_of()),
+        .CreativeTab => gs_match_value(query, term, ""),
+        .ResourceId => gs_match_value(query, term, ""),
     }
     if term.negated { !hit } else { hit }
 }
@@ -2552,6 +2603,8 @@ priv fn gs_match_term_catalog(
     cat: JeiCatalog,
     idx: u32,
     color: str,
+    creative_tab: str,
+    resource_id: str,
 ) -> bool {
     let iu: u64 = idx.to_u64()
     let hit: bool = match term.field {
@@ -2563,15 +2616,20 @@ priv fn gs_match_term_catalog(
             let (lo, hi): (u32, u32) = JeiCatalog.tags_range(cat, idx)
             gs_match_any_tag(query, term, cat.tags_pool.view_of()[lo.to_u64()..hi.to_u64()])
         },
+        .CreativeTab => gs_match_value(query, term, creative_tab),
+        .ResourceId => gs_match_value(query, term, resource_id),
     }
     if term.negated { !hit } else { hit }
 }
 
-/// Evaluates `query` against borrowed item metadata fields with zero heap allocations.
-pub fn ExtQuery.matches_fields(
+/// Evaluates `query` against borrowed item metadata fields plus `creative_tab` and `resource_id`
+/// with zero heap allocations.
+pub fn ExtQuery.matches_fields_ext(
     query: ExtQuery,
     fields: ExtItemFields,
     tags: [str],
+    creative_tab: str,
+    resource_id: str,
 ) -> bool {
     let cn: u64 = query.clauses.len()
     if cn == 0u64 {
@@ -2583,7 +2641,7 @@ pub fn ExtQuery.matches_fields(
         let ok: bool = true
         let ti: u64 = 0u64
         while ti < tn {
-            if !gs_match_term_fields(query, query.clauses[ci].terms[ti], fields, tags) {
+            if !gs_match_term_fields(query, query.clauses[ci].terms[ti], fields, tags, creative_tab, resource_id) {
                 ok = false
                 break
             }
@@ -2595,6 +2653,15 @@ pub fn ExtQuery.matches_fields(
         ci += 1u64
     }
     false
+}
+
+/// Evaluates `query` against borrowed item metadata fields with zero heap allocations.
+pub fn ExtQuery.matches_fields(
+    query: ExtQuery,
+    fields: ExtItemFields,
+    tags: [str],
+) -> bool {
+    ExtQuery.matches_fields_ext(query, fields, tags, "", "")
 }
 
 /// Evaluates `query` against an owned `ExtSearchTarget` with zero heap allocations.
@@ -2623,12 +2690,15 @@ pub fn ExtQuery.matches(query: ExtQuery, target: ExtSearchTarget) -> bool {
     false
 }
 
-/// Evaluates `query` against `cat.entries[idx]` paired with an optional `color` label.
-pub fn ExtQuery.matches_catalog_entry(
+/// Evaluates `query` against `cat.entries[idx]` paired with optional `color`, `creative_tab`,
+/// and `resource_id` metadata strings.
+pub fn ExtQuery.matches_catalog_entry_ext(
     query: ExtQuery,
     cat: JeiCatalog,
     idx: u32,
     color: str,
+    creative_tab: str,
+    resource_id: str,
 ) -> bool {
     let iu: u64 = idx.to_u64()
     if iu >= cat.entries.len() {
@@ -2644,7 +2714,7 @@ pub fn ExtQuery.matches_catalog_entry(
         let ok: bool = true
         let ti: u64 = 0u64
         while ti < tn {
-            if !gs_match_term_catalog(query, query.clauses[ci].terms[ti], cat, idx, color) {
+            if !gs_match_term_catalog(query, query.clauses[ci].terms[ti], cat, idx, color, creative_tab, resource_id) {
                 ok = false
                 break
             }
@@ -2658,17 +2728,29 @@ pub fn ExtQuery.matches_catalog_entry(
     false
 }
 
+/// Evaluates `query` against `cat.entries[idx]` paired with an optional `color` label.
+pub fn ExtQuery.matches_catalog_entry(
+    query: ExtQuery,
+    cat: JeiCatalog,
+    idx: u32,
+    color: str,
+) -> bool {
+    ExtQuery.matches_catalog_entry_ext(query, cat, idx, color, "", "")
+}
+
 priv fn gs_clause_matches_catalog(
     query: ExtQuery,
     clause: ExtQueryClause,
     cat: JeiCatalog,
     idx: u32,
     color: str,
+    creative_tab: str,
+    resource_id: str,
 ) -> bool {
     let tn: u64 = clause.terms.len()
     let ti: u64 = 0u64
     while ti < tn {
-        if !gs_match_term_catalog(query, clause.terms[ti], cat, idx, color) {
+        if !gs_match_term_catalog(query, clause.terms[ti], cat, idx, color, creative_tab, resource_id) {
             return false
         }
         ti += 1u64
@@ -2676,13 +2758,16 @@ priv fn gs_clause_matches_catalog(
     true
 }
 
-/// Filters non-hidden entries in `cat` against `query` (using `colors[i]` when present),
-/// seeding candidate sets from `cat.name_index` (`text.TrigramIndex`) whenever `cat` is built
-/// and a clause contains a positive `Name` `Contains` or `Exact` predicate of at least 3 bytes.
-pub fn ExtQuery.filter_catalog(
+/// Filters non-hidden entries in `cat` against `query` using optional parallel `colors`,
+/// `creative_tabs`, and `resource_ids` slices, seeding candidate sets from `cat.name_index`
+/// (`text.TrigramIndex`) whenever `cat` is built and a clause contains a positive `Name`
+/// `Contains` or `Exact` predicate of at least 3 bytes.
+pub fn ExtQuery.filter_catalog_ext(
     query: ExtQuery,
     cat: JeiCatalog,
     colors: [str],
+    creative_tabs: [str],
+    resource_ids: [str],
     mut out: Vec<u32>,
 ) {
     out.clear()
@@ -2691,6 +2776,8 @@ pub fn ExtQuery.filter_catalog(
         return
     }
     let clen: u64 = colors.len()
+    let tlen: u64 = creative_tabs.len()
+    let rlen: u64 = resource_ids.len()
     let cn: u64 = query.clauses.len()
     if cn == 0u64 {
         let i: u64 = 0u64
@@ -2709,7 +2796,9 @@ pub fn ExtQuery.filter_catalog(
         while i < n {
             if !cat.entries[i].hidden {
                 let col: str = if i < clen { colors[i] } else { "" }
-                if ExtQuery.matches_catalog_entry(query, cat, i.to_u32(), col) {
+                let tab: str = if i < tlen { creative_tabs[i] } else { "" }
+                let rid: str = if i < rlen { resource_ids[i] } else { "" }
+                if ExtQuery.matches_catalog_entry_ext(query, cat, i.to_u32(), col, tab, rid) {
                     out.push(i.to_u32())
                 }
             }
@@ -2767,7 +2856,9 @@ pub fn ExtQuery.filter_catalog(
                 let iu: u64 = id.to_u64()
                 if iu < n && !cat.entries[iu].hidden {
                     let col: str = if iu < clen { colors[iu] } else { "" }
-                    if gs_clause_matches_catalog(query, query.clauses[ci], cat, id, col) {
+                    let tab: str = if iu < tlen { creative_tabs[iu] } else { "" }
+                    let rid: str = if iu < rlen { resource_ids[iu] } else { "" }
+                    if gs_clause_matches_catalog(query, query.clauses[ci], cat, id, col, tab, rid) {
                         mark_seen_and_push(mut seen, mut out, id)
                     }
                 }
@@ -2778,7 +2869,9 @@ pub fn ExtQuery.filter_catalog(
             while ei < n {
                 if !cat.entries[ei].hidden {
                     let col: str = if ei < clen { colors[ei] } else { "" }
-                    if gs_clause_matches_catalog(query, query.clauses[ci], cat, ei.to_u32(), col) {
+                    let tab: str = if ei < tlen { creative_tabs[ei] } else { "" }
+                    let rid: str = if ei < rlen { resource_ids[ei] } else { "" }
+                    if gs_clause_matches_catalog(query, query.clauses[ci], cat, ei.to_u32(), col, tab, rid) {
                         mark_seen_and_push(mut seen, mut out, ei.to_u32())
                     }
                 }
@@ -2790,4 +2883,17 @@ pub fn ExtQuery.filter_catalog(
     if cn > 1u64 {
         out.sort()
     }
+}
+
+/// Filters non-hidden entries in `cat` against `query` (using `colors[i]` when present),
+/// seeding candidate sets from `cat.name_index` (`text.TrigramIndex`) whenever `cat` is built
+/// and a clause contains a positive `Name` `Contains` or `Exact` predicate of at least 3 bytes.
+pub fn ExtQuery.filter_catalog(
+    query: ExtQuery,
+    cat: JeiCatalog,
+    colors: [str],
+    mut out: Vec<u32>,
+) {
+    let empty: [str; 0] = []
+    ExtQuery.filter_catalog_ext(query, cat, colors, empty, empty, mut out)
 }

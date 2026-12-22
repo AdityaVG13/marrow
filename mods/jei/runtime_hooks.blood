@@ -44,6 +44,9 @@ priv const JH_KEY_HOME: u32 = 268u32
 priv const JH_KEY_END: u32 = 269u32
 priv const JH_KEY_KP_ENTER: u32 = 335u32
 
+/// Interval in milliseconds between cycling alternate members of a tag ingredient in the recipe modal.
+pub const TAG_CYCLE_INTERVAL_MS: u64 = 1000u64
+
 /// Combined live runtime state for JEI and NEI Track 7A/7B/7C features.
 pub struct JeiRuntimeState {
     /// Core overlay state (visibility, keybinds, bookmarks, active modal, pagination, exclusions).
@@ -148,6 +151,16 @@ pub struct JeiRuntimeState {
     pub transfer_handlers: Vec<TransferHandlerSpec>
     /// Canonical `xxh64("<ns>:<type>", 0)` hash of the currently selected modal category tab.
     pub active_category_hash: u64
+    /// Optional creative tab identifiers/labels parallel to `catalog.entries` for `%creative_tab` queries.
+    pub catalog_tabs: Vec<str>
+    /// Bounded `Up`/`Down` ring of up to `32` recent non-empty search queries.
+    pub search_history: SearchHistory
+    /// Whether ingredient edit/hide mode is currently enabled (persisted in `MTLV`).
+    pub edit_mode: bool
+    /// Most recently synced 1-second tag-ingredient cycle bucket (`last_now_ms / TAG_CYCLE_INTERVAL_MS`).
+    pub tag_cycle_step: u64
+    /// Active screen-space player or container inventory slots dimmed during highlight mode.
+    pub inventory_slots: Vec<HighlightSlot>
 }
 
 /// Creates a new `JeiRuntimeState` with built-in recipe categories, empty indices, hidden modals,
@@ -209,6 +222,11 @@ pub fn JeiRuntimeState.new() -> JeiRuntimeState {
         recipe_slot_hints: Vec.new<u8>()
         transfer_handlers: Vec.new<TransferHandlerSpec>()
         active_category_hash: 0u64
+        catalog_tabs: Vec.new<str>()
+        search_history: SearchHistory.new()
+        edit_mode: false
+        tag_cycle_step: 0u64
+        inventory_slots: Vec.new<HighlightSlot>()
     }
 }
 
@@ -415,6 +433,293 @@ priv fn jh_sync_bookmark_list_from_groups(mut st: JeiRuntimeState) {
     }
 }
 
+/// Returns `true` when `st.bookmark_groups` contains an exact recipe bookmark for
+/// `(output_key, recipe_id, category_hash)`.
+pub fn jei_has_recipe_bookmark(
+    st: JeiRuntimeState,
+    output_key: u64,
+    recipe_id: u32,
+    category_hash: u64,
+) -> bool {
+    if output_key == 0u64 {
+        return false
+    }
+    let canon_h: u64 = if category_hash != 0u64 {
+        RecipeCategoryRegistry.canonical_type_hash(st.categories, category_hash)
+    } else {
+        0u64
+    }
+    let g: u64 = 0u64
+    while g < st.bookmark_groups.groups.len() {
+        let i: u64 = 0u64
+        let en: u64 = st.bookmark_groups.groups[g].entries.len()
+        while i < en {
+            let e: BookmarkEntry = st.bookmark_groups.groups[g].entries[i]
+            if e.kind == BookmarkEntryKind.Recipe
+                && e.key == output_key
+                && e.recipe_id == recipe_id
+                && e.category_hash == canon_h
+            {
+                return true
+            }
+            i += 1u64
+        }
+        g += 1u64
+    }
+    false
+}
+
+priv fn jh_remove_recipe_from_group(
+    mut st: JeiRuntimeState,
+    gi: u32,
+    output_key: u64,
+    recipe_id: u32,
+    canon_h: u64,
+) -> bool {
+    let gu: u64 = gi.to_u64()
+    let i: u64 = 0u64
+    let n: u64 = st.bookmark_groups.groups[gu].entries.len()
+    while i < n {
+        let e: BookmarkEntry = st.bookmark_groups.groups[gu].entries[i]
+        if e.kind == BookmarkEntryKind.Recipe
+            && e.key == output_key
+            && e.recipe_id == recipe_id
+            && e.category_hash == canon_h
+        {
+            let _: bool = BookmarkGroupBook.remove_entry(mut st.bookmark_groups, gi, i.to_u32())
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Toggles an exact recipe bookmark pinned to `(output_key, recipe_id, category_hash)` inside the
+/// active bookmark group (distinct from standalone item bookmarks).
+///
+/// Returns `true` when the recipe bookmark was added, and `false` when removed or invalid.
+pub fn jei_toggle_recipe_bookmark(
+    mut st: JeiRuntimeState,
+    output_key: u64,
+    recipe_id: u32,
+    category_hash: u64,
+) -> bool {
+    if output_key == 0u64 {
+        return false
+    }
+    let .Some(gi) = jh_active_group_idx(st.bookmark_groups) else { return false }
+    let canon_h: u64 = if category_hash != 0u64 {
+        RecipeCategoryRegistry.canonical_type_hash(st.categories, category_hash)
+    } else {
+        0u64
+    }
+    if jh_remove_recipe_from_group(mut st, gi, output_key, recipe_id, canon_h) {
+        return false
+    }
+    let g: u64 = 0u64
+    let gn: u64 = st.bookmark_groups.groups.len()
+    while g < gn {
+        let gu: u32 = g.to_u32()
+        if gu != gi && jh_remove_recipe_from_group(mut st, gu, output_key, recipe_id, canon_h) {
+            return false
+        }
+        g += 1u64
+    }
+    BookmarkGroupBook.add_entry(
+        mut st.bookmark_groups,
+        gi,
+        BookmarkEntry.recipe_in_category(output_key, recipe_id, canon_h, 1i64),
+    )
+}
+
+/// Toggles an exact recipe bookmark for the recipe currently displayed in the active modal.
+///
+/// Returns `.Some(true)` when newly bookmarked, `.Some(false)` when removed, or `.None` when
+/// no recipe modal is open or the active recipe has no output key.
+pub fn jei_toggle_active_recipe_bookmark(mut st: JeiRuntimeState) -> Option<bool> {
+    let target_key: u64 = 0u64
+    let ridx_opt: Option<u64> = .None
+    if st.state.active_modal is .Some(v) {
+        target_key = v.target_key
+        let pu: u64 = st.state.recipe_page.to_u64()
+        if pu < v.recipe_ids.len() {
+            let ri: u64 = v.recipe_ids[pu].to_u64()
+            if ri < st.recipes.recipes.len() {
+                ridx_opt = .Some(ri)
+            }
+        }
+    }
+    let .Some(ridx) = ridx_opt else { return .None }
+    let def: craft.RecipeDef = st.recipes.recipes[ridx]
+    let out_key: u64 = if def.out_len > 0u16 && def.out_off.to_u64() < st.recipes.outputs.len() {
+        st.recipes.outputs[def.out_off.to_u64()].key
+    } else {
+        target_key
+    }
+    if out_key == 0u64 {
+        return .None
+    }
+    let canon_h: u64 = recipe_category_hash_at(st.categories, st.recipes, st.recipe_metas.view_of(), ridx)
+    let saved: bool = jei_toggle_recipe_bookmark(mut st, out_key, def.id, canon_h)
+    st.recipe_modal.is_bookmarked = saved
+    .Some(saved)
+}
+
+/// Opens the recipe modal directly on the exact recipe matching `(recipe_id, category_hash)`
+/// (matching any category when `category_hash == 0`), returning `true` when found.
+pub fn jei_open_recipe_bookmark(
+    mut st: JeiRuntimeState,
+    output_key: u64,
+    recipe_id: u32,
+    category_hash: u64,
+) -> bool {
+    jh_sync_recipe_patterns_len(mut st)
+    if st.categories.dirty {
+        RecipeCategoryRegistry.build(mut st.categories)
+    }
+    let want_h: u64 = if category_hash != 0u64 {
+        RecipeCategoryRegistry.canonical_type_hash(st.categories, category_hash)
+    } else {
+        0u64
+    }
+    if output_key != 0u64 {
+        let prod: Vec<u32> = Vec.new<u32>()
+        let pcnt: u32 = craft.RecipeIndex.recipes_producing(st.recipes, output_key, mut prod)
+        if pcnt > 0u32 {
+            let match_pg: Option<u32> = .None
+            let i: u64 = 0u64
+            while i < prod.len() {
+                let ridx: u64 = prod[i].to_u64()
+                if ridx < st.recipes.recipes.len() && st.recipes.recipes[ridx].id == recipe_id {
+                    let rh: u64 = recipe_category_hash_at(st.categories, st.recipes, st.recipe_metas.view_of(), ridx)
+                    if want_h == 0u64 || rh == want_h {
+                        match_pg = .Some(i.to_u32())
+                        break
+                    }
+                }
+                i += 1u64
+            }
+            if match_pg is .Some(pg) {
+                jh_push_modal_ids(mut st, .Recipes, output_key, move prod)
+                set_recipe_page(mut st.state, pg)
+                jh_sync_recipe_modal(mut st)
+                return true
+            }
+        }
+    }
+    let ri: u64 = 0u64
+    while ri < st.recipes.recipes.len() {
+        if st.recipes.recipes[ri].id == recipe_id {
+            let rh: u64 = recipe_category_hash_at(st.categories, st.recipes, st.recipe_metas.view_of(), ri)
+            if want_h == 0u64 || rh == want_h {
+                let ids: Vec<u32> = Vec.with_capacity<u32>(1u64)
+                ids.push(ri.to_u32())
+                let tkey: u64 = if output_key != 0u64 {
+                    output_key
+                } else {
+                    let def: craft.RecipeDef = st.recipes.recipes[ri]
+                    if def.out_len > 0u16 && def.out_off.to_u64() < st.recipes.outputs.len() {
+                        st.recipes.outputs[def.out_off.to_u64()].key
+                    } else {
+                        0u64
+                    }
+                }
+                jh_push_modal_ids(mut st, .Recipes, tkey, move ids)
+                jh_sync_recipe_modal(mut st)
+                return true
+            }
+        }
+        ri += 1u64
+    }
+    false
+}
+
+/// Resolves the active member item hash for `tag_hash` at timestamp `now_ms`, cycling once per
+/// `TAG_CYCLE_INTERVAL_MS` (`1000 ms`) across sorted members in `tags` (or `mtag_raw` when absent
+/// from `tags`). Returns `tag_hash` unchanged when no members exist.
+pub fn jei_resolve_cycled_tag_member(
+    tags: craft.TagStore,
+    mtag_raw: [u8],
+    tag_hash: u64,
+    now_ms: u64,
+) -> u64 {
+    let step: u64 = now_ms / TAG_CYCLE_INTERVAL_MS
+    let (lo, hi): (u32, u32) = craft.TagStore.members_range(tags, tag_hash)
+    if lo < hi {
+        let count: u64 = (hi - lo).to_u64()
+        return craft.TagStore.member_at(tags, lo + (step % count).to_u32())
+    }
+    if mtag_raw.len() > 0u64 {
+        let kinds: [datapack.TagRegistryKind; 3] = [
+            datapack.TagRegistryKind.Item,
+            datapack.TagRegistryKind.Block,
+            datapack.TagRegistryKind.Fluid,
+        ]
+        let ki: u64 = 0u64
+        while ki < 3u64 {
+            let cnt: u32 = datapack.tag_member_count(mtag_raw, kinds[ki], tag_hash)
+            if cnt > 0u32 {
+                let pick: u32 = (step % cnt.to_u64()).to_u32()
+                if datapack.tag_member_at(mtag_raw, kinds[ki], tag_hash, pick) is .Some(m) {
+                    return m
+                }
+            }
+            ki += 1u64
+        }
+    }
+    tag_hash
+}
+
+priv fn jh_active_recipe_has_tag(st: JeiRuntimeState) -> bool {
+    let ridx_opt: Option<u64> = .None
+    if st.state.active_modal is .Some(v) {
+        let pu: u64 = st.state.recipe_page.to_u64()
+        if pu < v.recipe_ids.len() {
+            ridx_opt = .Some(v.recipe_ids[pu].to_u64())
+        }
+    }
+    let .Some(ridx) = ridx_opt else { return false }
+    if ridx >= st.recipes.recipes.len() {
+        return false
+    }
+    let def: craft.RecipeDef = st.recipes.recipes[ridx]
+    let lo: u64 = def.in_off.to_u64()
+    let len: u64 = def.in_len.to_u64()
+    let i: u64 = 0u64
+    while i < len && lo + i < st.recipes.ingredients.len() {
+        if st.recipes.ingredients[lo + i].is_tag {
+            return true
+        }
+        i += 1u64
+    }
+    if ridx < st.recipe_patterns.len() {
+        if st.recipe_patterns[ridx] is .Some(pat) {
+            if pat.is_tag_mask != 0u16 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Advances the recipe modal's 1-second tag-ingredient cycling clock to `now_ms`, resynchronizing
+/// `st.recipe_modal` whenever the modal is visible, the 1-second bucket changed, and the active
+/// recipe contains at least one tag ingredient. Returns `true` when the modal was refreshed.
+pub fn jei_advance_tag_cycle(mut st: JeiRuntimeState, now_ms: u64) -> bool {
+    st.last_now_ms = now_ms
+    let step: u64 = now_ms / TAG_CYCLE_INTERVAL_MS
+    if !st.recipe_modal.visible || step == st.tag_cycle_step {
+        return false
+    }
+    st.tag_cycle_step = step
+    if jh_active_recipe_has_tag(st) {
+        jh_sync_recipe_modal(mut st)
+        true
+    } else {
+        false
+    }
+}
+
 priv fn jh_active_recipe_id(st: JeiRuntimeState) -> Option<u32> {
     if st.state.active_modal is .Some(v) {
         let pu: u64 = st.state.recipe_page.to_u64()
@@ -522,6 +827,8 @@ priv fn jh_sync_recipe_modal(mut st: JeiRuntimeState) {
     st.recipe_modal.input_tank = JeiRecipeTank.empty()
     st.recipe_modal.output_tank = JeiRecipeTank.empty()
     st.recipe_modal.is_favorite = false
+    st.recipe_modal.is_bookmarked = false
+    st.tag_cycle_step = st.last_now_ms / TAG_CYCLE_INTERVAL_MS
     st.recipe_modal.energy_cost = 0i64
     st.recipe_modal.energy_cap = 0i64
     st.recipe_modal.process_ticks = 0u32
@@ -553,6 +860,13 @@ priv fn jh_sync_recipe_modal(mut st: JeiRuntimeState) {
             .Some(fav_id) => fav_id == def.id
             .None => false
         }
+        let primary_out: u64 = if def.out_len > 0u16 && def.out_off.to_u64() < st.recipes.outputs.len() {
+            st.recipes.outputs[def.out_off.to_u64()].key
+        } else {
+            target_key
+        }
+        st.recipe_modal.is_bookmarked = jei_has_recipe_bookmark(st, primary_out, def.id, canon_hash)
+            || (target_key != 0u64 && target_key != primary_out && jei_has_recipe_bookmark(st, target_key, def.id, canon_hash))
 
         let cat_style: CategoryLayoutStyle = .GenericAuto
         let has_energy_bar: bool = def.energy_cost > 0i64
@@ -632,18 +946,24 @@ priv fn jh_sync_recipe_modal(mut st: JeiRuntimeState) {
         let ii: u64 = 0u64
         while ii < in_len && in_lo + ii < st.recipes.ingredients.len() {
             let ing: craft.Ingredient = st.recipes.ingredients[in_lo + ii]
+            let disp_key: u64 = if ing.is_tag {
+                jei_resolve_cycled_tag_member(st.tags, st.mtag_raw.view_of(), ing.key_or_tag, st.last_now_ms)
+            } else {
+                ing.key_or_tag
+            }
             let ikind: u8 = if ing.is_tag {
                 content.RES_KIND_ITEM
             } else {
                 jei_catalog_kind(st, ing.key_or_tag)
             }
             let lbl: str = if ing.is_tag {
-                "#tag"
+                let resolved_lbl: str = jh_item_label(st.catalog, disp_key)
+                if resolved_lbl.len() > 0u64 { resolved_lbl } else { "#tag" }
             } else {
                 jh_item_label(st.catalog, ing.key_or_tag)
             }
             let slot_copy: JeiRecipeSlot = JeiRecipeSlot {
-                key: ing.key_or_tag
+                key: disp_key
                 label: lbl.clone()
                 count: ing.count
                 reusable: ing.reusable
@@ -663,7 +983,7 @@ priv fn jh_sync_recipe_modal(mut st: JeiRuntimeState) {
                 }
             } else {
                 st.recipe_modal.inputs.push(JeiRecipeSlot {
-                    key: ing.key_or_tag
+                    key: disp_key
                     label: move lbl
                     count: ing.count
                     reusable: ing.reusable
@@ -697,9 +1017,20 @@ priv fn jh_sync_recipe_modal(mut st: JeiRuntimeState) {
                             if ck != craft.SHAPED_EMPTY_CELL {
                                 let dst: u64 = py.to_u64() * 3u64 + px.to_u64()
                                 let is_t: bool = craft.ShapedPattern.is_tag_at(pat, px, py)
+                                let disp_ck: u64 = if is_t {
+                                    jei_resolve_cycled_tag_member(st.tags, st.mtag_raw.view_of(), ck, st.last_now_ms)
+                                } else {
+                                    ck
+                                }
+                                let clbl: str = if is_t {
+                                    let rl: str = jh_item_label(st.catalog, disp_ck)
+                                    if rl.len() > 0u64 { rl } else { "#tag" }
+                                } else {
+                                    jh_item_label(st.catalog, ck)
+                                }
                                 shaped_slots[dst] = JeiRecipeSlot {
-                                    key: ck
-                                    label: if is_t { "#tag" } else { jh_item_label(st.catalog, ck) }
+                                    key: disp_ck
+                                    label: move clbl
                                     count: 1i64
                                     reusable: false
                                     chance_bps: craft.CHANCE_FULL_BPS
@@ -1081,18 +1412,224 @@ pub fn toggle_search_highlight(mut st: JeiRuntimeState) {
     st.highlight.last_click_ms = HIGHLIGHT_NO_CLICK_MS
 }
 
+/// Toggles ingredient edit/hide mode, refreshes `st.visible_rows` so hidden items appear (or hide),
+/// and returns the new `st.edit_mode` flag.
+pub fn toggle_edit_mode(mut st: JeiRuntimeState) -> bool {
+    set_edit_mode(mut st, !st.edit_mode)
+    st.edit_mode
+}
+
+/// Sets ingredient edit/hide mode to `enabled` and refreshes `st.visible_rows` when changed.
+pub fn set_edit_mode(mut st: JeiRuntimeState, enabled: bool) {
+    if st.edit_mode != enabled {
+        st.edit_mode = enabled
+        refresh_visible_rows(mut st)
+    }
+}
+
+/// Handles a `Ctrl+Click` (or `Ctrl+Shift+Click` when `hide_mod_wildcard` is `true`) on `key`
+/// while `st.edit_mode` is enabled, toggling `st.subsets` and refreshing `st.visible_rows`.
+///
+/// Returns `.Some(true)` when newly hidden, `.Some(false)` when unhidden, or `.None` when
+/// edit mode is off, `key` is zero, or no mod ID was found for wildcard hiding.
+pub fn jei_edit_mode_click(mut st: JeiRuntimeState, key: u64, hide_mod_wildcard: bool) -> Option<bool> {
+    if !st.edit_mode || key == 0u64 {
+        return .None
+    }
+    if hide_mod_wildcard {
+        if !st.catalog.built {
+            JeiCatalog.build(mut st.catalog)
+        }
+        let .Some(idx) = JeiCatalog.find_by_key(st.catalog, key) else {
+            return .None
+        }
+        let iu: u64 = idx.to_u64()
+        if iu >= st.catalog.entries.len() || st.catalog.entries[iu].mod_id.len() == 0u64 {
+            return .None
+        }
+        let mid: str = st.catalog.entries[iu].mod_id.clone()
+        let mh: u64 = hash_mod_id(mid)
+        let now_hidden: bool = if SubsetStore.is_mod_hidden(st.subsets, mh) {
+            let _: bool = SubsetStore.unhide_mod(mut st.subsets, mh)
+            false
+        } else {
+            let _: bool = SubsetStore.hide_mod(mut st.subsets, mh)
+            true
+        }
+        refresh_visible_rows(mut st)
+        return .Some(now_hidden)
+    }
+    let now_hidden: bool = if SubsetStore.is_key_hidden(st.subsets, key) {
+        let _: bool = SubsetStore.unhide_key(mut st.subsets, key)
+        false
+    } else {
+        let _: bool = SubsetStore.hide_key(mut st.subsets, key)
+        true
+    }
+    refresh_visible_rows(mut st)
+    .Some(now_hidden)
+}
+
+/// Toggles hiding all items carrying `tag_id` while `st.edit_mode` is enabled.
+///
+/// Returns `.Some(true)` when newly hidden, `.Some(false)` when unhidden, or `.None` when off.
+pub fn jei_edit_mode_click_tag(mut st: JeiRuntimeState, tag_id: u64) -> Option<bool> {
+    if !st.edit_mode || tag_id == 0u64 {
+        return .None
+    }
+    let now_hidden: bool = if SubsetStore.is_tag_hidden(st.subsets, tag_id) {
+        let _: bool = SubsetStore.unhide_tag(mut st.subsets, tag_id)
+        false
+    } else {
+        let _: bool = SubsetStore.hide_tag(mut st.subsets, tag_id)
+        true
+    }
+    refresh_visible_rows(mut st)
+    .Some(now_hidden)
+}
+
+/// Returns `true` when `key` satisfies `st.query` (always `true` for an empty query; `false` for
+/// empty slot key `0` or unknown catalog items when `st.query` is non-empty).
+pub fn jei_item_matches_search(st: JeiRuntimeState, key: u64) -> bool {
+    if ExtQuery.is_empty(st.query) {
+        return true
+    }
+    if key == 0u64 {
+        return false
+    }
+    let .Some(idx) = JeiCatalog.find_by_key(st.catalog, key) else {
+        return false
+    }
+    let iu: u64 = idx.to_u64()
+    let col: str = if iu < st.catalog_colors.len() { st.catalog_colors[iu] } else { "" }
+    let tab: str = if iu < st.catalog_tabs.len() { st.catalog_tabs[iu] } else { "" }
+    let rid: str = if iu < st.catalog_ids.len() { st.catalog_ids[iu] } else { "" }
+    ExtQuery.matches_catalog_entry_ext(st.query, st.catalog, idx, col, tab, rid)
+}
+
+/// Returns the packed `0xRRGGBBAA` dim veil for an inventory slot holding `key`, or `0` when
+/// highlight mode is inactive, the search query is empty, or `key` matches `st.query`.
+pub fn jei_slot_dim_rgba(st: JeiRuntimeState, key: u64) -> u32 {
+    if !st.highlight_active || ExtQuery.is_empty(st.query) {
+        return 0u32
+    }
+    let matches: bool = jei_item_matches_search(st, key)
+    let eff: HighlightState = HighlightState {
+        active: st.highlight_active
+        last_click_ms: st.highlight.last_click_ms
+        border_rgba: st.highlight.border_rgba
+        dim_rgba: st.highlight.dim_rgba
+    }
+    slot_dim_mask_with(eff, false, matches)
+}
+
+/// Returns the packed `0xRRGGBBAA` highlight border for an inventory slot holding `key`, or `0`
+/// when highlight mode is inactive, the query is empty, `key` is zero, or `key` does not match.
+pub fn jei_slot_highlight_border_rgba(st: JeiRuntimeState, key: u64) -> u32 {
+    if !st.highlight_active || key == 0u64 || ExtQuery.is_empty(st.query) {
+        return 0u32
+    }
+    let matches: bool = jei_item_matches_search(st, key)
+    let eff: HighlightState = HighlightState {
+        active: st.highlight_active
+        last_click_ms: st.highlight.last_click_ms
+        border_rgba: st.highlight.border_rgba
+        dim_rgba: st.highlight.dim_rgba
+    }
+    slot_border_mask_with(eff, false, key, matches)
+}
+
+/// Fills `out_rgba` with the per-slot dim veil RGBA for every key in `keys`, returning the count
+/// of non-matching slots dimmed.
+pub fn jei_compute_inventory_dim_masks(st: JeiRuntimeState, keys: [u64], mut out_rgba: Vec<u32>) -> u32 {
+    out_rgba.clear()
+    let dimmed: u32 = 0u32
+    let i: u64 = 0u64
+    let n: u64 = keys.len()
+    while i < n {
+        let mask: u32 = jei_slot_dim_rgba(st, keys[i])
+        out_rgba.push(mask)
+        if mask != 0u32 {
+            dimmed += 1u32
+        }
+        i += 1u64
+    }
+    dimmed
+}
+
+/// Replaces the tracked screen-space player/container inventory slots rendered during highlight mode.
+pub fn jei_set_inventory_slots(mut st: JeiRuntimeState, slots: [HighlightSlot]) {
+    st.inventory_slots.clear()
+    let i: u64 = 0u64
+    let n: u64 = slots.len()
+    while i < n {
+        st.inventory_slots.push(slots[i])
+        i += 1u64
+    }
+}
+
+/// Clears all tracked screen-space inventory highlight slots.
+pub fn jei_clear_inventory_slots(mut st: JeiRuntimeState) {
+    st.inventory_slots.clear()
+}
+
+/// Renders sharp integer-snapped inventory-highlight overlays over `slots` onto `ctx` (dimming
+/// non-matching slots and outlining matching non-empty slots). Emits zero instances and returns
+/// `0` when highlight mode is inactive, `st.query` is empty, or `slots` is empty.
+pub fn jei_render_inventory_highlights(
+    st: JeiRuntimeState,
+    mut ctx: ui.UiContext,
+    slots: [HighlightSlot],
+) -> u32 {
+    if !st.highlight_active || ExtQuery.is_empty(st.query) || slots.len() == 0u64 {
+        return 0u32
+    }
+    ui.push_layer(mut ctx, ui.LAYER_POPOVER)
+    let dimmed: u32 = 0u32
+    let i: u64 = 0u64
+    let n: u64 = slots.len()
+    while i < n {
+        let s: HighlightSlot = slots[i]
+        let sr: marrow.Rect = kit_vanilla.snap_rect(s.rect)
+        if sr.w > 0.0f32 && sr.h > 0.0f32 {
+            let dim: u32 = jei_slot_dim_rgba(st, s.key)
+            if dim != 0u32 {
+                ui.rect_fill(mut ctx, sr, dim, 0u8)
+                dimmed += 1u32
+            } else {
+                let border: u32 = jei_slot_highlight_border_rgba(st, s.key)
+                if border != 0u32 {
+                    ui.rect_border(mut ctx, sr, border, 0u8, 1u8)
+                }
+            }
+        }
+        i += 1u64
+    }
+    ui.pop_layer(mut ctx)
+    dimmed
+}
+
 /// Recomputes `st.state.filtered` and `st.visible_rows` by applying the compiled `st.query`
-/// (seeded by `text.TrigramIndex` when built), filtering out entries hidden by `st.subsets`,
-/// and folding variants via `st.collapses`.
+/// (seeded by `text.TrigramIndex` when built), filtering out entries hidden by `st.subsets`
+/// (unless `st.edit_mode` is `true`, so hidden entries remain visible to toggle), and folding
+/// variants via `st.collapses`.
 pub fn refresh_visible_rows(mut st: JeiRuntimeState) {
     if !st.collapses.built && st.collapses.groups.len() > 0u64 {
         CollapseRegistry.build(mut st.collapses)
     }
     let matched: Vec<u32> = Vec.new<u32>()
-    ExtQuery.filter_catalog(st.query, st.catalog, st.catalog_colors.view_of(), mut matched)
+    ExtQuery.filter_catalog_ext(
+        st.query,
+        st.catalog,
+        st.catalog_colors.view_of(),
+        st.catalog_tabs.view_of(),
+        st.catalog_ids.view_of(),
+        mut matched,
+    )
 
     st.state.filtered.clear()
-    let check_tags: bool = st.subsets.hidden_tags.len() > 0u64
+    let filter_subsets: bool = !st.edit_mode
+    let check_tags: bool = filter_subsets && st.subsets.hidden_tags.len() > 0u64
     let tag_buf: Vec<u64> = Vec.new<u64>()
     let cn: u64 = st.catalog.entries.len()
     let i: u64 = 0u64
@@ -1101,14 +1638,18 @@ pub fn refresh_visible_rows(mut st: JeiRuntimeState) {
         let ci: u32 = matched[i]
         let cu: u64 = ci.to_u64()
         if cu < cn {
-            let key: u64 = st.catalog.entries[cu].key
-            let mod_hash: u64 = hash_mod_id(st.catalog.entries[cu].mod_id)
-            tag_buf.clear()
-            if check_tags {
-                let _: u32 = craft.TagStore.tags_of_key(st.tags, key, mut tag_buf)
-            }
-            if SubsetStore.is_visible(st.subsets, key, mod_hash, tag_buf.view_of()) {
+            if !filter_subsets {
                 st.state.filtered.push(ci)
+            } else {
+                let key: u64 = st.catalog.entries[cu].key
+                let mod_hash: u64 = hash_mod_id(st.catalog.entries[cu].mod_id)
+                tag_buf.clear()
+                if check_tags {
+                    let _: u32 = craft.TagStore.tags_of_key(st.tags, key, mut tag_buf)
+                }
+                if SubsetStore.is_visible(st.subsets, key, mod_hash, tag_buf.view_of()) {
+                    st.state.filtered.push(ci)
+                }
             }
         }
         i += 1u64
@@ -1117,12 +1658,20 @@ pub fn refresh_visible_rows(mut st: JeiRuntimeState) {
     flatten_visible_indices(st.catalog, st.state.filtered.view_of(), st.collapses, mut st.visible_rows)
 }
 
-priv fn jh_apply_query_string(mut st: JeiRuntimeState, q: str, sync_controller: bool) {
+priv fn jh_apply_query_string(
+    mut st: JeiRuntimeState,
+    q: str,
+    sync_controller: bool,
+    reset_hist: bool,
+) {
     if sync_controller {
         let cur: str = input.TextEditController.text(st.search_edit)
         if !std.bytes.eq(cur, q) {
             input.TextEditController.set_text(mut st.search_edit, q)
         }
+    }
+    if reset_hist {
+        SearchHistory.reset_cursor(mut st.search_history)
     }
     st.state.query = q.clone()
     st.state.page = 0u32
@@ -1134,7 +1683,36 @@ priv fn jh_apply_query_string(mut st: JeiRuntimeState, q: str, sync_controller: 
 /// Compiles `q` into `st.query` via `ExtQuery.parse`, stores it on `st.state.query` and
 /// synchronizes `st.search_edit`, resets pagination to page `0`, and refreshes `st.visible_rows`.
 pub fn set_search_query(mut st: JeiRuntimeState, q: str) {
-    jh_apply_query_string(mut st, q, true)
+    jh_apply_query_string(mut st, q, true, true)
+}
+
+/// Records the current `st.state.query` into `st.search_history` (ignoring empty or consecutive
+/// duplicate queries). Returns `true` when `st.search_history` was updated.
+pub fn jei_commit_search_history(mut st: JeiRuntimeState) -> bool {
+    SearchHistory.push(mut st.search_history, st.state.query)
+}
+
+/// Steps backward (`Up`) in `st.search_history` and applies the recalled query without resetting
+/// the history cursor. Returns `true` when the query changed.
+pub fn jei_search_history_prev(mut st: JeiRuntimeState) -> bool {
+    let cur: str = st.state.query.clone()
+    if SearchHistory.prev(mut st.search_history, cur) is .Some(prev_q) {
+        jh_apply_query_string(mut st, prev_q, true, false)
+        true
+    } else {
+        false
+    }
+}
+
+/// Steps forward (`Down`) in `st.search_history` (restoring the saved draft past the newest entry)
+/// and applies the recalled query. Returns `true` when the query changed.
+pub fn jei_search_history_next(mut st: JeiRuntimeState) -> bool {
+    if SearchHistory.next(mut st.search_history) is .Some(next_q) {
+        jh_apply_query_string(mut st, next_q, true, false)
+        true
+    } else {
+        false
+    }
 }
 
 /// Feeds one typed Unicode scalar value `codepoint` into `st.search_edit` when the overlay
@@ -1148,7 +1726,7 @@ pub fn jei_handle_char(mut st: JeiRuntimeState, codepoint: u32) -> bool {
     }
     if input.TextEditController.on_char(mut st.search_edit, codepoint) {
         let next: str = input.TextEditController.text(st.search_edit)
-        jh_apply_query_string(mut st, next, false)
+        jh_apply_query_string(mut st, next, false, true)
         true
     } else {
         false
@@ -1173,6 +1751,8 @@ priv fn jh_is_text_edit_key(key: u32, mods: u8) -> bool {
         || key == input.KEY_DELETE
         || key == input.KEY_LEFT
         || key == input.KEY_RIGHT
+        || key == input.KEY_UP
+        || key == input.KEY_DOWN
         || key == JH_KEY_HOME
         || key == JH_KEY_END
         || key == input.KEY_ENTER
@@ -1180,17 +1760,30 @@ priv fn jh_is_text_edit_key(key: u32, mods: u8) -> bool {
 }
 
 priv fn jh_blur_search(mut st: JeiRuntimeState) {
+    if st.state.query.len() > 0u64 {
+        let _: bool = SearchHistory.push(mut st.search_history, st.state.query)
+    }
     let _: input.TextEditAction = input.TextEditController.on_key(mut st.search_edit, input.KEY_ESCAPE, 0u8)
     st.key_focus = KeyFocus.Overlay
     st.pending_blur_search = true
 }
 
 priv fn jh_apply_text_edit_key(mut st: JeiRuntimeState, key: u32, mods: u8) -> bool {
+    if (mods & input.MOD_CTRL) == 0u8 {
+        if key == input.KEY_UP {
+            let _: bool = jei_search_history_prev(mut st)
+            return true
+        }
+        if key == input.KEY_DOWN {
+            let _: bool = jei_search_history_next(mut st)
+            return true
+        }
+    }
     let act: input.TextEditAction = input.TextEditController.on_key(mut st.search_edit, key, mods)
     match act {
         .Changed => {
             let next: str = input.TextEditController.text(st.search_edit)
-            jh_apply_query_string(mut st, next, false)
+            jh_apply_query_string(mut st, next, false, true)
             true
         }
         .Submit => {
@@ -1203,7 +1796,7 @@ priv fn jh_apply_text_edit_key(mut st: JeiRuntimeState, key: u32, mods: u8) -> b
         }
         .Cut(_) => {
             let next: str = input.TextEditController.text(st.search_edit)
-            jh_apply_query_string(mut st, next, false)
+            jh_apply_query_string(mut st, next, false, true)
             true
         }
         .Copy(_) => true
@@ -1359,7 +1952,7 @@ pub fn jei_on_client_tick(mut st: JeiRuntimeState) needs { marrow.Host } {
         0u32
     }
     let now_ms: u64 = marrow.Host.time_ns() / 1_000_000u64
-    st.last_now_ms = now_ms
+    let _: bool = jei_advance_tag_cycle(mut st, now_ms)
 
     let mods: u8 = jh_host_mods()
     let text_focused: bool = st.key_focus == KeyFocus.TextInput
@@ -1372,11 +1965,13 @@ pub fn jei_on_client_tick(mut st: JeiRuntimeState) needs { marrow.Host } {
             let _: bool = jei_handle_char(mut st, cbuf[ci])
             ci += 1u64
         }
-        let edit_keys: [u32; 14] = [
+        let edit_keys: [u32; 16] = [
             input.KEY_BACKSPACE,
             input.KEY_DELETE,
             input.KEY_LEFT,
             input.KEY_RIGHT,
+            input.KEY_UP,
+            input.KEY_DOWN,
             JH_KEY_HOME,
             JH_KEY_END,
             input.KEY_ENTER,
@@ -1389,7 +1984,7 @@ pub fn jei_on_client_tick(mut st: JeiRuntimeState) needs { marrow.Host } {
             input.KEY_Y,
         ]
         let ei: u64 = 0u64
-        while ei < 14u64 {
+        while ei < 16u64 {
             let ek: u32 = edit_keys[ei]
             if marrow.Host.tapped(ek) && jh_is_text_edit_key(ek, mods) {
                 let _: bool = jh_apply_text_edit_key(mut st, ek, mods)
@@ -1470,6 +2065,7 @@ priv fn jh_build_overlay_view(st: JeiRuntimeState, ctx: ui.UiContext) -> JeiOver
     view.page = st.state.page
     view.search_query = st.state.query.clone()
     view.highlight_active = st.highlight_active
+    view.edit_mode = st.edit_mode
     if !st.state.visible {
         return view
     }
@@ -1483,6 +2079,9 @@ priv fn jh_build_overlay_view(st: JeiRuntimeState, ctx: ui.UiContext) -> JeiOver
     let cn: u64 = st.catalog.entries.len()
     let gn: u64 = st.collapses.groups.len()
     let items: Vec<JeiCatalogItem> = Vec.with_capacity<JeiCatalogItem>(hi - lo)
+    let edit_tints: Vec<u32> = if st.edit_mode { Vec.with_capacity<u32>(hi - lo) } else { Vec.new<u32>() }
+    let tag_buf: Vec<u64> = Vec.new<u64>()
+    let check_edit_tags: bool = st.edit_mode && st.subsets.hidden_tags.len() > 0u64
     let i: u64 = lo
     while i < hi {
         let row: VisibleCatalogRow = st.visible_rows[i]
@@ -1509,6 +2108,25 @@ priv fn jh_build_overlay_view(st: JeiRuntimeState, ctx: ui.UiContext) -> JeiOver
         } else if row.group_index != NO_COLLAPSE_GROUP {
             gopen = true
         }
+        if st.edit_mode {
+            let tint: u32 = if SubsetStore.is_key_hidden(st.subsets, row.key) {
+                jei_gui_color_rgba(.EditModeHiddenIngredientOverlay)
+            } else if eu < cn && SubsetStore.is_mod_hidden(st.subsets, hash_mod_id(st.catalog.entries[eu].mod_id)) {
+                jei_gui_color_rgba(.EditModeHiddenWildcardOverlay)
+            } else if check_edit_tags {
+                tag_buf.clear()
+                let _: u32 = craft.TagStore.tags_of_key(st.tags, row.key, mut tag_buf)
+                let mh_e: u64 = if eu < cn { hash_mod_id(st.catalog.entries[eu].mod_id) } else { 0u64 }
+                if !SubsetStore.is_visible(st.subsets, row.key, mh_e, tag_buf.view_of()) {
+                    jei_gui_color_rgba(.EditModeHiddenWildcardOverlay)
+                } else {
+                    0u32
+                }
+            } else {
+                0u32
+            }
+            edit_tints.push(tint)
+        }
         items.push(JeiCatalogItem {
             key: row.key
             label: move label
@@ -1520,6 +2138,7 @@ priv fn jh_build_overlay_view(st: JeiRuntimeState, ctx: ui.UiContext) -> JeiOver
         i += 1u64
     }
     view.items = move items
+    view.edit_hidden_rgba = move edit_tints
     view
 }
 
@@ -1754,6 +2373,7 @@ pub fn jei_on_hud_2d(mut st: JeiRuntimeState, mut ctx: ui.UiContext) {
     }
 
     // 1. Right-hand ingredient overlay
+    let was_search_focused: bool = st.key_focus == KeyFocus.TextInput
     let ov_view: JeiOverlayView = jh_build_overlay_view(st, ctx)
     let ov_act: JeiOverlayAction = render_ingredient_overlay(mut ctx, th, ov_view)
     if st.state.visible {
@@ -1769,7 +2389,10 @@ pub fn jei_on_hud_2d(mut st: JeiRuntimeState, mut ctx: ui.UiContext) {
                 st.state.page += 1u32
             }
         }
-        if ov_act.search_changed || ov_act.search_right_clicked {
+        if ov_act.search_changed || (ov_act.search_right_clicked && st.state.query.len() > 0u64) {
+            if ov_act.search_right_clicked && st.state.query.len() > 0u64 {
+                let _: bool = SearchHistory.push(mut st.search_history, st.state.query)
+            }
             set_search_query(mut st, ov_act.search_query)
         }
         if ov_act.search_clicked {
@@ -1784,13 +2407,23 @@ pub fn jei_on_hud_2d(mut st: JeiRuntimeState, mut ctx: ui.UiContext) {
         } else {
             KeyFocus.Overlay
         }
+        if was_search_focused && st.key_focus != KeyFocus.TextInput && st.state.query.len() > 0u64 {
+            let _: bool = SearchHistory.push(mut st.search_history, st.state.query)
+        }
+        if ov_act.config_clicked && ov_act.ctrl_clicked {
+            let _: bool = toggle_edit_mode(mut st)
+        }
         if ov_act.hovered_key != 0u64 {
             st.state.hovered_key = ov_act.hovered_key
         }
         if ov_act.drag_started_key != 0u64 {
             let _: ui.DragPayload = jei_begin_ghost_drag(st, mut ctx, ov_act.drag_started_key, 0u32, 1i32)
         }
-        if ov_act.toggled_group_index is .Some(idx) {
+        if st.edit_mode && ov_act.ctrl_clicked && ov_act.clicked_index is .Some(idx) {
+            if idx < st.visible_rows.len() {
+                let _: Option<bool> = jei_edit_mode_click(mut st, st.visible_rows[idx].key, ov_act.shift_clicked)
+            }
+        } else if ov_act.toggled_group_index is .Some(idx) {
             if idx < st.visible_rows.len() {
                 let gi: u32 = st.visible_rows[idx].group_index
                 if gi != NO_COLLAPSE_GROUP && gi.to_u64() < st.collapses.groups.len() {
@@ -1849,8 +2482,14 @@ pub fn jei_on_hud_2d(mut st: JeiRuntimeState, mut ctx: ui.UiContext) {
             let gu: u64 = gi.to_u64()
             let iu: u64 = ii.to_u64()
             if gu < st.bookmark_groups.groups.len() && iu < st.bookmark_groups.groups[gu].entries.len() {
-                let key: u64 = st.bookmark_groups.groups[gu].entries[iu].key
-                let _: bool = jh_open_recipes(mut st, key)
+                let entry: BookmarkEntry = st.bookmark_groups.groups[gu].entries[iu]
+                if entry.kind == BookmarkEntryKind.Recipe {
+                    if !jei_open_recipe_bookmark(mut st, entry.key, entry.recipe_id, entry.category_hash) {
+                        let _: bool = jh_open_recipes(mut st, entry.key)
+                    }
+                } else {
+                    let _: bool = jh_open_recipes(mut st, entry.key)
+                }
             }
         }
     }
@@ -1861,7 +2500,10 @@ pub fn jei_on_hud_2d(mut st: JeiRuntimeState, mut ctx: ui.UiContext) {
         st.state.hovered_key = bm_act.hovered_key
     }
 
-    // 3. Centered recipe / uses modal
+    // 3. Centered recipe / uses modal (advance 1-second tag cycling unless paused by Shift)
+    if st.recipe_modal.visible && !ctx.shift_down {
+        let _: bool = jei_advance_tag_cycle(mut st, st.last_now_ms)
+    }
     let rec_act: JeiRecipeModalAction = render_recipe_modal(mut ctx, th, st.recipe_modal)
     if rec_act.close_clicked {
         close_active_modal(mut st)
@@ -1901,6 +2543,9 @@ pub fn jei_on_hud_2d(mut st: JeiRuntimeState, mut ctx: ui.UiContext) {
         }
         if rec_act.favorite_toggled {
             jh_toggle_active_favorite(mut st)
+        }
+        if rec_act.bookmark_toggled {
+            let _: Option<bool> = jei_toggle_active_recipe_bookmark(mut st)
         }
         if rec_act.transfer_clicked {
             if jh_active_recipe_id(st) is .Some(rid) {
@@ -1951,6 +2596,11 @@ pub fn jei_on_hud_2d(mut st: JeiRuntimeState, mut ctx: ui.UiContext) {
     st.last_utility_action = util_act.triggered
     if jh_utility_kind_to_action(mut st, util_act.triggered) is .Some(uact) {
         jh_queue_utility(mut st, uact)
+    }
+
+    // 6. Double-click search inventory-highlight overlays over tracked player/container slots
+    if st.state.visible && st.highlight_active && !ExtQuery.is_empty(st.query) && st.inventory_slots.len() > 0u64 {
+        let _: u32 = jei_render_inventory_highlights(st, mut ctx, st.inventory_slots.view_of())
     }
 }
 
@@ -2589,7 +3239,7 @@ pub fn jei_on_world_render_instanced(
 /// recipe lookup history, and display flags into a compressed `save.SaveWriter` (`MTLV`)
 /// world-save envelope without mutating `st`.
 pub fn jei_save_profile(st: JeiRuntimeState) -> Vec<u8> {
-    encode_jei_state_envelope(
+    encode_jei_state_envelope_with_edit_mode(
         st.state.bookmarks,
         st.bookmark_groups,
         st.subsets,
@@ -2597,6 +3247,7 @@ pub fn jei_save_profile(st: JeiRuntimeState) -> Vec<u8> {
         st.favorites,
         st.state.history,
         JeiDisplayFlags { bookmarks_visible: st.bookmarks_visible, dark: st.dark },
+        st.edit_mode,
         st.last_now_ms,
     )
 }
@@ -2619,6 +3270,7 @@ pub fn jei_load_profile(mut st: JeiRuntimeState, raw: [u8]) fails { save.SaveErr
     st.state.history = move saved.history
     st.bookmarks_visible = saved.bookmarks_visible
     st.dark = saved.dark
+    st.edit_mode = saved.edit_mode
     st.utility.save_occupied = st.inv_saves.occupied
     st.state.bookmarks = move saved.bookmarks
     if BookmarkList.is_empty(st.state.bookmarks) && jh_has_any_bookmark(st) {
@@ -2710,6 +3362,49 @@ priv fn jh_push_catalog_color(mut st: JeiRuntimeState, entry_idx: u32, color: st
     }
 }
 
+priv fn jh_push_catalog_tab(mut st: JeiRuntimeState, entry_idx: u32, creative_tab: str) {
+    let target: u64 = entry_idx.to_u64()
+    if creative_tab.len() == 0u64 && st.catalog_tabs.len() == 0u64 {
+        return
+    }
+    while st.catalog_tabs.len() < target {
+        st.catalog_tabs.push("")
+    }
+    if st.catalog_tabs.len() == target {
+        st.catalog_tabs.push(creative_tab.clone())
+    } else {
+        st.catalog_tabs[target] = creative_tab.clone()
+    }
+}
+
+/// Sets the creative tab label matched by `%creative_tab` for catalog entry `entry_idx`.
+/// Returns `true` when `entry_idx` is in bounds.
+pub fn jei_set_catalog_creative_tab(mut st: JeiRuntimeState, entry_idx: u32, creative_tab: str) -> bool {
+    if entry_idx.to_u64() >= st.catalog.entries.len() {
+        return false
+    }
+    jh_push_catalog_tab(mut st, entry_idx, creative_tab)
+    true
+}
+
+/// Sets the canonical `"namespace:path"` resource ID matched by `&resource_id` for catalog entry
+/// `entry_idx`. Returns `true` when `entry_idx` is in bounds.
+pub fn jei_set_catalog_resource_id(mut st: JeiRuntimeState, entry_idx: u32, resource_id: str) -> bool {
+    let target: u64 = entry_idx.to_u64()
+    if target >= st.catalog.entries.len() {
+        return false
+    }
+    while st.catalog_ids.len() < target {
+        st.catalog_ids.push("")
+    }
+    if st.catalog_ids.len() == target {
+        st.catalog_ids.push(resource_id.clone())
+    } else {
+        st.catalog_ids[target] = resource_id.clone()
+    }
+    true
+}
+
 priv fn jh_sync_recipe_patterns_len(mut st: JeiRuntimeState) {
     let want: u64 = st.recipes.recipes.len()
     while st.recipe_patterns.len() < want {
@@ -2743,7 +3438,7 @@ pub fn jei_register_catalog_entry(
     color: str,
 ) -> u32 {
     let idx: u32 = JeiCatalog.add(mut st.catalog, key, name, mod_id, tooltip, tags)
-    jh_push_catalog_meta(mut st, idx, content.CanonicalKey.new(content.RES_KIND_ITEM, key), tooltip)
+    jh_push_catalog_meta(mut st, idx, content.CanonicalKey.new(content.RES_KIND_ITEM, key), "")
     jh_push_catalog_color(mut st, idx, color)
     idx
 }
@@ -2801,7 +3496,7 @@ pub fn jei_register_catalog_batch(
                 empty_tags,
                 e.hidden,
             )
-            jh_push_catalog_meta(mut st, idx, content.CanonicalKey.new(content.RES_KIND_ITEM, e.key), e.tooltip)
+            jh_push_catalog_meta(mut st, idx, content.CanonicalKey.new(content.RES_KIND_ITEM, e.key), "")
             jh_push_catalog_color(mut st, idx, e.color)
             added += 1u32
         }
@@ -3037,6 +3732,7 @@ pub fn jei_populate_catalog_from_mcnt_with_mloc(
     let added: u32 = 0u32
 
     // 1. Items (`TBL_ITEM`)
+    let tab_n: u32 = content.ContentPackView.count(view, content.TBL_CREATIVE_TAB)
     let item_n: u32 = content.ContentPackView.count(view, content.TBL_ITEM)
     let i: u32 = 0u32
     while i < item_n {
@@ -3049,7 +3745,7 @@ pub fn jei_populate_catalog_from_mcnt_with_mloc(
                     let disp: str = jh_resolve_localized_name(
                         reader_opt, mloc_raw, is_dp_mloc, eff_locale, content.RES_KIND_ITEM, ns, path,
                     )
-                    let _: u32 = jei_register_canonical_entry(
+                    let eidx: u32 = jei_register_canonical_entry(
                         mut st,
                         JeiCanonicalEntry {
                             key: ck,
@@ -3061,6 +3757,14 @@ pub fn jei_populate_catalog_from_mcnt_with_mloc(
                         },
                         empty_tags,
                     )
+                    if tab_n > 0u32 && def.tab_id < tab_n {
+                        if content.creative_tab_at(mcnt_raw, def.tab_id) is .Some(ct) {
+                            let rt: [u8] = content.ContentPackView.read_str(view, mcnt_raw, ct.name_off, ct.name_len)
+                            if rt.len() > 0u64 && std.bytes.is_valid_utf8(rt) {
+                                jh_push_catalog_tab(mut st, eidx, std.text.from_utf8_lossy(rt))
+                            }
+                        }
+                    }
                     added += 1u32
                 }
             }
@@ -3175,30 +3879,22 @@ pub fn jei_populate_catalog_from_mcnt(mut st: JeiRuntimeState, mcnt_raw: [u8]) -
     jei_populate_catalog_from_mcnt_with_mloc(mut st, mcnt_raw, mloc_copy.view_of(), loc)
 }
 
-/// Loads and validates either a 128-byte BLAKE3-signed `MRC2` v2 blob (via
-/// `craft.mrcp_load_into`) or a 64-byte compact `datapack` `MRC2` blob (delegating to
-/// `datapack.verify_mrcp2` and `jei_load_datapack_mrcp2` without duplicating a compact
-/// parser). Preserves every recipe's `craft.ShapedPattern`, category hash, XP metadata,
-/// and per-ingredient `slot_idx` hints, and auto-registers generic fallback categories for
-/// any unknown `cat_hash`.
+/// Loads and validates either a 128-byte BLAKE3-signed `MRC2` v2 blob or a 64-byte compact
+/// `datapack` `MRC2` blob via the canonical `craft.mrcp_load_any_into` (`craft.MrcpView.open_any`)
+/// loader. Preserves every recipe's `craft.ShapedPattern`, category hash, XP metadata, and
+/// per-ingredient `slot_idx` hints, and auto-registers generic fallback categories for any unknown
+/// `cat_hash`.
 ///
-/// Tampered 128-byte blobs that fail with `MrcpError.DigestMismatch` are always rejected.
-/// Note: `craft.MrcpView.open_any` / `craft.mrcp_load_any_into` are not present in
-/// `packages/game/craft` on this commit, so this entry point dispatches through
-/// `craft.mrcp_load_into` and `datapack.verify_mrcp2` directly.
+/// Tampered 128-byte signed blobs fail cleanly with `MrcpError.DigestMismatch` without falling
+/// back to compact decoding.
 pub fn jei_load_mrcp(mut st: JeiRuntimeState, mrcp_raw: [u8]) -> Result<u32, craft.MrcpError> {
     if !st.catalog.built {
         JeiCatalog.build(mut st.catalog)
     }
     jh_sync_recipe_patterns_len(mut st)
-    let view: craft.MrcpView = match craft.mrcp_load_into(mrcp_raw, mut st.recipes) {
+    let view: craft.MrcpView = match craft.mrcp_load_any_into(mrcp_raw, mut st.recipes) {
         .Ok(v) => v
-        .Err(e) => {
-            if !(e is .DigestMismatch) && datapack.verify_mrcp2(mrcp_raw) {
-                return .Ok(jei_load_datapack_mrcp2(mut st, mrcp_raw))
-            }
-            return .Err(e)
-        }
+        .Err(e) => return .Err(e)
     }
     let _: u32 = RecipeCategoryRegistry.register_from_mrcp(
         mut st.categories,
@@ -3239,154 +3935,18 @@ pub fn jei_load_mrcp(mut st: JeiRuntimeState, mrcp_raw: [u8]) -> Result<u32, cra
     .Ok(cnt)
 }
 
-priv fn jh_dp_exp_to_x1000(exp_bits: u32) -> u32 {
-    if exp_bits == 0u32 {
-        return 0u32
-    }
-    let f: f32 = std.f32.from_bits(exp_bits)
-    if !std.f32.is_finite(f) || !(f > 0.0f32) {
-        return 0u32
-    }
-    let scaled: f32 = f * 1000.0f32 + 0.5f32
-    if scaled >= 4_000_000_000.0f32 {
-        4_000_000_000u32
-    } else {
-        scaled.to_u32()
-    }
-}
-
-priv fn jh_dp_kind_to_mrcp(dp_kind: u8) -> (u8, craft.RecipeKind, u32) {
-    if dp_kind == 0u8 { (craft.MRCP_TYPE_SHAPED, craft.RecipeKind.Shaped, craft.MRCP_MACHINE_CRAFTING) }
-    else if dp_kind == 1u8 { (craft.MRCP_TYPE_SHAPELESS, craft.RecipeKind.Shapeless, craft.MRCP_MACHINE_CRAFTING) }
-    else if dp_kind == 2u8 { (craft.MRCP_TYPE_SMELTING, craft.RecipeKind.Smelting, craft.MRCP_MACHINE_FURNACE) }
-    else if dp_kind == 3u8 { (craft.MRCP_TYPE_BLASTING, craft.RecipeKind.Smelting, craft.MRCP_MACHINE_BLAST_FURNACE) }
-    else if dp_kind == 4u8 { (craft.MRCP_TYPE_SMOKING, craft.RecipeKind.Smelting, craft.MRCP_MACHINE_SMOKER) }
-    else if dp_kind == 5u8 { (craft.MRCP_TYPE_CAMPFIRE, craft.RecipeKind.Smelting, craft.MRCP_MACHINE_CAMPFIRE) }
-    else if dp_kind == 6u8 { (craft.MRCP_TYPE_STONECUTTING, craft.RecipeKind.Custom, craft.MRCP_MACHINE_STONECUTTER) }
-    else if dp_kind == 7u8 || dp_kind == 8u8 { (craft.MRCP_TYPE_SMITHING, craft.RecipeKind.Smithing, craft.MRCP_MACHINE_SMITHING) }
-    else { (craft.MRCP_TYPE_PROCESSING, craft.RecipeKind.Processing, craft.MRCP_MACHINE_PROCESSING) }
-}
-
-/// Validates and loads a `datapack` 64-byte-header `MRC2` recipe graph into `st.recipes`,
-/// preserving every recipe's `type_hash`, XP, chance, shaped pattern, and slot hints, and
-/// auto-generating generic fallback categories for any unknown `type_hash`.
+/// Validates and loads a `datapack` 64-byte-header compact `MRC2` recipe graph into `st.recipes`,
+/// delegating directly to `craft.MrcpView.open_compact` and `jei_load_mrcp`.
 ///
-/// Returns the number of recipes loaded (`0` on invalid input).
+/// Returns the number of recipes loaded (`0` on invalid or non-compact input).
 pub fn jei_load_datapack_mrcp2(mut st: JeiRuntimeState, raw: [u8]) -> u32 {
-    if !datapack.verify_mrcp2(raw) {
-        return 0u32
-    }
-    jh_sync_recipe_patterns_len(mut st)
-    let _: u32 = RecipeCategoryRegistry.register_from_datapack_mrcp2(mut st.categories, raw)
-    let cnt: u32 = datapack.mrcp2_recipe_count(raw)
-    let base_id: u32 = st.recipes.recipes.len().to_u32() + 1u32
-    let loaded: u32 = 0u32
-    let ins: Vec<craft.Ingredient> = Vec.new<craft.Ingredient>()
-    let outs: Vec<craft.Output> = Vec.new<craft.Output>()
-    let ri: u32 = 0u32
-    while ri < cnt {
-        if datapack.mrcp2_recipe_at(raw, ri) is .Some(rec) {
-            ins.clear()
-            outs.clear()
-            let hint_off: u32 = st.recipe_slot_hints.len().to_u32()
-            let si: u32 = 0u32
-            while si < rec.in_len.to_u32() {
-                if datapack.mrcp2_slot_at(raw, rec.in_off + si) is .Some(sl) {
-                    if sl.atom_len > 0u16 {
-                        if datapack.mrcp2_atom_at(raw, sl.atom_off) is .Some(atom) {
-                            let is_tag: bool = atom.kind == 1u8
-                            let reusable: bool = (atom.flags & datapack.ATOM_FLAG_CATALYST) != 0u8
-                            let cnt_i: i64 = if atom.count == 0u32 { 1i64 } else { atom.count.to_i64() }
-                            ins.push(craft.Ingredient {
-                                key_or_tag: atom.id_hash
-                                is_tag: is_tag
-                                match_meta: false
-                                reusable: reusable
-                                count: cnt_i
-                            })
-                            st.recipe_slot_hints.push(sl.slot_index)
-                        }
-                    }
-                }
-                si += 1u32
-            }
-            let oi: u32 = 0u32
-            while oi < rec.out_len.to_u32() {
-                if datapack.mrcp2_output_at(raw, rec.out_off + oi) is .Some(o) {
-                    let cnt_o: i64 = if o.count == 0u32 { 1i64 } else { o.count.to_i64() }
-                    outs.push(craft.Output {
-                        key: o.id_hash
-                        count: cnt_o
-                        chance_bps: chance_q16_to_bps(o.chance_q16)
-                    })
-                }
-                oi += 1u32
-            }
-            let (rtype, rkind, mtype): (u8, craft.RecipeKind, u32) = jh_dp_kind_to_mrcp(rec.kind)
-            let rid: u32 = if base_id <= JH_U32_MAX - loaded { base_id + loaded } else { JH_U32_MAX }
-            let _: u32 = craft.RecipeIndex.add_recipe(
-                mut st.recipes,
-                rid,
-                rkind,
-                mtype,
-                rec.duration_ticks,
-                rec.energy_cost.to_i64(),
-                0i16,
-                ins.view_of(),
-                outs.view_of(),
-                "",
-            )
-            let pat_opt: Option<craft.ShapedPattern> = .None
-            if rec.shaped_idx != datapack.NO_SHAPED_PATTERN {
-                if datapack.mrcp2_shaped_at(raw, rec.shaped_idx) is .Some(sp) {
-                    let cells: [u64; 9] = [0u64; 9]
-                    let tag_mask: u16 = 0u16
-                    let py: u8 = 0u8
-                    while py < sp.grid_h && py < 3u8 {
-                        let px: u8 = 0u8
-                        while px < sp.grid_w && px < 3u8 {
-                            let sref: u32 = datapack.ShapedPattern.slot_at(sp, py, px)
-                            if sref != datapack.SHAPED_EMPTY_SLOT && sref.to_u64() < ins.len() {
-                                let ci: u64 = py.to_u64() * sp.grid_w.to_u64() + px.to_u64()
-                                if ci < 9u64 {
-                                    cells[ci] = ins[sref.to_u64()].key_or_tag
-                                    if ins[sref.to_u64()].is_tag {
-                                        tag_mask = tag_mask | (1u16 << ci.to_u16())
-                                    }
-                                }
-                            }
-                            px += 1u8
-                        }
-                        py += 1u8
-                    }
-                    let cp: craft.ShapedPattern = craft.ShapedPattern {
-                        grid_w: sp.grid_w
-                        grid_h: sp.grid_h
-                        allow_mirror: true
-                        is_tag_mask: tag_mask
-                        cells: cells
-                    }
-                    if craft.ShapedPattern.is_valid(cp) {
-                        pat_opt = .Some(cp)
-                    }
-                }
-            }
-            st.recipe_patterns.push(pat_opt)
-            let th: u64 = resolve_datapack_type_hash(rec.type_hash, rec.kind)
-            st.recipe_metas.push(RecipeMeta {
-                cat_hash: RecipeCategoryRegistry.canonical_type_hash(st.categories, th)
-                recipe_type: rtype
-                experience_x1000: jh_dp_exp_to_x1000(rec.exp_bits)
-                slot_hint_off: hint_off
-                slot_hint_len: ins.len().to_u16()
-            })
-            loaded += 1u32
+    match craft.MrcpView.open_compact(raw) {
+        .Err(_) => 0u32
+        .Ok(_) => match jei_load_mrcp(mut st, raw) {
+            .Ok(cnt) => cnt
+            .Err(_) => 0u32
         }
-        ri += 1u32
     }
-    craft.RecipeIndex.build(mut st.recipes)
-    st.mrcp_raw = jh_copy_bytes(raw)
-    loaded
 }
 
 /// Attaches readable `tag_names` to matching `st.catalog` entries using `st.tags` (and

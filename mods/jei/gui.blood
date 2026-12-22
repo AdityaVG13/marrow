@@ -138,6 +138,10 @@ pub struct JeiOverlayView {
     pub items_offset: u64
     /// Catalog items visible for the active query or pre-sliced current page window.
     pub items: Vec<JeiCatalogItem>
+    /// When `true`, ingredient edit/hide mode is active and hidden overlays are drawn.
+    pub edit_mode: bool
+    /// Optional packed `0xRRGGBBAA` hidden-item tint parallel to `items` (`0` = visible).
+    pub edit_hidden_rgba: Vec<u32>
 }
 
 /// Returns an empty hidden-safe `JeiOverlayView` with default layout dimensions.
@@ -153,6 +157,8 @@ pub fn JeiOverlayView.new() -> JeiOverlayView {
         total_items: 0u64
         items_offset: 0u64
         items: Vec.new<JeiCatalogItem>()
+        edit_mode: false
+        edit_hidden_rgba: Vec.new<u32>()
     }
 }
 
@@ -190,6 +196,10 @@ pub struct JeiOverlayAction {
     pub hovered_key: u64
     /// Canonical key of a slot where a ghost-ingredient drag started this frame (`0` when none).
     pub drag_started_key: u64
+    /// `true` when the slot or config click was modified with Control.
+    pub ctrl_clicked: bool
+    /// `true` when the bottom-right `Config` button was clicked this frame.
+    pub config_clicked: bool
 }
 
 priv fn jg_overlay_action_none(query: str) -> JeiOverlayAction {
@@ -210,6 +220,8 @@ priv fn jg_overlay_action_none(query: str) -> JeiOverlayAction {
         hovered_index: .None
         hovered_key: 0u64
         drag_started_key: 0u64
+        ctrl_clicked: false
+        config_clicked: false
     }
 }
 
@@ -453,6 +465,8 @@ pub struct JeiRecipeModalView {
     pub layout_out_cols: u8
     /// Zero-based category tab page index when `category_tabs` exceeds visible tab slots.
     pub tab_page: u32
+    /// `true` when the active recipe (`recipe_id` + category hash) is pinned as a recipe bookmark.
+    pub is_bookmarked: bool
 }
 
 /// Returns an empty `JeiRecipeTank` descriptor.
@@ -501,6 +515,7 @@ pub fn JeiRecipeModalView.new() -> JeiRecipeModalView {
         layout_in_cols: 0u8
         layout_out_cols: 0u8
         tab_page: 0u32
+        is_bookmarked: false
     }
 }
 
@@ -527,6 +542,8 @@ pub struct JeiRecipeModalAction {
     pub transfer_clicked: bool
     /// `true` when the `[+]` transfer button was clicked while holding Shift.
     pub transfer_shift: bool
+    /// `true` when the exact-recipe bookmark button was clicked.
+    pub bookmark_toggled: bool
     /// Resource key currently hovered inside the recipe modal (`0` when none).
     pub hovered_key: u64
 }
@@ -544,6 +561,7 @@ priv fn jg_recipe_action_none() -> JeiRecipeModalAction {
         transfer_clicked: false
         transfer_shift: false
         hovered_key: 0u64
+        bookmark_toggled: false
     }
 }
 
@@ -1856,7 +1874,7 @@ priv fn jg_draw_search_edit_box(
     }
     let full_id: str = jg_qualify_id(ctx.owner_mod, id)
     let hovered: bool = ui.is_hovered(ctx, sr)
-    let clicked: bool = hovered && ctx.mouse_clicked
+    let clicked: bool = hovered && (ctx.mouse_clicked || ctx.mouse_double_clicked)
     let right_clicked: bool = hovered && ctx.mouse_right_clicked
     let changed: bool = false
     let next: str = query.clone()
@@ -2266,6 +2284,8 @@ pub fn render_ingredient_overlay(
     let clicked_index: Option<u64> = .None
     let right_clicked_index: Option<u64> = .None
     let shift_clicked: bool = false
+    let ctrl_clicked: bool = false
+    let config_clicked: bool = false
     let toggled_group_index: Option<u64> = .None
     let hovered_index: Option<u64> = .None
     let hovered_key: u64 = 0u64
@@ -2336,15 +2356,23 @@ pub fn render_ingredient_overlay(
                         jg_patch_last_node(mut ctx, prev_n, view.items[vi].label, true, false, false)
                     }
 
+                    if view.edit_mode && vi < view.edit_hidden_rgba.len() {
+                        let htint: u32 = view.edit_hidden_rgba[vi]
+                        if htint != 0u32 {
+                            jg_fill(mut ctx, cell_mr.x, cell_mr.y, cell_mr.w, cell_mr.h, htint)
+                        }
+                    }
                     if ev.clicked {
                         clicked_index = .Some(k)
-                        shift_clicked = ev.shift_clicked
-                        if gcount > 1u32 {
+                        shift_clicked = ev.shift_clicked || ctx.shift_down
+                        ctrl_clicked = ctx.ctrl_down
+                        if gcount > 1u32 && !(view.edit_mode && ctrl_clicked) {
                             toggled_group_index = .Some(k)
                         }
                     } else if ev.right_clicked {
                         right_clicked_index = .Some(k)
-                        shift_clicked = ev.shift_clicked
+                        shift_clicked = ev.shift_clicked || ctx.shift_down
+                        ctrl_clicked = ctx.ctrl_down
                     }
 
                     if ev.hovered && key != 0u64 {
@@ -2418,11 +2446,18 @@ pub fn render_ingredient_overlay(
         (view.search_query.clone(), false, false, false)
     }
     if cfg_r.w > 0.0f32 && cfg_r.h > 0.0f32 {
-        let _: bool = jg_draw_config_btn(mut ctx, th, "jei.overlay.config", false, cfg_r)
+        if jg_draw_config_btn(mut ctx, th, "jei.overlay.config", false, cfg_r) {
+            config_clicked = true
+            ctrl_clicked = ctx.ctrl_down
+            shift_clicked = ctx.shift_down
+        }
+        if view.edit_mode {
+            ui.rect_border(mut ctx, cfg_r, jei_gui_color_rgba(.EditModeHiddenIngredientOverlay), 0u8, 1u8)
+        }
         if ui.is_hovered(ctx, cfg_r) && !tip.active {
             tip.active = true
-            tip.title = "Config"
-            tip.line0 = "Configure JEI settings"
+            tip.title = if view.edit_mode { "Config (Edit Mode)" } else { "Config" }
+            tip.line0 = if view.edit_mode { "Ctrl+Click: hide, Ctrl+Shift: hide mod" } else { "Configure JEI settings (Ctrl+Click: edit)" }
         }
     }
 
@@ -2445,6 +2480,8 @@ pub fn render_ingredient_overlay(
         hovered_index
         hovered_key
         drag_started_key
+        ctrl_clicked
+        config_clicked
     }
 }
 
@@ -3363,6 +3400,38 @@ pub fn render_recipe_modal(
     }
     jg_patch_last_node(mut ctx, prev_fn, if view.is_favorite { "Favorite (pinned)" } else { "Favorite" }, true, view.is_favorite, true)
 
+    let bookmark_toggled: bool = false
+    let bmk_i: JeiRectI = jei_side_button_rect(cat_w.to_i32(), cat_h.to_i32(), JEI_RECIPE_BORDER_PADDING, 2i32)
+    let bmk_r: marrow.Rect = marrow.rect(rx + bmk_i.x.to_f32(), ry + bmk_i.y.to_f32(), bmk_i.w.to_f32(), bmk_i.h.to_f32())
+    if bmk_r.y >= ry - border_pad {
+        let prev_bn: u64 = ctx.nodes.len()
+        let (btog, _bhov, bpressed): (bool, bool, bool) = jg_draw_sprite_btn_bg(mut ctx, th, "jei.recipe.bookmark", true, false, bmk_r)
+        bookmark_toggled = btog
+        let (bix, biy): (f32, f32) = jei_icon_button_offset(
+            bmk_r.x.to_i32(),
+            bmk_r.y.to_i32(),
+            bmk_r.w.to_i32(),
+            bmk_r.h.to_i32(),
+            9i32,
+            9i32,
+            bpressed,
+            1i32,
+        )
+        let bmk_tint: u32 = if view.is_bookmarked { JG_COLOR_RECIPE_PIP } else { JG_COLOR_WHITE }
+        if !draw_jei_sprite(mut ctx, .IconRecipeBookmark, marrow.rect(bix, biy, 9.0f32, 9.0f32), bmk_tint) {
+            let ic_col: u32 = if view.is_bookmarked { JG_COLOR_RECIPE_PIP } else { th.tokens.text_secondary }
+            jg_fill(mut ctx, bmk_r.x + 4.0f32, bmk_r.y + 3.0f32, 5.0f32, 7.0f32, ic_col)
+        }
+        if view.is_bookmarked {
+            ui.rect_border(mut ctx, bmk_r, JG_COLOR_RECIPE_PIP, 0u8, 1u8)
+        }
+        if ui.is_hovered(ctx, bmk_r) && !tip.active {
+            tip.active = true
+            tip.title = if view.is_bookmarked { "Remove Recipe Bookmark" } else { "Bookmark Recipe" }
+        }
+        jg_patch_last_node(mut ctx, prev_bn, if view.is_bookmarked { "Bookmark (saved)" } else { "Bookmark Recipe" }, true, view.is_bookmarked, true)
+    }
+
     if has_sub && inner_w >= 8.0f32 {
         let shown_sub: str = ui.truncate_text(sub_text, inner_w, 1.0f32)
         let sub_r: marrow.Rect = marrow.rect(inner_x, modal_r.y + modal_r.h - border_pad - ui.FONT_LINE_H - 1.0f32, inner_w, ui.FONT_LINE_H)
@@ -3386,6 +3455,7 @@ pub fn render_recipe_modal(
         transfer_clicked
         transfer_shift
         hovered_key
+        bookmark_toggled
     }
 }
 
