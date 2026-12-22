@@ -25,8 +25,16 @@ import com.marrow.hostcore.VanillaJeiTransferBridge.UtilityRequest;
 import com.marrow.hostcore.VanillaJeiTransferBridge.UtilityResult;
 import com.marrow.hostcore.VanillaJeiTransferBridge.VanillaMenuLayout;
 import com.marrow.hostcore.VanillaJeiTransferBridge.WeatherKind;
+import com.marrow.hostcore.VanillaRecipeSynthesizer.JsonArr;
+import com.marrow.hostcore.VanillaRecipeSynthesizer.JsonBool;
+import com.marrow.hostcore.VanillaRecipeSynthesizer.JsonNum;
+import com.marrow.hostcore.VanillaRecipeSynthesizer.JsonObj;
+import com.marrow.hostcore.VanillaRecipeSynthesizer.JsonStr;
+import com.marrow.hostcore.VanillaRecipeSynthesizer.JsonVal;
 import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
 import java.lang.invoke.MethodHandles;
 import java.lang.reflect.Array;
 import java.lang.reflect.Field;
@@ -36,6 +44,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Comparator;
+import java.util.Enumeration;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -43,6 +52,9 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Random;
 import java.util.Set;
+import java.util.TreeMap;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
 
 /**
  * Pure Java 8 test suite for {@link VanillaJeiTransferBridge}.
@@ -153,6 +165,21 @@ public final class VanillaJeiTransferBridgeTest {
         });
         run("payloadFactorySymbolTableAndVariants", new TestBody() {
             @Override public void run() throws Exception { testPayloadFactorySymbolTableAndVariants(); }
+        });
+        run("recipeSynthesizerMekDataAndEnderioShaped", new TestBody() {
+            @Override public void run() { testRecipeSynthesizerMekDataAndEnderioShaped(); }
+        });
+        run("recipeSynthesizerRs2RecolorAndUpgrades", new TestBody() {
+            @Override public void run() { testRecipeSynthesizerRs2RecolorAndUpgrades(); }
+        });
+        run("recipeSynthesizerLaserioAndConditions", new TestBody() {
+            @Override public void run() { testRecipeSynthesizerLaserioAndConditions(); }
+        });
+        run("recipeSynthesizerIngredientsAndRejections", new TestBody() {
+            @Override public void run() { testRecipeSynthesizerIngredientsAndRejections(); }
+        });
+        run("recipeSynthesizerUpstreamCorpusProbe", new TestBody() {
+            @Override public void run() throws Exception { testRecipeSynthesizerUpstreamCorpusProbe(); }
         });
 
         System.out.println("[VanillaJeiTransferBridgeTest] passed=" + passed + " failed=" + failed
@@ -4144,5 +4171,520 @@ public final class VanillaJeiTransferBridgeTest {
             return;
         }
         throw new AssertionError(label + ": expected ClassCastException");
+    }
+
+    private static JsonObj assertSynthesized(String path, String json, int mcVersion, String label) {
+        byte[] raw = json.getBytes(StandardCharsets.UTF_8);
+        byte[] out = VanillaRecipeSynthesizer.trySynthesizeVanilla(path, raw, mcVersion);
+        check(out != null && out.length > 0, label + ": expected non-null output");
+        String text = new String(out, StandardCharsets.UTF_8);
+        check(text.indexOf("neoforge:") < 0 && text.indexOf("forge:") < 0 && text.indexOf("curios:") < 0,
+            label + ": leaked loader token in " + text);
+        JsonVal parsed = VanillaRecipeSynthesizer.parseStrictJson(text);
+        check(parsed instanceof JsonObj, label + ": output must be strict JSON object");
+        check(VirtualPackV2.isSafeVanillaServerData(path, out), label + ": VirtualPackV2 rejected " + path);
+        JsonObj root = (JsonObj) parsed;
+        String type = root.getString("type");
+        check("minecraft:crafting_shaped".equals(type) || "minecraft:crafting_shapeless".equals(type),
+            label + ": unexpected type " + type);
+        assertVersionIngredientShape(root, mcVersion >= HostAbi.MC_26_1_2, label);
+        return root;
+    }
+
+    private static void assertVersionIngredientShape(JsonObj root, boolean inline, String label) {
+        JsonVal keyVal = root.get("key");
+        if (keyVal instanceof JsonObj) {
+            for (JsonVal v : ((JsonObj) keyVal).fields.values()) {
+                assertSingleIngredientShape(v, inline, label + " key");
+            }
+        }
+        JsonVal ingVal = root.get("ingredients");
+        if (ingVal instanceof JsonArr) {
+            List<JsonVal> items = ((JsonArr) ingVal).items;
+            check(!items.isEmpty() && items.size() <= 9, label + ": shapeless ingredient count out of range");
+            for (int i = 0; i < items.size(); i++) {
+                assertSingleIngredientShape(items.get(i), inline, label + " ing[" + i + "]");
+            }
+        }
+    }
+
+    private static void assertSingleIngredientShape(JsonVal v, boolean inline, String label) {
+        if (inline) {
+            if (v instanceof JsonStr) {
+                String s = ((JsonStr) v).value;
+                check(!s.isEmpty() && !"minecraft:air".equals(s), label + ": invalid 26.1.2 string " + s);
+                return;
+            }
+            check(v instanceof JsonArr, label + ": 26.1.2 ingredient must be string or string array");
+            List<JsonVal> arr = ((JsonArr) v).items;
+            check(arr.size() >= 2, label + ": 26.1.2 array must contain >= 2 items");
+            for (int i = 0; i < arr.size(); i++) {
+                check(arr.get(i) instanceof JsonStr, label + ": 26.1.2 array element must be string");
+                String s = ((JsonStr) arr.get(i)).value;
+                check(!s.startsWith("#") && !"minecraft:air".equals(s),
+                    label + ": 26.1.2 array cannot hold tag or air: " + s);
+            }
+            return;
+        }
+        if (v instanceof JsonObj) {
+            JsonObj o = (JsonObj) v;
+            check(o.fields.size() == 1 && (o.getString("item") != null || o.getString("tag") != null),
+                label + ": 1.21.1 ingredient object must have sole item or tag");
+            return;
+        }
+        check(v instanceof JsonArr, label + ": 1.21.1 ingredient must be object or object array");
+        List<JsonVal> arr = ((JsonArr) v).items;
+        check(arr.size() >= 2, label + ": 1.21.1 array must contain >= 2 entries");
+        for (int i = 0; i < arr.size(); i++) {
+            check(arr.get(i) instanceof JsonObj, label + ": 1.21.1 array element must be object");
+            JsonObj o = (JsonObj) arr.get(i);
+            check(o.fields.size() == 1 && (o.getString("item") != null || o.getString("tag") != null),
+                label + ": 1.21.1 array object must have sole item or tag");
+        }
+    }
+
+    private static void assertRejected(String path, String json, int mcVersion, String label) {
+        byte[] raw = json == null ? null : json.getBytes(StandardCharsets.UTF_8);
+        byte[] out = VanillaRecipeSynthesizer.trySynthesizeVanilla(path, raw, mcVersion);
+        check(out == null, label + ": expected null, got " + (out == null ? "null" : new String(out, StandardCharsets.UTF_8)));
+    }
+
+    private static void testRecipeSynthesizerMekDataAndEnderioShaped() {
+        String mekPath = "data/mekanism/recipe/atomic_disassembler.json";
+        String mekJson = "{\"type\":\"mekanism:mek_data\",\"category\":\"equipment\","
+            + "\"group\":\"mek_tools\",\"show_notification\":false,"
+            + "\"key\":{\"#\":{\"tag\":\"mekanism:alloys/atomic\"},\"A\":{\"tag\":\"mekanism:alloys/infused\"},"
+            + "\"E\":{\"item\":\"mekanism:energy_tablet\"},\"I\":{\"tag\":\"c:ingots/refined_obsidian\"}},"
+            + "\"pattern\":[\"AEA\",\"A#A\",\" I \"],\"result\":{\"count\":1,\"id\":\"mekanism:atomic_disassembler\"}}";
+
+        JsonObj out21 = assertSynthesized(mekPath, mekJson, HostAbi.MC_1_21_1, "mek_data 1.21.1");
+        check("minecraft:crafting_shaped".equals(out21.getString("type")), "mek_data type");
+        check("equipment".equals(out21.getString("category")), "mek_data category");
+        check("mek_tools".equals(out21.getString("group")), "mek_data group");
+        check(out21.get("show_notification") == JsonBool.FALSE, "mek_data show_notification");
+        JsonObj key21 = (JsonObj) out21.get("key");
+        check("mekanism:alloys/atomic".equals(((JsonObj) key21.get("#")).getString("tag")), "1.21.1 tag key");
+        check("mekanism:energy_tablet".equals(((JsonObj) key21.get("E")).getString("item")), "1.21.1 item key");
+        JsonObj res21 = (JsonObj) out21.get("result");
+        check("mekanism:atomic_disassembler".equals(res21.getString("id")), "1.21.1 result id");
+        check("1".equals(((JsonNum) res21.get("count")).raw), "1.21.1 result count=1");
+
+        JsonObj out26 = assertSynthesized(mekPath, mekJson, HostAbi.MC_26_1_2, "mek_data 26.1.2");
+        JsonObj key26 = (JsonObj) out26.get("key");
+        check("#mekanism:alloys/atomic".equals(key26.getString("#")), "26.1.2 inline tag key");
+        check("mekanism:energy_tablet".equals(key26.getString("E")), "26.1.2 inline item key");
+        JsonObj res26 = (JsonObj) out26.get("result");
+        check("mekanism:atomic_disassembler".equals(res26.getString("id")), "26.1.2 result id");
+        check(res26.get("count") == null, "26.1.2 omits default count=1");
+
+        // Count > 1 preserved on both versions.
+        String multiJson = "{\"type\":\"mekanism:mek_data\",\"pattern\":[\"AA\"],"
+            + "\"key\":{\"A\":{\"item\":\"stick\"}},\"result\":{\"id\":\"mekanism:steel_casing\",\"count\":4}}";
+        JsonObj m21 = assertSynthesized(mekPath, multiJson, HostAbi.MC_1_21_1, "mek count 4 1.21.1");
+        check("minecraft:stick".equals(((JsonObj) ((JsonObj) m21.get("key")).get("A")).getString("item")), "normalized stick");
+        check("4".equals(((JsonNum) ((JsonObj) m21.get("result")).get("count")).raw), "count 4 on 1.21.1");
+        JsonObj m26 = assertSynthesized(mekPath, multiJson, HostAbi.MC_26_1_2, "mek count 4 26.1.2");
+        check("4".equals(((JsonNum) ((JsonObj) m26.get("result")).get("count")).raw), "count 4 on 26.1.2");
+
+        // 26.1.2-authored inline input converts cleanly to 1.21.1 object form.
+        String inlineIn = "{\"type\":\"mekanism:mek_data\",\"pattern\":[\"AB\"],"
+            + "\"key\":{\"A\":\"#c:ingots/iron\",\"B\":\"minecraft:redstone\"},\"result\":{\"id\":\"mekanism:basic_energy_cube\"}}";
+        JsonObj down21 = assertSynthesized(mekPath, inlineIn, HostAbi.MC_1_21_1, "inline->1.21.1");
+        check("c:ingots/iron".equals(((JsonObj) ((JsonObj) down21.get("key")).get("A")).getString("tag")), "inline tag downgraded");
+        check("minecraft:redstone".equals(((JsonObj) ((JsonObj) down21.get("key")).get("B")).getString("item")), "inline item downgraded");
+
+        // enderio:shaped_entity_storage.
+        String eioPath = "data/enderio/recipe/powered_spawner.json";
+        String eioJson = "{\"type\":\"enderio:shaped_entity_storage\",\"category\":\"misc\","
+            + "\"key\":{\"B\":{\"item\":\"enderio:broken_spawner\"},\"C\":{\"item\":\"enderio:ensouled_chassis\"},"
+            + "\"I\":{\"tag\":\"c:ingots/soularium\"},\"V\":{\"tag\":\"c:gems/vibrant_crystal\"},"
+            + "\"Z\":{\"item\":\"enderio:z_logic_controller\"}},"
+            + "\"pattern\":[\"IBI\",\"ICI\",\"VZV\"],\"result\":{\"count\":1,\"id\":\"enderio:powered_spawner\"}}";
+        assertSynthesized(eioPath, eioJson, HostAbi.MC_1_21_1, "enderio shaped_entity 1.21.1");
+        assertSynthesized(eioPath, eioJson, HostAbi.MC_26_1_2, "enderio shaped_entity 26.1.2");
+
+        // Result components: vanilla allowed, custom/removal/loader rejected.
+        String vanillaComp = "{\"type\":\"mekanism:mek_data\",\"pattern\":[\"A\"],\"key\":{\"A\":\"minecraft:iron_ingot\"},"
+            + "\"result\":{\"id\":\"mekanism:steel_casing\",\"components\":{\"minecraft:custom_name\":\"\\\"Box\\\"\"}}}";
+        JsonObj vc = assertSynthesized(mekPath, vanillaComp, HostAbi.MC_1_21_1, "vanilla component preserved");
+        check(((JsonObj) vc.get("result")).get("components") instanceof JsonObj, "vanilla components kept");
+
+        String customComp = "{\"type\":\"mekanism:mek_data\",\"pattern\":[\"A\"],\"key\":{\"A\":\"minecraft:iron_ingot\"},"
+            + "\"result\":{\"id\":\"enderio:conduit\",\"components\":{\"enderio:conduit\":\"enderio:energy\"}}}";
+        assertRejected(mekPath, customComp, HostAbi.MC_1_21_1, "custom component rejected");
+
+        String removeCustomComp = "{\"type\":\"mekanism:mek_data\",\"pattern\":[\"A\"],\"key\":{\"A\":\"minecraft:iron_ingot\"},"
+            + "\"result\":{\"id\":\"enderio:conduit\",\"components\":{\"!enderio:conduit\":{}}}}";
+        assertRejected(mekPath, removeCustomComp, HostAbi.MC_1_21_1, "custom component removal rejected");
+
+        String loaderNestedComp = "{\"type\":\"mekanism:mek_data\",\"pattern\":[\"A\"],\"key\":{\"A\":\"minecraft:iron_ingot\"},"
+            + "\"result\":{\"id\":\"mekanism:steel_casing\",\"components\":{\"minecraft:custom_data\":{\"neoforge:x\":1}}}}";
+        assertRejected(mekPath, loaderNestedComp, HostAbi.MC_1_21_1, "loader key inside component rejected");
+    }
+
+    private static void testRecipeSynthesizerRs2RecolorAndUpgrades() {
+        String recolorPath = "data/refinedstorage/recipe/coloring/light_blue_controller.json";
+        String recolorJson = "{\"type\":\"refinedstorage:recoloring\","
+            + "\"dye\":{\"tag\":\"c:dyes/light_blue\"},"
+            + "\"ingredient\":{\"tag\":\"refinedstorage:controllers\"},"
+            + "\"result\":\"refinedstorage:controller\"}";
+        JsonObj rc21 = assertSynthesized(recolorPath, recolorJson, HostAbi.MC_1_21_1, "rs2 recolor 1.21.1");
+        check("minecraft:crafting_shapeless".equals(rc21.getString("type")), "recolor shapeless");
+        JsonArr rcIng21 = (JsonArr) rc21.get("ingredients");
+        checkEq(2, rcIng21.items.size(), "recolor 2 ingredients");
+        check("refinedstorage:controllers".equals(((JsonObj) rcIng21.items.get(0)).getString("tag")), "recolor ing tag");
+        check("c:dyes/light_blue".equals(((JsonObj) rcIng21.items.get(1)).getString("tag")), "recolor dye tag");
+        check("refinedstorage:controller".equals(((JsonObj) rc21.get("result")).getString("id")), "recolor result id");
+
+        JsonObj rc26 = assertSynthesized(recolorPath, recolorJson, HostAbi.MC_26_1_2, "rs2 recolor 26.1.2");
+        JsonArr rcIng26 = (JsonArr) rc26.get("ingredients");
+        check("#refinedstorage:controllers".equals(((JsonStr) rcIng26.items.get(0)).value), "recolor 26.1.2 ing");
+        check("#c:dyes/light_blue".equals(((JsonStr) rcIng26.items.get(1)).value), "recolor 26.1.2 dye");
+
+        // Legacy `input` alias + object result.
+        String recolorAlias = "{\"type\":\"refinedstorage:recoloring\",\"input\":{\"tag\":\"refinedstorage:cables\"},"
+            + "\"dye\":{\"tag\":\"c:dyes/red\"},\"result\":{\"id\":\"refinedstorage:red_cable\"}}";
+        assertSynthesized(recolorPath, recolorAlias, HostAbi.MC_1_21_1, "rs2 recolor input alias");
+
+        // Storage disk/block upgrades across item and fluid tiers.
+        String upg4k = "{\"type\":\"refinedstorage:storage_disk_upgrade\",\"to\":\"4k\"}";
+        JsonObj u4 = assertSynthesized("data/refinedstorage/recipe/4k_storage_disk_upgrade.json", upg4k, HostAbi.MC_1_21_1, "rs2 4k");
+        JsonArr u4Ing = (JsonArr) u4.get("ingredients");
+        check("refinedstorage:1k_storage_disk".equals(((JsonObj) u4Ing.items.get(0)).getString("item")), "4k src=1k");
+        check("refinedstorage:4k_storage_part".equals(((JsonObj) u4Ing.items.get(1)).getString("item")), "4k part");
+        check("refinedstorage:4k_storage_disk".equals(((JsonObj) u4.get("result")).getString("id")), "4k out");
+
+        String upg64k = "{\"type\":\"refinedstorage:storage_disk_upgrade\",\"to\":\"64k\"}";
+        JsonObj u64 = assertSynthesized("data/refinedstorage/recipe/64k_storage_disk_upgrade.json", upg64k, HostAbi.MC_26_1_2, "rs2 64k 26.1.2");
+        JsonArr u64Src = (JsonArr) ((JsonArr) u64.get("ingredients")).items.get(0);
+        checkEq(3, u64Src.items.size(), "64k accepts 1k/4k/16k");
+        check("refinedstorage:1k_storage_disk".equals(((JsonStr) u64Src.items.get(0)).value), "64k src[0]");
+        check("refinedstorage:4k_storage_disk".equals(((JsonStr) u64Src.items.get(1)).value), "64k src[1]");
+        check("refinedstorage:16k_storage_disk".equals(((JsonStr) u64Src.items.get(2)).value), "64k src[2]");
+        check("refinedstorage:64k_storage_part".equals(((JsonStr) ((JsonArr) u64.get("ingredients")).items.get(1)).value), "64k part");
+
+        String upgFluid = "{\"type\":\"refinedstorage:fluid_storage_block_upgrade\",\"to\":\"4096b\"}";
+        JsonObj uf = assertSynthesized("data/refinedstorage/recipe/4096b_fluid_storage_block_upgrade.json", upgFluid, HostAbi.MC_1_21_1, "rs2 4096b");
+        checkEq(3, ((JsonArr) ((JsonArr) uf.get("ingredients")).items.get(0)).items.size(), "4096b accepts 64b/256b/1024b");
+        check("refinedstorage:4096b_fluid_storage_part".equals(((JsonObj) ((JsonArr) uf.get("ingredients")).items.get(1)).getString("item")), "4096b part");
+        check("refinedstorage:4096b_fluid_storage_block".equals(((JsonObj) uf.get("result")).getString("id")), "4096b out");
+
+        assertSynthesized("data/refinedstorage/recipe/16k_storage_block_upgrade.json",
+            "{\"type\":\"refinedstorage:storage_block_upgrade\",\"to\":\"16k\"}", HostAbi.MC_1_21_1, "rs2 16k block");
+        assertSynthesized("data/refinedstorage/recipe/256b_fluid_storage_disk_upgrade.json",
+            "{\"type\":\"refinedstorage:fluid_storage_disk_upgrade\",\"to\":\"256b\"}", HostAbi.MC_26_1_2, "rs2 256b disk");
+
+        String badUpgPath = "data/refinedstorage/recipe/bad_upgrade.json";
+        assertRejected(badUpgPath, "{\"type\":\"refinedstorage:storage_disk_upgrade\",\"to\":\"1k\"}", HostAbi.MC_1_21_1, "1k base tier");
+        assertRejected(badUpgPath, "{\"type\":\"refinedstorage:storage_disk_upgrade\",\"to\":\"creative\"}", HostAbi.MC_1_21_1, "creative tier");
+        assertRejected(badUpgPath, "{\"type\":\"refinedstorage:fluid_storage_disk_upgrade\",\"to\":\"64b\"}", HostAbi.MC_1_21_1, "64b base tier");
+        assertRejected(badUpgPath, "{\"type\":\"refinedstorage:storage_block_upgrade\",\"to\":\"128k\"}", HostAbi.MC_1_21_1, "unknown tier");
+        assertRejected(badUpgPath, "{\"type\":\"refinedstorage:storage_disk_upgrade\"}", HostAbi.MC_1_21_1, "missing to");
+
+        // Enchanted book upgrades.
+        String silkPath = "data/refinedstorage/recipe/silk_touch_upgrade.json";
+        String silkJson = "{\"type\":\"refinedstorage:upgrade_with_enchanted_book\","
+            + "\"enchantment\":\"minecraft:silk_touch\",\"result\":{\"id\":\"refinedstorage:silk_touch_upgrade\"}}";
+        JsonObj s21 = assertSynthesized(silkPath, silkJson, HostAbi.MC_1_21_1, "rs2 silk_touch 1.21.1");
+        check(s21.get("enchantment") == null && s21.get("level") == null, "enchantment/level stripped");
+        JsonArr sPat = (JsonArr) s21.get("pattern");
+        checkEq(3, sPat.items.size(), "silk pattern 3 rows");
+        check("EKE".equals(((JsonStr) sPat.items.get(0)).value), "row 0 EKE");
+        check("BUB".equals(((JsonStr) sPat.items.get(1)).value), "row 1 BUB");
+        check("EEE".equals(((JsonStr) sPat.items.get(2)).value), "row 2 EEE");
+        check("minecraft:enchanted_book".equals(((JsonObj) ((JsonObj) s21.get("key")).get("K")).getString("item")), "K is enchanted_book");
+
+        String fortJson = "{\"type\":\"refinedstorage:upgrade_with_enchanted_book\","
+            + "\"enchantment\":\"minecraft:fortune\",\"level\":3,\"result\":{\"id\":\"refinedstorage:fortune_3_upgrade\"}}";
+        assertSynthesized("data/refinedstorage/recipe/fortune_3_upgrade.json", fortJson, HostAbi.MC_26_1_2, "rs2 fortune_3 26.1.2");
+
+        String explicitBook = "{\"type\":\"refinedstorage:upgrade_with_enchanted_book\",\"enchantment\":\"minecraft:fortune\",\"level\":2,"
+            + "\"pattern\":[\"EKE\",\"BUB\",\"EEE\"],\"key\":{\"E\":\"refinedstorage:quartz_enriched_iron\","
+            + "\"K\":\"minecraft:enchanted_book\",\"B\":\"minecraft:bookshelf\",\"U\":\"refinedstorage:upgrade\"},"
+            + "\"result\":{\"id\":\"refinedstorage:fortune_2_upgrade\"}}";
+        assertSynthesized("data/refinedstorage/recipe/fortune_2_upgrade.json", explicitBook, HostAbi.MC_1_21_1, "rs2 explicit book grid");
+
+        assertRejected(silkPath, "{\"type\":\"refinedstorage:upgrade_with_enchanted_book\",\"enchantment\":\"minecraft:fortune\",\"level\":0,\"result\":{\"id\":\"refinedstorage:fortune_1_upgrade\"}}", HostAbi.MC_1_21_1, "level 0");
+        assertRejected(silkPath, "{\"type\":\"refinedstorage:upgrade_with_enchanted_book\",\"enchantment\":\"minecraft:fortune\",\"level\":256,\"result\":{\"id\":\"refinedstorage:fortune_1_upgrade\"}}", HostAbi.MC_1_21_1, "level 256");
+        assertRejected(silkPath, "{\"type\":\"refinedstorage:upgrade_with_enchanted_book\",\"enchantment\":\"neoforge:bad\",\"result\":{\"id\":\"refinedstorage:fortune_1_upgrade\"}}", HostAbi.MC_1_21_1, "blocked enchant ns");
+        assertRejected(silkPath, "{\"type\":\"refinedstorage:upgrade_with_enchanted_book\",\"result\":{\"id\":\"refinedstorage:fortune_1_upgrade\"}}", HostAbi.MC_1_21_1, "missing enchant");
+    }
+
+    private static void testRecipeSynthesizerLaserioAndConditions() {
+        String chemPath = "data/laserio/recipe/card_chemical_nbtclear.json";
+        String chemJson = "{\"neoforge:conditions\":[{\"type\":\"neoforge:mod_loaded\",\"modid\":\"mekanism\"}],"
+            + "\"type\":\"laserio:cardclear\",\"category\":\"misc\",\"group\":\"laserio\","
+            + "\"ingredients\":[{\"item\":\"laserio:card_chemical\"}],"
+            + "\"result\":{\"count\":1,\"id\":\"laserio:card_chemical\"}}";
+        JsonObj c21 = assertSynthesized(chemPath, chemJson, HostAbi.MC_1_21_1, "cardclear 1.21.1");
+        check("minecraft:crafting_shapeless".equals(c21.getString("type")), "cardclear shapeless");
+        check("laserio".equals(c21.getString("group")), "cardclear group kept");
+        check(c21.get("neoforge:conditions") == null, "conditions stripped");
+        assertSynthesized(chemPath, chemJson, HostAbi.MC_26_1_2, "cardclear 26.1.2");
+
+        String base = "\"type\":\"laserio:cardclear\",\"ingredients\":[{\"item\":\"laserio:card_item\"}],\"result\":{\"id\":\"laserio:card_item\"}";
+        assertRejected(chemPath, "{\"neoforge:conditions\":[{\"type\":\"neoforge:mod_loaded\",\"modid\":\"curios\"}]," + base + "}", HostAbi.MC_1_21_1, "curios rejected");
+        assertRejected(chemPath, "{\"neoforge:conditions\":[{\"type\":\"neoforge:mod_loaded\",\"modid\":\"computercraft\"}]," + base + "}", HostAbi.MC_1_21_1, "computercraft rejected");
+        assertRejected(chemPath, "{\"neoforge:conditions\":[{\"type\":\"neoforge:mod_loaded\",\"modid\":\"ae2\"}]," + base + "}", HostAbi.MC_1_21_1, "ae2 rejected");
+        assertRejected(chemPath, "{\"neoforge:conditions\":[{\"type\":\"neoforge:mod_loaded\",\"modid\":\"patchouli\"}]," + base + "}", HostAbi.MC_1_21_1, "patchouli rejected");
+        assertRejected(chemPath, "{\"neoforge:conditions\":[{\"type\":\"neoforge:not\",\"value\":{\"type\":\"neoforge:tag_empty\",\"tag\":\"c:ingots/unobtainium\"}}]," + base + "}", HostAbi.MC_1_21_1, "not(tag_empty) fail-closed");
+        assertRejected(chemPath, "{\"neoforge:conditions\":[{\"type\":\"mekanism:mod_version_loaded\",\"modid\":\"mekanism\",\"version\":\"10.0\"}]," + base + "}", HostAbi.MC_1_21_1, "unknown condition fail-closed");
+        assertRejected(chemPath, "{\"neoforge:conditions\":[{\"type\":\"neoforge:false\"}]," + base + "}", HostAbi.MC_1_21_1, "false condition");
+        assertRejected(chemPath, "{\"neoforge:conditions\":[{\"type\":\"neoforge:and\",\"values\":[{\"type\":\"neoforge:mod_loaded\",\"modid\":\"mekanism\"},{\"type\":\"neoforge:mod_loaded\",\"modid\":\"curios\"}]}]," + base + "}", HostAbi.MC_1_21_1, "and false");
+        assertRejected(chemPath, "{\"neoforge:conditions\":[{\"type\":\"neoforge:or\",\"values\":[]}]," + base + "}", HostAbi.MC_1_21_1, "empty or false");
+        assertRejected(chemPath, "{\"fabric:load_conditions\":[{\"condition\":\"fabric:all_mods_loaded\"}]," + base + "}", HostAbi.MC_1_21_1, "fabric conditions rejected");
+        assertRejected(chemPath, "{\"neoforge:unknown_directive\":true," + base + "}", HostAbi.MC_1_21_1, "unknown top-level loader key rejected");
+
+        assertSynthesized(chemPath, "{\"neoforge:conditions\":[{\"type\":\"neoforge:true\"},{\"type\":\"neoforge:not\",\"value\":{\"type\":\"neoforge:mod_loaded\",\"modid\":\"curios\"}},{\"type\":\"neoforge:or\",\"values\":[{\"type\":\"neoforge:mod_loaded\",\"modid\":\"ae2\"},{\"type\":\"neoforge:mod_loaded\",\"modid\":\"mekanismgenerators\"}]}]," + base + "}", HostAbi.MC_1_21_1, "compound true conditions");
+        assertSynthesized(chemPath, "{\"forge:conditions\":[{\"type\":\"forge:mod_loaded\",\"modid\":\"enderio\"}]," + base + "}", HostAbi.MC_1_21_1, "legacy forge condition stripped");
+    }
+
+    private static void testRecipeSynthesizerIngredientsAndRejections() {
+        String p = "data/mekanism/recipe/test.json";
+
+        // neoforge:compound with items + deduplication.
+        String compItems = "{\"type\":\"mekanism:mek_data\",\"pattern\":[\"A\"],\"key\":{\"A\":{"
+            + "\"type\":\"neoforge:compound\",\"children\":[{\"item\":\"minecraft:coal\"},{\"item\":\"minecraft:charcoal\"},{\"item\":\"minecraft:coal\"}]}},"
+            + "\"result\":{\"id\":\"mekanism:steel_casing\"}}";
+        JsonObj ci21 = assertSynthesized(p, compItems, HostAbi.MC_1_21_1, "compound items 1.21.1");
+        checkEq(2, ((JsonArr) ((JsonObj) ci21.get("key")).get("A")).items.size(), "compound deduped to 2");
+        assertSynthesized(p, compItems, HostAbi.MC_26_1_2, "compound items 26.1.2");
+
+        // neoforge:compound mixing item + tag: valid on 1.21.1, rejected on 26.1.2 (HolderSetCodec rule).
+        String compMixed = "{\"type\":\"mekanism:mek_data\",\"pattern\":[\"A\"],\"key\":{\"A\":{"
+            + "\"type\":\"neoforge:compound\",\"children\":[{\"item\":\"minecraft:coal\"},{\"tag\":\"c:gems/quartz\"}]}},"
+            + "\"result\":{\"id\":\"mekanism:steel_casing\"}}";
+        assertSynthesized(p, compMixed, HostAbi.MC_1_21_1, "compound mixed 1.21.1");
+        assertRejected(p, compMixed, HostAbi.MC_26_1_2, "compound mixed rejected on 26.1.2");
+
+        // neoforge:compound with single tag collapses cleanly on 26.1.2.
+        String compSingleTag = "{\"type\":\"mekanism:mek_data\",\"pattern\":[\"A\"],\"key\":{\"A\":{"
+            + "\"type\":\"neoforge:compound\",\"children\":[{\"tag\":\"c:ingots/iron\"}]}},"
+            + "\"result\":{\"id\":\"mekanism:steel_casing\"}}";
+        JsonObj cst26 = assertSynthesized(p, compSingleTag, HostAbi.MC_26_1_2, "compound single tag 26.1.2");
+        check("#c:ingots/iron".equals(((JsonObj) cst26.get("key")).getString("A")), "single tag unwrapped");
+
+        // neoforge:difference item-only vs tag vs empty remainder.
+        String diffItems = "{\"type\":\"mekanism:mek_data\",\"pattern\":[\"A\"],\"key\":{\"A\":{"
+            + "\"type\":\"neoforge:difference\",\"base\":[{\"item\":\"minecraft:coal\"},{\"item\":\"minecraft:charcoal\"}],"
+            + "\"subtracted\":{\"item\":\"minecraft:coal\"}}},\"result\":{\"id\":\"mekanism:steel_casing\"}}";
+        JsonObj di26 = assertSynthesized(p, diffItems, HostAbi.MC_26_1_2, "difference items 26.1.2");
+        check("minecraft:charcoal".equals(((JsonObj) di26.get("key")).getString("A")), "difference leaves charcoal");
+        String diffTag = "{\"type\":\"mekanism:mek_data\",\"pattern\":[\"A\"],\"key\":{\"A\":{"
+            + "\"type\":\"neoforge:difference\",\"base\":{\"tag\":\"c:ingots\"},\"subtracted\":{\"item\":\"minecraft:iron_ingot\"}}},"
+            + "\"result\":{\"id\":\"mekanism:steel_casing\"}}";
+        assertRejected(p, diffTag, HostAbi.MC_1_21_1, "difference with tag rejected");
+        String diffEmpty = "{\"type\":\"mekanism:mek_data\",\"pattern\":[\"A\"],\"key\":{\"A\":{"
+            + "\"type\":\"neoforge:difference\",\"base\":{\"item\":\"minecraft:coal\"},\"subtracted\":{\"item\":\"minecraft:coal\"}}},"
+            + "\"result\":{\"id\":\"mekanism:steel_casing\"}}";
+        assertRejected(p, diffEmpty, HostAbi.MC_1_21_1, "empty difference rejected");
+
+        // neoforge:intersection item-only vs empty vs tag.
+        String interItems = "{\"type\":\"mekanism:mek_data\",\"pattern\":[\"A\"],\"key\":{\"A\":{"
+            + "\"type\":\"neoforge:intersection\",\"children\":[[{\"item\":\"minecraft:coal\"},{\"item\":\"minecraft:charcoal\"}],"
+            + "[{\"item\":\"minecraft:charcoal\"},{\"item\":\"minecraft:stick\"}]]}},\"result\":{\"id\":\"mekanism:steel_casing\"}}";
+        JsonObj ii26 = assertSynthesized(p, interItems, HostAbi.MC_26_1_2, "intersection items 26.1.2");
+        check("minecraft:charcoal".equals(((JsonObj) ii26.get("key")).getString("A")), "intersection leaves charcoal");
+        assertRejected(p, "{\"type\":\"mekanism:mek_data\",\"pattern\":[\"A\"],\"key\":{\"A\":{\"type\":\"neoforge:tag_empty\",\"tag\":\"c:ingots/iron\"}},\"result\":{\"id\":\"mekanism:steel_casing\"}}", HostAbi.MC_1_21_1, "tag_empty ingredient rejected");
+        assertRejected(p, "{\"type\":\"mekanism:mek_data\",\"pattern\":[\"A\"],\"key\":{\"A\":{\"type\":\"enderio:conduit\",\"conduit_type\":\"enderio:chemical\"}},\"result\":{\"id\":\"mekanism:steel_casing\"}}", HostAbi.MC_1_21_1, "custom conduit ingredient rejected");
+
+        // Unsupported serializers stay null.
+        assertRejected("data/mekanism/recipe/crushing/bio_fuel.json",
+            "{\"type\":\"mekanism:crushing\",\"input\":{\"item\":\"minecraft:apple\"},\"output\":{\"id\":\"mekanism:bio_fuel\",\"count\":4}}",
+            HostAbi.MC_1_21_1, "mekanism:crushing");
+        assertRejected("data/enderio/recipe/alloy_smelting/bronze.json",
+            "{\"type\":\"enderio:alloy_smelting\",\"energy\":3200,\"inputs\":[],\"output\":{\"id\":\"mekanism:ingot_bronze\"}}",
+            HostAbi.MC_1_21_1, "enderio:alloy_smelting");
+        assertRejected(p, "{\"type\":\"minecraft:crafting_shaped\",\"pattern\":[\"A\"],\"key\":{\"A\":{\"item\":\"minecraft:stick\"}},\"result\":{\"id\":\"minecraft:torch\"}}",
+            HostAbi.MC_1_21_1, "already vanilla shaped");
+        assertRejected(p, "{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[{\"item\":\"minecraft:oak_log\"}],\"result\":{\"id\":\"minecraft:oak_planks\",\"count\":4}}",
+            HostAbi.MC_1_21_1, "already vanilla shapeless");
+        assertRejected(p, "{\"type\":\"mekanism:bin_extract\",\"category\":\"misc\"}", HostAbi.MC_1_21_1, "bin_extract");
+        assertRejected(p, "{\"type\":\"mekanism:clear_configuration\",\"category\":\"misc\"}", HostAbi.MC_1_21_1, "clear_configuration");
+        assertRejected("data/enderio/recipes/darksteel_upgrade.json", "{\"type\":\"enderio:dark_steel_upgrade\"}", HostAbi.MC_1_21_1, "dark_steel_upgrade");
+
+        // Blocked output and ingredient namespaces + air.
+        String[] blockedIds = new String[] { "neoforge:ingot", "forge:ingot", "curios:ring", "fabric:gear", "minecraft:air", "air" };
+        for (int i = 0; i < blockedIds.length; i++) {
+            String bid = blockedIds[i];
+            assertRejected(p, "{\"type\":\"mekanism:mek_data\",\"pattern\":[\"A\"],\"key\":{\"A\":{\"item\":\"minecraft:stick\"}},\"result\":{\"id\":\"" + bid + "\"}}", HostAbi.MC_1_21_1, "blocked result " + bid);
+            assertRejected(p, "{\"type\":\"mekanism:mek_data\",\"pattern\":[\"A\"],\"key\":{\"A\":{\"item\":\"" + bid + "\"}},\"result\":{\"id\":\"mekanism:steel_casing\"}}", HostAbi.MC_1_21_1, "blocked ing " + bid);
+        }
+
+        // Blocked/invalid paths and mcVersion.
+        String validSimple = "{\"type\":\"mekanism:mek_data\",\"pattern\":[\"A\"],\"key\":{\"A\":{\"item\":\"minecraft:stick\"}},\"result\":{\"id\":\"mekanism:steel_casing\"}}";
+        assertRejected(null, validSimple, HostAbi.MC_1_21_1, "null path");
+        assertRejected("", validSimple, HostAbi.MC_1_21_1, "empty path");
+        assertRejected("data/neoforge/recipe/x.json", validSimple, HostAbi.MC_1_21_1, "neoforge path");
+        assertRejected("data/forge/recipe/x.json", validSimple, HostAbi.MC_1_21_1, "forge path");
+        assertRejected("data/curios/recipe/x.json", validSimple, HostAbi.MC_1_21_1, "curios path");
+        assertRejected("data/mekanism/loot_table/x.json", validSimple, HostAbi.MC_1_21_1, "loot_table path");
+        assertRejected("assets/mekanism/models/item/x.json", validSimple, HostAbi.MC_1_21_1, "assets path");
+        assertRejected("data/mekanism/recipe/.json", validSimple, HostAbi.MC_1_21_1, "empty stem");
+        assertRejected("data/mekanism/recipe/../x.json", validSimple, HostAbi.MC_1_21_1, "traversal path");
+        assertRejected(p, validSimple, HostAbi.MC_1_7_10, "mc 1.7.10");
+        assertRejected(p, validSimple, 0, "mc 0");
+        assertRejected(p, validSimple, -1, "mc -1");
+
+        // UTF-8 BOM accepted; malformed bytes rejected.
+        byte[] validBytes = validSimple.getBytes(StandardCharsets.UTF_8);
+        byte[] withBom = new byte[validBytes.length + 3];
+        withBom[0] = (byte) 0xEF;
+        withBom[1] = (byte) 0xBB;
+        withBom[2] = (byte) 0xBF;
+        System.arraycopy(validBytes, 0, withBom, 3, validBytes.length);
+        check(VanillaRecipeSynthesizer.trySynthesizeVanilla(p, withBom, HostAbi.MC_1_21_1) != null, "UTF-8 BOM accepted");
+        check(VanillaRecipeSynthesizer.trySynthesizeVanilla(p, new byte[] { (byte) 0xFF, (byte) 0xFE }, HostAbi.MC_1_21_1) == null, "bad UTF-8 rejected");
+        check(VanillaRecipeSynthesizer.trySynthesizeVanilla(p, new byte[0], HostAbi.MC_1_21_1) == null, "empty bytes rejected");
+        check(VanillaRecipeSynthesizer.trySynthesizeVanilla(p, null, HostAbi.MC_1_21_1) == null, "null bytes rejected");
+
+        // Malformed JSON and schema edge cases.
+        StringBuilder deep = new StringBuilder();
+        for (int i = 0; i < 200; i++) { deep.append("{\"a\":"); }
+        deep.append("1");
+        for (int i = 0; i < 200; i++) { deep.append("}"); }
+        String[] badJsons = new String[] {
+            "{not json",
+            "[]",
+            "{\"type\":\"mekanism:mek_data\",\"pattern\":[\"A\"],\"key\":{\"A\":{\"item\":\"minecraft:stick\"}},\"result\":{\"id\":\"mekanism:steel_casing\"},}",
+            "{\"type\":\"mekanism:mek_data\",\"type\":\"mekanism:mek_data\",\"pattern\":[\"A\"],\"key\":{\"A\":{\"item\":\"minecraft:stick\"}},\"result\":{\"id\":\"mekanism:steel_casing\"}}",
+            "{\"type\":\"mekanism:mek_data\",\"group\":\"\\uD800\",\"pattern\":[\"A\"],\"key\":{\"A\":{\"item\":\"minecraft:stick\"}},\"result\":{\"id\":\"mekanism:steel_casing\"}}",
+            deep.toString(),
+            "{\"type\":\"mekanism:mek_data\",\"pattern\":[\"AA\",\"A\"],\"key\":{\"A\":{\"item\":\"minecraft:stick\"}},\"result\":{\"id\":\"mekanism:steel_casing\"}}",
+            "{\"type\":\"mekanism:mek_data\",\"pattern\":[\"A\",\"A\",\"A\",\"A\"],\"key\":{\"A\":{\"item\":\"minecraft:stick\"}},\"result\":{\"id\":\"mekanism:steel_casing\"}}",
+            "{\"type\":\"mekanism:mek_data\",\"pattern\":[\"AAAA\"],\"key\":{\"A\":{\"item\":\"minecraft:stick\"}},\"result\":{\"id\":\"mekanism:steel_casing\"}}",
+            "{\"type\":\"mekanism:mek_data\",\"pattern\":[\"   \"],\"key\":{},\"result\":{\"id\":\"mekanism:steel_casing\"}}",
+            "{\"type\":\"mekanism:mek_data\",\"pattern\":[\" A \"],\"key\":{\" \":{\"item\":\"minecraft:stick\"},\"A\":{\"item\":\"minecraft:stick\"}},\"result\":{\"id\":\"mekanism:steel_casing\"}}",
+            "{\"type\":\"mekanism:mek_data\",\"pattern\":[\"A\"],\"key\":{\"A\":{\"item\":\"minecraft:stick\"},\"B\":{\"item\":\"minecraft:coal\"}},\"result\":{\"id\":\"mekanism:steel_casing\"}}",
+            "{\"type\":\"mekanism:mek_data\",\"pattern\":[\"AB\"],\"key\":{\"A\":{\"item\":\"minecraft:stick\"}},\"result\":{\"id\":\"mekanism:steel_casing\"}}",
+            "{\"type\":\"mekanism:mek_data\",\"pattern\":[\"A\"],\"key\":{\"AA\":{\"item\":\"minecraft:stick\"}},\"result\":{\"id\":\"mekanism:steel_casing\"}}",
+            "{\"type\":\"mekanism:mek_data\",\"pattern\":[\"A\"],\"key\":{\"A\":{\"item\":\"minecraft:stick\",\"tag\":\"c:rods\"}},\"result\":{\"id\":\"mekanism:steel_casing\"}}",
+            "{\"type\":\"mekanism:mek_data\",\"pattern\":[\"A\"],\"key\":{\"A\":{\"item\":\"minecraft:stick\",\"extra\":1}},\"result\":{\"id\":\"mekanism:steel_casing\"}}",
+            "{\"type\":\"mekanism:mek_data\",\"pattern\":[\"A\"],\"key\":{\"A\":[[\"minecraft:stick\"]]},\"result\":{\"id\":\"mekanism:steel_casing\"}}",
+            "{\"type\":\"mekanism:mek_data\",\"pattern\":[\"A\"],\"key\":{\"A\":[]},\"result\":{\"id\":\"mekanism:steel_casing\"}}",
+            "{\"type\":\"mekanism:mek_data\",\"pattern\":[\"A\"],\"key\":{\"A\":{\"item\":\"minecraft:stick\"}},\"result\":{\"id\":\"mekanism:steel_casing\",\"count\":0}}",
+            "{\"type\":\"mekanism:mek_data\",\"pattern\":[\"A\"],\"key\":{\"A\":{\"item\":\"minecraft:stick\"}},\"result\":{\"id\":\"mekanism:steel_casing\",\"count\":100}}",
+            "{\"type\":\"mekanism:mek_data\",\"pattern\":[\"A\"],\"key\":{\"A\":{\"item\":\"minecraft:stick\"}},\"result\":{\"id\":\"mekanism:steel_casing\",\"count\":1.5}}",
+            "{\"type\":\"mekanism:mek_data\",\"category\":\"bogus\",\"pattern\":[\"A\"],\"key\":{\"A\":{\"item\":\"minecraft:stick\"}},\"result\":{\"id\":\"mekanism:steel_casing\"}}",
+            "{\"type\":\"mekanism:mek_data\",\"show_notification\":\"yes\",\"pattern\":[\"A\"],\"key\":{\"A\":{\"item\":\"minecraft:stick\"}},\"result\":{\"id\":\"mekanism:steel_casing\"}}",
+            "{\"type\":\"mekanism:mek_data\",\"group\":123,\"pattern\":[\"A\"],\"key\":{\"A\":{\"item\":\"minecraft:stick\"}},\"result\":{\"id\":\"mekanism:steel_casing\"}}",
+            "{\"type\":\"laserio:cardclear\",\"ingredients\":[],\"result\":{\"id\":\"laserio:card_item\"}}",
+            "{\"type\":\"laserio:cardclear\",\"ingredients\":[\"minecraft:stick\",\"minecraft:stick\",\"minecraft:stick\",\"minecraft:stick\",\"minecraft:stick\",\"minecraft:stick\",\"minecraft:stick\",\"minecraft:stick\",\"minecraft:stick\",\"minecraft:stick\"],\"result\":{\"id\":\"laserio:card_item\"}}"
+        };
+        for (int i = 0; i < badJsons.length; i++) {
+            assertRejected(p, badJsons[i], HostAbi.MC_1_21_1, "badJson[" + i + "]");
+        }
+    }
+
+    private static void testRecipeSynthesizerUpstreamCorpusProbe() throws IOException {
+        String override = System.getProperty("marrow.upstream.jars.dir");
+        File upDir;
+        if (override != null && !override.isEmpty()) {
+            upDir = new File(override);
+        } else {
+            String tmp = System.getProperty("java.io.tmpdir", "");
+            if (tmp.isEmpty()) {
+                return;
+            }
+            upDir = new File(new File(tmp), "opencode" + File.separator + "live-all17-v2" + File.separator + "upstream");
+        }
+        File[] jars = upDir.isDirectory() ? upDir.listFiles() : null;
+        if (jars == null || jars.length == 0) {
+            System.out.println("[VanillaRecipeSynthesizer] corpus probe skipped (upstream jars not present)");
+            return;
+        }
+        Arrays.sort(jars, new Comparator<File>() {
+            @Override public int compare(File a, File b) { return a.getName().compareTo(b.getName()); }
+        });
+        int jarCount = 0;
+        int totalRecipes = 0;
+        int synth21 = 0;
+        int synth26 = 0;
+        Map<String, Integer> byType = new TreeMap<String, Integer>();
+        for (int i = 0; i < jars.length; i++) {
+            File jar = jars[i];
+            if (!jar.isFile() || !jar.getName().endsWith(".jar")) {
+                continue;
+            }
+            jarCount++;
+            try (ZipFile zf = new ZipFile(jar)) {
+                Enumeration<? extends ZipEntry> entries = zf.entries();
+                while (entries.hasMoreElements()) {
+                    ZipEntry entry = entries.nextElement();
+                    if (entry.isDirectory()) {
+                        continue;
+                    }
+                    String name = entry.getName();
+                    if (!name.startsWith("data/") || !name.endsWith(".json")) {
+                        continue;
+                    }
+                    int sep = name.indexOf('/', 5);
+                    if (sep <= 5) {
+                        continue;
+                    }
+                    String rel = name.substring(sep + 1);
+                    if (!rel.startsWith("recipe/") && !rel.startsWith("recipes/")) {
+                        continue;
+                    }
+                    long declaredSize = entry.getSize();
+                    if (declaredSize > 4 * 1024 * 1024) {
+                        continue;
+                    }
+                    byte[] raw;
+                    try (InputStream in = zf.getInputStream(entry)) {
+                        ByteArrayOutputStream baos = new ByteArrayOutputStream(1024);
+                        byte[] buf = new byte[4096];
+                        int n;
+                        int total = 0;
+                        while ((n = in.read(buf)) >= 0) {
+                            total += n;
+                            check(total <= 4 * 1024 * 1024, "oversized recipe entry " + name);
+                            baos.write(buf, 0, n);
+                        }
+                        raw = baos.toByteArray();
+                    }
+                    totalRecipes++;
+                    String rawText = new String(raw, StandardCharsets.UTF_8);
+                    JsonVal rawVal = VanillaRecipeSynthesizer.parseStrictJson(rawText);
+                    String srcType = (rawVal instanceof JsonObj) ? ((JsonObj) rawVal).getString("type") : null;
+
+                    byte[] out21 = VanillaRecipeSynthesizer.trySynthesizeVanilla(name, raw, HostAbi.MC_1_21_1);
+                    byte[] out26 = VanillaRecipeSynthesizer.trySynthesizeVanilla(name, raw, HostAbi.MC_26_1_2);
+                    check((out21 == null) == (out26 == null), "1.21.1/26.1.2 parity mismatch for " + name);
+                    if (out21 != null) {
+                        synth21++;
+                        String t21 = new String(out21, StandardCharsets.UTF_8);
+                        check(t21.indexOf("neoforge:") < 0 && t21.indexOf("forge:") < 0 && t21.indexOf("curios:") < 0,
+                            "corpus 1.21.1 loader token in " + name);
+                        JsonVal p21 = VanillaRecipeSynthesizer.parseStrictJson(t21);
+                        check(p21 instanceof JsonObj, "corpus 1.21.1 strict json " + name);
+                        check(VirtualPackV2.isSafeVanillaServerData(name, out21), "corpus 1.21.1 safe " + name);
+                        assertVersionIngredientShape((JsonObj) p21, false, "corpus 1.21.1 " + name);
+                        if (srcType != null) {
+                            Integer prev = byType.get(srcType);
+                            byType.put(srcType, Integer.valueOf(prev == null ? 1 : prev.intValue() + 1));
+                            check(!"mekanism:crushing".equals(srcType) && !"enderio:alloy_smelting".equals(srcType),
+                                "machine recipe must not be synthesized: " + name);
+                        }
+                    }
+                    if (out26 != null) {
+                        synth26++;
+                        String t26 = new String(out26, StandardCharsets.UTF_8);
+                        check(t26.indexOf("neoforge:") < 0 && t26.indexOf("forge:") < 0 && t26.indexOf("curios:") < 0,
+                            "corpus 26.1.2 loader token in " + name);
+                        JsonVal p26 = VanillaRecipeSynthesizer.parseStrictJson(t26);
+                        check(p26 instanceof JsonObj, "corpus 26.1.2 strict json " + name);
+                        check(VirtualPackV2.isSafeVanillaServerData(name, out26), "corpus 26.1.2 safe " + name);
+                        assertVersionIngredientShape((JsonObj) p26, true, "corpus 26.1.2 " + name);
+                    }
+                }
+            }
+        }
+        System.out.println("[VanillaRecipeSynthesizer] corpus jars=" + jarCount
+            + " total=" + totalRecipes + " synth21=" + synth21 + " synth26=" + synth26
+            + " byType=" + byType);
+        check(jarCount >= 7, "expected at least 7 upstream jars, got " + jarCount);
+        check(synth21 >= 400, "expected >= 400 synthesized recipes for 1.21.1, got " + synth21);
+        check(synth26 >= 400, "expected >= 400 synthesized recipes for 26.1.2, got " + synth26);
     }
 }
