@@ -30,6 +30,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -62,6 +63,7 @@ public final class InputDpiSyncTest {
         testNonFiniteDpiAndSoundQueueHardening();
         testAuditOpenAlUpdateAndVoiceCleanup();
         testAuditReentrantEvictionAndExplicitStop();
+        testAuditReentrantAndConcurrentStopCoalescing();
         System.out.println("[InputDpiSyncTest] ALL " + passed + " CHECKS PASSED");
     }
 
@@ -2210,6 +2212,7 @@ public final class InputDpiSyncTest {
                 "outer voice 65 was not played when rejected");
         Object voice66Handle = FakeMc21.played.get(SoundCommandQueue.MAX_TRACKED_MC_VOICES);
         int stoppedBeforeShutdown = FakeMc21.stopped.size();
+        eq(stoppedBeforeShutdown, 1, "evicted voice 1 handle stopped only once during reentrant eviction");
         d21.shutdown();
         eq(FakeMc21.stopped.size() - stoppedBeforeShutdown, SoundCommandQueue.MAX_TRACKED_MC_VOICES,
                 "shutdown stops all 64 remaining voices");
@@ -2252,6 +2255,7 @@ public final class InputDpiSyncTest {
                 SoundCommandQueue.CMD_SOUND, 0, anvilHash, 100L, 0,
                 0f, 0f, 0f, 1f, 1f, false, false, false, true);
         check(d21Stop.dispatch(play100) == DispatchResult.DISPATCHED, "play voice 100 original");
+        Object handle100Original = FakeMc21.played.get(0);
         final AtomicReference<DispatchResult> replaceResult = new AtomicReference<DispatchResult>();
         FakeMc21.onStop = new Runnable() {
             @Override
@@ -2266,13 +2270,277 @@ public final class InputDpiSyncTest {
             FakeMc21.onStop = null;
         }
         check(replaceResult.get() == DispatchResult.DISPATCHED, "reentrant replacement of voice 100 succeeded");
+        eq(FakeMc21.stopped.size(), 1, "original voice 100 handle stopped only once on reentrant replacement");
+        check(FakeMc21.stopped.get(0) == handle100Original, "single stop targeted original voice 100 handle");
         Object handle100Replacement = FakeMc21.played.get(1);
         eq(d21Stop.getTrackedMinecraftVoiceCount(), 1, "replacement voice 100 handle preserved");
         check(d21Stop.dispatch(stop100) == DispatchResult.DISPATCHED, "STOP 100 stops replacement handle");
-        check(FakeMc21.stopped.get(FakeMc21.stopped.size() - 1) == handle100Replacement,
+        eq(FakeMc21.stopped.size(), 2, "original and replacement voice 100 handles stopped once each");
+        check(FakeMc21.stopped.get(1) == handle100Replacement,
                 "second STOP 100 targeted replacement handle");
         eq(d21Stop.getTrackedMinecraftVoiceCount(), 0, "voice 100 count returns to 0");
         d21Stop.shutdown();
+    }
+
+    private static void testAuditReentrantAndConcurrentStopCoalescing() throws Exception {
+        HostDiagRing diag = new HostDiagRing();
+        SymbolTable sym21 = buildModernSoundMvmap(HostAbi.MC_1_21_1, false);
+        long anvilHash = Xxh64.hash("minecraft:block.anvil.land");
+
+        // 1. Persistent reentrant STOP on the same voice coalesces without recursion or double-stop.
+        FakeMc21.reset();
+        final FakeMc21 fakeMc = new FakeMc21();
+        final MinecraftSoundDispatcher d = MinecraftSoundDispatcher.bind(
+                sym21, InputDpiSyncTest.class.getClassLoader(), MethodHandles.publicLookup(),
+                () -> fakeMc, null, new MockOpenAlBackend(), diag);
+        d.registerSoundId("minecraft:block.anvil.land");
+
+        final SoundCommand play100 = new SoundCommand(
+                SoundCommandQueue.CMD_SOUND, 0, anvilHash, 100L, 0,
+                0f, 0f, 0f, 1f, 1f, false, true, false, false);
+        final SoundCommand stop100 = new SoundCommand(
+                SoundCommandQueue.CMD_SOUND, 0, anvilHash, 100L, 0,
+                0f, 0f, 0f, 1f, 1f, false, false, false, true);
+        check(d.dispatch(play100) == DispatchResult.DISPATCHED, "play voice 100 for persistent STOP");
+        Object handle100 = FakeMc21.played.get(0);
+        final AtomicInteger persistentHooks = new AtomicInteger();
+        final AtomicReference<DispatchResult> nestedStopRes = new AtomicReference<DispatchResult>();
+        FakeMc21.onStop = new Runnable() {
+            @Override
+            public void run() {
+                int count = persistentHooks.incrementAndGet();
+                if (count > 8) {
+                    throw new AssertionError("reentrant STOP recursed past guard");
+                }
+                // Intentionally leave FakeMc21.onStop installed to catch unbounded recursion.
+                nestedStopRes.set(d.dispatch(stop100));
+            }
+        };
+        try {
+            check(d.dispatch(stop100) == DispatchResult.DISPATCHED, "outer persistent STOP 100 succeeds");
+        } finally {
+            FakeMc21.onStop = null;
+        }
+        eq(persistentHooks.get(), 1, "persistent reentrant STOP invoked backend once");
+        check(nestedStopRes.get() == DispatchResult.DISPATCHED, "nested STOP 100 coalesced cleanly");
+        eq(FakeMc21.stopped.size(), 1, "handle 100 recorded stopped once");
+        check(FakeMc21.stopped.get(0) == handle100, "stopped handle matches voice 100");
+        eq(d.getTrackedMinecraftVoiceCount(), 0, "voice 100 removed after STOP");
+
+        // 2. Failed stop clears the in-flight marker in finally and retains the handle for retry.
+        FakeMc21.reset();
+        final SoundCommand play101 = new SoundCommand(
+                SoundCommandQueue.CMD_SOUND, 0, anvilHash, 101L, 0,
+                0f, 0f, 0f, 1f, 1f, false, true, false, false);
+        final SoundCommand stop101 = new SoundCommand(
+                SoundCommandQueue.CMD_SOUND, 0, anvilHash, 101L, 0,
+                0f, 0f, 0f, 1f, 1f, false, false, false, true);
+        check(d.dispatch(play101) == DispatchResult.DISPATCHED, "play voice 101 for faulted reentrant STOP");
+        Object handle101 = FakeMc21.played.get(0);
+        final AtomicInteger stop101Attempts = new AtomicInteger();
+        final AtomicReference<DispatchResult> nested101Res = new AtomicReference<DispatchResult>();
+        FakeMc21.onStop = new Runnable() {
+            @Override
+            public void run() {
+                int attempt = stop101Attempts.incrementAndGet();
+                if (attempt > 8) {
+                    throw new AssertionError("reentrant STOP 101 recursed past guard");
+                }
+                nested101Res.set(d.dispatch(stop101));
+                if (attempt == 1) {
+                    throw new IllegalStateException("transient stop failure");
+                }
+            }
+        };
+        try {
+            check(d.dispatch(stop101) == DispatchResult.FAILED, "first STOP 101 fails when hook throws");
+            eq(stop101Attempts.get(), 1, "first STOP 101 called backend once despite nested STOP");
+            check(nested101Res.get() == DispatchResult.DISPATCHED, "nested STOP 101 coalesced before failure");
+            eq(FakeMc21.stopped.size(), 0, "handle 101 not stopped on first failure");
+            eq(d.getTrackedMinecraftVoiceCount(), 1, "handle 101 retained for retry after failure");
+
+            check(d.dispatch(stop101) == DispatchResult.DISPATCHED, "retry STOP 101 succeeds once marker cleared");
+        } finally {
+            FakeMc21.onStop = null;
+        }
+        eq(stop101Attempts.get(), 2, "retry STOP 101 invoked backend once");
+        eq(FakeMc21.stopped.size(), 1, "handle 101 stopped once after retry");
+        check(FakeMc21.stopped.get(0) == handle101, "retry stopped original handle 101");
+        eq(d.getTrackedMinecraftVoiceCount(), 0, "voice 101 removed after retry STOP");
+
+        // 3. Persistent reentrant STOP during replacement PLAY stops the prior handle once, and
+        //    failed replacement clears the marker and retains the active handle for retry.
+        FakeMc21.reset();
+        final SoundCommand play102 = new SoundCommand(
+                SoundCommandQueue.CMD_SOUND, 0, anvilHash, 102L, 0,
+                0f, 0f, 0f, 1f, 1f, false, true, false, false);
+        final SoundCommand stop102 = new SoundCommand(
+                SoundCommandQueue.CMD_SOUND, 0, anvilHash, 102L, 0,
+                0f, 0f, 0f, 1f, 1f, false, false, false, true);
+        check(d.dispatch(play102) == DispatchResult.DISPATCHED, "play voice 102 v1");
+        Object handle102v1 = FakeMc21.played.get(0);
+        final AtomicInteger replHooks = new AtomicInteger();
+        FakeMc21.onStop = new Runnable() {
+            @Override
+            public void run() {
+                if (replHooks.incrementAndGet() > 8) {
+                    throw new AssertionError("replacement STOP 102 recursed past guard");
+                }
+                d.dispatch(stop102);
+            }
+        };
+        try {
+            check(d.dispatch(play102) == DispatchResult.DISPATCHED, "replacement PLAY 102 v2 succeeds");
+        } finally {
+            FakeMc21.onStop = null;
+        }
+        eq(replHooks.get(), 1, "replacement prior handle stopped once with persistent reentrant STOP");
+        eq(FakeMc21.stopped.size(), 1, "only v1 stopped once");
+        check(FakeMc21.stopped.get(0) == handle102v1, "stopped handle is v1");
+        Object handle102v2 = FakeMc21.played.get(1);
+        eq(d.getTrackedMinecraftVoiceCount(), 1, "v2 tracked after replacement");
+
+        FakeMc21.throwOnStop = true;
+        check(d.dispatch(play102) == DispatchResult.FAILED, "replacement v3 fails when stop throws");
+        FakeMc21.throwOnStop = false;
+        check(d.dispatch(stop102) == DispatchResult.DISPATCHED, "STOP 102 succeeds after failed replacement");
+        eq(FakeMc21.stopped.size(), 2, "v2 stopped once after failed replacement");
+        check(FakeMc21.stopped.get(1) == handle102v2, "STOP 102 targeted retained v2 handle");
+        eq(d.getTrackedMinecraftVoiceCount(), 0, "voice 102 cleared");
+
+        // 4. Concurrent STOP on the same voice from a second thread coalesces without blocking.
+        FakeMc21.reset();
+        final SoundCommand play103 = new SoundCommand(
+                SoundCommandQueue.CMD_SOUND, 0, anvilHash, 103L, 0,
+                0f, 0f, 0f, 1f, 1f, false, true, false, false);
+        final SoundCommand stop103 = new SoundCommand(
+                SoundCommandQueue.CMD_SOUND, 0, anvilHash, 103L, 0,
+                0f, 0f, 0f, 1f, 1f, false, false, false, true);
+        check(d.dispatch(play103) == DispatchResult.DISPATCHED, "play voice 103 for concurrent STOP");
+        final CountDownLatch enteredStop = new CountDownLatch(1);
+        final CountDownLatch releaseStop = new CountDownLatch(1);
+        final AtomicInteger concurrentStopCalls = new AtomicInteger();
+        final AtomicReference<Throwable> hookErr = new AtomicReference<Throwable>();
+        FakeMc21.onStop = new Runnable() {
+            @Override
+            public void run() {
+                concurrentStopCalls.incrementAndGet();
+                enteredStop.countDown();
+                try {
+                    if (!releaseStop.await(5L, TimeUnit.SECONDS)) {
+                        hookErr.compareAndSet(null, new AssertionError("releaseStop timed out"));
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    hookErr.compareAndSet(null, e);
+                }
+            }
+        };
+        final AtomicReference<DispatchResult> resA = new AtomicReference<DispatchResult>();
+        final AtomicReference<Throwable> errA = new AtomicReference<Throwable>();
+        Thread threadA = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    resA.set(d.dispatch(stop103));
+                } catch (Throwable t) {
+                    errA.compareAndSet(null, t);
+                }
+            }
+        }, "sound-stop-a");
+        threadA.setDaemon(true);
+        threadA.start();
+        try {
+            check(enteredStop.await(5L, TimeUnit.SECONDS), "threadA entered stopInstance");
+            final AtomicReference<DispatchResult> resB = new AtomicReference<DispatchResult>();
+            final AtomicReference<Throwable> errB = new AtomicReference<Throwable>();
+            Thread threadB = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        resB.set(d.dispatch(stop103));
+                    } catch (Throwable t) {
+                        errB.compareAndSet(null, t);
+                    }
+                }
+            }, "sound-stop-b");
+            threadB.setDaemon(true);
+            threadB.start();
+            threadB.join(5_000L);
+            check(!threadB.isAlive(), "concurrent STOP threadB coalesced without blocking");
+            check(errB.get() == null, "threadB threw no error: " + errB.get());
+            check(resB.get() == DispatchResult.DISPATCHED, "threadB STOP 103 coalesced as DISPATCHED");
+            eq(concurrentStopCalls.get(), 1, "only threadA invoked stopInstance");
+        } finally {
+            releaseStop.countDown();
+            threadA.join(5_000L);
+            FakeMc21.onStop = null;
+        }
+        check(!threadA.isAlive(), "threadA finished");
+        check(errA.get() == null, "threadA threw no error: " + errA.get());
+        check(hookErr.get() == null, "stop hook had no error: " + hookErr.get());
+        check(resA.get() == DispatchResult.DISPATCHED, "threadA STOP 103 succeeded");
+        eq(concurrentStopCalls.get(), 1, "stopInstance called exactly once across both threads");
+        eq(FakeMc21.stopped.size(), 1, "handle 103 stopped once");
+        eq(d.getTrackedMinecraftVoiceCount(), 0, "voice 103 cleared after concurrent STOP");
+
+        // 5. Reentrant STOP 0 (stop all) and shutdown() skip handles already marked stopping.
+        FakeMc21.reset();
+        SoundCommand play104 = new SoundCommand(
+                SoundCommandQueue.CMD_SOUND, 0, anvilHash, 104L, 0,
+                0f, 0f, 0f, 1f, 1f, false, true, false, false);
+        SoundCommand play105 = new SoundCommand(
+                SoundCommandQueue.CMD_SOUND, 0, anvilHash, 105L, 0,
+                0f, 0f, 0f, 1f, 1f, false, true, false, false);
+        SoundCommand stop104 = new SoundCommand(
+                SoundCommandQueue.CMD_SOUND, 0, anvilHash, 104L, 0,
+                0f, 0f, 0f, 1f, 1f, false, false, false, true);
+        final SoundCommand stopAll = new SoundCommand(
+                SoundCommandQueue.CMD_SOUND, 0, anvilHash, 0L, 0,
+                0f, 0f, 0f, 1f, 1f, false, false, false, true);
+        check(d.dispatch(play104) == DispatchResult.DISPATCHED, "play voice 104");
+        check(d.dispatch(play105) == DispatchResult.DISPATCHED, "play voice 105");
+        FakeMc21.onStop = new Runnable() {
+            @Override
+            public void run() {
+                FakeMc21.onStop = null;
+                d.dispatch(stopAll);
+            }
+        };
+        try {
+            check(d.dispatch(stop104) == DispatchResult.DISPATCHED, "STOP 104 with reentrant STOP 0 succeeds");
+        } finally {
+            FakeMc21.onStop = null;
+        }
+        eq(FakeMc21.stopped.size(), 2, "STOP 0 skipped in-flight voice 104 handle and stopped 105 once");
+        eq(d.getTrackedMinecraftVoiceCount(), 0, "all voices cleared after STOP 0");
+
+        FakeMc21.reset();
+        SoundCommand play106 = new SoundCommand(
+                SoundCommandQueue.CMD_SOUND, 0, anvilHash, 106L, 0,
+                0f, 0f, 0f, 1f, 1f, false, true, false, false);
+        SoundCommand play107 = new SoundCommand(
+                SoundCommandQueue.CMD_SOUND, 0, anvilHash, 107L, 0,
+                0f, 0f, 0f, 1f, 1f, false, true, false, false);
+        SoundCommand stop106 = new SoundCommand(
+                SoundCommandQueue.CMD_SOUND, 0, anvilHash, 106L, 0,
+                0f, 0f, 0f, 1f, 1f, false, false, false, true);
+        check(d.dispatch(play106) == DispatchResult.DISPATCHED, "play voice 106");
+        check(d.dispatch(play107) == DispatchResult.DISPATCHED, "play voice 107");
+        FakeMc21.onStop = new Runnable() {
+            @Override
+            public void run() {
+                FakeMc21.onStop = null;
+                d.shutdown();
+            }
+        };
+        try {
+            check(d.dispatch(stop106) == DispatchResult.DISPATCHED, "STOP 106 with reentrant shutdown succeeds");
+        } finally {
+            FakeMc21.onStop = null;
+        }
+        eq(FakeMc21.stopped.size(), 2, "shutdown skipped in-flight voice 106 handle and stopped 107 once");
+        eq(d.getTrackedMinecraftVoiceCount(), 0, "all voices cleared after reentrant shutdown");
     }
 
     private static void eqd(double actual, double expected, String msg) {
