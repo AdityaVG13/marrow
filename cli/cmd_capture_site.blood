@@ -2166,6 +2166,12 @@ priv fn cs_run_action(ctrl: ControlInfo, a: SiteMediaAction) needs { std.sys.Clo
     }
 }
 
+priv struct CsRecordedSegment {
+    pub mvid_path: str
+    pub start_ns: u64
+    pub end_ns: u64
+}
+
 priv fn cs_record_segment(
     ctrl: ControlInfo,
     pace: str,
@@ -2174,7 +2180,7 @@ priv fn cs_record_segment(
     fps: u32,
     max_frames: u32,
     cues: [SiteMediaCue],
-) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, sys.SysC } {
+) -> Result<CsRecordedSegment, str> needs { std.sys.Fs, std.sys.Clock, sys.SysC } {
     let mvid_path: str = pjoin(raw_dir, "${seg_key}.mvid")
     fs_remove_quiet(mvid_path)
     let fired: Vec<bool> = Vec.with_capacity<bool>(cues.len())
@@ -2197,6 +2203,7 @@ priv fn cs_record_segment(
         return .Err("/record/start ${seg_key} HTTP ${rs.status}: ${slice_to_str_lossy(rs.body.view_of())}")
     }
     let start_ns: u64 = std.sys.Clock.now()
+    let end_ns: u64 = start_ns
     let limit_ns: u64 = 60000000000u64
     let is_idle: bool = false
     while (std.sys.Clock.now() - start_ns) < limit_ns {
@@ -2221,6 +2228,7 @@ priv fn cs_record_segment(
                 let st_str: str = mp_str_or(cur, "state", "rec", "")
                 let rec_b: bool = mp_bool_or(cur, "recording", "rec", true)
                 if st_str == "idle" || !rec_b {
+                    end_ns = std.sys.Clock.now()
                     is_idle = true
                     break
                 }
@@ -2230,12 +2238,13 @@ priv fn cs_record_segment(
     }
     if !is_idle {
         let _ = cs_http_json(ctrl, "POST", "/record/stop", "{}", 15000u32)
+        end_ns = std.sys.Clock.now()
         cs_wait(ctrl, 200u64, 6u64)
     }
     if !fs_exists(mvid_path) {
         return .Err("missing recorded mvid: ${mvid_path}")
     }
-    .Ok(move mvid_path)
+    .Ok(CsRecordedSegment { mvid_path: move mvid_path, start_ns: start_ns, end_ns: end_ns })
 }
 
 priv fn cs_drive_tasks(
@@ -2245,6 +2254,8 @@ priv fn cs_drive_tasks(
     tasks: [CsSessionTask],
     raw_dir: str,
     keep_raw: bool,
+    mut audio_clock: CsAudioClock,
+    mut audio_spans: Vec<CsSegmentAudioSpan>,
 ) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, sys.SysC } {
     cs_wait(ctrl, 1500u64, 28u64)
     let rules: [str; 12] = [
@@ -2351,9 +2362,27 @@ priv fn cs_drive_tasks(
                 ai += 1u64
             }
             let fps: u32 = if it.has_fps { it.fps } else { plan.fps }
-            let mvid: str = match cs_record_segment(ctrl, plan.pace, raw_dir, seg_key, fps, seg.frames, seg.cues.view_of()) {
-                .Ok(p) => move p,
-                .Err(e) => return .Err(e.clone()),
+            cs_poll_audio_clock(mut audio_clock)
+            let rec: CsRecordedSegment = match cs_record_segment(ctrl, plan.pace, raw_dir, seg_key, fps, seg.frames, seg.cues.view_of()) {
+                .Ok(r) => move r,
+                .Err(e) => return .Err(move e),
+            }
+            let mvid: str = rec.mvid_path.clone()
+            defer {
+                if !keep_raw { fs_remove_quiet(mvid) }
+            }
+            if audio_clock.active && audio_clock.wav_path.len() > 0u64 {
+                audio_spans.push(cs_make_segment_audio_span(
+                    CsAudioSpanKey {
+                        item_id: it.id.clone(),
+                        seg_id: seg.id.clone(),
+                        session: seg.session.clone(),
+                        wav_path: audio_clock.wav_path.clone(),
+                    },
+                    audio_clock.origin_ns,
+                    rec.start_ns,
+                    rec.end_ns,
+                ))
             }
             let raw_rgba: str = pjoin(raw_dir, "${seg_key}.rgba")
             let info: MvidDecodedInfo = match site_media_decode_mvid_to_mkv(mvid, t.raw_path, raw_rgba) {
@@ -2459,27 +2488,328 @@ priv fn cs_resolve_session_paths(
     }
 }
 
-priv fn cs_resolve_video_mux_audio(
+priv struct CsAudioClock {
+    pub active: bool
+    pub wav_path: str
+    pub preexisted: bool
+    pub origin_seen: bool
+    pub origin_ns: u64
+}
+
+priv fn cs_audio_clock_inactive() -> CsAudioClock {
+    CsAudioClock {
+        active: false,
+        wav_path: "",
+        preexisted: false,
+        origin_seen: false,
+        origin_ns: 0u64,
+    }
+}
+
+priv fn cs_poll_audio_clock(mut clk: CsAudioClock) needs { std.sys.Fs, std.sys.Clock } {
+    if clk.active && !clk.origin_seen && !clk.preexisted && clk.wav_path.len() > 0u64 && fs_exists(clk.wav_path) {
+        clk.origin_ns = std.sys.Clock.now()
+        clk.origin_seen = true
+    }
+}
+
+priv struct CsSegmentAudioSpan {
+    pub item_id: str
+    pub seg_id: str
+    pub session: str
+    pub wav_path: str
+    pub start_us: u64
+    pub duration_us: u64
+}
+
+priv struct CsAudioSpanKey {
+    pub item_id: str
+    pub seg_id: str
+    pub session: str
+    pub wav_path: str
+}
+
+priv fn cs_make_segment_audio_span(
+    key: CsAudioSpanKey,
+    origin_ns: u64,
+    start_ns: u64,
+    end_ns: u64,
+) -> CsSegmentAudioSpan {
+    let offset_ns: u64 = if start_ns > origin_ns { start_ns - origin_ns } else { 0u64 }
+    let dur_ns: u64 = if end_ns > start_ns { end_ns - start_ns } else { 0u64 }
+    CsSegmentAudioSpan {
+        item_id: key.item_id.clone(),
+        seg_id: key.seg_id.clone(),
+        session: key.session.clone(),
+        wav_path: key.wav_path.clone(),
+        start_us: offset_ns / 1_000u64,
+        duration_us: dur_ns / 1_000u64,
+    }
+}
+
+priv fn cs_find_segment_audio_span(
+    spans: [CsSegmentAudioSpan],
+    item_id: str,
+    seg_id: str,
+) -> Option<CsSegmentAudioSpan> {
+    let i: u64 = 0u64
+    while i < spans.len() {
+        if spans[i].item_id == item_id && spans[i].seg_id == seg_id {
+            return .Some(spans[i].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv struct CsAudioClip {
+    pub wav_path: str
+    pub start_us: u64
+    pub clip_us: u64
+    pub slot_us: u64
+}
+
+priv fn cs_format_us_seconds(us: u64) -> str {
+    let whole: u64 = us / 1_000_000u64
+    let frac: u64 = us % 1_000_000u64
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str(fmt_u64(whole))
+    b.push_byte('.')
+    let div: u64 = 100_000u64
+    while div >= 1u64 {
+        let digit: u8 = ((frac / div) % 10u64).to_u8()
+        b.push_byte(48u8 + digit)
+        div = div / 10u64
+    }
+    bytes_to_str_lossy(b)
+}
+
+priv fn cs_audio_clip(wav_path: str, start_us: u64, clip_us: u64, slot_us: u64) -> CsAudioClip {
+    CsAudioClip {
+        wav_path: wav_path.clone(),
+        start_us: start_us,
+        clip_us: clip_us,
+        slot_us: slot_us,
+    }
+}
+
+priv fn cs_plan_video_audio_clips(
     item: SiteMediaItem,
+    fps: u32,
     run_dir: str,
     record_audio: bool,
     explicit_audio_wav: str,
-) -> str needs { std.sys.Fs } {
-    if !record_audio {
-        return ""
+    audio_spans: [CsSegmentAudioSpan],
+) -> Vec<CsAudioClip> needs { std.sys.Fs } {
+    let clips: Vec<CsAudioClip> = Vec.new<CsAudioClip>()
+    if !record_audio || fps == 0u32 {
+        return clips
     }
-    if explicit_audio_wav.len() > 0u64 {
-        return if fs_exists(explicit_audio_wav) { explicit_audio_wav.clone() } else { "" }
-    }
+    let has_explicit: bool = explicit_audio_wav.len() > 0u64
+    let explicit_exists: bool = has_explicit && fs_exists(explicit_audio_wav)
+    let has_any_audio: bool = false
     let gi: u64 = 0u64
     while gi < item.segments.len() {
-        let cand: str = cs_resolve_default_session_wav(run_dir, item.segments[gi].session)
-        if fs_exists(cand) {
-            return move cand
+        let seg: SiteMediaSegment = item.segments[gi]
+        let slot_us: u64 = (seg.frames.to_u64() * 1_000_000u64) / fps.to_u64()
+        if slot_us == 0u64 {
+            gi += 1u64
+            continue
+        }
+        match cs_find_segment_audio_span(audio_spans, item.id, seg.id) {
+            .Some(span) => {
+                let has_file: bool = span.wav_path.len() > 0u64 && fs_exists(span.wav_path)
+                let clip_us: u64 = if !has_file {
+                    0u64
+                } else if span.duration_us < slot_us {
+                    span.duration_us
+                } else {
+                    slot_us
+                }
+                if clip_us > 0u64 {
+                    has_any_audio = true
+                    clips.push(cs_audio_clip(span.wav_path, span.start_us, clip_us, slot_us))
+                } else {
+                    clips.push(cs_audio_clip("", 0u64, 0u64, slot_us))
+                }
+            },
+            .None => {
+                if has_explicit {
+                    if explicit_exists {
+                        has_any_audio = true
+                        clips.push(cs_audio_clip(explicit_audio_wav, 0u64, slot_us, slot_us))
+                    } else {
+                        clips.push(cs_audio_clip("", 0u64, 0u64, slot_us))
+                    }
+                } else {
+                    let cand: str = cs_resolve_default_session_wav(run_dir, seg.session)
+                    if fs_exists(cand) {
+                        has_any_audio = true
+                        clips.push(cs_audio_clip(cand, 0u64, slot_us, slot_us))
+                    } else {
+                        clips.push(cs_audio_clip("", 0u64, 0u64, slot_us))
+                    }
+                }
+            },
         }
         gi += 1u64
     }
-    ""
+    if !has_any_audio {
+        clips.clear()
+    }
+    clips
+}
+
+priv fn cs_build_video_audio_ffmpeg_args(
+    clips: [CsAudioClip],
+    out_wav: str,
+) -> Result<Vec<str>, str> {
+    if clips.len() == 0u64 {
+        return .Err("cannot build video audio track with zero clips")
+    }
+    if !is_safe_ffmpeg_path(out_wav) {
+        return .Err("unsafe ffmpeg audio output path '${out_wav}'")
+    }
+    let n: u64 = clips.len()
+    let args: Vec<str> = Vec.with_capacity<str>(16u64 + n * 2u64)
+    args.push("-hide_banner")
+    args.push("-loglevel")
+    args.push("error")
+    args.push("-y")
+
+    let fc: std.bytes.Bytes = std.bytes.Bytes.new()
+    let in_idx: u64 = 0u64
+    let ci: u64 = 0u64
+    while ci < n {
+        let c: CsAudioClip = clips[ci]
+        let out_lbl: str = if n == 1u64 { "aout" } else { "a${ci}" }
+        if ci > 0u64 {
+            fc.push_byte(';')
+        }
+        let slot_s: str = cs_format_us_seconds(c.slot_us)
+        if c.wav_path.len() > 0u64 && c.clip_us > 0u64 {
+            if !is_safe_ffmpeg_path(c.wav_path) {
+                return .Err("unsafe ffmpeg audio input path '${c.wav_path}'")
+            }
+            args.push("-i")
+            args.push(c.wav_path.clone())
+            let start_s: str = cs_format_us_seconds(c.start_us)
+            let clip_s: str = cs_format_us_seconds(c.clip_us)
+            let end_us: u64 = if std.u64.MAX - c.start_us < c.clip_us { std.u64.MAX } else { c.start_us + c.clip_us }
+            let end_s: str = cs_format_us_seconds(end_us)
+            fc.push_str("[${in_idx}:a]aresample=48000,aformat=sample_fmts=s16:channel_layouts=stereo,apad=whole_dur=${end_s},atrim=start=${start_s}:duration=${clip_s},asetpts=PTS-STARTPTS")
+            if c.clip_us < c.slot_us {
+                fc.push_str(",apad=whole_dur=${slot_s}")
+            }
+            fc.push_str("[${out_lbl}]")
+            in_idx += 1u64
+        } else {
+            fc.push_str("anullsrc=r=48000:cl=stereo:d=${slot_s},aformat=sample_fmts=s16:channel_layouts=stereo[${out_lbl}]")
+        }
+        ci += 1u64
+    }
+    if in_idx == 0u64 {
+        return .Err("cannot build video audio track with no audio inputs")
+    }
+    if n > 1u64 {
+        fc.push_byte(';')
+        let ki: u64 = 0u64
+        while ki < n {
+            fc.push_str("[a${ki}]")
+            ki += 1u64
+        }
+        fc.push_str("concat=n=${n}:v=0:a=1[aout]")
+    }
+    args.push("-filter_complex")
+    args.push(bytes_to_str_lossy(fc))
+    args.push("-map")
+    args.push("[aout]")
+    args.push("-c:a")
+    args.push("pcm_s16le")
+    args.push(out_wav.clone())
+    .Ok(move args)
+}
+
+priv fn cs_prepare_video_audio(
+    item: SiteMediaItem,
+    fps: u32,
+    run_dir: str,
+    raw_dir: str,
+    record_audio: bool,
+    explicit_audio_wav: str,
+    audio_spans: [CsSegmentAudioSpan],
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    let clips: Vec<CsAudioClip> = cs_plan_video_audio_clips(
+        item,
+        fps,
+        run_dir,
+        record_audio,
+        explicit_audio_wav,
+        audio_spans,
+    )
+    if clips.len() == 0u64 {
+        return .Ok("")
+    }
+    let out_wav: str = pjoin(raw_dir, "${item.id}_audio.wav")
+    let argv: Vec<str> = match cs_build_video_audio_ffmpeg_args(clips.view_of(), out_wav) {
+        .Ok(a) => move a,
+        .Err(e) => return .Err(move e),
+    }
+    let res: CmdResult = run_cmd_capture("ffmpeg", argv, "")
+    if res.code != 0u8 {
+        return .Err("audio trim/concat failed for ${item.id} (${res.code}): ${res.stderr}")
+    }
+    .Ok(move out_wav)
+}
+
+priv fn cs_validate_explicit_audio_sessions(
+    use_attach: bool,
+    explicit_audio_wav: str,
+    ember_count: u64,
+    laser_count: u64,
+) -> Result<(), str> {
+    if !use_attach && explicit_audio_wav.len() > 0u64 && ember_count > 0u64 && laser_count > 0u64 {
+        return .Err("--record-audio <wav> cannot share one path '${explicit_audio_wav}' across multiple spawned sessions (ember, laserio); omit the path for per-session WAVs or capture one session per run")
+    }
+    .Ok(())
+}
+
+priv fn cs_collect_scheduled_scratch_paths(
+    plan: SiteMediaPlan,
+    selected: [u64],
+    raw_dir: str,
+) -> Vec<str> {
+    let paths: Vec<str> = Vec.new<str>()
+    let si: u64 = 0u64
+    while si < selected.len() {
+        let it: SiteMediaItem = plan.items[selected[si]]
+        if it.kind == "still" {
+            paths.push(pjoin(raw_dir, "${it.id}.png"))
+        } else if it.kind == "video" {
+            let gi: u64 = 0u64
+            while gi < it.segments.len() {
+                let seg_key: str = "${it.id}_${it.segments[gi].id}"
+                paths.push(pjoin(raw_dir, "${seg_key}.mvid"))
+                paths.push(pjoin(raw_dir, "${seg_key}.rgba"))
+                paths.push(pjoin(raw_dir, "${seg_key}.mkv"))
+                gi += 1u64
+            }
+            if it.segments.len() > 1u64 {
+                paths.push(pjoin(raw_dir, "${it.id}_concat.txt"))
+            }
+            paths.push(pjoin(raw_dir, "${it.id}_audio.wav"))
+        }
+        si += 1u64
+    }
+    paths
+}
+
+priv fn cs_remove_files_quiet(paths: [str]) needs { std.sys.Fs } {
+    let i: u64 = 0u64
+    while i < paths.len() {
+        fs_remove_quiet(paths[i])
+        i += 1u64
+    }
 }
 
 priv fn cs_create_session_game_dir(gd: str) -> Result<(), str> needs { std.sys.Fs } {
@@ -2527,6 +2857,7 @@ priv fn cs_spawn_and_run_session(
     sess_name: str,
     launch: CsSessionLaunch,
     tasks: [CsSessionTask],
+    mut audio_spans: Vec<CsSegmentAudioSpan>,
 ) -> Result<(), str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, sys.SysC } {
     let bin_dir: str = launch.bin_dir.clone()
     let mvmap_path: str = launch.mvmap_path.clone()
@@ -2698,6 +3029,7 @@ priv fn cs_spawn_and_run_session(
         }
     }
 
+    let audio_preexisted: bool = audio_wav.len() > 0u64 && fs_exists(audio_wav)
     let child: std.sys.PipeChild = try {
         std.sys.spawn_stdin(cmd)?
     } catch {
@@ -2708,9 +3040,17 @@ priv fn cs_spawn_and_run_session(
 
     let ctl_path: str = control_json_path(gd)
     let t0: u64 = std.sys.Clock.now()
+    let audio_clock: CsAudioClock = CsAudioClock {
+        active: audio_wav.len() > 0u64,
+        wav_path: audio_wav.clone(),
+        preexisted: audio_preexisted,
+        origin_seen: false,
+        origin_ns: t0,
+    }
     let dl_ns: u64 = 90000000000u64
     let ctrl_opt: Option<ControlInfo> = .None
     while (std.sys.Clock.now() - t0) < dl_ns {
+        cs_poll_audio_clock(mut audio_clock)
         let alive: bool = try { std.sys.Process.kill(pid, 0i32)?; true } catch { std.os.Errno { .. } => false }
         if !alive {
             std.sys.PipeChild.abort(move child)
@@ -2729,6 +3069,7 @@ priv fn cs_spawn_and_run_session(
         return .Err("[${sess_name}] Timed out waiting for control.json")
     }
     while (std.sys.Clock.now() - t0) < dl_ns {
+        cs_poll_audio_clock(mut audio_clock)
         if fs_read_text(stdout_log) is .Some(log_txt) {
             if prim.ascii_to_lower(log_txt).contains("joined the game") {
                 break
@@ -2736,8 +3077,9 @@ priv fn cs_spawn_and_run_session(
         }
         rec_sleep_ms(100u64)
     }
+    cs_poll_audio_clock(mut audio_clock)
 
-    let drive_res: Result<(), str> = cs_drive_tasks(plan, sess_name, ctrl, tasks, raw_dir, keep_raw)
+    let drive_res: Result<(), str> = cs_drive_tasks(plan, sess_name, ctrl, tasks, raw_dir, keep_raw, mut audio_clock, mut audio_spans)
     cs_act(ctrl, "{\"type\":\"quit\"}")
     let q0: u64 = std.sys.Clock.now()
     while (std.sys.Clock.now() - q0) < 15000000000u64 {
@@ -3147,6 +3489,181 @@ priv fn cs_schedule_tasks(
     (move ember_tasks, move laser_tasks)
 }
 
+priv struct CsEncodePaths {
+    pub run_dir: str
+    pub raw_dir: str
+    pub out_dir: str
+    pub explicit_audio_wav: str
+}
+
+priv fn cs_encode_selected_media(
+    plan: SiteMediaPlan,
+    selected: [u64],
+    opts: CaptureSiteOptions,
+    paths: CsEncodePaths,
+    audio_spans: [CsSegmentAudioSpan],
+    keep_raw_artifacts: bool,
+) -> Result<Vec<CsOutputRec>, str> needs { std.sys.Fs, std.sys.Process } {
+    let run_dir: str = paths.run_dir.clone()
+    let raw_dir: str = paths.raw_dir.clone()
+    let out_dir: str = paths.out_dir.clone()
+    let explicit_audio_wav: str = paths.explicit_audio_wav.clone()
+    let scratch_paths: Vec<str> = cs_collect_scheduled_scratch_paths(plan, selected, raw_dir)
+    defer {
+        if !keep_raw_artifacts {
+            cs_remove_files_quiet(scratch_paths.view_of())
+        }
+    }
+    let outputs: Vec<CsOutputRec> = Vec.new<CsOutputRec>()
+    let ei: u64 = 0u64
+    while ei < selected.len() {
+        let it: SiteMediaItem = plan.items[selected[ei]]
+        if it.kind == "still" {
+            let raw_png: str = pjoin(raw_dir, "${it.id}.png")
+            let dst: str = pjoin(out_dir, it.out)
+            let q: u32 = if it.has_webp_q { it.webp_quality } else { plan.codec.webp_quality }
+            let cl: u32 = if it.has_webp_cl { it.webp_compression_level } else { plan.codec.webp_compression_level }
+            let max_b: u64 = if it.has_max_bytes { it.max_bytes } else { plan.max_webp_bytes }
+            let existing_sz: u64 = cs_file_size(dst)
+            let note: str = "cached"
+            if opts.force || existing_sz == 0u64 || site_media_check_size_gate(existing_sz, max_b, dst) is .Err(_) {
+                let (_, used_q) = match cs_encode_webp_bounded(raw_png, dst, q, cl, it.crop, max_b, false, 0u32) {
+                    .Ok(p) => p,
+                    .Err(e) => return .Err(move e),
+                }
+                note = "q=${used_q}"
+            }
+            let pr: SiteMediaProbe = match site_media_probe_media(dst, false) {
+                .Ok(p) => move p,
+                .Err(e) => return .Err(move e),
+            }
+            if pr.codec != "webp" || site_media_check_size_gate(pr.bytes, max_b, it.out) is .Err(_) {
+                return .Err("Probe or size-gate mismatch on ${it.out}")
+            }
+            outputs.push(CsOutputRec { rel: it.out.clone(), kind: "webp", bytes: pr.bytes, width: pr.width, height: pr.height, note: move note })
+            if !keep_raw_artifacts { fs_remove_quiet(raw_png) }
+        }
+        ei += 1u64
+    }
+
+    let evi: u64 = 0u64
+    while evi < selected.len() {
+        let it: SiteMediaItem = plan.items[selected[evi]]
+        if it.kind == "video" {
+            let dst_webm: str = pjoin(out_dir, it.out)
+            let dst_poster: str = pjoin(out_dir, it.poster)
+            let _ = fs_mkdir_all(pparent(dst_webm))
+            let _ = fs_mkdir_all(pparent(dst_poster))
+            let fps: u32 = if it.has_fps { it.fps } else { plan.fps }
+            let in_args: Vec<str> = Vec.new<str>()
+            if it.segments.len() == 1u64 {
+                in_args.push("-i")
+                in_args.push(pjoin(raw_dir, "${it.id}_${it.segments[0u64].id}.mkv"))
+            } else {
+                let list_path: str = pjoin(raw_dir, "${it.id}_concat.txt")
+                let lb: std.bytes.Bytes = std.bytes.Bytes.new()
+                let gi: u64 = 0u64
+                while gi < it.segments.len() {
+                    let mkv: str = doc_normalize_path(pjoin(raw_dir, "${it.id}_${it.segments[gi].id}.mkv"))
+                    lb.push_str("file '${mkv}'\n")
+                    gi += 1u64
+                }
+                let _ = fs_write_text(list_path, bytes_to_str_lossy(lb))
+                in_args.push("-f")
+                in_args.push("concat")
+                in_args.push("-safe")
+                in_args.push("0")
+                in_args.push("-i")
+                in_args.push(move list_path)
+            }
+            let max_b: u64 = if it.has_max_bytes { it.max_bytes } else { plan.max_webm_bytes }
+            let used_crf: u32 = if it.has_crf { it.crf } else { plan.codec.crf }
+
+            let existing_sz: u64 = cs_file_size(dst_webm)
+            let vnote: str = "cached"
+            if opts.force || existing_sz == 0u64 || site_media_check_size_gate(existing_sz, max_b, dst_webm) is .Err(_) {
+                let mux_audio: str = match cs_prepare_video_audio(
+                    it,
+                    fps,
+                    run_dir,
+                    raw_dir,
+                    opts.record_audio,
+                    explicit_audio_wav,
+                    audio_spans,
+                ) {
+                    .Ok(p) => move p,
+                    .Err(e) => return .Err(move e),
+                }
+                let argv: Vec<str> = match site_media_build_vp9_args(in_args.view_of(), dst_webm, fps, used_crf, plan.codec, it.crop, mux_audio) {
+                    .Ok(a) => move a,
+                    .Err(e) => return .Err(move e),
+                }
+                let r: CmdResult = run_cmd_capture("ffmpeg", argv, "")
+                if r.code != 0u8 {
+                    return .Err("VP9 encode failed for ${it.out}: ${r.stderr}")
+                }
+                let sz: u64 = cs_file_size(dst_webm)
+                if it.has_fallback_crf && it.has_crf_max_bytes && sz >= it.crf_max_bytes {
+                    used_crf = it.fallback_crf
+                    let argv2: Vec<str> = match site_media_build_vp9_args(in_args.view_of(), dst_webm, fps, used_crf, plan.codec, it.crop, mux_audio) {
+                        .Ok(a) => move a,
+                        .Err(e) => return .Err(move e),
+                    }
+                    let r2: CmdResult = run_cmd_capture("ffmpeg", argv2, "")
+                    if r2.code != 0u8 {
+                        return .Err("VP9 retry encode failed for ${it.out}: ${r2.stderr}")
+                    }
+                }
+                vnote = "crf=${used_crf}"
+            }
+            let vp: SiteMediaProbe = match site_media_probe_media(dst_webm, true) {
+                .Ok(p) => move p,
+                .Err(e) => return .Err(move e),
+            }
+            if vp.codec != "vp9" || site_media_check_size_gate(vp.bytes, max_b, it.out) is .Err(_) {
+                return .Err("Probe or size-gate mismatch on ${it.out}")
+            }
+            outputs.push(CsOutputRec { rel: it.out.clone(), kind: "webm", bytes: vp.bytes, width: vp.width, height: vp.height, note: move vnote })
+
+            let (pseg_idx, local_f) = match site_media_locate_poster_segment(it) {
+                .Ok(pair) => pair,
+                .Err(e) => return .Err(move e),
+            }
+            let poster_mkv: str = pjoin(raw_dir, "${it.id}_${it.segments[pseg_idx].id}.mkv")
+            let (_, pq) = match cs_encode_webp_bounded(poster_mkv, dst_poster, plan.codec.webp_quality, plan.codec.webp_compression_level, it.crop, plan.max_webp_bytes, true, local_f) {
+                .Ok(p) => p,
+                .Err(e) => return .Err(move e),
+            }
+            let pp: SiteMediaProbe = match site_media_probe_media(dst_poster, false) {
+                .Ok(p) => move p,
+                .Err(e) => return .Err(move e),
+            }
+            outputs.push(CsOutputRec { rel: it.poster.clone(), kind: "webp", bytes: pp.bytes, width: pp.width, height: pp.height, note: "poster f=${it.poster_frame} q=${pq}" })
+
+            if opts.strips_dir.len() > 0u64 && it.strip_frames.len() > 0u64 {
+                let _ = fs_mkdir_all(opts.strips_dir)
+                let spath: str = pjoin(opts.strips_dir, "${it.id}_strip.png")
+                if site_media_build_contact_strip_args(dst_webm, it.strip_frames.view_of(), spath, 4u32) is .Ok(sa) {
+                    let _ = run_cmd_capture("ffmpeg", sa, "")
+                }
+            }
+            if !keep_raw_artifacts {
+                if it.segments.len() > 1u64 {
+                    fs_remove_quiet(pjoin(raw_dir, "${it.id}_concat.txt"))
+                }
+                fs_remove_quiet(pjoin(raw_dir, "${it.id}_audio.wav"))
+                let gi: u64 = 0u64
+                while gi < it.segments.len() {
+                    fs_remove_quiet(pjoin(raw_dir, "${it.id}_${it.segments[gi].id}.mkv"))
+                    gi += 1u64
+                }
+            }
+        }
+        evi += 1u64
+    }
+    .Ok(move outputs)
+}
+
 /// Executes `marrow capture-site` and returns a POSIX exit code (`0` success,
 /// `1` runtime/capture/encode failure, `2` invalid arguments or invalid plan).
 pub fn cmd_capture_site(args: [str]) -> i32 needs {
@@ -3339,8 +3856,16 @@ pub fn cmd_capture_site(args: [str]) -> i32 needs {
         }
     }
 
+    let use_attach: bool = opts.control_path.len() > 0u64 || opts.game_dir.len() > 0u64
+    let (dry_ember, dry_laser) = cs_schedule_tasks(plan, selected.view_of(), "")
+    if opts.record_audio && opts.record_audio_path.len() > 0u64 {
+        if cs_validate_explicit_audio_sessions(use_attach, opts.record_audio_path, dry_ember.len(), dry_laser.len()) is .Err(e) {
+            cs_emit_err(opts.as_json, e)
+            return 2i32
+        }
+    }
+
     if opts.dry_run {
-        let (dry_ember, dry_laser) = cs_schedule_tasks(plan, selected.view_of(), "")
         if opts.as_json {
             let jb: std.bytes.Bytes = std.bytes.Bytes.new()
             jb.push_str("{\"ok\":true,\"dry_run\":true,\"selected\":${selected.len()},\"out_dir\":")
@@ -3358,7 +3883,6 @@ pub fn cmd_capture_site(args: [str]) -> i32 needs {
 
     // Run control and toolchain preflight checks before creating any directories
     // or registering deferred cleanup.
-    let use_attach: bool = opts.control_path.len() > 0u64 || opts.game_dir.len() > 0u64
     let bin_dir: str = if opts.bin_dir.len() > 0u64 { opts.bin_dir.clone() } else { SITE_MEDIA_DEFAULT_STAGING_BIN }
     let attach_ctrl: Option<ControlInfo> = if use_attach {
         match resolve_e2e_control(opts.control_path, opts.game_dir) {
@@ -3417,23 +3941,31 @@ pub fn cmd_capture_site(args: [str]) -> i32 needs {
     }
 
     let (ember_tasks, laser_tasks) = cs_schedule_tasks(plan, selected.view_of(), raw_dir)
+    let scratch_paths: Vec<str> = cs_collect_scheduled_scratch_paths(plan, selected.view_of(), raw_dir)
+    defer {
+        if !keep_raw_artifacts {
+            cs_remove_files_quiet(scratch_paths.view_of())
+        }
+    }
 
     let explicit_audio_wav: str = if opts.record_audio && opts.record_audio_path.len() > 0u64 {
         resolve_abs_path(opts.record_audio_path)
     } else {
         ""
     }
+    let audio_spans: Vec<CsSegmentAudioSpan> = Vec.new<CsSegmentAudioSpan>()
 
     match attach_ctrl {
         .Some(ctrl) => {
+            let attach_audio_clock: CsAudioClock = cs_audio_clock_inactive()
             if ember_tasks.len() > 0u64 {
-                if cs_drive_tasks(plan, "ember", ctrl, ember_tasks.view_of(), raw_dir, keep_raw_artifacts) is .Err(e) {
+                if cs_drive_tasks(plan, "ember", ctrl, ember_tasks.view_of(), raw_dir, keep_raw_artifacts, mut attach_audio_clock, mut audio_spans) is .Err(e) {
                     cs_emit_err(opts.as_json, e)
                     return 1i32
                 }
             }
             if laser_tasks.len() > 0u64 {
-                if cs_drive_tasks(plan, "laserio", ctrl, laser_tasks.view_of(), raw_dir, keep_raw_artifacts) is .Err(e) {
+                if cs_drive_tasks(plan, "laserio", ctrl, laser_tasks.view_of(), raw_dir, keep_raw_artifacts, mut attach_audio_clock, mut audio_spans) is .Err(e) {
                     cs_emit_err(opts.as_json, e)
                     return 1i32
                 }
@@ -3451,13 +3983,13 @@ pub fn cmd_capture_site(args: [str]) -> i32 needs {
                 keep_raw: keep_raw_artifacts,
             }
             if ember_tasks.len() > 0u64 {
-                if cs_spawn_and_run_session(plan, "ember", launch, ember_tasks.view_of()) is .Err(e) {
+                if cs_spawn_and_run_session(plan, "ember", launch, ember_tasks.view_of(), mut audio_spans) is .Err(e) {
                     cs_emit_err(opts.as_json, e)
                     return 1i32
                 }
             }
             if laser_tasks.len() > 0u64 {
-                if cs_spawn_and_run_session(plan, "laserio", launch, laser_tasks.view_of()) is .Err(e) {
+                if cs_spawn_and_run_session(plan, "laserio", launch, laser_tasks.view_of(), mut audio_spans) is .Err(e) {
                     cs_emit_err(opts.as_json, e)
                     return 1i32
                 }
@@ -3479,144 +4011,21 @@ pub fn cmd_capture_site(args: [str]) -> i32 needs {
     }
 
     // Encode stills and videos after Minecraft exits.
-    let outputs: Vec<CsOutputRec> = Vec.new<CsOutputRec>()
-    let ei: u64 = 0u64
-    while ei < selected.len() {
-        let it: SiteMediaItem = plan.items[selected[ei]]
-        if it.kind == "still" {
-            let raw_png: str = pjoin(raw_dir, "${it.id}.png")
-            let dst: str = pjoin(out_dir, it.out)
-            let q: u32 = if it.has_webp_q { it.webp_quality } else { plan.codec.webp_quality }
-            let cl: u32 = if it.has_webp_cl { it.webp_compression_level } else { plan.codec.webp_compression_level }
-            let max_b: u64 = if it.has_max_bytes { it.max_bytes } else { plan.max_webp_bytes }
-            let existing_sz: u64 = cs_file_size(dst)
-            let note: str = "cached"
-            if opts.force || existing_sz == 0u64 || site_media_check_size_gate(existing_sz, max_b, dst) is .Err(_) {
-                let (_, used_q) = match cs_encode_webp_bounded(raw_png, dst, q, cl, it.crop, max_b, false, 0u32) {
-                    .Ok(p) => p,
-                    .Err(e) => { cs_emit_err(opts.as_json, e); return 1i32 },
-                }
-                note = "q=${used_q}"
-            }
-            let pr: SiteMediaProbe = match site_media_probe_media(dst, false) {
-                .Ok(p) => move p,
-                .Err(e) => { cs_emit_err(opts.as_json, e); return 1i32 },
-            }
-            if pr.codec != "webp" || site_media_check_size_gate(pr.bytes, max_b, it.out) is .Err(_) {
-                cs_emit_err(opts.as_json, "Probe or size-gate mismatch on ${it.out}")
-                return 1i32
-            }
-            outputs.push(CsOutputRec { rel: it.out.clone(), kind: "webp", bytes: pr.bytes, width: pr.width, height: pr.height, note: move note })
-            if !opts.keep_raw { fs_remove_quiet(raw_png) }
-        }
-        ei += 1u64
-    }
-
-    let evi: u64 = 0u64
-    while evi < selected.len() {
-        let it: SiteMediaItem = plan.items[selected[evi]]
-        if it.kind == "video" {
-            let mux_audio: str = cs_resolve_video_mux_audio(it, run_dir, opts.record_audio, explicit_audio_wav)
-            let dst_webm: str = pjoin(out_dir, it.out)
-            let dst_poster: str = pjoin(out_dir, it.poster)
-            let _ = fs_mkdir_all(pparent(dst_webm))
-            let _ = fs_mkdir_all(pparent(dst_poster))
-            let fps: u32 = if it.has_fps { it.fps } else { plan.fps }
-            let in_args: Vec<str> = Vec.new<str>()
-            if it.segments.len() == 1u64 {
-                in_args.push("-i")
-                in_args.push(pjoin(raw_dir, "${it.id}_${it.segments[0u64].id}.mkv"))
-            } else {
-                let list_path: str = pjoin(raw_dir, "${it.id}_concat.txt")
-                let lb: std.bytes.Bytes = std.bytes.Bytes.new()
-                let gi: u64 = 0u64
-                while gi < it.segments.len() {
-                    let mkv: str = doc_normalize_path(pjoin(raw_dir, "${it.id}_${it.segments[gi].id}.mkv"))
-                    lb.push_str("file '${mkv}'\n")
-                    gi += 1u64
-                }
-                let _ = fs_write_text(list_path, bytes_to_str_lossy(lb))
-                in_args.push("-f")
-                in_args.push("concat")
-                in_args.push("-safe")
-                in_args.push("0")
-                in_args.push("-i")
-                in_args.push(move list_path)
-            }
-            let max_b: u64 = if it.has_max_bytes { it.max_bytes } else { plan.max_webm_bytes }
-            let used_crf: u32 = if it.has_crf { it.crf } else { plan.codec.crf }
-
-            let existing_sz: u64 = cs_file_size(dst_webm)
-            let vnote: str = "cached"
-            if opts.force || existing_sz == 0u64 || site_media_check_size_gate(existing_sz, max_b, dst_webm) is .Err(_) {
-                let argv: Vec<str> = match site_media_build_vp9_args(in_args.view_of(), dst_webm, fps, used_crf, plan.codec, it.crop, mux_audio) {
-                    .Ok(a) => move a,
-                    .Err(e) => { cs_emit_err(opts.as_json, e); return 1i32 },
-                }
-                let r: CmdResult = run_cmd_capture("ffmpeg", argv, "")
-                if r.code != 0u8 {
-                    cs_emit_err(opts.as_json, "VP9 encode failed for ${it.out}: ${r.stderr}")
-                    return 1i32
-                }
-                let sz: u64 = cs_file_size(dst_webm)
-                if it.has_fallback_crf && it.has_crf_max_bytes && sz >= it.crf_max_bytes {
-                    used_crf = it.fallback_crf
-                    let argv2: Vec<str> = match site_media_build_vp9_args(in_args.view_of(), dst_webm, fps, used_crf, plan.codec, it.crop, mux_audio) {
-                        .Ok(a) => move a,
-                        .Err(e) => { cs_emit_err(opts.as_json, e); return 1i32 },
-                    }
-                    let r2: CmdResult = run_cmd_capture("ffmpeg", argv2, "")
-                    if r2.code != 0u8 {
-                        cs_emit_err(opts.as_json, "VP9 retry encode failed for ${it.out}: ${r2.stderr}")
-                        return 1i32
-                    }
-                }
-                vnote = "crf=${used_crf}"
-            }
-            let vp: SiteMediaProbe = match site_media_probe_media(dst_webm, true) {
-                .Ok(p) => move p,
-                .Err(e) => { cs_emit_err(opts.as_json, e); return 1i32 },
-            }
-            if vp.codec != "vp9" || site_media_check_size_gate(vp.bytes, max_b, it.out) is .Err(_) {
-                cs_emit_err(opts.as_json, "Probe or size-gate mismatch on ${it.out}")
-                return 1i32
-            }
-            outputs.push(CsOutputRec { rel: it.out.clone(), kind: "webm", bytes: vp.bytes, width: vp.width, height: vp.height, note: move vnote })
-
-            let (pseg_idx, local_f) = match site_media_locate_poster_segment(it) {
-                .Ok(pair) => pair,
-                .Err(e) => { cs_emit_err(opts.as_json, e); return 1i32 },
-            }
-            let poster_mkv: str = pjoin(raw_dir, "${it.id}_${it.segments[pseg_idx].id}.mkv")
-            let (_, pq) = match cs_encode_webp_bounded(poster_mkv, dst_poster, plan.codec.webp_quality, plan.codec.webp_compression_level, it.crop, plan.max_webp_bytes, true, local_f) {
-                .Ok(p) => p,
-                .Err(e) => { cs_emit_err(opts.as_json, e); return 1i32 },
-            }
-            let pp: SiteMediaProbe = match site_media_probe_media(dst_poster, false) {
-                .Ok(p) => move p,
-                .Err(e) => { cs_emit_err(opts.as_json, e); return 1i32 },
-            }
-            outputs.push(CsOutputRec { rel: it.poster.clone(), kind: "webp", bytes: pp.bytes, width: pp.width, height: pp.height, note: "poster f=${it.poster_frame} q=${pq}" })
-
-            if opts.strips_dir.len() > 0u64 && it.strip_frames.len() > 0u64 {
-                let _ = fs_mkdir_all(opts.strips_dir)
-                let spath: str = pjoin(opts.strips_dir, "${it.id}_strip.png")
-                if site_media_build_contact_strip_args(dst_webm, it.strip_frames.view_of(), spath, 4u32) is .Ok(sa) {
-                    let _ = run_cmd_capture("ffmpeg", sa, "")
-                }
-            }
-            if !opts.keep_raw {
-                if it.segments.len() > 1u64 {
-                    fs_remove_quiet(pjoin(raw_dir, "${it.id}_concat.txt"))
-                }
-                let gi: u64 = 0u64
-                while gi < it.segments.len() {
-                    fs_remove_quiet(pjoin(raw_dir, "${it.id}_${it.segments[gi].id}.mkv"))
-                    gi += 1u64
-                }
-            }
-        }
-        evi += 1u64
+    let outputs: Vec<CsOutputRec> = match cs_encode_selected_media(
+        plan,
+        selected.view_of(),
+        opts,
+        CsEncodePaths {
+            run_dir: run_dir.clone(),
+            raw_dir: raw_dir.clone(),
+            out_dir: out_dir.clone(),
+            explicit_audio_wav: explicit_audio_wav.clone(),
+        },
+        audio_spans.view_of(),
+        keep_raw_artifacts,
+    ) {
+        .Ok(v) => move v,
+        .Err(e) => { cs_emit_err(opts.as_json, e); return 1i32 },
     }
 
     let dci: u64 = 0u64

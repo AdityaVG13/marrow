@@ -1439,6 +1439,117 @@ test "jei_v2_transfer_wire_parity_and_screen_rev_sync" {
             )
             assert sid3 == 43u32 && rev3 == 0u32 && flags3 == 0x00u8
 
+            // Receive rev = 6 on screen 43, then switch directly to (open = true, id = 0).
+            // Zero-ID open screens must reset active_screen_id and active_screen_rev to 0/0.
+            let rev_43: net.JeiTransferResultS2c = net.JeiTransferResultS2c {
+                player_entity_id: 7u64, screen_id: 43u32, screen_rev: 6u32, recipe_id: 502u32,
+                status: .Ok, mode: .CraftOne, changed: true,
+                craft_count: 1u32, dirty_count: 1u32, missing_mask: 0u64, ghost_mask: 0u64, missing_count: 0u8,
+            }
+            marrow.sim_push_packet(sim, ch_xfer, 0u32, encode_jei_transfer_result_packet(rev_43).view_of())
+            on_net_s2c()
+            marrow.sim_set_gui_screen(sim, true, 0u32)
+            jvl_t_clear_frame_all(sim)
+            std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+                s.sent.clear()
+                s.key_mods = 0u8
+            })
+            marrow.sim_click(sim, "jei.recipe.c0.transfer")
+            on_hud_2d()
+            let (sid4, rev4): (u32, u32) = std.sync.Shared.with_mutex<marrow.SimState, (u32, u32)>(
+                sim,
+                |mut s: marrow.SimState| -> (u32, u32) {
+                    assert s.sent.len() == 1u64
+                    let pl: [u8] = s.sent[0u64].payload.view_of()
+                    (std.bytes.load_u32_le(pl, 9u64), std.bytes.load_u32_le(pl, 13u64))
+                },
+            )
+            assert sid4 == 0u32 && rev4 == 0u32
+            let snap_z0: JeiLiveSnapshot = jei_load_live_snapshot()
+            assert snap_z0.active_screen_id == 0u32 && snap_z0.active_screen_rev == 0u32
+
+            // While (open = true, id = 0), matching S2C rev = 4 updates both state and snapshot.
+            let rev_z4: net.JeiTransferResultS2c = net.JeiTransferResultS2c {
+                player_entity_id: 7u64, screen_id: 0u32, screen_rev: 4u32, recipe_id: 502u32,
+                status: .Ok, mode: .CraftOne, changed: true,
+                craft_count: 1u32, dirty_count: 1u32, missing_mask: 0u64, ghost_mask: 0u64, missing_count: 0u8,
+            }
+            marrow.sim_push_packet(sim, ch_xfer, 0u32, encode_jei_transfer_result_packet(rev_z4).view_of())
+            on_net_s2c()
+            assert jei_load_live_snapshot().active_screen_rev == 4u32
+            jvl_t_clear_frame_all(sim)
+            std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+                s.sent.clear()
+                s.key_mods = 0u8
+            })
+            marrow.sim_click(sim, "jei.recipe.c0.transfer")
+            on_hud_2d()
+            let (sid5, rev5): (u32, u32) = std.sync.Shared.with_mutex<marrow.SimState, (u32, u32)>(
+                sim,
+                |mut s: marrow.SimState| -> (u32, u32) {
+                    assert s.sent.len() == 1u64
+                    let pl: [u8] = s.sent[0u64].payload.view_of()
+                    (std.bytes.load_u32_le(pl, 9u64), std.bytes.load_u32_le(pl, 13u64))
+                },
+            )
+            assert sid5 == 0u32 && rev5 == 4u32
+
+            // Closing the zero-ID screen clears both state and snapshot revisions regardless of ID.
+            marrow.sim_set_gui_screen(sim, false, 0u32)
+            on_client_tick()
+            let snap_closed: JeiLiveSnapshot = jei_load_live_snapshot()
+            assert snap_closed.active_screen_id == 0u32 && snap_closed.active_screen_rev == 0u32
+
+            // Late zero-ID transfer result arriving while closed is ignored (rev and missing flash stay clear).
+            let late_z9: net.JeiTransferResultS2c = net.JeiTransferResultS2c {
+                player_entity_id: 7u64, screen_id: 0u32, screen_rev: 9u32, recipe_id: 502u32,
+                status: .MissingIngredients, mode: .CraftOne, changed: false,
+                craft_count: 0u32, dirty_count: 0u32, missing_mask: 5u64, ghost_mask: 0u64, missing_count: 2u8,
+            }
+            marrow.sim_push_packet(sim, ch_xfer, 0u32, encode_jei_transfer_result_packet(late_z9).view_of())
+            on_net_s2c()
+            assert jei_load_live_snapshot().active_screen_rev == 0u32
+            assert jhk_inspect_missing_flash() == (0u32, 0u64, 0u8)
+
+            // Reopening (open = true, id = 0) starts at 0/0.
+            marrow.sim_set_gui_screen(sim, true, 0u32)
+            jvl_t_clear_frame_all(sim)
+            std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+                s.sent.clear()
+                s.key_mods = 0u8
+            })
+            marrow.sim_click(sim, "jei.recipe.c0.transfer")
+            on_hud_2d()
+            let (sid6, rev6): (u32, u32) = std.sync.Shared.with_mutex<marrow.SimState, (u32, u32)>(
+                sim,
+                |mut s: marrow.SimState| -> (u32, u32) {
+                    assert s.sent.len() == 1u64
+                    let pl: [u8] = s.sent[0u64].payload.view_of()
+                    (std.bytes.load_u32_le(pl, 9u64), std.bytes.load_u32_le(pl, 13u64))
+                },
+            )
+            assert sid6 == 0u32 && rev6 == 0u32
+
+            // Also verify direct close followed immediately by on_net_s2c (without an intervening tick)
+            // clears prior zero-ID rev = 7 and ignores late zero-ID rev = 11.
+            let rev_z7: net.JeiTransferResultS2c = net.JeiTransferResultS2c {
+                player_entity_id: 7u64, screen_id: 0u32, screen_rev: 7u32, recipe_id: 502u32,
+                status: .Ok, mode: .CraftOne, changed: true,
+                craft_count: 1u32, dirty_count: 1u32, missing_mask: 0u64, ghost_mask: 0u64, missing_count: 0u8,
+            }
+            marrow.sim_push_packet(sim, ch_xfer, 0u32, encode_jei_transfer_result_packet(rev_z7).view_of())
+            on_net_s2c()
+            assert jei_load_live_snapshot().active_screen_rev == 7u32
+            marrow.sim_set_gui_screen(sim, false, 0u32)
+            let late_z11: net.JeiTransferResultS2c = net.JeiTransferResultS2c {
+                player_entity_id: 7u64, screen_id: 0u32, screen_rev: 11u32, recipe_id: 502u32,
+                status: .Ok, mode: .CraftOne, changed: true,
+                craft_count: 1u32, dirty_count: 1u32, missing_mask: 0u64, ghost_mask: 0u64, missing_count: 0u8,
+            }
+            marrow.sim_push_packet(sim, ch_xfer, 0u32, encode_jei_transfer_result_packet(late_z11).view_of())
+            on_net_s2c()
+            assert jei_load_live_snapshot().active_screen_rev == 0u32
+
             on_shutdown()
         }
     }

@@ -2374,18 +2374,26 @@ priv fn jhk_poll_ipc_requests(
 priv fn jhk_sync_active_screen_id(mut box_val: JhkLiveBox) -> bool needs { marrow.Core } {
     let live_open: bool = marrow.Core.gui_screen_open()
     let live_sid: u32 = marrow.Core.gui_screen_id()
-    if live_open && live_sid != 0u32 {
-        if box_val.state.active_screen_id != live_sid {
+    if live_open {
+        if box_val.state.active_screen_id != live_sid || box_val.snap.active_screen_id != live_sid {
             box_val.state.active_screen_id = live_sid
             box_val.snap.active_screen_id = live_sid
             box_val.state.active_screen_rev = 0u32
             box_val.snap.active_screen_rev = 0u32
+            box_val.snap_dirty = true
         }
-    } else if !live_open && !box_val.snap.screen_open && box_val.state.active_screen_id != 0u32 {
-        box_val.state.active_screen_id = 0u32
-        box_val.snap.active_screen_id = 0u32
-        box_val.state.active_screen_rev = 0u32
-        box_val.snap.active_screen_rev = 0u32
+    } else if !box_val.snap.screen_open {
+        if box_val.state.active_screen_id != 0u32
+            || box_val.snap.active_screen_id != 0u32
+            || box_val.state.active_screen_rev != 0u32
+            || box_val.snap.active_screen_rev != 0u32
+        {
+            box_val.state.active_screen_id = 0u32
+            box_val.snap.active_screen_id = 0u32
+            box_val.state.active_screen_rev = 0u32
+            box_val.snap.active_screen_rev = 0u32
+            box_val.snap_dirty = true
+        }
     }
     live_open || box_val.snap.screen_open
 }
@@ -4816,6 +4824,7 @@ priv fn jhk_drain_transfer_results_channel(
     mut box_val: JhkLiveBox,
     ch: u64,
     now_ms: u64,
+    screen_open: bool,
 ) -> bool needs { marrow.Net } {
     let dirty: bool = false
     let rbuf: [u8; 128] = [0u8; 128]
@@ -4825,20 +4834,20 @@ priv fn jhk_drain_transfer_results_channel(
             continue
         }
         if decode_jei_transfer_result_packet(rbuf[0u64..plen.to_u64()]) is .Some(res) {
-            if res.screen_id == box_val.state.active_screen_id {
+            if screen_open && res.screen_id == box_val.state.active_screen_id {
                 box_val.state.active_screen_rev = res.screen_rev
                 box_val.snap.active_screen_rev = res.screen_rev
-            }
-            if res.status == .Ok || res.status == .NoChange || res.missing_mask == 0u64 {
-                box_val.last_transfer_recipe_id = 0u32
-                box_val.last_transfer_missing_mask = 0u64
-                box_val.last_transfer_missing_count = 0u8
-                box_val.last_transfer_expire_ms = 0u64
-            } else {
-                box_val.last_transfer_recipe_id = res.recipe_id
-                box_val.last_transfer_missing_mask = res.missing_mask
-                box_val.last_transfer_missing_count = res.missing_count
-                box_val.last_transfer_expire_ms = now_ms + JHK_TRANSFER_FLASH_MS
+                if res.status == .Ok || res.status == .NoChange || res.missing_mask == 0u64 {
+                    box_val.last_transfer_recipe_id = 0u32
+                    box_val.last_transfer_missing_mask = 0u64
+                    box_val.last_transfer_missing_count = 0u8
+                    box_val.last_transfer_expire_ms = 0u64
+                } else {
+                    box_val.last_transfer_recipe_id = res.recipe_id
+                    box_val.last_transfer_missing_mask = res.missing_mask
+                    box_val.last_transfer_missing_count = res.missing_count
+                    box_val.last_transfer_expire_ms = now_ms + JHK_TRANSFER_FLASH_MS
+                }
             }
             box_val.snap.s2c_processed += 1u32
             dirty = true
@@ -4847,9 +4856,23 @@ priv fn jhk_drain_transfer_results_channel(
     dirty
 }
 
-priv fn jhk_drain_net_s2c(mut box_val: JhkLiveBox, now_ms: u64) -> bool needs { marrow.Net, marrow.Save } {
-    let dirty: bool = jhk_drain_transfer_results_channel(mut box_val, marrow.channel_hash(RECIPE_TRANSFER_CHANNEL), now_ms)
-    if jhk_drain_transfer_results_channel(mut box_val, marrow.channel_hash(JEI_TRANSFER_RESULT_CHANNEL), now_ms) {
+priv fn jhk_drain_net_s2c(
+    mut box_val: JhkLiveBox,
+    now_ms: u64,
+    screen_open: bool,
+) -> bool needs { marrow.Net, marrow.Save } {
+    let dirty: bool = jhk_drain_transfer_results_channel(
+        mut box_val,
+        marrow.channel_hash(RECIPE_TRANSFER_CHANNEL),
+        now_ms,
+        screen_open,
+    )
+    if jhk_drain_transfer_results_channel(
+        mut box_val,
+        marrow.channel_hash(JEI_TRANSFER_RESULT_CHANNEL),
+        now_ms,
+        screen_open,
+    ) {
         dirty = true
     }
     let ch: u64 = marrow.channel_hash(JEI_SYNC_CHANNEL)
@@ -4923,7 +4946,10 @@ pub fn on_net_s2c() needs { marrow.Core, marrow.Net, marrow.Save } {
             let box_val: JhkLiveBox = move slot
             defer jhk_release_live_box(handle, persisted, move box_val)
             jhk_ensure_hydrated(mut box_val)
-            if jhk_drain_net_s2c(mut box_val, now_ms) {
+            let was_dirty: bool = box_val.snap_dirty
+            let screen_open: bool = jhk_sync_active_screen_id(mut box_val)
+            let screen_changed: bool = !was_dirty && box_val.snap_dirty
+            if jhk_drain_net_s2c(mut box_val, now_ms, screen_open) || screen_changed {
                 box_val.snap_dirty = true
                 if !persisted {
                     let _: bool = jhk_save_live_snapshot_blob(box_val.snap)
