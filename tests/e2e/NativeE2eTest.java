@@ -1,11 +1,15 @@
 import java.io.*;
 import java.lang.foreign.*;
 import java.lang.invoke.MethodHandle;
+import java.lang.management.ManagementFactory;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.net.URISyntaxException;
+import java.net.URL;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
+import java.security.CodeSource;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -201,7 +205,9 @@ public final class NativeE2eTest {
         Path workRoot = Path.of(tmpBase, "opencode", "marrow-native-e2e");
         boolean requireRuntime = false;
         boolean compileModsOnly = false;
+        boolean keepWorkDir = false;
         boolean asJson = false;
+        Path workerRunDir = null;
 
         for (int i = 0; i < args.length; i++) {
             switch (args[i]) {
@@ -212,15 +218,31 @@ public final class NativeE2eTest {
                 case "--std-store" -> stdStore = Path.of(args[++i]);
                 case "--mods-dir" -> modsDir = Path.of(args[++i]);
                 case "--work-dir" -> workRoot = Path.of(args[++i]);
+                case "--worker-run-dir" -> {
+                    if (i + 1 >= args.length) {
+                        System.err.println("Missing value for --worker-run-dir");
+                        return 2;
+                    }
+                    workerRunDir = Path.of(args[++i]);
+                }
                 case "--json-out" -> jsonOut = Path.of(args[++i]);
                 case "--require-runtime" -> requireRuntime = true;
                 case "--compile-mods-only" -> compileModsOnly = true;
+                case "--keep-work-dir" -> keepWorkDir = true;
                 case "--json" -> asJson = true;
                 default -> {
                     System.err.println("Unknown arg: " + args[i]);
                     return 2;
                 }
             }
+        }
+
+        // On Windows, retired shadow cdylibs stay mapped until JVM exit (BLD-001).
+        // When cleanup is enabled, run the DLL-loading work in a child JVM so this
+        // parent process can remove the run directory after the child exits.
+        if (isWin() && !compileModsOnly && !keepWorkDir && workerRunDir == null
+                && dll != null && Files.isRegularFile(dll)) {
+            return runInWindowsWorker(args, workRoot);
         }
 
         List<Check> checks = new ArrayList<>();
@@ -233,7 +255,11 @@ public final class NativeE2eTest {
                 emit(checks, "fail", null, asJson, jsonOut);
                 return 1;
             }
-            Path workDir = createRunDir(workRoot);
+            boolean ownsWorkDir = workerRunDir == null;
+            Path workDir = ownsWorkDir ? createRunDir(workRoot) : workerRunDir.toAbsolutePath().normalize();
+            if (!ownsWorkDir) {
+                Files.createDirectories(workDir);
+            }
             try {
                 Path modsWork = workDir.resolve("child-mods");
                 long t0 = System.nanoTime();
@@ -252,7 +278,9 @@ public final class NativeE2eTest {
                     return 1;
                 }
             } finally {
-                deleteTree(workDir);
+                if (ownsWorkDir && !keepWorkDir) {
+                    deleteTree(workDir);
+                }
             }
         }
 
@@ -265,12 +293,109 @@ public final class NativeE2eTest {
             return priorFailed ? 1 : (requireRuntime ? 2 : 0);
         }
 
-        Path workDir = createRunDir(workRoot);
+        boolean ownsWorkDir = workerRunDir == null;
+        Path workDir = ownsWorkDir ? createRunDir(workRoot) : workerRunDir.toAbsolutePath().normalize();
+        if (!ownsWorkDir) {
+            Files.createDirectories(workDir);
+        }
         try {
             return runWithRuntime(checks, dll, clot, marrowExe, bloodExe, stdStore, modsDir, workDir, asJson, jsonOut);
         } finally {
-            deleteTree(workDir);
+            if (ownsWorkDir && !keepWorkDir) {
+                deleteTree(workDir);
+            }
         }
+    }
+
+    private static int runInWindowsWorker(String[] args, Path workRoot) throws Exception {
+        Path workDir = createRunDir(workRoot);
+        Process child = null;
+        Thread shutdownHook = null;
+        try {
+            List<String> cmd = buildWorkerCommand(args, workDir);
+            child = new ProcessBuilder(cmd).inheritIO().start();
+            Process started = child;
+            shutdownHook = new Thread(() -> {
+                if (started.isAlive()) {
+                    terminateAndReap(started);
+                }
+                deleteTreeWithRetry(workDir);
+            }, "native-e2e-cleanup");
+            Runtime.getRuntime().addShutdownHook(shutdownHook);
+            return child.waitFor();
+        } catch (InterruptedException ie) {
+            if (child != null && child.isAlive()) {
+                terminateAndReap(child);
+            }
+            Thread.currentThread().interrupt();
+            return 130;
+        } finally {
+            if (child != null && child.isAlive()) {
+                terminateAndReap(child);
+            }
+            deleteTreeWithRetry(workDir);
+            if (shutdownHook != null) {
+                try {
+                    Runtime.getRuntime().removeShutdownHook(shutdownHook);
+                } catch (IllegalStateException ignored) {
+                }
+            }
+        }
+    }
+
+    private static List<String> buildWorkerCommand(String[] args, Path workDir) throws IOException {
+        Path javaExe = ProcessHandle.current().info().command()
+            .map(Path::of)
+            .filter(Files::isRegularFile)
+            .orElseGet(() -> {
+                String home = System.getProperty("java.home");
+                return home == null ? null : Path.of(home, "bin", isWin() ? "java.exe" : "java");
+            });
+        if (javaExe == null || !Files.isRegularFile(javaExe)) {
+            throw new IOException("Unable to locate java executable for worker cleanup process");
+        }
+        List<String> cmd = new ArrayList<>();
+        cmd.add(javaExe.toAbsolutePath().toString());
+        for (String jvmArg : ManagementFactory.getRuntimeMXBean().getInputArguments()) {
+            if (!jvmArg.startsWith("-agentlib:jdwp") && !jvmArg.startsWith("-Xrunjdwp")) {
+                cmd.add(jvmArg);
+            }
+        }
+        String cp = System.getProperty("java.class.path");
+        if (cp != null && !cp.isEmpty()) {
+            cmd.add("-cp");
+            cmd.add(cp);
+        }
+        Path sourceFile = resolveSourceLaunchFile();
+        if (sourceFile != null) {
+            cmd.add(sourceFile.toAbsolutePath().toString());
+        } else {
+            cmd.add(NativeE2eTest.class.getName());
+        }
+        Collections.addAll(cmd, args);
+        cmd.add("--worker-run-dir");
+        cmd.add(workDir.toAbsolutePath().toString());
+        return cmd;
+    }
+
+    private static Path resolveSourceLaunchFile() {
+        String javaCmd = System.getProperty("sun.java.command", "");
+        boolean isSourceLauncher = javaCmd.startsWith("jdk.compiler/com.sun.tools.javac.launcher.");
+        CodeSource cs = NativeE2eTest.class.getProtectionDomain().getCodeSource();
+        if (cs != null && cs.getLocation() != null) {
+            URL loc = cs.getLocation();
+            if ("file".equalsIgnoreCase(loc.getProtocol())) {
+                try {
+                    Path p = Path.of(loc.toURI());
+                    if (Files.isRegularFile(p)
+                            && (isSourceLauncher || p.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".java"))) {
+                        return p;
+                    }
+                } catch (URISyntaxException | IllegalArgumentException | FileSystemNotFoundException ignored) {
+                }
+            }
+        }
+        return null;
     }
 
     private static int runWithRuntime(
@@ -2097,6 +2222,20 @@ public final class NativeE2eTest {
         Path base = workRoot.toAbsolutePath().normalize();
         Files.createDirectories(base);
         return Files.createTempDirectory(base, "run-");
+    }
+
+    private static void deleteTreeWithRetry(Path dir) {
+        if (dir == null) return;
+        for (int attempt = 0; attempt < 40; attempt++) {
+            deleteTree(dir);
+            if (!Files.exists(dir, LinkOption.NOFOLLOW_LINKS)) return;
+            try {
+                Thread.sleep(25L);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+        }
     }
 
     private static void deleteTree(Path dir) {

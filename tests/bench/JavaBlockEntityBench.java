@@ -452,9 +452,79 @@ public final class JavaBlockEntityBench {
         return false;
     }
 
+    private static Path resolveDestination(Path path) {
+        Path current = path.toAbsolutePath().normalize();
+        for (int depth = 0; depth < 40; depth++) {
+            if (Files.exists(current)) {
+                try {
+                    return current.toRealPath();
+                } catch (IOException ignored) {
+                    return current;
+                }
+            }
+            if (Files.isSymbolicLink(current)) {
+                try {
+                    Path target = Files.readSymbolicLink(current);
+                    Path parent = current.getParent();
+                    current = (parent != null ? parent.resolve(target) : target).toAbsolutePath().normalize();
+                    continue;
+                } catch (IOException ignored) {
+                    return current;
+                }
+            }
+            Path ancestor = current.getParent();
+            Path suffix = current.getFileName();
+            boolean redirected = false;
+            while (ancestor != null && !Files.exists(ancestor)) {
+                if (Files.isSymbolicLink(ancestor)) {
+                    try {
+                        Path target = Files.readSymbolicLink(ancestor);
+                        Path gp = ancestor.getParent();
+                        Path resolved = (gp != null ? gp.resolve(target) : target).toAbsolutePath().normalize();
+                        current = suffix != null ? resolved.resolve(suffix).normalize() : resolved;
+                        redirected = true;
+                        break;
+                    } catch (IOException ignored) {
+                        return current;
+                    }
+                }
+                Path name = ancestor.getFileName();
+                if (name != null) {
+                    suffix = suffix != null ? name.resolve(suffix) : name;
+                }
+                ancestor = ancestor.getParent();
+            }
+            if (redirected) continue;
+            if (ancestor != null) {
+                try {
+                    Path realAncestor = ancestor.toRealPath();
+                    return suffix != null ? realAncestor.resolve(suffix).normalize() : realAncestor;
+                } catch (IOException ignored) {
+                    return current;
+                }
+            }
+            return current;
+        }
+        return current;
+    }
+
     private static boolean isReservedStandardOut(Path outPath) {
-        return isSamePath(outPath, DEFAULT_STANDARD_OUT)
-                || outPath.toAbsolutePath().normalize().endsWith(DEFAULT_STANDARD_OUT);
+        Path abs = outPath.toAbsolutePath().normalize();
+        Path resolved = resolveDestination(outPath);
+        if (abs.endsWith(DEFAULT_STANDARD_OUT) || resolved.endsWith(DEFAULT_STANDARD_OUT)) {
+            return true;
+        }
+        if (isSamePath(outPath, DEFAULT_STANDARD_OUT) || isSamePath(resolved, DEFAULT_STANDARD_OUT)) {
+            return true;
+        }
+        Path cwd = Path.of("").toAbsolutePath().normalize();
+        for (Path dir = cwd.getParent(); dir != null; dir = dir.getParent()) {
+            Path candidate = dir.resolve(DEFAULT_STANDARD_OUT);
+            if (isSamePath(outPath, candidate) || isSamePath(resolved, candidate)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     static String statsToJson(RunStats s, String indent) {

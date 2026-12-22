@@ -692,8 +692,19 @@ async function main() {
 
   const m200 = byFile.get("marrow_200mod.json");
   const bs = byFile.get("bundle_sizes.json");
+  // Reference parity targets matching cli/cmd_bench_audit.blood (BENCH_PARITY_*).
+  const JAVA_10K_REF_TRANSFERRED = 62_970_000;
+  const JAVA_10K_REF_CHECKSUM = "62670352";
   const j10kRaw = byFile.get("java_blockentity_10k.json");
   const j10kCfg = j10kRaw?.config as Record<string, any> | undefined;
+  const j10kModes =
+    j10kRaw?.modes && typeof j10kRaw.modes === "object"
+      ? (j10kRaw.modes as Record<string, any>)
+      : undefined;
+  const j10kHashMap = j10kModes?.hashmap_blockentity as Record<string, any> | undefined;
+  const j10kDirect = j10kModes?.direct_ref_oop as Record<string, any> | undefined;
+  const matchesJava10kRef = (mode: Record<string, any> | undefined): boolean =>
+    mode?.checksum === JAVA_10K_REF_CHECKSUM && mode?.total_transferred === JAVA_10K_REF_TRANSFERRED;
   const j10kValid =
     j10kRaw?.receipt_type === "java_blockentity_10k" &&
     j10kCfg?.topology === "demo_factory" &&
@@ -702,11 +713,13 @@ async function main() {
     j10kCfg?.warmup_ticks === 200 &&
     j10kCfg?.measured_ticks === 1_000 &&
     j10kCfg?.seed === 0 &&
-    j10kCfg?.checksum_parity_verified === true;
+    j10kCfg?.checksum_parity_verified === true &&
+    matchesJava10kRef(j10kHashMap) &&
+    matchesJava10kRef(j10kDirect);
   const j10k = j10kValid ? j10kRaw : undefined;
   if (j10kRaw && !j10kValid) {
     console.warn(
-      `[gen:docs] ignoring non-standard java_blockentity_10k.json (type=${String(j10kRaw.receipt_type ?? "unknown")}, nodes=${String(j10kCfg?.node_count ?? "null")}, edges=${String(j10kCfg?.edge_count ?? "null")}, warmup=${String(j10kCfg?.warmup_ticks ?? "null")}, ticks=${String(j10kCfg?.measured_ticks ?? "null")}, seed=${String(j10kCfg?.seed ?? "null")}).`
+      `[gen:docs] ignoring non-standard java_blockentity_10k.json (type=${String(j10kRaw.receipt_type ?? "unknown")}, nodes=${String(j10kCfg?.node_count ?? "null")}, edges=${String(j10kCfg?.edge_count ?? "null")}, warmup=${String(j10kCfg?.warmup_ticks ?? "null")}, ticks=${String(j10kCfg?.measured_ticks ?? "null")}, seed=${String(j10kCfg?.seed ?? "null")}, parity=${String(j10kCfg?.checksum_parity_verified ?? "null")}, hashmap=${String(j10kHashMap?.checksum ?? "null")}/${String(j10kHashMap?.total_transferred ?? "null")}, direct=${String(j10kDirect?.checksum ?? "null")}/${String(j10kDirect?.total_transferred ?? "null")}).`
     );
   }
   const ai = byFile.get("asset_import.json");
