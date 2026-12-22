@@ -65,21 +65,21 @@ const ROUTES: RouteSpec[] = [
     outFile: "api/index.html",
     title: "API Reference | Marrow",
     description: "Searchable API reference for Marrow's Blood SDK and runtime packages.",
-    ogImage: "/media/rtx-drawer.webp",
+    ogImage: "/media/standalone-drawer.webp",
   },
   {
     url: "/playground",
     outFile: "playground/index.html",
     title: "Playground | Marrow",
     description: "Inspect .clot sections and edit marrow.blood manifests.",
-    ogImage: "/media/rtx-sunset-solas.webp",
+    ogImage: "/media/standalone-sunset-comp.webp",
   },
   {
     url: "/404",
     outFile: "404.html",
     title: "Not Found | Marrow",
     description: "Page not found.",
-    ogImage: "/media/rtx-night-solas.webp",
+    ogImage: "/media/standalone-laserio-beams.webp",
   },
 ];
 

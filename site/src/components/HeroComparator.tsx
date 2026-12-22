@@ -159,7 +159,7 @@ export function HeroComparator() {
         ) : (
           <>
             <img
-              className="stage-media is-toast-cropped"
+              className="stage-media"
               src={VANILLA_LOOK.src}
               alt="Vanilla Minecraft sunset"
               width={1280}
@@ -173,7 +173,7 @@ export function HeroComparator() {
               style={{ clipPath: `inset(0 0 0 ${split}%)` }}
             >
               <img
-                className="stage-media is-toast-cropped"
+                className="stage-media"
                 src={right.src}
                 alt={`Minecraft sunset with ${right.name}`}
                 width={1280}

@@ -48,7 +48,7 @@ export function HomePage() {
         <div className="wrap">
           <div className="sec-head">
             <h2 className="sec-title">In game.</h2>
-            <p className="sec-sub">Temporary placeholder captures from the archived pre-Marrow prototype. Every image and video will be replaced with live standalone Marrow captures before release.</p>
+            <p className="sec-sub">Captured directly on standalone Marrow running on unmodified vanilla Minecraft 26.1.2.</p>
           </div>
 
           <div className="gallery-grid">
