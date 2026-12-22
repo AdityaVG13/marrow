@@ -63,6 +63,7 @@ public final class VirtualPackV2Test {
             testProxyBlockNoOcclusion();
             testEnchantmentSynthesisAndExplicitAllowlist();
             testWorldgenFeatureValidationAndTags();
+            testPlacedFeatureVanillaTargetResolution();
             testVanillaRecipeSynthesisIntegration();
 
             testChunkIngestHeaderAndLayout(backend);
@@ -3171,6 +3172,17 @@ public final class VirtualPackV2Test {
         }
         checkEq(expectedCf, cfRels.size(), "vanilla " + mcLabel + " configured_feature count");
         checkEq(expectedPf, pfRels.size(), "vanilla " + mcLabel + " placed_feature count");
+        Set<String> builtins = VirtualPackV2.builtinVanillaConfiguredFeatures(targetVersion);
+        checkEq(expectedCf, builtins.size(), "built-in " + mcLabel + " configured_feature table size");
+        for (int i = 0; i < cfRels.size(); i++) {
+            String rel = cfRels.get(i);
+            String stem = rel.substring("worldgen/configured_feature/".length(), rel.length() - ".json".length());
+            check(builtins.contains(stem), "built-in " + mcLabel + " table contains " + stem);
+            check(
+                VirtualPackV2.isBuiltinVanillaConfiguredFeature(targetVersion, "minecraft:" + stem),
+                "isBuiltinVanillaConfiguredFeature accepts minecraft:" + stem + " on " + mcLabel
+            );
+        }
         VfsSection vfs = buildVfs(entries.toArray(new RawEntry[0]));
         VirtualPackV2 vpTarget = new VirtualPackV2(targetVersion);
         vpTarget.mountSlot(0, vfs.vfs, vfs.arena);
@@ -3193,6 +3205,93 @@ public final class VirtualPackV2Test {
             check(!vpOther.resourceExists(true, "minecraft", "worldgen/" + probePfOnOther), "26.1.2 rejects 1.21.1 seagrass_simple carving_mask");
         }
         System.out.println("[VirtualPackV2Test] vanilla " + mcLabel + " worldgen: cf=" + cfRels.size() + "/" + expectedCf + " pf=" + pfRels.size() + "/" + expectedPf + " demo_ore_disk=" + demoOreRels.size());
+    }
+
+    private static void testPlacedFeatureVanillaTargetResolution() {
+        String missingMc = "{\"feature\":\"minecraft:no_such_feature\",\"placement\":[]}";
+        String missingUnqual = "{\"feature\":\"no_such_feature\",\"placement\":[]}";
+        String ironMc = "{\"feature\":\"minecraft:ore_iron\",\"placement\":[]}";
+        String ironUnqual = "{\"feature\":\"ore_iron\",\"placement\":[]}";
+        String only26 = "{\"feature\":\"minecraft:pale_oak\",\"placement\":[]}";
+        String only21 = "{\"feature\":\"minecraft:seagrass_simple\",\"placement\":[]}";
+        String validOreCf = "{\"type\":\"minecraft:ore\",\"config\":{\"size\":4,"
+            + "\"discard_chance_on_air_exposure\":0.0,\"targets\":[{\"state\":{\"Name\":\"minecraft:stone\"},"
+            + "\"target\":{\"predicate_type\":\"minecraft:tag_match\",\"tag\":\"minecraft:stone_ore_replaceables\"}}]}}";
+        String badOreCf = "{\"type\":\"mekanism:custom_ore\",\"config\":{}}";
+
+        // Missing minecraft: configured_feature is omitted from server index while getRaw keeps it.
+        VirtualPackV2 vp21 = new VirtualPackV2(HostAbi.MC_1_21_1);
+        VfsSection orphanOnly = buildVfs(
+            entry("data/demo/worldgen/placed_feature/test.json", missingMc)
+        );
+        vp21.mountSlot(0, orphanOnly.vfs, orphanOnly.arena);
+        check(vp21.getResource(true, "demo", "worldgen/placed_feature/test.json") == null, "1.21.1 omits missing minecraft: feature target");
+        check(!vp21.resourceExists(true, "demo", "worldgen/placed_feature/test.json"), "1.21.1 resourceExists false for missing minecraft: target");
+        checkEq(Collections.emptyList(), vp21.listPaths(true, "demo", "worldgen"), "1.21.1 demo worldgen listing empty");
+        check(!vp21.getNamespaces(true).contains("demo"), "1.21.1 omits emptied demo server namespace");
+        checkEq(1, vp21.deferredServerDataCount(), "1.21.1 counts missing minecraft: placed_feature as deferred");
+        checkStr(missingMc, vp21.getRaw("data/demo/worldgen/placed_feature/test.json"), "1.21.1 getRaw retains orphan placed_feature");
+
+        // Mixed version-gated built-ins, unqualified targets, and minecraft: namespace orphans.
+        VfsSection mixed = buildVfs(
+            entry("data/demo/worldgen/placed_feature/missing.json", missingMc),
+            entry("data/demo/worldgen/placed_feature/missing_unqual.json", missingUnqual),
+            entry("data/minecraft/worldgen/placed_feature/missing_mc_ns.json", missingMc),
+            entry("data/demo/worldgen/placed_feature/iron.json", ironMc),
+            entry("data/demo/worldgen/placed_feature/iron_unqual.json", ironUnqual),
+            entry("data/demo/worldgen/placed_feature/only26.json", only26),
+            entry("data/demo/worldgen/placed_feature/only21.json", only21)
+        );
+        VirtualPackV2 vpMix21 = new VirtualPackV2(HostAbi.MC_1_21_1);
+        vpMix21.mountSlot(0, mixed.vfs, mixed.arena);
+        check(vpMix21.getResource(true, "demo", "worldgen/placed_feature/missing.json") == null, "1.21.1 omits missing qualified");
+        check(vpMix21.getResource(true, "demo", "worldgen/placed_feature/missing_unqual.json") == null, "1.21.1 omits missing unqualified");
+        check(vpMix21.getResource(true, "minecraft", "worldgen/placed_feature/missing_mc_ns.json") == null, "1.21.1 omits missing in minecraft ns");
+        checkStr(ironMc, vpMix21.getResource(true, "demo", "worldgen/placed_feature/iron.json"), "1.21.1 accepts built-in ore_iron");
+        checkStr(ironUnqual, vpMix21.getResource(true, "demo", "worldgen/placed_feature/iron_unqual.json"), "1.21.1 accepts unqualified ore_iron");
+        check(vpMix21.getResource(true, "demo", "worldgen/placed_feature/only26.json") == null, "1.21.1 rejects 26.1.2-only pale_oak");
+        checkStr(only21, vpMix21.getResource(true, "demo", "worldgen/placed_feature/only21.json"), "1.21.1 accepts 1.21.1-only seagrass_simple");
+        checkStr(only26, vpMix21.getRaw("data/demo/worldgen/placed_feature/only26.json"), "1.21.1 getRaw keeps 26.1.2-only placed_feature");
+
+        VirtualPackV2 vpMix26 = new VirtualPackV2(HostAbi.MC_26_1_2);
+        vpMix26.mountSlot(0, mixed.vfs, mixed.arena);
+        check(vpMix26.getResource(true, "demo", "worldgen/placed_feature/missing.json") == null, "26.1.2 omits missing qualified");
+        checkStr(ironMc, vpMix26.getResource(true, "demo", "worldgen/placed_feature/iron.json"), "26.1.2 accepts built-in ore_iron");
+        checkStr(only26, vpMix26.getResource(true, "demo", "worldgen/placed_feature/only26.json"), "26.1.2 accepts 26.1.2-only pale_oak");
+        check(vpMix26.getResource(true, "demo", "worldgen/placed_feature/only21.json") == null, "26.1.2 rejects removed 1.21.1 seagrass_simple");
+        checkStr(only21, vpMix26.getRaw("data/demo/worldgen/placed_feature/only21.json"), "26.1.2 getRaw keeps 1.21.1-only placed_feature");
+
+        // Supplying a valid minecraft: configured_feature in the pack unlocks the placed_feature.
+        VirtualPackV2 vpProvided = new VirtualPackV2(HostAbi.MC_1_21_1);
+        VfsSection provided = buildVfs(
+            entry("data/demo/worldgen/placed_feature/test.json", missingMc),
+            entry("data/minecraft/worldgen/configured_feature/no_such_feature.json", validOreCf)
+        );
+        vpProvided.mountSlot(0, provided.vfs, provided.arena);
+        checkStr(missingMc, vpProvided.getResource(true, "demo", "worldgen/placed_feature/test.json"), "pack-supplied minecraft: configured_feature unlocks placed_feature");
+        checkEq(0, vpProvided.deferredServerDataCount(), "zero deferred when pack supplies target");
+
+        // An excluded minecraft: override blocks dependent placed_feature even for a built-in ID until overridden validly in slot 0.
+        VirtualPackV2 vpOverride = new VirtualPackV2(HostAbi.MC_1_21_1);
+        VfsSection badLow = buildVfs(
+            entry("data/minecraft/worldgen/configured_feature/ore_iron.json", badOreCf),
+            entry("data/demo/worldgen/placed_feature/iron.json", ironMc)
+        );
+        VfsSection goodHigh = buildVfs(
+            entry("data/minecraft/worldgen/configured_feature/ore_iron.json", validOreCf)
+        );
+        vpOverride.mountSlot(1, badLow.vfs, badLow.arena);
+        check(vpOverride.getResource(true, "demo", "worldgen/placed_feature/iron.json") == null, "excluded minecraft: override blocks placed_feature");
+        vpOverride.mountSlot(0, goodHigh.vfs, goodHigh.arena);
+        checkStr(ironMc, vpOverride.getResource(true, "demo", "worldgen/placed_feature/iron.json"), "valid slot-0 override restores placed_feature");
+
+        // 1.7.10 has no built-in worldgen configured_feature registry.
+        check(!VirtualPackV2.isBuiltinVanillaConfiguredFeature(HostAbi.MC_1_7_10, "minecraft:ore_iron"), "1.7.10 has no built-in configured_feature");
+        checkEq(0, VirtualPackV2.builtinVanillaConfiguredFeatures(HostAbi.MC_1_7_10).size(), "1.7.10 built-in set empty");
+        VirtualPackV2 vp17 = new VirtualPackV2(HostAbi.MC_1_7_10);
+        vp17.mountSlot(0, mixed.vfs, mixed.arena);
+        check(vp17.getResource(true, "demo", "worldgen/placed_feature/iron.json") == null, "1.7.10 omits placed_feature");
+        checkStr(ironMc, vp17.getRaw("data/demo/worldgen/placed_feature/iron.json"), "1.7.10 getRaw retains placed_feature");
     }
 
     private static void testVanillaRecipeSynthesisIntegration() {

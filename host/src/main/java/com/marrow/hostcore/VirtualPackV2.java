@@ -136,6 +136,123 @@ public final class VirtualPackV2 {
     private static final int WG_KIND_PLACED = 2;
     private static final int WORLDGEN_MIN_Y = -2032;
     private static final int WORLDGEN_MAX_Y = 2031;
+
+    // Sorted vanilla data/minecraft/worldgen/configured_feature/*.json stems for each supported
+    // modern Minecraft version (verified against the stock client JARs in VirtualPackV2Test).
+    private static final Set<String> VANILLA_1_21_1_CONFIGURED_FEATURES = Collections.unmodifiableSet(
+        new HashSet<String>(Arrays.asList(
+        "acacia", "amethyst_geode", "azalea_tree", "bamboo_no_podzol", "bamboo_some_podzol",
+        "bamboo_vegetation", "basalt_blobs", "basalt_pillar", "birch", "birch_bees_0002", "birch_bees_002",
+        "birch_bees_005", "birch_tall", "blackstone_blobs", "blue_ice", "bonus_chest", "cave_vine",
+        "cave_vine_in_moss", "cherry", "cherry_bees_005", "chorus_plant", "clay_pool_with_dripleaves",
+        "clay_with_dripleaves", "crimson_forest_vegetation", "crimson_forest_vegetation_bonemeal",
+        "crimson_fungus", "crimson_fungus_planted", "dark_forest_vegetation", "dark_oak", "delta",
+        "desert_well", "disk_clay", "disk_grass", "disk_gravel", "disk_sand", "dripleaf", "dripstone_cluster",
+        "end_gateway_delayed", "end_gateway_return", "end_island", "end_platform", "end_spike", "fancy_oak",
+        "fancy_oak_bees", "fancy_oak_bees_0002", "fancy_oak_bees_002", "fancy_oak_bees_005", "flower_cherry",
+        "flower_default", "flower_flower_forest", "flower_meadow", "flower_plain", "flower_swamp",
+        "forest_flowers", "forest_rock", "fossil_coal", "fossil_diamonds", "freeze_top_layer", "glow_lichen",
+        "glowstone_extra", "huge_brown_mushroom", "huge_red_mushroom", "ice_patch", "ice_spike",
+        "iceberg_blue", "iceberg_packed", "jungle_bush", "jungle_tree", "jungle_tree_no_vine", "kelp",
+        "lake_lava", "large_basalt_columns", "large_dripstone", "lush_caves_clay", "mangrove",
+        "mangrove_vegetation", "meadow_trees", "mega_jungle_tree", "mega_pine", "mega_spruce", "monster_room",
+        "moss_patch", "moss_patch_bonemeal", "moss_patch_ceiling", "moss_vegetation",
+        "mushroom_island_vegetation", "nether_sprouts", "nether_sprouts_bonemeal", "oak", "oak_bees_0002",
+        "oak_bees_002", "oak_bees_005", "ore_ancient_debris_large", "ore_ancient_debris_small",
+        "ore_andesite", "ore_blackstone", "ore_clay", "ore_coal", "ore_coal_buried", "ore_copper_large",
+        "ore_copper_small", "ore_diamond_buried", "ore_diamond_large", "ore_diamond_medium",
+        "ore_diamond_small", "ore_diorite", "ore_dirt", "ore_emerald", "ore_gold", "ore_gold_buried",
+        "ore_granite", "ore_gravel", "ore_gravel_nether", "ore_infested", "ore_iron", "ore_iron_small",
+        "ore_lapis", "ore_lapis_buried", "ore_magma", "ore_nether_gold", "ore_quartz", "ore_redstone",
+        "ore_soul_sand", "ore_tuff", "patch_berry_bush", "patch_brown_mushroom", "patch_cactus",
+        "patch_crimson_roots", "patch_dead_bush", "patch_fire", "patch_grass", "patch_grass_jungle",
+        "patch_large_fern", "patch_melon", "patch_pumpkin", "patch_red_mushroom", "patch_soul_fire",
+        "patch_sugar_cane", "patch_sunflower", "patch_taiga_grass", "patch_tall_grass", "patch_waterlily",
+        "pile_hay", "pile_ice", "pile_melon", "pile_pumpkin", "pile_snow", "pine", "pointed_dripstone",
+        "rooted_azalea_tree", "sculk_patch_ancient_city", "sculk_patch_deep_dark", "sculk_vein", "sea_pickle",
+        "seagrass_mid", "seagrass_short", "seagrass_simple", "seagrass_slightly_less_short", "seagrass_tall",
+        "single_piece_of_grass", "small_basalt_columns", "spore_blossom", "spring_lava_frozen",
+        "spring_lava_nether", "spring_lava_overworld", "spring_nether_closed", "spring_nether_open",
+        "spring_water", "spruce", "super_birch_bees", "super_birch_bees_0002", "swamp_oak", "tall_mangrove",
+        "trees_birch_and_oak", "trees_flower_forest", "trees_grove", "trees_jungle",
+        "trees_old_growth_pine_taiga", "trees_old_growth_spruce_taiga", "trees_plains", "trees_savanna",
+        "trees_sparse_jungle", "trees_taiga", "trees_water", "trees_windswept_hills", "twisting_vines",
+        "twisting_vines_bonemeal", "underwater_magma", "vines", "void_start_platform",
+        "warm_ocean_vegetation", "warped_forest_vegetation", "warped_forest_vegetation_bonemeal",
+        "warped_fungus", "warped_fungus_planted", "weeping_vines"
+        ))
+    );
+
+    private static final Set<String> VANILLA_26_1_2_CONFIGURED_FEATURES = Collections.unmodifiableSet(
+        new HashSet<String>(Arrays.asList(
+        "acacia", "amethyst_geode", "azalea_tree", "bamboo_no_podzol", "bamboo_some_podzol",
+        "bamboo_vegetation", "basalt_blobs", "basalt_pillar", "berry_bush", "birch", "birch_bees_0002",
+        "birch_bees_0002_leaf_litter", "birch_bees_002", "birch_bees_005", "birch_leaf_litter", "birch_tall",
+        "blackstone_blobs", "blue_ice", "bonus_chest", "brown_mushroom", "bush", "cactus", "cave_vine",
+        "cave_vine_in_moss", "cherry", "cherry_bees_005", "chorus_plant", "clay_pool_with_dripleaves",
+        "clay_with_dripleaves", "crimson_forest_vegetation", "crimson_forest_vegetation_bonemeal",
+        "crimson_fungus", "crimson_fungus_planted", "crimson_roots", "dark_forest_vegetation", "dark_oak",
+        "dark_oak_leaf_litter", "dead_bush", "delta", "desert_well", "disk_clay", "disk_grass", "disk_gravel",
+        "disk_sand", "dripleaf", "dripstone_cluster", "dry_grass", "end_gateway_delayed",
+        "end_gateway_return", "end_island", "end_platform", "end_spike", "fallen_birch_tree",
+        "fallen_jungle_tree", "fallen_oak_tree", "fallen_spruce_tree", "fallen_super_birch_tree", "fancy_oak",
+        "fancy_oak_bees", "fancy_oak_bees_0002_leaf_litter", "fancy_oak_bees_002", "fancy_oak_bees_005",
+        "fancy_oak_leaf_litter", "firefly_bush", "flower_cherry", "flower_default", "flower_flower_forest",
+        "flower_meadow", "flower_pale_garden", "flower_plain", "flower_swamp", "forest_flowers",
+        "forest_rock", "fossil_coal", "fossil_diamonds", "freeze_top_layer", "glow_lichen", "glowstone_extra",
+        "grass", "grass_jungle", "huge_brown_mushroom", "huge_red_mushroom", "ice_patch", "ice_spike",
+        "iceberg_blue", "iceberg_packed", "jungle_bush", "jungle_tree", "jungle_tree_no_vine", "kelp",
+        "lake_lava", "large_basalt_columns", "large_dripstone", "large_fern", "leaf_litter",
+        "lush_caves_clay", "mangrove", "mangrove_vegetation", "meadow_trees", "mega_jungle_tree", "mega_pine",
+        "mega_spruce", "melon", "monster_room", "moss_patch", "moss_patch_bonemeal", "moss_patch_ceiling",
+        "moss_vegetation", "mushroom_island_vegetation", "nether_sprouts", "nether_sprouts_bonemeal", "oak",
+        "oak_bees_0002_leaf_litter", "oak_bees_002", "oak_bees_005", "oak_leaf_litter",
+        "ore_ancient_debris_large", "ore_ancient_debris_small", "ore_andesite", "ore_blackstone", "ore_clay",
+        "ore_coal", "ore_coal_buried", "ore_copper_large", "ore_copper_small", "ore_diamond_buried",
+        "ore_diamond_large", "ore_diamond_medium", "ore_diamond_small", "ore_diorite", "ore_dirt",
+        "ore_emerald", "ore_gold", "ore_gold_buried", "ore_granite", "ore_gravel", "ore_gravel_nether",
+        "ore_infested", "ore_iron", "ore_iron_small", "ore_lapis", "ore_lapis_buried", "ore_magma",
+        "ore_nether_gold", "ore_quartz", "ore_redstone", "ore_soul_sand", "ore_tuff", "pale_forest_flower",
+        "pale_garden_vegetation", "pale_moss_patch", "pale_moss_patch_bonemeal", "pale_moss_vegetation",
+        "pale_oak", "pale_oak_bonemeal", "pale_oak_creaking", "patch_fire", "patch_soul_fire", "pile_hay",
+        "pile_ice", "pile_melon", "pile_pumpkin", "pile_snow", "pine", "pointed_dripstone", "pumpkin",
+        "red_mushroom", "rooted_azalea_tree", "sculk_patch_ancient_city", "sculk_patch_deep_dark",
+        "sculk_vein", "sea_pickle", "seagrass_mid", "seagrass_short", "seagrass_slightly_less_short",
+        "seagrass_tall", "small_basalt_columns", "spore_blossom", "spring_lava_frozen", "spring_lava_nether",
+        "spring_lava_overworld", "spring_nether_closed", "spring_nether_open", "spring_water", "spruce",
+        "sugar_cane", "sunflower", "super_birch_bees", "super_birch_bees_0002", "swamp_oak", "taiga_grass",
+        "tall_grass", "tall_mangrove", "trees_badlands", "trees_birch", "trees_birch_and_oak_leaf_litter",
+        "trees_flower_forest", "trees_grove", "trees_jungle", "trees_old_growth_pine_taiga",
+        "trees_old_growth_spruce_taiga", "trees_plains", "trees_savanna", "trees_snowy",
+        "trees_sparse_jungle", "trees_taiga", "trees_water", "trees_windswept_hills", "twisting_vines",
+        "twisting_vines_bonemeal", "underwater_magma", "vines", "void_start_platform",
+        "warm_ocean_vegetation", "warped_forest_vegetation", "warped_forest_vegetation_bonemeal",
+        "warped_fungus", "warped_fungus_planted", "waterlily", "weeping_vines", "wildflower"
+        ))
+    );
+
+    /** Returns the unmodifiable set of built-in vanilla configured_feature stems for {@code mcVersion}. */
+    static Set<String> builtinVanillaConfiguredFeatures(int mcVersion) {
+        if (mcVersion == HostAbi.MC_1_21_1) {
+            return VANILLA_1_21_1_CONFIGURED_FEATURES;
+        }
+        if (mcVersion == HostAbi.MC_26_1_2) {
+            return VANILLA_26_1_2_CONFIGURED_FEATURES;
+        }
+        return Collections.emptySet();
+    }
+
+    /** Returns {@code true} when {@code normalizedId} is a verified built-in vanilla configured feature for {@code mcVersion}. */
+    static boolean isBuiltinVanillaConfiguredFeature(int mcVersion, String normalizedId) {
+        if (normalizedId == null) {
+            return false;
+        }
+        String prefix = NS_MINECRAFT + ":";
+        if (!normalizedId.startsWith(prefix)) {
+            return false;
+        }
+        return builtinVanillaConfiguredFeatures(mcVersion).contains(normalizedId.substring(prefix.length()));
+    }
     private static final int MAX_MCNT_BLOCKS = 1_000_000;
     private static final String PFX_TEXTURES = "textures/";
     private static final String PFX_BLOCKSTATES = "blockstates/";
@@ -1198,7 +1315,7 @@ public final class VirtualPackV2 {
      * other than vanilla-compatible {@code enchantment/*.json} and validated
      * {@code worldgen/{configured,placed}_feature/*.json}, custom-codec or schema-invalid
      * {@code RegistryDataLoader} JSONs, and {@code placed_feature} JSONs referencing excluded or
-     * absent non-{@code minecraft:} {@code configured_feature} entries).
+     * unresolved {@code configured_feature} entries).
      */
     public int deferredServerDataCount() {
         return ensureIndex().deferredServerDataEntries;
@@ -1420,9 +1537,13 @@ public final class VirtualPackV2 {
                         if (cfgId != null) {
                             allowedConfiguredFeatures.add(cfgId);
                         }
-                    } else if (wgKind == WG_KIND_PLACED && scan.topLevelFeature != null) {
+                    } else if (wgKind == WG_KIND_PLACED) {
                         String targetId = normalizeResourceId(scan.topLevelFeature);
-                        if (targetId != null) {
+                        if (targetId == null) {
+                            relIt.remove();
+                            excludedServerKeys.add(fullKey);
+                            deferredCodec++;
+                        } else {
                             keptPlacedFeatures.add(new PlacedFeatureRef(ns, rel, fullKey, targetId));
                         }
                     }
@@ -1432,14 +1553,16 @@ public final class VirtualPackV2 {
                 }
             }
 
-            // Transitively exclude placed_feature entries whose configured_feature was excluded,
-            // or whose non-minecraft configured_feature is not mounted and allowed in this pack.
+            // Transitively exclude placed_feature entries whose configured_feature was excluded
+            // or does not resolve in the effective configured_feature registry for mcVersion
+            // (accepted pack entries or verified built-in vanilla configured features).
             if (!keptPlacedFeatures.isEmpty()) {
                 for (int i = 0; i < keptPlacedFeatures.size(); i++) {
                     PlacedFeatureRef ref = keptPlacedFeatures.get(i);
-                    boolean isMinecraftTarget = ref.featureId.startsWith(NS_MINECRAFT + ":");
-                    if (excludedConfiguredFeatures.contains(ref.featureId)
-                        || (!isMinecraftTarget && !allowedConfiguredFeatures.contains(ref.featureId))) {
+                    boolean resolved = !excludedConfiguredFeatures.contains(ref.featureId)
+                        && (allowedConfiguredFeatures.contains(ref.featureId)
+                            || isBuiltinVanillaConfiguredFeature(mcVersion, ref.featureId));
+                    if (!resolved) {
                         TreeSet<String> rels = serverMap.get(ref.namespace);
                         if (rels != null && rels.remove(ref.rel) && rels.isEmpty()) {
                             serverMap.remove(ref.namespace);
@@ -2845,6 +2968,8 @@ public final class VirtualPackV2 {
             } else if (wgKind == WG_KIND_PLACED) {
                 if (!isValidVanillaPlacedFeature(root, mcVersion, knownBlockIds)) {
                     out.invalid = true;
+                } else {
+                    out.topLevelFeature = root.getString("feature");
                 }
             }
         }

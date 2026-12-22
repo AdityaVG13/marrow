@@ -74,6 +74,14 @@ priv const RHK_EXT_SHORTFALLS_MAGIC: u32 = 0x4653_5352u32
 // Optional additive top-level MTLV tag (32-byte BLAKE3-256) naming a legacy RSSF blob already
 // merged into this world envelope while its cleanup write is pending. Omitted once retired.
 priv const RHK_MTLV_TAG_ABSORBED_RSSF: u16 = 20u16
+// Optional additive top-level MTLV tag (8-byte LE u64): monotonic disk UUID allocator counter.
+priv const RHK_MTLV_TAG_DISK_UUID_SEQ: u16 = 21u16
+// Optional additive top-level MTLV tag (u32 count + count * (base_bits:u64, id_hash:u64)):
+// persisted full 64-bit host item identities for stored folded ResourceKeys.
+priv const RHK_MTLV_TAG_RAW_ITEM_IDS: u16 = 22u16
+// Optional additive top-level MTLV tag (u32 count + count * 48 B): deferred undelivered drops.
+priv const RHK_MTLV_TAG_PENDING_DROPS: u16 = 23u16
+priv const RHK_PENDING_DROP_ENTRY_BYTES: u64 = 48u64
 
 /// `marrow.Save` blob key caching the most recent 24-byte `RsSyncMsg` received on the client.
 pub const RS_SAVE_KEY_CLIENT_SYNC: u64 = 0x5253_484B_5359_4E31u64
@@ -179,6 +187,8 @@ priv const RHK_MTAG_HEADER_BYTES: u64 = 48u64
 priv const RHK_MTAG_DEF_BYTES: u64 = 16u64
 priv const RHK_JEI_PKT_BUF: u64 = 64u64
 priv const RHK_EV_FLAG_CREATIVE: u32 = 4u32
+priv const RHK_EV_FLAG_COMMITTED: u32 = 8u32
+priv const RHK_EV_FLAG_ITEM_META: u32 = 16u32
 priv const RHK_HAND_INVENTORY: u8 = 2u8
 priv const RHK_KEY_BIT_X_RAW: u8 = 1u8 << 6u8
 priv const RHK_CMD_MOD_MASK: u8 = marrow.MOD_CTRL | marrow.MOD_ALT | marrow.MOD_SUPER
@@ -1046,11 +1056,219 @@ priv fn rhk_write_cleared_legacy_rssf() -> bool needs { marrow.Save } {
     marrow.Save.save_blob(RS_SAVE_KEY_EXT_SHORTFALLS, cleared_hdr)
 }
 
+priv fn rhk_collect_key_raw_item(
+    st: RsLiveState,
+    key_bits: u64,
+    mut seen: Map<u64, u32>,
+    mut out: Vec<(u64, u64)>,
+) {
+    if key_bits == 0u64 || key_bits == 0xFFFF_FFFF_FFFF_FFFFu64 {
+        return
+    }
+    let rk: resource.ResourceKey = resource.key_from_bits(key_bits)
+    if resource.key_kind_raw(rk) != 0u8 || resource.key_id(rk) == 0u32 {
+        return
+    }
+    let base: u64 = resource.key_base(rk).bits
+    if seen.get_cloned(base).is_some() || out.len() >= RLH_MAX_RAW_BRIDGE_KEYS {
+        return
+    }
+    if RsGridMetaTable.resolve_key_by_bits(st.grid.meta, base) is .Some(ck) {
+        if ck.kind == content.RES_KIND_ITEM
+            && ck.id_hash != 0u64
+            && content.canonical_to_resource_key_bits(ck, 0u32) == .Some(base)
+        {
+            seen.insert(base, 1u32)
+            out.push((base, ck.id_hash))
+            return
+        }
+    }
+    if st.rlh_raw_bridge_keys.get_cloned(base).is_some() {
+        seen.insert(base, 1u32)
+        out.push((base, 0u64))
+    }
+}
+
+priv fn rhk_collect_disk_raw_items(
+    st: RsLiveState,
+    disk: storage.StorageDisk,
+    mut seen: Map<u64, u32>,
+    mut out: Vec<(u64, u64)>,
+) {
+    let n: u64 = disk.ledger.keys.len()
+    let i: u64 = 0u64
+    while i < n && i < disk.ledger.amounts.len() {
+        if disk.ledger.amounts[i] > 0i64 {
+            rhk_collect_key_raw_item(st, disk.ledger.keys[i], mut seen, mut out)
+        }
+        i += 1u64
+    }
+}
+
+priv fn rhk_collect_inv_raw_items(
+    st: RsLiveState,
+    inv: resource.Inventory,
+    mut seen: Map<u64, u32>,
+    mut out: Vec<(u64, u64)>,
+) {
+    let n: u64 = resource.Inventory.slot_count(inv)
+    let i: u64 = 0u64
+    while i < n {
+        let sk: resource.ResourceStack = resource.Inventory.get(inv, i)
+        if !resource.stack_is_empty(sk) {
+            rhk_collect_key_raw_item(st, sk.key.bits, mut seen, mut out)
+        }
+        i += 1u64
+    }
+}
+
+priv fn rhk_sort_pairs_asc(mut pairs: Vec<(u64, u64)>) {
+    let n: u64 = pairs.len()
+    let gap: u64 = n / 2u64
+    while gap > 0u64 {
+        let i: u64 = gap
+        while i < n {
+            let cur: (u64, u64) = pairs[i]
+            let j: u64 = i
+            while j >= gap && pairs[j - gap].0 > cur.0 {
+                pairs[j] = pairs[j - gap]
+                j -= gap
+            }
+            pairs[j] = cur
+            i += 1u64
+        }
+        gap = gap / 2u64
+    }
+}
+
+priv fn rhk_encode_raw_items_tag(st: RsLiveState) -> Vec<u8> {
+    if RsGridMetaTable.len(st.grid.meta) == 0u64 && st.rlh_raw_bridge_list.len() == 0u64 {
+        return Vec.new<u8>()
+    }
+    let seen: Map<u64, u32> = Map.new<u64, u32>()
+    let pairs: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+    let i: u64 = 0u64
+    while i < st.world.storage.disks.len() {
+        rhk_collect_disk_raw_items(st, st.world.storage.disks[i], mut seen, mut pairs)
+        i += 1u64
+    }
+    i = 0u64
+    while i < st.held_disks.len() {
+        rhk_collect_disk_raw_items(st, st.held_disks[i], mut seen, mut pairs)
+        i += 1u64
+    }
+    let mi: u64 = 0u64
+    while mi < st.phase2.manipulators.len() {
+        let dm: DiskManipulator = st.phase2.manipulators[mi]
+        let si: u64 = 0u64
+        while si < dm.input_slots.len() {
+            if dm.input_slots[si] is .Some(d) {
+                rhk_collect_disk_raw_items(st, d, mut seen, mut pairs)
+            }
+            si += 1u64
+        }
+        si = 0u64
+        while si < dm.output_slots.len() {
+            if dm.output_slots[si] is .Some(d) {
+                rhk_collect_disk_raw_items(st, d, mut seen, mut pairs)
+            }
+            si += 1u64
+        }
+        mi += 1u64
+    }
+    if st.portable_grid_state.disk is .Some(pd) {
+        rhk_collect_disk_raw_items(st, pd, mut seen, mut pairs)
+    }
+    i = 0u64
+    while i < st.world.nodes.iface_buffer.len() {
+        rhk_collect_inv_raw_items(st, st.world.nodes.iface_buffer[i], mut seen, mut pairs)
+        i += 1u64
+    }
+    rhk_collect_inv_raw_items(st, st.player_inv, mut seen, mut pairs)
+    i = 0u64
+    while i < st.ext_invs.len() {
+        rhk_collect_inv_raw_items(st, st.ext_invs[i], mut seen, mut pairs)
+        i += 1u64
+    }
+    i = 0u64
+    while i < st.world.ext_withdrawal_shortfalls.len() {
+        rhk_collect_key_raw_item(st, st.world.ext_withdrawal_shortfalls[i].0, mut seen, mut pairs)
+        i += 1u64
+    }
+    i = 0u64
+    while i < st.grid.entries.len() {
+        if st.grid.entries[i].count > 0i64 {
+            rhk_collect_key_raw_item(st, st.grid.entries[i].key_bits, mut seen, mut pairs)
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < st.rlh_cg_matrix_keys.len() {
+        rhk_collect_key_raw_item(st, st.rlh_cg_matrix_keys[i], mut seen, mut pairs)
+        i += 1u64
+    }
+    i = 0u64
+    while i < st.rlh_pending_drops.len() {
+        rhk_collect_key_raw_item(st, st.rlh_pending_drops[i].key_bits, mut seen, mut pairs)
+        i += 1u64
+    }
+    if pairs.len() == 0u64 {
+        return Vec.new<u8>()
+    }
+    rhk_sort_pairs_asc(mut pairs)
+    let buf: Vec<u8> = Vec.filled<u8>(4u64 + pairs.len() * 16u64, 0u8)
+    wire.put_u32_le(mut buf.view_of_mut(), 0u64, pairs.len().to_u32())
+    let pi: u64 = 0u64
+    while pi < pairs.len() {
+        let off: u64 = 4u64 + pi * 16u64
+        wire.put_u64_le(mut buf.view_of_mut(), off, pairs[pi].0)
+        wire.put_u64_le(mut buf.view_of_mut(), off + 8u64, pairs[pi].1)
+        pi += 1u64
+    }
+    buf
+}
+
+priv fn rhk_encode_pending_drops_tag(drops: [RlhPendingDrop]) -> Vec<u8> {
+    if drops.len() == 0u64 {
+        return Vec.new<u8>()
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(4u64 + drops.len() * RHK_PENDING_DROP_ENTRY_BYTES, 0u8)
+    wire.put_u32_le(mut buf.view_of_mut(), 0u64, drops.len().to_u32())
+    let i: u64 = 0u64
+    while i < drops.len() {
+        let d: RlhPendingDrop = drops[i]
+        let off: u64 = 4u64 + i * RHK_PENDING_DROP_ENTRY_BYTES
+        wire.put_i32_le(mut buf.view_of_mut(), off, d.dim)
+        wire.put_i32_le(mut buf.view_of_mut(), off + 4u64, d.x)
+        wire.put_i32_le(mut buf.view_of_mut(), off + 8u64, d.y)
+        wire.put_i32_le(mut buf.view_of_mut(), off + 12u64, d.z)
+        wire.put_u64_le(mut buf.view_of_mut(), off + 16u64, d.key_bits)
+        wire.put_i64_le(mut buf.view_of_mut(), off + 24u64, d.amount)
+        wire.put_u64_le(mut buf.view_of_mut(), off + 32u64, d.disk_uuid_hi)
+        wire.put_u64_le(mut buf.view_of_mut(), off + 40u64, d.disk_uuid_lo)
+        i += 1u64
+    }
+    buf
+}
+
+priv fn rhk_append_mtlv_bytes_tag(mut buf: std.bytes.Bytes, tag: u16, payload: [u8]) {
+    let fhdr: [u8; 7] = [0u8; 7]
+    wire.put_u16_le(mut fhdr, 0u64, tag)
+    fhdr[2u64] = save.SaveWireType.to_u8(save.SaveWireType.Bytes)
+    wire.put_u32_le(mut fhdr, 3u64, payload.len().to_u32())
+    buf.push_bytes(fhdr)
+    buf.push_bytes(payload)
+}
+
 priv fn rhk_encode_world_blob(st: RsLiveState, has_absorbed: bool, absorbed: [u8; 32]) -> Vec<u8> {
     let max_bytes: u64 = RS_LIVE_SAVE_DEFAULT_MAX_BYTES.to_u64()
+    let has_seq: bool = st.rlh_next_disk_seq != 0u64
+    let raw_items_tag: Vec<u8> = rhk_encode_raw_items_tag(st)
+    let drops_tag: Vec<u8> = rhk_encode_pending_drops_tag(st.rlh_pending_drops.view_of())
+    let has_extra: bool = has_absorbed || has_seq || raw_items_tag.len() > 0u64 || drops_tag.len() > 0u64
     let encoded: Result<Vec<u8>, save.SaveError> = try {
         let tlv: Vec<u8> = encode_rs_mtlv(st)?
-        if !has_absorbed {
+        if !has_extra {
             if tlv.len() == 0u64 || tlv.len() > max_bytes {
                 fail save.SaveError.TooLarge
             }
@@ -1060,19 +1278,38 @@ priv fn rhk_encode_world_blob(st: RsLiveState, has_absorbed: bool, absorbed: [u8
                 fail save.SaveError.BadHeader
             }
             let body_end: u64 = tlv.len() - save.TLV_FOOTER_BYTES
-            let field_bytes: u64 = 7u64 + 32u64
-            if tlv.len() > max_bytes || max_bytes - tlv.len() < field_bytes {
+            let extra_bytes: u64 = 0u64
+            if has_absorbed {
+                extra_bytes += 7u64 + 32u64
+            }
+            if has_seq {
+                extra_bytes += 7u64 + 8u64
+            }
+            if raw_items_tag.len() > 0u64 {
+                extra_bytes += 7u64 + raw_items_tag.len()
+            }
+            if drops_tag.len() > 0u64 {
+                extra_bytes += 7u64 + drops_tag.len()
+            }
+            if tlv.len() > max_bytes || max_bytes - tlv.len() < extra_bytes {
                 fail save.SaveError.TooLarge
             }
-            let new_len: u64 = tlv.len() + field_bytes
-            let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(new_len)
+            let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(tlv.len() + extra_bytes)
             buf.push_bytes(tlv.view_of()[0u64..body_end])
-            let fhdr: [u8; 7] = [0u8; 7]
-            wire.put_u16_le(mut fhdr, 0u64, RHK_MTLV_TAG_ABSORBED_RSSF)
-            fhdr[2u64] = save.SaveWireType.to_u8(save.SaveWireType.Bytes)
-            wire.put_u32_le(mut fhdr, 3u64, 32u32)
-            buf.push_bytes(fhdr)
-            buf.push_bytes(absorbed)
+            if has_absorbed {
+                rhk_append_mtlv_bytes_tag(mut buf, RHK_MTLV_TAG_ABSORBED_RSSF, absorbed)
+            }
+            if has_seq {
+                let seq_buf: [u8; 8] = [0u8; 8]
+                wire.put_u64_le(mut seq_buf, 0u64, st.rlh_next_disk_seq)
+                rhk_append_mtlv_bytes_tag(mut buf, RHK_MTLV_TAG_DISK_UUID_SEQ, seq_buf)
+            }
+            if raw_items_tag.len() > 0u64 {
+                rhk_append_mtlv_bytes_tag(mut buf, RHK_MTLV_TAG_RAW_ITEM_IDS, raw_items_tag.view_of())
+            }
+            if drops_tag.len() > 0u64 {
+                rhk_append_mtlv_bytes_tag(mut buf, RHK_MTLV_TAG_PENDING_DROPS, drops_tag.view_of())
+            }
             let crc: u32 = std.hash.crc32(buf.view_of())
             let ftr: [u8; 4] = [0u8; 4]
             wire.put_u32_le(mut ftr, 0u64, crc)
@@ -1118,6 +1355,135 @@ priv fn rhk_read_absorbed_rssf_tag(tlv: [u8], mut out: [u8; 32]) -> bool fails {
     found
 }
 
+priv fn rhk_read_hook_mtlv_tags(
+    tlv: [u8],
+    mut out_absorbed: [u8; 32],
+    mut decoded: RsLiveState,
+) -> bool fails { save.SaveError } {
+    let .Some(r_init) = save.SaveReader.open(tlv) else {
+        fail save.SaveError.BadHeader
+    }
+    let r: save.SaveReader = r_init
+    let found_rssf: bool = false
+    let found_seq: bool = false
+    let found_raw: bool = false
+    let found_drops: bool = false
+    loop {
+        let .Some(f) = save.SaveReader.next_field(mut r) else { break }
+        if f.tag == RHK_MTLV_TAG_ABSORBED_RSSF {
+            if found_rssf {
+                fail save.SaveError.DuplicateKey
+            }
+            let .Some(raw) = save.SaveReader.read_bytes(r, f) else {
+                fail save.SaveError.BadHeader
+            }
+            if raw.len() != 32u64 {
+                fail save.SaveError.BadHeader
+            }
+            let i: u64 = 0u64
+            while i < 32u64 {
+                out_absorbed[i] = raw[i]
+                i += 1u64
+            }
+            found_rssf = true
+        } else if f.tag == RHK_MTLV_TAG_DISK_UUID_SEQ {
+            if found_seq {
+                fail save.SaveError.DuplicateKey
+            }
+            let .Some(raw) = save.SaveReader.read_bytes(r, f) else {
+                fail save.SaveError.BadHeader
+            }
+            if raw.len() != 8u64 {
+                fail save.SaveError.BadHeader
+            }
+            decoded.rlh_next_disk_seq = wire.get_u64_le(raw, 0u64)
+            decoded.rlh_disk_seq_seeded = false
+            found_seq = true
+        } else if f.tag == RHK_MTLV_TAG_RAW_ITEM_IDS {
+            if found_raw {
+                fail save.SaveError.DuplicateKey
+            }
+            let .Some(raw) = save.SaveReader.read_bytes(r, f) else {
+                fail save.SaveError.BadHeader
+            }
+            if raw.len() < 4u64 {
+                fail save.SaveError.BadHeader
+            }
+            let count: u64 = wire.get_u32_le(raw, 0u64).to_u64()
+            if count > RLH_MAX_RAW_BRIDGE_KEYS || raw.len() != 4u64 + count * 16u64 {
+                fail save.SaveError.BadHeader
+            }
+            let seen_base: Map<u64, u64> = Map.new<u64, u64>()
+            let i: u64 = 0u64
+            while i < count {
+                let off: u64 = 4u64 + i * 16u64
+                let base_bits: u64 = wire.get_u64_le(raw, off)
+                let id_hash: u64 = wire.get_u64_le(raw, off + 8u64)
+                let rk: resource.ResourceKey = resource.key_from_bits(base_bits)
+                if base_bits == 0u64
+                    || resource.key_kind_raw(rk) != 0u8
+                    || resource.key_id(rk) == 0u32
+                    || resource.key_meta_hash(rk) != 0u32
+                {
+                    fail save.SaveError.BadHeader
+                }
+                if seen_base.get_cloned(base_bits) is .Some(_) {
+                    fail save.SaveError.DuplicateKey
+                }
+                seen_base.insert(base_bits, id_hash)
+                if id_hash != 0u64 {
+                    let ck: content.CanonicalKey = content.CanonicalKey.new(content.RES_KIND_ITEM, id_hash)
+                    if content.canonical_to_resource_key_bits(ck, 0u32) != .Some(base_bits) {
+                        fail save.SaveError.BadHeader
+                    }
+                    rhk_register_raw_item_meta(mut decoded.grid.meta, id_hash)
+                }
+                rlh_mark_raw_bridge_key(mut decoded, base_bits)
+                i += 1u64
+            }
+            found_raw = true
+        } else if f.tag == RHK_MTLV_TAG_PENDING_DROPS {
+            if found_drops {
+                fail save.SaveError.DuplicateKey
+            }
+            let .Some(raw) = save.SaveReader.read_bytes(r, f) else {
+                fail save.SaveError.BadHeader
+            }
+            if raw.len() < 4u64 {
+                fail save.SaveError.BadHeader
+            }
+            let count: u64 = wire.get_u32_le(raw, 0u64).to_u64()
+            if count > RLH_MAX_PENDING_DROPS || raw.len() != 4u64 + count * RHK_PENDING_DROP_ENTRY_BYTES {
+                fail save.SaveError.BadHeader
+            }
+            let i: u64 = 0u64
+            while i < count {
+                let off: u64 = 4u64 + i * RHK_PENDING_DROP_ENTRY_BYTES
+                let kb: u64 = wire.get_u64_le(raw, off + 16u64)
+                let amt: i64 = wire.get_i64_le(raw, off + 24u64)
+                if amt <= 0i64 || !resource.key_is_valid(resource.key_from_bits(kb)) {
+                    fail save.SaveError.BadHeader
+                }
+                decoded.rlh_pending_drops.push(RlhPendingDrop {
+                    dim: wire.get_i32_le(raw, off)
+                    x: wire.get_i32_le(raw, off + 4u64)
+                    y: wire.get_i32_le(raw, off + 8u64)
+                    z: wire.get_i32_le(raw, off + 12u64)
+                    key_bits: kb
+                    amount: amt
+                    disk_uuid_hi: wire.get_u64_le(raw, off + 32u64)
+                    disk_uuid_lo: wire.get_u64_le(raw, off + 40u64)
+                })
+                i += 1u64
+            }
+            found_drops = true
+        } else {
+            save.SaveReader.skip_field(mut r, f)
+        }
+    }
+    found_rssf
+}
+
 priv fn rhk_decode_world_blob(
     world_slice: [u8],
     mut has_absorbed: bool,
@@ -1136,10 +1502,13 @@ priv fn rhk_decode_world_blob(
             fail save.SaveError.UnsupportedVersion
         }
         let decoded: RsLiveState = decode_rs_mtlv_with_limit(env.payload.view_of(), RS_LIVE_SAVE_DEFAULT_MAX_BYTES)?
-        has_absorbed = rhk_read_absorbed_rssf_tag(env.payload.view_of(), mut absorbed)?
+        has_absorbed = rhk_read_hook_mtlv_tags(env.payload.view_of(), mut absorbed, mut decoded)?
+        rlh_seed_disk_seq(mut decoded)
         return move decoded
     }
-    decode_rs_live_save(world_slice)?
+    let legacy: RsLiveState = decode_rs_live_save(world_slice)?
+    rlh_seed_disk_seq(mut legacy)
+    legacy
 }
 
 priv fn rhk_load_ext_shortfalls_checked() -> RhkLegacyRssfLoad needs { marrow.Save } {
@@ -1591,11 +1960,28 @@ priv fn rhk_place_block(
     has_face: bool,
     meta_id: u32,
 ) -> bool needs { marrow.WorldWrite, marrow.Save } {
+    let conflict: bool = false
+    rhk_place_block_checked(mut st, dim, x, y, z, block_hash, face, has_face, meta_id, mut conflict)
+}
+
+priv fn rhk_place_block_checked(
+    mut st: RsLiveState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    block_hash: u64,
+    face: u8,
+    has_face: bool,
+    meta_id: u32,
+    mut conflict: bool,
+) -> bool needs { marrow.WorldWrite, marrow.Save } {
+    conflict = false
     let .Some((base_id, color)) = rs_block_from_hash(block_hash) else {
         return false
     }
     let placed: bool = if meta_id != component.META_ID_EMPTY {
-        rs_handle_block_place_with_meta(mut st, dim, x, y, z, base_id, color, meta_id)
+        rlh_block_place_with_meta_checked(mut st, dim, x, y, z, base_id, color, meta_id, mut conflict)
     } else {
         rs_handle_block_place(mut st, dim, x, y, z, base_id, color)
     }
@@ -1626,6 +2012,31 @@ pub fn rs_hooks_block_place(
     rhk_place_block(mut st, dim, x, y, z, block_hash, 0u8, false, 0u32)
 }
 
+/// Places a Refined Storage block identified by canonical `xxh64` `block_hash` at `(dim, x, y, z)`,
+/// translating the placed stack's canonical `MCP1` bytes `mcp1` into `st.components` independently
+/// of block state and releasing the interned entry if placement fails or conflicts.
+pub fn rs_hooks_block_place_with_mcp1(
+    mut st: RsLiveState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    block_hash: u64,
+    mcp1: [u8],
+) -> bool needs { marrow.WorldWrite, marrow.Save } {
+    if mcp1.len() == 0u64 {
+        return rhk_place_block(mut st, dim, x, y, z, block_hash, 0u8, false, 0u32)
+    }
+    let .Some(mid) = component.ComponentInternTable.intern_canonical(mut st.components, mcp1) else {
+        return false
+    }
+    let ok: bool = rhk_place_block(mut st, dim, x, y, z, block_hash, 0u8, false, mid)
+    if !ok && mid != component.META_ID_EMPTY {
+        let _: bool = component.ComponentInternTable.release(mut st.components, mid)
+    }
+    ok
+}
+
 priv fn rhk_is_storage_block_id(base_id: u32) -> bool {
     base_id >= RS_ITEM_STORAGE_BLOCK_1K && base_id <= RS_CREATIVE_FLUID_STORAGE_BLOCK
 }
@@ -1638,29 +2049,145 @@ priv fn rhk_stash_break_disks(mut st: RsLiveState, mut disks: Vec<storage.Storag
             std.NotFound { .. } => Option<storage.StorageDisk>.None,
         }
         if popped is .Some(d) {
-            let dup: bool = false
-            if d.uuid_hi != 0u64 || d.uuid_lo != 0u64 {
-                let hi: u64 = 0u64
-                while hi < st.held_disks.len() {
-                    if st.held_disks[hi].uuid_hi == d.uuid_hi && st.held_disks[hi].uuid_lo == d.uuid_lo {
-                        dup = true
-                        break
-                    }
-                    hi += 1u64
-                }
-            }
-            if !dup {
-                st.held_disks.push(move d)
-            }
+            rlh_push_held_disk_unique(mut st, move d)
         }
     }
 }
 
-priv fn rhk_drop_preserved_item(
+priv fn rhk_queue_pending_drop(mut st: RsLiveState, drop: RlhPendingDrop) -> bool {
+    if st.rlh_pending_drops.len() >= RLH_MAX_PENDING_DROPS {
+        return false
+    }
+    st.rlh_pending_drops.push(drop)
+    true
+}
+
+priv fn rhk_emit_or_queue_drop(
+    mut st: RsLiveState,
     dim: i32,
-    pos: marrow.Vec3d,
+    x: i32,
+    y: i32,
+    z: i32,
+    key: resource.ResourceKey,
+    amount: i64,
+    disk_uuid_hi: u64,
+    disk_uuid_lo: u64,
+) -> bool needs { marrow.WorldWrite } {
+    if amount <= 0i64 || !resource.key_is_valid(key) {
+        return true
+    }
+    if disk_uuid_hi != 0u64 || disk_uuid_lo != 0u64 {
+        let _: bool = rhk_queue_pending_drop(mut st, RlhPendingDrop {
+            dim: dim
+            x: x
+            y: y
+            z: z
+            key_bits: key.bits
+            amount: amount
+            disk_uuid_hi: disk_uuid_hi
+            disk_uuid_lo: disk_uuid_lo
+        })
+        return false
+    }
+    let pos: marrow.Vec3d = marrow.Vec3d {
+        x: x.to_f64() + 0.5f64
+        y: y.to_f64() + 0.5f64
+        z: z.to_f64() + 0.5f64
+    }
+    let eid: ai.EntityId = marrow.WorldWrite.drop_item(dim, pos, resource.stack_new(key, amount))
+    if !ai.EntityId.is_null(eid) {
+        return true
+    }
+    let _: bool = rhk_queue_pending_drop(mut st, RlhPendingDrop {
+        dim: dim
+        x: x
+        y: y
+        z: z
+        key_bits: key.bits
+        amount: amount
+        disk_uuid_hi: 0u64
+        disk_uuid_lo: 0u64
+    })
+    false
+}
+
+priv fn rhk_find_held_disk_ref(st: RsLiveState, hi: u64, lo: u64) -> Option<RsDiskRefComponent> {
+    let i: u64 = 0u64
+    while i < st.held_disks.len() {
+        let d: storage.StorageDisk = st.held_disks[i]
+        if d.uuid_hi == hi && d.uuid_lo == lo {
+            return .Some(RsDiskRefComponent.from_disk(d, rs_disk_item_id(d)))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn rhk_flush_pending_drops(mut st: RsLiveState) -> bool needs { marrow.WorldWrite } {
+    if st.rlh_pending_drops.len() == 0u64 {
+        return false
+    }
+    let pending: Vec<RlhPendingDrop> = std.mem.replace(mut st.rlh_pending_drops, Vec.new<RlhPendingDrop>())
+    let remaining: Vec<RlhPendingDrop> = Vec.new<RlhPendingDrop>()
+    let changed: bool = false
+    let i: u64 = 0u64
+    while i < pending.len() {
+        let entry: RlhPendingDrop = pending[i]
+        let drop_key: resource.ResourceKey = resource.key_from_bits(entry.key_bits)
+        let ready: bool = true
+        let next_entry: RlhPendingDrop = entry
+        if entry.disk_uuid_hi != 0u64 || entry.disk_uuid_lo != 0u64 {
+            match rhk_find_held_disk_ref(st, entry.disk_uuid_hi, entry.disk_uuid_lo) {
+                .Some(dref) => {
+                    match rs_intern_disk_ref(mut st.components, dref) {
+                        .Some(dmeta) => {
+                            drop_key = resource.key_with_meta(drop_key, dmeta)
+                            next_entry.key_bits = drop_key.bits
+                            next_entry.disk_uuid_hi = 0u64
+                            next_entry.disk_uuid_lo = 0u64
+                            changed = true
+                        },
+                        .None => {
+                            ready = false
+                            remaining.push(entry)
+                        },
+                    }
+                },
+                .None => {
+                    ready = false
+                    changed = true
+                },
+            }
+        }
+        if ready {
+            let pos: marrow.Vec3d = marrow.Vec3d {
+                x: entry.x.to_f64() + 0.5f64
+                y: entry.y.to_f64() + 0.5f64
+                z: entry.z.to_f64() + 0.5f64
+            }
+            let eid: ai.EntityId = marrow.WorldWrite.drop_item(entry.dim, pos, resource.stack_new(drop_key, entry.amount))
+            if ai.EntityId.is_null(eid) {
+                remaining.push(next_entry)
+            } else {
+                changed = true
+            }
+        }
+        i += 1u64
+    }
+    st.rlh_pending_drops = move remaining
+    changed
+}
+
+priv fn rhk_drop_preserved_item(
+    mut st: RsLiveState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
     stack: resource.ResourceStack,
     meta_id: u32,
+    disk_uuid_hi: u64,
+    disk_uuid_lo: u64,
 ) needs { marrow.WorldWrite } {
     if resource.stack_is_empty(stack) {
         return
@@ -1681,12 +2208,15 @@ priv fn rhk_drop_preserved_item(
     } else {
         stack.key
     }
-    let _eid: ai.EntityId = marrow.WorldWrite.drop_item(dim, pos, resource.stack_new(drop_key, stack.amount))
+    let _: bool = rhk_emit_or_queue_drop(mut st, dim, x, y, z, drop_key, stack.amount, disk_uuid_hi, disk_uuid_lo)
 }
 
 priv fn rhk_drop_preserved_disk(
+    mut st: RsLiveState,
     dim: i32,
-    pos: marrow.Vec3d,
+    x: i32,
+    y: i32,
+    z: i32,
     disk: storage.StorageDisk,
     meta_id: u32,
 ) needs { marrow.WorldWrite } {
@@ -1697,7 +2227,9 @@ priv fn rhk_drop_preserved_disk(
     } else {
         resource.key_with_meta(rs_disk_drop_key(disk), meta_id)
     }
-    let _eid: ai.EntityId = marrow.WorldWrite.drop_item(dim, pos, resource.stack_new(dk, 1i64))
+    let defer_hi: u64 = if meta_id == 0u32 && storage.StorageDisk.used(disk) > 0i64 { disk.uuid_hi } else { 0u64 }
+    let defer_lo: u64 = if meta_id == 0u32 && storage.StorageDisk.used(disk) > 0i64 { disk.uuid_lo } else { 0u64 }
+    let _: bool = rhk_emit_or_queue_drop(mut st, dim, x, y, z, dk, 1i64, defer_hi, defer_lo)
 }
 
 priv fn rhk_release_creative_break_metas(mut st: RsLiveState, res: RsBlockBreakResult, is_storage_block: bool) {
@@ -1743,17 +2275,31 @@ priv fn rhk_block_break_impl(
         RsWorld.rebuild_network_graph(mut st.world)
         let is_storage_block: bool = rhk_is_storage_block_id(res.block_base_id)
         if emit_drops {
-            let drop_pos: marrow.Vec3d = marrow.Vec3d {
-                x: x.to_f64() + 0.5f64
-                y: y.to_f64() + 0.5f64
-                z: z.to_f64() + 0.5f64
+            let sb_defer_hi: u64 = 0u64
+            let sb_defer_lo: u64 = 0u64
+            if is_storage_block
+                && res.block_meta_id == 0u32
+                && res.disks.len() > 0u64
+                && storage.StorageDisk.used(res.disks[0u64]) > 0i64
+            {
+                sb_defer_hi = res.disks[0u64].uuid_hi
+                sb_defer_lo = res.disks[0u64].uuid_lo
             }
+            let sb_base: u64 = rs_canonical_to_resource_key(res.block_canonical_key, 0u32).bits
             // Note: vanilla block loot suppression awaits a wire drop-suppression flag and
             // host-side mirroring of mod-local MCP1 IDs awaits an SDK v2 CMD_COMPONENT_INTERN opcode.
             let i: u64 = 0u64
             while i < res.items.len() {
                 let meta: u32 = if i < res.item_meta_ids.len() { res.item_meta_ids[i] } else { 0u32 }
-                rhk_drop_preserved_item(dim, drop_pos, res.items[i], meta)
+                let defer_this: bool = (sb_defer_hi != 0u64 || sb_defer_lo != 0u64)
+                    && resource.key_base(res.items[i].key).bits == sb_base
+                let d_hi: u64 = if defer_this { sb_defer_hi } else { 0u64 }
+                let d_lo: u64 = if defer_this { sb_defer_lo } else { 0u64 }
+                if defer_this {
+                    sb_defer_hi = 0u64
+                    sb_defer_lo = 0u64
+                }
+                rhk_drop_preserved_item(mut st, dim, x, y, z, res.items[i], meta, d_hi, d_lo)
                 i += 1u64
             }
             // StorageBlock drops only its block item carrying block_meta_id, not a separate loose disk.
@@ -1761,7 +2307,7 @@ priv fn rhk_block_break_impl(
                 let di: u64 = 0u64
                 while di < res.disks.len() {
                     let dmeta: u32 = if di < res.disk_meta_ids.len() { res.disk_meta_ids[di] } else { 0u32 }
-                    rhk_drop_preserved_disk(dim, drop_pos, res.disks[di], dmeta)
+                    rhk_drop_preserved_disk(mut st, dim, x, y, z, res.disks[di], dmeta)
                     di += 1u64
                 }
             }
@@ -2549,15 +3095,10 @@ priv fn rhk_handle_wrench_action(
             let _: bool = rhk_rescue_interface_port_at(mut box_val.state.world, ctx.target_dim, ctx.tx, ctx.ty, ctx.tz)
         }
         rhk_stash_break_disks(mut box_val.state, mut wres.dismantle.disks)
-        let drop_pos: marrow.Vec3d = marrow.Vec3d {
-            x: ctx.tx.to_f64() + 0.5f64
-            y: ctx.ty.to_f64() + 0.5f64
-            z: ctx.tz.to_f64() + 0.5f64
-        }
         let i: u64 = 0u64
         while i < wres.dismantle.items.len() {
             let meta: u32 = if i < wres.dismantle.item_meta_ids.len() { wres.dismantle.item_meta_ids[i] } else { 0u32 }
-            rhk_drop_preserved_item(ctx.target_dim, drop_pos, wres.dismantle.items[i], meta)
+            rhk_drop_preserved_item(mut box_val.state, ctx.target_dim, ctx.tx, ctx.ty, ctx.tz, wres.dismantle.items[i], meta, 0u64, 0u64)
             i += 1u64
         }
         RsWorld.rebuild_network_graph(mut box_val.state.world)
@@ -2620,6 +3161,9 @@ pub fn on_shutdown() needs { marrow.Core, marrow.GpuV2, marrow.WorldRead, marrow
                     let can_save: bool = box_val.has_world || box_val.world_status != RhkWorldStatus.Failed
                     if can_save {
                         rhk_save_active_handheld_if_portable(mut box_val)
+                        if rhk_flush_pending_drops(mut box_val.state) || box_val.state.rlh_pending_drops.len() > 0u64 {
+                            box_val.dirty = true
+                        }
                         if rhk_rescue_all_registered_ports(mut box_val.state.world, box_val.portbus) {
                             box_val.dirty = true
                         }
@@ -3060,6 +3604,7 @@ pub fn on_server_tick() -> u64 needs {
             if !rhk_ensure_world_hydrated(mut box_val) || !box_val.has_world {
                 return host_tick
             }
+            let _: bool = rhk_flush_pending_drops(mut box_val.state)
             let _pb: RsPortBusTickStats = rs_step_portbus_io(mut box_val.state.world, mut box_val.portbus)
             let next_tick: u64 = rs_hooks_server_tick(mut box_val.state)
             box_val.dirty = true
@@ -3161,19 +3706,28 @@ priv fn rhk_stack_handle_to_slot(sh: marrow.StackHandle, is_raw: bool) -> storag
 }
 
 priv fn rhk_stack_handle_to_resource(
-    mut meta: RsGridMetaTable,
+    mut st: RsLiveState,
     sh: marrow.StackHandle,
 ) -> (resource.ResourceStack, storage.SlotStack) {
     if marrow.stack_handle_is_empty(sh) {
         return (resource.stack_empty(), storage.SlotStack.empty())
     }
     let aux_meta: u32 = (sh.aux_val & 0xFFFF_FFFFu64).to_u32()
-    if rhk_is_raw_host_hash(meta, sh) {
+    if rhk_is_raw_host_hash(st.grid.meta, sh) {
         let raw_h: u64 = sh.key.bits
-        // Record the lossless 64-bit hash in grid.meta so GUI views and write-back unfold the
-        // valid ResourceKey bridge back to raw_h with meta_id = aux_meta (zero bogus glint).
-        rhk_register_raw_item_meta(mut meta, raw_h)
         let ck: content.CanonicalKey = content.CanonicalKey.new(content.RES_KIND_ITEM, raw_h)
+        let .Some(base_bits) = content.canonical_to_resource_key_bits(ck, 0u32) else {
+            return (resource.stack_empty(), rhk_stack_handle_to_slot(sh, true))
+        }
+        if RsGridMetaTable.resolve_key_by_bits(st.grid.meta, base_bits) is .Some(existing) {
+            if existing.id_hash != raw_h {
+                return (resource.stack_empty(), rhk_stack_handle_to_slot(sh, true))
+            }
+        }
+        // Record the lossless 64-bit hash in grid.meta and mark base_bits as a bridged raw host
+        // hash so save/reload persists it and unresolved withdrawals are rejected before write-back.
+        rhk_register_raw_item_meta(mut st.grid.meta, raw_h)
+        rlh_mark_raw_bridge_key(mut st, base_bits)
         let bridge: resource.ResourceStack = match content.canonical_to_resource_key_bits(ck, aux_meta) {
             .Some(bits) => resource.stack_new(resource.key_from_bits(bits), sh.amount),
             .None => resource.stack_empty(),
@@ -3276,7 +3830,7 @@ priv fn rhk_pull_player_inv(
         let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(player_id, mc_slot)
         raw_snap[i] = sh
         let (res_stack, slot_stack): (resource.ResourceStack, storage.SlotStack) =
-            rhk_stack_handle_to_resource(mut st.grid.meta, sh)
+            rhk_stack_handle_to_resource(mut st, sh)
         resource.Inventory.set(mut st.player_inv, i, res_stack)
         snap[i] = resource.Inventory.get(st.player_inv, i)
         st.player_inv_slots[i] = slot_stack
@@ -3292,19 +3846,37 @@ priv fn rhk_push_player_inv_deltas(
     raw_snap: [marrow.StackHandle; 36],
 ) -> bool needs { marrow.WorldWrite } {
     let pushed: bool = false
+    let rolled_back: bool = false
     let i: u64 = 0u64
     let count: u64 = RS_PLAYER_INV_SLOTS.to_u64()
     while i < count {
         let after: resource.ResourceStack = resource.Inventory.get(st.player_inv, i)
         let before: resource.ResourceStack = snap[i]
         if after.key.bits != before.key.bits || after.amount != before.amount {
+            let same_raw_slot: bool = !resource.stack_is_empty(before)
+                && !resource.stack_is_empty(after)
+                && after.key.bits == before.key.bits
+                && !marrow.stack_handle_is_empty(raw_snap[i])
+            if !resource.stack_is_empty(after)
+                && !same_raw_slot
+                && rlh_is_unresolved_raw_bridge_key(st, after.key.bits)
+            {
+                resource.Inventory.set(mut st.player_inv, i, before)
+                let was_raw: bool = rhk_is_raw_host_hash(st.grid.meta, raw_snap[i])
+                st.player_inv_slots[i] = rhk_stack_handle_to_slot(raw_snap[i], was_raw)
+                if resource.stack_is_empty(before) || after.key.bits != before.key.bits {
+                    let _: i64 = storage.StorageNetwork.insert(mut st.world.storage, after.key, after.amount, false)
+                } else if after.amount > before.amount {
+                    let _: i64 = storage.StorageNetwork.insert(mut st.world.storage, after.key, after.amount - before.amount, false)
+                }
+                rolled_back = true
+                i += 1u64
+                continue
+            }
             let mc_slot: u16 = rhk_inv_to_player_slot(i.to_u16())
             let out_sh: marrow.StackHandle = if resource.stack_is_empty(after) {
                 marrow.stack_handle_empty()
-            } else if !resource.stack_is_empty(before)
-                && after.key.bits == before.key.bits
-                && !marrow.stack_handle_is_empty(raw_snap[i])
-            {
+            } else if same_raw_slot {
                 marrow.StackHandle {
                     key: raw_snap[i].key
                     amount: after.amount
@@ -3320,6 +3892,9 @@ priv fn rhk_push_player_inv_deltas(
             }
         }
         i += 1u64
+    }
+    if rolled_back {
+        rlh_sync_grid_from_storage(mut st)
     }
     pushed
 }
@@ -3422,7 +3997,11 @@ pub fn on_hud_2d() -> bool needs {
                 }
                 let after_carried: storage.SlotStack = rhk_get_active_carried(box_val.state)
                 if after_carried != before_carried {
-                    if marrow.WorldWrite.set_carried(pid, rhk_slot_to_stack_handle(box_val.state.grid.meta, after_carried)) {
+                    let unresolved_carried: bool = !storage.SlotStack.is_empty(after_carried)
+                        && rlh_is_unresolved_raw_bridge_key(box_val.state, after_carried.item_hash)
+                    if !unresolved_carried
+                        && marrow.WorldWrite.set_carried(pid, rhk_slot_to_stack_handle(box_val.state.grid.meta, after_carried))
+                    {
                         synced_write = true
                     }
                 }
@@ -3627,8 +4206,17 @@ pub fn on_block_place() -> bool needs { marrow.Core, marrow.WorldWrite, marrow.S
                 return false
             }
             let has_face: bool = is_live && face > 0u8 && face < world_pool.FACE_COUNT
-            let meta_id: u32 = if is_live { live.meta_id } else { 0u32 }
-            let ok: bool = rhk_place_block(mut box_val.state, dim, x, y, z, block_hash, face, has_face, meta_id)
+            // When block_state_id != 0, rt_decode_server_event writes the 12-bit block stateMeta
+            // from WorldEventGate.packStatePayload into live.meta_id rather than an item component
+            // ID. Keep block state separate unless RHK_EV_FLAG_ITEM_META is explicitly set.
+            let has_item_meta: bool = is_live
+                && (live.block_state_id == 0u32 || (live.flags & RHK_EV_FLAG_ITEM_META) != 0u32)
+            let meta_id: u32 = if has_item_meta { live.meta_id } else { 0u32 }
+            let conflict: bool = false
+            let ok: bool = rhk_place_block_checked(mut box_val.state, dim, x, y, z, block_hash, face, has_face, meta_id, mut conflict)
+            if !ok && conflict && is_live {
+                marrow.Core.cancel_event()
+            }
             if ok {
                 let _: u32 = rs_sync_portbus_endpoints(mut box_val.portbus, box_val.state.world)
                 box_val.has_world = true
@@ -3675,6 +4263,13 @@ pub fn on_block_break() -> bool needs { marrow.Core, marrow.WorldRead, marrow.Wo
                 }
             }
             let is_creative: bool = live.hook_id != 0u16 && (live.flags & RHK_EV_FLAG_CREATIVE) != 0u32
+            let is_committed: bool = live.hook_id != 0u16 && (live.flags & RHK_EV_FLAG_COMMITTED) != 0u32
+            if live.hook_id != 0u16 && !is_creative && !is_committed {
+                if !rlh_break_meta_can_intern(box_val.state, dim, x, y, z) {
+                    marrow.Core.cancel_event()
+                    return false
+                }
+            }
             let res: RsBlockBreakResult = rhk_block_break_impl(mut box_val.state, dim, x, y, z, !is_creative)
             if res.broken {
                 if was_iface {
