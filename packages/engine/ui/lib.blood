@@ -1129,6 +1129,51 @@ priv fn legacy_font_needs_restore(ctx: UiContext) -> bool {
         || ctx.font_array_layers != 1i32
 }
 
+priv fn unicode_font_needs_alloc(ctx: UiContext) -> bool {
+    let udim: i32 = FONT_BRIDGE_PAGE_SIZE.to_i32()
+    let ulayers: i32 = FONT_BRIDGE_MAX_PAGES.to_i32()
+    ctx.font_array_tex == 0u32
+        || !ctx.font_array_is_unicode
+        || ctx.font_array_w != udim
+        || ctx.font_array_h != udim
+        || ctx.font_array_layers < ulayers
+}
+
+priv fn font_array_is_ready(ctx: UiContext) -> bool {
+    if ctx.use_unicode_atlas {
+        !unicode_font_needs_alloc(ctx)
+    } else {
+        !legacy_font_needs_restore(ctx)
+    }
+}
+
+priv fn count_non_glyph_instances_48(raw: [u8], count: u32) -> u32 {
+    let keep: u32 = 0u32
+    let i: u64 = 0u64
+    let n: u64 = count.to_u64()
+    while i < n {
+        if (raw[i * UI_INSTANCE_48_BYTES + 31u64] & FLAG_GLYPH) == 0u8 {
+            keep += 1u32
+        }
+        i += 1u64
+    }
+    keep
+}
+
+priv fn filter_non_glyph_instances_48(raw: [u8], count: u32, keep: u32) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(keep.to_u64() * UI_INSTANCE_48_BYTES)
+    let i: u64 = 0u64
+    let n: u64 = count.to_u64()
+    while i < n {
+        let base: u64 = i * UI_INSTANCE_48_BYTES
+        if (raw[base + 31u64] & FLAG_GLYPH) == 0u8 {
+            out.push_bytes(raw[base..base + UI_INSTANCE_48_BYTES])
+        }
+        i += 1u64
+    }
+    out
+}
+
 priv fn replace_font_array_tex_gl(
     mut ctx: UiContext,
     w: i32,
@@ -1774,24 +1819,13 @@ priv fn flush_pending_textures_gl(mut ctx: UiContext) needs { gl_api.GlDispatch 
     if ctx.use_unicode_atlas {
         let udim: i32 = FONT_BRIDGE_PAGE_SIZE.to_i32()
         let ulayers: i32 = FONT_BRIDGE_MAX_PAGES.to_i32()
-        if ctx.font_array_tex == 0u32
-            || !ctx.font_array_is_unicode
-            || ctx.font_array_w != udim
-            || ctx.font_array_h != udim
-            || ctx.font_array_layers < ulayers
-        {
+        if unicode_font_needs_alloc(ctx) {
             // Keep `font_array_cpu_layer0` intact so falling back to legacy restores it.
             if replace_font_array_tex_gl(mut ctx, udim, udim, ulayers, true) {
                 mark_all_unicode_pages_dirty(mut ctx)
             }
         }
-        if ctx.font_array_tex != 0u32
-            && ctx.font_array_is_unicode
-            && ctx.font_array_w == udim
-            && ctx.font_array_h == udim
-            && ctx.font_array_layers >= ulayers
-            && font_dirty_mask(ctx.font_bridge) != 0u32
-        {
+        if !unicode_font_needs_alloc(ctx) && font_dirty_mask(ctx.font_bridge) != 0u32 {
             let _: u32 = upload_dirty_pages_gl(mut ctx.font_bridge, ctx.font_array_tex)
         }
     } else if ctx.font_dirty || legacy_font_needs_restore(ctx) {
@@ -5533,14 +5567,7 @@ pub fn has_pending_gpu_work(ctx: UiContext) -> bool {
         return true
     }
     if ctx.use_unicode_atlas {
-        let udim: i32 = FONT_BRIDGE_PAGE_SIZE.to_i32()
-        let ulayers: i32 = FONT_BRIDGE_MAX_PAGES.to_i32()
-        if ctx.font_array_tex == 0u32
-            || !ctx.font_array_is_unicode
-            || ctx.font_array_w != udim
-            || ctx.font_array_h != udim
-            || ctx.font_array_layers < ulayers
-        {
+        if unicode_font_needs_alloc(ctx) {
             return true
         }
         if font_dirty_mask(ctx.font_bridge) != 0u32 {
@@ -5566,7 +5593,10 @@ pub fn has_pending_gpu_work(ctx: UiContext) -> bool {
 /// scope with Porter-Duff premultiplied capture blending via `gl_api.GlDispatch`.
 ///
 /// Binds `uKit` (`GL_TEXTURE_2D`) on unit `1` and routes `uFontArray` (unit `0`) and
-/// `uItemArray` (unit `2`) through `bind_tex2d_array_gl` (never `bind_tex2d`).
+/// `uItemArray` (unit `2`) through `bind_tex2d_array_gl` (never `bind_tex2d`). When the
+/// font atlas array is not ready for the active legacy or Unicode mode (for example after
+/// a failed replacement allocation), skips `FLAG_GLYPH` instances without altering queued
+/// frame buffers or pending retry state, and unbinds unit `0` if only non-glyph quads draw.
 pub fn flush_gpu_gl(mut ctx: UiContext) needs { gl_api.GlDispatch } {
     if has_pending_draws(ctx) {
         assemble_layers_48(mut ctx)
@@ -5585,13 +5615,29 @@ pub fn flush_gpu_gl(mut ctx: UiContext) needs { gl_api.GlDispatch } {
     if ctx.inst_bytes_48.len() < byte_len {
         return
     }
-    if !ensure_vbo_48_capacity_gl(mut ctx, count) {
+    let font_ready: bool = font_array_is_ready(ctx)
+    let draw_count: u32 = count
+    let use_filtered: bool = false
+    let filtered_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(0u64)
+    if !font_ready {
+        draw_count = count_non_glyph_instances_48(ctx.inst_bytes_48.view_of(), count)
+        if draw_count == 0u32 {
+            ctx.last_uploaded_bytes_48 = 0u64
+            return
+        }
+        if draw_count < count {
+            filtered_bytes = filter_non_glyph_instances_48(ctx.inst_bytes_48.view_of(), count, draw_count)
+            use_filtered = true
+        }
+    }
+    let draw_byte_len: u64 = draw_count.to_u64() * UI_INSTANCE_48_BYTES
+    if !ensure_vbo_48_capacity_gl(mut ctx, draw_count) {
         return
     }
 
     let cmd: [u8; 16] = [0u8; 16]
     wire.put_u32_le(mut cmd, 0u64, UI_48_VERTS_PER_QUAD)
-    wire.put_u32_le(mut cmd, 4u64, count)
+    wire.put_u32_le(mut cmd, 4u64, draw_count)
     wire.put_u32_le(mut cmd, 8u64, 0u32)
     wire.put_u32_le(mut cmd, 12u64, 0u32)
 
@@ -5600,15 +5646,25 @@ pub fn flush_gpu_gl(mut ctx: UiContext) needs { gl_api.GlDispatch } {
     let gs: f32 = if ctx.gui_scale > 0.0f32 && std.f32.is_finite(ctx.gui_scale) { ctx.gui_scale } else { 1.0f32 }
 
     gl_api.GlDispatch.save_state()
-    gl_api.GlDispatch.update_buffer(
-        ctx.vbo,
-        gl_api.GL_ARRAY_BUFFER,
-        0u64,
-        ctx.inst_bytes_48.view_of()[0u64..byte_len],
-    )
+    if use_filtered {
+        gl_api.GlDispatch.update_buffer(
+            ctx.vbo,
+            gl_api.GL_ARRAY_BUFFER,
+            0u64,
+            filtered_bytes.view_of()[0u64..draw_byte_len],
+        )
+    } else {
+        gl_api.GlDispatch.update_buffer(
+            ctx.vbo,
+            gl_api.GL_ARRAY_BUFFER,
+            0u64,
+            ctx.inst_bytes_48.view_of()[0u64..draw_byte_len],
+        )
+    }
     gl_api.GlDispatch.use_program(ctx.prog)
-    bind_tex2d_array_gl(UI_FONT_ARRAY_UNIT, ctx.font_array_tex)
-    ctx.last_bound_font_array_tex = ctx.font_array_tex
+    let bind_font_tex: u32 = if font_ready { ctx.font_array_tex } else { 0u32 }
+    bind_tex2d_array_gl(UI_FONT_ARRAY_UNIT, bind_font_tex)
+    ctx.last_bound_font_array_tex = bind_font_tex
     gl_api.GlDispatch.bind_tex2d(UI_KIT_TEX_UNIT, ctx.kit_tex)
     bind_tex2d_array_gl(UI_ITEM_ARRAY_UNIT, ctx.item_array_tex)
     ctx.last_bound_item_array_tex = ctx.item_array_tex
@@ -5631,7 +5687,7 @@ pub fn flush_gpu_gl(mut ctx: UiContext) needs { gl_api.GlDispatch } {
     )
     gl_api.GlDispatch.restore_state()
     if drawn == 1i32 {
-        ctx.last_uploaded_bytes_48 = byte_len
+        ctx.last_uploaded_bytes_48 = draw_byte_len
     }
 }
 

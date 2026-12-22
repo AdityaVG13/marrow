@@ -1326,3 +1326,161 @@ test "compat review finding 5: inlined derived normal matrix avoids marrow_Norma
     assert r4.source.contains("struct S { mat3 normalMatrix; };")
     assert r4.source.contains("transpose(inverse(mat3(marrow_ModelViewMatrix)))[0] + s.normalMatrix[0]")
 }
+
+test "compat review v1 finding 1: inner block locals restore mask without dropping params" {
+    let opts: UpgradeOpts = tc_opts(330u16, true, false)
+
+    // 1. Exact repro: inner block vaUV2 local must not suppress outer float vaUV2 alias.
+    let repro: str = "in vec2 vaUV2; void main(){ { vec2 vaUV2 = vec2(0.0); } gl_Position = vec4(vaUV2, 0.0, 1.0); }\n"
+    let r1: UpgradeResult = upgrade_to_core_with_layout(repro, .Vertex, opts, .Block)
+    assert tc_count_substr(r1.source, "layout(location = 3) in ivec2 aLightmap;") == 1u64
+    assert !r1.source.contains("in vec2 vaUV2;")
+    assert r1.source.contains("{ vec2 vaUV2 = vec2(0.0); }")
+    assert r1.source.contains("gl_Position = vec4(vec2(aLightmap), 0.0, 1.0);")
+    assert !upgrade_to_core_with_layout(r1.source, .Vertex, opts, .Block).changed
+
+    // 2. Function parameter stays shadowed across and after an inner block, while inner vaUV2 is popped.
+    let param_mix: str = "#version 150\nin vec2 vaUV2;\nvec4 f(vec3 chunkOffset) { { vec2 vaUV2 = vec2(1.0); vec2 t = vaUV2; } return gl_Vertex + vec4(vaUV2, 0.0, 0.0); }\nvoid main() { gl_Position = f(vec3(0.0)) + gl_Vertex; }\n"
+    let r2: UpgradeResult = upgrade_to_core_with_layout(param_mix, .Vertex, opts, .Block)
+    assert r2.source.contains("vec2 t = vaUV2;")
+    assert r2.source.contains("return vec4(aPosition + marrow_read_chunk_offset(), 1.0) + vec4(vec2(aLightmap), 0.0, 0.0);")
+    assert r2.source.contains("gl_Position = f(vec3(0.0)) + vec4(aPosition + chunkOffset, 1.0);")
+    assert !upgrade_to_core_with_layout(r2.source, .Vertex, opts, .Block).changed
+
+    // 3. Outer parameter shadowed by an inner block remains intact after the inner block exits.
+    let nested_param: str = "#version 150\nin vec2 vaUV2;\nvec2 keepParam(vec2 vaUV2) { { vec2 vaUV2 = vec2(2.0); float x = vaUV2.x; } return vaUV2; }\nvoid main() { gl_Position = vec4(keepParam(vaUV2), 0.0, 1.0); }\n"
+    let r3: UpgradeResult = upgrade_to_core_with_layout(nested_param, .Vertex, opts, .Block)
+    assert r3.source.contains("return vaUV2;")
+    assert r3.source.contains("keepParam(vec2(aLightmap))")
+
+    // 4. Inner-block chunkOffset local does not force marrow_read_chunk_offset() outside that block.
+    let inner_co: str = "#version 150\nvoid main() { { vec3 chunkOffset = vec3(1.0); vec4 a = gl_Vertex; } gl_Position = gl_Vertex; }\n"
+    let r4: UpgradeResult = upgrade_to_core_with_layout(inner_co, .Vertex, opts, .Block)
+    assert r4.source.contains("vec4 a = vec4(aPosition + marrow_read_chunk_offset(), 1.0);")
+    assert r4.source.contains("gl_Position = vec4(aPosition + chunkOffset, 1.0);")
+
+    // 5. for-loop init declaration stays scoped to the loop body block.
+    let for_blk: str = "#version 150\nvoid main() { int sum = 0; for (int entityId = 0; entityId < 2; entityId++) { sum += entityId; } sum += entityId; gl_Position = vec4(float(sum)); }\n"
+    let r5: UpgradeResult = upgrade_to_core_with_layout(for_blk, .Vertex, opts, .Block)
+    assert tc_count_substr(r5.source, "uniform int entityId;") == 1u64
+}
+
+test "compat review v1 finding 2: grouped vertex inputs track UV types per declarator and split" {
+    let opts: UpgradeOpts = tc_opts(330u16, true, false)
+
+    // 1. Exact repro: grouped integer aLightmap and extra alongside float vaUV2.
+    let repro: str = "in ivec2 aLightmap, extra; in vec2 vaUV2; void main(){ gl_Position = vec4(vaUV2, 0.0, 1.0); }\n"
+    let r1: UpgradeResult = upgrade_to_core_with_layout(repro, .Vertex, opts, .Block)
+    assert tc_count_substr(r1.source, "layout(location = 3) in ivec2 aLightmap;") == 1u64
+    assert tc_count_substr(r1.source, "aLightmap;") == 1u64
+    assert r1.source.contains("in ivec2 extra;")
+    assert !r1.source.contains("in ivec2 aLightmap, extra;")
+    assert !r1.source.contains("in vec2 vaUV2;")
+    assert r1.source.contains("gl_Position = vec4(vec2(aLightmap), 0.0, 1.0);")
+    assert !upgrade_to_core_with_layout(r1.source, .Vertex, opts, .Block).changed
+
+    // 2. Reversed order (extra first, aLightmap second) with qualifier and array sibling.
+    let rev: str = "#version 150\nin highp ivec2 extra[2], aLightmap;\nin vec2 vaUV2;\nvoid main() { gl_Position = vec4(vaUV2 + vec2(extra[0]), 0.0, 1.0); }\n"
+    let r2: UpgradeResult = upgrade_to_core_with_layout(rev, .Vertex, opts, .Block)
+    assert tc_count_substr(r2.source, "layout(location = 3) in highp ivec2 aLightmap;") == 1u64
+    assert r2.source.contains("in highp ivec2 extra[2];")
+    assert !r2.source.contains("in highp ivec2 extra[2], aLightmap;")
+    assert !upgrade_to_core_with_layout(r2.source, .Vertex, opts, .Block).changed
+
+    // 3. Grouped float vaUV2 with vaUV0 and unknown sibling splits, eliding vaUV2 and decorating vaUV0.
+    let grp_f: str = "#version 120\nattribute vec2 extra, vaUV2, vaUV0;\nvoid main() { gl_Position = vec4(extra + vaUV2 + vaUV0, 0.0, 1.0); }\n"
+    let r3: UpgradeResult = upgrade_to_core_with_layout(grp_f, .Vertex, opts, .Block)
+    assert tc_count_substr(r3.source, "layout(location = 3) in ivec2 aLightmap;") == 1u64
+    assert r3.source.contains("in vec2 extra;")
+    assert r3.source.contains("layout(location = 2) in vec2 vaUV0;")
+    assert !r3.source.contains("vaUV2;")
+    assert r3.source.contains("extra + vec2(aLightmap) + vaUV0")
+    assert !upgrade_to_core_with_layout(r3.source, .Vertex, opts, .Block).changed
+
+    // 4. Explicit layout(...) on grouped float UV + sibling preserves layout on kept declarator only.
+    let grp_lay: str = "#version 330 core\nlayout(location = 5) in vec2 extra, vaUV2;\nvoid main() { gl_Position = vec4(extra + vaUV2, 0.0, 1.0); }\n"
+    let r4: UpgradeResult = upgrade_to_core_with_layout(grp_lay, .Vertex, opts, .Block)
+    assert r4.source.contains("layout(location = 5) in vec2 extra;")
+    assert tc_count_substr(r4.source, "layout(location = 3) in ivec2 aLightmap;") == 1u64
+    assert !r4.source.contains("extra, vaUV2")
+    assert !upgrade_to_core_with_layout(r4.source, .Vertex, opts, .Block).changed
+
+    // 5. Grouped aOverlay and aLightmap on NewEntity get distinct canonical locations without duplicate.
+    let grp_ent: str = "#version 150\nin ivec2 aLightmap, aOverlay;\nin vec2 vaUV1;\nvoid main() { gl_Position = vec4(vec2(aLightmap), vaUV1); }\n"
+    let r5: UpgradeResult = upgrade_to_core_with_layout(grp_ent, .Vertex, opts, .NewEntity)
+    assert tc_count_substr(r5.source, "layout(location = 4) in ivec2 aLightmap;") == 1u64
+    assert tc_count_substr(r5.source, "layout(location = 3) in ivec2 aOverlay;") == 1u64
+    assert r5.source.contains("vec4(vec2(aLightmap), vec2(aOverlay))")
+    assert !upgrade_to_core_with_layout(r5.source, .Vertex, opts, .NewEntity).changed
+
+    // 6. Array-typed declaration does not treat an array input as scalar aLightmap.
+    let arr_in: str = "#version 150\nin vec2 aLightmap[2];\nin vec2 extra, other;\nvoid main() { gl_Position = vec4(aLightmap[0] + extra + other, 0.0, 1.0); }\n"
+    let r6: UpgradeResult = upgrade_to_core_with_layout(arr_in, .Vertex, opts, .Block)
+    assert r6.source.contains("in vec2 aLightmap[2];")
+    assert r6.source.contains("in vec2 extra, other;")
+    assert !r6.source.contains("layout(location = 3)")
+}
+
+test "compat review v1 finding 3: explicit global chunkOffset uses prototype and deferred reader" {
+    let opts: UpgradeOpts = tc_opts(330u16, true, false)
+
+    // 1. Exact repro: explicit uniform vec3 chunkOffset shadowed by parameter.
+    let repro: str = "uniform vec3 chunkOffset; vec4 pos(vec3 chunkOffset){ return gl_Vertex; } void main(){ gl_Position = pos(vec3(0.0)); }"
+    let r1: UpgradeResult = upgrade_to_core_with_layout(repro, .Vertex, opts, .Block)
+    assert tc_count_substr(r1.source, "uniform vec3 chunkOffset;") == 1u64
+    assert tc_count_substr(r1.source, "vec3 marrow_read_chunk_offset();") == 1u64
+    assert tc_count_substr(r1.source, "vec3 marrow_read_chunk_offset() { return chunkOffset; }") == 1u64
+    assert r1.source.contains("return vec4(aPosition + marrow_read_chunk_offset(), 1.0);")
+    let proto_pos: u64 = tc_find(r1.source, "vec3 marrow_read_chunk_offset();")
+    let uni_pos: u64 = tc_find(r1.source, "uniform vec3 chunkOffset;")
+    let call_pos: u64 = tc_find(r1.source, "marrow_read_chunk_offset(), 1.0")
+    let def_pos: u64 = tc_find(r1.source, "vec3 marrow_read_chunk_offset() { return chunkOffset; }")
+    assert proto_pos < call_pos && uni_pos < def_pos
+    assert !upgrade_to_core_with_layout(r1.source, .Vertex, opts, .Block).changed
+
+    // 2. Also covers ftransform() and marrow_chunk_offset with an unnamed uniform block global.
+    let ubo: str = "#version 150\nlayout(std140) uniform U { vec3 chunkOffset; };\nvec4 a(vec3 chunkOffset) { return ftransform(); }\nvec3 b(vec3 chunkOffset) { return marrow_chunk_offset + chunkOffset; }\nvoid main() { gl_Position = a(vec3(0.0)) + vec4(b(vec3(1.0)), 0.0); }\n"
+    let r2: UpgradeResult = upgrade_to_core_with_layout(ubo, .Vertex, opts, .Block)
+    assert !r2.source.contains("uniform vec3 chunkOffset;")
+    assert tc_count_substr(r2.source, "vec3 marrow_read_chunk_offset();") == 1u64
+    assert tc_count_substr(r2.source, "vec3 marrow_read_chunk_offset() { return chunkOffset; }") == 1u64
+    assert r2.source.contains("(marrow_mvp * vec4(aPosition + marrow_read_chunk_offset(), 1.0))")
+    assert r2.source.contains("return marrow_read_chunk_offset() + chunkOffset;")
+    assert !upgrade_to_core_with_layout(r2.source, .Vertex, opts, .Block).changed
+}
+
+test "compat review v1 finding 4: function-like macro parameters seed body shadow mask" {
+    let opts: UpgradeOpts = tc_opts(330u16, true, false)
+
+    // 1. Exact repro: macro parameter chunkOffset routes gl_Vertex through reader and keeps arg intact.
+    let repro: str = "#define P(chunkOffset) (gl_Vertex + vec4(chunkOffset, 0.0))\nvoid main(){ gl_Position = P(vec3(1.0)); }\n"
+    let r1: UpgradeResult = upgrade_to_core_with_layout(repro, .Vertex, opts, .Block)
+    assert tc_count_substr(r1.source, "uniform vec3 chunkOffset;") == 1u64
+    assert tc_count_substr(r1.source, "vec3 marrow_read_chunk_offset() { return chunkOffset; }") == 1u64
+    assert r1.source.contains("#define P(chunkOffset) (vec4(aPosition + marrow_read_chunk_offset(), 1.0) + vec4(chunkOffset, 0.0))")
+    assert !upgrade_to_core_with_layout(r1.source, .Vertex, opts, .Block).changed
+
+    // 2. Macro parameter chunkOffset combined with explicit global chunkOffset uses prototype + trailer.
+    let expl: str = "#version 150\nuniform vec3 chunkOffset;\n#define P(a, chunkOffset) (ftransform() + vec4(a + chunkOffset, 0.0))\nvoid main() { gl_Position = P(vec3(0.0), vec3(1.0)); }\n"
+    let r2: UpgradeResult = upgrade_to_core_with_layout(expl, .Vertex, opts, .Block)
+    assert tc_count_substr(r2.source, "uniform vec3 chunkOffset;") == 1u64
+    assert tc_count_substr(r2.source, "vec3 marrow_read_chunk_offset();") == 1u64
+    assert tc_count_substr(r2.source, "vec3 marrow_read_chunk_offset() { return chunkOffset; }") == 1u64
+    assert r2.source.contains("#define P(a, chunkOffset) ((marrow_mvp * vec4(aPosition + marrow_read_chunk_offset(), 1.0)) + vec4(a + chunkOffset, 0.0))")
+    assert !upgrade_to_core_with_layout(r2.source, .Vertex, opts, .Block).changed
+
+    // 3. Macro parameter with braces/semicolons in body and block comment in parameter list stays seeded.
+    let blk: str = concat3("#version 150\n#define M(chunkOffset ", tc_blk("comment )"), ") do { vec4 q = gl_Vertex; gl_Position = q; } while (false); gl_Position += gl_Vertex + vec4(chunkOffset, 0.0)\nvoid main() { M(vec3(2.0)); }\n")
+    let r3: UpgradeResult = upgrade_to_core_with_layout(blk, .Vertex, opts, .Block)
+    assert tc_count_substr(r3.source, "vec4(aPosition + marrow_read_chunk_offset(), 1.0)") == 2u64
+    assert r3.source.contains("vec4(chunkOffset, 0.0)")
+
+    // 4. Macro parameter named vaUV2 is not rewritten to vec2(aLightmap), and unused chunkOffset param does not synthesize uniform.
+    let other_p: str = "#version 150\nin vec2 vaUV2;\n#define DOUBLE_UV(vaUV2) (vaUV2 * 2.0)\n#define SHIFT(chunkOffset) (chunkOffset + vec3(1.0))\nvoid main() { gl_Position = vec4(DOUBLE_UV(vaUV2) + SHIFT(vec3(0.0)).xy, 0.0, 1.0); }\n"
+    let r4: UpgradeResult = upgrade_to_core_with_layout(other_p, .Vertex, opts, .Block)
+    assert r4.source.contains("#define DOUBLE_UV(vaUV2) (vaUV2 * 2.0)")
+    assert r4.source.contains("#define SHIFT(chunkOffset) (chunkOffset + vec3(1.0))")
+    assert r4.source.contains("DOUBLE_UV(vec2(aLightmap))")
+    assert !r4.source.contains("uniform vec3 chunkOffset;")
+}
+

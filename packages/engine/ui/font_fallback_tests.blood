@@ -363,9 +363,12 @@ test "unicode and fallback allocation failures preserve state and retry cleanly"
         init_gpu_gl(mut ctx)
         let legacy_tex: u32 = ctx.font_array_tex
 
-        // Fail allocation when switching to Unicode: legacy texture stays live, Unicode pages stay dirty.
+        // Fail allocation when switching to Unicode with queued Unicode text: keep legacy texture live,
+        // skip the incompatible glyph draw, and leave Unicode pages dirty for retry.
         ffb_pack_two_unicode_pages(mut ctx)
         ctx.use_unicode_atlas = true
+        begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        draw_text_raw(mut ctx, "A", 10.0f32, 10.0f32, 1.0f32, COLOR_TEXT)
         gl_api.mock_gl_fail_next_alloc(s)
         ffb_clear_log(s)
         flush_gpu_gl(mut ctx)
@@ -373,21 +376,30 @@ test "unicode and fallback allocation failures preserve state and retry cleanly"
         assert !ctx.font_array_is_unicode
         assert ffb_tex_is_live(s, legacy_tex)
         assert ffb_count_tag(s, gl_api.GlCallTag.UploadTex2dArrayLayer) == 0u32
+        assert ffb_count_tag(s, gl_api.GlCallTag.MultiDrawArraysFallback) == 0u32
+        assert ffb_last_bound_unit0(s) == 0u32
+        assert ctx.last_uploaded_bytes_48 == 0u64
         assert font_dirty_mask(ctx.font_bridge) == 3u32
         assert has_pending_gpu_work(ctx)
 
-        // Retry succeeds and uploads both Unicode pages.
+        // Retry on the same frame succeeds, uploads both Unicode pages, and draws the queued glyph.
         ffb_clear_log(s)
         flush_gpu_gl(mut ctx)
         let uni_tex: u32 = ctx.font_array_tex
         assert uni_tex != legacy_tex && ctx.font_array_is_unicode
         assert ffb_count_tag(s, gl_api.GlCallTag.UploadTex2dArrayLayer) == 2u32
+        assert ffb_count_tag(s, gl_api.GlCallTag.MultiDrawArraysFallback) == 1u32
+        assert ffb_last_bound_unit0(s) == uni_tex
+        assert ctx.last_uploaded_bytes_48 == UI_INSTANCE_48_BYTES
         assert font_dirty_mask(ctx.font_bridge) == 0u32
 
-        // Fail allocation on fallback with a queued non-Latin sub-rect: keep Unicode handle and queues intact.
+        // Fail allocation on fallback with a queued non-Latin sub-rect and legacy text only:
+        // keep Unicode handle and queues intact, do not bind Unicode handle, and skip drawing text.
         let nl: Vec<u8> = ffb_make_nonlatin_with_times(88u8, 199u8, 55u8)
         assert load_mc_font_nonlatin(mut ctx, nl.view_of(), 128u32, 72u32)
         ctx.use_unicode_atlas = false
+        begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        draw_text_raw(mut ctx, "A", 12.0f32, 12.0f32, 1.0f32, COLOR_TEXT)
         gl_api.mock_gl_fail_next_alloc(s)
         ffb_clear_log(s)
         flush_gpu_gl(mut ctx)
@@ -396,17 +408,44 @@ test "unicode and fallback allocation failures preserve state and retry cleanly"
         assert ffb_tex_is_live(s, uni_tex)
         assert ctx.font_dirty && ctx.font_pending_subs.len() == 1u64
         assert ffb_count_tag(s, gl_api.GlCallTag.UploadTex2dArrayLayer) == 0u32
+        assert ffb_count_tag(s, gl_api.GlCallTag.MultiDrawArraysFallback) == 0u32
+        assert ffb_last_bound_unit0(s) == 0u32
+        assert ctx.last_uploaded_bytes_48 == 0u64
         assert has_pending_gpu_work(ctx)
 
-        // Retry succeeds, restores ASCII + queued non-Latin patch, and deletes Unicode texture.
+        // Fail allocation again with both a rect and legacy text queued: draw only the rect with
+        // unit 0 unbound, leaving the Unicode handle untouched and queued instances intact.
+        begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        rect_fill(mut ctx, marrow.rect(0.0f32, 0.0f32, 16.0f32, 16.0f32), COLOR_TEXT, 0u8)
+        draw_text_raw(mut ctx, "A", 12.0f32, 12.0f32, 1.0f32, COLOR_TEXT)
+        gl_api.mock_gl_fail_next_alloc(s)
+        ffb_clear_log(s)
+        flush_gpu_gl(mut ctx)
+        assert ctx.font_array_tex == uni_tex
+        assert ctx.font_array_is_unicode
+        assert ctx.font_dirty && ctx.font_pending_subs.len() == 1u64
+        assert ffb_count_tag(s, gl_api.GlCallTag.MultiDrawArraysFallback) == 1u32
+        assert ffb_last_bound_unit0(s) == 0u32
+        assert ctx.last_bound_font_array_tex == 0u32
+        assert ctx.inst_count_48 == 2u32
+        assert ctx.last_uploaded_bytes_48 == UI_INSTANCE_48_BYTES
+        assert has_pending_gpu_work(ctx)
+
+        // Retry succeeds, restores ASCII + queued non-Latin patch, deletes Unicode texture,
+        // binds the restored legacy texture, and uploads both the rect and glyph.
         ffb_clear_log(s)
         flush_gpu_gl(mut ctx)
         assert !ctx.font_array_is_unicode && !ffb_tex_is_live(s, uni_tex)
         assert ctx.font_array_w == 128i32 && ctx.font_array_h == 64i32 && ctx.font_array_layers == 1i32
         assert !ctx.font_dirty && ctx.font_pending_subs.len() == 0u64
         assert ffb_count_tag(s, gl_api.GlCallTag.UploadTex2dArrayLayer) == 1u32
+        assert ffb_count_tag(s, gl_api.GlCallTag.MultiDrawArraysFallback) == 1u32
+        assert ffb_last_bound_unit0(s) == ctx.font_array_tex
+        assert ctx.last_bound_font_array_tex == ctx.font_array_tex
+        assert ctx.last_uploaded_bytes_48 == 2u64 * UI_INSTANCE_48_BYTES
         assert ffb_slot_px_eq(ctx.font_array_cpu_layer0.view_of(), 128u32, 33u32, 8u32, 2u32, 3u32, 201u8, 33u8, 145u8, 255u8)
         assert ffb_slot_px_eq(ctx.font_array_cpu_layer0.view_of(), 128u32, GLYPH_TIMES, 8u32, 1u32, 2u32, 88u8, 199u8, 55u8, 255u8)
+        begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
         assert !has_pending_gpu_work(ctx)
 
         destroy_gpu_gl(mut ctx)

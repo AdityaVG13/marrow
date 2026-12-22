@@ -555,6 +555,11 @@ priv struct CompatState {
     priv in_init: bool,
     priv stmt_type_tag: u8,
     priv cur_fn_local_mask: u32,
+    priv local_scope_masks: Vec<u32>,
+    priv for_header_state: u8,
+    priv for_saved_mask: u32,
+    priv has_pending_block_mask: bool,
+    priv pending_block_mask: u32,
     priv wrap_close_depths: Vec<u32>,
     priv prev_was_dot: bool,
     priv prev_was_interp: bool,
@@ -1141,7 +1146,6 @@ priv fn compat_prescan(raw: [u8], stage: GlslStage, int_uv: bool) -> CompatPresc
     let in_init: bool = false
     let cur_type_tag: u8 = 0u8
     let stmt_type_tag: u8 = 0u8
-    let decl_name_count: u32 = 0u32
     let saw_top_attr_kw: bool = false
     let pending_brace_kind: u8 = 0u8
     let member_block_depth: u32 = 0u32
@@ -1321,9 +1325,9 @@ priv fn compat_prescan(raw: [u8], stage: GlslStage, int_uv: bool) -> CompatPresc
                             local_decl_idents = local_decl_idents | dbit
                         }
                     }
-                    if is_vert && saw_top_attr_kw && paren_depth == 0u32 && brace_depth == 0u32 && decl_name_count == 0u32 {
-                        let semi_p: u64 = compat_skip_ws_comments(raw, ie, n)
-                        if semi_p < n && raw[semi_p] == CC_SEMI {
+                    if is_vert && saw_top_attr_kw && paren_depth == 0u32 && brace_depth == 0u32 {
+                        let next_p: u64 = compat_skip_ws_comments(raw, ie, n)
+                        if next_p < n && (raw[next_p] == CC_SEMI || raw[next_p] == CC_COMMA) {
                             if compat_bytes_eq(id, "vaPosition") && cur_type_tag == 1u8 {
                                 decl_va_exact = decl_va_exact | (1u16 << 0u16)
                             } else if compat_bytes_eq(id, "vaUV0") && cur_type_tag == 2u8 {
@@ -1363,7 +1367,6 @@ priv fn compat_prescan(raw: [u8], stage: GlslStage, int_uv: bool) -> CompatPresc
                             }
                         }
                     }
-                    decl_name_count += 1u32
                 } else {
                     just_saw_type = false
                     if !compat_is_decl_qualifier(id) && !compat_is_interp_qual(id) && !compat_bytes_eq(id, "attribute") && !compat_bytes_eq(id, "in") && !compat_bytes_eq(id, "layout") {
@@ -1418,7 +1421,6 @@ priv fn compat_prescan(raw: [u8], stage: GlslStage, int_uv: bool) -> CompatPresc
                 in_init = false
                 cur_type_tag = 0u8
                 stmt_type_tag = 0u8
-                decl_name_count = 0u32
                 saw_top_attr_kw = false
             } else if c == CC_RBRACE {
                 if brace_depth > 0u32 {
@@ -1448,7 +1450,6 @@ priv fn compat_prescan(raw: [u8], stage: GlslStage, int_uv: bool) -> CompatPresc
                 in_init = false
                 cur_type_tag = 0u8
                 stmt_type_tag = 0u8
-                decl_name_count = 0u32
                 saw_top_attr_kw = false
             } else if c == CC_SEMI {
                 pending_brace_kind = 0u8
@@ -1459,7 +1460,6 @@ priv fn compat_prescan(raw: [u8], stage: GlslStage, int_uv: bool) -> CompatPresc
                 in_init = false
                 cur_type_tag = 0u8
                 stmt_type_tag = 0u8
-                decl_name_count = 0u32
                 saw_top_attr_kw = false
             } else if c == CC_EQ {
                 in_type_decl = false
@@ -1468,6 +1468,9 @@ priv fn compat_prescan(raw: [u8], stage: GlslStage, int_uv: bool) -> CompatPresc
                     in_init = true
                 }
             } else if c == CC_LBRACK {
+                if just_saw_type && paren_depth == 0u32 {
+                    stmt_type_tag = 0u8
+                }
                 in_type_decl = false
                 just_saw_type = false
             } else if c == CC_COMMA {
@@ -1750,11 +1753,24 @@ priv fn compat_process_define(
     let p: u64 = skip_hspace(raw, dir_end, ce)
     let name_end: u64 = scan_ident_end(raw, p, ce)
     let body_start: u64 = name_end
+    let macro_param_mask: u32 = 0u32
     // Function-like macro parameter lists have no whitespace between name and `(`.
     if body_start < ce && raw[body_start] == CC_LPAREN {
         let q: u64 = body_start + 1u64
         while q < ce && raw[q] != CC_RPAREN {
-            q += 1u64
+            if is_block_open_at(raw, q, ce) {
+                q = compat_skip_block_comment(raw, q, ce)
+            } else if is_line_comment_at(raw, q, ce) {
+                q = compat_skip_line_comment(raw, q, ce)
+            } else if raw[q] == CH_BSLASH && compat_skip_line_splice(raw, q, ce) > q {
+                q = compat_skip_line_splice(raw, q, ce)
+            } else if is_ident_start(raw[q]) {
+                let pe: u64 = scan_ident_end(raw, q, ce)
+                macro_param_mask = macro_param_mask | compat_tracked_decl_bit(raw[q..pe])
+                q = pe
+            } else {
+                q += 1u64
+            }
         }
         if q < ce {
             body_start = q + 1u64
@@ -1789,7 +1805,7 @@ priv fn compat_process_define(
     st.just_saw_type = false
     st.in_init = false
     st.stmt_type_tag = 0u8
-    st.cur_fn_local_mask = 0u32
+    st.cur_fn_local_mask = macro_param_mask
     st.prev_was_dot = false
     st.prev_was_interp = false
     st.saw_layout_location = false
@@ -2369,13 +2385,13 @@ priv fn compat_layout_has_location(raw: [u8], ident_end: u64, full_end: u64) -> 
 }
 
 /// Appends a reference to the global `chunkOffset` uniform into `st.body`, routing through
-/// `marrow_read_chunk_offset()` when a local variable or parameter in the current function
-/// shadows `chunkOffset` and the uniform is synthesized by `compat_build_decls`.
+/// `marrow_read_chunk_offset()` whenever a local variable, function parameter, or macro parameter
+/// shadows `chunkOffset` (for both synthesized and explicitly declared globals).
 priv fn compat_push_chunk_offset_ref(allow_layout: bool, mut st: CompatState) {
     st.need_chunk_offset = true
     let shadowed: bool = (st.cur_fn_local_mask & CD_CHUNK_OFFSET) != 0u32
         || (!allow_layout && (st.local_decl_mask & CD_CHUNK_OFFSET) != 0u32)
-    if (st.global_decl_mask & CD_CHUNK_OFFSET) == 0u32 && shadowed {
+    if shadowed {
         st.need_chunk_offset_reader = true
         st.body.push_str("marrow_read_chunk_offset()")
     } else {
@@ -2453,18 +2469,47 @@ priv fn compat_should_elide_vertex_attr(st: CompatState, var_id: [u8], ty_id: [u
         || (compat_bytes_eq(var_id, "vaNormal") && compat_bytes_eq(ty_id, "vec3") && (st.alias_attr_to_synth_mask & (1u16 << 4u16)) != 0u16)
 }
 
+/// Parsed declarator entry within a top-level vertex `in` or `attribute` declaration.
+@derive(Copy, Eq)
+priv struct CompatAttrDecl {
+    priv name_start: u64,
+    priv name_end: u64,
+    priv item_start: u64,
+    priv item_end: u64,
+    priv is_scalar: bool,
+}
+
+/// Appends the inline GLSL comment marking an elided vertex attribute `var_id`.
+priv fn compat_push_aliased_attr_comment(mut body: std.bytes.Bytes, var_id: [u8], loc: u32) {
+    body.push_byte(CH_SLASH)
+    body.push_byte(CH_STAR)
+    body.push_str(" marrow-compat: aliased ")
+    body.push_bytes(var_id)
+    body.push_str(" to canonical location ")
+    body.push_u64(loc.to_u64())
+    body.push_str(" ")
+    body.push_byte(CH_STAR)
+    body.push_byte(CH_SLASH)
+}
+
 /// Attempts to annotate a top-level vertex `attribute` or `in` declaration (starting right after
-/// the keyword at `ident_end`) with its canonical `layout(location = N)` qualifier, or elide a
-/// `va*` / float UV declaration aliased to a canonical synthesized attribute. When `elide_only`
-/// is `true`, returns `.None` without emitting anything unless the declaration is elided.
+/// the keyword at `ident_end`) with its canonical `layout(location = N)` qualifier, or elide any
+/// `va*` / float UV declarator aliased to a canonical synthesized attribute. Grouped declarations
+/// containing at least one decorated or elided declarator are split into individual `in`
+/// statements so each attribute gets its own location or elision comment. When `elide_only` is
+/// `true`, returns `.None` without emitting anything unless at least one declarator is elided,
+/// and preserves `raw[layout_start..layout_end]` on any kept declarators in a split group.
 priv fn compat_try_decorate_vertex_attr(
     raw: [u8],
     ident_end: u64,
     full_end: u64,
     elide_only: bool,
+    layout_start: u64,
+    layout_end: u64,
     mut st: CompatState,
 ) -> Option<u64> {
-    let q: u64 = compat_skip_ws_comments(raw, ident_end, full_end)
+    let qual_start: u64 = compat_skip_ws_comments(raw, ident_end, full_end)
+    let q: u64 = qual_start
     while q < full_end {
         let qe: u64 = scan_ident_end(raw, q, full_end)
         if qe == q {
@@ -2481,47 +2526,161 @@ priv fn compat_try_decorate_vertex_attr(
         return .None
     }
     let ty_id: [u8] = raw[q..ty_end]
-    let vs: u64 = compat_skip_ws_comments(raw, ty_end, full_end)
-    let ve: u64 = scan_ident_end(raw, vs, full_end)
-    if ve == vs {
+    let decls: Vec<CompatAttrDecl> = Vec.new<CompatAttrDecl>()
+    let cur: u64 = compat_skip_ws_comments(raw, ty_end, full_end)
+    let semi: u64 = full_end
+    while cur < full_end {
+        let ns: u64 = cur
+        let ne: u64 = scan_ident_end(raw, ns, full_end)
+        if ne == ns {
+            return .None
+        }
+        let after: u64 = compat_skip_ws_comments(raw, ne, full_end)
+        let is_scalar: bool = true
+        let item_end: u64 = ne
+        while after < full_end && raw[after] == CC_LBRACK {
+            is_scalar = false
+            let bdepth: u32 = 1u32
+            let bp: u64 = after + 1u64
+            while bp < full_end && bdepth > 0u32 {
+                if is_line_comment_at(raw, bp, full_end) {
+                    bp = compat_skip_line_comment(raw, bp, full_end)
+                } else if is_block_open_at(raw, bp, full_end) {
+                    bp = compat_skip_block_comment(raw, bp, full_end)
+                } else if raw[bp] == CC_DQUOTE || raw[bp] == CC_SQUOTE {
+                    bp = compat_skip_string(raw, bp, full_end)
+                } else if raw[bp] == CC_LBRACK {
+                    bdepth += 1u32
+                    bp += 1u64
+                } else if raw[bp] == CC_RBRACK {
+                    bdepth -= 1u32
+                    bp += 1u64
+                } else {
+                    bp += 1u64
+                }
+            }
+            if bdepth != 0u32 {
+                return .None
+            }
+            item_end = bp
+            after = compat_skip_ws_comments(raw, bp, full_end)
+        }
+        if after >= full_end {
+            return .None
+        }
+        decls.push(CompatAttrDecl {
+            name_start: ns,
+            name_end: ne,
+            item_start: ns,
+            item_end: item_end,
+            is_scalar: is_scalar,
+        })
+        if raw[after] == CC_SEMI {
+            semi = after
+            break
+        } else if raw[after] == CC_COMMA {
+            cur = compat_skip_ws_comments(raw, after + 1u64, full_end)
+        } else {
+            return .None
+        }
+    }
+    if semi >= full_end || decls.len() == 0u64 {
         return .None
     }
-    let semi: u64 = compat_skip_ws_comments(raw, ve, full_end)
-    if semi >= full_end || raw[semi] != CC_SEMI {
-        return .None
-    }
-    let var_id: [u8] = raw[vs..ve]
-    let loc: u32 = compat_vertex_attr_loc_in(st.slots, var_id)?
 
-    if compat_should_elide_vertex_attr(st, var_id, ty_id) {
-        st.body.push_byte(CH_SLASH)
-        st.body.push_byte(CH_STAR)
-        st.body.push_str(" marrow-compat: aliased ")
-        st.body.push_bytes(var_id)
-        st.body.push_str(" to canonical location ")
+    if decls.len() == 1u64 {
+        let d0: CompatAttrDecl = decls[0u64]
+        if !d0.is_scalar {
+            return .None
+        }
+        let var_id: [u8] = raw[d0.name_start..d0.name_end]
+        let loc: u32 = compat_vertex_attr_loc_in(st.slots, var_id)?
+        if compat_should_elide_vertex_attr(st, var_id, ty_id) {
+            compat_push_aliased_attr_comment(mut st.body, var_id, loc)
+            compat_reset_stmt_decl(mut st)
+            return .Some(semi + 1u64)
+        }
+        if elide_only {
+            return .None
+        }
+        st.body.push_str("layout(location = ")
         st.body.push_u64(loc.to_u64())
-        st.body.push_str(" ")
-        st.body.push_byte(CH_STAR)
-        st.body.push_byte(CH_SLASH)
-        compat_reset_stmt_decl(mut st)
-        return .Some(semi + 1u64)
+        st.body.push_str(") in")
+        st.saw_layout_location = false
+        return .Some(ident_end)
     }
-    if elide_only {
+
+    let any_elide: bool = false
+    let any_decorate: bool = false
+    let ci: u64 = 0u64
+    while ci < decls.len() {
+        let d: CompatAttrDecl = decls[ci]
+        if d.is_scalar {
+            let var_id: [u8] = raw[d.name_start..d.name_end]
+            if compat_vertex_attr_loc_in(st.slots, var_id) is .Some(_) {
+                if compat_should_elide_vertex_attr(st, var_id, ty_id) {
+                    any_elide = true
+                } else if !elide_only {
+                    any_decorate = true
+                }
+            }
+        }
+        ci += 1u64
+    }
+    if !any_elide && !any_decorate {
         return .None
     }
 
-    st.body.push_str("layout(location = ")
-    st.body.push_u64(loc.to_u64())
-    st.body.push_str(") in")
-    st.saw_layout_location = false
-    .Some(ident_end)
+    let qual_ty: [u8] = raw[qual_start..ty_end]
+    let ei: u64 = 0u64
+    while ei < decls.len() {
+        if ei > 0u64 {
+            st.body.push_byte(32u8)
+        }
+        let d: CompatAttrDecl = decls[ei]
+        let var_id: [u8] = raw[d.name_start..d.name_end]
+        let loc_opt: Option<u32> = if d.is_scalar {
+            compat_vertex_attr_loc_in(st.slots, var_id)
+        } else {
+            .None
+        }
+        let elided: bool = false
+        if loc_opt is .Some(loc) {
+            if compat_should_elide_vertex_attr(st, var_id, ty_id) {
+                compat_push_aliased_attr_comment(mut st.body, var_id, loc)
+                elided = true
+            } else if !elide_only {
+                st.body.push_str("layout(location = ")
+                st.body.push_u64(loc.to_u64())
+                st.body.push_str(") ")
+            }
+        }
+        if !elided {
+            if elide_only {
+                st.body.push_bytes(raw[layout_start..layout_end])
+                if layout_end > layout_start && !is_ws(raw[layout_end - 1u64]) {
+                    st.body.push_byte(32u8)
+                }
+            }
+            st.body.push_str("in ")
+            st.body.push_bytes(qual_ty)
+            st.body.push_byte(32u8)
+            st.body.push_bytes(raw[d.item_start..d.item_end])
+            st.body.push_byte(CC_SEMI)
+        }
+        ei += 1u64
+    }
+    compat_reset_stmt_decl(mut st)
+    .Some(semi + 1u64)
 }
 
-/// When a top-level vertex `layout(...)` clause immediately precedes a single-declarator `in` or
-/// `attribute` declaration that must be elided, elides both the `layout(...)` prefix and the
-/// declaration and returns the byte offset immediately after the trailing `;`.
+/// When a top-level vertex `layout(...)` clause immediately precedes an `in` or `attribute`
+/// declaration containing at least one declarator that must be elided, elides it (or splits a
+/// grouped declaration while preserving the `layout(...)` prefix on kept declarators) and returns
+/// the byte offset immediately after the trailing `;`.
 priv fn compat_try_elide_layout_vertex_attr(
     raw: [u8],
+    layout_start: u64,
     ident_end: u64,
     full_end: u64,
     mut st: CompatState,
@@ -2547,7 +2706,7 @@ priv fn compat_try_elide_layout_vertex_attr(
     if kw_end == q || (!compat_bytes_eq(raw[q..kw_end], "in") && !compat_bytes_eq(raw[q..kw_end], "attribute")) {
         return .None
     }
-    compat_try_decorate_vertex_attr(raw, kw_end, full_end, true, mut st)
+    compat_try_decorate_vertex_attr(raw, kw_end, full_end, true, layout_start, q, mut st)
 }
 
 /// Rewrites a single identifier token `raw[start..ident_end]` and returns the next byte offset.
@@ -2574,7 +2733,7 @@ priv fn compat_rewrite_ident(
 
     if allow_layout && compat_bytes_eq(id, "layout") {
         if st.stage is .Vertex && st.paren_depth == 0u32 && st.brace_depth == 0u32 && !st.is_fullscreen_pass {
-            if compat_try_elide_layout_vertex_attr(raw, ident_end, full_end, mut st) is .Some(next_p) {
+            if compat_try_elide_layout_vertex_attr(raw, start, ident_end, full_end, mut st) is .Some(next_p) {
                 return next_p
             }
         }
@@ -2704,7 +2863,7 @@ priv fn compat_rewrite_ident(
             if compat_bytes_eq(id, "attribute") || (allow_layout && compat_bytes_eq(id, "in")) {
                 let is_attr: bool = compat_bytes_eq(id, "attribute")
                 if allow_layout && st.paren_depth == 0u32 && st.brace_depth == 0u32 && !st.prev_was_interp && !st.saw_layout_location {
-                    if compat_try_decorate_vertex_attr(raw, ident_end, full_end, false, mut st) is .Some(np) {
+                    if compat_try_decorate_vertex_attr(raw, ident_end, full_end, false, 0u64, 0u64, mut st) is .Some(np) {
                         return np
                     }
                 }
@@ -3027,6 +3186,11 @@ priv fn compat_emit_tokens(
             let ie: u64 = scan_ident_end(raw, p, limit)
             let tok: [u8] = raw[p..ie]
             if allow_layout && !st.prev_was_dot && st.member_block_depth == 0u32 {
+                if st.brace_depth > 0u32 && st.paren_depth == 0u32 && compat_bytes_eq(tok, "for") {
+                    st.for_header_state = 1u8
+                } else if st.for_header_state == 1u8 {
+                    st.for_header_state = 0u8
+                }
                 if st.paren_depth == 0u32 && compat_bytes_eq(tok, "struct") {
                     st.pending_brace_kind = 1u8
                 } else if st.paren_depth == 0u32 && st.brace_depth == 0u32
@@ -3073,17 +3237,31 @@ priv fn compat_emit_tokens(
             st.prev_was_dot = false
             st.prev_was_interp = false
             st.just_saw_type = false
+            if allow_layout && st.for_header_state == 1u8 {
+                st.for_header_state = 0u8
+            }
             at_line_start = false
         } else {
             let c: u8 = raw[p]
             compat_mark_code(mut st)
             st.body.push_byte(c)
+            if allow_layout && c != CC_LPAREN && st.for_header_state == 1u8 {
+                st.for_header_state = 0u8
+            }
             if c == CC_LPAREN {
                 if st.just_saw_type && st.paren_depth == 0u32 {
                     st.stmt_type_tag = 0u8
                 }
                 if st.pending_brace_kind == 1u8 && st.paren_depth == 0u32 {
                     st.pending_brace_kind = 0u8
+                }
+                if allow_layout && st.for_header_state == 1u8 {
+                    if st.paren_depth == 0u32 {
+                        st.for_header_state = 2u8
+                        st.for_saved_mask = st.cur_fn_local_mask
+                    } else {
+                        st.for_header_state = 0u8
+                    }
                 }
                 st.paren_depth += 1u32
                 st.in_type_decl = false
@@ -3092,6 +3270,14 @@ priv fn compat_emit_tokens(
                 st.paren_depth -= 1u32
                 st.in_type_decl = false
                 st.just_saw_type = false
+                if allow_layout && st.for_header_state == 2u8 && st.paren_depth == 0u32 {
+                    st.for_header_state = 0u8
+                    let next_b: u64 = compat_skip_ws_comments(raw, p + 1u64, limit)
+                    if next_b < limit && raw[next_b] == CC_LBRACE {
+                        st.has_pending_block_mask = true
+                        st.pending_block_mask = st.for_saved_mask
+                    }
+                }
                 while st.wrap_close_depths.len() > 0u64 {
                     let top_idx: u64 = st.wrap_close_depths.len() - 1u64
                     if st.wrap_close_depths[top_idx] == st.paren_depth {
@@ -3102,6 +3288,19 @@ priv fn compat_emit_tokens(
                     }
                 }
             } else if c == CC_LBRACE {
+                if allow_layout {
+                    // At brace_depth 0, retain function parameters for the function body and save 0 to clear them on exit.
+                    let save_mask: u32 = if st.brace_depth == 0u32 {
+                        0u32
+                    } else if st.has_pending_block_mask {
+                        st.pending_block_mask
+                    } else {
+                        st.cur_fn_local_mask
+                    }
+                    st.has_pending_block_mask = false
+                    st.for_header_state = 0u8
+                    st.local_scope_masks.push(save_mask)
+                }
                 st.brace_depth += 1u32
                 if allow_layout && st.member_block_depth == 0u32 && st.pending_brace_kind != 0u8 {
                     st.member_block_depth = st.brace_depth
@@ -3115,14 +3314,27 @@ priv fn compat_emit_tokens(
                 if st.member_block_depth != 0u32 && st.brace_depth < st.member_block_depth {
                     st.member_block_depth = 0u32
                 }
-                if st.brace_depth == 0u32 && st.paren_depth == 0u32 {
-                    st.cur_fn_local_mask = 0u32
+                if allow_layout {
+                    if st.local_scope_masks.len() > 0u64 {
+                        st.cur_fn_local_mask = st.local_scope_masks.pop() catch { NotFound => 0u32 }
+                    } else {
+                        st.cur_fn_local_mask = 0u32
+                    }
+                    if st.brace_depth == 0u32 && st.paren_depth == 0u32 {
+                        st.cur_fn_local_mask = 0u32
+                    }
+                    st.has_pending_block_mask = false
+                    st.for_header_state = 0u8
                 }
                 st.in_uniform_decl = false
                 compat_reset_stmt_decl(mut st)
             } else if c == CC_SEMI {
-                if st.brace_depth == 0u32 && st.paren_depth == 0u32 {
+                if allow_layout && st.brace_depth == 0u32 && st.paren_depth == 0u32 {
                     st.cur_fn_local_mask = 0u32
+                }
+                if allow_layout && st.paren_depth == 0u32 {
+                    st.has_pending_block_mask = false
+                    st.for_header_state = 0u8
                 }
                 st.in_uniform_decl = false
                 compat_reset_stmt_decl(mut st)
@@ -3133,6 +3345,9 @@ priv fn compat_emit_tokens(
                     st.in_init = true
                 }
             } else if c == CC_LBRACK {
+                if st.just_saw_type && st.paren_depth == 0u32 {
+                    st.stmt_type_tag = 0u8
+                }
                 st.in_type_decl = false
                 st.just_saw_type = false
             } else if c == CC_COMMA {
@@ -3292,6 +3507,8 @@ priv fn compat_build_decls(st: CompatState) -> std.bytes.Bytes {
         if st.need_chunk_offset_reader {
             d.push_str("vec3 marrow_read_chunk_offset() { return chunkOffset; }\n")
         }
+    } else if st.need_chunk_offset_reader {
+        d.push_str("vec3 marrow_read_chunk_offset();\n")
     }
 
     if st.need_mvp {
@@ -3399,6 +3616,11 @@ pub fn upgrade_to_core_with_layout(
         in_init: false,
         stmt_type_tag: 0u8,
         cur_fn_local_mask: 0u32,
+        local_scope_masks: Vec.new<u32>(),
+        for_header_state: 0u8,
+        for_saved_mask: 0u32,
+        has_pending_block_mask: false,
+        pending_block_mask: 0u32,
         wrap_close_depths: Vec.new<u32>(),
         prev_was_dot: false,
         prev_was_interp: false,
@@ -3469,6 +3691,12 @@ pub fn upgrade_to_core_with_layout(
         out.push_bytes(decl_view)
     }
     out.push_bytes(body_view[ins..body_view.len()])
+    if st.need_chunk_offset_reader && (st.global_decl_mask & CD_CHUNK_OFFSET) != 0u32 {
+        if out.len() > 0u64 && out.byte(out.len() - 1u64) != CC_LF {
+            out.push_byte(CC_LF)
+        }
+        out.push_str("vec3 marrow_read_chunk_offset() { return chunkOffset; }\n")
+    }
 
     let changed: bool = !compat_slices_eq(out.view_of(), orig_raw)
     let source: str = bytes_buf_to_str(out)
