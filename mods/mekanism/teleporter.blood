@@ -1435,3 +1435,251 @@ pub fn EntangloporterNetwork.decode_mtlv(raw: [u8]) -> Option<EntangloporterNetw
     }
     .Some(out)
 }
+
+
+/// Upstream Mekanism 10.7.19 base teleport cost in FE (`1,000 J / 2.5 = 400 FE`).
+pub const TELEPORT_BASE_COST_FE: i64 = 400i64
+
+/// Upstream Mekanism 10.7.19 per-block teleport cost in FE (`10 J / 2.5 = 4 FE`).
+pub const TELEPORT_DIST_COST_FE: i64 = 4i64
+
+/// Upstream Mekanism 10.7.19 cross-dimension teleport penalty in Joules (`10,000 J`).
+pub const TELEPORT_CROSS_DIM_PENALTY_J: i64 = 10_000i64
+
+/// Upstream Mekanism 10.7.19 cross-dimension teleport penalty in FE (`10,000 J / 2.5 = 4,000 FE`).
+pub const TELEPORT_CROSS_DIM_PENALTY_FE: i64 = 4_000i64
+
+/// Upstream Mekanism 10.7.19 Portable Teleporter capacity in FE (`1,000,000 J / 2.5 = 400,000 FE`).
+pub const PORTABLE_TELEPORTER_CAP_FE: i64 = 400_000i64
+
+/// Computes the upstream Mekanism 10.7.19 FE teleport cost (`400 + 4 * dist FE`, plus `4,000 FE`
+/// when `same_dim` is `false`), clamped against overflow to `TELEPORT_MAX_COST`.
+pub fn calc_teleport_cost_fe(same_dim: bool, dist: i64) -> i64 {
+    let d: i64 = if dist < 0i64 { 0i64 } else { dist }
+    let dist_fe: i64 = prim.sat_mul_i64(d, TELEPORT_DIST_COST_FE)
+    let base: i64 = prim.sat_add_i64(TELEPORT_BASE_COST_FE, dist_fe)
+    let total: i64 = if same_dim { base } else { prim.sat_add_i64(base, TELEPORT_CROSS_DIM_PENALTY_FE) }
+    if total > TELEPORT_MAX_COST { TELEPORT_MAX_COST } else { total }
+}
+
+/// Teleports `player_id` live using `PortableTeleporter.teleport` and `marrow.World.player_teleport`.
+/// Refunds `pt.energy` atomically if the host rejects `player_teleport`.
+pub fn PortableTeleporter.teleport_player(
+    mut pt: PortableTeleporter,
+    reg: TeleporterRegistry,
+    player_id: u32,
+    src_dim: i32,
+    src_x: i32,
+    src_y: i32,
+    src_z: i32,
+    yaw: f32,
+    pitch: f32,
+) -> Option<TeleporterPad> needs { marrow.World } {
+    let before_e: i64 = pt.energy
+    let .Some(dst) = PortableTeleporter.teleport(mut pt, reg, src_dim, src_x, src_y, src_z) else {
+        return .None
+    }
+    let pos: marrow.Vec3d = marrow.Vec3d {
+        x: dst.x.to_f64() + 0.5f64,
+        y: dst.y.to_f64() + 1.0f64,
+        z: dst.z.to_f64() + 0.5f64,
+    }
+    if !marrow.World.player_teleport(player_id, dst.dim, pos, yaw, pitch) {
+        pt.energy = before_e
+        return .None
+    }
+    .Some(dst)
+}
+
+/// Triggers a fixed Teleporter and moves `player_id` live via `marrow.World.player_teleport`.
+/// Refunds `energy` if the host rejects the teleport.
+pub fn trigger_teleporter_player(
+    reg: TeleporterRegistry,
+    player_id: u32,
+    src_id: u64,
+    freq: TeleporterFreqKey,
+    viewer_hi: u64,
+    viewer_lo: u64,
+    src_frame_ok: bool,
+    src_dim: i32,
+    src_x: i32,
+    src_y: i32,
+    src_z: i32,
+    yaw: f32,
+    pitch: f32,
+    mut energy: i64,
+) -> (TeleporterStatus, Option<TeleporterPad>) needs { marrow.World } {
+    let before_e: i64 = energy
+    let (st, pad_opt): (TeleporterStatus, Option<TeleporterPad>) = trigger_teleporter(
+        reg,
+        src_id,
+        freq,
+        viewer_hi,
+        viewer_lo,
+        src_frame_ok,
+        src_dim,
+        src_x,
+        src_y,
+        src_z,
+        mut energy,
+    )
+    let .Some(dst) = pad_opt else {
+        return (st, .None)
+    }
+    let pos: marrow.Vec3d = marrow.Vec3d {
+        x: dst.x.to_f64() + 0.5f64,
+        y: dst.y.to_f64() + 1.0f64,
+        z: dst.z.to_f64() + 0.5f64,
+    }
+    if !marrow.World.player_teleport(player_id, dst.dim, pos, yaw, pitch) {
+        energy = before_e
+        return (.NoLink, .None)
+    }
+    (.Ready, .Some(dst))
+}
+
+/// Encodes `pt` (owner UUID, energy, cap, and bound frequency) into tagged `MTLV` bytes.
+pub fn PortableTeleporter.encode_mtlv(pt: PortableTeleporter) -> Vec<u8> {
+    let w: save.SaveWriter = save.SaveWriter.with_capacity(TP_FREQ_BOOK_MTLV_VER, 96u64)
+    save.SaveWriter.put_u64(mut w, 1u16, pt.owner_hi)
+    save.SaveWriter.put_u64(mut w, 2u16, pt.owner_lo)
+    save.SaveWriter.put_i64(mut w, 3u16, pt.energy)
+    save.SaveWriter.put_i64(mut w, 4u16, pt.energy_cap)
+    save.SaveWriter.put_u64(mut w, 5u16, pt.freq.name_hash)
+    save.SaveWriter.put_u64(mut w, 6u16, pt.freq.owner_hi)
+    save.SaveWriter.put_u64(mut w, 7u16, pt.freq.owner_lo)
+    save.SaveWriter.put_bool(mut w, 8u16, pt.freq.is_public)
+    save.SaveWriter.finish(move w)
+}
+
+/// Decodes a `PortableTeleporter` from tagged `MTLV` bytes.
+pub fn PortableTeleporter.decode_mtlv(raw: [u8]) -> Option<PortableTeleporter> {
+    let .Some(r) = save.SaveReader.open(raw) else {
+        return .None
+    }
+    let ohi: u64 = save.SaveReader.get_optional_u64(r, 1u16) ?? 0u64
+    let olo: u64 = save.SaveReader.get_optional_u64(r, 2u16) ?? 0u64
+    let cap: i64 = save.SaveReader.get_optional_i64(r, 4u16) ?? PORTABLE_TELEPORTER_CAP
+    if cap <= 0i64 {
+        return .None
+    }
+    let en_raw: i64 = save.SaveReader.get_optional_i64(r, 3u16) ?? 0i64
+    let pt: PortableTeleporter = PortableTeleporter.new(ohi, olo)
+    pt.energy_cap = cap
+    pt.energy = if en_raw < 0i64 { 0i64 } else if en_raw > cap { cap } else { en_raw }
+    let fk: TeleporterFreqKey = TeleporterFreqKey.canonical(TeleporterFreqKey {
+        name_hash: save.SaveReader.get_optional_u64(r, 5u16) ?? 0u64
+        owner_hi: save.SaveReader.get_optional_u64(r, 6u16) ?? 0u64
+        owner_lo: save.SaveReader.get_optional_u64(r, 7u16) ?? 0u64
+        is_public: save.SaveReader.get_optional_bool(r, 8u16) ?? true
+    })
+    pt.freq = fk
+    .Some(pt)
+}
+
+/// Inserts heat (`delta_mk > 0`) into the shared Quantum Entangloporter channel for `key`.
+/// Returns accepted milli-Kelvin added.
+pub fn EntangloporterNetwork.insert_heat(
+    mut net_q: EntangloporterNetwork,
+    key: TeleporterFreqKey,
+    delta_mk: i64,
+) -> i64 {
+    if delta_mk <= 0i64 {
+        return 0i64
+    }
+    let idx: u64 = EntangloporterNetwork.get_or_create(mut net_q, key)
+    let cur: i64 = net_q.channels[idx].heat_mk
+    let next: i64 = prim.sat_add_i64(cur, delta_mk)
+    let capped: i64 = if next > 1_000_000_000i64 { 1_000_000_000i64 } else { next }
+    let added: i64 = if capped > cur { capped - cur } else { 0i64 }
+    net_q.channels[idx].heat_mk = cur + added
+    added
+}
+
+/// Extracts up to `max_mk` heat above `thermo.TEMP_AMBIENT_MK` from the channel for `key`.
+pub fn EntangloporterNetwork.extract_heat(
+    mut net_q: EntangloporterNetwork,
+    key: TeleporterFreqKey,
+    max_mk: i64,
+) -> i64 {
+    if max_mk <= 0i64 {
+        return 0i64
+    }
+    let .Some(idx) = EntangloporterNetwork.find(net_q, key) else {
+        return 0i64
+    }
+    let cur: i64 = net_q.channels[idx].heat_mk
+    if cur <= thermo.TEMP_AMBIENT_MK {
+        return 0i64
+    }
+    let avail: i64 = cur - thermo.TEMP_AMBIENT_MK
+    let take: i64 = if max_mk < avail { max_mk } else { avail }
+    net_q.channels[idx].heat_mk = cur - take
+    take
+}
+
+/// Encodes an `EntangloporterNode` (frequency binding, 5x6 face modes, auto-eject flags, redstone)
+/// into tagged `MTLV` bytes.
+pub fn EntangloporterNode.encode_mtlv(node: EntangloporterNode) -> Vec<u8> {
+    let w: save.SaveWriter = save.SaveWriter.with_capacity(ENTANGLE_MTLV_VER, 128u64)
+    save.SaveWriter.put_bool(mut w, 1u16, node.has_freq)
+    save.SaveWriter.put_u64(mut w, 2u16, node.freq.name_hash)
+    save.SaveWriter.put_u64(mut w, 3u16, node.freq.owner_hi)
+    save.SaveWriter.put_u64(mut w, 4u16, node.freq.owner_lo)
+    save.SaveWriter.put_bool(mut w, 5u16, node.freq.is_public)
+    save.SaveWriter.put_u8(mut w, 6u16, node.redstone_mode)
+    let flat_modes: [u8; 30] = [0u8; 30]
+    let ae_mask: u8 = 0u8
+    let d: u64 = 0u64
+    while d < ENTANGLE_DOMAIN_COUNT {
+        if node.auto_eject[d] {
+            ae_mask = ae_mask | (1u8 << d.to_u8())
+        }
+        let f: u64 = 0u64
+        while f < 6u64 {
+            flat_modes[d * 6u64 + f] = node.face_modes[d][f]
+            f += 1u64
+        }
+        d += 1u64
+    }
+    save.SaveWriter.put_u8(mut w, 7u16, ae_mask)
+    save.SaveWriter.put_bytes(mut w, 8u16, flat_modes)
+    save.SaveWriter.finish(move w)
+}
+
+/// Decodes an `EntangloporterNode` from tagged `MTLV` bytes.
+pub fn EntangloporterNode.decode_mtlv(raw: [u8]) -> Option<EntangloporterNode> {
+    let .Some(r) = save.SaveReader.open(raw) else {
+        return .None
+    }
+    let out: EntangloporterNode = EntangloporterNode.new()
+    out.has_freq = save.SaveReader.get_optional_bool(r, 1u16) ?? false
+    out.freq = TeleporterFreqKey.canonical(TeleporterFreqKey {
+        name_hash: save.SaveReader.get_optional_u64(r, 2u16) ?? 0u64
+        owner_hi: save.SaveReader.get_optional_u64(r, 3u16) ?? 0u64
+        owner_lo: save.SaveReader.get_optional_u64(r, 4u16) ?? 0u64
+        is_public: save.SaveReader.get_optional_bool(r, 5u16) ?? true
+    })
+    out.redstone_mode = save.SaveReader.get_optional_u8(r, 6u16) ?? world_pool.REDSTONE_IGNORE
+    let ae_mask: u8 = save.SaveReader.get_optional_u8(r, 7u16) ?? 0u8
+    let d: u64 = 0u64
+    while d < ENTANGLE_DOMAIN_COUNT {
+        out.auto_eject[d] = ((ae_mask >> d.to_u8()) & 1u8) != 0u8
+        d += 1u64
+    }
+    if save.SaveReader.get_optional_bytes(r, 8u16) is .Some(fm) {
+        if fm.len() != 30u64 {
+            return .None
+        }
+        d = 0u64
+        while d < ENTANGLE_DOMAIN_COUNT {
+            let f: u64 = 0u64
+            while f < 6u64 {
+                out.face_modes[d][f] = fm[d * 6u64 + f]
+                f += 1u64
+            }
+            d += 1u64
+        }
+    }
+    .Some(out)
+}

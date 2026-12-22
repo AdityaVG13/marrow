@@ -95,13 +95,13 @@ pub fn mekatool_module_max_installed(mod_id: u8) -> u8 {
     if mod_id == ENERGY_UNIT {
         MEKATOOL_MAX_ENERGY_UNITS
     } else if mod_id == EXCAVATION_ESCALATION || mod_id == ATTACK_AMPLIFICATION
-        || mod_id == VEIN_MINING || mod_id == BLASTING
+        || mod_id == VEIN_MINING || mod_id == BLASTING || mod_id == FARMING
     {
         4u8
     } else if mod_id == FORTUNE {
         3u8
     } else if mod_id == SILK_TOUCH || mod_id == TELEPORTATION || mod_id == SHEARING
-        || mod_id == FARMING || mod_id == COLOR_MODULATION
+        || mod_id == COLOR_MODULATION
     {
         1u8
     } else {
@@ -253,6 +253,9 @@ pub fn MekaToolState.remove_module(mut t: MekaToolState, mod_id: u8, count: u8) 
     t.modules[idx] = next
     if next == 0u8 {
         t.enabled_mask = t.enabled_mask & (~mt_mod_bit(mod_id))
+        if mod_id == VEIN_MINING {
+            t.enabled_mask = t.enabled_mask & (~MEKATOOL_FLAG_EXTENDED_VEIN)
+        }
     }
     if mod_id == EXCAVATION_ESCALATION && t.mode_excavation > next {
         t.mode_excavation = next
@@ -1747,7 +1750,17 @@ pub fn configurator_use_on_block(
     // ConfigItems..ConfigHeat modes.
     let mask: u8 = ConfiguratorMode.domain_mask(cfg.mode)
     if bk == .Transmitter && pu < st.transmitters.node_kind.len() {
+        let is_div: bool = (st.transmitters.node_flags[pu] & TX_FLAG_DIVERSION) != 0u8
         let is_log: bool = tx_kind_from_u8(st.transmitters.node_kind[pu]) == .Some(.LogisticalTransporter)
+        if sneaking && is_div {
+            let next_div: u8 = TransmitterGrid.cycle_diversion_face_mode(mut st.transmitters, payload, face)
+            res.new_face_mode = next_div
+            res.new_color = st.transmitters.node_color[pu]
+            cfg.energy -= CONFIGURATOR_CONFIG_COST
+            res.changed = true
+            res.energy_used = CONFIGURATOR_CONFIG_COST
+            return res
+        }
         if !sneaking && is_log {
             let next_c: u8 = if paint_color <= TRANSIT_COLOR_MAX {
                 paint_color
@@ -2023,4 +2036,1756 @@ pub fn gauge_dropper_interact_machine(
             r
         },
     }
+}
+
+
+// ---------------------------------------------------------------------------
+// MekaTool extended mechanics: Blasting AoE, Extended Vein, Farming, Shearing
+// ---------------------------------------------------------------------------
+
+/// Bit in `MekaToolState.enabled_mask` toggling Extended Vein Mining (mines any connected block).
+pub const MEKATOOL_FLAG_EXTENDED_VEIN: u16 = 1u16 << 11u16
+
+/// Default maximum Chebyshev radius for Extended Vein Mining (`6` blocks).
+pub const MEKATOOL_EXTENDED_VEIN_RADIUS: i32 = 6i32
+
+/// Energy cost in Joules per block modified by the MekaTool Farming module (`50 J`).
+pub const MEKATOOL_FARMING_COST_PER_BLOCK: i64 = 50i64
+
+/// Energy cost in Joules per target sheared or carved by the MekaTool Shearing module (`100 J`).
+pub const MEKATOOL_SHEARING_COST: i64 = 100i64
+
+/// Returns `true` when `VEIN_MINING` is enabled and Extended Vein mode is active on `t`.
+pub fn MekaToolState.is_extended_vein(t: MekaToolState) -> bool {
+    MekaToolState.is_enabled(t, VEIN_MINING) && (t.enabled_mask & MEKATOOL_FLAG_EXTENDED_VEIN) != 0u16
+}
+
+/// Enables or disables Extended Vein Mining mode on `t`.
+/// Returns `false` when `enabled` is `true` and `VEIN_MINING` is not installed/enabled.
+pub fn MekaToolState.set_extended_vein(mut t: MekaToolState, enabled: bool) -> bool {
+    if enabled && !MekaToolState.is_enabled(t, VEIN_MINING) {
+        return false
+    }
+    if enabled {
+        t.enabled_mask = t.enabled_mask | MEKATOOL_FLAG_EXTENDED_VEIN
+    } else {
+        t.enabled_mask = t.enabled_mask & (~MEKATOOL_FLAG_EXTENDED_VEIN)
+    }
+    true
+}
+
+/// Returns the active Farming AoE radius (`0` when disabled/uninstalled, else `0..=4` -> `1x1..9x9`).
+/// When `FARMING` is enabled at level `1..=4`, radius equals `level` (`3x3..9x9`).
+pub fn MekaToolState.farming_radius(t: MekaToolState) -> u8 {
+    if !MekaToolState.is_enabled(t, FARMING) {
+        return 0u8
+    }
+    mt_min_u8(t.modules[FARMING.to_u64()], 4u8)
+}
+
+/// Collects up to `max_blocks` (capped at `MEKATOOL_MAX_VEIN_BLOCKS`) 26-connected non-air blocks
+/// of any block state within Chebyshev distance `max_radius` of `(origin_x, origin_y, origin_z)`.
+pub fn mekatool_collect_extended_vein(
+    dim: i32,
+    origin_x: i32,
+    origin_y: i32,
+    origin_z: i32,
+    max_blocks: u32,
+    max_radius: i32,
+) -> Vec<(i32, i32, i32)> needs { marrow.WorldRead } {
+    let out: Vec<(i32, i32, i32)> = Vec.new<(i32, i32, i32)>()
+    if max_blocks == 0u32 || max_radius < 0i32 {
+        return out
+    }
+    let cap: u64 = if max_blocks > MEKATOOL_MAX_VEIN_BLOCKS {
+        MEKATOOL_MAX_VEIN_BLOCKS.to_u64()
+    } else {
+        max_blocks.to_u64()
+    }
+    if marrow.WorldRead.get_block(dim, origin_x, origin_y, origin_z) == 0u32 {
+        return out
+    }
+    let visited: Vec<u64> = Vec.with_capacity<u64>(cap)
+    visited.push(prim.BlockPos.new(origin_x, origin_y, origin_z).pack_u64())
+    out.push((origin_x, origin_y, origin_z))
+    let head: u64 = 0u64
+    while head < out.len() && out.len() < cap {
+        let (cx, cy, cz): (i32, i32, i32) = out[head]
+        head += 1u64
+        let dy: i32 = -1i32
+        while dy <= 1i32 && out.len() < cap {
+            let dz: i32 = -1i32
+            while dz <= 1i32 && out.len() < cap {
+                let dx: i32 = -1i32
+                while dx <= 1i32 && out.len() < cap {
+                    if !(dx == 0i32 && dy == 0i32 && dz == 0i32) {
+                        let nx: i32 = cx + dx
+                        let ny: i32 = cy + dy
+                        let nz: i32 = cz + dz
+                        let adx: i32 = if nx >= origin_x { nx - origin_x } else { origin_x - nx }
+                        let ady: i32 = if ny >= origin_y { ny - origin_y } else { origin_y - ny }
+                        let adz: i32 = if nz >= origin_z { nz - origin_z } else { origin_z - nz }
+                        if adx <= max_radius && ady <= max_radius && adz <= max_radius {
+                            let nk: u64 = prim.BlockPos.new(nx, ny, nz).pack_u64()
+                            if !mt_vec_contains_u64(visited.view_of(), nk)
+                                && marrow.WorldRead.get_block(dim, nx, ny, nz) != 0u32
+                            {
+                                visited.push(nk)
+                                out.push((nx, ny, nz))
+                            }
+                        }
+                    }
+                    dx += 1i32
+                }
+                dz += 1i32
+            }
+            dy += 1i32
+        }
+    }
+    out
+}
+
+/// Collects all non-air blocks in the `(2 * radius + 1) x (2 * radius + 1)` plane perpendicular
+/// to `face` (`0..=5`: `DOWN`/`UP` -> XZ, `NORTH`/`SOUTH` -> XY, `WEST`/`EAST` -> YZ) centered at
+/// `(origin_x, origin_y, origin_z)`. Radius is clamped to `0..=4` (`1x1..9x9`).
+pub fn mekatool_collect_blast_plane(
+    dim: i32,
+    origin_x: i32,
+    origin_y: i32,
+    origin_z: i32,
+    face: u8,
+    radius: u8,
+) -> Vec<(i32, i32, i32)> needs { marrow.WorldRead } {
+    let out: Vec<(i32, i32, i32)> = Vec.new<(i32, i32, i32)>()
+    let r: i32 = mt_min_u8(radius, 4u8).to_i32()
+    if marrow.WorldRead.get_block(dim, origin_x, origin_y, origin_z) == 0u32 {
+        return out
+    }
+    let a: i32 = -r
+    while a <= r {
+        let b: i32 = -r
+        while b <= r {
+            let (bx, by, bz): (i32, i32, i32) = if face == world_pool.FACE_DOWN || face == world_pool.FACE_UP {
+                (origin_x + a, origin_y, origin_z + b)
+            } else if face == world_pool.FACE_NORTH || face == world_pool.FACE_SOUTH {
+                (origin_x + a, origin_y + b, origin_z)
+            } else {
+                (origin_x, origin_y + b, origin_z + a)
+            }
+            if marrow.WorldRead.get_block(dim, bx, by, bz) != 0u32 {
+                out.push((bx, by, bz))
+            }
+            b += 1i32
+        }
+        a += 1i32
+    }
+    out
+}
+
+/// Executes a live harvest at `(dim, x, y, z)` on `face`, supporting `Blasting` AoE (`3x3..9x9`),
+/// `ExtendedVeinMining` (any connected block), `VeinMining` (matching block), and single-block break.
+pub fn mekatool_execute_vein_mine_ex(
+    mut t: MekaToolState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    face: u8,
+) -> (MekaToolMineResult, Vec<(i32, i32, i32)>) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let blast_r: u8 = MekaToolState.blast_radius(t)
+    let coords: Vec<(i32, i32, i32)> = if blast_r > 0u8 {
+        mekatool_collect_blast_plane(dim, x, y, z, face, blast_r)
+    } else if MekaToolState.is_extended_vein(t) {
+        mekatool_collect_extended_vein(dim, x, y, z, MekaToolState.vein_limit(t), MEKATOOL_EXTENDED_VEIN_RADIUS)
+    } else {
+        let limit: u32 = MekaToolState.vein_limit(t)
+        mekatool_collect_vein(dim, x, y, z, if limit > 0u32 { limit } else { 1u32 })
+    }
+    if coords.len() == 0u64 {
+        return (MekaToolState.execute_mine(mut t, 0u32), coords)
+    }
+    let res: MekaToolMineResult = MekaToolState.execute_mine(mut t, coords.len().to_u32())
+    if res.mined_count == 0u32 {
+        coords.clear()
+        return (res, coords)
+    }
+    let i: u64 = 0u64
+    while i < coords.len() {
+        let (bx, by, bz): (i32, i32, i32) = coords[i]
+        marrow.WorldWrite.set_block(dim, bx, by, bz, 0u32)
+        marrow.WorldWrite.mark_section_dirty(
+            dim,
+            prim.floor_div_i32(bx, 16i32),
+            prim.floor_div_i32(by, 16i32),
+            prim.floor_div_i32(bz, 16i32),
+        )
+        i += 1u64
+    }
+    (res, coords)
+}
+
+/// Farming action performed by the MekaTool `FARMING` module.
+@derive(Copy, Eq)
+pub enum FarmingActionKind {
+    /// Till dirt or grass into farmland (`0`).
+    Till
+    /// Strip bark from logs or wood (`1`).
+    Strip
+    /// Flatten dirt or grass into dirt path (`2`).
+    Flatten
+    /// Harvest mature crops in AoE (`3`).
+    HarvestCrop
+}
+
+/// Applies a MekaTool `FARMING` AoE operation across `(2 * radius + 1) x (2 * radius + 1)` centered
+/// at `(ox, oy, oz)`, replacing `target_state` with `replacement_state` when powered.
+/// Returns `(blocks_changed, energy_used)`.
+pub fn mekatool_execute_farming(
+    mut t: MekaToolState,
+    dim: i32,
+    ox: i32,
+    oy: i32,
+    oz: i32,
+    action: FarmingActionKind,
+    target_state: u32,
+    replacement_state: u32,
+) -> (u32, i64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let _act: FarmingActionKind = action
+    if !MekaToolState.is_enabled(t, FARMING) || target_state == 0u32 {
+        return (0u32, 0i64)
+    }
+    let r: i32 = MekaToolState.farming_radius(t).to_i32()
+    let changed: u32 = 0u32
+    let used: i64 = 0i64
+    let dz: i32 = -r
+    while dz <= r {
+        let dx: i32 = -r
+        while dx <= r {
+            let bx: i32 = ox + dx
+            let bz: i32 = oz + dz
+            if marrow.WorldRead.get_block(dim, bx, oy, bz) == target_state {
+                if MekaToolState.consume_energy(mut t, MEKATOOL_FARMING_COST_PER_BLOCK) {
+                    marrow.WorldWrite.set_block(dim, bx, oy, bz, replacement_state)
+                    marrow.WorldWrite.mark_section_dirty(
+                        dim,
+                        prim.floor_div_i32(bx, 16i32),
+                        prim.floor_div_i32(oy, 16i32),
+                        prim.floor_div_i32(bz, 16i32),
+                    )
+                    changed += 1u32
+                    used += MEKATOOL_FARMING_COST_PER_BLOCK
+                } else {
+                    return (changed, used)
+                }
+            }
+            dx += 1i32
+        }
+        dz += 1i32
+    }
+    (changed, used)
+}
+
+/// Target kind accepted by the MekaTool `SHEARING` module.
+@derive(Copy, Eq)
+pub enum ShearTargetKind {
+    /// Shear wool from a sheep (`0`).
+    Sheep
+    /// Shear mushrooms from a mooshroom (`1`).
+    Mooshroom
+    /// Shear pumpkin from a snow golem (`2`).
+    SnowGolem
+    /// Shear honeycomb from a beehive (`3`).
+    Beehive
+    /// Carve a pumpkin block in-world (`4`).
+    Pumpkin
+}
+
+/// Executes a MekaTool `SHEARING` action, deducting `MEKATOOL_SHEARING_COST` and replacing
+/// `(dim, x, y, z)` with `carved_state` for `.Pumpkin` when `carved_state != 0`.
+/// Returns `(succeeded, energy_used)`.
+pub fn mekatool_execute_shearing(
+    mut t: MekaToolState,
+    target: ShearTargetKind,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    carved_state: u32,
+) -> (bool, i64) needs { marrow.WorldWrite } {
+    if !MekaToolState.is_enabled(t, SHEARING) {
+        return (false, 0i64)
+    }
+    if !MekaToolState.consume_energy(mut t, MEKATOOL_SHEARING_COST) {
+        return (false, 0i64)
+    }
+    if (target is .Pumpkin) && carved_state != 0u32 {
+        marrow.WorldWrite.set_block(dim, x, y, z, carved_state)
+        marrow.WorldWrite.mark_section_dirty(
+            dim,
+            prim.floor_div_i32(x, 16i32),
+            prim.floor_div_i32(y, 16i32),
+            prim.floor_div_i32(z, 16i32),
+        )
+    }
+    (true, MEKATOOL_SHEARING_COST)
+}
+
+// ---------------------------------------------------------------------------
+// Configurator & Gauge Dropper helpers + CardboardBox MCP1 & generic block wrap
+// ---------------------------------------------------------------------------
+
+/// Charges `cfg` by up to `amount` FE, returning accepted FE.
+pub fn ConfiguratorState.charge(mut cfg: ConfiguratorState, amount: i64) -> i64 {
+    if amount <= 0i64 || cfg.energy >= cfg.energy_cap {
+        return 0i64
+    }
+    let room: i64 = cfg.energy_cap - cfg.energy
+    let add: i64 = if amount < room { amount } else { room }
+    cfg.energy += add
+    add
+}
+
+/// Upgrades up to `8` connected same-kind transmitters of `from_tier` starting at `(dim, x, y, z)`
+/// to `to_tier` (upstream alloy right-click transmitter upgrade). Returns count upgraded.
+pub fn configurator_upgrade_transmitters_alloy(
+    mut st: MekModState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    from_tier: TxTier,
+    to_tier: TxTier,
+) -> u32 {
+    let pos: u64 = graph.pack_pos(x, y, z)
+    let .Some(node) = TransmitterGrid.node_at(st.transmitters, dim, pos) else {
+        return 0u32
+    }
+    let count: u32 = TransmitterGrid.upgrade_connected_alloy(mut st.transmitters, node, from_tier, to_tier, 8u32)
+    if count > 0u32 {
+        let _: bool = TransmitterGrid.rebuild_if_dirty(mut st.transmitters)
+    }
+    count
+}
+
+/// Dumps all items from a placed `Machine`'s input and output inventories when `cfg` is in `Empty`
+/// mode and powered, returning the extracted stacks.
+pub fn configurator_dump_machine_inventory(
+    mut cfg: ConfiguratorState,
+    mut st: MekModState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> Vec<resource.ResourceStack> {
+    let out: Vec<resource.ResourceStack> = Vec.new<resource.ResourceStack>()
+    if !(cfg.mode is .Empty) || cfg.energy < CONFIGURATOR_CONFIG_COST {
+        return out
+    }
+    let pos: world_pool.DimPos = world_pool.DimPos.new(dim, x, y, z)
+    let .Some(h) = world_pool.WorldPool.get_at(st.world_pool, pos) else {
+        return out
+    }
+    let .Some(dense) = world_pool.WorldPool.dense_of(st.world_pool, h) else {
+        return out
+    }
+    let du: u64 = dense.to_u64()
+    if du >= st.world_pool.dense_kind.len() || du >= st.world_payload.len() {
+        return out
+    }
+    if mek_block_kind_from_u16(st.world_pool.dense_kind[du]) != .Some(.Machine) {
+        return out
+    }
+    let pu: u64 = st.world_payload[du].to_u64()
+    if pu >= st.machines.input_inv.len() {
+        return out
+    }
+    let in_slots: u64 = resource.Inventory.slot_count(st.machines.input_inv[pu])
+    let s: u64 = 0u64
+    while s < in_slots {
+        let stk: resource.ResourceStack = resource.Inventory.get(st.machines.input_inv[pu], s)
+        if !resource.stack_is_empty(stk) {
+            let taken: resource.ResourceStack = resource.Inventory.extract_at(mut st.machines.input_inv[pu], s, stk.amount, false)
+            if !resource.stack_is_empty(taken) {
+                out.push(taken)
+            }
+        }
+        s += 1u64
+    }
+    let out_slots: u64 = resource.Inventory.slot_count(st.machines.output_inv[pu])
+    s = 0u64
+    while s < out_slots {
+        let stk: resource.ResourceStack = resource.Inventory.get(st.machines.output_inv[pu], s)
+        if !resource.stack_is_empty(stk) {
+            let taken: resource.ResourceStack = resource.Inventory.extract_at(mut st.machines.output_inv[pu], s, stk.amount, false)
+            if !resource.stack_is_empty(taken) {
+                out.push(taken)
+            }
+        }
+        s += 1u64
+    }
+    if out.len() > 0u64 {
+        cfg.energy -= CONFIGURATOR_CONFIG_COST
+    }
+    out
+}
+
+/// Applies `gauge_dropper_interact_tank` to a standalone fluid or chemical tank at `st.standalone_tanks[idx]`.
+pub fn gauge_dropper_interact_standalone_tank(
+    mut dropper: GaugeDropperState,
+    mut st: MekModState,
+    idx: u64,
+    action: GaugeDropperAction,
+) -> GaugeDropperResult {
+    if idx >= st.standalone_tanks.len() {
+        return GaugeDropperResult { moved_mb: 0i64, dumped_mb: 0i64, changed: false }
+    }
+    let k: u64 = st.standalone_tanks[idx].content_key
+    let v: i64 = st.standalone_tanks[idx].amount_mb
+    let cap: i64 = st.standalone_tanks[idx].capacity_mb
+    let is_chem: bool = st.standalone_tanks[idx].is_chemical
+    let res: GaugeDropperResult = gauge_dropper_interact_tank(mut dropper, is_chem, mut k, mut v, cap, action)
+    st.standalone_tanks[idx].content_key = k
+    st.standalone_tanks[idx].amount_mb = v
+    res
+}
+
+// ---------------------------------------------------------------------------
+// Remaining standalone field tools (10.7.19 capacities & modes)
+// ---------------------------------------------------------------------------
+
+/// Atomic Disassembler FE capacity (`1,000,000 J = 400,000 FE`).
+pub const ATOMIC_DISASSEMBLER_CAP_FE: i64 = 400_000i64
+
+/// Atomic Disassembler melee attack FE cost (`2,000 J = 800 FE`).
+pub const ATOMIC_DISASSEMBLER_MELEE_COST_FE: i64 = 800i64
+
+/// Atomic Disassembler default vein-mining block cap (`60`).
+pub const ATOMIC_DISASSEMBLER_VEIN_LIMIT: u32 = 60u32
+
+/// Operating modes of `mekanism:atomic_disassembler`.
+@derive(Copy, Eq)
+pub enum AtomicDisassemblerMode {
+    /// Standard digging speed `20` (`0`).
+    Normal
+    /// Precision digging speed `8` (`1`).
+    Slow
+    /// High-speed digging `128` (`2`).
+    Fast
+    /// Vein mining matching ores/blocks at speed `20` (`3`).
+    Vein
+    /// Extended vein mining any connected block at speed `20` (`4`).
+    ExtendedVein
+    /// Powered digging disabled (`5`).
+    Off
+}
+
+/// Encodes `AtomicDisassemblerMode` as `u8` (`0..=5`).
+pub fn AtomicDisassemblerMode.to_u8(m: AtomicDisassemblerMode) -> u8 {
+    match m {
+        .Normal => 0u8,
+        .Slow => 1u8,
+        .Fast => 2u8,
+        .Vein => 3u8,
+        .ExtendedVein => 4u8,
+        .Off => 5u8,
+    }
+}
+
+/// Decodes `AtomicDisassemblerMode` from `u8` (`0..=5`).
+pub fn AtomicDisassemblerMode.from_u8(raw: u8) -> Option<AtomicDisassemblerMode> {
+    if raw == 0u8 { .Some(.Normal) }
+    else if raw == 1u8 { .Some(.Slow) }
+    else if raw == 2u8 { .Some(.Fast) }
+    else if raw == 3u8 { .Some(.Vein) }
+    else if raw == 4u8 { .Some(.ExtendedVein) }
+    else if raw == 5u8 { .Some(.Off) }
+    else { .None }
+}
+
+/// Cycles `AtomicDisassemblerMode` forward across all 6 modes.
+pub fn AtomicDisassemblerMode.cycle(m: AtomicDisassemblerMode) -> AtomicDisassemblerMode {
+    let next: u8 = (AtomicDisassemblerMode.to_u8(m) + 1u8) % 6u8
+    AtomicDisassemblerMode.from_u8(next) ?? .Normal
+}
+
+/// Returns the nominal mining speed for `m` (`20 / 8 / 128 / 20 / 20 / 0`).
+pub fn AtomicDisassemblerMode.speed(m: AtomicDisassemblerMode) -> f32 {
+    match m {
+        .Normal => 20.0f32,
+        .Slow => 8.0f32,
+        .Fast => 128.0f32,
+        .Vein => 20.0f32,
+        .ExtendedVein => 20.0f32,
+        .Off => 0.0f32,
+    }
+}
+
+/// State of `mekanism:atomic_disassembler`.
+@derive(Copy, Eq)
+pub struct AtomicDisassemblerState {
+    /// Stored energy in FE (`0..=ATOMIC_DISASSEMBLER_CAP_FE`).
+    pub energy: i64
+    /// Active operating mode (`Normal..Off`).
+    pub mode: AtomicDisassemblerMode
+}
+
+/// Creates a new uncharged `AtomicDisassemblerState` in `Normal` mode.
+pub fn AtomicDisassemblerState.new() -> AtomicDisassemblerState {
+    AtomicDisassemblerState { energy: 0i64, mode: .Normal }
+}
+
+/// Charges `d` by up to `amount` FE, returning accepted FE.
+pub fn AtomicDisassemblerState.charge(mut d: AtomicDisassemblerState, amount: i64) -> i64 {
+    if amount <= 0i64 || d.energy >= ATOMIC_DISASSEMBLER_CAP_FE {
+        return 0i64
+    }
+    let room: i64 = ATOMIC_DISASSEMBLER_CAP_FE - d.energy
+    let add: i64 = if amount < room { amount } else { room }
+    d.energy += add
+    add
+}
+
+/// Consumes hardness-proportional FE to mine `block_count` blocks in `d.mode`.
+/// Returns `(mined_count, energy_used_fe)`.
+pub fn AtomicDisassemblerState.mine_blocks(
+    mut d: AtomicDisassemblerState,
+    hardness: f32,
+    block_count: u32,
+) -> (u32, i64) {
+    if (d.mode is .Off) || block_count == 0u32 {
+        return (0u32, 0i64)
+    }
+    let h: f64 = if !std.f32.is_finite(hardness) || hardness < 0.0f32 { 0.0f64 } else { hardness.to_f64() }
+    let spd_mult: i64 = match d.mode {
+        .Slow => 1i64,
+        .Normal => 2i64,
+        .Vein => 4i64,
+        .ExtendedVein => 6i64,
+        .Fast => 8i64,
+        .Off => 0i64,
+    }
+    let per_blk_base: i64 = std.f64.ceil(10.0f64 * (1.0f64 + h)).to_i64()
+    let per_blk: i64 = prim.sat_mul_i64(per_blk_base, spd_mult)
+    let cap_n: u32 = if (d.mode is .Vein) || (d.mode is .ExtendedVein) {
+        if block_count > ATOMIC_DISASSEMBLER_VEIN_LIMIT { ATOMIC_DISASSEMBLER_VEIN_LIMIT } else { block_count }
+    } else {
+        1u32
+    }
+    let total_cost: i64 = prim.sat_mul_i64(per_blk, cap_n.to_i64())
+    if d.energy < total_cost {
+        return (0u32, 0i64)
+    }
+    d.energy -= total_cost
+    (cap_n, total_cost)
+}
+
+/// Performs a melee strike with `d`. Returns `(damage, energy_used_fe)` (`20.0` powered vs `4.0` unpowered).
+pub fn AtomicDisassemblerState.melee_attack(mut d: AtomicDisassemblerState) -> (f32, i64) {
+    if d.energy >= ATOMIC_DISASSEMBLER_MELEE_COST_FE {
+        d.energy -= ATOMIC_DISASSEMBLER_MELEE_COST_FE
+        (20.0f32, ATOMIC_DISASSEMBLER_MELEE_COST_FE)
+    } else {
+        (4.0f32, 0i64)
+    }
+}
+
+/// Flamethrower hydrogen tank capacity (`24,000 mB`).
+pub const FLAMETHROWER_HYDROGEN_CAP_MB: i64 = 24_000i64
+
+/// Operating mode of `mekanism:flamethrower`.
+@derive(Copy, Eq)
+pub enum FlamethrowerMode {
+    /// Ignites entities only (`0`).
+    Combat
+    /// Smelts blocks and dropped items in front without placing fire (`1`).
+    Heat
+    /// Ignites entities and places fire blocks (`2`).
+    Inferno
+}
+
+/// Encodes `FlamethrowerMode` as `u8` (`0..=2`).
+pub fn FlamethrowerMode.to_u8(m: FlamethrowerMode) -> u8 {
+    match m {
+        .Combat => 0u8,
+        .Heat => 1u8,
+        .Inferno => 2u8,
+    }
+}
+
+/// Decodes `FlamethrowerMode` from `u8` (`0..=2`).
+pub fn FlamethrowerMode.from_u8(raw: u8) -> Option<FlamethrowerMode> {
+    if raw == 0u8 { .Some(.Combat) }
+    else if raw == 1u8 { .Some(.Heat) }
+    else if raw == 2u8 { .Some(.Inferno) }
+    else { .None }
+}
+
+/// Cycles `FlamethrowerMode` forward (`Combat -> Heat -> Inferno -> Combat`).
+pub fn FlamethrowerMode.cycle(m: FlamethrowerMode) -> FlamethrowerMode {
+    match m {
+        .Combat => .Heat,
+        .Heat => .Inferno,
+        .Inferno => .Combat,
+    }
+}
+
+/// State of `mekanism:flamethrower`.
+@derive(Copy, Eq)
+pub struct FlamethrowerState {
+    /// Stored hydrogen in millibuckets (`0..=FLAMETHROWER_HYDROGEN_CAP_MB`).
+    pub hydrogen_mb: i64
+    /// Active firing mode (`Combat`, `Heat`, or `Inferno`).
+    pub mode: FlamethrowerMode
+}
+
+/// Creates an empty `FlamethrowerState` in `Combat` mode.
+pub fn FlamethrowerState.new() -> FlamethrowerState {
+    FlamethrowerState { hydrogen_mb: 0i64, mode: .Combat }
+}
+
+/// Adds up to `amount_mb` hydrogen into `ft`, returning accepted millibuckets.
+pub fn FlamethrowerState.fill(mut ft: FlamethrowerState, amount_mb: i64) -> i64 {
+    if amount_mb <= 0i64 || ft.hydrogen_mb >= FLAMETHROWER_HYDROGEN_CAP_MB {
+        return 0i64
+    }
+    let room: i64 = FLAMETHROWER_HYDROGEN_CAP_MB - ft.hydrogen_mb
+    let add: i64 = if amount_mb < room { amount_mb } else { room }
+    ft.hydrogen_mb += add
+    add
+}
+
+/// Fires one flame tick (`1 mB` Combat/Heat, `2 mB` Inferno).
+/// Returns `(fired, mode, hydrogen_used_mb)`.
+pub fn FlamethrowerState.fire(mut ft: FlamethrowerState) -> (bool, FlamethrowerMode, i64) {
+    let cost: i64 = if ft.mode is .Inferno { 2i64 } else { 1i64 }
+    if ft.hydrogen_mb < cost {
+        return (false, ft.mode, 0i64)
+    }
+    ft.hydrogen_mb -= cost
+    (true, ft.mode, cost)
+}
+
+/// Electric Bow FE capacity (`120,000 J = 48,000 FE`).
+pub const ELECTRIC_BOW_CAP_FE: i64 = 48_000i64
+
+/// Electric Bow normal shot cost in FE (`120 J = 48 FE`).
+pub const ELECTRIC_BOW_SHOT_COST_FE: i64 = 48i64
+
+/// Electric Bow fire-mode shot cost in FE (`1,200 J = 480 FE`).
+pub const ELECTRIC_BOW_FIRE_COST_FE: i64 = 480i64
+
+/// State of `mekanism:electric_bow`.
+@derive(Copy, Eq)
+pub struct ElectricBowState {
+    /// Stored energy in FE (`0..=ELECTRIC_BOW_CAP_FE`).
+    pub energy: i64
+    /// `true` when flaming arrow mode is active.
+    pub fire_mode: bool
+}
+
+/// Creates an uncharged `ElectricBowState` with `fire_mode = false`.
+pub fn ElectricBowState.new() -> ElectricBowState {
+    ElectricBowState { energy: 0i64, fire_mode: false }
+}
+
+/// Charges `bow` by up to `amount` FE, returning accepted FE.
+pub fn ElectricBowState.charge(mut bow: ElectricBowState, amount: i64) -> i64 {
+    if amount <= 0i64 || bow.energy >= ELECTRIC_BOW_CAP_FE {
+        return 0i64
+    }
+    let room: i64 = ELECTRIC_BOW_CAP_FE - bow.energy
+    let add: i64 = if amount < room { amount } else { room }
+    bow.energy += add
+    add
+}
+
+/// Fires an arrow at `charge_frac` (`0.0..=1.0`). Returns `(fired, power, flaming, energy_used_fe)`.
+pub fn ElectricBowState.shoot(mut bow: ElectricBowState, charge_frac: f32) -> (bool, f32, bool, i64) {
+    if !std.f32.is_finite(charge_frac) || charge_frac < 0.1f32 {
+        return (false, 0.0f32, false, 0i64)
+    }
+    let power: f32 = if charge_frac > 1.0f32 { 1.0f32 } else { charge_frac }
+    if bow.fire_mode && bow.energy >= ELECTRIC_BOW_FIRE_COST_FE {
+        bow.energy -= ELECTRIC_BOW_FIRE_COST_FE
+        return (true, power, true, ELECTRIC_BOW_FIRE_COST_FE)
+    }
+    if bow.energy >= ELECTRIC_BOW_SHOT_COST_FE {
+        bow.energy -= ELECTRIC_BOW_SHOT_COST_FE
+        return (true, power, false, ELECTRIC_BOW_SHOT_COST_FE)
+    }
+    (false, 0.0f32, false, 0i64)
+}
+
+/// Canteen nutritional paste tank capacity (`64,000 mB`).
+pub const CANTEEN_CAP_MB: i64 = 64_000i64
+
+/// Nutritional paste consumed per half-shank restored when drinking from a Canteen (`50 mB`).
+pub const CANTEEN_MB_PER_HALF_SHANK: i64 = 50i64
+
+/// State of `mekanism:canteen`.
+@derive(Copy, Eq)
+pub struct CanteenState {
+    /// Stored `mekanism:nutritional_paste` in millibuckets (`0..=CANTEEN_CAP_MB`).
+    pub paste_mb: i64
+}
+
+/// Creates an empty `CanteenState`.
+pub fn CanteenState.new() -> CanteenState {
+    CanteenState { paste_mb: 0i64 }
+}
+
+/// Fills `c` with up to `amount_mb` nutritional paste, returning accepted millibuckets.
+pub fn CanteenState.fill(mut c: CanteenState, amount_mb: i64) -> i64 {
+    if amount_mb <= 0i64 || c.paste_mb >= CANTEEN_CAP_MB {
+        return 0i64
+    }
+    let room: i64 = CANTEEN_CAP_MB - c.paste_mb
+    let add: i64 = if amount_mb < room { amount_mb } else { room }
+    c.paste_mb += add
+    add
+}
+
+/// Drinks up to `hunger_missing` half-shanks from `c`. Returns `(half_shanks_restored, paste_used_mb)`.
+pub fn CanteenState.drink(mut c: CanteenState, hunger_missing: i32) -> (i32, i64) {
+    if hunger_missing <= 0i32 || c.paste_mb < CANTEEN_MB_PER_HALF_SHANK {
+        return (0i32, 0i64)
+    }
+    let afford: i32 = (c.paste_mb / CANTEEN_MB_PER_HALF_SHANK).to_i32()
+    let take_shanks: i32 = if hunger_missing < afford { hunger_missing } else { afford }
+    let used: i64 = take_shanks.to_i64() * CANTEEN_MB_PER_HALF_SHANK
+    c.paste_mb -= used
+    (take_shanks, used)
+}
+
+/// Upstream Mekanism 10.7.19 Energy Tablet capacity in FE (`1,000,000 J = 400,000 FE`).
+pub const ENERGY_TABLET_CAP_FE: i64 = 400_000i64
+
+/// State of `mekanism:energy_tablet`.
+@derive(Copy, Eq)
+pub struct EnergyTabletState {
+    /// Stored energy in FE (`0..=ENERGY_TABLET_CAP_FE`).
+    pub energy: i64
+}
+
+/// Creates an uncharged `EnergyTabletState`.
+pub fn EnergyTabletState.new() -> EnergyTabletState {
+    EnergyTabletState { energy: 0i64 }
+}
+
+/// Charges `tab` by up to `amount` FE, returning accepted FE.
+pub fn EnergyTabletState.charge(mut tab: EnergyTabletState, amount: i64) -> i64 {
+    if amount <= 0i64 || tab.energy >= ENERGY_TABLET_CAP_FE {
+        return 0i64
+    }
+    let room: i64 = ENERGY_TABLET_CAP_FE - tab.energy
+    let add: i64 = if amount < room { amount } else { room }
+    tab.energy += add
+    add
+}
+
+/// Discharges up to `amount` FE from `tab`, returning extracted FE.
+pub fn EnergyTabletState.discharge(mut tab: EnergyTabletState, amount: i64) -> i64 {
+    if amount <= 0i64 || tab.energy <= 0i64 {
+        return 0i64
+    }
+    let take: i64 = if amount < tab.energy { amount } else { tab.energy }
+    tab.energy -= take
+    take
+}
+
+/// Network Reader FE capacity (`10,000 J = 4,000 FE`).
+pub const NETWORK_READER_CAP_FE: i64 = 4_000i64
+
+/// Network Reader FE cost per inspection (`400 J = 160 FE`).
+pub const NETWORK_READER_USE_COST_FE: i64 = 160i64
+
+/// Telemetry snapshot returned by `network_reader_inspect`.
+@derive(Copy, Eq)
+pub struct NetworkReaderReport {
+    /// Transmitter family inspected.
+    pub kind: TxKind
+    /// Number of loaded transmitters in the connected cluster.
+    pub transmitter_count: u32
+    /// Total cluster capacity in canonical units.
+    pub total_cap: i64
+    /// Total cluster stored amount in canonical units.
+    pub stored: i64
+    /// Total cluster pull rate per tick.
+    pub pull_rate: i64
+    /// Canonical `ResourceKey.bits` stored (`0` when empty).
+    pub stored_key_bits: u64
+}
+
+/// Inspects the transmitter cluster containing `node` in `grid`, deducting `NETWORK_READER_USE_COST_FE`.
+pub fn network_reader_inspect(
+    mut reader_energy: i64,
+    grid: TransmitterGrid,
+    node: u32,
+) -> Option<NetworkReaderReport> {
+    if reader_energy < NETWORK_READER_USE_COST_FE || !graph.GridManager.is_node_alive(grid.gm, node) {
+        return .None
+    }
+    let .Some(cb) = TransmitterGrid.cluster_of(grid, node) else {
+        return .None
+    }
+    let .Some(kind) = tx_kind_from_u8(grid.node_kind[node.to_u64()]) else {
+        return .None
+    }
+    let cid: u32 = cb.comp_id
+    let cnt: u32 = 0u32
+    let i: u64 = 0u64
+    while i < grid.gm.node_alive.len() {
+        if grid.gm.node_alive[i] != 0u8
+            && grid.gm.node_loaded[i] != 0u8
+            && TransmitterGrid.cluster_id_of(grid, i.to_u32()) == cid
+        {
+            cnt += 1u32
+        }
+        i += 1u64
+    }
+    reader_energy -= NETWORK_READER_USE_COST_FE
+    .Some(NetworkReaderReport {
+        kind: kind
+        transmitter_count: cnt
+        total_cap: cb.total_cap
+        stored: cb.stored
+        pull_rate: cb.pull_rate
+        stored_key_bits: cb.stored_key.bits
+    })
+}
+
+/// Seismic Vibrator FE capacity (`20,000 J = 8,000 FE`).
+pub const SEISMIC_VIBRATOR_CAP_FE: i64 = 8_000i64
+
+/// Seismic Vibrator FE draw per active tick (`50 J/t = 20 FE/t`).
+pub const SEISMIC_VIBRATOR_FE_TICK: i64 = 20i64
+
+/// Seismic Reader FE capacity (`12,000 J = 4,800 FE`).
+pub const SEISMIC_READER_CAP_FE: i64 = 4_800i64
+
+/// Seismic Reader FE cost per column scan (`100 FE`).
+pub const SEISMIC_READER_USE_COST_FE: i64 = 100i64
+
+/// Runtime state of a placed `mekanism:seismic_vibrator` energizing a chunk column.
+@derive(Copy, Eq)
+pub struct SeismicVibratorState {
+    /// Stored energy in FE (`0..=SEISMIC_VIBRATOR_CAP_FE`).
+    pub energy: i64
+    /// `true` while energized and actively vibrating the chunk column.
+    pub active: bool
+}
+
+/// Creates an uncharged `SeismicVibratorState`.
+pub fn SeismicVibratorState.new() -> SeismicVibratorState {
+    SeismicVibratorState { energy: 0i64, active: false }
+}
+
+/// Steps `v` by one tick, consuming `SEISMIC_VIBRATOR_FE_TICK` when powered. Returns `v.active`.
+pub fn SeismicVibratorState.step(mut v: SeismicVibratorState) -> bool {
+    if v.energy >= SEISMIC_VIBRATOR_FE_TICK {
+        v.energy -= SEISMIC_VIBRATOR_FE_TICK
+        v.active = true
+    } else {
+        v.active = false
+    }
+    v.active
+}
+
+/// State of handheld `mekanism:seismic_reader`.
+@derive(Copy, Eq)
+pub struct SeismicReaderState {
+    /// Stored energy in FE (`0..=SEISMIC_READER_CAP_FE`).
+    pub energy: i64
+}
+
+/// Creates an uncharged `SeismicReaderState`.
+pub fn SeismicReaderState.new() -> SeismicReaderState {
+    SeismicReaderState { energy: 0i64 }
+}
+
+/// Scans the vertical block column `(dim, x, min_y..=max_y, z)` when `vibrator_active` is `true`
+/// and `sr` has at least `SEISMIC_READER_USE_COST_FE`. Returns `.Some(Vec<(y, state_id)>)` of non-air layers.
+pub fn SeismicReaderState.scan_column(
+    mut sr: SeismicReaderState,
+    vibrator_active: bool,
+    dim: i32,
+    x: i32,
+    z: i32,
+    min_y: i32,
+    max_y: i32,
+) -> Option<Vec<(i32, u32)>> needs { marrow.WorldRead } {
+    if !vibrator_active || sr.energy < SEISMIC_READER_USE_COST_FE || max_y < min_y {
+        return .None
+    }
+    sr.energy -= SEISMIC_READER_USE_COST_FE
+    let out: Vec<(i32, u32)> = Vec.new<(i32, u32)>()
+    let y: i32 = min_y
+    while y <= max_y {
+        let sid: u32 = marrow.WorldRead.get_block(dim, x, y, z)
+        if sid != 0u32 {
+            out.push((y, sid))
+        }
+        y += 1i32
+    }
+    .Some(move out)
+}
+
+/// Portable settings payload copied by `mekanism:configuration_card`.
+@derive(Eq)
+pub struct ConfigurationCardData {
+    /// `true` when this card holds copied configuration data.
+    pub has_data: bool
+    /// Target block/machine kind discriminant (`0` = none).
+    pub kind_tag: u16
+    /// Packed 6-face `SideMode` configuration word.
+    pub side_cfg: u32
+    /// Redstone control mode (`world_pool.REDSTONE_*`).
+    pub redstone_mode: u8
+    /// Copied `auto_sort` flag.
+    pub auto_sort: bool
+    /// Copied `auto_eject` flag.
+    pub auto_eject: bool
+    /// Optional serialized subsystem filters/frequency `MTLV`.
+    pub extra_mtlv: Vec<u8>
+}
+
+/// Creates a blank `ConfigurationCardData`.
+pub fn ConfigurationCardData.empty() -> ConfigurationCardData {
+    ConfigurationCardData {
+        has_data: false
+        kind_tag: 0u16
+        side_cfg: 0u32
+        redstone_mode: 0u8
+        auto_sort: false
+        auto_eject: false
+        extra_mtlv: Vec.new<u8>()
+    }
+}
+
+/// Clears `card` back to an empty configuration card (`clear_configuration` recipe).
+pub fn ConfigurationCardData.clear(mut card: ConfigurationCardData) {
+    card.has_data = false
+    card.kind_tag = 0u16
+    card.side_cfg = 0u32
+    card.redstone_mode = 0u8
+    card.auto_sort = false
+    card.auto_eject = false
+    card.extra_mtlv.clear()
+}
+
+/// Encodes `card` into tagged `MTLV` bytes.
+pub fn ConfigurationCardData.encode_mtlv(card: ConfigurationCardData) -> Vec<u8> {
+    let w: save.SaveWriter = save.SaveWriter.with_capacity(1u16, 64u64 + card.extra_mtlv.len())
+    save.SaveWriter.put_bool(mut w, 1u16, card.has_data)
+    save.SaveWriter.put_u16(mut w, 2u16, card.kind_tag)
+    save.SaveWriter.put_u32(mut w, 3u16, card.side_cfg)
+    save.SaveWriter.put_u8(mut w, 4u16, card.redstone_mode)
+    save.SaveWriter.put_bool(mut w, 5u16, card.auto_sort)
+    save.SaveWriter.put_bool(mut w, 6u16, card.auto_eject)
+    if card.extra_mtlv.len() > 0u64 {
+        save.SaveWriter.put_bytes(mut w, 7u16, card.extra_mtlv.view_of())
+    }
+    save.SaveWriter.finish(move w)
+}
+
+/// Decodes a `ConfigurationCardData` from tagged `MTLV` bytes.
+pub fn ConfigurationCardData.decode_mtlv(raw: [u8]) -> Option<ConfigurationCardData> {
+    let .Some(r) = save.SaveReader.open(raw) else {
+        return .None
+    }
+    let out: ConfigurationCardData = ConfigurationCardData.empty()
+    out.has_data = save.SaveReader.get_optional_bool(r, 1u16) ?? false
+    out.kind_tag = save.SaveReader.get_optional_u16(r, 2u16) ?? 0u16
+    out.side_cfg = save.SaveReader.get_optional_u32(r, 3u16) ?? 0u32
+    out.redstone_mode = save.SaveReader.get_optional_u8(r, 4u16) ?? 0u8
+    out.auto_sort = save.SaveReader.get_optional_bool(r, 5u16) ?? false
+    out.auto_eject = save.SaveReader.get_optional_bool(r, 6u16) ?? false
+    if save.SaveReader.get_optional_bytes(r, 7u16) is .Some(eb) {
+        let i: u64 = 0u64
+        while i < eb.len() {
+            out.extra_mtlv.push(eb[i])
+            i += 1u64
+        }
+    }
+    .Some(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Canonical MCP1 ComponentInternTable item component codec
+// ---------------------------------------------------------------------------
+
+/// Canonical `MCP1` key identifying a Mekanism item payload kind (`u8`).
+pub const MEK_COMP_KEY_ITEM_KIND: str = "mekanism:item_kind"
+
+/// Canonical `MCP1` key storing a 16-byte `(u64 key, i64 amount_mb)` chemical tank payload.
+pub const MEK_COMP_KEY_CHEMICAL: str = "mekanism:chemical"
+
+/// Canonical `MCP1` key storing serialized `MekaSuitPiece` or `MekaToolState` module `MTLV` bytes.
+pub const MEK_COMP_KEY_MODULES: str = "mekanism:modules"
+
+/// Canonical `MCP1` key storing a 1-byte `ConfiguratorMode` discriminant.
+pub const MEK_COMP_KEY_CONFIG_MODE: str = "mekanism:configurator_mode"
+
+/// Canonical `MCP1` key storing a 1-byte generic tool/gear mode discriminant.
+pub const MEK_COMP_KEY_TOOL_MODE: str = "mekanism:tool_mode"
+
+/// Canonical `MCP1` key storing a 1-byte packed boolean flags field (e.g. armored, flowing, fire_mode).
+pub const MEK_COMP_KEY_FLAGS: str = "mekanism:flags"
+
+/// Canonical `MCP1` key storing a serialized `CraftingFormula` `MTLV` payload.
+pub const MEK_COMP_KEY_FORMULA: str = "mekanism:crafting_formula"
+
+/// Canonical `MCP1` key storing a serialized picked-up `Robit` `MTLV` payload.
+pub const MEK_COMP_KEY_ROBIT: str = "mekanism:robit"
+
+/// Canonical `MCP1` key storing a serialized `ConfigurationCardData` `MTLV` payload.
+pub const MEK_COMP_KEY_CONFIG_CARD: str = "mekanism:config_card"
+
+/// Canonical `MCP1` key storing a serialized `PortableTeleporter` / `PortableQioDashboard` payload.
+pub const MEK_COMP_KEY_PORTABLE: str = "mekanism:portable_state"
+
+/// Discriminant stored under `MEK_COMP_KEY_ITEM_KIND` inside `MekItemMcpData`.
+@derive(Copy, Eq)
+pub enum MekItemMcpKind {
+    /// Generic stateful item (energy/fluid/chemical/flags only) (`0`).
+    Generic
+    /// `MekaSuitPiece` armor piece (`1`).
+    MekaSuit
+    /// `MekaToolState` multi-tool (`2`).
+    MekaTool
+    /// `EnergyCube` block item (`3`).
+    EnergyCube
+    /// `StandaloneJetpackState` (`4`).
+    Jetpack
+    /// `CardboardBox` wrapped block item (`5`).
+    CardboardBox
+    /// `Robit` companion item (`6`).
+    Robit
+    /// `ConfiguratorState` (`7`).
+    Configurator
+    /// `GaugeDropperState` (`8`).
+    GaugeDropper
+    /// `CraftingFormula` (`9`).
+    CraftingFormula
+    /// `PortableTeleporter` (`10`).
+    PortableTeleporter
+    /// `AtomicDisassemblerState` (`11`).
+    AtomicDisassembler
+    /// `FlamethrowerState` (`12`).
+    Flamethrower
+    /// `ConfigurationCardData` (`13`).
+    ConfigurationCard
+}
+
+/// Encodes `MekItemMcpKind` as `u8` (`0..=13`).
+pub fn MekItemMcpKind.to_u8(k: MekItemMcpKind) -> u8 {
+    match k {
+        .Generic => 0u8,
+        .MekaSuit => 1u8,
+        .MekaTool => 2u8,
+        .EnergyCube => 3u8,
+        .Jetpack => 4u8,
+        .CardboardBox => 5u8,
+        .Robit => 6u8,
+        .Configurator => 7u8,
+        .GaugeDropper => 8u8,
+        .CraftingFormula => 9u8,
+        .PortableTeleporter => 10u8,
+        .AtomicDisassembler => 11u8,
+        .Flamethrower => 12u8,
+        .ConfigurationCard => 13u8,
+    }
+}
+
+/// Decodes `MekItemMcpKind` from `u8` (`0..=13`).
+pub fn MekItemMcpKind.from_u8(raw: u8) -> Option<MekItemMcpKind> {
+    if raw == 0u8 { .Some(.Generic) }
+    else if raw == 1u8 { .Some(.MekaSuit) }
+    else if raw == 2u8 { .Some(.MekaTool) }
+    else if raw == 3u8 { .Some(.EnergyCube) }
+    else if raw == 4u8 { .Some(.Jetpack) }
+    else if raw == 5u8 { .Some(.CardboardBox) }
+    else if raw == 6u8 { .Some(.Robit) }
+    else if raw == 7u8 { .Some(.Configurator) }
+    else if raw == 8u8 { .Some(.GaugeDropper) }
+    else if raw == 9u8 { .Some(.CraftingFormula) }
+    else if raw == 10u8 { .Some(.PortableTeleporter) }
+    else if raw == 11u8 { .Some(.AtomicDisassembler) }
+    else if raw == 12u8 { .Some(.Flamethrower) }
+    else if raw == 13u8 { .Some(.ConfigurationCard) }
+    else { .None }
+}
+
+/// Unified, lossless `MCP1` component payload for all stateful Mekanism `ItemStack`s.
+@derive(Eq)
+pub struct MekItemMcpData {
+    /// Mekanism item payload kind discriminant.
+    pub kind: MekItemMcpKind
+    /// Stored energy in FE (`0` omitted from patch).
+    pub energy: i64
+    /// Stored fluid `ResourceKey.bits` (`0` when empty).
+    pub fluid_key: u64
+    /// Stored fluid volume in millibuckets (`0` when empty).
+    pub fluid_mb: i64
+    /// Stored chemical `ResourceKey.bits` (`0` when empty).
+    pub chem_key: u64
+    /// Stored chemical volume in millibuckets (`0` when empty).
+    pub chem_mb: i64
+    /// Optional Configurator mode (`0..=7`, stored when `has_config_mode` is `true`).
+    pub config_mode: u8
+    /// `true` when `config_mode` is populated.
+    pub has_config_mode: bool
+    /// Optional generic tool/tier/jetpack mode byte (`0` omitted when `!has_tool_mode`).
+    pub tool_mode: u8
+    /// `true` when `tool_mode` is populated.
+    pub has_tool_mode: bool
+    /// Packed boolean flags (`0` omitted from patch).
+    pub flags: u8
+    /// Serialized module `MTLV` bytes (`MekaSuitPiece` or `MekaToolState`).
+    pub modules_mtlv: Vec<u8>
+    /// Serialized `CardboardBox` / wrapped block entity payload (`minecraft:block_entity_data`).
+    pub block_data: Vec<u8>
+    /// Serialized `CraftingFormula` `MTLV` bytes.
+    pub formula_mtlv: Vec<u8>
+    /// Serialized `Robit` item `MTLV` bytes (energy, skin, mode, inventory, aux slots).
+    pub robit_mtlv: Vec<u8>
+    /// Serialized `ConfigurationCardData` `MTLV` bytes.
+    pub config_card_mtlv: Vec<u8>
+    /// Serialized portable device state (`PortableTeleporter` / `PortableQioDashboard`).
+    pub portable_mtlv: Vec<u8>
+    /// Optional custom item display name (`minecraft:custom_name`, empty omitted).
+    pub custom_name: str
+}
+
+/// Creates an empty `MekItemMcpData` with all fields cleared.
+pub fn MekItemMcpData.empty() -> MekItemMcpData {
+    MekItemMcpData {
+        kind: .Generic
+        energy: 0i64
+        fluid_key: 0u64
+        fluid_mb: 0i64
+        chem_key: 0u64
+        chem_mb: 0i64
+        config_mode: 0u8
+        has_config_mode: false
+        tool_mode: 0u8
+        has_tool_mode: false
+        flags: 0u8
+        modules_mtlv: Vec.new<u8>()
+        block_data: Vec.new<u8>()
+        formula_mtlv: Vec.new<u8>()
+        robit_mtlv: Vec.new<u8>()
+        config_card_mtlv: Vec.new<u8>()
+        portable_mtlv: Vec.new<u8>()
+        custom_name: ""
+    }
+}
+
+priv fn mt_copy_bytes_vec(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        out.push(src[i])
+        i += 1u64
+    }
+    out
+}
+
+/// Encodes `data` into strictly canonical `MCP1` component patch bytes using `component.ComponentPatch`.
+/// Returns `.None` if any value is invalid (for example negative energy/fluid/chemical volumes) or oversized.
+pub fn mek_encode_item_mcp1(data: MekItemMcpData) -> Option<Vec<u8>> {
+    if data.energy < 0i64 || data.fluid_mb < 0i64 || data.chem_mb < 0i64 {
+        return .None
+    }
+    if data.has_config_mode && data.config_mode >= CONFIGURATOR_MODE_COUNT {
+        return .None
+    }
+    let patch: component.ComponentPatch = component.ComponentPatch.new()
+    let kind_u8: u8 = MekItemMcpKind.to_u8(data.kind)
+    if kind_u8 != 0u8 {
+        let kb: [u8; 1] = [kind_u8]
+        component.ComponentPatch.set_key(mut patch, MEK_COMP_KEY_ITEM_KIND, kb)
+    }
+    if data.energy > 0i64 {
+        let eb: Vec<u8> = component.encode_energy_i64(data.energy)
+        component.ComponentPatch.set_key(mut patch, component.KEY_ENERGY, eb.view_of())
+    }
+    if data.fluid_mb > 0i64 && data.fluid_key != 0u64 {
+        let fb: [u8; 16] = [0u8; 16]
+        wire.put_u64_le(mut fb, 0u64, data.fluid_key)
+        wire.put_i64_le(mut fb, 8u64, data.fluid_mb)
+        component.ComponentPatch.set_key(mut patch, component.KEY_FLUID, fb)
+    }
+    if data.chem_mb > 0i64 && data.chem_key != 0u64 {
+        let cb: [u8; 16] = [0u8; 16]
+        wire.put_u64_le(mut cb, 0u64, data.chem_key)
+        wire.put_i64_le(mut cb, 8u64, data.chem_mb)
+        component.ComponentPatch.set_key(mut patch, MEK_COMP_KEY_CHEMICAL, cb)
+    }
+    if data.has_config_mode {
+        let mb: [u8; 1] = [data.config_mode]
+        component.ComponentPatch.set_key(mut patch, MEK_COMP_KEY_CONFIG_MODE, mb)
+    }
+    if data.has_tool_mode {
+        let tb: [u8; 1] = [data.tool_mode]
+        component.ComponentPatch.set_key(mut patch, MEK_COMP_KEY_TOOL_MODE, tb)
+    }
+    if data.flags != 0u8 {
+        let fl: [u8; 1] = [data.flags]
+        component.ComponentPatch.set_key(mut patch, MEK_COMP_KEY_FLAGS, fl)
+    }
+    if data.modules_mtlv.len() > 0u64 {
+        component.ComponentPatch.set_key(mut patch, MEK_COMP_KEY_MODULES, data.modules_mtlv.view_of())
+    }
+    if data.block_data.len() > 0u64 {
+        component.ComponentPatch.set_key(mut patch, component.KEY_BLOCK_ENTITY_DATA, data.block_data.view_of())
+    }
+    if data.formula_mtlv.len() > 0u64 {
+        component.ComponentPatch.set_key(mut patch, MEK_COMP_KEY_FORMULA, data.formula_mtlv.view_of())
+    }
+    if data.robit_mtlv.len() > 0u64 {
+        component.ComponentPatch.set_key(mut patch, MEK_COMP_KEY_ROBIT, data.robit_mtlv.view_of())
+    }
+    if data.config_card_mtlv.len() > 0u64 {
+        component.ComponentPatch.set_key(mut patch, MEK_COMP_KEY_CONFIG_CARD, data.config_card_mtlv.view_of())
+    }
+    if data.portable_mtlv.len() > 0u64 {
+        component.ComponentPatch.set_key(mut patch, MEK_COMP_KEY_PORTABLE, data.portable_mtlv.view_of())
+    }
+    if data.custom_name.len() > 0u64 {
+        component.ComponentPatch.set_key(mut patch, component.KEY_CUSTOM_NAME, data.custom_name)
+    }
+    component.encode_patch_checked(patch)
+}
+
+/// Decodes and validates `MekItemMcpData` from strictly canonical `MCP1` component patch bytes.
+/// Returns `.None` on corrupt magic, non-canonical ordering, invalid UTF-8, or malformed field sizes.
+pub fn mek_decode_item_mcp1(raw: [u8]) -> Option<MekItemMcpData> {
+    if !component.is_valid_canonical_patch(raw) {
+        return .None
+    }
+    let .Some(patch) = component.decode_patch(raw) else {
+        return .None
+    }
+    let out: MekItemMcpData = MekItemMcpData.empty()
+    if component.ComponentPatch.get_payload(patch, MEK_COMP_KEY_ITEM_KIND) is .Some(kb) {
+        if kb.len() != 1u64 {
+            return .None
+        }
+        let .Some(k) = MekItemMcpKind.from_u8(kb[0u64]) else {
+            return .None
+        }
+        out.kind = k
+    }
+    if component.ComponentPatch.get_payload(patch, component.KEY_ENERGY) is .Some(eb) {
+        let .Some(en) = component.decode_energy_i64(eb) else {
+            return .None
+        }
+        if en < 0i64 {
+            return .None
+        }
+        out.energy = en
+    }
+    if component.ComponentPatch.get_payload(patch, component.KEY_FLUID) is .Some(fb) {
+        if fb.len() != 16u64 {
+            return .None
+        }
+        let fk: u64 = wire.get_u64_le(fb, 0u64)
+        let fv: i64 = wire.get_i64_le(fb, 8u64)
+        if fv < 0i64 {
+            return .None
+        }
+        out.fluid_key = fk
+        out.fluid_mb = fv
+    }
+    if component.ComponentPatch.get_payload(patch, MEK_COMP_KEY_CHEMICAL) is .Some(cb) {
+        if cb.len() != 16u64 {
+            return .None
+        }
+        let ck: u64 = wire.get_u64_le(cb, 0u64)
+        let cv: i64 = wire.get_i64_le(cb, 8u64)
+        if cv < 0i64 {
+            return .None
+        }
+        out.chem_key = ck
+        out.chem_mb = cv
+    }
+    if component.ComponentPatch.get_payload(patch, MEK_COMP_KEY_CONFIG_MODE) is .Some(mb) {
+        if mb.len() != 1u64 || mb[0u64] >= CONFIGURATOR_MODE_COUNT {
+            return .None
+        }
+        out.config_mode = mb[0u64]
+        out.has_config_mode = true
+    }
+    if component.ComponentPatch.get_payload(patch, MEK_COMP_KEY_TOOL_MODE) is .Some(tb) {
+        if tb.len() != 1u64 {
+            return .None
+        }
+        out.tool_mode = tb[0u64]
+        out.has_tool_mode = true
+    }
+    if component.ComponentPatch.get_payload(patch, MEK_COMP_KEY_FLAGS) is .Some(fl) {
+        if fl.len() != 1u64 {
+            return .None
+        }
+        out.flags = fl[0u64]
+    }
+    if component.ComponentPatch.get_payload(patch, MEK_COMP_KEY_MODULES) is .Some(b) {
+        out.modules_mtlv = mt_copy_bytes_vec(b)
+    }
+    if component.ComponentPatch.get_payload(patch, component.KEY_BLOCK_ENTITY_DATA) is .Some(b) {
+        out.block_data = mt_copy_bytes_vec(b)
+    }
+    if component.ComponentPatch.get_payload(patch, MEK_COMP_KEY_FORMULA) is .Some(b) {
+        out.formula_mtlv = mt_copy_bytes_vec(b)
+    }
+    if component.ComponentPatch.get_payload(patch, MEK_COMP_KEY_ROBIT) is .Some(b) {
+        out.robit_mtlv = mt_copy_bytes_vec(b)
+    }
+    if component.ComponentPatch.get_payload(patch, MEK_COMP_KEY_CONFIG_CARD) is .Some(b) {
+        out.config_card_mtlv = mt_copy_bytes_vec(b)
+    }
+    if component.ComponentPatch.get_payload(patch, MEK_COMP_KEY_PORTABLE) is .Some(b) {
+        out.portable_mtlv = mt_copy_bytes_vec(b)
+    }
+    if component.ComponentPatch.get_payload(patch, component.KEY_CUSTOM_NAME) is .Some(nb) {
+        if !std.bytes.is_valid_utf8(nb) {
+            return .None
+        }
+        let nm: str = std.bytes.to_str(nb) ?? ""
+        out.custom_name = move nm
+    }
+    .Some(move out)
+}
+
+/// Encodes `data` into canonical `MCP1` bytes and interns them into `table`, returning `meta_id`
+/// (`component.META_ID_EMPTY` when the encoded patch is empty).
+pub fn mek_intern_item_mcp1(
+    mut table: component.ComponentInternTable,
+    data: MekItemMcpData,
+) -> Option<u32> {
+    let .Some(canon) = mek_encode_item_mcp1(data) else {
+        return .None
+    }
+    if component.is_empty_canonical_patch(canon.view_of()) {
+        return .Some(component.META_ID_EMPTY)
+    }
+    component.ComponentInternTable.intern_canonical(mut table, canon.view_of())
+}
+
+/// Looks up and decodes `MekItemMcpData` from `meta_id` inside `table`.
+pub fn mek_lookup_item_mcp1(
+    table: component.ComponentInternTable,
+    meta_id: u32,
+) -> Option<MekItemMcpData> {
+    if meta_id == component.META_ID_EMPTY {
+        return .Some(MekItemMcpData.empty())
+    }
+    let .Some(raw) = component.ComponentInternTable.lookup_by_id(table, meta_id) else {
+        return .None
+    }
+    mek_decode_item_mcp1(raw)
+}
+
+/// Encodes a `MekaSuitPiece` into `MekItemMcpData` and interns it in `table`.
+pub fn mek_encode_mekasuit_piece_mcp1(
+    p: MekaSuitPiece,
+    mut table: component.ComponentInternTable,
+) -> Option<u32> {
+    let d: MekItemMcpData = MekItemMcpData.empty()
+    d.kind = .MekaSuit
+    d.energy = p.energy
+    if p.hydrogen_mb > 0i64 {
+        d.chem_key = chemical_key(CHEM_HYDROGEN).bits
+        d.chem_mb = p.hydrogen_mb
+    }
+    if p.nutritional_paste_mb > 0i64 {
+        d.fluid_key = fluid_key(FLUID_NUTRITIONAL_PASTE).bits
+        d.fluid_mb = p.nutritional_paste_mb
+    }
+    d.tool_mode = JetpackMode.to_u8(p.jetpack_mode)
+    d.has_tool_mode = true
+    d.modules_mtlv = MekaSuitPiece.encode_mtlv(p)
+    mek_intern_item_mcp1(mut table, d)
+}
+
+/// Decodes a `MekaSuitPiece` from `meta_id` in `table`.
+pub fn mek_decode_mekasuit_piece_mcp1(
+    table: component.ComponentInternTable,
+    meta_id: u32,
+) -> Option<MekaSuitPiece> {
+    let .Some(d) = mek_lookup_item_mcp1(table, meta_id) else {
+        return .None
+    }
+    if !(d.kind is .MekaSuit) || d.modules_mtlv.len() == 0u64 {
+        return .None
+    }
+    MekaSuitPiece.decode_mtlv(d.modules_mtlv.view_of())
+}
+
+/// Encodes a `MekaToolState` into `MekItemMcpData` and interns it in `table`.
+pub fn mek_encode_mekatool_mcp1(
+    t: MekaToolState,
+    mut table: component.ComponentInternTable,
+) -> Option<u32> {
+    let d: MekItemMcpData = MekItemMcpData.empty()
+    d.kind = .MekaTool
+    d.energy = t.energy
+    d.modules_mtlv = MekaToolState.encode_mtlv(t)
+    mek_intern_item_mcp1(mut table, d)
+}
+
+/// Decodes a `MekaToolState` from `meta_id` in `table`.
+pub fn mek_decode_mekatool_mcp1(
+    table: component.ComponentInternTable,
+    meta_id: u32,
+) -> Option<MekaToolState> {
+    let .Some(d) = mek_lookup_item_mcp1(table, meta_id) else {
+        return .None
+    }
+    if !(d.kind is .MekaTool) || d.modules_mtlv.len() == 0u64 {
+        return .None
+    }
+    MekaToolState.decode_mtlv(d.modules_mtlv.view_of())
+}
+
+/// Encodes an `EnergyCube` (tier + stored FE) into `MCP1` and interns it in `table`.
+pub fn mek_encode_energy_cube_mcp1(
+    cube: EnergyCube,
+    mut table: component.ComponentInternTable,
+) -> Option<u32> {
+    let d: MekItemMcpData = MekItemMcpData.empty()
+    d.kind = .EnergyCube
+    d.energy = cube.energy
+    d.tool_mode = tier_to_u8(cube.tier)
+    d.has_tool_mode = true
+    mek_intern_item_mcp1(mut table, d)
+}
+
+/// Decodes an `EnergyCube` from `meta_id` in `table`.
+pub fn mek_decode_energy_cube_mcp1(
+    table: component.ComponentInternTable,
+    meta_id: u32,
+) -> Option<EnergyCube> {
+    let .Some(d) = mek_lookup_item_mcp1(table, meta_id) else {
+        return .None
+    }
+    if !(d.kind is .EnergyCube) || !d.has_tool_mode {
+        return .None
+    }
+    let .Some(tier) = tier_from_u8(d.tool_mode) else {
+        return .None
+    }
+    let cube: EnergyCube = EnergyCube.new(tier)
+    if d.energy > 0i64 {
+        let _: i64 = EnergyCube.insert(mut cube, d.energy, false)
+    }
+    .Some(cube)
+}
+
+/// Encodes a `StandaloneJetpackState` into `MCP1` and interns it in `table`.
+pub fn mek_encode_jetpack_mcp1(
+    jp: StandaloneJetpackState,
+    mut table: component.ComponentInternTable,
+) -> Option<u32> {
+    let d: MekItemMcpData = MekItemMcpData.empty()
+    d.kind = .Jetpack
+    if jp.hydrogen_mb > 0i64 {
+        d.chem_key = chemical_key(CHEM_HYDROGEN).bits
+        d.chem_mb = jp.hydrogen_mb
+    }
+    d.tool_mode = JetpackMode.to_u8(jp.mode)
+    d.has_tool_mode = true
+    d.flags = if jp.armored { 1u8 } else { 0u8 }
+    mek_intern_item_mcp1(mut table, d)
+}
+
+/// Decodes a `StandaloneJetpackState` from `meta_id` in `table`.
+pub fn mek_decode_jetpack_mcp1(
+    table: component.ComponentInternTable,
+    meta_id: u32,
+) -> Option<StandaloneJetpackState> {
+    let .Some(d) = mek_lookup_item_mcp1(table, meta_id) else {
+        return .None
+    }
+    if !(d.kind is .Jetpack) {
+        return .None
+    }
+    let jp: StandaloneJetpackState = StandaloneJetpackState.new((d.flags & 1u8) != 0u8)
+    let _: i64 = StandaloneJetpackState.fill(mut jp, d.chem_mb)
+    if d.has_tool_mode {
+        if JetpackMode.from_u8(d.tool_mode) is .Some(m) { jp.mode = m }
+    }
+    .Some(jp)
+}
+
+/// Encodes a `ConfiguratorState` into `MCP1` and interns it in `table`.
+pub fn mek_encode_configurator_mcp1(
+    cfg: ConfiguratorState,
+    mut table: component.ComponentInternTable,
+) -> Option<u32> {
+    let d: MekItemMcpData = MekItemMcpData.empty()
+    d.kind = .Configurator
+    d.energy = cfg.energy
+    d.config_mode = ConfiguratorMode.to_u8(cfg.mode)
+    d.has_config_mode = true
+    mek_intern_item_mcp1(mut table, d)
+}
+
+/// Decodes a `ConfiguratorState` from `meta_id` in `table`.
+pub fn mek_decode_configurator_mcp1(
+    table: component.ComponentInternTable,
+    meta_id: u32,
+) -> Option<ConfiguratorState> {
+    let .Some(d) = mek_lookup_item_mcp1(table, meta_id) else {
+        return .None
+    }
+    if !(d.kind is .Configurator) {
+        return .None
+    }
+    let cfg: ConfiguratorState = ConfiguratorState.new()
+    cfg.energy = if d.energy > cfg.energy_cap { cfg.energy_cap } else { d.energy }
+    if d.has_config_mode {
+        if ConfiguratorMode.from_u8(d.config_mode) is .Some(m) { cfg.mode = m }
+    }
+    .Some(cfg)
+}
+
+/// Encodes a `GaugeDropperState` into `MCP1` and interns it in `table`.
+pub fn mek_encode_gauge_dropper_mcp1(
+    gd: GaugeDropperState,
+    mut table: component.ComponentInternTable,
+) -> Option<u32> {
+    let d: MekItemMcpData = MekItemMcpData.empty()
+    d.kind = .GaugeDropper
+    if gd.amount_mb > 0i64 && gd.key != 0u64 {
+        if gd.content_kind is .Fluid {
+            d.fluid_key = gd.key
+            d.fluid_mb = gd.amount_mb
+        } else if gd.content_kind is .Chemical {
+            d.chem_key = gd.key
+            d.chem_mb = gd.amount_mb
+        }
+    }
+    mek_intern_item_mcp1(mut table, d)
+}
+
+/// Decodes a `GaugeDropperState` from `meta_id` in `table`.
+pub fn mek_decode_gauge_dropper_mcp1(
+    table: component.ComponentInternTable,
+    meta_id: u32,
+) -> Option<GaugeDropperState> {
+    let .Some(d) = mek_lookup_item_mcp1(table, meta_id) else {
+        return .None
+    }
+    if !(d.kind is .GaugeDropper) {
+        return .None
+    }
+    let gd: GaugeDropperState = GaugeDropperState.new()
+    if d.fluid_mb > 0i64 && d.fluid_key != 0u64 {
+        gd.content_kind = .Fluid
+        gd.key = d.fluid_key
+        gd.amount_mb = if d.fluid_mb > gd.capacity_mb { gd.capacity_mb } else { d.fluid_mb }
+    } else if d.chem_mb > 0i64 && d.chem_key != 0u64 {
+        gd.content_kind = .Chemical
+        gd.key = d.chem_key
+        gd.amount_mb = if d.chem_mb > gd.capacity_mb { gd.capacity_mb } else { d.chem_mb }
+    }
+    .Some(gd)
+}
+
+/// Encodes a `CraftingFormula` into `MCP1` and interns it in `table`.
+pub fn mek_encode_crafting_formula_mcp1(
+    f: CraftingFormula,
+    mut table: component.ComponentInternTable,
+) -> Option<u32> {
+    let d: MekItemMcpData = MekItemMcpData.empty()
+    d.kind = .CraftingFormula
+    d.formula_mtlv = CraftingFormula.encode_mtlv(f)
+    mek_intern_item_mcp1(mut table, d)
+}
+
+/// Decodes a `CraftingFormula` from `meta_id` in `table`.
+pub fn mek_decode_crafting_formula_mcp1(
+    table: component.ComponentInternTable,
+    meta_id: u32,
+) -> Option<CraftingFormula> {
+    let .Some(d) = mek_lookup_item_mcp1(table, meta_id) else {
+        return .None
+    }
+    if !(d.kind is .CraftingFormula) || d.formula_mtlv.len() == 0u64 {
+        return .None
+    }
+    CraftingFormula.decode_mtlv(d.formula_mtlv.view_of())
+}
+
+/// Encodes a picked-up `Robit` (`RobitState` + `RobitAuxState`) into `MCP1` and interns it in `table`.
+pub fn mek_encode_robit_mcp1(
+    r: RobitState,
+    aux: RobitAuxState,
+    mut table: component.ComponentInternTable,
+) -> Option<u32> {
+    let d: MekItemMcpData = MekItemMcpData.empty()
+    d.kind = .Robit
+    d.energy = r.energy
+    d.custom_name = aux.name.clone()
+    d.robit_mtlv = robit_encode_item_mtlv(r, aux)
+    mek_intern_item_mcp1(mut table, d)
+}
+
+/// Decodes a picked-up `Robit` (`RobitState`, `RobitAuxState`) from `meta_id` in `table`.
+pub fn mek_decode_robit_mcp1(
+    table: component.ComponentInternTable,
+    meta_id: u32,
+) -> Option<(RobitState, RobitAuxState)> {
+    let .Some(d) = mek_lookup_item_mcp1(table, meta_id) else {
+        return .None
+    }
+    if !(d.kind is .Robit) || d.robit_mtlv.len() == 0u64 {
+        return .None
+    }
+    robit_decode_item_mtlv(d.robit_mtlv.view_of())
+}
+
+/// Encodes a `PortableTeleporter` into `MCP1` and interns it in `table`.
+pub fn mek_encode_portable_teleporter_mcp1(
+    pt: PortableTeleporter,
+    mut table: component.ComponentInternTable,
+) -> Option<u32> {
+    let d: MekItemMcpData = MekItemMcpData.empty()
+    d.kind = .PortableTeleporter
+    d.energy = pt.energy
+    d.portable_mtlv = PortableTeleporter.encode_mtlv(pt)
+    mek_intern_item_mcp1(mut table, d)
+}
+
+/// Decodes a `PortableTeleporter` from `meta_id` in `table`.
+pub fn mek_decode_portable_teleporter_mcp1(
+    table: component.ComponentInternTable,
+    meta_id: u32,
+) -> Option<PortableTeleporter> {
+    let .Some(d) = mek_lookup_item_mcp1(table, meta_id) else {
+        return .None
+    }
+    if !(d.kind is .PortableTeleporter) || d.portable_mtlv.len() == 0u64 {
+        return .None
+    }
+    PortableTeleporter.decode_mtlv(d.portable_mtlv.view_of())
+}
+
+/// Wraps the non-blacklisted Mekanism block at `(dim, x, y, z)` in a `CardboardBox` and interns
+/// its serialized `MTLV` snapshot as a canonical `MCP1` patch inside `table`, returning `meta_id`.
+pub fn cardboard_wrap_to_mcp1(
+    mut st: MekModState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    mut table: component.ComponentInternTable,
+) -> Option<u32> {
+    let .Some(snap_mtlv) = cardboard_wrap(mut st, dim, x, y, z) else {
+        return .None
+    }
+    let d: MekItemMcpData = MekItemMcpData.empty()
+    d.kind = .CardboardBox
+    d.block_data = move snap_mtlv
+    mek_intern_item_mcp1(mut table, d)
+}
+
+/// Unwraps a `CardboardBox` stored under `meta_id` in `table` back onto `(dim, x, y, z)` in `st`.
+pub fn cardboard_unwrap_from_mcp1(
+    mut st: MekModState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    meta_id: u32,
+    table: component.ComponentInternTable,
+) -> bool {
+    let .Some(d) = mek_lookup_item_mcp1(table, meta_id) else {
+        return false
+    }
+    if !(d.kind is .CardboardBox) || d.block_data.len() == 0u64 {
+        return false
+    }
+    cardboard_unwrap(mut st, dim, x, y, z, d.block_data.view_of())
+}
+
+/// Wraps any generic non-air world block (e.g. vanilla chest/spawner or cross-mod tile entity)
+/// into a canonical `MCP1` patch in `table` and sets the block at `(dim, x, y, z)` to `box_state`.
+pub fn cardboard_wrap_world_block(
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    block_id: str,
+    block_state: u32,
+    box_state: u32,
+    tile_payload: [u8],
+    mut table: component.ComponentInternTable,
+) -> Option<u32> needs { marrow.WorldWrite } {
+    if block_state == 0u32 || block_id.len() == 0u64 {
+        return .None
+    }
+    let w: save.SaveWriter = save.SaveWriter.with_capacity(CARDBOARD_MTLV_SCHEMA_VER, 64u64 + tile_payload.len())
+    save.SaveWriter.put_str(mut w, 100u16, block_id)
+    save.SaveWriter.put_u32(mut w, 101u16, block_state)
+    if tile_payload.len() > 0u64 {
+        save.SaveWriter.put_bytes(mut w, 102u16, tile_payload)
+    }
+    let d: MekItemMcpData = MekItemMcpData.empty()
+    d.kind = .CardboardBox
+    d.flags = 1u8
+    d.block_data = save.SaveWriter.finish(move w)
+    let .Some(mid) = mek_intern_item_mcp1(mut table, d) else {
+        return .None
+    }
+    marrow.WorldWrite.set_block(dim, x, y, z, box_state)
+    marrow.WorldWrite.mark_section_dirty(
+        dim,
+        prim.floor_div_i32(x, 16i32),
+        prim.floor_div_i32(y, 16i32),
+        prim.floor_div_i32(z, 16i32),
+    )
+    .Some(mid)
+}
+
+/// Unwraps a generic world block wrapped by `cardboard_wrap_world_block` from `meta_id` in `table`,
+/// restoring `block_state` at `(dim, x, y, z)` and returning `.Some((block_id, block_state, tile_payload))`.
+pub fn cardboard_unwrap_world_block(
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    meta_id: u32,
+    table: component.ComponentInternTable,
+) -> Option<(str, u32, Vec<u8>)> needs { marrow.WorldWrite } {
+    let .Some(d) = mek_lookup_item_mcp1(table, meta_id) else {
+        return .None
+    }
+    if !(d.kind is .CardboardBox) || (d.flags & 1u8) == 0u8 || d.block_data.len() == 0u64 {
+        return .None
+    }
+    let .Some(r) = save.SaveReader.open(d.block_data.view_of()) else {
+        return .None
+    }
+    let .Some(bid_ref) = save.SaveReader.get_optional_str(r, 100u16) else {
+        return .None
+    }
+    let bid: str = bid_ref.clone()
+    let .Some(bstate) = save.SaveReader.get_optional_u32(r, 101u16) else {
+        return .None
+    }
+    let payload: Vec<u8> = match save.SaveReader.get_optional_bytes(r, 102u16) {
+        .Some(pb) => mt_copy_bytes_vec(pb),
+        .None => Vec.new<u8>(),
+    }
+    marrow.WorldWrite.set_block(dim, x, y, z, bstate)
+    marrow.WorldWrite.mark_section_dirty(
+        dim,
+        prim.floor_div_i32(x, 16i32),
+        prim.floor_div_i32(y, 16i32),
+        prim.floor_div_i32(z, 16i32),
+    )
+    .Some((move bid, bstate, move payload))
 }

@@ -29,6 +29,15 @@ pub const TX_EDGE_RESTRICTIVE: u16 = 1u16 << 0u16
 /// Edge flag bit marking a temporarily blocked edge (e.g. redstone-disabled Diversion Transporter).
 pub const TX_EDGE_BLOCKED: u16 = 1u16 << 1u16
 
+/// Upstream Mekanism `RestrictiveTransporter` path-length weight penalty (`+1,000` blocks).
+pub const TRANSIT_RESTRICTIVE_PENALTY: u32 = 1_000u32
+
+/// Dijkstra edge traversal cost for a normal Logistical Transporter edge (`1`).
+pub const TRANSIT_EDGE_COST_NORMAL: u32 = 1u32
+
+/// Dijkstra edge traversal cost for a Restrictive Transporter edge (`1 + 1,000 = 1,001`).
+pub const TRANSIT_EDGE_COST_RESTRICTIVE: u32 = 1_001u32
+
 /// Schema fingerprint for `MSAV1`-framed `TransitRing` persistence blobs.
 pub const TRANSIT_SCHEMA_HASH: u64 = 0x4D45_4B5F_5452_4E47u64
 
@@ -40,8 +49,7 @@ priv const TR_HEADER_BYTES: u64 = 16u64
 priv const TR_RECORD_BYTES: u64 = 52u64
 priv const TR_MAX_BLOB_BYTES: u32 = 67_108_864u32
 priv const TR_FLAG_RETURNING: u8 = 1u8 << 0u8
-priv const TR_BFS_MODE_NORMAL: u8 = 0u8
-priv const TR_BFS_MODE_ALLOW_RESTRICTIVE: u8 = 1u8
+// Weighted Dijkstra uses TRANSIT_EDGE_COST_NORMAL (1) and TRANSIT_EDGE_COST_RESTRICTIVE (1001).
 
 /// Routing color tag for `LogisticalTransporter` packets and Logistical Sorter filtering.
 ///
@@ -286,6 +294,12 @@ pub struct TransitRing {
     pub bfs_queue: Vec<u32>
     /// Current BFS stamp generation (`0` reserved for unvisited).
     pub bfs_gen: u32
+    /// Pre-allocated Dijkstra tentative distance per node slot.
+    priv dij_dist: Vec<u32>
+    /// Pre-allocated indexed binary min-heap of node IDs.
+    priv dij_heap: Vec<u32>
+    /// Pre-allocated heap position index per node slot (`TRANSIT_NODE_NONE` when popped).
+    priv dij_pos: Vec<u32>
 }
 
 /// Allocates a `TransitRing` with fixed packet capacity `capacity` and empty routing scratch.
@@ -334,6 +348,9 @@ pub fn TransitRing.with_capacity(packet_cap: u32, node_cap: u32) -> TransitRing 
         bfs_first_hop: Vec.filled<u32>(n_u, TRANSIT_NODE_NONE)
         bfs_queue: Vec.with_capacity<u32>(n_u)
         bfs_gen: 0u32
+        dij_dist: Vec.filled<u32>(n_u, 0u32)
+        dij_heap: Vec.filled<u32>(n_u, 0u32)
+        dij_pos: Vec.filled<u32>(n_u, TRANSIT_NODE_NONE)
     }
 }
 
@@ -344,6 +361,9 @@ pub fn TransitRing.reserve_graph(mut ring: TransitRing, node_cap: u32) {
         while ring.bfs_stamp.len() < want {
             ring.bfs_stamp.push(0u32)
             ring.bfs_first_hop.push(TRANSIT_NODE_NONE)
+            ring.dij_dist.push(0u32)
+            ring.dij_heap.push(0u32)
+            ring.dij_pos.push(TRANSIT_NODE_NONE)
         }
         ring.bfs_queue.clear()
         ring.bfs_queue.reserve(want)
@@ -676,59 +696,136 @@ priv fn tr_has_open_edge(
     false
 }
 
-priv fn tr_bfs_first_hop_pass(
+priv fn tr_heap_swap(mut heap: [u32], mut pos: [u32], i: u64, j: u64) {
+    let a: u32 = heap[i]
+    let b: u32 = heap[j]
+    heap[i] = b
+    heap[j] = a
+    pos[b.to_u64()] = i.to_u32()
+    pos[a.to_u64()] = j.to_u32()
+}
+
+priv fn tr_heap_sift_up(mut heap: [u32], mut pos: [u32], dist: [u32], start_i: u64) {
+    let i: u64 = start_i
+    while i > 0u64 {
+        let p: u64 = (i - 1u64) >> 1u64
+        let du: u32 = dist[heap[i].to_u64()]
+        let dp: u32 = dist[heap[p].to_u64()]
+        if du < dp || (du == dp && heap[i] < heap[p]) {
+            tr_heap_swap(mut heap, mut pos, i, p)
+            i = p
+        } else {
+            break
+        }
+    }
+}
+
+priv fn tr_heap_sift_down(mut heap: [u32], mut pos: [u32], dist: [u32], len: u64, start_i: u64) {
+    let i: u64 = start_i
+    while true {
+        let l: u64 = i * 2u64 + 1u64
+        if l >= len {
+            break
+        }
+        let r: u64 = l + 1u64
+        let best: u64 = l
+        if r < len {
+            let dl: u32 = dist[heap[l].to_u64()]
+            let dr: u32 = dist[heap[r].to_u64()]
+            if dr < dl || (dr == dl && heap[r] < heap[l]) {
+                best = r
+            }
+        }
+        let di: u32 = dist[heap[i].to_u64()]
+        let db: u32 = dist[heap[best].to_u64()]
+        if db < di || (db == di && heap[best] < heap[i]) {
+            tr_heap_swap(mut heap, mut pos, i, best)
+            i = best
+        } else {
+            break
+        }
+    }
+}
+
+priv fn tr_dijkstra_route(
     mut ring: TransitRing,
     csr: graph.CsrGraph,
     start: u32,
     goal: u32,
     packet_color: u8,
     node_colors: [u8],
-    mode: u8,
-) -> u32 {
+) -> (u32, u32) {
     let n: u32 = graph.CsrGraph.node_count(csr)
     if start >= n || goal >= n {
-        return TRANSIT_NODE_NONE
+        return (TRANSIT_NODE_NONE, TRANSIT_NODE_NONE)
     }
     if start == goal {
-        return start
+        return (start, 0u32)
     }
-    let allow_rest: bool = mode == TR_BFS_MODE_ALLOW_RESTRICTIVE
     let stamp: u32 = tr_next_bfs_gen(mut ring)
-    ring.bfs_stamp[start.to_u64()] = stamp
-    ring.bfs_first_hop[start.to_u64()] = start
-    ring.bfs_queue.clear()
-    ring.bfs_queue.push(start)
+    let su: u64 = start.to_u64()
+    ring.bfs_stamp[su] = stamp
+    ring.bfs_first_hop[su] = start
+    ring.dij_dist[su] = 0u32
+    ring.dij_heap[0u64] = start
+    ring.dij_pos[su] = 0u32
+    let hlen: u64 = 1u64
 
-    let head: u64 = 0u64
-    while head < ring.bfs_queue.len() {
-        let u: u32 = ring.bfs_queue[head]
-        head += 1u64
+    while hlen > 0u64 {
+        let u: u32 = ring.dij_heap[0u64]
+        let uu: u64 = u.to_u64()
+        let du: u32 = ring.dij_dist[uu]
+        hlen -= 1u64
+        ring.dij_pos[uu] = TRANSIT_NODE_NONE
+        if hlen > 0u64 {
+            let tail: u32 = ring.dij_heap[hlen]
+            ring.dij_heap[0u64] = tail
+            ring.dij_pos[tail.to_u64()] = 0u32
+            tr_heap_sift_down(mut ring.dij_heap.view_of_mut(), mut ring.dij_pos.view_of_mut(), ring.dij_dist.view_of(), hlen, 0u64)
+        }
+        if u == goal {
+            return (ring.bfs_first_hop[uu], du)
+        }
         let (lo, hi) = graph.CsrGraph.neighbors_range(csr, u)
         let ei: u64 = lo.to_u64()
         let end: u64 = hi.to_u64()
         while ei < end {
             let f: u16 = csr.edge_flags[ei]
-            let blocked: bool = (f & TX_EDGE_BLOCKED) != 0u16
-            let restricted: bool = !allow_rest && (f & TX_EDGE_RESTRICTIVE) != 0u16
-            if !blocked && !restricted {
+            if (f & TX_EDGE_BLOCKED) == 0u16 {
                 let v: u32 = csr.col_idx[ei]
                 let vu: u64 = v.to_u64()
-                if vu < n.to_u64() && ring.bfs_stamp[vu] != stamp {
-                    if transit_color_allows(tr_node_color(node_colors, v), packet_color) {
-                        let fh: u32 = if u == start { v } else { ring.bfs_first_hop[u.to_u64()] }
-                        if v == goal {
-                            return fh
-                        }
+                if vu < n.to_u64() && transit_color_allows(tr_node_color(node_colors, v), packet_color) {
+                    let w: u32 = if (f & TX_EDGE_RESTRICTIVE) != 0u16 {
+                        TRANSIT_EDGE_COST_RESTRICTIVE
+                    } else {
+                        TRANSIT_EDGE_COST_NORMAL
+                    }
+                    let nd: u32 = if TRANSIT_NODE_NONE - 1u32 - du < w { TRANSIT_NODE_NONE - 1u32 } else { du + w }
+                    let unseen: bool = ring.bfs_stamp[vu] != stamp
+                    if unseen || nd < ring.dij_dist[vu] {
+                        let fh: u32 = if u == start { v } else { ring.bfs_first_hop[uu] }
                         ring.bfs_stamp[vu] = stamp
                         ring.bfs_first_hop[vu] = fh
-                        ring.bfs_queue.push(v)
+                        ring.dij_dist[vu] = nd
+                        if unseen {
+                            let idx: u64 = hlen
+                            hlen += 1u64
+                            ring.dij_heap[idx] = v
+                            ring.dij_pos[vu] = idx.to_u32()
+                            tr_heap_sift_up(mut ring.dij_heap.view_of_mut(), mut ring.dij_pos.view_of_mut(), ring.dij_dist.view_of(), idx)
+                        } else {
+                            let p_u32: u32 = ring.dij_pos[vu]
+                            if p_u32 != TRANSIT_NODE_NONE {
+                                tr_heap_sift_up(mut ring.dij_heap.view_of_mut(), mut ring.dij_pos.view_of_mut(), ring.dij_dist.view_of(), p_u32.to_u64())
+                            }
+                        }
                     }
                 }
             }
             ei += 1u64
         }
     }
-    TRANSIT_NODE_NONE
+    (TRANSIT_NODE_NONE, TRANSIT_NODE_NONE)
 }
 
 priv fn tr_choose_next_hop(
@@ -742,27 +839,31 @@ priv fn tr_choose_next_hop(
     if !graph.GridManager.same_component(gm, start, goal) {
         return TRANSIT_NODE_NONE
     }
-    let normal: u32 = tr_bfs_first_hop_pass(
-        mut ring,
-        gm.csr,
-        start,
-        goal,
-        packet_color,
-        node_colors,
-        TR_BFS_MODE_NORMAL,
-    )
-    if normal != TRANSIT_NODE_NONE {
-        return normal
+    let (fh, _): (u32, u32) = tr_dijkstra_route(mut ring, gm.csr, start, goal, packet_color, node_colors)
+    fh
+}
+
+/// Computes the weighted Dijkstra shortest-path cost from `start` to `goal` using upstream
+/// Mekanism `RestrictiveTransporter` edge costs (`1` normal, `1,001` restrictive).
+/// Returns `.None` when unreachable or blocked by diversion/color filtering.
+pub fn TransitRing.shortest_path_cost(
+    mut ring: TransitRing,
+    gm: graph.GridManager,
+    start: u32,
+    goal: u32,
+    packet_color: u8,
+    node_colors: [u8],
+) -> Option<u32> {
+    TransitRing.reserve_graph(mut ring, graph.CsrGraph.node_count(gm.csr))
+    if !graph.GridManager.same_component(gm, start, goal) {
+        return .None
     }
-    tr_bfs_first_hop_pass(
-        mut ring,
-        gm.csr,
-        start,
-        goal,
-        packet_color,
-        node_colors,
-        TR_BFS_MODE_ALLOW_RESTRICTIVE,
-    )
+    let (fh, cost): (u32, u32) = tr_dijkstra_route(mut ring, gm.csr, start, goal, packet_color, node_colors)
+    if fh == TRANSIT_NODE_NONE {
+        .None
+    } else {
+        .Some(cost)
+    }
 }
 
 priv fn tr_emit_and_release(

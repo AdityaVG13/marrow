@@ -1172,9 +1172,256 @@ pub fn robit_compute_repair(
     (storage.SlotStack.new(left.item_hash, 1i32, 1i32, left.meta_id), new_dmg, xp)
 }
 
-/// Encodes `aux` (name, home/cur dim, toggles, active tab, burn counters) into tagged `MTLV`.
+/// Upstream Mekanism 10.7.19 Chargepad capacity in FE (`2,048,000 J = 819,200 FE`).
+pub const CHARGEPAD_UPSTREAM_CAP_FE: i64 = 819_200i64
+
+/// Upstream Mekanism 10.7.19 Chargepad transfer rate in FE/t (`1,024,000 J/t = 409,600 FE/t`).
+pub const CHARGEPAD_UPSTREAM_RATE_FE: i64 = 409_600i64
+
+/// Cosmetic skin ID for the unlockable Allay Robit skin (`1`).
+pub const ROBIT_SKIN_ALLAY: u8 = 1u8
+
+/// Total number of Robit panel/sub-tab views (`8`).
+pub const ROBIT_PANEL_TAB_COUNT: u8 = 8u8
+
+/// Full 8-tab Robit screen navigation (5 core tabs plus Security, Rename, and Skin panels).
+/// Keeps the existing 5-variant `RobitTab` enum unchanged for layout compatibility.
+@derive(Copy, Eq)
+pub enum RobitPanelTab {
+    /// Main status and toggle tab (`0`).
+    Main
+    /// Portable 3x3 crafting table tab (`1`).
+    Crafting
+    /// 27-slot internal chest inventory tab (`2`).
+    Inventory
+    /// Built-in furnace smelting tab (`3`).
+    Smelting
+    /// Portable anvil repair tab (`4`).
+    Repair
+    /// Ownership and security mode tab (`5`).
+    Security
+    /// Nameplate rename sub-tab (`6`).
+    Rename
+    /// Cosmetic skin selector sub-tab (`7`).
+    Skin
+}
+
+/// Encodes `tab` as `u8` (`0..=7`).
+pub fn RobitPanelTab.to_u8(tab: RobitPanelTab) -> u8 {
+    match tab {
+        .Main => 0u8,
+        .Crafting => 1u8,
+        .Inventory => 2u8,
+        .Smelting => 3u8,
+        .Repair => 4u8,
+        .Security => 5u8,
+        .Rename => 6u8,
+        .Skin => 7u8,
+    }
+}
+
+/// Decodes `RobitPanelTab` from `u8` (`0..=7`).
+pub fn RobitPanelTab.from_u8(raw: u8) -> Option<RobitPanelTab> {
+    if raw == 0u8 { .Some(.Main) }
+    else if raw == 1u8 { .Some(.Crafting) }
+    else if raw == 2u8 { .Some(.Inventory) }
+    else if raw == 3u8 { .Some(.Smelting) }
+    else if raw == 4u8 { .Some(.Repair) }
+    else if raw == 5u8 { .Some(.Security) }
+    else if raw == 6u8 { .Some(.Rename) }
+    else if raw == 7u8 { .Some(.Skin) }
+    else { .None }
+}
+
+/// Returns the display label for `tab`.
+pub fn RobitPanelTab.label(tab: RobitPanelTab) -> str {
+    match tab {
+        .Main => "Main",
+        .Crafting => "Crafting",
+        .Inventory => "Inventory",
+        .Smelting => "Smelting",
+        .Repair => "Repair",
+        .Security => "Security",
+        .Rename => "Rename",
+        .Skin => "Skin",
+    }
+}
+
+/// Lifts a 5-variant `RobitTab` into the full 8-variant `RobitPanelTab`.
+pub fn RobitPanelTab.from_core(tab: RobitTab) -> RobitPanelTab {
+    match tab {
+        .Main => .Main,
+        .Crafting => .Crafting,
+        .Inventory => .Inventory,
+        .Smelting => .Smelting,
+        .Repair => .Repair,
+    }
+}
+
+/// Projects `tab` back to a 5-variant `RobitTab`, returning `.Main` for modal sub-tabs.
+pub fn RobitPanelTab.to_core(tab: RobitPanelTab) -> RobitTab {
+    match tab {
+        .Main => .Main,
+        .Crafting => .Crafting,
+        .Inventory => .Inventory,
+        .Smelting => .Smelting,
+        .Repair => .Repair,
+        _ => .Main,
+    }
+}
+
+/// Sets `r`'s cosmetic skin ID (modulo `ROBIT_SKIN_COUNT`) and returns the new skin ID.
+pub fn robit_set_skin(mut r: RobitState, skin_id: u8) -> u8 {
+    let clamped: u8 = skin_id % ROBIT_SKIN_COUNT
+    r.skin_id = clamped
+    clamped
+}
+
+/// Unlocks and applies the Allay Robit skin (`ROBIT_SKIN_ALLAY`) when not already active.
+/// Returns `true` when the skin changed to Allay.
+pub fn robit_unlock_allay_skin(mut r: RobitState) -> bool {
+    if r.skin_id == ROBIT_SKIN_ALLAY {
+        return false
+    }
+    r.skin_id = ROBIT_SKIN_ALLAY
+    true
+}
+
+/// Advances Robit's built-in furnace using upstream Mekanism FE-only power (no solid fuel burn).
+/// Returns `true` on the tick a smelted item is produced into `aux.smelt_output`.
+pub fn robit_step_furnace_fe_only(
+    mut r: RobitState,
+    mut aux: RobitAuxState,
+    recipes: craft.RecipeIndex,
+) -> bool {
+    if storage.SlotStack.is_empty(aux.smelt_input) {
+        r.smelting_progress = 0i32
+        return false
+    }
+    let .Some((out_key, out_cnt)) = robit_find_smelt_output(aux.smelt_input.item_hash, recipes) else {
+        r.smelting_progress = 0i32
+        return false
+    }
+    let fits: bool = if storage.SlotStack.is_empty(aux.smelt_output) {
+        out_cnt <= 64i32
+    } else {
+        aux.smelt_output.item_hash == out_key
+            && aux.smelt_output.count + out_cnt <= storage.SlotStack.effective_max(aux.smelt_output)
+    }
+    if !fits || r.energy < ROBIT_SMELT_ENERGY_PER_TICK {
+        r.smelting_progress = 0i32
+        return false
+    }
+    r.energy -= ROBIT_SMELT_ENERGY_PER_TICK
+    r.smelting_progress += 1i32
+    if r.smelting_progress >= ROBIT_SMELT_TICKS {
+        r.smelting_progress = 0i32
+        aux.smelt_input.count -= 1i32
+        if aux.smelt_input.count <= 0i32 {
+            aux.smelt_input = storage.SlotStack.empty()
+        }
+        if storage.SlotStack.is_empty(aux.smelt_output) {
+            aux.smelt_output = storage.SlotStack.new(out_key, out_cnt, 64i32, 0u32)
+        } else {
+            aux.smelt_output.count += out_cnt
+        }
+        return true
+    }
+    false
+}
+
+priv fn robit_put_slot(mut w: save.SaveWriter, tag: u16, st: storage.SlotStack) {
+    if storage.SlotStack.is_empty(st) {
+        return
+    }
+    let buf: [u8; 20] = [0u8; 20]
+    wire.put_u64_le(mut buf, 0u64, st.item_hash)
+    wire.put_i32_le(mut buf, 8u64, st.count)
+    wire.put_i32_le(mut buf, 12u64, st.max_stack)
+    wire.put_u32_le(mut buf, 16u64, st.meta_id)
+    save.SaveWriter.put_bytes(mut w, tag, buf)
+}
+
+priv fn robit_get_slot(r: save.SaveReader, tag: u16) -> storage.SlotStack {
+    let .Some(b) = save.SaveReader.get_optional_bytes(r, tag) else {
+        return storage.SlotStack.empty()
+    }
+    if b.len() != 20u64 {
+        return storage.SlotStack.empty()
+    }
+    let ih: u64 = wire.get_u64_le(b, 0u64)
+    let cnt: i32 = wire.get_i32_le(b, 8u64)
+    let ms: i32 = wire.get_i32_le(b, 12u64)
+    let mid: u32 = wire.get_u32_le(b, 16u64)
+    if ih == 0u64 || cnt <= 0i32 {
+        return storage.SlotStack.empty()
+    }
+    storage.SlotStack.new(ih, cnt, if ms <= 0i32 { 64i32 } else { ms }, mid)
+}
+
+/// Encodes a picked-up Robit's persistent item state (energy, cap, skin, mode, 27-slot inventory,
+/// and `RobitAuxState` including furnace/craft/repair slots) into tagged `MTLV` bytes for `MCP1`.
+pub fn robit_encode_item_mtlv(r: RobitState, aux: RobitAuxState) -> Vec<u8> {
+    let w: save.SaveWriter = save.SaveWriter.with_capacity(ROBIT_AUX_MTLV_VER, 256u64)
+    save.SaveWriter.put_i64(mut w, 1u16, r.energy)
+    save.SaveWriter.put_i64(mut w, 2u16, r.energy_cap)
+    save.SaveWriter.put_u8(mut w, 3u16, r.skin_id)
+    save.SaveWriter.put_u8(mut w, 4u16, RobitMode.to_u8(r.mode))
+    save.SaveWriter.put_i64(mut w, 5u16, r.smelting_progress.to_i64())
+    let inv_bin: Vec<u8> = resource.Inventory.serialize_bin(r.inv)
+    save.SaveWriter.put_bytes(mut w, 6u16, inv_bin.view_of())
+    let aux_bin: Vec<u8> = RobitAuxState.encode_mtlv(aux)
+    save.SaveWriter.put_bytes(mut w, 7u16, aux_bin.view_of())
+    save.SaveWriter.finish(move w)
+}
+
+/// Decodes a picked-up Robit item snapshot produced by `robit_encode_item_mtlv`.
+pub fn robit_decode_item_mtlv(raw: [u8]) -> Option<(RobitState, RobitAuxState)> {
+    let .Some(rd) = save.SaveReader.open(raw) else {
+        return .None
+    }
+    let cap_raw: i64 = save.SaveReader.get_optional_i64(rd, 2u16) ?? ROBIT_DEFAULT_ENERGY_CAP
+    if cap_raw <= 0i64 {
+        return .None
+    }
+    let en_raw: i64 = save.SaveReader.get_optional_i64(rd, 1u16) ?? 0i64
+    let en: i64 = if en_raw < 0i64 { 0i64 } else if en_raw > cap_raw { cap_raw } else { en_raw }
+    let r: RobitState = RobitState.new(ai.EntityId { bits: 0u64 }, robit_pos(0.0f64, 0.0f64, 0.0f64))
+    r.energy_cap = cap_raw
+    r.energy = en
+    if save.SaveReader.get_optional_u8(rd, 3u16) is .Some(sk) {
+        r.skin_id = sk % ROBIT_SKIN_COUNT
+    }
+    if save.SaveReader.get_optional_u8(rd, 4u16) is .Some(mr) {
+        if RobitMode.from_u8(mr) is .Some(m) { r.mode = m }
+    }
+    if save.SaveReader.get_optional_i64(rd, 5u16) is .Some(sp) {
+        r.smelting_progress = if sp < 0i64 { 0i32 } else if sp >= ROBIT_SMELT_TICKS.to_i64() { ROBIT_SMELT_TICKS - 1i32 } else { sp.to_i32() }
+    }
+    if save.SaveReader.get_optional_bytes(rd, 6u16) is .Some(ib) {
+        let .Some(inv) = resource.Inventory.deserialize_bin(ib) else {
+            return .None
+        }
+        if resource.Inventory.slot_count(inv) != ROBIT_INV_SLOTS {
+            return .None
+        }
+        r.inv = move inv
+    }
+    let aux: RobitAuxState = if save.SaveReader.get_optional_bytes(rd, 7u16) is .Some(ab) {
+        let .Some(dec_aux) = RobitAuxState.decode_mtlv(ab) else {
+            return .None
+        }
+        move dec_aux
+    } else {
+        RobitAuxState.new(0i32)
+    }
+    .Some((move r, move aux))
+}
+
+/// Encodes `aux` (name, home/cur dim, toggles, active tab, burn counters, and all furnace,
+/// 3x3 crafting, and anvil repair slot stacks) into tagged `MTLV`.
 pub fn RobitAuxState.encode_mtlv(aux: RobitAuxState) -> Vec<u8> {
-    let w: save.SaveWriter = save.SaveWriter.with_capacity(ROBIT_AUX_MTLV_VER, 128u64)
+    let w: save.SaveWriter = save.SaveWriter.with_capacity(ROBIT_AUX_MTLV_VER, 384u64)
     save.SaveWriter.put_str(mut w, 1u16, aux.name)
     save.SaveWriter.put_i64(mut w, 2u16, aux.home_dim.to_i64())
     save.SaveWriter.put_i64(mut w, 3u16, aux.cur_dim.to_i64())
@@ -1185,10 +1432,23 @@ pub fn RobitAuxState.encode_mtlv(aux: RobitAuxState) -> Vec<u8> {
     save.SaveWriter.put_i64(mut w, 8u16, aux.burn_time.to_i64())
     save.SaveWriter.put_i64(mut w, 9u16, aux.burn_time_total.to_i64())
     save.SaveWriter.put_i64(mut w, 10u16, aux.repair_xp_cost.to_i64())
+    robit_put_slot(mut w, 11u16, aux.smelt_input)
+    robit_put_slot(mut w, 12u16, aux.smelt_fuel)
+    robit_put_slot(mut w, 13u16, aux.smelt_output)
+    let gi: u64 = 0u64
+    while gi < 9u64 {
+        robit_put_slot(mut w, 14u16 + gi.to_u16(), aux.craft_grid[gi])
+        gi += 1u64
+    }
+    robit_put_slot(mut w, 23u16, aux.craft_output)
+    robit_put_slot(mut w, 24u16, aux.repair_left)
+    robit_put_slot(mut w, 25u16, aux.repair_right)
+    robit_put_slot(mut w, 26u16, aux.repair_output)
     save.SaveWriter.finish(move w)
 }
 
 /// Decodes a `RobitAuxState` from `MTLV` bytes produced by `RobitAuxState.encode_mtlv`.
+/// Backward-compatible with earlier payloads omitting slot tags `11..=26`.
 pub fn RobitAuxState.decode_mtlv(raw: [u8]) -> Option<RobitAuxState> {
     let .Some(r) = save.SaveReader.open(raw) else {
         return .None
@@ -1208,5 +1468,17 @@ pub fn RobitAuxState.decode_mtlv(raw: [u8]) -> Option<RobitAuxState> {
     if save.SaveReader.get_optional_i64(r, 8u16) is .Some(v) { out.burn_time = if v < 0i64 { 0i32 } else { v.to_i32() } }
     if save.SaveReader.get_optional_i64(r, 9u16) is .Some(v) { out.burn_time_total = if v < 0i64 { 0i32 } else { v.to_i32() } }
     if save.SaveReader.get_optional_i64(r, 10u16) is .Some(v) { out.repair_xp_cost = if v < 0i64 { 0i32 } else { v.to_i32() } }
+    out.smelt_input = robit_get_slot(r, 11u16)
+    out.smelt_fuel = robit_get_slot(r, 12u16)
+    out.smelt_output = robit_get_slot(r, 13u16)
+    let gi: u64 = 0u64
+    while gi < 9u64 {
+        out.craft_grid[gi] = robit_get_slot(r, 14u16 + gi.to_u16())
+        gi += 1u64
+    }
+    out.craft_output = robit_get_slot(r, 23u16)
+    out.repair_left = robit_get_slot(r, 24u16)
+    out.repair_right = robit_get_slot(r, 25u16)
+    out.repair_output = robit_get_slot(r, 26u16)
     .Some(out)
 }

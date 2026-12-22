@@ -1767,20 +1767,27 @@ pub fn TargetPool.ensure_colortex_fbo(
     }
 }
 
-/// Copies `colortex[idx]` from `from_alt` to the opposite ping-pong side (`!from_alt`)
-/// via `GlDispatch.blit_color`. Used to synchronize feedback-avoided writes when a pass
-/// disables `flip.<pass>.colortexN`. Returns `true` when a blit was issued.
-pub fn TargetPool.copy_colortex_side(
+/// Copies the `[0, copy_w) x [0, copy_h)` region of `colortex[idx]` from `from_alt` to
+/// the opposite ping-pong side (`!from_alt`) via `GlDispatch.blit_color`. Passing `0`
+/// for either axis copies the full texture extent on that axis. Preserves unwritten
+/// regions when synchronizing partial-viewport (`scale.<pass>`) feedback-avoided writes.
+pub fn TargetPool.copy_colortex_side_rect(
     mut pool: TargetPool,
     idx: u8,
     from_alt: bool,
+    copy_w: u32,
+    copy_h: u32,
 ) -> bool needs { gl_api.GlDispatch } {
     if idx >= 16u8 {
         return false
     }
     let i: u64 = idx.to_u64()
-    let w: i32 = pool.widths[i].to_i32()
-    let h: i32 = pool.heights[i].to_i32()
+    let pw: u32 = pool.widths[i]
+    let ph: u32 = pool.heights[i]
+    let cw: u32 = if copy_w > 0u32 && copy_w < pw { copy_w } else { pw }
+    let ch: u32 = if copy_h > 0u32 && copy_h < ph { copy_h } else { ph }
+    let w: i32 = cw.to_i32()
+    let h: i32 = ch.to_i32()
     if w <= 0i32 || h <= 0i32 {
         return false
     }
@@ -1791,6 +1798,17 @@ pub fn TargetPool.copy_colortex_side(
     }
     gl_api.GlDispatch.blit_color(src_fbo, dst_fbo, w, h, w, h, 0i32)
     true
+}
+
+/// Copies `colortex[idx]` from `from_alt` to the opposite ping-pong side (`!from_alt`)
+/// via `GlDispatch.blit_color`. Used to synchronize feedback-avoided writes when a pass
+/// disables `flip.<pass>.colortexN`. Returns `true` when a blit was issued.
+pub fn TargetPool.copy_colortex_side(
+    mut pool: TargetPool,
+    idx: u8,
+    from_alt: bool,
+) -> bool needs { gl_api.GlDispatch } {
+    TargetPool.copy_colortex_side_rect(mut pool, idx, from_alt, 0u32, 0u32)
 }
 
 /// Blits `colortex[idx]` (`is_alt` side) to `dst_fbo` at `(dst_w, dst_h)`. Used as a
@@ -1827,8 +1845,10 @@ pub fn TargetPool.blit_colortex_to_fbo(
 /// `skip_mask`) using `specs`. When `force_all` is `true` (for the first frame after
 /// allocation or resize), clears both `main` and `alt` sides including `colortexNClear = false`
 /// buffers so uninitialized GPU VRAM is never read before `gbuffers_*` hooks run.
-/// On subsequent frames (`force_all = false`), honors `specs[i].clear` so temporal/TAA
-/// history buffers persist. Returns the bitmask of `colortex` indices cleared.
+/// On subsequent frames (`force_all = false`), clears both `main` and `alt` sides whenever
+/// `specs[i].clear` is `true` (so flipped partial-viewport or blended buffers never retain
+/// stale pixels from the prior frame) and skips `specs[i].clear = false` buffers so
+/// temporal/TAA history persists. Returns the bitmask of `colortex` indices cleared.
 pub fn TargetPool.clear_aux_colortex(
     mut pool: TargetPool,
     specs: [BufferClearSpec; 16],
@@ -1844,7 +1864,7 @@ pub fn TargetPool.clear_aux_colortex(
         let bit: u16 = 1u16 << idx.to_u16()
         let i: u64 = idx.to_u64()
         if (skip_mask & bit) == 0u16
-            && (pool.main_tex[i] != 0u32 || (force_all && pool.alt_tex[i] != 0u32))
+            && (pool.main_tex[i] != 0u32 || pool.alt_tex[i] != 0u32)
             && (force_all || specs[i].clear)
         {
             todo_mask = todo_mask | bit
@@ -1874,7 +1894,7 @@ pub fn TargetPool.clear_aux_colortex(
                         cleared_mask = cleared_mask | bit
                     }
                 }
-                if force_all && pool.alt_tex[i] != 0u32 {
+                if pool.alt_tex[i] != 0u32 {
                     let afbo: u32 = TargetPool.ensure_colortex_fbo(mut pool, idx, true)
                     if afbo != 0u32 {
                         gl_api.GlDispatch.bind_fbo(afbo, w, h)
@@ -3191,6 +3211,10 @@ pub struct PassUniformCache {
     pub has_frame_uniforms: bool,
     /// `true` when at least one per-frame bare `float` uniform location is `>= 0`.
     pub has_float_uniforms: bool,
+    /// Cached link-time uniform locations indexed 1:1 with `CustomUniformProgram.uniforms` (`-1` when absent).
+    pub custom_locs: Vec<i32>,
+    /// `true` when at least one entry in `custom_locs` is `>= 0`.
+    pub has_custom_uniforms: bool,
 }
 
 /// Returns an empty `PassUniformCache` with every location and UBO index set to `-1`.
@@ -3254,6 +3278,8 @@ pub fn PassUniformCache.empty() -> PassUniformCache {
         loc_eye_brightness_smooth: -1i32,
         has_frame_uniforms: false,
         has_float_uniforms: false,
+        custom_locs: Vec.new<i32>(),
+        has_custom_uniforms: false,
     }
 }
 
@@ -3558,6 +3584,396 @@ pub fn PassUniformCache.upload_frame_for_program(
         if c.loc_marrow_fog_scale >= 0i32 { gl_api.GlDispatch.uniform_1f(prog, "marrow_Fog.scale", fog.2) }
     }
     if c.loc_alpha_test_ref >= 0i32 { gl_api.GlDispatch.uniform_1f(prog, "alphaTestRef", frame.alpha_test_ref) }
+}
+
+priv fn pgr_f32_to_i32_sat(x: f32) -> i32 {
+    if std.f32.is_nan(x) {
+        return 0i32
+    }
+    if x >= 2147483648.0f32 {
+        return 2147483647i32
+    }
+    if x <= -2147483648.0f32 {
+        return -2147483648i32
+    }
+    x.to_i32()
+}
+
+priv fn pgr_is_hspace(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 12u8
+}
+
+priv fn pgr_ends_with_odd_backslashes(line: [u8]) -> bool {
+    let count: u64 = 0u64
+    let i: u64 = line.len()
+    while i > 0u64 && line[i - 1u64] == 92u8 {
+        count += 1u64
+        i -= 1u64
+    }
+    (count & 1u64) == 1u64
+}
+
+/// Strips a single optional trailing `;` (plus trailing horizontal whitespace) at the end
+/// of `uniform.*` and `variable.*` logical lines (including backslash continuations) inside
+/// preprocessed `shaders.properties` text (tolerating shaderpacks such as Bliss v2.1.2).
+priv fn pgr_strip_custom_decl_trailing_semis(src: str) -> str {
+    let raw: [u8] = src
+    let n: u64 = raw.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let pos: u64 = 0u64
+    let in_custom: bool = false
+
+    while pos < n {
+        let nl: u64 = std.bytes.find_byte(raw, pos, n, 10u8)
+        let line_end: u64 = if nl > pos && raw[nl - 1u64] == 13u8 { nl - 1u64 } else { nl }
+        let line: [u8] = raw[pos..line_end]
+
+        if !in_custom {
+            let ls: u64 = 0u64
+            while ls < line.len() && pgr_is_hspace(line[ls]) {
+                ls += 1u64
+            }
+            if ls < line.len() && line[ls] != '#' && line[ls] != '!' {
+                let rest: [u8] = line[ls..line.len()]
+                if pgr_bytes_starts_with(rest, "uniform.") || pgr_bytes_starts_with(rest, "variable.") {
+                    in_custom = true
+                }
+            }
+        }
+
+        if in_custom {
+            if pgr_ends_with_odd_backslashes(line) {
+                out.push_bytes(line)
+            } else {
+                let end: u64 = line.len()
+                while end > 0u64 && pgr_is_hspace(line[end - 1u64]) {
+                    end -= 1u64
+                }
+                if end > 0u64 && line[end - 1u64] == ';' {
+                    end -= 1u64
+                    while end > 0u64 && pgr_is_hspace(line[end - 1u64]) {
+                        end -= 1u64
+                    }
+                    out.push_bytes(line[0u64..end])
+                } else {
+                    out.push_bytes(line)
+                }
+                in_custom = false
+            }
+        } else {
+            out.push_bytes(line)
+        }
+
+        if nl < n {
+            out.push_byte(10u8)
+            pos = nl + 1u64
+        } else {
+            break
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn pgr_format_prop_cond_err(err: glsl.PropCondErr) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("shaders.properties conditional error: ")
+    match err {
+        .Expr { line, .. } => {
+            out.push_str("invalid #if expression at line ")
+            out.push_u64(line.to_u64())
+        },
+        .MissingIdent { line } => {
+            out.push_str("missing identifier at line ")
+            out.push_u64(line.to_u64())
+        },
+        .UnexpectedElif { line } => {
+            out.push_str("unexpected #elif at line ")
+            out.push_u64(line.to_u64())
+        },
+        .UnexpectedElse { line } => {
+            out.push_str("unexpected #else at line ")
+            out.push_u64(line.to_u64())
+        },
+        .UnexpectedEndif { line } => {
+            out.push_str("unexpected #endif at line ")
+            out.push_u64(line.to_u64())
+        },
+        .UnclosedIf { depth } => {
+            out.push_str("unclosed #if block (depth ")
+            out.push_u64(depth.to_u64())
+            out.push_str(")")
+        },
+        .DepthExceeded { line } => {
+            out.push_str("#if nesting depth exceeded at line ")
+            out.push_u64(line.to_u64())
+        },
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn pgr_format_expr_err(err: glsl.ExprError) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("custom uniform expression error: ")
+    match err {
+        .InvalidDeclaration { key } => {
+            out.push_str("invalid declaration ")
+            out.push_str(key)
+        },
+        .EmptyExpression { name } => {
+            out.push_str("empty expression for ")
+            out.push_str(name)
+        },
+        .Syntax { name, pos, detail } => {
+            out.push_str(name)
+            out.push_str(" at byte ")
+            out.push_u64(pos)
+            out.push_str(": ")
+            out.push_str(detail)
+        },
+        .UnknownFunction { name, func } => {
+            out.push_str(name)
+            out.push_str(": unknown function ")
+            out.push_str(func)
+        },
+        .WrongArity { name, func, got } => {
+            out.push_str(name)
+            out.push_str(": wrong arity for ")
+            out.push_str(func)
+            out.push_str(" (got ")
+            out.push_u64(got.to_u64())
+            out.push_str(")")
+        },
+        .InvalidSwizzle { name, swizzle } => {
+            out.push_str(name)
+            out.push_str(": invalid swizzle ")
+            out.push_str(swizzle)
+        },
+        .UnknownIdent { name, ident } => {
+            out.push_str(name)
+            out.push_str(": unknown identifier ")
+            out.push_str(ident)
+        },
+        .Cycle { name } => {
+            out.push_str("cyclic dependency involving ")
+            out.push_str(name)
+        },
+        .DepthExceeded { name } => {
+            out.push_str("nesting depth exceeded in ")
+            out.push_str(name)
+        },
+        .LimitExceeded { detail } => {
+            out.push_str(detail)
+        },
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Extracts all `uniform.*` and `variable.*` entries retained in `props.extras` into a
+/// newline-delimited `.properties` snippet suitable for `compile_custom_uniform_props`.
+/// Returns an empty string when `props.extras` contains no custom uniform declarations.
+pub fn extract_custom_uniform_props_src(props: glsl.ShaderProps) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    let n: u64 = props.extras.len()
+    while i < n {
+        if props.extras.get_view(i) is .Some(prop) {
+            let kb: [u8] = prop.key
+            if pgr_bytes_starts_with(kb, "uniform.") || pgr_bytes_starts_with(kb, "variable.") {
+                out.push_str(prop.key)
+                out.push_str(" = ")
+                out.push_str(prop.value)
+                out.push_byte(10u8)
+            }
+        }
+        i += 1u64
+    }
+    if out.len() == 0u64 {
+        return ""
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Preprocesses `#if`/`#ifdef`/`#else` conditionals in `props_src` against `env`, strips a
+/// single optional trailing `;` on `uniform.*` and `variable.*` lines, and compiles all
+/// custom uniform declarations via `glsl.parse_custom_uniform_props`.
+pub fn compile_custom_uniform_props_with_env(
+    props_src: str,
+    env: Map<str, str>,
+) -> Result<glsl.CustomUniformProgram, str> {
+    let filtered: str = match glsl.preprocess_properties_conditionals(props_src, env) {
+        .Ok(f) => move f,
+        .Err(ce) => return .Err(pgr_format_prop_cond_err(ce)),
+    }
+    let sanitized: str = pgr_strip_custom_decl_trailing_semis(filtered)
+    match glsl.parse_custom_uniform_props(sanitized) {
+        .Ok(prog) => .Ok(move prog),
+        .Err(ee) => .Err(pgr_format_expr_err(ee)),
+    }
+}
+
+/// Preprocesses and compiles custom uniform declarations in `props_src` using an empty
+/// conditional macro environment.
+pub fn compile_custom_uniform_props(props_src: str) -> Result<glsl.CustomUniformProgram, str> {
+    let env: Map<str, str> = Map.new<str, str>()
+    compile_custom_uniform_props_with_env(props_src, env)
+}
+
+/// Builds a `glsl.ExprBuiltins` frame snapshot from `frame` with zero heap allocations.
+///
+/// Populates every viewport, timing, celestial, weather, lighting, clip-plane, camera,
+/// matrix, fog, sky, entity-color, and alpha-test field present on `StdUniformFrame`
+/// (which is a strict superset of `IrisUniformBlock`). Fields not carried by
+/// `StdUniformFrame` (such as `screenBrightness`, `heldItemId`, and `heldBlockLightValue`)
+/// retain their `glsl.ExprBuiltins.defaults()` values.
+pub fn build_expr_builtins(frame: StdUniformFrame) -> glsl.ExprBuiltins {
+    let b: glsl.ExprBuiltins = glsl.ExprBuiltins.defaults()
+    b.viewWidth = frame.view_width
+    b.viewHeight = frame.view_height
+    b.aspectRatio = if frame.aspect_ratio > 0.0f32 && std.f32.is_finite(frame.aspect_ratio) {
+        frame.aspect_ratio
+    } else if frame.view_height > 0.0f32 {
+        frame.view_width / frame.view_height
+    } else {
+        frame.aspect_ratio
+    }
+    b.frameTime = frame.frame_time
+    b.frameTimeCounter = frame.frame_time_counter
+    b.frameCounter = frame.frame_counter
+    b.worldTime = frame.world_time
+    b.worldDay = frame.world_day
+    b.sunAngle = frame.sun_angle
+    b.shadowAngle = frame.shadow_angle
+    b.rainStrength = frame.rain_strength
+    b.wetness = frame.wetness
+    b.eyeBrightness = frame.eye_brightness
+    b.eyeBrightnessSmooth = frame.eye_brightness_smooth
+    b.nightVision = frame.night_vision
+    b.blindness = frame.blindness
+    b.darknessFactor = frame.darkness_factor
+    b.isEyeInWater = frame.is_eye_in_water
+    b.is_in_water = frame.is_eye_in_water == 1i32
+    b.is_in_lava = frame.is_eye_in_water == 2i32
+    b.near = frame.near
+    b.far = frame.far
+    b.cameraPosition = [frame.camera_position.x, frame.camera_position.y, frame.camera_position.z]
+    b.previousCameraPosition = [frame.previous_camera_position.x, frame.previous_camera_position.y, frame.previous_camera_position.z]
+    b.sunPosition = [frame.sun_position.x, frame.sun_position.y, frame.sun_position.z]
+    b.moonPosition = [frame.moon_position.x, frame.moon_position.y, frame.moon_position.z]
+    b.shadowLightPosition = [frame.shadow_light_position.x, frame.shadow_light_position.y, frame.shadow_light_position.z]
+    b.upPosition = [frame.up_position.x, frame.up_position.y, frame.up_position.z]
+    b.moonPhase = ((frame.world_day % 8i32) + 8i32) % 8i32
+    b.gbufferModelView = frame.gbuffer_model_view.m
+    b.gbufferModelViewInverse = frame.gbuffer_model_view_inverse.m
+    b.gbufferPreviousModelView = frame.gbuffer_previous_model_view.m
+    b.gbufferProjection = frame.gbuffer_projection.m
+    b.gbufferProjectionInverse = frame.gbuffer_projection_inverse.m
+    b.gbufferPreviousProjection = frame.gbuffer_previous_projection.m
+    b.shadowModelView = frame.shadow_model_view.m
+    b.shadowModelViewInverse = frame.shadow_model_view_inverse.m
+    b.shadowProjection = frame.shadow_projection.m
+    b.shadowProjectionInverse = frame.shadow_projection_inverse.m
+    b.fogColor = [frame.fog_color.x, frame.fog_color.y, frame.fog_color.z]
+    b.skyColor = [frame.sky_color.x, frame.sky_color.y, frame.sky_color.z]
+    b.entityColor = [frame.entity_color.x, frame.entity_color.y, frame.entity_color.z, frame.entity_color.w]
+    b.fogStart = frame.fog_start
+    b.fogEnd = frame.fog_end
+    b.centerDepthSmooth = frame.center_depth_smooth
+    b.alphaTestRef = frame.alpha_test_ref
+    b.eyeAltitude = frame.eye_altitude
+    b
+}
+
+/// Clears all cached custom uniform locations in `c`.
+pub fn PassUniformCache.clear_custom_uniforms(mut c: PassUniformCache) {
+    c.custom_locs.clear()
+    c.has_custom_uniforms = false
+}
+
+/// Queries and caches link-time uniform locations for every exported uniform in `cu_prog`
+/// on linked program `prog` via `GlDispatch.query_uniform_loc`. Absent uniforms store `-1`
+/// so per-frame uploads skip them with zero string lookups or GL calls.
+pub fn PassUniformCache.cache_custom_uniforms(
+    mut c: PassUniformCache,
+    prog: u32,
+    cu_prog: glsl.CustomUniformProgram,
+) needs { gl_api.GlDispatch } {
+    c.custom_locs.clear()
+    c.has_custom_uniforms = false
+    let n: u64 = cu_prog.uniforms.len()
+    if prog == 0u32 || n == 0u64 {
+        return
+    }
+    let locs: Vec<i32> = Vec.with_capacity<i32>(n)
+    let any: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        let loc: i32 = match cu_prog.uniforms.get_view(i) {
+            .Some(m) => gl_api.GlDispatch.query_uniform_loc(prog, m.name),
+            .None => -1i32,
+        }
+        if loc >= 0i32 {
+            any = true
+        }
+        locs.push(loc)
+        i += 1u64
+    }
+    c.custom_locs = move locs
+    c.has_custom_uniforms = any
+}
+
+/// Uploads every evaluated custom uniform in `state` whose cached link-time location in
+/// `c.custom_locs` is `>= 0` to `prog` (which must already be bound via `use_program`).
+/// Absent uniforms (`loc < 0`) issue zero GL calls and zero string lookups.
+pub fn PassUniformCache.upload_custom_uniforms(
+    c: PassUniformCache,
+    prog: u32,
+    cu_prog: glsl.CustomUniformProgram,
+    state: glsl.CustomUniformState,
+) needs { gl_api.GlDispatch } {
+    if !c.has_custom_uniforms || prog == 0u32 {
+        return
+    }
+    let n: u64 = c.custom_locs.len()
+    if cu_prog.uniforms.len() < n {
+        n = cu_prog.uniforms.len()
+    }
+    if state.outputs.len() < n {
+        n = state.outputs.len()
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let loc: i32 = c.custom_locs[i]
+        if loc >= 0i32 {
+            let ev: glsl.EvaluatedUniform = state.outputs[i]
+            match ev.kind {
+                .Float => {
+                    if cu_prog.uniforms.get_view(i) is .Some(m) {
+                        gl_api.GlDispatch.uniform_1f(prog, m.name, ev.value[0])
+                    }
+                },
+                .Int => {
+                    let iv: [i32; 1] = [pgr_f32_to_i32_sat(ev.value[0])]
+                    gl_api.GlDispatch.uniform_1iv(loc, iv)
+                },
+                .Bool => {
+                    let bv: [i32; 1] = [if ev.value[0] != 0.0f32 { 1i32 } else { 0i32 }]
+                    gl_api.GlDispatch.uniform_1iv(loc, bv)
+                },
+                .Vec2 => {
+                    let v2: [f32; 2] = [ev.value[0], ev.value[1]]
+                    gl_api.GlDispatch.uniform_2fv(loc, v2)
+                },
+                .Vec3 => {
+                    let v3: [f32; 3] = [ev.value[0], ev.value[1], ev.value[2]]
+                    gl_api.GlDispatch.uniform_3fv(loc, v3)
+                },
+                .Vec4 => {
+                    gl_api.GlDispatch.uniform_4fv(loc, ev.value)
+                },
+            }
+        }
+        i += 1u64
+    }
 }
 
 /// Queries the uniform block index of `name` on `prog` via `GlDispatch.query_ubo_index`
@@ -3893,13 +4309,22 @@ pub fn generate_pass_write_mipmaps(
     while ci < 16u8 {
         let bit: u16 = 1u16 << ci.to_u16()
         if (mipmaps.colortex_mask & bit) != 0u16 {
-            if (plan.write_main_mask & bit) != 0u16 && pool.main_tex[ci.to_u64()] != 0u32 {
-                let _: i32 = gl_api.GlDispatch.generate_mipmap_2d(pool.main_tex[ci.to_u64()])
-                count += 1u32
-            }
-            if (plan.write_alt_mask & bit) != 0u16 && pool.alt_tex[ci.to_u64()] != 0u32 {
-                let _: i32 = gl_api.GlDispatch.generate_mipmap_2d(pool.alt_tex[ci.to_u64()])
-                count += 1u32
+            if (plan.feedback_avoided_mask & bit) != 0u16 {
+                let dst_alt: bool = (plan.flip_state_before & bit) != 0u16
+                let tex: u32 = TargetPool.colortex_tex(pool, ci, dst_alt)
+                if tex != 0u32 {
+                    let _: i32 = gl_api.GlDispatch.generate_mipmap_2d(tex)
+                    count += 1u32
+                }
+            } else {
+                if (plan.write_main_mask & bit) != 0u16 && pool.main_tex[ci.to_u64()] != 0u32 {
+                    let _: i32 = gl_api.GlDispatch.generate_mipmap_2d(pool.main_tex[ci.to_u64()])
+                    count += 1u32
+                }
+                if (plan.write_alt_mask & bit) != 0u16 && pool.alt_tex[ci.to_u64()] != 0u32 {
+                    let _: i32 = gl_api.GlDispatch.generate_mipmap_2d(pool.alt_tex[ci.to_u64()])
+                    count += 1u32
+                }
             }
         }
         ci += 1u8
@@ -4672,8 +5097,14 @@ pub struct PassGraphRuntime {
     pub warnings: Vec<str>,
     /// Retained sizing and mask specification for viewport resize without holding the source graph.
     priv alloc_spec: GraphAllocSpec,
+    /// Optional compiled `shaders.properties` custom uniform expression program.
+    pub custom_uniforms: Option<glsl.CustomUniformProgram>,
+    /// Persistent evaluation buffers and `smooth(...)` accumulators for `custom_uniforms`.
+    pub custom_state: glsl.CustomUniformState,
     /// `true` after the first host-seeded clear of auxiliary `colortex1..15` for the current target allocation.
     priv aux_cleared_once: bool,
+    /// Target dimension ID from `CompiledPassGraph.dim_id` (`0` Overworld, `-1` Nether, `1` End).
+    priv dim_id: i32,
 }
 
 /// Creates an empty, uncompiled `PassGraphRuntime` with zero allocated OpenGL handles.
@@ -4709,7 +5140,10 @@ pub fn PassGraphRuntime.new() -> PassGraphRuntime {
         last_error: "",
         warnings: Vec.new<str>(),
         alloc_spec: pgr_empty_alloc_spec(),
+        custom_uniforms: .None,
+        custom_state: glsl.CustomUniformState.empty(),
         aux_cleared_once: false,
+        dim_id: 0i32,
     }
 }
 
@@ -5756,7 +6190,10 @@ pub fn PassGraphRuntime.destroy(mut rt: PassGraphRuntime) needs { gl_api.GlDispa
     rt.targets_ready = false
     rt.mrt_truncated_passes = 0u32
     rt.alloc_spec = pgr_empty_alloc_spec()
+    rt.custom_uniforms = .None
+    rt.custom_state = glsl.CustomUniformState.empty()
     rt.aux_cleared_once = false
+    rt.dim_id = 0i32
 }
 
 /// Compiles `graph` into OpenGL Core shader programs and allocates lazy render targets
@@ -5786,6 +6223,7 @@ pub fn PassGraphRuntime.compile_graph(
     }
 
     // Copy alloc spec so `resize` works without retaining `CompiledPassGraph`.
+    rt.dim_id = graph.dim_id
     rt.alloc_spec = pgr_make_alloc_spec(graph)
     rt.mipmaps = scan_mipmap_directives(graph)
     rt.noise_resolution = pgr_clamp_noise_res(graph.consts.noise_texture_resolution)
@@ -6188,6 +6626,12 @@ pub fn PassGraphRuntime.compile_graph(
         oi += 1u64
     }
 
+    // Compile any `uniform.*` / `variable.*` declarations carried in `graph.props.extras` (fail-soft).
+    let cu_src: str = extract_custom_uniform_props_src(graph.props)
+    if !cu_src.is_empty() {
+        let _: bool = PassGraphRuntime.set_custom_uniform_props(mut rt, cu_src)
+    }
+
     // Synthesize deterministic procedural `noisetex` when requested and referenced.
     if opts.synth_noisetex && rt.uses_noisetex {
         if !PassGraphRuntime.generate_procedural_noisetex(mut rt, rt.noise_resolution) {
@@ -6449,6 +6893,71 @@ pub fn PassGraphRuntime.set_custom_tex(
     }
 }
 
+priv fn pgr_clear_custom_uniforms(mut rt: PassGraphRuntime) {
+    rt.custom_uniforms = .None
+    rt.custom_state = glsl.CustomUniformState.empty()
+    let i: u64 = 0u64
+    while i < rt.passes.len() {
+        PassUniformCache.clear_custom_uniforms(mut rt.passes[i].uniform_locs)
+        i += 1u64
+    }
+}
+
+/// Preprocesses and compiles `uniform.*` and `variable.*` declarations from `props_src`
+/// using macro environment `env`, then caches uniform locations once per compiled pass via
+/// `GlDispatch.query_uniform_loc`.
+///
+/// Fails soft: on syntax or conditional-preprocessing errors, clears custom uniforms,
+/// appends a diagnostic message to `rt.warnings`, leaves compiled passes and GL handles
+/// intact, and returns `false`. Call after `compile_graph` (or supply entries in
+/// `graph.props.extras` prior to `compile_graph`).
+pub fn PassGraphRuntime.set_custom_uniform_props_with_env(
+    mut rt: PassGraphRuntime,
+    props_src: str,
+    env: Map<str, str>,
+) -> bool needs { gl_api.GlDispatch } {
+    let prog: glsl.CustomUniformProgram = match compile_custom_uniform_props_with_env(props_src, env) {
+        .Ok(p) => move p,
+        .Err(msg) => {
+            pgr_clear_custom_uniforms(mut rt)
+            rt.warnings.push(move msg)
+            return false
+        },
+    }
+    if prog.uniforms.len() == 0u64 {
+        pgr_clear_custom_uniforms(mut rt)
+        return true
+    }
+    let st: glsl.CustomUniformState = glsl.CustomUniformState.new(prog)
+    let i: u64 = 0u64
+    while i < rt.passes.len() {
+        PassUniformCache.cache_custom_uniforms(mut rt.passes[i].uniform_locs, rt.passes[i].program, prog)
+        i += 1u64
+    }
+    rt.custom_uniforms = .Some(move prog)
+    rt.custom_state = move st
+    true
+}
+
+/// Preprocesses and compiles `uniform.*` and `variable.*` declarations from `props_src`
+/// using an empty macro environment, caching locations once per compiled pass.
+/// Fails soft without altering compiled passes or GL handles on error.
+pub fn PassGraphRuntime.set_custom_uniform_props(
+    mut rt: PassGraphRuntime,
+    props_src: str,
+) -> bool needs { gl_api.GlDispatch } {
+    let env: Map<str, str> = Map.new<str, str>()
+    PassGraphRuntime.set_custom_uniform_props_with_env(mut rt, props_src, env)
+}
+
+priv fn pgr_eval_custom_uniforms(mut rt: PassGraphRuntime, frame: StdUniformFrame) {
+    if rt.custom_uniforms is .Some(prog) {
+        let b: glsl.ExprBuiltins = build_expr_builtins(frame)
+        b.hasSkylight = rt.dim_id != -1i32 && rt.dim_id != 1i32
+        glsl.eval_custom_uniforms(prog, mut rt.custom_state, b)
+    }
+}
+
 /// Resolves the live OpenGL texture handle for `src` given `flip_state_before` and `inputs`.
 /// Returns `0` when the target is unallocated or unbound.
 pub fn PassGraphRuntime.resolve_sampler_tex(
@@ -6500,7 +7009,7 @@ priv fn pgr_upload_frame_ubos(
 }
 
 priv fn pgr_dispatch_single_pass(
-    rt: PassGraphRuntime,
+    mut rt: PassGraphRuntime,
     pass_idx: u64,
     frame: StdUniformFrame,
     inputs: FrameInputs,
@@ -6639,6 +7148,14 @@ priv fn pgr_dispatch_single_pass(
 
     gl_api.GlDispatch.use_program(prog)
     PassUniformCache.upload_frame_for_program(rt.passes[pass_idx].uniform_locs, prog, frame)
+    if rt.custom_uniforms is .Some(cu_prog) {
+        PassUniformCache.upload_custom_uniforms(
+            rt.passes[pass_idx].uniform_locs,
+            prog,
+            cu_prog,
+            rt.custom_state,
+        )
+    }
 
     // Clear sampler objects bound by the previous pass before binding this pass's samplers.
     pgr_unbind_sampler_mask(mut active_sampler_mask)
@@ -6694,6 +7211,17 @@ priv fn pgr_dispatch_single_pass(
         gl_api.GlDispatch.draw_fullscreen(rt.fs_vao)
         stats.fullscreen_draws += 1u32
         if !is_final {
+            if bplan.feedback_avoided_mask != 0u16 {
+                let fb_c: u8 = 0u8
+                while fb_c < 16u8 {
+                    let bit: u16 = 1u16 << fb_c.to_u16()
+                    if (bplan.feedback_avoided_mask & bit) != 0u16 {
+                        let cur_alt: bool = (bplan.flip_state_before & bit) != 0u16
+                        let _: bool = TargetPool.copy_colortex_side_rect(mut rt.pool, fb_c, !cur_alt, tw, th)
+                    }
+                    fb_c += 1u8
+                }
+            }
             let _: u32 = generate_pass_write_mipmaps(rt.pool, rt.mipmaps, bplan)
         }
     } else {
@@ -6721,6 +7249,7 @@ pub fn PassGraphRuntime.execute_phase(
     }
     gl_api.GlDispatch.save_state()
     pgr_upload_frame_ubos(mut rt, frame)
+    pgr_eval_custom_uniforms(mut rt, frame)
     let cur_alpha: f32 = frame.alpha_test_ref
     let cleared_color: u16 = 0u16
     let cleared_sc: u8 = 0u8
@@ -6734,7 +7263,7 @@ pub fn PassGraphRuntime.execute_phase(
         let idx: u64 = rt.phase_order[oi]
         if rt.passes[idx].phase == phase {
             pgr_dispatch_single_pass(
-                rt,
+                mut rt,
                 idx,
                 frame,
                 inputs,
@@ -6779,6 +7308,7 @@ pub fn PassGraphRuntime.execute_frame(
     }
     gl_api.GlDispatch.save_state()
     pgr_upload_frame_ubos(mut rt, frame)
+    pgr_eval_custom_uniforms(mut rt, frame)
 
     let cur_alpha: f32 = frame.alpha_test_ref
     let cleared_color: u16 = 0u16
@@ -6871,7 +7401,7 @@ pub fn PassGraphRuntime.execute_frame(
         }
 
         pgr_dispatch_single_pass(
-            rt,
+            mut rt,
             idx,
             frame,
             inputs,

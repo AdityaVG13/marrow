@@ -1289,3 +1289,602 @@ pub fn QioNodePool.swap_remove(mut pool: QioNodePool, idx: u64) -> Option<world_
     world_pool.swap_pop_i64(mut pool.rate_or_threshold, sw)
     moved_handle
 }
+
+/// `save.SaveWriter` schema version for QIO frequency books, dashboards, and portable dashboards.
+pub const QIO_AUX_MTLV_VER: u16 = 1u16
+
+/// Maximum UTF-8 byte length for a named QIO frequency label.
+pub const QIO_FREQ_NAME_MAX_BYTES: u64 = 48u64
+
+/// Number of persistent 3x3 crafting windows embedded in a `QioDashboard`.
+pub const QIO_DASHBOARD_GRID_COUNT: u64 = 3u64
+
+/// Maximum per-tick item transfer rate for a QIO Importer/Exporter with 8 Speed upgrades (`64`).
+pub const QIO_MAX_SPEED_RATE: i64 = 64i64
+
+/// Filter predicate kind supported by QIO Importers and Exporters.
+@derive(Copy, Eq)
+pub enum QioFilterKind {
+    /// Match exact canonical item key hash (`0`).
+    ItemStack
+    /// Match any item belonging to a `craft.TagStore` tag hash (`1`).
+    Tag
+    /// Match any item whose namespace/mod hash equals `key_hash` (`2`).
+    ModId
+}
+
+/// Single filter rule attached to a QIO Importer or Exporter.
+@derive(Copy, Eq)
+pub struct QioFilterEntry {
+    /// Match predicate kind.
+    pub kind: QioFilterKind
+    /// Target item key, tag hash, or mod ID hash.
+    pub key_hash: u64
+    /// When `true`, this filter participates in matching.
+    pub enabled: bool
+}
+
+/// Returns `true` when `item_key` (with optional `mod_hash`) matches `filters` (`tags` resolves `.Tag`).
+/// An empty enabled filter list returns `allow_when_empty`.
+pub fn qio_matches_filters(
+    filters: [QioFilterEntry],
+    item_key: u64,
+    mod_hash: u64,
+    tags: craft.TagStore,
+    allow_when_empty: bool,
+) -> bool {
+    let any_enabled: bool = false
+    let i: u64 = 0u64
+    while i < filters.len() {
+        let f: QioFilterEntry = filters[i]
+        if f.enabled {
+            any_enabled = true
+            let hit: bool = match f.kind {
+                .ItemStack => f.key_hash == item_key,
+                .Tag => craft.TagStore.has(tags, f.key_hash, item_key),
+                .ModId => f.key_hash == mod_hash,
+            }
+            if hit {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    if any_enabled { false } else { allow_when_empty }
+}
+
+/// Returns the scaled per-tick item transfer rate for a QIO Importer or Exporter (`1..=64`)
+/// given installed `UpgradeCounts` (`Speed` upgrades double/scale cleanly from `1` up to `64`).
+pub fn qio_io_rate_for_upgrades(u: UpgradeCounts) -> i64 {
+    let sp: u8 = if u.speed > 8u8 { 8u8 } else { u.speed }
+    if sp == 0u8 {
+        1i64
+    } else if sp == 1u8 {
+        2i64
+    } else if sp == 2u8 {
+        4i64
+    } else if sp == 3u8 {
+        8i64
+    } else if sp == 4u8 {
+        16i64
+    } else if sp == 5u8 {
+        32i64
+    } else {
+        QIO_MAX_SPEED_RATE
+    }
+}
+
+/// Steps `imp` with multi-entry `filters` (`ItemStack`/`Tag`/`ModId`), optional blacklist mode,
+/// and `max_rate` (e.g. from `qio_io_rate_for_upgrades`). Preserves exact item conservation.
+pub fn QioImporter.step_filtered(
+    imp: QioImporter,
+    mut mgr: QioManager,
+    mut src: resource.Inventory,
+    filters: [QioFilterEntry],
+    tags: craft.TagStore,
+    max_rate: i64,
+    blacklist: bool,
+) -> i64 {
+    if !imp.enabled || max_rate <= 0i64 {
+        return 0i64
+    }
+    let .Some(idx) = QioManager.find_freq(mgr, imp.freq) else {
+        return 0i64
+    }
+    let rem: i64 = max_rate
+    let moved: i64 = 0i64
+    let slots: u64 = resource.Inventory.slot_count(src)
+    let s: u64 = 0u64
+    while s < slots && rem > 0i64 {
+        let st: resource.ResourceStack = resource.Inventory.get(src, s)
+        if !resource.stack_is_empty(st) {
+            let matched: bool = qio_matches_filters(filters, st.key.bits, 0u64, tags, !blacklist)
+            let allow: bool = if blacklist { !matched } else { matched }
+            if allow {
+                let want: i64 = if st.amount < rem { st.amount } else { rem }
+                let can_store: i64 = storage.StorageNetwork.insert(mut mgr.networks[idx], st.key, want, true)
+                if can_store > 0i64 {
+                    let taken: resource.ResourceStack = resource.Inventory.extract_at(mut src, s, can_store, false)
+                    if taken.amount > 0i64 {
+                        let stored: i64 = storage.StorageNetwork.insert(mut mgr.networks[idx], taken.key, taken.amount, false)
+                        if stored < taken.amount {
+                            let _: i64 = resource.Inventory.insert_at(mut src, s, taken.key, taken.amount - stored, false)
+                        }
+                        moved += stored
+                        rem -= stored
+                    }
+                }
+            }
+        }
+        s += 1u64
+    }
+    moved
+}
+
+/// Steps `exp` exporting only surplus above `keep_in_qio` per target item key up to `max_rate`.
+/// Preserves round-robin cursor advancement and exact item conservation.
+pub fn QioExporter.step_stock_keep(
+    mut exp: QioExporter,
+    mut mgr: QioManager,
+    mut dst: resource.Inventory,
+    keep_in_qio: i64,
+    max_rate: i64,
+) -> i64 {
+    let n: u64 = exp.targets.len()
+    if !exp.enabled || max_rate <= 0i64 || n == 0u64 {
+        return 0i64
+    }
+    let .Some(idx) = QioManager.find_freq(mgr, exp.freq) else {
+        return 0i64
+    }
+    let keep: i64 = if keep_in_qio < 0i64 { 0i64 } else { keep_in_qio }
+    let start: u64 = if exp.round_robin { exp.cursor.to_u64() % n } else { 0u64 }
+    let rem: i64 = max_rate
+    let moved: i64 = 0i64
+    let next_cursor: u64 = start
+    let any_moved: bool = false
+    let i: u64 = 0u64
+    while i < n && rem > 0i64 {
+        let ti: u64 = (start + i) % n
+        let key: resource.ResourceKey = exp.targets[ti]
+        if resource.key_is_valid(key) {
+            let avail: i64 = storage.StorageNetwork.available(mgr.networks[idx], key)
+            if avail > keep {
+                let surplus: i64 = avail - keep
+                let want: i64 = if surplus < rem { surplus } else { rem }
+                let can_fit: i64 = resource.Inventory.insert(mut dst, key, want, true)
+                if can_fit > 0i64 {
+                    let taken: i64 = storage.StorageNetwork.extract(mut mgr.networks[idx], key, can_fit, true, false)
+                    if taken > 0i64 {
+                        let placed: i64 = resource.Inventory.insert(mut dst, key, taken, false)
+                        if placed < taken {
+                            let _: i64 = storage.StorageNetwork.insert(mut mgr.networks[idx], key, taken - placed, false)
+                        }
+                        if placed > 0i64 {
+                            moved += placed
+                            rem -= placed
+                            next_cursor = (ti + 1u64) % n
+                            any_moved = true
+                        }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    if exp.round_robin && any_moved {
+        exp.cursor = next_cursor.to_u32()
+    }
+    moved
+}
+
+/// Evaluates `adapter` in fuzzy mode by summing counts of all `match_keys` in `adapter.freq`
+/// (deduplicated) against `adapter.threshold` and `adapter.inverted`.
+pub fn QioRedstoneAdapter.evaluate_fuzzy(
+    adapter: QioRedstoneAdapter,
+    mgr: QioManager,
+    match_keys: [u64],
+) -> bool {
+    if !adapter.enabled || adapter.threshold < 0i64 {
+        return false
+    }
+    let total: i64 = 0i64
+    let i: u64 = 0u64
+    while i < match_keys.len() {
+        let kb: u64 = match_keys[i]
+        let dup: bool = false
+        let j: u64 = 0u64
+        while j < i {
+            if match_keys[j] == kb {
+                dup = true
+                break
+            }
+            j += 1u64
+        }
+        if !dup && kb != 0u64 {
+            total = prim.sat_add_i64(total, QioManager.count_of(mgr, adapter.freq, resource.key_from_bits(kb)))
+        }
+        i += 1u64
+    }
+    QioRedstoneAdapter.evaluate_count(adapter, total)
+}
+
+/// Returns the emitted redstone signal strength (`15` or `0`) for `adapter` in fuzzy mode.
+pub fn QioRedstoneAdapter.signal_strength_fuzzy(
+    adapter: QioRedstoneAdapter,
+    mgr: QioManager,
+    match_keys: [u64],
+) -> u8 {
+    if QioRedstoneAdapter.evaluate_fuzzy(adapter, mgr, match_keys) { 15u8 } else { 0u8 }
+}
+
+/// Named QIO frequency directory entry with optional `TransitColor` tag (`0..=16`).
+pub struct QioFreqEntry {
+    /// Canonical frequency key (`public` or owner-`private`).
+    pub key: QioFreqKey
+    /// Human-readable frequency label (clamped to `QIO_FREQ_NAME_MAX_BYTES`).
+    pub name: str
+    /// `TransitColor` tag (`0` = none, `1..=16` = dye color).
+    pub color: u8
+}
+
+/// Directory mapping named public and private QIO frequencies with optional color tags.
+pub struct QioFreqBook {
+    /// Ordered directory entries.
+    pub entries: Vec<QioFreqEntry>
+}
+
+/// Creates an empty `QioFreqBook`.
+pub fn QioFreqBook.new() -> QioFreqBook {
+    QioFreqBook { entries: Vec.new<QioFreqEntry>() }
+}
+
+/// Inserts or updates a named frequency entry in `book` and returns its index.
+pub fn QioFreqBook.add(mut book: QioFreqBook, key: QioFreqKey, name: str, color: u8) -> u64 {
+    let ck: QioFreqKey = QioFreqKey.canonical(key)
+    let col: u8 = if color <= TRANSIT_COLOR_MAX { color } else { TRANSIT_COLOR_NONE }
+    let i: u64 = 0u64
+    while i < book.entries.len() {
+        if book.entries[i].key == ck {
+            book.entries[i].name = name.clone()
+            book.entries[i].color = col
+            return i
+        }
+        i += 1u64
+    }
+    let idx: u64 = book.entries.len()
+    book.entries.push(QioFreqEntry { key: ck, name: name.clone(), color: col })
+    idx
+}
+
+/// Removes the entry matching `key` from `book`. Returns `true` if removed.
+pub fn QioFreqBook.remove(mut book: QioFreqBook, key: QioFreqKey) -> bool {
+    let ck: QioFreqKey = QioFreqKey.canonical(key)
+    let i: u64 = 0u64
+    while i < book.entries.len() {
+        if book.entries[i].key == ck {
+            let _: Option<QioFreqEntry> = try { .Some(book.entries.swap_remove(i)?) } catch { std.NotFound { .. } => .None }
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Updates the `TransitColor` tag (`0..=16`) of `key` in `book`. Returns `true` if found.
+pub fn QioFreqBook.set_color(mut book: QioFreqBook, key: QioFreqKey, color: u8) -> bool {
+    let ck: QioFreqKey = QioFreqKey.canonical(key)
+    let col: u8 = if color <= TRANSIT_COLOR_MAX { color } else { TRANSIT_COLOR_NONE }
+    let i: u64 = 0u64
+    while i < book.entries.len() {
+        if book.entries[i].key == ck {
+            book.entries[i].color = col
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns the entry index for `key` in `book`, or `.None` when absent.
+pub fn QioFreqBook.find(book: QioFreqBook, key: QioFreqKey) -> Option<u64> {
+    let ck: QioFreqKey = QioFreqKey.canonical(key)
+    let i: u64 = 0u64
+    while i < book.entries.len() {
+        if book.entries[i].key == ck {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Returns the canonical frequency keys in `book` visible to `(viewer_hi, viewer_lo)`.
+pub fn QioFreqBook.list_visible(book: QioFreqBook, viewer_hi: u64, viewer_lo: u64) -> Vec<QioFreqKey> {
+    let out: Vec<QioFreqKey> = Vec.new<QioFreqKey>()
+    let i: u64 = 0u64
+    while i < book.entries.len() {
+        if QioFreqKey.can_access(book.entries[i].key, viewer_hi, viewer_lo) {
+            out.push(book.entries[i].key)
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Encodes `book` into tagged `MTLV` bytes.
+pub fn QioFreqBook.encode_mtlv(book: QioFreqBook) -> Vec<u8> {
+    let w: save.SaveWriter = save.SaveWriter.with_capacity(QIO_AUX_MTLV_VER, 128u64)
+    let i: u64 = 0u64
+    while i < book.entries.len() {
+        save.SaveWriter.begin_nested(mut w, 1u16)
+        save.SaveWriter.put_u64(mut w, 1u16, book.entries[i].key.name_hash)
+        save.SaveWriter.put_u64(mut w, 2u16, book.entries[i].key.owner_hi)
+        save.SaveWriter.put_u64(mut w, 3u16, book.entries[i].key.owner_lo)
+        save.SaveWriter.put_bool(mut w, 4u16, book.entries[i].key.is_public)
+        save.SaveWriter.put_str(mut w, 5u16, book.entries[i].name)
+        save.SaveWriter.put_u8(mut w, 6u16, book.entries[i].color)
+        save.SaveWriter.end_nested(mut w)
+        i += 1u64
+    }
+    save.SaveWriter.finish(move w)
+}
+
+/// Decodes a `QioFreqBook` from tagged `MTLV` bytes.
+pub fn QioFreqBook.decode_mtlv(raw: [u8]) -> Option<QioFreqBook> {
+    let .Some(r) = save.SaveReader.open(raw) else {
+        return .None
+    }
+    let out: QioFreqBook = QioFreqBook.new()
+    let done: bool = false
+    while !done {
+        match save.SaveReader.next_field(mut r) {
+            .None => done = true,
+            .Some(field) => {
+                if field.tag == 1u16 {
+                    if save.SaveReader.read_nested(r, field) is .Some(nr) {
+                        let fk: QioFreqKey = QioFreqKey.canonical(QioFreqKey {
+                            name_hash: save.SaveReader.get_optional_u64(nr, 1u16) ?? 0u64
+                            owner_hi: save.SaveReader.get_optional_u64(nr, 2u16) ?? 0u64
+                            owner_lo: save.SaveReader.get_optional_u64(nr, 3u16) ?? 0u64
+                            is_public: save.SaveReader.get_optional_bool(nr, 4u16) ?? true
+                        })
+                        let nm: str = match save.SaveReader.get_optional_str(nr, 5u16) {
+                            .Some(s) => s.clone(),
+                            .None => "",
+                        }
+                        let col: u8 = save.SaveReader.get_optional_u8(nr, 6u16) ?? TRANSIT_COLOR_NONE
+                        let _: u64 = QioFreqBook.add(mut out, fk, nm, col)
+                    }
+                } else {
+                    save.SaveReader.skip_field(mut r, field)
+                }
+            },
+        }
+    }
+    .Some(out)
+}
+
+/// Three persistent 3x3 crafting windows embedded inside a `QioDashboard`.
+pub struct QioDashboardGrids {
+    /// Three 3x3 crafting grids (`grid_idx in 0..3`, `cell in 0..9`).
+    pub grids: [[storage.SlotStack; 9]; 3]
+}
+
+/// Creates an empty `QioDashboardGrids`.
+pub fn QioDashboardGrids.new() -> QioDashboardGrids {
+    QioDashboardGrids { grids: [[storage.SlotStack.empty(); 9]; 3] }
+}
+
+/// Crafts one output from `g.grids[grid_idx]` against `recipes` and refills consumed slots from `mgr` (`freq`).
+pub fn QioDashboardGrids.craft_once_from_qio(
+    mut g: QioDashboardGrids,
+    grid_idx: u64,
+    mut mgr: QioManager,
+    freq: QioFreqKey,
+    recipes: craft.RecipeIndex,
+) -> Option<storage.SlotStack> {
+    if grid_idx >= QIO_DASHBOARD_GRID_COUNT {
+        return .None
+    }
+    let keys: [u64; 9] = [0u64; 9]
+    let i: u64 = 0u64
+    while i < 9u64 {
+        let st: storage.SlotStack = g.grids[grid_idx][i]
+        keys[i] = if storage.SlotStack.is_empty(st) { 0u64 } else { st.item_hash }
+        i += 1u64
+    }
+    let probe: FormulaicAssemblicator = FormulaicAssemblicator.new()
+    if !FormulaicAssemblicator.set_formula(mut probe, keys, recipes) {
+        return .None
+    }
+    let .Some(ridx) = craft.RecipeIndex.find_by_id(recipes, probe.formula_recipe_id) else {
+        return .None
+    }
+    let rec: craft.RecipeDef = recipes.recipes[ridx.to_u64()]
+    if rec.out_len == 0u16 {
+        return .None
+    }
+    let out: craft.Output = recipes.outputs[rec.out_off.to_u64()]
+    i = 0u64
+    while i < 9u64 {
+        if !storage.SlotStack.is_empty(g.grids[grid_idx][i]) {
+            let want_key: u64 = g.grids[grid_idx][i].item_hash
+            g.grids[grid_idx][i].count -= 1i32
+            if g.grids[grid_idx][i].count <= 0i32 {
+                // Attempt to refill 1 unit from QIO frequency.
+                let refilled: i64 = QioManager.extract(mut mgr, freq, resource.key_from_bits(want_key), 1i64, false)
+                if refilled == 1i64 {
+                    g.grids[grid_idx][i].count = 1i32
+                } else {
+                    g.grids[grid_idx][i] = storage.SlotStack.empty()
+                }
+            }
+        }
+        i += 1u64
+    }
+    .Some(storage.SlotStack.new(out.key, out.count.to_i32(), 64i32, 0u32))
+}
+
+/// Handheld `mekanism:portable_qio_dashboard` bound to an optional QIO frequency.
+@derive(Copy, Eq)
+pub struct PortableQioDashboard {
+    /// Owning player UUID high 64 bits.
+    pub owner_hi: u64
+    /// Owning player UUID low 64 bits.
+    pub owner_lo: u64
+    /// Bound canonical QIO frequency (valid when `has_freq` is `true`).
+    pub freq: QioFreqKey
+    /// `true` when bound to a frequency.
+    pub has_freq: bool
+}
+
+/// Creates an unbound `PortableQioDashboard` owned by `(owner_hi, owner_lo)`.
+pub fn PortableQioDashboard.new(owner_hi: u64, owner_lo: u64) -> PortableQioDashboard {
+    PortableQioDashboard {
+        owner_hi: owner_hi
+        owner_lo: owner_lo
+        freq: QioFreqKey.public(0u64)
+        has_freq: false
+    }
+}
+
+/// Binds `pd` to `freq` when `pd`'s owner can access it. Returns `true` on success.
+pub fn PortableQioDashboard.set_freq(mut pd: PortableQioDashboard, freq: QioFreqKey) -> bool {
+    let ck: QioFreqKey = QioFreqKey.canonical(freq)
+    if !QioFreqKey.can_access(ck, pd.owner_hi, pd.owner_lo) {
+        return false
+    }
+    pd.freq = ck
+    pd.has_freq = true
+    true
+}
+
+/// Clears `pd`'s frequency binding.
+pub fn PortableQioDashboard.clear_freq(mut pd: PortableQioDashboard) {
+    pd.has_freq = false
+    pd.freq = QioFreqKey.public(0u64)
+}
+
+/// Returns `true` when `(viewer_hi, viewer_lo)` may access `pd`'s bound QIO frequency.
+pub fn PortableQioDashboard.can_open(pd: PortableQioDashboard, viewer_hi: u64, viewer_lo: u64) -> bool {
+    if !pd.has_freq {
+        return false
+    }
+    QioFreqKey.can_access(pd.freq, viewer_hi, viewer_lo)
+}
+
+/// Inserts `amount` of `item` into `pd`'s bound frequency in `mgr`.
+pub fn PortableQioDashboard.insert(
+    pd: PortableQioDashboard,
+    mut mgr: QioManager,
+    item: resource.ResourceKey,
+    amount: i64,
+    simulate: bool,
+) -> i64 {
+    if !pd.has_freq || !QioFreqKey.can_access(pd.freq, pd.owner_hi, pd.owner_lo) {
+        return 0i64
+    }
+    QioManager.insert(mut mgr, pd.freq, item, amount, simulate)
+}
+
+/// Extracts `amount` of `item` from `pd`'s bound frequency in `mgr`.
+pub fn PortableQioDashboard.extract(
+    pd: PortableQioDashboard,
+    mut mgr: QioManager,
+    item: resource.ResourceKey,
+    amount: i64,
+    simulate: bool,
+) -> i64 {
+    if !pd.has_freq || !QioFreqKey.can_access(pd.freq, pd.owner_hi, pd.owner_lo) {
+        return 0i64
+    }
+    QioManager.extract(mut mgr, pd.freq, item, amount, simulate)
+}
+
+/// Encodes a `PortableQioDashboard` into tagged `MTLV` bytes.
+pub fn PortableQioDashboard.encode_mtlv(pd: PortableQioDashboard) -> Vec<u8> {
+    let w: save.SaveWriter = save.SaveWriter.with_capacity(QIO_AUX_MTLV_VER, 64u64)
+    save.SaveWriter.put_u64(mut w, 1u16, pd.owner_hi)
+    save.SaveWriter.put_u64(mut w, 2u16, pd.owner_lo)
+    save.SaveWriter.put_bool(mut w, 3u16, pd.has_freq)
+    save.SaveWriter.put_u64(mut w, 4u16, pd.freq.name_hash)
+    save.SaveWriter.put_u64(mut w, 5u16, pd.freq.owner_hi)
+    save.SaveWriter.put_u64(mut w, 6u16, pd.freq.owner_lo)
+    save.SaveWriter.put_bool(mut w, 7u16, pd.freq.is_public)
+    save.SaveWriter.finish(move w)
+}
+
+/// Decodes a `PortableQioDashboard` from tagged `MTLV` bytes.
+pub fn PortableQioDashboard.decode_mtlv(raw: [u8]) -> Option<PortableQioDashboard> {
+    let .Some(r) = save.SaveReader.open(raw) else {
+        return .None
+    }
+    let pd: PortableQioDashboard = PortableQioDashboard.new(
+        save.SaveReader.get_optional_u64(r, 1u16) ?? 0u64,
+        save.SaveReader.get_optional_u64(r, 2u16) ?? 0u64,
+    )
+    pd.has_freq = save.SaveReader.get_optional_bool(r, 3u16) ?? false
+    pd.freq = QioFreqKey.canonical(QioFreqKey {
+        name_hash: save.SaveReader.get_optional_u64(r, 4u16) ?? 0u64
+        owner_hi: save.SaveReader.get_optional_u64(r, 5u16) ?? 0u64
+        owner_lo: save.SaveReader.get_optional_u64(r, 6u16) ?? 0u64
+        is_public: save.SaveReader.get_optional_bool(r, 7u16) ?? true
+    })
+    .Some(pd)
+}
+
+/// Encodes `disk` (`MRSD1`) into a canonical `MCP1` patch and interns it into `table`,
+/// returning the resulting `meta_id` for a removed QIO Drive item stack.
+pub fn qio_drive_to_mcp1(
+    disk: storage.StorageDisk,
+    mut table: component.ComponentInternTable,
+) -> Option<u32> {
+    let raw_disk: Vec<u8> = qio_encode_drive(disk)
+    let patch: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut patch, "mekanism:qio_drive", raw_disk.view_of())
+    let .Some(canon) = component.encode_patch_checked(patch) else {
+        return .None
+    }
+    component.ComponentInternTable.intern_canonical(mut table, canon.view_of())
+}
+
+/// Restores a QIO Drive `storage.StorageDisk` from its interned `MCP1` `meta_id` in `table`.
+pub fn qio_drive_from_mcp1(
+    meta_id: u32,
+    table: component.ComponentInternTable,
+) -> Option<storage.StorageDisk> {
+    if meta_id == component.META_ID_EMPTY {
+        return .None
+    }
+    let .Some(raw) = component.ComponentInternTable.lookup_by_id(table, meta_id) else {
+        return .None
+    }
+    let .Some(patch) = component.decode_patch(raw) else {
+        return .None
+    }
+    let .Some(disk_bytes) = component.ComponentPatch.get_payload(patch, "mekanism:qio_drive") else {
+        return .None
+    }
+    let res: Result<storage.StorageDisk, save.SaveError> = try qio_decode_drive(disk_bytes, 1_048_576u32)
+    match res {
+        .Ok(d) => .Some(move d),
+        .Err(_) => .None,
+    }
+}
+
+/// Evaluates the placed `QioNodePool` row `idx` as a redstone adapter (`0` or `15`).
+pub fn QioNodePool.evaluate_adapter(pool: QioNodePool, idx: u64, mgr: QioManager) -> u8 {
+    if idx >= pool.kinds.len() || !(pool.kinds[idx] is .RedstoneAdapter) {
+        return 0u8
+    }
+    let .Some(freq) = pool.freq[idx] else {
+        return 0u8
+    }
+    let adapter: QioRedstoneAdapter = QioRedstoneAdapter.new(
+        freq,
+        resource.key_from_bits(pool.target_key[idx]),
+        pool.rate_or_threshold[idx],
+    )
+    QioRedstoneAdapter.signal_strength(adapter, mgr)
+}

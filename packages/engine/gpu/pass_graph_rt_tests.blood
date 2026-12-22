@@ -2432,3 +2432,399 @@ test "marrow_Fog (gl_Fog) uniform query, defaults, upload gating, and finalize #
     assert gl_api.mock_gl_is_clean(s2)
     gl_api.mock_gl_close(move s2)
 }
+
+priv fn pgr_t_count_uniform_query(
+    s: view std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>>,
+    prog: u32,
+    name: str,
+) -> u64 {
+    std.sync.Shared.with_mutex<gl_api.MockGlState, u64>(s, |mut st: gl_api.MockGlState| -> u64 {
+        let count: u64 = 0u64
+        let i: u64 = 0u64
+        while i < st.name_queries.len() {
+            let q: gl_api.MockNameQuery = st.name_queries[i]
+            if q.prog == prog && !q.is_ubo && q.name == name {
+                count += 1u64
+            }
+            i += 1u64
+        }
+        count
+    })
+}
+
+priv fn pgr_t_upload_count(
+    s: view std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>>,
+) -> u64 {
+    std.sync.Shared.with_mutex<gl_api.MockGlState, u64>(s, |mut st: gl_api.MockGlState| -> u64 {
+        st.uniform_uploads.len()
+    })
+}
+
+priv fn pgr_t_last_int_upload(
+    s: view std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>>,
+    start: u64,
+    loc: i32,
+) -> Option<i32> {
+    std.sync.Shared.with_mutex<gl_api.MockGlState, Option<i32>>(s, |mut st: gl_api.MockGlState| -> Option<i32> {
+        let found: Option<i32> = .None
+        let i: u64 = start
+        while i < st.uniform_uploads.len() {
+            let up: gl_api.MockUniformUpload = st.uniform_uploads[i]
+            if up.kind == .Int1v && up.loc == loc && up.ints.len() == 1u64 {
+                found = .Some(up.ints[0])
+            }
+            i += 1u64
+        }
+        found
+    })
+}
+
+priv fn pgr_t_last_float_upload(
+    s: view std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>>,
+    start: u64,
+    kind: gl_api.MockUniformKind,
+    loc: i32,
+) -> Option<[f32; 4]> {
+    std.sync.Shared.with_mutex<gl_api.MockGlState, Option<[f32; 4]>>(s, |mut st: gl_api.MockGlState| -> Option<[f32; 4]> {
+        let found: Option<[f32; 4]> = .None
+        let i: u64 = start
+        while i < st.uniform_uploads.len() {
+            let up: gl_api.MockUniformUpload = st.uniform_uploads[i]
+            if up.kind == kind && up.loc == loc {
+                let v: [f32; 4] = [0.0f32; 4]
+                let k: u64 = 0u64
+                while k < up.floats.len() && k < 4u64 {
+                    v[k] = up.floats[k]
+                    k += 1u64
+                }
+                found = .Some(v)
+            }
+            i += 1u64
+        }
+        found
+    })
+}
+
+priv fn pgr_t_build_two_pass_graph(dim_id: i32, props_src: str) -> glsl.CompiledPassGraph {
+    let vsh: str = "#version 330 core\nvoid main() { gl_Position = vec4(0.0, 0.0, 0.0, 1.0); }\n"
+    let cfsh: str = "#version 330 core\nuniform sampler2D colortex0;\nlayout(location = 0) out vec4 o0;\nvoid main() { o0 = texture(colortex0, vec2(0.5)); }\n"
+    let ffsh: str = "#version 330 core\nuniform sampler2D colortex0;\nout vec4 fragColor;\nvoid main() { fragColor = texture(colortex0, vec2(0.5)); }\n"
+    let passes: Vec<glsl.ShaderPass> = Vec.new<glsl.ShaderPass>()
+    passes.push(pgr_t_make_pass_src(
+        "composite", .Composite, vsh, cfsh,
+        [0i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8], 1u8,
+        0x01u16, 0x01u16, 0x01u16, 0u8, 0u8,
+    ))
+    passes.push(pgr_t_make_pass_src(
+        "final", .Final, vsh, ffsh,
+        [-1i8; 8], 0u8,
+        0x01u16, 0u16, 0u16, 0u8, 0u8,
+    ))
+    glsl.CompiledPassGraph {
+        dim_id: dim_id,
+        passes: move passes,
+        stage_bindings: Vec.new<glsl.StageBinding>(),
+        props: glsl.parse_shader_properties(props_src),
+        blocks: glsl.BlockIdTable.new(),
+        options: Vec.new<glsl.ShaderOption>(),
+        consts: glsl.ConstDirectives.defaults(),
+        used_colortex_mask: 0x01u16,
+        any_flipped_mask: 0x01u16,
+        used_shadow_mask: 0u8,
+        used_depth_mask: 0u8,
+        colortex_formats: [glsl.FMT_RGBA8; 16],
+    }
+}
+
+test "PassGraphRuntime custom uniforms: parse, cache-once, exact upload, smooth convergence, Bliss semicolon, and fail-soft" {
+    // 1. Direct glsl.parse_custom_uniform_props remains strict on trailing ';',
+    // while preprocessed compile_custom_uniform_props accepts a single trailing ';'.
+    assert glsl.parse_custom_uniform_props("uniform.float.snowStorm = 0.0;\n") is .Err(.Syntax { .. })
+    assert compile_custom_uniform_props("uniform.float.snowStorm = 0.0;\n") is .Ok(_)
+    assert compile_custom_uniform_props("uniform.float.snowStorm = 0.0;   \r\n") is .Ok(_)
+    assert compile_custom_uniform_props("variable.float.base = 1.0 + \\\n  2.0;\nuniform.float.out = base;\n") is .Ok(_)
+    assert compile_custom_uniform_props("uniform.float.bad = 0.0;;\n") is .Err(_)
+
+    // 2. build_expr_builtins transfers StdUniformFrame fields accurately and derives moonPhase / aspectRatio / fluid flags.
+    let bf: StdUniformFrame = StdUniformFrame.defaults()
+    bf.view_width = 1280.0f32
+    bf.view_height = 720.0f32
+    bf.aspect_ratio = 0.0f32
+    bf.frame_time = 0.02f32
+    bf.frame_time_counter = 12.5f32
+    bf.frame_counter = 45i32
+    bf.world_time = 13500i32
+    bf.world_day = 11i32
+    bf.sun_angle = 0.56f32
+    bf.shadow_angle = 0.06f32
+    bf.rain_strength = 0.7f32
+    bf.wetness = 0.4f32
+    bf.eye_brightness = [120i32, 200i32]
+    bf.eye_brightness_smooth = [100i32, 180i32]
+    bf.night_vision = 0.25f32
+    bf.blindness = 0.1f32
+    bf.darkness_factor = 0.3f32
+    bf.is_eye_in_water = 1i32
+    bf.near = 0.05f32
+    bf.far = 256.0f32
+    bf.camera_position = math.v3(1.0f32, 65.0f32, -3.0f32)
+    bf.previous_camera_position = math.v3(0.5f32, 65.0f32, -2.5f32)
+    bf.sun_position = math.v3(10.0f32, 20.0f32, 30.0f32)
+    bf.moon_position = math.v3(-10.0f32, -20.0f32, -30.0f32)
+    bf.shadow_light_position = math.v3(10.0f32, 20.0f32, 30.0f32)
+    bf.up_position = math.v3(0.0f32, 100.0f32, 0.0f32)
+    bf.gbuffer_model_view = pgr_t_make_matrix(2.0f32)
+    bf.gbuffer_model_view_inverse = pgr_t_make_matrix(3.0f32)
+    bf.gbuffer_projection = pgr_t_make_matrix(4.0f32)
+    bf.shadow_model_view = pgr_t_make_matrix(5.0f32)
+    bf.fog_color = math.v3(0.1f32, 0.2f32, 0.3f32)
+    bf.sky_color = math.v3(0.4f32, 0.5f32, 0.6f32)
+    bf.entity_color = math.v4(0.9f32, 0.8f32, 0.7f32, 0.5f32)
+    bf.fog_start = 16.0f32
+    bf.fog_end = 192.0f32
+    bf.center_depth_smooth = 0.85f32
+    bf.alpha_test_ref = 0.5f32
+    bf.eye_altitude = 66.62f32
+    let bi: glsl.ExprBuiltins = build_expr_builtins(bf)
+    assert bi.viewWidth == 1280.0f32 && bi.viewHeight == 720.0f32
+    assert std.f32.abs(bi.aspectRatio - (1280.0f32 / 720.0f32)) < 1.0e-5f32
+    assert bi.frameTime == 0.02f32 && bi.frameTimeCounter == 12.5f32 && bi.frameCounter == 45i32
+    assert bi.worldTime == 13500i32 && bi.worldDay == 11i32 && bi.moonPhase == 3i32
+    assert bi.sunAngle == 0.56f32 && bi.shadowAngle == 0.06f32
+    assert bi.rainStrength == 0.7f32 && bi.wetness == 0.4f32
+    assert bi.eyeBrightness[0] == 120i32 && bi.eyeBrightness[1] == 200i32
+    assert bi.eyeBrightnessSmooth[0] == 100i32 && bi.eyeBrightnessSmooth[1] == 180i32
+    assert bi.nightVision == 0.25f32 && bi.blindness == 0.1f32 && bi.darknessFactor == 0.3f32
+    assert bi.isEyeInWater == 1i32 && bi.is_in_water && !bi.is_in_lava
+    assert bi.near == 0.05f32 && bi.far == 256.0f32
+    assert bi.cameraPosition[1] == 65.0f32 && bi.previousCameraPosition[0] == 0.5f32
+    assert bi.sunPosition[2] == 30.0f32 && bi.moonPosition[1] == -20.0f32
+    assert bi.shadowLightPosition[0] == 10.0f32 && bi.upPosition[1] == 100.0f32
+    assert bi.gbufferModelView[0] == 2.0f32 && bi.gbufferModelViewInverse[0] == 3.0f32
+    assert bi.gbufferProjection[0] == 4.0f32 && bi.shadowModelView[0] == 5.0f32
+    assert bi.fogColor[0] == 0.1f32 && bi.skyColor[2] == 0.6f32 && bi.entityColor[3] == 0.5f32
+    assert bi.fogStart == 16.0f32 && bi.fogEnd == 192.0f32
+    assert bi.centerDepthSmooth == 0.85f32 && bi.alphaTestRef == 0.5f32 && bi.eyeAltitude == 66.62f32
+
+    // 3. Full parse, single link-time query per pass, 0 uploads when loc == -1, exact uploads for all 6 ExprKinds, and smooth convergence.
+    let props_src: str = """
+        #if MC_VERSION >= 11800
+        variable.float.invW = 1.0 / viewWidth;
+        #else
+        variable.float.invW = 0.0
+        #endif
+        uniform.float.pixelSizeX = invW;
+        uniform.float.rainSmooth = smooth(1, rainStrength, 0.2, 0.2)
+        uniform.int.framemod8 = frameCounter % 8
+        uniform.bool.isDay = worldTime < 12000
+        uniform.vec2.pixelAndRain = vec2(pixelSizeX, rainSmooth)
+        uniform.vec3.skyCopy = vec3(skyColor.r, skyColor.g, skyColor.b)
+        uniform.vec4.fogTint = vec4(fogColor.r, fogColor.g, fogColor.b, alphaTestRef)
+        uniform.float.unusedUniform = 42.0
+    """
+    let env: Map<str, str> = Map.new<str, str>()
+    env.insert("MC_VERSION", "12101")
+
+    let s = gl_api.mock_gl_new()
+    let rt: PassGraphRuntime = PassGraphRuntime.new()
+    provide { gl_api.MockGlDispatch(s) } {
+        let g: glsl.CompiledPassGraph = pgr_t_build_two_pass_graph(0i32, "")
+        assert PassGraphRuntime.compile_graph(mut rt, g, 1280u32, 720u32, CompileGraphOpts.core_330())
+        let c_idx: u64 = rt.find_pass("composite") ?? 99u64
+        let f_idx: u64 = rt.find_pass("final") ?? 99u64
+        let c_prog: u32 = rt.passes[c_idx].program
+        let f_prog: u32 = rt.passes[f_idx].program
+
+        // First set props with NO registered locations (all -1): query runs once per pass, 0 uploads on execute_frame.
+        let q_before_none: u64 = pgr_t_count_tag(s, gl_api.GlCallTag.QueryUniformLoc)
+        assert PassGraphRuntime.set_custom_uniform_props_with_env(mut rt, props_src, env)
+        assert rt.custom_uniforms is .Some(_)
+        assert !rt.passes[c_idx].uniform_locs.has_custom_uniforms
+        assert !rt.passes[f_idx].uniform_locs.has_custom_uniforms
+        assert rt.passes[c_idx].uniform_locs.custom_locs.len() == 8u64
+        assert pgr_t_count_tag(s, gl_api.GlCallTag.QueryUniformLoc) == q_before_none + 16u64
+        assert pgr_t_count_uniform_query(s, c_prog, "pixelSizeX") == 1u64
+        assert pgr_t_count_uniform_query(s, f_prog, "pixelSizeX") == 1u64
+
+        let u1f_none: u64 = pgr_t_count_tag(s, gl_api.GlCallTag.Uniform1f)
+        let up_none: u64 = pgr_t_upload_count(s)
+        let q_exec_none: u64 = pgr_t_count_tag(s, gl_api.GlCallTag.QueryUniformLoc)
+        let frame: StdUniformFrame = StdUniformFrame.defaults()
+        frame.view_width = 1280.0f32
+        frame.view_height = 720.0f32
+        frame.aspect_ratio = 1280.0f32 / 720.0f32
+        frame.frame_time = 0.05f32
+        frame.frame_counter = 13i32
+        frame.world_time = 6000i32
+        frame.rain_strength = 0.0f32
+        frame.sky_color = math.v3(0.25f32, 0.5f32, 0.75f32)
+        frame.fog_color = math.v3(0.1f32, 0.2f32, 0.3f32)
+        frame.alpha_test_ref = 0.25f32
+        let st_none: FrameExecStats = PassGraphRuntime.execute_frame(mut rt, frame, FrameInputs.new(0u32))
+        assert st_none.passes_executed == 2u32
+        assert pgr_t_count_tag(s, gl_api.GlCallTag.QueryUniformLoc) == q_exec_none
+        assert pgr_t_count_tag(s, gl_api.GlCallTag.Uniform1f) == u1f_none
+        assert pgr_t_upload_count(s) == up_none
+
+        // Register locations on composite only (unusedUniform stays -1; final stays all -1) and re-set props.
+        gl_api.mock_gl_set_uniform_loc(s, c_prog, "pixelSizeX", 101i32)
+        gl_api.mock_gl_set_uniform_loc(s, c_prog, "rainSmooth", 102i32)
+        gl_api.mock_gl_set_uniform_loc(s, c_prog, "framemod8", 103i32)
+        gl_api.mock_gl_set_uniform_loc(s, c_prog, "isDay", 104i32)
+        gl_api.mock_gl_set_uniform_loc(s, c_prog, "pixelAndRain", 105i32)
+        gl_api.mock_gl_set_uniform_loc(s, c_prog, "skyCopy", 106i32)
+        gl_api.mock_gl_set_uniform_loc(s, c_prog, "fogTint", 107i32)
+        assert PassGraphRuntime.set_custom_uniform_props_with_env(mut rt, props_src, env)
+        assert rt.passes[c_idx].uniform_locs.has_custom_uniforms
+        assert !rt.passes[f_idx].uniform_locs.has_custom_uniforms
+
+        // Frame 0: rainSmooth snaps to 0.0; pixelSizeX = 1.0 / 1280.0; framemod8 = 13 % 8 = 5; isDay = 1.
+        let q0: u64 = pgr_t_count_tag(s, gl_api.GlCallTag.QueryUniformLoc)
+        let u1f0: u64 = pgr_t_count_tag(s, gl_api.GlCallTag.Uniform1f)
+        let up0: u64 = pgr_t_upload_count(s)
+        let _ = PassGraphRuntime.execute_frame(mut rt, frame, FrameInputs.new(0u32))
+        assert pgr_t_count_tag(s, gl_api.GlCallTag.QueryUniformLoc) == q0
+        // Exactly 2 active float uniforms (pixelSizeX, rainSmooth); unusedUniform (-1) is skipped.
+        assert pgr_t_count_tag(s, gl_api.GlCallTag.Uniform1f) == u1f0 + 2u64
+        // Exactly 5 vector/int uploads (framemod8, isDay, pixelAndRain, skyCopy, fogTint).
+        assert pgr_t_upload_count(s) == up0 + 5u64
+        assert pgr_t_last_int_upload(s, up0, 103i32) == .Some(5i32)
+        assert pgr_t_last_int_upload(s, up0, 104i32) == .Some(1i32)
+        let exp_px: f32 = 1.0f32 / 1280.0f32
+        let v2_0: [f32; 4] = pgr_t_last_float_upload(s, up0, .Float2v, 105i32) ?? [0.0f32; 4]
+        assert std.f32.abs(v2_0[0] - exp_px) < 1.0e-7f32
+        assert std.f32.abs(v2_0[1] - 0.0f32) < 1.0e-6f32
+        let v3_0: [f32; 4] = pgr_t_last_float_upload(s, up0, .Float3v, 106i32) ?? [0.0f32; 4]
+        assert v3_0[0] == 0.25f32 && v3_0[1] == 0.5f32 && v3_0[2] == 0.75f32
+        let v4_0: [f32; 4] = pgr_t_last_float_upload(s, up0, .Float4v, 107i32) ?? [0.0f32; 4]
+        assert v4_0[0] == 0.1f32 && v4_0[1] == 0.2f32 && v4_0[2] == 0.3f32 && v4_0[3] == 0.25f32
+        let ev_px: glsl.EvaluatedUniform = glsl.CustomUniformState.find(rt.custom_state, "pixelSizeX") ?? glsl.EvaluatedUniform { name_hash: 0u64, kind: .Float, value: [0.0f32; 4] }
+        assert std.f32.abs(ev_px.value[0] - exp_px) < 1.0e-7f32
+
+        // Frames 1..=5: step rainStrength to 1.0, flip to night, verify monotonic smooth convergence matching 1 - exp(-dt/fade).
+        frame.rain_strength = 1.0f32
+        frame.world_time = 18000i32
+        let alpha: f32 = 1.0f32 - std.f32.exp(-0.05f32 / 0.2f32)
+        let exp_smooth: f32 = 0.0f32
+        let prev_smooth: f32 = 0.0f32
+        let step: i32 = 1i32
+        while step <= 5i32 {
+            frame.frame_counter = 13i32 + step
+            let up_k: u64 = pgr_t_upload_count(s)
+            let _ = PassGraphRuntime.execute_frame(mut rt, frame, FrameInputs.new(0u32))
+            exp_smooth = exp_smooth + (1.0f32 - exp_smooth) * alpha
+            let v2_k: [f32; 4] = pgr_t_last_float_upload(s, up_k, .Float2v, 105i32) ?? [0.0f32; 4]
+            assert v2_k[1] > prev_smooth && v2_k[1] < 1.0f32
+            assert std.f32.abs(v2_k[1] - exp_smooth) < 1.0e-5f32
+            assert pgr_t_last_int_upload(s, up_k, 103i32) == .Some((13i32 + step) % 8i32)
+            assert pgr_t_last_int_upload(s, up_k, 104i32) == .Some(0i32)
+            prev_smooth = v2_k[1]
+            step += 1i32
+        }
+        // Still zero QueryUniformLoc calls across all 5 execution frames.
+        assert pgr_t_count_tag(s, gl_api.GlCallTag.QueryUniformLoc) == q0
+
+        // 4. Malformed props fail soft without aborting rendering or leaking handles.
+        let warn_before: u64 = rt.warnings.len()
+        assert !PassGraphRuntime.set_custom_uniform_props(mut rt, "uniform.float.broken = 1 + * 2\n")
+        assert rt.warnings.len() == warn_before + 1u64
+        assert rt.custom_uniforms is .None
+        assert rt.compiled && rt.targets_ready
+        let u1f_bad: u64 = pgr_t_count_tag(s, gl_api.GlCallTag.Uniform1f)
+        let up_bad: u64 = pgr_t_upload_count(s)
+        let st_bad: FrameExecStats = PassGraphRuntime.execute_frame(mut rt, frame, FrameInputs.new(0u32))
+        assert st_bad.passes_executed == 2u32
+        assert pgr_t_count_tag(s, gl_api.GlCallTag.Uniform1f) == u1f_bad
+        assert pgr_t_upload_count(s) == up_bad
+
+        // Unclosed #if also fails soft.
+        assert !PassGraphRuntime.set_custom_uniform_props(mut rt, "#if 1\nuniform.float.x = 1.0\n")
+        assert rt.warnings.len() == warn_before + 2u64
+        assert rt.custom_uniforms is .None
+
+        // 5. compile_graph auto-compiles graph.props.extras and respects Nether dim_id (-1) -> hasSkylight = false.
+        let g_nether: glsl.CompiledPassGraph = pgr_t_build_two_pass_graph(-1i32, "uniform.bool.sky = hasSkylight;\nuniform.float.snow = 0.25;\n")
+        assert PassGraphRuntime.compile_graph(mut rt, g_nether, 320u32, 180u32, CompileGraphOpts.core_330())
+        assert rt.custom_uniforms is .Some(_)
+        let nc_idx: u64 = rt.find_pass("composite") ?? 99u64
+        let nc_prog: u32 = rt.passes[nc_idx].program
+        gl_api.mock_gl_set_uniform_loc(s, nc_prog, "sky", 201i32)
+        assert PassGraphRuntime.set_custom_uniform_props(mut rt, "uniform.bool.sky = hasSkylight;\n")
+        let up_n: u64 = pgr_t_upload_count(s)
+        let _ = PassGraphRuntime.execute_frame(mut rt, frame, FrameInputs.new(0u32))
+        assert pgr_t_last_int_upload(s, up_n, 201i32) == .Some(0i32)
+
+        assert gl_api.mock_gl_is_balanced(s)
+        PassGraphRuntime.destroy(mut rt)
+        assert rt.custom_uniforms is .None
+        assert rt.custom_state.outputs.len() == 0u64
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
+
+test "PassGraphRuntime feedback-avoided copy-back, surviving-side mipmaps, and clear_aux_colortex alt clearing" {
+    let vsh: str = "#version 330 core\nvoid main() { gl_Position = vec4(0.0, 0.0, 0.0, 1.0); }\n"
+    let cfsh: str = "#version 330 core\nconst bool colortex1MipmapEnabled = true;\nuniform sampler2D colortex1;\nlayout(location = 0) out vec4 o0;\nvoid main() { o0 = texture(colortex1, vec2(0.5)); }\n"
+    let ffsh: str = "#version 330 core\nuniform sampler2D colortex0;\nuniform sampler2D colortex1;\nout vec4 fragColor;\nvoid main() { fragColor = texture(colortex0, vec2(0.5)) + texture(colortex1, vec2(0.5)); }\n"
+    let passes: Vec<glsl.ShaderPass> = Vec.new<glsl.ShaderPass>()
+    // composite reads & writes colortex1 with flip_mask = 0 (feedback-avoided) and scale = 0.5.
+    passes.push(pgr_t_make_pass_src(
+        "composite", .Composite, vsh, cfsh,
+        [1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8], 1u8,
+        0x02u16, 0x02u16, 0u16, 0u8, 0u8,
+    ))
+    passes.push(pgr_t_make_pass_src(
+        "final", .Final, vsh, ffsh,
+        [-1i8; 8], 0u8,
+        0x03u16, 0u16, 0u16, 0u8, 0u8,
+    ))
+    let g: glsl.CompiledPassGraph = glsl.CompiledPassGraph {
+        dim_id: 0i32,
+        passes: move passes,
+        stage_bindings: Vec.new<glsl.StageBinding>(),
+        props: glsl.parse_shader_properties("scale.composite = 0.5 0.5\n"),
+        blocks: glsl.BlockIdTable.new(),
+        options: Vec.new<glsl.ShaderOption>(),
+        consts: glsl.ConstDirectives.defaults(),
+        used_colortex_mask: 0x03u16,
+        any_flipped_mask: 0u16,
+        used_shadow_mask: 0u8,
+        used_depth_mask: 0u8,
+        colortex_formats: [glsl.FMT_RGBA8; 16],
+    }
+    let s = gl_api.mock_gl_new()
+    let rt: PassGraphRuntime = PassGraphRuntime.new()
+    provide { gl_api.MockGlDispatch(s) } {
+        assert PassGraphRuntime.compile_graph(mut rt, g, 128u32, 64u32, CompileGraphOpts.core_330())
+        let c1_main: u32 = rt.pool.main_tex[1]
+        let c1_alt: u32 = rt.pool.alt_tex[1]
+        assert c1_main != 0u32 && c1_alt != 0u32
+        let c_idx: u64 = rt.find_pass("composite") ?? 99u64
+        assert rt.passes[c_idx].viewport_w == 64u32 && rt.passes[c_idx].viewport_h == 32u32
+        assert (rt.passes[c_idx].binding_plan.feedback_avoided_mask & 0x02u16) != 0u16
+
+        let bc0: u64 = pgr_t_count_tag(s, gl_api.GlCallTag.BlitColor)
+        let st: FrameExecStats = PassGraphRuntime.execute_frame(mut rt, StdUniformFrame.defaults(), FrameInputs.new(0u32))
+        assert st.feedback_avoided_passes == 1u32
+        // Partial copy-back blit issued from alt -> main.
+        assert pgr_t_count_tag(s, gl_api.GlCallTag.BlitColor) == bc0 + 1u64
+        // Mipmap regenerated on surviving read side (main_tex[1]), not scratch alt_tex[1].
+        let mip_ok: bool = std.sync.Shared.with_mutex<gl_api.MockGlState, bool>(s, |mut ms: gl_api.MockGlState| -> bool {
+            let mips: [u32] = ms.generated_mipmaps.view_of()
+            pgr_t_has_u32(mips, c1_main) && !pgr_t_has_u32(mips, c1_alt)
+        })
+        assert mip_ok
+
+        // clear_aux_colortex with force_all = false clears both main and alt when clear = true.
+        let cc0: u64 = pgr_t_count_tag(s, gl_api.GlCallTag.ClearColor)
+        let specs_yes: [BufferClearSpec; 16] = [BufferClearSpec.default_colortex(); 16]
+        let m_yes: u16 = TargetPool.clear_aux_colortex(mut rt.pool, specs_yes, 1u16, false)
+        assert (m_yes & 0x02u16) != 0u16
+        assert pgr_t_count_tag(s, gl_api.GlCallTag.ClearColor) == cc0 + 2u64
+
+        PassGraphRuntime.destroy(mut rt)
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}

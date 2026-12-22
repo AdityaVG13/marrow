@@ -875,3 +875,580 @@ pub fn FormulaicAssemblicator.fill_empty_grid(
         FormulaicAssemblicator.fill_grid(mut a, mut grid_keys, mut grid_counts)
     }
 }
+
+
+/// ContainerSession slot index for the Formulaic Assemblicator `CraftingFormula` slot (`0`).
+pub const ASM_SLOT_FORMULA: u16 = 0u16
+
+/// ContainerSession starting slot index for the 3x3 ghost recipe grid (`1..=9`).
+pub const ASM_SLOT_GRID_START: u16 = 1u16
+
+/// ContainerSession starting slot index for the 18-slot stock buffer (`10..=27`).
+pub const ASM_SLOT_STOCK_START: u16 = 10u16
+
+/// ContainerSession starting slot index for the 6-slot output buffer (`28..=33`).
+pub const ASM_SLOT_OUT_START: u16 = 28u16
+
+/// ContainerSession starting slot index for the 36-slot player inventory (`34..=69`).
+pub const ASM_SLOT_PLAYER_START: u16 = 34u16
+
+/// Number of player inventory slots mirrored in the Formulaic Assemblicator container (`36`).
+pub const ASM_PLAYER_SLOTS: u16 = 36u16
+
+/// Executes a single craft of the bound formula (`Craft Single` convenience alias for `craft_once`).
+pub fn FormulaicAssemblicator.craft_single(mut a: FormulaicAssemblicator, recipes: craft.RecipeIndex) -> bool {
+    FormulaicAssemblicator.craft_once(mut a, recipes)
+}
+
+/// Executes all possible crafts of the bound formula (`Craft All` convenience alias for `craft_available`).
+pub fn FormulaicAssemblicator.craft_all(mut a: FormulaicAssemblicator, recipes: craft.RecipeIndex) -> u32 {
+    FormulaicAssemblicator.craft_available(mut a, recipes, 0u32)
+}
+
+priv fn asm_ing_matches_with_tags(ing: craft.Ingredient, key: u64, tags: craft.TagStore) -> bool {
+    if key == 0u64 || ing.key_or_tag == 0u64 || ing.count <= 0i64 {
+        return false
+    }
+    if ing.is_tag {
+        craft.TagStore.has(tags, ing.key_or_tag, key)
+    } else {
+        ing.key_or_tag == key
+    }
+}
+
+priv fn asm_recipe_matches_grid_tags(
+    grid: [u64; 9],
+    r: craft.RecipeDef,
+    recipes: craft.RecipeIndex,
+    tags: craft.TagStore,
+) -> bool {
+    let is_grid_kind: bool = match r.kind {
+        .Shaped => true,
+        .Shapeless => true,
+        _ => false,
+    }
+    if !is_grid_kind || r.in_len == 0u16 || r.out_len == 0u16 || r.in_len > 9u16 {
+        return false
+    }
+    let off: u64 = r.in_off.to_u64()
+    let len: u64 = r.in_len.to_u64()
+    if r.kind == .Shaped && len == ASM_GRID_SLOTS {
+        let i: u64 = 0u64
+        while i < ASM_GRID_SLOTS {
+            let ing: craft.Ingredient = recipes.ingredients[off + i]
+            if ing.key_or_tag == 0u64 || ing.count <= 0i64 {
+                if grid[i] != 0u64 {
+                    return false
+                }
+            } else if ing.count != 1i64 || !asm_ing_matches_with_tags(ing, grid[i], tags) {
+                return false
+            }
+            i += 1u64
+        }
+        return true
+    }
+    // Greedy bipartite match for shapeless / compact shaped recipes with tag support.
+    let used: [bool; 9] = [false; 9]
+    let i: u64 = 0u64
+    while i < len {
+        let ing: craft.Ingredient = recipes.ingredients[off + i]
+        if ing.key_or_tag != 0u64 && ing.count > 0i64 {
+            let rem: i64 = ing.count
+            while rem > 0i64 {
+                let found: u64 = ASM_GRID_SLOTS
+                let g: u64 = 0u64
+                while g < ASM_GRID_SLOTS {
+                    if !used[g] && asm_ing_matches_with_tags(ing, grid[g], tags) {
+                        found = g
+                        break
+                    }
+                    g += 1u64
+                }
+                if found == ASM_GRID_SLOTS {
+                    return false
+                }
+                used[found] = true
+                rem -= 1i64
+            }
+        }
+        i += 1u64
+    }
+    let g: u64 = 0u64
+    while g < ASM_GRID_SLOTS {
+        if !used[g] && grid[g] != 0u64 {
+            return false
+        }
+        g += 1u64
+    }
+    true
+}
+
+/// Encodes a 3x3 crafting `grid` supporting `craft.TagStore` tag ingredients.
+/// Returns `true` and binds the matching recipe on success, or `false` leaving `a` unchanged.
+pub fn FormulaicAssemblicator.set_formula_with_tags(
+    mut a: FormulaicAssemblicator,
+    grid: [u64; 9],
+    recipes: craft.RecipeIndex,
+    tags: craft.TagStore,
+) -> bool {
+    if !asm_grid_has_non_empty(grid) {
+        return false
+    }
+    let n: u64 = recipes.recipes.len()
+    let i: u64 = 0u64
+    while i < n {
+        let r: craft.RecipeDef = recipes.recipes[i]
+        if asm_recipe_matches_grid_tags(grid, r, recipes, tags) {
+            a.formula_grid = grid
+            a.has_formula = true
+            a.formula_recipe_id = r.id
+            a.progress = 0u32
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn asm_find_remainder(key: u64, pairs: [(u64, u64)]) -> u64 {
+    let i: u64 = 0u64
+    while i < pairs.len() {
+        if pairs[i].0 == key {
+            return pairs[i].1
+        }
+        i += 1u64
+    }
+    0u64
+}
+
+/// Executes one craft of `a`'s bound formula supporting `craft.TagStore` tag ingredients and
+/// returning container remainder items (for example `(water_bucket, empty_bucket)` in `remainders`)
+/// into `a.outputs` (falling back to `a.inputs`).
+pub fn FormulaicAssemblicator.craft_once_with_tags(
+    mut a: FormulaicAssemblicator,
+    recipes: craft.RecipeIndex,
+    tags: craft.TagStore,
+    remainders: [(u64, u64)],
+) -> bool {
+    if !a.has_formula || a.formula_recipe_id == ASM_NO_RECIPE {
+        return false
+    }
+    let .Some(r_idx) = craft.RecipeIndex.find_by_id(recipes, a.formula_recipe_id) else {
+        return false
+    }
+    let r: craft.RecipeDef = recipes.recipes[r_idx.to_u64()]
+    if !asm_outputs_fit(a.outputs, r, recipes) {
+        return false
+    }
+    // Simulate extraction from a snapshot of the 18 input slot amounts.
+    let sim_a: [i64; 18] = [0i64; 18]
+    let s: u64 = 0u64
+    while s < ASM_INPUT_SLOTS {
+        sim_a[s] = a.inputs.amounts[s]
+        s += 1u64
+    }
+    let plan_slot: Vec<u64> = Vec.new<u64>()
+    let plan_amt: Vec<i64> = Vec.new<i64>()
+    let plan_rem: Vec<u64> = Vec.new<u64>()
+    let in_off: u64 = r.in_off.to_u64()
+    let in_len: u64 = r.in_len.to_u64()
+    let i: u64 = 0u64
+    while i < in_len {
+        let ing: craft.Ingredient = recipes.ingredients[in_off + i]
+        if ing.key_or_tag != 0u64 && ing.count > 0i64 {
+            let rem_need: i64 = ing.count
+            s = 0u64
+            while s < ASM_INPUT_SLOTS && rem_need > 0i64 {
+                let k: u64 = a.inputs.keys[s]
+                if sim_a[s] > 0i64 && asm_ing_matches_with_tags(ing, k, tags) {
+                    let take: i64 = asm_min_i64(sim_a[s], rem_need)
+                    if !ing.reusable {
+                        sim_a[s] -= take
+                        plan_slot.push(s)
+                        plan_amt.push(take)
+                        let rk_out: u64 = asm_find_remainder(k, remainders)
+                        if rk_out != 0u64 {
+                            plan_rem.push(rk_out)
+                        }
+                    }
+                    rem_need -= take
+                }
+                s += 1u64
+            }
+            if rem_need > 0i64 {
+                return false
+            }
+        }
+        i += 1u64
+    }
+    // Commit consumptions.
+    let pi: u64 = 0u64
+    while pi < plan_slot.len() {
+        let _: resource.ResourceStack = resource.Inventory.extract_at(mut a.inputs, plan_slot[pi], plan_amt[pi], false)
+        pi += 1u64
+    }
+    // Deposit recipe outputs.
+    let out_off: u64 = r.out_off.to_u64()
+    let out_len: u64 = r.out_len.to_u64()
+    let oi: u64 = 0u64
+    while oi < out_len {
+        let o: craft.Output = recipes.outputs[out_off + oi]
+        if o.key != 0u64 && o.count > 0i64 && o.chance_bps > 0u16 {
+            let _: i64 = resource.Inventory.insert(mut a.outputs, resource.key_from_bits(o.key), o.count, false)
+        }
+        oi += 1u64
+    }
+    // Return remainder containers (e.g. empty buckets).
+    let ri: u64 = 0u64
+    while ri < plan_rem.len() {
+        let rk: resource.ResourceKey = resource.key_from_bits(plan_rem[ri])
+        let placed: i64 = resource.Inventory.insert(mut a.outputs, rk, 1i64, false)
+        if placed == 0i64 {
+            let _: i64 = resource.Inventory.insert(mut a.inputs, rk, 1i64, false)
+        }
+        ri += 1u64
+    }
+    a.crafts_completed += 1u64
+    true
+}
+
+/// Decodes a raw JEI `[+]` recipe-transfer C2S payload (legacy v1 or extended v2) using
+/// `net.decode_jei_transfer_c2s_compat`, rejecting malformed or trailing bytes.
+pub fn assemblicator_decode_jei_transfer(raw: [u8]) -> Option<net.JeiTransferC2sV2> {
+    let r: net.BitReader = net.BitReader.new(raw)
+    let res: Result<net.JeiTransferC2sV2, net.NetError> = try net.decode_jei_transfer_c2s_compat(mut r)
+    match res {
+        .Ok(pkt) => {
+            if net.BitReader.remaining_bytes(r) == 0u64 && net.BitReader.is_eof(r) {
+                .Some(pkt)
+            } else {
+                .None
+            }
+        },
+        .Err(_) => .None,
+    }
+}
+
+/// Encodes a `net.JeiTransferResultS2c` acknowledgement packet to owned bytes.
+pub fn assemblicator_encode_jei_result(pkt: net.JeiTransferResultS2c) -> Vec<u8> {
+    let w: net.BitWriter = net.BitWriter.with_capacity(64u64)
+    net.encode_jei_transfer_result_s2c(pkt, mut w)
+    let view: [u8] = net.BitWriter.flush_view(mut w)
+    let out: Vec<u8> = Vec.with_capacity<u8>(view.len())
+    let i: u64 = 0u64
+    while i < view.len() {
+        out.push(view[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn asm_jei_result(
+    pkt: net.JeiTransferC2sV2,
+    screen_rev: u32,
+    status: net.JeiTransferStatus,
+    changed: bool,
+    craft_count: u32,
+    dirty_count: u32,
+    missing_mask: u64,
+    ghost_mask: u64,
+    missing_count: u8,
+) -> net.JeiTransferResultS2c {
+    net.JeiTransferResultS2c {
+        player_entity_id: pkt.player_entity_id,
+        screen_id: pkt.screen_id,
+        screen_rev: screen_rev,
+        recipe_id: pkt.recipe_id,
+        status: status,
+        mode: pkt.mode,
+        changed: changed,
+        craft_count: craft_count,
+        dirty_count: dirty_count,
+        missing_mask: missing_mask,
+        ghost_mask: ghost_mask,
+        missing_count: missing_count,
+    }
+}
+
+priv fn asm_pick_ingredient_key(
+    ing: craft.Ingredient,
+    a: FormulaicAssemblicator,
+    sess: storage.ContainerSession,
+    tags: craft.TagStore,
+) -> u64 {
+    if ing.key_or_tag == 0u64 || ing.count <= 0i64 {
+        return 0u64
+    }
+    if !ing.is_tag {
+        return ing.key_or_tag
+    }
+    // Prefer a tag member already in the 18-slot stock buffer.
+    let s: u64 = 0u64
+    while s < ASM_INPUT_SLOTS {
+        let k: u64 = a.inputs.keys[s]
+        if a.inputs.amounts[s] > 0i64 && craft.TagStore.has(tags, ing.key_or_tag, k) {
+            return k
+        }
+        s += 1u64
+    }
+    // Otherwise prefer a tag member held in player inventory slots (34..70).
+    let ps: u16 = 0u16
+    while ps < ASM_PLAYER_SLOTS {
+        let stk: storage.SlotStack = storage.ContainerSession.get_slot(sess, ASM_SLOT_PLAYER_START + ps)
+        if !storage.SlotStack.is_empty(stk) && craft.TagStore.has(tags, ing.key_or_tag, stk.item_hash) {
+            return stk.item_hash
+        }
+        ps += 1u16
+    }
+    // Fallback: first canonical member registered under the tag.
+    let (lo, hi): (u32, u32) = craft.TagStore.members_range(tags, ing.key_or_tag)
+    if lo < hi {
+        craft.TagStore.member_at(tags, lo)
+    } else {
+        0u64
+    }
+}
+
+/// Applies a decoded JEI `[+]` recipe-transfer request (`net.JeiTransferC2sV2`) to a
+/// `FormulaicAssemblicator` and its live `storage.ContainerSession`.
+///
+/// Populates the 3x3 ghost grid (`1..=9`), binds `a.formula_grid`, and for non-ghost modes
+/// (`CraftOne`, `CraftStack`, `CraftAll`) pulls required ingredients from the 36-slot player
+/// inventory (`34..=69`) into the 18-slot stock buffer (`10..=27`) respecting `a.stock_control`.
+pub fn assemblicator_apply_jei_transfer(
+    mut a: FormulaicAssemblicator,
+    mut sess: storage.ContainerSession,
+    pkt: net.JeiTransferC2sV2,
+    recipes: craft.RecipeIndex,
+    tags: craft.TagStore,
+) -> net.JeiTransferResultS2c {
+    if sess.screen_id != pkt.screen_id {
+        return asm_jei_result(pkt, sess.screen_rev, .InvalidTarget, false, 0u32, 0u32, 0u64, 0u64, 0u8)
+    }
+    if sess.screen_rev != pkt.screen_rev {
+        return asm_jei_result(pkt, sess.screen_rev, .StaleRevision, false, 0u32, 0u32, 0u64, 0u64, 0u8)
+    }
+    let .Some(r_idx) = craft.RecipeIndex.find_by_id(recipes, pkt.recipe_id) else {
+        return asm_jei_result(pkt, sess.screen_rev, .InvalidRequest, false, 0u32, 0u32, 0u64, 0u64, 0u8)
+    }
+    let r: craft.RecipeDef = recipes.recipes[r_idx.to_u64()]
+    let is_grid: bool = (r.kind is .Shaped) || (r.kind is .Shapeless)
+    if !is_grid || r.in_len == 0u16 || r.out_len == 0u16 {
+        return asm_jei_result(pkt, sess.screen_rev, .InvalidRequest, false, 0u32, 0u32, 0u64, 0u64, 0u8)
+    }
+    if r.in_len > 9u16 {
+        return asm_jei_result(pkt, sess.screen_rev, .TooLargeForGrid, false, 0u32, 0u32, 0u64, 0u64, 0u8)
+    }
+
+    // Build concrete 3x3 ghost formula grid.
+    let grid: [u64; 9] = [0u64; 9]
+    let ghost_mask: u64 = 0u64
+    let off: u64 = r.in_off.to_u64()
+    let len: u64 = r.in_len.to_u64()
+    let i: u64 = 0u64
+    while i < len {
+        let ing: craft.Ingredient = recipes.ingredients[off + i]
+        let picked: u64 = asm_pick_ingredient_key(ing, a, sess, tags)
+        grid[i] = picked
+        if picked != 0u64 {
+            ghost_mask = ghost_mask | (1u64 << i)
+        }
+        i += 1u64
+    }
+    if !asm_grid_has_non_empty(grid) {
+        return asm_jei_result(pkt, sess.screen_rev, .MissingIngredients, false, 0u32, 0u32, 1u64, 0u64, 1u8)
+    }
+
+    // Bind formula and sync ghost slots 1..=9 in session.
+    a.formula_grid = grid
+    a.has_formula = true
+    a.formula_recipe_id = pkt.recipe_id
+    a.progress = 0u32
+    let dirty: u32 = 0u32
+    let g: u64 = 0u64
+    while g < ASM_GRID_SLOTS {
+        let stk: storage.SlotStack = if grid[g] != 0u64 {
+            storage.SlotStack.new(grid[g], 1i32, 64i32, 0u32)
+        } else {
+            storage.SlotStack.empty()
+        }
+        if storage.ContainerSession.set_slot(mut sess, ASM_SLOT_GRID_START + g.to_u16(), stk) {
+            dirty += 1u32
+        }
+        g += 1u64
+    }
+
+    if pkt.mode is .FillGhostPattern {
+        sess.screen_rev += 1u32
+        return asm_jei_result(pkt, sess.screen_rev, .Ok, true, 0u32, dirty, 0u64, ghost_mask, 0u8)
+    }
+
+    // Determine target batch count (`CraftOne` = 1, `CraftStack` = 64, `CraftAll` = 64 * 18).
+    let target_batches: u32 = match pkt.mode {
+        .CraftOne => 1u32,
+        .CraftStack => 64u32,
+        .CraftAll => 256u32,
+        .FillGhostPattern => 0u32,
+    }
+    let satisfied_batches: u32 = 0u32
+    let missing_mask: u64 = 0u64
+    let missing_count: u8 = 0u8
+
+    // When partial ghost is disabled, verify one full batch is available before moving player items.
+    if !pkt.allow_partial_ghost && target_batches > 0u32 {
+        let chk_stock: [i64; 18] = [0i64; 18]
+        let chk_player: [i32; 36] = [0i32; 36]
+        let pre_missing_mask: u64 = 0u64
+        let pre_missing_cnt: u8 = 0u8
+        let c: u64 = 0u64
+        while c < ASM_GRID_SLOTS {
+            let wk: u64 = grid[c]
+            if wk != 0u64 {
+                let ok_c: bool = false
+                let s0: u64 = 0u64
+                while s0 < ASM_INPUT_SLOTS {
+                    if a.inputs.keys[s0] == wk && a.inputs.amounts[s0] > chk_stock[s0] {
+                        chk_stock[s0] += 1i64
+                        ok_c = true
+                        break
+                    }
+                    s0 += 1u64
+                }
+                if !ok_c {
+                    let ps0: u16 = 0u16
+                    while ps0 < ASM_PLAYER_SLOTS {
+                        let pstk: storage.SlotStack = storage.ContainerSession.get_slot(sess, ASM_SLOT_PLAYER_START + ps0)
+                        if !storage.SlotStack.is_empty(pstk) && pstk.item_hash == wk && pstk.count > chk_player[ps0.to_u64()] {
+                            chk_player[ps0.to_u64()] += 1i32
+                            ok_c = true
+                            break
+                        }
+                        ps0 += 1u16
+                    }
+                }
+                if !ok_c {
+                    pre_missing_mask = pre_missing_mask | (1u64 << c)
+                    pre_missing_cnt += 1u8
+                }
+            }
+            c += 1u64
+        }
+        if pre_missing_cnt > 0u8 {
+            sess.screen_rev += 1u32
+            return asm_jei_result(pkt, sess.screen_rev, .MissingIngredients, true, 0u32, dirty, pre_missing_mask, 0u64, pre_missing_cnt)
+        }
+    }
+
+    // Pull ingredients from player inventory (34..=69) into 18-slot stock buffer as needed.
+    // We satisfy batch-by-batch; for batch 0 we check whether `a.inputs` already covers it.
+    let reserved_stock: [i64; 18] = [0i64; 18]
+    let batch: u32 = 0u32
+    while batch < target_batches {
+        let batch_ok: bool = true
+        let cell: u64 = 0u64
+        while cell < ASM_GRID_SLOTS {
+            let want_k: u64 = grid[cell]
+            if want_k != 0u64 {
+                // First try already-present unreserved stock in `a.inputs`.
+                let found_in_stock: bool = false
+                let s: u64 = 0u64
+                while s < ASM_INPUT_SLOTS {
+                    if a.inputs.keys[s] == want_k && a.inputs.amounts[s] > reserved_stock[s] {
+                        reserved_stock[s] += 1i64
+                        found_in_stock = true
+                        break
+                    }
+                    s += 1u64
+                }
+                if !found_in_stock {
+                    // Pull 1 unit from player inventory slots (34..=69) into `a.inputs`.
+                    let pulled: bool = false
+                    let rk: resource.ResourceKey = resource.key_from_bits(want_k)
+                    if FormulaicAssemblicator.insert_input(mut a, rk, 1i64, true) == 1i64 {
+                        let ps: u16 = 0u16
+                        while ps < ASM_PLAYER_SLOTS {
+                            let sid: u16 = ASM_SLOT_PLAYER_START + ps
+                            let pstk: storage.SlotStack = storage.ContainerSession.get_slot(sess, sid)
+                            if !storage.SlotStack.is_empty(pstk) && pstk.item_hash == want_k {
+                                let ins: i64 = FormulaicAssemblicator.insert_input(mut a, rk, 1i64, false)
+                                if ins == 1i64 {
+                                    let next_cnt: i32 = pstk.count - 1i32
+                                    let next_stk: storage.SlotStack = if next_cnt > 0i32 {
+                                        storage.SlotStack.new(pstk.item_hash, next_cnt, pstk.max_stack, pstk.meta_id)
+                                    } else {
+                                        storage.SlotStack.empty()
+                                    }
+                                    let _: bool = storage.ContainerSession.set_slot(mut sess, sid, next_stk)
+                                    dirty += 1u32
+                                    // Reserve the newly inserted unit.
+                                    let rs: u64 = 0u64
+                                    while rs < ASM_INPUT_SLOTS {
+                                        if a.inputs.keys[rs] == want_k && a.inputs.amounts[rs] > reserved_stock[rs] {
+                                            reserved_stock[rs] += 1i64
+                                            break
+                                        }
+                                        rs += 1u64
+                                    }
+                                    pulled = true
+                                    break
+                                }
+                            }
+                            ps += 1u16
+                        }
+                    }
+                    if !pulled {
+                        batch_ok = false
+                        if batch == 0u32 && (missing_mask & (1u64 << cell)) == 0u64 {
+                            missing_mask = missing_mask | (1u64 << cell)
+                            missing_count += 1u8
+                        }
+                    }
+                }
+            }
+            cell += 1u64
+        }
+        if !batch_ok {
+            break
+        }
+        satisfied_batches += 1u32
+        batch += 1u32
+    }
+
+    // Mirror updated 18-slot stock buffer back to session slots 10..=27.
+    let s: u64 = 0u64
+    while s < ASM_INPUT_SLOTS {
+        let stk: storage.SlotStack = if a.inputs.keys[s] != 0u64 && a.inputs.amounts[s] > 0i64 {
+            storage.SlotStack.new(a.inputs.keys[s], a.inputs.amounts[s].to_i32(), a.inputs.limits[s].to_i32(), 0u32)
+        } else {
+            storage.SlotStack.empty()
+        }
+        if storage.ContainerSession.set_slot(mut sess, ASM_SLOT_STOCK_START + s.to_u16(), stk) {
+            dirty += 1u32
+        }
+        s += 1u64
+    }
+
+    sess.screen_rev += 1u32
+    if satisfied_batches > 0u32 {
+        asm_jei_result(pkt, sess.screen_rev, .Ok, true, satisfied_batches, dirty, 0u64, ghost_mask, 0u8)
+    } else if pkt.allow_partial_ghost {
+        asm_jei_result(pkt, sess.screen_rev, .PartialGhost, true, 0u32, dirty, missing_mask, ghost_mask, missing_count)
+    } else {
+        asm_jei_result(pkt, sess.screen_rev, .MissingIngredients, true, 0u32, dirty, missing_mask, 0u64, missing_count)
+    }
+}
+
+/// Decodes a raw JEI `[+]` packet via `net.decode_jei_transfer_c2s_compat` and executes it against
+/// `a` and `sess`. Returns `.None` if the wire packet is malformed.
+pub fn assemblicator_handle_jei_transfer_packet(
+    mut a: FormulaicAssemblicator,
+    mut sess: storage.ContainerSession,
+    raw: [u8],
+    recipes: craft.RecipeIndex,
+    tags: craft.TagStore,
+) -> Option<net.JeiTransferResultS2c> {
+    let .Some(pkt) = assemblicator_decode_jei_transfer(raw) else {
+        return .None
+    }
+    .Some(assemblicator_apply_jei_transfer(mut a, mut sess, pkt, recipes, tags))
+}
