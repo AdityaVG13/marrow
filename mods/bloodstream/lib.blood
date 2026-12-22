@@ -185,6 +185,10 @@ pub struct BloodstreamState {
     priv last_logged_active_zip_key: str
     priv pending_msfu_bytes: [u8; 992]
     priv has_pending_msfu: bool
+    priv cached_old_lighting_disabled: bool
+    priv cached_separate_ao: bool
+    priv host_old_lighting_disabled: bool
+    priv host_separate_ao: bool
 }
 
 /// Creates a fresh `BloodstreamState` initialized to preset `0` (`Off`),
@@ -266,6 +270,10 @@ pub fn BloodstreamState.new() -> BloodstreamState {
         last_logged_active_zip_key: "",
         pending_msfu_bytes: [0u8; 992],
         has_pending_msfu: false,
+        cached_old_lighting_disabled: false,
+        cached_separate_ao: false,
+        host_old_lighting_disabled: false,
+        host_separate_ao: false,
     }
 }
 
@@ -325,6 +333,7 @@ pub fn select_pack_logical(mut st: BloodstreamState, idx: u32, commit: bool, ins
         st.pending_host_zip_error_clear = false
     }
     st.active_zip_pack = .None
+    bs_clear_lighting_flags(mut st)
     if target > 0u32 && !st.last_pack_error.is_empty() {
         st.last_pack_error = ""
     }
@@ -383,6 +392,7 @@ pub fn select_pack(
         st.pending_host_zip_error_clear = false
     }
     st.active_zip_pack = .None
+    bs_clear_lighting_flags(mut st)
     if target > 0u32 && !st.last_pack_error.is_empty() {
         st.last_pack_error = ""
     }
@@ -845,6 +855,7 @@ priv fn clear_hover_and_revert(mut st: BloodstreamState) {
     if st.committed_zip_pack is .Some(zidx) {
         if st.active_zip_pack != .Some(zidx) {
             let _: bool = select_zip_pack(mut st, zidx, false)
+            bs_refresh_lighting_flags(mut st)
         }
     } else if st.active_pack != st.committed_pack || st.active_zip_pack.is_some() {
         select_pack_logical(mut st, st.committed_pack, false, false)
@@ -947,8 +958,9 @@ pub fn bs_has_ascii_ctrl(s: str) -> bool {
 /// Synchronizes host configuration keys (`bloodstream.zip_pack`, `bloodstream.zip_profile`,
 /// `bloodstream.gbuffers_enabled`, and `bloodstream.pack`) into `st`, clears only a
 /// matching failed `bloodstream.zip_pack` entry after a pack activation error (preserving
-/// newer replacements and explicit clears), and keeps `bloodstream.source_kind` consistent
-/// via `marrow.Host.set_cfg`.
+/// newer replacements and explicit clears), keeps `bloodstream.source_kind` consistent
+/// via `marrow.Host.set_cfg`, and publishes `bloodstream.old_lighting_disabled` and
+/// `bloodstream.separate_ao` (`"1"` / `"0"`) when the active shaderpack lighting flags change.
 /// Rejects `bloodstream.zip_pack` values containing ASCII control bytes (`< 0x20` or
 /// `0x7F`) before trimming so control-only values retain the active pack.
 /// Skips reading `bloodstream.pack` while a `.zip` pack is active, committed, or pending.
@@ -1076,6 +1088,7 @@ pub fn sync_host_zip_config(mut st: BloodstreamState) needs { marrow.Host } {
     }
     let raw_gb: str = marrow.Host.cfg("bloodstream.gbuffers_enabled", "")
     bs_sync_gbuffers_cfg_str(mut st, raw_gb)
+    bs_sync_host_lighting_cfg(mut st)
 }
 
 /// Looks up the active external `.zip` shaderpack's `mc_Entity` ID for a full block-state
@@ -1361,7 +1374,9 @@ priv fn bs_select_zip_pack_dedup(mut st: BloodstreamState, zidx: u32) -> bool {
         }
         return false
     }
-    select_zip_pack(mut st, zidx, true)
+    let ok: bool = select_zip_pack(mut st, zidx, true)
+    bs_refresh_lighting_flags(mut st)
+    ok
 }
 
 priv fn bs_as_apply_zip_config_dedup(mut st: BloodstreamState, raw_zip_cfg: str) -> bool {
@@ -1381,7 +1396,9 @@ priv fn bs_as_apply_zip_config_dedup(mut st: BloodstreamState, raw_zip_cfg: str)
             return bs_select_zip_pack_dedup(mut st, zidx)
         }
     }
-    apply_host_zip_config(mut st, trimmed)
+    let changed: bool = apply_host_zip_config(mut st, trimmed)
+    bs_refresh_lighting_flags(mut st)
+    changed
 }
 
 priv fn bs_as_is_safe_entry_name(name: str) -> bool {
@@ -1798,6 +1815,7 @@ priv fn bs_as_flush_core_logs(mut st: BloodstreamState) needs { marrow.Core } {
 priv fn bs_as_log_quarantine(mut st: BloodstreamState, reason: str) needs { gl_api.GlDispatch } {
     let msg: str = reason.clone()
     quarantine_to_off_gpu(mut st, msg)
+    bs_clear_lighting_flags(mut st)
     st.pending_zip_pack_id = ""
     st.pending_zip_recompile = false
     st.pending_gbuffer_sync = false
@@ -1826,6 +1844,7 @@ priv fn bs_teardown_pass_rt(mut st: BloodstreamState) needs { gl_api.GlDispatch 
     if st.active_compiled_pack.is_some() {
         st.active_compiled_pack = .None
     }
+    bs_clear_lighting_flags(mut st)
     st.pending_gbuffer_sync = false
 }
 
@@ -1848,6 +1867,7 @@ priv fn bs_sync_pass_rt_pack_id(mut st: BloodstreamState, slot: u32) {
         },
         .None => {},
     }
+    bs_refresh_lighting_flags(mut st)
 }
 
 priv fn bs_is_active_zip_ready(st: BloodstreamState) -> bool {
@@ -1906,6 +1926,7 @@ priv fn bs_as_activate_and_log(
             bs_as_log_zip_activated(mut st, slot)
         },
         .Err(diag) => {
+            bs_clear_lighting_flags(mut st)
             let reason: str = format_stage_diagnostic(diag)
             let q: str = if !fail_query.trim().is_empty() {
                 fail_query
@@ -1980,6 +2001,7 @@ priv fn maybe_activate_pending_zip_gpu(
                 }
                 st.pending_zip_pack_id = ""
             }
+            bs_refresh_lighting_flags(mut st)
             return
         }
         if !gl_api.GlDispatch.ready() {
@@ -2044,6 +2066,7 @@ priv fn maybe_activate_pending_zip_gpu(
             let _: bool = select_zip_pack(mut st, zidx, true)
             let target_id: str = st.zip_packs[zi].id.clone()
             if st.pass_rt.ready && !st.pending_zip_recompile && st.pass_rt.pack_id == target_id {
+                bs_refresh_lighting_flags(mut st)
                 return
             }
             if bs_try_reuse_compiled_pack(mut st, zidx, target_id, vw, vh, pid_trimmed) {
@@ -2144,12 +2167,14 @@ priv fn bs_host_tick_inner(mut st: BloodstreamState, handle_drawer_keys: bool) n
                 bs_as_schedule_rescan_host(mut st, false)
             } else {
                 clear_hover_and_revert(mut st)
+                bs_sync_host_lighting_cfg(mut st)
             }
             marrow.Host.cursor(!st.drawer_open)
         } else if st.drawer_open && marrow.Host.tapped(marrow.KEY_ESCAPE) {
             st.drawer_open = false
             st.scroll_offset = 0i32
             clear_hover_and_revert(mut st)
+            bs_sync_host_lighting_cfg(mut st)
             marrow.Host.cursor(true)
         }
     }
@@ -2346,6 +2371,7 @@ pub fn legacy_on_world_post(
                     if st.active_zip_pack is .Some(zidx) && zidx.to_u64() < st.zip_packs.len() {
                         st.pass_rt.pack_id = st.zip_packs[zidx.to_u64()].id.clone()
                     }
+                    bs_refresh_lighting_flags(mut st)
                 }
             }
         }
@@ -3198,6 +3224,7 @@ pub fn on_hud(mut st: BloodstreamState) needs { marrow.Host, marrow.Ui, marrow.G
         DrawerTab.Fx => render_fx_tab(mut st, content_area),
         DrawerTab.Mods => render_mods_tab(content_area),
     }
+    bs_sync_host_lighting_cfg(mut st)
     bs_as_flush_host_logs(mut st)
 }
 
@@ -3859,6 +3886,7 @@ pub fn on_hud_ui(mut st: BloodstreamState, mut ctx: ui.UiContext) -> Option<marr
         DrawerTab.Mods => render_mods_tab_ui(mut ctx, content_area),
     }
     ui.pop_layer(mut ctx)
+    bs_sync_host_lighting_cfg(mut st)
     bs_as_flush_host_logs(mut st)
     .None
 }
@@ -3873,6 +3901,7 @@ pub fn destroy(mut st: BloodstreamState) needs { gl_api.GlDispatch } {
     if st.prog_trans != 0u32 { gl_api.GlDispatch.delete_program(st.prog_trans) }
     PassGraphRuntime.destroy(mut st.pass_rt)
     st.active_compiled_pack = .None
+    bs_clear_lighting_flags(mut st)
     st.prog_composite = 0u32
     st.prog_bloom_down = 0u32
     st.prog_bloom_up = 0u32
@@ -3906,6 +3935,79 @@ pub const BS_SHADER_STAGE_TABLE_LEN: u64 = 27u64
 /// `QUERY_SHADER_STATE` byte `1` (`flags`) bit 3: active external `.zip` shaderpack
 /// requests vanilla clouds off (`clouds = off` in `shaders/shaders.properties`, matches `wire.SHADER_STATE_FLAG_SUPPRESS_CLOUDS`).
 pub const BS_SHADER_FLAG_SUPPRESS_CLOUDS: u8 = wire.SHADER_STATE_FLAG_SUPPRESS_CLOUDS
+
+priv fn bs_clear_lighting_flags(mut st: BloodstreamState) {
+    st.cached_old_lighting_disabled = false
+    st.cached_separate_ao = false
+}
+
+priv fn bs_lighting_flags_active(st: BloodstreamState) -> bool {
+    active_source_kind(st) == .ExternalZipPack && st.pass_rt.ready && !bs_pass_rt_pack_mismatch(st)
+}
+
+priv fn bs_refresh_lighting_flags(mut st: BloodstreamState) {
+    if !bs_lighting_flags_active(st) {
+        st.cached_old_lighting_disabled = false
+        st.cached_separate_ao = false
+        return
+    }
+    match st.active_compiled_pack {
+        .Some(cp) => {
+            st.cached_old_lighting_disabled = compiled_pack_old_lighting_disabled(cp)
+            st.cached_separate_ao = compiled_pack_separate_ao(cp)
+        },
+        .None => {
+            st.cached_old_lighting_disabled = false
+            st.cached_separate_ao = false
+        },
+    }
+}
+
+priv fn bs_sync_host_lighting_cfg(mut st: BloodstreamState) needs { marrow.Host } {
+    bs_refresh_lighting_flags(mut st)
+    if st.cached_old_lighting_disabled != st.host_old_lighting_disabled {
+        st.host_old_lighting_disabled = st.cached_old_lighting_disabled
+        marrow.Host.set_cfg(
+            "bloodstream.old_lighting_disabled",
+            if st.cached_old_lighting_disabled { "1" } else { "0" },
+        )
+    }
+    if st.cached_separate_ao != st.host_separate_ao {
+        st.host_separate_ao = st.cached_separate_ao
+        marrow.Host.set_cfg(
+            "bloodstream.separate_ao",
+            if st.cached_separate_ao { "1" } else { "0" },
+        )
+    }
+}
+
+/// Returns `true` only when an active external `.zip` shaderpack is ready on `pass_rt`
+/// (matching the selected pack ID when populated) and its parsed `shaders/shaders.properties`
+/// sets `oldLighting = false`. Returns `false` when no `.zip` pack is active or `pass_rt`
+/// is not ready. Performs zero heap allocations.
+pub fn bs_old_lighting_disabled(st: BloodstreamState) -> bool {
+    if !bs_lighting_flags_active(st) {
+        return false
+    }
+    match st.active_compiled_pack {
+        .Some(cp) => compiled_pack_old_lighting_disabled(cp),
+        .None => false,
+    }
+}
+
+/// Returns `true` only when an active external `.zip` shaderpack is ready on `pass_rt`
+/// (matching the selected pack ID when populated) and its parsed `shaders/shaders.properties`
+/// sets `separateAo = true`. Returns `false` when no `.zip` pack is active or `pass_rt`
+/// is not ready. Performs zero heap allocations.
+pub fn bs_separate_ao_enabled(st: BloodstreamState) -> bool {
+    if !bs_lighting_flags_active(st) {
+        return false
+    }
+    match st.active_compiled_pack {
+        .Some(cp) => compiled_pack_separate_ao(cp),
+        .None => false,
+    }
+}
 
 /// Returns `true` only when an active external `.zip` shaderpack is ready on `pass_rt`
 /// and its parsed `shaders/shaders.properties` sets `clouds = off`.
@@ -4163,6 +4265,7 @@ priv fn bs_v2_apply_config(mut st: BloodstreamState) needs { marrow.Core } {
             st.last_host_pack_cfg = -1i32
             bs_clear_failed_zip_hash(mut st)
             let _: bool = apply_host_zip_config(mut st, "")
+            bs_refresh_lighting_flags(mut st)
         }
         let allow_pack: bool = (!raw_zip_has_ctrl && raw_zip.is_empty())
             || (st.active_zip_pack.is_none() && st.pending_zip_pack_id.is_empty())

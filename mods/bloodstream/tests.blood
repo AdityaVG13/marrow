@@ -4953,3 +4953,163 @@ test "bs_flush_host_logs drains pending logs without tick side effects" {
     provide { marrow.SimHost(sim) } { bs_flush_host_logs(mut st) }
     assert sim_v2_take_log_msgs(sim).len() == 0u64
 }
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_old_lighting_disabled(st: BloodstreamState) -> bool {
+    bs_old_lighting_disabled(st)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_separate_ao_enabled(st: BloodstreamState) -> bool {
+    bs_separate_ao_enabled(st)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_sync_host_lighting_cfg(mut st: BloodstreamState) needs { marrow.Host } {
+    bs_sync_host_lighting_cfg(mut st)
+}
+
+test "bs_old_lighting_disabled and bs_separate_ao_enabled sync host config on transitions" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.dt = 0.016f32
+        s.viewport_w = 640i32
+        s.viewport_h = 360i32
+    })
+
+    let st: BloodstreamState = BloodstreamState.new()
+    let g: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+    g.width = 640i32
+    g.height = 360i32
+    let frame: [u8; 4096] = [0u8; 4096]
+    wire.put_i32_le(mut frame, wire.HF_FB_WIDTH, 640i32)
+    wire.put_i32_le(mut frame, wire.HF_FB_HEIGHT, 360i32)
+    let opts: ShaderPackOptions = ShaderPackOptions.new()
+    let cfg: CoreUpgradeConfig = CoreUpgradeConfig.default_330()
+    let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+
+    let zip_both: Vec<u8> = bs_t_make_zip_with_props("oldLighting = false\nseparateAo = true\n")
+    let zip_ol_only: Vec<u8> = bs_t_make_zip_with_props("oldLighting = false\nseparateAo = false\n")
+    let zip_default: Vec<u8> = bs_t_make_zip_with_props("oldLighting = true\nseparateAo = false\n")
+
+    assert !zero_alloc_old_lighting_disabled(st)
+    assert !zero_alloc_separate_ao_enabled(st)
+
+    provide { marrow.SimHost(sim), std.sys.MemFs(), gl_api.MockGlDispatch(mock) } {
+        std.sys.Fs.make_dir_all("ol_mc/shaderpacks")?
+        std.sys.Fs.write_atomic("ol_mc/shaderpacks/Both.zip", zip_both.view_of())?
+        std.sys.Fs.write_atomic("ol_mc/shaderpacks/OlOnly.zip", zip_ol_only.view_of())?
+        std.sys.Fs.write_atomic("ol_mc/shaderpacks/Default.zip", zip_default.view_of())?
+        sim_v2_set_cfg(sim, "game_dir", "ol_mc")
+
+        // Idle off stays false with no host config writes and zero heap allocations.
+        on_tick(mut st)
+        assert !st.cached_old_lighting_disabled && !st.cached_separate_ao
+        assert sim_t_cfg_get(sim, "bloodstream.old_lighting_disabled") is .None
+        assert sim_t_cfg_get(sim, "bloodstream.separate_ao") is .None
+        zero_alloc_sync_host_lighting_cfg(mut st)
+
+        // Built-in preset stays false.
+        select_pack_logical(mut st, 3u32, true, true)
+        assert !zero_alloc_old_lighting_disabled(st)
+        assert !zero_alloc_separate_ao_enabled(st)
+        zero_alloc_sync_host_lighting_cfg(mut st)
+        select_pack_logical(mut st, 0u32, true, true)
+
+        // CPU-only compile stays false until pass_rt is ready.
+        assert load_and_select_zip_pack(mut st, "Both", "ol_mc/shaderpacks/Both.zip", zip_both.view_of(), 0i32, opts, cfg) is .Ok(_)
+        assert !st.pass_rt.ready
+        assert !zero_alloc_old_lighting_disabled(st)
+        assert !zero_alloc_separate_ao_enabled(st)
+        zero_alloc_sync_host_lighting_cfg(mut st)
+        assert sim_t_cfg_get(sim, "bloodstream.old_lighting_disabled") is .None
+        assert sim_t_cfg_get(sim, "bloodstream.separate_ao") is .None
+
+        // Register all packs and activate Both via the real world-post + tick path.
+        clear_zip_packs(mut st)
+        assert register_zip_pack(mut st, "Both", "ol_mc/shaderpacks/Both.zip", zip_both.view_of(), 0i32, "", no_ov.view_of()) == .Ok(0u32)
+        assert register_zip_pack(mut st, "OlOnly", "ol_mc/shaderpacks/OlOnly.zip", zip_ol_only.view_of(), 0i32, "", no_ov.view_of()) == .Ok(1u32)
+        assert register_zip_pack(mut st, "Default", "ol_mc/shaderpacks/Default.zip", zip_default.view_of(), 0i32, "", no_ov.view_of()) == .Ok(2u32)
+        st.did_boot_scan = true
+        st.has_scanned_once = true
+        st.pending_shaderpacks_scan = false
+
+        sim_v2_set_cfg(sim, "bloodstream.zip_pack", "both")
+        on_tick(mut st)
+        let _: u64 = legacy_on_world_post(mut st, mut g, frame, 0u32, 0u32, 0u32)
+        assert st.pass_rt.ready
+        assert st.cached_old_lighting_disabled && st.cached_separate_ao
+        assert zero_alloc_old_lighting_disabled(st)
+        assert zero_alloc_separate_ao_enabled(st)
+        on_tick(mut st)
+        assert sim_t_cfg_get(sim, "bloodstream.old_lighting_disabled") == .Some("1")
+        assert sim_t_cfg_get(sim, "bloodstream.separate_ao") == .Some("1")
+
+        // Steady active tick performs zero heap allocations for lighting flag sync.
+        zero_alloc_sync_host_lighting_cfg(mut st)
+        zero_alloc_sync_host_zip_config(mut st)
+
+        // Switching to OlOnly clears stale Both flags before world-post, then sets only oldLighting = false.
+        sim_v2_set_cfg(sim, "bloodstream.zip_pack", "olonly")
+        on_tick(mut st)
+        assert !zero_alloc_old_lighting_disabled(st)
+        assert !zero_alloc_separate_ao_enabled(st)
+        assert sim_t_cfg_get(sim, "bloodstream.old_lighting_disabled") == .Some("0")
+        assert sim_t_cfg_get(sim, "bloodstream.separate_ao") == .Some("0")
+        let _: u64 = legacy_on_world_post(mut st, mut g, frame, 0u32, 0u32, 0u32)
+        assert st.pass_rt.ready
+        assert zero_alloc_old_lighting_disabled(st)
+        assert !zero_alloc_separate_ao_enabled(st)
+        on_tick(mut st)
+        assert sim_t_cfg_get(sim, "bloodstream.old_lighting_disabled") == .Some("1")
+        assert sim_t_cfg_get(sim, "bloodstream.separate_ao") == .Some("0")
+
+        // Switching to Default (oldLighting = true, separateAo = false) flips old_lighting_disabled to "0".
+        sim_v2_set_cfg(sim, "bloodstream.zip_pack", "default")
+        on_tick(mut st)
+        let _: u64 = legacy_on_world_post(mut st, mut g, frame, 0u32, 0u32, 0u32)
+        assert st.pass_rt.ready
+        assert !zero_alloc_old_lighting_disabled(st)
+        assert !zero_alloc_separate_ao_enabled(st)
+        on_tick(mut st)
+        assert sim_t_cfg_get(sim, "bloodstream.old_lighting_disabled") == .Some("0")
+        assert sim_t_cfg_get(sim, "bloodstream.separate_ao") == .Some("0")
+
+        // Re-activate Both, then clear to Off via empty bloodstream.zip_pack.
+        sim_v2_set_cfg(sim, "bloodstream.zip_pack", "both")
+        on_tick(mut st)
+        let _: u64 = legacy_on_world_post(mut st, mut g, frame, 0u32, 0u32, 0u32)
+        on_tick(mut st)
+        assert sim_t_cfg_get(sim, "bloodstream.old_lighting_disabled") == .Some("1")
+        assert sim_t_cfg_get(sim, "bloodstream.separate_ao") == .Some("1")
+
+        sim_v2_set_cfg(sim, "bloodstream.zip_pack", "")
+        on_tick(mut st)
+        assert !st.cached_old_lighting_disabled && !st.cached_separate_ao
+        assert !zero_alloc_old_lighting_disabled(st)
+        assert !zero_alloc_separate_ao_enabled(st)
+        assert sim_t_cfg_get(sim, "bloodstream.old_lighting_disabled") == .Some("0")
+        assert sim_t_cfg_get(sim, "bloodstream.separate_ao") == .Some("0")
+        let _: u64 = legacy_on_world_post(mut st, mut g, frame, 0u32, 0u32, 0u32)
+
+        // Direct GPU activation reflects flags immediately, and destroy clears both cached and host values.
+        assert activate_zip_pack_gpu(mut st, "Both", "ol_mc/shaderpacks/Both.zip", zip_both.view_of(), 0i32, opts, cfg, 640u32, 360u32) is .Ok(_)
+        assert zero_alloc_old_lighting_disabled(st)
+        assert zero_alloc_separate_ao_enabled(st)
+        bs_sync_host_lighting_cfg(mut st)
+        assert sim_t_cfg_get(sim, "bloodstream.old_lighting_disabled") == .Some("1")
+        assert sim_t_cfg_get(sim, "bloodstream.separate_ao") == .Some("1")
+
+        destroy(mut st)
+        assert !st.cached_old_lighting_disabled && !st.cached_separate_ao
+        assert !zero_alloc_old_lighting_disabled(st)
+        assert !zero_alloc_separate_ao_enabled(st)
+        bs_sync_host_lighting_cfg(mut st)
+        assert sim_t_cfg_get(sim, "bloodstream.old_lighting_disabled") == .Some("0")
+        assert sim_t_cfg_get(sim, "bloodstream.separate_ao") == .Some("0")
+    }
+    assert gl_api.mock_gl_is_clean(mock)
+}
