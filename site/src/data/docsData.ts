@@ -58,6 +58,14 @@ export const DOC_PAGES: DocPage[] = [
     "first-command",
     "first-shaderpack-glsl",
   ]),
+  {
+    slug: "coming-from",
+    title: "Coming from another ecosystem",
+    group: "Coming from",
+    summary: "Rosetta-stone concept search and side-by-side comparison across 16 Minecraft modding loaders, libraries, and server APIs.",
+    readTime: "Hub",
+    blocks: [{ type: "coming-from-matrix" }],
+  },
   ...pick("Coming from", [
     "coming-from-neoforge",
     "coming-from-fabric",

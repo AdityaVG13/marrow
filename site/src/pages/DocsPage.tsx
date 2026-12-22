@@ -3,6 +3,7 @@ import { DemoStage } from "../components/DemoStage";
 import { collectDocHeadings, DocsToc, useActiveHeading } from "../components/DocsToc";
 import { IconChevron, IconFile, IconFolder, IconMenu } from "../components/Icons";
 import { CodeBlock, CodeCompareBlock } from "../components/Primitives";
+import { ComingFromHub } from "../components/ComingFromHub";
 import { DOC_ALIASES, DOC_BY_SLUG, DOC_PAGES, resolveDocSlug, type DocBlock } from "../data/docsData";
 import { Link, useRoute } from "../lib/router";
 import "../styles/docs-v2.css";
@@ -169,7 +170,7 @@ function renderBlock(block: DocBlock, idx: number, headingIds: Map<number, strin
         </div>
       );
     case "coming-from-matrix":
-      return null;
+      return <ComingFromHub />;
   }
 }
 
