@@ -1820,3 +1820,204 @@ test "rs_mtlv_crafter_pattern_metas_round_trip_compat_and_validation" {
     let r_dup: Result<RsLiveState, save.SaveError> = try decode_rs_mtlv(save.SaveWriter.finish(move w_dup).view_of())
     assert r_dup is .Err { error: save.SaveError.DuplicateKey }
 }
+
+priv fn rrs_t_count_top_tag(mtlv: [u8], tag: u16) -> u64 {
+    let .Some(sr_in) = save.SaveReader.open(mtlv) else {
+        assert false
+        return 0u64
+    }
+    let sr: save.SaveReader = sr_in
+    let count: u64 = 0u64
+    loop {
+        let .Some(f) = save.SaveReader.next_field(mut sr) else { break }
+        if f.tag == tag {
+            count += 1u64
+        }
+        save.SaveReader.skip_field(mut sr, f)
+    }
+    count
+}
+
+test "rs_mtlv_tag_26_raw_item_meta_round_trip_no_duplicate_and_validation" {
+    assert RS_MTLV_TAG_RAW_ITEM_IDS == 26u16
+    assert RS_MTLV_TAG_RAW_ITEM_IDS == RHK_MTLV_TAG_RAW_ITEM_IDS
+
+    // 1. Empty state encodes an empty tag 26 payload and encode_rs_mtlv omits hook-owned tags.
+    let empty_st: RsLiveState = RsLiveState.new()
+    assert rs_encode_raw_item_meta_tag(empty_st).len() == 0u64
+    let e_res: Result<Vec<u8>, save.SaveError> = try encode_rs_mtlv(empty_st)
+    let .Ok { value: e_mtlv } = e_res else { assert false; return }
+    assert !rrs_t_has_top_tag(e_mtlv.view_of(), 20u16)
+    assert !rrs_t_has_top_tag(e_mtlv.view_of(), 25u16)
+    assert !rrs_t_has_top_tag(e_mtlv.view_of(), RS_MTLV_TAG_RAW_ITEM_IDS)
+    assert !rrs_t_has_top_tag(e_mtlv.view_of(), 27u16)
+
+    // 2. Populate two raw 64-bit host items and one unresolved raw bridge key on a mounted disk.
+    let st: RsLiveState = RsLiveState.new()
+    assert rs_handle_block_place(mut st, 0i32, 0i32, 64i32, 0i32, RS_CREATIVE_CONTROLLER, RS_COLOR_LIGHT_BLUE)
+    assert rs_handle_block_place(mut st, 0i32, 1i32, 64i32, 0i32, RS_DISK_DRIVE, 0u8)
+    let .Some(dnid) = rs_find_node_at(st.world.nodes, 0i32, 1i32, 64i32, 0i32) else { assert false; return }
+    let disk: storage.StorageDisk = storage.StorageDisk.item(7u64, 1u64, storage.DISK_ITEM_1K)
+
+    let hash_a: u64 = 0xA123_4567_89AB_CDEFu64
+    let hash_b: u64 = 0xB234_5678_9ABC_DEF1u64
+    let ck_a: content.CanonicalKey = content.CanonicalKey.new(content.RES_KIND_ITEM, hash_a)
+    let ck_b: content.CanonicalKey = content.CanonicalKey.new(content.RES_KIND_ITEM, hash_b)
+    let .Some(base_a) = content.canonical_to_resource_key_bits(ck_a, 0u32) else { assert false; return }
+    let .Some(base_b) = content.canonical_to_resource_key_bits(ck_b, 0u32) else { assert false; return }
+    assert base_a != base_b
+    let base_unres: u64 = resource.key_new(resource.ResourceKind.Item, 0x0001_2345u32, 0u32).bits
+    assert base_unres != base_a && base_unres != base_b
+
+    let no_tags: [str; 0] = []
+    let _: u32 = RsGridMetaTable.upsert(mut st.grid.meta, ck_a, "", "", "", no_tags, "")
+    let _: u32 = RsGridMetaTable.upsert(mut st.grid.meta, ck_b, "", "", "", no_tags, "")
+    rlh_mark_raw_bridge_key(mut st, base_a)
+    rlh_mark_raw_bridge_key(mut st, base_b)
+    rlh_mark_raw_bridge_key(mut st, base_unres)
+
+    assert storage.StorageDisk.insert(mut disk, resource.key_from_bits(base_a), 5i64, false).stored == 5i64
+    assert storage.StorageDisk.insert(mut disk, resource.key_from_bits(base_b), 3i64, false).stored == 3i64
+    assert storage.StorageDisk.insert(mut disk, resource.key_from_bits(base_unres), 2i64, false).stored == 2i64
+    assert RsWorld.mount_drive_disk(mut st.world, dnid, 0u64, move disk)
+
+    // Direct encode_rs_mtlv omits tag 26 so rhk_encode_world_blob emits tag 26 exactly once.
+    let direct_res: Result<Vec<u8>, save.SaveError> = try encode_rs_mtlv(st)
+    let .Ok { value: direct_mtlv } = direct_res else { assert false; return }
+    assert rrs_t_count_top_tag(direct_mtlv.view_of(), RS_MTLV_TAG_RAW_ITEM_IDS) == 0u64
+
+    let tag_bytes: Vec<u8> = rs_encode_raw_item_meta_tag(st)
+    assert tag_bytes.len() == 4u64 + 3u64 * 16u64
+    let tag_bytes_hooks: Vec<u8> = rhk_encode_raw_items_tag(st)
+    rrs_t_assert_bytes_eq(tag_bytes.view_of(), tag_bytes_hooks.view_of())
+
+    // 3. rhk_encode_world_blob with all four hook-owned tags (20, 25, 26, 27) emits zero duplicate tags.
+    st.rlh_next_disk_seq = 123u64
+    st.rlh_pending_drops.push(RlhPendingDrop {
+        dim: 0i32
+        x: 1i32
+        y: 64i32
+        z: 2i32
+        key_bits: base_a
+        amount: 4i64
+        disk_uuid_hi: 0u64
+        disk_uuid_lo: 0u64
+    })
+    let digest: [u8; 32] = [0x5Au8; 32]
+    let hook_blob: Vec<u8> = rhk_encode_world_blob(st, true, digest)
+    assert hook_blob.len() > 0u64
+    let env_res: Result<save.WorldSaveEnvelope, save.SaveError> = try save.decode_world_save_envelope(
+        hook_blob.view_of(),
+        RS_MOD_ID,
+        RS_LIVE_SAVE_DEFAULT_MAX_BYTES.to_u64(),
+    )
+    let .Ok { value: env } = env_res else { assert false; return }
+    assert rrs_t_count_top_tag(env.payload.view_of(), 20u16) == 1u64
+    assert rrs_t_count_top_tag(env.payload.view_of(), 25u16) == 1u64
+    assert rrs_t_count_top_tag(env.payload.view_of(), RS_MTLV_TAG_RAW_ITEM_IDS) == 1u64
+    assert rrs_t_count_top_tag(env.payload.view_of(), 27u16) == 1u64
+
+    // Direct decode_rs_live_save skips tags 20, 25, 27 cleanly and restores tag 26 mappings.
+    let d_res: Result<RsLiveState, save.SaveError> = try decode_rs_live_save(hook_blob.view_of())
+    let .Ok { value: d_st } = d_res else { assert false; return }
+    assert RsGridMetaTable.resolve_key_by_bits(d_st.grid.meta, base_a) == .Some(ck_a)
+    assert RsGridMetaTable.resolve_key_by_bits(d_st.grid.meta, base_b) == .Some(ck_b)
+    assert RsGridMetaTable.resolve_key_by_bits(d_st.grid.meta, base_unres).is_none()
+    assert rlh_is_unresolved_raw_bridge_key(d_st, base_unres)
+    assert !rlh_is_unresolved_raw_bridge_key(d_st, base_a)
+    assert !rlh_is_unresolved_raw_bridge_key(d_st, base_b)
+
+    // Hook decoder also succeeds cleanly (no duplicate tag 26 or double-registration conflict).
+    let got_abs_flag: bool = false
+    let got_abs: [u8; 32] = [0u8; 32]
+    let h_res: Result<RsLiveState, save.SaveError> = try rhk_decode_world_blob(
+        hook_blob.view_of(),
+        mut got_abs_flag,
+        mut got_abs,
+    )
+    let .Ok { value: h_st } = h_res else { assert false; return }
+    assert got_abs_flag && std.bytes.eq(got_abs, digest)
+    assert h_st.rlh_next_disk_seq >= 123u64
+    assert h_st.rlh_pending_drops.len() == 1u64
+    assert RsGridMetaTable.resolve_key_by_bits(h_st.grid.meta, base_a) == .Some(ck_a)
+    assert RsGridMetaTable.resolve_key_by_bits(h_st.grid.meta, base_b) == .Some(ck_b)
+    assert rlh_is_unresolved_raw_bridge_key(h_st, base_unres)
+
+    // 4. Direct helper round-trip and validation (empty 0-count, malformed, mismatch, duplicate, atomicity).
+    let helper_st: RsLiveState = RsLiveState.new()
+    let dec_n: Result<u32, save.SaveError> = try rs_decode_raw_item_meta_tag(tag_bytes.view_of(), mut helper_st)
+    assert dec_n is .Ok { value: 3u32 }
+    assert RsGridMetaTable.resolve_key_by_bits(helper_st.grid.meta, base_a) == .Some(ck_a)
+    assert RsGridMetaTable.resolve_key_by_bits(helper_st.grid.meta, base_b) == .Some(ck_b)
+    assert rlh_is_unresolved_raw_bridge_key(helper_st, base_unres)
+
+    let zero_count_st: RsLiveState = RsLiveState.new()
+    let zc_res: Result<u32, save.SaveError> = try rs_decode_raw_item_meta_tag([0u8, 0u8, 0u8, 0u8], mut zero_count_st)
+    assert zc_res is .Ok { value: 0u32 }
+
+    let bad_short: Result<u32, save.SaveError> = try rs_decode_raw_item_meta_tag([1u8, 0u8, 0u8], mut zero_count_st)
+    assert bad_short is .Err { error: save.SaveError.BadHeader }
+
+    let bad_trail: Result<u32, save.SaveError> = try rs_decode_raw_item_meta_tag([0u8, 0u8, 0u8, 0u8, 0xFFu8], mut zero_count_st)
+    assert bad_trail is .Err { error: save.SaveError.BadHeader }
+
+    // Oversized claimed count and zero base_bits -> BadHeader.
+    let bad_over: [u8; 4] = [0u8; 4]
+    wire.put_u32_le(mut bad_over, 0u64, (RLH_MAX_RAW_BRIDGE_KEYS + 1u64).to_u32())
+    let r_ov: Result<u32, save.SaveError> = try rs_decode_raw_item_meta_tag(bad_over, mut zero_count_st)
+    assert r_ov is .Err { error: save.SaveError.BadHeader }
+
+    let bad_zero_key: [u8; 20] = [0u8; 20]
+    wire.put_u32_le(mut bad_zero_key, 0u64, 1u32)
+    let r_zk: Result<u32, save.SaveError> = try rs_decode_raw_item_meta_tag(bad_zero_key, mut zero_count_st)
+    assert r_zk is .Err { error: save.SaveError.BadHeader }
+
+    // Second entry mismatches its folded base_bits -> fails BadHeader without mutating st.
+    let mut_check_st: RsLiveState = RsLiveState.new()
+    let bad_pair: [u8; 36] = [0u8; 36]
+    wire.put_u32_le(mut bad_pair, 0u64, 2u32)
+    wire.put_u64_le(mut bad_pair, 4u64, base_a)
+    wire.put_u64_le(mut bad_pair, 12u64, hash_a)
+    wire.put_u64_le(mut bad_pair, 20u64, base_b)
+    wire.put_u64_le(mut bad_pair, 28u64, hash_a)
+    let bad_mm: Result<u32, save.SaveError> = try rs_decode_raw_item_meta_tag(bad_pair, mut mut_check_st)
+    assert bad_mm is .Err { error: save.SaveError.BadHeader }
+    assert RsGridMetaTable.len(mut_check_st.grid.meta) == 0u64
+    assert mut_check_st.rlh_raw_bridge_list.len() == 0u64
+
+    // Duplicate base_bits inside tag 26 payload -> DuplicateKey without mutating st.
+    let dup_pair: [u8; 36] = [0u8; 36]
+    wire.put_u32_le(mut dup_pair, 0u64, 2u32)
+    wire.put_u64_le(mut dup_pair, 4u64, base_a)
+    wire.put_u64_le(mut dup_pair, 12u64, hash_a)
+    wire.put_u64_le(mut dup_pair, 20u64, base_a)
+    wire.put_u64_le(mut dup_pair, 28u64, hash_a)
+    let bad_dp: Result<u32, save.SaveError> = try rs_decode_raw_item_meta_tag(dup_pair, mut mut_check_st)
+    assert bad_dp is .Err { error: save.SaveError.DuplicateKey }
+    assert RsGridMetaTable.len(mut_check_st.grid.meta) == 0u64
+
+    // Invalid base_bits (non-zero meta_hash, fluid kind) -> BadHeader.
+    let bad_meta: [u8; 20] = [0u8; 20]
+    wire.put_u32_le(mut bad_meta, 0u64, 1u32)
+    wire.put_u64_le(mut bad_meta, 4u64, resource.key_with_meta(resource.key_from_bits(base_a), 9u32).bits)
+    let r_bm: Result<u32, save.SaveError> = try rs_decode_raw_item_meta_tag(bad_meta, mut mut_check_st)
+    assert r_bm is .Err { error: save.SaveError.BadHeader }
+
+    let bad_fluid: [u8; 20] = [0u8; 20]
+    wire.put_u32_le(mut bad_fluid, 0u64, 1u32)
+    wire.put_u64_le(mut bad_fluid, 4u64, resource.key_new(resource.ResourceKind.Fluid, 1u32, 0u32).bits)
+    let r_bf: Result<u32, save.SaveError> = try rs_decode_raw_item_meta_tag(bad_fluid, mut mut_check_st)
+    assert r_bf is .Err { error: save.SaveError.BadHeader }
+
+    // Wrong wire type or duplicate top-level tag 26 inside MTLV -> BadHeader / DuplicateKey.
+    let w_wt: save.SaveWriter = save.SaveWriter.new(RS_MTLV_SCHEMA_VERSION)
+    save.SaveWriter.put_u64(mut w_wt, RS_MTLV_TAG_RAW_ITEM_IDS, 1u64)
+    let r_wt: Result<RsLiveState, save.SaveError> = try decode_rs_mtlv(save.SaveWriter.finish(move w_wt).view_of())
+    assert r_wt is .Err { error: save.SaveError.BadHeader }
+
+    let w_dup26: save.SaveWriter = save.SaveWriter.new(RS_MTLV_SCHEMA_VERSION)
+    save.SaveWriter.put_bytes(mut w_dup26, RS_MTLV_TAG_RAW_ITEM_IDS, tag_bytes.view_of())
+    save.SaveWriter.put_bytes(mut w_dup26, RS_MTLV_TAG_RAW_ITEM_IDS, tag_bytes.view_of())
+    let r_dup26: Result<RsLiveState, save.SaveError> = try decode_rs_mtlv(save.SaveWriter.finish(move w_dup26).view_of())
+    assert r_dup26 is .Err { error: save.SaveError.DuplicateKey }
+}

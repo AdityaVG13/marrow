@@ -1389,9 +1389,26 @@ pub const RS_MTLV_TAG_COMPONENTS: u16 = 19u16
 /// (per-crafter interned `MCP1` pattern `meta_id` rows encoded as packed sequences of
 /// `9` little-endian `u32` values, `36` bytes per row, with trailing all-zero rows omitted).
 ///
-/// Omitted when empty or all-zero so older saves remain compatible. Top-level tag `20`
-/// is reserved by `RHK_MTLV_TAG_ABSORBED_RSSF` in `hooks.blood`.
+/// Omitted when empty or all-zero so older saves remain compatible.
+///
+/// Reserved top-level `MTLV` tags (`schema_ver = 2`, beyond base tags `1..19`):
+/// - `20`: absorbed RSSF (`RHK_MTLV_TAG_ABSORBED_RSSF`, 32-byte BLAKE3-256 digest, `hooks.blood`)
+/// - `21`: `crafter_pattern_metas` (`RS_MTLV_TAG_CRAFTER_PATTERN_METAS`, packed `36`-byte `[u32; 9]` rows, `recipes_save.blood`)
+/// - `25`: `next_disk_uuid` (`RHK_MTLV_TAG_DISK_UUID_SEQ`, 8-byte LE `u64` counter, `hooks.blood`)
+/// - `26`: raw item meta hashes (`RS_MTLV_TAG_RAW_ITEM_IDS` / `RHK_MTLV_TAG_RAW_ITEM_IDS`, `u32` count + `(base_bits: u64, id_hash: u64)` LE pairs, `hooks.blood`)
+/// - `27`: pending failed disk drops (`RHK_MTLV_TAG_PENDING_DROPS`, `u32` count + `48`-byte entries, `hooks.blood`)
 pub const RS_MTLV_TAG_CRAFTER_PATTERN_METAS: u16 = 21u16
+
+/// Optional additive top-level `MTLV` tag persisting full 64-bit host item identities
+/// for stored folded `resource.ResourceKey` entries (`u32` LE count followed by `count`
+/// `(base_bits: u64 LE, id_hash: u64 LE)` pairs sorted ascending by `base_bits`, capped
+/// at `65_536` entries; `id_hash == 0` marks an unresolved raw bridge key).
+///
+/// Owned and appended by `hooks.blood` (`rhk_encode_world_blob` / `RHK_MTLV_TAG_RAW_ITEM_IDS`).
+/// `encode_rs_mtlv` intentionally omits tag `26` (along with `20`, `25`, and `27`) so
+/// `rhk_encode_world_blob` never emits a duplicate tag `26`. `decode_rs_mtlv` and
+/// `decode_rs_live_save` restore tag `26` when present via `rs_decode_raw_item_meta_tag`.
+pub const RS_MTLV_TAG_RAW_ITEM_IDS: u16 = 26u16
 
 /// Outer `save.WorldSaveEnvelope` schema version written by `encode_rs_live_save`.
 pub const RS_MTLV_ENVELOPE_VERSION: u32 = 2u32
@@ -1811,6 +1828,9 @@ priv fn rrs_decode_recipes(p: [u8], mut pos: u64) -> craft.RecipeIndex fails { s
     idx
 }
 
+// Serializes `GridView` query/sort state and cached entries for top-level tag 5.
+// `grid.meta` is intentionally omitted here; raw 64-bit host item hashes for stored
+// folded keys are carried by additive top-level tag 26 (`RS_MTLV_TAG_RAW_ITEM_IDS`).
 priv fn rrs_encode_grid(mut out: std.bytes.Bytes, grid: GridView) fails { save.SaveError } {
     rrs_push_str(mut out, grid.query)?
     out.push_byte(rrs_sort_key_to_u8(grid.sort_key))
@@ -2905,6 +2925,8 @@ pub fn encode_rs_mtlv(st: RsLiveState) -> Vec<u8> fails { save.SaveError } {
         rrs_encode_components_mtlv(mut w, st)?
     }
     rrs_encode_crafter_pattern_metas_mtlv(mut w, st.crafter_pattern_metas.view_of())?
+    // Hook-owned additive top-level tags (20, 25, 26, 27) are intentionally omitted here;
+    // `rhk_encode_world_blob` appends them directly and rejects duplicate tags on decode.
 
     match save.SaveWriter.try_finish(move w) {
         .Some(bytes) => move bytes,
@@ -3039,6 +3061,73 @@ priv fn rrs_decode_crafter_pattern_metas_buf(raw: [u8]) -> Vec<[u32; 9]> fails {
         i += 1u64
     }
     out
+}
+
+/// Encodes the raw `MTLV` tag `26` (`RS_MTLV_TAG_RAW_ITEM_IDS`) payload for `st` using the
+/// exact canonical wire format shared with `hooks.blood` (`u32` LE count followed by `count`
+/// `(base_bits: u64 LE, id_hash: u64 LE)` pairs sorted ascending by `base_bits`).
+///
+/// Returns an empty `Vec<u8>` when `st` holds no persisted raw item identity mappings.
+/// Callers invoking `encode_rs_mtlv` inside `rhk_encode_world_blob` must not append this
+/// payload separately because `rhk_encode_world_blob` appends tag `26` itself.
+pub fn rs_encode_raw_item_meta_tag(st: RsLiveState) -> Vec<u8> {
+    rhk_encode_raw_items_tag(st)
+}
+
+/// Validates and decodes an `MTLV` tag `26` (`RS_MTLV_TAG_RAW_ITEM_IDS`) payload into `st`,
+/// registering non-zero 64-bit `id_hash` entries in `st.grid.meta` and marking each
+/// `base_bits` entry as a raw bridge key. Returns the number of decoded pairs.
+///
+/// Validation matches `hooks.blood` (`rhk_read_hook_mtlv_tags`) and completes before
+/// mutating `st`, failing with `save.SaveError.BadHeader` on truncated data, trailing bytes,
+/// counts above `65_536`, invalid base keys, or hash-to-key mismatches, and
+/// `save.SaveError.DuplicateKey` on duplicate `base_bits` entries.
+pub fn rs_decode_raw_item_meta_tag(raw: [u8], mut st: RsLiveState) -> u32 fails { save.SaveError } {
+    if raw.len() < 4u64 {
+        fail save.SaveError.BadHeader
+    }
+    let count: u64 = wire.get_u32_le(raw, 0u64).to_u64()
+    if count > RLH_MAX_RAW_BRIDGE_KEYS || raw.len() != 4u64 + count * 16u64 {
+        fail save.SaveError.BadHeader
+    }
+    let seen_base: Map<u64, u64> = Map.new<u64, u64>()
+    let i: u64 = 0u64
+    while i < count {
+        let off: u64 = 4u64 + i * 16u64
+        let base_bits: u64 = wire.get_u64_le(raw, off)
+        let id_hash: u64 = wire.get_u64_le(raw, off + 8u64)
+        let rk: resource.ResourceKey = resource.key_from_bits(base_bits)
+        if base_bits == 0u64
+            || resource.key_kind_raw(rk) != 0u8
+            || resource.key_id(rk) == 0u32
+            || resource.key_meta_hash(rk) != 0u32
+        {
+            fail save.SaveError.BadHeader
+        }
+        if seen_base.get_cloned(base_bits) is .Some(_) {
+            fail save.SaveError.DuplicateKey
+        }
+        if id_hash != 0u64 {
+            let ck: content.CanonicalKey = content.CanonicalKey.new(content.RES_KIND_ITEM, id_hash)
+            if content.canonical_to_resource_key_bits(ck, 0u32) != .Some(base_bits) {
+                fail save.SaveError.BadHeader
+            }
+        }
+        seen_base.insert(base_bits, id_hash)
+        i += 1u64
+    }
+    i = 0u64
+    while i < count {
+        let off: u64 = 4u64 + i * 16u64
+        let base_bits: u64 = wire.get_u64_le(raw, off)
+        let id_hash: u64 = wire.get_u64_le(raw, off + 8u64)
+        if id_hash != 0u64 {
+            rhk_register_raw_item_meta(mut st.grid.meta, id_hash)
+        }
+        rlh_mark_raw_bridge_key(mut st, base_bits)
+        i += 1u64
+    }
+    count.to_u32()
 }
 
 priv fn rrs_decode_screen_mtlv(sr_in: save.SaveReader, mut out: RsLiveState) fails { save.SaveError } {
@@ -3291,6 +3380,7 @@ pub fn decode_rs_mtlv_with_limit(raw: [u8], max_bytes: u32) -> RsLiveState fails
     let top_tick: u64 = 0u64
     let has_world: bool = false
     let has_crafter_pattern_metas: bool = false
+    let has_raw_item_ids: bool = false
 
     loop {
         let .Some(f) = save.SaveReader.next_field(mut r) else { break }
@@ -3373,6 +3463,13 @@ pub fn decode_rs_mtlv_with_limit(raw: [u8], max_bytes: u32) -> RsLiveState fails
             let .Some(mb) = save.SaveReader.read_bytes(r, f) else { fail save.SaveError.BadHeader }
             out.crafter_pattern_metas = rrs_decode_crafter_pattern_metas_buf(mb)?
             has_crafter_pattern_metas = true
+        } else if f.tag == RS_MTLV_TAG_RAW_ITEM_IDS {
+            if has_raw_item_ids {
+                fail save.SaveError.DuplicateKey
+            }
+            let .Some(rb) = save.SaveReader.read_bytes(r, f) else { fail save.SaveError.BadHeader }
+            let _: u32 = rs_decode_raw_item_meta_tag(rb, mut out)?
+            has_raw_item_ids = true
         } else {
             save.SaveReader.skip_field(mut r, f)
         }
