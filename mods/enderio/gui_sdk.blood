@@ -58,6 +58,18 @@ pub const EIO_SDK_FILTER_COUNT: u8 = 7u8
 /// Maximum `marrow.Save` config key storing the last requested JEI recipe category hash.
 pub const EIO_CFG_JEI_CATEGORY: str = "enderio.jei_category"
 
+/// Shared cross-mod `marrow.Save` config key requesting JEI to open a canonical recipe category ID.
+pub const EIO_CFG_JEI_OPEN_CATEGORY: str = "jei.open_category"
+
+/// Standalone screen identifier for `StoneworksFactory` (`enderio:stoneworks_factory`).
+pub const EIO_SCREEN_STONEWORKS_FACTORY: u8 = 26u8
+
+/// Logical integer panel width in pixels for `StoneworksFactory`.
+pub const EIO_SDK_STONEWORKS_PANEL_W: u16 = 176u16
+
+/// Logical integer panel height in pixels for `StoneworksFactory`.
+pub const EIO_SDK_STONEWORKS_PANEL_H: u16 = 216u16
+
 /// Encoded slot click kind: primary pickup/place all.
 pub const EIO_SDK_SLOT_PICKUP_ALL: u8 = 1u8
 
@@ -295,6 +307,17 @@ pub enum EioGuiSdkAction {
     },
     /// Player clicked the Weather Obelisk activation button.
     ActivateWeatherObelisk,
+    /// Player clicked one of the 4 `StoneworksFactory` stage selector buttons (`0..=3`).
+    StoneworksCycleStage {
+        /// Zero-based pipeline stage index (`0..=3`).
+        stage: u8,
+    },
+    /// Player clicked the `StoneworksFactory` speed tier button (`0..=8`).
+    StoneworksCycleSpeed,
+    /// Player toggled the `StoneworksFactory` enabled switch.
+    StoneworksToggleEnabled,
+    /// Player toggled the `StoneworksFactory` auto-eject switch (`0` <-> all 6 faces).
+    StoneworksToggleAutoEject,
 }
 
 /// Client-side transient GUI state persisted alongside `EioLiveState` inside `EhkLiveBox`.
@@ -468,6 +491,86 @@ pub fn eio_sdk_jei_category_hash(screen_id: u8) -> u64 {
         content.id_hash_full("enderio:painting")
     } else {
         0u64
+    }
+}
+
+/// Resolves a canonical `content.id_hash_full` JEI recipe category hash back to its namespaced
+/// category string (for `jei.open_category`), returning `""` when unrecognized.
+pub fn eio_sdk_jei_category_id(category_hash: u64) -> str {
+    if category_hash == content.id_hash_full("enderio:alloy_smelting") {
+        "enderio:alloy_smelting"
+    } else if category_hash == content.id_hash_full("enderio:sag_milling") {
+        "enderio:sag_milling"
+    } else if category_hash == content.id_hash_full("enderio:stirling") {
+        "enderio:stirling"
+    } else if category_hash == content.id_hash_full("enderio:slicing") {
+        "enderio:slicing"
+    } else if category_hash == content.id_hash_full("enderio:soul_binding") {
+        "enderio:soul_binding"
+    } else if category_hash == content.id_hash_full("enderio:enchanting") {
+        "enderio:enchanting"
+    } else if category_hash == content.id_hash_full("enderio:tank") {
+        "enderio:tank"
+    } else if category_hash == content.id_hash_full("minecraft:crafting") {
+        "minecraft:crafting"
+    } else if category_hash == content.id_hash_full("enderio:painting") {
+        "enderio:painting"
+    } else if category_hash == content.id_hash_full("enderio:fermenting") {
+        "enderio:fermenting"
+    } else {
+        ""
+    }
+}
+
+/// Returns the short uppercase label displayed on a `StoneworksFactory` stage selector button.
+pub fn eio_sdk_stoneworks_stage_label(op: StoneworksStageOp) -> str {
+    match op {
+        .None => "PASS",
+        .Crush => "CRUSH",
+        .Smelt => "SMELT",
+        .Compact2x2 => "2x2",
+        .Compact3x3 => "3x3",
+    }
+}
+
+/// Advances a `StoneworksStageOp` to the next operation in UI click order
+/// (`None -> Crush -> Smelt -> Compact2x2 -> Compact3x3 -> None`).
+pub fn eio_sdk_stoneworks_next_stage(op: StoneworksStageOp) -> StoneworksStageOp {
+    match op {
+        .None => .Crush,
+        .Crush => .Smelt,
+        .Smelt => .Compact2x2,
+        .Compact2x2 => .Compact3x3,
+        .Compact3x3 => .None,
+    }
+}
+
+/// Applies a `StoneworksFactory` `EioGuiSdkAction` returned by `render_stoneworks_factory_screen_sdk`
+/// to `sw`. Returns `true` when persistent factory configuration changed.
+pub fn eio_apply_stoneworks_gui_action(mut sw: StoneworksFactory, action: EioGuiSdkAction) -> bool {
+    match action {
+        .StoneworksCycleStage { stage } => {
+            let idx: u64 = stage.to_u64()
+            if idx >= STONEWORKS_STAGE_COUNT {
+                return false
+            }
+            let next_op: StoneworksStageOp = eio_sdk_stoneworks_next_stage(sw.stages[idx])
+            StoneworksFactory.set_stage(mut sw, idx, next_op)
+        },
+        .StoneworksCycleSpeed => {
+            let next_tier: u8 = if sw.speed_tier >= STONEWORKS_MAX_SPEED_TIER { 0u8 } else { sw.speed_tier + 1u8 }
+            StoneworksFactory.set_speed_tier(mut sw, next_tier)
+            true
+        },
+        .StoneworksToggleEnabled => {
+            sw.enabled = !sw.enabled
+            true
+        },
+        .StoneworksToggleAutoEject => {
+            sw.auto_eject_mask = if sw.auto_eject_mask != 0u8 { 0u8 } else { prim.FACE_ALL_MASK }
+            true
+        },
+        _ => false,
     }
 }
 
@@ -2462,6 +2565,139 @@ pub fn render_drain_screen_sdk(dark: bool, view: EioDrainGuiView, ox: f32, oy: f
     egs_pick(act, egs_render_empty_player_inv(th, dark, "drain", sx, sy, 7.0f32, 83.0f32, 1i32))
 }
 
+/// Renders the Minecraft-native `StoneworksFactory` screen (`176x216`, integer pixel grid)
+/// via `marrow.UiV2`: FE bar, 4 clickable stage selectors (`eio.stoneworks.stage_0..3`),
+/// speed tier cycle button (`eio.stoneworks.speed`), enabled toggle (`eio.stoneworks.enabled`),
+/// auto-eject toggle (`eio.stoneworks.eject`), 18-slot output grid (`0..=17`), and 36 player
+/// inventory slots (`18..=53`, `0..=8` hotbar at bottom, `9..=35` main above).
+pub fn render_stoneworks_factory_screen_sdk(
+    dark: bool,
+    sw: StoneworksFactory,
+    player_slots: [storage.SlotStack],
+    ox: f32,
+    oy: f32,
+) -> EioGuiSdkAction needs { marrow.UiV2 } {
+    let th: kit_vanilla.VanillaTheme = egs_theme(dark)
+    let sx: f32 = kit_vanilla.snap_px(ox)
+    let sy: f32 = kit_vanilla.snap_px(oy)
+    egs_panel(th, dark, "stoneworks", "Stoneworks Factory", "", sx, sy, EIO_SDK_STONEWORKS_PANEL_W, EIO_SDK_STONEWORKS_PANEL_H)
+    egs_energy_bar(th, dark, "stoneworks", sw.fe_stored, sw.fe_cap, marrow.rect(sx + 8.0f32, sy + 18.0f32, 14.0f32, 50.0f32))
+
+    let act: EioGuiSdkAction = .None
+    let s: u64 = 0u64
+    while s < STONEWORKS_STAGE_COUNT {
+        let bx: f32 = sx + 28.0f32 + (s * 36u64).to_f32()
+        let lbl: str = eio_sdk_stoneworks_stage_label(sw.stages[s])
+        if kit_vanilla.mc_button_sdk(th, "eio.stoneworks.stage_${s}", lbl, true, marrow.rect(bx, sy + 20.0f32, 33.0f32, 18.0f32)) {
+            act = egs_pick(act, .StoneworksCycleStage { stage: s.to_u8() })
+        }
+        if sw.stage_count[s] > 0i64 {
+            egs_text_muted(dark, "eio.stoneworks.scnt_${s}", "${sw.stage_count[s]}", bx + 2.0f32, sy + 39.0f32)
+        }
+        if s + 1u64 < STONEWORKS_STAGE_COUNT {
+            egs_text_muted(dark, "eio.stoneworks.arr_${s}", ">", bx + 33.0f32, sy + 25.0f32)
+        }
+        s += 1u64
+    }
+
+    if kit_vanilla.mc_button_sdk(th, "eio.stoneworks.speed", "SPD ${sw.speed_tier}", true, marrow.rect(sx + 28.0f32, sy + 50.0f32, 44.0f32, 16.0f32)) {
+        act = egs_pick(act, .StoneworksCycleSpeed)
+    }
+    let en_lbl: str = if sw.enabled { "[ON]" } else { "[OFF]" }
+    if kit_vanilla.mc_button_sdk(th, "eio.stoneworks.enabled", en_lbl, true, marrow.rect(sx + 76.0f32, sy + 50.0f32, 44.0f32, 16.0f32)) {
+        act = egs_pick(act, .StoneworksToggleEnabled)
+    }
+    let ej_lbl: str = if sw.auto_eject_mask != 0u8 { "EJ:ON" } else { "EJ:OFF" }
+    if kit_vanilla.mc_button_sdk(th, "eio.stoneworks.eject", ej_lbl, true, marrow.rect(sx + 124.0f32, sy + 50.0f32, 45.0f32, 16.0f32)) {
+        act = egs_pick(act, .StoneworksToggleAutoEject)
+    }
+
+    egs_text_muted(dark, "eio.stoneworks.out_lbl", "Output", sx + 8.0f32, sy + 69.0f32)
+    egs_recessed_well(dark, marrow.rect(sx + 7.0f32, sy + 78.0f32, 162.0f32, 36.0f32))
+    let oi: u64 = 0u64
+    while oi < STONEWORKS_OUTPUT_SLOTS {
+        let row: i32 = (oi / 9u64).to_i32()
+        let col: i32 = (oi % 9u64).to_i32()
+        let fr: marrow.Rect = marrow.rect(
+            sx + 7.0f32 + (col * 18i32).to_f32(),
+            sy + 78.0f32 + (row * 18i32).to_f32(),
+            kit_vanilla.SLOT_SIZE,
+            kit_vanilla.SLOT_SIZE,
+        )
+        let iv: marrow.ItemView = if sw.out_hash[oi] != 0u64 && sw.out_count[oi] > 0i64 {
+            let cnt_u: u32 = if sw.out_count[oi] > 2_147_483_647i64 { 2_147_483_647u32 } else { sw.out_count[oi].to_u32() }
+            marrow.ItemView {
+                id: "enderio:item_${sw.out_hash[oi]}",
+                nbt_hash: 0u64,
+                count: cnt_u,
+                max_damage: 0u32,
+                damage: 0u32,
+                cooldown01: 0.0f32,
+                glint: false,
+                is_fluid: false,
+            }
+        } else {
+            marrow.item_view_empty()
+        }
+        let sa: marrow.SlotAction = kit_vanilla.mc_slot_sdk(th, "eio.stoneworks.out_${oi}", iv, 0u8, fr)
+        if act == .None {
+            let (ak, ap): (u8, u8) = egs_encode_slot_action(sa)
+            if ak != 0u8 {
+                act = .SlotClick { slot_id: oi.to_i32(), action_kind: ak, param: ap }
+            }
+        }
+        oi += 1u64
+    }
+
+    let inv_x: f32 = sx + 7.0f32
+    let inv_y: f32 = sy + 128.0f32
+    egs_text_muted(dark, "eio.stoneworks.inv_lbl", "Inventory", inv_x, inv_y - 10.0f32)
+    let r: i32 = 0i32
+    while r < 3i32 {
+        let c: i32 = 0i32
+        while c < 9i32 {
+            let p_idx: u64 = (9i32 + r * 9i32 + c).to_u64()
+            let sid: i32 = 18i32 + r * 9i32 + c
+            let iv: marrow.ItemView = if p_idx < player_slots.len() {
+                egs_slot_to_item_view(player_slots[p_idx], false)
+            } else {
+                marrow.item_view_empty()
+            }
+            let fr: marrow.Rect = marrow.rect(inv_x + (c * 18i32).to_f32(), inv_y + (r * 18i32).to_f32(), kit_vanilla.SLOT_SIZE, kit_vanilla.SLOT_SIZE)
+            let sa: marrow.SlotAction = kit_vanilla.mc_slot_sdk(th, "eio.stoneworks.inv_${sid}", iv, 0u8, fr)
+            if act == .None {
+                let (ak, ap): (u8, u8) = egs_encode_slot_action(sa)
+                if ak != 0u8 {
+                    act = .SlotClick { slot_id: sid, action_kind: ak, param: ap }
+                }
+            }
+            c += 1i32
+        }
+        r += 1i32
+    }
+    let bar_y: f32 = inv_y + 58.0f32
+    let bc: i32 = 0i32
+    while bc < 9i32 {
+        let p_idx: u64 = bc.to_u64()
+        let sid: i32 = 45i32 + bc
+        let iv: marrow.ItemView = if p_idx < player_slots.len() {
+            egs_slot_to_item_view(player_slots[p_idx], false)
+        } else {
+            marrow.item_view_empty()
+        }
+        let fr: marrow.Rect = marrow.rect(inv_x + (bc * 18i32).to_f32(), bar_y, kit_vanilla.SLOT_SIZE, kit_vanilla.SLOT_SIZE)
+        let sa: marrow.SlotAction = kit_vanilla.mc_slot_sdk(th, "eio.stoneworks.inv_${sid}", iv, 0u8, fr)
+        if act == .None {
+            let (ak, ap): (u8, u8) = egs_encode_slot_action(sa)
+            if ak != 0u8 {
+                act = .SlotClick { slot_id: sid, action_kind: ak, param: ap }
+            }
+        }
+        bc += 1i32
+    }
+    act
+}
+
 // ---------------------------------------------------------------------------
 // Unified Live Dispatch & Action Application (All 26 Screens)
 // ---------------------------------------------------------------------------
@@ -2921,5 +3157,9 @@ pub fn eio_gui_sdk_apply_action(
             }
             false
         },
+        .StoneworksCycleStage { .. }
+        | .StoneworksCycleSpeed
+        | .StoneworksToggleEnabled
+        | .StoneworksToggleAutoEject => false,
     }
 }

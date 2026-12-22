@@ -1195,6 +1195,9 @@ priv const ESN_MTLV_EXT_BINDINGS: u16 = 19u16
 priv const ESN_MTLV_TX_STATS: u16 = 20u16
 priv const ESN_MTLV_HOPPER_POS: u16 = 21u16
 priv const ESN_MTLV_COMPONENTS: u16 = 22u16
+priv const ESN_MTLV_CREATIVE_POWER: u16 = 23u16
+priv const ESN_MTLV_STONEWORKS: u16 = 24u16
+priv const ESN_MAX_EXT_BLOCKS: u64 = 1_048_576u64
 priv const ESN_MAX_COMP_REFCOUNT: u32 = 1_048_576u32
 priv const ESN_COMP_BLOB_HASH: u64 = 0x4549_4F43_4D50_0001u64
 priv const ESN_COMP_BLOB_VER: u32 = 1u32
@@ -2181,6 +2184,29 @@ priv fn esn_mtlv_write_capbanks(mut w: save.SaveWriter, bp: CapacitorBankPool) {
         w.put_i64(4u16, dp.z.to_i64())
         w.put_u32(5u16, bp.member_cluster_id[i])
         w.put_u8(6u16, bp.member_tier[i])
+        let def_km: u8 = resource.kind_mask_bit(.Energy)
+        let def_mode: u8 = world_pool.PortMode.to_u8(.Energy)
+        let md: u32 = i.to_u32()
+        let pf: u8 = 0u8
+        while pf < FACE_COUNT {
+            let pm: u8 = world_pool.PortMode.to_u8(world_pool.SidePortTable.get_mode(bp.ports, md, pf))
+            let km: u8 = world_pool.SidePortTable.get_kind_mask(bp.ports, md, pf)
+            let ch: u8 = world_pool.SidePortTable.get_channel(bp.ports, md, pf)
+            let wd: bool = world_pool.SidePortTable.is_wrench_disabled(bp.ports, md, pf)
+            let rs: u8 = world_pool.SidePortTable.get_redstone_mode(bp.ports, md, pf)
+            if pm != def_mode || km != def_km || ch != 0u8 || wd || rs != world_pool.REDSTONE_IGNORE {
+                w.begin_nested(7u16)
+                w.put_u8(ESN_MP_FACE, pf)
+                w.put_u8(ESN_MP_COND_TYPE, 0u8)
+                if pm != 0u8 { w.put_u8(ESN_MP_MODE, pm) }
+                if km != 0u8 { w.put_u8(ESN_MP_KIND_MASK, km) }
+                if ch != 0u8 { w.put_u8(ESN_MP_CHANNEL, ch) }
+                if wd { w.put_bool(ESN_MP_WRENCH_DIS, true) }
+                if rs != world_pool.REDSTONE_IGNORE { w.put_u8(ESN_MP_RS_MODE, rs) }
+                w.end_nested()
+            }
+            pf += 1u8
+        }
         w.end_nested()
         i += 1u64
     }
@@ -2298,6 +2324,12 @@ priv fn esn_mtlv_decode_capbanks(mut r: save.SaveReader) -> CapacitorBankPool fa
             let mz: i32 = 0i32
             let cid: u32 = 0u32
             let tier: BankTier = .Basic
+            let p_set: [bool; 6] = [false; 6]
+            let p_mode: [u8; 6] = [0u8; 6]
+            let p_km: [u8; 6] = [0u8; 6]
+            let p_ch: [u8; 6] = [0u8; 6]
+            let p_wd: [bool; 6] = [false; 6]
+            let p_rs: [u8; 6] = [world_pool.REDSTONE_IGNORE; 6]
             while mr.next_field() is .Some(mf) {
                 if mf.tag == 1u16 {
                     let .Some(v) = mr.read_i64(mf) else { fail save.SaveError.BadHeader }
@@ -2322,12 +2354,44 @@ priv fn esn_mtlv_decode_capbanks(mut r: save.SaveReader) -> CapacitorBankPool fa
                     let .Some(v) = mr.read_u8(mf) else { fail save.SaveError.BadHeader }
                     let .Some(bt) = bank_tier_from_u8(v) else { fail save.SaveError.BadHeader }
                     tier = bt
+                } else if mf.tag == 7u16 {
+                    let .Some(pr) = mr.read_nested(mf) else { fail save.SaveError.BadHeader }
+                    if esn_mtlv_read_side_port(mut pr) is .Some((face, _, mode, km, ch, wd, rs)) {
+                        let fu: u64 = face.to_u64()
+                        p_set[fu] = true
+                        p_mode[fu] = mode
+                        p_km[fu] = km
+                        p_ch[fu] = ch
+                        p_wd[fu] = wd
+                        p_rs[fu] = rs
+                    } else {
+                        fail save.SaveError.BadHeader
+                    }
                 } else {
                     mr.skip_field(mf)
                 }
             }
-            let .Some(_) = CapacitorBankPool.restore_member(mut bp, world_pool.DimPos.new(dm, mx, my, mz), cid, tier) else {
+            let .Some(mh) = CapacitorBankPool.restore_member(mut bp, world_pool.DimPos.new(dm, mx, my, mz), cid, tier) else {
                 fail save.SaveError.DuplicateKey
+            }
+            if world_pool.WorldPool.dense_of(bp.spatial, mh) is .Some(md) {
+                let pf: u8 = 0u8
+                while pf < FACE_COUNT {
+                    let fu: u64 = pf.to_u64()
+                    if p_set[fu] {
+                        let _: bool = world_pool.SidePortTable.set_mode(
+                            mut bp.ports,
+                            md,
+                            pf,
+                            p_km[fu],
+                            world_pool.PortMode.from_u8(p_mode[fu]),
+                        )
+                        let _: bool = world_pool.SidePortTable.set_channel(mut bp.ports, md, pf, p_ch[fu])
+                        let _: bool = world_pool.SidePortTable.set_wrench_disabled(mut bp.ports, md, pf, p_wd[fu])
+                        let _: bool = world_pool.SidePortTable.set_redstone_mode(mut bp.ports, md, pf, p_rs[fu])
+                    }
+                    pf += 1u8
+                }
             }
         } else {
             r.skip_field(f)
@@ -2639,12 +2703,300 @@ pub fn encode_eio_mtlv(st: EnderIoModState) -> Vec<u8> fails { save.SaveError } 
     encode_eio_mtlv_with_components(st, empty)?
 }
 
+/// Optional companion pools persisted alongside `EnderIoModState` inside optional tagged `MTLV`
+/// sections (`ESN_MTLV_CREATIVE_POWER` and `ESN_MTLV_STONEWORKS`) for backwards-compatible saves.
+pub struct EioWorldExtras {
+    /// Placed Creative Power and Creative Capacitor Bank energy sources.
+    pub creative_power: CreativePowerPool
+    /// World coordinates matching each entry in `stoneworks` in lockstep order.
+    pub stoneworks_pos: Vec<world_pool.DimPos>
+    /// Placed 4-stage `StoneworksFactory` instances in lockstep with `stoneworks_pos`.
+    pub stoneworks: Vec<StoneworksFactory>
+}
+
+/// Returns an empty `EioWorldExtras` container with zero creative power or stoneworks blocks.
+pub fn EioWorldExtras.new() -> EioWorldExtras {
+    EioWorldExtras {
+        creative_power: CreativePowerPool.new(0u64),
+        stoneworks_pos: Vec.new<world_pool.DimPos>(),
+        stoneworks: Vec.new<StoneworksFactory>(),
+    }
+}
+
+priv fn esn_mtlv_write_creative_power(mut w: save.SaveWriter, cp: CreativePowerPool) {
+    let n: u64 = cp.dim.len()
+    if n == 0u64 {
+        return
+    }
+    w.begin_nested(ESN_MTLV_CREATIVE_POWER)
+    let i: u64 = 0u64
+    while i < n {
+        w.begin_nested(1u16)
+        w.put_i64(1u16, cp.dim[i].to_i64())
+        w.put_i64(2u16, cp.x[i].to_i64())
+        w.put_i64(3u16, cp.y[i].to_i64())
+        w.put_i64(4u16, cp.z[i].to_i64())
+        w.put_i64(5u16, cp.max_push_per_tick[i])
+        w.put_bool(6u16, cp.active[i])
+        w.put_u8(7u16, cp.face_mask[i] & prim.FACE_ALL_MASK)
+        w.end_nested()
+        i += 1u64
+    }
+    w.end_nested()
+}
+
+priv fn esn_mtlv_decode_creative_power(mut r: save.SaveReader) -> CreativePowerPool fails { save.SaveError } {
+    let cp: CreativePowerPool = CreativePowerPool.new(0u64)
+    while r.next_field() is .Some(f) {
+        if f.tag == 1u16 {
+            if cp.dim.len() >= ESN_MAX_EXT_BLOCKS { fail save.SaveError.TooLarge }
+            let .Some(er) = r.read_nested(f) else { fail save.SaveError.BadHeader }
+            let dm: i32 = 0i32
+            let px: i32 = 0i32
+            let py: i32 = 0i32
+            let pz: i32 = 0i32
+            let max_push: i64 = CREATIVE_POWER_DEFAULT_PUSH
+            let active: bool = true
+            let mask: u8 = CREATIVE_POWER_DEFAULT_FACE_MASK
+            while er.next_field() is .Some(ef) {
+                if ef.tag == 1u16 {
+                    let .Some(v) = er.read_i64(ef) else { fail save.SaveError.BadHeader }
+                    let .Some(iv) = esn_i64_to_i32(v) else { fail save.SaveError.BadHeader }
+                    dm = iv
+                } else if ef.tag == 2u16 {
+                    let .Some(v) = er.read_i64(ef) else { fail save.SaveError.BadHeader }
+                    let .Some(iv) = esn_i64_to_i32(v) else { fail save.SaveError.BadHeader }
+                    px = iv
+                } else if ef.tag == 3u16 {
+                    let .Some(v) = er.read_i64(ef) else { fail save.SaveError.BadHeader }
+                    let .Some(iv) = esn_i64_to_i32(v) else { fail save.SaveError.BadHeader }
+                    py = iv
+                } else if ef.tag == 4u16 {
+                    let .Some(v) = er.read_i64(ef) else { fail save.SaveError.BadHeader }
+                    let .Some(iv) = esn_i64_to_i32(v) else { fail save.SaveError.BadHeader }
+                    pz = iv
+                } else if ef.tag == 5u16 {
+                    let .Some(v) = er.read_i64(ef) else { fail save.SaveError.BadHeader }
+                    max_push = v
+                } else if ef.tag == 6u16 {
+                    let .Some(v) = er.read_bool(ef) else { fail save.SaveError.BadHeader }
+                    active = v
+                } else if ef.tag == 7u16 {
+                    let .Some(v) = er.read_u8(ef) else { fail save.SaveError.BadHeader }
+                    mask = v & prim.FACE_ALL_MASK
+                } else {
+                    er.skip_field(ef)
+                }
+            }
+            let _: u64 = CreativePowerPool.place(mut cp, dm, px, py, pz, max_push, active, mask)
+        } else {
+            r.skip_field(f)
+        }
+    }
+    move cp
+}
+
+priv fn esn_mtlv_write_stoneworks(
+    mut w: save.SaveWriter,
+    positions: [world_pool.DimPos],
+    factories: [StoneworksFactory],
+) {
+    let n: u64 = if positions.len() < factories.len() { positions.len() } else { factories.len() }
+    if n == 0u64 {
+        return
+    }
+    w.begin_nested(ESN_MTLV_STONEWORKS)
+    let i: u64 = 0u64
+    while i < n {
+        let dp: world_pool.DimPos = positions[i]
+        let sw: StoneworksFactory = factories[i]
+        w.begin_nested(1u16)
+        w.put_i64(1u16, dp.dim.to_i64())
+        w.put_i64(2u16, dp.x.to_i64())
+        w.put_i64(3u16, dp.y.to_i64())
+        w.put_i64(4u16, dp.z.to_i64())
+        let stg_b: [u8; 4] = [
+            stoneworks_stage_op_to_u8(sw.stages[0u64]),
+            stoneworks_stage_op_to_u8(sw.stages[1u64]),
+            stoneworks_stage_op_to_u8(sw.stages[2u64]),
+            stoneworks_stage_op_to_u8(sw.stages[3u64]),
+        ]
+        w.put_bytes(5u16, stg_b)
+        let sh_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(STONEWORKS_STAGE_COUNT * 8u64)
+        let sc_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(STONEWORKS_STAGE_COUNT * 8u64)
+        let si: u64 = 0u64
+        while si < STONEWORKS_STAGE_COUNT {
+            sh_b.push_u64_le(sw.stage_hash[si])
+            sc_b.push_u64_le(sw.stage_count[si].to_u64())
+            si += 1u64
+        }
+        w.put_bytes(6u16, sh_b.view_of())
+        w.put_bytes(7u16, sc_b.view_of())
+        let oh_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(STONEWORKS_OUTPUT_SLOTS * 8u64)
+        let oc_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(STONEWORKS_OUTPUT_SLOTS * 8u64)
+        let oi: u64 = 0u64
+        while oi < STONEWORKS_OUTPUT_SLOTS {
+            oh_b.push_u64_le(sw.out_hash[oi])
+            oc_b.push_u64_le(sw.out_count[oi].to_u64())
+            oi += 1u64
+        }
+        w.put_bytes(8u16, oh_b.view_of())
+        w.put_bytes(9u16, oc_b.view_of())
+        w.put_i64(10u16, sw.fe_stored)
+        w.put_i64(11u16, sw.fe_cap)
+        w.put_i64(12u16, sw.fe_per_step)
+        w.put_u8(13u16, sw.speed_tier)
+        w.put_u8(14u16, sw.auto_eject_mask & prim.FACE_ALL_MASK)
+        w.put_bool(15u16, sw.enabled)
+        w.put_i64(16u16, sw.stack_limit)
+        w.put_i64(17u16, sw.generated_cobble)
+        w.put_i64(18u16, sw.extracted_cobble_equiv)
+        w.end_nested()
+        i += 1u64
+    }
+    w.end_nested()
+}
+
+priv fn esn_mtlv_decode_stoneworks(
+    mut r: save.SaveReader,
+) -> (Vec<world_pool.DimPos>, Vec<StoneworksFactory>) fails { save.SaveError } {
+    let out_pos: Vec<world_pool.DimPos> = Vec.new<world_pool.DimPos>()
+    let out_sw: Vec<StoneworksFactory> = Vec.new<StoneworksFactory>()
+    while r.next_field() is .Some(f) {
+        if f.tag == 1u16 {
+            if out_sw.len() >= ESN_MAX_EXT_BLOCKS { fail save.SaveError.TooLarge }
+            let .Some(er) = r.read_nested(f) else { fail save.SaveError.BadHeader }
+            let dm: i32 = 0i32
+            let px: i32 = 0i32
+            let py: i32 = 0i32
+            let pz: i32 = 0i32
+            let sw: StoneworksFactory = StoneworksFactory.new()
+            while er.next_field() is .Some(ef) {
+                let t: u16 = ef.tag
+                if t == 1u16 {
+                    let .Some(v) = er.read_i64(ef) else { fail save.SaveError.BadHeader }
+                    let .Some(iv) = esn_i64_to_i32(v) else { fail save.SaveError.BadHeader }
+                    dm = iv
+                } else if t == 2u16 {
+                    let .Some(v) = er.read_i64(ef) else { fail save.SaveError.BadHeader }
+                    let .Some(iv) = esn_i64_to_i32(v) else { fail save.SaveError.BadHeader }
+                    px = iv
+                } else if t == 3u16 {
+                    let .Some(v) = er.read_i64(ef) else { fail save.SaveError.BadHeader }
+                    let .Some(iv) = esn_i64_to_i32(v) else { fail save.SaveError.BadHeader }
+                    py = iv
+                } else if t == 4u16 {
+                    let .Some(v) = er.read_i64(ef) else { fail save.SaveError.BadHeader }
+                    let .Some(iv) = esn_i64_to_i32(v) else { fail save.SaveError.BadHeader }
+                    pz = iv
+                } else if t == 5u16 {
+                    let .Some(b) = er.read_bytes(ef) else { fail save.SaveError.BadHeader }
+                    if b.len() != STONEWORKS_STAGE_COUNT { fail save.SaveError.BadHeader }
+                    let si: u64 = 0u64
+                    while si < STONEWORKS_STAGE_COUNT {
+                        let .Some(op) = stoneworks_stage_op_from_u8(b[si]) else { fail save.SaveError.BadHeader }
+                        sw.stages[si] = op
+                        si += 1u64
+                    }
+                } else if t == 6u16 {
+                    let .Some(b) = er.read_bytes(ef) else { fail save.SaveError.BadHeader }
+                    if b.len() != STONEWORKS_STAGE_COUNT * 8u64 { fail save.SaveError.BadHeader }
+                    let si: u64 = 0u64
+                    while si < STONEWORKS_STAGE_COUNT {
+                        sw.stage_hash[si] = wire.get_u64_le(b, si * 8u64)
+                        si += 1u64
+                    }
+                } else if t == 7u16 {
+                    let .Some(b) = er.read_bytes(ef) else { fail save.SaveError.BadHeader }
+                    if b.len() != STONEWORKS_STAGE_COUNT * 8u64 { fail save.SaveError.BadHeader }
+                    let si: u64 = 0u64
+                    while si < STONEWORKS_STAGE_COUNT {
+                        let v: i64 = wire.get_i64_le(b, si * 8u64)
+                        sw.stage_count[si] = if v > 0i64 { v } else { 0i64 }
+                        si += 1u64
+                    }
+                } else if t == 8u16 {
+                    let .Some(b) = er.read_bytes(ef) else { fail save.SaveError.BadHeader }
+                    if b.len() != STONEWORKS_OUTPUT_SLOTS * 8u64 { fail save.SaveError.BadHeader }
+                    let oi: u64 = 0u64
+                    while oi < STONEWORKS_OUTPUT_SLOTS {
+                        sw.out_hash[oi] = wire.get_u64_le(b, oi * 8u64)
+                        oi += 1u64
+                    }
+                } else if t == 9u16 {
+                    let .Some(b) = er.read_bytes(ef) else { fail save.SaveError.BadHeader }
+                    if b.len() != STONEWORKS_OUTPUT_SLOTS * 8u64 { fail save.SaveError.BadHeader }
+                    let oi: u64 = 0u64
+                    while oi < STONEWORKS_OUTPUT_SLOTS {
+                        let v: i64 = wire.get_i64_le(b, oi * 8u64)
+                        sw.out_count[oi] = if v > 0i64 { v } else { 0i64 }
+                        oi += 1u64
+                    }
+                } else if t == 10u16 {
+                    let .Some(v) = er.read_i64(ef) else { fail save.SaveError.BadHeader }
+                    sw.fe_stored = if v > 0i64 { v } else { 0i64 }
+                } else if t == 11u16 {
+                    let .Some(v) = er.read_i64(ef) else { fail save.SaveError.BadHeader }
+                    sw.fe_cap = if v >= 0i64 { v } else { 0i64 }
+                } else if t == 12u16 {
+                    let .Some(v) = er.read_i64(ef) else { fail save.SaveError.BadHeader }
+                    sw.fe_per_step = if v >= 0i64 { v } else { 0i64 }
+                } else if t == 13u16 {
+                    let .Some(v) = er.read_u8(ef) else { fail save.SaveError.BadHeader }
+                    sw.speed_tier = if v > STONEWORKS_MAX_SPEED_TIER { STONEWORKS_MAX_SPEED_TIER } else { v }
+                } else if t == 14u16 {
+                    let .Some(v) = er.read_u8(ef) else { fail save.SaveError.BadHeader }
+                    sw.auto_eject_mask = v & prim.FACE_ALL_MASK
+                } else if t == 15u16 {
+                    let .Some(v) = er.read_bool(ef) else { fail save.SaveError.BadHeader }
+                    sw.enabled = v
+                } else if t == 16u16 {
+                    let .Some(v) = er.read_i64(ef) else { fail save.SaveError.BadHeader }
+                    sw.stack_limit = if v > 0i64 { v } else { STONEWORKS_DEFAULT_STACK_LIMIT }
+                } else if t == 17u16 {
+                    let .Some(v) = er.read_i64(ef) else { fail save.SaveError.BadHeader }
+                    sw.generated_cobble = if v > 0i64 { v } else { 0i64 }
+                } else if t == 18u16 {
+                    let .Some(v) = er.read_i64(ef) else { fail save.SaveError.BadHeader }
+                    sw.extracted_cobble_equiv = if v > 0i64 { v } else { 0i64 }
+                } else {
+                    er.skip_field(ef)
+                }
+            }
+            if sw.fe_stored > sw.fe_cap {
+                sw.fe_stored = sw.fe_cap
+            }
+            out_pos.push(world_pool.DimPos.new(dm, px, py, pz))
+            out_sw.push(move sw)
+        } else {
+            r.skip_field(f)
+        }
+    }
+    (move out_pos, move out_sw)
+}
+
 /// Encodes `st` together with `components` (`ComponentInternTable`) as a backward-compatible
 /// tagged `MTLV` payload using optional additive tags for `ImpulseHopper` coordinates and
 /// interned `MCP1` patches.
 pub fn encode_eio_mtlv_with_components(
     st: EnderIoModState,
     components: component.ComponentInternTable,
+) -> Vec<u8> fails { save.SaveError } {
+    let empty_cp: CreativePowerPool = CreativePowerPool.new(0u64)
+    let empty_pos: [world_pool.DimPos; 0] = []
+    let empty_sw: [StoneworksFactory; 0] = []
+    encode_eio_mtlv_with_extras(st, components, empty_cp, empty_pos, empty_sw)?
+}
+
+/// Encodes `st`, `components`, `creative_power`, and lockstep `(stoneworks_pos, stoneworks)`
+/// as a backward-compatible tagged `MTLV` payload. Optional `ESN_MTLV_CREATIVE_POWER` and
+/// `ESN_MTLV_STONEWORKS` sections are omitted when empty so older decoders remain unaffected.
+pub fn encode_eio_mtlv_with_extras(
+    st: EnderIoModState,
+    components: component.ComponentInternTable,
+    creative_power: CreativePowerPool,
+    stoneworks_pos: [world_pool.DimPos],
+    stoneworks: [StoneworksFactory],
 ) -> Vec<u8> fails { save.SaveError } {
     if st.player_xp_points < 0i64
         || st.env.sky_light > ESN_MAX_SKY_LIGHT
@@ -2728,6 +3080,8 @@ pub fn encode_eio_mtlv_with_components(
         let comp_ids: Vec<u32> = component.ComponentInternTable.iter_ids_sorted(components)
         esn_mtlv_write_components_ids(mut w, ESN_MTLV_COMPONENTS, components, comp_ids.view_of())
     }
+    esn_mtlv_write_creative_power(mut w, creative_power)
+    esn_mtlv_write_stoneworks(mut w, stoneworks_pos, stoneworks)
 
     match w.try_finish() {
         .Some(bytes) => move bytes,
@@ -2748,7 +3102,17 @@ pub fn decode_eio_mtlv(raw: [u8]) -> EnderIoModState fails { save.SaveError } {
 pub fn decode_eio_mtlv_with_components(
     raw: [u8],
 ) -> (EnderIoModState, component.ComponentInternTable) fails { save.SaveError } {
+    let (st, comps, _): (EnderIoModState, component.ComponentInternTable, EioWorldExtras) = decode_eio_mtlv_with_extras(raw)?
+    (move st, move comps)
+}
+
+/// Decodes a tagged `MTLV` payload into `(EnderIoModState, ComponentInternTable, EioWorldExtras)`.
+/// Legacy blobs without optional `CreativePower` or `StoneworksFactory` sections yield empty pools.
+pub fn decode_eio_mtlv_with_extras(
+    raw: [u8],
+) -> (EnderIoModState, component.ComponentInternTable, EioWorldExtras) fails { save.SaveError } {
     let components: component.ComponentInternTable = component.ComponentInternTable.new()
+    let extras: EioWorldExtras = EioWorldExtras.new()
     let hp_idx: Vec<u32> = Vec.new<u32>()
     let hp_dim: Vec<i32> = Vec.new<i32>()
     let hp_x: Vec<i32> = Vec.new<i32>()
@@ -2944,6 +3308,14 @@ pub fn decode_eio_mtlv_with_components(
         } else if t == ESN_MTLV_COMPONENTS {
             let .Some(cr) = r.read_nested(f) else { fail save.SaveError.BadHeader }
             components = esn_mtlv_decode_components(mut cr)?
+        } else if t == ESN_MTLV_CREATIVE_POWER {
+            let .Some(cpr) = r.read_nested(f) else { fail save.SaveError.BadHeader }
+            extras.creative_power = esn_mtlv_decode_creative_power(mut cpr)?
+        } else if t == ESN_MTLV_STONEWORKS {
+            let .Some(swr) = r.read_nested(f) else { fail save.SaveError.BadHeader }
+            let (swp, swf): (Vec<world_pool.DimPos>, Vec<StoneworksFactory>) = esn_mtlv_decode_stoneworks(mut swr)?
+            extras.stoneworks_pos = move swp
+            extras.stoneworks = move swf
         } else {
             r.skip_field(f)
         }
@@ -2965,7 +3337,7 @@ pub fn decode_eio_mtlv_with_components(
     }
     esn_restore_hopper_spatial(mut st)
     eio_sync_spatial(mut st)
-    (move st, move components)
+    (move st, move components, move extras)
 }
 
 /// Encodes `st` as a BLAKE3-authenticated `WorldSaveEnvelope` (`data/marrow/enderio.msav`)
@@ -3024,6 +3396,42 @@ pub fn decode_eio_world_save_with_components(
         fail save.SaveError.UnsupportedVersion
     }
     decode_eio_mtlv_with_components(env.payload.view_of())?
+}
+
+/// Encodes `(st, components, creative_power, stoneworks)` as a BLAKE3-authenticated
+/// `WorldSaveEnvelope` wrapping the backward-compatible `MTLV` payload from
+/// `encode_eio_mtlv_with_extras`.
+pub fn encode_eio_world_save_with_extras(
+    st: EnderIoModState,
+    components: component.ComponentInternTable,
+    creative_power: CreativePowerPool,
+    stoneworks_pos: [world_pool.DimPos],
+    stoneworks: [StoneworksFactory],
+    compress: bool,
+) -> Vec<u8> fails { save.SaveError } {
+    let tlv: Vec<u8> = encode_eio_mtlv_with_extras(st, components, creative_power, stoneworks_pos, stoneworks)?
+    save.encode_world_save_envelope(
+        EIO_WORLD_SAVE_MOD_ID,
+        EIO_MTLV_ENVELOPE_VER,
+        st.tick,
+        tlv.view_of(),
+        compress,
+    )?
+}
+
+/// Decodes a `WorldSaveEnvelope` back into `(EnderIoModState, ComponentInternTable, EioWorldExtras)`.
+pub fn decode_eio_world_save_with_extras(
+    raw: [u8],
+) -> (EnderIoModState, component.ComponentInternTable, EioWorldExtras) fails { save.SaveError } {
+    let env: save.WorldSaveEnvelope = save.decode_world_save_envelope(
+        raw,
+        EIO_WORLD_SAVE_MOD_ID,
+        EIO_MOD_SAVE_MAX_BYTES.to_u64(),
+    )?
+    if env.schema_version != EIO_MTLV_ENVELOPE_VER {
+        fail save.SaveError.UnsupportedVersion
+    }
+    decode_eio_mtlv_with_extras(env.payload.view_of())?
 }
 
 /// Decodes and authenticates a unified `EIOS1` `EnderIoModState` blob using `EIO_MOD_SAVE_MAX_BYTES`.
