@@ -49,7 +49,9 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.zip.CRC32;
 
@@ -93,6 +95,7 @@ public final class ProxyFactoryTest {
             testItemActionLogicalSideGuard(verifier);
             testEnumCacheScopedByClassLoader();
             testClientRenderLayers(verifier);
+            testDefaultBlockStateRegistration(verifier);
         } finally {
             resetAll();
         }
@@ -2008,6 +2011,51 @@ public final class ProxyFactoryTest {
         eq(1, ProxyBlockFactory.resolveRenderPass17(102, 0), "1.7.10 dark_clear_glass pass == 1");
         eq(1, ProxyBlockFactory.resolveRenderPass17(105, 0), "1.7.10 explicit translucent pass == 1");
         eq(0, ProxyBlockFactory.resolveRenderPass17(101, 0), "1.7.10 fluid_tank cutout stays pass 0");
+
+        // Explicit RENDER_TRANSLUCENT / RENDER_CUTOUT batch covering Ender IO blocks on 1.21.1 and 26.1.2.
+        ProxyBlockFactory.registerBlockState(new BlockStateSpec(
+                110, 0, 0, null, "enderio:void_chassis", ProxyBlockFactory.RENDER_TRANSLUCENT));
+        ProxyBlockFactory.registerBlockState(new BlockStateSpec(
+                111, 0, 0, null, "enderio:ensouled_chassis", ProxyBlockFactory.RENDER_TRANSLUCENT));
+        ProxyBlockFactory.registerBlockState(new BlockStateSpec(
+                112, ProxyBlockFactory.STATE_FACING, 0, null, "enderio:enderface", ProxyBlockFactory.RENDER_TRANSLUCENT));
+        ProxyBlockFactory.registerBlockState(new BlockStateSpec(
+                113, ProxyBlockFactory.STATE_FACING, 0, null, "enderio:fluid_tank", ProxyBlockFactory.RENDER_TRANSLUCENT));
+        ProxyBlockFactory.registerBlockState(new BlockStateSpec(
+                114, ProxyBlockFactory.STATE_AXIS, 0, null, "enderio:soul_chain", ProxyBlockFactory.RENDER_CUTOUT));
+        ProxyBlockFactory.registerBlockState(new BlockStateSpec(
+                115, ProxyBlockFactory.STATE_FACING, 0, null, "enderio:enchanter", ProxyBlockFactory.RENDER_CUTOUT));
+        FakeRenderBlock bVoid = new FakeRenderBlock("void_chassis");
+        FakeRenderBlock bEnsouled = new FakeRenderBlock("ensouled_chassis");
+        FakeRenderBlock bEnderface = new FakeRenderBlock("enderface");
+        FakeRenderBlock bFluidTank = new FakeRenderBlock("fluid_tank_explicit");
+        FakeRenderBlock bSoulChain = new FakeRenderBlock("soul_chain");
+        FakeRenderBlock bEnchanter = new FakeRenderBlock("enchanter");
+        Map<Integer, Object> eioBatch = new LinkedHashMap<Integer, Object>();
+        eioBatch.put(Integer.valueOf(110), bVoid);
+        eioBatch.put(Integer.valueOf(111), bEnsouled);
+        eioBatch.put(Integer.valueOf(112), bEnderface);
+        eioBatch.put(Integer.valueOf(113), bFluidTank);
+        eioBatch.put(Integer.valueOf(114), bSoulChain);
+        eioBatch.put(Integer.valueOf(115), bEnchanter);
+        FakeIbrtMap121.reset();
+        eq(6, ProxyBlockFactory.applyAllClientRenderLayers(eioBatch, MC_1_21_1, symsMap121, cl, new HostDiagRing()),
+                "1.21.1 applyAllClientRenderLayers applies all 6 explicit Ender IO blocks");
+        check(FakeIbrtMap121.get(bVoid) == FakeRenderType121.TRANSLUCENT, "1.21.1 void_chassis -> TRANSLUCENT");
+        check(FakeIbrtMap121.get(bEnsouled) == FakeRenderType121.TRANSLUCENT, "1.21.1 ensouled_chassis -> TRANSLUCENT");
+        check(FakeIbrtMap121.get(bEnderface) == FakeRenderType121.TRANSLUCENT, "1.21.1 enderface -> TRANSLUCENT");
+        check(FakeIbrtMap121.get(bFluidTank) == FakeRenderType121.TRANSLUCENT, "1.21.1 explicit fluid_tank -> TRANSLUCENT");
+        check(FakeIbrtMap121.get(bSoulChain) == FakeRenderType121.CUTOUT, "1.21.1 soul_chain -> CUTOUT");
+        check(FakeIbrtMap121.get(bEnchanter) == FakeRenderType121.CUTOUT, "1.21.1 enchanter -> CUTOUT");
+        FakeIbrt26.reset();
+        eq(6, ProxyBlockFactory.applyAllClientRenderLayers(eioBatch, MC_26_1_2, syms26, cl, new HostDiagRing()),
+                "26.1.2 applyAllClientRenderLayers applies all 6 explicit Ender IO blocks");
+        check(FakeIbrt26.layers.get(bVoid) == FakeChunkSectionLayer26.TRANSLUCENT, "26.1.2 void_chassis -> TRANSLUCENT");
+        check(FakeIbrt26.layers.get(bEnsouled) == FakeChunkSectionLayer26.TRANSLUCENT, "26.1.2 ensouled_chassis -> TRANSLUCENT");
+        check(FakeIbrt26.layers.get(bEnderface) == FakeChunkSectionLayer26.TRANSLUCENT, "26.1.2 enderface -> TRANSLUCENT");
+        check(FakeIbrt26.layers.get(bFluidTank) == FakeChunkSectionLayer26.TRANSLUCENT, "26.1.2 explicit fluid_tank -> TRANSLUCENT");
+        check(FakeIbrt26.layers.get(bSoulChain) == FakeChunkSectionLayer26.CUTOUT, "26.1.2 soul_chain -> CUTOUT");
+        check(FakeIbrt26.layers.get(bEnchanter) == FakeChunkSectionLayer26.CUTOUT, "26.1.2 enchanter -> CUTOUT");
         eq(0, ProxyBlockFactory.resolveRenderPass17(103, 0), "1.7.10 dark_steel_block stays pass 0");
         eq(1, ProxyBlockFactory.resolveRenderPass17(999, 1), "1.7.10 explicit requested pass 1 preserved");
 
@@ -2161,6 +2209,537 @@ public final class ProxyFactoryTest {
                     .aload(0).aload(1).putfield(self, "last", "[Ljava/lang/Object;").vreturn().finish();
             return cw.toByteArray();
         }
+    }
+
+    private static void testDefaultBlockStateRegistration(Verifier24 verifier) throws Exception {
+        resetAll();
+
+        // Pure serialized default resolution across all StatePropSpec kinds and bounds.
+        eq("y", ProxyBlockFactory.resolveDefaultSerializedName(
+                new StatePropDef(-1, 0L, "axis", "axis", ProxyBlockFactory.PROP_AXIS, 2, 3, (short) 0, 1, null)),
+                "STATE_AXIS defaultVal=1 resolves to y");
+        eq("x", ProxyBlockFactory.resolveDefaultSerializedName(
+                new StatePropDef(-1, 0L, "axis", "axis", ProxyBlockFactory.PROP_AXIS, 2, 3, (short) 0, 0, null)),
+                "PROP_AXIS defaultVal=0 resolves to x");
+        eq("z", ProxyBlockFactory.resolveDefaultSerializedName(
+                new StatePropDef(-1, 0L, "axis", "axis", ProxyBlockFactory.PROP_AXIS, 2, 3, (short) 0, 2, null)),
+                "PROP_AXIS defaultVal=2 resolves to z");
+        check(ProxyBlockFactory.resolveDefaultSerializedName(
+                new StatePropDef(-1, 0L, "axis", "axis", ProxyBlockFactory.PROP_AXIS, 2, 3, (short) 0, 3, null)) == null,
+                "PROP_AXIS out-of-range defaultVal returns null");
+        eq("north", ProxyBlockFactory.resolveDefaultSerializedName(
+                new StatePropDef(-1, 0L, "facing", "facing", ProxyBlockFactory.PROP_DIR, 2, 4, (short) 0, 0, null)),
+                "4-way facing defaultVal=0 resolves to north");
+        eq("north", ProxyBlockFactory.resolveDefaultSerializedName(
+                new StatePropDef(-1, 0L, "facing", "facing", ProxyBlockFactory.PROP_DIR, 3, 6, (short) 0, 2, null)),
+                "6-way facing defaultVal=2 resolves to north");
+        eq("north", ProxyBlockFactory.resolveDefaultSerializedName(
+                new StatePropDef(0, 1L, "refinedstorage:direction", "direction", ProxyBlockFactory.PROP_DIR, 3, 6,
+                        (short) 0, 0, new String[] { "north", "south", "east", "west", "up", "down" })),
+                "PROP_DIR with explicit CSV honors enumValues[defaultVal]");
+        eq("false", ProxyBlockFactory.resolveDefaultSerializedName(
+                new StatePropDef(-1, 0L, "lit", "lit", ProxyBlockFactory.PROP_BOOL, 1, 2, (short) 0, 0, null)),
+                "PROP_BOOL defaultVal=0 resolves to false");
+        eq("true", ProxyBlockFactory.resolveDefaultSerializedName(
+                new StatePropDef(-1, 0L, "enabled", "enabled", ProxyBlockFactory.PROP_BOOL, 1, 2, (short) 0, 1, null)),
+                "PROP_BOOL defaultVal=1 resolves to true");
+        eq("false", ProxyBlockFactory.resolveDefaultSerializedName(
+                new StatePropDef(0, 1L, "test:flag", "flag", ProxyBlockFactory.PROP_BOOL, 1, 2,
+                        (short) 0, 1, new String[] { "true", "false" })),
+                "PROP_BOOL honors explicit CSV ordering");
+        eq("3", ProxyBlockFactory.resolveDefaultSerializedName(
+                new StatePropDef(0, 1L, "test:heat", "heat", ProxyBlockFactory.PROP_INT, 3, 5, (short) 1, 2, null)),
+                "PROP_INT applies minVal + defaultVal");
+        check(ProxyBlockFactory.resolveDefaultSerializedName(
+                new StatePropDef(0, 1L, "test:heat", "heat", ProxyBlockFactory.PROP_INT, 3, 5, (short) 1, 5, null)) == null,
+                "PROP_INT out-of-range defaultVal returns null");
+        eq("default", ProxyBlockFactory.resolveDefaultSerializedName(
+                new StatePropDef(0, 1L, "enderio:io_mode", "io_mode", ProxyBlockFactory.PROP_ENUM, 3, 6,
+                        (short) 0, 5, new String[] { "none", "pull", "push", "pull_push", "disabled", "default" })),
+                "enderio:io_mode defaultVal=5 resolves to default");
+        eq("inactive", ProxyBlockFactory.resolveDefaultSerializedName(
+                new StatePropDef(0, 1L, "refinedstorage:state", "state", ProxyBlockFactory.PROP_ENUM, 2, 3,
+                        (short) 0, 2, new String[] { "active", "error", "inactive" })),
+                "refinedstorage:state defaultVal=2 resolves to inactive");
+        eq("bottom", ProxyBlockFactory.resolveDefaultSerializedName(
+                new StatePropDef(0, 1L, "test:half", "half", ProxyBlockFactory.PROP_ENUM, 1, 2,
+                        (short) 0, 1, new String[] { "top", "bottom" })),
+                "PROP_ENUM half defaultVal=1 resolves to bottom");
+        eq("lower", ProxyBlockFactory.resolveDefaultSerializedName(
+                new StatePropDef(0, 1L, "enderio_door:half", "half", ProxyBlockFactory.PROP_ENUM, 1, 2,
+                        (short) 0, 0, new String[] { "lower", "upper" })),
+                "enderio_door:half defaultVal=0 resolves to lower");
+
+        // Shared synthetic Property resolver mirroring vanilla StateDefinition.any() ordering
+        // (BooleanProperty starts at TRUE, Axis starts at X, 6-way Direction starts at DOWN).
+        final Map<String, DefProp> propPool = new HashMap<String, DefProp>();
+        propPool.put("axis", new DefProp("axis", new String[] { "x", "y", "z" },
+                new Comparable<?>[] { DefAxis.X, DefAxis.Y, DefAxis.Z }));
+        propPool.put("facing4", new DefProp("facing", new String[] { "north", "south", "west", "east" },
+                new Comparable<?>[] { FakeDirection.NORTH, FakeDirection.SOUTH, FakeDirection.WEST, FakeDirection.EAST }));
+        propPool.put("facing6", new DefProp("facing", new String[] { "down", "up", "north", "south", "west", "east" },
+                new Comparable<?>[] { FakeDirection.DOWN, FakeDirection.UP, FakeDirection.NORTH,
+                        FakeDirection.SOUTH, FakeDirection.WEST, FakeDirection.EAST }));
+        propPool.put("direction", new DefProp("direction", new String[] { "down", "up", "north", "south", "west", "east" },
+                new Comparable<?>[] { FakeDirection.DOWN, FakeDirection.UP, FakeDirection.NORTH,
+                        FakeDirection.SOUTH, FakeDirection.WEST, FakeDirection.EAST }));
+        propPool.put("lit", DefProp.boolProp("lit"));
+        propPool.put("powered", DefProp.boolProp("powered"));
+        propPool.put("waterlogged", DefProp.boolProp("waterlogged"));
+        propPool.put("open", DefProp.boolProp("open"));
+        propPool.put("active", DefProp.boolProp("active"));
+        propPool.put("enabled", DefProp.boolProp("enabled"));
+        propPool.put("north", DefProp.boolProp("north"));
+        propPool.put("tier", DefProp.intProp("tier", 0, 3));
+        propPool.put("heat", DefProp.intProp("heat", 1, 5));
+        propPool.put("io_mode", DefProp.strProp("io_mode",
+                new String[] { "none", "pull", "push", "pull_push", "disabled", "default" }));
+        propPool.put("state", DefProp.strProp("state", new String[] { "active", "error", "inactive" }));
+        propPool.put("half_tb", DefProp.strProp("half", new String[] { "top", "bottom" }));
+        propPool.put("half_lu", DefProp.strProp("half", new String[] { "lower", "upper" }));
+
+        ProxyBlockFactory.setPropertyResolver(new PropertyResolver() {
+            @Override
+            public Object resolve(StatePropDef def, int versionTag) {
+                if ("facing".equals(def.propertyName)) {
+                    return def.valueCount <= 4 ? propPool.get("facing4") : propPool.get("facing6");
+                }
+                if ("enderio_trapdoor:half".equals(def.fullId)) {
+                    return propPool.get("half_tb");
+                }
+                if ("enderio_door:half".equals(def.fullId)) {
+                    return propPool.get("half_lu");
+                }
+                return propPool.get(def.propertyName);
+            }
+        });
+
+        // 26.1.2 generated ProxyBlock constructor invokes registerDefaultState with declared defaults.
+        ProxyBlockFactory.registerBlockState(new BlockStateSpec(
+                201, ProxyBlockFactory.STATE_AXIS, ProxyBlockFactory.BLK_SUB_BOX_SHAPE,
+                null, "enderio:soul_chain", ProxyBlockFactory.RENDER_CUTOUT));
+        ProxyBlockFactory.registerBlockState(new BlockStateSpec(
+                202,
+                ProxyBlockFactory.STATE_FACING | ProxyBlockFactory.STATE_LIT | ProxyBlockFactory.STATE_POWERED
+                        | ProxyBlockFactory.STATE_WATERLOGGED | ProxyBlockFactory.STATE_OPEN
+                        | ProxyBlockFactory.STATE_ACTIVE | ProxyBlockFactory.STATE_TIER,
+                0, null, "test:all_flags", ProxyBlockFactory.RENDER_SOLID));
+        ProxyBlockFactory.registerBlockState(new BlockStateSpec(
+                203, ProxyBlockFactory.STATE_FACING_6, 0, null, "test:facing6", ProxyBlockFactory.RENDER_SOLID));
+        ProxyBlockFactory.registerBlockState(new BlockStateSpec(
+                204, ProxyBlockFactory.STATE_FACING | ProxyBlockFactory.STATE_OPEN, 0,
+                new StatePropDef[] {
+                    new StatePropDef(0, 1L, "enderio:io_mode", "io_mode", ProxyBlockFactory.PROP_ENUM, 3, 6,
+                            (short) 0, 5, new String[] { "none", "pull", "push", "pull_push", "disabled", "default" }),
+                    new StatePropDef(1, 2L, "refinedstorage:state", "state", ProxyBlockFactory.PROP_ENUM, 2, 3,
+                            (short) 0, 2, new String[] { "active", "error", "inactive" }),
+                    new StatePropDef(2, 3L, "refinedstorage:direction", "direction", ProxyBlockFactory.PROP_DIR, 3, 6,
+                            (short) 0, 0, new String[] { "north", "south", "east", "west", "up", "down" }),
+                    new StatePropDef(3, 4L, "test:enabled", "enabled", ProxyBlockFactory.PROP_BOOL, 1, 2,
+                            (short) 0, 1, new String[] { "false", "true" }),
+                    new StatePropDef(4, 5L, "enderio_trapdoor:half", "half", ProxyBlockFactory.PROP_ENUM, 1, 2,
+                            (short) 0, 1, new String[] { "top", "bottom" }),
+                    new StatePropDef(5, 6L, "test:heat", "heat", ProxyBlockFactory.PROP_INT, 3, 5, (short) 1, 2, null),
+                    new StatePropDef(6, 7L, "enderio:north", "north", ProxyBlockFactory.PROP_BOOL, 1, 2,
+                            (short) 0, 0, new String[] { "false", "true" }),
+                }, "test:mbsp_combo", ProxyBlockFactory.RENDER_SOLID));
+        // Already at initial values (facing4=north, tier=0, half_lu=lower) -> registerDefaultState not re-invoked.
+        ProxyBlockFactory.registerBlockState(new BlockStateSpec(
+                205, ProxyBlockFactory.STATE_FACING | ProxyBlockFactory.STATE_TIER, 0,
+                new StatePropDef[] {
+                    new StatePropDef(0, 1L, "enderio_door:half", "half", ProxyBlockFactory.PROP_ENUM, 1, 2,
+                            (short) 0, 0, new String[] { "lower", "upper" }),
+                }, "test:already_default", ProxyBlockFactory.RENDER_SOLID));
+        // Disallowed vertical default "down" on horizontal-only facing4 is safely skipped (no IllegalArgumentException).
+        ProxyBlockFactory.registerBlockState(new BlockStateSpec(
+                206, 0, 0,
+                new StatePropDef[] {
+                    new StatePropDef(0, 1L, "test:facing", "facing", ProxyBlockFactory.PROP_DIR, 2, 4,
+                            (short) 0, 0, new String[] { "down" }),
+                }, "test:invalid_horiz", ProxyBlockFactory.RENDER_SOLID));
+
+        BlockSymbols syms26 = syntheticBlockSymbols(MC_26_1_2).toBuilder()
+                .block(DefBlock26.class.getName())
+                .blockState(DefState.class.getName())
+                .stateBuilder(DefBuilder26.class.getName())
+                .build();
+        byte[] bytes26 = ProxyBlockFactory.generate(BlockSpec.builder(MC_26_1_2)
+                .className("com/marrow/generated/DefStateBlock_26")
+                .symbols(syms26)
+                .build());
+        verify(verifier, "DefStateBlock_26", bytes26);
+        Class<?> cls26 = ProxyBlockFactory.defineClass(
+                ProxyFactoryTest.class.getClassLoader(), "com.marrow.generated.DefStateBlock_26", bytes26);
+
+        DefBlock26 chain26 = (DefBlock26) cls26.getConstructor(FakeBlockProps.class, int.class)
+                .newInstance(new FakeBlockProps(), Integer.valueOf(201));
+        check(chain26.defaultBlockState().get("axis") == DefAxis.Y,
+                "26.1.2 enderio:soul_chain defaults to axis=Y (not X)");
+        eq(1, chain26.registerCalls, "26.1.2 soul_chain calls registerDefaultState once after super.<init>");
+
+        DefBlock26 allFlags26 = (DefBlock26) cls26.getConstructor(FakeBlockProps.class, int.class)
+                .newInstance(new FakeBlockProps(), Integer.valueOf(202));
+        check(allFlags26.defaultBlockState().get("facing") == FakeDirection.NORTH, "26.1.2 facing4 -> NORTH");
+        check(Boolean.FALSE.equals(allFlags26.defaultBlockState().get("lit")), "26.1.2 lit -> false");
+        check(Boolean.FALSE.equals(allFlags26.defaultBlockState().get("powered")), "26.1.2 powered -> false");
+        check(Boolean.FALSE.equals(allFlags26.defaultBlockState().get("waterlogged")), "26.1.2 waterlogged -> false");
+        check(Boolean.FALSE.equals(allFlags26.defaultBlockState().get("open")), "26.1.2 open -> false");
+        check(Boolean.FALSE.equals(allFlags26.defaultBlockState().get("active")), "26.1.2 active -> false");
+        eq(0, ((Integer) allFlags26.defaultBlockState().get("tier")).intValue(), "26.1.2 tier -> 0");
+        eq(1, allFlags26.registerCalls, "26.1.2 allFlags calls registerDefaultState once");
+
+        DefBlock26 f6 = (DefBlock26) cls26.getConstructor(FakeBlockProps.class, int.class)
+                .newInstance(new FakeBlockProps(), Integer.valueOf(203));
+        check(f6.defaultBlockState().get("facing") == FakeDirection.NORTH, "26.1.2 facing6 -> NORTH (not DOWN)");
+
+        DefBlock26 combo = (DefBlock26) cls26.getConstructor(FakeBlockProps.class, int.class)
+                .newInstance(new FakeBlockProps(), Integer.valueOf(204));
+        eq("default", (String) combo.defaultBlockState().get("io_mode"), "26.1.2 io_mode -> default");
+        eq("inactive", (String) combo.defaultBlockState().get("state"), "26.1.2 state -> inactive");
+        check(combo.defaultBlockState().get("direction") == FakeDirection.NORTH, "26.1.2 direction -> NORTH");
+        check(Boolean.TRUE.equals(combo.defaultBlockState().get("enabled")), "26.1.2 enabled -> true");
+        eq("bottom", (String) combo.defaultBlockState().get("half"), "26.1.2 trapdoor half -> bottom");
+        eq(3, ((Integer) combo.defaultBlockState().get("heat")).intValue(), "26.1.2 heat -> 3");
+        check(Boolean.FALSE.equals(combo.defaultBlockState().get("north")), "26.1.2 north -> false");
+        check(Boolean.FALSE.equals(combo.defaultBlockState().get("open")), "26.1.2 builtin open -> false");
+
+        DefBlock26 unchanged = (DefBlock26) cls26.getConstructor(FakeBlockProps.class, int.class)
+                .newInstance(new FakeBlockProps(), Integer.valueOf(205));
+        eq("lower", (String) unchanged.defaultBlockState().get("half"), "26.1.2 door half -> lower");
+        eq(0, unchanged.registerCalls, "26.1.2 unchanged defaults skip redundant registerDefaultState");
+
+        DefBlock26 badHoriz = (DefBlock26) cls26.getConstructor(FakeBlockProps.class, int.class)
+                .newInstance(new FakeBlockProps(), Integer.valueOf(206));
+        check(badHoriz.defaultBlockState().get("facing") == FakeDirection.NORTH,
+                "26.1.2 disallowed down on horizontal facing4 stays NORTH");
+        eq(0, badHoriz.registerCalls, "26.1.2 skipped disallowed value does not call registerDefaultState");
+
+        // beginBlockInit override still governs default-state registration.
+        ProxyBlockFactory.beginBlockInit(201);
+        DefBlock26 overridden;
+        try {
+            overridden = (DefBlock26) cls26.getConstructor(FakeBlockProps.class, int.class)
+                    .newInstance(new FakeBlockProps(), Integer.valueOf(0));
+        } finally {
+            ProxyBlockFactory.endBlockInit();
+        }
+        check(overridden.defaultBlockState().get("axis") == DefAxis.Y,
+                "26.1.2 beginBlockInit override applies axis=Y");
+
+        // Direct applyDefaultBlockState helper works when PENDING_INIT_PROPS is empty, and skips unknown properties.
+        DefBlock26 manual = new DefBlock26(new FakeBlockProps());
+        DefBuilder26 mb = new DefBuilder26();
+        mb.add(propPool.get("axis"));
+        manual.seedFrom(mb.props);
+        check(manual.defaultBlockState().get("axis") == DefAxis.X, "manual initial state is X");
+        check(ProxyBlockFactory.applyDefaultBlockState(manual, 201, MC_26_1_2, SymbolTable.identity(MC_26_1_2)),
+                "direct applyDefaultBlockState updates axis to Y");
+        check(manual.defaultBlockState().get("axis") == DefAxis.Y, "manual updated state is Y");
+        check(!ProxyBlockFactory.applyDefaultBlockState(manual, 203, MC_26_1_2, SymbolTable.identity(MC_26_1_2)),
+                "direct applyDefaultBlockState skips absent facing property");
+
+        // 1.21.1 with obfuscated symbols resolved strictly through SymbolTable (Property.getValue omitted,
+        // exercising unique (String) -> Optional discovery on the mapped Property base class).
+        String blk121Int = DefBlock121.class.getName().replace('.', '/');
+        String st121Int = DefState121.class.getName().replace('.', '/');
+        String bld121Int = DefBuilder121.class.getName().replace('.', '/');
+        String prop121Int = DefProp121.class.getName().replace('.', '/');
+        String axis121Int = DefAxis121.class.getName().replace('.', '/');
+        SymbolTable sym121 = SymbolTable.parse(buildTestMvmap(MC_1_21_1, Arrays.asList(
+                new MvEntry("C\tnet/minecraft/world/level/block/Block", blk121Int, "", SymbolTable.KIND_CLASS),
+                new MvEntry("C\tnet/minecraft/world/level/block/state/BlockState", st121Int, "", SymbolTable.KIND_CLASS),
+                new MvEntry("C\tnet/minecraft/world/level/block/state/StateDefinition$Builder", bld121Int, "", SymbolTable.KIND_CLASS),
+                new MvEntry("C\tnet/minecraft/world/level/block/state/properties/Property", prop121Int, "", SymbolTable.KIND_CLASS),
+                new MvEntry("C\tnet/minecraft/core/Direction$Axis", axis121Int, "", SymbolTable.KIND_CLASS),
+                new MvEntry("F\tnet/minecraft/core/Direction$Axis\tY", "constY", "L" + axis121Int + ";", SymbolTable.KIND_FIELD),
+                new MvEntry("M\tnet/minecraft/world/level/block/Block\tdefaultBlockState\t()Lnet/minecraft/world/level/block/state/BlockState;",
+                        "getDef", "()L" + st121Int + ";", SymbolTable.KIND_METHOD),
+                new MvEntry("M\tnet/minecraft/world/level/block/Block\tregisterDefaultState\t(Lnet/minecraft/world/level/block/state/BlockState;)V",
+                        "putDef", "(L" + st121Int + ";)V", SymbolTable.KIND_METHOD),
+                new MvEntry("M\tnet/minecraft/world/level/block/state/StateHolder\thasProperty\t(Lnet/minecraft/world/level/block/state/properties/Property;)Z",
+                        "hasP", "(L" + prop121Int + ";)Z", SymbolTable.KIND_METHOD),
+                new MvEntry("M\tnet/minecraft/world/level/block/state/StateHolder\tsetValue\t(Lnet/minecraft/world/level/block/state/properties/Property;Ljava/lang/Comparable;)Ljava/lang/Object;",
+                        "setP", "(L" + prop121Int + ";Ljava/lang/Comparable;)Ljava/lang/Object;", SymbolTable.KIND_METHOD)
+        )));
+        final DefProp121 axisP121 = new DefProp121("axis", new String[] { "x", "y", "z" },
+                new Comparable<?>[] { DefAxis121.constX, DefAxis121.constY, DefAxis121.constZ }, true);
+        final DefProp121 openP121 = new DefProp121("open", new String[] { "true", "false" },
+                new Comparable<?>[] { Boolean.TRUE, Boolean.FALSE }, true);
+        final DefProp121 activeP121 = new DefProp121("active", new String[] { "true", "false" },
+                new Comparable<?>[] { Boolean.TRUE, Boolean.FALSE }, true);
+        ProxyBlockFactory.setPropertyResolver(new PropertyResolver() {
+            @Override
+            public Object resolve(StatePropDef def, int versionTag) {
+                if (versionTag == MC_1_21_1) {
+                    if ("axis".equals(def.propertyName)) {
+                        return axisP121;
+                    }
+                    if ("open".equals(def.propertyName)) {
+                        return openP121;
+                    }
+                    if ("active".equals(def.propertyName)) {
+                        return activeP121;
+                    }
+                }
+                return propPool.get(def.propertyName);
+            }
+        });
+        BlockSymbols syms121 = BlockSymbols.forVersion(MC_1_21_1, sym121).toBuilder()
+                .blockProperties(FakeBlockProps.class.getName())
+                .blockPos(FakeBlockPos.class.getName())
+                .blockGetter(FakeBlockGetter.class.getName())
+                .levelAccessor(FakeLevelAccessor.class.getName())
+                .level(FakeLevel.class.getName())
+                .serverLevel(FakeServerLevel.class.getName())
+                .collisionContext(FakeCollisionContext.class.getName())
+                .voxelShape(FakeVoxelShape.class.getName())
+                .blockPlaceContext(FakePlaceContext.class.getName())
+                .fluidState(FakeFluidState.class.getName())
+                .worldlyContainer(FakeWorldlyContainer.class.getName())
+                .worldlyContainerHolder(FakeWorldlyContainerHolder121.class.getName())
+                .simpleWaterloggedBlock(FakeSimpleWaterloggedBlock.class.getName())
+                .direction(FakeDirection.class.getName())
+                .player(FakePlayer.class.getName())
+                .livingEntity(FakeLivingEntity.class.getName())
+                .itemStack(FakeItemStack.class.getName())
+                .interactionHand(FakeInteractionHand.class.getName())
+                .blockHitResult(FakeBlockHitResult.class.getName())
+                .interactionResult(FakeInteractionResult.class.getName())
+                .itemInteractionResult(FakeItemInteractionResult.class.getName())
+                .build();
+        eq("getDef", syms121.mDefaultBlockState, "1.21.1 SymbolTable maps mDefaultBlockState");
+        eq("putDef", syms121.mRegisterDefaultState, "1.21.1 SymbolTable maps mRegisterDefaultState");
+        eq("hasP", syms121.mHasProperty, "1.21.1 SymbolTable maps mHasProperty");
+        eq("setP", syms121.mSetValue, "1.21.1 SymbolTable maps mSetValue");
+        check(BlockSymbols.forVersion(MC_1_21_1, null).mRegisterDefaultState == null,
+                "1.21.1 without SymbolTable leaves mRegisterDefaultState null (no hardcoded obfuscated literal)");
+        byte[] bytes121 = ProxyBlockFactory.generate(BlockSpec.builder(MC_1_21_1)
+                .className("com/marrow/generated/DefStateBlock_121")
+                .symbols(syms121)
+                .build());
+        verify(verifier, "DefStateBlock_121", bytes121);
+        Class<?> cls121 = ProxyBlockFactory.defineClass(
+                ProxyFactoryTest.class.getClassLoader(), "com.marrow.generated.DefStateBlock_121", bytes121);
+
+        ProxyBlockFactory.registerBlockState(new BlockStateSpec(
+                207, ProxyBlockFactory.STATE_AXIS | ProxyBlockFactory.STATE_OPEN | ProxyBlockFactory.STATE_ACTIVE,
+                0, null, "test:obf121", ProxyBlockFactory.RENDER_CUTOUT));
+        DefBlock121 blk121 = (DefBlock121) cls121.getConstructor(FakeBlockProps.class, int.class)
+                .newInstance(new FakeBlockProps(), Integer.valueOf(207));
+        check(blk121.getDef().get("axis") == DefAxis121.constY,
+                "1.21.1 obfuscated block resolves axis=Y via unique (String)->Optional");
+        check(Boolean.FALSE.equals(blk121.getDef().get("open")), "1.21.1 obfuscated open -> false");
+        check(Boolean.FALSE.equals(blk121.getDef().get("active")), "1.21.1 obfuscated active -> false");
+        eq(1, blk121.registerCalls, "1.21.1 obfuscated block calls protected putDef once");
+
+        // When Property has no (String)->Optional method, falls back to SymbolTable Direction$Axis field.
+        final DefBlock121 noParseBlk = new DefBlock121(new FakeBlockProps());
+        noParseBlk.seedFrom(Collections.<DefNoParseProp121>singletonList(new DefNoParseProp121("axis", DefAxis121.constX)));
+        ProxyBlockFactory.setPropertyResolver(new PropertyResolver() {
+            @Override
+            public Object resolve(StatePropDef def, int versionTag) {
+                return noParseBlk.getDef().firstProp();
+            }
+        });
+        check(ProxyBlockFactory.applyDefaultBlockState(noParseBlk, 201, MC_1_21_1, sym121),
+                "1.21.1 fallback resolves Direction$Axis.Y via SymbolTable field");
+        check(noParseBlk.getDef().get("axis") == DefAxis121.constY,
+                "1.21.1 fallback sets axis=constY");
+
+        // 1.7.10 has no BlockState and keeps metadata 0 (vertical Y-axis) for STATE_AXIS.
+        check(!ProxyBlockFactory.applyDefaultBlockState(manual, 201, MC_1_7_10, sym121),
+                "1.7.10 applyDefaultBlockState is a clean no-op");
+        eq(0, ProxyBlockFactory.onBlockPlaced17(201, null, 0, 0, 0, 1, 0f, 0f, 0f, 0),
+                "1.7.10 onBlockPlaced17 preserves metadata 0 for STATE_AXIS");
+    }
+
+    public enum DefAxis { X, Y, Z }
+    public enum DefAxis121 { constX, constY, constZ }
+
+    public static final class DefProp {
+        public final String name;
+        private final String[] names;
+        private final Comparable<?>[] values;
+        public DefProp(String name, String[] names, Comparable<?>[] values) {
+            this.name = name; this.names = names; this.values = values;
+        }
+        static DefProp boolProp(String name) {
+            return new DefProp(name, new String[] { "true", "false" },
+                    new Comparable<?>[] { Boolean.TRUE, Boolean.FALSE });
+        }
+        static DefProp intProp(String name, int min, int max) {
+            int n = max - min + 1;
+            String[] ns = new String[n];
+            Comparable<?>[] vs = new Comparable<?>[n];
+            for (int i = 0; i < n; i++) {
+                ns[i] = Integer.toString(min + i);
+                vs[i] = Integer.valueOf(min + i);
+            }
+            return new DefProp(name, ns, vs);
+        }
+        static DefProp strProp(String name, String[] vals) {
+            return new DefProp(name, vals, vals);
+        }
+        Comparable<?> firstValue() { return values[0]; }
+        public Optional<Comparable<?>> getValue(String s) {
+            if (s == null) return Optional.empty();
+            String low = s.toLowerCase(Locale.ROOT);
+            for (int i = 0; i < names.length; i++) {
+                if (names[i].equals(low)) return Optional.<Comparable<?>>of(values[i]);
+            }
+            return Optional.empty();
+        }
+    }
+
+    public static final class DefBuilder26 {
+        final List<DefProp> props = new ArrayList<DefProp>();
+        public DefBuilder26 add(DefProp... arr) {
+            for (int i = 0; i < arr.length; i++) props.add(arr[i]);
+            return this;
+        }
+    }
+
+    public static final class DefState {
+        private final Map<DefProp, Comparable<?>> values;
+        DefState(Map<DefProp, Comparable<?>> values) { this.values = values; }
+        public boolean hasProperty(DefProp p) { return values.containsKey(p); }
+        public DefState setValue(DefProp p, Comparable<?> v) {
+            if (!values.containsKey(p)) throw new IllegalArgumentException("missing " + p.name);
+            Comparable<?> cur = values.get(p);
+            if (cur == v || (cur != null && cur.equals(v))) return this;
+            Map<DefProp, Comparable<?>> next = new LinkedHashMap<DefProp, Comparable<?>>(values);
+            next.put(p, v);
+            return new DefState(next);
+        }
+        Object get(String name) {
+            for (Map.Entry<DefProp, Comparable<?>> e : values.entrySet()) {
+                if (e.getKey().name.equals(name)) return e.getValue();
+            }
+            return null;
+        }
+    }
+
+    public static class DefBlock26 {
+        private DefState defState;
+        public int registerCalls;
+        @SuppressWarnings("this-escape")
+        public DefBlock26(FakeBlockProps props) {
+            DefBuilder26 b = new DefBuilder26();
+            createBlockStateDefinition(b);
+            seedFrom(b.props);
+        }
+        void seedFrom(List<DefProp> ps) {
+            Map<DefProp, Comparable<?>> m = new LinkedHashMap<DefProp, Comparable<?>>();
+            for (int i = 0; i < ps.size(); i++) m.put(ps.get(i), ps.get(i).firstValue());
+            this.defState = new DefState(m);
+        }
+        protected void createBlockStateDefinition(DefBuilder26 b) {}
+        public final DefState defaultBlockState() { return defState; }
+        protected final void registerDefaultState(DefState s) { this.defState = s; this.registerCalls++; }
+        public DefState getStateForPlacement(FakePlaceContext ctx) { return defState; }
+        protected FakeVoxelShape getShape(DefState s, FakeBlockGetter g, FakeBlockPos p, FakeCollisionContext c) { return null; }
+        protected FakeVoxelShape getCollisionShape(DefState s, FakeBlockGetter g, FakeBlockPos p, FakeCollisionContext c) { return null; }
+        protected boolean hasAnalogOutputSignal(DefState s) { return false; }
+        protected int getAnalogOutputSignal(DefState s, FakeLevel l, FakeBlockPos p, FakeDirection d) { return 0; }
+        protected FakeFluidState getFluidState(DefState s) { return FakeFluidState.EMPTY; }
+        protected FakeInteractionResult useItemOn(FakeItemStack i, DefState s, FakeLevel l, FakeBlockPos p, FakePlayer pl, FakeInteractionHand h, FakeBlockHitResult hr) { return FakeInteractionResult.PASS; }
+        protected FakeInteractionResult useWithoutItem(DefState s, FakeLevel l, FakeBlockPos p, FakePlayer pl, FakeBlockHitResult hr) { return FakeInteractionResult.PASS; }
+        public void setPlacedBy(FakeLevel l, FakeBlockPos p, DefState s, FakeLivingEntity e, FakeItemStack i) {}
+        protected void affectNeighborsAfterRemoval(DefState s, FakeServerLevel l, FakeBlockPos p, boolean m) {}
+    }
+
+    public static class DefProp121 {
+        public final String name;
+        private final String[] names;
+        private final Comparable<?>[] values;
+        private final boolean parseEnabled;
+        public DefProp121(String name, String[] names, Comparable<?>[] values, boolean parseEnabled) {
+            this.name = name; this.names = names; this.values = values; this.parseEnabled = parseEnabled;
+        }
+        Comparable<?> firstValue() { return values[0]; }
+        public Optional<Comparable<?>> parseVal(String s) {
+            if (!parseEnabled || s == null) return Optional.empty();
+            for (int i = 0; i < names.length; i++) {
+                if (names[i].equals(s)) return Optional.<Comparable<?>>of(values[i]);
+            }
+            return Optional.empty();
+        }
+    }
+
+    public static final class DefNoParseProp121 {
+        public final String name;
+        private final Comparable<?> initial;
+        public DefNoParseProp121(String name, Comparable<?> initial) { this.name = name; this.initial = initial; }
+        Comparable<?> firstValue() { return initial; }
+    }
+
+    public static final class DefBuilder121 {
+        final List<DefProp121> props = new ArrayList<DefProp121>();
+        public DefBuilder121 a(DefProp121... arr) {
+            for (int i = 0; i < arr.length; i++) props.add(arr[i]);
+            return this;
+        }
+    }
+
+    public static final class DefState121 {
+        private final Map<Object, Comparable<?>> values;
+        DefState121(Map<Object, Comparable<?>> values) { this.values = values; }
+        public boolean hasP(Object p) { return values.containsKey(p); }
+        public Object setP(Object p, Comparable<?> v) {
+            if (!values.containsKey(p)) throw new IllegalArgumentException("missing prop");
+            Comparable<?> cur = values.get(p);
+            if (cur == v || (cur != null && cur.equals(v))) return this;
+            Map<Object, Comparable<?>> next = new LinkedHashMap<Object, Comparable<?>>(values);
+            next.put(p, v);
+            return new DefState121(next);
+        }
+        Object firstProp() { return values.isEmpty() ? null : values.keySet().iterator().next(); }
+        Object get(String name) {
+            for (Map.Entry<Object, Comparable<?>> e : values.entrySet()) {
+                Object k = e.getKey();
+                if ((k instanceof DefProp121 && ((DefProp121) k).name.equals(name))
+                        || (k instanceof DefNoParseProp121 && ((DefNoParseProp121) k).name.equals(name))) {
+                    return e.getValue();
+                }
+            }
+            return null;
+        }
+    }
+
+    public static class DefBlock121 {
+        private DefState121 defState;
+        public int registerCalls;
+        @SuppressWarnings("this-escape")
+        public DefBlock121(FakeBlockProps props) {
+            DefBuilder121 b = new DefBuilder121();
+            a(b);
+            seedFrom(b.props);
+        }
+        void seedFrom(List<?> ps) {
+            Map<Object, Comparable<?>> m = new LinkedHashMap<Object, Comparable<?>>();
+            for (int i = 0; i < ps.size(); i++) {
+                Object p = ps.get(i);
+                Comparable<?> v = (p instanceof DefProp121)
+                        ? ((DefProp121) p).firstValue()
+                        : ((DefNoParseProp121) p).firstValue();
+                m.put(p, v);
+            }
+            this.defState = new DefState121(m);
+        }
+        protected void a(DefBuilder121 b) {}
+        public final DefState121 getDef() { return defState; }
+        public float putDef() { return 1.0f; } // overload mirroring 1.21.1 Block.getFriction() vs registerDefaultState(BlockState)
+        protected final void putDef(DefState121 s) { this.defState = s; this.registerCalls++; }
+        public DefState121 a(FakePlaceContext ctx) { return defState; }
+        protected FakeVoxelShape a(DefState121 s, FakeBlockGetter g, FakeBlockPos p, FakeCollisionContext c) { return null; }
+        protected FakeVoxelShape b(DefState121 s, FakeBlockGetter g, FakeBlockPos p, FakeCollisionContext c) { return null; }
+        protected boolean c_(DefState121 s) { return false; }
+        protected int a(DefState121 s, FakeLevel l, FakeBlockPos p) { return 0; }
+        protected FakeFluidState b_(DefState121 s) { return FakeFluidState.EMPTY; }
+        protected FakeItemInteractionResult a(FakeItemStack i, DefState121 s, FakeLevel l, FakeBlockPos p, FakePlayer pl, FakeInteractionHand h, FakeBlockHitResult hr) { return FakeItemInteractionResult.PASS; }
+        protected FakeInteractionResult a(DefState121 s, FakeLevel l, FakeBlockPos p, FakePlayer pl, FakeBlockHitResult hr) { return FakeInteractionResult.PASS; }
+        public void a(FakeLevel l, FakeBlockPos p, DefState121 s, FakeLivingEntity e, FakeItemStack i) {}
+        protected void a(DefState121 s, FakeLevel l, FakeBlockPos p, DefState121 ns, boolean m) {}
     }
 
     // -----------------------------------------------------------------------

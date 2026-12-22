@@ -17,6 +17,7 @@ import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -24,6 +25,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -135,6 +137,10 @@ public final class ProxyBlockFactory {
 
     // Runtime state (thread-safe; reset via resetRuntimeStateForTest).
     private static final ThreadLocal<Integer> PENDING_DEF_ID = new ThreadLocal<Integer>();
+    private static final ThreadLocal<BoundStateProps> PENDING_INIT_PROPS =
+            new ThreadLocal<BoundStateProps>();
+    private static final ConcurrentHashMap<Integer, SymbolTable> SYMBOLS_BY_VERSION =
+            new ConcurrentHashMap<Integer, SymbolTable>();
     private static final ConcurrentHashMap<Integer, BlockStateSpec> BLOCK_STATES =
             new ConcurrentHashMap<Integer, BlockStateSpec>();
     private static final ConcurrentHashMap<Integer, Boolean> ANALOG_SIGNALS =
@@ -145,11 +151,22 @@ public final class ProxyBlockFactory {
     private static final Map<Class<?>, ConcurrentHashMap<String, Object>> NO_OCCLUSION_METHOD_CACHE =
             new WeakHashMap<Class<?>, ConcurrentHashMap<String, Object>>();
     private static final String MOJANG_BLOCK = "net/minecraft/world/level/block/Block";
+    private static final String MOJANG_BLOCK_STATE =
+            "net/minecraft/world/level/block/state/BlockState";
+    private static final String MOJANG_STATE_HOLDER =
+            "net/minecraft/world/level/block/state/StateHolder";
+    private static final String MOJANG_PROPERTY =
+            "net/minecraft/world/level/block/state/properties/Property";
+    private static final String MOJANG_DIRECTION = "net/minecraft/core/Direction";
+    private static final String MOJANG_DIRECTION_AXIS = "net/minecraft/core/Direction$Axis";
     private static final String MOJANG_ITEM_BLOCK_RENDER_TYPES =
             "net/minecraft/client/renderer/ItemBlockRenderTypes";
     private static final String MOJANG_RENDER_TYPE = "net/minecraft/client/renderer/RenderType";
     private static final String MOJANG_CHUNK_SECTION_LAYER =
             "net/minecraft/client/renderer/chunk/ChunkSectionLayer";
+    private static final String[] AXIS_NAMES = { "x", "y", "z" };
+    private static final String[] DIR6_NAMES = { "down", "up", "north", "south", "west", "east" };
+    private static final String[] DIR4_NAMES = { "north", "south", "west", "east" };
 
     private static final String[] NON_OCCLUDING_ID_TOKENS = {
         "disk_drive", "cable", "importer", "exporter", "external_storage",
@@ -510,18 +527,23 @@ public final class ProxyBlockFactory {
         // Assign declared marrowDefId before super.<init> (valid in JVMS 4.10.1.9.putfield on
         // uninitializedThis for fields of the current class) so vanilla Block.<init> calling
         // createBlockStateDefinition sees the real defId without requiring beginBlockInit().
+        // After super.<init> builds stateDefinition and seeds defaultBlockState with
+        // StateDefinition.any(), apply declared property defaults via registerDefaultState.
         CodeBuilder8 ctor = cw.method(ClassWriter8.ACC_PUBLIC, "<init>", "(" + propD + "I)V");
         ctor.aload(0).iload(2).putfield(self, FIELD_DEF_ID, "I")
                 .aload(0).aload(1).iload(2);
-        if (s.mNoOcclusion != null) {
-            ctor.ldcString(s.mNoOcclusion);
-        } else {
-            ctor.aconstNull();
-        }
+        pushStringOrNull(ctor, s.mNoOcclusion);
         ctor.invokestatic(INTERNAL_FACTORY, "applyNoOcclusion",
                         "(Ljava/lang/Object;ILjava/lang/String;)Ljava/lang/Object;")
                 .checkcast(s.blockProperties)
                 .invokespecial(s.block, "<init>", "(" + propD + ")V")
+                .aload(0).iload(2).iconst(tag);
+        pushStringOrNull(ctor, s.mDefaultBlockState);
+        pushStringOrNull(ctor, s.mRegisterDefaultState);
+        pushStringOrNull(ctor, s.mHasProperty);
+        pushStringOrNull(ctor, s.mSetValue);
+        ctor.invokestatic(INTERNAL_FACTORY, "applyDefaultBlockState",
+                        "(Ljava/lang/Object;IILjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V")
                 .vreturn().finish();
 
         // protected void createBlockStateDefinition(StateDefinition$Builder)
@@ -1097,11 +1119,26 @@ public final class ProxyBlockFactory {
      */
     public static void beginBlockInit(int defId) {
         PENDING_DEF_ID.set(Integer.valueOf(defId));
+        PENDING_INIT_PROPS.remove();
     }
 
     /** Clears the thread-local pending {@code defId} after {@code Block.<init>} completes. */
     public static void endBlockInit() {
         PENDING_DEF_ID.remove();
+        PENDING_INIT_PROPS.remove();
+    }
+
+    /**
+     * Installs or clears the {@link SymbolTable} used for runtime default-state binding on
+     * {@code mcCode} (populated automatically by {@link BlockSymbols#forVersion}).
+     */
+    public static void setSymbols(int mcCode, SymbolTable symbols) {
+        Integer key = Integer.valueOf(mcCode);
+        if (symbols == null) {
+            SYMBOLS_BY_VERSION.remove(key);
+        } else {
+            SYMBOLS_BY_VERSION.put(key, symbols);
+        }
     }
 
     /** Registers dynamic block-state metadata for {@code spec.defId}. */
@@ -1785,6 +1822,8 @@ public final class ProxyBlockFactory {
     /** Clears all mutable registries and callbacks (intended for unit tests). */
     public static void resetRuntimeStateForTest() {
         PENDING_DEF_ID.remove();
+        PENDING_INIT_PROPS.remove();
+        SYMBOLS_BY_VERSION.clear();
         BLOCK_STATES.clear();
         ANALOG_SIGNALS.clear();
         CUSTOM_LOADER_BLOCKS.clear();
@@ -1922,10 +1961,13 @@ public final class ProxyBlockFactory {
             return;
         }
         ClassLoader cl = builder.getClass().getClassLoader();
+        List<StatePropDef> boundDefs = new ArrayList<StatePropDef>(allDefs.size());
         List<Object> props = new ArrayList<Object>(allDefs.size());
         for (int i = 0; i < allDefs.size(); i++) {
-            Object p = resolveRuntimeProperty(allDefs.get(i), cl, tag);
+            StatePropDef def = allDefs.get(i);
+            Object p = resolveRuntimeProperty(def, cl, tag);
             if (p != null) {
+                boundDefs.add(def);
                 props.add(p);
             }
         }
@@ -1933,7 +1975,68 @@ public final class ProxyBlockFactory {
             MarrowBridge.initBlockState(builder, tag);
             return;
         }
+        if (block != null) {
+            PENDING_INIT_PROPS.set(new BoundStateProps(block, boundDefs, props));
+        }
         addPropertiesToBuilder(builder, props, tag);
+    }
+
+    /**
+     * Trampoline invoked by generated modern proxy block constructors immediately after
+     * {@code super(props)}. Applies every declared {@link StatePropDef#defaultVal} (including
+     * builtin {@code STATE_*} defaults such as {@code axis=y}, {@code facing=north}, and
+     * {@code false} for boolean flags) and calls the mapped {@code Block.registerDefaultState}
+     * when the resulting state differs from {@code defaultBlockState()}.
+     */
+    public static void applyDefaultBlockState(
+            Object block,
+            int defId,
+            int tag,
+            String defaultStateMethod,
+            String registerDefaultStateMethod,
+            String hasPropertyMethod,
+            String setValueMethod) {
+        BoundStateProps pending = takePendingInitProps(block);
+        if (block == null || tag == MC_1_7_10) {
+            return;
+        }
+        if (isNullOrEmpty(defaultStateMethod) || isNullOrEmpty(registerDefaultStateMethod)
+                || isNullOrEmpty(setValueMethod)) {
+            return;
+        }
+        applyDefaultBlockStateInternal(
+                block, defId, tag, resolveSymbolsForTag(tag), pending,
+                defaultStateMethod, registerDefaultStateMethod, hasPropertyMethod, setValueMethod);
+    }
+
+    /**
+     * Applies declared {@link StatePropDef#defaultVal} defaults to {@code block} using only
+     * {@link SymbolTable}-resolved Mojang symbols (no hardcoded obfuscated names).
+     *
+     * @return {@code true} if {@code registerDefaultState} was called with an updated state
+     */
+    public static boolean applyDefaultBlockState(Object block, int defId, int mcVersion, SymbolTable syms) {
+        BoundStateProps pending = takePendingInitProps(block);
+        if (block == null || mcVersion == MC_1_7_10) {
+            return false;
+        }
+        SymbolTable useSyms = syms != null ? syms : resolveSymbolsForTag(mcVersion);
+        if (useSyms == null) {
+            return false;
+        }
+        String mDef = symMethod(useSyms, MOJANG_BLOCK, "defaultBlockState",
+                "()L" + MOJANG_BLOCK_STATE + ";", null);
+        String mReg = symMethod(useSyms, MOJANG_BLOCK, "registerDefaultState",
+                "(L" + MOJANG_BLOCK_STATE + ";)V", null);
+        String mHas = symMethod(useSyms, MOJANG_STATE_HOLDER, "hasProperty",
+                "(L" + MOJANG_PROPERTY + ";)Z", null);
+        String mSet = symMethod(useSyms, MOJANG_STATE_HOLDER, "setValue",
+                "(L" + MOJANG_PROPERTY + ";Ljava/lang/Comparable;)Ljava/lang/Object;", null);
+        if (isNullOrEmpty(mDef) || isNullOrEmpty(mReg) || isNullOrEmpty(mSet)) {
+            return false;
+        }
+        return applyDefaultBlockStateInternal(
+                block, defId, mcVersion, useSyms, pending, mDef, mReg, mHas, mSet);
     }
 
     /** Trampoline invoked by {@code ProxyBlock.getStateForPlacement}. */
@@ -2578,6 +2681,586 @@ public final class ProxyBlockFactory {
         } catch (ReflectiveOperationException e) {
             logWarn("addPropertiesToBuilder", e);
         }
+    }
+
+    private static void pushStringOrNull(CodeBuilder8 cb, String value) {
+        if (value != null) {
+            cb.ldcString(value);
+        } else {
+            cb.aconstNull();
+        }
+    }
+
+    private static boolean isNullOrEmpty(String s) {
+        return s == null || s.isEmpty();
+    }
+
+    private static final class BoundStateProps {
+        final WeakReference<Object> blockRef;
+        final List<StatePropDef> defs;
+        final List<Object> props;
+
+        BoundStateProps(Object block, List<StatePropDef> defs, List<Object> props) {
+            this.blockRef = new WeakReference<Object>(block);
+            this.defs = defs;
+            this.props = props;
+        }
+    }
+
+    private static BoundStateProps takePendingInitProps(Object block) {
+        BoundStateProps pending = PENDING_INIT_PROPS.get();
+        if (pending == null) {
+            return null;
+        }
+        Object owner = pending.blockRef.get();
+        if (owner == null || owner == block) {
+            PENDING_INIT_PROPS.remove();
+        }
+        return owner == block ? pending : null;
+    }
+
+    private static SymbolTable resolveSymbolsForTag(int tag) {
+        SymbolTable installed = SYMBOLS_BY_VERSION.get(Integer.valueOf(tag));
+        if (installed != null) {
+            return installed;
+        }
+        return tag >= SymbolTable.IDENTITY_MIN_MC_CODE ? SymbolTable.identity(tag) : null;
+    }
+
+    private static boolean applyDefaultBlockStateInternal(
+            Object block,
+            int defId,
+            int tag,
+            SymbolTable syms,
+            BoundStateProps pending,
+            String defaultStateMethod,
+            String registerDefaultStateMethod,
+            String hasPropertyMethod,
+            String setValueMethod) {
+        Integer pendingDef = PENDING_DEF_ID.get();
+        int resolvedDef = pendingDef != null ? pendingDef.intValue() : defId;
+        List<StatePropDef> defs;
+        List<Object> props;
+        if (pending != null) {
+            defs = pending.defs;
+            props = pending.props;
+        } else {
+            BlockStateSpec spec = BLOCK_STATES.get(Integer.valueOf(resolvedDef));
+            if (spec == null) {
+                return false;
+            }
+            List<StatePropDef> allDefs = collectEffectiveStateProps(spec);
+            if (allDefs.isEmpty()) {
+                return false;
+            }
+            ClassLoader cl = block.getClass().getClassLoader();
+            defs = new ArrayList<StatePropDef>(allDefs.size());
+            props = new ArrayList<Object>(allDefs.size());
+            for (int i = 0; i < allDefs.size(); i++) {
+                StatePropDef d = allDefs.get(i);
+                Object p = resolveRuntimeProperty(d, cl, tag);
+                if (p != null) {
+                    defs.add(d);
+                    props.add(p);
+                }
+            }
+        }
+        if (defs.isEmpty()) {
+            return false;
+        }
+        Class<?> blockCls = block.getClass();
+        Method mDefault = findNoArgNonVoidMethod(blockCls, defaultStateMethod);
+        if (mDefault == null) {
+            return false;
+        }
+        Object initial;
+        try {
+            ensureAccessible(mDefault, mDefault.getModifiers(), mDefault.getDeclaringClass());
+            initial = mDefault.invoke(block);
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            logWarn("applyDefaultBlockState.defaultBlockState", e);
+            return false;
+        }
+        if (initial == null) {
+            return false;
+        }
+        Class<?> stateCls = initial.getClass();
+        Method mRegister = findSingleArgVoidMethod(blockCls, registerDefaultStateMethod, stateCls);
+        if (mRegister == null) {
+            return false;
+        }
+        ClassLoader cl = stateCls.getClassLoader();
+        if (cl == null) {
+            cl = blockCls.getClassLoader();
+        }
+        Class<?> propertyBaseClass = resolveOptionalClass(syms, MOJANG_PROPERTY, cl);
+        Method mHasProp = isNullOrEmpty(hasPropertyMethod)
+                ? null
+                : findPropertyPredicateMethod(stateCls, hasPropertyMethod, propertyBaseClass);
+        Method mSetVal = findSetValueMethod(stateCls, setValueMethod, propertyBaseClass);
+        if (mSetVal == null) {
+            return false;
+        }
+        try {
+            ensureAccessible(mRegister, mRegister.getModifiers(), mRegister.getDeclaringClass());
+            ensureAccessible(mSetVal, mSetVal.getModifiers(), mSetVal.getDeclaringClass());
+            if (mHasProp != null) {
+                ensureAccessible(mHasProp, mHasProp.getModifiers(), mHasProp.getDeclaringClass());
+            }
+        } catch (RuntimeException e) {
+            logWarn("applyDefaultBlockState.access", e);
+            return false;
+        }
+        Class<?> stateParam = mRegister.getParameterTypes()[0];
+        Class<?> hasPropParam = mHasProp != null ? mHasProp.getParameterTypes()[0] : null;
+        Class<?> propParam = mSetVal.getParameterTypes()[0];
+        Class<?> valParam = mSetVal.getParameterTypes()[1];
+        Object current = initial;
+        boolean changed = false;
+        int n = Math.min(defs.size(), props.size());
+        for (int i = 0; i < n; i++) {
+            StatePropDef def = defs.get(i);
+            Object prop = props.get(i);
+            if (def == null || prop == null || !propParam.isInstance(prop)) {
+                continue;
+            }
+            if (mHasProp != null) {
+                if (!hasPropParam.isInstance(prop)) {
+                    continue;
+                }
+                try {
+                    if (!Boolean.TRUE.equals(mHasProp.invoke(current, prop))) {
+                        continue;
+                    }
+                } catch (ReflectiveOperationException e) {
+                    logWarn("applyDefaultBlockState.hasProperty(" + def.propertyName + ")", e);
+                    continue;
+                }
+            }
+            Object val = resolveDefaultValue(def, prop, propertyBaseClass, syms, cl);
+            if (val == null || !valParam.isInstance(val)) {
+                continue;
+            }
+            try {
+                Object next = mSetVal.invoke(current, prop, val);
+                if (next != null && stateParam.isInstance(next) && next != current) {
+                    current = next;
+                    changed = true;
+                }
+            } catch (ReflectiveOperationException e) {
+                logWarn("applyDefaultBlockState.setValue(" + def.propertyName + ")", e);
+            }
+        }
+        if (!changed) {
+            return false;
+        }
+        try {
+            mRegister.invoke(block, current);
+            return true;
+        } catch (ReflectiveOperationException e) {
+            logWarn("applyDefaultBlockState.registerDefaultState", e);
+            return false;
+        }
+    }
+
+    /** Returns the canonical serialized default string for {@code def}, or {@code null} if invalid. */
+    static String resolveDefaultSerializedName(StatePropDef def) {
+        if (def == null || def.defaultVal < 0) {
+            return null;
+        }
+        int idx = def.defaultVal;
+        if (def.kind == PROP_BOOL) {
+            if (idx < def.enumValues.length) {
+                String raw = def.enumValues[idx];
+                if ("true".equalsIgnoreCase(raw)) {
+                    return "true";
+                }
+                if ("false".equalsIgnoreCase(raw)) {
+                    return "false";
+                }
+            }
+            return idx != 0 ? "true" : "false";
+        }
+        if (def.kind == PROP_INT) {
+            int count = Math.max(1, def.valueCount);
+            if (idx >= count) {
+                return null;
+            }
+            return Integer.toString(def.minVal + idx);
+        }
+        if (def.kind == PROP_ENUM) {
+            return idx < def.enumValues.length ? def.enumValues[idx] : null;
+        }
+        if (def.kind == PROP_AXIS) {
+            if (idx < def.enumValues.length) {
+                return def.enumValues[idx].toLowerCase(Locale.ROOT);
+            }
+            return idx < AXIS_NAMES.length ? AXIS_NAMES[idx] : null;
+        }
+        if (def.kind == PROP_DIR) {
+            if (idx < def.enumValues.length) {
+                return def.enumValues[idx].toLowerCase(Locale.ROOT);
+            }
+            String[] table = def.valueCount <= 4 ? DIR4_NAMES : DIR6_NAMES;
+            return idx < table.length ? table[idx] : null;
+        }
+        return null;
+    }
+
+    private static Object resolveDefaultValue(
+            StatePropDef def,
+            Object prop,
+            Class<?> propertyBaseClass,
+            SymbolTable syms,
+            ClassLoader cl) {
+        String serialized = resolveDefaultSerializedName(def);
+        if (isNullOrEmpty(serialized)) {
+            return null;
+        }
+        Method parseMethod = resolvePropertyParseMethod(prop.getClass(), propertyBaseClass, syms);
+        if (parseMethod != null) {
+            try {
+                ensureAccessible(parseMethod, parseMethod.getModifiers(), parseMethod.getDeclaringClass());
+                Object parsed = parseMethod.invoke(prop, serialized);
+                if (parsed instanceof Optional<?>) {
+                    Optional<?> opt = (Optional<?>) parsed;
+                    return opt.isPresent() ? opt.get() : null;
+                }
+            } catch (ReflectiveOperationException | RuntimeException e) {
+                logWarn("resolveDefaultValue(" + def.propertyName + ")", e);
+            }
+        }
+        if (def.kind == PROP_BOOL) {
+            return Boolean.valueOf("true".equals(serialized));
+        }
+        if (def.kind == PROP_INT) {
+            return Integer.valueOf(def.minVal + def.defaultVal);
+        }
+        if (def.kind == PROP_AXIS) {
+            return readMappedEnumConstant(syms, cl, MOJANG_DIRECTION_AXIS, serialized.toUpperCase(Locale.ROOT));
+        }
+        if (def.kind == PROP_DIR) {
+            return readMappedEnumConstant(syms, cl, MOJANG_DIRECTION, serialized.toUpperCase(Locale.ROOT));
+        }
+        if (def.kind == PROP_ENUM) {
+            return resolveEnumConstantByProperty(prop, propertyBaseClass, syms, serialized, def.defaultVal);
+        }
+        return null;
+    }
+
+    private static Method resolvePropertyParseMethod(
+            Class<?> propCls, Class<?> propertyBaseClass, SymbolTable syms) {
+        String mapped = syms != null
+                ? symMethod(syms, MOJANG_PROPERTY, "getValue", "(Ljava/lang/String;)Ljava/util/Optional;", null)
+                : null;
+        Class<?> searchBase = (propertyBaseClass != null && propertyBaseClass.isAssignableFrom(propCls))
+                ? propertyBaseClass
+                : propCls;
+        if (!isNullOrEmpty(mapped)) {
+            Method m = findOptionalStringMethodByName(searchBase, mapped);
+            if (m != null) {
+                return m;
+            }
+        }
+        if (propertyBaseClass != null && propertyBaseClass.isAssignableFrom(propCls)) {
+            Method unique = findUniqueOptionalStringMethod(propertyBaseClass);
+            if (unique != null) {
+                return unique;
+            }
+        }
+        Method byMojang = findOptionalStringMethodByName(propCls, "getValue");
+        if (byMojang != null) {
+            return byMojang;
+        }
+        return findUniqueOptionalStringMethod(propCls);
+    }
+
+    private static Method findOptionalStringMethodByName(Class<?> cls, String name) {
+        Class<?> c = cls;
+        while (c != null && c != Object.class) {
+            Method[] methods = c.getDeclaredMethods();
+            for (int i = 0; i < methods.length; i++) {
+                Method m = methods[i];
+                if (!Modifier.isStatic(m.getModifiers())
+                        && Modifier.isPublic(m.getModifiers())
+                        && !m.isBridge()
+                        && !m.isSynthetic()
+                        && m.getName().equals(name)
+                        && m.getReturnType() == Optional.class) {
+                    Class<?>[] pt = m.getParameterTypes();
+                    if (pt.length == 1 && pt[0] == String.class) {
+                        return m;
+                    }
+                }
+            }
+            c = c.getSuperclass();
+        }
+        return null;
+    }
+
+    private static Method findUniqueOptionalStringMethod(Class<?> cls) {
+        Method found = null;
+        Method[] methods = cls.getDeclaredMethods();
+        for (int i = 0; i < methods.length; i++) {
+            Method m = methods[i];
+            if (!Modifier.isStatic(m.getModifiers())
+                    && Modifier.isPublic(m.getModifiers())
+                    && !m.isBridge()
+                    && !m.isSynthetic()
+                    && m.getReturnType() == Optional.class) {
+                Class<?>[] pt = m.getParameterTypes();
+                if (pt.length == 1 && pt[0] == String.class) {
+                    if (found != null) {
+                        return null;
+                    }
+                    found = m;
+                }
+            }
+        }
+        return found;
+    }
+
+    private static Object resolveEnumConstantByProperty(
+            Object prop, Class<?> propertyBaseClass, SymbolTable syms, String serialized, int index) {
+        Class<?> searchBase = (propertyBaseClass != null && propertyBaseClass.isAssignableFrom(prop.getClass()))
+                ? propertyBaseClass
+                : prop.getClass();
+        String mapped = syms != null
+                ? symMethod(syms, MOJANG_PROPERTY, "getValueClass", "()Ljava/lang/Class;", null)
+                : null;
+        Method mCls = !isNullOrEmpty(mapped) ? findNoArgNonVoidMethod(searchBase, mapped) : null;
+        if (mCls == null || mCls.getReturnType() != Class.class) {
+            mCls = findUniqueNoArgPublicMethod(searchBase, Class.class, "getClass");
+        }
+        if (mCls == null) {
+            return resolveEnumFromPossibleValues(prop, searchBase, serialized, index);
+        }
+        try {
+            ensureAccessible(mCls, mCls.getModifiers(), mCls.getDeclaringClass());
+            Object raw = mCls.invoke(prop);
+            if (raw instanceof Class<?> && ((Class<?>) raw).isEnum()) {
+                Class<?> enumCls = (Class<?>) raw;
+                Object exact = enumValueOf(enumCls, sanitizeEnumConst(serialized, index));
+                if (exact != null) {
+                    return exact;
+                }
+                Object upper = enumValueOf(enumCls, serialized.toUpperCase(Locale.ROOT));
+                if (upper != null) {
+                    return upper;
+                }
+            }
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            logWarn("resolveEnumConstantByProperty", e);
+        }
+        return resolveEnumFromPossibleValues(prop, searchBase, serialized, index);
+    }
+
+    private static Object resolveEnumFromPossibleValues(
+            Object prop, Class<?> searchBase, String serialized, int index) {
+        Method mVals = findUniqueNoArgPublicMethod(searchBase, Collection.class, null);
+        if (mVals == null) {
+            return null;
+        }
+        try {
+            ensureAccessible(mVals, mVals.getModifiers(), mVals.getDeclaringClass());
+            Object raw = mVals.invoke(prop);
+            if (!(raw instanceof Collection<?>)) {
+                return null;
+            }
+            String sanitized = sanitizeEnumConst(serialized, index);
+            for (Object item : (Collection<?>) raw) {
+                if (item instanceof Enum<?>) {
+                    String en = ((Enum<?>) item).name();
+                    if (en.equals(sanitized) || en.equalsIgnoreCase(serialized)) {
+                        return item;
+                    }
+                } else if (item != null && serialized.equalsIgnoreCase(item.toString())) {
+                    return item;
+                }
+            }
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            logWarn("resolveEnumFromPossibleValues", e);
+        }
+        return null;
+    }
+
+    private static Method findUniqueNoArgPublicMethod(Class<?> cls, Class<?> returnBase, String excludeName) {
+        Method found = null;
+        Method[] methods = cls.getDeclaredMethods();
+        for (int i = 0; i < methods.length; i++) {
+            Method m = methods[i];
+            if (!Modifier.isStatic(m.getModifiers())
+                    && Modifier.isPublic(m.getModifiers())
+                    && !m.isBridge()
+                    && !m.isSynthetic()
+                    && m.getParameterTypes().length == 0
+                    && returnBase.isAssignableFrom(m.getReturnType())
+                    && (excludeName == null || !excludeName.equals(m.getName()))) {
+                if (found != null) {
+                    return null;
+                }
+                found = m;
+            }
+        }
+        return found;
+    }
+
+    private static Object readMappedEnumConstant(
+            SymbolTable syms, ClassLoader cl, String mojangClass, String constName) {
+        Class<?> cls = resolveOptionalClass(syms, mojangClass, cl);
+        if (cls == null) {
+            return null;
+        }
+        if (syms != null) {
+            SymbolTable.Entry fe = syms.findField(mojangClass, constName);
+            if (fe != null && !fe.name().isEmpty()) {
+                Field f = findStaticField(cls, fe.name());
+                if (f != null) {
+                    try {
+                        ensureAccessible(f, f.getModifiers(), f.getDeclaringClass());
+                        Object val = f.get(null);
+                        if (val != null) {
+                            return val;
+                        }
+                    } catch (ReflectiveOperationException | RuntimeException e) {
+                        logWarn("readMappedEnumConstant(" + constName + ")", e);
+                    }
+                }
+            }
+        }
+        return cls.isEnum() ? enumValueOf(cls, constName) : null;
+    }
+
+    private static Object enumValueOf(Class<?> enumCls, String name) {
+        Object[] constants = enumCls.getEnumConstants();
+        if (constants == null || name == null) {
+            return null;
+        }
+        for (int i = 0; i < constants.length; i++) {
+            if (constants[i] instanceof Enum<?> && name.equals(((Enum<?>) constants[i]).name())) {
+                return constants[i];
+            }
+        }
+        return null;
+    }
+
+    private static Class<?> resolveOptionalClass(SymbolTable syms, String mojang, ClassLoader cl) {
+        if (syms == null || isNullOrEmpty(mojang) || cl == null) {
+            return null;
+        }
+        String internal = syms.findClass(mojang);
+        if (isNullOrEmpty(internal)) {
+            return null;
+        }
+        try {
+            return Class.forName(internal.replace('/', '.'), false, cl);
+        } catch (ClassNotFoundException | LinkageError | SecurityException e) {
+            return null;
+        }
+    }
+
+    private static Method findNoArgNonVoidMethod(Class<?> cls, String name) {
+        Class<?> c = cls;
+        while (c != null && c != Object.class) {
+            Method[] methods = c.getDeclaredMethods();
+            for (int i = 0; i < methods.length; i++) {
+                Method m = methods[i];
+                if (!Modifier.isStatic(m.getModifiers())
+                        && !m.isBridge()
+                        && !m.isSynthetic()
+                        && m.getName().equals(name)
+                        && m.getParameterTypes().length == 0
+                        && m.getReturnType() != void.class) {
+                    return m;
+                }
+            }
+            c = c.getSuperclass();
+        }
+        return null;
+    }
+
+    private static Method findSingleArgVoidMethod(Class<?> cls, String name, Class<?> argCls) {
+        Class<?> c = cls;
+        while (c != null && c != Object.class) {
+            Method[] methods = c.getDeclaredMethods();
+            for (int i = 0; i < methods.length; i++) {
+                Method m = methods[i];
+                if (!Modifier.isStatic(m.getModifiers())
+                        && !m.isBridge()
+                        && !m.isSynthetic()
+                        && m.getName().equals(name)
+                        && m.getReturnType() == void.class) {
+                    Class<?>[] pt = m.getParameterTypes();
+                    if (pt.length == 1 && pt[0].isAssignableFrom(argCls)) {
+                        return m;
+                    }
+                }
+            }
+            c = c.getSuperclass();
+        }
+        return null;
+    }
+
+    private static Method findPropertyPredicateMethod(Class<?> cls, String name, Class<?> propertyBaseClass) {
+        Method fallback = null;
+        Class<?> c = cls;
+        while (c != null && c != Object.class) {
+            Method[] methods = c.getDeclaredMethods();
+            for (int i = 0; i < methods.length; i++) {
+                Method m = methods[i];
+                if (!Modifier.isStatic(m.getModifiers())
+                        && !m.isBridge()
+                        && !m.isSynthetic()
+                        && m.getName().equals(name)
+                        && m.getReturnType() == boolean.class) {
+                    Class<?>[] pt = m.getParameterTypes();
+                    if (pt.length == 1) {
+                        if (propertyBaseClass != null
+                                && (pt[0].isAssignableFrom(propertyBaseClass)
+                                        || propertyBaseClass.isAssignableFrom(pt[0]))) {
+                            return m;
+                        }
+                        if (fallback == null) {
+                            fallback = m;
+                        }
+                    }
+                }
+            }
+            c = c.getSuperclass();
+        }
+        return fallback;
+    }
+
+    private static Method findSetValueMethod(Class<?> cls, String name, Class<?> propertyBaseClass) {
+        Method fallback = null;
+        Class<?> c = cls;
+        while (c != null && c != Object.class) {
+            Method[] methods = c.getDeclaredMethods();
+            for (int i = 0; i < methods.length; i++) {
+                Method m = methods[i];
+                if (!Modifier.isStatic(m.getModifiers())
+                        && !m.isBridge()
+                        && !m.isSynthetic()
+                        && m.getName().equals(name)
+                        && m.getReturnType() != void.class) {
+                    Class<?>[] pt = m.getParameterTypes();
+                    if (pt.length == 2
+                            && (pt[1] == Comparable.class || pt[1] == Object.class
+                                    || Comparable.class.isAssignableFrom(pt[1]))) {
+                        if (propertyBaseClass != null
+                                && (pt[0].isAssignableFrom(propertyBaseClass)
+                                        || propertyBaseClass.isAssignableFrom(pt[0]))) {
+                            return m;
+                        }
+                        if (fallback == null) {
+                            fallback = m;
+                        }
+                    }
+                }
+            }
+            c = c.getSuperclass();
+        }
+        return fallback;
     }
 
     private static Object applyVanillaPlacement(Object baseState, Object ctx, int sb, int tag) {
@@ -3512,6 +4195,10 @@ public final class ProxyBlockFactory {
         public final String mOnRemove;
         public final String mStateGetBlock;
         public final String mNoOcclusion;
+        public final String mDefaultBlockState;
+        public final String mRegisterDefaultState;
+        public final String mHasProperty;
+        public final String mSetValue;
 
         // 1.7.10 method names
         public final String mOpaque17;
@@ -3588,6 +4275,10 @@ public final class ProxyBlockFactory {
             this.mOnRemove = b.mOnRemove;
             this.mStateGetBlock = b.mStateGetBlock;
             this.mNoOcclusion = b.mNoOcclusion;
+            this.mDefaultBlockState = b.mDefaultBlockState;
+            this.mRegisterDefaultState = b.mRegisterDefaultState;
+            this.mHasProperty = b.mHasProperty;
+            this.mSetValue = b.mSetValue;
             this.mOpaque17 = b.mOpaque17;
             this.mNormal17 = b.mNormal17;
             this.mRenderPass17 = b.mRenderPass17;
@@ -3619,6 +4310,9 @@ public final class ProxyBlockFactory {
 
         /** Resolves default verified symbols for {@code mcCode}, overlaid by {@code st} when non-null. */
         public static BlockSymbols forVersion(int mcCode, SymbolTable st) {
+            if (st != null) {
+                setSymbols(mcCode, st);
+            }
             Builder b = new Builder();
             if (mcCode == MC_1_7_10) {
                 b.block = symClass(st, "net/minecraft/block/Block", "aji");
@@ -3764,6 +4458,18 @@ public final class ProxyBlockFactory {
             b.mNoOcclusion = symMethod(st, mBh + "$Properties", "noOcclusion",
                     "()L" + mBh + "$Properties;",
                     is121 ? null : "noOcclusion");
+            b.mDefaultBlockState = symMethod(st, mBlk, "defaultBlockState",
+                    "()L" + MOJANG_BLOCK_STATE + ";",
+                    is121 ? null : "defaultBlockState");
+            b.mRegisterDefaultState = symMethod(st, mBlk, "registerDefaultState",
+                    "(L" + MOJANG_BLOCK_STATE + ";)V",
+                    is121 ? null : "registerDefaultState");
+            b.mHasProperty = symMethod(st, MOJANG_STATE_HOLDER, "hasProperty",
+                    "(L" + MOJANG_PROPERTY + ";)Z",
+                    is121 ? null : "hasProperty");
+            b.mSetValue = symMethod(st, MOJANG_STATE_HOLDER, "setValue",
+                    "(L" + MOJANG_PROPERTY + ";Ljava/lang/Comparable;)Ljava/lang/Object;",
+                    is121 ? null : "setValue");
             return new BlockSymbols(b);
         }
 
@@ -3788,6 +4494,8 @@ public final class ProxyBlockFactory {
             b.mUseItemOn = mUseItemOn; b.mUseWithoutItem = mUseWithoutItem;
             b.mSetPlacedBy = mSetPlacedBy; b.mOnRemove = mOnRemove; b.mStateGetBlock = mStateGetBlock;
             b.mNoOcclusion = mNoOcclusion;
+            b.mDefaultBlockState = mDefaultBlockState; b.mRegisterDefaultState = mRegisterDefaultState;
+            b.mHasProperty = mHasProperty; b.mSetValue = mSetValue;
             b.mOpaque17 = mOpaque17; b.mNormal17 = mNormal17; b.mRenderPass17 = mRenderPass17;
             b.mCreateTile17 = mCreateTile17; b.mOnBlockPlaced17 = mOnBlockPlaced17;
             b.mSetBounds17 = mSetBounds17; b.mGetCollision17 = mGetCollision17;
@@ -3812,6 +4520,7 @@ public final class ProxyBlockFactory {
             String mCreateStateDef, mGetStateForPlacement, mGetShape, mGetCollisionShape;
             String mGetContainer, mHasAnalogOutput, mGetAnalogOutput, mGetFluidState;
             String mUseItemOn, mUseWithoutItem, mSetPlacedBy, mOnRemove, mStateGetBlock, mNoOcclusion;
+            String mDefaultBlockState, mRegisterDefaultState, mHasProperty, mSetValue;
             String mOpaque17, mNormal17, mRenderPass17, mCreateTile17, mOnBlockPlaced17;
             String mSetBounds17, mGetCollision17, mOnActivated17, mOnAdded17, mBreakBlock17;
             String mTileUpdate17, mSidedSlots17, mSidedCanInsert17, mSidedCanExtract17;
@@ -3864,6 +4573,10 @@ public final class ProxyBlockFactory {
             public Builder mOnRemove(String v) { this.mOnRemove = v; return this; }
             public Builder mStateGetBlock(String v) { this.mStateGetBlock = v; return this; }
             public Builder mNoOcclusion(String v) { this.mNoOcclusion = v; return this; }
+            public Builder mDefaultBlockState(String v) { this.mDefaultBlockState = v; return this; }
+            public Builder mRegisterDefaultState(String v) { this.mRegisterDefaultState = v; return this; }
+            public Builder mHasProperty(String v) { this.mHasProperty = v; return this; }
+            public Builder mSetValue(String v) { this.mSetValue = v; return this; }
 
             public BlockSymbols build() {
                 return new BlockSymbols(this);
