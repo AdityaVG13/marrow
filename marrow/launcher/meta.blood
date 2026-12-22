@@ -1,0 +1,864 @@
+namespace launcher
+
+// Standalone vanilla PrismLauncher / Mojang metadata parser (`std.json.Cursor`)
+// and JVM command-line builder. Never emits Forge, NeoForge, Fabric, Quilt,
+// Mixin, ASM, or LWJGL3ify flags.
+
+priv const MAX_LIBRARIES: u64 = 16384u64
+priv const MAX_RULES_PER_LIB: u64 = 256u64
+priv const MAX_REQUIRES: u64 = 256u64
+
+/// Resolved standalone vanilla Minecraft launch metadata and relative library paths.
+pub struct LaunchPlan {
+    /// Minecraft version string (for example `"1.21.1"` or `"26.1.2"`).
+    pub mc_version: str,
+    /// Fully qualified vanilla main class (for example `"net.minecraft.client.main.Main"`).
+    pub main_class: str,
+    /// Mojang asset index identifier (for example `"17"` or `"30"`).
+    pub asset_index: str,
+    /// Required or suggested LWJGL 3 version from `requires` (empty if absent).
+    pub lwjgl_version: str,
+    /// Deduplicated Maven-relative library JAR paths under `<prism_root>/libraries/`.
+    pub classpath_rel: Vec<str>,
+    /// Deduplicated Maven-relative native JAR paths matching the target OS and architecture.
+    pub native_jars_rel: Vec<str>,
+    /// Maven-relative path to the vanilla Minecraft client JAR (`mainJar`).
+    pub client_jar_rel: str,
+}
+
+priv struct ParsedDownloads {
+    pub artifact_path: str,
+    pub classifier_path: str,
+    pub has_classifier_entry: bool,
+}
+
+priv fn j_kind(c: std.json.Cursor) -> std.json.Kind fails { LauncherError } {
+    try { c.kind()? } catch { std.json.Bad { .. } => fail .InvalidJson }
+}
+
+priv fn j_str(c: std.json.Cursor) -> str fails { LauncherError } {
+    let k: std.json.Kind = j_kind(c)?
+    if !(k is .Str) {
+        fail .InvalidType
+    }
+    try { c.as_str()? } catch { std.json.Bad { .. } => fail .InvalidJson }
+}
+
+priv fn j_next_field(mut c: std.json.Cursor) -> Option<std.json.Field> fails { LauncherError } {
+    try { c.next_field()? } catch { std.json.Bad { .. } => fail .InvalidJson }
+}
+
+priv fn j_next_elem(mut c: std.json.Cursor) -> Option<std.json.Cursor> fails { LauncherError } {
+    try { c.next_elem()? } catch { std.json.Bad { .. } => fail .InvalidJson }
+}
+
+priv fn vec_contains_str(xs: [str], needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if bytes_eq(xs[i], needle) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn push_unique_str(mut xs: Vec<str>, val: str) {
+    if !vec_contains_str(xs.view_of(), val) {
+        xs.push(val.clone())
+    }
+}
+
+priv fn validate_rel_artifact_path(path: str) fails { LauncherError } {
+    let raw: [u8] = path
+    if raw.len() == 0u64 || raw[raw.len() - 1u64] == '/' || !zip.is_safe_rel_path(raw) {
+        fail .InvalidCoordinate
+    }
+}
+
+priv fn eval_rules_array(c: std.json.Cursor, os: OsKind, arch: ArchKind) -> bool fails { LauncherError } {
+    let k: std.json.Kind = j_kind(c)?
+    if !(k is .Array) {
+        fail .InvalidType
+    }
+    let it: std.json.Cursor = c
+    let count: u64 = 0u64
+    let allowed: bool = false
+    loop {
+        let e_opt: Option<std.json.Cursor> = j_next_elem(mut it)?
+        match e_opt {
+            .None => break,
+            .Some(rc) => {
+                count += 1u64
+                if count > MAX_RULES_PER_LIB {
+                    fail .InvalidJson
+                }
+                let rk: std.json.Kind = j_kind(rc)?
+                if !(rk is .Object) {
+                    fail .InvalidType
+                }
+                let action: str = ""
+                let os_name: str = ""
+                let os_arch: str = ""
+                let has_os_version: bool = false
+                let has_features: bool = false
+                let fit: std.json.Cursor = rc
+                loop {
+                    let f_opt: Option<std.json.Field> = j_next_field(mut fit)?
+                    match f_opt {
+                        .None => break,
+                        .Some(f) => {
+                            if f.key_eq("action") {
+                                action = j_str(f.value)?
+                            } else if f.key_eq("os") {
+                                let ok: std.json.Kind = j_kind(f.value)?
+                                if !(ok is .Object) {
+                                    fail .InvalidType
+                                }
+                                let oit: std.json.Cursor = f.value
+                                loop {
+                                    let of_opt: Option<std.json.Field> = j_next_field(mut oit)?
+                                    match of_opt {
+                                        .None => break,
+                                        .Some(of) => {
+                                            if of.key_eq("name") {
+                                                os_name = j_str(of.value)?
+                                            } else if of.key_eq("arch") {
+                                                os_arch = j_str(of.value)?
+                                            } else if of.key_eq("version") {
+                                                let _v: str = j_str(of.value)?
+                                                has_os_version = true
+                                            }
+                                        },
+                                    }
+                                }
+                            } else if f.key_eq("features") {
+                                has_features = true
+                            }
+                        },
+                    }
+                }
+                if !has_features && !has_os_version {
+                    let is_allow: bool = bytes_eq(action, "allow")
+                    let is_disallow: bool = bytes_eq(action, "disallow")
+                    if is_allow || is_disallow {
+                        if rule_matches(os, arch, os_name, os_arch) {
+                            allowed = is_allow
+                        }
+                    }
+                }
+            },
+        }
+    }
+    if count == 0u64 {
+        return true
+    }
+    allowed
+}
+
+priv fn expand_arch_placeholder(tpl: str) -> str {
+    let raw: [u8] = tpl
+    let needle: [u8] = r"${arch}"
+    let n: u64 = raw.len()
+    let nn: u64 = needle.len()
+    if n < nn {
+        return tpl.clone()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        if i + nn <= n && bytes_eq(raw[i..i + nn], needle) {
+            out.push_str("64")
+            i += nn
+        } else {
+            out.push_byte(raw[i])
+            i += 1u64
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn parse_natives_classifier(c: std.json.Cursor, os: OsKind) -> str fails { LauncherError } {
+    let k: std.json.Kind = j_kind(c)?
+    if !(k is .Object) {
+        fail .InvalidType
+    }
+    let chosen: str = ""
+    let it: std.json.Cursor = c
+    loop {
+        let f_opt: Option<std.json.Field> = j_next_field(mut it)?
+        match f_opt {
+            .None => break,
+            .Some(f) => {
+                let matches: bool = match os {
+                    .Windows => f.key_eq("windows"),
+                    .Macos => f.key_eq("osx") || f.key_eq("macos"),
+                    .Linux => f.key_eq("linux"),
+                }
+                if matches {
+                    let tpl: str = j_str(f.value)?
+                    chosen = expand_arch_placeholder(tpl)
+                }
+            },
+        }
+    }
+    chosen
+}
+
+priv fn parse_artifact_path(c: std.json.Cursor) -> str fails { LauncherError } {
+    let k: std.json.Kind = j_kind(c)?
+    if !(k is .Object) {
+        fail .InvalidType
+    }
+    let path: str = ""
+    let it: std.json.Cursor = c
+    loop {
+        let f_opt: Option<std.json.Field> = j_next_field(mut it)?
+        match f_opt {
+            .None => break,
+            .Some(f) => {
+                if f.key_eq("path") {
+                    path = j_str(f.value)?
+                }
+            },
+        }
+    }
+    path
+}
+
+priv fn parse_downloads(c: std.json.Cursor, want_classifier: str) -> ParsedDownloads fails { LauncherError } {
+    let k: std.json.Kind = j_kind(c)?
+    if !(k is .Object) {
+        fail .InvalidType
+    }
+    let artifact_path: str = ""
+    let classifier_path: str = ""
+    let has_classifier_entry: bool = false
+    let it: std.json.Cursor = c
+    loop {
+        let f_opt: Option<std.json.Field> = j_next_field(mut it)?
+        match f_opt {
+            .None => break,
+            .Some(f) => {
+                if f.key_eq("artifact") {
+                    artifact_path = parse_artifact_path(f.value)?
+                } else if f.key_eq("classifiers") && want_classifier.len() > 0u64 {
+                    let ck: std.json.Kind = j_kind(f.value)?
+                    if !(ck is .Object) {
+                        fail .InvalidType
+                    }
+                    let cit: std.json.Cursor = f.value
+                    loop {
+                        let cf_opt: Option<std.json.Field> = j_next_field(mut cit)?
+                        match cf_opt {
+                            .None => break,
+                            .Some(cf) => {
+                                if cf.key_eq(want_classifier) {
+                                    has_classifier_entry = true
+                                    classifier_path = parse_artifact_path(cf.value)?
+                                }
+                            },
+                        }
+                    }
+                }
+            },
+        }
+    }
+    ParsedDownloads {
+        artifact_path: move artifact_path,
+        classifier_path: move classifier_path,
+        has_classifier_entry: has_classifier_entry,
+    }
+}
+
+priv fn append_classifier_to_coord(name: str, classifier: str) -> str {
+    let raw: [u8] = name
+    let n: u64 = raw.len()
+    let at_pos: u64 = n
+    let i: u64 = 0u64
+    while i < n {
+        if raw[i] == '@' {
+            at_pos = i
+            break
+        }
+        i += 1u64
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 1u64 + classifier.len())
+    out.push_bytes(raw[0u64..at_pos])
+    out.push_byte(':')
+    out.push_str(classifier)
+    if at_pos < n {
+        out.push_bytes(raw[at_pos..n])
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn parse_main_jar(c: std.json.Cursor) -> str fails { LauncherError } {
+    let k: std.json.Kind = j_kind(c)?
+    if !(k is .Object) {
+        fail .InvalidType
+    }
+    let name: str = ""
+    let artifact_path: str = ""
+    let it: std.json.Cursor = c
+    loop {
+        let f_opt: Option<std.json.Field> = j_next_field(mut it)?
+        match f_opt {
+            .None => break,
+            .Some(f) => {
+                if f.key_eq("name") {
+                    name = j_str(f.value)?
+                } else if f.key_eq("downloads") {
+                    let dl: ParsedDownloads = parse_downloads(f.value, "")?
+                    artifact_path = move dl.artifact_path
+                }
+            },
+        }
+    }
+    if artifact_path.len() > 0u64 {
+        validate_rel_artifact_path(artifact_path)?
+        return artifact_path
+    }
+    if name.len() == 0u64 {
+        return ""
+    }
+    let rel: str = maven_to_rel_path(name)
+    if rel.len() == 0u64 {
+        fail .InvalidCoordinate
+    }
+    validate_rel_artifact_path(rel)?
+    rel
+}
+
+priv fn parse_requires_lwjgl(c: std.json.Cursor) -> str fails { LauncherError } {
+    let k: std.json.Kind = j_kind(c)?
+    if !(k is .Array) {
+        fail .InvalidType
+    }
+    let lwjgl3_ver: str = ""
+    let lwjgl_fallback: str = ""
+    let it: std.json.Cursor = c
+    let count: u64 = 0u64
+    loop {
+        let e_opt: Option<std.json.Cursor> = j_next_elem(mut it)?
+        match e_opt {
+            .None => break,
+            .Some(ec) => {
+                count += 1u64
+                if count > MAX_REQUIRES {
+                    fail .InvalidJson
+                }
+                let ek: std.json.Kind = j_kind(ec)?
+                if !(ek is .Object) {
+                    fail .InvalidType
+                }
+                let uid: str = ""
+                let equals_v: str = ""
+                let suggests_v: str = ""
+                let fit: std.json.Cursor = ec
+                loop {
+                    let f_opt: Option<std.json.Field> = j_next_field(mut fit)?
+                    match f_opt {
+                        .None => break,
+                        .Some(f) => {
+                            if f.key_eq("uid") {
+                                uid = j_str(f.value)?
+                            } else if f.key_eq("equals") {
+                                equals_v = j_str(f.value)?
+                            } else if f.key_eq("suggests") {
+                                suggests_v = j_str(f.value)?
+                            }
+                        },
+                    }
+                }
+                let ver: str = if equals_v.len() > 0u64 { move equals_v } else { move suggests_v }
+                if ver.len() > 0u64 {
+                    if bytes_eq(uid, "org.lwjgl3") {
+                        lwjgl3_ver = move ver
+                    } else if bytes_eq(uid, "org.lwjgl") && lwjgl_fallback.len() == 0u64 {
+                        lwjgl_fallback = move ver
+                    }
+                }
+            },
+        }
+    }
+    if lwjgl3_ver.len() > 0u64 { lwjgl3_ver } else { lwjgl_fallback }
+}
+
+priv fn parse_libraries(
+    c: std.json.Cursor,
+    os: OsKind,
+    arch: ArchKind,
+    mut plan: LaunchPlan,
+) fails { LauncherError } {
+    let k: std.json.Kind = j_kind(c)?
+    if !(k is .Array) {
+        fail .InvalidType
+    }
+    let it: std.json.Cursor = c
+    let count: u64 = 0u64
+    loop {
+        let e_opt: Option<std.json.Cursor> = j_next_elem(mut it)?
+        match e_opt {
+            .None => break,
+            .Some(lc) => {
+                count += 1u64
+                if count > MAX_LIBRARIES {
+                    fail .InvalidJson
+                }
+                let lk: std.json.Kind = j_kind(lc)?
+                if !(lk is .Object) {
+                    fail .InvalidType
+                }
+
+                // Pass 1: read name, rules, and optional natives classifier map.
+                let name: str = ""
+                let allowed: bool = true
+                let has_natives: bool = false
+                let nat_cls: str = ""
+                let has_downloads: bool = false
+                let fit1: std.json.Cursor = lc
+                loop {
+                    let f_opt: Option<std.json.Field> = j_next_field(mut fit1)?
+                    match f_opt {
+                        .None => break,
+                        .Some(f) => {
+                            if f.key_eq("name") {
+                                name = j_str(f.value)?
+                            } else if f.key_eq("rules") {
+                                allowed = eval_rules_array(f.value, os, arch)?
+                            } else if f.key_eq("natives") {
+                                has_natives = true
+                                nat_cls = parse_natives_classifier(f.value, os)?
+                            } else if f.key_eq("downloads") {
+                                has_downloads = true
+                            }
+                        },
+                    }
+                }
+
+                if !allowed {
+                    continue
+                }
+
+                // Pass 2: parse downloads with `nat_cls` already resolved regardless of field order.
+                let dl: ParsedDownloads = ParsedDownloads {
+                    artifact_path: "",
+                    classifier_path: "",
+                    has_classifier_entry: false,
+                }
+                if has_downloads {
+                    let fit2: std.json.Cursor = lc
+                    loop {
+                        let f_opt: Option<std.json.Field> = j_next_field(mut fit2)?
+                        match f_opt {
+                            .None => break,
+                            .Some(f) => {
+                                if f.key_eq("downloads") {
+                                    dl = parse_downloads(f.value, nat_cls)?
+                                    break
+                                }
+                            },
+                        }
+                    }
+                }
+
+                let is_classifier_only: bool = has_natives && dl.artifact_path.len() == 0u64
+                let rel: str = if dl.artifact_path.len() > 0u64 {
+                    validate_rel_artifact_path(dl.artifact_path)?
+                    dl.artifact_path.clone()
+                } else if !is_classifier_only && name.len() > 0u64 {
+                    let derived: str = maven_to_rel_path(name)
+                    if derived.len() == 0u64 {
+                        fail .InvalidCoordinate
+                    }
+                    validate_rel_artifact_path(derived)?
+                    move derived
+                } else {
+                    ""
+                }
+
+                if rel.len() > 0u64 {
+                    let cm_rel: NativeMatch = classify_native_bytes(rel, os, arch)
+                    let cm_name: NativeMatch = if name.len() > 0u64 {
+                        classify_native_bytes(name, os, arch)
+                    } else {
+                        .None
+                    }
+                    let is_wrong: bool = (cm_rel is .WrongTarget) || (cm_name is .WrongTarget)
+                    let is_match: bool = !is_wrong && ((cm_rel is .MatchTarget) || (cm_name is .MatchTarget))
+                    if !is_wrong {
+                        push_unique_str(mut plan.classpath_rel, rel)
+                        if is_match {
+                            push_unique_str(mut plan.native_jars_rel, rel)
+                        }
+                    }
+                }
+
+                if nat_cls.len() > 0u64 {
+                    let cls_rel: str = if dl.classifier_path.len() > 0u64 {
+                        validate_rel_artifact_path(dl.classifier_path)?
+                        dl.classifier_path.clone()
+                    } else if name.len() > 0u64 && (dl.has_classifier_entry || !has_downloads) {
+                        let coord_cls: str = append_classifier_to_coord(name, nat_cls)
+                        let derived_cls: str = maven_to_rel_path(coord_cls)
+                        if derived_cls.len() == 0u64 {
+                            fail .InvalidCoordinate
+                        }
+                        validate_rel_artifact_path(derived_cls)?
+                        move derived_cls
+                    } else {
+                        ""
+                    }
+                    if cls_rel.len() > 0u64 {
+                        let cm_cls: NativeMatch = classify_native_bytes(cls_rel, os, arch)
+                        if !(cm_cls is .WrongTarget) {
+                            push_unique_str(mut plan.classpath_rel, cls_rel)
+                            push_unique_str(mut plan.native_jars_rel, cls_rel)
+                        }
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Parses a standalone vanilla PrismLauncher (`net.minecraft/<ver>.json`) or Mojang
+/// version metadata JSON document for the given `(os, arch)` via `std.json.Cursor`.
+///
+/// Extracts `version` (or Mojang `id`), `mainClass`, `assetIndex.id`, `mainJar`,
+/// filtered `libraries` (evaluating `rules`, `natives`, and native classifier arch tags),
+/// and the `requires` LWJGL version. Fails with `InvalidJson` on syntax or trailing-token
+/// errors, `InvalidType` on wrong JSON kinds, `MissingField` if `mainClass` is absent or
+/// empty, and `InvalidCoordinate` on malformed Maven coordinates or unsafe artifact paths.
+pub fn parse_minecraft_meta(json: str, os: OsKind, arch: ArchKind) -> LaunchPlan fails { LauncherError } {
+    let raw: [u8] = json
+    let root: std.json.Cursor = std.json.Cursor.new(raw)
+    let verify: std.json.Cursor = root
+    try {
+        verify.skip_value()?
+    } catch {
+        std.json.Bad { .. } => fail .InvalidJson,
+    }
+    if !verify.at_end() {
+        fail .InvalidJson
+    }
+    let rk: std.json.Kind = j_kind(root)?
+    if !(rk is .Object) {
+        fail .InvalidType
+    }
+
+    let plan: LaunchPlan = LaunchPlan {
+        mc_version: "",
+        main_class: "",
+        asset_index: "",
+        lwjgl_version: "",
+        classpath_rel: Vec.new<str>(),
+        native_jars_rel: Vec.new<str>(),
+        client_jar_rel: "",
+    }
+    let fallback_id: str = ""
+    let it: std.json.Cursor = root
+    loop {
+        let f_opt: Option<std.json.Field> = j_next_field(mut it)?
+        match f_opt {
+            .None => break,
+            .Some(f) => {
+                if f.key_eq("version") {
+                    plan.mc_version = j_str(f.value)?
+                } else if f.key_eq("id") {
+                    fallback_id = j_str(f.value)?
+                } else if f.key_eq("mainClass") {
+                    plan.main_class = j_str(f.value)?
+                } else if f.key_eq("assetIndex") {
+                    let ak: std.json.Kind = j_kind(f.value)?
+                    if !(ak is .Object) {
+                        fail .InvalidType
+                    }
+                    let ait: std.json.Cursor = f.value
+                    loop {
+                        let af_opt: Option<std.json.Field> = j_next_field(mut ait)?
+                        match af_opt {
+                            .None => break,
+                            .Some(af) => {
+                                if af.key_eq("id") {
+                                    plan.asset_index = j_str(af.value)?
+                                }
+                            },
+                        }
+                    }
+                } else if f.key_eq("mainJar") {
+                    plan.client_jar_rel = parse_main_jar(f.value)?
+                } else if f.key_eq("libraries") {
+                    parse_libraries(f.value, os, arch, mut plan)?
+                } else if f.key_eq("requires") {
+                    plan.lwjgl_version = parse_requires_lwjgl(f.value)?
+                }
+            },
+        }
+    }
+
+    if plan.mc_version.len() == 0u64 {
+        plan.mc_version = move fallback_id
+    }
+    if plan.main_class.len() == 0u64 {
+        fail .MissingField
+    }
+    plan
+}
+
+/// Parses a PrismLauncher LWJGL 3 metadata document (`org.lwjgl3/<ver>.json`) via
+/// `std.json.Cursor` and appends matching platform JARs and native JARs into `plan`.
+///
+/// Deduplicates entries already present in `plan.classpath_rel` and `plan.native_jars_rel`.
+/// Fails with `InvalidJson`, `InvalidType`, `MissingField` (when `libraries` is absent),
+/// or `InvalidCoordinate` on malformed coordinates.
+pub fn parse_lwjgl_meta(
+    json: str,
+    os: OsKind,
+    arch: ArchKind,
+    mut plan: LaunchPlan,
+) fails { LauncherError } {
+    let raw: [u8] = json
+    let root: std.json.Cursor = std.json.Cursor.new(raw)
+    let verify: std.json.Cursor = root
+    try {
+        verify.skip_value()?
+    } catch {
+        std.json.Bad { .. } => fail .InvalidJson,
+    }
+    if !verify.at_end() {
+        fail .InvalidJson
+    }
+    let rk: std.json.Kind = j_kind(root)?
+    if !(rk is .Object) {
+        fail .InvalidType
+    }
+
+    let has_libraries: bool = false
+    let it: std.json.Cursor = root
+    loop {
+        let f_opt: Option<std.json.Field> = j_next_field(mut it)?
+        match f_opt {
+            .None => break,
+            .Some(f) => {
+                if f.key_eq("version") {
+                    let v: str = j_str(f.value)?
+                    if v.len() > 0u64 && plan.lwjgl_version.len() == 0u64 {
+                        plan.lwjgl_version = move v
+                    }
+                } else if f.key_eq("libraries") {
+                    has_libraries = true
+                    parse_libraries(f.value, os, arch, mut plan)?
+                }
+            },
+        }
+    }
+
+    if !has_libraries {
+        fail .MissingField
+    }
+}
+
+priv fn infer_os_from_path(p: str) -> OsKind {
+    let raw: [u8] = p
+    let n: u64 = raw.len()
+    if n >= 2u64 && is_ascii_alpha(raw[0u64]) && raw[1u64] == ':' {
+        return .Windows
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if raw[i] == '\\' {
+            return .Windows
+        }
+        i += 1u64
+    }
+    .Linux
+}
+
+priv fn push_joined_path(mut out: std.bytes.Bytes, base: str, rel_slash: str, sep: u8) {
+    let br: [u8] = base
+    let bn: u64 = br.len()
+    while bn > 0u64 && (br[bn - 1u64] == '/' || br[bn - 1u64] == '\\') {
+        bn -= 1u64
+    }
+    if bn > 0u64 {
+        out.push_bytes(br[0u64..bn])
+    }
+    if rel_slash.len() > 0u64 {
+        out.push_byte(sep)
+        let rr: [u8] = rel_slash
+        let i: u64 = 0u64
+        while i < rr.len() {
+            let b: u8 = rr[i]
+            if b == '/' {
+                out.push_byte(sep)
+            } else {
+                out.push_byte(b)
+            }
+            i += 1u64
+        }
+    }
+}
+
+priv fn join_path_str(base: str, rel_slash: str, sep: u8) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(base.len() + 1u64 + rel_slash.len())
+    push_joined_path(mut out, base, rel_slash, sep)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn prefixed_arg(prefix: str, val: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(prefix.len() + val.len())
+    out.push_str(prefix)
+    out.push_str(val)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn u32_to_str(v: u32) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(10u64)
+    out.push_u64(v.to_u64())
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Builds the standalone vanilla JVM argument vector for a specific target `os` and
+/// optional `--quickPlaySingleplayer` world name.
+///
+/// The returned vector begins with JVM flags (starting with
+/// `--enable-native-access=ALL-UNNAMED`), followed by `-cp <classpath>`,
+/// `plan.main_class`, and vanilla Minecraft client arguments. The `java` executable path
+/// itself is omitted so callers pass it directly as the spawn binary.
+pub fn build_java_argv_for_os(
+    plan: LaunchPlan,
+    os: OsKind,
+    prism_root: str,
+    game_dir: str,
+    agent_jar: str,
+    dll_path: str,
+    clot_path: str,
+    natives_dir: str,
+    headless: bool,
+    width: u32,
+    height: u32,
+    quick_play_singleplayer: Option<str>,
+) -> Vec<str> {
+    let path_sep: u8 = if os is .Windows { '\\' } else { '/' }
+    let cp_sep: u8 = if os is .Windows { ';' } else { ':' }
+    let libs_dir: str = join_path_str(prism_root, "libraries", path_sep)
+    let assets_dir: str = join_path_str(prism_root, "assets", path_sep)
+
+    let argv: Vec<str> = Vec.with_capacity<str>(32u64)
+    argv.push("--enable-native-access=ALL-UNNAMED")
+    if os is .Macos {
+        argv.push("-XstartOnFirstThread")
+    }
+    if agent_jar.len() > 0u64 {
+        argv.push(prefixed_arg("-javaagent:", agent_jar))
+    }
+    argv.push(prefixed_arg("-Djava.library.path=", natives_dir))
+    argv.push(prefixed_arg("-Dorg.lwjgl.librarypath=", natives_dir))
+    if dll_path.len() > 0u64 {
+        argv.push(prefixed_arg("-Dmarrow.dll=", dll_path))
+    }
+    if clot_path.len() > 0u64 {
+        argv.push(prefixed_arg("-Dmarrow.clot=", clot_path))
+    }
+    argv.push(prefixed_arg("-Dmarrow.gamedir=", game_dir))
+    argv.push("-Dmarrow.agent=true")
+    if headless {
+        argv.push("-Dmarrow.headless=true")
+    }
+
+    let cp: std.bytes.Bytes = std.bytes.Bytes.new()
+    let wrote_any: bool = false
+    let client_in_cp: bool = false
+    let i: u64 = 0u64
+    while i < plan.classpath_rel.len() {
+        let entry: str = plan.classpath_rel[i].clone()
+        if plan.client_jar_rel.len() > 0u64 && bytes_eq(entry, plan.client_jar_rel) {
+            client_in_cp = true
+        }
+        if wrote_any {
+            cp.push_byte(cp_sep)
+        }
+        push_joined_path(mut cp, libs_dir, entry, path_sep)
+        wrote_any = true
+        i += 1u64
+    }
+    if plan.client_jar_rel.len() > 0u64 && !client_in_cp {
+        if wrote_any {
+            cp.push_byte(cp_sep)
+        }
+        push_joined_path(mut cp, libs_dir, plan.client_jar_rel, path_sep)
+    }
+
+    argv.push("-cp")
+    argv.push(std.text.from_utf8_lossy(cp.view_of()))
+    argv.push(plan.main_class.clone())
+
+    argv.push("--username")
+    argv.push("Marrow")
+    argv.push("--version")
+    argv.push(plan.mc_version.clone())
+    argv.push("--gameDir")
+    argv.push(game_dir.clone())
+    argv.push("--assetsDir")
+    argv.push(move assets_dir)
+    argv.push("--assetIndex")
+    argv.push(plan.asset_index.clone())
+    argv.push("--accessToken")
+    argv.push("0")
+    argv.push("--uuid")
+    argv.push("00000000-0000-0000-0000-000000000000")
+    argv.push("--userType")
+    argv.push("legacy")
+    argv.push("--width")
+    argv.push(u32_to_str(width))
+    argv.push("--height")
+    argv.push(u32_to_str(height))
+
+    match quick_play_singleplayer {
+        .None => {},
+        .Some(world) => {
+            if world.len() > 0u64 {
+                argv.push("--quickPlaySingleplayer")
+                argv.push(world.clone())
+            }
+        },
+    }
+
+    argv
+}
+
+/// Builds the standalone vanilla JVM argument vector, inferring Windows vs POSIX path
+/// and classpath separators from `prism_root` without `--quickPlaySingleplayer`.
+///
+/// Use `build_java_argv_for_os` to pass an explicit `OsKind` (for example to emit
+/// `-XstartOnFirstThread` on macOS) or an optional `--quickPlaySingleplayer` world name.
+pub fn build_java_argv(
+    plan: LaunchPlan,
+    prism_root: str,
+    game_dir: str,
+    agent_jar: str,
+    dll_path: str,
+    clot_path: str,
+    natives_dir: str,
+    headless: bool,
+    width: u32,
+    height: u32,
+) -> Vec<str> {
+    let os: OsKind = infer_os_from_path(prism_root)
+    build_java_argv_for_os(
+        plan,
+        os,
+        prism_root,
+        game_dir,
+        agent_jar,
+        dll_path,
+        clot_path,
+        natives_dir,
+        headless,
+        width,
+        height,
+        Option<str>.None,
+    )
+}

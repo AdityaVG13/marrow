@@ -1,0 +1,256 @@
+namespace importer
+
+// Pure-Blood, zero-capability (`caps: []`) upstream mod asset importer,
+// license auditor, and `.clot` image compiler for Wave 5 mods
+// (Mekanism, Ender IO, Refined Storage, and JEI).
+
+/// Format and contract version for `marrow/importer`.
+pub const IMPORTER_VERSION: u32 = 1u32
+
+/// Texture name registered in `.clot` `SECT_TEX_ATLAS` for the packed RGBA8 sprite atlas.
+pub const ATLAS_TEX_NAME: str = "atlas/main"
+
+/// Asset path registered in `.clot` `SECT_ASSET_VFS` for the packed sprite manifest JSON.
+pub const ATLAS_MANIFEST_PATH: str = "marrow/atlas_manifest.json"
+
+/// Asset path registered in `.clot` `SECT_ASSET_VFS` for the generated attribution markdown.
+pub const LICENSE_ASSET_PATH: str = "THIRD_PARTY_LICENSES.md"
+
+/// Default pixel padding between extruded sprites in the packed RGBA8 atlas.
+pub const ATLAS_PADDING: u32 = 1u32
+
+/// Default edge-texel extrusion radius (pixels) around each sprite in the packed atlas.
+pub const ATLAS_EXTRUDE: u32 = 1u32
+
+/// Maximum uncompressed size allowed for any single extracted ZIP entry (64 MiB).
+pub const DEFAULT_MAX_ENTRY_BYTES: u64 = 67_108_864u64
+
+/// Maximum allowed `uncompressed / compressed` inflation ratio when reading a ZIP entry.
+pub const DEFAULT_MAX_RATIO: u32 = 100u32
+
+priv const U32_MAX_U64: u64 = 4_294_967_295u64
+priv const MLOC_ENTRY_BYTES: u64 = 24u64
+
+priv fn ascii_lower(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' {
+        c + 32u8
+    } else {
+        c
+    }
+}
+
+priv fn bytes_eq_ascii_ci(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if ascii_lower(a[i]) != ascii_lower(b[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn starts_with_bytes(hay: [u8], prefix: [u8]) -> bool {
+    let pn: u64 = prefix.len()
+    if pn > hay.len() {
+        return false
+    }
+    std.bytes.eq(hay[0u64..pn], prefix)
+}
+
+priv fn ends_with_ascii_ci(hay: [u8], suffix: [u8]) -> bool {
+    let hn: u64 = hay.len()
+    let sn: u64 = suffix.len()
+    if sn > hn {
+        return false
+    }
+    bytes_eq_ascii_ci(hay[hn - sn..hn], suffix)
+}
+
+priv fn starts_with_ascii_ci(hay: [u8], prefix: [u8]) -> bool {
+    let pn: u64 = prefix.len()
+    if pn > hay.len() {
+        return false
+    }
+    bytes_eq_ascii_ci(hay[0u64..pn], prefix)
+}
+
+priv fn contains_bytes(hay: [u8], needle: [u8]) -> bool {
+    let hn: u64 = hay.len()
+    let nn: u64 = needle.len()
+    if nn == 0u64 {
+        return true
+    }
+    if nn > hn {
+        return false
+    }
+    let limit: u64 = hn - nn + 1u64
+    let i: u64 = 0u64
+    while i < limit {
+        if std.bytes.eq(hay[i..i + nn], needle) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn contains_ascii_ci(hay: [u8], needle: [u8]) -> bool {
+    let hn: u64 = hay.len()
+    let nn: u64 = needle.len()
+    if nn == 0u64 {
+        return true
+    }
+    if nn > hn {
+        return false
+    }
+    let limit: u64 = hn - nn + 1u64
+    let i: u64 = 0u64
+    while i < limit {
+        if bytes_eq_ascii_ci(hay[i..i + nn], needle) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn bytes_cmp(a: [u8], b: [u8]) -> i32 {
+    let na: u64 = a.len()
+    let nb: u64 = b.len()
+    let lim: u64 = if na < nb { na } else { nb }
+    let i: u64 = 0u64
+    while i < lim {
+        let ca: u8 = a[i]
+        let cb: u8 = b[i]
+        if ca < cb {
+            return -1i32
+        }
+        if ca > cb {
+            return 1i32
+        }
+        i += 1u64
+    }
+    if na < nb {
+        -1i32
+    } else if na > nb {
+        1i32
+    } else {
+        0i32
+    }
+}
+
+priv fn saturating_u32(v: u64) -> u32 {
+    if v > U32_MAX_U64 {
+        U32_MAX_U64.to_u32()
+    } else {
+        v.to_u32()
+    }
+}
+
+priv fn push_u64_dec(mut out: std.bytes.Bytes, v: u64) {
+    if v == 0u64 {
+        out.push_byte('0')
+        return
+    }
+    let digits: [u8; 20] = [0u8; 20]
+    let len: u64 = 0u64
+    let cur: u64 = v
+    while cur > 0u64 {
+        let rem: u8 = (cur % 10u64).to_u8()
+        digits[len] = '0' + rem
+        len += 1u64
+        cur /= 10u64
+    }
+    let i: u64 = len
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(digits[i])
+    }
+}
+
+priv fn push_uv6(mut out: std.bytes.Bytes, num: u32, den: u32) {
+    if den == 0u32 {
+        out.push_str("0.000000")
+        return
+    }
+    let scaled: u64 = (num.to_u64() * 1_000_000u64) / den.to_u64()
+    let whole: u64 = scaled / 1_000_000u64
+    let frac: u64 = scaled % 1_000_000u64
+    push_u64_dec(mut out, whole)
+    out.push_byte('.')
+    let div: u64 = 100_000u64
+    while div > 0u64 {
+        let d: u8 = ((frac / div) % 10u64).to_u8()
+        out.push_byte('0' + d)
+        div /= 10u64
+    }
+}
+
+priv fn push_json_escaped(mut out: std.bytes.Bytes, raw: [u8]) {
+    let hex: [u8] = "0123456789abcdef"
+    out.push_byte('"')
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = raw[i]
+        if c == '"' {
+            out.push_str("\\\"")
+        } else if c == '\\' {
+            out.push_str("\\\\")
+        } else if c == '\n' {
+            out.push_str("\\n")
+        } else if c == '\r' {
+            out.push_str("\\r")
+        } else if c == '\t' {
+            out.push_str("\\t")
+        } else if c < 0x20u8 {
+            out.push_str("\\u00")
+            out.push_byte(hex[(c >> 4u8).to_u64()])
+            out.push_byte(hex[(c & 0x0Fu8).to_u64()])
+        } else {
+            out.push_byte(c)
+        }
+        i += 1u64
+    }
+    out.push_byte('"')
+}
+
+priv fn bytes_to_str_lossy(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => std.text.from_utf8_lossy(b.view_of()),
+    }
+}
+
+priv fn try_slice_to_str(raw: [u8]) -> Option<str> {
+    try {
+        .Some(std.text.from_utf8_slice(raw)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn concat_two(a: str, b: str) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(a.len() + b.len())
+    buf.push_str(a)
+    buf.push_str(b)
+    bytes_to_str_lossy(buf)
+}
+
+priv fn base_name_slice(path: [u8]) -> [u8] from { path } {
+    let n: u64 = path.len()
+    let i: u64 = n
+    while i > 0u64 {
+        i -= 1u64
+        if path[i] == '/' {
+            return path[i + 1u64..n]
+        }
+    }
+    path[0u64..n]
+}

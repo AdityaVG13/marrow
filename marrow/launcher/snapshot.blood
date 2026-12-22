@@ -1,0 +1,201 @@
+namespace launcher
+
+// Pure-Blood RGBA8 and PNG keyframe snapshot comparator backed by `marrow/image`.
+
+priv const MAX_SAFE_PIXELS: u64 = 0x3FFF_FFFF_FFFF_FFFFu64
+priv const DIFF_AMPLIFY: u32 = 5u32
+
+/// Pixel-level RGBA8 snapshot comparison metrics.
+@derive(Copy, Eq)
+pub struct DiffResult {
+    /// Image width in pixels.
+    pub width: u32,
+    /// Image height in pixels.
+    pub height: u32,
+    /// Mean absolute channel error as a percentage in `[0.0, 100.0]`.
+    pub mae_pct: f64,
+    /// Root-mean-square channel error in raw 8-bit units (`[0.0, 255.0]`).
+    pub rmse: f64,
+    /// Maximum absolute single-channel delta across all pixels (`[0, 255]`).
+    pub max_delta: u8,
+    /// Number of pixels with at least one differing RGBA channel.
+    pub changed_pixels: u64,
+    /// `true` when `mae_pct <= threshold_pct` and both buffers match `w * h * 4` bytes.
+    pub passed: bool,
+}
+
+priv fn abs_diff_u8(x: u8, y: u8) -> u8 {
+    if x >= y { x - y } else { y - x }
+}
+
+/// Compares two tightly packed row-major RGBA8 pixel buffers of size `w * h * 4`.
+///
+/// Computes `mae_pct = (sum(|da|) / (w * h * 4 * 255)) * 100.0`, 8-bit
+/// `rmse = sqrt(sum(da^2) / (w * h * 4))`, `max_delta`, and `changed_pixels`, setting
+/// `passed = mae_pct <= threshold_pct`. If either buffer does not have exact length
+/// `w * h * 4`, returns `mae_pct = 100.0`, `rmse = 255.0`, `max_delta = 255`, and
+/// `passed = false` without trapping. Allocates zero heap memory.
+pub fn compare_rgba8(a: [u8], b: [u8], w: u32, h: u32, threshold_pct: f64) -> DiffResult {
+    let total_pixels: u64 = w.to_u64() * h.to_u64()
+    if total_pixels > MAX_SAFE_PIXELS {
+        return DiffResult {
+            width: w,
+            height: h,
+            mae_pct: 100.0,
+            rmse: 255.0,
+            max_delta: 255u8,
+            changed_pixels: total_pixels,
+            passed: false,
+        }
+    }
+    let expected: u64 = total_pixels * 4u64
+    if a.len() != expected || b.len() != expected {
+        return DiffResult {
+            width: w,
+            height: h,
+            mae_pct: 100.0,
+            rmse: 255.0,
+            max_delta: 255u8,
+            changed_pixels: total_pixels,
+            passed: false,
+        }
+    }
+    if total_pixels == 0u64 {
+        return DiffResult {
+            width: w,
+            height: h,
+            mae_pct: 0.0,
+            rmse: 0.0,
+            max_delta: 0u8,
+            changed_pixels: 0u64,
+            passed: 0.0 <= threshold_pct,
+        }
+    }
+
+    let sum_abs: u64 = 0u64
+    let sum_sq: u64 = 0u64
+    let max_d: u8 = 0u8
+    let changed: u64 = 0u64
+    let off: u64 = 0u64
+    let i: u64 = 0u64
+    while i < total_pixels {
+        let dr: u8 = abs_diff_u8(a[off], b[off])
+        let dg: u8 = abs_diff_u8(a[off + 1u64], b[off + 1u64])
+        let db: u8 = abs_diff_u8(a[off + 2u64], b[off + 2u64])
+        let da: u8 = abs_diff_u8(a[off + 3u64], b[off + 3u64])
+        if (dr | dg | db | da) != 0u8 {
+            changed += 1u64
+            let r64: u64 = dr.to_u64()
+            let g64: u64 = dg.to_u64()
+            let b64: u64 = db.to_u64()
+            let a64: u64 = da.to_u64()
+            sum_abs += r64 + g64 + b64 + a64
+            sum_sq += r64 * r64 + g64 * g64 + b64 * b64 + a64 * a64
+            if dr > max_d { max_d = dr }
+            if dg > max_d { max_d = dg }
+            if db > max_d { max_d = db }
+            if da > max_d { max_d = da }
+        }
+        off += 4u64
+        i += 1u64
+    }
+
+    let channels_f: f64 = expected.to_f64()
+    let mae_pct: f64 = (sum_abs.to_f64() / (channels_f * 255.0)) * 100.0
+    let rmse: f64 = std.f64.sqrt(sum_sq.to_f64() / channels_f)
+    DiffResult {
+        width: w,
+        height: h,
+        mae_pct: mae_pct,
+        rmse: rmse,
+        max_delta: max_d,
+        changed_pixels: changed,
+        passed: mae_pct <= threshold_pct,
+    }
+}
+
+priv fn build_crimson_diff_rgba8(a: [u8], b: [u8], w: u32, h: u32) -> Vec<u8> {
+    let total_pixels: u64 = w.to_u64() * h.to_u64()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total_pixels * 4u64)
+    let off: u64 = 0u64
+    let i: u64 = 0u64
+    while i < total_pixels {
+        let dr: u8 = abs_diff_u8(a[off], b[off])
+        let dg: u8 = abs_diff_u8(a[off + 1u64], b[off + 1u64])
+        let db: u8 = abs_diff_u8(a[off + 2u64], b[off + 2u64])
+        let da: u8 = abs_diff_u8(a[off + 3u64], b[off + 3u64])
+        let dmax: u8 = dr
+        if dg > dmax { dmax = dg }
+        if db > dmax { dmax = db }
+        if da > dmax { dmax = da }
+        if dmax == 0u8 {
+            out.push_byte(0u8)
+            out.push_byte(0u8)
+            out.push_byte(0u8)
+            out.push_byte(255u8)
+        } else {
+            let scaled: u32 = dmax.to_u32() * DIFF_AMPLIFY
+            let mag: u8 = if scaled > 255u32 { 255u8 } else { scaled.to_u8() }
+            let g_ch: u8 = mag / 8u8
+            let b_ch: u8 = mag / 5u8
+            out.push_byte(mag)
+            out.push_byte(g_ch)
+            out.push_byte(b_ch)
+            out.push_byte(255u8)
+        }
+        off += 4u64
+        i += 1u64
+    }
+    out.into_vec()
+}
+
+/// Decodes and compares two PNG images using `image.decode_png_rgba8`.
+///
+/// Fails with `InvalidPng` if either PNG is malformed or `DimensionMismatch` if their
+/// widths or heights differ. When `emit_diff` is `true`, encodes a 5x amplified crimson
+/// RGBA8 diff PNG via `image.encode_png_rgba8` (unchanged pixels are opaque black;
+/// changed pixels have `R = min(255, max_channel_delta * 5)`). Otherwise returns an
+/// empty diff byte vector.
+pub fn compare_pngs(
+    a_png: [u8],
+    b_png: [u8],
+    threshold_pct: f64,
+    emit_diff: bool,
+) -> (DiffResult, Vec<u8>) fails { LauncherError } {
+    let img_a: image.RgbaImage = try {
+        image.decode_png_rgba8(a_png)?
+    } catch {
+        std.Malformed { .. } => fail .InvalidPng,
+    }
+    let img_b: image.RgbaImage = try {
+        image.decode_png_rgba8(b_png)?
+    } catch {
+        std.Malformed { .. } => fail .InvalidPng,
+    }
+    if img_a.width != img_b.width || img_a.height != img_b.height {
+        fail .DimensionMismatch
+    }
+    let diff: DiffResult = compare_rgba8(
+        img_a.pixels.view_of(),
+        img_b.pixels.view_of(),
+        img_a.width,
+        img_a.height,
+        threshold_pct,
+    )
+    if !emit_diff {
+        return (diff, Vec.new<u8>())
+    }
+    let diff_rgba: Vec<u8> = build_crimson_diff_rgba8(
+        img_a.pixels.view_of(),
+        img_b.pixels.view_of(),
+        img_a.width,
+        img_a.height,
+    )
+    let diff_png: Vec<u8> = image.encode_png_rgba8(
+        img_a.width,
+        img_a.height,
+        diff_rgba.view_of(),
+        false,
+    )
+    (diff, move diff_png)
+}

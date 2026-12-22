@@ -1,0 +1,227 @@
+namespace video
+
+// Pure-Blood Tier-1 headless video-recording controller for Marrow (`caps: []`,
+// deps: `wire`, `image`). Provides:
+// - `ring.blood`: `PaceMode`, `RecordCodec`, `RecordConfig`, zero-allocation
+//   16-slot async `PboRing`, drift-free integer `RecordPacer`, `RecordSession`,
+//   and RFC 8259 `encode_status_json` for `GET /record/status`.
+// - `mvid.blood`: deterministic lossless `.mvid` (`MVID1`) frame-stream codec
+//   with pixel-oriented RGBA32 PackBits RLE, IEEE CRC-32 verification, strict
+//   `max_pixels` bomb guards, and `image.RgbaImage` / PNG-sequence interop.
+// - `ffmpeg.blood`: pure `ffmpeg` CLI argument builder for `libx264`,
+//   `h264_nvenc`, `h264_videotoolbox`, `libvpx-vp9`, and `png` output with
+//   leading-dash path rejection.
+
+/// Minimum allowed async PBO pipeline depth in `RecordConfig.pbo_depth`.
+pub const MIN_PBO_DEPTH: u8 = 1u8
+
+/// Maximum allowed async PBO pipeline depth in `RecordConfig.pbo_depth`.
+pub const MAX_PBO_DEPTH: u8 = 16u8
+
+/// Default async PBO pipeline depth (`4` frames in flight).
+pub const DEFAULT_PBO_DEPTH: u8 = 4u8
+
+/// Default recording frame rate (`60` FPS).
+pub const DEFAULT_FPS: u32 = 60u32
+
+/// Maximum supported recording frame rate (`1,000` FPS).
+pub const MAX_FPS: u32 = 1000u32
+
+/// Default constant rate factor (`18`, visually transparent H.264).
+pub const DEFAULT_CRF: u8 = 18u8
+
+/// Maximum constant rate factor accepted by H.264 encoders (`0..=51`).
+pub const MAX_CRF_H264: u8 = 51u8
+
+/// Maximum constant rate factor accepted by VP9 (`0..=63`).
+pub const MAX_CRF_VP9: u8 = 63u8
+
+/// Maximum supported frame width or height in pixels (`16,384`, matching `image`).
+pub const MAX_DIM: u32 = 16384u32
+
+/// Maximum supported total pixels per frame (`64,000,000`, matching `image`).
+pub const MAX_FRAME_PIXELS: u64 = 64_000_000u64
+
+/// Nanoseconds per second (`1,000,000,000`).
+pub const NS_PER_SEC: u64 = 1_000_000_000u64
+
+/// Microseconds per second (`1,000,000`).
+pub const US_PER_SEC: u64 = 1_000_000u64
+
+/// Render capture stage: final composited framebuffer (world + shaders + UI).
+pub const STAGE_FINAL: u8 = 0u8
+
+/// Render capture stage: world pass after post-processing, before 2D UI.
+pub const STAGE_WORLD: u8 = 1u8
+
+/// Render capture stage: 2D UI overlay pass only.
+pub const STAGE_UI: u8 = 2u8
+
+/// Exact byte length of an `.mvid` (`MVID1`) stream header (`32` bytes).
+pub const MVID_HEADER_BYTES: u64 = 32u64
+
+/// Exact byte length of an `.mvid` (`MVID1`) per-frame header (`24` bytes).
+pub const MVID_FRAME_HEADER_BYTES: u64 = 24u64
+
+/// `.mvid` header flag mask when no optional flags are set.
+pub const MVID_FLAG_NONE: u32 = 0u32
+
+/// `.mvid` header flag indicating stored frames are vertically flipped (bottom-up).
+pub const MVID_FLAG_FLIP_Y: u32 = 1u32
+
+/// `.mvid` header flag indicating frames use pixel-oriented RGBA32 PackBits RLE.
+pub const MVID_FLAG_RLE_RGBA8: u32 = 2u32
+
+priv const MVID_KNOWN_FLAGS: u32 = MVID_FLAG_FLIP_Y | MVID_FLAG_RLE_RGBA8
+priv const BYTES_PER_PIXEL: u64 = 4u64
+
+/// Returns the canonical lowercase string label for a capture stage (`STAGE_*`).
+pub fn stage_name(stage: u8) -> str {
+    if stage == STAGE_FINAL {
+        "final"
+    } else if stage == STAGE_WORLD {
+        "world"
+    } else if stage == STAGE_UI {
+        "ui"
+    } else {
+        "unknown"
+    }
+}
+
+/// Parses a capture stage name (`"final"`, `"world"`, or `"ui"`) into its `STAGE_*` code.
+pub fn stage_from_name(name: str) -> Option<u8> {
+    if name == "final" {
+        .Some(STAGE_FINAL)
+    } else if name == "world" {
+        .Some(STAGE_WORLD)
+    } else if name == "ui" {
+        .Some(STAGE_UI)
+    } else {
+        .None
+    }
+}
+
+/// Clamps `depth` to the supported PBO ring range `[MIN_PBO_DEPTH, MAX_PBO_DEPTH]` (`1..=16`).
+pub fn clamp_pbo_depth(depth: u8) -> u8 {
+    if depth < MIN_PBO_DEPTH {
+        MIN_PBO_DEPTH
+    } else if depth > MAX_PBO_DEPTH {
+        MAX_PBO_DEPTH
+    } else {
+        depth
+    }
+}
+
+/// Clamps `fps` to the supported frame-rate range `[1, MAX_FPS]`.
+pub fn clamp_fps(fps: u32) -> u32 {
+    if fps == 0u32 {
+        1u32
+    } else if fps > MAX_FPS {
+        MAX_FPS
+    } else {
+        fps
+    }
+}
+
+/// Computes the deterministic, overflow-free presentation timestamp (in microseconds)
+/// for zero-based `frame_idx` at `fps` frames per second.
+///
+/// Returns `0` when `fps == 0`.
+pub fn frame_pts_us(frame_idx: u64, fps: u32) -> u64 {
+    if fps == 0u32 {
+        return 0u64
+    }
+    let f: u64 = fps.to_u64()
+    let secs: u64 = frame_idx / f
+    let rem: u64 = frame_idx % f
+    secs * US_PER_SEC + (rem * US_PER_SEC) / f
+}
+
+/// Returns `width.to_u64() * height.to_u64()` when both dimensions are non-zero,
+/// within `MAX_DIM`, and their product does not exceed `min(max_pixels, MAX_FRAME_PIXELS)`.
+priv fn checked_frame_pixels(width: u32, height: u32, max_pixels: u64) -> Option<u64> {
+    if width == 0u32 || height == 0u32 || width > MAX_DIM || height > MAX_DIM {
+        return .None
+    }
+    let limit: u64 = if max_pixels < MAX_FRAME_PIXELS { max_pixels } else { MAX_FRAME_PIXELS }
+    let px: u64 = width.to_u64() * height.to_u64()
+    if px > limit {
+        return .None
+    }
+    .Some(px)
+}
+
+priv fn hex_digit_lower(n: u8) -> u8 {
+    let v: u8 = n & 15u8
+    if v < 10u8 { '0' + v } else { 'a' + (v - 10u8) }
+}
+
+priv fn push_dec_u64(mut out: std.bytes.Bytes, v: u64) {
+    if v == 0u64 {
+        out.push_byte('0')
+        return
+    }
+    let digits: [u8; 20] = [0u8; 20]
+    let n: u64 = 0u64
+    let cur: u64 = v
+    while cur > 0u64 {
+        digits[n] = (48u64 + (cur % 10u64)).to_u8()
+        cur /= 10u64
+        n += 1u64
+    }
+    while n > 0u64 {
+        n -= 1u64
+        out.push_byte(digits[n])
+    }
+}
+
+priv fn fmt_u64(v: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(20u64)
+    push_dec_u64(mut out, v)
+    finish_utf8(out)
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let raw: [u8] = s
+    let n: u64 = raw.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = raw[i]
+        if b == 34u8 || b == 92u8 || b < 32u8 {
+            if i > start {
+                out.push_bytes(raw[start..i])
+            }
+            if b == 34u8 {
+                out.push_str("\\\"")
+            } else if b == 92u8 {
+                out.push_str("\\\\")
+            } else if b == 8u8 {
+                out.push_str("\\b")
+            } else if b == 12u8 {
+                out.push_str("\\f")
+            } else if b == 10u8 {
+                out.push_str("\\n")
+            } else if b == 13u8 {
+                out.push_str("\\r")
+            } else if b == 9u8 {
+                out.push_str("\\t")
+            } else {
+                out.push_str("\\u00")
+                out.push_byte(hex_digit_lower(b >> 4u8))
+                out.push_byte(hex_digit_lower(b))
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < n {
+        out.push_bytes(raw[start..n])
+    }
+    out.push_byte('"')
+}
+
+priv fn finish_utf8(b: std.bytes.Bytes) -> str {
+    std.text.from_utf8_lossy(b.view_of())
+}

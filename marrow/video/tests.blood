@@ -1,0 +1,809 @@
+namespace video
+
+// Unit, round-trip, rejection, and `@budget(max_heap_allocs: 0)` tests for `marrow/video`.
+
+priv fn t_has_flag_pair(argv: [str], key: str, val: str) -> bool {
+    let n: u64 = argv.len()
+    let i: u64 = 0u64
+    while i + 1u64 < n {
+        if argv[i] == key && argv[i + 1u64] == val {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn t_has_flag(argv: [str], flag: str) -> bool {
+    for i in 0..argv.len() {
+        if argv[i] == flag {
+            return true
+        }
+    }
+    false
+}
+
+priv fn t_str_contains(hay: str, needle: str) -> bool {
+    let hb: [u8] = hay
+    let nb: [u8] = needle
+    let hn: u64 = hb.len()
+    let nn: u64 = nb.len()
+    if nn == 0u64 {
+        return true
+    }
+    if nn > hn {
+        return false
+    }
+    let limit: u64 = hn - nn + 1u64
+    for i in 0..limit {
+        let ok: bool = true
+        for j in 0..nn {
+            if hb[i + j] != nb[j] {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            return true
+        }
+    }
+    false
+}
+
+priv fn t_make_solid(px: u64, r: u8, g: u8, b: u8, a: u8) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(px * 4u64)
+    for _ in 0..px {
+        out.push_byte(r)
+        out.push_byte(g)
+        out.push_byte(b)
+        out.push_byte(a)
+    }
+    out.into_vec()
+}
+
+priv fn t_make_gradient(w: u64, h: u64) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(w * h * 4u64)
+    for y in 0..h {
+        for x in 0..w {
+            out.push_byte(((x * 7u64) & 255u64).to_u8())
+            out.push_byte(((y * 13u64) & 255u64).to_u8())
+            out.push_byte(((x + y * 3u64) & 255u64).to_u8())
+            out.push_byte(((255u64 - ((x * 5u64 + y) & 255u64)) & 255u64).to_u8())
+        }
+    }
+    out.into_vec()
+}
+
+priv fn t_make_checker(w: u64, h: u64) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(w * h * 4u64)
+    for y in 0..h {
+        for x in 0..w {
+            if ((x + y) & 1u64) == 0u64 {
+                out.push_byte(220u8)
+                out.push_byte(31u8)
+                out.push_byte(58u8)
+                out.push_byte(255u8)
+            } else {
+                out.push_byte(7u8)
+                out.push_byte(7u8)
+                out.push_byte(7u8)
+                out.push_byte(128u8)
+            }
+        }
+    }
+    out.into_vec()
+}
+
+priv fn t_make_mixed(px: u64) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(px * 4u64)
+    let i: u64 = 0u64
+    let phase: u64 = 0u64
+    while i < px {
+        if (phase & 1u64) == 0u64 {
+            // Repeat run spanning boundaries (including > 128 when large).
+            let run: u64 = if phase == 0u64 { 200u64 } else { (phase * 3u64) % 17u64 + 2u64 }
+            let r: u8 = ((phase * 37u64) & 255u64).to_u8()
+            let g: u8 = ((phase * 73u64) & 255u64).to_u8()
+            let b: u8 = ((phase * 19u64) & 255u64).to_u8()
+            let a: u8 = ((phase * 53u64 + 100u64) & 255u64).to_u8()
+            let k: u64 = 0u64
+            while k < run && i < px {
+                out.push_byte(r)
+                out.push_byte(g)
+                out.push_byte(b)
+                out.push_byte(a)
+                k += 1u64
+                i += 1u64
+            }
+        } else {
+            // Distinct literal run.
+            let run: u64 = (phase * 5u64) % 23u64 + 1u64
+            let k: u64 = 0u64
+            while k < run && i < px {
+                out.push_byte(((i * 11u64 + 1u64) & 255u64).to_u8())
+                out.push_byte(((i * 29u64 + 3u64) & 255u64).to_u8())
+                out.push_byte(((i * 43u64 + 7u64) & 255u64).to_u8())
+                out.push_byte(((i * 61u64 + 13u64) & 255u64).to_u8())
+                k += 1u64
+                i += 1u64
+            }
+        }
+        phase += 1u64
+    }
+    out.into_vec()
+}
+
+priv fn t_rle_err(comp: [u8], expected_px: u64, max_px: u64) -> Option<VideoError> {
+    try {
+        let _ok: Vec<u8> = rle_decode_rgba8(comp, expected_px, max_px)?
+        .None
+    } catch {
+        VideoError.Truncated => .Some(VideoError.Truncated),
+        VideoError.BadMagic => .Some(VideoError.BadMagic),
+        VideoError.BadVersion => .Some(VideoError.BadVersion),
+        VideoError.BadDimensions => .Some(VideoError.BadDimensions),
+        VideoError.BadChecksum => .Some(VideoError.BadChecksum),
+        VideoError.FrameTooLarge => .Some(VideoError.FrameTooLarge),
+        VideoError.BadRle => .Some(VideoError.BadRle),
+    }
+}
+
+priv fn t_hdr_err(raw: [u8], max_px: u64) -> Option<VideoError> {
+    try {
+        let _h: MvidHeader = decode_mvid_header(raw, max_px)?
+        .None
+    } catch {
+        VideoError.Truncated => .Some(VideoError.Truncated),
+        VideoError.BadMagic => .Some(VideoError.BadMagic),
+        VideoError.BadVersion => .Some(VideoError.BadVersion),
+        VideoError.BadDimensions => .Some(VideoError.BadDimensions),
+        VideoError.BadChecksum => .Some(VideoError.BadChecksum),
+        VideoError.FrameTooLarge => .Some(VideoError.FrameTooLarge),
+        VideoError.BadRle => .Some(VideoError.BadRle),
+    }
+}
+
+priv fn t_frame_err(raw: [u8], off: u64, expected_px: u64, max_px: u64) -> Option<VideoError> {
+    try {
+        let _f: DecodedMvidFrame = decode_mvid_frame(raw, off, expected_px, max_px)?
+        .None
+    } catch {
+        VideoError.Truncated => .Some(VideoError.Truncated),
+        VideoError.BadMagic => .Some(VideoError.BadMagic),
+        VideoError.BadVersion => .Some(VideoError.BadVersion),
+        VideoError.BadDimensions => .Some(VideoError.BadDimensions),
+        VideoError.BadChecksum => .Some(VideoError.BadChecksum),
+        VideoError.FrameTooLarge => .Some(VideoError.FrameTooLarge),
+        VideoError.BadRle => .Some(VideoError.BadRle),
+    }
+}
+
+priv fn t_stream_err(raw: [u8], max_px: u64, max_frames: u32) -> Option<VideoError> {
+    try {
+        let _s: MvidStream = decode_mvid_stream(raw, max_px, max_frames)?
+        .None
+    } catch {
+        VideoError.Truncated => .Some(VideoError.Truncated),
+        VideoError.BadMagic => .Some(VideoError.BadMagic),
+        VideoError.BadVersion => .Some(VideoError.BadVersion),
+        VideoError.BadDimensions => .Some(VideoError.BadDimensions),
+        VideoError.BadChecksum => .Some(VideoError.BadChecksum),
+        VideoError.FrameTooLarge => .Some(VideoError.FrameTooLarge),
+        VideoError.BadRle => .Some(VideoError.BadRle),
+    }
+}
+
+priv fn t_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+test "pbo ring 4-deep pipeline drains 1000 frames with zero drops" {
+    let ring: PboRing = PboRing.new(4u8)
+    assert ring.depth == 4u8
+    assert ring.fence_latency == 3u8
+    assert ring.in_flight == 0u8
+
+    let next_expected_fence: u64 = 0u64
+    let drained: u64 = 0u64
+
+    // Begin-then-poll loop over 1,000 frames.
+    for f in 0..1000u64 {
+        let .Some(s) = ring.begin_capture(f) else {
+            assert false
+            return
+        }
+        assert s == (f % 4u64).to_u8()
+        assert ring.slot_state(s) == PboSlotState.Pending
+        assert ring.slot_fence_frame(s) == f
+
+        match ring.poll_ready(f) {
+            .Some(ready_slot) => {
+                assert ring.slot_state(ready_slot) == PboSlotState.Ready
+                assert ring.slot_fence_frame(ready_slot) == next_expected_fence
+                // Idempotent before release.
+                assert ring.poll_ready(f) == .Some(ready_slot)
+                ring.release(ready_slot)
+                assert ring.slot_state(ready_slot) == PboSlotState.Free
+                next_expected_fence += 1u64
+                drained += 1u64
+            },
+            .None => {},
+        }
+    }
+
+    assert ring.captured_frames == 1000u64
+    assert ring.dropped_frames == 0u64
+    assert ring.in_flight == 3u8
+    assert drained == 997u64
+
+    // Flush the remaining 3 in-flight slots strictly in FIFO order.
+    while ring.flush_next() is .Some(slot) {
+        assert ring.slot_fence_frame(slot) == next_expected_fence
+        ring.release(slot)
+        next_expected_fence += 1u64
+        drained += 1u64
+    }
+    assert drained == 1000u64
+    assert next_expected_fence == 1000u64
+    assert ring.in_flight == 0u8
+    assert ring.completed_frames == 1000u64
+    assert ring.dropped_frames == 0u64
+}
+
+test "pbo ring poll-then-begin ordering and stall drop count" {
+    // Poll-then-begin also runs 1,000 frames with zero drops.
+    let ring: PboRing = PboRing.new(4u8)
+    for f in 0..1000u64 {
+        if ring.poll_ready(f) is .Some(slot) {
+            ring.release(slot)
+        }
+        assert ring.begin_capture(f) is .Some(_)
+    }
+    assert ring.captured_frames == 1000u64
+    assert ring.dropped_frames == 0u64
+
+    // Stalled 4-deep ring: first 4 succeed, remaining 996 drop.
+    let stalled: PboRing = PboRing.new(4u8)
+    for f in 0..1000u64 {
+        let got: Option<u8> = stalled.begin_capture(f)
+        if f < 4u64 {
+            assert got == .Some(f.to_u8())
+        } else {
+            assert got == .None
+        }
+    }
+    assert stalled.captured_frames == 4u64
+    assert stalled.dropped_frames == 996u64
+    assert stalled.in_flight == 4u8
+    assert stalled.completed_frames == 0u64
+
+    // Partial stall: drain 2 slots mid-stream, resume capturing without extra drops.
+    assert stalled.poll_ready(10u64) == .Some(0u8)
+    stalled.release(0u8)
+    assert stalled.poll_ready(10u64) == .Some(1u8)
+    stalled.release(1u8)
+    assert stalled.in_flight == 2u8
+    assert stalled.begin_capture(1000u64) == .Some(0u8)
+    assert stalled.begin_capture(1001u64) == .Some(1u8)
+    assert stalled.begin_capture(1002u64) == .None
+    assert stalled.captured_frames == 6u64
+    assert stalled.dropped_frames == 997u64
+    assert stalled.completed_frames == 2u64
+
+    // Depth clamping, early mark_ready, and out-of-range release safety.
+    let min_ring: PboRing = PboRing.new(0u8)
+    assert min_ring.depth == 1u8
+    assert min_ring.fence_latency == 0u8
+    assert min_ring.begin_capture(0u64) == .Some(0u8)
+    assert min_ring.poll_ready(0u64) == .Some(0u8)
+    min_ring.release(0u8)
+    min_ring.release(0u8)
+    min_ring.release(99u8)
+    assert min_ring.completed_frames == 1u64
+
+    let max_ring: PboRing = PboRing.new(255u8)
+    assert max_ring.depth == 16u8
+    assert max_ring.begin_capture(5u64) == .Some(0u8)
+    assert max_ring.poll_ready(5u64) == .None
+    assert max_ring.mark_ready(0u8)
+    assert !max_ring.mark_ready(0u8)
+    assert max_ring.poll_ready(5u64) == .Some(0u8)
+}
+
+test "record pacer realtime 60 fps vs 240 hz has zero drift and fixed step always captures" {
+    // 10 full seconds at exact rational 240 Hz -> 2,400 ticks -> exact 600 captures.
+    let pacer: RecordPacer = RecordPacer.new(PaceMode.Realtime, 60u32)
+    let captures: u64 = 0u64
+    for i in 0..2400u64 {
+        let now_ns: u64 = (i * NS_PER_SEC) / 240u64
+        let fire: bool = pacer.should_capture(now_ns)
+        assert fire == (i % 4u64 == 0u64)
+        if fire {
+            captures += 1u64
+        }
+    }
+    assert captures == 600u64
+    assert pacer.emitted_frames == 600u64
+    assert pacer.skipped_intervals == 0u64
+
+    // 1 full second at rounded-integer 240 Hz step (4,166,667 ns) -> exact 60 captures.
+    let p2: RecordPacer = RecordPacer.new(PaceMode.Realtime, 60u32)
+    let c2: u64 = 0u64
+    for i in 0..240u64 {
+        if p2.should_capture(1_000_000u64 + i * 4_166_667u64) {
+            c2 += 1u64
+        }
+    }
+    assert c2 == 60u64
+
+    // Backwards timestamp is ignored; 1-second stall emits once and tallies 59 skips.
+    let p3: RecordPacer = RecordPacer.new(PaceMode.Realtime, 60u32)
+    assert p3.should_capture(1_000_000_000u64)
+    assert !p3.should_capture(500_000_000u64)
+    assert p3.should_capture(2_000_000_000u64)
+    assert p3.emitted_frames == 2u64
+    assert p3.skipped_intervals == 59u64
+    assert !p3.should_capture(2_004_000_000u64)
+
+    // FixedStep captures every single call regardless of timestamp.
+    let fixed: RecordPacer = RecordPacer.new(PaceMode.FixedStep, 30u32)
+    for i in 0..500u64 {
+        assert fixed.should_capture(i)
+    }
+    assert fixed.emitted_frames == 500u64
+    assert fixed.skipped_intervals == 0u64
+
+    // Deterministic overflow-free PTS calculation.
+    assert frame_pts_us(0u64, 60u32) == 0u64
+    assert frame_pts_us(60u64, 60u32) == 1_000_000u64
+    assert frame_pts_us(30u64, 60u32) == 500_000u64
+    assert frame_pts_us(1u64, 0u32) == 0u64
+}
+
+test "record session lifecycle host frame helper and status json" {
+    let idle: RecordSession = RecordSession.idle()
+    assert !idle.is_active()
+    let idle_json: str = encode_status_json(idle)
+    assert t_str_contains(idle_json, "\"recording\":false")
+    assert t_str_contains(idle_json, "\"state\":\"idle\"")
+
+    let cfg: RecordConfig = RecordConfig {
+        width: 1280u32,
+        height: 720u32,
+        fps: 60u32,
+        crf: 20u8,
+        max_frames: 3u64,
+        pbo_depth: 2u8,
+        pace: PaceMode.FixedStep,
+        codec: RecordCodec.MvidRle,
+        flip_y: true,
+        stage: STAGE_WORLD,
+    }
+    let sess: RecordSession = RecordSession.start(cfg, "shots/demo \"1\"\\clip.mvid", 10_000_000u64)
+    assert sess.is_active()
+    assert stage_from_name("world") == .Some(STAGE_WORLD)
+    assert stage_from_name("final") == .Some(STAGE_FINAL)
+    assert stage_from_name("ui") == .Some(STAGE_UI)
+    assert stage_from_name("shadow") == .None
+
+    // Exercise `try_begin_from_host_frame` with a real 4,096-byte wire.HostFrame buffer.
+    let hf: Vec<u8> = Vec.filled<u8>(wire.HOST_FRAME_BYTES, 0u8)
+    wire.put_u64_le(mut hf.view_of_mut(), wire.HF_FRAME_INDEX, 100u64)
+    wire.put_u64_le(mut hf.view_of_mut(), wire.HF_WALL_TIME_NS, 26_000_000u64)
+    assert sess.try_begin_from_host_frame(hf.view_of()) == .Some(0u8)
+
+    // Short slice returns .None cleanly.
+    assert sess.try_begin_from_host_frame(hf[0..16]) == .None
+
+    assert sess.try_begin_frame(101u64, 42_000_000u64) == .Some(1u8)
+    assert sess.poll_ready(101u64) == .Some(0u8)
+    sess.finish_slot(0u8, 4096u64)
+
+    // Third frame hits max_frames == 3 -> automatically transitions to Draining.
+    assert sess.try_begin_frame(102u64, 58_000_000u64) == .Some(0u8)
+    assert sess.state == RecordState.Draining
+    assert sess.try_begin_frame(103u64, 74_000_000u64) == .None
+
+    let json: str = encode_status_json(sess)
+    assert t_str_contains(json, "\"recording\":false")
+    assert t_str_contains(json, "\"state\":\"draining\"")
+    assert t_str_contains(json, "\"width\":1280")
+    assert t_str_contains(json, "\"height\":720")
+    assert t_str_contains(json, "\"codec\":\"mvid_rle\"")
+    assert t_str_contains(json, "\"pace\":\"fixed_step\"")
+    assert t_str_contains(json, "\"stage\":\"world\"")
+    assert t_str_contains(json, "\"captured_frames\":3")
+    assert t_str_contains(json, "\"encoded_frames\":1")
+    assert t_str_contains(json, "\"in_flight\":2")
+    assert t_str_contains(json, "\"bytes_written\":4096")
+    assert t_str_contains(json, "\"out_path\":\"shots/demo \\\"1\\\"\\\\clip.mvid\"")
+    assert t_str_contains(json, "\"elapsed_ms\":64")
+
+    // Drain last two slots -> transitions back to Idle.
+    assert sess.poll_ready(102u64) == .Some(1u8)
+    sess.finish_slot(1u8, 1024u64)
+    assert sess.state == RecordState.Draining
+    assert sess.poll_ready(103u64) == .Some(0u8)
+    sess.finish_slot(0u8, 512u64)
+    assert sess.state == RecordState.Idle
+    assert sess.encoded_frames == 3u64
+    assert sess.bytes_written == 5632u64
+    assert sess.elapsed_ms() == 0u64
+}
+
+test "mvid encode and decode round-trip across solid gradient checkerboard and mixed rgba" {
+    let w: u32 = 32u32
+    let h: u32 = 24u32
+    let px: u64 = 768u64
+
+    let solid: Vec<u8> = t_make_solid(px, 12u8, 34u8, 56u8, 255u8)
+    let grad: Vec<u8> = t_make_gradient(32u64, 24u64)
+    let checker: Vec<u8> = t_make_checker(32u64, 24u64)
+    let mixed: Vec<u8> = t_make_mixed(px)
+
+    // Solid frame compresses dramatically (768 px / 128 = 6 runs * 5 B = 30 B vs 3,072 B).
+    let solid_rle: Vec<u8> = rle_encode_rgba8(solid.view_of())
+    assert solid_rle.len() == 30u64
+    // Even-width checkerboard repeats 2 pixels at each row wrap (23 wraps, 3,027 B < 3,072 B).
+    let checker_rle: Vec<u8> = rle_encode_rgba8(checker.view_of())
+    assert checker_rle.len() < px * 4u64
+    // Strictly alternating gradient has zero adjacent repeats: 6 literal headers + 3,072 B = 3,078 B.
+    let grad_rle: Vec<u8> = rle_encode_rgba8(grad.view_of())
+    assert grad_rle.len() == 3078u64
+
+    let frames: Vec<MvidFrame> = [
+        MvidFrame { frame_idx: 0u64, pts_us: 0u64, pixels: solid.clone() },
+        MvidFrame { frame_idx: 1u64, pts_us: 16_666u64, pixels: grad.clone() },
+        MvidFrame { frame_idx: 2u64, pts_us: 33_333u64, pixels: checker.clone() },
+        MvidFrame { frame_idx: 3u64, pts_us: 50_000u64, pixels: mixed.clone() },
+    ]
+    let ok_rt: bool = try {
+        let blob: Vec<u8> = encode_mvid_stream(w, h, 60u32, MVID_FLAG_FLIP_Y, frames.view_of())?
+        let stream: MvidStream = decode_mvid_stream(blob.view_of(), 4096u64, 16u32)?
+        assert stream.header.width == w
+        assert stream.header.height == h
+        assert stream.header.fps == 60u32
+        assert stream.header.flags == (MVID_FLAG_FLIP_Y | MVID_FLAG_RLE_RGBA8)
+        assert stream.header.frame_count == 4u32
+        assert stream.frames.len() == 4u64
+        assert stream.frames[0].frame_idx == 0u64 && stream.frames[0].pts_us == 0u64
+        assert stream.frames[3].frame_idx == 3u64 && stream.frames[3].pts_us == 50_000u64
+        assert t_bytes_eq(stream.frames[0].pixels.view_of(), solid.view_of())
+        assert t_bytes_eq(stream.frames[1].pixels.view_of(), grad.view_of())
+        assert t_bytes_eq(stream.frames[2].pixels.view_of(), checker.view_of())
+        assert t_bytes_eq(stream.frames[3].pixels.view_of(), mixed.view_of())
+
+        // Zero-copy conversion to image.RgbaImage and PNG sequence frame encoding.
+        let hdr: MvidHeader = stream.header
+        let f0: MvidFrame = stream.frames[0].clone()
+        let img: image.RgbaImage = mvid_frame_to_image(hdr, move f0)
+        assert img.width == w && img.height == h
+        let png: Vec<u8> = encode_png_frame(w, h, img.pixels.view_of(), false)
+        assert png.len() > 8u64 && png[0] == 0x89u8 && png[1] == 0x50u8
+
+        // patch_mvid_frame_count updates header in place.
+        let h_bytes: Vec<u8> = encode_mvid_header(hdr)?
+        assert h_bytes.len() == 32u64
+        patch_mvid_frame_count(mut h_bytes.view_of_mut(), 42u32)?
+        let h2: MvidHeader = decode_mvid_header(h_bytes.view_of(), 4096u64)?
+        assert h2.frame_count == 42u32
+
+        // Empty RLE round-trip.
+        let empty_rle: Vec<u8> = rle_encode_rgba8([])
+        assert empty_rle.len() == 0u64
+        let empty_dec: Vec<u8> = rle_decode_rgba8([], 0u64, 16u64)?
+        assert empty_dec.len() == 0u64
+        true
+    } catch {
+        VideoError.Truncated => false,
+        VideoError.BadMagic => false,
+        VideoError.BadVersion => false,
+        VideoError.BadDimensions => false,
+        VideoError.BadChecksum => false,
+        VideoError.FrameTooLarge => false,
+        VideoError.BadRle => false,
+    }
+    assert ok_rt
+}
+
+test "mvid rejects truncated bad magic bad version bad rle bomb and crc corruption" {
+    let hdr_ok: Vec<u8> = try {
+        encode_mvid_header(MvidHeader {
+            width: 4u32,
+            height: 4u32,
+            fps: 60u32,
+            flags: MVID_FLAG_RLE_RGBA8,
+            frame_count: 1u32,
+            reserved: 0u32,
+        })?
+    } catch {
+        VideoError.Truncated => [],
+        VideoError.BadMagic => [],
+        VideoError.BadVersion => [],
+        VideoError.BadDimensions => [],
+        VideoError.BadChecksum => [],
+        VideoError.FrameTooLarge => [],
+        VideoError.BadRle => [],
+    }
+    assert hdr_ok.len() == 32u64
+
+    // Truncated header.
+    assert t_hdr_err(hdr_ok[0..16], 1024u64) == .Some(VideoError.Truncated)
+
+    // Bad magic.
+    let bad_magic: Vec<u8> = hdr_ok.clone()
+    bad_magic[0] = 0x58u8
+    assert t_hdr_err(bad_magic.view_of(), 1024u64) == .Some(VideoError.BadMagic)
+
+    // Bad magic padding.
+    let bad_pad: Vec<u8> = hdr_ok.clone()
+    bad_pad[7] = 1u8
+    assert t_hdr_err(bad_pad.view_of(), 1024u64) == .Some(VideoError.BadMagic)
+
+    // Bad version byte ("MVID2\0\0\0").
+    let bad_ver: Vec<u8> = hdr_ok.clone()
+    bad_ver[4] = 0x32u8
+    assert t_hdr_err(bad_ver.view_of(), 1024u64) == .Some(VideoError.BadVersion)
+
+    // Unknown flags bit.
+    let bad_flags: Vec<u8> = hdr_ok.clone()
+    wire.put_u32_le(mut bad_flags.view_of_mut(), 20u64, 0x8000u32)
+    assert t_hdr_err(bad_flags.view_of(), 1024u64) == .Some(VideoError.BadVersion)
+
+    // Zero dimensions & zero FPS.
+    let zero_w: Vec<u8> = hdr_ok.clone()
+    wire.put_u32_le(mut zero_w.view_of_mut(), 8u64, 0u32)
+    assert t_hdr_err(zero_w.view_of(), 1024u64) == .Some(VideoError.BadDimensions)
+    let zero_fps: Vec<u8> = hdr_ok.clone()
+    wire.put_u32_le(mut zero_fps.view_of_mut(), 16u64, 0u32)
+    assert t_hdr_err(zero_fps.view_of(), 1024u64) == .Some(VideoError.BadDimensions)
+
+    // Pixel bomb in header (4x4 = 16 > max_pixels = 8).
+    assert t_hdr_err(hdr_ok.view_of(), 8u64) == .Some(VideoError.FrameTooLarge)
+
+    // Stream frame_count bomb.
+    let many_frames: Vec<u8> = hdr_ok.clone()
+    wire.put_u32_le(mut many_frames.view_of_mut(), 24u64, 100u32)
+    assert t_stream_err(many_frames.view_of(), 1024u64, 10u32) == .Some(VideoError.FrameTooLarge)
+    assert t_stream_err(many_frames.view_of(), 1024u64, 1000u32) == .Some(VideoError.Truncated)
+
+    // Single-frame CRC corruption, truncation, oversized comp_len, and valid-CRC bad RLE.
+    let px: Vec<u8> = t_make_solid(16u64, 9u8, 8u8, 7u8, 255u8)
+    let frame_bytes: Vec<u8> = try {
+        encode_mvid_frame(7u64, 116_666u64, px.view_of(), 16u64)?
+    } catch {
+        VideoError.Truncated => [],
+        VideoError.BadMagic => [],
+        VideoError.BadVersion => [],
+        VideoError.BadDimensions => [],
+        VideoError.BadChecksum => [],
+        VideoError.FrameTooLarge => [],
+        VideoError.BadRle => [],
+    }
+    assert frame_bytes.len() == MVID_FRAME_HEADER_BYTES + 5u64
+
+    // Flip 1 bit in RLE payload -> BadChecksum.
+    let bad_crc: Vec<u8> = frame_bytes.clone()
+    bad_crc[MVID_FRAME_HEADER_BYTES + 2u64] = bad_crc[MVID_FRAME_HEADER_BYTES + 2u64] ^ 0x01u8
+    assert t_frame_err(bad_crc.view_of(), 0u64, 16u64, 1024u64) == .Some(VideoError.BadChecksum)
+
+    // Truncate payload & header.
+    assert t_frame_err(frame_bytes[0..frame_bytes.len() - 1u64], 0u64, 16u64, 1024u64) == .Some(VideoError.Truncated)
+    assert t_frame_err(frame_bytes[0..12], 0u64, 16u64, 1024u64) == .Some(VideoError.Truncated)
+
+    // Oversized comp_len -> FrameTooLarge.
+    let huge_len: Vec<u8> = frame_bytes.clone()
+    wire.put_u32_le(mut huge_len.view_of_mut(), 16u64, 0xFFFF_FFFFu32)
+    assert t_frame_err(huge_len.view_of(), 0u64, 16u64, 1024u64) == .Some(VideoError.FrameTooLarge)
+
+    // Valid CRC wrapping reserved 0x80 RLE tag -> BadRle.
+    let bad_rle_frame: std.bytes.Bytes = std.bytes.Bytes.new()
+    let bad_payload: [u8; 1] = [0x80u8]
+    bad_rle_frame.push_u64_le(0u64)
+    bad_rle_frame.push_u64_le(0u64)
+    bad_rle_frame.push_u32_le(1u32)
+    bad_rle_frame.push_u32_le(std.hash.crc32(bad_payload))
+    bad_rle_frame.push_bytes(bad_payload)
+    assert t_frame_err(bad_rle_frame.view_of(), 0u64, 16u64, 1024u64) == .Some(VideoError.BadRle)
+
+    // Direct RLE rejections.
+    assert t_rle_err([0x80u8], 1u64, 16u64) == .Some(VideoError.BadRle)
+    assert t_rle_err([0x00u8, 1u8, 2u8], 1u64, 16u64) == .Some(VideoError.Truncated)
+    assert t_rle_err([0xFFu8, 1u8, 2u8], 2u64, 16u64) == .Some(VideoError.Truncated)
+    assert t_rle_err([0x00u8, 1u8, 2u8, 3u8, 4u8], 2u64, 16u64) == .Some(VideoError.Truncated)
+    // Repeat of 2 pixels when only 1 expected (max_pixels 16 -> BadRle; max_pixels 1 -> FrameTooLarge).
+    assert t_rle_err([0xFFu8, 1u8, 2u8, 3u8, 4u8], 1u64, 16u64) == .Some(VideoError.BadRle)
+    assert t_rle_err([0xFFu8, 1u8, 2u8, 3u8, 4u8], 1u64, 1u64) == .Some(VideoError.FrameTooLarge)
+    assert t_rle_err([], 100u64, 10u64) == .Some(VideoError.FrameTooLarge)
+    assert t_rle_err([0x00u8], 0u64, 16u64) == .Some(VideoError.BadRle)
+}
+
+test "build ffmpeg argv for libx264 nvenc videotoolbox webm and leading dash rejection" {
+    let cfg: RecordConfig = RecordConfig.default(1920u32, 1080u32)
+
+    // Software libx264 with flip_y = true.
+    let sw: Vec<str> = build_ffmpeg_argv(cfg, "out/demo.mp4", false, false)
+    let sw_v: [str] = sw.view_of()
+    assert sw.len() > 0u64
+    assert t_has_flag(sw_v, "-y")
+    assert t_has_flag_pair(sw_v, "-f", "rawvideo")
+    assert t_has_flag_pair(sw_v, "-pix_fmt", "rgba")
+    assert t_has_flag_pair(sw_v, "-s", "1920x1080")
+    assert t_has_flag_pair(sw_v, "-r", "60")
+    assert t_has_flag_pair(sw_v, "-i", "pipe:0")
+    assert t_has_flag_pair(sw_v, "-vf", "vflip")
+    assert t_has_flag_pair(sw_v, "-c:v", "libx264")
+    assert t_has_flag_pair(sw_v, "-crf", "18")
+    assert t_has_flag_pair(sw_v, "-pix_fmt", "yuv420p")
+    assert t_has_flag_pair(sw_v, "-movflags", "+faststart")
+    assert sw[sw.len() - 1u64] == "out/demo.mp4"
+
+    // NVENC (takes precedence if both hw flags are true) with flip_y = false.
+    let nv_cfg: RecordConfig = cfg
+    nv_cfg.flip_y = false
+    nv_cfg.crf = 22u8
+    let nv: Vec<str> = build_ffmpeg_argv(nv_cfg, "C:\\captures\\clip.mp4", true, true)
+    let nv_v: [str] = nv.view_of()
+    assert !t_has_flag(nv_v, "-vf")
+    assert t_has_flag_pair(nv_v, "-c:v", "h264_nvenc")
+    assert t_has_flag_pair(nv_v, "-cq", "22")
+    assert t_has_flag_pair(nv_v, "-pix_fmt", "yuv420p")
+    assert t_has_flag_pair(nv_v, "-movflags", "+faststart")
+    assert nv[nv.len() - 1u64] == "C:\\captures\\clip.mp4"
+
+    // VideoToolbox.
+    let vt: Vec<str> = build_ffmpeg_argv(cfg, "demo.mp4", false, true)
+    let vt_v: [str] = vt.view_of()
+    assert t_has_flag_pair(vt_v, "-c:v", "h264_videotoolbox")
+    assert t_has_flag(vt_v, "-q:v")
+    assert t_has_flag_pair(vt_v, "-pix_fmt", "yuv420p")
+    assert t_has_flag_pair(vt_v, "-movflags", "+faststart")
+
+    // WebM VP9 (no -movflags).
+    let webm_cfg: RecordConfig = cfg
+    webm_cfg.codec = RecordCodec.WebmVp9
+    webm_cfg.crf = 99u8
+    let wb: Vec<str> = build_ffmpeg_argv(webm_cfg, "demo.webm", false, false)
+    let wb_v: [str] = wb.view_of()
+    assert t_has_flag_pair(wb_v, "-c:v", "libvpx-vp9")
+    assert t_has_flag_pair(wb_v, "-crf", "63")
+    assert !t_has_flag(wb_v, "-movflags")
+
+    // Leading-dash, empty, control-byte, invalid-dimension, and native-MvidRle rejection.
+    assert build_ffmpeg_argv(cfg, "-evil.mp4", false, false).len() == 0u64
+    assert build_ffmpeg_argv(cfg, "-", false, false).len() == 0u64
+    assert build_ffmpeg_argv(cfg, "--filter_complex", true, false).len() == 0u64
+    assert build_ffmpeg_argv(cfg, "", false, false).len() == 0u64
+    assert build_ffmpeg_argv(cfg, "bad\npath.mp4", false, false).len() == 0u64
+    assert build_ffmpeg_argv(cfg, "bad\rpath.mp4", false, false).len() == 0u64
+    assert build_ffmpeg_argv(RecordConfig.default(0u32, 720u32), "out.mp4", false, false).len() == 0u64
+    let mvid_cfg: RecordConfig = cfg
+    mvid_cfg.codec = RecordCodec.MvidRle
+    assert build_ffmpeg_argv(mvid_cfg, "out.mvid", false, false).len() == 0u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_ring_and_pacer_kernel() -> u64 {
+    let ring: PboRing = PboRing.new(4u8)
+    let pacer: RecordPacer = RecordPacer.new(PaceMode.Realtime, 60u32)
+    let fixed: RecordPacer = RecordPacer.new(PaceMode.FixedStep, 60u32)
+    let drained: u64 = 0u64
+    for i in 0..400u64 {
+        let now_ns: u64 = (i * NS_PER_SEC) / 240u64
+        if pacer.should_capture(now_ns) {
+            let _slot: Option<u8> = ring.begin_capture(i)
+        }
+        if ring.poll_ready(i) is .Some(ready) {
+            ring.release(ready)
+            drained += 1u64
+        }
+        let _ok: bool = fixed.should_capture(now_ns)
+    }
+    while ring.flush_next() is .Some(rem) {
+        ring.release(rem)
+        drained += 1u64
+    }
+    drained + ring.captured_frames + ring.dropped_frames + fixed.emitted_frames
+}
+
+test "rle run length boundaries and extra session and ffmpeg edge cases" {
+    // Exact PackBits 128-pixel run boundaries (solid and distinct).
+    let lens: [u64; 8] = [1u64, 2u64, 3u64, 127u64, 128u64, 129u64, 256u64, 257u64]
+    let ok_all: bool = try {
+        for li in 0..8u64 {
+            let n: u64 = lens[li]
+            let s: Vec<u8> = t_make_solid(n, 0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8)
+            let se: Vec<u8> = rle_encode_rgba8(s.view_of())
+            let sd: Vec<u8> = rle_decode_rgba8(se.view_of(), n, 1024u64)?
+            assert t_bytes_eq(sd.view_of(), s.view_of())
+
+            let d: Vec<u8> = t_make_gradient(n, 1u64)
+            let de: Vec<u8> = rle_encode_rgba8(d.view_of())
+            let dd: Vec<u8> = rle_decode_rgba8(de.view_of(), n, 1024u64)?
+            assert t_bytes_eq(dd.view_of(), d.view_of())
+        }
+        true
+    } catch {
+        VideoError.Truncated => false,
+        VideoError.BadMagic => false,
+        VideoError.BadVersion => false,
+        VideoError.BadDimensions => false,
+        VideoError.BadChecksum => false,
+        VideoError.FrameTooLarge => false,
+        VideoError.BadRle => false,
+    }
+    assert ok_all
+
+    // Out-of-order release keeps FIFO read_idx until head is freed, then skips gaps.
+    let r: PboRing = PboRing.new(4u8)
+    assert r.begin_capture(10u64) == .Some(0u8)
+    assert r.begin_capture(11u64) == .Some(1u8)
+    assert r.begin_capture(12u64) == .Some(2u8)
+    r.release(1u8)
+    assert r.in_flight == 2u8
+    assert r.read_idx == 0u8
+    assert r.poll_ready(13u64) == .Some(0u8)
+    r.release(0u8)
+    assert r.in_flight == 1u8
+    assert r.read_idx == 2u8
+    assert r.poll_ready(15u64) == .Some(2u8)
+    r.release(2u8)
+    assert r.in_flight == 0u8
+    assert r.read_idx == r.write_idx
+
+    // request_stop goes straight to Idle when empty, and Draining when in flight.
+    let s1: RecordSession = RecordSession.start(RecordConfig.default(64u32, 64u32), "a.mp4", 0u64)
+    s1.request_stop()
+    assert s1.state == RecordState.Idle
+    let s2: RecordSession = RecordSession.start(RecordConfig.default(64u32, 64u32), "b.mp4", 0u64)
+    assert s2.try_begin_frame(0u64, 0u64) == .Some(0u8)
+    s2.request_stop()
+    assert s2.state == RecordState.Draining
+    s2.finish_slot(0u8, 128u64)
+    assert s2.state == RecordState.Idle
+
+    // Pacer survives massive timestamp jump without overflow.
+    let p: RecordPacer = RecordPacer.new(PaceMode.Realtime, 60u32)
+    assert p.should_capture(0u64)
+    assert p.should_capture(100_000_000_000_000u64)
+    assert p.emitted_frames == 2u64
+    assert p.skipped_intervals == 5_999_999u64
+
+    // PngSeq argv builder and NUL-byte rejection.
+    let png_cfg: RecordConfig = RecordConfig.default(320u32, 240u32)
+    png_cfg.codec = RecordCodec.PngSeq
+    let pa: Vec<str> = build_ffmpeg_argv(png_cfg, "frames/f_%06d.png", false, false)
+    assert t_has_flag_pair(pa.view_of(), "-c:v", "png")
+    assert t_has_flag_pair(pa.view_of(), "-pix_fmt", "rgba")
+    assert !is_safe_out_path(std.text.from_utf8_lossy([0x61u8, 0x00u8, 0x62u8]))
+
+    // patch_mvid_frame_count rejects truncated slice.
+    let short_hdr: [u8; 8] = [0u8; 8]
+    let patch_err: bool = try {
+        patch_mvid_frame_count(mut short_hdr, 1u32)?
+        false
+    } catch {
+        VideoError.Truncated => true,
+        VideoError.BadMagic => false,
+        VideoError.BadVersion => false,
+        VideoError.BadDimensions => false,
+        VideoError.BadChecksum => false,
+        VideoError.FrameTooLarge => false,
+        VideoError.BadRle => false,
+    }
+    assert patch_err
+}
+
+test "zero heap allocations in pbo ring and record pacer hot path" {
+    let checksum: u64 = zero_alloc_ring_and_pacer_kernel()
+    // 100 drained + 100 captured + 0 dropped + 400 fixed = 600.
+    assert checksum == 600u64
+}

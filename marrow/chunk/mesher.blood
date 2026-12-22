@@ -1,0 +1,606 @@
+namespace chunk
+
+// Fast culled and 2D greedy chunk-section meshers emitting compact 16-byte `ChunkQuad` records,
+// with smooth per-corner ambient occlusion, anisotropy-free diagonal flipping, smooth 4-corner
+// block light, optional per-voxel tinting, and 47-tile CTM texture indexing.
+//
+// Each canonical face uses strictly positive tangent axes `(u, v)` with right-handed CCW
+// outward winding (`cross(u, v) == outward_normal`), so `(x, y, z)` in `0..15` is always the
+// minimum-corner voxel and `(w, h)` in `1..=16` extends along `(+u, +v)`:
+//   FACE_DOWN  (0, -Y): slice = y, u = +X, v = +Z
+//   FACE_UP    (1, +Y): slice = y, u = +Z, v = +X
+//   FACE_NORTH (2, -Z): slice = z, u = +Y, v = +X
+//   FACE_SOUTH (3, +Z): slice = z, u = +X, v = +Y
+//   FACE_WEST  (4, -X): slice = x, u = +Z, v = +Y
+//   FACE_EAST  (5, +X): slice = x, u = +Y, v = +Z
+//
+// Corners `0..3` are ordered CCW around `outward_normal`:
+//   c0 = origin, c1 = origin + w*u, c2 = origin + w*u + h*v, c3 = origin + h*v.
+// Default diagonal (`flip_ao = false`) splits `(c0, c1, c2)` + `(c0, c2, c3)`;
+// flipped diagonal (`flip_ao = true`) splits `(c1, c2, c3)` + `(c1, c3, c0)`.
+
+/// Exact byte size of one `@repr(C)` `ChunkQuad` record (`16` bytes).
+pub const CHUNK_QUAD_BYTES: u64 = 16u64
+
+priv const SLICE_CELLS: u64 = 256u64
+priv const STRIDE_X: i64 = 1i64
+priv const STRIDE_Z: i64 = 18i64
+priv const STRIDE_Y: i64 = 324i64
+priv const CELL_VALID: u8 = 1u8
+priv const CELL_FLIP_AO: u8 = 2u8
+priv const CELL_EMISSIVE: u8 = 4u8
+priv const CELL_LAYER_SHIFT: u8 = 3u8
+priv const CELL_LAYER_MASK: u8 = 3u8
+
+/// Compact 16-byte (`@repr(C)`) chunk face quad record ready for GPU instanced expansion.
+///
+/// `pos_face` bit layout (LSB to MSB, 32 bits total):
+///   `[x:5 | y:5 | z:5 | face:3 | w:5 | h:5 | flip_ao:1 | layer:2 | emissive:1]`
+/// where `x, y, z` are in `0..15`, `face` is `0..5`, and `w, h` are in `1..=16`.
+@repr(C)
+@derive(Copy, Eq)
+pub struct ChunkQuad {
+    /// Packed `[x:5 | y:5 | z:5 | face:3 | w:5 | h:5 | flip_ao:1 | layer:2 | emissive:1]`.
+    pub pos_face: u32,
+    /// Atlas texture ID (includes CTM tile offset `0..46` when `BLOCK_CTM` is set).
+    pub tex_id: u16,
+    /// Packed 4-corner ambient occlusion (`2` bits per corner: `ao0 | ao1<<2 | ao2<<4 | ao3<<6`).
+    pub ao_bits: u8,
+    /// Face-neighbor sky light nibble (`0..15`).
+    pub light_sky: u8,
+    /// Packed 4-corner smooth block light (`4` bits per corner in bits `0..15`: `b0 | b1<<4 | b2<<8 | b3<<12`).
+    pub light_blk: u32,
+    /// Packed vertex tint color in canonical Marrow `0xRRGGBBAA` order (`TINT_WHITE` when untinted).
+    pub tint_rgba: u32,
+}
+
+/// Per-layer emitted quad counts and culled face count returned by the chunk meshers.
+@derive(Copy, Eq)
+pub struct MeshStats {
+    /// Emitted quads in `LAYER_SOLID`.
+    pub solid: u32,
+    /// Emitted quads in `LAYER_CUTOUT`.
+    pub cutout: u32,
+    /// Emitted quads in `LAYER_TRANSLUCENT`.
+    pub translucent: u32,
+    /// Candidate non-air faces removed by opaque or `BLOCK_CULL_SELF` neighbor culling.
+    pub culled_faces: u32,
+}
+
+/// Single `16x16` slice merge key cell stored inside `GreedyScratch`.
+@derive(Copy, Eq)
+pub struct GreedyCell {
+    /// Resolved atlas texture ID.
+    pub tex_id: u16,
+    /// Packed 4-corner AO (`2` bits per corner).
+    pub ao_bits: u8,
+    /// Face-neighbor sky light nibble (`0..15`).
+    pub light_sky: u8,
+    /// Packed merge flags: bit `0` valid, bit `1` `flip_ao`, bit `2` `emissive`, bits `3..4` `layer`.
+    pub meta: u8,
+    /// Packed 4-corner smooth block light (`4` bits per corner).
+    pub light_blk: u32,
+    /// Packed `0xRRGGBBAA` vertex tint color.
+    pub tint_rgba: u32,
+}
+
+/// Reusable 256-cell scratch buffer for `mesh_section_greedy` (zero allocation per mesh call).
+pub struct GreedyScratch {
+    /// Row-major `16x16` slice mask indexed by `v * 16 + u` (length `256`).
+    pub cells: Vec<GreedyCell>,
+}
+
+@derive(Copy)
+priv struct FaceBasis {
+    pub dn: i64,
+    pub du: i64,
+    pub dv: i64,
+    pub ctm_n: i64,
+    pub ctm_e: i64,
+}
+
+priv fn empty_cell() -> GreedyCell {
+    GreedyCell {
+        tex_id: 0u16,
+        ao_bits: 0u8,
+        light_sky: 0u8,
+        meta: 0u8,
+        light_blk: 0u32,
+        tint_rgba: 0u32,
+    }
+}
+
+priv fn empty_stats() -> MeshStats {
+    MeshStats {
+        solid: 0u32,
+        cutout: 0u32,
+        translucent: 0u32,
+        culled_faces: 0u32,
+    }
+}
+
+/// Allocates a reusable `GreedyScratch` buffer holding `256` slice mask cells.
+pub fn greedy_scratch_new() -> GreedyScratch {
+    GreedyScratch {
+        cells: Vec.filled<GreedyCell>(SLICE_CELLS, empty_cell()),
+    }
+}
+
+/// Packs a `ChunkQuad.pos_face` word from its nine fields:
+/// `[x:5 | y:5 | z:5 | face:3 | w:5 | h:5 | flip_ao:1 | layer:2 | emissive:1]`.
+pub fn pack_pos_face(
+    x: u32,
+    y: u32,
+    z: u32,
+    face: u8,
+    w: u32,
+    h: u32,
+    flip_ao: bool,
+    layer: u8,
+    emissive: bool,
+) -> u32 {
+    let flip_bit: u32 = if flip_ao { 1u32 } else { 0u32 }
+    let em_bit: u32 = if emissive { 1u32 } else { 0u32 }
+    (x & 31u32)
+        | ((y & 31u32) << 5u32)
+        | ((z & 31u32) << 10u32)
+        | ((face.to_u32() & 7u32) << 15u32)
+        | ((w & 31u32) << 18u32)
+        | ((h & 31u32) << 23u32)
+        | (flip_bit << 28u32)
+        | ((layer.to_u32() & 3u32) << 29u32)
+        | (em_bit << 31u32)
+}
+
+/// Extracts the minimum-corner `x` coordinate (`0..15`) from `q`.
+pub fn quad_x(q: ChunkQuad) -> u32 { q.pos_face & 31u32 }
+
+/// Extracts the minimum-corner `y` coordinate (`0..15`) from `q`.
+pub fn quad_y(q: ChunkQuad) -> u32 { (q.pos_face >> 5u32) & 31u32 }
+
+/// Extracts the minimum-corner `z` coordinate (`0..15`) from `q`.
+pub fn quad_z(q: ChunkQuad) -> u32 { (q.pos_face >> 10u32) & 31u32 }
+
+/// Extracts the canonical face index (`0..5`) from `q`.
+pub fn quad_face(q: ChunkQuad) -> u8 { ((q.pos_face >> 15u32) & 7u32).to_u8() }
+
+/// Extracts the quad width `w` (`1..=16`) along the face's `+u` axis from `q`.
+pub fn quad_w(q: ChunkQuad) -> u32 { (q.pos_face >> 18u32) & 31u32 }
+
+/// Extracts the quad height `h` (`1..=16`) along the face's `+v` axis from `q`.
+pub fn quad_h(q: ChunkQuad) -> u32 { (q.pos_face >> 23u32) & 31u32 }
+
+/// Returns `true` when `q` splits along the alternate diagonal `(c1, c3)` to avoid AO anisotropy.
+pub fn quad_flip_ao(q: ChunkQuad) -> bool { ((q.pos_face >> 28u32) & 1u32) != 0u32 }
+
+/// Extracts the render pass layer (`LAYER_SOLID..LAYER_TRANSLUCENT`) from `q`.
+pub fn quad_layer(q: ChunkQuad) -> u8 { ((q.pos_face >> 29u32) & 3u32).to_u8() }
+
+/// Returns `true` when `q` has the emissive flag set.
+pub fn quad_emissive(q: ChunkQuad) -> bool { ((q.pos_face >> 31u32) & 1u32) != 0u32 }
+
+/// Returns the face area `w * h` of `q` in unit voxel faces.
+pub fn quad_area(q: ChunkQuad) -> u32 { quad_w(q) * quad_h(q) }
+
+/// Packs four 2-bit corner AO values (`0..3`) into `ao_bits`.
+pub fn pack_ao_bits(ao0: u8, ao1: u8, ao2: u8, ao3: u8) -> u8 {
+    (ao0 & 3u8) | ((ao1 & 3u8) << 2u8) | ((ao2 & 3u8) << 4u8) | ((ao3 & 3u8) << 6u8)
+}
+
+/// Extracts the 2-bit AO value (`0..3`) for `corner` (`0..3`, masked modulo 4) from `q`.
+pub fn quad_ao(q: ChunkQuad, corner: u8) -> u8 {
+    (q.ao_bits >> ((corner & 3u8) * 2u8)) & 3u8
+}
+
+/// Packs four 4-bit corner block-light values (`0..15`) into `light_blk`.
+pub fn pack_light_blk(b0: u8, b1: u8, b2: u8, b3: u8) -> u32 {
+    (b0.to_u32() & 15u32)
+        | ((b1.to_u32() & 15u32) << 4u32)
+        | ((b2.to_u32() & 15u32) << 8u32)
+        | ((b3.to_u32() & 15u32) << 12u32)
+}
+
+/// Extracts the 4-bit block-light value (`0..15`) for `corner` (`0..3`, masked modulo 4) from `q`.
+pub fn quad_light_blk(q: ChunkQuad, corner: u8) -> u8 {
+    ((q.light_blk >> ((corner & 3u8).to_u32() * 4u32)) & 15u32).to_u8()
+}
+
+/// Computes voxel corner ambient occlusion in `0..=3`.
+/// Returns `0` whenever both adjacent `side1` and `side2` blocks occlude;
+/// otherwise returns `3 - (side1 + side2 + corner)`.
+pub fn compute_corner_ao(side1: bool, side2: bool, corner: bool) -> u8 {
+    if side1 && side2 {
+        return 0u8
+    }
+    let occ: u8 = (if side1 { 1u8 } else { 0u8 })
+        + (if side2 { 1u8 } else { 0u8 })
+        + (if corner { 1u8 } else { 0u8 })
+    3u8 - occ
+}
+
+/// Returns `true` when flipping the quad diagonal eliminates anisotropic AO interpolation
+/// (`ao0 + ao2 > ao1 + ao3`). Widens before adding so arbitrary `u8` inputs never overflow.
+pub fn should_flip_ao(ao0: u8, ao1: u8, ao2: u8, ao3: u8) -> bool {
+    ao0.to_u16() + ao2.to_u16() > ao1.to_u16() + ao3.to_u16()
+}
+
+priv fn face_basis(face: u8) -> FaceBasis {
+    if face == FACE_DOWN {
+        FaceBasis { dn: -STRIDE_Y, du: STRIDE_X, dv: STRIDE_Z, ctm_n: STRIDE_Z, ctm_e: STRIDE_X }
+    } else if face == FACE_UP {
+        FaceBasis { dn: STRIDE_Y, du: STRIDE_Z, dv: STRIDE_X, ctm_n: -STRIDE_Z, ctm_e: STRIDE_X }
+    } else if face == FACE_NORTH {
+        FaceBasis { dn: -STRIDE_Z, du: STRIDE_Y, dv: STRIDE_X, ctm_n: STRIDE_Y, ctm_e: -STRIDE_X }
+    } else if face == FACE_SOUTH {
+        FaceBasis { dn: STRIDE_Z, du: STRIDE_X, dv: STRIDE_Y, ctm_n: STRIDE_Y, ctm_e: STRIDE_X }
+    } else if face == FACE_WEST {
+        FaceBasis { dn: -STRIDE_X, du: STRIDE_Z, dv: STRIDE_Y, ctm_n: STRIDE_Y, ctm_e: STRIDE_Z }
+    } else {
+        FaceBasis { dn: STRIDE_X, du: STRIDE_Y, dv: STRIDE_Z, ctm_n: STRIDE_Y, ctm_e: -STRIDE_Z }
+    }
+}
+
+priv fn slice_to_xyz(face: u8, slice: u32, u: u32, v: u32) -> (u32, u32, u32) {
+    if face == FACE_DOWN {
+        (u, slice, v)
+    } else if face == FACE_UP {
+        (v, slice, u)
+    } else if face == FACE_NORTH {
+        (v, u, slice)
+    } else if face == FACE_SOUTH {
+        (u, v, slice)
+    } else if face == FACE_WEST {
+        (slice, v, u)
+    } else {
+        (slice, u, v)
+    }
+}
+
+priv fn lookup_info(info: [BlockRenderInfo], state: u16) -> BlockRenderInfo {
+    let idx: u64 = state.to_u64()
+    if idx < info.len() { info[idx] } else { block_info_air() }
+}
+
+priv fn is_opaque_full(info: [BlockRenderInfo], state: u16) -> bool {
+    let idx: u64 = state.to_u64()
+    if idx >= info.len() {
+        return false
+    }
+    (info[idx].flags & (BLOCK_OPAQUE | BLOCK_FULL_CUBE)) == (BLOCK_OPAQUE | BLOCK_FULL_CUBE)
+}
+
+priv fn should_cull(self_state: u16, self_flags: u8, nb_state: u16, nb_flags: u8) -> bool {
+    if (nb_flags & BLOCK_AIR) != 0u8 {
+        return false
+    }
+    if (nb_flags & (BLOCK_OPAQUE | BLOCK_FULL_CUBE)) == (BLOCK_OPAQUE | BLOCK_FULL_CUBE) {
+        return true
+    }
+    (self_flags & BLOCK_CULL_SELF) != 0u8 && nb_state == self_state
+}
+
+priv fn normalize_layer(layer: u8) -> u8 {
+    if layer <= LAYER_TRANSLUCENT { layer } else { LAYER_SOLID }
+}
+
+priv fn bump_layer_stat(mut stats: MeshStats, layer: u8) {
+    if layer == LAYER_CUTOUT {
+        stats.cutout += 1u32
+    } else if layer == LAYER_TRANSLUCENT {
+        stats.translucent += 1u32
+    } else {
+        stats.solid += 1u32
+    }
+}
+
+priv fn sample_corner(
+    states: [u16],
+    blk_light: [u8],
+    info: [BlockRenderInfo],
+    nb_i: i64,
+    l_nb: u8,
+    su: i64,
+    sv: i64,
+) -> (u8, u8) {
+    let i1: u64 = (nb_i + su).to_u64()
+    let i2: u64 = (nb_i + sv).to_u64()
+    let ic: u64 = (nb_i + su + sv).to_u64()
+    let occ1: bool = is_opaque_full(info, states[i1])
+    let occ2: bool = is_opaque_full(info, states[i2])
+    let occc: bool = is_opaque_full(info, states[ic])
+    let ao: u8 = compute_corner_ao(occ1, occ2, occc)
+    let l1: u32 = (if occ1 { l_nb } else { blk_light[i1] & 15u8 }).to_u32()
+    let l2: u32 = (if occ2 { l_nb } else { blk_light[i2] & 15u8 }).to_u32()
+    let lc: u32 = (if (occ1 && occ2) || occc { l_nb } else { blk_light[ic] & 15u8 }).to_u32()
+    let avg: u8 = ((l_nb.to_u32() + l1 + l2 + lc) >> 2u32).to_u8()
+    (ao, avg)
+}
+
+priv fn resolve_ctm_tex(states: [u16], cur_i: i64, state: u16, basis: FaceBasis, base_tex: u16) -> u16 {
+    let mask: u8 = 0u8
+    if states[(cur_i + basis.ctm_n).to_u64()] == state { mask = mask | CTM_N }
+    if states[(cur_i + basis.ctm_n + basis.ctm_e).to_u64()] == state { mask = mask | CTM_NE }
+    if states[(cur_i + basis.ctm_e).to_u64()] == state { mask = mask | CTM_E }
+    if states[(cur_i - basis.ctm_n + basis.ctm_e).to_u64()] == state { mask = mask | CTM_SE }
+    if states[(cur_i - basis.ctm_n).to_u64()] == state { mask = mask | CTM_S }
+    if states[(cur_i - basis.ctm_n - basis.ctm_e).to_u64()] == state { mask = mask | CTM_SW }
+    if states[(cur_i - basis.ctm_e).to_u64()] == state { mask = mask | CTM_W }
+    if states[(cur_i + basis.ctm_n - basis.ctm_e).to_u64()] == state { mask = mask | CTM_NW }
+    let tile: u16 = ctm_tile_index(mask).to_u16()
+    if base_tex <= 65535u16 - tile { base_tex + tile } else { 65535u16 }
+}
+
+priv fn build_face_cell(
+    states: [u16],
+    blk_light: [u8],
+    sky_light: [u8],
+    info: [BlockRenderInfo],
+    cur_i: i64,
+    nb_i: i64,
+    state: u16,
+    bi: BlockRenderInfo,
+    face: u8,
+    basis: FaceBasis,
+    tint_rgba: u32,
+) -> GreedyCell {
+    let l_nb: u8 = blk_light[nb_i.to_u64()] & 15u8
+    let s_nb: u8 = sky_light[nb_i.to_u64()] & 15u8
+    let c0: (u8, u8) = sample_corner(states, blk_light, info, nb_i, l_nb, -basis.du, -basis.dv)
+    let c1: (u8, u8) = sample_corner(states, blk_light, info, nb_i, l_nb, basis.du, -basis.dv)
+    let c2: (u8, u8) = sample_corner(states, blk_light, info, nb_i, l_nb, basis.du, basis.dv)
+    let c3: (u8, u8) = sample_corner(states, blk_light, info, nb_i, l_nb, -basis.du, basis.dv)
+    let ao_bits: u8 = pack_ao_bits(c0.0, c1.0, c2.0, c3.0)
+    let light_blk: u32 = pack_light_blk(c0.1, c1.1, c2.1, c3.1)
+    let flip: bool = should_flip_ao(c0.0, c1.0, c2.0, c3.0)
+    let emissive: bool = (bi.flags & BLOCK_EMISSIVE) != 0u8
+    let layer: u8 = normalize_layer(bi.layer)
+    let base_tex: u16 = bi.face_tex[face.to_u64()]
+    let tex_id: u16 = if (bi.flags & BLOCK_CTM) != 0u8 {
+        resolve_ctm_tex(states, cur_i, state, basis, base_tex)
+    } else {
+        base_tex
+    }
+    let meta: u8 = CELL_VALID
+        | (if flip { CELL_FLIP_AO } else { 0u8 })
+        | (if emissive { CELL_EMISSIVE } else { 0u8 })
+        | ((layer & CELL_LAYER_MASK) << CELL_LAYER_SHIFT)
+    GreedyCell {
+        tex_id: tex_id,
+        ao_bits: ao_bits,
+        light_sky: s_nb,
+        meta: meta,
+        light_blk: light_blk,
+        tint_rgba: tint_rgba,
+    }
+}
+
+priv fn cell_to_quad(cell: GreedyCell, x: u32, y: u32, z: u32, face: u8, w: u32, h: u32) -> ChunkQuad {
+    let flip: bool = (cell.meta & CELL_FLIP_AO) != 0u8
+    let emissive: bool = (cell.meta & CELL_EMISSIVE) != 0u8
+    let layer: u8 = (cell.meta >> CELL_LAYER_SHIFT) & CELL_LAYER_MASK
+    ChunkQuad {
+        pos_face: pack_pos_face(x, y, z, face, w, h, flip, layer, emissive),
+        tex_id: cell.tex_id,
+        ao_bits: cell.ao_bits,
+        light_sky: cell.light_sky,
+        light_blk: cell.light_blk,
+        tint_rgba: cell.tint_rgba,
+    }
+}
+
+priv fn voxel_tint(tints: [u32], flags: u8, x: u32, y: u32, z: u32) -> u32 {
+    if (flags & BLOCK_TINTED) == 0u8 || tints.len() == 0u64 {
+        return TINT_WHITE
+    }
+    let idx: u64 = section_idx(x, y, z).to_u64()
+    if idx < tints.len() { tints[idx] } else { TINT_WHITE }
+}
+
+/// Emits one `ChunkQuad` per visible (non-culled) face of `sec` into `out_quads`, applying
+/// optional per-voxel `0xRRGGBBAA` `tints` (indexed by `section_idx(x, y, z)`) to blocks with
+/// `BLOCK_TINTED`. Clears `out_quads` while preserving capacity (zero allocation when pre-reserved).
+pub fn mesh_section_culled_tinted(
+    sec: PaddedSection,
+    info: [BlockRenderInfo],
+    tints: [u32],
+    mut out_quads: Vec<ChunkQuad>,
+) -> MeshStats {
+    out_quads.clear()
+    let stats: MeshStats = empty_stats()
+    if sec.non_air_count == 0u16 || !padded_section_is_valid(sec) {
+        return stats
+    }
+    let states: [u16] = sec.states.view_of()
+    let blk_light: [u8] = sec.block_light.view_of()
+    let sky_light: [u8] = sec.sky_light.view_of()
+    let bases: [FaceBasis; 6] = [
+        face_basis(FACE_DOWN),
+        face_basis(FACE_UP),
+        face_basis(FACE_NORTH),
+        face_basis(FACE_SOUTH),
+        face_basis(FACE_WEST),
+        face_basis(FACE_EAST),
+    ]
+
+    let y: u32 = 0u32
+    while y < SECTION_SIZE {
+        let z: u32 = 0u32
+        while z < SECTION_SIZE {
+            let row_i: i64 = padded_idx(1u32, y + 1u32, z + 1u32).to_i64()
+            let x: u32 = 0u32
+            while x < SECTION_SIZE {
+                let cur_i: i64 = row_i + x.to_i64()
+                let st: u16 = states[cur_i.to_u64()]
+                let bi: BlockRenderInfo = lookup_info(info, st)
+                if (bi.flags & BLOCK_AIR) == 0u8 {
+                    let tint: u32 = voxel_tint(tints, bi.flags, x, y, z)
+                    let layer: u8 = normalize_layer(bi.layer)
+                    let f: u8 = 0u8
+                    while f < FACE_COUNT {
+                        let basis: FaceBasis = bases[f.to_u64()]
+                        let nb_i: i64 = cur_i + basis.dn
+                        let nb_st: u16 = states[nb_i.to_u64()]
+                        let nb_bi: BlockRenderInfo = lookup_info(info, nb_st)
+                        if should_cull(st, bi.flags, nb_st, nb_bi.flags) {
+                            stats.culled_faces += 1u32
+                        } else {
+                            let cell: GreedyCell = build_face_cell(
+                                states, blk_light, sky_light, info,
+                                cur_i, nb_i, st, bi, f, basis, tint,
+                            )
+                            out_quads.push(cell_to_quad(cell, x, y, z, f, 1u32, 1u32))
+                            bump_layer_stat(mut stats, layer)
+                        }
+                        f += 1u8
+                    }
+                }
+                x += 1u32
+            }
+            z += 1u32
+        }
+        y += 1u32
+    }
+    stats
+}
+
+/// Emits one `ChunkQuad` per visible (non-culled) face of `sec` into `out_quads` with `TINT_WHITE`.
+/// Clears `out_quads` while preserving capacity (strictly zero allocation when pre-reserved).
+pub fn mesh_section_culled(
+    sec: PaddedSection,
+    info: [BlockRenderInfo],
+    mut out_quads: Vec<ChunkQuad>,
+) -> MeshStats {
+    let no_tints: [u32] = []
+    mesh_section_culled_tinted(sec, info, no_tints, mut out_quads)
+}
+
+/// Runs 2D greedy quad merging across all `6 x 16` slices of `sec` for faces sharing identical
+/// `(tex_id, ao_bits, flip_ao, light_sky, light_blk, layer, emissive, tint_rgba)`, applying
+/// optional per-voxel `tints` (indexed by `section_idx(x, y, z)`) to `BLOCK_TINTED` blocks.
+/// Clears `out_quads` while preserving capacity (zero allocation when `scratch` is allocated via
+/// `greedy_scratch_new()` and `out_quads` is pre-reserved).
+pub fn mesh_section_greedy_tinted(
+    sec: PaddedSection,
+    info: [BlockRenderInfo],
+    tints: [u32],
+    mut scratch: GreedyScratch,
+    mut out_quads: Vec<ChunkQuad>,
+) -> MeshStats {
+    out_quads.clear()
+    let stats: MeshStats = empty_stats()
+    if sec.non_air_count == 0u16 || !padded_section_is_valid(sec) || scratch.cells.len() < SLICE_CELLS {
+        return stats
+    }
+    let states: [u16] = sec.states.view_of()
+    let blk_light: [u8] = sec.block_light.view_of()
+    let sky_light: [u8] = sec.sky_light.view_of()
+    let blank: GreedyCell = empty_cell()
+
+    let f: u8 = 0u8
+    while f < FACE_COUNT {
+        let basis: FaceBasis = face_basis(f)
+        let slice: u32 = 0u32
+        while slice < SECTION_SIZE {
+            let any_visible: bool = false
+            let v: u32 = 0u32
+            while v < SECTION_SIZE {
+                let u: u32 = 0u32
+                while u < SECTION_SIZE {
+                    let xyz: (u32, u32, u32) = slice_to_xyz(f, slice, u, v)
+                    let x: u32 = xyz.0
+                    let y: u32 = xyz.1
+                    let z: u32 = xyz.2
+                    let cur_i: i64 = padded_idx(x + 1u32, y + 1u32, z + 1u32).to_i64()
+                    let st: u16 = states[cur_i.to_u64()]
+                    let bi: BlockRenderInfo = lookup_info(info, st)
+                    let cell_i: u64 = (v * SECTION_SIZE + u).to_u64()
+                    if (bi.flags & BLOCK_AIR) != 0u8 {
+                        scratch.cells[cell_i] = blank
+                    } else {
+                        let nb_i: i64 = cur_i + basis.dn
+                        let nb_st: u16 = states[nb_i.to_u64()]
+                        let nb_bi: BlockRenderInfo = lookup_info(info, nb_st)
+                        if should_cull(st, bi.flags, nb_st, nb_bi.flags) {
+                            stats.culled_faces += 1u32
+                            scratch.cells[cell_i] = blank
+                        } else {
+                            let tint: u32 = voxel_tint(tints, bi.flags, x, y, z)
+                            scratch.cells[cell_i] = build_face_cell(
+                                states, blk_light, sky_light, info,
+                                cur_i, nb_i, st, bi, f, basis, tint,
+                            )
+                            any_visible = true
+                        }
+                    }
+                    u += 1u32
+                }
+                v += 1u32
+            }
+
+            if any_visible {
+                let sv: u32 = 0u32
+                while sv < SECTION_SIZE {
+                    let su: u32 = 0u32
+                    while su < SECTION_SIZE {
+                        let key: GreedyCell = scratch.cells[(sv * SECTION_SIZE + su).to_u64()]
+                        if (key.meta & CELL_VALID) == 0u8 {
+                            su += 1u32
+                        } else {
+                            let w: u32 = 1u32
+                            while su + w < SECTION_SIZE && scratch.cells[(sv * SECTION_SIZE + su + w).to_u64()] == key {
+                                w += 1u32
+                            }
+                            let h: u32 = 1u32
+                            let grow: bool = true
+                            while sv + h < SECTION_SIZE && grow {
+                                let du: u32 = 0u32
+                                while du < w {
+                                    if scratch.cells[((sv + h) * SECTION_SIZE + su + du).to_u64()] != key {
+                                        grow = false
+                                        break
+                                    }
+                                    du += 1u32
+                                }
+                                if grow {
+                                    h += 1u32
+                                }
+                            }
+                            let origin: (u32, u32, u32) = slice_to_xyz(f, slice, su, sv)
+                            out_quads.push(cell_to_quad(key, origin.0, origin.1, origin.2, f, w, h))
+                            let layer: u8 = (key.meta >> CELL_LAYER_SHIFT) & CELL_LAYER_MASK
+                            bump_layer_stat(mut stats, layer)
+
+                            let cv: u32 = 0u32
+                            while cv < h {
+                                let cu: u32 = 0u32
+                                while cu < w {
+                                    scratch.cells[((sv + cv) * SECTION_SIZE + su + cu).to_u64()] = blank
+                                    cu += 1u32
+                                }
+                                cv += 1u32
+                            }
+                            su += w
+                        }
+                    }
+                    sv += 1u32
+                }
+            }
+            slice += 1u32
+        }
+        f += 1u8
+    }
+    stats
+}
+
+/// Runs 2D greedy quad merging across all `6 x 16` slices of `sec` with `TINT_WHITE`.
+/// Clears `out_quads` while preserving capacity (strictly zero allocation when `scratch` is
+/// allocated via `greedy_scratch_new()` and `out_quads` is pre-reserved).
+pub fn mesh_section_greedy(
+    sec: PaddedSection,
+    info: [BlockRenderInfo],
+    mut scratch: GreedyScratch,
+    mut out_quads: Vec<ChunkQuad>,
+) -> MeshStats {
+    let no_tints: [u32] = []
+    mesh_section_greedy_tinted(sec, info, no_tints, mut scratch, mut out_quads)
+}

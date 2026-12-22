@@ -1,0 +1,678 @@
+namespace chunk
+
+// Unit, invariant, property, and zero-allocation budget tests for `marrow/chunk`.
+
+priv fn make_palette() -> [BlockRenderInfo; 6] {
+    let grass_tex: [u16; 6] = [10u16, 11u16, 12u16, 12u16, 12u16, 12u16]
+    let grass: BlockRenderInfo = BlockRenderInfo {
+        flags: BLOCK_OPAQUE | BLOCK_FULL_CUBE | BLOCK_TINTED,
+        layer: LAYER_SOLID,
+        face_tex: grass_tex,
+    }
+    [
+        block_info_air(),                                                        // 0: air
+        block_info_solid(1u16),                                                  // 1: stone
+        block_info_uniform(BLOCK_CULL_SELF | BLOCK_FULL_CUBE, LAYER_TRANSLUCENT, 2u16), // 2: glass
+        block_info_uniform(BLOCK_FULL_CUBE, LAYER_CUTOUT, 3u16),                 // 3: leaves (no self-cull)
+        grass,                                                                   // 4: tinted grass
+        block_info_uniform(BLOCK_CULL_SELF | BLOCK_CTM | BLOCK_EMISSIVE, LAYER_TRANSLUCENT, 100u16), // 5: CTM glowing glass
+    ]
+}
+
+priv fn total_area(quads: [ChunkQuad]) -> u32 {
+    let sum: u32 = 0u32
+    let i: u64 = 0u64
+    while i < quads.len() {
+        sum += quad_area(quads[i])
+        i += 1u64
+    }
+    sum
+}
+
+@overflow(wrap)
+priv fn mix_rng(seed: u64) -> u64 {
+    seed * 6364136223846793005u64 + 1442695040888963407u64
+}
+
+priv fn mark_quad_coverage(quads: [ChunkQuad], mut grid: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < quads.len() {
+        let q: ChunkQuad = quads[i]
+        let f: u8 = quad_face(q)
+        let qx: u32 = quad_x(q)
+        let qy: u32 = quad_y(q)
+        let qz: u32 = quad_z(q)
+        let w: u32 = quad_w(q)
+        let h: u32 = quad_h(q)
+        if f >= FACE_COUNT || w == 0u32 || h == 0u32 || w > SECTION_SIZE || h > SECTION_SIZE {
+            return false
+        }
+        let dv: u32 = 0u32
+        while dv < h {
+            let du: u32 = 0u32
+            while du < w {
+                let x: u32 = if f == FACE_DOWN || f == FACE_SOUTH { qx + du } else if f == FACE_UP || f == FACE_NORTH { qx + dv } else { qx }
+                let y: u32 = if f == FACE_NORTH || f == FACE_EAST { qy + du } else if f == FACE_SOUTH || f == FACE_WEST { qy + dv } else { qy }
+                let z: u32 = if f == FACE_UP || f == FACE_WEST { qz + du } else if f == FACE_DOWN || f == FACE_EAST { qz + dv } else { qz }
+                if x >= SECTION_SIZE || y >= SECTION_SIZE || z >= SECTION_SIZE {
+                    return false
+                }
+                let slot: u64 = (f.to_u32() * SECTION_VOL + section_idx(x, y, z)).to_u64()
+                if grid[slot] != 0u8 {
+                    return false
+                }
+                grid[slot] = 1u8 + quad_layer(q)
+                du += 1u32
+            }
+            dv += 1u32
+        }
+        i += 1u64
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_hot_paths(
+    sec: PaddedSection,
+    info: [BlockRenderInfo],
+    mut scratch: GreedyScratch,
+    mut out_culled: Vec<ChunkQuad>,
+    mut out_greedy: Vec<ChunkQuad>,
+    fr: math.Frustum,
+    coords: [(i32, i32, i32)],
+    mut out_vis: [u32],
+) -> u32 {
+    let ao_a: u8 = compute_corner_ao(false, false, false)
+    let ao_b: u8 = compute_corner_ao(true, false, true)
+    let ao_c: u8 = compute_corner_ao(true, true, false)
+    let flip: u32 = if should_flip_ao(ao_a, ao_b, ao_a, ao_c) { 1u32 } else { 0u32 }
+    let tile: u32 = ctm_tile_index(CTM_N | CTM_NE | CTM_E | CTM_SW).to_u32()
+    let sc: MeshStats = mesh_section_culled(sec, info, mut out_culled)
+    let sg: MeshStats = mesh_section_greedy(sec, info, mut scratch, mut out_greedy)
+    let vis: u32 = cull_sections(fr, coords, 0.0f64, 0.0f64, 0.0f64, mut out_vis)
+    section_idx(3u32, 4u32, 5u32) + padded_idx(4u32, 5u32, 6u32) + flip + tile + sc.solid + sg.solid + vis
+}
+
+test "constants indexing and ChunkQuad 16-byte layout" {
+    assert SECTION_SIZE == 16u32
+    assert SECTION_VOL == 4096u32
+    assert PADDED_SIZE == 18u32
+    assert PADDED_VOL == 5832u32
+    assert std.mem.size_of<ChunkQuad>() == 16u64
+    assert std.mem.size_of<ChunkQuad>() == CHUNK_QUAD_BYTES
+
+    assert section_idx(0u32, 0u32, 0u32) == 0u32
+    assert section_idx(15u32, 15u32, 15u32) == 4095u32
+    assert section_idx(5u32, 2u32, 3u32) == ((2u32 << 8u32) | (3u32 << 4u32) | 5u32)
+
+    assert padded_idx(0u32, 0u32, 0u32) == 0u32
+    assert padded_idx(17u32, 17u32, 17u32) == 5831u32
+    assert padded_idx(1u32, 1u32, 1u32) == 343u32
+
+    // All 9 packed fields of pos_face roundtrip losslessly, including full 16x16 and emissive bit 31.
+    let q: ChunkQuad = ChunkQuad {
+        pos_face: pack_pos_face(15u32, 9u32, 0u32, FACE_EAST, 16u32, 16u32, true, LAYER_TRANSLUCENT, true),
+        tex_id: 0xBEEFu16,
+        ao_bits: pack_ao_bits(0u8, 1u8, 2u8, 3u8),
+        light_sky: 13u8,
+        light_blk: pack_light_blk(1u8, 7u8, 12u8, 15u8),
+        tint_rgba: 0x33AA55FFu32,
+    }
+    assert quad_x(q) == 15u32
+    assert quad_y(q) == 9u32
+    assert quad_z(q) == 0u32
+    assert quad_face(q) == FACE_EAST
+    assert quad_w(q) == 16u32
+    assert quad_h(q) == 16u32
+    assert quad_flip_ao(q)
+    assert quad_layer(q) == LAYER_TRANSLUCENT
+    assert quad_emissive(q)
+    assert quad_area(q) == 256u32
+    assert quad_ao(q, 0u8) == 0u8
+    assert quad_ao(q, 1u8) == 1u8
+    assert quad_ao(q, 2u8) == 2u8
+    assert quad_ao(q, 3u8) == 3u8
+    assert quad_light_blk(q, 0u8) == 1u8
+    assert quad_light_blk(q, 1u8) == 7u8
+    assert quad_light_blk(q, 2u8) == 12u8
+    assert quad_light_blk(q, 3u8) == 15u8
+}
+
+test "palette ChunkSection compression promotion and padded unpack" {
+    let s: ChunkSection = section_new()
+    assert s.bits_per_entry == 0u8
+    assert s.data.len() == 0u64
+    assert s.non_air_count == 0u16
+    assert section_get(s, 7u32, 8u32, 9u32) == 0u16
+
+    // Uniform non-air stays at bpe 0 with 0 data words.
+    let u: ChunkSection = section_uniform(42u16)
+    assert u.bits_per_entry == 0u8 && u.data.len() == 0u64 && u.non_air_count == 4096u16
+    assert section_get(u, 15u32, 0u32, 12u32) == 42u16
+
+    // Insert 300 distinct states to exercise bpe 0 -> 1 -> 2 -> 4 -> 8 -> 16 (direct).
+    let k: u32 = 0u32
+    while k < 300u32 {
+        let x: u32 = k & 15u32
+        let z: u32 = (k >> 4u32) & 15u32
+        let y: u32 = k >> 8u32
+        section_set(mut s, x, y, z, (k + 1u32).to_u16())
+        if k == 0u32 { assert s.bits_per_entry == 1u8 }
+        if k == 1u32 { assert s.bits_per_entry == 2u8 }
+        if k == 3u32 { assert s.bits_per_entry == 4u8 }
+        if k == 15u32 { assert s.bits_per_entry == 8u8 }
+        if k == 255u32 { assert s.bits_per_entry == 16u8 }
+        k += 1u32
+    }
+    assert s.non_air_count == 300u16
+
+    let j: u32 = 0u32
+    while j < 300u32 {
+        assert section_get(s, j & 15u32, j >> 8u32, (j >> 4u32) & 15u32) == (j + 1u32).to_u16()
+        j += 1u32
+    }
+    assert section_get(s, 15u32, 15u32, 15u32) == 0u16
+    assert section_get(s, 16u32, 0u32, 0u32) == 0u16
+
+    // Clearing one entry back to air decrements non_air_count.
+    section_set(mut s, 0u32, 0u32, 0u32, 0u16)
+    assert s.non_air_count == 299u16 && section_get(s, 0u32, 0u32, 0u32) == 0u16
+
+    // Unpack into PaddedSection and verify halo face copy.
+    let pad: PaddedSection = padded_section_new()
+    section_unpack_padded(s, mut pad)
+    assert pad.non_air_count == 299u16
+    assert padded_section_get(pad, 1u32, 0u32, 0u32) == 2u16
+    assert padded_section_get_padded(pad, 1u32, 17u32, 1u32) == 0u16
+    section_set_halo_face(mut pad, FACE_UP, u)
+    assert padded_section_get_padded(pad, 1u32, 17u32, 1u32) == 42u16
+    section_set_halo_face(mut pad, FACE_DOWN, u)
+    assert padded_section_get_padded(pad, 16u32, 0u32, 16u32) == 42u16
+}
+
+test "single isolated stone emits 6 quads and 0 culled" {
+    let pal: [BlockRenderInfo; 6] = make_palette()
+    let sec: PaddedSection = padded_section_new()
+    padded_section_fill_light(mut sec, 10u8, 15u8)
+    padded_section_set(mut sec, 7u32, 8u32, 9u32, 1u16)
+
+    let culled: Vec<ChunkQuad> = Vec.with_capacity<ChunkQuad>(16u64)
+    let sc: MeshStats = mesh_section_culled(sec, pal, mut culled)
+    assert sc.solid == 6u32 && sc.cutout == 0u32 && sc.translucent == 0u32
+    assert sc.culled_faces == 0u32
+    assert culled.len() == 6u64
+
+    let face_mask: u8 = 0u8
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let q: ChunkQuad = culled[i]
+        assert quad_x(q) == 7u32 && quad_y(q) == 8u32 && quad_z(q) == 9u32
+        assert quad_w(q) == 1u32 && quad_h(q) == 1u32
+        assert q.tex_id == 1u16
+        assert q.ao_bits == 0xFFu8
+        assert q.light_sky == 15u8
+        assert q.light_blk == 0xAAAAu32
+        assert q.tint_rgba == TINT_WHITE
+        face_mask = face_mask | (1u8 << quad_face(q))
+        i += 1u64
+    }
+    assert face_mask == 0x3Fu8
+
+    let scratch: GreedyScratch = greedy_scratch_new()
+    let greedy: Vec<ChunkQuad> = Vec.with_capacity<ChunkQuad>(16u64)
+    let sg: MeshStats = mesh_section_greedy(sec, pal, mut scratch, mut greedy)
+    assert sg == sc && greedy.len() == 6u64
+}
+
+test "solid 16x16x16 surrounded by solid halo emits 0 quads and 24576 culled" {
+    let pal: [BlockRenderInfo; 6] = make_palette()
+    let sec: PaddedSection = padded_section_new()
+    padded_section_fill(mut sec, 1u16, 0u8, 0u8)
+
+    let out: Vec<ChunkQuad> = Vec.with_capacity<ChunkQuad>(16u64)
+    let sc: MeshStats = mesh_section_culled(sec, pal, mut out)
+    assert sc.solid == 0u32 && sc.cutout == 0u32 && sc.translucent == 0u32
+    assert sc.culled_faces == 24576u32
+    assert out.len() == 0u64
+
+    let scratch: GreedyScratch = greedy_scratch_new()
+    let sg: MeshStats = mesh_section_greedy(sec, pal, mut scratch, mut out)
+    assert sg.solid == 0u32 && sg.cutout == 0u32 && sg.translucent == 0u32
+    assert sg.culled_faces == 24576u32
+    assert out.len() == 0u64
+}
+
+test "solid 16x16x16 in air emits 1536 culled and merges to 6 greedy quads" {
+    let pal: [BlockRenderInfo; 6] = make_palette()
+    let sec: PaddedSection = padded_section_new()
+    let solid: ChunkSection = section_uniform(1u16)
+    section_unpack_padded(solid, mut sec)
+
+    let culled: Vec<ChunkQuad> = Vec.with_capacity<ChunkQuad>(2048u64)
+    let sc: MeshStats = mesh_section_culled(sec, pal, mut culled)
+    assert sc.solid == 1536u32 && sc.cutout == 0u32 && sc.translucent == 0u32
+    assert sc.culled_faces == 23040u32
+    assert culled.len() == 1536u64
+
+    let scratch: GreedyScratch = greedy_scratch_new()
+    let greedy: Vec<ChunkQuad> = Vec.with_capacity<ChunkQuad>(16u64)
+    let sg: MeshStats = mesh_section_greedy(sec, pal, mut scratch, mut greedy)
+    assert sg.solid == 6u32 && sg.cutout == 0u32 && sg.translucent == 0u32
+    assert sg.culled_faces == 23040u32
+    assert greedy.len() == 6u64
+    assert total_area(greedy.view_of()) == 1536u32
+
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let q: ChunkQuad = greedy[i]
+        assert quad_w(q) == 16u32 && quad_h(q) == 16u32
+        i += 1u64
+    }
+}
+
+test "flat 16x16 floor merges top and bottom from 256 quads to 1 quad each" {
+    let pal: [BlockRenderInfo; 6] = make_palette()
+    let sec: PaddedSection = padded_section_new()
+    let z: u32 = 0u32
+    while z < SECTION_SIZE {
+        let x: u32 = 0u32
+        while x < SECTION_SIZE {
+            padded_section_set(mut sec, x, 0u32, z, 1u16)
+            x += 1u32
+        }
+        z += 1u32
+    }
+
+    let culled: Vec<ChunkQuad> = Vec.with_capacity<ChunkQuad>(1024u64)
+    let sc: MeshStats = mesh_section_culled(sec, pal, mut culled)
+    assert sc.solid == 256u32 * 2u32 + 16u32 * 4u32
+
+    let scratch: GreedyScratch = greedy_scratch_new()
+    let greedy: Vec<ChunkQuad> = Vec.with_capacity<ChunkQuad>(16u64)
+    let sg: MeshStats = mesh_section_greedy(sec, pal, mut scratch, mut greedy)
+    assert sg.solid == 6u32
+    assert total_area(greedy.view_of()) == sc.solid
+}
+
+test "glass CULL_SELF cutout leaves and tinted greedy split" {
+    let pal: [BlockRenderInfo; 6] = make_palette()
+    let sec: PaddedSection = padded_section_new()
+    // Two adjacent glass blocks share 2 internal faces (12 - 2 = 10 visible, 2 culled).
+    padded_section_set(mut sec, 2u32, 2u32, 2u32, 2u16)
+    padded_section_set(mut sec, 3u32, 2u32, 2u32, 2u16)
+    // Two adjacent cutout leaves (no CULL_SELF): keep all 12 faces (0 culled).
+    padded_section_set(mut sec, 8u32, 2u32, 2u32, 3u16)
+    padded_section_set(mut sec, 9u32, 2u32, 2u32, 3u16)
+
+    let out: Vec<ChunkQuad> = Vec.with_capacity<ChunkQuad>(64u64)
+    let sc: MeshStats = mesh_section_culled(sec, pal, mut out)
+    assert sc.translucent == 10u32 && sc.cutout == 12u32 && sc.solid == 0u32
+    assert sc.culled_faces == 2u32
+
+    // Stone next to glass: glass face against stone is culled, stone face behind glass stays visible.
+    padded_section_clear(mut sec)
+    padded_section_set(mut sec, 4u32, 4u32, 4u32, 1u16)
+    padded_section_set(mut sec, 5u32, 4u32, 4u32, 2u16)
+    let s_sg: MeshStats = mesh_section_culled(sec, pal, mut out)
+    assert s_sg.solid == 6u32 && s_sg.translucent == 5u32 && s_sg.culled_faces == 1u32
+
+    // Adjacent tinted grass with distinct biome tints must NOT merge in greedy mode.
+    padded_section_clear(mut sec)
+    padded_section_set(mut sec, 1u32, 1u32, 1u32, 4u16)
+    padded_section_set(mut sec, 2u32, 1u32, 1u32, 4u16)
+    let tints: Vec<u32> = Vec.filled<u32>(SECTION_VOL.to_u64(), TINT_WHITE)
+    tints[section_idx(1u32, 1u32, 1u32).to_u64()] = 0x44AA33FFu32
+    tints[section_idx(2u32, 1u32, 1u32).to_u64()] = 0x887722FFu32
+    let scratch: GreedyScratch = greedy_scratch_new()
+    let st_diff: MeshStats = mesh_section_greedy_tinted(sec, pal, tints.view_of(), mut scratch, mut out)
+    assert st_diff.solid == 10u32
+
+    // Same biome tint allows merging the 4 shared side faces (10 -> 6).
+    tints[section_idx(2u32, 1u32, 1u32).to_u64()] = 0x44AA33FFu32
+    let st_same: MeshStats = mesh_section_greedy_tinted(sec, pal, tints.view_of(), mut scratch, mut out)
+    assert st_same.solid == 6u32
+}
+
+test "AO corner math anisotropy flip and CTM_LUT_256 bijection" {
+    assert compute_corner_ao(false, false, false) == 3u8
+    assert compute_corner_ao(true, false, false) == 2u8
+    assert compute_corner_ao(false, true, false) == 2u8
+    assert compute_corner_ao(false, false, true) == 2u8
+    assert compute_corner_ao(true, false, true) == 1u8
+    assert compute_corner_ao(false, true, true) == 1u8
+    assert compute_corner_ao(true, true, false) == 0u8
+    assert compute_corner_ao(true, true, true) == 0u8
+
+    assert !should_flip_ao(3u8, 3u8, 3u8, 3u8)
+    assert should_flip_ao(3u8, 1u8, 3u8, 3u8)
+    assert !should_flip_ao(1u8, 3u8, 3u8, 3u8)
+    assert should_flip_ao(255u8, 255u8, 255u8, 254u8)
+
+    // Exhaustive check over all 256 8-neighbor masks:
+    // 1. Every tile index is in 0..46.
+    // 2. All 47 tiles are hit at least once (exact surjection onto 0..46).
+    // 3. Clearing unbacked diagonals yields the identical tile index.
+    // 4. Direct CTM_LUT_256[m] equals ctm_tile_index(m).
+    let seen: [u8; 47] = [0u8; 47]
+    let m: u32 = 0u32
+    while m < 256u32 {
+        let mb: u8 = m.to_u8()
+        let tile: u8 = ctm_tile_index(mb)
+        assert tile < CTM_TILE_COUNT
+        assert CTM_LUT_256[m.to_u64()] == tile
+        let canon: u8 = ctm_canonical_mask(mb)
+        assert ctm_tile_index(canon) == tile
+        // Adding any diagonal whose cardinals are missing must not change the tile.
+        if (mb & (CTM_N | CTM_E)) != (CTM_N | CTM_E) {
+            assert ctm_tile_index(mb | CTM_NE) == tile
+        }
+        if (mb & (CTM_S | CTM_E)) != (CTM_S | CTM_E) {
+            assert ctm_tile_index(mb | CTM_SE) == tile
+        }
+        if (mb & (CTM_S | CTM_W)) != (CTM_S | CTM_W) {
+            assert ctm_tile_index(mb | CTM_SW) == tile
+        }
+        if (mb & (CTM_N | CTM_W)) != (CTM_N | CTM_W) {
+            assert ctm_tile_index(mb | CTM_NW) == tile
+        }
+        seen[tile.to_u64()] = 1u8
+        m += 1u32
+    }
+    let distinct: u32 = 0u32
+    let t: u64 = 0u64
+    while t < 47u64 {
+        distinct += seen[t].to_u32()
+        t += 1u64
+    }
+    assert distinct == 47u32
+    assert ctm_tile_index(0u8) == 0u8
+    assert ctm_tile_index(CTM_NE | CTM_SE | CTM_SW | CTM_NW) == 0u8
+    assert ctm_tile_index(0xFFu8) == 26u8
+    assert ctm_tile_index(CTM_N | CTM_E | CTM_S | CTM_W) == 46u8
+
+    // CTM emissive glass 3x3 top face: center gets base 100 + tile 26 = 126 and emissive bit.
+    let pal: [BlockRenderInfo; 6] = make_palette()
+    let sec: PaddedSection = padded_section_new()
+    let gz: u32 = 4u32
+    while gz <= 6u32 {
+        let gx: u32 = 4u32
+        while gx <= 6u32 {
+            padded_section_set(mut sec, gx, 4u32, gz, 5u16)
+            gx += 1u32
+        }
+        gz += 1u32
+    }
+    let quads: Vec<ChunkQuad> = Vec.with_capacity<ChunkQuad>(64u64)
+    let _st: MeshStats = mesh_section_culled(sec, pal, mut quads)
+    let found_center: bool = false
+    let qi: u64 = 0u64
+    while qi < quads.len() {
+        let q: ChunkQuad = quads[qi]
+        if quad_face(q) == FACE_UP && quad_x(q) == 5u32 && quad_y(q) == 4u32 && quad_z(q) == 5u32 {
+            assert q.tex_id == 126u16
+            assert quad_emissive(q)
+            found_center = true
+        }
+        qi += 1u64
+    }
+    assert found_center
+}
+
+test "in-section smooth AO step and exact greedy coverage equivalence" {
+    let pal: [BlockRenderInfo; 6] = make_palette()
+    let sec: PaddedSection = padded_section_new()
+    // Floor at (5, 4, 5) with a stone block at (5, 5, 4) touching its -Z edge:
+    // on FACE_UP (u=+Z, v=+X), corners c0 (-Z,-X) and c3 (-Z,+X) get side1=true -> AO 2;
+    // corners c1 (+Z,-X) and c2 (+Z,+X) remain AO 3.
+    padded_section_set(mut sec, 5u32, 4u32, 5u32, 1u16)
+    padded_section_set(mut sec, 5u32, 5u32, 4u32, 1u16)
+    let qv: Vec<ChunkQuad> = Vec.with_capacity<ChunkQuad>(32u64)
+    let _s: MeshStats = mesh_section_culled(sec, pal, mut qv)
+    let checked_ao: bool = false
+    let i: u64 = 0u64
+    while i < qv.len() {
+        let q: ChunkQuad = qv[i]
+        if quad_face(q) == FACE_UP && quad_x(q) == 5u32 && quad_y(q) == 4u32 && quad_z(q) == 5u32 {
+            assert quad_ao(q, 0u8) == 2u8
+            assert quad_ao(q, 1u8) == 3u8
+            assert quad_ao(q, 2u8) == 3u8
+            assert quad_ao(q, 3u8) == 2u8
+            checked_ao = true
+        }
+        i += 1u64
+    }
+    assert checked_ao
+
+    // Property test: pseudo-random mixed section across 8 seeds.
+    // Culled and greedy must cover the exact same (face, x, y, z, layer) set with zero overlap.
+    let culled: Vec<ChunkQuad> = Vec.with_capacity<ChunkQuad>(24576u64)
+    let greedy: Vec<ChunkQuad> = Vec.with_capacity<ChunkQuad>(24576u64)
+    let scratch: GreedyScratch = greedy_scratch_new()
+    let grid_c: Vec<u8> = Vec.filled<u8>(6u64 * SECTION_VOL.to_u64(), 0u8)
+    let grid_g: Vec<u8> = Vec.filled<u8>(6u64 * SECTION_VOL.to_u64(), 0u8)
+    let rng: u64 = 0x12345678_9ABCDEF0u64
+    let trial: u32 = 0u32
+    while trial < 8u32 {
+        padded_section_clear(mut sec)
+        let idx: u64 = 0u64
+        while idx < PADDED_VOL.to_u64() {
+            rng = mix_rng(rng)
+            let pick: u64 = (rng >> 32u64) % 8u64
+            let st: u16 = if pick < 3u64 { 0u16 } else { (pick - 2u64).to_u16() }
+            sec.states[idx] = st
+            sec.block_light[idx] = ((rng >> 8u64) & 15u64).to_u8()
+            sec.sky_light[idx] = ((rng >> 12u64) & 15u64).to_u8()
+            idx += 1u64
+        }
+        let _cnt: u16 = padded_section_recount(mut sec, pal)
+        let sc: MeshStats = mesh_section_culled(sec, pal, mut culled)
+        let sg: MeshStats = mesh_section_greedy(sec, pal, mut scratch, mut greedy)
+        assert sc.culled_faces == sg.culled_faces
+        assert sg.solid + sg.cutout + sg.translucent == greedy.len().to_u32()
+        assert sc.solid + sc.cutout + sc.translucent == culled.len().to_u32()
+        assert greedy.len() <= culled.len()
+        assert total_area(greedy.view_of()) == culled.len().to_u32()
+
+        let g: u64 = 0u64
+        while g < grid_c.len() {
+            grid_c[g] = 0u8
+            grid_g[g] = 0u8
+            g += 1u64
+        }
+        assert mark_quad_coverage(culled.view_of(), mut grid_c.view_of_mut())
+        assert mark_quad_coverage(greedy.view_of(), mut grid_g.view_of_mut())
+        let c: u64 = 0u64
+        while c < grid_c.len() {
+            assert grid_c[c] == grid_g[c]
+            c += 1u64
+        }
+        trial += 1u32
+    }
+}
+
+test "cull_sections visibility large coordinates and capacity truncation" {
+    let vp: math.M4 = math.m4_mul(
+        math.m4_perspective(math.HALF_PI, 1.0f32, 1.0f32, 100.0f32),
+        math.m4_look_at(
+            math.v3(0.0f32, 0.0f32, 0.0f32),
+            math.v3(0.0f32, 0.0f32, -1.0f32),
+            math.v3(0.0f32, 1.0f32, 0.0f32),
+        ),
+    )
+    let fr: math.Frustum = math.frustum_from_vp(vp)
+
+    // Camera at (10_000_000, 64, -32): section (625000, 4, -4) sits at rel z in [-32, -16] (visible).
+    let base_sx: i32 = 625000i32
+    let coords: [(i32, i32, i32); 5] = [
+        (base_sx, 4i32, -4i32),   // 0: ahead in view
+        (base_sx, 4i32, 2i32),    // 1: behind camera
+        (base_sx, 4i32, -20i32),  // 2: beyond far plane
+        (base_sx - 10i32, 4i32, -4i32), // 3: far left
+        (base_sx, 4i32, -3i32),   // 4: straddling near plane (rel z in [-16, 0])
+    ]
+    let vis: [u32; 8] = [0u32; 8]
+    let n: u32 = cull_sections(fr, coords, 10000000.0f64, 64.0f64, -32.0f64, mut vis)
+    assert n == 2u32
+    assert vis[0u64] == 0u32 && vis[1u64] == 4u32
+
+    // Output capacity truncation stops cleanly and returns exact count written.
+    let tiny: [u32; 1] = [99u32; 1]
+    let nt: u32 = cull_sections(fr, coords, 10000000.0f64, 64.0f64, -32.0f64, mut tiny)
+    assert nt == 1u32 && tiny[0u64] == 0u32
+
+    let empty: [u32; 0] = []
+    assert cull_sections(fr, coords, 10000000.0f64, 64.0f64, -32.0f64, mut empty) == 0u32
+}
+
+test "zero heap allocation budget across chunk hot paths" {
+    let pal: [BlockRenderInfo; 6] = make_palette()
+    let sec: PaddedSection = padded_section_new()
+    padded_section_fill_light(mut sec, 12u8, 15u8)
+    let y: u32 = 0u32
+    while y < 4u32 {
+        let z: u32 = 0u32
+        while z < 4u32 {
+            let x: u32 = 0u32
+            while x < 4u32 {
+                padded_section_set(mut sec, x + 2u32, y + 2u32, z + 2u32, 1u16)
+                x += 1u32
+            }
+            z += 1u32
+        }
+        y += 1u32
+    }
+    let scratch: GreedyScratch = greedy_scratch_new()
+    let out_culled: Vec<ChunkQuad> = Vec.with_capacity<ChunkQuad>(512u64)
+    let out_greedy: Vec<ChunkQuad> = Vec.with_capacity<ChunkQuad>(512u64)
+    let vp: math.M4 = math.m4_mul(
+        math.m4_perspective(math.HALF_PI, 1.0f32, 1.0f32, 128.0f32),
+        math.m4_look_at(
+            math.v3(0.0f32, 0.0f32, 0.0f32),
+            math.v3(0.0f32, 0.0f32, -1.0f32),
+            math.v3(0.0f32, 1.0f32, 0.0f32),
+        ),
+    )
+    let fr: math.Frustum = math.frustum_from_vp(vp)
+    let coords: [(i32, i32, i32); 3] = [(0i32, 0i32, -2i32), (0i32, 0i32, 3i32), (0i32, 0i32, -4i32)]
+    let out_vis: [u32; 4] = [0u32; 4]
+
+    // Warm pass verifies reuse after non-empty clear.
+    let c1: u32 = zero_alloc_hot_paths(sec, pal, mut scratch, mut out_culled, mut out_greedy, fr, coords, mut out_vis)
+    let c2: u32 = zero_alloc_hot_paths(sec, pal, mut scratch, mut out_culled, mut out_greedy, fr, coords, mut out_vis)
+    assert c1 == c2
+    assert out_culled.len() == 96u64
+    assert out_greedy.len() == 6u64
+    assert out_vis[0u64] == 0u32 && out_vis[1u64] == 2u32
+}
+
+test "edge cases halo faces smooth lighting AO flip and bad inputs" {
+    let pal: [BlockRenderInfo; 6] = make_palette()
+
+    // Uniform non-air section split via write of 0 preserves all other 4095 voxels.
+    let u: ChunkSection = section_uniform(77u16)
+    section_set(mut u, 3u32, 4u32, 5u32, 0u16)
+    assert u.bits_per_entry == 1u8 && u.non_air_count == 4095u16
+    assert section_get(u, 3u32, 4u32, 5u32) == 0u16
+    assert section_get(u, 0u32, 0u32, 0u32) == 77u16
+    assert section_get(u, 15u32, 15u32, 15u32) == 77u16
+
+    // All 6 halo face copies place distinct marker IDs on the right shell coordinates.
+    let pad: PaddedSection = padded_section_new()
+    section_set_halo_face(mut pad, FACE_DOWN, section_uniform(10u16))
+    section_set_halo_face(mut pad, FACE_UP, section_uniform(11u16))
+    section_set_halo_face(mut pad, FACE_NORTH, section_uniform(12u16))
+    section_set_halo_face(mut pad, FACE_SOUTH, section_uniform(13u16))
+    section_set_halo_face(mut pad, FACE_WEST, section_uniform(14u16))
+    section_set_halo_face(mut pad, FACE_EAST, section_uniform(15u16))
+    assert padded_section_get_padded(pad, 8u32, 0u32, 8u32) == 10u16
+    assert padded_section_get_padded(pad, 8u32, 17u32, 8u32) == 11u16
+    assert padded_section_get_padded(pad, 8u32, 8u32, 0u32) == 12u16
+    assert padded_section_get_padded(pad, 8u32, 8u32, 17u32) == 13u16
+    assert padded_section_get_padded(pad, 0u32, 8u32, 8u32) == 14u16
+    assert padded_section_get_padded(pad, 17u32, 8u32, 8u32) == 15u16
+
+    // Smooth lighting does not leak light=0 from inside an adjacent opaque wall,
+    // and a diagonal occluder at c1 (+Z, -X) on FACE_UP triggers flip_ao == true.
+    let sec: PaddedSection = padded_section_new()
+    padded_section_fill_light(mut sec, 12u8, 14u8)
+    padded_section_set(mut sec, 5u32, 4u32, 5u32, 1u16)
+    padded_section_set(mut sec, 4u32, 5u32, 6u32, 1u16) // corner c1 (+Z, -X) of (5,4,5) FACE_UP
+    padded_section_set_light(mut sec, 5u32, 6u32, 7u32, 0u8, 0u8) // dark inside the opaque stone
+    let out: Vec<ChunkQuad> = Vec.with_capacity<ChunkQuad>(64u64)
+    let _st: MeshStats = mesh_section_culled(sec, pal, mut out)
+    let verified: bool = false
+    let i: u64 = 0u64
+    while i < out.len() {
+        let q: ChunkQuad = out[i]
+        if quad_face(q) == FACE_UP && quad_x(q) == 5u32 && quad_y(q) == 4u32 && quad_z(q) == 5u32 {
+            assert quad_ao(q, 0u8) == 3u8
+            assert quad_ao(q, 1u8) == 2u8
+            assert quad_ao(q, 2u8) == 3u8
+            assert quad_ao(q, 3u8) == 3u8
+            assert quad_flip_ao(q)
+            assert quad_light_blk(q, 1u8) == 12u8
+            assert q.light_sky == 14u8
+            verified = true
+        }
+        i += 1u64
+    }
+    assert verified
+
+    // Malformed PaddedSection, undersized GreedyScratch, and corrupt bpe fail closed without trapping.
+    let bad_pad: PaddedSection = PaddedSection {
+        states: Vec.new<u16>(),
+        block_light: Vec.new<u8>(),
+        sky_light: Vec.new<u8>(),
+        non_air_count: 1u16,
+    }
+    let bad_sc: MeshStats = mesh_section_culled(bad_pad, pal, mut out)
+    assert bad_sc.solid == 0u32 && out.len() == 0u64
+
+    let bad_scratch: GreedyScratch = GreedyScratch { cells: Vec.new<GreedyCell>() }
+    let bad_sg: MeshStats = mesh_section_greedy(sec, pal, mut bad_scratch, mut out)
+    assert bad_sg.solid == 0u32 && out.len() == 0u64
+
+    let bad_sec: ChunkSection = ChunkSection {
+        palette: Vec.new<u16>(),
+        bits_per_entry: 3u8,
+        data: Vec.new<u64>(),
+        non_air_count: 0u16,
+    }
+    assert section_get(bad_sec, 0u32, 0u32, 0u32) == 0u16
+    section_set(mut bad_sec, 0u32, 0u32, 0u32, 1u16)
+    assert bad_sec.non_air_count == 0u16
+
+    // Out-of-range block state is treated as air, and invalid layer normalizes to LAYER_SOLID.
+    let weird_pal: [BlockRenderInfo; 2] = [
+        block_info_air(),
+        block_info_uniform(BLOCK_OPAQUE | BLOCK_FULL_CUBE, 99u8, 7u16),
+    ]
+    padded_section_clear(mut sec)
+    padded_section_set(mut sec, 1u32, 1u32, 1u32, 1u16)
+    padded_section_set(mut sec, 2u32, 1u32, 1u32, 5000u16)
+    let ws: MeshStats = mesh_section_culled(sec, weird_pal, mut out)
+    assert ws.solid == 6u32 && ws.cutout == 0u32 && ws.translucent == 0u32 && out.len() == 6u64
+    assert quad_layer(out[0u64]) == LAYER_SOLID
+
+    // 16x16 CTM glass sheet in air: top merges to 9 quads (4 corners + 4 edges + 14x14 center).
+    padded_section_clear(mut sec)
+    let gz: u32 = 0u32
+    while gz < SECTION_SIZE {
+        let gx: u32 = 0u32
+        while gx < SECTION_SIZE {
+            padded_section_set(mut sec, gx, 0u32, gz, 5u16)
+            gx += 1u32
+        }
+        gz += 1u32
+    }
+    let scratch: GreedyScratch = greedy_scratch_new()
+    let ctm_stats: MeshStats = mesh_section_greedy(sec, pal, mut scratch, mut out)
+    let top_quads: u32 = 0u32
+    let qi: u64 = 0u64
+    while qi < out.len() {
+        if quad_face(out[qi]) == FACE_UP { top_quads += 1u32 }
+        qi += 1u64
+    }
+    assert top_quads == 9u32
+    assert ctm_stats.translucent == out.len().to_u32()
+}

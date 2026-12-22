@@ -1,0 +1,421 @@
+namespace importer
+
+// Pure-Blood ZIP archive inspector and deterministic import plan builder.
+// Automatically detects and strips an optional single GitHub top-level
+// `<repo>-<sha>/` wrapper directory while rejecting unsafe paths and symlinks.
+
+/// Runtime asset category assigned to an allowed normalized resource path.
+@derive(Copy, Eq)
+pub enum AssetKind {
+    /// PNG texture under `assets/<ns>/textures/` (decoded and packed into the atlas).
+    TexturePng,
+    /// Texture metadata sidecar (such as `.png.mcmeta`) under `assets/<ns>/textures/`.
+    TextureMeta,
+    /// Block/item model or item definition under `assets/<ns>/models/` or `assets/<ns>/items/`.
+    Model,
+    /// Blockstate definition under `assets/<ns>/blockstates/`.
+    Blockstate,
+    /// Recipe definition under `data/<ns>/recipe/` or `data/<ns>/recipes/`.
+    Recipe,
+    /// Localization table under `assets/<ns>/lang/`.
+    Lang,
+    /// Tag definition under `data/<ns>/tags/`.
+    Tag,
+    /// Sound asset under `assets/<ns>/sounds/` or `assets/<ns>/sounds.json`.
+    Sound,
+    /// Any other allowed runtime asset or data file (for example loot tables or chemical data).
+    Other,
+}
+
+/// Summary report returned by `inspect_archive` and `compile_archive_to_clot`.
+pub struct ImportReport {
+    /// Total number of Central Directory entries in the archive.
+    pub total_entries: u32,
+    /// Number of included PNG texture assets.
+    pub included_textures: u32,
+    /// Number of included model and item definition assets.
+    pub included_models: u32,
+    /// Number of included blockstate assets.
+    pub included_blockstates: u32,
+    /// Number of included recipe assets.
+    pub included_recipes: u32,
+    /// Number of included localization files.
+    pub included_langs: u32,
+    /// Number of entries explicitly rejected by security, deny-list, or license exclusion rules.
+    pub excluded_count: u32,
+    /// Number of non-asset or duplicate entries skipped (directories, docs outside policy, etc.).
+    pub skipped_non_asset: u32,
+    /// Width in pixels of the compiled RGBA8 atlas (`0` during inspection or when empty).
+    pub atlas_w: u32,
+    /// Height in pixels of the compiled RGBA8 atlas (`0` during inspection or when empty).
+    pub atlas_h: u32,
+    /// Total byte length of the compiled `.clot` image (`0` during inspection).
+    pub clot_bytes: u64,
+    /// Non-fatal warnings recorded during inspection or compilation.
+    pub warnings: Vec<str>,
+}
+
+priv struct PlannedEntry {
+    pub entry_idx: u64,
+    pub canon: str,
+    pub kind: AssetKind,
+}
+
+priv struct ImportPlan {
+    pub entries: Vec<PlannedEntry>,
+    pub included_total: u32,
+    pub report: ImportReport,
+}
+
+priv fn is_reserved_root_dir(seg: [u8]) -> bool {
+    if seg.len() == 0u64 || seg[0u64] == '.' {
+        return true
+    }
+    if bytes_eq_ascii_ci(seg, "assets")
+        || bytes_eq_ascii_ci(seg, "data")
+        || bytes_eq_ascii_ci(seg, "src")
+        || bytes_eq_ascii_ci(seg, "docs")
+        || bytes_eq_ascii_ci(seg, "images")
+        || bytes_eq_ascii_ci(seg, "meta-inf")
+        || bytes_eq_ascii_ci(seg, "gradle")
+        || bytes_eq_ascii_ci(seg, "scripts")
+        || bytes_eq_ascii_ci(seg, "buildsrc")
+        || bytes_eq_ascii_ci(seg, "annotation-processor")
+        || bytes_eq_ascii_ci(seg, "common")
+        || bytes_eq_ascii_ci(seg, "neoforge")
+        || bytes_eq_ascii_ci(seg, "fabric")
+        || bytes_eq_ascii_ci(seg, "gui")
+        || bytes_eq_ascii_ci(seg, "library")
+        || bytes_eq_ascii_ci(seg, "changelog")
+        || bytes_eq_ascii_ci(seg, "debug")
+        || bytes_eq_ascii_ci(seg, "vanillaserver")
+        || bytes_eq_ascii_ci(seg, "enderio")
+        || bytes_eq_ascii_ci(seg, "endercore")
+        || bytes_eq_ascii_ci(seg, "enderio-modded-conduits")
+        || bytes_eq_ascii_ci(seg, "repackage")
+        || bytes_eq_ascii_ci(seg, "abego")
+    {
+        return true
+    }
+    starts_with_ascii_ci(seg, "refinedstorage-") || ends_with_ascii_ci(seg, "-compat")
+}
+
+priv fn first_slash_pos(raw: [u8]) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if raw[i] == '/' {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Detects the byte length (including trailing `/`) of a shared top-level GitHub wrapper
+/// directory prefix across all safe entries in `arch`, or `0` when none applies.
+priv fn detect_wrapper_prefix_len(zip_bytes: [u8], arch: zip.ZipArchive) -> u64 {
+    let n: u64 = arch.entries.len()
+    let has_ref: bool = false
+    let ref_idx: u64 = 0u64
+    let ref_slash: u64 = 0u64
+
+    let i: u64 = 0u64
+    while i < n {
+        let e: zip.ZipEntry = arch.entries[i]
+        let name: [u8] = zip.entry_name(zip_bytes, e)
+        if !e.is_symlink && zip.is_safe_rel_path(name) && !contains_del_byte(name) {
+            let slash: u64 = match first_slash_pos(name) {
+                .None => return 0u64,
+                .Some(pos) => pos,
+            }
+            if slash == 0u64 {
+                return 0u64
+            }
+            let seg: [u8] = name[0u64..slash]
+            if !has_ref {
+                if is_reserved_root_dir(seg) {
+                    return 0u64
+                }
+                has_ref = true
+                ref_idx = i
+                ref_slash = slash
+            } else {
+                let ref_name: [u8] = zip.entry_name(zip_bytes, arch.entries[ref_idx])
+                if slash != ref_slash || !std.bytes.eq(seg, ref_name[0u64..ref_slash]) {
+                    return 0u64
+                }
+            }
+        }
+        i += 1u64
+    }
+
+    if has_ref { ref_slash + 1u64 } else { 0u64 }
+}
+
+priv fn classify_asset_kind(canon: [u8]) -> AssetKind {
+    let is_data: bool = starts_with_bytes(canon, "data/")
+    let ns_start: u64 = if is_data { 5u64 } else { 7u64 }
+    let n: u64 = canon.len()
+    let ns_end: u64 = ns_start
+    while ns_end < n && canon[ns_end] != '/' {
+        ns_end += 1u64
+    }
+    if ns_end + 1u64 >= n {
+        return .Other
+    }
+    let rest: [u8] = canon[ns_end + 1u64..n]
+    let base: [u8] = base_name_slice(rest)
+
+    if is_data {
+        if starts_with_bytes(rest, "recipe/") || starts_with_bytes(rest, "recipes/") {
+            .Recipe
+        } else if starts_with_bytes(rest, "tags/") {
+            .Tag
+        } else {
+            .Other
+        }
+    } else {
+        if starts_with_bytes(rest, "textures/") {
+            if ends_with_ascii_ci(base, ".png") {
+                .TexturePng
+            } else {
+                .TextureMeta
+            }
+        } else if starts_with_bytes(rest, "models/") || starts_with_bytes(rest, "items/") {
+            .Model
+        } else if starts_with_bytes(rest, "blockstates/") {
+            .Blockstate
+        } else if starts_with_bytes(rest, "lang/") {
+            .Lang
+        } else if starts_with_bytes(rest, "sounds/") || std.bytes.eq(rest, "sounds.json") {
+            .Sound
+        } else {
+            .Other
+        }
+    }
+}
+
+priv fn planned_cmp(
+    zip_bytes: [u8],
+    arch: zip.ZipArchive,
+    items: [PlannedEntry],
+    a: u64,
+    b: u64,
+) -> i32 {
+    let c: i32 = bytes_cmp(items[a].canon, items[b].canon)
+    if c != 0i32 {
+        return c
+    }
+    let na: [u8] = zip.entry_name(zip_bytes, arch.entries[items[a].entry_idx])
+    let nb: [u8] = zip.entry_name(zip_bytes, arch.entries[items[b].entry_idx])
+    let nc: i32 = bytes_cmp(na, nb)
+    if nc != 0i32 {
+        return nc
+    }
+    if items[a].entry_idx < items[b].entry_idx {
+        -1i32
+    } else if items[a].entry_idx > items[b].entry_idx {
+        1i32
+    } else {
+        0i32
+    }
+}
+
+priv fn sift_down_planned(
+    zip_bytes: [u8],
+    arch: zip.ZipArchive,
+    items: [PlannedEntry],
+    mut order: Vec<u64>,
+    start: u64,
+    end: u64,
+) {
+    let root: u64 = start
+    loop {
+        let left: u64 = root * 2u64 + 1u64
+        if left >= end {
+            return
+        }
+        let swap_idx: u64 = root
+        if planned_cmp(zip_bytes, arch, items, order[swap_idx], order[left]) < 0i32 {
+            swap_idx = left
+        }
+        let right: u64 = left + 1u64
+        if right < end && planned_cmp(zip_bytes, arch, items, order[swap_idx], order[right]) < 0i32 {
+            swap_idx = right
+        }
+        if swap_idx == root {
+            return
+        }
+        let tmp: u64 = order[root]
+        order[root] = order[swap_idx]
+        order[swap_idx] = tmp
+        root = swap_idx
+    }
+}
+
+priv fn sort_planned_order(
+    zip_bytes: [u8],
+    arch: zip.ZipArchive,
+    items: [PlannedEntry],
+) -> Vec<u64> {
+    let n: u64 = items.len()
+    let order: Vec<u64> = Vec.with_capacity<u64>(n)
+    let i: u64 = 0u64
+    while i < n {
+        order.push(i)
+        i += 1u64
+    }
+    if n < 2u64 {
+        return order
+    }
+    let start: u64 = n / 2u64
+    loop {
+        start -= 1u64
+        sift_down_planned(zip_bytes, arch, items, mut order, start, n)
+        if start == 0u64 {
+            break
+        }
+    }
+    let end: u64 = n - 1u64
+    while end > 0u64 {
+        let tmp: u64 = order[end]
+        order[end] = order[0u64]
+        order[0u64] = tmp
+        sift_down_planned(zip_bytes, arch, items, mut order, 0u64, end)
+        end -= 1u64
+    }
+    order
+}
+
+priv fn plan_open_archive(
+    kind: UpstreamKind,
+    zip_bytes: [u8],
+    arch: zip.ZipArchive,
+) -> ImportPlan {
+    let n: u64 = arch.entries.len()
+    let prefix_len: u64 = detect_wrapper_prefix_len(zip_bytes, arch)
+    let raw_planned: Vec<PlannedEntry> = Vec.new<PlannedEntry>()
+    let warnings: Vec<str> = Vec.new<str>()
+    let excluded_count: u64 = 0u64
+    let skipped_non_asset: u64 = 0u64
+
+    let i: u64 = 0u64
+    while i < n {
+        let e: zip.ZipEntry = arch.entries[i]
+        let raw_name: [u8] = zip.entry_name(zip_bytes, e)
+        if e.is_symlink {
+            excluded_count += 1u64
+            warnings.push("excluded symlink entry")
+        } else if !zip.is_safe_rel_path(raw_name) || contains_del_byte(raw_name) {
+            excluded_count += 1u64
+            warnings.push("excluded unsafe path entry")
+        } else if e.is_dir {
+            skipped_non_asset += 1u64
+        } else if raw_name.len() <= prefix_len {
+            skipped_non_asset += 1u64
+        } else {
+            let stripped: [u8] = raw_name[prefix_len..raw_name.len()]
+            match try_slice_to_str(stripped) {
+                .None => {
+                    excluded_count += 1u64
+                    warnings.push("excluded non-UTF-8 path entry")
+                },
+                .Some(norm_path) => {
+                    match classify_path(kind, norm_path) {
+                        .Excluded => excluded_count += 1u64,
+                        .SkippedNonAsset => skipped_non_asset += 1u64,
+                        .Allowed => {
+                            match normalize_resource_path(norm_path) {
+                                .None => skipped_non_asset += 1u64,
+                                .Some(canon) => {
+                                    let ak: AssetKind = classify_asset_kind(canon)
+                                    raw_planned.push(PlannedEntry {
+                                        entry_idx: i,
+                                        canon: move canon,
+                                        kind: ak,
+                                    })
+                                },
+                            }
+                        },
+                    }
+                },
+            }
+        }
+        i += 1u64
+    }
+
+    // Sort by canonical resource path (worst-case O(N log N), no hash map) and deduplicate.
+    let order: Vec<u64> = sort_planned_order(zip_bytes, arch, raw_planned.view_of())
+    let dedup: Vec<PlannedEntry> = Vec.with_capacity<PlannedEntry>(order.len())
+    let included_textures: u64 = 0u64
+    let included_models: u64 = 0u64
+    let included_blockstates: u64 = 0u64
+    let included_recipes: u64 = 0u64
+    let included_langs: u64 = 0u64
+    let included_total: u64 = 0u64
+
+    let k: u64 = 0u64
+    while k < order.len() {
+        let cur_idx: u64 = order[k]
+        let is_dup: bool = false
+        if k > 0u64 {
+            let prev_idx: u64 = order[k - 1u64]
+            if std.bytes.eq(raw_planned[cur_idx].canon, raw_planned[prev_idx].canon) {
+                is_dup = true
+            }
+        }
+        if is_dup {
+            skipped_non_asset += 1u64
+            warnings.push(concat_two("skipped duplicate asset: ", raw_planned[cur_idx].canon))
+        } else {
+            let ak: AssetKind = raw_planned[cur_idx].kind
+            match ak {
+                .TexturePng => included_textures += 1u64,
+                .Model => included_models += 1u64,
+                .Blockstate => included_blockstates += 1u64,
+                .Recipe => included_recipes += 1u64,
+                .Lang => included_langs += 1u64,
+                _ => (),
+            }
+            included_total += 1u64
+            dedup.push(PlannedEntry {
+                entry_idx: raw_planned[cur_idx].entry_idx,
+                canon: raw_planned[cur_idx].canon.clone(),
+                kind: ak,
+            })
+        }
+        k += 1u64
+    }
+
+    ImportPlan {
+        entries: move dedup,
+        included_total: saturating_u32(included_total),
+        report: ImportReport {
+            total_entries: saturating_u32(n),
+            included_textures: saturating_u32(included_textures),
+            included_models: saturating_u32(included_models),
+            included_blockstates: saturating_u32(included_blockstates),
+            included_recipes: saturating_u32(included_recipes),
+            included_langs: saturating_u32(included_langs),
+            excluded_count: saturating_u32(excluded_count),
+            skipped_non_asset: saturating_u32(skipped_non_asset),
+            atlas_w: 0u32,
+            atlas_h: 0u32,
+            clot_bytes: 0u64,
+            warnings: move warnings,
+        },
+    }
+}
+
+/// Inspects `zip_bytes` without decompressing any entry payload, stripping an optional
+/// GitHub `<repo>-<sha>/` top-level directory prefix and classifying every entry under `kind`.
+pub fn inspect_archive(
+    kind: UpstreamKind,
+    zip_bytes: [u8],
+    max_entries: u32,
+    max_total_uncomp: u64,
+) -> ImportReport fails { zip.ZipError } {
+    let arch: zip.ZipArchive = zip.open_zip(zip_bytes, max_entries, max_total_uncomp)?
+    let plan: ImportPlan = plan_open_archive(kind, zip_bytes, arch)
+    plan.report
+}

@@ -1,0 +1,526 @@
+namespace importer
+
+// Hard-enforced upstream license profiles, deny-list policies, and
+// `THIRD_PARTY_LICENSES.md` renderer for Wave 5 mod asset imports.
+
+/// Supported Wave 5 upstream mod families audited for clean-room asset import.
+@derive(Copy, Eq)
+pub enum UpstreamKind {
+    /// `mekanism/Mekanism` (MIT, excluding Mojang-derived shaders, brand marks, and third-party compat).
+    Mekanism,
+    /// `Team-EnderIO/EnderIO` (Unlicense / CC0-1.0, excluding all `.ogg` audio, non-`en_us` langs, and `IOConfigWidget`).
+    EnderIo,
+    /// `refinedmods/refinedstorage2` (MIT, excluding BSD-3-Clause `abego/treelayout`, `docs/assets`, and `images`).
+    RefinedStorage,
+    /// `mezz/JustEnoughItems` (MIT, excluding non-`jei` compat and code/authoring files).
+    Jei,
+}
+
+/// Pinned upstream repository and license metadata used for attribution output.
+pub struct UpstreamProfile {
+    /// Canonical upstream mod family identifier.
+    pub kind: UpstreamKind,
+    /// Primary compatibility mod/namespace identifier (for example `"mekanism"`).
+    pub id: str,
+    /// Upstream GitHub `owner/repo` slug.
+    pub repo: str,
+    /// Full 40-character pinned upstream Git commit SHA.
+    pub pinned_sha: str,
+    /// SPDX license expression covering approved upstream runtime assets.
+    pub spdx: str,
+    /// Verbatim upstream copyright or public-domain notice line.
+    pub copyright_line: str,
+    /// Direct URL to the pinned upstream license file.
+    pub notice_url: str,
+}
+
+/// Policy classification result for a single normalized archive path.
+@derive(Copy, Eq)
+pub enum PathVerdict {
+    /// Allowed runtime asset or data file inside `assets/<ns>/` or `data/<ns>/`.
+    Allowed,
+    /// Explicitly rejected by security, deny-list, or upstream license exclusion rules.
+    Excluded,
+    /// Benign non-asset file (such as `README.md`, `LICENSE`, or a directory entry) that is skipped.
+    SkippedNonAsset,
+}
+
+/// Returns the verified Wave 5 pinned `UpstreamProfile` for `kind`.
+pub fn upstream_profile(kind: UpstreamKind) -> UpstreamProfile {
+    match kind {
+        .Mekanism => UpstreamProfile {
+            kind: .Mekanism,
+            id: "mekanism",
+            repo: "mekanism/Mekanism",
+            pinned_sha: "e5545c9cf056563590287e6e4f6e0ee1d2c10919",
+            spdx: "MIT",
+            copyright_line: "Copyright (c) 2017-2025 Aidan C. Brady",
+            notice_url: "https://github.com/mekanism/Mekanism/blob/e5545c9cf056563590287e6e4f6e0ee1d2c10919/LICENSE",
+        },
+        .EnderIo => UpstreamProfile {
+            kind: .EnderIo,
+            id: "enderio",
+            repo: "Team-EnderIO/EnderIO",
+            pinned_sha: "f13c8fb2a3e1b0fe7208c3cb4ec535b566376429",
+            spdx: "Unlicense OR CC0-1.0",
+            copyright_line: "Public domain dedication by CrazyPants, Team Ender IO, and contributors (Unlicense / CC0-1.0)",
+            notice_url: "https://github.com/Team-EnderIO/EnderIO/blob/f13c8fb2a3e1b0fe7208c3cb4ec535b566376429/LICENSE.txt",
+        },
+        .RefinedStorage => UpstreamProfile {
+            kind: .RefinedStorage,
+            id: "refinedstorage",
+            repo: "refinedmods/refinedstorage2",
+            pinned_sha: "2cc9de770b9bdfce58c0260efd5a474f5b675fe9",
+            spdx: "MIT",
+            copyright_line: "Copyright (c) 2020 - 2026 Refined Mods",
+            notice_url: "https://github.com/refinedmods/refinedstorage2/blob/2cc9de770b9bdfce58c0260efd5a474f5b675fe9/LICENSE.md",
+        },
+        .Jei => UpstreamProfile {
+            kind: .Jei,
+            id: "jei",
+            repo: "mezz/JustEnoughItems",
+            pinned_sha: "80ccd3ea0d95f27da234a6a7fc11299d97bb35e1",
+            spdx: "MIT",
+            copyright_line: "Copyright (c) 2014-2015 mezz",
+            notice_url: "https://github.com/mezz/JustEnoughItems/blob/80ccd3ea0d95f27da234a6a7fc11299d97bb35e1/LICENSE.txt",
+        },
+    }
+}
+
+priv fn is_denied_global_ext(base: [u8]) -> bool {
+    if ends_with_ascii_ci(base, ".java")
+        || ends_with_ascii_ci(base, ".class")
+        || ends_with_ascii_ci(base, ".jar")
+        || contains_ascii_ci(base, ".gradle")
+        || ends_with_ascii_ci(base, ".kts")
+        || ends_with_ascii_ci(base, ".kt")
+        || ends_with_ascii_ci(base, ".py")
+        || ends_with_ascii_ci(base, ".sh")
+        || ends_with_ascii_ci(base, ".bat")
+        || ends_with_ascii_ci(base, ".cmd")
+        || ends_with_ascii_ci(base, ".ps1")
+        || ends_with_ascii_ci(base, ".dll")
+        || ends_with_ascii_ci(base, ".so")
+        || ends_with_ascii_ci(base, ".dylib")
+        || ends_with_ascii_ci(base, ".exe")
+        || ends_with_ascii_ci(base, ".blend")
+        || ends_with_ascii_ci(base, ".blend1")
+        || ends_with_ascii_ci(base, ".bbmodel")
+        || ends_with_ascii_ci(base, ".psd")
+        || ends_with_ascii_ci(base, ".xcf")
+        || ends_with_ascii_ci(base, ".accesswidener")
+        || ends_with_ascii_ci(base, ".zs")
+        || ends_with_ascii_ci(base, ".vsh")
+        || ends_with_ascii_ci(base, ".fsh")
+        || ends_with_ascii_ci(base, ".gsh")
+        || ends_with_ascii_ci(base, ".csh")
+        || ends_with_ascii_ci(base, ".glsl")
+        || ends_with_ascii_ci(base, ".tesc")
+        || ends_with_ascii_ci(base, ".tese")
+    {
+        return true
+    }
+    bytes_eq_ascii_ci(base, "accesstransformer.cfg")
+        || bytes_eq_ascii_ci(base, "gradle.properties")
+        || bytes_eq_ascii_ci(base, "gradlew")
+        || bytes_eq_ascii_ci(base, "gradlew.bat")
+}
+
+priv fn is_allowed_runtime_ext(base: [u8]) -> bool {
+    ends_with_ascii_ci(base, ".png")
+        || ends_with_ascii_ci(base, ".mcmeta")
+        || ends_with_ascii_ci(base, ".json")
+        || ends_with_ascii_ci(base, ".obj")
+        || ends_with_ascii_ci(base, ".mtl")
+        || ends_with_ascii_ci(base, ".ogg")
+        || ends_with_ascii_ci(base, ".lang")
+}
+
+priv fn is_denied_global_segment(seg: [u8]) -> bool {
+    if seg.len() == 0u64 || seg[0u64] == '.' {
+        return true
+    }
+    bytes_eq_ascii_ci(seg, "meta-inf")
+        || bytes_eq_ascii_ci(seg, "docs")
+        || bytes_eq_ascii_ci(seg, "images")
+        || bytes_eq_ascii_ci(seg, "gradle")
+        || bytes_eq_ascii_ci(seg, "buildsrc")
+        || bytes_eq_ascii_ci(seg, "annotation-processor")
+        || bytes_eq_ascii_ci(seg, "scripts")
+        || ends_with_ascii_ci(seg, "-compat")
+}
+
+priv fn is_denied_prefix_segment(seg: [u8]) -> bool {
+    bytes_eq_ascii_ci(seg, "java")
+        || bytes_eq_ascii_ci(seg, "kotlin")
+        || bytes_eq_ascii_ci(seg, "scala")
+        || bytes_eq_ascii_ci(seg, "test")
+        || bytes_eq_ascii_ci(seg, "gametest")
+        || bytes_eq_ascii_ci(seg, "integration")
+        || bytes_eq_ascii_ci(seg, "debug")
+        || ends_with_ascii_ci(seg, "-test")
+}
+
+priv fn has_segment_ci(path: [u8], target: [u8]) -> bool {
+    let n: u64 = path.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || path[i] == '/' {
+            if bytes_eq_ascii_ci(path[start..i], target) {
+                return true
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn is_denied_upstream_path(kind: UpstreamKind, path: [u8], base: [u8]) -> bool {
+    match kind {
+        .Mekanism => {
+            if starts_with_ascii_ci(path, "shaders/core/")
+                || contains_ascii_ci(path, "/shaders/core/")
+                || contains_ascii_ci(path, "shaders/core/mekasuit.")
+                || contains_ascii_ci(path, "shaders/core/sps.")
+            {
+                return true
+            }
+            if bytes_eq_ascii_ci(base, "banner.png")
+                || bytes_eq_ascii_ci(base, "icon.png")
+                || bytes_eq_ascii_ci(base, "pride_icon.png")
+                || (ends_with_ascii_ci(base, ".png") && contains_ascii_ci(base, "logo"))
+            {
+                return true
+            }
+            has_segment_ci(path, "computer_help")
+                || has_segment_ci(path, "pe_custom_conversions")
+        },
+        .EnderIo => {
+            if ends_with_ascii_ci(base, ".ogg") {
+                return true
+            }
+            if contains_ascii_ci(path, "ioconfigwidget") || has_segment_ci(path, "ioconfig") {
+                return true
+            }
+            // Reject all non-`en_us` localization files (translator clause exclusion).
+            if has_non_en_us_lang(path) {
+                return true
+            }
+            false
+        },
+        .RefinedStorage => {
+            contains_ascii_ci(path, "abego/treelayout")
+                || contains_ascii_ci(path, "repackage/org/abego")
+                || has_segment_ci(path, "abego")
+        },
+        .Jei => false,
+    }
+}
+
+priv fn has_non_en_us_lang(path: [u8]) -> bool {
+    let n: u64 = path.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if path[i] == '/' {
+            let seg: [u8] = path[start..i]
+            if bytes_eq_ascii_ci(seg, "lang") {
+                let rem: [u8] = path[i + 1u64..n]
+                let is_lang_file: bool = ends_with_ascii_ci(rem, ".json")
+                    || ends_with_ascii_ci(rem, ".lang")
+                if is_lang_file
+                    && !bytes_eq_ascii_ci(rem, "en_us.json")
+                    && !bytes_eq_ascii_ci(rem, "en_us.lang")
+                {
+                    return true
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn is_allowed_namespace(kind: UpstreamKind, is_data: bool, ns: [u8]) -> bool {
+    match kind {
+        .Mekanism => {
+            std.bytes.eq(ns, "mekanism")
+                || std.bytes.eq(ns, "mekanismgenerators")
+                || std.bytes.eq(ns, "mekanismtools")
+                || std.bytes.eq(ns, "mekanismadditions")
+        },
+        .EnderIo => {
+            std.bytes.eq(ns, "enderio")
+                || std.bytes.eq(ns, "endercore")
+                || (is_data && std.bytes.eq(ns, "c"))
+        },
+        .RefinedStorage => {
+            std.bytes.eq(ns, "refinedstorage") || (is_data && std.bytes.eq(ns, "c"))
+        },
+        .Jei => std.bytes.eq(ns, "jei"),
+    }
+}
+
+priv fn find_resource_root(path: [u8]) -> Option<(u64, bool)> {
+    let n: u64 = path.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if path[i] == '/' {
+            let seg: [u8] = path[start..i]
+            if std.bytes.eq(seg, "assets") {
+                return .Some((start, false))
+            }
+            if std.bytes.eq(seg, "data") {
+                return .Some((start, true))
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn contains_del_byte(raw: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if raw[i] == 0x7Fu8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn find_resource_parts(path: [u8]) -> Option<(u64, bool, u64, u64)> {
+    let root_info: (u64, bool) = match find_resource_root(path) {
+        .None => return .None,
+        .Some(v) => v,
+    }
+    let root_off: u64 = root_info.0
+    let is_data: bool = root_info.1
+    let ns_start: u64 = root_off + (if is_data { 5u64 } else { 7u64 })
+    let n: u64 = path.len()
+    if ns_start >= n {
+        return .None
+    }
+    let ns_end: u64 = ns_start
+    while ns_end < n && path[ns_end] != '/' {
+        ns_end += 1u64
+    }
+    if ns_end == ns_start || ns_end + 1u64 >= n {
+        return .None
+    }
+    .Some((root_off, is_data, ns_start, ns_end))
+}
+
+/// Extracts the canonical `assets/<ns>/<rest>` or `data/<ns>/<rest>` slice from `norm_path`.
+///
+/// Returns `.None` when `norm_path` is unsafe, is a directory, or does not contain a
+/// non-empty `assets/<ns>/<file>` or `data/<ns>/<file>` segment.
+pub fn normalize_resource_path(norm_path: str) -> Option<str> {
+    let raw: [u8] = norm_path
+    let n: u64 = raw.len()
+    if n == 0u64 || raw[n - 1u64] == '/' || !zip.is_safe_rel_path(raw) || contains_del_byte(raw) {
+        return .None
+    }
+    let parts: (u64, bool, u64, u64) = match find_resource_parts(raw) {
+        .None => return .None,
+        .Some(v) => v,
+    }
+    try_slice_to_str(raw[parts.0..n])
+}
+
+/// Classifies a normalized (prefix-stripped) relative archive path as `Allowed`,
+/// `Excluded`, or `SkippedNonAsset` under global and per-upstream license policies.
+pub fn classify_path(kind: UpstreamKind, norm_path: str) -> PathVerdict {
+    let raw: [u8] = norm_path
+    let n: u64 = raw.len()
+    if n == 0u64 {
+        return .Excluded
+    }
+    if !zip.is_safe_rel_path(raw) || contains_del_byte(raw) {
+        return .Excluded
+    }
+    if raw[n - 1u64] == '/' {
+        return .SkippedNonAsset
+    }
+
+    let base: [u8] = base_name_slice(raw)
+    if is_denied_global_ext(base) {
+        return .Excluded
+    }
+
+    // Check every directory and filename segment against global deny rules.
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || raw[i] == '/' {
+            if is_denied_global_segment(raw[seg_start..i]) {
+                return .Excluded
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+
+    if is_denied_upstream_path(kind, raw, base) {
+        return .Excluded
+    }
+
+    let parts: (u64, bool, u64, u64) = match find_resource_parts(raw) {
+        .None => {
+            if has_segment_ci(raw, "java")
+                || has_segment_ci(raw, "kotlin")
+                || has_segment_ci(raw, "scala")
+            {
+                return .Excluded
+            }
+            return .SkippedNonAsset
+        },
+        .Some(v) => v,
+    }
+
+    // Reject source/test/integration prefix segments appearing before `assets/` or `data/`.
+    let root_off: u64 = parts.0
+    if root_off > 0u64 {
+        let p_start: u64 = 0u64
+        let j: u64 = 0u64
+        while j < root_off {
+            if raw[j] == '/' {
+                if is_denied_prefix_segment(raw[p_start..j]) {
+                    return .Excluded
+                }
+                p_start = j + 1u64
+            }
+            j += 1u64
+        }
+    }
+
+    let is_data: bool = parts.1
+    let ns: [u8] = raw[parts.2..parts.3]
+    if !is_allowed_namespace(kind, is_data, ns) {
+        return .Excluded
+    }
+
+    if !is_allowed_runtime_ext(base) {
+        return .SkippedNonAsset
+    }
+
+    .Allowed
+}
+
+/// Returns `true` when `norm_path` is strictly permitted for import under `kind`.
+///
+/// Enforces global path-safety, executable/code/authoring deny-lists, upstream-specific
+/// license and trademark exclusions, namespace allow-lists, and the runtime asset
+/// extension allow-list inside `assets/<ns>/` or `data/<ns>/`.
+pub fn is_path_allowed(kind: UpstreamKind, norm_path: str) -> bool {
+    classify_path(kind, norm_path) == .Allowed
+}
+
+priv fn push_mit_text(mut out: std.bytes.Bytes, copyright_line: str) {
+    out.push_str(copyright_line)
+    out.push_str("\n\n")
+    out.push_str("Permission is hereby granted, free of charge, to any person obtaining a copy\n")
+    out.push_str("of this software and associated documentation files (the \"Software\"), to deal\n")
+    out.push_str("in the Software without restriction, including without limitation the rights\n")
+    out.push_str("to use, copy, modify, merge, publish, distribute, sublicense, and/or sell\n")
+    out.push_str("copies of the Software, and to permit persons to whom the Software is\n")
+    out.push_str("furnished to do so, subject to the following conditions:\n\n")
+    out.push_str("The above copyright notice and this permission notice shall be included in all\n")
+    out.push_str("copies or substantial portions of the Software.\n\n")
+    out.push_str("THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\n")
+    out.push_str("IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\n")
+    out.push_str("FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\n")
+    out.push_str("AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\n")
+    out.push_str("LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\n")
+    out.push_str("OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\n")
+    out.push_str("SOFTWARE.\n")
+}
+
+priv fn push_unlicense_cc0_text(mut out: std.bytes.Bytes) {
+    out.push_str("This is free and unencumbered software released into the public domain.\n\n")
+    out.push_str("Anyone is free to copy, modify, publish, use, compile, sell, or\n")
+    out.push_str("distribute this software, either in source code form or as a compiled\n")
+    out.push_str("binary, for any purpose, commercial or non-commercial, and by any\n")
+    out.push_str("means.\n\n")
+    out.push_str("THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND,\n")
+    out.push_str("EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF\n")
+    out.push_str("MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.\n")
+    out.push_str("IN NO EVENT SHALL THE AUTHORS BE LIABLE FOR ANY CLAIM, DAMAGES OR\n")
+    out.push_str("OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,\n")
+    out.push_str("ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR\n")
+    out.push_str("OTHER DEALINGS IN THE SOFTWARE.\n\n")
+    out.push_str("Original artwork and asset files are additionally dedicated under CC0 1.0 Universal:\n")
+    out.push_str("https://creativecommons.org/publicdomain/zero/1.0/\n")
+}
+
+/// Renders an attribution and unofficial-port `THIRD_PARTY_LICENSES.md` document for `profile`.
+pub fn render_third_party_license(
+    profile: UpstreamProfile,
+    included_count: u32,
+    excluded_count: u32,
+) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048u64)
+    out.push_str("# Third-Party Licenses & Attribution — ")
+    out.push_str(profile.id)
+    out.push_str(" (Unofficial Marrow Port)\n\n")
+    out.push_str("> **Unofficial Port Disclaimer:** This is an unofficial clean-room Blood port built for Marrow.\n")
+    out.push_str("> It is not affiliated with, sponsored by, or endorsed by the upstream authors.\n")
+    out.push_str("> Zero upstream Java/Kotlin source or build scripts are imported.\n\n")
+
+    out.push_str("## Upstream Source\n\n")
+    out.push_str("- **Repository:** `")
+    out.push_str(profile.repo)
+    out.push_str("`\n")
+    out.push_str("- **Pinned Commit SHA:** `")
+    out.push_str(profile.pinned_sha)
+    out.push_str("`\n")
+    out.push_str("- **SPDX License:** `")
+    out.push_str(profile.spdx)
+    out.push_str("`\n")
+    out.push_str("- **Copyright / Notice:** ")
+    out.push_str(profile.copyright_line)
+    out.push_str("\n")
+    out.push_str("- **License URL:** ")
+    out.push_str(profile.notice_url)
+    out.push_str("\n")
+    out.push_str("- **Imported Assets:** ")
+    push_u64_dec(mut out, included_count.to_u64())
+    out.push_str("\n")
+    out.push_str("- **Excluded Entries:** ")
+    push_u64_dec(mut out, excluded_count.to_u64())
+    out.push_str("\n\n")
+
+    out.push_str("## Credits & Enforced Exclusions\n\n")
+    match profile.kind {
+        .Mekanism => {
+            out.push_str("- **Credits:** Aidancbrady, Thommy101, Thiakil, pupnewfster, dizzyd, unpairedbracket, CyanideX, Ridanisaurus, Cheapshot, Archadia, micdoodle, Bluexin, JaSpr, and Mekanism contributors.\n")
+            out.push_str("- **Excluded:** `shaders/core/mekasuit.*`, `shaders/core/sps.*`, brand marks (`banner.png`, `icon.png`, `pride_icon.png`, logo PNGs), authoring files (`.blend`, `.bbmodel`, `.psd`), `META-INF/**`, code/scripts, and third-party compat data outside `mekanism`, `mekanismgenerators`, `mekanismtools`, and `mekanismadditions`.\n\n")
+        },
+        .EnderIo => {
+            out.push_str("- **Credits:** CrazyPants, tterrag, HenryLoenwind, MatthiasM, CyanideX, EpicSquid, Rover656, HypherionSA, liliandev, ferriarnus, dphaldes, NeepNoop (dust textures, CC0-1.0), DTFuel (alloy textures, CC0-1.0), and Team Ender IO contributors.\n")
+            out.push_str("- **Excluded:** All `*.ogg` sound files (mixed `CC BY-NC 3.0` Freesound credits), all non-`en_us` localization files, `IOConfigWidget`, `docs/**`, `images/**`, `META-INF/**`, and all code/authoring files.\n\n")
+        },
+        .RefinedStorage => {
+            out.push_str("- **Credits:** Refined Mods (RaoulVDberge and contributors).\n")
+            out.push_str("- **Excluded:** Nested BSD-3-Clause `abego/treelayout/**`, `docs/assets/**`, `docs/**`, `images/**`, `META-INF/**`, and all code/authoring files.\n\n")
+        },
+        .Jei => {
+            out.push_str("- **Credits:** mezz and JustEnoughItems contributors.\n")
+            out.push_str("- **Excluded:** Non-`jei` compat namespaces, `docs/**`, `images/**`, `META-INF/**`, and all code/authoring files.\n\n")
+        },
+    }
+
+    out.push_str("## License Text\n\n")
+    match profile.kind {
+        .EnderIo => push_unlicense_cc0_text(mut out),
+        _ => push_mit_text(mut out, profile.copyright_line),
+    }
+
+    bytes_to_str_lossy(out)
+}

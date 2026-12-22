@@ -1,0 +1,99 @@
+namespace launcher
+
+// Safe native shared-library entry filter over ZIP/JAR bytes using `marrow/zip`.
+
+priv const MAX_NATIVE_JAR_ENTRIES: u32 = 16384u32
+priv const MAX_NATIVE_JAR_UNCOMP: u64 = 536_870_912u64
+priv const ZIP_FLAG_ENCRYPTED: u16 = 0x0001u16
+priv const UNIX_MODE_MASK: u32 = 0xF000u32
+priv const UNIX_MODE_SYMLINK: u32 = 0xA000u32
+
+priv fn is_meta_inf_path(name: [u8]) -> bool {
+    let prefix: [u8] = "META-INF/"
+    let pn: u64 = prefix.len()
+    let n: u64 = name.len()
+    if n >= pn && http.eq_ascii_ci(name[0u64..pn], prefix) {
+        return true
+    }
+    let mid: [u8] = "/META-INF/"
+    let mn: u64 = mid.len()
+    if n < mn {
+        return false
+    }
+    let i: u64 = 0u64
+    let limit: u64 = n - mn
+    while i <= limit {
+        if http.eq_ascii_ci(name[i..i + mn], mid) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn has_native_ext(name: [u8], os: OsKind) -> bool {
+    let ext: [u8] = match os {
+        .Windows => ".dll",
+        .Macos => ".dylib",
+        .Linux => ".so",
+    }
+    let n: u64 = name.len()
+    let en: u64 = ext.len()
+    if n <= en {
+        return false
+    }
+    // Locate start of basename so hidden extension-only names like `.dll` are skipped.
+    let base_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if name[i] == '/' {
+            base_start = i + 1u64
+        }
+        i += 1u64
+    }
+    if n - base_start <= en {
+        return false
+    }
+    http.eq_ascii_ci(name[n - en..n], ext)
+}
+
+/// Lists safe, extractable native shared-library entry paths inside `jar_bytes` for `os`.
+///
+/// Opens the archive via `zip.open_zip` (bounded to 16,384 entries and 512 MiB total
+/// uncompressed payload) and returns entries in archive order that:
+/// - are regular, unencrypted files (skipping directories and Unix symlinks),
+/// - pass `zip.is_safe_rel_path` (excluding `../`, absolute paths, backslashes, and control bytes),
+/// - lie outside `META-INF/` (ASCII case-insensitive),
+/// - are valid UTF-8, and
+/// - end with `.dll` (`Windows`), `.dylib` (`Macos`), or `.so` (`Linux`).
+pub fn list_extractable_natives(jar_bytes: [u8], os: OsKind) -> Vec<str> fails { zip.ZipError } {
+    let arch: zip.ZipArchive = zip.open_zip(
+        jar_bytes,
+        MAX_NATIVE_JAR_ENTRIES,
+        MAX_NATIVE_JAR_UNCOMP,
+    )?
+    let out: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < arch.entries.len() {
+        let e: zip.ZipEntry = arch.entries[i]
+        let is_sym: bool = e.is_symlink
+            || ((e.ext_attrs >> 16u32) & UNIX_MODE_MASK) == UNIX_MODE_SYMLINK
+        let is_enc: bool = (e.flags & ZIP_FLAG_ENCRYPTED) != 0u16
+        if !e.is_dir && !is_sym && !is_enc {
+            let name: [u8] = zip.entry_name(jar_bytes, e)
+            if zip.is_safe_rel_path(name) && !is_meta_inf_path(name) && has_native_ext(name, os) {
+                let s_opt: Option<str> = try {
+                    .Some(std.text.from_utf8_slice(name)?)
+                } catch {
+                    std.Malformed { .. } => .None,
+                }
+                match s_opt {
+                    .None => {},
+                    .Some(s) => out.push(move s),
+                }
+            }
+        }
+        i += 1u64
+    }
+    out
+}

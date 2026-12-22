@@ -1,0 +1,441 @@
+namespace launcher
+
+// Maven coordinate resolution, PrismLauncher/Mojang OS rule matching, and
+// zero-allocation native library classifier inspection.
+
+/// Target operating system family for library rule evaluation and native filtering.
+@derive(Copy, Eq)
+pub enum OsKind {
+    /// Microsoft Windows (`windows`, `.dll`, `;` classpath separator).
+    Windows,
+    /// Apple macOS (`osx` / `macos`, `.dylib`, `:` classpath separator).
+    Macos,
+    /// Linux (`linux`, `.so`, `:` classpath separator).
+    Linux,
+}
+
+/// Target 64-bit CPU architecture for library rule evaluation and native filtering.
+@derive(Copy, Eq)
+pub enum ArchKind {
+    /// 64-bit x86 (`x86_64` / `amd64`).
+    X64,
+    /// 64-bit ARM (`arm64` / `aarch64`).
+    Arm64,
+}
+
+@derive(Copy, Eq)
+priv enum NativeArch {
+    X64,
+    Arm64,
+    Other,
+}
+
+@derive(Copy, Eq)
+priv enum NativeMatch {
+    None,
+    MatchTarget,
+    WrongTarget,
+}
+
+priv fn is_safe_maven_part(part: [u8]) -> bool {
+    let n: u64 = part.len()
+    if n == 0u64 || is_dot_or_dotdot(part) {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = part[i]
+        if b <= 0x20u8 || b == 0x7Fu8 || b == '/' || b == '\\' || b == ':' || b == '@' {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_safe_maven_group(grp: [u8]) -> bool {
+    let n: u64 = grp.len()
+    if n == 0u64 || grp[0u64] == '.' || grp[n - 1u64] == '.' {
+        return false
+    }
+    let prev_dot: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = grp[i]
+        if b <= 0x20u8 || b == 0x7Fu8 || b == '/' || b == '\\' || b == ':' || b == '@' {
+            return false
+        }
+        if b == '.' {
+            if prev_dot {
+                return false
+            }
+            prev_dot = true
+        } else {
+            prev_dot = false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_safe_maven_ext(ext: [u8]) -> bool {
+    let n: u64 = ext.len()
+    if n == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = ext[i]
+        if b <= 0x20u8 || b == 0x7Fu8 || b == '/' || b == '\\' || b == ':' || b == '@' || b == '.' {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Converts a Maven coordinate into its forward-slash relative repository path.
+///
+/// Accepts `group:artifact:version` and `group:artifact:version:classifier`, with an
+/// optional `@ext` packaging suffix (defaulting to `jar`). For example,
+/// `"org.lwjgl:lwjgl:3.3.6"` maps to `"org/lwjgl/lwjgl/3.3.6/lwjgl-3.3.6.jar"`.
+/// Returns an empty string when `coord` is malformed, missing required segments,
+/// has more than four colon-separated parts, or contains unsafe path characters.
+pub fn maven_to_rel_path(coord: str) -> str {
+    let raw: [u8] = coord
+    let n: u64 = raw.len()
+    if n == 0u64 {
+        return ""
+    }
+
+    let at_pos: u64 = n
+    let i: u64 = 0u64
+    while i < n {
+        if raw[i] == '@' {
+            if at_pos != n {
+                return ""
+            }
+            at_pos = i
+        }
+        i += 1u64
+    }
+
+    let ext: [u8] = if at_pos < n {
+        let e: [u8] = raw[at_pos + 1u64..n]
+        if !is_safe_maven_ext(e) {
+            return ""
+        }
+        e
+    } else {
+        "jar"
+    }
+
+    let clean: [u8] = raw[0u64..at_pos]
+    let cn: u64 = clean.len()
+    let c0: u64 = cn
+    let c1: u64 = cn
+    let c2: u64 = cn
+    let colon_count: u64 = 0u64
+    i = 0u64
+    while i < cn {
+        if clean[i] == ':' {
+            if colon_count == 0u64 {
+                c0 = i
+            } else if colon_count == 1u64 {
+                c1 = i
+            } else if colon_count == 2u64 {
+                c2 = i
+            } else {
+                return ""
+            }
+            colon_count += 1u64
+        }
+        i += 1u64
+    }
+
+    if colon_count < 2u64 {
+        return ""
+    }
+
+    let grp: [u8] = clean[0u64..c0]
+    let art: [u8] = clean[c0 + 1u64..c1]
+    let has_cls: bool = colon_count == 3u64
+    let ver: [u8] = if has_cls { clean[c1 + 1u64..c2] } else { clean[c1 + 1u64..cn] }
+    let cls: [u8] = if has_cls { clean[c2 + 1u64..cn] } else { clean[0u64..0u64] }
+
+    if !is_safe_maven_group(grp) || !is_safe_maven_part(art) || !is_safe_maven_part(ver) {
+        return ""
+    }
+    if has_cls && !is_safe_maven_part(cls) {
+        return ""
+    }
+
+    let extra_cls: u64 = if has_cls { 1u64 + cls.len() } else { 0u64 }
+    let cap: u64 = grp.len() + 1u64 + art.len() + 1u64 + ver.len() + 1u64
+        + art.len() + 1u64 + ver.len() + extra_cls + 1u64 + ext.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+
+    i = 0u64
+    while i < grp.len() {
+        let b: u8 = grp[i]
+        if b == '.' {
+            out.push_byte('/')
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.push_byte('/')
+    out.push_bytes(art)
+    out.push_byte('/')
+    out.push_bytes(ver)
+    out.push_byte('/')
+    out.push_bytes(art)
+    out.push_byte('-')
+    out.push_bytes(ver)
+    if has_cls {
+        out.push_byte('-')
+        out.push_bytes(cls)
+    }
+    out.push_byte('.')
+    out.push_bytes(ext)
+
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn arch_filter_matches(arch: ArchKind, filter: [u8]) -> bool {
+    if filter.len() == 0u64 {
+        return true
+    }
+    match arch {
+        .X64 => http.eq_ascii_ci(filter, "x86_64")
+            || http.eq_ascii_ci(filter, "amd64")
+            || http.eq_ascii_ci(filter, "x64")
+            || http.eq_ascii_ci(filter, "x86-64"),
+        .Arm64 => http.eq_ascii_ci(filter, "arm64")
+            || http.eq_ascii_ci(filter, "aarch64")
+            || http.eq_ascii_ci(filter, "aarch_64"),
+    }
+}
+
+priv fn os_name_matches_base(os: OsKind, name: [u8]) -> bool {
+    match os {
+        .Windows => http.eq_ascii_ci(name, "windows"),
+        .Macos => http.eq_ascii_ci(name, "osx") || http.eq_ascii_ci(name, "macos"),
+        .Linux => http.eq_ascii_ci(name, "linux"),
+    }
+}
+
+priv fn os_name_matches_x64(os: OsKind, name: [u8]) -> bool {
+    match os {
+        .Windows => http.eq_ascii_ci(name, "windows-x86_64")
+            || http.eq_ascii_ci(name, "windows-x64")
+            || http.eq_ascii_ci(name, "windows-amd64"),
+        .Macos => http.eq_ascii_ci(name, "osx-x86_64")
+            || http.eq_ascii_ci(name, "osx-x64")
+            || http.eq_ascii_ci(name, "macos-x86_64")
+            || http.eq_ascii_ci(name, "macos-x64"),
+        .Linux => http.eq_ascii_ci(name, "linux-x86_64")
+            || http.eq_ascii_ci(name, "linux-x64")
+            || http.eq_ascii_ci(name, "linux-amd64"),
+    }
+}
+
+priv fn os_name_matches_arm64(os: OsKind, name: [u8]) -> bool {
+    match os {
+        .Windows => http.eq_ascii_ci(name, "windows-arm64")
+            || http.eq_ascii_ci(name, "windows-aarch64"),
+        .Macos => http.eq_ascii_ci(name, "osx-arm64")
+            || http.eq_ascii_ci(name, "macos-arm64")
+            || http.eq_ascii_ci(name, "osx-aarch64")
+            || http.eq_ascii_ci(name, "macos-aarch64"),
+        .Linux => http.eq_ascii_ci(name, "linux-arm64")
+            || http.eq_ascii_ci(name, "linux-aarch64"),
+    }
+}
+
+priv fn rule_matches(os: OsKind, arch: ArchKind, os_name_filter: [u8], arch_filter: [u8]) -> bool {
+    if !arch_filter_matches(arch, arch_filter) {
+        return false
+    }
+    if os_name_filter.len() == 0u64 {
+        return true
+    }
+    if os_name_matches_arm64(os, os_name_filter) {
+        return arch is .Arm64
+    }
+    if os_name_matches_x64(os, os_name_filter) {
+        return arch is .X64
+    }
+    if os_name_matches_base(os, os_name_filter) {
+        // When `arch` is explicitly constrained (Mojang style), `arch_filter_matches`
+        // already validated it; otherwise PrismLauncher encodes arm64 via `<os>-arm64`.
+        if arch_filter.len() > 0u64 {
+            return true
+        }
+        return arch is .X64
+    }
+    false
+}
+
+/// Evaluates a single PrismLauncher/Mojang library rule against `(os, arch)`.
+///
+/// Empty `os_name_filter` or `arch_filter` acts as a wildcard. When the rule matches,
+/// returns `allow` (`true` for `"allow"`, `false` for `"disallow"`). When the rule does
+/// not match, returns `!allow` (an unmatched `"allow"` rule does not permit the library;
+/// an unmatched `"disallow"` rule leaves it permitted).
+pub fn rule_allows(
+    os: OsKind,
+    arch: ArchKind,
+    os_name_filter: str,
+    arch_filter: str,
+    allow: bool,
+) -> bool {
+    if rule_matches(os, arch, os_name_filter, arch_filter) {
+        allow
+    } else {
+        !allow
+    }
+}
+
+priv fn is_sep_before_natives(b: u8) -> bool {
+    b == '-' || b == '/' || b == ':' || b == '_' || b == '.'
+}
+
+priv fn is_token_delim(raw: [u8], at: u64) -> bool {
+    if at >= raw.len() {
+        return true
+    }
+    let b: u8 = raw[at]
+    b == '-' || b == '.' || b == '/' || b == ':' || b == '@' || b == '_'
+}
+
+priv fn word_at(raw: [u8], at: u64, word: [u8]) -> bool {
+    let wn: u64 = word.len()
+    if at > raw.len() || wn > raw.len() - at {
+        return false
+    }
+    if !http.eq_ascii_ci(raw[at..at + wn], word) {
+        return false
+    }
+    is_token_delim(raw, at + wn)
+}
+
+priv fn word_at_hyphen_only(raw: [u8], at: u64, word: [u8]) -> bool {
+    let wn: u64 = word.len()
+    if at > raw.len() || wn > raw.len() - at {
+        return false
+    }
+    if !http.eq_ascii_ci(raw[at..at + wn], word) {
+        return false
+    }
+    let end: u64 = at + wn
+    if end >= raw.len() {
+        return true
+    }
+    let b: u8 = raw[end]
+    b == '-' || b == '.' || b == '/' || b == ':' || b == '@'
+}
+
+priv fn parse_native_arch_suffix(raw: [u8], tag_end: u64) -> NativeArch {
+    if tag_end >= raw.len() || raw[tag_end] != '-' {
+        return .X64
+    }
+    let rest: u64 = tag_end + 1u64
+    if word_at_hyphen_only(raw, rest, "arm64")
+        || word_at_hyphen_only(raw, rest, "aarch64")
+        || word_at_hyphen_only(raw, rest, "aarch_64")
+    {
+        return .Arm64
+    }
+    if word_at_hyphen_only(raw, rest, "x86")
+        || word_at_hyphen_only(raw, rest, "32")
+        || word_at_hyphen_only(raw, rest, "arm32")
+        || word_at_hyphen_only(raw, rest, "arm")
+        || word_at_hyphen_only(raw, rest, "i386")
+        || word_at_hyphen_only(raw, rest, "ppc64le")
+        || word_at_hyphen_only(raw, rest, "riscv64")
+        || word_at_hyphen_only(raw, rest, "loongarch64")
+        || word_at_hyphen_only(raw, rest, "s390x")
+    {
+        return .Other
+    }
+    if word_at_hyphen_only(raw, rest, "64")
+        || word_at_hyphen_only(raw, rest, "x86_64")
+        || word_at_hyphen_only(raw, rest, "x86-64")
+        || word_at_hyphen_only(raw, rest, "amd64")
+        || word_at_hyphen_only(raw, rest, "x64")
+    {
+        return .X64
+    }
+    .X64
+}
+
+priv fn classify_native_bytes(raw: [u8], os: OsKind, arch: ArchKind) -> NativeMatch {
+    let n: u64 = raw.len()
+    let prefix: [u8] = "natives-"
+    let pn: u64 = prefix.len()
+    if n < pn {
+        return .None
+    }
+    let saw_match: bool = false
+    let saw_wrong: bool = false
+    let i: u64 = 0u64
+    let limit: u64 = n - pn
+    while i <= limit {
+        let boundary_ok: bool = i == 0u64 || is_sep_before_natives(raw[i - 1u64])
+        if boundary_ok && http.eq_ascii_ci(raw[i..i + pn], prefix) {
+            let after: u64 = i + pn
+            let matched_os: Option<OsKind> = .None
+            let tag_end: u64 = after
+            if word_at(raw, after, "windows") {
+                matched_os = .Some(.Windows)
+                tag_end = after + 7u64
+            } else if word_at(raw, after, "macos") {
+                matched_os = .Some(.Macos)
+                tag_end = after + 5u64
+            } else if word_at(raw, after, "osx") {
+                matched_os = .Some(.Macos)
+                tag_end = after + 3u64
+            } else if word_at(raw, after, "linux") {
+                matched_os = .Some(.Linux)
+                tag_end = after + 5u64
+            }
+            match matched_os {
+                .None => {
+                    saw_wrong = true
+                },
+                .Some(tok_os) => {
+                    let tok_arch: NativeArch = parse_native_arch_suffix(raw, tag_end)
+                    let arch_ok: bool = match arch {
+                        .X64 => tok_arch is .X64,
+                        .Arm64 => tok_arch is .Arm64,
+                    }
+                    if tok_os == os && arch_ok {
+                        saw_match = true
+                    } else {
+                        saw_wrong = true
+                    }
+                },
+            }
+        }
+        i += 1u64
+    }
+    if saw_wrong {
+        .WrongTarget
+    } else if saw_match {
+        .MatchTarget
+    } else {
+        .None
+    }
+}
+
+/// Returns `true` when `rel_path` carries a `natives-<os>` classifier matching `(os, arch)`.
+///
+/// Matches classifiers such as `natives-windows`, `natives-macos-arm64`, `natives-osx`,
+/// and `natives-linux`, while rejecting mismatched architectures such as
+/// `natives-windows-arm64` or `natives-windows-x86` on `X64` and `natives-windows` on
+/// `Arm64`. Allocates zero heap memory.
+pub fn is_native_lib_name(rel_path: str, os: OsKind, arch: ArchKind) -> bool {
+    classify_native_bytes(rel_path, os, arch) is .MatchTarget
+}

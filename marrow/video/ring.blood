@@ -1,0 +1,645 @@
+namespace video
+
+// Headless video-recording session state machine, zero-allocation 16-slot
+// async GPU PBO ring, drift-free integer frame pacer, and JSON status encoder.
+
+/// Frame-capture cadence policy used by `RecordPacer` and `RecordSession`.
+@derive(Copy, Eq)
+pub enum PaceMode {
+    /// Capture at the configured `fps` using an exact rational integer accumulator
+    /// over monotonic nanosecond timestamps (zero long-term drift).
+    Realtime,
+    /// Capture every presented frame deterministically for reproducible renders.
+    FixedStep,
+}
+
+/// Output container and codec selected for a recording session.
+@derive(Copy, Eq)
+pub enum RecordCodec {
+    /// H.264/MP4 piped to `ffmpeg` (`libx264`, `h264_nvenc`, or `h264_videotoolbox`).
+    Mp4H264,
+    /// VP9/WebM piped to `ffmpeg` (`libvpx-vp9`).
+    WebmVp9,
+    /// Pure-Blood deterministic lossless `.mvid` (`MVID1`) RGBA8 RLE frame stream.
+    MvidRle,
+    /// Numbered lossless RGBA8 PNG image sequence.
+    PngSeq,
+}
+
+/// Lifecycle state of a `RecordSession`.
+@derive(Copy, Eq)
+pub enum RecordState {
+    /// No recording is active.
+    Idle,
+    /// Actively pacing and issuing async PBO readbacks.
+    Recording,
+    /// Stop requested or `max_frames` reached; draining remaining in-flight PBO slots.
+    Draining,
+}
+
+/// Occupancy state of a single slot inside `PboRing`.
+@derive(Copy, Eq)
+pub enum PboSlotState {
+    /// Slot is unowned and available for `PboRing.begin_capture`.
+    Free,
+    /// Slot holds an in-flight GPU readback awaiting its fence frame or `mark_ready`.
+    Pending,
+    /// Slot readback has completed and awaits `PboRing.release` after consumption.
+    Ready,
+}
+
+/// Returns the canonical lowercase JSON label for `mode` (`"realtime"` or `"fixed_step"`).
+pub fn pace_mode_name(mode: PaceMode) -> str {
+    match mode {
+        PaceMode.Realtime => "realtime",
+        PaceMode.FixedStep => "fixed_step",
+    }
+}
+
+/// Returns the canonical lowercase JSON label for `codec`.
+pub fn record_codec_name(codec: RecordCodec) -> str {
+    match codec {
+        RecordCodec.Mp4H264 => "mp4_h264",
+        RecordCodec.WebmVp9 => "webm_vp9",
+        RecordCodec.MvidRle => "mvid_rle",
+        RecordCodec.PngSeq => "png_seq",
+    }
+}
+
+/// Immutable configuration passed to `RecordSession.start` and `build_ffmpeg_argv`.
+@derive(Copy, Eq)
+pub struct RecordConfig {
+    /// Frame width in pixels.
+    pub width: u32,
+    /// Frame height in pixels.
+    pub height: u32,
+    /// Target capture frame rate in frames per second.
+    pub fps: u32,
+    /// Constant rate factor (`0..=51` for H.264, `0..=63` for VP9).
+    pub crf: u8,
+    /// Maximum frames to capture before entering `Draining` (`0` = unlimited).
+    pub max_frames: u64,
+    /// Number of async PBO slots to pipeline (`1..=16`).
+    pub pbo_depth: u8,
+    /// Frame pacing mode (`Realtime` or `FixedStep`).
+    pub pace: PaceMode,
+    /// Output encoding format (`Mp4H264`, `WebmVp9`, `MvidRle`, or `PngSeq`).
+    pub codec: RecordCodec,
+    /// When `true`, vertically flip bottom-up OpenGL framebuffer rows before output.
+    pub flip_y: bool,
+    /// Render pipeline capture stage (`STAGE_FINAL`, `STAGE_WORLD`, or `STAGE_UI`).
+    pub stage: u8,
+}
+
+/// Builds a default `RecordConfig` for `width x height` at `60` FPS, CRF `18`,
+/// unlimited frames, 4-deep PBO ring, `Realtime` pacing, `Mp4H264`, `flip_y = true`,
+/// and `STAGE_FINAL`.
+pub fn RecordConfig.default(width: u32, height: u32) -> RecordConfig {
+    RecordConfig {
+        width: width,
+        height: height,
+        fps: DEFAULT_FPS,
+        crf: DEFAULT_CRF,
+        max_frames: 0u64,
+        pbo_depth: DEFAULT_PBO_DEPTH,
+        pace: PaceMode.Realtime,
+        codec: RecordCodec.Mp4H264,
+        flip_y: true,
+        stage: STAGE_FINAL,
+    }
+}
+
+/// Per-slot tracking record stored inline inside `PboRing`.
+@derive(Copy, Eq)
+pub struct PboSlot {
+    /// Current lifecycle state (`Free`, `Pending`, or `Ready`).
+    pub state: PboSlotState,
+    /// Host frame index at which the readback fence was queued (`0` when `Free`).
+    pub fence_frame: u64,
+}
+
+/// Fixed-capacity, zero-allocation ring tracking up to `16` in-flight async GPU
+/// pixel-buffer-object (PBO) readback slots in strict FIFO order.
+///
+/// By default, `PboRing.new(depth)` sets `fence_latency = depth - 1`, so a
+/// `depth`-deep pipeline drained once per frame completes with zero drops under
+/// both `begin_capture -> poll_ready -> release` and `poll_ready -> release -> begin_capture`
+/// orderings.
+@derive(Eq)
+pub struct PboRing {
+    /// Inline storage for all 16 possible PBO slots (indices `0..depth` are active).
+    pub slots: [PboSlot; 16],
+    /// Active ring depth clamped to `1..=16`.
+    pub depth: u8,
+    /// Number of host frames a `Pending` slot waits before `poll_ready` marks it `Ready`.
+    pub fence_latency: u8,
+    /// Index of the oldest occupied slot (next slot returned by `poll_ready`).
+    pub read_idx: u8,
+    /// Index of the next slot attempted by `begin_capture`.
+    pub write_idx: u8,
+    /// Number of slots currently in `Pending` or `Ready` state (`0..=depth`).
+    pub in_flight: u8,
+    /// Total `begin_capture` calls that failed because the next slot was not `Free`.
+    pub dropped_frames: u64,
+    /// Total `begin_capture` calls that successfully queued a PBO slot.
+    pub captured_frames: u64,
+    /// Total `Ready` slots reclaimed via `release`.
+    pub completed_frames: u64,
+}
+
+/// Creates an empty `PboRing` with `depth` clamped to `1..=16` and default
+/// fence latency `depth - 1`.
+pub fn PboRing.new(depth: u8) -> PboRing {
+    let d: u8 = clamp_pbo_depth(depth)
+    PboRing.with_latency(d, d - 1u8)
+}
+
+/// Creates an empty `PboRing` with `depth` clamped to `1..=16` and explicit
+/// frame `fence_latency` (clamped to `0..=depth`).
+pub fn PboRing.with_latency(depth: u8, fence_latency: u8) -> PboRing {
+    let d: u8 = clamp_pbo_depth(depth)
+    let lat: u8 = if fence_latency > d { d } else { fence_latency }
+    let empty: PboSlot = PboSlot { state: PboSlotState.Free, fence_frame: 0u64 }
+    PboRing {
+        slots: [empty; 16],
+        depth: d,
+        fence_latency: lat,
+        read_idx: 0u8,
+        write_idx: 0u8,
+        in_flight: 0u8,
+        dropped_frames: 0u64,
+        captured_frames: 0u64,
+        completed_frames: 0u64,
+    }
+}
+
+/// Acquires the next FIFO `Free` slot for an async readback submitted at `frame_idx`.
+///
+/// Marks the slot `Pending`, records `fence_frame = frame_idx`, increments
+/// `captured_frames`, and returns `.Some(slot)`. If the ring is full (next slot is
+/// still `Pending` or unreleased `Ready`), increments `dropped_frames` and returns `.None`.
+pub fn PboRing.begin_capture(mut ring: PboRing, frame_idx: u64) -> Option<u8> {
+    let slot: u8 = ring.write_idx
+    let idx: u64 = slot.to_u64()
+    if ring.slots[idx].state != PboSlotState.Free {
+        ring.dropped_frames += 1u64
+        return .None
+    }
+    ring.slots[idx] = PboSlot {
+        state: PboSlotState.Pending,
+        fence_frame: frame_idx,
+    }
+    let next_w: u8 = slot + 1u8
+    ring.write_idx = if next_w >= ring.depth { 0u8 } else { next_w }
+    ring.in_flight += 1u8
+    ring.captured_frames += 1u64
+    .Some(slot)
+}
+
+/// Explicitly promotes a `Pending` slot to `Ready` (for example when a GPU `GLsync`
+/// fence signals completion early). Returns `true` if the slot transitioned.
+pub fn PboRing.mark_ready(mut ring: PboRing, slot: u8) -> bool {
+    if slot >= ring.depth {
+        return false
+    }
+    let idx: u64 = slot.to_u64()
+    if ring.slots[idx].state != PboSlotState.Pending {
+        return false
+    }
+    ring.slots[idx].state = PboSlotState.Ready
+    true
+}
+
+/// Polls the oldest occupied slot in FIFO order at host frame `frame_idx`.
+///
+/// If the oldest slot is `Pending` and at least `fence_latency` frames have elapsed
+/// since its `fence_frame` (without wrapping underflow), transitions it to `Ready`.
+/// Returns `.Some(slot)` while the oldest slot is `Ready` (remaining idempotent until
+/// `release(slot)` is called), or `.None` when the ring is empty or still pending.
+pub fn PboRing.poll_ready(mut ring: PboRing, frame_idx: u64) -> Option<u8> {
+    if ring.in_flight == 0u8 {
+        return .None
+    }
+    let slot: u8 = ring.read_idx
+    let idx: u64 = slot.to_u64()
+    let cur: PboSlot = ring.slots[idx]
+    if cur.state == PboSlotState.Pending {
+        if frame_idx >= cur.fence_frame {
+            let elapsed: u64 = frame_idx - cur.fence_frame
+            if elapsed >= ring.fence_latency.to_u64() {
+                ring.slots[idx].state = PboSlotState.Ready
+                return .Some(slot)
+            }
+        }
+        return .None
+    }
+    if cur.state == PboSlotState.Ready {
+        .Some(slot)
+    } else {
+        .None
+    }
+}
+
+/// Releases `slot` back to `Free` after its pixels have been consumed or discarded.
+///
+/// Increments `completed_frames` when the slot was `Ready` and advances `read_idx`
+/// past any contiguous freed slots. Out-of-range or already-`Free` slots are ignored.
+pub fn PboRing.release(mut ring: PboRing, slot: u8) {
+    if slot >= ring.depth {
+        return
+    }
+    let idx: u64 = slot.to_u64()
+    let prev: PboSlotState = ring.slots[idx].state
+    if prev == PboSlotState.Free {
+        return
+    }
+    ring.slots[idx] = PboSlot { state: PboSlotState.Free, fence_frame: 0u64 }
+    if ring.in_flight > 0u8 {
+        ring.in_flight -= 1u8
+    }
+    if prev == PboSlotState.Ready {
+        ring.completed_frames += 1u64
+    }
+    if ring.in_flight == 0u8 {
+        ring.read_idx = ring.write_idx
+        return
+    }
+    if slot == ring.read_idx {
+        let steps: u8 = 0u8
+        while steps < ring.depth && ring.slots[ring.read_idx.to_u64()].state == PboSlotState.Free {
+            let next_r: u8 = ring.read_idx + 1u8
+            ring.read_idx = if next_r >= ring.depth { 0u8 } else { next_r }
+            steps += 1u8
+        }
+    }
+}
+
+/// Returns the oldest occupied slot after marking it `Ready`, used when draining
+/// remaining in-flight slots at session stop. Returns `.None` when empty.
+pub fn PboRing.flush_next(mut ring: PboRing) -> Option<u8> {
+    if ring.in_flight == 0u8 {
+        return .None
+    }
+    let slot: u8 = ring.read_idx
+    let idx: u64 = slot.to_u64()
+    if ring.slots[idx].state == PboSlotState.Pending {
+        ring.slots[idx].state = PboSlotState.Ready
+    }
+    if ring.slots[idx].state == PboSlotState.Ready {
+        .Some(slot)
+    } else {
+        .None
+    }
+}
+
+/// Returns the recorded `fence_frame` for `slot`, or `0` if out of range or `Free`.
+pub fn PboRing.slot_fence_frame(ring: PboRing, slot: u8) -> u64 {
+    if slot >= ring.depth {
+        return 0u64
+    }
+    ring.slots[slot.to_u64()].fence_frame
+}
+
+/// Returns the `PboSlotState` of `slot`, or `PboSlotState.Free` if out of range.
+pub fn PboRing.slot_state(ring: PboRing, slot: u8) -> PboSlotState {
+    if slot >= ring.depth {
+        return PboSlotState.Free
+    }
+    ring.slots[slot.to_u64()].state
+}
+
+/// Zero-allocation frame pacer supporting `Realtime` (exact rational integer
+/// accumulator with zero long-term drift at non-dividing rates such as 60 FPS)
+/// and `FixedStep` (always returns `true`).
+@derive(Eq)
+pub struct RecordPacer {
+    /// Active cadence policy.
+    pub mode: PaceMode,
+    /// Target frame rate clamped to `1..=MAX_FPS`.
+    pub fps: u32,
+    /// Whole nanoseconds per frame (`NS_PER_SEC / fps`).
+    pub base_ns: u64,
+    /// Fractional nanosecond remainder numerator (`NS_PER_SEC % fps`, denominator `fps`).
+    pub base_rem: u64,
+    /// Accumulated whole nanoseconds since the previous captured boundary.
+    pub accum_ns: u64,
+    /// Bresenham error accumulator in `0..fps` distributing `base_rem` without drift.
+    pub rem_err: u64,
+    /// Monotonic timestamp (nanoseconds) of the most recent `should_capture` call.
+    pub last_ns: u64,
+    /// `true` once the initial timestamp has been latched.
+    pub started: bool,
+    /// Number of calls for which `should_capture` returned `true`.
+    pub emitted_frames: u64,
+    /// Extra missed realtime intervals discarded during multi-frame stalls.
+    pub skipped_intervals: u64,
+}
+
+/// Creates a `RecordPacer` for `mode` and `fps` (clamped to `1..=MAX_FPS`).
+pub fn RecordPacer.new(mode: PaceMode, fps: u32) -> RecordPacer {
+    let f: u32 = clamp_fps(fps)
+    let f64_u: u64 = f.to_u64()
+    RecordPacer {
+        mode: mode,
+        fps: f,
+        base_ns: NS_PER_SEC / f64_u,
+        base_rem: NS_PER_SEC % f64_u,
+        accum_ns: 0u64,
+        rem_err: 0u64,
+        last_ns: 0u64,
+        started: false,
+        emitted_frames: 0u64,
+        skipped_intervals: 0u64,
+    }
+}
+
+priv fn pacer_step_ns(p: RecordPacer) -> u64 {
+    let f: u64 = p.fps.to_u64()
+    if p.rem_err + p.base_rem >= f {
+        p.base_ns + 1u64
+    } else {
+        p.base_ns
+    }
+}
+
+priv fn pacer_consume_one(mut p: RecordPacer, step: u64) {
+    let f: u64 = p.fps.to_u64()
+    p.accum_ns -= step
+    let next_err: u64 = p.rem_err + p.base_rem
+    p.rem_err = if next_err >= f { next_err - f } else { next_err }
+}
+
+/// Reports whether a frame presented at monotonic timestamp `now_ns` should be captured.
+///
+/// - In `FixedStep` mode, always returns `true` and increments `emitted_frames`.
+/// - In `Realtime` mode, always captures the first frame to latch `now_ns`, ignores
+///   non-monotonic backwards timestamps (`false`), and emits whenever the exact
+///   `NS_PER_SEC / fps` integer accumulator reaches the next deadline. If a long
+///   stall skips multiple intervals, extra whole intervals are tallied in
+///   `skipped_intervals` in bounded time while preserving sub-frame phase.
+pub fn RecordPacer.should_capture(mut p: RecordPacer, now_ns: u64) -> bool {
+    if p.mode == PaceMode.FixedStep {
+        p.started = true
+        p.last_ns = now_ns
+        p.emitted_frames += 1u64
+        return true
+    }
+    if !p.started {
+        p.started = true
+        p.last_ns = now_ns
+        p.accum_ns = 0u64
+        p.rem_err = 0u64
+        p.emitted_frames += 1u64
+        return true
+    }
+    if now_ns < p.last_ns {
+        return false
+    }
+    let dt_ns: u64 = now_ns - p.last_ns
+    p.last_ns = now_ns
+
+    // Fold whole seconds in O(1) first to avoid `accum_ns + dt_ns` overflow on huge jumps.
+    let f: u64 = p.fps.to_u64()
+    let dt_secs: u64 = dt_ns / NS_PER_SEC
+    let dt_sub: u64 = dt_ns % NS_PER_SEC
+    if dt_secs > 0u64 {
+        p.skipped_intervals += (dt_secs - 1u64) * f
+        p.accum_ns += NS_PER_SEC
+    }
+    p.accum_ns += dt_sub
+
+    let first_step: u64 = pacer_step_ns(p)
+    if p.accum_ns < first_step {
+        return false
+    }
+    pacer_consume_one(mut p, first_step)
+    p.emitted_frames += 1u64
+
+    // Discard any additional elapsed whole intervals so a stall does not trigger a burst,
+    // keeping sub-frame phase (`accum_ns`, `rem_err`) exact for zero drift.
+    let extra_secs: u64 = p.accum_ns / NS_PER_SEC
+    if extra_secs > 0u64 {
+        p.skipped_intervals += extra_secs * f
+        p.accum_ns %= NS_PER_SEC
+    }
+    loop {
+        let next_step: u64 = pacer_step_ns(p)
+        if p.accum_ns < next_step {
+            break
+        }
+        pacer_consume_one(mut p, next_step)
+        p.skipped_intervals += 1u64
+    }
+    true
+}
+
+/// Pure headless recording controller aggregating `RecordConfig`, `PboRing`,
+/// `RecordPacer`, output path, and cumulative counters for `/record/start`,
+/// `/record/stop`, and `/record/status`.
+pub struct RecordSession {
+    /// Current lifecycle state (`Idle`, `Recording`, or `Draining`).
+    pub state: RecordState,
+    /// Active recording configuration.
+    pub config: RecordConfig,
+    /// Target output path string (empty when idle or writing solely to memory).
+    pub out_path: str,
+    /// Async GPU PBO readback slot ring.
+    pub ring: PboRing,
+    /// Frame-cadence pacer.
+    pub pacer: RecordPacer,
+    /// Monotonic timestamp (nanoseconds) when `start` began.
+    pub started_at_ns: u64,
+    /// Most recent monotonic timestamp (nanoseconds) supplied to the session.
+    pub last_now_ns: u64,
+    /// Total frames encoded and accounted for via `finish_slot`.
+    pub encoded_frames: u64,
+    /// Total encoded payload bytes written to the output stream.
+    pub bytes_written: u64,
+}
+
+/// Returns an inactive `Idle` recording session with zeroed counters.
+pub fn RecordSession.idle() -> RecordSession {
+    let cfg: RecordConfig = RecordConfig.default(0u32, 0u32)
+    RecordSession {
+        state: RecordState.Idle,
+        config: cfg,
+        out_path: "",
+        ring: PboRing.new(cfg.pbo_depth),
+        pacer: RecordPacer.new(cfg.pace, cfg.fps),
+        started_at_ns: 0u64,
+        last_now_ns: 0u64,
+        encoded_frames: 0u64,
+        bytes_written: 0u64,
+    }
+}
+
+/// Starts a new `Recording` session for `cfg` targeting `out_path` at `now_ns`.
+///
+/// Normalizes `pbo_depth` into `1..=16` and `fps` into `1..=MAX_FPS` inside the
+/// stored ring and pacer (leaving `cfg` dimensions/codec/flags intact).
+pub fn RecordSession.start(cfg: RecordConfig, out_path: str, now_ns: u64) -> RecordSession {
+    let norm_cfg: RecordConfig = RecordConfig {
+        width: cfg.width,
+        height: cfg.height,
+        fps: clamp_fps(cfg.fps),
+        crf: cfg.crf,
+        max_frames: cfg.max_frames,
+        pbo_depth: clamp_pbo_depth(cfg.pbo_depth),
+        pace: cfg.pace,
+        codec: cfg.codec,
+        flip_y: cfg.flip_y,
+        stage: cfg.stage,
+    }
+    RecordSession {
+        state: RecordState.Recording,
+        config: norm_cfg,
+        out_path: out_path.clone(),
+        ring: PboRing.new(norm_cfg.pbo_depth),
+        pacer: RecordPacer.new(norm_cfg.pace, norm_cfg.fps),
+        started_at_ns: now_ns,
+        last_now_ns: now_ns,
+        encoded_frames: 0u64,
+        bytes_written: 0u64,
+    }
+}
+
+/// Returns `true` when `sess` is `Recording` or `Draining`.
+pub fn RecordSession.is_active(sess: RecordSession) -> bool {
+    sess.state != RecordState.Idle
+}
+
+/// Requests a clean stop. Moves `Recording` sessions with in-flight PBO slots into
+/// `Draining`, or directly to `Idle` when no slots are in flight.
+pub fn RecordSession.request_stop(mut sess: RecordSession) {
+    if sess.state == RecordState.Recording {
+        if sess.ring.in_flight > 0u8 {
+            sess.state = RecordState.Draining
+        } else {
+            sess.state = RecordState.Idle
+        }
+    } else if sess.state == RecordState.Draining && sess.ring.in_flight == 0u8 {
+        sess.state = RecordState.Idle
+    }
+}
+
+/// Evaluates the pacer at `now_ns` and, if due while `Recording`, acquires a PBO
+/// slot for `frame_idx`. Automatically transitions to `Draining` once
+/// `config.max_frames > 0` and `ring.captured_frames >= config.max_frames`.
+pub fn RecordSession.try_begin_frame(mut sess: RecordSession, frame_idx: u64, now_ns: u64) -> Option<u8> {
+    if now_ns >= sess.last_now_ns {
+        sess.last_now_ns = now_ns
+    }
+    if sess.state != RecordState.Recording {
+        return .None
+    }
+    if !sess.pacer.should_capture(now_ns) {
+        return .None
+    }
+    let acquired: Option<u8> = sess.ring.begin_capture(frame_idx)
+    if acquired is .Some(_) {
+        if sess.config.max_frames > 0u64 && sess.ring.captured_frames >= sess.config.max_frames {
+            sess.state = RecordState.Draining
+        }
+    }
+    acquired
+}
+
+/// Reads `wire.HF_FRAME_INDEX` and `wire.HF_WALL_TIME_NS` from a raw `wire.HostFrame`
+/// byte slice and delegates to `RecordSession.try_begin_frame`. Returns `.None` if
+/// `host_frame` is shorter than `wire.HOST_FRAME_BYTES`.
+pub fn RecordSession.try_begin_from_host_frame(mut sess: RecordSession, host_frame: [u8]) -> Option<u8> {
+    if host_frame.len() < wire.HOST_FRAME_BYTES {
+        return .None
+    }
+    let frame_idx: u64 = wire.get_u64_le(host_frame, wire.HF_FRAME_INDEX)
+    let wall_ns: u64 = wire.get_u64_le(host_frame, wire.HF_WALL_TIME_NS)
+    sess.try_begin_frame(frame_idx, wall_ns)
+}
+
+/// Polls the session's `PboRing` for the oldest completed slot at `frame_idx`.
+pub fn RecordSession.poll_ready(mut sess: RecordSession, frame_idx: u64) -> Option<u8> {
+    sess.ring.poll_ready(frame_idx)
+}
+
+/// Marks `slot` consumed, releases it, records `encoded_bytes` and increments
+/// `encoded_frames` (when the slot was occupied), and finishes transitioning a
+/// `Draining` session to `Idle` once the last slot completes.
+pub fn RecordSession.finish_slot(mut sess: RecordSession, slot: u8, encoded_bytes: u64) {
+    let was_busy: bool = sess.ring.slot_state(slot) != PboSlotState.Free
+    sess.ring.release(slot)
+    if was_busy {
+        sess.encoded_frames += 1u64
+        sess.bytes_written += encoded_bytes
+    }
+    if sess.state == RecordState.Draining && sess.ring.in_flight == 0u8 {
+        sess.state = RecordState.Idle
+    }
+}
+
+/// Returns the elapsed session duration in whole milliseconds (`0` when `Idle` or
+/// when `last_now_ns < started_at_ns`).
+pub fn RecordSession.elapsed_ms(sess: RecordSession) -> u64 {
+    if sess.state == RecordState.Idle || sess.last_now_ns < sess.started_at_ns {
+        return 0u64
+    }
+    (sess.last_now_ns - sess.started_at_ns) / US_PER_SEC
+}
+
+/// Returns the canonical lowercase JSON label for a `RecordState`.
+pub fn record_state_name(state: RecordState) -> str {
+    match state {
+        RecordState.Idle => "idle",
+        RecordState.Recording => "recording",
+        RecordState.Draining => "draining",
+    }
+}
+
+/// Encodes `sess` as a deterministic, RFC 8259-compliant JSON status payload
+/// served by `GET /record/status`.
+pub fn encode_status_json(sess: RecordSession) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64 + sess.out_path.len())
+    out.push_str("{\"recording\":")
+    out.push_str(if sess.state == RecordState.Recording { "true" } else { "false" })
+    out.push_str(",\"state\":")
+    push_json_str(mut out, record_state_name(sess.state))
+    out.push_str(",\"width\":")
+    push_dec_u64(mut out, sess.config.width.to_u64())
+    out.push_str(",\"height\":")
+    push_dec_u64(mut out, sess.config.height.to_u64())
+    out.push_str(",\"fps\":")
+    push_dec_u64(mut out, sess.config.fps.to_u64())
+    out.push_str(",\"crf\":")
+    push_dec_u64(mut out, sess.config.crf.to_u64())
+    out.push_str(",\"max_frames\":")
+    push_dec_u64(mut out, sess.config.max_frames)
+    out.push_str(",\"pbo_depth\":")
+    push_dec_u64(mut out, sess.ring.depth.to_u64())
+    out.push_str(",\"pace\":")
+    push_json_str(mut out, pace_mode_name(sess.config.pace))
+    out.push_str(",\"codec\":")
+    push_json_str(mut out, record_codec_name(sess.config.codec))
+    out.push_str(",\"flip_y\":")
+    out.push_str(if sess.config.flip_y { "true" } else { "false" })
+    out.push_str(",\"stage\":")
+    push_json_str(mut out, stage_name(sess.config.stage))
+    out.push_str(",\"stage_id\":")
+    push_dec_u64(mut out, sess.config.stage.to_u64())
+    out.push_str(",\"out_path\":")
+    push_json_str(mut out, sess.out_path)
+    out.push_str(",\"captured_frames\":")
+    push_dec_u64(mut out, sess.ring.captured_frames)
+    out.push_str(",\"encoded_frames\":")
+    push_dec_u64(mut out, sess.encoded_frames)
+    out.push_str(",\"dropped_frames\":")
+    push_dec_u64(mut out, sess.ring.dropped_frames)
+    out.push_str(",\"skipped_intervals\":")
+    push_dec_u64(mut out, sess.pacer.skipped_intervals)
+    out.push_str(",\"in_flight\":")
+    push_dec_u64(mut out, sess.ring.in_flight.to_u64())
+    out.push_str(",\"bytes_written\":")
+    push_dec_u64(mut out, sess.bytes_written)
+    out.push_str(",\"elapsed_ms\":")
+    push_dec_u64(mut out, sess.elapsed_ms())
+    out.push_byte('}')
+    finish_utf8(out)
+}

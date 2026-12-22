@@ -1,0 +1,479 @@
+namespace video
+
+// Deterministic lossless `.mvid` (`MVID1`) RGBA8 frame-stream codec for
+// zero-`ffmpeg` CI runs and bit-exact frame diffing.
+//
+// Stream header (32 bytes, little-endian):
+//   0x00..0x08  magic        [u8; 8]  "MVID1\0\0\0"
+//   0x08..0x0C  width        u32 LE   1..=MAX_DIM
+//   0x0C..0x10  height       u32 LE   1..=MAX_DIM
+//   0x10..0x14  fps          u32 LE   1..=MAX_FPS
+//   0x14..0x18  flags        u32 LE   MVID_FLAG_*
+//   0x18..0x1C  frame_count  u32 LE   number of frames in stream
+//   0x1C..0x20  reserved     u32 LE   0
+//
+// Per-frame header (24 bytes, little-endian):
+//   0x00..0x08  frame_idx    u64 LE   monotonic source frame index
+//   0x08..0x10  pts_us       u64 LE   presentation timestamp in microseconds
+//   0x10..0x14  comp_len     u32 LE   byte length of following RLE payload
+//   0x14..0x18  crc32        u32 LE   IEEE CRC-32 of `payload[0..comp_len]`
+//
+// RGBA32 PackBits RLE payload encoding (4-byte pixels):
+//   tag in 0..=127   -> literal run of (tag + 1) pixels (1..=128), followed by count * 4 bytes
+//   tag == 128       -> reserved / rejected with `VideoError.BadRle`
+//   tag in 129..=255 -> repeat run of (257 - tag) pixels (2..=128), followed by 4 pixel bytes
+
+priv const MVID_FRAME_COUNT_OFF: u64 = 0x18u64
+priv const RLE_MAX_RUN: u64 = 128u64
+priv const RLE_RESERVED_TAG: u8 = 128u8
+priv const U32_MAX_U64: u64 = 0xFFFF_FFFFu64
+
+/// Validation and decoding errors produced by the `.mvid` (`MVID1`) codec.
+@derive(Copy, Eq)
+pub enum VideoError {
+    /// Input ended before the required header, frame payload, or pixel count completed.
+    Truncated,
+    /// Leading magic bytes did not start with `"MVID"` or had non-zero padding bytes.
+    BadMagic,
+    /// Magic version byte was not `'1'` or unknown reserved `flags` bits were set.
+    BadVersion,
+    /// Frame dimensions, frame rate, or supplied RGBA byte length were invalid or mismatched.
+    BadDimensions,
+    /// Frame payload IEEE CRC-32 did not match the stored per-frame header checksum.
+    BadChecksum,
+    /// Frame pixel count, frame count, or compressed payload length exceeded configured limits.
+    FrameTooLarge,
+    /// RLE stream contained the reserved `0x80` tag, overflowed `expected_pixels`, or had trailing bytes.
+    BadRle,
+}
+
+/// Decoded 32-byte `.mvid` (`MVID1`) stream header.
+@derive(Copy, Eq)
+pub struct MvidHeader {
+    /// Frame width in pixels (`1..=MAX_DIM`).
+    pub width: u32,
+    /// Frame height in pixels (`1..=MAX_DIM`).
+    pub height: u32,
+    /// Nominal frame rate in frames per second (`1..=MAX_FPS`).
+    pub fps: u32,
+    /// Format flag bitmask (`MVID_FLAG_*`).
+    pub flags: u32,
+    /// Number of frames recorded in the stream.
+    pub frame_count: u32,
+    /// Reserved header field (`0` in `MVID1`).
+    pub reserved: u32,
+}
+
+/// Single decoded lossless RGBA8 frame from an `.mvid` stream.
+@derive(Eq)
+pub struct MvidFrame {
+    /// Source monotonic frame index.
+    pub frame_idx: u64,
+    /// Presentation timestamp in microseconds.
+    pub pts_us: u64,
+    /// Tightly packed row-major RGBA8 pixel bytes (`width * height * 4`).
+    pub pixels: Vec<u8>,
+}
+
+/// Result returned by `decode_mvid_frame`, pairing the decoded frame with the next byte offset.
+@derive(Eq)
+pub struct DecodedMvidFrame {
+    /// Decoded RGBA8 frame payload and timestamps.
+    pub frame: MvidFrame,
+    /// Byte offset immediately following this frame's compressed payload.
+    pub next_offset: u64,
+}
+
+/// Complete decoded `.mvid` stream (header plus all decoded frames in order).
+@derive(Eq)
+pub struct MvidStream {
+    /// Validated 32-byte stream header.
+    pub header: MvidHeader,
+    /// Decoded frames in stream order (`frames.len() == header.frame_count`).
+    pub frames: Vec<MvidFrame>,
+}
+
+/// Compresses tightly packed RGBA8 pixels using deterministic 32-bit-pixel PackBits RLE.
+///
+/// Any trailing incomplete pixel bytes (`rgba.len() % 4`) are ignored. Every repeat of
+/// `2..=128` identical RGBA pixels is emitted as a 5-byte run packet, and non-repeating
+/// runs of `1..=128` pixels are emitted as a literal packet (`1 + count * 4` bytes).
+pub fn rle_encode_rgba8(rgba: [u8]) -> Vec<u8> {
+    let px_count: u64 = rgba.len() / BYTES_PER_PIXEL
+    if px_count == 0u64 {
+        return []
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(px_count * BYTES_PER_PIXEL + (px_count / RLE_MAX_RUN) + 4u64)
+    let i: u64 = 0u64
+    while i < px_count {
+        let cur: u32 = wire.get_u32_le(rgba, i * BYTES_PER_PIXEL)
+        if i + 1u64 < px_count && wire.get_u32_le(rgba, (i + 1u64) * BYTES_PER_PIXEL) == cur {
+            let run: u64 = 2u64
+            while run < RLE_MAX_RUN && i + run < px_count && wire.get_u32_le(rgba, (i + run) * BYTES_PER_PIXEL) == cur {
+                run += 1u64
+            }
+            let tag: u8 = (257u64 - run).to_u8()
+            let off: u64 = i * BYTES_PER_PIXEL
+            out.push_byte(tag)
+            out.push_bytes(rgba[off..off + BYTES_PER_PIXEL])
+            i += run
+        } else {
+            let lit: u64 = 1u64
+            while lit < RLE_MAX_RUN && i + lit < px_count {
+                let next_i: u64 = i + lit
+                if next_i + 1u64 < px_count {
+                    let a: u32 = wire.get_u32_le(rgba, next_i * BYTES_PER_PIXEL)
+                    let b: u32 = wire.get_u32_le(rgba, (next_i + 1u64) * BYTES_PER_PIXEL)
+                    if a == b {
+                        break
+                    }
+                }
+                lit += 1u64
+            }
+            let tag: u8 = (lit - 1u64).to_u8()
+            let start_b: u64 = i * BYTES_PER_PIXEL
+            let end_b: u64 = (i + lit) * BYTES_PER_PIXEL
+            out.push_byte(tag)
+            out.push_bytes(rgba[start_b..end_b])
+            i += lit
+        }
+    }
+    out.into_vec()
+}
+
+/// Decompresses a 32-bit-pixel PackBits RLE buffer into `expected_pixels * 4` RGBA8 bytes.
+///
+/// Rejects `expected_pixels > min(max_pixels, MAX_FRAME_PIXELS)` and runs exceeding
+/// `max_pixels` with `VideoError.FrameTooLarge`, the reserved `0x80` tag or excess pixels
+/// beyond `expected_pixels` with `VideoError.BadRle`, and premature end-of-input with
+/// `VideoError.Truncated`.
+pub fn rle_decode_rgba8(comp: [u8], expected_pixels: u64, max_pixels: u64) -> Vec<u8> fails { VideoError } {
+    let limit: u64 = if max_pixels < MAX_FRAME_PIXELS { max_pixels } else { MAX_FRAME_PIXELS }
+    if expected_pixels > limit {
+        fail .FrameTooLarge
+    }
+    let total: u64 = comp.len()
+    if expected_pixels == 0u64 {
+        if total != 0u64 {
+            fail .BadRle
+        }
+        return []
+    }
+    let expected_bytes: u64 = expected_pixels * BYTES_PER_PIXEL
+    // Avoid huge upfront allocation on tiny truncated inputs (PackBits expands at most ~102x).
+    let max_from_comp: u64 = if total > (U32_MAX_U64 / 16u64) { expected_bytes } else { total * 16u64 + 64u64 }
+    let hint: u64 = if expected_bytes < max_from_comp { expected_bytes } else { max_from_comp }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(hint)
+
+    let pos: u64 = 0u64
+    let written_px: u64 = 0u64
+    while pos < total {
+        let tag: u8 = comp[pos]
+        pos += 1u64
+        if tag == RLE_RESERVED_TAG {
+            fail .BadRle
+        } else if tag < RLE_RESERVED_TAG {
+            let count: u64 = tag.to_u64() + 1u64
+            if count > limit - written_px {
+                fail .FrameTooLarge
+            }
+            if count > expected_pixels - written_px {
+                fail .BadRle
+            }
+            let byte_len: u64 = count * BYTES_PER_PIXEL
+            if total - pos < byte_len {
+                fail .Truncated
+            }
+            out.push_bytes(comp[pos..pos + byte_len])
+            pos += byte_len
+            written_px += count
+        } else {
+            let count: u64 = 257u64 - tag.to_u64()
+            if count > limit - written_px {
+                fail .FrameTooLarge
+            }
+            if count > expected_pixels - written_px {
+                fail .BadRle
+            }
+            if total - pos < BYTES_PER_PIXEL {
+                fail .Truncated
+            }
+            let r: u8 = comp[pos]
+            let g: u8 = comp[pos + 1u64]
+            let b: u8 = comp[pos + 2u64]
+            let a: u8 = comp[pos + 3u64]
+            pos += BYTES_PER_PIXEL
+            let k: u64 = 0u64
+            while k < count {
+                out.push_byte(r)
+                out.push_byte(g)
+                out.push_byte(b)
+                out.push_byte(a)
+                k += 1u64
+            }
+            written_px += count
+        }
+    }
+    if written_px != expected_pixels {
+        fail .Truncated
+    }
+    out.into_vec()
+}
+
+/// Appends the validated 32-byte `.mvid` (`MVID1`) header for `hdr` onto `out`.
+pub fn append_mvid_header(mut out: std.bytes.Bytes, hdr: MvidHeader) fails { VideoError } {
+    if checked_frame_pixels(hdr.width, hdr.height, MAX_FRAME_PIXELS) is .None {
+        fail .BadDimensions
+    }
+    if hdr.fps == 0u32 || hdr.fps > MAX_FPS {
+        fail .BadDimensions
+    }
+    if (hdr.flags & ~MVID_KNOWN_FLAGS) != 0u32 {
+        fail .BadVersion
+    }
+    out.push_bytes([0x4Du8, 0x56u8, 0x49u8, 0x44u8, 0x31u8, 0x00u8, 0x00u8, 0x00u8])
+    out.push_u32_le(hdr.width)
+    out.push_u32_le(hdr.height)
+    out.push_u32_le(hdr.fps)
+    out.push_u32_le(hdr.flags)
+    out.push_u32_le(hdr.frame_count)
+    out.push_u32_le(0u32)
+}
+
+/// Encodes `hdr` as a standalone 32-byte `.mvid` (`MVID1`) stream header.
+pub fn encode_mvid_header(hdr: MvidHeader) -> Vec<u8> fails { VideoError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MVID_HEADER_BYTES)
+    append_mvid_header(mut out, hdr)?
+    out.into_vec()
+}
+
+/// Updates the `frame_count` field inside an existing encoded `.mvid` header buffer
+/// in place (for streaming writers finalizing at stop time).
+pub fn patch_mvid_frame_count(mut raw: [u8], frame_count: u32) fails { VideoError } {
+    if raw.len() < MVID_HEADER_BYTES {
+        fail .Truncated
+    }
+    wire.put_u32_le(mut raw, MVID_FRAME_COUNT_OFF, frame_count)
+}
+
+/// Parses and validates a 32-byte `.mvid` (`MVID1`) stream header from `raw`.
+///
+/// Rejects buffers shorter than `32` bytes (`Truncated`), invalid magic (`BadMagic`),
+/// unsupported magic version byte or unknown flags (`BadVersion`), zero or oversized
+/// dimensions/FPS (`BadDimensions`), and `width * height > max_pixels` (`FrameTooLarge`).
+pub fn decode_mvid_header(raw: [u8], max_pixels: u64) -> MvidHeader fails { VideoError } {
+    if raw.len() < MVID_HEADER_BYTES {
+        fail .Truncated
+    }
+    if raw[0] != 0x4Du8
+        || raw[1] != 0x56u8
+        || raw[2] != 0x49u8
+        || raw[3] != 0x44u8
+        || raw[5] != 0x00u8
+        || raw[6] != 0x00u8
+        || raw[7] != 0x00u8
+    {
+        fail .BadMagic
+    }
+    if raw[4] != 0x31u8 {
+        fail .BadVersion
+    }
+    let width: u32 = wire.get_u32_le(raw, 8u64)
+    let height: u32 = wire.get_u32_le(raw, 12u64)
+    let fps: u32 = wire.get_u32_le(raw, 16u64)
+    let flags: u32 = wire.get_u32_le(raw, 20u64)
+    let frame_count: u32 = wire.get_u32_le(raw, 24u64)
+    let reserved: u32 = wire.get_u32_le(raw, 28u64)
+
+    if width == 0u32 || height == 0u32 || width > MAX_DIM || height > MAX_DIM || fps == 0u32 || fps > MAX_FPS {
+        fail .BadDimensions
+    }
+    let px: u64 = width.to_u64() * height.to_u64()
+    if px > max_pixels || px > MAX_FRAME_PIXELS {
+        fail .FrameTooLarge
+    }
+    if (flags & ~MVID_KNOWN_FLAGS) != 0u32 || reserved != 0u32 {
+        fail .BadVersion
+    }
+    MvidHeader {
+        width: width,
+        height: height,
+        fps: fps,
+        flags: flags,
+        frame_count: frame_count,
+        reserved: reserved,
+    }
+}
+
+/// RLE-compresses one RGBA8 frame and appends its 24-byte header (including IEEE CRC-32
+/// over the compressed payload) and payload bytes onto `out`.
+pub fn append_mvid_frame(
+    mut out: std.bytes.Bytes,
+    frame_idx: u64,
+    pts_us: u64,
+    rgba: [u8],
+    expected_pixels: u64,
+) fails { VideoError } {
+    if expected_pixels == 0u64 || expected_pixels > MAX_FRAME_PIXELS {
+        fail .BadDimensions
+    }
+    if rgba.len() != expected_pixels * BYTES_PER_PIXEL {
+        fail .BadDimensions
+    }
+    let comp: Vec<u8> = rle_encode_rgba8(rgba)
+    if comp.len() > U32_MAX_U64 {
+        fail .FrameTooLarge
+    }
+    let crc: u32 = std.hash.crc32(comp.view_of())
+    out.push_u64_le(frame_idx)
+    out.push_u64_le(pts_us)
+    out.push_u32_le(comp.len().to_u32())
+    out.push_u32_le(crc)
+    out.push_bytes(comp.view_of())
+}
+
+/// Encodes a single `.mvid` frame record (24-byte header + RLE RGBA8 payload).
+pub fn encode_mvid_frame(
+    frame_idx: u64,
+    pts_us: u64,
+    rgba: [u8],
+    expected_pixels: u64,
+) -> Vec<u8> fails { VideoError } {
+    if expected_pixels == 0u64 || expected_pixels > MAX_FRAME_PIXELS {
+        fail .BadDimensions
+    }
+    if rgba.len() != expected_pixels * BYTES_PER_PIXEL {
+        fail .BadDimensions
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MVID_FRAME_HEADER_BYTES + 64u64)
+    append_mvid_frame(mut out, frame_idx, pts_us, rgba, expected_pixels)?
+    out.into_vec()
+}
+
+/// Decodes one `.mvid` frame starting at byte `offset` inside `raw`.
+///
+/// Enforces `max_pixels`, rejects `comp_len` values above the uncoalesced worst-case
+/// PackBits size (`expected_pixels * 5 + 16`) with `FrameTooLarge`, checks truncation,
+/// verifies the IEEE CRC-32 over the compressed payload (`BadChecksum`), and decodes
+/// the RGBA32 PackBits RLE payload (`BadRle` / `Truncated`).
+pub fn decode_mvid_frame(
+    raw: [u8],
+    offset: u64,
+    expected_pixels: u64,
+    max_pixels: u64,
+) -> DecodedMvidFrame fails { VideoError } {
+    if expected_pixels == 0u64 {
+        fail .BadDimensions
+    }
+    let limit: u64 = if max_pixels < MAX_FRAME_PIXELS { max_pixels } else { MAX_FRAME_PIXELS }
+    if expected_pixels > limit {
+        fail .FrameTooLarge
+    }
+    let total: u64 = raw.len()
+    if offset > total || total - offset < MVID_FRAME_HEADER_BYTES {
+        fail .Truncated
+    }
+    let frame_idx: u64 = wire.get_u64_le(raw, offset)
+    let pts_us: u64 = wire.get_u64_le(raw, offset + 8u64)
+    let comp_len: u64 = wire.get_u32_le(raw, offset + 16u64).to_u64()
+    let expected_crc: u32 = wire.get_u32_le(raw, offset + 20u64)
+
+    // Worst-case valid PackBits encoding emits 5 bytes per 1-pixel literal run.
+    let max_comp: u64 = expected_pixels * 5u64 + 16u64
+    if comp_len > max_comp {
+        fail .FrameTooLarge
+    }
+    let payload_off: u64 = offset + MVID_FRAME_HEADER_BYTES
+    if total - payload_off < comp_len {
+        fail .Truncated
+    }
+    let next_off: u64 = payload_off + comp_len
+    let payload: [u8] = raw[payload_off..next_off]
+    let actual_crc: u32 = std.hash.crc32(payload)
+    if actual_crc != expected_crc {
+        fail .BadChecksum
+    }
+    let pixels: Vec<u8> = rle_decode_rgba8(payload, expected_pixels, limit)?
+    DecodedMvidFrame {
+        frame: MvidFrame {
+            frame_idx: frame_idx,
+            pts_us: pts_us,
+            pixels: pixels,
+        },
+        next_offset: next_off,
+    }
+}
+
+/// Encodes a complete `.mvid` (`MVID1`) stream header and all `frames` in order.
+/// Automatically sets `MVID_FLAG_RLE_RGBA8` in the written header flags.
+pub fn encode_mvid_stream(
+    width: u32,
+    height: u32,
+    fps: u32,
+    flags: u32,
+    frames: [MvidFrame],
+) -> Vec<u8> fails { VideoError } {
+    if frames.len() > U32_MAX_U64 {
+        fail .FrameTooLarge
+    }
+    let hdr: MvidHeader = MvidHeader {
+        width: width,
+        height: height,
+        fps: fps,
+        flags: flags | MVID_FLAG_RLE_RGBA8,
+        frame_count: frames.len().to_u32(),
+        reserved: 0u32,
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MVID_HEADER_BYTES + frames.len() * MVID_FRAME_HEADER_BYTES)
+    append_mvid_header(mut out, hdr)?
+    let expected_px: u64 = width.to_u64() * height.to_u64()
+    for i in 0..frames.len() {
+        append_mvid_frame(mut out, frames[i].frame_idx, frames[i].pts_us, frames[i].pixels.view_of(), expected_px)?
+    }
+    out.into_vec()
+}
+
+/// Decodes a complete `.mvid` (`MVID1`) stream, validating the header, every frame's
+/// IEEE CRC-32 checksum, and RLE payload, subject to `max_pixels` and `max_frames`.
+pub fn decode_mvid_stream(raw: [u8], max_pixels: u64, max_frames: u32) -> MvidStream fails { VideoError } {
+    let hdr: MvidHeader = decode_mvid_header(raw, max_pixels)?
+    if hdr.frame_count > max_frames {
+        fail .FrameTooLarge
+    }
+    let expected_px: u64 = hdr.width.to_u64() * hdr.height.to_u64()
+    let rem_bytes: u64 = raw.len() - MVID_HEADER_BYTES
+    let max_possible: u64 = rem_bytes / MVID_FRAME_HEADER_BYTES
+    let count: u64 = hdr.frame_count.to_u64()
+    if count > max_possible {
+        fail .Truncated
+    }
+    let frames: Vec<MvidFrame> = Vec.with_capacity<MvidFrame>(count)
+    let pos: u64 = MVID_HEADER_BYTES
+    let i: u64 = 0u64
+    while i < count {
+        let dec: DecodedMvidFrame = decode_mvid_frame(raw, pos, expected_px, max_pixels)?
+        frames.push(move dec.frame)
+        pos = dec.next_offset
+        i += 1u64
+    }
+    MvidStream {
+        header: hdr,
+        frames: frames,
+    }
+}
+
+/// Converts a decoded `MvidFrame` into an `image.RgbaImage` using `header`'s dimensions
+/// without copying the pixel buffer.
+pub fn mvid_frame_to_image(header: MvidHeader, move frame: MvidFrame) -> image.RgbaImage {
+    image.RgbaImage {
+        width: header.width,
+        height: header.height,
+        pixels: frame.pixels,
+    }
+}
+
+/// Encodes one RGBA8 frame as a lossless PNG for `RecordCodec.PngSeq` output,
+/// delegating directly to `image.encode_png_rgba8`.
+pub fn encode_png_frame(width: u32, height: u32, rgba: [u8], flip_y: bool) -> Vec<u8> {
+    image.encode_png_rgba8(width, height, rgba, flip_y)
+}

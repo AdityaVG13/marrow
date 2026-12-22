@@ -1,0 +1,289 @@
+namespace bot
+
+// Minecraft-convention yaw/pitch gaze math, shortest-arc angle stepping, and exact
+// block-face sub-box hit-point projection matching `mesh.raycast_shape` UV tangents.
+
+priv const RAD_TO_DEG_F64: f64 = 180.0f64 / std.f64.PI
+priv const DEG_TO_RAD_F64: f64 = std.f64.PI / 180.0f64
+priv const PITCH_MIN: f32 = -90.0f32
+priv const PITCH_MAX: f32 = 90.0f32
+
+/// Snapshot of the bot player's world position, eye height, look angles, velocity,
+/// and environmental contact flags for a single simulation tick.
+@derive(Copy)
+pub struct BotPose {
+    /// World X coordinate of the player's feet center.
+    pub x: f64
+    /// World Y coordinate of the player's feet.
+    pub y: f64
+    /// World Z coordinate of the player's feet center.
+    pub z: f64
+    /// World Y coordinate of the player's eyes (for example `y + 1.62` standing).
+    pub eye_y: f64
+    /// Horizontal look yaw in degrees (`+Z = 0`, `-X = 90`, `+/-180 = -Z`, `+X = -90`).
+    pub yaw: f32
+    /// Vertical look pitch in degrees (`-90` straight up, `0` level, `+90` straight down).
+    pub pitch: f32
+    /// Horizontal X velocity in blocks per tick.
+    pub vx: f32
+    /// Vertical Y velocity in blocks per tick.
+    pub vy: f32
+    /// Horizontal Z velocity in blocks per tick.
+    pub vz: f32
+    /// `true` when the player is resting on solid ground.
+    pub on_ground: bool
+    /// `true` when the player is submerged in or touching water.
+    pub in_water: bool
+}
+
+/// Constructs a stationary, grounded `BotPose` with standard standing eye height (`y + 1.62`).
+pub fn bot_pose(x: f64, y: f64, z: f64, yaw: f32, pitch: f32) -> BotPose {
+    BotPose {
+        x: x
+        y: y
+        z: z
+        eye_y: y + 1.62f64
+        yaw: yaw
+        pitch: pitch
+        vx: 0.0f32
+        vy: 0.0f32
+        vz: 0.0f32
+        on_ground: true
+        in_water: false
+    }
+}
+
+/// Wraps an angle in degrees into the canonical half-open interval `[-180.0, 180.0)`.
+///
+/// Returns `0.0` for non-finite inputs (`NaN` or infinity) and normalizes `-0.0` to `+0.0`.
+pub fn wrap_deg(a: f32) -> f32 {
+    if !std.f32.is_finite(a) {
+        return 0.0f32
+    }
+    if a == 0.0f32 {
+        return 0.0f32
+    }
+    if a >= -180.0f32 && a < 180.0f32 {
+        return a
+    }
+    let a64: f64 = a.to_f64()
+    let shifted: f64 = a64 + 180.0f64
+    let r64: f64 = shifted - std.f64.floor(shifted / 360.0f64) * 360.0f64 - 180.0f64
+    let r: f32 = r64.to_f32()
+    if r >= 180.0f32 || r < -180.0f32 {
+        -180.0f32
+    } else if r == 0.0f32 {
+        0.0f32
+    } else {
+        r
+    }
+}
+
+/// Returns the shortest signed angular difference from `cur` to `target` in `[-180.0, 180.0)` degrees.
+///
+/// Returns `0.0` when either operand is non-finite.
+pub fn angle_delta(cur: f32, target: f32) -> f32 {
+    if !std.f32.is_finite(cur) || !std.f32.is_finite(target) {
+        return 0.0f32
+    }
+    let c: f64 = wrap_deg(cur).to_f64()
+    let t: f64 = wrap_deg(target).to_f64()
+    let d: f64 = t - c
+    if d >= 180.0f64 {
+        wrap_deg((d - 360.0f64).to_f32())
+    } else if d < -180.0f64 {
+        wrap_deg((d + 360.0f64).to_f32())
+    } else if d == 0.0f64 {
+        0.0f32
+    } else {
+        d.to_f32()
+    }
+}
+
+/// Advances `cur` toward `target` along the shortest angular arc by at most `max_deg_per_tick`
+/// degrees, returning the wrapped result in `[-180.0, 180.0)`.
+///
+/// Never overshoots `target`. When `max_deg_per_tick <= 0.0` or `NaN`, returns `wrap_deg(cur)`.
+/// When `max_deg_per_tick` is `+INFINITY`, snaps directly to `wrap_deg(target)`.
+pub fn step_angle(cur: f32, target: f32, max_deg_per_tick: f32) -> f32 {
+    if !std.f32.is_finite(cur) {
+        return 0.0f32
+    }
+    let wcur: f32 = wrap_deg(cur)
+    if !std.f32.is_finite(target) || !(max_deg_per_tick > 0.0f32) {
+        return wcur
+    }
+    let diff: f32 = angle_delta(wcur, target)
+    if std.f32.abs(diff) <= max_deg_per_tick {
+        return wrap_deg(target)
+    }
+    if diff > 0.0f32 {
+        wrap_deg(wcur + max_deg_per_tick)
+    } else {
+        wrap_deg(wcur - max_deg_per_tick)
+    }
+}
+
+/// Advances pitch linearly toward `target` by at most `max_deg_per_tick`, clamped to `[-90, 90]`
+/// so vertical turns never wrap across the zenith or nadir poles.
+pub fn step_pitch(cur: f32, target: f32, max_deg_per_tick: f32) -> f32 {
+    if !std.f32.is_finite(cur) {
+        return 0.0f32
+    }
+    let c: f32 = math.clamp_f32(cur, PITCH_MIN, PITCH_MAX)
+    if !std.f32.is_finite(target) || !(max_deg_per_tick > 0.0f32) {
+        return c
+    }
+    let t: f32 = math.clamp_f32(target, PITCH_MIN, PITCH_MAX)
+    let diff: f32 = t - c
+    if std.f32.abs(diff) <= max_deg_per_tick {
+        t
+    } else if diff > 0.0f32 {
+        math.clamp_f32(c + max_deg_per_tick, PITCH_MIN, PITCH_MAX)
+    } else {
+        math.clamp_f32(c - max_deg_per_tick, PITCH_MIN, PITCH_MAX)
+    }
+}
+
+/// Computes exact Minecraft `(yaw, pitch)` in degrees looking from `(eye_x, eye_y, eye_z)`
+/// toward `(tx, ty, tz)`.
+///
+/// Follows the canonical Minecraft orientation:
+/// - `+Z` (south) -> yaw `0`
+/// - `-X` (west) -> yaw `90`
+/// - `-Z` (north) -> yaw `180`
+/// - `+X` (east) -> yaw `-90`
+/// - `+Y` (straight up) -> pitch `-90`
+/// - `-Y` (straight down) -> pitch `+90`
+///
+/// Pitch is clamped to `[-90.0, 90.0]`. Returns `(0.0, 0.0)` when any coordinate is non-finite
+/// or when the eye and target coincide.
+pub fn aim_angles(
+    eye_x: f64,
+    eye_y: f64,
+    eye_z: f64,
+    tx: f64,
+    ty: f64,
+    tz: f64,
+) -> (f32, f32) {
+    if !std.f64.is_finite(eye_x)
+        || !std.f64.is_finite(eye_y)
+        || !std.f64.is_finite(eye_z)
+        || !std.f64.is_finite(tx)
+        || !std.f64.is_finite(ty)
+        || !std.f64.is_finite(tz)
+    {
+        return (0.0f32, 0.0f32)
+    }
+    let dx: f64 = tx - eye_x
+    let dy: f64 = ty - eye_y
+    let dz: f64 = tz - eye_z
+    let horiz: f64 = std.f64.sqrt(dx * dx + dz * dz)
+    if horiz == 0.0f64 && dy == 0.0f64 {
+        return (0.0f32, 0.0f32)
+    }
+    // Avoid signed `-0.0` so pure `-Z` yields `+180.0` rather than `-180.0`.
+    let ndx: f64 = if dx == 0.0f64 { 0.0f64 } else { -dx }
+    let ndy: f64 = if dy == 0.0f64 { 0.0f64 } else { -dy }
+    let raw_yaw: f32 = if horiz == 0.0f64 {
+        0.0f32
+    } else {
+        (std.f64.atan2(ndx, dz) * RAD_TO_DEG_F64).to_f32()
+    }
+    let yaw: f32 = if raw_yaw == 0.0f32 { 0.0f32 } else { raw_yaw }
+    let raw_pitch: f32 = (std.f64.atan2(ndy, horiz) * RAD_TO_DEG_F64).to_f32()
+    let pitch: f32 = math.clamp_f32(
+        if raw_pitch == 0.0f32 { 0.0f32 } else { raw_pitch },
+        PITCH_MIN,
+        PITCH_MAX,
+    )
+    (yaw, pitch)
+}
+
+/// Converts Minecraft `(yaw, pitch)` in degrees into a unit-length forward direction vector.
+pub fn look_direction(yaw: f32, pitch: f32) -> math.V3 {
+    let yr: f64 = yaw.to_f64() * DEG_TO_RAD_F64
+    let pr: f64 = math.clamp_f32(pitch, PITCH_MIN, PITCH_MAX).to_f64() * DEG_TO_RAD_F64
+    let cp: f64 = std.f64.cos(pr)
+    math.v3(
+        (-std.f64.sin(yr) * cp).to_f32(),
+        (-std.f64.sin(pr)).to_f32(),
+        (std.f64.cos(yr) * cp).to_f32(),
+    )
+}
+
+/// Computes the exact world-space click point on `face` (`mesh.FACE_DOWN..mesh.FACE_EAST`)
+/// of a sub-box `sub` inside block `(bx, by, bz)` at normalized `(u, v)` in `[0.0, 1.0]`.
+///
+/// Matches the exact inverse of `mesh.raycast_shape`'s canonical face tangent orientation
+/// (left-to-right `u`, top-to-bottom `v`) so sub-box targeting (such as multi-conduit
+/// bundles) round-trips cleanly. Out-of-range `u`/`v` are clamped to `[0.0, 1.0]`.
+/// Unknown `face` values return the center of `sub`.
+pub fn box_face_hit_point(
+    bx: i32,
+    by: i32,
+    bz: i32,
+    sub: mesh.Aabb,
+    face: u8,
+    u: f32,
+    v: f32,
+) -> (f64, f64, f64) {
+    let cu: f64 = math.clamp01(u).to_f64()
+    let cv: f64 = math.clamp01(v).to_f64()
+    let ox: f64 = bx.to_f64()
+    let oy: f64 = by.to_f64()
+    let oz: f64 = bz.to_f64()
+    let min_x: f64 = sub.min_x.to_f64()
+    let min_y: f64 = sub.min_y.to_f64()
+    let min_z: f64 = sub.min_z.to_f64()
+    let max_x: f64 = sub.max_x.to_f64()
+    let max_y: f64 = sub.max_y.to_f64()
+    let max_z: f64 = sub.max_z.to_f64()
+    let sx: f64 = max_x - min_x
+    let sy: f64 = max_y - min_y
+    let sz: f64 = max_z - min_z
+    if face == mesh.FACE_DOWN {
+        (ox + min_x + cu * sx, oy + min_y, oz + max_z - cv * sz)
+    } else if face == mesh.FACE_UP {
+        (ox + min_x + cu * sx, oy + max_y, oz + min_z + cv * sz)
+    } else if face == mesh.FACE_NORTH {
+        (ox + max_x - cu * sx, oy + max_y - cv * sy, oz + min_z)
+    } else if face == mesh.FACE_SOUTH {
+        (ox + min_x + cu * sx, oy + max_y - cv * sy, oz + max_z)
+    } else if face == mesh.FACE_WEST {
+        (ox + min_x, oy + max_y - cv * sy, oz + min_z + cu * sz)
+    } else if face == mesh.FACE_EAST {
+        (ox + max_x, oy + max_y - cv * sy, oz + max_z - cu * sz)
+    } else {
+        (ox + min_x + 0.5f64 * sx, oy + min_y + 0.5f64 * sy, oz + min_z + 0.5f64 * sz)
+    }
+}
+
+/// Computes the exact world-space click coordinate on `face` (`mesh.FACE_DOWN..mesh.FACE_EAST`)
+/// of the full unit block `(bx, by, bz)` at normalized `(u, v)` in `[0.0, 1.0]`.
+///
+/// Follows the canonical `mesh` face tangent convention (left-to-right `u`, top-to-bottom `v`),
+/// clamping `u` and `v` to `[0.0, 1.0]` (`NaN` maps to `0.0`). Invalid `face` indices return
+/// the block center `(bx + 0.5, by + 0.5, bz + 0.5)`.
+pub fn face_hit_point(bx: i32, by: i32, bz: i32, face: u8, u: f32, v: f32) -> (f64, f64, f64) {
+    let cu: f64 = math.clamp01(u).to_f64()
+    let cv: f64 = math.clamp01(v).to_f64()
+    let ox: f64 = bx.to_f64()
+    let oy: f64 = by.to_f64()
+    let oz: f64 = bz.to_f64()
+    if face == mesh.FACE_DOWN {
+        (ox + cu, oy, oz + (1.0f64 - cv))
+    } else if face == mesh.FACE_UP {
+        (ox + cu, oy + 1.0f64, oz + cv)
+    } else if face == mesh.FACE_NORTH {
+        (ox + (1.0f64 - cu), oy + (1.0f64 - cv), oz)
+    } else if face == mesh.FACE_SOUTH {
+        (ox + cu, oy + (1.0f64 - cv), oz + 1.0f64)
+    } else if face == mesh.FACE_WEST {
+        (ox, oy + (1.0f64 - cv), oz + cu)
+    } else if face == mesh.FACE_EAST {
+        (ox + 1.0f64, oy + (1.0f64 - cv), oz + (1.0f64 - cu))
+    } else {
+        (ox + 0.5f64, oy + 0.5f64, oz + 0.5f64)
+    }
+}

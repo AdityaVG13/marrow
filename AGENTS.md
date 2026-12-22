@@ -13,6 +13,7 @@ A task is **not done** until all applicable items below pass against the real co
 - **Blood language, compiler, runtime, or stdlib issues:** Whenever you work around a Blood bug, quirk, or missing feature, append it to `docs/ledgers/BLOOD_FEEDBACK.md` (next `BLD-XXX` ID) with exact toolchain version, symptom, workaround, and desired fix.
 
 ## Git & Remote Visibility
+- **Keep `marrowmc.com` in sync and deployed:** Whenever a public API, CLI command, feature status, or architecture decision changes (including deprecations or removals), update `site/` and re-deploy straight to `https://marrowmc.com` in the same milestone so the live docs never show stale or removed APIs.
 - **Commit and push often** to `origin` (`Hona/marrow`) after each verified milestone so progress can be reviewed directly on GitHub.
 - **Keep commits clean:** Never commit model IDs/codenames, embargoed model names, third-party shaderpack `.zip` files, extracted `pack-noise/*.png` assets, `.toolchain/`, `.marrow/`, `site/dist/`, build binaries, or tokens.
 - **License & attribution compliance:** Only import upstream mod assets/code from verified `MIT`, `BSD`, `Apache-2.0`, `CC0`, or `Unlicense` repositories (after checking for nested non-permissive asset files). Preserve upstream `LICENSE` files and copyright notices, credit the original authors, and label ports clearly as unofficial Marrow ports.

@@ -1,0 +1,1397 @@
+namespace bot
+
+// Cancellation-safe, timeout-bounded FIFO job queue, `VirtualInput` synthesis,
+// waypoint steering, stuck detection, and bounded 256-entry `BotEvent` ring.
+
+/// Maximum number of queued jobs waiting behind the active job.
+pub const MAX_QUEUED_JOBS: u64 = 32u64
+
+/// Maximum number of events retained in `BotController`'s circular ring buffer.
+pub const MAX_EVENTS: u64 = 256u64
+
+/// Maximum number of terminal `JobResult` records retained for history lookup.
+pub const MAX_RESULTS: u64 = 64u64
+
+/// Default number of ticks with movement below `DEFAULT_STUCK_MIN_DIST` before `Goto` fails as stuck.
+pub const DEFAULT_STUCK_TICKS: u32 = 20u32
+
+/// Default minimum Euclidean displacement in blocks required to reset the `Goto` stuck timer.
+pub const DEFAULT_STUCK_MIN_DIST: f64 = 0.05f64
+
+/// Default maximum turn rate in degrees per tick used by `Goto` and `Follow`.
+pub const DEFAULT_TURN_RATE_DEG: f32 = 45.0f32
+
+/// Sentinel `VirtualInput.hotbar_slot` meaning "keep the currently selected slot".
+pub const HOTBAR_UNCHANGED: i8 = -1i8
+
+/// `BotEvent.kind` emitted whenever a job finishes (`Succeeded`, `Failed`, `Cancelled`, or `TimedOut`).
+pub const EV_JOB_DONE: u8 = 1u8
+
+/// `BotEvent.kind` for incoming or synthetic chat messages.
+pub const EV_CHAT: u8 = 2u8
+
+/// `BotEvent.kind` for damage received by the bot player.
+pub const EV_DAMAGE: u8 = 3u8
+
+/// `BotEvent.kind` for bot player death.
+pub const EV_DEATH: u8 = 4u8
+
+/// `BotEvent.kind` for observed block changes.
+pub const EV_BLOCK: u8 = 5u8
+
+/// `BotEvent.kind` for GUI screen open/close transitions.
+pub const EV_SCREEN: u8 = 6u8
+
+/// `BotEvent.kind` for item pickups.
+pub const EV_PICKUP: u8 = 7u8
+
+/// `BotEvent.kind` emitted when `Goto` detects lack of progress past the stuck threshold.
+pub const EV_STUCK: u8 = 8u8
+
+priv const LOOK_EPS_DEG: f32 = 0.01f32
+priv const DEFAULT_GOTO_RADIUS: f64 = 0.35f64
+priv const DEFAULT_FOLLOW_RADIUS: f64 = 1.5f64
+
+/// Per-tick synthetic player control state emitted by `BotController.step_tick`.
+///
+/// Consumed directly by the headless host bridge without grabbing or warping the OS cursor.
+@repr(C)
+@derive(Copy, Eq)
+pub struct VirtualInput {
+    /// Hold forward movement (`W`).
+    pub forward: bool
+    /// Hold backward movement (`S`).
+    pub back: bool
+    /// Hold left strafe (`A`).
+    pub left: bool
+    /// Hold right strafe (`D`).
+    pub right: bool
+    /// Hold jump / swim up (`Space`).
+    pub jump: bool
+    /// Hold sneak / crouch (`Left Shift`).
+    pub sneak: bool
+    /// Hold sprint (`Left Control`).
+    pub sprint: bool
+    /// Hold primary attack / dig (`Mouse 1`).
+    pub attack_hold: bool
+    /// Hold secondary use / interact / place (`Mouse 2`).
+    pub use_hold: bool
+    /// When `true`, apply `yaw` and `pitch` directly to the player camera.
+    pub set_angles: bool
+    /// Desired yaw in degrees when `set_angles == true`.
+    pub yaw: f32
+    /// Desired pitch in degrees when `set_angles == true`.
+    pub pitch: f32
+    /// Desired hotbar slot in `0..=8`, or `HOTBAR_UNCHANGED` (`-1`).
+    pub hotbar_slot: i8
+}
+
+/// Returns a neutral `VirtualInput` with all buttons released, `set_angles = false`,
+/// zeroed angles, and `hotbar_slot = HOTBAR_UNCHANGED` (`-1`).
+pub fn VirtualInput.zero() -> VirtualInput {
+    VirtualInput {
+        forward: false
+        back: false
+        left: false
+        right: false
+        jump: false
+        sneak: false
+        sprint: false
+        attack_hold: false
+        use_hold: false
+        set_angles: false
+        yaw: 0.0f32
+        pitch: 0.0f32
+        hotbar_slot: HOTBAR_UNCHANGED
+    }
+}
+
+/// Returns the `input.MOD_*` modifier bitmask implied by `vi.sneak` and `vi.sprint`.
+pub fn virtual_input_mods(vi: VirtualInput) -> u8 {
+    let mods: u8 = input.MOD_NONE
+    if vi.sneak {
+        mods = mods | input.MOD_SHIFT
+    }
+    if vi.sprint {
+        mods = mods | input.MOD_CTRL
+    }
+    mods
+}
+
+/// Returns the canonical `input.KEY_1..KEY_9` code for `slot` (`0..=8`),
+/// or `input.KEY_UNBOUND` when `slot` is outside `0..=8`.
+pub fn virtual_input_hotbar_key(slot: i8) -> u32 {
+    if slot >= 0i8 && slot <= 8i8 {
+        input.KEY_1 + slot.to_u32()
+    } else {
+        input.KEY_UNBOUND
+    }
+}
+
+/// Writes the active GLFW/Marrow keyboard key codes and 1-based mouse button codes for `vi`
+/// into `out_keys` and `out_mouse` (clearing both buffers first).
+pub fn virtual_input_codes(vi: VirtualInput, mut out_keys: Vec<u32>, mut out_mouse: Vec<u32>) {
+    out_keys.clear()
+    out_mouse.clear()
+    if vi.forward { out_keys.push(input.KEY_W) }
+    if vi.back { out_keys.push(input.KEY_S) }
+    if vi.left { out_keys.push(input.KEY_A) }
+    if vi.right { out_keys.push(input.KEY_D) }
+    if vi.jump { out_keys.push(input.KEY_SPACE) }
+    if vi.sneak { out_keys.push(input.KEY_LEFT_SHIFT) }
+    if vi.sprint { out_keys.push(input.KEY_LEFT_CONTROL) }
+    let hk: u32 = virtual_input_hotbar_key(vi.hotbar_slot)
+    if hk != input.KEY_UNBOUND {
+        out_keys.push(hk)
+    }
+    if vi.attack_hold { out_mouse.push(input.MOUSE_1) }
+    if vi.use_hold { out_mouse.push(input.MOUSE_2) }
+}
+
+/// Discriminant identifying the action executed by a queued or active bot job.
+@derive(Copy, Eq)
+pub enum JobKind {
+    /// No job is running.
+    Idle,
+    /// Hold raw movement/action flags for a fixed number of ticks.
+    Move,
+    /// Smoothly rotate gaze toward a 3D world point.
+    Look,
+    /// Navigate a sequence of 3D block waypoints.
+    Goto,
+    /// Aim at a block face and hold attack until broken or timed out.
+    Dig,
+    /// Aim at a block face sub-coordinate and press use to place a block.
+    Place,
+    /// Aim at a block face sub-coordinate and press use to interact (optionally sneaking).
+    Interact,
+    /// Hold the secondary use input for a fixed number of ticks.
+    UseItem,
+    /// Aim at a 3D world target and hold attack for a fixed number of ticks.
+    Attack,
+    /// Continuously steer toward a live target coordinate outside a stop radius.
+    Follow,
+}
+
+/// Lifecycle state of a bot job.
+@derive(Copy, Eq)
+pub enum JobState {
+    /// Waiting in the FIFO queue.
+    Queued,
+    /// Currently executing inside `step_tick`.
+    Running,
+    /// Completed its objective.
+    Succeeded,
+    /// Stopped unsuccessfully (for example `"stuck"` or `"empty_path"`).
+    Failed,
+    /// Stopped early by `cancel_job` or `cancel_all`.
+    Cancelled,
+    /// Exceeded its `timeout_ticks` limit.
+    TimedOut,
+}
+
+/// Returns the lowercase ASCII label for `kind`.
+pub fn job_kind_name(kind: JobKind) -> str {
+    match kind {
+        .Idle => "idle",
+        .Move => "move",
+        .Look => "look",
+        .Goto => "goto",
+        .Dig => "dig",
+        .Place => "place",
+        .Interact => "interact",
+        .UseItem => "use_item",
+        .Attack => "attack",
+        .Follow => "follow",
+    }
+}
+
+/// Returns the lowercase ASCII label for `state`.
+pub fn job_state_name(state: JobState) -> str {
+    match state {
+        .Queued => "queued",
+        .Running => "running",
+        .Succeeded => "succeeded",
+        .Failed => "failed",
+        .Cancelled => "cancelled",
+        .TimedOut => "timed_out",
+    }
+}
+
+/// Terminal outcome recorded when a job finishes, fails, is cancelled, or times out.
+pub struct JobResult {
+    /// Unique 1-based job identifier assigned on enqueue.
+    pub job_id: u32
+    /// Kind of job that terminated.
+    pub kind: JobKind
+    /// Terminal lifecycle state.
+    pub state: JobState
+    /// Short machine-readable reason (`"ok"`, `"broken"`, `"stuck"`, `"timeout"`, `"cancelled"`, `"empty_path"`).
+    pub reason: str
+    /// Number of ticks the job executed while active before terminating.
+    pub elapsed_ticks: u32
+}
+
+/// Bounded-ring notification emitted by `BotController` or host event hooks.
+pub struct BotEvent {
+    /// Strictly monotonic 1-based sequence number.
+    pub seq: u64
+    /// Simulation tick when the event was recorded.
+    pub tick: u64
+    /// Event category (`EV_JOB_DONE..EV_STUCK`).
+    pub kind: u8
+    /// Compact UTF-8 event description payload.
+    pub data: str
+}
+
+/// Internal flat descriptor for a single queued or active job.
+priv struct BotJob {
+    pub job_id: u32
+    pub kind: JobKind
+    pub state: JobState
+    pub elapsed_ticks: u32
+    pub timeout_ticks: u32
+    pub duration_ticks: u32
+    pub forward: bool
+    pub back: bool
+    pub left: bool
+    pub right: bool
+    pub jump: bool
+    pub sprint: bool
+    pub sneak: bool
+    pub tx: f64
+    pub ty: f64
+    pub tz: f64
+    pub bx: i32
+    pub by: i32
+    pub bz: i32
+    pub face: u8
+    pub u: f32
+    pub v: f32
+    pub max_deg: f32
+    pub radius: f32
+    pub wp_start: u32
+    pub wp_len: u32
+    pub hotbar_slot: i8
+}
+
+priv fn idle_job() -> BotJob {
+    BotJob {
+        job_id: 0u32
+        kind: .Idle
+        state: .Queued
+        elapsed_ticks: 0u32
+        timeout_ticks: 0u32
+        duration_ticks: 0u32
+        forward: false
+        back: false
+        left: false
+        right: false
+        jump: false
+        sprint: false
+        sneak: false
+        tx: 0.0f64
+        ty: 0.0f64
+        tz: 0.0f64
+        bx: 0i32
+        by: 0i32
+        bz: 0i32
+        face: mesh.FACE_UP
+        u: 0.5f32
+        v: 0.5f32
+        max_deg: 0.0f32
+        radius: 0.0f32
+        wp_start: 0u32
+        wp_len: 0u32
+        hotbar_slot: HOTBAR_UNCHANGED
+    }
+}
+
+/// Stateful, deterministic headless player controller with a bounded FIFO job queue
+/// (up to `MAX_QUEUED_JOBS`), active `Goto` waypoint list, stuck detector, and a
+/// bounded 256-entry `BotEvent` ring buffer.
+pub struct BotController {
+    /// Next 1-based job identifier to assign on enqueue.
+    pub next_job_id: u32
+    /// `true` while `active` holds a running job.
+    pub has_active: bool
+    /// Currently executing job (valid when `has_active == true`).
+    priv active: BotJob
+    /// FIFO queue of pending jobs (length `<= MAX_QUEUED_JOBS`).
+    priv queue: Vec<BotJob>
+    /// Waypoints for the currently active `Goto` job (populated from `ai.AStar3D`).
+    pub waypoints: Vec<(i32, i32, i32)>
+    /// Index of the next waypoint inside `waypoints` during an active `Goto`.
+    pub wp_index: u32
+    /// Staging pool holding waypoints for queued (not yet active) `Goto` jobs.
+    priv queued_waypoints: Vec<(i32, i32, i32)>
+    /// Most recent `VirtualInput` emitted by `step_tick` (zeroed on `cancel_all`).
+    pub last_input: VirtualInput
+    /// Most recent simulation tick observed by `step_tick`.
+    pub last_tick: u64
+    /// Maximum turn rate in degrees per tick used when steering `Goto` and `Follow`.
+    pub turn_rate_deg: f32
+    /// Number of consecutive low-progress ticks before `Goto` fails with `"stuck"` (`0` disables).
+    pub stuck_max_ticks: u32
+    /// Minimum Euclidean displacement in blocks to reset `stuck_ticks`.
+    pub stuck_min_dist: f64
+    /// Consecutive ticks spent within `stuck_min_dist` of the stuck anchor.
+    pub stuck_ticks: u32
+    /// Stuck-detector anchor X coordinate.
+    priv stuck_anchor_x: f64
+    /// Stuck-detector anchor Y coordinate.
+    priv stuck_anchor_y: f64
+    /// Stuck-detector anchor Z coordinate.
+    priv stuck_anchor_z: f64
+    /// Circular ring buffer of recent events (length `<= MAX_EVENTS`).
+    priv events: Vec<BotEvent>
+    /// Index of the oldest entry in `events` once `events.len() == MAX_EVENTS`.
+    priv event_head: u64
+    /// Next strictly monotonic 1-based sequence number for emitted events.
+    pub next_seq: u64
+    /// Circular ring buffer of recent terminal `JobResult`s (length `<= MAX_RESULTS`).
+    priv results: Vec<JobResult>
+    /// Index of the oldest entry in `results` once `results.len() == MAX_RESULTS`.
+    priv result_head: u64
+}
+
+/// Allocates a new idle `BotController` with default turn rate and stuck-detection settings.
+pub fn BotController.new() -> BotController {
+    BotController {
+        next_job_id: 1u32
+        has_active: false
+        active: idle_job()
+        queue: Vec.with_capacity<BotJob>(MAX_QUEUED_JOBS)
+        waypoints: Vec.with_capacity<(i32, i32, i32)>(64u64)
+        wp_index: 0u32
+        queued_waypoints: Vec.with_capacity<(i32, i32, i32)>(64u64)
+        last_input: VirtualInput.zero()
+        last_tick: 0u64
+        turn_rate_deg: DEFAULT_TURN_RATE_DEG
+        stuck_max_ticks: DEFAULT_STUCK_TICKS
+        stuck_min_dist: DEFAULT_STUCK_MIN_DIST
+        stuck_ticks: 0u32
+        stuck_anchor_x: 0.0f64
+        stuck_anchor_y: 0.0f64
+        stuck_anchor_z: 0.0f64
+        events: Vec.with_capacity<BotEvent>(64u64)
+        event_head: 0u64
+        next_seq: 1u64
+        results: Vec.with_capacity<JobResult>(16u64)
+        result_head: 0u64
+    }
+}
+
+/// Configures the `Goto` stuck detector threshold (`max_ticks = 0` disables stuck detection).
+///
+/// The first tick after activation records the initial anchor so the host always receives
+/// at least one movement tick before stuck ticks begin accumulating.
+pub fn set_stuck_config(mut b: BotController, max_ticks: u32, min_dist: f64) {
+    b.stuck_max_ticks = max_ticks
+    if min_dist >= 0.0f64 && std.f64.is_finite(min_dist) {
+        b.stuck_min_dist = min_dist
+    }
+}
+
+/// Configures the steering turn rate in degrees per tick for `Goto` and `Follow`.
+pub fn set_turn_rate(mut b: BotController, deg_per_tick: f32) {
+    if deg_per_tick > 0.0f32 && std.f32.is_finite(deg_per_tick) {
+        b.turn_rate_deg = deg_per_tick
+    }
+}
+
+/// Returns `true` when `b` has neither an active job nor any queued jobs.
+pub fn is_idle(b: BotController) -> bool {
+    !b.has_active && b.queue.len() == 0u64
+}
+
+/// Returns the active job's `job_id`, or `0` when no job is running.
+pub fn active_job_id(b: BotController) -> u32 {
+    if b.has_active { b.active.job_id } else { 0u32 }
+}
+
+/// Returns the active job's `JobKind`, or `JobKind.Idle` when no job is running.
+pub fn active_job_kind(b: BotController) -> JobKind {
+    if b.has_active { b.active.kind } else { .Idle }
+}
+
+/// Returns the number of pending jobs waiting in the FIFO queue.
+pub fn queued_count(b: BotController) -> u32 {
+    b.queue.len().to_u32()
+}
+
+priv fn bytes_to_str(buf: std.bytes.Bytes) -> str {
+    try {
+        buf.to_str()?
+    } catch {
+        std.Malformed { .. } => std.text.from_utf8_lossy(buf.view_of()),
+    }
+}
+
+priv fn push_u32_dec(mut buf: std.bytes.Bytes, v: u32) {
+    if v == 0u32 {
+        buf.push_byte('0')
+        return
+    }
+    let digits: [u8; 10] = [0u8; 10]
+    let len: u64 = 0u64
+    let cur: u32 = v
+    while cur > 0u32 {
+        let d: u8 = (cur % 10u32).to_u8()
+        digits[len] = '0' + d
+        len += 1u64
+        cur = cur / 10u32
+    }
+    while len > 0u64 {
+        len -= 1u64
+        buf.push_byte(digits[len])
+    }
+}
+
+priv fn format_job_event(
+    job_id: u32,
+    kind: JobKind,
+    state: JobState,
+    reason: str,
+    elapsed_ticks: u32,
+) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    buf.push_str("job=")
+    push_u32_dec(mut buf, job_id)
+    buf.push_str(" kind=")
+    buf.push_str(job_kind_name(kind))
+    buf.push_str(" state=")
+    buf.push_str(job_state_name(state))
+    buf.push_str(" reason=")
+    buf.push_str(reason)
+    buf.push_str(" elapsed=")
+    push_u32_dec(mut buf, elapsed_ticks)
+    bytes_to_str(buf)
+}
+
+/// Appends an event to `b`'s bounded 256-entry ring buffer, evicting the oldest entry
+/// when full, and returns its newly assigned monotonic 1-based sequence number.
+pub fn push_event(mut b: BotController, tick: u64, kind: u8, data: str) -> u64 {
+    let seq: u64 = b.next_seq
+    b.next_seq += 1u64
+    let ev: BotEvent = BotEvent {
+        seq: seq
+        tick: tick
+        kind: kind
+        data: data.clone()
+    }
+    if b.events.len() < MAX_EVENTS {
+        b.events.push(move ev)
+    } else {
+        let slot: u64 = b.event_head
+        b.events[slot] = move ev
+        b.event_head = (slot + 1u64) % MAX_EVENTS
+    }
+    seq
+}
+
+/// Clears all buffered events from `b` without resetting the monotonic `next_seq` counter.
+pub fn clear_events(mut b: BotController) {
+    b.events.clear()
+    b.event_head = 0u64
+}
+
+/// Copies all retained events with `event.seq > seq` into `out` in ascending `seq` order,
+/// clearing `out` first.
+pub fn events_since(b: BotController, seq: u64, mut out: Vec<BotEvent>) {
+    out.clear()
+    let n: u64 = b.events.len()
+    if n == 0u64 {
+        return
+    }
+    let start: u64 = if n < MAX_EVENTS { 0u64 } else { b.event_head }
+    let i: u64 = 0u64
+    while i < n {
+        let idx: u64 = (start + i) % n
+        if b.events[idx].seq > seq {
+            out.push(BotEvent {
+                seq: b.events[idx].seq
+                tick: b.events[idx].tick
+                kind: b.events[idx].kind
+                data: b.events[idx].data.clone()
+            })
+        }
+        i += 1u64
+    }
+}
+
+priv fn clone_result(r: JobResult) -> JobResult {
+    JobResult {
+        job_id: r.job_id
+        kind: r.kind
+        state: r.state
+        reason: r.reason.clone()
+        elapsed_ticks: r.elapsed_ticks
+    }
+}
+
+priv fn record_result(mut b: BotController, res: JobResult) {
+    if b.results.len() < MAX_RESULTS {
+        b.results.push(clone_result(res))
+    } else {
+        let slot: u64 = b.result_head
+        b.results[slot] = clone_result(res)
+        b.result_head = (slot + 1u64) % MAX_RESULTS
+    }
+}
+
+/// Returns the most recently completed, failed, cancelled, or timed-out `JobResult`,
+/// or `.None` if no job has finished yet.
+pub fn last_result(b: BotController) -> Option<JobResult> {
+    let n: u64 = b.results.len()
+    if n == 0u64 {
+        return .None
+    }
+    let idx: u64 = if n < MAX_RESULTS {
+        n - 1u64
+    } else if b.result_head == 0u64 {
+        MAX_RESULTS - 1u64
+    } else {
+        b.result_head - 1u64
+    }
+    .Some(clone_result(b.results[idx]))
+}
+
+/// Looks up the terminal `JobResult` for `job_id` in the bounded result ring (last `MAX_RESULTS`),
+/// scanning from newest to oldest.
+pub fn job_result(b: BotController, job_id: u32) -> Option<JobResult> {
+    if job_id == 0u32 {
+        return .None
+    }
+    let n: u64 = b.results.len()
+    if n == 0u64 {
+        return .None
+    }
+    let newest: u64 = if n < MAX_RESULTS {
+        n - 1u64
+    } else if b.result_head == 0u64 {
+        MAX_RESULTS - 1u64
+    } else {
+        b.result_head - 1u64
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let idx: u64 = (newest + n - i) % n
+        if b.results[idx].job_id == job_id {
+            return .Some(clone_result(b.results[idx]))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn clone_job(j: BotJob) -> BotJob {
+    BotJob {
+        job_id: j.job_id
+        kind: j.kind
+        state: j.state
+        elapsed_ticks: j.elapsed_ticks
+        timeout_ticks: j.timeout_ticks
+        duration_ticks: j.duration_ticks
+        forward: j.forward
+        back: j.back
+        left: j.left
+        right: j.right
+        jump: j.jump
+        sprint: j.sprint
+        sneak: j.sneak
+        tx: j.tx
+        ty: j.ty
+        tz: j.tz
+        bx: j.bx
+        by: j.by
+        bz: j.bz
+        face: j.face
+        u: j.u
+        v: j.v
+        max_deg: j.max_deg
+        radius: j.radius
+        wp_start: j.wp_start
+        wp_len: j.wp_len
+        hotbar_slot: j.hotbar_slot
+    }
+}
+
+priv fn compact_queued_waypoints(mut b: BotController) {
+    let qn: u64 = b.queue.len()
+    if qn == 0u64 {
+        b.queued_waypoints.clear()
+        return
+    }
+    let write: u64 = 0u64
+    let qi: u64 = 0u64
+    while qi < qn {
+        if b.queue[qi].kind == .Goto && b.queue[qi].wp_len > 0u32 {
+            let old_start: u64 = b.queue[qi].wp_start.to_u64()
+            let wlen: u64 = b.queue[qi].wp_len.to_u64()
+            if write != old_start {
+                let k: u64 = 0u64
+                while k < wlen && old_start + k < b.queued_waypoints.len() {
+                    b.queued_waypoints[write + k] = b.queued_waypoints[old_start + k]
+                    k += 1u64
+                }
+                b.queue[qi].wp_start = write.to_u32()
+            }
+            write += wlen
+        }
+        qi += 1u64
+    }
+    while b.queued_waypoints.len() > write {
+        let _: (i32, i32, i32) = try {
+            b.queued_waypoints.pop()?
+        } catch {
+            std.NotFound { .. } => break,
+        }
+    }
+}
+
+priv fn finish_job_record(
+    mut b: BotController,
+    job: BotJob,
+    state: JobState,
+    reason: str,
+    tick: u64,
+) {
+    let msg: str = format_job_event(job.job_id, job.kind, state, reason, job.elapsed_ticks)
+    let _: u64 = push_event(mut b, tick, EV_JOB_DONE, msg)
+    record_result(
+        mut b,
+        JobResult {
+            job_id: job.job_id
+            kind: job.kind
+            state: state
+            reason: reason.clone()
+            elapsed_ticks: job.elapsed_ticks
+        },
+    )
+}
+
+priv fn finish_active(mut b: BotController, state: JobState, reason: str, tick: u64) {
+    let job: BotJob = clone_job(b.active)
+    b.has_active = false
+    b.active = idle_job()
+    b.waypoints.clear()
+    b.wp_index = 0u32
+    b.stuck_ticks = 0u32
+    finish_job_record(mut b, job, state, reason, tick)
+}
+
+@overflow(wrap)
+priv fn alloc_job_id(mut b: BotController) -> u32 {
+    let id: u32 = b.next_job_id
+    let next: u32 = id + 1u32
+    b.next_job_id = if next == 0u32 { 1u32 } else { next }
+    id
+}
+
+priv fn push_job(mut b: BotController, job: BotJob) -> u32 {
+    if b.queue.len() >= MAX_QUEUED_JOBS {
+        return 0u32
+    }
+    let id: u32 = alloc_job_id(mut b)
+    let stored: BotJob = clone_job(job)
+    stored.job_id = id
+    stored.state = .Queued
+    b.queue.push(move stored)
+    id
+}
+
+priv fn remove_queued_at(mut b: BotController, idx: u64) -> Option<BotJob> {
+    let n: u64 = b.queue.len()
+    if idx >= n {
+        return .None
+    }
+    let removed: BotJob = clone_job(b.queue[idx])
+    let i: u64 = idx
+    while i + 1u64 < n {
+        b.queue[i] = clone_job(b.queue[i + 1u64])
+        i += 1u64
+    }
+    let _: BotJob = try { b.queue.pop()? } catch { std.NotFound { .. } => idle_job() }
+    .Some(move removed)
+}
+
+/// Converts a slice of `ai.BlockPos` waypoints (for example produced by `ai.AStar3D.find_path`)
+/// into `(x, y, z)` integer tuples in `out` (clearing `out` first).
+pub fn waypoints_from_blocks(blocks: [ai.BlockPos], mut out: Vec<(i32, i32, i32)>) {
+    out.clear()
+    let i: u64 = 0u64
+    while i < blocks.len() {
+        let bp: ai.BlockPos = blocks[i]
+        out.push((bp.x, bp.y, bp.z))
+        i += 1u64
+    }
+}
+
+/// Enqueues a raw directional/action movement job held for `ticks` ticks.
+///
+/// Returns the assigned 1-based `job_id`, or `0` if the queue is already full (`MAX_QUEUED_JOBS`).
+pub fn enqueue_move(
+    mut b: BotController,
+    forward: bool,
+    back: bool,
+    left: bool,
+    right: bool,
+    jump: bool,
+    sprint: bool,
+    sneak: bool,
+    ticks: u32,
+) -> u32 {
+    let job: BotJob = idle_job()
+    job.kind = .Move
+    job.forward = forward
+    job.back = back
+    job.left = left
+    job.right = right
+    job.jump = jump
+    job.sprint = sprint
+    job.sneak = sneak
+    job.duration_ticks = ticks
+    push_job(mut b, job)
+}
+
+/// Enqueues a gaze-rotation job targeting world point `(tx, ty, tz)`.
+///
+/// `max_deg` limits yaw and pitch turn speed in degrees per tick (`<= 0.0` snaps in one tick).
+/// `timeout_ticks` caps execution ticks (`0` disables timeout).
+/// Returns the assigned 1-based `job_id`, or `0` if the queue is full.
+pub fn enqueue_look(
+    mut b: BotController,
+    tx: f64,
+    ty: f64,
+    tz: f64,
+    max_deg: f32,
+    timeout_ticks: u32,
+) -> u32 {
+    let job: BotJob = idle_job()
+    job.kind = .Look
+    job.tx = tx
+    job.ty = ty
+    job.tz = tz
+    job.max_deg = max_deg
+    job.timeout_ticks = timeout_ticks
+    push_job(mut b, job)
+}
+
+/// Enqueues a waypoint-navigation job over `(x, y, z)` block coordinates.
+///
+/// Stops with `Succeeded` once within `radius` blocks of the final waypoint center, with
+/// `Failed` (`"empty_path"`) if `waypoints` is empty, with `Failed` (`"stuck"`) when stuck
+/// detection triggers, or with `TimedOut` after `timeout_ticks` (`0` disables timeout).
+/// Returns the assigned 1-based `job_id`, or `0` if the queue is full.
+pub fn enqueue_goto(
+    mut b: BotController,
+    waypoints: [(i32, i32, i32)],
+    radius: f32,
+    sprint: bool,
+    timeout_ticks: u32,
+) -> u32 {
+    if b.queue.len() >= MAX_QUEUED_JOBS {
+        return 0u32
+    }
+    let start: u32 = b.queued_waypoints.len().to_u32()
+    let i: u64 = 0u64
+    while i < waypoints.len() {
+        b.queued_waypoints.push(waypoints[i])
+        i += 1u64
+    }
+    let job: BotJob = idle_job()
+    job.kind = .Goto
+    job.radius = radius
+    job.sprint = sprint
+    job.timeout_ticks = timeout_ticks
+    job.wp_start = start
+    job.wp_len = waypoints.len().to_u32()
+    push_job(mut b, job)
+}
+
+/// Enqueues a waypoint-navigation job directly from an `ai.AStar3D` `BlockPos` slice.
+///
+/// Returns the assigned 1-based `job_id`, or `0` if the queue is full.
+pub fn enqueue_goto_blocks(
+    mut b: BotController,
+    waypoints: [ai.BlockPos],
+    radius: f32,
+    sprint: bool,
+    timeout_ticks: u32,
+) -> u32 {
+    if b.queue.len() >= MAX_QUEUED_JOBS {
+        return 0u32
+    }
+    let start: u32 = b.queued_waypoints.len().to_u32()
+    let i: u64 = 0u64
+    while i < waypoints.len() {
+        let bp: ai.BlockPos = waypoints[i]
+        b.queued_waypoints.push((bp.x, bp.y, bp.z))
+        i += 1u64
+    }
+    let job: BotJob = idle_job()
+    job.kind = .Goto
+    job.radius = radius
+    job.sprint = sprint
+    job.timeout_ticks = timeout_ticks
+    job.wp_start = start
+    job.wp_len = waypoints.len().to_u32()
+    push_job(mut b, job)
+}
+
+/// Replaces the waypoint list of an active `Goto` job (for example after replanning around
+/// a newly placed obstacle) and resets its waypoint index and stuck counter.
+///
+/// Returns `true` when an active `Goto` job was updated, or `false` otherwise.
+pub fn replace_goto_waypoints(mut b: BotController, waypoints: [(i32, i32, i32)]) -> bool {
+    if !b.has_active || b.active.kind != .Goto {
+        return false
+    }
+    b.waypoints.clear()
+    let i: u64 = 0u64
+    while i < waypoints.len() {
+        b.waypoints.push(waypoints[i])
+        i += 1u64
+    }
+    b.wp_index = 0u32
+    b.stuck_ticks = 0u32
+    true
+}
+
+/// Enqueues a block-digging job targeting the center of `face` on block `(bx, by, bz)`.
+///
+/// Holds `attack_hold` until `step_tick` is called with `target_block_broken == true`
+/// (succeeding immediately with reason `"broken"`) or until `timeout_ticks` elapses
+/// (`0` disables timeout). `expected_ticks` records the caller's estimated mining duration.
+/// Returns the assigned 1-based `job_id`, or `0` if the queue is full.
+pub fn enqueue_dig(
+    mut b: BotController,
+    bx: i32,
+    by: i32,
+    bz: i32,
+    face: u8,
+    expected_ticks: u32,
+    timeout_ticks: u32,
+) -> u32 {
+    let job: BotJob = idle_job()
+    job.kind = .Dig
+    job.bx = bx
+    job.by = by
+    job.bz = bz
+    job.face = face
+    job.duration_ticks = expected_ticks
+    job.timeout_ticks = timeout_ticks
+    push_job(mut b, job)
+}
+
+/// Enqueues a one-tick block interaction targeting `face_hit_point(bx, by, bz, face, u, v)`.
+///
+/// Holds `use_hold` and `sneak` for one tick while aiming at the exact face sub-coordinate.
+/// Returns the assigned 1-based `job_id`, or `0` if the queue is full.
+pub fn enqueue_interact(
+    mut b: BotController,
+    bx: i32,
+    by: i32,
+    bz: i32,
+    face: u8,
+    u: f32,
+    v: f32,
+    sneak: bool,
+) -> u32 {
+    let job: BotJob = idle_job()
+    job.kind = .Interact
+    job.bx = bx
+    job.by = by
+    job.bz = bz
+    job.face = face
+    job.u = u
+    job.v = v
+    job.sneak = sneak
+    push_job(mut b, job)
+}
+
+/// Enqueues a one-tick block placement targeting `face_hit_point(bx, by, bz, face, u, v)`,
+/// optionally selecting `hotbar_slot` (`0..=8`, or `HOTBAR_UNCHANGED`).
+///
+/// Returns the assigned 1-based `job_id`, or `0` if the queue is full.
+pub fn enqueue_place(
+    mut b: BotController,
+    bx: i32,
+    by: i32,
+    bz: i32,
+    face: u8,
+    u: f32,
+    v: f32,
+    sneak: bool,
+    hotbar_slot: i8,
+) -> u32 {
+    let job: BotJob = idle_job()
+    job.kind = .Place
+    job.bx = bx
+    job.by = by
+    job.bz = bz
+    job.face = face
+    job.u = u
+    job.v = v
+    job.sneak = sneak
+    job.hotbar_slot = hotbar_slot
+    push_job(mut b, job)
+}
+
+/// Enqueues a secondary-use job holding `use_hold` for `hold_ticks` ticks.
+///
+/// Returns the assigned 1-based `job_id`, or `0` if the queue is full.
+pub fn enqueue_use(mut b: BotController, hold_ticks: u32) -> u32 {
+    let job: BotJob = idle_job()
+    job.kind = .UseItem
+    job.duration_ticks = hold_ticks
+    push_job(mut b, job)
+}
+
+/// Enqueues an attack job aiming at `(tx, ty, tz)` and holding `attack_hold` for `hold_ticks`
+/// ticks (a minimum of `1` tick when `hold_ticks == 0`).
+///
+/// Returns the assigned 1-based `job_id`, or `0` if the queue is full.
+pub fn enqueue_attack(mut b: BotController, tx: f64, ty: f64, tz: f64, hold_ticks: u32) -> u32 {
+    let job: BotJob = idle_job()
+    job.kind = .Attack
+    job.tx = tx
+    job.ty = ty
+    job.tz = tz
+    job.duration_ticks = if hold_ticks == 0u32 { 1u32 } else { hold_ticks }
+    push_job(mut b, job)
+}
+
+/// Enqueues a continuous follow job steering toward `(tx, ty, tz)` while farther than `radius`.
+///
+/// Runs until cancelled or `timeout_ticks` elapses (`0` disables timeout).
+/// Update the target position between ticks using `update_follow_target`.
+/// Returns the assigned 1-based `job_id`, or `0` if the queue is full.
+pub fn enqueue_follow(
+    mut b: BotController,
+    tx: f64,
+    ty: f64,
+    tz: f64,
+    radius: f32,
+    sprint: bool,
+    timeout_ticks: u32,
+) -> u32 {
+    let job: BotJob = idle_job()
+    job.kind = .Follow
+    job.tx = tx
+    job.ty = ty
+    job.tz = tz
+    job.radius = radius
+    job.sprint = sprint
+    job.timeout_ticks = timeout_ticks
+    push_job(mut b, job)
+}
+
+/// Updates the tracked world position of the currently active `Follow` job.
+///
+/// Returns `true` when an active `Follow` job was updated, or `false` otherwise.
+pub fn update_follow_target(mut b: BotController, tx: f64, ty: f64, tz: f64) -> bool {
+    if !b.has_active || b.active.kind != .Follow {
+        return false
+    }
+    b.active.tx = tx
+    b.active.ty = ty
+    b.active.tz = tz
+    true
+}
+
+/// Immediately cancels the active job and every queued job, emitting `EV_JOB_DONE` with
+/// state `Cancelled` for each and zeroing `b.last_input`.
+pub fn cancel_all(mut b: BotController) {
+    let tick: u64 = b.last_tick
+    b.last_input = VirtualInput.zero()
+    if b.has_active {
+        finish_active(mut b, .Cancelled, "cancelled", tick)
+    }
+    while b.queue.len() > 0u64 {
+        let .Some(job) = remove_queued_at(mut b, 0u64) else {
+            break
+        }
+        finish_job_record(mut b, job, .Cancelled, "cancelled", tick)
+    }
+    b.queued_waypoints.clear()
+}
+
+/// Cancels a single active or queued job matching `job_id`, emitting `EV_JOB_DONE` with
+/// state `Cancelled`.
+///
+/// If the active job was cancelled, `b.last_input` is cleared immediately.
+/// Returns `true` if a matching job was found and cancelled, or `false` otherwise.
+pub fn cancel_job(mut b: BotController, job_id: u32) -> bool {
+    if job_id == 0u32 {
+        return false
+    }
+    let tick: u64 = b.last_tick
+    if b.has_active && b.active.job_id == job_id {
+        b.last_input = VirtualInput.zero()
+        finish_active(mut b, .Cancelled, "cancelled", tick)
+        return true
+    }
+    let i: u64 = 0u64
+    while i < b.queue.len() {
+        if b.queue[i].job_id == job_id {
+            if remove_queued_at(mut b, i) is .Some(job) {
+                compact_queued_waypoints(mut b)
+                finish_job_record(mut b, job, .Cancelled, "cancelled", tick)
+                return true
+            }
+            return false
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn activate_next(mut b: BotController, pose: BotPose) -> bool {
+    let .Some(job) = remove_queued_at(mut b, 0u64) else {
+        return false
+    }
+    let running: BotJob = clone_job(job)
+    running.state = .Running
+    running.elapsed_ticks = 0u32
+    b.waypoints.clear()
+    b.wp_index = 0u32
+    if running.kind == .Goto {
+        let start: u64 = running.wp_start.to_u64()
+        let end: u64 = start + running.wp_len.to_u64()
+        let i: u64 = start
+        while i < end && i < b.queued_waypoints.len() {
+            b.waypoints.push(b.queued_waypoints[i])
+            i += 1u64
+        }
+    }
+    if b.queue.len() == 0u64 || b.queued_waypoints.len() > 256u64 {
+        compact_queued_waypoints(mut b)
+    }
+    b.active = move running
+    b.has_active = true
+    b.stuck_ticks = 0u32
+    b.stuck_anchor_x = pose.x
+    b.stuck_anchor_y = pose.y
+    b.stuck_anchor_z = pose.z
+    true
+}
+
+priv fn step_steer_toward(
+    pose: BotPose,
+    tx: f64,
+    ty: f64,
+    tz: f64,
+    turn_rate: f32,
+    allow_move: bool,
+    want_sprint: bool,
+    want_jump: bool,
+) -> VirtualInput {
+    let vi: VirtualInput = VirtualInput.zero()
+    let eye_off: f64 = pose.eye_y - pose.y
+    let (tyaw, tpitch): (f32, f32) = aim_angles(pose.x, pose.eye_y, pose.z, tx, ty + eye_off, tz)
+    let nyaw: f32 = step_angle(pose.yaw, tyaw, turn_rate)
+    let npitch: f32 = step_pitch(pose.pitch, tpitch, turn_rate)
+    vi.set_angles = true
+    vi.yaw = nyaw
+    vi.pitch = npitch
+    if allow_move {
+        let err: f32 = std.f32.abs(angle_delta(nyaw, tyaw))
+        if err <= 90.0f32 {
+            vi.forward = true
+            if want_sprint && err <= 35.0f32 {
+                vi.sprint = true
+            }
+        }
+    }
+    vi.jump = want_jump
+    vi
+}
+
+priv fn step_goto(mut b: BotController, pose: BotPose, tick: u64) -> VirtualInput {
+    let n: u64 = b.waypoints.len()
+    if n == 0u64 {
+        finish_active(mut b, .Failed, "empty_path", tick)
+        return VirtualInput.zero()
+    }
+    let final_r: f64 = if b.active.radius > 0.0f32 && std.f32.is_finite(b.active.radius) {
+        b.active.radius.to_f64()
+    } else {
+        DEFAULT_GOTO_RADIUS
+    }
+    let mid_r: f64 = math.clamp_f64(final_r, 0.25f64, 0.45f64)
+    let final_y_tol: f64 = if final_r > 0.75f64 { final_r } else { 0.75f64 }
+
+    while b.wp_index.to_u64() < n {
+        let idx: u64 = b.wp_index.to_u64()
+        let (wx, wy, wz): (i32, i32, i32) = b.waypoints[idx]
+        let dx: f64 = (wx.to_f64() + 0.5f64) - pose.x
+        let dy: f64 = std.f64.abs(wy.to_f64() - pose.y)
+        let dz: f64 = (wz.to_f64() + 0.5f64) - pose.z
+        let hdist: f64 = std.f64.sqrt(dx * dx + dz * dz)
+        let is_last: bool = idx + 1u64 == n
+        let reached: bool = if is_last {
+            hdist <= final_r && dy <= final_y_tol
+        } else {
+            hdist <= mid_r && dy <= 0.6f64
+        }
+        if reached {
+            b.wp_index += 1u32
+        } else {
+            break
+        }
+    }
+
+    if b.wp_index.to_u64() >= n {
+        finish_active(mut b, .Succeeded, "ok", tick)
+        return VirtualInput.zero()
+    }
+
+    if b.active.elapsed_ticks > 0u32 {
+        let mdx: f64 = pose.x - b.stuck_anchor_x
+        let mdy: f64 = pose.y - b.stuck_anchor_y
+        let mdz: f64 = pose.z - b.stuck_anchor_z
+        let moved: f64 = std.f64.sqrt(mdx * mdx + mdy * mdy + mdz * mdz)
+        if moved >= b.stuck_min_dist {
+            b.stuck_anchor_x = pose.x
+            b.stuck_anchor_y = pose.y
+            b.stuck_anchor_z = pose.z
+            b.stuck_ticks = 0u32
+        } else {
+            b.stuck_ticks += 1u32
+        }
+    }
+
+    b.active.elapsed_ticks += 1u32
+    if b.active.timeout_ticks > 0u32 && b.active.elapsed_ticks >= b.active.timeout_ticks {
+        finish_active(mut b, .TimedOut, "timeout", tick)
+        return VirtualInput.zero()
+    }
+    if b.stuck_max_ticks > 0u32 && b.stuck_ticks >= b.stuck_max_ticks {
+        let smsg: str = format_job_event(
+            b.active.job_id,
+            b.active.kind,
+            .Running,
+            "stuck",
+            b.active.elapsed_ticks,
+        )
+        let _: u64 = push_event(mut b, tick, EV_STUCK, smsg)
+        finish_active(mut b, .Failed, "stuck", tick)
+        return VirtualInput.zero()
+    }
+
+    let (wx, wy, wz): (i32, i32, i32) = b.waypoints[b.wp_index.to_u64()]
+    let foot_y: i32 = std.f64.floor(pose.y).to_i32()
+    let want_jump: bool = wy > foot_y || (pose.in_water && wy >= foot_y)
+    step_steer_toward(
+        pose,
+        wx.to_f64() + 0.5f64,
+        wy.to_f64(),
+        wz.to_f64() + 0.5f64,
+        b.turn_rate_deg,
+        true,
+        b.active.sprint,
+        want_jump,
+    )
+}
+
+priv fn step_active_once(
+    mut b: BotController,
+    pose: BotPose,
+    target_block_broken: bool,
+    tick: u64,
+) -> VirtualInput {
+    let kind: JobKind = b.active.kind
+    if kind == .Move {
+        if b.active.duration_ticks == 0u32 {
+            finish_active(mut b, .Succeeded, "ok", tick)
+            return VirtualInput.zero()
+        }
+        let vi: VirtualInput = VirtualInput.zero()
+        vi.forward = b.active.forward
+        vi.back = b.active.back
+        vi.left = b.active.left
+        vi.right = b.active.right
+        vi.jump = b.active.jump
+        vi.sprint = b.active.sprint
+        vi.sneak = b.active.sneak
+        b.active.elapsed_ticks += 1u32
+        if b.active.elapsed_ticks >= b.active.duration_ticks {
+            finish_active(mut b, .Succeeded, "ok", tick)
+        }
+        return vi
+    }
+    if kind == .UseItem {
+        if b.active.duration_ticks == 0u32 {
+            finish_active(mut b, .Succeeded, "ok", tick)
+            return VirtualInput.zero()
+        }
+        let vi: VirtualInput = VirtualInput.zero()
+        vi.use_hold = true
+        b.active.elapsed_ticks += 1u32
+        if b.active.elapsed_ticks >= b.active.duration_ticks {
+            finish_active(mut b, .Succeeded, "ok", tick)
+        }
+        return vi
+    }
+    if kind == .Look {
+        let (tyaw, tpitch): (f32, f32) = aim_angles(
+            pose.x,
+            pose.eye_y,
+            pose.z,
+            b.active.tx,
+            b.active.ty,
+            b.active.tz,
+        )
+        let rate: f32 = if b.active.max_deg > 0.0f32 && std.f32.is_finite(b.active.max_deg) {
+            b.active.max_deg
+        } else {
+            360.0f32
+        }
+        let nyaw: f32 = step_angle(pose.yaw, tyaw, rate)
+        let npitch: f32 = step_pitch(pose.pitch, tpitch, rate)
+        let vi: VirtualInput = VirtualInput.zero()
+        vi.set_angles = true
+        vi.yaw = nyaw
+        vi.pitch = npitch
+        b.active.elapsed_ticks += 1u32
+        let yaw_ok: bool = std.f32.abs(angle_delta(nyaw, tyaw)) <= LOOK_EPS_DEG
+        let pitch_ok: bool = std.f32.abs(npitch - math.clamp_f32(tpitch, -90.0f32, 90.0f32)) <= LOOK_EPS_DEG
+        if yaw_ok && pitch_ok {
+            finish_active(mut b, .Succeeded, "ok", tick)
+        } else if b.active.timeout_ticks > 0u32 && b.active.elapsed_ticks >= b.active.timeout_ticks {
+            finish_active(mut b, .TimedOut, "timeout", tick)
+        }
+        return vi
+    }
+    if kind == .Goto {
+        return step_goto(mut b, pose, tick)
+    }
+    if kind == .Dig {
+        b.active.elapsed_ticks += 1u32
+        if target_block_broken {
+            finish_active(mut b, .Succeeded, "broken", tick)
+            return VirtualInput.zero()
+        }
+        if b.active.timeout_ticks > 0u32 && b.active.elapsed_ticks >= b.active.timeout_ticks {
+            finish_active(mut b, .TimedOut, "timeout", tick)
+            return VirtualInput.zero()
+        }
+        let (hx, hy, hz): (f64, f64, f64) = face_hit_point(
+            b.active.bx,
+            b.active.by,
+            b.active.bz,
+            b.active.face,
+            0.5f32,
+            0.5f32,
+        )
+        let (tyaw, tpitch): (f32, f32) = aim_angles(pose.x, pose.eye_y, pose.z, hx, hy, hz)
+        let vi: VirtualInput = VirtualInput.zero()
+        vi.set_angles = true
+        vi.yaw = tyaw
+        vi.pitch = tpitch
+        vi.attack_hold = true
+        return vi
+    }
+    if kind == .Interact || kind == .Place {
+        let (hx, hy, hz): (f64, f64, f64) = face_hit_point(
+            b.active.bx,
+            b.active.by,
+            b.active.bz,
+            b.active.face,
+            b.active.u,
+            b.active.v,
+        )
+        let (tyaw, tpitch): (f32, f32) = aim_angles(pose.x, pose.eye_y, pose.z, hx, hy, hz)
+        let vi: VirtualInput = VirtualInput.zero()
+        vi.set_angles = true
+        vi.yaw = tyaw
+        vi.pitch = tpitch
+        vi.use_hold = true
+        vi.sneak = b.active.sneak
+        if kind == .Place {
+            vi.hotbar_slot = b.active.hotbar_slot
+        }
+        b.active.elapsed_ticks += 1u32
+        finish_active(mut b, .Succeeded, "ok", tick)
+        return vi
+    }
+    if kind == .Attack {
+        let (tyaw, tpitch): (f32, f32) = aim_angles(
+            pose.x,
+            pose.eye_y,
+            pose.z,
+            b.active.tx,
+            b.active.ty,
+            b.active.tz,
+        )
+        let vi: VirtualInput = VirtualInput.zero()
+        vi.set_angles = true
+        vi.yaw = tyaw
+        vi.pitch = tpitch
+        vi.attack_hold = true
+        b.active.elapsed_ticks += 1u32
+        if b.active.elapsed_ticks >= b.active.duration_ticks {
+            finish_active(mut b, .Succeeded, "ok", tick)
+        }
+        return vi
+    }
+    if kind == .Follow {
+        b.active.elapsed_ticks += 1u32
+        if b.active.timeout_ticks > 0u32 && b.active.elapsed_ticks >= b.active.timeout_ticks {
+            finish_active(mut b, .TimedOut, "timeout", tick)
+            return VirtualInput.zero()
+        }
+        let r: f64 = if b.active.radius > 0.0f32 && std.f32.is_finite(b.active.radius) {
+            b.active.radius.to_f64()
+        } else {
+            DEFAULT_FOLLOW_RADIUS
+        }
+        let dx: f64 = b.active.tx - pose.x
+        let dz: f64 = b.active.tz - pose.z
+        let hdist: f64 = std.f64.sqrt(dx * dx + dz * dz)
+        let move_now: bool = hdist > r
+        let want_jump: bool = move_now
+            && (std.f64.floor(b.active.ty).to_i32() > std.f64.floor(pose.y).to_i32()
+                || pose.in_water)
+        return step_steer_toward(
+            pose,
+            b.active.tx,
+            b.active.ty,
+            b.active.tz,
+            b.turn_rate_deg,
+            move_now,
+            b.active.sprint,
+            want_jump,
+        )
+    }
+    b.has_active = false
+    b.active = idle_job()
+    VirtualInput.zero()
+}
+
+/// Advances `BotController` by one simulation tick using the latest `pose`,
+/// `target_block_broken` signal (for active `Dig` jobs), and current `tick`.
+///
+/// Automatically activates the next queued FIFO job when idle, enforces timeouts and
+/// stuck detection, records completion events in the bounded event ring, and returns
+/// the `VirtualInput` to apply on this tick.
+pub fn step_tick(
+    mut b: BotController,
+    pose: BotPose,
+    target_block_broken: bool,
+    tick: u64,
+) -> VirtualInput {
+    b.last_tick = tick
+    if !b.has_active {
+        if !activate_next(mut b, pose) {
+            let z: VirtualInput = VirtualInput.zero()
+            b.last_input = z
+            return z
+        }
+    }
+    let vi: VirtualInput = step_active_once(mut b, pose, target_block_broken, tick)
+    b.last_input = vi
+    vi
+}

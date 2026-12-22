@@ -327,46 +327,65 @@ marrow drive shot --stage final -o solas.png`,
     title: "Worldgen and factories",
     short: "Worldgen & factories",
     readTime: "3 min",
-    summary: "Store large machine networks in flat arrays instead of one Java object per pipe.",
+    summary: "Compose domain-neutral flat arrays, resource ledgers, and deterministic noise — zero hardcoded machine enums or per-pipe Java objects.",
     blocks: [
       {
         type: "p",
-        text: "Large tech modpacks slow down when thousands of pipes live as separate heap objects doing map lookups every tick. marrow/sim packs machines into MachineWorld — a flat Structure-of-Arrays (SoA) kernel compiled to native code.",
+        text: "Marrow never hardcodes machine names like Extractor, Conduit, or Smelter. Instead, you name and style your own blocks and compose four domain-neutral, zero-allocation Blood libraries: marrow/resource (one 16-byte stack for items, fluids, chemicals, and energy), marrow/graph (chunk-safe CSR transport networks and multiblock validation), marrow/craft (recipes and iterative autocrafting), and marrow/thermo (fixed-point milli-Kelvin heat and fluids).",
       },
-      { type: "h2", id: "soa", text: "Wire a machine line" },
       {
-        type: "code",
-        lang: "blood",
-        code: `namespace factory
-
-pub fn build_line() needs { marrow.Sim } {
-    let src = marrow.Sim.node_add(sim.MachineKind.Extractor, 0i32, 64i32, 0i32, 40u16)
-    let pipe = marrow.Sim.node_add(sim.MachineKind.Conduit, 1i32, 64i32, 0i32, 40u16)
-    let dst = marrow.Sim.node_add(sim.MachineKind.Smelter, 2i32, 64i32, 0i32, 20u16)
-    marrow.Sim.node_link(src, pipe, 40u16)
-    marrow.Sim.node_link(pipe, dst, 40u16)
-}
-
-pub fn on_server_tick() needs { marrow.Sim } {
-    let _moved = marrow.Sim.node_step(1u32)
-}`,
+        type: "table",
+        headers: ["Quantity", "Internal base unit (i64)", "Display options"],
+        rows: [
+          ["Energy", "1 E (1:1 FE / RF semantics)", "E, FE, RF, J (2.5x display)"],
+          ["Fluids & chemicals", "81,000 units = 1 Bucket (1 mB = 81)", "mB, B, ingots"],
+          ["Heat", "1 mK (milli-Kelvin, zero NaN)", "K, °C, °F"],
+          ["Items", "1 item (no 2.1B i32 cap)", "Exact or K / M / B / T"],
+        ],
       },
-      { type: "h2", id: "worldgen", text: "Custom terrain columns" },
+      { type: "h2", id: "graph", text: "Connect a custom transport network" },
       {
         type: "p",
-        text: "Subscribe to .ChunkGen with caps: [.Gen]. marrow/sim provides deterministic 2D value noise so worlds match across Windows, macOS, and Linux.",
+        text: "Every node lives in a flat chunk-bucketed GridManager keyed by packed 64-bit coordinates. When a chunk unloads, its subgraph sleeps without losing data or splitting networks.",
       },
       {
         type: "code",
         lang: "blood",
-        code: `pub fn on_chunk_gen(cx: i32, cz: i32) needs { marrow.Sim } {
-    let seed = marrow.Sim.seed()
-    let wx = (cx * 16i32).to_f32()
-    let wz = (cz * 16i32).to_f32()
-    let n = sim.value_noise_2d(seed, wx * 0.02f32, wz * 0.02f32)
-    let h = 64i32 + (n * 18.0f32).to_i32()
-    marrow.Sim.emit_column(cx, cz, 0u32, 0u32, h, 1u16)
+        code: `namespace transport
+
+pub fn wire_two_nodes() -> graph.GridManager {
+    let grid = graph.GridManager.new(64u64)
+    let a = graph.pack_pos(0i32, 64i32, 0i32)
+    let b = graph.pack_pos(1i32, 64i32, 0i32)
+    let na = grid.add_node(0i32, a, 1u32)
+    let nb = grid.add_node(0i32, b, 2u32)
+    let _ok = grid.add_edge(na, nb, 100u32, 0u16)
+    grid
+}
+
+pub fn make_energy_key() -> resource.ResourceKey {
+    resource.key_new(resource.ResourceKind.Energy, 1u32, 0u32)
 }`,
+      },
+      { type: "h2", id: "worldgen", text: "Deterministic noise & biomes" },
+      {
+        type: "p",
+        text: "marrow/noise provides Minecraft-compatible Xoroshiro128++ seeding, Perlin, Simplex, Worley, double-Perlin NormalNoise, flat iterative DensityGraph evaluation (zero recursion), and 6D multi-noise biomes so chunks match bit-for-bit across Windows, macOS, and Linux.",
+      },
+      {
+        type: "code",
+        lang: "blood",
+        code: `pub fn sample_height(seed: u64, wx: f64, wz: f64) -> i32 {
+    let rng = noise.Xoroshiro128pp.from_seed(seed)
+    let perlin = noise.PerlinNoise.new(rng)
+    let n = perlin.sample2(wx * 0.01f64, wz * 0.01f64)
+    64i32 + (n * 24.0f64).to_i32()
+}`,
+      },
+      {
+        type: "callout",
+        title: "Full standalone content bridge in progress",
+        text: "The domain-neutral packages (resource, graph, craft, storage, noise, combat, ai, content, mesh, chunk) are built and unit-tested today. The standalone Java host bridge that registers custom placeable blocks and batched 256 KiB chunk buffers is landing next.",
       },
     ],
   },
@@ -399,7 +418,7 @@ pub fn on_server_tick() needs { marrow.Sim } {
       { type: "h2", id: "hostframe", text: "Shared 4,096-byte HostFrame" },
       {
         type: "p",
-        text: "Instead of passing dozens of fields across JNI on every call, the Java host allocates one off-heap 4,096-byte struct (Arena.global() on Java 25; MemoryUtil on Java 8/21) plus lock-free event, command, and packet rings.",
+        text: "Instead of passing dozens of fields across JNI on every call, the Java host allocates one off-heap 4,096-byte struct (Java 25 Arena.global() — one clean canonical path, zero fallbacks) plus lock-free event, command, and packet rings.",
       },
       {
         type: "table",
@@ -423,9 +442,9 @@ pub fn on_server_tick() needs { marrow.Sim } {
         type: "table",
         headers: ["Target", "Key bridge detail"],
         rows: [
-          ["MC 26.1.2 (Java 25)", "Vanilla client bridge with direct native calls and modern GL state handling."],
-          ["MC 1.21.1 (Java 21)", "Vanilla client bridge with off-heap frame exchange and render pass hooks."],
-          ["MC 1.7.10", "Vanilla client bridge with pre-hand depth blit and input translation."],
+          ["MC 26.1.2 (Java 25)", "Verified standalone vanilla client bridge (direct Mojang JAR, zero other loaders)."],
+          ["MC 1.21.1 (Java 25)", "Verified standalone vanilla client bridge (Java 25 + official LWJGL 3.4.1, zero other loaders)."],
+          ["MC 1.7.10", "Planned: pending a clean Forge-free standalone shim (BLK-009)."],
           ["Dedicated Server", "Headless tick, player lifecycle, and binary mod messaging channel."],
         ],
       },

@@ -1,0 +1,598 @@
+namespace chunk
+
+// Palette-compressed 16x16x16 `ChunkSection`, 18x18x18 halo-padded `PaddedSection`,
+// canonical index helpers, and per-block-state `BlockRenderInfo` metadata.
+
+/// Interior width, height, and depth of a single Minecraft chunk section in blocks.
+pub const SECTION_SIZE: u32 = 16u32
+
+/// Total interior block count of a chunk section (`16 * 16 * 16 = 4,096`).
+pub const SECTION_VOL: u32 = 4096u32
+
+/// Width, height, and depth of a halo-padded section (`16 + 2 = 18`).
+pub const PADDED_SIZE: u32 = 18u32
+
+/// Total block count of a halo-padded section (`18 * 18 * 18 = 5,832`).
+pub const PADDED_VOL: u32 = 5832u32
+
+/// Canonical downward face index (`-Y`, normal `(0, -1, 0)`).
+pub const FACE_DOWN: u8 = 0u8
+
+/// Canonical upward face index (`+Y`, normal `(0, 1, 0)`).
+pub const FACE_UP: u8 = 1u8
+
+/// Canonical northward face index (`-Z`, normal `(0, 0, -1)`).
+pub const FACE_NORTH: u8 = 2u8
+
+/// Canonical southward face index (`+Z`, normal `(0, 0, 1)`).
+pub const FACE_SOUTH: u8 = 3u8
+
+/// Canonical westward face index (`-X`, normal `(-1, 0, 0)`).
+pub const FACE_WEST: u8 = 4u8
+
+/// Canonical eastward face index (`+X`, normal `(1, 0, 0)`).
+pub const FACE_EAST: u8 = 5u8
+
+/// Number of canonical cube faces (`FACE_DOWN..FACE_EAST`).
+pub const FACE_COUNT: u8 = 6u8
+
+/// `BlockRenderInfo.flags`: block occludes light and adjacent full-cube faces.
+pub const BLOCK_OPAQUE: u8 = 1u8
+
+/// `BlockRenderInfo.flags`: block fills the entire unit `1x1x1` voxel.
+pub const BLOCK_FULL_CUBE: u8 = 2u8
+
+/// `BlockRenderInfo.flags`: block is empty air and emits no faces.
+pub const BLOCK_AIR: u8 = 4u8
+
+/// `BlockRenderInfo.flags`: block culls faces touching the same block state (e.g. glass, water).
+pub const BLOCK_CULL_SELF: u8 = 8u8
+
+/// `BlockRenderInfo.flags`: block adds the 47-tile CTM offset (`0..46`) to its base face texture ID.
+pub const BLOCK_CTM: u8 = 16u8
+
+/// `BlockRenderInfo.flags`: block accepts a per-voxel `0xRRGGBBAA` biome or state tint color.
+pub const BLOCK_TINTED: u8 = 32u8
+
+/// `BlockRenderInfo.flags`: block marks emitted quads as self-lit (`emissive = 1`).
+pub const BLOCK_EMISSIVE: u8 = 64u8
+
+/// `BlockRenderInfo.layer`: opaque solid render pass.
+pub const LAYER_SOLID: u8 = 0u8
+
+/// `BlockRenderInfo.layer`: alpha-tested cutout render pass (e.g. leaves, grates).
+pub const LAYER_CUTOUT: u8 = 1u8
+
+/// `BlockRenderInfo.layer`: alpha-blended translucent render pass (e.g. glass, water, ice).
+pub const LAYER_TRANSLUCENT: u8 = 2u8
+
+/// Default untinted vertex color in canonical Marrow `0xRRGGBBAA` order (opaque white).
+pub const TINT_WHITE: u32 = 0xFFFFFFFFu32
+
+/// Maximum indirect palette length before `ChunkSection` switches to direct 16-bit storage.
+priv const MAX_INDIRECT_PALETTE: u64 = 256u64
+
+/// Computes the flat interior index `(y << 8) | (z << 4) | x` for `x, y, z` in `0..16`.
+pub fn section_idx(x: u32, y: u32, z: u32) -> u32 {
+    (y << 8u32) | (z << 4u32) | x
+}
+
+/// Computes the flat halo-padded index `(y * 18 + z) * 18 + x` for `x, y, z` in `0..18`.
+pub fn padded_idx(x: u32, y: u32, z: u32) -> u32 {
+    (y * PADDED_SIZE + z) * PADDED_SIZE + x
+}
+
+/// Per-block-state rendering metadata indexed by `u16` block state ID.
+@derive(Copy, Eq)
+pub struct BlockRenderInfo {
+    /// Bitmask of `BLOCK_*` flags (`OPAQUE`, `FULL_CUBE`, `AIR`, `CULL_SELF`, `CTM`, `TINTED`, `EMISSIVE`).
+    pub flags: u8,
+    /// Render pass layer (`LAYER_SOLID = 0`, `LAYER_CUTOUT = 1`, `LAYER_TRANSLUCENT = 2`).
+    pub layer: u8,
+    /// Base atlas texture ID for each canonical face (`FACE_DOWN..FACE_EAST`).
+    pub face_tex: [u16; 6],
+}
+
+/// Returns the default `BlockRenderInfo` for empty air.
+pub fn block_info_air() -> BlockRenderInfo {
+    BlockRenderInfo {
+        flags: BLOCK_AIR,
+        layer: LAYER_SOLID,
+        face_tex: [0u16; 6],
+    }
+}
+
+/// Returns a `BlockRenderInfo` for an opaque full cube sharing `tex` on all six faces.
+pub fn block_info_solid(tex: u16) -> BlockRenderInfo {
+    BlockRenderInfo {
+        flags: BLOCK_OPAQUE | BLOCK_FULL_CUBE,
+        layer: LAYER_SOLID,
+        face_tex: [tex; 6],
+    }
+}
+
+/// Returns a `BlockRenderInfo` sharing `tex` on all six faces with explicit `flags` and `layer`.
+pub fn block_info_uniform(flags: u8, layer: u8, tex: u16) -> BlockRenderInfo {
+    BlockRenderInfo {
+        flags: flags,
+        layer: layer,
+        face_tex: [tex; 6],
+    }
+}
+
+/// Palette-compressed `16x16x16` (`4,096`-voxel) chunk section.
+///
+/// Uses single-value storage (`bits_per_entry == 0`, zero `data` words) for uniform sections,
+/// power-of-two non-spanning bit-packed indirect palettes (`bits_per_entry` in `{1, 2, 4, 8}`),
+/// and direct 16-bit storage (`bits_per_entry == 16`) once a section exceeds 256 distinct states.
+pub struct ChunkSection {
+    /// Unique `u16` block state IDs for `bits_per_entry <= 8` (empty in direct 16-bit mode).
+    pub palette: Vec<u16>,
+    /// Bits per packed voxel entry: `0` (uniform), `1`, `2`, `4`, `8`, or `16` (direct).
+    pub bits_per_entry: u8,
+    /// Non-spanning packed `u64` words indexed by `section_idx(x, y, z)`.
+    pub data: Vec<u64>,
+    /// Count of interior blocks with state ID `!= 0` (`0..=4096`).
+    pub non_air_count: u16,
+}
+
+/// Heap-backed `18x18x18` (`5,832`-voxel) section snapshot including a 1-block halo on all
+/// 6 faces, 12 edges, and 8 corners so meshing performs zero neighbor-chunk pointer chasing.
+///
+/// Allocate once via `padded_section_new()` and reuse across sections. Callers modifying
+/// `states` directly must keep `non_air_count` synchronized (or call `padded_section_recount`),
+/// because `mesh_section_culled` and `mesh_section_greedy` fast-return when `non_air_count == 0`.
+pub struct PaddedSection {
+    /// Block state IDs indexed by `padded_idx(x, y, z)` (length `PADDED_VOL = 5,832`).
+    pub states: Vec<u16>,
+    /// Per-voxel block light nibble (`0..15`) indexed by `padded_idx(x, y, z)` (length `5,832`).
+    pub block_light: Vec<u8>,
+    /// Per-voxel sky light nibble (`0..15`) indexed by `padded_idx(x, y, z)` (length `5,832`).
+    pub sky_light: Vec<u8>,
+    /// Count of non-air interior blocks in `[1..17)^3` (`0..=4096`).
+    pub non_air_count: u16,
+}
+
+priv fn bpe_word_shift(bpe: u8) -> u64 {
+    if bpe == 1u8 {
+        6u64
+    } else if bpe == 2u8 {
+        5u64
+    } else if bpe == 4u8 {
+        4u64
+    } else if bpe == 8u8 {
+        3u64
+    } else {
+        2u64
+    }
+}
+
+priv fn bpe_word_count(bpe: u8) -> u64 {
+    if bpe == 0u8 {
+        0u64
+    } else {
+        (SECTION_VOL.to_u64() * bpe.to_u64()) >> 6u64
+    }
+}
+
+priv fn bpe_entry_mask(bpe: u8) -> u64 {
+    if bpe == 16u8 {
+        0xFFFFu64
+    } else {
+        (1u64 << bpe.to_u64()) - 1u64
+    }
+}
+
+priv fn bpe_next(bpe: u8) -> u8 {
+    if bpe == 0u8 {
+        1u8
+    } else if bpe == 1u8 {
+        2u8
+    } else if bpe == 2u8 {
+        4u8
+    } else if bpe == 4u8 {
+        8u8
+    } else {
+        16u8
+    }
+}
+
+priv fn bpe_capacity(bpe: u8) -> u64 {
+    if bpe == 0u8 {
+        1u64
+    } else if bpe == 1u8 {
+        2u64
+    } else if bpe == 2u8 {
+        4u64
+    } else if bpe == 4u8 {
+        16u64
+    } else if bpe == 8u8 {
+        256u64
+    } else {
+        65536u64
+    }
+}
+
+priv fn read_raw_entry(data: [u64], bpe: u8, idx: u64) -> u16 {
+    let shift: u64 = bpe_word_shift(bpe)
+    let word_i: u64 = idx >> shift
+    let lane_mask: u64 = (1u64 << shift) - 1u64
+    let bit_off: u64 = (idx & lane_mask) * bpe.to_u64()
+    ((data[word_i] >> bit_off) & bpe_entry_mask(bpe)).to_u16()
+}
+
+priv fn write_raw_entry(mut data: [u64], bpe: u8, idx: u64, val: u16) {
+    let shift: u64 = bpe_word_shift(bpe)
+    let word_i: u64 = idx >> shift
+    let lane_mask: u64 = (1u64 << shift) - 1u64
+    let bit_off: u64 = (idx & lane_mask) * bpe.to_u64()
+    let mask: u64 = bpe_entry_mask(bpe) << bit_off
+    let cur: u64 = data[word_i]
+    data[word_i] = (cur & (0xFFFFFFFF_FFFFFFFFu64 ^ mask)) | ((val.to_u64() & bpe_entry_mask(bpe)) << bit_off)
+}
+
+/// Creates a uniform `ChunkSection` filled with `state` (`0` data words allocated).
+pub fn section_uniform(state: u16) -> ChunkSection {
+    let pal: Vec<u16> = Vec.with_capacity<u16>(1u64)
+    pal.push(state)
+    let count: u16 = if state == 0u16 { 0u16 } else { SECTION_VOL.to_u16() }
+    ChunkSection {
+        palette: move pal,
+        bits_per_entry: 0u8,
+        data: Vec.new<u64>(),
+        non_air_count: count,
+    }
+}
+
+/// Creates an empty all-air (`state = 0`) `ChunkSection`.
+pub fn section_new() -> ChunkSection {
+    section_uniform(0u16)
+}
+
+/// Returns the block state ID at interior coordinates `(x, y, z)` in `0..16`,
+/// or `0` when out of bounds or the section is malformed.
+pub fn section_get(sec: ChunkSection, x: u32, y: u32, z: u32) -> u16 {
+    if x >= SECTION_SIZE || y >= SECTION_SIZE || z >= SECTION_SIZE {
+        return 0u16
+    }
+    let idx: u64 = section_idx(x, y, z).to_u64()
+    section_get_idx(sec, idx)
+}
+
+priv fn bpe_is_indirect(bpe: u8) -> bool {
+    bpe == 1u8 || bpe == 2u8 || bpe == 4u8 || bpe == 8u8
+}
+
+priv fn section_get_idx(sec: ChunkSection, idx: u64) -> u16 {
+    let bpe: u8 = sec.bits_per_entry
+    if bpe == 0u8 {
+        if sec.palette.len() == 0u64 { 0u16 } else { sec.palette[0u64] }
+    } else if bpe == 16u8 {
+        if sec.data.len() < bpe_word_count(16u8) {
+            0u16
+        } else {
+            read_raw_entry(sec.data.view_of(), 16u8, idx)
+        }
+    } else if bpe_is_indirect(bpe) {
+        if sec.data.len() < bpe_word_count(bpe) {
+            return 0u16
+        }
+        let pal_i: u64 = read_raw_entry(sec.data.view_of(), bpe, idx).to_u64()
+        if pal_i < sec.palette.len() { sec.palette[pal_i] } else { 0u16 }
+    } else {
+        0u16
+    }
+}
+
+priv fn section_grow(mut sec: ChunkSection, new_bpe: u8) {
+    let old_bpe: u8 = sec.bits_per_entry
+    let new_words: u64 = bpe_word_count(new_bpe)
+    let next_data: Vec<u64> = Vec.filled<u64>(new_words, 0u64)
+    if old_bpe == 0u8 {
+        // Every entry was palette index 0, so zero-filled `next_data` is already exact.
+        if new_bpe == 16u8 && sec.palette.len() > 0u64 {
+            let fill: u16 = sec.palette[0u64]
+            if fill != 0u16 {
+                let i: u64 = 0u64
+                while i < SECTION_VOL.to_u64() {
+                    write_raw_entry(mut next_data.view_of_mut(), 16u8, i, fill)
+                    i += 1u64
+                }
+            }
+            sec.palette.clear()
+        }
+    } else if new_bpe == 16u8 {
+        let i: u64 = 0u64
+        while i < SECTION_VOL.to_u64() {
+            let pal_i: u64 = read_raw_entry(sec.data.view_of(), old_bpe, i).to_u64()
+            let st: u16 = if pal_i < sec.palette.len() { sec.palette[pal_i] } else { 0u16 }
+            write_raw_entry(mut next_data.view_of_mut(), 16u8, i, st)
+            i += 1u64
+        }
+        sec.palette.clear()
+    } else {
+        let i: u64 = 0u64
+        while i < SECTION_VOL.to_u64() {
+            let pal_i: u16 = read_raw_entry(sec.data.view_of(), old_bpe, i)
+            write_raw_entry(mut next_data.view_of_mut(), new_bpe, i, pal_i)
+            i += 1u64
+        }
+    }
+    sec.data = move next_data
+    sec.bits_per_entry = new_bpe
+}
+
+priv fn palette_find(pal: [u16], state: u16) -> Option<u16> {
+    let i: u64 = 0u64
+    while i < pal.len() {
+        if pal[i] == state {
+            return .Some(i.to_u16())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Sets the block state ID at interior coordinates `(x, y, z)` in `0..16`, growing the
+/// palette bit width automatically when needed. Out-of-bounds writes are ignored.
+pub fn section_set(mut sec: ChunkSection, x: u32, y: u32, z: u32, state: u16) {
+    if x >= SECTION_SIZE || y >= SECTION_SIZE || z >= SECTION_SIZE {
+        return
+    }
+    let bpe: u8 = sec.bits_per_entry
+    if bpe != 0u8 && bpe != 16u8 && !bpe_is_indirect(bpe) {
+        return
+    }
+    if bpe_is_indirect(bpe) && sec.data.len() < bpe_word_count(bpe) {
+        return
+    }
+    let idx: u64 = section_idx(x, y, z).to_u64()
+    let prev: u16 = section_get_idx(sec, idx)
+    if prev == state {
+        return
+    }
+    if prev == 0u16 && state != 0u16 {
+        sec.non_air_count += 1u16
+    } else if prev != 0u16 && state == 0u16 && sec.non_air_count > 0u16 {
+        sec.non_air_count -= 1u16
+    }
+
+    if bpe == 16u8 {
+        if sec.data.len() < bpe_word_count(16u8) {
+            sec.data = Vec.filled<u64>(bpe_word_count(16u8), 0u64)
+        }
+        write_raw_entry(mut sec.data.view_of_mut(), 16u8, idx, state)
+        return
+    }
+
+    if bpe == 0u8 {
+        if sec.palette.len() == 0u64 {
+            sec.palette.push(0u16)
+        }
+        sec.palette.push(state)
+        section_grow(mut sec, 1u8)
+        write_raw_entry(mut sec.data.view_of_mut(), 1u8, idx, 1u16)
+        return
+    }
+
+    if palette_find(sec.palette.view_of(), state) is .Some(slot) {
+        write_raw_entry(mut sec.data.view_of_mut(), sec.bits_per_entry, idx, slot)
+        return
+    }
+
+    if sec.palette.len() >= MAX_INDIRECT_PALETTE {
+        section_grow(mut sec, 16u8)
+        write_raw_entry(mut sec.data.view_of_mut(), 16u8, idx, state)
+        return
+    }
+
+    let new_slot: u16 = sec.palette.len().to_u16()
+    sec.palette.push(state)
+    if sec.palette.len() > bpe_capacity(sec.bits_per_entry) {
+        let next_bpe: u8 = bpe_next(sec.bits_per_entry)
+        section_grow(mut sec, next_bpe)
+    }
+    write_raw_entry(mut sec.data.view_of_mut(), sec.bits_per_entry, idx, new_slot)
+}
+
+/// Allocates a zeroed, reusable heap-backed `PaddedSection` (`5,832` voxels).
+pub fn padded_section_new() -> PaddedSection {
+    let n: u64 = PADDED_VOL.to_u64()
+    PaddedSection {
+        states: Vec.filled<u16>(n, 0u16),
+        block_light: Vec.filled<u8>(n, 0u8),
+        sky_light: Vec.filled<u8>(n, 0u8),
+        non_air_count: 0u16,
+    }
+}
+
+/// Returns `true` when `sec` holds all `5,832` elements across `states`, `block_light`, and `sky_light`.
+pub fn padded_section_is_valid(sec: PaddedSection) -> bool {
+    let n: u64 = PADDED_VOL.to_u64()
+    sec.states.len() >= n && sec.block_light.len() >= n && sec.sky_light.len() >= n
+}
+
+/// Resets all `5,832` voxels (states and lights) of `dst` to zero without allocating.
+pub fn padded_section_clear(mut dst: PaddedSection) {
+    padded_section_fill(mut dst, 0u16, 0u8, 0u8)
+}
+
+/// Fills all `5,832` voxels (interior and halo) of `dst` with `state`, `block_light`, and `sky_light`.
+pub fn padded_section_fill(mut dst: PaddedSection, state: u16, block_light: u8, sky_light: u8) {
+    if !padded_section_is_valid(dst) {
+        return
+    }
+    let bl: u8 = block_light & 0x0Fu8
+    let sl: u8 = sky_light & 0x0Fu8
+    let i: u64 = 0u64
+    let n: u64 = PADDED_VOL.to_u64()
+    while i < n {
+        dst.states[i] = state
+        dst.block_light[i] = bl
+        dst.sky_light[i] = sl
+        i += 1u64
+    }
+    dst.non_air_count = if state == 0u16 { 0u16 } else { SECTION_VOL.to_u16() }
+}
+
+/// Reads the block state at padded coordinates `(px, py, pz)` in `0..18`, or `0` if out of bounds.
+pub fn padded_section_get_padded(sec: PaddedSection, px: u32, py: u32, pz: u32) -> u16 {
+    if px >= PADDED_SIZE || py >= PADDED_SIZE || pz >= PADDED_SIZE || !padded_section_is_valid(sec) {
+        return 0u16
+    }
+    sec.states[padded_idx(px, py, pz).to_u64()]
+}
+
+/// Reads the block state at interior coordinates `(x, y, z)` in `0..16`, or `0` if out of bounds.
+pub fn padded_section_get(sec: PaddedSection, x: u32, y: u32, z: u32) -> u16 {
+    if x >= SECTION_SIZE || y >= SECTION_SIZE || z >= SECTION_SIZE {
+        return 0u16
+    }
+    padded_section_get_padded(sec, x + 1u32, y + 1u32, z + 1u32)
+}
+
+/// Writes `state` at padded coordinates `(px, py, pz)` in `0..18`, updating `non_air_count`
+/// whenever the coordinate lies inside the `16x16x16` interior (`[1..17)^3`).
+pub fn padded_section_set_padded(mut dst: PaddedSection, px: u32, py: u32, pz: u32, state: u16) {
+    if px >= PADDED_SIZE || py >= PADDED_SIZE || pz >= PADDED_SIZE || !padded_section_is_valid(dst) {
+        return
+    }
+    let idx: u64 = padded_idx(px, py, pz).to_u64()
+    let prev: u16 = dst.states[idx]
+    dst.states[idx] = state
+    let is_inner: bool = px >= 1u32 && px <= SECTION_SIZE
+        && py >= 1u32 && py <= SECTION_SIZE
+        && pz >= 1u32 && pz <= SECTION_SIZE
+    if is_inner && prev != state {
+        if prev == 0u16 && state != 0u16 {
+            dst.non_air_count += 1u16
+        } else if prev != 0u16 && state == 0u16 && dst.non_air_count > 0u16 {
+            dst.non_air_count -= 1u16
+        }
+    }
+}
+
+/// Writes `state` at interior coordinates `(x, y, z)` in `0..16`, updating `non_air_count`.
+pub fn padded_section_set(mut dst: PaddedSection, x: u32, y: u32, z: u32, state: u16) {
+    if x >= SECTION_SIZE || y >= SECTION_SIZE || z >= SECTION_SIZE {
+        return
+    }
+    padded_section_set_padded(mut dst, x + 1u32, y + 1u32, z + 1u32, state)
+}
+
+/// Writes `block_light` and `sky_light` (masked to `0..15`) at padded coordinates `(px, py, pz)` in `0..18`.
+pub fn padded_section_set_light(mut dst: PaddedSection, px: u32, py: u32, pz: u32, block_light: u8, sky_light: u8) {
+    if px >= PADDED_SIZE || py >= PADDED_SIZE || pz >= PADDED_SIZE || !padded_section_is_valid(dst) {
+        return
+    }
+    let idx: u64 = padded_idx(px, py, pz).to_u64()
+    dst.block_light[idx] = block_light & 0x0Fu8
+    dst.sky_light[idx] = sky_light & 0x0Fu8
+}
+
+/// Sets uniform `block_light` and `sky_light` (masked to `0..15`) across all `5,832` voxels.
+pub fn padded_section_fill_light(mut dst: PaddedSection, block_light: u8, sky_light: u8) {
+    if !padded_section_is_valid(dst) {
+        return
+    }
+    let bl: u8 = block_light & 0x0Fu8
+    let sl: u8 = sky_light & 0x0Fu8
+    let i: u64 = 0u64
+    let n: u64 = PADDED_VOL.to_u64()
+    while i < n {
+        dst.block_light[i] = bl
+        dst.sky_light[i] = sl
+        i += 1u64
+    }
+}
+
+/// Recomputes and stores `dst.non_air_count` over `[1..17)^3` using `BLOCK_AIR` from `info`.
+/// Out-of-range state IDs are treated as air.
+pub fn padded_section_recount(mut dst: PaddedSection, info: [BlockRenderInfo]) -> u16 {
+    if !padded_section_is_valid(dst) {
+        dst.non_air_count = 0u16
+        return 0u16
+    }
+    let count: u16 = 0u16
+    let y: u32 = 1u32
+    while y <= SECTION_SIZE {
+        let z: u32 = 1u32
+        while z <= SECTION_SIZE {
+            let row: u64 = padded_idx(1u32, y, z).to_u64()
+            let x: u64 = 0u64
+            while x < SECTION_SIZE.to_u64() {
+                let st: u64 = dst.states[row + x].to_u64()
+                if st < info.len() && (info[st].flags & BLOCK_AIR) == 0u8 {
+                    count += 1u16
+                }
+                x += 1u64
+            }
+            z += 1u32
+        }
+        y += 1u32
+    }
+    dst.non_air_count = count
+    count
+}
+
+/// Unpacks the `16x16x16` interior of `sec` into `dst` at `[1..17)^3` without allocating.
+/// Existing halo voxels and light arrays in `dst` are left untouched.
+pub fn section_unpack_padded(sec: ChunkSection, mut dst: PaddedSection) {
+    if !padded_section_is_valid(dst) {
+        return
+    }
+    let bpe: u8 = sec.bits_per_entry
+    let y: u32 = 0u32
+    while y < SECTION_SIZE {
+        let z: u32 = 0u32
+        while z < SECTION_SIZE {
+            let dst_row: u64 = padded_idx(1u32, y + 1u32, z + 1u32).to_u64()
+            let src_row: u64 = section_idx(0u32, y, z).to_u64()
+            let x: u64 = 0u64
+            if bpe == 0u8 {
+                let fill: u16 = if sec.palette.len() == 0u64 { 0u16 } else { sec.palette[0u64] }
+                while x < SECTION_SIZE.to_u64() {
+                    dst.states[dst_row + x] = fill
+                    x += 1u64
+                }
+            } else {
+                while x < SECTION_SIZE.to_u64() {
+                    dst.states[dst_row + x] = section_get_idx(sec, src_row + x)
+                    x += 1u64
+                }
+            }
+            z += 1u32
+        }
+        y += 1u32
+    }
+    dst.non_air_count = sec.non_air_count
+}
+
+/// Copies the adjacent `16x16` boundary slice from `neighbor` into the `face` halo of `dst`.
+/// For example, `FACE_UP` copies `neighbor`'s bottom slice (`y = 0`) into `dst` at `py = 17`.
+pub fn section_set_halo_face(mut dst: PaddedSection, face: u8, neighbor: ChunkSection) {
+    if !padded_section_is_valid(dst) || face >= FACE_COUNT {
+        return
+    }
+    let a: u32 = 0u32
+    while a < SECTION_SIZE {
+        let b: u32 = 0u32
+        while b < SECTION_SIZE {
+            if face == FACE_DOWN {
+                dst.states[padded_idx(b + 1u32, 0u32, a + 1u32).to_u64()] = section_get(neighbor, b, 15u32, a)
+            } else if face == FACE_UP {
+                dst.states[padded_idx(b + 1u32, 17u32, a + 1u32).to_u64()] = section_get(neighbor, b, 0u32, a)
+            } else if face == FACE_NORTH {
+                dst.states[padded_idx(b + 1u32, a + 1u32, 0u32).to_u64()] = section_get(neighbor, b, a, 15u32)
+            } else if face == FACE_SOUTH {
+                dst.states[padded_idx(b + 1u32, a + 1u32, 17u32).to_u64()] = section_get(neighbor, b, a, 0u32)
+            } else if face == FACE_WEST {
+                dst.states[padded_idx(0u32, a + 1u32, b + 1u32).to_u64()] = section_get(neighbor, 15u32, a, b)
+            } else {
+                dst.states[padded_idx(17u32, a + 1u32, b + 1u32).to_u64()] = section_get(neighbor, 0u32, a, b)
+            }
+            b += 1u32
+        }
+        a += 1u32
+    }
+}

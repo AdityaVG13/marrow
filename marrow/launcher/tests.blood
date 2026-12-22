@@ -1,0 +1,650 @@
+namespace launcher
+
+// Unit, edge-case, and zero-allocation budget tests for `marrow/launcher`.
+
+priv struct RawZipSpec {
+    pub name: str,
+    pub data: [u8; 4],
+    pub ext_attrs: u32,
+}
+
+priv fn t_build_raw_zip(items: [RawZipSpec]) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let offsets: Vec<u32> = Vec.with_capacity<u32>(items.len())
+    let crcs: Vec<u32> = Vec.with_capacity<u32>(items.len())
+
+    let i: u64 = 0u64
+    while i < items.len() {
+        let name: [u8] = items[i].name
+        let payload: [u8] = items[i].data
+        let crc: u32 = std.hash.crc32(payload)
+        offsets.push(out.len().to_u32())
+        crcs.push(crc)
+
+        out.push_u32_le(0x0403_4B50u32)
+        out.push_u16_le(10u16)
+        out.push_u16_le(0x0800u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u32_le(crc)
+        out.push_u32_le(payload.len().to_u32())
+        out.push_u32_le(payload.len().to_u32())
+        out.push_u16_le(name.len().to_u16())
+        out.push_u16_le(0u16)
+        out.push_bytes(name)
+        out.push_bytes(payload)
+        i += 1u64
+    }
+
+    let cd_off: u32 = out.len().to_u32()
+    i = 0u64
+    while i < items.len() {
+        let name: [u8] = items[i].name
+        let payload: [u8] = items[i].data
+        out.push_u32_le(0x0201_4B50u32)
+        out.push_u16_le(0x0314u16)
+        out.push_u16_le(10u16)
+        out.push_u16_le(0x0800u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u32_le(crcs[i])
+        out.push_u32_le(payload.len().to_u32())
+        out.push_u32_le(payload.len().to_u32())
+        out.push_u16_le(name.len().to_u16())
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u32_le(items[i].ext_attrs)
+        out.push_u32_le(offsets[i])
+        out.push_bytes(name)
+        i += 1u64
+    }
+
+    let cd_size: u32 = (out.len() - cd_off.to_u64()).to_u32()
+    let count16: u16 = items.len().to_u16()
+    out.push_u32_le(0x0605_4B50u32)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(count16)
+    out.push_u16_le(count16)
+    out.push_u32_le(cd_size)
+    out.push_u32_le(cd_off)
+    out.push_u16_le(0u16)
+    out.into_vec()
+}
+
+priv fn t_approx_eq(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+priv fn t_contains_ci(haystack: str, needle: str) -> bool {
+    let h: [u8] = haystack
+    let nd: [u8] = needle
+    if nd.len() == 0u64 {
+        return true
+    }
+    if h.len() < nd.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    let lim: u64 = h.len() - nd.len()
+    while i <= lim {
+        if http.eq_ascii_ci(h[i..i + nd.len()], nd) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn t_argv_has_pair(argv: [str], flag: str, val: str) -> bool {
+    let i: u64 = 0u64
+    while i + 1u64 < argv.len() {
+        if argv[i] == flag && argv[i + 1u64] == val {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn t_argv_has(argv: [str], flag: str) -> bool {
+    let i: u64 = 0u64
+    while i < argv.len() {
+        if argv[i] == flag {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn t_argv_get_after(argv: [str], flag: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i + 1u64 < argv.len() {
+        if argv[i] == flag {
+            return .Some(argv[i + 1u64].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn t_parse_mc_err(json: str) -> Option<LauncherError> {
+    try {
+        let _p: LaunchPlan = parse_minecraft_meta(json, .Windows, .X64)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+priv fn t_compare_png_err(a: [u8], b: [u8]) -> Option<LauncherError> {
+    try {
+        let _r: (DiffResult, Vec<u8>) = compare_pngs(a, b, 1.0, false)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn t_zero_alloc_hot(a: [u8], b: [u8], good_nat: str, bad_nat: str) -> u64 {
+    let diff: DiffResult = compare_rgba8(a, b, 2u32, 2u32, 5.0)
+    let acc: u64 = diff.changed_pixels + diff.max_delta.to_u64()
+    if diff.passed {
+        acc += 1000u64
+    }
+    if is_native_lib_name(good_nat, .Windows, .X64) {
+        acc += 1u64
+    }
+    if !is_native_lib_name(bad_nat, .Windows, .X64) {
+        acc += 2u64
+    }
+    if is_native_lib_name(bad_nat, .Windows, .Arm64) {
+        acc += 4u64
+    }
+    acc
+}
+
+test "maven_to_rel_path_valid_and_invalid" {
+    assert maven_to_rel_path("org.lwjgl:lwjgl:3.3.6") == "org/lwjgl/lwjgl/3.3.6/lwjgl-3.3.6.jar"
+    assert maven_to_rel_path("com.mojang:minecraft:1.21.1:client")
+        == "com/mojang/minecraft/1.21.1/minecraft-1.21.1-client.jar"
+    assert maven_to_rel_path("org.lwjgl:lwjgl:3.3.6:natives-windows")
+        == "org/lwjgl/lwjgl/3.3.6/lwjgl-3.3.6-natives-windows.jar"
+    assert maven_to_rel_path("org.lwjgl:lwjgl:3.3.6:natives-linux@zip")
+        == "org/lwjgl/lwjgl/3.3.6/lwjgl-3.3.6-natives-linux.zip"
+    assert maven_to_rel_path("com.example:pkg:1.0@pom")
+        == "com/example/pkg/1.0/pkg-1.0.pom"
+
+    // Invalid coordinates return empty string.
+    assert maven_to_rel_path("") == ""
+    assert maven_to_rel_path("org.lwjgl:lwjgl") == ""
+    assert maven_to_rel_path("org.lwjgl:lwjgl:3.3.6:cls:extra") == ""
+    assert maven_to_rel_path("org.lwjgl:lwjgl:3.3.6:") == ""
+    assert maven_to_rel_path(":lwjgl:3.3.6") == ""
+    assert maven_to_rel_path("org..lwjgl:lwjgl:3.3.6") == ""
+    assert maven_to_rel_path(".org.lwjgl:lwjgl:3.3.6") == ""
+    assert maven_to_rel_path("org.lwjgl:..:3.3.6") == ""
+    assert maven_to_rel_path("org.lwjgl:lwjgl:3.3.6@") == ""
+    assert maven_to_rel_path("org.lwjgl:lwjgl:3.3.6@jar@zip") == ""
+    assert maven_to_rel_path("org.lwjgl:lwjgl/bad:3.3.6") == ""
+    assert maven_to_rel_path("org.lwjgl:lwjgl:3.3.6:../evil") == ""
+}
+
+test "rule_allows_and_native_classifier_filtering" {
+    // Wildcard rules.
+    assert rule_allows(.Windows, .X64, "", "", true)
+    assert !rule_allows(.Windows, .X64, "", "", false)
+
+    // OS-specific allow rules (PrismLauncher + Mojang conventions).
+    assert rule_allows(.Windows, .X64, "windows", "", true)
+    assert !rule_allows(.Linux, .X64, "windows", "", true)
+    assert !rule_allows(.Windows, .Arm64, "windows", "", true)
+    assert rule_allows(.Windows, .Arm64, "windows-arm64", "", true)
+    assert rule_allows(.Windows, .Arm64, "windows", "arm64", true)
+    assert !rule_allows(.Windows, .X64, "windows", "x86", true)
+    assert rule_allows(.Macos, .X64, "osx", "", true)
+    assert rule_allows(.Macos, .Arm64, "osx-arm64", "", true)
+    assert !rule_allows(.Macos, .X64, "osx-arm64", "", true)
+
+    // Disallow rules.
+    assert !rule_allows(.Linux, .X64, "linux", "", false)
+    assert rule_allows(.Windows, .X64, "linux", "", false)
+
+    // Native classifier filtering.
+    assert is_native_lib_name("org/lwjgl/lwjgl-natives-windows/3.3.3/lwjgl-natives-windows-3.3.3.jar", .Windows, .X64)
+    assert is_native_lib_name("org/lwjgl/lwjgl/3.3.6/lwjgl-3.3.6-natives-windows.jar", .Windows, .X64)
+    assert !is_native_lib_name("org/lwjgl/lwjgl/3.3.6/lwjgl-3.3.6-natives-windows-arm64.jar", .Windows, .X64)
+    assert !is_native_lib_name("org/lwjgl/lwjgl-freetype-natives-windows-x86/3.3.3/lwjgl-freetype-natives-windows-x86-3.3.3.jar", .Windows, .X64)
+    assert !is_native_lib_name("tv/twitch/twitch-platform/5.16/twitch-platform-5.16-natives-windows-32.jar", .Windows, .X64)
+    assert is_native_lib_name("tv/twitch/twitch-platform/5.16/twitch-platform-5.16-natives-windows-64.jar", .Windows, .X64)
+    assert !is_native_lib_name("org/lwjgl/lwjgl/3.3.6/lwjgl-3.3.6-natives-windows.jar", .Windows, .Arm64)
+    assert is_native_lib_name("org/lwjgl/lwjgl/3.3.6/lwjgl-3.3.6-natives-windows-arm64.jar", .Windows, .Arm64)
+
+    assert is_native_lib_name("org/lwjgl/lwjgl/3.3.6/lwjgl-3.3.6-natives-macos.jar", .Macos, .X64)
+    assert is_native_lib_name("org/lwjgl/lwjgl/3.3.6/lwjgl-3.3.6-natives-macos-patch.jar", .Macos, .X64)
+    assert is_native_lib_name("org/lwjgl/lwjgl/3.3.6/lwjgl-3.3.6-natives-osx.jar", .Macos, .X64)
+    assert !is_native_lib_name("org/lwjgl/lwjgl/3.3.6/lwjgl-3.3.6-natives-macos-arm64.jar", .Macos, .X64)
+    assert is_native_lib_name("org/lwjgl/lwjgl/3.3.6/lwjgl-3.3.6-natives-macos-arm64.jar", .Macos, .Arm64)
+    assert !is_native_lib_name("org/lwjgl/lwjgl/3.3.6/lwjgl-3.3.6-natives-macos.jar", .Macos, .Arm64)
+
+    assert is_native_lib_name("org/lwjgl/lwjgl/3.3.6/lwjgl-3.3.6-natives-linux.jar", .Linux, .X64)
+    assert !is_native_lib_name("org/lwjgl/lwjgl/3.3.6/lwjgl-3.3.6-natives-linux-arm64.jar", .Linux, .X64)
+    assert !is_native_lib_name("org/lwjgl/lwjgl/3.3.6/lwjgl-3.3.6-natives-linux-riscv64.jar", .Linux, .X64)
+    assert is_native_lib_name("org/lwjgl/lwjgl/3.3.6/lwjgl-3.3.6-natives-linux-arm64.jar", .Linux, .Arm64)
+
+    assert !is_native_lib_name("org/lwjgl/lwjgl/3.3.6/lwjgl-3.3.6.jar", .Windows, .X64)
+}
+
+test "parse_minecraft_and_lwjgl_meta_windows_x64" {
+    let mc_json: str = """
+    {
+        "formatVersion": 1,
+        "version": "1.21.1",
+        "mainClass": "net.minecraft.client.main.Main",
+        "assetIndex": { "id": "17" },
+        "mainJar": { "name": "com.mojang:minecraft:1.21.1:client" },
+        "requires": [
+            { "uid": "org.lwjgl3", "suggests": "3.3.3" }
+        ],
+        "libraries": [
+            { "name": "org.slf4j:slf4j-api:2.0.9" },
+            { "name": "org.slf4j:slf4j-api:2.0.9" },
+            {
+                "name": "ca.weblite:java-objc-bridge:1.1",
+                "rules": [
+                    { "action": "allow", "os": { "name": "osx" } },
+                    { "action": "allow", "os": { "name": "osx-arm64" } }
+                ]
+            },
+            {
+                "name": "com.mojang:datafixerupper:8.0.16",
+                "downloads": {
+                    "artifact": { "path": "com/mojang/datafixerupper/8.0.16/datafixerupper-8.0.16.jar" }
+                },
+                "rules": [
+                    { "action": "allow" },
+                    { "action": "disallow", "os": { "name": "linux" } }
+                ]
+            },
+            {
+                "name": "com.mojang:text2speech:1.17.9",
+                "natives": { "windows": "natives-windows-$${arch}", "linux": "natives-linux" },
+                "downloads": {
+                    "classifiers": {
+                        "natives-windows-64": { "path": "com/mojang/text2speech/1.17.9/text2speech-1.17.9-natives-windows-64.jar" }
+                    }
+                }
+            }
+        ]
+    }
+    """
+
+    let lwjgl_json: str = """
+    {
+        "formatVersion": 1,
+        "version": "3.3.3",
+        "libraries": [
+            { "name": "org.lwjgl:lwjgl-glfw:3.3.3" },
+            {
+                "name": "org.lwjgl:lwjgl-glfw-natives-windows:3.3.3",
+                "rules": [{ "action": "allow", "os": { "name": "windows" } }]
+            },
+            {
+                "name": "org.lwjgl:lwjgl-glfw-natives-windows-x86:3.3.3",
+                "rules": [{ "action": "allow", "os": { "name": "windows" } }]
+            },
+            {
+                "name": "org.lwjgl:lwjgl-glfw-natives-windows-arm64:3.3.3",
+                "rules": [{ "action": "allow", "os": { "name": "windows-arm64" } }]
+            },
+            {
+                "name": "org.lwjgl:lwjgl-glfw-natives-linux:3.3.3",
+                "rules": [{ "action": "allow", "os": { "name": "linux" } }]
+            }
+        ]
+    }
+    """
+
+    let plan: LaunchPlan = try {
+        parse_minecraft_meta(mc_json, .Windows, .X64)?
+    } catch {
+        _ => {
+            assert false
+            return
+        },
+    }
+    assert plan.mc_version == "1.21.1"
+    assert plan.main_class == "net.minecraft.client.main.Main"
+    assert plan.asset_index == "17"
+    assert plan.lwjgl_version == "3.3.3"
+    assert plan.client_jar_rel == "com/mojang/minecraft/1.21.1/minecraft-1.21.1-client.jar"
+    // slf4j (deduped), datafixerupper, text2speech-natives-windows-64; objc-bridge excluded.
+    assert plan.classpath_rel.len() == 3u64
+    assert plan.native_jars_rel.len() == 1u64
+    assert plan.native_jars_rel[0u64] == "com/mojang/text2speech/1.17.9/text2speech-1.17.9-natives-windows-64.jar"
+
+    try {
+        parse_lwjgl_meta(lwjgl_json, .Windows, .X64, mut plan)?
+    } catch {
+        _ => {
+            assert false
+            return
+        },
+    }
+    // Adds lwjgl-glfw and lwjgl-glfw-natives-windows (skips x86, arm64, linux).
+    assert plan.classpath_rel.len() == 5u64
+    assert plan.native_jars_rel.len() == 2u64
+    assert plan.native_jars_rel[1u64]
+        == "org/lwjgl/lwjgl-glfw-natives-windows/3.3.3/lwjgl-glfw-natives-windows-3.3.3.jar"
+
+    // Linux parse omits datafixerupper via disallow rule and drops windows-only natives.
+    let linux_plan: LaunchPlan = try {
+        parse_minecraft_meta(mc_json, .Linux, .X64)?
+    } catch {
+        _ => {
+            assert false
+            return
+        },
+    }
+    assert linux_plan.classpath_rel.len() == 1u64
+    assert linux_plan.classpath_rel[0u64] == "org/slf4j/slf4j-api/2.0.9/slf4j-api-2.0.9.jar"
+
+    // Build vanilla JVM argv and verify zero third-party loader flags.
+    let argv: Vec<str> = build_java_argv(
+        plan,
+        "C:\\Prism",
+        "C:\\Temp\\game",
+        "C:\\marrow-agent.jar",
+        "C:\\marrow.dll",
+        "C:\\pack.clot",
+        "C:\\Temp\\game\\natives",
+        true,
+        1280u32,
+        720u32,
+    )
+    let av: [str] = argv.view_of()
+    assert t_argv_has(av, "--enable-native-access=ALL-UNNAMED")
+    assert t_argv_has(av, "-javaagent:C:\\marrow-agent.jar")
+    assert t_argv_has(av, "-Dmarrow.dll=C:\\marrow.dll")
+    assert t_argv_has(av, "-Dmarrow.clot=C:\\pack.clot")
+    assert t_argv_has(av, "-Dmarrow.agent=true")
+    assert t_argv_has(av, "-Dmarrow.headless=true")
+    assert t_argv_has(av, "-Dorg.lwjgl.librarypath=C:\\Temp\\game\\natives")
+    assert t_argv_has(av, "net.minecraft.client.main.Main")
+    assert t_argv_has_pair(av, "--version", "1.21.1")
+    assert t_argv_has_pair(av, "--gameDir", "C:\\Temp\\game")
+    assert t_argv_has_pair(av, "--assetsDir", "C:\\Prism\\assets")
+    assert t_argv_has_pair(av, "--assetIndex", "17")
+    assert t_argv_has_pair(av, "--accessToken", "0")
+    assert t_argv_has_pair(av, "--uuid", "00000000-0000-0000-0000-000000000000")
+    assert t_argv_has_pair(av, "--userType", "legacy")
+    assert t_argv_has_pair(av, "--width", "1280")
+    assert t_argv_has_pair(av, "--height", "720")
+    assert !t_argv_has(av, "--quickPlaySingleplayer")
+
+    let cp_opt: Option<str> = t_argv_get_after(av, "-cp")
+    let .Some(cp_str) = cp_opt else {
+        assert false
+        return
+    }
+    assert t_contains_ci(cp_str, ";")
+    assert t_contains_ci(cp_str, "minecraft-1.21.1-client.jar")
+    assert !t_contains_ci(cp_str, "windows-x86")
+    assert !t_contains_ci(cp_str, "windows-arm64")
+
+    let i: u64 = 0u64
+    while i < av.len() {
+        let tok: str = av[i].clone()
+        assert !t_contains_ci(tok, "forge")
+        assert !t_contains_ci(tok, "neoforge")
+        assert !t_contains_ci(tok, "fabric")
+        assert !t_contains_ci(tok, "quilt")
+        assert !t_contains_ci(tok, "mixin")
+        assert !t_contains_ci(tok, "lwjgl3ify")
+        assert !t_contains_ci(tok, "fml")
+        i += 1u64
+    }
+
+    // Optional --quickPlaySingleplayer, headless=false, and macOS -XstartOnFirstThread.
+    let mac_argv: Vec<str> = build_java_argv_for_os(
+        linux_plan,
+        .Macos,
+        "/opt/prism",
+        "/tmp/game",
+        "/tmp/agent.jar",
+        "",
+        "",
+        "/tmp/natives",
+        false,
+        800u32,
+        600u32,
+        .Some("BenchWorld"),
+    )
+    let mv: [str] = mac_argv.view_of()
+    assert t_argv_has(mv, "-XstartOnFirstThread")
+    assert !t_argv_has(mv, "-Dmarrow.headless=true")
+    assert t_argv_has_pair(mv, "--quickPlaySingleplayer", "BenchWorld")
+    assert t_argv_has_pair(mv, "--assetsDir", "/opt/prism/assets")
+}
+
+priv fn t_parse_lw_err(json: str) -> Option<LauncherError> {
+    let p: LaunchPlan = LaunchPlan {
+        mc_version: "1.21.1",
+        main_class: "net.minecraft.client.main.Main",
+        asset_index: "17",
+        lwjgl_version: "",
+        classpath_rel: Vec.new<str>(),
+        native_jars_rel: Vec.new<str>(),
+        client_jar_rel: "",
+    }
+    try {
+        parse_lwjgl_meta(json, .Windows, .X64, mut p)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+test "parse_minecraft_meta_rejects_bad_inputs" {
+    assert t_parse_mc_err("{not json") is .Some(.InvalidJson)
+    assert t_parse_mc_err("{\"mainClass\":\"a\"} trailing") is .Some(.InvalidJson)
+    assert t_parse_mc_err("[]") is .Some(.InvalidType)
+    assert t_parse_mc_err("{\"version\":\"1.21.1\"}") is .Some(.MissingField)
+    assert t_parse_mc_err("{\"mainClass\":\"Main\",\"libraries\":[{\"name\":\"bad\"}]}")
+        is .Some(.InvalidCoordinate)
+    assert t_parse_mc_err("{\"mainClass\":\"Main\",\"mainJar\":{\"downloads\":{\"artifact\":{\"path\":\"../escape.jar\"}}}}")
+        is .Some(.InvalidCoordinate)
+
+    assert t_parse_lw_err("{bad") is .Some(.InvalidJson)
+    assert t_parse_lw_err("{\"version\":\"3.3.3\"}") is .Some(.MissingField)
+    assert t_parse_lw_err("{\"libraries\":\"nope\"}") is .Some(.InvalidType)
+
+    // Downloads appearing before natives without explicit classifier path (PrismLauncher layout).
+    let legacy_json: str = """
+    {
+        "version": "1.7.10",
+        "mainClass": "net.minecraft.client.main.Main",
+        "libraries": [
+            {
+                "downloads": {
+                    "classifiers": {
+                        "natives-windows-64": { "url": "https://example.invalid/p.jar" }
+                    }
+                },
+                "name": "tv.twitch:twitch-platform:5.16",
+                "natives": { "windows": "natives-windows-$${arch}" }
+            }
+        ]
+    }
+    """
+    let lp: LaunchPlan = try {
+        parse_minecraft_meta(legacy_json, .Windows, .X64)?
+    } catch {
+        _ => {
+            assert false
+            return
+        },
+    }
+    assert lp.native_jars_rel.len() == 1u64
+    assert lp.native_jars_rel[0u64]
+        == "tv/twitch/twitch-platform/5.16/twitch-platform-5.16-natives-windows-64.jar"
+}
+
+test "compare_rgba8_and_pngs_metrics_and_diff" {
+    let a: [u8; 4] = [100u8, 120u8, 140u8, 255u8]
+    let b_same: [u8; 4] = [100u8, 120u8, 140u8, 255u8]
+    let b_plus20: [u8; 4] = [120u8, 120u8, 140u8, 255u8]
+
+    let same: DiffResult = compare_rgba8(a, b_same, 1u32, 1u32, 0.0)
+    assert same.passed
+    assert same.max_delta == 0u8
+    assert same.changed_pixels == 0u64
+    assert same.mae_pct == 0.0
+    assert same.rmse == 0.0
+
+    // Single pixel, single channel +20:
+    // sum_abs = 20, total_channels = 4 -> mae_pct = (20 / (4 * 255)) * 100
+    // sum_sq = 400 -> rmse = sqrt(400 / 4) = 10.0
+    let expected_mae_pct: f64 = (20.0 / (4.0 * 255.0)) * 100.0
+    let r20: DiffResult = compare_rgba8(a, b_plus20, 1u32, 1u32, 2.0)
+    assert r20.passed
+    assert r20.width == 1u32 && r20.height == 1u32
+    assert r20.max_delta == 20u8
+    assert r20.changed_pixels == 1u64
+    assert t_approx_eq(r20.mae_pct, expected_mae_pct, 1e-12)
+    assert t_approx_eq(r20.rmse, 10.0, 1e-12)
+
+    let r20_fail: DiffResult = compare_rgba8(a, b_plus20, 1u32, 1u32, 1.0)
+    assert !r20_fail.passed
+
+    // Buffer length mismatch fails safely without trapping.
+    let bad_len: DiffResult = compare_rgba8(a, b_same, 2u32, 2u32, 100.0)
+    assert !bad_len.passed
+    assert bad_len.max_delta == 255u8
+
+    // PNG round-trip with 5x amplified crimson diff.
+    let png_a: Vec<u8> = image.encode_png_rgba8(1u32, 1u32, a, false)
+    let png_b: Vec<u8> = image.encode_png_rgba8(1u32, 1u32, b_plus20, false)
+    let res: (DiffResult, Vec<u8>) = try {
+        compare_pngs(png_a.view_of(), png_b.view_of(), 2.0, true)?
+    } catch {
+        _ => {
+            assert false
+            return
+        },
+    }
+    assert res.0.max_delta == 20u8
+    assert res.0.changed_pixels == 1u64
+    assert res.1.len() > 0u64
+
+    let decoded_diff: image.RgbaImage = try {
+        image.decode_png_rgba8(res.1.view_of())?
+    } catch {
+        _ => {
+            assert false
+            return
+        },
+    }
+    assert decoded_diff.width == 1u32
+    assert decoded_diff.height == 1u32
+    assert decoded_diff.pixels.len() == 4u64
+    // 20 * 5 = 100 red channel, crimson tint (G < R, B < R), opaque alpha.
+    assert decoded_diff.pixels[0u64] == 100u8
+    assert decoded_diff.pixels[1u64] < decoded_diff.pixels[0u64]
+    assert decoded_diff.pixels[2u64] < decoded_diff.pixels[0u64]
+    assert decoded_diff.pixels[3u64] == 255u8
+
+    // emit_diff = false returns empty bytes.
+    let no_diff: (DiffResult, Vec<u8>) = try {
+        compare_pngs(png_a.view_of(), png_b.view_of(), 2.0, false)?
+    } catch {
+        _ => {
+            assert false
+            return
+        },
+    }
+    assert no_diff.1.len() == 0u64
+
+    // Dimension mismatch and invalid PNG errors.
+    let wide: [u8; 8] = [0u8, 0u8, 0u8, 255u8, 0u8, 0u8, 0u8, 255u8]
+    let png_wide: Vec<u8> = image.encode_png_rgba8(2u32, 1u32, wide, false)
+    assert t_compare_png_err(png_a.view_of(), png_wide.view_of()) is .Some(.DimensionMismatch)
+    let junk: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+    assert t_compare_png_err(junk, png_a.view_of()) is .Some(.InvalidPng)
+}
+
+test "list_extractable_natives_filters_unsafe_and_meta_inf" {
+    let reg: u32 = 0x81A4_0000u32
+    let sym: u32 = 0xA1FF_0000u32
+    let body: [u8; 4] = [0x4Du8, 0x5Au8, 0x90u8, 0x00u8]
+    let specs: [RawZipSpec; 8] = [
+        RawZipSpec { name: "META-INF/MANIFEST.MF", data: body, ext_attrs: reg },
+        RawZipSpec { name: "META-INF/hidden.dll", data: body, ext_attrs: reg },
+        RawZipSpec { name: "../evil.dll", data: body, ext_attrs: reg },
+        RawZipSpec { name: "symlink.dll", data: body, ext_attrs: sym },
+        RawZipSpec { name: "glfw.dll", data: body, ext_attrs: reg },
+        RawZipSpec { name: "windows/x64/org/lwjgl/lwjgl.dll", data: body, ext_attrs: reg },
+        RawZipSpec { name: "libglfw.dylib", data: body, ext_attrs: reg },
+        RawZipSpec { name: "libglfw.so", data: body, ext_attrs: reg },
+    ]
+    let jar: Vec<u8> = t_build_raw_zip(specs)
+
+    let win: Vec<str> = try {
+        list_extractable_natives(jar.view_of(), .Windows)?
+    } catch {
+        _ => {
+            assert false
+            return
+        },
+    }
+    assert win.len() == 2u64
+    assert win[0u64] == "glfw.dll"
+    assert win[1u64] == "windows/x64/org/lwjgl/lwjgl.dll"
+
+    let mac: Vec<str> = try {
+        list_extractable_natives(jar.view_of(), .Macos)?
+    } catch {
+        _ => {
+            assert false
+            return
+        },
+    }
+    assert mac.len() == 1u64
+    assert mac[0u64] == "libglfw.dylib"
+
+    let lin: Vec<str> = try {
+        list_extractable_natives(jar.view_of(), .Linux)?
+    } catch {
+        _ => {
+            assert false
+            return
+        },
+    }
+    assert lin.len() == 1u64
+    assert lin[0u64] == "libglfw.so"
+}
+
+test "zero_alloc_hot_paths" {
+    let a: [u8; 16] = [
+        10u8, 20u8, 30u8, 255u8,
+        40u8, 50u8, 60u8, 255u8,
+        70u8, 80u8, 90u8, 255u8,
+        100u8, 110u8, 120u8, 255u8,
+    ]
+    let b: [u8; 16] = [
+        10u8, 20u8, 30u8, 255u8,
+        44u8, 50u8, 60u8, 255u8,
+        70u8, 80u8, 90u8, 255u8,
+        100u8, 110u8, 120u8, 255u8,
+    ]
+    let good: str = "org/lwjgl/lwjgl/3.3.6/lwjgl-3.3.6-natives-windows.jar"
+    let bad: str = "org/lwjgl/lwjgl/3.3.6/lwjgl-3.3.6-natives-windows-arm64.jar"
+    let score: u64 = t_zero_alloc_hot(a, b, good, bad)
+    assert score == 1012u64
+}
