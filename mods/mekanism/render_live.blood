@@ -155,11 +155,30 @@ priv const MRL_COLOR_MINER_BOX_RUN: u32 = 0x33FF_88FFu32
 priv const MRL_COLOR_MINER_BOX_IDLE: u32 = 0x38BD_F8FFu32
 priv const MRL_COLOR_MINER_BODY_RUN: u32 = 0xE0FF_F0FFu32
 priv const MRL_COLOR_ROBIT_WHEEL: u32 = 0x2E32_38FFu32
-priv const MRL_COLOR_SOLAR_LIT: u32 = 0xD8EC_FFFFu32
-priv const MRL_COLOR_SOLAR_DARK: u32 = 0x6B72_80FFu32
+priv const MRL_COLOR_SOLAR_LIT: u32 = 0xFFFF_FFFFu32
+priv const MRL_COLOR_SOLAR_DARK: u32 = 0x8C96_A6FFu32
 priv const MRL_COLOR_TURBINE_STEEL: u32 = 0xCBD5_E1FFu32
-priv const MRL_COLOR_WIND_BODY: u32 = 0xE2E8_F0FFu32
-priv const MRL_COLOR_WIND_BLADE: u32 = 0xF8FA_FCFFu32
+priv const MRL_COLOR_ROBIT_BODY: u32 = 0xE4E8_F0FFu32
+priv const MRL_COLOR_WIND_BODY: u32 = 0xFFFF_FFFFu32
+priv const MRL_COLOR_WIND_BLADE: u32 = 0xFFFF_FFFFu32
+
+priv const MRL_PAL_COUNT: u32 = 16u32
+priv const MRL_PAL_WHITE: u32 = 0u32
+priv const MRL_PAL_DARK_STEEL: u32 = 1u32
+priv const MRL_PAL_TURBINE_CASING: u32 = 2u32
+priv const MRL_PAL_STEEL: u32 = 3u32
+priv const MRL_PAL_OSMIUM: u32 = 4u32
+priv const MRL_PAL_GUNMETAL: u32 = 5u32
+priv const MRL_PAL_TIN_BLADE: u32 = 6u32
+priv const MRL_PAL_SOLAR_CELL: u32 = 7u32
+priv const MRL_PAL_TIER_BASIC: u32 = 8u32
+priv const MRL_PAL_TIER_ADV: u32 = 9u32
+priv const MRL_PAL_TIER_ELITE: u32 = 10u32
+priv const MRL_PAL_TIER_ULT: u32 = 11u32
+priv const MRL_PAL_TIER_CREATIVE: u32 = 12u32
+priv const MRL_PAL_PORT_CYAN: u32 = 13u32
+priv const MRL_PAL_ENERGY_GREEN: u32 = 14u32
+priv const MRL_PAL_TX_WINDOW: u32 = 15u32
 
 priv const MRL_TURBINE_MAX_RPM_I64: i64 = 10_000i64
 priv const MRL_TURBINE_RPM_TO_RAD_S: f32 = 0.012f32
@@ -335,6 +354,16 @@ pub struct MekRenderCache {
     priv tx_insts: Vec<marrow.MeshInstance>,
     /// Deferred non-zero `GpuV2` mesh handles queued by `invalidate` for unregistration.
     priv pending_unregisters: Vec<u32>,
+    /// Lazy-uploaded 1x1 pure-white RGBA8 texture keeping tinted meshes off the terrain atlas.
+    priv white_tex_id: u32,
+    /// Lazy-uploaded 16x1 Mekanism material-swatch RGBA8 palette texture.
+    priv palette_tex_id: u32,
+    /// `true` after `white_tex_id` upload was attempted (avoids retrying on mock `0` refusal).
+    priv white_tex_tried: bool,
+    /// `true` after `palette_tex_id` upload was attempted (avoids retrying on mock `0` refusal).
+    priv palette_tex_tried: bool,
+    /// Deferred non-zero `GpuV2` custom texture handles queued by `invalidate` for deletion.
+    priv pending_tex_deletes: Vec<u32>,
 }
 
 /// Creates a `MekRenderCache` pre-sized for `inst_cap` staged instances and `line_cap` line segments.
@@ -386,6 +415,11 @@ pub fn MekRenderCache.with_capacity(inst_cap: u64, line_cap: u64) -> MekRenderCa
         tx_next: Vec.with_capacity<u32>(inst_cap),
         tx_insts: Vec.with_capacity<marrow.MeshInstance>(inst_cap),
         pending_unregisters: Vec.new<u32>(),
+        white_tex_id: 0u32,
+        palette_tex_id: 0u32,
+        white_tex_tried: false,
+        palette_tex_tried: false,
+        pending_tex_deletes: Vec.new<u32>(),
     }
 }
 
@@ -443,6 +477,10 @@ priv fn mrl_zero_handle_slots(mut cache: MekRenderCache) {
     cache.fusion_plasma_id = 0u32
     cache.digital_miner_id = 0u32
     cache.registered_mesh_count = 0u32
+    cache.white_tex_id = 0u32
+    cache.palette_tex_id = 0u32
+    cache.white_tex_tried = false
+    cache.palette_tex_tried = false
 }
 
 priv fn mrl_unregister_if_nonzero(mesh_id: u32) needs { marrow.GpuV2 } {
@@ -451,18 +489,33 @@ priv fn mrl_unregister_if_nonzero(mesh_id: u32) needs { marrow.GpuV2 } {
     }
 }
 
+priv fn mrl_delete_tex_if_nonzero(tex_id: u32) needs { marrow.GpuV2 } {
+    if tex_id != 0u32 {
+        let _: bool = marrow.GpuV2.texture_delete(tex_id)
+    }
+}
+
 priv fn mrl_drain_pending_unregisters(mut cache: MekRenderCache) needs { marrow.GpuV2 } {
     let n: u64 = cache.pending_unregisters.len()
-    if n == 0u64 {
-        return
+    if n > 0u64 {
+        let i: u64 = 0u64
+        while i < n {
+            let id: u32 = cache.pending_unregisters[i]
+            mrl_unregister_if_nonzero(id)
+            i += 1u64
+        }
+        cache.pending_unregisters.clear()
     }
-    let i: u64 = 0u64
-    while i < n {
-        let id: u32 = cache.pending_unregisters[i]
-        mrl_unregister_if_nonzero(id)
-        i += 1u64
+    let tn: u64 = cache.pending_tex_deletes.len()
+    if tn > 0u64 {
+        let j: u64 = 0u64
+        while j < tn {
+            let tid: u32 = cache.pending_tex_deletes[j]
+            mrl_delete_tex_if_nonzero(tid)
+            j += 1u64
+        }
+        cache.pending_tex_deletes.clear()
     }
-    cache.pending_unregisters.clear()
 }
 
 /// Clears all cached `GpuV2` mesh handles back to `0` while retaining scratch buffer capacity,
@@ -523,6 +576,10 @@ pub fn MekRenderCache.invalidate(mut cache: MekRenderCache) {
     mrl_queue_unregister_if_nonzero(mut cache.pending_unregisters, s13)
     mrl_queue_unregister_if_nonzero(mut cache.pending_unregisters, s14)
     mrl_queue_unregister_if_nonzero(mut cache.pending_unregisters, s15)
+    let wt: u32 = cache.white_tex_id
+    let pt: u32 = cache.palette_tex_id
+    mrl_queue_unregister_if_nonzero(mut cache.pending_tex_deletes, wt)
+    mrl_queue_unregister_if_nonzero(mut cache.pending_tex_deletes, pt)
     mrl_zero_handle_slots(mut cache)
 }
 
@@ -562,6 +619,8 @@ pub fn MekRenderCache.release_gpu_handles(mut cache: MekRenderCache) needs { mar
     mrl_unregister_if_nonzero(cache.turbine_rotor_id)
     mrl_unregister_if_nonzero(cache.fusion_plasma_id)
     mrl_unregister_if_nonzero(cache.digital_miner_id)
+    mrl_delete_tex_if_nonzero(cache.white_tex_id)
+    mrl_delete_tex_if_nonzero(cache.palette_tex_id)
     mrl_zero_handle_slots(mut cache)
 }
 
@@ -818,30 +877,69 @@ pub fn mek_emit_tx_ring_v32(
     )
 }
 
-/// Appends the 5-block-tall Wind Generator pedestal, tapered mast, and nacelle housing into `vb`.
-pub fn mek_emit_wind_gen_base_v32(mut vb: mesh.Vertex32Builder, uv: mesh.SpriteUv) -> u32 {
-    let fuv: mesh.FaceUvs = mesh.FaceUvs.uniform(uv)
+priv fn mrl_emit_wind_gen_base_colored_v32(
+    mut vb: mesh.Vertex32Builder,
+    uv_casing: mesh.SpriteUv,
+    uv_dark: mesh.SpriteUv,
+    uv_gunmetal: mesh.SpriteUv,
+    uv_steel: mesh.SpriteUv,
+    uv_osmium: mesh.SpriteUv,
+    uv_port: mesh.SpriteUv,
+) -> u32 {
+    let f_cas: mesh.FaceUvs = mesh.FaceUvs.uniform(uv_casing)
+    let f_drk: mesh.FaceUvs = mesh.FaceUvs.uniform(uv_dark)
+    let f_gun: mesh.FaceUvs = mesh.FaceUvs.uniform(uv_gunmetal)
+    let f_stl: mesh.FaceUvs = mesh.FaceUvs.uniform(uv_steel)
+    let f_osm: mesh.FaceUvs = mesh.FaceUvs.uniform(uv_osmium)
+    let f_prt: mesh.FaceUvs = mesh.FaceUvs.uniform(uv_port)
     let q: u32 = 0u32
-    // Base plate and lower collar (`y = 0..10` px).
-    q += vb.emit_box_px(1.0f32, 0.0f32, 1.0f32, 15.0f32, 4.0f32, 15.0f32, fuv, mesh.FACE_MASK_ALL, MEK_MAT_FRAME, 0u8)
-    q += vb.emit_box_px(3.5f32, 4.0f32, 3.5f32, 12.5f32, 10.0f32, 12.5f32, fuv, mesh.FACE_MASK_ALL, MEK_MAT_FRAME, 0u8)
-    // Lower and upper mast segments (`y = 10..68` px).
-    q += vb.emit_box_px(5.5f32, 10.0f32, 5.5f32, 10.5f32, 40.0f32, 10.5f32, fuv, mesh.FACE_MASK_ALL, MEK_MAT_FRAME, 0u8)
-    q += vb.emit_box_px(6.25f32, 40.0f32, 6.25f32, 9.75f32, 68.0f32, 9.75f32, fuv, mesh.FACE_MASK_ALL, MEK_MAT_FRAME, 0u8)
-    // Top nacelle housing (`y = 68..76` px, centered at `y = 4.5` blocks).
-    q += vb.emit_box_px(5.0f32, 68.0f32, 3.0f32, 11.0f32, 76.0f32, 13.0f32, fuv, mesh.FACE_MASK_ALL, MEK_MAT_FRAME, 0u8)
-    // Tail fin behind nacelle.
-    q += vb.emit_box_px(7.25f32, 69.0f32, -1.0f32, 8.75f32, 75.0f32, 3.0f32, fuv, mesh.FACE_MASK_ALL, MEK_MAT_TIER_ACCENT, 0u8)
+    // Base plate and lower pedestal (offset from static fallback planes to eliminate Z-fighting).
+    q += vb.emit_box_px(0.5f32, 0.02f32, 0.5f32, 15.5f32, 3.8f32, 15.5f32, f_cas, mesh.FACE_MASK_ALL, MEK_MAT_FRAME, 0u8)
+    q += vb.emit_box_px(3.0f32, 3.8f32, 3.0f32, 13.0f32, 6.2f32, 13.0f32, f_gun, mesh.FACE_MASK_ALL, MEK_MAT_FRAME, 0u8)
+    q += vb.emit_box_px(4.25f32, 6.2f32, 4.25f32, 11.75f32, 10.5f32, 11.75f32, f_drk, mesh.FACE_MASK_ALL, MEK_MAT_FRAME, 0u8)
+    // Solid rear energy port housing and cyan socket inset (no floating gap).
+    q += vb.emit_box_px(4.8f32, 3.8f32, 11.75f32, 11.2f32, 9.8f32, 14.7f32, f_gun, mesh.FACE_MASK_ALL, MEK_MAT_PORT_PLATE, 0u8)
+    q += vb.emit_box_px(6.0f32, 4.8f32, 14.7f32, 10.0f32, 8.8f32, 15.1f32, f_prt, mesh.FACE_MASK_ALL, MEK_MAT_PORT_INPUT, 0u8)
+    // Tapered mast tower (`y = 10.5..68.0` px) with crisp gunmetal seam collars.
+    q += vb.emit_box_px(5.25f32, 10.5f32, 5.25f32, 10.75f32, 38.0f32, 10.75f32, f_stl, mesh.FACE_MASK_ALL, MEK_MAT_FRAME, 0u8)
+    q += vb.emit_box_px(4.85f32, 37.5f32, 4.85f32, 11.15f32, 40.0f32, 11.15f32, f_gun, mesh.FACE_MASK_ALL, MEK_MAT_FRAME, 0u8)
+    q += vb.emit_box_px(6.25f32, 40.0f32, 6.25f32, 9.75f32, 67.0f32, 9.75f32, f_osm, mesh.FACE_MASK_ALL, MEK_MAT_FRAME, 0u8)
+    q += vb.emit_box_px(5.25f32, 66.5f32, 5.25f32, 10.75f32, 68.5f32, 10.75f32, f_gun, mesh.FACE_MASK_ALL, MEK_MAT_FRAME, 0u8)
+    // Top nacelle housing (`y = 68..76` px, centered at `y = 4.5` blocks), ridge, rear vent, tail fin, and rotor collar.
+    q += vb.emit_box_px(5.0f32, 68.0f32, 3.0f32, 11.0f32, 76.0f32, 13.0f32, f_cas, mesh.FACE_MASK_ALL, MEK_MAT_FRAME, 0u8)
+    q += vb.emit_box_px(5.75f32, 76.0f32, 4.0f32, 10.25f32, 76.75f32, 12.0f32, f_drk, mesh.FACE_MASK_ALL, MEK_MAT_FRAME, 0u8)
+    q += vb.emit_box_px(5.5f32, 69.0f32, 1.25f32, 10.5f32, 75.0f32, 3.0f32, f_gun, mesh.FACE_MASK_ALL, MEK_MAT_PORT_PLATE, 0u8)
+    q += vb.emit_box_px(7.25f32, 69.0f32, -1.5f32, 8.75f32, 75.0f32, 1.25f32, f_osm, mesh.FACE_MASK_ALL, MEK_MAT_TIER_ACCENT, 0u8)
+    q += vb.emit_box_px(6.25f32, 70.25f32, 13.0f32, 9.75f32, 73.75f32, 13.8f32, f_gun, mesh.FACE_MASK_ALL, MEK_MAT_TIER_ACCENT, 0u8)
     q
 }
 
-/// Appends the centered 3-blade Wind Generator rotor hub and blades in the XY plane around `+Z`.
-pub fn mek_emit_wind_gen_rotor_v32(mut vb: mesh.Vertex32Builder, uv: mesh.SpriteUv) -> u32 {
-    let fuv: mesh.FaceUvs = mesh.FaceUvs.uniform(uv)
+/// Appends the 5-block-tall Wind Generator pedestal, tapered mast, and nacelle housing into `vb`.
+pub fn mek_emit_wind_gen_base_v32(mut vb: mesh.Vertex32Builder, uv: mesh.SpriteUv) -> u32 {
+    mrl_emit_wind_gen_base_colored_v32(mut vb, uv, uv, uv, uv, uv, uv)
+}
+
+priv fn mrl_emit_wind_gen_rotor_colored_v32(
+    mut vb: mesh.Vertex32Builder,
+    uv_hub: mesh.SpriteUv,
+    uv_blade: mesh.SpriteUv,
+    uv_tip: mesh.SpriteUv,
+) -> u32 {
+    let f_hub: mesh.FaceUvs = mesh.FaceUvs.uniform(uv_hub)
+    let f_tip: mesh.FaceUvs = mesh.FaceUvs.uniform(uv_tip)
     let q: u32 = vb.emit_box_px(
         -2.5f32, -2.5f32, -2.0f32,
         2.5f32, 2.5f32, 2.0f32,
-        fuv,
+        f_hub,
+        mesh.FACE_MASK_ALL,
+        MEK_MAT_TIER_ACCENT,
+        0u8,
+    )
+    // Nose cap on the rotor hub.
+    q += vb.emit_box_px(
+        -1.5f32, -1.5f32, 2.0f32,
+        1.5f32, 1.5f32, 2.75f32,
+        f_tip,
         mesh.FACE_MASK_ALL,
         MEK_MAT_TIER_ACCENT,
         0u8,
@@ -868,38 +966,60 @@ pub fn mek_emit_wind_gen_rotor_v32(mut vb: mesh.Vertex32Builder, uv: mesh.Sprite
         let r1_r_x: f32 = rx * r1 + tx * w1
         let r1_r_y: f32 = ry * r1 + ty * w1
         // Front (+Z) and back (-Z) faces (outward CCW).
-        q += vb.emit_quad([r0_l_x, r0_l_y, hz], [r1_l_x, r1_l_y, hz], [r1_r_x, r1_r_y, hz], [r0_r_x, r0_r_y, hz], [0.0f32, 0.0f32, 1.0f32], uv, MEK_MAT_FRAME, 0u8)
-        q += vb.emit_quad([r0_r_x, r0_r_y, -hz], [r1_r_x, r1_r_y, -hz], [r1_l_x, r1_l_y, -hz], [r0_l_x, r0_l_y, -hz], [0.0f32, 0.0f32, -1.0f32], uv, MEK_MAT_FRAME, 0u8)
+        q += vb.emit_quad([r0_l_x, r0_l_y, hz], [r1_l_x, r1_l_y, hz], [r1_r_x, r1_r_y, hz], [r0_r_x, r0_r_y, hz], [0.0f32, 0.0f32, 1.0f32], uv_blade, MEK_MAT_FRAME, 0u8)
+        q += vb.emit_quad([r0_r_x, r0_r_y, -hz], [r1_r_x, r1_r_y, -hz], [r1_l_x, r1_l_y, -hz], [r0_l_x, r0_l_y, -hz], [0.0f32, 0.0f32, -1.0f32], uv_blade, MEK_MAT_FRAME, 0u8)
         // Leading and trailing edges (outward CCW).
-        q += vb.emit_quad([r0_r_x, r0_r_y, hz], [r1_r_x, r1_r_y, hz], [r1_r_x, r1_r_y, -hz], [r0_r_x, r0_r_y, -hz], [tx, ty, 0.0f32], uv, MEK_MAT_FRAME, 0u8)
-        q += vb.emit_quad([r0_l_x, r0_l_y, -hz], [r1_l_x, r1_l_y, -hz], [r1_l_x, r1_l_y, hz], [r0_l_x, r0_l_y, hz], [-tx, -ty, 0.0f32], uv, MEK_MAT_FRAME, 0u8)
+        q += vb.emit_quad([r0_r_x, r0_r_y, hz], [r1_r_x, r1_r_y, hz], [r1_r_x, r1_r_y, -hz], [r0_r_x, r0_r_y, -hz], [tx, ty, 0.0f32], uv_blade, MEK_MAT_FRAME, 0u8)
+        q += vb.emit_quad([r0_l_x, r0_l_y, -hz], [r1_l_x, r1_l_y, -hz], [r1_l_x, r1_l_y, hz], [r0_l_x, r0_l_y, hz], [-tx, -ty, 0.0f32], uv_blade, MEK_MAT_FRAME, 0u8)
         // Outer tip cap (outward CCW).
-        q += vb.emit_quad([r1_l_x, r1_l_y, hz], [r1_l_x, r1_l_y, -hz], [r1_r_x, r1_r_y, -hz], [r1_r_x, r1_r_y, hz], [rx, ry, 0.0f32], uv, MEK_MAT_TIER_ACCENT, 0u8)
+        q += vb.emit_quad([r1_l_x, r1_l_y, hz], [r1_l_x, r1_l_y, -hz], [r1_r_x, r1_r_y, -hz], [r1_r_x, r1_r_y, hz], [rx, ry, 0.0f32], uv_tip, MEK_MAT_TIER_ACCENT, 0u8)
         b += 1u32
     }
     q
 }
 
+/// Appends the centered 3-blade Wind Generator rotor hub and blades in the XY plane around `+Z`.
+pub fn mek_emit_wind_gen_rotor_v32(mut vb: mesh.Vertex32Builder, uv: mesh.SpriteUv) -> u32 {
+    mrl_emit_wind_gen_rotor_colored_v32(mut vb, uv, uv, uv)
+}
+
+priv fn mrl_emit_solar_gen_colored_v32(
+    mut vb: mesh.Vertex32Builder,
+    uv_base: mesh.SpriteUv,
+    uv_stalk: mesh.SpriteUv,
+    uv_cell: mesh.SpriteUv,
+) -> u32 {
+    let q: u32 = 0u32
+    q += vb.emit_box_px(0.0f32, 0.0f32, 0.0f32, 16.0f32, 6.0f32, 16.0f32, mesh.FaceUvs.uniform(uv_base), mesh.FACE_MASK_ALL, MEK_MAT_FRAME, 0u8)
+    q += vb.emit_box_px(6.0f32, 6.0f32, 6.0f32, 10.0f32, 11.0f32, 10.0f32, mesh.FaceUvs.uniform(uv_stalk), mesh.FACE_MASK_ALL, MEK_MAT_FRAME, 0u8)
+    q += vb.emit_box_px(1.0f32, 11.0f32, 1.0f32, 15.0f32, 13.0f32, 15.0f32, mesh.FaceUvs.uniform(uv_cell), mesh.FACE_MASK_ALL, MEK_MAT_PORT_INPUT, 0u8)
+    q
+}
+
 /// Appends the single-block Solar Generator base, stalk, and photovoltaic panel into `vb`.
 pub fn mek_emit_solar_gen_v32(mut vb: mesh.Vertex32Builder, uv: mesh.SpriteUv) -> u32 {
-    let fuv: mesh.FaceUvs = mesh.FaceUvs.uniform(uv)
+    mrl_emit_solar_gen_colored_v32(mut vb, uv, uv, uv)
+}
+
+priv fn mrl_emit_adv_solar_gen_colored_v32(
+    mut vb: mesh.Vertex32Builder,
+    uv_base: mesh.SpriteUv,
+    uv_col: mesh.SpriteUv,
+    uv_arm: mesh.SpriteUv,
+    uv_cell: mesh.SpriteUv,
+) -> u32 {
     let q: u32 = 0u32
-    q += vb.emit_box_px(0.0f32, 0.0f32, 0.0f32, 16.0f32, 6.0f32, 16.0f32, fuv, mesh.FACE_MASK_ALL, MEK_MAT_FRAME, 0u8)
-    q += vb.emit_box_px(6.0f32, 6.0f32, 6.0f32, 10.0f32, 11.0f32, 10.0f32, fuv, mesh.FACE_MASK_ALL, MEK_MAT_FRAME, 0u8)
-    q += vb.emit_box_px(1.0f32, 11.0f32, 1.0f32, 15.0f32, 13.0f32, 15.0f32, fuv, mesh.FACE_MASK_ALL, MEK_MAT_PORT_INPUT, 0u8)
+    q += vb.emit_box_px(1.0f32, 0.0f32, 1.0f32, 15.0f32, 6.0f32, 15.0f32, mesh.FaceUvs.uniform(uv_base), mesh.FACE_MASK_ALL, MEK_MAT_FRAME, 0u8)
+    q += vb.emit_box_px(5.0f32, 6.0f32, 5.0f32, 11.0f32, 34.0f32, 11.0f32, mesh.FaceUvs.uniform(uv_col), mesh.FACE_MASK_ALL, MEK_MAT_FRAME, 0u8)
+    // Cross-arm and 3 photovoltaic panel segments spanning 3x3 blocks (`[-14..30]` px).
+    q += vb.emit_box_px(-14.0f32, 32.0f32, 5.0f32, 30.0f32, 35.0f32, 11.0f32, mesh.FaceUvs.uniform(uv_arm), mesh.FACE_MASK_ALL, MEK_MAT_FRAME, 0u8)
+    q += vb.emit_box_px(-15.0f32, 35.0f32, -15.0f32, 31.0f32, 37.5f32, 31.0f32, mesh.FaceUvs.uniform(uv_cell), mesh.FACE_MASK_ALL, MEK_MAT_PORT_INPUT, 0u8)
     q
 }
 
 /// Appends the 3-block-tall, 3x3-wide Advanced Solar Generator pedestal, column, and panel wing into `vb`.
 pub fn mek_emit_adv_solar_gen_v32(mut vb: mesh.Vertex32Builder, uv: mesh.SpriteUv) -> u32 {
-    let fuv: mesh.FaceUvs = mesh.FaceUvs.uniform(uv)
-    let q: u32 = 0u32
-    q += vb.emit_box_px(1.0f32, 0.0f32, 1.0f32, 15.0f32, 6.0f32, 15.0f32, fuv, mesh.FACE_MASK_ALL, MEK_MAT_FRAME, 0u8)
-    q += vb.emit_box_px(5.0f32, 6.0f32, 5.0f32, 11.0f32, 34.0f32, 11.0f32, fuv, mesh.FACE_MASK_ALL, MEK_MAT_FRAME, 0u8)
-    // Cross-arm and 3 photovoltaic panel segments spanning 3x3 blocks (`[-14..30]` px).
-    q += vb.emit_box_px(-14.0f32, 32.0f32, 5.0f32, 30.0f32, 35.0f32, 11.0f32, fuv, mesh.FACE_MASK_ALL, MEK_MAT_FRAME, 0u8)
-    q += vb.emit_box_px(-15.0f32, 35.0f32, -15.0f32, 31.0f32, 37.5f32, 31.0f32, fuv, mesh.FACE_MASK_ALL, MEK_MAT_PORT_INPUT, 0u8)
-    q
+    mrl_emit_adv_solar_gen_colored_v32(mut vb, uv, uv, uv, uv)
 }
 
 /// Appends a unit Dynamic Tank liquid volume (`[-8, 0, -8]..[8, 16, 8]` px) anchored at its bottom center.
@@ -982,18 +1102,27 @@ pub fn mek_emit_fusion_plasma_torus_v32(mut vb: mesh.Vertex32Builder, uv: mesh.S
 }
 
 /// Appends the 3x2x3 Digital Miner chassis, drill core, side support pods, and console monitor into `vb`.
-pub fn mek_emit_digital_miner_v32(mut vb: mesh.Vertex32Builder, uv: mesh.SpriteUv) -> u32 {
-    let fuv: mesh.FaceUvs = mesh.FaceUvs.uniform(uv)
+priv fn mrl_emit_digital_miner_colored_v32(
+    mut vb: mesh.Vertex32Builder,
+    uv_chassis: mesh.SpriteUv,
+    uv_drill: mesh.SpriteUv,
+    uv_hood: mesh.SpriteUv,
+    uv_screen: mesh.SpriteUv,
+) -> u32 {
     let q: u32 = 0u32
     // Central main chassis.
-    q += vb.emit_box_px(-14.0f32, 2.0f32, -14.0f32, 30.0f32, 26.0f32, 30.0f32, fuv, mesh.FACE_MASK_ALL, MEK_MAT_FRAME, 0u8)
+    q += vb.emit_box_px(-14.0f32, 2.0f32, -14.0f32, 30.0f32, 26.0f32, 30.0f32, mesh.FaceUvs.uniform(uv_chassis), mesh.FACE_MASK_ALL, MEK_MAT_FRAME, 0u8)
     // Lower teleporting drill head.
-    q += vb.emit_box_px(2.0f32, 0.0f32, 2.0f32, 14.0f32, 2.0f32, 14.0f32, fuv, mesh.FACE_MASK_ALL, MEK_MAT_PORT_PLATE, 0u8)
+    q += vb.emit_box_px(2.0f32, 0.0f32, 2.0f32, 14.0f32, 2.0f32, 14.0f32, mesh.FaceUvs.uniform(uv_drill), mesh.FACE_MASK_ALL, MEK_MAT_PORT_PLATE, 0u8)
     // Upper cooling hood.
-    q += vb.emit_box_px(-8.0f32, 26.0f32, -8.0f32, 24.0f32, 32.0f32, 24.0f32, fuv, mesh.FACE_MASK_ALL, MEK_MAT_TIER_ACCENT, 0u8)
+    q += vb.emit_box_px(-8.0f32, 26.0f32, -8.0f32, 24.0f32, 32.0f32, 24.0f32, mesh.FaceUvs.uniform(uv_hood), mesh.FACE_MASK_ALL, MEK_MAT_TIER_ACCENT, 0u8)
     // Front console screen panel.
-    q += vb.emit_box_px(1.0f32, 10.0f32, 30.0f32, 15.0f32, 22.0f32, 31.5f32, fuv, mesh.FACE_MASK_ALL, MEK_MAT_PORT_OUTPUT, 0u8)
+    q += vb.emit_box_px(1.0f32, 10.0f32, 30.0f32, 15.0f32, 22.0f32, 31.5f32, mesh.FaceUvs.uniform(uv_screen), mesh.FACE_MASK_ALL, MEK_MAT_PORT_OUTPUT, 0u8)
     q
+}
+
+pub fn mek_emit_digital_miner_v32(mut vb: mesh.Vertex32Builder, uv: mesh.SpriteUv) -> u32 {
+    mrl_emit_digital_miner_colored_v32(mut vb, uv, uv, uv, uv)
 }
 
 // ---------------------------------------------------------------------------
@@ -1207,12 +1336,78 @@ priv fn mrl_flush_buf(
     buf.clear()
 }
 
-priv fn mrl_finalize_register_with_flags(
+priv fn mrl_pal_uv(idx: u32) -> mesh.SpriteUv {
+    let clamped: u32 = if idx < MRL_PAL_COUNT { idx } else { 0u32 }
+    let inv: f32 = 1.0f32 / MRL_PAL_COUNT.to_f32()
+    mesh.SpriteUv {
+        u0: (clamped.to_f32() + 0.25f32) * inv,
+        v0: 0.25f32,
+        u1: (clamped.to_f32() + 0.75f32) * inv,
+        v1: 0.75f32,
+    }
+}
+
+priv fn mrl_tier_pal_uv(tu: u8) -> mesh.SpriteUv {
+    if tu == 0u8 { mrl_pal_uv(MRL_PAL_TIER_BASIC) }
+    else if tu == 1u8 { mrl_pal_uv(MRL_PAL_TIER_ADV) }
+    else if tu == 2u8 { mrl_pal_uv(MRL_PAL_TIER_ELITE) }
+    else if tu == 3u8 { mrl_pal_uv(MRL_PAL_TIER_ULT) }
+    else { mrl_pal_uv(MRL_PAL_TIER_CREATIVE) }
+}
+
+priv fn mrl_put_pal_swatch(mut buf: [u8], idx: u64, rgba: u32) {
+    let o: u64 = idx * 4u64
+    buf[o] = ((rgba >> 24u32) & 0xFFu32).to_u8()
+    buf[o + 1u64] = ((rgba >> 16u32) & 0xFFu32).to_u8()
+    buf[o + 2u64] = ((rgba >> 8u32) & 0xFFu32).to_u8()
+    buf[o + 3u64] = (rgba & 0xFFu32).to_u8()
+}
+
+priv fn mrl_ensure_white_tex(mut cache: MekRenderCache) -> u32 needs { marrow.GpuV2 } {
+    if cache.white_tex_id != 0u32 || cache.white_tex_tried {
+        return cache.white_tex_id
+    }
+    cache.white_tex_tried = true
+    let px: [u8; 4] = [255u8, 255u8, 255u8, 255u8]
+    let tid: u32 = marrow.GpuV2.texture_upload_rgba8(1u32, 1u32, px, marrow.TEX_FLAG_NEAREST)
+    cache.white_tex_id = tid
+    tid
+}
+
+priv fn mrl_ensure_palette_tex(mut cache: MekRenderCache) -> u32 needs { marrow.GpuV2 } {
+    if cache.palette_tex_id != 0u32 || cache.palette_tex_tried {
+        return cache.palette_tex_id
+    }
+    cache.palette_tex_tried = true
+    let px: [u8; 64] = [255u8; 64]
+    mrl_put_pal_swatch(mut px, MRL_PAL_WHITE.to_u64(), 0xFFFF_FFFFu32)
+    mrl_put_pal_swatch(mut px, MRL_PAL_DARK_STEEL.to_u64(), 0x3A3E_45FFu32)
+    mrl_put_pal_swatch(mut px, MRL_PAL_TURBINE_CASING.to_u64(), 0x7A83_8EFFu32)
+    mrl_put_pal_swatch(mut px, MRL_PAL_STEEL.to_u64(), 0x6E73_7AFFu32)
+    mrl_put_pal_swatch(mut px, MRL_PAL_OSMIUM.to_u64(), 0x9AA9_B8FFu32)
+    mrl_put_pal_swatch(mut px, MRL_PAL_GUNMETAL.to_u64(), 0x2C30_38FFu32)
+    mrl_put_pal_swatch(mut px, MRL_PAL_TIN_BLADE.to_u64(), 0xEAEE_F4FFu32)
+    mrl_put_pal_swatch(mut px, MRL_PAL_SOLAR_CELL.to_u64(), 0x223B_6EFFu32)
+    mrl_put_pal_swatch(mut px, MRL_PAL_TIER_BASIC.to_u64(), 0x32E0_64FFu32)
+    mrl_put_pal_swatch(mut px, MRL_PAL_TIER_ADV.to_u64(), 0xF044_44FFu32)
+    mrl_put_pal_swatch(mut px, MRL_PAL_TIER_ELITE.to_u64(), 0x3B82_F6FFu32)
+    mrl_put_pal_swatch(mut px, MRL_PAL_TIER_ULT.to_u64(), 0xA855_F7FFu32)
+    mrl_put_pal_swatch(mut px, MRL_PAL_TIER_CREATIVE.to_u64(), 0xE040_FBFFu32)
+    mrl_put_pal_swatch(mut px, MRL_PAL_PORT_CYAN.to_u64(), 0x38BD_F8FFu32)
+    mrl_put_pal_swatch(mut px, MRL_PAL_ENERGY_GREEN.to_u64(), 0x4EFF_88FFu32)
+    mrl_put_pal_swatch(mut px, MRL_PAL_TX_WINDOW.to_u64(), 0x555E_6BFFu32)
+    let tid: u32 = marrow.GpuV2.texture_upload_rgba8(MRL_PAL_COUNT, 1u32, px, marrow.TEX_FLAG_NEAREST)
+    cache.palette_tex_id = tid
+    tid
+}
+
+priv fn mrl_finalize_register_textured(
     mut cache: MekRenderCache,
     mut stats: MekRenderStats,
     asset_hash: u64,
     quads: u32,
     flags: u32,
+    use_palette: bool,
 ) -> u32 needs { marrow.GpuV2 } {
     if quads == 0u32
         || cache.scratch_vb.verts.len() == 0u64
@@ -1232,10 +1427,28 @@ priv fn mrl_finalize_register_with_flags(
     cache.last_built_indices = cache.scratch_vb.index_count()
     cache.last_built_hash = mrl_hash_vb(cache.scratch_vb)
     if id != 0u32 {
+        let tid: u32 = if use_palette {
+            mrl_ensure_palette_tex(mut cache)
+        } else {
+            mrl_ensure_white_tex(mut cache)
+        }
+        if tid != 0u32 {
+            let _: bool = marrow.GpuV2.mesh_set_texture(id, tid)
+        }
         cache.registered_mesh_count += 1u32
         stats.meshes_registered += 1u32
     }
     id
+}
+
+priv fn mrl_finalize_register_with_flags(
+    mut cache: MekRenderCache,
+    mut stats: MekRenderStats,
+    asset_hash: u64,
+    quads: u32,
+    flags: u32,
+) -> u32 needs { marrow.GpuV2 } {
+    mrl_finalize_register_textured(mut cache, mut stats, asset_hash, quads, flags, false)
 }
 
 priv fn mrl_finalize_register(
@@ -1244,7 +1457,16 @@ priv fn mrl_finalize_register(
     asset_hash: u64,
     quads: u32,
 ) -> u32 needs { marrow.GpuV2 } {
-    mrl_finalize_register_with_flags(mut cache, mut stats, asset_hash, quads, 0u32)
+    mrl_finalize_register_textured(mut cache, mut stats, asset_hash, quads, 0u32, false)
+}
+
+priv fn mrl_finalize_register_palette(
+    mut cache: MekRenderCache,
+    mut stats: MekRenderStats,
+    asset_hash: u64,
+    quads: u32,
+) -> u32 needs { marrow.GpuV2 } {
+    mrl_finalize_register_textured(mut cache, mut stats, asset_hash, quads, 0u32, true)
 }
 
 priv fn mrl_tx_face_mode_get(packed: u16, dir: u8) -> u8 {
@@ -1369,15 +1591,24 @@ priv fn mrl_ensure_energy_cube_frame(
     }
     mesh.Vertex32Builder.clear(mut cache.scratch_vb)
     let disabled: [world_pool.PortMode; 6] = [.Disabled; 6]
+    let corner_uv: mesh.SpriteUv = mrl_tier_pal_uv(tu)
+    let ec_uvs: MekEnergyCubeUvs = MekEnergyCubeUvs {
+        frame: mrl_pal_uv(MRL_PAL_DARK_STEEL),
+        corner: corner_uv,
+        port: mrl_pal_uv(MRL_PAL_GUNMETAL),
+        port_led: mrl_pal_uv(MRL_PAL_PORT_CYAN),
+        led: corner_uv,
+        core: mrl_pal_uv(MRL_PAL_ENERGY_GREEN),
+    }
     let q: u32 = mek_emit_energy_cube_mesh_v32(
         mut cache.scratch_vb,
         tier,
         disabled,
         0.0f32,
-        MekEnergyCubeUvs.full(),
+        ec_uvs,
     )
     cache.last_energy_cube_quads[ti] = q
-    let id: u32 = mrl_finalize_register(mut cache, mut stats, mrl_asset_hash(mrl_energy_cube_path(tu)), q)
+    let id: u32 = mrl_finalize_register_palette(mut cache, mut stats, mrl_asset_hash(mrl_energy_cube_path(tu)), q)
     cache.energy_cube_frame_ids[ti] = id
     id
 }
@@ -1473,15 +1704,30 @@ priv fn mrl_ensure_tx_mesh(
     }
     mesh.Vertex32Builder.clear(mut cache.scratch_vb)
     let neutral: [u8; 6] = [TX_FACE_NORMAL; 6]
+    let stripe_uv: mesh.SpriteUv = if variant == MEK_TX_VARIANT_RESTRICTIVE {
+        mrl_pal_uv(MRL_PAL_GUNMETAL)
+    } else if variant == MEK_TX_VARIANT_DIVERSION {
+        mrl_pal_uv(MRL_PAL_TIER_ADV)
+    } else {
+        mrl_tier_pal_uv(variant % TX_TIER_COUNT)
+    }
+    let tx_uvs: MekTransmitterUvs = MekTransmitterUvs {
+        center: mrl_pal_uv(MRL_PAL_DARK_STEEL),
+        side: mrl_pal_uv(MRL_PAL_STEEL),
+        cap: mrl_pal_uv(MRL_PAL_GUNMETAL),
+        collar: mrl_pal_uv(MRL_PAL_GUNMETAL),
+        stripe: stripe_uv,
+        window: mrl_pal_uv(MRL_PAL_TX_WINDOW),
+    }
     let q: u32 = mek_emit_transmitter_mesh_v32(
         mut cache.scratch_vb,
         kind,
         tier,
         mask,
         neutral,
-        MekTransmitterUvs.full(),
+        tx_uvs,
     )
-    let id: u32 = mrl_finalize_register(mut cache, mut stats, mrl_tx_asset_hash(variant, mask), q)
+    let id: u32 = mrl_finalize_register_palette(mut cache, mut stats, mrl_tx_asset_hash(variant, mask), q)
     cache.tx_mesh_ids[slot] = id
     id
 }
@@ -1593,8 +1839,16 @@ priv fn mrl_ensure_wind_base(mut cache: MekRenderCache, mut stats: MekRenderStat
         return cache.wind_gen_base_id
     }
     mesh.Vertex32Builder.clear(mut cache.scratch_vb)
-    let q: u32 = mek_emit_wind_gen_base_v32(mut cache.scratch_vb, mesh.SpriteUv.full())
-    let id: u32 = mrl_finalize_register(mut cache, mut stats, mrl_asset_hash("mekanismgenerators:block/wind_generator"), q)
+    let q: u32 = mrl_emit_wind_gen_base_colored_v32(
+        mut cache.scratch_vb,
+        mrl_pal_uv(MRL_PAL_TURBINE_CASING),
+        mrl_pal_uv(MRL_PAL_DARK_STEEL),
+        mrl_pal_uv(MRL_PAL_GUNMETAL),
+        mrl_pal_uv(MRL_PAL_STEEL),
+        mrl_pal_uv(MRL_PAL_OSMIUM),
+        mrl_pal_uv(MRL_PAL_PORT_CYAN),
+    )
+    let id: u32 = mrl_finalize_register_palette(mut cache, mut stats, mrl_asset_hash("mekanismgenerators:block/wind_generator"), q)
     cache.wind_gen_base_id = id
     id
 }
@@ -1605,8 +1859,13 @@ priv fn mrl_ensure_wind_rotor(mut cache: MekRenderCache, mut stats: MekRenderSta
         return cache.wind_gen_rotor_id
     }
     mesh.Vertex32Builder.clear(mut cache.scratch_vb)
-    let q: u32 = mek_emit_wind_gen_rotor_v32(mut cache.scratch_vb, mesh.SpriteUv.full())
-    let id: u32 = mrl_finalize_register(mut cache, mut stats, mrl_asset_hash("mekanismgenerators:block/wind_generator_rotor"), q)
+    let q: u32 = mrl_emit_wind_gen_rotor_colored_v32(
+        mut cache.scratch_vb,
+        mrl_pal_uv(MRL_PAL_GUNMETAL),
+        mrl_pal_uv(MRL_PAL_TIN_BLADE),
+        mrl_pal_uv(MRL_PAL_OSMIUM),
+    )
+    let id: u32 = mrl_finalize_register_palette(mut cache, mut stats, mrl_asset_hash("mekanismgenerators:block/wind_generator_rotor"), q)
     cache.wind_gen_rotor_id = id
     id
 }
@@ -1617,8 +1876,13 @@ priv fn mrl_ensure_solar_gen(mut cache: MekRenderCache, mut stats: MekRenderStat
         return cache.solar_gen_id
     }
     mesh.Vertex32Builder.clear(mut cache.scratch_vb)
-    let q: u32 = mek_emit_solar_gen_v32(mut cache.scratch_vb, mesh.SpriteUv.full())
-    let id: u32 = mrl_finalize_register(mut cache, mut stats, mrl_asset_hash("mekanismgenerators:block/solar_generator"), q)
+    let q: u32 = mrl_emit_solar_gen_colored_v32(
+        mut cache.scratch_vb,
+        mrl_pal_uv(MRL_PAL_TURBINE_CASING),
+        mrl_pal_uv(MRL_PAL_STEEL),
+        mrl_pal_uv(MRL_PAL_SOLAR_CELL),
+    )
+    let id: u32 = mrl_finalize_register_palette(mut cache, mut stats, mrl_asset_hash("mekanismgenerators:block/solar_generator"), q)
     cache.solar_gen_id = id
     id
 }
@@ -1629,8 +1893,14 @@ priv fn mrl_ensure_adv_solar_gen(mut cache: MekRenderCache, mut stats: MekRender
         return cache.adv_solar_gen_id
     }
     mesh.Vertex32Builder.clear(mut cache.scratch_vb)
-    let q: u32 = mek_emit_adv_solar_gen_v32(mut cache.scratch_vb, mesh.SpriteUv.full())
-    let id: u32 = mrl_finalize_register(mut cache, mut stats, mrl_asset_hash("mekanismgenerators:block/advanced_solar_generator"), q)
+    let q: u32 = mrl_emit_adv_solar_gen_colored_v32(
+        mut cache.scratch_vb,
+        mrl_pal_uv(MRL_PAL_TURBINE_CASING),
+        mrl_pal_uv(MRL_PAL_STEEL),
+        mrl_pal_uv(MRL_PAL_GUNMETAL),
+        mrl_pal_uv(MRL_PAL_SOLAR_CELL),
+    )
+    let id: u32 = mrl_finalize_register_palette(mut cache, mut stats, mrl_asset_hash("mekanismgenerators:block/advanced_solar_generator"), q)
     cache.adv_solar_gen_id = id
     id
 }
@@ -1689,8 +1959,14 @@ priv fn mrl_ensure_digital_miner(mut cache: MekRenderCache, mut stats: MekRender
         return cache.digital_miner_id
     }
     mesh.Vertex32Builder.clear(mut cache.scratch_vb)
-    let q: u32 = mek_emit_digital_miner_v32(mut cache.scratch_vb, mesh.SpriteUv.full())
-    let id: u32 = mrl_finalize_register(mut cache, mut stats, mrl_asset_hash("mekanism:block/digital_miner"), q)
+    let q: u32 = mrl_emit_digital_miner_colored_v32(
+        mut cache.scratch_vb,
+        mrl_pal_uv(MRL_PAL_DARK_STEEL),
+        mrl_pal_uv(MRL_PAL_GUNMETAL),
+        mrl_pal_uv(MRL_PAL_STEEL),
+        mrl_pal_uv(MRL_PAL_PORT_CYAN),
+    )
+    let id: u32 = mrl_finalize_register_palette(mut cache, mut stats, mrl_asset_hash("mekanism:block/digital_miner"), q)
     cache.digital_miner_id = id
     id
 }
@@ -1910,7 +2186,7 @@ priv fn mrl_submit_robits(
                     bx, by, bz,
                     1.0f32, 1.0f32, 1.0f32,
                     q_yaw,
-                    mek_pack_rgba_le(MRL_COLOR_WHITE),
+                    mek_pack_rgba_le(MRL_COLOR_ROBIT_BODY),
                     MRL_LIGHT_DEFAULT,
                     skin,
                     0u16,
