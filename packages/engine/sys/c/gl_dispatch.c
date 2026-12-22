@@ -239,7 +239,7 @@ _Static_assert(
 #define GL_MAX_DRAW_BUFFERS 0x8824u
 
 #define MSYS_GL_TEX_UNITS 16
-#define MSYS_GL_UBO_SLOTS 8
+#define MSYS_GL_UBO_SLOTS 16
 #define MSYS_GL_MAX_DRAW_BUFFERS 8
 #define MSYS_GL_STATE_DRAW_BUFFERS 16
 #define MSYS_GL_STATE_STACK 4
@@ -454,6 +454,7 @@ typedef struct MsysGlProcs {
     int is_gles;
     int alpha_test_supported;
     int indexed_blend_eq_supported;
+    int indexed_blend_func_supported;
     int indexed_scissor_supported;
     int indexed_color_mask_supported;
     int mrt_fbo_created;
@@ -507,8 +508,8 @@ typedef struct MsysGlState {
     uint16_t tex2d_array_dirty_mask;
     uint16_t sampler_saved_mask;
     uint16_t sampler_dirty_mask;
-    uint8_t ubo_saved_mask;
-    uint8_t ubo_dirty_mask;
+    uint16_t ubo_saved_mask;
+    uint16_t ubo_dirty_mask;
     uint8_t is_minimal;
     uint8_t baseline_pending;
     GLint active_texture;
@@ -613,8 +614,8 @@ _Static_assert(
     "MsysGlCache.tex2d_valid_mask requires 16 texture units"
 );
 _Static_assert(
-    MSYS_GL_UBO_SLOTS == 8,
-    "MsysGlState.ubo_dirty_mask requires 8 UBO slots"
+    MSYS_GL_UBO_SLOTS == 16,
+    "MsysGlState.ubo_dirty_mask requires 16 UBO slots"
 );
 
 #define MSYS_GLC_PROGRAM (1ull << 0)
@@ -877,6 +878,12 @@ static int msys_should_save_indexed(uint64_t sbit, int force_indexed) {
         return 1;
     }
     return 0;
+}
+
+static int msys_has_indexed_blend_func(void) {
+    return g_gl.indexed_blend_func_supported != 0 &&
+           g_gl.GetIntegeri_v != NULL &&
+           g_gl.BlendFuncSeparatei != NULL;
 }
 
 static int msys_has_indexed_blend_eq(void) {
@@ -1215,7 +1222,7 @@ static void msys_state_save_slot_ex(uint64_t sbit, int force_indexed) {
                 st->blend_src_a = (GLint)g_gl_cache.blend_src_alpha;
                 st->blend_dst_a = (GLint)g_gl_cache.blend_dst_alpha;
                 st->blend_func_indexed = 0u;
-            } else if (g_gl.GetIntegeri_v && g_gl.BlendFuncSeparatei &&
+            } else if (msys_has_indexed_blend_func() &&
                        msys_should_save_indexed(MSYS_GLS_BLEND_FUNC, force_indexed)) {
                 int cnt = g_gl.draw_buffer_count;
                 if (cnt > MSYS_GL_MAX_DRAW_BUFFERS) cnt = MSYS_GL_MAX_DRAW_BUFFERS;
@@ -1242,7 +1249,8 @@ static void msys_state_save_slot_ex(uint64_t sbit, int force_indexed) {
                 st->blend_dst_rgb = st->blend_dst_rgb_i[0];
                 st->blend_src_a = st->blend_src_a_i[0];
                 st->blend_dst_a = st->blend_dst_a_i[0];
-                if (active && all_eq &&
+                int covers_all_hw = (g_gl.hw_draw_buffer_count > 0 && g_gl.hw_draw_buffer_count <= cnt);
+                if (active && all_eq && covers_all_hw &&
                     st->blend_src_rgb >= 0 && st->blend_dst_rgb >= 0 &&
                     st->blend_src_a >= 0 && st->blend_dst_a >= 0) {
                     g_gl_cache.blend_src = (GLenum)st->blend_src_rgb;
@@ -1431,7 +1439,7 @@ static void msys_state_save_slot(uint64_t sbit) {
 static void msys_state_save_ubo_slot(uint32_t binding) {
     if (g_state_depth <= 0 || g_state_overflow > 0 || !g_gl.ready || binding >= (uint32_t)MSYS_GL_UBO_SLOTS) return;
     MsysGlState *st = msys_state_at(g_state_depth - 1);
-    uint8_t bit = (uint8_t)(1u << binding);
+    uint16_t bit = (uint16_t)(1u << binding);
     if ((st->ubo_saved_mask & bit) != 0u) return;
     st->ubo_buf[binding] = 0;
     st->ubo_start[binding] = 0;
@@ -1443,7 +1451,7 @@ static void msys_state_save_ubo_slot(uint32_t binding) {
             g_gl.GetInteger64i_v(GL_UNIFORM_BUFFER_SIZE, (GLuint)binding, &st->ubo_size[binding]);
         }
     }
-    st->ubo_saved_mask = (uint8_t)(st->ubo_saved_mask | bit);
+    st->ubo_saved_mask = (uint16_t)(st->ubo_saved_mask | bit);
 }
 
 static void msys_cache_use_program(GLuint prog) {
@@ -2115,12 +2123,23 @@ static void msys_cache_blend_func_separate(
 ) {
     if (!g_gl.ready) return;
     int use_sep = (g_gl.BlendFuncSeparate != NULL);
-    if (!use_sep && !(allow_legacy_fallback && g_gl.BlendFunc != NULL &&
-                      src_rgb == src_alpha && dst_rgb == dst_alpha)) {
+    int can_global = use_sep || (allow_legacy_fallback && g_gl.BlendFunc != NULL &&
+                                 src_rgb == src_alpha && dst_rgb == dst_alpha);
+    int can_idx = msys_has_indexed_blend_func();
+    if (!can_global && !can_idx) {
         return;
     }
     int active = msys_cache_active();
-    if (g_state_depth > 0) msys_state_save_slot(MSYS_GLS_BLEND_FUNC);
+    int tracked = (g_state_depth > 0 && g_state_overflow == 0);
+    int had_saved = 0;
+    if (tracked) {
+        const MsysGlState *pre = msys_state_at(g_state_depth - 1);
+        had_saved = (pre->saved_mask & MSYS_GLS_BLEND_FUNC) != 0ull ? 1 : 0;
+        /* Force an indexed blend-factor snapshot on the first scoped touch
+         * before checking the scalar cache so distinct per-buffer factors
+         * survive even before an MRT framebuffer is created. */
+        msys_state_save_slot_ex(MSYS_GLS_BLEND_FUNC, can_idx ? 1 : 0);
+    }
     if (active &&
         (g_gl_cache.valid_mask & MSYS_GLC_BLEND_FUNC) != 0u &&
         g_gl_cache.blend_src == src_rgb &&
@@ -2130,6 +2149,36 @@ static void msys_cache_blend_func_separate(
         g_gl_cache.calls_saved++;
         return;
     }
+    if (tracked && can_idx) {
+        const MsysGlState *st = msys_state_at(g_state_depth - 1);
+        int cnt = st->draw_buffer_count;
+        if (cnt > MSYS_GL_MAX_DRAW_BUFFERS) cnt = MSYS_GL_MAX_DRAW_BUFFERS;
+        int covers_all_hw = (g_gl.hw_draw_buffer_count > 0 && g_gl.hw_draw_buffer_count <= cnt);
+        if (st->blend_func_indexed && cnt > 1 && !covers_all_hw) {
+            int changed_any = 0;
+            for (int bi = 0; bi < cnt; bi++) {
+                if (!had_saved &&
+                    st->blend_src_rgb_i[bi] >= 0 && st->blend_dst_rgb_i[bi] >= 0 &&
+                    st->blend_src_a_i[bi] >= 0 && st->blend_dst_a_i[bi] >= 0 &&
+                    (GLenum)st->blend_src_rgb_i[bi] == src_rgb &&
+                    (GLenum)st->blend_dst_rgb_i[bi] == dst_rgb &&
+                    (GLenum)st->blend_src_a_i[bi] == src_alpha &&
+                    (GLenum)st->blend_dst_a_i[bi] == dst_alpha) {
+                    continue;
+                }
+                g_gl.BlendFuncSeparatei((GLuint)bi, src_rgb, dst_rgb, src_alpha, dst_alpha);
+                g_gl_cache.calls_issued++;
+                changed_any = 1;
+            }
+            g_gl_cache.valid_mask &= ~MSYS_GLC_BLEND_FUNC;
+            if (changed_any) {
+                g_gl.indexed_dirty_mask |= MSYS_GLS_BLEND_FUNC;
+                msys_state_mark_dirty(MSYS_GLS_BLEND_FUNC);
+            }
+            return;
+        }
+    }
+    if (!can_global) return;
     if (use_sep) {
         g_gl.BlendFuncSeparate(src_rgb, dst_rgb, src_alpha, dst_alpha);
     } else {
@@ -2777,11 +2826,14 @@ int32_t msys_gl_init(uint64_t loader_fn) {
     LOAD_GL(ClientWaitSync);
     LOAD_GL(DeleteSync);
 
+    void (MSYS_GLAPI *blend_func_sep_i_arb)(GLuint, GLenum, GLenum, GLenum, GLenum) = NULL;
     void (MSYS_GLAPI *blend_eq_i_arb)(GLuint, GLenum) = NULL;
     void (MSYS_GLAPI *blend_eq_sep_i_arb)(GLuint, GLenum, GLenum) = NULL;
     {
+        void *sym_fsi = msys_resolve_proc("glBlendFuncSeparateiARB", user_loader, glfw_loader, gl_mod);
         void *sym_i = msys_resolve_proc("glBlendEquationiARB", user_loader, glfw_loader, gl_mod);
         void *sym_si = msys_resolve_proc("glBlendEquationSeparateiARB", user_loader, glfw_loader, gl_mod);
+        memcpy(&blend_func_sep_i_arb, &sym_fsi, sizeof(blend_func_sep_i_arb));
         memcpy(&blend_eq_i_arb, &sym_i, sizeof(blend_eq_i_arb));
         memcpy(&blend_eq_sep_i_arb, &sym_si, sizeof(blend_eq_sep_i_arb));
     }
@@ -2845,32 +2897,42 @@ int32_t msys_gl_init(uint64_t loader_fn) {
     }
 
     {
-        // Gate indexed blend equations on desktop GL 4.0+ or GL_ARB_draw_buffers_blend
+        // Gate indexed blend factors and equations on desktop GL 4.0+ or GL_ARB_draw_buffers_blend
         // so non-null GLX dispatch stubs on older contexts fall back to the global path.
         int is_gles = (strncmp(ver_str, "OpenGL ES", 9u) == 0) ? 1 : 0;
         next.is_gles = is_gles;
         int has_core_40 = (!is_gles && next.gl_major >= 4) ? 1 : 0;
         int has_arb_dbb = msys_gl_has_extension(&next, "GL_ARB_draw_buffers_blend");
         if (has_core_40) {
+            if (!next.BlendFuncSeparatei && has_arb_dbb) {
+                next.BlendFuncSeparatei = blend_func_sep_i_arb;
+            }
             if (!next.BlendEquationSeparatei && has_arb_dbb) {
                 next.BlendEquationSeparatei = blend_eq_sep_i_arb;
             }
             if (!next.BlendEquationi && has_arb_dbb) {
                 next.BlendEquationi = blend_eq_i_arb;
             }
+            next.indexed_blend_func_supported =
+                (next.GetIntegeri_v != NULL && next.BlendFuncSeparatei != NULL) ? 1 : 0;
             next.indexed_blend_eq_supported =
                 (next.GetIntegeri_v != NULL &&
                  (next.BlendEquationSeparatei != NULL || next.BlendEquationi != NULL)) ? 1 : 0;
         } else if (has_arb_dbb) {
             // Prefer ARB entry points below GL 4.0; never trust un-suffixed core 4.0 stubs.
+            next.BlendFuncSeparatei = blend_func_sep_i_arb;
             next.BlendEquationSeparatei = blend_eq_sep_i_arb;
             next.BlendEquationi = blend_eq_i_arb;
+            next.indexed_blend_func_supported =
+                (next.GetIntegeri_v != NULL && next.BlendFuncSeparatei != NULL) ? 1 : 0;
             next.indexed_blend_eq_supported =
                 (next.GetIntegeri_v != NULL &&
                  (next.BlendEquationSeparatei != NULL || next.BlendEquationi != NULL)) ? 1 : 0;
         } else {
+            next.BlendFuncSeparatei = NULL;
             next.BlendEquationSeparatei = NULL;
             next.BlendEquationi = NULL;
+            next.indexed_blend_func_supported = 0;
             next.indexed_blend_eq_supported = 0;
         }
 
@@ -3129,7 +3191,7 @@ void msys_gl_restore_state(void) {
         }
         if (st->ubo_dirty_mask != 0u && g_gl.BindBufferBase) {
             for (GLuint idx = 0u; idx < (GLuint)MSYS_GL_UBO_SLOTS; idx++) {
-                if ((st->ubo_dirty_mask & (uint8_t)(1u << idx)) == 0u) continue;
+                if ((st->ubo_dirty_mask & (uint16_t)(1u << idx)) == 0u) continue;
                 GLuint ubuf = msys_u32_id(st->ubo_buf[idx]);
                 if (ubuf != 0u && st->ubo_start[idx] >= 0 && st->ubo_size[idx] > 0 && g_gl.BindBufferRange) {
                     g_gl.BindBufferRange(
@@ -3334,7 +3396,7 @@ void msys_gl_restore_state(void) {
         }
         if ((dirty & MSYS_GLS_BLEND_FUNC) != 0u) {
             int used_indexed = 0;
-            if (st->blend_func_indexed && g_gl.BlendFuncSeparatei && st->draw_buffer_count > 1) {
+            if (st->blend_func_indexed && msys_has_indexed_blend_func() && st->draw_buffer_count > 1) {
                 int cnt = st->draw_buffer_count;
                 if (cnt > MSYS_GL_MAX_DRAW_BUFFERS) cnt = MSYS_GL_MAX_DRAW_BUFFERS;
                 int all_eq = 1;
@@ -3347,7 +3409,12 @@ void msys_gl_restore_state(void) {
                         break;
                     }
                 }
-                if (!all_eq) {
+                int covers_all_hw = (g_gl.hw_draw_buffer_count > 0 && g_gl.hw_draw_buffer_count <= cnt);
+                int has_global = (g_gl.BlendFuncSeparate != NULL) ||
+                    (g_gl.BlendFunc != NULL &&
+                     st->blend_src_rgb == st->blend_src_a &&
+                     st->blend_dst_rgb == st->blend_dst_a);
+                if (!all_eq || !covers_all_hw || !has_global) {
                     for (int bi = 0; bi < cnt; bi++) {
                         if (st->blend_src_rgb_i[bi] >= 0 && st->blend_dst_rgb_i[bi] >= 0 &&
                             st->blend_src_a_i[bi] >= 0 && st->blend_dst_a_i[bi] >= 0) {
@@ -4219,6 +4286,8 @@ void msys_gl_uniform_mat4fv(int32_t loc, const float *vals, size_t count) {
     g_gl.UniformMatrix4fv((GLint)loc, n, GL_FALSE, vals);
 }
 
+void msys_gl_delete_buffer(uint32_t buf);
+
 uint32_t msys_gl_create_buffer(uint64_t size, uint32_t usage) {
     if (!g_gl.ready || size == 0u || size > (uint64_t)PTRDIFF_MAX) return 0;
     if (!g_gl.BindBuffer || !g_gl.BufferData) return 0;
@@ -4229,9 +4298,16 @@ uint32_t msys_gl_create_buffer(uint64_t size, uint32_t usage) {
     GLuint prev = msys_cache_peek_u32(
         MSYS_GLC_ARRAY_BUF, GL_ARRAY_BUFFER_BINDING, &g_gl_cache.array_buf
     );
+    msys_drain_errors();
     if (buf != prev) g_gl.BindBuffer(GL_ARRAY_BUFFER, buf);
     g_gl.BufferData(GL_ARRAY_BUFFER, (GLsizeiptr)size, NULL, gl_usage);
+    GLenum alloc_err = msys_gl_take_error();
     if (buf != prev) g_gl.BindBuffer(GL_ARRAY_BUFFER, prev);
+    if (alloc_err != GL_NO_ERROR) {
+        msys_gl_delete_buffer(buf);
+        msys_drain_errors();
+        return 0;
+    }
     if (gl_usage == GL_STREAM_DRAW) {
         msys_stream_buf_track(buf, (GLsizeiptr)size);
     } else {
@@ -4390,7 +4466,7 @@ void msys_gl_bind_ubo_base(uint32_t binding, uint32_t buf, uint64_t off, uint64_
             msys_state_mark_dirty(MSYS_GLS_UBO_GENERIC);
             if (g_state_overflow == 0 && binding < (uint32_t)MSYS_GL_UBO_SLOTS) {
                 MsysGlState *st = msys_state_at(g_state_depth - 1);
-                st->ubo_dirty_mask = (uint8_t)(st->ubo_dirty_mask | (uint8_t)(1u << binding));
+                st->ubo_dirty_mask = (uint16_t)(st->ubo_dirty_mask | (uint16_t)(1u << binding));
             }
         }
         g_gl.BindBufferRange(GL_UNIFORM_BUFFER, binding, buf, (GLintptr)off, (GLsizeiptr)size);
@@ -4405,7 +4481,7 @@ void msys_gl_bind_ubo_base(uint32_t binding, uint32_t buf, uint64_t off, uint64_
             msys_state_mark_dirty(MSYS_GLS_UBO_GENERIC);
             if (g_state_overflow == 0 && binding < (uint32_t)MSYS_GL_UBO_SLOTS) {
                 MsysGlState *st = msys_state_at(g_state_depth - 1);
-                st->ubo_dirty_mask = (uint8_t)(st->ubo_dirty_mask | (uint8_t)(1u << binding));
+                st->ubo_dirty_mask = (uint16_t)(st->ubo_dirty_mask | (uint16_t)(1u << binding));
             }
         }
         g_gl.BindBufferBase(GL_UNIFORM_BUFFER, binding, buf);

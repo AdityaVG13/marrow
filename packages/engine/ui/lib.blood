@@ -835,6 +835,8 @@ pub struct UiContext {
     priv layer_tooltip_48: std.bytes.Bytes
     priv layer_counts: [u32; 5]
     priv layer_stack: [u8; 16]
+    priv layer_gens: [u64; 16]
+    priv layer_next_gen: u64
     priv layer_clip_floor: [u8; 16]
     priv layer_clip_saved: [u8; 16]
     priv layer_clip_depth_saved: [u8; 16]
@@ -853,6 +855,8 @@ pub struct UiContext {
     priv clip_empty_depth: u16
     priv current_clip: u8
     priv clip_rects_48: Vec<marrow.Rect>
+    priv clip_gens_48: Vec<u64>
+    priv clip_next_gen: u64
     priv clip_frame_gen: u64
     priv pending_clicks: Set<str>
     priv pending_sliders: Map<str, f32>
@@ -890,9 +894,13 @@ pub fn UiContext.new() -> UiContext {
         h: 0.0f32
     }
     let lstack: [u8; 16] = [LAYER_BASE; 16]
+    let lgens: [u64; 16] = [0u64; 16]
+    lgens[0u64] = 1u64
     let lfloor: [u8; 16] = [1u8; 16]
     let clip_rects_48: Vec<marrow.Rect> = Vec.with_capacity<marrow.Rect>(CLIP_STACK_48_INIT_CAP)
     clip_rects_48.push(default_clip)
+    let clip_gens_48: Vec<u64> = Vec.with_capacity<u64>(CLIP_STACK_48_INIT_CAP)
+    clip_gens_48.push(1u64)
     UiContext {
         width: 0i32
         height: 0i32
@@ -1026,6 +1034,8 @@ pub fn UiContext.new() -> UiContext {
         layer_tooltip_48: std.bytes.Bytes.with_capacity(LAYER_AUX_48_INIT_BYTES)
         layer_counts: [0u32; 5]
         layer_stack: lstack
+        layer_gens: lgens
+        layer_next_gen: 2u64
         layer_clip_floor: lfloor
         layer_clip_saved: [0u8; 16]
         layer_clip_depth_saved: [1u8; 16]
@@ -1044,6 +1054,8 @@ pub fn UiContext.new() -> UiContext {
         clip_empty_depth: 0u16
         current_clip: 0u8
         clip_rects_48: move clip_rects_48
+        clip_gens_48: move clip_gens_48
+        clip_next_gen: 2u64
         clip_frame_gen: 0u64
         pending_clicks: Set.new<str>()
         pending_sliders: Map.new<str, f32>()
@@ -2619,6 +2631,8 @@ pub fn begin_frame(
         li += 1u64
     }
     ctx.layer_stack[0u64] = LAYER_BASE
+    ctx.layer_gens[0u64] = 1u64
+    ctx.layer_next_gen = 2u64
     ctx.layer_clip_floor[0u64] = 1u8
     ctx.layer_clip_saved[0u64] = 0u8
     ctx.layer_clip_depth_saved[0u64] = 1u8
@@ -2672,6 +2686,9 @@ pub fn begin_frame(
     ctx.current_clip = 0u8
     ctx.clip_rects_48.clear()
     ctx.clip_rects_48.push(root_clip)
+    ctx.clip_gens_48.clear()
+    ctx.clip_gens_48.push(1u64)
+    ctx.clip_next_gen = 2u64
     ctx.clip_frame_gen = if ctx.clip_frame_gen == std.u64.MAX { 1u64 } else { ctx.clip_frame_gen + 1u64 }
 }
 
@@ -3332,6 +3349,7 @@ pub fn push_layer(mut ctx: UiContext, layer: u8) {
         return
     }
     ctx.layer_stack[d] = clamped
+    ctx.layer_gens[d] = alloc_layer_gen(mut ctx)
     ctx.layer_clip_saved[d] = ctx.current_clip
     ctx.layer_clip_depth_saved[d] = ctx.clip_depth
     ctx.layer_clip_overflow_saved[d] = ctx.clip_overflow
@@ -3343,7 +3361,7 @@ pub fn push_layer(mut ctx: UiContext, layer: u8) {
             ctx.clip_stack[ctx.clip_depth.to_u64()] = 0u8
             ctx.clip_depth += 1u8
         }
-        ctx.clip_rects_48.push(ctx.clips[0u64])
+        push_clip_rect_48(mut ctx, ctx.clips[0u64])
         ctx.current_clip = 0u8
         ctx.clip_empty_depth = 0u16
     } else if ctx.clip_empty_depth > ctx.clip_depth.to_u16() {
@@ -3355,9 +3373,33 @@ pub fn push_layer(mut ctx: UiContext, layer: u8) {
     ctx.current_layer = clamped
 }
 
+priv fn alloc_layer_gen(mut ctx: UiContext) -> u64 {
+    let g: u64 = ctx.layer_next_gen
+    ctx.layer_next_gen = if g == std.u64.MAX { 1u64 } else { g + 1u64 }
+    g
+}
+
+priv fn alloc_clip_gen(mut ctx: UiContext) -> u64 {
+    let g: u64 = ctx.clip_next_gen
+    ctx.clip_next_gen = if g == std.u64.MAX { 1u64 } else { g + 1u64 }
+    g
+}
+
+priv fn push_clip_rect_48(mut ctx: UiContext, r: marrow.Rect) {
+    let g: u64 = alloc_clip_gen(mut ctx)
+    ctx.clip_rects_48.push(r)
+    ctx.clip_gens_48.push(g)
+}
+
 priv fn pop_last_clip_rect_48(mut ctx: UiContext) {
     let _ = try {
         let _r: marrow.Rect = ctx.clip_rects_48.pop()?
+        true
+    } catch {
+        std.NotFound { .. } => false,
+    }
+    let _ = try {
+        let _g: u64 = ctx.clip_gens_48.pop()?
         true
     } catch {
         std.NotFound { .. } => false,
@@ -3435,6 +3477,7 @@ priv fn finalize_deferred_layers(mut ctx: UiContext) {
     let saved_layer: u8 = ctx.current_layer
     let top_idx: u64 = MAX_LAYER_DEPTH - 1u64
     let saved_top_layer: u8 = ctx.layer_stack[top_idx]
+    let saved_top_lgen: u64 = ctx.layer_gens[top_idx]
     let saved_top_floor: u8 = ctx.layer_clip_floor[top_idx]
     let saved_top_clip: u8 = ctx.layer_clip_saved[top_idx]
     let saved_top_cdepth: u8 = ctx.layer_clip_depth_saved[top_idx]
@@ -3457,6 +3500,7 @@ priv fn finalize_deferred_layers(mut ctx: UiContext) {
     }
     if stack_full {
         ctx.layer_stack[top_idx] = saved_top_layer
+        ctx.layer_gens[top_idx] = saved_top_lgen
         ctx.layer_clip_floor[top_idx] = saved_top_floor
         ctx.layer_clip_saved[top_idx] = saved_top_clip
         ctx.layer_clip_depth_saved[top_idx] = saved_top_cdepth
@@ -3509,14 +3553,14 @@ pub fn push_clip(mut ctx: UiContext, r: marrow.Rect) -> u8 {
     if ctx.clip_depth.to_u64() >= MAX_CLIP_STACK {
         if ctx.clip_overflow < 60000u16 {
             ctx.clip_overflow += 1u16
-            ctx.clip_rects_48.push(clipped)
+            push_clip_rect_48(mut ctx, clipped)
         }
         if is_empty && ctx.clip_empty_depth == 0u16 {
             ctx.clip_empty_depth = ctx.clip_depth.to_u16() + ctx.clip_overflow
         }
         return ctx.current_clip
     }
-    ctx.clip_rects_48.push(clipped)
+    push_clip_rect_48(mut ctx, clipped)
     let next_idx: u8 = if ctx.clip_count.to_u64() < MAX_CLIPS {
         let idx: u8 = ctx.clip_count
         ctx.clips[idx.to_u64()] = clipped
@@ -3568,11 +3612,13 @@ pub struct ClipScope {
     priv frame_gen: u64
     priv layer_depth: u8
     priv layer_overflow: u16
+    priv layer_gen: u64
     priv current_clip: u8
     priv clip_depth: u8
     priv clip_overflow: u16
     priv clip_empty_depth: u16
     priv clip_48_len: u64
+    priv clip_gen: u64
     priv clip_floor: u8
     priv clip_48_floor: u64
 }
@@ -3585,11 +3631,13 @@ pub fn ClipScope.none() -> ClipScope {
         frame_gen: 0u64
         layer_depth: 0u8
         layer_overflow: 0u16
+        layer_gen: 0u64
         current_clip: 0u8
         clip_depth: 0u8
         clip_overflow: 0u16
         clip_empty_depth: 0u16
         clip_48_len: 0u64
+        clip_gen: 0u64
         clip_floor: 0u8
         clip_48_floor: 0u64
     }
@@ -3603,16 +3651,27 @@ pub fn save_clip_scope(mut ctx: UiContext) -> ClipScope {
     if ctx.layer_depth == 0u8 || ctx.layer_depth.to_u64() > MAX_LAYER_DEPTH {
         return ClipScope.none()
     }
+    let c_len: u64 = ctx.clip_rects_48.len()
+    if c_len == 0u64 || c_len > ctx.clip_gens_48.len() {
+        return ClipScope.none()
+    }
+    let c_gen: u64 = ctx.clip_gens_48[c_len - 1u64]
     let top: u64 = (ctx.layer_depth - 1u8).to_u64()
+    let l_gen: u64 = ctx.layer_gens[top]
+    if c_gen == 0u64 || l_gen == 0u64 {
+        return ClipScope.none()
+    }
     let scope: ClipScope = ClipScope {
         frame_gen: ctx.clip_frame_gen
         layer_depth: ctx.layer_depth
         layer_overflow: ctx.layer_overflow
+        layer_gen: l_gen
         current_clip: ctx.current_clip
         clip_depth: ctx.clip_depth
         clip_overflow: ctx.clip_overflow
         clip_empty_depth: ctx.clip_empty_depth
-        clip_48_len: ctx.clip_rects_48.len()
+        clip_48_len: c_len
+        clip_gen: c_gen
         clip_floor: ctx.layer_clip_floor[top]
         clip_48_floor: ctx.layer_clip_48_floor[top]
     }
@@ -3621,7 +3680,7 @@ pub fn save_clip_scope(mut ctx: UiContext) -> ClipScope {
         ctx.clip_empty_depth = ctx.clip_depth.to_u16()
     }
     ctx.layer_clip_floor[top] = ctx.clip_depth
-    ctx.layer_clip_48_floor[top] = ctx.clip_rects_48.len()
+    ctx.layer_clip_48_floor[top] = c_len
     scope
 }
 
@@ -3633,6 +3692,11 @@ pub fn save_clip_scope(mut ctx: UiContext) -> ClipScope {
 pub fn restore_clip_scope(mut ctx: UiContext, scope: ClipScope) {
     if scope.layer_depth == 0u8
         || scope.layer_depth.to_u64() > MAX_LAYER_DEPTH
+        || scope.clip_depth == 0u8
+        || scope.clip_depth.to_u64() > MAX_CLIP_STACK
+        || scope.clip_48_len == 0u64
+        || scope.clip_gen == 0u64
+        || scope.layer_gen == 0u64
         || ctx.clip_frame_gen != scope.frame_gen
         || ctx.layer_depth < scope.layer_depth
         || scope.current_clip >= ctx.clip_count
@@ -3640,6 +3704,19 @@ pub fn restore_clip_scope(mut ctx: UiContext, scope: ClipScope) {
         return
     }
     if ctx.layer_depth == scope.layer_depth && ctx.layer_overflow < scope.layer_overflow {
+        return
+    }
+    let top: u64 = (scope.layer_depth - 1u8).to_u64()
+    if ctx.layer_gens[top] != scope.layer_gen
+        || ctx.layer_clip_floor[top] < scope.clip_depth
+        || ctx.layer_clip_48_floor[top] < scope.clip_48_len
+    {
+        return
+    }
+    if ctx.clip_rects_48.len() < scope.clip_48_len
+        || ctx.clip_gens_48.len() < scope.clip_48_len
+        || ctx.clip_gens_48[scope.clip_48_len - 1u64] != scope.clip_gen
+    {
         return
     }
     if ctx.layer_depth > scope.layer_depth {
@@ -3655,14 +3732,13 @@ pub fn restore_clip_scope(mut ctx: UiContext, scope: ClipScope) {
         }
         ctx.layer_overflow = scope.layer_overflow
     } else {
-        if ctx.clip_depth < scope.clip_depth || ctx.clip_rects_48.len() < scope.clip_48_len {
+        if ctx.clip_depth < scope.clip_depth {
             return
         }
         if ctx.layer_overflow > scope.layer_overflow {
             ctx.layer_overflow = scope.layer_overflow
         }
     }
-    let top: u64 = (scope.layer_depth - 1u8).to_u64()
     ctx.layer_clip_floor[top] = scope.clip_floor
     ctx.layer_clip_48_floor[top] = scope.clip_48_floor
     ctx.clip_depth = scope.clip_depth
@@ -4434,8 +4510,33 @@ pub fn truncate_text(s: str, max_w: f32, scale: f32) -> str {
     finish_utf8(out)
 }
 
-/// Truncates UTF-8 string `s` to fit within `max_w` pixels at `scale` using the
-/// active per-context `ctx.glyph_advances` table, appending `...` when shortened.
+priv fn ctx_glyph_advance_at(ctx: UiContext, raw: [u8], i: u64) -> (f32, u64) {
+    if ctx.use_unicode_atlas {
+        let dec: (u32, u64) = try {
+            let d: std.text.Decoded = std.bytes.decode_utf8_at(raw, i)?
+            let dc: u32 = d.c
+            let dl: u64 = if d.len > 0u64 { d.len } else { 1u64 }
+            (dc, dl)
+        } catch {
+            std.Malformed { .. } => (font.TOFU_CODEPOINT, 1u64),
+        }
+        let cp: u32 = dec.0
+        let step: u64 = dec.1
+        let adv: f32 = match lookup_glyph_uv_or_tofu(ctx.font_bridge, cp) {
+            .Some(g) => g.advance.to_f32(),
+            .None => font.TOFU_FALLBACK_ADVANCE.to_f32(),
+        }
+        (adv, step)
+    } else {
+        let (slot, step): (u32, u64) = decode_utf8_glyph(raw, i)
+        let safe_step: u64 = if step > 0u64 { step } else { 1u64 }
+        (glyph_advance_ctx(ctx, slot), safe_step)
+    }
+}
+
+/// Truncates UTF-8 string `s` to fit within `max_w` pixels at `scale` using
+/// `ctx.font_bridge` when `ctx.use_unicode_atlas` is `true` or the active
+/// per-context `ctx.glyph_advances` table otherwise, appending `...` when shortened.
 pub fn truncate_text_ctx(ctx: UiContext, s: str, max_w: f32, scale: f32) -> str {
     if !(scale > 0.0f32) || !std.f32.is_finite(scale) || !(max_w > 0.0f32) {
         return ""
@@ -4459,13 +4560,13 @@ pub fn truncate_text_ctx(ctx: UiContext, s: str, max_w: f32, scale: f32) -> str 
         if b == 10u8 || b == 13u8 {
             break
         }
-        let (slot, step): (u32, u64) = decode_utf8_glyph(raw, i)
-        let next_acc: f32 = acc + glyph_advance_ctx(ctx, slot)
+        let (adv, step): (f32, u64) = ctx_glyph_advance_at(ctx, raw, i)
+        let next_acc: f32 = acc + adv
         if next_acc * scale + ell_w > max_w {
             break
         }
         acc = next_acc
-        let next_i: u64 = i + (if step > 0u64 { step } else { 1u64 })
+        let next_i: u64 = i + step
         cut = next_i
         i = next_i
     }
@@ -5460,8 +5561,8 @@ priv fn visible_input_tail(ctx: UiContext, s: str, max_w: f32, scale: f32) -> st
         if b == 10u8 || b == 13u8 {
             break
         }
-        let (slot, _step): (u32, u64) = decode_utf8_glyph(raw[0u64..pos], prev)
-        let next_acc: f32 = acc + glyph_advance_ctx(ctx, slot)
+        let (adv, _step): (f32, u64) = ctx_glyph_advance_at(ctx, raw[0u64..pos], prev)
+        let next_acc: f32 = acc + adv
         if next_acc * scale > max_w {
             break
         }

@@ -1539,3 +1539,96 @@ test "set_focus_clear_focus_focused_id_zero_alloc_and_frame_isolation" {
     clear_focus(mut ctx)
     assert focused_id(ctx) == 0u64 && ctx.focused_id == ""
 }
+
+test "stale clip scope does not discard newer clips or unwind newer layers" {
+    let ctx: UiContext = UiContext.new()
+    begin_frame_logical(mut ctx, 640i32, 360i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+
+    let r_a: marrow.Rect = marrow.rect(0.0f32, 0.0f32, 100.0f32, 100.0f32)
+    let r_b: marrow.Rect = marrow.rect(0.0f32, 0.0f32, 80.0f32, 80.0f32)
+    let r_c: marrow.Rect = marrow.rect(10.0f32, 10.0f32, 50.0f32, 50.0f32)
+
+    // 1. Stale inner scope on the same layer after outer restore and pushes B, C is a no-op.
+    let outer: ClipScope = hot_save_clip_scope_zero_alloc(mut ctx)
+    let _c_a: u8 = push_clip(mut ctx, r_a)
+    let inner: ClipScope = hot_save_clip_scope_zero_alloc(mut ctx)
+    hot_restore_clip_scope_zero_alloc(mut ctx, outer)
+    let _c_b: u8 = push_clip(mut ctx, r_b)
+    let c_c: u8 = push_clip(mut ctx, r_c)
+    hot_restore_clip_scope_zero_alloc(mut ctx, inner)
+    assert ctx.current_clip == c_c
+    assert ctx.clip_depth == 3u8
+    assert ctx.clip_rects_48.len() == 3u64
+    let eff_c: marrow.Rect = effective_clip(ctx)
+    assert eff_c.x == 10.0f32 && eff_c.y == 10.0f32 && eff_c.w == 50.0f32 && eff_c.h == 50.0f32
+    pop_clip(mut ctx)
+    pop_clip(mut ctx)
+
+    // 2. Stale inner scope does not unwind a layer pushed on top of replacement clip B.
+    let outer_l: ClipScope = hot_save_clip_scope_zero_alloc(mut ctx)
+    let _c_a2: u8 = push_clip(mut ctx, r_a)
+    let inner_l: ClipScope = hot_save_clip_scope_zero_alloc(mut ctx)
+    hot_restore_clip_scope_zero_alloc(mut ctx, outer_l)
+    let _c_b2: u8 = push_clip(mut ctx, r_b)
+    push_ui_layer(mut ctx, marrow.UiLayer.Popover)
+    let _c_p: u8 = push_clip(mut ctx, r_c)
+    hot_restore_clip_scope_zero_alloc(mut ctx, inner_l)
+    assert current_layer(ctx) == LAYER_POPOVER
+    assert layer_depth(ctx) == 2u32
+    assert ctx.clip_rects_48.len() == 4u64
+    hot_reset_layer_zero_alloc(mut ctx)
+    pop_clip(mut ctx)
+
+    // 3. Stale inner scope captured on a replaced layer slot (same clip depth) is a no-op.
+    let outer_ls: ClipScope = hot_save_clip_scope_zero_alloc(mut ctx)
+    push_ui_layer(mut ctx, marrow.UiLayer.Bg)
+    let inner_ls: ClipScope = hot_save_clip_scope_zero_alloc(mut ctx)
+    hot_restore_clip_scope_zero_alloc(mut ctx, outer_ls)
+    push_ui_layer(mut ctx, marrow.UiLayer.Bg)
+    let c_b3: u8 = push_clip(mut ctx, r_b)
+    hot_restore_clip_scope_zero_alloc(mut ctx, inner_ls)
+    assert layer_depth(ctx) == 2u32
+    assert ctx.current_clip == c_b3
+    assert ctx.clip_rects_48.len() == 2u64
+    hot_reset_layer_zero_alloc(mut ctx)
+
+    // 4. Stale sibling scope and double restore above root are no-ops.
+    let _c_base: u8 = push_clip(mut ctx, r_a)
+    let outer_s: ClipScope = hot_save_clip_scope_zero_alloc(mut ctx)
+    let inner_s: ClipScope = hot_save_clip_scope_zero_alloc(mut ctx)
+    hot_restore_clip_scope_zero_alloc(mut ctx, outer_s)
+    let c_after: u8 = push_clip(mut ctx, r_b)
+    hot_restore_clip_scope_zero_alloc(mut ctx, inner_s)
+    hot_restore_clip_scope_zero_alloc(mut ctx, outer_s)
+    assert ctx.current_clip == c_after
+    assert ctx.clip_depth == 3u8
+    pop_clip(mut ctx)
+    pop_clip(mut ctx)
+
+    // 5. Overflow entries past MAX_CLIP_STACK reject stale scopes without trimming or unwinding.
+    let k: u32 = 0u32
+    while k < 48u32 {
+        let _fill: u8 = push_clip(mut ctx, r_a)
+        k += 1u32
+    }
+    assert ctx.clip_depth == 48u8
+    assert ctx.clip_overflow == 1u16
+    let outer_ov: ClipScope = hot_save_clip_scope_zero_alloc(mut ctx)
+    let _ov_a: u8 = push_clip(mut ctx, marrow.rect(0.0f32, 0.0f32, 90.0f32, 90.0f32))
+    let inner_ov: ClipScope = hot_save_clip_scope_zero_alloc(mut ctx)
+    hot_restore_clip_scope_zero_alloc(mut ctx, outer_ov)
+    let _ov_b: u8 = push_clip(mut ctx, marrow.rect(0.0f32, 0.0f32, 70.0f32, 70.0f32))
+    let _ov_c: u8 = push_clip(mut ctx, marrow.rect(5.0f32, 5.0f32, 40.0f32, 40.0f32))
+    let want_len: u64 = ctx.clip_rects_48.len()
+    let want_ov: u16 = ctx.clip_overflow
+    hot_restore_clip_scope_zero_alloc(mut ctx, inner_ov)
+    assert ctx.clip_rects_48.len() == want_len
+    assert ctx.clip_overflow == want_ov
+    let eff_ov: marrow.Rect = effective_clip(ctx)
+    assert eff_ov.x == 5.0f32 && eff_ov.y == 5.0f32 && eff_ov.w == 40.0f32 && eff_ov.h == 40.0f32
+
+    push_ui_layer(mut ctx, marrow.UiLayer.Popover)
+    hot_restore_clip_scope_zero_alloc(mut ctx, inner_ov)
+    assert layer_depth(ctx) == 2u32
+    assert current_layer(ctx) == LAYER_POPOVER
+}
