@@ -1,6 +1,7 @@
 package com.marrow.hostcore;
 
 import com.marrow.bridge.MarrowBridge;
+import com.marrow.hostcore.MarrowPayloadFactory.PayloadClasses;
 import com.marrow.hostcore.PortMirrorContainer.Slot;
 import com.marrow.hostcore.PortMirrorContainer.Store;
 import com.marrow.hostcore.ClassFilePatcherV2.MethodHook;
@@ -35,6 +36,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Array;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -75,6 +77,7 @@ import static com.marrow.hostcore.HostAbi.OUT_CANCEL_INTERACT;
 public final class ProxyFactoryTest {
     private static int passed;
     private static int verifiedClassfiles;
+    private static volatile Object gcKeepAlive;
 
     private ProxyFactoryTest() {}
 
@@ -94,6 +97,7 @@ public final class ProxyFactoryTest {
             testProxyBlockPreSuperFieldInit(verifier);
             testItemActionLogicalSideGuard(verifier);
             testEnumCacheScopedByClassLoader();
+            testPayloadFactoryReleasesRetiredChildClassLoader();
             testClientRenderLayers(verifier);
             testDefaultBlockStateRegistration(verifier);
             testExplicitMbspDefaultOverridesStateBits(verifier);
@@ -1794,6 +1798,345 @@ public final class ProxyFactoryTest {
         check(!srA.isAssignableFrom(enumB), "loaderB enum does not implement loaderA StringRepresentable");
         check(!srB.isAssignableFrom(enumA1), "loaderA enum does not implement loaderB StringRepresentable");
         check(enumB.getClassLoader().getParent() == loaderB, "loaderB enum child loader parents loaderB");
+    }
+
+    // -----------------------------------------------------------------------
+    // 13b. MarrowPayloadFactory releases retired child ClassLoaders
+    // -----------------------------------------------------------------------
+
+    public static final class SharedPayloadType {}
+
+    public interface SharedPayloadIface {
+        SharedPayloadType type();
+    }
+
+    public interface SharedStreamCodec {
+        Object decode(Object buf);
+        void encode(Object buf, Object value);
+    }
+
+    public static final class SharedPayloadBuf {
+        public int readableBytes() { return 0; }
+        public void readBytes(byte[] dst) {}
+        public void writeBytes(byte[] src) {}
+    }
+
+    private static final class DisposablePayloadLoader extends ClassLoader {
+        private final String bufBinaryName;
+        private final byte[] bufBytes;
+
+        DisposablePayloadLoader(ClassLoader parent, String bufInternalName) {
+            super(parent);
+            this.bufBinaryName = bufInternalName.replace('/', '.');
+            this.bufBytes = buildDisposableBufClass(bufInternalName);
+        }
+
+        @Override
+        protected Class<?> findClass(String name) throws ClassNotFoundException {
+            if (bufBinaryName.equals(name)) {
+                return defineClass(name, bufBytes, 0, bufBytes.length);
+            }
+            throw new ClassNotFoundException(name);
+        }
+
+        private static byte[] buildDisposableBufClass(String internalName) {
+            ClassWriter8 cw = new ClassWriter8(internalName, "java/lang/Object", null,
+                    ClassWriter8.ACC_PUBLIC | ClassWriter8.ACC_SUPER);
+            cw.method(ClassWriter8.ACC_PUBLIC, "<init>", "()V")
+                    .aload(0).invokespecial("java/lang/Object", "<init>", "()V").vreturn().finish();
+            cw.method(ClassWriter8.ACC_PUBLIC, "readableBytes", "()I")
+                    .iconst(0).ireturn().finish();
+            cw.method(ClassWriter8.ACC_PUBLIC, "readBytes", "([B)V")
+                    .vreturn().finish();
+            cw.method(ClassWriter8.ACC_PUBLIC, "writeBytes", "([B)V")
+                    .vreturn().finish();
+            return cw.toByteArray();
+        }
+    }
+
+    private static final class EmptyChildLoader extends ClassLoader {
+        EmptyChildLoader(ClassLoader parent) {
+            super(parent);
+        }
+    }
+
+    private static final class DisposablePayloadRefs {
+        final WeakReference<ClassLoader> loaderRef;
+        final WeakReference<Class<?>> bufRef;
+        final WeakReference<PayloadClasses> pcRef;
+        final WeakReference<ClassLoader> definingLoaderRef;
+        final WeakReference<Class<?>> payloadClassRef;
+
+        DisposablePayloadRefs(
+                ClassLoader loader,
+                Class<?> bufClass,
+                PayloadClasses pc) {
+            this.loaderRef = new WeakReference<ClassLoader>(loader);
+            this.bufRef = new WeakReference<Class<?>>(bufClass);
+            this.pcRef = new WeakReference<PayloadClasses>(pc);
+            this.definingLoaderRef = new WeakReference<ClassLoader>(pc.definingLoader);
+            this.payloadClassRef = new WeakReference<Class<?>>(pc.payloadClass);
+        }
+
+        boolean allCleared() {
+            return loaderRef.get() == null
+                    && bufRef.get() == null
+                    && pcRef.get() == null
+                    && definingLoaderRef.get() == null
+                    && payloadClassRef.get() == null;
+        }
+    }
+
+    private static PayloadClasses defineSharedPayload(ClassLoader loader, String bufInternalName) {
+        return MarrowPayloadFactory.definePayloadClasses(
+                loader,
+                SharedPayloadIface.class.getName().replace('.', '/'),
+                SharedPayloadType.class.getName().replace('.', '/'),
+                SharedStreamCodec.class.getName().replace('.', '/'),
+                bufInternalName,
+                "type",
+                "decode",
+                "encode",
+                "readableBytes",
+                "readBytes",
+                "writeBytes");
+    }
+
+    private static WeakReference<PayloadClasses> defineAndDropPayloadRef(
+            ClassLoader loader, String bufInternalName) {
+        PayloadClasses first = defineSharedPayload(loader, bufInternalName);
+        PayloadClasses second = defineSharedPayload(loader, bufInternalName);
+        check(first == second, "repeated definePayloadClasses while alive returns same holder");
+        check(first.payloadClass == second.payloadClass, "repeated lookup keeps payloadClass identity");
+        check(first.codecClass == second.codecClass, "repeated lookup keeps codecClass identity");
+        check(first.definingLoader.getParent() == loader, "generated definingLoader parents caller loader");
+        return new WeakReference<PayloadClasses>(first);
+    }
+
+    private static DisposablePayloadRefs exerciseAndDropDisposableLoader(String bufInternalName)
+            throws Exception {
+        ClassLoader parent = ProxyFactoryTest.class.getClassLoader();
+        DisposablePayloadLoader loader = new DisposablePayloadLoader(parent, bufInternalName);
+        Class<?> bufCls = loader.loadClass(bufInternalName.replace('/', '.'));
+        check(bufCls.getClassLoader() == loader, "disposable loader defines distinct bufClass");
+
+        WeakReference<PayloadClasses> pcRef = defineAndDropPayloadRef(loader, bufInternalName);
+        pulseGc(4, 10L);
+        PayloadClasses liveAfterGc = defineSharedPayload(loader, bufInternalName);
+        check(pcRef.get() != null, "live disposable loader retains cached PayloadClasses across GC");
+        check(liveAfterGc == pcRef.get(), "lookup after GC returns exact cached PayloadClasses");
+        check(liveAfterGc.payloadClass.isInstance(
+                        MarrowPayloadFactory.newPayload(new SharedPayloadType(), new byte[] { 1, 2, 3 })),
+                "newPayload uses live cached payloadClass after GC");
+        check(liveAfterGc.codecClass.isInstance(
+                        MarrowPayloadFactory.newCodec(new SharedPayloadType())),
+                "newCodec uses live cached codecClass after GC");
+        eq(1, MarrowPayloadFactory.cachedEntryCountForTest(SharedPayloadType.class),
+                "one cached entry while disposable loader is live");
+        eq(1, MarrowPayloadFactory.cachedBucketCountForTest(SharedPayloadType.class),
+                "one cached bucket while disposable loader is live");
+        check(MarrowPayloadFactory.hasLatestForTest(SharedPayloadType.class),
+                "latest set while disposable loader is live");
+
+        return new DisposablePayloadRefs(loader, bufCls, liveAfterGc);
+    }
+
+    private static DisposablePayloadRefs exerciseConcurrentChildLoader(
+            String bufInternalName, PayloadClasses keepAlivePc) throws Exception {
+        ClassLoader parent = ProxyFactoryTest.class.getClassLoader();
+        DisposablePayloadLoader other = new DisposablePayloadLoader(parent, bufInternalName);
+        Class<?> otherBuf = other.loadClass(bufInternalName.replace('/', '.'));
+        PayloadClasses otherPc = defineSharedPayload(other, bufInternalName);
+        check(otherPc != keepAlivePc, "second live disposable loader produces distinct PayloadClasses");
+        check(otherPc.payloadClass != keepAlivePc.payloadClass,
+                "second live disposable loader produces distinct payloadClass");
+        check(otherPc.codecClass != keepAlivePc.codecClass,
+                "second live disposable loader produces distinct codecClass");
+        check(otherPc.definingLoader.getParent() == other, "second definingLoader parents second loader");
+        eq(2, MarrowPayloadFactory.cachedEntryCountForTest(SharedPayloadType.class),
+                "two cached entries while both disposable loaders are live");
+        eq(1, MarrowPayloadFactory.cachedBucketCountForTest(SharedPayloadType.class),
+                "same contract name shares one bucket");
+        check(MarrowPayloadFactory.hasLatestForTest(SharedPayloadType.class),
+                "latest points to second disposable loader");
+        return new DisposablePayloadRefs(other, otherBuf, otherPc);
+    }
+
+    private static DisposablePayloadRefs exerciseSecondAndThirdLoaders(String bufInternalName)
+            throws Exception {
+        ClassLoader parent = ProxyFactoryTest.class.getClassLoader();
+        DisposablePayloadLoader second = new DisposablePayloadLoader(parent, bufInternalName);
+        Class<?> secondBuf = second.loadClass(bufInternalName.replace('/', '.'));
+        PayloadClasses secondPc = defineSharedPayload(second, bufInternalName);
+        check(secondPc.definingLoader.getParent() == second, "replacement loader parents definingLoader");
+        eq(1, MarrowPayloadFactory.cachedEntryCountForTest(SharedPayloadType.class),
+                "one entry after defining replacement disposable loader");
+
+        DisposablePayloadRefs thirdRefs = exerciseConcurrentChildLoader(bufInternalName, secondPc);
+        awaitClearedAndCount(thirdRefs, 1, true);
+        check(thirdRefs.allCleared(), "retired third disposable loader and generated classes collected");
+        eq(1, MarrowPayloadFactory.cachedEntryCountForTest(SharedPayloadType.class),
+                "only second disposable loader remains cached after third retires");
+        eq(1, MarrowPayloadFactory.cachedBucketCountForTest(SharedPayloadType.class),
+                "bucket remains while second disposable loader is live");
+        check(!MarrowPayloadFactory.hasLatestForTest(SharedPayloadType.class),
+                "latest cleared when third disposable loader retires");
+
+        PayloadClasses secondAgain = defineSharedPayload(second, bufInternalName);
+        check(secondAgain == secondPc, "second disposable loader still hits cached PayloadClasses");
+        check(MarrowPayloadFactory.hasLatestForTest(SharedPayloadType.class),
+                "latest restored after hitting second disposable loader");
+        return new DisposablePayloadRefs(second, secondBuf, secondPc);
+    }
+
+    private static DisposablePayloadRefs exerciseEmptyChildLoader() {
+        ClassLoader parent = ProxyFactoryTest.class.getClassLoader();
+        EmptyChildLoader empty = new EmptyChildLoader(parent);
+        String sharedBufName = SharedPayloadBuf.class.getName().replace('.', '/');
+        PayloadClasses first = defineSharedPayload(empty, sharedBufName);
+        PayloadClasses second = defineSharedPayload(empty, sharedBufName);
+        check(first == second, "empty child loader hits cache while PayloadClasses is retained");
+        check(first.definingLoader.getParent() == empty, "empty child loader is parent of definingLoader");
+        return new DisposablePayloadRefs(empty, SharedPayloadBuf.class, first);
+    }
+
+    private static DisposablePayloadRefs exerciseCrossBucketLoader(
+            String bufInternalName, int expectedEntries, int expectedBuckets) throws Exception {
+        ClassLoader parent = ProxyFactoryTest.class.getClassLoader();
+        DisposablePayloadLoader loader = new DisposablePayloadLoader(parent, bufInternalName);
+        Class<?> bufCls = loader.loadClass(bufInternalName.replace('/', '.'));
+        PayloadClasses pc = defineSharedPayload(loader, bufInternalName);
+        for (int i = 0; i < 60; i++) {
+            if (MarrowPayloadFactory.cachedEntryCountForTest(SharedPayloadType.class) == expectedEntries
+                    && MarrowPayloadFactory.cachedBucketCountForTest(SharedPayloadType.class) == expectedBuckets) {
+                break;
+            }
+            pulseGc(1, 10L);
+        }
+        eq(expectedEntries, MarrowPayloadFactory.cachedEntryCountForTest(SharedPayloadType.class),
+                "entry count after defining " + bufInternalName);
+        eq(expectedBuckets, MarrowPayloadFactory.cachedBucketCountForTest(SharedPayloadType.class),
+                "bucket count after defining " + bufInternalName);
+        return new DisposablePayloadRefs(loader, bufCls, pc);
+    }
+
+    private static void pulseGc(int rounds, long sleepMs) {
+        for (int i = 0; i < rounds; i++) {
+            byte[] pressure = new byte[256 * 1024];
+            gcKeepAlive = pressure;
+            gcKeepAlive = null;
+            System.gc();
+            try {
+                Thread.sleep(sleepMs);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+    }
+
+    private static void awaitClearedAndCount(
+            DisposablePayloadRefs refs, int expectedEntries, boolean checkBufCleared) {
+        for (int i = 0; i < 120; i++) {
+            boolean refsCleared = refs.loaderRef.get() == null
+                    && refs.pcRef.get() == null
+                    && refs.definingLoaderRef.get() == null
+                    && refs.payloadClassRef.get() == null
+                    && (!checkBufCleared || refs.bufRef.get() == null);
+            if (refsCleared
+                    && MarrowPayloadFactory.cachedEntryCountForTest(SharedPayloadType.class) == expectedEntries) {
+                return;
+            }
+            pulseGc(1, 15L);
+        }
+    }
+
+    private static void awaitRefsCleared(DisposablePayloadRefs refs) {
+        for (int i = 0; i < 120; i++) {
+            if (refs.allCleared()) {
+                return;
+            }
+            pulseGc(1, 15L);
+        }
+    }
+
+    private static void testPayloadFactoryReleasesRetiredChildClassLoader() throws Exception {
+        String bufName = "com/marrow/test/DisposablePayloadBuf";
+        MarrowPayloadFactory.clearForTest(SharedPayloadType.class, SharedPayloadBuf.class);
+        try {
+            // 1. Live disposable loader caches across GC, then releases completely when dropped.
+            DisposablePayloadRefs firstRefs = exerciseAndDropDisposableLoader(bufName);
+            awaitClearedAndCount(firstRefs, 0, true);
+            check(firstRefs.loaderRef.get() == null, "first disposable ClassLoader collected");
+            check(firstRefs.bufRef.get() == null, "first disposable bufClass collected");
+            check(firstRefs.pcRef.get() == null, "first PayloadClasses collected");
+            check(firstRefs.definingLoaderRef.get() == null, "first PayloadClassLoader collected");
+            check(firstRefs.payloadClassRef.get() == null, "first generated payloadClass collected");
+            eq(0, MarrowPayloadFactory.cachedEntryCountForTest(SharedPayloadType.class),
+                    "byKey entry count drops to 0 after retirement");
+            eq(0, MarrowPayloadFactory.cachedBucketCountForTest(SharedPayloadType.class),
+                    "byKey bucket count drops to 0 after retirement");
+            check(!MarrowPayloadFactory.hasLatestForTest(SharedPayloadType.class),
+                    "latest cleared after retirement");
+
+            boolean retiredThrew = false;
+            try {
+                MarrowPayloadFactory.newPayload(new SharedPayloadType(), new byte[0]);
+            } catch (IllegalStateException expected) {
+                retiredThrew = true;
+            }
+            check(retiredThrew, "newPayload throws IllegalStateException after retired latest is cleared");
+
+            // 2. Subsequent and concurrent disposable loaders work and yield distinct generated classes.
+            DisposablePayloadRefs secondRefs = exerciseSecondAndThirdLoaders(bufName);
+            awaitClearedAndCount(secondRefs, 0, true);
+            check(secondRefs.allCleared(), "second disposable loader collected");
+            eq(0, MarrowPayloadFactory.cachedEntryCountForTest(SharedPayloadType.class),
+                    "byKey entry count drops to 0 after second loader retires");
+            eq(0, MarrowPayloadFactory.cachedBucketCountForTest(SharedPayloadType.class),
+                    "byKey bucket count drops to 0 after second loader retires");
+            check(!MarrowPayloadFactory.hasLatestForTest(SharedPayloadType.class),
+                    "latest cleared after second loader retires");
+
+            // 3. Cross-bucket ReferenceQueue pruning drops a retired bucket when a new contract is defined.
+            DisposablePayloadRefs altARefs = exerciseCrossBucketLoader(
+                    "com/marrow/test/DisposablePayloadBufA", 1, 1);
+            awaitRefsCleared(altARefs);
+            check(altARefs.allCleared(), "cross-bucket loader A collected");
+            DisposablePayloadRefs altBRefs = exerciseCrossBucketLoader(
+                    "com/marrow/test/DisposablePayloadBufB", 1, 1);
+            awaitClearedAndCount(altBRefs, 0, true);
+            check(altBRefs.allCleared(), "cross-bucket loader B collected");
+            eq(0, MarrowPayloadFactory.cachedBucketCountForTest(SharedPayloadType.class),
+                    "cross-bucket cleanup leaves 0 buckets");
+
+            // 4. Empty child loader delegating all classes to parent is not pinned by parent Type.
+            DisposablePayloadRefs emptyRefs = exerciseEmptyChildLoader();
+            awaitClearedAndCount(emptyRefs, 0, false);
+            check(emptyRefs.loaderRef.get() == null, "empty disposable child ClassLoader collected");
+            check(emptyRefs.pcRef.get() == null, "empty child PayloadClasses collected");
+            check(emptyRefs.definingLoaderRef.get() == null, "empty child PayloadClassLoader collected");
+            eq(0, MarrowPayloadFactory.cachedEntryCountForTest(SharedPayloadType.class),
+                    "empty child loader entry count drops to 0");
+            eq(0, MarrowPayloadFactory.cachedBucketCountForTest(SharedPayloadType.class),
+                    "empty child loader bucket count drops to 0");
+            check(!MarrowPayloadFactory.hasLatestForTest(SharedPayloadType.class),
+                    "empty child loader latest cleared");
+
+            // 5. Same-loader contract stays strongly anchored across GC while parent loader lives.
+            ClassLoader parent = ProxyFactoryTest.class.getClassLoader();
+            String sharedBufName = SharedPayloadBuf.class.getName().replace('.', '/');
+            WeakReference<PayloadClasses> parentPcRef = defineAndDropPayloadRef(parent, sharedBufName);
+            pulseGc(4, 10L);
+            PayloadClasses parentPc = defineSharedPayload(parent, sharedBufName);
+            check(parentPcRef.get() != null, "parent-loader PayloadClasses stays cached across GC");
+            check(parentPc == parentPcRef.get(), "parent-loader lookup returns same holder after GC");
+            check(parentPc.payloadClass.isInstance(
+                            MarrowPayloadFactory.newPayload(new SharedPayloadType(), new byte[] { 7 })),
+                    "parent-loader newPayload remains usable after GC");
+        } finally {
+            MarrowPayloadFactory.clearForTest(SharedPayloadType.class, SharedPayloadBuf.class);
+        }
     }
 
     // -----------------------------------------------------------------------

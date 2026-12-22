@@ -7,17 +7,19 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.lang.invoke.MethodType;
+import java.lang.ref.ReferenceQueue;
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static com.marrow.hostcore.ProxyBlockFactory.toInternal;
@@ -92,6 +94,17 @@ public final class MarrowPayloadFactory {
                 @Override
                 protected TypeRegistry computeValue(Class<?> type) {
                     return new TypeRegistry();
+                }
+            };
+
+    // Anchors generated PayloadClasses to a class defined by the effective parent ClassLoader so
+    // live loaders keep their cached entries across GC while a shared parent Type class never
+    // retains retired child ClassLoaders.
+    private static final ClassValue<List<PayloadClasses>> PINNED_BY_ANCHOR =
+            new ClassValue<List<PayloadClasses>>() {
+                @Override
+                protected List<PayloadClasses> computeValue(Class<?> anchor) {
+                    return new ArrayList<PayloadClasses>(1);
                 }
             };
 
@@ -241,14 +254,25 @@ public final class MarrowPayloadFactory {
 
         TypeRegistry registry = REGISTRY_BY_TYPE.get(typeCls);
         synchronized (registry) {
-            List<PayloadClasses> bucket = registry.byKey.get(cacheKey);
+            registry.expungeStaleEntries();
+            List<EntryRef> bucket = registry.byKey.get(cacheKey);
             if (bucket != null) {
-                for (int i = 0; i < bucket.size(); i++) {
-                    PayloadClasses existing = bucket.get(i);
-                    if (existing.matches(payloadIfaceCls, typeCls, codecIfaceCls, bufCls)) {
-                        registry.latest.set(existing);
+                for (int i = bucket.size() - 1; i >= 0; i--) {
+                    EntryRef ref = bucket.get(i);
+                    PayloadClasses existing = ref.get();
+                    if (existing == null) {
+                        bucket.remove(i);
+                        registry.latest.compareAndSet(ref, null);
+                        continue;
+                    }
+                    if (existing.matches(effectiveParent, payloadIfaceCls, typeCls, codecIfaceCls, bufCls)) {
+                        registry.latest.set(ref);
                         return existing;
                     }
+                }
+                if (bucket.isEmpty()) {
+                    registry.byKey.remove(cacheKey);
+                    bucket = null;
                 }
             }
 
@@ -273,6 +297,7 @@ public final class MarrowPayloadFactory {
             Class<?> codecCls = childLoader.define(DEFAULT_CODEC_CLASS_NAME.replace('/', '.'), codecBytes);
 
             PayloadClasses created = new PayloadClasses(
+                    effectiveParent,
                     payloadIfaceCls,
                     typeCls,
                     codecIfaceCls,
@@ -286,12 +311,19 @@ public final class MarrowPayloadFactory {
                     codecBytes);
             childLoader.owner = created;
 
+            Class<?> pinAnchor = selectPinAnchor(
+                    effectiveParent, payloadIfaceCls, typeCls, codecIfaceCls, bufCls);
+            if (pinAnchor != null) {
+                pinToAnchor(pinAnchor, created);
+            }
+
             if (bucket == null) {
-                bucket = new ArrayList<PayloadClasses>(1);
+                bucket = new ArrayList<EntryRef>(1);
                 registry.byKey.put(cacheKey, bucket);
             }
-            bucket.add(created);
-            registry.latest.set(created);
+            EntryRef createdRef = new EntryRef(cacheKey, created, registry.queue);
+            bucket.add(createdRef);
+            registry.latest.set(createdRef);
             return created;
         }
     }
@@ -533,6 +565,7 @@ public final class MarrowPayloadFactory {
 
     /** Paired generated payload and codec classes plus fast instantiation and access helpers. */
     public static final class PayloadClasses {
+        private final ClassLoader parentLoader;
         private final Class<?> payloadIfaceClass;
         private final Class<?> typeClass;
         private final Class<?> codecIfaceClass;
@@ -556,6 +589,7 @@ public final class MarrowPayloadFactory {
         public final Class<?> codecClass;
 
         PayloadClasses(
+                ClassLoader parentLoader,
                 Class<?> payloadIfaceClass,
                 Class<?> typeClass,
                 Class<?> codecIfaceClass,
@@ -567,6 +601,7 @@ public final class MarrowPayloadFactory {
                 Class<?> codecClass,
                 byte[] payloadBytecode,
                 byte[] codecBytecode) {
+            this.parentLoader = parentLoader;
             this.payloadIfaceClass = payloadIfaceClass;
             this.typeClass = typeClass;
             this.codecIfaceClass = codecIfaceClass;
@@ -588,8 +623,9 @@ public final class MarrowPayloadFactory {
             }
         }
 
-        boolean matches(Class<?> pIface, Class<?> tCls, Class<?> cIface, Class<?> bCls) {
-            return this.payloadIfaceClass == pIface
+        boolean matches(ClassLoader parent, Class<?> pIface, Class<?> tCls, Class<?> cIface, Class<?> bCls) {
+            return this.parentLoader == parent
+                    && this.payloadIfaceClass == pIface
                     && this.typeClass == tCls
                     && this.codecIfaceClass == cIface
                     && this.bufClass == bCls;
@@ -665,9 +701,131 @@ public final class MarrowPayloadFactory {
         }
     }
 
+    private static final class EntryRef extends WeakReference<PayloadClasses> {
+        final String cacheKey;
+
+        EntryRef(String cacheKey, PayloadClasses referent, ReferenceQueue<PayloadClasses> queue) {
+            super(referent, queue);
+            this.cacheKey = cacheKey;
+        }
+    }
+
     private static final class TypeRegistry {
-        final Map<String, List<PayloadClasses>> byKey = new ConcurrentHashMap<String, List<PayloadClasses>>();
-        final AtomicReference<PayloadClasses> latest = new AtomicReference<PayloadClasses>();
+        final Map<String, List<EntryRef>> byKey = new HashMap<String, List<EntryRef>>();
+        final ReferenceQueue<PayloadClasses> queue = new ReferenceQueue<PayloadClasses>();
+        final AtomicReference<EntryRef> latest = new AtomicReference<EntryRef>();
+
+        void expungeStaleEntries() {
+            EntryRef ref;
+            while ((ref = (EntryRef) queue.poll()) != null) {
+                removeRef(ref);
+            }
+            EntryRef curLatest = latest.get();
+            if (curLatest != null && curLatest.get() == null) {
+                latest.compareAndSet(curLatest, null);
+            }
+        }
+
+        private void removeRef(EntryRef ref) {
+            List<EntryRef> bucket = byKey.get(ref.cacheKey);
+            if (bucket != null) {
+                for (int i = bucket.size() - 1; i >= 0; i--) {
+                    EntryRef cur = bucket.get(i);
+                    if (cur == ref || cur.get() == null) {
+                        bucket.remove(i);
+                        latest.compareAndSet(cur, null);
+                    }
+                }
+                if (bucket.isEmpty()) {
+                    byKey.remove(ref.cacheKey);
+                }
+            }
+            latest.compareAndSet(ref, null);
+        }
+    }
+
+    private static Class<?> selectPinAnchor(
+            ClassLoader effectiveParent,
+            Class<?> payloadIfaceCls,
+            Class<?> typeCls,
+            Class<?> codecIfaceCls,
+            Class<?> bufCls) {
+        if (isStrictAncestor(effectiveParent, payloadIfaceCls.getClassLoader())
+                || isStrictAncestor(effectiveParent, typeCls.getClassLoader())
+                || isStrictAncestor(effectiveParent, codecIfaceCls.getClassLoader())
+                || isStrictAncestor(effectiveParent, bufCls.getClassLoader())) {
+            return null;
+        }
+        if (bufCls.getClassLoader() == effectiveParent) {
+            return bufCls;
+        }
+        if (payloadIfaceCls.getClassLoader() == effectiveParent) {
+            return payloadIfaceCls;
+        }
+        if (codecIfaceCls.getClassLoader() == effectiveParent) {
+            return codecIfaceCls;
+        }
+        if (typeCls.getClassLoader() == effectiveParent) {
+            return typeCls;
+        }
+        return null;
+    }
+
+    private static boolean isStrictAncestor(ClassLoader maybeAncestor, ClassLoader loader) {
+        if (maybeAncestor == loader || loader == null) {
+            return false;
+        }
+        for (ClassLoader cur = loader.getParent(); cur != null; cur = cur.getParent()) {
+            if (cur == maybeAncestor) {
+                return true;
+            }
+        }
+        return maybeAncestor == null;
+    }
+
+    private static void pinToAnchor(Class<?> anchor, PayloadClasses created) {
+        List<PayloadClasses> pinned = PINNED_BY_ANCHOR.get(anchor);
+        synchronized (pinned) {
+            pinned.add(created);
+        }
+    }
+
+    static int cachedEntryCountForTest(Class<?> typeClass) {
+        TypeRegistry registry = REGISTRY_BY_TYPE.get(typeClass);
+        synchronized (registry) {
+            registry.expungeStaleEntries();
+            int total = 0;
+            for (List<EntryRef> bucket : registry.byKey.values()) {
+                total += bucket.size();
+            }
+            return total;
+        }
+    }
+
+    static int cachedBucketCountForTest(Class<?> typeClass) {
+        TypeRegistry registry = REGISTRY_BY_TYPE.get(typeClass);
+        synchronized (registry) {
+            registry.expungeStaleEntries();
+            return registry.byKey.size();
+        }
+    }
+
+    static boolean hasLatestForTest(Class<?> typeClass) {
+        TypeRegistry registry = REGISTRY_BY_TYPE.get(typeClass);
+        synchronized (registry) {
+            registry.expungeStaleEntries();
+            return registry.latest.get() != null;
+        }
+    }
+
+    static void clearForTest(Class<?>... classes) {
+        for (int i = 0; i < classes.length; i++) {
+            Class<?> cls = classes[i];
+            if (cls != null) {
+                REGISTRY_BY_TYPE.remove(cls);
+                PINNED_BY_ANCHOR.remove(cls);
+            }
+        }
     }
 
     private static final class PayloadClassLoader extends ClassLoader {
@@ -705,9 +863,14 @@ public final class MarrowPayloadFactory {
 
     private static PayloadClasses requireRegisteredForType(Class<?> runtimeType) {
         for (Class<?> c = runtimeType; c != null; c = c.getSuperclass()) {
-            PayloadClasses pc = REGISTRY_BY_TYPE.get(c).latest.get();
-            if (pc != null) {
-                return pc;
+            TypeRegistry registry = REGISTRY_BY_TYPE.get(c);
+            EntryRef ref = registry.latest.get();
+            if (ref != null) {
+                PayloadClasses pc = ref.get();
+                if (pc != null) {
+                    return pc;
+                }
+                registry.latest.compareAndSet(ref, null);
             }
         }
         throw new IllegalStateException(
