@@ -2633,3 +2633,414 @@ test "rs_audit_0a92_ext_shortfalls_chunked_over_65536" {
     let .Err(ov_mtlv_err) = try decode_rs_world_mtlv(sr_ov, budget_4m) else { assert false; return }
     assert ov_mtlv_err is .TooLarge
 }
+
+priv fn rat_encode_rssf(pairs: [(u64, i64)]) -> Vec<u8> {
+    let n: u64 = pairs.len()
+    let raw: Vec<u8> = Vec.filled<u8>(8u64 + n * 16u64, 0u8)
+    let buf: [u8] = raw.view_of_mut()
+    wire.put_u32_le(mut buf, 0u64, RHK_EXT_SHORTFALLS_MAGIC)
+    wire.put_u32_le(mut buf, 4u64, n.to_u32())
+    let i: u64 = 0u64
+    while i < n {
+        let off: u64 = 8u64 + i * 16u64
+        wire.put_u64_le(mut buf, off, pairs[i].0)
+        wire.put_u64_le(mut buf, off + 8u64, pairs[i].1.to_u64())
+        i += 1u64
+    }
+    raw
+}
+
+priv fn rat_jei_world() -> RsLiveState {
+    let st: RsLiveState = RsLiveState.new()
+    let _: u32 = RsNodePool.add_controller(mut st.world.nodes, 0i32, 0i32, 64i32, 0i32, RS_COLOR_LIGHT_BLUE, 10_000i64, 10_000i64)
+    st.world.network_active = true
+    let disk: storage.StorageDisk = storage.StorageDisk.new(10u64, 20u64, storage.KIND_MASK_ITEM, storage.DISK_ITEM_1K)
+    let _ = storage.StorageNetwork.mount_disk(mut st.world.storage, move disk)
+    assert rs_handle_block_place(mut st, 0i32, 2i32, 64i32, 0i32, RS_CRAFTING_GRID, RS_COLOR_LIGHT_BLUE)
+    RsWorld.rebuild_network_graph(mut st.world)
+    assert rs_handle_block_interact(mut st, 0i32, 2i32, 64i32, 0i32).is_some()
+    st
+}
+
+priv fn rat_jei_xfer(mut st: RsLiveState, recipe_id: u32, mode: net.TransferMode) -> net.JeiTransferResultS2c {
+    let rev: u32 = match st.active_core_binding {
+        .Some(b) => b.session.screen_rev,
+        .None => 0u32,
+    }
+    rs_handle_jei_transfer_v2(
+        mut st,
+        net.JeiTransferC2sV2 {
+            player_entity_id: st.local_session_player_id,
+            screen_id: RS_SCREEN_CRAFTING_GRID,
+            screen_rev: rev,
+            recipe_id: recipe_id,
+            category_hash: 0u64,
+            mode: mode,
+            allow_partial_ghost: false,
+        },
+        0i32,
+        2.5f64,
+        64.5f64,
+        0.5f64,
+    )
+}
+
+test "rs_empty_world_save_migrates_untracked_rssf_and_guards_failures" {
+    let iron: resource.ResourceKey = rat_ik(265u32)
+    let wkey: u64 = rhk_world_blob_key()
+    let legacy: Vec<u8> = rat_encode_rssf([(iron.bits, 4i64)])
+
+    // 1. Seed only valid RSSF (no world blob), reset live box, save, then reload -> 4 iron migrated.
+    let sim1: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim1)
+    let fcfg1: std.sync.Shared<std.sync.Mutex<RlhFaultSaveCfg>> = rlh_t_v38_fault_cfg_new()
+    defer std.sync.Shared.release_mutex(move fcfg1)
+    provide { marrow.SimHostV2(sim1) } {
+        provide { marrow.Save = RlhFaultSave(sim1, fcfg1) } {
+            reset_rs_live_state()
+            assert marrow.Save.save_blob(RS_SAVE_KEY_EXT_SHORTFALLS, legacy.view_of())
+            assert on_world_save()
+            assert !rs_live_state_snapshot().dirty
+            assert !rlh_t_v47_env_has_absorbed_tag(rlh_t_v38_blob_snapshot(sim1, wkey).view_of())
+            assert rhk_probe_legacy_rssf() is .Absent
+            reset_rs_live_state()
+            assert on_world_load()
+            let got1: Vec<(u64, i64)> = rs_hooks_take_external_withdrawal_shortfalls()
+            assert got1.len() == 1u64 && rlh_bag_get(got1.view_of(), iron.bits) == 4i64
+            assert on_world_save()
+            reset_rs_live_state()
+            assert on_world_load()
+            assert rs_hooks_take_external_withdrawal_shortfalls().len() == 0u64
+            on_shutdown()
+        }
+    }
+
+    // 2. When RSSF clear fails on the empty-world save, the marked envelope retains 4 iron and
+    //    reloading neither discards nor double-counts them; retrying clear retires tag 20.
+    let sim2: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim2)
+    let fcfg2: std.sync.Shared<std.sync.Mutex<RlhFaultSaveCfg>> = rlh_t_v38_fault_cfg_new()
+    defer std.sync.Shared.release_mutex(move fcfg2)
+    provide { marrow.SimHostV2(sim2) } {
+        provide { marrow.Save = RlhFaultSave(sim2, fcfg2) } {
+            reset_rs_live_state()
+            assert marrow.Save.save_blob(RS_SAVE_KEY_EXT_SHORTFALLS, legacy.view_of())
+            std.sync.Shared.with_mutex<RlhFaultSaveCfg, ()>(fcfg2, |mut c: RlhFaultSaveCfg| {
+                c.reject_rssf_save = true
+            })
+            assert !on_world_save()
+            assert rs_live_state_snapshot().dirty
+            assert rlh_t_v47_env_has_absorbed_tag(rlh_t_v38_blob_snapshot(sim2, wkey).view_of())
+            reset_rs_live_state()
+            assert on_world_load()
+            assert rs_live_state_snapshot().dirty
+            let got2: Vec<(u64, i64)> = rs_hooks_take_external_withdrawal_shortfalls()
+            assert got2.len() == 1u64 && rlh_bag_get(got2.view_of(), iron.bits) == 4i64
+            std.sync.Shared.with_mutex<RlhFaultSaveCfg, ()>(fcfg2, |mut c: RlhFaultSaveCfg| {
+                c.reject_rssf_save = false
+            })
+            assert on_world_save()
+            assert !rs_live_state_snapshot().dirty
+            assert !rlh_t_v47_env_has_absorbed_tag(rlh_t_v38_blob_snapshot(sim2, wkey).view_of())
+            on_shutdown()
+        }
+    }
+
+    // 3. Rejected world save, direct rs_hooks_world_save, and corrupt RSSF leave world absent and RSSF intact.
+    let sim3: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim3)
+    let fcfg3: std.sync.Shared<std.sync.Mutex<RlhFaultSaveCfg>> = rlh_t_v38_fault_cfg_new()
+    defer std.sync.Shared.release_mutex(move fcfg3)
+    provide { marrow.SimHostV2(sim3) } {
+        provide { marrow.Save = RlhFaultSave(sim3, fcfg3) } {
+            reset_rs_live_state()
+            assert marrow.Save.save_blob(RS_SAVE_KEY_EXT_SHORTFALLS, legacy.view_of())
+            assert !rs_hooks_world_save(RsLiveState.new())
+            assert rhk_world_blob_probe() == -1i64
+            assert std.bytes.eq(rlh_t_v38_blob_snapshot(sim3, RS_SAVE_KEY_EXT_SHORTFALLS).view_of(), legacy.view_of())
+
+            std.sync.Shared.with_mutex<RlhFaultSaveCfg, ()>(fcfg3, |mut c: RlhFaultSaveCfg| {
+                c.reject_world_save = true
+                c.rssf_save_calls = 0u64
+            })
+            assert !on_world_save()
+            assert rhk_world_blob_probe() == -1i64
+            let clears3: u64 = std.sync.Shared.with_mutex<RlhFaultSaveCfg, u64>(fcfg3, |mut c: RlhFaultSaveCfg| -> u64 {
+                c.rssf_save_calls
+            })
+            assert clears3 == 0u64
+            assert std.bytes.eq(rlh_t_v38_blob_snapshot(sim3, RS_SAVE_KEY_EXT_SHORTFALLS).view_of(), legacy.view_of())
+
+            std.sync.Shared.with_mutex<RlhFaultSaveCfg, ()>(fcfg3, |mut c: RlhFaultSaveCfg| {
+                c.reject_world_save = false
+            })
+            let bad_magic: [u8; 16] = [0x42u8, 0x41u8, 0x44u8, 0x21u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+            assert marrow.Save.save_blob(RS_SAVE_KEY_EXT_SHORTFALLS, bad_magic)
+            assert !on_world_save()
+            assert rhk_world_blob_probe() == -1i64
+            assert std.bytes.eq(rlh_t_v38_blob_snapshot(sim3, RS_SAVE_KEY_EXT_SHORTFALLS).view_of(), bad_magic)
+
+            let empty_rssf: [u8; 0] = []
+            assert marrow.Save.save_blob(RS_SAVE_KEY_EXT_SHORTFALLS, empty_rssf)
+            assert !on_world_save()
+            assert rhk_world_blob_probe() == -1i64
+            on_shutdown()
+        }
+    }
+
+    // 4. An Absent-status live box created by placing a block with an untracked RSSF merges both.
+    let sim4: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim4)
+    let _p4 = marrow.sim_add_player(sim4, 1u32, 0i32, marrow.Vec3d { x: 0.5f64, y: 65.0f64, z: 0.5f64 })
+    let h_ctrl: u64 = rs_canonical_block_key(RS_CONTROLLER, RS_COLOR_DEFAULT_NETWORK).id_hash
+    provide { marrow.SimHostV2(sim4) } {
+        reset_rs_live_state()
+        assert marrow.Save.save_blob(RS_SAVE_KEY_EXT_SHORTFALLS, legacy.view_of())
+        marrow.sim_set_event_context(sim4, rlh_t_v28_ev(20u16, 0i32, 1i32, 64i32, 1i32, 0u32, 1u32, h_ctrl, 0u64, 0u32))
+        assert on_block_place()
+        assert on_world_save()
+        reset_rs_live_state()
+        assert on_world_load()
+        assert rs_live_state_snapshot().node_count == 1u32
+        let got4: Vec<(u64, i64)> = rs_hooks_take_external_withdrawal_shortfalls()
+        assert got4.len() == 1u64 && rlh_bag_get(got4.view_of(), iron.bits) == 4i64
+        on_shutdown()
+    }
+}
+
+test "rs_rssf_hydration_rejects_oversized_marked_mtlv" {
+    let max_bytes: u64 = RS_LIVE_SAVE_DEFAULT_MAX_BYTES.to_u64()
+    // 1,048,572 pairs + 16 * (7-byte field header + 4-byte count) + MTLV frame exceeds 16 MiB.
+    assert !rhk_shortfalls_fit_budget(1_048_572u64)
+
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    // 1. Repro: 983,040 shortfalls in world + 65,532 distinct new keys in RSSF (1,048,572 total).
+    let base: RsLiveState = RsLiveState.new()
+    let _: u32 = RsNodePool.add_controller(mut base.world.nodes, 0i32, 0i32, 64i32, 0i32, RS_COLOR_LIGHT_BLUE, 1_000i64, 1_000i64)
+    let n_world: u64 = 983_040u64
+    let i: u64 = 0u64
+    while i < n_world {
+        let rk: resource.ResourceKey = rat_ikm((1u64 + (i / 1024u64)).to_u32(), (i % 1024u64).to_u32())
+        base.world.ext_withdrawal_shortfalls.push((rk.bits, 1i64))
+        i += 1u64
+    }
+    let n_rssf: u64 = 65_532u64
+    let rssf_big: Vec<(u64, i64)> = Vec.with_capacity<(u64, i64)>(n_rssf)
+    i = 0u64
+    while i < n_rssf {
+        let rk: resource.ResourceKey = rat_ikm((2_000u64 + (i / 1024u64)).to_u32(), (i % 1024u64).to_u32())
+        rssf_big.push((rk.bits, 1i64))
+        i += 1u64
+    }
+    let raw_big: Vec<u8> = rat_encode_rssf(rssf_big.view_of())
+
+    provide { marrow.SimHostV2(sim) } {
+        reset_rs_live_state()
+        assert rs_hooks_world_save(base)
+        assert marrow.Save.save_blob(RS_SAVE_KEY_EXT_SHORTFALLS, raw_big.view_of())
+        assert !on_world_load()
+        assert !rs_live_state_snapshot().has_world
+        let untouched: RsLiveState = RsLiveState.new()
+        assert !rs_hooks_world_load(mut untouched)
+        assert untouched.world.ext_withdrawal_shortfalls.len() == 0u64
+
+        // 2. Tight boundary: passes rhk_shortfalls_fit_budget and unmarked MTLV limit, yet fails
+        //    once the rest of the MTLV and the 39-byte absorbed marker are included.
+        let cleared: Vec<u8> = rat_encode_rssf([])
+        assert marrow.Save.save_blob(RS_SAVE_KEY_EXT_SHORTFALLS, cleared.view_of())
+        while base.world.ext_withdrawal_shortfalls.len() < 1_048_000u64 {
+            let idx: u64 = base.world.ext_withdrawal_shortfalls.len()
+            let rk: resource.ResourceKey = rat_ikm((1u64 + (idx / 1024u64)).to_u32(), (idx % 1024u64).to_u32())
+            base.world.ext_withdrawal_shortfalls.push((rk.bits, 1i64))
+        }
+        let tlv_res: Result<Vec<u8>, save.SaveError> = try encode_rs_mtlv(base)
+        let tlv0_len: u64 = match tlv_res {
+            .Ok(v) => v.len(),
+            .Err(_) => 0u64,
+        }
+        assert tlv0_len > 0u64 && max_bytes > tlv0_len + 39u64
+        let k_fit: u64 = (max_bytes - tlv0_len - 39u64) / 16u64
+        i = 0u64
+        while i < k_fit {
+            let idx: u64 = base.world.ext_withdrawal_shortfalls.len()
+            let rk: resource.ResourceKey = rat_ikm((1u64 + (idx / 1024u64)).to_u32(), (idx % 1024u64).to_u32())
+            base.world.ext_withdrawal_shortfalls.push((rk.bits, 1i64))
+            i += 1u64
+        }
+        let fit_len: u64 = base.world.ext_withdrawal_shortfalls.len()
+        assert rhk_shortfalls_fit_budget(fit_len + 1u64)
+        assert rs_hooks_world_save(base)
+
+        let one_more: resource.ResourceKey = rat_ikm(9_000u32, 1u32)
+        let raw_over: Vec<u8> = rat_encode_rssf([(one_more.bits, 2i64)])
+        assert marrow.Save.save_blob(RS_SAVE_KEY_EXT_SHORTFALLS, raw_over.view_of())
+        assert !on_world_load()
+        assert !rs_live_state_snapshot().has_world
+
+        // Merging into an existing key adds zero distinct entries, so load and marked save succeed.
+        let existing_key: u64 = base.world.ext_withdrawal_shortfalls[0u64].0
+        let raw_same: Vec<u8> = rat_encode_rssf([(existing_key, 5i64)])
+        assert marrow.Save.save_blob(RS_SAVE_KEY_EXT_SHORTFALLS, raw_same.view_of())
+        assert on_world_load()
+        assert on_world_save()
+        let got: Vec<(u64, i64)> = rs_hooks_take_external_withdrawal_shortfalls()
+        assert got.len() == fit_len && got[0u64].1 == 6i64
+        on_shutdown()
+    }
+}
+
+test "rs_jei_rollback_preserves_refund_with_void_excess_disk" {
+    let x1: resource.ResourceKey = rat_ikm(411u32, 1u32)
+    let x2: resource.ResourceKey = rat_ikm(411u32, 2u32)
+    let y1: resource.ResourceKey = rat_ikm(413u32, 1u32)
+    let y2: resource.ResourceKey = rat_ikm(413u32, 2u32)
+    let z1: resource.ResourceKey = rat_ikm(414u32, 1u32)
+    let z2: resource.ResourceKey = rat_ikm(414u32, 2u32)
+    let filler: resource.ResourceKey = rat_ik(415u32)
+    let out_item: resource.ResourceKey = rat_ik(412u32)
+
+    let f1: craft.Ingredient = craft.Ingredient { key_or_tag: x1.bits, is_tag: false, match_meta: false, reusable: false, count: 1i64 }
+    let fz1: craft.Ingredient = craft.Ingredient { key_or_tag: z1.bits, is_tag: false, match_meta: false, reusable: false, count: 1i64 }
+    let fy2: craft.Ingredient = craft.Ingredient { key_or_tag: y1.bits, is_tag: false, match_meta: false, reusable: false, count: 2i64 }
+
+    // 1. High-priority full disk with void_excess = true must not discard Z@2 on rollback.
+    let st: RsLiveState = rat_jei_world()
+    let chest: resource.Inventory = resource.Inventory.new(4u64, 64i64)
+    assert resource.Inventory.insert(mut chest, y2, 1i64, false) == 1i64
+    let dummy: resource.Inventory = resource.Inventory.new(4u64, 64i64)
+    assert resource.Inventory.insert(mut dummy, y2, 1i64, false) == 1i64
+    st.ext_invs.push(move chest)
+    st.ext_invs.push(move dummy)
+    assert RsWorld.mount_external_storage(
+        mut st.world, 0i32, 1i32, 64i32, 0i32, RS_COLOR_GRAY, 311u32, 0u32, -1i32, storage.ACCESS_BOTH, st.ext_invs[0u64],
+    ).is_some()
+    assert RsWorld.mount_external_storage(
+        mut st.world, 0i32, 0i32, 64i32, 1i32, RS_COLOR_GRAY, 312u32, 1u32, -1i32, storage.ACCESS_BOTH, st.ext_invs[1u64],
+    ).is_some()
+    st.world.nodes.ext_inv_idx[1u64] = 0u32
+    RsWorld.rebuild_network_graph(mut st.world)
+
+    assert resource.Inventory.insert(mut st.player_inv, x2, 1i64, false) == 1i64
+    assert storage.StorageNetwork.insert(mut st.world.storage, z2, 1i64, false) == 1i64
+
+    let void_disk: storage.StorageDisk = storage.StorageDisk.new(99u64, 1u64, storage.KIND_MASK_ITEM, 10i64)
+    void_disk.priority = 100i32
+    void_disk.void_excess = true
+    let fill_res = storage.StorageDisk.insert(mut void_disk, filler, 10i64, false)
+    assert fill_res.stored == 10i64
+    let _ = storage.StorageNetwork.mount_disk(mut st.world.storage, move void_disk)
+
+    let _: u32 = craft.RecipeIndex.add_simple(mut st.world.recipes, 951u32, .Shapeless, [f1, fz1, fy2], [craft.Output.guaranteed(out_item.bits, 1i64)], "RV1")
+    craft.RecipeIndex.build(mut st.world.recipes)
+
+    let res: net.JeiTransferResultS2c = rat_jei_xfer(mut st, 951u32, .CraftOne)
+    assert res.status == .MissingIngredients && res.craft_count == 0u32
+    assert storage.StorageNetwork.get(st.world.storage, z2) == 1i64
+    assert resource.Inventory.count_of(st.player_inv, x2, true) == 1i64
+    assert st.world.storage.disks[1u64].void_excess
+    assert st.world.overflow_items.len() == 0u64
+
+    // 2. When all backing mounts are extract-only and the only insertable disk is full with
+    //    void_excess, Z@2 falls back to player inventory (not voided) and void_excess stays enabled.
+    let st2: RsLiveState = rat_jei_world()
+    let chest2: resource.Inventory = resource.Inventory.new(4u64, 64i64)
+    assert resource.Inventory.insert(mut chest2, y2, 1i64, false) == 1i64
+    let dummy2: resource.Inventory = resource.Inventory.new(4u64, 64i64)
+    assert resource.Inventory.insert(mut dummy2, y2, 1i64, false) == 1i64
+    st2.ext_invs.push(move chest2)
+    st2.ext_invs.push(move dummy2)
+    assert RsWorld.mount_external_storage(
+        mut st2.world, 0i32, 1i32, 64i32, 0i32, RS_COLOR_GRAY, 313u32, 0u32, -1i32, storage.ACCESS_EXTRACT_ONLY, st2.ext_invs[0u64],
+    ).is_some()
+    assert RsWorld.mount_external_storage(
+        mut st2.world, 0i32, 0i32, 64i32, 1i32, RS_COLOR_GRAY, 314u32, 1u32, -1i32, storage.ACCESS_EXTRACT_ONLY, st2.ext_invs[1u64],
+    ).is_some()
+    st2.world.nodes.ext_inv_idx[1u64] = 0u32
+    RsWorld.rebuild_network_graph(mut st2.world)
+
+    assert resource.Inventory.insert(mut st2.player_inv, x2, 1i64, false) == 1i64
+    assert storage.StorageNetwork.insert(mut st2.world.storage, z2, 1i64, false) == 1i64
+    st2.world.storage.disks[0u64].access_mode = storage.ACCESS_EXTRACT_ONLY
+
+    let void_disk2: storage.StorageDisk = storage.StorageDisk.new(99u64, 2u64, storage.KIND_MASK_ITEM, 10i64)
+    void_disk2.priority = 100i32
+    void_disk2.void_excess = true
+    let fill_res2 = storage.StorageDisk.insert(mut void_disk2, filler, 10i64, false)
+    assert fill_res2.stored == 10i64
+    let _ = storage.StorageNetwork.mount_disk(mut st2.world.storage, move void_disk2)
+
+    let _: u32 = craft.RecipeIndex.add_simple(mut st2.world.recipes, 952u32, .Shapeless, [f1, fz1, fy2], [craft.Output.guaranteed(out_item.bits, 1i64)], "RV2")
+    craft.RecipeIndex.build(mut st2.world.recipes)
+
+    let res2: net.JeiTransferResultS2c = rat_jei_xfer(mut st2, 952u32, .CraftOne)
+    assert res2.status == .MissingIngredients && res2.craft_count == 0u32
+    assert storage.StorageNetwork.get(st2.world.storage, z2) == 0i64
+    assert resource.Inventory.count_of(st2.player_inv, z2, true) == 1i64
+    assert resource.Inventory.count_of(st2.player_inv, x2, true) == 1i64
+    assert st2.world.storage.disks[1u64].void_excess
+}
+
+test "rs_jei_reserves_exact_inputs_before_fuzzy_and_pins_batches" {
+    let x1: resource.ResourceKey = rat_ikm(421u32, 1u32)
+    let x2: resource.ResourceKey = rat_ikm(421u32, 2u32)
+    let x3: resource.ResourceKey = rat_ikm(421u32, 3u32)
+    let out_item: resource.ResourceKey = rat_ik(422u32)
+    let fx1: craft.Ingredient = craft.Ingredient { key_or_tag: x1.bits, is_tag: false, match_meta: false, reusable: false, count: 1i64 }
+    let ex2: craft.Ingredient = craft.Ingredient { key_or_tag: x2.bits, is_tag: false, match_meta: true, reusable: false, count: 1i64 }
+
+    // 1. CraftOne with [fuzzy X@1, exact X@2], one X@2 and one X@3 -> fills [X@3, X@2].
+    let st1: RsLiveState = rat_jei_world()
+    let _: u32 = craft.RecipeIndex.add_simple(mut st1.world.recipes, 961u32, .Shapeless, [fx1, ex2], [craft.Output.guaranteed(out_item.bits, 1i64)], "EF1")
+    craft.RecipeIndex.build(mut st1.world.recipes)
+    assert storage.StorageNetwork.insert(mut st1.world.storage, x2, 1i64, false) == 1i64
+    assert resource.Inventory.insert(mut st1.player_inv, x3, 1i64, false) == 1i64
+    let r1: net.JeiTransferResultS2c = rat_jei_xfer(mut st1, 961u32, .CraftOne)
+    assert r1.status == .Ok && r1.craft_count == 1u32
+    assert st1.rlh_cg_matrix_keys[0u64] == x3.bits
+    assert st1.rlh_cg_matrix_keys[1u64] == x2.bits
+    assert storage.StorageNetwork.get(st1.world.storage, x2) == 0i64
+    assert resource.Inventory.count_of(st1.player_inv, x3, true) == 0i64
+
+    // 2. Only X@2 available -> exact slot 1 claims X@2 first, so missing_mask reports slot 0.
+    let st2: RsLiveState = rat_jei_world()
+    let _: u32 = craft.RecipeIndex.add_simple(mut st2.world.recipes, 961u32, .Shapeless, [fx1, ex2], [craft.Output.guaranteed(out_item.bits, 1i64)], "EF1")
+    craft.RecipeIndex.build(mut st2.world.recipes)
+    assert storage.StorageNetwork.insert(mut st2.world.storage, x2, 1i64, false) == 1i64
+    let r2: net.JeiTransferResultS2c = rat_jei_xfer(mut st2, 961u32, .CraftOne)
+    assert r2.status == .MissingIngredients && r2.craft_count == 0u32
+    assert r2.missing_mask == 1u64 && r2.missing_count == 1u8
+    assert storage.StorageNetwork.get(st2.world.storage, x2) == 1i64
+
+    // 3. Exact tag slot is reserved before fuzzy slot, and CraftAll pins the batch-0 assignment.
+    let st3: RsLiveState = rat_jei_world()
+    let tag_id: u64 = 0x8888_4321u64
+    craft.TagStore.add_member(mut st3.world.tags, tag_id, x2.bits)
+    craft.TagStore.build(mut st3.world.tags)
+    let etag: craft.Ingredient = craft.Ingredient { key_or_tag: tag_id, is_tag: true, match_meta: true, reusable: false, count: 1i64 }
+    let _: u32 = craft.RecipeIndex.add_simple(mut st3.world.recipes, 962u32, .Shapeless, [fx1, etag], [craft.Output.guaranteed(out_item.bits, 1i64)], "EF2")
+    craft.RecipeIndex.build(mut st3.world.recipes)
+    assert storage.StorageNetwork.insert(mut st3.world.storage, x2, 1i64, false) == 1i64
+    assert storage.StorageNetwork.insert(mut st3.world.storage, x3, 2i64, false) == 2i64
+    let r3: net.JeiTransferResultS2c = rat_jei_xfer(mut st3, 962u32, .CraftAll)
+    assert r3.status == .Ok && r3.craft_count == 1u32
+    assert st3.rlh_cg_matrix_keys[0u64] == x3.bits
+    assert st3.rlh_cg_matrix_keys[1u64] == x2.bits
+    assert storage.StorageNetwork.get(st3.world.storage, x3) == 1i64
+
+    // 4. Multi-batch CraftAll pins [X@1, X@2] and leaves X@3 untouched.
+    let st4: RsLiveState = rat_jei_world()
+    let _: u32 = craft.RecipeIndex.add_simple(mut st4.world.recipes, 961u32, .Shapeless, [fx1, ex2], [craft.Output.guaranteed(out_item.bits, 1i64)], "EF1")
+    craft.RecipeIndex.build(mut st4.world.recipes)
+    assert storage.StorageNetwork.insert(mut st4.world.storage, x1, 2i64, false) == 2i64
+    assert storage.StorageNetwork.insert(mut st4.world.storage, x2, 2i64, false) == 2i64
+    assert storage.StorageNetwork.insert(mut st4.world.storage, x3, 2i64, false) == 2i64
+    let r4: net.JeiTransferResultS2c = rat_jei_xfer(mut st4, 961u32, .CraftAll)
+    assert r4.status == .Ok && r4.craft_count == 2u32
+    assert st4.rlh_cg_matrix_keys[0u64] == x1.bits
+    assert st4.rlh_cg_matrix_keys[1u64] == x2.bits
+    assert storage.StorageNetwork.get(st4.world.storage, x1) == 0i64
+    assert storage.StorageNetwork.get(st4.world.storage, x2) == 0i64
+    assert storage.StorageNetwork.get(st4.world.storage, x3) == 2i64
+}

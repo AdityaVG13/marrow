@@ -7036,6 +7036,16 @@ priv fn rlh_ghost_hash_to_resource_key(st: RsLiveState, item_hash: u64, meta_id:
     rs_canonical_to_resource_key(content.CanonicalKey.new(content.RES_KIND_ITEM, item_hash), meta_id)
 }
 
+priv fn rlh_ingredient_pass(ing: craft.Ingredient) -> u8 {
+    if !ing.is_tag && ing.match_meta {
+        0u8
+    } else if ing.is_tag && ing.match_meta {
+        1u8
+    } else {
+        2u8
+    }
+}
+
 /// Applies a decoded `net.JeiTransferC2sV2` packet against the active local `PatternGrid` or
 /// `CraftingGrid` binding:
 /// - `PatternGrid`: populates ghost inputs `36..44` and outputs `45..53`, auto-switches
@@ -7240,43 +7250,57 @@ pub fn rs_handle_jei_transfer_v2(
             step_claimed.push(claimed[ci])
             ci += 1u64
         }
-        let s: u64 = 0u64
-        while s < in_len {
-            let ing: craft.Ingredient = st.world.recipes.ingredients[in_off + s]
-            if batches > 0i64 && ing.reusable {
-                step_keys[s] = slot_keys[s]
-                s += 1u64
-                continue
-            }
-            let pinned: u64 = if batches > 0i64 { slot_keys[s] } else { 0u64 }
-            match rlh_find_ingredient_key_for_transfer(mut st, can_extract_s, ing, step_claimed.view_of(), pinned) {
-                .Some(rk) => {
-                    if batches > 0i64 && slot_keys[s] != rk.bits {
-                        step_ok = false
-                        break
-                    }
-                    step_keys[s] = rk.bits
-                    rlh_bag_add(mut step_claimed, rk.bits, ing.count)
-                },
-                .None => {
-                    step_ok = false
-                    if batches == 0i64 {
-                        missing_mask = missing_mask | (1u64 << s)
-                        if missing_count < 255u8 {
-                            missing_count += 1u8
+        // Reserve strictly exact inputs before exact tags and fuzzy inputs on the first batch
+        // so a flexible slot cannot claim the sole exact match needed by a later slot.
+        let pass_count: u8 = if batches == 0i64 { 3u8 } else { 1u8 }
+        let pass: u8 = 0u8
+        while pass < pass_count {
+            let s: u64 = 0u64
+            while s < in_len {
+                let ing: craft.Ingredient = st.world.recipes.ingredients[in_off + s]
+                if batches == 0i64 && rlh_ingredient_pass(ing) != pass {
+                    s += 1u64
+                    continue
+                }
+                if batches > 0i64 && ing.reusable {
+                    step_keys[s] = slot_keys[s]
+                    s += 1u64
+                    continue
+                }
+                let pinned: u64 = if batches > 0i64 { slot_keys[s] } else { 0u64 }
+                match rlh_find_ingredient_key_for_transfer(mut st, can_extract_s, ing, step_claimed.view_of(), pinned) {
+                    .Some(rk) => {
+                        if batches > 0i64 && slot_keys[s] != rk.bits {
+                            step_ok = false
+                            break
                         }
-                    } else {
-                        break
-                    }
-                },
+                        step_keys[s] = rk.bits
+                        rlh_bag_add(mut step_claimed, rk.bits, ing.count)
+                    },
+                    .None => {
+                        step_ok = false
+                        if batches == 0i64 {
+                            missing_mask = missing_mask | (1u64 << s)
+                            if missing_count < 255u8 {
+                                missing_count += 1u8
+                            }
+                        } else {
+                            break
+                        }
+                    },
+                }
+                s += 1u64
             }
-            s += 1u64
+            if !step_ok && batches > 0i64 {
+                break
+            }
+            pass += 1u8
         }
         if !step_ok {
             break
         }
         claimed = move step_claimed
-        s = 0u64
+        let s: u64 = 0u64
         while s < in_len {
             let ing_c: craft.Ingredient = st.world.recipes.ingredients[in_off + s]
             slot_keys[s] = step_keys[s]
@@ -7343,7 +7367,7 @@ pub fn rs_handle_jei_transfer_v2(
                 let back_p: i64 = resource.Inventory.insert(mut st.player_inv, rrk, rem_p, false)
                 rem_p -= back_p
                 if rem_p > 0i64 {
-                    let back_s: i64 = storage.StorageNetwork.insert(mut st.world.storage, rrk, rem_p, false)
+                    let back_s: i64 = insert_no_void(mut st.world.storage, rrk, rem_p)
                     rem_p -= back_s
                     if back_s > 0i64 {
                         inv_changed = true
@@ -7356,7 +7380,7 @@ pub fn rs_handle_jei_transfer_v2(
             }
             let rem_s: i64 = taken_s[ri]
             if rem_s > 0i64 {
-                let back_s2: i64 = storage.StorageNetwork.insert(mut st.world.storage, rrk, rem_s, false)
+                let back_s2: i64 = insert_no_void(mut st.world.storage, rrk, rem_s)
                 rem_s -= back_s2
                 if rem_s > 0i64 {
                     let back_p2: i64 = resource.Inventory.insert(mut st.player_inv, rrk, rem_s, false)

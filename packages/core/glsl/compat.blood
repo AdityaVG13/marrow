@@ -3136,16 +3136,60 @@ priv fn compat_stmt_scope_active(st: CompatState) -> bool {
     n > 0u64 && st.stmt_scopes[n - 1u64].brace_depth == st.brace_depth
 }
 
-priv fn compat_peek_else(raw: [u8], pos: u64, limit: u64) -> bool {
-    let next_p: u64 = compat_skip_ws_comments(raw, pos, limit)
-    if next_p >= limit || !is_ident_start(raw[next_p]) {
+priv fn compat_peek_else(raw: [u8], pos: u64, limit: u64, in_define: bool) -> bool {
+    let p: u64 = pos
+    let at_line_start: bool = false
+    while p < limit {
+        let c: u8 = raw[p]
+        if c == CC_LF {
+            p += 1u64
+            at_line_start = !in_define
+        } else if c == CC_CR || is_hspace(c) {
+            p += 1u64
+        } else if is_line_comment_at(raw, p, limit) {
+            p = compat_skip_line_comment(raw, p, limit)
+            at_line_start = false
+        } else if is_block_open_at(raw, p, limit) {
+            p = compat_skip_block_comment(raw, p, limit)
+            at_line_start = false
+        } else if !in_define && at_line_start && c == CC_HASH {
+            let ce: u64 = compat_find_line_content_end(raw, p, limit)
+            let ds: u64 = skip_hspace(raw, p + 1u64, ce)
+            let de: u64 = scan_ident_end(raw, ds, ce)
+            if !compat_bytes_eq(raw[ds..de], "line") {
+                return false
+            }
+            let end_ce: u64 = ce
+            let end_nl: u64 = compat_after_newline(raw, ce, limit)
+            while compat_ends_with_backslash(raw, p, end_ce) && end_nl < limit {
+                end_ce = compat_find_line_content_end(raw, end_nl, limit)
+                end_nl = compat_after_newline(raw, end_ce, limit)
+            }
+            let in_blk: bool = compat_scan_block_comment_state(raw, de, end_ce, false)
+            p = end_nl
+            if in_blk {
+                while p < limit && !is_block_close_at(raw, p, limit) {
+                    p += 1u64
+                }
+                if p < limit {
+                    p += 2u64
+                }
+                at_line_start = false
+            } else {
+                at_line_start = true
+            }
+        } else {
+            break
+        }
+    }
+    if p >= limit || !is_ident_start(raw[p]) {
         return false
     }
-    let ie: u64 = scan_ident_end(raw, next_p, limit)
-    compat_bytes_eq(raw[next_p..ie], "else")
+    let ie: u64 = scan_ident_end(raw, p, limit)
+    compat_bytes_eq(raw[p..ie], "else")
 }
 
-priv fn compat_finish_stmt(raw: [u8], after_pos: u64, limit: u64, mut st: CompatState) {
+priv fn compat_finish_stmt(raw: [u8], after_pos: u64, limit: u64, in_define: bool, mut st: CompatState) {
     while st.stmt_scopes.len() > 0u64 {
         let top_idx: u64 = st.stmt_scopes.len() - 1u64
         let top: CompatStmtScope = st.stmt_scopes[top_idx]
@@ -3153,7 +3197,7 @@ priv fn compat_finish_stmt(raw: [u8], after_pos: u64, limit: u64, mut st: Compat
             break
         }
         if top.kind == CS_SCOPE_IF {
-            if compat_peek_else(raw, after_pos, limit) {
+            if compat_peek_else(raw, after_pos, limit, in_define) {
                 st.stmt_scopes[top_idx].kind = CS_SCOPE_IF_WAIT_ELSE
                 break
             }
@@ -3440,7 +3484,7 @@ priv fn compat_emit_tokens(
                         st.cur_fn_local_mask = 0u32
                         st.stmt_scopes.clear()
                     } else if !was_member_block && st.paren_depth == 0u32 {
-                        compat_finish_stmt(raw, p + 1u64, limit, mut st)
+                        compat_finish_stmt(raw, p + 1u64, limit, in_define, mut st)
                     }
                     st.ctrl_header_kind = CS_CTRL_NONE
                     st.ctrl_header_state = 0u8
@@ -3453,7 +3497,7 @@ priv fn compat_emit_tokens(
                         st.cur_fn_local_mask = 0u32
                         st.stmt_scopes.clear()
                     } else {
-                        compat_finish_stmt(raw, p + 1u64, limit, mut st)
+                        compat_finish_stmt(raw, p + 1u64, limit, in_define, mut st)
                     }
                     st.ctrl_header_kind = CS_CTRL_NONE
                     st.ctrl_header_state = 0u8
