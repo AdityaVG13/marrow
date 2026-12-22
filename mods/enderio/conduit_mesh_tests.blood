@@ -1,0 +1,962 @@
+namespace enderio
+
+// Comprehensive unit, geometry, non-overlap, outward-normal, facade, 64-mask,
+// 256-case seeded fuzz (`0x6D6172726F77u64`), and `@budget(max_heap_allocs: 0)`
+// tests for `mods/enderio/conduit_mesh.blood`.
+//
+// All private items use the `ecm_t_` / `ECM_T_` prefix.
+
+priv const ECM_T_SEED: u64 = 0x6D6172726F77u64
+priv const ECM_T_EPS: f32 = 1.0e-5f32
+priv const ECM_T_PX: f32 = 0.0625f32
+
+@overflow(wrap)
+priv fn ecm_t_rng_next(mut state: [u64; 1]) -> u64 {
+    state[0u64] = state[0u64] + 0x9E37_79B9_7F4A_7C15u64
+    let z: u64 = state[0u64]
+    let z2: u64 = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    let z3: u64 = (z2 ^ (z2 >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z3 ^ (z3 >> 31u64)
+}
+
+priv fn ecm_t_approx(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+priv fn ecm_t_u16_to_i16(v: u16) -> i16 {
+    v.to_i16()
+}
+
+/// Exact CPU mirror of `octDecode` in `packages/engine/gpu/shaders3d.blood`.
+priv fn ecm_t_oct_decode(ex_i16: i16, ey_i16: i16) -> (f32, f32, f32) {
+    let ex: f32 = std.num.clamp<f32>(ex_i16.to_f32() / 32767.0f32, -1.0f32, 1.0f32)
+    let ey: f32 = std.num.clamp<f32>(ey_i16.to_f32() / 32767.0f32, -1.0f32, 1.0f32)
+    let ez: f32 = 1.0f32 - std.f32.abs(ex) - std.f32.abs(ey)
+    let vx: f32 = ex
+    let vy: f32 = ey
+    if ez < 0.0f32 {
+        let sx: f32 = if ex >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+        let sy: f32 = if ey >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+        vx = (1.0f32 - std.f32.abs(ey)) * sx
+        vy = (1.0f32 - std.f32.abs(ex)) * sy
+    }
+    let len_sq: f32 = vx * vx + vy * vy + ez * ez
+    assert len_sq > 1.0e-8f32 && std.f32.is_finite(len_sq)
+    let inv: f32 = 1.0f32 / std.f32.sqrt(len_sq)
+    (vx * inv, vy * inv, ez * inv)
+}
+
+priv fn ecm_t_vpos(vb: [u8], vi: u32) -> (f32, f32, f32) {
+    let off: u64 = vi.to_u64() * EIO_CONDUIT_VERTEX_BYTES
+    (
+        wire.get_f32_le(vb, off + 0u64),
+        wire.get_f32_le(vb, off + 4u64),
+        wire.get_f32_le(vb, off + 8u64),
+    )
+}
+
+priv fn ecm_t_vnorm(vb: [u8], vi: u32) -> (f32, f32, f32) {
+    let off: u64 = vi.to_u64() * EIO_CONDUIT_VERTEX_BYTES
+    let nx: i16 = ecm_t_u16_to_i16(wire.get_u16_le(vb, off + 12u64))
+    let ny: i16 = ecm_t_u16_to_i16(wire.get_u16_le(vb, off + 14u64))
+    ecm_t_oct_decode(nx, ny)
+}
+
+priv fn ecm_t_vtan(vb: [u8], vi: u32) -> (f32, f32, f32) {
+    let off: u64 = vi.to_u64() * EIO_CONDUIT_VERTEX_BYTES
+    let tx: i16 = ecm_t_u16_to_i16(wire.get_u16_le(vb, off + 16u64))
+    let ty: i16 = ecm_t_u16_to_i16(wire.get_u16_le(vb, off + 18u64))
+    ecm_t_oct_decode(tx, ty)
+}
+
+priv fn ecm_t_vpal(vb: [u8], vi: u32) -> u8 {
+    let off: u64 = vi.to_u64() * EIO_CONDUIT_VERTEX_BYTES
+    let u_raw: u16 = wire.get_u16_le(vb, off + 20u64)
+    let v_raw: u16 = wire.get_u16_le(vb, off + 22u64)
+    let u: f32 = u_raw.to_f32() / 65535.0f32
+    let v: f32 = v_raw.to_f32() / 65535.0f32
+    assert ecm_t_approx(v, 0.5f32, 0.001f32)
+    let idx_f: f32 = std.f32.floor(u * EIO_CONDUIT_PALETTE_WIDTH.to_f32())
+    assert idx_f >= 0.0f32 && idx_f < EIO_CONDUIT_PALETTE_WIDTH.to_f32()
+    idx_f.to_u8()
+}
+
+priv fn ecm_t_dot(ax: f32, ay: f32, az: f32, bx: f32, by: f32, bz: f32) -> f32 {
+    ax * bx + ay * by + az * bz
+}
+
+priv fn ecm_t_validate_mesh_stream(vb: [u8], ib: [u32], quads: u32) -> u16 {
+    let expected_verts: u32 = quads * 4u32
+    let expected_idxs: u32 = quads * 6u32
+    assert vb.len() == expected_verts.to_u64() * EIO_CONDUIT_VERTEX_BYTES
+    assert ib.len() == expected_idxs.to_u64()
+
+    let seen_pal_mask: u16 = 0u16
+    let vi: u32 = 0u32
+    while vi < expected_verts {
+        let off: u64 = vi.to_u64() * EIO_CONDUIT_VERTEX_BYTES
+        let (px, py, pz): (f32, f32, f32) = ecm_t_vpos(vb, vi)
+        assert std.f32.is_finite(px) && std.f32.is_finite(py) && std.f32.is_finite(pz)
+        assert px >= 0.0f32 && px <= 1.0f32
+        assert py >= 0.0f32 && py <= 1.0f32
+        assert pz >= 0.0f32 && pz <= 1.0f32
+
+        let (nx, ny, nz): (f32, f32, f32) = ecm_t_vnorm(vb, vi)
+        let nlen: f32 = std.f32.sqrt(ecm_t_dot(nx, ny, nz, nx, ny, nz))
+        assert ecm_t_approx(nlen, 1.0f32, 0.002f32)
+
+        // Every box face must decode to one of the 6 unit cardinal normals.
+        let is_cardinal: bool =
+            (ecm_t_approx(std.f32.abs(nx), 1.0f32, 0.002f32) && std.f32.abs(ny) < 0.002f32 && std.f32.abs(nz) < 0.002f32)
+            || (std.f32.abs(nx) < 0.002f32 && ecm_t_approx(std.f32.abs(ny), 1.0f32, 0.002f32) && std.f32.abs(nz) < 0.002f32)
+            || (std.f32.abs(nx) < 0.002f32 && std.f32.abs(ny) < 0.002f32 && ecm_t_approx(std.f32.abs(nz), 1.0f32, 0.002f32))
+        assert is_cardinal
+
+        let (tx, ty, tz): (f32, f32, f32) = ecm_t_vtan(vb, vi)
+        let tlen: f32 = std.f32.sqrt(ecm_t_dot(tx, ty, tz, tx, ty, tz))
+        assert ecm_t_approx(tlen, 1.0f32, 0.002f32)
+        assert std.f32.abs(ecm_t_dot(nx, ny, nz, tx, ty, tz)) < 0.01f32
+
+        let pal: u8 = ecm_t_vpal(vb, vi)
+        seen_pal_mask = seen_pal_mask | (1u16 << pal.to_u16())
+
+        assert vb[off + 24u64] == 0u8
+        assert vb[off + 25u64] == 0u8
+        assert vb[off + 26u64] == 0u8
+        assert vb[off + 27u64] == 0u8
+        assert vb[off + 28u64] == 255u8
+        assert vb[off + 29u64] == 0u8
+        assert vb[off + 30u64] == 0u8
+        assert vb[off + 31u64] == 0u8
+        vi += 1u32
+    }
+
+    let ii: u64 = 0u64
+    let ilen: u64 = ib.len()
+    while ii < ilen {
+        let i0: u32 = ib[ii]
+        let i1: u32 = ib[ii + 1u64]
+        let i2: u32 = ib[ii + 2u64]
+        assert i0 < expected_verts && i1 < expected_verts && i2 < expected_verts
+
+        let (x0, y0, z0): (f32, f32, f32) = ecm_t_vpos(vb, i0)
+        let (x1, y1, z1): (f32, f32, f32) = ecm_t_vpos(vb, i1)
+        let (x2, y2, z2): (f32, f32, f32) = ecm_t_vpos(vb, i2)
+        let ux: f32 = x1 - x0
+        let uy: f32 = y1 - y0
+        let uz: f32 = z1 - z0
+        let wx: f32 = x2 - x0
+        let wy: f32 = y2 - y0
+        let wz: f32 = z2 - z0
+        let cx: f32 = uy * wz - uz * wy
+        let cy: f32 = uz * wx - ux * wz
+        let cz: f32 = ux * wy - uy * wx
+        let clen: f32 = std.f32.sqrt(cx * cx + cy * cy + cz * cz)
+        assert clen > 1.0e-7f32
+        let gx: f32 = cx / clen
+        let gy: f32 = cy / clen
+        let gz: f32 = cz / clen
+
+        let (n0x, n0y, n0z): (f32, f32, f32) = ecm_t_vnorm(vb, i0)
+        let (n1x, n1y, n1z): (f32, f32, f32) = ecm_t_vnorm(vb, i1)
+        let (n2x, n2y, n2z): (f32, f32, f32) = ecm_t_vnorm(vb, i2)
+        assert ecm_t_dot(n0x, n0y, n0z, gx, gy, gz) > 0.999f32
+        assert ecm_t_dot(n1x, n1y, n1z, gx, gy, gz) > 0.999f32
+        assert ecm_t_dot(n2x, n2y, n2z, gx, gy, gz) > 0.999f32
+        ii += 3u64
+    }
+
+    seen_pal_mask
+}
+
+/// Checks that no two boxes in `boxes[0..count]` overlap in 3D interior volume.
+priv fn ecm_t_assert_boxes_disjoint(boxes: [EioConduitBox], count: u32) {
+    let i: u32 = 0u32
+    while i < count {
+        let a: mesh.Aabb = eio_conduit_box_to_aabb(boxes[i.to_u64()], i.to_u16())
+        assert a.max_x > a.min_x && a.max_y > a.min_y && a.max_z > a.min_z
+        assert a.min_x >= 0.0f32 && a.max_x <= 1.0f32
+        assert a.min_y >= 0.0f32 && a.max_y <= 1.0f32
+        assert a.min_z >= 0.0f32 && a.max_z <= 1.0f32
+        let j: u32 = i + 1u32
+        while j < count {
+            let b: mesh.Aabb = eio_conduit_box_to_aabb(boxes[j.to_u64()], j.to_u16())
+            assert !mesh.aabb_overlaps(a, b)
+            j += 1u32
+        }
+        i += 1u32
+    }
+}
+
+priv fn ecm_t_quad_bounds(vb: [u8], qidx: u32) -> (f32, f32, f32, f32, f32, f32) {
+    let base: u32 = qidx * 4u32
+    let (x0, y0, z0): (f32, f32, f32) = ecm_t_vpos(vb, base)
+    let min_x: f32 = x0
+    let max_x: f32 = x0
+    let min_y: f32 = y0
+    let max_y: f32 = y0
+    let min_z: f32 = z0
+    let max_z: f32 = z0
+    let k: u32 = 1u32
+    while k < 4u32 {
+        let (x, y, z): (f32, f32, f32) = ecm_t_vpos(vb, base + k)
+        if x < min_x { min_x = x }
+        if x > max_x { max_x = x }
+        if y < min_y { min_y = y }
+        if y > max_y { max_y = y }
+        if z < min_z { min_z = z }
+        if z > max_z { max_z = z }
+        k += 1u32
+    }
+    (min_x, min_y, min_z, max_x, max_y, max_z)
+}
+
+/// Checks that no two emitted quads share the same normal, lie on the same plane,
+/// and have positive 2D overlap (zero coplanar Z-fighting).
+priv fn ecm_t_assert_no_z_fighting(vb: [u8], quads: u32) {
+    let i: u32 = 0u32
+    while i < quads {
+        let (aix0, aiy0, aiz0, aix1, aiy1, aiz1) = ecm_t_quad_bounds(vb, i)
+        let (anx, any, anz) = ecm_t_vnorm(vb, i * 4u32)
+        let j: u32 = i + 1u32
+        while j < quads {
+            let (bnx, bny, bnz) = ecm_t_vnorm(vb, j * 4u32)
+            if ecm_t_dot(anx, any, anz, bnx, bny, bnz) > 0.999f32 {
+                let (bix0, biy0, biz0, bix1, biy1, biz1) = ecm_t_quad_bounds(vb, j)
+                let coplanar_overlap: bool = if std.f32.abs(anx) > 0.5f32 {
+                    ecm_t_approx(aix0, bix0, ECM_T_EPS)
+                        && (aiy0 + ECM_T_EPS < biy1 && biy0 + ECM_T_EPS < aiy1)
+                        && (aiz0 + ECM_T_EPS < biz1 && biz0 + ECM_T_EPS < aiz1)
+                } else if std.f32.abs(any) > 0.5f32 {
+                    ecm_t_approx(aiy0, biy0, ECM_T_EPS)
+                        && (aix0 + ECM_T_EPS < bix1 && bix0 + ECM_T_EPS < aix1)
+                        && (aiz0 + ECM_T_EPS < biz1 && biz0 + ECM_T_EPS < aiz1)
+                } else {
+                    ecm_t_approx(aiz0, biz0, ECM_T_EPS)
+                        && (aix0 + ECM_T_EPS < bix1 && bix0 + ECM_T_EPS < aix1)
+                        && (aiy0 + ECM_T_EPS < biy1 && biy0 + ECM_T_EPS < aiy1)
+                }
+                assert !coplanar_overlap
+            }
+            j += 1u32
+        }
+        i += 1u32
+    }
+}
+
+priv fn ecm_t_make_bundle(type_mask: u8, conn: u8, end: u8) -> ConduitBundle {
+    let b: ConduitBundle = bundle_empty(0i32, graph.pack_pos(0i32, 64i32, 0i32))
+    b.type_mask = type_mask
+    b.flags = BUNDLE_FLAG_ALIVE | BUNDLE_FLAG_LOADED
+    let t: u8 = 0u8
+    while t < EIO_CONDUIT_PRIMARY_COUNT {
+        if (type_mask & (1u8 << t)) != 0u8 {
+            b.conn_masks[t.to_u64()] = conn
+            b.end_masks[t.to_u64()] = end
+        }
+        t += 1u8
+    }
+    b
+}
+
+priv fn ecm_t_check_pal_rgba(pal: [u8], idx: u64, r: u8, g: u8, b: u8) {
+    let off: u64 = idx * 4u64
+    assert pal[off + 0u64] == r
+    assert pal[off + 1u64] == g
+    assert pal[off + 2u64] == b
+    assert pal[off + 3u64] == 255u8
+}
+
+priv fn ecm_t_assert_pair_gap(a: EioConduitBox, b: EioConduitBox, axis: u8, min_gap_px: f32) {
+    let gap: f32 = min_gap_px * ECM_T_PX
+    if axis == mesh.AXIS_X {
+        let sep_y: bool = (a.max_y + gap <= b.min_y + ECM_T_EPS) || (b.max_y + gap <= a.min_y + ECM_T_EPS)
+        let sep_z: bool = (a.max_z + gap <= b.min_z + ECM_T_EPS) || (b.max_z + gap <= a.min_z + ECM_T_EPS)
+        assert sep_y || sep_z
+    } else if axis == mesh.AXIS_Y {
+        let sep_x: bool = (a.max_x + gap <= b.min_x + ECM_T_EPS) || (b.max_x + gap <= a.min_x + ECM_T_EPS)
+        let sep_z: bool = (a.max_z + gap <= b.min_z + ECM_T_EPS) || (b.max_z + gap <= a.min_z + ECM_T_EPS)
+        assert sep_x || sep_z
+    } else {
+        let sep_x: bool = (a.max_x + gap <= b.min_x + ECM_T_EPS) || (b.max_x + gap <= a.min_x + ECM_T_EPS)
+        let sep_y: bool = (a.max_y + gap <= b.min_y + ECM_T_EPS) || (b.max_y + gap <= a.min_y + ECM_T_EPS)
+        assert sep_x || sep_y
+    }
+}
+
+priv fn ecm_t_reaches_face(boxes: [EioConduitBox], count: u32, face: u8) -> bool {
+    let i: u32 = 0u32
+    while i < count {
+        let b: EioConduitBox = boxes[i.to_u64()]
+        if face == FACE_DOWN && ecm_t_approx(b.min_y, 0.0f32, ECM_T_EPS) { return true }
+        if face == FACE_UP && ecm_t_approx(b.max_y, 1.0f32, ECM_T_EPS) { return true }
+        if face == FACE_NORTH && ecm_t_approx(b.min_z, 0.0f32, ECM_T_EPS) { return true }
+        if face == FACE_SOUTH && ecm_t_approx(b.max_z, 1.0f32, ECM_T_EPS) { return true }
+        if face == FACE_WEST && ecm_t_approx(b.min_x, 0.0f32, ECM_T_EPS) { return true }
+        if face == FACE_EAST && ecm_t_approx(b.max_x, 1.0f32, ECM_T_EPS) { return true }
+        i += 1u32
+    }
+    false
+}
+
+priv fn ecm_t_facade(active: bool, yeta_hide: bool) -> EioFacadeOptions {
+    EioFacadeOptions { facade_active: active, yeta_hide: yeta_hide }
+}
+
+priv fn ecm_t_offset_eq(got: (f32, f32), exp0: f32, exp1: f32) -> bool {
+    ecm_t_approx(got.0, exp0, ECM_T_EPS) && ecm_t_approx(got.1, exp1, ECM_T_EPS)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ecm_t_zero_alloc_probe(
+    bundle: ConduitBundle,
+    mut box_buf: [EioConduitBox; 37],
+    mut verts: Vec<u8>,
+    mut indices: Vec<u32>,
+) -> u64 {
+    let q0: u32 = eio_bundle_quad_count(bundle)
+    let q1: u32 = eio_bundle_quad_count_ex(bundle, ecm_t_facade(true, false))
+    let q2: u32 = eio_bundle_quad_count_ex(bundle, ecm_t_facade(true, true))
+    let p0: u8 = eio_conduit_palette_idx(COND_ENERGY, COND_TIER_ENDER)
+    let p1: u8 = eio_io_mode_palette_idx(.Pull)
+    let p2: u8 = eio_ep_mode_palette_idx(EP_MODE_OUT)
+    let off: (f32, f32) = ecm_conduit_offset_px(4u8, 3u8, mesh.AXIS_Z)
+    let nboxes: u32 = eio_collect_bundle_boxes(bundle, ecm_t_facade(false, false), io_config_all(.PullPush), mut box_buf)
+    let bq: u32 = if nboxes > 0u32 { eio_conduit_box_quad_count(box_buf[0u64]) } else { 0u32 }
+    let aabb: mesh.Aabb = eio_conduit_box_to_aabb(box_buf[0u64], 0u16)
+    let emitted: u32 = eio_emit_bundle_mesh(bundle, false, mut verts, mut indices)
+    assert emitted == q0
+    q0.to_u64()
+        + q1.to_u64()
+        + q2.to_u64()
+        + p0.to_u64()
+        + p1.to_u64()
+        + p2.to_u64()
+        + nboxes.to_u64()
+        + bq.to_u64()
+        + (if off.0 > 0.0f32 && aabb.max_x > aabb.min_x { 1u64 } else { 0u64 })
+}
+
+test "ecm_palette_exact_rgba8_and_uv_centers" {
+    let pal_vec: Vec<u8> = eio_conduit_palette_rgba8()
+    let pal: [u8] = pal_vec.view_of()
+    assert EIO_CONDUIT_PALETTE_WIDTH == 16u32
+    assert EIO_CONDUIT_PALETTE_HEIGHT == 1u32
+    assert pal.len() == 64u64
+
+    ecm_t_check_pal_rgba(pal, EIO_PAL_CASING_DARK.to_u64(), 0x2Eu8, 0x30u8, 0x38u8)
+    ecm_t_check_pal_rgba(pal, EIO_PAL_STEEL_RIM.to_u64(), 0x6Bu8, 0x70u8, 0x80u8)
+    ecm_t_check_pal_rgba(pal, EIO_PAL_ENERGY_BASIC.to_u64(), 0x84u8, 0xCCu8, 0x16u8)
+    ecm_t_check_pal_rgba(pal, EIO_PAL_ENERGY_ENHANCED.to_u64(), 0xD4u8, 0xA7u8, 0x2Cu8)
+    ecm_t_check_pal_rgba(pal, EIO_PAL_ENERGY_ENDER.to_u64(), 0x38u8, 0xBDu8, 0xF8u8)
+    ecm_t_check_pal_rgba(pal, EIO_PAL_FLUID_BASIC.to_u64(), 0x22u8, 0xC5u8, 0x5Eu8)
+    ecm_t_check_pal_rgba(pal, EIO_PAL_FLUID_ENHANCED.to_u64(), 0x06u8, 0xB6u8, 0xD4u8)
+    ecm_t_check_pal_rgba(pal, EIO_PAL_FLUID_ENDER.to_u64(), 0x14u8, 0xB8u8, 0xA6u8)
+    ecm_t_check_pal_rgba(pal, EIO_PAL_ITEM_BASIC.to_u64(), 0x94u8, 0xA3u8, 0xB8u8)
+    ecm_t_check_pal_rgba(pal, EIO_PAL_ITEM_ENHANCED.to_u64(), 0xCBu8, 0xD5u8, 0xE1u8)
+    ecm_t_check_pal_rgba(pal, EIO_PAL_REDSTONE.to_u64(), 0xDCu8, 0x26u8, 0x26u8)
+    ecm_t_check_pal_rgba(pal, EIO_PAL_COLLAR.to_u64(), 0x3Fu8, 0x44u8, 0x52u8)
+    ecm_t_check_pal_rgba(pal, EIO_PAL_IO_IN.to_u64(), 0xF9u8, 0x73u8, 0x16u8)
+    ecm_t_check_pal_rgba(pal, EIO_PAL_IO_OUT.to_u64(), 0x3Bu8, 0x82u8, 0xF6u8)
+    ecm_t_check_pal_rgba(pal, EIO_PAL_IO_BOTH.to_u64(), 0xA8u8, 0x55u8, 0xF7u8)
+    ecm_t_check_pal_rgba(pal, EIO_PAL_FACADE_STONE.to_u64(), 0x7Au8, 0x7Du8, 0x85u8)
+
+    // All 16 texels are pairwise distinct.
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let j: u64 = i + 1u64
+        while j < 16u64 {
+            let same: bool = pal[i * 4u64] == pal[j * 4u64]
+                && pal[i * 4u64 + 1u64] == pal[j * 4u64 + 1u64]
+                && pal[i * 4u64 + 2u64] == pal[j * 4u64 + 2u64]
+            assert !same
+            j += 1u64
+        }
+        i += 1u64
+    }
+
+    assert eio_conduit_palette_idx(COND_ENERGY, COND_TIER_BASIC) == EIO_PAL_ENERGY_BASIC
+    assert eio_conduit_palette_idx(COND_ENERGY, COND_TIER_ENHANCED) == EIO_PAL_ENERGY_ENHANCED
+    assert eio_conduit_palette_idx(COND_ENERGY, COND_TIER_ENDER) == EIO_PAL_ENERGY_ENDER
+    assert eio_conduit_palette_idx(COND_FLUID, COND_TIER_BASIC) == EIO_PAL_FLUID_BASIC
+    assert eio_conduit_palette_idx(COND_FLUID, COND_TIER_ENHANCED) == EIO_PAL_FLUID_ENHANCED
+    assert eio_conduit_palette_idx(COND_FLUID, COND_TIER_ENDER) == EIO_PAL_FLUID_ENDER
+    assert eio_conduit_palette_idx(COND_ITEM, COND_TIER_BASIC) == EIO_PAL_ITEM_BASIC
+    assert eio_conduit_palette_idx(COND_ITEM, COND_TIER_ENHANCED) == EIO_PAL_ITEM_ENHANCED
+    assert eio_conduit_palette_idx(COND_ITEM, COND_TIER_MAX) == EIO_PAL_ITEM_ENHANCED
+    assert eio_conduit_palette_idx(COND_REDSTONE, COND_TIER_BASIC) == EIO_PAL_REDSTONE
+    assert eio_conduit_palette_idx(COND_CHEMICAL, COND_TIER_BASIC) == EIO_PAL_CASING_DARK
+
+    assert eio_io_mode_palette_idx(.Pull) == EIO_PAL_IO_IN
+    assert eio_io_mode_palette_idx(.Push) == EIO_PAL_IO_OUT
+    assert eio_io_mode_palette_idx(.PullPush) == EIO_PAL_IO_BOTH
+    assert eio_io_mode_palette_idx(.Default) == EIO_PAL_IO_BOTH
+    assert eio_io_mode_palette_idx(.None) == EIO_PAL_CASING_DARK
+    assert eio_io_mode_palette_idx(.Disabled) == EIO_PAL_CASING_DARK
+
+    assert eio_ep_mode_palette_idx(EP_MODE_IN) == EIO_PAL_IO_IN
+    assert eio_ep_mode_palette_idx(EP_MODE_OUT) == EIO_PAL_IO_OUT
+    assert eio_ep_mode_palette_idx(EP_MODE_BOTH) == EIO_PAL_IO_BOTH
+    assert eio_ep_mode_palette_idx(EP_MODE_NONE) == EIO_PAL_CASING_DARK
+    assert eio_ep_mode_palette_idx(99u8) == EIO_PAL_CASING_DARK
+
+    // Every palette index 0..15 round-trips cleanly through unorm16 texel centers.
+    let pi: u8 = 0u8
+    while pi < 16u8 {
+        let (u, v): (f32, f32) = ecm_palette_uv(pi)
+        assert ecm_t_approx(v, 0.5f32, ECM_T_EPS)
+        let u16_u: u16 = ecm_unorm16(u)
+        let decoded: f32 = std.f32.floor((u16_u.to_f32() / 65535.0f32) * 16.0f32)
+        assert decoded.to_u8() == pi
+        pi += 1u8
+    }
+}
+
+test "ecm_parallel_offset_math_exact" {
+    // 1 conduit: centered (0, 0) on every axis.
+    assert ecm_t_offset_eq(ecm_conduit_offset_px(1u8, 0u8, mesh.AXIS_X), 0.0f32, 0.0f32)
+    assert ecm_t_offset_eq(ecm_conduit_offset_px(1u8, 0u8, mesh.AXIS_Y), 0.0f32, 0.0f32)
+    assert ecm_t_offset_eq(ecm_conduit_offset_px(1u8, 0u8, mesh.AXIS_Z), 0.0f32, 0.0f32)
+
+    // 2 conduits: side-by-side (-2, 0) and (+2, 0); on AXIS_X (dy, dz) -> (0, -2) and (0, +2).
+    assert ecm_t_offset_eq(ecm_conduit_offset_px(2u8, 0u8, mesh.AXIS_Z), -2.0f32, 0.0f32)
+    assert ecm_t_offset_eq(ecm_conduit_offset_px(2u8, 1u8, mesh.AXIS_Z), 2.0f32, 0.0f32)
+    assert ecm_t_offset_eq(ecm_conduit_offset_px(2u8, 0u8, mesh.AXIS_Y), -2.0f32, 0.0f32)
+    assert ecm_t_offset_eq(ecm_conduit_offset_px(2u8, 1u8, mesh.AXIS_Y), 2.0f32, 0.0f32)
+    assert ecm_t_offset_eq(ecm_conduit_offset_px(2u8, 0u8, mesh.AXIS_X), 0.0f32, -2.0f32)
+    assert ecm_t_offset_eq(ecm_conduit_offset_px(2u8, 1u8, mesh.AXIS_X), 0.0f32, 2.0f32)
+
+    // 3 conduits: triangle (-2, -2), (+2, -2), (0, +2).
+    assert ecm_t_offset_eq(ecm_conduit_offset_px(3u8, 0u8, mesh.AXIS_Z), -2.0f32, -2.0f32)
+    assert ecm_t_offset_eq(ecm_conduit_offset_px(3u8, 1u8, mesh.AXIS_Z), 2.0f32, -2.0f32)
+    assert ecm_t_offset_eq(ecm_conduit_offset_px(3u8, 2u8, mesh.AXIS_Z), 0.0f32, 2.0f32)
+    assert ecm_t_offset_eq(ecm_conduit_offset_px(3u8, 0u8, mesh.AXIS_X), -2.0f32, -2.0f32)
+    assert ecm_t_offset_eq(ecm_conduit_offset_px(3u8, 1u8, mesh.AXIS_X), -2.0f32, 2.0f32)
+    assert ecm_t_offset_eq(ecm_conduit_offset_px(3u8, 2u8, mesh.AXIS_X), 2.0f32, 0.0f32)
+
+    // 4 conduits: 2x2 grid (-2, -2), (+2, -2), (-2, +2), (+2, +2).
+    assert ecm_t_offset_eq(ecm_conduit_offset_px(4u8, 0u8, mesh.AXIS_Z), -2.0f32, -2.0f32)
+    assert ecm_t_offset_eq(ecm_conduit_offset_px(4u8, 1u8, mesh.AXIS_Z), 2.0f32, -2.0f32)
+    assert ecm_t_offset_eq(ecm_conduit_offset_px(4u8, 2u8, mesh.AXIS_Z), -2.0f32, 2.0f32)
+    assert ecm_t_offset_eq(ecm_conduit_offset_px(4u8, 3u8, mesh.AXIS_Z), 2.0f32, 2.0f32)
+    assert ecm_t_offset_eq(ecm_conduit_offset_px(4u8, 0u8, mesh.AXIS_Y), -2.0f32, -2.0f32)
+    assert ecm_t_offset_eq(ecm_conduit_offset_px(4u8, 1u8, mesh.AXIS_Y), 2.0f32, -2.0f32)
+    assert ecm_t_offset_eq(ecm_conduit_offset_px(4u8, 2u8, mesh.AXIS_Y), -2.0f32, 2.0f32)
+    assert ecm_t_offset_eq(ecm_conduit_offset_px(4u8, 3u8, mesh.AXIS_Y), 2.0f32, 2.0f32)
+    assert ecm_t_offset_eq(ecm_conduit_offset_px(4u8, 0u8, mesh.AXIS_X), -2.0f32, -2.0f32)
+    assert ecm_t_offset_eq(ecm_conduit_offset_px(4u8, 1u8, mesh.AXIS_X), -2.0f32, 2.0f32)
+    assert ecm_t_offset_eq(ecm_conduit_offset_px(4u8, 2u8, mesh.AXIS_X), 2.0f32, -2.0f32)
+    assert ecm_t_offset_eq(ecm_conduit_offset_px(4u8, 3u8, mesh.AXIS_X), 2.0f32, 2.0f32)
+
+    // Out-of-range inputs return (0, 0).
+    assert ecm_t_offset_eq(ecm_conduit_offset_px(0u8, 0u8, mesh.AXIS_X), 0.0f32, 0.0f32)
+    assert ecm_t_offset_eq(ecm_conduit_offset_px(5u8, 0u8, mesh.AXIS_X), 0.0f32, 0.0f32)
+    assert ecm_t_offset_eq(ecm_conduit_offset_px(2u8, 2u8, mesh.AXIS_Y), 0.0f32, 0.0f32)
+    assert ecm_t_offset_eq(ecm_conduit_offset_px(2u8, 0u8, 3u8), 0.0f32, 0.0f32)
+}
+
+test "ecm_zero_conduits_and_stale_masks" {
+    let b: ConduitBundle = bundle_empty(0i32, 0u64)
+    // Stale connection masks and non-primary upper type bits (4..7) must be ignored.
+    b.type_mask = COND_BIT_CHEMICAL | COND_BIT_HEAT | COND_BIT_STORAGE | COND_BIT_EXTRA
+    b.conn_masks[COND_ENERGY.to_u64()] = 0xFFu8
+    b.end_masks[COND_FLUID.to_u64()] = 0xFFu8
+    b.conn_masks[COND_CHEMICAL.to_u64()] = 0x3Fu8
+
+    assert eio_bundle_quad_count(b) == 0u32
+    let verts: Vec<u8> = Vec.new<u8>()
+    let indices: Vec<u32> = Vec.new<u32>()
+    let q: u32 = eio_emit_bundle_mesh(b, false, mut verts, mut indices)
+    assert q == 0u32
+    assert verts.len() == 0u64
+    assert indices.len() == 0u64
+
+    let boxes: [EioConduitBox; 37] = [ecm_zero_box(); 37]
+    assert eio_collect_bundle_boxes(b, ecm_t_facade(false, false), io_config_all(.PullPush), mut boxes) == 0u32
+
+    // Empty bundle with facade_active = true still emits the 16x16x16 facade shell (6 quads).
+    let qf: u32 = eio_emit_bundle_mesh(b, true, mut verts, mut indices)
+    assert qf == 6u32
+    assert eio_bundle_quad_count_ex(b, ecm_t_facade(true, false)) == 6u32
+    let _ = ecm_t_validate_mesh_stream(verts.view_of(), indices.view_of(), qf)
+}
+
+test "ecm_one_through_four_conduits_isolated_and_connected" {
+    let masks: [u8; 4] = [
+        COND_BIT_ENERGY,
+        COND_BIT_ENERGY | COND_BIT_FLUID,
+        COND_BIT_ENERGY | COND_BIT_FLUID | COND_BIT_ITEM,
+        EIO_CONDUIT_PRIMARY_MASK,
+    ]
+    let ci: u64 = 0u64
+    while ci < 4u64 {
+        let count: u32 = ci.to_u32() + 1u32
+        let tm: u8 = masks[ci]
+
+        // Isolated (0 arms): only center hub (6 quads).
+        let iso: ConduitBundle = ecm_t_make_bundle(tm, 0u8, 0u8)
+        bundle_set_tier(mut iso, COND_ENERGY, COND_TIER_ENHANCED)
+        bundle_set_tier(mut iso, COND_FLUID, COND_TIER_ENDER)
+        bundle_set_tier(mut iso, COND_ITEM, COND_TIER_ENHANCED)
+        assert eio_bundle_quad_count(iso) == 6u32
+        let iv: Vec<u8> = Vec.new<u8>()
+        let ii: Vec<u32> = Vec.new<u32>()
+        let iq: u32 = eio_emit_bundle_mesh(iso, false, mut iv, mut ii)
+        assert iq == 6u32
+        let iso_pal: u16 = ecm_t_validate_mesh_stream(iv.view_of(), ii.view_of(), iq)
+        if count == 1u32 {
+            // Single conduit hub displays its own tier color (Enhanced Energy).
+            assert (iso_pal & (1u16 << EIO_PAL_ENERGY_ENHANCED.to_u16())) != 0u16
+        } else {
+            // Multi-conduit shared hub uses steel rim top + dark iron casing.
+            assert (iso_pal & (1u16 << EIO_PAL_STEEL_RIM.to_u16())) != 0u16
+            assert (iso_pal & (1u16 << EIO_PAL_CASING_DARK.to_u16())) != 0u16
+        }
+
+        // Fully connected on all 6 neighbor faces (no collars).
+        let full: ConduitBundle = ecm_t_make_bundle(tm, EIO_CONDUIT_FACE_ALL, 0u8)
+        bundle_set_tier(mut full, COND_ENERGY, COND_TIER_ENDER)
+        bundle_set_tier(mut full, COND_FLUID, COND_TIER_BASIC)
+        bundle_set_tier(mut full, COND_ITEM, COND_TIER_ENHANCED)
+        let exp_q: u32 = 6u32 + count * 6u32 * 5u32
+        assert eio_bundle_quad_count(full) == exp_q
+        let fv: Vec<u8> = Vec.new<u8>()
+        let fi: Vec<u32> = Vec.new<u32>()
+        let fq: u32 = eio_emit_bundle_mesh(full, false, mut fv, mut fi)
+        assert fq == exp_q
+        let full_pal: u16 = ecm_t_validate_mesh_stream(fv.view_of(), fi.view_of(), fq)
+        assert (full_pal & (1u16 << EIO_PAL_ENERGY_ENDER.to_u16())) != 0u16
+        if count >= 2u32 {
+            assert (full_pal & (1u16 << EIO_PAL_FLUID_BASIC.to_u16())) != 0u16
+        }
+        if count >= 3u32 {
+            assert (full_pal & (1u16 << EIO_PAL_ITEM_ENHANCED.to_u16())) != 0u16
+        }
+        if count == 4u32 {
+            assert (full_pal & (1u16 << EIO_PAL_REDSTONE.to_u16())) != 0u16
+        }
+
+        let boxes: [EioConduitBox; 37] = [ecm_zero_box(); 37]
+        let nb: u32 = eio_collect_bundle_boxes(full, ecm_t_facade(false, false), io_config_all(.PullPush), mut boxes)
+        assert nb == 1u32 + count * 6u32
+        ecm_t_assert_boxes_disjoint(boxes, nb)
+        ecm_t_assert_no_z_fighting(fv.view_of(), fq)
+        if count >= 2u32 {
+            let gf: u8 = 0u8
+            while gf < FACE_COUNT {
+                let gaxis: u8 = ecm_face_axis(gf)
+                let ga: u32 = 0u32
+                while ga < count {
+                    let gb: u32 = ga + 1u32
+                    while gb < count {
+                        ecm_t_assert_pair_gap(
+                            boxes[1u64 + ga.to_u64() * 6u64 + gf.to_u64()],
+                            boxes[1u64 + gb.to_u64() * 6u64 + gf.to_u64()],
+                            gaxis,
+                            1.0f32,
+                        )
+                        gb += 1u32
+                    }
+                    ga += 1u32
+                }
+                gf += 1u8
+            }
+        }
+        ci += 1u64
+    }
+
+    // Verify exact 4px ([6, 10]) cross-section for 1 conduit along +Z.
+    let single_s: ConduitBundle = ecm_t_make_bundle(COND_BIT_ENERGY, graph.dir_bit(FACE_SOUTH), 0u8)
+    let sb: [EioConduitBox; 37] = [ecm_zero_box(); 37]
+    assert eio_collect_bundle_boxes(single_s, ecm_t_facade(false, false), io_config_all(.PullPush), mut sb) == 2u32
+    let arm: EioConduitBox = sb[1u64]
+    assert ecm_t_approx(arm.min_x, 6.0f32 * ECM_T_PX, ECM_T_EPS)
+    assert ecm_t_approx(arm.max_x, 10.0f32 * ECM_T_PX, ECM_T_EPS)
+    assert ecm_t_approx(arm.min_y, 6.0f32 * ECM_T_PX, ECM_T_EPS)
+    assert ecm_t_approx(arm.max_y, 10.0f32 * ECM_T_PX, ECM_T_EPS)
+    assert ecm_t_approx(arm.min_z, 10.5f32 * ECM_T_PX, ECM_T_EPS)
+    assert ecm_t_approx(arm.max_z, 1.0f32, ECM_T_EPS)
+}
+
+test "ecm_all_64_direction_bitmasks" {
+    let verts: Vec<u8> = Vec.with_capacity<u8>(EIO_CONDUIT_MAX_QUADS.to_u64() * 128u64)
+    let indices: Vec<u32> = Vec.with_capacity<u32>(EIO_CONDUIT_MAX_QUADS.to_u64() * 6u64)
+    let boxes: [EioConduitBox; 37] = [ecm_zero_box(); 37]
+
+    let mask: u32 = 0u32
+    while mask < 64u32 {
+        let m: u8 = mask.to_u8()
+
+        // Single-conduit bundle.
+        let b1: ConduitBundle = ecm_t_make_bundle(COND_BIT_FLUID, m, 0u8)
+        let exp1: u32 = eio_bundle_quad_count(b1)
+        assert exp1 == 6u32 + ecm_popcount6(m) * 5u32
+        verts.clear()
+        indices.clear()
+        let q1: u32 = eio_emit_bundle_mesh(b1, false, mut verts, mut indices)
+        assert q1 == exp1
+        let _ = ecm_t_validate_mesh_stream(verts.view_of(), indices.view_of(), q1)
+        let nb1: u32 = eio_collect_bundle_boxes(b1, ecm_t_facade(false, false), io_config_all(.PullPush), mut boxes)
+        let f: u8 = 0u8
+        while f < FACE_COUNT {
+            let enabled: bool = (m & (1u8 << f)) != 0u8
+            assert ecm_t_reaches_face(boxes, nb1, f) == enabled
+            f += 1u8
+        }
+
+        // 4-conduit bundle with all 4 conduits sharing the same mask.
+        let b4: ConduitBundle = ecm_t_make_bundle(EIO_CONDUIT_PRIMARY_MASK, m, 0u8)
+        let exp4: u32 = eio_bundle_quad_count(b4)
+        assert exp4 == 6u32 + ecm_popcount6(m) * 4u32 * 5u32
+        verts.clear()
+        indices.clear()
+        let q4: u32 = eio_emit_bundle_mesh(b4, false, mut verts, mut indices)
+        assert q4 == exp4
+        let _ = ecm_t_validate_mesh_stream(verts.view_of(), indices.view_of(), q4)
+        let nb4: u32 = eio_collect_bundle_boxes(b4, ecm_t_facade(false, false), io_config_all(.PullPush), mut boxes)
+        assert nb4 == 1u32 + ecm_popcount6(m) * 4u32
+        ecm_t_assert_boxes_disjoint(boxes, nb4)
+
+        mask += 1u32
+    }
+    assert mask == 64u32
+}
+
+test "ecm_non_overlapping_zero_z_fighting_all_axes" {
+    // 1) Full 4-in-1 bundle connected on all 6 neighbor faces (25 boxes, 126 quads).
+    let b_conn: ConduitBundle = ecm_t_make_bundle(EIO_CONDUIT_PRIMARY_MASK, EIO_CONDUIT_FACE_ALL, 0u8)
+    let boxes: [EioConduitBox; 37] = [ecm_zero_box(); 37]
+    let nb: u32 = eio_collect_bundle_boxes(b_conn, ecm_t_facade(false, false), io_config_all(.PullPush), mut boxes)
+    assert nb == 25u32
+    ecm_t_assert_boxes_disjoint(boxes, nb)
+
+    let verts: Vec<u8> = Vec.new<u8>()
+    let indices: Vec<u32> = Vec.new<u32>()
+    let q: u32 = eio_emit_bundle_mesh(b_conn, false, mut verts, mut indices)
+    assert q == 126u32
+    let _ = ecm_t_validate_mesh_stream(verts.view_of(), indices.view_of(), q)
+    ecm_t_assert_no_z_fighting(verts.view_of(), q)
+
+    // Verify every parallel pair of the 4 tubes on each of the 6 faces has >= 1.0px air gap
+    // and exact 3.0px width/height, and verify opposite faces align seamlessly across block edges.
+    let face: u8 = 0u8
+    while face < FACE_COUNT {
+        let axis: u8 = ecm_face_axis(face)
+        let s0: u64 = 0u64
+        while s0 < 4u64 {
+            let idx0: u64 = 1u64 + s0 * 6u64 + face.to_u64()
+            let a0: EioConduitBox = boxes[idx0]
+            if axis == mesh.AXIS_X {
+                assert ecm_t_approx(a0.max_y - a0.min_y, 3.0f32 * ECM_T_PX, ECM_T_EPS)
+                assert ecm_t_approx(a0.max_z - a0.min_z, 3.0f32 * ECM_T_PX, ECM_T_EPS)
+            } else if axis == mesh.AXIS_Y {
+                assert ecm_t_approx(a0.max_x - a0.min_x, 3.0f32 * ECM_T_PX, ECM_T_EPS)
+                assert ecm_t_approx(a0.max_z - a0.min_z, 3.0f32 * ECM_T_PX, ECM_T_EPS)
+            } else {
+                assert ecm_t_approx(a0.max_x - a0.min_x, 3.0f32 * ECM_T_PX, ECM_T_EPS)
+                assert ecm_t_approx(a0.max_y - a0.min_y, 3.0f32 * ECM_T_PX, ECM_T_EPS)
+            }
+
+            // Block-boundary flush alignment with opposite face of the same conduit slot.
+            let opp: u8 = graph.dir_opposite(face)
+            let a_opp: EioConduitBox = boxes[1u64 + s0 * 6u64 + opp.to_u64()]
+            if axis == mesh.AXIS_X {
+                assert ecm_t_approx(a0.min_y, a_opp.min_y, ECM_T_EPS)
+                assert ecm_t_approx(a0.max_y, a_opp.max_y, ECM_T_EPS)
+                assert ecm_t_approx(a0.min_z, a_opp.min_z, ECM_T_EPS)
+                assert ecm_t_approx(a0.max_z, a_opp.max_z, ECM_T_EPS)
+            } else if axis == mesh.AXIS_Y {
+                assert ecm_t_approx(a0.min_x, a_opp.min_x, ECM_T_EPS)
+                assert ecm_t_approx(a0.max_x, a_opp.max_x, ECM_T_EPS)
+                assert ecm_t_approx(a0.min_z, a_opp.min_z, ECM_T_EPS)
+                assert ecm_t_approx(a0.max_z, a_opp.max_z, ECM_T_EPS)
+            } else {
+                assert ecm_t_approx(a0.min_x, a_opp.min_x, ECM_T_EPS)
+                assert ecm_t_approx(a0.max_x, a_opp.max_x, ECM_T_EPS)
+                assert ecm_t_approx(a0.min_y, a_opp.min_y, ECM_T_EPS)
+                assert ecm_t_approx(a0.max_y, a_opp.max_y, ECM_T_EPS)
+            }
+
+            let s1: u64 = s0 + 1u64
+            while s1 < 4u64 {
+                let a1: EioConduitBox = boxes[1u64 + s1 * 6u64 + face.to_u64()]
+                ecm_t_assert_pair_gap(a0, a1, axis, 1.0f32)
+                s1 += 1u64
+            }
+            s0 += 1u64
+        }
+        face += 1u8
+    }
+
+    // 2) Full 4-in-1 bundle with external endpoints on all 6 faces (37 boxes, 192 quads).
+    let b_end: ConduitBundle = ecm_t_make_bundle(EIO_CONDUIT_PRIMARY_MASK, 0u8, EIO_CONDUIT_FACE_ALL)
+    let nb_end: u32 = eio_collect_bundle_boxes(b_end, ecm_t_facade(false, false), io_config_all(.Pull), mut boxes)
+    assert nb_end == EIO_CONDUIT_MAX_BOXES
+    ecm_t_assert_boxes_disjoint(boxes, nb_end)
+
+    verts.clear()
+    indices.clear()
+    let q_end: u32 = eio_emit_bundle_mesh(b_end, false, mut verts, mut indices)
+    assert q_end == EIO_CONDUIT_MAX_QUADS
+    assert eio_bundle_quad_count(b_end) == EIO_CONDUIT_MAX_QUADS
+    let _ = ecm_t_validate_mesh_stream(verts.view_of(), indices.view_of(), q_end)
+    ecm_t_assert_no_z_fighting(verts.view_of(), q_end)
+}
+
+test "ecm_collar_plates_and_io_modes" {
+    // Verify exact 6x6x1 collar plate and 5x5x0.5 IO stripe dimensions on every cardinal face.
+    let face: u8 = 0u8
+    while face < FACE_COUNT {
+        let b: ConduitBundle = ecm_t_make_bundle(COND_BIT_ENERGY, 0u8, graph.dir_bit(face))
+        let boxes: [EioConduitBox; 37] = [ecm_zero_box(); 37]
+        let nb: u32 = eio_collect_bundle_boxes(b, ecm_t_facade(false, false), io_config_all(.Pull), mut boxes)
+        assert nb == 4u32 // hub, arm, collar, stripe
+        let collar: EioConduitBox = boxes[2u64]
+        let stripe: EioConduitBox = boxes[3u64]
+        assert collar.color_idx == EIO_PAL_COLLAR
+        assert stripe.color_idx == EIO_PAL_IO_IN
+
+        let dx_c: f32 = collar.max_x - collar.min_x
+        let dy_c: f32 = collar.max_y - collar.min_y
+        let dz_c: f32 = collar.max_z - collar.min_z
+        let axis: u8 = ecm_face_axis(face)
+        if axis == mesh.AXIS_X {
+            assert ecm_t_approx(dx_c, 1.0f32 * ECM_T_PX, ECM_T_EPS)
+            assert ecm_t_approx(dy_c, 6.0f32 * ECM_T_PX, ECM_T_EPS)
+            assert ecm_t_approx(dz_c, 6.0f32 * ECM_T_PX, ECM_T_EPS)
+        } else if axis == mesh.AXIS_Y {
+            assert ecm_t_approx(dx_c, 6.0f32 * ECM_T_PX, ECM_T_EPS)
+            assert ecm_t_approx(dy_c, 1.0f32 * ECM_T_PX, ECM_T_EPS)
+            assert ecm_t_approx(dz_c, 6.0f32 * ECM_T_PX, ECM_T_EPS)
+        } else {
+            assert ecm_t_approx(dx_c, 6.0f32 * ECM_T_PX, ECM_T_EPS)
+            assert ecm_t_approx(dy_c, 6.0f32 * ECM_T_PX, ECM_T_EPS)
+            assert ecm_t_approx(dz_c, 1.0f32 * ECM_T_PX, ECM_T_EPS)
+        }
+        ecm_t_assert_boxes_disjoint(boxes, nb)
+        face += 1u8
+    }
+
+    // Endpoint-based IO stripe combining (IN, OUT, IN|OUT -> BOTH, NONE -> disabled).
+    let b: ConduitBundle = ecm_t_make_bundle(
+        COND_BIT_ENERGY | COND_BIT_ITEM,
+        0u8,
+        graph.dir_bit(FACE_NORTH) | graph.dir_bit(FACE_SOUTH) | graph.dir_bit(FACE_EAST) | graph.dir_bit(FACE_WEST),
+    )
+    let eps: [FaceConduitEndpoint; 6] = [
+        endpoint_new(7u32, FACE_NORTH, COND_ENERGY, EP_MODE_IN, 0u8, 0i16, 0u8, 0u8, 0u32),
+        endpoint_new(7u32, FACE_SOUTH, COND_ITEM, EP_MODE_OUT, 0u8, 0i16, 0u8, 0u8, 0u32),
+        endpoint_new(7u32, FACE_EAST, COND_ENERGY, EP_MODE_IN, 0u8, 0i16, 0u8, 0u8, 0u32),
+        endpoint_new(7u32, FACE_EAST, COND_ITEM, EP_MODE_OUT, 0u8, 0i16, 0u8, 0u8, 0u32),
+        endpoint_new(7u32, FACE_WEST, COND_ENERGY, EP_MODE_NONE, 0u8, 0i16, 0u8, 0u8, 0u32),
+        // Wrong bundle_idx must be ignored.
+        endpoint_new(99u32, FACE_WEST, COND_ITEM, EP_MODE_OUT, 0u8, 0i16, 0u8, 0u8, 0u32),
+    ]
+    let verts: Vec<u8> = Vec.new<u8>()
+    let indices: Vec<u32> = Vec.new<u32>()
+    let q: u32 = eio_emit_bundle_mesh_with_endpoints(b, 7u32, eps, ecm_t_facade(false, false), mut verts, mut indices)
+    assert q == eio_bundle_quad_count(b)
+    let seen: u16 = ecm_t_validate_mesh_stream(verts.view_of(), indices.view_of(), q)
+    assert (seen & (1u16 << EIO_PAL_COLLAR.to_u16())) != 0u16
+    assert (seen & (1u16 << EIO_PAL_IO_IN.to_u16())) != 0u16
+    assert (seen & (1u16 << EIO_PAL_IO_OUT.to_u16())) != 0u16
+    assert (seen & (1u16 << EIO_PAL_IO_BOTH.to_u16())) != 0u16
+    assert (seen & (1u16 << EIO_PAL_CASING_DARK.to_u16())) != 0u16
+
+    // Disabled-only endpoint produces no In/Out/Both stripe color.
+    let b_dis: ConduitBundle = ecm_t_make_bundle(COND_BIT_ENERGY, 0u8, graph.dir_bit(FACE_WEST))
+    verts.clear()
+    indices.clear()
+    let qd: u32 = eio_emit_bundle_mesh_with_endpoints(b_dis, 7u32, eps, ecm_t_facade(false, false), mut verts, mut indices)
+    let seen_d: u16 = ecm_t_validate_mesh_stream(verts.view_of(), indices.view_of(), qd)
+    assert (seen_d & (1u16 << EIO_PAL_IO_IN.to_u16())) == 0u16
+    assert (seen_d & (1u16 << EIO_PAL_IO_OUT.to_u16())) == 0u16
+    assert (seen_d & (1u16 << EIO_PAL_IO_BOTH.to_u16())) == 0u16
+
+    // Default `eio_emit_bundle_mesh` colors external collar stripes with EIO_PAL_IO_BOTH.
+    verts.clear()
+    indices.clear()
+    let qdef: u32 = eio_emit_bundle_mesh(b_dis, false, mut verts, mut indices)
+    let seen_def: u16 = ecm_t_validate_mesh_stream(verts.view_of(), indices.view_of(), qdef)
+    assert (seen_def & (1u16 << EIO_PAL_IO_BOTH.to_u16())) != 0u16
+}
+
+test "ecm_facade_and_yeta_toggle" {
+    let b: ConduitBundle = ecm_t_make_bundle(EIO_CONDUIT_PRIMARY_MASK, EIO_CONDUIT_FACE_ALL, 0u8)
+    b.facade_skin_id = 42u16
+    let inner_q: u32 = eio_bundle_quad_count(b)
+    assert inner_q == 126u32
+
+    let verts: Vec<u8> = Vec.new<u8>()
+    let indices: Vec<u32> = Vec.new<u32>()
+    let q_fac: u32 = eio_emit_bundle_mesh(b, true, mut verts, mut indices)
+    assert q_fac == 6u32
+    assert eio_bundle_quad_count_ex(b, ecm_t_facade(true, false)) == 6u32
+    let vb: [u8] = verts.view_of()
+    let seen: u16 = ecm_t_validate_mesh_stream(vb, indices.view_of(), q_fac)
+    assert seen == (1u16 << EIO_PAL_FACADE_STONE.to_u16())
+
+    // Every corner of the facade shell lies exactly on {0.0, 1.0}^3.
+    let vi: u32 = 0u32
+    while vi < 24u32 {
+        let (x, y, z) = ecm_t_vpos(vb, vi)
+        assert x == 0.0f32 || x == 1.0f32
+        assert y == 0.0f32 || y == 1.0f32
+        assert z == 0.0f32 || z == 1.0f32
+        vi += 1u32
+    }
+
+    // Yeta hide exposes full internal conduits even when facade_active is true.
+    verts.clear()
+    indices.clear()
+    let q_yeta: u32 = eio_emit_bundle_mesh_with_io(b, ecm_t_facade(true, true), io_config_all(.PullPush), mut verts, mut indices)
+    assert q_yeta == inner_q
+    assert eio_bundle_quad_count_ex(b, ecm_t_facade(true, true)) == inner_q
+
+    // Facade disabled emits internal conduits.
+    verts.clear()
+    indices.clear()
+    let q_off: u32 = eio_emit_bundle_mesh(b, false, mut verts, mut indices)
+    assert q_off == inner_q
+    assert eio_bundle_quad_count_ex(b, ecm_t_facade(false, false)) == inner_q
+}
+
+test "ecm_append_batching_and_unaligned_guard" {
+    let b1: ConduitBundle = ecm_t_make_bundle(COND_BIT_ENERGY, graph.dir_bit(FACE_UP), 0u8)
+    let b2: ConduitBundle = ecm_t_make_bundle(COND_BIT_REDSTONE, 0u8, 0u8)
+    let verts: Vec<u8> = Vec.new<u8>()
+    let indices: Vec<u32> = Vec.new<u32>()
+    let q1: u32 = eio_emit_bundle_mesh(b1, false, mut verts, mut indices)
+    assert q1 == 11u32
+    let q2: u32 = eio_emit_bundle_mesh(b2, false, mut verts, mut indices)
+    assert q2 == 6u32
+    let _ = ecm_t_validate_mesh_stream(verts.view_of(), indices.view_of(), q1 + q2)
+
+    // Unaligned vertex buffer refuses to append without modifying buffers.
+    let bad_v: Vec<u8> = Vec.new<u8>()
+    let bad_i: Vec<u32> = Vec.new<u32>()
+    bad_v.push(0xAAu8)
+    assert eio_emit_bundle_mesh(b1, false, mut bad_v, mut bad_i) == 0u32
+    assert eio_push_conduit_box(ecm_cube_px(0.0f32, 16.0f32, EIO_PAL_FACADE_STONE, EIO_CONDUIT_FACE_ALL), mut bad_v, mut bad_i) == 0u32
+    assert bad_v.len() == 1u64
+    assert bad_i.len() == 0u64
+
+    // Degenerate and zero-mask boxes emit 0 quads.
+    let degen: EioConduitBox = EioConduitBox {
+        min_x: 0.5f32, min_y: 0.0f32, min_z: 0.0f32,
+        max_x: 0.5f32, max_y: 1.0f32, max_z: 1.0f32,
+        color_idx: EIO_PAL_ENERGY_BASIC, face_mask: EIO_CONDUIT_FACE_ALL,
+    }
+    assert eio_conduit_box_quad_count(degen) == 0u32
+    verts.clear()
+    indices.clear()
+    assert eio_push_conduit_box(degen, mut verts, mut indices) == 0u32
+    assert eio_push_conduit_box(ecm_cube_px(0.0f32, 16.0f32, EIO_PAL_COLLAR, 0u8), mut verts, mut indices) == 0u32
+    assert verts.len() == 0u64
+    assert indices.len() == 0u64
+
+    // Partial face-mask box emits only the selected faces with valid winding and palette UV.
+    let partial: EioConduitBox = ecm_cube_px(
+        4.0f32,
+        12.0f32,
+        EIO_PAL_IO_IN,
+        graph.dir_bit(FACE_UP) | graph.dir_bit(FACE_EAST),
+    )
+    assert eio_conduit_box_quad_count(partial) == 2u32
+    let qp: u32 = eio_push_conduit_box(partial, mut verts, mut indices)
+    assert qp == 2u32
+    let seen_p: u16 = ecm_t_validate_mesh_stream(verts.view_of(), indices.view_of(), qp)
+    assert seen_p == (1u16 << EIO_PAL_IO_IN.to_u16())
+}
+
+test "ecm_seeded_fuzz_256" {
+    let rng: [u64; 1] = [ECM_T_SEED]
+    let verts: Vec<u8> = Vec.with_capacity<u8>(EIO_CONDUIT_MAX_QUADS.to_u64() * 128u64)
+    let indices: Vec<u32> = Vec.with_capacity<u32>(EIO_CONDUIT_MAX_QUADS.to_u64() * 6u64)
+    let boxes: [EioConduitBox; 37] = [ecm_zero_box(); 37]
+    let small: [EioConduitBox; 3] = [ecm_zero_box(); 3]
+
+    let saw_facade: bool = false
+    let saw_empty: bool = false
+    let saw_four: bool = false
+    let saw_collar: bool = false
+    let case_i: u32 = 0u32
+    while case_i < 256u32 {
+        let r0: u64 = ecm_t_rng_next(mut rng)
+        let r1: u64 = ecm_t_rng_next(mut rng)
+        let r2: u64 = ecm_t_rng_next(mut rng)
+
+        let b: ConduitBundle = bundle_empty(0i32, r0)
+        b.type_mask = (r0 & 0xFFu64).to_u8()
+        b.tier_bits = ((r0 >> 8u64) & 0xFFFFu64).to_u16()
+        b.facade_skin_id = ((r0 >> 24u64) & 0xFFFFu64).to_u16()
+        b.facade_flags = ((r0 >> 40u64) & 0xFFu64).to_u8()
+        b.flags = ((r0 >> 48u64) & 0xFFu64).to_u8()
+        let t: u64 = 0u64
+        while t < 8u64 {
+            b.conn_masks[t] = ((r1 >> (t * 8u64)) & 0xFFu64).to_u8()
+            b.end_masks[t] = ((r2 >> (t * 8u64)) & 0xFFu64).to_u8()
+            t += 1u64
+        }
+        let r3: u64 = ecm_t_rng_next(mut rng)
+        let facade_active: bool = (r3 & 1u64) != 0u64
+        let yeta_hide: bool = (r3 & 2u64) != 0u64
+        let io_cfg: u32 = ((r3 >> 8u64) & 0xFFFF_FFFFu64).to_u32()
+
+        // 1) Verify `eio_bundle_quad_count` matches `eio_emit_bundle_mesh(b, false, ...)`.
+        let q_pred: u32 = eio_bundle_quad_count(b)
+        assert q_pred <= EIO_CONDUIT_MAX_QUADS
+        verts.clear()
+        indices.clear()
+        let q_plain: u32 = eio_emit_bundle_mesh(b, false, mut verts, mut indices)
+        assert q_plain == q_pred
+
+        // 2) Verify full IO + facade + yeta emission.
+        let q_ex_pred: u32 = eio_bundle_quad_count_ex(b, ecm_t_facade(facade_active, yeta_hide))
+        verts.clear()
+        indices.clear()
+        let q_ex: u32 = eio_emit_bundle_mesh_with_io(b, ecm_t_facade(facade_active, yeta_hide), io_cfg, mut verts, mut indices)
+        assert q_ex == q_ex_pred
+        let _ = ecm_t_validate_mesh_stream(verts.view_of(), indices.view_of(), q_ex)
+
+        let nb: u32 = eio_collect_bundle_boxes(b, ecm_t_facade(facade_active, yeta_hide), io_cfg, mut boxes)
+        assert nb <= EIO_CONDUIT_MAX_BOXES
+        let sum_q: u32 = 0u32
+        let bi: u32 = 0u32
+        while bi < nb {
+            sum_q += eio_conduit_box_quad_count(boxes[bi.to_u64()])
+            bi += 1u32
+        }
+        assert sum_q == q_ex
+        ecm_t_assert_boxes_disjoint(boxes, nb)
+        ecm_t_assert_no_z_fighting(verts.view_of(), q_ex)
+
+        // Small output slice truncates cleanly without overflow.
+        let ns: u32 = eio_collect_bundle_boxes(b, ecm_t_facade(facade_active, yeta_hide), io_cfg, mut small)
+        assert ns == (if nb < 3u32 { nb } else { 3u32 })
+
+        if facade_active && !yeta_hide { saw_facade = true }
+        if (b.type_mask & EIO_CONDUIT_PRIMARY_MASK) == 0u8 && !(facade_active && !yeta_hide) { saw_empty = true }
+        if (b.type_mask & EIO_CONDUIT_PRIMARY_MASK) == EIO_CONDUIT_PRIMARY_MASK { saw_four = true }
+        if q_plain > 6u32 && nb > 0u32 {
+            let any_end: u8 = (b.end_masks[0u64] | b.end_masks[1u64] | b.end_masks[2u64] | b.end_masks[3u64]) & EIO_CONDUIT_FACE_ALL
+            if any_end != 0u8 { saw_collar = true }
+        }
+        case_i += 1u32
+    }
+    assert case_i == 256u32
+    assert saw_facade && saw_empty && saw_four && saw_collar
+}
+
+test "ecm_zero_alloc_budget" {
+    let b: ConduitBundle = ecm_t_make_bundle(
+        EIO_CONDUIT_PRIMARY_MASK,
+        EIO_CONDUIT_FACE_ALL,
+        EIO_CONDUIT_FACE_ALL,
+    )
+    let box_buf: [EioConduitBox; 37] = [ecm_zero_box(); 37]
+    let verts: Vec<u8> = Vec.with_capacity<u8>(EIO_CONDUIT_MAX_QUADS.to_u64() * 128u64)
+    let indices: Vec<u32> = Vec.with_capacity<u32>(EIO_CONDUIT_MAX_QUADS.to_u64() * 6u64)
+    let acc: u64 = ecm_t_zero_alloc_probe(b, mut box_buf, mut verts, mut indices)
+    assert acc > 0u64
+}

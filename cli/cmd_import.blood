@@ -1,10 +1,11 @@
 namespace cli
 
-// Subcommand: `import-assets <mekanism|enderio|refinedstorage|jei|laserio> <archive.zip> -o <out.clot> [--inspect] [--json]`
+// Subcommand: `import-assets <mekanism|enderio|refinedstorage|jei|laserio> <archive.zip> -o <out.clot> [--mc <version>] [--inspect] [--json]`
 
 priv const IMPORT_MAX_ATLAS_DIM: u32 = 4096u32
 priv const IMPORT_MAX_ENTRIES: u32 = 65534u32
 priv const IMPORT_MAX_TOTAL_UNCOMP: u64 = 1_073_741_824u64
+priv const IMPORT_MAX_MC_VERSION_LEN: u64 = 32u64
 
 /// Parses an upstream mod family name (`mekanism`, `enderio`, `refinedstorage`, `jei`, `laserio`).
 pub fn parse_upstream_kind(raw: str) -> Option<importer.UpstreamKind> {
@@ -165,7 +166,34 @@ priv fn import_emit_error(as_json: bool, msg: str) needs { std.sys.Stdio } {
 }
 
 priv fn import_usage_line() -> str {
-    "usage: marrow import-assets <mekanism|enderio|refinedstorage|jei|laserio> <archive.zip> -o <out.clot> [--inspect] [--json]"
+    "usage: marrow import-assets <mekanism|enderio|refinedstorage|jei|laserio> <archive.zip> -o <out.clot> [--mc <version>] [--inspect] [--json]"
+}
+
+priv fn import_print_usage() needs { std.sys.Stdio } {
+    out_line(import_usage_line())
+    out_line("  -o <out.clot>    output .clot path (required unless --inspect is set)")
+    out_line("  --mc <version>   optional target Minecraft version for upstream profile SHA (1..=32 safe printable ASCII chars)")
+    out_line("  --inspect        inspect archive contents without writing .clot or license files")
+    out_line("  --json           emit machine-readable JSON output")
+}
+
+priv fn is_safe_mc_version(ver: str) -> bool {
+    let n: u64 = ver.len()
+    if n == 0u64 || n > IMPORT_MAX_MC_VERSION_LEN {
+        return false
+    }
+    if ver.byte(0u64) == '-' {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = ver.byte(i)
+        if c < 0x21u8 || c > 0x7Eu8 || c == '/' || c == '\\' || c == ':' {
+            return false
+        }
+        i += 1u64
+    }
+    true
 }
 
 priv fn import_print_warnings(warnings: Vec<str>) needs { std.sys.Stdio } {
@@ -190,6 +218,8 @@ pub struct ImportAssetsOptions {
     pub as_json: bool
     /// True when `-h` or `--help` was requested.
     pub show_help: bool
+    /// Optional target Minecraft version from `--mc` (empty when omitted).
+    pub mc_version: str
 }
 
 /// Parses and validates `marrow import-assets` CLI arguments (`args[0]` is `"import-assets"`).
@@ -198,6 +228,8 @@ pub fn parse_import_assets_args(args: Vec<str>) -> Result<ImportAssetsOptions, s
     let archive_path: str = ""
     let out_path: str = ""
     let has_out: bool = false
+    let mc_version: str = ""
+    let has_mc: bool = false
     let inspect_only: bool = false
     let as_json: bool = false
 
@@ -212,6 +244,7 @@ pub fn parse_import_assets_args(args: Vec<str>) -> Result<ImportAssetsOptions, s
                 inspect_only: false,
                 as_json: false,
                 show_help: true,
+                mc_version: "",
             })
         } else if a == "-o" {
             if i + 1u64 >= args.len() {
@@ -220,6 +253,13 @@ pub fn parse_import_assets_args(args: Vec<str>) -> Result<ImportAssetsOptions, s
             i += 1u64
             out_path = args[i].clone()
             has_out = true
+        } else if a == "--mc" {
+            if i + 1u64 >= args.len() {
+                return .Err("missing value for --mc")
+            }
+            i += 1u64
+            mc_version = args[i].clone()
+            has_mc = true
         } else if a == "--inspect" {
             inspect_only = true
         } else if a == "--json" {
@@ -257,6 +297,9 @@ pub fn parse_import_assets_args(args: Vec<str>) -> Result<ImportAssetsOptions, s
     if has_out && !is_safe_cli_file_path(out_path) {
         return .Err("unsafe output path '${out_path}'")
     }
+    if has_mc && !is_safe_mc_version(mc_version) {
+        return .Err("invalid value for --mc (expected 1..=32 safe printable ASCII characters)")
+    }
 
     .Ok(ImportAssetsOptions {
         kind: kind,
@@ -265,6 +308,7 @@ pub fn parse_import_assets_args(args: Vec<str>) -> Result<ImportAssetsOptions, s
         inspect_only: inspect_only,
         as_json: as_json,
         show_help: false,
+        mc_version: move mc_version,
     })
 }
 
@@ -285,12 +329,13 @@ priv fn cmd_import_assets(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.F
         },
     }
     if opts.show_help {
-        out_line(import_usage_line())
+        import_print_usage()
         return 0u8
     }
     let kind: importer.UpstreamKind = opts.kind
     let archive_path: str = move opts.archive_path
     let out_path: str = move opts.out_path
+    let mc_version: str = move opts.mc_version
     let inspect_only: bool = opts.inspect_only
     let as_json: bool = opts.as_json
 
@@ -302,7 +347,7 @@ priv fn cmd_import_assets(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.F
         },
     }
 
-    let profile: importer.UpstreamProfile = importer.upstream_profile(kind)
+    let profile: importer.UpstreamProfile = importer.upstream_profile_for_mc(kind, mc_version)
 
     if inspect_only {
         let rep_opt: Option<importer.ImportReport> = try {
@@ -321,6 +366,7 @@ priv fn cmd_import_assets(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.F
             out_line(format_import_report_json(profile, "inspect", "", "", "", rep))
         } else {
             out_line("inspect ${profile.id} (${profile.repo}, ${profile.spdx}):")
+            out_line("  pinned_sha:    ${profile.pinned_sha}")
             out_line("  total_entries: ${rep.total_entries}")
             out_line("  included:      textures=${rep.included_textures} models=${rep.included_models} blockstates=${rep.included_blockstates} recipes=${rep.included_recipes} langs=${rep.included_langs} tags=${rep.included_tags} sounds=${rep.included_sounds} other=${rep.included_other} total=${rep.included_total}")
             out_line("  excluded:      ${rep.excluded_count}")
@@ -356,21 +402,29 @@ priv fn cmd_import_assets(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.F
         ""
     }
     let license_path: str = pjoin_os(pparent(out_path), importer.LICENSE_ASSET_PATH)
+    let rep: importer.ImportReport = move out.report
+    // Render the sibling THIRD_PARTY_LICENSES.md from the MC-scoped profile because
+    // importer.compile_archive_to_clot currently stamps upstream_profile(kind) directly.
+    let license_md: str = importer.render_third_party_license(
+        profile,
+        rep.included_total,
+        rep.excluded_count,
+    )
 
     if !fs_write_bytes(out_path, out.clot_bytes.view_of()) {
         import_emit_error(as_json, "failed to write ${out_path}")
         return 1u8
     }
-    if !fs_write_text(license_path, out.license_md) {
+    if !fs_write_text(license_path, license_md) {
         import_emit_error(as_json, "failed to write ${license_path}")
         return 1u8
     }
 
-    let rep: importer.ImportReport = move out.report
     if as_json {
         out_line(format_import_report_json(profile, "import", out_path, license_path, b3_hex, rep))
     } else {
         out_line("imported ${profile.id} -> ${out_path} (${rep.clot_bytes} B, blake3 ${b3_hex})")
+        out_line("  pinned_sha:    ${profile.pinned_sha}")
         out_line("  license:       ${license_path}")
         out_line("  total_entries: ${rep.total_entries}")
         out_line("  included:      textures=${rep.included_textures} models=${rep.included_models} blockstates=${rep.included_blockstates} recipes=${rep.included_recipes} langs=${rep.included_langs} tags=${rep.included_tags} sounds=${rep.included_sounds} other=${rep.included_other} total=${rep.included_total} failed_pngs=${rep.failed_pngs}")
@@ -450,4 +504,129 @@ test "cmd_import_path_and_arg_hardening" {
     assert parse_import_assets_args(["import-assets", "jei", "C:rel.zip", "--inspect"]) is .Err
     assert parse_import_assets_args(["import-assets", "jei", "a\nb.zip", "--inspect"]) is .Err
     assert parse_import_assets_args(["import-assets", "jei", "in.zip", "-o", "out.clot", "extra"]) is .Err
+}
+
+test "cli_import_mc_version_flag" {
+    assert import_usage_line().contains("[--mc <version>]")
+
+    let sha_26: str = "3ec81b9e2ee88ba779144fa45ea249b7d54aeb70"
+    let sha_21: str = "4d278a6351a434d343fbf70d942baeeaf2607536"
+    let rep: importer.ImportReport = importer.ImportReport {
+        total_entries: 4u32,
+        included_textures: 2u32,
+        included_models: 0u32,
+        included_blockstates: 0u32,
+        included_recipes: 0u32,
+        included_langs: 0u32,
+        included_tags: 0u32,
+        included_sounds: 0u32,
+        included_other: 0u32,
+        included_total: 2u32,
+        failed_pngs: 0u32,
+        excluded_count: 1u32,
+        skipped_non_asset: 1u32,
+        merged_duplicate_entries: 0u32,
+        atlas_w: 16u32,
+        atlas_h: 16u32,
+        clot_bytes: 256u64,
+        warnings: Vec.new<str>(),
+    }
+
+    match parse_import_assets_args(["import-assets", "laserio", "in.zip", "-o", "out/laserio.clot", "--mc", "26.1.2"]) {
+        .Ok { value } => {
+            assert value.kind == importer.UpstreamKind.LaserIo
+            assert value.mc_version == "26.1.2"
+            let p26: importer.UpstreamProfile = importer.upstream_profile_for_mc(value.kind, value.mc_version)
+            assert p26.pinned_sha == sha_26
+            assert p26.pinned_sha == importer.LASERIO_PINNED_SHA_26_1_2
+            assert p26.notice_url.contains(sha_26)
+            let js26: str = format_import_report_json(p26, "import", "out/laserio.clot", "out/THIRD_PARTY_LICENSES.md", "", rep)
+            assert js26.contains("\"pinned_sha\":\"3ec81b9e2ee88ba779144fa45ea249b7d54aeb70\"")
+            let lic26: str = importer.render_third_party_license(p26, rep.included_total, rep.excluded_count)
+            assert lic26.contains("- **Pinned Commit SHA:** `3ec81b9e2ee88ba779144fa45ea249b7d54aeb70`")
+            assert lic26.contains("- **License URL:** https://github.com/Direwolf20-MC/LaserIO/blob/3ec81b9e2ee88ba779144fa45ea249b7d54aeb70/LICENSE.txt")
+        },
+        .Err { .. } => assert false,
+    }
+
+    match parse_import_assets_args(["import-assets", "--mc", "1.21.1", "laserio", "in.zip", "--inspect"]) {
+        .Ok { value } => {
+            assert value.kind == importer.UpstreamKind.LaserIo
+            assert value.mc_version == "1.21.1"
+            let p21: importer.UpstreamProfile = importer.upstream_profile_for_mc(value.kind, value.mc_version)
+            assert p21.pinned_sha == sha_21
+            assert p21.pinned_sha == importer.LASERIO_PINNED_SHA_1_21_1
+            let js21: str = format_import_report_json(p21, "inspect", "", "", "", rep)
+            assert js21.contains("\"pinned_sha\":\"4d278a6351a434d343fbf70d942baeeaf2607536\"")
+            let lic21: str = importer.render_third_party_license(p21, rep.included_total, rep.excluded_count)
+            assert lic21.contains("- **Pinned Commit SHA:** `4d278a6351a434d343fbf70d942baeeaf2607536`")
+        },
+        .Err { .. } => assert false,
+    }
+
+    match parse_import_assets_args(["import-assets", "laserio", "in.zip", "-o", "out/laserio.clot"]) {
+        .Ok { value } => {
+            assert value.mc_version == ""
+            let pdef: importer.UpstreamProfile = importer.upstream_profile_for_mc(value.kind, value.mc_version)
+            assert pdef.pinned_sha == sha_21
+        },
+        .Err { .. } => assert false,
+    }
+
+    match parse_import_assets_args(["import-assets", "--help"]) {
+        .Ok { value } => {
+            assert value.show_help
+            assert value.mc_version == ""
+        },
+        .Err { .. } => assert false,
+    }
+
+    match parse_import_assets_args(["import-assets", "jei", "in.zip", "--inspect", "--mc", "26.1.2"]) {
+        .Ok { value } => {
+            assert value.mc_version == "26.1.2"
+            let pjei: importer.UpstreamProfile = importer.upstream_profile_for_mc(value.kind, value.mc_version)
+            assert pjei.pinned_sha == importer.upstream_profile(importer.UpstreamKind.Jei).pinned_sha
+        },
+        .Err { .. } => assert false,
+    }
+
+    assert parse_import_assets_args(["import-assets", "laserio", "in.zip", "--inspect", "--mc", "1"]) is .Ok
+    assert parse_import_assets_args(["import-assets", "laserio", "in.zip", "--inspect", "--mc", "1.21.4-rc1+build.2"]) is .Ok
+    assert parse_import_assets_args(["import-assets", "laserio", "in.zip", "--inspect", "--mc", "12345678901234567890123456789012"]) is .Ok
+
+    match parse_import_assets_args(["import-assets", "laserio", "in.zip", "--inspect", "--mc"]) {
+        .Err { error } => assert error.contains("missing value for --mc"),
+        .Ok { .. } => assert false,
+    }
+    match parse_import_assets_args(["import-assets", "laserio", "in.zip", "--inspect", "--mc", ""]) {
+        .Err { error } => assert error.contains("invalid value for --mc"),
+        .Ok { .. } => assert false,
+    }
+    assert parse_import_assets_args(["import-assets", "laserio", "in.zip", "--inspect", "--mc", "123456789012345678901234567890123"]) is .Err
+    assert parse_import_assets_args(["import-assets", "laserio", "in.zip", "--mc", "--inspect", "-o", "out.clot"]) is .Err
+    assert parse_import_assets_args(["import-assets", "laserio", "in.zip", "--inspect", "--mc", "-1.21.1"]) is .Err
+    assert parse_import_assets_args(["import-assets", "laserio", "in.zip", "--inspect", "--mc", " "]) is .Err
+    assert parse_import_assets_args(["import-assets", "laserio", "in.zip", "--inspect", "--mc", "26.1 2"]) is .Err
+    assert parse_import_assets_args(["import-assets", "laserio", "in.zip", "--inspect", "--mc", "26.1\n2"]) is .Err
+    assert parse_import_assets_args(["import-assets", "laserio", "in.zip", "--inspect", "--mc", "26.1\r2"]) is .Err
+    assert parse_import_assets_args(["import-assets", "laserio", "in.zip", "--inspect", "--mc", "26.1\t2"]) is .Err
+    assert parse_import_assets_args(["import-assets", "laserio", "in.zip", "--inspect", "--mc", "26.1/2"]) is .Err
+    assert parse_import_assets_args(["import-assets", "laserio", "in.zip", "--inspect", "--mc", "26.1\\2"]) is .Err
+    assert parse_import_assets_args(["import-assets", "laserio", "in.zip", "--inspect", "--mc", "26.1:2"]) is .Err
+
+    let del_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(5u64)
+    del_b.push_str("26.1")
+    del_b.push_byte(0x7Fu8)
+    assert parse_import_assets_args(["import-assets", "laserio", "in.zip", "--inspect", "--mc", bytes_to_str_lossy(del_b)]) is .Err
+
+    let nul_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(5u64)
+    nul_b.push_str("26.1")
+    nul_b.push_byte(0x00u8)
+    assert parse_import_assets_args(["import-assets", "laserio", "in.zip", "--inspect", "--mc", bytes_to_str_lossy(nul_b)]) is .Err
+
+    let utf8_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(6u64)
+    utf8_b.push_str("26.1")
+    utf8_b.push_byte(0xC3u8)
+    utf8_b.push_byte(0xA9u8)
+    assert parse_import_assets_args(["import-assets", "laserio", "in.zip", "--inspect", "--mc", bytes_to_str_lossy(utf8_b)]) is .Err
 }
