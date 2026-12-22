@@ -1,5 +1,6 @@
 package com.marrow.hostcore;
 
+import com.marrow.bridge.MarrowBridge;
 import com.marrow.hostcore.ShaderGbufferBridge.GlCallbacks;
 import com.marrow.hostcore.ShaderGbufferBridge.InterceptStats;
 import com.marrow.hostcore.ShaderGbufferBridge.Lwjgl2GlCallbacks;
@@ -51,6 +52,12 @@ public final class ShaderGbufferBridgeTest {
         testGeometryDrawnFlagAndInterceptStats();
         testMidFrameDisableAndExceptionUnwind();
         testManagedGlStateSyncMc26AndCacheResync();
+        testDrawScopedSwapAndUniformCapture();
+        testBeginFrameGbufferClearAndAttachmentProbe();
+        testStageFbosRenderLevelLockAndBindWriteSuppression();
+        testConcurrentDisableRaces();
+        testTooltipClampingAnd17FieldHooks();
+        testUniformPopulatedFlagAndRenderDistance();
         System.out.println("[ShaderGbufferBridgeTest] PASS (" + passed + " checks)");
     }
 
@@ -1081,9 +1088,9 @@ public final class ShaderGbufferBridgeTest {
 
     private static void testVertexAttrLocationsAndLightmapMatrix() {
         checkEq(0, ShaderGbufferBridge.ATTR_LOC_POSITION, "ATTR_LOC_POSITION");
-        checkEq(1, ShaderGbufferBridge.ATTR_LOC_UV0, "ATTR_LOC_UV0");
-        checkEq(2, ShaderGbufferBridge.ATTR_LOC_LIGHTMAP, "ATTR_LOC_LIGHTMAP");
-        checkEq(3, ShaderGbufferBridge.ATTR_LOC_COLOR, "ATTR_LOC_COLOR");
+        checkEq(1, ShaderGbufferBridge.ATTR_LOC_COLOR, "ATTR_LOC_COLOR");
+        checkEq(2, ShaderGbufferBridge.ATTR_LOC_UV0, "ATTR_LOC_UV0");
+        checkEq(3, ShaderGbufferBridge.ATTR_LOC_LIGHTMAP, "ATTR_LOC_LIGHTMAP");
         checkEq(4, ShaderGbufferBridge.ATTR_LOC_NORMAL, "ATTR_LOC_NORMAL");
         checkEq(5, ShaderGbufferBridge.ATTR_LOC_MC_ENTITY, "ATTR_LOC_MC_ENTITY");
         checkEq(6, ShaderGbufferBridge.ATTR_LOC_MC_MID_TEX_COORD, "ATTR_LOC_MC_MID_TEX_COORD");
@@ -2243,7 +2250,7 @@ public final class ShaderGbufferBridgeTest {
     // Test doubles & assertions
     // -----------------------------------------------------------------------
 
-    private static final class FakeGl implements GlCallbacks {
+    private static class FakeGl implements GlCallbacks {
         int boundFbo;
         int boundReadFbo = -1;
         int boundProgram;
@@ -2750,6 +2757,614 @@ public final class ShaderGbufferBridgeTest {
             return;
         }
         throw new AssertionError(msg + ": expected IllegalArgumentException");
+    }
+
+    private static void testDrawScopedSwapAndUniformCapture() {
+        FakeExtendedGl gl = new FakeExtendedGl();
+        gl.boundFbo = 7;
+        gl.boundProgram = 0;
+        // Vanilla terrain program V=11 (rendertype_solid: Sampler0=0, Sampler2=1).
+        gl.setUniformLocation(11, "Sampler0", 1);
+        gl.setUniformLocation(11, "Sampler2", 2);
+        gl.setUniformLocation(11, "ModelViewMat", 3);
+        gl.setUniformLocation(11, "ProjMat", 4);
+        gl.setUniformLocation(11, "TextureMat", 5);
+        gl.setUniformLocation(11, "ChunkOffset", 6);
+        gl.setUniformLocation(11, "ColorModulator", 7);
+        // Pack terrain program P=104 with disjoint locations (old eager swap would throw GL_INVALID_OPERATION).
+        gl.setUniformLocation(104, "marrow_TextureMatrix", 20);
+        gl.setUniformLocation(104, "marrow_texture_mat0", 21);
+        gl.setUniformLocation(104, "marrow_texture_mat1", 22);
+        gl.setUniformLocation(104, "chunkOffset", 23);
+        gl.setUniformLocation(104, "marrow_chunk_offset", 24);
+        gl.setUniformLocation(104, "ChunkOffset", 25);
+        gl.setUniformLocation(104, "marrow_ModelViewMatrix", 26);
+        gl.setUniformLocation(104, "ModelViewMat", 27);
+        gl.setUniformLocation(104, "marrow_ProjectionMatrix", 28);
+        gl.setUniformLocation(104, "ProjMat", 29);
+        gl.setUniformLocation(104, "marrow_mvp", 30);
+        gl.setUniformLocation(104, "marrow_NormalMatrix", 31);
+        gl.setUniformLocation(104, "gtexture", 32);
+        gl.setUniformLocation(104, "lightmap", 33);
+        gl.setUniformLocation(104, "overlay", 34);
+        gl.setUniformLocation(104, "alphaTestRef", 35);
+        gl.setUniformLocation(104, "ColorModulator", 36);
+        gl.attachedColors.add(Integer.valueOf(0));
+        gl.hasDepthAttachment = true;
+
+        HostDiagRing diag = new HostDiagRing();
+        ShaderGbufferBridge bridge = new ShaderGbufferBridge(gl, new ShaderFrameUniforms(), diag);
+        bridge.setDrawScopedSwap(true);
+        bridge.configureFramebuffers(10, 0, 20, 1024);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN, 104);
+        bridge.setEnabled(true);
+
+        boolean prevDrawSwapped = MarrowBridge.gbufferDrawSwapped;
+        boolean prevIntercept = MarrowBridge.gbufferInterceptActive;
+        MarrowBridge.GbufferListener prevListener = MarrowBridge.gbufferListener;
+        try {
+            bridge.beginFrame();
+            check(bridge.isGbufferClearedThisFrame(), "gbuffer cleared in beginFrame");
+            check(!bridge.hasRenderedGbufferThisFrame(), "no draw yet -> hasRenderedGbufferThisFrame false");
+
+            checkEq(104, bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN), "terrain stage resolved");
+            // In draw-scoped mode, beginStage does NOT leave pack program 104 bound over vanilla.
+            checkEq(0, gl.boundProgram, "pack program deferred until onBeforeDraw");
+
+            // ShaderInstance.apply() binds V=11 -> must remain 11 so vanilla uploads never hit P=104.
+            checkEq(11, bridge.interceptUseProgram(11), "interceptUseProgram preserves vanilla 11");
+            gl.boundProgram = 11;
+            check(!bridge.isGeometryDrawnThisFrame(), "useProgram alone does not mark geometry drawn");
+
+            // Vanilla uploads samplers, matrices, and ChunkOffset onto V=11.
+            bridge.onGlUniform1i(1, 0); // Sampler0 -> unit 0
+            bridge.onGlUniform1i(2, 1); // Sampler2 -> unit 1 (rendertype_solid!)
+            FloatBuffer mvBuf = FloatBuffer.allocate(16);
+            float[] mv = new float[16];
+            ShaderGbufferBridge.setIdentity4x4(mv);
+            mv[0] = 2.0f; mv[5] = 4.0f; mv[10] = 0.5f; // non-uniform scale to verify normal matrix
+            mv[12] = -3.0f; mv[13] = 5.0f; mv[14] = 7.0f;
+            mvBuf.put(mv).flip();
+            bridge.onGlUniformMatrix4fv(3, false, mvBuf);
+            checkEq(0, mvBuf.position(), "mvBuf position untouched");
+
+            FloatBuffer projBuf = FloatBuffer.allocate(16);
+            float[] proj = makePerspective(70.0f, 16.0f / 9.0f, 0.05f, 192.0f);
+            projBuf.put(proj).flip();
+            bridge.onGlUniformMatrix4fv(4, false, projBuf);
+            checkEq(0, projBuf.position(), "projBuf position untouched");
+
+            FloatBuffer coBuf = FloatBuffer.allocate(5);
+            coBuf.position(2);
+            coBuf.put(16.0f).put(-32.0f).put(48.0f);
+            coBuf.position(2);
+            bridge.onGlUniform3f(6, coBuf);
+            checkEq(2, coBuf.position(), "coBuf non-zero position untouched");
+
+            FloatBuffer cmBuf = FloatBuffer.wrap(new float[] { 0.8f, 0.7f, 0.6f, 0.9f });
+            bridge.onGlUniform4f(7, cmBuf);
+
+            // Setters while V is bound must defer rather than writing P's locations onto V.
+            int mat4BeforeSetters = gl.mat4UploadCount;
+            bridge.setAlphaTestRef(0.25f);
+            checkEq(mat4BeforeSetters, gl.mat4UploadCount, "no mat4 upload while V bound");
+            check(!gl.floatUploads.containsKey(Integer.valueOf(35)), "alphaTestRef deferred while V bound");
+
+            // Draw 1: swaps 11 -> 104, uploads cached uniforms (and lightmap slot 1 preserved!).
+            bridge.onBeforeDraw();
+            checkEq(104, gl.boundProgram, "onBeforeDraw swapped to pack program 104");
+            check(MarrowBridge.gbufferDrawSwapped, "gbufferDrawSwapped set true");
+            checkEq(1L, bridge.getDrawsInGbufferThisFrame(), "drawsInGbuffer == 1");
+            check(bridge.hasRenderedGbufferThisFrame(), "hasRenderedGbufferThisFrame true after draw");
+            checkEq(0, gl.intUploads.get(Integer.valueOf(32)).intValue(), "gtexture -> unit 0");
+            checkEq(1, gl.intUploads.get(Integer.valueOf(33)).intValue(), "lightmap -> unit 1 (from Sampler2)");
+            check(!gl.intUploads.containsKey(Integer.valueOf(34)), "overlay skipped when lightmap owns unit 1");
+            checkNear(16.0f, gl.vec3Uploads.get(Integer.valueOf(23))[0], 0.0f, "chunkOffset x");
+            checkNear(-32.0f, gl.vec3Uploads.get(Integer.valueOf(24))[1], 0.0f, "marrow_chunk_offset y");
+            checkNear(48.0f, gl.vec3Uploads.get(Integer.valueOf(25))[2], 0.0f, "ChunkOffset z");
+            checkNear(0.5f, gl.lastMat3[0], 1.0e-6f, "normal mat (0,0) = 1/2");
+            checkNear(0.25f, gl.lastMat3[4], 1.0e-6f, "normal mat (1,1) = 1/4");
+            checkNear(2.0f, gl.lastMat3[8], 1.0e-6f, "normal mat (2,2) = 1/0.5");
+            checkNear(1.0f / 256.0f, gl.mat4Uploads.get(Integer.valueOf(22))[0], 0.0f, "marrow_texture_mat1 m00");
+            checkNear(0.03125f, gl.mat4Uploads.get(Integer.valueOf(22))[12], 0.0f, "marrow_texture_mat1 m03");
+            checkNear(0.25f, gl.floatUploads.get(Integer.valueOf(35)).floatValue(), 0.0f, "alphaTestRef uploaded");
+            checkNear(0.8f, gl.vec4Uploads.get(Integer.valueOf(36))[0], 0.0f, "ColorModulator uploaded");
+            float[] expectedMvp = new float[16];
+            ShaderGbufferBridge.multiply4x4(proj, mv, expectedMvp);
+            float[] gotMvp = gl.mat4Uploads.get(Integer.valueOf(30));
+            for (int i = 0; i < 16; i++) {
+                checkNear(expectedMvp[i], gotMvp[i], 1.0e-5f, "marrow_mvp[" + i + "]");
+            }
+
+            bridge.onAfterDraw();
+            checkEq(11, gl.boundProgram, "onAfterDraw restored vanilla program 11");
+            check(!MarrowBridge.gbufferDrawSwapped, "gbufferDrawSwapped cleared");
+
+            // Draw 2: only ChunkOffset changes -> 0 extra uniform lookups, 0 extra mat4/mat3/sampler uploads!
+            int lookups1 = gl.uniformLookupCount;
+            int mat4s1 = gl.mat4UploadCount;
+            int mat3s1 = gl.mat3UploadCount;
+            int ints1 = gl.intUploadCount;
+            bridge.onGlUniform3f(6, FloatBuffer.wrap(new float[] { 32.0f, 0.0f, -16.0f }));
+            bridge.onBeforeDraw();
+            checkEq(104, gl.boundProgram, "draw 2 swapped to 104");
+            checkEq(lookups1, gl.uniformLookupCount, "draw 2 made 0 glGetUniformLocation calls");
+            checkEq(mat4s1, gl.mat4UploadCount, "draw 2 skipped unchanged mat4 uploads");
+            checkEq(mat3s1, gl.mat3UploadCount, "draw 2 skipped unchanged mat3 uploads");
+            checkEq(ints1, gl.intUploadCount, "draw 2 skipped unchanged sampler uploads");
+            checkNear(32.0f, gl.vec3Uploads.get(Integer.valueOf(23))[0], 0.0f, "draw 2 chunkOffset x");
+            bridge.onAfterDraw();
+            checkEq(11, gl.boundProgram, "draw 2 restored vanilla 11");
+
+            // Unresolved stage (P == 0) leaves drawsInGbuffer unchanged on a fresh frame.
+            bridge.endStage();
+            bridge.endFrame();
+
+            bridge.beginFrame();
+            checkEq(0L, bridge.getDrawsInGbufferThisFrame(), "drawsInGbuffer reset on beginFrame");
+            checkEq(0, bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC), "unresolved sky stage -> 0");
+            bridge.interceptUseProgram(12);
+            gl.boundProgram = 12;
+            bridge.onBeforeDraw();
+            checkEq(12, gl.boundProgram, "P==0 does not swap program");
+            checkEq(0L, bridge.getDrawsInGbufferThisFrame(), "P==0 does not count draw");
+            check(!bridge.hasRenderedGbufferThisFrame(), "P==0 keeps hasRenderedGbufferThisFrame false");
+            check(!bridge.isGeometryDrawnThisFrame(), "P==0 keeps geometryDrawnThisFrame false");
+            bridge.onAfterDraw();
+            bridge.endStage();
+
+            // Exception during onBeforeDraw uniform upload immediately restores vanilla program V.
+            bridge.invalidateUniformLocationCache();
+            bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+            bridge.interceptUseProgram(11);
+            gl.boundProgram = 11;
+            gl.throwOnUniformMatrix4fv = true;
+            boolean threw = false;
+            try {
+                bridge.onBeforeDraw();
+            } catch (RuntimeException expected) {
+                threw = true;
+            } finally {
+                gl.throwOnUniformMatrix4fv = false;
+            }
+            check(threw, "onBeforeDraw propagated uniform exception");
+            checkEq(11, gl.boundProgram, "onBeforeDraw exception restored vanilla 11");
+            check(!MarrowBridge.gbufferDrawSwapped, "gbufferDrawSwapped cleared on exception");
+            bridge.endStage();
+            bridge.endFrame();
+        } finally {
+            MarrowBridge.gbufferDrawSwapped = prevDrawSwapped;
+            MarrowBridge.gbufferInterceptActive = prevIntercept;
+            MarrowBridge.setGbufferListener(prevListener);
+        }
+    }
+
+    private static void testBeginFrameGbufferClearAndAttachmentProbe() {
+        FakeExtendedGl gl = new FakeExtendedGl();
+        gl.boundFbo = 7;
+        gl.viewportX = 11;
+        gl.viewportY = 23;
+        gl.viewportW = 1280;
+        gl.viewportH = 720;
+        gl.colorMask[0] = true; gl.colorMask[1] = false; gl.colorMask[2] = true; gl.colorMask[3] = false;
+        gl.depthMask = false;
+        gl.scissorEnabled = true;
+        gl.rasterDiscardEnabled = true;
+        gl.clearColor[0] = 0.2f; gl.clearColor[1] = 0.3f; gl.clearColor[2] = 0.4f; gl.clearColor[3] = 0.9f;
+        gl.clearDepth = 0.25d;
+        gl.attachedColors.add(Integer.valueOf(0));
+        gl.attachedColors.add(Integer.valueOf(2)); // sparse gap at attachment 1
+        gl.hasDepthAttachment = true;
+
+        ShaderGbufferBridge bridge = new ShaderGbufferBridge(gl);
+        bridge.configureFramebuffers(10, 0, 20, 1024);
+        bridge.setEnabled(true);
+        bridge.beginFrame();
+
+        check(bridge.isGbufferClearedThisFrame(), "gbuffer cleared");
+        checkEq(1, gl.clearCount, "single glClear issued");
+        checkEq(ShaderGbufferBridge.GL_COLOR_BUFFER_BIT | ShaderGbufferBridge.GL_DEPTH_BUFFER_BIT,
+                gl.lastClearMask, "cleared color + depth");
+        check(Arrays.equals(new int[] {
+                ShaderGbufferBridge.GL_COLOR_ATTACHMENT0,
+                ShaderGbufferBridge.GL_NONE,
+                ShaderGbufferBridge.GL_COLOR_ATTACHMENT0 + 2
+        }, gl.clearDrawBuffers), "sparse attachments cleared with GL_NONE gap");
+        check(Arrays.equals(new boolean[] { true, true, true, true }, gl.clearColorMaskAtClear), "colorMask true at clear");
+        check(gl.clearDepthMaskAtClear, "depthMask true at clear");
+        check(!gl.clearScissorAtClear, "scissor disabled at clear");
+        check(!gl.clearRasterDiscardAtClear, "rasterizer discard disabled at clear");
+        checkNear(0.0f, gl.clearColorAtClear[3], 0.0f, "clear color alpha 0");
+        checkNear(1.0d, gl.clearDepthAtClear, 0.0d, "clear depth 1.0");
+        checkEq(0, gl.clearVpX, "clear viewport x == 0");
+        checkEq(0, gl.clearVpY, "clear viewport y == 0");
+
+        // All prior GL state restored immediately after clear.
+        check(!gl.colorMask[1] && !gl.colorMask[3], "colorMask restored");
+        check(!gl.depthMask, "depthMask restored");
+        check(gl.scissorEnabled, "scissor restored");
+        check(gl.rasterDiscardEnabled, "rasterizer discard restored");
+        checkNear(0.9f, gl.clearColor[3], 1.0e-6f, "clearColor restored");
+        checkNear(0.25d, gl.clearDepth, 1.0e-9d, "clearDepth restored");
+        checkEq(11, gl.viewportX, "viewportX restored after clear");
+        checkEq(23, gl.viewportY, "viewportY restored after clear");
+        check(bridge.getProbedGbufferDrawBuffers() != null, "probed draw buffers cached");
+        bridge.endFrame();
+    }
+
+    private static final class FakeRenderTarget {
+        @SuppressWarnings("unused")
+        public final int customFbo;
+
+        FakeRenderTarget(int fbo) {
+            this.customFbo = fbo;
+        }
+    }
+
+    private static void testStageFbosRenderLevelLockAndBindWriteSuppression() {
+        String prevField = ShaderGbufferBridge.registerRenderTargetFboField("customFbo");
+        boolean prevLock = MarrowBridge.gbufferFboLockActive;
+        try {
+            FakeGl gl = new FakeGl();
+            // Simulate Minecraft 1.21.1 runTick HEAD where default swapchain FBO 0 is bound.
+            gl.boundFbo = 0;
+            ShaderGbufferBridge bridge = new ShaderGbufferBridge(gl);
+            bridge.setDrawScopedSwap(true);
+            bridge.configureFramebuffers(10, 0, 20, 1024);
+            bridge.setStageProgram(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN, 104);
+            bridge.setStageProgram(ShaderGbufferBridge.STAGE_GBUFFERS_WATER, 113);
+            bridge.setStageFbo(ShaderGbufferBridge.STAGE_GBUFFERS_WATER, 15);
+            bridge.setEnabled(true);
+
+            checkEq(15, bridge.resolveStageFbo(ShaderGbufferBridge.STAGE_GBUFFERS_WATER), "water direct stageFbo 15");
+            checkEq(15, bridge.resolveStageFbo(ShaderGbufferBridge.STAGE_GBUFFERS_HAND_WATER), "hand_water inherits water stageFbo 15");
+            checkEq(10, bridge.resolveStageFbo(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN), "terrain falls back to gbufferFbo 10");
+            checkEq(20, bridge.resolveStageFbo(ShaderGbufferBridge.STAGE_SHADOW_SOLID), "shadow falls back to shadowFbo 20");
+
+            bridge.beginFrame();
+            // Vanilla binds mainRenderTarget (FBO 1) before calling LevelRenderer.renderLevel.
+            gl.boundFbo = 1;
+            bridge.beginRenderLevel();
+            check(bridge.isRenderLevelFboLocked(), "renderLevel FBO lock active");
+            checkEq(1, bridge.getCapturedMainFbo(), "capturedMainFbo updated to real mainRenderTarget 1");
+            checkEq(10, gl.boundFbo, "beginRenderLevel bound gbufferFbo 10");
+
+            // Between stages (interceptActive == false), mainFbo 1 still redirects/suppresses to 10!
+            check(!bridge.isInterceptActive(), "interceptActive false between stages");
+            checkEq(10, bridge.interceptBindFramebuffer(ShaderGbufferBridge.GL_FRAMEBUFFER, 1),
+                    "mainFbo 1 redirected to 10 while renderLevel locked");
+            checkEq(99, bridge.interceptBindFramebuffer(ShaderGbufferBridge.GL_FRAMEBUFFER, 99),
+                    "unrelated scratch FBO 99 passes through");
+            check(bridge.shouldSuppressBindWrite(new FakeRenderTarget(1)), "suppress main RenderTarget._bindWrite");
+            check(!bridge.shouldSuppressBindWrite(new FakeRenderTarget(99)), "allow scratch RenderTarget._bindWrite");
+
+            // Entering water stage binds per-stage FBO 15 and redirects mainFbo 1 -> 15.
+            bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_WATER);
+            checkEq(15, gl.boundFbo, "water stage bound stageFbo 15");
+            checkEq(15, bridge.interceptBindFramebuffer(ShaderGbufferBridge.GL_FRAMEBUFFER, 1),
+                    "mainFbo 1 redirected to water stageFbo 15");
+            bridge.endStage();
+            checkEq(10, gl.boundFbo, "endStage restored gbufferFbo 10 while renderLevel locked");
+
+            // endRenderLevel releases lock and restores mainFbo 1 before onWorldPost.
+            bridge.endRenderLevel();
+            check(!bridge.isRenderLevelFboLocked(), "renderLevel FBO lock released");
+            checkEq(1, gl.boundFbo, "endRenderLevel restored mainFbo 1");
+            check(!bridge.shouldSuppressBindWrite(new FakeRenderTarget(1)), "bindWrite allowed after endRenderLevel");
+            bridge.endFrame();
+        } finally {
+            ShaderGbufferBridge.registerRenderTargetFboField(prevField);
+            MarrowBridge.gbufferFboLockActive = prevLock;
+        }
+    }
+
+    private static void testConcurrentDisableRaces() {
+        // 1. Standalone beginStage disabled off-thread during onGetBoundFramebuffer snapshot.
+        FakeGl gl = new FakeGl();
+        gl.boundFbo = 7;
+        gl.boundReadFbo = 19;
+        gl.boundProgram = 3;
+        gl.expectedThread = Thread.currentThread();
+        final ShaderGbufferBridge bridge = new ShaderGbufferBridge(gl);
+        bridge.configureFramebuffers(10, 0, 20, 1024);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_GBUFFERS_BASIC, 100);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_SHADOW, 50);
+        bridge.setEnabled(true);
+
+        gl.onGetBoundFramebuffer = new Runnable() {
+            @Override public void run() {
+                gl.onGetBoundFramebuffer = null;
+                runAndJoinDisable(bridge);
+            }
+        };
+        checkEq(0, bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_BASIC), "standalone beginStage aborted on disable");
+        checkEq(0, gl.glCallsFromOtherThread, "zero off-thread GL calls");
+        check(!bridge.isEnabled(), "disabled after snapshot race");
+        check(!bridge.isInterceptActive(), "interceptActive false after snapshot race");
+        checkEq(ShaderGbufferBridge.STAGE_NONE, bridge.getCurrentStage(), "stage NONE after snapshot race");
+        checkEq(7, gl.boundFbo, "draw FBO 7 untouched");
+        checkEq(19, gl.boundReadFbo, "read FBO 19 untouched");
+        checkEq(3, gl.boundProgram, "program 3 untouched");
+        bridge.endStage();
+        checkEq(7, gl.boundFbo, "draw FBO 7 still 7 after endStage");
+        checkEq(19, gl.boundReadFbo, "read FBO 19 still 19 after endStage");
+        checkEq(3, gl.boundProgram, "program 3 still 3 after endStage");
+
+        // 2. Standalone beginStage disabled off-thread during bindFramebuffer: interceptActive stays false, endStage restores.
+        bridge.setEnabled(true);
+        gl.onInternalGlCall = new Runnable() {
+            @Override public void run() {
+                gl.onInternalGlCall = null;
+                runAndJoinDisable(bridge);
+            }
+        };
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_BASIC);
+        checkEq(0, gl.glCallsFromOtherThread, "zero off-thread GL calls during bind race");
+        check(!bridge.isEnabled(), "disabled after bind race");
+        check(!bridge.isInterceptActive(), "interceptActive NOT reactivated after bind race");
+        bridge.endStage();
+        checkEq(7, gl.boundFbo, "endStage restored draw FBO 7 after deferred disable");
+        checkEq(19, gl.boundReadFbo, "endStage restored read FBO 19 after deferred disable");
+        checkEq(3, gl.boundProgram, "endStage restored program 3 after deferred disable");
+        checkEq(ShaderGbufferBridge.STAGE_NONE, bridge.getCurrentStage(), "stage NONE after deferred endStage");
+
+        // 3. beginShadowPass disabled off-thread during shadow FBO bind: interceptActive stays false, endShadowPass restores.
+        bridge.setEnabled(true);
+        gl.onInternalGlCall = new Runnable() {
+            @Override public void run() {
+                gl.onInternalGlCall = null;
+                runAndJoinDisable(bridge);
+            }
+        };
+        bridge.beginShadowPass();
+        check(!bridge.isInterceptActive(), "shadow interceptActive NOT reactivated after bind race");
+        bridge.endShadowPass();
+        checkEq(7, gl.boundFbo, "endShadowPass restored draw FBO 7");
+        checkEq(19, gl.boundReadFbo, "endShadowPass restored read FBO 19");
+        checkEq(3, gl.boundProgram, "endShadowPass restored program 3");
+        gl.expectedThread = null;
+    }
+
+    private static void runAndJoinDisable(final ShaderGbufferBridge bridge) {
+        Thread t = new Thread(new Runnable() {
+            @Override public void run() {
+                bridge.setEnabled(false);
+            }
+        }, "gbuf-disable-race");
+        t.start();
+        try {
+            t.join(5000L);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError("Interrupted waiting for disable thread", ie);
+        }
+    }
+
+    private static class FakeGuiScreen17 {
+        public int screenW = 640;
+    }
+
+    private static final class FakeGuiContainer17 extends FakeGuiScreen17 {
+    }
+
+    private static void testTooltipClampingAnd17FieldHooks() {
+        int prevExcl = MarrowBridge.rightExclusionX;
+        try {
+            MarrowBridge.rightExclusionX = 0;
+            checkEq(640, MarrowBridge.clampTooltipScreenWidth(640), "disabled passthrough");
+            MarrowBridge.rightExclusionX = 414;
+            checkEq(408, MarrowBridge.clampTooltipScreenWidth(640), "clamps to excl - 6");
+            checkEq(300, MarrowBridge.clampTooltipScreenWidth(300), "smaller screenWidth unchanged");
+            MarrowBridge.rightExclusionX = 10;
+            checkEq(640, MarrowBridge.clampTooltipScreenWidth(640), "lim == 4 ignored");
+
+            MarrowBridge.registerTooltip17WidthField("screenW");
+            FakeGuiContainer17 scr = new FakeGuiContainer17();
+            MarrowBridge.rightExclusionX = 414;
+            MarrowBridge.onTooltip17Head(scr);
+            checkEq(408, scr.screenW, "1.7.10 tooltip head clamps subclass field");
+            MarrowBridge.onTooltip17Head(scr); // reentrant depth 2
+            checkEq(408, scr.screenW, "1.7.10 reentrant keeps clamped width");
+            MarrowBridge.rightExclusionX = 0; // cleared mid-call; tail must still restore!
+            MarrowBridge.onTooltip17Tail(scr);
+            checkEq(408, scr.screenW, "1.7.10 inner tail keeps clamped width");
+            MarrowBridge.onTooltip17Tail(scr);
+            checkEq(640, scr.screenW, "1.7.10 outer tail restores saved width even when rightExclusionX cleared");
+        } finally {
+            MarrowBridge.rightExclusionX = prevExcl;
+            MarrowBridge.registerTooltip17WidthField(null);
+        }
+    }
+
+    private static void testUniformPopulatedFlagAndRenderDistance() {
+        ShaderFrameUniforms u = new ShaderFrameUniforms();
+        check(!u.isPopulated(), "fresh ShaderFrameUniforms is not populated");
+        check(u.isModelViewIdentity(), "fresh MV is identity");
+        check(u.isProjectionIdentity(), "fresh Proj is identity");
+        checkNear(256.0f, u.far, 0.0f, "default far 256");
+
+        float[] id = new float[16];
+        ShaderGbufferBridge.setIdentity4x4(id);
+        u.setGbufferModelView(id);
+        u.setGbufferProjection(id);
+        check(!u.hasPopulatedMatrices(), "identity projection still flagged unpopulated");
+
+        u.setGbufferProjection(makePerspective(70.0f, 16.0f / 9.0f, 0.05f, 192.0f));
+        check(u.hasPopulatedMatrices(), "non-identity projection + MV marks populated");
+        check(u.isPopulated(), "isPopulated true");
+
+        check(!u.setRenderDistanceBlocks(0.0f), "rejects 0 render distance");
+        check(!u.setRenderDistanceBlocks(Float.NaN), "rejects NaN render distance");
+        check(!u.setRenderDistanceBlocks(0.05f), "rejects render distance == near");
+        check(u.setRenderDistanceBlocks(192.0f), "accepts 192.0 blocks");
+        checkNear(192.0f, u.far, 0.0f, "far updated to 192.0");
+
+        u.reset();
+        check(!u.isPopulated(), "reset clears populated flag");
+
+        // Verify frameView HF_RENDER_DISTANCE sync in beginFrame.
+        ByteBuffer prevFv = MarrowBridge.frameView;
+        try {
+            ByteBuffer fv = ByteBuffer.allocateDirect((int) HostAbi.HF_RENDER_DISTANCE + 16).order(ByteOrder.LITTLE_ENDIAN);
+            fv.putFloat((int) HostAbi.HF_RENDER_DISTANCE, 320.0f);
+            MarrowBridge.frameView = fv;
+            ShaderGbufferBridge bridge = new ShaderGbufferBridge(new FakeGl());
+            bridge.setEnabled(true);
+            bridge.beginFrame();
+            checkNear(320.0f, bridge.getUniforms().far, 0.0f, "beginFrame synced far from frameView HF_RENDER_DISTANCE");
+            bridge.endFrame();
+        } finally {
+            MarrowBridge.frameView = prevFv;
+        }
+    }
+
+    private static final class FakeExtendedGl extends FakeGl {
+        final java.util.Set<Integer> attachedColors = new java.util.HashSet<Integer>();
+        boolean hasDepthAttachment;
+        final boolean[] colorMask = new boolean[] { true, true, true, true };
+        boolean depthMask = true;
+        boolean scissorEnabled;
+        boolean rasterDiscardEnabled;
+        final float[] clearColor = new float[4];
+        double clearDepth = 1.0d;
+        int clearCount;
+        int lastClearMask;
+        int[] clearDrawBuffers;
+        boolean[] clearColorMaskAtClear;
+        boolean clearDepthMaskAtClear;
+        boolean clearScissorAtClear;
+        boolean clearRasterDiscardAtClear;
+        float[] clearColorAtClear;
+        double clearDepthAtClear;
+        int clearVpX;
+        int clearVpY;
+        final Map<Integer, float[]> mat4Uploads = new HashMap<Integer, float[]>();
+        final Map<Integer, Integer> intUploads = new HashMap<Integer, Integer>();
+        final Map<Integer, Float> floatUploads = new HashMap<Integer, Float>();
+        final Map<Integer, float[]> vec3Uploads = new HashMap<Integer, float[]>();
+        final Map<Integer, float[]> vec4Uploads = new HashMap<Integer, float[]>();
+        int intUploadCount;
+        int mat3UploadCount;
+        final float[] lastMat3 = new float[9];
+
+        @Override public boolean hasExtendedGlOps() { return true; }
+
+        @Override
+        public void uniformMatrix4fv(int location, int count, boolean transpose, float[] matrices) {
+            super.uniformMatrix4fv(location, count, transpose, matrices);
+            mat4Uploads.put(Integer.valueOf(location), matrices != null ? matrices.clone() : null);
+        }
+
+        @Override
+        public void uniformMatrix3fv(int location, boolean transpose, float[] mat9) {
+            totalCalls++;
+            mat3UploadCount++;
+            System.arraycopy(mat9, 0, lastMat3, 0, 9);
+        }
+
+        @Override
+        public void uniform1i(int location, int value) {
+            super.uniform1i(location, value);
+            intUploadCount++;
+            intUploads.put(Integer.valueOf(location), Integer.valueOf(value));
+        }
+
+        @Override
+        public void uniform1f(int location, float value) {
+            super.uniform1f(location, value);
+            floatUploads.put(Integer.valueOf(location), Float.valueOf(value));
+        }
+
+        @Override
+        public void uniform3f(int location, float x, float y, float z) {
+            super.uniform3f(location, x, y, z);
+            vec3Uploads.put(Integer.valueOf(location), new float[] { x, y, z });
+        }
+
+        @Override
+        public void uniform4f(int location, float x, float y, float z, float w) {
+            super.uniform4f(location, x, y, z, w);
+            vec4Uploads.put(Integer.valueOf(location), new float[] { x, y, z, w });
+        }
+
+        @Override public void clearColor(float r, float g, float b, float a) { clearColor[0] = r; clearColor[1] = g; clearColor[2] = b; clearColor[3] = a; }
+        @Override public void clearDepth(double depth) { clearDepth = depth; }
+
+        @Override
+        public void clear(int mask) {
+            clearCount++;
+            lastClearMask = mask;
+            clearDrawBuffers = lastDrawBuffers != null ? lastDrawBuffers.clone() : null;
+            clearColorMaskAtClear = colorMask.clone();
+            clearDepthMaskAtClear = depthMask;
+            clearScissorAtClear = scissorEnabled;
+            clearRasterDiscardAtClear = rasterDiscardEnabled;
+            clearColorAtClear = clearColor.clone();
+            clearDepthAtClear = clearDepth;
+            clearVpX = viewportX;
+            clearVpY = viewportY;
+        }
+
+        @Override public void colorMask(boolean r, boolean g, boolean b, boolean a) { colorMask[0] = r; colorMask[1] = g; colorMask[2] = b; colorMask[3] = a; }
+        @Override public void depthMask(boolean flag) { depthMask = flag; }
+
+        @Override
+        public void setGlCapEnabled(int cap, boolean enabled) {
+            if (cap == ShaderGbufferBridge.GL_SCISSOR_TEST) {
+                scissorEnabled = enabled;
+            } else if (cap == ShaderGbufferBridge.GL_RASTERIZER_DISCARD) {
+                rasterDiscardEnabled = enabled;
+            }
+        }
+
+        @Override
+        public boolean isGlCapEnabled(int cap) {
+            if (cap == ShaderGbufferBridge.GL_SCISSOR_TEST) {
+                return scissorEnabled;
+            }
+            if (cap == ShaderGbufferBridge.GL_RASTERIZER_DISCARD) {
+                return rasterDiscardEnabled;
+            }
+            return false;
+        }
+
+        @Override
+        public void getColorWriteMask(boolean[] out4) {
+            System.arraycopy(colorMask, 0, out4, 0, 4);
+        }
+
+        @Override public boolean getDepthWriteMask() { return depthMask; }
+
+        @Override
+        public void getClearColor(float[] out4) {
+            System.arraycopy(clearColor, 0, out4, 0, 4);
+        }
+
+        @Override public double getClearDepth() { return clearDepth; }
+
+        @Override
+        public int getGlInteger(int pname) {
+            if (pname == ShaderGbufferBridge.GL_MAX_DRAW_BUFFERS) {
+                return 8;
+            }
+            if (pname >= ShaderGbufferBridge.GL_DRAW_BUFFER0 && pname < ShaderGbufferBridge.GL_DRAW_BUFFER0 + 8) {
+                int idx = pname - ShaderGbufferBridge.GL_DRAW_BUFFER0;
+                return (lastDrawBuffers != null && idx < lastDrawBuffers.length) ? lastDrawBuffers[idx] : ShaderGbufferBridge.GL_NONE;
+            }
+            return 0;
+        }
+
+        @Override
+        public int getFramebufferAttachmentObjectType(int target, int attachment) {
+            if (attachment == ShaderGbufferBridge.GL_DEPTH_ATTACHMENT) {
+                return hasDepthAttachment ? 0x1702 : ShaderGbufferBridge.GL_NONE;
+            }
+            if (attachment >= ShaderGbufferBridge.GL_COLOR_ATTACHMENT0 && attachment < ShaderGbufferBridge.GL_COLOR_ATTACHMENT0 + 8) {
+                int idx = attachment - ShaderGbufferBridge.GL_COLOR_ATTACHMENT0;
+                return attachedColors.contains(Integer.valueOf(idx)) ? 0x1702 : ShaderGbufferBridge.GL_NONE;
+            }
+            return ShaderGbufferBridge.GL_NONE;
+        }
     }
 
     private static void check(boolean cond, String msg) {

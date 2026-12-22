@@ -1,6 +1,9 @@
 package com.marrow.bridge;
 
+import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
+import java.nio.FloatBuffer;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -37,6 +40,8 @@ public final class MarrowBridge {
     public static volatile Bridge26 bridge26;
     public static volatile Hooks17 hooks17;
     public static volatile GbufferListener gbufferListener;
+    /** Optional direct draw-scoped G-buffer listener registered by {@code ShaderGbufferBridge}. */
+    public static volatile GbufferListener gbufferDrawListener;
     public static volatile ErrorSink errorSink;
 
     private static final AtomicLong ERROR_COUNT = new AtomicLong();
@@ -48,6 +53,26 @@ public final class MarrowBridge {
     public static volatile boolean hasRenderLayers;
     public static volatile boolean suppressVanillaClouds = false;
     public static volatile boolean gbufferInterceptActive = false;
+    /** True when the patched client swaps programs around draw calls instead of inside {@code _glUseProgram}. */
+    public static volatile boolean gbufferDrawScopedSwap = false;
+    /** True strictly while a draw-scoped program swap ({@code V -> P}) awaits restoration in {@link #onAfterDraw()}. */
+    public static volatile boolean gbufferDrawSwapped = false;
+    /** True while main-FBO redirection is held across {@code LevelRenderer.renderLevel}. */
+    public static volatile boolean gbufferFboLockActive = false;
+    /** Right-anchored HUD exclusion edge in logical GUI pixels ({@code <= 0} disables tooltip clamping). */
+    public static volatile int rightExclusionX;
+
+    private static final AtomicInteger TOOLTIP17_ACTIVE = new AtomicInteger();
+    private static volatile int tooltip17ActiveCount;
+    private static volatile String tooltip17WidthFieldName;
+    private static volatile Class<?> tooltip17WidthClass;
+    private static volatile Field tooltip17WidthField;
+    private static final ThreadLocal<int[]> TOOLTIP17_STATE = new ThreadLocal<int[]>() {
+        @Override
+        protected int[] initialValue() {
+            return new int[2];
+        }
+    };
 
     private static final ThreadLocal<int[]> ACTIVE_RENDER_LAYER = new ThreadLocal<int[]>() {
         @Override
@@ -290,6 +315,38 @@ public final class MarrowBridge {
         default int onGlBindFramebuffer(int target, int fbo) {
             return fbo;
         }
+
+        /** Returns {@code true} when {@code RenderTarget._bindWrite} for {@code renderTarget} should be skipped. */
+        default boolean shouldSuppressBindWrite(Object renderTarget) {
+            return false;
+        }
+
+        /** Invoked immediately before a vanilla draw call when draw-scoped G-buffer swapping is active. */
+        default void onBeforeDraw() {}
+
+        /** Invoked immediately after a vanilla draw call to restore the vanilla shader program. */
+        default void onAfterDraw() {}
+
+        /** Observes a vanilla {@code _glUniform1i(location, value)} upload while intercepting. */
+        default void onGlUniform1i(int location, int value) {}
+
+        /** Observes a vanilla {@code _glUniform3(location, FloatBuffer)} upload while intercepting. */
+        default void onGlUniform3f(int location, FloatBuffer values) {}
+
+        /** Observes a vanilla {@code _glUniform4(location, FloatBuffer)} upload while intercepting. */
+        default void onGlUniform4f(int location, FloatBuffer values) {}
+
+        /** Observes a vanilla {@code _glUniformMatrix4(location, transpose, FloatBuffer)} upload while intercepting. */
+        default void onGlUniformMatrix4fv(int location, boolean transpose, FloatBuffer values) {}
+
+        /** Invoked at {@code LevelRenderer.renderLevel} entry to hold FBO redirection across the world pass. */
+        default void onRenderLevelBegin() {}
+
+        /** Invoked at {@code LevelRenderer.renderLevel} exit (before {@code onWorldPost}) to release FBO redirection. */
+        default void onRenderLevelEnd() {}
+
+        /** Invalidates cached vanilla/pack uniform locations after a resource reload. */
+        default void onInvalidateUniformCache() {}
     }
 
     private MarrowBridge() {}
@@ -320,8 +377,162 @@ public final class MarrowBridge {
     public static void setGbufferListener(GbufferListener listener) {
         if (listener == null) {
             gbufferInterceptActive = false;
+            gbufferDrawListener = null;
+            gbufferDrawSwapped = false;
+            gbufferFboLockActive = false;
         }
         gbufferListener = listener;
+    }
+
+    /** Installs or clears the optional draw-scoped {@link GbufferListener}. */
+    public static void setGbufferDrawListener(GbufferListener listener) {
+        if (listener == null) {
+            gbufferDrawSwapped = false;
+            gbufferFboLockActive = false;
+        }
+        gbufferDrawListener = listener;
+    }
+
+    /** Enables draw-scoped shader program swapping (called by patched {@code GlStateManager.<clinit>}). */
+    public static void enableDrawScopedSwap() {
+        gbufferDrawScopedSwap = true;
+    }
+
+    /** Sets the right-anchored tooltip exclusion edge in logical GUI pixels ({@code <= 0} disables). */
+    public static void setRightExclusionX(int x) {
+        rightExclusionX = x;
+    }
+
+    /**
+     * Clamps {@code screenWidth} inside {@code DefaultTooltipPositioner}/{@code MenuTooltipPositioner}
+     * so vanilla tooltips flip left of right-anchored overlays (for example JEI).
+     * Disabled fast path performs a single volatile read and branch.
+     */
+    public static int clampTooltipScreenWidth(int screenWidth) {
+        int excl = rightExclusionX;
+        if (excl <= 0) {
+            return screenWidth;
+        }
+        int lim = excl - 6;
+        return (lim > 4 && lim < screenWidth) ? lim : screenWidth;
+    }
+
+    /** Registers the {@code SymbolTable}-resolved {@code GuiScreen.width} field name for Minecraft 1.7.10. */
+    public static void registerTooltip17WidthField(String fieldName) {
+        tooltip17WidthFieldName = fieldName;
+        tooltip17WidthClass = null;
+        tooltip17WidthField = null;
+    }
+
+    /** Temporarily clamps {@code GuiScreen.width} before Minecraft 1.7.10 {@code drawHoveringText}. */
+    public static void onTooltip17Head(Object screen) {
+        int excl = rightExclusionX;
+        if (excl <= 0) {
+            return;
+        }
+        onTooltip17HeadSlow(screen, excl);
+    }
+
+    private static void onTooltip17HeadSlow(Object screen, int excl) {
+        if (screen == null) {
+            return;
+        }
+        int lim = excl - 6;
+        if (lim <= 4) {
+            return;
+        }
+        try {
+            int[] st = TOOLTIP17_STATE.get();
+            int depth = st[0];
+            if (depth > 0) {
+                st[0] = depth + 1;
+                return;
+            }
+            Field f = resolveTooltip17WidthField(screen.getClass());
+            if (f == null) {
+                return;
+            }
+            int cur = f.getInt(screen);
+            if (lim < cur) {
+                st[1] = cur;
+                st[0] = 1;
+                tooltip17ActiveCount = TOOLTIP17_ACTIVE.incrementAndGet();
+                f.setInt(screen, lim);
+            }
+        } catch (Throwable t) {
+            int[] st = TOOLTIP17_STATE.get();
+            if (st[0] == 1) {
+                st[0] = 0;
+                tooltip17ActiveCount = TOOLTIP17_ACTIVE.decrementAndGet();
+            }
+            reportError("onTooltip17Head", t);
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+        }
+    }
+
+    /** Restores {@code GuiScreen.width} after Minecraft 1.7.10 {@code drawHoveringText}. */
+    public static void onTooltip17Tail(Object screen) {
+        if (tooltip17ActiveCount <= 0) {
+            return;
+        }
+        onTooltip17TailSlow(screen);
+    }
+
+    private static void onTooltip17TailSlow(Object screen) {
+        int[] st = TOOLTIP17_STATE.get();
+        int depth = st[0];
+        if (depth <= 0) {
+            return;
+        }
+        if (depth > 1) {
+            st[0] = depth - 1;
+            return;
+        }
+        int saved = st[1];
+        st[0] = 0;
+        tooltip17ActiveCount = TOOLTIP17_ACTIVE.decrementAndGet();
+        if (screen == null) {
+            return;
+        }
+        try {
+            Field f = resolveTooltip17WidthField(screen.getClass());
+            if (f != null) {
+                f.setInt(screen, saved);
+            }
+        } catch (Throwable t) {
+            reportError("onTooltip17Tail", t);
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+        }
+    }
+
+    private static Field resolveTooltip17WidthField(Class<?> cls) {
+        String name = tooltip17WidthFieldName;
+        if (name == null || name.isEmpty()) {
+            return null;
+        }
+        if (tooltip17WidthClass == cls) {
+            return tooltip17WidthField;
+        }
+        Field found = null;
+        for (Class<?> c = cls; c != null && c != Object.class; c = c.getSuperclass()) {
+            try {
+                Field candidate = c.getDeclaredField(name);
+                if (candidate.getType() == int.class) {
+                    candidate.setAccessible(true);
+                    found = candidate;
+                    break;
+                }
+            } catch (NoSuchFieldException e) {
+                // Continue walking superclass chain for GuiScreen subclass instances.
+            }
+        }
+        tooltip17WidthField = found;
+        tooltip17WidthClass = cls;
+        return found;
     }
 
     /**
@@ -356,14 +567,17 @@ public final class MarrowBridge {
      * Exits on a single volatile read (14 bytes) when inactive so HotSpot inlines it.
      */
     public static int onGlBindFramebuffer(int target, int fbo) {
-        if (!gbufferInterceptActive) {
+        if (!gbufferInterceptActive && !gbufferFboLockActive) {
             return fbo;
         }
         return onGlBindFramebufferSlow(target, fbo);
     }
 
     private static int onGlBindFramebufferSlow(int target, int fbo) {
-        GbufferListener l = gbufferListener;
+        GbufferListener l = gbufferInterceptActive ? gbufferListener : gbufferDrawListener;
+        if (l == null) {
+            l = gbufferListener;
+        }
         if (l == null) {
             return fbo;
         }
@@ -375,6 +589,247 @@ public final class MarrowBridge {
                 throw (VirtualMachineError) t;
             }
             return fbo;
+        }
+    }
+
+    /**
+     * Fast-path head-veto for patched {@code RenderTarget._bindWrite(boolean)} calls.
+     * Exits on a single volatile read when inactive.
+     */
+    public static boolean shouldSuppressBindWrite(Object renderTarget) {
+        if (!gbufferInterceptActive && !gbufferFboLockActive) {
+            return false;
+        }
+        return shouldSuppressBindWriteSlow(renderTarget);
+    }
+
+    /** Bootstrap hook at {@code LevelRenderer.renderLevel} entry to hold FBO redirection across the world pass. */
+    public static void onRenderLevelBegin() {
+        GbufferListener l = gbufferDrawListener;
+        if (l == null) {
+            l = gbufferListener;
+        }
+        if (l == null) {
+            return;
+        }
+        try {
+            l.onRenderLevelBegin();
+        } catch (Throwable t) {
+            reportError("onRenderLevelBegin", t);
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+        }
+    }
+
+    /** Bootstrap hook at {@code LevelRenderer.renderLevel} exit (before {@code onWorldPost}) to release FBO lock. */
+    public static void onRenderLevelEnd() {
+        if (!gbufferFboLockActive && gbufferDrawListener == null && gbufferListener == null) {
+            return;
+        }
+        onRenderLevelEndSlow();
+    }
+
+    private static void onRenderLevelEndSlow() {
+        GbufferListener l = gbufferDrawListener;
+        if (l == null) {
+            l = gbufferListener;
+        }
+        if (l == null) {
+            gbufferFboLockActive = false;
+            return;
+        }
+        try {
+            l.onRenderLevelEnd();
+        } catch (Throwable t) {
+            gbufferFboLockActive = false;
+            reportError("onRenderLevelEnd", t);
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+        }
+    }
+
+    private static boolean shouldSuppressBindWriteSlow(Object renderTarget) {
+        GbufferListener l = gbufferDrawListener;
+        if (l == null) {
+            l = gbufferListener;
+        }
+        if (l == null) {
+            return false;
+        }
+        try {
+            return l.shouldSuppressBindWrite(renderTarget);
+        } catch (Throwable t) {
+            reportError("shouldSuppressBindWrite", t);
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            return false;
+        }
+    }
+
+    /**
+     * Fast-path hook before patched {@code GlStateManager._drawElements} calls.
+     * Exits on a single volatile read when inactive.
+     */
+    public static void onBeforeDraw() {
+        if (!gbufferInterceptActive) {
+            return;
+        }
+        onBeforeDrawSlow();
+    }
+
+    private static void onBeforeDrawSlow() {
+        GbufferListener l = gbufferDrawListener;
+        if (l == null) {
+            l = gbufferListener;
+        }
+        if (l == null) {
+            return;
+        }
+        try {
+            l.onBeforeDraw();
+        } catch (Throwable t) {
+            reportError("onBeforeDraw", t);
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+        }
+    }
+
+    /**
+     * Fast-path hook after patched {@code GlStateManager._drawElements} calls.
+     * Checks {@link #gbufferDrawSwapped} so a concurrent disable mid-draw still restores the vanilla program.
+     */
+    public static void onAfterDraw() {
+        if (!gbufferDrawSwapped) {
+            return;
+        }
+        onAfterDrawSlow();
+    }
+
+    private static void onAfterDrawSlow() {
+        GbufferListener l = gbufferDrawListener;
+        if (l == null) {
+            l = gbufferListener;
+        }
+        if (l == null) {
+            gbufferDrawSwapped = false;
+            return;
+        }
+        try {
+            l.onAfterDraw();
+        } catch (Throwable t) {
+            gbufferDrawSwapped = false;
+            reportError("onAfterDraw", t);
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+        }
+    }
+
+    /** Fast-path observer for patched {@code GlStateManager._glUniform1i(int, int)} calls. */
+    public static void onGlUniform1i(int location, int value) {
+        if (!gbufferInterceptActive) {
+            return;
+        }
+        onGlUniform1iSlow(location, value);
+    }
+
+    private static void onGlUniform1iSlow(int location, int value) {
+        GbufferListener l = gbufferDrawListener;
+        if (l == null) {
+            l = gbufferListener;
+        }
+        if (l == null) {
+            return;
+        }
+        try {
+            l.onGlUniform1i(location, value);
+        } catch (Throwable t) {
+            reportError("onGlUniform1i", t);
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+        }
+    }
+
+    /** Fast-path observer for patched {@code GlStateManager._glUniform3(int, FloatBuffer)} calls. */
+    public static void onGlUniform3f(int location, FloatBuffer values) {
+        if (!gbufferInterceptActive) {
+            return;
+        }
+        onGlUniform3fSlow(location, values);
+    }
+
+    private static void onGlUniform3fSlow(int location, FloatBuffer values) {
+        GbufferListener l = gbufferDrawListener;
+        if (l == null) {
+            l = gbufferListener;
+        }
+        if (l == null) {
+            return;
+        }
+        try {
+            l.onGlUniform3f(location, values);
+        } catch (Throwable t) {
+            reportError("onGlUniform3f", t);
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+        }
+    }
+
+    /** Fast-path observer for patched {@code GlStateManager._glUniform4(int, FloatBuffer)} calls. */
+    public static void onGlUniform4f(int location, FloatBuffer values) {
+        if (!gbufferInterceptActive) {
+            return;
+        }
+        onGlUniform4fSlow(location, values);
+    }
+
+    private static void onGlUniform4fSlow(int location, FloatBuffer values) {
+        GbufferListener l = gbufferDrawListener;
+        if (l == null) {
+            l = gbufferListener;
+        }
+        if (l == null) {
+            return;
+        }
+        try {
+            l.onGlUniform4f(location, values);
+        } catch (Throwable t) {
+            reportError("onGlUniform4f", t);
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+        }
+    }
+
+    /** Fast-path observer for patched {@code GlStateManager._glUniformMatrix4(int, boolean, FloatBuffer)} calls. */
+    public static void onGlUniformMatrix4fv(int location, boolean transpose, FloatBuffer values) {
+        if (!gbufferInterceptActive) {
+            return;
+        }
+        onGlUniformMatrix4fvSlow(location, transpose, values);
+    }
+
+    private static void onGlUniformMatrix4fvSlow(int location, boolean transpose, FloatBuffer values) {
+        GbufferListener l = gbufferDrawListener;
+        if (l == null) {
+            l = gbufferListener;
+        }
+        if (l == null) {
+            return;
+        }
+        try {
+            l.onGlUniformMatrix4fv(location, transpose, values);
+        } catch (Throwable t) {
+            reportError("onGlUniformMatrix4fv", t);
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
         }
     }
 
@@ -1173,6 +1628,17 @@ public final class MarrowBridge {
 
     /** Bootstrap trampoline for 0-arg {@code ModelManager.reload} entry (opens reload deduplication). */
     public static void onModelReloadBegin() {
+        GbufferListener gdl = gbufferDrawListener;
+        if (gdl != null) {
+            try {
+                gdl.onInvalidateUniformCache();
+            } catch (Throwable t) {
+                reportError("onModelReloadBegin.gbufferCache", t);
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+            }
+        }
         Dispatcher d = dispatcher;
         if (d != null) {
             try {

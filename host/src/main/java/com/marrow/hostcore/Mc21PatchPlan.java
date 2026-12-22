@@ -101,6 +101,12 @@ public final class Mc21PatchPlan {
     public static final String MOJANG_RESOURCE_MANAGER =
         "net/minecraft/server/packs/resources/ResourceManager";
     public static final String MOJANG_GL_STATE_MANAGER = "com/mojang/blaze3d/platform/GlStateManager";
+    public static final String MOJANG_DEFAULT_TOOLTIP_POSITIONER =
+        "net/minecraft/client/gui/screens/inventory/tooltip/DefaultTooltipPositioner";
+    public static final String MOJANG_MENU_TOOLTIP_POSITIONER =
+        "net/minecraft/client/gui/screens/inventory/tooltip/MenuTooltipPositioner";
+
+    private static final String DESC_POSITION_TOOLTIP = "(IIIIII)Lorg/joml/Vector2ic;";
 
     private static final String DESC_MINECRAFT_INIT = "(L" + MOJANG_GAME_CONFIG + ";)V";
     private static final String DESC_RENDER_LEVEL =
@@ -472,6 +478,12 @@ public final class Mc21PatchPlan {
         }
 
         Builder b = new Builder(symbols, dedicatedServer, diag);
+        if (!dedicatedServer) {
+            SymbolTable.Entry rtFboField = symbols.findField(MOJANG_RENDER_TARGET, "frameBufferId");
+            if (rtFboField != null && rtFboField.name() != null && !rtFboField.name().isEmpty()) {
+                ShaderGbufferBridge.registerRenderTargetFboField(rtFboField.name());
+            }
+        }
 
         // 1. Minecraft lifecycle & frame loop.
         b.tail(true, true, MOJANG_MINECRAFT, "<init>", DESC_MINECRAFT_INIT,
@@ -489,9 +501,14 @@ public final class Mc21PatchPlan {
             BRIDGE_CLASS, "onFrameEnd", "(Ljava/lang/Object;)V", Arg.ALOAD_0);
 
         // 2. LevelRenderer: renderLevel, renderSectionLayer (HEAD_VETO), setSectionDirty.
+        // Hold G-buffer FBO redirection across renderLevel (releasing strictly before onWorldPost).
+        b.head(false, true, MOJANG_LEVEL_RENDERER, "renderLevel", DESC_RENDER_LEVEL,
+            BRIDGE_CLASS, "onRenderLevelBegin", "()V");
         b.tail(true, true, MOJANG_LEVEL_RENDERER, "renderLevel", DESC_RENDER_LEVEL,
             BRIDGE_CLASS, "onWorldRenderInstanced", "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;I)V",
             Arg.ALOAD_0, Arg.aload(6), Arg.aload(7), MC_VER_ARG);
+        b.tail(false, true, MOJANG_LEVEL_RENDERER, "renderLevel", DESC_RENDER_LEVEL,
+            BRIDGE_CLASS, "onRenderLevelEnd", "()V");
         b.tail(true, true, MOJANG_LEVEL_RENDERER, "renderLevel", DESC_RENDER_LEVEL,
             BRIDGE_CLASS, "onWorldPost", "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;I)V",
             Arg.ALOAD_0, Arg.aload(6), Arg.aload(7), MC_VER_ARG);
@@ -539,6 +556,11 @@ public final class Mc21PatchPlan {
         b.tail(true, true, MOJANG_SCREEN, "renderWithTooltip", DESC_SCREEN_RENDER,
             BRIDGE_CLASS, "onScreenOverlay", "(Ljava/lang/Object;Ljava/lang/Object;IIFI)V",
             Arg.ALOAD_0, Arg.ALOAD_1, Arg.ILOAD_2, Arg.ILOAD_3, Arg.fload(4), MC_VER_ARG);
+        // Clamp tooltip screenWidth so vanilla tooltips flip left past right-anchored overlays (optional for older MVMAPs).
+        b.headFilterIntArg0(false, true, MOJANG_DEFAULT_TOOLTIP_POSITIONER, "positionTooltip",
+            DESC_POSITION_TOOLTIP, BRIDGE_CLASS, "clampTooltipScreenWidth", "(I)I");
+        b.headFilterIntArg0(false, true, MOJANG_MENU_TOOLTIP_POSITIONER, "positionTooltip",
+            DESC_POSITION_TOOLTIP, BRIDGE_CLASS, "clampTooltipScreenWidth", "(I)I");
 
         // 5. KeyboardHandler: keyPress & charTyped.
         b.headVeto(true, true, MOJANG_KEYBOARD_HANDLER, "keyPress", "(JIIII)V",
@@ -638,13 +660,33 @@ public final class Mc21PatchPlan {
         b.tail(false, true, MOJANG_MODEL_MANAGER, "apply", DESC_MODEL_APPLY,
             VESSEL_RUNTIME_CLASS, "endReload", "()V");
 
-        // 14. Live G-buffer/shadow GL interceptors (verified uncached in 1.21.1 GlStateManager:
-        // both methods assert render thread and forward directly to GL20.glUseProgram / GL30.glBindFramebuffer).
-        // Note: RenderTarget.bindWrite(true) still sets glViewport and ShaderInstance.apply caches its active shader.
+        // 14. Live G-buffer/shadow GL interceptors (verified uncached in 1.21.1 GlStateManager).
+        // _drawElements is the sole draw entry point in vanilla 1.21.1; when mapped, program swaps
+        // are scoped strictly around each draw so ShaderInstance.apply and Uniform.upload write
+        // cleanly to the vanilla program with zero GL_INVALID_OPERATION errors.
         b.headFilterIntArg0(false, true, MOJANG_GL_STATE_MANAGER, "_glUseProgram", "(I)V",
             BRIDGE_CLASS, "onGlUseProgram", "(I)I");
         b.headFilterIntArg1From01(false, true, MOJANG_GL_STATE_MANAGER, "_glBindFramebuffer", "(II)V",
             BRIDGE_CLASS, "onGlBindFramebuffer", "(II)I");
+        b.headVeto(false, true, MOJANG_RENDER_TARGET, "_bindWrite", "(Z)V",
+            BRIDGE_CLASS, "shouldSuppressBindWrite", "(Ljava/lang/Object;)Z", Arg.ALOAD_0);
+        boolean hasDrawHead = b.head(false, true, MOJANG_GL_STATE_MANAGER, "_drawElements", "(IIIJ)V",
+            BRIDGE_CLASS, "onBeforeDraw", "()V");
+        boolean hasDrawTail = b.tail(false, true, MOJANG_GL_STATE_MANAGER, "_drawElements", "(IIIJ)V",
+            BRIDGE_CLASS, "onAfterDraw", "()V");
+        if (hasDrawHead && hasDrawTail) {
+            b.head(false, true, MOJANG_GL_STATE_MANAGER, "<clinit>", "()V",
+                BRIDGE_CLASS, "enableDrawScopedSwap", "()V");
+        }
+        b.head(false, true, MOJANG_GL_STATE_MANAGER, "_glUniform1i", "(II)V",
+            BRIDGE_CLASS, "onGlUniform1i", "(II)V", Arg.ILOAD_0, Arg.ILOAD_1);
+        b.head(false, true, MOJANG_GL_STATE_MANAGER, "_glUniform3", "(ILjava/nio/FloatBuffer;)V",
+            BRIDGE_CLASS, "onGlUniform3f", "(ILjava/nio/FloatBuffer;)V", Arg.ILOAD_0, Arg.ALOAD_1);
+        b.head(false, true, MOJANG_GL_STATE_MANAGER, "_glUniform4", "(ILjava/nio/FloatBuffer;)V",
+            BRIDGE_CLASS, "onGlUniform4f", "(ILjava/nio/FloatBuffer;)V", Arg.ILOAD_0, Arg.ALOAD_1);
+        b.head(false, true, MOJANG_GL_STATE_MANAGER, "_glUniformMatrix4", "(IZLjava/nio/FloatBuffer;)V",
+            BRIDGE_CLASS, "onGlUniformMatrix4fv", "(IZLjava/nio/FloatBuffer;)V",
+            Arg.ILOAD_0, Arg.ILOAD_1, Arg.ALOAD_2);
 
         return b.build(headless);
     }
@@ -1271,19 +1313,21 @@ public final class Mc21PatchPlan {
             this.diag = diag;
         }
 
-        void head(
+        boolean head(
             boolean required, boolean clientOnly,
             String owner, String member, String desc,
             String targetOwner, String targetName, String targetDesc, Arg... args
         ) {
             if (skip(clientOnly)) {
-                return;
+                return false;
             }
             ResolvedMethod rm = resolveMethod(required, clientOnly, owner, member, desc);
             if (rm != null) {
                 add(owner, member, desc, rm, required, clientOnly,
                     MethodHook.head(rm.runtimeName, rm.runtimeDesc, targetOwner, targetName, targetDesc, args));
+                return true;
             }
+            return false;
         }
 
         void headVeto(
@@ -1332,19 +1376,21 @@ public final class Mc21PatchPlan {
             }
         }
 
-        void tail(
+        boolean tail(
             boolean required, boolean clientOnly,
             String owner, String member, String desc,
             String targetOwner, String targetName, String targetDesc, Arg... args
         ) {
             if (skip(clientOnly)) {
-                return;
+                return false;
             }
             ResolvedMethod rm = resolveMethod(required, clientOnly, owner, member, desc);
             if (rm != null) {
                 add(owner, member, desc, rm, required, clientOnly,
                     MethodHook.tail(rm.runtimeName, rm.runtimeDesc, targetOwner, targetName, targetDesc, args));
+                return true;
             }
+            return false;
         }
 
         void beforeInvokeMapped(

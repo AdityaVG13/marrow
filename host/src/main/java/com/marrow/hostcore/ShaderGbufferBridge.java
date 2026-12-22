@@ -191,12 +191,12 @@ public final class ShaderGbufferBridge {
 
     /** Vertex attribute location for position ({@code aPosition}, {@code gl_Vertex}, {@code vaPosition}). */
     public static final int ATTR_LOC_POSITION = 0;
-    /** Vertex attribute location for primary UV ({@code aUv}, {@code gl_MultiTexCoord0}, {@code vaUV0}). */
-    public static final int ATTR_LOC_UV0 = 1;
-    /** Vertex attribute location for lightmap UV ({@code aLightmap}, {@code gl_MultiTexCoord1}, {@code gl_MultiTexCoord2}, {@code vaUV2}). */
-    public static final int ATTR_LOC_LIGHTMAP = 2;
     /** Vertex attribute location for vertex color ({@code aColor}, {@code gl_Color}, {@code vaColor}). */
-    public static final int ATTR_LOC_COLOR = 3;
+    public static final int ATTR_LOC_COLOR = 1;
+    /** Vertex attribute location for primary UV ({@code aUv}, {@code gl_MultiTexCoord0}, {@code vaUV0}). */
+    public static final int ATTR_LOC_UV0 = 2;
+    /** Vertex attribute location for lightmap UV ({@code aLightmap}, {@code gl_MultiTexCoord1}, {@code gl_MultiTexCoord2}, {@code vaUV2}). */
+    public static final int ATTR_LOC_LIGHTMAP = 3;
     /** Vertex attribute location for vertex normal ({@code aNormal}, {@code gl_Normal}, {@code vaNormal}). */
     public static final int ATTR_LOC_NORMAL = 4;
     /** Vertex attribute location for OptiFine/Iris block or entity ID ({@code mc_Entity}). */
@@ -257,6 +257,26 @@ public final class ShaderGbufferBridge {
     public static final int GL_DEPTH_ATTACHMENT = 0x8D00;
     /** {@code GL_FRAMEBUFFER}. */
     public static final int GL_FRAMEBUFFER = 0x8D40;
+    /** {@code GL_COLOR_BUFFER_BIT}. */
+    public static final int GL_COLOR_BUFFER_BIT = 0x4000;
+    /** {@code GL_DEPTH_WRITEMASK}. */
+    public static final int GL_DEPTH_WRITEMASK = 0x0B72;
+    /** {@code GL_DEPTH_CLEAR_VALUE}. */
+    public static final int GL_DEPTH_CLEAR_VALUE = 0x0B73;
+    /** {@code GL_SCISSOR_TEST}. */
+    public static final int GL_SCISSOR_TEST = 0x0C11;
+    /** {@code GL_COLOR_CLEAR_VALUE}. */
+    public static final int GL_COLOR_CLEAR_VALUE = 0x0C22;
+    /** {@code GL_COLOR_WRITEMASK}. */
+    public static final int GL_COLOR_WRITEMASK = 0x0C23;
+    /** {@code GL_MAX_DRAW_BUFFERS}. */
+    public static final int GL_MAX_DRAW_BUFFERS = 0x8824;
+    /** {@code GL_DRAW_BUFFER0}. */
+    public static final int GL_DRAW_BUFFER0 = 0x8825;
+    /** {@code GL_RASTERIZER_DISCARD}. */
+    public static final int GL_RASTERIZER_DISCARD = 0x8C89;
+    /** {@code GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE}. */
+    public static final int GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE = 0x8CD0;
 
     // -----------------------------------------------------------------------
     // Shadow, smoothing, and viewport defaults
@@ -321,6 +341,7 @@ public final class ShaderGbufferBridge {
     private volatile ManagedGlStateSync managedGlStateSync;
 
     private final int[] stagePrograms = new int[STAGE_TABLE_SIZE];
+    private final int[] stageFbos = new int[STAGE_TABLE_SIZE];
     private final int[][] stageDrawBuffers = new int[STAGE_TABLE_SIZE][];
     private final float[] stageAlphaTestRef = new float[STAGE_TABLE_SIZE];
     private int[] defaultDrawBuffers;
@@ -329,12 +350,84 @@ public final class ShaderGbufferBridge {
     private final float[] chunkOffset = new float[3];
     private int entityId = -1;
 
+    private static final int MAX_GBUFFER_COLOR_ATTACHMENTS = 8;
+    private static final int DIRTY_CHUNK = 1 << 0;
+    private static final int DIRTY_MV = 1 << 1;
+    private static final int DIRTY_PROJ = 1 << 2;
+    private static final int DIRTY_TEXMAT = 1 << 3;
+    private static final int DIRTY_SAMPLERS = 1 << 4;
+    private static final int DIRTY_STAGE_SCALARS = 1 << 5;
+    private static final int DIRTY_COLOR_MOD = 1 << 6;
+    private static final int DIRTY_ALL = 0x7F;
+
+    private static volatile String renderTargetFboFieldName;
+    private static volatile Class<?> renderTargetFboClass;
+    private static volatile MethodHandle renderTargetFboGetter;
+
     private final int[] cachedProgId = new int[UNIFORM_CACHE_SLOTS];
     private final int[] cachedLocTexMatrix = new int[UNIFORM_CACHE_SLOTS];
     private final int[] cachedLocChunkOffset = new int[UNIFORM_CACHE_SLOTS];
     private final int[] cachedLocAlphaTestRef = new int[UNIFORM_CACHE_SLOTS];
     private final int[] cachedLocEntityColor = new int[UNIFORM_CACHE_SLOTS];
     private final int[] cachedLocEntityId = new int[UNIFORM_CACHE_SLOTS];
+
+    private final int[] cachedDrawProgId = new int[UNIFORM_CACHE_SLOTS];
+    private final int[] dLocMarrowChunkOffset = new int[UNIFORM_CACHE_SLOTS];
+    private final int[] dLocChunkOffsetCap = new int[UNIFORM_CACHE_SLOTS];
+    private final int[] dLocMarrowMv = new int[UNIFORM_CACHE_SLOTS];
+    private final int[] dLocModelViewMat = new int[UNIFORM_CACHE_SLOTS];
+    private final int[] dLocMarrowModelView = new int[UNIFORM_CACHE_SLOTS];
+    private final int[] dLocModelViewMatrix = new int[UNIFORM_CACHE_SLOTS];
+    private final int[] dLocMarrowProj = new int[UNIFORM_CACHE_SLOTS];
+    private final int[] dLocProjMat = new int[UNIFORM_CACHE_SLOTS];
+    private final int[] dLocMarrowProjShort = new int[UNIFORM_CACHE_SLOTS];
+    private final int[] dLocProjMatrix = new int[UNIFORM_CACHE_SLOTS];
+    private final int[] dLocMarrowMvp = new int[UNIFORM_CACHE_SLOTS];
+    private final int[] dLocMvpMatrix = new int[UNIFORM_CACHE_SLOTS];
+    private final int[] dLocMarrowMvInv = new int[UNIFORM_CACHE_SLOTS];
+    private final int[] dLocMarrowProjInv = new int[UNIFORM_CACHE_SLOTS];
+    private final int[] dLocMarrowMvpInv = new int[UNIFORM_CACHE_SLOTS];
+    private final int[] dLocMarrowNormalMat = new int[UNIFORM_CACHE_SLOTS];
+    private final int[] dLocMarrowNormalMatSnake = new int[UNIFORM_CACHE_SLOTS];
+    private final int[] dLocNormalMatrix = new int[UNIFORM_CACHE_SLOTS];
+    private final int[] dLocMarrowTexMat0 = new int[UNIFORM_CACHE_SLOTS];
+    private final int[] dLocMarrowTexMat1 = new int[UNIFORM_CACHE_SLOTS];
+    private final int[] dLocColorModulator = new int[UNIFORM_CACHE_SLOTS];
+    private final int[] dLocGtexture = new int[UNIFORM_CACHE_SLOTS];
+    private final int[] dLocMarrowTexture = new int[UNIFORM_CACHE_SLOTS];
+    private final int[] dLocTexture = new int[UNIFORM_CACHE_SLOTS];
+    private final int[] dLocTex = new int[UNIFORM_CACHE_SLOTS];
+    private final int[] dLocSampler0 = new int[UNIFORM_CACHE_SLOTS];
+    private final int[] dLocLightmap = new int[UNIFORM_CACHE_SLOTS];
+    private final int[] dLocSampler2 = new int[UNIFORM_CACHE_SLOTS];
+    private final int[] dLocOverlay = new int[UNIFORM_CACHE_SLOTS];
+    private final int[] dLocSampler1 = new int[UNIFORM_CACHE_SLOTS];
+
+    private final int[] cachedVanillaProgId = new int[UNIFORM_CACHE_SLOTS];
+    private final int[] vLocChunkOffset = new int[UNIFORM_CACHE_SLOTS];
+    private final int[] vLocModelView = new int[UNIFORM_CACHE_SLOTS];
+    private final int[] vLocProj = new int[UNIFORM_CACHE_SLOTS];
+    private final int[] vLocTexMat = new int[UNIFORM_CACHE_SLOTS];
+    private final int[] vLocSampler0 = new int[UNIFORM_CACHE_SLOTS];
+    private final int[] vLocSampler1 = new int[UNIFORM_CACHE_SLOTS];
+    private final int[] vLocSampler2 = new int[UNIFORM_CACHE_SLOTS];
+    private final int[] vLocColorModulator = new int[UNIFORM_CACHE_SLOTS];
+
+    private final float[] capturedChunkOffset = new float[3];
+    private final float[] capturedMv = new float[16];
+    private final float[] capturedProj = new float[16];
+    private final float[] capturedTexMat = new float[16];
+    private final float[] capturedColorMod = new float[4];
+    private final float[] scratchMvp = new float[16];
+    private final float[] scratchInv = new float[16];
+    private final float[] scratchNormal3 = new float[9];
+    private final float[] scratchTexMat0 = new float[16];
+    private final float[] scratchTexMat1 = new float[16];
+    private final double[] drawInvertScratch = new double[32];
+    private final boolean[] savedClearColorMask = new boolean[4];
+    private final float[] savedClearColor = new float[4];
+    private final int[] savedClearDrawBufs = new int[MAX_DRAW_BUFFERS];
+    private final int[] scratchStageViewport = new int[4];
 
     private int gbufferFbo;
     private int depthtex1Fbo;
@@ -380,6 +473,7 @@ public final class ShaderGbufferBridge {
     private int savedStageReadFbo;
     private final int[] savedStageViewport = new int[4];
     private boolean hasSavedStageFbo;
+    private boolean standaloneStageBoundFbo;
     private boolean hasSavedStageViewport;
     private boolean stageUsedCustomDrawBuffers;
 
@@ -392,10 +486,44 @@ public final class ShaderGbufferBridge {
     private int bypassDepth;
     private int uniformsReappliedProgram;
     private boolean geometryDrawnThisFrame;
+    private boolean gbufferClearedThisFrame;
+    private long drawsInGbuffer;
     private long redirectedPrograms;
     private long redirectedFbos;
     private long shadowPassesRun;
     private long gbufferPhasesRun;
+
+    private boolean drawScopedSwap;
+    private boolean drawScopedSwapExplicit;
+    private volatile boolean drawSwapped;
+    private int savedDrawVanillaProgram;
+    private int lastVanillaProgram;
+    private int prevVanillaProgram;
+    private boolean lastVanillaProgramKnown;
+    private boolean stageFboBound;
+    private boolean hasSavedFrameStageFbo;
+    private int savedFrameStageDrawFbo;
+    private int savedFrameStageReadFbo;
+    private volatile boolean renderLevelFboLocked;
+    private boolean hasRenderLevelSavedFbo;
+    private int renderLevelSavedDrawFbo;
+    private int renderLevelSavedReadFbo;
+    private boolean warnedUnpopulatedUniforms;
+    private int drawUniformUploadedProgram;
+    private int drawUniformDirtyMask = DIRTY_ALL;
+    private boolean hasCapturedChunkOffset;
+    private boolean hasCapturedMv;
+    private boolean hasCapturedProj;
+    private boolean hasCapturedTexMat;
+    private boolean hasCapturedColorMod;
+    private int capturedSampler0Unit;
+    private int capturedSampler1Unit = -1;
+    private int capturedSampler2Unit = 2;
+    private int probedGbufferFboId = -1;
+    private int[] probedGbufferDrawBuffers;
+    private boolean probedGbufferHasColor;
+    private boolean probedGbufferHasDepth;
+    private volatile BridgeHook bridgeHook;
 
     /**
      * Creates a disabled bridge with a fresh {@link ShaderFrameUniforms} instance.
@@ -930,9 +1058,12 @@ public final class ShaderGbufferBridge {
             interceptActive = false;
             boolean needUnwind = false;
             boolean deferredOffThread = false;
+            boolean shouldDetach = false;
             Thread self = Thread.currentThread();
             synchronized (lifecycleLock) {
-                boolean active = enteringScope || inFrame || inShadowPass || currentStage != STAGE_NONE;
+                interceptActive = false;
+                renderLevelFboLocked = false;
+                boolean active = enteringScope || inFrame || inShadowPass || currentStage != STAGE_NONE || hasRenderLevelSavedFbo;
                 if (active) {
                     Thread owner = this.frameThread;
                     if (owner == null || owner == self) {
@@ -944,6 +1075,7 @@ public final class ShaderGbufferBridge {
                         uniformsReappliedProgram = 0;
                         geometryDrawnThisFrame = false;
                         needUnwind = !enteringScope;
+                        shouldDetach = !needUnwind;
                     } else {
                         this.enabled = false;
                         this.pendingDisableRestore = true;
@@ -952,6 +1084,7 @@ public final class ShaderGbufferBridge {
                 } else {
                     this.enabled = false;
                     clearAllStateFlagsLocked();
+                    shouldDetach = true;
                 }
             }
             if (deferredOffThread) {
@@ -964,17 +1097,23 @@ public final class ShaderGbufferBridge {
                 synchronized (lifecycleLock) {
                     if (!this.enabled) {
                         clearAllStateFlagsLocked();
+                        shouldDetach = true;
                     } else if (!enteringScope && !inFrame && !inShadowPass && currentStage == STAGE_NONE) {
                         this.pendingDisableRestore = false;
                     }
                 }
             }
+            if (shouldDetach && this.bridgeHook != null && !this.enabled) {
+                BridgeHook.detach(this);
+            }
             return;
         }
         synchronized (lifecycleLock) {
             this.pendingDisableRestore = false;
+            this.warnedUnpopulatedUniforms = false;
             this.enabled = true;
         }
+        BridgeHook.attachIfListenerPresent(this);
     }
 
     private void unwindActiveStateOnDisable() {
@@ -988,6 +1127,11 @@ public final class ShaderGbufferBridge {
                 endShadowPass();
             } else if (currentStage != STAGE_NONE) {
                 endStage();
+                if (hasRenderLevelSavedFbo) {
+                    endRenderLevel();
+                }
+            } else if (hasRenderLevelSavedFbo) {
+                endRenderLevel();
             }
         } catch (Throwable t) {
             if (t instanceof VirtualMachineError) {
@@ -1019,6 +1163,7 @@ public final class ShaderGbufferBridge {
         hasSavedFrameViewport = false;
         hasSavedShadowViewport = false;
         hasSavedStageFbo = false;
+        standaloneStageBoundFbo = false;
         hasSavedStageViewport = false;
         stageUsedCustomDrawBuffers = false;
         activeGbufferFbo = 0;
@@ -1031,6 +1176,31 @@ public final class ShaderGbufferBridge {
         hasPrevShadowCapturedMainFbo = false;
         uniformsReappliedProgram = 0;
         geometryDrawnThisFrame = false;
+        gbufferClearedThisFrame = false;
+        drawsInGbuffer = 0L;
+        drawSwapped = false;
+        savedDrawVanillaProgram = 0;
+        lastVanillaProgram = 0;
+        prevVanillaProgram = 0;
+        lastVanillaProgramKnown = false;
+        stageFboBound = false;
+        hasSavedFrameStageFbo = false;
+        savedFrameStageDrawFbo = 0;
+        savedFrameStageReadFbo = 0;
+        renderLevelFboLocked = false;
+        hasRenderLevelSavedFbo = false;
+        renderLevelSavedDrawFbo = 0;
+        renderLevelSavedReadFbo = 0;
+        drawUniformUploadedProgram = 0;
+        drawUniformDirtyMask = DIRTY_ALL;
+        hasCapturedChunkOffset = false;
+        hasCapturedMv = false;
+        hasCapturedProj = false;
+        hasCapturedTexMat = false;
+        hasCapturedColorMod = false;
+        capturedSampler0Unit = 0;
+        capturedSampler1Unit = -1;
+        capturedSampler2Unit = 2;
         pendingDisableRestore = false;
         frameThread = null;
         enteringScope = false;
@@ -1050,6 +1220,9 @@ public final class ShaderGbufferBridge {
             throw new IllegalArgumentException("Framebuffer IDs must be non-negative");
         }
         setShadowResolution(shadowResolution);
+        if (this.gbufferFbo != gbufferFbo) {
+            invalidateGbufferAttachmentCache();
+        }
         this.gbufferFbo = gbufferFbo;
         this.depthtex1Fbo = depthtex1Fbo;
         this.shadowFbo = shadowFbo;
@@ -1060,7 +1233,39 @@ public final class ShaderGbufferBridge {
         if (gbufferFbo < 0) {
             throw new IllegalArgumentException("gbufferFbo must be non-negative: " + gbufferFbo);
         }
+        if (this.gbufferFbo != gbufferFbo) {
+            invalidateGbufferAttachmentCache();
+        }
         this.gbufferFbo = gbufferFbo;
+    }
+
+    /** Clears cached G-buffer FBO color/depth attachment probes so the next frame re-queries them. */
+    public void invalidateGbufferAttachmentCache() {
+        this.probedGbufferFboId = -1;
+        this.probedGbufferDrawBuffers = null;
+        this.probedGbufferHasColor = false;
+        this.probedGbufferHasDepth = false;
+    }
+
+    /** Returns a copy of the probed attached {@code GL_COLOR_ATTACHMENT*} list for {@code gbufferFbo}, or {@code null}. */
+    public int[] getProbedGbufferDrawBuffers() {
+        return copyDrawBuffers(this.probedGbufferDrawBuffers);
+    }
+
+    /**
+     * Updates the MSFU {@code far} plane from the active render distance in blocks
+     * (matching {@link HostAbi#HF_RENDER_DISTANCE}) when finite and greater than {@code near}.
+     */
+    public boolean setRenderDistanceBlocks(float renderDistanceBlocks) {
+        return this.uniforms.setRenderDistanceBlocks(renderDistanceBlocks);
+    }
+
+    /** Syncs MSFU {@code far} from {@link HostAbi#HF_RENDER_DISTANCE} inside {@code hostFrame} when valid. */
+    public boolean syncRenderDistanceFromHostFrame(OffHeapRegion hostFrame) {
+        if (hostFrame == null || hostFrame.byteSize() < HostAbi.HF_RENDER_DISTANCE + 4L) {
+            return false;
+        }
+        return this.uniforms.setRenderDistanceBlocks(hostFrame.getFloat(HostAbi.HF_RENDER_DISTANCE));
     }
 
     /** Returns the configured MRT G-buffer framebuffer handle ({@code 0} if unset). */
@@ -1238,6 +1443,10 @@ public final class ShaderGbufferBridge {
      */
     public void invalidateUniformLocationCache() {
         Arrays.fill(this.cachedProgId, 0);
+        Arrays.fill(this.cachedDrawProgId, 0);
+        Arrays.fill(this.cachedVanillaProgId, 0);
+        this.drawUniformUploadedProgram = 0;
+        this.drawUniformDirtyMask = DIRTY_ALL;
     }
 
     /**
@@ -1262,6 +1471,10 @@ public final class ShaderGbufferBridge {
         }
         validateMatrix(mat16, "mat16");
         System.arraycopy(mat16, 0, this.textureMatrices, slot * 16, 16);
+        if (slot == 0) {
+            this.hasCapturedTexMat = false;
+        }
+        this.drawUniformDirtyMask |= DIRTY_TEXMAT;
         uploadTextureMatricesIfActive();
     }
 
@@ -1287,6 +1500,8 @@ public final class ShaderGbufferBridge {
                 setIdentity4x4At(this.textureMatrices, i * 16);
             }
         }
+        this.hasCapturedTexMat = false;
+        this.drawUniformDirtyMask |= DIRTY_TEXMAT;
         uploadTextureMatricesIfActive();
     }
 
@@ -1301,7 +1516,9 @@ public final class ShaderGbufferBridge {
         this.chunkOffset[0] = sx;
         this.chunkOffset[1] = sy;
         this.chunkOffset[2] = sz;
-        if (enabled && currentProgram > 0 && isGbufferStage(currentStage)) {
+        this.hasCapturedChunkOffset = false;
+        this.drawUniformDirtyMask |= DIRTY_CHUNK;
+        if (enabled && currentProgram > 0 && isGbufferStage(currentStage) && canUploadToActiveProgram()) {
             bypassDepth++;
             try {
                 int slot = resolveUniformCacheSlot(currentProgram);
@@ -1333,7 +1550,8 @@ public final class ShaderGbufferBridge {
     public void setAlphaTestRef(float ref) {
         float safe = sanitizeFinite(ref);
         this.uniforms.alphaTestRef = safe;
-        if (enabled && currentProgram > 0 && isGbufferStage(currentStage)) {
+        this.drawUniformDirtyMask |= DIRTY_STAGE_SCALARS;
+        if (enabled && currentProgram > 0 && isGbufferStage(currentStage) && canUploadToActiveProgram()) {
             bypassDepth++;
             try {
                 int slot = resolveUniformCacheSlot(currentProgram);
@@ -1365,7 +1583,8 @@ public final class ShaderGbufferBridge {
         this.uniforms.entityColor[1] = sg;
         this.uniforms.entityColor[2] = sb;
         this.uniforms.entityColor[3] = sa;
-        if (enabled && currentProgram > 0 && isGbufferStage(currentStage)) {
+        this.drawUniformDirtyMask |= DIRTY_STAGE_SCALARS;
+        if (enabled && currentProgram > 0 && isGbufferStage(currentStage) && canUploadToActiveProgram()) {
             bypassDepth++;
             try {
                 int slot = resolveUniformCacheSlot(currentProgram);
@@ -1385,7 +1604,8 @@ public final class ShaderGbufferBridge {
      */
     public void setEntityId(int entityId) {
         this.entityId = entityId;
-        if (enabled && currentProgram > 0 && isGbufferStage(currentStage)) {
+        this.drawUniformDirtyMask |= DIRTY_STAGE_SCALARS;
+        if (enabled && currentProgram > 0 && isGbufferStage(currentStage) && canUploadToActiveProgram()) {
             bypassDepth++;
             try {
                 int slot = resolveUniformCacheSlot(currentProgram);
@@ -1407,6 +1627,168 @@ public final class ShaderGbufferBridge {
     /** Resolves the effective program ID for {@code stage} using the current stage table. */
     public int getResolvedProgramId(int stage) {
         return resolveProgramId(stage, this.stagePrograms);
+    }
+
+    /**
+     * Assigns an optional per-stage framebuffer handle ({@code 0} clears) for {@code stage}.
+     * When set, {@link #beginStage(int)} binds this FBO (carrying the pass's exact
+     * {@code RENDERTARGETS}/{@code DRAWBUFFERS} attachments) instead of the shared {@code gbufferFbo}.
+     */
+    public void setStageFbo(int stage, int fbo) {
+        if (!isValidStage(stage)) {
+            throw new IllegalArgumentException("Invalid stage ID: " + stage);
+        }
+        if (fbo < 0) {
+            throw new IllegalArgumentException("stage fbo must be non-negative: " + fbo);
+        }
+        this.stageFbos[stage] = fbo;
+    }
+
+    /** Replaces the entire per-stage FBO table ({@code null} clears all entries). */
+    public void setStageFbos(int[] fbos) {
+        if (fbos == null) {
+            clearStageFbos();
+            return;
+        }
+        int limit = Math.min(fbos.length, STAGE_TABLE_SIZE);
+        for (int i = 1; i < limit; i++) {
+            if (fbos[i] < 0) {
+                throw new IllegalArgumentException("stage fbo at " + i + " must be non-negative: " + fbos[i]);
+            }
+        }
+        for (int i = 0; i < STAGE_TABLE_SIZE; i++) {
+            this.stageFbos[i] = (i < limit && isValidStage(i)) ? fbos[i] : 0;
+        }
+    }
+
+    /** Clears all per-stage FBO overrides so stages fall back to {@code gbufferFbo}/{@code shadowFbo}. */
+    public void clearStageFbos() {
+        Arrays.fill(this.stageFbos, 0);
+    }
+
+    /** Returns the raw per-stage FBO override for {@code stage}, or {@code 0} when unset. */
+    public int getStageFbo(int stage) {
+        if (!isValidStage(stage)) {
+            return 0;
+        }
+        return this.stageFbos[stage];
+    }
+
+    /**
+     * Resolves the effective framebuffer for {@code stage} by checking {@code stageFbos[stage]},
+     * the resolved program stage, the OptiFine fallback parent chain, and finally
+     * {@code shadowFbo} or {@code gbufferFbo}.
+     */
+    public int resolveStageFbo(int stage) {
+        if (isValidStage(stage)) {
+            int direct = this.stageFbos[stage];
+            if (direct > 0) {
+                return direct;
+            }
+            int resolved = resolveStageId(stage, this.stagePrograms);
+            if (resolved > STAGE_NONE && this.stageFbos[resolved] > 0) {
+                return this.stageFbos[resolved];
+            }
+            int cur = fallbackParent(stage);
+            int guard = 0;
+            while (cur > STAGE_NONE && guard < STAGE_TABLE_SIZE) {
+                if (this.stageFbos[cur] > 0) {
+                    return this.stageFbos[cur];
+                }
+                cur = fallbackParent(cur);
+                guard++;
+            }
+            return isShadowStage(stage) ? this.shadowFbo : this.gbufferFbo;
+        }
+        return this.gbufferFbo;
+    }
+
+    /** Returns {@code true} while main-FBO redirection is held across {@code LevelRenderer.renderLevel}. */
+    public boolean isRenderLevelFboLocked() {
+        return renderLevelFboLocked;
+    }
+
+    /**
+     * Locks main-FBO redirection to {@code gbufferFbo} across {@code LevelRenderer.renderLevel}
+     * so intermediate {@code mainRenderTarget.bindWrite} calls between terrain/sky/water stages
+     * (such as entity, particle, and hand rendering) do not escape back to the vanilla main FBO.
+     */
+    public void beginRenderLevel() {
+        if (!enabled || gbufferFbo <= 0 || inShadowPass || renderLevelFboLocked) {
+            return;
+        }
+        bypassDepth++;
+        try {
+            int curDraw = gl.getBoundFramebuffer();
+            int curRead = gl.getBoundReadFramebuffer();
+            renderLevelSavedDrawFbo = curDraw;
+            renderLevelSavedReadFbo = curRead;
+            hasRenderLevelSavedFbo = true;
+            if (curDraw != gbufferFbo && curDraw != 0) {
+                capturedMainFbo = curDraw;
+            } else if (curDraw == 0 && capturedMainFbo == 0) {
+                capturedMainFbo = 0;
+            }
+            activeGbufferFbo = gbufferFbo;
+            if (curDraw != gbufferFbo || curRead != gbufferFbo) {
+                bindFramebufferInternal(GL_FRAMEBUFFER, gbufferFbo);
+            }
+            if (!gbufferClearedThisFrame) {
+                clearGbufferAttachmentsInBeginFrame(viewportWidth, viewportHeight);
+            }
+            stageFboBound = true;
+            boolean locked;
+            synchronized (lifecycleLock) {
+                locked = enabled && !pendingDisableRestore;
+                renderLevelFboLocked = locked;
+                if (locked && !inFrame && frameThread == null) {
+                    frameThread = Thread.currentThread();
+                }
+            }
+            if (!locked) {
+                Throwable err = restoreReadDrawFramebuffers(
+                        "beginRenderLevel.abort", renderLevelSavedReadFbo, renderLevelSavedDrawFbo, null);
+                hasRenderLevelSavedFbo = false;
+                renderLevelSavedDrawFbo = 0;
+                renderLevelSavedReadFbo = 0;
+                stageFboBound = false;
+                BridgeHook.setFboLockActive(false);
+                rethrowIfPresent(err);
+                return;
+            }
+            BridgeHook.setFboLockActive(true);
+            BridgeHook.attachIfListenerPresent(this);
+        } finally {
+            bypassDepth--;
+        }
+    }
+
+    /**
+     * Releases the {@code LevelRenderer.renderLevel} FBO lock and restores the saved vanilla main
+     * framebuffer strictly before {@code onWorldPost} composites into it.
+     */
+    public void endRenderLevel() {
+        if (!renderLevelFboLocked && !hasRenderLevelSavedFbo) {
+            return;
+        }
+        renderLevelFboLocked = false;
+        BridgeHook.setFboLockActive(false);
+        if (!hasRenderLevelSavedFbo) {
+            return;
+        }
+        Throwable firstError = null;
+        bypassDepth++;
+        try {
+            firstError = restoreReadDrawFramebuffers(
+                    "endRenderLevel", renderLevelSavedReadFbo, renderLevelSavedDrawFbo, firstError);
+        } finally {
+            hasRenderLevelSavedFbo = false;
+            renderLevelSavedDrawFbo = 0;
+            renderLevelSavedReadFbo = 0;
+            stageFboBound = false;
+            bypassDepth--;
+        }
+        rethrowIfPresent(firstError);
     }
 
     /** Sets optional MRT {@code glDrawBuffers} attachment enums for a canonical stage. */
@@ -1515,7 +1897,71 @@ public final class ShaderGbufferBridge {
         }
     }
 
-    /** Returns {@code true} if at least one vanilla program bind was redirected this frame. */
+    /**
+     * Forces draw-scoped program swapping on or off for this bridge instance.
+     * When {@code true}, {@link #interceptUseProgram(int)} leaves the vanilla program bound so
+     * {@code ShaderInstance.apply()} and {@code Uniform.upload()} never trigger
+     * {@code GL_INVALID_OPERATION}, and {@link #onBeforeDraw()} / {@link #onAfterDraw()} bracket
+     * each draw call with the active pack program.
+     */
+    public void setDrawScopedSwap(boolean enabled) {
+        this.drawScopedSwap = enabled;
+        this.drawScopedSwapExplicit = true;
+    }
+
+    /** Clears any per-instance draw-scoped swap override so {@code MarrowBridge.gbufferDrawScopedSwap} governs. */
+    public void clearDrawScopedSwapOverride() {
+        this.drawScopedSwapExplicit = false;
+        this.drawScopedSwap = false;
+    }
+
+    /** Returns {@code true} when this bridge swaps programs strictly around each draw call. */
+    public boolean isDrawScopedSwap() {
+        return drawScopedSwapExplicit ? drawScopedSwap : isEffectiveDrawScopedSwap();
+    }
+
+    private boolean isEffectiveDrawScopedSwap() {
+        if (drawScopedSwapExplicit) {
+            return drawScopedSwap;
+        }
+        return BridgeHook.isDrawScopedSwapEnabled();
+    }
+
+    private boolean canUploadToActiveProgram() {
+        return drawSwapped || !isEffectiveDrawScopedSwap();
+    }
+
+    /**
+     * Registers the {@code SymbolTable}-resolved {@code RenderTarget.frameBufferId} field name
+     * used by {@link #shouldSuppressBindWrite(Object)}. Returns the previously registered name.
+     */
+    public static String registerRenderTargetFboField(String fieldName) {
+        String prev = renderTargetFboFieldName;
+        renderTargetFboFieldName = fieldName;
+        renderTargetFboClass = null;
+        renderTargetFboGetter = null;
+        return prev;
+    }
+
+    /** Returns {@code true} if the configured G-buffer FBO was cleared during the current frame. */
+    public boolean isGbufferClearedThisFrame() {
+        return gbufferClearedThisFrame;
+    }
+
+    /** Returns the number of G-buffer geometry draw calls executed with a linked pack program this frame. */
+    public long getDrawsInGbufferThisFrame() {
+        return drawsInGbuffer;
+    }
+
+    /**
+     * Returns {@code true} only when at least one draw actually executed with a linked pack program
+     * into a cleared G-buffer this frame (preventing empty {@code gbufferFbo} marking when {@code P == 0}).
+     */
+    public boolean hasRenderedGbufferThisFrame() {
+        return drawsInGbuffer > 0L && (gbufferClearedThisFrame || gbufferFbo <= 0);
+    }
+
+    /** Returns {@code true} if at least one vanilla program bind or draw was redirected this frame. */
     public boolean isGeometryDrawnThisFrame() {
         return geometryDrawnThisFrame;
     }
@@ -1555,6 +2001,27 @@ public final class ShaderGbufferBridge {
         if (bypassDepth > 0) {
             return vanillaProgram;
         }
+        if (isEffectiveDrawScopedSwap()) {
+            if (vanillaProgram == 0) {
+                lastVanillaProgram = 0;
+                lastVanillaProgramKnown = true;
+                prevVanillaProgram = 0;
+                currentProgram = 0;
+                uniformsReappliedProgram = 0;
+                resetCapturedVanillaUniforms();
+                return 0;
+            }
+            if (vanillaProgram != prevVanillaProgram) {
+                prevVanillaProgram = vanillaProgram;
+                resetCapturedVanillaUniforms();
+                setIdentity4x4At(this.textureMatrices, 0);
+                this.drawUniformDirtyMask |= DIRTY_CHUNK | DIRTY_TEXMAT | DIRTY_SAMPLERS;
+            }
+            lastVanillaProgram = vanillaProgram;
+            lastVanillaProgramKnown = true;
+            currentProgram = vanillaProgram;
+            return vanillaProgram;
+        }
         if (vanillaProgram == 0) {
             currentProgram = 0;
             uniformsReappliedProgram = 0;
@@ -1568,6 +2035,17 @@ public final class ShaderGbufferBridge {
         geometryDrawnThisFrame = true;
         reapplyUniformsIfNeeded(target);
         return target;
+    }
+
+    private void resetCapturedVanillaUniforms() {
+        hasCapturedChunkOffset = false;
+        hasCapturedMv = false;
+        hasCapturedProj = false;
+        hasCapturedTexMat = false;
+        hasCapturedColorMod = false;
+        capturedSampler0Unit = 0;
+        capturedSampler1Unit = -1;
+        capturedSampler2Unit = 2;
     }
 
     private void reapplyUniformsIfNeeded(int program) {
@@ -1597,22 +2075,27 @@ public final class ShaderGbufferBridge {
      * FBOs and {@code GL_READ_FRAMEBUFFER} binds pass through unchanged.
      */
     public int interceptBindFramebuffer(int target, int vanillaFbo) {
-        if (!interceptActive) {
+        if (!interceptActive && !renderLevelFboLocked) {
             return vanillaFbo;
         }
         return interceptBindFramebufferSlow(target, vanillaFbo);
     }
 
     private int interceptBindFramebufferSlow(int target, int vanillaFbo) {
-        if (bypassDepth > 0 || activeStageFbo <= 0) {
+        int targetFbo = activeStageFbo > 0 ? activeStageFbo : (renderLevelFboLocked ? gbufferFbo : 0);
+        if (bypassDepth > 0 || targetFbo <= 0) {
             return vanillaFbo;
         }
         if (target != GL_FRAMEBUFFER && target != GL_DRAW_FRAMEBUFFER) {
             return vanillaFbo;
         }
-        if (vanillaFbo == capturedMainFbo && activeStageFbo != capturedMainFbo) {
+        if (vanillaFbo == capturedMainFbo && targetFbo != capturedMainFbo) {
             redirectedFbos++;
-            return activeStageFbo;
+            stageFboBound = true;
+            return targetFbo;
+        }
+        if (vanillaFbo != targetFbo) {
+            stageFboBound = false;
         }
         return vanillaFbo;
     }
@@ -1623,21 +2106,603 @@ public final class ShaderGbufferBridge {
      * because an active stage/shadow FBO owns the main draw target.
      */
     public boolean shouldSuppressBindWrite(int vanillaFbo) {
-        if (!interceptActive) {
+        if (!interceptActive && !renderLevelFboLocked) {
             return false;
         }
         return shouldSuppressBindWriteSlow(vanillaFbo);
     }
 
     private boolean shouldSuppressBindWriteSlow(int vanillaFbo) {
-        if (bypassDepth > 0 || activeStageFbo <= 0) {
+        int targetFbo = activeStageFbo > 0 ? activeStageFbo : (renderLevelFboLocked ? gbufferFbo : 0);
+        if (bypassDepth > 0 || targetFbo <= 0) {
             return false;
         }
-        if (vanillaFbo == capturedMainFbo && activeStageFbo != capturedMainFbo) {
+        if (vanillaFbo == capturedMainFbo && targetFbo != capturedMainFbo) {
             redirectedFbos++;
             return true;
         }
         return false;
+    }
+
+    /**
+     * Object overload of {@link #shouldSuppressBindWrite(int)} reading {@code RenderTarget.frameBufferId}
+     * via the field name registered by {@link #registerRenderTargetFboField(String)}.
+     */
+    public boolean shouldSuppressBindWrite(Object renderTarget) {
+        if ((!interceptActive && !renderLevelFboLocked) || renderTarget == null || bypassDepth > 0) {
+            return false;
+        }
+        if (activeStageFbo <= 0 && (!renderLevelFboLocked || gbufferFbo <= 0)) {
+            return false;
+        }
+        MethodHandle getter = resolveRenderTargetFboGetter(renderTarget.getClass());
+        if (getter == null) {
+            return false;
+        }
+        try {
+            int fboId = (int) getter.invokeExact(renderTarget);
+            return shouldSuppressBindWriteSlow(fboId);
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            logWarn(diag, "GBUFFER_RT_FBO_READ_FAILED", "Failed reading RenderTarget FBO id: " + t);
+            return false;
+        }
+    }
+
+    private static MethodHandle resolveRenderTargetFboGetter(Class<?> cls) {
+        if (renderTargetFboClass == cls) {
+            return renderTargetFboGetter;
+        }
+        String fieldName = renderTargetFboFieldName;
+        if (fieldName == null || fieldName.isEmpty()) {
+            fieldName = "frameBufferId";
+        }
+        MethodHandle found = null;
+        MethodHandles.Lookup lookup = MethodHandles.lookup();
+        for (Class<?> c = cls; c != null && c != Object.class; c = c.getSuperclass()) {
+            try {
+                Field f = c.getDeclaredField(fieldName);
+                if (f.getType() == int.class) {
+                    f.setAccessible(true);
+                    found = lookup.unreflectGetter(f).asType(MethodType.methodType(int.class, Object.class));
+                    break;
+                }
+            } catch (NoSuchFieldException | IllegalAccessException e) {
+                // Continue walking superclass chain.
+            }
+        }
+        renderTargetFboGetter = found;
+        renderTargetFboClass = cls;
+        return found;
+    }
+
+    /**
+     * Swaps from the currently bound vanilla program to the active stage's pack program
+     * immediately before a draw call and uploads any dirty cached uniforms. No-op when inactive
+     * or when draw-scoped swapping is disabled.
+     */
+    public void onBeforeDraw() {
+        if (!interceptActive || bypassDepth > 0 || drawSwapped || !isEffectiveDrawScopedSwap()) {
+            return;
+        }
+        Thread owner = this.frameThread;
+        if (owner != null && owner != Thread.currentThread()) {
+            return;
+        }
+        int target = activeStageProgram;
+        if (target <= 0) {
+            return;
+        }
+        int stage = currentStage;
+        int resolvedStage = activeStageResolved;
+        int stageFbo = activeStageFbo;
+        bypassDepth++;
+        try {
+            if (stageFbo > 0 && !stageFboBound) {
+                if (gl.getBoundFramebuffer() != stageFbo) {
+                    bindFramebufferInternal(GL_FRAMEBUFFER, stageFbo);
+                }
+                stageFboBound = true;
+            }
+            if (!lastVanillaProgramKnown) {
+                lastVanillaProgram = gl.getBoundProgram();
+                lastVanillaProgramKnown = true;
+            }
+            int vanilla = (lastVanillaProgram != target) ? lastVanillaProgram : 0;
+            savedDrawVanillaProgram = vanilla;
+            if (currentProgram != target) {
+                useProgramInternal(target, false);
+            }
+            drawSwapped = true;
+            BridgeHook.setDrawSwapped(true);
+            try {
+                uploadDrawUniformsIfNeeded(target, stage, resolvedStage);
+            } catch (Throwable t) {
+                drawSwapped = false;
+                BridgeHook.setDrawSwapped(false);
+                Throwable err = t;
+                try {
+                    if (currentProgram != vanilla) {
+                        useProgramInternal(vanilla, false);
+                    }
+                } catch (Throwable rt) {
+                    err = recordRestoreFailure("onBeforeDraw.restoreProgram", err, rt);
+                }
+                rethrowIfPresent(err);
+                return;
+            }
+            redirectedPrograms++;
+            geometryDrawnThisFrame = true;
+            if (!inShadowPass && isGbufferStage(stage)) {
+                drawsInGbuffer++;
+                if (!warnedUnpopulatedUniforms && !uniforms.hasPopulatedMatrices() && !hasCapturedMv) {
+                    warnedUnpopulatedUniforms = true;
+                    logWarn(diag, "GBUFFER_UNIFORMS_UNPOPULATED",
+                            "G-buffer draw executed with default identity ShaderFrameUniforms and no captured ModelViewMat");
+                }
+            }
+        } finally {
+            bypassDepth--;
+        }
+    }
+
+    /** Restores the vanilla program saved by {@link #onBeforeDraw()} immediately after a draw call. */
+    public void onAfterDraw() {
+        if (!drawSwapped) {
+            return;
+        }
+        bypassDepth++;
+        try {
+            int restore = savedDrawVanillaProgram;
+            if (currentProgram != restore) {
+                useProgramInternal(restore, false);
+            }
+        } finally {
+            drawSwapped = false;
+            BridgeHook.setDrawSwapped(false);
+            bypassDepth--;
+        }
+    }
+
+    /** Observes a vanilla {@code _glUniform1i(location, value)} upload to capture sampler unit indices. */
+    public void onGlUniform1i(int location, int value) {
+        if (location < 0 || !interceptActive || bypassDepth > 0 || drawSwapped || !isEffectiveDrawScopedSwap()) {
+            return;
+        }
+        int v = ensureLastVanillaProgram();
+        if (v <= 0) {
+            return;
+        }
+        int slot = resolveVanillaUniformCacheSlot(v);
+        if (location == vLocSampler0[slot]) {
+            if (capturedSampler0Unit != value) {
+                capturedSampler0Unit = value;
+                drawUniformDirtyMask |= DIRTY_SAMPLERS;
+            }
+        } else if (location == vLocSampler1[slot]) {
+            if (capturedSampler1Unit != value) {
+                capturedSampler1Unit = value;
+                drawUniformDirtyMask |= DIRTY_SAMPLERS;
+            }
+        } else if (location == vLocSampler2[slot]) {
+            if (capturedSampler2Unit != value) {
+                capturedSampler2Unit = value;
+                drawUniformDirtyMask |= DIRTY_SAMPLERS;
+            }
+        }
+    }
+
+    /** Observes a vanilla {@code _glUniform3(location, FloatBuffer)} upload to capture {@code ChunkOffset}. */
+    public void onGlUniform3f(int location, FloatBuffer values) {
+        if (location < 0 || values == null || values.remaining() < 3
+                || !interceptActive || bypassDepth > 0 || drawSwapped || !isEffectiveDrawScopedSwap()) {
+            return;
+        }
+        int v = ensureLastVanillaProgram();
+        if (v <= 0) {
+            return;
+        }
+        int slot = resolveVanillaUniformCacheSlot(v);
+        if (location == vLocChunkOffset[slot]) {
+            int base = values.position();
+            float x = sanitizeFinite(values.get(base));
+            float y = sanitizeFinite(values.get(base + 1));
+            float z = sanitizeFinite(values.get(base + 2));
+            if (!hasCapturedChunkOffset
+                    || capturedChunkOffset[0] != x
+                    || capturedChunkOffset[1] != y
+                    || capturedChunkOffset[2] != z) {
+                capturedChunkOffset[0] = x;
+                capturedChunkOffset[1] = y;
+                capturedChunkOffset[2] = z;
+                hasCapturedChunkOffset = true;
+                drawUniformDirtyMask |= DIRTY_CHUNK;
+            }
+        }
+    }
+
+    /** Observes a vanilla {@code _glUniform4(location, FloatBuffer)} upload to capture {@code ColorModulator}. */
+    public void onGlUniform4f(int location, FloatBuffer values) {
+        if (location < 0 || values == null || values.remaining() < 4
+                || !interceptActive || bypassDepth > 0 || drawSwapped || !isEffectiveDrawScopedSwap()) {
+            return;
+        }
+        int v = ensureLastVanillaProgram();
+        if (v <= 0) {
+            return;
+        }
+        int slot = resolveVanillaUniformCacheSlot(v);
+        if (location == vLocColorModulator[slot]) {
+            int base = values.position();
+            float r = sanitizeFinite(values.get(base));
+            float g = sanitizeFinite(values.get(base + 1));
+            float b = sanitizeFinite(values.get(base + 2));
+            float a = sanitizeFinite(values.get(base + 3));
+            if (!hasCapturedColorMod
+                    || capturedColorMod[0] != r
+                    || capturedColorMod[1] != g
+                    || capturedColorMod[2] != b
+                    || capturedColorMod[3] != a) {
+                capturedColorMod[0] = r;
+                capturedColorMod[1] = g;
+                capturedColorMod[2] = b;
+                capturedColorMod[3] = a;
+                hasCapturedColorMod = true;
+                drawUniformDirtyMask |= DIRTY_COLOR_MOD;
+            }
+        }
+    }
+
+    /** Observes a vanilla {@code _glUniformMatrix4} upload to capture {@code ModelViewMat}/{@code ProjMat}/{@code TextureMat}. */
+    public void onGlUniformMatrix4fv(int location, boolean transpose, FloatBuffer values) {
+        if (location < 0 || values == null || values.remaining() < 16
+                || !interceptActive || bypassDepth > 0 || drawSwapped || !isEffectiveDrawScopedSwap()) {
+            return;
+        }
+        int v = ensureLastVanillaProgram();
+        if (v <= 0) {
+            return;
+        }
+        int slot = resolveVanillaUniformCacheSlot(v);
+        if (location == vLocModelView[slot]) {
+            if (copyMatrixIfChanged(values, transpose, capturedMv) || !hasCapturedMv) {
+                hasCapturedMv = true;
+                drawUniformDirtyMask |= DIRTY_MV;
+            }
+        } else if (location == vLocProj[slot]) {
+            if (copyMatrixIfChanged(values, transpose, capturedProj) || !hasCapturedProj) {
+                hasCapturedProj = true;
+                drawUniformDirtyMask |= DIRTY_PROJ;
+            }
+        } else if (location == vLocTexMat[slot]) {
+            if (copyMatrixIfChanged(values, transpose, capturedTexMat) || !hasCapturedTexMat) {
+                hasCapturedTexMat = true;
+                System.arraycopy(capturedTexMat, 0, this.textureMatrices, 0, 16);
+                drawUniformDirtyMask |= DIRTY_TEXMAT;
+            }
+        }
+    }
+
+    private static boolean copyMatrixIfChanged(FloatBuffer src, boolean transpose, float[] dst) {
+        int base = src.position();
+        boolean changed = false;
+        if (!transpose) {
+            for (int i = 0; i < 16; i++) {
+                float val = sanitizeFinite(src.get(base + i));
+                if (dst[i] != val) {
+                    dst[i] = val;
+                    changed = true;
+                }
+            }
+        } else {
+            for (int col = 0; col < 4; col++) {
+                for (int row = 0; row < 4; row++) {
+                    float val = sanitizeFinite(src.get(base + row * 4 + col));
+                    int di = col * 4 + row;
+                    if (dst[di] != val) {
+                        dst[di] = val;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        return changed;
+    }
+
+    private int ensureLastVanillaProgram() {
+        if (lastVanillaProgramKnown) {
+            return lastVanillaProgram;
+        }
+        bypassDepth++;
+        try {
+            lastVanillaProgram = gl.getBoundProgram();
+            lastVanillaProgramKnown = true;
+            return lastVanillaProgram;
+        } finally {
+            bypassDepth--;
+        }
+    }
+
+    private int resolveVanillaUniformCacheSlot(int vanillaProgram) {
+        int start = (vanillaProgram * 0x9E3779B9) & UNIFORM_CACHE_MASK;
+        for (int i = 0; i < UNIFORM_CACHE_SLOTS; i++) {
+            int slot = (start + i) & UNIFORM_CACHE_MASK;
+            int cached = this.cachedVanillaProgId[slot];
+            if (cached == vanillaProgram) {
+                return slot;
+            }
+            if (cached == 0) {
+                populateVanillaUniformCacheSlot(slot, vanillaProgram);
+                return slot;
+            }
+        }
+        populateVanillaUniformCacheSlot(start, vanillaProgram);
+        return start;
+    }
+
+    private void populateVanillaUniformCacheSlot(int slot, int vanillaProgram) {
+        bypassDepth++;
+        try {
+            this.cachedVanillaProgId[slot] = 0;
+            this.vLocChunkOffset[slot] = gl.getUniformLocation(vanillaProgram, "ChunkOffset");
+            this.vLocModelView[slot] = gl.getUniformLocation(vanillaProgram, "ModelViewMat");
+            this.vLocProj[slot] = gl.getUniformLocation(vanillaProgram, "ProjMat");
+            this.vLocTexMat[slot] = gl.getUniformLocation(vanillaProgram, "TextureMat");
+            this.vLocSampler0[slot] = gl.getUniformLocation(vanillaProgram, "Sampler0");
+            this.vLocSampler1[slot] = gl.getUniformLocation(vanillaProgram, "Sampler1");
+            this.vLocSampler2[slot] = gl.getUniformLocation(vanillaProgram, "Sampler2");
+            this.vLocColorModulator[slot] = gl.getUniformLocation(vanillaProgram, "ColorModulator");
+            this.cachedVanillaProgId[slot] = vanillaProgram;
+        } finally {
+            bypassDepth--;
+        }
+    }
+
+    private int resolveDrawUniformCacheSlot(int program) {
+        int start = (program * 0x9E3779B9) & UNIFORM_CACHE_MASK;
+        for (int i = 0; i < UNIFORM_CACHE_SLOTS; i++) {
+            int slot = (start + i) & UNIFORM_CACHE_MASK;
+            int cached = this.cachedDrawProgId[slot];
+            if (cached == program) {
+                return slot;
+            }
+            if (cached == 0) {
+                populateDrawUniformCacheSlot(slot, program);
+                return slot;
+            }
+        }
+        populateDrawUniformCacheSlot(start, program);
+        return start;
+    }
+
+    private void populateDrawUniformCacheSlot(int slot, int program) {
+        this.cachedDrawProgId[slot] = 0;
+        this.dLocMarrowChunkOffset[slot] = gl.getUniformLocation(program, "marrow_chunk_offset");
+        this.dLocChunkOffsetCap[slot] = gl.getUniformLocation(program, "ChunkOffset");
+        this.dLocMarrowMv[slot] = gl.getUniformLocation(program, "marrow_ModelViewMatrix");
+        this.dLocModelViewMat[slot] = gl.getUniformLocation(program, "ModelViewMat");
+        this.dLocMarrowModelView[slot] = gl.getUniformLocation(program, "marrow_model_view");
+        this.dLocModelViewMatrix[slot] = gl.getUniformLocation(program, "modelViewMatrix");
+        this.dLocMarrowProj[slot] = gl.getUniformLocation(program, "marrow_ProjectionMatrix");
+        this.dLocProjMat[slot] = gl.getUniformLocation(program, "ProjMat");
+        this.dLocMarrowProjShort[slot] = gl.getUniformLocation(program, "marrow_proj");
+        this.dLocProjMatrix[slot] = gl.getUniformLocation(program, "projectionMatrix");
+        this.dLocMarrowMvp[slot] = gl.getUniformLocation(program, "marrow_mvp");
+        this.dLocMvpMatrix[slot] = gl.getUniformLocation(program, "modelViewProjectionMatrix");
+        this.dLocMarrowMvInv[slot] = gl.getUniformLocation(program, "marrow_ModelViewMatrixInverse");
+        this.dLocMarrowProjInv[slot] = gl.getUniformLocation(program, "marrow_ProjectionMatrixInverse");
+        this.dLocMarrowMvpInv[slot] = gl.getUniformLocation(program, "marrow_mvp_inv");
+        this.dLocMarrowNormalMat[slot] = gl.getUniformLocation(program, "marrow_NormalMatrix");
+        this.dLocMarrowNormalMatSnake[slot] = gl.getUniformLocation(program, "marrow_normal_mat");
+        this.dLocNormalMatrix[slot] = gl.getUniformLocation(program, "normalMatrix");
+        this.dLocMarrowTexMat0[slot] = gl.getUniformLocation(program, "marrow_texture_mat0");
+        this.dLocMarrowTexMat1[slot] = gl.getUniformLocation(program, "marrow_texture_mat1");
+        this.dLocColorModulator[slot] = gl.getUniformLocation(program, "ColorModulator");
+        this.dLocGtexture[slot] = gl.getUniformLocation(program, "gtexture");
+        this.dLocMarrowTexture[slot] = gl.getUniformLocation(program, "marrow_texture");
+        this.dLocTexture[slot] = gl.getUniformLocation(program, "texture");
+        this.dLocTex[slot] = gl.getUniformLocation(program, "tex");
+        this.dLocSampler0[slot] = gl.getUniformLocation(program, "Sampler0");
+        this.dLocLightmap[slot] = gl.getUniformLocation(program, "lightmap");
+        this.dLocSampler2[slot] = gl.getUniformLocation(program, "Sampler2");
+        this.dLocOverlay[slot] = gl.getUniformLocation(program, "overlay");
+        this.dLocSampler1[slot] = gl.getUniformLocation(program, "Sampler1");
+        this.cachedDrawProgId[slot] = program;
+    }
+
+    private void uploadDrawUniformsIfNeeded(int program, int stage, int resolvedStage) {
+        int dirty = this.drawUniformDirtyMask;
+        if (this.drawUniformUploadedProgram != program) {
+            dirty = DIRTY_ALL;
+            this.drawUniformUploadedProgram = program;
+        }
+        if (dirty == 0) {
+            return;
+        }
+        int baseSlot = resolveUniformCacheSlot(program);
+        int drawSlot = resolveDrawUniformCacheSlot(program);
+        if ((dirty & DIRTY_CHUNK) != 0) {
+            float cx = hasCapturedChunkOffset ? capturedChunkOffset[0] : this.chunkOffset[0];
+            float cy = hasCapturedChunkOffset ? capturedChunkOffset[1] : this.chunkOffset[1];
+            float cz = hasCapturedChunkOffset ? capturedChunkOffset[2] : this.chunkOffset[2];
+            int l0 = cachedLocChunkOffset[baseSlot];
+            if (l0 >= 0) {
+                gl.uniform3f(l0, cx, cy, cz);
+            }
+            int l1 = dLocMarrowChunkOffset[drawSlot];
+            if (l1 >= 0 && l1 != l0) {
+                gl.uniform3f(l1, cx, cy, cz);
+            }
+            int l2 = dLocChunkOffsetCap[drawSlot];
+            if (l2 >= 0 && l2 != l0 && l2 != l1) {
+                gl.uniform3f(l2, cx, cy, cz);
+            }
+        }
+        if ((dirty & DIRTY_MV) != 0 && hasCapturedMv) {
+            uploadMat4IfPresent(dLocMarrowMv[drawSlot], capturedMv);
+            uploadMat4IfPresent(dLocModelViewMat[drawSlot], capturedMv);
+            uploadMat4IfPresent(dLocMarrowModelView[drawSlot], capturedMv);
+            uploadMat4IfPresent(dLocModelViewMatrix[drawSlot], capturedMv);
+            if (dLocMarrowMvInv[drawSlot] >= 0) {
+                invert4x4(capturedMv, scratchInv, drawInvertScratch);
+                gl.uniformMatrix4fv(dLocMarrowMvInv[drawSlot], 1, false, scratchInv);
+            }
+            int ln0 = dLocMarrowNormalMat[drawSlot];
+            int ln1 = dLocMarrowNormalMatSnake[drawSlot];
+            int ln2 = dLocNormalMatrix[drawSlot];
+            if (ln0 >= 0 || ln1 >= 0 || ln2 >= 0) {
+                computeNormalMatrix3x3(capturedMv, scratchNormal3);
+                GlCallbacks ext = resolveExtendedGl();
+                if (ext != null) {
+                    if (ln0 >= 0) { ext.uniformMatrix3fv(ln0, false, scratchNormal3); }
+                    if (ln1 >= 0 && ln1 != ln0) { ext.uniformMatrix3fv(ln1, false, scratchNormal3); }
+                    if (ln2 >= 0 && ln2 != ln0 && ln2 != ln1) { ext.uniformMatrix3fv(ln2, false, scratchNormal3); }
+                } else {
+                    if (ln0 >= 0) { gl.uniformMatrix3fv(ln0, false, scratchNormal3); }
+                    if (ln1 >= 0 && ln1 != ln0) { gl.uniformMatrix3fv(ln1, false, scratchNormal3); }
+                    if (ln2 >= 0 && ln2 != ln0 && ln2 != ln1) { gl.uniformMatrix3fv(ln2, false, scratchNormal3); }
+                }
+            }
+        }
+        if ((dirty & DIRTY_PROJ) != 0 && hasCapturedProj) {
+            uploadMat4IfPresent(dLocMarrowProj[drawSlot], capturedProj);
+            uploadMat4IfPresent(dLocProjMat[drawSlot], capturedProj);
+            uploadMat4IfPresent(dLocMarrowProjShort[drawSlot], capturedProj);
+            uploadMat4IfPresent(dLocProjMatrix[drawSlot], capturedProj);
+            if (dLocMarrowProjInv[drawSlot] >= 0) {
+                invert4x4(capturedProj, scratchInv, drawInvertScratch);
+                gl.uniformMatrix4fv(dLocMarrowProjInv[drawSlot], 1, false, scratchInv);
+            }
+        }
+        if ((dirty & (DIRTY_MV | DIRTY_PROJ)) != 0 && hasCapturedMv && hasCapturedProj) {
+            int lm0 = dLocMarrowMvp[drawSlot];
+            int lm1 = dLocMvpMatrix[drawSlot];
+            int lmi = dLocMarrowMvpInv[drawSlot];
+            if (lm0 >= 0 || lm1 >= 0 || lmi >= 0) {
+                multiply4x4(capturedProj, capturedMv, scratchMvp);
+                uploadMat4IfPresent(lm0, scratchMvp);
+                if (lm1 != lm0) {
+                    uploadMat4IfPresent(lm1, scratchMvp);
+                }
+                if (lmi >= 0) {
+                    invert4x4(scratchMvp, scratchInv, drawInvertScratch);
+                    gl.uniformMatrix4fv(lmi, 1, false, scratchInv);
+                }
+            }
+        }
+        if ((dirty & DIRTY_TEXMAT) != 0 && isGbufferStage(stage)) {
+            int locTex = cachedLocTexMatrix[baseSlot];
+            if (locTex >= 0) {
+                gl.uniformMatrix4fv(locTex, TEXTURE_MATRIX_COUNT, false, this.textureMatrices);
+            }
+            if (dLocMarrowTexMat0[drawSlot] >= 0) {
+                System.arraycopy(this.textureMatrices, 0, scratchTexMat0, 0, 16);
+                gl.uniformMatrix4fv(dLocMarrowTexMat0[drawSlot], 1, false, scratchTexMat0);
+            }
+            if (dLocMarrowTexMat1[drawSlot] >= 0) {
+                System.arraycopy(this.textureMatrices, 16, scratchTexMat1, 0, 16);
+                gl.uniformMatrix4fv(dLocMarrowTexMat1[drawSlot], 1, false, scratchTexMat1);
+            }
+        }
+        if ((dirty & DIRTY_SAMPLERS) != 0) {
+            int u0 = capturedSampler0Unit;
+            upload1iIfPresent(dLocGtexture[drawSlot], u0);
+            upload1iIfPresent(dLocMarrowTexture[drawSlot], u0);
+            upload1iIfPresent(dLocTexture[drawSlot], u0);
+            upload1iIfPresent(dLocTex[drawSlot], u0);
+            upload1iIfPresent(dLocSampler0[drawSlot], u0);
+            int u2 = capturedSampler2Unit;
+            upload1iIfPresent(dLocLightmap[drawSlot], u2);
+            upload1iIfPresent(dLocSampler2[drawSlot], u2);
+            int u1 = capturedSampler1Unit >= 0 ? capturedSampler1Unit : (u2 == 1 ? -1 : 1);
+            if (u1 >= 0) {
+                upload1iIfPresent(dLocOverlay[drawSlot], u1);
+                upload1iIfPresent(dLocSampler1[drawSlot], u1);
+            }
+        }
+        if ((dirty & DIRTY_STAGE_SCALARS) != 0) {
+            int locAlpha = cachedLocAlphaTestRef[baseSlot];
+            if (locAlpha >= 0) {
+                gl.uniform1f(locAlpha, resolveAlphaTestRef(stage, resolvedStage));
+            }
+            if (isGbufferStage(stage)) {
+                int locEntityColor = cachedLocEntityColor[baseSlot];
+                if (locEntityColor >= 0) {
+                    gl.uniform4f(
+                            locEntityColor,
+                            sanitizeFinite(this.uniforms.entityColor[0]),
+                            sanitizeFinite(this.uniforms.entityColor[1]),
+                            sanitizeFinite(this.uniforms.entityColor[2]),
+                            sanitizeFinite(this.uniforms.entityColor[3]));
+                }
+                int locEntityId = cachedLocEntityId[baseSlot];
+                if (locEntityId >= 0) {
+                    gl.uniform1i(locEntityId, this.entityId);
+                }
+            }
+        }
+        if ((dirty & DIRTY_COLOR_MOD) != 0 && hasCapturedColorMod) {
+            int lcm = dLocColorModulator[drawSlot];
+            if (lcm >= 0) {
+                gl.uniform4f(lcm, capturedColorMod[0], capturedColorMod[1], capturedColorMod[2], capturedColorMod[3]);
+            }
+        }
+        this.drawUniformDirtyMask = 0;
+    }
+
+    private void uploadMat4IfPresent(int loc, float[] mat16) {
+        if (loc >= 0) {
+            gl.uniformMatrix4fv(loc, 1, false, mat16);
+        }
+    }
+
+    private void upload1iIfPresent(int loc, int val) {
+        if (loc >= 0) {
+            gl.uniform1i(loc, val);
+        }
+    }
+
+    /**
+     * Computes the inverse-transpose of the upper-left 3x3 of a column-major 4x4 matrix
+     * into column-major {@code out9} (falling back to 3x3 identity when singular).
+     */
+    public static void computeNormalMatrix3x3(float[] mv16, float[] out9) {
+        validateMatrix(mv16, "mv16");
+        if (out9 == null || out9.length < 9) {
+            throw new IllegalArgumentException("out9 must have length >= 9");
+        }
+        double m00 = mv16[0]; double m10 = mv16[1]; double m20 = mv16[2];
+        double m01 = mv16[4]; double m11 = mv16[5]; double m21 = mv16[6];
+        double m02 = mv16[8]; double m12 = mv16[9]; double m22 = mv16[10];
+        double c00 = m11 * m22 - m12 * m21;
+        double c01 = -(m10 * m22 - m12 * m20);
+        double c02 = m10 * m21 - m11 * m20;
+        double det = m00 * c00 + m01 * c01 + m02 * c02;
+        if (!Double.isFinite(det) || Math.abs(det) < 1.0e-12) {
+            Arrays.fill(out9, 0, 9, 0.0f);
+            out9[0] = 1.0f;
+            out9[4] = 1.0f;
+            out9[8] = 1.0f;
+            return;
+        }
+        double inv = 1.0 / det;
+        double c10 = -(m01 * m22 - m02 * m21);
+        double c11 = m00 * m22 - m02 * m20;
+        double c12 = -(m00 * m21 - m01 * m20);
+        double c20 = m01 * m12 - m02 * m11;
+        double c21 = -(m00 * m12 - m02 * m10);
+        double c22 = m00 * m11 - m01 * m10;
+        out9[0] = sanitizeFinite((float) (c00 * inv));
+        out9[1] = sanitizeFinite((float) (c10 * inv));
+        out9[2] = sanitizeFinite((float) (c20 * inv));
+        out9[3] = sanitizeFinite((float) (c01 * inv));
+        out9[4] = sanitizeFinite((float) (c11 * inv));
+        out9[5] = sanitizeFinite((float) (c21 * inv));
+        out9[6] = sanitizeFinite((float) (c02 * inv));
+        out9[7] = sanitizeFinite((float) (c12 * inv));
+        out9[8] = sanitizeFinite((float) (c22 * inv));
     }
 
     void ensureShadowInterceptWindow(int fbo, int stage) {
@@ -1830,6 +2895,20 @@ public final class ShaderGbufferBridge {
                 depthtex1BlitFailuresThisFrame = 0;
                 depthtex1BlitWarnedThisFrame = false;
                 geometryDrawnThisFrame = false;
+                gbufferClearedThisFrame = false;
+                drawsInGbuffer = 0L;
+                drawSwapped = false;
+                savedDrawVanillaProgram = 0;
+                lastVanillaProgram = snapProgram;
+                prevVanillaProgram = snapProgram;
+                lastVanillaProgramKnown = false;
+                stageFboBound = false;
+                hasSavedFrameStageFbo = false;
+                savedFrameStageDrawFbo = 0;
+                savedFrameStageReadFbo = 0;
+                drawUniformUploadedProgram = 0;
+                drawUniformDirtyMask = DIRTY_ALL;
+                resetCapturedVanillaUniforms();
                 stageUsedCustomDrawBuffers = false;
                 capturedMainFbo = snapFbo;
                 activeStageProgram = 0;
@@ -1844,13 +2923,18 @@ public final class ShaderGbufferBridge {
                 committedFrame = true;
             }
 
+            BridgeHook.attachIfListenerPresent(this);
             uniforms.setViewport(nextViewportW, nextViewportH);
+            syncRenderDistanceFromBridgeFrameView();
 
             boolean boundGbuffer = false;
             try {
                 if (gbufferFbo > 0 && (gbufferFbo != snapFbo || gbufferFbo != snapReadFbo)) {
                     bindFramebufferInternal(GL_FRAMEBUFFER, gbufferFbo);
                     boundGbuffer = true;
+                }
+                if (gbufferFbo > 0) {
+                    clearGbufferAttachmentsInBeginFrame(nextViewportW, nextViewportH);
                 }
                 if (defaultDrawBuffers != null && gbufferFbo > 0) {
                     gl.drawBuffers(defaultDrawBuffers);
@@ -2008,23 +3092,43 @@ public final class ShaderGbufferBridge {
                         uniforms.sunAngle, sunPathRotationDeg, shadowDistance, shadowIntervalSize);
             }
 
+            BridgeHook.attachIfListenerPresent(this);
             try {
+                boolean drawScoped = isEffectiveDrawScopedSwap();
                 bindFramebufferInternal(GL_FRAMEBUFFER, shadowFbo);
                 gl.viewport(0, 0, shadowResolution, shadowResolution);
                 int shadowProg = resolveProgramId(STAGE_SHADOW, stagePrograms);
-                if (shadowProg > 0) {
+                if (shadowProg > 0 && !drawScoped) {
                     useProgramInternal(shadowProg, false);
                 }
                 int[] shadowBufs = stageDrawBuffers[STAGE_SHADOW];
                 if (shadowBufs != null) {
                     gl.drawBuffers(shadowBufs);
                 }
-                currentStage = STAGE_SHADOW;
-                activeStageFbo = shadowFbo;
-                activeStageProgram = shadowProg;
-                activeStageResolved = shadowProg > 0 ? STAGE_SHADOW : STAGE_NONE;
-                uniformsReappliedProgram = 0;
-                interceptActive = shadowProg > 0 || shadowFbo > 0;
+                stageFboBound = true;
+                if (drawScoped) {
+                    lastVanillaProgramKnown = false;
+                    prevVanillaProgram = 0;
+                    resetCapturedVanillaUniforms();
+                    drawUniformUploadedProgram = 0;
+                    drawUniformDirtyMask = DIRTY_ALL;
+                }
+                boolean shadowIntercept = shadowProg > 0 || shadowFbo > 0;
+                synchronized (lifecycleLock) {
+                    currentStage = STAGE_SHADOW;
+                    activeStageFbo = shadowFbo;
+                    activeStageProgram = shadowProg;
+                    activeStageResolved = shadowProg > 0 ? STAGE_SHADOW : STAGE_NONE;
+                    uniformsReappliedProgram = 0;
+                    if (enabled && !pendingDisableRestore) {
+                        interceptActive = shadowIntercept;
+                    } else {
+                        interceptActive = false;
+                        if (inFrame || inShadowPass) {
+                            pendingDisableRestore = true;
+                        }
+                    }
+                }
                 shadowPassesRun++;
                 return true;
             } catch (Throwable t) {
@@ -2100,10 +3204,13 @@ public final class ShaderGbufferBridge {
                         firstError = recordRestoreFailure("endShadowPass.viewport", firstError, t);
                     }
                 }
-                try {
-                    useProgramInternal(savedShadowProgram, true);
-                } catch (Throwable t) {
-                    firstError = recordRestoreFailure("endShadowPass.useProgram", firstError, t);
+                firstError = restoreDrawSwappedIfNeeded("endShadowPass", firstError);
+                if (!isEffectiveDrawScopedSwap()) {
+                    try {
+                        useProgramInternal(savedShadowProgram, true);
+                    } catch (Throwable t) {
+                        firstError = recordRestoreFailure("endShadowPass.useProgram", firstError, t);
+                    }
                 }
             } finally {
                 firstError = restoreReadDrawFramebuffers(
@@ -2124,14 +3231,21 @@ public final class ShaderGbufferBridge {
             hasPrevShadowCapturedMainFbo = false;
             currentStage = STAGE_NONE;
             hasSavedShadowViewport = false;
+            stageFboBound = false;
+            drawUniformUploadedProgram = 0;
             interceptActive = false;
             bypassDepth--;
+            boolean detachNow = false;
             synchronized (lifecycleLock) {
                 if (!inFrame) {
                     frameThread = null;
                     pendingDisableRestore = false;
+                    detachNow = !enabled;
                 }
                 inShadowPass = false;
+            }
+            if (detachNow && this.bridgeHook != null) {
+                BridgeHook.detach(this);
             }
         }
         rethrowIfPresent(firstError);
@@ -2156,6 +3270,29 @@ public final class ShaderGbufferBridge {
         }
         if (!isValidStage(stage)) {
             logWarn(diag, "GBUFFER_STAGE_INVALID", "beginStage ignored invalid stage ID: " + stage);
+            return 0;
+        }
+
+        Thread self = Thread.currentThread();
+        boolean claimedStandalone = false;
+        boolean committedStandalone = false;
+        boolean reentrant = false;
+        synchronized (lifecycleLock) {
+            if (!enabled) {
+                return 0;
+            }
+            if (enteringScope) {
+                reentrant = true;
+            } else if (!inFrame && !inShadowPass && currentStage == STAGE_NONE) {
+                if (frameThread == null) {
+                    frameThread = self;
+                }
+                enteringScope = true;
+                claimedStandalone = true;
+            }
+        }
+        if (reentrant) {
+            logWarn(diag, "GBUFFER_STAGE_REENTRANT", "beginStage called while another scope is entering");
             return 0;
         }
 
@@ -2205,48 +3342,95 @@ public final class ShaderGbufferBridge {
             int reboundPrevReadFbo = 0;
             boolean changedProgram = false;
 
+            boolean prevHasFrameStageFbo = hasSavedFrameStageFbo;
+            int prevFrameStageDraw = savedFrameStageDrawFbo;
+            int prevFrameStageRead = savedFrameStageReadFbo;
             try {
-                if (wasStageNone) {
-                    if (inShadowPass) {
-                        savedStageProgram = savedShadowProgram;
-                    } else if (inFrame) {
-                        savedStageProgram = savedFrameProgram;
-                        capturedMainFbo = savedFrameFbo;
-                    } else {
-                        savedStageFbo = gl.getBoundFramebuffer();
-                        savedStageReadFbo = gl.getBoundReadFramebuffer();
-                        savedStageProgram = gl.getBoundProgram();
+                boolean drawScoped = isEffectiveDrawScopedSwap();
+                if (claimedStandalone) {
+                    int snapFbo = gl.getBoundFramebuffer();
+                    int snapReadFbo = gl.getBoundReadFramebuffer();
+                    int snapProg = gl.getBoundProgram();
+                    boolean gotSnapVp = gl.getViewport(scratchStageViewport);
+                    synchronized (lifecycleLock) {
+                        if (!enabled) {
+                            enteringScope = false;
+                            if (!inFrame && !inShadowPass && currentStage == STAGE_NONE && frameThread == self) {
+                                frameThread = null;
+                                pendingDisableRestore = false;
+                            }
+                            return 0;
+                        }
+                        savedStageFbo = snapFbo;
+                        savedStageReadFbo = snapReadFbo;
+                        savedStageProgram = snapProg;
                         hasSavedStageFbo = true;
-                        hasSavedStageViewport = gl.getViewport(savedStageViewport);
-                        capturedMainFbo = savedStageFbo;
-                        frameThread = Thread.currentThread();
-                        currentProgram = savedStageProgram;
-                        prevProgram = savedStageProgram;
-                        if (gbufferFbo > 0 && (gbufferFbo != savedStageFbo || gbufferFbo != savedStageReadFbo)) {
-                            bindFramebufferInternal(GL_FRAMEBUFFER, gbufferFbo);
-                            boundStandaloneFbo = true;
+                        hasSavedStageViewport = gotSnapVp;
+                        if (gotSnapVp) {
+                            System.arraycopy(scratchStageViewport, 0, savedStageViewport, 0, 4);
+                        }
+                        capturedMainFbo = snapFbo;
+                        frameThread = self;
+                        currentProgram = snapProg;
+                        prevProgram = snapProg;
+                        currentStage = stage;
+                        enteringScope = false;
+                        committedStandalone = true;
+                    }
+                    BridgeHook.attachIfListenerPresent(this);
+                    if (gbufferFbo > 0 && (gbufferFbo != snapFbo || gbufferFbo != snapReadFbo)) {
+                        bindFramebufferInternal(GL_FRAMEBUFFER, gbufferFbo);
+                        boundStandaloneFbo = true;
+                    }
+                } else {
+                    synchronized (lifecycleLock) {
+                        if (!enabled) {
+                            return 0;
+                        }
+                        currentStage = stage;
+                    }
+                    BridgeHook.attachIfListenerPresent(this);
+                    if (wasStageNone) {
+                        if (inShadowPass) {
+                            savedStageProgram = savedShadowProgram;
+                        } else if (inFrame) {
+                            savedStageProgram = savedFrameProgram;
+                            if (!renderLevelFboLocked) {
+                                capturedMainFbo = savedFrameFbo;
+                            }
                         }
                     }
                 }
-                if (!inShadowPass && inFrame && gbufferFbo > 0) {
+                int targetStageFbo = inShadowPass ? shadowFbo : resolveStageFbo(stage);
+                if (!inShadowPass && targetStageFbo > 0 && (inFrame || !claimedStandalone || targetStageFbo != gbufferFbo)) {
                     int curDraw = gl.getBoundFramebuffer();
-                    if (curDraw != gbufferFbo) {
+                    if (curDraw != targetStageFbo) {
                         reboundPrevDrawFbo = curDraw;
                         reboundPrevReadFbo = gl.getBoundReadFramebuffer();
-                        bindFramebufferInternal(GL_FRAMEBUFFER, gbufferFbo);
+                        if (wasStageNone && inFrame && (drawScoped || targetStageFbo != gbufferFbo)) {
+                            savedFrameStageDrawFbo = renderLevelFboLocked && gbufferFbo > 0 ? gbufferFbo : reboundPrevDrawFbo;
+                            savedFrameStageReadFbo = renderLevelFboLocked && gbufferFbo > 0 ? gbufferFbo : reboundPrevReadFbo;
+                            hasSavedFrameStageFbo = true;
+                        }
+                        if (!renderLevelFboLocked && capturedMainFbo == 0 && curDraw != 0 && curDraw != gbufferFbo) {
+                            capturedMainFbo = curDraw;
+                        }
+                        bindFramebufferInternal(GL_FRAMEBUFFER, targetStageFbo);
                         reboundFrameGbuffer = true;
+                        if (hasSavedStageFbo) {
+                            standaloneStageBoundFbo = true;
+                        }
                     }
                 }
 
                 int resolvedStage = resolveStageId(stage, stagePrograms);
                 int prog = resolvedStage > STAGE_NONE ? stagePrograms[resolvedStage] : 0;
-                if (prog > 0 && prog != currentProgram) {
+                if (prog > 0 && !drawScoped && prog != currentProgram) {
                     useProgramInternal(prog, false);
                     changedProgram = true;
                 }
 
-                currentStage = stage;
-                if (prog > 0 && isGbufferStage(stage)) {
+                if (prog > 0 && !drawScoped && isGbufferStage(stage)) {
                     uploadGbufferUniforms(prog, stage, resolvedStage);
                 }
 
@@ -2257,15 +3441,37 @@ public final class ShaderGbufferBridge {
                 if (bufs != null) {
                     gl.drawBuffers(bufs);
                     stageUsedCustomDrawBuffers = true;
+                } else if (!inShadowPass && gbufferFbo > 0 && targetStageFbo == gbufferFbo && defaultDrawBuffers == null
+                        && probedGbufferDrawBuffers != null && probedGbufferDrawBuffers.length > 0) {
+                    gl.drawBuffers(probedGbufferDrawBuffers);
                 }
 
-                int stageFbo = inShadowPass ? shadowFbo : (gbufferFbo > 0 ? gbufferFbo : 0);
-                activeStageFbo = stageFbo;
-                activeStageProgram = prog;
-                activeStageResolved = resolvedStage;
-                uniformsReappliedProgram = 0;
+                int stageFbo = targetStageFbo > 0 ? targetStageFbo : 0;
+                stageFboBound = (stageFbo > 0);
+                if (drawScoped) {
+                    lastVanillaProgramKnown = false;
+                    prevVanillaProgram = 0;
+                    resetCapturedVanillaUniforms();
+                    setIdentity4x4At(this.textureMatrices, 0);
+                    drawUniformUploadedProgram = 0;
+                    drawUniformDirtyMask = DIRTY_ALL;
+                }
                 boolean nextIntercept = prog > 0 || stageFbo > 0;
-                interceptActive = nextIntercept;
+                synchronized (lifecycleLock) {
+                    activeStageFbo = stageFbo;
+                    activeStageProgram = prog;
+                    activeStageResolved = resolvedStage;
+                    uniformsReappliedProgram = 0;
+                    if (enabled && !pendingDisableRestore) {
+                        interceptActive = nextIntercept;
+                    } else {
+                        interceptActive = false;
+                        nextIntercept = false;
+                        if (inFrame || inShadowPass || currentStage != STAGE_NONE) {
+                            pendingDisableRestore = true;
+                        }
+                    }
+                }
                 if (!inShadowPass && isGbufferStage(stage) && nextIntercept) {
                     gbufferPhasesRun++;
                 }
@@ -2277,19 +3483,19 @@ public final class ShaderGbufferBridge {
             } catch (Throwable t) {
                 interceptActive = false;
                 if (t instanceof VirtualMachineError) {
-                    currentStage = prevStage;
+                    synchronized (lifecycleLock) {
+                        currentStage = prevStage;
+                    }
                     throw (VirtualMachineError) t;
                 }
-                activeStageFbo = prevActiveFbo;
-                activeStageProgram = prevActiveProg;
-                activeStageResolved = prevActiveResolved;
-                uniformsReappliedProgram = 0;
-                currentStage = prevStage;
                 stageUsedCustomDrawBuffers = prevStageCustomBufs;
+                hasSavedFrameStageFbo = prevHasFrameStageFbo;
+                savedFrameStageDrawFbo = prevFrameStageDraw;
+                savedFrameStageReadFbo = prevFrameStageRead;
                 if (wasStageNone) {
                     savedStageProgram = prevSavedStageProgram;
                 }
-                if (changedProgram || currentProgram != prevProgram) {
+                if (changedProgram || (!isEffectiveDrawScopedSwap() && currentProgram != prevProgram)) {
                     try {
                         useProgramInternal(prevProgram, true);
                     } catch (Throwable rt) {
@@ -2304,16 +3510,42 @@ public final class ShaderGbufferBridge {
                         restoreReadDrawFramebuffers("beginStage", savedStageReadFbo, savedStageFbo, t);
                     }
                     hasSavedStageFbo = false;
+                    standaloneStageBoundFbo = false;
                     hasSavedStageViewport = false;
                     capturedMainFbo = 0;
-                    frameThread = null;
                 }
-                interceptActive = prevIntercept && (prevActiveFbo > 0 || prevActiveProg > 0);
+                synchronized (lifecycleLock) {
+                    activeStageFbo = prevActiveFbo;
+                    activeStageProgram = prevActiveProg;
+                    activeStageResolved = prevActiveResolved;
+                    uniformsReappliedProgram = 0;
+                    currentStage = prevStage;
+                    if (!inShadowPass && !inFrame && prevStage == STAGE_NONE && frameThread == self) {
+                        frameThread = null;
+                        pendingDisableRestore = false;
+                    }
+                    interceptActive = enabled && !pendingDisableRestore
+                            && prevIntercept && (prevActiveFbo > 0 || prevActiveProg > 0);
+                }
                 rethrowIfPresent(t);
                 return 0;
             }
         } finally {
             bypassDepth--;
+            if (claimedStandalone && !committedStandalone) {
+                boolean detachNow = false;
+                synchronized (lifecycleLock) {
+                    if (enteringScope && !inFrame && !inShadowPass && currentStage == STAGE_NONE && frameThread == self) {
+                        enteringScope = false;
+                        pendingDisableRestore = false;
+                        frameThread = null;
+                        detachNow = !enabled;
+                    }
+                }
+                if (detachNow && this.bridgeHook != null) {
+                    BridgeHook.detach(this);
+                }
+            }
         }
     }
 
@@ -2343,36 +3575,48 @@ public final class ShaderGbufferBridge {
                 int shadowRoot = resolveProgramId(STAGE_SHADOW, stagePrograms);
                 int targetProg = shadowRoot > 0 ? shadowRoot : savedShadowProgram;
                 try {
-                    if (targetProg != currentProgram) {
-                        useProgramInternal(targetProg, true);
-                    } else {
-                        clearCachedProgramIfNeeded(this.managedGlStateSync, -1, targetProg);
+                    firstError = restoreDrawSwappedIfNeeded("endStage.shadow", firstError);
+                    if (!isEffectiveDrawScopedSwap()) {
+                        if (targetProg != currentProgram) {
+                            useProgramInternal(targetProg, true);
+                        } else {
+                            clearCachedProgramIfNeeded(this.managedGlStateSync, -1, targetProg);
+                        }
                     }
                 } finally {
-                    currentStage = STAGE_SHADOW;
-                    activeStageFbo = shadowFbo;
-                    activeStageProgram = shadowRoot;
-                    activeStageResolved = shadowRoot > 0 ? STAGE_SHADOW : STAGE_NONE;
-                    uniformsReappliedProgram = 0;
-                    interceptActive = shadowRoot > 0 || shadowFbo > 0;
+                    drawUniformUploadedProgram = 0;
+                    synchronized (lifecycleLock) {
+                        currentStage = STAGE_SHADOW;
+                        activeStageFbo = shadowFbo;
+                        activeStageProgram = shadowRoot;
+                        activeStageResolved = shadowRoot > 0 ? STAGE_SHADOW : STAGE_NONE;
+                        uniformsReappliedProgram = 0;
+                        interceptActive = enabled && !pendingDisableRestore && (shadowRoot > 0 || shadowFbo > 0);
+                    }
                 }
+                rethrowIfPresent(firstError);
                 return;
             }
             enteredGbufferCleanup = true;
-            interceptActive = false;
-            activeStageProgram = 0;
-            activeStageFbo = 0;
-            activeStageResolved = STAGE_NONE;
-            uniformsReappliedProgram = 0;
+            synchronized (lifecycleLock) {
+                interceptActive = false;
+                activeStageProgram = 0;
+                activeStageFbo = 0;
+                activeStageResolved = STAGE_NONE;
+                uniformsReappliedProgram = 0;
+            }
             try {
-                if (savedStageProgram != currentProgram) {
-                    try {
-                        useProgramInternal(savedStageProgram, true);
-                    } catch (Throwable t) {
-                        firstError = recordRestoreFailure("endStage.useProgram", firstError, t);
+                firstError = restoreDrawSwappedIfNeeded("endStage", firstError);
+                if (!isEffectiveDrawScopedSwap()) {
+                    if (savedStageProgram != currentProgram) {
+                        try {
+                            useProgramInternal(savedStageProgram, true);
+                        } catch (Throwable t) {
+                            firstError = recordRestoreFailure("endStage.useProgram", firstError, t);
+                        }
+                    } else {
+                        clearCachedProgramIfNeeded(this.managedGlStateSync, -1, savedStageProgram);
                     }
-                } else {
-                    clearCachedProgramIfNeeded(this.managedGlStateSync, -1, savedStageProgram);
                 }
                 if (inFrame && stageUsedCustomDrawBuffers && defaultDrawBuffers != null && gbufferFbo > 0) {
                     try {
@@ -2395,26 +3639,40 @@ public final class ShaderGbufferBridge {
             } finally {
                 if (hasSavedStageFbo) {
                     clearStandaloneOwner = true;
-                    if (gbufferFbo > 0) {
+                    if (gbufferFbo > 0 || standaloneStageBoundFbo) {
                         firstError = restoreReadDrawFramebuffers(
                                 "endStage", savedStageReadFbo, savedStageFbo, firstError);
                     }
                     hasSavedStageFbo = false;
+                    standaloneStageBoundFbo = false;
                     hasSavedStageViewport = false;
                     capturedMainFbo = 0;
+                } else if (hasSavedFrameStageFbo) {
+                    firstError = restoreReadDrawFramebuffers(
+                            "endStage.frameStageFbo", savedFrameStageReadFbo, savedFrameStageDrawFbo, firstError);
+                    hasSavedFrameStageFbo = false;
+                    savedFrameStageDrawFbo = 0;
+                    savedFrameStageReadFbo = 0;
                 }
+                stageFboBound = false;
+                drawUniformUploadedProgram = 0;
                 stageUsedCustomDrawBuffers = false;
                 interceptActive = false;
             }
         } finally {
             bypassDepth--;
             if (enteredGbufferCleanup) {
+                boolean detachNow = false;
                 synchronized (lifecycleLock) {
                     if (clearStandaloneOwner && !inFrame && !inShadowPass) {
                         frameThread = null;
                         pendingDisableRestore = false;
+                        detachNow = !enabled;
                     }
                     currentStage = STAGE_NONE;
+                }
+                if (detachNow && this.bridgeHook != null) {
+                    BridgeHook.detach(this);
                 }
             }
         }
@@ -2458,10 +3716,20 @@ public final class ShaderGbufferBridge {
                         firstError = recordRestoreFailure("endFrame.endStage", firstError, t);
                     }
                 }
-                try {
-                    useProgramInternal(savedFrameProgram, true);
-                } catch (Throwable t) {
-                    firstError = recordRestoreFailure("endFrame.useProgram", firstError, t);
+                if (renderLevelFboLocked || hasRenderLevelSavedFbo) {
+                    try {
+                        endRenderLevel();
+                    } catch (Throwable t) {
+                        firstError = recordRestoreFailure("endFrame.endRenderLevel", firstError, t);
+                    }
+                }
+                firstError = restoreDrawSwappedIfNeeded("endFrame", firstError);
+                if (!isEffectiveDrawScopedSwap()) {
+                    try {
+                        useProgramInternal(savedFrameProgram, true);
+                    } catch (Throwable t) {
+                        firstError = recordRestoreFailure("endFrame.useProgram", firstError, t);
+                    }
                 }
                 if (hasSavedFrameViewport) {
                     try {
@@ -2487,6 +3755,7 @@ public final class ShaderGbufferBridge {
             activeGbufferFbo = 0;
             hasSavedFrameViewport = false;
             hasSavedStageFbo = false;
+            standaloneStageBoundFbo = false;
             hasSavedStageViewport = false;
             stageUsedCustomDrawBuffers = false;
             capturedMainFbo = 0;
@@ -2496,13 +3765,23 @@ public final class ShaderGbufferBridge {
             activeStageProgram = 0;
             activeStageFbo = 0;
             activeStageResolved = STAGE_NONE;
+            stageFboBound = false;
+            hasSavedFrameStageFbo = false;
+            savedFrameStageDrawFbo = 0;
+            savedFrameStageReadFbo = 0;
+            drawUniformUploadedProgram = 0;
             uniformsReappliedProgram = 0;
             bypassDepth--;
+            boolean detachNow = false;
             synchronized (lifecycleLock) {
                 pendingDisableRestore = false;
                 frameThread = null;
                 enteringScope = false;
                 inFrame = false;
+                detachNow = !enabled;
+            }
+            if (detachNow && this.bridgeHook != null) {
+                BridgeHook.detach(this);
             }
         }
         rethrowIfPresent(firstError);
@@ -2632,6 +3911,21 @@ public final class ShaderGbufferBridge {
     // 4x4 column-major matrix math
     // -----------------------------------------------------------------------
 
+    /** Returns {@code true} when {@code m[0..15]} equals the exact 4x4 identity matrix (within {@code 1e-6}). */
+    public static boolean isIdentity4x4(float[] m) {
+        if (m == null || m.length < 16) {
+            return false;
+        }
+        for (int i = 0; i < 16; i++) {
+            float expected = (i % 5 == 0) ? 1.0f : 0.0f;
+            float v = m[i];
+            if (!Float.isFinite(v) || Math.abs(v - expected) > 1.0e-6f) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     /** Writes the 4x4 identity matrix into column-major {@code dst[0..15]}. */
     public static void setIdentity4x4(float[] dst) {
         validateMatrix(dst, "dst");
@@ -2673,8 +3967,183 @@ public final class ShaderGbufferBridge {
         dst[offset + 15] = 1.0f;
     }
 
+    private Throwable restoreDrawSwappedIfNeeded(String site, Throwable firstError) {
+        if (!drawSwapped) {
+            return firstError;
+        }
+        Throwable err = firstError;
+        try {
+            int restore = savedDrawVanillaProgram;
+            if (currentProgram != restore) {
+                useProgramInternal(restore, false);
+            }
+        } catch (Throwable t) {
+            err = recordRestoreFailure(site + ".restoreDrawProgram", err, t);
+        } finally {
+            drawSwapped = false;
+            BridgeHook.setDrawSwapped(false);
+        }
+        return err;
+    }
+
+    private void syncRenderDistanceFromBridgeFrameView() {
+        ByteBuffer fv = BridgeHook.frameView();
+        if (fv == null) {
+            return;
+        }
+        int off = (int) HostAbi.HF_RENDER_DISTANCE;
+        if (fv.capacity() < off + 4) {
+            return;
+        }
+        float rd = fv.order() == ByteOrder.LITTLE_ENDIAN
+                ? fv.getFloat(off)
+                : Float.intBitsToFloat(Integer.reverseBytes(fv.getInt(off)));
+        this.uniforms.setRenderDistanceBlocks(rd);
+    }
+
+    private GlCallbacks resolveExtendedGl() {
+        if (gl.hasExtendedGlOps()) {
+            return gl;
+        }
+        Lwjgl3GlCallbacks l3 = Lwjgl3GlCallbacks.lastBound;
+        if (l3 != null && l3.hasExtendedGlOps() && gl.getClass().getEnclosingClass() == HostCoreRuntime.class) {
+            return l3;
+        }
+        return null;
+    }
+
+    private void clearGbufferAttachmentsInBeginFrame(int fbW, int fbH) {
+        GlCallbacks ext = resolveExtendedGl();
+        if (ext == null || gbufferFbo <= 0) {
+            return;
+        }
+        ensureGbufferAttachmentsProbed(ext);
+        int mask = (probedGbufferHasColor ? GL_COLOR_BUFFER_BIT : 0)
+                | (probedGbufferHasDepth ? GL_DEPTH_BUFFER_BIT : 0);
+        if (mask == 0) {
+            gbufferClearedThisFrame = true;
+            return;
+        }
+        savedClearColorMask[0] = true;
+        savedClearColorMask[1] = true;
+        savedClearColorMask[2] = true;
+        savedClearColorMask[3] = true;
+        ext.getColorWriteMask(savedClearColorMask);
+        boolean savedDepthMask = ext.getDepthWriteMask();
+        boolean savedScissor = ext.isGlCapEnabled(GL_SCISSOR_TEST);
+        boolean savedRasterDiscard = ext.isGlCapEnabled(GL_RASTERIZER_DISCARD);
+        Arrays.fill(savedClearColor, 0.0f);
+        ext.getClearColor(savedClearColor);
+        double savedClearDepth = ext.getClearDepth();
+        int maxDraw = ext.getGlInteger(GL_MAX_DRAW_BUFFERS);
+        if (maxDraw <= 0) {
+            maxDraw = MAX_GBUFFER_COLOR_ATTACHMENTS;
+        } else if (maxDraw > MAX_DRAW_BUFFERS) {
+            maxDraw = MAX_DRAW_BUFFERS;
+        }
+        int savedDrawCount = 0;
+        for (int i = 0; i < maxDraw; i++) {
+            int buf = ext.getGlInteger(GL_DRAW_BUFFER0 + i);
+            savedClearDrawBufs[i] = buf;
+            if (buf != GL_NONE) {
+                savedDrawCount = i + 1;
+            }
+        }
+        boolean changedViewport = false;
+        if (fbW > 0 && fbH > 0
+                && (savedFrameViewport[0] != 0 || savedFrameViewport[1] != 0
+                        || savedFrameViewport[2] != fbW || savedFrameViewport[3] != fbH)) {
+            gl.viewport(0, 0, fbW, fbH);
+            changedViewport = true;
+        }
+        boolean changedDrawBufs = false;
+        try {
+            if (probedGbufferHasColor && probedGbufferDrawBuffers != null && probedGbufferDrawBuffers.length > 0) {
+                gl.drawBuffers(probedGbufferDrawBuffers);
+                changedDrawBufs = true;
+            }
+            ext.colorMask(true, true, true, true);
+            ext.depthMask(true);
+            if (savedScissor) {
+                ext.setGlCapEnabled(GL_SCISSOR_TEST, false);
+            }
+            if (savedRasterDiscard) {
+                ext.setGlCapEnabled(GL_RASTERIZER_DISCARD, false);
+            }
+            if (probedGbufferHasColor) {
+                ext.clearColor(0.0f, 0.0f, 0.0f, 0.0f);
+            }
+            if (probedGbufferHasDepth) {
+                ext.clearDepth(1.0d);
+            }
+            ext.clear(mask);
+            gbufferClearedThisFrame = true;
+        } finally {
+            if (probedGbufferHasColor) {
+                ext.clearColor(savedClearColor[0], savedClearColor[1], savedClearColor[2], savedClearColor[3]);
+            }
+            if (probedGbufferHasDepth) {
+                ext.clearDepth(savedClearDepth);
+            }
+            ext.colorMask(savedClearColorMask[0], savedClearColorMask[1], savedClearColorMask[2], savedClearColorMask[3]);
+            ext.depthMask(savedDepthMask);
+            if (savedScissor) {
+                ext.setGlCapEnabled(GL_SCISSOR_TEST, true);
+            }
+            if (savedRasterDiscard) {
+                ext.setGlCapEnabled(GL_RASTERIZER_DISCARD, true);
+            }
+            if (changedDrawBufs && defaultDrawBuffers == null) {
+                if (savedDrawCount > 0) {
+                    gl.drawBuffers(Arrays.copyOf(savedClearDrawBufs, savedDrawCount));
+                } else {
+                    gl.drawBuffers(null);
+                }
+            }
+            if (changedViewport) {
+                gl.viewport(savedFrameViewport[0], savedFrameViewport[1], savedFrameViewport[2], savedFrameViewport[3]);
+            }
+        }
+    }
+
+    private void ensureGbufferAttachmentsProbed(GlCallbacks ext) {
+        if (probedGbufferFboId == gbufferFbo) {
+            return;
+        }
+        int maxDraw = ext.getGlInteger(GL_MAX_DRAW_BUFFERS);
+        int limit = (maxDraw > 0) ? Math.min(MAX_GBUFFER_COLOR_ATTACHMENTS, maxDraw) : MAX_GBUFFER_COLOR_ATTACHMENTS;
+        int probe0 = ext.getFramebufferAttachmentObjectType(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0);
+        if (probe0 < 0) {
+            probedGbufferDrawBuffers = defaultDrawBuffers != null
+                    ? copyDrawBuffers(defaultDrawBuffers)
+                    : new int[] { GL_COLOR_ATTACHMENT0 };
+            probedGbufferHasColor = true;
+            probedGbufferHasDepth = true;
+            probedGbufferFboId = gbufferFbo;
+            return;
+        }
+        int[] found = new int[limit];
+        int highest = 0;
+        for (int i = 0; i < limit; i++) {
+            int type = (i == 0)
+                    ? probe0
+                    : ext.getFramebufferAttachmentObjectType(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + i);
+            if (type > GL_NONE) {
+                found[i] = GL_COLOR_ATTACHMENT0 + i;
+                highest = i + 1;
+            } else {
+                found[i] = GL_NONE;
+            }
+        }
+        probedGbufferDrawBuffers = highest > 0 ? Arrays.copyOf(found, highest) : null;
+        probedGbufferHasColor = highest > 0;
+        int depthType = ext.getFramebufferAttachmentObjectType(GL_DRAW_FRAMEBUFFER, GL_DEPTH_ATTACHMENT);
+        probedGbufferHasDepth = depthType != GL_NONE;
+        probedGbufferFboId = gbufferFbo;
+    }
+
     private void uploadTextureMatricesIfActive() {
-        if (enabled && currentProgram > 0 && isGbufferStage(currentStage)) {
+        if (enabled && currentProgram > 0 && isGbufferStage(currentStage) && canUploadToActiveProgram()) {
             bypassDepth++;
             try {
                 int slot = resolveUniformCacheSlot(currentProgram);
@@ -3096,6 +4565,8 @@ public final class ShaderGbufferBridge {
         private double eyeBrightnessSmoothBlock;
         private double eyeBrightnessSmoothSky = MAX_EYE_LIGHT;
         private boolean hasCommittedFrame;
+        private boolean modelViewPopulated;
+        private boolean projectionPopulated;
 
         /** Creates a uniform snapshot initialized to identity matrices and safe defaults. */
         public ShaderFrameUniforms() {
@@ -3162,6 +4633,40 @@ public final class ShaderGbufferBridge {
             drynessHalfLife = DEFAULT_DRYNESS_HALF_LIFE;
             eyeBrightnessHalfLife = DEFAULT_EYE_BRIGHTNESS_HALF_LIFE;
             hasCommittedFrame = false;
+            modelViewPopulated = false;
+            projectionPopulated = false;
+        }
+
+        /** Returns {@code true} when both model-view and a non-identity projection matrix have been supplied. */
+        public boolean hasPopulatedMatrices() {
+            return modelViewPopulated && projectionPopulated && !isIdentity4x4(gbufferProjection);
+        }
+
+        /** Alias for {@link #hasPopulatedMatrices()} indicating this snapshot is safe to push over {@code HostFrame}. */
+        public boolean isPopulated() {
+            return hasPopulatedMatrices();
+        }
+
+        /** Returns {@code true} when {@link #gbufferModelView} is currently the 4x4 identity matrix. */
+        public boolean isModelViewIdentity() {
+            return isIdentity4x4(gbufferModelView);
+        }
+
+        /** Returns {@code true} when {@link #gbufferProjection} is currently the 4x4 identity matrix. */
+        public boolean isProjectionIdentity() {
+            return isIdentity4x4(gbufferProjection);
+        }
+
+        /**
+         * Updates {@link #far} from {@code renderDistanceBlocks} when finite and strictly greater
+         * than {@link #near} (aligning MSFU {@code far} with {@link HostAbi#HF_RENDER_DISTANCE}).
+         */
+        public boolean setRenderDistanceBlocks(float renderDistanceBlocks) {
+            if (!Float.isFinite(renderDistanceBlocks) || renderDistanceBlocks <= this.near) {
+                return false;
+            }
+            this.far = renderDistanceBlocks;
+            return true;
         }
 
         /** Updates {@link #viewWidth}, {@link #viewHeight}, and {@link #aspectRatio}. */
@@ -3196,6 +4701,7 @@ public final class ShaderGbufferBridge {
         public boolean setGbufferModelView(float[] mv) {
             validateMatrix(mv, "mv");
             System.arraycopy(mv, 0, gbufferModelView, 0, 16);
+            this.modelViewPopulated = true;
             boolean ok = invert4x4(gbufferModelView, gbufferModelViewInverse, invertScratch);
             if (!hasCommittedFrame) {
                 System.arraycopy(gbufferModelView, 0, gbufferPreviousModelView, 0, 16);
@@ -3211,6 +4717,7 @@ public final class ShaderGbufferBridge {
         public boolean setGbufferProjection(float[] proj) {
             validateMatrix(proj, "proj");
             System.arraycopy(proj, 0, gbufferProjection, 0, 16);
+            this.projectionPopulated = true;
             boolean ok = invert4x4(gbufferProjection, gbufferProjectionInverse, invertScratch);
             if (!hasCommittedFrame) {
                 System.arraycopy(gbufferProjection, 0, gbufferPreviousProjection, 0, 16);
@@ -3738,6 +5245,75 @@ public final class ShaderGbufferBridge {
         /** Uploads a {@code vec4} uniform ({@code glUniform4f}). */
         default void uniform4f(int location, float x, float y, float z, float w) {
         }
+
+        /** Uploads a single column-major 3x3 matrix uniform ({@code glUniformMatrix3fv}). */
+        default void uniformMatrix3fv(int location, boolean transpose, float[] mat9) {
+        }
+
+        /** Returns {@code true} when optional state-query and clear callbacks below are supported. */
+        default boolean hasExtendedGlOps() {
+            return false;
+        }
+
+        /** Sets the clear color ({@code glClearColor}). */
+        default void clearColor(float r, float g, float b, float a) {
+        }
+
+        /** Sets the clear depth ({@code glClearDepth}). */
+        default void clearDepth(double depth) {
+        }
+
+        /** Clears the specified buffers ({@code glClear}). */
+        default void clear(int mask) {
+        }
+
+        /** Sets the RGBA write mask ({@code glColorMask}). */
+        default void colorMask(boolean r, boolean g, boolean b, boolean a) {
+        }
+
+        /** Sets the depth write mask ({@code glDepthMask}). */
+        default void depthMask(boolean flag) {
+        }
+
+        /** Enables or disables a GL capability ({@code glEnable}/{@code glDisable}). */
+        default void setGlCapEnabled(int cap, boolean enabled) {
+        }
+
+        /** Returns whether a GL capability is enabled ({@code glIsEnabled}). */
+        default boolean isGlCapEnabled(int cap) {
+            return false;
+        }
+
+        /** Reads the current 4-component color write mask into {@code out4}. */
+        default void getColorWriteMask(boolean[] out4) {
+        }
+
+        /** Reads the current depth write mask ({@code GL_DEPTH_WRITEMASK}). */
+        default boolean getDepthWriteMask() {
+            return true;
+        }
+
+        /** Reads the current 4-component clear color into {@code out4}. */
+        default void getClearColor(float[] out4) {
+        }
+
+        /** Reads the current clear depth ({@code GL_DEPTH_CLEAR_VALUE}). */
+        default double getClearDepth() {
+            return 1.0d;
+        }
+
+        /** Reads an integer GL state parameter ({@code glGetInteger}). */
+        default int getGlInteger(int pname) {
+            return 0;
+        }
+
+        /**
+         * Reads {@code GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE} for {@code attachment} on {@code target},
+         * or returns {@code -1} when attachment probing is unsupported.
+         */
+        default int getFramebufferAttachmentObjectType(int target, int attachment) {
+            return -1;
+        }
     }
 
     private static final String MC26_GL_STATE_MANAGER = "com.mojang.blaze3d.opengl.GlStateManager";
@@ -4057,6 +5633,13 @@ public final class ShaderGbufferBridge {
      */
     public static final class Lwjgl3GlCallbacks implements GlCallbacks {
         private static final int[] NONE_BUFFER = new int[] { GL_NONE };
+        static volatile Lwjgl3GlCallbacks lastBound;
+        private static final ThreadLocal<ByteBuffer> BOOL4_SCRATCH = new ThreadLocal<ByteBuffer>() {
+            @Override
+            protected ByteBuffer initialValue() {
+                return ByteBuffer.allocateDirect(4);
+            }
+        };
 
         private final MethodHandle glBindFramebuffer;
         private final MethodHandle glBlitFramebuffer;
@@ -4076,6 +5659,20 @@ public final class ShaderGbufferBridge {
         private final MethodHandle glUniform1f;
         private final MethodHandle glUniform3f;
         private final MethodHandle glUniform4f;
+        private final MethodHandle glUniformMatrix3fv;
+        private final MethodHandle glClearColor;
+        private final MethodHandle glClearDepth;
+        private final MethodHandle glClear;
+        private final MethodHandle glColorMask;
+        private final MethodHandle glDepthMask;
+        private final MethodHandle glEnable;
+        private final MethodHandle glDisable;
+        private final MethodHandle glIsEnabled;
+        private final MethodHandle glGetBoolean;
+        private final MethodHandle glGetBooleanv;
+        private final MethodHandle glGetFloatv;
+        private final MethodHandle glGetDouble;
+        private final MethodHandle glGetFboAttachParam;
         private final ManagedGlStateSync managedSync;
         private final MethodHandle managedGetFramebuffer;
         private final boolean managedHasUseProgram;
@@ -4100,6 +5697,20 @@ public final class ShaderGbufferBridge {
                 MethodHandle glUniform1f,
                 MethodHandle glUniform3f,
                 MethodHandle glUniform4f,
+                MethodHandle glUniformMatrix3fv,
+                MethodHandle glClearColor,
+                MethodHandle glClearDepth,
+                MethodHandle glClear,
+                MethodHandle glColorMask,
+                MethodHandle glDepthMask,
+                MethodHandle glEnable,
+                MethodHandle glDisable,
+                MethodHandle glIsEnabled,
+                MethodHandle glGetBoolean,
+                MethodHandle glGetBooleanv,
+                MethodHandle glGetFloatv,
+                MethodHandle glGetDouble,
+                MethodHandle glGetFboAttachParam,
                 ManagedGlStateSync managedSync,
                 MethodHandle managedGetFramebuffer,
                 boolean managedHasUseProgram,
@@ -4122,6 +5733,20 @@ public final class ShaderGbufferBridge {
             this.glUniform1f = glUniform1f;
             this.glUniform3f = glUniform3f;
             this.glUniform4f = glUniform4f;
+            this.glUniformMatrix3fv = glUniformMatrix3fv;
+            this.glClearColor = glClearColor;
+            this.glClearDepth = glClearDepth;
+            this.glClear = glClear;
+            this.glColorMask = glColorMask;
+            this.glDepthMask = glDepthMask;
+            this.glEnable = glEnable;
+            this.glDisable = glDisable;
+            this.glIsEnabled = glIsEnabled;
+            this.glGetBoolean = glGetBoolean;
+            this.glGetBooleanv = glGetBooleanv;
+            this.glGetFloatv = glGetFloatv;
+            this.glGetDouble = glGetDouble;
+            this.glGetFboAttachParam = glGetFboAttachParam;
             this.managedSync = managedSync;
             this.managedGetFramebuffer = managedGetFramebuffer;
             this.managedHasUseProgram = managedHasUseProgram;
@@ -4154,7 +5779,11 @@ public final class ShaderGbufferBridge {
                 Class<?> gl20 = Class.forName("org.lwjgl.opengl.GL20", false, cl);
                 Class<?> gl30 = Class.forName("org.lwjgl.opengl.GL30", false, cl);
                 ManagedGlStateSync sync = bindManagedGlStateSync(mcVersion, cl, diag);
-                return bindFromClasses(gl11, gl13, gl20, gl30, sync, diag);
+                Lwjgl3GlCallbacks bound = bindFromClasses(gl11, gl13, gl20, gl30, sync, diag);
+                if (bound != null) {
+                    lastBound = bound;
+                }
+                return bound;
             } catch (ClassNotFoundException | LinkageError e) {
                 logInfo(diag, "GBUFFER_LWJGL3_UNAVAILABLE", "LWJGL 3 OpenGL classes unavailable: " + e);
                 return null;
@@ -4226,6 +5855,48 @@ public final class ShaderGbufferBridge {
                 MethodHandle uni4f = findStaticOptional(
                         pub, gl20, "glUniform4f",
                         MethodType.methodType(void.class, int.class, float.class, float.class, float.class, float.class));
+                MethodHandle uniMat3 = findStaticOptional(
+                        pub, gl20, "glUniformMatrix3fv",
+                        MethodType.methodType(void.class, int.class, boolean.class, float[].class));
+                MethodHandle clearCol = findStaticOptional(
+                        pub, gl11, "glClearColor",
+                        MethodType.methodType(void.class, float.class, float.class, float.class, float.class));
+                MethodHandle clearDep = findStaticOptional(
+                        pub, gl11, "glClearDepth",
+                        MethodType.methodType(void.class, double.class));
+                MethodHandle clearBuf = findStaticOptional(
+                        pub, gl11, "glClear",
+                        MethodType.methodType(void.class, int.class));
+                MethodHandle colMask = findStaticOptional(
+                        pub, gl11, "glColorMask",
+                        MethodType.methodType(void.class, boolean.class, boolean.class, boolean.class, boolean.class));
+                MethodHandle depMask = findStaticOptional(
+                        pub, gl11, "glDepthMask",
+                        MethodType.methodType(void.class, boolean.class));
+                MethodHandle enableCap = findStaticOptional(
+                        pub, gl11, "glEnable",
+                        MethodType.methodType(void.class, int.class));
+                MethodHandle disableCap = findStaticOptional(
+                        pub, gl11, "glDisable",
+                        MethodType.methodType(void.class, int.class));
+                MethodHandle isEnabledCap = findStaticOptional(
+                        pub, gl11, "glIsEnabled",
+                        MethodType.methodType(boolean.class, int.class));
+                MethodHandle getBool = findStaticOptional(
+                        pub, gl11, "glGetBoolean",
+                        MethodType.methodType(boolean.class, int.class));
+                MethodHandle getBoolv = findStaticOptional(
+                        pub, gl11, "glGetBooleanv",
+                        MethodType.methodType(void.class, int.class, ByteBuffer.class));
+                MethodHandle getFloatv = findStaticOptional(
+                        pub, gl11, "glGetFloatv",
+                        MethodType.methodType(void.class, int.class, float[].class));
+                MethodHandle getDouble = findStaticOptional(
+                        pub, gl11, "glGetDouble",
+                        MethodType.methodType(double.class, int.class));
+                MethodHandle getFboAttach = findStaticOptional(
+                        pub, gl30, "glGetFramebufferAttachmentParameteri",
+                        MethodType.methodType(int.class, int.class, int.class, int.class));
                 MethodHandle managedGetFbo = null;
                 boolean managedUseProg = false;
                 if (managedSync instanceof ReflectiveMc26GlStateSync) {
@@ -4239,6 +5910,8 @@ public final class ShaderGbufferBridge {
                         bindFbo, blitFbo, drawBufs, useProg, viewport, activeTex, bindTex, getInt, getIntv,
                         genFbo, delFbo, fboTex2D,
                         getUniLoc, uniMat4, uni1i, uni1f, uni3f, uni4f,
+                        uniMat3, clearCol, clearDep, clearBuf, colMask, depMask,
+                        enableCap, disableCap, isEnabledCap, getBool, getBoolv, getFloatv, getDouble, getFboAttach,
                         managedSync, managedGetFbo, managedUseProg, diag);
             } catch (NoSuchMethodException | IllegalAccessException | LinkageError e) {
                 logInfo(diag, "GBUFFER_LWJGL3_BIND_FAILED", "LWJGL 3 OpenGL method binding failed: " + e);
@@ -4510,12 +6183,297 @@ public final class ShaderGbufferBridge {
             }
         }
 
+        @Override
+        public void uniformMatrix3fv(int location, boolean transpose, float[] mat9) {
+            if (glUniformMatrix3fv == null || location < 0 || mat9 == null) {
+                return;
+            }
+            if (mat9.length < 9) {
+                throw new IllegalArgumentException("mat9 length " + mat9.length + " < 9");
+            }
+            float[] arg = mat9.length == 9 ? mat9 : Arrays.copyOf(mat9, 9);
+            try {
+                glUniformMatrix3fv.invokeExact(location, transpose, arg);
+            } catch (Throwable t) {
+                throw wrapGlFailure(diag, "LWJGL3.glUniformMatrix3fv", t);
+            }
+        }
+
+        @Override
+        public boolean hasExtendedGlOps() {
+            return glClear != null;
+        }
+
+        @Override
+        public void clearColor(float r, float g, float b, float a) {
+            if (glClearColor == null) {
+                return;
+            }
+            try {
+                glClearColor.invokeExact(r, g, b, a);
+            } catch (Throwable t) {
+                throw wrapGlFailure(diag, "LWJGL3.glClearColor", t);
+            }
+        }
+
+        @Override
+        public void clearDepth(double depth) {
+            if (glClearDepth == null) {
+                return;
+            }
+            try {
+                glClearDepth.invokeExact(depth);
+            } catch (Throwable t) {
+                throw wrapGlFailure(diag, "LWJGL3.glClearDepth", t);
+            }
+        }
+
+        @Override
+        public void clear(int mask) {
+            if (glClear == null) {
+                return;
+            }
+            try {
+                glClear.invokeExact(mask);
+            } catch (Throwable t) {
+                throw wrapGlFailure(diag, "LWJGL3.glClear", t);
+            }
+        }
+
+        @Override
+        public void colorMask(boolean r, boolean g, boolean b, boolean a) {
+            if (glColorMask == null) {
+                return;
+            }
+            try {
+                glColorMask.invokeExact(r, g, b, a);
+            } catch (Throwable t) {
+                throw wrapGlFailure(diag, "LWJGL3.glColorMask", t);
+            }
+        }
+
+        @Override
+        public void depthMask(boolean flag) {
+            if (glDepthMask == null) {
+                return;
+            }
+            try {
+                glDepthMask.invokeExact(flag);
+            } catch (Throwable t) {
+                throw wrapGlFailure(diag, "LWJGL3.glDepthMask", t);
+            }
+        }
+
+        @Override
+        public void setGlCapEnabled(int cap, boolean enabled) {
+            MethodHandle mh = enabled ? glEnable : glDisable;
+            if (mh == null) {
+                return;
+            }
+            try {
+                mh.invokeExact(cap);
+            } catch (Throwable t) {
+                throw wrapGlFailure(diag, enabled ? "LWJGL3.glEnable" : "LWJGL3.glDisable", t);
+            }
+        }
+
+        @Override
+        public boolean isGlCapEnabled(int cap) {
+            if (glIsEnabled == null) {
+                return false;
+            }
+            try {
+                return (boolean) glIsEnabled.invokeExact(cap);
+            } catch (Throwable t) {
+                throw wrapGlFailure(diag, "LWJGL3.glIsEnabled", t);
+            }
+        }
+
+        @Override
+        public void getColorWriteMask(boolean[] out4) {
+            if (glGetBooleanv == null || out4 == null || out4.length < 4) {
+                return;
+            }
+            ByteBuffer buf = BOOL4_SCRATCH.get();
+            buf.clear();
+            try {
+                glGetBooleanv.invokeExact(GL_COLOR_WRITEMASK, buf);
+                out4[0] = buf.get(0) != 0;
+                out4[1] = buf.get(1) != 0;
+                out4[2] = buf.get(2) != 0;
+                out4[3] = buf.get(3) != 0;
+            } catch (Throwable t) {
+                throw wrapGlFailure(diag, "LWJGL3.glGetBooleanv", t);
+            }
+        }
+
+        @Override
+        public boolean getDepthWriteMask() {
+            if (glGetBoolean == null) {
+                return true;
+            }
+            try {
+                return (boolean) glGetBoolean.invokeExact(GL_DEPTH_WRITEMASK);
+            } catch (Throwable t) {
+                throw wrapGlFailure(diag, "LWJGL3.glGetBoolean", t);
+            }
+        }
+
+        @Override
+        public void getClearColor(float[] out4) {
+            if (glGetFloatv == null || out4 == null || out4.length < 4) {
+                return;
+            }
+            try {
+                glGetFloatv.invokeExact(GL_COLOR_CLEAR_VALUE, out4);
+            } catch (Throwable t) {
+                throw wrapGlFailure(diag, "LWJGL3.glGetFloatv", t);
+            }
+        }
+
+        @Override
+        public double getClearDepth() {
+            if (glGetDouble == null) {
+                return 1.0d;
+            }
+            try {
+                return (double) glGetDouble.invokeExact(GL_DEPTH_CLEAR_VALUE);
+            } catch (Throwable t) {
+                throw wrapGlFailure(diag, "LWJGL3.glGetDouble", t);
+            }
+        }
+
+        @Override
+        public int getGlInteger(int pname) {
+            return getInteger(pname);
+        }
+
+        @Override
+        public int getFramebufferAttachmentObjectType(int target, int attachment) {
+            if (glGetFboAttachParam == null) {
+                return -1;
+            }
+            try {
+                return (int) glGetFboAttachParam.invokeExact(
+                        target, attachment, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE);
+            } catch (Throwable t) {
+                throw wrapGlFailure(diag, "LWJGL3.glGetFramebufferAttachmentParameteri", t);
+            }
+        }
+
         private int getInteger(int pname) {
             try {
                 return (int) glGetInteger.invokeExact(pname);
             } catch (Throwable t) {
                 throw wrapGlFailure(diag, "LWJGL3.glGetInteger", t);
             }
+        }
+    }
+
+    /**
+     * Isolated nested adapter referencing {@code com.marrow.bridge.MarrowBridge} so
+     * {@link ShaderGbufferBridge} can load without linking the bootstrap bridge until enabled.
+     */
+    private static final class BridgeHook implements com.marrow.bridge.MarrowBridge.GbufferListener {
+        private final ShaderGbufferBridge owner;
+
+        BridgeHook(ShaderGbufferBridge owner) {
+            this.owner = owner;
+        }
+
+        static boolean isDrawScopedSwapEnabled() {
+            return com.marrow.bridge.MarrowBridge.gbufferDrawScopedSwap;
+        }
+
+        static void setDrawSwapped(boolean swapped) {
+            if (com.marrow.bridge.MarrowBridge.gbufferDrawSwapped != swapped) {
+                com.marrow.bridge.MarrowBridge.gbufferDrawSwapped = swapped;
+            }
+        }
+
+        static void setFboLockActive(boolean locked) {
+            if (com.marrow.bridge.MarrowBridge.gbufferFboLockActive != locked) {
+                com.marrow.bridge.MarrowBridge.gbufferFboLockActive = locked;
+            }
+        }
+
+        static ByteBuffer frameView() {
+            return com.marrow.bridge.MarrowBridge.frameView;
+        }
+
+        static void attachIfListenerPresent(ShaderGbufferBridge owner) {
+            if (com.marrow.bridge.MarrowBridge.gbufferListener != null) {
+                BridgeHook hook = owner.bridgeHook;
+                if (hook == null) {
+                    hook = new BridgeHook(owner);
+                    owner.bridgeHook = hook;
+                }
+                if (com.marrow.bridge.MarrowBridge.gbufferDrawListener != hook) {
+                    com.marrow.bridge.MarrowBridge.setGbufferDrawListener(hook);
+                }
+            }
+        }
+
+        static void detach(ShaderGbufferBridge owner) {
+            BridgeHook hook = owner.bridgeHook;
+            if (hook != null && com.marrow.bridge.MarrowBridge.gbufferDrawListener == hook) {
+                com.marrow.bridge.MarrowBridge.setGbufferDrawListener(null);
+            }
+        }
+
+        @Override
+        public int onGlBindFramebuffer(int target, int fbo) {
+            return owner.interceptBindFramebuffer(target, fbo);
+        }
+
+        @Override
+        public boolean shouldSuppressBindWrite(Object renderTarget) {
+            return owner.shouldSuppressBindWrite(renderTarget);
+        }
+
+        @Override
+        public void onBeforeDraw() {
+            owner.onBeforeDraw();
+        }
+
+        @Override
+        public void onAfterDraw() {
+            owner.onAfterDraw();
+        }
+
+        @Override
+        public void onGlUniform1i(int location, int value) {
+            owner.onGlUniform1i(location, value);
+        }
+
+        @Override
+        public void onGlUniform3f(int location, FloatBuffer values) {
+            owner.onGlUniform3f(location, values);
+        }
+
+        @Override
+        public void onGlUniform4f(int location, FloatBuffer values) {
+            owner.onGlUniform4f(location, values);
+        }
+
+        @Override
+        public void onGlUniformMatrix4fv(int location, boolean transpose, FloatBuffer values) {
+            owner.onGlUniformMatrix4fv(location, transpose, values);
+        }
+
+        @Override
+        public void onRenderLevelBegin() {
+            owner.beginRenderLevel();
+        }
+
+        @Override
+        public void onRenderLevelEnd() {
+            owner.endRenderLevel();
+        }
+
+        @Override
+        public void onInvalidateUniformCache() {
+            owner.invalidateUniformLocationCache();
         }
     }
 
