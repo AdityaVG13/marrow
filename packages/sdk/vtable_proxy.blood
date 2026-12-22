@@ -121,6 +121,10 @@ pub const OP_CORE_GUI_SCREEN_OPEN: u32 = 0x000Du32
 pub const OP_CORE_GUI_SCREEN_ID: u32 = 0x000Eu32
 /// Opcode for `Core.camera_pose`.
 pub const OP_CORE_CAMERA_POSE: u32 = 0x000Fu32
+/// Opcode for `Core.command_text`.
+pub const OP_CORE_COMMAND_TEXT: u32 = 0x0010u32
+/// Opcode for `Core.cancel_event`.
+pub const OP_CORE_CANCEL_EVENT: u32 = 0x0011u32
 
 // --- Service 1: Input (abi_vtable.SVC_INPUT) ---
 
@@ -331,6 +335,8 @@ pub const OP_WW_PLAYER_EFFECT: u32 = 0x0811u32
 pub const OP_WW_PORT_SYNC_STATE: u32 = 0x0812u32
 /// Opcode for `WorldWrite.close_screen`.
 pub const OP_WW_CLOSE_SCREEN: u32 = 0x0813u32
+/// Opcode for `WorldWrite.set_damage_out` (slots `0x0814..=0x0815` remain unassigned).
+pub const OP_WW_SET_DAMAGE_OUT: u32 = 0x0816u32
 
 // --- Service 9: Save (abi_vtable.SVC_SAVE) ---
 
@@ -368,10 +374,11 @@ pub fn op_local_index(op: u32) -> u32 {
     op & 0xFFu32
 }
 
-/// Returns the number of defined opcodes for `svc_id` (`0..10`), or `0` if unknown.
+/// Returns the number of contiguous `1..=count` opcodes for `svc_id` (`0..10`), or `0` if unknown.
+/// Sparse additive opcodes (such as `OP_WW_SET_DAMAGE_OUT` = `0x0816`) are validated by `op_is_valid`.
 pub fn op_count_for_service(svc_id: u32) -> u32 {
     match svc_id {
-        0u32 => 15u32,
+        0u32 => 17u32,
         1u32 => 6u32,
         2u32 => 3u32,
         3u32 => 4u32,
@@ -386,11 +393,14 @@ pub fn op_count_for_service(svc_id: u32) -> u32 {
     }
 }
 
-/// Returns `true` when `op` targets `svc_id` and falls within that service's valid `1..=count` range.
+/// Returns `true` when `op` targets `svc_id` and is a recognized dense or sparse opcode.
 pub fn op_is_valid(svc_id: u32, op: u32) -> bool {
     let count: u32 = op_count_for_service(svc_id)
     if count == 0u32 {
         return false
+    }
+    if svc_id == abi_vtable.SVC_WORLD_WRITE && op == OP_WW_SET_DAMAGE_OUT {
+        return true
     }
     let hi: u32 = op >> 8u32
     let lo: u32 = op & 0xFFu32
@@ -2457,6 +2467,16 @@ pub layer SimHostV2(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             }
         })
     }
+    fn command_text() -> str {
+        std.sync.Shared.with_mutex<SimState, str>(s, |mut st: SimState| -> str {
+            st.current_command_text.clone()
+        })
+    }
+    fn cancel_event() {
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            st.event_cancelled = true
+        })
+    }
 
     // --- 1: Input ---
     fn key_down(code: u32) -> bool {
@@ -3607,6 +3627,12 @@ pub layer SimHostV2(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             true
         })
     }
+    fn set_damage_out(amount: f32) {
+        let safe: f32 = if std.f32.is_finite(amount) && amount > 0.0f32 { amount } else { 0.0f32 }
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            st.damage_out = safe
+        })
+    }
 
     // --- 9: Save ---
     fn save_blob(key: u64, data: [u8]) -> bool {
@@ -3798,5 +3824,41 @@ pub fn sim_player_effect_get(
             i += 1u64
         }
         .None
+    })
+}
+
+/// Sets the active command text returned by `Core.command_text` on `SimHostV2`.
+pub fn sim_set_command_text(s: std.sync.Shared<std.sync.Mutex<SimState>>, text: str) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.current_command_text = text.clone()
+    })
+}
+
+/// Returns whether `Core.cancel_event` has been invoked on `SimHostV2`.
+pub fn sim_event_cancelled(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> bool {
+    std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        st.event_cancelled
+    })
+}
+
+/// Sets `SimState.event_cancelled` on `SimHostV2` (pass `false` to reset between hooks).
+pub fn sim_set_event_cancelled(s: std.sync.Shared<std.sync.Mutex<SimState>>, cancelled: bool) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.event_cancelled = cancelled
+    })
+}
+
+/// Returns the outgoing damage override stored by `WorldWrite.set_damage_out` on `SimHostV2`.
+pub fn sim_damage_out(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> f32 {
+    std.sync.Shared.with_mutex<SimState, f32>(s, |mut st: SimState| -> f32 {
+        st.damage_out
+    })
+}
+
+/// Sets `SimState.damage_out` on `SimHostV2` (clamping negative or non-finite values to `0.0`).
+pub fn sim_set_damage_out(s: std.sync.Shared<std.sync.Mutex<SimState>>, amount: f32) {
+    let safe: f32 = if std.f32.is_finite(amount) && amount > 0.0f32 { amount } else { 0.0f32 }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.damage_out = safe
     })
 }

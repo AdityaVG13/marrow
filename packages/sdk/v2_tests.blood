@@ -963,7 +963,7 @@ priv fn spb_steady_state_ops(mut bus: SimPortBus, src: PortEndpointKey, dst: Por
 }
 
 test "sdk_v2_op_counts_and_cfg_pos_dim_port_bus_effects" {
-    assert op_count_for_service(abi_vtable.SVC_CORE) == 15u32
+    assert op_count_for_service(abi_vtable.SVC_CORE) == 17u32
     assert op_count_for_service(abi_vtable.SVC_GPU) == 11u32
     assert op_count_for_service(abi_vtable.SVC_WORLD_READ) == 14u32
     assert op_count_for_service(abi_vtable.SVC_WORLD_WRITE) == 19u32
@@ -974,7 +974,7 @@ test "sdk_v2_op_counts_and_cfg_pos_dim_port_bus_effects" {
         total_ops += op_count_for_service(svc)
         svc += 1u32
     }
-    assert total_ops == 118u32
+    assert total_ops == 120u32
     assert OP_CORE_CFG_GET_STR == 0x0009u32
     assert OP_CORE_STATE_HANDLE_GET == 0x000Au32
     assert OP_CORE_STATE_HANDLE_SET == 0x000Bu32
@@ -982,6 +982,8 @@ test "sdk_v2_op_counts_and_cfg_pos_dim_port_bus_effects" {
     assert OP_CORE_GUI_SCREEN_OPEN == 0x000Du32
     assert OP_CORE_GUI_SCREEN_ID == 0x000Eu32
     assert OP_CORE_CAMERA_POSE == 0x000Fu32
+    assert OP_CORE_COMMAND_TEXT == 0x0010u32
+    assert OP_CORE_CANCEL_EVENT == 0x0011u32
     assert std.mem.size_of<EventContext>() == 64u64
     assert std.mem.size_of<CameraPose>() == 48u64
     assert OP_GPU_MESH_UPLOAD_V32 == 0x060Au32
@@ -997,6 +999,7 @@ test "sdk_v2_op_counts_and_cfg_pos_dim_port_bus_effects" {
     assert OP_WW_PLAYER_EFFECT == 0x0811u32
     assert OP_WW_PORT_SYNC_STATE == 0x0812u32
     assert OP_WW_CLOSE_SCREEN == 0x0813u32
+    assert OP_WW_SET_DAMAGE_OUT == 0x0816u32
     assert OP_DATA_READ_CLOT_SECTION == 0x0A05u32
     assert std.mem.size_of<PortSyncStateReq>() == PORT_SYNC_STATE_REQ_WIRE_BYTES
     assert PORT_SYNC_STATE_REQ_WIRE_BYTES == 40u64
@@ -1554,4 +1557,67 @@ test "sim_port_bus_i64_bounds_and_access_none" {
     assert SimPortBus.sync_state(mut bus, k_small, 1u16, res_a, 3u32, resource.I64_MIN)
     let .Some(vs_lo) = SimPortBus.get(bus, k_small) else { assert false; return }
     assert vs_lo.amount == 0i64 && vs_lo.resource_hash == 0u64 && vs_lo.meta_id == 0u32
+}
+
+test "v38_sim_host_command_text_cancel_event_and_damage_out" {
+    assert abi_vtable.VTABLE_BYTES == 152u64
+    assert std.mem.size_of<abi_vtable.MarrowServiceVtable>() == 152u64
+    assert OP_CORE_COMMAND_TEXT == 0x0010u32
+    assert OP_CORE_CANCEL_EVENT == 0x0011u32
+    assert OP_WW_SET_DAMAGE_OUT == 0x0816u32
+    assert op_is_valid(abi_vtable.SVC_CORE, 0x0010u32)
+    assert op_is_valid(abi_vtable.SVC_CORE, 0x0011u32)
+    assert !op_is_valid(abi_vtable.SVC_CORE, 0x0012u32)
+    assert !op_is_valid(abi_vtable.SVC_WORLD_WRITE, 0x0814u32)
+    assert !op_is_valid(abi_vtable.SVC_WORLD_WRITE, 0x0815u32)
+    assert op_is_valid(abi_vtable.SVC_WORLD_WRITE, 0x0816u32)
+    assert !op_is_valid(abi_vtable.SVC_WORLD_WRITE, 0x0817u32)
+    assert !op_is_valid(abi_vtable.SVC_CORE, 0x0816u32)
+
+    let s = sim_new()
+    defer sim_close(move s)
+
+    // Defaults: empty command text, not cancelled, damage_out == 0.0.
+    assert !sim_event_cancelled(s)
+    assert sim_damage_out(s).to_bits() == 0.0f32.to_bits()
+    provide { SimHostV2(s) } {
+        assert Core.command_text() == ""
+        Core.cancel_event()
+        WorldWrite.set_damage_out(12.5f32)
+    }
+    assert sim_event_cancelled(s)
+    assert sim_damage_out(s).to_bits() == 12.5f32.to_bits()
+
+    // Command text set/clear and UTF-8 round-trip.
+    sim_set_command_text(s, "ember color #38BDF8")
+    sim_set_event_cancelled(s, false)
+    assert !sim_event_cancelled(s)
+    provide { SimHostV2(s) } {
+        assert Core.command_text() == "ember color #38BDF8"
+        WorldWrite.set_damage_out(0.0f32)
+    }
+    assert sim_damage_out(s).to_bits() == 0.0f32.to_bits()
+
+    sim_set_command_text(s, "ember say \u{2603}")
+    provide { SimHostV2(s) } {
+        assert Core.command_text() == "ember say \u{2603}"
+        WorldWrite.set_damage_out(-3.5f32)
+    }
+    assert sim_damage_out(s).to_bits() == 0.0f32.to_bits()
+
+    sim_set_damage_out(s, 7.0f32)
+    assert sim_damage_out(s).to_bits() == 7.0f32.to_bits()
+    provide { SimHostV2(s) } {
+        WorldWrite.set_damage_out(std.f32.NAN)
+    }
+    assert sim_damage_out(s).to_bits() == 0.0f32.to_bits()
+    provide { SimHostV2(s) } {
+        WorldWrite.set_damage_out(std.f32.INFINITY)
+    }
+    assert sim_damage_out(s).to_bits() == 0.0f32.to_bits()
+
+    sim_set_command_text(s, "")
+    provide { SimHostV2(s) } {
+        assert Core.command_text() == ""
+    }
 }

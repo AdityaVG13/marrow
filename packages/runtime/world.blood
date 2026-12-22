@@ -2399,9 +2399,90 @@ priv fn rtw_upsert_player_effect_record(
     true
 }
 
+priv const RT_MCNT_EFFECT_ID_BASE: u32 = 1000u32
+priv const RT_MCNT_EFFECT_MAX_IDX: u32 = 0xFFFFu32 - RT_MCNT_EFFECT_ID_BASE
+
+/// `CMD_EFFECT_SYNC` flags bit 0: ambient beacon-style status effect particles.
+priv const RT_EFFECT_FLAG_AMBIENT: u8 = 1u8 << 0u8
+/// `CMD_EFFECT_SYNC` flags bit 1: show status effect particles on the target entity.
+priv const RT_EFFECT_FLAG_SHOW_PARTICLES: u8 = 1u8 << 1u8
+
+priv fn rtw_collect_effect_hashes_from(raw: [u8], mut out: Vec<u64>) {
+    let n: u32 = content.count_of(raw, content.TBL_EFFECT)
+    let i: u32 = 0u32
+    while i < n {
+        if content.effect_at(raw, i) is .Some(d) {
+            out.push(d.id_hash)
+        }
+        i += 1u32
+    }
+}
+
+priv fn rtw_resolve_mcnt_effect_id(b: HostBridge, effect_hash: u64) -> u16 {
+    let non_empty: u32 = 0u32
+    let only_slot: u64 = 0u64
+    let primary: [u8] = b.sim.content_pack.view_of()
+    if primary.len() > 0u64 && content.count_of(primary, content.TBL_EFFECT) > 0u32 {
+        non_empty += 1u32
+        only_slot = 0u64
+    }
+    let ei: u64 = 0u64
+    while ei < b.extra_content_packs.len() {
+        let eraw: [u8] = b.extra_content_packs[ei].view_of()
+        if eraw.len() > 0u64 && content.count_of(eraw, content.TBL_EFFECT) > 0u32 {
+            non_empty += 1u32
+            only_slot = ei + 1u64
+        }
+        ei += 1u64
+    }
+    if non_empty == 0u32 {
+        return 0u16
+    }
+    if non_empty == 1u32 {
+        let raw: [u8] = if only_slot == 0u64 { primary } else { b.extra_content_packs[only_slot - 1u64].view_of() }
+        if content.find_index(raw, content.TBL_EFFECT, effect_hash) is .Some(idx) {
+            if idx <= RT_MCNT_EFFECT_MAX_IDX {
+                return (RT_MCNT_EFFECT_ID_BASE + idx).to_u16()
+            }
+        }
+        return 0u16
+    }
+    let hashes: Vec<u64> = Vec.new<u64>()
+    rtw_collect_effect_hashes_from(primary, mut hashes)
+    let mi: u64 = 0u64
+    while mi < b.extra_content_packs.len() {
+        rtw_collect_effect_hashes_from(b.extra_content_packs[mi].view_of(), mut hashes)
+        mi += 1u64
+    }
+    if hashes.len() > 1u64 {
+        std.slice.sort<u64>(mut hashes.view_of_mut())
+    }
+    let distinct_idx: u32 = 0u32
+    let hi: u64 = 0u64
+    while hi < hashes.len() {
+        let cur: u64 = hashes[hi]
+        if hi == 0u64 || cur != hashes[hi - 1u64] {
+            if cur == effect_hash {
+                if distinct_idx <= RT_MCNT_EFFECT_MAX_IDX {
+                    return (RT_MCNT_EFFECT_ID_BASE + distinct_idx).to_u16()
+                }
+                return 0u16
+            }
+            if cur > effect_hash {
+                return 0u16
+            }
+            distinct_idx += 1u32
+        }
+        hi += 1u64
+    }
+    0u16
+}
+
 /// Applies (`duration_ticks > 0`) or removes (`duration_ticks <= 0`) status effect `effect_hash`
-/// on `player_entity_id`, mirroring into `b.sim.player_effects` and emitting `wire.CMD_EFFECT_SYNC`
-/// when a numeric effect ID is resolved and a command ring is attached.
+/// on any non-zero target entity `player_entity_id` (players and mobs), mirroring into
+/// `b.sim.player_effects` and emitting `wire.CMD_EFFECT_SYNC` (`20`, `16 B`) when a numeric
+/// effect ID resolves via `b.sim.def_ids` or mounted `MCNT` `TBL_EFFECT` (`1000 + idx`) and a
+/// command ring is attached.
 priv fn rtw_player_effect(
     mut b: HostBridge,
     player_entity_id: u64,
@@ -2419,14 +2500,13 @@ priv fn rtw_player_effect(
     } else {
         0u16
     }
-    let cmd_player_id: u32 = 0u32
+    if resolved_eff_id == 0u16 {
+        sync_bridge_content_pack(mut b)
+        resolved_eff_id = rtw_resolve_mcnt_effect_id(b, effect_hash)
+    }
+    let cmd_entity_id: u32 = (player_entity_id & 0xFFFF_FFFFu64).to_u32()
     let combat_changed: bool = false
-    if rt_bridge_uses_live_world(b) {
-        if !world_mirror.player_exists(b.world_mirror.players, player_entity_id) {
-            return false
-        }
-        cmd_player_id = (player_entity_id & 0xFFFF_FFFFu64).to_u32()
-    } else {
+    if !rt_bridge_uses_live_world(b) {
         let found_pi: Option<u64> = .None
         let pi: u64 = 0u64
         while pi < b.sim.players.len() {
@@ -2436,21 +2516,20 @@ priv fn rtw_player_effect(
             }
             pi += 1u64
         }
-        let .Some(idx) = found_pi else {
-            return false
-        }
-        cmd_player_id = b.sim.players[idx].id
-        if resolved_eff_id != 0u16 {
-            if duration_ticks <= 0i32 {
-                combat_changed = combat.EffectMap.remove(mut b.sim.players[idx].effects, resolved_eff_id)
-            } else {
-                combat_changed = combat.EffectMap.apply(mut b.sim.players[idx].effects, combat.ActiveEffect {
-                    id: resolved_eff_id
-                    amplifier
-                    duration_ticks
-                    ambient
-                    show_particles
-                })
+        if found_pi is .Some(idx) {
+            cmd_entity_id = b.sim.players[idx].id
+            if resolved_eff_id != 0u16 {
+                if duration_ticks <= 0i32 {
+                    combat_changed = combat.EffectMap.remove(mut b.sim.players[idx].effects, resolved_eff_id)
+                } else {
+                    combat_changed = combat.EffectMap.apply(mut b.sim.players[idx].effects, combat.ActiveEffect {
+                        id: resolved_eff_id
+                        amplifier
+                        duration_ticks
+                        ambient
+                        show_particles
+                    })
+                }
             }
         }
     }
@@ -2466,13 +2545,27 @@ priv fn rtw_player_effect(
     let ok: bool = rec_changed || combat_changed
     if ok && resolved_eff_id != 0u16 && rt_bridge_has_cmd_ring(b) {
         let payload: [u8; 16] = [0u8; 16]
-        wire.put_u32_le(mut payload, 0u64, cmd_player_id)
+        let flags: u8 = (if ambient { RT_EFFECT_FLAG_AMBIENT } else { 0u8 })
+            | (if show_particles { RT_EFFECT_FLAG_SHOW_PARTICLES } else { 0u8 })
+        wire.put_u32_le(mut payload, 0u64, cmd_entity_id)
         wire.put_u16_le(mut payload, 4u64, resolved_eff_id)
         payload[6u64] = amplifier
+        payload[7u64] = flags
         wire.put_i32_le(mut payload, 8u64, duration_ticks)
         let _ok: bool = rt_bridge_cmd_push(b, wire.CMD_EFFECT_SYNC, 0u16, payload)
     }
     ok
+}
+
+/// Writes the sanitized outgoing damage override (`>= 0.0`, finite) to `HF_COMBAT_LOOT_OUT_AMT`
+/// when a `HostFrame` is attached, or to `b.sim.damage_out` in offline simulation mode.
+pub fn rtw_set_damage_out(mut b: HostBridge, amount: f32) needs { sys.SysC } {
+    let safe: f32 = if std.f32.is_finite(amount) && amount > 0.0f32 { amount } else { 0.0f32 }
+    if b.frame_addr != 0u64 {
+        raw_write_f32(b.frame_addr + wire.HF_COMBAT_LOOT_OUT_AMT, safe)
+    } else {
+        b.sim.damage_out = safe
+    }
 }
 
 /// Live capability-split implementation of `marrow.WorldRead` (`SVC_WORLD_READ`, 14 methods).
@@ -2807,6 +2900,11 @@ pub layer RuntimeWorldWrite(h: u64): marrow.WorldWrite needs { sys.SysC } {
         let b: HostBridge = std.hot.box_take<HostBridge>(h)
         defer std.hot.box_put<HostBridge>(h, move b)
         rtw_close_screen(mut b)
+    }
+    fn set_damage_out(amount: f32) {
+        let b: HostBridge = std.hot.box_take<HostBridge>(h)
+        defer std.hot.box_put<HostBridge>(h, move b)
+        rtw_set_damage_out(mut b, amount)
     }
 }
 
