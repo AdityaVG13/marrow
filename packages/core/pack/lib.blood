@@ -1084,13 +1084,7 @@ pub fn DigestStream.finish(s: DigestStream) -> bool {
         return false
     }
     let digest: [u8; 32] = std.hash.Blake3.finish(s.hasher)
-    let diff: u8 = 0u8
-    let i: u64 = 0u64
-    while i < DIGEST_LEN {
-        diff = diff | (digest[i] ^ s.expected[i])
-        i += 1u64
-    }
-    diff == 0u8
+    std.crypto.ct_eq(digest, s.expected)
 }
 
 /// Validates the header and directory, then verifies the BLAKE3-256 digest stored at `0x20..0x3F`.
@@ -3145,4 +3139,70 @@ test "pack_mcmeta_json formats rulesets and escapes descriptions" {
 
     let empty: str = pack_mcmeta_json("", prim.McRuleset.Mc1_7_10)
     assert empty == "{\"pack\":{\"pack_format\":1,\"description\":\"\"}}"
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_coexist_probe(raw: [u8]) -> u64 {
+    let acc: u64 = 0u64
+    if verify_header(raw).is_ok() {
+        acc += 1u64
+    }
+    if verify_header_only(raw[0u64..HEADER_AND_DIR_BYTES], raw.len()) {
+        acc += 2u64
+    }
+    let s5 = section_slice(raw, SECT_BIN_TABLES)
+    let s10 = section_slice(raw, SECT_CONTENT_DEFS)
+    acc += s5.len() * 16u64 + s10.len() * 256u64
+    acc += section_elem_count(raw, SECT_BIN_TABLES).to_u64()
+    acc += section_elem_count(raw, SECT_CONTENT_DEFS).to_u64()
+    acc
+}
+
+test "clot slot 10 SECT_CONTENT_DEFS and slot 5 SECT_BIN_TABLES MTAG coexistence" {
+    let mtag_sub: [u8; 8] = [0x4Du8, 0x54u8, 0x41u8, 0x47u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8]
+    let mcnt_hdr: [u8; 12] = [0x4Du8, 0x43u8, 0x4Eu8, 0x54u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8]
+
+    // Both slot 5 (MTAG subtable) and slot 10 (header-only MCNT with elem_count == 0) coexist.
+    let b = ClotBuilder.new()
+    b.set_bin_tables(mtag_sub)
+    b.set_section_bytes(SECT_BIN_TABLES, 99u32, mcnt_hdr)
+    b.set_section_bytes(SECT_CONTENT_DEFS, 0u32, mcnt_hdr)
+    let img = b.finish()
+
+    assert verify_header(img).is_ok()
+    assert verify_digest(img).is_ok()
+    assert std.bytes.load_u32_le(img, 28u64) == 11u32
+    assert section_elem_count(img, SECT_BIN_TABLES) == 8u32
+    assert std.bytes.eq(section_slice(img, SECT_BIN_TABLES), mtag_sub)
+    assert section_elem_count(img, SECT_CONTENT_DEFS) == 0u32
+    assert std.bytes.eq(section_slice(img, SECT_CONTENT_DEFS), mcnt_hdr)
+    assert zero_alloc_coexist_probe(img.view_of()) == 1u64 + 2u64 + 8u64 * 16u64 + 12u64 * 256u64 + 8u64
+    assert zero_alloc_digest_stream_probe(img.view_of(), 64u64)
+
+    // Disjoint 64-byte-aligned granules for slot 5 and slot 10.
+    let off5 = std.bytes.load_u32_le(img, HEADER_BYTES + SECT_BIN_TABLES * DIR_ENTRY_BYTES).to_u64() << ALIGN_SHIFT
+    let off10 = std.bytes.load_u32_le(img, HEADER_BYTES + SECT_CONTENT_DEFS * DIR_ENTRY_BYTES).to_u64() << ALIGN_SHIFT
+    assert off5 >= HEADER_AND_DIR_BYTES && off10 >= HEADER_AND_DIR_BYTES
+    assert off5 != off10
+
+    // Bit-flip in either slot is caught by both verify_digest and DigestStream.
+    img[off5] = img[off5] ^ 0x01u8
+    assert verify_digest(img) is .Err(e5) && e5 == ClotError.DigestMismatch
+    assert !zero_alloc_digest_stream_probe(img.view_of(), 64u64)
+    img[off5] = img[off5] ^ 0x01u8
+
+    img[off10] = img[off10] ^ 0x80u8
+    assert verify_digest(img) is .Err(e10) && e10 == ClotError.DigestMismatch
+    assert !zero_alloc_digest_stream_probe(img.view_of(), 64u64)
+    img[off10] = img[off10] ^ 0x80u8
+
+    // Pointing slot 10 at slot 5's granule fails overlap check; zeroing slot 5 elem_count also fails.
+    let orig_g10 = std.bytes.load_u32_le(img, HEADER_BYTES + SECT_CONTENT_DEFS * DIR_ENTRY_BYTES)
+    let g5 = std.bytes.load_u32_le(img, HEADER_BYTES + SECT_BIN_TABLES * DIR_ENTRY_BYTES)
+    patch_dir_slot(mut img.view_of_mut(), SECT_CONTENT_DEFS, g5, 0u32, 12u64)
+    assert verify_header(img) is .Err(eo) && eo == ClotError.SectionOutOfBounds
+    patch_dir_slot(mut img.view_of_mut(), SECT_CONTENT_DEFS, orig_g10, 0u32, 12u64)
+
+    patch_dir_slot(mut img.view_of_mut(), SECT_BIN_TABLES, g5, 0u32, 8u64)
+    assert verify_header(img) is .Err(ez) && ez == ClotError.SectionOutOfBounds
 }

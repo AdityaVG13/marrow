@@ -902,3 +902,152 @@ test "remap_decode_rejects_wrong_wire_type_on_tombstone_and_next_candidate_and_d
         .Err { error } => assert error == .BadChecksum,
     }
 }
+
+test "MTLV duplicate tags, i64/u64 extremes, and remap duplicate tag rejection" {
+    // Full i64 and u64 edge values plus duplicate tags in SaveReader.
+    let w: SaveWriter = SaveWriter.new(1u16)
+    w.put_u64(1u16, 0u64)
+    w.put_u64(2u16, std.u64.MAX)
+    w.put_i64(3u16, 0i64)
+    w.put_i64(4u16, -1i64)
+    w.put_i64(5u16, std.i64.MIN)
+    w.put_i64(6u16, std.i64.MAX)
+    w.put_u32(7u16, 111u32)
+    w.put_u32(7u16, 222u32)
+    w.put_u8(8u16, 9u8)
+    w.put_u32(8u16, 333u32)
+    let raw: Vec<u8> = w.finish()
+
+    let r: SaveReader = match SaveReader.open(raw.view_of()) {
+        .Some(sr) => sr,
+        .None => { assert false; return },
+    }
+    assert r.get_optional_u64(1u16) == .Some(0u64)
+    assert r.get_optional_u64(2u16) == .Some(std.u64.MAX)
+    assert r.get_optional_i64(3u16) == .Some(0i64)
+    assert r.get_optional_i64(4u16) == .Some(-1i64)
+    assert r.get_optional_i64(5u16) == .Some(std.i64.MIN)
+    assert r.get_optional_i64(6u16) == .Some(std.i64.MAX)
+    // First-wins for get_optional_*, and mismatched wire type on the first duplicate yields .None.
+    assert r.get_optional_u32(7u16) == .Some(111u32)
+    assert r.get_optional_u32(8u16).is_none()
+    assert r.get_optional_u8(8u16) == .Some(9u8)
+
+    // Iterating with next_field yields both duplicate occurrences in wire order.
+    let seen7: Vec<u32> = Vec.new<u32>()
+    while true {
+        match r.next_field() {
+            .Some(f) => {
+                if f.tag == 7u16 {
+                    if r.read_u32(f) is .Some(v) {
+                        seen7.push(v)
+                    }
+                } else {
+                    r.skip_field(f)
+                }
+            },
+            .None => break,
+        }
+    }
+    assert seen7.len() == 2u64 && seen7[0u64] == 111u32 && seen7[1u64] == 222u32
+
+    // DefIdRemap.decode rejects duplicate min_id, max_id, next_candidate, and duplicate entry fields.
+    let d_min: SaveWriter = SaveWriter.new(REMAP_SCHEMA_VERSION)
+    d_min.begin_nested(1u16)
+    d_min.put_u32(1u16, 10u32)
+    d_min.put_u32(1u16, 999u32)
+    d_min.put_u32(2u16, 20u32)
+    d_min.end_nested()
+    assert DefIdRemap.decode(d_min.finish().view_of()).is_none()
+
+    let d_max: SaveWriter = SaveWriter.new(REMAP_SCHEMA_VERSION)
+    d_max.begin_nested(1u16)
+    d_max.put_u32(1u16, 10u32)
+    d_max.put_u32(2u16, 20u32)
+    d_max.put_u32(2u16, 30u32)
+    d_max.end_nested()
+    assert DefIdRemap.decode(d_max.finish().view_of()).is_none()
+
+    let d_nc: SaveWriter = SaveWriter.new(REMAP_SCHEMA_VERSION)
+    d_nc.begin_nested(1u16)
+    d_nc.put_u32(1u16, 10u32)
+    d_nc.put_u32(2u16, 20u32)
+    d_nc.put_u32(3u16, 11u32)
+    d_nc.put_u32(3u16, 12u32)
+    d_nc.end_nested()
+    assert DefIdRemap.decode(d_nc.finish().view_of()).is_none()
+
+    let d_ename: SaveWriter = SaveWriter.new(REMAP_SCHEMA_VERSION)
+    d_ename.begin_nested(1u16)
+    d_ename.put_u32(1u16, 10u32)
+    d_ename.put_u32(2u16, 20u32)
+    d_ename.begin_nested(4u16)
+    d_ename.put_str(1u16, "a:b")
+    d_ename.put_str(1u16, "c:d")
+    d_ename.put_u32(2u16, 10u32)
+    d_ename.end_nested()
+    d_ename.end_nested()
+    assert DefIdRemap.decode(d_ename.finish().view_of()).is_none()
+
+    let d_eid: SaveWriter = SaveWriter.new(REMAP_SCHEMA_VERSION)
+    d_eid.begin_nested(1u16)
+    d_eid.put_u32(1u16, 10u32)
+    d_eid.put_u32(2u16, 20u32)
+    d_eid.begin_nested(4u16)
+    d_eid.put_str(1u16, "a:b")
+    d_eid.put_u32(2u16, 10u32)
+    d_eid.put_u32(2u16, 11u32)
+    d_eid.end_nested()
+    d_eid.end_nested()
+    assert DefIdRemap.decode(d_eid.finish().view_of()).is_none()
+
+    let d_etomb: SaveWriter = SaveWriter.new(REMAP_SCHEMA_VERSION)
+    d_etomb.begin_nested(1u16)
+    d_etomb.put_u32(1u16, 10u32)
+    d_etomb.put_u32(2u16, 20u32)
+    d_etomb.begin_nested(4u16)
+    d_etomb.put_str(1u16, "a:b")
+    d_etomb.put_u32(2u16, 10u32)
+    d_etomb.put_bool(3u16, true)
+    d_etomb.put_bool(3u16, false)
+    d_etomb.end_nested()
+    d_etomb.end_nested()
+    assert DefIdRemap.decode(d_etomb.finish().view_of()).is_none()
+
+    // Unsorted IDs decoded from MTLV re-encode identically to sorted ascending IDs.
+    let uns: SaveWriter = SaveWriter.new(REMAP_SCHEMA_VERSION)
+    uns.begin_nested(1u16)
+    uns.put_u32(1u16, 1u32)
+    uns.put_u32(2u16, 100u32)
+    uns.begin_nested(4u16)
+    uns.put_str(1u16, "mod:z")
+    uns.put_u32(2u16, 50u32)
+    uns.end_nested()
+    uns.begin_nested(4u16)
+    uns.put_str(1u16, "mod:a")
+    uns.put_u32(2u16, 5u32)
+    uns.end_nested()
+    uns.end_nested()
+    let dec_u: DefIdRemap = match DefIdRemap.decode(uns.finish().view_of()) {
+        .Some(v) => move v,
+        .None => { assert false; return },
+    }
+    let srt: SaveWriter = SaveWriter.new(REMAP_SCHEMA_VERSION)
+    srt.begin_nested(1u16)
+    srt.put_u32(1u16, 1u32)
+    srt.put_u32(2u16, 100u32)
+    srt.begin_nested(4u16)
+    srt.put_str(1u16, "mod:a")
+    srt.put_u32(2u16, 5u32)
+    srt.end_nested()
+    srt.begin_nested(4u16)
+    srt.put_str(1u16, "mod:z")
+    srt.put_u32(2u16, 50u32)
+    srt.end_nested()
+    srt.end_nested()
+    let dec_s: DefIdRemap = match DefIdRemap.decode(srt.finish().view_of()) {
+        .Some(v) => move v,
+        .None => { assert false; return },
+    }
+    assert std.bytes.eq(dec_u.encode().view_of(), dec_s.encode().view_of())
+}
