@@ -209,3 +209,62 @@ test "properties macro expansion preserves LHS keys, substrings, UI lists, and c
         .Err(_) => assert false,
     }
 }
+
+test "properties macro expansion joins split identifiers across continuations and preserves lines" {
+    let sb: std.bytes.Bytes = std.bytes.Bytes.new()
+    sb.push_str("#define RES 0.5\n")
+    sb.push_str("size.buffer.colortex1=RE\\\n")
+    sb.push_str("    S RES\n")
+    sb.push_str("scale.composite1 = R\\\r\n")
+    sb.push_str("    E\\\r\n")
+    sb.push_str("    S // keep RES\r\n")
+    sb.push_str("scale.composite2 = RES\\\n")
+    sb.push_str("    0 RES\n")
+    sb.push_str("scale.composite3 = RES /\n")
+    sb.push_str("#if 1\n")
+    sb.push_str("scale.composite4 = RE\\\n")
+    sb.push_str("    S\\\n")
+    sb.push_str("#endif\n")
+    let doc: str = bytes_buf_to_str(sb)
+    let env: Map<str, str> = Map.new<str, str>()
+
+    match parse_shader_properties_env(doc, env) {
+        .Ok(props) => {
+            assert props.buffer_sizes.len() == 1u64
+            assert props.buffer_sizes[0u64].buffer == 1u8
+            assert props.buffer_sizes[0u64].is_relative
+            assert pm_near(props.buffer_sizes[0u64].scale_x, 0.5f32, 0.0001f32)
+            assert pm_near(props.buffer_sizes[0u64].scale_y, 0.5f32, 0.0001f32)
+            assert pm_find_extra(props, "scale.composite1") == .Some("0.5 // keep RES")
+            assert pm_find_extra(props, "scale.composite2") == .Some("RES0 0.5")
+            assert pm_find_extra(props, "scale.composite3") == .Some("0.5 /")
+            assert pm_find_extra(props, "scale.composite4") == .Some("0.5")
+        },
+        .Err(_) => assert false,
+    }
+
+    // Blank lines replace consumed continuations so subsequent directive errors report exact line numbers.
+    let err_doc: std.bytes.Bytes = std.bytes.Bytes.new()
+    err_doc.push_str("#define RES 0.5\n")
+    err_doc.push_str("size.buffer.colortex1=RE\\\n")
+    err_doc.push_str("    S\\\n")
+    err_doc.push_str("    RES\n")
+    err_doc.push_str("#else\n")
+    assert preprocess_properties_conditionals(bytes_buf_to_str(err_doc), env) is .Err(.UnexpectedElse { line: 5u32 })
+
+    // A directive directly after a trailing backslash is not swallowed as continuation text.
+    let dir_doc: std.bytes.Bytes = std.bytes.Bytes.new()
+    dir_doc.push_str("#define RES 0.5\n")
+    dir_doc.push_str("size.buffer.colortex1=RE\\\n")
+    dir_doc.push_str("#else\n")
+    assert preprocess_properties_conditionals(bytes_buf_to_str(dir_doc), env) is .Err(.UnexpectedElse { line: 3u32 })
+
+    // Line count matches even without a trailing newline on the final continuation.
+    let eof_doc: str = "#define RES 0.5\nsize.buffer.colortex1=RE\\\n    S RES"
+    match preprocess_properties_conditionals(eof_doc, env) {
+        .Ok(filtered) => {
+            assert filtered == "\nsize.buffer.colortex1=0.5 0.5\n"
+        },
+        .Err(_) => assert false,
+    }
+}

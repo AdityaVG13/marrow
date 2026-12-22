@@ -64,6 +64,7 @@ public final class InputDpiSyncTest {
         testAuditOpenAlUpdateAndVoiceCleanup();
         testAuditReentrantEvictionAndExplicitStop();
         testAuditReentrantAndConcurrentStopCoalescing();
+        testAuditFailedStopDisplacedHandleRetention();
         System.out.println("[InputDpiSyncTest] ALL " + passed + " CHECKS PASSED");
     }
 
@@ -2541,6 +2542,124 @@ public final class InputDpiSyncTest {
         }
         eq(FakeMc21.stopped.size(), 2, "shutdown skipped in-flight voice 106 handle and stopped 107 once");
         eq(d.getTrackedMinecraftVoiceCount(), 0, "all voices cleared after reentrant shutdown");
+    }
+
+    private static void testAuditFailedStopDisplacedHandleRetention() throws Exception {
+        HostDiagRing diag = new HostDiagRing();
+        SymbolTable sym21 = buildModernSoundMvmap(HostAbi.MC_1_21_1, false);
+        long anvilHash = Xxh64.hash("minecraft:block.anvil.land");
+
+        // 1. Reentrant replacement PLAY 100 while STOP 100 fails: retry STOP 100 stops both handles.
+        FakeMc21.reset();
+        final FakeMc21 fakeMc = new FakeMc21();
+        final MinecraftSoundDispatcher d = MinecraftSoundDispatcher.bind(
+                sym21, InputDpiSyncTest.class.getClassLoader(), MethodHandles.publicLookup(),
+                () -> fakeMc, null, new MockOpenAlBackend(), diag);
+        d.registerSoundId("minecraft:block.anvil.land");
+        final SoundCommand play100 = new SoundCommand(
+                SoundCommandQueue.CMD_SOUND, 0, anvilHash, 100L, 0,
+                0f, 0f, 0f, 1f, 1f, false, true, false, false);
+        final SoundCommand stop100 = new SoundCommand(
+                SoundCommandQueue.CMD_SOUND, 0, anvilHash, 100L, 0,
+                0f, 0f, 0f, 1f, 1f, false, false, false, true);
+        check(d.dispatch(play100) == DispatchResult.DISPATCHED, "play voice 100 v1");
+        Object handle100v1 = FakeMc21.played.get(0);
+        final AtomicReference<DispatchResult> replRes = new AtomicReference<DispatchResult>();
+        FakeMc21.onStop = new Runnable() {
+            @Override
+            public void run() {
+                FakeMc21.onStop = null;
+                replRes.set(d.dispatch(play100));
+                throw new IllegalStateException("stop failed after nested replacement");
+            }
+        };
+        try {
+            check(d.dispatch(stop100) == DispatchResult.FAILED, "outer STOP 100 fails after hook throws");
+        } finally {
+            FakeMc21.onStop = null;
+        }
+        check(replRes.get() == DispatchResult.DISPATCHED, "nested replacement PLAY 100 succeeded");
+        Object handle100v2 = FakeMc21.played.get(1);
+        eq(FakeMc21.stopped.size(), 0, "original voice 100 was not stopped when hook threw");
+        check(d.dispatch(stop100) == DispatchResult.DISPATCHED, "retry STOP 100 succeeds");
+        eq(FakeMc21.stopped.size(), 2, "retry STOP 100 stopped both displaced original and replacement");
+        check(FakeMc21.stopped.contains(handle100v1), "retry STOP 100 stopped displaced original handle");
+        check(FakeMc21.stopped.contains(handle100v2), "retry STOP 100 stopped replacement handle");
+        eq(d.getTrackedMinecraftVoiceCount(), 0, "voice 100 count returns to 0 after retry");
+
+        // 2. Non-cached Long voiceId (> 127) and shutdown cleanup of displaced failed-stop handle.
+        FakeMc21.reset();
+        final SoundCommand play500 = new SoundCommand(
+                SoundCommandQueue.CMD_SOUND, 0, anvilHash, 500L, 0,
+                0f, 0f, 0f, 1f, 1f, false, true, false, false);
+        final SoundCommand stop500 = new SoundCommand(
+                SoundCommandQueue.CMD_SOUND, 0, anvilHash, 500L, 0,
+                0f, 0f, 0f, 1f, 1f, false, false, false, true);
+        check(d.dispatch(play500) == DispatchResult.DISPATCHED, "play voice 500 v1");
+        Object handle500v1 = FakeMc21.played.get(0);
+        FakeMc21.onStop = new Runnable() {
+            @Override
+            public void run() {
+                FakeMc21.onStop = null;
+                d.dispatch(play500);
+                throw new IllegalStateException("stop failed for voice 500");
+            }
+        };
+        try {
+            check(d.dispatch(stop500) == DispatchResult.FAILED, "STOP 500 fails after hook throws");
+        } finally {
+            FakeMc21.onStop = null;
+        }
+        Object handle500v2 = FakeMc21.played.get(1);
+        d.shutdown();
+        eq(FakeMc21.stopped.size(), 2, "shutdown stopped displaced voice 500 v1 and active v2");
+        check(FakeMc21.stopped.contains(handle500v1), "shutdown stopped displaced voice 500 v1");
+        check(FakeMc21.stopped.contains(handle500v2), "shutdown stopped active voice 500 v2");
+
+        // 3. Reentrant eviction while evicted voice's stopInstance throws: displaced handle stays reachable.
+        FakeMc21.reset();
+        final FakeMc21 fakeEvict = new FakeMc21();
+        final MinecraftSoundDispatcher dEvict = MinecraftSoundDispatcher.bind(
+                sym21, InputDpiSyncTest.class.getClassLoader(), MethodHandles.publicLookup(),
+                () -> fakeEvict, null, new MockOpenAlBackend(), diag);
+        dEvict.registerSoundId("minecraft:block.anvil.land");
+        for (int i = 1; i <= SoundCommandQueue.MAX_TRACKED_MC_VOICES; i++) {
+            SoundCommand fill = new SoundCommand(
+                    SoundCommandQueue.CMD_SOUND, 0, anvilHash, (long) (1000 + i), 0,
+                    0f, 0f, 0f, 1f, 1f, false, true, false, false);
+            check(dEvict.dispatch(fill) == DispatchResult.DISPATCHED, "evict-fail fill " + i);
+        }
+        Object eldestHandle = FakeMc21.played.get(0);
+        final SoundCommand voice65 = new SoundCommand(
+                SoundCommandQueue.CMD_SOUND, 0, anvilHash, 2065L, 0,
+                0f, 0f, 0f, 1f, 1f, false, true, false, false);
+        final SoundCommand voice66 = new SoundCommand(
+                SoundCommandQueue.CMD_SOUND, 0, anvilHash, 2066L, 0,
+                0f, 0f, 0f, 1f, 1f, false, true, false, false);
+        final SoundCommand stopEldest = new SoundCommand(
+                SoundCommandQueue.CMD_SOUND, 0, anvilHash, 1001L, 0,
+                0f, 0f, 0f, 1f, 1f, false, false, false, true);
+        final AtomicReference<DispatchResult> nestedEvictRes = new AtomicReference<DispatchResult>();
+        FakeMc21.onStop = new Runnable() {
+            @Override
+            public void run() {
+                FakeMc21.onStop = null;
+                nestedEvictRes.set(dEvict.dispatch(voice66));
+                throw new IllegalStateException("evicted stop failed after nested play");
+            }
+        };
+        try {
+            check(dEvict.dispatch(voice65) == DispatchResult.FAILED, "outer eviction PLAY 2065 fails when stop throws");
+        } finally {
+            FakeMc21.onStop = null;
+        }
+        check(nestedEvictRes.get() == DispatchResult.DISPATCHED, "nested PLAY 2066 claimed evicted slot");
+        eq(FakeMc21.stopped.size(), 0, "eldest handle not stopped when hook threw");
+        check(dEvict.dispatch(stopEldest) == DispatchResult.DISPATCHED, "retry STOP 1001 succeeds for displaced evicted handle");
+        eq(FakeMc21.stopped.size(), 1, "retry STOP 1001 stopped displaced evicted handle");
+        check(FakeMc21.stopped.get(0) == eldestHandle, "retry STOP 1001 targeted original eldest handle");
+        dEvict.shutdown();
+        eq(FakeMc21.stopped.size(), SoundCommandQueue.MAX_TRACKED_MC_VOICES + 1, "shutdown stopped all remaining 64 voices");
     }
 
     private static void eqd(double actual, double expected, String msg) {

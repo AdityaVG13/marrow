@@ -2176,3 +2176,209 @@ test "ember_v2_setblock_interact_lazy_registers_forge_and_pedestal" {
         assert v2t_budget_on_world_render_idle() == 0u32
     }
 }
+
+test "ember_v2_forge_relocation_preserves_buffered_ports" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer {
+        provide { marrow.SimHostV2(sim) } { on_shutdown() }
+        marrow.sim_close(move sim)
+    }
+    let _: ai.EntityId = marrow.sim_add_player(sim, 3u32, 0i32, marrow.Vec3d { x: 10.0f64, y: 65.0f64, z: 10.0f64 })
+
+    let ev_a: marrow.EventContext = marrow.event_context_empty()
+    ev_a.hook_id = 22u16
+    ev_a.player_id = 3u32
+    ev_a.dim = 0i32
+    ev_a.x = 10i32
+    ev_a.y = 65i32
+    ev_a.z = 10i32
+    ev_a.block_hash = forge_id()
+    let ev_b: marrow.EventContext = ev_a
+    ev_b.x = 24i32
+
+    let k_a_up: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 10i32, 65i32, 10i32, mesh.FACE_UP, marrow.PORT_DOMAIN_ITEM)
+    let k_a_dn: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 10i32, 65i32, 10i32, mesh.FACE_DOWN, marrow.PORT_DOMAIN_ITEM)
+    let k_a_fe: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 10i32, 65i32, 10i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_ENERGY)
+    let k_a_fl: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 10i32, 65i32, 10i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_FLUID)
+
+    // Open forge A, insert 1 ore into its UP port, and interact with /setblock forge B before ticking.
+    marrow.sim_set_event_context(sim, ev_a)
+    provide { marrow.SimHostV2(sim) } {
+        assert on_block_interact_v2()
+        assert marrow.WorldWrite.port_insert(0i32, 10i32, 65i32, 10i32, mesh.FACE_UP, marrow.PORT_DOMAIN_ITEM, emberite_ore_id(), 0u32, 1i64, false) == 1i64
+    }
+    let screens_before: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 {
+        s.screens.len()
+    })
+    marrow.sim_set_event_context(sim, ev_b)
+    provide { marrow.SimHostV2(sim) } {
+        assert !on_block_interact_v2()
+        let snap: EmberLiveSnapshot = live_state_snapshot()
+        assert snap.forge_placed && snap.forge_x == 10i32 && snap.interactions == 1u64
+    }
+    let screens_after: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 {
+        s.screens.len()
+    })
+    assert screens_after == screens_before
+    assert v2t_forge_ports_present(sim, 0i32, 24i32, 65i32, 10i32, false)
+    let .Some(up_v) = marrow.sim_port_get(sim, k_a_up) else { assert false; return }
+    assert up_v.amount == 1i64 && up_v.resource_hash == emberite_ore_id()
+
+    // Block place at B is also rejected while A has buffered resources.
+    let ev_bp: marrow.EventContext = ev_b
+    ev_bp.hook_id = 20u16
+    marrow.sim_set_event_context(sim, ev_bp)
+    provide { marrow.SimHostV2(sim) } {
+        assert !on_block_place_v2()
+        assert live_state_snapshot().forge_x == 10i32 && live_state_snapshot().blocks_placed == 0u64
+    }
+
+    // Duplicate block place at A preserves buffered ore without resetting port amount.
+    let ev_ap: marrow.EventContext = ev_a
+    ev_ap.hook_id = 20u16
+    marrow.sim_set_event_context(sim, ev_ap)
+    provide { marrow.SimHostV2(sim) } {
+        assert on_block_place_v2()
+    }
+    let .Some(up_same) = marrow.sim_port_get(sim, k_a_up) else { assert false; return }
+    assert up_same.amount == 1i64
+
+    // Server tick pulls the ore into forge inventory; relocation to B now succeeds cleanly.
+    provide { marrow.SimHostV2(sim) } {
+        let _: u64 = on_server_tick_v2()
+        assert live_state_snapshot().forge_input_count == 1i64
+    }
+    let .Some(up_empty) = marrow.sim_port_get(sim, k_a_up) else { assert false; return }
+    assert up_empty.amount == 0i64
+
+    // Energy, fluid, DOWN ingot, and arbitrary foreign item/meta all block relocation until drained.
+    provide { marrow.SimHostV2(sim) } {
+        assert marrow.WorldWrite.port_insert(0i32, 10i32, 65i32, 10i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_ENERGY, ember_energy_port_hash(), 0u32, 200i64, false) == 200i64
+    }
+    marrow.sim_set_event_context(sim, ev_b)
+    provide { marrow.SimHostV2(sim) } { assert !on_block_interact_v2() }
+    provide { marrow.SimHostV2(sim) } {
+        assert marrow.WorldWrite.port_extract(0i32, 10i32, 65i32, 10i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_ENERGY, ember_energy_port_hash(), 0u32, 200i64, false) == 200i64
+        assert marrow.WorldWrite.port_insert(0i32, 10i32, 65i32, 10i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_FLUID, ember_fluid_port_hash(), 0u32, 100i64, false) == 100i64
+    }
+    provide { marrow.SimHostV2(sim) } { assert !on_block_interact_v2() }
+    provide { marrow.SimHostV2(sim) } {
+        assert marrow.WorldWrite.port_extract(0i32, 10i32, 65i32, 10i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_FLUID, ember_fluid_port_hash(), 0u32, 100i64, false) == 100i64
+        assert marrow.WorldWrite.port_insert(0i32, 10i32, 65i32, 10i32, mesh.FACE_DOWN, marrow.PORT_DOMAIN_ITEM, 0xCAFE_BABEu64, 7u32, 3i64, false) == 3i64
+    }
+    provide { marrow.SimHostV2(sim) } { assert !on_block_interact_v2() }
+    let .Some(dn_v) = marrow.sim_port_get(sim, k_a_dn) else { assert false; return }
+    let .Some(fe_v) = marrow.sim_port_get(sim, k_a_fe) else { assert false; return }
+    let .Some(fl_v) = marrow.sim_port_get(sim, k_a_fl) else { assert false; return }
+    assert dn_v.amount == 3i64 && fe_v.amount == 0i64 && fl_v.amount == 0i64
+
+    provide { marrow.SimHostV2(sim) } {
+        assert marrow.WorldWrite.port_extract(0i32, 10i32, 65i32, 10i32, mesh.FACE_DOWN, marrow.PORT_DOMAIN_ITEM, 0xCAFE_BABEu64, 7u32, 3i64, false) == 3i64
+        assert on_block_interact_v2()
+        let snap: EmberLiveSnapshot = live_state_snapshot()
+        assert snap.forge_placed && snap.forge_x == 24i32 && snap.forge_input_count == 1i64 && snap.forge_screen_open
+    }
+    assert v2t_forge_ports_present(sim, 0i32, 10i32, 65i32, 10i32, false)
+    assert v2t_forge_ports_present(sim, 0i32, 24i32, 65i32, 10i32, true)
+}
+
+test "ember_v2_failed_open_screen_leaves_progress_and_ingots_untouched" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer {
+        provide { marrow.SimHostV2(sim) } { on_shutdown() }
+        marrow.sim_close(move sim)
+    }
+    let _: ai.EntityId = marrow.sim_add_player(sim, 3u32, 0i32, marrow.Vec3d { x: 6.0f64, y: 64.0f64, z: 6.0f64 })
+
+    let ev_place: marrow.EventContext = marrow.event_context_empty()
+    ev_place.hook_id = 20u16
+    ev_place.player_id = 3u32
+    ev_place.dim = 0i32
+    ev_place.x = 6i32
+    ev_place.y = 64i32
+    ev_place.z = 6i32
+    ev_place.block_hash = forge_id()
+    marrow.sim_set_event_context(sim, ev_place)
+
+    // Start smelting at A and advance 30 ticks (total 80).
+    provide { marrow.SimHostV2(sim) } {
+        on_init_v2()
+        assert on_block_place_v2()
+        assert marrow.WorldWrite.port_insert(0i32, 6i32, 64i32, 6i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_ENERGY, ember_energy_port_hash(), 0u32, FORGE_SMELT_ENERGY, false) == FORGE_SMELT_ENERGY
+        assert marrow.WorldWrite.port_insert(0i32, 6i32, 64i32, 6i32, mesh.FACE_UP, marrow.PORT_DOMAIN_ITEM, emberite_ore_id(), 0u32, 1i64, false) == 1i64
+        let t: u32 = 0u32
+        while t < 30u32 {
+            let _: u64 = on_server_tick_v2()
+            t += 1u32
+        }
+        let snap: EmberLiveSnapshot = live_state_snapshot()
+        assert snap.forge_progress == 30u32 && snap.forge_total_ticks == FORGE_SMELT_TICKS
+    }
+
+    // Lower ember.forge_smelt_ticks below current progress and interact with forge B as unknown player.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.insert(EMBER_FORGE_SMELT_TICKS_CFG_KEY.clone(), "5")
+    })
+    let ev_b_bad: marrow.EventContext = ev_place
+    ev_b_bad.hook_id = 22u16
+    ev_b_bad.x = 18i32
+    ev_b_bad.player_id = 999u32
+    marrow.sim_set_event_context(sim, ev_b_bad)
+    provide { marrow.SimHostV2(sim) } {
+        assert !on_block_interact_v2()
+        let snap: EmberLiveSnapshot = live_state_snapshot()
+        assert snap.forge_x == 6i32
+            && snap.forge_progress == 30u32
+            && snap.forge_total_ticks == FORGE_SMELT_TICKS
+            && snap.interactions == 0u64
+    }
+
+    // Buffer an output ingot on A's DOWN port; failed open at A must neither clamp progress nor extract it.
+    let k_a_dn: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 6i32, 64i32, 6i32, mesh.FACE_DOWN, marrow.PORT_DOMAIN_ITEM)
+    provide { marrow.SimHostV2(sim) } {
+        assert marrow.WorldWrite.port_insert(0i32, 6i32, 64i32, 6i32, mesh.FACE_DOWN, marrow.PORT_DOMAIN_ITEM, ingot_id(), 0u32, 2i64, false) == 2i64
+    }
+    let ev_a_bad: marrow.EventContext = ev_place
+    ev_a_bad.hook_id = 22u16
+    ev_a_bad.player_id = 999u32
+    marrow.sim_set_event_context(sim, ev_a_bad)
+    provide { marrow.SimHostV2(sim) } {
+        assert !on_block_interact_v2()
+        let snap: EmberLiveSnapshot = live_state_snapshot()
+        assert snap.forge_progress == 30u32
+            && snap.forge_total_ticks == FORGE_SMELT_TICKS
+            && snap.forge_output_count == 0i64
+            && !snap.forge_screen_open
+    }
+    let .Some(dn_kept) = marrow.sim_port_get(sim, k_a_dn) else { assert false; return }
+    assert dn_kept.amount == 2i64 && dn_kept.resource_hash == ingot_id()
+
+    // Restoring the setting before another tick preserves all 30 ticks of progress; valid open reclaims ingots.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.remove(EMBER_FORGE_SMELT_TICKS_CFG_KEY)
+    })
+    let ev_a_ok: marrow.EventContext = ev_place
+    ev_a_ok.hook_id = 22u16
+    ev_a_ok.player_id = 3u32
+    marrow.sim_set_event_context(sim, ev_a_ok)
+    provide { marrow.SimHostV2(sim) } {
+        assert on_block_interact_v2()
+        let snap: EmberLiveSnapshot = live_state_snapshot()
+        assert snap.forge_screen_open
+            && snap.forge_progress == 30u32
+            && snap.forge_total_ticks == FORGE_SMELT_TICKS
+            && snap.forge_output_count == 2i64
+            && snap.interactions == 1u64
+        let h: u64 = marrow.Core.state_handle_get()
+        match std.hot.try_box_claim<EmberLiveBox>(h) {
+            .Claimed { value } => {
+                let out_slot: storage.SlotStack = storage.ContainerSession.get_slot(value.state.screen.session, FORGE_GUI_SLOT_OUTPUT)
+                assert out_slot.item_hash == ingot_key().bits && out_slot.count == 2i32
+                let _: Option<EmberLiveBox> = std.hot.try_box_put<EmberLiveBox>(h, move value)
+            }
+            _ => assert false,
+        }
+    }
+    let .Some(dn_reclaimed) = marrow.sim_port_get(sim, k_a_dn) else { assert false; return }
+    assert dn_reclaimed.amount == 0i64
+}

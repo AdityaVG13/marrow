@@ -1829,6 +1829,19 @@ public final class SoundCommandQueue {
                 new LinkedHashMap<Long, Object>(64, 0.75f, true);
         private final IdentityHashMap<Object, Boolean> stoppingMcVoices =
                 new IdentityHashMap<Object, Boolean>(8);
+        private final IdentityHashMap<Object, Long> failedStopMcVoices =
+                new IdentityHashMap<Object, Long>(8);
+
+        private static final class PendingStop {
+            final Object handle;
+            final Long key;
+            boolean stopped;
+
+            PendingStop(Object handle, Long key) {
+                this.handle = handle;
+                this.key = key;
+            }
+        }
 
         private volatile SoundIdResolver soundIdResolver;
         private volatile PcmAssetResolver pcmAssetResolver;
@@ -2143,26 +2156,28 @@ public final class SoundCommandQueue {
 
             final Long key = cmd.voiceId != 0L ? Long.valueOf(cmd.voiceId) : null;
             Object previous = null;
-            Object previousToStop = null;
             Long evictedKey = null;
             Object evicted = null;
-            Object evictedToStop = null;
-            boolean previousStopped = false;
-            boolean evictedStopped = false;
+            List<PendingStop> pendingStops = null;
             boolean instanceTracked = false;
             if (key != null) {
                 synchronized (mcVoiceLock) {
                     if (shutdown) {
                         return DispatchResult.FAILED;
                     }
+                    pendingStops = new ArrayList<PendingStop>(4);
+                    collectFailedStopsLocked(key, pendingStops);
                     Object current = trackedMcVoices.get(key);
                     if (current != null) {
                         previous = current;
                         if (stoppingMcVoices.put(current, Boolean.TRUE) == null) {
-                            previousToStop = current;
+                            pendingStops.add(new PendingStop(current, key));
                         }
                     }
                     int remaining = trackedMcVoices.size() - (previous != null ? 1 : 0);
+                    if (remaining + failedStopMcVoices.size() >= MAX_TRACKED_MC_VOICES) {
+                        collectFailedStopsLocked(null, pendingStops);
+                    }
                     if (remaining >= MAX_TRACKED_MC_VOICES) {
                         Iterator<Map.Entry<Long, Object>> it = trackedMcVoices.entrySet().iterator();
                         while (it.hasNext()) {
@@ -2171,15 +2186,20 @@ public final class SoundCommandQueue {
                                 evictedKey = entry.getKey();
                                 evicted = entry.getValue();
                                 if (evicted != null && stoppingMcVoices.put(evicted, Boolean.TRUE) == null) {
-                                    evictedToStop = evicted;
+                                    pendingStops.add(new PendingStop(evicted, evictedKey));
                                 }
                                 break;
                             }
                         }
                     }
-                    if (previousToStop == null && evictedToStop == null) {
+                    if (pendingStops.isEmpty()) {
+                        if (failedStopMcVoices.size() >= MAX_TRACKED_MC_VOICES
+                                || (evicted != null && remaining + failedStopMcVoices.size() > MAX_TRACKED_MC_VOICES)) {
+                            return DispatchResult.FAILED;
+                        }
                         // Any prior or evicted handle is already stopping; skip a second stopInstance
-                        // and swap the tracked slot atomically under mcVoiceLock.
+                        // and swap the tracked slot atomically under mcVoiceLock. If the in-flight stop
+                        // later fails, finishStopLocked retains the displaced handle in failedStopMcVoices.
                         if (previous != null && trackedMcVoices.get(key) == previous) {
                             trackedMcVoices.remove(key);
                         }
@@ -2197,39 +2217,36 @@ public final class SoundCommandQueue {
             try {
                 // Keep prior and evicted mappings tracked until stopInstance succeeds so a
                 // failed stop never orphans a still-playing voice.
-                if (previousToStop != null) {
-                    mcBackend.stopInstance(soundManager, previousToStop);
-                    previousStopped = true;
-                }
-                if (evictedToStop != null) {
-                    mcBackend.stopInstance(soundManager, evictedToStop);
-                    evictedStopped = true;
+                if (pendingStops != null) {
+                    for (int i = 0; i < pendingStops.size(); i++) {
+                        PendingStop ps = pendingStops.get(i);
+                        mcBackend.stopInstance(soundManager, ps.handle);
+                        ps.stopped = true;
+                    }
                 }
                 if (key != null && !instanceTracked) {
                     synchronized (mcVoiceLock) {
-                        if (previousToStop != null) {
-                            stoppingMcVoices.remove(previousToStop);
-                            if (previousStopped && trackedMcVoices.get(key) == previousToStop) {
-                                trackedMcVoices.remove(key);
-                            }
-                            previousToStop = null;
-                        }
-                        if (evictedToStop != null) {
-                            stoppingMcVoices.remove(evictedToStop);
-                            if (evictedStopped && evictedKey != null && trackedMcVoices.get(evictedKey) == evictedToStop) {
-                                trackedMcVoices.remove(evictedKey);
-                            }
-                            evictedToStop = null;
-                        }
-                        if (shutdown) {
+                        finishStopsLocked(pendingStops);
+                        pendingStops.clear();
+                        if (shutdown || hasFailedStopForKeyLocked(key)) {
                             return DispatchResult.FAILED;
+                        }
+                        if (previous != null && trackedMcVoices.get(key) == previous
+                                && stoppingMcVoices.containsKey(previous)
+                                && failedStopMcVoices.size() < MAX_TRACKED_MC_VOICES) {
+                            trackedMcVoices.remove(key);
+                        }
+                        if (evicted != null && evictedKey != null && trackedMcVoices.get(evictedKey) == evicted
+                                && stoppingMcVoices.containsKey(evicted)
+                                && trackedMcVoices.size() + failedStopMcVoices.size() <= MAX_TRACKED_MC_VOICES) {
+                            trackedMcVoices.remove(evictedKey);
                         }
                         if (trackedMcVoices.containsKey(key)) {
                             // A newer voice replaced this key while stopping the prior handle; do not overwrite it.
                             return DispatchResult.FAILED;
                         }
-                        if (trackedMcVoices.size() >= MAX_TRACKED_MC_VOICES) {
-                            // Another dispatch consumed the freed slot while stopping the prior or evicted handle.
+                        if (trackedMcVoices.size() + failedStopMcVoices.size() >= MAX_TRACKED_MC_VOICES) {
+                            // Another dispatch consumed the freed slot or another stop failed while stopping.
                             return DispatchResult.FAILED;
                         }
                         trackedMcVoices.put(key, instance);
@@ -2240,19 +2257,9 @@ public final class SoundCommandQueue {
             } catch (Throwable t) {
                 if (key != null) {
                     synchronized (mcVoiceLock) {
-                        if (previousToStop != null) {
-                            stoppingMcVoices.remove(previousToStop);
-                            if (previousStopped && trackedMcVoices.get(key) == previousToStop) {
-                                trackedMcVoices.remove(key);
-                            }
-                            previousToStop = null;
-                        }
-                        if (evictedToStop != null) {
-                            stoppingMcVoices.remove(evictedToStop);
-                            if (evictedStopped && evictedKey != null && trackedMcVoices.get(evictedKey) == evictedToStop) {
-                                trackedMcVoices.remove(evictedKey);
-                            }
-                            evictedToStop = null;
+                        if (pendingStops != null && !pendingStops.isEmpty()) {
+                            finishStopsLocked(pendingStops);
+                            pendingStops.clear();
                         }
                         if (instanceTracked && trackedMcVoices.get(key) == instance) {
                             trackedMcVoices.remove(key);
@@ -2409,81 +2416,153 @@ public final class SoundCommandQueue {
             return pack.getRaw(resolvedId);
         }
 
+        private void collectFailedStopsLocked(Long filterKey, List<PendingStop> out) {
+            if (failedStopMcVoices.isEmpty()) {
+                return;
+            }
+            for (Map.Entry<Object, Long> entry : failedStopMcVoices.entrySet()) {
+                Object handle = entry.getKey();
+                Long handleKey = entry.getValue();
+                if (filterKey != null && !filterKey.equals(handleKey)) {
+                    continue;
+                }
+                if (handle != null && stoppingMcVoices.put(handle, Boolean.TRUE) == null) {
+                    out.add(new PendingStop(handle, handleKey));
+                }
+            }
+        }
+
+        private boolean hasFailedStopForKeyLocked(Long key) {
+            if (failedStopMcVoices.isEmpty() || key == null) {
+                return false;
+            }
+            for (Long handleKey : failedStopMcVoices.values()) {
+                if (key.equals(handleKey)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private void finishStopLocked(Object handle, Long key, boolean stopped) {
+            stoppingMcVoices.remove(handle);
+            if (stopped) {
+                failedStopMcVoices.remove(handle);
+                if (key != null && trackedMcVoices.get(key) == handle) {
+                    trackedMcVoices.remove(key);
+                }
+            } else if (key == null || trackedMcVoices.get(key) != handle) {
+                failedStopMcVoices.put(handle, key != null ? key : Long.valueOf(0L));
+            }
+        }
+
+        private void finishStopsLocked(List<PendingStop> stops) {
+            if (stops == null) {
+                return;
+            }
+            for (int i = 0; i < stops.size(); i++) {
+                PendingStop ps = stops.get(i);
+                finishStopLocked(ps.handle, ps.key, ps.stopped);
+            }
+        }
+
+        private void finishStops(List<PendingStop> stops) {
+            if (stops == null || stops.isEmpty()) {
+                return;
+            }
+            synchronized (mcVoiceLock) {
+                finishStopsLocked(stops);
+            }
+        }
+
+        private void stopAllCollected(Object soundManager, List<PendingStop> toStop, boolean callStopAll) throws Throwable {
+            Throwable firstError = null;
+            try {
+                if (callStopAll) {
+                    mcBackend.stopAll(soundManager);
+                }
+                for (int i = 0; i < toStop.size(); i++) {
+                    PendingStop ps = toStop.get(i);
+                    try {
+                        mcBackend.stopInstance(soundManager, ps.handle);
+                        ps.stopped = true;
+                    } catch (Throwable t) {
+                        if (t instanceof VirtualMachineError) {
+                            throw (VirtualMachineError) t;
+                        }
+                        if (firstError == null) {
+                            firstError = t;
+                        } else if (firstError != t) {
+                            firstError.addSuppressed(t);
+                        }
+                    }
+                }
+            } finally {
+                finishStops(toStop);
+            }
+            if (firstError != null) {
+                throw firstError;
+            }
+        }
+
         private void stopMinecraftVoices(Object soundManager, long voiceId) throws Throwable {
             if (voiceId == 0L) {
-                List<Object> snapshot = new ArrayList<Object>();
+                List<PendingStop> snapshot = new ArrayList<PendingStop>();
                 synchronized (mcVoiceLock) {
-                    for (Object candidate : trackedMcVoices.values()) {
+                    collectFailedStopsLocked(null, snapshot);
+                    for (Map.Entry<Long, Object> entry : trackedMcVoices.entrySet()) {
+                        Object candidate = entry.getValue();
                         if (candidate != null && stoppingMcVoices.put(candidate, Boolean.TRUE) == null) {
-                            snapshot.add(candidate);
+                            snapshot.add(new PendingStop(candidate, entry.getKey()));
                         }
                     }
                     trackedMcVoices.clear();
                 }
-                try {
-                    mcBackend.stopAll(soundManager);
-                    for (int i = 0; i < snapshot.size(); i++) {
-                        mcBackend.stopInstance(soundManager, snapshot.get(i));
-                    }
-                } finally {
-                    if (!snapshot.isEmpty()) {
-                        synchronized (mcVoiceLock) {
-                            for (int i = 0; i < snapshot.size(); i++) {
-                                stoppingMcVoices.remove(snapshot.get(i));
-                            }
-                        }
-                    }
-                }
+                stopAllCollected(soundManager, snapshot, true);
                 return;
             }
             final Long key = Long.valueOf(voiceId);
-            final Object instance;
+            final List<PendingStop> toStop = new ArrayList<PendingStop>(2);
             synchronized (mcVoiceLock) {
+                collectFailedStopsLocked(key, toStop);
                 Object candidate = trackedMcVoices.get(key);
                 if (candidate != null && stoppingMcVoices.put(candidate, Boolean.TRUE) == null) {
-                    instance = candidate;
-                } else {
-                    instance = null;
+                    toStop.add(new PendingStop(candidate, key));
                 }
             }
-            if (instance != null) {
-                boolean stopped = false;
-                try {
-                    mcBackend.stopInstance(soundManager, instance);
-                    stopped = true;
-                } finally {
-                    synchronized (mcVoiceLock) {
-                        stoppingMcVoices.remove(instance);
-                        if (stopped && trackedMcVoices.get(key) == instance) {
-                            trackedMcVoices.remove(key);
-                        }
-                    }
-                }
+            if (!toStop.isEmpty()) {
+                stopAllCollected(soundManager, toStop, false);
             }
         }
 
         @Override
         public void shutdown() {
-            if (shutdown) {
-                return;
-            }
-            shutdown = true;
-            List<Object> snapshot = new ArrayList<Object>();
+            final boolean alreadyShutdown;
+            List<PendingStop> snapshot = new ArrayList<PendingStop>();
             synchronized (mcVoiceLock) {
-                for (Object candidate : trackedMcVoices.values()) {
+                alreadyShutdown = this.shutdown;
+                this.shutdown = true;
+                collectFailedStopsLocked(null, snapshot);
+                for (Map.Entry<Long, Object> entry : trackedMcVoices.entrySet()) {
+                    Object candidate = entry.getValue();
                     if (candidate != null && stoppingMcVoices.put(candidate, Boolean.TRUE) == null) {
-                        snapshot.add(candidate);
+                        snapshot.add(new PendingStop(candidate, entry.getKey()));
                     }
                 }
                 trackedMcVoices.clear();
+            }
+            if (alreadyShutdown && snapshot.isEmpty()) {
+                return;
             }
             try {
                 if (mcBackend != null && !snapshot.isEmpty()) {
                     Object soundManager = mcBackend.resolveSoundManager(diag);
                     if (soundManager != null) {
                         for (int i = 0; i < snapshot.size(); i++) {
+                            PendingStop ps = snapshot.get(i);
                             try {
-                                mcBackend.stopInstance(soundManager, snapshot.get(i));
+                                mcBackend.stopInstance(soundManager, ps.handle);
+                                ps.stopped = true;
                             } catch (Throwable t) {
                                 if (t instanceof VirtualMachineError) {
                                     throw (VirtualMachineError) t;
@@ -2494,15 +2573,9 @@ public final class SoundCommandQueue {
                     }
                 }
             } finally {
-                if (!snapshot.isEmpty()) {
-                    synchronized (mcVoiceLock) {
-                        for (int i = 0; i < snapshot.size(); i++) {
-                            stoppingMcVoices.remove(snapshot.get(i));
-                        }
-                    }
-                }
+                finishStops(snapshot);
             }
-            if (openAlPool != null) {
+            if (!alreadyShutdown && openAlPool != null) {
                 openAlPool.shutdown();
             }
         }

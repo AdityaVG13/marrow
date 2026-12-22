@@ -1404,6 +1404,22 @@ priv struct CondFrame {
     pub saw_else: bool,
 }
 
+/// Returns `true` when `line[ls..]` starts a recognized `.properties` preprocessor directive.
+priv fn is_prop_directive_at(line: [u8], ls: u64) -> bool {
+    if ls >= line.len() || line[ls] != '#' {
+        return false
+    }
+    let kw: u64 = skip_hspace(line, ls + 1u64, line.len())
+    is_kw_at(line, kw, "if")
+        || is_kw_at(line, kw, "ifdef")
+        || is_kw_at(line, kw, "ifndef")
+        || is_kw_at(line, kw, "elif")
+        || is_kw_at(line, kw, "else")
+        || is_kw_at(line, kw, "endif")
+        || is_kw_at(line, kw, "define")
+        || is_kw_at(line, kw, "undef")
+}
+
 /// Returns `true` when `raw[at..]` equals `kw` and is not immediately followed by an ident char.
 priv fn is_kw_at(raw: [u8], at: u64, kw: str) -> bool {
     let kb: [u8] = kw
@@ -1659,8 +1675,8 @@ pub fn preprocess_properties_conditionals(
     let has_local_env: bool = false
     let buf_a: std.bytes.Bytes = std.bytes.Bytes.new()
     let buf_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let rhs_buf: std.bytes.Bytes = std.bytes.Bytes.new()
     let cont_active: bool = false
-    let cont_expand: bool = false
     let pos: u64 = 0u64
     let line_no: u32 = 1u32
 
@@ -1818,25 +1834,12 @@ pub fn preprocess_properties_conditionals(
 
         if is_dir || !active || line.len() == 0u64 {
             cont_active = false
-            cont_expand = false
         } else if cont_active {
-            if cont_expand && (has_local_env || env.len() > 0u64) {
-                if has_local_env {
-                    expand_prop_rhs_macros_into(line, local_env, mut buf_a, mut buf_b, mut out)
-                } else {
-                    expand_prop_rhs_macros_into(line, env, mut buf_a, mut buf_b, mut out)
-                }
-            } else {
-                out.push_bytes(line)
-            }
+            out.push_bytes(line)
             cont_active = ends_with_odd_backslashes(line)
-            if !cont_active {
-                cont_expand = false
-            }
         } else if ls < line.len() && (line[ls] == '#' || line[ls] == '!') {
             out.push_bytes(line)
             cont_active = false
-            cont_expand = false
         } else {
             let sep: u64 = find_prop_kv_sep(line, ls)
             let should_expand: bool = if sep < line.len() {
@@ -1847,16 +1850,61 @@ pub fn preprocess_properties_conditionals(
             if should_expand && (has_local_env || env.len() > 0u64) {
                 out.push_bytes(line[0u64..sep + 1u64])
                 let rhs: [u8] = line[sep + 1u64..line.len()]
-                if has_local_env {
+                if ends_with_odd_backslashes(rhs) {
+                    rhs_buf.clear()
+                    let cur_seg: [u8] = rhs
+                    let extra_lines: u32 = 0u32
+                    loop {
+                        if ends_with_odd_backslashes(cur_seg) {
+                            if cur_seg.len() > 1u64 {
+                                rhs_buf.push_bytes(cur_seg[0u64..cur_seg.len() - 1u64])
+                            }
+                            if nl >= n {
+                                break
+                            }
+                            let next_pos: u64 = nl + 1u64
+                            let next_nl: u64 = std.bytes.find_byte(raw, next_pos, n, 10u8)
+                            let next_end: u64 = if next_nl > next_pos && raw[next_nl - 1u64] == 13u8 {
+                                next_nl - 1u64
+                            } else {
+                                next_nl
+                            }
+                            let next_line: [u8] = raw[next_pos..next_end]
+                            let next_ls: u64 = skip_hspace(next_line, 0u64, next_line.len())
+                            if is_prop_directive_at(next_line, next_ls) {
+                                break
+                            }
+                            nl = next_nl
+                            extra_lines += 1u32
+                            cur_seg = next_line[next_ls..next_line.len()]
+                        } else {
+                            if cur_seg.len() > 0u64 {
+                                rhs_buf.push_bytes(cur_seg)
+                            }
+                            break
+                        }
+                    }
+                    if has_local_env {
+                        expand_prop_rhs_macros_into(rhs_buf.view_of(), local_env, mut buf_a, mut buf_b, mut out)
+                    } else {
+                        expand_prop_rhs_macros_into(rhs_buf.view_of(), env, mut buf_a, mut buf_b, mut out)
+                    }
+                    let ei: u32 = 0u32
+                    while ei < extra_lines {
+                        out.push_byte(10u8)
+                        line_no += 1u32
+                        ei += 1u32
+                    }
+                } else if has_local_env {
                     expand_prop_rhs_macros_into(rhs, local_env, mut buf_a, mut buf_b, mut out)
                 } else {
                     expand_prop_rhs_macros_into(rhs, env, mut buf_a, mut buf_b, mut out)
                 }
+                cont_active = false
             } else {
                 out.push_bytes(line)
+                cont_active = ends_with_odd_backslashes(line)
             }
-            cont_active = ends_with_odd_backslashes(line)
-            cont_expand = cont_active && should_expand
         }
         if nl < n {
             out.push_byte(10u8)
