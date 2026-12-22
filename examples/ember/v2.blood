@@ -1,0 +1,221 @@
+namespace ember
+
+// Standalone SDK v2 entrypoints for Ember (`caps: [.Machine, .Render, .Hud, .Input, .Gen, .WorldRead, .WorldWrite]`).
+//
+// Depends strictly on SDK-closure packages (`marrow`, `bcfg`) plus `format_rgba_hex`
+// (`std.bytes` only). `on_hud_2d()` is exposed under its canonical 0-arg hook name;
+// `on_init_v2()`, `on_server_tick_v2()`, and `on_client_tick_v2()` carry the `_v2`
+// suffix until `W4-RUNTIME-EVICT-BUILTINS` removes `packages/runtime`'s calls to
+// legacy 1-arg `on_init`, `on_server_tick`, and `on_client_tick`.
+
+/// GLFW key code for `F10` (`299`), matching `input.KEY_F10` without importing `input`.
+pub const KEY_F10_V2: u32 = 299u32
+
+/// `marrow.Save` config key storing the active `/ember color` hex value.
+pub const EMBER_COLOR_CFG_KEY: str = "ember.slash_color"
+
+/// `marrow.Save` config key persisting whether the Ember `F10` panel is pinned open (`"1"`/`"0"`).
+pub const EMBER_HUD_OPEN_CFG_KEY: str = "ember.hud_open"
+
+priv const V2_COL_BG: u32 = 0x100A12E0u32
+priv const V2_COL_BORDER: u32 = 0x3A3F4BFFu32
+priv const V2_COL_TEXT: u32 = 0xF0F2F5FFu32
+priv const V2_COL_MUTED: u32 = 0xA8B0BEFFu32
+
+/// Compact SDK v2 runtime state for the Ember `F10` panel and `/ember color` setting.
+@derive(Copy, Eq)
+pub struct EmberV2State {
+    /// Whether the `F10` Ember panel is currently open.
+    pub hud_open: bool = false
+    /// Whether `KEY_F10_V2` was held during the previous client tick.
+    pub prev_f10: bool = false
+    /// Active Ember Blade slash arc RGBA8 color (`0xRRGGBBAA`).
+    pub slash_rgba: u32 = DEFAULT_SLASH_RGBA
+    /// Monotonic count of ticks processed by `server_tick_v2`.
+    pub server_ticks: u64 = 0u64
+}
+
+/// Creates a fresh `EmberV2State` with default crimson slash color and closed `F10` panel.
+pub fn EmberV2State.new() -> EmberV2State {
+    EmberV2State {}
+}
+
+priv fn v2_style(fill: u32, border: u32) -> marrow.SurfaceStyle {
+    marrow.SurfaceStyle {
+        mode: marrow.SURF_SOLID_RECT
+        rgba0: fill
+        rgba1: border
+        radius_px: 0u8
+        border_half_px: if border != 0u32 { 2u8 } else { 0u8 }
+        uv: (0u16, 0u16, 0u16, 0u16)
+        aux: (0u8, 0u8, 0u8, 0u8)
+        flags: if border != 0u32 { marrow.SURF_FLAG_BORDER } else { 0u8 }
+    }
+}
+
+priv fn v2_is_ws(c: u8) -> bool {
+    c == ' ' || c == '\t'
+}
+
+priv fn v2_skip_ws(b: [u8], start: u64) -> u64 {
+    let pos: u64 = start
+    while pos < b.len() && v2_is_ws(b[pos]) {
+        pos += 1u64
+    }
+    pos
+}
+
+priv fn v2_match_word_icase(b: [u8], pos: u64, word: [u8]) -> bool {
+    if pos + word.len() > b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < word.len() {
+        let ca: u8 = if b[pos + i] >= 'A' && b[pos + i] <= 'Z' { b[pos + i] + 32u8 } else { b[pos + i] }
+        let cb: u8 = word[i]
+        if ca != cb {
+            return false
+        }
+        i += 1u64
+    }
+    pos + word.len() == b.len() || v2_is_ws(b[pos + word.len()])
+}
+
+/// Parses `/ember color <hex>` (or `ember color <hex>`) into a canonical `0xRRGGBBAA`
+/// color using `bcfg.parse_hex_u32_scalar`. Returns `.None` for unrelated commands,
+/// malformed hex literals, or extra trailing tokens.
+pub fn parse_ember_color_command(line: str) -> Option<u32> {
+    let trimmed: str = line.trim()
+    let b: [u8] = trimmed
+    if b.len() == 0u64 {
+        return .None
+    }
+    let pos: u64 = v2_skip_ws(b, if b[0u64] == '/' { 1u64 } else { 0u64 })
+    if !v2_match_word_icase(b, pos, "ember") {
+        return .None
+    }
+    let ember_end: u64 = pos + 5u64
+    let after_ember: u64 = v2_skip_ws(b, ember_end)
+    if after_ember == ember_end || !v2_match_word_icase(b, after_ember, "color") {
+        return .None
+    }
+    let color_end: u64 = after_ember + 5u64
+    let arg_start: u64 = v2_skip_ws(b, color_end)
+    if arg_start == color_end || arg_start >= b.len() {
+        return .None
+    }
+    let arg_end: u64 = arg_start
+    while arg_end < b.len() && !v2_is_ws(b[arg_end]) {
+        arg_end += 1u64
+    }
+    if v2_skip_ws(b, arg_end) != b.len() {
+        return .None
+    }
+    bcfg.parse_hex_u32_scalar(trimmed[arg_start..arg_end])
+}
+
+/// Applies `/ember color <hex>` to `st`, persists it via `marrow.Save.cfg_set`,
+/// marks save state dirty, and logs the update. Returns `true` when applied.
+pub fn apply_ember_color_v2(mut st: EmberV2State, line: str) -> bool needs { marrow.Core, marrow.Save } {
+    let .Some(rgba) = parse_ember_color_command(line) else {
+        return false
+    }
+    st.slash_rgba = rgba
+    let hex: str = format_rgba_hex(rgba)
+    marrow.Save.cfg_set(EMBER_COLOR_CFG_KEY, hex)
+    marrow.Save.mark_dirty()
+    marrow.Core.log(marrow.LogLevel.Info, "ember slash color set to ${hex}")
+    true
+}
+
+/// Loads persisted slash color and HUD open flag from `marrow.Save` into `st`.
+pub fn init_v2(mut st: EmberV2State) needs { marrow.Core, marrow.Save } {
+    let saved_hex: str = marrow.Save.cfg_get(EMBER_COLOR_CFG_KEY, "")
+    if saved_hex.len() > 0u64 {
+        if bcfg.parse_hex_u32_scalar(saved_hex.trim()) is .Some(rgba) {
+            st.slash_rgba = rgba
+        }
+    } else {
+        let legacy_cfg: str = marrow.Save.cfg_get(HOST_CFG_KEY, "")
+        if legacy_cfg.len() > 0u64 {
+            st.slash_rgba = decode_config(legacy_cfg).slash_rgba
+        }
+    }
+    let open_raw: str = marrow.Save.cfg_get(EMBER_HUD_OPEN_CFG_KEY, "0")
+    st.hud_open = open_raw == "1" || open_raw == "true"
+    marrow.Core.log(marrow.LogLevel.Info, "ember v2 initialized")
+}
+
+/// Advances `st.server_ticks` by one fixed tick. Performs zero heap allocations.
+pub fn server_tick_v2(mut st: EmberV2State) needs { marrow.Core } {
+    let _tick: u64 = marrow.Core.tick()
+    st.server_ticks += 1u64
+}
+
+/// Toggles `st.hud_open` on a rising edge of `KEY_F10_V2`. Performs zero heap allocations.
+pub fn client_tick_v2(mut st: EmberV2State) needs { marrow.Core, marrow.Input } {
+    let _tick: u64 = marrow.Core.tick()
+    let f10: bool = marrow.Input.key_down(KEY_F10_V2)
+    if f10 && !st.prev_f10 {
+        st.hud_open = !st.hud_open
+    }
+    st.prev_f10 = f10
+}
+
+/// Renders the sharp top-left Ember status panel via `marrow.UiV2` when `st.hud_open`
+/// is `true`, showing the live slash color swatch, hex code, and tick count.
+pub fn render_hud_v2(st: EmberV2State) needs { marrow.Core, marrow.UiV2 } {
+    if !st.hud_open {
+        return
+    }
+    let host_tick: u64 = marrow.Core.tick()
+    let shown_tick: u64 = if st.server_ticks > 0u64 { st.server_ticks } else { host_tick }
+    let hex: str = format_rgba_hex(st.slash_rgba)
+    let panel_r: marrow.Rect = marrow.rect(8.0f32, 8.0f32, 192.0f32, 62.0f32)
+    marrow.UiV2.surface(panel_r, v2_style(V2_COL_BG, V2_COL_BORDER))
+    marrow.UiV2.glyph_run("ember.title", "Ember", 16.0f32, 14.0f32, 0u8, 1.0f32, V2_COL_TEXT, marrow.GLYPH_FLAG_SHADOW)
+    marrow.UiV2.glyph_run("ember.hint", "F10", 168.0f32, 14.0f32, 0u8, 1.0f32, V2_COL_MUTED, marrow.GLYPH_FLAG_SHADOW)
+    marrow.UiV2.surface(marrow.rect(16.0f32, 30.0f32, 10.0f32, 10.0f32), v2_style(st.slash_rgba, 0x101014FFu32))
+    marrow.UiV2.glyph_run("ember.slash", "Slash ${hex}", 30.0f32, 30.0f32, 0u8, 1.0f32, st.slash_rgba, marrow.GLYPH_FLAG_SHADOW)
+    marrow.UiV2.glyph_run("ember.tick", "Tick ${shown_tick} | /ember color", 16.0f32, 46.0f32, 0u8, 1.0f32, V2_COL_MUTED, marrow.GLYPH_FLAG_SHADOW)
+    marrow.UiV2.r#region("ember.panel", panel_r, true)
+}
+
+/// Standalone 0-argument `.Init` body for SDK v2 (rename to `on_init` once
+/// `packages/runtime` no longer calls legacy `on_init(mut st)`).
+pub fn on_init_v2() needs { marrow.Core, marrow.Save } {
+    let st: EmberV2State = EmberV2State.new()
+    init_v2(mut st)
+}
+
+/// Standalone 0-argument `.ServerTick` body for SDK v2 (rename to `on_server_tick`
+/// once `packages/runtime` no longer calls legacy `on_server_tick(mut st)`).
+pub fn on_server_tick_v2() -> u64 needs { marrow.Core } {
+    marrow.Core.tick()
+}
+
+/// Standalone 0-argument `.ClientTick` body for SDK v2 (rename to `on_client_tick`
+/// once `packages/runtime` no longer calls legacy `on_client_tick(mut st)`).
+pub fn on_client_tick_v2() -> bool needs { marrow.Core, marrow.Input } {
+    let _tick: u64 = marrow.Core.tick()
+    marrow.Input.key_down(KEY_F10_V2)
+}
+
+/// Standalone 0-argument `.Hud2d` entrypoint invoked by fused `.bmod` shims.
+/// Draws the Ember `F10` panel while `KEY_F10_V2` is held or `ember.hud_open` is `"1"`.
+pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.Save } {
+    let open_cfg: str = marrow.Save.cfg_get(EMBER_HUD_OPEN_CFG_KEY, "0")
+    let pinned: bool = open_cfg == "1" || open_cfg == "true"
+    if !pinned && !marrow.Input.key_down(KEY_F10_V2) {
+        return
+    }
+    let st: EmberV2State = EmberV2State.new()
+    st.hud_open = true
+    let saved_hex: str = marrow.Save.cfg_get(EMBER_COLOR_CFG_KEY, "")
+    if saved_hex.len() > 0u64 {
+        if bcfg.parse_hex_u32_scalar(saved_hex.trim()) is .Some(rgba) {
+            st.slash_rgba = rgba
+        }
+    }
+    render_hud_v2(st)
+}

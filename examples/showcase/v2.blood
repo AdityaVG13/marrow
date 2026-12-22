@@ -1,0 +1,224 @@
+namespace showcase
+
+// Standalone SDK v2 live-telemetry entrypoint for UI Showcase
+// (`caps: [.Hud]`, `hooks: [.Hud2d]`).
+//
+// Depends strictly on SDK-closure packages (`marrow`, `theme`) and renders directly
+// through `marrow.UiV2` on the integer pixel grid with `radius_px == 0` (no `ui`,
+// `layout`, `kit_vanilla`, `kit_studio`, or `manifest` dependency).
+
+/// Upper bound of loaded mod slots scanned via `marrow.Core.mod_meta`.
+pub const SHOWCASE_V2_MAX_SLOTS: u32 = 64u32
+
+priv const V2_CAP_HOST_MASK: u64 = 0x0007_0000u64
+priv const V2_COL_BG: u32 = 0x161616E6u32
+priv const V2_COL_BORDER: u32 = 0x3A3F4BFFu32
+priv const V2_COL_WELL_BG: u32 = 0x101218FFu32
+priv const V2_COL_WELL_BORDER: u32 = 0x2D313CFFu32
+priv const V2_COL_TEXT: u32 = 0xFAFAFAFFu32
+priv const V2_COL_SEC: u32 = 0xB4BAC6FFu32
+priv const V2_COL_ACCENT: u32 = 0xDC1F3AFFu32
+priv const V2_COL_WARN: u32 = 0xF2CF76FFu32
+priv const V2_COL_TRAP: u32 = 0xF17471FFu32
+
+/// Live telemetry snapshot sampled directly from `marrow.Core` (`mod_meta` and `dt`).
+@derive(Copy)
+pub struct ShowcaseTelemetrySummary {
+    /// Number of populated mod slots observed across `0..SHOWCASE_V2_MAX_SLOTS`.
+    pub mod_count: u32
+    /// Sum of `last_us` dispatch durations across populated mod slots in microseconds.
+    pub total_us: u64
+    /// Sum of recorded runtime traps across populated mod slots.
+    pub traps: u32
+    /// Number of populated mod slots declaring any privileged host capability bit.
+    pub host_caps: u32
+    /// Current frame duration in milliseconds (`0.0` when `Core.dt()` is non-positive or non-finite).
+    pub frame_ms: f32
+}
+
+priv fn v2_is_populated_mod(info: marrow.ModInfo) -> bool {
+    info.enabled
+        || info.caps_mask != 0u64
+        || info.hooks_mask != 0u64
+        || info.traps != 0u32
+        || info.last_us != 0u32
+}
+
+priv fn v2_snap_px(v: f32) -> f32 {
+    if std.f32.is_finite(v) { std.f32.floor(v + 0.5f32) } else { 0.0f32 }
+}
+
+priv fn v2_style(fill: u32, border: u32) -> marrow.SurfaceStyle {
+    marrow.SurfaceStyle {
+        mode: marrow.SURF_SOLID_RECT
+        rgba0: fill
+        rgba1: border
+        radius_px: 0u8
+        border_half_px: if border != 0u32 { 2u8 } else { 0u8 }
+        uv: (0u16, 0u16, 0u16, 0u16)
+        aux: (0u8, 0u8, 0u8, 0u8)
+        flags: if border != 0u32 { marrow.SURF_FLAG_BORDER } else { 0u8 }
+    }
+}
+
+priv fn v2_fmt_total_us(total_us: u64) -> str {
+    if total_us < 1000u64 {
+        return "${total_us} us"
+    }
+    let hundredths: u64 = (total_us + 5u64) / 10u64
+    let whole: u64 = hundredths / 100u64
+    let frac: u64 = hundredths % 100u64
+    if frac < 10u64 {
+        "${whole}.0${frac} ms"
+    } else {
+        "${whole}.${frac} ms"
+    }
+}
+
+priv fn v2_fmt_ms_tenths(ms: f32) -> str {
+    if !(ms > 0.0f32) || !std.f32.is_finite(ms) {
+        return "--"
+    }
+    let clamped: f32 = if ms > 99999.9f32 { 99999.9f32 } else { ms }
+    let t: u32 = (clamped * 10.0f32 + 0.5f32).to_u32()
+    "${t / 10u32}.${t % 10u32} ms"
+}
+
+/// Samples live mod metadata and frame duration directly from `marrow.Core`.
+/// Performs zero heap allocations and never fabricates timings.
+pub fn sample_core_telemetry_v2() -> ShowcaseTelemetrySummary needs { marrow.Core } {
+    let mod_count: u32 = 0u32
+    let total_us: u64 = 0u64
+    let traps: u32 = 0u32
+    let host_caps: u32 = 0u32
+    let slot: u32 = 0u32
+    while slot < SHOWCASE_V2_MAX_SLOTS {
+        let info: marrow.ModInfo = marrow.Core.mod_meta(slot)
+        if v2_is_populated_mod(info) {
+            mod_count += 1u32
+            total_us += info.last_us.to_u64()
+            traps += info.traps
+            if (info.caps_mask & V2_CAP_HOST_MASK) != 0u64 {
+                host_caps += 1u32
+            }
+        }
+        slot += 1u32
+    }
+    let dt: f32 = marrow.Core.dt()
+    let frame_ms: f32 = if dt > 0.0f32 && std.f32.is_finite(dt) { dt * 1000.0f32 } else { 0.0f32 }
+    ShowcaseTelemetrySummary {
+        mod_count
+        total_us
+        traps
+        host_caps
+        frame_ms
+    }
+}
+
+/// Records the live `marrow.Core.dt()` frame duration into `st` and marks
+/// `st.telemetry_live = true` (without touching `st.live_mods`). Zero heap allocations.
+pub fn sync_core_telemetry_v2(mut st: ShowcaseState) -> ShowcaseTelemetrySummary needs { marrow.Core } {
+    let sum: ShowcaseTelemetrySummary = sample_core_telemetry_v2()
+    if sum.frame_ms > 0.0f32 {
+        record_frame_sample(mut st, sum.frame_ms)
+    }
+    st.telemetry_live = true
+    sum
+}
+
+priv fn v2_draw_sparkline(id: str, samples: [f32], r: marrow.Rect) needs { marrow.UiV2 } {
+    let sr: marrow.Rect = marrow.rect(v2_snap_px(r.x), v2_snap_px(r.y), v2_snap_px(r.w), v2_snap_px(r.h))
+    marrow.UiV2.surface(sr, v2_style(V2_COL_WELL_BG, V2_COL_WELL_BORDER))
+    let ix: f32 = sr.x + 2.0f32
+    let iy: f32 = sr.y + 2.0f32
+    let iw: f32 = if sr.w > 4.0f32 { sr.w - 4.0f32 } else { 0.0f32 }
+    let ih: f32 = if sr.h > 4.0f32 { sr.h - 4.0f32 } else { 0.0f32 }
+    let n: u64 = samples.len()
+    let max_v: f32 = 0.0f32
+    let i: u64 = 0u64
+    while i < n {
+        if samples[i] > max_v && std.f32.is_finite(samples[i]) {
+            max_v = samples[i]
+        }
+        i += 1u64
+    }
+    let iw_px: u64 = if iw > 0.0f32 { iw.to_u64() } else { 0u64 }
+    if max_v > 0.0f32 && iw_px > 0u64 && ih > 0.0f32 && n > 0u64 {
+        let bars: u64 = if n <= iw_px { n } else { iw_px }
+        let bi: u64 = 0u64
+        while bi < bars {
+            let s_idx: u64 = (bi * n) / bars
+            let bx: f32 = ix + ((bi * iw_px) / bars).to_f32()
+            let next_bx: f32 = ix + (((bi + 1u64) * iw_px) / bars).to_f32()
+            let bw: f32 = next_bx - bx
+            if bw > 0.0f32 {
+                let ratio: f32 = samples[s_idx] / (max_v * 1.1f32)
+                let clamped_r: f32 = if ratio < 0.0f32 { 0.0f32 } else if ratio > 1.0f32 { 1.0f32 } else { ratio }
+                let raw_bh: f32 = v2_snap_px(clamped_r * ih)
+                let bh: f32 = if raw_bh < 1.0f32 { 1.0f32 } else if raw_bh > ih { ih } else { raw_bh }
+                marrow.UiV2.surface(marrow.rect(bx, iy + ih - bh, bw, bh), v2_style(V2_COL_ACCENT, 0u32))
+            }
+            bi += 1u64
+        }
+    }
+    marrow.UiV2.r#region(id, sr, false)
+}
+
+/// Renders the sharp Minecraft-native UI Showcase inspector drawer and live
+/// telemetry counters via `marrow.UiV2`. Reports honest `static` / `0 us` until
+/// live telemetry has been sampled.
+pub fn render_hud_v2(mut st: ShowcaseState) needs { marrow.Core, marrow.UiV2 } {
+    if !st.open {
+        return
+    }
+    let sum: ShowcaseTelemetrySummary = if st.telemetry_live {
+        sample_core_telemetry_v2()
+    } else {
+        ShowcaseTelemetrySummary { mod_count: 0u32, total_us: 0u64, traps: 0u32, host_caps: 0u32, frame_ms: 0.0f32 }
+    }
+    let (raw_vw, _raw_vh): (f32, f32) = marrow.UiV2.viewport()
+    let vw: f32 = if raw_vw > 0.0f32 { raw_vw } else { DEFAULT_HUD_W }
+    let dw: f32 = 220.0f32
+    let dx: f32 = v2_snap_px(if vw > dw + 16.0f32 { vw - dw - 8.0f32 } else { 8.0f32 })
+    let dy: f32 = 8.0f32
+    let dh: f32 = 112.0f32
+    let drawer_r: marrow.Rect = marrow.rect(dx, dy, dw, dh)
+    marrow.UiV2.surface(drawer_r, v2_style(V2_COL_BG, V2_COL_BORDER))
+
+    marrow.UiV2.glyph_run("showcase.title", "Marrow Inspector", dx + 8.0f32, dy + 8.0f32, 0u8, 1.0f32, V2_COL_TEXT, marrow.GLYPH_FLAG_SHADOW)
+    let ms_label: str = if st.telemetry_live { v2_fmt_total_us(sum.total_us) } else { "static" }
+    let mods_label: str = "${sum.mod_count} mods | ${ms_label}"
+    marrow.UiV2.glyph_run("showcase.pill.ms", mods_label, dx + 8.0f32, dy + 24.0f32, 0u8, 1.0f32, V2_COL_SEC, marrow.GLYPH_FLAG_SHADOW)
+    let traps_label: str = "${sum.traps} traps | ${sum.host_caps} host"
+    let traps_col: u32 = if sum.traps > 0u32 { V2_COL_TRAP } else if sum.host_caps > 0u32 { V2_COL_WARN } else { V2_COL_SEC }
+    marrow.UiV2.glyph_run("showcase.pill.traps", traps_label, dx + 8.0f32, dy + 38.0f32, 0u8, 1.0f32, traps_col, marrow.GLYPH_FLAG_SHADOW)
+    let frame_label: str = "frame ${v2_fmt_ms_tenths(sum.frame_ms)}"
+    marrow.UiV2.glyph_run("showcase.frame", frame_label, dx + 8.0f32, dy + 52.0f32, 0u8, 1.0f32, V2_COL_SEC, marrow.GLYPH_FLAG_SHADOW)
+
+    let ordered: [f32; 20] = [0.0f32; 20]
+    let cap: u64 = SPARK_CAPACITY.to_u64()
+    let n: u64 = if st.frame_sample_count > SPARK_CAPACITY { cap } else { st.frame_sample_count.to_u64() }
+    let head: u64 = (st.frame_sample_head % SPARK_CAPACITY).to_u64()
+    let start: u64 = (head + cap - n) % cap
+    let written: u64 = 0u64
+    let k: u64 = 0u64
+    while k < n {
+        let v: f32 = st.frame_samples_ms[(start + k) % cap]
+        if v > 0.0f32 && std.f32.is_finite(v) {
+            ordered[written] = v
+            written += 1u64
+        }
+        k += 1u64
+    }
+    v2_draw_sparkline("showcase.spark", ordered[0u64..written], marrow.rect(dx + 8.0f32, dy + 70.0f32, dw - 16.0f32, 32.0f32))
+    marrow.UiV2.r#region("showcase.drawer", drawer_r, true)
+}
+
+/// Standalone 0-argument `.Hud2d` entrypoint invoked by fused `.bmod` shims.
+/// Strictly scoped to `marrow.Core` and `marrow.UiV2` (matching `caps: [.Hud]`).
+/// Samples live mod metadata and `Core.dt()` directly without fabricating timings.
+pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2 } {
+    let st: ShowcaseState = ShowcaseState.new()
+    let _: ShowcaseTelemetrySummary = sync_core_telemetry_v2(mut st)
+    render_hud_v2(mut st)
+}

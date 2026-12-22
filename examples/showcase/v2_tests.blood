@@ -1,0 +1,74 @@
+namespace showcase
+
+@budget(max_heap_allocs: 0)
+priv fn v2t_budget_sample() -> ShowcaseTelemetrySummary needs { marrow.Core } {
+    sample_core_telemetry_v2()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn v2t_budget_sync(mut st: ShowcaseState) -> ShowcaseTelemetrySummary needs { marrow.Core } {
+    sync_core_telemetry_v2(mut st)
+}
+
+priv fn v2t_whole(v: f32) -> bool {
+    std.f32.is_finite(v) && v == std.f32.floor(v)
+}
+
+test "showcase_v2_live_telemetry_zero_alloc_and_honest_static" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    // Unmeasured state renders `static` and zero sparkline bars.
+    let st_unmeas: ShowcaseState = ShowcaseState.new()
+    provide { marrow.SimHostV2(sim) } { render_hud_v2(mut st_unmeas) }
+    let static_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        let i: u64 = 0u64
+        while i < s.tree.len() {
+            if s.tree[i].id == "showcase.pill.ms" && s.tree[i].label == "0 mods | static" { return true }
+            i += 1u64
+        }
+        false
+    })
+    assert static_ok
+
+    // Populate live mods and dt; verify zero-alloc sampling and honest on_hud_2d output.
+    marrow.sim_advance_frame(sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.viewport_w = 640i32
+        s.viewport_h = 360i32
+        s.dt = 0.0125f32
+        s.mods.push(marrow.ModInfo { slot: 0u32, caps_mask: 1u64, hooks_mask: 4u64, traps: 0u32, enabled: true, last_us: 350u32 })
+        s.mods.push(marrow.ModInfo { slot: 1u32, caps_mask: 0x0001_0000u64, hooks_mask: 0u64, traps: 2u32, enabled: false, last_us: 1070u32 })
+    })
+    let st_live: ShowcaseState = ShowcaseState.new()
+    let sum: ShowcaseTelemetrySummary = provide { marrow.SimHostV2(sim) } {
+        let _s0: ShowcaseTelemetrySummary = v2t_budget_sample()
+        v2t_budget_sync(mut st_live)
+    }
+    assert sum.mod_count == 2u32 && sum.total_us == 1420u64 && sum.traps == 2u32 && sum.host_caps == 1u32
+    assert st_live.telemetry_live && st_live.frame_sample_count == 1u32
+
+    provide { marrow.SimHostV2(sim) } { on_hud_2d() }
+    let live_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        let i: u64 = 0u64
+        while i < s.surfaces.len() {
+            let (_l, r, style) = s.surfaces[i]
+            if style.radius_px != 0u8 || !v2t_whole(r.x) || !v2t_whole(r.y) || !v2t_whole(r.w) || !v2t_whole(r.h) {
+                return false
+            }
+            i += 1u64
+        }
+        let saw_ms: bool = false
+        let saw_traps: bool = false
+        let saw_frame: bool = false
+        let ti: u64 = 0u64
+        while ti < s.tree.len() {
+            if s.tree[ti].id == "showcase.pill.ms" && s.tree[ti].label == "2 mods | 1.42 ms" { saw_ms = true }
+            if s.tree[ti].id == "showcase.pill.traps" && s.tree[ti].label == "2 traps | 1 host" { saw_traps = true }
+            if s.tree[ti].id == "showcase.frame" && s.tree[ti].label == "frame 12.5 ms" { saw_frame = true }
+            ti += 1u64
+        }
+        saw_ms && saw_traps && saw_frame && s.surfaces.len() >= 3u64
+    })
+    assert live_ok
+}

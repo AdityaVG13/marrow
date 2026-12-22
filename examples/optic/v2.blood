@@ -1,0 +1,149 @@
+namespace optic
+
+// Standalone SDK v2 entrypoints for Optic (`caps: [.Render, .Input]`, `hooks: [.FrameBegin]`).
+//
+// Depends strictly on SDK-closure packages (`marrow`, `math`, `wire`) and the
+// capability-split `Core`, `Input`, and `GpuV2` services granted by `marrow.blood`.
+// Zero heap allocations on every frame path.
+
+priv const V2_ZOOM_SCROLL_STEP: f32 = 1.18f32
+priv const V2_ZOOM_DAMP_RATE: f32 = 18.0f32
+priv const V2_ZOOM_DEFAULT: f32 = 4.0f32
+priv const V2_ZOOM_MIN: f32 = 1.5f32
+priv const V2_ZOOM_MAX: f32 = 20.0f32
+priv const V2_ZOOM_EPS: f32 = 1.0e-4f32
+priv const V2_FREECAM_SPRINT: f32 = 3.0f32
+priv const V2_PITCH_LIMIT_DEG: f32 = 90.0f32
+
+priv fn v2_axis(pos_key: u32, neg_key: u32) -> f32 needs { marrow.Input } {
+    let p: f32 = if marrow.Input.key_down(pos_key) { 1.0f32 } else { 0.0f32 }
+    let n: f32 = if marrow.Input.key_down(neg_key) { 1.0f32 } else { 0.0f32 }
+    p - n
+}
+
+priv fn v2_scroll_zoom(base_zoom: f32, dy: f32, zmin: f32, zmax: f32) -> f32 {
+    if dy == 0.0f32 || !std.f32.is_finite(dy) {
+        return math.clamp_f32(base_zoom, zmin, zmax)
+    }
+    let scale: f32 = std.f32.pow(V2_ZOOM_SCROLL_STEP, math.clamp_f32(dy, -64.0f32, 64.0f32))
+    math.clamp_f32(base_zoom * scale, zmin, zmax)
+}
+
+/// Returns `wire.OUT_CAMERA_OVERRIDE` when `st` requests either detached freecam
+/// or a non-neutral zoom FOV scale, or `0` on neutral idle frames.
+pub fn camera_out_flags(st: OpticState) -> u32 {
+    let zoomed: bool = std.f32.is_finite(st.zoom_current)
+        && std.f32.abs(st.zoom_current - 1.0f32) > V2_ZOOM_EPS
+    if st.freecam || st.block_player_move || zoomed {
+        wire.OUT_CAMERA_OVERRIDE
+    } else {
+        0u32
+    }
+}
+
+/// Advances stateful optic zoom and detached freecam over SDK v2 services
+/// (`Core`, `Input`, `GpuV2`), returning `wire.OUT_CAMERA_OVERRIDE` whenever
+/// a camera or FOV override is active.
+///
+/// Tracks `KEY_F7` rising edges via `prev_f7` because `marrow.Input` exposes
+/// live key-down state rather than latched edge bits. On freecam exit, calls
+/// `GpuV2.set_camera(false, ...)` once and leaves idle frames untouched so
+/// sibling camera overrides remain intact. Performs zero heap allocations.
+pub fn on_frame_v2(
+    mut st: OpticState,
+    mut prev_f7: bool,
+    anchor_x: f64,
+    anchor_y: f64,
+    anchor_z: f64,
+    yaw: f32,
+    pitch: f32,
+) -> u32 needs { marrow.Core, marrow.Input, marrow.GpuV2 } {
+    let dt: f32 = marrow.Core.dt()
+    let zmin: f32 = if std.f32.is_finite(st.zoom_min) && st.zoom_min > 0.0f32 { st.zoom_min } else { V2_ZOOM_MIN }
+    let zmax: f32 = if std.f32.is_finite(st.zoom_max) && st.zoom_max >= zmin { st.zoom_max } else { V2_ZOOM_MAX }
+
+    let zooming: bool = marrow.Input.key_down(marrow.KEY_C)
+    if zooming {
+        let dy: f32 = marrow.Input.scroll_delta()
+        st.zoom_target = v2_scroll_zoom(st.zoom_target, dy, zmin, zmax)
+    }
+    let goal: f32 = if zooming { math.clamp_f32(st.zoom_target, zmin, zmax) } else { 1.0f32 }
+    st.zoom_current = math.damp_exp(st.zoom_current, goal, V2_ZOOM_DAMP_RATE, dt)
+    let safe_zoom: f32 = if std.f32.is_finite(st.zoom_current) && st.zoom_current > 0.0f32 {
+        st.zoom_current
+    } else {
+        1.0f32
+    }
+    marrow.GpuV2.set_fov(1.0f32 / safe_zoom)
+
+    let was_active: bool = st.freecam || st.block_player_move
+    let f7_down: bool = marrow.Input.key_down(marrow.KEY_F7)
+    let f7_tapped: bool = f7_down && !prev_f7
+    prev_f7 = f7_down
+    if f7_tapped {
+        st.freecam = !st.freecam
+        if st.freecam {
+            st.fc_x = if std.f64.is_finite(anchor_x) { anchor_x } else { 0.0f64 }
+            st.fc_y = if std.f64.is_finite(anchor_y) { anchor_y } else { 0.0f64 }
+            st.fc_z = if std.f64.is_finite(anchor_z) { anchor_z } else { 0.0f64 }
+        }
+    }
+    st.block_player_move = st.freecam
+    if st.freecam {
+        if std.f32.is_finite(yaw) {
+            st.fc_yaw = yaw
+        }
+        if std.f32.is_finite(pitch) {
+            st.fc_pitch = math.clamp_f32(pitch, -V2_PITCH_LIMIT_DEG, V2_PITCH_LIMIT_DEG)
+        }
+        if dt > 0.0f32 && std.f32.is_finite(dt) {
+            let fwd: f32 = v2_axis(marrow.KEY_W, marrow.KEY_S)
+            let right: f32 = v2_axis(marrow.KEY_D, marrow.KEY_A)
+            let up: f32 = v2_axis(marrow.KEY_SPACE, marrow.KEY_LEFT_CONTROL)
+            let h2: f32 = fwd * fwd + right * right
+            if h2 > 1.0f32 {
+                let inv: f32 = 1.0f32 / std.f32.sqrt(h2)
+                fwd *= inv
+                right *= inv
+            }
+            let yaw_rad: f32 = st.fc_yaw * math.DEG_TO_RAD
+            let sy: f32 = std.f32.sin(yaw_rad)
+            let cy: f32 = std.f32.cos(yaw_rad)
+            let mult: f32 = if marrow.Input.key_down(marrow.KEY_LEFT_SHIFT) { V2_FREECAM_SPRINT } else { 1.0f32 }
+            let speed: f32 = if std.f32.is_finite(st.fc_speed) && st.fc_speed >= 0.0f32 { st.fc_speed } else { 0.0f32 }
+            let step: f64 = (speed * mult * dt).to_f64()
+            st.fc_x += (-sy * fwd - cy * right).to_f64() * step
+            st.fc_y += up.to_f64() * step
+            st.fc_z += (cy * fwd - sy * right).to_f64() * step
+        }
+    }
+    if st.freecam || was_active {
+        marrow.GpuV2.set_camera(st.freecam, st.fc_x, st.fc_y, st.fc_z, st.fc_yaw, st.fc_pitch)
+    }
+    camera_out_flags(st)
+}
+
+/// Standalone 0-argument `.FrameBegin` entrypoint invoked by fused `.bmod` shims.
+///
+/// Strictly scoped to `marrow.Core`, `marrow.Input`, and `marrow.GpuV2` (matching
+/// `caps: [.Render, .Input]`). Applies scroll-adjusted zoom while `KEY_C` is held
+/// and raises `wire.OUT_CAMERA_OVERRIDE` whenever zoom or `KEY_F7` freecam override
+/// is active. Performs zero heap allocations.
+pub fn on_frame_begin() -> u32 needs { marrow.Core, marrow.Input, marrow.GpuV2 } {
+    let _dt: f32 = marrow.Core.dt()
+    let zooming: bool = marrow.Input.key_down(marrow.KEY_C)
+    let flags: u32 = 0u32
+    if zooming {
+        let dy: f32 = marrow.Input.scroll_delta()
+        let zoom: f32 = v2_scroll_zoom(V2_ZOOM_DEFAULT, dy, V2_ZOOM_MIN, V2_ZOOM_MAX)
+        marrow.GpuV2.set_fov(1.0f32 / zoom)
+        flags = flags | wire.OUT_CAMERA_OVERRIDE
+    } else {
+        marrow.GpuV2.set_fov(1.0f32)
+    }
+    if marrow.Input.key_down(marrow.KEY_F7) {
+        marrow.GpuV2.set_camera(true, 0.0f64, 0.0f64, 0.0f64, 0.0f32, 0.0f32)
+        flags = flags | wire.OUT_CAMERA_OVERRIDE
+    }
+    flags
+}

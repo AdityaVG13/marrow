@@ -1,0 +1,298 @@
+namespace vitals
+
+// Standalone SDK v2 entrypoints for Vitals (`caps: [.Hud, .Input]`, `hooks: [.ClientTick, .Hud2d]`).
+//
+// Depends strictly on SDK-closure packages (`marrow`, `math`) and renders directly
+// through `marrow.UiV2` on the integer pixel grid with `radius_px == 0` (no `ui.UiContext`).
+
+/// Upper bound of loaded mod slots scanned via `marrow.Core.mod_meta`.
+pub const V2_MAX_MOD_SLOTS: u32 = 64u32
+
+priv const V2_COL_PLATE_BG: u32 = 0x100A12D8u32
+priv const V2_COL_PLATE_BORDER: u32 = 0x3A3F4BFFu32
+priv const V2_COL_WELL_BG: u32 = 0x12141AFFu32
+priv const V2_COL_WELL_BORDER: u32 = 0x2D313CFFu32
+priv const V2_COL_CHIP_BG: u32 = 0x242832FFu32
+priv const V2_COL_CHIP_HOVER: u32 = 0x343A48FFu32
+priv const V2_COL_CHIP_BORDER: u32 = 0x525A6CFFu32
+
+/// Edge-detection state paired with `VitalsState` for `marrow.Input` (key-down only).
+@derive(Copy)
+pub struct VitalsV2Input {
+    /// Whether `KEY_F6` was held during the previous tick.
+    pub prev_f6: bool = false
+    /// Whether the primary mouse button was held during the previous HUD frame.
+    pub prev_mouse_left: bool = false
+}
+
+/// Creates a fresh `VitalsV2Input` with no held keys or buttons.
+pub fn VitalsV2Input.new() -> VitalsV2Input {
+    VitalsV2Input {}
+}
+
+priv fn v2_is_populated_mod(info: marrow.ModInfo) -> bool {
+    info.enabled
+        || info.caps_mask != 0u64
+        || info.hooks_mask != 0u64
+        || info.traps != 0u32
+        || info.last_us != 0u32
+}
+
+priv fn v2_surface_style(fill: u32, border: u32) -> marrow.SurfaceStyle {
+    marrow.SurfaceStyle {
+        mode: marrow.SURF_SOLID_RECT
+        rgba0: fill
+        rgba1: border
+        radius_px: 0u8
+        border_half_px: if border != 0u32 { 2u8 } else { 0u8 }
+        uv: (0u16, 0u16, 0u16, 0u16)
+        aux: (0u8, 0u8, 0u8, 0u8)
+        flags: if border != 0u32 { marrow.SURF_FLAG_BORDER } else { 0u8 }
+    }
+}
+
+priv fn v2_collect_top_mods(mut top_slot: [u32; 4], mut top_us: [u32; 4]) -> (u32, u64) needs { marrow.Core } {
+    let total: u32 = 0u32
+    let top_n: u64 = 0u64
+    let s: u32 = 0u32
+    while s < V2_MAX_MOD_SLOTS {
+        let info: marrow.ModInfo = marrow.Core.mod_meta(s)
+        if v2_is_populated_mod(info) {
+            total += 1u32
+            let us: u32 = info.last_us
+            let pos: u64 = top_n
+            while pos > 0u64 && us > top_us[pos - 1u64] {
+                if pos < 4u64 {
+                    top_slot[pos] = top_slot[pos - 1u64]
+                    top_us[pos] = top_us[pos - 1u64]
+                }
+                pos -= 1u64
+            }
+            if pos < 4u64 {
+                top_slot[pos] = s
+                top_us[pos] = us
+                if top_n < 4u64 {
+                    top_n += 1u64
+                }
+            }
+        }
+        s += 1u32
+    }
+    (total, top_n)
+}
+
+/// Counts active or populated mod slots via `marrow.Core.mod_meta` (`0..V2_MAX_MOD_SLOTS`).
+pub fn count_live_mods_v2() -> u32 needs { marrow.Core } {
+    let count: u32 = 0u32
+    let s: u32 = 0u32
+    while s < V2_MAX_MOD_SLOTS {
+        if v2_is_populated_mod(marrow.Core.mod_meta(s)) {
+            count += 1u32
+        }
+        s += 1u32
+    }
+    count
+}
+
+/// Toggles visibility on `KEY_F6` rising edge and records `marrow.Core.dt()` into `st`.
+/// Performs zero heap allocations.
+pub fn tick_v2(mut st: VitalsState, mut inp: VitalsV2Input) needs { marrow.Core, marrow.Input } {
+    let f6: bool = marrow.Input.key_down(marrow.KEY_F6)
+    if f6 && !inp.prev_f6 {
+        st.visible = !st.visible
+    }
+    inp.prev_f6 = f6
+    record_frame(mut st, marrow.Core.dt())
+}
+
+/// Draws a sharp, integer-snapped, edge-to-edge contiguous sparkline bar plot via `marrow.UiV2`.
+///
+/// Adjacent bars satisfy `next.x == prev.x + prev.w` with zero inter-bar pixel gaps
+/// and `radius_px == 0`. Registers a semantic region named `id`.
+pub fn draw_sparkline_v2(id: str, samples: [f32], r: marrow.Rect, rgba: u32) needs { marrow.UiV2 } {
+    let sw_raw: f32 = snap_px(r.w)
+    let sh_raw: f32 = snap_px(r.h)
+    let sr: marrow.Rect = marrow.rect(
+        snap_px(r.x),
+        snap_px(r.y),
+        if sw_raw > 0.0f32 { sw_raw } else { 0.0f32 },
+        if sh_raw > 0.0f32 { sh_raw } else { 0.0f32 },
+    )
+    marrow.UiV2.surface(sr, v2_surface_style(V2_COL_WELL_BG, V2_COL_WELL_BORDER))
+
+    let inset: f32 = 2.0f32
+    let ix: f32 = sr.x + inset
+    let iy: f32 = sr.y + inset
+    let iw: f32 = if sr.w > inset * 2.0f32 { sr.w - inset * 2.0f32 } else { 0.0f32 }
+    let ih: f32 = if sr.h > inset * 2.0f32 { sr.h - inset * 2.0f32 } else { 0.0f32 }
+    if iw > 0.0f32 && ih >= 6.0f32 {
+        marrow.UiV2.surface(
+            marrow.rect(ix, snap_px(iy + ih * 0.333f32), iw, 1.0f32),
+            v2_surface_style(COL_PLOT_GRID, 0u32),
+        )
+        marrow.UiV2.surface(
+            marrow.rect(ix, snap_px(iy + ih * 0.666f32), iw, 1.0f32),
+            v2_surface_style(COL_PLOT_GRID, 0u32),
+        )
+    }
+
+    let n: u64 = samples.len()
+    let max_v: f32 = 0.0f32
+    let i: u64 = 0u64
+    while i < n {
+        let sv: f32 = samples[i]
+        if sv > max_v && std.f32.is_finite(sv) {
+            max_v = sv
+        }
+        i += 1u64
+    }
+
+    let iw_px: u64 = if iw > 0.0f32 { iw.to_u64() } else { 0u64 }
+    if max_v > 0.0f32 && iw_px > 0u64 && ih > 0.0f32 && n > 0u64 {
+        let scale_max: f32 = max_v * 1.1f32
+        let bars: u64 = if n <= iw_px { n } else { iw_px }
+        let bi: u64 = 0u64
+        while bi < bars {
+            let s_start: u64 = (bi * n) / bars
+            let s_end_raw: u64 = ((bi + 1u64) * n) / bars
+            let s_end: u64 = if s_end_raw > s_start { s_end_raw } else { s_start + 1u64 }
+            let bucket_max: f32 = 0.0f32
+            let si: u64 = s_start
+            while si < s_end && si < n {
+                let raw_v: f32 = samples[si]
+                if raw_v > bucket_max && std.f32.is_finite(raw_v) {
+                    bucket_max = raw_v
+                }
+                si += 1u64
+            }
+            let bx: f32 = ix + ((bi * iw_px) / bars).to_f32()
+            let next_bx: f32 = ix + (((bi + 1u64) * iw_px) / bars).to_f32()
+            let bw: f32 = next_bx - bx
+            if bw > 0.0f32 {
+                let t: f32 = math.clamp_f32(bucket_max / scale_max, 0.0f32, 1.0f32)
+                let raw_bh: f32 = snap_px(t * ih)
+                let bh: f32 = if raw_bh < 1.0f32 { 1.0f32 } else if raw_bh > ih { ih } else { raw_bh }
+                marrow.UiV2.surface(marrow.rect(bx, iy + ih - bh, bw, bh), v2_surface_style(rgba, 0u32))
+            }
+            bi += 1u64
+        }
+    }
+    marrow.UiV2.r#region(id, sr, false)
+}
+
+/// Renders the sharp top-left Jade/F3-style Vitals HUD plate and optional expanded
+/// 120-frame sparkline card through `marrow.UiV2`. Never fabricates timings when
+/// `st.fps_ewma` is unmeasured (`0` or non-finite).
+pub fn render_hud_v2(
+    mut st: VitalsState,
+    mut inp: VitalsV2Input,
+) needs { marrow.Core, marrow.UiV2, marrow.Input } {
+    let mouse_left: bool = (marrow.Input.mouse_buttons() & 1u32) != 0u32
+    let clicked_left: bool = mouse_left && !inp.prev_mouse_left
+    inp.prev_mouse_left = mouse_left
+    if !st.visible {
+        return
+    }
+
+    let top_slot: [u32; 4] = [0u32; 4]
+    let top_us: [u32; 4] = [0u32; 4]
+    let (mods, top_n): (u32, u64) = v2_collect_top_mods(mut top_slot, mut top_us)
+    let has_fps: bool = st.fps_ewma > 0.0f32 && std.f32.is_finite(st.fps_ewma)
+    let ms_avg: f32 = if has_fps { 1000.0f32 / st.fps_ewma } else { 0.0f32 }
+    let unit: str = if mods == 1u32 { "mod" } else { "mods" }
+    let fps_str: str = if has_fps { "${round_u32(st.fps_ewma)} FPS" } else { "-- FPS" }
+    let ms_str: str = if has_fps { "${fmt_tenths(ms_avg)} ms" } else { "-- ms" }
+    let mod_str: str = "${mods} ${unit}"
+    let summary: str = "${fps_str} | ${ms_str} | ${mod_str}"
+    let chip: str = if st.expanded { "[-]" } else { "[+]" }
+
+    let lh: f32 = snap_px(marrow.UiV2.line_height(0u8, 1.0f32))
+    let text_w: f32 = snap_px(marrow.UiV2.measure_text(summary, 0u8, 1.0f32, marrow.GLYPH_FLAG_SHADOW))
+    let chip_w: f32 = snap_px(marrow.UiV2.measure_text(chip, 0u8, 1.0f32, marrow.GLYPH_FLAG_SHADOW) + 6.0f32)
+    let pad_x: f32 = 6.0f32
+    let gap: f32 = 6.0f32
+    let plate_w: f32 = snap_px(pad_x + text_w + gap + chip_w + pad_x)
+    let plate_h: f32 = snap_px(if lh + 8.0f32 >= 18.0f32 { lh + 8.0f32 } else { 18.0f32 })
+    let px: f32 = 8.0f32
+    let py: f32 = 8.0f32
+    let plate_r: marrow.Rect = marrow.rect(px, py, plate_w, plate_h)
+
+    marrow.UiV2.surface(plate_r, v2_surface_style(V2_COL_PLATE_BG, V2_COL_PLATE_BORDER))
+    let ty: f32 = snap_px(py + (plate_h - lh) * 0.5f32)
+    marrow.UiV2.glyph_run("vitals.summary", summary, px + pad_x, ty, 0u8, 1.0f32, if has_fps { fps_color(st) } else { COL_TEXT_SEC }, marrow.GLYPH_FLAG_SHADOW)
+
+    let chip_r: marrow.Rect = marrow.rect(px + pad_x + text_w + gap, py + 2.0f32, chip_w, plate_h - 4.0f32)
+    let chip_hov: bool = marrow.UiV2.hit_test(chip_r)
+    marrow.UiV2.surface(chip_r, v2_surface_style(if chip_hov { V2_COL_CHIP_HOVER } else { V2_COL_CHIP_BG }, V2_COL_CHIP_BORDER))
+    marrow.UiV2.glyph_run("vitals.more", chip, chip_r.x + 3.0f32, ty, 0u8, 1.0f32, COL_TEXT, marrow.GLYPH_FLAG_SHADOW)
+    marrow.UiV2.r#region("vitals.plate", plate_r, true)
+    if chip_hov && clicked_left {
+        st.expanded = !st.expanded
+    }
+    if !st.expanded {
+        return
+    }
+
+    let boot: str = format_boot_us(st.boot_us)
+    let stats_str: str = if st.sample_count > 0u32 {
+        "p95 ${fmt_tenths(st.p95_ms)} ms | 1% ${round_u32(st.p1_low_fps)} fps | boot ${boot}"
+    } else {
+        "p95 -- ms | 1% -- fps | boot ${boot}"
+    }
+    let stats_w: f32 = snap_px(marrow.UiV2.measure_text(stats_str, 0u8, 1.0f32, marrow.GLYPH_FLAG_SHADOW))
+    let card_w: f32 = if plate_w >= stats_w + pad_x * 2.0f32 { plate_w } else { stats_w + pad_x * 2.0f32 }
+    let spark_h: f32 = 28.0f32
+    let row_h: f32 = snap_px(lh + 3.0f32)
+    let card_y: f32 = py + plate_h + 4.0f32
+    let card_h: f32 = snap_px(6.0f32 + spark_h + 6.0f32 + row_h + top_n.to_f32() * row_h + 4.0f32)
+    let card_r: marrow.Rect = marrow.rect(px, card_y, card_w, card_h)
+    marrow.UiV2.surface(card_r, v2_surface_style(V2_COL_PLATE_BG, V2_COL_PLATE_BORDER))
+
+    let ordered: [f32; 120] = [0.0f32; 120]
+    let n: u64 = collect_ordered_samples(st, mut ordered)
+    draw_sparkline_v2("vitals.spark", ordered[0u64..n], marrow.rect(px + pad_x, card_y + 6.0f32, card_w - pad_x * 2.0f32, spark_h), fps_color(st))
+
+    let sy: f32 = card_y + 6.0f32 + spark_h + 6.0f32
+    marrow.UiV2.glyph_run("vitals.stats", stats_str, px + pad_x, sy, 0u8, 1.0f32, COL_TEXT_STATS, marrow.GLYPH_FLAG_SHADOW)
+    let r: u64 = 0u64
+    while r < top_n {
+        let row_txt: str = "slot ${top_slot[r]} | ${top_us[r]} us"
+        marrow.UiV2.glyph_run(
+            "vitals.mod.${r}",
+            row_txt,
+            px + pad_x,
+            sy + row_h + r.to_f32() * row_h,
+            0u8,
+            1.0f32,
+            if r == 0u64 { COL_TEXT } else { COL_TEXT_SEC },
+            marrow.GLYPH_FLAG_SHADOW,
+        )
+        r += 1u64
+    }
+    marrow.UiV2.r#region("vitals.card", card_r, true)
+}
+
+/// Standalone 0-argument `.ClientTick` entrypoint invoked by fused `.bmod` shims.
+/// Reads live timing and `KEY_F6` input with zero heap allocations.
+pub fn on_client_tick() -> u64 needs { marrow.Core, marrow.Input } {
+    let _f6: bool = marrow.Input.key_down(marrow.KEY_F6)
+    let _dt: f32 = marrow.Core.dt()
+    marrow.Core.tick()
+}
+
+/// Standalone 0-argument `.Hud2d` entrypoint invoked by fused `.bmod` shims.
+/// Draws the live FPS, frame-time, and mod-count HUD plate directly from
+/// `marrow.Core.dt()` and `marrow.Core.mod_meta` on the integer pixel grid.
+pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.Input } {
+    if marrow.Input.key_down(marrow.KEY_F6) {
+        return
+    }
+    let st: VitalsState = VitalsState.new()
+    let dt: f32 = marrow.Core.dt()
+    if dt > 0.0f32 && std.f32.is_finite(dt) {
+        let ms: f32 = math.clamp_f32(dt * 1000.0f32, 0.01f32, 10000.0f32)
+        st.fps_ewma = 1000.0f32 / ms
+    }
+    let inp: VitalsV2Input = VitalsV2Input.new()
+    render_hud_v2(mut st, mut inp)
+}

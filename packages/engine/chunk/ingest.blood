@@ -1,0 +1,1048 @@
+namespace chunk
+
+// Canonical 32-byte `ChunkIngestRecord` binary decoder and SPSC `ChunkIngestRing`
+// drain helpers matching Track 5B.1 of `PLAN_VESSEL_AOT_AND_BLOODSTREAM.md` and
+// the 192-byte `wire.DualRingHeader` layout (`head=0`, `tail=64`, `cap=128`,
+// `dropped=136`, circular payload starting at `0xC0`).
+//
+// Pure package (`caps: []`). All steady-state parse, unpack, and ring-drain
+// helpers perform zero heap allocations and fail closed without mutating the
+// caller's `PaddedSection` or advancing `tail` past corrupt records.
+
+/// Fixed byte length of a `ChunkIngestRecord` wire header (`0x20`).
+pub const INGEST_HEADER_BYTES: u64 = 32u64
+
+/// Required alignment in bytes for every `ChunkIngestRecord` and palette payload.
+pub const INGEST_ALIGN_BYTES: u64 = 8u64
+
+/// Sentinel `total_bytes` value (`0xFFFFFFFF`) marking wrap-to-`0xC0` ring padding.
+pub const INGEST_WRAP_MARKER: u32 = 0xFFFF_FFFFu32
+
+/// `op_mode = 0`: uniform single-state section (`bpe = 0`, `palette_len = 1`, `long_count = 0`).
+pub const INGEST_OP_UNIFORM: u8 = 0u8
+
+/// `op_mode = 1`: indirect non-spanning `SimpleBitStorage` paletted section (`bpe = 1..=8`).
+pub const INGEST_OP_INDIRECT_PALETTED: u8 = 1u8
+
+/// `op_mode = 2`: direct non-spanning `SimpleBitStorage` global-state section (`bpe = 9..=16`).
+pub const INGEST_OP_DIRECT_GLOBAL: u8 = 2u8
+
+/// `op_mode = 3`: Minecraft 1.7.10 split layout (`4096 B` LSB + optional `2048 B` MSB + `2048 B` meta).
+pub const INGEST_OP_LEGACY_1710_SPLIT: u8 = 3u8
+
+/// `op_mode = 0xFE`: unload an entire `(dim, sx, sz)` chunk column.
+pub const INGEST_OP_UNLOAD_COLUMN: u8 = 0xFEu8
+
+/// `op_mode = 0xFF`: unload a single `(dim, sx, sy, sz)` chunk section.
+pub const INGEST_OP_UNLOAD_SECTION: u8 = 0xFFu8
+
+/// `flags` bit 0: player-initiated edit routed to immediate meshing priority.
+pub const INGEST_FLAG_PLAYER_EDIT: u16 = 1u16 << 0u16
+
+/// `flags` bit 1: payload includes a `2,048 B` `DataLayer` sky light nibble array.
+pub const INGEST_FLAG_HAS_SKY_ARRAY: u16 = 1u16 << 1u16
+
+/// `flags` bit 2: payload includes a `2,048 B` `DataLayer` block light nibble array.
+pub const INGEST_FLAG_HAS_BLOCK_ARRAY: u16 = 1u16 << 2u16
+
+/// `flags` bit 3: `LEGACY_1710_SPLIT` payload includes the optional `2,048 B` high-nibble MSB array.
+pub const INGEST_FLAG_LEGACY_HAS_MSB: u16 = 1u16 << 3u16
+
+/// Bit shift of the 4-bit uniform sky light fill nibble inside `flags` (bits `4..=7`).
+pub const INGEST_FLAG_SKY_FILL_SHIFT: u16 = 4u16
+
+/// Bit shift of the 4-bit uniform block light fill nibble inside `flags` (bits `8..=11`).
+pub const INGEST_FLAG_BLOCK_FILL_SHIFT: u16 = 8u16
+
+/// Bit mask extracting a 4-bit uniform light fill nibble after shifting.
+pub const INGEST_FLAG_LIGHT_FILL_MASK: u16 = 0x000Fu16
+
+/// `flags` bit 12: payload includes `64 x u32` little-endian quart biome IDs or tint packs (`256 B`).
+pub const INGEST_FLAG_HAS_BIOMES_64: u16 = 1u16 << 12u16
+
+/// Reserved high `flags` bits (`13..=15`) that must be zero in canonical records.
+pub const INGEST_FLAG_RESERVED_MASK: u16 = 0xE000u16
+
+/// Maximum `bpe` accepted for `INGEST_OP_INDIRECT_PALETTED`.
+pub const INGEST_MAX_INDIRECT_BPE: u8 = 8u8
+
+/// Minimum `bpe` accepted for `INGEST_OP_DIRECT_GLOBAL`.
+pub const INGEST_MIN_DIRECT_BPE: u8 = 9u8
+
+/// Maximum `bpe` accepted for `INGEST_OP_DIRECT_GLOBAL`.
+pub const INGEST_MAX_DIRECT_BPE: u8 = 16u8
+
+/// Maximum indirect palette entry count (`256`).
+pub const INGEST_MAX_PALETTE_LEN: u16 = 256u16
+
+/// Maximum `SimpleBitStorage` `u64` word count for `4,096` voxels (`1,024`).
+pub const INGEST_MAX_LONG_COUNT: u16 = 1024u16
+
+/// Byte length of the 1.7.10 block LSB array (`4,096`).
+pub const INGEST_LEGACY_LSB_BYTES: u64 = 4096u64
+
+/// Byte length of the optional 1.7.10 block MSB nibble array (`2,048`).
+pub const INGEST_LEGACY_MSB_BYTES: u64 = 2048u64
+
+/// Byte length of the 1.7.10 block metadata nibble array (`2,048`).
+pub const INGEST_LEGACY_META_BYTES: u64 = 2048u64
+
+/// Byte length of one `16x16x16` `DataLayer` 4-bit light nibble array (`2,048`).
+pub const INGEST_LIGHT_ARRAY_BYTES: u64 = 2048u64
+
+/// Number of `u32` quart biome entries when `INGEST_FLAG_HAS_BIOMES_64` is set (`4x4x4 = 64`).
+pub const INGEST_BIOME_COUNT: u64 = 64u64
+
+/// Byte length of the optional `64 x u32` biome table (`256`).
+pub const INGEST_BIOME_BYTES: u64 = 256u64
+
+/// `DualRingHeader` byte offset of the monotonic producer `head` cursor (`u64 LE`).
+pub const INGEST_RING_OFF_HEAD: u64 = 0u64
+
+/// `DualRingHeader` byte offset of the monotonic consumer `tail` cursor (`u64 LE`).
+pub const INGEST_RING_OFF_TAIL: u64 = 64u64
+
+/// `DualRingHeader` byte offset of the payload ring capacity in bytes (`u64 LE`).
+pub const INGEST_RING_OFF_CAP: u64 = 128u64
+
+/// `DualRingHeader` byte offset of the overflow dropped-record counter (`u64 LE`).
+pub const INGEST_RING_OFF_DROPPED: u64 = 136u64
+
+/// Total byte size of `DualRingHeader` (`0xC0 = 192`). Circular payload starts here.
+pub const INGEST_RING_HEADER_BYTES: u64 = 192u64
+
+priv const ING_SECTION_SIZE: u64 = 16u64
+priv const ING_SECTION_VOL: u64 = 4096u64
+priv const ING_STRIDE_Z: u64 = 18u64
+priv const ING_STRIDE_Y: u64 = 324u64
+priv const ING_INTERIOR_BASE: u64 = 343u64
+priv const ING_WORD_BITS: u64 = 64u64
+priv const ING_LUT_CAP: u64 = 256u64
+priv const ING_UNLOAD_FORBIDDEN_FLAGS: u16 =
+    INGEST_FLAG_HAS_SKY_ARRAY
+    | INGEST_FLAG_HAS_BLOCK_ARRAY
+    | INGEST_FLAG_LEGACY_HAS_MSB
+    | INGEST_FLAG_HAS_BIOMES_64
+
+/// Exact canonical 32-byte little-endian `ChunkIngestRecord` header (`0x00..0x20`).
+@repr(C)
+@derive(Copy, Eq)
+pub struct ChunkIngestRecord {
+    /// Total 8-byte-aligned record byte length including this header (`0x00`).
+    pub total_bytes: u32,
+    /// Operation and voxel-storage mode (`INGEST_OP_*`, `0x04`).
+    pub op_mode: u8,
+    /// Bits per entry (`0`, `1..=8`, or `9..=16`, `0x05`).
+    pub bpe: u8,
+    /// Bitmask of `INGEST_FLAG_*` bits and uniform light fill nibbles (`0x06`).
+    pub flags: u16,
+    /// Dimension identifier (`0` Overworld, `-1` Nether, `1` End, or custom hash, `0x08`).
+    pub dim: i32,
+    /// Section X coordinate (`block_x >> 4`, `0x0C`).
+    pub sx: i32,
+    /// Section Y coordinate (`block_y >> 4`, `0x10`).
+    pub sy: i32,
+    /// Section Z coordinate (`block_z >> 4`, `0x14`).
+    pub sz: i32,
+    /// Palette entry count (`1` for uniform, `1..=2^bpe` for indirect, `0` otherwise, `0x18`).
+    pub palette_len: u16,
+    /// `SimpleBitStorage` `u64` word count (`0..=1024`, `0x1A`).
+    pub long_count: u16,
+    /// Monotonic per-section edit generation counter (`0x1C`).
+    pub generation: u32,
+}
+
+/// Returns `true` when `rec` carries `INGEST_FLAG_PLAYER_EDIT`.
+pub fn ChunkIngestRecord.is_player_edit(rec: ChunkIngestRecord) -> bool {
+    (rec.flags & INGEST_FLAG_PLAYER_EDIT) != 0u16
+}
+
+/// Returns `true` when `rec` carries an inline `2,048 B` sky light nibble array.
+pub fn ChunkIngestRecord.has_sky_array(rec: ChunkIngestRecord) -> bool {
+    (rec.flags & INGEST_FLAG_HAS_SKY_ARRAY) != 0u16
+}
+
+/// Returns `true` when `rec` carries an inline `2,048 B` block light nibble array.
+pub fn ChunkIngestRecord.has_block_array(rec: ChunkIngestRecord) -> bool {
+    (rec.flags & INGEST_FLAG_HAS_BLOCK_ARRAY) != 0u16
+}
+
+/// Returns `true` when `rec` carries the optional 1.7.10 `2,048 B` MSB nibble array.
+pub fn ChunkIngestRecord.has_legacy_msb(rec: ChunkIngestRecord) -> bool {
+    (rec.flags & INGEST_FLAG_LEGACY_HAS_MSB) != 0u16
+}
+
+/// Returns `true` when `rec` carries the optional `64 x u32` quart biome table.
+pub fn ChunkIngestRecord.has_biomes(rec: ChunkIngestRecord) -> bool {
+    (rec.flags & INGEST_FLAG_HAS_BIOMES_64) != 0u16
+}
+
+/// Extracts the uniform sky light fill nibble (`0..=15`) from `rec.flags`.
+pub fn ChunkIngestRecord.sky_fill_nibble(rec: ChunkIngestRecord) -> u8 {
+    ((rec.flags >> INGEST_FLAG_SKY_FILL_SHIFT) & INGEST_FLAG_LIGHT_FILL_MASK).to_u8()
+}
+
+/// Extracts the uniform block light fill nibble (`0..=15`) from `rec.flags`.
+pub fn ChunkIngestRecord.block_fill_nibble(rec: ChunkIngestRecord) -> u8 {
+    ((rec.flags >> INGEST_FLAG_BLOCK_FILL_SHIFT) & INGEST_FLAG_LIGHT_FILL_MASK).to_u8()
+}
+
+/// Returns `true` when `rec` is either `INGEST_OP_UNLOAD_SECTION` or `INGEST_OP_UNLOAD_COLUMN`.
+pub fn ChunkIngestRecord.is_unload(rec: ChunkIngestRecord) -> bool {
+    rec.op_mode == INGEST_OP_UNLOAD_SECTION || rec.op_mode == INGEST_OP_UNLOAD_COLUMN
+}
+
+/// Validation or framing error returned by `ChunkIngestRecord` decoders and ring helpers.
+@derive(Copy, Eq)
+pub enum IngestError {
+    /// Input slice ended before the 32-byte header or declared `total_bytes`.
+    Truncated,
+    /// `total_bytes` was not a multiple of `INGEST_ALIGN_BYTES` (`8`).
+    Unaligned,
+    /// Encountered `INGEST_WRAP_MARKER` (`0xFFFFFFFF`) where a record header was expected.
+    WrapMarker,
+    /// `op_mode` was not one of the 6 canonical `INGEST_OP_*` values.
+    UnknownOpMode,
+    /// `bpe` did not match the valid range for `op_mode`.
+    InvalidBpe,
+    /// `palette_len` did not match `op_mode` or exceeded `1 << bpe`.
+    InvalidPaletteLen,
+    /// `long_count` did not match the exact `SimpleBitStorage` word count for `op_mode` and `bpe`.
+    InvalidLongCount,
+    /// `flags` set a reserved bit or a payload bit disallowed for `op_mode`.
+    InvalidFlags,
+    /// `total_bytes` did not equal the exact 8-byte-aligned header plus payload size.
+    LengthMismatch,
+    /// Destination `PaddedSection` backing slices were shorter than `PADDED_VOL` (`5,832`).
+    InvalidDestination,
+    /// Caller supplied a non-empty `out_biomes_64` slice shorter than `64` elements.
+    BiomesBufferTooSmall,
+    /// Ring buffer header, capacity, alignment, or `head`/`tail` cursors were invalid.
+    InvalidRing,
+    /// Wrap marker appeared at payload offset `0` or extended past the committed `head`.
+    CorruptWrap,
+}
+
+/// Validated byte span pointing to the next unread record inside a `ChunkIngestRing`.
+@derive(Copy, Eq)
+pub struct IngestRingSpan {
+    /// Parsed and validated 32-byte record header.
+    pub header: ChunkIngestRecord,
+    /// Physical byte offset inside the ring slice (`>= INGEST_RING_HEADER_BYTES`).
+    pub record_offset: u64,
+    /// Exact 8-byte-aligned byte length of the record (`header.total_bytes`).
+    pub record_len: u64,
+    /// Monotonic `tail` cursor value to commit after consuming this record.
+    pub next_tail: u64,
+    /// `true` when peeking this record skipped a trailing `INGEST_WRAP_MARKER`.
+    pub wrapped: bool,
+}
+
+/// Outcome of `ingest_ring_peek`.
+@derive(Copy, Eq)
+pub enum IngestPeekResult {
+    /// No unread bytes remain (`head == tail`).
+    Empty,
+    /// A trailing `INGEST_WRAP_MARKER` reached `head` with no subsequent record; commit the carried `tail`.
+    WrapOnly(u64),
+    /// A complete validated record is ready to read at the returned span.
+    Record(IngestRingSpan),
+    /// Ring metadata or the next record header failed validation.
+    Error(IngestError),
+}
+
+/// Outcome of `ingest_ring_pop_into`.
+@derive(Copy, Eq)
+pub enum IngestPopResult {
+    /// No unread record remained (any trailing standalone wrap marker was consumed).
+    Empty,
+    /// One record was decoded into the caller's destination buffers and `tail` was advanced.
+    Record(ChunkIngestRecord),
+    /// Validation or decoding failed; destination buffers and `tail` were left intact.
+    Error(IngestError),
+}
+
+/// Summary returned by `ingest_ring_drain`.
+@derive(Copy, Eq)
+pub struct IngestDrainResult {
+    /// Number of records accepted by the callback and committed via `tail`.
+    pub records_drained: u32,
+    /// Number of trailing `INGEST_WRAP_MARKER` padding gaps skipped.
+    pub wraps_skipped: u32,
+    /// `true` when draining halted because the callback returned `false` (leaving that record unread).
+    pub stopped_early: bool,
+    /// First ring or record error encountered, if any (leaving the offending record unread).
+    pub error: Option<IngestError>,
+}
+
+/// Rounds `n` up to the next multiple of `INGEST_ALIGN_BYTES` (`8`), saturating on overflow.
+pub fn ingest_align8(n: u64) -> u64 {
+    if n > std.u64.MAX - 7u64 {
+        std.u64.MAX & 0xFFFF_FFFF_FFFF_FFF8u64
+    } else {
+        (n + 7u64) & 0xFFFF_FFFF_FFFF_FFF8u64
+    }
+}
+
+/// Returns the exact Minecraft 1.16+ non-spanning `SimpleBitStorage` `u64` word count for
+/// `4,096` voxels at `bpe` bits per entry (`ceil(4096 / (64 / bpe))`), or `0` if `bpe` is
+/// outside `1..=16`.
+pub fn ingest_simple_bit_storage_longs(bpe: u8) -> u16 {
+    if bpe == 0u8 || bpe > INGEST_MAX_DIRECT_BPE {
+        return 0u16
+    }
+    let epl: u64 = ING_WORD_BITS / bpe.to_u64()
+    ((ING_SECTION_VOL + epl - 1u64) / epl).to_u16()
+}
+
+/// Computes the exact 8-byte-aligned total byte length of a `ChunkIngestRecord` given its
+/// header fields, returning the matching `IngestError` when any field combination is invalid.
+pub fn ingest_expected_bytes(
+    op_mode: u8,
+    bpe: u8,
+    flags: u16,
+    palette_len: u16,
+    long_count: u16,
+) -> Result<u64, IngestError> {
+    if (flags & INGEST_FLAG_RESERVED_MASK) != 0u16 {
+        return .Err(.InvalidFlags)
+    }
+    if op_mode == INGEST_OP_UNLOAD_SECTION || op_mode == INGEST_OP_UNLOAD_COLUMN {
+        if bpe != 0u8 {
+            return .Err(.InvalidBpe)
+        }
+        if palette_len != 0u16 {
+            return .Err(.InvalidPaletteLen)
+        }
+        if long_count != 0u16 {
+            return .Err(.InvalidLongCount)
+        }
+        if (flags & ING_UNLOAD_FORBIDDEN_FLAGS) != 0u16 {
+            return .Err(.InvalidFlags)
+        }
+        return .Ok(INGEST_HEADER_BYTES)
+    }
+
+    let body: u64 = 0u64
+    if op_mode == INGEST_OP_UNIFORM {
+        if (flags & INGEST_FLAG_LEGACY_HAS_MSB) != 0u16 {
+            return .Err(.InvalidFlags)
+        }
+        if bpe != 0u8 {
+            return .Err(.InvalidBpe)
+        }
+        if palette_len != 1u16 {
+            return .Err(.InvalidPaletteLen)
+        }
+        if long_count != 0u16 {
+            return .Err(.InvalidLongCount)
+        }
+        body = ingest_align8(2u64)
+    } else if op_mode == INGEST_OP_INDIRECT_PALETTED {
+        if (flags & INGEST_FLAG_LEGACY_HAS_MSB) != 0u16 {
+            return .Err(.InvalidFlags)
+        }
+        if bpe == 0u8 || bpe > INGEST_MAX_INDIRECT_BPE {
+            return .Err(.InvalidBpe)
+        }
+        let max_pal: u16 = (1u32 << bpe.to_u32()).to_u16()
+        if palette_len == 0u16 || palette_len > max_pal || palette_len > INGEST_MAX_PALETTE_LEN {
+            return .Err(.InvalidPaletteLen)
+        }
+        let req_longs: u16 = ingest_simple_bit_storage_longs(bpe)
+        if long_count != req_longs {
+            return .Err(.InvalidLongCount)
+        }
+        body = ingest_align8(palette_len.to_u64() * 2u64) + long_count.to_u64() * 8u64
+    } else if op_mode == INGEST_OP_DIRECT_GLOBAL {
+        if (flags & INGEST_FLAG_LEGACY_HAS_MSB) != 0u16 {
+            return .Err(.InvalidFlags)
+        }
+        if bpe < INGEST_MIN_DIRECT_BPE || bpe > INGEST_MAX_DIRECT_BPE {
+            return .Err(.InvalidBpe)
+        }
+        if palette_len != 0u16 {
+            return .Err(.InvalidPaletteLen)
+        }
+        let req_longs: u16 = ingest_simple_bit_storage_longs(bpe)
+        if long_count != req_longs {
+            return .Err(.InvalidLongCount)
+        }
+        body = long_count.to_u64() * 8u64
+    } else if op_mode == INGEST_OP_LEGACY_1710_SPLIT {
+        if bpe != 0u8 {
+            return .Err(.InvalidBpe)
+        }
+        if palette_len != 0u16 {
+            return .Err(.InvalidPaletteLen)
+        }
+        if long_count != 0u16 {
+            return .Err(.InvalidLongCount)
+        }
+        body = INGEST_LEGACY_LSB_BYTES + INGEST_LEGACY_META_BYTES
+        if (flags & INGEST_FLAG_LEGACY_HAS_MSB) != 0u16 {
+            body += INGEST_LEGACY_MSB_BYTES
+        }
+    } else {
+        return .Err(.UnknownOpMode)
+    }
+
+    let extra: u64 = 0u64
+    if (flags & INGEST_FLAG_HAS_SKY_ARRAY) != 0u16 {
+        extra += INGEST_LIGHT_ARRAY_BYTES
+    }
+    if (flags & INGEST_FLAG_HAS_BLOCK_ARRAY) != 0u16 {
+        extra += INGEST_LIGHT_ARRAY_BYTES
+    }
+    if (flags & INGEST_FLAG_HAS_BIOMES_64) != 0u16 {
+        extra += INGEST_BIOME_BYTES
+    }
+    .Ok(INGEST_HEADER_BYTES + body + extra)
+}
+
+/// Writes `hdr` in canonical 32-byte little-endian wire order into `dst[off..off + 32]`
+/// without allocating. Returns `false` without writing when `dst` is too short.
+pub fn ingest_write_header(hdr: ChunkIngestRecord, mut dst: [u8], off: u64) -> bool {
+    if !prim.has_range(dst.len(), off, INGEST_HEADER_BYTES) {
+        return false
+    }
+    std.bytes.store_u32_le_slice(mut dst, off + 0u64, hdr.total_bytes)
+    dst[off + 4u64] = hdr.op_mode
+    dst[off + 5u64] = hdr.bpe
+    std.bytes.store_u16_le_slice(mut dst, off + 6u64, hdr.flags)
+    std.bytes.store_u32_le_slice(mut dst, off + 8u64, hdr.dim.to_u32())
+    std.bytes.store_u32_le_slice(mut dst, off + 12u64, hdr.sx.to_u32())
+    std.bytes.store_u32_le_slice(mut dst, off + 16u64, hdr.sy.to_u32())
+    std.bytes.store_u32_le_slice(mut dst, off + 20u64, hdr.sz.to_u32())
+    std.bytes.store_u16_le_slice(mut dst, off + 24u64, hdr.palette_len)
+    std.bytes.store_u16_le_slice(mut dst, off + 26u64, hdr.long_count)
+    std.bytes.store_u32_le_slice(mut dst, off + 28u64, hdr.generation)
+    true
+}
+
+/// Parses and strictly validates a canonical `ChunkIngestRecord` header at the start of `buf`
+/// without allocating, ensuring `total_bytes` is 8-byte aligned, fits inside `buf`, and matches
+/// the exact payload length for its `op_mode`, `bpe`, `flags`, `palette_len`, and `long_count`.
+pub fn ingest_parse_header(buf: [u8]) -> Result<ChunkIngestRecord, IngestError> {
+    if buf.len() < INGEST_HEADER_BYTES {
+        if buf.len() >= 4u64 && std.bytes.load_u32_le(buf, 0u64) == INGEST_WRAP_MARKER {
+            return .Err(.WrapMarker)
+        }
+        return .Err(.Truncated)
+    }
+    let total_bytes: u32 = std.bytes.load_u32_le(buf, 0u64)
+    if total_bytes == INGEST_WRAP_MARKER {
+        return .Err(.WrapMarker)
+    }
+    if (total_bytes & 7u32) != 0u32 {
+        return .Err(.Unaligned)
+    }
+    if total_bytes.to_u64() < INGEST_HEADER_BYTES || total_bytes.to_u64() > buf.len() {
+        return .Err(.Truncated)
+    }
+    let op_mode: u8 = buf[4u64]
+    let bpe: u8 = buf[5u64]
+    let flags: u16 = std.bytes.load_u16_le(buf, 6u64)
+    let dim: i32 = std.bytes.load_u32_le(buf, 8u64).to_i32()
+    let sx: i32 = std.bytes.load_u32_le(buf, 12u64).to_i32()
+    let sy: i32 = std.bytes.load_u32_le(buf, 16u64).to_i32()
+    let sz: i32 = std.bytes.load_u32_le(buf, 20u64).to_i32()
+    let palette_len: u16 = std.bytes.load_u16_le(buf, 24u64)
+    let long_count: u16 = std.bytes.load_u16_le(buf, 26u64)
+    let generation: u32 = std.bytes.load_u32_le(buf, 28u64)
+
+    let expected: u64 = match ingest_expected_bytes(op_mode, bpe, flags, palette_len, long_count) {
+        .Ok(n) => n,
+        .Err(e) => return .Err(e),
+    }
+    if total_bytes.to_u64() != expected {
+        return .Err(.LengthMismatch)
+    }
+    .Ok(ChunkIngestRecord {
+        total_bytes: total_bytes,
+        op_mode: op_mode,
+        bpe: bpe,
+        flags: flags,
+        dim: dim,
+        sx: sx,
+        sy: sy,
+        sz: sz,
+        palette_len: palette_len,
+        long_count: long_count,
+        generation: generation,
+    })
+}
+
+priv fn ing_padded_offset_from_yzx(idx: u64) -> u64 {
+    let x: u64 = idx & 15u64
+    let z: u64 = (idx >> 4u64) & 15u64
+    let y: u64 = idx >> 8u64
+    ING_INTERIOR_BASE + y * ING_STRIDE_Y + z * ING_STRIDE_Z + x
+}
+
+priv fn ing_unpack_indirect_into(
+    buf: [u8],
+    longs_off: u64,
+    bpe: u64,
+    lut: [u16],
+    mut states: [u16],
+) -> u16 {
+    let epl: u64 = ING_WORD_BITS / bpe
+    let mask: u64 = (1u64 << bpe) - 1u64
+    let full_longs: u64 = ING_SECTION_VOL / epl
+    let rem: u64 = ING_SECTION_VOL - full_longs * epl
+    let idx: u64 = 0u64
+    let non_air: u16 = 0u16
+    let wi: u64 = 0u64
+    while wi < full_longs {
+        let word: u64 = std.bytes.load_u64_le(buf, longs_off + (wi << 3u64))
+        let lane: u64 = 0u64
+        while lane < epl {
+            let st: u16 = lut[word & mask]
+            states[ing_padded_offset_from_yzx(idx)] = st
+            if st != 0u16 {
+                non_air += 1u16
+            }
+            word = word >> bpe
+            idx += 1u64
+            lane += 1u64
+        }
+        wi += 1u64
+    }
+    if rem > 0u64 {
+        let tail: u64 = std.bytes.load_u64_le(buf, longs_off + (full_longs << 3u64))
+        let lane: u64 = 0u64
+        while lane < rem {
+            let st: u16 = lut[tail & mask]
+            states[ing_padded_offset_from_yzx(idx)] = st
+            if st != 0u16 {
+                non_air += 1u16
+            }
+            tail = tail >> bpe
+            idx += 1u64
+            lane += 1u64
+        }
+    }
+    non_air
+}
+
+priv fn ing_unpack_direct_into(
+    buf: [u8],
+    longs_off: u64,
+    bpe: u64,
+    mut states: [u16],
+) -> u16 {
+    let epl: u64 = ING_WORD_BITS / bpe
+    let mask: u64 = (1u64 << bpe) - 1u64
+    let full_longs: u64 = ING_SECTION_VOL / epl
+    let rem: u64 = ING_SECTION_VOL - full_longs * epl
+    let idx: u64 = 0u64
+    let non_air: u16 = 0u16
+    let wi: u64 = 0u64
+    while wi < full_longs {
+        let word: u64 = std.bytes.load_u64_le(buf, longs_off + (wi << 3u64))
+        let lane: u64 = 0u64
+        while lane < epl {
+            let st: u16 = (word & mask).to_u16()
+            states[ing_padded_offset_from_yzx(idx)] = st
+            if st != 0u16 {
+                non_air += 1u16
+            }
+            word = word >> bpe
+            idx += 1u64
+            lane += 1u64
+        }
+        wi += 1u64
+    }
+    if rem > 0u64 {
+        let tail: u64 = std.bytes.load_u64_le(buf, longs_off + (full_longs << 3u64))
+        let lane: u64 = 0u64
+        while lane < rem {
+            let st: u16 = (tail & mask).to_u16()
+            states[ing_padded_offset_from_yzx(idx)] = st
+            if st != 0u16 {
+                non_air += 1u16
+            }
+            tail = tail >> bpe
+            idx += 1u64
+            lane += 1u64
+        }
+    }
+    non_air
+}
+
+priv fn ing_unpack_legacy_1710_into(
+    buf: [u8],
+    lsb_off: u64,
+    has_msb: bool,
+    msb_off: u64,
+    meta_off: u64,
+    mut states: [u16],
+) -> u16 {
+    let non_air: u16 = 0u16
+    let pair_i: u64 = 0u64
+    let dst_y: u64 = ING_INTERIOR_BASE
+    let y: u64 = 0u64
+    while y < ING_SECTION_SIZE {
+        let dst_row: u64 = dst_y
+        let z: u64 = 0u64
+        while z < ING_SECTION_SIZE {
+            let bx: u64 = 0u64
+            while bx < 8u64 {
+                let x0: u64 = bx << 1u64
+                let lsb_i: u64 = lsb_off + (pair_i << 1u64)
+                let lsb0: u16 = buf[lsb_i].to_u16()
+                let lsb1: u16 = buf[lsb_i + 1u64].to_u16()
+                let msb_b: u16 = if has_msb { buf[msb_off + pair_i].to_u16() } else { 0u16 }
+                let meta_b: u16 = buf[meta_off + pair_i].to_u16()
+                let s0: u16 = ((msb_b & 0x0Fu16) << 12u16) | (lsb0 << 4u16) | (meta_b & 0x0Fu16)
+                let s1: u16 = (((msb_b >> 4u16) & 0x0Fu16) << 12u16) | (lsb1 << 4u16) | ((meta_b >> 4u16) & 0x0Fu16)
+                states[dst_row + x0] = s0
+                states[dst_row + x0 + 1u64] = s1
+                if s0 != 0u16 {
+                    non_air += 1u16
+                }
+                if s1 != 0u16 {
+                    non_air += 1u16
+                }
+                pair_i += 1u64
+                bx += 1u64
+            }
+            dst_row += ING_STRIDE_Z
+            z += 1u64
+        }
+        dst_y += ING_STRIDE_Y
+        y += 1u64
+    }
+    non_air
+}
+
+priv fn ing_fill_center_light(mut plane: [u8], value: u8) {
+    let v: u8 = value & 0x0Fu8
+    let dst_y: u64 = ING_INTERIOR_BASE
+    let y: u64 = 0u64
+    while y < ING_SECTION_SIZE {
+        let dst_row: u64 = dst_y
+        let z: u64 = 0u64
+        while z < ING_SECTION_SIZE {
+            let x: u64 = 0u64
+            while x < ING_SECTION_SIZE {
+                plane[dst_row + x] = v
+                x += 1u64
+            }
+            dst_row += ING_STRIDE_Z
+            z += 1u64
+        }
+        dst_y += ING_STRIDE_Y
+        y += 1u64
+    }
+}
+
+priv fn ing_unpack_center_light(buf: [u8], src_off: u64, mut plane: [u8]) {
+    let si: u64 = src_off
+    let dst_y: u64 = ING_INTERIOR_BASE
+    let y: u64 = 0u64
+    while y < ING_SECTION_SIZE {
+        let dst_row: u64 = dst_y
+        let z: u64 = 0u64
+        while z < ING_SECTION_SIZE {
+            let bx: u64 = 0u64
+            while bx < 8u64 {
+                let b: u8 = buf[si]
+                let di: u64 = dst_row + (bx << 1u64)
+                plane[di] = b & 0x0Fu8
+                plane[di + 1u64] = (b >> 4u8) & 0x0Fu8
+                si += 1u64
+                bx += 1u64
+            }
+            dst_row += ING_STRIDE_Z
+            z += 1u64
+        }
+        dst_y += ING_STRIDE_Y
+        y += 1u64
+    }
+}
+
+/// Decodes one canonical `ChunkIngestRecord` directly into the `16x16x16` interior
+/// (`[1..=16]^3`) of `dst` without allocating, leaving all halo voxels and halo light intact.
+///
+/// Supports all 6 `INGEST_OP_*` modes:
+/// - `UNIFORM`: fills interior with `palette[0]`.
+/// - `INDIRECT_PALETTED`: decodes non-spanning `SimpleBitStorage` words (`1..=8` bpe) through
+///   a stack palette LUT (out-of-range palette indices map to `0` air).
+/// - `DIRECT_GLOBAL`: decodes non-spanning `SimpleBitStorage` words (`9..=16` bpe) directly
+///   as global `u16` block state IDs.
+/// - `LEGACY_1710_SPLIT`: combines `4,096 B` LSB, optional `2,048 B` MSB nibbles
+///   (`INGEST_FLAG_LEGACY_HAS_MSB`), and `2,048 B` metadata nibbles into
+///   `((msb << 12) | (lsb << 4) | meta)`.
+/// - `UNLOAD_SECTION` and `UNLOAD_COLUMN`: clears interior states and light to `0` and sets
+///   `dst.non_air_count = 0` so stale voxels cannot be meshed accidentally.
+///
+/// For the 4 data modes, decodes inline `sky_light` then `block_light` nibble arrays when
+/// `HAS_SKY_ARRAY` / `HAS_BLOCK_ARRAY` are set, otherwise fills the interior with the matching
+/// uniform nibble stored in `flags`. When `HAS_BIOMES_64` is set, writes all `64` little-endian
+/// `u32` entries into `out_biomes_64[0..64]` if its length is `>= 64`, skips copying if empty,
+/// or fails with `.BiomesBufferTooSmall` if length is in `1..64`.
+///
+/// Atomic on failure: validates all framing, payload lengths, and buffer sizes before
+/// mutating `dst` or `out_biomes_64`.
+pub fn ingest_decode_into_padded(
+    buf: [u8],
+    mut dst: PaddedSection,
+    mut out_biomes_64: [u32],
+) -> Result<ChunkIngestRecord, IngestError> {
+    if !padded_section_is_valid(dst) {
+        return .Err(.InvalidDestination)
+    }
+    let hdr: ChunkIngestRecord = match ingest_parse_header(buf) {
+        .Ok(h) => h,
+        .Err(e) => return .Err(e),
+    }
+    let has_biomes: bool = ChunkIngestRecord.has_biomes(hdr)
+    if has_biomes && out_biomes_64.len() > 0u64 && out_biomes_64.len() < INGEST_BIOME_COUNT {
+        return .Err(.BiomesBufferTooSmall)
+    }
+    if ChunkIngestRecord.is_unload(hdr) {
+        let _ = fill_center_uniform(mut dst, 0u16)
+        ing_fill_center_light(mut dst.sky_light.view_of_mut(), 0u8)
+        ing_fill_center_light(mut dst.block_light.view_of_mut(), 0u8)
+        return .Ok(hdr)
+    }
+
+    let cur: u64 = INGEST_HEADER_BYTES
+    if hdr.op_mode == INGEST_OP_UNIFORM {
+        let state: u16 = std.bytes.load_u16_le(buf, cur)
+        let _ = fill_center_uniform(mut dst, state)
+        cur += ingest_align8(2u64)
+    } else if hdr.op_mode == INGEST_OP_INDIRECT_PALETTED {
+        let lut: [u16; 256] = [0u16; 256]
+        let pal_n: u64 = hdr.palette_len.to_u64()
+        let pi: u64 = 0u64
+        while pi < pal_n && pi < ING_LUT_CAP {
+            lut[pi] = std.bytes.load_u16_le(buf, cur + (pi << 1u64))
+            pi += 1u64
+        }
+        cur += ingest_align8(pal_n * 2u64)
+        dst.non_air_count = ing_unpack_indirect_into(
+            buf,
+            cur,
+            hdr.bpe.to_u64(),
+            lut,
+            mut dst.states.view_of_mut(),
+        )
+        cur += hdr.long_count.to_u64() * 8u64
+    } else if hdr.op_mode == INGEST_OP_DIRECT_GLOBAL {
+        dst.non_air_count = ing_unpack_direct_into(
+            buf,
+            cur,
+            hdr.bpe.to_u64(),
+            mut dst.states.view_of_mut(),
+        )
+        cur += hdr.long_count.to_u64() * 8u64
+    } else {
+        let lsb_off: u64 = cur
+        let has_msb: bool = ChunkIngestRecord.has_legacy_msb(hdr)
+        let msb_off: u64 = lsb_off + INGEST_LEGACY_LSB_BYTES
+        let meta_off: u64 = if has_msb { msb_off + INGEST_LEGACY_MSB_BYTES } else { msb_off }
+        dst.non_air_count = ing_unpack_legacy_1710_into(
+            buf,
+            lsb_off,
+            has_msb,
+            msb_off,
+            meta_off,
+            mut dst.states.view_of_mut(),
+        )
+        cur = meta_off + INGEST_LEGACY_META_BYTES
+    }
+
+    if ChunkIngestRecord.has_sky_array(hdr) {
+        ing_unpack_center_light(buf, cur, mut dst.sky_light.view_of_mut())
+        cur += INGEST_LIGHT_ARRAY_BYTES
+    } else {
+        ing_fill_center_light(mut dst.sky_light.view_of_mut(), ChunkIngestRecord.sky_fill_nibble(hdr))
+    }
+    if ChunkIngestRecord.has_block_array(hdr) {
+        ing_unpack_center_light(buf, cur, mut dst.block_light.view_of_mut())
+        cur += INGEST_LIGHT_ARRAY_BYTES
+    } else {
+        ing_fill_center_light(mut dst.block_light.view_of_mut(), ChunkIngestRecord.block_fill_nibble(hdr))
+    }
+    if has_biomes {
+        if out_biomes_64.len() >= INGEST_BIOME_COUNT {
+            let bi: u64 = 0u64
+            while bi < INGEST_BIOME_COUNT {
+                out_biomes_64[bi] = std.bytes.load_u32_le(buf, cur + (bi << 2u64))
+                bi += 1u64
+            }
+        }
+    }
+    .Ok(hdr)
+}
+
+priv fn ing_ring_read_meta(ring: [u8]) -> Option<(u64, u64, u64)> {
+    if ring.len() < INGEST_RING_HEADER_BYTES {
+        return .None
+    }
+    let cap: u64 = std.bytes.load_u64_le(ring, INGEST_RING_OFF_CAP)
+    if cap < INGEST_HEADER_BYTES || (cap & 7u64) != 0u64 {
+        return .None
+    }
+    if cap > ring.len() - INGEST_RING_HEADER_BYTES {
+        return .None
+    }
+    let head: u64 = std.bytes.load_u64_le(ring, INGEST_RING_OFF_HEAD)
+    let tail: u64 = std.bytes.load_u64_le(ring, INGEST_RING_OFF_TAIL)
+    if head < tail || (head & 7u64) != 0u64 || (tail & 7u64) != 0u64 {
+        return .None
+    }
+    if head - tail > cap {
+        return .None
+    }
+    .Some((head, tail, cap))
+}
+
+/// Initializes a `192 B` `DualRingHeader` at the start of `ring` with payload capacity `cap`
+/// bytes (`cap >= 32`, 8-byte aligned, `ring.len() >= 192 + cap`). Zeroes header bytes.
+pub fn ingest_ring_init(mut ring: [u8], cap: u64) -> bool {
+    if ring.len() < INGEST_RING_HEADER_BYTES || cap < INGEST_HEADER_BYTES || (cap & 7u64) != 0u64 {
+        return false
+    }
+    if cap > ring.len() - INGEST_RING_HEADER_BYTES {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < INGEST_RING_HEADER_BYTES {
+        ring[i] = 0u8
+        i += 1u64
+    }
+    std.bytes.store_u64_le_slice(mut ring, INGEST_RING_OFF_CAP, cap)
+    true
+}
+
+/// Returns `true` when `ring` holds a valid `DualRingHeader` and consistent `head`/`tail`.
+pub fn ingest_ring_is_valid(ring: [u8]) -> bool {
+    ing_ring_read_meta(ring) is .Some(_)
+}
+
+/// Returns unread byte count (`head - tail`) in `ring`, or `0` if invalid or empty.
+pub fn ingest_ring_available(ring: [u8]) -> u64 {
+    match ing_ring_read_meta(ring) {
+        .Some(m) => m.0 - m.1,
+        .None => 0u64,
+    }
+}
+
+/// Returns the producer overflow drop counter recorded at `INGEST_RING_OFF_DROPPED`, or `0` if invalid.
+pub fn ingest_ring_dropped(ring: [u8]) -> u64 {
+    if ring.len() < INGEST_RING_HEADER_BYTES {
+        return 0u64
+    }
+    std.bytes.load_u64_le(ring, INGEST_RING_OFF_DROPPED)
+}
+
+/// Appends one serialized 8-byte-aligned `ChunkIngestRecord` into `ring`, emitting an
+/// `INGEST_WRAP_MARKER` (`0xFFFFFFFF`) at the tail gap when the record does not fit contiguously
+/// before the end of the circular payload.
+///
+/// Returns `false` without mutating `head` on invalid ring/record framing, or increments
+/// `INGEST_RING_OFF_DROPPED` and returns `false` when the ring lacks sufficient free space.
+pub fn ingest_ring_push_raw(mut ring: [u8], record: [u8]) -> bool {
+    let meta: (u64, u64, u64) = match ing_ring_read_meta(ring) {
+        .Some(m) => m,
+        .None => return false,
+    }
+    let rec_len: u64 = record.len()
+    if rec_len < INGEST_HEADER_BYTES
+        || (rec_len & 7u64) != 0u64
+        || rec_len > std.u32.MAX.to_u64()
+    {
+        return false
+    }
+    let declared: u32 = std.bytes.load_u32_le(record, 0u64)
+    if declared == INGEST_WRAP_MARKER || declared.to_u64() != rec_len {
+        return false
+    }
+    let head: u64 = meta.0
+    let tail: u64 = meta.1
+    let cap: u64 = meta.2
+    let free: u64 = cap - (head - tail)
+    if rec_len > cap {
+        let dropped: u64 = std.bytes.load_u64_le(ring, INGEST_RING_OFF_DROPPED)
+        std.bytes.store_u64_le_slice(mut ring, INGEST_RING_OFF_DROPPED, std.u64.saturating_add(dropped, 1u64))
+        return false
+    }
+    let pos: u64 = head % cap
+    let rem: u64 = cap - pos
+    let need_wrap: bool = rem < rec_len
+    let advance: u64 = if need_wrap { rem + rec_len } else { rec_len }
+    if advance > free || head > std.u64.MAX - advance {
+        let dropped: u64 = std.bytes.load_u64_le(ring, INGEST_RING_OFF_DROPPED)
+        std.bytes.store_u64_le_slice(mut ring, INGEST_RING_OFF_DROPPED, std.u64.saturating_add(dropped, 1u64))
+        return false
+    }
+    let write_pos: u64 = if need_wrap {
+        let wrap_off: u64 = INGEST_RING_HEADER_BYTES + pos
+        std.bytes.store_u32_le_slice(mut ring, wrap_off, INGEST_WRAP_MARKER)
+        std.bytes.store_u32_le_slice(mut ring, wrap_off + 4u64, 0u32)
+        0u64
+    } else {
+        pos
+    }
+    let dst_off: u64 = INGEST_RING_HEADER_BYTES + write_pos
+    let i: u64 = 0u64
+    while i < rec_len {
+        ring[dst_off + i] = record[i]
+        i += 1u64
+    }
+    std.bytes.store_u64_le_slice(mut ring, INGEST_RING_OFF_HEAD, head + advance)
+    true
+}
+
+/// Inspects the next unread record in `ring` without mutating `ring`, transparently skipping
+/// at most one trailing `INGEST_WRAP_MARKER` to wrap back to physical offset `0xC0`.
+pub fn ingest_ring_peek(ring: [u8]) -> IngestPeekResult {
+    let meta: (u64, u64, u64) = match ing_ring_read_meta(ring) {
+        .Some(m) => m,
+        .None => return .Error(.InvalidRing),
+    }
+    let head: u64 = meta.0
+    let tail: u64 = meta.1
+    let cap: u64 = meta.2
+    let wrapped: bool = false
+    let step: u64 = 0u64
+    while step < 2u64 {
+        if head == tail {
+            if wrapped {
+                return .WrapOnly(tail)
+            }
+            return .Empty
+        }
+        let avail: u64 = head - tail
+        let pos: u64 = tail % cap
+        let rem: u64 = cap - pos
+        let off: u64 = INGEST_RING_HEADER_BYTES + pos
+        let first_word: u32 = std.bytes.load_u32_le(ring, off)
+        if first_word == INGEST_WRAP_MARKER {
+            if pos == 0u64 || avail < rem || wrapped {
+                return .Error(.CorruptWrap)
+            }
+            tail += rem
+            wrapped = true
+            step += 1u64
+            continue
+        }
+        if (first_word & 7u32) != 0u32 {
+            return .Error(.Unaligned)
+        }
+        let rec_len: u64 = first_word.to_u64()
+        if rec_len < INGEST_HEADER_BYTES || rec_len > rem || rec_len > avail {
+            return .Error(.Truncated)
+        }
+        let slice: [u8] = ring[off .. off + rec_len]
+        let hdr: ChunkIngestRecord = match ingest_parse_header(slice) {
+            .Ok(h) => h,
+            .Err(e) => return .Error(e),
+        }
+        return .Record(IngestRingSpan {
+            header: hdr,
+            record_offset: off,
+            record_len: rec_len,
+            next_tail: tail + rec_len,
+            wrapped: wrapped,
+        })
+    }
+    .Error(.CorruptWrap)
+}
+
+/// Validates and writes a new monotonic `tail` cursor into `ring` (`old_tail <= next_tail <= head`,
+/// 8-byte aligned). Returns `false` without mutating `ring` when invalid.
+pub fn ingest_ring_commit_tail(mut ring: [u8], next_tail: u64) -> bool {
+    let meta: (u64, u64, u64) = match ing_ring_read_meta(ring) {
+        .Some(m) => m,
+        .None => return false,
+    }
+    if next_tail < meta.1 || next_tail > meta.0 || (next_tail & 7u64) != 0u64 {
+        return false
+    }
+    std.bytes.store_u64_le_slice(mut ring, INGEST_RING_OFF_TAIL, next_tail)
+    true
+}
+
+/// Pops the next record from `ring` (handling trailing wrap markers), decodes it directly into
+/// `dst` and optional `out_biomes_64`, and advances `INGEST_RING_OFF_TAIL` on success.
+///
+/// If a standalone wrap marker reaches `head`, advances `tail` past the wrap marker and returns
+/// `.Empty`. On decode or ring error, leaves `dst`, `out_biomes_64`, and `tail` unchanged.
+pub fn ingest_ring_pop_into(
+    mut ring: [u8],
+    mut dst: PaddedSection,
+    mut out_biomes_64: [u32],
+) -> IngestPopResult {
+    match ingest_ring_peek(ring) {
+        .Empty => .Empty,
+        .WrapOnly(next_tail) => {
+            std.bytes.store_u64_le_slice(mut ring, INGEST_RING_OFF_TAIL, next_tail)
+            .Empty
+        },
+        .Error(e) => .Error(e),
+        .Record(span) => {
+            let rec_slice: [u8] = ring[span.record_offset .. span.record_offset + span.record_len]
+            match ingest_decode_into_padded(rec_slice, mut dst, mut out_biomes_64) {
+                .Ok(hdr) => {
+                    std.bytes.store_u64_le_slice(mut ring, INGEST_RING_OFF_TAIL, span.next_tail)
+                    .Record(hdr)
+                },
+                .Err(e) => .Error(e),
+            }
+        },
+    }
+}
+
+/// Drains up to `max_records` consecutive records from `ring`, invoking `on_record(header, raw)`
+/// for each validated record and advancing `INGEST_RING_OFF_TAIL` after each accepted record.
+///
+/// Automatically skips trailing `INGEST_WRAP_MARKER` padding gaps (counting them in
+/// `wraps_skipped`). Returning `false` from `on_record` stops immediately with
+/// `stopped_early = true` without advancing `tail` past that record so it can be retried later.
+pub fn ingest_ring_drain(
+    mut ring: [u8],
+    max_records: u32,
+    on_record: |ChunkIngestRecord, [u8]| -> bool,
+) -> IngestDrainResult {
+    let out: IngestDrainResult = IngestDrainResult {
+        records_drained: 0u32,
+        wraps_skipped: 0u32,
+        stopped_early: false,
+        error: .None,
+    }
+    while out.records_drained < max_records {
+        match ingest_ring_peek(ring) {
+            .Empty => break,
+            .WrapOnly(next_tail) => {
+                std.bytes.store_u64_le_slice(mut ring, INGEST_RING_OFF_TAIL, next_tail)
+                out.wraps_skipped += 1u32
+                break
+            },
+            .Error(e) => {
+                out.error = .Some(e)
+                break
+            },
+            .Record(span) => {
+                let keep: bool = on_record(
+                    span.header,
+                    ring[span.record_offset .. span.record_offset + span.record_len],
+                )
+                if !keep {
+                    out.stopped_early = true
+                    break
+                }
+                std.bytes.store_u64_le_slice(mut ring, INGEST_RING_OFF_TAIL, span.next_tail)
+                if span.wrapped {
+                    out.wraps_skipped += 1u32
+                }
+                out.records_drained += 1u32
+            },
+        }
+    }
+    out
+}

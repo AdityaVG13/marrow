@@ -1,0 +1,104 @@
+namespace ember
+
+@budget(max_heap_allocs: 0)
+priv fn v2t_budget_server_tick(mut st: EmberV2State) needs { marrow.Core } {
+    server_tick_v2(mut st)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn v2t_budget_client_tick(mut st: EmberV2State) needs { marrow.Core, marrow.Input } {
+    client_tick_v2(mut st)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn v2t_budget_on_server_tick() -> u64 needs { marrow.Core } {
+    on_server_tick_v2()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn v2t_budget_on_client_tick() -> bool needs { marrow.Core, marrow.Input } {
+    on_client_tick_v2()
+}
+
+priv fn v2t_whole(v: f32) -> bool {
+    std.f32.is_finite(v) && v == std.f32.floor(v)
+}
+
+test "ember_v2_color_command_parser_and_save_persistence" {
+    assert KEY_F10_V2 == HUD_TOGGLE_KEY
+    assert parse_ember_color_command("/ember color #38BDF8") == .Some(0x38BDF8FFu32)
+    assert parse_ember_color_command("  EMBER  Color  #11223380  ") == .Some(0x11223380u32)
+    assert parse_ember_color_command("/ember color nope") is .None
+    assert parse_ember_color_command("/ember color #38BDF8 extra") is .None
+    assert parse_ember_color_command("/ember info") is .None
+    assert parse_ember_color_command("/other color #38BDF8") is .None
+
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    let st: EmberV2State = EmberV2State.new()
+    provide { marrow.SimHostV2(sim) } {
+        assert !apply_ember_color_v2(mut st, "/ember color bogus")
+        assert st.slash_rgba == DEFAULT_SLASH_RGBA
+        assert apply_ember_color_v2(mut st, "/ember color #38BDF8")
+        assert st.slash_rgba == 0x38BDF8FFu32
+    }
+
+    // Fresh state restores the persisted slash color via init_v2.
+    let st2: EmberV2State = EmberV2State.new()
+    provide { marrow.SimHostV2(sim) } {
+        init_v2(mut st2)
+        on_init_v2()
+    }
+    assert st2.slash_rgba == 0x38BDF8FFu32
+}
+
+test "ember_v2_f10_panel_and_zero_alloc_ticks" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.frame = 7u64
+        let _ = s.config.insert(EMBER_COLOR_CFG_KEY.clone(), "#38BDF8")
+    })
+    let st: EmberV2State = EmberV2State.new()
+    provide { marrow.SimHostV2(sim) } {
+        init_v2(mut st)
+        v2t_budget_server_tick(mut st)
+        v2t_budget_client_tick(mut st)
+        assert v2t_budget_on_server_tick() == 7u64
+        assert !v2t_budget_on_client_tick()
+        on_hud_2d()
+    }
+    assert st.server_ticks == 1u64 && !st.hud_open
+    assert std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.surfaces.len() }) == 0u64
+
+    // Press F10 to toggle panel open and verify on_hud_2d emits sharp radius_px == 0 panel.
+    marrow.sim_set_key(sim, KEY_F10_V2, true)
+    provide { marrow.SimHostV2(sim) } {
+        v2t_budget_client_tick(mut st)
+        assert v2t_budget_on_client_tick()
+        on_hud_2d()
+    }
+    assert st.hud_open
+    let hud_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        let i: u64 = 0u64
+        while i < s.surfaces.len() {
+            let (_l, r, style) = s.surfaces[i]
+            if style.radius_px != 0u8 || !v2t_whole(r.x) || !v2t_whole(r.y) || !v2t_whole(r.w) || !v2t_whole(r.h) {
+                return false
+            }
+            i += 1u64
+        }
+        let saw_slash: bool = false
+        let saw_title: bool = false
+        let ti: u64 = 0u64
+        while ti < s.tree.len() {
+            if s.tree[ti].id == "ember.title" && s.tree[ti].label == "Ember" { saw_title = true }
+            if s.tree[ti].id == "ember.slash" && s.tree[ti].label == "Slash #38BDF8" { saw_slash = true }
+            ti += 1u64
+        }
+        saw_title && saw_slash && s.surfaces.len() >= 2u64
+    })
+    assert hud_ok
+}

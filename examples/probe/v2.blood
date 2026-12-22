@@ -1,0 +1,247 @@
+namespace probe
+
+// Standalone SDK v2 entrypoints for Probe (`caps: [.Host, .Hud, .Input]`, `hooks: [.ClientTick, .Hud2d]`).
+//
+// Depends strictly on `marrow` and renders directly through `marrow.UiV2` on the
+// integer pixel grid with `radius_px == 0` (no `ui` or `manifest` dependency).
+
+/// Upper bound of loaded mod slots scanned via `marrow.Core.mod_meta`.
+pub const V2_MAX_MOD_SLOTS: u32 = 64u32
+
+priv const V2_CAP_HOST_MASK: u64 = 0x0007_0000u64
+priv const V2_COL_BG: u32 = 0x100A12E0u32
+priv const V2_COL_BORDER: u32 = 0x3A3F4BFFu32
+priv const V2_COL_WELL_BG: u32 = 0x14171FFFu32
+priv const V2_COL_WELL_BORDER: u32 = 0x2D313CFFu32
+priv const V2_COL_BADGE_BUILTIN_BG: u32 = 0x1A1D24FFu32
+priv const V2_COL_BADGE_BUILTIN_BD: u32 = 0x343946FFu32
+priv const V2_COL_BADGE_EXT_BG: u32 = 0x1B2B22FFu32
+priv const V2_COL_BADGE_EXT_BD: u32 = 0x3D6B52FFu32
+priv const V2_COL_DIVIDER: u32 = 0x242832FFu32
+priv const V2_PANEL_W: f32 = 308.0f32
+priv const V2_MARGIN: f32 = 10.0f32
+priv const V2_BOTTOM_MARGIN: f32 = 28.0f32
+
+/// Edge-detection state paired with `ProbeState` for `marrow.Input`.
+@derive(Copy)
+pub struct ProbeV2Input {
+    /// Whether `KEY_F8` was held during the previous tick.
+    pub prev_f8: bool = false
+    /// Whether `KEY_ESCAPE` was held during the previous tick.
+    pub prev_esc: bool = false
+}
+
+/// Creates a fresh `ProbeV2Input` with no held keys.
+pub fn ProbeV2Input.new() -> ProbeV2Input {
+    ProbeV2Input {}
+}
+
+/// Returns `"Built-in"` when `(slot, id)` identifies a statically fused built-in
+/// runtime slot, or `"External"` for every dynamic or third-party mod slot.
+pub fn mod_origin_label(slot: u32, id: str) -> str {
+    if is_builtin_slot(slot, id) {
+        "Built-in"
+    } else {
+        "External"
+    }
+}
+
+/// Returns `"Built-in"` for slots below `BUILTIN_MOD_COUNT` (`0..7`), or
+/// `"External"` for slots `>= BUILTIN_MOD_COUNT` (used when `Core.mod_meta`
+/// supplies slot metadata without a string mod identifier).
+pub fn slot_origin_label(slot: u32) -> str {
+    if slot < BUILTIN_MOD_COUNT {
+        "Built-in"
+    } else {
+        "External"
+    }
+}
+
+priv fn v2_is_populated_mod(info: marrow.ModInfo) -> bool {
+    info.enabled
+        || info.caps_mask != 0u64
+        || info.hooks_mask != 0u64
+        || info.traps != 0u32
+        || info.last_us != 0u32
+}
+
+priv fn v2_has_host_caps(mask: u64) -> bool {
+    (mask & V2_CAP_HOST_MASK) != 0u64
+}
+
+priv fn v2_caps_summary(mask: u64) -> str {
+    if mask == 0u64 {
+        return "pure"
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let names: [str; 10] = ["Render", "WorldRead", "WorldWrite", "Input", "Hud", "Assets", "Net", "Gen", "Machine", "Host"]
+    let first: bool = true
+    let bit: u32 = 0u32
+    while bit < 10u32 {
+        if (mask & (1u64 << bit.to_u64())) != 0u64 {
+            if !first { b.push_str(", ") }
+            b.push_str(names[bit.to_u64()])
+            first = false
+        }
+        bit += 1u32
+    }
+    if v2_has_host_caps(mask) {
+        if !first { b.push_str(", ") }
+        b.push_str("HOST")
+    }
+    if b.len() == 0u64 {
+        "pure"
+    } else {
+        try { b.to_str()? } catch { std.Malformed { .. } => "pure" }
+    }
+}
+
+priv fn v2_style(fill: u32, border: u32) -> marrow.SurfaceStyle {
+    marrow.SurfaceStyle {
+        mode: marrow.SURF_SOLID_RECT
+        rgba0: fill
+        rgba1: border
+        radius_px: 0u8
+        border_half_px: if border != 0u32 { 2u8 } else { 0u8 }
+        uv: (0u16, 0u16, 0u16, 0u16)
+        aux: (0u8, 0u8, 0u8, 0u8)
+        flags: if border != 0u32 { marrow.SURF_FLAG_BORDER } else { 0u8 }
+    }
+}
+
+/// Toggles `st.open` on `KEY_F8` rising edge and closes on `KEY_ESCAPE` rising edge.
+/// Performs zero heap allocations.
+pub fn tick_v2(mut st: ProbeState, mut inp: ProbeV2Input) needs { marrow.Core, marrow.Input } {
+    let f8: bool = marrow.Input.key_down(marrow.KEY_F8)
+    let esc: bool = marrow.Input.key_down(marrow.KEY_ESCAPE)
+    if f8 && !inp.prev_f8 {
+        st.open = !st.open
+    } else if st.open && esc && !inp.prev_esc {
+        st.open = false
+    }
+    inp.prev_f8 = f8
+    inp.prev_esc = esc
+}
+
+/// Renders the sharp right-docked Probe mod inspector drawer via `marrow.UiV2`
+/// when `st.open` is `true`, labeling every populated slot honestly as
+/// `Built-in` or `External` with live `last_us`, `traps`, and capability tags.
+pub fn render_hud_v2(st: ProbeState) needs { marrow.Core, marrow.UiV2 } {
+    if !st.open {
+        return
+    }
+    let (raw_vw, raw_vh): (f32, f32) = marrow.UiV2.viewport()
+    let vw: f32 = if raw_vw > 0.0f32 { raw_vw } else { DEFAULT_VIEW_W }
+    let vh: f32 = if raw_vh > 0.0f32 { raw_vh } else { DEFAULT_VIEW_H }
+    let pw: f32 = V2_PANEL_W
+    let px: f32 = snap_px(if vw > pw + V2_MARGIN * 2.0f32 { vw - pw - V2_MARGIN } else { V2_MARGIN })
+    let ph: f32 = snap_px(if vh > 160.0f32 { vh - V2_MARGIN - V2_BOTTOM_MARGIN } else { 160.0f32 })
+    let panel_r: marrow.Rect = marrow.rect(px, V2_MARGIN, pw, ph)
+    marrow.UiV2.surface(panel_r, v2_style(V2_COL_BG, V2_COL_BORDER))
+
+    let count: u32 = 0u32
+    let host_caps: u32 = 0u32
+    let traps: u32 = 0u32
+    let si: u32 = 0u32
+    while si < V2_MAX_MOD_SLOTS {
+        let info: marrow.ModInfo = marrow.Core.mod_meta(si)
+        if v2_is_populated_mod(info) {
+            count += 1u32
+            if v2_has_host_caps(info.caps_mask) {
+                host_caps += 1u32
+            }
+            traps += info.traps
+        }
+        si += 1u32
+    }
+
+    let ix: f32 = px + 8.0f32
+    let iw: f32 = pw - 16.0f32
+    marrow.UiV2.glyph_run("probe.title", "Probe", ix, V2_MARGIN + 6.0f32, 0u8, 1.0f32, COL_TEXT, marrow.GLYPH_FLAG_SHADOW)
+    let summary: str = "${count} loaded | ${host_caps} host | ${traps} traps"
+    marrow.UiV2.glyph_run("probe.summary", summary, ix, V2_MARGIN + 20.0f32, 0u8, 1.0f32, COL_TEXT_SEC, marrow.GLYPH_FLAG_SHADOW)
+
+    let well_y: f32 = V2_MARGIN + 34.0f32
+    let well_h: f32 = snap_px(if ph > 42.0f32 { ph - 42.0f32 } else { 24.0f32 })
+    let well_r: marrow.Rect = marrow.rect(ix, well_y, iw, well_h)
+    marrow.UiV2.surface(well_r, v2_style(V2_COL_WELL_BG, V2_COL_WELL_BORDER))
+
+    let row_h: f32 = 28.0f32
+    let badge_w: f32 = 62.0f32
+    let badge_h: f32 = 16.0f32
+    let ry: f32 = well_y + 4.0f32
+    let bottom: f32 = well_y + well_h - 4.0f32
+    let shown: u32 = 0u32
+    let slot: u32 = 0u32
+    while slot < V2_MAX_MOD_SLOTS {
+        let info: marrow.ModInfo = marrow.Core.mod_meta(slot)
+        if v2_is_populated_mod(info) {
+            if ry + row_h > bottom + 1.0f32 {
+                break
+            }
+            let origin: str = slot_origin_label(slot)
+            let is_bi: bool = slot < BUILTIN_MOD_COUNT
+            let timing: str = if info.traps > 0u32 { "${info.traps}t | ${info.last_us} us" } else { "${info.last_us} us" }
+            let caps_txt: str = v2_caps_summary(info.caps_mask)
+            let name_col: u32 = if info.enabled { COL_TEXT } else { COL_TEXT_MUTED }
+            let timing_col: u32 = if info.traps > 0u32 { COL_TRAP } else { COL_TEXT_MUTED }
+            let caps_col: u32 = if v2_has_host_caps(info.caps_mask) { COL_WARN } else { COL_TEXT_SEC }
+
+            marrow.UiV2.glyph_run("probe.slot.${slot}.id", "slot ${slot}", ix + 6.0f32, ry + 3.0f32, 0u8, 1.0f32, name_col, marrow.GLYPH_FLAG_SHADOW)
+            marrow.UiV2.glyph_run("probe.slot.${slot}.caps", caps_txt, ix + 6.0f32, ry + 15.0f32, 0u8, 1.0f32, caps_col, marrow.GLYPH_FLAG_SHADOW)
+
+            let badge_x: f32 = ix + iw - 6.0f32 - badge_w
+            let badge_r: marrow.Rect = marrow.rect(badge_x, ry + 2.0f32, badge_w, badge_h)
+            marrow.UiV2.surface(
+                badge_r,
+                v2_style(
+                    if is_bi { V2_COL_BADGE_BUILTIN_BG } else { V2_COL_BADGE_EXT_BG },
+                    if is_bi { V2_COL_BADGE_BUILTIN_BD } else { V2_COL_BADGE_EXT_BD },
+                ),
+            )
+            marrow.UiV2.glyph_run(
+                "probe.slot.${slot}.origin",
+                origin,
+                badge_x + 6.0f32,
+                ry + 6.0f32,
+                0u8,
+                1.0f32,
+                if is_bi { COL_TEXT_MUTED } else { COL_HEALTHY },
+                marrow.GLYPH_FLAG_SHADOW,
+            )
+            let tw_us: f32 = snap_px(marrow.UiV2.measure_text(timing, 0u8, 1.0f32, marrow.GLYPH_FLAG_SHADOW))
+            marrow.UiV2.glyph_run("probe.slot.${slot}.us", timing, badge_x - tw_us - 6.0f32, ry + 15.0f32, 0u8, 1.0f32, timing_col, marrow.GLYPH_FLAG_SHADOW)
+
+            if ry + row_h < bottom {
+                marrow.UiV2.surface(marrow.rect(ix + 4.0f32, ry + row_h - 1.0f32, iw - 8.0f32, 1.0f32), v2_style(V2_COL_DIVIDER, 0u32))
+            }
+            ry += row_h
+            shown += 1u32
+        }
+        slot += 1u32
+    }
+    if shown == 0u32 {
+        marrow.UiV2.glyph_run("probe.empty", "No mods loaded", ix + 6.0f32, well_y + 8.0f32, 0u8, 1.0f32, COL_TEXT_MUTED, marrow.GLYPH_FLAG_SHADOW)
+    }
+    marrow.UiV2.r#region("probe.drawer", panel_r, true)
+}
+
+/// Standalone 0-argument `.ClientTick` entrypoint invoked by fused `.bmod` shims.
+/// Reads `KEY_F8` and `KEY_ESCAPE` with zero heap allocations.
+pub fn on_client_tick() -> u64 needs { marrow.Core, marrow.Input } {
+    let _f8: bool = marrow.Input.key_down(marrow.KEY_F8)
+    let _esc: bool = marrow.Input.key_down(marrow.KEY_ESCAPE)
+    marrow.Core.tick()
+}
+
+/// Standalone 0-argument `.Hud2d` entrypoint invoked by fused `.bmod` shims.
+/// Renders the Probe inspector drawer while `KEY_F8` is held, listing populated
+/// mods honestly as `Built-in` vs `External`.
+pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.Input } {
+    if !marrow.Input.key_down(marrow.KEY_F8) {
+        return
+    }
+    let st: ProbeState = ProbeState.new()
+    st.open = true
+    render_hud_v2(st)
+}

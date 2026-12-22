@@ -1,0 +1,926 @@
+package com.marrow.hostcore;
+
+import java.util.Objects;
+
+/**
+ * Zero-allocation, lock-free SPSC serializer and round-trip verifier for the
+ * canonical 8 MiB off-heap {@code ChunkIngestRing}, matching
+ * {@code packages/engine/chunk/ingest.blood} byte-for-byte.
+ *
+ * <p>Uses the 192-byte cache-line-isolated {@code wire.DualRingHeader}:
+ * {@code HEAD = 0x00}, {@code TAIL = 0x40}, {@code CAP = 0x80},
+ * {@code DROPPED = 0x88}, followed by a power-of-two circular byte buffer
+ * starting at {@code 0xC0}. Every record is 8-byte aligned and stored
+ * contiguously without splitting across the ring end; when remaining tail
+ * bytes are smaller than {@code total_bytes}, the producer writes the
+ * {@code 0xFFFFFFFF} wrap marker at offset {@code 0x00} of the tail and places
+ * the record at data offset {@code 0}.
+ *
+ * <p>Canonical 32-byte little-endian {@code ChunkIngestRecord} header:
+ * <ul>
+ *   <li>{@code 0x00 total_bytes: u32 LE} ({@code 0xFFFFFFFF} wrap marker)</li>
+ *   <li>{@code 0x04 op_mode: u8} ({@code 0=UNIFORM, 1=INDIRECT_PALETTED,
+ *       2=DIRECT_GLOBAL, 3=LEGACY_1710_SPLIT, 0xFE=UNLOAD_COLUMN, 0xFF=UNLOAD_SECTION})</li>
+ *   <li>{@code 0x05 bpe: u8}</li>
+ *   <li>{@code 0x06 flags: u16 LE} (bit 0 {@code PLAYER_EDIT}, bit 1 {@code HAS_SKY_ARRAY},
+ *       bit 2 {@code HAS_BLOCK_ARRAY}, bits 4..7 sky fill, bits 8..11 block fill,
+ *       bit 12 {@code HAS_BIOMES_64})</li>
+ *   <li>{@code 0x08 dim: i32 LE}</li>
+ *   <li>{@code 0x0C sx: i32 LE}</li>
+ *   <li>{@code 0x10 sy: i32 LE}</li>
+ *   <li>{@code 0x14 sz: i32 LE}</li>
+ *   <li>{@code 0x18 palette_len: u16 LE}</li>
+ *   <li>{@code 0x1A long_count: u16 LE}</li>
+ *   <li>{@code 0x1C generation: u32 LE}</li>
+ * </ul>
+ *
+ * <p>Payload starting at {@code 0x20} (all sections little-endian):
+ * {@code u16[palette_len]} (zero-padded to an 8-byte boundary) followed by
+ * {@code u64[long_count]}, optional {@code 2048 B} sky light nibble array,
+ * optional {@code 2048 B} block light nibble array, and optional
+ * {@code 64 x u32} ({@code 256 B}) biome ID array.
+ */
+public final class ChunkIngestBridge {
+    // wire.DualRingHeader offsets (192 B, matching HostAbi and DualSpscRing).
+    public static final long RING_OFF_HEAD = HostAbi.RING_OFF_HEAD;
+    public static final long RING_OFF_TAIL = HostAbi.RING_OFF_TAIL;
+    public static final long RING_OFF_CAP = HostAbi.RING_OFF_CAP;
+    public static final long RING_OFF_DROPPED = HostAbi.RING_OFF_DROPPED;
+    public static final long RING_HEADER_BYTES = HostAbi.RING_HEADER_BYTES;
+
+    /** Default circular data capacity of {@code ChunkIngestRing} (8 MiB, power of two). */
+    public static final long DEFAULT_RING_CAPACITY = 8L * 1024L * 1024L;
+
+    /** Total off-heap byte size for the default 8 MiB ring ({@code 192 + 8,388,608}). */
+    public static final long DEFAULT_RING_TOTAL_BYTES = RING_HEADER_BYTES + DEFAULT_RING_CAPACITY;
+
+    /** Minimum power-of-two data capacity in bytes. */
+    public static final long MIN_RING_CAPACITY = 64L;
+
+    /** Maximum power-of-two data capacity in bytes (1 GiB). */
+    public static final long MAX_RING_CAPACITY = 1L << 30;
+
+    /** Fixed byte size of the {@code ChunkIngestRecord} header. */
+    public static final int RECORD_HEADER_BYTES = 32;
+
+    /** Required byte alignment of every record and payload sub-section. */
+    public static final int RECORD_ALIGN_BYTES = 8;
+
+    /** Sentinel written to {@code total_bytes} ({@code 0x00}) when wrapping to offset {@code 0}. */
+    public static final int WRAP_MARKER = 0xFFFFFFFF;
+
+    // ChunkIngestRecord header field offsets.
+    public static final int REC_OFF_TOTAL_BYTES = 0x00;
+    public static final int REC_OFF_OP_MODE = 0x04;
+    public static final int REC_OFF_BPE = 0x05;
+    public static final int REC_OFF_FLAGS = 0x06;
+    public static final int REC_OFF_DIM = 0x08;
+    public static final int REC_OFF_SX = 0x0C;
+    public static final int REC_OFF_SY = 0x10;
+    public static final int REC_OFF_SZ = 0x14;
+    public static final int REC_OFF_PALETTE_LEN = 0x18;
+    public static final int REC_OFF_LONG_COUNT = 0x1A;
+    public static final int REC_OFF_GENERATION = 0x1C;
+    public static final int REC_OFF_PAYLOAD = 0x20;
+
+    // ChunkIngestRecord op_mode values (u8).
+    public static final int OP_UNIFORM = 0;
+    public static final int OP_INDIRECT_PALETTED = 1;
+    public static final int OP_DIRECT_GLOBAL = 2;
+    public static final int OP_LEGACY_1710_SPLIT = 3;
+    public static final int OP_UNLOAD_COLUMN = 0xFE;
+    public static final int OP_UNLOAD_SECTION = 0xFF;
+
+    // ChunkIngestRecord flags bitmask (u16 LE).
+    public static final int FLAG_PLAYER_EDIT = 1 << 0;
+    public static final int FLAG_HAS_SKY_ARRAY = 1 << 1;
+    public static final int FLAG_HAS_BLOCK_ARRAY = 1 << 2;
+    public static final int FLAG_SKY_FILL_SHIFT = 4;
+    public static final int FLAG_SKY_FILL_MASK = 0x0F << FLAG_SKY_FILL_SHIFT;
+    public static final int FLAG_BLOCK_FILL_SHIFT = 8;
+    public static final int FLAG_BLOCK_FILL_MASK = 0x0F << FLAG_BLOCK_FILL_SHIFT;
+    public static final int FLAG_HAS_BIOMES_64 = 1 << 12;
+
+    /** Bitmask of all defined {@code flags} bits accepted by {@link #writeSection}. */
+    public static final int VALID_FLAGS_MASK =
+        FLAG_PLAYER_EDIT
+            | FLAG_HAS_SKY_ARRAY
+            | FLAG_HAS_BLOCK_ARRAY
+            | FLAG_SKY_FILL_MASK
+            | FLAG_BLOCK_FILL_MASK
+            | FLAG_HAS_BIOMES_64;
+
+    private static final int OPTIONAL_ARRAYS_MASK =
+        FLAG_HAS_SKY_ARRAY | FLAG_HAS_BLOCK_ARRAY | FLAG_HAS_BIOMES_64;
+
+    // Section geometry and packing constants.
+    public static final int SECTION_VOLUME = 4096;
+    public static final int LIGHT_ARRAY_BYTES = 2048;
+    public static final int BIOME_COUNT = 64;
+    public static final int BIOME_ARRAY_BYTES = BIOME_COUNT * 4;
+    public static final int MAX_INDIRECT_BPE = 8;
+    public static final int DIRECT_BPE_15 = 15;
+    public static final int DIRECT_BPE_16 = 16;
+    public static final int DIRECT_LONG_COUNT = 1024;
+    public static final int MAX_INDIRECT_PALETTE_LEN = 256;
+    public static final int MAX_U16 = 0xFFFF;
+    public static final int MAX_LIGHT_FILL = 15;
+
+    private static final short[] EMPTY_SHORTS = new short[0];
+    private static final long[] EMPTY_LONGS = new long[0];
+
+    private ChunkIngestBridge() {}
+
+    /**
+     * Reusable mutable container holding one decoded {@code ChunkIngestRecord}.
+     *
+     * <p>Use {@link #preallocated()} for steady-state zero-allocation reads with
+     * {@link #readSection(OffHeapRegion, SectionRecord)}. When a section omits sky light,
+     * block light, or biomes, the corresponding {@code has*()} accessor returns {@code false};
+     * backing arrays are retained for reuse rather than cleared to {@code null}.
+     */
+    public static final class SectionRecord {
+        public int totalBytes;
+        public int opMode;
+        public int bpe;
+        public int flags;
+        public int dim;
+        public int sx;
+        public int sy;
+        public int sz;
+        public int paletteLen;
+        public int longCount;
+        public int generation;
+        public short[] palette = EMPTY_SHORTS;
+        public long[] longs = EMPTY_LONGS;
+        public byte[] skyLight;
+        public byte[] blockLight;
+        public int[] biomes;
+
+        /** Creates an empty record whose backing arrays grow lazily on demand. */
+        public SectionRecord() {}
+
+        /** Creates a record pre-sized for full indirect/direct sections plus light and biomes. */
+        public static SectionRecord preallocated() {
+            SectionRecord rec = new SectionRecord();
+            rec.palette = new short[MAX_INDIRECT_PALETTE_LEN];
+            rec.longs = new long[DIRECT_LONG_COUNT];
+            rec.skyLight = new byte[LIGHT_ARRAY_BYTES];
+            rec.blockLight = new byte[LIGHT_ARRAY_BYTES];
+            rec.biomes = new int[BIOME_COUNT];
+            return rec;
+        }
+
+        /** Returns {@code true} if {@link #FLAG_PLAYER_EDIT} is set. */
+        public boolean isPlayerEdit() {
+            return (flags & FLAG_PLAYER_EDIT) != 0;
+        }
+
+        /** Returns {@code true} if a 2,048-byte sky light nibble array was decoded into {@link #skyLight}. */
+        public boolean hasSkyArray() {
+            return (flags & FLAG_HAS_SKY_ARRAY) != 0;
+        }
+
+        /** Returns {@code true} if a 2,048-byte block light nibble array was decoded into {@link #blockLight}. */
+        public boolean hasBlockArray() {
+            return (flags & FLAG_HAS_BLOCK_ARRAY) != 0;
+        }
+
+        /** Returns {@code true} if a 64-entry {@code u32} biome array was decoded into {@link #biomes}. */
+        public boolean hasBiomes64() {
+            return (flags & FLAG_HAS_BIOMES_64) != 0;
+        }
+
+        /** Returns the uniform sky-light fill nibble ({@code 0..15}) from {@code flags} bits 4..7. */
+        public int skyFill() {
+            return ChunkIngestBridge.skyFill(flags);
+        }
+
+        /** Returns the uniform block-light fill nibble ({@code 0..15}) from {@code flags} bits 8..11. */
+        public int blockFill() {
+            return ChunkIngestBridge.blockFill(flags);
+        }
+
+        void ensurePalette(int len) {
+            if (palette == null || palette.length < len) {
+                palette = len == 0 ? EMPTY_SHORTS : new short[len];
+            }
+        }
+
+        void ensureLongs(int len) {
+            if (longs == null || longs.length < len) {
+                longs = len == 0 ? EMPTY_LONGS : new long[len];
+            }
+        }
+
+        void ensureSkyLight() {
+            if (skyLight == null || skyLight.length < LIGHT_ARRAY_BYTES) {
+                skyLight = new byte[LIGHT_ARRAY_BYTES];
+            }
+        }
+
+        void ensureBlockLight() {
+            if (blockLight == null || blockLight.length < LIGHT_ARRAY_BYTES) {
+                blockLight = new byte[LIGHT_ARRAY_BYTES];
+            }
+        }
+
+        void ensureBiomes() {
+            if (biomes == null || biomes.length < BIOME_COUNT) {
+                biomes = new int[BIOME_COUNT];
+            }
+        }
+    }
+
+    /** Returns {@code true} if {@code capacity} is a supported power-of-two ring data capacity. */
+    public static boolean isValidCapacity(long capacity) {
+        return capacity >= MIN_RING_CAPACITY
+            && capacity <= MAX_RING_CAPACITY
+            && (capacity & (capacity - 1L)) == 0L;
+    }
+
+    /** Returns {@code 192 + dataCapacity} after validating {@code dataCapacity}. */
+    public static long totalBytesForCapacity(long dataCapacity) {
+        validateCapacity(dataCapacity);
+        return RING_HEADER_BYTES + dataCapacity;
+    }
+
+    /** Allocates and initializes a 128-byte-aligned 8 MiB {@code ChunkIngestRing}. */
+    public static OffHeapRegion allocateRing(NativeBackend backend) {
+        return allocateRing(backend, DEFAULT_RING_CAPACITY);
+    }
+
+    /** Allocates and initializes a 128-byte-aligned {@code ChunkIngestRing} with {@code dataCapacity}. */
+    public static OffHeapRegion allocateRing(NativeBackend backend, long dataCapacity) {
+        Objects.requireNonNull(backend, "backend");
+        validateCapacity(dataCapacity);
+        OffHeapRegion region = backend.allocAligned(RING_HEADER_BYTES + dataCapacity, HostAbi.ALIGNMENT);
+        return initRing(region, dataCapacity);
+    }
+
+    /** Initializes {@code region} with a 192-byte {@code wire.DualRingHeader} for {@code dataCapacity}. */
+    public static OffHeapRegion initRing(OffHeapRegion region, long dataCapacity) {
+        Objects.requireNonNull(region, "region");
+        validateCapacity(dataCapacity);
+        long required = RING_HEADER_BYTES + dataCapacity;
+        if (region.byteSize() < required) {
+            throw new IllegalArgumentException(
+                "Region too small for ChunkIngestRing: need " + required + " B, got " + region.byteSize() + " B"
+            );
+        }
+        region.fillZero(0L, RING_HEADER_BYTES);
+        region.putLong(RING_OFF_CAP, dataCapacity);
+        region.putLong(RING_OFF_DROPPED, 0L);
+        region.storeLongRelease(RING_OFF_TAIL, 0L);
+        region.storeLongRelease(RING_OFF_HEAD, 0L);
+        return region;
+    }
+
+    /** Resets cursors and overflow drop count while preserving capacity (single-threaded only). */
+    public static void resetRing(OffHeapRegion ring) {
+        readValidatedCapacity(ring);
+        ring.putLong(RING_OFF_DROPPED, 0L);
+        ring.storeLongRelease(RING_OFF_TAIL, 0L);
+        ring.storeLongRelease(RING_OFF_HEAD, 0L);
+    }
+
+    /** Returns the validated circular data capacity in bytes. */
+    public static long capacity(OffHeapRegion ring) {
+        return readValidatedCapacity(ring);
+    }
+
+    /** Returns the producer head cursor with acquire ordering. */
+    public static long head(OffHeapRegion ring) {
+        Objects.requireNonNull(ring, "ring");
+        return ring.loadLongAcquire(RING_OFF_HEAD);
+    }
+
+    /** Returns the consumer tail cursor with acquire ordering. */
+    public static long tail(OffHeapRegion ring) {
+        Objects.requireNonNull(ring, "ring");
+        return ring.loadLongAcquire(RING_OFF_TAIL);
+    }
+
+    /** Returns the monotonic overflow drop count. */
+    public static long dropped(OffHeapRegion ring) {
+        Objects.requireNonNull(ring, "ring");
+        return ring.getLong(RING_OFF_DROPPED);
+    }
+
+    /** Returns currently queued bytes (including any active wrap padding). */
+    public static long usedBytes(OffHeapRegion ring) {
+        Objects.requireNonNull(ring, "ring");
+        long h = ring.loadLongAcquire(RING_OFF_HEAD);
+        long t = ring.loadLongAcquire(RING_OFF_TAIL);
+        return h - t;
+    }
+
+    /** Returns approximate free bytes remaining in the circular buffer. */
+    public static long freeBytes(OffHeapRegion ring) {
+        long cap = readValidatedCapacity(ring);
+        long used = ring.loadLongAcquire(RING_OFF_HEAD) - ring.loadLongAcquire(RING_OFF_TAIL);
+        return Long.compareUnsigned(used, cap) >= 0 ? 0L : (cap - used);
+    }
+
+    /** Returns {@code true} when {@code head == tail}. */
+    public static boolean isEmpty(OffHeapRegion ring) {
+        Objects.requireNonNull(ring, "ring");
+        return ring.loadLongAcquire(RING_OFF_HEAD) == ring.loadLongAcquire(RING_OFF_TAIL);
+    }
+
+    /** Rounds a non-negative byte count up to the next multiple of 8. */
+    public static int align8(int bytes) {
+        if (bytes < 0 || bytes > Integer.MAX_VALUE - 7) {
+            throw new IllegalArgumentException("Invalid byte length for 8-byte alignment: " + bytes);
+        }
+        return (bytes + 7) & ~7;
+    }
+
+    /** Returns {@code true} if {@code opMode} is a defined {@code OP_*} constant. */
+    public static boolean isValidOpMode(int opMode) {
+        return opMode == OP_UNIFORM
+            || opMode == OP_INDIRECT_PALETTED
+            || opMode == OP_DIRECT_GLOBAL
+            || opMode == OP_LEGACY_1710_SPLIT
+            || opMode == OP_UNLOAD_COLUMN
+            || opMode == OP_UNLOAD_SECTION;
+    }
+
+    /**
+     * Returns the exact {@code SimpleBitStorage} non-spanning {@code long[]} length for a
+     * 4,096-voxel section at {@code bpe}, matching {@code packages/engine/chunk/padded_snapshot.blood}.
+     */
+    public static int requiredLongCount(int bpe) {
+        if (bpe == 0) {
+            return 0;
+        }
+        if (bpe >= 1 && bpe <= MAX_INDIRECT_BPE) {
+            int entriesPerLong = 64 / bpe;
+            return (SECTION_VOLUME + entriesPerLong - 1) / entriesPerLong;
+        }
+        if (bpe == DIRECT_BPE_15 || bpe == DIRECT_BPE_16) {
+            return DIRECT_LONG_COUNT;
+        }
+        throw new IllegalArgumentException("Unsupported bitsPerEntry: " + bpe);
+    }
+
+    /** Returns the canonical {@code op_mode} for {@code bpe} ({@code 0}, {@code 1..8}, or {@code 15..16}). */
+    public static int opModeForBpe(int bpe) {
+        if (bpe == 0) {
+            return OP_UNIFORM;
+        }
+        if (bpe >= 1 && bpe <= MAX_INDIRECT_BPE) {
+            return OP_INDIRECT_PALETTED;
+        }
+        if (bpe == DIRECT_BPE_15 || bpe == DIRECT_BPE_16) {
+            return OP_DIRECT_GLOBAL;
+        }
+        throw new IllegalArgumentException("Unsupported bitsPerEntry: " + bpe);
+    }
+
+    /** Returns the 8-byte-padded byte length of {@code u16[paletteLen]}. */
+    public static int palettePaddedBytes(int paletteLen) {
+        if (paletteLen < 0 || paletteLen > MAX_U16) {
+            throw new IllegalArgumentException("paletteLen out of u16 range: " + paletteLen);
+        }
+        return align8(paletteLen * 2);
+    }
+
+    /** Computes the exact 8-byte-aligned {@code total_bytes} of one {@code ChunkIngestRecord}. */
+    public static int computeRecordBytes(int paletteLen, int longCount, int flags) {
+        if (paletteLen < 0 || paletteLen > MAX_U16) {
+            throw new IllegalArgumentException("paletteLen out of u16 range: " + paletteLen);
+        }
+        if (longCount < 0 || longCount > MAX_U16) {
+            throw new IllegalArgumentException("longCount out of u16 range: " + longCount);
+        }
+        int total = RECORD_HEADER_BYTES + palettePaddedBytes(paletteLen) + (longCount * 8);
+        if ((flags & FLAG_HAS_SKY_ARRAY) != 0) {
+            total += LIGHT_ARRAY_BYTES;
+        }
+        if ((flags & FLAG_HAS_BLOCK_ARRAY) != 0) {
+            total += LIGHT_ARRAY_BYTES;
+        }
+        if ((flags & FLAG_HAS_BIOMES_64) != 0) {
+            total += BIOME_ARRAY_BYTES;
+        }
+        return total;
+    }
+
+    /** Packs the canonical 16-bit {@code ChunkIngestRecord.flags} word. */
+    public static int packFlags(
+        boolean playerEdit,
+        boolean hasSkyArray,
+        boolean hasBlockArray,
+        int skyFill,
+        int blockFill,
+        boolean hasBiomes64
+    ) {
+        if (skyFill < 0 || skyFill > MAX_LIGHT_FILL) {
+            throw new IllegalArgumentException("skyFill out of range [0, 15]: " + skyFill);
+        }
+        if (blockFill < 0 || blockFill > MAX_LIGHT_FILL) {
+            throw new IllegalArgumentException("blockFill out of range [0, 15]: " + blockFill);
+        }
+        int flags = 0;
+        if (playerEdit) {
+            flags |= FLAG_PLAYER_EDIT;
+        }
+        if (hasSkyArray) {
+            flags |= FLAG_HAS_SKY_ARRAY;
+        }
+        if (hasBlockArray) {
+            flags |= FLAG_HAS_BLOCK_ARRAY;
+        }
+        flags |= (skyFill << FLAG_SKY_FILL_SHIFT);
+        flags |= (blockFill << FLAG_BLOCK_FILL_SHIFT);
+        if (hasBiomes64) {
+            flags |= FLAG_HAS_BIOMES_64;
+        }
+        return flags;
+    }
+
+    /** Extracts the sky-light fill nibble ({@code 0..15}) from {@code flags}. */
+    public static int skyFill(int flags) {
+        return (flags >>> FLAG_SKY_FILL_SHIFT) & 0x0F;
+    }
+
+    /** Extracts the block-light fill nibble ({@code 0..15}) from {@code flags}. */
+    public static int blockFill(int flags) {
+        return (flags >>> FLAG_BLOCK_FILL_SHIFT) & 0x0F;
+    }
+
+    /** Convenience overload writing the full lengths of {@code palette} and {@code longs}. */
+    public static boolean writeSection(
+        OffHeapRegion ring,
+        int opMode,
+        int bpe,
+        int flags,
+        int dim,
+        int sx,
+        int sy,
+        int sz,
+        int generation,
+        short[] palette,
+        long[] longs,
+        byte[] skyLight2048,
+        byte[] blockLight2048,
+        int[] biomes64
+    ) {
+        int palLen = palette != null ? palette.length : 0;
+        int lngLen = longs != null ? longs.length : 0;
+        return writeSection(
+            ring, opMode, bpe, flags, dim, sx, sy, sz, generation,
+            palette, palLen, longs, lngLen, skyLight2048, blockLight2048, biomes64
+        );
+    }
+
+    /** Convenience helper for an {@link #OP_UNIFORM} single-valued section ({@code stateIdU16} in {@code 0..65535}). */
+    public static boolean writeUniform(
+        OffHeapRegion ring,
+        int dim,
+        int sx,
+        int sy,
+        int sz,
+        int generation,
+        boolean playerEdit,
+        int stateIdU16,
+        int skyFill,
+        int blockFill,
+        byte[] skyLight2048,
+        byte[] blockLight2048,
+        int[] biomes64
+    ) {
+        if (stateIdU16 < 0 || stateIdU16 > MAX_U16) {
+            throw new IllegalArgumentException("stateIdU16 out of range [0, 65535]: " + stateIdU16);
+        }
+        int flags = packFlags(
+            playerEdit,
+            skyLight2048 != null,
+            blockLight2048 != null,
+            skyFill,
+            blockFill,
+            biomes64 != null
+        );
+        short[] pal = new short[] { (short) stateIdU16 };
+        return writeSection(
+            ring, OP_UNIFORM, 0, flags, dim, sx, sy, sz, generation,
+            pal, 1, null, 0, skyLight2048, blockLight2048, biomes64
+        );
+    }
+
+    /** Enqueues a 32-byte {@link #OP_UNLOAD_SECTION} record. */
+    public static boolean writeUnloadSection(OffHeapRegion ring, int dim, int sx, int sy, int sz, int generation) {
+        return writeSection(
+            ring, OP_UNLOAD_SECTION, 0, 0, dim, sx, sy, sz, generation,
+            null, 0, null, 0, null, null, null
+        );
+    }
+
+    /** Enqueues a 32-byte {@link #OP_UNLOAD_COLUMN} record ({@code sy = 0}). */
+    public static boolean writeUnloadColumn(OffHeapRegion ring, int dim, int sx, int sz, int generation) {
+        return writeSection(
+            ring, OP_UNLOAD_COLUMN, 0, 0, dim, sx, 0, sz, generation,
+            null, 0, null, 0, null, null, null
+        );
+    }
+
+    /**
+     * Serializes one {@code ChunkIngestRecord} directly into {@code ring} without intermediate
+     * heap allocations (producer thread only).
+     *
+     * <p>Returns {@code true} on success after publishing the updated {@code head} cursor with
+     * release ordering. Returns {@code false} and increments {@link #RING_OFF_DROPPED} without
+     * mutating {@code head} or writing a wrap marker if the ring lacks contiguous space (or if
+     * {@code total_bytes > cap}).
+     *
+     * @throws IllegalArgumentException if any header field or array slice violates the canonical contract.
+     */
+    public static boolean writeSection(
+        OffHeapRegion ring,
+        int opMode,
+        int bpe,
+        int flags,
+        int dim,
+        int sx,
+        int sy,
+        int sz,
+        int generation,
+        short[] palette,
+        int paletteLen,
+        long[] longs,
+        int longCount,
+        byte[] skyLight2048,
+        byte[] blockLight2048,
+        int[] biomes64
+    ) {
+        long cap = readValidatedCapacity(ring);
+        validateWriteArgs(
+            opMode, bpe, flags, palette, paletteLen, longs, longCount,
+            skyLight2048, blockLight2048, biomes64
+        );
+
+        int palRawBytes = paletteLen * 2;
+        int palPadBytes = align8(palRawBytes);
+        boolean hasSky = (flags & FLAG_HAS_SKY_ARRAY) != 0;
+        boolean hasBlock = (flags & FLAG_HAS_BLOCK_ARRAY) != 0;
+        boolean hasBiomes = (flags & FLAG_HAS_BIOMES_64) != 0;
+        int totalBytes = RECORD_HEADER_BYTES
+            + palPadBytes
+            + (longCount * 8)
+            + (hasSky ? LIGHT_ARRAY_BYTES : 0)
+            + (hasBlock ? LIGHT_ARRAY_BYTES : 0)
+            + (hasBiomes ? BIOME_ARRAY_BYTES : 0);
+
+        if (totalBytes > cap) {
+            incrementDropped(ring);
+            return false;
+        }
+
+        long head = ring.getLong(RING_OFF_HEAD);
+        long tail = ring.loadLongAcquire(RING_OFF_TAIL);
+        if ((head & 7L) != 0L || (tail & 7L) != 0L) {
+            throw new IllegalStateException("Corrupt unaligned ChunkIngestRing cursors: head=" + head + " tail=" + tail);
+        }
+        long used = head - tail;
+        if (Long.compareUnsigned(used, cap) > 0) {
+            throw new IllegalStateException(
+                "Corrupt ChunkIngestRing cursors: head=" + head + " tail=" + tail + " cap=" + cap
+            );
+        }
+        long free = cap - used;
+        long mask = cap - 1L;
+        long wPos = head & mask;
+        long tailRem = cap - wPos;
+        boolean needsWrap = totalBytes > tailRem;
+        long advance = needsWrap ? (tailRem + totalBytes) : totalBytes;
+        if (Long.compareUnsigned(advance, free) > 0) {
+            incrementDropped(ring);
+            return false;
+        }
+
+        long writePos = wPos;
+        if (needsWrap) {
+            long wrapOff = RING_HEADER_BYTES + wPos;
+            ring.putInt(wrapOff, WRAP_MARKER);
+            ring.putInt(wrapOff + 4L, 0);
+            writePos = 0L;
+        }
+
+        long base = RING_HEADER_BYTES + writePos;
+        ring.putInt(base + REC_OFF_TOTAL_BYTES, totalBytes);
+        ring.putByte(base + REC_OFF_OP_MODE, (byte) opMode);
+        ring.putByte(base + REC_OFF_BPE, (byte) bpe);
+        ring.putShort(base + REC_OFF_FLAGS, (short) flags);
+        ring.putInt(base + REC_OFF_DIM, dim);
+        ring.putInt(base + REC_OFF_SX, sx);
+        ring.putInt(base + REC_OFF_SY, sy);
+        ring.putInt(base + REC_OFF_SZ, sz);
+        ring.putShort(base + REC_OFF_PALETTE_LEN, (short) paletteLen);
+        ring.putShort(base + REC_OFF_LONG_COUNT, (short) longCount);
+        ring.putInt(base + REC_OFF_GENERATION, generation);
+
+        long cursor = base + REC_OFF_PAYLOAD;
+        for (int i = 0; i < paletteLen; i++) {
+            ring.putShort(cursor, palette[i]);
+            cursor += 2L;
+        }
+        int padZeroShorts = (palPadBytes - palRawBytes) >>> 1;
+        for (int i = 0; i < padZeroShorts; i++) {
+            ring.putShort(cursor, (short) 0);
+            cursor += 2L;
+        }
+        for (int i = 0; i < longCount; i++) {
+            ring.putLong(cursor, longs[i]);
+            cursor += 8L;
+        }
+        if (hasSky) {
+            ring.putBytes(cursor, skyLight2048, 0, LIGHT_ARRAY_BYTES);
+            cursor += LIGHT_ARRAY_BYTES;
+        }
+        if (hasBlock) {
+            ring.putBytes(cursor, blockLight2048, 0, LIGHT_ARRAY_BYTES);
+            cursor += LIGHT_ARRAY_BYTES;
+        }
+        if (hasBiomes) {
+            for (int i = 0; i < BIOME_COUNT; i++) {
+                ring.putInt(cursor, biomes64[i]);
+                cursor += 4L;
+            }
+        }
+
+        ring.storeLongRelease(RING_OFF_HEAD, head + advance);
+        return true;
+    }
+
+    /**
+     * Reads and validates the next {@code ChunkIngestRecord} from {@code ring} into {@code out}
+     * (consumer thread only).
+     *
+     * <p>Returns {@code false} if the ring is empty, or {@code true} after decoding the record
+     * and publishing the updated {@code tail} cursor with release ordering. Throws
+     * {@link IllegalStateException} without advancing {@code tail} if cursors, wrap marker, or
+     * record framing are corrupt.
+     */
+    public static boolean readSection(OffHeapRegion ring, SectionRecord out) {
+        Objects.requireNonNull(out, "out");
+        long cap = readValidatedCapacity(ring);
+        long mask = cap - 1L;
+        long r0 = ring.getLong(RING_OFF_TAIL);
+        long head = ring.loadLongAcquire(RING_OFF_HEAD);
+        if ((r0 & 7L) != 0L || (head & 7L) != 0L) {
+            throw new IllegalStateException("Corrupt unaligned ChunkIngestRing cursors: head=" + head + " tail=" + r0);
+        }
+        long used0 = head - r0;
+        if (Long.compareUnsigned(used0, cap) > 0) {
+            throw new IllegalStateException(
+                "Corrupt ChunkIngestRing cursors: head=" + head + " tail=" + r0 + " cap=" + cap
+            );
+        }
+        if (used0 == 0L) {
+            return false;
+        }
+
+        long r = r0;
+        long base = -1L;
+        int totalBytes = 0;
+        for (int step = 0; step < 2; step++) {
+            long avail = head - r;
+            if (avail == 0L) {
+                throw new IllegalStateException("Corrupt ChunkIngestRing: dangling wrap marker at tail=" + r0);
+            }
+            if (Long.compareUnsigned(avail, 4L) < 0) {
+                throw new IllegalStateException("Corrupt ChunkIngestRing: truncated record length avail=" + avail);
+            }
+            long rPos = r & mask;
+            long tailRem = cap - rPos;
+            long off = RING_HEADER_BYTES + rPos;
+            int first = ring.getInt(off);
+            if (first == WRAP_MARKER) {
+                if (rPos == 0L || step > 0 || Long.compareUnsigned(avail, tailRem) < 0) {
+                    throw new IllegalStateException(
+                        "Corrupt ChunkIngestRing wrap marker: rPos=" + rPos + " avail=" + avail + " tailRem=" + tailRem
+                    );
+                }
+                r += tailRem;
+                continue;
+            }
+            if (tailRem < RECORD_HEADER_BYTES) {
+                throw new IllegalStateException(
+                    "Corrupt ChunkIngestRing: missing wrap marker with tailRem=" + tailRem
+                );
+            }
+            if (Long.compareUnsigned(avail, RECORD_HEADER_BYTES) < 0) {
+                throw new IllegalStateException("Corrupt ChunkIngestRing: truncated header avail=" + avail);
+            }
+            if (first < RECORD_HEADER_BYTES || (first & 7) != 0
+                || first > tailRem
+                || Long.compareUnsigned(first, avail) > 0) {
+                throw new IllegalStateException(
+                    "Corrupt ChunkIngestRing total_bytes=" + first + " avail=" + avail + " tailRem=" + tailRem
+                );
+            }
+            base = off;
+            totalBytes = first;
+            break;
+        }
+        if (base < 0L) {
+            throw new IllegalStateException("Corrupt ChunkIngestRing: repeated wrap marker");
+        }
+
+        int opMode = ring.getByte(base + REC_OFF_OP_MODE) & 0xFF;
+        int bpe = ring.getByte(base + REC_OFF_BPE) & 0xFF;
+        int flags = ring.getShort(base + REC_OFF_FLAGS) & 0xFFFF;
+        int dim = ring.getInt(base + REC_OFF_DIM);
+        int sx = ring.getInt(base + REC_OFF_SX);
+        int sy = ring.getInt(base + REC_OFF_SY);
+        int sz = ring.getInt(base + REC_OFF_SZ);
+        int paletteLen = ring.getShort(base + REC_OFF_PALETTE_LEN) & 0xFFFF;
+        int longCount = ring.getShort(base + REC_OFF_LONG_COUNT) & 0xFFFF;
+        int generation = ring.getInt(base + REC_OFF_GENERATION);
+
+        if (!isValidRecordHeader(opMode, bpe, flags, paletteLen, longCount)) {
+            throw new IllegalStateException(
+                "Corrupt ChunkIngestRecord header: opMode=" + opMode
+                    + " bpe=" + bpe + " flags=0x" + Integer.toHexString(flags)
+                    + " paletteLen=" + paletteLen + " longCount=" + longCount
+            );
+        }
+        int expectedBytes = computeRecordBytes(paletteLen, longCount, flags);
+        if (totalBytes != expectedBytes) {
+            throw new IllegalStateException(
+                "Corrupt ChunkIngestRecord total_bytes: header=" + totalBytes + " expected=" + expectedBytes
+            );
+        }
+
+        out.ensurePalette(paletteLen);
+        out.ensureLongs(longCount);
+        boolean hasSky = (flags & FLAG_HAS_SKY_ARRAY) != 0;
+        boolean hasBlock = (flags & FLAG_HAS_BLOCK_ARRAY) != 0;
+        boolean hasBiomes = (flags & FLAG_HAS_BIOMES_64) != 0;
+        if (hasSky) {
+            out.ensureSkyLight();
+        }
+        if (hasBlock) {
+            out.ensureBlockLight();
+        }
+        if (hasBiomes) {
+            out.ensureBiomes();
+        }
+
+        long cursor = base + REC_OFF_PAYLOAD;
+        short[] dstPal = out.palette;
+        for (int i = 0; i < paletteLen; i++) {
+            dstPal[i] = ring.getShort(cursor);
+            cursor += 2L;
+        }
+        cursor = base + REC_OFF_PAYLOAD + palettePaddedBytes(paletteLen);
+        long[] dstLongs = out.longs;
+        for (int i = 0; i < longCount; i++) {
+            dstLongs[i] = ring.getLong(cursor);
+            cursor += 8L;
+        }
+        if (hasSky) {
+            ring.getBytes(cursor, out.skyLight, 0, LIGHT_ARRAY_BYTES);
+            cursor += LIGHT_ARRAY_BYTES;
+        }
+        if (hasBlock) {
+            ring.getBytes(cursor, out.blockLight, 0, LIGHT_ARRAY_BYTES);
+            cursor += LIGHT_ARRAY_BYTES;
+        }
+        if (hasBiomes) {
+            int[] dstBiomes = out.biomes;
+            for (int i = 0; i < BIOME_COUNT; i++) {
+                dstBiomes[i] = ring.getInt(cursor);
+                cursor += 4L;
+            }
+        }
+
+        out.totalBytes = totalBytes;
+        out.opMode = opMode;
+        out.bpe = bpe;
+        out.flags = flags;
+        out.dim = dim;
+        out.sx = sx;
+        out.sy = sy;
+        out.sz = sz;
+        out.paletteLen = paletteLen;
+        out.longCount = longCount;
+        out.generation = generation;
+
+        ring.storeLongRelease(RING_OFF_TAIL, r + totalBytes);
+        return true;
+    }
+
+    /**
+     * Convenience overload allocating a fresh exact-sized {@link SectionRecord}, or returning
+     * {@code null} when the ring is empty.
+     */
+    public static SectionRecord readSection(OffHeapRegion ring) {
+        SectionRecord out = new SectionRecord();
+        return readSection(ring, out) ? out : null;
+    }
+
+    private static void validateCapacity(long capacity) {
+        if (!isValidCapacity(capacity)) {
+            throw new IllegalArgumentException(
+                "ChunkIngestRing capacity must be a power of two in ["
+                    + MIN_RING_CAPACITY + ", " + MAX_RING_CAPACITY + "], got " + capacity
+            );
+        }
+    }
+
+    private static long readValidatedCapacity(OffHeapRegion ring) {
+        Objects.requireNonNull(ring, "ring");
+        if (ring.byteSize() < RING_HEADER_BYTES + MIN_RING_CAPACITY) {
+            throw new IllegalArgumentException("Region too small for ChunkIngestRing: " + ring.byteSize() + " B");
+        }
+        long cap = ring.getLong(RING_OFF_CAP);
+        validateCapacity(cap);
+        if (ring.byteSize() < RING_HEADER_BYTES + cap) {
+            throw new IllegalArgumentException(
+                "Region size " + ring.byteSize() + " is smaller than header + cap " + (RING_HEADER_BYTES + cap)
+            );
+        }
+        return cap;
+    }
+
+    private static void validateWriteArgs(
+        int opMode,
+        int bpe,
+        int flags,
+        short[] palette,
+        int paletteLen,
+        long[] longs,
+        int longCount,
+        byte[] skyLight2048,
+        byte[] blockLight2048,
+        int[] biomes64
+    ) {
+        if ((flags & ~VALID_FLAGS_MASK) != 0) {
+            throw new IllegalArgumentException("Unsupported flags bits set: 0x" + Integer.toHexString(flags));
+        }
+        if (bpe < 0 || bpe > 0xFF) {
+            throw new IllegalArgumentException("bpe out of u8 range: " + bpe);
+        }
+        if (paletteLen < 0 || paletteLen > MAX_U16) {
+            throw new IllegalArgumentException("paletteLen out of u16 range: " + paletteLen);
+        }
+        if (longCount < 0 || longCount > MAX_U16) {
+            throw new IllegalArgumentException("longCount out of u16 range: " + longCount);
+        }
+        if (!isValidRecordHeader(opMode, bpe, flags, paletteLen, longCount)) {
+            throw new IllegalArgumentException(
+                "Invalid ChunkIngestRecord header: opMode=" + opMode
+                    + " bpe=" + bpe + " flags=0x" + Integer.toHexString(flags)
+                    + " paletteLen=" + paletteLen + " longCount=" + longCount
+            );
+        }
+        if (paletteLen > 0 && (palette == null || palette.length < paletteLen)) {
+            throw new IllegalArgumentException("palette array is null or shorter than paletteLen=" + paletteLen);
+        }
+        if (longCount > 0 && (longs == null || longs.length < longCount)) {
+            throw new IllegalArgumentException("longs array is null or shorter than longCount=" + longCount);
+        }
+        if ((flags & FLAG_HAS_SKY_ARRAY) != 0 && (skyLight2048 == null || skyLight2048.length < LIGHT_ARRAY_BYTES)) {
+            throw new IllegalArgumentException("FLAG_HAS_SKY_ARRAY set but skyLight2048 is null or < 2048 B");
+        }
+        if ((flags & FLAG_HAS_BLOCK_ARRAY) != 0 && (blockLight2048 == null || blockLight2048.length < LIGHT_ARRAY_BYTES)) {
+            throw new IllegalArgumentException("FLAG_HAS_BLOCK_ARRAY set but blockLight2048 is null or < 2048 B");
+        }
+        if ((flags & FLAG_HAS_BIOMES_64) != 0 && (biomes64 == null || biomes64.length < BIOME_COUNT)) {
+            throw new IllegalArgumentException("FLAG_HAS_BIOMES_64 set but biomes64 is null or < 64 ints");
+        }
+    }
+
+    private static boolean isValidRecordHeader(int opMode, int bpe, int flags, int paletteLen, int longCount) {
+        switch (opMode) {
+            case OP_UNIFORM:
+                return bpe == 0 && longCount == 0 && paletteLen <= 1;
+            case OP_INDIRECT_PALETTED:
+                return bpe >= 1
+                    && bpe <= MAX_INDIRECT_BPE
+                    && paletteLen <= (1 << bpe)
+                    && longCount == requiredLongCount(bpe);
+            case OP_DIRECT_GLOBAL:
+                return (bpe == DIRECT_BPE_15 || bpe == DIRECT_BPE_16)
+                    && paletteLen == 0
+                    && longCount == DIRECT_LONG_COUNT;
+            case OP_LEGACY_1710_SPLIT:
+                return true;
+            case OP_UNLOAD_COLUMN:
+            case OP_UNLOAD_SECTION:
+                return bpe == 0
+                    && paletteLen == 0
+                    && longCount == 0
+                    && (flags & OPTIONAL_ARRAYS_MASK) == 0;
+            default:
+                return false;
+        }
+    }
+
+    private static void incrementDropped(OffHeapRegion ring) {
+        long cur = ring.getLong(RING_OFF_DROPPED);
+        ring.putLong(RING_OFF_DROPPED, cur + 1L);
+    }
+}

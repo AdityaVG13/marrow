@@ -437,6 +437,12 @@ priv fn ra_t_zero_alloc_probe(
     if pack_region_origins_ubo(reg.table, 10_000_000.25f64, 64.0f64, -10_000_000.5f64, mut ubo) {
         acc += 1u64
     }
+    if pack_region_origins_local_ubo(reg.table, mut ubo) {
+        acc += 1u64
+    }
+    if region_camera_rel(reg.rx, reg.ry, reg.rz, 10_000_000.25f64, 64.0f64, -10_000_000.5f64) is .Some(_) {
+        acc += 1u64
+    }
     if region_compute_visible_face_masks(reg.table, 8.0f64, 8.0f64, 8.0f64, mut masks) {
         acc += 1u64
     }
@@ -487,4 +493,243 @@ test "upsert_section handles negative coordinates and does not leak a region slo
     assert arena.remove_section(-1i32, -1i32, -1i32)
     assert arena.total_active_sections == 0u32
     assert arena.active_region_count == 1u32
+}
+
+priv fn ra_t_count_tag(
+    s: view std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>>,
+    want: gl_api.GlCallTag,
+) -> u64 {
+    std.sync.Shared.with_mutex<gl_api.MockGlState, u64>(s, |mut st: gl_api.MockGlState| -> u64 {
+        let count: u64 = 0u64
+        let i: u64 = 0u64
+        while i < st.call_log.len() {
+            if st.call_log[i] == want {
+                count += 1u64
+            }
+            i += 1u64
+        }
+        count
+    })
+}
+
+priv fn ra_t_clear_log(s: view std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>>) {
+    std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut st: gl_api.MockGlState| {
+        st.call_log.clear()
+    })
+}
+
+test "pack_region_origins_local_ubo plus region_camera_rel preserves f64 precision without double-subtract" {
+    let arena: TerrainRegionArena = TerrainRegionArena.new(64u32, 96u32)
+    let mesh1: chunk.BakedSectionMesh = ra_t_make_single_bucket_mesh(chunk.LAYER_SOLID, chunk.BAKED_BUCKET_UP, 1u32)
+
+    // 625,007 * 16 = 10,000,112 -> region rx = 78,125 (base = 10,000,000), local lx = 7 (112 blocks).
+    let sx: i32 = 625_007i32
+    let sy: i32 = 5i32
+    let sz: i32 = -1i32
+    assert arena.upsert_section(sx, sy, sz, mesh1) is .Some(_)
+    let ridx: u32 = match arena.find_region_for_section(sx, sy, sz) {
+        .Some(v) => v,
+        .None => {
+            assert false
+            return
+        },
+    }
+    let ubo_a: [u8; 4096] = [RA_T_SENTINEL; 4096]
+    let ubo_b: [u8; 4096] = [RA_T_SENTINEL; 4096]
+    let reg_rx: i32 = arena.regions[ridx.to_u64()].rx
+    let reg_ry: i32 = arena.regions[ridx.to_u64()].ry
+    let reg_rz: i32 = arena.regions[ridx.to_u64()].rz
+    assert pack_region_origins_local_ubo(arena.regions[ridx.to_u64()].table, mut ubo_a)
+    assert pack_region_origins_local_ubo(arena.regions[ridx.to_u64()].table, mut ubo_b)
+
+    let slot: u64 = chunk.region_section_slot(sx, sy, sz).to_u64()
+    let off: u64 = slot * 16u64
+    let lx: f32 = wire.get_f32_le(ubo_a, off + 0u64)
+    let ly: f32 = wire.get_f32_le(ubo_a, off + 4u64)
+    let lz: f32 = wire.get_f32_le(ubo_a, off + 8u64)
+    let lw: f32 = wire.get_f32_le(ubo_a, off + 12u64)
+    assert lx == 112.0f32 && ly == 16.0f32 && lz == 112.0f32 && lw == 1.0f32
+    // Unoccupied slot stays 0.
+    let empty_off: u64 = ((slot + 1u64) & 255u64) * 16u64
+    assert wire.get_f32_le(ubo_a, empty_off + 12u64) == 0.0f32
+
+    // Combine with f64 region_camera_rel at two distinct cameras: exact match, never double-subtracted.
+    let cam_x: f64 = 10_000_000.25f64
+    let cam_y: f64 = 64.5f64
+    let cam_z: f64 = -16.125f64
+    let rel: (f32, f32, f32) = match region_camera_rel(reg_rx, reg_ry, reg_rz, cam_x, cam_y, cam_z) {
+        .Some(v) => v,
+        .None => {
+            assert false
+            return
+        },
+    }
+    assert rel.0 + lx == (sx.to_f64() * 16.0f64 - cam_x).to_f32()
+    assert rel.1 + ly == (sy.to_f64() * 16.0f64 - cam_y).to_f32()
+    assert rel.2 + lz == (sz.to_f64() * 16.0f64 - cam_z).to_f32()
+    assert rel.0 + lx == 111.75f32
+    assert rel.2 + lz == 0.125f32
+    // UBO bytes are completely independent of camera motion.
+    assert ubo_a[off] == ubo_b[off] && ubo_a[off + 12u64] == ubo_b[off + 12u64]
+
+    // Non-finite camera returns .None.
+    assert region_camera_rel(reg_rx, reg_ry, reg_rz, std.f64.NAN, 0.0f64, 0.0f64) is .None
+}
+
+test "upsert_section_gen and remove_section_gen reject generation regressions and tombstone unloads" {
+    let arena: TerrainRegionArena = TerrainRegionArena.new(64u32, 96u32)
+    let m1: chunk.BakedSectionMesh = ra_t_make_single_bucket_mesh(chunk.LAYER_SOLID, chunk.BAKED_BUCKET_UP, 1u32)
+    let m2: chunk.BakedSectionMesh = ra_t_make_single_bucket_mesh(chunk.LAYER_SOLID, chunk.BAKED_BUCKET_UP, 2u32)
+
+    // Generation 0 is rejected (<= initial slot_gen 0) without leaking a region slot.
+    assert arena.upsert_section_gen(0i32, 0i32, 0i32, 0u32, m1) is .None
+    assert arena.active_region_count == 0u32
+    assert arena.upload_stats.stale_generations_rejected == 1u64
+
+    // Generation 5 succeeds.
+    assert arena.upsert_section_gen(0i32, 0i32, 0i32, 5u32, m1) == .Some((0u32, 0u16))
+    assert arena.slot_generation(0i32, 0i32, 0i32) == 5u32
+
+    // Regressions (5 and 4) rejected without touching span or dirty flag.
+    arena.regions[0u64].origins_dirty = false
+    assert arena.upsert_section_gen(0i32, 0i32, 0i32, 5u32, m2) is .None
+    assert arena.upsert_section_gen(0i32, 0i32, 0i32, 4u32, m2) is .None
+    assert !arena.regions[0u64].origins_dirty
+    assert arena.regions[0u64].table.entries[0u64].vertex_span_len == 4u32
+
+    // Generation 6 replaces cleanly.
+    assert arena.upsert_section_gen(0i32, 0i32, 0i32, 6u32, m2) == .Some((0u32, 0u16))
+    assert arena.regions[0u64].table.entries[0u64].vertex_span_len == 8u32
+    assert arena.slot_generation(0i32, 0i32, 0i32) == 6u32
+
+    // Stale remove (<= 6) rejected; generation 7 removes and records tombstone.
+    assert !arena.remove_section_gen(0i32, 0i32, 0i32, 6u32)
+    assert arena.total_active_sections == 1u32
+    assert arena.remove_section_gen(0i32, 0i32, 0i32, 7u32)
+    assert arena.total_active_sections == 0u32
+    assert arena.slot_generation(0i32, 0i32, 0i32) == 7u32
+
+    // Stale worker mesh (gen 7) cannot resurrect tombstoned slot; gen 8 succeeds.
+    assert arena.upsert_section_gen(0i32, 0i32, 0i32, 7u32, m1) is .None
+    assert arena.upsert_section_gen(0i32, 0i32, 0i32, 8u32, m1) == .Some((0u32, 0u16))
+}
+
+test "MockGlDispatch: dirty-slice upsert, zero per-frame UBO DMA on camera motion, and draw_visible_regions" {
+    let s = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(s) } {
+        let arena: TerrainRegionArena = TerrainRegionArena.with_backend(256u32, 384u32, .ElementsBaseVertex32)
+        assert arena.init_gpu(REGION_ARENA_MAX_DRAWS_PER_PASS)
+
+        let g: GpuPipeline = init_gpu(0u64, "")
+        let prog: u32 = compile_program_uncached(mut g, VSH_TERRAIN_REGION, FSH_TERRAIN_REGION)
+        assert prog != 0u32
+        bind_program_3d(prog)
+
+        // Upsert one 2-quad section (8 verts = 128 B, 12 indices = 48 B) at (0, 0, -2).
+        let m_front: chunk.BakedSectionMesh = ra_t_make_single_bucket_mesh(chunk.LAYER_SOLID, chunk.BAKED_BUCKET_SOUTH, 2u32)
+        assert arena.upsert_section_gpu(0i32, 0i32, -2i32, 1u32, m_front) is .Some(_)
+        // Only the 128 B vertex slice and 48 B index slice were uploaded (not 4,096 B / 1,536 B full arena).
+        assert arena.upload_stats.vertex_bytes_uploaded == 128u64
+        assert arena.upload_stats.index_bytes_uploaded == 48u64
+        assert arena.upload_stats.origin_ubo_uploads == 0u64
+
+        // Upsert a second 1-quad cutout section in a different region behind camera (0, 0, 2).
+        let m_back: chunk.BakedSectionMesh = ra_t_make_single_bucket_mesh(chunk.LAYER_CUTOUT, chunk.BAKED_BUCKET_NORTH, 1u32)
+        assert arena.upsert_section_gpu(0i32, 0i32, 2i32, 1u32, m_back) is .Some(_)
+        assert arena.upload_stats.vertex_bytes_uploaded == 128u64 + 64u64
+        assert arena.upload_stats.index_bytes_uploaded == 48u64 + 24u64
+
+        // Stale generation issues zero GL calls and uploads zero bytes.
+        ra_t_clear_log(s)
+        assert arena.upsert_section_gpu(0i32, 0i32, -2i32, 1u32, m_back) is .None
+        assert ra_t_count_tag(s, .UpdateBuffer) == 0u64
+
+        // Frame 1: draw Solid looking down -Z. Only front region draws; uploads its 4 KiB UBO once.
+        let plan: RegionDrawPlan = RegionDrawPlan.with_capacity(REGION_ARENA_MAX_DRAWS_PER_PASS.to_u64())
+        let fr: math.Frustum = ra_t_neg_z_frustum(256.0f32)
+        ra_t_clear_log(s)
+        let st1: DrawVisibleRegionsStats = arena.draw_visible_regions(prog, .Solid, fr, 0.0f64, 0.0f64, 0.0f64, mut plan)
+        assert st1.regions_drawn == 1u32
+        assert st1.regions_skipped == 1u32
+        assert st1.origin_ubos_uploaded == 1u32
+        assert st1.draw_calls == 1u32
+        assert st1.total_quads == 2u64
+        assert ra_t_count_tag(s, .UpdateBuffer) == 1u64
+        assert ra_t_count_tag(s, .BindUboBase) == 1u64
+        assert ra_t_count_tag(s, .Uniform4f) == 1u64
+        assert ra_t_count_tag(s, .MultiDrawElementsBaseVertex) == 1u64
+
+        // Frame 2: move camera (no section edits) -> 0 UpdateBuffer DMA, 1 Uniform4f, 1 multi-draw!
+        ra_t_clear_log(s)
+        let st2: DrawVisibleRegionsStats = arena.draw_visible_regions(prog, .Solid, fr, 0.375f64, 1.25f64, 0.5f64, mut plan)
+        assert st2.regions_drawn == 1u32
+        assert st2.origin_ubos_uploaded == 0u32
+        assert ra_t_count_tag(s, .UpdateBuffer) == 0u64
+        assert ra_t_count_tag(s, .BindUboBase) == 1u64
+        assert ra_t_count_tag(s, .Uniform4f) == 1u64
+        assert ra_t_count_tag(s, .MultiDrawElementsBaseVertex) == 1u64
+
+        // Frame 3: dirty section upsert triggers slice upload (2 UpdateBuffer) and re-dirties UBO (1 UpdateBuffer on next draw).
+        ra_t_clear_log(s)
+        let m_edit: chunk.BakedSectionMesh = ra_t_make_single_bucket_mesh(chunk.LAYER_SOLID, chunk.BAKED_BUCKET_SOUTH, 3u32)
+        assert arena.upsert_section_gpu(0i32, 0i32, -2i32, 2u32, m_edit) is .Some(_)
+        assert ra_t_count_tag(s, .UpdateBuffer) == 2u64
+        assert arena.upload_stats.vertex_bytes_uploaded == 128u64 + 64u64 + 192u64
+        assert arena.upload_stats.index_bytes_uploaded == 48u64 + 24u64 + 72u64
+        ra_t_clear_log(s)
+        let st3: DrawVisibleRegionsStats = arena.draw_visible_regions(prog, .Solid, fr, 0.375f64, 1.25f64, 0.5f64, mut plan)
+        assert st3.origin_ubos_uploaded == 1u32
+        assert st3.total_quads == 3u64
+        assert ra_t_count_tag(s, .UpdateBuffer) == 1u64
+
+        // Unaligned vertex/index span slices fail closed with zero UpdateBuffer calls.
+        ra_t_clear_log(s)
+        let bad_v: [u8; 15] = [0u8; 15]
+        let bad_i: [u8; 3] = [0u8; 3]
+        let ok_i: [u8; 4] = [0u8; 4]
+        let ok_v: [u8; 16] = [0u8; 16]
+        assert !arena.upload_section_spans_gpu(0u32, 0u32, bad_v, 0u32, ok_i)
+        assert !arena.upload_section_spans_gpu(0u32, 0u32, ok_v, 0u32, bad_i)
+        assert ra_t_count_tag(s, .UpdateBuffer) == 0u64
+
+        // Compatibility upload_region_origins_gpu does zero DMA when clean and rejects NaN.
+        assert !arena.upload_region_origins_gpu(0u32, std.f64.NAN, 0.0f64, 0.0f64)
+        assert arena.upload_region_origins_gpu(0u32, 999.0f64, 12.0f64, -50.0f64)
+        assert ra_t_count_tag(s, .UpdateBuffer) == 0u64
+
+        // Non-finite camera in draw_visible_regions returns zero draws and emits zero GL calls.
+        ra_t_clear_log(s)
+        let st_nan: DrawVisibleRegionsStats = arena.draw_visible_regions(prog, .Solid, fr, std.f64.INFINITY, 0.0f64, 0.0f64, mut plan)
+        assert st_nan.regions_drawn == 0u32 && st_nan.draw_calls == 0u32
+        assert ra_t_count_tag(s, .MultiDrawElementsBaseVertex) == 0u64
+
+        // Large-coordinate draw at x = 10,000,000 draws only the visible region in front of camera.
+        let far_sx: i32 = 625_000i32
+        let far_sz: i32 = 625_000i32
+        let m_tr: chunk.BakedSectionMesh = ra_t_make_single_bucket_mesh(chunk.LAYER_TRANSLUCENT, chunk.BAKED_BUCKET_SOUTH, 1u32)
+        assert arena.upsert_section_gpu(far_sx, 0i32, far_sz - 2i32, 1u32, m_tr) is .Some(_)
+        let st_far: DrawVisibleRegionsStats = arena.draw_visible_regions(
+            prog,
+            .Translucent,
+            fr,
+            10_000_000.5f64,
+            8.0f64,
+            10_000_000.5f64,
+            mut plan,
+        )
+        assert st_far.regions_drawn == 1u32
+        assert st_far.origin_ubos_uploaded == 1u32
+        assert st_far.total_quads == 1u64
+
+        // Allocation failure rollback when acquiring a new region leaves zero leaks.
+        gl_api.mock_gl_fail_next_alloc(s)
+        assert arena.upsert_section_gpu(16i32, 0i32, 0i32, 1u32, m_front) is .None
+        assert arena.active_region_count == 3u32
+
+        gl_api.GlDispatch.delete_program(prog)
+        destroy_gpu(mut g)
+        arena.destroy_gpu()
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
 }

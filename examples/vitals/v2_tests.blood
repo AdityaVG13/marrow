@@ -1,0 +1,128 @@
+namespace vitals
+
+@budget(max_heap_allocs: 0)
+priv fn v2t_budget_client_tick() -> u64 needs { marrow.Core, marrow.Input } {
+    on_client_tick()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn v2t_budget_tick_v2(mut st: VitalsState, mut inp: VitalsV2Input) needs { marrow.Core, marrow.Input } {
+    tick_v2(mut st, mut inp)
+}
+
+priv fn v2t_whole(v: f32) -> bool {
+    std.f32.is_finite(v) && v == std.f32.floor(v)
+}
+
+test "vitals_v2_tick_zero_alloc_and_f6_toggle" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    let st: VitalsState = VitalsState.new()
+    let inp: VitalsV2Input = VitalsV2Input.new()
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.frame = 10u64
+        s.dt = 1.0f32 / 120.0f32
+    })
+
+    let t: u64 = provide { marrow.SimHostV2(sim) } {
+        v2t_budget_tick_v2(mut st, mut inp)
+        v2t_budget_client_tick()
+    }
+    assert t == 10u64 && st.visible && st.fps_ewma > 100.0f32
+
+    marrow.sim_set_key(sim, marrow.KEY_F6, true)
+    provide { marrow.SimHostV2(sim) } { v2t_budget_tick_v2(mut st, mut inp) }
+    assert !st.visible && inp.prev_f6
+    // Holding F6 does not flicker visibility.
+    provide { marrow.SimHostV2(sim) } { v2t_budget_tick_v2(mut st, mut inp) }
+    assert !st.visible
+    marrow.sim_set_key(sim, marrow.KEY_F6, false)
+    provide { marrow.SimHostV2(sim) } { v2t_budget_tick_v2(mut st, mut inp) }
+    assert !st.visible
+    marrow.sim_set_key(sim, marrow.KEY_F6, true)
+    provide { marrow.SimHostV2(sim) } { v2t_budget_tick_v2(mut st, mut inp) }
+    assert st.visible
+}
+
+test "vitals_v2_hud_honest_unmeasured_and_contiguous_sparkline" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    // Unmeasured dt == 0 reports honest `-- FPS | -- ms | 0 mods`.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.dt = 0.0f32
+    })
+    provide { marrow.SimHostV2(sim) } { on_hud_2d() }
+    let unmeas_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        let i: u64 = 0u64
+        while i < s.surfaces.len() {
+            let (_l, r, style) = s.surfaces[i]
+            if style.radius_px != 0u8 || !v2t_whole(r.x) || !v2t_whole(r.y) || !v2t_whole(r.w) || !v2t_whole(r.h) {
+                return false
+            }
+            i += 1u64
+        }
+        s.tree.len() > 0u64 && s.tree[0u64].id == "vitals.summary" && s.tree[0u64].label == "-- FPS | -- ms | 0 mods"
+    })
+    assert unmeas_ok
+
+    // Expanded view with live mods and 40 recorded samples draws contiguous gap-free sparkline bars.
+    marrow.sim_advance_frame(sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.dt = 0.010f32
+        s.mods.push(marrow.ModInfo { slot: 0u32, caps_mask: 1u64, hooks_mask: 1u64, traps: 0u32, enabled: true, last_us: 120u32 })
+        s.mods.push(marrow.ModInfo { slot: 1u32, caps_mask: 2u64, hooks_mask: 1u64, traps: 0u32, enabled: true, last_us: 45u32 })
+    })
+    let st: VitalsState = VitalsState.new()
+    st.expanded = true
+    st.boot_us = 1800u64
+    let k: u32 = 0u32
+    while k < 44u32 {
+        record_frame(mut st, 0.008f32 + (k % 5u32).to_f32() * 0.001f32)
+        k += 1u32
+    }
+    let inp: VitalsV2Input = VitalsV2Input.new()
+    provide { marrow.SimHostV2(sim) } { render_hud_v2(mut st, mut inp) }
+
+    let bar_col: u32 = fps_color(st)
+    let spark_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        let saw_mod_count: bool = false
+        let saw_top_mod: bool = false
+        let ti: u64 = 0u64
+        while ti < s.tree.len() {
+            if s.tree[ti].id == "vitals.summary" && s.tree[ti].label.contains("2 mods") {
+                saw_mod_count = true
+            }
+            if s.tree[ti].id == "vitals.mod.0" && s.tree[ti].label == "slot 0 | 120 us" {
+                saw_top_mod = true
+            }
+            ti += 1u64
+        }
+        let well_x: f32 = 0.0f32
+        let well_w: f32 = 0.0f32
+        let prev_end: f32 = 0.0f32
+        let bars: u64 = 0u64
+        let si: u64 = 0u64
+        while si < s.surfaces.len() {
+            let (_l, r, style) = s.surfaces[si]
+            if style.radius_px != 0u8 || !v2t_whole(r.x) || !v2t_whole(r.y) || !v2t_whole(r.w) || !v2t_whole(r.h) {
+                return false
+            }
+            if style.rgba0 == V2_COL_WELL_BG && style.rgba1 == V2_COL_WELL_BORDER {
+                well_x = r.x + 2.0f32
+                well_w = r.w - 4.0f32
+                prev_end = well_x
+            } else if style.rgba0 == bar_col && style.flags == 0u8 {
+                if r.w < 1.0f32 || r.h < 1.0f32 || r.x != prev_end {
+                    return false
+                }
+                prev_end = r.x + r.w
+                bars += 1u64
+            }
+            si += 1u64
+        }
+        saw_mod_count && saw_top_mod && bars == 40u64 && well_w > 0.0f32 && prev_end == well_x + well_w
+    })
+    assert spark_ok
+}

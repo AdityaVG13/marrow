@@ -1,0 +1,1147 @@
+package com.marrow.hostcore;
+
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.function.BiConsumer;
+
+/**
+ * Pure Java 8 verification suite for {@link VirtualPackV2} and
+ * {@link ChunkIngestBridge}. Runs on JDK 25 (FFM and forced JNI) and JRE 8.
+ */
+public final class VirtualPackV2Test {
+    private static int checksPassed;
+
+    private VirtualPackV2Test() {}
+
+    public static void main(String[] args) throws Exception {
+        int feature = NativeBackend.javaFeatureVersion();
+        String forced = System.getProperty(NativeBackend.BACKEND_PROPERTY, "").trim();
+        NativeBackend backend = NativeBackend.create();
+        System.out.println(
+            "[VirtualPackV2Test] java=" + feature
+                + " forced='" + forced + "'"
+                + " backend=" + backend.backendName()
+        );
+
+        try {
+            testMultiSlotPrecedence();
+            testAssetsVsDataNamespacesAndListing();
+            testLegacy17PluralFallbackAndMcmeta();
+            testTraversalRejection();
+            testPackMcmetaSynthesisAndOverride();
+            testBinarySearchScaleAndHashCollision();
+            testOffHeapSlotAndClotFileMount(backend);
+
+            testChunkIngestHeaderAndLayout(backend);
+            testChunkIngestRoundTripAllModes(backend);
+            testChunkIngestWrapAndOverflow(backend);
+            testChunkIngestValidationAndCorruption(backend);
+            testChunkIngestThroughput(backend);
+        } finally {
+            backend.shutdown();
+        }
+
+        System.out.println(
+            "[VirtualPackV2Test] ALL PASS (" + checksPassed + " checks, backend=" + backend.backendName() + ")"
+        );
+    }
+
+    private static void testMultiSlotPrecedence() {
+        VirtualPackV2 vp = new VirtualPackV2(HostAbi.MC_1_21_1);
+        checkEq(0, vp.mountedSlotCount(), "initial mountedSlotCount");
+
+        VfsSection s0 = buildVfs(
+            entry("assets/ember/textures/block/a.png", "slot0-a"),
+            entry("data/ember/recipes/smelt.json", "{\"slot\":0}"),
+            entry("assets/ember/empty.bin", "")
+        );
+        VfsSection s1 = buildVfs(
+            entry("assets/ember/textures/block/a.png", "slot1-a"),
+            entry("assets/ember/textures/block/b.png", "slot1-b"),
+            entry("data/ember/recipes/smelt.json", "{\"slot\":1}"),
+            entry("data/ember/recipes/only1.json", "{\"only\":1}")
+        );
+        VfsSection s15 = buildVfs(
+            entry("assets/ember/textures/block/a.png", "slot15-a"),
+            entry("assets/ember/textures/block/b.png", "slot15-b"),
+            entry("assets/ember/textures/block/c.png", "slot15-c")
+        );
+
+        vp.mountSlot(0, s0.vfs, s0.arena);
+        vp.mountSlot(1, s1.vfs, s1.arena);
+        vp.mountSlot(15, s15.vfs, s15.arena);
+        checkEq(3, vp.mountedSlotCount(), "mountedSlotCount after 3 mounts");
+        check(vp.isSlotMounted(0) && vp.isSlotMounted(1) && vp.isSlotMounted(15), "slots mounted");
+        check(!vp.isSlotMounted(2), "slot 2 unmounted");
+        checkEq(3, vp.slotEntryCount(0), "slot 0 entry count");
+
+        checkStr("slot0-a", vp.getResource(false, "ember", "textures/block/a.png"), "slot 0 wins over 1 and 15");
+        checkStr("slot1-b", vp.getResource(false, "ember", "textures/block/b.png"), "slot 1 wins over 15");
+        checkStr("slot15-c", vp.getResource(false, "ember", "textures/block/c.png"), "slot 15 fallback");
+        checkStr("{\"slot\":0}", vp.getResource(true, "ember", "recipes/smelt.json"), "slot 0 data wins");
+        checkStr("{\"only\":1}", vp.getResource(true, "ember", "recipes/only1.json"), "slot 1 data fallback");
+
+        byte[] empty = vp.getResource(false, "ember", "empty.bin");
+        check(empty != null && empty.length == 0, "0-byte asset returns non-null empty array");
+        check(vp.resourceExists(false, "ember", "empty.bin"), "resourceExists true for 0-byte asset");
+        check(!vp.resourceExists(false, "ember", "missing.bin"), "resourceExists false for missing");
+
+        // Unmounting slot 0 reveals slot 1 immediately.
+        vp.unmountSlot(0);
+        checkEq(2, vp.mountedSlotCount(), "mountedSlotCount after unmount 0");
+        checkStr("slot1-a", vp.getResource(false, "ember", "textures/block/a.png"), "slot 1 revealed after unmount 0");
+        checkStr("{\"slot\":1}", vp.getResource(true, "ember", "recipes/smelt.json"), "slot 1 data revealed");
+
+        // Replacing slot 15 updates data.
+        VfsSection s15New = buildVfs(entry("assets/ember/textures/block/c.png", "slot15-new"));
+        vp.mountSlot(15, s15New.vfs, s15New.arena);
+        checkStr("slot15-new", vp.getResource(false, "ember", "textures/block/c.png"), "slot 15 replaced");
+
+        // Invalid slot bounds throw IllegalArgumentException.
+        expectIae(new Runnable() {
+            @Override public void run() { vp.mountSlot(-1, s0.vfs, s0.arena); }
+        }, "slot -1");
+        expectIae(new Runnable() {
+            @Override public void run() { vp.mountSlot(16, s0.vfs, s0.arena); }
+        }, "slot 16");
+        expectIae(new Runnable() {
+            @Override public void run() { vp.unmountSlot(16); }
+        }, "unmount 16");
+
+        vp.clear();
+        checkEq(0, vp.mountedSlotCount(), "clear empties all slots");
+        check(vp.getResource(false, "ember", "textures/block/b.png") == null, "cleared pack returns null");
+    }
+
+    private static void testAssetsVsDataNamespacesAndListing() {
+        VirtualPackV2 vp = new VirtualPackV2(HostAbi.MC_1_7_10);
+        VfsSection s0 = buildVfs(
+            entry("assets/ember/equipment", "exact-file"),
+            entry("assets/ember/equipment-dash", "dash-sibling"),
+            entry("assets/ember/equipment.json", "dot-sibling"),
+            entry("assets/ember/equipment/a.json", "slot0-eq-a"),
+            entry("assets/ember/equipment_extra/x.json", "extra-sibling"),
+            entry("assets/alpha/lang/en_us.json", "{}"),
+            entry("legacyns:textures/icon.png", "legacy-icon"),
+            entry("data/c/tags/item/ingots.json", "{\"values\":[]}"),
+            entry("data/ember/recipes/alloy.json", "{\"r\":0}"),
+            entry("pack.mcmeta", "{\"pack\":{\"pack_format\":1,\"description\":\"custom\"}}")
+        );
+        VfsSection s1 = buildVfs(
+            entry("assets/ember/equipment/a.json", "slot1-eq-a-shadowed"),
+            entry("assets/ember/equipment/z.json", "slot1-eq-z"),
+            entry("data/minecraft/tags/block/mineable.json", "{\"values\":[]}"),
+            entry("data/ember/recipes/alloy.json", "{\"r\":1}"),
+            entry("data/ember/loot_table/chest.json", "{\"pools\":[]}"),
+            // Malformed/unsafe entries that must be filtered out of namespaces and listings.
+            entry("assets/../evil/x.png", "bad"),
+            entry("assets/ember/../../secret.png", "bad"),
+            entry("data/bad:ns/x.json", "bad"),
+            entry("assets/ember//dup.png", "bad"),
+            entry("assets/ember/", "bad"),
+            entry(":missingns.png", "bad"),
+            entry("ember:/lead.png", "bad"),
+            entryRaw(new byte[] { 'a','s','s','e','t','s','/', (byte) 0xFF, '/', 'x' }, "bad-utf8".getBytes(StandardCharsets.UTF_8)),
+            entryRaw(new byte[] { 'd','a','t','a','/', 'e','m','b','e','r','/', (byte) 0xC0, (byte) 0xAF }, "overlong".getBytes(StandardCharsets.UTF_8))
+        );
+
+        vp.mountSlot(0, s0.vfs, s0.arena);
+        vp.mountSlot(1, s1.vfs, s1.arena);
+        vp.setExtraNamespaces(false, Arrays.asList("zeta", "", "..", "a/b", "a:b", "a\0b"));
+        vp.setExtraNamespaces(true, Arrays.asList("server_extra", "../nope"));
+
+        // Verify data/* is preserved even on 1.7.10 (fixing VirtualPack17 dropping data/*).
+        checkEq(
+            setOf("alpha", "ember", "legacyns", "zeta"),
+            vp.getNamespaces(false),
+            "client namespaces sorted and filtered"
+        );
+        checkEq(
+            setOf("c", "ember", "minecraft", "server_extra"),
+            vp.getNamespaces(true),
+            "server data namespaces sorted and preserved"
+        );
+        check(vp.skippedInvalidEntryCount() >= 9, "skipped malformed/unsafe VFS entries: " + vp.skippedInvalidEntryCount());
+
+        // Prefix without trailing slash matches exact + directory descendants, excluding '-' / '.' / '_' siblings.
+        final Map<String, String> listed = new LinkedHashMap<String, String>();
+        vp.listResources("ember", "equipment", new BiConsumer<String, byte[]>() {
+            @Override
+            public void accept(String path, byte[] data) {
+                listed.put(path, new String(data, StandardCharsets.UTF_8));
+            }
+        });
+        checkEq(
+            Arrays.asList("equipment", "equipment/a.json", "equipment/z.json"),
+            new ArrayList<String>(listed.keySet()),
+            "listResources exact + children in sorted order"
+        );
+        checkEq("exact-file", listed.get("equipment"), "listResources exact payload");
+        checkEq("slot0-eq-a", listed.get("equipment/a.json"), "listResources slot 0 wins");
+        checkEq("slot1-eq-z", listed.get("equipment/z.json"), "listResources includes slot 1");
+
+        // Prefix with trailing slash excludes exact file.
+        checkEq(
+            Arrays.asList("equipment/a.json", "equipment/z.json"),
+            vp.listPaths(false, "ember", "equipment/"),
+            "listPaths trailing slash excludes exact file"
+        );
+
+        // Data domain listing.
+        final Map<String, String> dataListed = new LinkedHashMap<String, String>();
+        vp.listResources(true, "ember", "", new BiConsumer<String, byte[]>() {
+            @Override
+            public void accept(String path, byte[] data) {
+                dataListed.put(path, new String(data, StandardCharsets.UTF_8));
+            }
+        });
+        checkEq(
+            Arrays.asList("loot_table/chest.json", "recipes/alloy.json"),
+            new ArrayList<String>(dataListed.keySet()),
+            "listResources data domain sorted"
+        );
+        checkEq("{\"r\":0}", dataListed.get("recipes/alloy.json"), "listResources data slot 0 wins");
+        checkStr("{\"values\":[]}", vp.getResource(true, "c", "tags/item/ingots.json"), "data tag lookup on 1.7.10");
+
+        // Legacy ns:path works only in assets domain, not data domain.
+        checkStr("legacy-icon", vp.getResource(false, "legacyns", "textures/icon.png"), "legacy colon asset");
+        check(vp.getResource(true, "legacyns", "textures/icon.png") == null, "legacy colon not served in data");
+        checkEq(
+            Collections.singletonList("textures/icon.png"),
+            vp.listPaths(false, "legacyns", "textures"),
+            "legacy colon listed"
+        );
+
+        // Returned namespace sets are unmodifiable.
+        boolean threw = false;
+        try {
+            vp.getNamespaces(true).add("mutate");
+        } catch (UnsupportedOperationException expected) {
+            threw = true;
+        }
+        check(threw, "getNamespaces returns unmodifiable set");
+    }
+
+    private static void testLegacy17PluralFallbackAndMcmeta() throws IOException {
+        VirtualPackV2 vp17 = new VirtualPackV2(HostAbi.MC_1_7_10);
+        check(vp17.isLegacyPluralFallbackEnabled(), "1.7.10 enables plural fallback");
+
+        VfsSection s0 = buildVfs(
+            entry("assets/ember/textures/item/ingot.png", "ingot-png"),
+            entry("assets/ember/textures/item/ingot.png.mcmeta", "{\"animation\":{\"frametime\":2}}"),
+            entry("assets/ember/textures/block/sub/ore.png", "ore-png"),
+            entry("assets/ember/textures/block/sub/ore.png.mcmeta", "{\"animation\":{\"frametime\":4}}"),
+            entry("assets/ember/textures/items/exact.png", "exact-plural"),
+            entry("assets/ember/textures/item/exact.png", "exact-singular"),
+            entry("assets/ember/textures/item/shared.png", "slot0-singular"),
+            entry("data/ember/textures/item/ingot.png", "data-singular")
+        );
+        VfsSection s1 = buildVfs(
+            entry("assets/ember/textures/items/shared.png", "slot1-plural")
+        );
+        vp17.mountSlot(0, s0.vfs, s0.arena);
+        vp17.mountSlot(1, s1.vfs, s1.arena);
+
+        checkStr("ingot-png", vp17.getResource(false, "ember", "textures/items/ingot.png"), "items->item .png");
+        checkStr(
+            "{\"animation\":{\"frametime\":2}}",
+            vp17.getResource(false, "ember", "textures/items/ingot.png.mcmeta"),
+            "items->item .png.mcmeta"
+        );
+        checkStr("ore-png", vp17.getResource(false, "ember", "textures/blocks/sub/ore.png"), "blocks->block nested .png");
+        checkStr(
+            "{\"animation\":{\"frametime\":4}}",
+            vp17.getResource(false, "ember", "textures/blocks/sub/ore.png.mcmeta"),
+            "blocks->block nested .png.mcmeta"
+        );
+        check(vp17.resourceExists(false, "ember", "textures/blocks/sub/ore.png.mcmeta"), "resourceExists via plural fallback");
+        checkStr("exact-plural", vp17.getResource(false, "ember", "textures/items/exact.png"), "exact plural wins in slot");
+        checkStr("slot0-singular", vp17.getResource(false, "ember", "textures/items/shared.png"), "slot 0 beats slot 1 plural");
+        check(vp17.getResource(true, "ember", "textures/items/ingot.png") == null, "no plural fallback in data/");
+
+        // openResource stream check.
+        try (InputStream in = vp17.openResource(false, "ember", "textures/items/ingot.png")) {
+            check(in != null, "openResource non-null");
+            byte[] buf = new byte[9];
+            checkEq(9, in.read(buf), "openResource read len");
+            checkStr("ingot-png", buf, "openResource content");
+        }
+        check(vp17.openResource(false, "ember", "textures/items/nope.png") == null, "openResource missing null");
+
+        // Disabled by default on 1.21.1 and 26.1.2.
+        VirtualPackV2 vp21 = new VirtualPackV2(HostAbi.MC_1_21_1);
+        VirtualPackV2 vp26 = new VirtualPackV2(HostAbi.MC_26_1_2);
+        vp21.mountSlot(0, s0.vfs, s0.arena);
+        vp26.mountSlot(0, s0.vfs, s0.arena);
+        check(!vp21.isLegacyPluralFallbackEnabled() && !vp26.isLegacyPluralFallbackEnabled(), "modern disables plural fallback");
+        check(vp21.getResource(false, "ember", "textures/items/ingot.png") == null, "1.21.1 no plural fallback");
+        check(vp26.getResource(false, "ember", "textures/blocks/sub/ore.png") == null, "26.1.2 no plural fallback");
+        checkStr("ingot-png", vp21.getResource(false, "ember", "textures/item/ingot.png"), "1.21.1 direct singular");
+    }
+
+    private static void testTraversalRejection() {
+        VirtualPackV2 vp = new VirtualPackV2(HostAbi.MC_1_21_1);
+        VfsSection sec = buildVfs(
+            entry("assets/secret/x.png", "secret"),
+            entry("assets/ember/a..b/c.png", "dotdot-in-name-ok"),
+            entry("sub/ok.txt", "root-ok"),
+            entry("assets/ember/../secret/x.png", "poison")
+        );
+        vp.mountSlot(0, sec.vfs, sec.arena);
+
+        String[] badPaths = {
+            null, "", "/", "/a.png", "a/", ".", "..", "../secret", "../secret/x.png",
+            "a/../secret", "a/..", "a/./b", "a//b", "a\\b", "a/b\0.png", "a:b", "a/\uD800.png"
+        };
+        for (int i = 0; i < badPaths.length; i++) {
+            String p = badPaths[i];
+            check(!VirtualPackV2.isSafePath(p), "isSafePath rejects index " + i);
+            check(vp.getResource(false, "ember", p) == null, "getResource rejects bad path index " + i);
+            check(!vp.resourceExists(false, "ember", p), "resourceExists rejects bad path index " + i);
+            check(vp.getRaw(p) == null, "getRaw rejects bad path index " + i);
+        }
+
+        String[] badNs = { null, "", ".", "..", "a/b", "a\\b", "a:b", "a\0b", "\uD800" };
+        for (int i = 0; i < badNs.length; i++) {
+            String ns = badNs[i];
+            check(!VirtualPackV2.isSafeNamespace(ns), "isSafeNamespace rejects index " + i);
+            check(vp.getResource(false, ns, "a.png") == null, "getResource rejects bad ns index " + i);
+            check(vp.listPaths(false, ns, null).isEmpty(), "listPaths rejects bad ns index " + i);
+        }
+
+        String[] badPrefixes = { "/", "/eq", "eq//", ".", "..", "../secret", "eq/../secret", "eq\\a", "eq\0", "eq/\uD800" };
+        for (int i = 0; i < badPrefixes.length; i++) {
+            check(vp.listPaths(false, "ember", badPrefixes[i]).isEmpty(), "listPaths rejects bad prefix index " + i);
+        }
+
+        check(vp.getRootResource((String[]) null) == null, "getRootResource null");
+        check(vp.getRootResource() == null, "getRootResource empty");
+        for (int i = 0; i < badNs.length; i++) {
+            String seg = badNs[i];
+            if (seg != null && seg.contains(":")) {
+                continue;
+            }
+            check(vp.getRootResource(seg) == null, "getRootResource rejects bad seg index " + i);
+            check(vp.getRootResource("ok", seg) == null, "getRootResource rejects nested bad seg index " + i);
+        }
+        check(vp.getRootResource("/pack.mcmeta") == null, "getRootResource rejects leading slash");
+        check(vp.getRootResource("pack.mcmeta\0") == null, "getRootResource rejects NUL");
+        checkStr("root-ok", vp.getRootResource("sub", "ok.txt"), "getRootResource valid multi-segment");
+        checkStr("dotdot-in-name-ok", vp.getResource(false, "ember", "a..b/c.png"), "dotdot inside segment allowed");
+        checkStr("root-ok", vp.getRaw("sub/ok.txt"), "getRaw valid key");
+        check(vp.getRaw("ember:../secret") == null, "getRaw rejects colon traversal");
+        check(vp.getRaw("../secret") == null, "getRaw rejects relative traversal");
+    }
+
+    private static void testPackMcmetaSynthesisAndOverride() {
+        VirtualPackV2 vp17 = new VirtualPackV2(HostAbi.MC_1_7_10, "Marrow 1.7.10");
+        VirtualPackV2 vp21 = new VirtualPackV2(HostAbi.MC_1_21_1);
+        VirtualPackV2 vp26 = new VirtualPackV2(HostAbi.MC_26_1_2, "Marrow 26.1.2");
+
+        checkEq(1, vp17.packFormat(), "1.7.10 pack_format");
+        checkEq(34, vp21.packFormat(), "1.21.1 pack_format");
+        checkEq(84, vp26.packFormat(), "26.1.2 pack_format");
+
+        checkStr(
+            "{\"pack\":{\"pack_format\":1,\"description\":\"Marrow 1.7.10\"}}",
+            vp17.getPackMcmeta(),
+            "1.7.10 canonical pack.mcmeta"
+        );
+        checkStr(
+            "{\"pack\":{\"pack_format\":34,\"supported_formats\":{\"min_inclusive\":15,\"max_inclusive\":99},\"description\":\"Marrow\"}}",
+            vp21.getPackMcmeta(),
+            "1.21.1 canonical pack.mcmeta"
+        );
+        checkStr(
+            "{\"pack\":{\"pack_format\":84,\"supported_formats\":{\"min_inclusive\":15,\"max_inclusive\":99},\"description\":\"Marrow 26.1.2\"}}",
+            vp26.getPackMcmeta(),
+            "26.1.2 canonical pack.mcmeta"
+        );
+
+        // JSON escaping in description.
+        checkEq(
+            "{\"pack\":{\"pack_format\":1,\"description\":\"a\\\"b\\\\c\\nd\\te\\u0007\"}}",
+            VirtualPackV2.synthesizePackMcmetaJson(HostAbi.MC_1_7_10, "a\"b\\c\nd\te\u0007"),
+            "pack.mcmeta JSON escaping"
+        );
+
+        // Defensive copy of synthesized metadata.
+        byte[] metaA = vp21.getPackMcmeta();
+        metaA[0] = 'X';
+        check(vp21.getPackMcmeta()[0] == '{', "synthesized pack.mcmeta is defensively copied");
+
+        // Slot override + empty pack.mcmeta fallback.
+        VfsSection emptyMeta = buildVfs(entry("pack.mcmeta", ""));
+        VfsSection customMeta = buildVfs(entry("pack.mcmeta", "{\"pack\":{\"pack_format\":34,\"description\":\"s1\"}}"));
+        vp21.mountSlot(0, emptyMeta.vfs, emptyMeta.arena);
+        checkStr(
+            "{\"pack\":{\"pack_format\":34,\"supported_formats\":{\"min_inclusive\":15,\"max_inclusive\":99},\"description\":\"Marrow\"}}",
+            vp21.getPackMcmeta(),
+            "empty pack.mcmeta falls back to synthesized"
+        );
+        vp21.mountSlot(1, customMeta.vfs, customMeta.arena);
+        checkStr(
+            "{\"pack\":{\"pack_format\":34,\"description\":\"s1\"}}",
+            vp21.getPackMcmeta(),
+            "non-empty slot 1 pack.mcmeta used when slot 0 is empty"
+        );
+        VfsSection slot0Meta = buildVfs(entry("pack.mcmeta", "{\"pack\":{\"pack_format\":34,\"description\":\"s0\"}}"));
+        vp21.mountSlot(0, slot0Meta.vfs, slot0Meta.arena);
+        checkStr(
+            "{\"pack\":{\"pack_format\":34,\"description\":\"s0\"}}",
+            vp21.getPackMcmeta(),
+            "slot 0 pack.mcmeta overrides slot 1"
+        );
+
+        // Unsupported MC version throws.
+        expectIae(new Runnable() {
+            @Override public void run() { VirtualPackV2.packFormatForMc(999999); }
+        }, "unsupported mcVersion");
+    }
+
+    private static void testBinarySearchScaleAndHashCollision() {
+        // 1,200 entries ensure unsigned 64-bit ordering across sign bit (high-bit hashes).
+        int count = 1200;
+        List<RawEntry> items = new ArrayList<RawEntry>(count);
+        for (int i = 0; i < count; i++) {
+            String k = "assets/big/textures/block/tile_" + i + ".png";
+            String v = "payload-" + i;
+            items.add(entry(k, v));
+        }
+        VfsSection big = buildVfsList(items);
+        VirtualPackV2 vp = new VirtualPackV2(HostAbi.MC_1_21_1);
+        vp.mountSlot(0, big.vfs, big.arena);
+        checkEq(count, vp.slotEntryCount(0), "1200 entries mounted");
+
+        boolean sawNegativeSignedHash = false;
+        boolean sawPositiveSignedHash = false;
+        for (int i = 0; i < count; i++) {
+            String rel = "textures/block/tile_" + i + ".png";
+            long h = Xxh64.hash("assets/big/" + rel, 0L);
+            if (h < 0L) {
+                sawNegativeSignedHash = true;
+            } else {
+                sawPositiveSignedHash = true;
+            }
+            checkStr("payload-" + i, vp.getResource(false, "big", rel), "scale lookup " + i);
+        }
+        check(sawNegativeSignedHash && sawPositiveSignedHash, "hashes span unsigned 64-bit sign boundary");
+        check(vp.getResource(false, "big", "textures/block/tile_1200.png") == null, "scale miss");
+
+        // Synthetic hash collision: two entries sharing the same xxh64 hash.
+        long targetHash = Xxh64.hash("assets/col/real.bin", 0L);
+        long missHash = Xxh64.hash("assets/col/miss.bin", 0L);
+        List<RawEntry> colItems = new ArrayList<RawEntry>();
+        colItems.add(entryWithHash("assets/col/decoy.bin", "decoy", targetHash));
+        colItems.add(entryWithHash("assets/col/real.bin", "real-value", targetHash));
+        colItems.add(entryWithHash("assets/col/other.bin", "other-value", missHash));
+        VfsSection colSec = buildVfsList(colItems);
+
+        VirtualPackV2 vpCol = new VirtualPackV2(HostAbi.MC_1_21_1);
+        vpCol.mountSlot(0, colSec.vfs, colSec.arena);
+        checkStr("real-value", vpCol.getResource(false, "col", "real.bin"), "collision resolved by exact UTF-8 path");
+        check(vpCol.getResource(false, "col", "miss.bin") == null, "collision-only decoy does not false-match");
+
+        // Unsorted SECT_ASSET_VFS is rejected fail-closed at mount time.
+        final byte[] unsorted = new byte[64];
+        HostCoreRuntime.putLe64(unsorted, 0, 100L);
+        HostCoreRuntime.putLe64(unsorted, 8, 50L);
+        expectIae(new Runnable() {
+            @Override public void run() { new VirtualPackV2().mountSlot(0, unsorted, new byte[16]); }
+        }, "unsorted VFS rejected");
+
+        // Unaligned VFS length is rejected.
+        expectIae(new Runnable() {
+            @Override public void run() { new VirtualPackV2().mountSlot(0, new byte[31], new byte[16]); }
+        }, "unaligned VFS rejected");
+
+        // Unsigned ordering check: 0x0000...1 < 0xFFFF...F (negative as signed long).
+        final byte[] unsignedBad = new byte[64];
+        HostCoreRuntime.putLe64(unsignedBad, 0, -1L);
+        HostCoreRuntime.putLe64(unsignedBad, 8, 1L);
+        expectIae(new Runnable() {
+            @Override public void run() { new VirtualPackV2().mountSlot(0, unsignedBad, new byte[16]); }
+        }, "signed-order VFS rejected");
+    }
+
+    private static void testOffHeapSlotAndClotFileMount(NativeBackend backend) throws IOException {
+        VfsSection sec = buildVfs(
+            entry("assets/off/models/item/gem.json", "{\"parent\":\"item/generated\"}"),
+            entry("data/off/recipes/gem.json", "{\"type\":\"crafting_shapeless\"}")
+        );
+        OffHeapRegion vfsReg = backend.allocAligned(sec.vfs.length, 64L);
+        OffHeapRegion arenaReg = backend.allocAligned(sec.arena.length, 64L);
+        vfsReg.putBytes(0L, sec.vfs, 0, sec.vfs.length);
+        arenaReg.putBytes(0L, sec.arena, 0, sec.arena.length);
+
+        VirtualPackV2 vpOff = new VirtualPackV2(HostAbi.MC_26_1_2);
+        vpOff.mountSlot(0, vfsReg, arenaReg);
+        checkStr("{\"parent\":\"item/generated\"}", vpOff.getResource(false, "off", "models/item/gem.json"), "off-heap asset");
+        checkStr("{\"type\":\"crafting_shapeless\"}", vpOff.getResource(true, "off", "recipes/gem.json"), "off-heap data");
+        checkEq(setOf("off"), vpOff.getNamespaces(false), "off-heap client ns");
+        checkEq(setOf("off"), vpOff.getNamespaces(true), "off-heap server ns");
+
+        // Full CLOTIMG1 BLAKE3-verified file mount + tamper detection.
+        byte[] clot = buildClotImage(sec.vfs, sec.count, sec.arena);
+        VirtualPackV2 vpImg = new VirtualPackV2(HostAbi.MC_1_21_1);
+        vpImg.mountClotImage(0, clot, true);
+        checkStr("{\"parent\":\"item/generated\"}", vpImg.getResource(false, "off", "models/item/gem.json"), "clot image asset");
+
+        Path tmpDir = Files.createTempDirectory("marrow-vpack-v2-test-");
+        Path clotFile = tmpDir.resolve("pack.clot");
+        Path badFile = tmpDir.resolve("bad.clot");
+        try {
+            Files.write(clotFile, clot);
+            VirtualPackV2 vpFile = new VirtualPackV2(HostAbi.MC_1_21_1);
+            vpFile.mountClotFile(2, clotFile);
+            checkStr("{\"type\":\"crafting_shapeless\"}", vpFile.getResource(true, "off", "recipes/gem.json"), "clot file data");
+
+            byte[] tampered = clot.clone();
+            tampered[tampered.length - 1] ^= 0x01;
+            Files.write(badFile, tampered);
+            expectIae(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        new VirtualPackV2().mountClotFile(0, badFile);
+                    } catch (IOException e) {
+                        throw new RuntimeException(e);
+                    }
+                }
+            }, "tampered clot BLAKE3 rejected");
+        } finally {
+            Files.deleteIfExists(clotFile);
+            Files.deleteIfExists(badFile);
+            Files.deleteIfExists(tmpDir);
+        }
+    }
+
+    private static void testChunkIngestHeaderAndLayout(NativeBackend backend) {
+        checkEq(0L, ChunkIngestBridge.RING_OFF_HEAD, "RING_OFF_HEAD");
+        checkEq(64L, ChunkIngestBridge.RING_OFF_TAIL, "RING_OFF_TAIL");
+        checkEq(128L, ChunkIngestBridge.RING_OFF_CAP, "RING_OFF_CAP");
+        checkEq(136L, ChunkIngestBridge.RING_OFF_DROPPED, "RING_OFF_DROPPED");
+        checkEq(192L, ChunkIngestBridge.RING_HEADER_BYTES, "RING_HEADER_BYTES");
+        checkEq(8L * 1024L * 1024L, ChunkIngestBridge.DEFAULT_RING_CAPACITY, "8 MiB ring capacity");
+        checkEq(192L + 8L * 1024L * 1024L, ChunkIngestBridge.DEFAULT_RING_TOTAL_BYTES, "total ring bytes");
+        checkEq(32, ChunkIngestBridge.RECORD_HEADER_BYTES, "RECORD_HEADER_BYTES");
+        checkEq(0xFFFFFFFF, ChunkIngestBridge.WRAP_MARKER, "WRAP_MARKER");
+
+        // Verify exact byte-level layout for an odd paletteLen (3) with sky, block, and biomes.
+        OffHeapRegion ring = backend.allocAligned(ChunkIngestBridge.totalBytesForCapacity(16384L), HostAbi.ALIGNMENT);
+        ring.fillZero(0L, ring.byteSize());
+        // Poison data region with 0xAA to prove palette padding bytes are explicitly zeroed.
+        byte[] poison = new byte[16384];
+        Arrays.fill(poison, (byte) 0xAA);
+        ring.putBytes(ChunkIngestBridge.RING_HEADER_BYTES, poison, 0, poison.length);
+        ChunkIngestBridge.initRing(ring, 16384L);
+
+        checkEq(16384L, ChunkIngestBridge.capacity(ring), "init cap");
+        checkEq(0L, ChunkIngestBridge.head(ring), "init head");
+        checkEq(0L, ChunkIngestBridge.tail(ring), "init tail");
+        checkEq(0L, ChunkIngestBridge.dropped(ring), "init dropped");
+        check(ChunkIngestBridge.isEmpty(ring), "init empty");
+
+        short[] pal = new short[] { 0, 123, (short) 0xBEEF };
+        long[] longs = new long[256];
+        for (int i = 0; i < longs.length; i++) {
+            longs[i] = 0x1122334455667700L + i;
+        }
+        byte[] sky = patternBytes(2048, 0x31);
+        byte[] block = patternBytes(2048, 0xA7);
+        int[] biomes = new int[64];
+        for (int i = 0; i < 64; i++) {
+            biomes[i] = 0x80000100 + i;
+        }
+
+        int flags = ChunkIngestBridge.packFlags(true, true, true, 12, 5, true);
+        checkEq(
+            (1 << 0) | (1 << 1) | (1 << 2) | (12 << 4) | (5 << 8) | (1 << 12),
+            flags,
+            "packFlags exact bitmask"
+        );
+        int expectedTotal = 32 + 8 + (256 * 8) + 2048 + 2048 + 256;
+        checkEq(expectedTotal, ChunkIngestBridge.computeRecordBytes(3, 256, flags), "computeRecordBytes");
+
+        boolean ok = ChunkIngestBridge.writeSection(
+            ring,
+            ChunkIngestBridge.OP_INDIRECT_PALETTED,
+            4,
+            flags,
+            -1,
+            -12,
+            3,
+            45,
+            0x9ABCDEF0,
+            pal,
+            longs,
+            sky,
+            block,
+            biomes
+        );
+        check(ok, "writeSection ok");
+        checkEq(expectedTotal, ChunkIngestBridge.head(ring), "head advanced by exact total_bytes");
+        checkEq(expectedTotal, ChunkIngestBridge.usedBytes(ring), "usedBytes");
+
+        long b = ChunkIngestBridge.RING_HEADER_BYTES;
+        checkEq(expectedTotal, ring.getInt(b + 0x00L), "wire 0x00 total_bytes");
+        checkEq(ChunkIngestBridge.OP_INDIRECT_PALETTED, ring.getByte(b + 0x04L) & 0xFF, "wire 0x04 op_mode");
+        checkEq(4, ring.getByte(b + 0x05L) & 0xFF, "wire 0x05 bpe");
+        checkEq(flags, ring.getShort(b + 0x06L) & 0xFFFF, "wire 0x06 flags");
+        checkEq(-1, ring.getInt(b + 0x08L), "wire 0x08 dim");
+        checkEq(-12, ring.getInt(b + 0x0CL), "wire 0x0C sx");
+        checkEq(3, ring.getInt(b + 0x10L), "wire 0x10 sy");
+        checkEq(45, ring.getInt(b + 0x14L), "wire 0x14 sz");
+        checkEq(3, ring.getShort(b + 0x18L) & 0xFFFF, "wire 0x18 palette_len");
+        checkEq(256, ring.getShort(b + 0x1AL) & 0xFFFF, "wire 0x1A long_count");
+        checkEq(0x9ABCDEF0, ring.getInt(b + 0x1CL), "wire 0x1C generation");
+
+        // Palette at 0x20 (3 x u16 + 2 zero pad bytes = 8 B).
+        checkEq(0, ring.getShort(b + 0x20L) & 0xFFFF, "wire palette[0]");
+        checkEq(123, ring.getShort(b + 0x22L) & 0xFFFF, "wire palette[1]");
+        checkEq(0xBEEF, ring.getShort(b + 0x24L) & 0xFFFF, "wire palette[2]");
+        checkEq(0, ring.getShort(b + 0x26L) & 0xFFFF, "wire palette pad zeroed");
+
+        // Longs at 0x28.
+        checkEq(0x1122334455667700L, ring.getLong(b + 0x28L), "wire longs[0]");
+        checkEq(0x11223344556677FFL, ring.getLong(b + 0x28L + 255L * 8L), "wire longs[255]");
+
+        // Sky light at 0x28 + 2048, block light at +2048, biomes at +2048.
+        long skyOff = b + 0x28L + 2048L;
+        long blkOff = skyOff + 2048L;
+        long bioOff = blkOff + 2048L;
+        checkEq(sky[0] & 0xFF, ring.getByte(skyOff) & 0xFF, "wire sky[0]");
+        checkEq(block[0] & 0xFF, ring.getByte(blkOff) & 0xFF, "wire block[0]");
+        checkEq(0x80000100, ring.getInt(bioOff), "wire biomes[0]");
+        checkEq(0x8000013F, ring.getInt(bioOff + 63L * 4L), "wire biomes[63]");
+
+        ChunkIngestBridge.SectionRecord rec = ChunkIngestBridge.readSection(ring);
+        check(rec != null, "readSection decoded");
+        checkEq(expectedTotal, rec.totalBytes, "rec totalBytes");
+        checkEq(12, rec.skyFill(), "rec skyFill");
+        checkEq(5, rec.blockFill(), "rec blockFill");
+        check(rec.isPlayerEdit() && rec.hasSkyArray() && rec.hasBlockArray() && rec.hasBiomes64(), "rec flags");
+        check(Arrays.equals(pal, rec.palette), "rec palette");
+        check(Arrays.equals(longs, rec.longs), "rec longs");
+        check(Arrays.equals(sky, rec.skyLight), "rec skyLight");
+        check(Arrays.equals(block, rec.blockLight), "rec blockLight");
+        check(Arrays.equals(biomes, rec.biomes), "rec biomes");
+        check(ChunkIngestBridge.readSection(ring) == null, "ring empty after read");
+    }
+
+    private static void testChunkIngestRoundTripAllModes(NativeBackend backend) {
+        OffHeapRegion ring = ChunkIngestBridge.allocateRing(backend, 65536L);
+        ChunkIngestBridge.SectionRecord out = ChunkIngestBridge.SectionRecord.preallocated();
+        byte[] sky = patternBytes(2048, 0x55);
+        byte[] blk = patternBytes(2048, 0xC3);
+
+        // Verify requiredLongCount across all valid bpe values (matches padded_snapshot_tests.blood).
+        int[] expectedLongs = { 0, 64, 128, 196, 256, 342, 410, 456, 512 };
+        for (int bpe = 0; bpe <= 8; bpe++) {
+            checkEq(expectedLongs[bpe], ChunkIngestBridge.requiredLongCount(bpe), "requiredLongCount bpe=" + bpe);
+        }
+        checkEq(1024, ChunkIngestBridge.requiredLongCount(15), "requiredLongCount bpe=15");
+        checkEq(1024, ChunkIngestBridge.requiredLongCount(16), "requiredLongCount bpe=16");
+
+        // bpe = 0 single-valued (palette_len = 1 with unsigned u16 > 32767) and empty air (palette_len = 0).
+        check(ChunkIngestBridge.writeUniform(ring, 0, 1, 2, 3, 7, false, 0xFEDC, 15, 0, sky, null, null), "writeUniform");
+        check(ChunkIngestBridge.readSection(ring, out), "read uniform");
+        checkEq(ChunkIngestBridge.OP_UNIFORM, out.opMode, "uniform op");
+        checkEq(0, out.bpe, "uniform bpe");
+        checkEq(1, out.paletteLen, "uniform palLen");
+        checkEq(0xFEDC, out.palette[0] & 0xFFFF, "uniform state u16");
+        check(out.hasSkyArray() && !out.hasBlockArray() && !out.hasBiomes64(), "uniform light flags");
+        check(Arrays.equals(sky, out.skyLight), "uniform skyLight");
+
+        int emptyAirFlags = ChunkIngestBridge.packFlags(false, false, true, 0, 7, false);
+        check(ChunkIngestBridge.writeSection(ring, ChunkIngestBridge.OP_UNIFORM, 0, emptyAirFlags, 0, 4, 5, 6, 8, null, null, null, blk, null), "write empty air");
+        check(ChunkIngestBridge.readSection(ring, out), "read empty air");
+        checkEq(0, out.paletteLen, "empty air palLen");
+        checkEq(0, out.longCount, "empty air longCount");
+        check(!out.hasSkyArray() && out.hasBlockArray(), "empty air block-only");
+        check(Arrays.equals(blk, out.blockLight), "empty air blockLight");
+
+        // Indirect bpe = 1..8 (including 4 and 8) and odd palette padding sizes (1, 2, 3, 5).
+        int[] oddPalSizes = { 1, 2, 3, 5 };
+        for (int bpe = 1; bpe <= 8; bpe++) {
+            int maxPal = 1 << bpe;
+            int palLen = (bpe <= 4) ? Math.min(maxPal, oddPalSizes[bpe - 1]) : maxPal;
+            short[] pal = new short[palLen];
+            for (int i = 0; i < palLen; i++) {
+                pal[i] = (short) ((i * 257 + bpe * 13) & 0xFFFF);
+            }
+            int lc = ChunkIngestBridge.requiredLongCount(bpe);
+            long[] longs = new long[lc];
+            for (int i = 0; i < lc; i++) {
+                longs[i] = ((long) bpe << 56) ^ ((long) i * 0x9E3779B97F4A7C15L);
+            }
+            boolean withSky = (bpe & 1) == 0;
+            boolean withBlk = (bpe & 2) == 0;
+            int flags = ChunkIngestBridge.packFlags(bpe == 4, withSky, withBlk, bpe, 15 - bpe, false);
+            check(
+                ChunkIngestBridge.writeSection(ring, ChunkIngestBridge.OP_INDIRECT_PALETTED, bpe, flags, 0, bpe, -bpe, bpe * 3, 100 + bpe, pal, longs, withSky ? sky : null, withBlk ? blk : null, null),
+                "write indirect bpe=" + bpe
+            );
+            check(ChunkIngestBridge.readSection(ring, out), "read indirect bpe=" + bpe);
+            checkEq(bpe, out.bpe, "indirect bpe");
+            checkEq(palLen, out.paletteLen, "indirect palLen");
+            checkEq(lc, out.longCount, "indirect longCount");
+            for (int i = 0; i < palLen; i++) {
+                if (out.palette[i] != pal[i]) {
+                    throw new AssertionError("palette mismatch at bpe=" + bpe + " i=" + i);
+                }
+            }
+            for (int i = 0; i < lc; i++) {
+                if (out.longs[i] != longs[i]) {
+                    throw new AssertionError("longs mismatch at bpe=" + bpe + " i=" + i);
+                }
+            }
+        }
+
+        // Direct bpe = 15 and 16 with sky + block light nibbles.
+        for (int bpe : new int[] { 15, 16 }) {
+            long[] longs = new long[1024];
+            for (int i = 0; i < 1024; i++) {
+                longs[i] = 0x7FFF00017FFF0000L ^ ((long) i * 31L) ^ bpe;
+            }
+            int flags = ChunkIngestBridge.packFlags(false, true, true, 15, 15, false);
+            check(ChunkIngestBridge.writeSection(ring, ChunkIngestBridge.OP_DIRECT_GLOBAL, bpe, flags, 1, 9, -2, -9, 200 + bpe, null, longs, sky, blk, null), "write direct bpe=" + bpe);
+            check(ChunkIngestBridge.readSection(ring, out), "read direct bpe=" + bpe);
+            checkEq(ChunkIngestBridge.OP_DIRECT_GLOBAL, out.opMode, "direct op");
+            checkEq(0, out.paletteLen, "direct palLen");
+            checkEq(1024, out.longCount, "direct longCount");
+            for (int i = 0; i < 1024; i++) {
+                if (out.longs[i] != longs[i]) {
+                    throw new AssertionError("direct longs mismatch at " + i);
+                }
+            }
+        }
+
+        // Legacy 1.7.10 split (768 longs = 4096 LSB + 2048 meta).
+        long[] legacy768 = new long[768];
+        for (int i = 0; i < legacy768.length; i++) {
+            legacy768[i] = 0x0102030405060708L + i;
+        }
+        check(ChunkIngestBridge.writeSection(ring, ChunkIngestBridge.OP_LEGACY_1710_SPLIT, 12, ChunkIngestBridge.packFlags(false, true, true, 15, 0, false), 0, 1, 0, 1, 300, null, legacy768, sky, blk, null), "write legacy 1710");
+        check(ChunkIngestBridge.readSection(ring, out), "read legacy 1710");
+        checkEq(ChunkIngestBridge.OP_LEGACY_1710_SPLIT, out.opMode, "legacy op");
+        checkEq(768, out.longCount, "legacy longCount");
+
+        // Unload section and column (32 B each).
+        check(ChunkIngestBridge.writeUnloadSection(ring, 0, 10, 2, -5, 401), "write unload section");
+        check(ChunkIngestBridge.writeUnloadColumn(ring, -1, 10, -5, 402), "write unload column");
+        check(ChunkIngestBridge.readSection(ring, out), "read unload section");
+        checkEq(ChunkIngestBridge.OP_UNLOAD_SECTION, out.opMode, "unload section op");
+        checkEq(32, out.totalBytes, "unload section bytes");
+        checkEq(2, out.sy, "unload section sy");
+        check(ChunkIngestBridge.readSection(ring, out), "read unload column");
+        checkEq(ChunkIngestBridge.OP_UNLOAD_COLUMN, out.opMode, "unload column op");
+        checkEq(32, out.totalBytes, "unload column bytes");
+        checkEq(0, out.sy, "unload column sy=0");
+        check(ChunkIngestBridge.isEmpty(ring), "empty at end of round-trip");
+    }
+
+    private static void testChunkIngestWrapAndOverflow(NativeBackend backend) {
+        long cap = 128L;
+        OffHeapRegion ring = ChunkIngestBridge.allocateRing(backend, cap);
+
+        // Wrap marker with tailRem = 8, 16, 24, 32 (push 40-byte uniform record so 32 also wraps).
+        for (int tailRem : new int[] { 8, 16, 24, 32 }) {
+            ChunkIngestBridge.resetRing(ring);
+            long pos = cap - tailRem;
+            ring.storeLongRelease(ChunkIngestBridge.RING_OFF_HEAD, pos);
+            ring.storeLongRelease(ChunkIngestBridge.RING_OFF_TAIL, pos);
+
+            check(ChunkIngestBridge.writeUniform(ring, 0, tailRem, 1, 2, 50 + tailRem, false, 99, 0, 0, null, null, null), "wrap push tailRem=" + tailRem);
+            checkEq(ChunkIngestBridge.WRAP_MARKER, ring.getInt(ChunkIngestBridge.RING_HEADER_BYTES + pos), "WRAP_MARKER written at tailRem=" + tailRem);
+            checkEq(cap + 40L, ChunkIngestBridge.head(ring), "head after wrap tailRem=" + tailRem);
+
+            ChunkIngestBridge.SectionRecord rec = ChunkIngestBridge.readSection(ring);
+            check(rec != null, "wrap read tailRem=" + tailRem);
+            checkEq(tailRem, rec.sx, "wrap sx tailRem=" + tailRem);
+            checkEq(99, rec.palette[0] & 0xFFFF, "wrap state tailRem=" + tailRem);
+            checkEq(cap + 40L, ChunkIngestBridge.tail(ring), "tail after wrap tailRem=" + tailRem);
+        }
+
+        // Exact fit at end (tailRem == 32, push 32-byte unload): NO wrap marker.
+        ChunkIngestBridge.resetRing(ring);
+        ring.storeLongRelease(ChunkIngestBridge.RING_OFF_HEAD, 96L);
+        ring.storeLongRelease(ChunkIngestBridge.RING_OFF_TAIL, 96L);
+        check(ChunkIngestBridge.writeUnloadSection(ring, 0, 7, 8, 9, 11), "exact end fit");
+        checkEq(32, ring.getInt(ChunkIngestBridge.RING_HEADER_BYTES + 96L), "no wrap marker on exact fit");
+        checkEq(128L, ChunkIngestBridge.head(ring), "head at exact cap");
+        ChunkIngestBridge.SectionRecord exact = ChunkIngestBridge.readSection(ring);
+        check(exact != null && exact.generation == 11, "exact fit read");
+
+        // Wrap-path overflow must NOT write WRAP_MARKER or mutate head.
+        ChunkIngestBridge.resetRing(ring);
+        ring.storeLongRelease(ChunkIngestBridge.RING_OFF_TAIL, 32L);
+        ring.storeLongRelease(ChunkIngestBridge.RING_OFF_HEAD, 104L); // tailRem = 24, free = 56
+        ring.putInt(ChunkIngestBridge.RING_HEADER_BYTES + 104L, 0x12345678);
+        // 40-byte record requires advance = 24 + 40 = 64 > free (56).
+        check(!ChunkIngestBridge.writeUniform(ring, 0, 1, 2, 3, 1, false, 1, 0, 0, null, null, null), "wrap overflow rejected");
+        checkEq(0x12345678, ring.getInt(ChunkIngestBridge.RING_HEADER_BYTES + 104L), "tail sentinel untouched on wrap overflow");
+        checkEq(104L, ChunkIngestBridge.head(ring), "head untouched on wrap overflow");
+        checkEq(1L, ChunkIngestBridge.dropped(ring), "dropped incremented");
+
+        // 32-byte record requires advance = 24 + 32 = 56 <= free (56): fits!
+        check(ChunkIngestBridge.writeUnloadSection(ring, 0, 1, 2, 3, 2), "exact wrap fit");
+        checkEq(ChunkIngestBridge.WRAP_MARKER, ring.getInt(ChunkIngestBridge.RING_HEADER_BYTES + 104L), "wrap marker on fit");
+        checkEq(160L, ChunkIngestBridge.head(ring), "head at 160 (used == cap)");
+
+        // Oversized record (total_bytes > cap) returns false and increments dropped.
+        ChunkIngestBridge.resetRing(ring);
+        long[] big = new long[64];
+        check(!ChunkIngestBridge.writeSection(ring, ChunkIngestBridge.OP_INDIRECT_PALETTED, 1, 0, 0, 0, 0, 0, 1, new short[] { 1 }, big, null, null, null), "oversized rejected");
+        checkEq(1L, ChunkIngestBridge.dropped(ring), "oversized dropped");
+    }
+
+    private static void testChunkIngestValidationAndCorruption(NativeBackend backend) {
+        final OffHeapRegion ring = ChunkIngestBridge.allocateRing(backend, 4096L);
+        final byte[] shortLight = new byte[2047];
+        final int[] shortBiomes = new int[63];
+
+        // Validation errors on write.
+        expectIae(new Runnable() {
+            @Override public void run() { ChunkIngestBridge.allocateRing(backend, 100L); }
+        }, "non-power-of-two capacity");
+        expectIae(new Runnable() {
+            @Override public void run() { ChunkIngestBridge.requiredLongCount(9); }
+        }, "bpe 9 unsupported");
+        expectIae(new Runnable() {
+            @Override public void run() { ChunkIngestBridge.packFlags(false, false, false, 16, 0, false); }
+        }, "skyFill 16");
+        expectIae(new Runnable() {
+            @Override public void run() { ChunkIngestBridge.writeSection(ring, ChunkIngestBridge.OP_UNIFORM, 0, 1 << 3, 0, 0, 0, 0, 1, null, null, null, null, null); }
+        }, "reserved flag bit 3");
+        expectIae(new Runnable() {
+            @Override public void run() { ChunkIngestBridge.writeSection(ring, ChunkIngestBridge.OP_UNIFORM, 0, ChunkIngestBridge.FLAG_HAS_SKY_ARRAY, 0, 0, 0, 0, 1, null, null, shortLight, null, null); }
+        }, "short sky light");
+        expectIae(new Runnable() {
+            @Override public void run() { ChunkIngestBridge.writeSection(ring, ChunkIngestBridge.OP_UNIFORM, 0, ChunkIngestBridge.FLAG_HAS_BIOMES_64, 0, 0, 0, 0, 1, null, null, null, null, shortBiomes); }
+        }, "short biomes");
+        expectIae(new Runnable() {
+            @Override public void run() { ChunkIngestBridge.writeSection(ring, ChunkIngestBridge.OP_UNIFORM, 0, 0, 0, 0, 0, 0, 1, new short[] { 1, 2 }, null, null, null, null); }
+        }, "uniform paletteLen > 1");
+        expectIae(new Runnable() {
+            @Override public void run() { ChunkIngestBridge.writeSection(ring, ChunkIngestBridge.OP_DIRECT_GLOBAL, 15, 0, 0, 0, 0, 0, 1, new short[] { 1 }, new long[1024], null, null, null); }
+        }, "direct with non-empty palette");
+        expectIae(new Runnable() {
+            @Override public void run() { ChunkIngestBridge.writeSection(ring, ChunkIngestBridge.OP_UNLOAD_SECTION, 0, ChunkIngestBridge.FLAG_HAS_SKY_ARRAY, 0, 0, 0, 0, 1, null, null, new byte[2048], null, null); }
+        }, "unload with sky light");
+        expectIae(new Runnable() {
+            @Override public void run() { ChunkIngestBridge.writeSection(ring, ChunkIngestBridge.OP_INDIRECT_PALETTED, 4, 0, 0, 0, 0, 0, 1, new short[17], new long[256], null, null, null); }
+        }, "indirect paletteLen > 1<<bpe");
+
+        // Corrupt wrap marker at offset 0 throws IllegalStateException without advancing tail.
+        ChunkIngestBridge.resetRing(ring);
+        ring.putInt(ChunkIngestBridge.RING_HEADER_BYTES, ChunkIngestBridge.WRAP_MARKER);
+        ring.storeLongRelease(ChunkIngestBridge.RING_OFF_HEAD, 64L);
+        expectIse(new Runnable() {
+            @Override public void run() { ChunkIngestBridge.readSection(ring); }
+        }, "wrap marker at pos 0");
+        checkEq(0L, ChunkIngestBridge.tail(ring), "tail unchanged after corrupt wrap marker");
+
+        // Corrupt total_bytes mismatch throws IllegalStateException without advancing tail.
+        ChunkIngestBridge.resetRing(ring);
+        check(ChunkIngestBridge.writeUnloadSection(ring, 0, 1, 2, 3, 4), "seed valid unload");
+        ring.putInt(ChunkIngestBridge.RING_HEADER_BYTES, 40);
+        ring.storeLongRelease(ChunkIngestBridge.RING_OFF_HEAD, 40L);
+        expectIse(new Runnable() {
+            @Override public void run() { ChunkIngestBridge.readSection(ring); }
+        }, "mismatched total_bytes");
+        checkEq(0L, ChunkIngestBridge.tail(ring), "tail unchanged after mismatched total_bytes");
+
+        // Unaligned cursor throws IllegalStateException.
+        ChunkIngestBridge.resetRing(ring);
+        ring.storeLongRelease(ChunkIngestBridge.RING_OFF_HEAD, 12L);
+        expectIse(new Runnable() {
+            @Override public void run() { ChunkIngestBridge.readSection(ring); }
+        }, "unaligned head");
+    }
+
+    private static void testChunkIngestThroughput(NativeBackend backend) {
+        OffHeapRegion ring = ChunkIngestBridge.allocateRing(backend);
+        ChunkIngestBridge.SectionRecord scratch = ChunkIngestBridge.SectionRecord.preallocated();
+        byte[] sky = patternBytes(2048, 0x22);
+        byte[] blk = patternBytes(2048, 0x44);
+        int flags = ChunkIngestBridge.packFlags(false, true, true, 15, 0, false);
+
+        int[] bpes = { 0, 4, 8, 15 };
+        int[] palLens = { 1, 16, 256, 0 };
+        int warmup = 1000;
+        int iters = 8000;
+
+        for (int bi = 0; bi < bpes.length; bi++) {
+            int bpe = bpes[bi];
+            int opMode = ChunkIngestBridge.opModeForBpe(bpe);
+            int palLen = palLens[bi];
+            int longCount = ChunkIngestBridge.requiredLongCount(bpe);
+            short[] pal = palLen > 0 ? new short[palLen] : null;
+            if (pal != null) {
+                for (int i = 0; i < palLen; i++) {
+                    pal[i] = (short) (i + 10);
+                }
+            }
+            long[] longs = longCount > 0 ? new long[longCount] : null;
+            if (longs != null) {
+                for (int i = 0; i < longCount; i++) {
+                    longs[i] = 0x5A5A5A5A5A5A5A5AL ^ i;
+                }
+            }
+            int recBytes = ChunkIngestBridge.computeRecordBytes(palLen, longCount, flags);
+
+            for (int i = 0; i < warmup; i++) {
+                if (!ChunkIngestBridge.writeSection(ring, opMode, bpe, flags, 0, i, 1, 2, i, pal, palLen, longs, longCount, sky, blk, null)) {
+                    throw new AssertionError("warmup write failed");
+                }
+                if (!ChunkIngestBridge.readSection(ring, scratch)) {
+                    throw new AssertionError("warmup read failed");
+                }
+            }
+
+            long t0 = System.nanoTime();
+            long checksum = 0L;
+            for (int i = 0; i < iters; i++) {
+                if (!ChunkIngestBridge.writeSection(ring, opMode, bpe, flags, 0, i, 1, 2, i, pal, palLen, longs, longCount, sky, blk, null)) {
+                    throw new AssertionError("bench write failed");
+                }
+                if (!ChunkIngestBridge.readSection(ring, scratch)) {
+                    throw new AssertionError("bench read failed");
+                }
+                if (scratch.generation != i || scratch.bpe != bpe || scratch.totalBytes != recBytes) {
+                    throw new AssertionError("bench round-trip mismatch at i=" + i);
+                }
+                checksum += scratch.skyLight[i & 2047] ^ scratch.blockLight[i & 2047];
+            }
+            long elapsedNs = Math.max(1L, System.nanoTime() - t0);
+            double secs = elapsedNs / 1_000_000_000.0;
+            double secPerSec = iters / secs;
+            double mibPerSec = ((double) iters * (double) recBytes) / (1024.0 * 1024.0) / secs;
+            System.out.printf(
+                Locale.ROOT,
+                "[ChunkIngestBridge] bpe=%2d (%5d B): %d round-trips in %.2f ms (%.0f sec/s, %.1f MiB/s, chk=%d)%n",
+                bpe, recBytes, iters, elapsedNs / 1_000_000.0, secPerSec, mibPerSec, checksum
+            );
+            check(ChunkIngestBridge.isEmpty(ring), "ring empty after throughput bpe=" + bpe);
+            checkEq(0L, ChunkIngestBridge.dropped(ring), "zero drops in throughput bpe=" + bpe);
+        }
+    }
+
+    // --- Test VFS / CLOTIMG1 builders ---
+
+    private static final class RawEntry {
+        final byte[] path;
+        final byte[] data;
+        final long hash;
+        final int seq;
+
+        RawEntry(byte[] path, byte[] data, long hash, int seq) {
+            this.path = path;
+            this.data = data;
+            this.hash = hash;
+            this.seq = seq;
+        }
+    }
+
+    private static final class VfsSection {
+        final byte[] vfs;
+        final byte[] arena;
+        final int count;
+
+        VfsSection(byte[] vfs, byte[] arena, int count) {
+            this.vfs = vfs;
+            this.arena = arena;
+            this.count = count;
+        }
+    }
+
+    private static int nextSeq;
+
+    private static RawEntry entry(String path, String data) {
+        byte[] p = path.getBytes(StandardCharsets.UTF_8);
+        byte[] d = data.getBytes(StandardCharsets.UTF_8);
+        return new RawEntry(p, d, Xxh64.hash(p, 0, p.length, 0L), nextSeq++);
+    }
+
+    private static RawEntry entryRaw(byte[] path, byte[] data) {
+        return new RawEntry(path, data, Xxh64.hash(path, 0, path.length, 0L), nextSeq++);
+    }
+
+    private static RawEntry entryWithHash(String path, String data, long forcedHash) {
+        return new RawEntry(
+            path.getBytes(StandardCharsets.UTF_8),
+            data.getBytes(StandardCharsets.UTF_8),
+            forcedHash,
+            nextSeq++
+        );
+    }
+
+    private static VfsSection buildVfs(RawEntry... entries) {
+        return buildVfsList(Arrays.asList(entries));
+    }
+
+    private static VfsSection buildVfsList(List<RawEntry> entries) {
+        int n = entries.size();
+        List<RawEntry> sorted = new ArrayList<RawEntry>(entries);
+        Collections.sort(sorted, new Comparator<RawEntry>() {
+            @Override
+            public int compare(RawEntry a, RawEntry b) {
+                int c = Long.compareUnsigned(a.hash, b.hash);
+                return c != 0 ? c : Integer.compare(a.seq, b.seq);
+            }
+        });
+        ByteArrayOutputStream arenaOut = new ByteArrayOutputStream();
+        int[] pathOffs = new int[n];
+        long[] dataOffs = new long[n];
+        for (int i = 0; i < n; i++) {
+            RawEntry e = sorted.get(i);
+            pathOffs[i] = arenaOut.size();
+            arenaOut.write(e.path, 0, e.path.length);
+            dataOffs[i] = arenaOut.size();
+            arenaOut.write(e.data, 0, e.data.length);
+        }
+        pad64(arenaOut);
+        byte[] arena = arenaOut.toByteArray();
+        byte[] vfs = new byte[n * VirtualPackV2.ASSET_ENTRY_STRIDE];
+        for (int i = 0; i < n; i++) {
+            RawEntry e = sorted.get(i);
+            HostCoreRuntime.putLe64(vfs, i * 8, e.hash);
+            Xxh64.putLe32(vfs, 8 * n + i * 4, pathOffs[i]);
+            Xxh64.putLe32(vfs, 12 * n + i * 4, e.path.length);
+            HostCoreRuntime.putLe64(vfs, 16 * n + i * 8, dataOffs[i]);
+            Xxh64.putLe32(vfs, 24 * n + i * 4, e.data.length);
+            Xxh64.putLe32(vfs, 28 * n + i * 4, 0);
+        }
+        return new VfsSection(vfs, arena, n);
+    }
+
+    private static byte[] buildClotImage(byte[] vfs, int vfsCount, byte[] arena) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] header = new byte[HostCoreRuntime.CLOT_HEADER_AND_DIR_BYTES];
+        out.write(header, 0, header.length);
+        int[] offGran = new int[16];
+        int[] elems = new int[16];
+        long[] lens = new long[16];
+
+        pad64(out);
+        offGran[VirtualPackV2.SECT_ASSET_VFS] = out.size() >>> 6;
+        elems[VirtualPackV2.SECT_ASSET_VFS] = vfsCount;
+        lens[VirtualPackV2.SECT_ASSET_VFS] = vfs.length;
+        out.write(vfs, 0, vfs.length);
+
+        pad64(out);
+        offGran[VirtualPackV2.SECT_DATA_ARENA] = out.size() >>> 6;
+        elems[VirtualPackV2.SECT_DATA_ARENA] = arena.length;
+        lens[VirtualPackV2.SECT_DATA_ARENA] = arena.length;
+        out.write(arena, 0, arena.length);
+
+        pad64(out);
+        byte[] img = out.toByteArray();
+        byte[] magic = "CLOTIMG1".getBytes(StandardCharsets.US_ASCII);
+        System.arraycopy(magic, 0, img, 0, 8);
+        Xxh64.putLe32(img, 8, 1);
+        Xxh64.putLe32(img, 12, 1);
+        HostCoreRuntime.putLe64(img, 16, img.length);
+        Xxh64.putLe32(img, 24, 0);
+        Xxh64.putLe32(img, 28, HostCoreRuntime.CLOT_MIN_SECTIONS);
+        for (int i = 0; i < 16; i++) {
+            int base = HostCoreRuntime.CLOT_HEADER_BYTES + i * 16;
+            Xxh64.putLe32(img, base, offGran[i]);
+            Xxh64.putLe32(img, base + 4, elems[i]);
+            HostCoreRuntime.putLe64(img, base + 8, lens[i]);
+        }
+        Blake3.Hasher h = new Blake3.Hasher();
+        h.update(img, 0, 32);
+        h.update(img, HostCoreRuntime.CLOT_HEADER_BYTES, img.length - HostCoreRuntime.CLOT_HEADER_BYTES);
+        byte[] digest = h.digest();
+        System.arraycopy(digest, 0, img, 32, 32);
+        return img;
+    }
+
+    private static void pad64(ByteArrayOutputStream out) {
+        int rem = out.size() & 63;
+        if (rem != 0) {
+            byte[] zeros = new byte[64 - rem];
+            out.write(zeros, 0, zeros.length);
+        }
+    }
+
+    private static byte[] patternBytes(int len, int seed) {
+        byte[] out = new byte[len];
+        for (int i = 0; i < len; i++) {
+            out[i] = (byte) ((i * 73 + seed) & 0xFF);
+        }
+        return out;
+    }
+
+    private static Set<String> setOf(String... items) {
+        return new LinkedHashSet<String>(Arrays.asList(items));
+    }
+
+    private static void check(boolean cond, String msg) {
+        if (!cond) {
+            throw new AssertionError("FAIL: " + msg);
+        }
+        checksPassed++;
+    }
+
+    private static void checkEq(long expected, long actual, String msg) {
+        if (expected != actual) {
+            throw new AssertionError("FAIL: " + msg + " expected=" + expected + " actual=" + actual);
+        }
+        checksPassed++;
+    }
+
+    private static void checkEq(Object expected, Object actual, String msg) {
+        if (expected == null ? actual != null : !expected.equals(actual)) {
+            throw new AssertionError("FAIL: " + msg + " expected=" + expected + " actual=" + actual);
+        }
+        checksPassed++;
+    }
+
+    private static void checkStr(String expected, byte[] actual, String msg) {
+        if (actual == null) {
+            throw new AssertionError("FAIL: " + msg + " expected='" + expected + "' actual=null");
+        }
+        String got = new String(actual, StandardCharsets.UTF_8);
+        if (!expected.equals(got)) {
+            throw new AssertionError("FAIL: " + msg + " expected='" + expected + "' actual='" + got + "'");
+        }
+        checksPassed++;
+    }
+
+    private static void expectIae(Runnable r, String msg) {
+        try {
+            r.run();
+        } catch (IllegalArgumentException expected) {
+            checksPassed++;
+            return;
+        }
+        throw new AssertionError("FAIL: expected IllegalArgumentException for " + msg);
+    }
+
+    private static void expectIse(Runnable r, String msg) {
+        try {
+            r.run();
+        } catch (IllegalStateException expected) {
+            checksPassed++;
+            return;
+        }
+        throw new AssertionError("FAIL: expected IllegalStateException for " + msg);
+    }
+}

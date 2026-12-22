@@ -1,0 +1,112 @@
+namespace optic
+
+@budget(max_heap_allocs: 0)
+priv fn v2t_budget_frame_begin() -> u32 needs { marrow.Core, marrow.Input, marrow.GpuV2 } {
+    on_frame_begin()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn v2t_budget_frame_v2(
+    mut st: OpticState,
+    mut prev_f7: bool,
+) -> u32 needs { marrow.Core, marrow.Input, marrow.GpuV2 } {
+    on_frame_v2(mut st, mut prev_f7, 4.0f64, 70.0f64, -2.0f64, 90.0f32, -15.0f32)
+}
+
+priv fn v2t_near_f32(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+priv fn v2t_near_f64(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+test "optic_v2_on_frame_begin_zoom_and_camera_override" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    // Idle frame stays neutral with zero OUT_CAMERA_OVERRIDE and leaves camera_active untouched.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.camera_active = false
+        s.dt = 1.0f32 / 60.0f32
+    })
+    let idle_flags: u32 = provide { marrow.SimHostV2(sim) } {
+        v2t_budget_frame_begin()
+    }
+    assert idle_flags == 0u32
+    let idle_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        v2t_near_f32(s.fov_scale, 1.0f32, 1.0e-5f32) && !s.camera_active
+    })
+    assert idle_ok
+
+    // Holding KEY_C + positive scroll tightens FOV and returns OUT_CAMERA_OVERRIDE.
+    marrow.sim_set_key(sim, marrow.KEY_C, true)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.scroll = 2.0f32
+    })
+    let zoom_flags: u32 = provide { marrow.SimHostV2(sim) } {
+        v2t_budget_frame_begin()
+    }
+    assert (zoom_flags & wire.OUT_CAMERA_OVERRIDE) != 0u32
+    let zoomed_fov: f32 = std.sync.Shared.with_mutex<marrow.SimState, f32>(sim, |mut s: marrow.SimState| -> f32 {
+        s.fov_scale
+    })
+    assert zoomed_fov < 0.20f32 && zoomed_fov > 0.15f32
+
+    // Holding KEY_F7 activates detached camera override.
+    marrow.sim_set_key(sim, marrow.KEY_C, false)
+    marrow.sim_set_key(sim, marrow.KEY_F7, true)
+    let fc_flags: u32 = provide { marrow.SimHostV2(sim) } {
+        v2t_budget_frame_begin()
+    }
+    assert fc_flags == wire.OUT_CAMERA_OVERRIDE
+    let fc_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        s.camera_active && v2t_near_f32(s.fov_scale, 1.0f32, 1.0e-5f32)
+    })
+    assert fc_ok
+}
+
+test "optic_v2_stateful_freecam_toggle_and_zero_alloc" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    let st: OpticState = OpticState.new()
+    let prev_f7: bool = false
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.dt = 0.5f32
+    })
+
+    // Rising edge on F7 enables freecam anchored at (4, 70, -2), yaw 90 (-X forward).
+    marrow.sim_set_key(sim, marrow.KEY_F7, true)
+    marrow.sim_set_key(sim, marrow.KEY_W, true)
+    let f0: u32 = provide { marrow.SimHostV2(sim) } {
+        v2t_budget_frame_v2(mut st, mut prev_f7)
+    }
+    assert st.freecam && prev_f7 && st.block_player_move
+    assert (f0 & wire.OUT_CAMERA_OVERRIDE) != 0u32
+    assert v2t_near_f64(st.fc_x, -2.0f64, 1.0e-4f64)
+    assert v2t_near_f64(st.fc_y, 70.0f64, 1.0e-4f64)
+
+    // Holding F7 on the next frame does not toggle freecam back off.
+    marrow.sim_set_key(sim, marrow.KEY_W, false)
+    let f1: u32 = provide { marrow.SimHostV2(sim) } {
+        v2t_budget_frame_v2(mut st, mut prev_f7)
+    }
+    assert st.freecam && (f1 & wire.OUT_CAMERA_OVERRIDE) != 0u32
+
+    // Release and press F7 again exits freecam and clears camera_active.
+    marrow.sim_set_key(sim, marrow.KEY_F7, false)
+    let _: u32 = provide { marrow.SimHostV2(sim) } {
+        v2t_budget_frame_v2(mut st, mut prev_f7)
+    }
+    assert st.freecam && !prev_f7
+    marrow.sim_set_key(sim, marrow.KEY_F7, true)
+    let f2: u32 = provide { marrow.SimHostV2(sim) } {
+        v2t_budget_frame_v2(mut st, mut prev_f7)
+    }
+    assert !st.freecam && !st.block_player_move && f2 == 0u32
+    let cleared: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        !s.camera_active
+    })
+    assert cleared
+}

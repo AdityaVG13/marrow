@@ -1,0 +1,326 @@
+namespace siphon
+
+// Standalone SDK v2 hopper/siphon logic and entrypoints for Siphon
+// (`caps: [.Gen, .Machine, .Hud, .Net, .Input, .WorldRead, .WorldWrite]`).
+//
+// Depends strictly on SDK-closure packages (`marrow`, `resource`, `wire`) with
+// zero `ui`, `graph`, `noise`, or `manifest` dependency.
+//
+// Note: `on_hud_2d()` and `on_net_s2c()` are exposed under their canonical 0-arg
+// hook names immediately. `on_server_tick_v2()`, `on_client_tick_v2()`, and
+// `on_chunk_gen_v2()` carry the `_v2` suffix until `W4-RUNTIME-EVICT-BUILTINS`
+// drops `packages/runtime`'s calls to the legacy 1-arg/3-arg `on_server_tick`,
+// `on_client_tick`, and `on_chunk_gen` functions (Blood 0.0.12 forbids duplicate
+// function names across arities).
+
+/// Save blob key (`"SIPHON01"`) persisting the active `SiphonLink` and moved total.
+pub const DEFAULT_SIPHON_SAVE_KEY: u64 = 0x5349_5048_4F4E_3031u64
+
+/// Exact encoded byte length of a serialized `SiphonLink` plus cumulative moved total.
+pub const SIPHON_LINK_BLOB_BYTES: u64 = 48u64
+
+/// Default number of source storage slots scanned per hopper/siphon transfer tick.
+pub const SIPHON_DEFAULT_SLOTS: u16 = 27u16
+
+/// Default maximum items moved per tick by a single hopper/siphon link.
+pub const SIPHON_DEFAULT_RATE: u32 = 1u32
+
+/// Block face index for Down (`-Y`).
+pub const FACE_DOWN: u8 = 0u8
+
+/// Block face index for Up (`+Y`).
+pub const FACE_UP: u8 = 1u8
+
+priv const V2_LINK_MAGIC: u32 = 0x3148_5053u32
+priv const V2_COL_BG: u32 = 0x100A12E0u32
+priv const V2_COL_BORDER: u32 = 0x3A3F4BFFu32
+priv const V2_COL_TEXT: u32 = 0xF2F2F2FFu32
+priv const V2_COL_MUTED: u32 = 0xB8B8C0FFu32
+priv const V2_COL_ACCENT: u32 = 0xDC1F3AFFu32
+
+/// Directed world-space hopper/siphon transfer link between two storage ports.
+@derive(Copy, Eq)
+pub struct SiphonLink {
+    /// Dimension identifier containing both endpoints (`0` for Overworld).
+    pub dim: i32
+    /// Source block X coordinate.
+    pub src_x: i32
+    /// Source block Y coordinate.
+    pub src_y: i32
+    /// Source block Z coordinate.
+    pub src_z: i32
+    /// Source storage port face index (`0..=5`).
+    pub src_face: u8
+    /// Destination block X coordinate.
+    pub dst_x: i32
+    /// Destination block Y coordinate.
+    pub dst_y: i32
+    /// Destination block Z coordinate.
+    pub dst_z: i32
+    /// Destination storage port face index (`0..=5`).
+    pub dst_face: u8
+    /// Maximum number of source slots scanned per transfer attempt.
+    pub slots_to_scan: u16
+    /// Maximum resource units transferred on a single tick.
+    pub max_per_tick: u32
+}
+
+/// Returns the default vertical hopper link pulling from `(0, 65, 0)` Down into `(0, 64, 0)` Up.
+pub fn SiphonLink.default_vertical() -> SiphonLink {
+    SiphonLink {
+        dim: 0i32
+        src_x: 0i32
+        src_y: 65i32
+        src_z: 0i32
+        src_face: FACE_DOWN
+        dst_x: 0i32
+        dst_y: 64i32
+        dst_z: 0i32
+        dst_face: FACE_UP
+        slots_to_scan: SIPHON_DEFAULT_SLOTS
+        max_per_tick: SIPHON_DEFAULT_RATE
+    }
+}
+
+priv fn v2_chunk_coord(block: i32) -> i32 {
+    let v: i64 = block.to_i64()
+    if v >= 0i64 {
+        (v / 16i64).to_i32()
+    } else {
+        ((v - 15i64) / 16i64).to_i32()
+    }
+}
+
+priv fn v2_style(fill: u32, border: u32) -> marrow.SurfaceStyle {
+    marrow.SurfaceStyle {
+        mode: marrow.SURF_SOLID_RECT
+        rgba0: fill
+        rgba1: border
+        radius_px: 0u8
+        border_half_px: if border != 0u32 { 2u8 } else { 0u8 }
+        uv: (0u16, 0u16, 0u16, 0u16)
+        aux: (0u8, 0u8, 0u8, 0u8)
+        flags: if border != 0u32 { marrow.SURF_FLAG_BORDER } else { 0u8 }
+    }
+}
+
+/// Encodes `link` and `moved_total` into `SIPHON_LINK_BLOB_BYTES` (`48`) little-endian bytes.
+/// Returns `false` if `out` is too short. Performs zero heap allocations.
+pub fn encode_siphon_link_blob(link: SiphonLink, moved_total: u64, mut out: [u8]) -> bool {
+    if out.len() < SIPHON_LINK_BLOB_BYTES {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, V2_LINK_MAGIC)
+    wire.put_u32_le(mut out, 4u64, link.dim.to_u32())
+    wire.put_u32_le(mut out, 8u64, link.src_x.to_u32())
+    wire.put_u32_le(mut out, 12u64, link.src_y.to_u32())
+    wire.put_u32_le(mut out, 16u64, link.src_z.to_u32())
+    wire.put_u32_le(mut out, 20u64, link.dst_x.to_u32())
+    wire.put_u32_le(mut out, 24u64, link.dst_y.to_u32())
+    wire.put_u32_le(mut out, 28u64, link.dst_z.to_u32())
+    out[32u64] = link.src_face
+    out[33u64] = link.dst_face
+    std.bytes.store_u16_le_slice(mut out, 34u64, link.slots_to_scan)
+    wire.put_u32_le(mut out, 36u64, link.max_per_tick)
+    wire.put_u64_le(mut out, 40u64, moved_total)
+    true
+}
+
+/// Decodes a 48-byte `SiphonLink` and `moved_total` blob written by `encode_siphon_link_blob`.
+/// Returns `.None` if truncated, magic-mismatched, or carrying invalid faces (`>= 6`).
+pub fn decode_siphon_link_blob(raw: [u8]) -> Option<(SiphonLink, u64)> {
+    if raw.len() < SIPHON_LINK_BLOB_BYTES || wire.get_u32_le(raw, 0u64) != V2_LINK_MAGIC {
+        return .None
+    }
+    let sf: u8 = raw[32u64]
+    let df: u8 = raw[33u64]
+    if sf >= 6u8 || df >= 6u8 {
+        return .None
+    }
+    let link: SiphonLink = SiphonLink {
+        dim: wire.get_u32_le(raw, 4u64).to_i32()
+        src_x: wire.get_u32_le(raw, 8u64).to_i32()
+        src_y: wire.get_u32_le(raw, 12u64).to_i32()
+        src_z: wire.get_u32_le(raw, 16u64).to_i32()
+        src_face: sf
+        dst_x: wire.get_u32_le(raw, 20u64).to_i32()
+        dst_y: wire.get_u32_le(raw, 24u64).to_i32()
+        dst_z: wire.get_u32_le(raw, 28u64).to_i32()
+        dst_face: df
+        slots_to_scan: std.bytes.load_u16_le(raw, 34u64)
+        max_per_tick: wire.get_u32_le(raw, 36u64)
+    }
+    .Some((link, wire.get_u64_le(raw, 40u64)))
+}
+
+/// Executes one real conservation-safe hopper/siphon transfer across `link` using
+/// `marrow.WorldRead` and `marrow.WorldWrite`.
+///
+/// Guards:
+/// - Both endpoint chunks must be loaded (`WorldRead.is_loaded`).
+/// - Source block must not be redstone-powered (`WorldRead.redstone_get == 0`).
+/// - Simulates extract then insert before committing so items are never duplicated or lost.
+/// - If destination accepts fewer units on commit than extracted, refunds the remainder.
+///
+/// Returns the exact number of units inserted (`>= 0`). Performs zero heap allocations.
+pub fn siphon_step_link(link: SiphonLink) -> i64 needs { marrow.WorldRead, marrow.WorldWrite } {
+    if link.max_per_tick == 0u32 || link.slots_to_scan == 0u16 || link.src_face >= 6u8 || link.dst_face >= 6u8 {
+        return 0i64
+    }
+    let scx: i32 = v2_chunk_coord(link.src_x)
+    let scz: i32 = v2_chunk_coord(link.src_z)
+    let dcx: i32 = v2_chunk_coord(link.dst_x)
+    let dcz: i32 = v2_chunk_coord(link.dst_z)
+    if !marrow.WorldRead.is_loaded(link.dim, scx, scz) || !marrow.WorldRead.is_loaded(link.dim, dcx, dcz) {
+        return 0i64
+    }
+    if marrow.WorldRead.redstone_get(link.dim, link.src_x, link.src_y, link.src_z) > 0u8 {
+        return 0i64
+    }
+
+    let limit: i64 = link.max_per_tick.to_i64()
+    let slot: u16 = 0u16
+    while slot < link.slots_to_scan {
+        let sh: marrow.StackHandle = marrow.WorldRead.port_slot_get(
+            link.dim, link.src_x, link.src_y, link.src_z, link.src_face, slot,
+        )
+        if !marrow.stack_handle_is_empty(sh) {
+            let want: i64 = if sh.amount < limit { sh.amount } else { limit }
+            let sim_ext: marrow.TransferResult = marrow.WorldWrite.storage_transfer(
+                link.dim, link.src_x, link.src_y, link.src_z, link.src_face, sh.key, -want, true,
+            )
+            let can_pull: i64 = -sim_ext.moved
+            if can_pull > 0i64 {
+                let sim_ins: marrow.TransferResult = marrow.WorldWrite.storage_transfer(
+                    link.dim, link.dst_x, link.dst_y, link.dst_z, link.dst_face, sh.key, can_pull, true,
+                )
+                if sim_ins.moved > 0i64 {
+                    let commit_ext: marrow.TransferResult = marrow.WorldWrite.storage_transfer(
+                        link.dim, link.src_x, link.src_y, link.src_z, link.src_face, sh.key, -sim_ins.moved, false,
+                    )
+                    let pulled: i64 = -commit_ext.moved
+                    if pulled > 0i64 {
+                        let commit_ins: marrow.TransferResult = marrow.WorldWrite.storage_transfer(
+                            link.dim, link.dst_x, link.dst_y, link.dst_z, link.dst_face, sh.key, pulled, false,
+                        )
+                        let pushed: i64 = if commit_ins.moved > 0i64 { commit_ins.moved } else { 0i64 }
+                        if pushed < pulled {
+                            let _: marrow.TransferResult = marrow.WorldWrite.storage_transfer(
+                                link.dim, link.src_x, link.src_y, link.src_z, link.src_face, sh.key, pulled - pushed, false,
+                            )
+                        }
+                        return pushed
+                    }
+                }
+            }
+        }
+        slot += 1u16
+    }
+    0i64
+}
+
+/// Standalone 0-argument `.ServerTick` body for SDK v2 (rename to `on_server_tick`
+/// once `packages/runtime` no longer calls legacy `on_server_tick(mut st)`).
+///
+/// Loads the persisted `SiphonLink` (falling back to `SiphonLink.default_vertical()`),
+/// executes `siphon_step_link`, persists updated totals when items move, and emits
+/// a 24-byte `SiphonSyncMsg` to tracking players every `SYNC_INTERVAL_TICKS`.
+pub fn on_server_tick_v2() -> i64 needs {
+    marrow.Core,
+    marrow.WorldRead,
+    marrow.WorldWrite,
+    marrow.Save,
+    marrow.Net,
+} {
+    let tick: u64 = marrow.Core.tick()
+    let blob: [u8; 48] = [0u8; 48]
+    let got: i64 = marrow.Save.load_blob(DEFAULT_SIPHON_SAVE_KEY, mut blob)
+    let (link, prev_total): (SiphonLink, u64) = if got >= SIPHON_LINK_BLOB_BYTES.to_i64() {
+        match decode_siphon_link_blob(blob) {
+            .Some(pair) => pair
+            .None => (SiphonLink.default_vertical(), 0u64)
+        }
+    } else {
+        (SiphonLink.default_vertical(), 0u64)
+    }
+
+    let moved: i64 = siphon_step_link(link)
+    let moved_u64: u64 = if moved > 0i64 { moved.to_u64() } else { 0u64 }
+    let next_total: u64 = prev_total + moved_u64
+    if moved > 0i64 && encode_siphon_link_blob(link, next_total, mut blob) {
+        let _: bool = marrow.Save.save_blob(DEFAULT_SIPHON_SAVE_KEY, blob)
+    }
+    if tick > 0u64 && (tick % SYNC_INTERVAL_TICKS) == 0u64 {
+        let msg: SiphonSyncMsg = SiphonSyncMsg {
+            tick
+            node_count: 1u32
+            total_energy: next_total
+            throughput: if moved_u64 > U32_MAX_U64 { U32_MAX_U64.to_u32() } else { moved_u64.to_u32() }
+        }
+        let wire_buf: [u8; 24] = [0u8; 24]
+        if encode_sync_msg(msg, mut wire_buf) {
+            let _: bool = marrow.Net.send_tracking(
+                link.dim,
+                v2_chunk_coord(link.src_x),
+                v2_chunk_coord(link.src_z),
+                marrow.channel_hash(SYNC_CHANNEL),
+                wire_buf,
+            )
+        }
+    }
+    moved
+}
+
+/// Standalone 0-argument `.ClientTick` body for SDK v2 (rename to `on_client_tick`
+/// once `packages/runtime` no longer calls legacy `on_client_tick(mut st)`).
+/// Returns `true` while `KEY_F9` is held and drains queued `SYNC_CHANNEL` packets.
+pub fn on_client_tick_v2() -> bool needs { marrow.Core, marrow.Input, marrow.Net } {
+    let _tick: u64 = marrow.Core.tick()
+    let ch: u64 = marrow.channel_hash(SYNC_CHANNEL)
+    let buf: [u8; 24] = [0u8; 24]
+    loop {
+        if marrow.Net.recv(ch, mut buf) is .None {
+            break
+        }
+    }
+    marrow.Input.key_down(marrow.KEY_F9)
+}
+
+/// Standalone 0-argument `.ChunkGen` body for SDK v2 (rename to `on_chunk_gen`
+/// once `packages/runtime` no longer calls legacy `on_chunk_gen(mut st, cx, cz)`).
+/// Returns the resolved deterministic world seed (`DEFAULT_SEED` when host seed is `0`).
+pub fn on_chunk_gen_v2() -> u64 needs { marrow.Core, marrow.DataV2 } {
+    let _recipes: u32 = marrow.DataV2.recipe_count()
+    let raw: u64 = marrow.Core.rng_seed()
+    if raw == 0u64 { DEFAULT_SEED } else { raw }
+}
+
+/// Standalone 0-argument `.NetS2c` entrypoint invoked by fused `.bmod` shims.
+/// Reads one 24-byte `SiphonSyncMsg` from `SYNC_CHANNEL` and returns `true` when valid.
+pub fn on_net_s2c() -> bool needs { marrow.Core, marrow.Net } {
+    let _tick: u64 = marrow.Core.tick()
+    let buf: [u8; 24] = [0u8; 24]
+    match marrow.Net.recv(marrow.channel_hash(SYNC_CHANNEL), mut buf) {
+        .Some((_sender, payload_len)) => {
+            payload_len.to_u64() == SYNC_MSG_BYTES && decode_sync_msg(buf) is .Some(_)
+        }
+        .None => false
+    }
+}
+
+/// Standalone 0-argument `.Hud2d` entrypoint invoked by fused `.bmod` shims.
+/// Renders a sharp Minecraft-native Siphon status card while `KEY_F9` is held.
+/// Never fabricates throughput or energy numbers.
+pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.Input } {
+    if !marrow.Input.key_down(marrow.KEY_F9) {
+        return
+    }
+    let tick: u64 = marrow.Core.tick()
+    let mc: u32 = marrow.Core.mc_code()
+    let card_r: marrow.Rect = marrow.rect(12.0f32, 12.0f32, 196.0f32, 56.0f32)
+    marrow.UiV2.surface(card_r, v2_style(V2_COL_BG, V2_COL_BORDER))
+    marrow.UiV2.glyph_run("siphon.title", "Siphon", 20.0f32, 18.0f32, 0u8, 1.0f32, V2_COL_ACCENT, marrow.GLYPH_FLAG_SHADOW)
+    marrow.UiV2.glyph_run("siphon.tick", "tick ${tick}", 20.0f32, 32.0f32, 0u8, 1.0f32, V2_COL_TEXT, marrow.GLYPH_FLAG_SHADOW)
+    marrow.UiV2.glyph_run("siphon.mc", "mc ${mc} | F9 hold", 20.0f32, 46.0f32, 0u8, 1.0f32, V2_COL_MUTED, marrow.GLYPH_FLAG_SHADOW)
+    marrow.UiV2.r#region("siphon.card", card_r, true)
+}

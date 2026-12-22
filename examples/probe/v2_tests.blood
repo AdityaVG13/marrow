@@ -1,0 +1,105 @@
+namespace probe
+
+@budget(max_heap_allocs: 0)
+priv fn v2t_budget_client_tick() -> u64 needs { marrow.Core, marrow.Input } {
+    on_client_tick()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn v2t_budget_tick_v2(mut st: ProbeState, mut inp: ProbeV2Input) needs { marrow.Core, marrow.Input } {
+    tick_v2(mut st, mut inp)
+}
+
+priv fn v2t_whole(v: f32) -> bool {
+    std.f32.is_finite(v) && v == std.f32.floor(v)
+}
+
+test "probe_v2_tick_zero_alloc_and_origin_labels" {
+    assert mod_origin_label(0u32, "bloodstream") == "Built-in"
+    assert mod_origin_label(1u32, "vitals") == "Built-in"
+    assert mod_origin_label(1u32, "custom_mod") == "External"
+    assert mod_origin_label(8u32, "vitals") == "External"
+    assert slot_origin_label(7u32) == "Built-in"
+    assert slot_origin_label(8u32) == "External"
+
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    let st: ProbeState = ProbeState.new()
+    let inp: ProbeV2Input = ProbeV2Input.new()
+    provide { marrow.SimHostV2(sim) } {
+        let _: u64 = v2t_budget_client_tick()
+        v2t_budget_tick_v2(mut st, mut inp)
+    }
+    assert !st.open
+
+    marrow.sim_set_key(sim, marrow.KEY_F8, true)
+    provide { marrow.SimHostV2(sim) } { v2t_budget_tick_v2(mut st, mut inp) }
+    assert st.open
+    marrow.sim_set_key(sim, marrow.KEY_F8, false)
+    marrow.sim_set_key(sim, marrow.KEY_ESCAPE, true)
+    provide { marrow.SimHostV2(sim) } { v2t_budget_tick_v2(mut st, mut inp) }
+    assert !st.open
+}
+
+test "probe_v2_hud_lists_builtin_vs_external_and_sharp_geometry" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    // Closed by default when F8 is not held.
+    provide { marrow.SimHostV2(sim) } { on_hud_2d() }
+    assert std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.surfaces.len() }) == 0u64
+
+    // Empty mod list reports honest `No mods loaded`.
+    marrow.sim_set_key(sim, marrow.KEY_F8, true)
+    provide { marrow.SimHostV2(sim) } { on_hud_2d() }
+    let empty_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        let i: u64 = 0u64
+        while i < s.tree.len() {
+            if s.tree[i].id == "probe.empty" && s.tree[i].label == "No mods loaded" { return true }
+            i += 1u64
+        }
+        false
+    })
+    assert empty_ok
+
+    // Populate slots 0..=8 (slot 0 built-in, slot 8 external with host cap + 2 traps).
+    marrow.sim_advance_frame(sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.viewport_w = 1280i32
+        s.viewport_h = 720i32
+        s.mods.push(marrow.ModInfo { slot: 0u32, caps_mask: 1u64, hooks_mask: 4u64, traps: 0u32, enabled: true, last_us: 15u32 })
+        let k: u32 = 1u32
+        while k < 8u32 {
+            s.mods.push(marrow.ModInfo { slot: k, caps_mask: 0u64, hooks_mask: 0u64, traps: 0u32, enabled: false, last_us: 0u32 })
+            k += 1u32
+        }
+        s.mods.push(marrow.ModInfo { slot: 8u32, caps_mask: 0x0001_0000u64 | 0x0010u64, hooks_mask: 4u64, traps: 2u32, enabled: true, last_us: 88u32 })
+    })
+    marrow.sim_set_key(sim, marrow.KEY_F8, true)
+    provide { marrow.SimHostV2(sim) } { on_hud_2d() }
+    let list_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        let si: u64 = 0u64
+        while si < s.surfaces.len() {
+            let (_l, r, style) = s.surfaces[si]
+            if style.radius_px != 0u8 || !v2t_whole(r.x) || !v2t_whole(r.y) || !v2t_whole(r.w) || !v2t_whole(r.h) {
+                return false
+            }
+            si += 1u64
+        }
+        let saw_summary: bool = false
+        let saw_bi: bool = false
+        let saw_ext: bool = false
+        let saw_ext_caps: bool = false
+        let ti: u64 = 0u64
+        while ti < s.tree.len() {
+            if s.tree[ti].id == "probe.summary" && s.tree[ti].label == "2 loaded | 1 host | 2 traps" { saw_summary = true }
+            if s.tree[ti].id == "probe.slot.0.origin" && s.tree[ti].label == "Built-in" { saw_bi = true }
+            if s.tree[ti].id == "probe.slot.8.origin" && s.tree[ti].label == "External" { saw_ext = true }
+            if s.tree[ti].id == "probe.slot.8.caps" && s.tree[ti].label.contains("HOST") { saw_ext_caps = true }
+            ti += 1u64
+        }
+        saw_summary && saw_bi && saw_ext && saw_ext_caps
+    })
+    assert list_ok
+}
