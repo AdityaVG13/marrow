@@ -1,13 +1,26 @@
 namespace ember
 
-// Standalone SDK v2 entrypoints for Ember (`caps: [.Machine, .Render, .Hud, .Input, .Gen, .WorldRead, .WorldWrite]`).
+// Standalone SDK v2 entrypoints for Ember
+// (`caps: [.Machine, .Render, .Hud, .Input, .Gen, .WorldRead, .WorldWrite]`).
 //
-// Provides the Ember `F10` panel, interactive `EmberForge` `176x166` GUI, slash
-// particle submission, and advancement unlock toast helpers over SDK v2 services.
-// `on_hud_2d()` is exposed under its canonical 0-arg hook name;
-// `on_init_v2()`, `on_server_tick_v2()`, and `on_client_tick_v2()` carry the `_v2`
-// suffix until `W4-RUNTIME-EVICT-BUILTINS` removes `packages/runtime`'s calls to
-// legacy 1-arg `on_init`, `on_server_tick`, and `on_client_tick`.
+// Resident state lives in a type- and generation-tagged `std.hot` shared box
+// anchored directly in `marrow.Core.state_handle_get` / `state_handle_set`
+// (zero `marrow.Save.cfg_get` handle storage). Provides:
+// - The `F10` Ember status panel and `/ember color` setting.
+// - Interactive Minecraft-native `EmberForge` `176x166` GUI with a `fluid_tint`
+//   tank gauge, energy bar, `14x14` flame, `22x16` progress arrow, input/fuel/output
+//   slots, 36 player inventory slots, `0 px` bevels, and `#100010F0` tooltips.
+// - `marrow.Core.event_context()` hooks (`on_block_place_v2`, `on_block_break_v2`,
+//   `on_block_interact_v2`, `on_item_action_v2`) and `marrow.Core.camera_pose()`.
+// - Canonical cross-mod `PortBus` IO for `EmberForge` (fluid, item, and energy).
+// - `GpuV2.mesh_upload_v32` + `mesh_draw_instanced` + `particles_draw` slash bursts.
+// - Automatic advancement unlock toast on first smelt and full `on_shutdown` cleanup.
+//
+// `on_hud_2d()` and `on_shutdown()` use their canonical 0-arg hook names;
+// `on_init_v2()`, `on_server_tick_v2()`, `on_client_tick_v2()`,
+// `on_block_place_v2()`, `on_block_break_v2()`, `on_block_interact_v2()`,
+// `on_item_action_v2()`, and `on_world_render_v2()` carry the `_v2` suffix while
+// `packages/runtime` still invokes the legacy `on_*` signatures (`BLD-038`).
 
 /// GLFW key code for `F10` (`299`), matching `input.KEY_F10` without importing `input`.
 pub const KEY_F10_V2: u32 = 299u32
@@ -18,11 +31,46 @@ pub const EMBER_COLOR_CFG_KEY: str = "ember.slash_color"
 /// `marrow.Save` config key persisting whether the Ember `F10` panel is pinned open (`"1"`/`"0"`).
 pub const EMBER_HUD_OPEN_CFG_KEY: str = "ember.hud_open"
 
+/// `marrow.Save` config key overriding the Ember Forge Molten Ember fluid tank tint (`0xRRGGBBAA`).
+pub const EMBER_FLUID_TINT_CFG_KEY: str = "ember.fluid_tint"
+
+/// Default internal Molten Ember tank capacity for an `EmberForge` in millibuckets (`4,000 mB`).
+pub const FORGE_FLUID_CAP_MB: i64 = 4000i64
+
+/// Millibuckets of Molten Ember burned per tick when augmenting forge power (`1 mB/t`).
+pub const FORGE_FLUID_PER_TICK_MB: i64 = 1i64
+
+/// `EventContext.flags` bit indicating a critical swing or sneaking modifier (`1 << 0`).
+pub const EMBER_EVENT_FLAG_PRIMARY: u32 = 1u32 << 0u32
+
+/// Default display lifetime in HUD frames for an unlocked advancement toast (`100`).
+pub const EMBER_TOAST_DURATION_TICKS: u32 = 100u32
+
+priv const EHK_HOOK_BLOCK_PLACE: u16 = 20u16
+priv const EHK_HOOK_BLOCK_BREAK: u16 = 21u16
+priv const EHK_HOOK_BLOCK_INTERACT: u16 = 22u16
+priv const EHK_HOOK_ITEM_ACTION: u16 = 35u16
+priv const EHK_LIVE_BOX_TAG: u64 = 0x454D_4252_4C49_5631u64
+priv const EHK_LIVE_BOX_GEN: u64 = 1u64
+
 priv const V2_COL_BG: u32 = 0x100A12E0u32
 priv const V2_COL_BORDER: u32 = 0x3A3F4BFFu32
 priv const V2_COL_TEXT: u32 = 0xF0F2F5FFu32
 priv const V2_COL_MUTED: u32 = 0xA8B0BEFFu32
-priv const EHK_LIVE_HANDLE_CFG_KEY: str = "ember.__live_state_handle"
+
+priv const EMBER_MAT_STONE: u8 = 0u8
+priv const EMBER_MAT_HEARTH: u8 = 1u8
+priv const EMBER_MAT_CAP: u8 = 2u8
+
+/// Returns the canonical 64-bit `xxh64("marrow:fe", 0)` resource hash for `PORT_DOMAIN_ENERGY`.
+pub fn ember_energy_port_hash() -> u64 {
+    content.CanonicalKey.energy("marrow", "fe").id_hash
+}
+
+/// Returns the canonical 64-bit `xxh64("ember:molten_ember", 0)` resource hash for `PORT_DOMAIN_FLUID`.
+pub fn ember_fluid_port_hash() -> u64 {
+    content.id_hash(MOD_ID, FLUID_MOLTEN_EMBER)
+}
 
 /// Compact SDK v2 runtime state for the Ember `F10` panel and `/ember color` setting.
 @derive(Copy, Eq)
@@ -81,6 +129,25 @@ priv fn v2_match_word_icase(b: [u8], pos: u64, word: [u8]) -> bool {
         i += 1u64
     }
     pos + word.len() == b.len() || v2_is_ws(b[pos + word.len()])
+}
+
+priv fn v2_step_i32(v: i32, delta: i32) -> Option<i32> {
+    let next: i64 = v.to_i64() + delta.to_i64()
+    if next < std.i32.MIN.to_i64() || next > std.i32.MAX.to_i64() {
+        .None
+    } else {
+        .Some(next.to_i32())
+    }
+}
+
+priv fn v2_neighbor_pos(x: i32, y: i32, z: i32, face: u8) -> Option<(i32, i32, i32)> {
+    let dx: i32 = if face == mesh.FACE_WEST { -1i32 } else if face == mesh.FACE_EAST { 1i32 } else { 0i32 }
+    let dy: i32 = if face == mesh.FACE_DOWN { -1i32 } else if face == mesh.FACE_UP { 1i32 } else { 0i32 }
+    let dz: i32 = if face == mesh.FACE_NORTH { -1i32 } else if face == mesh.FACE_SOUTH { 1i32 } else { 0i32 }
+    let .Some(nx) = v2_step_i32(x, dx) else { return .None }
+    let .Some(ny) = v2_step_i32(y, dy) else { return .None }
+    let .Some(nz) = v2_step_i32(z, dz) else { return .None }
+    .Some((nx, ny, nz))
 }
 
 /// Parses `/ember color <hex>` (or `ember color <hex>`) into a canonical `0xRRGGBBAA`
@@ -148,6 +215,18 @@ priv fn ehk_load_saved_config(mut st: EmberV2State, include_open: bool) needs { 
     }
 }
 
+priv fn ehk_load_fluid_tint() -> u32 needs { marrow.Save } {
+    let raw: str = marrow.Save.cfg_get(EMBER_FLUID_TINT_CFG_KEY, "")
+    if raw.len() > 0u64 {
+        if bcfg.parse_hex_u32_scalar(raw.trim()) is .Some(rgba) {
+            if (rgba & 0xFFu32) != 0u32 {
+                return rgba
+            }
+        }
+    }
+    DEFAULT_FLUID_TINT_RGBA
+}
+
 /// Loads persisted slash color and HUD open flag from `marrow.Save` into `st`.
 pub fn init_v2(mut st: EmberV2State) needs { marrow.Core, marrow.Save } {
     ehk_load_saved_config(mut st, true)
@@ -190,245 +269,261 @@ pub fn render_hud_v2(st: EmberV2State) needs { marrow.Core, marrow.UiV2 } {
 }
 
 // ---------------------------------------------------------------------------
-// O(1) `std.hot` shared-box resident state holder (`marrow.Save`-anchored)
+// Canonical cross-mod `PortBus` IO for `EmberForge` (fluid / item / energy)
 // ---------------------------------------------------------------------------
 
-/// Resident O(1) RAM state shared across standalone SDK v2 Ember hooks via a
-/// generation- and type-tagged `std.hot` shared box anchored in `marrow.Save`.
-@derive(Copy, Eq)
-pub struct EmberLiveState {
-    /// Core `F10` panel toggle, slash color, and server tick counter.
-    pub state: EmberV2State
-    /// `true` once `on_init_v2` has hydrated persisted config and logged readiness.
-    pub initialized: bool
-    /// `true` once persisted config has been hydrated into `state`.
-    pub config_loaded: bool
-    /// Monotonic count of client ticks processed by `on_client_tick_v2`.
-    pub client_ticks: u64
+/// Registers canonical `PortBus` endpoints for a placed `ember:forge` block at `(dim, x, y, z)`:
+/// - `mesh.FACE_NONE`, `PORT_DOMAIN_ENERGY` (`PORT_ACCESS_BOTH`, `FORGE_ENERGY_CAP`).
+/// - `mesh.FACE_NONE`, `PORT_DOMAIN_FLUID` (`PORT_ACCESS_BOTH`, `fluid_cap_mb`).
+/// - `mesh.FACE_UP`, `PORT_DOMAIN_ITEM` (`PORT_ACCESS_BOTH`, `FORGE_ITEM_LIMIT`, ore input).
+/// - `mesh.FACE_DOWN`, `PORT_DOMAIN_ITEM` (`PORT_ACCESS_BOTH`, `FORGE_ITEM_LIMIT`, ingot output).
+///
+/// Returns the number of endpoints accepted (`0..=4`).
+pub fn ember_forge_register_ports(
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    fluid_cap_mb: i64,
+) -> u64 needs { marrow.WorldWrite } {
+    let cap_f: i64 = if fluid_cap_mb > 0i64 { fluid_cap_mb } else { 0i64 }
+    let count: u64 = 0u64
+    if marrow.WorldWrite.port_register(dim, x, y, z, mesh.FACE_NONE, marrow.PORT_DOMAIN_ENERGY, marrow.PORT_ACCESS_BOTH, FORGE_ENERGY_CAP) {
+        count += 1u64
+    }
+    if marrow.WorldWrite.port_register(dim, x, y, z, mesh.FACE_NONE, marrow.PORT_DOMAIN_FLUID, marrow.PORT_ACCESS_BOTH, cap_f) {
+        count += 1u64
+    }
+    if marrow.WorldWrite.port_register(dim, x, y, z, mesh.FACE_UP, marrow.PORT_DOMAIN_ITEM, marrow.PORT_ACCESS_BOTH, FORGE_ITEM_LIMIT) {
+        count += 1u64
+    }
+    if marrow.WorldWrite.port_register(dim, x, y, z, mesh.FACE_DOWN, marrow.PORT_DOMAIN_ITEM, marrow.PORT_ACCESS_BOTH, FORGE_ITEM_LIMIT) {
+        count += 1u64
+    }
+    count
 }
 
-/// Creates a fresh uninitialized `EmberLiveState`.
-pub fn EmberLiveState.new() -> EmberLiveState {
-    EmberLiveState {
-        state: EmberV2State.new()
-        initialized: false
-        config_loaded: false
-        client_ticks: 0u64
+/// Unregisters all four `EmberForge` `PortBus` endpoints at `(dim, x, y, z)`.
+/// Returns the number of endpoints removed (`0..=4`).
+pub fn ember_forge_unregister_ports(dim: i32, x: i32, y: i32, z: i32) -> u64 needs { marrow.WorldWrite } {
+    let removed: u64 = 0u64
+    if marrow.WorldWrite.port_unregister(dim, x, y, z, mesh.FACE_NONE, marrow.PORT_DOMAIN_ENERGY) {
+        removed += 1u64
     }
+    if marrow.WorldWrite.port_unregister(dim, x, y, z, mesh.FACE_NONE, marrow.PORT_DOMAIN_FLUID) {
+        removed += 1u64
+    }
+    if marrow.WorldWrite.port_unregister(dim, x, y, z, mesh.FACE_UP, marrow.PORT_DOMAIN_ITEM) {
+        removed += 1u64
+    }
+    if marrow.WorldWrite.port_unregister(dim, x, y, z, mesh.FACE_DOWN, marrow.PORT_DOMAIN_ITEM) {
+        removed += 1u64
+    }
+    removed
 }
 
-/// Read-only diagnostic snapshot of the resident `std.hot` `EmberLiveState` holder.
-@derive(Copy, Eq)
-pub struct EmberLiveSnapshot {
-    /// `true` when a live `EmberLiveState` box is anchored in `marrow.Save`.
-    pub present: bool
-    /// `true` once `on_init_v2` completed initialization.
-    pub initialized: bool
-    /// Whether the `F10` Ember panel is currently open in resident state.
-    pub hud_open: bool
-    /// Whether `KEY_F10_V2` was held on the previous client tick.
-    pub prev_f10: bool
-    /// Active Ember Blade slash arc RGBA8 color (`0xRRGGBBAA`).
-    pub slash_rgba: u32
-    /// Monotonic count of server ticks processed by `on_server_tick_v2`.
-    pub server_ticks: u64
-    /// Monotonic count of client ticks processed by `on_client_tick_v2`.
-    pub client_ticks: u64
+priv fn ehk_pull_ore_from_endpoint(
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    face: u8,
+    mut forge: EmberForge,
+) -> i64 needs { marrow.WorldWrite } {
+    let cur: resource.ResourceStack = EmberForge.input_stack(forge)
+    let space: i64 = if cur.amount < FORGE_ITEM_LIMIT { FORGE_ITEM_LIMIT - cur.amount } else { 0i64 }
+    if space <= 0i64 {
+        return 0i64
+    }
+    let ore_h: u64 = emberite_ore_id()
+    let avail: i64 = marrow.WorldWrite.port_extract(dim, x, y, z, face, marrow.PORT_DOMAIN_ITEM, ore_h, 0u32, space, true)
+    if avail <= 0i64 {
+        return 0i64
+    }
+    let can_fit: i64 = resource.Inventory.insert_at(mut forge.inv, SLOT_INPUT, emberite_ore_key(), avail, true)
+    if can_fit <= 0i64 {
+        return 0i64
+    }
+    let taken: i64 = marrow.WorldWrite.port_extract(dim, x, y, z, face, marrow.PORT_DOMAIN_ITEM, ore_h, 0u32, can_fit, false)
+    if taken <= 0i64 {
+        return 0i64
+    }
+    let inserted: i64 = EmberForge.insert_input(mut forge, emberite_ore_key(), taken)
+    if inserted < taken {
+        let _: i64 = marrow.WorldWrite.port_insert(dim, x, y, z, face, marrow.PORT_DOMAIN_ITEM, ore_h, 0u32, taken - inserted, false)
+    }
+    inserted
 }
 
-@derive(Copy)
-priv enum EmberLiveAcquire {
-    Ready { handle: u64, persisted: bool, state: EmberLiveState },
-    Busy,
+priv fn ehk_push_ingot_to_endpoint(
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    face: u8,
+    mut forge: EmberForge,
+) -> i64 needs { marrow.WorldWrite } {
+    let out: resource.ResourceStack = EmberForge.output_stack(forge)
+    if out.amount <= 0i64 || out.key.bits != ingot_key().bits {
+        return 0i64
+    }
+    let ing_h: u64 = ingot_id()
+    let can_put: i64 = marrow.WorldWrite.port_insert(dim, x, y, z, face, marrow.PORT_DOMAIN_ITEM, ing_h, 0u32, out.amount, true)
+    if can_put <= 0i64 {
+        return 0i64
+    }
+    let pulled: resource.ResourceStack = EmberForge.extract_output(mut forge, can_put)
+    if pulled.amount <= 0i64 {
+        return 0i64
+    }
+    let pushed: i64 = marrow.WorldWrite.port_insert(dim, x, y, z, face, marrow.PORT_DOMAIN_ITEM, ing_h, 0u32, pulled.amount, false)
+    if pushed < pulled.amount {
+        let _: i64 = resource.Inventory.insert_at(mut forge.inv, SLOT_OUTPUT, ingot_key(), pulled.amount - pushed, false)
+    }
+    pushed
 }
 
-priv fn ehk_empty_snapshot() -> EmberLiveSnapshot {
-    EmberLiveSnapshot {
-        present: false
-        initialized: false
-        hud_open: false
-        prev_f10: false
-        slash_rgba: DEFAULT_SLASH_RGBA
-        server_ticks: 0u64
-        client_ticks: 0u64
+priv fn ehk_reclaim_buffered_ingots(
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    mut forge: EmberForge,
+) -> i64 needs { marrow.WorldWrite } {
+    let out: resource.ResourceStack = EmberForge.output_stack(forge)
+    let space: i64 = if out.amount < FORGE_ITEM_LIMIT { FORGE_ITEM_LIMIT - out.amount } else { 0i64 }
+    if space <= 0i64 {
+        return 0i64
     }
+    let ing_h: u64 = ingot_id()
+    let avail: i64 = marrow.WorldWrite.port_extract(dim, x, y, z, mesh.FACE_DOWN, marrow.PORT_DOMAIN_ITEM, ing_h, 0u32, space, true)
+    if avail <= 0i64 {
+        return 0i64
+    }
+    let taken: i64 = marrow.WorldWrite.port_extract(dim, x, y, z, mesh.FACE_DOWN, marrow.PORT_DOMAIN_ITEM, ing_h, 0u32, avail, false)
+    if taken <= 0i64 {
+        return 0i64
+    }
+    let inserted: i64 = resource.Inventory.insert_at(mut forge.inv, SLOT_OUTPUT, ingot_key(), taken, false)
+    if inserted < taken {
+        let _: i64 = marrow.WorldWrite.port_insert(dim, x, y, z, mesh.FACE_DOWN, marrow.PORT_DOMAIN_ITEM, ing_h, 0u32, taken - inserted, false)
+    }
+    inserted
 }
 
-priv fn ehk_snapshot_of(live: EmberLiveState, persisted: bool) -> EmberLiveSnapshot {
-    EmberLiveSnapshot {
-        present: persisted
-        initialized: live.initialized
-        hud_open: live.state.hud_open
-        prev_f10: live.state.prev_f10
-        slash_rgba: live.state.slash_rgba
-        server_ticks: live.state.server_ticks
-        client_ticks: live.client_ticks
-    }
-}
+/// Synchronizes an `EmberForge` at `(dim, x, y, z)` with its own `PortBus` endpoints and
+/// adjacent `PortBus` neighbors across all three domains (energy, fluid, and items) using
+/// conservation-safe simulate-before-commit transfers with refund on shortfall.
+///
+/// When `export_output` is `true`, completed `ember:ingot` stacks are pushed to a `DOWN`
+/// neighbor (if accepting) and then into the forge's own `(FACE_DOWN, PORT_DOMAIN_ITEM)`
+/// endpoint so external logistics mods can extract them.
+///
+/// Returns `(energy_pulled, fluid_pulled_mb, items_moved)`. Performs zero heap allocations.
+pub fn ember_forge_sync_ports(
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    mut forge: EmberForge,
+    mut fluid_mb: i64,
+    fluid_cap_mb: i64,
+    export_output: bool,
+) -> (i64, i64, i64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let e_pulled: i64 = 0i64
+    let f_pulled: i64 = 0i64
+    let items_moved: i64 = 0i64
+    let fe_h: u64 = ember_energy_port_hash()
+    let fl_h: u64 = ember_fluid_port_hash()
 
-priv fn ehk_load_handle() -> u64 needs { marrow.Save } {
-    let raw: str = marrow.Save.cfg_get(EHK_LIVE_HANDLE_CFG_KEY, "")
-    if raw.len() == 0u64 || raw.len() > 16u64 {
-        return 0u64
-    }
-    try {
-        std.num.parse_u64_radix(raw, 16u8)?
-    } catch {
-        std.Malformed { .. } => 0u64,
-        std.Overflow { .. } => 0u64,
-    }
-}
-
-priv fn ehk_acquire_live_state() -> EmberLiveAcquire needs { marrow.Save } {
-    let h: u64 = ehk_load_handle()
-    if h != 0u64 {
-        match std.hot.try_box_claim<EmberLiveState>(h) {
-            .Claimed { value } => return .Ready { handle: h, persisted: true, state: move value },
-            .Busy => return .Busy,
-            .Invalid => {},
-        }
-    }
-    let new_h: u64 = match std.hot.try_box_new_shared<EmberLiveState>(EmberLiveState.new()) {
-        .Ok(val) => val,
-        .Err(err_st) => return .Ready { handle: 0u64, persisted: false, state: move err_st },
-    }
-    let hex: str = std.text.fmt_hex_u64(new_h, 16u64)
-    marrow.Save.cfg_set(EHK_LIVE_HANDLE_CFG_KEY, hex)
-    if ehk_load_handle() != new_h {
-        let fallback: EmberLiveState = std.hot.try_box_into_inner<EmberLiveState>(new_h) ?? EmberLiveState.new()
-        return .Ready { handle: 0u64, persisted: false, state: move fallback }
-    }
-    match std.hot.try_box_claim<EmberLiveState>(new_h) {
-        .Claimed { value } => .Ready { handle: new_h, persisted: true, state: move value },
-        .Busy => .Busy,
-        .Invalid => .Ready { handle: 0u64, persisted: false, state: EmberLiveState.new() },
-    }
-}
-
-priv fn ehk_release_live_state(handle: u64, persisted: bool, move live: EmberLiveState) {
-    if persisted && handle != 0u64 {
-        let _: Option<EmberLiveState> = std.hot.try_box_put<EmberLiveState>(handle, move live)
-    }
-}
-
-/// Drops any active module-scoped `EmberLiveState` holder and clears its stored handle
-/// without erasing `EMBER_COLOR_CFG_KEY` or `EMBER_HUD_OPEN_CFG_KEY`.
-pub fn reset_live_state() needs { marrow.Save } {
-    let raw: str = marrow.Save.cfg_get(EHK_LIVE_HANDLE_CFG_KEY, "")
-    if raw.len() == 0u64 {
-        return
-    }
-    let h: u64 = ehk_load_handle()
-    if h != 0u64 {
-        let _: bool = std.hot.try_box_drop<EmberLiveState>(h)
-    }
-    marrow.Save.cfg_set(EHK_LIVE_HANDLE_CFG_KEY, "")
-}
-
-/// Returns a read-only `EmberLiveSnapshot` of the active live state, or an empty
-/// snapshot (`present == false`) when uninitialized or currently claimed elsewhere.
-pub fn live_state_snapshot() -> EmberLiveSnapshot needs { marrow.Save } {
-    let h: u64 = ehk_load_handle()
-    if h == 0u64 {
-        return ehk_empty_snapshot()
-    }
-    match std.hot.try_box_claim<EmberLiveState>(h) {
-        .Claimed { value } => {
-            let snap: EmberLiveSnapshot = ehk_snapshot_of(value, true)
-            let _: Option<EmberLiveState> = std.hot.try_box_put<EmberLiveState>(h, move value)
-            snap
-        }
-        .Busy => ehk_empty_snapshot(),
-        .Invalid => ehk_empty_snapshot(),
-    }
-}
-
-/// Standalone 0-argument `.Init` body for SDK v2 (rename to `on_init` once
-/// `packages/runtime` no longer calls legacy `on_init(mut st)`).
-/// Hydrates the resident `std.hot` `EmberLiveState` from `marrow.Save` once.
-pub fn on_init_v2() needs { marrow.Core, marrow.Save } {
-    match ehk_acquire_live_state() {
-        .Busy => {
-            marrow.Core.log(marrow.LogLevel.Warn, "ember: init skipped while live state is busy")
-        }
-        .Ready { handle, persisted, state } => {
-            let live: EmberLiveState = move state
-            defer ehk_release_live_state(handle, persisted, move live)
-            if !live.initialized {
-                init_v2(mut live.state)
-                live.initialized = true
-                live.config_loaded = true
+    // 1. Energy: drain own endpoint, then adjacent PORT_DOMAIN_ENERGY neighbors.
+    let e_cur: i64 = EmberForge.energy_stored(forge)
+    if e_cur < FORGE_ENERGY_CAP {
+        let e_need: i64 = FORGE_ENERGY_CAP - e_cur
+        let own_e: i64 = marrow.WorldWrite.port_extract(dim, x, y, z, mesh.FACE_NONE, marrow.PORT_DOMAIN_ENERGY, fe_h, 0u32, e_need, false)
+        if own_e > 0i64 {
+            let added: i64 = EmberForge.insert_energy(mut forge, own_e)
+            e_pulled += added
+            if added < own_e {
+                let _: i64 = marrow.WorldWrite.port_insert(dim, x, y, z, mesh.FACE_NONE, marrow.PORT_DOMAIN_ENERGY, fe_h, 0u32, own_e - added, false)
             }
         }
     }
-}
-
-/// Standalone 0-argument `.ServerTick` body for SDK v2 (rename to `on_server_tick`
-/// once `packages/runtime` no longer calls legacy `on_server_tick(mut st)`).
-/// Advances the resident `EmberLiveState.state.server_ticks` counter and returns the host tick.
-pub fn on_server_tick_v2() -> u64 needs { marrow.Core, marrow.Save } {
-    let tick: u64 = marrow.Core.tick()
-    match ehk_acquire_live_state() {
-        .Busy => {}
-        .Ready { handle, persisted, state } => {
-            let live: EmberLiveState = move state
-            defer ehk_release_live_state(handle, persisted, move live)
-            server_tick_v2(mut live.state)
-        }
-    }
-    tick
-}
-
-/// Standalone 0-argument `.ClientTick` body for SDK v2 (rename to `on_client_tick`
-/// once `packages/runtime` no longer calls legacy `on_client_tick(mut st)`).
-/// Toggles `hud_open` on `KEY_F10_V2` rising edge inside the resident `std.hot` box
-/// and returns `true` while `KEY_F10_V2` is held.
-pub fn on_client_tick_v2() -> bool needs { marrow.Core, marrow.Input, marrow.Save } {
-    match ehk_acquire_live_state() {
-        .Busy => marrow.Input.key_down(KEY_F10_V2),
-        .Ready { handle, persisted, state } => {
-            let live: EmberLiveState = move state
-            defer ehk_release_live_state(handle, persisted, move live)
-            client_tick_v2(mut live.state)
-            live.client_ticks += 1u64
-            live.state.prev_f10
-        }
-    }
-}
-
-/// Standalone 0-argument `.Hud2d` entrypoint invoked by fused `.bmod` shims.
-/// Reads the resident `std.hot` `EmberLiveState` and renders the Ember `F10` panel
-/// when toggled open (or while `KEY_F10_V2` is held before any client tick has run).
-pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.Save } {
-    let f10_down: bool = marrow.Input.key_down(KEY_F10_V2)
-    if ehk_load_handle() == 0u64 {
-        let open_cfg: str = marrow.Save.cfg_get(EMBER_HUD_OPEN_CFG_KEY, "0")
-        let pinned: bool = open_cfg == "1" || open_cfg == "true"
-        if !pinned && !f10_down {
-            return
-        }
-    }
-    match ehk_acquire_live_state() {
-        .Busy => {}
-        .Ready { handle, persisted, state } => {
-            let live: EmberLiveState = move state
-            defer ehk_release_live_state(handle, persisted, move live)
-            if !live.config_loaded {
-                ehk_load_saved_config(mut live.state, live.client_ticks == 0u64)
-                live.config_loaded = true
-            }
-            let should_draw: bool = if live.client_ticks > 0u64 {
-                live.state.hud_open
-            } else {
-                live.state.hud_open || f10_down
-            }
-            if should_draw {
-                let view: EmberV2State = live.state
-                view.hud_open = true
-                render_hud_v2(view)
+    let face: u8 = 0u8
+    while face < 6u8 && EmberForge.energy_stored(forge) < FORGE_ENERGY_CAP {
+        let nv: marrow.PortView = marrow.WorldRead.port_query_neighbor(dim, x, y, z, face, marrow.PORT_DOMAIN_ENERGY)
+        if nv.present
+            && nv.amount > 0i64
+            && nv.resource_hash != 0u64
+            && (nv.access & marrow.PORT_ACCESS_EXTRACT) != 0u8
+            && (nv.flags & marrow.PORT_FLAG_LOCKED) == 0u32
+        {
+            if v2_neighbor_pos(x, y, z, face) is .Some((nx, ny, nz)) {
+                let need: i64 = FORGE_ENERGY_CAP - EmberForge.energy_stored(forge)
+                let got: i64 = marrow.WorldWrite.port_extract(dim, nx, ny, nz, nv.face, marrow.PORT_DOMAIN_ENERGY, nv.resource_hash, nv.meta_id, need, false)
+                if got > 0i64 {
+                    let added: i64 = EmberForge.insert_energy(mut forge, got)
+                    e_pulled += added
+                    if added < got {
+                        let _: i64 = marrow.WorldWrite.port_insert(dim, nx, ny, nz, nv.face, marrow.PORT_DOMAIN_ENERGY, nv.resource_hash, nv.meta_id, got - added, false)
+                    }
+                }
             }
         }
+        face += 1u8
     }
+
+    // 2. Fluid: drain Molten Ember (mB) from own endpoint, then adjacent neighbors.
+    if fluid_cap_mb > 0i64 && fluid_mb < fluid_cap_mb {
+        let f_need: i64 = fluid_cap_mb - fluid_mb
+        let own_f: i64 = marrow.WorldWrite.port_extract(dim, x, y, z, mesh.FACE_NONE, marrow.PORT_DOMAIN_FLUID, fl_h, 0u32, f_need, false)
+        if own_f > 0i64 {
+            fluid_mb += own_f
+            f_pulled += own_f
+        }
+    }
+    let fface: u8 = 0u8
+    while fface < 6u8 && fluid_cap_mb > 0i64 && fluid_mb < fluid_cap_mb {
+        let nv: marrow.PortView = marrow.WorldRead.port_query_neighbor(dim, x, y, z, fface, marrow.PORT_DOMAIN_FLUID)
+        if nv.present
+            && nv.amount > 0i64
+            && nv.resource_hash == fl_h
+            && (nv.access & marrow.PORT_ACCESS_EXTRACT) != 0u8
+            && (nv.flags & marrow.PORT_FLAG_LOCKED) == 0u32
+        {
+            if v2_neighbor_pos(x, y, z, fface) is .Some((nx, ny, nz)) {
+                let need: i64 = fluid_cap_mb - fluid_mb
+                let got: i64 = marrow.WorldWrite.port_extract(dim, nx, ny, nz, nv.face, marrow.PORT_DOMAIN_FLUID, fl_h, nv.meta_id, need, false)
+                if got > 0i64 {
+                    fluid_mb += got
+                    f_pulled += got
+                }
+            }
+        }
+        fface += 1u8
+    }
+
+    // 3. Items: pull ember:emberite_ore from UP own endpoint and UP neighbor.
+    items_moved += ehk_pull_ore_from_endpoint(dim, x, y, z, mesh.FACE_UP, mut forge)
+    let up_nv: marrow.PortView = marrow.WorldRead.port_query_neighbor(dim, x, y, z, mesh.FACE_UP, marrow.PORT_DOMAIN_ITEM)
+    if up_nv.present && up_nv.amount > 0i64 && up_nv.resource_hash == emberite_ore_id() {
+        if v2_neighbor_pos(x, y, z, mesh.FACE_UP) is .Some((ux, uy, uz)) {
+            items_moved += ehk_pull_ore_from_endpoint(dim, ux, uy, uz, up_nv.face, mut forge)
+        }
+    }
+
+    // 4. Items: push ember:ingot to DOWN neighbor first, then own DOWN endpoint.
+    if export_output {
+        let dn_nv: marrow.PortView = marrow.WorldRead.port_query_neighbor(dim, x, y, z, mesh.FACE_DOWN, marrow.PORT_DOMAIN_ITEM)
+        if dn_nv.present && (dn_nv.access & marrow.PORT_ACCESS_INSERT) != 0u8 {
+            if v2_neighbor_pos(x, y, z, mesh.FACE_DOWN) is .Some((dx, dy, dz)) {
+                items_moved += ehk_push_ingot_to_endpoint(dim, dx, dy, dz, dn_nv.face, mut forge)
+            }
+        }
+        items_moved += ehk_push_ingot_to_endpoint(dim, x, y, z, mesh.FACE_DOWN, mut forge)
+    }
+
+    (e_pulled, f_pulled, items_moved)
 }
 
 // ---------------------------------------------------------------------------
@@ -499,6 +594,12 @@ pub struct EmberForgeScreen {
     pub fuel_burn: u32
     /// Total burn ticks of the active fuel item (`0` when no fuel item has been ignited).
     pub fuel_burn_max: u32
+    /// Current Molten Ember fluid volume shown in the tank gauge (millibuckets).
+    pub fluid_mb: i64
+    /// Maximum Molten Ember tank gauge capacity (millibuckets).
+    pub fluid_cap_mb: i64
+    /// Active RGBA8 tint (`0xRRGGBBAA`) driving the Molten Ember fluid tank gauge.
+    pub fluid_tint_rgba: u32
     /// Most recently clicked `ContainerSession` slot index, or `-1` when none fired.
     pub last_clicked_slot: i32
     /// Most recent `storage.apply_click` status outcome (`.Applied` before any click).
@@ -580,6 +681,9 @@ pub fn EmberForgeScreen.new() -> EmberForgeScreen {
         session: new_forge_container_session(0u64, 0i32, 0i32, 0i32, 0i32)
         fuel_burn: 0u32
         fuel_burn_max: 0u32
+        fluid_mb: 0i64
+        fluid_cap_mb: FORGE_FLUID_CAP_MB
+        fluid_tint_rgba: DEFAULT_FLUID_TINT_RGBA
         last_clicked_slot: -1i32
         last_click_status: .Applied
     }
@@ -632,6 +736,39 @@ priv fn v2_slot_stack_to_item_view(ss: storage.SlotStack) -> marrow.ItemView {
         is_fluid: false
         key: ss.item_hash
         count_i64: ss.count.to_i64()
+    }
+}
+
+priv fn v2_ingot_item_view() -> marrow.ItemView {
+    marrow.ItemView {
+        id: "ember:ingot"
+        nbt_hash: 0u64
+        count: 1u32
+        max_damage: 0u32
+        damage: 0u32
+        cooldown01: 0.0f32
+        glint: false
+        is_fluid: false
+        key: ingot_id()
+        count_i64: 1i64
+    }
+}
+
+priv fn v2_item_display_name(id: str) -> (str, str) {
+    if id == "ember:emberite_ore" {
+        ("Emberite Ore", "Ember")
+    } else if id == "ember:ingot" {
+        ("Emberite Ingot", "Ember")
+    } else if id == "ember:blade" {
+        ("Ember Blade", "Ember")
+    } else if id == "ember:ember_core" {
+        ("Ember Core", "Ember")
+    } else if id == "minecraft:coal" {
+        ("Coal", "Minecraft")
+    } else if id.starts_with("ember:") {
+        (id.clone(), "Ember")
+    } else {
+        (id.clone(), "Minecraft")
     }
 }
 
@@ -756,9 +893,13 @@ pub fn consume_forge_fuel_tick(mut screen: EmberForgeScreen, mut forge: EmberFor
 }
 
 /// Renders the interactive `176x166` Ember Forge GUI via `marrow.UiV2` and `kit_vanilla`
-/// when `screen.open` is `true` (input slot, fuel slot, `26x26` take-only output slot,
-/// `14x14` flame gauge, `22x16` progress arrow, and `36` player inventory slots; all
-/// integer-snapped with `radius_px == 0`).
+/// when `screen.open` is `true`:
+/// - Graduated `16x52` Molten Ember fluid tank gauge tinted by `screen.fluid_tint_rgba`.
+/// - Input slot, fuel slot, and `26x26` take-only output slot.
+/// - `14x14` burn flame gauge, `22x16` progress arrow, and `14x52` vertical energy bar.
+/// - `36` player inventory slots (`27` main + `9` hotbar).
+/// - Authentic `#100010F0` stepped-notch Minecraft hover tooltips via `draw_mc_tooltip_sdk`.
+/// - All surfaces strictly integer-snapped with `radius_px == 0`.
 ///
 /// Routes any triggered slot gesture through `storage.apply_click` and syncs changed
 /// machine slots back into `forge`. Returns `true` when drawn, `false` when closed.
@@ -776,6 +917,17 @@ pub fn render_forge_gui_v2(
     let oy: f32 = kit_vanilla.snap_px(if vh > FORGE_GUI_H { (vh - FORGE_GUI_H) * 0.5f32 } else { 0.0f32 })
     let panel_r: marrow.Rect = marrow.rect(ox, oy, FORGE_GUI_W, FORGE_GUI_H)
     kit_vanilla.container_panel_sdk(th, "ember.forge.panel", "Ember Forge", panel_r)
+
+    let tank_r: marrow.Rect = marrow.rect(ox + 12.0f32, oy + 16.0f32, 16.0f32, 52.0f32)
+    kit_vanilla.fluid_tank_gauge(
+        th,
+        "ember.forge.fluid_tank",
+        "Molten Ember",
+        screen.fluid_mb,
+        screen.fluid_cap_mb,
+        screen.fluid_tint_rgba,
+        tank_r,
+    )
 
     let in_view: marrow.ItemView = v2_slot_stack_to_item_view(
         storage.ContainerSession.get_slot(screen.session, FORGE_GUI_SLOT_INPUT),
@@ -825,7 +977,17 @@ pub fn render_forge_gui_v2(
         0.0f32
     }
     kit_vanilla.burn_flame_gauge(th, "ember.forge.flame", burn01, ox + 57.0f32, oy + 36.0f32)
-    kit_vanilla.furnace_progress_arrow(th, "ember.forge.arrow", progress01, ox + 79.0f32, oy + 34.0f32)
+    let arrow_r: marrow.Rect = marrow.rect(ox + 79.0f32, oy + 34.0f32, kit_vanilla.FURNACE_ARROW_W, kit_vanilla.FURNACE_ARROW_H)
+    kit_vanilla.furnace_progress_arrow(th, "ember.forge.arrow", progress01, arrow_r.x, arrow_r.y)
+    kit_vanilla.vertical_energy_bar(
+        th,
+        "ember.forge.energy",
+        EmberForge.energy_stored(forge),
+        FORGE_ENERGY_CAP,
+        "Ember Energy",
+        ox + 150.0f32,
+        oy + 16.0f32,
+    )
 
     let player_views: Vec<marrow.ItemView> = Vec.with_capacity<marrow.ItemView>(kit_vanilla.INV_SLOT_COUNT)
     let pi: u64 = 0u64
@@ -876,7 +1038,55 @@ pub fn render_forge_gui_v2(
             }
         }
     }
+
+    // Authentic `#100010F0` stepped-notch hover tooltip for occupied slots or progress arrow.
+    match marrow.UiV2.hovered_ingredient() {
+        .Some(hov) => {
+            if hov.id.len() > 0u64 && hov.count > 0u32 {
+                let (title, mod_name): (str, str) = v2_item_display_name(hov.id)
+                let lore: [str; 1] = ["Count: ${hov.count}"]
+                let cols: [u32; 1] = [text.COLOR_GRAY]
+                kit_vanilla.draw_mc_tooltip_sdk("ember.forge.slot_tip", title, lore, cols, mod_name)
+            }
+        }
+        .None => {
+            if marrow.UiV2.hit_test(arrow_r) {
+                let pct: u32 = (progress01 * 100.0f32).to_u32()
+                let lore: [str; 1] = ["${pct}% (${forge.progress}/${forge.total_ticks} t)"]
+                let cols: [u32; 1] = [text.COLOR_GRAY]
+                kit_vanilla.draw_mc_tooltip_sdk("ember.forge.arrow_tip", "Smelting Progress", lore, cols, "Ember")
+            }
+        }
+    }
     true
+}
+
+// ---------------------------------------------------------------------------
+// 32-byte `Vertex32` block meshes and GPU submission (`GpuV2.mesh_upload_v32`)
+// ---------------------------------------------------------------------------
+
+/// Builds the 4-box `mesh.Vertex32Builder` geometry for `ember:forge` (base plinth,
+/// hearth body, recessed glowing firebox core, and top anvil cap; `96` verts, `144` indices).
+pub fn build_ember_forge_mesh_v32() -> mesh.Vertex32Builder {
+    let b: mesh.Vertex32Builder = mesh.Vertex32Builder.with_capacity(96u64, 144u64)
+    let uv: mesh.FaceUvs = mesh.FaceUvs.uniform(mesh.SpriteUv.full())
+    let _: u32 = b.emit_box_px_auto_uv(0.0f32, 0.0f32, 0.0f32, 16.0f32, 4.0f32, 16.0f32, uv, mesh.FACE_MASK_ALL, EMBER_MAT_STONE, 0u8)
+    let _: u32 = b.emit_box_px_auto_uv(1.0f32, 4.0f32, 1.0f32, 15.0f32, 13.0f32, 15.0f32, uv, mesh.FACE_MASK_ALL, EMBER_MAT_STONE, 0u8)
+    let _: u32 = b.emit_box_px_auto_uv(4.0f32, 5.0f32, 0.0f32, 12.0f32, 11.0f32, 2.0f32, uv, mesh.FACE_MASK_ALL, EMBER_MAT_HEARTH, 0u8)
+    let _: u32 = b.emit_box_px_auto_uv(0.0f32, 13.0f32, 0.0f32, 16.0f32, 16.0f32, 16.0f32, uv, mesh.FACE_MASK_ALL, EMBER_MAT_CAP, 0u8)
+    b
+}
+
+/// Builds the 3-box sculpted `mesh.Vertex32Builder` geometry for `ember:pedestal`
+/// matching `eed_model_pedestal()` (`[2,0,2]..[14,3,14]`, `[4,3,4]..[12,13,12]`,
+/// `[2,13,2]..[14,16,14]`; `72` verts, `108` indices).
+pub fn build_ember_pedestal_mesh_v32() -> mesh.Vertex32Builder {
+    let b: mesh.Vertex32Builder = mesh.Vertex32Builder.with_capacity(72u64, 108u64)
+    let uv: mesh.FaceUvs = mesh.FaceUvs.uniform(mesh.SpriteUv.full())
+    let _: u32 = b.emit_box_px_auto_uv(2.0f32, 0.0f32, 2.0f32, 14.0f32, 3.0f32, 14.0f32, uv, mesh.FACE_MASK_ALL, EMBER_MAT_STONE, 0u8)
+    let _: u32 = b.emit_box_px_auto_uv(4.0f32, 3.0f32, 4.0f32, 12.0f32, 13.0f32, 12.0f32, uv, mesh.FACE_MASK_ALL, EMBER_MAT_STONE, 0u8)
+    let _: u32 = b.emit_box_px_auto_uv(2.0f32, 13.0f32, 2.0f32, 14.0f32, 16.0f32, 14.0f32, uv, mesh.FACE_MASK_ALL, EMBER_MAT_CAP, 0u8)
+    b
 }
 
 // ---------------------------------------------------------------------------
@@ -1054,4 +1264,864 @@ pub fn toast_next_unlocked(
         i += 1u64
     }
     shown
+}
+
+priv fn ehk_pop_next_toast_node(tree: progress.AdvTree, mut prog: progress.PlayerProgress) -> Option<u32> {
+    if prog.toasts.len() == 0u64 {
+        return .None
+    }
+    let pending: Vec<u32> = Vec.new<u32>()
+    progress.PlayerProgress.drain_toasts(mut prog, mut pending)
+    let picked: Option<u32> = .None
+    let i: u64 = 0u64
+    while i < pending.len() {
+        let idx: u32 = pending[i]
+        if picked is .None {
+            if tree.get(idx) is .Some(node) {
+                if node.show_toast {
+                    picked = .Some(idx)
+                }
+            }
+        } else {
+            prog.toasts.push(idx)
+        }
+        i += 1u64
+    }
+    picked
+}
+
+// ---------------------------------------------------------------------------
+// O(1) `std.hot` shared-box resident state (`marrow.Core.state_handle_*`)
+// ---------------------------------------------------------------------------
+
+/// Resident O(1) RAM state shared across standalone SDK v2 Ember hooks via a
+/// type- and generation-tagged `std.hot` shared box anchored in `marrow.Core`.
+pub struct EmberLiveState {
+    /// Core `F10` panel toggle, slash color, and server tick counter.
+    pub state: EmberV2State
+    /// `true` once `on_init_v2` has hydrated persisted config and logged readiness.
+    pub initialized: bool
+    /// `true` once persisted config has been hydrated into `state`.
+    pub config_loaded: bool
+    /// Monotonic count of client ticks processed by `on_client_tick_v2`.
+    pub client_ticks: u64
+    /// Active RGBA8 tint (`0xRRGGBBAA`) for the Molten Ember fluid tank gauge.
+    pub fluid_tint_rgba: u32
+    /// `true` while a placed `ember:forge` block owns active `PortBus` endpoints.
+    pub forge_placed: bool
+    /// Dimension of the placed `ember:forge` block.
+    pub forge_dim: i32
+    /// World X coordinate of the placed `ember:forge` block.
+    pub forge_x: i32
+    /// World Y coordinate of the placed `ember:forge` block.
+    pub forge_y: i32
+    /// World Z coordinate of the placed `ember:forge` block.
+    pub forge_z: i32
+    /// Stored Molten Ember volume inside the placed forge tank (millibuckets).
+    pub forge_fluid_mb: i64
+    /// Maximum Molten Ember tank capacity (millibuckets).
+    pub forge_fluid_cap_mb: i64
+    /// Uploaded `GpuV2.mesh_upload_v32` handle for `ember:forge` (`0` when not uploaded).
+    pub forge_mesh_id: u32
+    /// Uploaded `GpuV2.mesh_upload_v32` handle for `ember:pedestal` (`0` when not uploaded).
+    pub pedestal_mesh_id: u32
+    /// `true` once initial `GpuV2.mesh_upload_v32` upload has been attempted.
+    pub meshes_tried: bool
+    /// Active resident `EmberForge` machine instance.
+    pub forge: EmberForge
+    /// Pre-indexed smelting recipes for `forge`.
+    pub recipes: craft.RecipeIndex
+    /// Resident interactive `EmberForgeScreen` container session.
+    pub screen: EmberForgeScreen
+    /// Pre-allocated GPU-ready slash arc particle pool.
+    pub particles: particle.ParticlePool
+    /// Deterministic PRNG seed for slash particle spawns.
+    pub rng: u64
+    /// Resident advancement DAG (`First Spark -> Kiln Master`).
+    pub adv_tree: progress.AdvTree
+    /// Resident advancement completion and toast queue state.
+    pub adv_progress: progress.PlayerProgress
+    /// Total smelting completions performed by `forge`.
+    pub smelted_total: u64
+    /// Remaining HUD frames to display `active_toast_node` (`0` when inactive).
+    pub active_toast_ticks: u32
+    /// Node index currently shown in the top-right advancement toast.
+    pub active_toast_node: u32
+    /// Total `ember:forge` placements accepted via `on_block_place_v2`.
+    pub blocks_placed: u64
+    /// Total `ember:forge` breaks handled via `on_block_break_v2`.
+    pub blocks_broken: u64
+    /// Total `ember:forge` interactions handled via `on_block_interact_v2`.
+    pub interactions: u64
+    /// Total `ember:blade` item actions handled via `on_item_action_v2`.
+    pub item_actions: u64
+    /// Hook bit index from the most recent handled `EventContext`.
+    pub last_event_hook: u16
+    /// Acting player ID from the most recent handled `EventContext`.
+    pub last_player_id: u32
+    /// Most recent camera pose sampled via `marrow.Core.camera_pose`.
+    pub cam_pose: marrow.CameraPose
+}
+
+/// Creates a fresh uninitialized `EmberLiveState` with pre-allocated forge, recipes,
+/// particle pool, screen, and advancement tracker.
+pub fn EmberLiveState.new() -> EmberLiveState {
+    EmberLiveState {
+        state: EmberV2State.new()
+        initialized: false
+        config_loaded: false
+        client_ticks: 0u64
+        fluid_tint_rgba: DEFAULT_FLUID_TINT_RGBA
+        forge_placed: false
+        forge_dim: 0i32
+        forge_x: 0i32
+        forge_y: 0i32
+        forge_z: 0i32
+        forge_fluid_mb: 0i64
+        forge_fluid_cap_mb: FORGE_FLUID_CAP_MB
+        forge_mesh_id: 0u32
+        pedestal_mesh_id: 0u32
+        meshes_tried: false
+        forge: EmberForge.new()
+        recipes: build_recipe_index()
+        screen: EmberForgeScreen.new()
+        particles: particle.ParticlePool.new(DEFAULT_PARTICLE_CAP)
+        rng: 0x6D6172726F77u64
+        adv_tree: build_quest_tree()
+        adv_progress: progress.PlayerProgress.new(2u64)
+        smelted_total: 0u64
+        active_toast_ticks: 0u32
+        active_toast_node: 0u32
+        blocks_placed: 0u64
+        blocks_broken: 0u64
+        interactions: 0u64
+        item_actions: 0u64
+        last_event_hook: 0u16
+        last_player_id: 0u32
+        cam_pose: marrow.camera_pose_empty()
+    }
+}
+
+/// Read-only diagnostic snapshot of the resident `std.hot` `EmberLiveState` holder.
+@derive(Eq)
+pub struct EmberLiveSnapshot {
+    /// `true` when a live `EmberLiveState` box is anchored in `marrow.Core`.
+    pub present: bool
+    /// `true` once `on_init_v2` completed initialization.
+    pub initialized: bool
+    /// Whether the `F10` Ember panel is currently open in resident state.
+    pub hud_open: bool
+    /// Whether `KEY_F10_V2` was held on the previous client tick.
+    pub prev_f10: bool
+    /// Active Ember Blade slash arc RGBA8 color (`0xRRGGBBAA`).
+    pub slash_rgba: u32
+    /// Active Molten Ember fluid tank tint RGBA8 color (`0xRRGGBBAA`).
+    pub fluid_tint_rgba: u32
+    /// Monotonic count of server ticks processed by `on_server_tick_v2`.
+    pub server_ticks: u64
+    /// Monotonic count of client ticks processed by `on_client_tick_v2`.
+    pub client_ticks: u64
+    /// `true` while an `ember:forge` block is currently placed and tracked.
+    pub forge_placed: bool
+    /// Dimension of the placed `ember:forge` block.
+    pub forge_dim: i32
+    /// World X coordinate of the placed `ember:forge` block.
+    pub forge_x: i32
+    /// World Y coordinate of the placed `ember:forge` block.
+    pub forge_y: i32
+    /// World Z coordinate of the placed `ember:forge` block.
+    pub forge_z: i32
+    /// Current Molten Ember fluid stored in the forge tank (millibuckets).
+    pub forge_fluid_mb: i64
+    /// Maximum Molten Ember tank capacity (millibuckets).
+    pub forge_fluid_cap_mb: i64
+    /// Current energy stored inside the forge (FE).
+    pub forge_energy: i64
+    /// Current input stack count inside `forge`.
+    pub forge_input_count: i64
+    /// Current output stack count inside `forge`.
+    pub forge_output_count: i64
+    /// Active recipe progress ticks inside `forge`.
+    pub forge_progress: u32
+    /// Active recipe total ticks inside `forge`.
+    pub forge_total_ticks: u32
+    /// `true` while the interactive `EmberForgeScreen` is open.
+    pub forge_screen_open: bool
+    /// Uploaded `GpuV2.mesh_upload_v32` handle for `ember:forge` (`0` if absent).
+    pub forge_mesh_id: u32
+    /// Uploaded `GpuV2.mesh_upload_v32` handle for `ember:pedestal` (`0` if absent).
+    pub pedestal_mesh_id: u32
+    /// Count of currently alive slash particles in the resident pool.
+    pub particles_alive: u32
+    /// Total smelting completions performed by `forge`.
+    pub smelted_total: u64
+    /// `true` once `ADV_FIRST_SPARK` has been unlocked.
+    pub adv_first_spark_done: bool
+    /// Number of queued advancement toasts awaiting display.
+    pub pending_toasts: u64
+    /// Remaining HUD frames for the currently visible toast (`0` when idle).
+    pub active_toast_ticks: u32
+    /// Total `ember:forge` placements accepted.
+    pub blocks_placed: u64
+    /// Total `ember:forge` breaks handled.
+    pub blocks_broken: u64
+    /// Total `ember:forge` interactions handled.
+    pub interactions: u64
+    /// Total `ember:blade` item actions handled.
+    pub item_actions: u64
+    /// Hook bit index from the most recent handled `EventContext`.
+    pub last_event_hook: u16
+    /// Acting player ID from the most recent handled `EventContext`.
+    pub last_player_id: u32
+    /// Most recent camera pose sampled via `marrow.Core.camera_pose`.
+    pub cam_pose: marrow.CameraPose
+}
+
+priv struct EmberLiveBox {
+    pub tag: u64
+    pub generation: u64
+    pub state: EmberLiveState
+}
+
+priv enum EmberLiveClaim {
+    Ready { handle: u64, persisted: bool, slot: EmberLiveBox },
+    Busy,
+    Missing,
+}
+
+priv enum EmberLiveAcquire {
+    Ready { handle: u64, persisted: bool, slot: EmberLiveBox },
+    Busy,
+}
+
+priv fn ehk_fresh_box() -> EmberLiveBox {
+    EmberLiveBox {
+        tag: EHK_LIVE_BOX_TAG
+        generation: EHK_LIVE_BOX_GEN
+        state: EmberLiveState.new()
+    }
+}
+
+priv fn ehk_box_valid(slot: EmberLiveBox) -> bool {
+    slot.tag == EHK_LIVE_BOX_TAG && slot.generation == EHK_LIVE_BOX_GEN
+}
+
+priv fn ehk_empty_snapshot() -> EmberLiveSnapshot {
+    EmberLiveSnapshot {
+        present: false
+        initialized: false
+        hud_open: false
+        prev_f10: false
+        slash_rgba: DEFAULT_SLASH_RGBA
+        fluid_tint_rgba: DEFAULT_FLUID_TINT_RGBA
+        server_ticks: 0u64
+        client_ticks: 0u64
+        forge_placed: false
+        forge_dim: 0i32
+        forge_x: 0i32
+        forge_y: 0i32
+        forge_z: 0i32
+        forge_fluid_mb: 0i64
+        forge_fluid_cap_mb: FORGE_FLUID_CAP_MB
+        forge_energy: 0i64
+        forge_input_count: 0i64
+        forge_output_count: 0i64
+        forge_progress: 0u32
+        forge_total_ticks: 0u32
+        forge_screen_open: false
+        forge_mesh_id: 0u32
+        pedestal_mesh_id: 0u32
+        particles_alive: 0u32
+        smelted_total: 0u64
+        adv_first_spark_done: false
+        pending_toasts: 0u64
+        active_toast_ticks: 0u32
+        blocks_placed: 0u64
+        blocks_broken: 0u64
+        interactions: 0u64
+        item_actions: 0u64
+        last_event_hook: 0u16
+        last_player_id: 0u32
+        cam_pose: marrow.camera_pose_empty()
+    }
+}
+
+priv fn ehk_snapshot_of(live: EmberLiveState, persisted: bool) -> EmberLiveSnapshot {
+    EmberLiveSnapshot {
+        present: persisted
+        initialized: live.initialized
+        hud_open: live.state.hud_open
+        prev_f10: live.state.prev_f10
+        slash_rgba: live.state.slash_rgba
+        fluid_tint_rgba: live.fluid_tint_rgba
+        server_ticks: live.state.server_ticks
+        client_ticks: live.client_ticks
+        forge_placed: live.forge_placed
+        forge_dim: live.forge_dim
+        forge_x: live.forge_x
+        forge_y: live.forge_y
+        forge_z: live.forge_z
+        forge_fluid_mb: live.forge_fluid_mb
+        forge_fluid_cap_mb: live.forge_fluid_cap_mb
+        forge_energy: EmberForge.energy_stored(live.forge)
+        forge_input_count: EmberForge.input_stack(live.forge).amount
+        forge_output_count: EmberForge.output_stack(live.forge).amount
+        forge_progress: live.forge.progress
+        forge_total_ticks: live.forge.total_ticks
+        forge_screen_open: live.screen.open
+        forge_mesh_id: live.forge_mesh_id
+        pedestal_mesh_id: live.pedestal_mesh_id
+        particles_alive: live.particles.alive_count
+        smelted_total: live.smelted_total
+        adv_first_spark_done: progress.PlayerProgress.is_done(live.adv_progress, ADV_FIRST_SPARK)
+        pending_toasts: live.adv_progress.toasts.len()
+        active_toast_ticks: live.active_toast_ticks
+        blocks_placed: live.blocks_placed
+        blocks_broken: live.blocks_broken
+        interactions: live.interactions
+        item_actions: live.item_actions
+        last_event_hook: live.last_event_hook
+        last_player_id: live.last_player_id
+        cam_pose: live.cam_pose
+    }
+}
+
+priv fn ehk_try_claim_existing() -> EmberLiveClaim needs { marrow.Core } {
+    let h: u64 = marrow.Core.state_handle_get()
+    if h == 0u64 {
+        return .Missing
+    }
+    match std.hot.try_box_claim<EmberLiveBox>(h) {
+        .Claimed { value } => {
+            if ehk_box_valid(value) {
+                .Ready { handle: h, persisted: true, slot: move value }
+            } else {
+                let _: Option<EmberLiveBox> = std.hot.try_box_put<EmberLiveBox>(h, move value)
+                let _: bool = std.hot.try_box_drop<EmberLiveBox>(h)
+                marrow.Core.state_handle_set(0u64)
+                .Missing
+            }
+        }
+        .Busy => .Busy,
+        .Invalid => {
+            // Never call try_box_drop on an invalid handle that may belong to another type.
+            marrow.Core.state_handle_set(0u64)
+            .Missing
+        }
+    }
+}
+
+priv fn ehk_acquire_live_box() -> EmberLiveAcquire needs { marrow.Core } {
+    match ehk_try_claim_existing() {
+        .Ready { handle, persisted, slot } => return .Ready { handle, persisted, slot: move slot },
+        .Busy => return .Busy,
+        .Missing => {},
+    }
+    let new_h: u64 = match std.hot.try_box_new_shared<EmberLiveBox>(ehk_fresh_box()) {
+        .Ok(val) => val,
+        .Err(err_box) => return .Ready { handle: 0u64, persisted: false, slot: move err_box },
+    }
+    marrow.Core.state_handle_set(new_h)
+    if marrow.Core.state_handle_get() != new_h {
+        let fallback: EmberLiveBox = std.hot.try_box_into_inner<EmberLiveBox>(new_h) ?? ehk_fresh_box()
+        return .Ready { handle: 0u64, persisted: false, slot: move fallback }
+    }
+    match std.hot.try_box_claim<EmberLiveBox>(new_h) {
+        .Claimed { value } => .Ready { handle: new_h, persisted: true, slot: move value },
+        .Busy => .Busy,
+        .Invalid => {
+            marrow.Core.state_handle_set(0u64)
+            .Ready { handle: 0u64, persisted: false, slot: ehk_fresh_box() }
+        }
+    }
+}
+
+priv fn ehk_release_live_box(handle: u64, persisted: bool, move slot: EmberLiveBox) {
+    if persisted && handle != 0u64 {
+        let _: Option<EmberLiveBox> = std.hot.try_box_put<EmberLiveBox>(handle, move slot)
+    }
+}
+
+/// Drops any resident `std.hot` `EmberLiveState` box and clears `marrow.Core.state_handle_set(0)`
+/// without erasing `EMBER_COLOR_CFG_KEY` or `EMBER_HUD_OPEN_CFG_KEY`. Idempotent when idle,
+/// stale, or foreign-typed (foreign boxes are cleared from the slot without being dropped).
+pub fn reset_live_state() needs { marrow.Core } {
+    let h: u64 = marrow.Core.state_handle_get()
+    if h == 0u64 {
+        return
+    }
+    match std.hot.try_box_claim<EmberLiveBox>(h) {
+        .Claimed { value } => {
+            let valid: bool = ehk_box_valid(value)
+            let _: Option<EmberLiveBox> = std.hot.try_box_put<EmberLiveBox>(h, move value)
+            if valid {
+                let _: bool = std.hot.try_box_drop<EmberLiveBox>(h)
+            }
+            marrow.Core.state_handle_set(0u64)
+        }
+        .Busy => {}
+        .Invalid => {
+            marrow.Core.state_handle_set(0u64)
+        }
+    }
+}
+
+/// Returns a read-only `EmberLiveSnapshot` of the active live state, or an empty
+/// snapshot (`present == false`) when uninitialized, invalid, or currently claimed elsewhere.
+pub fn live_state_snapshot() -> EmberLiveSnapshot needs { marrow.Core } {
+    match ehk_try_claim_existing() {
+        .Ready { handle, persisted, slot } => {
+            let snap: EmberLiveSnapshot = ehk_snapshot_of(slot.state, persisted)
+            ehk_release_live_box(handle, persisted, move slot)
+            snap
+        }
+        .Busy => ehk_empty_snapshot(),
+        .Missing => ehk_empty_snapshot(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 0-arg SDK v2 lifecycle entrypoints
+// ---------------------------------------------------------------------------
+
+/// Standalone 0-argument `.Init` body for SDK v2 (rename to `on_init` once
+/// `packages/runtime` no longer calls legacy `on_init(mut st)`).
+/// Hydrates the resident `std.hot` `EmberLiveState` from `marrow.Save` once.
+pub fn on_init_v2() needs { marrow.Core, marrow.Save } {
+    match ehk_acquire_live_box() {
+        .Busy => {
+            marrow.Core.log(marrow.LogLevel.Warn, "ember: init skipped while live state is busy")
+        }
+        .Ready { handle, persisted, slot } => {
+            let box_val: EmberLiveBox = move slot
+            defer ehk_release_live_box(handle, persisted, move box_val)
+            if !box_val.state.initialized {
+                init_v2(mut box_val.state.state)
+                let tint: u32 = ehk_load_fluid_tint()
+                box_val.state.fluid_tint_rgba = tint
+                box_val.state.screen.fluid_tint_rgba = tint
+                box_val.state.initialized = true
+                box_val.state.config_loaded = true
+            }
+        }
+    }
+}
+
+/// Standalone 0-argument `.Shutdown` entrypoint: unregisters active `EmberForge`
+/// `PortBus` endpoints and uploaded `GpuV2.mesh_upload_v32` handles, then drops the
+/// resident `std.hot` box and clears `marrow.Core.state_handle_set(0)`.
+pub fn on_shutdown() needs { marrow.Core, marrow.GpuV2, marrow.WorldWrite } {
+    match ehk_try_claim_existing() {
+        .Ready { handle, persisted, slot } => {
+            let box_val: EmberLiveBox = move slot
+            if box_val.state.forge_placed {
+                let _: u64 = ember_forge_unregister_ports(
+                    box_val.state.forge_dim,
+                    box_val.state.forge_x,
+                    box_val.state.forge_y,
+                    box_val.state.forge_z,
+                )
+                box_val.state.forge_placed = false
+            }
+            if box_val.state.forge_mesh_id != 0u32 {
+                let _: bool = marrow.GpuV2.mesh_unregister(box_val.state.forge_mesh_id)
+                box_val.state.forge_mesh_id = 0u32
+            }
+            if box_val.state.pedestal_mesh_id != 0u32 {
+                let _: bool = marrow.GpuV2.mesh_unregister(box_val.state.pedestal_mesh_id)
+                box_val.state.pedestal_mesh_id = 0u32
+            }
+            close_ember_forge_screen(mut box_val.state.screen)
+            ehk_release_live_box(handle, persisted, move box_val)
+        }
+        .Busy => return,
+        .Missing => {},
+    }
+    reset_live_state()
+}
+
+/// Standalone 0-argument `.BlockPlace` body reading `marrow.Core.event_context()`.
+/// Tracks a placed `ember:forge` block and registers its fluid, item, and energy
+/// `PortBus` endpoints. Returns `true` when accepted.
+pub fn on_block_place_v2() -> bool needs { marrow.Core, marrow.WorldWrite } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    if ev.block_hash != forge_id() {
+        return false
+    }
+    if ev.hook_id != 0u16 && ev.hook_id != EHK_HOOK_BLOCK_PLACE {
+        return false
+    }
+    match ehk_acquire_live_box() {
+        .Busy => false,
+        .Ready { handle, persisted, slot } => {
+            let box_val: EmberLiveBox = move slot
+            defer ehk_release_live_box(handle, persisted, move box_val)
+            if box_val.state.forge_placed
+                && (box_val.state.forge_dim != ev.dim
+                    || box_val.state.forge_x != ev.x
+                    || box_val.state.forge_y != ev.y
+                    || box_val.state.forge_z != ev.z)
+            {
+                let _: u64 = ember_forge_unregister_ports(
+                    box_val.state.forge_dim,
+                    box_val.state.forge_x,
+                    box_val.state.forge_y,
+                    box_val.state.forge_z,
+                )
+            }
+            let _: u64 = ember_forge_register_ports(ev.dim, ev.x, ev.y, ev.z, box_val.state.forge_fluid_cap_mb)
+            box_val.state.forge_placed = true
+            box_val.state.forge_dim = ev.dim
+            box_val.state.forge_x = ev.x
+            box_val.state.forge_y = ev.y
+            box_val.state.forge_z = ev.z
+            box_val.state.blocks_placed += 1u64
+            box_val.state.last_event_hook = ev.hook_id
+            box_val.state.last_player_id = ev.player_id
+            true
+        }
+    }
+}
+
+/// Standalone 0-argument `.BlockBreak` body reading `marrow.Core.event_context()`.
+/// Unregisters `EmberForge` `PortBus` endpoints and closes its screen when the tracked
+/// `ember:forge` block is broken. Returns `true` when matched.
+pub fn on_block_break_v2() -> bool needs { marrow.Core, marrow.WorldWrite } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    if ev.block_hash != 0u64 && ev.block_hash != forge_id() {
+        return false
+    }
+    if ev.hook_id != 0u16 && ev.hook_id != EHK_HOOK_BLOCK_BREAK {
+        return false
+    }
+    match ehk_try_claim_existing() {
+        .Ready { handle, persisted, slot } => {
+            let box_val: EmberLiveBox = move slot
+            defer ehk_release_live_box(handle, persisted, move box_val)
+            if !box_val.state.forge_placed
+                || box_val.state.forge_dim != ev.dim
+                || box_val.state.forge_x != ev.x
+                || box_val.state.forge_y != ev.y
+                || box_val.state.forge_z != ev.z
+            {
+                return false
+            }
+            let _: u64 = ember_forge_unregister_ports(ev.dim, ev.x, ev.y, ev.z)
+            box_val.state.forge_placed = false
+            close_ember_forge_screen(mut box_val.state.screen)
+            box_val.state.blocks_broken += 1u64
+            box_val.state.last_event_hook = ev.hook_id
+            box_val.state.last_player_id = ev.player_id
+            true
+        }
+        .Busy => false,
+        .Missing => false,
+    }
+}
+
+/// Standalone 0-argument `.BlockInteract` body reading `marrow.Core.event_context()`.
+/// Reclaims any buffered output ingots from the forge's `DOWN` `PortBus` endpoint and
+/// opens the interactive `EmberForgeScreen` for `ev.player_id`. Returns `true` when opened.
+pub fn on_block_interact_v2() -> bool needs { marrow.Core, marrow.WorldWrite } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    if ev.block_hash != 0u64 && ev.block_hash != forge_id() {
+        return false
+    }
+    if ev.hook_id != 0u16 && ev.hook_id != EHK_HOOK_BLOCK_INTERACT {
+        return false
+    }
+    match ehk_try_claim_existing() {
+        .Ready { handle, persisted, slot } => {
+            let box_val: EmberLiveBox = move slot
+            defer ehk_release_live_box(handle, persisted, move box_val)
+            if !box_val.state.forge_placed
+                || box_val.state.forge_dim != ev.dim
+                || box_val.state.forge_x != ev.x
+                || box_val.state.forge_y != ev.y
+                || box_val.state.forge_z != ev.z
+            {
+                return false
+            }
+            let _: i64 = ehk_reclaim_buffered_ingots(ev.dim, ev.x, ev.y, ev.z, mut box_val.state.forge)
+            let opened: bool = open_ember_forge_screen(
+                mut box_val.state.screen,
+                box_val.state.forge,
+                ev.player_id,
+                ev.dim,
+                ev.x,
+                ev.y,
+                ev.z,
+            )
+            if opened {
+                box_val.state.screen.fluid_mb = box_val.state.forge_fluid_mb
+                box_val.state.screen.fluid_cap_mb = box_val.state.forge_fluid_cap_mb
+                box_val.state.screen.fluid_tint_rgba = box_val.state.fluid_tint_rgba
+                box_val.state.interactions += 1u64
+                box_val.state.last_event_hook = ev.hook_id
+                box_val.state.last_player_id = ev.player_id
+            }
+            opened
+        }
+        .Busy => false,
+        .Missing => false,
+    }
+}
+
+/// Standalone 0-argument `.ItemAction` body reading `marrow.Core.event_context()` and
+/// `marrow.Core.camera_pose()`. Spawns and submits an additive Ember Blade slash arc
+/// via `GpuV2.particles_draw` when `ev.item_hash == blade_id()`.
+/// Returns the number of submitted particle instances (`0` for unrelated items).
+pub fn on_item_action_v2() -> u32 needs { marrow.Core, marrow.GpuV2 } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    if ev.item_hash != blade_id() {
+        return 0u32
+    }
+    if ev.hook_id != 0u16 && ev.hook_id != EHK_HOOK_ITEM_ACTION {
+        return 0u32
+    }
+    match ehk_acquire_live_box() {
+        .Busy => 0u32,
+        .Ready { handle, persisted, slot } => {
+            let box_val: EmberLiveBox = move slot
+            defer ehk_release_live_box(handle, persisted, move box_val)
+            let cam: marrow.CameraPose = marrow.Core.camera_pose()
+            let origin: marrow.Vec3d = marrow.Vec3d { x: cam.x, y: cam.y, z: cam.z }
+            let is_crit: bool = (ev.flags & EMBER_EVENT_FLAG_PRIMARY) != 0u32
+            let emitted: u32 = emit_ember_slash_particles(
+                box_val.state.state,
+                mut box_val.state.particles,
+                mut box_val.state.rng,
+                origin,
+                cam.yaw,
+                cam.pitch,
+                is_crit,
+                origin,
+            )
+            box_val.state.cam_pose = cam
+            box_val.state.item_actions += 1u64
+            box_val.state.last_event_hook = ev.hook_id
+            box_val.state.last_player_id = ev.player_id
+            emitted
+        }
+    }
+}
+
+/// Standalone 0-argument `.WorldRenderInstanced` body: lazily uploads `ember:forge`
+/// and `ember:pedestal` `Vertex32` meshes via `GpuV2.mesh_upload_v32`, submits an
+/// instanced draw for the placed `EmberForge` relative to `marrow.Core.camera_pose()`,
+/// and flushes live additive slash particles via `GpuV2.particles_draw`.
+///
+/// Returns the total count of submitted mesh instances plus particle instances.
+pub fn on_world_render_v2() -> u32 needs { marrow.Core, marrow.GpuV2 } {
+    match ehk_try_claim_existing() {
+        .Ready { handle, persisted, slot } => {
+            let box_val: EmberLiveBox = move slot
+            defer ehk_release_live_box(handle, persisted, move box_val)
+            let cam: marrow.CameraPose = marrow.Core.camera_pose()
+            box_val.state.cam_pose = cam
+            if !box_val.state.meshes_tried {
+                box_val.state.meshes_tried = true
+                let fb: mesh.Vertex32Builder = build_ember_forge_mesh_v32()
+                box_val.state.forge_mesh_id = marrow.GpuV2.mesh_upload_v32(
+                    forge_id(),
+                    fb.verts.view_of(),
+                    fb.indices.view_of(),
+                    0u32,
+                )
+                let pb: mesh.Vertex32Builder = build_ember_pedestal_mesh_v32()
+                box_val.state.pedestal_mesh_id = marrow.GpuV2.mesh_upload_v32(
+                    pedestal_id(),
+                    pb.verts.view_of(),
+                    pb.indices.view_of(),
+                    0u32,
+                )
+            }
+            let submitted: u32 = 0u32
+            if box_val.state.forge_placed
+                && box_val.state.forge_mesh_id != 0u32
+                && cam.dim == box_val.state.forge_dim
+            {
+                let rx: f32 = (box_val.state.forge_x.to_f64() - cam.x).to_f32()
+                let ry: f32 = (box_val.state.forge_y.to_f64() - cam.y).to_f32()
+                let rz: f32 = (box_val.state.forge_z.to_f64() - cam.z).to_f32()
+                let lit: bool = EmberForge.is_lit(box_val.state.forge)
+                let tint_le: u32 = if lit { particle.pack_rgba_le(0xFFFFE0FFu32) } else { 0xFFFF_FFFFu32 }
+                let block_light: u8 = if lit { 13u8 } else { 0u8 }
+                let inst: [marrow.MeshInstance; 1] = [
+                    marrow.MeshInstance {
+                        rel_pos_sx: [rx, ry, rz, 1.0f32]
+                        quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+                        scale_yz: [1.0f32, 1.0f32]
+                        uv_rect: [0u16, 0u16, 65535u16, 65535u16]
+                        rgba_le: tint_le
+                        light_mat: [block_light, 0u8, 0u8, 0u8]
+                        meta: [0u16, 0u16, 0u16, 0u16]
+                    },
+                ]
+                marrow.GpuV2.mesh_draw_instanced(box_val.state.forge_mesh_id, inst)
+                submitted += 1u32
+            }
+            let cam_pos: marrow.Vec3d = marrow.Vec3d { x: cam.x, y: cam.y, z: cam.z }
+            submitted += flush_ember_particles(box_val.state.particles, cam_pos)
+            submitted
+        }
+        .Busy => 0u32,
+        .Missing => 0u32,
+    }
+}
+
+/// Standalone 0-argument `.ServerTick` body for SDK v2 (rename to `on_server_tick`
+/// once `packages/runtime` no longer calls legacy `on_server_tick(mut st)`).
+/// Advances `server_ticks`, synchronizes `EmberForge` `PortBus` IO when placed, burns
+/// fuel or Molten Ember when needed, steps `EmberForge.tick`, and unlocks
+/// `ADV_FIRST_SPARK` (queueing its toast) on the first completed smelt.
+pub fn on_server_tick_v2() -> u64 needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+    let tick: u64 = marrow.Core.tick()
+    match ehk_acquire_live_box() {
+        .Busy => {}
+        .Ready { handle, persisted, slot } => {
+            let box_val: EmberLiveBox = move slot
+            defer ehk_release_live_box(handle, persisted, move box_val)
+            server_tick_v2(mut box_val.state.state)
+            if box_val.state.forge_placed {
+                let (_, _, _): (i64, i64, i64) = ember_forge_sync_ports(
+                    box_val.state.forge_dim,
+                    box_val.state.forge_x,
+                    box_val.state.forge_y,
+                    box_val.state.forge_z,
+                    mut box_val.state.forge,
+                    mut box_val.state.forge_fluid_mb,
+                    box_val.state.forge_fluid_cap_mb,
+                    !box_val.state.screen.open,
+                )
+                let _: bool = consume_forge_fuel_tick(mut box_val.state.screen, mut box_val.state.forge)
+                if EmberForge.input_stack(box_val.state.forge).amount > 0i64
+                    && EmberForge.energy_stored(box_val.state.forge) < FORGE_ENERGY_PER_TICK
+                    && box_val.state.forge_fluid_mb >= FORGE_FLUID_PER_TICK_MB
+                {
+                    let added: i64 = EmberForge.insert_energy(mut box_val.state.forge, FORGE_ENERGY_PER_TICK)
+                    if added > 0i64 {
+                        box_val.state.forge_fluid_mb -= FORGE_FLUID_PER_TICK_MB
+                    }
+                }
+                let outcome: ForgeTick = EmberForge.tick(mut box_val.state.forge, box_val.state.recipes)
+                if outcome == ForgeTick.Completed {
+                    box_val.state.smelted_total += 1u64
+                    if box_val.state.smelted_total == 1u64 {
+                        let _: bool = progress.PlayerProgress.grant_criterion(
+                            mut box_val.state.adv_progress,
+                            box_val.state.adv_tree,
+                            ADV_FIRST_SPARK,
+                            0u8,
+                            tick,
+                        )
+                    }
+                    if !box_val.state.screen.open {
+                        let (_, _, _): (i64, i64, i64) = ember_forge_sync_ports(
+                            box_val.state.forge_dim,
+                            box_val.state.forge_x,
+                            box_val.state.forge_y,
+                            box_val.state.forge_z,
+                            mut box_val.state.forge,
+                            mut box_val.state.forge_fluid_mb,
+                            box_val.state.forge_fluid_cap_mb,
+                            true,
+                        )
+                    }
+                }
+                if box_val.state.screen.open {
+                    sync_forge_to_session(box_val.state.forge, mut box_val.state.screen.session)
+                    box_val.state.screen.fluid_mb = box_val.state.forge_fluid_mb
+                    box_val.state.screen.fluid_cap_mb = box_val.state.forge_fluid_cap_mb
+                }
+            }
+        }
+    }
+    tick
+}
+
+/// Standalone 0-argument `.ClientTick` body for SDK v2 (rename to `on_client_tick`
+/// once `packages/runtime` no longer calls legacy `on_client_tick(mut st)`).
+/// Toggles `hud_open` on `KEY_F10_V2` rising edge, steps live slash particles,
+/// samples `marrow.Core.camera_pose()`, and returns `true` while `KEY_F10_V2` is held.
+pub fn on_client_tick_v2() -> bool needs { marrow.Core, marrow.Input } {
+    match ehk_acquire_live_box() {
+        .Busy => marrow.Input.key_down(KEY_F10_V2),
+        .Ready { handle, persisted, slot } => {
+            let box_val: EmberLiveBox = move slot
+            defer ehk_release_live_box(handle, persisted, move box_val)
+            client_tick_v2(mut box_val.state.state)
+            step_ember_particles(mut box_val.state.particles, TICK_DT_S)
+            box_val.state.cam_pose = marrow.Core.camera_pose()
+            box_val.state.client_ticks += 1u64
+            box_val.state.state.prev_f10
+        }
+    }
+}
+
+/// Standalone 0-argument `.Hud2d` entrypoint invoked by fused `.bmod` shims.
+/// Reads the resident `std.hot` `EmberLiveState` and renders:
+/// - The Ember `F10` panel when toggled open (or while `KEY_F10_V2` is held before a client tick).
+/// - The interactive `EmberForge` GUI when `screen.open` is `true`.
+/// - Any queued or active advancement unlock toast (for example on first smelt).
+pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.Save } {
+    let f10_down: bool = marrow.Input.key_down(KEY_F10_V2)
+    if marrow.Core.state_handle_get() == 0u64 {
+        let open_cfg: str = marrow.Save.cfg_get(EMBER_HUD_OPEN_CFG_KEY, "0")
+        let pinned: bool = open_cfg == "1" || open_cfg == "true"
+        if !pinned && !f10_down {
+            return
+        }
+    }
+    match ehk_acquire_live_box() {
+        .Busy => {}
+        .Ready { handle, persisted, slot } => {
+            let box_val: EmberLiveBox = move slot
+            defer ehk_release_live_box(handle, persisted, move box_val)
+            if !box_val.state.config_loaded {
+                ehk_load_saved_config(mut box_val.state.state, box_val.state.client_ticks == 0u64)
+                let tint: u32 = ehk_load_fluid_tint()
+                box_val.state.fluid_tint_rgba = tint
+                box_val.state.screen.fluid_tint_rgba = tint
+                box_val.state.config_loaded = true
+            }
+            let should_draw: bool = if box_val.state.client_ticks > 0u64 {
+                box_val.state.state.hud_open
+            } else {
+                box_val.state.state.hud_open || f10_down
+            }
+            if should_draw {
+                let view: EmberV2State = box_val.state.state
+                view.hud_open = true
+                render_hud_v2(view)
+            }
+            if box_val.state.screen.open {
+                box_val.state.screen.fluid_mb = box_val.state.forge_fluid_mb
+                box_val.state.screen.fluid_cap_mb = box_val.state.forge_fluid_cap_mb
+                box_val.state.screen.fluid_tint_rgba = box_val.state.fluid_tint_rgba
+                let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.light()
+                let _: bool = render_forge_gui_v2(
+                    mut box_val.state.screen,
+                    mut box_val.state.forge,
+                    th,
+                    ForgeGuiOptions {},
+                )
+            }
+            if box_val.state.active_toast_ticks == 0u32 && box_val.state.adv_progress.toasts.len() > 0u64 {
+                if ehk_pop_next_toast_node(box_val.state.adv_tree, mut box_val.state.adv_progress) is .Some(nidx) {
+                    box_val.state.active_toast_node = nidx
+                    box_val.state.active_toast_ticks = EMBER_TOAST_DURATION_TICKS
+                }
+            }
+            if box_val.state.active_toast_ticks > 0u32 {
+                let _: bool = toast_advancement(
+                    box_val.state.adv_tree,
+                    box_val.state.active_toast_node,
+                    "",
+                    v2_ingot_item_view(),
+                )
+                box_val.state.active_toast_ticks -= 1u32
+            }
+        }
+    }
 }

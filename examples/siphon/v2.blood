@@ -4,14 +4,16 @@ namespace siphon
 // (`caps: [.Gen, .Machine, .Hud, .Net, .Input, .WorldRead, .WorldWrite]`).
 //
 // Depends strictly on SDK-closure packages (`marrow`, `resource`, `wire`) with
-// zero `ui`, `graph`, `noise`, or `manifest` dependency.
+// zero `ui`, `graph`, `noise`, or `manifest` dependency and zero `ui.UiContext`.
+// Resident state lives in a type- and generation-tagged `std.hot` shared box
+// anchored directly in `marrow.Core.state_handle_get` / `state_handle_set`
+// (zero `marrow.Save.cfg_get` handle storage).
 //
-// Note: `on_hud_2d()` and `on_net_s2c()` are exposed under their canonical 0-arg
-// hook names immediately. `on_server_tick_v2()`, `on_client_tick_v2()`, and
-// `on_chunk_gen_v2()` carry the `_v2` suffix until `W4-RUNTIME-EVICT-BUILTINS`
-// drops `packages/runtime`'s calls to the legacy 1-arg/3-arg `on_server_tick`,
-// `on_client_tick`, and `on_chunk_gen` functions (Blood 0.0.12 forbids duplicate
-// function names across arities).
+// Note: `on_hud_2d()`, `on_net_s2c()`, and `on_shutdown()` use their canonical
+// 0-arg hook names immediately. `on_init_v2()`, `on_server_tick_v2()`,
+// `on_client_tick_v2()`, `on_chunk_gen_v2()`, `on_block_place_v2()`,
+// `on_block_break_v2()`, and `on_block_interact_v2()` carry the `_v2` suffix
+// while `packages/runtime` still invokes the legacy `on_*` signatures (`BLD-038`).
 
 /// Save blob key (`"SIPHON01"`) persisting the active `SiphonLink` and moved total.
 pub const DEFAULT_SIPHON_SAVE_KEY: u64 = 0x5349_5048_4F4E_3031u64
@@ -25,19 +27,73 @@ pub const SIPHON_DEFAULT_SLOTS: u16 = 27u16
 /// Default maximum items moved per tick by a single hopper/siphon link.
 pub const SIPHON_DEFAULT_RATE: u32 = 1u32
 
+/// Default maximum Forge Energy (FE) moved per tick across `PortBus` (`PORT_DOMAIN_ENERGY`).
+pub const SIPHON_DEFAULT_ENERGY_RATE: i64 = 256i64
+
+/// Registered `PortBus` `PORT_DOMAIN_ITEM` buffer capacity for a placed siphon block.
+pub const SIPHON_PORT_ITEM_CAP: i64 = 64i64
+
+/// Registered `PortBus` `PORT_DOMAIN_ENERGY` buffer capacity (FE) for a placed siphon block.
+pub const SIPHON_PORT_ENERGY_CAP: i64 = 16000i64
+
 /// Block face index for Down (`-Y`).
 pub const FACE_DOWN: u8 = 0u8
 
 /// Block face index for Up (`+Y`).
 pub const FACE_UP: u8 = 1u8
 
+/// Block face index for North (`-Z`).
+pub const FACE_NORTH: u8 = 2u8
+
+/// Block face index for South (`+Z`).
+pub const FACE_SOUTH: u8 = 3u8
+
+/// Block face index for West (`-X`).
+pub const FACE_WEST: u8 = 4u8
+
+/// Block face index for East (`+X`).
+pub const FACE_EAST: u8 = 5u8
+
+/// Un-sided `PortBus` face sentinel matching `mesh.FACE_NONE` (`255`).
+pub const SIPHON_FACE_NONE: u8 = 255u8
+
+/// Domain toggle bit enabling `marrow.PORT_DOMAIN_ITEM` transfers on a placed siphon.
+pub const SIPHON_DOMAIN_BIT_ITEM: u8 = 1u8 << 0u8
+
+/// Domain toggle bit enabling `marrow.PORT_DOMAIN_ENERGY` transfers on a placed siphon.
+pub const SIPHON_DOMAIN_BIT_ENERGY: u8 = 1u8 << 1u8
+
+/// Default domain toggle mask enabling both `PORT_DOMAIN_ITEM` and `PORT_DOMAIN_ENERGY`.
+pub const SIPHON_DOMAIN_MASK_BOTH: u8 = SIPHON_DOMAIN_BIT_ITEM | SIPHON_DOMAIN_BIT_ENERGY
+
+/// `EventContext.flags` bit indicating the interacting player is sneaking (`1 << 0`).
+pub const SIPHON_EVENT_FLAG_SNEAKING: u32 = 1u32 << 0u32
+
+priv const SHK_HOOK_BLOCK_PLACE: u16 = 20u16
+priv const SHK_HOOK_BLOCK_BREAK: u16 = 21u16
+priv const SHK_HOOK_BLOCK_INTERACT: u16 = 22u16
+priv const SHK_LIVE_BOX_TAG: u64 = 0x5350_484E_4C49_5631u64
+priv const SHK_LIVE_BOX_GEN: u64 = 1u64
+
 priv const V2_LINK_MAGIC: u32 = 0x3148_5053u32
 priv const V2_COL_BG: u32 = 0x100A12E0u32
+priv const V2_COL_WELL: u32 = 0x14171FE8u32
 priv const V2_COL_BORDER: u32 = 0x3A3F4BFFu32
 priv const V2_COL_TEXT: u32 = 0xF2F2F2FFu32
 priv const V2_COL_MUTED: u32 = 0xB8B8C0FFu32
 priv const V2_COL_ACCENT: u32 = 0xDC1F3AFFu32
-priv const SHK_LIVE_HANDLE_CFG_KEY: str = "siphon.__live_state_handle"
+priv const V2_COL_ENERGY: u32 = 0xF59E0BFFu32
+priv const V2_COL_LOCKED: u32 = 0xEF4444FFu32
+
+/// Returns the canonical `xxh64("siphon:siphon", 0)` block hash for placed siphon blocks.
+pub fn siphon_block_hash() -> u64 {
+    marrow.channel_hash("siphon:siphon")
+}
+
+/// Returns the canonical `xxh64("marrow:fe", 0)` resource hash for `PORT_DOMAIN_ENERGY`.
+pub fn siphon_energy_hash() -> u64 {
+    marrow.channel_hash("marrow:fe")
+}
 
 /// Directed world-space hopper/siphon transfer link between two storage ports.
 @derive(Copy, Eq)
@@ -89,6 +145,33 @@ priv fn v2_chunk_coord(block: i32) -> i32 {
         (v / 16i64).to_i32()
     } else {
         ((v - 15i64) / 16i64).to_i32()
+    }
+}
+
+priv fn v2_step_i32(v: i32, delta: i32) -> Option<i32> {
+    let next: i64 = v.to_i64() + delta.to_i64()
+    if next < std.i32.MIN.to_i64() || next > std.i32.MAX.to_i64() {
+        .None
+    } else {
+        .Some(next.to_i32())
+    }
+}
+
+priv fn v2_neighbor_pos(x: i32, y: i32, z: i32, face: u8) -> Option<(i32, i32, i32)> {
+    let dx: i32 = if face == FACE_WEST { -1i32 } else if face == FACE_EAST { 1i32 } else { 0i32 }
+    let dy: i32 = if face == FACE_DOWN { -1i32 } else if face == FACE_UP { 1i32 } else { 0i32 }
+    let dz: i32 = if face == FACE_NORTH { -1i32 } else if face == FACE_SOUTH { 1i32 } else { 0i32 }
+    let .Some(nx) = v2_step_i32(x, dx) else { return .None }
+    let .Some(ny) = v2_step_i32(y, dy) else { return .None }
+    let .Some(nz) = v2_step_i32(z, dz) else { return .None }
+    .Some((nx, ny, nz))
+}
+
+priv fn v2_sat_add_u64(acc: u64, add: u64) -> u64 {
+    if add > std.u64.MAX - acc {
+        std.u64.MAX
+    } else {
+        acc + add
     }
 }
 
@@ -162,8 +245,152 @@ priv fn v2_extracted_abs(moved: i64) -> i64 {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Canonical cross-mod `PortBus` wiring (`PORT_DOMAIN_ITEM` + `PORT_DOMAIN_ENERGY`)
+// ---------------------------------------------------------------------------
+
+/// Registers un-sided (`SIPHON_FACE_NONE`) `PORT_DOMAIN_ITEM` and `PORT_DOMAIN_ENERGY`
+/// `PortBus` endpoints at `(dim, x, y, z)` owned by the active mod slot.
+/// Returns the number of endpoints accepted (`0..=2`).
+pub fn siphon_register_ports(dim: i32, x: i32, y: i32, z: i32) -> u64 needs { marrow.WorldWrite } {
+    let count: u64 = 0u64
+    if marrow.WorldWrite.port_register(
+        dim, x, y, z, SIPHON_FACE_NONE, marrow.PORT_DOMAIN_ITEM, marrow.PORT_ACCESS_BOTH, SIPHON_PORT_ITEM_CAP,
+    ) {
+        count += 1u64
+    }
+    if marrow.WorldWrite.port_register(
+        dim, x, y, z, SIPHON_FACE_NONE, marrow.PORT_DOMAIN_ENERGY, marrow.PORT_ACCESS_BOTH, SIPHON_PORT_ENERGY_CAP,
+    ) {
+        count += 1u64
+    }
+    count
+}
+
+/// Unregisters the un-sided (`SIPHON_FACE_NONE`) `PORT_DOMAIN_ITEM` and
+/// `PORT_DOMAIN_ENERGY` `PortBus` endpoints at `(dim, x, y, z)`.
+/// Returns the number of endpoints removed (`0..=2`).
+pub fn siphon_unregister_ports(dim: i32, x: i32, y: i32, z: i32) -> u64 needs { marrow.WorldWrite } {
+    let removed: u64 = 0u64
+    if marrow.WorldWrite.port_unregister(dim, x, y, z, SIPHON_FACE_NONE, marrow.PORT_DOMAIN_ITEM) {
+        removed += 1u64
+    }
+    if marrow.WorldWrite.port_unregister(dim, x, y, z, SIPHON_FACE_NONE, marrow.PORT_DOMAIN_ENERGY) {
+        removed += 1u64
+    }
+    removed
+}
+
+priv fn v2_portbus_step_domain(
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    in_face: u8,
+    out_face: u8,
+    sx: i32,
+    sy: i32,
+    sz: i32,
+    dx: i32,
+    dy: i32,
+    dz: i32,
+    domain: u8,
+    max_amount: i64,
+    fallback_self_hash: u64,
+) -> i64 needs { marrow.WorldRead, marrow.WorldWrite } {
+    if max_amount <= 0i64 {
+        return 0i64
+    }
+    let dst: marrow.PortView = marrow.WorldRead.port_query_neighbor(dim, x, y, z, out_face, domain)
+    if !dst.present || (dst.access & marrow.PORT_ACCESS_INSERT) == 0u8 || (dst.flags & marrow.PORT_FLAG_LOCKED) != 0u32 {
+        return 0i64
+    }
+    let src: marrow.PortView = marrow.WorldRead.port_query_neighbor(dim, x, y, z, in_face, domain)
+    if src.present
+        && src.amount > 0i64
+        && src.resource_hash != 0u64
+        && (src.access & marrow.PORT_ACCESS_EXTRACT) != 0u8
+        && (src.flags & marrow.PORT_FLAG_LOCKED) == 0u32
+    {
+        let moved: i64 = marrow.WorldWrite.port_transfer(
+            dim, sx, sy, sz, src.face,
+            dim, dx, dy, dz, dst.face,
+            domain, src.resource_hash, src.meta_id, max_amount,
+        )
+        if moved > 0i64 {
+            return moved
+        }
+    }
+    if fallback_self_hash != 0u64 {
+        let forwarded: i64 = marrow.WorldWrite.port_transfer(
+            dim, x, y, z, SIPHON_FACE_NONE,
+            dim, dx, dy, dz, dst.face,
+            domain, fallback_self_hash, 0u32, max_amount,
+        )
+        if forwarded > 0i64 {
+            return forwarded
+        }
+    }
+    0i64
+}
+
+/// Executes one atomic, zero-allocation cross-mod `PortBus` transfer pass through a siphon
+/// block at `(dim, x, y, z)` pulling from `out_face ^ 1` and pushing to `out_face` across
+/// the enabled bits in `domain_mask` (`SIPHON_DOMAIN_BIT_ITEM`, `SIPHON_DOMAIN_BIT_ENERGY`).
+///
+/// Guards:
+/// - `out_face` must be a valid cardinal face (`0..=5`) without coordinate overflow.
+/// - Self, source, and destination chunks must all be loaded (`WorldRead.is_loaded`).
+/// - Self block must not be redstone-powered (`WorldRead.redstone_get == 0`).
+/// - Preserves exact 64-bit `resource_hash` and `meta_id` via `WorldWrite.port_transfer`.
+///
+/// Returns `(items_moved, energy_moved)`. Performs zero heap allocations.
+pub fn siphon_step_portbus(
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    out_face: u8,
+    domain_mask: u8,
+    max_items: i64,
+    max_energy: i64,
+) -> (i64, i64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if out_face >= 6u8 || (domain_mask & SIPHON_DOMAIN_MASK_BOTH) == 0u8 {
+        return (0i64, 0i64)
+    }
+    let in_face: u8 = out_face ^ 1u8
+    let .Some((sx, sy, sz)) = v2_neighbor_pos(x, y, z, in_face) else { return (0i64, 0i64) }
+    let .Some((dx, dy, dz)) = v2_neighbor_pos(x, y, z, out_face) else { return (0i64, 0i64) }
+    if !marrow.WorldRead.is_loaded(dim, v2_chunk_coord(x), v2_chunk_coord(z))
+        || !marrow.WorldRead.is_loaded(dim, v2_chunk_coord(sx), v2_chunk_coord(sz))
+        || !marrow.WorldRead.is_loaded(dim, v2_chunk_coord(dx), v2_chunk_coord(dz))
+    {
+        return (0i64, 0i64)
+    }
+    if marrow.WorldRead.redstone_get(dim, x, y, z) > 0u8 {
+        return (0i64, 0i64)
+    }
+    let moved_items: i64 = if (domain_mask & SIPHON_DOMAIN_BIT_ITEM) != 0u8 {
+        v2_portbus_step_domain(
+            dim, x, y, z, in_face, out_face, sx, sy, sz, dx, dy, dz,
+            marrow.PORT_DOMAIN_ITEM, max_items, 0u64,
+        )
+    } else {
+        0i64
+    }
+    let moved_energy: i64 = if (domain_mask & SIPHON_DOMAIN_BIT_ENERGY) != 0u8 {
+        v2_portbus_step_domain(
+            dim, x, y, z, in_face, out_face, sx, sy, sz, dx, dy, dz,
+            marrow.PORT_DOMAIN_ENERGY, max_energy, siphon_energy_hash(),
+        )
+    } else {
+        0i64
+    }
+    (moved_items, moved_energy)
+}
+
 /// Executes one real conservation-safe hopper/siphon transfer across `link` using
-/// `marrow.WorldRead` and `marrow.WorldWrite`.
+/// `marrow.WorldRead` and `marrow.WorldWrite` (vanilla `storage_transfer` fallback).
 ///
 /// Guards:
 /// - Both endpoint chunks must be loaded (`WorldRead.is_loaded`).
@@ -250,21 +477,43 @@ pub fn siphon_step_link(link: SiphonLink) -> i64 needs { marrow.WorldRead, marro
 }
 
 // ---------------------------------------------------------------------------
-// O(1) `std.hot` shared-box resident state holder (`marrow.Save`-anchored)
+// O(1) `std.hot` shared-box resident state (`marrow.Core.state_handle_*`)
 // ---------------------------------------------------------------------------
 
 /// Resident O(1) RAM state shared across standalone SDK v2 Siphon hooks via a
-/// generation- and type-tagged `std.hot` shared box anchored in `marrow.Save`.
+/// type- and generation-tagged `std.hot` shared box anchored in `marrow.Core`.
 @derive(Eq)
 pub struct SiphonLiveState {
     /// Active hopper/siphon transfer link hydrated from `DEFAULT_SIPHON_SAVE_KEY`.
     pub link: SiphonLink
-    /// Cumulative resource units moved across ticks (saturating at `u64::MAX`).
+    /// `true` while a placed `siphon:siphon` block owns active `PortBus` endpoints.
+    pub link_active: bool
+    /// Dimension of the placed `siphon:siphon` block.
+    pub node_dim: i32
+    /// World X coordinate of the placed `siphon:siphon` block.
+    pub node_x: i32
+    /// World Y coordinate of the placed `siphon:siphon` block.
+    pub node_y: i32
+    /// World Z coordinate of the placed `siphon:siphon` block.
+    pub node_z: i32
+    /// Output cardinal face (`0..=5`) of the placed `siphon:siphon` block.
+    pub node_facing: u8
+    /// `true` when the placed siphon has been manually locked via sneak-interact.
+    pub locked: bool
+    /// Enabled `PortBus` domain bitmask (`SIPHON_DOMAIN_BIT_ITEM | SIPHON_DOMAIN_BIT_ENERGY`).
+    pub transfer_domain_mask: u8
+    /// Maximum FE moved per tick across `PORT_DOMAIN_ENERGY`.
+    pub energy_per_tick: i64
+    /// Cumulative item units moved across ticks (saturating at `u64::MAX`).
     pub moved_total: u64
+    /// Cumulative Forge Energy (FE) moved across `PortBus` (saturating at `u64::MAX`).
+    pub energy_moved_total: u64
     /// `true` once `link` and `moved_total` have been hydrated from `marrow.Save`.
     pub hydrated: bool
-    /// Units transferred during the most recent server tick.
+    /// Item units transferred during the most recent server tick.
     pub last_moved: u32
+    /// Energy units (FE) transferred during the most recent server tick.
+    pub last_energy_moved: u32
     /// Monotonic count of server ticks processed by `on_server_tick_v2`.
     pub server_ticks: u64
     /// Monotonic count of client ticks processed by `client_tick_v2`.
@@ -275,36 +524,97 @@ pub struct SiphonLiveState {
     pub last_sync_total: u64
     /// Whether `KEY_F9` was held on the previous client tick.
     pub prev_f9: bool
+    /// Total siphon block placements accepted via `on_block_place_v2`.
+    pub blocks_placed: u64
+    /// Total siphon block breaks handled via `on_block_break_v2`.
+    pub blocks_broken: u64
+    /// Total siphon block interactions handled via `on_block_interact_v2`.
+    pub interactions: u64
+    /// Total chunk generation hooks processed via `on_chunk_gen_v2`.
+    pub chunks_generated: u64
+    /// Chunk X coordinate from the most recent `on_chunk_gen_v2` `EventContext`.
+    pub last_chunk_cx: i32
+    /// Chunk Z coordinate from the most recent `on_chunk_gen_v2` `EventContext`.
+    pub last_chunk_cz: i32
+    /// Resolved world seed from the most recent `on_chunk_gen_v2` call.
+    pub last_chunk_seed: u64
+    /// Hook bit index from the most recent handled `EventContext`.
+    pub last_event_hook: u16
+    /// Acting player ID from the most recent handled `EventContext`.
+    pub last_player_id: u32
+    /// Most recent camera pose sampled via `marrow.Core.camera_pose`.
+    pub cam_pose: marrow.CameraPose
 }
 
 /// Creates a fresh unhydrated `SiphonLiveState` using `SiphonLink.default_vertical()`.
 pub fn SiphonLiveState.new() -> SiphonLiveState {
     SiphonLiveState {
         link: SiphonLink.default_vertical()
+        link_active: false
+        node_dim: 0i32
+        node_x: 0i32
+        node_y: 0i32
+        node_z: 0i32
+        node_facing: FACE_DOWN
+        locked: false
+        transfer_domain_mask: SIPHON_DOMAIN_MASK_BOTH
+        energy_per_tick: SIPHON_DEFAULT_ENERGY_RATE
         moved_total: 0u64
+        energy_moved_total: 0u64
         hydrated: false
         last_moved: 0u32
+        last_energy_moved: 0u32
         server_ticks: 0u64
         client_ticks: 0u64
         sync_rx_count: 0u64
         last_sync_total: 0u64
         prev_f9: false
+        blocks_placed: 0u64
+        blocks_broken: 0u64
+        interactions: 0u64
+        chunks_generated: 0u64
+        last_chunk_cx: 0i32
+        last_chunk_cz: 0i32
+        last_chunk_seed: 0u64
+        last_event_hook: 0u16
+        last_player_id: 0u32
+        cam_pose: marrow.camera_pose_empty()
     }
 }
 
 /// Read-only diagnostic snapshot of the resident `std.hot` `SiphonLiveState` holder.
 @derive(Eq)
 pub struct SiphonLiveSnapshot {
-    /// `true` when a live `SiphonLiveState` box is anchored in `marrow.Save`.
+    /// `true` when a live `SiphonLiveState` box is anchored in `marrow.Core`.
     pub present: bool
     /// `true` once `link` and `moved_total` have been hydrated from `marrow.Save`.
     pub hydrated: bool
     /// Active hopper/siphon transfer link.
     pub link: SiphonLink
-    /// Cumulative resource units moved across ticks (saturating at `u64::MAX`).
+    /// `true` while a placed `siphon:siphon` block owns active `PortBus` endpoints.
+    pub link_active: bool
+    /// Dimension of the placed `siphon:siphon` block.
+    pub node_dim: i32
+    /// World X coordinate of the placed `siphon:siphon` block.
+    pub node_x: i32
+    /// World Y coordinate of the placed `siphon:siphon` block.
+    pub node_y: i32
+    /// World Z coordinate of the placed `siphon:siphon` block.
+    pub node_z: i32
+    /// Output cardinal face (`0..=5`) of the placed `siphon:siphon` block.
+    pub node_facing: u8
+    /// `true` when the placed siphon is manually locked.
+    pub locked: bool
+    /// Enabled `PortBus` domain bitmask.
+    pub transfer_domain_mask: u8
+    /// Cumulative item units moved across ticks (saturating at `u64::MAX`).
     pub moved_total: u64
-    /// Units transferred during the most recent server tick.
+    /// Cumulative Forge Energy (FE) moved across `PortBus` (saturating at `u64::MAX`).
+    pub energy_moved_total: u64
+    /// Item units transferred during the most recent server tick.
     pub last_moved: u32
+    /// Energy units (FE) transferred during the most recent server tick.
+    pub last_energy_moved: u32
     /// Monotonic count of server ticks processed by `on_server_tick_v2`.
     pub server_ticks: u64
     /// Monotonic count of client ticks processed by `client_tick_v2`.
@@ -313,11 +623,55 @@ pub struct SiphonLiveSnapshot {
     pub sync_rx_count: u64
     /// Most recent decoded `SiphonSyncMsg.total_energy` value.
     pub last_sync_total: u64
+    /// Total siphon block placements accepted via `on_block_place_v2`.
+    pub blocks_placed: u64
+    /// Total siphon block breaks handled via `on_block_break_v2`.
+    pub blocks_broken: u64
+    /// Total siphon block interactions handled via `on_block_interact_v2`.
+    pub interactions: u64
+    /// Total chunk generation hooks processed via `on_chunk_gen_v2`.
+    pub chunks_generated: u64
+    /// Chunk X coordinate from the most recent `on_chunk_gen_v2` `EventContext`.
+    pub last_chunk_cx: i32
+    /// Chunk Z coordinate from the most recent `on_chunk_gen_v2` `EventContext`.
+    pub last_chunk_cz: i32
+    /// Resolved world seed from the most recent `on_chunk_gen_v2` call.
+    pub last_chunk_seed: u64
+    /// Hook bit index from the most recent handled `EventContext`.
+    pub last_event_hook: u16
+    /// Acting player ID from the most recent handled `EventContext`.
+    pub last_player_id: u32
+    /// Most recent camera pose sampled via `marrow.Core.camera_pose`.
+    pub cam_pose: marrow.CameraPose
+}
+
+priv struct SiphonLiveBox {
+    pub tag: u64
+    pub generation: u64
+    pub state: SiphonLiveState
+}
+
+priv enum SiphonLiveClaim {
+    Ready { handle: u64, persisted: bool, slot: SiphonLiveBox },
+    Busy,
+    Missing,
 }
 
 priv enum SiphonLiveAcquire {
-    Ready { handle: u64, persisted: bool, state: SiphonLiveState },
+    Ready { handle: u64, persisted: bool, slot: SiphonLiveBox },
     Busy,
+}
+
+priv fn shk_fresh_box() -> SiphonLiveBox {
+    SiphonLiveBox {
+        tag: SHK_LIVE_BOX_TAG
+        generation: SHK_LIVE_BOX_GEN
+        state: SiphonLiveState.new()
+    }
+}
+
+priv fn shk_box_valid(slot: SiphonLiveBox) -> bool {
+    slot.tag == SHK_LIVE_BOX_TAG && slot.generation == SHK_LIVE_BOX_GEN
 }
 
 priv fn shk_empty_snapshot() -> SiphonLiveSnapshot {
@@ -325,12 +679,32 @@ priv fn shk_empty_snapshot() -> SiphonLiveSnapshot {
         present: false
         hydrated: false
         link: SiphonLink.default_vertical()
+        link_active: false
+        node_dim: 0i32
+        node_x: 0i32
+        node_y: 0i32
+        node_z: 0i32
+        node_facing: FACE_DOWN
+        locked: false
+        transfer_domain_mask: SIPHON_DOMAIN_MASK_BOTH
         moved_total: 0u64
+        energy_moved_total: 0u64
         last_moved: 0u32
+        last_energy_moved: 0u32
         server_ticks: 0u64
         client_ticks: 0u64
         sync_rx_count: 0u64
         last_sync_total: 0u64
+        blocks_placed: 0u64
+        blocks_broken: 0u64
+        interactions: 0u64
+        chunks_generated: 0u64
+        last_chunk_cx: 0i32
+        last_chunk_cz: 0i32
+        last_chunk_seed: 0u64
+        last_event_hook: 0u16
+        last_player_id: 0u32
+        cam_pose: marrow.camera_pose_empty()
     }
 }
 
@@ -339,57 +713,88 @@ priv fn shk_snapshot_of(st: SiphonLiveState, persisted: bool) -> SiphonLiveSnaps
         present: persisted
         hydrated: st.hydrated
         link: st.link
+        link_active: st.link_active
+        node_dim: st.node_dim
+        node_x: st.node_x
+        node_y: st.node_y
+        node_z: st.node_z
+        node_facing: st.node_facing
+        locked: st.locked
+        transfer_domain_mask: st.transfer_domain_mask
         moved_total: st.moved_total
+        energy_moved_total: st.energy_moved_total
         last_moved: st.last_moved
+        last_energy_moved: st.last_energy_moved
         server_ticks: st.server_ticks
         client_ticks: st.client_ticks
         sync_rx_count: st.sync_rx_count
         last_sync_total: st.last_sync_total
+        blocks_placed: st.blocks_placed
+        blocks_broken: st.blocks_broken
+        interactions: st.interactions
+        chunks_generated: st.chunks_generated
+        last_chunk_cx: st.last_chunk_cx
+        last_chunk_cz: st.last_chunk_cz
+        last_chunk_seed: st.last_chunk_seed
+        last_event_hook: st.last_event_hook
+        last_player_id: st.last_player_id
+        cam_pose: st.cam_pose
     }
 }
 
-priv fn shk_load_handle() -> u64 needs { marrow.Save } {
-    let raw: str = marrow.Save.cfg_get(SHK_LIVE_HANDLE_CFG_KEY, "")
-    if raw.len() == 0u64 || raw.len() > 16u64 {
-        return 0u64
+priv fn shk_try_claim_existing() -> SiphonLiveClaim needs { marrow.Core } {
+    let h: u64 = marrow.Core.state_handle_get()
+    if h == 0u64 {
+        return .Missing
     }
-    try {
-        std.num.parse_u64_radix(raw, 16u8)?
-    } catch {
-        std.Malformed { .. } => 0u64,
-        std.Overflow { .. } => 0u64,
-    }
-}
-
-priv fn shk_acquire_live_state() -> SiphonLiveAcquire needs { marrow.Save } {
-    let h: u64 = shk_load_handle()
-    if h != 0u64 {
-        match std.hot.try_box_claim<SiphonLiveState>(h) {
-            .Claimed { value } => return .Ready { handle: h, persisted: true, state: move value },
-            .Busy => return .Busy,
-            .Invalid => {},
+    match std.hot.try_box_claim<SiphonLiveBox>(h) {
+        .Claimed { value } => {
+            if shk_box_valid(value) {
+                .Ready { handle: h, persisted: true, slot: move value }
+            } else {
+                let _: Option<SiphonLiveBox> = std.hot.try_box_put<SiphonLiveBox>(h, move value)
+                let _: bool = std.hot.try_box_drop<SiphonLiveBox>(h)
+                marrow.Core.state_handle_set(0u64)
+                .Missing
+            }
+        }
+        .Busy => .Busy,
+        .Invalid => {
+            // Never call try_box_drop on an invalid handle that may belong to another type.
+            marrow.Core.state_handle_set(0u64)
+            .Missing
         }
     }
-    let new_h: u64 = match std.hot.try_box_new_shared<SiphonLiveState>(SiphonLiveState.new()) {
+}
+
+priv fn shk_acquire_live_box() -> SiphonLiveAcquire needs { marrow.Core } {
+    match shk_try_claim_existing() {
+        .Ready { handle, persisted, slot } => return .Ready { handle, persisted, slot: move slot },
+        .Busy => return .Busy,
+        .Missing => {},
+    }
+    let new_h: u64 = match std.hot.try_box_new_shared<SiphonLiveBox>(shk_fresh_box()) {
         .Ok(val) => val,
-        .Err(err_st) => return .Ready { handle: 0u64, persisted: false, state: move err_st },
+        .Err(err_box) => return .Ready { handle: 0u64, persisted: false, slot: move err_box },
     }
-    let hex: str = std.text.fmt_hex_u64(new_h, 16u64)
-    marrow.Save.cfg_set(SHK_LIVE_HANDLE_CFG_KEY, hex)
-    if shk_load_handle() != new_h {
-        let fallback: SiphonLiveState = std.hot.try_box_into_inner<SiphonLiveState>(new_h) ?? SiphonLiveState.new()
-        return .Ready { handle: 0u64, persisted: false, state: move fallback }
+    marrow.Core.state_handle_set(new_h)
+    if marrow.Core.state_handle_get() != new_h {
+        let fallback: SiphonLiveBox = std.hot.try_box_into_inner<SiphonLiveBox>(new_h) ?? shk_fresh_box()
+        return .Ready { handle: 0u64, persisted: false, slot: move fallback }
     }
-    match std.hot.try_box_claim<SiphonLiveState>(new_h) {
-        .Claimed { value } => .Ready { handle: new_h, persisted: true, state: move value },
+    match std.hot.try_box_claim<SiphonLiveBox>(new_h) {
+        .Claimed { value } => .Ready { handle: new_h, persisted: true, slot: move value },
         .Busy => .Busy,
-        .Invalid => .Ready { handle: 0u64, persisted: false, state: SiphonLiveState.new() },
+        .Invalid => {
+            marrow.Core.state_handle_set(0u64)
+            .Ready { handle: 0u64, persisted: false, slot: shk_fresh_box() }
+        }
     }
 }
 
-priv fn shk_release_live_state(handle: u64, persisted: bool, move st: SiphonLiveState) {
+priv fn shk_release_live_box(handle: u64, persisted: bool, move slot: SiphonLiveBox) {
     if persisted && handle != 0u64 {
-        let _: Option<SiphonLiveState> = std.hot.try_box_put<SiphonLiveState>(handle, move st)
+        let _: Option<SiphonLiveBox> = std.hot.try_box_put<SiphonLiveBox>(handle, move slot)
     }
 }
 
@@ -402,7 +807,9 @@ priv fn shk_hydrate(mut st: SiphonLiveState) needs { marrow.Save } {
     if got >= SIPHON_LINK_BLOB_BYTES.to_i64() {
         match decode_siphon_link_blob(blob) {
             .Some((link, total)) => {
-                st.link = link
+                if !st.link_active {
+                    st.link = link
+                }
                 st.moved_total = total
             }
             .None => {}
@@ -411,42 +818,54 @@ priv fn shk_hydrate(mut st: SiphonLiveState) needs { marrow.Save } {
     st.hydrated = true
 }
 
-/// Drops any active module-scoped `SiphonLiveState` holder and clears its stored handle
-/// without erasing `DEFAULT_SIPHON_SAVE_KEY`. Safe to call when already reset or corrupt.
-pub fn reset_live_state() needs { marrow.Save } {
-    let raw: str = marrow.Save.cfg_get(SHK_LIVE_HANDLE_CFG_KEY, "")
-    if raw.len() == 0u64 {
+/// Drops any resident `std.hot` `SiphonLiveState` box and clears `marrow.Core.state_handle_set(0)`
+/// without erasing `DEFAULT_SIPHON_SAVE_KEY`. Idempotent when idle, stale, or foreign-typed
+/// (foreign boxes are cleared from the slot without being dropped).
+pub fn reset_live_state() needs { marrow.Core } {
+    let h: u64 = marrow.Core.state_handle_get()
+    if h == 0u64 {
         return
     }
-    let h: u64 = shk_load_handle()
-    if h != 0u64 {
-        let _: bool = std.hot.try_box_drop<SiphonLiveState>(h)
+    match std.hot.try_box_claim<SiphonLiveBox>(h) {
+        .Claimed { value } => {
+            let valid: bool = shk_box_valid(value)
+            let _: Option<SiphonLiveBox> = std.hot.try_box_put<SiphonLiveBox>(h, move value)
+            if valid {
+                let _: bool = std.hot.try_box_drop<SiphonLiveBox>(h)
+            }
+            marrow.Core.state_handle_set(0u64)
+        }
+        .Busy => {}
+        .Invalid => {
+            marrow.Core.state_handle_set(0u64)
+        }
     }
-    marrow.Save.cfg_set(SHK_LIVE_HANDLE_CFG_KEY, "")
 }
 
 /// Returns a read-only `SiphonLiveSnapshot` of the active live state, or an empty
-/// snapshot (`present == false`) when uninitialized or currently claimed elsewhere.
-pub fn live_state_snapshot() -> SiphonLiveSnapshot needs { marrow.Save } {
-    let h: u64 = shk_load_handle()
-    if h == 0u64 {
-        return shk_empty_snapshot()
-    }
-    match std.hot.try_box_claim<SiphonLiveState>(h) {
-        .Claimed { value } => {
-            let snap: SiphonLiveSnapshot = shk_snapshot_of(value, true)
-            let _: Option<SiphonLiveState> = std.hot.try_box_put<SiphonLiveState>(h, move value)
+/// snapshot (`present == false`) when uninitialized, invalid, or currently claimed elsewhere.
+pub fn live_state_snapshot() -> SiphonLiveSnapshot needs { marrow.Core } {
+    match shk_try_claim_existing() {
+        .Ready { handle, persisted, slot } => {
+            let snap: SiphonLiveSnapshot = shk_snapshot_of(slot.state, persisted)
+            shk_release_live_box(handle, persisted, move slot)
             snap
         }
         .Busy => shk_empty_snapshot(),
-        .Invalid => shk_empty_snapshot(),
+        .Missing => shk_empty_snapshot(),
     }
 }
 
+// ---------------------------------------------------------------------------
+// Stateful helpers and 0-arg SDK v2 lifecycle entrypoints
+// ---------------------------------------------------------------------------
+
 /// Stateful SDK v2 `.ClientTick` helper: drains queued `SYNC_CHANNEL` packets into
-/// `st`, updates `prev_f9`, and returns `true` while `KEY_F9` is held.
+/// `st`, samples `marrow.Core.camera_pose()`, updates `prev_f9`, and returns `true`
+/// while `KEY_F9` is held. Performs zero heap allocations when the inbox is empty.
 pub fn client_tick_v2(mut st: SiphonLiveState) -> bool needs { marrow.Core, marrow.Input, marrow.Net } {
     let _tick: u64 = marrow.Core.tick()
+    st.cam_pose = marrow.Core.camera_pose()
     let ch: u64 = marrow.channel_hash(SYNC_CHANNEL)
     let buf: [u8; 24] = [0u8; 24]
     loop {
@@ -488,12 +907,198 @@ pub fn net_s2c_v2(mut st: SiphonLiveState) -> bool needs { marrow.Core, marrow.N
     }
 }
 
+/// Standalone 0-argument `.Init` body for SDK v2: anchors `SiphonLiveState` in
+/// `marrow.Core.state_handle_set` and hydrates `DEFAULT_SIPHON_SAVE_KEY` once.
+pub fn on_init_v2() needs { marrow.Core, marrow.Save } {
+    match shk_acquire_live_box() {
+        .Busy => {}
+        .Ready { handle, persisted, slot } => {
+            let box_val: SiphonLiveBox = move slot
+            defer shk_release_live_box(handle, persisted, move box_val)
+            shk_hydrate(mut box_val.state)
+        }
+    }
+}
+
+/// Standalone 0-argument `.Shutdown` entrypoint: unregisters any active `PortBus`
+/// endpoints owned by the placed siphon block and drops the resident `std.hot` box.
+pub fn on_shutdown() needs { marrow.Core, marrow.WorldWrite } {
+    match shk_try_claim_existing() {
+        .Ready { handle, persisted, slot } => {
+            let box_val: SiphonLiveBox = move slot
+            if box_val.state.link_active {
+                let _: u64 = siphon_unregister_ports(
+                    box_val.state.node_dim,
+                    box_val.state.node_x,
+                    box_val.state.node_y,
+                    box_val.state.node_z,
+                )
+                box_val.state.link_active = false
+            }
+            shk_release_live_box(handle, persisted, move box_val)
+        }
+        .Busy => return,
+        .Missing => {},
+    }
+    reset_live_state()
+}
+
+/// Standalone 0-argument `.BlockPlace` body reading `marrow.Core.event_context()`.
+/// Accepts `siphon:siphon` placements, registers `PORT_DOMAIN_ITEM` and
+/// `PORT_DOMAIN_ENERGY` `PortBus` endpoints at `(dim, x, y, z)`, and configures the
+/// opposite-face-to-output-face transfer axis. Returns `true` when accepted.
+pub fn on_block_place_v2() -> bool needs { marrow.Core, marrow.WorldWrite } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    if ev.block_hash != siphon_block_hash() {
+        return false
+    }
+    if ev.hook_id != 0u16 && ev.hook_id != SHK_HOOK_BLOCK_PLACE {
+        return false
+    }
+    match shk_acquire_live_box() {
+        .Busy => false,
+        .Ready { handle, persisted, slot } => {
+            let box_val: SiphonLiveBox = move slot
+            defer shk_release_live_box(handle, persisted, move box_val)
+            let prev_active: bool = box_val.state.link_active
+            if prev_active
+                && (box_val.state.node_dim != ev.dim
+                    || box_val.state.node_x != ev.x
+                    || box_val.state.node_y != ev.y
+                    || box_val.state.node_z != ev.z)
+            {
+                let _: u64 = siphon_unregister_ports(
+                    box_val.state.node_dim,
+                    box_val.state.node_x,
+                    box_val.state.node_y,
+                    box_val.state.node_z,
+                )
+            }
+            let out_face: u8 = if ev.face < 6u8 { ev.face } else { FACE_DOWN }
+            let in_face: u8 = out_face ^ 1u8
+            let _: u64 = siphon_register_ports(ev.dim, ev.x, ev.y, ev.z)
+            box_val.state.link_active = true
+            box_val.state.node_dim = ev.dim
+            box_val.state.node_x = ev.x
+            box_val.state.node_y = ev.y
+            box_val.state.node_z = ev.z
+            box_val.state.node_facing = out_face
+            box_val.state.locked = false
+            match (v2_neighbor_pos(ev.x, ev.y, ev.z, in_face), v2_neighbor_pos(ev.x, ev.y, ev.z, out_face)) {
+                (.Some((sx, sy, sz)), .Some((dx, dy, dz))) => {
+                    box_val.state.link = SiphonLink {
+                        dim: ev.dim
+                        src_x: sx
+                        src_y: sy
+                        src_z: sz
+                        src_face: out_face
+                        dst_x: dx
+                        dst_y: dy
+                        dst_z: dz
+                        dst_face: in_face
+                        slots_to_scan: SIPHON_DEFAULT_SLOTS
+                        max_per_tick: SIPHON_DEFAULT_RATE
+                    }
+                }
+                _ => {}
+            }
+            box_val.state.blocks_placed += 1u64
+            box_val.state.last_event_hook = ev.hook_id
+            box_val.state.last_player_id = ev.player_id
+            true
+        }
+    }
+}
+
+/// Standalone 0-argument `.BlockBreak` body reading `marrow.Core.event_context()`.
+/// Unregisters `PortBus` endpoints and clears `link_active` when the active placed
+/// `siphon:siphon` block is broken. Returns `true` when matched.
+pub fn on_block_break_v2() -> bool needs { marrow.Core, marrow.WorldWrite } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    if ev.block_hash != 0u64 && ev.block_hash != siphon_block_hash() {
+        return false
+    }
+    if ev.hook_id != 0u16 && ev.hook_id != SHK_HOOK_BLOCK_BREAK {
+        return false
+    }
+    match shk_try_claim_existing() {
+        .Ready { handle, persisted, slot } => {
+            let box_val: SiphonLiveBox = move slot
+            defer shk_release_live_box(handle, persisted, move box_val)
+            if !box_val.state.link_active
+                || box_val.state.node_dim != ev.dim
+                || box_val.state.node_x != ev.x
+                || box_val.state.node_y != ev.y
+                || box_val.state.node_z != ev.z
+            {
+                return false
+            }
+            let _: u64 = siphon_unregister_ports(ev.dim, ev.x, ev.y, ev.z)
+            box_val.state.link_active = false
+            box_val.state.blocks_broken += 1u64
+            box_val.state.last_event_hook = ev.hook_id
+            box_val.state.last_player_id = ev.player_id
+            true
+        }
+        .Busy => false,
+        .Missing => false,
+    }
+}
+
+/// Standalone 0-argument `.BlockInteract` body reading `marrow.Core.event_context()`.
+/// Sneak-interacting toggles manual lock; normal interacting cycles the active
+/// `PortBus` domain mask (`ITEM|ENERGY -> ITEM -> ENERGY -> ITEM|ENERGY`).
+/// Performs zero heap allocations. Returns `true` when matched.
+pub fn on_block_interact_v2() -> bool needs { marrow.Core } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    if ev.block_hash != 0u64 && ev.block_hash != siphon_block_hash() {
+        return false
+    }
+    if ev.hook_id != 0u16 && ev.hook_id != SHK_HOOK_BLOCK_INTERACT {
+        return false
+    }
+    match shk_try_claim_existing() {
+        .Ready { handle, persisted, slot } => {
+            let box_val: SiphonLiveBox = move slot
+            defer shk_release_live_box(handle, persisted, move box_val)
+            if !box_val.state.link_active
+                || box_val.state.node_dim != ev.dim
+                || box_val.state.node_x != ev.x
+                || box_val.state.node_y != ev.y
+                || box_val.state.node_z != ev.z
+            {
+                return false
+            }
+            if (ev.flags & SIPHON_EVENT_FLAG_SNEAKING) != 0u32 {
+                box_val.state.locked = !box_val.state.locked
+            } else {
+                let cur: u8 = box_val.state.transfer_domain_mask
+                box_val.state.transfer_domain_mask = if cur == SIPHON_DOMAIN_MASK_BOTH {
+                    SIPHON_DOMAIN_BIT_ITEM
+                } else if cur == SIPHON_DOMAIN_BIT_ITEM {
+                    SIPHON_DOMAIN_BIT_ENERGY
+                } else {
+                    SIPHON_DOMAIN_MASK_BOTH
+                }
+            }
+            box_val.state.interactions += 1u64
+            box_val.state.last_event_hook = ev.hook_id
+            box_val.state.last_player_id = ev.player_id
+            true
+        }
+        .Busy => false,
+        .Missing => false,
+    }
+}
+
 /// Standalone 0-argument `.ServerTick` body for SDK v2 (rename to `on_server_tick`
 /// once `packages/runtime` no longer calls legacy `on_server_tick(mut st)`).
 ///
 /// Hydrates the resident `std.hot` `SiphonLiveState` once from `DEFAULT_SIPHON_SAVE_KEY`,
-/// steps `siphon_step_link` in O(1) RAM on subsequent ticks, persists updated totals when
-/// items move, and emits a 24-byte `SiphonSyncMsg` every `SYNC_INTERVAL_TICKS`.
+/// runs atomic `PortBus` transfers (`PORT_DOMAIN_ITEM` + `PORT_DOMAIN_ENERGY`) when a
+/// siphon block is placed, falls back to `siphon_step_link` for vanilla storage ports,
+/// persists updated totals when items move, and emits a 24-byte `SiphonSyncMsg` every
+/// `SYNC_INTERVAL_TICKS`.
 pub fn on_server_tick_v2() -> i64 needs {
     marrow.Core,
     marrow.WorldRead,
@@ -501,26 +1106,48 @@ pub fn on_server_tick_v2() -> i64 needs {
     marrow.Save,
     marrow.Net,
 } {
-    match shk_acquire_live_state() {
+    match shk_acquire_live_box() {
         .Busy => 0i64,
-        .Ready { handle, persisted, state } => {
-            let st: SiphonLiveState = move state
-            defer shk_release_live_state(handle, persisted, move st)
-            shk_hydrate(mut st)
+        .Ready { handle, persisted, slot } => {
+            let box_val: SiphonLiveBox = move slot
+            defer shk_release_live_box(handle, persisted, move box_val)
+            shk_hydrate(mut box_val.state)
             let tick: u64 = marrow.Core.tick()
-            let moved: i64 = siphon_step_link(st.link)
-            let moved_u64: u64 = if moved > 0i64 { moved.to_u64() } else { 0u64 }
-            let next_total: u64 = if moved_u64 > std.u64.MAX - st.moved_total {
-                std.u64.MAX
-            } else {
-                st.moved_total + moved_u64
+            let moved: i64 = 0i64
+            let moved_energy: i64 = 0i64
+            if !box_val.state.locked {
+                if box_val.state.link_active {
+                    let (pb_items, pb_energy): (i64, i64) = siphon_step_portbus(
+                        box_val.state.node_dim,
+                        box_val.state.node_x,
+                        box_val.state.node_y,
+                        box_val.state.node_z,
+                        box_val.state.node_facing,
+                        box_val.state.transfer_domain_mask,
+                        box_val.state.link.max_per_tick.to_i64(),
+                        box_val.state.energy_per_tick,
+                    )
+                    moved = pb_items
+                    moved_energy = pb_energy
+                    if moved == 0i64 && (box_val.state.transfer_domain_mask & SIPHON_DOMAIN_BIT_ITEM) != 0u8 {
+                        moved = siphon_step_link(box_val.state.link)
+                    }
+                } else {
+                    moved = siphon_step_link(box_val.state.link)
+                }
             }
-            st.moved_total = next_total
-            st.last_moved = if moved_u64 > U32_MAX_U64 { U32_MAX_U64.to_u32() } else { moved_u64.to_u32() }
-            st.server_ticks += 1u64
+            let moved_u64: u64 = if moved > 0i64 { moved.to_u64() } else { 0u64 }
+            let energy_u64: u64 = if moved_energy > 0i64 { moved_energy.to_u64() } else { 0u64 }
+            let next_total: u64 = v2_sat_add_u64(box_val.state.moved_total, moved_u64)
+            let next_energy: u64 = v2_sat_add_u64(box_val.state.energy_moved_total, energy_u64)
+            box_val.state.moved_total = next_total
+            box_val.state.energy_moved_total = next_energy
+            box_val.state.last_moved = if moved_u64 > U32_MAX_U64 { U32_MAX_U64.to_u32() } else { moved_u64.to_u32() }
+            box_val.state.last_energy_moved = if energy_u64 > U32_MAX_U64 { U32_MAX_U64.to_u32() } else { energy_u64.to_u32() }
+            box_val.state.server_ticks += 1u64
             if moved > 0i64 {
                 let blob: [u8; 48] = [0u8; 48]
-                if encode_siphon_link_blob(st.link, next_total, mut blob) {
+                if encode_siphon_link_blob(box_val.state.link, next_total, mut blob) {
                     let _: bool = marrow.Save.save_blob(DEFAULT_SIPHON_SAVE_KEY, blob)
                 }
             }
@@ -528,15 +1155,15 @@ pub fn on_server_tick_v2() -> i64 needs {
                 let msg: SiphonSyncMsg = SiphonSyncMsg {
                     tick
                     node_count: 1u32
-                    total_energy: next_total
-                    throughput: st.last_moved
+                    total_energy: if next_energy > 0u64 { next_energy } else { next_total }
+                    throughput: box_val.state.last_moved
                 }
                 let wire_buf: [u8; 24] = [0u8; 24]
                 if encode_sync_msg(msg, mut wire_buf) {
                     let _: bool = marrow.Net.send_tracking(
-                        st.link.dim,
-                        v2_chunk_coord(st.link.src_x),
-                        v2_chunk_coord(st.link.src_z),
+                        box_val.state.link.dim,
+                        v2_chunk_coord(box_val.state.link.src_x),
+                        v2_chunk_coord(box_val.state.link.src_z),
                         marrow.channel_hash(SYNC_CHANNEL),
                         wire_buf,
                     )
@@ -549,50 +1176,105 @@ pub fn on_server_tick_v2() -> i64 needs {
 
 /// Standalone 0-argument `.ClientTick` body for SDK v2 (rename to `on_client_tick`
 /// once `packages/runtime` no longer calls legacy `on_client_tick(mut st)`).
-/// Returns `true` while `KEY_F9` is held and drains queued `SYNC_CHANNEL` packets
-/// into the resident `std.hot` `SiphonLiveState`.
-pub fn on_client_tick_v2() -> bool needs { marrow.Core, marrow.Input, marrow.Net, marrow.Save } {
-    match shk_acquire_live_state() {
+/// Samples `marrow.Core.camera_pose()`, drains queued `SYNC_CHANNEL` packets into
+/// the resident `std.hot` `SiphonLiveState`, and returns `true` while `KEY_F9` is held.
+pub fn on_client_tick_v2() -> bool needs { marrow.Core, marrow.Input, marrow.Net } {
+    match shk_acquire_live_box() {
         .Busy => marrow.Input.key_down(marrow.KEY_F9),
-        .Ready { handle, persisted, state } => {
-            let st: SiphonLiveState = move state
-            defer shk_release_live_state(handle, persisted, move st)
-            client_tick_v2(mut st)
+        .Ready { handle, persisted, slot } => {
+            let box_val: SiphonLiveBox = move slot
+            defer shk_release_live_box(handle, persisted, move box_val)
+            client_tick_v2(mut box_val.state)
         }
     }
 }
 
-/// Standalone 0-argument `.ChunkGen` body for SDK v2 (rename to `on_chunk_gen`
-/// once `packages/runtime` no longer calls legacy `on_chunk_gen(mut st, cx, cz)`).
-/// Returns the resolved deterministic world seed (`DEFAULT_SEED` when host seed is `0`).
+/// Standalone 0-argument `.ChunkGen` body for SDK v2 reading `(cx, cz)` from
+/// `marrow.Core.event_context()`. Records the generated chunk in resident state and
+/// returns the resolved deterministic world seed (`DEFAULT_SEED` when host seed is `0`).
 pub fn on_chunk_gen_v2() -> u64 needs { marrow.Core, marrow.DataV2 } {
     let _recipes: u32 = marrow.DataV2.recipe_count()
+    let ev: marrow.EventContext = marrow.Core.event_context()
     let raw: u64 = marrow.Core.rng_seed()
-    if raw == 0u64 { DEFAULT_SEED } else { raw }
+    let seed: u64 = if raw == 0u64 { DEFAULT_SEED } else { raw }
+    match shk_acquire_live_box() {
+        .Busy => {}
+        .Ready { handle, persisted, slot } => {
+            let box_val: SiphonLiveBox = move slot
+            defer shk_release_live_box(handle, persisted, move box_val)
+            box_val.state.chunks_generated += 1u64
+            box_val.state.last_chunk_cx = ev.cx
+            box_val.state.last_chunk_cz = ev.cz
+            box_val.state.last_chunk_seed = seed
+            box_val.state.last_event_hook = ev.hook_id
+        }
+    }
+    seed
 }
 
 /// Standalone 0-argument `.NetS2c` entrypoint invoked by fused `.bmod` shims.
 /// Reads one 24-byte `SiphonSyncMsg` from `SYNC_CHANNEL` into the resident `std.hot`
 /// `SiphonLiveState` and returns `true` when valid.
-pub fn on_net_s2c() -> bool needs { marrow.Core, marrow.Net, marrow.Save } {
-    match shk_acquire_live_state() {
+pub fn on_net_s2c() -> bool needs { marrow.Core, marrow.Net } {
+    match shk_acquire_live_box() {
         .Busy => false,
-        .Ready { handle, persisted, state } => {
-            let st: SiphonLiveState = move state
-            defer shk_release_live_state(handle, persisted, move st)
-            net_s2c_v2(mut st)
+        .Ready { handle, persisted, slot } => {
+            let box_val: SiphonLiveBox = move slot
+            defer shk_release_live_box(handle, persisted, move box_val)
+            net_s2c_v2(mut box_val.state)
         }
     }
 }
 
+priv fn v2_domain_mode_label(mask: u8, locked: bool) -> str {
+    if locked {
+        return "LOCKED"
+    }
+    if mask == SIPHON_DOMAIN_MASK_BOTH {
+        "ITEM+FE"
+    } else if mask == SIPHON_DOMAIN_BIT_ITEM {
+        "ITEM"
+    } else if mask == SIPHON_DOMAIN_BIT_ENERGY {
+        "FE"
+    } else {
+        "OFF"
+    }
+}
+
+priv fn v2_isqrt_u64(n: u64) -> u64 {
+    if n <= 1u64 {
+        return n
+    }
+    let x: u64 = n
+    let y: u64 = (x + 1u64) >> 1u64
+    while y < x {
+        x = y
+        y = (x + n / x) >> 1u64
+    }
+    x
+}
+
+priv fn v2_cam_dist_blocks(pose: marrow.CameraPose, nx: i32, ny: i32, nz: i32) -> u64 {
+    let dx: f64 = pose.x - (nx.to_f64() + 0.5f64)
+    let dy: f64 = pose.y - (ny.to_f64() + 0.5f64)
+    let dz: f64 = pose.z - (nz.to_f64() + 0.5f64)
+    let d2: f64 = dx * dx + dy * dy + dz * dz
+    if !std.f64.is_finite(d2) || d2 <= 0.0f64 {
+        return 0u64
+    }
+    v2_isqrt_u64(d2.to_u64())
+}
+
 /// Standalone 0-argument `.Hud2d` entrypoint invoked by fused `.bmod` shims.
-/// Renders a sharp Minecraft-native Siphon status card while `KEY_F9` is held.
-/// Never fabricates throughput or energy numbers.
-pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.Save } {
+/// Renders a sharp Minecraft-native Siphon status card (`radius_px == 0`, Mojangles
+/// `font_page = 0` with hard 1px drop shadow, zero legacy `ui.UiContext`) while
+/// `KEY_F9` is held. Never fabricates throughput or energy numbers.
+pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.Input } {
     if !marrow.Input.key_down(marrow.KEY_F9) {
         return
     }
     let snap: SiphonLiveSnapshot = live_state_snapshot()
+    let pose: marrow.CameraPose = marrow.Core.camera_pose()
     let tick: u64 = marrow.Core.tick()
     let mc: u32 = marrow.Core.mc_code()
     let meta: str = if snap.present {
@@ -600,10 +1282,30 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.Save }
     } else {
         "mc ${mc} | F9 hold"
     }
-    let card_r: marrow.Rect = marrow.rect(12.0f32, 12.0f32, 196.0f32, 56.0f32)
+    let card_h: f32 = if snap.present { 78.0f32 } else { 56.0f32 }
+    let card_r: marrow.Rect = marrow.rect(12.0f32, 12.0f32, 212.0f32, card_h)
     marrow.UiV2.surface(card_r, v2_style(V2_COL_BG, V2_COL_BORDER))
+    marrow.UiV2.surface(marrow.rect(13.0f32, 13.0f32, 210.0f32, 1.0f32), v2_style(V2_COL_ACCENT, 0u32))
+    marrow.UiV2.surface(marrow.rect(16.0f32, 30.0f32, 204.0f32, card_h - 22.0f32), v2_style(V2_COL_WELL, V2_COL_BORDER))
     marrow.UiV2.glyph_run("siphon.title", "Siphon", 20.0f32, 18.0f32, 0u8, 1.0f32, V2_COL_ACCENT, marrow.GLYPH_FLAG_SHADOW)
-    marrow.UiV2.glyph_run("siphon.tick", "tick ${tick}", 20.0f32, 32.0f32, 0u8, 1.0f32, V2_COL_TEXT, marrow.GLYPH_FLAG_SHADOW)
-    marrow.UiV2.glyph_run("siphon.mc", meta, 20.0f32, 46.0f32, 0u8, 1.0f32, V2_COL_MUTED, marrow.GLYPH_FLAG_SHADOW)
+    marrow.UiV2.glyph_run("siphon.tick", "tick ${tick}", 20.0f32, 34.0f32, 0u8, 1.0f32, V2_COL_TEXT, marrow.GLYPH_FLAG_SHADOW)
+    marrow.UiV2.glyph_run("siphon.mc", meta, 20.0f32, 47.0f32, 0u8, 1.0f32, V2_COL_MUTED, marrow.GLYPH_FLAG_SHADOW)
+    if snap.present {
+        let energy_lbl: str = "energy ${snap.energy_moved_total} FE"
+        marrow.UiV2.glyph_run("siphon.energy", energy_lbl, 20.0f32, 60.0f32, 0u8, 1.0f32, V2_COL_ENERGY, marrow.GLYPH_FLAG_SHADOW)
+        let mode_lbl: str = v2_domain_mode_label(snap.transfer_domain_mask, snap.locked)
+        let node_lbl: str = if snap.link_active {
+            if pose.dim == snap.node_dim {
+                let dist: u64 = v2_cam_dist_blocks(pose, snap.node_x, snap.node_y, snap.node_z)
+                "${mode_lbl} ${dist}m"
+            } else {
+                "${mode_lbl} dim ${snap.node_dim}"
+            }
+        } else {
+            "dim ${pose.dim}"
+        }
+        let mode_col: u32 = if snap.locked { V2_COL_LOCKED } else { V2_COL_MUTED }
+        marrow.UiV2.glyph_run("siphon.mode", node_lbl, 132.0f32, 18.0f32, 0u8, 1.0f32, mode_col, marrow.GLYPH_FLAG_SHADOW)
+    }
     marrow.UiV2.r#region("siphon.card", card_r, true)
 }

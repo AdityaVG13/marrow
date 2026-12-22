@@ -11,17 +11,63 @@ priv fn v2t_budget_client_tick(mut st: EmberV2State) needs { marrow.Core, marrow
 }
 
 @budget(max_heap_allocs: 0)
-priv fn v2t_budget_on_server_tick() -> u64 needs { marrow.Core, marrow.Save } {
+priv fn v2t_budget_on_server_tick() -> u64 needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
     on_server_tick_v2()
 }
 
 @budget(max_heap_allocs: 0)
-priv fn v2t_budget_on_client_tick() -> bool needs { marrow.Core, marrow.Input, marrow.Save } {
+priv fn v2t_budget_on_client_tick() -> bool needs { marrow.Core, marrow.Input } {
     on_client_tick_v2()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn v2t_budget_sync_ports(
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    mut forge: EmberForge,
+    mut fluid_mb: i64,
+    cap_mb: i64,
+    export_output: bool,
+) -> (i64, i64, i64) needs { marrow.WorldRead, marrow.WorldWrite } {
+    ember_forge_sync_ports(dim, x, y, z, mut forge, mut fluid_mb, cap_mb, export_output)
 }
 
 priv fn v2t_whole(v: f32) -> bool {
     std.f32.is_finite(v) && v == std.f32.floor(v)
+}
+
+@derive(Copy)
+priv struct EmberForeignBox {
+    pub tag: u64
+}
+
+priv layer EmberDropHandleCore: marrow.Core {
+    fn tick() -> u64 { 0u64 }
+    fn dt() -> f32 { 0.05f32 }
+    fn wall_time_ns() -> u64 { 0u64 }
+    fn mc_code() -> u32 { 12101u32 }
+    fn host_caps_mask() -> u64 { 0u64 }
+    fn log(_level: marrow.LogLevel, _msg: str) {}
+    fn mod_meta(_slot: u32) -> marrow.ModInfo {
+        marrow.ModInfo {
+            slot: 0u32
+            enabled: false
+            caps_mask: 0u64
+            hooks_mask: 0u64
+            traps: 0u32
+            last_us: 0u32
+        }
+    }
+    fn rng_seed() -> u64 { 0u64 }
+    fn cfg_get_str(_key: str, default_val: str) -> str { default_val.clone() }
+    fn state_handle_get() -> u64 { 0u64 }
+    fn state_handle_set(_handle: u64) {}
+    fn event_context() -> marrow.EventContext { marrow.event_context_empty() }
+    fn gui_screen_open() -> bool { false }
+    fn gui_screen_id() -> u32 { 0u32 }
+    fn camera_pose() -> marrow.CameraPose { marrow.camera_pose_empty() }
 }
 
 test "ember_v2_color_command_parser_and_save_persistence" {
@@ -44,7 +90,6 @@ test "ember_v2_color_command_parser_and_save_persistence" {
         assert st.slash_rgba == 0x38BDF8FFu32
     }
 
-    // Fresh state restores the persisted slash color via init_v2.
     let st2: EmberV2State = EmberV2State.new()
     provide { marrow.SimHostV2(sim) } {
         init_v2(mut st2)
@@ -65,7 +110,6 @@ test "ember_v2_f10_panel_and_zero_alloc_ticks" {
     let st: EmberV2State = EmberV2State.new()
     provide { marrow.SimHostV2(sim) } {
         init_v2(mut st)
-        // Allocate and hydrate the resident std.hot box once before checking steady-state 0-alloc ticks.
         on_init_v2()
         v2t_budget_server_tick(mut st)
         v2t_budget_client_tick(mut st)
@@ -76,7 +120,6 @@ test "ember_v2_f10_panel_and_zero_alloc_ticks" {
     assert st.server_ticks == 1u64 && !st.hud_open
     assert std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.surfaces.len() }) == 0u64
 
-    // Press F10 to toggle panel open and verify on_hud_2d emits sharp radius_px == 0 panel.
     marrow.sim_set_key(sim, KEY_F10_V2, true)
     provide { marrow.SimHostV2(sim) } {
         v2t_budget_client_tick(mut st)
@@ -120,7 +163,7 @@ priv fn v2t_budget_particle_tick(
     particle.pack_instances(pool, 0.0f64, 1.5f64, -2.0f64, particle.BLEND_ADDITIVE, mut out_buf)
 }
 
-test "ember_v2_forge_gui_interactive_176x166_and_39_slots" {
+test "ember_v2_forge_gui_fluid_tank_tooltip_and_39_slots" {
     let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
     defer marrow.sim_close(move sim)
     let _: ai.EntityId = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 1.0f64, y: 64.0f64, z: 1.0f64 })
@@ -136,6 +179,9 @@ test "ember_v2_forge_gui_interactive_176x166_and_39_slots" {
     let _: ForgeTick = EmberForge.tick(mut forge, recipes)
 
     let screen: EmberForgeScreen = EmberForgeScreen.new()
+    screen.fluid_mb = 2000i64
+    screen.fluid_cap_mb = FORGE_FLUID_CAP_MB
+    screen.fluid_tint_rgba = SOUL_FLUID_TINT_RGBA
     let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.light()
     let opts: ForgeGuiOptions = ForgeGuiOptions {}
 
@@ -156,7 +202,6 @@ test "ember_v2_forge_gui_interactive_176x166_and_39_slots" {
     assert screen.session.defs.len() == FORGE_GUI_TOTAL_SLOTS.to_u64()
     assert storage.ContainerSession.get_slot(screen.session, FORGE_GUI_SLOT_INPUT).count == 4i32
 
-    // Place 2 coal into player inventory slot 0 and 1 output ingot via fuel tick test setup.
     let coal_hash: u64 = content.id_hash("minecraft", "coal")
     let _: bool = storage.ContainerSession.set_slot(
         mut screen.session,
@@ -167,21 +212,33 @@ test "ember_v2_forge_gui_interactive_176x166_and_39_slots" {
     assert storage.ContainerSession.get_slot(screen.session, FORGE_GUI_SLOT_FUEL).count == 1i32
     assert screen.fuel_burn == FORGE_FUEL_BURN_TICKS - 1u32
 
+    // Hover the occupied input slot so the authentic `#100010F0` stepped-notch tooltip renders.
+    marrow.sim_set_hovered(sim, "ember.forge.slot_input")
     let drawn_open: bool = provide { marrow.SimHostV2(sim) } {
         render_forge_gui_v2(mut screen, mut forge, th, opts)
     }
     assert drawn_open
 
     let gui_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        let saw_fluid_tint: bool = false
+        let saw_tooltip_bg: bool = false
         let i: u64 = 0u64
         while i < s.surfaces.len() {
-            let (_l, r, style) = s.surfaces[i]
+            let (layer, r, style) = s.surfaces[i]
             if style.radius_px != 0u8 || !v2t_whole(r.x) || !v2t_whole(r.y) || !v2t_whole(r.w) || !v2t_whole(r.h) {
                 return false
+            }
+            if style.rgba0 == SOUL_FLUID_TINT_RGBA {
+                saw_fluid_tint = true
+            }
+            if layer == marrow.UiLayer.Tooltip && style.rgba0 == 0x100010F0u32 {
+                saw_tooltip_bg = true
             }
             i += 1u64
         }
         let saw_panel: bool = false
+        let saw_tank: bool = false
+        let saw_energy: bool = false
         let saw_flame: bool = false
         let saw_arrow: bool = false
         let saw_input: bool = false
@@ -193,6 +250,12 @@ test "ember_v2_forge_gui_interactive_176x166_and_39_slots" {
             let n = s.tree[ti]
             if n.id == "ember.forge.panel" && n.bounds.w == 176.0f32 && n.bounds.h == 166.0f32 && v2t_whole(n.bounds.x) && v2t_whole(n.bounds.y) {
                 saw_panel = true
+            }
+            if n.id == "ember.forge.fluid_tank" && n.bounds.w == 16.0f32 && n.bounds.h == 52.0f32 {
+                saw_tank = true
+            }
+            if n.id == "ember.forge.energy" && n.bounds.w == 14.0f32 && n.bounds.h == 52.0f32 {
+                saw_energy = true
             }
             if n.id == "ember.forge.flame" && n.bounds.w == 14.0f32 && n.bounds.h == 14.0f32 {
                 saw_flame = true
@@ -206,7 +269,17 @@ test "ember_v2_forge_gui_interactive_176x166_and_39_slots" {
             if n.id.starts_with("inv_") { inv_slots += 1u64 }
             ti += 1u64
         }
-        saw_panel && saw_flame && saw_arrow && saw_input && saw_fuel && saw_output && inv_slots == 36u64
+        saw_panel
+            && saw_tank
+            && saw_energy
+            && saw_flame
+            && saw_arrow
+            && saw_input
+            && saw_fuel
+            && saw_output
+            && inv_slots == 36u64
+            && saw_fluid_tint
+            && saw_tooltip_bg
     })
     assert gui_ok
 
@@ -244,6 +317,182 @@ test "ember_v2_forge_gui_interactive_176x166_and_39_slots" {
 
     close_ember_forge_screen(mut screen)
     assert !screen.open
+}
+
+test "ember_v2_portbus_events_first_smelt_toast_mesh_and_shutdown" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let _: ai.EntityId = marrow.sim_add_player(sim, 3u32, 0i32, marrow.Vec3d { x: 10.0f64, y: 65.0f64, z: 12.0f64 })
+
+    // Verify Vertex32 mesh geometry counts before GPU upload.
+    let fm: mesh.Vertex32Builder = build_ember_forge_mesh_v32()
+    assert fm.vertex_count() == 96u64 && fm.index_count() == 144u64
+    let pm: mesh.Vertex32Builder = build_ember_pedestal_mesh_v32()
+    assert pm.vertex_count() == 72u64 && pm.index_count() == 108u64
+
+    let fx: i32 = 10i32
+    let fy: i32 = 64i32
+    let fz: i32 = 10i32
+    let k_fe: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, fx, fy, fz, mesh.FACE_NONE, marrow.PORT_DOMAIN_ENERGY)
+    let k_fl: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, fx, fy, fz, mesh.FACE_NONE, marrow.PORT_DOMAIN_FLUID)
+    let k_in: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, fx, fy, fz, mesh.FACE_UP, marrow.PORT_DOMAIN_ITEM)
+    let k_out: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, fx, fy, fz, mesh.FACE_DOWN, marrow.PORT_DOMAIN_ITEM)
+
+    // Register a neighboring fluid tank and output hopper under a peer mod slot.
+    let k_peer_fluid: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, fx + 1i32, fy, fz, mesh.FACE_WEST, marrow.PORT_DOMAIN_FLUID)
+    let k_peer_out: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, fx, fy - 1i32, fz, mesh.FACE_UP, marrow.PORT_DOMAIN_ITEM)
+    marrow.sim_set_active_mod_slot(sim, 21u16)
+    provide { marrow.SimHostV2(sim) } {
+        assert marrow.WorldWrite.port_register(0i32, fx + 1i32, fy, fz, mesh.FACE_WEST, marrow.PORT_DOMAIN_FLUID, marrow.PORT_ACCESS_BOTH, 8000i64)
+        assert marrow.WorldWrite.port_insert(0i32, fx + 1i32, fy, fz, mesh.FACE_WEST, marrow.PORT_DOMAIN_FLUID, ember_fluid_port_hash(), 0u32, 1250i64, false) == 1250i64
+        assert marrow.WorldWrite.port_register(0i32, fx, fy - 1i32, fz, mesh.FACE_UP, marrow.PORT_DOMAIN_ITEM, marrow.PORT_ACCESS_INSERT, 64i64)
+    }
+
+    // Initialize Ember with custom fluid tint and place ember:forge via Core.event_context().
+    marrow.sim_set_active_mod_slot(sim, 7u16)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.insert(EMBER_FLUID_TINT_CFG_KEY.clone(), "#2DD4BFFF")
+    })
+    marrow.sim_set_event_context(sim, marrow.event_context_empty())
+    provide { marrow.SimHostV2(sim) } {
+        on_init_v2()
+        assert !on_block_place_v2()
+        assert !on_block_break_v2()
+        assert !on_block_interact_v2()
+        assert on_item_action_v2() == 0u32
+    }
+
+    let ev_place: marrow.EventContext = marrow.event_context_empty()
+    ev_place.hook_id = 20u16
+    ev_place.dim = 0i32
+    ev_place.x = fx
+    ev_place.y = fy
+    ev_place.z = fz
+    ev_place.player_id = 3u32
+    ev_place.block_hash = forge_id()
+    marrow.sim_set_event_context(sim, ev_place)
+    provide { marrow.SimHostV2(sim) } {
+        assert on_block_place_v2()
+        let snap: EmberLiveSnapshot = live_state_snapshot()
+        assert snap.forge_placed && snap.fluid_tint_rgba == SOUL_FLUID_TINT_RGBA && snap.blocks_placed == 1u64
+    }
+    assert marrow.sim_port_get(sim, k_fe).is_some()
+    assert marrow.sim_port_get(sim, k_fl).is_some()
+    assert marrow.sim_port_get(sim, k_in).is_some()
+    assert marrow.sim_port_get(sim, k_out).is_some()
+
+    // Feed 1600 FE and 1 emberite ore into the forge's own PortBus endpoints; run 80 smelt ticks.
+    provide { marrow.SimHostV2(sim) } {
+        assert marrow.WorldWrite.port_insert(0i32, fx, fy, fz, mesh.FACE_NONE, marrow.PORT_DOMAIN_ENERGY, ember_energy_port_hash(), 0u32, FORGE_SMELT_ENERGY, false) == FORGE_SMELT_ENERGY
+        assert marrow.WorldWrite.port_insert(0i32, fx, fy, fz, mesh.FACE_UP, marrow.PORT_DOMAIN_ITEM, emberite_ore_id(), 0u32, 1i64, false) == 1i64
+        let t: u32 = 0u32
+        while t < FORGE_SMELT_TICKS {
+            let _: u64 = on_server_tick_v2()
+            t += 1u32
+        }
+        let snap: EmberLiveSnapshot = live_state_snapshot()
+        assert snap.smelted_total == 1u64
+        assert snap.adv_first_spark_done
+        assert snap.pending_toasts == 1u64
+        assert snap.forge_fluid_mb == 1250i64
+        assert snap.forge_energy == 0i64
+    }
+    let .Some(peer_fl) = marrow.sim_port_get(sim, k_peer_fluid) else { assert false; return }
+    assert peer_fl.amount == 0i64
+    let .Some(peer_out) = marrow.sim_port_get(sim, k_peer_out) else { assert false; return }
+    assert peer_out.amount == 1i64 && peer_out.resource_hash == ingot_id()
+
+    // Interacting with the forge opens its GUI; on_hud_2d draws GUI + first-smelt advancement toast.
+    let ev_use: marrow.EventContext = ev_place
+    ev_use.hook_id = 22u16
+    marrow.sim_set_event_context(sim, ev_use)
+    provide { marrow.SimHostV2(sim) } {
+        assert on_block_interact_v2()
+        assert live_state_snapshot().forge_screen_open
+        on_hud_2d()
+    }
+    let hud_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        let saw_panel: bool = false
+        let saw_toast_hdr: bool = false
+        let saw_toast_ttl: bool = false
+        let saw_tint: bool = false
+        let ti: u64 = 0u64
+        while ti < s.tree.len() {
+            if s.tree[ti].id == "ember.forge.panel" { saw_panel = true }
+            ti += 1u64
+        }
+        let gi: u64 = 0u64
+        while gi < s.glyphs.len() {
+            if s.glyphs[gi].id == "ember.toast.header" && s.glyphs[gi].content == "Advancement Made!" { saw_toast_hdr = true }
+            if s.glyphs[gi].id == "ember.toast.title" && s.glyphs[gi].content == "First Spark (+25 XP)" { saw_toast_ttl = true }
+            gi += 1u64
+        }
+        let si: u64 = 0u64
+        while si < s.surfaces.len() {
+            let (_l, _r, sty) = s.surfaces[si]
+            if sty.rgba0 == SOUL_FLUID_TINT_RGBA { saw_tint = true }
+            si += 1u64
+        }
+        saw_panel && saw_toast_hdr && saw_toast_ttl && saw_tint
+    })
+    assert hud_ok
+
+    // Set camera pose, swing ember:blade via on_item_action_v2, and invoke on_world_render_v2.
+    let cam: marrow.CameraPose = marrow.CameraPose {
+        x: 8.0f64
+        y: 66.0f64
+        z: 10.0f64
+        yaw: -90.0f32
+        pitch: 0.0f32
+        partial_tick: 0.25f32
+        dim: 0i32
+        pad: 0u64
+    }
+    marrow.sim_set_camera_pose(sim, cam)
+    let ev_swing: marrow.EventContext = marrow.event_context_empty()
+    ev_swing.hook_id = 35u16
+    ev_swing.player_id = 3u32
+    ev_swing.item_hash = blade_id()
+    ev_swing.flags = EMBER_EVENT_FLAG_PRIMARY
+    marrow.sim_set_event_context(sim, ev_swing)
+    provide { marrow.SimHostV2(sim) } {
+        let emitted: u32 = on_item_action_v2()
+        assert emitted == DEFAULT_PARTICLE_COUNT.to_u32()
+        let rendered: u32 = on_world_render_v2()
+        assert rendered == 1u32 + DEFAULT_PARTICLE_COUNT.to_u32()
+        let snap: EmberLiveSnapshot = live_state_snapshot()
+        assert snap.forge_mesh_id != 0u32 && snap.pedestal_mesh_id != 0u32
+        assert snap.item_actions == 1u64 && snap.cam_pose == cam
+    }
+    let gpu_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        s.mesh_uploads.len() == 2u64
+            && s.particle_draws.len() >= 2u64
+    })
+    assert gpu_ok
+
+    // Zero-alloc check on standalone PortBus sync with idle forge.
+    let idle_forge: EmberForge = EmberForge.new()
+    let idle_fl: i64 = 0i64
+    let (ep, fp, ip): (i64, i64, i64) = provide { marrow.SimHostV2(sim) } {
+        v2t_budget_sync_ports(0i32, fx, fy, fz, mut idle_forge, mut idle_fl, FORGE_FLUID_CAP_MB, false)
+    }
+    assert ep == 0i64 && fp == 0i64 && ip == 0i64
+
+    // on_shutdown unregisters PortBus endpoints, unregisters GPU meshes, and drops state handle.
+    let (fmid, pmid): (u32, u32) = provide { marrow.SimHostV2(sim) } {
+        let sn: EmberLiveSnapshot = live_state_snapshot()
+        on_shutdown()
+        assert marrow.Core.state_handle_get() == 0u64
+        assert !live_state_snapshot().present
+        assert !marrow.GpuV2.mesh_unregister(sn.forge_mesh_id)
+        assert !marrow.GpuV2.mesh_unregister(sn.pedestal_mesh_id)
+        (sn.forge_mesh_id, sn.pedestal_mesh_id)
+    }
+    assert fmid != 0u32 && pmid != 0u32
+    assert marrow.sim_port_get(sim, k_fe).is_none()
+    assert marrow.sim_port_get(sim, k_fl).is_none()
+    assert marrow.sim_port_get(sim, k_in).is_none()
+    assert marrow.sim_port_get(sim, k_out).is_none()
 }
 
 test "ember_v2_slash_particles_respect_color_and_zero_alloc_tick" {
@@ -296,13 +545,11 @@ test "ember_v2_slash_particles_respect_color_and_zero_alloc_tick" {
     })
     assert colors_ok
 
-    // Zero heap allocations for particle spawn + step + pack hot tick.
     let pool_hot: particle.ParticlePool = particle.ParticlePool.new(DEFAULT_PARTICLE_CAP)
     let rng_hot: u64 = 0xCAFE_BABEu64
     let scratch: [u8; 4096] = [0u8; 4096]
     let packed: u32 = v2t_budget_particle_tick(st, mut pool_hot, mut rng_hot, mut scratch)
     assert packed == DEFAULT_PARTICLE_COUNT.to_u32()
-    // Stepping past max lifetime drains pool to zero.
     let step_i: u32 = 0u32
     while step_i < 20u32 {
         step_ember_particles(mut pool_hot, TICK_DT_S)
@@ -330,14 +577,12 @@ test "ember_v2_toast_advancement_sharp_plate_and_queue" {
         count_i64: 1i64
     }
 
-    // Empty queue and invalid node index emit nothing.
     provide { marrow.SimHostV2(sim) } {
         assert !toast_advancement(tree, 99u32, "", marrow.item_view_empty())
         assert !toast_next_unlocked(tree, mut prog, marrow.item_view_empty())
     }
     assert std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.surfaces.len() }) == 0u64
 
-    // Crafting ember:blade unlocks First Spark and queues its toast.
     assert on_item_crafted(tree, mut prog, blade_id(), 100u64) == 1u32
     assert prog.toasts.len() == 1u64
     provide { marrow.SimHostV2(sim) } {
@@ -380,7 +625,6 @@ test "ember_v2_toast_advancement_sharp_plate_and_queue" {
     })
     assert toast_ok
 
-    // Silent node (show_toast == false) emits nothing; queued Goal node preserves FIFO order.
     let silent: progress.AdvNode = progress.AdvNode.task(99u32, content.id_hash("ember", "silent_node"), 1u8)
     silent.show_toast = false
     let silent_idx: u32 = tree.add(silent)
@@ -402,9 +646,17 @@ test "ember_v2_toast_advancement_sharp_plate_and_queue" {
     assert goal_ok
 }
 
-test "ember_v2_std_hot_handle_stability_and_reset" {
+test "ember_v2_core_state_handle_stability_foreign_safety_and_break" {
     let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
     defer marrow.sim_close(move sim)
+
+    let .Ok(foreign_h) = std.hot.try_box_new_shared<EmberForeignBox>(EmberForeignBox { tag: 0xCAFEu64 }) else {
+        assert false
+        return
+    }
+    defer {
+        let _: bool = std.hot.try_box_drop<EmberForeignBox>(foreign_h)
+    }
 
     std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
         s.frame = 12u64
@@ -413,55 +665,88 @@ test "ember_v2_std_hot_handle_stability_and_reset" {
 
     provide { marrow.SimHostV2(sim) } {
         // Fresh host has no live box; idle on_hud_2d does not allocate a box.
+        assert marrow.Core.state_handle_get() == 0u64
         assert !live_state_snapshot().present
         on_hud_2d()
+        assert marrow.Core.state_handle_get() == 0u64
         assert !live_state_snapshot().present
         reset_live_state()
-        assert marrow.Save.cfg_get(EHK_LIVE_HANDLE_CFG_KEY, "").len() == 0u64
 
-        // Corrupt handle is replaced cleanly by on_init_v2 and anchored as 16 hex digits.
-        marrow.Save.cfg_set(EHK_LIVE_HANDLE_CFG_KEY, "not_hex")
+        // Foreign-typed handle is cleared without dropping the foreign box.
+        marrow.Core.state_handle_set(foreign_h)
+        reset_live_state()
+        assert marrow.Core.state_handle_get() == 0u64
+        marrow.Core.state_handle_set(foreign_h)
         on_init_v2()
-        let h0: str = marrow.Save.cfg_get(EHK_LIVE_HANDLE_CFG_KEY, "")
-        assert h0.len() == 16u64
+        let h0: u64 = marrow.Core.state_handle_get()
+        assert h0 != 0u64 && h0 != foreign_h
+        assert marrow.Save.cfg_get("ember.__live_state_handle", "").len() == 0u64
         let s0: EmberLiveSnapshot = live_state_snapshot()
         assert s0.present && s0.initialized && s0.slash_rgba == 0x38BDF8FFu32 && !s0.hud_open
 
-        // Server ticks, F10 rising-edge toggle, release, and HUD reuse the exact same handle.
-        assert on_server_tick_v2() == 12u64
-        assert on_server_tick_v2() == 12u64
+        // Server ticks, F10 rising-edge toggle, release, and HUD reuse the exact same Core handle.
+        assert v2t_budget_on_server_tick() == 12u64
+        assert v2t_budget_on_server_tick() == 12u64
         marrow.sim_set_key(sim, KEY_F10_V2, true)
-        assert on_client_tick_v2()
-        // Holding F10 does not double-toggle.
-        assert on_client_tick_v2()
+        assert v2t_budget_on_client_tick()
+        assert v2t_budget_on_client_tick()
         marrow.sim_set_key(sim, KEY_F10_V2, false)
-        assert !on_client_tick_v2()
+        assert !v2t_budget_on_client_tick()
         on_hud_2d()
-        assert marrow.Save.cfg_get(EHK_LIVE_HANDLE_CFG_KEY, "") == h0
+        assert marrow.Core.state_handle_get() == h0
         let s1: EmberLiveSnapshot = live_state_snapshot()
         assert s1.server_ticks == 2u64 && s1.client_ticks == 3u64 && s1.hud_open && !s1.prev_f10
+
+        // Place and break via event_context() clears forge_placed and unregisters ports.
+        let ev_p: marrow.EventContext = marrow.event_context_empty()
+        ev_p.hook_id = 20u16
+        ev_p.x = 2i32
+        ev_p.y = 70i32
+        ev_p.z = -3i32
+        ev_p.block_hash = forge_id()
+        marrow.sim_set_event_context(sim, ev_p)
+        assert on_block_place_v2()
+        let ev_b: marrow.EventContext = ev_p
+        ev_b.hook_id = 21u16
+        marrow.sim_set_event_context(sim, ev_b)
+        assert on_block_break_v2()
+        assert !live_state_snapshot().forge_placed && live_state_snapshot().blocks_broken == 1u64
 
         // Reset drops the box and clears handle without erasing persisted slash color config.
         reset_live_state()
         assert !live_state_snapshot().present
-        assert marrow.Save.cfg_get(EHK_LIVE_HANDLE_CFG_KEY, "").len() == 0u64
+        assert marrow.Core.state_handle_get() == 0u64
         assert marrow.Save.cfg_get(EMBER_COLOR_CFG_KEY, "") == "#38BDF8"
 
-        // Re-initializing allocates a new generation handle and reloads persisted config.
+        // Re-initializing allocates a new handle and reloads persisted config.
         on_init_v2()
-        let h1: str = marrow.Save.cfg_get(EHK_LIVE_HANDLE_CFG_KEY, "")
-        assert h1.len() == 16u64 && h1 != h0
+        let h1: u64 = marrow.Core.state_handle_get()
+        assert h1 != 0u64 && h1 != h0
         let s2: EmberLiveSnapshot = live_state_snapshot()
         assert s2.present && s2.initialized && s2.slash_rgba == 0x38BDF8FFu32 && !s2.hud_open && s2.server_ticks == 0u64
 
-        // Reset clears stale or corrupt handles and is idempotent.
+        // Dangling handle clears cleanly and reset is idempotent.
         reset_live_state()
-        marrow.Save.cfg_set(EHK_LIVE_HANDLE_CFG_KEY, "00000000deadbeef")
+        marrow.Core.state_handle_set(0xDEAD_BEEF_0000_5678u64)
         assert !live_state_snapshot().present
-        reset_live_state()
-        assert marrow.Save.cfg_get(EHK_LIVE_HANDLE_CFG_KEY, "").len() == 0u64
-        marrow.Save.cfg_set(EHK_LIVE_HANDLE_CFG_KEY, "zz_bad")
-        reset_live_state()
-        assert marrow.Save.cfg_get(EHK_LIVE_HANDLE_CFG_KEY, "").len() == 0u64
+        assert marrow.Core.state_handle_get() == 0u64
+        on_shutdown()
+        assert marrow.Core.state_handle_get() == 0u64
+    }
+
+    match std.hot.try_box_claim<EmberForeignBox>(foreign_h) {
+        .Claimed { value } => {
+            assert value.tag == 0xCAFEu64
+            let _: Option<EmberForeignBox> = std.hot.try_box_put<EmberForeignBox>(foreign_h, move value)
+        }
+        _ => assert false,
+    }
+
+    // Stub Core dropping state_handle_set falls back cleanly via try_box_into_inner.
+    provide { marrow.SimHostV2(sim) } {
+        provide { EmberDropHandleCore } {
+            assert !on_client_tick_v2()
+            assert marrow.Core.state_handle_get() == 0u64
+        }
     }
 }

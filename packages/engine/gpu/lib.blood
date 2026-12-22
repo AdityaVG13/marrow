@@ -2301,6 +2301,7 @@ priv fn batch3d_draw_translucent_pass(
     target: Batch3DTarget,
     bone_buf: u32,
     depth_bind_tex: u32,
+    use_hw_depth: bool,
 ) -> (u32, u32) needs { gl_api.GlDispatch } {
     let tcount: u64 = b.trans_sorted_meshes.len()
     if tcount == 0u64 || b.trans_prog == 0u32 || b.meshes.inst_vbo == 0u32 {
@@ -2310,12 +2311,17 @@ priv fn batch3d_draw_translucent_pass(
         return (0u32, 0u32)
     }
     // Caller is inside `save_state()`, whose post-processing baseline keeps
-    // `GL_DEPTH_MASK = GL_FALSE` and `GL_DEPTH_TEST = GL_FALSE`. Depth occlusion
-    // against `main_depth_tex` plus the just-drawn opaque pass is enforced via
-    // `uSceneDepth` (unit 3) in `FSH_INSTANCED_MESH_TRANSLUCENT`.
+    // `GL_DEPTH_MASK = GL_FALSE` and `GL_DEPTH_TEST = GL_FALSE`. When the bound
+    // draw FBO carries a depth attachment, enable direct hardware depth testing
+    // with writes disabled (avoiding a per-frame `blit_depth` copy). Retain the
+    // `uSceneDepth` (unit 3) path as a fallback when `depth_bind_tex != 0`.
+    let hw_depth: bool = use_hw_depth && depth_bind_tex == 0u32
+    if hw_depth {
+        gl_api.GlDispatch.set_depth_state(1i32, 0i32)
+    }
     gl_api.GlDispatch.use_program(b.trans_prog)
     if b.loc_trans_depth_params >= 0i32 {
-        let has_d: f32 = if depth_bind_tex != 0u32 { 1.0f32 } else { 0.0f32 }
+        let has_d: f32 = if !hw_depth && depth_bind_tex != 0u32 { 1.0f32 } else { 0.0f32 }
         let dp: [f32; 4] = [has_d, 0.0f32, 0.0f32, 0.0f32]
         gl_api.GlDispatch.uniform_4fv(b.loc_trans_depth_params, dp)
     }
@@ -2393,6 +2399,9 @@ priv fn batch3d_draw_translucent_pass(
         }
         i += 1u64
     }
+    if hw_depth {
+        gl_api.GlDispatch.set_depth_state(1i32, 1i32)
+    }
     gl_api.GlDispatch.bind_tex2d(3u32, 0u32)
     gl_api.GlDispatch.set_blend(0i32, gl_api.GL_ONE, gl_api.GL_ZERO, gl_api.GL_ONE, gl_api.GL_ZERO)
     (drawn_inst, draws)
@@ -2402,7 +2411,8 @@ priv fn batch3d_draw_translucent_pass(
 /// 1. Opaque/cutout meshes (instanced, front-to-back, depth-write on, blend off).
 /// 2. Cutout particles (depth-write on, blend off).
 /// 3. Translucent meshes (back-to-front, depth-write off, standard/premultiplied blend,
-///    depth-tested against `main_depth_tex` plus opaque geometry via `uSceneDepth`).
+///    depth-tested directly via `GlDispatch.set_depth_state(1, 0)` when attached, with
+///    `uSceneDepth` retained as a fallback).
 /// 4. Alpha-blended wireframe lines and beams (depth-write off, `SRC_ALPHA / ONE_MINUS_SRC_ALPHA`).
 /// 5. Additive HDR beams (depth-write off, `SRC_ALPHA / ONE`).
 /// 6. Alpha-blended particles (back-to-front, depth-write off, `SRC_ALPHA / ONE_MINUS_SRC_ALPHA`).
@@ -2457,16 +2467,6 @@ pub fn Batch3D.flush(mut b: Batch3D, target: Batch3DTarget) -> Batch3DStats need
     stats.opaque_groups = b.opaque_groups.len().to_u32()
     stats.translucent_submitted = m_counts.2
     stats.translucent_culled = m_counts.3
-
-    let need_trans_depth: bool = b.trans_sorted_meshes.len() > 0u64
-        && b.trans_prog != 0u32
-        && (b.caps_mask & gl_api.GL_CAP_MULTI_DRAW_ELEMENTS_BASE_VERTEX) != 0u32
-        && stats.depth_attached
-        && w > 0i32
-        && h > 0i32
-    if need_trans_depth {
-        batch3d_ensure_depth_copy(mut b, w, h)
-    }
 
     let bone_buf: u32 = if target.bone_ubo_buf != 0u32 { target.bone_ubo_buf } else { b.meshes.bone_ubo }
     let cull: bool = b.culling_enabled
@@ -2530,16 +2530,10 @@ pub fn Batch3D.flush(mut b: Batch3D, target: Batch3DTarget) -> Batch3DStats need
         }
     }
 
-    // Pass 3: Translucent meshes (back-to-front, depth-write off, blended, depth-tested).
+    // Pass 3: Translucent meshes (back-to-front, depth-write off, blended, hardware depth-tested).
     if b.trans_sorted_meshes.len() > 0u64 && b.trans_prog != 0u32 && (b.caps_mask & gl_api.GL_CAP_MULTI_DRAW_ELEMENTS_BASE_VERTEX) != 0u32 {
         state_saved = batch3d_enter_firewall(state_saved, target_fbo, w, h)
-        let depth_bind_tex: u32 = 0u32
-        if need_trans_depth && b.depth_fbo != 0u32 && b.depth_tex != 0u32 {
-            gl_api.GlDispatch.blit_depth(target_fbo, b.depth_fbo, w, h)
-            depth_bind_tex = b.depth_tex
-            stats.depth_copy_blitted = true
-        }
-        let res_t: (u32, u32) = batch3d_draw_translucent_pass(b, target, bone_buf, depth_bind_tex)
+        let res_t: (u32, u32) = batch3d_draw_translucent_pass(b, target, bone_buf, 0u32, stats.depth_attached)
         stats.translucent_drawn = res_t.0
         stats.draw_calls += res_t.1
     }

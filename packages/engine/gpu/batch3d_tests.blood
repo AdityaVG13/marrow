@@ -571,10 +571,12 @@ test "Batch3D opaque front-to-back vs translucent back-to-front sort, blend, and
         b.mesh_draw(m_near, b3t_inst_at(0.0f32, 0.0f32, -10.0f32, fl_p))
 
         b3t_clear_log(s)
+        gl_api.GlDispatch.set_depth_state(0i32, 0i32)
+        b3t_clear_log(s)
         let st: Batch3DStats = b.flush(tgt)
         assert st.opaque_drawn == 6u32 && st.opaque_groups == 3u32
         assert st.translucent_drawn == 5u32 && st.translucent_culled == 0u32
-        assert st.depth_attached && st.depth_copy_blitted
+        assert st.depth_attached && !st.depth_copy_blitted
         assert st.draw_calls == 8u32
 
         // Opaque groups sorted strictly front-to-back: m_near (-4), m_mid (-15), m_far (-30).
@@ -639,12 +641,16 @@ test "Batch3D opaque front-to-back vs translucent back-to-front sort, blend, and
             ti += 1u64
         }
 
-        // Verify call-log pass ordering: SaveState -> opaque DrawMeshesInstanced -> BlitDepth -> SetBlend -> MultiDrawElementsBaseVertex -> RestoreState.
+        // Verify call-log pass ordering: SaveState -> opaque DrawMeshesInstanced -> SetDepthState(1,0) -> SetBlend -> MultiDrawElementsBaseVertex -> SetDepthState(1,1) -> RestoreState.
         std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut ms: gl_api.MockGlState| {
             let idx_save: u64 = 9999u64
             let last_opaque: u64 = 0u64
-            let idx_blit: u64 = 9999u64
+            let blit_calls: u64 = 0u64
+            let depth_calls: u64 = 0u64
+            let first_depth: u64 = 9999u64
+            let last_depth: u64 = 0u64
             let first_trans: u64 = 9999u64
+            let last_trans: u64 = 0u64
             let idx_restore: u64 = 9999u64
             let blend_calls: u64 = 0u64
             let ci: u64 = 0u64
@@ -652,18 +658,29 @@ test "Batch3D opaque front-to-back vs translucent back-to-front sort, blend, and
                 let tag: gl_api.GlCallTag = ms.call_log[ci]
                 if tag == .SaveState && idx_save == 9999u64 { idx_save = ci }
                 if tag == .DrawMeshesInstanced { last_opaque = ci }
-                if tag == .BlitDepth && idx_blit == 9999u64 { idx_blit = ci }
-                if tag == .MultiDrawElementsBaseVertex && first_trans == 9999u64 { first_trans = ci }
+                if tag == .BlitDepth { blit_calls += 1u64 }
+                if tag == .SetDepthState {
+                    if first_depth == 9999u64 { first_depth = ci }
+                    last_depth = ci
+                    depth_calls += 1u64
+                }
+                if tag == .MultiDrawElementsBaseVertex {
+                    if first_trans == 9999u64 { first_trans = ci }
+                    last_trans = ci
+                }
                 if tag == .SetBlend { blend_calls += 1u64 }
                 if tag == .RestoreState { idx_restore = ci }
                 ci += 1u64
             }
-            assert idx_save < last_opaque && last_opaque < idx_blit
-            assert idx_blit < first_trans && first_trans < idx_restore
+            assert blit_calls == 0u64
+            assert depth_calls == 2u64
+            assert idx_save < last_opaque && last_opaque < first_depth
+            assert first_depth < first_trans && last_trans < last_depth && last_depth < idx_restore
             // 3 SetBlend calls: Alpha (for 3 alpha instances), Premultiplied (for 2 premul), and Off at end.
             assert blend_calls == 3u64
-            // Caller's original additive blend state was restored.
+            // Caller's original additive blend and depth state were restored.
             assert ms.blend_enabled && ms.blend_src_rgb == gl_api.GL_ONE && ms.blend_dst_rgb == gl_api.GL_ONE
+            assert !ms.depth_test_enabled && !ms.depth_write_mask
         })
 
         b.destroy()
@@ -706,7 +723,7 @@ test "Batch3D MC 26.1.2 bare-texture wrapper FBO attaches main_depth_tex without
         b.begin_frame([0.0f64, 0.0f64, 0.0f64], fr)
         b.mesh_draw(mid, b3t_inst_at(0.0f32, 0.0f32, -6.0f32, MESH_FLAG_TRANSLUCENT))
         let st1: Batch3DStats = b.flush(t1)
-        assert b.wrap_fbo != 0u32 && b.wrap_has_depth && st1.depth_attached && st1.depth_copy_blitted
+        assert b.wrap_fbo != 0u32 && b.wrap_has_depth && st1.depth_attached && !st1.depth_copy_blitted
         let wf1: u32 = b.wrap_fbo
 
         // Swapping host textures replaces wrap_fbo without leaking old wrap_fbo.
@@ -726,8 +743,8 @@ test "Batch3D MC 26.1.2 bare-texture wrapper FBO attaches main_depth_tex without
         b.begin_frame([0.0f64, 0.0f64, 0.0f64], fr)
         b.mesh_draw(mid, b3t_inst_at(0.0f32, 0.0f32, -6.0f32, MESH_FLAG_TRANSLUCENT))
         let st2: Batch3DStats = b.flush(t2)
-        assert b.wrap_fbo != 0u32 && b.wrap_fbo != wf1 && b.wrap_has_depth && st2.depth_copy_blitted
-        assert b.depth_width == 1024i32 && b.depth_height == 768i32
+        assert b.wrap_fbo != 0u32 && b.wrap_fbo != wf1 && b.wrap_has_depth && !st2.depth_copy_blitted
+        assert b.depth_fbo == 0u32 && b.depth_tex == 0u32 && b.depth_width == 0i32 && b.depth_height == 0i32
 
         // Fail depth-attached wrapper FBO once -> color-only fallback sets wrap_has_depth = false, no depth blit.
         let t3: Batch3DTarget = Batch3DTarget {
@@ -1047,7 +1064,9 @@ test "Batch3D steady-state submit and flush (1,000 meshes) perform zero heap all
         assert st.particles_cutout_drawn == 1u32
         assert st.particles_alpha_drawn == 1u32
         assert st.particles_additive_drawn == 1u32
-        assert st.depth_attached && st.depth_copy_blitted
+        assert st.depth_attached && !st.depth_copy_blitted
+        assert b3t_count_tag(s, .BlitDepth) == 0u64
+        assert b3t_count_tag(s, .SetDepthState) == 2u64
         assert st.draw_calls == 14u32
 
         b.destroy()
@@ -1124,10 +1143,70 @@ test "Batch3D alpha particle sort order, set_culling(false), recycled slot prese
         b.prepare_targets(tgt)
         assert b.depth_fbo != 0u32 && b.depth_tex != 0u32 && b.depth_width == 320i32
 
+        // Even when prepare_targets allocated the fallback depth snapshot, direct flush skips blit_depth.
+        b3t_clear_log(s)
+        b.begin_frame([0.0f64, 0.0f64, 0.0f64], fr)
+        b.mesh_draw(m2, b3t_inst_at(0.0f32, 0.0f32, -6.0f32, MESH_FLAG_TRANSLUCENT))
+        let st_dir: Batch3DStats = b.flush(tgt)
+        assert st_dir.translucent_drawn == 1u32 && st_dir.depth_attached && !st_dir.depth_copy_blitted
+        assert b3t_count_tag(s, .BlitDepth) == 0u64 && b3t_count_tag(s, .SetDepthState) == 2u64
+
+        // Without an attached depth buffer, translucent pass skips hardware depth state toggle.
+        b3t_clear_log(s)
+        b.begin_frame([0.0f64, 0.0f64, 0.0f64], fr)
+        b.mesh_draw(m2, b3t_inst_at(0.0f32, 0.0f32, -6.0f32, MESH_FLAG_TRANSLUCENT))
+        let st_nod: Batch3DStats = b.flush(Batch3DTarget.empty())
+        assert st_nod.translucent_drawn == 1u32 && !st_nod.depth_attached && !st_nod.depth_copy_blitted
+        assert b3t_count_tag(s, .BlitDepth) == 0u64 && b3t_count_tag(s, .SetDepthState) == 0u64
+
         b.destroy()
         gl_api.GlDispatch.delete_fbo(mfbo)
         gl_api.GlDispatch.delete_tex2d(dtex)
         gl_api.GlDispatch.delete_tex2d(ctex)
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
+
+test "Batch3D translucent uSceneDepth fallback and tight aabb_from_mesh_vertices culling leak zero handles" {
+    let verts: [u8; 256] = b3t_make_cube_verts(0.0f32, 0.25f32)
+    let idxs: [u8; 24] = b3t_make_cube_indices()
+    let fr: math.Frustum = b3t_frustum_neg_z(0.1f32, 20.0f32)
+    let .Some(bounds) = aabb_from_mesh_vertices(verts) else { assert false; return }
+    let s = gl_api.mock_gl_new()
+
+    provide { gl_api.MockGlDispatch(s) } {
+        let b: Batch3D = Batch3D.init_with_capacity(16u64, 8u64, 8u64)
+        let mid: u32 = b.mesh_register_with_bounds(2u16, 0xABCDu64, bounds, verts, idxs)
+        assert mid != 0u32
+        if b.meshes.get_mesh_info(mid) is .Some(info) {
+            assert info.has_bounds && b3t_approx(info.local_bounds.max_x, 0.25f32, 0.0001f32)
+        } else {
+            assert false
+        }
+
+        b.begin_frame([0.0f64, 0.0f64, 0.0f64], fr)
+        // Inside frustum.
+        b.mesh_draw(mid, b3t_inst_at(0.0f32, 0.0f32, -5.0f32, MESH_FLAG_TRANSLUCENT))
+        // Outside far plane (tight 0.25 box at z = -25 is fully beyond -20).
+        b.mesh_draw(mid, b3t_inst_at(0.0f32, 0.0f32, -25.0f32, MESH_FLAG_TRANSLUCENT))
+        let st_c: Batch3DStats = b.flush(Batch3DTarget.empty())
+        assert st_c.translucent_drawn == 1u32 && st_c.translucent_culled == 1u32
+
+        // Direct fallback helper accepts explicit uSceneDepth texture without enabling hw depth toggle.
+        b3t_clear_log(s)
+        let fb_depth: u32 = gl_api.GlDispatch.create_depth_tex2d(64i32, 64i32, gl_api.GL_DEPTH_COMPONENT24, 0i32)
+        b.begin_frame([0.0f64, 0.0f64, 0.0f64], fr)
+        b.mesh_draw(mid, b3t_inst_at(0.0f32, 0.0f32, -4.0f32, MESH_FLAG_TRANSLUCENT))
+        let _prep: (u32, u32, u32, u32) = batch3d_prepare_meshes(mut b)
+        gl_api.GlDispatch.save_state()
+        let res_fb: (u32, u32) = batch3d_draw_translucent_pass(b, Batch3DTarget.empty(), 0u32, fb_depth, false)
+        gl_api.GlDispatch.restore_state()
+        assert res_fb.0 == 1u32 && res_fb.1 == 1u32
+        assert b3t_count_tag(s, .SetDepthState) == 0u64
+        gl_api.GlDispatch.delete_tex2d(fb_depth)
+
+        b.destroy()
     }
     assert gl_api.mock_gl_is_clean(s)
     gl_api.mock_gl_close(move s)

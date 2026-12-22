@@ -7130,3 +7130,492 @@ test "w7_rt_bare_shift_vitals_per_frame_and_world_stage_hooks" {
         }
     }
 }
+
+priv struct W8EventRecord {
+    pub hook_bit: u64
+    pub ev: marrow.EventContext
+    pub is_server: bool
+}
+
+priv struct W8MockEventDynState {
+    pub slot: u32
+    pub seen: Vec<W8EventRecord>
+}
+
+priv layer W8MockEventDyn(sh: u64): ReloadDyn needs { RtC } {
+    fn is_loaded(slot: u32) -> i32 {
+        let st: W8MockEventDynState = std.hot.box_take<W8MockEventDynState>(sh)
+        let ok: bool = slot == st.slot
+        std.hot.box_put<W8MockEventDynState>(sh, move st)
+        if ok { 1i32 } else { 0i32 }
+    }
+    fn load_slot_ex(
+        _slot: u32,
+        _dll_bytes: [u8],
+        _shadow_bytes: [u8],
+        _expected_abi: i64,
+        _init_op: u64,
+        _init_a0: u64,
+        _init_a1: u64,
+        mut trap_out: [u8],
+    ) -> i32 {
+        mock_write_trap(mut trap_out, "")
+        -1i32
+    }
+    fn call(slot: u32, op: u64, _a0: u64, a1: u64, mut trap_out: [u8]) -> i64 {
+        mock_write_trap(mut trap_out, "")
+        if op != wire.BMOD_OP_DISPATCH {
+            return 0i64
+        }
+        let bh: u64 = bridge_handle()
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let ev: marrow.EventContext = b.current_event
+        let is_srv: bool = b.is_server_hook
+        std.hot.box_put<HostBridge>(bh, move b)
+
+        let st: W8MockEventDynState = std.hot.box_take<W8MockEventDynState>(sh)
+        if slot == st.slot {
+            st.seen.push(W8EventRecord { hook_bit: a1, ev: ev, is_server: is_srv })
+        }
+        std.hot.box_put<W8MockEventDynState>(sh, move st)
+        0i64
+    }
+    fn retire_slot(_slot: u32) {}
+}
+
+priv fn w8_pack_pos64_pair(x: i32, y: i32, z: i32) -> (i32, i32) {
+    let ux: u64 = (if x < 0i32 { (x + 0x0400_0000i32).to_u64() } else { x.to_u64() }) & 0x03FF_FFFFu64
+    let uz: u64 = (if z < 0i32 { (z + 0x0400_0000i32).to_u64() } else { z.to_u64() }) & 0x03FF_FFFFu64
+    let uy: u64 = (if y < 0i32 { (y + 0x1000i32).to_u64() } else { y.to_u64() }) & 0x0FFFu64
+    let pos64: u64 = (ux << 38u64) | (uz << 12u64) | uy
+    let tmp: [u8; 8] = [0u8; 8]
+    wire.put_u64_le(mut tmp, 0u64, pos64)
+    (wire.get_i32_le(tmp, 0u64), wire.get_i32_le(tmp, 4u64))
+}
+
+priv fn w8_pack_pos64_u64(x: i32, y: i32, z: i32) -> u64 {
+    let (lo, hi): (i32, i32) = w8_pack_pos64_pair(x, y, z)
+    rt_i32_pair_to_u64(lo, hi)
+}
+
+priv fn w8_write_i32_le(addr: u64, v: i32) needs { sys.SysC } {
+    let tmp: [u8; 4] = [0u8; 4]
+    wire.put_i32_le(mut tmp, 0u64, v)
+    sys.SysC.msys_mem_write(addr, tmp)
+}
+
+priv fn w8_i32_bits_to_u32(v: i32) -> u32 {
+    let tmp: [u8; 4] = [0u8; 4]
+    wire.put_i32_le(mut tmp, 0u64, v)
+    wire.get_u32_le(tmp, 0u64)
+}
+
+test "w8_rt_server_events_populate_current_event_and_clear" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemRandom, std.sys.SystemEnv } {
+        provide { LiveGlDispatch } {
+            let ce: u64 = test_glue_alloc_dual_ring(4096u64)
+            let se: u64 = test_glue_alloc_dual_ring(4096u64)
+            let cc: u64 = test_glue_alloc_dual_ring(4096u64)
+            let sc: u64 = test_glue_alloc_dual_ring(4096u64)
+            let dg: u64 = test_glue_alloc_dual_ring(4096u64)
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            let inv_addr: u64 = RtC.mrt_alloc_zero(RT_INV_MIRROR_BYTES)
+            defer RtC.mrt_free(ce)
+            defer RtC.mrt_free(se)
+            defer RtC.mrt_free(cc)
+            defer RtC.mrt_free(sc)
+            defer RtC.mrt_free(dg)
+            defer RtC.mrt_free(f_addr)
+            defer RtC.mrt_free(inv_addr)
+
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_1_2, wire.HOST_FLAG_HEADLESS)
+            raw_write_u64(f_addr + wire.HF_CLIENT_EVENT_RING_ADDR, ce)
+            raw_write_u64(f_addr + wire.HF_SERVER_EVENT_RING_ADDR, se)
+            raw_write_u64(f_addr + wire.HF_CLIENT_CMD_RING_ADDR, cc)
+            raw_write_u64(f_addr + wire.HF_SERVER_CMD_RING_ADDR, sc)
+            raw_write_u64(f_addr + wire.HF_DIAG_RING_ADDR, dg)
+            raw_write_u64(f_addr + wire.HF_LOCAL_PLAYER_ENTITY, 0x0000_0002_0000_002Au64)
+            raw_write_u64(f_addr + wire.HF_HELD_ITEM_HASH, 0xCAFE_BABE_1234_5678u64)
+            w8_write_i32_le(f_addr + wire.HF_DIMENSION_ID, -1i32)
+
+            rt_shutdown()
+            assert test_set_cfg(wire.HOST_FLAG_HEADLESS.to_u64(), "game_dir", "") == 0i32
+            assert rt_init(f_addr, 0u64) == 0i32
+            defer rt_shutdown()
+
+            // Verify partial_tick, screen_open (HF_MC_SCREEN_OPEN and active_screen_id), and camera pose sync.
+            raw_write_f32(f_addr + wire.HF_PARTIAL_TICK, 0.75f32)
+            raw_write_u32(f_addr + wire.HF_MC_SCREEN_OPEN, 1u32)
+            test_w6_write_f64_le(f_addr + wire.HF_CAM_POS, 11.5f64)
+            test_w6_write_f64_le(f_addr + wire.HF_CAM_POS + 8u64, 70.25f64)
+            test_w6_write_f64_le(f_addr + wire.HF_CAM_POS + 16u64, -19.0f64)
+            raw_write_f32(f_addr + wire.HF_CAM_YAW, 135.0f32)
+            raw_write_f32(f_addr + wire.HF_CAM_PITCH, -22.5f32)
+            let _fb0: u32 = rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN)
+            let bh: u64 = bridge_handle()
+            let bp: HostBridge = std.hot.box_take<HostBridge>(bh)
+            assert std.f32.abs(bp.partial_tick - 0.75f32) < 0.0001f32
+            assert bp.screen_open && bp.dim == -1i32
+            assert bp.cam_x == 11.5f64 && bp.cam_y == 70.25f64 && bp.cam_z == -19.0f64
+            assert bp.cam_yaw == 135.0f32 && bp.cam_pitch == -22.5f32
+            bp.active_screen_id = 77u32
+            std.hot.box_put<HostBridge>(bh, move bp)
+
+            raw_write_u32(f_addr + wire.HF_MC_SCREEN_OPEN, 0u32)
+            raw_write_u32(f_addr + wire.HF_PARTIAL_TICK, 0x7FC0_0000u32)
+            let _fb1: u32 = rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN)
+            let bp2: HostBridge = std.hot.box_take<HostBridge>(bh)
+            assert bp2.screen_open && bp2.partial_tick == 0.0f32
+            bp2.active_screen_id = 0u32
+            std.hot.box_put<HostBridge>(bh, move bp2)
+
+            let _fb2: u32 = rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN)
+            let bp3: HostBridge = std.hot.box_take<HostBridge>(bh)
+            assert !bp3.screen_open
+            std.hot.box_put<HostBridge>(bh, move bp3)
+
+            // Subscribe a mock dynamic mod to block, chunk, combat, and item hooks.
+            let slot: u32 = BUILTIN_MOD_COUNT
+            let mask: u64 = wire.HOOK_BLOCK_PLACE
+                | wire.HOOK_BLOCK_INTERACT
+                | wire.HOOK_BLOCK_BREAK
+                | wire.HOOK_CHUNK_LOAD
+                | wire.HOOK_CHUNK_UNLOAD
+                | wire.HOOK_COMBAT_DAMAGE
+                | wire.HOOK_ITEM_ACTION
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let c0: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            let b0: HostBridge = std.hot.box_take<HostBridge>(bh)
+            ensure_mod_meta_len(mut c0, mut b0, (slot + 1u32).to_u64())
+            c0.mod_count = slot + 1u32
+            c0.loader.slots[slot.to_u64()].active = true
+            c0.loader.slots[slot.to_u64()].enabled = true
+            c0.loader.slots[slot.to_u64()].quarantined = false
+            c0.loader.slots[slot.to_u64()].dyn_slot = slot
+            c0.loader.slots[slot.to_u64()].hooks_mask = mask
+            c0.loader.active_hooks_mask = mask
+            b0.mods[slot.to_u64()].id = "w8_event_mod"
+            c0.agent.mod_enabled[slot.to_u64()] = true
+            sync_mod_tables(mut c0, mut b0)
+            std.hot.box_put<HostBridge>(bh, move b0)
+            std.hot.box_put<RuntimeCore>(ch, move c0)
+
+            let sh: u64 = std.hot.box_new_shared<W8MockEventDynState>(W8MockEventDynState {
+                slot: slot,
+                seen: Vec.new<W8EventRecord>(),
+            })
+
+            // Queue EV_BLOCK_PLACE, EV_BLOCK_INTERACT, EV_BLOCK_BREAK, EV_CHUNK_LOAD, EV_NEIGHBOR_CHANGED.
+            let (px1, pyz1): (i32, i32) = w8_pack_pos64_pair(-18i32, -4i32, 35i32)
+            let mods1: u16 = 3u16 | (1u16 << 3u16) | 16u16
+            let pay1: u32 = 0x123u32 | (0x45u32 << 20u32)
+            assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_PLACE, mods: mods1, a: px1, b: pyz1, c: pay1 })
+
+            let (px2, pyz2): (i32, i32) = w8_pack_pos64_pair(10i32, 64i32, -1i32)
+            assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_INTERACT, mods: 1u16, a: px2, b: pyz2, c: 99u32 })
+
+            let (px3, pyz3): (i32, i32) = w8_pack_pos64_pair(0i32, 128i32, 0i32)
+            assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_BREAK, mods: 5u16 | 16u16, a: px3, b: pyz3, c: 777u32 })
+
+            assert dual_ring_event_push(se, wire.EventRecord {
+                kind: wire.EV_CHUNK_LOAD,
+                mods: 0u16,
+                a: -3i32,
+                b: 7i32,
+                c: w8_i32_bits_to_u32(-1i32),
+            })
+            assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_NEIGHBOR_CHANGED, mods: 0u16, a: px2, b: pyz2, c: 0x0000_052Fu32 })
+
+            provide { W8MockEventDyn(sh) } {
+                let _st: u32 = rt_dispatch_inner(f_addr, wire.HOOK_SERVER_TICK)
+            }
+
+            let ba: HostBridge = std.hot.box_take<HostBridge>(bh)
+            assert ba.current_event == marrow.event_context_empty()
+            std.hot.box_put<HostBridge>(bh, move ba)
+
+            let s1: W8MockEventDynState = std.hot.box_take<W8MockEventDynState>(sh)
+            assert s1.seen.len() == 4u64
+            let e0: W8EventRecord = s1.seen[0u64]
+            assert e0.hook_bit == wire.HOOK_BLOCK_PLACE && e0.is_server
+            assert e0.ev.hook_id == 20u16 && e0.ev.face == 3u8 && e0.ev.hand == 1u8 && e0.ev.flags == 3u32
+            assert e0.ev.x == -18i32 && e0.ev.y == -4i32 && e0.ev.z == 35i32 && e0.ev.cx == -2i32 && e0.ev.cz == 2i32
+            assert e0.ev.dim == -1i32 && e0.ev.player_id == 42u32 && e0.ev.block_state_id == 0x123u32 && e0.ev.meta_id == 0x45u32
+            assert e0.ev.item_hash == 0xCAFE_BABE_1234_5678u64
+
+            let e1: W8EventRecord = s1.seen[1u64]
+            assert e1.hook_bit == wire.HOOK_BLOCK_INTERACT && e1.ev.hook_id == 22u16
+            assert e1.ev.face == 1u8 && e1.ev.hand == 0u8 && e1.ev.flags == 0u32
+            assert e1.ev.x == 10i32 && e1.ev.y == 64i32 && e1.ev.z == -1i32 && e1.ev.block_state_id == 99u32
+
+            let e2: W8EventRecord = s1.seen[2u64]
+            assert e2.hook_bit == wire.HOOK_BLOCK_BREAK && e2.ev.hook_id == 21u16
+            assert e2.ev.face == 5u8 && e2.ev.flags == 1u32 && e2.ev.block_state_id == 777u32
+
+            let e3: W8EventRecord = s1.seen[3u64]
+            assert e3.hook_bit == wire.HOOK_CHUNK_LOAD && e3.ev.hook_id == 23u16
+            assert e3.ev.cx == -3i32 && e3.ev.cz == 7i32 && e3.ev.x == -48i32 && e3.ev.z == 112i32 && e3.ev.dim == -1i32
+            s1.seen.clear()
+            std.hot.box_put<W8MockEventDynState>(sh, move s1)
+
+            // Direct HOOK_BLOCK_PLACE consumes its matching serverEvent so HOOK_SERVER_TICK does not double-dispatch.
+            let (dx, dyz): (i32, i32) = w8_pack_pos64_pair(5i32, 72i32, 9i32)
+            assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_BLOCK_PLACE, mods: 2u16, a: dx, b: dyz, c: 321u32 })
+            provide { W8MockEventDyn(sh) } {
+                let _dp: u32 = rt_dispatch_inner(f_addr, wire.HOOK_BLOCK_PLACE)
+                let _dt: u32 = rt_dispatch_inner(f_addr, wire.HOOK_SERVER_TICK)
+            }
+            let s2: W8MockEventDynState = std.hot.box_take<W8MockEventDynState>(sh)
+            assert s2.seen.len() == 1u64
+            assert s2.seen[0u64].ev.x == 5i32 && s2.seen[0u64].ev.y == 72i32 && s2.seen[0u64].ev.z == 9i32
+            assert s2.seen[0u64].ev.block_state_id == 321u32 && s2.seen[0u64].ev.face == 2u8
+            s2.seen.clear()
+            std.hot.box_put<W8MockEventDynState>(sh, move s2)
+
+            // Direct HOOK_COMBAT_DAMAGE and HOOK_ITEM_ACTION decode combat_loot_mailbox and clear afterward.
+            raw_write_u64(f_addr + wire.HF_COMBAT_LOOT_ACTOR, 9001u64)
+            raw_write_f32(f_addr + wire.HF_COMBAT_LOOT_IN_AMT, 7.5f32)
+            raw_write_u64(f_addr + wire.HF_COMBAT_LOOT_POS64, w8_pack_pos64_u64(3i32, 65i32, -4i32))
+            raw_write_u64(f_addr + wire.HF_COMBAT_LOOT_HASH, 0xDEAD_BEEF_0000_0007u64)
+            provide { W8MockEventDyn(sh) } {
+                let _cd: u32 = rt_dispatch_inner(f_addr, wire.HOOK_COMBAT_DAMAGE)
+                let _ia: u32 = rt_dispatch_inner(f_addr, wire.HOOK_ITEM_ACTION)
+            }
+            let s3: W8MockEventDynState = std.hot.box_take<W8MockEventDynState>(sh)
+            assert s3.seen.len() == 2u64
+            assert s3.seen[0u64].ev.hook_id == 34u16 && s3.seen[0u64].ev.player_id == 9001u32 && s3.seen[0u64].ev.damage == 7.5f32
+            assert s3.seen[0u64].ev.x == 3i32 && s3.seen[0u64].ev.y == 65i32 && s3.seen[0u64].ev.z == -4i32
+            assert s3.seen[1u64].ev.hook_id == 35u16 && s3.seen[1u64].ev.item_hash == 0xDEAD_BEEF_0000_0007u64
+            std.hot.box_put<W8MockEventDynState>(sh, move s3)
+
+            // EV_INVENTORY_DELTA forces a mirror refresh even when HF_PLAYER_INV_GEN is unchanged.
+            raw_write_u64(f_addr + wire.HF_PLAYER_INV_ADDR, inv_addr)
+            raw_write_u32(f_addr + wire.HF_PLAYER_INV_GEN, 5u32)
+            raw_write_u64(inv_addr, 0x1122_3344_5566_7788u64)
+            w8_write_i32_le(inv_addr + 8u64, 16i32)
+            w8_write_i32_le(inv_addr + 12u64, 64i32)
+            assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_INVENTORY_DELTA, mods: 0u16, a: 42i32, b: 5i32, c: 0u32 })
+            provide { W8MockEventDyn(sh) } {
+                let _di: u32 = rt_dispatch_inner(f_addr, wire.HOOK_SERVER_TICK)
+            }
+            let bi: HostBridge = std.hot.box_take<HostBridge>(bh)
+            assert bi.current_event == marrow.event_context_empty()
+            assert bi.inv.dirty_from_host && bi.inv.last_gen == 5u32 && bi.inv.slots[0].amount == 16i32
+            std.hot.box_put<HostBridge>(bh, move bi)
+
+            let _free_sh: W8MockEventDynState = std.hot.box_take<W8MockEventDynState>(sh)
+        }
+    }
+}
+
+test "w8_rt_vanilla_catalog_vcat_hex_and_font_reload" {
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemRandom } {
+        provide { gl_api.MockGlDispatch(mock) } {
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(f_addr)
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_1_2, 0u32)
+
+            rt_shutdown()
+            assert test_set_cfg(0u64, "game_dir", "") == 0i32
+            // Accept > 64 KiB and > 1 MiB hex catalog payloads up to MAX_MC_FONT_CFG_VAL_BYTES (5 MiB).
+            let big_vcat: Vec<u8> = Vec.filled<u8>(MAX_ABI_STR_BYTES + 1024u64, 'a')
+            let big_vcat_str: str = bytes_to_str(big_vcat.view_of())
+            assert test_set_cfg(0u64, "ui.vanilla_catalog_vcat_hex", big_vcat_str) == 0i32
+            let bh: u64 = bridge_handle()
+            let b0: HostBridge = std.hot.box_take<HostBridge>(bh)
+            match b0.config.lookup("ui.vanilla_catalog_vcat_hex") {
+                .Some(stored) => assert stored.len() == MAX_ABI_STR_BYTES + 1024u64,
+                .None => assert false,
+            }
+            let _rm_vcat: Option<str> = b0.config.remove("ui.vanilla_catalog_vcat_hex")
+            std.hot.box_put<HostBridge>(bh, move b0)
+
+            // Reject > 5 MiB hex payload with -1 before reading.
+            let dummy_ptr: u64 = test_alloc_copy("aa")
+            defer RtC.mrt_free(dummy_ptr)
+            let k_ptr: u64 = test_alloc_copy("ui.vanilla_catalog_vcat_hex")
+            defer RtC.mrt_free(k_ptr)
+            assert rt_set_config(0u64, k_ptr, 27u64, dummy_ptr, MAX_MC_FONT_CFG_VAL_BYTES + 1u64) == -1i32
+
+            // Stage a valid 128x128 ascii.png (with printable '!' glyph lit), reset UiContext before maybe_init_gl, and confirm reload recovers it.
+            let ascii_px: Vec<u8> = Vec.filled<u8>(128u64 * 128u64 * 4u64, 0u8)
+            ascii_px[0u64] = 255u8
+            ascii_px[3u64] = 255u8
+            let bang_off: u64 = (16u64 * 128u64 + 8u64) * 4u64
+            ascii_px[bang_off + 0u64] = 255u8
+            ascii_px[bang_off + 1u64] = 255u8
+            ascii_px[bang_off + 2u64] = 255u8
+            ascii_px[bang_off + 3u64] = 255u8
+            let ascii_png: Vec<u8> = image.encode_png_rgba8_compressed(128u32, 128u32, ascii_px.view_of(), false)
+            assert test_set_cfg(0u64, "ui.mc_font_ascii_hex", test_encode_hex(ascii_png.view_of(), false)) == 0i32
+            assert rt_init(f_addr, 0u64) == 0i32
+            let uh: u64 = ui_handle()
+            let _drop_ctx: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+            std.hot.box_put<ui.UiContext>(uh, ui.UiContext.new())
+
+            let _fb: u32 = rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN)
+            let ctx1: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+            assert ctx1.mc_font_loaded
+            std.hot.box_put<ui.UiContext>(uh, move ctx1)
+
+            // Verify HOOK_HUD_2D forwards wall_time_ns / 1_000_000 to ui.set_frame_time_ms.
+            raw_write_u64(f_addr + wire.HF_WALL_TIME_NS, 12_345_678_900u64)
+            let _h1: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+            let ctx2: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+            assert ctx2.has_frame_time && ctx2.frame_time_ms == 12_345u64
+            std.hot.box_put<ui.UiContext>(uh, move ctx2)
+
+            raw_write_u64(f_addr + wire.HF_WALL_TIME_NS, 12_450_000_000u64)
+            let _h2: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+            let ctx3: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+            assert ctx3.has_frame_time && ctx3.frame_time_ms == 12_450u64
+            std.hot.box_put<ui.UiContext>(uh, move ctx3)
+
+            rt_shutdown()
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let ce: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            ce.mc_font_ascii_rgba = Vec.new<u8>()
+            ce.mc_font_ascii_w = 0u32
+            ce.mc_font_ascii_h = 0u32
+            std.hot.box_put<RuntimeCore>(ch, move ce)
+            let b_end: HostBridge = std.hot.box_take<HostBridge>(bh)
+            let _rm_f: Option<str> = b_end.config.remove("ui.mc_font_ascii_hex")
+            std.hot.box_put<HostBridge>(bh, move b_end)
+            assert gl_api.mock_gl_is_clean(mock)
+        }
+    }
+}
+
+test "w8_rt_bloodstream_autoscan_query_shader_state_and_tight_aabb" {
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemRandom, std.sys.SystemEnv } {
+        provide { gl_api.MockGlDispatch(mock) } {
+            let dir: str = test_temp_subdir("w8-rt-bs-scan")
+            lt_rm_tree_quiet(dir)
+            defer lt_rm_tree_quiet(dir)
+            let final_vsh: [u8] = "#version 330 core\nvoid main() {}\n"
+            let final_src: [u8] = "#version 330 core\nuniform sampler2D colortex0;\nvoid main() {}\n"
+            let p1_sh: str = path_join(path_join(path_join(dir, "shaderpacks"), "alpha_pack"), "shaders")
+            std.sys.Fs.make_dir_all(p1_sh)?
+            std.sys.Fs.write_atomic(path_join(p1_sh, "final.vsh"), final_vsh)?
+            std.sys.Fs.write_atomic(path_join(p1_sh, "final.fsh"), final_src)?
+
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(f_addr)
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_1_2, wire.HOST_FLAG_HEADLESS)
+            raw_write_u32(f_addr + wire.HF_FB_WIDTH, 640u32)
+            raw_write_u32(f_addr + wire.HF_FB_HEIGHT, 360u32)
+
+            rt_shutdown()
+            ensure_slots()
+            let mh: u64 = RtC.mrt_slot_get(SLOT_MODS)
+            let m_clr: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            m_clr.bloodstream = bloodstream.BloodstreamState.new()
+            std.hot.box_put<BuiltinMods>(mh, move m_clr)
+
+            assert test_set_cfg(wire.HOST_FLAG_HEADLESS.to_u64(), "game_dir", dir) == 0i32
+            let gl_before_init: u64 = test_w6_mock_call_len(mock)
+            assert rt_init(f_addr, 0u64) == 0i32
+            defer {
+                let mh_d: u64 = RtC.mrt_slot_get(SLOT_MODS)
+                if mh_d != 0u64 {
+                    let md: BuiltinMods = std.hot.box_take<BuiltinMods>(mh_d)
+                    md.bloodstream.active_zip_pack = .None
+                    md.bloodstream.committed_zip_pack = .None
+                    md.bloodstream.active_pack = 0u32
+                    md.bloodstream.drawer_open = false
+                    md.bloodstream.zip_packs.clear()
+                    std.hot.box_put<BuiltinMods>(mh_d, move md)
+                }
+                rt_shutdown()
+            }
+            assert test_w6_mock_call_len(mock) == gl_before_init
+
+            // Boot autoscan found alpha_pack while active_pack == 0 with 0 GL calls.
+            let m0: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            assert m0.bloodstream.active_pack == 0u32
+            assert !m0.bloodstream.drawer_open
+            assert bloodstream.zip_pack_count(m0.bloodstream) == 1u32
+            std.hot.box_put<BuiltinMods>(mh, move m0)
+
+            // Add beta_pack after init and press KEY_B while active_pack == 0: discovers immediately with 0 GL calls.
+            let p2_sh: str = path_join(path_join(path_join(dir, "shaderpacks"), "beta_pack"), "shaders")
+            std.sys.Fs.make_dir_all(p2_sh)?
+            std.sys.Fs.write_atomic(path_join(p2_sh, "final.vsh"), final_vsh)?
+            std.sys.Fs.write_atomic(path_join(p2_sh, "final.fsh"), final_src)?
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let ck: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            ck.keys_tapped_tick = bitmap_set(mut ck.keys_tapped_tick, marrow.KEY_B, true)
+            std.hot.box_put<RuntimeCore>(ch, move ck)
+
+            let gl_before_b: u64 = test_w6_mock_call_len(mock)
+            let _tk: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+            assert test_w6_mock_call_len(mock) == gl_before_b
+            let m1: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            assert m1.bloodstream.drawer_open
+            assert bloodstream.zip_pack_count(m1.bloodstream) == 2u32
+            std.hot.box_put<BuiltinMods>(mh, move m1)
+
+            // QUERY_SHADER_STATE reports disabled (124 zero bytes) when no ZIP pack is active.
+            assert rt_query(QUERY_SHADER_STATE, 0u64, 0u64, 0u64) == QUERY_SHADER_STATE_BYTES.to_i64()
+            let q0: Vec<u8> = test_bytes_query(QUERY_SHADER_STATE, 0u64)
+            assert q0.len() == QUERY_SHADER_STATE_BYTES && q0[0u64] == 0u8
+
+            // Activate a ready PassGraphRuntime pool snapshot to verify QUERY_SHADER_STATE and HostFrame handles.
+            let m2: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            m2.bloodstream.active_zip_pack = .Some(0u32)
+            m2.bloodstream.pass_rt.ready = true
+            m2.bloodstream.pass_rt.pool.shadow_res = 2048u32
+            m2.bloodstream.pass_rt.pool.shadow_fbo = 41u32
+            m2.bloodstream.pass_rt.pool.depthtex[1] = 42u32
+            m2.bloodstream.pass_rt.pool.colortex0_fbo = 43u32
+            std.hot.box_put<BuiltinMods>(mh, move m2)
+
+            let q1: Vec<u8> = test_bytes_query(QUERY_SHADER_STATE, 0u64)
+            assert q1.len() == QUERY_SHADER_STATE_BYTES
+            assert q1[0u64] == 1u8
+            assert wire.get_u16_le(q1.view_of(), 2u64) == 2048u16
+            assert wire.get_i32_le(q1.view_of(), 4u64) == 43i32
+            assert wire.get_i32_le(q1.view_of(), 8u64) == 41i32
+            assert wire.get_i32_le(q1.view_of(), 12u64) == 42i32
+
+            let _tk2: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+            assert raw_read_u32(f_addr + wire.HF_GBUFFER_FBO) == 43u32
+            assert raw_read_u32(f_addr + wire.HF_SHADOW_FBO) == 41u32
+            assert raw_read_u32(f_addr + wire.HF_DEPTHTEX1) == 42u32
+
+            // Deactivating resets HostFrame shader handles back to 0 without leaving synthetic handles for destroy().
+            let m3: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            m3.bloodstream.active_zip_pack = .None
+            m3.bloodstream.pass_rt = bloodstream.PassGraphRuntime.new()
+            std.hot.box_put<BuiltinMods>(mh, move m3)
+            let _tk3: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+            assert raw_read_u32(f_addr + wire.HF_GBUFFER_FBO) == 0u32
+            assert raw_read_u32(f_addr + wire.HF_SHADOW_FBO) == 0u32
+            assert raw_read_u32(f_addr + wire.HF_DEPTHTEX1) == 0u32
+
+            // Uploaded Vertex32 mesh drains via mesh_register_with_bounds with tight AABB bounds.
+            let _fb: u32 = rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN)
+            let bh: u64 = bridge_handle()
+            let bm: HostBridge = std.hot.box_take<HostBridge>(bh)
+            let mid: u32 = rt_mesh_upload_v32(mut bm, 0x9999u64, w7_make_tri_verts(), w7_make_tri_indices(), 0u32)
+            assert mid != 0u32
+            std.hot.box_put<HostBridge>(bh, move bm)
+            let _wr: u32 = rt_dispatch(f_addr, wire.HOOK_WORLD_RENDER_INSTANCED)
+            let ah: u64 = rt_gl_aux_handle()
+            assert ah != 0u64
+            let aux: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+            let .Some(b3d_mid) = aux.batch3d_mesh_map.lookup(mid) else { assert false; return }
+            let .Some(minfo) = aux.batch3d.meshes.get_mesh_info(b3d_mid) else { assert false; return }
+            assert minfo.has_bounds
+            assert std.f32.abs(minfo.local_bounds.min_x) < 0.0001f32
+            assert std.f32.abs(minfo.local_bounds.max_x - 1.0f32) < 0.0001f32
+            assert std.f32.abs(minfo.local_bounds.max_y - 1.0f32) < 0.0001f32
+            assert std.f32.abs(minfo.local_bounds.max_z) < 0.0001f32
+            std.hot.box_put<RtGlAux>(ah, move aux)
+        }
+    }
+}

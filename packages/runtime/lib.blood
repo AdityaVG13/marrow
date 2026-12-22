@@ -9,6 +9,17 @@ priv const DEFAULT_SHADOW_LEAF: str = ".marrow/dev"
 priv const MAX_FS_PATH_BYTES: u64 = 1023u64
 priv const MAX_INIT_KNOBS: u64 = 1024u64
 priv const I32_MAX_U32: u32 = 0x7FFF_FFFFu32
+priv const RT_SERVER_EVENT_DRAIN_LIMIT: u32 = 4096u32
+priv const RT_SHADER_STAGE_COUNT: u64 = 27u64
+
+/// Query opcode `14`: returns the packed 124-byte little-endian active Bloodstream
+/// G-buffer and shadow state snapshot (`enabled: u8`, `reserved: u8`, `shadow_res: u16`,
+/// `gbuffer_fbo: i32`, `shadow_fbo: i32`, `depthtex1: i32`, `stage_programs[27]: i32`)
+/// matching `ShaderGbufferBridge.STAGE_*` indices `0..26`.
+pub const QUERY_SHADER_STATE: u64 = 14u64
+
+/// Byte length of the packed `QUERY_SHADER_STATE` response buffer (`124` bytes).
+pub const QUERY_SHADER_STATE_BYTES: u64 = 124u64
 
 priv fn clamp_viewport_dim(px: i32, scale: f32) -> i32 {
     let base: i32 = if px > 0i32 { px } else { 1i32 }
@@ -990,6 +1001,497 @@ priv fn drain_event_ring(mut core: RuntimeCore) needs { sys.SysC } {
     let _drained: u32 = rt_drain_events_from_frame(mut core)
 }
 
+priv fn rt_drain_server_event_ring(mut core: RuntimeCore) needs { sys.SysC } {
+    let routes: RingRoutes = ring_routes_from_frame(core.frame.bytes)
+    core.ring_routes = routes
+    core.diag_ring_addr = routes.diag
+    if !routes.is_dual || routes.server_event == 0u64 {
+        return
+    }
+    let count: u32 = 0u32
+    let overflow_reported: bool = false
+    while count < RT_SERVER_EVENT_DRAIN_LIMIT {
+        match dual_ring_event_pop(routes.server_event) {
+            .None => {
+                if dual_ring_peek_len(routes.server_event) == DUAL_RING_CORRUPT {
+                    let _d: bool = dual_ring_diag_push(
+                        routes.diag,
+                        DIAG_SEV_ERROR,
+                        DIAG_NO_MOD_SLOT,
+                        "SERVER_EVENT_RING_CORRUPT",
+                        "corrupt header or record length in serverEvent DualSpscRing",
+                    )
+                }
+                break
+            },
+            .Some(ev) => {
+                count += 1u32
+                if core.pending_server_events.len() < MAX_PENDING_SERVER_EVENTS {
+                    core.pending_server_events.push(ev)
+                } else if !overflow_reported {
+                    overflow_reported = true
+                    let _d: bool = dual_ring_diag_push(
+                        routes.diag,
+                        DIAG_SEV_WARN,
+                        DIAG_NO_MOD_SLOT,
+                        "SERVER_EVENT_QUEUE_FULL",
+                        "pending_server_events reached 4096; dropping excess server events",
+                    )
+                }
+            },
+        }
+    }
+}
+
+priv fn rt_take_matching_server_event(
+    mut queue: Vec<wire.EventRecord>,
+    kind: u16,
+) -> Option<wire.EventRecord> {
+    let n: u64 = queue.len()
+    let i: u64 = 0u64
+    while i < n {
+        if queue[i].kind == kind {
+            let found: wire.EventRecord = queue[i]
+            let j: u64 = i
+            while j + 1u64 < n {
+                queue[j] = queue[j + 1u64]
+                j += 1u64
+            }
+            let _drop: Option<wire.EventRecord> = try { .Some(queue.pop()?) } catch { std.NotFound { .. } => .None }
+            return .Some(found)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn rt_hook_bit_to_id(hook_bit: u64) -> u16 {
+    if hook_bit == 0u64 {
+        return 0u16
+    }
+    let idx: u64 = 0u64
+    while idx < 64u64 && ((hook_bit >> idx) & 1u64) == 0u64 {
+        idx += 1u64
+    }
+    idx.to_u16()
+}
+
+priv fn rt_is_server_hook(hook_bit: u64) -> bool {
+    hook_bit == wire.HOOK_SERVER_TICK
+        || hook_bit == wire.HOOK_CHUNK_GEN
+        || hook_bit == wire.HOOK_BLOCK_PLACE
+        || hook_bit == wire.HOOK_BLOCK_BREAK
+        || hook_bit == wire.HOOK_BLOCK_INTERACT
+        || hook_bit == wire.HOOK_CHUNK_LOAD
+        || hook_bit == wire.HOOK_CHUNK_UNLOAD
+        || hook_bit == wire.HOOK_WORLD_LOAD
+        || hook_bit == wire.HOOK_WORLD_SAVE
+        || hook_bit == wire.HOOK_ENTITY_TICK
+        || hook_bit == wire.HOOK_COMBAT_DAMAGE
+        || hook_bit == wire.HOOK_ITEM_ACTION
+        || hook_bit == wire.HOOK_PLAYER_JOIN
+        || hook_bit == wire.HOOK_PLAYER_LEAVE
+        || hook_bit == wire.HOOK_NET_C2S
+        || hook_bit == wire.HOOK_COMMAND_EXEC
+        || hook_bit == wire.HOOK_LOOT_MODIFY
+        || hook_bit == wire.HOOK_EFFECT_TICK
+}
+
+priv fn rt_server_event_kind_for_hook(hook_bit: u64) -> u16 {
+    if hook_bit == wire.HOOK_BLOCK_PLACE {
+        wire.EV_BLOCK_PLACE
+    } else if hook_bit == wire.HOOK_BLOCK_BREAK {
+        wire.EV_BLOCK_BREAK
+    } else if hook_bit == wire.HOOK_BLOCK_INTERACT {
+        wire.EV_BLOCK_INTERACT
+    } else if hook_bit == wire.HOOK_CHUNK_LOAD {
+        wire.EV_CHUNK_LOAD
+    } else if hook_bit == wire.HOOK_CHUNK_UNLOAD {
+        wire.EV_CHUNK_UNLOAD
+    } else {
+        0u16
+    }
+}
+
+priv fn rt_is_frame_event_hook(hook_bit: u64) -> bool {
+    hook_bit == wire.HOOK_ENTITY_TICK
+        || hook_bit == wire.HOOK_COMBAT_DAMAGE
+        || hook_bit == wire.HOOK_ITEM_ACTION
+}
+
+priv fn rt_i32_pair_to_u64(lo: i32, hi: i32) -> u64 {
+    let tmp: [u8; 8] = [0u8; 8]
+    wire.put_i32_le(mut tmp, 0u64, lo)
+    wire.put_i32_le(mut tmp, 4u64, hi)
+    wire.get_u64_le(tmp, 0u64)
+}
+
+priv fn rt_u32_bits_to_i32(v: u32) -> i32 {
+    let tmp: [u8; 4] = [0u8; 4]
+    wire.put_u32_le(mut tmp, 0u64, v)
+    wire.get_i32_le(tmp, 0u64)
+}
+
+priv fn rt_unpack_pos64(pos64: u64) -> (i32, i32, i32) {
+    let ux: u32 = ((pos64 >> 38u64) & 0x03FF_FFFFu64).to_u32()
+    let uz: u32 = ((pos64 >> 12u64) & 0x03FF_FFFFu64).to_u32()
+    let uy: u32 = (pos64 & 0x0FFFu64).to_u32()
+    let x: i32 = if ux >= 0x0200_0000u32 { ux.to_i32() - 0x0400_0000i32 } else { ux.to_i32() }
+    let z: i32 = if uz >= 0x0200_0000u32 { uz.to_i32() - 0x0400_0000i32 } else { uz.to_i32() }
+    let y: i32 = if uy >= 0x0800u32 { uy.to_i32() - 0x1000i32 } else { uy.to_i32() }
+    (x, y, z)
+}
+
+priv fn rt_decode_server_event(
+    ev: wire.EventRecord,
+    frame_bytes: [u8],
+    player_entity: u64,
+) -> (u64, marrow.EventContext) {
+    let ctx: marrow.EventContext = marrow.event_context_empty()
+    let ent: u64 = if player_entity != 0u64 {
+        player_entity
+    } else {
+        wire.get_u64_le(frame_bytes, wire.HF_LOCAL_PLAYER_ENTITY)
+    }
+    ctx.player_id = (ent & 0xFFFF_FFFFu64).to_u32()
+    ctx.dim = wire.get_i32_le(frame_bytes, wire.HF_DIMENSION_ID)
+    ctx.item_hash = wire.get_u64_le(frame_bytes, wire.HF_HELD_ITEM_HASH)
+
+    if ev.kind == wire.EV_BLOCK_PLACE || ev.kind == wire.EV_BLOCK_BREAK || ev.kind == wire.EV_BLOCK_INTERACT {
+        let hook_bit: u64 = if ev.kind == wire.EV_BLOCK_PLACE {
+            wire.HOOK_BLOCK_PLACE
+        } else if ev.kind == wire.EV_BLOCK_BREAK {
+            wire.HOOK_BLOCK_BREAK
+        } else {
+            wire.HOOK_BLOCK_INTERACT
+        }
+        let pos64: u64 = rt_i32_pair_to_u64(ev.a, ev.b)
+        let (x, y, z): (i32, i32, i32) = rt_unpack_pos64(pos64)
+        let face_raw: u8 = (ev.mods & 7u16).to_u8()
+        let hand: u8 = ((ev.mods >> 3u16) & 1u16).to_u8()
+        let sneaking: bool = (ev.mods & 16u16) != 0u16
+        ctx.hook_id = rt_hook_bit_to_id(hook_bit)
+        ctx.face = if face_raw <= 5u8 { face_raw } else { 0u8 }
+        ctx.hand = hand
+        ctx.flags = (if sneaking { 1u32 } else { 0u32 }) | (hand.to_u32() << 1u32)
+        ctx.x = x
+        ctx.y = y
+        ctx.z = z
+        ctx.cx = x >> 4i32
+        ctx.cz = z >> 4i32
+        ctx.block_state_id = ev.c & 0x000F_FFFFu32
+        ctx.meta_id = (ev.c >> 20u32) & 0x0FFFu32
+        return (hook_bit, ctx)
+    }
+    if ev.kind == wire.EV_CHUNK_LOAD || ev.kind == wire.EV_CHUNK_UNLOAD {
+        let hook_bit: u64 = if ev.kind == wire.EV_CHUNK_LOAD {
+            wire.HOOK_CHUNK_LOAD
+        } else {
+            wire.HOOK_CHUNK_UNLOAD
+        }
+        let cx: i32 = ev.a
+        let cz: i32 = ev.b
+        ctx.hook_id = rt_hook_bit_to_id(hook_bit)
+        ctx.dim = rt_u32_bits_to_i32(ev.c)
+        ctx.cx = cx
+        ctx.cz = cz
+        ctx.x = if cx >= -134_217_728i32 && cx <= 134_217_727i32 { cx * 16i32 } else { 0i32 }
+        ctx.y = 0i32
+        ctx.z = if cz >= -134_217_728i32 && cz <= 134_217_727i32 { cz * 16i32 } else { 0i32 }
+        return (hook_bit, ctx)
+    }
+    if ev.kind == wire.EV_NEIGHBOR_CHANGED {
+        let pos64: u64 = rt_i32_pair_to_u64(ev.a, ev.b)
+        let (x, y, z): (i32, i32, i32) = rt_unpack_pos64(pos64)
+        let face_raw: u8 = ((ev.c >> 4u32) & 0x0Fu32).to_u8()
+        ctx.hook_id = wire.EV_NEIGHBOR_CHANGED
+        ctx.flags = ev.c & 0x0Fu32
+        ctx.face = if face_raw <= 5u8 { face_raw } else { 0u8 }
+        ctx.x = x
+        ctx.y = y
+        ctx.z = z
+        ctx.cx = x >> 4i32
+        ctx.cz = z >> 4i32
+        ctx.block_state_id = (ev.c >> 8u32) & 0x00FF_FFFFu32
+        return (0u64, ctx)
+    }
+    if ev.kind == wire.EV_INVENTORY_DELTA {
+        ctx.hook_id = wire.EV_INVENTORY_DELTA
+        ctx.flags = ev.mods.to_u32()
+        ctx.x = ev.a
+        ctx.y = ev.b
+        ctx.z = rt_u32_bits_to_i32(ev.c)
+        return (0u64, ctx)
+    }
+    (0u64, marrow.event_context_empty())
+}
+
+priv fn rt_event_from_frame(
+    frame_bytes: [u8],
+    hook_bit: u64,
+    player_entity: u64,
+) -> marrow.EventContext {
+    let ctx: marrow.EventContext = marrow.event_context_empty()
+    ctx.hook_id = rt_hook_bit_to_id(hook_bit)
+    ctx.dim = wire.get_i32_le(frame_bytes, wire.HF_DIMENSION_ID)
+    let px: i32 = wire.get_i32_le(frame_bytes, wire.HF_PLAYER_BLOCK_POS)
+    let py: i32 = wire.get_i32_le(frame_bytes, wire.HF_PLAYER_BLOCK_POS + 4u64)
+    let pz: i32 = wire.get_i32_le(frame_bytes, wire.HF_PLAYER_BLOCK_POS + 8u64)
+    ctx.x = px
+    ctx.y = py
+    ctx.z = pz
+    ctx.cx = px >> 4i32
+    ctx.cz = pz >> 4i32
+    let clicked: i32 = wire.get_i32_le(frame_bytes, wire.HF_CLICKED_FACE)
+    if clicked >= 0i32 && clicked <= 5i32 {
+        ctx.face = clicked.to_u8()
+    } else {
+        let tf: u8 = frame_bytes[wire.HF_TARGET_BLOCK_FACE]
+        if tf <= 5u8 {
+            ctx.face = tf
+        }
+    }
+    ctx.flags = wire.get_u32_le(frame_bytes, wire.HF_INTERACT_FLAGS)
+    ctx.hand = if (ctx.flags & 2u32) != 0u32 { 1u8 } else { 0u8 }
+    let ent: u64 = if player_entity != 0u64 {
+        player_entity
+    } else {
+        wire.get_u64_le(frame_bytes, wire.HF_LOCAL_PLAYER_ENTITY)
+    }
+    ctx.player_id = (ent & 0xFFFF_FFFFu64).to_u32()
+    ctx.block_state_id = wire.get_u32_le(frame_bytes, wire.HF_TARGET_BLOCK_ID)
+    ctx.item_hash = wire.get_u64_le(frame_bytes, wire.HF_HELD_ITEM_HASH)
+    if hook_bit == wire.HOOK_COMBAT_DAMAGE || hook_bit == wire.HOOK_ITEM_ACTION || hook_bit == wire.HOOK_ENTITY_TICK {
+        let actor: u64 = wire.get_u64_le(frame_bytes, wire.HF_COMBAT_LOOT_ACTOR)
+        if actor != 0u64 {
+            ctx.player_id = (actor & 0xFFFF_FFFFu64).to_u32()
+        }
+        let mb_hash: u64 = wire.get_u64_le(frame_bytes, wire.HF_COMBAT_LOOT_HASH)
+        if hook_bit == wire.HOOK_ITEM_ACTION && mb_hash != 0u64 {
+            ctx.item_hash = mb_hash
+        }
+        if hook_bit == wire.HOOK_COMBAT_DAMAGE {
+            let dmg: f32 = wire.get_f32_le(frame_bytes, wire.HF_COMBAT_LOOT_IN_AMT)
+            if std.f32.is_finite(dmg) {
+                ctx.damage = dmg
+            }
+        }
+        let mb_pos64: u64 = wire.get_u64_le(frame_bytes, wire.HF_COMBAT_LOOT_POS64)
+        if mb_pos64 != 0u64 {
+            let (mx, my, mz): (i32, i32, i32) = rt_unpack_pos64(mb_pos64)
+            ctx.x = mx
+            ctx.y = my
+            ctx.z = mz
+            ctx.cx = mx >> 4i32
+            ctx.cz = mz >> 4i32
+        }
+        let mb_flags: u32 = frame_bytes[wire.HF_COMBAT_LOOT_FLAGS].to_u32()
+        if ctx.flags == 0u32 && mb_flags != 0u32 {
+            ctx.flags = mb_flags
+        }
+    }
+    ctx
+}
+
+priv fn rt_set_bridge_current_event(ev: marrow.EventContext) needs { RtC } {
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return
+    }
+    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+    b.current_event = ev
+    std.hot.box_put<HostBridge>(bh, move b)
+}
+
+priv fn rt_sync_bridge_pose_and_screen(core: RuntimeCore) needs { RtC } {
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return
+    }
+    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+    defer std.hot.box_put<HostBridge>(bh, move b)
+    let pt_raw: f32 = wire.get_f32_le(core.frame.bytes, wire.HF_PARTIAL_TICK)
+    b.partial_tick = if std.f32.is_finite(pt_raw) { pt_raw } else { 0.0f32 }
+    b.screen_open = (wire.get_u32_le(core.frame.bytes, wire.HF_MC_SCREEN_OPEN) != 0u32) || b.active_screen_id != 0u32
+    b.cam_x = wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS)
+    b.cam_y = wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS + 8u64)
+    b.cam_z = wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS + 16u64)
+    b.cam_yaw = wire.get_f32_le(core.frame.bytes, wire.HF_CAM_YAW)
+    b.cam_pitch = wire.get_f32_le(core.frame.bytes, wire.HF_CAM_PITCH)
+    b.dim = wire.get_i32_le(core.frame.bytes, wire.HF_DIMENSION_ID)
+}
+
+priv fn rt_refresh_inv_on_delta(mut core: RuntimeCore) needs { sys.SysC, RtC } {
+    let inv_addr: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_PLAYER_INV_ADDR)
+    if inv_addr == 0u64 {
+        return
+    }
+    let host_gen: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_PLAYER_INV_GEN)
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return
+    }
+    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+    defer std.hot.box_put<HostBridge>(bh, move b)
+    if b.inv.last_gen == host_gen {
+        b.inv.last_gen = host_gen ^ 1u32
+    }
+    let updated: bool = if b.world_borrowed {
+        rt_inv_sync_into_bridge(core.frame.bytes, mut b.inv, mut b.world_mirror.players)
+    } else {
+        rt_inv_sync_into_bridge(core.frame.bytes, mut b.inv, mut core.world_mirror.players)
+    }
+    if updated {
+        core.inv = rt_inv_state_clone(b.inv)
+    }
+}
+
+priv fn rt_u32_handle_to_i32(h: u32) -> i32 {
+    if h <= I32_MAX_U32 { h.to_i32() } else { 0i32 }
+}
+
+priv fn rt_bloodstream_gbuffer_fbo(rt: bloodstream.PassGraphRuntime) -> u32 {
+    if !rt.ready {
+        return 0u32
+    }
+    let first_gb: u32 = 0u32
+    let i: u64 = 0u64
+    while i < rt.passes.len() {
+        let fbo: u32 = rt.passes[i].fbo
+        if fbo != 0u32 {
+            let stg: str = rt.passes[i].stage
+            if stg == "gbuffers_terrain" {
+                return fbo
+            }
+            if stg == "gbuffers_basic" && first_gb == 0u32 {
+                first_gb = fbo
+            } else if stg.starts_with("gbuffers") && first_gb == 0u32 {
+                first_gb = fbo
+            }
+        }
+        i += 1u64
+    }
+    if first_gb != 0u32 {
+        first_gb
+    } else {
+        rt.pool.colortex0_fbo
+    }
+}
+
+priv fn rt_bloodstream_shader_handles(bs: bloodstream.BloodstreamState) -> (bool, u32, u32, u32, u32) {
+    if bs.active_zip_pack.is_none() || !bs.pass_rt.ready {
+        return (false, 0u32, 0u32, 0u32, 0u32)
+    }
+    let sres: u32 = if bs.pass_rt.pool.shadow_res > 0u32 {
+        bs.pass_rt.pool.shadow_res
+    } else if bs.pass_rt.alloc_plan.shadow_res > 0u32 {
+        bs.pass_rt.alloc_plan.shadow_res
+    } else if bs.active_zip_pack is .Some(zi)
+        && zi.to_u64() < bs.zip_packs.len()
+        && bs.zip_packs[zi.to_u64()].shadow_map_resolution > 0i32
+    {
+        bs.zip_packs[zi.to_u64()].shadow_map_resolution.to_u32()
+    } else {
+        0u32
+    }
+    let gbuf_fbo: u32 = rt_bloodstream_gbuffer_fbo(bs.pass_rt)
+    let shadow_fbo: u32 = if bs.pass_rt.pool.shadow_fbo != 0u32 {
+        bs.pass_rt.pool.shadow_fbo
+    } else {
+        let found: u32 = 0u32
+        let si: u64 = 0u64
+        while si < bs.pass_rt.passes.len() {
+            if bs.pass_rt.passes[si].stage == "shadow" && bs.pass_rt.passes[si].fbo != 0u32 {
+                found = bs.pass_rt.passes[si].fbo
+                break
+            }
+            si += 1u64
+        }
+        found
+    }
+    let depthtex1: u32 = bs.pass_rt.pool.depthtex[1]
+    (true, sres, gbuf_fbo, shadow_fbo, depthtex1)
+}
+
+priv fn rt_encode_shader_state(bs: bloodstream.BloodstreamState) -> [u8; 124] {
+    let buf: [u8; 124] = [0u8; 124]
+    let (enabled, sres, gbuf_fbo, shadow_fbo, depthtex1): (bool, u32, u32, u32, u32) =
+        rt_bloodstream_shader_handles(bs)
+    if !enabled {
+        return buf
+    }
+    buf[0u64] = 1u8
+    buf[1u64] = 0u8
+    let sres_u16: u16 = if sres > 65535u32 { 65535u16 } else { sres.to_u16() }
+    wire.put_u16_le(mut buf, 2u64, sres_u16)
+    wire.put_i32_le(mut buf, 4u64, rt_u32_handle_to_i32(gbuf_fbo))
+    wire.put_i32_le(mut buf, 8u64, rt_u32_handle_to_i32(shadow_fbo))
+    wire.put_i32_le(mut buf, 12u64, rt_u32_handle_to_i32(depthtex1))
+    let stages: [str; 27] = [
+        "",
+        "shadow",
+        "shadow_solid",
+        "shadow_cutout",
+        "shadow_water",
+        "shadow_entities",
+        "",
+        "",
+        "",
+        "",
+        "gbuffers_basic",
+        "gbuffers_skybasic",
+        "gbuffers_skytextured",
+        "gbuffers_clouds",
+        "gbuffers_terrain",
+        "gbuffers_damagedblock",
+        "gbuffers_block",
+        "gbuffers_beaconbeam",
+        "gbuffers_item",
+        "gbuffers_entities",
+        "gbuffers_armor_glint",
+        "gbuffers_weather",
+        "gbuffers_hand",
+        "gbuffers_water",
+        "gbuffers_hand_water",
+        "gbuffers_textured",
+        "gbuffers_textured_lit",
+    ]
+    let i: u64 = 0u64
+    while i < RT_SHADER_STAGE_COUNT {
+        let stg: str = stages[i]
+        let prog: i32 = if stg.len() > 0u64 {
+            rt_u32_handle_to_i32(bloodstream.PassGraphRuntime.find_pass_program(bs.pass_rt, stg))
+        } else {
+            0i32
+        }
+        wire.put_i32_le(mut buf, 16u64 + i * 4u64, prog)
+        i += 1u64
+    }
+    buf
+}
+
+priv fn rt_publish_shader_frame_handles(
+    bs: bloodstream.BloodstreamState,
+    frame_addr: u64,
+) needs { sys.SysC, RtC } {
+    if frame_addr == 0u64 {
+        return
+    }
+    let (enabled, _sres, gbuf_fbo, shadow_fbo, depthtex1): (bool, u32, u32, u32, u32) =
+        rt_bloodstream_shader_handles(bs)
+    if enabled {
+        raw_write_u32(frame_addr + wire.HF_GBUFFER_FBO, gbuf_fbo)
+        raw_write_u32(frame_addr + wire.HF_SHADOW_FBO, shadow_fbo)
+        raw_write_u32(frame_addr + wire.HF_DEPTHTEX1, depthtex1)
+        rt_gl_aux_set_shader_frame_published(true)
+    } else if rt_gl_aux_was_shader_frame_published() {
+        raw_write_u32(frame_addr + wire.HF_GBUFFER_FBO, 0u32)
+        raw_write_u32(frame_addr + wire.HF_SHADOW_FBO, 0u32)
+        raw_write_u32(frame_addr + wire.HF_DEPTHTEX1, 0u32)
+        rt_gl_aux_set_shader_frame_published(false)
+    }
+}
+
 priv fn sync_frame_keys(mut core: RuntimeCore) {
     let mbtns: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_MOUSE_BUTTONS)
     let left_now: bool = (mbtns & 1u32) != 0u32
@@ -1026,6 +1528,9 @@ priv fn sync_bridge_from_core(
     b.frame_index = wire.get_u64_le(core.frame.bytes, wire.HF_FRAME_INDEX)
     let dt: f32 = wire.get_f32_le(core.frame.bytes, wire.HF_DT_SEC)
     b.dt_sec = if dt > 0.0f32 && std.f32.is_finite(dt) { dt } else { 1.0f32 / 60.0f32 }
+    let pt_raw: f32 = wire.get_f32_le(core.frame.bytes, wire.HF_PARTIAL_TICK)
+    b.partial_tick = if std.f32.is_finite(pt_raw) { pt_raw } else { 0.0f32 }
+    b.screen_open = (wire.get_u32_le(core.frame.bytes, wire.HF_MC_SCREEN_OPEN) != 0u32) || b.active_screen_id != 0u32
     b.time_ns = wire.get_u64_le(core.frame.bytes, wire.HF_WALL_TIME_NS)
     b.world_time = wire.get_i64_le(core.frame.bytes, wire.HF_WORLD_TIME_TICKS)
     b.cam_x = wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS)
@@ -1764,6 +2269,14 @@ priv fn maybe_init_gl(mut core: RuntimeCore, final_attempt: bool) needs { gl_api
     if core.gl_ready {
         core.gl_attempted = true
         let uh: u64 = ui_handle()
+        if core.mc_font_ascii_rgba.len() > 0u64 && uh != 0u64 {
+            let ctx_chk: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+            let need_reload: bool = !ctx_chk.mc_font_loaded
+            std.hot.box_put<ui.UiContext>(uh, move ctx_chk)
+            if need_reload {
+                apply_pending_mc_fonts(core)
+            }
+        }
         let ctx: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
         defer std.hot.box_put<ui.UiContext>(uh, move ctx)
         ui.init_gpu_gl(mut ctx)
@@ -3515,6 +4028,20 @@ pub fn rt_init(frame_addr: u64, gl_loader: u64) -> i32 needs {
         ensure_ember_init(mut mods, bh)
         b = std.hot.box_take<HostBridge>(bh)
     }
+    if core.game_dir.len() > 0u64
+        && (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32
+        && builtin_active(core, 0u32)
+    {
+        if b.config.lookup("game_dir").is_none() {
+            b.config.insert("game_dir", core.game_dir.clone())
+        }
+        std.hot.box_put<HostBridge>(bh, move b)
+        provide { RuntimeHost(bh) } {
+            let _scanned_packs: u32 = bloodstream.bs_autoscan_host_shaderpacks(mut mods.bloodstream)
+        }
+        b = std.hot.box_take<HostBridge>(bh)
+        flush_pending_logs_from_bridge(mut core, mut b)
+    }
     apply_pending_mc_fonts(core)
     core.ui_icons_dirty = true
     core.initialized = true
@@ -3563,6 +4090,7 @@ pub fn rt_shutdown() needs { sys.SysC, gl_api.GlDispatch, RtC, std.sys.Fs } {
         let _flushed: u32 = rt_save_world_blobs(mut core, wdir, wt_u)
     }
     mvid_release_pbo_ring(mut core)
+    let clear_shader_frame: bool = rt_gl_aux_was_shader_frame_published()
     if core.gl_ready {
         bloodstream.destroy(mut mods.bloodstream)
         rt_gl_aux_destroy_gpu()
@@ -3616,6 +4144,11 @@ pub fn rt_shutdown() needs { sys.SysC, gl_api.GlDispatch, RtC, std.sys.Fs } {
     core.pending_server_events.clear()
     mods.ember_inited = false
     if core.frame_addr != 0u64 {
+        if clear_shader_frame {
+            raw_write_u32(core.frame_addr + wire.HF_GBUFFER_FBO, 0u32)
+            raw_write_u32(core.frame_addr + wire.HF_SHADOW_FBO, 0u32)
+            raw_write_u32(core.frame_addr + wire.HF_DEPTHTEX1, 0u32)
+        }
         write_active_mask(core.frame_addr, 0u64)
         core.frame_addr = 0u64
     }
@@ -3652,6 +4185,10 @@ pub fn rt_shutdown() needs { sys.SysC, gl_api.GlDispatch, RtC, std.sys.Fs } {
     b.pending_logs.clear()
     b.active_mod_id = "runtime"
     b.active_mod_slot = NO_ACTIVE_MOD_SLOT
+    b.partial_tick = 0.0f32
+    b.current_event = marrow.event_context_empty()
+    b.screen_open = false
+    b.active_screen_id = 0u32
     b.mods = default_mod_metas()
 }
 
@@ -3749,6 +4286,8 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
             }
             record_mod_timing(mut core, 2u32, tm, std.sys.Clock.now(), false)
             out_flags = out_flags | flush_bridge_outputs(mut core, mut mods, frame_addr)
+        } else {
+            rt_sync_bridge_pose_and_screen(core)
         }
     } else if hook_bit == wire.HOOK_CLIENT_TICK {
         if !core.gl_ready {
@@ -3762,10 +4301,18 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
         sync_bridge_from_core(mut core, false, false, frame_addr)
 
         if builtin_active(core, 0u32) {
+            let was_drawer_open: bool = mods.bloodstream.drawer_open
             set_active_mod_id("bloodstream")
             let tm: u64 = std.sys.Clock.now()
             provide { RuntimeHost(bh) } {
                 bloodstream.on_tick(mut mods.bloodstream)
+                if !was_drawer_open && mods.bloodstream.drawer_open {
+                    let has_gdir: bool = core.game_dir.len() > 0u64
+                        || marrow.Host.cfg("game_dir", "").trim().len() > 0u64
+                    if has_gdir {
+                        let _scanned_packs: u32 = bloodstream.bs_autoscan_host_shaderpacks(mut mods.bloodstream)
+                    }
+                }
             }
             record_mod_timing(mut core, 0u32, tm, std.sys.Clock.now(), false)
         }
@@ -3812,7 +4359,43 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
         record_trace_span(mut core, t_start, std.sys.Clock.now(), diag.TRACE_SLOT_HOST, diag.TRACE_KIND_TICK)
     } else if hook_bit == wire.HOOK_SERVER_TICK {
         let ran_srv: bool = false
-        if builtin_active(core, 4u32) || builtin_active(core, EMBER_MOD_SLOT) {
+        rt_drain_server_event_ring(mut core)
+        if core.pending_server_events.len() > 0u64 {
+            let srv_events: Vec<wire.EventRecord> = std.mem.replace<Vec<wire.EventRecord>>(
+                mut core.pending_server_events,
+                Vec.new<wire.EventRecord>(),
+            )
+            let frame_player: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_LOCAL_PLAYER_ENTITY)
+            let inv_delta_seen: bool = false
+            let sei: u64 = 0u64
+            while sei < srv_events.len() {
+                let sev: wire.EventRecord = srv_events[sei]
+                if sev.kind == wire.EV_INVENTORY_DELTA {
+                    inv_delta_seen = true
+                }
+                let (ev_hook, ev_ctx): (u64, marrow.EventContext) =
+                    rt_decode_server_event(sev, core.frame.bytes, frame_player)
+                if ev_ctx.hook_id != 0u16 {
+                    if ev_hook != 0u64 && has_subscribed_dyn_mods_with(core, ev_hook) {
+                        if !ran_srv {
+                            sync_bridge_from_core(mut core, true, false, frame_addr)
+                            ran_srv = true
+                        }
+                        rt_set_bridge_current_event(ev_ctx)
+                        out_flags = out_flags | dispatch_dynamic_mods_with(mut core, frame_addr, ev_hook)
+                        rt_set_bridge_current_event(marrow.event_context_empty())
+                    } else {
+                        rt_set_bridge_current_event(ev_ctx)
+                        rt_set_bridge_current_event(marrow.event_context_empty())
+                    }
+                }
+                sei += 1u64
+            }
+            if inv_delta_seen {
+                rt_refresh_inv_on_delta(mut core)
+            }
+        }
+        if !ran_srv && (builtin_active(core, 4u32) || builtin_active(core, EMBER_MOD_SLOT)) {
             sync_bridge_from_core(mut core, true, false, frame_addr)
             ran_srv = true
         }
@@ -3835,6 +4418,8 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
         }
         if ran_srv {
             out_flags = out_flags | flush_bridge_outputs(mut core, mut mods, frame_addr)
+        } else {
+            rt_sync_bridge_pose_and_screen(core)
         }
         let t_srv_end: u64 = std.sys.Clock.now()
         let srv_us: u64 = elapsed_us(t_start, t_srv_end)
@@ -4086,6 +4671,8 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
         }
         rt_gl_aux_stage_missing_icons(core, mut ctx_begin)
         ui.begin_frame_logical(mut ctx_begin, log_w, log_h, scale_f, lmx, lmy, mdown, mclicked, sy)
+        let wall_time_ns: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_WALL_TIME_NS)
+        ui.set_frame_time_ms(mut ctx_begin, wall_time_ns / 1_000_000u64)
         ui.set_right_click(mut ctx_begin, mrclicked)
         ui.set_shift_down(mut ctx_begin, shift_down)
         std.hot.box_put<ui.UiContext>(uh, move ctx_begin)
@@ -4213,16 +4800,64 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
             let _polled: i32 = poll_control_inner(mut core, mut mods, frame_addr, core.gl_ready)
         }
     } else if hook_bit == wire.HOOK_CHUNK_GEN {
-        if builtin_active(core, 4u32) {
+        let frame_player: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_LOCAL_PLAYER_ENTITY)
+        let ev_ctx: marrow.EventContext = rt_event_from_frame(core.frame.bytes, hook_bit, frame_player)
+        let want_siphon: bool = builtin_active(core, 4u32)
+        let want_dyn: bool = has_subscribed_dyn_mods_with(core, hook_bit)
+        if want_siphon || want_dyn {
             sync_bridge_from_core(mut core, true, false, frame_addr)
-            set_active_mod_id("siphon")
-            let cx: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_PLAYER_BLOCK_POS) >> 4i32
-            let cz: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_PLAYER_BLOCK_POS + 8u64) >> 4i32
-            provide { RuntimeWorld(bh) } {
-                siphon.on_chunk_gen(mut mods.siphon, cx, cz)
+            rt_set_bridge_current_event(ev_ctx)
+            if want_siphon {
+                set_active_mod_id("siphon")
+                let cx: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_PLAYER_BLOCK_POS) >> 4i32
+                let cz: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_PLAYER_BLOCK_POS + 8u64) >> 4i32
+                provide { RuntimeWorld(bh) } {
+                    siphon.on_chunk_gen(mut mods.siphon, cx, cz)
+                }
             }
+            if want_dyn {
+                out_flags = out_flags | dispatch_dynamic_mods_with(mut core, frame_addr, hook_bit)
+            }
+            rt_set_bridge_current_event(marrow.event_context_empty())
             out_flags = out_flags | flush_bridge_outputs(mut core, mut mods, frame_addr)
+        } else {
+            rt_set_bridge_current_event(ev_ctx)
+            rt_set_bridge_current_event(marrow.event_context_empty())
         }
+        dyn_dispatched = true
+    } else if rt_server_event_kind_for_hook(hook_bit) != 0u16 {
+        let want_kind: u16 = rt_server_event_kind_for_hook(hook_bit)
+        let frame_player: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_LOCAL_PLAYER_ENTITY)
+        rt_drain_server_event_ring(mut core)
+        let ev_ctx: marrow.EventContext = match rt_take_matching_server_event(mut core.pending_server_events, want_kind) {
+            .Some(ev) => rt_decode_server_event(ev, core.frame.bytes, frame_player).1,
+            .None => rt_event_from_frame(core.frame.bytes, hook_bit, frame_player),
+        }
+        if has_subscribed_dyn_mods_with(core, hook_bit) {
+            sync_bridge_from_core(mut core, true, false, frame_addr)
+            rt_set_bridge_current_event(ev_ctx)
+            out_flags = out_flags | dispatch_dynamic_mods_with(mut core, frame_addr, hook_bit)
+            rt_set_bridge_current_event(marrow.event_context_empty())
+            out_flags = out_flags | flush_bridge_outputs(mut core, mut mods, frame_addr)
+        } else {
+            rt_set_bridge_current_event(ev_ctx)
+            rt_set_bridge_current_event(marrow.event_context_empty())
+        }
+        dyn_dispatched = true
+    } else if rt_is_frame_event_hook(hook_bit) {
+        let frame_player: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_LOCAL_PLAYER_ENTITY)
+        let ev_ctx: marrow.EventContext = rt_event_from_frame(core.frame.bytes, hook_bit, frame_player)
+        if has_subscribed_dyn_mods_with(core, hook_bit) {
+            sync_bridge_from_core(mut core, true, false, frame_addr)
+            rt_set_bridge_current_event(ev_ctx)
+            out_flags = out_flags | dispatch_dynamic_mods_with(mut core, frame_addr, hook_bit)
+            rt_set_bridge_current_event(marrow.event_context_empty())
+            out_flags = out_flags | flush_bridge_outputs(mut core, mut mods, frame_addr)
+        } else {
+            rt_set_bridge_current_event(ev_ctx)
+            rt_set_bridge_current_event(marrow.event_context_empty())
+        }
+        dyn_dispatched = true
     } else if hook_bit == wire.HOOK_RESIZE {
         let fbw: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_FB_WIDTH)
         let fbh: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_FB_HEIGHT)
@@ -4267,9 +4902,9 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
     }
 
     if !dyn_dispatched {
-        let has_dyn: bool = (core.loader.active_hooks_mask & hook_bit) != 0u64
+        let has_dyn: bool = has_subscribed_dyn_mods_with(core, hook_bit)
         if has_dyn {
-            let is_srv: bool = hook_bit == wire.HOOK_SERVER_TICK || hook_bit == wire.HOOK_CHUNK_GEN
+            let is_srv: bool = rt_is_server_hook(hook_bit)
             sync_bridge_from_core(mut core, is_srv, hook_bit == wire.HOOK_FRAME_BEGIN, frame_addr)
         }
         out_flags = out_flags | dispatch_dynamic_mods_with(mut core, frame_addr, hook_bit)
@@ -4283,6 +4918,7 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
     }
     raw_write_u32(frame_addr + wire.HF_ACTIVE_PACK_IDX, mods.bloodstream.active_pack)
     raw_write_u32(frame_addr + wire.HF_DRAWER_OPEN, if mods.bloodstream.drawer_open { 1u32 } else { 0u32 })
+    rt_publish_shader_frame_handles(mods.bloodstream, frame_addr)
 
     let t_end: u64 = std.sys.Clock.now()
     let dispatch_ns: u64 = if t_end > t_start { t_end - t_start } else { 0u64 }
@@ -5139,6 +5775,12 @@ pub fn rt_query(kind: u64, arg: u64, out_ptr: u64, out_len: u64) -> i64 needs { 
         let buf: [u8; 8] = [0u8; 8]
         std.bytes.store_u64_le_slice(mut buf, 0u64, wire.ABI_SCHEMA_HASH)
         write_query_bytes(buf, out_ptr, out_len)
+    } else if kind == QUERY_SHADER_STATE {
+        let mh: u64 = RtC.mrt_slot_get(SLOT_MODS)
+        let mods: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+        let buf: [u8; 124] = rt_encode_shader_state(mods.bloodstream)
+        std.hot.box_put<BuiltinMods>(mh, move mods)
+        write_query_bytes(buf, out_ptr, out_len)
     } else {
         -1i64
     }
@@ -5459,6 +6101,7 @@ pub fn rt_set_config(flags: u64, key_ptr: u64, key_len: u64, val_ptr: u64, val_l
         || key == "ui.mc_font_nonlatin_hex"
         || key == "ui.mc_font_default_json_hex"
         || key == "ui.mc_font_default_json"
+        || key == "ui.vanilla_catalog_vcat_hex"
     {
         MAX_MC_FONT_CFG_VAL_BYTES
     } else {
