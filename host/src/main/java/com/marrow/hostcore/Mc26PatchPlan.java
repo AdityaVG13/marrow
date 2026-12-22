@@ -2,6 +2,7 @@ package com.marrow.hostcore;
 
 import com.marrow.hostcore.ClassFilePatcherV2.Arg;
 import com.marrow.hostcore.ClassFilePatcherV2.MethodHook;
+import com.marrow.hostcore.ClassFilePatcherV2.Point;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -16,9 +17,11 @@ import java.util.Set;
  * (unobfuscated Mojang names, verified against {@code minecraft-26.1.2-client.jar}).
  *
  * <p>All injected calls invoke {@code public static} trampoline methods on
- * {@link MinecraftAdapter26} using only {@code java.lang.Object} and JVM primitive types so
- * patched vanilla classes require zero compile-time coupling to Minecraft classes inside Marrow
- * and zero non-standard loader hooks.
+ * {@link MinecraftAdapter26} by default, or on the bootstrap-classloader facade
+ * {@link #BRIDGE_OWNER} when {@code useBootstrapBridge} is {@code true} (for isolated game
+ * classloaders that can resolve only {@code marrow-bridge-core.jar}). All trampolines use only
+ * {@code java.lang.Object} and JVM primitive types so patched vanilla classes require zero
+ * compile-time coupling to Minecraft classes inside Marrow and zero non-standard loader hooks.
  *
  * <p>Notable vanilla 26.1.2 method locations captured directly here:
  * <ul>
@@ -34,8 +37,11 @@ import java.util.Set;
  * </ul>
  */
 public final class Mc26PatchPlan {
-    /** Internal JVM name of the static hook trampoline owner. */
+    /** Internal JVM name of the direct static hook trampoline owner. */
     public static final String ADAPTER_OWNER = "com/marrow/hostcore/MinecraftAdapter26";
+
+    /** Internal JVM name of the bootstrap-classloader hook trampoline facade. */
+    public static final String BRIDGE_OWNER = "com/marrow/bridge/MarrowBridge";
 
     /** LWJGL 3 GLFW entry-point internal JVM class name. */
     public static final String GLFW_CLASS = "org/lwjgl/glfw/GLFW";
@@ -212,11 +218,15 @@ public final class Mc26PatchPlan {
     }
 
     private static final List<HookSpec> ALL_SPECS;
+    private static final List<HookSpec> BRIDGE_ALL_SPECS;
     private static final Map<String, List<HookSpec>> SPECS_BY_OWNER;
     private static final Map<String, List<MethodHook>> HOOKS_BY_OWNER;
     private static final Map<String, List<MethodHook>> SERVER_HOOKS_BY_OWNER;
+    private static final Map<String, List<MethodHook>> BRIDGE_HOOKS_BY_OWNER;
+    private static final Map<String, List<MethodHook>> BRIDGE_SERVER_HOOKS_BY_OWNER;
     private static final MethodHook HEADLESS_WINDOW_HOOK;
     private static final List<MethodHook> CLIENT_WINDOW_HEADLESS_HOOKS;
+    private static final List<MethodHook> BRIDGE_CLIENT_WINDOW_HEADLESS_HOOKS;
     private static final Set<String> TARGET_CLASSES;
     private static final Set<String> SERVER_TARGET_CLASSES;
 
@@ -542,16 +552,22 @@ public final class Mc26PatchPlan {
                 Arg.ALOAD_0, Arg.ALOAD_1, Arg.ILOAD_2, Arg.ALOAD_3, Arg.fload(4), Arg.aload(5)),
             "Fog setup entry (eye-in-fluid and render-distance depthFar capture).");
 
-        // Build immutable lookup indices and enforce unique hook IDs.
+        // Build immutable lookup indices (direct adapter and bootstrap bridge) and enforce unique hook IDs.
+        List<HookSpec> bridgeSpecs = new ArrayList<HookSpec>(specs.size());
         Map<String, List<HookSpec>> byOwner = new LinkedHashMap<String, List<HookSpec>>();
         Map<String, List<MethodHook>> hooksByOwner = new LinkedHashMap<String, List<MethodHook>>();
         Map<String, List<MethodHook>> serverHooksByOwner = new LinkedHashMap<String, List<MethodHook>>();
+        Map<String, List<MethodHook>> bridgeHooksByOwner = new LinkedHashMap<String, List<MethodHook>>();
+        Map<String, List<MethodHook>> bridgeServerHooksByOwner = new LinkedHashMap<String, List<MethodHook>>();
         Set<String> seenIds = new LinkedHashSet<String>();
         for (int i = 0; i < specs.size(); i++) {
             HookSpec s = specs.get(i);
             if (!seenIds.add(s.id())) {
                 throw new IllegalStateException("Duplicate Mc26PatchPlan hook id: " + s.id());
             }
+            MethodHook bridgeHook = retargetToBridge(s.hook());
+            bridgeSpecs.add(new HookSpec(s.id(), s.owner(), s.domain(), bridgeHook, s.note()));
+
             List<HookSpec> specList = byOwner.get(s.owner());
             if (specList == null) {
                 specList = new ArrayList<HookSpec>();
@@ -559,20 +575,12 @@ public final class Mc26PatchPlan {
             }
             specList.add(s);
 
-            List<MethodHook> mhList = hooksByOwner.get(s.owner());
-            if (mhList == null) {
-                mhList = new ArrayList<MethodHook>();
-                hooksByOwner.put(s.owner(), mhList);
-            }
-            mhList.add(s.hook());
+            appendHook(hooksByOwner, s.owner(), s.hook());
+            appendHook(bridgeHooksByOwner, s.owner(), bridgeHook);
 
             if (s.appliesTo(true)) {
-                List<MethodHook> sList = serverHooksByOwner.get(s.owner());
-                if (sList == null) {
-                    sList = new ArrayList<MethodHook>();
-                    serverHooksByOwner.put(s.owner(), sList);
-                }
-                sList.add(s.hook());
+                appendHook(serverHooksByOwner, s.owner(), s.hook());
+                appendHook(bridgeServerHooksByOwner, s.owner(), bridgeHook);
             }
         }
 
@@ -580,36 +588,29 @@ public final class Mc26PatchPlan {
         for (Map.Entry<String, List<HookSpec>> e : byOwner.entrySet()) {
             frozenSpecs.put(e.getKey(), Collections.unmodifiableList(e.getValue()));
         }
-        Map<String, List<MethodHook>> frozenHooks = new LinkedHashMap<String, List<MethodHook>>(hooksByOwner.size());
-        for (Map.Entry<String, List<MethodHook>> e : hooksByOwner.entrySet()) {
-            frozenHooks.put(e.getKey(), Collections.unmodifiableList(e.getValue()));
-        }
-        Map<String, List<MethodHook>> frozenServerHooks =
-            new LinkedHashMap<String, List<MethodHook>>(serverHooksByOwner.size());
-        for (Map.Entry<String, List<MethodHook>> e : serverHooksByOwner.entrySet()) {
-            frozenServerHooks.put(e.getKey(), Collections.unmodifiableList(e.getValue()));
-        }
+        Map<String, List<MethodHook>> frozenHooks = freezeHookMap(hooksByOwner);
+        Map<String, List<MethodHook>> frozenServerHooks = freezeHookMap(serverHooksByOwner);
+        Map<String, List<MethodHook>> frozenBridgeHooks = freezeHookMap(bridgeHooksByOwner);
+        Map<String, List<MethodHook>> frozenBridgeServerHooks = freezeHookMap(bridgeServerHooksByOwner);
 
         ALL_SPECS = Collections.unmodifiableList(specs);
+        BRIDGE_ALL_SPECS = Collections.unmodifiableList(bridgeSpecs);
         SPECS_BY_OWNER = Collections.unmodifiableMap(frozenSpecs);
         HOOKS_BY_OWNER = Collections.unmodifiableMap(frozenHooks);
         SERVER_HOOKS_BY_OWNER = Collections.unmodifiableMap(frozenServerHooks);
+        BRIDGE_HOOKS_BY_OWNER = Collections.unmodifiableMap(frozenBridgeHooks);
+        BRIDGE_SERVER_HOOKS_BY_OWNER = Collections.unmodifiableMap(frozenBridgeServerHooks);
         // In 26.1.2, Window.<init> delegates GLFW.glfwCreateWindow into Window.createGlfwWindow
         // immediately after GpuBackend.setWindowHints(), so inserting GLFW_VISIBLE = 0 right
         // before glfwCreateWindow hides the window cleanly without losing to backend defaults.
-        // Kept outside ALL_SPECS so ALL_SPECS remains strictly MinecraftAdapter26 trampolines.
+        // Kept outside ALL_SPECS so ALL_SPECS remains strictly adapter/bridge trampolines.
         HEADLESS_WINDOW_HOOK = MethodHook.beforeInvoke(
             "createGlfwWindow", DESC_WINDOW_CREATE_GLFW,
             GLFW_CLASS, "glfwCreateWindow", "(IILjava/lang/CharSequence;JJ)J",
             GLFW_CLASS, "glfwWindowHint", "(II)V",
             Arg.intConst(GLFW_VISIBLE), Arg.intConst(0));
-        List<MethodHook> winBase = frozenHooks.get(CLS_WINDOW);
-        List<MethodHook> winHeadless = new ArrayList<MethodHook>((winBase != null ? winBase.size() : 0) + 1);
-        winHeadless.add(HEADLESS_WINDOW_HOOK);
-        if (winBase != null) {
-            winHeadless.addAll(winBase);
-        }
-        CLIENT_WINDOW_HEADLESS_HOOKS = Collections.unmodifiableList(winHeadless);
+        CLIENT_WINDOW_HEADLESS_HOOKS = prependHook(HEADLESS_WINDOW_HOOK, frozenHooks.get(CLS_WINDOW));
+        BRIDGE_CLIENT_WINDOW_HEADLESS_HOOKS = prependHook(HEADLESS_WINDOW_HOOK, frozenBridgeHooks.get(CLS_WINDOW));
         TARGET_CLASSES = Collections.unmodifiableSet(new LinkedHashSet<String>(frozenHooks.keySet()));
         SERVER_TARGET_CLASSES = Collections.unmodifiableSet(new LinkedHashSet<String>(frozenServerHooks.keySet()));
     }
@@ -627,9 +628,81 @@ public final class Mc26PatchPlan {
         out.add(new HookSpec(id, owner, domain, hook, note));
     }
 
+    private static void appendHook(Map<String, List<MethodHook>> map, String owner, MethodHook hook) {
+        List<MethodHook> list = map.get(owner);
+        if (list == null) {
+            list = new ArrayList<MethodHook>();
+            map.put(owner, list);
+        }
+        list.add(hook);
+    }
+
+    private static Map<String, List<MethodHook>> freezeHookMap(Map<String, List<MethodHook>> src) {
+        Map<String, List<MethodHook>> frozen = new LinkedHashMap<String, List<MethodHook>>(src.size());
+        for (Map.Entry<String, List<MethodHook>> e : src.entrySet()) {
+            frozen.put(e.getKey(), Collections.unmodifiableList(e.getValue()));
+        }
+        return frozen;
+    }
+
+    private static List<MethodHook> prependHook(MethodHook first, List<MethodHook> rest) {
+        List<MethodHook> out = new ArrayList<MethodHook>((rest != null ? rest.size() : 0) + 1);
+        out.add(first);
+        if (rest != null) {
+            out.addAll(rest);
+        }
+        return Collections.unmodifiableList(out);
+    }
+
+    private static MethodHook retargetToBridge(MethodHook h) {
+        if (!ADAPTER_OWNER.equals(h.targetOwner)) {
+            return h;
+        }
+        if (h.point == Point.HEAD) {
+            return MethodHook.head(h.methodName, h.methodDesc, BRIDGE_OWNER, h.targetName, h.targetDesc, h.args);
+        }
+        if (h.point == Point.HEAD_VETO) {
+            return MethodHook.headVeto(
+                h.methodName, h.methodDesc, BRIDGE_OWNER, h.targetName, h.targetDesc, h.vetoReturnTrue, h.args);
+        }
+        if (h.point == Point.TAIL) {
+            return MethodHook.tail(h.methodName, h.methodDesc, BRIDGE_OWNER, h.targetName, h.targetDesc, h.args);
+        }
+        if (h.point == Point.BEFORE_INVOKE) {
+            if (h.hasPrevSipush) {
+                return MethodHook.beforeInvokeWithSipush(
+                    h.methodName, h.methodDesc, h.matchOwner, h.matchName, h.matchDesc, h.prevSipush,
+                    BRIDGE_OWNER, h.targetName, h.targetDesc, h.args);
+            }
+            return MethodHook.beforeInvoke(
+                h.methodName, h.methodDesc, h.matchOwner, h.matchName, h.matchDesc,
+                BRIDGE_OWNER, h.targetName, h.targetDesc, h.args);
+        }
+        if (h.point == Point.AFTER_INVOKE) {
+            return MethodHook.afterInvoke(
+                h.methodName, h.methodDesc, h.matchOwner, h.matchName, h.matchDesc,
+                BRIDGE_OWNER, h.targetName, h.targetDesc, h.args);
+        }
+        if (h.point == Point.REDIRECT_INVOKE) {
+            return MethodHook.redirectInvoke(
+                h.methodName, h.methodDesc, h.matchOwner, h.matchName, h.matchDesc,
+                BRIDGE_OWNER, h.targetName, h.targetDesc);
+        }
+        throw new IllegalStateException("Unsupported Mc26PatchPlan hook point: " + h.point);
+    }
+
     /** Returns the full ordered, unmodifiable list of declarative 26.1.2 hook specs. */
     public static List<HookSpec> allSpecs() {
         return ALL_SPECS;
+    }
+
+    /**
+     * Returns the full ordered, unmodifiable list of declarative 26.1.2 hook specs, targeting
+     * {@link #BRIDGE_OWNER} when {@code useBootstrapBridge} is {@code true} or
+     * {@link #ADAPTER_OWNER} when {@code false}.
+     */
+    public static List<HookSpec> allSpecs(boolean useBootstrapBridge) {
+        return useBootstrapBridge ? BRIDGE_ALL_SPECS : ALL_SPECS;
     }
 
     /** Returns all unique vanilla 26.1.2 internal class names targeted on the client (including integrated server). */
@@ -693,8 +766,22 @@ public final class Mc26PatchPlan {
      * switching headless or dedicated-server modes never reuses stale cached bytecode.
      */
     public static String cacheKey(String internalName, boolean dedicatedServer, boolean headless) {
+        return cacheKey(internalName, dedicatedServer, headless, false);
+    }
+
+    /**
+     * Returns a stage-, mode-, and bridge-scoped {@link TransformCache} key for
+     * {@code internalName} so switching headless, dedicated-server, or bootstrap-bridge modes
+     * never reuses stale cached bytecode.
+     */
+    public static String cacheKey(
+        String internalName,
+        boolean dedicatedServer,
+        boolean headless,
+        boolean useBootstrapBridge
+    ) {
         Objects.requireNonNull(internalName, "internalName");
-        return "mc26|h=" + (headless ? '1' : '0')
+        return (useBootstrapBridge ? "mc26b|h=" : "mc26|h=") + (headless ? '1' : '0')
             + "|s=" + (dedicatedServer ? '1' : '0')
             + '|' + internalName;
     }
@@ -710,15 +797,34 @@ public final class Mc26PatchPlan {
      * is {@code true} on a client process.
      */
     public static List<MethodHook> hooksFor(String internalName, boolean dedicatedServer, boolean headless) {
+        return hooksFor(internalName, dedicatedServer, headless, false);
+    }
+
+    /**
+     * Returns all {@link MethodHook} entries for {@code internalName} for the given process mode.
+     * When {@code useBootstrapBridge} is {@code true}, adapter trampolines target
+     * {@link #BRIDGE_OWNER} instead of {@link #ADAPTER_OWNER}; {@link #headlessWindowHook()}
+     * remains targeted at {@link #GLFW_CLASS}.
+     */
+    public static List<MethodHook> hooksFor(
+        String internalName,
+        boolean dedicatedServer,
+        boolean headless,
+        boolean useBootstrapBridge
+    ) {
         if (internalName == null) {
             return Collections.emptyList();
         }
         if (!dedicatedServer && headless && CLS_WINDOW.equals(internalName)) {
-            return CLIENT_WINDOW_HEADLESS_HOOKS;
+            return useBootstrapBridge ? BRIDGE_CLIENT_WINDOW_HEADLESS_HOOKS : CLIENT_WINDOW_HEADLESS_HOOKS;
         }
-        List<MethodHook> list = dedicatedServer
-            ? SERVER_HOOKS_BY_OWNER.get(internalName)
-            : HOOKS_BY_OWNER.get(internalName);
+        Map<String, List<MethodHook>> byOwner;
+        if (useBootstrapBridge) {
+            byOwner = dedicatedServer ? BRIDGE_SERVER_HOOKS_BY_OWNER : BRIDGE_HOOKS_BY_OWNER;
+        } else {
+            byOwner = dedicatedServer ? SERVER_HOOKS_BY_OWNER : HOOKS_BY_OWNER;
+        }
+        List<MethodHook> list = byOwner.get(internalName);
         return list != null ? list : Collections.<MethodHook>emptyList();
     }
 
@@ -748,7 +854,22 @@ public final class Mc26PatchPlan {
         boolean dedicatedServer,
         boolean headless
     ) {
-        List<MethodHook> hooks = hooksFor(internalName, dedicatedServer, headless);
+        return patchClass(internalName, classBytes, dedicatedServer, headless, false);
+    }
+
+    /**
+     * Applies all hooks matching {@code dedicatedServer}, {@code headless}, and
+     * {@code useBootstrapBridge} for {@code internalName} via {@link ClassFilePatcherV2},
+     * returning {@code null} when untouched.
+     */
+    public static byte[] patchClass(
+        String internalName,
+        byte[] classBytes,
+        boolean dedicatedServer,
+        boolean headless,
+        boolean useBootstrapBridge
+    ) {
+        List<MethodHook> hooks = hooksFor(internalName, dedicatedServer, headless, useBootstrapBridge);
         if (hooks.isEmpty() || classBytes == null) {
             return null;
         }

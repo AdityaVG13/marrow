@@ -8,6 +8,7 @@ import com.marrow.hostcore.Mc26PatchPlan.HookSpec;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
+import java.io.DataOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.lang.invoke.MethodHandle;
@@ -15,7 +16,11 @@ import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
 import java.lang.reflect.Array;
 import java.lang.reflect.Field;
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+import java.lang.reflect.Proxy;
 import java.net.URL;
 import java.net.URLClassLoader;
 import java.nio.ByteBuffer;
@@ -77,6 +82,7 @@ public final class MinecraftAdapter26Test {
         Path tmp = Files.createTempDirectory("marrow-ad26-test-");
         try {
             testPatchPlanInvariants();
+            testBootstrapBridge26LinkageAndDelegation();
             testMathHelpers();
             testLifecycleAndMissingHandlesDiagnostics(tmp);
             testRealMinecraft26Jar();
@@ -87,6 +93,7 @@ public final class MinecraftAdapter26Test {
             if (cur != null) {
                 cur.uninstall();
             }
+            MarrowBridge.setBridge26(null);
             MarrowBridge.fogOverrideRgba = 0;
         }
         System.out.println("[MinecraftAdapter26Test] passed=" + passed + " failed=" + failed
@@ -197,6 +204,658 @@ public final class MinecraftAdapter26Test {
         return c.isPrimitive() || c == Object.class;
     }
 
+    // -------------------------------------------------------------------------
+    // 1b. Bootstrap MarrowBridge.Bridge26 linkage, delegation & isolation
+    // -------------------------------------------------------------------------
+
+    private static void testBootstrapBridge26LinkageAndDelegation() throws Exception {
+        List<HookSpec> adapterSpecs = Mc26PatchPlan.allSpecs();
+        List<HookSpec> adapterSpecsExplicit = Mc26PatchPlan.allSpecs(false);
+        List<HookSpec> bridgeSpecs = Mc26PatchPlan.allSpecs(true);
+        checkEq(54, adapterSpecs.size(), "Mc26PatchPlan declares all 54 trampoline specs");
+        checkEq(adapterSpecs.size(), adapterSpecsExplicit.size(), "allSpecs(false) matches allSpecs()");
+        checkEq(adapterSpecs.size(), bridgeSpecs.size(), "allSpecs(true) matches allSpecs() size");
+
+        // Index all public static methods on MarrowBridge by exact name + JVM descriptor.
+        Map<String, Method> bridgeStaticBySig = new HashMap<String, Method>();
+        Method[] declaredBridge = MarrowBridge.class.getDeclaredMethods();
+        for (int i = 0; i < declaredBridge.length; i++) {
+            Method m = declaredBridge[i];
+            int mod = m.getModifiers();
+            if (Modifier.isPublic(mod) && Modifier.isStatic(mod) && !m.isSynthetic()) {
+                bridgeStaticBySig.put(m.getName() + jvmMethodDescriptor(m), m);
+            }
+        }
+
+        // Index all public instance methods on MarrowBridge.Bridge26 by exact name + JVM descriptor.
+        Map<String, Method> ifaceBySig = new HashMap<String, Method>();
+        Method[] declaredIface = MarrowBridge.Bridge26.class.getDeclaredMethods();
+        for (int i = 0; i < declaredIface.length; i++) {
+            Method m = declaredIface[i];
+            int mod = m.getModifiers();
+            if (Modifier.isPublic(mod) && !Modifier.isStatic(mod) && !m.isSynthetic()) {
+                String sig = m.getName() + jvmMethodDescriptor(m);
+                check(m.isDefault(), "Bridge26." + sig + " has a default implementation");
+                ifaceBySig.put(sig, m);
+            }
+        }
+
+        // Confirm 100% reflection linkage and 1-to-1 bijection across plan, MarrowBridge, and Bridge26.
+        Set<String> planSigs = new HashSet<String>();
+        for (int i = 0; i < adapterSpecs.size(); i++) {
+            HookSpec as = adapterSpecs.get(i);
+            HookSpec bs = bridgeSpecs.get(i);
+            MethodHook ah = as.hook();
+            MethodHook bh = bs.hook();
+            check(Mc26PatchPlan.ADAPTER_OWNER.equals(adapterSpecsExplicit.get(i).hook().targetOwner),
+                "allSpecs(false) targets ADAPTER_OWNER: " + as.id());
+            check(Mc26PatchPlan.BRIDGE_OWNER.equals(bh.targetOwner),
+                "allSpecs(true) targets BRIDGE_OWNER: " + bs.id());
+            check(as.id().equals(bs.id()) && as.owner().equals(bs.owner()) && as.domain() == bs.domain()
+                && as.note().equals(bs.note()), "bridge HookSpec preserves metadata: " + as.id());
+            check(sameHookExceptOwner(ah, bh), "bridge MethodHook preserves fields: " + as.id());
+
+            String sig = ah.targetName + ah.targetDesc;
+            check(planSigs.add(sig), "unique 26 trampoline signature: " + sig);
+
+            Method bm = bridgeStaticBySig.get(sig);
+            check(bm != null, "MarrowBridge exposes public static " + sig + " for " + as.id());
+            if (bm != null) {
+                check(isObjectOrPrimitive(bm.getReturnType()), "MarrowBridge." + sig + " return decoupled");
+                Class<?>[] pt = bm.getParameterTypes();
+                for (int p = 0; p < pt.length; p++) {
+                    check(isObjectOrPrimitive(pt[p]), "MarrowBridge." + sig + " param " + p + " decoupled");
+                }
+            }
+            check(ifaceBySig.containsKey(sig), "Bridge26 declares matching method " + sig);
+        }
+        checkEq(planSigs.size(), ifaceBySig.size(), "Bridge26 has no extra methods beyond Mc26PatchPlan");
+
+        // Confirm headlessWindowHook() stays targeted at GLFW in both modes across all (dedicated, headless).
+        MethodHook headless = Mc26PatchPlan.headlessWindowHook();
+        check(Mc26PatchPlan.GLFW_CLASS.equals(headless.targetOwner)
+            && "glfwWindowHint".equals(headless.targetName)
+            && "(II)V".equals(headless.targetDesc),
+            "headlessWindowHook targets GLFW.glfwWindowHint(II)V");
+
+        boolean[] flags = new boolean[] { false, true };
+        for (int di = 0; di < flags.length; di++) {
+            for (int hi = 0; hi < flags.length; hi++) {
+                boolean dedicated = flags[di];
+                boolean headlessMode = flags[hi];
+                for (String owner : Mc26PatchPlan.targetClasses()) {
+                    List<MethodHook> defList = Mc26PatchPlan.hooksFor(owner, dedicated, headlessMode);
+                    List<MethodHook> directList = Mc26PatchPlan.hooksFor(owner, dedicated, headlessMode, false);
+                    List<MethodHook> bridgeList = Mc26PatchPlan.hooksFor(owner, dedicated, headlessMode, true);
+                    checkEq(defList.size(), directList.size(),
+                        "hooksFor default matches false for " + owner + " d=" + dedicated + " h=" + headlessMode);
+                    checkEq(directList.size(), bridgeList.size(),
+                        "hooksFor bridge matches direct size for " + owner + " d=" + dedicated + " h=" + headlessMode);
+                    for (int k = 0; k < directList.size(); k++) {
+                        MethodHook dh = directList.get(k);
+                        MethodHook bh = bridgeList.get(k);
+                        check(sameHookExceptOwner(dh, bh),
+                            "hooksFor bridge preserves hook " + owner + "[" + k + "]");
+                        if (Mc26PatchPlan.GLFW_CLASS.equals(dh.targetOwner)) {
+                            check(Mc26PatchPlan.GLFW_CLASS.equals(bh.targetOwner),
+                                "GLFW headlessWindowHook preserved in bridge mode");
+                        } else {
+                            check(Mc26PatchPlan.ADAPTER_OWNER.equals(dh.targetOwner),
+                                "direct hook targets ADAPTER_OWNER: " + dh.targetName);
+                            check(Mc26PatchPlan.BRIDGE_OWNER.equals(bh.targetOwner),
+                                "bridge hook targets BRIDGE_OWNER: " + bh.targetName);
+                        }
+                    }
+                }
+            }
+        }
+        check(Mc26PatchPlan.hooksFor(null, false, false, true).isEmpty(), "hooksFor(null, ..., true) empty");
+        check(Mc26PatchPlan.patchClass("com/example/NotTargeted", new byte[16], false, false, true) == null,
+            "patchClass(untargeted, ..., true) -> null");
+        check(Mc26PatchPlan.patchClass(Mc26PatchPlan.CLS_MINECRAFT, null, false, false, true) == null,
+            "patchClass(null bytes, ..., true) -> null");
+
+        // Cache key isolation across all 8 (dedicated, headless, useBootstrapBridge) combinations.
+        Set<String> keys = new HashSet<String>();
+        for (int di = 0; di < flags.length; di++) {
+            for (int hi = 0; hi < flags.length; hi++) {
+                boolean dedicated = flags[di];
+                boolean headlessMode = flags[hi];
+                String k3 = Mc26PatchPlan.cacheKey("X", dedicated, headlessMode);
+                String k4False = Mc26PatchPlan.cacheKey("X", dedicated, headlessMode, false);
+                String k4True = Mc26PatchPlan.cacheKey("X", dedicated, headlessMode, true);
+                check(k3.equals(k4False), "cacheKey 3-arg equals 4-arg(false)");
+                check(keys.add(k4False), "distinct cacheKey false d=" + dedicated + " h=" + headlessMode);
+                check(keys.add(k4True), "distinct cacheKey true d=" + dedicated + " h=" + headlessMode);
+                check(!Mc26PatchPlan.cacheKey("b=1|X", dedicated, headlessMode, false).equals(k4True),
+                    "cacheKey resists pipe prefix collision");
+                check(!Mc26PatchPlan.cacheKey("X|b=1", dedicated, headlessMode, false).equals(k4True),
+                    "cacheKey resists pipe suffix collision");
+            }
+        }
+
+        // Exercise null, default no-op, forwarding, RuntimeException, and VirtualMachineError on ALL 54 delegates.
+        MarrowBridge.Bridge26 prevBridge = MarrowBridge.bridge26;
+        MarrowBridge.ErrorSink prevSink = MarrowBridge.errorSink;
+        final List<String> recordedErrors = new ArrayList<String>();
+        final List<Throwable> recordedThrowables = new ArrayList<Throwable>();
+        MarrowBridge.ErrorSink sink = new MarrowBridge.ErrorSink() {
+            @Override
+            public void onHookError(String hook, Throwable error) {
+                recordedErrors.add(hook);
+                recordedThrowables.add(error);
+            }
+        };
+        try {
+            MarrowBridge.errorSink = sink;
+            MarrowBridge.resetErrorsForTest();
+
+            // (a) bridge26 == null: safe default returns, zero errors.
+            MarrowBridge.setBridge26(null);
+            for (String sig : planSigs) {
+                Method bm = bridgeStaticBySig.get(sig);
+                Object res = bm.invoke(null, zeroArgsFor(bm));
+                checkDefaultBridge26Return(bm, res, "null bridge26 " + sig);
+            }
+            checkEq(0L, MarrowBridge.errorCount(), "null bridge26 records zero errors");
+
+            // (b) default no-op Bridge26 implementation: safe default returns, zero errors.
+            MarrowBridge.setBridge26(new MarrowBridge.Bridge26() {});
+            for (String sig : planSigs) {
+                Method bm = bridgeStaticBySig.get(sig);
+                Object res = bm.invoke(null, sentinelArgsFor(bm, 1));
+                checkDefaultBridge26Return(bm, res, "default Bridge26 " + sig);
+            }
+            checkEq(0L, MarrowBridge.errorCount(), "default Bridge26 records zero errors");
+
+            // (c) recording Bridge26: every call forwards exact arguments and returns sentinel value.
+            final Map<String, Object[]> calls = new HashMap<String, Object[]>();
+            final Object sentinelObj = new Object();
+            MarrowBridge.Bridge26 recorder = (MarrowBridge.Bridge26) Proxy.newProxyInstance(
+                MarrowBridge.Bridge26.class.getClassLoader(),
+                new Class<?>[] { MarrowBridge.Bridge26.class },
+                new InvocationHandler() {
+                    @Override
+                    public Object invoke(Object proxy, Method method, Object[] args) {
+                        calls.put(method.getName() + jvmMethodDescriptor(method),
+                            args != null ? args.clone() : new Object[0]);
+                        Class<?> rt = method.getReturnType();
+                        if (rt == boolean.class) {
+                            return Boolean.TRUE;
+                        }
+                        if (rt == float.class) {
+                            return Float.valueOf(92.5f);
+                        }
+                        if (rt == Object.class) {
+                            return sentinelObj;
+                        }
+                        return null;
+                    }
+                }
+            );
+            MarrowBridge.setBridge26(recorder);
+            int idx = 10;
+            for (String sig : planSigs) {
+                Method bm = bridgeStaticBySig.get(sig);
+                Object[] sent = sentinelArgsFor(bm, idx++);
+                Object res = bm.invoke(null, sent);
+                Object[] got = calls.get(sig);
+                check(got != null && Arrays.equals(sent, got), "Bridge26 forwards exact args for " + sig);
+                Class<?> rt = bm.getReturnType();
+                if (rt == boolean.class) {
+                    check(Boolean.TRUE.equals(res), "Bridge26 forwards boolean return for " + sig);
+                } else if (rt == float.class) {
+                    check(Float.valueOf(92.5f).equals(res), "Bridge26 forwards float return for " + sig);
+                } else if (rt == Object.class) {
+                    check(res == sentinelObj, "Bridge26 forwards Object return for " + sig);
+                }
+            }
+            checkEq(planSigs.size(), calls.size(), "all 54 Bridge26 methods invoked");
+            checkEq(0L, MarrowBridge.errorCount(), "forwarding Bridge26 records zero errors");
+
+            // (d) RuntimeException: reported to errorSink, swallowed, default value returned.
+            recordedErrors.clear();
+            recordedThrowables.clear();
+            MarrowBridge.resetErrorsForTest();
+            final RuntimeException boom = new RuntimeException("synthetic bridge26 failure");
+            MarrowBridge.Bridge26 throwingRt = (MarrowBridge.Bridge26) Proxy.newProxyInstance(
+                MarrowBridge.Bridge26.class.getClassLoader(),
+                new Class<?>[] { MarrowBridge.Bridge26.class },
+                new InvocationHandler() {
+                    @Override
+                    public Object invoke(Object proxy, Method method, Object[] args) {
+                        throw boom;
+                    }
+                }
+            );
+            MarrowBridge.setBridge26(throwingRt);
+            for (String sig : planSigs) {
+                Method bm = bridgeStaticBySig.get(sig);
+                int before = recordedErrors.size();
+                Object res = bm.invoke(null, zeroArgsFor(bm));
+                checkDefaultBridge26Return(bm, res, "throwing RuntimeException " + sig);
+                check(recordedErrors.size() == before + 1
+                    && bm.getName().equals(recordedErrors.get(before))
+                    && recordedThrowables.get(before) == boom,
+                    "RuntimeException reported to errorSink for " + sig);
+            }
+            checkEq(planSigs.size(), MarrowBridge.errorCount(), "all 54 RuntimeExceptions counted");
+
+            // (e) VirtualMachineError: reported to errorSink AND rethrown verbatim.
+            recordedErrors.clear();
+            recordedThrowables.clear();
+            MarrowBridge.resetErrorsForTest();
+            final InternalError vmErr = new InternalError("synthetic vm failure");
+            MarrowBridge.Bridge26 throwingVm = (MarrowBridge.Bridge26) Proxy.newProxyInstance(
+                MarrowBridge.Bridge26.class.getClassLoader(),
+                new Class<?>[] { MarrowBridge.Bridge26.class },
+                new InvocationHandler() {
+                    @Override
+                    public Object invoke(Object proxy, Method method, Object[] args) {
+                        throw vmErr;
+                    }
+                }
+            );
+            MarrowBridge.setBridge26(throwingVm);
+            for (String sig : planSigs) {
+                Method bm = bridgeStaticBySig.get(sig);
+                int before = recordedErrors.size();
+                Throwable caught = null;
+                try {
+                    bm.invoke(null, zeroArgsFor(bm));
+                } catch (InvocationTargetException ite) {
+                    caught = ite.getCause();
+                }
+                check(caught == vmErr, "VirtualMachineError rethrown for " + sig);
+                check(recordedErrors.size() == before + 1
+                    && bm.getName().equals(recordedErrors.get(before))
+                    && recordedThrowables.get(before) == vmErr,
+                    "VirtualMachineError reported to errorSink before rethrow for " + sig);
+            }
+
+            // (f) Isolated bootstrap-only ClassLoader: direct adapter fails with NoClassDefFoundError,
+            //     while bootstrap-bridge patched bytecode executes and fires Bridge26.onRegisterContentHook.
+            byte[] rawRegistries = buildMinimalBuiltInRegistriesClass();
+            byte[] directPatched = Mc26PatchPlan.patchClass(
+                Mc26PatchPlan.CLS_BUILT_IN_REGISTRIES, rawRegistries, false, false, false);
+            byte[] bridgePatched = Mc26PatchPlan.patchClass(
+                Mc26PatchPlan.CLS_BUILT_IN_REGISTRIES, rawRegistries, false, false, true);
+            check(directPatched != null && bridgePatched != null, "synthetic BuiltInRegistries patched in both modes");
+            if (directPatched != null && bridgePatched != null) {
+                Set<String> directRefs = readConstantPoolMethodRefs(directPatched);
+                Set<String> bridgeRefs = readConstantPoolMethodRefs(bridgePatched);
+                check(directRefs.contains(Mc26PatchPlan.ADAPTER_OWNER + ".onRegisterContentHook()V"),
+                    "direct patch emits MinecraftAdapter26.onRegisterContentHook");
+                check(!hasMethodRefOwner(directRefs, Mc26PatchPlan.BRIDGE_OWNER),
+                    "direct patch omits MarrowBridge");
+                check(bridgeRefs.contains(Mc26PatchPlan.BRIDGE_OWNER + ".onRegisterContentHook()V"),
+                    "bridge patch emits MarrowBridge.onRegisterContentHook");
+                check(!hasMethodRefOwner(bridgeRefs, Mc26PatchPlan.ADAPTER_OWNER),
+                    "bridge patch omits MinecraftAdapter26");
+
+                final AtomicInteger bootstrapCalls = new AtomicInteger();
+                MarrowBridge.setBridge26(new MarrowBridge.Bridge26() {
+                    @Override
+                    public void onRegisterContentHook() {
+                        bootstrapCalls.incrementAndGet();
+                    }
+                });
+                Class<?> isolatedBridgeCls = defineInIsolatedBootstrapLoader(
+                    "net.minecraft.core.registries.BuiltInRegistries", bridgePatched);
+                isolatedBridgeCls.getMethod("bootStrap").invoke(null);
+                checkEq(1, bootstrapCalls.get(),
+                    "isolated loader executes bridge-patched BuiltInRegistries.bootStrap");
+
+                Class<?> isolatedDirectCls = defineInIsolatedBootstrapLoader(
+                    "net.minecraft.core.registries.BuiltInRegistries", directPatched);
+                Throwable directErr = null;
+                try {
+                    isolatedDirectCls.getMethod("bootStrap").invoke(null);
+                } catch (InvocationTargetException ite) {
+                    directErr = ite.getCause();
+                }
+                check(directErr instanceof NoClassDefFoundError,
+                    "isolated loader rejects direct-patched BuiltInRegistries with NoClassDefFoundError (got "
+                        + directErr + ")");
+            }
+
+            // (g) Synthetic Window in headless + bootstrap bridge mode: keeps GLFW hint, routes onFocus to bridge.
+            byte[] rawWindow = buildMinimalWindowClass();
+            byte[] winPatched = Mc26PatchPlan.patchClass(
+                Mc26PatchPlan.CLS_WINDOW, rawWindow, false, true, true);
+            check(winPatched != null, "synthetic Window patched in headless bridge mode");
+            if (winPatched != null) {
+                Set<String> winRefs = readConstantPoolMethodRefs(winPatched);
+                check(winRefs.contains(Mc26PatchPlan.GLFW_CLASS + ".glfwWindowHint(II)V"),
+                    "headless bridge Window patch retains GLFW.glfwWindowHint");
+                check(winRefs.contains(Mc26PatchPlan.BRIDGE_OWNER + ".onWindowFocus(Ljava/lang/Object;JZ)V"),
+                    "headless bridge Window patch routes onWindowFocus to MarrowBridge");
+                check(!hasMethodRefOwner(winRefs, Mc26PatchPlan.ADAPTER_OWNER),
+                    "headless bridge Window patch omits MinecraftAdapter26");
+            }
+        } finally {
+            MarrowBridge.setBridge26(prevBridge);
+            MarrowBridge.errorSink = prevSink;
+            MarrowBridge.resetErrorsForTest();
+        }
+    }
+
+    private static boolean sameHookExceptOwner(MethodHook a, MethodHook b) {
+        return eqObj(a.methodName, b.methodName)
+            && eqObj(a.methodDesc, b.methodDesc)
+            && a.point == b.point
+            && eqObj(a.matchOwner, b.matchOwner)
+            && eqObj(a.matchName, b.matchName)
+            && eqObj(a.matchDesc, b.matchDesc)
+            && a.hasPrevSipush == b.hasPrevSipush
+            && a.prevSipush == b.prevSipush
+            && a.vetoReturnTrue == b.vetoReturnTrue
+            && eqObj(a.targetName, b.targetName)
+            && eqObj(a.targetDesc, b.targetDesc)
+            && a.args.length == b.args.length;
+    }
+
+    private static boolean eqObj(Object a, Object b) {
+        return a == null ? b == null : a.equals(b);
+    }
+
+    private static String jvmMethodDescriptor(Method m) {
+        StringBuilder sb = new StringBuilder();
+        sb.append('(');
+        Class<?>[] pt = m.getParameterTypes();
+        for (int i = 0; i < pt.length; i++) {
+            appendTypeDesc(sb, pt[i]);
+        }
+        sb.append(')');
+        appendTypeDesc(sb, m.getReturnType());
+        return sb.toString();
+    }
+
+    private static void appendTypeDesc(StringBuilder sb, Class<?> c) {
+        if (c == void.class) { sb.append('V'); return; }
+        if (c == boolean.class) { sb.append('Z'); return; }
+        if (c == byte.class) { sb.append('B'); return; }
+        if (c == char.class) { sb.append('C'); return; }
+        if (c == short.class) { sb.append('S'); return; }
+        if (c == int.class) { sb.append('I'); return; }
+        if (c == long.class) { sb.append('J'); return; }
+        if (c == float.class) { sb.append('F'); return; }
+        if (c == double.class) { sb.append('D'); return; }
+        if (c.isArray()) { sb.append('['); appendTypeDesc(sb, c.getComponentType()); return; }
+        sb.append('L').append(c.getName().replace('.', '/')).append(';');
+    }
+
+    private static Object[] zeroArgsFor(Method m) {
+        Class<?>[] pt = m.getParameterTypes();
+        Object[] out = new Object[pt.length];
+        for (int i = 0; i < pt.length; i++) {
+            Class<?> c = pt[i];
+            if (c == boolean.class) { out[i] = Boolean.FALSE; }
+            else if (c == int.class) { out[i] = Integer.valueOf(0); }
+            else if (c == long.class) { out[i] = Long.valueOf(0L); }
+            else if (c == float.class) { out[i] = Float.valueOf(0.0f); }
+            else if (c == double.class) { out[i] = Double.valueOf(0.0d); }
+        }
+        return out;
+    }
+
+    private static Object[] sentinelArgsFor(Method m, int seed) {
+        Class<?>[] pt = m.getParameterTypes();
+        Object[] out = new Object[pt.length];
+        for (int i = 0; i < pt.length; i++) {
+            Class<?> c = pt[i];
+            int v = seed * 31 + i + 1;
+            if (c == boolean.class) { out[i] = Boolean.valueOf((v & 1) != 0); }
+            else if (c == int.class) { out[i] = Integer.valueOf(v); }
+            else if (c == long.class) { out[i] = Long.valueOf(v * 100000L + 7L); }
+            else if (c == float.class) { out[i] = Float.valueOf(v + 0.25f); }
+            else if (c == double.class) { out[i] = Double.valueOf(v + 0.5d); }
+            else { out[i] = "arg-" + v; }
+        }
+        return out;
+    }
+
+    private static void checkDefaultBridge26Return(Method m, Object res, String label) {
+        Class<?> rt = m.getReturnType();
+        if (rt == void.class) {
+            check(res == null, label + " returns void/null");
+        } else if (rt == boolean.class) {
+            check(Boolean.FALSE.equals(res), label + " returns false");
+        } else if (rt == float.class) {
+            check(Float.valueOf(70.0f).equals(res), label + " returns 70.0f (got " + res + ")");
+        } else {
+            check(res == null, label + " returns null");
+        }
+    }
+
+    private static Class<?> defineInIsolatedBootstrapLoader(String binaryName, final byte[] bytes) {
+        final ClassLoader bridgeLoader = MarrowBridge.class.getClassLoader();
+        ClassLoader isolated = new ClassLoader(null) {
+            @Override
+            protected Class<?> findClass(String name) throws ClassNotFoundException {
+                if (name.startsWith("com.marrow.bridge.")) {
+                    return bridgeLoader != null
+                        ? bridgeLoader.loadClass(name)
+                        : Class.forName(name, false, null);
+                }
+                throw new ClassNotFoundException("Isolated loader blocks: " + name);
+            }
+
+            Class<?> defineTarget(String targetName, byte[] code) {
+                return defineClass(targetName, code, 0, code.length);
+            }
+        };
+        try {
+            Method def = isolated.getClass().getDeclaredMethod("defineTarget", String.class, byte[].class);
+            def.setAccessible(true);
+            return (Class<?>) def.invoke(isolated, binaryName, bytes);
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError("Failed to define isolated class " + binaryName, e);
+        }
+    }
+
+    private static byte[] buildMinimalBuiltInRegistriesClass() throws IOException {
+        MiniClassWriter cw = new MiniClassWriter(Mc26PatchPlan.CLS_BUILT_IN_REGISTRIES);
+        int freezeRef = cw.methodRef(Mc26PatchPlan.CLS_BUILT_IN_REGISTRIES, "freeze", "()V");
+        cw.addMethod(Modifier.PUBLIC | Modifier.STATIC, "freeze", "()V", 0, 0, new byte[] { (byte) 0xB1 });
+        cw.addMethod(Modifier.PUBLIC | Modifier.STATIC, "bootStrap", "()V", 0, 0, new byte[] {
+            (byte) 0xB8, (byte) (freezeRef >>> 8), (byte) freezeRef,
+            (byte) 0xB1
+        });
+        return cw.toByteArray();
+    }
+
+    private static byte[] buildMinimalWindowClass() throws IOException {
+        MiniClassWriter cw = new MiniClassWriter(Mc26PatchPlan.CLS_WINDOW);
+        int glfwCreate = cw.methodRef(
+            Mc26PatchPlan.GLFW_CLASS, "glfwCreateWindow", "(IILjava/lang/CharSequence;JJ)J");
+        cw.addMethod(Modifier.PRIVATE, "createGlfwWindow", Mc26PatchPlan.DESC_WINDOW_CREATE_GLFW, 8, 7, new byte[] {
+            0x1B, // iload_1 (w)
+            0x1C, // iload_2 (h)
+            0x2D, // aload_3 (title)
+            0x09, // lconst_0 (monitor)
+            0x09, // lconst_0 (share)
+            (byte) 0xB8, (byte) (glfwCreate >>> 8), (byte) glfwCreate,
+            (byte) 0xAD // lreturn
+        });
+        cw.addMethod(Modifier.PRIVATE, "onFocus", "(JZ)V", 0, 4, new byte[] { (byte) 0xB1 });
+        return cw.toByteArray();
+    }
+
+    private static final class MiniClassWriter {
+        private final List<byte[]> pool = new ArrayList<byte[]>();
+        private final List<byte[]> methods = new ArrayList<byte[]>();
+        private final Map<String, Integer> utf8Cache = new HashMap<String, Integer>();
+        private final int thisClass;
+        private final int superClass;
+        private final int codeUtf8;
+
+        MiniClassWriter(String internalName) throws IOException {
+            this.thisClass = classRef(internalName);
+            this.superClass = classRef("java/lang/Object");
+            this.codeUtf8 = utf8("Code");
+        }
+
+        private int addEntry(byte[] entry) {
+            pool.add(entry);
+            return pool.size();
+        }
+
+        int utf8(String s) throws IOException {
+            Integer existing = utf8Cache.get(s);
+            if (existing != null) {
+                return existing.intValue();
+            }
+            ByteArrayOutputStream bo = new ByteArrayOutputStream();
+            DataOutputStream out = new DataOutputStream(bo);
+            out.writeByte(1);
+            out.writeUTF(s);
+            int idx = addEntry(bo.toByteArray());
+            utf8Cache.put(s, Integer.valueOf(idx));
+            return idx;
+        }
+
+        int classRef(String internalName) throws IOException {
+            int n = utf8(internalName);
+            return addEntry(new byte[] { 7, (byte) (n >>> 8), (byte) n });
+        }
+
+        int methodRef(String owner, String name, String desc) throws IOException {
+            int c = classRef(owner);
+            int ni = utf8(name);
+            int di = utf8(desc);
+            int nat = addEntry(new byte[] { 12, (byte) (ni >>> 8), (byte) ni, (byte) (di >>> 8), (byte) di });
+            return addEntry(new byte[] { 10, (byte) (c >>> 8), (byte) c, (byte) (nat >>> 8), (byte) nat });
+        }
+
+        void addMethod(int flags, String name, String desc, int maxStack, int maxLocals, byte[] code)
+            throws IOException {
+            int ni = utf8(name);
+            int di = utf8(desc);
+            ByteArrayOutputStream bo = new ByteArrayOutputStream();
+            DataOutputStream out = new DataOutputStream(bo);
+            out.writeShort(flags);
+            out.writeShort(ni);
+            out.writeShort(di);
+            out.writeShort(1); // 1 attribute: Code
+            out.writeShort(codeUtf8);
+            out.writeInt(12 + code.length);
+            out.writeShort(maxStack);
+            out.writeShort(maxLocals);
+            out.writeInt(code.length);
+            out.write(code);
+            out.writeShort(0); // exception_table_length
+            out.writeShort(0); // attributes_count
+            methods.add(bo.toByteArray());
+        }
+
+        byte[] toByteArray() throws IOException {
+            ByteArrayOutputStream bo = new ByteArrayOutputStream();
+            DataOutputStream out = new DataOutputStream(bo);
+            out.writeInt(0xCAFEBABE);
+            out.writeShort(0);
+            out.writeShort(52); // Java 8
+            out.writeShort(pool.size() + 1);
+            for (int i = 0; i < pool.size(); i++) {
+                out.write(pool.get(i));
+            }
+            out.writeShort(Modifier.PUBLIC | 0x0020); // ACC_PUBLIC | ACC_SUPER
+            out.writeShort(thisClass);
+            out.writeShort(superClass);
+            out.writeShort(0); // interfaces
+            out.writeShort(0); // fields
+            out.writeShort(methods.size());
+            for (int i = 0; i < methods.size(); i++) {
+                out.write(methods.get(i));
+            }
+            out.writeShort(0); // attributes
+            return bo.toByteArray();
+        }
+    }
+
+    private static boolean hasMethodRefOwner(Set<String> refs, String owner) {
+        String prefix = owner + ".";
+        for (String r : refs) {
+            if (r.startsWith(prefix)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static Set<String> readConstantPoolMethodRefs(byte[] bytes) throws IOException {
+        DataInputStream in = new DataInputStream(new ByteArrayInputStream(bytes));
+        int magic = in.readInt();
+        if (magic != 0xCAFEBABE) {
+            throw new IOException("bad class magic: 0x" + Integer.toHexString(magic));
+        }
+        in.readUnsignedShort(); // minor
+        in.readUnsignedShort(); // major
+        int cpCount = in.readUnsignedShort();
+        String[] utf8 = new String[cpCount];
+        int[] clsName = new int[cpCount];
+        int[] natName = new int[cpCount];
+        int[] natDesc = new int[cpCount];
+        int[] mrCls = new int[cpCount];
+        int[] mrNat = new int[cpCount];
+        boolean[] isMr = new boolean[cpCount];
+        for (int i = 1; i < cpCount; i++) {
+            int tag = in.readUnsignedByte();
+            switch (tag) {
+                case 1:
+                    utf8[i] = in.readUTF();
+                    break;
+                case 7:
+                    clsName[i] = in.readUnsignedShort();
+                    break;
+                case 10:
+                    isMr[i] = true;
+                    mrCls[i] = in.readUnsignedShort();
+                    mrNat[i] = in.readUnsignedShort();
+                    break;
+                case 12:
+                    natName[i] = in.readUnsignedShort();
+                    natDesc[i] = in.readUnsignedShort();
+                    break;
+                case 3:
+                case 4:
+                case 9:
+                case 11:
+                case 17:
+                case 18:
+                    in.skipBytes(4);
+                    break;
+                case 5:
+                case 6:
+                    in.skipBytes(8);
+                    i++;
+                    break;
+                case 8:
+                case 16:
+                case 19:
+                case 20:
+                    in.skipBytes(2);
+                    break;
+                case 15:
+                    in.skipBytes(3);
+                    break;
+                default:
+                    throw new IOException("unknown constant pool tag " + tag + " at " + i);
+            }
+        }
+        Set<String> out = new HashSet<String>();
+        for (int i = 1; i < cpCount; i++) {
+            if (isMr[i]) {
+                String owner = utf8[clsName[mrCls[i]]];
+                String name = utf8[natName[mrNat[i]]];
+                String desc = utf8[natDesc[mrNat[i]]];
+                if (owner != null && name != null && desc != null) {
+                    out.add(owner + "." + name + desc);
+                }
+            }
+        }
+        return out;
+    }
     // -------------------------------------------------------------------------
     // 2. Matrix math helpers
     // -------------------------------------------------------------------------
@@ -403,6 +1062,20 @@ public final class MinecraftAdapter26Test {
                     check(errs.isEmpty(), "ClassFile.verify(client, " + owner + ")" + fmtFirstErr(errs));
                     if (errs.isEmpty()) {
                         realClassesVerified++;
+                    }
+                }
+                boolean headless = Mc26PatchPlan.CLS_WINDOW.equals(owner);
+                byte[] bridgePatched = Mc26PatchPlan.patchClass(owner, orig, false, headless, true);
+                check(bridgePatched != null, "bootstrap-bridge patch succeeded for " + owner);
+                if (bridgePatched != null) {
+                    Set<String> refs = readConstantPoolMethodRefs(bridgePatched);
+                    check(!hasMethodRefOwner(refs, Mc26PatchPlan.ADAPTER_OWNER),
+                        "bootstrap-bridge " + owner + " omits MinecraftAdapter26");
+                    check(hasMethodRefOwner(refs, Mc26PatchPlan.BRIDGE_OWNER),
+                        "bootstrap-bridge " + owner + " references MarrowBridge");
+                    if (verifier != null) {
+                        List<VerifyError> bErrs = verifier.verify(bridgePatched);
+                        check(bErrs.isEmpty(), "ClassFile.verify(bridge-client, " + owner + ")" + fmtFirstErr(bErrs));
                     }
                 }
             }

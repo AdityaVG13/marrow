@@ -16,6 +16,7 @@ public final class MarrowBridge {
 
     private static final long MAX_LOGGED_ERRORS = 16L;
     private static final double[] FULL_CUBE = { 0d, 0d, 0d, 16d, 16d, 16d };
+    private static final float DEFAULT_FOV_DEG = 70.0f;
 
     public static volatile long activeHooksMask;
     public static volatile long frameAddr;
@@ -33,6 +34,7 @@ public final class MarrowBridge {
     public static volatile ByteBuffer frameView;
     public static volatile Dispatcher dispatcher;
     public static volatile ExtraDispatcher extraDispatcher;
+    public static volatile Bridge26 bridge26;
     public static volatile Hooks17 hooks17;
     public static volatile ErrorSink errorSink;
 
@@ -154,6 +156,85 @@ public final class MarrowBridge {
         default boolean onScroll(long window, double dx, double dy) {
             return false;
         }
+    }
+
+    /**
+     * Optional callback interface for Minecraft 26.1.2 hook trampolines, allowing patched game
+     * classes loaded by isolated classloaders to invoke the host adapter exclusively through
+     * the bootstrap {@link MarrowBridge} class. Uses {@code java.lang.Object} and primitives
+     * only to preserve {@code java.base}-only linkage. Every method has a safe no-op default.
+     */
+    public interface Bridge26 {
+        default void onMinecraftInit(Object mc) {}
+        default void onClientTickHook(Object mc) {}
+        default void onRunTickHead(Object mc, boolean advanceTime) {}
+        default void onRunTickTail(Object mc, boolean advanceTime) {}
+        default void onRenderFrameHead(Object mc, boolean renderLevel) {}
+        default void onPreFlipFrame(Object mc) {}
+        default void onRenderFrameTail(Object mc, boolean renderLevel) {}
+        default void onResizeDisplay(Object mc) {}
+        default void onMinecraftClose(Object mc) {}
+        default void onSetLevel(Object mc, Object level) {}
+        default boolean onStartUseItem(Object mc) { return false; }
+        default void onLevelRenderTail(
+            Object levelRenderer, Object deltaTracker, Object cameraRenderState, Object modelViewMatrix, Object chunkSectionsToRender
+        ) {}
+        default void onSectionDirty(Object levelRenderer, int sx, int sy, int sz) {}
+        default void onSectionDirtyImmediate(Object levelRenderer, int sx, int sy, int sz, boolean immediate) {}
+        default boolean onTerrainDraw(Object sections, Object group, Object sampler) { return false; }
+        default void onGameRenderLevelHead(Object gameRenderer, Object deltaTracker) {}
+        default void onGameRenderLevelTail(Object gameRenderer, Object deltaTracker) {}
+        default void onExtractCamera(
+            Object gameRenderer, Object deltaTracker, float partialTick, float fovPartialTick
+        ) {}
+        default void onGameRendererResize(Object gameRenderer, int width, int height) {}
+        default float redirectGetFov(Object camera) { return DEFAULT_FOV_DEG; }
+        default void onCameraUpdate(Object camera, Object deltaTracker) {}
+        default void onCameraExtractRenderState(Object camera, Object cameraRenderState, float partialTick) {}
+        default void redirectSetupPerspective(
+            Object projection, float zNear, float zFar, float fov, float width, float height
+        ) {}
+        default void onHudCachePre(Object gui, Object graphics, Object deltaTracker) {}
+        default void onGuiExtractTail(Object gui, Object graphics, Object deltaTracker) {}
+        default boolean onKeyPress(Object handler, long window, int action, Object keyEvent) { return false; }
+        default boolean onCharTyped(Object handler, long window, Object charEvent) { return false; }
+        default void onMouseMove(Object handler, long window, double xpos, double ypos) {}
+        default boolean onMouseButton(Object handler, long window, Object buttonInfo, int action) { return false; }
+        default boolean onMouseScroll(Object handler, long window, double xoffset, double yoffset) { return false; }
+        default void onWindowFocus(Object window, long handle, boolean focused) {}
+        default void onWindowIconify(Object window, long handle, boolean iconified) {}
+        default void onFramebufferResize(Object window, long handle, int width, int height) {}
+        default void onServerLoadLevel(Object server) {}
+        default void onServerTickHook(Object server, Object haveTime) {}
+        default void onSaveEverything(Object server, boolean suppressLog, boolean flush, boolean forced) {}
+        default void onStopServer(Object server) {}
+        default void onServerLevelTick(Object serverLevel, Object haveTime) {}
+        default void onBlockStateChange(Object serverLevel, Object pos, Object oldState, Object newState) {}
+        default void onChunkLoad(Object serverLevel, Object chunk) {}
+        default void onChunkUnload(Object serverLevel, Object chunk) {}
+        default void onLevelSetBlock(Object level, Object pos, Object newState, int flags, int recursionLeft) {}
+        default void onPlayerJoinHook(Object playerList, Object connection, Object serverPlayer, Object cookie) {}
+        default void onPlayerLeaveHook(Object playerList, Object serverPlayer) {}
+        default void onCustomPayload(Object listener, Object packet) {}
+        default Object redirectUseItemOn(
+            Object gameMode, Object player, Object level, Object stack, Object hand, Object hitResult
+        ) {
+            return null;
+        }
+        default void onUseItemOnHead(
+            Object gameMode, Object player, Object level, Object stack, Object hand, Object hitResult
+        ) {}
+        default boolean onDestroyBlockHead(Object gameMode, Object pos) { return false; }
+        default void onDestroyBlockTail(Object gameMode, Object pos) {}
+        default void onRegisterContentHook() {}
+        default void onModelReloadBegin(Object modelManager) {}
+        default void onModelApplyTail(Object modelManager, Object reloadState) {}
+        default void onComputeFogColor(
+            Object fogRenderer, Object camera, float partialTick, Object level, int renderDistanceChunks, float darkenWorldAmount, Object outColor
+        ) {}
+        default void onSetupFog(
+            Object fogRenderer, Object camera, int renderDistanceChunks, Object deltaTracker, float darkenWorldAmount, Object level
+        ) {}
     }
 
     /** Legacy Minecraft 1.7.10 callback interface folded directly into {@link MarrowBridge}. */
@@ -309,6 +390,695 @@ public final class MarrowBridge {
                 throw (VirtualMachineError) t;
             }
             return false;
+        }
+    }
+
+    // Minecraft 26.1.2 bootstrap delegates (Bridge26).
+
+    /** Installs or clears the optional {@link Bridge26} listener for Minecraft 26.1.2 hooks. */
+    public static void setBridge26(Bridge26 listener) {
+        bridge26 = listener;
+    }
+
+    private static void reportBridge26Error(String hook, Throwable t) {
+        reportError(hook, t);
+        if (t instanceof VirtualMachineError) {
+            throw (VirtualMachineError) t;
+        }
+    }
+
+    public static void onMinecraftInit(Object mc) {
+        Bridge26 b = bridge26;
+        if (b == null) {
+            return;
+        }
+        try {
+            b.onMinecraftInit(mc);
+        } catch (Throwable t) {
+            reportBridge26Error("onMinecraftInit", t);
+        }
+    }
+
+    public static void onClientTickHook(Object mc) {
+        Bridge26 b = bridge26;
+        if (b == null) {
+            return;
+        }
+        try {
+            b.onClientTickHook(mc);
+        } catch (Throwable t) {
+            reportBridge26Error("onClientTickHook", t);
+        }
+    }
+
+    public static void onRunTickHead(Object mc, boolean advanceTime) {
+        Bridge26 b = bridge26;
+        if (b == null) {
+            return;
+        }
+        try {
+            b.onRunTickHead(mc, advanceTime);
+        } catch (Throwable t) {
+            reportBridge26Error("onRunTickHead", t);
+        }
+    }
+
+    public static void onRunTickTail(Object mc, boolean advanceTime) {
+        Bridge26 b = bridge26;
+        if (b == null) {
+            return;
+        }
+        try {
+            b.onRunTickTail(mc, advanceTime);
+        } catch (Throwable t) {
+            reportBridge26Error("onRunTickTail", t);
+        }
+    }
+
+    public static void onRenderFrameHead(Object mc, boolean renderLevel) {
+        Bridge26 b = bridge26;
+        if (b == null) {
+            return;
+        }
+        try {
+            b.onRenderFrameHead(mc, renderLevel);
+        } catch (Throwable t) {
+            reportBridge26Error("onRenderFrameHead", t);
+        }
+    }
+
+    public static void onPreFlipFrame(Object mc) {
+        Bridge26 b = bridge26;
+        if (b == null) {
+            return;
+        }
+        try {
+            b.onPreFlipFrame(mc);
+        } catch (Throwable t) {
+            reportBridge26Error("onPreFlipFrame", t);
+        }
+    }
+
+    public static void onRenderFrameTail(Object mc, boolean renderLevel) {
+        Bridge26 b = bridge26;
+        if (b == null) {
+            return;
+        }
+        try {
+            b.onRenderFrameTail(mc, renderLevel);
+        } catch (Throwable t) {
+            reportBridge26Error("onRenderFrameTail", t);
+        }
+    }
+
+    public static void onResizeDisplay(Object mc) {
+        Bridge26 b = bridge26;
+        if (b == null) {
+            return;
+        }
+        try {
+            b.onResizeDisplay(mc);
+        } catch (Throwable t) {
+            reportBridge26Error("onResizeDisplay", t);
+        }
+    }
+
+    public static void onMinecraftClose(Object mc) {
+        Bridge26 b = bridge26;
+        if (b == null) {
+            return;
+        }
+        try {
+            b.onMinecraftClose(mc);
+        } catch (Throwable t) {
+            reportBridge26Error("onMinecraftClose", t);
+        }
+    }
+
+    public static void onSetLevel(Object mc, Object level) {
+        Bridge26 b = bridge26;
+        if (b == null) {
+            return;
+        }
+        try {
+            b.onSetLevel(mc, level);
+        } catch (Throwable t) {
+            reportBridge26Error("onSetLevel", t);
+        }
+    }
+
+    public static boolean onStartUseItem(Object mc) {
+        Bridge26 b = bridge26;
+        if (b == null) {
+            return false;
+        }
+        try {
+            return b.onStartUseItem(mc);
+        } catch (Throwable t) {
+            reportBridge26Error("onStartUseItem", t);
+            return false;
+        }
+    }
+
+    public static void onLevelRenderTail(
+        Object levelRenderer, Object deltaTracker, Object cameraRenderState, Object modelViewMatrix, Object chunkSectionsToRender
+    ) {
+        Bridge26 b = bridge26;
+        if (b == null) {
+            return;
+        }
+        try {
+            b.onLevelRenderTail(
+                levelRenderer, deltaTracker, cameraRenderState, modelViewMatrix, chunkSectionsToRender
+            );
+        } catch (Throwable t) {
+            reportBridge26Error("onLevelRenderTail", t);
+        }
+    }
+
+    public static void onSectionDirty(Object levelRenderer, int sx, int sy, int sz) {
+        Bridge26 b = bridge26;
+        if (b == null) {
+            return;
+        }
+        try {
+            b.onSectionDirty(levelRenderer, sx, sy, sz);
+        } catch (Throwable t) {
+            reportBridge26Error("onSectionDirty", t);
+        }
+    }
+
+    public static void onSectionDirtyImmediate(Object levelRenderer, int sx, int sy, int sz, boolean immediate) {
+        Bridge26 b = bridge26;
+        if (b == null) {
+            return;
+        }
+        try {
+            b.onSectionDirtyImmediate(levelRenderer, sx, sy, sz, immediate);
+        } catch (Throwable t) {
+            reportBridge26Error("onSectionDirtyImmediate", t);
+        }
+    }
+
+    public static boolean onTerrainDraw(Object sections, Object group, Object sampler) {
+        Bridge26 b = bridge26;
+        if (b == null) {
+            return false;
+        }
+        try {
+            return b.onTerrainDraw(sections, group, sampler);
+        } catch (Throwable t) {
+            reportBridge26Error("onTerrainDraw", t);
+            return false;
+        }
+    }
+
+    public static void onGameRenderLevelHead(Object gameRenderer, Object deltaTracker) {
+        Bridge26 b = bridge26;
+        if (b == null) {
+            return;
+        }
+        try {
+            b.onGameRenderLevelHead(gameRenderer, deltaTracker);
+        } catch (Throwable t) {
+            reportBridge26Error("onGameRenderLevelHead", t);
+        }
+    }
+
+    public static void onGameRenderLevelTail(Object gameRenderer, Object deltaTracker) {
+        Bridge26 b = bridge26;
+        if (b == null) {
+            return;
+        }
+        try {
+            b.onGameRenderLevelTail(gameRenderer, deltaTracker);
+        } catch (Throwable t) {
+            reportBridge26Error("onGameRenderLevelTail", t);
+        }
+    }
+
+    public static void onExtractCamera(
+        Object gameRenderer, Object deltaTracker, float partialTick, float fovPartialTick
+    ) {
+        Bridge26 b = bridge26;
+        if (b == null) {
+            return;
+        }
+        try {
+            b.onExtractCamera(gameRenderer, deltaTracker, partialTick, fovPartialTick);
+        } catch (Throwable t) {
+            reportBridge26Error("onExtractCamera", t);
+        }
+    }
+
+    public static void onGameRendererResize(Object gameRenderer, int width, int height) {
+        Bridge26 b = bridge26;
+        if (b == null) {
+            return;
+        }
+        try {
+            b.onGameRendererResize(gameRenderer, width, height);
+        } catch (Throwable t) {
+            reportBridge26Error("onGameRendererResize", t);
+        }
+    }
+
+    public static float redirectGetFov(Object camera) {
+        Bridge26 b = bridge26;
+        if (b == null) {
+            return DEFAULT_FOV_DEG;
+        }
+        try {
+            return b.redirectGetFov(camera);
+        } catch (Throwable t) {
+            reportBridge26Error("redirectGetFov", t);
+            return DEFAULT_FOV_DEG;
+        }
+    }
+
+    public static void onCameraUpdate(Object camera, Object deltaTracker) {
+        Bridge26 b = bridge26;
+        if (b == null) {
+            return;
+        }
+        try {
+            b.onCameraUpdate(camera, deltaTracker);
+        } catch (Throwable t) {
+            reportBridge26Error("onCameraUpdate", t);
+        }
+    }
+
+    public static void onCameraExtractRenderState(Object camera, Object cameraRenderState, float partialTick) {
+        Bridge26 b = bridge26;
+        if (b == null) {
+            return;
+        }
+        try {
+            b.onCameraExtractRenderState(camera, cameraRenderState, partialTick);
+        } catch (Throwable t) {
+            reportBridge26Error("onCameraExtractRenderState", t);
+        }
+    }
+
+    public static void redirectSetupPerspective(
+        Object projection, float zNear, float zFar, float fov, float width, float height
+    ) {
+        Bridge26 b = bridge26;
+        if (b == null) {
+            return;
+        }
+        try {
+            b.redirectSetupPerspective(projection, zNear, zFar, fov, width, height);
+        } catch (Throwable t) {
+            reportBridge26Error("redirectSetupPerspective", t);
+        }
+    }
+
+    public static void onHudCachePre(Object gui, Object graphics, Object deltaTracker) {
+        Bridge26 b = bridge26;
+        if (b == null) {
+            return;
+        }
+        try {
+            b.onHudCachePre(gui, graphics, deltaTracker);
+        } catch (Throwable t) {
+            reportBridge26Error("onHudCachePre", t);
+        }
+    }
+
+    public static void onGuiExtractTail(Object gui, Object graphics, Object deltaTracker) {
+        Bridge26 b = bridge26;
+        if (b == null) {
+            return;
+        }
+        try {
+            b.onGuiExtractTail(gui, graphics, deltaTracker);
+        } catch (Throwable t) {
+            reportBridge26Error("onGuiExtractTail", t);
+        }
+    }
+
+    public static boolean onKeyPress(Object handler, long window, int action, Object keyEvent) {
+        Bridge26 b = bridge26;
+        if (b == null) {
+            return false;
+        }
+        try {
+            return b.onKeyPress(handler, window, action, keyEvent);
+        } catch (Throwable t) {
+            reportBridge26Error("onKeyPress", t);
+            return false;
+        }
+    }
+
+    public static boolean onCharTyped(Object handler, long window, Object charEvent) {
+        Bridge26 b = bridge26;
+        if (b == null) {
+            return false;
+        }
+        try {
+            return b.onCharTyped(handler, window, charEvent);
+        } catch (Throwable t) {
+            reportBridge26Error("onCharTyped", t);
+            return false;
+        }
+    }
+
+    public static void onMouseMove(Object handler, long window, double xpos, double ypos) {
+        Bridge26 b = bridge26;
+        if (b == null) {
+            return;
+        }
+        try {
+            b.onMouseMove(handler, window, xpos, ypos);
+        } catch (Throwable t) {
+            reportBridge26Error("onMouseMove", t);
+        }
+    }
+
+    public static boolean onMouseButton(Object handler, long window, Object buttonInfo, int action) {
+        Bridge26 b = bridge26;
+        if (b == null) {
+            return false;
+        }
+        try {
+            return b.onMouseButton(handler, window, buttonInfo, action);
+        } catch (Throwable t) {
+            reportBridge26Error("onMouseButton", t);
+            return false;
+        }
+    }
+
+    public static boolean onMouseScroll(Object handler, long window, double xoffset, double yoffset) {
+        Bridge26 b = bridge26;
+        if (b == null) {
+            return false;
+        }
+        try {
+            return b.onMouseScroll(handler, window, xoffset, yoffset);
+        } catch (Throwable t) {
+            reportBridge26Error("onMouseScroll", t);
+            return false;
+        }
+    }
+
+    public static void onWindowFocus(Object window, long handle, boolean focused) {
+        Bridge26 b = bridge26;
+        if (b == null) {
+            return;
+        }
+        try {
+            b.onWindowFocus(window, handle, focused);
+        } catch (Throwable t) {
+            reportBridge26Error("onWindowFocus", t);
+        }
+    }
+
+    public static void onWindowIconify(Object window, long handle, boolean iconified) {
+        Bridge26 b = bridge26;
+        if (b == null) {
+            return;
+        }
+        try {
+            b.onWindowIconify(window, handle, iconified);
+        } catch (Throwable t) {
+            reportBridge26Error("onWindowIconify", t);
+        }
+    }
+
+    public static void onFramebufferResize(Object window, long handle, int width, int height) {
+        Bridge26 b = bridge26;
+        if (b == null) {
+            return;
+        }
+        try {
+            b.onFramebufferResize(window, handle, width, height);
+        } catch (Throwable t) {
+            reportBridge26Error("onFramebufferResize", t);
+        }
+    }
+
+    public static void onServerLoadLevel(Object server) {
+        Bridge26 b = bridge26;
+        if (b == null) {
+            return;
+        }
+        try {
+            b.onServerLoadLevel(server);
+        } catch (Throwable t) {
+            reportBridge26Error("onServerLoadLevel", t);
+        }
+    }
+
+    public static void onServerTickHook(Object server, Object haveTime) {
+        Bridge26 b = bridge26;
+        if (b == null) {
+            return;
+        }
+        try {
+            b.onServerTickHook(server, haveTime);
+        } catch (Throwable t) {
+            reportBridge26Error("onServerTickHook", t);
+        }
+    }
+
+    public static void onSaveEverything(Object server, boolean suppressLog, boolean flush, boolean forced) {
+        Bridge26 b = bridge26;
+        if (b == null) {
+            return;
+        }
+        try {
+            b.onSaveEverything(server, suppressLog, flush, forced);
+        } catch (Throwable t) {
+            reportBridge26Error("onSaveEverything", t);
+        }
+    }
+
+    public static void onStopServer(Object server) {
+        Bridge26 b = bridge26;
+        if (b == null) {
+            return;
+        }
+        try {
+            b.onStopServer(server);
+        } catch (Throwable t) {
+            reportBridge26Error("onStopServer", t);
+        }
+    }
+
+    public static void onServerLevelTick(Object serverLevel, Object haveTime) {
+        Bridge26 b = bridge26;
+        if (b == null) {
+            return;
+        }
+        try {
+            b.onServerLevelTick(serverLevel, haveTime);
+        } catch (Throwable t) {
+            reportBridge26Error("onServerLevelTick", t);
+        }
+    }
+
+    public static void onBlockStateChange(Object serverLevel, Object pos, Object oldState, Object newState) {
+        Bridge26 b = bridge26;
+        if (b == null) {
+            return;
+        }
+        try {
+            b.onBlockStateChange(serverLevel, pos, oldState, newState);
+        } catch (Throwable t) {
+            reportBridge26Error("onBlockStateChange", t);
+        }
+    }
+
+    public static void onChunkLoad(Object serverLevel, Object chunk) {
+        Bridge26 b = bridge26;
+        if (b == null) {
+            return;
+        }
+        try {
+            b.onChunkLoad(serverLevel, chunk);
+        } catch (Throwable t) {
+            reportBridge26Error("onChunkLoad", t);
+        }
+    }
+
+    public static void onChunkUnload(Object serverLevel, Object chunk) {
+        Bridge26 b = bridge26;
+        if (b == null) {
+            return;
+        }
+        try {
+            b.onChunkUnload(serverLevel, chunk);
+        } catch (Throwable t) {
+            reportBridge26Error("onChunkUnload", t);
+        }
+    }
+
+    public static void onLevelSetBlock(Object level, Object pos, Object newState, int flags, int recursionLeft) {
+        Bridge26 b = bridge26;
+        if (b == null) {
+            return;
+        }
+        try {
+            b.onLevelSetBlock(level, pos, newState, flags, recursionLeft);
+        } catch (Throwable t) {
+            reportBridge26Error("onLevelSetBlock", t);
+        }
+    }
+
+    public static void onPlayerJoinHook(Object playerList, Object connection, Object serverPlayer, Object cookie) {
+        Bridge26 b = bridge26;
+        if (b == null) {
+            return;
+        }
+        try {
+            b.onPlayerJoinHook(playerList, connection, serverPlayer, cookie);
+        } catch (Throwable t) {
+            reportBridge26Error("onPlayerJoinHook", t);
+        }
+    }
+
+    public static void onPlayerLeaveHook(Object playerList, Object serverPlayer) {
+        Bridge26 b = bridge26;
+        if (b == null) {
+            return;
+        }
+        try {
+            b.onPlayerLeaveHook(playerList, serverPlayer);
+        } catch (Throwable t) {
+            reportBridge26Error("onPlayerLeaveHook", t);
+        }
+    }
+
+    public static void onCustomPayload(Object listener, Object packet) {
+        Bridge26 b = bridge26;
+        if (b == null) {
+            return;
+        }
+        try {
+            b.onCustomPayload(listener, packet);
+        } catch (Throwable t) {
+            reportBridge26Error("onCustomPayload", t);
+        }
+    }
+
+    public static Object redirectUseItemOn(
+        Object gameMode, Object player, Object level, Object stack, Object hand, Object hitResult
+    ) {
+        Bridge26 b = bridge26;
+        if (b == null) {
+            return null;
+        }
+        try {
+            return b.redirectUseItemOn(gameMode, player, level, stack, hand, hitResult);
+        } catch (Throwable t) {
+            reportBridge26Error("redirectUseItemOn", t);
+            return null;
+        }
+    }
+
+    public static void onUseItemOnHead(
+        Object gameMode, Object player, Object level, Object stack, Object hand, Object hitResult
+    ) {
+        Bridge26 b = bridge26;
+        if (b == null) {
+            return;
+        }
+        try {
+            b.onUseItemOnHead(gameMode, player, level, stack, hand, hitResult);
+        } catch (Throwable t) {
+            reportBridge26Error("onUseItemOnHead", t);
+        }
+    }
+
+    public static boolean onDestroyBlockHead(Object gameMode, Object pos) {
+        Bridge26 b = bridge26;
+        if (b == null) {
+            return false;
+        }
+        try {
+            return b.onDestroyBlockHead(gameMode, pos);
+        } catch (Throwable t) {
+            reportBridge26Error("onDestroyBlockHead", t);
+            return false;
+        }
+    }
+
+    public static void onDestroyBlockTail(Object gameMode, Object pos) {
+        Bridge26 b = bridge26;
+        if (b == null) {
+            return;
+        }
+        try {
+            b.onDestroyBlockTail(gameMode, pos);
+        } catch (Throwable t) {
+            reportBridge26Error("onDestroyBlockTail", t);
+        }
+    }
+
+    public static void onRegisterContentHook() {
+        Bridge26 b = bridge26;
+        if (b == null) {
+            return;
+        }
+        try {
+            b.onRegisterContentHook();
+        } catch (Throwable t) {
+            reportBridge26Error("onRegisterContentHook", t);
+        }
+    }
+
+    public static void onModelReloadBegin(Object modelManager) {
+        Bridge26 b = bridge26;
+        if (b == null) {
+            return;
+        }
+        try {
+            b.onModelReloadBegin(modelManager);
+        } catch (Throwable t) {
+            reportBridge26Error("onModelReloadBegin", t);
+        }
+    }
+
+    public static void onModelApplyTail(Object modelManager, Object reloadState) {
+        Bridge26 b = bridge26;
+        if (b == null) {
+            return;
+        }
+        try {
+            b.onModelApplyTail(modelManager, reloadState);
+        } catch (Throwable t) {
+            reportBridge26Error("onModelApplyTail", t);
+        }
+    }
+
+    public static void onComputeFogColor(
+        Object fogRenderer, Object camera, float partialTick, Object level, int renderDistanceChunks, float darkenWorldAmount, Object outColor
+    ) {
+        Bridge26 b = bridge26;
+        if (b == null) {
+            return;
+        }
+        try {
+            b.onComputeFogColor(
+                fogRenderer, camera, partialTick, level, renderDistanceChunks, darkenWorldAmount, outColor
+            );
+        } catch (Throwable t) {
+            reportBridge26Error("onComputeFogColor", t);
+        }
+    }
+
+    public static void onSetupFog(
+        Object fogRenderer, Object camera, int renderDistanceChunks, Object deltaTracker, float darkenWorldAmount, Object level
+    ) {
+        Bridge26 b = bridge26;
+        if (b == null) {
+            return;
+        }
+        try {
+            b.onSetupFog(fogRenderer, camera, renderDistanceChunks, deltaTracker, darkenWorldAmount, level);
+        } catch (Throwable t) {
+            reportBridge26Error("onSetupFog", t);
         }
     }
 
