@@ -1,10 +1,10 @@
 namespace bloodstream
 
-// Bloodstream - Marrow's flagship Tier A fullscreen post-process mod (Minecraft
-// 1.7.10, 1.21.1, and 26.1.2) with standalone host hooks, Off plus 30
-// instant-swap built-in 28-float LDR grading presets (zero shader recompilation,
-// zero-alloc UBO packing), hairline sweep transitions with 120 ms hover-dwell
-// preview, and the unified right-docked `B` drawer (`Packs` · `Knobs` · `FX` · `Mods`).
+// Bloodstream - Marrow's Tier A fullscreen post-process mod (Minecraft 1.7.10,
+// 1.21.1, and 26.1.2). Pure Tier-3 shader-host state, presets, config codec,
+// byte-slice pack loader, and `ShaderPassRuntime` live in `packages/engine/gpu`.
+// This package retains the `marrow.Host` adapters, right-docked `B` drawer UI,
+// filesystem shaderpack scanning, and standalone SDK v2 `.bmod` entrypoints.
 
 /// Width of the right-docked `B` drawer in logical GUI pixels (`184` at `1x`, `368` at `2x`).
 pub const DRAWER_WIDTH: f32 = 184.0f32
@@ -15,951 +15,35 @@ pub const HOVER_DWELL_SEC: f32 = 0.120f32
 /// Maximum number of pack rows rendered simultaneously in the `Packs` tab.
 pub const VISIBLE_PACK_ROWS: i32 = 14i32
 
-/// Offset added to a zero-based external `.zip` shaderpack index by `bs_active_pack_effective`
-/// so active external packs report a distinct non-zero positive `u32` above built-in presets.
-pub const BS_ZIP_PACK_ID_BASE: u32 = 1000u32
-
-/// Configuration key hiding the drawer and HUD overlay when Minecraft `hideGui` (`F1`)
-/// is active (`"1"` / `"true"` / `"on"` / `"yes"`, ASCII case-insensitive, trimmed).
-pub const HUD_HIDDEN_CFG_KEY: str = "hud.hidden"
+/// Offset added to a zero-based external `.zip` shaderpack index by `bs_active_pack_effective`.
+pub const BS_ZIP_PACK_ID_BASE: u32 = gpu.BS_ZIP_PACK_ID_BASE
 
 /// Transition mode: instant 1-frame snap with no sweep.
-pub const TRANS_INSTANT: u8 = 0u8
+pub const TRANS_INSTANT: u8 = gpu.TRANS_INSTANT
 /// Transition mode: crisp vertical left-to-right hairline wipe.
-pub const TRANS_WIPE: u8 = 1u8
+pub const TRANS_WIPE: u8 = gpu.TRANS_WIPE
 /// Transition mode: 14-degree architectural diagonal hairline wipe.
-pub const TRANS_DIAGONAL: u8 = 2u8
+pub const TRANS_DIAGONAL: u8 = gpu.TRANS_DIAGONAL
 /// Transition mode: expanding circular iris hairline from screen center.
-pub const TRANS_IRIS: u8 = 3u8
+pub const TRANS_IRIS: u8 = gpu.TRANS_IRIS
 /// Transition mode: twin vertical curtains opening outward from center.
-pub const TRANS_CURTAIN: u8 = 4u8
+pub const TRANS_CURTAIN: u8 = gpu.TRANS_CURTAIN
 /// Transition mode: smooth linear-space crossfade with no seam.
-pub const TRANS_FADE: u8 = 5u8
+pub const TRANS_FADE: u8 = gpu.TRANS_FADE
+
+/// Serialized byte length of the little-endian `QUERY_SHADER_STATE` wire payload (`124`).
+pub const BS_SHADER_STATE_WIRE_BYTES: u64 = gpu.BS_SHADER_STATE_WIRE_BYTES
+/// Dense stage-program table length (`27`).
+pub const BS_SHADER_STAGE_TABLE_LEN: u64 = gpu.BS_SHADER_STAGE_TABLE_LEN
+/// `QUERY_SHADER_STATE` byte `1` (`flags`) bit 3: active pack suppresses vanilla clouds.
+pub const BS_SHADER_FLAG_SUPPRESS_CLOUDS: u8 = gpu.BS_SHADER_FLAG_SUPPRESS_CLOUDS
 
 priv const DRAWER_MARGIN: f32 = 10.0f32
 priv const DRAWER_BOTTOM_MARGIN: f32 = 28.0f32
 priv const HEADER_H: f32 = 38.0f32
 priv const TAB_H: f32 = 28.0f32
 priv const PAD: f32 = 12.0f32
-priv const DEFAULT_VIEW_W: f32 = 1280.0f32
-priv const DEFAULT_VIEW_H: f32 = 720.0f32
-priv const NO_FRAME: u64 = 0xFFFFFFFFFFFFFFFFu64
-priv const BS_AS_SCAN_THROTTLE_NS: u64 = 2_000_000_000u64
-priv const BS_AS_SCAN_THROTTLE_SEC: f32 = 2.0f32
-priv const BS_AS_SCAN_MAX_ENTRIES: u64 = 128u64
-priv const BS_AS_DIR_MAX_DEPTH: u32 = 16u32
-priv const BS_AS_DIR_MAX_FILES: u64 = 4096u64
 priv const BS_AS_ROW_HEADER_BUILTINS: u32 = 0xFFFF_FFFEu32
-priv const BS_AS_MAX_PENDING_LOGS: u64 = 64u64
-priv const BS_AS_LOG_INFO: u8 = 0u8
-priv const BS_AS_LOG_WARN: u8 = 1u8
-priv const BS_AS_LOG_ERROR: u8 = 2u8
-
-/// Active tab displayed inside Bloodstream's right-docked `B` drawer.
-@derive(Copy, Eq)
-pub enum DrawerTab {
-    /// Filterable catalog of Off plus 30 built-in LDR grading presets with 120 ms hover-dwell preview.
-    Packs
-    /// Six multiplicative grading and atmosphere sliders plus `Reset`.
-    Knobs
-    /// Feature toggles, hover sweep toggle, and transition style/speed controls.
-    Fx
-    /// Loaded-mod summary and empty state when no separate inspector is embedded.
-    Mods
-}
-
-/// Complete client-side runtime, shader-program, UBO, and `B` drawer state.
-pub struct BloodstreamState {
-    /// Currently rendered shader preset index (`0..30`, may differ during hover preview).
-    pub active_pack: u32
-    /// Last user-committed shader preset index persisted to `marrow.bcfg`.
-    pub committed_pack: u32
-    /// Preset index currently beneath the cursor, or `-1` when none is hovered.
-    pub hover_pack: i32
-    /// Accumulated cursor dwell seconds over `hover_pack`.
-    pub hover_dwell_sec: f32
-    /// Whether the right-docked `B` drawer is currently visible.
-    pub drawer_open: bool
-    /// Currently selected `B` drawer tab.
-    pub tab: DrawerTab
-    /// Current filter query in the `Packs` tab search input.
-    pub search: str
-    /// Index of the first visible matching pack row in the scrollable list.
-    pub scroll_offset: i32
-    /// User exposure multiplier (`0.25..3.0`, default `1.0`).
-    pub exposure_mul: f32
-    /// User bloom intensity multiplier (`0.0..3.0`, default `1.0`).
-    pub bloom_mul: f32
-    /// User saturation multiplier (`0.0..2.5`, default `1.0`).
-    pub sat_mul: f32
-    /// User fog density multiplier (`0.0..3.0`, default `1.0`).
-    pub fog_mul: f32
-    /// User cloud density multiplier (`0.0..2.5`, default `1.0`).
-    pub clouds_mul: f32
-    /// User ambient occlusion strength multiplier (`0.0..2.5`, default `1.0`).
-    pub ao_mul: f32
-    /// Enables the 6-level Karis Kawase bloom chain when `true`.
-    pub fx_bloom: bool
-    /// Enables analytical sky FBM clouds when `true`.
-    pub fx_clouds: bool
-    /// Enables radial screen-space sun shafts / godrays when `true`.
-    pub fx_godrays: bool
-    /// Enables subtle display-space edge vignette when `true`.
-    pub fx_vignette: bool
-    /// Active transition style (`0..5`, default `1` = Wipe).
-    pub transition_mode: u8
-    /// Active transition duration in milliseconds (`150..900`, default `420`).
-    pub transition_ms: f32
-    /// Enables 120 ms hover-dwell live sweep previews in the `Packs` tab.
-    pub hover_preview: bool
-    /// Timing and mode state for the active hairline sweep transition.
-    pub transition: gpu.TransitionState
-    /// Compiled OpenGL program handle for `FSH_COMPOSITE` (`0` if uncompiled).
-    pub prog_composite: u32
-    /// Compiled OpenGL program handle for `FSH_BLOOM_DOWN` (`0` if uncompiled).
-    pub prog_bloom_down: u32
-    /// Compiled OpenGL program handle for `FSH_BLOOM_UP` (`0` if uncompiled).
-    pub prog_bloom_up: u32
-    /// Compiled OpenGL program handle for `FSH_FINAL` (`0` if uncompiled).
-    pub prog_final: u32
-    /// Compiled OpenGL program handle for `FSH_TRANSITION` (`0` if uncompiled).
-    pub prog_trans: u32
-    /// `true` once all five Tier A OpenGL shader programs have compiled cleanly.
-    pub programs_ready: bool
-    /// Pre-allocated `1,792`-byte `std140` `BloodUbo` staging buffer (zero-alloc packing).
-    pub ubo_buf: [u8; 1792]
-    /// `true` when persistent settings have changed since the last config flush.
-    pub dirty_config: bool
-    /// `true` when the host reports `wire.HOST_FLAG_SPLASH_DONE` (splash overlay dismissed).
-    pub splash_done: bool
-    /// Discovered OptiFine/Iris `.zip` shaderpacks compiled alongside the 30 built-in presets.
-    pub zip_packs: Vec<ZipPackMeta>
-    /// Index into `zip_packs` for the currently active `.zip` shaderpack, or `.None`.
-    pub active_zip_pack: Option<u32>
-    /// Index into `zip_packs` for the last user-committed `.zip` shaderpack, or `.None`.
-    pub committed_zip_pack: Option<u32>
-    /// Most recent external `.zip` shaderpack load, upgrade, or GPU compile error (empty when clean).
-    pub last_pack_error: str
-    /// Target OpenGL Core GLSL version for external `.zip` shaderpacks (`330` default, `410` macOS Core).
-    pub zip_target_version: u16
-    /// Active profile and user option overrides for the external `.zip` shaderpack.
-    pub zip_options: ShaderPackOptions
-    /// `true` when `zip_options` or `zip_target_version` changed and requires recompiling the active `.zip` pack.
-    pub pending_zip_recompile: bool
-    /// Deferred `.zip` pack slug restored from `bloodstream.bcfg` before the host registers archives.
-    pub pending_zip_pack_id: str
-    /// Active GPU runtime for the currently loaded external `.zip` shaderpack.
-    pub pass_rt: PassGraphRuntime
-    priv active_compiled_pack: Option<CompiledZipPack>
-    priv prev_pack: u32
-    priv trans_progress: f32
-    priv pending_gpu_retarget: bool
-    priv prev_to_pack: u32
-    priv last_hover_preview: i32
-    priv last_stepped_frame: u64
-    priv trans_needs_capture: bool
-    priv trans_capture_pack: u32
-    priv has_valid_trans_prev: bool
-    priv last_trans_w: i32
-    priv last_trans_h: i32
-    priv last_host_zip_cfg: str
-    priv last_host_zip_prof_cfg: str
-    priv last_host_gbuffers_cfg: u8
-    priv last_host_pack_cfg: i32
-    priv pending_gbuffer_sync: bool
-    priv last_failed_zip_hash: u64
-    priv has_failed_zip_hash: bool
-    priv pending_host_zip_error_clear: bool
-    priv zip_activation_count: u64
-    priv did_boot_scan: bool
-    priv has_scanned_once: bool
-    priv pending_shaderpacks_scan: bool
-    priv cached_game_dir: str
-    priv last_scan_time_ns: u64
-    priv last_scan_elapsed_sec: f32
-    priv failed_scan_keys: Vec<str>
-    priv pending_logs: Vec<(u8, str)>
-    priv last_logged_pack: u32
-    priv last_logged_zip_id: str
-    priv last_logged_error: str
-    priv last_logged_active_zip_key: str
-    priv pending_msfu_bytes: [u8; 992]
-    priv has_pending_msfu: bool
-    priv cached_old_lighting_disabled: bool
-    priv cached_separate_ao: bool
-    priv gpu_lighting_gate_handle: u64
-    priv gpu_old_lighting_disabled: bool
-    priv gpu_separate_ao: bool
-    priv host_old_lighting_disabled: bool
-    priv host_separate_ao: bool
-}
-
-/// Creates a fresh `BloodstreamState` initialized to preset `0` (`Off`),
-/// unit knob multipliers, all FX enabled, Wipe (`420 ms`) transitions, and a closed drawer.
-pub fn BloodstreamState.new() -> BloodstreamState {
-    BloodstreamState {
-        active_pack: 0u32,
-        committed_pack: 0u32,
-        hover_pack: -1i32,
-        hover_dwell_sec: 0.0f32,
-        drawer_open: false,
-        tab: DrawerTab.Packs,
-        search: "",
-        scroll_offset: 0i32,
-        exposure_mul: 1.0f32,
-        bloom_mul: 1.0f32,
-        sat_mul: 1.0f32,
-        fog_mul: 1.0f32,
-        clouds_mul: 1.0f32,
-        ao_mul: 1.0f32,
-        fx_bloom: true,
-        fx_clouds: true,
-        fx_godrays: true,
-        fx_vignette: true,
-        transition_mode: TRANS_WIPE,
-        transition_ms: 420.0f32,
-        hover_preview: true,
-        transition: gpu.TransitionState.new(),
-        prog_composite: 0u32,
-        prog_bloom_down: 0u32,
-        prog_bloom_up: 0u32,
-        prog_final: 0u32,
-        prog_trans: 0u32,
-        programs_ready: false,
-        ubo_buf: [0u8; 1792],
-        dirty_config: false,
-        splash_done: false,
-        zip_packs: Vec.new<ZipPackMeta>(),
-        active_zip_pack: .None,
-        committed_zip_pack: .None,
-        last_pack_error: "",
-        zip_target_version: CORE_GLSL_DEFAULT_VERSION,
-        zip_options: ShaderPackOptions.new(),
-        pending_zip_recompile: false,
-        pending_zip_pack_id: "",
-        pass_rt: PassGraphRuntime.new(),
-        active_compiled_pack: .None,
-        prev_pack: 0u32,
-        trans_progress: 1.0f32,
-        pending_gpu_retarget: false,
-        prev_to_pack: 0u32,
-        last_hover_preview: -1i32,
-        last_stepped_frame: NO_FRAME,
-        trans_needs_capture: false,
-        trans_capture_pack: 0u32,
-        has_valid_trans_prev: false,
-        last_trans_w: 0i32,
-        last_trans_h: 0i32,
-        last_host_zip_cfg: "",
-        last_host_zip_prof_cfg: "",
-        last_host_gbuffers_cfg: 0u8,
-        last_host_pack_cfg: -1i32,
-        pending_gbuffer_sync: false,
-        last_failed_zip_hash: 0u64,
-        has_failed_zip_hash: false,
-        pending_host_zip_error_clear: false,
-        zip_activation_count: 0u64,
-        did_boot_scan: false,
-        has_scanned_once: false,
-        pending_shaderpacks_scan: false,
-        cached_game_dir: "",
-        last_scan_time_ns: 0u64,
-        last_scan_elapsed_sec: 0.0f32,
-        failed_scan_keys: Vec.new<str>(),
-        pending_logs: Vec.new<(u8, str)>(),
-        last_logged_pack: 0u32,
-        last_logged_zip_id: "",
-        last_logged_error: "",
-        last_logged_active_zip_key: "",
-        pending_msfu_bytes: [0u8; 992],
-        has_pending_msfu: false,
-        cached_old_lighting_disabled: false,
-        cached_separate_ao: false,
-        gpu_lighting_gate_handle: 0u64,
-        gpu_old_lighting_disabled: false,
-        gpu_separate_ao: false,
-        host_old_lighting_disabled: false,
-        host_separate_ao: false,
-    }
-}
-
-priv fn next_transition_mode(mode: u8) -> u8 {
-    if mode >= TRANS_FADE { TRANS_INSTANT } else { mode + 1u8 }
-}
-
-/// Returns the human-readable label for transition mode `mode` (`0..5`).
-pub fn transition_mode_name(mode: u8) -> str {
-    match mode {
-        0u8 => "Instant",
-        1u8 => "Wipe",
-        2u8 => "Diagonal",
-        3u8 => "Iris",
-        4u8 => "Curtain",
-        5u8 => "Fade",
-        _ => "Wipe",
-    }
-}
-
-/// Returns the effective active shaderpack index for runtime telemetry:
-/// `BS_ZIP_PACK_ID_BASE + idx` (`1000 + idx`, saturating at `u32.MAX`) when external
-/// `.zip` pack `idx` is active, `st.active_pack` when a built-in LDR preset is active,
-/// and `0` when Off. Performs zero heap allocations.
-pub fn bs_active_pack_effective(st: BloodstreamState) -> u32 {
-    if st.active_zip_pack is .Some(zidx) && zidx.to_u64() < st.zip_packs.len() {
-        if zidx > 0xFFFF_FFFFu32 - BS_ZIP_PACK_ID_BASE {
-            0xFFFF_FFFFu32
-        } else {
-            BS_ZIP_PACK_ID_BASE + zidx
-        }
-    } else if st.active_pack > 0u32 {
-        st.active_pack
-    } else {
-        0u32
-    }
-}
-
-/// Switches the active shader preset in pure logic without touching OpenGL handles.
-/// Zero heap allocations; safe to call from `on_hud` and `SimHost` tests.
-pub fn select_pack_logical(mut st: BloodstreamState, idx: u32, commit: bool, instant: bool) {
-    let target: u32 = clamp_pack_idx(idx)
-    if commit {
-        if st.committed_pack != target || st.committed_zip_pack.is_some() {
-            st.dirty_config = true
-        }
-        st.committed_pack = target
-        st.committed_zip_pack = .None
-        if !st.pending_zip_pack_id.is_empty() {
-            st.pending_zip_pack_id = ""
-        }
-        st.pending_zip_recompile = false
-        st.pending_gbuffer_sync = false
-        pr_clear_geometry_exports(mut st.pass_rt)
-        st.last_failed_zip_hash = 0u64
-        st.has_failed_zip_hash = false
-        st.pending_host_zip_error_clear = false
-    }
-    st.active_zip_pack = .None
-    bs_clear_lighting_flags(mut st)
-    if target > 0u32 && !st.last_pack_error.is_empty() {
-        st.last_pack_error = ""
-    }
-    if target == st.active_pack {
-        return
-    }
-    let prev: u32 = st.active_pack
-    st.prev_pack = prev
-    st.active_pack = target
-    let mode: u32 = if instant { 0u32 } else { st.transition_mode.to_u32() }
-    let dur: f32 = clamp_transition_ms(pr_sanitize_finite_f32(st.transition_ms, 420.0f32)) / 1000.0f32
-    let was_active: bool = st.transition.active
-    if was_active && mode != 0u32 && dur > 0.0f32 {
-        st.prev_to_pack = st.transition.to_pack
-        st.pending_gpu_retarget = true
-    } else {
-        st.pending_gpu_retarget = false
-    }
-    gpu.start_transition(mut st.transition, prev, target, dur, mode)
-    if !st.transition.active {
-        st.trans_needs_capture = false
-    } else if !was_active {
-        // gpu.run_tier_a_composite skips trans_prev updates while idle, so arm a
-        // one-shot capture of the outgoing preset (0 -> N, N -> M, or N -> 0).
-        st.trans_needs_capture = true
-        st.trans_capture_pack = prev
-    }
-    st.trans_progress = if st.transition.active { 0.0f32 } else { 1.0f32 }
-}
-
-/// Switches the active shader preset and seamlessly retargets any in-flight GPU
-/// transition sweep via `gpu.retarget_transition`. Marks `dirty_config` when `commit`
-/// changes `committed_pack`.
-pub fn select_pack(
-    mut st: BloodstreamState,
-    mut g: gpu.GpuPipeline,
-    idx: u32,
-    commit: bool,
-    instant: bool,
-) {
-    let target: u32 = clamp_pack_idx(idx)
-    if commit {
-        if st.committed_pack != target || st.committed_zip_pack.is_some() {
-            st.dirty_config = true
-        }
-        st.committed_pack = target
-        st.committed_zip_pack = .None
-        if !st.pending_zip_pack_id.is_empty() {
-            st.pending_zip_pack_id = ""
-        }
-        st.pending_zip_recompile = false
-        st.pending_gbuffer_sync = false
-        pr_clear_geometry_exports(mut st.pass_rt)
-        st.last_failed_zip_hash = 0u64
-        st.has_failed_zip_hash = false
-        st.pending_host_zip_error_clear = false
-    }
-    st.active_zip_pack = .None
-    bs_clear_lighting_flags(mut st)
-    if target > 0u32 && !st.last_pack_error.is_empty() {
-        st.last_pack_error = ""
-    }
-    if target == st.active_pack {
-        return
-    }
-    let prev: u32 = st.active_pack
-    st.prev_pack = prev
-    st.active_pack = target
-    let mode: u32 = if instant { 0u32 } else { st.transition_mode.to_u32() }
-    let dur: f32 = clamp_transition_ms(pr_sanitize_finite_f32(st.transition_ms, 420.0f32)) / 1000.0f32
-    let was_active: bool = st.transition.active
-    st.pending_gpu_retarget = false
-    if was_active {
-        gpu.retarget_transition(mut st.transition, mut g, target, dur, mode)
-        if !st.transition.active {
-            st.trans_needs_capture = false
-        }
-    } else {
-        gpu.start_transition(mut st.transition, prev, target, dur, mode)
-        if st.transition.active {
-            // gpu.run_tier_a_composite skips trans_prev updates while idle, so arm a
-            // one-shot capture of the outgoing preset (0 -> N, N -> M, or N -> 0).
-            st.trans_needs_capture = true
-            st.trans_capture_pack = prev
-        } else {
-            st.trans_needs_capture = false
-        }
-    }
-    st.trans_progress = if st.transition.active { 0.0f32 } else { 1.0f32 }
-}
-
-/// Sets a named floating-point knob (`"exposure"`, `"bloom"`, `"saturation"`, `"fog"`,
-/// `"clouds"`, `"ao"`, `"transition_ms"`, `"transition_mode"`), clamping `val` into its
-/// valid range and marking `dirty_config = true`. Returns `false` for unknown keys or
-/// non-finite values.
-pub fn set_knob(mut st: BloodstreamState, name: str, val: f32) -> bool {
-    if !std.f32.is_finite(val) {
-        return false
-    }
-    if name == "exposure" {
-        st.exposure_mul = clamp_exposure(val)
-    } else if name == "bloom" {
-        st.bloom_mul = clamp_bloom(val)
-    } else if name == "saturation" {
-        st.sat_mul = clamp_sat(val)
-    } else if name == "fog" {
-        st.fog_mul = clamp_fog(val)
-    } else if name == "clouds" {
-        st.clouds_mul = clamp_clouds(val)
-    } else if name == "ao" {
-        st.ao_mul = clamp_ao(val)
-    } else if name == "transition_ms" {
-        st.transition_ms = clamp_transition_ms(val)
-    } else if name == "transition_mode" {
-        let clamped: f32 = math.clamp_f32(val, 0.0f32, 5.0f32)
-        st.transition_mode = std.f32.floor(clamped + 0.5f32).to_u8()
-    } else {
-        return false
-    }
-    st.dirty_config = true
-    true
-}
-
-priv fn put_vec4(mut buf: [u8], off: u64, x: f32, y: f32, z: f32, w: f32) {
-    wire.put_f32_le(mut buf, off, pr_sanitize_finite_f32(x, 0.0f32))
-    wire.put_f32_le(mut buf, off + 4u64, pr_sanitize_finite_f32(y, 0.0f32))
-    wire.put_f32_le(mut buf, off + 8u64, pr_sanitize_finite_f32(z, 0.0f32))
-    wire.put_f32_le(mut buf, off + 12u64, pr_sanitize_finite_f32(w, 0.0f32))
-}
-
-priv fn mat4_nonzero(src: [u8], off: u64) -> bool {
-    let i: u64 = 0u64
-    while i < 64u64 {
-        if src[off + i] != 0u8 {
-            return true
-        }
-        i += 1u64
-    }
-    false
-}
-
-priv fn mat4_is_finite(src: [u8], off: u64) -> bool {
-    let i: u64 = 0u64
-    while i < 64u64 {
-        if !std.f32.is_finite(wire.get_f32_le(src, off + i)) {
-            return false
-        }
-        i += 4u64
-    }
-    true
-}
-
-priv fn copy_mat4_if_nonzero(src: [u8], src_off: u64, mut dst: [u8], dst_off: u64) {
-    if mat4_nonzero(src, src_off) && mat4_is_finite(src, src_off) {
-        let i: u64 = 0u64
-        while i < 64u64 {
-            dst[dst_off + i] = src[src_off + i]
-            i += 1u64
-        }
-    }
-}
-
-priv fn copy_ubo_mat4_or_identity(src: [u8], src_off: u64, mut dst: [u8], dst_off: u64) -> bool {
-    if mat4_is_finite(src, src_off) {
-        let i: u64 = 0u64
-        while i < 64u64 {
-            dst[dst_off + i] = src[src_off + i]
-            i += 1u64
-        }
-        true
-    } else {
-        math.m4_write_le(math.m4_identity(), mut dst, dst_off)
-        false
-    }
-}
-
-priv fn mat3_energy(buf: [u8], off: u64) -> f32 {
-    let sum: f32 = 0.0f32
-    let col: u64 = 0u64
-    while col < 3u64 {
-        let row: u64 = 0u64
-        while row < 3u64 {
-            let v: f32 = wire.get_f32_le(buf, off + (col * 4u64 + row) * 4u64)
-            if std.f32.is_finite(v) {
-                sum += std.f32.abs(v)
-            }
-            row += 1u64
-        }
-        col += 1u64
-    }
-    sum
-}
-
-priv fn mat4_is_perspective(buf: [u8], off: u64) -> bool {
-    let p0: f32 = wire.get_f32_le(buf, off)
-    let p5: f32 = wire.get_f32_le(buf, off + 20u64)
-    let p11: f32 = wire.get_f32_le(buf, off + 44u64)
-    std.f32.is_finite(p0) && std.f32.is_finite(p5) && std.f32.is_finite(p11)
-        && std.f32.abs(p0) > 1.0e-4f32
-        && std.f32.abs(p5) > 1.0e-4f32
-        && std.f32.abs(p11) > 1.0e-4f32
-}
-
-// Matches Minecraft's DimensionType.timeOfDay celestial curve:
-// 0 ticks = sunrise (+12.4 deg East), 6000 = noon (0 rad, zenith),
-// 12000 = sunset (+12.4 deg West), 12250 = golden dusk (+8.5 deg West),
-// 12786 = horizon crossing, 18000 = midnight (pi rad, nadir).
-priv fn mc_sun_angle_rad(time01: f32) -> f32 {
-    let shifted: f32 = time01 - 0.25f32
-    let d: f32 = shifted - std.f32.floor(shifted)
-    let e: f32 = 0.5f32 - std.f32.cos(d * math.PI) * 0.5f32
-    ((d * 2.0f32 + e) / 3.0f32) * math.TAU
-}
-
-/// Populates `st.ubo_buf` (`1,792` bytes, `std140` `BloodUbo`) at exact `wire.UBO_*`
-/// offsets from `frame_bytes` (`HostFrame`) and the active `PackParams` multiplied by
-/// user knob overrides. Performs zero heap allocations.
-pub fn pack_ubo(mut st: BloodstreamState, frame_bytes: [u8]) {
-    let flen: u64 = frame_bytes.len()
-    let ubo_mv_invalid: bool = false
-    let ubo_mv_inv_invalid: bool = false
-    let ubo_proj_invalid: bool = false
-    let ubo_proj_inv_invalid: bool = false
-    if flen >= wire.UBO_OFFSET + wire.UBO_BYTES {
-        // Validate each 64-byte matrix as a single unit so one NaN/Inf never leaves a singular matrix.
-        ubo_mv_invalid = !copy_ubo_mat4_or_identity(frame_bytes, wire.UBO_OFFSET + wire.UBO_GBUFFER_MV, mut st.ubo_buf, wire.UBO_GBUFFER_MV)
-        ubo_mv_inv_invalid = !copy_ubo_mat4_or_identity(frame_bytes, wire.UBO_OFFSET + wire.UBO_GBUFFER_MV_INV, mut st.ubo_buf, wire.UBO_GBUFFER_MV_INV)
-        ubo_proj_invalid = !copy_ubo_mat4_or_identity(frame_bytes, wire.UBO_OFFSET + wire.UBO_GBUFFER_PROJ, mut st.ubo_buf, wire.UBO_GBUFFER_PROJ)
-        ubo_proj_inv_invalid = !copy_ubo_mat4_or_identity(frame_bytes, wire.UBO_OFFSET + wire.UBO_GBUFFER_PROJ_INV, mut st.ubo_buf, wire.UBO_GBUFFER_PROJ_INV)
-        let _: bool = copy_ubo_mat4_or_identity(frame_bytes, wire.UBO_OFFSET + wire.UBO_SHADOW_MV, mut st.ubo_buf, wire.UBO_SHADOW_MV)
-        let _: bool = copy_ubo_mat4_or_identity(frame_bytes, wire.UBO_OFFSET + wire.UBO_SHADOW_PROJ, mut st.ubo_buf, wire.UBO_SHADOW_PROJ)
-        let ubo_sm_invalid: bool = !copy_ubo_mat4_or_identity(frame_bytes, wire.UBO_OFFSET + wire.UBO_SHADOW_MATRIX, mut st.ubo_buf, wire.UBO_SHADOW_MATRIX)
-        let ubo_sm_inv_invalid: bool = !copy_ubo_mat4_or_identity(frame_bytes, wire.UBO_OFFSET + wire.UBO_SHADOW_MATRIX_INV, mut st.ubo_buf, wire.UBO_SHADOW_MATRIX_INV)
-        if ubo_sm_invalid {
-            math.m4_write_le(math.m4_identity(), mut st.ubo_buf, wire.UBO_SHADOW_MATRIX_INV)
-        } else if ubo_sm_inv_invalid && mat4_nonzero(st.ubo_buf, wire.UBO_SHADOW_MATRIX) {
-            let sm_m: math.M4 = math.m4_read_le(st.ubo_buf, wire.UBO_SHADOW_MATRIX)
-            math.m4_write_le(pr_sanitize_m4(math.m4_invert(sm_m)), mut st.ubo_buf, wire.UBO_SHADOW_MATRIX_INV)
-        }
-        let i: u64 = wire.UBO_CAMERA_POS
-        while i < wire.UBO_BYTES {
-            let v: f32 = wire.get_f32_le(frame_bytes, wire.UBO_OFFSET + i)
-            wire.put_f32_le(mut st.ubo_buf, i, if std.f32.is_finite(v) { v } else { 0.0f32 })
-            i += 4u64
-        }
-    } else {
-        let i: u64 = 0u64
-        while i < wire.UBO_BYTES {
-            st.ubo_buf[i] = 0u8
-            i += 1u64
-        }
-    }
-
-    if flen >= wire.HF_HOST_FLAGS + 4u64 {
-        let flags: u32 = wire.get_u32_le(frame_bytes, wire.HF_HOST_FLAGS)
-        st.splash_done = (flags & wire.HOST_FLAG_SPLASH_DONE) != 0u32
-    }
-
-    // HostFrame orders matrices (MV, PROJ, MV_INV, PROJ_INV); BloodUbo orders (MV, MV_INV, PROJ, PROJ_INV).
-    let hf_mv_set: bool = false
-    let hf_mv_inv_set: bool = false
-    let hf_proj_set: bool = false
-    let hf_proj_inv_set: bool = false
-    if flen >= wire.HF_GBUFFER_PROJ_INV + 64u64 {
-        hf_mv_set = mat4_nonzero(frame_bytes, wire.HF_GBUFFER_MV) && mat4_is_finite(frame_bytes, wire.HF_GBUFFER_MV)
-        hf_mv_inv_set = hf_mv_set && mat4_nonzero(frame_bytes, wire.HF_GBUFFER_MV_INV) && mat4_is_finite(frame_bytes, wire.HF_GBUFFER_MV_INV)
-        hf_proj_set = mat4_nonzero(frame_bytes, wire.HF_GBUFFER_PROJ) && mat4_is_finite(frame_bytes, wire.HF_GBUFFER_PROJ)
-        hf_proj_inv_set = hf_proj_set && mat4_nonzero(frame_bytes, wire.HF_GBUFFER_PROJ_INV) && mat4_is_finite(frame_bytes, wire.HF_GBUFFER_PROJ_INV)
-        if hf_mv_set {
-            copy_mat4_if_nonzero(frame_bytes, wire.HF_GBUFFER_MV, mut st.ubo_buf, wire.UBO_GBUFFER_MV)
-        }
-        if hf_mv_inv_set {
-            copy_mat4_if_nonzero(frame_bytes, wire.HF_GBUFFER_MV_INV, mut st.ubo_buf, wire.UBO_GBUFFER_MV_INV)
-        }
-        if hf_proj_set {
-            copy_mat4_if_nonzero(frame_bytes, wire.HF_GBUFFER_PROJ, mut st.ubo_buf, wire.UBO_GBUFFER_PROJ)
-        }
-        if hf_proj_inv_set {
-            copy_mat4_if_nonzero(frame_bytes, wire.HF_GBUFFER_PROJ_INV, mut st.ubo_buf, wire.UBO_GBUFFER_PROJ_INV)
-        }
-    }
-
-    // Compute inverse view and perspective matrices when only forward matrices were supplied
-    // or when a raw UBO matrix was sanitized to identity.
-    let has_mv: bool = mat3_energy(st.ubo_buf, wire.UBO_GBUFFER_MV) > 0.5f32
-    let need_mv_inv: bool = ((hf_mv_set || ubo_mv_invalid || ubo_mv_inv_invalid) && !hf_mv_inv_set)
-        || !mat4_nonzero(st.ubo_buf, wire.UBO_GBUFFER_MV_INV)
-    if ubo_mv_invalid && !hf_mv_set {
-        math.m4_write_le(math.m4_identity(), mut st.ubo_buf, wire.UBO_GBUFFER_MV_INV)
-    } else if (has_mv && need_mv_inv)
-        || (hf_mv_set && !hf_mv_inv_set)
-        || (ubo_mv_inv_invalid && !hf_mv_inv_set && mat4_nonzero(st.ubo_buf, wire.UBO_GBUFFER_MV))
-    {
-        let mv_m: math.M4 = math.m4_read_le(st.ubo_buf, wire.UBO_GBUFFER_MV)
-        math.m4_write_le(pr_sanitize_m4(math.m4_invert(mv_m)), mut st.ubo_buf, wire.UBO_GBUFFER_MV_INV)
-    }
-    let has_proj: bool = mat4_is_perspective(st.ubo_buf, wire.UBO_GBUFFER_PROJ)
-    let need_proj_inv: bool = ((hf_proj_set || ubo_proj_invalid || ubo_proj_inv_invalid) && !hf_proj_inv_set)
-        || !mat4_nonzero(st.ubo_buf, wire.UBO_GBUFFER_PROJ_INV)
-    if ubo_proj_invalid && !hf_proj_set {
-        math.m4_write_le(math.m4_identity(), mut st.ubo_buf, wire.UBO_GBUFFER_PROJ_INV)
-    } else if (has_proj && need_proj_inv)
-        || (hf_proj_set && !hf_proj_inv_set)
-        || (ubo_proj_inv_invalid && !hf_proj_inv_set && mat4_nonzero(st.ubo_buf, wire.UBO_GBUFFER_PROJ))
-    {
-        let proj_m: math.M4 = math.m4_read_le(st.ubo_buf, wire.UBO_GBUFFER_PROJ)
-        math.m4_write_le(pr_sanitize_m4(math.m4_invert(proj_m)), mut st.ubo_buf, wire.UBO_GBUFFER_PROJ_INV)
-    }
-
-    let fb_w: f32 = if flen >= wire.HF_FB_WIDTH + 4u64 {
-        let w: i32 = wire.get_i32_le(frame_bytes, wire.HF_FB_WIDTH)
-        if w > 0i32 { w.to_f32() } else { DEFAULT_VIEW_W }
-    } else {
-        DEFAULT_VIEW_W
-    }
-    let fb_h: f32 = if flen >= wire.HF_FB_HEIGHT + 4u64 {
-        let h: i32 = wire.get_i32_le(frame_bytes, wire.HF_FB_HEIGHT)
-        if h > 0i32 { h.to_f32() } else { DEFAULT_VIEW_H }
-    } else {
-        DEFAULT_VIEW_H
-    }
-    let dt_sec: f32 = if flen >= wire.HF_DT_SEC + 4u64 {
-        let d: f32 = wire.get_f32_le(frame_bytes, wire.HF_DT_SEC)
-        if std.f32.is_finite(d) && d > 0.0f32 { d } else { 1.0f32 / 60.0f32 }
-    } else {
-        1.0f32 / 60.0f32
-    }
-    let frame_idx: u64 = if flen >= wire.HF_FRAME_INDEX + 8u64 {
-        wire.get_u64_le(frame_bytes, wire.HF_FRAME_INDEX)
-    } else {
-        0u64
-    }
-    let clock_mode: u32 = if flen >= wire.HF_CLOCK_MODE + 4u64 {
-        wire.get_u32_le(frame_bytes, wire.HF_CLOCK_MODE)
-    } else {
-        0u32
-    }
-    let time_ns: u64 = if clock_mode == 1u32 && flen >= wire.HF_VIRTUAL_TIME_NS + 8u64 {
-        wire.get_u64_le(frame_bytes, wire.HF_VIRTUAL_TIME_NS)
-    } else if flen >= wire.HF_WALL_TIME_NS + 8u64 {
-        wire.get_u64_le(frame_bytes, wire.HF_WALL_TIME_NS)
-    } else {
-        0u64
-    }
-    let time_sec: f32 = ((time_ns % 86_400_000_000_000u64).to_f64() * 1.0e-9f64).to_f32()
-
-    let cam_x: f32 = if flen >= wire.HF_CAM_POS + 24u64 { pr_sanitize_f64_to_f32(wire.get_f64_le(frame_bytes, wire.HF_CAM_POS), 0.0f32) } else { 0.0f32 }
-    let cam_y: f32 = if flen >= wire.HF_CAM_POS + 24u64 { pr_sanitize_f64_to_f32(wire.get_f64_le(frame_bytes, wire.HF_CAM_POS + 8u64), 64.0f32) } else { 64.0f32 }
-    let cam_z: f32 = if flen >= wire.HF_CAM_POS + 24u64 { pr_sanitize_f64_to_f32(wire.get_f64_le(frame_bytes, wire.HF_CAM_POS + 16u64), 0.0f32) } else { 0.0f32 }
-    let pcam_x: f32 = if flen >= wire.HF_PREV_CAM_POS + 24u64 { pr_sanitize_f64_to_f32(wire.get_f64_le(frame_bytes, wire.HF_PREV_CAM_POS), cam_x) } else { cam_x }
-    let pcam_y: f32 = if flen >= wire.HF_PREV_CAM_POS + 24u64 { pr_sanitize_f64_to_f32(wire.get_f64_le(frame_bytes, wire.HF_PREV_CAM_POS + 8u64), cam_y) } else { cam_y }
-    let pcam_z: f32 = if flen >= wire.HF_PREV_CAM_POS + 24u64 { pr_sanitize_f64_to_f32(wire.get_f64_le(frame_bytes, wire.HF_PREV_CAM_POS + 16u64), cam_z) } else { cam_z }
-
-    let world_ticks: i64 = if flen >= wire.HF_WORLD_TIME_TICKS + 8u64 { wire.get_i64_le(frame_bytes, wire.HF_WORLD_TIME_TICKS) } else { 6000i64 }
-    let day_rem: i64 = ((world_ticks % 24000i64) + 24000i64) % 24000i64
-    let time01: f32 = day_rem.to_f32() / 24000.0f32
-    let rain: f32 = if flen >= wire.HF_RAIN_STRENGTH + 4u64 { math.clamp01(wire.get_f32_le(frame_bytes, wire.HF_RAIN_STRENGTH)) } else { 0.0f32 }
-    let thunder: f32 = if flen >= wire.HF_THUNDER_STRENGTH + 4u64 { math.clamp01(wire.get_f32_le(frame_bytes, wire.HF_THUNDER_STRENGTH)) } else { 0.0f32 }
-    let dim_id: f32 = if flen >= wire.HF_DIMENSION_ID + 4u64 { wire.get_i32_le(frame_bytes, wire.HF_DIMENSION_ID).to_f32() } else { 0.0f32 }
-    let eye_water: f32 = if flen >= wire.HF_EYE_IN_WATER + 4u64 && wire.get_u32_le(frame_bytes, wire.HF_EYE_IN_WATER) != 0u32 { 1.0f32 } else { 0.0f32 }
-    let night_vis: f32 = if flen >= wire.HF_NIGHT_VISION + 4u64 { math.clamp01(wire.get_f32_le(frame_bytes, wire.HF_NIGHT_VISION)) } else { 0.0f32 }
-    let held_light: f32 = if flen >= wire.HF_HELD_LIGHT + 4u64 { math.clamp01(wire.get_f32_le(frame_bytes, wire.HF_HELD_LIGHT)) } else { 0.0f32 }
-
-    // Treat exact 0.0 as unset because the JVM host adapter leaves HF_SUN_ANGLE_RAD
-    // zeroed; at true noon (6000 ticks), mc_sun_angle_rad(0.25) also yields 0.0.
-    let sun_angle: f32 = if flen >= wire.HF_SUN_ANGLE_RAD + 4u64 {
-        let a: f32 = wire.get_f32_le(frame_bytes, wire.HF_SUN_ANGLE_RAD)
-        if std.f32.is_finite(a) && std.f32.abs(a) > 1.0e-5f32 { a } else { mc_sun_angle_rad(time01) }
-    } else {
-        mc_sun_angle_rad(time01)
-    }
-    // Vanilla sun travels East (+X) -> Zenith (+Y) -> West (-X) with zero Z tilt.
-    let sx_raw: f32 = -std.f32.sin(sun_angle)
-    let sy_raw: f32 = std.f32.cos(sun_angle)
-    let sz_raw: f32 = 0.0f32
-    let slen: f32 = std.f32.sqrt(sx_raw * sx_raw + sy_raw * sy_raw + sz_raw * sz_raw)
-    let inv_slen: f32 = if slen > 1.0e-5f32 { 1.0f32 / slen } else { 1.0f32 }
-    let sx: f32 = sx_raw * inv_slen
-    let sy: f32 = sy_raw * inv_slen
-    let sz: f32 = sz_raw * inv_slen
-    let is_day: f32 = math.smoothstep(-0.14f32, 0.28f32, sy)
-
-    // Derive near/far clip planes from gbufferProjection when valid.
-    let near_p: f32 = 0.05f32
-    let far_p: f32 = 384.0f32
-    let p10: f32 = wire.get_f32_le(st.ubo_buf, wire.UBO_GBUFFER_PROJ + 40u64)
-    let p14: f32 = wire.get_f32_le(st.ubo_buf, wire.UBO_GBUFFER_PROJ + 56u64)
-    if has_proj && std.f32.is_finite(p10) && std.f32.is_finite(p14) && std.f32.abs(p10 - 1.0f32) > 1.0e-5f32 && std.f32.abs(p10 + 1.0f32) > 1.0e-5f32 {
-        let cand_n: f32 = p14 / (p10 - 1.0f32)
-        let cand_f: f32 = p14 / (p10 + 1.0f32)
-        if cand_n > 0.001f32 && cand_f > cand_n + 1.0f32 && cand_f < 100000.0f32 {
-            near_p = cand_n
-            far_p = cand_f
-        }
-    }
-
-    // Project sun direction to screen UV for radial godray shafts only when both
-    // view and perspective matrices are valid (prevents misaligned shafts on zero/identity matrices).
-    let sun_u: f32 = 0.5f32
-    let sun_v: f32 = 0.7f32
-    let sun_vis: f32 = 0.0f32
-    if has_mv && has_proj {
-        let mv0: f32 = wire.get_f32_le(st.ubo_buf, wire.UBO_GBUFFER_MV)
-        let mv1: f32 = wire.get_f32_le(st.ubo_buf, wire.UBO_GBUFFER_MV + 4u64)
-        let mv2: f32 = wire.get_f32_le(st.ubo_buf, wire.UBO_GBUFFER_MV + 8u64)
-        let mv4: f32 = wire.get_f32_le(st.ubo_buf, wire.UBO_GBUFFER_MV + 16u64)
-        let mv5: f32 = wire.get_f32_le(st.ubo_buf, wire.UBO_GBUFFER_MV + 20u64)
-        let mv6: f32 = wire.get_f32_le(st.ubo_buf, wire.UBO_GBUFFER_MV + 24u64)
-        let mv8: f32 = wire.get_f32_le(st.ubo_buf, wire.UBO_GBUFFER_MV + 32u64)
-        let mv9: f32 = wire.get_f32_le(st.ubo_buf, wire.UBO_GBUFFER_MV + 36u64)
-        let mv10: f32 = wire.get_f32_le(st.ubo_buf, wire.UBO_GBUFFER_MV + 40u64)
-        let p0: f32 = wire.get_f32_le(st.ubo_buf, wire.UBO_GBUFFER_PROJ)
-        let p5: f32 = wire.get_f32_le(st.ubo_buf, wire.UBO_GBUFFER_PROJ + 20u64)
-        let vx: f32 = mv0 * sx + mv4 * sy + mv8 * sz
-        let vy: f32 = mv1 * sx + mv5 * sy + mv9 * sz
-        let vz: f32 = mv2 * sx + mv6 * sy + mv10 * sz
-        if vz < -0.05f32 && sy > -0.14f32 {
-            let cw: f32 = -vz
-            let cand_u: f32 = ((p0 * vx) / cw) * 0.5f32 + 0.5f32
-            let cand_v: f32 = ((p5 * vy) / cw) * 0.5f32 + 0.5f32
-            if std.f32.is_finite(cand_u) && std.f32.is_finite(cand_v) {
-                sun_u = cand_u
-                sun_v = cand_v
-                let du: f32 = sun_u - 0.5f32
-                let dv: f32 = sun_v - 0.5f32
-                let edge_fade: f32 = 1.0f32 - math.smoothstep(0.65f32, 1.35f32, std.f32.sqrt(du * du + dv * dv))
-                sun_vis = pr_sanitize_finite_f32(math.clamp01(-vz) * math.smoothstep(-0.14f32, 0.08f32, sy) * edge_fade, 0.0f32)
-            }
-        }
-    }
-
-    put_vec4(mut st.ubo_buf, wire.UBO_CAMERA_POS, cam_x, cam_y, cam_z, time_sec)
-    put_vec4(mut st.ubo_buf, wire.UBO_PREV_CAMERA_POS, pcam_x, pcam_y, pcam_z, dt_sec)
-    put_vec4(mut st.ubo_buf, wire.UBO_SCREEN_SIZE, fb_w, fb_h, 1.0f32 / fb_w, 1.0f32 / fb_h)
-    put_vec4(mut st.ubo_buf, wire.UBO_CLIP_PLANES, near_p, far_p, fb_w / fb_h, (frame_idx % 16_777_216u64).to_f32())
-    put_vec4(mut st.ubo_buf, wire.UBO_SUN_DIR_WORLD, sx, sy, sz, sy)
-    if sy >= 0.0f32 {
-        put_vec4(mut st.ubo_buf, wire.UBO_SHADOW_LIGHT_DIR_WORLD, sx, sy, sz, is_day)
-    } else {
-        put_vec4(mut st.ubo_buf, wire.UBO_SHADOW_LIGHT_DIR_WORLD, -sx, -sy, -sz, is_day)
-    }
-    put_vec4(mut st.ubo_buf, wire.UBO_SUN_SCREEN, sun_u, sun_v, sun_vis, sun_angle)
-    put_vec4(mut st.ubo_buf, wire.UBO_WORLD_STATE, time01, rain, rain, dim_id)
-    put_vec4(mut st.ubo_buf, wire.UBO_PLAYER_STATE, eye_water, night_vis, thunder, held_light)
-
-    let blood_mode: f32 = if st.active_pack == 0u32 { 0.0f32 } else { 1.0f32 }
-    put_vec4(mut st.ubo_buf, wire.UBO_CTRL, st.active_pack.to_f32(), st.prev_pack.to_f32(), 0.0f32, blood_mode)
-    put_vec4(mut st.ubo_buf, wire.UBO_SPLIT, -1.0f32, st.active_pack.to_f32(), 0.0f32, 0.0f32)
-
-    let max_rad: f32 = std.f32.sqrt(fb_w * fb_w + fb_h * fb_h) * 0.5f32
-    let progress: f32 = if st.transition.active { math.clamp01(st.trans_progress) } else { 1.0f32 }
-    put_vec4(mut st.ubo_buf, wire.UBO_TRANS, progress, st.transition.mode.to_f32(), max_rad, 1.5f32)
-    put_vec4(mut st.ubo_buf, wire.UBO_TRANS_RIM, 0.863f32, 0.122f32, 0.227f32, 0.45f32)
-    put_vec4(
-        mut st.ubo_buf,
-        wire.UBO_FX,
-        if st.fx_bloom { 1.0f32 } else { 0.0f32 },
-        if st.fx_clouds { 1.0f32 } else { 0.0f32 },
-        if st.fx_godrays { 1.0f32 } else { 0.0f32 },
-        if st.fx_vignette { 1.0f32 } else { 0.0f32 },
-    )
-
-    let p: PackParams = pack_params(st.active_pack)
-    let eff_exposure: f32 = pr_sanitize_finite_f32(p.exposure * pr_sanitize_finite_f32(st.exposure_mul, 1.0f32), p.exposure)
-    let eff_bloom: f32 = pr_sanitize_finite_f32(p.bloom_strength * pr_sanitize_finite_f32(st.bloom_mul, 1.0f32), p.bloom_strength)
-    let eff_sat: f32 = pr_sanitize_finite_f32(p.sat * pr_sanitize_finite_f32(st.sat_mul, 1.0f32), p.sat)
-    let eff_fog: f32 = pr_sanitize_finite_f32(p.fog_density * pr_sanitize_finite_f32(st.fog_mul, 1.0f32), p.fog_density)
-    let eff_clouds: f32 = pr_sanitize_finite_f32(p.cloud_density * pr_sanitize_finite_f32(st.clouds_mul, 1.0f32), p.cloud_density)
-    let eff_ao: f32 = pr_sanitize_finite_f32(p.ao_strength * pr_sanitize_finite_f32(st.ao_mul, 1.0f32), p.ao_strength)
-
-    put_vec4(mut st.ubo_buf, wire.UBO_FRAME + 0u64 * 16u64, p.sun_r, p.sun_g, p.sun_b, 1.0f32)
-    put_vec4(mut st.ubo_buf, wire.UBO_FRAME + 1u64 * 16u64, 0.66f32, 0.77f32, 1.0f32, 0.42f32)
-    put_vec4(mut st.ubo_buf, wire.UBO_FRAME + 2u64 * 16u64, p.shadow_boost, eff_ao, p.godray_strength, eff_clouds)
-    put_vec4(mut st.ubo_buf, wire.UBO_FRAME + 3u64 * 16u64, p.warmth, p.grade_lift, p.grade_gamma, p.grade_gain)
-    put_vec4(mut st.ubo_buf, wire.UBO_FRAME + 4u64 * 16u64, p.sky_r, p.sky_g, p.sky_b, 1.0f32)
-    put_vec4(mut st.ubo_buf, wire.UBO_FRAME + 5u64 * 16u64, p.fog_r, p.fog_g, p.fog_b, eff_clouds)
-    put_vec4(mut st.ubo_buf, wire.UBO_FRAME + 6u64 * 16u64, p.fog_r, p.fog_g, p.fog_b, eff_fog)
-    put_vec4(mut st.ubo_buf, wire.UBO_FRAME + 9u64 * 16u64, p.water_tint_r, p.water_tint_g, p.water_tint_b, 1.0f32)
-    put_vec4(mut st.ubo_buf, wire.UBO_FRAME + 14u64 * 16u64, eff_exposure, p.bloom_threshold, eff_bloom, 0.0f32)
-    put_vec4(mut st.ubo_buf, wire.UBO_FRAME + 15u64 * 16u64, p.contrast, eff_sat, p.vignette, p.tonemap_mode.to_f32())
-    put_vec4(mut st.ubo_buf, wire.UBO_STYLE + 3u64 * 16u64, 0.0f32, 0.0f32, 0.0f32, p.tonemap_mode.to_f32())
-}
-
-/// Loads from disk cache or compiles the five Tier A OpenGL 3.3 Core shader programs.
-/// Safe to call repeatedly; no-op once all five handles are ready or while `g` is unready.
-pub fn ensure_programs(
-    mut st: BloodstreamState,
-    mut g: gpu.GpuPipeline,
-) needs { gl_api.GlDispatch, std.sys.Fs } {
-    if st.programs_ready || !g.ready {
-        return
-    }
-    if st.prog_composite == 0u32 {
-        st.prog_composite = gpu.load_or_compile_program(mut g, "bs_comp", VSH_FULLSCREEN, FSH_COMPOSITE)
-    }
-    if st.prog_bloom_down == 0u32 {
-        st.prog_bloom_down = gpu.load_or_compile_program(mut g, "bs_bdown", VSH_FULLSCREEN, FSH_BLOOM_DOWN)
-    }
-    if st.prog_bloom_up == 0u32 {
-        st.prog_bloom_up = gpu.load_or_compile_program(mut g, "bs_bup", VSH_FULLSCREEN, FSH_BLOOM_UP)
-    }
-    if st.prog_final == 0u32 {
-        st.prog_final = gpu.load_or_compile_program(mut g, "bs_final", VSH_FULLSCREEN, FSH_FINAL)
-    }
-    if st.prog_trans == 0u32 {
-        st.prog_trans = gpu.load_or_compile_program(mut g, "bs_trans", VSH_FULLSCREEN, FSH_TRANSITION)
-    }
-    st.programs_ready = st.prog_composite != 0u32
-        && st.prog_bloom_down != 0u32
-        && st.prog_bloom_up != 0u32
-        && st.prog_final != 0u32
-        && st.prog_trans != 0u32
-}
-
-priv fn clear_hover_and_revert(mut st: BloodstreamState) {
-    st.hover_pack = -1i32
-    st.hover_dwell_sec = 0.0f32
-    st.last_hover_preview = -1i32
-    if st.committed_zip_pack is .Some(zidx) {
-        if st.active_zip_pack != .Some(zidx) {
-            let _: bool = select_zip_pack(mut st, zidx, false)
-            bs_refresh_lighting_flags(mut st)
-        }
-    } else if st.active_pack != st.committed_pack || st.active_zip_pack.is_some() {
-        select_pack_logical(mut st, st.committed_pack, false, false)
-    }
-}
-
-priv fn bs_zip_query_hash(raw: str) -> u64 {
-    let trimmed: str = raw.trim()
-    let slug: str = bs_as_norm_slug(trimmed)
-    if !slug.is_empty() {
-        std.hash.fnv1a(slug)
-    } else {
-        std.hash.fnv1a(trimmed)
-    }
-}
-
-priv fn bs_record_failed_zip_query(mut st: BloodstreamState, query: str) {
-    let trimmed: str = query.trim()
-    if trimmed.is_empty() {
-        return
-    }
-    st.last_failed_zip_hash = bs_zip_query_hash(trimmed)
-    st.has_failed_zip_hash = true
-}
-
-priv fn bs_clear_failed_zip_hash(mut st: BloodstreamState) {
-    st.last_failed_zip_hash = 0u64
-    st.has_failed_zip_hash = false
-}
-
-priv fn bs_matches_failed_zip_query(st: BloodstreamState, query: str) -> bool {
-    if !st.has_failed_zip_hash {
-        return false
-    }
-    let trimmed: str = query.trim()
-    if trimmed.is_empty() {
-        return false
-    }
-    bs_zip_query_hash(trimmed) == st.last_failed_zip_hash
-}
-
-priv fn bs_pass_rt_pack_mismatch(st: BloodstreamState) -> bool {
-    if st.pass_rt.pack_id.is_empty() {
-        return false
-    }
-    if st.active_zip_pack is .Some(zidx) && zidx.to_u64() < st.zip_packs.len() {
-        st.pass_rt.pack_id != st.zip_packs[zidx.to_u64()].id
-    } else {
-        true
-    }
-}
-
-priv fn bs_apply_gbuffers_enabled(mut st: BloodstreamState, enabled: bool) {
-    let changed: bool = st.pass_rt.gbuffers_enabled != enabled
-    if enabled && bs_pass_rt_pack_mismatch(st) {
-        st.pass_rt.gbuffers_enabled = true
-        pr_clear_geometry_exports(mut st.pass_rt)
-        st.pending_gbuffer_sync = false
-        return
-    }
-    pr_set_gbuffers_enabled(mut st.pass_rt, enabled)
-    if changed && st.pass_rt.ready {
-        st.pending_gbuffer_sync = true
-    }
-}
-
-priv fn bs_sync_gbuffers_cfg_str(mut st: BloodstreamState, raw: str) {
-    let cfg_gb: str = raw.trim()
-    if cfg_gb.is_empty() {
-        if st.last_host_gbuffers_cfg != 0u8 {
-            st.last_host_gbuffers_cfg = 0u8
-            bs_apply_gbuffers_enabled(mut st, false)
-        }
-        return
-    }
-    if parse_bool_opt(cfg_gb) is .Some(enabled) {
-        let code: u8 = if enabled { 2u8 } else { 1u8 }
-        if code != st.last_host_gbuffers_cfg {
-            st.last_host_gbuffers_cfg = code
-            bs_apply_gbuffers_enabled(mut st, enabled)
-        }
-    }
-}
-
-/// Returns `true` when `s` contains any ASCII control byte (`< 0x20`, including NUL,
-/// or `0x7F` DEL). Performs zero heap allocations.
-pub fn bs_has_ascii_ctrl(s: str) -> bool {
-    let raw: [u8] = s
-    let i: u64 = 0u64
-    while i < raw.len() {
-        let c: u8 = raw[i]
-        if c < 0x20u8 || c == 0x7Fu8 {
-            return true
-        }
-        i += 1u64
-    }
-    false
-}
 
 /// Synchronizes host configuration keys (`bloodstream.zip_pack`, `bloodstream.zip_profile`,
 /// `bloodstream.gbuffers_enabled`, and `bloodstream.pack`) into `st`, clears only a
@@ -972,9 +56,9 @@ pub fn bs_has_ascii_ctrl(s: str) -> bool {
 /// Skips reading `bloodstream.pack` while a `.zip` pack is active, committed, or pending.
 /// Queues a deferred `<gameDir>/shaderpacks/` rescan when a newly configured `.zip` pack
 /// is not yet registered, without performing filesystem I/O or touching drawer keys.
-pub fn sync_host_zip_config(mut st: BloodstreamState) needs { marrow.Host } {
+pub fn sh_sync_host_zip_config(mut st: gpu.ShaderHostState) needs { marrow.Host } {
     let raw_zip: str = marrow.Host.cfg("bloodstream.zip_pack", "")
-    let raw_zip_has_ctrl: bool = bs_has_ascii_ctrl(raw_zip)
+    let raw_zip_has_ctrl: bool = gpu.bs_has_ascii_ctrl(raw_zip)
     let cfg_zip: str = raw_zip.trim()
     let zip_error_cleared: bool = false
     let quarantine_zip_cleared: bool = false
@@ -987,19 +71,19 @@ pub fn sync_host_zip_config(mut st: BloodstreamState) needs { marrow.Host } {
             && !st.last_pack_error.is_empty()
         {
             if !st.has_failed_zip_hash {
-                bs_record_failed_zip_query(mut st, st.last_host_zip_cfg)
+                gpu.bs_record_failed_zip_query(mut st, st.last_host_zip_cfg)
             }
-            let kind_after: PackSourceKind = if st.active_pack == 0u32 { .Off } else { .BuiltinLdrPreset }
+            let kind_after: gpu.PackSourceKind = if st.active_pack == 0u32 { .Off } else { .BuiltinLdrPreset }
             let same_failed: bool = !raw_zip_has_ctrl
                 && !cfg_zip.is_empty()
-                && (cfg_zip == st.last_host_zip_cfg || bs_matches_failed_zip_query(st, cfg_zip))
+                && (cfg_zip == st.last_host_zip_cfg || gpu.bs_matches_failed_zip_query(st, cfg_zip))
             if same_failed {
                 marrow.Host.set_cfg("bloodstream.zip_pack", "")
-                marrow.Host.set_cfg("bloodstream.source_kind", pack_source_kind_label(kind_after))
+                marrow.Host.set_cfg("bloodstream.source_kind", gpu.pack_source_kind_label(kind_after))
                 st.last_host_zip_cfg = ""
                 zip_error_cleared = true
             } else if raw_zip_has_ctrl {
-                let want_after: str = pack_source_kind_label(kind_after)
+                let want_after: str = gpu.pack_source_kind_label(kind_after)
                 if marrow.Host.cfg("bloodstream.source_kind", "") != want_after {
                     marrow.Host.set_cfg("bloodstream.source_kind", want_after)
                 }
@@ -1013,28 +97,28 @@ pub fn sync_host_zip_config(mut st: BloodstreamState) needs { marrow.Host } {
     let zip_cleared: bool = false
     if !raw_zip_has_ctrl && !zip_error_cleared && cfg_zip != st.last_host_zip_cfg {
         st.last_host_zip_cfg = cfg_zip.clone()
-        if !cfg_zip.is_empty() && bs_matches_failed_zip_query(st, cfg_zip) {
-            if !st.pending_zip_pack_id.is_empty() && bs_matches_failed_zip_query(st, st.pending_zip_pack_id) {
+        if !cfg_zip.is_empty() && gpu.bs_matches_failed_zip_query(st, cfg_zip) {
+            if !st.pending_zip_pack_id.is_empty() && gpu.bs_matches_failed_zip_query(st, st.pending_zip_pack_id) {
                 st.pending_zip_pack_id = ""
             }
         } else {
-            bs_clear_failed_zip_hash(mut st)
+            gpu.bs_clear_failed_zip_hash(mut st)
             if cfg_zip.is_empty()
                 && st.committed_zip_pack.is_some()
                 && st.active_zip_pack.is_none()
                 && st.active_pack != 0u32
             {
-                clear_hover_and_revert(mut st)
+                gpu.clear_hover_and_revert(mut st)
             }
-            let changed: bool = bs_as_apply_zip_config_dedup(mut st, cfg_zip)
+            let changed: bool = gpu.bs_as_apply_zip_config_dedup(mut st, cfg_zip)
             if (changed || quarantine_zip_cleared) && cfg_zip.is_empty() {
                 zip_cleared = true
                 st.last_host_pack_cfg = -1i32
                 st.dirty_config = true
-                let kind_now: PackSourceKind = if st.active_pack == 0u32 { .Off } else { .BuiltinLdrPreset }
-                marrow.Host.set_cfg("bloodstream.source_kind", pack_source_kind_label(kind_now))
+                let kind_now: gpu.PackSourceKind = if st.active_pack == 0u32 { .Off } else { .BuiltinLdrPreset }
+                marrow.Host.set_cfg("bloodstream.source_kind", gpu.pack_source_kind_label(kind_now))
             } else if changed && !cfg_zip.is_empty() {
-                marrow.Host.set_cfg("bloodstream.source_kind", pack_source_kind_label(.ExternalZipPack))
+                marrow.Host.set_cfg("bloodstream.source_kind", gpu.pack_source_kind_label(.ExternalZipPack))
                 if st.active_zip_pack.is_none() && !st.pending_zip_pack_id.is_empty() {
                     bs_refresh_host_game_dir(mut st)
                     bs_as_schedule_rescan_host(mut st, true)
@@ -1051,8 +135,8 @@ pub fn sync_host_zip_config(mut st: BloodstreamState) needs { marrow.Host } {
         let cfg_pack: str = raw_pack.trim()
         if cfg_pack.is_empty() {
             st.last_host_pack_cfg = -1i32
-        } else if parse_u64_opt(cfg_pack) is .Some(v) {
-            let pidx: u32 = if v >= PACK_COUNT.to_u64() { PACK_COUNT - 1u32 } else { v.to_u32() }
+        } else if gpu.parse_u64_opt(cfg_pack) is .Some(v) {
+            let pidx: u32 = if v >= gpu.PACK_COUNT.to_u64() { gpu.PACK_COUNT - 1u32 } else { v.to_u32() }
             let pidx_i32: i32 = pidx.to_i32()
             if zip_error_cleared {
                 st.last_host_pack_cfg = pidx_i32
@@ -1063,17 +147,17 @@ pub fn sync_host_zip_config(mut st: BloodstreamState) needs { marrow.Host } {
                     || st.active_zip_pack.is_some()
                     || st.committed_zip_pack.is_some()
                 {
-                    select_pack_logical(mut st, pidx, true, true)
+                    gpu.select_pack_logical(mut st, pidx, true, true)
                     st.prev_pack = pidx
-                    let kind_pack: PackSourceKind = if pidx == 0u32 { .Off } else { .BuiltinLdrPreset }
-                    marrow.Host.set_cfg("bloodstream.source_kind", pack_source_kind_label(kind_pack))
+                    let kind_pack: gpu.PackSourceKind = if pidx == 0u32 { .Off } else { .BuiltinLdrPreset }
+                    marrow.Host.set_cfg("bloodstream.source_kind", gpu.pack_source_kind_label(kind_pack))
                 }
             }
         }
     }
     if st.active_zip_pack is .Some(zidx) && st.committed_zip_pack == .Some(zidx) && zidx.to_u64() < st.zip_packs.len() {
         let cur_kind: str = marrow.Host.cfg("bloodstream.source_kind", "")
-        let want_kind: str = pack_source_kind_label(.ExternalZipPack)
+        let want_kind: str = gpu.pack_source_kind_label(.ExternalZipPack)
         if cur_kind != want_kind {
             marrow.Host.set_cfg("bloodstream.source_kind", want_kind)
         }
@@ -1081,11 +165,11 @@ pub fn sync_host_zip_config(mut st: BloodstreamState) needs { marrow.Host } {
     if st.drawer_open || has_zip_intent {
         let raw_prof: str = marrow.Host.cfg("bloodstream.zip_profile", "")
         let cfg_prof: str = raw_prof.trim()
-        if !bs_has_ascii_ctrl(raw_prof) && cfg_prof != st.last_host_zip_prof_cfg {
+        if !gpu.bs_has_ascii_ctrl(raw_prof) && cfg_prof != st.last_host_zip_prof_cfg {
             st.last_host_zip_prof_cfg = cfg_prof.clone()
-            if !cfg_prof.is_empty() && cfg_prof != st.zip_options.profile && is_safe_cfg_token(cfg_prof) {
-                ShaderPackOptions.set_profile(mut st.zip_options, cfg_prof)
-                bs_clear_failed_zip_hash(mut st)
+            if !cfg_prof.is_empty() && cfg_prof != st.zip_options.profile && gpu.is_safe_cfg_token(cfg_prof) {
+                gpu.ShaderPackOptions.set_profile(mut st.zip_options, cfg_prof)
+                gpu.bs_clear_failed_zip_hash(mut st)
                 if st.active_zip_pack.is_some() {
                     st.pending_zip_recompile = true
                 }
@@ -1093,628 +177,24 @@ pub fn sync_host_zip_config(mut st: BloodstreamState) needs { marrow.Host } {
         }
     }
     let raw_gb: str = marrow.Host.cfg("bloodstream.gbuffers_enabled", "")
-    bs_sync_gbuffers_cfg_str(mut st, raw_gb)
+    gpu.bs_sync_gbuffers_cfg_str(mut st, raw_gb)
     bs_sync_host_lighting_cfg(mut st)
 }
 
-/// Looks up the active external `.zip` shaderpack's `mc_Entity` ID for a full block-state
-/// string (for example `"minecraft:oak_leaves[persistent=false]"`) via `glsl.FastBlockIdIndex`.
-pub fn lookup_mc_block_entity_id(st: BloodstreamState, state: str) -> Option<i32> {
-    match st.active_compiled_pack {
-        .Some(cp) => cp.block_index.lookup_state_str(state),
-        .None => .None,
-    }
-}
-
-/// Bakes a flat `[state_index] -> mc_Entity` lookup table over `states` from the active
-/// external `.zip` shaderpack's `FastBlockIdIndex`. Unmatched states receive `default_id`.
-pub fn bake_mc_block_entity_lut(st: BloodstreamState, states: [str], default_id: i32) -> Vec<i32> {
-    match st.active_compiled_pack {
-        .Some(cp) => cp.block_index.bake_state_lut(states, default_id),
-        .None => Vec.filled<i32>(states.len(), default_id),
-    }
-}
-
-/// Returns the evaluated boolean value of `if.<name>` from the active external `.zip`
-/// shaderpack's `shaders.properties`, or `.None` when absent.
-pub fn active_zip_condition(st: BloodstreamState, name: str) -> Option<bool> {
-    match st.active_compiled_pack {
-        .Some(cp) => cp.prop_conditions.get_cloned_str(name),
-        .None => .None,
-    }
-}
-
-/// Returns the number of validated custom texture descriptors parsed from the active
-/// external `.zip` shaderpack's `shaders.properties`.
-pub fn active_zip_custom_texture_count(st: BloodstreamState) -> u64 {
-    match st.active_compiled_pack {
-        .Some(cp) => cp.custom_textures.len(),
-        .None => 0u64,
-    }
-}
-
-priv fn read_zip_archive_bounded(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
-    if path.is_empty() || path.len() > 4096u64 {
-        return .None
-    }
-    let bytes: Vec<u8> = try {
-        std.sys.Fs.read(path)?
-    } catch {
-        std.sys.IoError { .. } => return .None,
-    }
-    if bytes.len() == 0u64 || bytes.len() > glsl.MAX_ZIP_TOTAL_BYTES {
-        return .None
-    }
-    .Some(move bytes)
-}
-
-priv fn has_zip_extension(path: str) -> bool {
-    let raw: [u8] = path
-    if raw.len() < 4u64 {
-        return false
-    }
-    let n: u64 = raw.len()
-    raw[n - 4u64] == '.'
-        && ascii_lower_byte(raw[n - 3u64]) == 'z'
-        && ascii_lower_byte(raw[n - 2u64]) == 'i'
-        && ascii_lower_byte(raw[n - 1u64]) == 'p'
-}
-
-priv fn bs_as_push_log(mut st: BloodstreamState, level: u8, move msg: str) {
-    if st.pending_logs.len() < BS_AS_MAX_PENDING_LOGS {
-        st.pending_logs.push((level, move msg))
-    }
-}
-
 priv fn bs_as_log_level(code: u8) -> marrow.LogLevel {
-    if code == BS_AS_LOG_ERROR {
+    if code == gpu.BS_AS_LOG_ERROR {
         .Error
-    } else if code == BS_AS_LOG_WARN {
+    } else if code == gpu.BS_AS_LOG_WARN {
         .Warn
     } else {
         .Info
     }
 }
 
-priv fn bs_as_path_join(base: str, leaf: str) -> str {
-    let tb: str = base.trim().clone()
-    if tb.is_empty() || tb == "." {
-        return leaf.clone()
-    }
-    let last: u8 = tb.byte(tb.len() - 1u64)
-    if last == '/' || last == '\\' {
-        "${tb}${leaf}"
-    } else {
-        "${tb}/${leaf}"
-    }
-}
-
-priv fn bs_as_leaf_name(path: str) -> str {
-    let raw: [u8] = path
-    let end: u64 = raw.len()
-    while end > 0u64 && (raw[end - 1u64] == '/' || raw[end - 1u64] == '\\') {
-        end -= 1u64
-    }
-    let start: u64 = end
-    while start > 0u64 && raw[start - 1u64] != '/' && raw[start - 1u64] != '\\' {
-        start -= 1u64
-    }
-    if start >= end {
-        ""
-    } else {
-        path[start..end].clone()
-    }
-}
-
-priv fn bs_as_canonical_basename(path: str) -> str {
-    let trimmed: str = path.trim().clone()
-    let leaf: str = bs_as_leaf_name(trimmed)
-    let raw: [u8] = leaf
-    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
-    let i: u64 = 0u64
-    while i < raw.len() {
-        buf.push_byte(ascii_lower_byte(raw[i]))
-        i += 1u64
-    }
-    bytes_to_str_lossy(buf)
-}
-
-priv fn bs_as_has_alnum(s: str) -> bool {
-    let raw: [u8] = s
-    let i: u64 = 0u64
-    while i < raw.len() {
-        let c: u8 = ascii_lower_byte(raw[i])
-        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
-            return true
-        }
-        i += 1u64
-    }
-    false
-}
-
-priv fn bs_as_norm_slug(id_or_path: str) -> str {
-    let trimmed: str = id_or_path.trim().clone()
-    let leaf: str = bs_as_leaf_name(trimmed)
-    if leaf.is_empty() {
-        return ""
-    }
-    let stem: str = strip_dir_and_zip(leaf)
-    if !bs_as_has_alnum(stem) {
-        return ""
-    }
-    normalize_pack_slug(leaf)
-}
-
-priv fn bs_as_has_path_sep(path: str) -> bool {
-    let raw: [u8] = path
-    let i: u64 = 0u64
-    while i < raw.len() {
-        if raw[i] == '/' || raw[i] == '\\' {
-            return true
-        }
-        i += 1u64
-    }
-    false
-}
-
-priv fn bs_as_is_abs_path(path: str) -> bool {
-    let raw: [u8] = path
-    if raw.len() == 0u64 {
-        return false
-    }
-    if raw[0u64] == '/' {
-        return true
-    }
-    if raw.len() >= 2u64 && raw[0u64] == '\\' && raw[1u64] == '\\' {
-        return true
-    }
-    if raw.len() >= 3u64 && raw[1u64] == ':' && (raw[2u64] == '/' || raw[2u64] == '\\') {
-        let c: u8 = ascii_lower_byte(raw[0u64])
-        return c >= 'a' && c <= 'z'
-    }
-    false
-}
-
-priv fn bs_as_looks_like_pack_path(raw_val: str) -> bool {
-    let trimmed: str = raw_val.trim().clone()
-    !trimmed.is_empty() && (bs_as_has_path_sep(trimmed) || has_zip_extension(trimmed))
-}
-
-priv fn bs_as_should_replace_zip_path(existing: str, candidate: str) -> bool {
-    if candidate.is_empty() || existing == candidate {
-        return false
-    }
-    if existing.is_empty() {
-        return true
-    }
-    let cand_abs: bool = bs_as_is_abs_path(candidate)
-    let cur_abs: bool = bs_as_is_abs_path(existing)
-    if cand_abs {
-        return true
-    }
-    if cur_abs {
-        return false
-    }
-    let cand_sep: bool = bs_as_has_path_sep(candidate)
-    let cur_sep: bool = bs_as_has_path_sep(existing)
-    if cand_sep != cur_sep {
-        return cand_sep
-    }
-    candidate.len() >= existing.len()
-}
-
-priv fn bs_as_zip_matches_query(meta: ZipPackMeta, id_or_path: str) -> bool {
-    let trimmed: str = id_or_path.trim().clone()
-    if trimmed.is_empty() {
-        return false
-    }
-    if meta.id == trimmed || (!meta.path.is_empty() && meta.path == trimmed) {
-        return true
-    }
-    let q_base: str = bs_as_canonical_basename(trimmed)
-    if !q_base.is_empty() && !meta.path.is_empty() && bs_as_canonical_basename(meta.path) == q_base {
-        return true
-    }
-    let q_slug: str = bs_as_norm_slug(trimmed)
-    if !q_slug.is_empty() {
-        if meta.id == q_slug {
-            return true
-        }
-        if !meta.path.is_empty() && bs_as_norm_slug(meta.path) == q_slug {
-            return true
-        }
-    }
-    false
-}
-
-priv fn bs_as_find_zip_pack(st: BloodstreamState, id_or_path: str) -> Option<u32> {
-    let trimmed: str = id_or_path.trim().clone()
-    if trimmed.is_empty() {
-        return .None
-    }
-    let i: u64 = 0u64
-    while i < st.zip_packs.len() {
-        if st.zip_packs[i].id == trimmed || (!st.zip_packs[i].path.is_empty() && st.zip_packs[i].path == trimmed) {
-            return .Some(i.to_u32())
-        }
-        i += 1u64
-    }
-    let q_base: str = bs_as_canonical_basename(trimmed)
-    if !q_base.is_empty() {
-        i = 0u64
-        while i < st.zip_packs.len() {
-            if !st.zip_packs[i].path.is_empty() && bs_as_canonical_basename(st.zip_packs[i].path) == q_base {
-                return .Some(i.to_u32())
-            }
-            i += 1u64
-        }
-    }
-    let q_slug: str = bs_as_norm_slug(trimmed)
-    if !q_slug.is_empty() {
-        i = 0u64
-        while i < st.zip_packs.len() {
-            if st.zip_packs[i].id == q_slug
-                || (!st.zip_packs[i].path.is_empty() && bs_as_norm_slug(st.zip_packs[i].path) == q_slug)
-            {
-                return .Some(i.to_u32())
-            }
-            i += 1u64
-        }
-    }
-    .None
-}
-
-priv fn bs_select_zip_pack_dedup(mut st: BloodstreamState, zidx: u32) -> bool {
-    if zidx.to_u64() >= st.zip_packs.len() {
-        return false
-    }
-    if st.active_zip_pack == .Some(zidx) {
-        if !st.pending_zip_pack_id.is_empty() {
-            st.pending_zip_pack_id = ""
-        }
-        if st.committed_zip_pack != .Some(zidx) || st.committed_pack != 0u32 {
-            st.committed_zip_pack = .Some(zidx)
-            st.committed_pack = 0u32
-            st.dirty_config = true
-            return true
-        }
-        return false
-    }
-    let ok: bool = select_zip_pack(mut st, zidx, true)
-    bs_refresh_lighting_flags(mut st)
-    ok
-}
-
-priv fn bs_as_apply_zip_config_dedup(mut st: BloodstreamState, raw_zip_cfg: str) -> bool {
-    if bs_has_ascii_ctrl(raw_zip_cfg) {
-        return false
-    }
-    let trimmed: str = raw_zip_cfg.trim().clone()
-    if !trimmed.is_empty() && is_safe_cfg_path(trimmed) {
-        if bs_as_find_zip_pack(st, trimmed) is .Some(zidx) {
-            let zi: u64 = zidx.to_u64()
-            if zi < st.zip_packs.len()
-                && bs_as_looks_like_pack_path(trimmed)
-                && bs_as_should_replace_zip_path(st.zip_packs[zi].path, trimmed)
-            {
-                st.zip_packs[zi].path = trimmed.clone()
-            }
-            return bs_select_zip_pack_dedup(mut st, zidx)
-        }
-    }
-    let changed: bool = apply_host_zip_config(mut st, trimmed)
-    bs_refresh_lighting_flags(mut st)
-    changed
-}
-
-priv fn bs_as_is_safe_entry_name(name: str) -> bool {
-    let raw: [u8] = name
-    if raw.len() == 0u64 || raw.len() > 255u64 || raw[0u64] == '.' {
-        return false
-    }
-    let i: u64 = 0u64
-    while i < raw.len() {
-        let b: u8 = raw[i]
-        if b < 0x20u8 || b == 0x7Fu8 || b == '/' || b == '\\' || b == ':' {
-            return false
-        }
-        i += 1u64
-    }
-    true
-}
-
-priv fn bs_as_str_lt_ci(a: str, b: str) -> bool {
-    let ba: [u8] = a
-    let bb: [u8] = b
-    let n: u64 = if ba.len() < bb.len() { ba.len() } else { bb.len() }
-    let i: u64 = 0u64
-    while i < n {
-        let la: u8 = ascii_lower_byte(ba[i])
-        let lb: u8 = ascii_lower_byte(bb[i])
-        if la != lb {
-            return la < lb
-        }
-        i += 1u64
-    }
-    if ba.len() != bb.len() {
-        return ba.len() < bb.len()
-    }
-    let j: u64 = 0u64
-    while j < n {
-        if ba[j] != bb[j] {
-            return ba[j] < bb[j]
-        }
-        j += 1u64
-    }
-    false
-}
-
-priv fn bs_as_sort_strings_ci(mut xs: Vec<str>) {
-    let n: u64 = xs.len()
-    let i: u64 = 1u64
-    while i < n {
-        let j: u64 = i
-        while j > 0u64 && bs_as_str_lt_ci(xs[j], xs[j - 1u64]) {
-            let tmp: str = xs[j].clone()
-            xs[j] = xs[j - 1u64].clone()
-            xs[j - 1u64] = move tmp
-            j -= 1u64
-        }
-        i += 1u64
-    }
-}
-
-priv fn bs_as_str_vec_contains(xs: Vec<str>, target: str) -> bool {
-    let i: u64 = 0u64
-    while i < xs.len() {
-        if xs[i] == target {
-            return true
-        }
-        i += 1u64
-    }
-    false
-}
-
-priv fn bs_as_record_failed_key(mut st: BloodstreamState, key: str) {
-    if !bs_as_str_vec_contains(st.failed_scan_keys, key) && st.failed_scan_keys.len() < BS_AS_SCAN_MAX_ENTRIES * 2u64 {
-        st.failed_scan_keys.push(key.clone())
-    }
-}
-
-priv fn bs_as_stat_info(path: str) -> Option<(std.sys.FileKind, u64)> needs { std.sys.Fs } {
-    try {
-        let info: std.sys.Stat = std.sys.Fs.stat(path)?
-        .Some((info.kind, info.len))
-    } catch {
-        std.sys.IoError { .. } => .None,
-    }
-}
-
-priv fn bs_as_dir_has_final_fsh(dir_path: str) -> bool needs { std.sys.Fs } {
-    let final_path: str = bs_as_path_join(bs_as_path_join(dir_path, "shaders"), "final.fsh")
-    match bs_as_stat_info(final_path) {
-        .Some((kind, _)) => kind == std.sys.FileKind.File,
-        .None => false,
-    }
-}
-
-priv fn bs_as_pack_dir_to_zip(dir_path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
-    if !bs_as_dir_has_final_fsh(dir_path) {
-        return .None
-    }
-    let w: zip.ZipWriter = zip.ZipWriter.new()
-    let stack: Vec<(str, str, u32)> = Vec.new<(str, str, u32)>()
-    stack.push((bs_as_path_join(dir_path, "shaders"), "shaders", 0u32))
-    let files_added: u64 = 0u64
-    let total_bytes: u64 = 0u64
-    while stack.len() > 0u64 {
-        let (cur_fs, cur_rel, cur_depth): (str, str, u32) = try {
-            stack.pop()?
-        } catch {
-            std.NotFound { .. } => break,
-        }
-        if cur_depth > BS_AS_DIR_MAX_DEPTH {
-            continue
-        }
-        let entries: Vec<std.sys.DirEntry> = try {
-            std.sys.Fs.list(cur_fs)?
-        } catch {
-            std.sys.IoError { .. } => continue,
-        }
-        let file_names: Vec<str> = Vec.new<str>()
-        let dir_names: Vec<str> = Vec.new<str>()
-        let ei: u64 = 0u64
-        while ei < entries.len() {
-            let ename: str = entries[ei].name.clone()
-            if bs_as_is_safe_entry_name(ename) {
-                if entries[ei].kind == std.sys.FileKind.File {
-                    file_names.push(move ename)
-                } else if entries[ei].kind == std.sys.FileKind.Dir && cur_depth < BS_AS_DIR_MAX_DEPTH {
-                    dir_names.push(move ename)
-                }
-            }
-            ei += 1u64
-        }
-        bs_as_sort_strings_ci(mut file_names)
-        bs_as_sort_strings_ci(mut dir_names)
-        let fi: u64 = 0u64
-        while fi < file_names.len() {
-            if files_added >= BS_AS_DIR_MAX_FILES || total_bytes >= glsl.MAX_ZIP_TOTAL_BYTES {
-                return .None
-            }
-            let fname: str = file_names[fi].clone()
-            let child_fs: str = bs_as_path_join(cur_fs, fname)
-            let child_rel: str = "${cur_rel}/${fname}"
-            let remaining: u64 = glsl.MAX_ZIP_TOTAL_BYTES - total_bytes
-            let data: std.bytes.Bytes = try {
-                std.sys.Fs.read_regular_bounded(child_fs, remaining)?
-            } catch {
-                std.sys.IoError { .. } => return .None,
-            }
-            total_bytes += data.len()
-            let add_res: Result<(), zip.ZipError> = try {
-                w.add_file(child_rel, data.view_of(), false)?
-                .Ok(())
-            } catch {
-                err => .Err(err),
-            }
-            if add_res is .Err(_) {
-                return .None
-            }
-            files_added += 1u64
-            fi += 1u64
-        }
-        let di: u64 = dir_names.len()
-        while di > 0u64 {
-            di -= 1u64
-            let dname: str = dir_names[di].clone()
-            stack.push((bs_as_path_join(cur_fs, dname), "${cur_rel}/${dname}", cur_depth + 1u32))
-        }
-    }
-    if files_added == 0u64 {
-        .None
-    } else {
-        .Some(w.finish())
-    }
-}
-
-priv fn bs_as_read_pack_source_bounded(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
-    if path.is_empty() || path.len() > 4096u64 {
-        return .None
-    }
-    match bs_as_stat_info(path) {
-        .Some((std.sys.FileKind.Dir, _)) => bs_as_pack_dir_to_zip(path),
-        .Some((std.sys.FileKind.File, _)) => read_zip_archive_bounded(path),
-        .Some(_) => .None,
-        .None => read_zip_archive_bounded(path),
-    }
-}
-
-/// Scans `<game_dir>/shaderpacks/` (falling back to `"."` when `game_dir` is blank)
-/// for regular `*.zip` archives and unzipped directories containing `shaders/final.fsh`.
-/// Registers newly discovered packs in sorted alphabetical order, deduplicated by
-/// canonical lowercase basename and normalized slug (updating the existing entry's path
-/// when a more specific or absolute path is found), queues diagnostic log lines, and
-/// returns the newly added count.
-pub fn bs_autoscan_shaderpacks_dir(mut st: BloodstreamState, game_dir: str) -> u32 needs { std.sys.Fs } {
-    let trimmed_dir: str = game_dir.trim().clone()
-    let root_dir: str = if trimmed_dir.is_empty() { "." } else { trimmed_dir }
-    let packs_dir: str = bs_as_path_join(root_dir, "shaderpacks")
-    let entries: Vec<std.sys.DirEntry> = try {
-        std.sys.Fs.list(packs_dir)?
-    } catch {
-        std.sys.IoError { .. } => return 0u32,
-    }
-    let candidates: Vec<str> = Vec.new<str>()
-    let ei: u64 = 0u64
-    while ei < entries.len() && candidates.len() < BS_AS_SCAN_MAX_ENTRIES {
-        let ename: str = entries[ei].name.clone()
-        if bs_as_is_safe_entry_name(ename) {
-            if entries[ei].kind == std.sys.FileKind.File && has_zip_extension(ename) {
-                candidates.push(move ename)
-            } else if entries[ei].kind == std.sys.FileKind.Dir {
-                let full_dir: str = bs_as_path_join(packs_dir, ename)
-                if bs_as_dir_has_final_fsh(full_dir) {
-                    candidates.push(move ename)
-                }
-            }
-        }
-        ei += 1u64
-    }
-    bs_as_sort_strings_ci(mut candidates)
-
-    let prev_err: str = st.last_pack_error.clone()
-    let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
-    let added: u32 = 0u32
-    let ci: u64 = 0u64
-    while ci < candidates.len() {
-        let ename: str = candidates[ci].clone()
-        let full_path: str = bs_as_path_join(packs_dir, ename)
-        match bs_as_find_zip_pack(st, full_path) {
-            .Some(slot) => {
-                let sidx: u64 = slot.to_u64()
-                if sidx < st.zip_packs.len() {
-                    if bs_as_should_replace_zip_path(st.zip_packs[sidx].path, full_path) {
-                        st.zip_packs[sidx].path = full_path.clone()
-                    }
-                    if !st.pending_zip_pack_id.is_empty()
-                        && bs_as_zip_matches_query(st.zip_packs[sidx], st.pending_zip_pack_id)
-                    {
-                        if st.active_zip_pack == .Some(slot) {
-                            st.pending_zip_pack_id = ""
-                        } else if st.active_zip_pack.is_none() {
-                            let _: bool = select_zip_pack(mut st, slot, true)
-                        }
-                    }
-                }
-            },
-            .None => {
-                let fail_key: str = match bs_as_stat_info(full_path) {
-                    .Some((std.sys.FileKind.Dir, _)) => "${full_path}#dir",
-                    .Some((_, sz)) => "${full_path}#${sz}",
-                    .None => "${full_path}#0",
-                }
-                if !bs_as_str_vec_contains(st.failed_scan_keys, fail_key) {
-                    match bs_as_read_pack_source_bounded(full_path) {
-                        .Some(raw_bytes) => {
-                            match register_zip_pack(mut st, ename, full_path, raw_bytes.view_of(), 0i32, "", no_ov.view_of()) {
-                                .Ok(slot) => {
-                                    if !st.pending_zip_pack_id.is_empty()
-                                        && st.active_zip_pack.is_none()
-                                        && slot.to_u64() < st.zip_packs.len()
-                                        && bs_as_zip_matches_query(st.zip_packs[slot.to_u64()], st.pending_zip_pack_id)
-                                    {
-                                        let _: bool = select_zip_pack(mut st, slot, true)
-                                    }
-                                    added += 1u32
-                                },
-                                .Err(err) => {
-                                    bs_as_record_failed_key(mut st, fail_key)
-                                    let reason: str = format_pack_load_err(err)
-                                    bs_as_push_log(mut st, BS_AS_LOG_WARN, "bloodstream: skipped shaderpack '${ename}': ${reason}")
-                                },
-                            }
-                        },
-                        .None => {
-                            bs_as_record_failed_key(mut st, fail_key)
-                            bs_as_push_log(mut st, BS_AS_LOG_WARN, "bloodstream: skipped unreadable shaderpack '${ename}'")
-                        },
-                    }
-                }
-            },
-        }
-        ci += 1u64
-    }
-    st.last_pack_error = move prev_err
-    if added > 0u32 {
-        st.scroll_offset = 0i32
-    }
-    let total_zips: u32 = zip_pack_count(st)
-    if added > 0u32 || !st.has_scanned_once {
-        bs_as_push_log(
-            mut st,
-            BS_AS_LOG_INFO,
-            "bloodstream: shaderpacks scan (${packs_dir}): found ${total_zips} external pack(s) (${added} new)",
-        )
-    }
-    added
-}
-
-priv fn bs_as_can_rescan(st: BloodstreamState, now_ns: u64) -> bool {
-    if !st.has_scanned_once {
-        return true
-    }
-    if now_ns > 0u64 && st.last_scan_time_ns > 0u64 {
-        now_ns >= st.last_scan_time_ns && (now_ns - st.last_scan_time_ns) >= BS_AS_SCAN_THROTTLE_NS
-    } else {
-        st.last_scan_elapsed_sec >= BS_AS_SCAN_THROTTLE_SEC
-    }
-}
-
 /// Reads `game_dir` from `marrow.Host.cfg("game_dir", "")` (falling back to `"."`),
 /// scans `<game_dir>/shaderpacks/`, updates rescan throttle timestamps, flushes logs
 /// via `marrow.Host.log`, and returns the newly registered pack count.
-pub fn bs_autoscan_host_shaderpacks(mut st: BloodstreamState) -> u32 needs { marrow.Host, std.sys.Fs } {
+pub fn sh_autoscan_host_shaderpacks(mut st: gpu.ShaderHostState) -> u32 needs { marrow.Host, std.sys.Fs } {
     let gdir: str = marrow.Host.cfg("game_dir", "").trim().clone()
     st.cached_game_dir = gdir.clone()
     st.pending_shaderpacks_scan = false
@@ -1727,9 +207,9 @@ pub fn bs_autoscan_host_shaderpacks(mut st: BloodstreamState) -> u32 needs { mar
     added
 }
 
-priv fn bs_as_schedule_rescan_host(mut st: BloodstreamState, force: bool) needs { marrow.Host } {
+priv fn bs_as_schedule_rescan_host(mut st: gpu.ShaderHostState, force: bool) needs { marrow.Host } {
     let now_ns: u64 = marrow.Host.time_ns()
-    if !force && !bs_as_can_rescan(st, now_ns) {
+    if !force && !gpu.bs_as_can_rescan(st, now_ns) {
         return
     }
     st.pending_shaderpacks_scan = true
@@ -1737,56 +217,8 @@ priv fn bs_as_schedule_rescan_host(mut st: BloodstreamState, force: bool) needs 
     st.last_scan_elapsed_sec = 0.0f32
 }
 
-priv fn bs_as_current_zip_id(st: BloodstreamState) -> str {
-    if st.committed_zip_pack is .Some(zidx) && zidx.to_u64() < st.zip_packs.len() {
-        st.zip_packs[zidx.to_u64()].id.clone()
-    } else if st.active_zip_pack is .Some(zidx) && zidx.to_u64() < st.zip_packs.len() {
-        st.zip_packs[zidx.to_u64()].id.clone()
-    } else if !st.pending_zip_pack_id.is_empty() && st.committed_pack == 0u32 {
-        st.pending_zip_pack_id.clone()
-    } else {
-        ""
-    }
-}
-
-priv fn bs_as_sync_state_logs(mut st: BloodstreamState) {
-    let cur_zip: str = bs_as_current_zip_id(st)
-    if cur_zip != st.last_logged_zip_id {
-        let prev_zip: str = st.last_logged_zip_id.clone()
-        st.last_logged_zip_id = cur_zip.clone()
-        if cur_zip.is_empty() {
-            st.last_logged_active_zip_key = ""
-            if st.last_pack_error.is_empty() {
-                let dst_label: str = if st.committed_pack == 0u32 {
-                    "Off"
-                } else {
-                    "preset ${st.committed_pack} (${pack_name(st.committed_pack)})"
-                }
-                bs_as_push_log(mut st, BS_AS_LOG_INFO, "bloodstream: cleared zip pack '${prev_zip}' -> ${dst_label}")
-                st.last_logged_pack = st.committed_pack
-            }
-        } else {
-            bs_as_push_log(mut st, BS_AS_LOG_INFO, "bloodstream: selected zip pack '${cur_zip}'")
-        }
-    }
-    if cur_zip.is_empty() && st.committed_pack != st.last_logged_pack {
-        let pidx: u32 = st.committed_pack
-        st.last_logged_pack = pidx
-        bs_as_push_log(mut st, BS_AS_LOG_INFO, "bloodstream: preset ${pidx} (${pack_name(pidx)})")
-    }
-    if st.last_pack_error.is_empty() {
-        if !st.last_logged_error.is_empty() {
-            st.last_logged_error = ""
-        }
-    } else if st.last_pack_error != st.last_logged_error {
-        let err_msg: str = st.last_pack_error.clone()
-        st.last_logged_error = err_msg.clone()
-        bs_as_push_log(mut st, BS_AS_LOG_ERROR, "bloodstream: pack error: ${err_msg}")
-    }
-}
-
-priv fn bs_as_flush_host_logs(mut st: BloodstreamState) needs { marrow.Host } {
-    bs_as_sync_state_logs(mut st)
+priv fn bs_as_flush_host_logs(mut st: gpu.ShaderHostState) needs { marrow.Host } {
+    gpu.bs_as_sync_state_logs(mut st)
     if st.pending_logs.len() == 0u64 {
         return
     }
@@ -1801,12 +233,12 @@ priv fn bs_as_flush_host_logs(mut st: BloodstreamState) needs { marrow.Host } {
 /// Synchronizes pending state-change log entries and drains `st.pending_logs`
 /// to `marrow.Host.log` without reading host config, scheduling scans, or
 /// advancing transitions.
-pub fn bs_flush_host_logs(mut st: BloodstreamState) needs { marrow.Host } {
+pub fn sh_flush_host_logs(mut st: gpu.ShaderHostState) needs { marrow.Host } {
     bs_as_flush_host_logs(mut st)
 }
 
-priv fn bs_as_flush_core_logs(mut st: BloodstreamState) needs { marrow.Core } {
-    bs_as_sync_state_logs(mut st)
+priv fn bs_as_flush_core_logs(mut st: gpu.ShaderHostState) needs { marrow.Core } {
+    gpu.bs_as_sync_state_logs(mut st)
     if st.pending_logs.len() == 0u64 {
         return
     }
@@ -1818,327 +250,7 @@ priv fn bs_as_flush_core_logs(mut st: BloodstreamState) needs { marrow.Core } {
     }
 }
 
-priv fn bs_as_log_quarantine(mut st: BloodstreamState, reason: str) needs { gl_api.GlDispatch } {
-    let msg: str = reason.clone()
-    quarantine_to_off_gpu(mut st, msg)
-    bs_reset_gpu_lighting_flags(mut st)
-    st.pending_zip_pack_id = ""
-    st.pending_zip_recompile = false
-    st.pending_gbuffer_sync = false
-    st.pending_host_zip_error_clear = true
-    st.last_logged_error = st.last_pack_error.clone()
-    st.last_logged_active_zip_key = ""
-    bs_as_push_log(mut st, BS_AS_LOG_ERROR, "bloodstream: zip pack quarantined -> Off: ${msg}")
-}
-
-priv fn bs_has_pass_rt_resources(rt: PassGraphRuntime) -> bool {
-    rt.ready
-        || rt.passes.len() > 0u64
-        || !rt.pack_id.is_empty()
-        || rt.fs_vao != 0u32
-        || rt.std_ubo != 0u32
-        || rt.noise_tex != 0u32
-        || rt.custom_textures.len() > 0u64
-        || rt.shadow_sampler_pcf != 0u32
-        || rt.shadow_sampler_raw != 0u32
-}
-
-priv fn bs_teardown_pass_rt(mut st: BloodstreamState) needs { gl_api.GlDispatch } {
-    if bs_has_pass_rt_resources(st.pass_rt) {
-        PassGraphRuntime.destroy(mut st.pass_rt)
-    }
-    if st.active_compiled_pack.is_some() {
-        st.active_compiled_pack = .None
-    }
-    bs_reset_gpu_lighting_flags(mut st)
-    st.pending_gbuffer_sync = false
-}
-
-priv fn bs_sync_pass_rt_pack_id(mut st: BloodstreamState, slot: u32) {
-    let si: u64 = slot.to_u64()
-    if si >= st.zip_packs.len() {
-        return
-    }
-    let canonical_id: str = st.zip_packs[si].id.clone()
-    if st.pass_rt.pack_id != canonical_id {
-        st.pass_rt.pack_id = canonical_id.clone()
-    }
-    let cur: Option<CompiledZipPack> = std.mem.replace<Option<CompiledZipPack>>(mut st.active_compiled_pack, .None)
-    match move cur {
-        .Some(cp) => {
-            if cp.meta.id != canonical_id {
-                cp.meta.id = canonical_id
-            }
-            st.active_compiled_pack = .Some(move cp)
-        },
-        .None => {},
-    }
-    bs_refresh_lighting_flags(mut st)
-}
-
-priv fn bs_is_active_zip_ready(st: BloodstreamState) -> bool {
-    if st.active_zip_pack is .Some(zidx) && zidx.to_u64() < st.zip_packs.len() {
-        st.pass_rt.ready && !st.pending_zip_recompile && st.pass_rt.pack_id == st.zip_packs[zidx.to_u64()].id
-    } else {
-        false
-    }
-}
-
-priv fn bs_as_log_zip_activated(mut st: BloodstreamState, slot: u32) {
-    if slot.to_u64() >= st.zip_packs.len() {
-        return
-    }
-    let zpath: str = st.zip_packs[slot.to_u64()].path.clone()
-    let zname: str = st.zip_packs[slot.to_u64()].name.clone()
-    let zid: str = st.zip_packs[slot.to_u64()].id.clone()
-    let passes: u32 = st.zip_packs[slot.to_u64()].pass_count
-    let sres: i32 = st.zip_packs[slot.to_u64()].shadow_map_resolution
-    let akey: str = "${zid}#${passes}#${sres}"
-    if akey != st.last_logged_active_zip_key {
-        st.last_logged_active_zip_key = move akey
-        st.last_logged_zip_id = zid.clone()
-        bs_as_push_log(
-            mut st,
-            BS_AS_LOG_INFO,
-            "bloodstream: activated zip pack '${zname}' (path=${zpath}, passes=${passes}, shadow_res=${sres})",
-        )
-    }
-}
-
-priv fn bs_as_activate_and_log(
-    mut st: BloodstreamState,
-    name: str,
-    path: str,
-    zip_bytes: [u8],
-    dim_id: i32,
-    opts: ShaderPackOptions,
-    cfg: CoreUpgradeConfig,
-    vw: u32,
-    vh: u32,
-    fail_query: str,
-) needs { gl_api.GlDispatch } {
-    st.pending_zip_pack_id = ""
-    st.pending_zip_recompile = false
-    st.zip_activation_count += 1u64
-    bs_reset_gpu_lighting_flags(mut st)
-    let res: Result<u32, StageDiagnostic> = activate_zip_pack_gpu(mut st, name, path, zip_bytes, dim_id, opts, cfg, vw, vh)
-    st.pending_zip_pack_id = ""
-    st.pending_zip_recompile = false
-    st.pending_gbuffer_sync = false
-    match res {
-        .Ok(slot) => {
-            bs_sync_pass_rt_pack_id(mut st, slot)
-            bs_clear_failed_zip_hash(mut st)
-            st.pending_host_zip_error_clear = false
-            bs_as_log_zip_activated(mut st, slot)
-        },
-        .Err(diag) => {
-            bs_reset_gpu_lighting_flags(mut st)
-            let reason: str = format_stage_diagnostic(diag)
-            let q: str = if !fail_query.trim().is_empty() {
-                fail_query
-            } else if !path.trim().is_empty() {
-                path
-            } else {
-                name
-            }
-            bs_record_failed_zip_query(mut st, q)
-            st.pending_host_zip_error_clear = true
-            st.last_logged_error = st.last_pack_error.clone()
-            st.last_logged_active_zip_key = ""
-            bs_as_push_log(mut st, BS_AS_LOG_ERROR, "bloodstream: zip pack failed '${path}': ${reason}")
-        },
-    }
-}
-
-priv fn bs_try_reuse_compiled_pack(
-    mut st: BloodstreamState,
-    zidx: u32,
-    target_id: str,
-    vw: u32,
-    vh: u32,
-    fail_query: str,
-) -> bool needs { gl_api.GlDispatch } {
-    let can_reuse: bool = !st.pending_zip_recompile
-        && match st.active_compiled_pack {
-            .Some(cp) => cp.meta.id == target_id,
-            .None => false,
-        }
-    if !can_reuse {
-        return false
-    }
-    st.pending_zip_pack_id = ""
-    st.pending_zip_recompile = false
-    st.zip_activation_count += 1u64
-    bs_reset_gpu_lighting_flags(mut st)
-    let init_err: Option<str> = .None
-    if st.active_compiled_pack is .Some(cp) {
-        if PassGraphRuntime.init(mut st.pass_rt, cp, vw, vh) is .Err(diag) {
-            init_err = .Some(format_stage_diagnostic(diag))
-        }
-    }
-    st.pending_zip_pack_id = ""
-    st.pending_zip_recompile = false
-    st.pending_gbuffer_sync = false
-    if init_err is .Some(msg) {
-        bs_record_failed_zip_query(mut st, fail_query)
-        bs_as_log_quarantine(mut st, msg)
-    } else {
-        bs_sync_pass_rt_pack_id(mut st, zidx)
-        bs_clear_failed_zip_hash(mut st)
-        st.pending_host_zip_error_clear = false
-        bs_as_log_zip_activated(mut st, zidx)
-    }
-    true
-}
-
-priv fn maybe_activate_pending_zip_gpu(
-    mut st: BloodstreamState,
-    frame_bytes: [u8],
-    vw: u32,
-    vh: u32,
-) needs { gl_api.GlDispatch, std.sys.Fs } {
-    if st.active_zip_pack is .Some(zidx) && zidx.to_u64() < st.zip_packs.len() {
-        let zi: u64 = zidx.to_u64()
-        let needs_init: bool = !st.pass_rt.ready || st.pass_rt.pack_id != st.zip_packs[zi].id || st.pending_zip_recompile
-        if !needs_init {
-            if !st.pending_zip_pack_id.is_empty() && bs_as_zip_matches_query(st.zip_packs[zi], st.pending_zip_pack_id) {
-                let p_trim: str = st.pending_zip_pack_id.trim().clone()
-                if bs_as_looks_like_pack_path(p_trim) && bs_as_should_replace_zip_path(st.zip_packs[zi].path, p_trim) {
-                    st.zip_packs[zi].path = p_trim
-                }
-                st.pending_zip_pack_id = ""
-            }
-            bs_refresh_lighting_flags(mut st)
-            return
-        }
-        if !gl_api.GlDispatch.ready() {
-            return
-        }
-        let has_dim: bool = frame_bytes.len() >= wire.HF_DIMENSION_ID + 4u64
-        let frame_dim: i32 = if has_dim { wire.get_i32_le(frame_bytes, wire.HF_DIMENSION_ID) } else { 0i32 }
-        let target_ver: u16 = clamp_target_version(st.zip_target_version)
-        let cfg: CoreUpgradeConfig = CoreUpgradeConfig.for_version(target_ver)
-        let opts: ShaderPackOptions = ShaderPackOptions.cloned(st.zip_options)
-        let target_id: str = st.zip_packs[zi].id.clone()
-        let target_name: str = st.zip_packs[zi].name.clone()
-        let target_path: str = st.zip_packs[zi].path.clone()
-        let pack_dim: i32 = st.zip_packs[zi].dim_id
-        let dim_id: i32 = if has_dim && frame_dim != 0i32 { frame_dim } else { pack_dim }
-        let fail_q: str = if !st.pending_zip_pack_id.is_empty() {
-            std.mem.replace<str>(mut st.pending_zip_pack_id, "")
-        } else if !target_path.is_empty() {
-            target_path.clone()
-        } else {
-            target_id.clone()
-        }
-        if bs_try_reuse_compiled_pack(mut st, zidx, target_id, vw, vh, fail_q) {
-            return
-        }
-        // Destroy any outgoing GPU runtime before loading or compiling a replacement pack.
-        bs_teardown_pass_rt(mut st)
-        if target_path.is_empty() {
-            bs_record_failed_zip_query(mut st, fail_q)
-            bs_as_log_quarantine(mut st, "external shaderpack has no archive path: ${target_id}")
-            return
-        }
-        match bs_as_read_pack_source_bounded(target_path) {
-            .Some(zbytes) => {
-                bs_as_activate_and_log(mut st, target_name, target_path, zbytes.view_of(), dim_id, opts, cfg, vw, vh, fail_q)
-            },
-            .None => {
-                bs_record_failed_zip_query(mut st, fail_q)
-                bs_as_log_quarantine(mut st, "failed to read shaderpack archive: ${target_path}")
-            },
-        }
-        return
-    }
-
-    if !gl_api.GlDispatch.ready() {
-        return
-    }
-    if st.active_zip_pack.is_none() && st.active_pack == 0u32 && !st.pending_zip_pack_id.is_empty() {
-        let pid: str = st.pending_zip_pack_id.clone()
-        let pid_trimmed: str = pid.trim().clone()
-        let has_dim: bool = frame_bytes.len() >= wire.HF_DIMENSION_ID + 4u64
-        let frame_dim: i32 = if has_dim { wire.get_i32_le(frame_bytes, wire.HF_DIMENSION_ID) } else { 0i32 }
-        if bs_as_find_zip_pack(st, pid_trimmed) is .Some(zidx) {
-            st.pending_zip_pack_id = ""
-            let zi: u64 = zidx.to_u64()
-            if zi < st.zip_packs.len()
-                && bs_as_looks_like_pack_path(pid_trimmed)
-                && bs_as_should_replace_zip_path(st.zip_packs[zi].path, pid_trimmed)
-            {
-                st.zip_packs[zi].path = pid_trimmed.clone()
-            }
-            let _: bool = select_zip_pack(mut st, zidx, true)
-            let target_id: str = st.zip_packs[zi].id.clone()
-            if st.pass_rt.ready && !st.pending_zip_recompile && st.pass_rt.pack_id == target_id {
-                bs_refresh_lighting_flags(mut st)
-                return
-            }
-            if bs_try_reuse_compiled_pack(mut st, zidx, target_id, vw, vh, pid_trimmed) {
-                return
-            }
-            bs_teardown_pass_rt(mut st)
-            let target_ver: u16 = clamp_target_version(st.zip_target_version)
-            let cfg: CoreUpgradeConfig = CoreUpgradeConfig.for_version(target_ver)
-            let opts: ShaderPackOptions = ShaderPackOptions.cloned(st.zip_options)
-            let target_name: str = st.zip_packs[zi].name.clone()
-            let target_path: str = st.zip_packs[zi].path.clone()
-            let dim_id: i32 = if has_dim && frame_dim != 0i32 { frame_dim } else { st.zip_packs[zi].dim_id }
-            if !target_path.is_empty() {
-                match bs_as_read_pack_source_bounded(target_path) {
-                    .Some(zbytes) => {
-                        bs_as_activate_and_log(mut st, target_name, target_path, zbytes.view_of(), dim_id, opts, cfg, vw, vh, pid_trimmed)
-                    },
-                    .None => {
-                        if bs_as_looks_like_pack_path(pid_trimmed) && pid_trimmed != target_path {
-                            match bs_as_read_pack_source_bounded(pid_trimmed) {
-                                .Some(zbytes) => {
-                                    st.zip_packs[zi].path = pid_trimmed.clone()
-                                    bs_as_activate_and_log(mut st, target_name, pid_trimmed, zbytes.view_of(), dim_id, opts, cfg, vw, vh, pid_trimmed)
-                                },
-                                .None => {
-                                    bs_record_failed_zip_query(mut st, pid_trimmed)
-                                    bs_as_log_quarantine(mut st, "failed to read shaderpack archive: ${target_path}")
-                                },
-                            }
-                        } else {
-                            bs_record_failed_zip_query(mut st, pid_trimmed)
-                            bs_as_log_quarantine(mut st, "failed to read shaderpack archive: ${target_path}")
-                        }
-                    },
-                }
-            } else {
-                bs_record_failed_zip_query(mut st, pid_trimmed)
-                bs_as_log_quarantine(mut st, "external shaderpack has no archive path: ${target_id}")
-            }
-        } else if has_zip_extension(pid_trimmed) || bs_as_dir_has_final_fsh(pid_trimmed) {
-            st.pending_zip_pack_id = ""
-            bs_teardown_pass_rt(mut st)
-            let target_ver: u16 = clamp_target_version(st.zip_target_version)
-            let cfg: CoreUpgradeConfig = CoreUpgradeConfig.for_version(target_ver)
-            let opts: ShaderPackOptions = ShaderPackOptions.cloned(st.zip_options)
-            let dim_id: i32 = if has_dim { frame_dim } else { 0i32 }
-            match bs_as_read_pack_source_bounded(pid_trimmed) {
-                .Some(zbytes) => {
-                    bs_as_activate_and_log(mut st, "", pid_trimmed, zbytes.view_of(), dim_id, opts, cfg, vw, vh, pid_trimmed)
-                },
-                .None => {
-                    bs_record_failed_zip_query(mut st, pid_trimmed)
-                    bs_as_log_quarantine(mut st, "failed to read shaderpack archive: ${pid_trimmed}")
-                },
-            }
-        } else if st.has_scanned_once {
-            st.pending_zip_pack_id = ""
-            bs_record_failed_zip_query(mut st, pid_trimmed)
-            bs_as_log_quarantine(mut st, "shaderpack not found: ${pid_trimmed}")
-        }
-    }
-}
-
-priv fn bs_refresh_host_game_dir(mut st: BloodstreamState) needs { marrow.Host } {
+priv fn bs_refresh_host_game_dir(mut st: gpu.ShaderHostState) needs { marrow.Host } {
     let host_gdir_owned: str = marrow.Host.cfg("game_dir", "")
     let host_gdir: str = host_gdir_owned.trim()
     if !host_gdir.is_empty() && host_gdir != st.cached_game_dir {
@@ -2149,7 +261,7 @@ priv fn bs_refresh_host_game_dir(mut st: BloodstreamState) needs { marrow.Host }
     }
 }
 
-priv fn bs_host_tick_inner(mut st: BloodstreamState, handle_drawer_keys: bool) needs { marrow.Host } {
+priv fn bs_host_tick_inner(mut st: gpu.ShaderHostState, handle_drawer_keys: bool) needs { marrow.Host } {
     if !std.f32.is_finite(st.last_scan_elapsed_sec) || st.last_scan_elapsed_sec < 0.0f32 {
         st.last_scan_elapsed_sec = 0.0f32
     }
@@ -2165,7 +277,7 @@ priv fn bs_host_tick_inner(mut st: BloodstreamState, handle_drawer_keys: bool) n
         st.did_boot_scan = true
         bs_as_schedule_rescan_host(mut st, true)
     }
-    sync_host_zip_config(mut st)
+    sh_sync_host_zip_config(mut st)
     if handle_drawer_keys {
         if marrow.Host.tapped(marrow.KEY_B) {
             st.drawer_open = !st.drawer_open
@@ -2174,14 +286,14 @@ priv fn bs_host_tick_inner(mut st: BloodstreamState, handle_drawer_keys: bool) n
                 bs_refresh_host_game_dir(mut st)
                 bs_as_schedule_rescan_host(mut st, false)
             } else {
-                clear_hover_and_revert(mut st)
+                gpu.clear_hover_and_revert(mut st)
                 bs_sync_host_lighting_cfg(mut st)
             }
             marrow.Host.cursor(!st.drawer_open)
         } else if st.drawer_open && marrow.Host.tapped(marrow.KEY_ESCAPE) {
             st.drawer_open = false
             st.scroll_offset = 0i32
-            clear_hover_and_revert(mut st)
+            gpu.clear_hover_and_revert(mut st)
             bs_sync_host_lighting_cfg(mut st)
             marrow.Host.cursor(true)
         }
@@ -2216,7 +328,7 @@ priv fn bs_host_tick_inner(mut st: BloodstreamState, handle_drawer_keys: bool) n
 /// unresolved), advances scan throttle timing and active transitions, and flushes pending
 /// host diagnostic logs. Leaves `st.drawer_open` and cursor grab untouched and does not
 /// poll `KEY_B` or `KEY_ESCAPE`.
-pub fn bs_sync_host_shader_tick(mut st: BloodstreamState) needs { marrow.Host } {
+pub fn bs_sync_host_shader_tick(mut st: gpu.ShaderHostState) needs { marrow.Host } {
     bs_host_tick_inner(mut st, false)
 }
 
@@ -2224,83 +336,24 @@ pub fn bs_sync_host_shader_tick(mut st: BloodstreamState) needs { marrow.Host } 
 /// reversion on close, cursor grab synchronization, `<gameDir>/shaderpacks/` auto-scan
 /// (on boot and throttled to at most once per 2 s on drawer open), host shader
 /// config sync, active transition stepping, and host diagnostic log flushing.
-pub fn on_tick(mut st: BloodstreamState) needs { marrow.Host } {
+pub fn sh_on_tick(mut st: gpu.ShaderHostState) needs { marrow.Host } {
     bs_host_tick_inner(mut st, true)
 }
 
-priv fn upload_capture_ubo(
-    mut st: BloodstreamState,
-    mut g: gpu.GpuPipeline,
-    frame_bytes: [u8],
-    capture_pack: u32,
-) needs { gl_api.GlDispatch } {
-    let saved_active: u32 = st.active_pack
-    let saved_prog: f32 = st.trans_progress
-    st.active_pack = capture_pack
-    st.trans_progress = 1.0f32
-    pack_ubo(mut st, frame_bytes)
-    gpu.upload_blood_ubo(mut g, st.ubo_buf, gpu.BLOOD_UBO_SLOT)
-    st.active_pack = saved_active
-    st.trans_progress = saved_prog
-}
-
-/// Returns `true` when a deferred `<gameDir>/shaderpacks/` scan is queued for the
-/// next `legacy_on_world_post` invocation.
-pub fn has_pending_shaderpacks_scan(st: BloodstreamState) -> bool {
-    st.pending_shaderpacks_scan
-}
-
-/// Returns `true` when `legacy_on_world_post` skips execution because preset `0` (`Off`) is
-/// active with no in-flight transition sweep, no GPU-ready external `.zip` runtime,
-/// and no pending `<gameDir>/shaderpacks/` scan.
-pub fn should_skip_world_post(st: BloodstreamState) -> bool {
-    st.active_pack == 0u32
-        && !st.transition.active
-        && !(st.active_zip_pack.is_some() && st.pass_rt.ready)
-        && !st.pending_shaderpacks_scan
-}
-
-/// Executes Bloodstream's Tier A post-world pass: ensures programs, flushes any queued
-/// mid-sweep retarget, steps the active transition, packs and uploads `BloodUbo`, and
-/// calls `gpu.run_tier_a_composite`. Skips cleanly when preset `0` (`Off`) is idle.
-pub fn legacy_on_world_post(
-    mut st: BloodstreamState,
+/// Executes Bloodstream's post-world pass on `gpu.ShaderHostState`, running any
+/// deferred filesystem shaderpack scan, lazy on-disk ZIP activation, and disk-cached
+/// Tier A program compilation around `gpu.sh_world_post_begin` / `sh_world_post_run_zip` /
+/// `sh_world_post_run_tier_a`.
+pub fn sh_legacy_on_world_post(
+    mut st: gpu.ShaderHostState,
     mut g: gpu.GpuPipeline,
     frame_bytes: [u8],
     main_fbo: u32,
     main_color: u32,
     main_depth: u32,
 ) -> u64 needs { gl_api.GlDispatch, std.sys.Fs } {
-    if g.width != st.last_trans_w || g.height != st.last_trans_h {
-        st.has_valid_trans_prev = false
-    }
-    if should_skip_world_post(st)
-        && st.active_zip_pack.is_none()
-        && st.committed_zip_pack.is_none()
-        && st.pending_zip_pack_id.is_empty()
-        && !st.pending_gpu_retarget
-        && !st.pending_gbuffer_sync
-        && !bs_has_pass_rt_resources(st.pass_rt)
-        && st.active_compiled_pack.is_none()
-    {
-        st.pass_rt.host_gbuffers_bound = false
-        st.pass_rt.host_shadow_bound = false
-        st.trans_needs_capture = false
+    if !gpu.sh_world_post_begin(mut st, mut g) {
         return g.last_gpu_ns
-    }
-
-    if st.pending_gpu_retarget {
-        st.pending_gpu_retarget = false
-        if st.transition.active {
-            let target: u32 = st.transition.to_pack
-            let dur: f32 = pr_sanitize_pos_f32(st.transition.duration, 0.420f32)
-            let mode: u32 = st.transition.mode
-            if st.prev_to_pack != target {
-                st.transition.to_pack = st.prev_to_pack
-            }
-            gpu.retarget_transition(mut st.transition, mut g, target, dur, mode)
-            st.trans_progress = if st.transition.active { 0.0f32 } else { 1.0f32 }
-        }
     }
 
     if st.pending_shaderpacks_scan {
@@ -2322,7 +375,7 @@ pub fn legacy_on_world_post(
         && st.committed_zip_pack.is_none()
         && st.pending_zip_pack_id.is_empty()
     {
-        bs_teardown_pass_rt(mut st)
+        gpu.bs_teardown_pass_rt(mut st)
     }
 
     let fb_w: u32 = if g.width > 0i32 {
@@ -2342,225 +395,26 @@ pub fn legacy_on_world_post(
     let needs_zip_sync: bool = if !st.pending_zip_pack_id.is_empty() {
         true
     } else if st.active_zip_pack.is_some() {
-        !bs_is_active_zip_ready(st)
+        !gpu.bs_is_active_zip_ready(st)
     } else {
         false
     }
     if needs_zip_sync {
         maybe_activate_pending_zip_gpu(mut st, frame_bytes, fb_w, fb_h)
         if st.active_zip_pack.is_none() && st.committed_zip_pack.is_none() {
-            bs_teardown_pass_rt(mut st)
+            gpu.bs_teardown_pass_rt(mut st)
         }
     }
 
-    if active_source_kind(st) == .ExternalZipPack && st.pass_rt.ready {
-        st.trans_needs_capture = false
-        if g.width > 0i32 && g.height > 0i32 {
-            let gw_raw: u32 = g.width.to_u32()
-            let gh_raw: u32 = g.height.to_u32()
-            let gw: u32 = if gw_raw > gpu.MAX_PASS_TARGET_DIM { gpu.MAX_PASS_TARGET_DIM } else { gw_raw }
-            let gh: u32 = if gh_raw > gpu.MAX_PASS_TARGET_DIM { gpu.MAX_PASS_TARGET_DIM } else { gh_raw }
-            if gw != st.pass_rt.view_w || gh != st.pass_rt.view_h {
-                let resize_err: Option<str> = .None
-                let resized_ok: bool = false
-                if st.active_compiled_pack is .Some(cp) {
-                    if PassGraphRuntime.init(mut st.pass_rt, cp, gw, gh) is .Err(diag) {
-                        resize_err = .Some(format_stage_diagnostic(diag))
-                    } else {
-                        resized_ok = true
-                    }
-                }
-                if resize_err is .Some(msg) {
-                    bs_as_log_quarantine(mut st, msg)
-                    return g.last_gpu_ns
-                }
-                if resized_ok {
-                    st.pending_gbuffer_sync = false
-                    if st.active_zip_pack is .Some(zidx) && zidx.to_u64() < st.zip_packs.len() {
-                        st.pass_rt.pack_id = st.zip_packs[zidx.to_u64()].id.clone()
-                    }
-                    bs_reset_gpu_lighting_flags(mut st)
-                    bs_refresh_lighting_flags(mut st)
-                }
-            }
-        }
-        if st.pending_gbuffer_sync && (!st.pass_rt.gbuffers_enabled || gl_api.GlDispatch.ready()) {
-            let _: bool = pr_ensure_gbuffer_targets(mut st.pass_rt)
-            st.pending_gbuffer_sync = false
-        }
-        if bs_has_pending_msfu(st) {
-            if !st.pass_rt.msfu_pending {
-                let _: bool = pr_apply_msfu_bytes(mut st.pass_rt, st.pending_msfu_bytes)
-            }
-            st.has_pending_msfu = false
-        }
-        let uniforms: gpu.IrisUniformBlock = build_iris_uniforms_from_frame(frame_bytes, st.pass_rt.view_w, st.pass_rt.view_h)
-        let uses_wrap_zip: bool = main_fbo == 0u32 && main_color != 0u32
-        let target_fbo_zip: u32 = if uses_wrap_zip && g.wrap_fbo != 0u32 { g.wrap_fbo } else { main_fbo }
-        let geom_bound: bool = st.pass_rt.gbuffers_enabled && st.pass_rt.gbuffer_ready && st.pass_rt.host_gbuffers_bound
-        if !PassGraphRuntime.execute_with_targets(mut st.pass_rt, uniforms, target_fbo_zip, main_color, main_depth, geom_bound) {
-            let err_msg: str = if st.pass_rt.last_error.is_empty() {
-                "external shaderpack pass execution failed"
-            } else {
-                st.pass_rt.last_error.clone()
-            }
-            bs_as_log_quarantine(mut st, err_msg)
-        }
-        st.pass_rt.host_gbuffers_bound = false
-        st.pass_rt.host_shadow_bound = false
+    if gpu.sh_world_post_run_zip(mut st, mut g, frame_bytes, main_fbo, main_color, main_depth) {
         return g.last_gpu_ns
     }
-
-    st.pass_rt.host_gbuffers_bound = false
-    st.pass_rt.host_shadow_bound = false
-    if should_skip_world_post(st) {
+    if gpu.should_skip_world_post(st) {
         st.trans_needs_capture = false
         return g.last_gpu_ns
     }
-
     ensure_programs(mut st, mut g)
-
-    let has_frame_id: bool = frame_bytes.len() >= wire.HF_FRAME_INDEX + 8u64
-    let frame_id: u64 = if has_frame_id { wire.get_u64_le(frame_bytes, wire.HF_FRAME_INDEX) } else { NO_FRAME }
-    let dt: f32 = if frame_bytes.len() >= wire.HF_DT_SEC + 4u64 {
-        wire.get_f32_le(frame_bytes, wire.HF_DT_SEC)
-    } else {
-        1.0f32 / 60.0f32
-    }
-    if st.transition.active {
-        if !has_frame_id || st.last_stepped_frame != frame_id {
-            st.trans_progress = math.clamp01(gpu.step_transition(mut st.transition, dt))
-            if has_frame_id {
-                st.last_stepped_frame = frame_id
-            }
-        }
-    } else {
-        st.trans_progress = 1.0f32
-    }
-
-    // While idle, gpu.run_tier_a_composite skips copying into trans_prev_fbo.
-    // Capture the outgoing preset once at the exact moment a 0 -> N, N -> M, or N -> 0
-    // transition begins so the outgoing wipe side stays pixel-aligned at every camera pose.
-    let uses_wrap: bool = main_fbo == 0u32 && main_color != 0u32
-    if st.trans_needs_capture {
-        if !st.transition.active || st.trans_progress >= 0.999f32 {
-            st.trans_needs_capture = false
-        } else if g.ready && g.width > 0i32 && g.height > 0i32 && g.trans_prev_fbo != 0u32 && g.hdr_fbo != 0u32 {
-            if st.prog_trans == 0u32 {
-                st.trans_needs_capture = false
-            } else {
-                let capture_pack: u32 = st.trans_capture_pack
-                let primed_ubo: bool = false
-                if !st.has_valid_trans_prev {
-                    // Prime gpu's internal trans_prev_valid flag via an active identity pass
-                    // (UBO trans.x = 1.0 keeps FSH_TRANSITION returning colB unchanged even if
-                    // trans_prev_valid was already set before destroy()).
-                    upload_capture_ubo(mut st, mut g, frame_bytes, capture_pack)
-                    primed_ubo = true
-                    let _: u64 = gpu.run_tier_a_composite(
-                        mut g,
-                        main_fbo,
-                        main_color,
-                        main_depth,
-                        0u32,
-                        0u32,
-                        0u32,
-                        0u32,
-                        st.prog_trans,
-                        0.0f32,
-                    )
-                    if !uses_wrap || g.wrap_fbo != 0u32 {
-                        st.has_valid_trans_prev = true
-                        st.last_trans_w = g.width
-                        st.last_trans_h = g.height
-                    }
-                }
-                let target_fbo: u32 = if uses_wrap { g.wrap_fbo } else { main_fbo }
-                if st.has_valid_trans_prev && (!uses_wrap || target_fbo != 0u32) {
-                    if capture_pack != 0u32 && g.trans_cur_fbo != 0u32 && (st.prog_composite != 0u32 || st.prog_final != 0u32) {
-                        // Preserve untouched vanilla in trans_cur_fbo, render the outgoing preset
-                        // once into target_fbo, copy it into trans_prev_fbo, then restore vanilla.
-                        gl_api.GlDispatch.save_state()
-                        gl_api.GlDispatch.blit_color(target_fbo, g.trans_cur_fbo, g.width, g.height, g.width, g.height, 0i32)
-                        gl_api.GlDispatch.restore_state()
-                        if !primed_ubo {
-                            upload_capture_ubo(mut st, mut g, frame_bytes, capture_pack)
-                        }
-                        let _: u64 = gpu.run_tier_a_composite(
-                            mut g,
-                            main_fbo,
-                            main_color,
-                            main_depth,
-                            st.prog_composite,
-                            st.prog_bloom_down,
-                            st.prog_bloom_up,
-                            st.prog_final,
-                            0u32,
-                            1.0f32,
-                        )
-                        gl_api.GlDispatch.save_state()
-                        gl_api.GlDispatch.blit_color(target_fbo, g.trans_prev_fbo, g.width, g.height, g.width, g.height, 0i32)
-                        gl_api.GlDispatch.blit_color(g.trans_cur_fbo, target_fbo, g.width, g.height, g.width, g.height, 0i32)
-                        gl_api.GlDispatch.restore_state()
-                    } else {
-                        // Capture live vanilla color directly into trans_prev_fbo (also guarantees
-                        // freshness when trans_prev_valid was already set before destroy()).
-                        gl_api.GlDispatch.save_state()
-                        gl_api.GlDispatch.blit_color(target_fbo, g.trans_prev_fbo, g.width, g.height, g.width, g.height, 0i32)
-                        gl_api.GlDispatch.restore_state()
-                    }
-                    st.trans_needs_capture = false
-                }
-            }
-        }
-    }
-
-    pack_ubo(mut st, frame_bytes)
-    gpu.upload_blood_ubo(mut g, st.ubo_buf, gpu.BLOOD_UBO_SLOT)
-    let elapsed: u64 = gpu.run_tier_a_composite(
-        mut g,
-        main_fbo,
-        main_color,
-        main_depth,
-        st.prog_composite,
-        st.prog_bloom_down,
-        st.prog_bloom_up,
-        st.prog_final,
-        st.prog_trans,
-        math.clamp01(st.trans_progress),
-    )
-    let ran_transition: bool = st.prog_trans != 0u32 && math.clamp01(st.trans_progress) < 0.999f32
-    if ran_transition && g.ready && g.width > 0i32 && g.height > 0i32 && g.hdr_fbo != 0u32 && g.trans_prev_fbo != 0u32 && (!uses_wrap || g.wrap_fbo != 0u32) {
-        st.has_valid_trans_prev = true
-        st.last_trans_w = g.width
-        st.last_trans_h = g.height
-    }
-    elapsed
-}
-
-priv fn contains_icase(haystack: str, needle: str) -> bool {
-    let hb: [u8] = haystack
-    let nb: [u8] = needle
-    let nlen: u64 = nb.len()
-    if nlen == 0u64 {
-        return true
-    }
-    if nlen > hb.len() {
-        return false
-    }
-    let start: u64 = 0u64
-    let limit: u64 = hb.len() - nlen
-    while start <= limit {
-        let j: u64 = 0u64
-        while j < nlen && ascii_lower_byte(hb[start + j]) == ascii_lower_byte(nb[j]) {
-            j += 1u64
-        }
-        if j == nlen {
-            return true
-        }
-        start += 1u64
-    }
-    false
+    gpu.sh_world_post_run_tier_a(mut st, mut g, frame_bytes, main_fbo, main_color, main_depth)
 }
 
 priv fn bs_rect_is_finite(r: marrow.Rect) -> bool {
@@ -2579,7 +433,7 @@ priv fn v2_hud_suppressed() -> bool needs { marrow.Core } {
     parse_hud_hidden_cfg(marrow.Core.cfg_get_str(HUD_HIDDEN_CFG_KEY, ""))
 }
 
-priv fn bs_zip_has_any_empty_or_dup(st: BloodstreamState) -> bool {
+priv fn bs_zip_has_any_empty_or_dup(st: gpu.ShaderHostState) -> bool {
     let n: u64 = st.zip_packs.len()
     let i: u64 = 0u64
     while i < n {
@@ -2599,7 +453,7 @@ priv fn bs_zip_has_any_empty_or_dup(st: BloodstreamState) -> bool {
     false
 }
 
-priv fn bs_zip_raw_exists_after(st: BloodstreamState, after: u64, cand: str) -> bool {
+priv fn bs_zip_raw_exists_after(st: gpu.ShaderHostState, after: u64, cand: str) -> bool {
     let j: u64 = after + 1u64
     while j < st.zip_packs.len() {
         if st.zip_packs[j].id.trim() == cand {
@@ -2610,7 +464,7 @@ priv fn bs_zip_raw_exists_after(st: BloodstreamState, after: u64, cand: str) -> 
     false
 }
 
-priv fn bs_zip_row_node_id(st: BloodstreamState, zidx: u32) -> str {
+priv fn bs_zip_row_node_id(st: gpu.ShaderHostState, zidx: u32) -> str {
     let target: u64 = zidx.to_u64()
     if target >= st.zip_packs.len() {
         return "bloodstream.pack.zip.slot-${target}"
@@ -2626,7 +480,7 @@ priv fn bs_zip_row_node_id(st: BloodstreamState, zidx: u32) -> str {
         let base: str = if ri.is_empty() { "slot-${i}" } else { ri.clone() }
         let cand: str = base.clone()
         let suffix: u64 = 2u64
-        while bs_as_str_vec_contains(assigned, cand) || (suffix > 2u64 && bs_zip_raw_exists_after(st, i, cand)) {
+        while gpu.bs_as_str_vec_contains(assigned, cand) || (suffix > 2u64 && bs_zip_raw_exists_after(st, i, cand)) {
             cand = "${base}-${suffix}"
             suffix += 1u64
         }
@@ -2685,7 +539,7 @@ priv fn bs_zip_opt_node_id(options: [glsl.ShaderOption], target: u64) -> str {
         let base: str = if ri.is_empty() { "slot-${i}" } else { ri.clone() }
         let cand: str = base.clone()
         let suffix: u64 = 2u64
-        while bs_as_str_vec_contains(assigned, cand) || (suffix > 2u64 && bs_opt_raw_exists_after(options, i, cand)) {
+        while gpu.bs_as_str_vec_contains(assigned, cand) || (suffix > 2u64 && bs_opt_raw_exists_after(options, i, cand)) {
             cand = "${base}-${suffix}"
             suffix += 1u64
         }
@@ -2704,24 +558,24 @@ priv fn pt_in_rect(px: f32, py: f32, r: marrow.Rect) -> bool {
 }
 
 priv fn persist_pack_cfg(idx: u32, instant: bool) needs { marrow.Host } {
-    let kind: PackSourceKind = if idx == 0u32 { .Off } else { .BuiltinLdrPreset }
+    let kind: gpu.PackSourceKind = if idx == 0u32 { .Off } else { .BuiltinLdrPreset }
     marrow.Host.set_cfg("bloodstream.pack", "${idx}")
-    marrow.Host.set_cfg("bloodstream.source_kind", pack_source_kind_label(kind))
+    marrow.Host.set_cfg("bloodstream.source_kind", gpu.pack_source_kind_label(kind))
     marrow.Host.set_cfg("bloodstream.zip_pack", "")
     marrow.Host.set_cfg("bloodstream.pack_instant", if instant { "true" } else { "false" })
 }
 
-priv fn persist_zip_cfg(st: BloodstreamState, zidx: u32) needs { marrow.Host } {
+priv fn persist_zip_cfg(st: gpu.ShaderHostState, zidx: u32) needs { marrow.Host } {
     let zid: str = if zidx.to_u64() < st.zip_packs.len() { st.zip_packs[zidx.to_u64()].id.clone() } else { "" }
     marrow.Host.set_cfg("bloodstream.pack", "0")
-    marrow.Host.set_cfg("bloodstream.source_kind", pack_source_kind_label(.ExternalZipPack))
+    marrow.Host.set_cfg("bloodstream.source_kind", gpu.pack_source_kind_label(.ExternalZipPack))
     marrow.Host.set_cfg("bloodstream.zip_pack", zid)
     marrow.Host.set_cfg("bloodstream.zip_profile", st.zip_options.profile)
 }
 
 priv fn persist_knob_cfg(name: str, val: f32) needs { marrow.Host } {
     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64)
-    push_f32_fixed4(mut b, val)
+    gpu.push_f32_fixed4(mut b, val)
     marrow.Host.set_cfg("bloodstream.knob.${name}", std.text.from_utf8_lossy(b.view_of()))
 }
 
@@ -2731,12 +585,12 @@ priv fn preset_status_text(active_pack: u32, zip_count: u32, query_empty: bool, 
             if active_pack == 0u32 {
                 "Off + 30 presets · native LDR"
             } else {
-                "30 presets · ${pack_group(active_pack)}"
+                "30 presets · ${gpu.pack_group(active_pack)}"
             }
         } else if active_pack == 0u32 {
             "Off + 30 presets + ${zip_count} zip"
         } else {
-            "30 presets + ${zip_count} zip · ${pack_group(active_pack)}"
+            "30 presets + ${zip_count} zip · ${gpu.pack_group(active_pack)}"
         }
     } else {
         let noun: str = if zip_count == 0u32 {
@@ -2746,46 +600,46 @@ priv fn preset_status_text(active_pack: u32, zip_count: u32, query_empty: bool, 
         } else {
             "packs"
         }
-        let suffix: str = if active_pack == 0u32 { "native LDR" } else { pack_group(active_pack) }
+        let suffix: str = if active_pack == 0u32 { "native LDR" } else { gpu.pack_group(active_pack) }
         "${match_count} ${noun} · ${suffix}"
     }
 }
 
-priv fn bs_as_zip_display_label(meta: ZipPackMeta) -> str {
-    let leaf: str = bs_as_leaf_name(meta.path)
+priv fn bs_as_zip_display_label(meta: gpu.ZipPackMeta) -> str {
+    let leaf: str = gpu.bs_as_leaf_name(meta.path)
     if meta.name.is_empty() {
         if !leaf.is_empty() { return leaf }
         return meta.id.clone()
     }
-    if !leaf.is_empty() && has_zip_extension(leaf) && !has_zip_extension(meta.name) {
-        if meta.name == display_name_from_path(meta.path) {
+    if !leaf.is_empty() && gpu.has_zip_extension(leaf) && !gpu.has_zip_extension(meta.name) {
+        if meta.name == gpu.display_name_from_path(meta.path) {
             return leaf
         }
     }
     meta.name.clone()
 }
 
-priv fn bs_as_zip_row_lt(st: BloodstreamState, a: u32, b: u32) -> bool {
+priv fn bs_as_zip_row_lt(st: gpu.ShaderHostState, a: u32, b: u32) -> bool {
     let la: str = bs_as_zip_display_label(st.zip_packs[a.to_u64()])
     let lb: str = bs_as_zip_display_label(st.zip_packs[b.to_u64()])
     if la != lb {
-        let lt: bool = bs_as_str_lt_ci(la, lb)
-        let gt: bool = bs_as_str_lt_ci(lb, la)
+        let lt: bool = gpu.bs_as_str_lt_ci(la, lb)
+        let gt: bool = gpu.bs_as_str_lt_ci(lb, la)
         if lt || gt {
             return lt
         }
     }
-    bs_as_str_lt_ci(st.zip_packs[a.to_u64()].id, st.zip_packs[b.to_u64()].id)
+    gpu.bs_as_str_lt_ci(st.zip_packs[a.to_u64()].id, st.zip_packs[b.to_u64()].id)
 }
 
 priv fn bs_as_collect_ordered_pack_rows(
-    st: BloodstreamState,
+    st: gpu.ShaderHostState,
     query: str,
     show_builtin_header: bool,
 ) -> (Vec<u32>, i32) {
-    let rows: Vec<u32> = Vec.with_capacity<u32>(PACK_COUNT.to_u64() + st.zip_packs.len() + 1u64)
+    let rows: Vec<u32> = Vec.with_capacity<u32>(gpu.PACK_COUNT.to_u64() + st.zip_packs.len() + 1u64)
     let match_count: i32 = 0i32
-    if contains_icase(pack_name(0u32), query) || contains_icase(pack_id(0u32), query) || contains_icase(pack_group(0u32), query) {
+    if gpu.contains_icase(gpu.pack_name(0u32), query) || gpu.contains_icase(gpu.pack_id(0u32), query) || gpu.contains_icase(gpu.pack_group(0u32), query) {
         rows.push(0u32)
         match_count += 1i32
     }
@@ -2794,11 +648,11 @@ priv fn bs_as_collect_ordered_pack_rows(
     while zi < st.zip_packs.len() {
         let m_name: str = st.zip_packs[zi].name.clone()
         let m_id: str = st.zip_packs[zi].id.clone()
-        let m_leaf: str = bs_as_leaf_name(st.zip_packs[zi].path)
-        if contains_icase(m_name, query)
-            || contains_icase(m_id, query)
-            || contains_icase(m_leaf, query)
-            || contains_icase("zip shaderpack", query)
+        let m_leaf: str = gpu.bs_as_leaf_name(st.zip_packs[zi].path)
+        if gpu.contains_icase(m_name, query)
+            || gpu.contains_icase(m_id, query)
+            || gpu.contains_icase(m_leaf, query)
+            || gpu.contains_icase("zip shaderpack", query)
         {
             zip_matches.push(zi.to_u32())
         }
@@ -2817,14 +671,14 @@ priv fn bs_as_collect_ordered_pack_rows(
     }
     let zk: u64 = 0u64
     while zk < zip_matches.len() {
-        rows.push(PACK_COUNT + zip_matches[zk])
+        rows.push(gpu.PACK_COUNT + zip_matches[zk])
         match_count += 1i32
         zk += 1u64
     }
     let builtin_matches: Vec<u32> = Vec.new<u32>()
     let bi: u32 = 1u32
-    while bi < PACK_COUNT {
-        if contains_icase(pack_name(bi), query) || contains_icase(pack_id(bi), query) || contains_icase(pack_group(bi), query) {
+    while bi < gpu.PACK_COUNT {
+        if gpu.contains_icase(gpu.pack_name(bi), query) || gpu.contains_icase(gpu.pack_id(bi), query) || gpu.contains_icase(gpu.pack_group(bi), query) {
             builtin_matches.push(bi)
         }
         bi += 1u32
@@ -2841,7 +695,7 @@ priv fn bs_as_collect_ordered_pack_rows(
     (move rows, match_count)
 }
 
-priv fn render_packs_tab(mut st: BloodstreamState, area: marrow.Rect) needs { marrow.Host, marrow.Ui } {
+priv fn render_packs_tab(mut st: gpu.ShaderHostState, area: marrow.Rect) needs { marrow.Host, marrow.Ui } {
     if !bs_rect_is_finite(area) {
         return
     }
@@ -2858,7 +712,7 @@ priv fn render_packs_tab(mut st: BloodstreamState, area: marrow.Rect) needs { ma
     let query: str = st.search.trim()
     y += 30.0f32
 
-    let zip_count: u32 = zip_pack_count(st)
+    let zip_count: u32 = gpu.zip_pack_count(st)
     let (rows, match_count): (Vec<u32>, i32) = bs_as_collect_ordered_pack_rows(st, query, zip_count > 0u32)
     let row_count: i32 = rows.len().to_i32()
 
@@ -2894,17 +748,17 @@ priv fn render_packs_tab(mut st: BloodstreamState, area: marrow.Rect) needs { ma
         let row_rect: marrow.Rect = marrow.rect(x, y, w, ui.ROW_H - 2.0f32)
         if entry_idx == BS_AS_ROW_HEADER_BUILTINS {
             marrow.Ui.text("bloodstream.packs.section.builtins", "Built-in presets (LDR)", x, y + 6.0f32, ui.COLOR_TEXT_MUTED)
-        } else if entry_idx < PACK_COUNT {
+        } else if entry_idx < gpu.PACK_COUNT {
             if pt_in_rect(mx, my, row_rect) {
                 hovered_idx = entry_idx.to_i32()
             }
             let is_committed: bool = st.committed_zip_pack.is_none() && entry_idx == st.committed_pack
             let is_active: bool = st.active_zip_pack.is_none() && entry_idx == st.active_pack
             let prefix: str = if is_committed { "● " } else if is_active { "◐ " } else { "  " }
-            let label: str = "${prefix}${pack_name(entry_idx)}"
-            let slug: str = pack_id(entry_idx)
+            let label: str = "${prefix}${gpu.pack_name(entry_idx)}"
+            let slug: str = gpu.pack_id(entry_idx)
             if marrow.Ui.button("bloodstream.pack.${slug}", label, row_rect) {
-                select_pack_logical(mut st, entry_idx, true, false)
+                gpu.select_pack_logical(mut st, entry_idx, true, false)
                 persist_pack_cfg(entry_idx, st.transition_mode == TRANS_INSTANT)
                 st.last_host_zip_cfg = ""
                 st.last_host_pack_cfg = entry_idx.to_i32()
@@ -2914,7 +768,7 @@ priv fn render_packs_tab(mut st: BloodstreamState, area: marrow.Rect) needs { ma
                 clicked_any = true
             }
         } else {
-            let zidx: u32 = entry_idx - PACK_COUNT
+            let zidx: u32 = entry_idx - gpu.PACK_COUNT
             let is_committed: bool = st.committed_zip_pack == .Some(zidx)
             let is_active: bool = st.active_zip_pack == .Some(zidx)
             let prefix: str = if is_committed { "● " } else if is_active { "◐ " } else { "  " }
@@ -2922,8 +776,8 @@ priv fn render_packs_tab(mut st: BloodstreamState, area: marrow.Rect) needs { ma
             let zslug: str = st.zip_packs[zidx.to_u64()].id.clone()
             let zrow_id: str = bs_zip_row_node_id(st, zidx)
             if marrow.Ui.button(zrow_id, "${prefix}[ZIP] ${zlabel}", row_rect) {
-                bs_clear_failed_zip_hash(mut st)
-                let _: bool = bs_select_zip_pack_dedup(mut st, zidx)
+                gpu.bs_clear_failed_zip_hash(mut st)
+                let _: bool = gpu.bs_select_zip_pack_dedup(mut st, zidx)
                 persist_zip_cfg(st, zidx)
                 st.last_host_zip_cfg = zslug
                 st.last_host_zip_prof_cfg = st.zip_options.profile.clone()
@@ -2947,14 +801,14 @@ priv fn render_packs_tab(mut st: BloodstreamState, area: marrow.Rect) needs { ma
     step_hover_dwell(mut st, hovered_idx, clicked_any)
 
     let status_y: f32 = y + 4.0f32
-    if active_source_kind(st) == .ExternalZipPack && st.active_zip_pack is .Some(zidx) && zidx < zip_count {
-        marrow.Ui.text("bloodstream.packs.status", zip_pack_status_text(st.zip_packs[zidx.to_u64()]), x, status_y, ui.COLOR_TEXT_SEC)
+    if gpu.active_source_kind(st) == .ExternalZipPack && st.active_zip_pack is .Some(zidx) && zidx < zip_count {
+        marrow.Ui.text("bloodstream.packs.status", gpu.zip_pack_status_text(st.zip_packs[zidx.to_u64()]), x, status_y, ui.COLOR_TEXT_SEC)
     } else if !st.pending_zip_pack_id.is_empty() {
-        let plabel: str = bs_as_leaf_name(st.pending_zip_pack_id)
+        let plabel: str = gpu.bs_as_leaf_name(st.pending_zip_pack_id)
         let pshown: str = if plabel.is_empty() { st.pending_zip_pack_id.clone() } else { plabel }
         marrow.Ui.text("bloodstream.packs.status", "Loading ZIP: ${pshown}", x, status_y, ui.COLOR_TEXT_SEC)
     } else if st.active_pack != st.committed_pack || st.active_zip_pack != st.committed_zip_pack {
-        marrow.Ui.text("bloodstream.packs.status", "Preview: ${pack_name(st.active_pack)}", x, status_y, ui.COLOR_CRIMSON)
+        marrow.Ui.text("bloodstream.packs.status", "Preview: ${gpu.pack_name(st.active_pack)}", x, status_y, ui.COLOR_CRIMSON)
     } else if !st.last_pack_error.is_empty() {
         marrow.Ui.text("bloodstream.packs.status", "Err: ${st.last_pack_error}", x, status_y, ui.COLOR_CRIMSON)
     } else {
@@ -2966,23 +820,23 @@ priv fn knob_changed(a: f32, b: f32) -> bool {
     std.f32.is_finite(a) && (!std.f32.is_finite(b) || std.f32.abs(a - b) > 0.0001f32)
 }
 
-priv fn render_zip_options_tab(mut st: BloodstreamState, zidx: u32, area: marrow.Rect) needs { marrow.Host, marrow.Ui } {
+priv fn render_zip_options_tab(mut st: gpu.ShaderHostState, zidx: u32, area: marrow.Rect) needs { marrow.Host, marrow.Ui } {
     if !bs_rect_is_finite(area) {
         return
     }
     let x: f32 = area.x
     let y: f32 = area.y + 4.0f32
     let w: f32 = area.w
-    let meta: ZipPackMeta = clone_zip_pack_meta(st.zip_packs[zidx.to_u64()])
-    let props: glsl.ShaderProps = active_zip_props(st)
+    let meta: gpu.ZipPackMeta = gpu.clone_zip_pack_meta(st.zip_packs[zidx.to_u64()])
+    let props: glsl.ShaderProps = gpu.active_zip_props(st)
     marrow.Ui.text("bloodstream.zip.header", "External ZIP · ${meta.name}", x, y + 4.0f32, ui.COLOR_TEXT_SEC)
     y += ui.ROW_H
 
     if meta.profiles.len() > 0u64 {
         let shown_prof: str = if st.zip_options.profile.is_empty() { "Default" } else { st.zip_options.profile.clone() }
         if marrow.Ui.button("bloodstream.zip.profile", "Profile: ${shown_prof}", marrow.rect(x, y, w, ui.ROW_H - 2.0f32)) {
-            let next_p: str = cycle_pack_profile(meta.profiles.view_of(), st.zip_options.profile)
-            ShaderPackOptions.set_profile(mut st.zip_options, next_p)
+            let next_p: str = gpu.cycle_pack_profile(meta.profiles.view_of(), st.zip_options.profile)
+            gpu.ShaderPackOptions.set_profile(mut st.zip_options, next_p)
             st.pending_zip_recompile = true
             st.dirty_config = true
             marrow.Host.set_cfg("bloodstream.zip_profile", st.zip_options.profile)
@@ -2991,9 +845,9 @@ priv fn render_zip_options_tab(mut st: BloodstreamState, zidx: u32, area: marrow
         y += ui.ROW_H + 2.0f32
     }
 
-    let cur_ver: u16 = clamp_target_version(st.zip_target_version)
+    let cur_ver: u16 = gpu.clamp_target_version(st.zip_target_version)
     if marrow.Ui.button("bloodstream.zip.target", "GLSL: ${cur_ver} core", marrow.rect(x, y, w, ui.ROW_H - 2.0f32)) {
-        st.zip_target_version = if cur_ver == CORE_GLSL_MACOS_VERSION { CORE_GLSL_DEFAULT_VERSION } else { CORE_GLSL_MACOS_VERSION }
+        st.zip_target_version = if cur_ver == gpu.CORE_GLSL_MACOS_VERSION { gpu.CORE_GLSL_DEFAULT_VERSION } else { gpu.CORE_GLSL_MACOS_VERSION }
         st.pending_zip_recompile = true
         st.dirty_config = true
     }
@@ -3008,23 +862,23 @@ priv fn render_zip_options_tab(mut st: BloodstreamState, zidx: u32, area: marrow
         let okind: glsl.OptionKind = meta.options[shown].kind
         let row_r: marrow.Rect = marrow.rect(x, y, w, ui.ROW_H - 4.0f32)
         if okind == .Toggle {
-            let cur_on: bool = match effective_option_enabled(meta.options.view_of(), props, st.zip_options, oname) {
+            let cur_on: bool = match gpu.effective_option_enabled(meta.options.view_of(), props, st.zip_options, oname) {
                 .Some(bv) => bv,
                 .None => meta.options[shown].enabled,
             }
             let next_on: bool = marrow.Ui.toggle(opt_id, opt_lbl, cur_on, row_r)
             if next_on != cur_on {
-                ShaderPackOptions.set_toggle(mut st.zip_options, oname, next_on)
+                gpu.ShaderPackOptions.set_toggle(mut st.zip_options, oname, next_on)
                 st.pending_zip_recompile = true
                 st.dirty_config = true
             }
         } else {
-            let cur_v: str = match effective_option_value(meta.options.view_of(), props, st.zip_options, oname) {
+            let cur_v: str = match gpu.effective_option_value(meta.options.view_of(), props, st.zip_options, oname) {
                 .Some(sv) => move sv,
                 .None => meta.options[shown].default_value.clone(),
             }
             if marrow.Ui.button(opt_id, "${opt_lbl}: ${cur_v}", row_r) {
-                let _ov: Option<glsl.OptionOverride> = toggle_shader_option(mut st.zip_options, meta.options.view_of(), props, oname)
+                let _ov: Option<glsl.OptionOverride> = gpu.toggle_shader_option(mut st.zip_options, meta.options.view_of(), props, oname)
                 st.pending_zip_recompile = true
                 st.dirty_config = true
             }
@@ -3037,11 +891,11 @@ priv fn render_zip_options_tab(mut st: BloodstreamState, zidx: u32, area: marrow
     }
 }
 
-priv fn render_knobs_tab(mut st: BloodstreamState, area: marrow.Rect) needs { marrow.Host, marrow.Ui } {
+priv fn render_knobs_tab(mut st: gpu.ShaderHostState, area: marrow.Rect) needs { marrow.Host, marrow.Ui } {
     if !bs_rect_is_finite(area) {
         return
     }
-    if active_source_kind(st) == .ExternalZipPack && st.active_zip_pack is .Some(zidx) && zidx.to_u64() < st.zip_packs.len() {
+    if gpu.active_source_kind(st) == .ExternalZipPack && st.active_zip_pack is .Some(zidx) && zidx.to_u64() < st.zip_packs.len() {
         render_zip_options_tab(mut st, zidx, area)
         return
     }
@@ -3049,49 +903,49 @@ priv fn render_knobs_tab(mut st: BloodstreamState, area: marrow.Rect) needs { ma
     let y: f32 = area.y + 4.0f32
     let w: f32 = area.w
 
-    let exp: f32 = marrow.Ui.slider("bloodstream.knob.exposure", "Exposure", clamp_exposure(pr_sanitize_finite_f32(st.exposure_mul, 1.0f32)), 0.25f32, 3.0f32, marrow.rect(x, y, w, ui.ROW_H - 4.0f32))
+    let exp: f32 = marrow.Ui.slider("bloodstream.knob.exposure", "Exposure", gpu.clamp_exposure(gpu.pr_sanitize_finite_f32(st.exposure_mul, 1.0f32)), 0.25f32, 3.0f32, marrow.rect(x, y, w, ui.ROW_H - 4.0f32))
     if knob_changed(exp, st.exposure_mul) {
-        st.exposure_mul = clamp_exposure(exp)
+        st.exposure_mul = gpu.clamp_exposure(exp)
         st.dirty_config = true
         persist_knob_cfg("exposure", st.exposure_mul)
     }
     y += ui.ROW_H + 4.0f32
 
-    let bloom: f32 = marrow.Ui.slider("bloodstream.knob.bloom", "Bloom", clamp_bloom(pr_sanitize_finite_f32(st.bloom_mul, 1.0f32)), 0.0f32, 3.0f32, marrow.rect(x, y, w, ui.ROW_H - 4.0f32))
+    let bloom: f32 = marrow.Ui.slider("bloodstream.knob.bloom", "Bloom", gpu.clamp_bloom(gpu.pr_sanitize_finite_f32(st.bloom_mul, 1.0f32)), 0.0f32, 3.0f32, marrow.rect(x, y, w, ui.ROW_H - 4.0f32))
     if knob_changed(bloom, st.bloom_mul) {
-        st.bloom_mul = clamp_bloom(bloom)
+        st.bloom_mul = gpu.clamp_bloom(bloom)
         st.dirty_config = true
         persist_knob_cfg("bloom", st.bloom_mul)
     }
     y += ui.ROW_H + 4.0f32
 
-    let sat: f32 = marrow.Ui.slider("bloodstream.knob.saturation", "Saturation", clamp_sat(pr_sanitize_finite_f32(st.sat_mul, 1.0f32)), 0.0f32, 2.5f32, marrow.rect(x, y, w, ui.ROW_H - 4.0f32))
+    let sat: f32 = marrow.Ui.slider("bloodstream.knob.saturation", "Saturation", gpu.clamp_sat(gpu.pr_sanitize_finite_f32(st.sat_mul, 1.0f32)), 0.0f32, 2.5f32, marrow.rect(x, y, w, ui.ROW_H - 4.0f32))
     if knob_changed(sat, st.sat_mul) {
-        st.sat_mul = clamp_sat(sat)
+        st.sat_mul = gpu.clamp_sat(sat)
         st.dirty_config = true
         persist_knob_cfg("saturation", st.sat_mul)
     }
     y += ui.ROW_H + 4.0f32
 
-    let fog: f32 = marrow.Ui.slider("bloodstream.knob.fog", "Fog", clamp_fog(pr_sanitize_finite_f32(st.fog_mul, 1.0f32)), 0.0f32, 3.0f32, marrow.rect(x, y, w, ui.ROW_H - 4.0f32))
+    let fog: f32 = marrow.Ui.slider("bloodstream.knob.fog", "Fog", gpu.clamp_fog(gpu.pr_sanitize_finite_f32(st.fog_mul, 1.0f32)), 0.0f32, 3.0f32, marrow.rect(x, y, w, ui.ROW_H - 4.0f32))
     if knob_changed(fog, st.fog_mul) {
-        st.fog_mul = clamp_fog(fog)
+        st.fog_mul = gpu.clamp_fog(fog)
         st.dirty_config = true
         persist_knob_cfg("fog", st.fog_mul)
     }
     y += ui.ROW_H + 4.0f32
 
-    let clouds: f32 = marrow.Ui.slider("bloodstream.knob.clouds", "Clouds", clamp_clouds(pr_sanitize_finite_f32(st.clouds_mul, 1.0f32)), 0.0f32, 2.5f32, marrow.rect(x, y, w, ui.ROW_H - 4.0f32))
+    let clouds: f32 = marrow.Ui.slider("bloodstream.knob.clouds", "Clouds", gpu.clamp_clouds(gpu.pr_sanitize_finite_f32(st.clouds_mul, 1.0f32)), 0.0f32, 2.5f32, marrow.rect(x, y, w, ui.ROW_H - 4.0f32))
     if knob_changed(clouds, st.clouds_mul) {
-        st.clouds_mul = clamp_clouds(clouds)
+        st.clouds_mul = gpu.clamp_clouds(clouds)
         st.dirty_config = true
         persist_knob_cfg("clouds", st.clouds_mul)
     }
     y += ui.ROW_H + 4.0f32
 
-    let ao: f32 = marrow.Ui.slider("bloodstream.knob.ao", "AO", clamp_ao(pr_sanitize_finite_f32(st.ao_mul, 1.0f32)), 0.0f32, 2.5f32, marrow.rect(x, y, w, ui.ROW_H - 4.0f32))
+    let ao: f32 = marrow.Ui.slider("bloodstream.knob.ao", "AO", gpu.clamp_ao(gpu.pr_sanitize_finite_f32(st.ao_mul, 1.0f32)), 0.0f32, 2.5f32, marrow.rect(x, y, w, ui.ROW_H - 4.0f32))
     if knob_changed(ao, st.ao_mul) {
-        st.ao_mul = clamp_ao(ao)
+        st.ao_mul = gpu.clamp_ao(ao)
         st.dirty_config = true
         persist_knob_cfg("ao", st.ao_mul)
     }
@@ -3114,7 +968,7 @@ priv fn render_knobs_tab(mut st: BloodstreamState, area: marrow.Rect) needs { ma
     }
 }
 
-priv fn render_fx_tab(mut st: BloodstreamState, area: marrow.Rect) needs { marrow.Host, marrow.Ui } {
+priv fn render_fx_tab(mut st: gpu.ShaderHostState, area: marrow.Rect) needs { marrow.Host, marrow.Ui } {
     if !bs_rect_is_finite(area) {
         return
     }
@@ -3143,22 +997,22 @@ priv fn render_fx_tab(mut st: BloodstreamState, area: marrow.Rect) needs { marro
         st.hover_preview = hp
         st.dirty_config = true
         if !hp {
-            clear_hover_and_revert(mut st)
+            gpu.clear_hover_and_revert(mut st)
         }
     }
     y += ui.ROW_H + 8.0f32
 
-    let mode_label: str = "Transition: ${transition_mode_name(st.transition_mode)}"
+    let mode_label: str = "Transition: ${gpu.transition_mode_name(st.transition_mode)}"
     if marrow.Ui.button("bloodstream.fx.transition", mode_label, marrow.rect(x, y, w, ui.ROW_H - 2.0f32)) {
-        st.transition_mode = next_transition_mode(st.transition_mode)
+        st.transition_mode = gpu.next_transition_mode(st.transition_mode)
         st.dirty_config = true
         persist_knob_cfg("transition_mode", st.transition_mode.to_f32())
     }
     y += ui.ROW_H + 6.0f32
 
-    let ms: f32 = marrow.Ui.slider("bloodstream.fx.speed", "Speed (ms)", clamp_transition_ms(pr_sanitize_finite_f32(st.transition_ms, 420.0f32)), 150.0f32, 900.0f32, marrow.rect(x, y, w, ui.ROW_H - 4.0f32))
+    let ms: f32 = marrow.Ui.slider("bloodstream.fx.speed", "Speed (ms)", gpu.clamp_transition_ms(gpu.pr_sanitize_finite_f32(st.transition_ms, 420.0f32)), 150.0f32, 900.0f32, marrow.rect(x, y, w, ui.ROW_H - 4.0f32))
     if knob_changed(ms, st.transition_ms) {
-        st.transition_ms = clamp_transition_ms(ms)
+        st.transition_ms = gpu.clamp_transition_ms(ms)
         st.dirty_config = true
         persist_knob_cfg("transition_ms", st.transition_ms)
     }
@@ -3176,15 +1030,15 @@ priv fn render_mods_tab(area: marrow.Rect) needs { marrow.Host, marrow.Ui } {
 
 /// Renders the unified right-docked `B` drawer (`Packs` · `Knobs` ·
 /// `FX` · `Mods`) via `marrow.Ui` while `st.drawer_open` is `true`.
-pub fn on_hud(mut st: BloodstreamState) needs { marrow.Host, marrow.Ui, marrow.Gpu } {
+pub fn on_hud(mut st: gpu.ShaderHostState) needs { marrow.Host, marrow.Ui, marrow.Gpu } {
     if !st.drawer_open || host_hud_suppressed() {
         return
     }
     marrow.Ui.push_layer(marrow.UiLayer.Popover)
     defer marrow.Ui.pop_layer()
     let vp: (i32, i32) = marrow.Gpu.viewport()
-    let vw: f32 = if vp.0 > 0i32 { vp.0.to_f32() } else { DEFAULT_VIEW_W }
-    let vh: f32 = if vp.1 > 0i32 { vp.1.to_f32() } else { DEFAULT_VIEW_H }
+    let vw: f32 = if vp.0 > 0i32 { vp.0.to_f32() } else { gpu.DEFAULT_VIEW_W }
+    let vh: f32 = if vp.1 > 0i32 { vp.1.to_f32() } else { gpu.DEFAULT_VIEW_H }
     let px: f32 = if vw > DRAWER_WIDTH + DRAWER_MARGIN * 2.0f32 {
         vw - DRAWER_WIDTH - DRAWER_MARGIN
     } else {
@@ -3195,7 +1049,7 @@ pub fn on_hud(mut st: BloodstreamState) needs { marrow.Host, marrow.Ui, marrow.G
     if !marrow.Ui.panel("bloodstream.drawer", "Bloodstream", marrow.rect(px, DRAWER_MARGIN, DRAWER_WIDTH, ph)) {
         st.drawer_open = false
         st.scroll_offset = 0i32
-        clear_hover_and_revert(mut st)
+        gpu.clear_hover_and_revert(mut st)
         marrow.Host.cursor(true)
         return
     }
@@ -3206,21 +1060,21 @@ pub fn on_hud(mut st: BloodstreamState) needs { marrow.Host, marrow.Ui, marrow.G
     let gap: f32 = 4.0f32
     let tab_w: f32 = (inner_w - gap * 3.0f32) / 4.0f32
 
-    let prev_tab: DrawerTab = st.tab
-    if marrow.Ui.tab("bloodstream.tab.packs", "Packs", st.tab == DrawerTab.Packs, marrow.rect(inner_x, tab_y, tab_w, TAB_H)) {
-        st.tab = DrawerTab.Packs
+    let prev_tab: gpu.DrawerTab = st.tab
+    if marrow.Ui.tab("bloodstream.tab.packs", "Packs", st.tab == gpu.DrawerTab.Packs, marrow.rect(inner_x, tab_y, tab_w, TAB_H)) {
+        st.tab = gpu.DrawerTab.Packs
     }
-    if marrow.Ui.tab("bloodstream.tab.knobs", "Knobs", st.tab == DrawerTab.Knobs, marrow.rect(inner_x + (tab_w + gap), tab_y, tab_w, TAB_H)) {
-        st.tab = DrawerTab.Knobs
+    if marrow.Ui.tab("bloodstream.tab.knobs", "Knobs", st.tab == gpu.DrawerTab.Knobs, marrow.rect(inner_x + (tab_w + gap), tab_y, tab_w, TAB_H)) {
+        st.tab = gpu.DrawerTab.Knobs
     }
-    if marrow.Ui.tab("bloodstream.tab.fx", "FX", st.tab == DrawerTab.Fx, marrow.rect(inner_x + (tab_w + gap) * 2.0f32, tab_y, tab_w, TAB_H)) {
-        st.tab = DrawerTab.Fx
+    if marrow.Ui.tab("bloodstream.tab.fx", "FX", st.tab == gpu.DrawerTab.Fx, marrow.rect(inner_x + (tab_w + gap) * 2.0f32, tab_y, tab_w, TAB_H)) {
+        st.tab = gpu.DrawerTab.Fx
     }
-    if marrow.Ui.tab("bloodstream.tab.mods", "Mods", st.tab == DrawerTab.Mods, marrow.rect(inner_x + (tab_w + gap) * 3.0f32, tab_y, tab_w, TAB_H)) {
-        st.tab = DrawerTab.Mods
+    if marrow.Ui.tab("bloodstream.tab.mods", "Mods", st.tab == gpu.DrawerTab.Mods, marrow.rect(inner_x + (tab_w + gap) * 3.0f32, tab_y, tab_w, TAB_H)) {
+        st.tab = gpu.DrawerTab.Mods
     }
-    if prev_tab == DrawerTab.Packs && st.tab != DrawerTab.Packs {
-        clear_hover_and_revert(mut st)
+    if prev_tab == gpu.DrawerTab.Packs && st.tab != gpu.DrawerTab.Packs {
+        gpu.clear_hover_and_revert(mut st)
     }
 
     let content_y: f32 = tab_y + TAB_H + 8.0f32
@@ -3228,17 +1082,17 @@ pub fn on_hud(mut st: BloodstreamState) needs { marrow.Host, marrow.Ui, marrow.G
     let content_area: marrow.Rect = marrow.rect(inner_x, content_y, inner_w, content_h)
 
     match st.tab {
-        DrawerTab.Packs => render_packs_tab(mut st, content_area),
-        DrawerTab.Knobs => render_knobs_tab(mut st, content_area),
-        DrawerTab.Fx => render_fx_tab(mut st, content_area),
-        DrawerTab.Mods => render_mods_tab(content_area),
+        gpu.DrawerTab.Packs => render_packs_tab(mut st, content_area),
+        gpu.DrawerTab.Knobs => render_knobs_tab(mut st, content_area),
+        gpu.DrawerTab.Fx => render_fx_tab(mut st, content_area),
+        gpu.DrawerTab.Mods => render_mods_tab(content_area),
     }
     bs_sync_host_lighting_cfg(mut st)
     bs_as_flush_host_logs(mut st)
 }
 
 priv fn compact_pack_label(pidx: u32, max_w: f32, scale: f32) -> str {
-    let full: str = pack_name(pidx)
+    let full: str = gpu.pack_name(pidx)
     if ui.measure_text(full, scale) <= max_w {
         return full.clone()
     }
@@ -3254,7 +1108,7 @@ priv fn compact_pack_label(pidx: u32, max_w: f32, scale: f32) -> str {
     full.clone()
 }
 
-priv fn step_hover_dwell(mut st: BloodstreamState, hovered_idx: i32, clicked_any: bool) needs { marrow.Host } {
+priv fn step_hover_dwell(mut st: gpu.ShaderHostState, hovered_idx: i32, clicked_any: bool) needs { marrow.Host } {
     if !st.hover_preview || clicked_any {
         return
     }
@@ -3274,7 +1128,7 @@ priv fn step_hover_dwell(mut st: BloodstreamState, hovered_idx: i32, clicked_any
             let target: u32 = hovered_idx.to_u32()
             st.last_hover_preview = hovered_idx
             if target != st.active_pack || st.active_zip_pack.is_some() {
-                select_pack_logical(mut st, target, false, false)
+                gpu.select_pack_logical(mut st, target, false, false)
             }
         }
     } else {
@@ -3338,11 +1192,11 @@ priv fn draw_pack_row(
     (inter.clicked, inter.hovered)
 }
 
-priv fn render_packs_tab_ui(mut st: BloodstreamState, mut ctx: ui.UiContext, area: marrow.Rect) needs { marrow.Host } {
+priv fn render_packs_tab_ui(mut st: gpu.ShaderHostState, mut ctx: ui.UiContext, area: marrow.Rect) needs { marrow.Host } {
     if !bs_rect_is_finite(area) {
         return
     }
-    let s: f32 = math.clamp_f32(pr_sanitize_pos_f32(ui.ui_scale(ctx), 1.0f32), 1.0f32, 4.0f32)
+    let s: f32 = math.clamp_f32(gpu.pr_sanitize_pos_f32(ui.ui_scale(ctx), 1.0f32), 1.0f32, 4.0f32)
     let x: f32 = area.x
     let y: f32 = area.y
     let w: f32 = area.w
@@ -3352,7 +1206,7 @@ priv fn render_packs_tab_ui(mut st: BloodstreamState, mut ctx: ui.UiContext, are
     let footer_gap: f32 = 4.0f32 * s
 
     let prev_search: str = st.search.clone()
-    let zip_count: u32 = zip_pack_count(st)
+    let zip_count: u32 = gpu.zip_pack_count(st)
     let placeholder: str = if zip_count == 0u32 { "Search presets..." } else { "Search packs..." }
     let next_search: str = ui.input_placeholder(
         mut ctx,
@@ -3440,14 +1294,14 @@ priv fn render_packs_tab_ui(mut st: BloodstreamState, mut ctx: ui.UiContext, are
                     0u8,
                 )
             }
-        } else if entry_idx < PACK_COUNT {
+        } else if entry_idx < gpu.PACK_COUNT {
             let is_committed: bool = st.committed_zip_pack.is_none() && entry_idx == st.committed_pack
             let is_active: bool = st.active_zip_pack.is_none() && entry_idx == st.active_pack
             let selected: bool = is_committed || is_active
             let accent: u32 = if is_committed { 0xDC2626FFu32 } else { 0xF2CF76FFu32 }
             let display: str = compact_pack_label(entry_idx, max_text_w, s)
-            let full_name: str = pack_name(entry_idx)
-            let slug: str = pack_id(entry_idx)
+            let full_name: str = gpu.pack_name(entry_idx)
+            let slug: str = gpu.pack_id(entry_idx)
             let (clicked, hovered): (bool, bool) = draw_pack_row(
                 mut ctx,
                 "bloodstream.pack.${slug}",
@@ -3462,7 +1316,7 @@ priv fn render_packs_tab_ui(mut st: BloodstreamState, mut ctx: ui.UiContext, are
                 hovered_idx = entry_idx.to_i32()
             }
             if clicked {
-                select_pack_logical(mut st, entry_idx, true, false)
+                gpu.select_pack_logical(mut st, entry_idx, true, false)
                 persist_pack_cfg(entry_idx, st.transition_mode == TRANS_INSTANT)
                 st.last_host_zip_cfg = ""
                 st.last_host_pack_cfg = entry_idx.to_i32()
@@ -3472,7 +1326,7 @@ priv fn render_packs_tab_ui(mut st: BloodstreamState, mut ctx: ui.UiContext, are
                 clicked_any = true
             }
         } else {
-            let zidx: u32 = entry_idx - PACK_COUNT
+            let zidx: u32 = entry_idx - gpu.PACK_COUNT
             let is_committed: bool = st.committed_zip_pack == .Some(zidx)
             let is_active: bool = st.active_zip_pack == .Some(zidx)
             let selected: bool = is_committed || is_active
@@ -3492,8 +1346,8 @@ priv fn render_packs_tab_ui(mut st: BloodstreamState, mut ctx: ui.UiContext, are
                 s,
             )
             if clicked {
-                bs_clear_failed_zip_hash(mut st)
-                let _: bool = bs_select_zip_pack_dedup(mut st, zidx)
+                gpu.bs_clear_failed_zip_hash(mut st)
+                let _: bool = gpu.bs_select_zip_pack_dedup(mut st, zidx)
                 persist_zip_cfg(st, zidx)
                 st.last_host_zip_cfg = zslug
                 st.last_host_zip_prof_cfg = st.zip_options.profile.clone()
@@ -3517,15 +1371,15 @@ priv fn render_packs_tab_ui(mut st: BloodstreamState, mut ctx: ui.UiContext, are
 
     let status_y: f32 = well_y + well_h + footer_gap + std.f32.floor((footer_h - ui.FONT_CAP_H * s) * 0.5f32)
     let status_w: f32 = if w > s * 2.0f32 { w - s * 2.0f32 } else { 0.0f32 }
-    if active_source_kind(st) == .ExternalZipPack && st.active_zip_pack is .Some(zidx) && zidx < zip_count {
-        let ztxt: str = zip_pack_status_text(st.zip_packs[zidx.to_u64()])
+    if gpu.active_source_kind(st) == .ExternalZipPack && st.active_zip_pack is .Some(zidx) && zidx < zip_count {
+        let ztxt: str = gpu.zip_pack_status_text(st.zip_packs[zidx.to_u64()])
         ui.text(mut ctx, "bloodstream.packs.status", ui.truncate_text(ztxt, status_w, s), x + s, status_y, 0xB4BAC8FFu32)
     } else if !st.pending_zip_pack_id.is_empty() {
-        let plabel: str = bs_as_leaf_name(st.pending_zip_pack_id)
+        let plabel: str = gpu.bs_as_leaf_name(st.pending_zip_pack_id)
         let pshown: str = if plabel.is_empty() { st.pending_zip_pack_id.clone() } else { plabel }
         ui.text(mut ctx, "bloodstream.packs.status", ui.truncate_text("Loading ZIP: ${pshown}", status_w, s), x + s, status_y, 0xB4BAC8FFu32)
     } else if st.active_pack != st.committed_pack || st.active_zip_pack != st.committed_zip_pack {
-        let preview_txt: str = ui.truncate_text("Preview: ${pack_name(st.active_pack)}", status_w, s)
+        let preview_txt: str = ui.truncate_text("Preview: ${gpu.pack_name(st.active_pack)}", status_w, s)
         ui.text(mut ctx, "bloodstream.packs.status", preview_txt, x + s, status_y, 0xF2CF76FFu32)
     } else if !st.last_pack_error.is_empty() {
         let err_txt: str = ui.truncate_text("Err: ${st.last_pack_error}", status_w, s)
@@ -3536,18 +1390,18 @@ priv fn render_packs_tab_ui(mut st: BloodstreamState, mut ctx: ui.UiContext, are
     }
 }
 
-priv fn render_zip_options_tab_ui(mut st: BloodstreamState, zidx: u32, mut ctx: ui.UiContext, area: marrow.Rect) needs { marrow.Host } {
+priv fn render_zip_options_tab_ui(mut st: gpu.ShaderHostState, zidx: u32, mut ctx: ui.UiContext, area: marrow.Rect) needs { marrow.Host } {
     if !bs_rect_is_finite(area) {
         return
     }
-    let s: f32 = math.clamp_f32(pr_sanitize_pos_f32(ui.ui_scale(ctx), 1.0f32), 1.0f32, 4.0f32)
+    let s: f32 = math.clamp_f32(gpu.pr_sanitize_pos_f32(ui.ui_scale(ctx), 1.0f32), 1.0f32, 4.0f32)
     let x: f32 = area.x
     let y: f32 = area.y + s
     let w: f32 = area.w
     let row_h: f32 = 13.0f32 * s
     let ctrl_h: f32 = if s >= 2.0f32 { 28.0f32 } else { 15.0f32 }
-    let meta: ZipPackMeta = clone_zip_pack_meta(st.zip_packs[zidx.to_u64()])
-    let props: glsl.ShaderProps = active_zip_props(st)
+    let meta: gpu.ZipPackMeta = gpu.clone_zip_pack_meta(st.zip_packs[zidx.to_u64()])
+    let props: glsl.ShaderProps = gpu.active_zip_props(st)
 
     let hdr: str = ui.truncate_text("External ZIP · ${meta.name}", w, s)
     ui.text(mut ctx, "bloodstream.zip.header", hdr, x, y + s * 2.0f32, 0xB4BAC8FFu32)
@@ -3556,8 +1410,8 @@ priv fn render_zip_options_tab_ui(mut st: BloodstreamState, zidx: u32, mut ctx: 
     if meta.profiles.len() > 0u64 {
         let shown_prof: str = if st.zip_options.profile.is_empty() { "Default" } else { st.zip_options.profile.clone() }
         if ui.button(mut ctx, "bloodstream.zip.profile", "Profile: ${shown_prof}", marrow.rect(x, y, w, ctrl_h)) {
-            let next_p: str = cycle_pack_profile(meta.profiles.view_of(), st.zip_options.profile)
-            ShaderPackOptions.set_profile(mut st.zip_options, next_p)
+            let next_p: str = gpu.cycle_pack_profile(meta.profiles.view_of(), st.zip_options.profile)
+            gpu.ShaderPackOptions.set_profile(mut st.zip_options, next_p)
             st.pending_zip_recompile = true
             st.dirty_config = true
             marrow.Host.set_cfg("bloodstream.zip_profile", st.zip_options.profile)
@@ -3566,9 +1420,9 @@ priv fn render_zip_options_tab_ui(mut st: BloodstreamState, zidx: u32, mut ctx: 
         y += ctrl_h + s * 2.0f32
     }
 
-    let cur_ver: u16 = clamp_target_version(st.zip_target_version)
+    let cur_ver: u16 = gpu.clamp_target_version(st.zip_target_version)
     if ui.button(mut ctx, "bloodstream.zip.target", "GLSL: ${cur_ver} core", marrow.rect(x, y, w, ctrl_h)) {
-        st.zip_target_version = if cur_ver == CORE_GLSL_MACOS_VERSION { CORE_GLSL_DEFAULT_VERSION } else { CORE_GLSL_MACOS_VERSION }
+        st.zip_target_version = if cur_ver == gpu.CORE_GLSL_MACOS_VERSION { gpu.CORE_GLSL_DEFAULT_VERSION } else { gpu.CORE_GLSL_MACOS_VERSION }
         st.pending_zip_recompile = true
         st.dirty_config = true
     }
@@ -3582,25 +1436,25 @@ priv fn render_zip_options_tab_ui(mut st: BloodstreamState, zidx: u32, mut ctx: 
         let opt_lbl: str = if oname.trim().is_empty() { "opt-${shown}" } else { oname.clone() }
         let okind: glsl.OptionKind = meta.options[shown].kind
         if okind == .Toggle {
-            let cur_on: bool = match effective_option_enabled(meta.options.view_of(), props, st.zip_options, oname) {
+            let cur_on: bool = match gpu.effective_option_enabled(meta.options.view_of(), props, st.zip_options, oname) {
                 .Some(bv) => bv,
                 .None => meta.options[shown].enabled,
             }
             let next_on: bool = ui.toggle(mut ctx, opt_id, opt_lbl, cur_on, marrow.rect(x, y, w, row_h))
             if next_on != cur_on {
-                ShaderPackOptions.set_toggle(mut st.zip_options, oname, next_on)
+                gpu.ShaderPackOptions.set_toggle(mut st.zip_options, oname, next_on)
                 st.pending_zip_recompile = true
                 st.dirty_config = true
             }
             y += row_h + s * 2.0f32
         } else {
-            let cur_v: str = match effective_option_value(meta.options.view_of(), props, st.zip_options, oname) {
+            let cur_v: str = match gpu.effective_option_value(meta.options.view_of(), props, st.zip_options, oname) {
                 .Some(sv) => move sv,
                 .None => meta.options[shown].default_value.clone(),
             }
             let lbl: str = ui.truncate_text("${opt_lbl}: ${cur_v}", if w > s * 6.0f32 { w - s * 6.0f32 } else { 0.0f32 }, s)
             if ui.button(mut ctx, opt_id, lbl, marrow.rect(x, y, w, ctrl_h)) {
-                let _ov: Option<glsl.OptionOverride> = toggle_shader_option(mut st.zip_options, meta.options.view_of(), props, oname)
+                let _ov: Option<glsl.OptionOverride> = gpu.toggle_shader_option(mut st.zip_options, meta.options.view_of(), props, oname)
                 st.pending_zip_recompile = true
                 st.dirty_config = true
             }
@@ -3613,43 +1467,43 @@ priv fn render_zip_options_tab_ui(mut st: BloodstreamState, zidx: u32, mut ctx: 
     }
 }
 
-priv fn render_knobs_tab_ui(mut st: BloodstreamState, mut ctx: ui.UiContext, area: marrow.Rect) needs { marrow.Host } {
+priv fn render_knobs_tab_ui(mut st: gpu.ShaderHostState, mut ctx: ui.UiContext, area: marrow.Rect) needs { marrow.Host } {
     if !bs_rect_is_finite(area) {
         return
     }
-    if active_source_kind(st) == .ExternalZipPack && st.active_zip_pack is .Some(zidx) && zidx.to_u64() < st.zip_packs.len() {
+    if gpu.active_source_kind(st) == .ExternalZipPack && st.active_zip_pack is .Some(zidx) && zidx.to_u64() < st.zip_packs.len() {
         render_zip_options_tab_ui(mut st, zidx, mut ctx, area)
         return
     }
-    let s: f32 = math.clamp_f32(pr_sanitize_pos_f32(ui.ui_scale(ctx), 1.0f32), 1.0f32, 4.0f32)
+    let s: f32 = math.clamp_f32(gpu.pr_sanitize_pos_f32(ui.ui_scale(ctx), 1.0f32), 1.0f32, 4.0f32)
     let x: f32 = area.x
     let y: f32 = area.y + s
     let w: f32 = area.w
     let ctrl_h: f32 = if s >= 2.0f32 { 28.0f32 } else { 15.0f32 }
     let step: f32 = ctrl_h + s * 3.0f32
 
-    let exp: f32 = ui.slider(mut ctx, "bloodstream.knob.exposure", "Exposure", clamp_exposure(pr_sanitize_finite_f32(st.exposure_mul, 1.0f32)), 0.25f32, 3.0f32, marrow.rect(x, y, w, ctrl_h))
-    if knob_changed(exp, st.exposure_mul) { st.exposure_mul = clamp_exposure(exp); st.dirty_config = true; persist_knob_cfg("exposure", st.exposure_mul) }
+    let exp: f32 = ui.slider(mut ctx, "bloodstream.knob.exposure", "Exposure", gpu.clamp_exposure(gpu.pr_sanitize_finite_f32(st.exposure_mul, 1.0f32)), 0.25f32, 3.0f32, marrow.rect(x, y, w, ctrl_h))
+    if knob_changed(exp, st.exposure_mul) { st.exposure_mul = gpu.clamp_exposure(exp); st.dirty_config = true; persist_knob_cfg("exposure", st.exposure_mul) }
     y += step
 
-    let bloom: f32 = ui.slider(mut ctx, "bloodstream.knob.bloom", "Bloom", clamp_bloom(pr_sanitize_finite_f32(st.bloom_mul, 1.0f32)), 0.0f32, 3.0f32, marrow.rect(x, y, w, ctrl_h))
-    if knob_changed(bloom, st.bloom_mul) { st.bloom_mul = clamp_bloom(bloom); st.dirty_config = true; persist_knob_cfg("bloom", st.bloom_mul) }
+    let bloom: f32 = ui.slider(mut ctx, "bloodstream.knob.bloom", "Bloom", gpu.clamp_bloom(gpu.pr_sanitize_finite_f32(st.bloom_mul, 1.0f32)), 0.0f32, 3.0f32, marrow.rect(x, y, w, ctrl_h))
+    if knob_changed(bloom, st.bloom_mul) { st.bloom_mul = gpu.clamp_bloom(bloom); st.dirty_config = true; persist_knob_cfg("bloom", st.bloom_mul) }
     y += step
 
-    let sat: f32 = ui.slider(mut ctx, "bloodstream.knob.saturation", "Saturation", clamp_sat(pr_sanitize_finite_f32(st.sat_mul, 1.0f32)), 0.0f32, 2.5f32, marrow.rect(x, y, w, ctrl_h))
-    if knob_changed(sat, st.sat_mul) { st.sat_mul = clamp_sat(sat); st.dirty_config = true; persist_knob_cfg("saturation", st.sat_mul) }
+    let sat: f32 = ui.slider(mut ctx, "bloodstream.knob.saturation", "Saturation", gpu.clamp_sat(gpu.pr_sanitize_finite_f32(st.sat_mul, 1.0f32)), 0.0f32, 2.5f32, marrow.rect(x, y, w, ctrl_h))
+    if knob_changed(sat, st.sat_mul) { st.sat_mul = gpu.clamp_sat(sat); st.dirty_config = true; persist_knob_cfg("saturation", st.sat_mul) }
     y += step
 
-    let fog: f32 = ui.slider(mut ctx, "bloodstream.knob.fog", "Fog", clamp_fog(pr_sanitize_finite_f32(st.fog_mul, 1.0f32)), 0.0f32, 3.0f32, marrow.rect(x, y, w, ctrl_h))
-    if knob_changed(fog, st.fog_mul) { st.fog_mul = clamp_fog(fog); st.dirty_config = true; persist_knob_cfg("fog", st.fog_mul) }
+    let fog: f32 = ui.slider(mut ctx, "bloodstream.knob.fog", "Fog", gpu.clamp_fog(gpu.pr_sanitize_finite_f32(st.fog_mul, 1.0f32)), 0.0f32, 3.0f32, marrow.rect(x, y, w, ctrl_h))
+    if knob_changed(fog, st.fog_mul) { st.fog_mul = gpu.clamp_fog(fog); st.dirty_config = true; persist_knob_cfg("fog", st.fog_mul) }
     y += step
 
-    let clouds: f32 = ui.slider(mut ctx, "bloodstream.knob.clouds", "Clouds", clamp_clouds(pr_sanitize_finite_f32(st.clouds_mul, 1.0f32)), 0.0f32, 2.5f32, marrow.rect(x, y, w, ctrl_h))
-    if knob_changed(clouds, st.clouds_mul) { st.clouds_mul = clamp_clouds(clouds); st.dirty_config = true; persist_knob_cfg("clouds", st.clouds_mul) }
+    let clouds: f32 = ui.slider(mut ctx, "bloodstream.knob.clouds", "Clouds", gpu.clamp_clouds(gpu.pr_sanitize_finite_f32(st.clouds_mul, 1.0f32)), 0.0f32, 2.5f32, marrow.rect(x, y, w, ctrl_h))
+    if knob_changed(clouds, st.clouds_mul) { st.clouds_mul = gpu.clamp_clouds(clouds); st.dirty_config = true; persist_knob_cfg("clouds", st.clouds_mul) }
     y += step
 
-    let ao: f32 = ui.slider(mut ctx, "bloodstream.knob.ao", "AO", clamp_ao(pr_sanitize_finite_f32(st.ao_mul, 1.0f32)), 0.0f32, 2.5f32, marrow.rect(x, y, w, ctrl_h))
-    if knob_changed(ao, st.ao_mul) { st.ao_mul = clamp_ao(ao); st.dirty_config = true; persist_knob_cfg("ao", st.ao_mul) }
+    let ao: f32 = ui.slider(mut ctx, "bloodstream.knob.ao", "AO", gpu.clamp_ao(gpu.pr_sanitize_finite_f32(st.ao_mul, 1.0f32)), 0.0f32, 2.5f32, marrow.rect(x, y, w, ctrl_h))
+    if knob_changed(ao, st.ao_mul) { st.ao_mul = gpu.clamp_ao(ao); st.dirty_config = true; persist_knob_cfg("ao", st.ao_mul) }
     y += step + s * 3.0f32
 
     if ui.button(mut ctx, "bloodstream.knob.reset", "Reset Defaults", marrow.rect(x, y, w, ctrl_h)) {
@@ -3669,11 +1523,11 @@ priv fn render_knobs_tab_ui(mut st: BloodstreamState, mut ctx: ui.UiContext, are
     }
 }
 
-priv fn render_fx_tab_ui(mut st: BloodstreamState, mut ctx: ui.UiContext, area: marrow.Rect) needs { marrow.Host } {
+priv fn render_fx_tab_ui(mut st: gpu.ShaderHostState, mut ctx: ui.UiContext, area: marrow.Rect) needs { marrow.Host } {
     if !bs_rect_is_finite(area) {
         return
     }
-    let s: f32 = math.clamp_f32(pr_sanitize_pos_f32(ui.ui_scale(ctx), 1.0f32), 1.0f32, 4.0f32)
+    let s: f32 = math.clamp_f32(gpu.pr_sanitize_pos_f32(ui.ui_scale(ctx), 1.0f32), 1.0f32, 4.0f32)
     let x: f32 = area.x
     let y: f32 = area.y + s
     let w: f32 = area.w
@@ -3701,21 +1555,21 @@ priv fn render_fx_tab_ui(mut st: BloodstreamState, mut ctx: ui.UiContext, area: 
     if hp != st.hover_preview {
         st.hover_preview = hp
         st.dirty_config = true
-        if !hp { clear_hover_and_revert(mut st) }
+        if !hp { gpu.clear_hover_and_revert(mut st) }
     }
     y += step + s * 4.0f32
 
-    let mode_label: str = "Transition: ${transition_mode_name(st.transition_mode)}"
+    let mode_label: str = "Transition: ${gpu.transition_mode_name(st.transition_mode)}"
     if ui.button(mut ctx, "bloodstream.fx.transition", mode_label, marrow.rect(x, y, w, ctrl_h)) {
-        st.transition_mode = next_transition_mode(st.transition_mode)
+        st.transition_mode = gpu.next_transition_mode(st.transition_mode)
         st.dirty_config = true
         persist_knob_cfg("transition_mode", st.transition_mode.to_f32())
     }
     y += ctrl_h + s * 3.0f32
 
-    let ms: f32 = ui.slider(mut ctx, "bloodstream.fx.speed", "Speed (ms)", clamp_transition_ms(pr_sanitize_finite_f32(st.transition_ms, 420.0f32)), 150.0f32, 900.0f32, marrow.rect(x, y, w, ctrl_h))
+    let ms: f32 = ui.slider(mut ctx, "bloodstream.fx.speed", "Speed (ms)", gpu.clamp_transition_ms(gpu.pr_sanitize_finite_f32(st.transition_ms, 420.0f32)), 150.0f32, 900.0f32, marrow.rect(x, y, w, ctrl_h))
     if knob_changed(ms, st.transition_ms) {
-        st.transition_ms = clamp_transition_ms(ms)
+        st.transition_ms = gpu.clamp_transition_ms(ms)
         st.dirty_config = true
         persist_knob_cfg("transition_ms", st.transition_ms)
     }
@@ -3725,7 +1579,7 @@ priv fn render_mods_tab_ui(mut ctx: ui.UiContext, area: marrow.Rect) needs { mar
     if !bs_rect_is_finite(area) {
         return
     }
-    let s: f32 = math.clamp_f32(pr_sanitize_pos_f32(ui.ui_scale(ctx), 1.0f32), 1.0f32, 4.0f32)
+    let s: f32 = math.clamp_f32(gpu.pr_sanitize_pos_f32(ui.ui_scale(ctx), 1.0f32), 1.0f32, 4.0f32)
     let x: f32 = std.f32.floor(area.x)
     let y: f32 = std.f32.floor(area.y + s)
     let w: f32 = if area.w > 0.0f32 { std.f32.floor(area.w) } else { 0.0f32 }
@@ -3756,25 +1610,25 @@ priv fn render_mods_tab_ui(mut ctx: ui.UiContext, area: marrow.Rect) needs { mar
 /// placeholder, single recessed pack well with borderless rows, and chunky scrollbar.
 /// Renders the `Mods` tab summary and empty state directly onto `ui.UiContext` and
 /// returns `None` (reserved for external `marrow.Ui` fallback callers).
-pub fn on_hud_ui(mut st: BloodstreamState, mut ctx: ui.UiContext) -> Option<marrow.Rect> needs { marrow.Host, marrow.Gpu } {
+pub fn sh_on_hud_ui(mut st: gpu.ShaderHostState, mut ctx: ui.UiContext) -> Option<marrow.Rect> needs { marrow.Host, marrow.Gpu } {
     if !st.drawer_open || host_hud_suppressed() {
         return .None
     }
-    let s: f32 = math.clamp_f32(pr_sanitize_pos_f32(ui.ui_scale(ctx), 1.0f32), 1.0f32, 4.0f32)
+    let s: f32 = math.clamp_f32(gpu.pr_sanitize_pos_f32(ui.ui_scale(ctx), 1.0f32), 1.0f32, 4.0f32)
     let vp: (i32, i32) = marrow.Gpu.viewport()
     let vw: f32 = if ctx.width > 0i32 {
         ctx.width.to_f32()
     } else if vp.0 > 0i32 {
         vp.0.to_f32()
     } else {
-        DEFAULT_VIEW_W
+        gpu.DEFAULT_VIEW_W
     }
     let vh: f32 = if ctx.height > 0i32 {
         ctx.height.to_f32()
     } else if vp.1 > 0i32 {
         vp.1.to_f32()
     } else {
-        DEFAULT_VIEW_H
+        gpu.DEFAULT_VIEW_H
     }
     let drawer_w: f32 = std.f32.floor(DRAWER_WIDTH * s)
     let margin: f32 = 5.0f32 * s
@@ -3797,7 +1651,7 @@ pub fn on_hud_ui(mut st: BloodstreamState, mut ctx: ui.UiContext) -> Option<marr
         ui.pop_layer(mut ctx)
         st.drawer_open = false
         st.scroll_offset = 0i32
-        clear_hover_and_revert(mut st)
+        gpu.clear_hover_and_revert(mut st)
         marrow.Host.cursor(true)
         return .None
     }
@@ -3820,28 +1674,28 @@ pub fn on_hud_ui(mut st: BloodstreamState, mut ctx: ui.UiContext) -> Option<marr
     let x2: f32 = x1 + w1 + gap
     let x3: f32 = x2 + w2 + gap
 
-    let prev_tab: DrawerTab = st.tab
-    let next_tab: DrawerTab = st.tab
+    let prev_tab: gpu.DrawerTab = st.tab
+    let next_tab: gpu.DrawerTab = st.tab
 
     // Pass 1: draw inactive tabs behind the horizontal tab-strip seam.
-    if st.tab != DrawerTab.Packs {
+    if st.tab != gpu.DrawerTab.Packs {
         if ui.tab(mut ctx, "bloodstream.tab.packs", "Packs", false, marrow.rect(x0, tab_y, w0, tab_h)) {
-            next_tab = DrawerTab.Packs
+            next_tab = gpu.DrawerTab.Packs
         }
     }
-    if st.tab != DrawerTab.Knobs {
+    if st.tab != gpu.DrawerTab.Knobs {
         if ui.tab(mut ctx, "bloodstream.tab.knobs", "Knobs", false, marrow.rect(x1, tab_y, w1, tab_h)) {
-            next_tab = DrawerTab.Knobs
+            next_tab = gpu.DrawerTab.Knobs
         }
     }
-    if st.tab != DrawerTab.Fx {
+    if st.tab != gpu.DrawerTab.Fx {
         if ui.tab(mut ctx, "bloodstream.tab.fx", "FX", false, marrow.rect(x2, tab_y, w2, tab_h)) {
-            next_tab = DrawerTab.Fx
+            next_tab = gpu.DrawerTab.Fx
         }
     }
-    if st.tab != DrawerTab.Mods {
+    if st.tab != gpu.DrawerTab.Mods {
         if ui.tab(mut ctx, "bloodstream.tab.mods", "Mods", false, marrow.rect(x3, tab_y, w3, tab_h)) {
-            next_tab = DrawerTab.Mods
+            next_tab = gpu.DrawerTab.Mods
         }
     }
 
@@ -3855,30 +1709,30 @@ pub fn on_hud_ui(mut st: BloodstreamState, mut ctx: ui.UiContext) -> Option<marr
     // Pass 2: draw the active tab last overlapping the seam to fuse with the body below.
     let active_h: f32 = tab_h + s
     match st.tab {
-        DrawerTab.Packs => {
+        gpu.DrawerTab.Packs => {
             if ui.tab(mut ctx, "bloodstream.tab.packs", "Packs", true, marrow.rect(x0, tab_y, w0, active_h)) {
-                next_tab = DrawerTab.Packs
+                next_tab = gpu.DrawerTab.Packs
             }
         },
-        DrawerTab.Knobs => {
+        gpu.DrawerTab.Knobs => {
             if ui.tab(mut ctx, "bloodstream.tab.knobs", "Knobs", true, marrow.rect(x1, tab_y, w1, active_h)) {
-                next_tab = DrawerTab.Knobs
+                next_tab = gpu.DrawerTab.Knobs
             }
         },
-        DrawerTab.Fx => {
+        gpu.DrawerTab.Fx => {
             if ui.tab(mut ctx, "bloodstream.tab.fx", "FX", true, marrow.rect(x2, tab_y, w2, active_h)) {
-                next_tab = DrawerTab.Fx
+                next_tab = gpu.DrawerTab.Fx
             }
         },
-        DrawerTab.Mods => {
+        gpu.DrawerTab.Mods => {
             if ui.tab(mut ctx, "bloodstream.tab.mods", "Mods", true, marrow.rect(x3, tab_y, w3, active_h)) {
-                next_tab = DrawerTab.Mods
+                next_tab = gpu.DrawerTab.Mods
             }
         },
     }
     st.tab = next_tab
-    if prev_tab == DrawerTab.Packs && st.tab != DrawerTab.Packs {
-        clear_hover_and_revert(mut st)
+    if prev_tab == gpu.DrawerTab.Packs && st.tab != gpu.DrawerTab.Packs {
+        gpu.clear_hover_and_revert(mut st)
     }
 
     let content_y: f32 = seam_y + s * 2.0f32 + s * 3.0f32
@@ -3889,10 +1743,10 @@ pub fn on_hud_ui(mut st: BloodstreamState, mut ctx: ui.UiContext) -> Option<marr
     let content_area: marrow.Rect = marrow.rect(inner_x, content_y, inner_w, content_h)
 
     match st.tab {
-        DrawerTab.Packs => render_packs_tab_ui(mut st, mut ctx, content_area),
-        DrawerTab.Knobs => render_knobs_tab_ui(mut st, mut ctx, content_area),
-        DrawerTab.Fx => render_fx_tab_ui(mut st, mut ctx, content_area),
-        DrawerTab.Mods => render_mods_tab_ui(mut ctx, content_area),
+        gpu.DrawerTab.Packs => render_packs_tab_ui(mut st, mut ctx, content_area),
+        gpu.DrawerTab.Knobs => render_knobs_tab_ui(mut st, mut ctx, content_area),
+        gpu.DrawerTab.Fx => render_fx_tab_ui(mut st, mut ctx, content_area),
+        gpu.DrawerTab.Mods => render_mods_tab_ui(mut ctx, content_area),
     }
     ui.pop_layer(mut ctx)
     bs_sync_host_lighting_cfg(mut st)
@@ -3900,113 +1754,16 @@ pub fn on_hud_ui(mut st: BloodstreamState, mut ctx: ui.UiContext) -> Option<marr
     .None
 }
 
-/// Deletes all compiled OpenGL shader programs owned by `st` and resets handles to `0`.
-/// Safe to call multiple times or before `ensure_programs`.
-pub fn destroy(mut st: BloodstreamState) needs { gl_api.GlDispatch } {
-    if st.prog_composite != 0u32 { gl_api.GlDispatch.delete_program(st.prog_composite) }
-    if st.prog_bloom_down != 0u32 { gl_api.GlDispatch.delete_program(st.prog_bloom_down) }
-    if st.prog_bloom_up != 0u32 { gl_api.GlDispatch.delete_program(st.prog_bloom_up) }
-    if st.prog_final != 0u32 { gl_api.GlDispatch.delete_program(st.prog_final) }
-    if st.prog_trans != 0u32 { gl_api.GlDispatch.delete_program(st.prog_trans) }
-    PassGraphRuntime.destroy(mut st.pass_rt)
-    st.active_compiled_pack = .None
-    bs_reset_gpu_lighting_flags(mut st)
-    st.prog_composite = 0u32
-    st.prog_bloom_down = 0u32
-    st.prog_bloom_up = 0u32
-    st.prog_final = 0u32
-    st.prog_trans = 0u32
-    st.programs_ready = false
-    st.trans_needs_capture = false
-    st.trans_capture_pack = 0u32
-    st.has_valid_trans_prev = false
-    st.last_trans_w = 0i32
-    st.last_trans_h = 0i32
-    st.last_host_zip_cfg = ""
-    st.last_host_zip_prof_cfg = ""
-    st.last_host_gbuffers_cfg = 0u8
-    st.last_host_pack_cfg = -1i32
-    st.pending_gbuffer_sync = false
-    bs_clear_failed_zip_hash(mut st)
-    st.pending_host_zip_error_clear = false
-    st.pending_zip_pack_id = ""
-    st.pending_zip_recompile = false
-    st.pending_msfu_bytes = [0u8; 992]
-    st.has_pending_msfu = false
-}
-
 /// Releases all GPU resources owned by `st` via `destroy` and immediately publishes
 /// cleared lighting flags (`"0"`) to `marrow.Host` so shutdown does not leave stale
 /// `"1"` entries in host config. Safe to call repeatedly.
-pub fn bs_destroy_with_host(mut st: BloodstreamState) needs { gl_api.GlDispatch, marrow.Host } {
-    destroy(mut st)
+pub fn sh_destroy_with_host(mut st: gpu.ShaderHostState) needs { gl_api.GlDispatch, marrow.Host } {
+    gpu.destroy(mut st)
     bs_sync_host_lighting_cfg(mut st)
 }
 
-/// Serialized byte length of the little-endian `QUERY_SHADER_STATE` wire payload (`16 + 27 * 4`).
-pub const BS_SHADER_STATE_WIRE_BYTES: u64 = 124u64
-
-/// Dense stage-program table length matching `ShaderGbufferBridge.STAGE_TABLE_SIZE`.
-pub const BS_SHADER_STAGE_TABLE_LEN: u64 = 27u64
-
-/// `QUERY_SHADER_STATE` byte `1` (`flags`) bit 3: active external `.zip` shaderpack
-/// requests vanilla clouds off (`clouds = off` in `shaders/shaders.properties`, matches `wire.SHADER_STATE_FLAG_SUPPRESS_CLOUDS`).
-pub const BS_SHADER_FLAG_SUPPRESS_CLOUDS: u8 = wire.SHADER_STATE_FLAG_SUPPRESS_CLOUDS
-
-priv fn bs_pass_rt_active(st: BloodstreamState) -> bool {
-    st.pass_rt.ready && active_source_kind(st) == .ExternalZipPack && !bs_pass_rt_pack_mismatch(st)
-}
-
-priv fn bs_clear_lighting_flags(mut st: BloodstreamState) {
-    st.cached_old_lighting_disabled = false
-    st.cached_separate_ao = false
-}
-
-priv fn bs_reset_gpu_lighting_flags(mut st: BloodstreamState) {
-    st.cached_old_lighting_disabled = false
-    st.cached_separate_ao = false
-    st.gpu_lighting_gate_handle = 0u64
-    st.gpu_old_lighting_disabled = false
-    st.gpu_separate_ao = false
-}
-
-priv fn bs_lighting_flags_active(st: BloodstreamState) -> bool {
-    bs_pass_rt_active(st)
-}
-
-priv fn bs_refresh_lighting_flags(mut st: BloodstreamState) {
-    if !st.pass_rt.ready {
-        bs_reset_gpu_lighting_flags(mut st)
-        return
-    }
-    if !bs_lighting_flags_active(st) {
-        bs_clear_lighting_flags(mut st)
-        return
-    }
-    let gh: u64 = st.pass_rt.stage_gate_handle
-    if gh != 0u64 && st.gpu_lighting_gate_handle == gh {
-        st.cached_old_lighting_disabled = st.gpu_old_lighting_disabled
-        st.cached_separate_ao = st.gpu_separate_ao
-        return
-    }
-    match st.active_compiled_pack {
-        .Some(cp) => {
-            let old_l: bool = compiled_pack_old_lighting_disabled(cp)
-            let sep_ao: bool = compiled_pack_separate_ao(cp)
-            st.cached_old_lighting_disabled = old_l
-            st.cached_separate_ao = sep_ao
-            st.gpu_lighting_gate_handle = gh
-            st.gpu_old_lighting_disabled = old_l
-            st.gpu_separate_ao = sep_ao
-        },
-        .None => {
-            bs_reset_gpu_lighting_flags(mut st)
-        },
-    }
-}
-
-priv fn bs_sync_host_lighting_cfg(mut st: BloodstreamState) needs { marrow.Host } {
-    bs_refresh_lighting_flags(mut st)
+priv fn bs_sync_host_lighting_cfg(mut st: gpu.ShaderHostState) needs { marrow.Host } {
+    gpu.bs_refresh_lighting_flags(mut st)
     if st.cached_old_lighting_disabled != st.host_old_lighting_disabled {
         st.host_old_lighting_disabled = st.cached_old_lighting_disabled
         marrow.Host.set_cfg(
@@ -4021,247 +1778,6 @@ priv fn bs_sync_host_lighting_cfg(mut st: BloodstreamState) needs { marrow.Host 
             if st.cached_separate_ao { "1" } else { "0" },
         )
     }
-}
-
-/// Returns `true` only when an active external `.zip` shaderpack is ready on `pass_rt`
-/// (matching the selected pack ID when populated) and its GPU-initialized
-/// `shaders/shaders.properties` sets `oldLighting = false`. Returns `false` when no
-/// `.zip` pack is active or `pass_rt` is not ready. Keeps the latched `pass_rt` flag across
-/// a same-ID CPU-only reload via `load_and_select_zip_pack` until `pass_rt` is replaced.
-/// Performs zero heap allocations.
-pub fn bs_old_lighting_disabled(st: BloodstreamState) -> bool {
-    if !bs_lighting_flags_active(st) {
-        return false
-    }
-    let gh: u64 = st.pass_rt.stage_gate_handle
-    if gh != 0u64 && st.gpu_lighting_gate_handle == gh {
-        return st.gpu_old_lighting_disabled
-    }
-    match st.active_compiled_pack {
-        .Some(cp) => compiled_pack_old_lighting_disabled(cp),
-        .None => false,
-    }
-}
-
-/// Returns `true` only when an active external `.zip` shaderpack is ready on `pass_rt`
-/// (matching the selected pack ID when populated) and its GPU-initialized
-/// `shaders/shaders.properties` sets `separateAo = true`. Returns `false` when no
-/// `.zip` pack is active or `pass_rt` is not ready. Keeps the latched `pass_rt` flag across
-/// a same-ID CPU-only reload via `load_and_select_zip_pack` until `pass_rt` is replaced.
-/// Performs zero heap allocations.
-pub fn bs_separate_ao_enabled(st: BloodstreamState) -> bool {
-    if !bs_lighting_flags_active(st) {
-        return false
-    }
-    let gh: u64 = st.pass_rt.stage_gate_handle
-    if gh != 0u64 && st.gpu_lighting_gate_handle == gh {
-        return st.gpu_separate_ao
-    }
-    match st.active_compiled_pack {
-        .Some(cp) => compiled_pack_separate_ao(cp),
-        .None => false,
-    }
-}
-
-/// Returns `true` only when an active external `.zip` shaderpack is ready on `pass_rt`
-/// and its parsed `shaders/shaders.properties` sets `clouds = off`.
-/// Performs zero heap allocations.
-pub fn bs_wants_vanilla_clouds_suppressed(st: BloodstreamState) -> bool {
-    if active_source_kind(st) != .ExternalZipPack || !st.pass_rt.ready {
-        return false
-    }
-    match st.active_compiled_pack {
-        .Some(cp) => cp.graph.props.clouds == glsl.CloudsMode.Off,
-        .None => false,
-    }
-}
-
-priv fn bs_u32_to_gl_i32(v: u32) -> i32 {
-    if v > 0x7FFF_FFFFu32 { 0i32 } else { v.to_i32() }
-}
-
-/// Packs Bloodstream's active external `.zip` shaderpack GPU state into the canonical
-/// `124`-byte little-endian `QUERY_SHADER_STATE` wire layout:
-/// `enabled: u8` (`0`), `flags: u8` (`1`, bits 0..2 = `PR_FLAG_*`, bit 3 = `BS_SHADER_FLAG_SUPPRESS_CLOUDS`),
-/// `shadow_res: u16` (`2..4`), `gbuffer_fbo: i32` (`4..8`), `shadow_fbo: i32` (`8..12`),
-/// `depthtex1: i32` (`12..16`), and `stage_programs[27]: i32` (`16..124`).
-///
-/// Returns an all-zero buffer when no external `.zip` shaderpack is active and ready
-/// (including `Off` and built-in LDR presets). Sets `enabled` (byte `0`) to `1` only when
-/// `(st.pass_rt.gbuffers_enabled && st.pass_rt.gbuffer_ready)` or `BS_SHADER_FLAG_SUPPRESS_CLOUDS`
-/// is active, matching `NativeShaderBridge.applyParsedSlice` (which clears `appliedFlags` to `0`
-/// when `enabled == 0` and gates `isSuppressVanillaClouds()` on `isShaderEnabled()` separately
-/// from `flags` bits `0..1`). When `gbuffers_enabled` or `gbuffer_ready` is `false`, bits `0..2`,
-/// framebuffer/depth handles, and `stage_programs[0..26]` stay `0` while preserving
-/// `BS_SHADER_FLAG_SUPPRESS_CLOUDS`. Returns all zeros when a populated `pass_rt.pack_id`
-/// does not match the currently selected external `.zip` pack ID (preventing stale GL handles
-/// during a pack switch before the new pack initializes). Performs zero heap allocations.
-pub fn bs_export_shader_state_wire(st: BloodstreamState) -> [u8; 124] {
-    let out: [u8; 124] = [0u8; 124]
-    if active_source_kind(st) != .ExternalZipPack || !st.pass_rt.ready || bs_pass_rt_pack_mismatch(st) {
-        return out
-    }
-    let suppress_clouds: bool = bs_wants_vanilla_clouds_suppressed(st)
-    let cloud_flag: u8 = if suppress_clouds {
-        BS_SHADER_FLAG_SUPPRESS_CLOUDS
-    } else {
-        0u8
-    }
-    let gbuf_active: bool = st.pass_rt.gbuffers_enabled && st.pass_rt.gbuffer_ready
-    out[0u64] = if gbuf_active || suppress_clouds { 1u8 } else { 0u8 }
-    let sres_u16: u16 = if st.pass_rt.pool.shadow_res > 0xFFFFu32 {
-        0xFFFFu16
-    } else {
-        st.pass_rt.pool.shadow_res.to_u16()
-    }
-    wire.put_u16_le(mut out, 2u64, sres_u16)
-    if gbuf_active {
-        let gbuf_mask: u8 = PR_FLAG_SHADOW_READY | PR_FLAG_GBUFFER_READY | PR_FLAG_DEPTHTEX1_READY
-        out[1u64] = (st.pass_rt.gbuffer_flags & gbuf_mask) | cloud_flag
-        wire.put_i32_le(mut out, 4u64, bs_u32_to_gl_i32(st.pass_rt.gbuffer_fbo))
-        wire.put_i32_le(mut out, 8u64, bs_u32_to_gl_i32(st.pass_rt.shadow_fbo))
-        wire.put_i32_le(mut out, 12u64, bs_u32_to_gl_i32(st.pass_rt.depthtex1))
-        let i: u64 = 0u64
-        while i < BS_SHADER_STAGE_TABLE_LEN {
-            wire.put_i32_le(mut out, 16u64 + i * 4u64, bs_u32_to_gl_i32(st.pass_rt.stage_programs[i]))
-            i += 1u64
-        }
-    } else {
-        out[1u64] = cloud_flag
-    }
-    out
-}
-
-priv fn bs_decode_msfu_hex(hex: str, mut out: [u8; 992]) -> bool {
-    let raw: [u8] = hex
-    if raw.len() != gpu.MSFU_TOTAL_BYTES * 2u64 {
-        return false
-    }
-    let i: u64 = 0u64
-    while i < gpu.MSFU_TOTAL_BYTES {
-        let .Some(hi) = std.enc.hex_nibble(raw[i * 2u64]) else { return false }
-        let .Some(lo) = std.enc.hex_nibble(raw[i * 2u64 + 1u64]) else { return false }
-        out[i] = (hi << 4u8) | lo
-        i += 1u64
-    }
-    true
-}
-
-/// Decodes and validates a hex-encoded `992`-byte `MSFU` v1 shader-frame uniform packet
-/// (`1,984` hexadecimal ASCII characters), stages it onto `st.pass_rt` via
-/// `pr_apply_msfu_bytes`, and retains the decoded bytes on `st` so `legacy_on_world_post`
-/// replays them if `pass_rt` initializes or resizes before execution. Returns `false`
-/// without mutating any previously stored packet or `st.pass_rt` when `hex` has the
-/// wrong length, contains a non-hex byte, or fails `gpu.parse_msfu_uniforms`
-/// header/payload validation. Performs zero heap allocations.
-pub fn bs_apply_msfu_config_hex(mut st: BloodstreamState, hex: str) -> bool {
-    let decoded: [u8; 992] = [0u8; 992]
-    if !bs_decode_msfu_hex(hex, mut decoded) {
-        return false
-    }
-    if !pr_apply_msfu_bytes(mut st.pass_rt, decoded) {
-        return false
-    }
-    st.pending_msfu_bytes = decoded
-    st.has_pending_msfu = true
-    true
-}
-
-/// Decodes and validates a hex-encoded `992`-byte `MSFU` v1 packet, stages it via
-/// `pr_apply_msfu_bytes_gpu` (uploading immediately to UBOs and active geometry
-/// programs when `st.pass_rt` and `GlDispatch` are ready), and retains the bytes
-/// on `st` for replay across init or resize. Returns `false` without mutating `st`
-/// on invalid input. Performs zero heap allocations.
-pub fn bs_apply_msfu_config_hex_gpu(mut st: BloodstreamState, hex: str) -> bool needs { gl_api.GlDispatch } {
-    let decoded: [u8; 992] = [0u8; 992]
-    if !bs_decode_msfu_hex(hex, mut decoded) {
-        return false
-    }
-    if !pr_apply_msfu_bytes_gpu(mut st.pass_rt, decoded) {
-        return false
-    }
-    st.pending_msfu_bytes = decoded
-    st.has_pending_msfu = true
-    true
-}
-
-/// Returns `true` when `st` currently holds a validated `992`-byte `MSFU` v1 packet
-/// applied via `bs_apply_msfu_config_hex`.
-pub fn bs_has_pending_msfu(st: BloodstreamState) -> bool {
-    st.has_pending_msfu
-}
-
-/// Returns the most recently validated `992`-byte `MSFU` v1 packet stored on `st`
-/// (all zeros when `bs_has_pending_msfu(st)` is `false`).
-pub fn bs_pending_msfu_bytes(st: BloodstreamState) -> [u8; 992] {
-    st.pending_msfu_bytes
-}
-
-priv fn bs_reset_active_frame_gate(mut st: BloodstreamState) {
-    if !bs_pass_rt_active(st) {
-        return
-    }
-    reset_frame_gate(mut st.pass_rt)
-}
-
-/// Resets unfinished per-frame gate flags, host geometry-bound markers, staged frame
-/// inputs, any staged outer `MSFU` packet, and provisional custom-uniform buffers on
-/// `st.pass_rt` via `reset_frame_gate` when an external `.zip` shaderpack is active and
-/// ready (matching the selected pack ID when populated). Safe no-op performing zero heap
-/// allocations when inactive, mismatched, or on a steady-state runtime whose custom-uniform
-/// scratch buffers match.
-pub fn bs_reset_frame_gate(mut st: BloodstreamState) {
-    if !bs_pass_rt_active(st) {
-        return
-    }
-    reset_frame_gate(mut st.pass_rt)
-    if st.has_pending_msfu {
-        st.has_pending_msfu = false
-        st.pending_msfu_bytes = [0u8; 992]
-    }
-}
-
-/// Binds active shaderpack read textures for geometry (`gbuffers_*`) stages onto canonical
-/// Iris texture units `>= 4` via `pr_bind_gbuffer_read_samplers`, leaving vanilla units
-/// `0..3` untouched. Safe no-op performing zero heap allocations when no external `.zip`
-/// shaderpack is active and ready on `st.pass_rt`, when the runtime pack ID mismatches the
-/// selected pack, or when `gbuffers_enabled`, `gbuffer_ready`, or `gl_api.GlDispatch` is
-/// inactive.
-pub fn bs_bind_gbuffer_read_samplers(st: BloodstreamState) needs { gl_api.GlDispatch } {
-    if !bs_pass_rt_active(st) || !st.pass_rt.gbuffers_enabled || !st.pass_rt.gbuffer_ready {
-        return
-    }
-    pr_bind_gbuffer_read_samplers(st.pass_rt)
-}
-
-/// Runs fullscreen `.Deferred` passes once per frame before translucent geometry via
-/// `pr_run_deferred_before_water` when an external `.zip` shaderpack is active and ready
-/// on `st.pass_rt` (matching the selected pack ID when populated) with `gbuffers_enabled`,
-/// `gbuffer_ready`, and `gl_api.GlDispatch` active. Returns `true` only on the first call
-/// that closes the frame's `.Deferred` gate, and `false` when inactive, mismatched, or
-/// already executed earlier in the same frame until `bs_reset_frame_gate` or
-/// `PassGraphRuntime.execute_with_targets` resets the gate. Performs zero heap allocations
-/// when inactive, mismatched, or already executed this frame.
-pub fn bs_run_deferred_before_water(mut st: BloodstreamState) -> bool needs { gl_api.GlDispatch } {
-    if !bs_pass_rt_active(st) || !st.pass_rt.gbuffers_enabled || !st.pass_rt.gbuffer_ready {
-        return false
-    }
-    if pr_gate_read(st.pass_rt.stage_gate_handle).deferred_done {
-        return false
-    }
-    pr_run_deferred_before_water(mut st.pass_rt)
-}
-
-/// Prepares the G-buffer frame before the first geometry draw via
-/// `PassGraphRuntime.begin_gbuffer_frame` when an external `.zip` shaderpack is active and
-/// ready on `st.pass_rt` (matching the selected pack ID when populated) with
-/// `gbuffers_enabled`, `gbuffer_ready`, and `gl_api.GlDispatch` active. Returns `true`
-/// when active, or `false` with zero heap allocations when inactive or mismatched.
-pub fn bs_begin_gbuffer_frame(mut st: BloodstreamState) -> bool needs { gl_api.GlDispatch } {
-    if !bs_pass_rt_active(st) || !st.pass_rt.gbuffers_enabled || !st.pass_rt.gbuffer_ready {
-        return false
-    }
-    PassGraphRuntime.begin_gbuffer_frame(mut st.pass_rt)
 }
 
 // ---------------------------------------------------------------------------
@@ -4293,7 +1809,7 @@ priv fn v2_bs_surface(fill: u32, border: u32) -> marrow.SurfaceStyle {
 /// lifecycle counters, and shaderpack scan status (zero global mutable state).
 pub struct BloodstreamV2State {
     /// Core Bloodstream preset, external `.zip` catalog, and drawer state.
-    pub bs: BloodstreamState
+    pub bs: gpu.ShaderHostState
     /// Whether `KEY_B` was held on the previous SDK v2 client tick.
     pub prev_key_b: bool
     /// Whether `KEY_ESCAPE` was held on the previous SDK v2 client tick.
@@ -4325,7 +1841,7 @@ pub struct BloodstreamV2State {
 /// Creates a fresh `BloodstreamV2State` initialized to `Off` with a closed drawer.
 pub fn BloodstreamV2State.new() -> BloodstreamV2State {
     BloodstreamV2State {
-        bs: BloodstreamState.new(),
+        bs: gpu.ShaderHostState.new(),
         prev_key_b: false,
         prev_key_esc: false,
         initialized: false,
@@ -4342,7 +1858,7 @@ pub fn BloodstreamV2State.new() -> BloodstreamV2State {
     }
 }
 
-priv fn bs_v2_active_zip_id(st: BloodstreamState) -> str {
+priv fn bs_v2_active_zip_id(st: gpu.ShaderHostState) -> str {
     if st.active_zip_pack is .Some(zidx) && zidx.to_u64() < st.zip_packs.len() {
         st.zip_packs[zidx.to_u64()].id.clone()
     } else {
@@ -4352,31 +1868,31 @@ priv fn bs_v2_active_zip_id(st: BloodstreamState) -> str {
 
 priv fn bs_v2_sync_status(mut st: BloodstreamV2State) {
     st.shaderpacks_scanned = st.bs.has_scanned_once
-    st.scanned_zip_count = zip_pack_count(st.bs)
+    st.scanned_zip_count = gpu.zip_pack_count(st.bs)
     let next_id: str = bs_v2_active_zip_id(st.bs)
     if st.active_zip_pack_id != next_id {
         st.active_zip_pack_id = move next_id
     }
 }
 
-priv fn bs_v2_apply_config(mut st: BloodstreamState) needs { marrow.Core } {
+priv fn bs_v2_apply_config(mut st: gpu.ShaderHostState) needs { marrow.Core } {
     let was_dirty: bool = st.dirty_config
     let raw_gb_owned: str = marrow.Core.cfg_get_str("bloodstream.gbuffers_enabled", "")
-    bs_sync_gbuffers_cfg_str(mut st, raw_gb_owned)
+    gpu.bs_sync_gbuffers_cfg_str(mut st, raw_gb_owned)
     let raw_zip_owned: str = marrow.Core.cfg_get_str("bloodstream.zip_pack", "")
-    let raw_zip_has_ctrl: bool = bs_has_ascii_ctrl(raw_zip_owned)
+    let raw_zip_has_ctrl: bool = gpu.bs_has_ascii_ctrl(raw_zip_owned)
     let raw_zip: str = raw_zip_owned.trim()
-    if !raw_zip_has_ctrl && !raw_zip.is_empty() && is_safe_cfg_path(raw_zip) {
+    if !raw_zip_has_ctrl && !raw_zip.is_empty() && gpu.is_safe_cfg_path(raw_zip) {
         if raw_zip != st.last_host_zip_cfg {
             st.last_host_zip_cfg = raw_zip.clone()
-            if !bs_matches_failed_zip_query(st, raw_zip) {
-                bs_clear_failed_zip_hash(mut st)
-                let _: bool = bs_as_apply_zip_config_dedup(mut st, raw_zip)
+            if !gpu.bs_matches_failed_zip_query(st, raw_zip) {
+                gpu.bs_clear_failed_zip_hash(mut st)
+                let _: bool = gpu.bs_as_apply_zip_config_dedup(mut st, raw_zip)
             }
         } else if st.active_zip_pack is .Some(zidx)
             && zidx.to_u64() < st.zip_packs.len()
             && !st.pending_zip_pack_id.is_empty()
-            && bs_as_zip_matches_query(st.zip_packs[zidx.to_u64()], raw_zip)
+            && gpu.bs_as_zip_matches_query(st.zip_packs[zidx.to_u64()], raw_zip)
         {
             st.pending_zip_pack_id = ""
         }
@@ -4384,9 +1900,9 @@ priv fn bs_v2_apply_config(mut st: BloodstreamState) needs { marrow.Core } {
         if !raw_zip_has_ctrl && raw_zip.is_empty() && !st.last_host_zip_cfg.is_empty() {
             st.last_host_zip_cfg = ""
             st.last_host_pack_cfg = -1i32
-            bs_clear_failed_zip_hash(mut st)
-            let _: bool = apply_host_zip_config(mut st, "")
-            bs_refresh_lighting_flags(mut st)
+            gpu.bs_clear_failed_zip_hash(mut st)
+            let _: bool = gpu.apply_host_zip_config(mut st, "")
+            gpu.bs_refresh_lighting_flags(mut st)
         }
         let allow_pack: bool = (!raw_zip_has_ctrl && raw_zip.is_empty())
             || (st.active_zip_pack.is_none() && st.pending_zip_pack_id.is_empty())
@@ -4399,13 +1915,13 @@ priv fn bs_v2_apply_config(mut st: BloodstreamState) needs { marrow.Core } {
                 marrow.Core.cfg_get_str("pack", "")
             }
             let cfg_pack: str = cfg_pack_owned.trim()
-            if parse_u64_opt(cfg_pack) is .Some(v) {
-                let pidx: u32 = if v >= PACK_COUNT.to_u64() { PACK_COUNT - 1u32 } else { v.to_u32() }
+            if gpu.parse_u64_opt(cfg_pack) is .Some(v) {
+                let pidx: u32 = if v >= gpu.PACK_COUNT.to_u64() { gpu.PACK_COUNT - 1u32 } else { v.to_u32() }
                 if pidx != 0u32 || (st.active_zip_pack.is_none() && st.pending_zip_pack_id.is_empty()) {
                     if has_bs_pack {
                         st.last_host_pack_cfg = pidx.to_i32()
                     }
-                    select_pack_logical(mut st, pidx, true, true)
+                    gpu.select_pack_logical(mut st, pidx, true, true)
                     st.prev_pack = pidx
                 }
             } else if !has_bs_pack {
@@ -4464,7 +1980,7 @@ pub fn config_reload_v2(mut st: BloodstreamV2State) needs { marrow.Core } {
 /// preview, syncs status, and clears `initialized`.
 pub fn shutdown_v2(mut st: BloodstreamV2State) needs { marrow.Core } {
     st.bs.drawer_open = false
-    clear_hover_and_revert(mut st.bs)
+    gpu.clear_hover_and_revert(mut st.bs)
     bs_v2_sync_status(mut st)
     st.hud_hidden = false
     st.initialized = false
@@ -4480,9 +1996,9 @@ pub fn resize_v2(mut st: BloodstreamV2State) needs { marrow.Core, marrow.UiV2 } 
     let h: u32 = if std.f32.is_finite(vp.1) && vp.1 > 0.0f32 { math.clamp_f32(std.f32.floor(vp.1), 0.0f32, 4_294_967_040.0f32).to_u32() } else { 0u32 }
     if w != st.last_view_w || h != st.last_view_h {
         if st.last_view_w != 0u32 || st.last_view_h != 0u32 {
-            pr_reset_aux_cleared(mut st.bs.pass_rt)
+            gpu.pr_reset_aux_cleared(mut st.bs.pass_rt)
             if st.bs.pass_rt.ready {
-                reset_frame_gate(mut st.bs.pass_rt)
+                gpu.reset_frame_gate(mut st.bs.pass_rt)
             }
         }
         st.last_view_w = w
@@ -4502,11 +2018,11 @@ pub fn frame_begin_v2(mut st: BloodstreamV2State) needs { marrow.Core, marrow.In
 /// Stateful SDK v2 `.WorldShadow` handler: marks shadow geometry bound for the current
 /// frame only when an external `.zip` pack is active with `gbuffers_enabled && gbuffer_ready`.
 pub fn world_shadow_v2(mut st: BloodstreamV2State) -> bool {
-    if active_source_kind(st.bs) == .ExternalZipPack
+    if gpu.active_source_kind(st.bs) == .ExternalZipPack
         && st.bs.pass_rt.gbuffers_enabled
         && st.bs.pass_rt.gbuffer_ready
     {
-        PassGraphRuntime.mark_shadow_bound(mut st.bs.pass_rt)
+        gpu.ShaderPassRuntime.mark_shadow_bound(mut st.bs.pass_rt)
         return true
     }
     false
@@ -4515,11 +2031,11 @@ pub fn world_shadow_v2(mut st: BloodstreamV2State) -> bool {
 /// Stateful SDK v2 `.WorldGbuffer` handler: marks G-buffer geometry bound for the current
 /// frame only when an external `.zip` pack is active with `gbuffers_enabled && gbuffer_ready`.
 pub fn world_gbuffer_v2(mut st: BloodstreamV2State) -> bool {
-    if active_source_kind(st.bs) == .ExternalZipPack
+    if gpu.active_source_kind(st.bs) == .ExternalZipPack
         && st.bs.pass_rt.gbuffers_enabled
         && st.bs.pass_rt.gbuffer_ready
     {
-        PassGraphRuntime.mark_gbuffers_bound(mut st.bs.pass_rt)
+        gpu.ShaderPassRuntime.mark_gbuffers_bound(mut st.bs.pass_rt)
         return true
     }
     false
@@ -4538,7 +2054,7 @@ pub fn world_post_v2(mut st: BloodstreamV2State) -> u64 needs { marrow.Core } {
     }
     st.bs.pass_rt.host_gbuffers_bound = false
     st.bs.pass_rt.host_shadow_bound = false
-    pr_reset_gate_per_frame(st.bs.pass_rt.stage_gate_handle)
+    gpu.pr_reset_gate_per_frame(st.bs.pass_rt.stage_gate_handle)
     st.world_posts
 }
 
@@ -4547,7 +2063,7 @@ pub fn world_post_v2(mut st: BloodstreamV2State) -> u64 needs { marrow.Core } {
 /// and returns the current tick.
 pub fn client_tick_v2(mut st: BloodstreamV2State) -> u64 needs { marrow.Core, marrow.Input } {
     let raw_gb: str = marrow.Core.cfg_get_str("bloodstream.gbuffers_enabled", "")
-    bs_sync_gbuffers_cfg_str(mut st.bs, raw_gb)
+    gpu.bs_sync_gbuffers_cfg_str(mut st.bs, raw_gb)
     let b_down: bool = marrow.Input.key_down(marrow.KEY_B)
     let esc_down: bool = marrow.Input.key_down(marrow.KEY_ESCAPE)
     let b_tapped: bool = b_down && !st.prev_key_b
@@ -4558,13 +2074,13 @@ pub fn client_tick_v2(mut st: BloodstreamV2State) -> u64 needs { marrow.Core, ma
         st.bs.drawer_open = !st.bs.drawer_open
         st.bs.scroll_offset = 0i32
         if !st.bs.drawer_open {
-            clear_hover_and_revert(mut st.bs)
+            gpu.clear_hover_and_revert(mut st.bs)
             bs_v2_sync_status(mut st)
         }
     } else if st.bs.drawer_open && esc_tapped {
         st.bs.drawer_open = false
         st.bs.scroll_offset = 0i32
-        clear_hover_and_revert(mut st.bs)
+        gpu.clear_hover_and_revert(mut st.bs)
         bs_v2_sync_status(mut st)
     }
     let dt: f32 = marrow.Core.dt()
@@ -4589,7 +2105,7 @@ pub fn hud_2d_v2(mut st: BloodstreamV2State) needs { marrow.Core, marrow.UiV2, m
     defer marrow.UiV2.pop_layer()
     bs_v2_sync_status(mut st)
     let vp: (f32, f32) = marrow.UiV2.viewport()
-    let vw: f32 = if std.f32.is_finite(vp.0) && vp.0 > 0.0f32 && vp.0 <= 4_294_967_040.0f32 { vp.0 } else { DEFAULT_VIEW_W }
+    let vw: f32 = if std.f32.is_finite(vp.0) && vp.0 > 0.0f32 && vp.0 <= 4_294_967_040.0f32 { vp.0 } else { gpu.DEFAULT_VIEW_W }
     let pw: f32 = 184.0f32
     let ph: f32 = 64.0f32
     let px: f32 = if vw > pw + 10.0f32 { std.f32.floor(vw - pw - 10.0f32) } else { 10.0f32 }
@@ -4598,8 +2114,8 @@ pub fn hud_2d_v2(mut st: BloodstreamV2State) needs { marrow.Core, marrow.UiV2, m
     let _ = marrow.Input.mouse_pos()
     marrow.UiV2.surface(panel_r, v2_bs_surface(V2_COL_PANEL_BG, V2_COL_PANEL_BORDER))
     marrow.UiV2.surface(marrow.rect(px, py, pw, 2.0f32), v2_bs_surface(V2_COL_ACCENT, 0u32))
-    let summary: BloodstreamPackSummary = pack_summary(st.bs)
-    let kind_lbl: str = pack_source_kind_label(summary.source_kind)
+    let summary: gpu.BloodstreamPackSummary = gpu.pack_summary(st.bs)
+    let kind_lbl: str = gpu.pack_source_kind_label(summary.source_kind)
     let active_lbl: str = if !st.active_zip_pack_id.is_empty() {
         "Active: ${st.active_zip_pack_id}"
     } else if !st.bs.pending_zip_pack_id.is_empty() && st.bs.active_pack == 0u32 {
@@ -4712,7 +2228,7 @@ priv fn bs_v2_snapshot_of(st: BloodstreamV2State, present: bool) -> BloodstreamL
         active_pack: st.bs.active_pack
         active_zip_pack: st.bs.active_zip_pack
         shaderpacks_scanned: st.bs.has_scanned_once
-        scanned_zip_count: zip_pack_count(st.bs)
+        scanned_zip_count: gpu.zip_pack_count(st.bs)
         last_scan_added: st.last_scan_added
     }
 }
@@ -4733,17 +2249,17 @@ priv fn bs_v2_empty_status() -> BloodstreamV2Status {
 }
 
 priv fn bs_v2_status_of(st: BloodstreamV2State, present: bool) -> BloodstreamV2Status {
-    let summary: BloodstreamPackSummary = pack_summary(st.bs)
+    let summary: gpu.BloodstreamPackSummary = gpu.pack_summary(st.bs)
     BloodstreamV2Status {
         present: present
         initialized: st.initialized
         active_pack: st.bs.active_pack
         active_pack_name: summary.name.clone()
-        source_kind: pack_source_kind_label(summary.source_kind).clone()
+        source_kind: gpu.pack_source_kind_label(summary.source_kind).clone()
         active_zip_pack_id: bs_v2_active_zip_id(st.bs)
         pending_zip_pack_id: st.bs.pending_zip_pack_id.clone()
         shaderpacks_scanned: st.bs.has_scanned_once
-        zip_pack_count: zip_pack_count(st.bs)
+        zip_pack_count: gpu.zip_pack_count(st.bs)
         last_scan_added: st.last_scan_added
     }
 }

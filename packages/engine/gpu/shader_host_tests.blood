@@ -1,0 +1,189 @@
+namespace gpu
+
+// Pure Tier-3 unit and zero-allocation budget tests for `ShaderHostState` and
+// `ShaderPassRuntime`. Runs under `caps: []` with zero `std.sys.Fs`, `ui`, or
+// `marrow` dependencies using `zip.ZipWriter` and `gl_api.MockGlDispatch`.
+
+priv fn sh_t_add_zip_file(mut w: zip.ZipWriter, path: str, body: str) {
+    let raw: [u8] = body
+    try {
+        w.add_file(path, raw, false)?
+    } catch {
+        _e => assert false,
+    }
+}
+
+priv fn sh_t_build_min_pack_zip(props: str) -> Vec<u8> {
+    let w: zip.ZipWriter = zip.ZipWriter.new()
+    if props.len() > 0u64 {
+        sh_t_add_zip_file(mut w, "shaders/shaders.properties", props)
+    }
+    let final_fsh: str = "#version 120\nuniform sampler2D colortex0;\nvarying vec2 texcoord;\nvoid main() { gl_FragColor = texture2D(colortex0, texcoord); }\n"
+    sh_t_add_zip_file(mut w, "shaders/final.fsh", final_fsh)
+    let terrain_vsh: str = "#version 120\nvoid main() { gl_Position = ftransform(); }\n"
+    let terrain_fsh: str = "#version 120\nvoid main() { gl_FragData[0] = vec4(1.0); }\n"
+    sh_t_add_zip_file(mut w, "shaders/gbuffers_terrain.vsh", terrain_vsh)
+    sh_t_add_zip_file(mut w, "shaders/gbuffers_terrain.fsh", terrain_fsh)
+    let shadow_vsh: str = "#version 120\nvoid main() { gl_Position = ftransform(); }\n"
+    let shadow_fsh: str = "#version 120\nvoid main() { gl_FragData[0] = vec4(1.0); }\n"
+    sh_t_add_zip_file(mut w, "shaders/shadow.vsh", shadow_vsh)
+    sh_t_add_zip_file(mut w, "shaders/shadow.fsh", shadow_fsh)
+    w.finish()
+}
+
+priv fn sh_t_make_msfu_hex(seed: u8) -> str {
+    let raw: [u8; 992] = [0u8; 992]
+    wire.put_u32_le(mut raw, MSFU_OFF_MAGIC, MSFU_MAGIC)
+    wire.put_u16_le(mut raw, MSFU_OFF_VERSION, MSFU_VERSION)
+    wire.put_u16_le(mut raw, MSFU_OFF_FIELD_COUNT, MSFU_FIELD_COUNT)
+    wire.put_u32_le(mut raw, MSFU_OFF_TOTAL_BYTES, MSFU_TOTAL_BYTES.to_u32())
+    let f: StdUniformFrame = StdUniformFrame.defaults()
+    f.frame_counter = seed.to_i32()
+    assert pack_std_uniform_frame_std140(f, mut raw[MSFU_OFF_STD_UBO..MSFU_OFF_EXT_BASE])
+    let hex_chars: [u8; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1984u64)
+    let i: u64 = 0u64
+    while i < 992u64 {
+        let b: u8 = raw[i]
+        out.push_byte(hex_chars[((b >> 4u8) & 0x0Fu8).to_u64()])
+        out.push_byte(hex_chars[(b & 0x0Fu8).to_u64()])
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sh_t_hot_queries_zero_alloc(mut st: ShaderHostState, frame: [u8]) -> u32 {
+    let eff: u32 = bs_active_pack_effective(st)
+    let skip: bool = should_skip_world_post(st)
+    let pend: bool = has_pending_shaderpacks_scan(st)
+    let old_l: bool = bs_old_lighting_disabled(st)
+    let sep_ao: bool = bs_separate_ao_enabled(st)
+    let wire_buf: [u8; 124] = bs_export_shader_state_wire(st)
+    let fbos: [u32; 27] = pr_export_stage_fbos(st.pass_rt)
+    pack_ubo(mut st, frame)
+    bs_reset_frame_gate(mut st)
+    let acc: u32 = eff + wire_buf[0u64].to_u32() + fbos[0u64]
+    if skip || pend || old_l || sep_ao { acc } else { acc }
+}
+
+test "shader_host presets, config roundtrip, and zero-alloc steady queries" {
+    let st: ShaderHostState = ShaderHostState.new()
+    assert pack_count() == 31u32
+    assert st.active_pack == 0u32 && st.committed_pack == 0u32
+    assert should_skip_world_post(st)
+    assert !has_pending_shaderpacks_scan(st)
+    assert bs_active_pack_effective(st) == 0u32
+
+    select_pack_logical(mut st, 3u32, true, true)
+    assert st.active_pack == 3u32 && st.committed_pack == 3u32
+    assert set_knob(mut st, "exposure", 1.5f32)
+    assert !should_skip_world_post(st)
+
+    let encoded: str = encode_config(st)
+    assert encoded.contains("active_pack=3\n")
+    assert encoded.contains("exposure_mul=1.5000\n")
+
+    let st2: ShaderHostState = ShaderHostState.new()
+    decode_config(mut st2, encoded)
+    assert st2.committed_pack == 3u32
+    assert st2.exposure_mul > 1.49f32 && st2.exposure_mul < 1.51f32
+
+    let frame: [u8; 512] = [0u8; 512]
+    let res: u32 = sh_t_hot_queries_zero_alloc(mut st2, frame)
+    assert res == 3u32
+}
+
+test "shader_host sync_config_inputs, step_shader_tick, and take_pending_logs" {
+    let st: ShaderHostState = ShaderHostState.new()
+    let cfg: ShaderHostConfigIn = ShaderHostConfigIn.empty()
+    cfg.game_dir = "/virtual/mc"
+    cfg.raw_pack = "5"
+    cfg.raw_gbuffers_enabled = "true"
+    cfg.now_ns = 1_000_000_000u64
+    cfg.frame_id = 1u64
+
+    let out: ShaderHostSyncOut = sh_step_shader_tick(mut st, cfg)
+    assert out.schedule_rescan
+    assert has_pending_shaderpacks_scan(st)
+    assert st.active_pack == 5u32
+    assert st.pass_rt.gbuffers_enabled
+    assert out.set_source_kind == .Some("builtin_ldr_preset")
+
+    let logs: Vec<(u8, str)> = sh_take_pending_logs(mut st)
+    assert logs.len() >= 1u64
+    let logs2: Vec<(u8, str)> = sh_take_pending_logs(mut st)
+    assert logs2.len() == 0u64
+
+    // Control characters in zip_pack are ignored, keeping the active preset intact.
+    let cfg_bad: ShaderHostConfigIn = ShaderHostConfigIn.empty()
+    cfg_bad.raw_zip_pack = "bad\npack.zip"
+    cfg_bad.raw_pack = "5"
+    let _out_bad: ShaderHostSyncOut = sh_sync_config_inputs(mut st, cfg_bad)
+    assert st.active_pack == 5u32
+    assert st.pending_zip_pack_id.is_empty()
+
+    // Unresolved zip_pack queues a deferred scan and sets source_kind to external_zip_pack.
+    let cfg_zip: ShaderHostConfigIn = ShaderHostConfigIn.empty()
+    cfg_zip.game_dir = "/virtual/mc"
+    cfg_zip.raw_zip_pack = "missing-pack"
+    cfg_zip.now_ns = 5_000_000_000u64
+    let out_zip: ShaderHostSyncOut = sh_sync_config_inputs(mut st, cfg_zip)
+    assert out_zip.schedule_rescan
+    assert st.pending_zip_pack_id == "missing-pack"
+    assert out_zip.set_source_kind == .Some("external_zip_pack")
+}
+
+test "shader_host in-memory zip compile, wire export, stage fbos, msfu, and destroy" {
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { gl_api.MockGlDispatch(mock) } {
+        let st: ShaderHostState = ShaderHostState.new()
+        pr_set_gbuffers_enabled(mut st.pass_rt, true)
+        let zbytes: Vec<u8> = sh_t_build_min_pack_zip("oldLighting = false\nseparateAo = true\nclouds = off\n")
+        let act = activate_zip_pack_gpu(
+            mut st,
+            "PurePack",
+            "pure.zip",
+            zbytes.view_of(),
+            0i32,
+            ShaderPackOptions.new(),
+            CoreUpgradeConfig.default_330(),
+            320u32,
+            240u32,
+        )
+        assert act is .Ok(_)
+        assert st.pass_rt.ready
+        assert pr_ensure_gbuffer_targets(mut st.pass_rt)
+        assert st.pass_rt.gbuffer_ready
+        assert bs_active_pack_effective(st) == BS_ZIP_PACK_ID_BASE
+        assert bs_old_lighting_disabled(st)
+        assert bs_separate_ao_enabled(st)
+
+        let wire_buf: [u8; 124] = bs_export_shader_state_wire(st)
+        assert wire_buf.len() == BS_SHADER_STATE_WIRE_BYTES
+        assert wire_buf[0u64] == 1u8
+        assert (wire_buf[1u64] & BS_SHADER_FLAG_SUPPRESS_CLOUDS) != 0u8
+        assert (wire_buf[1u64] & PR_FLAG_GBUFFER_READY) != 0u8
+
+        let fbos: [u32; 27] = pr_export_stage_fbos(st.pass_rt)
+        assert fbos.len() == BS_SHADER_STAGE_TABLE_LEN
+
+        let msfu_hex: str = sh_t_make_msfu_hex(7u8)
+        assert bs_apply_msfu_config_hex(mut st, msfu_hex)
+        assert bs_has_pending_msfu(st)
+        assert !bs_apply_msfu_config_hex(mut st, "not-valid-hex")
+        let _def: bool = bs_run_deferred_before_water(mut st)
+
+        let g: GpuPipeline = GpuPipeline.offline()
+        let frame: [u8; 512] = [0u8; 512]
+        let _ns: u64 = run_shader_world_post(mut st, mut g, frame, 0u32, 0u32, 0u32)
+
+        let sync_out: ShaderHostSyncOut = sh_destroy_and_reset_lighting(mut st)
+        assert !st.pass_rt.ready
+        assert !bs_old_lighting_disabled(st)
+        assert !bs_separate_ao_enabled(st)
+        assert !bs_has_pending_msfu(st)
+        let _ = sync_out.set_old_lighting_disabled
+    }
+}
