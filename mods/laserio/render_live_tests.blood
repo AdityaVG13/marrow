@@ -56,6 +56,12 @@ priv fn lrlt_first_instance_for(
 priv struct LrltGpuCounts {
     priv deny_register: bool,
     priv register_calls: u32,
+    priv upload_calls: u32,
+    priv unregister_calls: u32,
+    priv bad_uploads: u32,
+    priv unshaded_uploads: u32,
+    priv total_vert_bytes: u32,
+    priv total_indices: u32,
     priv mesh_calls: u32,
     priv mesh_instances: u32,
     priv beam_calls: u32,
@@ -63,13 +69,19 @@ priv struct LrltGpuCounts {
     priv line_calls: u32,
     priv line_segments: u32,
     priv particle_calls: u32,
-    priv particle_bytes: u64,
+    priv particle_bytes: u32,
 }
 
 priv fn lrlt_counts_new(deny: bool) -> LrltGpuCounts {
     LrltGpuCounts {
         deny_register: deny,
         register_calls: 0u32,
+        upload_calls: 0u32,
+        unregister_calls: 0u32,
+        bad_uploads: 0u32,
+        unshaded_uploads: 0u32,
+        total_vert_bytes: 0u32,
+        total_indices: 0u32,
         mesh_calls: 0u32,
         mesh_instances: 0u32,
         beam_calls: 0u32,
@@ -77,21 +89,45 @@ priv fn lrlt_counts_new(deny: bool) -> LrltGpuCounts {
         line_calls: 0u32,
         line_segments: 0u32,
         particle_calls: 0u32,
-        particle_bytes: 0u64,
+        particle_bytes: 0u32,
     }
 }
 
+priv fn lrlt_read_counts(c: std.sync.Shared<std.sync.Mutex<LrltGpuCounts>>) -> LrltGpuCounts {
+    std.sync.Shared.with_mutex<LrltGpuCounts, LrltGpuCounts>(c, |mut st: LrltGpuCounts| -> LrltGpuCounts { st })
+}
+
 priv layer LrltCountingGpu(c: std.sync.Shared<std.sync.Mutex<LrltGpuCounts>>): marrow.GpuV2 {
-    fn mesh_upload_v32(_asset_hash: u64, _verts_32b: [u8], _indices: [u32], _flags: u32) -> u32 { 0u32 }
-    fn mesh_unregister(_mesh_id: u32) -> bool { false }
-    fn mesh_register(asset_hash: u64) -> u32 {
+    fn mesh_upload_v32(asset_hash: u64, verts_32b: [u8], indices: [u32], flags: u32) -> u32 {
+        let vlen: u64 = verts_32b.len()
+        let ilen: u64 = indices.len()
+        std.sync.Shared.with_mutex<LrltGpuCounts, u32>(c, |mut st: LrltGpuCounts| -> u32 {
+            st.upload_calls += 1u32
+            if asset_hash == 0u64 || vlen == 0u64 || (vlen % 32u64) != 0u64 || ilen == 0u64 || (ilen % 3u64) != 0u64 {
+                st.bad_uploads += 1u32
+                return 0u32
+            }
+            st.total_vert_bytes += vlen.to_u32()
+            st.total_indices += ilen.to_u32()
+            if (flags & gpu.MESH_FLAG_UNSHADED.to_u32()) != 0u32 {
+                st.unshaded_uploads += 1u32
+            }
+            if st.deny_register { 0u32 } else { st.upload_calls }
+        })
+    }
+    fn mesh_unregister(mesh_id: u32) -> bool {
+        if mesh_id == 0u32 {
+            return false
+        }
+        std.sync.Shared.with_mutex<LrltGpuCounts, bool>(c, |mut st: LrltGpuCounts| -> bool {
+            st.unregister_calls += 1u32
+            true
+        })
+    }
+    fn mesh_register(_asset_hash: u64) -> u32 {
         std.sync.Shared.with_mutex<LrltGpuCounts, u32>(c, |mut st: LrltGpuCounts| -> u32 {
             st.register_calls += 1u32
-            if st.deny_register || asset_hash == 0u64 {
-                0u32
-            } else {
-                st.register_calls
-            }
+            0u32
         })
     }
     fn mesh_draw_instanced(mesh_id: u32, instances: [marrow.MeshInstance]) {
@@ -117,7 +153,7 @@ priv layer LrltCountingGpu(c: std.sync.Shared<std.sync.Mutex<LrltGpuCounts>>): m
         }
         std.sync.Shared.with_mutex<LrltGpuCounts, bool>(c, |mut st: LrltGpuCounts| -> bool {
             st.particle_calls += 1u32
-            st.particle_bytes += n
+            st.particle_bytes += n.to_u32()
             true
         })
     }
@@ -328,10 +364,21 @@ test "render_live_simhost_node_all_six_connectors_adv_and_lazy_cache" {
     let .Some(core0) = lrlt_first_instance_for(sim, cache.node_core) else { assert false; return }
     let scale0: f32 = core0.rel_pos_sx[3]
 
-    let reg_hashes_after_1: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut ss: marrow.SimState| -> u64 {
-        ss.mesh_hashes.len()
+    let (reg_hashes_after_1, uploads_ok_1): (u64, bool) = std.sync.Shared.with_mutex<marrow.SimState, (u64, bool)>(sim, |mut ss: marrow.SimState| -> (u64, bool) {
+        let ok: bool = ss.mesh_uploads.len() == ss.mesh_hashes.len()
+        let ui: u64 = 0u64
+        while ui < ss.mesh_uploads.len() {
+            let vl: u64 = ss.mesh_uploads[ui].verts_32b.len()
+            let il: u64 = ss.mesh_uploads[ui].indices.len()
+            if ss.mesh_uploads[ui].mesh_id == 0u32 || vl == 0u64 || (vl % 32u64) != 0u64 || il == 0u64 || (il % 3u64) != 0u64 {
+                ok = false
+            }
+            ui += 1u64
+        }
+        (ss.mesh_hashes.len(), ok)
     })
     assert reg_hashes_after_1 == LioRenderCache.registered_count(cache).to_u64()
+    assert uploads_ok_1
 
     // Second frame at a later time_sec: zero new mesh registrations, different core pulse scale.
     marrow.sim_advance_frame(sim)
@@ -538,14 +585,17 @@ test "render_live_zero_handle_safety_and_invalidate" {
         assert s0.beam_segments_submitted == 2u32
         assert s0.line_segments_submitted == LIO_WRENCH_BOX_SEGMENTS
 
-        // Next frame does NOT spam mesh_register because mesh_tried_mask remembers the 0 handles.
-        let reg_before: u32 = std.sync.Shared.with_mutex<LrltGpuCounts, u32>(counts, |mut gc: LrltGpuCounts| -> u32 { gc.register_calls })
+        // Next frame does NOT spam mesh_upload_v32 because mesh_tried_mask remembers the 0 handles.
+        let gc_before: LrltGpuCounts = lrlt_read_counts(counts)
+        assert gc_before.register_calls == 0u32
+        assert gc_before.upload_calls == 6u32
+        assert gc_before.bad_uploads == 0u32
         let _: LioRenderStats = lio_submit_world_render(mut cache, st, 0i32, 0.6f32, 0.0f32, 64.0f32, 0.0f32, 32.0f32, wsrc)
-        let reg_after: u32 = std.sync.Shared.with_mutex<LrltGpuCounts, u32>(counts, |mut gc: LrltGpuCounts| -> u32 { gc.register_calls })
-        assert reg_after == reg_before
+        let gc_after: LrltGpuCounts = lrlt_read_counts(counts)
+        assert gc_after.upload_calls == gc_before.upload_calls
     }
 
-    // Also verify `invalidate` clears handles and permits re-registration once GPU is enabled.
+    // Also verify `invalidate` clears handles and permits re-upload once GPU is enabled.
     std.sync.Shared.with_mutex<LrltGpuCounts, ()>(counts, |mut gc: LrltGpuCounts| { gc.deny_register = false })
     LioRenderCache.invalidate(mut cache)
     assert cache.mesh_tried_mask == 0u64
@@ -555,6 +605,10 @@ test "render_live_zero_handle_safety_and_invalidate" {
         assert s1.meshes_skipped_zero_handle == 0u32
         assert s1.mesh_instances_submitted == 6u32
         assert LioRenderCache.registered_count(cache) == 6u32
+        LioRenderCache.release_gpu_handles(mut cache)
+        assert LioRenderCache.registered_count(cache) == 0u32
+        assert cache.mesh_tried_mask == 0u64
+        assert lrlt_read_counts(counts).unregister_calls == 6u32
     }
 }
 
@@ -594,15 +648,21 @@ test "render_live_steady_state_zero_heap_allocs_and_chunk_flush" {
         // 40 node_frames + 40 node_cores each split across 2 chunked draw calls (32 + 8).
         assert sw.mesh_draw_calls >= 9u32
 
-        let reg_after_warm: u32 = std.sync.Shared.with_mutex<LrltGpuCounts, u32>(counts, |mut gc: LrltGpuCounts| -> u32 { gc.register_calls })
+        let gc_warm: LrltGpuCounts = lrlt_read_counts(counts)
+        assert gc_warm.register_calls == 0u32
+        assert gc_warm.upload_calls == sw.meshes_registered_now
+        assert gc_warm.bad_uploads == 0u32
+        assert gc_warm.total_vert_bytes > 0u32 && (gc_warm.total_vert_bytes % 32u32) == 0u32
+        assert gc_warm.total_indices > 0u32 && (gc_warm.total_indices % 3u32) == 0u32
         // Steady-state frame under `@budget(max_heap_allocs: 0)`.
         let ss: LioRenderStats = lrlt_submit_zero_alloc_wrapper(mut cache, st, 1.05f32, wsrc)
         assert ss.meshes_registered_now == 0u32
         assert ss.nodes_drawn == 40u32
         assert ss.particles_submitted > 0u32
         assert ss.wrench_highlight_drawn
-        let reg_after_ss: u32 = std.sync.Shared.with_mutex<LrltGpuCounts, u32>(counts, |mut gc: LrltGpuCounts| -> u32 { gc.register_calls })
-        assert reg_after_ss == reg_after_warm
+        let gc_ss: LrltGpuCounts = lrlt_read_counts(counts)
+        assert gc_ss.upload_calls == gc_warm.upload_calls
+        assert gc_ss.register_calls == 0u32
     }
 }
 
@@ -679,5 +739,60 @@ test "render_live_default_red_disabled_plate_redstone_and_edge_cases" {
         assert s3.adv_connectors_drawn == 2u32
         assert s3.shimmer_rings_drawn == 0u32
         assert s3.beam_links_drawn == 3u32
+    }
+}
+
+test "render_live_v32_all_29_slots_and_release_gpu_handles" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    let st: LaserLiveState = LaserLiveState.new()
+    let pn: u64 = graph.pack_pos(0i32, 64i32, 0i32)
+    let nid: u32 = LaserWorld.add_node(mut st.world, 0i32, pn, .Node, graph.DIR_DOWN)
+    let f: u8 = 0u8
+    while f < 6u8 {
+        assert LaserWorld.set_card(mut st.world, nid, f, 0u64, CardConfig.new(CARD_ITEM))
+        let _: u32 = LaserWorld.add_node(mut st.world, 0i32, graph.pack_pos(f.to_i32() + 2i32, 64i32, 0i32), .Connector, f)
+        let _: u32 = LaserWorld.add_node(mut st.world, 0i32, graph.pack_pos(f.to_i32() + 2i32, 64i32, 2i32), .ConnectorAdv, f)
+        f += 1u8
+    }
+
+    let cache: LioRenderCache = LioRenderCache.new()
+    provide { marrow.SimHostV2(sim) } {
+        let s0: LioRenderStats = lio_submit_world_render(mut cache, st, 0i32, 0.25f32, 4.0f32, 64.0f32, 1.0f32, 64.0f32, .None)
+        assert s0.meshes_registered_now == LIO_MESH_SLOT_COUNT.to_u32()
+        assert LioRenderCache.registered_count(cache) == LIO_MESH_SLOT_COUNT.to_u32()
+        let (uc, unshaded, ok): (u64, u32, bool) = std.sync.Shared.with_mutex<marrow.SimState, (u64, u32, bool)>(sim, |mut ss: marrow.SimState| -> (u64, u32, bool) {
+            let valid: bool = true
+            let unsh: u32 = 0u32
+            let i: u64 = 0u64
+            while i < ss.mesh_uploads.len() {
+                let vl: u64 = ss.mesh_uploads[i].verts_32b.len()
+                let il: u64 = ss.mesh_uploads[i].indices.len()
+                if ss.mesh_uploads[i].mesh_id == 0u32
+                    || ss.mesh_uploads[i].asset_hash == 0u64
+                    || vl == 0u64
+                    || (vl % 32u64) != 0u64
+                    || il == 0u64
+                    || (il % 3u64) != 0u64
+                {
+                    valid = false
+                }
+                if (ss.mesh_uploads[i].flags & gpu.MESH_FLAG_UNSHADED.to_u32()) != 0u32 {
+                    unsh += 1u32
+                }
+                i += 1u64
+            }
+            (ss.mesh_uploads.len(), unsh, valid)
+        })
+        assert uc == 29u64 && unshaded == 4u32 && ok
+
+        LioRenderCache.release_gpu_handles(mut cache)
+        assert LioRenderCache.registered_count(cache) == 0u32
+        assert cache.mesh_tried_mask == 0u64
+        let after_len: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut ss: marrow.SimState| -> u64 {
+            ss.mesh_uploads.len()
+        })
+        assert after_len == 0u64
     }
 }

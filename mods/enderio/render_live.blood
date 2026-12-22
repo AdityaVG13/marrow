@@ -5,7 +5,8 @@ namespace enderio
 // Builds canonical 32-byte `mesh.Vertex32` geometry via `bundle_render.blood` and
 // `conduit_mesh.blood` emitters, caches per-bundle and per-member meshes behind
 // content/state fingerprints so steady-state frames perform zero rebuilds or
-// duplicate `GpuV2.mesh_register` calls, culls by squared camera distance in
+// duplicate `GpuV2.mesh_upload_v32` uploads, unregisters dead/replaced handles
+// via `GpuV2.mesh_unregister`, culls by squared camera distance in
 // `f64`, and submits batched camera-relative `marrow.MeshInstance` and
 // `marrow.BeamSegment` records through `marrow.GpuV2`.
 //
@@ -55,6 +56,8 @@ pub const EIO_RENDER_STAFF_BEAM_GLOW: f32 = 1.35f32
 
 /// Instance flag (`MeshInstance.meta[2]`) enabling cutout alpha-test discard in `FSH_INSTANCED_MESH`.
 pub const EIO_RENDER_MESH_FLAG_CUTOUT: u16 = 8u16
+
+priv const ERW_RENDER_MESH_FLAG_TRANSLUCENT: u16 = 32u16
 
 /// Beam segment flag (`BeamSegment.uv_flags[0]`) selecting screen-space pixel width.
 pub const EIO_RENDER_BEAM_PIXEL_WIDTH: u16 = 1u16
@@ -367,7 +370,7 @@ pub struct EioCachedMesh {
     pub quad_count: u32
     /// Deterministic non-zero `xxh64` digest of domain tag + `v32` bytes (`0` when empty).
     pub asset_hash: u64
-    /// Registered `marrow.GpuV2.mesh_register` handle (`0` when empty or unregistered).
+    /// Registered `marrow.GpuV2.mesh_upload_v32` handle (`0` when empty or unregistered).
     pub mesh_id: u32
     /// Render bucket discriminant (`EIO_RENDER_BUCKET_*`).
     pub bucket: u8
@@ -478,7 +481,7 @@ pub struct EioRenderCache {
     pub total_bundle_rebuilds: u64
     /// Lifetime count of `CapacitorBank` member mesh rebuilds.
     pub total_capbank_rebuilds: u64
-    /// Lifetime count of distinct `marrow.GpuV2.mesh_register` calls issued by this cache.
+    /// Lifetime count of distinct `marrow.GpuV2.mesh_upload_v32` uploads issued by this cache.
     pub total_mesh_registrations: u64
     /// Fast lookup from `(dim, bx, by, bz)` to `bundles` index.
     priv bundle_index: Map<world_pool.DimPos, u64>
@@ -529,7 +532,7 @@ pub struct EioRenderStats {
     pub yeta_ghost_instances: u32
     /// Total `marrow.GpuV2.mesh_draw_instanced` batches issued this frame.
     pub mesh_draw_calls: u32
-    /// Total new `marrow.GpuV2.mesh_register` calls issued this frame.
+    /// Total new `marrow.GpuV2.mesh_upload_v32` uploads issued this frame.
     pub meshes_registered: u32
     /// Total `marrow.BeamSegment` wireframe edges submitted via `GpuV2.line_draw`.
     pub line_segments: u32
@@ -688,7 +691,7 @@ pub fn EioRenderCache.invalidate_all(mut cache: EioRenderCache) {
 /// Clears all cached `marrow.GpuV2` handles (for OpenGL context recreation or hot reload)
 /// so subsequent frames re-register active meshes without discarding `range_overlay_blocks`.
 pub fn EioRenderCache.clear_gpu_handles(mut cache: EioRenderCache) {
-    cache.mesh_handles = Map.new<u64, u32>()
+    cache.mesh_handles.clear()
     let i: u64 = 0u64
     while i < cache.bundles.len() {
         cache.bundles[i].opaque.mesh_id = 0u32
@@ -717,6 +720,21 @@ pub fn EioRenderCache.clear_gpu_handles(mut cache: EioRenderCache) {
         cache.obelisk_heads[i].mesh.mesh_id = 0u32
         i += 1u64
     }
+}
+
+/// Unregisters all cached `marrow.GpuV2` mesh handles and resets every stored `mesh_id`
+/// to `0` while preserving built `Vertex32` buffers and `range_overlay_blocks`.
+pub fn EioRenderCache.release_gpu_handles(mut cache: EioRenderCache) needs { marrow.GpuV2 } {
+    let vals: [u32] = cache.mesh_handles.values_view()
+    let i: u64 = 0u64
+    while i < vals.len() {
+        let mid: u32 = vals[i]
+        if mid != 0u32 {
+            let _: bool = marrow.GpuV2.mesh_unregister(mid)
+        }
+        i += 1u64
+    }
+    EioRenderCache.clear_gpu_handles(mut cache)
 }
 
 // ---------------------------------------------------------------------------
@@ -876,42 +894,178 @@ priv fn erw_make_instance(
     }
 }
 
-priv fn erw_register_hash(
-    mut cache: EioRenderCache,
-    asset_hash: u64,
+priv fn erw_bucket_upload_flags(bucket: u8) -> u32 {
+    if bucket == EIO_RENDER_BUCKET_CUTOUT {
+        EIO_RENDER_MESH_FLAG_CUTOUT.to_u32()
+    } else if bucket == EIO_RENDER_BUCKET_TRANSLUCENT || bucket == EIO_RENDER_BUCKET_YETA_GHOST {
+        ERW_RENDER_MESH_FLAG_TRANSLUCENT.to_u32()
+    } else {
+        0u32
+    }
+}
+
+priv fn erw_ensure_mesh_handle(
+    mut mesh_handles: Map<u64, u32>,
+    mut m: EioCachedMesh,
+    mut total_registrations: u64,
     mut stats: EioRenderStats,
 ) -> u32 needs { marrow.GpuV2 } {
-    if asset_hash == 0u64 {
+    if m.quad_count == 0u32 || m.asset_hash == 0u64 {
+        m.mesh_id = 0u32
         return 0u32
     }
-    if cache.mesh_handles.lookup(asset_hash) is .Some(existing) {
+    if m.mesh_id != 0u32 {
+        return m.mesh_id
+    }
+    if mesh_handles.lookup(m.asset_hash) is .Some(existing) {
         if existing != 0u32 {
+            m.mesh_id = existing
             return existing
         }
     }
-    let id: u32 = marrow.GpuV2.mesh_register(asset_hash)
+    if m.v32.verts.len() == 0u64 || m.v32.indices.len() == 0u64 {
+        return 0u32
+    }
+    let id: u32 = marrow.GpuV2.mesh_upload_v32(
+        m.asset_hash,
+        m.v32.verts.view_of(),
+        m.v32.indices.view_of(),
+        erw_bucket_upload_flags(m.bucket),
+    )
+    m.mesh_id = id
     if id != 0u32 {
-        cache.mesh_handles.insert(asset_hash, id)
-        cache.total_mesh_registrations += 1u64
+        mesh_handles.insert(m.asset_hash, id)
+        total_registrations += 1u64
         stats.meshes_registered += 1u32
     }
     id
 }
 
-priv fn erw_resolve_handle(
+priv fn erw_mesh_id_in_use(cache: EioRenderCache, mesh_id: u32) -> bool {
+    let i: u64 = 0u64
+    while i < cache.bundles.len() {
+        if cache.bundles[i].opaque.mesh_id == mesh_id
+            || cache.bundles[i].cutout.mesh_id == mesh_id
+            || cache.bundles[i].translucent.mesh_id == mesh_id
+            || cache.bundles[i].yeta_ghost.mesh_id == mesh_id
+        {
+            return true
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < cache.capbanks.len() {
+        if cache.capbanks[i].mesh.mesh_id == mesh_id {
+            return true
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < cache.enchanters.len() {
+        if cache.enchanters[i].mesh.mesh_id == mesh_id {
+            return true
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < cache.tanks.len() {
+        if cache.tanks[i].mesh.mesh_id == mesh_id {
+            return true
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < cache.obelisk_heads.len() {
+        if cache.obelisk_heads[i].mesh.mesh_id == mesh_id {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn erw_release_if_unused(
     mut cache: EioRenderCache,
-    quad_count: u32,
     asset_hash: u64,
-    cur_id: u32,
-    mut stats: EioRenderStats,
-) -> u32 needs { marrow.GpuV2 } {
-    if quad_count == 0u32 || asset_hash == 0u64 {
-        return 0u32
+    mesh_id: u32,
+) needs { marrow.GpuV2 } {
+    if mesh_id == 0u32 {
+        return
     }
-    if cur_id != 0u32 {
-        return cur_id
+    if erw_mesh_id_in_use(cache, mesh_id) {
+        return
     }
-    erw_register_hash(mut cache, asset_hash, mut stats)
+    if asset_hash != 0u64 {
+        if cache.mesh_handles.lookup(asset_hash) is .Some(mapped) {
+            if mapped == mesh_id {
+                let _: Option<u32> = cache.mesh_handles.remove(asset_hash)
+            }
+        }
+    }
+    let _: bool = marrow.GpuV2.mesh_unregister(mesh_id)
+}
+
+priv fn erw_evict_dead_entries(
+    mut cache: EioRenderCache,
+    world: ConduitWorld,
+    banks: CapacitorBankPool,
+) needs { marrow.GpuV2 } {
+    let i: u64 = 0u64
+    while i < cache.bundles.len() {
+        let dim: i32 = cache.bundles[i].dim
+        let pos: u64 = cache.bundles[i].pos
+        let alive: bool = match ConduitWorld.bundle_index_at(world, dim, pos) {
+            .Some(bidx) => {
+                let bu: u64 = bidx.to_u64()
+                bu < world.bundles.len() && world.bundles[bu].type_mask != 0u8
+            },
+            .None => false,
+        }
+        if !alive {
+            let (bx, by, bz): (i32, i32, i32) = graph.unpack_pos(pos)
+            let dpos: world_pool.DimPos = world_pool.DimPos.new(dim, bx, by, bz)
+            let _: Option<u64> = cache.bundle_index.remove(dpos)
+            let last: u64 = cache.bundles.len() - 1u64
+            let removed: Option<EioBundleMeshEntry> = try {
+                .Some(cache.bundles.swap_remove(i)?)
+            } catch {
+                std.NotFound { .. } => .None,
+            }
+            if i < last && i < cache.bundles.len() {
+                let (mx, my, mz): (i32, i32, i32) = graph.unpack_pos(cache.bundles[i].pos)
+                cache.bundle_index.insert(world_pool.DimPos.new(cache.bundles[i].dim, mx, my, mz), i)
+            }
+            if removed is .Some(rem) {
+                erw_release_if_unused(mut cache, rem.opaque.asset_hash, rem.opaque.mesh_id)
+                erw_release_if_unused(mut cache, rem.cutout.asset_hash, rem.cutout.mesh_id)
+                erw_release_if_unused(mut cache, rem.translucent.asset_hash, rem.translucent.mesh_id)
+                erw_release_if_unused(mut cache, rem.yeta_ghost.asset_hash, rem.yeta_ghost.mesh_id)
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    i = 0u64
+    while i < cache.capbanks.len() {
+        let cpos: world_pool.DimPos = cache.capbanks[i].pos
+        if world_pool.WorldPool.get_at(banks.spatial, cpos).is_none() {
+            let _: Option<u64> = cache.capbank_index.remove(cpos)
+            let last: u64 = cache.capbanks.len() - 1u64
+            let removed: Option<EioCapBankMeshEntry> = try {
+                .Some(cache.capbanks.swap_remove(i)?)
+            } catch {
+                std.NotFound { .. } => .None,
+            }
+            if i < last && i < cache.capbanks.len() {
+                cache.capbank_index.insert(cache.capbanks[i].pos, i)
+            }
+            if removed is .Some(rem) {
+                erw_release_if_unused(mut cache, rem.mesh.asset_hash, rem.mesh.mesh_id)
+            }
+        } else {
+            i += 1u64
+        }
+    }
 }
 
 priv fn erw_begin_frame(mut cache: EioRenderCache) {
@@ -1258,6 +1412,14 @@ priv fn erw_rebuild_bundle_entry(
     sig: u64,
     mut stats: EioRenderStats,
 ) needs { marrow.GpuV2 } {
+    let old_oh: u64 = cache.bundles[eidx].opaque.asset_hash
+    let old_oi: u32 = cache.bundles[eidx].opaque.mesh_id
+    let old_ch: u64 = cache.bundles[eidx].cutout.asset_hash
+    let old_ci: u32 = cache.bundles[eidx].cutout.mesh_id
+    let old_th: u64 = cache.bundles[eidx].translucent.asset_hash
+    let old_ti: u32 = cache.bundles[eidx].translucent.mesh_id
+    let old_gh: u64 = cache.bundles[eidx].yeta_ghost.asset_hash
+    let old_gi: u32 = cache.bundles[eidx].yeta_ghost.mesh_id
     erw_cached_mesh_reset(mut cache.bundles[eidx].opaque)
     erw_cached_mesh_reset(mut cache.bundles[eidx].cutout)
     erw_cached_mesh_reset(mut cache.bundles[eidx].translucent)
@@ -1371,17 +1533,21 @@ priv fn erw_rebuild_bundle_entry(
     let h_g: u64 = erw_finalize_bundle_bucket(mut cache.bundles[eidx].yeta_ghost, "enderio:mesh/bundle_yeta_ghost", q_ghost)
 
     if h_o != 0u64 {
-        cache.bundles[eidx].opaque.mesh_id = erw_register_hash(mut cache, h_o, mut stats)
+        let _: u32 = erw_ensure_mesh_handle(mut cache.mesh_handles, mut cache.bundles[eidx].opaque, mut cache.total_mesh_registrations, mut stats)
     }
     if h_c != 0u64 {
-        cache.bundles[eidx].cutout.mesh_id = erw_register_hash(mut cache, h_c, mut stats)
+        let _: u32 = erw_ensure_mesh_handle(mut cache.mesh_handles, mut cache.bundles[eidx].cutout, mut cache.total_mesh_registrations, mut stats)
     }
     if h_t != 0u64 {
-        cache.bundles[eidx].translucent.mesh_id = erw_register_hash(mut cache, h_t, mut stats)
+        let _: u32 = erw_ensure_mesh_handle(mut cache.mesh_handles, mut cache.bundles[eidx].translucent, mut cache.total_mesh_registrations, mut stats)
     }
     if h_g != 0u64 {
-        cache.bundles[eidx].yeta_ghost.mesh_id = erw_register_hash(mut cache, h_g, mut stats)
+        let _: u32 = erw_ensure_mesh_handle(mut cache.mesh_handles, mut cache.bundles[eidx].yeta_ghost, mut cache.total_mesh_registrations, mut stats)
     }
+    erw_release_if_unused(mut cache, old_oh, old_oi)
+    erw_release_if_unused(mut cache, old_ch, old_ci)
+    erw_release_if_unused(mut cache, old_th, old_ti)
+    erw_release_if_unused(mut cache, old_gh, old_gi)
 
     let fac_alpha: u32 = if (bundle.facade_flags & FACADE_FLAG_TRANSPARENT) != 0u8 {
         BUNDLE_FACADE_ALPHA_TRANSPARENT.to_u32()
@@ -1461,22 +1627,10 @@ priv fn erw_submit_bundles(
                     )
                 } else {
                     cache.bundles[eidx].bundle_idx = bidx
-                    let qo_c: u32 = cache.bundles[eidx].opaque.quad_count
-                    let ho_c: u64 = cache.bundles[eidx].opaque.asset_hash
-                    let io_c: u32 = cache.bundles[eidx].opaque.mesh_id
-                    cache.bundles[eidx].opaque.mesh_id = erw_resolve_handle(mut cache, qo_c, ho_c, io_c, mut stats)
-                    let qc_c: u32 = cache.bundles[eidx].cutout.quad_count
-                    let hc_c: u64 = cache.bundles[eidx].cutout.asset_hash
-                    let ic_c: u32 = cache.bundles[eidx].cutout.mesh_id
-                    cache.bundles[eidx].cutout.mesh_id = erw_resolve_handle(mut cache, qc_c, hc_c, ic_c, mut stats)
-                    let qt_c: u32 = cache.bundles[eidx].translucent.quad_count
-                    let ht_c: u64 = cache.bundles[eidx].translucent.asset_hash
-                    let it_c: u32 = cache.bundles[eidx].translucent.mesh_id
-                    cache.bundles[eidx].translucent.mesh_id = erw_resolve_handle(mut cache, qt_c, ht_c, it_c, mut stats)
-                    let qg_c: u32 = cache.bundles[eidx].yeta_ghost.quad_count
-                    let hg_c: u64 = cache.bundles[eidx].yeta_ghost.asset_hash
-                    let ig_c: u32 = cache.bundles[eidx].yeta_ghost.mesh_id
-                    cache.bundles[eidx].yeta_ghost.mesh_id = erw_resolve_handle(mut cache, qg_c, hg_c, ig_c, mut stats)
+                    let _: u32 = erw_ensure_mesh_handle(mut cache.mesh_handles, mut cache.bundles[eidx].opaque, mut cache.total_mesh_registrations, mut stats)
+                    let _: u32 = erw_ensure_mesh_handle(mut cache.mesh_handles, mut cache.bundles[eidx].cutout, mut cache.total_mesh_registrations, mut stats)
+                    let _: u32 = erw_ensure_mesh_handle(mut cache.mesh_handles, mut cache.bundles[eidx].translucent, mut cache.total_mesh_registrations, mut stats)
+                    let _: u32 = erw_ensure_mesh_handle(mut cache.mesh_handles, mut cache.bundles[eidx].yeta_ghost, mut cache.total_mesh_registrations, mut stats)
                 }
                 cache.bundles[eidx].last_frame = cache.frame
 
@@ -1650,6 +1804,8 @@ priv fn erw_submit_capbanks(
                     }
                 }
                 if cache.capbanks[eidx].state_sig != sig {
+                    let old_cbh: u64 = cache.capbanks[eidx].mesh.asset_hash
+                    let old_cbi: u32 = cache.capbanks[eidx].mesh.mesh_id
                     erw_cached_mesh_reset(mut cache.capbanks[eidx].mesh)
                     let quads: u32 = emit_capbank_member_v32(
                         pool,
@@ -1669,17 +1825,15 @@ priv fn erw_submit_capbanks(
                         quads,
                     )
                     if h != 0u64 {
-                        cache.capbanks[eidx].mesh.mesh_id = erw_register_hash(mut cache, h, mut stats)
+                        let _: u32 = erw_ensure_mesh_handle(mut cache.mesh_handles, mut cache.capbanks[eidx].mesh, mut cache.total_mesh_registrations, mut stats)
                     }
+                    erw_release_if_unused(mut cache, old_cbh, old_cbi)
                     cache.capbanks[eidx].state_sig = sig
                     cache.capbanks[eidx].dirty_gen += 1u64
                     cache.total_capbank_rebuilds += 1u64
                     stats.capbank_rebuilds += 1u32
                 } else {
-                    let qcb: u32 = cache.capbanks[eidx].mesh.quad_count
-                    let hcb: u64 = cache.capbanks[eidx].mesh.asset_hash
-                    let icb: u32 = cache.capbanks[eidx].mesh.mesh_id
-                    cache.capbanks[eidx].mesh.mesh_id = erw_resolve_handle(mut cache, qcb, hcb, icb, mut stats)
+                    let _: u32 = erw_ensure_mesh_handle(mut cache.mesh_handles, mut cache.capbanks[eidx].mesh, mut cache.total_mesh_registrations, mut stats)
                 }
                 cache.capbanks[eidx].last_frame = cache.frame
                 let mid: u32 = cache.capbanks[eidx].mesh.mesh_id
@@ -1734,12 +1888,7 @@ priv fn erw_get_or_build_enchanter_book(
     key = erw_hash_sprite_uv(key, page_uv)
     key = erw_nonzero_hash(erw_hash_sprite_uv(key, cover_uv))
     if erw_find_keyed(cache.enchanters, key) is .Some(idx) {
-        let qk: u32 = cache.enchanters[idx].mesh.quad_count
-        let hk: u64 = cache.enchanters[idx].mesh.asset_hash
-        let ik: u32 = cache.enchanters[idx].mesh.mesh_id
-        let mid: u32 = erw_resolve_handle(mut cache, qk, hk, ik, mut stats)
-        cache.enchanters[idx].mesh.mesh_id = mid
-        return mid
+        return erw_ensure_mesh_handle(mut cache.mesh_handles, mut cache.enchanters[idx].mesh, mut cache.total_mesh_registrations, mut stats)
     }
     let m: EioCachedMesh = erw_cached_mesh_empty(EIO_RENDER_BUCKET_OPAQUE)
     let open_amt: f32 = if active { ERW_BOOK_OPEN_ACTIVE } else { ERW_BOOK_OPEN_IDLE }
@@ -1753,9 +1902,8 @@ priv fn erw_get_or_build_enchanter_book(
         EIO_RENDER_MAT_BOOK_COVER,
         mut m.v32,
     )
-    let h: u64 = erw_finalize_bundle_bucket(mut m, "enderio:mesh/enchanter_book", quads)
-    let mid: u32 = erw_register_hash(mut cache, h, mut stats)
-    m.mesh_id = mid
+    let _: u64 = erw_finalize_bundle_bucket(mut m, "enderio:mesh/enchanter_book", quads)
+    let mid: u32 = erw_ensure_mesh_handle(mut cache.mesh_handles, mut m, mut cache.total_mesh_registrations, mut stats)
     cache.enchanters.push(EioKeyedMeshEntry {
         key: key,
         dirty_gen: 1u64,
@@ -1817,12 +1965,7 @@ priv fn erw_get_or_build_tank_liquid(
     let key: u64 = erw_hash_u64_pair(0x4549_4F54_414E_4B31u64, flags_u64, fill_q.to_u64())
     key = erw_nonzero_hash(erw_hash_sprite_uv(key, fluid_uv))
     if erw_find_keyed(cache.tanks, key) is .Some(idx) {
-        let qk: u32 = cache.tanks[idx].mesh.quad_count
-        let hk: u64 = cache.tanks[idx].mesh.asset_hash
-        let ik: u32 = cache.tanks[idx].mesh.mesh_id
-        let mid: u32 = erw_resolve_handle(mut cache, qk, hk, ik, mut stats)
-        cache.tanks[idx].mesh.mesh_id = mid
-        return mid
+        return erw_ensure_mesh_handle(mut cache.mesh_handles, mut cache.tanks[idx].mesh, mut cache.total_mesh_registrations, mut stats)
     }
     let m: EioCachedMesh = erw_cached_mesh_empty(EIO_RENDER_BUCKET_TRANSLUCENT)
     let quads: u32 = emit_fluid_tank_liquid_v32(
@@ -1837,9 +1980,8 @@ priv fn erw_get_or_build_tank_liquid(
     } else {
         "enderio:mesh/fluid_tank_liquid"
     }
-    let h: u64 = erw_finalize_bundle_bucket(mut m, domain, quads)
-    let mid: u32 = erw_register_hash(mut cache, h, mut stats)
-    m.mesh_id = mid
+    let _: u64 = erw_finalize_bundle_bucket(mut m, domain, quads)
+    let mid: u32 = erw_ensure_mesh_handle(mut cache.mesh_handles, mut m, mut cache.total_mesh_registrations, mut stats)
     cache.tanks.push(EioKeyedMeshEntry {
         key: key,
         dirty_gen: 1u64,
@@ -1879,11 +2021,7 @@ priv fn erw_get_or_build_obelisk_head(
     let key: u64 = erw_hash_u64_pair(0x4549_4F4F_424C_4B31u64, ku8.to_u64(), 0u64)
     key = erw_nonzero_hash(erw_hash_sprite_uv(key, uv))
     if erw_find_keyed(cache.obelisk_heads, key) is .Some(idx) {
-        let qk: u32 = cache.obelisk_heads[idx].mesh.quad_count
-        let hk: u64 = cache.obelisk_heads[idx].mesh.asset_hash
-        let ik: u32 = cache.obelisk_heads[idx].mesh.mesh_id
-        let mid: u32 = erw_resolve_handle(mut cache, qk, hk, ik, mut stats)
-        cache.obelisk_heads[idx].mesh.mesh_id = mid
+        let mid: u32 = erw_ensure_mesh_handle(mut cache.mesh_handles, mut cache.obelisk_heads[idx].mesh, mut cache.total_mesh_registrations, mut stats)
         return (mid, rgba)
     }
     let m: EioCachedMesh = erw_cached_mesh_empty(EIO_RENDER_BUCKET_OPAQUE)
@@ -1902,9 +2040,8 @@ priv fn erw_get_or_build_obelisk_head(
     )
     // Center the 8x8x8 px head cube on the origin so Y-axis rotation spins in place.
     erw_translate_v32(mut m.v32, -0.5f32, -0.5f32, -0.5f32)
-    let h: u64 = erw_finalize_bundle_bucket(mut m, domain, quads)
-    let mid: u32 = erw_register_hash(mut cache, h, mut stats)
-    m.mesh_id = mid
+    let _: u64 = erw_finalize_bundle_bucket(mut m, domain, quads)
+    let mid: u32 = erw_ensure_mesh_handle(mut cache.mesh_handles, mut m, mut cache.total_mesh_registrations, mut stats)
     cache.obelisk_heads.push(EioKeyedMeshEntry {
         key: key,
         dirty_gen: 1u64,
@@ -2422,5 +2559,6 @@ pub fn eio_submit_world_render(
         mut stats,
     )
     erw_flush_draws(cache, mut stats)
+    erw_evict_dead_entries(mut cache, state.conduits, state.world.banks)
     stats
 }

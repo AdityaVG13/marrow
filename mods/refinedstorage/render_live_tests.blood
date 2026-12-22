@@ -19,7 +19,7 @@ namespace refinedstorage
 //     `nearly_on`, `on`).
 //   - Squared-distance culling (`max_dist` boundary, NaN/zero/negative, dimension culling),
 //     live culled cache retention, dead-node eviction, `RsRenderCache.clear`, and
-//     `GpuV2.mesh_register` refusal (`0`) handling.
+//     `GpuV2.mesh_upload_v32` refusal (`0`) and `mesh_unregister` handling.
 //
 // All private helpers use the `rrl_t_` prefix.
 
@@ -137,6 +137,30 @@ priv fn rrl_t_sim_counts(
             i += 1u64
         }
         (st.mesh_hashes.len(), st.mesh_draws.len(), total_insts)
+    })
+}
+
+priv fn rrl_t_sim_uploads_check(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+) -> (u64, bool) {
+    std.sync.Shared.with_mutex<marrow.SimState, (u64, bool)>(sim, |mut st: marrow.SimState| -> (u64, bool) {
+        let ok: bool = true
+        let i: u64 = 0u64
+        while i < st.mesh_uploads.len() {
+            let vlen: u64 = st.mesh_uploads[i].verts_32b.len()
+            let ilen: u64 = st.mesh_uploads[i].indices.len()
+            if st.mesh_uploads[i].mesh_id == 0u32
+                || st.mesh_uploads[i].asset_hash == 0u64
+                || vlen == 0u64
+                || (vlen % 32u64) != 0u64
+                || ilen == 0u64
+                || (ilen % 3u64) != 0u64
+            {
+                ok = false
+            }
+            i += 1u64
+        }
+        (st.mesh_uploads.len(), ok)
     })
 }
 
@@ -268,6 +292,8 @@ test "render_live all 17 dyed cables get distinct meshes and reuse cache when un
 
     let (hashes1, draws1, insts1): (u64, u64, u64) = rrl_t_sim_counts(sim)
     assert hashes1 == 17u64 && draws1 == 17u64 && insts1 == 17u64
+    let (up1, up_ok1): (u64, bool) = rrl_t_sim_uploads_check(sim)
+    assert up1 == 17u64 && up_ok1
 
     // Confirm all 17 mesh IDs are non-zero and pairwise distinct.
     let i: u64 = 0u64
@@ -966,9 +992,50 @@ test "render_live missing atlas sprites and live state wrapper fail safely" {
     assert s_loaded.skipped_empty_or_missing == 0u32
 }
 
-priv layer RrlRefuseGpu(): marrow.GpuV2 {
-    fn mesh_register(_asset_hash: u64) -> u32 { 0u32 }
-    fn mesh_draw_instanced(_mesh_id: u32, _instances: [marrow.MeshInstance]) {}
+@derive(Copy, Eq)
+priv struct RrlGpuCounts {
+    priv deny_upload: bool
+    priv register_calls: u32
+    priv upload_calls: u32
+    priv unregister_calls: u32
+    priv bad_uploads: u32
+    priv draw_calls: u32
+    priv total_vert_bytes: u64
+    priv total_indices: u64
+}
+
+priv fn rrl_t_counts_new(deny: bool) -> RrlGpuCounts {
+    RrlGpuCounts {
+        deny_upload: deny
+        register_calls: 0u32
+        upload_calls: 0u32
+        unregister_calls: 0u32
+        bad_uploads: 0u32
+        draw_calls: 0u32
+        total_vert_bytes: 0u64
+        total_indices: 0u64
+    }
+}
+
+priv fn rrl_t_read_counts(c: std.sync.Shared<std.sync.Mutex<RrlGpuCounts>>) -> RrlGpuCounts {
+    std.sync.Shared.with_mutex<RrlGpuCounts, RrlGpuCounts>(c, |mut st: RrlGpuCounts| -> RrlGpuCounts { st })
+}
+
+priv layer RrlCountingGpu(c: std.sync.Shared<std.sync.Mutex<RrlGpuCounts>>): marrow.GpuV2 {
+    fn mesh_register(_asset_hash: u64) -> u32 {
+        std.sync.Shared.with_mutex<RrlGpuCounts, u32>(c, |mut st: RrlGpuCounts| -> u32 {
+            st.register_calls += 1u32
+            0u32
+        })
+    }
+    fn mesh_draw_instanced(mesh_id: u32, instances: [marrow.MeshInstance]) {
+        let n: u64 = instances.len()
+        std.sync.Shared.with_mutex<RrlGpuCounts, ()>(c, |mut st: RrlGpuCounts| {
+            assert mesh_id != 0u32
+            assert n > 0u64
+            st.draw_calls += 1u32
+        })
+    }
     fn bones_upload(_first_bone: u16, _mats_3x4: [f32]) -> bool { false }
     fn particles_draw(_blend: u8, _instances_32b: [u8]) -> bool { false }
     fn set_camera(_active: bool, _x: f64, _y: f64, _z: f64, _yaw: f32, _pitch: f32) {}
@@ -976,8 +1043,151 @@ priv layer RrlRefuseGpu(): marrow.GpuV2 {
     fn tex_destroy(_tex_id: u32) -> bool { false }
     fn line_draw(_segments: [marrow.BeamSegment], _additive: bool) {}
     fn beam_draw(_segments: [marrow.BeamSegment], _additive: bool) {}
-    fn mesh_upload_v32(_asset_hash: u64, _verts_32b: [u8], _indices: [u32], _flags: u32) -> u32 { 0u32 }
+    fn mesh_upload_v32(asset_hash: u64, verts_32b: [u8], indices: [u32], _flags: u32) -> u32 {
+        let vlen: u64 = verts_32b.len()
+        let ilen: u64 = indices.len()
+        std.sync.Shared.with_mutex<RrlGpuCounts, u32>(c, |mut st: RrlGpuCounts| -> u32 {
+            st.upload_calls += 1u32
+            if asset_hash == 0u64 || vlen == 0u64 || (vlen % 32u64) != 0u64 || ilen == 0u64 || (ilen % 3u64) != 0u64 {
+                st.bad_uploads += 1u32
+                return 0u32
+            }
+            st.total_vert_bytes += vlen
+            st.total_indices += ilen
+            if st.deny_upload { 0u32 } else { st.upload_calls }
+        })
+    }
+    fn mesh_unregister(mesh_id: u32) -> bool {
+        if mesh_id == 0u32 {
+            return false
+        }
+        std.sync.Shared.with_mutex<RrlGpuCounts, bool>(c, |mut st: RrlGpuCounts| -> bool {
+            st.unregister_calls += 1u32
+            true
+        })
+    }
+}
+
+priv layer RrlRefuseGpu(): marrow.GpuV2 {
+    fn mesh_register(_asset_hash: u64) -> u32 {
+        assert false
+        0u32
+    }
+    fn mesh_draw_instanced(_mesh_id: u32, _instances: [marrow.MeshInstance]) {
+        assert false
+    }
+    fn bones_upload(_first_bone: u16, _mats_3x4: [f32]) -> bool { false }
+    fn particles_draw(_blend: u8, _instances_32b: [u8]) -> bool { false }
+    fn set_camera(_active: bool, _x: f64, _y: f64, _z: f64, _yaw: f32, _pitch: f32) {}
+    fn set_fov(_scale: f32) {}
+    fn tex_destroy(_tex_id: u32) -> bool { false }
+    fn line_draw(_segments: [marrow.BeamSegment], _additive: bool) {}
+    fn beam_draw(_segments: [marrow.BeamSegment], _additive: bool) {}
+    fn mesh_upload_v32(asset_hash: u64, verts_32b: [u8], indices: [u32], _flags: u32) -> u32 {
+        assert asset_hash != 0u64
+        assert verts_32b.len() > 0u64 && (verts_32b.len() % 32u64) == 0u64
+        assert indices.len() > 0u64 && (indices.len() % 3u64) == 0u64
+        0u32
+    }
     fn mesh_unregister(_mesh_id: u32) -> bool { false }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rrl_t_zero_alloc_submit(
+    mut cache: RsRenderCache,
+    world: RsWorld,
+    phase2: Phase2State,
+    atlas: RsAtlasUvs,
+    cam: RsRenderCamera,
+) -> RsRenderStats needs { marrow.GpuV2 } {
+    rs_submit_world_render(mut cache, world, phase2, atlas, cam)
+}
+
+test "render_live mesh_upload_v32 payloads, eviction unregister, and release_gpu_handles" {
+    let counts = std.sync.Shared.new_mutex<RrlGpuCounts>(rrl_t_counts_new(false))
+    defer std.sync.Shared.release_mutex(move counts)
+
+    let w: RsWorld = RsWorld.new()
+    let p2: Phase2State = Phase2State.new()
+    let atlas: RsAtlasUvs = rrl_t_full_atlas()
+    let cache: RsRenderCache = RsRenderCache.new()
+    let cam: RsRenderCamera = RsRenderCamera.new(0i32, 0.0f64, 64.0f64, 0.0f64, 64.0f64)
+
+    // Two identical isolated cables sharing one mesh_id, plus one covered cable, importer,
+    // DiskDrive, StorageMonitor, WirelessTransmitter, and Controller.
+    let c1: u32 = RsNodePool.add_cable(mut w.nodes, 0i32, 0i32, 64i32, 0i32, RS_COLOR_WHITE)
+    let c2: u32 = RsNodePool.add_cable(mut w.nodes, 0i32, 0i32, 64i32, 4i32, RS_COLOR_WHITE)
+    let c_cov: u32 = RsNodePool.add_cable(mut w.nodes, 0i32, 2i32, 64i32, 0i32, RS_COLOR_RED)
+    assert RsRenderCache.set_cover(mut cache, c_cov, content.FACE_UP, RS_COVER_SOLID, rrl_t_cover_uvs(12u32))
+    let imp: u32 = RsNodePool.add_importer(mut w.nodes, 0i32, 4i32, 64i32, 0i32, RS_COLOR_BLUE, 0u32)
+    w.nodes.facings[imp.to_u64()] = content.FACE_NORTH
+    let drive: u32 = RsNodePool.add_disk_drive(mut w.nodes, 0i32, 6i32, 64i32, 0i32)
+    w.nodes.facings[drive.to_u64()] = content.FACE_EAST
+    let disk: storage.StorageDisk = storage.StorageDisk.item(1u64, 1u64, 1000i64)
+    assert RsWorld.mount_drive_disk(mut w, drive, 0u64, move disk)
+    RsNodePool.update_all_drive_leds(mut w.nodes, w.storage, true)
+    w.nodes.active[drive.to_u64()] = true
+    let iron: resource.ResourceKey = rrl_t_ikey(1u32)
+    assert RsRenderCache.set_monitor_icon(mut cache, iron.bits, rrl_t_tile_uv(240u32))
+    p2.monitors.push(StorageMonitor.new(iron, false))
+    let mon: u32 = RsNodePool.add_node_ext(
+        mut w.nodes, RsNodeKind.StorageMonitor, RS_STORAGE_MONITOR,
+        0i32, 8i32, 64i32, 0i32, 0u8, 0u8, content.FACE_NORTH, 0u8, 0u32,
+    )
+    w.nodes.active[mon.to_u64()] = true
+    let tx: u32 = RsNodePool.add_simple_node(mut w.nodes, RsNodeKind.WirelessTransmitter, 0i32, 10i32, 64i32, 0i32, RS_COLOR_CYAN)
+    w.nodes.active[tx.to_u64()] = true
+    let ctrl: u32 = RsNodePool.add_controller(mut w.nodes, 0i32, 12i32, 64i32, 0i32, RS_COLOR_LIGHT_BLUE, 1000i64, 1000i64)
+    w.nodes.active[ctrl.to_u64()] = true
+
+    provide { RrlCountingGpu(counts) } {
+        let s1: RsRenderStats = rs_submit_world_render(mut cache, w, p2, atlas, cam)
+        assert s1.submitted_instances == 8u32
+        assert s1.registered_meshes == 7u32
+        assert RsRenderCache.node_mesh_id(cache, c1) == RsRenderCache.node_mesh_id(cache, c2)
+
+        let g1: RrlGpuCounts = rrl_t_read_counts(counts)
+        assert g1.register_calls == 0u32
+        assert g1.upload_calls == 7u32
+        assert g1.bad_uploads == 0u32
+        assert g1.unregister_calls == 0u32
+        assert g1.total_vert_bytes > 0u64 && (g1.total_vert_bytes % 32u64) == 0u64
+        assert g1.total_indices > 0u64 && (g1.total_indices % 3u64) == 0u64
+
+        // Warm cache hit: 0 uploads and 0 heap allocations.
+        let s2: RsRenderStats = rrl_t_zero_alloc_submit(mut cache, w, p2, atlas, cam)
+        assert s2.rebuilt_nodes == 0u32
+        assert s2.cache_hits == 8u32
+        assert s2.registered_meshes == 0u32
+        assert rrl_t_read_counts(counts).upload_calls == 7u32
+
+        // Evict one of two shared cables -> mesh_unregister must NOT fire yet.
+        assert RsNodePool.remove_node(mut w.nodes, c1)
+        let se1: RsRenderStats = rs_submit_world_render(mut cache, w, p2, atlas, cam)
+        assert se1.evicted_nodes == 1u32
+        assert rrl_t_read_counts(counts).unregister_calls == 0u32
+
+        // Evict second shared cable -> mesh_unregister fires once.
+        assert RsNodePool.remove_node(mut w.nodes, c2)
+        let se2: RsRenderStats = rs_submit_world_render(mut cache, w, p2, atlas, cam)
+        assert se2.evicted_nodes == 1u32
+        assert rrl_t_read_counts(counts).unregister_calls == 1u32
+
+        // release_gpu_handles unregisters the remaining 6 handles while keeping built geometry.
+        RsRenderCache.release_gpu_handles(mut cache)
+        assert rrl_t_read_counts(counts).unregister_calls == 7u32
+        assert RsRenderCache.node_mesh_id(cache, c_cov) == 0u32
+
+        // Next frame re-uploads all 6 without rebuilding Vertex32 buffers.
+        let s3: RsRenderStats = rs_submit_world_render(mut cache, w, p2, atlas, cam)
+        assert s3.rebuilt_nodes == 0u32
+        assert s3.cache_hits == 6u32
+        assert s3.registered_meshes == 6u32
+        let g3: RrlGpuCounts = rrl_t_read_counts(counts)
+        assert g3.upload_calls == 13u32
+        assert g3.register_calls == 0u32
+        assert g3.bad_uploads == 0u32
+    }
 }
 
 test "render_live recovers from mesh_register refusal and guards unaligned builders" {

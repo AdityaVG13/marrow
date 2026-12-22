@@ -5,7 +5,7 @@ namespace mekanism
 // Reuses `mek_emit_*_v32` builders from `pack_builder.blood` and
 // `mesh.Vertex32Builder` to materialize canonical 32-byte `Vertex32` meshes on
 // lazy cache miss, registers non-zero asset handles through
-// `marrow.GpuV2.mesh_register`, and submits distance-culled, batched 64-byte
+// `marrow.GpuV2.mesh_upload_v32` (releasing them via `mesh_unregister`), and submits distance-culled, batched 64-byte
 // `marrow.MeshInstance` transforms via `marrow.GpuV2.mesh_draw_instanced` plus
 // optional 12-edge Digital Miner wireframe bounds via `marrow.GpuV2.line_draw`.
 //
@@ -172,7 +172,7 @@ priv const MRL_FUSION_HOT_TEMP_MK: i64 = 200_000_000_000i64
 /// Per-frame telemetry returned by `mek_submit_world_render`.
 @derive(Eq)
 pub struct MekRenderStats {
-    /// Number of new non-zero `GpuV2.mesh_register` handles registered during this frame.
+    /// Number of new non-zero `GpuV2.mesh_upload_v32` handles uploaded during this frame.
     pub meshes_registered: u32,
     /// Number of cached non-zero mesh handle hits that skipped rebuilding during this frame.
     pub cache_hits: u32,
@@ -426,6 +426,50 @@ pub fn MekRenderCache.invalidate(mut cache: MekRenderCache) {
     cache.fusion_plasma_id = 0u32
     cache.digital_miner_id = 0u32
     cache.registered_mesh_count = 0u32
+}
+
+priv fn mrl_unregister_if_nonzero(mesh_id: u32) needs { marrow.GpuV2 } {
+    if mesh_id != 0u32 {
+        let _: bool = marrow.GpuV2.mesh_unregister(mesh_id)
+    }
+}
+
+/// Unregisters all non-zero `GpuV2` mesh handles stored in `cache` and resets them back to `0`
+/// while retaining scratch buffer capacity.
+pub fn MekRenderCache.release_gpu_handles(mut cache: MekRenderCache) needs { marrow.GpuV2 } {
+    let t: u64 = 0u64
+    while t < MEK_RENDER_ENERGY_TIER_COUNT {
+        mrl_unregister_if_nonzero(cache.energy_cube_frame_ids[t])
+        t += 1u64
+    }
+    mrl_unregister_if_nonzero(cache.energy_cube_core_id)
+    mrl_unregister_if_nonzero(cache.energy_cube_plate_in_id)
+    mrl_unregister_if_nonzero(cache.energy_cube_plate_out_id)
+    mrl_unregister_if_nonzero(cache.robit_body_id)
+    mrl_unregister_if_nonzero(cache.robit_wheel_id)
+    let i: u64 = 0u64
+    let n: u64 = cache.tx_mesh_ids.len()
+    while i < n {
+        mrl_unregister_if_nonzero(cache.tx_mesh_ids[i])
+        i += 1u64
+    }
+    mrl_unregister_if_nonzero(cache.tx_stripe_small_id)
+    mrl_unregister_if_nonzero(cache.tx_stripe_large_id)
+    mrl_unregister_if_nonzero(cache.tx_flange_push_small_id)
+    mrl_unregister_if_nonzero(cache.tx_flange_push_large_id)
+    mrl_unregister_if_nonzero(cache.tx_flange_pull_small_id)
+    mrl_unregister_if_nonzero(cache.tx_flange_pull_large_id)
+    mrl_unregister_if_nonzero(cache.transit_item_id)
+    mrl_unregister_if_nonzero(cache.wind_gen_base_id)
+    mrl_unregister_if_nonzero(cache.wind_gen_rotor_id)
+    mrl_unregister_if_nonzero(cache.solar_gen_id)
+    mrl_unregister_if_nonzero(cache.adv_solar_gen_id)
+    mrl_unregister_if_nonzero(cache.dynamic_tank_liquid_id)
+    mrl_unregister_if_nonzero(cache.fission_core_id)
+    mrl_unregister_if_nonzero(cache.turbine_rotor_id)
+    mrl_unregister_if_nonzero(cache.fusion_plasma_id)
+    mrl_unregister_if_nonzero(cache.digital_miner_id)
+    MekRenderCache.invalidate(mut cache)
 }
 
 /// Returns the cached `GpuV2` handle for transmitter `(kind, tier, flags, conn_mask_6)`, or `0` if unregistered.
@@ -1054,16 +1098,25 @@ priv fn mrl_flush_buf(
     buf.clear()
 }
 
-priv fn mrl_finalize_register(
+priv fn mrl_finalize_register_with_flags(
     mut cache: MekRenderCache,
     mut stats: MekRenderStats,
     asset_hash: u64,
     quads: u32,
+    flags: u32,
 ) -> u32 needs { marrow.GpuV2 } {
-    if quads == 0u32 {
+    if quads == 0u32
+        || cache.scratch_vb.verts.len() == 0u64
+        || cache.scratch_vb.indices.len() == 0u64
+    {
         return 0u32
     }
-    let id: u32 = marrow.GpuV2.mesh_register(mrl_nonzero_hash(asset_hash))
+    let id: u32 = marrow.GpuV2.mesh_upload_v32(
+        mrl_nonzero_hash(asset_hash),
+        cache.scratch_vb.verts.view_of(),
+        cache.scratch_vb.indices.view_of(),
+        flags,
+    )
     cache.total_rebuilds += 1u64
     cache.last_built_quads = quads
     cache.last_built_vertices = cache.scratch_vb.vertex_count()
@@ -1074,6 +1127,15 @@ priv fn mrl_finalize_register(
         stats.meshes_registered += 1u32
     }
     id
+}
+
+priv fn mrl_finalize_register(
+    mut cache: MekRenderCache,
+    mut stats: MekRenderStats,
+    asset_hash: u64,
+    quads: u32,
+) -> u32 needs { marrow.GpuV2 } {
+    mrl_finalize_register_with_flags(mut cache, mut stats, asset_hash, quads, 0u32)
 }
 
 priv fn mrl_tx_face_mode_get(packed: u16, dir: u8) -> u8 {
@@ -1221,7 +1283,7 @@ priv fn mrl_ensure_energy_cube_core(
     }
     mesh.Vertex32Builder.clear(mut cache.scratch_vb)
     let q: u32 = mek_emit_energy_cube_core_v32(mut cache.scratch_vb, mesh.SpriteUv.full(), 0u8)
-    let id: u32 = mrl_finalize_register(mut cache, mut stats, mrl_asset_hash("mekanism:block/energy_cube/core"), q)
+    let id: u32 = mrl_finalize_register_with_flags(mut cache, mut stats, mrl_asset_hash("mekanism:block/energy_cube/core"), q, MRL_MESH_FLAG_UNSHADED.to_u32())
     cache.energy_cube_core_id = id
     id
 }
@@ -1507,7 +1569,7 @@ priv fn mrl_ensure_fusion_plasma(mut cache: MekRenderCache, mut stats: MekRender
     }
     mesh.Vertex32Builder.clear(mut cache.scratch_vb)
     let q: u32 = mek_emit_fusion_plasma_torus_v32(mut cache.scratch_vb, mesh.SpriteUv.full())
-    let id: u32 = mrl_finalize_register(mut cache, mut stats, mrl_asset_hash("mekanismgenerators:block/fusion_reactor/plasma_torus"), q)
+    let id: u32 = mrl_finalize_register_with_flags(mut cache, mut stats, mrl_asset_hash("mekanismgenerators:block/fusion_reactor/plasma_torus"), q, MRL_MESH_FLAG_UNSHADED.to_u32())
     cache.fusion_plasma_id = id
     id
 }

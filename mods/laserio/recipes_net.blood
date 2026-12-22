@@ -1179,11 +1179,19 @@ priv fn lrn_validate_c2s_body(body: LaserC2sBody) -> Option<LaserPacketError> {
             if p.mode > HOLDER_MODE_TOGGLE { .Some(.OutOfBounds) } else { .None }
         },
         .CopyCardCloner(p) => {
-            if p.node_id == NODE_NONE || p.op > CLONER_OP_COPY_NODE {
+            if p.node_id == NODE_NONE || p.op > CLONER_OP_PASTE_NODE {
                 return .Some(.OutOfBounds)
             }
-            if p.op == CLONER_OP_COPY_NODE {
+            if p.op == CLONER_OP_COPY_NODE || p.op == CLONER_OP_PASTE_NODE {
                 if p.face != 0u8 || p.slot != 0u8 { .Some(.NonZeroReserved) } else { .None }
+            } else if p.op == CLONER_OP_COPY_FACE || p.op == CLONER_OP_PASTE_FACE {
+                if p.slot != 0u8 {
+                    .Some(.NonZeroReserved)
+                } else if p.face >= graph.DIR_COUNT {
+                    .Some(.OutOfBounds)
+                } else {
+                    .None
+                }
             } else if p.face >= graph.DIR_COUNT || p.slot.to_u64() >= SLOTS_PER_FACE {
                 .Some(.OutOfBounds)
             } else {
@@ -2546,4 +2554,1569 @@ pub fn apply_laserio_s2c(mut world: LaserWorld, mut holder: CardHolder, pkt: Las
             }
         },
     }
+}
+
+// ---------------------------------------------------------------------------
+// 3-stage upstream laserio:cardclear (CardClearRecipe) crafting remainder
+// ---------------------------------------------------------------------------
+
+/// Smelting experience awarded by `laserio:logic_chip` scaled by `100` (`1.0` XP = `100`).
+pub const RECIPE_SMELT_XP_LOGIC_CHIP_X100: i64 = 100i64
+
+/// `CardClearStep.stage`: craft 1 popped the installed Filter, leaving the card minus filter.
+pub const CARD_CLEAR_STAGE_FILTER: u8 = 1u8
+/// `CardClearStep.stage`: craft 2 popped the `OverclockerCard` stack (`1..=4`), leaving the card.
+pub const CARD_CLEAR_STAGE_OVERCLOCKERS: u8 = 2u8
+/// `CardClearStep.stage`: craft 3 returned a clean reset card with an empty crafting remainder.
+pub const CARD_CLEAR_STAGE_RESET: u8 = 3u8
+
+/// Result of executing one craft of upstream `laserio:cardclear` (`CardClearRecipe`) on a card.
+///
+/// Exact 3-stage non-destructive contract (zero dupes, zero voids):
+/// 1. Card has an embedded filter: `output` is that Filter `SlotStack` (preserving full `MCP1`
+///    data); `remainder` is the card minus its filter (keeping all other settings and overclockers).
+/// 2. Card has no filter and `overclockers > 0`: `output` is `overclockers` `OverclockerCard`s;
+///    `remainder` is the card with `overclockers = 0` (keeping channel/mode/priority/sneaky).
+/// 3. Card has neither filter nor overclockers: `output` is a clean default `card_*`
+///    (`meta_id == component.META_ID_EMPTY`); `remainder` is empty.
+pub struct CardClearStep {
+    /// Stage executed (`CARD_CLEAR_STAGE_FILTER`, `_OVERCLOCKERS`, or `_RESET`).
+    pub stage: u8,
+    /// Item produced in the crafting result slot.
+    pub output: storage.SlotStack,
+    /// Item left behind inside the crafting grid (`SlotStack.empty()` on stage 3).
+    pub remainder: storage.SlotStack,
+    /// Card config carried by `output` (non-empty only on stage 3).
+    pub output_card: CardConfig,
+    /// Card config carried by `remainder` (empty on stage 3).
+    pub remainder_card: CardConfig,
+    /// Embedded filter extracted on stage 1 (`.None` on stages 2 and 3).
+    pub returned_filter: Option<FilterDef>,
+    /// `OverclockerCard` count extracted on stage 2 (`0` on stages 1 and 3).
+    pub returned_overclockers: u8,
+}
+
+/// Returns `true` when `recipe_id` is one of the 5 `laserio:cardclear` recipes (`21..=25`).
+pub fn recipe_is_cardclear(recipe_id: u32) -> bool {
+    recipe_id >= RECIPE_CARD_ITEM_NBTCLEAR && recipe_id <= RECIPE_CARD_CHEMICAL_NBTCLEAR
+}
+
+/// Returns the next `CARD_CLEAR_STAGE_*` that will execute on `card` (`0` for empty cards).
+pub fn card_clear_stage(card: CardConfig, has_filter: bool) -> u8 {
+    if CardConfig.is_empty(card) || card.kind > CARD_KIND_COUNT {
+        return 0u8
+    }
+    if card_supports_filter(card.kind) && has_filter {
+        return CARD_CLEAR_STAGE_FILTER
+    }
+    if card_supports_overclockers(card.kind) && clamp_card_oc(card.overclockers) > 0u8 {
+        return CARD_CLEAR_STAGE_OVERCLOCKERS
+    }
+    CARD_CLEAR_STAGE_RESET
+}
+
+/// Executes one stage of `laserio:cardclear` on `(card, filter)`, interning any resulting
+/// `MCP1` payloads into `meta`. Returns `.None` for empty/invalid cards.
+pub fn apply_card_clear_step(
+    card: CardConfig,
+    filter: Option<FilterDef>,
+    mut meta: component.ComponentInternTable,
+) -> Option<CardClearStep> {
+    if CardConfig.is_empty(card) || card.kind > CARD_KIND_COUNT {
+        return .None
+    }
+    let card_iid: u32 = card_item_id_for_kind(card.kind)
+    let card_hash: u64 = mod_item_hash(card_iid)
+    if card_supports_filter(card.kind) {
+        if filter is .Some(f) {
+            if f.kind != FILTER_NONE && f.kind <= FILTER_KIND_COUNT {
+                let flt_iid: u32 = filter_item_id_for_kind(f.kind)
+                let .Some(flt_mid) = encode_filter_component(mut meta, f) else {
+                    return .None
+                }
+                let rem_card: CardConfig = card
+                rem_card.filter_id = FILTER_NONE_ID
+                let .Some(rem_mid) = encode_card_component_inline(mut meta, rem_card, .None) else {
+                    return .None
+                }
+                return .Some(CardClearStep {
+                    stage: CARD_CLEAR_STAGE_FILTER,
+                    output: storage.SlotStack.new(mod_item_hash(flt_iid), 1i32, 64i32, flt_mid),
+                    remainder: storage.SlotStack.new(card_hash, 1i32, 1i32, rem_mid),
+                    output_card: CardConfig.empty(),
+                    remainder_card: rem_card,
+                    returned_filter: .Some(FilterDef.clone_def(f)),
+                    returned_overclockers: 0u8,
+                })
+            }
+        }
+    }
+    if card_supports_overclockers(card.kind) {
+        let oc: u8 = clamp_card_oc(card.overclockers)
+        if oc > 0u8 {
+            let rem_card: CardConfig = card
+            rem_card.overclockers = 0u8
+            rem_card.filter_id = FILTER_NONE_ID
+            let min_ts: u16 = card_min_tick_speed(rem_card.kind, 0u8)
+            if rem_card.tick_speed < min_ts {
+                rem_card.tick_speed = min_ts
+            }
+            let max_ext: i64 = card_max_extract(rem_card.kind, 0u8, DEFAULT_MAX_FE_TICK)
+            if rem_card.extract_amt > max_ext {
+                rem_card.extract_amt = max_ext
+            }
+            let .Some(rem_mid) = encode_card_component_inline(mut meta, rem_card, .None) else {
+                return .None
+            }
+            return .Some(CardClearStep {
+                stage: CARD_CLEAR_STAGE_OVERCLOCKERS,
+                output: storage.SlotStack.new(
+                    mod_item_hash(ITEM_OVERCLOCKER_CARD),
+                    oc.to_i32(),
+                    64i32,
+                    component.META_ID_EMPTY,
+                ),
+                remainder: storage.SlotStack.new(card_hash, 1i32, 1i32, rem_mid),
+                output_card: CardConfig.empty(),
+                remainder_card: rem_card,
+                returned_filter: .None,
+                returned_overclockers: oc,
+            })
+        }
+    }
+    let clean: CardConfig = CardConfig.new(card.kind)
+    .Some(CardClearStep {
+        stage: CARD_CLEAR_STAGE_RESET,
+        output: storage.SlotStack.new(card_hash, 1i32, 1i32, component.META_ID_EMPTY),
+        remainder: storage.SlotStack.empty(),
+        output_card: clean,
+        remainder_card: CardConfig.empty(),
+        returned_filter: .None,
+        returned_overclockers: 0u8,
+    })
+}
+
+/// Decodes a single-item card `SlotStack` from `meta` and runs one stage of `laserio:cardclear`.
+/// Rejects empty stacks, non-card items, and stacked cards (`count != 1`).
+pub fn apply_card_clear_stack(
+    input: storage.SlotStack,
+    mut meta: component.ComponentInternTable,
+) -> Option<CardClearStep> {
+    if storage.SlotStack.is_empty(input) || input.count != 1i32 {
+        return .None
+    }
+    let kind: u8 = card_kind_from_item_hash(input.item_hash)
+    if kind == CARD_EMPTY {
+        return .None
+    }
+    let .Some(data) = decode_card_component(meta, input.meta_id, kind) else {
+        return .None
+    }
+    if data.card.kind != kind {
+        return .None
+    }
+    apply_card_clear_step(data.card, data.filter, mut meta)
+}
+
+/// Executes `recipe_id` against `input` only when `recipe_id` matches `input`'s
+/// `RECIPE_CARD_*_NBTCLEAR` ID (`21..=25`).
+pub fn apply_card_clear_recipe_for_stack(
+    recipe_id: u32,
+    input: storage.SlotStack,
+    mut meta: component.ComponentInternTable,
+) -> Option<CardClearStep> {
+    if !recipe_is_cardclear(recipe_id) || storage.SlotStack.is_empty(input) || input.count != 1i32 {
+        return .None
+    }
+    let kind: u8 = card_kind_from_item_hash(input.item_hash)
+    let .Some(expected) = nbtclear_recipe_for_card(kind) else {
+        return .None
+    }
+    if expected != recipe_id {
+        return .None
+    }
+    apply_card_clear_stack(input, mut meta)
+}
+
+// ---------------------------------------------------------------------------
+// Tag-backed 30 upstream recipes, card_chemical, and datapack JSON builder
+// ---------------------------------------------------------------------------
+
+/// Returns the deterministic 64-bit tag hash for `ns:path` used in `craft.TagStore`.
+pub fn recipe_tag_key(ns: str, path: str) -> u64 {
+    content.id_hash(ns, path)
+}
+
+priv fn lrn_add_dyed_members(mut tags: craft.TagStore, tag_id: u64, suffix: str) {
+    let colors: [str; 16] = [
+        "white", "orange", "magenta", "light_blue",
+        "yellow", "lime", "pink", "gray",
+        "light_gray", "cyan", "purple", "blue",
+        "brown", "green", "red", "black",
+    ]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+        b.push_str(colors[i])
+        b.push_str(suffix)
+        let name: str = lrn_str_from_bytes(move b)
+        craft.TagStore.add_member(mut tags, tag_id, recipe_vanilla_key(name))
+        i += 1u64
+    }
+}
+
+/// Builds the canonical `craft.TagStore` covering every `#c:*` tag referenced by upstream
+/// `laserio-1.9.11` recipes:
+/// - `#c:glass_panes` (`17` panes: clear + 16 stained)
+/// - `#c:glass_blocks` (`18` blocks: clear + tinted + 16 stained)
+/// - `#c:chests` (`minecraft:chest`, `minecraft:trapped_chest`, plus `#c:chests/wooden`)
+/// - `#c:circuits/basic` (`mekanism:basic_control_circuit` + `minecraft:comparator` fallback)
+/// - `#c:ingots/iron`, `#c:ingots/gold`, `#c:nuggets/gold`, `#c:gems/diamond`,
+///   `#c:gems/lapis`, `#c:gems/quartz`, `#c:dusts/redstone`, `#c:storage_blocks/redstone`,
+///   `#c:ender_pearls`
+pub fn build_laserio_recipe_tags() -> craft.TagStore {
+    let tags: craft.TagStore = craft.TagStore.new()
+    let t_iron: u64 = recipe_tag_key("c", "ingots/iron")
+    let t_gold: u64 = recipe_tag_key("c", "ingots/gold")
+    let t_gnug: u64 = recipe_tag_key("c", "nuggets/gold")
+    let t_diam: u64 = recipe_tag_key("c", "gems/diamond")
+    let t_lapis: u64 = recipe_tag_key("c", "gems/lapis")
+    let t_quartz: u64 = recipe_tag_key("c", "gems/quartz")
+    let t_red: u64 = recipe_tag_key("c", "dusts/redstone")
+    let t_red_blk: u64 = recipe_tag_key("c", "storage_blocks/redstone")
+    let t_pearl: u64 = recipe_tag_key("c", "ender_pearls")
+    let t_panes: u64 = recipe_tag_key("c", "glass_panes")
+    let t_glass: u64 = recipe_tag_key("c", "glass_blocks")
+    let t_chests: u64 = recipe_tag_key("c", "chests")
+    let t_chests_wood: u64 = recipe_tag_key("c", "chests/wooden")
+    let t_circuit: u64 = recipe_tag_key("c", "circuits/basic")
+
+    craft.TagStore.add_member(mut tags, t_iron, recipe_vanilla_key("iron_ingot"))
+    craft.TagStore.add_member(mut tags, t_gold, recipe_vanilla_key("gold_ingot"))
+    craft.TagStore.add_member(mut tags, t_gnug, recipe_vanilla_key("gold_nugget"))
+    craft.TagStore.add_member(mut tags, t_diam, recipe_vanilla_key("diamond"))
+    craft.TagStore.add_member(mut tags, t_lapis, recipe_vanilla_key("lapis_lazuli"))
+    craft.TagStore.add_member(mut tags, t_quartz, recipe_vanilla_key("quartz"))
+    craft.TagStore.add_member(mut tags, t_red, recipe_vanilla_key("redstone"))
+    craft.TagStore.add_member(mut tags, t_red_blk, recipe_vanilla_key("redstone_block"))
+    craft.TagStore.add_member(mut tags, t_pearl, recipe_vanilla_key("ender_pearl"))
+
+    craft.TagStore.add_member(mut tags, t_panes, recipe_vanilla_key("glass_pane"))
+    lrn_add_dyed_members(mut tags, t_panes, "_stained_glass_pane")
+
+    craft.TagStore.add_member(mut tags, t_glass, recipe_vanilla_key("glass"))
+    craft.TagStore.add_member(mut tags, t_glass, recipe_vanilla_key("tinted_glass"))
+    lrn_add_dyed_members(mut tags, t_glass, "_stained_glass")
+
+    craft.TagStore.add_member(mut tags, t_chests_wood, recipe_vanilla_key("chest"))
+    craft.TagStore.add_member(mut tags, t_chests_wood, recipe_vanilla_key("trapped_chest"))
+    craft.TagStore.add_subtag(mut tags, t_chests, t_chests_wood)
+
+    craft.TagStore.add_member(mut tags, t_circuit, recipe_item_key("mekanism", "basic_control_circuit"))
+    craft.TagStore.add_member(mut tags, t_circuit, recipe_vanilla_key("comparator"))
+
+    craft.TagStore.build(mut tags)
+    tags
+}
+
+priv fn lrn_add_shaped_3x3_ing(
+    mut idx: craft.RecipeIndex,
+    recipe_id: u32,
+    ins: [craft.Ingredient; 9],
+    out_key: u64,
+    out_count: i64,
+) {
+    let outs: [craft.Output; 1] = [craft.Output.guaranteed(out_key, out_count)]
+    let _: u32 = craft.RecipeIndex.add_recipe(
+        mut idx,
+        recipe_id,
+        .Shaped,
+        RECIPE_MACHINE_CRAFTING,
+        0u32,
+        0i64,
+        RECIPE_PRIORITY_CORE,
+        ins,
+        outs,
+        recipe_registry_id(recipe_id),
+    )
+}
+
+/// Builds and indexes all 30 upstream `laserio-1.9.11` recipes using real tag-backed
+/// `craft.Ingredient.tag(...)` slots matching `build_laserio_recipe_tags()` (including
+/// `card_chemical` accepting both `mekanism:basic_control_circuit` and `minecraft:comparator`,
+/// stained glass panes, tinted glass, and trapped chests, plus `RECIPE_SMELT_XP_LOGIC_CHIP_X100`).
+///
+/// `build_laserio_recipes` retains concrete vanilla-only item keys for legacy callers asserting
+/// `!ing.is_tag`; new crafting callers should use `build_laserio_recipes_tagged`.
+pub fn build_laserio_recipes_tagged() -> craft.RecipeIndex {
+    let idx: craft.RecipeIndex = craft.RecipeIndex.new()
+    let e: craft.Ingredient = craft.Ingredient.item(0u64, 0i64)
+
+    let ti_iron: craft.Ingredient = craft.Ingredient.tag(recipe_tag_key("c", "ingots/iron"), 1i64)
+    let ti_gold: craft.Ingredient = craft.Ingredient.tag(recipe_tag_key("c", "ingots/gold"), 1i64)
+    let ti_gnug: craft.Ingredient = craft.Ingredient.tag(recipe_tag_key("c", "nuggets/gold"), 1i64)
+    let ti_diam: craft.Ingredient = craft.Ingredient.tag(recipe_tag_key("c", "gems/diamond"), 1i64)
+    let ti_lapis: craft.Ingredient = craft.Ingredient.tag(recipe_tag_key("c", "gems/lapis"), 1i64)
+    let ti_quartz: craft.Ingredient = craft.Ingredient.tag(recipe_tag_key("c", "gems/quartz"), 1i64)
+    let ti_red: craft.Ingredient = craft.Ingredient.tag(recipe_tag_key("c", "dusts/redstone"), 1i64)
+    let ti_red_blk: craft.Ingredient = craft.Ingredient.tag(recipe_tag_key("c", "storage_blocks/redstone"), 1i64)
+    let ti_pearl: craft.Ingredient = craft.Ingredient.tag(recipe_tag_key("c", "ender_pearls"), 1i64)
+    let ti_pane: craft.Ingredient = craft.Ingredient.tag(recipe_tag_key("c", "glass_panes"), 1i64)
+    let ti_glass: craft.Ingredient = craft.Ingredient.tag(recipe_tag_key("c", "glass_blocks"), 1i64)
+    let ti_chest: craft.Ingredient = craft.Ingredient.tag(recipe_tag_key("c", "chests"), 1i64)
+    let ti_circuit: craft.Ingredient = craft.Ingredient.tag(recipe_tag_key("c", "circuits/basic"), 1i64)
+
+    let ii_bars: craft.Ingredient = craft.Ingredient.item(recipe_vanilla_key("iron_bars"), 1i64)
+    let ii_qblk: craft.Ingredient = craft.Ingredient.item(recipe_vanilla_key("quartz_block"), 1i64)
+    let ii_clay: craft.Ingredient = craft.Ingredient.item(recipe_vanilla_key("clay_ball"), 1i64)
+    let ii_paper: craft.Ingredient = craft.Ingredient.item(recipe_vanilla_key("paper"), 1i64)
+    let ii_bucket: craft.Ingredient = craft.Ingredient.item(recipe_vanilla_key("bucket"), 1i64)
+
+    let k_node: u64 = recipe_block_key(BLK_LASER_NODE)
+    let k_conn: u64 = recipe_block_key(BLK_LASER_CONNECTOR)
+    let k_adv: u64 = recipe_block_key(BLK_LASER_CONNECTOR_ADV)
+    let k_raw: u64 = recipe_mod_item_key(ITEM_LOGIC_CHIP_RAW)
+    let k_chip: u64 = recipe_mod_item_key(ITEM_LOGIC_CHIP)
+    let k_wrench: u64 = recipe_mod_item_key(ITEM_LASER_WRENCH)
+    let k_holder: u64 = recipe_mod_item_key(ITEM_CARD_HOLDER)
+    let k_cloner: u64 = recipe_mod_item_key(ITEM_CARD_CLONER)
+    let k_oc_card: u64 = recipe_mod_item_key(ITEM_OVERCLOCKER_CARD)
+    let k_oc_node: u64 = recipe_mod_item_key(ITEM_OVERCLOCKER_NODE)
+    let k_c_item: u64 = recipe_mod_item_key(ITEM_CARD_ITEM)
+    let k_c_fluid: u64 = recipe_mod_item_key(ITEM_CARD_FLUID)
+    let k_c_energy: u64 = recipe_mod_item_key(ITEM_CARD_ENERGY)
+    let k_c_rs: u64 = recipe_mod_item_key(ITEM_CARD_REDSTONE)
+    let k_c_chem: u64 = recipe_mod_item_key(ITEM_CARD_CHEMICAL)
+    let k_f_basic: u64 = recipe_mod_item_key(ITEM_FILTER_BASIC)
+    let k_f_count: u64 = recipe_mod_item_key(ITEM_FILTER_COUNT)
+    let k_f_tag: u64 = recipe_mod_item_key(ITEM_FILTER_TAG)
+    let k_f_mod: u64 = recipe_mod_item_key(ITEM_FILTER_MOD)
+    let k_f_nbt: u64 = recipe_mod_item_key(ITEM_FILTER_NBT)
+
+    let ii_conn: craft.Ingredient = craft.Ingredient.item(k_conn, 1i64)
+    let ii_chip: craft.Ingredient = craft.Ingredient.item(k_chip, 1i64)
+
+    lrn_add_shaped_3x3_ing(mut idx, RECIPE_LASER_NODE, [
+        ti_iron, ti_pane, ti_iron,
+        ti_pane, ii_conn, ti_pane,
+        ti_iron, ti_pane, ti_iron,
+    ], k_node, 1i64)
+    lrn_add_shaped_3x3_ing(mut idx, RECIPE_LASER_CONNECTOR, [
+        e, ti_glass, e,
+        ti_red, ii_chip, ti_red,
+        ti_iron, ti_iron, ti_iron,
+    ], k_conn, 1i64)
+    lrn_add_shaped_3x3_ing(mut idx, RECIPE_LASER_CONNECTOR_ADV, [
+        ti_pearl, ti_diam, ti_pearl,
+        ti_red, ii_conn, ti_red,
+        ti_gold, ti_gold, ti_gold,
+    ], k_adv, 1i64)
+    lrn_add_shaped_3x3_ing(mut idx, RECIPE_LOGIC_CHIP_RAW, [
+        ti_red, ti_gnug, ti_red,
+        ii_clay, ii_qblk, ii_clay,
+        ti_red, ti_gnug, ti_red,
+    ], k_raw, 4i64)
+
+    let smelt_in: [craft.Ingredient; 1] = [craft.Ingredient.item(k_raw, 1i64)]
+    let smelt_out: [craft.Output; 1] = [craft.Output.guaranteed(k_chip, 1i64)]
+    let _: u32 = craft.RecipeIndex.add_recipe(
+        mut idx,
+        RECIPE_LOGIC_CHIP_SMELT,
+        .Smelting,
+        RECIPE_MACHINE_FURNACE,
+        RECIPE_SMELT_TICKS_LOGIC_CHIP,
+        RECIPE_SMELT_XP_LOGIC_CHIP_X100,
+        RECIPE_PRIORITY_CORE,
+        smelt_in,
+        smelt_out,
+        recipe_registry_id(RECIPE_LOGIC_CHIP_SMELT),
+    )
+
+    lrn_add_shaped_3x3_ing(mut idx, RECIPE_LASER_WRENCH, [
+        ti_iron, e, ti_iron,
+        e, ii_chip, e,
+        e, ti_iron, e,
+    ], k_wrench, 1i64)
+    lrn_add_shaped_3x3_ing(mut idx, RECIPE_CARD_HOLDER, [
+        ti_iron, e, ti_iron,
+        ti_chest, ii_chip, ti_chest,
+        ti_iron, e, ti_iron,
+    ], k_holder, 1i64)
+    lrn_add_shaped_3x3_ing(mut idx, RECIPE_CARD_CLONER, [
+        ti_iron, e, ti_iron,
+        ii_paper, ii_chip, ii_paper,
+        ti_iron, e, ti_iron,
+    ], k_cloner, 1i64)
+    lrn_add_shaped_3x3_ing(mut idx, RECIPE_OVERCLOCKER_CARD, [
+        e, ti_gold, e,
+        ti_red, ii_chip, ti_red,
+        ti_gold, ti_gold, ti_gold,
+    ], k_oc_card, 1i64)
+    lrn_add_shaped_3x3_ing(mut idx, RECIPE_OVERCLOCKER_NODE, [
+        e, ti_diam, e,
+        ti_red, ii_chip, ti_red,
+        ti_diam, ti_diam, ti_diam,
+    ], k_oc_node, 1i64)
+    lrn_add_shaped_3x3_ing(mut idx, RECIPE_CARD_ITEM, [
+        ti_red, ti_lapis, ti_red,
+        ti_quartz, ii_chip, ti_quartz,
+        ti_gnug, ti_gnug, ti_gnug,
+    ], k_c_item, 1i64)
+    lrn_add_shaped_3x3_ing(mut idx, RECIPE_CARD_FLUID, [
+        ti_red, ii_bucket, ti_red,
+        ti_quartz, ii_chip, ti_quartz,
+        ti_gnug, ti_gnug, ti_gnug,
+    ], k_c_fluid, 1i64)
+    lrn_add_shaped_3x3_ing(mut idx, RECIPE_CARD_ENERGY, [
+        ti_red, ti_red_blk, ti_red,
+        ti_quartz, ii_chip, ti_quartz,
+        ti_gnug, ti_gnug, ti_gnug,
+    ], k_c_energy, 1i64)
+    lrn_add_shaped_3x3_ing(mut idx, RECIPE_CARD_REDSTONE, [
+        ti_red, ti_red, ti_red,
+        ti_quartz, ii_chip, ti_quartz,
+        ti_gnug, ti_gnug, ti_gnug,
+    ], k_c_rs, 1i64)
+    lrn_add_shaped_3x3_ing(mut idx, RECIPE_CARD_CHEMICAL, [
+        ti_red, ti_circuit, ti_red,
+        ti_quartz, ii_chip, ti_quartz,
+        ti_gnug, ti_gnug, ti_gnug,
+    ], k_c_chem, 1i64)
+    lrn_add_shaped_3x3_ing(mut idx, RECIPE_FILTER_BASIC, [
+        ii_bars, ti_pane, ii_bars,
+        ti_pane, ii_chip, ti_pane,
+        ii_bars, ti_pane, ii_bars,
+    ], k_f_basic, 4i64)
+
+    lrn_add_shapeless_2(mut idx, RECIPE_FILTER_COUNT, k_f_basic, recipe_vanilla_key("observer"), k_f_count, 1i64)
+    lrn_add_shapeless_2(mut idx, RECIPE_FILTER_TAG, k_f_basic, recipe_vanilla_key("paper"), k_f_tag, 1i64)
+    lrn_add_shapeless_2(mut idx, RECIPE_FILTER_MOD, k_f_basic, recipe_vanilla_key("book"), k_f_mod, 1i64)
+    lrn_add_shapeless_2(mut idx, RECIPE_FILTER_NBT, k_f_basic, recipe_vanilla_key("white_wool"), k_f_nbt, 1i64)
+
+    lrn_add_nbtclear(mut idx, RECIPE_CARD_ITEM_NBTCLEAR, k_c_item)
+    lrn_add_nbtclear(mut idx, RECIPE_CARD_FLUID_NBTCLEAR, k_c_fluid)
+    lrn_add_nbtclear(mut idx, RECIPE_CARD_ENERGY_NBTCLEAR, k_c_energy)
+    lrn_add_nbtclear(mut idx, RECIPE_CARD_REDSTONE_NBTCLEAR, k_c_rs)
+    lrn_add_nbtclear(mut idx, RECIPE_CARD_CHEMICAL_NBTCLEAR, k_c_chem)
+    lrn_add_nbtclear(mut idx, RECIPE_FILTER_BASIC_NBTCLEAR, k_f_basic)
+    lrn_add_nbtclear(mut idx, RECIPE_FILTER_COUNT_NBTCLEAR, k_f_count)
+    lrn_add_nbtclear(mut idx, RECIPE_FILTER_TAG_NBTCLEAR, k_f_tag)
+    lrn_add_nbtclear(mut idx, RECIPE_FILTER_MOD_NBTCLEAR, k_f_mod)
+    lrn_add_nbtclear(mut idx, RECIPE_FILTER_NBT_NBTCLEAR, k_f_nbt)
+
+    craft.RecipeIndex.build(mut idx)
+    idx
+}
+
+/// Returns `true` when `item_key` satisfies `ing` (resolving tag ingredients via `tags`).
+pub fn recipe_ingredient_matches(ing: craft.Ingredient, item_key: u64, tags: craft.TagStore) -> bool {
+    if item_key == 0u64 || ing.count <= 0i64 {
+        return false
+    }
+    if ing.is_tag {
+        craft.TagStore.has(tags, ing.key_or_tag, item_key)
+    } else {
+        ing.key_or_tag == item_key
+    }
+}
+
+priv fn lrn_match_shapeless_rec(
+    ings: [craft.Ingredient],
+    ii: u64,
+    grid: [u64; 9],
+    mut used: [bool; 9],
+    tags: craft.TagStore,
+) -> bool {
+    if ii >= ings.len() {
+        return true
+    }
+    let ing: craft.Ingredient = ings[ii]
+    if ing.count <= 0i64 {
+        return lrn_match_shapeless_rec(ings, ii + 1u64, grid, mut used, tags)
+    }
+    let g: u64 = 0u64
+    while g < 9u64 {
+        if !used[g] && grid[g] != 0u64 && recipe_ingredient_matches(ing, grid[g], tags) {
+            used[g] = true
+            if lrn_match_shapeless_rec(ings, ii + 1u64, grid, mut used, tags) {
+                return true
+            }
+            used[g] = false
+        }
+        g += 1u64
+    }
+    false
+}
+
+/// Matches a 3x3 crafting `grid` (`0u64` for empty cells) against `recipes` and `tags`,
+/// returning the highest-priority matching `recipe_id` (`1..=30`) or `.None`.
+pub fn match_laserio_crafting_grid(
+    recipes: craft.RecipeIndex,
+    tags: craft.TagStore,
+    grid: [u64; 9],
+) -> Option<u32> {
+    let non_empty: u64 = 0u64
+    let g: u64 = 0u64
+    while g < 9u64 {
+        if grid[g] != 0u64 {
+            non_empty += 1u64
+        }
+        g += 1u64
+    }
+    if non_empty == 0u64 {
+        return .None
+    }
+    let best_id: u32 = 0u32
+    let best_prio: i16 = -32768i16
+    let found: bool = false
+    let ri: u64 = 0u64
+    while ri < recipes.recipes.len() {
+        let r: craft.RecipeDef = recipes.recipes[ri]
+        if r.machine_type == RECIPE_MACHINE_CRAFTING {
+            let lo: u64 = r.in_off.to_u64()
+            let len: u64 = r.in_len.to_u64()
+            let matched: bool = false
+            match r.kind {
+                .Shaped => {
+                    if len == 9u64 {
+                        let cells: [u64; 9] = [0u64; 9]
+                        let mask: u16 = 0u16
+                        let c: u64 = 0u64
+                        while c < 9u64 {
+                            let ing: craft.Ingredient = recipes.ingredients[lo + c]
+                            if ing.count > 0i64 {
+                                cells[c] = ing.key_or_tag
+                                if ing.is_tag {
+                                    mask = mask | (1u16 << c.to_u16())
+                                }
+                            }
+                            c += 1u64
+                        }
+                        let pat: craft.ShapedPattern = craft.shaped_pattern_trim_tagged(3u8, 3u8, cells, mask, true)
+                        if pat.non_empty_count().to_u64() == non_empty {
+                            matched = craft.shaped_matches_with_tags(pat, 3u8, 3u8, grid, tags).is_some()
+                        }
+                    }
+                },
+                .Shapeless => {
+                    if len == non_empty {
+                        let used: [bool; 9] = [false; 9]
+                        matched = lrn_match_shapeless_rec(recipes.ingredients.view_of()[lo..lo + len], 0u64, grid, mut used, tags)
+                    }
+                },
+                _ => {},
+            }
+            if matched && (!found || r.priority > best_prio || (r.priority == best_prio && r.id < best_id)) {
+                found = true
+                best_prio = r.priority
+                best_id = r.id
+            }
+        }
+        ri += 1u64
+    }
+    if found { .Some(best_id) } else { .None }
+}
+
+/// Returns the bare filename stem (without `.json`) for `recipe_id` (`1..=30`), or `""`.
+pub fn recipe_json_filename(recipe_id: u32) -> str {
+    match recipe_id {
+        1u32 => "laser_node",
+        2u32 => "laser_connector",
+        3u32 => "laser_connector_advanced",
+        4u32 => "logic_chip_raw",
+        5u32 => "logic_chip",
+        6u32 => "laser_wrench",
+        7u32 => "card_holder",
+        8u32 => "card_cloner",
+        9u32 => "overclocker_card",
+        10u32 => "overclocker_node",
+        11u32 => "card_item",
+        12u32 => "card_fluid",
+        13u32 => "card_energy",
+        14u32 => "card_redstone",
+        15u32 => "card_chemical",
+        16u32 => "filter_basic",
+        17u32 => "filter_count",
+        18u32 => "filter_tag",
+        19u32 => "filter_mod",
+        20u32 => "filter_nbt",
+        21u32 => "card_item_nbtclear",
+        22u32 => "card_fluid_nbtclear",
+        23u32 => "card_energy_nbtclear",
+        24u32 => "card_redstone_nbtclear",
+        25u32 => "card_chemical_nbtclear",
+        26u32 => "filter_basic_nbtclear",
+        27u32 => "filter_count_nbtclear",
+        28u32 => "filter_tag_nbtclear",
+        29u32 => "filter_mod_nbtclear",
+        30u32 => "filter_nbt_nbtclear",
+        _ => "",
+    }
+}
+
+priv fn lrn_str_from_bytes(move b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid-utf8>",
+    }
+}
+
+priv fn lrn_card_recipe_json(out_id: str, center_item: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(280u64)
+    b.push_str("{\"type\":\"minecraft:crafting_shaped\",\"category\":\"misc\",\"group\":\"laserio\",\"pattern\":[\"rlr\",\"qpq\",\"ggg\"],\"key\":{\"r\":{\"item\":\"minecraft:redstone\"},\"l\":{\"item\":\"")
+    b.push_str(center_item)
+    b.push_str("\"},\"q\":{\"item\":\"minecraft:quartz\"},\"p\":{\"item\":\"laserio:logic_chip\"},\"g\":{\"item\":\"minecraft:gold_nugget\"}},\"result\":{\"id\":\"laserio:")
+    b.push_str(out_id)
+    b.push_str("\",\"count\":1}}")
+    lrn_str_from_bytes(move b)
+}
+
+priv fn lrn_shapeless_clear_json(item_id: str, is_card: bool) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(192u64)
+    b.push_str("{\"type\":\"minecraft:crafting_shapeless\",\"category\":\"misc\",\"group\":\"")
+    if is_card {
+        b.push_str("laserio_cardclear")
+    } else {
+        b.push_str("laserio")
+    }
+    b.push_str("\",\"ingredients\":[{\"item\":\"laserio:")
+    b.push_str(item_id)
+    b.push_str("\"}],\"result\":{\"id\":\"laserio:")
+    b.push_str(item_id)
+    b.push_str("\",\"count\":1}}")
+    lrn_str_from_bytes(move b)
+}
+
+priv fn lrn_filter_upgrade_json(out_id: str, extra: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(200u64)
+    b.push_str("{\"type\":\"minecraft:crafting_shapeless\",\"category\":\"misc\",\"group\":\"laserio\",\"ingredients\":[{\"item\":\"laserio:filter_basic\"},{\"item\":\"minecraft:")
+    b.push_str(extra)
+    b.push_str("\"}],\"result\":{\"id\":\"laserio:")
+    b.push_str(out_id)
+    b.push_str("\",\"count\":1}}")
+    lrn_str_from_bytes(move b)
+}
+
+/// Returns a vanilla-compatible `1.21+` datapack recipe JSON for `recipe_id` (`1..=30`).
+/// `laserio:cardclear` recipes are normalized to `minecraft:crafting_shapeless` with
+/// `"group":"laserio_cardclear"` so vanilla recipe loading succeeds while Marrow intercepts
+/// 3-stage remainder execution via `apply_card_clear_stack`.
+pub fn build_laserio_recipe_json(recipe_id: u32) -> str {
+    match recipe_id {
+        1u32 => "{\"type\":\"minecraft:crafting_shaped\",\"category\":\"misc\",\"group\":\"laserio\",\"pattern\":[\"igi\",\"gbg\",\"igi\"],\"key\":{\"i\":{\"item\":\"minecraft:iron_ingot\"},\"g\":{\"item\":\"minecraft:glass_pane\"},\"b\":{\"item\":\"laserio:laser_connector\"}},\"result\":{\"id\":\"laserio:laser_node\",\"count\":1}}",
+        2u32 => "{\"type\":\"minecraft:crafting_shaped\",\"category\":\"misc\",\"group\":\"laserio\",\"pattern\":[\" g \",\"rbr\",\"iii\"],\"key\":{\"g\":{\"item\":\"minecraft:glass\"},\"r\":{\"item\":\"minecraft:redstone\"},\"b\":{\"item\":\"laserio:logic_chip\"},\"i\":{\"item\":\"minecraft:iron_ingot\"}},\"result\":{\"id\":\"laserio:laser_connector\",\"count\":1}}",
+        3u32 => "{\"type\":\"minecraft:crafting_shaped\",\"category\":\"misc\",\"group\":\"laserio\",\"pattern\":[\"ede\",\"rbr\",\"iii\"],\"key\":{\"e\":{\"item\":\"minecraft:ender_pearl\"},\"d\":{\"item\":\"minecraft:diamond\"},\"r\":{\"item\":\"minecraft:redstone\"},\"b\":{\"item\":\"laserio:laser_connector\"},\"i\":{\"item\":\"minecraft:gold_ingot\"}},\"result\":{\"id\":\"laserio:laser_connector_advanced\",\"count\":1}}",
+        4u32 => "{\"type\":\"minecraft:crafting_shaped\",\"category\":\"misc\",\"group\":\"laserio\",\"pattern\":[\"rgr\",\"cqc\",\"rgr\"],\"key\":{\"r\":{\"item\":\"minecraft:redstone\"},\"g\":{\"item\":\"minecraft:gold_nugget\"},\"c\":{\"item\":\"minecraft:clay_ball\"},\"q\":{\"item\":\"minecraft:quartz_block\"}},\"result\":{\"id\":\"laserio:logic_chip_raw\",\"count\":4}}",
+        5u32 => "{\"type\":\"minecraft:smelting\",\"category\":\"misc\",\"cookingtime\":100,\"experience\":1.0,\"ingredient\":{\"item\":\"laserio:logic_chip_raw\"},\"result\":{\"id\":\"laserio:logic_chip\",\"count\":1}}",
+        6u32 => "{\"type\":\"minecraft:crafting_shaped\",\"category\":\"misc\",\"group\":\"laserio\",\"pattern\":[\"i i\",\" b \",\" i \"],\"key\":{\"i\":{\"item\":\"minecraft:iron_ingot\"},\"b\":{\"item\":\"laserio:logic_chip\"}},\"result\":{\"id\":\"laserio:laser_wrench\",\"count\":1}}",
+        7u32 => "{\"type\":\"minecraft:crafting_shaped\",\"category\":\"misc\",\"group\":\"laserio\",\"pattern\":[\"i i\",\"cbc\",\"i i\"],\"key\":{\"i\":{\"item\":\"minecraft:iron_ingot\"},\"c\":{\"item\":\"minecraft:chest\"},\"b\":{\"item\":\"laserio:logic_chip\"}},\"result\":{\"id\":\"laserio:card_holder\",\"count\":1}}",
+        8u32 => "{\"type\":\"minecraft:crafting_shaped\",\"category\":\"misc\",\"group\":\"laserio\",\"pattern\":[\"i i\",\"cbc\",\"i i\"],\"key\":{\"i\":{\"item\":\"minecraft:iron_ingot\"},\"c\":{\"item\":\"minecraft:paper\"},\"b\":{\"item\":\"laserio:logic_chip\"}},\"result\":{\"id\":\"laserio:card_cloner\",\"count\":1}}",
+        9u32 => "{\"type\":\"minecraft:crafting_shaped\",\"category\":\"misc\",\"group\":\"laserio\",\"pattern\":[\" g \",\"rpr\",\"ggg\"],\"key\":{\"g\":{\"item\":\"minecraft:gold_ingot\"},\"r\":{\"item\":\"minecraft:redstone\"},\"p\":{\"item\":\"laserio:logic_chip\"}},\"result\":{\"id\":\"laserio:overclocker_card\",\"count\":1}}",
+        10u32 => "{\"type\":\"minecraft:crafting_shaped\",\"category\":\"misc\",\"group\":\"laserio\",\"pattern\":[\" g \",\"rpr\",\"ggg\"],\"key\":{\"g\":{\"item\":\"minecraft:diamond\"},\"r\":{\"item\":\"minecraft:redstone\"},\"p\":{\"item\":\"laserio:logic_chip\"}},\"result\":{\"id\":\"laserio:overclocker_node\",\"count\":1}}",
+        11u32 => lrn_card_recipe_json("card_item", "minecraft:lapis_lazuli"),
+        12u32 => lrn_card_recipe_json("card_fluid", "minecraft:bucket"),
+        13u32 => lrn_card_recipe_json("card_energy", "minecraft:redstone_block"),
+        14u32 => lrn_card_recipe_json("card_redstone", "minecraft:redstone"),
+        15u32 => lrn_card_recipe_json("card_chemical", "minecraft:comparator"),
+        16u32 => "{\"type\":\"minecraft:crafting_shaped\",\"category\":\"misc\",\"group\":\"laserio\",\"pattern\":[\"igi\",\"gqg\",\"igi\"],\"key\":{\"i\":{\"item\":\"minecraft:iron_bars\"},\"g\":{\"item\":\"minecraft:glass_pane\"},\"q\":{\"item\":\"laserio:logic_chip\"}},\"result\":{\"id\":\"laserio:filter_basic\",\"count\":4}}",
+        17u32 => lrn_filter_upgrade_json("filter_count", "observer"),
+        18u32 => lrn_filter_upgrade_json("filter_tag", "paper"),
+        19u32 => lrn_filter_upgrade_json("filter_mod", "book"),
+        20u32 => lrn_filter_upgrade_json("filter_nbt", "white_wool"),
+        21u32 => lrn_shapeless_clear_json("card_item", true),
+        22u32 => lrn_shapeless_clear_json("card_fluid", true),
+        23u32 => lrn_shapeless_clear_json("card_energy", true),
+        24u32 => lrn_shapeless_clear_json("card_redstone", true),
+        25u32 => lrn_shapeless_clear_json("card_chemical", true),
+        26u32 => lrn_shapeless_clear_json("filter_basic", false),
+        27u32 => lrn_shapeless_clear_json("filter_count", false),
+        28u32 => lrn_shapeless_clear_json("filter_tag", false),
+        29u32 => lrn_shapeless_clear_json("filter_mod", false),
+        30u32 => lrn_shapeless_clear_json("filter_nbt", false),
+        _ => "",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Extended C2S hand/holder packet codecs & S2C flow-particle batch codec
+// ---------------------------------------------------------------------------
+
+/// `CopyCardClonerPkt.op`: copy all 9 cards and `OverclockerNode`s of `face`.
+pub const CLONER_OP_COPY_FACE: u8 = 3u8
+/// `CopyCardClonerPkt.op`: paste copied face template onto `face`.
+pub const CLONER_OP_PASTE_FACE: u8 = 4u8
+/// `CopyCardClonerPkt.op`: paste copied 6-face node template onto `node_id`.
+pub const CLONER_OP_PASTE_NODE: u8 = 5u8
+
+/// Extended C2S packet tag for opening or switching face tabs on `LaserNodeScreen` (`9`).
+pub const C2S_OPEN_NODE: u8 = 9u8
+/// Extended C2S packet tag for opening `CardScreen` (node, hand, or `CardHolder`, `10`).
+pub const C2S_OPEN_CARD: u8 = 10u8
+/// Extended C2S packet tag for opening `FilterScreen` (node, hand, or `CardHolder`, `11`).
+pub const C2S_OPEN_FILTER: u8 = 11u8
+/// Extended C2S packet tag for opening standalone `CardHolderScreen` (`12`).
+pub const C2S_OPEN_HOLDER: u8 = 12u8
+/// Extended C2S packet tag for updating a Card held in hand or inside `CardHolder` (`13`).
+pub const C2S_UPDATE_ITEM_CARD: u8 = 13u8
+/// Extended C2S packet tag for updating a Filter held in hand or inside `CardHolder` (`14`).
+pub const C2S_UPDATE_ITEM_FILTER: u8 = 14u8
+
+/// Extended S2C packet tag for batched item/fluid/chemical transfer flow particles (`8`).
+pub const S2C_FLOW_PARTICLES: u8 = 8u8
+
+/// Item target location: player main hand (`0`).
+pub const TARGET_MAIN_HAND: u8 = 0u8
+/// Item target location: player offhand (`1`).
+pub const TARGET_OFF_HAND: u8 = 1u8
+/// Item target location: slot `0..=14` inside the player's `CardHolder` (`2`).
+pub const TARGET_HOLDER_SLOT: u8 = 2u8
+/// Item target location: slot `0..=8` on a `LaserNode` face (`3`).
+pub const TARGET_NODE_SLOT: u8 = 3u8
+/// Sentinel `side` value (`-1`) used when opening/editing a Card or Filter in hand or `CardHolder`.
+pub const SIDE_HAND: i8 = -1i8
+
+/// Exact encoded byte size of `OpenScreenC2sPkt` (`48 + 16 = 64`).
+pub const LASER_C2S_OPEN_SCREEN_BYTES: u64 = 64u64
+/// Exact encoded byte size of `UpdateItemCardC2sPkt` (`48 + 8 + 48 = 104`).
+pub const LASER_C2S_UPDATE_ITEM_CARD_BYTES: u64 = 104u64
+/// Exact encoded byte size of `UpdateItemFilterC2sPkt` (`48 + 8 + 40 = 96`).
+pub const LASER_C2S_UPDATE_ITEM_FILTER_BYTES: u64 = 96u64
+/// Fixed wire byte size of one `FlowParticleEntry` (`32`).
+pub const FLOW_PARTICLE_ENTRY_BYTES: u64 = 32u64
+/// Header byte size of an `S2C_FLOW_PARTICLES` batch packet (`16`).
+pub const FLOW_PARTICLES_HDR_BYTES: u64 = 16u64
+/// Maximum `FlowParticleEntry` records carried in one `S2C_FLOW_PARTICLES` packet (`64`).
+pub const MAX_FLOW_PARTICLES_PER_PKT: u64 = 64u64
+
+/// Returns `true` when `tag` is one of the extended C2S tags (`C2S_OPEN_NODE..=C2S_UPDATE_ITEM_FILTER`).
+pub fn is_extended_laserio_c2s_tag(tag: u8) -> bool {
+    tag >= C2S_OPEN_NODE && tag <= C2S_UPDATE_ITEM_FILTER
+}
+
+/// Fixed-size zero-alloc C2S request to open a LaserIO screen (`OpenNode`, `OpenCard`,
+/// `OpenFilter`, or `OpenHolder`) from a node slot, hand (`side = -1`), or `CardHolder` slot.
+@derive(Copy)
+pub struct OpenScreenC2sPkt {
+    /// Session and sender-position header.
+    pub header: LaserC2sHeader,
+    /// Packet tag (`C2S_OPEN_NODE`, `C2S_OPEN_CARD`, `C2S_OPEN_FILTER`, or `C2S_OPEN_HOLDER`).
+    pub tag: u8,
+    /// Source target (`TARGET_MAIN_HAND`, `_OFF_HAND`, `_HOLDER_SLOT`, or `_NODE_SLOT`).
+    pub target_kind: u8,
+    /// Target `LaserNode` dense ID (`NODE_NONE` when opening from hand or `CardHolder`).
+    pub node_id: u32,
+    /// Target face (`0..=5`) for node targets, or `SIDE_HAND` (`-1`) for hand/holder targets.
+    pub side: i8,
+    /// Target card slot (`0..=8` for node targets, `0` otherwise).
+    pub slot: u8,
+    /// Target `CardHolder` slot (`0..=14` for `TARGET_HOLDER_SLOT`, `0` otherwise).
+    pub holder_slot: u8,
+    /// When `true`, the screen's back button returns to `LaserNodeScreen` (else `HolderScreen`/close).
+    pub return_to_node: bool,
+}
+
+/// Returns `true` when two `OpenScreenC2sPkt` values are equal.
+pub fn OpenScreenC2sPkt.eq(a: OpenScreenC2sPkt, b: OpenScreenC2sPkt) -> bool {
+    LaserC2sHeader.eq(a.header, b.header)
+        && a.tag == b.tag
+        && a.target_kind == b.target_kind
+        && a.node_id == b.node_id
+        && a.side == b.side
+        && a.slot == b.slot
+        && a.holder_slot == b.holder_slot
+        && a.return_to_node == b.return_to_node
+}
+
+priv fn lrn_validate_open_screen(p: OpenScreenC2sPkt) -> Option<LaserPacketError> {
+    if p.tag < C2S_OPEN_NODE || p.tag > C2S_OPEN_HOLDER {
+        return .Some(.UnknownTag)
+    }
+    if p.target_kind > TARGET_NODE_SLOT {
+        return .Some(.OutOfBounds)
+    }
+    if p.target_kind == TARGET_NODE_SLOT {
+        if p.node_id == NODE_NONE || p.side < 0i8 || p.side >= 6i8 || p.slot.to_u64() >= SLOTS_PER_FACE {
+            return .Some(.OutOfBounds)
+        }
+        if p.holder_slot != 0u8 {
+            return .Some(.NonZeroReserved)
+        }
+    } else if p.target_kind == TARGET_HOLDER_SLOT {
+        if p.side != SIDE_HAND || p.holder_slot.to_u64() >= CARD_HOLDER_SLOTS {
+            return .Some(.OutOfBounds)
+        }
+        if p.slot != 0u8 {
+            return .Some(.NonZeroReserved)
+        }
+    } else {
+        if p.side != SIDE_HAND {
+            return .Some(.OutOfBounds)
+        }
+        if p.slot != 0u8 || p.holder_slot != 0u8 {
+            return .Some(.NonZeroReserved)
+        }
+    }
+    .None
+}
+
+/// Strictly encodes `pkt` into `out` (`64` bytes) with zero heap allocation.
+pub fn encode_open_screen_c2s_into(pkt: OpenScreenC2sPkt, mut out: [u8]) -> Result<u64, LaserPacketError> {
+    if lrn_validate_c2s_header(pkt.header) is .Some(e) {
+        return .Err(e)
+    }
+    if lrn_validate_open_screen(pkt) is .Some(e) {
+        return .Err(e)
+    }
+    if out.len() < LASER_C2S_OPEN_SCREEN_BYTES {
+        return .Err(.BufferTooSmall)
+    }
+    lrn_write_c2s_header(pkt.header, pkt.tag, mut out)
+    wire.put_u32_le(mut out, 48u64, pkt.node_id)
+    out[52u64] = pkt.target_kind
+    out[53u64] = pkt.side.to_u8()
+    out[54u64] = pkt.slot
+    out[55u64] = pkt.holder_slot
+    out[56u64] = if pkt.return_to_node { 1u8 } else { 0u8 }
+    lrn_fill_zero(mut out, 57u64, 7u64)
+    .Ok(LASER_C2S_OPEN_SCREEN_BYTES)
+}
+
+/// Strictly decodes an `OpenScreenC2sPkt` (`64` bytes) with zero heap allocation.
+pub fn decode_open_screen_c2s(raw: [u8]) -> Result<OpenScreenC2sPkt, LaserPacketError> {
+    let hdr_res: Result<(u8, LaserC2sHeader), LaserPacketError> = lrn_read_c2s_header(raw)
+    let .Ok((tag, header)) = hdr_res else {
+        return match hdr_res {
+            .Err(e) => .Err(e),
+            .Ok(_) => .Err(.MalformedPayload),
+        }
+    }
+    if tag < C2S_OPEN_NODE || tag > C2S_OPEN_HOLDER {
+        return .Err(.UnknownTag)
+    }
+    if lrn_check_exact_len(raw.len(), LASER_C2S_OPEN_SCREEN_BYTES) is .Some(e) {
+        return .Err(e)
+    }
+    if raw[56u64] > 1u8 || !lrn_zeros_ok(raw, 57u64, 7u64) {
+        return .Err(.NonZeroReserved)
+    }
+    let pkt: OpenScreenC2sPkt = OpenScreenC2sPkt {
+        header: header,
+        tag: tag,
+        target_kind: raw[52u64],
+        node_id: wire.get_u32_le(raw, 48u64),
+        side: raw[53u64].to_i8(),
+        slot: raw[54u64],
+        holder_slot: raw[55u64],
+        return_to_node: raw[56u64] != 0u8,
+    }
+    if lrn_validate_open_screen(pkt) is .Some(e) {
+        return .Err(e)
+    }
+    .Ok(pkt)
+}
+
+/// Fixed-size zero-alloc C2S packet updating a Card held in hand or inside `CardHolder`
+/// (`C2S_UPDATE_ITEM_CARD`, `104` bytes).
+pub struct UpdateItemCardC2sPkt {
+    /// Session and sender-position header.
+    pub header: LaserC2sHeader,
+    /// Target location (`TARGET_MAIN_HAND`, `_OFF_HAND`, or `_HOLDER_SLOT`).
+    pub target_kind: u8,
+    /// `CardHolder` slot (`0..=14` for `TARGET_HOLDER_SLOT`, `0` otherwise).
+    pub holder_slot: u8,
+    /// Desired `CardConfig` fields (server preserves embedded filter and overclockers).
+    pub card: CardConfig,
+}
+
+/// Returns `true` when two `UpdateItemCardC2sPkt` values are equal.
+pub fn UpdateItemCardC2sPkt.eq(a: UpdateItemCardC2sPkt, b: UpdateItemCardC2sPkt) -> bool {
+    LaserC2sHeader.eq(a.header, b.header)
+        && a.target_kind == b.target_kind
+        && a.holder_slot == b.holder_slot
+        && a.card == b.card
+}
+
+priv fn lrn_validate_item_card(p: UpdateItemCardC2sPkt) -> Option<LaserPacketError> {
+    if p.target_kind > TARGET_HOLDER_SLOT {
+        return .Some(.OutOfBounds)
+    }
+    if p.target_kind == TARGET_HOLDER_SLOT {
+        if p.holder_slot.to_u64() >= CARD_HOLDER_SLOTS {
+            return .Some(.OutOfBounds)
+        }
+    } else if p.holder_slot != 0u8 {
+        return .Some(.NonZeroReserved)
+    }
+    lrn_validate_card(p.card, false)
+}
+
+/// Strictly encodes `pkt` into `out` (`104` bytes) with zero heap allocation.
+pub fn encode_update_item_card_c2s_into(pkt: UpdateItemCardC2sPkt, mut out: [u8]) -> Result<u64, LaserPacketError> {
+    if lrn_validate_c2s_header(pkt.header) is .Some(e) {
+        return .Err(e)
+    }
+    if lrn_validate_item_card(pkt) is .Some(e) {
+        return .Err(e)
+    }
+    if out.len() < LASER_C2S_UPDATE_ITEM_CARD_BYTES {
+        return .Err(.BufferTooSmall)
+    }
+    lrn_write_c2s_header(pkt.header, C2S_UPDATE_ITEM_CARD, mut out)
+    out[48u64] = pkt.target_kind
+    out[49u64] = pkt.holder_slot
+    lrn_fill_zero(mut out, 50u64, 6u64)
+    lrn_write_card_le(pkt.card, mut out, 56u64)
+    .Ok(LASER_C2S_UPDATE_ITEM_CARD_BYTES)
+}
+
+/// Strictly decodes an `UpdateItemCardC2sPkt` (`104` bytes) with zero heap allocation.
+pub fn decode_update_item_card_c2s(raw: [u8]) -> Result<UpdateItemCardC2sPkt, LaserPacketError> {
+    let hdr_res: Result<(u8, LaserC2sHeader), LaserPacketError> = lrn_read_c2s_header(raw)
+    let .Ok((tag, header)) = hdr_res else {
+        return match hdr_res {
+            .Err(e) => .Err(e),
+            .Ok(_) => .Err(.MalformedPayload),
+        }
+    }
+    if tag != C2S_UPDATE_ITEM_CARD {
+        return .Err(.UnknownTag)
+    }
+    if lrn_check_exact_len(raw.len(), LASER_C2S_UPDATE_ITEM_CARD_BYTES) is .Some(e) {
+        return .Err(e)
+    }
+    if !lrn_zeros_ok(raw, 50u64, 6u64) {
+        return .Err(.NonZeroReserved)
+    }
+    let .Some(card) = CardConfig.read_le(raw, 56u64) else {
+        return .Err(.MalformedPayload)
+    }
+    let pkt: UpdateItemCardC2sPkt = UpdateItemCardC2sPkt {
+        header: header,
+        target_kind: raw[48u64],
+        holder_slot: raw[49u64],
+        card: card,
+    }
+    if lrn_validate_item_card(pkt) is .Some(e) {
+        return .Err(e)
+    }
+    .Ok(pkt)
+}
+
+/// Validates and applies `pkt` to a held or `CardHolder`-stored card `stack`, updating its
+/// `MCP1` `meta_id` inside `meta` while strictly preserving its embedded filter and preventing
+/// client-side overclocker escalation.
+pub fn apply_update_item_card_c2s(
+    pkt: UpdateItemCardC2sPkt,
+    auth: LaserC2sAuth,
+    mut stack: storage.SlotStack,
+    mut meta: component.ComponentInternTable,
+    max_fe_tick: i64,
+) -> LaserC2sOutcome {
+    if lrn_validate_c2s_header(pkt.header).is_some() {
+        return lrn_outcome(.OutOfReach)
+    }
+    if !lrn_session_ok(pkt.header, auth) {
+        return lrn_outcome(.BadSession)
+    }
+    if pkt.target_kind == TARGET_HOLDER_SLOT && !auth.has_holder {
+        return lrn_outcome(.BadSession)
+    }
+    if lrn_validate_item_card(pkt).is_some() || storage.SlotStack.is_empty(stack) {
+        return lrn_outcome(.InvalidCard)
+    }
+    let kind: u8 = card_kind_from_item_hash(stack.item_hash)
+    if kind == CARD_EMPTY || kind != pkt.card.kind {
+        return lrn_outcome(.InvalidCard)
+    }
+    let .Some(cur_data) = decode_card_component(meta, stack.meta_id, kind) else {
+        return lrn_outcome(.InvalidCard)
+    }
+    let cur: CardConfig = cur_data.card
+    if pkt.card.overclockers > cur.overclockers {
+        return lrn_outcome(.InvalidCard)
+    }
+    let min_ts: u16 = card_min_tick_speed(cur.kind, cur.overclockers)
+    if pkt.card.tick_speed < min_ts || pkt.card.tick_speed > MAX_TICK_SPEED {
+        return lrn_outcome(.InvalidCard)
+    }
+    if cur.kind != CARD_REDSTONE {
+        let max_ext: i64 = card_max_extract(cur.kind, cur.overclockers, max_fe_tick)
+        if pkt.card.extract_amt < 1i64 || pkt.card.extract_amt > max_ext {
+            return lrn_outcome(.InvalidCard)
+        }
+    }
+    let next: CardConfig = pkt.card
+    next.overclockers = cur.overclockers
+    next.filter_id = FILTER_NONE_ID
+    next.router_ep = ROUTER_EP_NONE
+    next.resume_slot = 0u32
+    next.sleep_rem = 0u16
+    next.backoff_shift = 0u8
+    next.reserved_pad = [0u8; 4]
+    let .Some(new_mid) = encode_card_component_inline(mut meta, next, cur_data.filter) else {
+        return lrn_outcome(.InvalidCard)
+    }
+    stack.meta_id = new_mid
+    let out: LaserC2sOutcome = lrn_outcome(.Applied)
+    out.nodes_updated = 1u32
+    out
+}
+
+/// Fixed-size zero-alloc C2S packet mutating a Filter held in hand/holder or embedded inside
+/// a held/holder Card (`C2S_UPDATE_ITEM_FILTER`, `96` bytes).
+pub struct UpdateItemFilterC2sPkt {
+    /// Session and sender-position header.
+    pub header: LaserC2sHeader,
+    /// Target location (`TARGET_MAIN_HAND`, `_OFF_HAND`, or `_HOLDER_SLOT`).
+    pub target_kind: u8,
+    /// `CardHolder` slot (`0..=14` for `TARGET_HOLDER_SLOT`, `0` otherwise).
+    pub holder_slot: u8,
+    /// `true` when editing the filter embedded inside a card stack; `false` for a standalone filter.
+    pub embedded_in_card: bool,
+    /// Filter mutation op payload (node/face/slot/filter_id fields are ignored).
+    pub op: UpdateFilterPkt,
+}
+
+/// Returns `true` when two `UpdateItemFilterC2sPkt` values are equal.
+pub fn UpdateItemFilterC2sPkt.eq(a: UpdateItemFilterC2sPkt, b: UpdateItemFilterC2sPkt) -> bool {
+    LaserC2sHeader.eq(a.header, b.header)
+        && a.target_kind == b.target_kind
+        && a.holder_slot == b.holder_slot
+        && a.embedded_in_card == b.embedded_in_card
+        && a.op == b.op
+}
+
+priv fn lrn_validate_item_filter(p: UpdateItemFilterC2sPkt) -> Option<LaserPacketError> {
+    if p.target_kind > TARGET_HOLDER_SLOT {
+        return .Some(.OutOfBounds)
+    }
+    if p.target_kind == TARGET_HOLDER_SLOT {
+        if p.holder_slot.to_u64() >= CARD_HOLDER_SLOTS {
+            return .Some(.OutOfBounds)
+        }
+    } else if p.holder_slot != 0u8 {
+        return .Some(.NonZeroReserved)
+    }
+    if p.op.op > FILTER_OP_RESET || p.op.filter_slot.to_u64() >= FILTER_SLOT_COUNT {
+        return .Some(.OutOfBounds)
+    }
+    if p.op.op == FILTER_OP_SET_SLOT {
+        if lrn_validate_key_amount(p.op.key_bits, p.op.amount) is .Some(e) {
+            return .Some(e)
+        }
+    }
+    .None
+}
+
+/// Strictly encodes `pkt` into `out` (`96` bytes) with zero heap allocation.
+pub fn encode_update_item_filter_c2s_into(pkt: UpdateItemFilterC2sPkt, mut out: [u8]) -> Result<u64, LaserPacketError> {
+    if lrn_validate_c2s_header(pkt.header) is .Some(e) {
+        return .Err(e)
+    }
+    if lrn_validate_item_filter(pkt) is .Some(e) {
+        return .Err(e)
+    }
+    if out.len() < LASER_C2S_UPDATE_ITEM_FILTER_BYTES {
+        return .Err(.BufferTooSmall)
+    }
+    lrn_write_c2s_header(pkt.header, C2S_UPDATE_ITEM_FILTER, mut out)
+    out[48u64] = pkt.target_kind
+    out[49u64] = pkt.holder_slot
+    out[50u64] = if pkt.embedded_in_card { 1u8 } else { 0u8 }
+    out[51u64] = pkt.op.op
+    let fbits: u8 = (if pkt.op.allow_list { 1u8 } else { 0u8 }) | (if pkt.op.match_meta { 2u8 } else { 0u8 })
+    out[52u64] = pkt.op.filter_slot
+    out[53u64] = fbits
+    wire.put_u16_le(mut out, 54u64, pkt.op.mod_id)
+    wire.put_u32_le(mut out, 56u64, pkt.op.tag_id)
+    wire.put_u32_le(mut out, 60u64, 0u32)
+    wire.put_u64_le(mut out, 64u64, pkt.op.key_bits)
+    wire.put_i64_le(mut out, 72u64, pkt.op.amount)
+    lrn_fill_zero(mut out, 80u64, 16u64)
+    .Ok(LASER_C2S_UPDATE_ITEM_FILTER_BYTES)
+}
+
+/// Strictly decodes an `UpdateItemFilterC2sPkt` (`96` bytes) with zero heap allocation.
+pub fn decode_update_item_filter_c2s(raw: [u8]) -> Result<UpdateItemFilterC2sPkt, LaserPacketError> {
+    let hdr_res: Result<(u8, LaserC2sHeader), LaserPacketError> = lrn_read_c2s_header(raw)
+    let .Ok((tag, header)) = hdr_res else {
+        return match hdr_res {
+            .Err(e) => .Err(e),
+            .Ok(_) => .Err(.MalformedPayload),
+        }
+    }
+    if tag != C2S_UPDATE_ITEM_FILTER {
+        return .Err(.UnknownTag)
+    }
+    if lrn_check_exact_len(raw.len(), LASER_C2S_UPDATE_ITEM_FILTER_BYTES) is .Some(e) {
+        return .Err(e)
+    }
+    if raw[50u64] > 1u8 || (raw[53u64] & 0xFCu8) != 0u8 || wire.get_u32_le(raw, 60u64) != 0u32 || !lrn_zeros_ok(raw, 80u64, 16u64) {
+        return .Err(.NonZeroReserved)
+    }
+    let op: UpdateFilterPkt = UpdateFilterPkt.empty(0u32, 0u8, 0u8, 0u32, raw[51u64])
+    op.filter_slot = raw[52u64]
+    op.allow_list = (raw[53u64] & 1u8) != 0u8
+    op.match_meta = (raw[53u64] & 2u8) != 0u8
+    op.mod_id = wire.get_u16_le(raw, 54u64)
+    op.tag_id = wire.get_u32_le(raw, 56u64)
+    op.key_bits = wire.get_u64_le(raw, 64u64)
+    op.amount = wire.get_i64_le(raw, 72u64)
+    let pkt: UpdateItemFilterC2sPkt = UpdateItemFilterC2sPkt {
+        header: header,
+        target_kind: raw[48u64],
+        holder_slot: raw[49u64],
+        embedded_in_card: raw[50u64] != 0u8,
+        op: op,
+    }
+    if lrn_validate_item_filter(pkt) is .Some(e) {
+        return .Err(e)
+    }
+    .Ok(pkt)
+}
+
+/// Validates and applies `pkt` to either a standalone Filter `stack` (`!embedded_in_card`)
+/// or the embedded Filter inside a Card `stack` (`embedded_in_card`), re-interning the
+/// updated `MCP1` `meta_id` into `meta`.
+pub fn apply_update_item_filter_c2s(
+    pkt: UpdateItemFilterC2sPkt,
+    auth: LaserC2sAuth,
+    mut stack: storage.SlotStack,
+    mut meta: component.ComponentInternTable,
+) -> LaserC2sOutcome {
+    if lrn_validate_c2s_header(pkt.header).is_some() {
+        return lrn_outcome(.OutOfReach)
+    }
+    if !lrn_session_ok(pkt.header, auth) {
+        return lrn_outcome(.BadSession)
+    }
+    if pkt.target_kind == TARGET_HOLDER_SLOT && !auth.has_holder {
+        return lrn_outcome(.BadSession)
+    }
+    if lrn_validate_item_filter(pkt).is_some() || storage.SlotStack.is_empty(stack) {
+        return lrn_outcome(.InvalidFilter)
+    }
+    if pkt.embedded_in_card {
+        let ck: u8 = card_kind_from_item_hash(stack.item_hash)
+        if ck == CARD_EMPTY || !card_supports_filter(ck) {
+            return lrn_outcome(.InvalidCard)
+        }
+        let .Some(cd) = decode_card_component(meta, stack.meta_id, ck) else {
+            return lrn_outcome(.InvalidCard)
+        }
+        let .Some(flt) = cd.filter else {
+            return lrn_outcome(.InvalidFilter)
+        }
+        let norm_op: UpdateFilterPkt = pkt.op
+        norm_op.node_id = 0u32
+        norm_op.face = 0u8
+        norm_op.slot = 0u8
+        norm_op.filter_id = 1u32
+        if !apply_filter_update_to_def(mut flt, norm_op) {
+            return lrn_outcome(.InvalidFilter)
+        }
+        let .Some(new_mid) = encode_card_component_inline(mut meta, cd.card, .Some(move flt)) else {
+            return lrn_outcome(.InvalidFilter)
+        }
+        stack.meta_id = new_mid
+        let out: LaserC2sOutcome = lrn_outcome(.Applied)
+        out.nodes_updated = 1u32
+        return out
+    }
+    let fk: u8 = filter_kind_from_item_hash(stack.item_hash)
+    if fk == FILTER_NONE {
+        return lrn_outcome(.InvalidFilter)
+    }
+    let .Some(flt) = decode_filter_component(meta, stack.meta_id, fk) else {
+        return lrn_outcome(.InvalidFilter)
+    }
+    let norm_op: UpdateFilterPkt = pkt.op
+    norm_op.node_id = 0u32
+    norm_op.face = 0u8
+    norm_op.slot = 0u8
+    norm_op.filter_id = 1u32
+    if !apply_filter_update_to_def(mut flt, norm_op) {
+        return lrn_outcome(.InvalidFilter)
+    }
+    let .Some(new_mid) = encode_filter_component(mut meta, flt) else {
+        return lrn_outcome(.InvalidFilter)
+    }
+    stack.meta_id = new_mid
+    let out: LaserC2sOutcome = lrn_outcome(.Applied)
+    out.nodes_updated = 1u32
+    out
+}
+
+/// Resolved UI-open descriptor produced when right-clicking a Card, Filter, or `CardHolder`
+/// in the player's hand or inside a `CardHolder` slot.
+@derive(Copy, Eq)
+pub struct OpenItemActionResult {
+    /// Target screen ID (`SCREEN_ID_CARD`, `SCREEN_ID_FILTER`, or `SCREEN_ID_HOLDER`).
+    pub screen_id: u32,
+    /// Target location (`TARGET_MAIN_HAND`, `_OFF_HAND`, or `_HOLDER_SLOT`).
+    pub target_kind: u8,
+    /// Side sentinel (`SIDE_HAND = -1`).
+    pub side: i8,
+    /// `CardHolder` slot index (`0..=14` for `TARGET_HOLDER_SLOT`, `0` otherwise).
+    pub holder_slot: u8,
+    /// Card kind (`CARD_ITEM..=CARD_CHEMICAL`, or `CARD_EMPTY`).
+    pub card_kind: u8,
+    /// Filter kind (`FILTER_BASIC..=FILTER_NBT`, or `FILTER_NONE`).
+    pub filter_kind: u8,
+    /// `true` when `count > 1` so `CardScreen` must lock its Filter and Overclocker slots.
+    pub slots_locked: bool,
+    /// Corresponding extended C2S packet tag (`C2S_OPEN_CARD`, `_FILTER`, or `_HOLDER`).
+    pub packet_tag: u8,
+}
+
+/// Hand-slot and crouch context for `resolve_hand_right_click`.
+@derive(Copy, Eq)
+pub struct HandClickOpts {
+    /// `false` for main hand, `true` for offhand.
+    pub offhand: bool,
+    /// `true` when the player is sneaking (`Shift`).
+    pub sneaking: bool,
+}
+
+/// Resolves right-clicking an item in the player's main hand or offhand into the matching
+/// open-screen descriptor for all 5 Cards, all 5 Filters, and `CardHolder` (when not sneaking;
+/// `Shift + Right-Click` on `CardHolder` toggles `active` auto-pull instead).
+pub fn resolve_hand_right_click(
+    item_hash: u64,
+    count: i32,
+    opts: HandClickOpts,
+) -> Option<OpenItemActionResult> {
+    if item_hash == 0u64 || count <= 0i32 {
+        return .None
+    }
+    let tk: u8 = if opts.offhand { TARGET_OFF_HAND } else { TARGET_MAIN_HAND }
+    if item_hash == mod_item_hash(ITEM_CARD_HOLDER) {
+        if opts.sneaking {
+            return .None
+        }
+        return .Some(OpenItemActionResult {
+            screen_id: SCREEN_ID_HOLDER,
+            target_kind: tk,
+            side: SIDE_HAND,
+            holder_slot: 0u8,
+            card_kind: CARD_EMPTY,
+            filter_kind: FILTER_NONE,
+            slots_locked: false,
+            packet_tag: C2S_OPEN_HOLDER,
+        })
+    }
+    let ck: u8 = card_kind_from_item_hash(item_hash)
+    if ck != CARD_EMPTY {
+        return .Some(OpenItemActionResult {
+            screen_id: SCREEN_ID_CARD,
+            target_kind: tk,
+            side: SIDE_HAND,
+            holder_slot: 0u8,
+            card_kind: ck,
+            filter_kind: FILTER_NONE,
+            slots_locked: card_session_slots_locked(count),
+            packet_tag: C2S_OPEN_CARD,
+        })
+    }
+    let fk: u8 = filter_kind_from_item_hash(item_hash)
+    if fk != FILTER_NONE {
+        return .Some(OpenItemActionResult {
+            screen_id: SCREEN_ID_FILTER,
+            target_kind: tk,
+            side: SIDE_HAND,
+            holder_slot: 0u8,
+            card_kind: CARD_EMPTY,
+            filter_kind: fk,
+            slots_locked: false,
+            packet_tag: C2S_OPEN_FILTER,
+        })
+    }
+    .None
+}
+
+/// Resolves right-clicking a Card or Filter inside `CardHolder` slot `holder_slot` (`0..=14`),
+/// setting `slots_locked = true` when `count > 1` so upgrades cannot be duped across a stack.
+pub fn resolve_holder_right_click(
+    holder_slot: u8,
+    item_hash: u64,
+    count: i32,
+) -> Option<OpenItemActionResult> {
+    if holder_slot.to_u64() >= CARD_HOLDER_SLOTS || item_hash == 0u64 || count <= 0i32 {
+        return .None
+    }
+    let ck: u8 = card_kind_from_item_hash(item_hash)
+    if ck != CARD_EMPTY {
+        return .Some(OpenItemActionResult {
+            screen_id: SCREEN_ID_CARD,
+            target_kind: TARGET_HOLDER_SLOT,
+            side: SIDE_HAND,
+            holder_slot: holder_slot,
+            card_kind: ck,
+            filter_kind: FILTER_NONE,
+            slots_locked: card_session_slots_locked(count),
+            packet_tag: C2S_OPEN_CARD,
+        })
+    }
+    let fk: u8 = filter_kind_from_item_hash(item_hash)
+    if fk != FILTER_NONE {
+        return .Some(OpenItemActionResult {
+            screen_id: SCREEN_ID_FILTER,
+            target_kind: TARGET_HOLDER_SLOT,
+            side: SIDE_HAND,
+            holder_slot: holder_slot,
+            card_kind: CARD_EMPTY,
+            filter_kind: fk,
+            slots_locked: false,
+            packet_tag: C2S_OPEN_FILTER,
+        })
+    }
+    .None
+}
+
+/// Builds an `OpenScreenC2sPkt` from a resolved `OpenItemActionResult` and header.
+pub fn open_screen_pkt_from_action(
+    header: LaserC2sHeader,
+    act: OpenItemActionResult,
+    return_to_node: bool,
+) -> OpenScreenC2sPkt {
+    OpenScreenC2sPkt {
+        header: header,
+        tag: act.packet_tag,
+        target_kind: act.target_kind,
+        node_id: NODE_NONE,
+        side: act.side,
+        slot: 0u8,
+        holder_slot: act.holder_slot,
+        return_to_node: return_to_node,
+    }
+}
+
+/// Executes a `CopyCardClonerPkt` (including `CLONER_OP_COPY_FACE`, `CLONER_OP_PASTE_FACE`,
+/// and `CLONER_OP_PASTE_NODE`) against `world` using `holder` (`HolderItemData`) in Survival
+/// or for free in Creative.
+pub fn apply_cloner_c2s_with_holder(
+    mut world: LaserWorld,
+    mut cloner: ClonerItemData,
+    mut holder: HolderItemData,
+    mut meta: component.ComponentInternTable,
+    auth: LaserC2sAuth,
+    header: LaserC2sHeader,
+    p: CopyCardClonerPkt,
+    is_creative: bool,
+) -> ClonerOpResult {
+    let fail_r: ClonerOpResult = ClonerOpResult {
+        ok: false,
+        is_copy: p.op == CLONER_OP_COPY_CARD || p.op == CLONER_OP_COPY_FACE || p.op == CLONER_OP_COPY_NODE,
+        cards_pasted: 0u32,
+        oc_card_delta: 0i32,
+        oc_node_delta: 0i32,
+        filters_consumed: 0u32,
+        filters_returned: 0u32,
+        overflow: Vec.new<storage.SlotStack>(),
+        sound_hint: CLONER_SOUND_FAIL,
+    }
+    if !auth.has_cloner || lrn_validate_c2s_header(header).is_some() || !lrn_session_ok(header, auth) {
+        return fail_r
+    }
+    if lrn_check_node_target(world, header, auth, p.node_id, BLK_LASER_NODE.to_u8()).is_some() {
+        return fail_r
+    }
+    if p.op == CLONER_OP_COPY_CARD {
+        if cloner_copy_single(mut cloner, LaserWorld.get_card(world, p.node_id, p.face, p.slot.to_u64()), world.filters) {
+            return ClonerOpResult { ok: true, is_copy: true, cards_pasted: 0u32, oc_card_delta: 0i32, oc_node_delta: 0i32, filters_consumed: 0u32, filters_returned: 0u32, overflow: Vec.new<storage.SlotStack>(), sound_hint: CLONER_SOUND_COPY }
+        }
+        return fail_r
+    }
+    if p.op == CLONER_OP_PASTE_CARD {
+        return cloner_paste_single_from_holder(cloner, mut world, p.node_id, p.face, p.slot.to_u64(), mut holder, mut meta, is_creative)
+    }
+    if p.op == CLONER_OP_COPY_FACE {
+        if p.slot == 0u8 && cloner_copy_face(mut cloner, world, p.node_id, p.face) {
+            return ClonerOpResult { ok: true, is_copy: true, cards_pasted: 0u32, oc_card_delta: 0i32, oc_node_delta: 0i32, filters_consumed: 0u32, filters_returned: 0u32, overflow: Vec.new<storage.SlotStack>(), sound_hint: CLONER_SOUND_COPY }
+        }
+        return fail_r
+    }
+    if p.op == CLONER_OP_PASTE_FACE {
+        if p.slot == 0u8 {
+            return cloner_paste_face_from_holder(cloner, mut world, p.node_id, p.face, mut holder, mut meta, is_creative)
+        }
+        return fail_r
+    }
+    if p.op == CLONER_OP_COPY_NODE {
+        if p.face == 0u8 && p.slot == 0u8 && cloner_copy_node(mut cloner, world, p.node_id) {
+            return ClonerOpResult { ok: true, is_copy: true, cards_pasted: 0u32, oc_card_delta: 0i32, oc_node_delta: 0i32, filters_consumed: 0u32, filters_returned: 0u32, overflow: Vec.new<storage.SlotStack>(), sound_hint: CLONER_SOUND_COPY }
+        }
+        return fail_r
+    }
+    if p.op == CLONER_OP_PASTE_NODE {
+        if p.face == 0u8 && p.slot == 0u8 {
+            return cloner_paste_node_from_holder(cloner, mut world, p.node_id, mut holder, mut meta, is_creative)
+        }
+        return fail_r
+    }
+    fail_r
+}
+
+/// Single transfer flow particle record sent in `S2C_FLOW_PARTICLES` (`32` bytes on wire).
+@derive(Copy, Eq)
+pub struct FlowParticleEntry {
+    /// Resource domain (`DOMAIN_ITEM`, `DOMAIN_FLUID`, `DOMAIN_ENERGY`, or `DOMAIN_CHEMICAL`).
+    pub domain: u8,
+    /// Source `LaserNode` dense ID.
+    pub from_node: u32,
+    /// Source card face (`0..=5`).
+    pub from_face: u8,
+    /// Source card slot (`0..=8`).
+    pub from_slot: u8,
+    /// Destination `LaserNode` dense ID.
+    pub to_node: u32,
+    /// Destination card face (`0..=5`).
+    pub to_face: u8,
+    /// Destination card slot (`0..=8`).
+    pub to_slot: u8,
+    /// Canonical 64-bit hash of the transferred item, fluid, or chemical.
+    pub resource_hash: u64,
+    /// Transferred amount (clamped for particle density).
+    pub amount: i32,
+    /// Packed `0xRRGGBBAA` tint color (for fluids/chemicals/items).
+    pub color_rgba: u32,
+}
+
+/// Returns a zeroed `FlowParticleEntry` for pre-allocated caller scratch buffers.
+pub fn flow_particle_empty() -> FlowParticleEntry {
+    FlowParticleEntry {
+        domain: 0u8,
+        from_node: 0u32,
+        from_face: 0u8,
+        from_slot: 0u8,
+        to_node: 0u32,
+        to_face: 0u8,
+        to_slot: 0u8,
+        resource_hash: 0u64,
+        amount: 0i32,
+        color_rgba: 0u32,
+    }
+}
+
+/// Zero-allocation encoder for `S2C_FLOW_PARTICLES` (`16 + 32 * entries.len()` bytes).
+pub fn encode_flow_particles_s2c_into(
+    entries: [FlowParticleEntry],
+    mut out: [u8],
+) -> Result<u64, LaserPacketError> {
+    if entries.len() > MAX_FLOW_PARTICLES_PER_PKT {
+        return .Err(.TooLarge)
+    }
+    let need: u64 = FLOW_PARTICLES_HDR_BYTES + entries.len() * FLOW_PARTICLE_ENTRY_BYTES
+    if out.len() < need {
+        return .Err(.BufferTooSmall)
+    }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let e: FlowParticleEntry = entries[i]
+        if e.domain.to_u64() >= ROUTED_DOMAIN_COUNT
+            || e.from_face >= graph.DIR_COUNT
+            || e.from_slot.to_u64() >= SLOTS_PER_FACE
+            || e.to_face >= graph.DIR_COUNT
+            || e.to_slot.to_u64() >= SLOTS_PER_FACE
+            || e.amount < 0i32
+        {
+            return .Err(.OutOfBounds)
+        }
+        i += 1u64
+    }
+    wire.put_u32_le(mut out, 0u64, LASER_NET_MAGIC_S2C)
+    wire.put_u16_le(mut out, 4u64, LASER_NET_VERSION)
+    out[6u64] = S2C_FLOW_PARTICLES
+    out[7u64] = 0u8
+    wire.put_u32_le(mut out, 8u64, entries.len().to_u32())
+    wire.put_u32_le(mut out, 12u64, 0u32)
+    i = 0u64
+    while i < entries.len() {
+        let e: FlowParticleEntry = entries[i]
+        let off: u64 = FLOW_PARTICLES_HDR_BYTES + i * FLOW_PARTICLE_ENTRY_BYTES
+        wire.put_u32_le(mut out, off + 0u64, e.from_node)
+        wire.put_u32_le(mut out, off + 4u64, e.to_node)
+        out[off + 8u64] = e.domain
+        out[off + 9u64] = e.from_face
+        out[off + 10u64] = e.from_slot
+        out[off + 11u64] = e.to_face
+        out[off + 12u64] = e.to_slot
+        out[off + 13u64] = 0u8
+        out[off + 14u64] = 0u8
+        out[off + 15u64] = 0u8
+        wire.put_u64_le(mut out, off + 16u64, e.resource_hash)
+        wire.put_i32_le(mut out, off + 24u64, e.amount)
+        wire.put_u32_le(mut out, off + 28u64, e.color_rgba)
+        i += 1u64
+    }
+    .Ok(need)
+}
+
+/// Zero-allocation decoder for `S2C_FLOW_PARTICLES`, writing decoded entries into `out` and
+/// returning the entry count.
+pub fn decode_flow_particles_s2c_into(
+    raw: [u8],
+    mut out: [FlowParticleEntry],
+) -> Result<u64, LaserPacketError> {
+    if raw.len() > wire.PACKET_MAX_PAYLOAD_BYTES {
+        return .Err(.TooLarge)
+    }
+    if raw.len() < FLOW_PARTICLES_HDR_BYTES {
+        return .Err(.Truncated)
+    }
+    if wire.get_u32_le(raw, 0u64) != LASER_NET_MAGIC_S2C {
+        return .Err(.BadMagic)
+    }
+    if wire.get_u16_le(raw, 4u64) != LASER_NET_VERSION {
+        return .Err(.BadVersion)
+    }
+    if raw[6u64] != S2C_FLOW_PARTICLES {
+        return .Err(.UnknownTag)
+    }
+    if raw[7u64] != 0u8 || wire.get_u32_le(raw, 12u64) != 0u32 {
+        return .Err(.NonZeroReserved)
+    }
+    let cnt: u64 = wire.get_u32_le(raw, 8u64).to_u64()
+    if cnt > MAX_FLOW_PARTICLES_PER_PKT {
+        return .Err(.TooLarge)
+    }
+    let need: u64 = FLOW_PARTICLES_HDR_BYTES + cnt * FLOW_PARTICLE_ENTRY_BYTES
+    if lrn_check_exact_len(raw.len(), need) is .Some(e) {
+        return .Err(e)
+    }
+    if out.len() < cnt {
+        return .Err(.BufferTooSmall)
+    }
+    let i: u64 = 0u64
+    while i < cnt {
+        let off: u64 = FLOW_PARTICLES_HDR_BYTES + i * FLOW_PARTICLE_ENTRY_BYTES
+        if !lrn_zeros_ok(raw, off + 13u64, 3u64) {
+            return .Err(.NonZeroReserved)
+        }
+        let e: FlowParticleEntry = FlowParticleEntry {
+            domain: raw[off + 8u64],
+            from_node: wire.get_u32_le(raw, off + 0u64),
+            from_face: raw[off + 9u64],
+            from_slot: raw[off + 10u64],
+            to_node: wire.get_u32_le(raw, off + 4u64),
+            to_face: raw[off + 11u64],
+            to_slot: raw[off + 12u64],
+            resource_hash: wire.get_u64_le(raw, off + 16u64),
+            amount: wire.get_i32_le(raw, off + 24u64),
+            color_rgba: wire.get_u32_le(raw, off + 28u64),
+        }
+        if e.domain.to_u64() >= ROUTED_DOMAIN_COUNT
+            || e.from_face >= graph.DIR_COUNT
+            || e.from_slot.to_u64() >= SLOTS_PER_FACE
+            || e.to_face >= graph.DIR_COUNT
+            || e.to_slot.to_u64() >= SLOTS_PER_FACE
+            || e.amount < 0i32
+        {
+            return .Err(.OutOfBounds)
+        }
+        out[i] = e
+        i += 1u64
+    }
+    .Ok(cnt)
 }

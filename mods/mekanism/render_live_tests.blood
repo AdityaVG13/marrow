@@ -158,14 +158,9 @@ priv fn mrlt_tx_block_id(variant: u8) -> str {
 }
 
 priv layer MrltZeroAllocGpu(next_id: u32): marrow.GpuV2 {
-    fn mesh_register(asset_hash: u64) -> u32 {
-        if asset_hash == 0u64 {
-            0u32
-        } else if next_id == 0u32 {
-            1u32
-        } else {
-            next_id
-        }
+    fn mesh_register(_asset_hash: u64) -> u32 {
+        assert false
+        0u32
     }
     fn mesh_draw_instanced(_mesh_id: u32, _instances: [marrow.MeshInstance]) {}
     fn bones_upload(_first_bone: u16, _mats_3x4: [f32]) -> bool { false }
@@ -175,12 +170,28 @@ priv layer MrltZeroAllocGpu(next_id: u32): marrow.GpuV2 {
     fn tex_destroy(_tex_id: u32) -> bool { false }
     fn line_draw(_segments: [marrow.BeamSegment], _additive: bool) {}
     fn beam_draw(_segments: [marrow.BeamSegment], _additive: bool) {}
-    fn mesh_upload_v32(_asset_hash: u64, _verts_32b: [u8], _indices: [u32], _flags: u32) -> u32 { 0u32 }
-    fn mesh_unregister(_mesh_id: u32) -> bool { false }
+    fn mesh_upload_v32(asset_hash: u64, verts_32b: [u8], indices: [u32], _flags: u32) -> u32 {
+        if asset_hash == 0u64
+            || verts_32b.len() == 0u64
+            || (verts_32b.len() % 32u64) != 0u64
+            || indices.len() == 0u64
+            || (indices.len() % 3u64) != 0u64
+        {
+            0u32
+        } else if next_id == 0u32 {
+            1u32
+        } else {
+            next_id
+        }
+    }
+    fn mesh_unregister(mesh_id: u32) -> bool { mesh_id != 0u32 }
 }
 
 priv layer MrltFailingGpu: marrow.GpuV2 {
-    fn mesh_register(_asset_hash: u64) -> u32 { 0u32 }
+    fn mesh_register(_asset_hash: u64) -> u32 {
+        assert false
+        0u32
+    }
     fn mesh_draw_instanced(mesh_id: u32, _instances: [marrow.MeshInstance]) {
         assert mesh_id != 0u32
     }
@@ -191,8 +202,88 @@ priv layer MrltFailingGpu: marrow.GpuV2 {
     fn tex_destroy(_tex_id: u32) -> bool { false }
     fn line_draw(_segments: [marrow.BeamSegment], _additive: bool) {}
     fn beam_draw(_segments: [marrow.BeamSegment], _additive: bool) {}
-    fn mesh_upload_v32(_asset_hash: u64, _verts_32b: [u8], _indices: [u32], _flags: u32) -> u32 { 0u32 }
+    fn mesh_upload_v32(asset_hash: u64, verts_32b: [u8], indices: [u32], _flags: u32) -> u32 {
+        assert asset_hash != 0u64
+        assert verts_32b.len() > 0u64 && (verts_32b.len() % 32u64) == 0u64
+        assert indices.len() > 0u64 && (indices.len() % 3u64) == 0u64
+        0u32
+    }
     fn mesh_unregister(_mesh_id: u32) -> bool { false }
+}
+
+@derive(Copy, Eq)
+priv struct MrltGpuCounts {
+    priv deny_upload: bool,
+    priv register_calls: u32,
+    priv upload_calls: u32,
+    priv unregister_calls: u32,
+    priv bad_uploads: u32,
+    priv unshaded_uploads: u32,
+    priv total_vert_bytes: u64,
+    priv total_indices: u64,
+}
+
+priv fn mrlt_counts_new(deny: bool) -> MrltGpuCounts {
+    MrltGpuCounts {
+        deny_upload: deny,
+        register_calls: 0u32,
+        upload_calls: 0u32,
+        unregister_calls: 0u32,
+        bad_uploads: 0u32,
+        unshaded_uploads: 0u32,
+        total_vert_bytes: 0u64,
+        total_indices: 0u64,
+    }
+}
+
+priv fn mrlt_read_counts(c: std.sync.Shared<std.sync.Mutex<MrltGpuCounts>>) -> MrltGpuCounts {
+    std.sync.Shared.with_mutex<MrltGpuCounts, MrltGpuCounts>(c, |mut st: MrltGpuCounts| -> MrltGpuCounts { st })
+}
+
+priv layer MrltCountingGpu(c: std.sync.Shared<std.sync.Mutex<MrltGpuCounts>>): marrow.GpuV2 {
+    fn mesh_register(_asset_hash: u64) -> u32 {
+        std.sync.Shared.with_mutex<MrltGpuCounts, u32>(c, |mut st: MrltGpuCounts| -> u32 {
+            st.register_calls += 1u32
+            0u32
+        })
+    }
+    fn mesh_draw_instanced(mesh_id: u32, instances: [marrow.MeshInstance]) {
+        assert mesh_id != 0u32
+        assert instances.len() > 0u64
+    }
+    fn bones_upload(_first_bone: u16, _mats_3x4: [f32]) -> bool { false }
+    fn particles_draw(_blend: u8, _instances_32b: [u8]) -> bool { false }
+    fn set_camera(_active: bool, _x: f64, _y: f64, _z: f64, _yaw: f32, _pitch: f32) {}
+    fn set_fov(_scale: f32) {}
+    fn tex_destroy(_tex_id: u32) -> bool { false }
+    fn line_draw(_segments: [marrow.BeamSegment], _additive: bool) {}
+    fn beam_draw(_segments: [marrow.BeamSegment], _additive: bool) {}
+    fn mesh_upload_v32(asset_hash: u64, verts_32b: [u8], indices: [u32], flags: u32) -> u32 {
+        let vlen: u64 = verts_32b.len()
+        let ilen: u64 = indices.len()
+        std.sync.Shared.with_mutex<MrltGpuCounts, u32>(c, |mut st: MrltGpuCounts| -> u32 {
+            st.upload_calls += 1u32
+            if asset_hash == 0u64 || vlen == 0u64 || (vlen % 32u64) != 0u64 || ilen == 0u64 || (ilen % 3u64) != 0u64 {
+                st.bad_uploads += 1u32
+                return 0u32
+            }
+            st.total_vert_bytes += vlen
+            st.total_indices += ilen
+            if (flags & MRL_MESH_FLAG_UNSHADED.to_u32()) != 0u32 {
+                st.unshaded_uploads += 1u32
+            }
+            if st.deny_upload { 0u32 } else { st.upload_calls }
+        })
+    }
+    fn mesh_unregister(mesh_id: u32) -> bool {
+        if mesh_id == 0u32 {
+            return false
+        }
+        std.sync.Shared.with_mutex<MrltGpuCounts, bool>(c, |mut st: MrltGpuCounts| -> bool {
+            st.unregister_calls += 1u32
+            true
+        })
+    }
 }
 
 @budget(max_heap_allocs: 0)
@@ -733,4 +824,102 @@ test "mek_render_live_dim_filter_tank_fallbacks_and_docked_robit" {
     assert MekRenderCache.transmitter_mesh_id(cache, .LogisticalTransporter, .Basic, TX_FLAG_DIVERSION, 0u8) != 0u32
     assert MekRenderCache.transmitter_mesh_id(cache, .LogisticalTransporter, .Basic, TX_FLAG_RESTRICTIVE, 0u8)
         != MekRenderCache.transmitter_mesh_id(cache, .LogisticalTransporter, .Basic, TX_FLAG_DIVERSION, 0u8)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mrlt_submit_counting_zero_alloc_probe(
+    mut cache: MekRenderCache,
+    st: MekModState,
+    t_sec: f32,
+) -> MekRenderStats needs { marrow.GpuV2 } {
+    mek_submit_world_render(mut cache, st, t_sec, 0.0f32, 64.0f32, 0.0f32, 64.0f32)
+}
+
+test "mek_render_live_v32_uploads_warm_hit_and_release_gpu_handles" {
+    let st: MekModState = MekModState.new()
+    assert mek_on_block_place(mut st, "mekanism:basic_energy_cube", 0i32, 0i32, 64i32, 0i32)
+    st.energy_cubes.cubes[0].energy = 10_000i64
+    assert mek_on_block_place(mut st, "mekanism:advanced_energy_cube", 0i32, 2i32, 64i32, 0i32)
+    assert mek_on_block_place(mut st, "mekanism:basic_logistical_transporter", 0i32, 0i32, 64i32, 4i32)
+    assert mek_on_block_place(mut st, "mekanism:basic_logistical_transporter", 0i32, 1i32, 64i32, 4i32)
+    let .Some(n0) = graph.GridManager.node_at(st.transmitters.gm, 0i32, graph.pack_pos(0i32, 64i32, 4i32)) else { assert false; return }
+    let .Some(n1) = graph.GridManager.node_at(st.transmitters.gm, 0i32, graph.pack_pos(1i32, 64i32, 4i32)) else { assert false; return }
+    let .Some(pkt) = TransitRing.spawn_packet(mut st.transit, item_key(42u32), 4i64, 15u8, n0, n1, graph.DIR_EAST, 16_384u32) else { assert false; return }
+    st.transit.next_nodes[pkt.to_u64()] = n1
+    st.transit.progress_q16[pkt.to_u64()] = TRANSIT_Q16_ONE / 2u32
+    assert mek_on_block_place(mut st, "mekanismgenerators:wind_generator", 0i32, 5i32, 64i32, 0i32)
+    assert mek_on_block_place(mut st, "mekanismgenerators:solar_generator", 0i32, 7i32, 64i32, 0i32)
+    assert mek_on_block_place(mut st, "mekanism:digital_miner", 0i32, -3i32, 64i32, 0i32)
+    assert mek_on_block_place(mut st, "mekanism:chargepad", 0i32, -5i32, 64i32, 0i32)
+    assert mek_spawn_robit_pure(mut st, 0i32, -5i32, 64i32, 0i32, ai.EntityId.from_parts(3u32, 1u32), 20_000i64).is_some()
+    let tk: DynamicTank = DynamicTank.new(0i32, mrlt_make_mb_res(0i32, 64i32, 8i32, 3i32, 3i32, 3i32))
+    assert DynamicTank.insert_fluid(mut tk, FLUID_WATER, tk.capacity / 2i64) > 0i64
+    st.multiblocks.tanks.push(tk)
+    let fw: FissionWrap = FissionWrap.new(0i32, mrlt_make_mb_res(4i32, 64i32, 8i32, 3i32, 3i32, 3i32), 1u32, 1u32, COOLANT_SODIUM)
+    st.multiblocks.fissions.push(fw)
+    let tw: TurbineWrap = TurbineWrap.new(0i32, mrlt_make_mb_res(8i32, 64i32, 8i32, 5i32, 5i32, 5i32), 2u32, 4u32, 4u32, 2u32, 1u32)
+    st.multiblocks.turbines.push(tw)
+    let fr: FusionReactor = FusionReactor.new(0i32, mrlt_make_mb_res(14i32, 64i32, 8i32, 5i32, 5i32, 5i32))
+    fr.ignited = true
+    st.multiblocks.fusions.push(fr)
+
+    let counts = std.sync.Shared.new_mutex<MrltGpuCounts>(mrlt_counts_new(false))
+    defer std.sync.Shared.release_mutex(move counts)
+    let cache: MekRenderCache = MekRenderCache.new()
+
+    provide { MrltCountingGpu(counts) } {
+        let s1: MekRenderStats = mek_submit_world_render(mut cache, st, 0.0f32, 0.0f32, 64.0f32, 0.0f32, 64.0f32)
+        assert s1.meshes_registered == cache.registered_mesh_count
+        assert s1.meshes_registered >= 16u32
+        let g1: MrltGpuCounts = mrlt_read_counts(counts)
+        assert g1.register_calls == 0u32
+        assert g1.upload_calls == s1.meshes_registered
+        assert g1.bad_uploads == 0u32
+        assert g1.unshaded_uploads == 2u32
+        assert g1.total_vert_bytes > 0u64 && (g1.total_vert_bytes % 32u64) == 0u64
+        assert g1.total_indices > 0u64 && (g1.total_indices % 3u64) == 0u64
+
+        // Warm cache hit under @budget(max_heap_allocs: 0): 0 new uploads.
+        let s2: MekRenderStats = mrlt_submit_counting_zero_alloc_probe(mut cache, st, 0.25f32)
+        assert s2.meshes_registered == 0u32
+        assert mrlt_read_counts(counts).upload_calls == g1.upload_calls
+
+        // release_gpu_handles calls mesh_unregister for every registered handle.
+        MekRenderCache.release_gpu_handles(mut cache)
+        assert cache.registered_mesh_count == 0u32
+        assert mrlt_read_counts(counts).unregister_calls == g1.upload_calls
+    }
+
+    // SimHostV2 verification: mesh_uploads populated with valid geometry, cleared by release_gpu_handles.
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let scache: MekRenderCache = MekRenderCache.new()
+    provide { marrow.SimHostV2(sim) } {
+        let sw: MekRenderStats = mek_submit_world_render(mut scache, st, 0.0f32, 0.0f32, 64.0f32, 0.0f32, 64.0f32)
+        let (uc, ok): (u64, bool) = std.sync.Shared.with_mutex<marrow.SimState, (u64, bool)>(sim, |mut ss: marrow.SimState| -> (u64, bool) {
+            let valid: bool = true
+            let i: u64 = 0u64
+            while i < ss.mesh_uploads.len() {
+                let vl: u64 = ss.mesh_uploads[i].verts_32b.len()
+                let il: u64 = ss.mesh_uploads[i].indices.len()
+                if ss.mesh_uploads[i].mesh_id == 0u32
+                    || ss.mesh_uploads[i].asset_hash == 0u64
+                    || vl == 0u64
+                    || (vl % 32u64) != 0u64
+                    || il == 0u64
+                    || (il % 3u64) != 0u64
+                {
+                    valid = false
+                }
+                i += 1u64
+            }
+            (ss.mesh_uploads.len(), valid)
+        })
+        assert uc == sw.meshes_registered.to_u64() && ok
+        MekRenderCache.release_gpu_handles(mut scache)
+        let uc2: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut ss: marrow.SimState| -> u64 {
+            ss.mesh_uploads.len()
+        })
+        assert uc2 == 0u64
+    }
 }

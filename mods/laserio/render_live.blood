@@ -108,7 +108,7 @@ pub struct LioRenderCache {
     pub connector_adv_crystal: u32,
     /// Lazy-registered `GpuV2` mesh ID for the centered pulsing cross-dimension crystal halo.
     pub connector_adv_halo: u32,
-    /// Bitmask of mesh slots (`0..28`) already attempted via `GpuV2.mesh_register`.
+    /// Bitmask of mesh slots (`0..28`) already attempted via `GpuV2.mesh_upload_v32`.
     pub mesh_tried_mask: u64,
     priv inst_slab: Vec<marrow.MeshInstance>,
     priv inst_counts: [u16; 29],
@@ -264,6 +264,31 @@ pub fn LioRenderCache.invalidate(mut cache: LioRenderCache) {
     lrl_reset_frame_cursors(mut cache)
 }
 
+/// Unregisters all unique non-zero `GpuV2` mesh handles held by `cache` and clears every slot
+/// and retry bit back to `0` while retaining all pre-allocated staging buffers.
+pub fn LioRenderCache.release_gpu_handles(mut cache: LioRenderCache) needs { marrow.GpuV2 } {
+    let s: u64 = 0u64
+    while s < LIO_MESH_SLOT_COUNT {
+        let mid: u32 = LioRenderCache.slot_mesh_id(cache, s)
+        if mid != 0u32 {
+            let dup: bool = false
+            let p: u64 = 0u64
+            while p < s {
+                if LioRenderCache.slot_mesh_id(cache, p) == mid {
+                    dup = true
+                    break
+                }
+                p += 1u64
+            }
+            if !dup {
+                let _: bool = marrow.GpuV2.mesh_unregister(mid)
+            }
+        }
+        s += 1u64
+    }
+    LioRenderCache.invalidate(mut cache)
+}
+
 /// Returns the cached `GpuV2` mesh ID stored in `slot` (`0..28`), or `0` if unset or out of range.
 pub fn LioRenderCache.slot_mesh_id(cache: LioRenderCache, slot: u64) -> u32 {
     if slot == LIO_MESH_SLOT_NODE_FRAME {
@@ -377,7 +402,7 @@ pub fn lio_mesh_asset_path(slot: u64) -> str {
     }
 }
 
-/// Returns the deterministic non-zero `xxh64` asset hash passed to `marrow.GpuV2.mesh_register`
+/// Returns the deterministic non-zero `xxh64` asset hash passed to `marrow.GpuV2.mesh_upload_v32`
 /// for `slot` (`0..28`), or `0` when `slot` is out of range.
 pub fn lio_mesh_asset_hash(slot: u64) -> u64 {
     if slot >= LIO_MESH_SLOT_COUNT {
@@ -579,6 +604,18 @@ pub fn build_lio_mesh_slot_v32(slot: u64) -> mesh.Vertex32Builder {
 // Zero-Allocation Staging, Lazy Registration, and Flush Helpers
 // ---------------------------------------------------------------------------
 
+priv fn lrl_slot_upload_flags(slot: u64) -> u32 {
+    if slot == LIO_MESH_SLOT_NODE_CORE
+        || slot == LIO_MESH_SLOT_CONN_CRYSTAL
+        || slot == LIO_MESH_SLOT_ADV_CRYSTAL
+        || slot == LIO_MESH_SLOT_ADV_HALO
+    {
+        gpu.MESH_FLAG_UNSHADED.to_u32()
+    } else {
+        0u32
+    }
+}
+
 priv fn lrl_ensure_slot(mut cache: LioRenderCache, slot: u64, mut stats: LioRenderStats) -> u32 needs { marrow.GpuV2 } {
     if slot >= LIO_MESH_SLOT_COUNT {
         return 0u32
@@ -593,7 +630,19 @@ priv fn lrl_ensure_slot(mut cache: LioRenderCache, slot: u64, mut stats: LioRend
     }
     cache.mesh_tried_mask = cache.mesh_tried_mask | bit
     let h: u64 = lio_mesh_asset_hash(slot)
-    let id: u32 = marrow.GpuV2.mesh_register(h)
+    if h == 0u64 {
+        return 0u32
+    }
+    let b: mesh.Vertex32Builder = build_lio_mesh_slot_v32(slot)
+    if b.verts.len() == 0u64 || b.indices.len() == 0u64 {
+        return 0u32
+    }
+    let id: u32 = marrow.GpuV2.mesh_upload_v32(
+        h,
+        b.verts.view_of(),
+        b.indices.view_of(),
+        lrl_slot_upload_flags(slot),
+    )
     if id != 0u32 {
         lrl_set_slot_mesh_id(mut cache, slot, id)
         stats.meshes_registered_now += 1u32
@@ -988,7 +1037,7 @@ priv fn lrl_push_dual_beam_bytes(
 ///
 /// Distance culling compares squared block-center distance against `max_dist * max_dist`
 /// in `f64` for large-coordinate precision. Mesh handles are lazily registered into `cache`
-/// on first demand; `0` handles returned by `GpuV2.mesh_register` are skipped safely.
+/// on first demand; `0` handles returned by `GpuV2.mesh_upload_v32` are skipped safely.
 /// Steady-state frames on a warm cache perform zero heap allocations.
 pub fn lio_submit_world_render(
     mut cache: LioRenderCache,

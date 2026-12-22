@@ -5,8 +5,8 @@ namespace refinedstorage
 // Bridges `mods/refinedstorage/cable_mesh.blood` `mesh.Vertex32Builder` emitters
 // (`rs_emit_cable_node_v32`, `rs_emit_disk_drive_leds_v32`,
 // `rs_emit_storage_monitor_overlay_v32`) plus Wireless Transmitter glow and Controller
-// energy-type LED overlays to `marrow.GpuV2.mesh_register` and
-// `marrow.GpuV2.mesh_draw_instanced`.
+// energy-type LED overlays to `marrow.GpuV2.mesh_upload_v32`,
+// `marrow.GpuV2.mesh_unregister`, and `marrow.GpuV2.mesh_draw_instanced`.
 //
 // Keeps `caps: []` in `package.blood` and zero global mutable state. Each node mesh is
 // cached by `(id, connect_mask, active, cover_mask, led_state)` plus kind, dye, facing,
@@ -476,9 +476,9 @@ pub struct RsCachedNodeMesh {
     pub key: RsRenderNodeKey
     /// Per-node monotonic rebuild generation counter (`>= 1` once built).
     pub generation: u64
-    /// Deterministic non-zero XXH64 hash passed to `marrow.GpuV2.mesh_register` (`0` if empty).
+    /// Deterministic non-zero XXH64 hash passed to `marrow.GpuV2.mesh_upload_v32` (`0` if empty).
     pub asset_hash: u64
-    /// Dense GPU mesh handle returned by `marrow.GpuV2.mesh_register` (`0` if empty/refused).
+    /// Dense GPU mesh handle returned by `marrow.GpuV2.mesh_upload_v32` (`0` if empty/refused).
     pub mesh_id: u32
     /// Number of outward-facing quads stored in `verts` / `indices`.
     pub quad_count: u32
@@ -507,7 +507,7 @@ pub struct RsRenderStats {
     pub rebuilt_nodes: u32
     /// Number of visible nodes served directly from cache with zero rebuild.
     pub cache_hits: u32
-    /// Number of distinct `asset_hash` values newly registered via `GpuV2.mesh_register`.
+    /// Number of distinct `asset_hash` values newly uploaded via `GpuV2.mesh_upload_v32`.
     pub registered_meshes: u32
     /// Number of alive supported nodes in `cam.dim` culled by `max_dist` squared.
     pub culled_distance: u32
@@ -544,7 +544,7 @@ pub struct RsRenderCache {
     pub entries: Vec<RsCachedNodeMesh>
     /// Cumulative count of node mesh rebuilds across all frames.
     pub total_rebuilds: u64
-    /// Cumulative count of unique `GpuV2.mesh_register` calls across all frames.
+    /// Cumulative count of unique `GpuV2.mesh_upload_v32` uploads across all frames.
     pub total_registrations: u64
     /// Cumulative count of cache hits across all frames.
     pub total_hits: u64
@@ -560,10 +560,49 @@ pub struct RsRenderCache {
     priv batch_lookup: Map<u32, u64>
     priv batch_order: Vec<u64>
     priv evict_scratch: Vec<u32>
+    priv cable_paths: Vec<str>
+    priv part_base_paths: Vec<str>
+    priv part_inactive_paths: Vec<str>
+    priv part_active_paths: Vec<str>
+    priv part_cutout_paths: Vec<str>
+    priv ctrl_on_paths: Vec<str>
+    priv wireless_paths: Vec<str>
+}
+
+priv fn rrl_build_path_tables() -> (Vec<str>, Vec<str>, Vec<str>, Vec<str>, Vec<str>, Vec<str>, Vec<str>) {
+    let cables: Vec<str> = Vec.with_capacity<str>(16u64)
+    let ctrl_on: Vec<str> = Vec.with_capacity<str>(16u64)
+    let wireless: Vec<str> = Vec.with_capacity<str>(16u64)
+    let d: u8 = 0u8
+    while d < RS_COLOR_COUNT {
+        cables.push(rs_cable_texture_path(d))
+        ctrl_on.push(rs_controller_led_texture_path(RsControllerEnergyType.On, d))
+        wireless.push(rs_wireless_transmitter_glow_texture_path(d))
+        d += 1u8
+    }
+    let p_base: Vec<str> = Vec.with_capacity<str>(5u64)
+    let p_inact: Vec<str> = Vec.with_capacity<str>(5u64)
+    let p_act: Vec<str> = Vec.with_capacity<str>(5u64)
+    let p_cut: Vec<str> = Vec.with_capacity<str>(80u64)
+    let pk: u8 = RS_PART_IMPORTER
+    while pk <= RS_PART_DESTRUCTOR {
+        p_base.push(rs_part_base_texture_path(pk))
+        p_inact.push(rs_part_inactive_texture_path(pk))
+        p_act.push(rs_part_active_texture_path(pk))
+        let cd: u8 = 0u8
+        while cd < RS_COLOR_COUNT {
+            p_cut.push(rs_part_cutout_texture_path(pk, cd))
+            cd += 1u8
+        }
+        pk += 1u8
+    }
+    (move cables, move p_base, move p_inact, move p_act, move p_cut, move ctrl_on, move wireless)
 }
 
 /// Creates an empty `RsRenderCache`.
 pub fn RsRenderCache.new() -> RsRenderCache {
+    let (cable_paths, part_base_paths, part_inactive_paths, part_active_paths, part_cutout_paths, ctrl_on_paths, wireless_paths) =
+        rrl_build_path_tables()
     RsRenderCache {
         entries: Vec.new<RsCachedNodeMesh>()
         total_rebuilds: 0u64
@@ -580,6 +619,13 @@ pub fn RsRenderCache.new() -> RsRenderCache {
         batch_lookup: Map.new<u32, u64>()
         batch_order: Vec.new<u64>()
         evict_scratch: Vec.new<u32>()
+        cable_paths: move cable_paths
+        part_base_paths: move part_base_paths
+        part_inactive_paths: move part_inactive_paths
+        part_active_paths: move part_active_paths
+        part_cutout_paths: move part_cutout_paths
+        ctrl_on_paths: move ctrl_on_paths
+        wireless_paths: move wireless_paths
     }
 }
 
@@ -594,6 +640,26 @@ pub fn RsRenderCache.clear(mut cache: RsRenderCache) {
     cache.entries.clear()
     cache.node_to_entry = Map.new<u32, u64>()
     cache.hash_to_mesh_id = Map.new<u64, u32>()
+}
+
+/// Unregisters every cached `marrow.GpuV2` mesh handle and clears stored `mesh_id` values
+/// back to `0` while preserving built `Vertex32` buffers, cable covers, and monitor icons.
+pub fn RsRenderCache.release_gpu_handles(mut cache: RsRenderCache) needs { marrow.GpuV2 } {
+    let vals: [u32] = cache.hash_to_mesh_id.values_view()
+    let i: u64 = 0u64
+    while i < vals.len() {
+        let mid: u32 = vals[i]
+        if mid != 0u32 {
+            let _: bool = marrow.GpuV2.mesh_unregister(mid)
+        }
+        i += 1u64
+    }
+    cache.hash_to_mesh_id.clear()
+    let ei: u64 = 0u64
+    while ei < cache.entries.len() {
+        cache.entries[ei].mesh_id = 0u32
+        ei += 1u64
+    }
 }
 
 /// Returns the dense index inside `cache.entries` for `node_id`, or `.None` if not cached.
@@ -908,7 +974,7 @@ priv fn rrl_hash_cable_sprites(mut h: std.hash.Xxh64, sp: RsCableSprites) {
 /// Computes a deterministic non-zero XXH64 `asset_hash` over emitted `Vertex32` bytes,
 /// `u32` triangle indices, domain tag, normalized `dye`, and `state_tag` without allocating.
 ///
-/// Guarantees a non-zero return value because `marrow.GpuV2.mesh_register(0)` is reserved
+/// Guarantees a non-zero return value because `marrow.GpuV2.mesh_upload_v32(0, ...)` is reserved
 /// as the invalid handle sentinel.
 pub fn rs_render_hash_v32(
     domain: u64,
@@ -1122,13 +1188,68 @@ priv fn rrl_resolve_controller_state(
     (et, stage, creative)
 }
 
+priv fn rrl_lookup_or(atlas: RsAtlasUvs, path: str, fallback: mesh.SpriteUv) -> mesh.SpriteUv {
+    match RsAtlasUvs.lookup(atlas, path) {
+        .Some(uv) => uv,
+        .None => fallback,
+    }
+}
+
 priv fn rrl_resolve_cable_sprites(
+    cache: RsRenderCache,
     atlas: RsAtlasUvs,
     norm_dye: u8,
     part_kind: u8,
 ) -> Option<RsCableSprites> {
-    let lookup_dye: u8 = if norm_dye < RS_COLOR_COUNT { norm_dye } else { RS_COLOR_DEFAULT_CABLE }
-    RsAtlasUvs.cable_sprites(atlas, lookup_dye, part_kind)
+    let lookup_dye: u64 = (if norm_dye < RS_COLOR_COUNT { norm_dye } else { RS_COLOR_DEFAULT_CABLE }).to_u64()
+    if lookup_dye >= cache.cable_paths.len() {
+        return .None
+    }
+    let .Some(cable_uv) = RsAtlasUvs.lookup(atlas, cache.cable_paths[lookup_dye]) else {
+        return .None
+    }
+    if part_kind < RS_PART_IMPORTER || part_kind > RS_PART_DESTRUCTOR {
+        return .Some(RsCableSprites.uniform(cable_uv))
+    }
+    let pi: u64 = (part_kind - RS_PART_IMPORTER).to_u64()
+    if pi >= cache.part_base_paths.len() {
+        return .None
+    }
+    let .Some(chassis_uv) = RsAtlasUvs.lookup(atlas, cache.part_base_paths[pi]) else {
+        return .None
+    }
+    let accent_uv: mesh.SpriteUv = rrl_lookup_or(atlas, cache.part_cutout_paths[pi * 16u64 + lookup_dye], cable_uv)
+    let led_off_uv: mesh.SpriteUv = rrl_lookup_or(atlas, cache.part_inactive_paths[pi], chassis_uv)
+    let led_on_uv: mesh.SpriteUv = if cache.part_active_paths[pi].len() > 0u64 {
+        rrl_lookup_or(atlas, cache.part_active_paths[pi], accent_uv)
+    } else {
+        accent_uv
+    }
+    .Some(RsCableSprites.new(cable_uv, chassis_uv, accent_uv, led_off_uv, led_on_uv))
+}
+
+priv fn rrl_wireless_glow_uv(cache: RsRenderCache, atlas: RsAtlasUvs, dye: u8) -> mesh.SpriteUv {
+    let norm: u64 = (if dye < RS_COLOR_COUNT { dye } else { RS_COLOR_DEFAULT_NETWORK }).to_u64()
+    if norm >= cache.wireless_paths.len() {
+        return rrl_empty_uv()
+    }
+    rrl_lookup_or_empty(atlas, cache.wireless_paths[norm])
+}
+
+priv fn rrl_controller_led_uv(cache: RsRenderCache, atlas: RsAtlasUvs, et: RsControllerEnergyType, dye: u8) -> mesh.SpriteUv {
+    match et {
+        .Off => rrl_lookup_or_empty(atlas, "assets/refinedstorage/textures/block/controller/cutouts/off.png"),
+        .NearlyOff => rrl_lookup_or_empty(atlas, "assets/refinedstorage/textures/block/controller/cutouts/nearly_off.png"),
+        .NearlyOn => rrl_lookup_or_empty(atlas, "assets/refinedstorage/textures/block/controller/cutouts/nearly_on.png"),
+        .On => {
+            let norm: u64 = (if dye < RS_COLOR_COUNT { dye } else { RS_COLOR_DEFAULT_NETWORK }).to_u64()
+            if norm >= cache.ctrl_on_paths.len() {
+                rrl_empty_uv()
+            } else {
+                rrl_lookup_or_empty(atlas, cache.ctrl_on_paths[norm])
+            }
+        },
+    }
 }
 
 priv fn rrl_compute_node_key(
@@ -1168,7 +1289,7 @@ priv fn rrl_compute_node_key(
                 f += 1u64
             }
         }
-        match rrl_resolve_cable_sprites(atlas, norm_dye, part_kind) {
+        match rrl_resolve_cable_sprites(cache, atlas, norm_dye, part_kind) {
             .Some(sp) => {
                 rrl_hash_u8(mut uh, 1u8)
                 rrl_hash_cable_sprites(mut uh, sp)
@@ -1246,7 +1367,7 @@ priv fn rrl_compute_node_key(
         } else {
             1u32
         }
-        let glow_uv: mesh.SpriteUv = rrl_lookup_or_empty(atlas, rs_wireless_transmitter_glow_texture_path(norm_dye))
+        let glow_uv: mesh.SpriteUv = rrl_wireless_glow_uv(cache, atlas, norm_dye)
         rrl_hash_uv(mut uh, glow_uv)
         return RsRenderNodeKey {
             id: node_id
@@ -1267,7 +1388,7 @@ priv fn rrl_compute_node_key(
     let led_state: u32 = RsControllerEnergyType.to_u8(et).to_u32()
         | (stage.to_u32() << 2u32)
         | (if creative { 1u32 << 8u32 } else { 0u32 })
-    let led_uv: mesh.SpriteUv = rrl_lookup_or_empty(atlas, rs_controller_led_texture_path(et, norm_dye))
+    let led_uv: mesh.SpriteUv = rrl_controller_led_uv(cache, atlas, et, norm_dye)
     rrl_hash_uv(mut uh, led_uv)
     RsRenderNodeKey {
         id: node_id
@@ -1296,7 +1417,7 @@ priv fn rrl_build_node_mesh(
     let part_kind: u8 = rs_render_node_part_kind(kind)
 
     if kind == RsNodeKind.Cable || part_kind != RS_PART_NONE {
-        let .Some(sp) = rrl_resolve_cable_sprites(atlas, key.dye, part_kind) else {
+        let .Some(sp) = rrl_resolve_cable_sprites(cache, atlas, key.dye, part_kind) else {
             return rrl_empty_built()
         }
         let cov: RsNodeCovers = match cache.covers.get_view(key.id) {
@@ -1391,7 +1512,7 @@ priv fn rrl_build_node_mesh(
     }
 
     if kind == RsNodeKind.WirelessTransmitter {
-        let glow_uv: mesh.SpriteUv = rrl_lookup_or_empty(atlas, rs_wireless_transmitter_glow_texture_path(key.dye))
+        let glow_uv: mesh.SpriteUv = rrl_wireless_glow_uv(cache, atlas, key.dye)
         let q: u32 = rs_emit_wireless_transmitter_glow_v32(key.facing, key.active, glow_uv, mut b)
         if q == 0u32 {
             return rrl_empty_built()
@@ -1410,7 +1531,7 @@ priv fn rrl_build_node_mesh(
 
     // Controller / CreativeController
     let (et, _, _): (RsControllerEnergyType, u8, bool) = rrl_resolve_controller_state(pool, idx, kind, key.active)
-    let led_uv: mesh.SpriteUv = rrl_lookup_or_empty(atlas, rs_controller_led_texture_path(et, key.dye))
+    let led_uv: mesh.SpriteUv = rrl_controller_led_uv(cache, atlas, et, key.dye)
     let q: u32 = rs_emit_controller_led_v32(et, led_uv, mut b)
     if q == 0u32 {
         return rrl_empty_built()
@@ -1431,15 +1552,20 @@ priv fn rrl_build_node_mesh(
 priv fn rrl_resolve_mesh_id(
     mut cache: RsRenderCache,
     asset_hash: u64,
+    verts_32b: [u8],
+    indices: [u32],
+    flags: u32,
     mut stats: RsRenderStats,
 ) -> u32 needs { marrow.GpuV2 } {
-    if asset_hash == 0u64 {
+    if asset_hash == 0u64 || verts_32b.len() == 0u64 || indices.len() == 0u64 {
         return 0u32
     }
     if cache.hash_to_mesh_id.get_cloned(asset_hash) is .Some(mid) {
-        return mid
+        if mid != 0u32 {
+            return mid
+        }
     }
-    let reg: u32 = marrow.GpuV2.mesh_register(asset_hash)
+    let reg: u32 = marrow.GpuV2.mesh_upload_v32(asset_hash, verts_32b, indices, flags)
     if reg != 0u32 {
         cache.hash_to_mesh_id.insert(asset_hash, reg)
         cache.total_registrations += 1u64
@@ -1448,14 +1574,24 @@ priv fn rrl_resolve_mesh_id(
     reg
 }
 
+priv fn rrl_mesh_id_in_use(entries: [RsCachedNodeMesh], mesh_id: u32) -> bool {
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].mesh_id == mesh_id {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
 priv fn rrl_reset_batches(mut cache: RsRenderCache) {
     let i: u64 = 0u64
     while i < cache.batch_mesh_ids.len() {
-        let mid: u32 = cache.batch_mesh_ids[i]
-        let _: Option<u64> = cache.batch_lookup.remove(mid)
         cache.batch_instances[i].clear()
         i += 1u64
     }
+    cache.batch_lookup.clear()
     cache.batch_mesh_ids.clear()
     cache.batch_order.clear()
 }
@@ -1505,7 +1641,7 @@ priv fn rrl_sort_batch_order(mut cache: RsRenderCache) {
     }
 }
 
-priv fn rrl_evict_dead_entries(mut cache: RsRenderCache, pool: RsNodePool) -> u32 {
+priv fn rrl_evict_dead_entries(mut cache: RsRenderCache, pool: RsNodePool) -> u32 needs { marrow.GpuV2 } {
     cache.evict_scratch.clear()
     let i: u64 = 0u64
     while i < cache.entries.len() {
@@ -1523,8 +1659,22 @@ priv fn rrl_evict_dead_entries(mut cache: RsRenderCache, pool: RsNodePool) -> u3
     let e: u64 = 0u64
     while e < cache.evict_scratch.len() {
         let nid: u32 = cache.evict_scratch[e]
+        let (old_hash, old_id): (u64, u32) = match cache.node_to_entry.get_cloned(nid) {
+            .Some(ei) => (cache.entries[ei].asset_hash, cache.entries[ei].mesh_id),
+            .None => (0u64, 0u32),
+        }
         if RsRenderCache.invalidate_node(mut cache, nid) {
             evicted += 1u32
+            if old_id != 0u32 && !rrl_mesh_id_in_use(cache.entries.view_of(), old_id) {
+                if old_hash != 0u64 {
+                    if cache.hash_to_mesh_id.get_cloned(old_hash) is .Some(mapped) {
+                        if mapped == old_id {
+                            let _: Option<u32> = cache.hash_to_mesh_id.remove(old_hash)
+                        }
+                    }
+                }
+                let _: bool = marrow.GpuV2.mesh_unregister(old_id)
+            }
         }
         let _: Option<RsNodeCovers> = cache.covers.remove(nid)
         let _: Option<(u64, mesh.SpriteUv)> = cache.node_monitor_icons.remove(nid)
@@ -1602,7 +1752,30 @@ pub fn rs_submit_world_render(
                                     cache.total_hits += 1u64
                                     mesh_id = cache.entries[ei].mesh_id
                                     if mesh_id == 0u32 && cache.entries[ei].asset_hash != 0u64 {
-                                        mesh_id = rrl_resolve_mesh_id(mut cache, cache.entries[ei].asset_hash, mut stats)
+                                        let retry_hash: u64 = cache.entries[ei].asset_hash
+                                        mesh_id = match cache.hash_to_mesh_id.get_cloned(retry_hash) {
+                                            .Some(existing) if existing != 0u32 => existing,
+                                            _ => {
+                                                let reg: u32 = if cache.entries[ei].verts.len() > 0u64
+                                                    && cache.entries[ei].indices.len() > 0u64
+                                                {
+                                                    marrow.GpuV2.mesh_upload_v32(
+                                                        retry_hash,
+                                                        cache.entries[ei].verts.view_of(),
+                                                        cache.entries[ei].indices.view_of(),
+                                                        0u32,
+                                                    )
+                                                } else {
+                                                    0u32
+                                                }
+                                                if reg != 0u32 {
+                                                    cache.hash_to_mesh_id.insert(retry_hash, reg)
+                                                    cache.total_registrations += 1u64
+                                                    stats.registered_meshes += 1u32
+                                                }
+                                                reg
+                                            },
+                                        }
                                         cache.entries[ei].mesh_id = mesh_id
                                     }
                                     emissive = cache.entries[ei].emissive
@@ -1631,7 +1804,14 @@ pub fn rs_submit_world_render(
                                         key,
                                         mut b,
                                     )
-                                    mesh_id = rrl_resolve_mesh_id(mut cache, built.asset_hash, mut stats)
+                                    mesh_id = rrl_resolve_mesh_id(
+                                        mut cache,
+                                        built.asset_hash,
+                                        b.verts.view_of(),
+                                        b.indices.view_of(),
+                                        0u32,
+                                        mut stats,
+                                    )
                                     cache.entries[ei].key = key
                                     cache.entries[ei].generation += 1u64
                                     cache.entries[ei].asset_hash = built.asset_hash
@@ -1660,7 +1840,14 @@ pub fn rs_submit_world_render(
                                     key,
                                     mut b,
                                 )
-                                mesh_id = rrl_resolve_mesh_id(mut cache, built.asset_hash, mut stats)
+                                mesh_id = rrl_resolve_mesh_id(
+                                    mut cache,
+                                    built.asset_hash,
+                                    b.verts.view_of(),
+                                    b.indices.view_of(),
+                                    0u32,
+                                    mut stats,
+                                )
                                 let entry: RsCachedNodeMesh = RsCachedNodeMesh {
                                     key: key
                                     generation: 1u64
