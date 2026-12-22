@@ -2,9 +2,10 @@ namespace refinedstorage
 
 // SDK v2 lifecycle hook dispatchers and canonical 0-argument `bmod_entry` entrypoints
 // for Refined Storage (`mods/refinedstorage`), matching `mods/refinedstorage/marrow.blood`:
-//   caps:  [.Machine, .WorldRead, .WorldWrite, .Hud, .Input, .Net]
+//   caps:  [.Machine, .Render, .WorldRead, .WorldWrite, .Hud, .Input, .Assets, .Net]
 //   hooks: [.Init, .Shutdown, .ClientTick, .ServerTick, .Hud2d, .NetC2s, .NetS2c,
-//           .BlockPlace, .BlockBreak, .BlockInteract, .WorldLoad, .WorldSave, .ItemAction]
+//           .BlockPlace, .BlockBreak, .BlockInteract, .ChunkLoad, .ChunkUnload,
+//           .WorldLoad, .WorldSave, .WorldRenderInstanced, .ItemAction]
 //
 // Keeps `caps: []` in `package.blood` and zero global mutable state. Every 0-argument
 // entrypoint declares only the narrow `marrow.*` SDK v2 services granted by `marrow.blood`
@@ -38,12 +39,21 @@ pub const RS_BMOD_HOOKS_MASK: u64 = wire.HOOK_INIT
     | wire.HOOK_WORLD_SAVE
     | wire.HOOK_ITEM_ACTION
 
+/// Complete 16-hook `wire.HOOK_*` bitmask matching `mods/refinedstorage/marrow.blood`
+/// (extends `RS_BMOD_HOOKS_MASK` with `ChunkLoad`, `ChunkUnload`, and `WorldRenderInstanced`).
+pub const RS_BMOD_FULL_HOOKS_MASK: u64 = RS_BMOD_HOOKS_MASK
+    | wire.HOOK_CHUNK_LOAD
+    | wire.HOOK_CHUNK_UNLOAD
+    | wire.HOOK_WORLD_RENDER_INSTANCED
+
 /// Declared `manifest.CAP_*` bitmask matching `mods/refinedstorage/marrow.blood`
-/// (`WorldRead | WorldWrite | Input | Hud | Net | Machine`).
-pub const RS_BMOD_CAPS_MASK: u64 = (1u64 << 1u64)
+/// (`Render | WorldRead | WorldWrite | Input | Hud | Assets | Net | Machine`).
+pub const RS_BMOD_CAPS_MASK: u64 = (1u64 << 0u64)
+    | (1u64 << 1u64)
     | (1u64 << 2u64)
     | (1u64 << 3u64)
     | (1u64 << 4u64)
+    | (1u64 << 5u64)
     | (1u64 << 6u64)
     | (1u64 << 8u64)
 
@@ -59,8 +69,26 @@ pub const RS_SAVE_KEY_HANDHELD: u64 = 0x5253_484B_484E_4431u64
 /// `marrow.Save` blob key caching the most recent 24-byte `RsSyncMsg` received on the client.
 pub const RS_SAVE_KEY_CLIENT_SYNC: u64 = 0x5253_484B_5359_4E31u64
 
+/// `marrow.Save` blob key staging a compact 20-byte `RsChunkEvent` for `on_chunk_*` hooks.
+pub const RS_SAVE_KEY_CHUNK_EVENT: u64 = 0x5253_484B_4348_4B31u64
+
+/// `marrow.Save` blob key staging a 40-byte `RsRenderCamera` for `on_world_render_instanced`.
+pub const RS_SAVE_KEY_RENDER_CAM: u64 = 0x5253_484B_4341_4D31u64
+
 /// `marrow.Save` config key storing the active numeric screen ID (`"0"` when closed).
 pub const RS_CFG_ACTIVE_SCREEN: str = "refinedstorage.active_screen"
+
+/// Exact encoded byte length of `RsChunkEvent` (`20` bytes, little-endian).
+pub const RS_CHUNK_EVENT_BYTES: u64 = 20u64
+
+/// Exact encoded byte length of staged `RsRenderCamera` (`40` bytes, little-endian).
+pub const RS_RENDER_CAM_BYTES: u64 = 40u64
+
+/// `RsChunkEvent.op` code for `HOOK_CHUNK_LOAD`.
+pub const RS_CHUNK_OP_LOAD: u32 = 1u32
+
+/// `RsChunkEvent.op` code for `HOOK_CHUNK_UNLOAD`.
+pub const RS_CHUNK_OP_UNLOAD: u32 = 2u32
 
 /// Exact encoded byte length of `RsBlockEvent` (`72` bytes, little-endian).
 pub const RS_BLOCK_EVENT_BYTES: u64 = 72u64
@@ -80,6 +108,10 @@ priv const RHK_HANDHELD_BUF_MAX: u64 = 4_096u64
 priv const RHK_ITEM_FRAME_BUF: u64 = 1_600u64
 priv const RHK_HANDHELD_SCHEMA_VER: u16 = 1u16
 priv const RHK_LIVE_HANDLE_CFG_KEY: str = "refinedstorage.__live_state_handle"
+priv const RHK_CHUNK_EVENT_MAGIC: u32 = 0x3143_4252u32
+priv const RHK_RENDER_CAM_MAGIC: u32 = 0x314D_4352u32
+priv const RHK_ATLAS_INITIAL_BUF: u64 = 65_536u64
+priv const RHK_ATLAS_MAX_BYTES: u64 = 4_194_304u64
 priv const RHK_LIVE_BOX_TAG: u64 = 0x5253_4C49_5645_3031u64
 
 /// Returns the 13 hook callback names in ascending `wire.HOOK_*` bit order for
@@ -100,6 +132,99 @@ pub fn rs_bmod_hook_fns() -> Vec<str> {
     out.push("on_world_save")
     out.push("on_item_action")
     out
+}
+
+/// Returns all 16 hook callback names in ascending `wire.HOOK_*` bit order matching
+/// `RS_BMOD_FULL_HOOKS_MASK` and `mods/refinedstorage/marrow.blood`.
+pub fn rs_bmod_full_hook_fns() -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(16u64)
+    out.push("on_init")
+    out.push("on_shutdown")
+    out.push("on_client_tick")
+    out.push("on_server_tick")
+    out.push("on_hud_2d")
+    out.push("on_net_c2s")
+    out.push("on_net_s2c")
+    out.push("on_block_place")
+    out.push("on_block_break")
+    out.push("on_block_interact")
+    out.push("on_chunk_load")
+    out.push("on_chunk_unload")
+    out.push("on_world_load")
+    out.push("on_world_save")
+    out.push("on_world_render_instanced")
+    out.push("on_item_action")
+    out
+}
+
+/// Compact 20-byte staged chunk lifecycle event consumed by `on_chunk_load` and `on_chunk_unload`.
+@derive(Copy, Eq)
+pub struct RsChunkEvent {
+    /// Operation code (`RS_CHUNK_OP_LOAD` or `RS_CHUNK_OP_UNLOAD`).
+    pub op: u32
+    /// Chunk dimension identifier.
+    pub dim: i32
+    /// Chunk X coordinate.
+    pub cx: i32
+    /// Chunk Z coordinate.
+    pub cz: i32
+}
+
+/// Encodes `ev` into the first `20` bytes of `out` in little-endian order using `wire.put_*_le`.
+/// Returns `false` if `out` is too short.
+pub fn rs_encode_chunk_event(ev: RsChunkEvent, mut out: [u8]) -> bool {
+    if out.len() < RS_CHUNK_EVENT_BYTES {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, RHK_CHUNK_EVENT_MAGIC)
+    wire.put_u32_le(mut out, 4u64, ev.op)
+    wire.put_i32_le(mut out, 8u64, ev.dim)
+    wire.put_i32_le(mut out, 12u64, ev.cx)
+    wire.put_i32_le(mut out, 16u64, ev.cz)
+    true
+}
+
+/// Decodes a `20`-byte `RsChunkEvent` from `raw`, returning `.None` if truncated or invalid.
+pub fn rs_decode_chunk_event(raw: [u8]) -> Option<RsChunkEvent> {
+    if raw.len() < RS_CHUNK_EVENT_BYTES || wire.get_u32_le(raw, 0u64) != RHK_CHUNK_EVENT_MAGIC {
+        return .None
+    }
+    .Some(RsChunkEvent {
+        op: wire.get_u32_le(raw, 4u64)
+        dim: wire.get_i32_le(raw, 8u64)
+        cx: wire.get_i32_le(raw, 12u64)
+        cz: wire.get_i32_le(raw, 16u64)
+    })
+}
+
+/// Encodes `cam` into the first `40` bytes of `out` in little-endian order for `on_world_render_instanced`.
+/// Returns `false` if `out` is too short.
+pub fn rs_encode_render_camera(cam: RsRenderCamera, mut out: [u8]) -> bool {
+    if out.len() < RS_RENDER_CAM_BYTES {
+        return false
+    }
+    wire.put_u32_le(mut out, 0u64, RHK_RENDER_CAM_MAGIC)
+    wire.put_i32_le(mut out, 4u64, cam.dim)
+    wire.put_f64_le(mut out, 8u64, cam.x)
+    wire.put_f64_le(mut out, 16u64, cam.y)
+    wire.put_f64_le(mut out, 24u64, cam.z)
+    wire.put_f64_le(mut out, 32u64, cam.max_dist)
+    true
+}
+
+/// Decodes a `40`-byte `RsRenderCamera` from `raw`, returning `.None` if truncated or invalid.
+pub fn rs_decode_render_camera(raw: [u8]) -> Option<RsRenderCamera> {
+    if raw.len() < RS_RENDER_CAM_BYTES || wire.get_u32_le(raw, 0u64) != RHK_RENDER_CAM_MAGIC {
+        return .None
+    }
+    let md: f64 = wire.get_f64_le(raw, 32u64)
+    .Some(RsRenderCamera.new(
+        wire.get_i32_le(raw, 4u64),
+        wire.get_f64_le(raw, 8u64),
+        wire.get_f64_le(raw, 16u64),
+        wire.get_f64_le(raw, 24u64),
+        if md > 0.0f64 { md } else { RS_RENDER_DEFAULT_MAX_DIST },
+    ))
 }
 
 /// Compact 72-byte staged block lifecycle event passed to 0-arg `on_block_*` entrypoints.
@@ -355,6 +480,20 @@ priv struct RhkLiveBox {
     pub generation: u64
     /// Authoritative in-memory Refined Storage runtime state.
     pub state: RsLiveState
+    /// Persistent `marrow.UiV2` overlay and client UI state for `gui_sdk`.
+    pub ui_state: RsGuiSdkUiState
+    /// Cached per-node `Vertex32` GPU mesh state for `on_world_render_instanced`.
+    pub render_cache: RsRenderCache
+    /// Parsed `marrow/atlas_manifest.json` UV lookup table loaded via `marrow.Assets`.
+    pub render_atlas: RsAtlasUvs
+    /// `true` after `marrow/atlas_manifest.json` has been parsed successfully.
+    pub atlas_loaded: bool
+    /// Statistics returned by the most recent `rs_submit_world_render` call.
+    pub last_render_stats: RsRenderStats
+    /// Cumulative count of processed `on_chunk_load` events.
+    pub chunk_loads: u64
+    /// Cumulative count of processed `on_chunk_unload` events.
+    pub chunk_unloads: u64
     /// `true` once a world has been loaded, saved, or mutated into `state`.
     pub has_world: bool
     /// `true` after this box has checked `marrow.Save` for an initial persisted blob.
@@ -387,6 +526,13 @@ priv fn rhk_fresh_box(gen: u64) -> RhkLiveBox {
         tag: RHK_LIVE_BOX_TAG
         generation: gen
         state: RsLiveState.new()
+        ui_state: RsGuiSdkUiState.new()
+        render_cache: RsRenderCache.new()
+        render_atlas: RsAtlasUvs.new()
+        atlas_loaded: false
+        last_render_stats: RsRenderStats.zero()
+        chunk_loads: 0u64
+        chunk_unloads: 0u64
         has_world: false
         world_checked: false
         dirty: false
@@ -420,6 +566,11 @@ priv fn rhk_world_blob_exists() -> bool needs { marrow.Save } {
 
 priv fn rhk_sync_active_screen_cfg(st: RsLiveState) needs { marrow.Save } {
     let sid: u16 = rs_active_screen_id(st)
+    marrow.Save.cfg_set(RS_CFG_ACTIVE_SCREEN, "${sid}")
+}
+
+priv fn rhk_sync_active_screen_cfg_with(st: RsLiveState, ui_st: RsGuiSdkUiState) needs { marrow.Save } {
+    let sid: u16 = rs_gui_sdk_active_screen_id(st, ui_st)
     marrow.Save.cfg_set(RS_CFG_ACTIVE_SCREEN, "${sid}")
 }
 
@@ -503,6 +654,13 @@ priv fn rhk_replace_live_box(move next_state: RsLiveState, has_world: bool, dirt
                     tag: RHK_LIVE_BOX_TAG
                     generation: next_gen
                     state: move next_state
+                    ui_state: RsGuiSdkUiState.new()
+                    render_cache: RsRenderCache.new()
+                    render_atlas: RsAtlasUvs.new()
+                    atlas_loaded: false
+                    last_render_stats: RsRenderStats.zero()
+                    chunk_loads: 0u64
+                    chunk_unloads: 0u64
                     has_world: has_world
                     world_checked: true
                     dirty: dirty
@@ -518,6 +676,13 @@ priv fn rhk_replace_live_box(move next_state: RsLiveState, has_world: bool, dirt
         tag: RHK_LIVE_BOX_TAG
         generation: 1u64
         state: move next_state
+        ui_state: RsGuiSdkUiState.new()
+        render_cache: RsRenderCache.new()
+        render_atlas: RsAtlasUvs.new()
+        atlas_loaded: false
+        last_render_stats: RsRenderStats.zero()
+        chunk_loads: 0u64
+        chunk_unloads: 0u64
         has_world: has_world
         world_checked: true
         dirty: dirty
@@ -728,9 +893,21 @@ pub fn rs_hooks_client_tick(mut st: RsLiveState) -> u32 needs { marrow.Core, mar
     applied
 }
 
-/// Renders the currently open Refined Storage screen (all 20/20 screens) onto `marrow.UiV2`.
+/// Renders the currently open Refined Storage screen onto `marrow.UiV2` via `gui_sdk`.
 pub fn rs_hooks_hud_2d(mut st: RsLiveState) -> RsActiveSdkRenderResult needs { marrow.UiV2 } {
-    render_active_rs_screen_sdk(mut st)
+    let ui_st: RsGuiSdkUiState = RsGuiSdkUiState.new()
+    rs_gui_sdk_frame(mut st, mut ui_st)
+}
+
+/// Submits camera-relative instanced 3D Refined Storage node meshes onto `marrow.GpuV2`
+/// via `rs_submit_world_render` using `cache` and `atlas`.
+pub fn rs_hooks_world_render_instanced(
+    mut cache: RsRenderCache,
+    st: RsLiveState,
+    atlas: RsAtlasUvs,
+    cam: RsRenderCamera,
+) -> RsRenderStats needs { marrow.GpuV2 } {
+    rs_submit_world_render(mut cache, st.world, st.phase2, atlas, cam)
 }
 
 /// Places a Refined Storage block identified by canonical `xxh64` `block_hash` at `(dim, x, y, z)`,
@@ -1026,8 +1203,9 @@ pub fn on_server_tick() -> u64 needs { marrow.Core, marrow.Net, marrow.Save } {
 }
 
 /// Canonical 0-argument SDK v2 entrypoint for `HOOK_HUD_2D`.
-/// Renders the active Refined Storage screen via `render_active_rs_screen_sdk` when
-/// `RS_CFG_ACTIVE_SCREEN` is non-zero. Returns `true` if a screen was rendered.
+/// Renders the active Refined Storage screen via `gui_sdk` and applies any emitted
+/// `RsGuiSdkAction` directly to the cached `RsLiveState` inside `RhkLiveBox`.
+/// Returns `true` if a screen was rendered.
 pub fn on_hud_2d() -> bool needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.Save } {
     let _tick: u64 = marrow.Core.tick()
     let _mods: u8 = marrow.Input.mods_mask()
@@ -1042,14 +1220,14 @@ pub fn on_hud_2d() -> bool needs { marrow.Core, marrow.UiV2, marrow.Input, marro
             let box_val: RhkLiveBox = move slot
             defer rhk_release_live_box(handle, persisted, move box_val)
             rhk_ensure_world_hydrated(mut box_val)
-            if !box_val.has_world {
+            if !box_val.has_world && box_val.ui_state.overlay == RsGuiSdkOverlay.None {
                 return false
             }
-            let res: RsActiveSdkRenderResult = rs_hooks_hud_2d(mut box_val.state)
+            let res: RsActiveSdkRenderResult = rs_gui_sdk_frame(mut box_val.state, mut box_val.ui_state)
             if res.changed || res.applied_clicks > 0u32 {
                 box_val.dirty = true
                 marrow.Save.mark_dirty()
-                rhk_sync_active_screen_cfg(box_val.state)
+                rhk_sync_active_screen_cfg_with(box_val.state, box_val.ui_state)
             }
             res.rendered
         }
@@ -1175,9 +1353,17 @@ pub fn on_block_break() -> bool needs { marrow.Core, marrow.WorldWrite, marrow.S
             rhk_ensure_world_hydrated(mut box_val)
             let res: RsBlockBreakResult = rs_hooks_block_break(mut box_val.state, ev.dim, ev.x, ev.y, ev.z)
             if res.broken {
+                if box_val.ui_state.overlay == RsGuiSdkOverlay.ItemStorageBlock
+                    || box_val.ui_state.overlay == RsGuiSdkOverlay.FluidStorageBlock
+                {
+                    let sb_nu: u64 = box_val.ui_state.storage_block_node_id.to_u64()
+                    if sb_nu >= box_val.state.world.nodes.alive.len() || !box_val.state.world.nodes.alive[sb_nu] {
+                        box_val.ui_state.overlay = RsGuiSdkOverlay.None
+                    }
+                }
                 box_val.has_world = true
                 box_val.dirty = true
-                rhk_sync_active_screen_cfg(box_val.state)
+                rhk_sync_active_screen_cfg_with(box_val.state, box_val.ui_state)
             }
             res.broken
         }
@@ -1215,10 +1401,32 @@ pub fn on_block_interact() -> bool needs { marrow.Core, marrow.WorldWrite, marro
                 ev.pz,
             )
             if opened.is_some() {
+                box_val.ui_state.overlay = RsGuiSdkOverlay.None
                 box_val.dirty = true
                 marrow.Save.mark_dirty()
-                rhk_sync_active_screen_cfg(box_val.state)
+                rhk_sync_active_screen_cfg_with(box_val.state, box_val.ui_state)
                 return true
+            }
+            // Storage blocks (10 item/fluid tiers) open via `gui_sdk` overlay when within reach.
+            if ev.player_dim == ev.dim {
+                if RsNodePool.find_at(box_val.state.world.nodes, ev.dim, ev.x, ev.y, ev.z) is .Some(nid) {
+                    let nu: u64 = nid.to_u64()
+                    if box_val.state.world.nodes.kinds[nu] == RsNodeKind.StorageBlock {
+                        let dx: f64 = (ev.x.to_f64() + 0.5f64) - ev.px
+                        let dy: f64 = (ev.y.to_f64() + 0.5f64) - ev.py
+                        let dz: f64 = (ev.z.to_f64() + 0.5f64) - ev.pz
+                        if (dx * dx + dy * dy + dz * dz) <= 64.0f64 {
+                            let bid: u32 = box_val.state.world.nodes.base_ids[nu]
+                            RsGuiSdkUiState.open_storage_block(mut box_val.ui_state, nid, bid, 0i64)
+                            let sid: u16 = rs_gui_sdk_active_screen_id(box_val.state, box_val.ui_state)
+                            let _: bool = marrow.WorldWrite.open_screen(pid.to_u32(), sid, ev.dim, ev.x, ev.y, ev.z)
+                            box_val.dirty = true
+                            marrow.Save.mark_dirty()
+                            rhk_sync_active_screen_cfg_with(box_val.state, box_val.ui_state)
+                            return true
+                        }
+                    }
+                }
             }
             false
         }
@@ -1300,13 +1508,214 @@ pub fn on_item_action() -> u16 needs { marrow.Core, marrow.WorldWrite, marrow.Sa
             rhk_ensure_world_hydrated(mut box_val)
             let res: RsHookItemActionResult = rs_hooks_item_action(mut box_val.state, mut frame[0u64..used])
             if res.handled {
+                if res.opened_screen_id != 0u32 {
+                    box_val.ui_state.overlay = RsGuiSdkOverlay.None
+                }
                 let _: bool = marrow.Save.save_blob(RS_SAVE_KEY_ITEM_ACTION, frame[0u64..used])
                 box_val.has_world = true
                 box_val.dirty = true
                 marrow.Save.mark_dirty()
-                rhk_sync_active_screen_cfg(box_val.state)
+                rhk_sync_active_screen_cfg_with(box_val.state, box_val.ui_state)
             }
             res.action_res
         }
+    }
+}
+
+priv fn rhk_read_staged_chunk_event(expected_op: u32) -> Option<RsChunkEvent> needs { marrow.Save } {
+    let raw: [u8; 20] = [0u8; 20]
+    if marrow.Save.load_blob(RS_SAVE_KEY_CHUNK_EVENT, mut raw) < RS_CHUNK_EVENT_BYTES.to_i64() {
+        return .None
+    }
+    let .Some(ev) = rs_decode_chunk_event(raw) else {
+        return .None
+    }
+    if ev.op != expected_op {
+        return .None
+    }
+    .Some(ev)
+}
+
+priv fn rhk_invalidate_chunk_render_cache(mut cache: RsRenderCache, pool: RsNodePool, dim: i32, cx: i32, cz: i32) {
+    let i: u64 = 0u64
+    while i < pool.alive.len() {
+        if pool.alive[i] && pool.dim[i] == dim {
+            if rhk_chunk_coord(pool.x[i]) == cx && rhk_chunk_coord(pool.z[i]) == cz {
+                let _: bool = RsRenderCache.invalidate_node(mut cache, i.to_u32())
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Canonical 0-argument entrypoint for `HOOK_CHUNK_LOAD`.
+/// Reads the staged 20-byte `RsChunkEvent` and invalidates stale render-cache entries in that chunk.
+pub fn on_chunk_load() -> bool needs { marrow.Core, marrow.WorldRead, marrow.Save } {
+    let _tick: u64 = marrow.Core.tick()
+    let .Some(ev) = rhk_read_staged_chunk_event(RS_CHUNK_OP_LOAD) else {
+        return false
+    }
+    let _loaded: bool = marrow.WorldRead.is_loaded(ev.dim, ev.cx, ev.cz)
+    match rhk_acquire_live_box() {
+        .Busy => false,
+        .Missing => false,
+        .Ready { handle, persisted, slot } => {
+            let box_val: RhkLiveBox = move slot
+            defer rhk_release_live_box(handle, persisted, move box_val)
+            rhk_ensure_world_hydrated(mut box_val)
+            box_val.chunk_loads += 1u64
+            rhk_invalidate_chunk_render_cache(mut box_val.render_cache, box_val.state.world.nodes, ev.dim, ev.cx, ev.cz)
+            true
+        }
+    }
+}
+
+/// Canonical 0-argument entrypoint for `HOOK_CHUNK_UNLOAD`.
+/// Reads the staged 20-byte `RsChunkEvent` and drops cached render entries for that chunk.
+pub fn on_chunk_unload() -> bool needs { marrow.Core, marrow.WorldRead, marrow.Save } {
+    let _tick: u64 = marrow.Core.tick()
+    let .Some(ev) = rhk_read_staged_chunk_event(RS_CHUNK_OP_UNLOAD) else {
+        return false
+    }
+    let _loaded: bool = marrow.WorldRead.is_loaded(ev.dim, ev.cx, ev.cz)
+    match rhk_acquire_live_box() {
+        .Busy => false,
+        .Missing => false,
+        .Ready { handle, persisted, slot } => {
+            let box_val: RhkLiveBox = move slot
+            defer rhk_release_live_box(handle, persisted, move box_val)
+            rhk_ensure_world_hydrated(mut box_val)
+            box_val.chunk_unloads += 1u64
+            rhk_invalidate_chunk_render_cache(mut box_val.render_cache, box_val.state.world.nodes, ev.dim, ev.cx, ev.cz)
+            true
+        }
+    }
+}
+
+priv fn rhk_ensure_render_atlas(mut box_val: RhkLiveBox) needs { marrow.Assets } {
+    if box_val.atlas_loaded {
+        return
+    }
+    let path_hash: u64 = marrow.channel_hash(RS_ATLAS_MANIFEST_PATH)
+    let buf: Vec<u8> = Vec.filled<u8>(RHK_ATLAS_INITIAL_BUF, 0u8)
+    let total: i64 = marrow.Assets.read_asset(path_hash, mut buf.view_of_mut())
+    if total <= 0i64 || total.to_u64() > RHK_ATLAS_MAX_BYTES {
+        return
+    }
+    let need: u64 = total.to_u64()
+    if need > buf.len() {
+        let big: Vec<u8> = Vec.filled<u8>(need, 0u8)
+        let got: i64 = marrow.Assets.read_asset(path_hash, mut big.view_of_mut())
+        if got != total {
+            return
+        }
+        buf = move big
+    }
+    if RsAtlasUvs.from_manifest_json(buf.view_of()[0u64..need]) is .Some(parsed) {
+        box_val.render_atlas = move parsed
+        box_val.atlas_loaded = true
+    }
+}
+
+/// Canonical 0-argument entrypoint for `HOOK_WORLD_RENDER_INSTANCED`.
+/// Lazily parses `marrow/atlas_manifest.json` via `marrow.Assets`, reads the staged
+/// `RsRenderCamera` (falling back to the cached local player pose), and submits cached
+/// instanced 3D node meshes through `rs_submit_world_render` onto `marrow.GpuV2`.
+/// Returns the number of submitted `marrow.MeshInstance` records.
+pub fn on_world_render_instanced() -> u32 needs { marrow.Core, marrow.GpuV2, marrow.WorldRead, marrow.Assets, marrow.Save } {
+    let _tick: u64 = marrow.Core.tick()
+    match rhk_acquire_live_box() {
+        .Busy => 0u32,
+        .Missing => 0u32,
+        .Ready { handle, persisted, slot } => {
+            let box_val: RhkLiveBox = move slot
+            defer rhk_release_live_box(handle, persisted, move box_val)
+            rhk_ensure_world_hydrated(mut box_val)
+            if !box_val.has_world || box_val.state.world.nodes.alive.len() == 0u64 {
+                box_val.last_render_stats = RsRenderStats.zero()
+                return 0u32
+            }
+            rhk_ensure_render_atlas(mut box_val)
+            let cam_raw: [u8; 40] = [0u8; 40]
+            let cam: RsRenderCamera = if marrow.Save.load_blob(RS_SAVE_KEY_RENDER_CAM, mut cam_raw) >= RS_RENDER_CAM_BYTES.to_i64() {
+                match rs_decode_render_camera(cam_raw) {
+                    .Some(c) => c,
+                    .None => RsRenderCamera.new(
+                        box_val.state.local_player_dim,
+                        box_val.state.local_player_x,
+                        box_val.state.local_player_y,
+                        box_val.state.local_player_z,
+                        RS_RENDER_DEFAULT_MAX_DIST,
+                    ),
+                }
+            } else {
+                RsRenderCamera.new(
+                    box_val.state.local_player_dim,
+                    box_val.state.local_player_x,
+                    box_val.state.local_player_y,
+                    box_val.state.local_player_z,
+                    RS_RENDER_DEFAULT_MAX_DIST,
+                )
+            }
+            let _cam_loaded: bool = marrow.WorldRead.is_loaded(
+                cam.dim,
+                rhk_chunk_coord(cam.x.to_i32()),
+                rhk_chunk_coord(cam.z.to_i32()),
+            )
+            let stats: RsRenderStats = rs_submit_world_render(
+                mut box_val.render_cache,
+                box_val.state.world,
+                box_val.state.phase2,
+                box_val.render_atlas,
+                cam,
+            )
+            box_val.last_render_stats = stats
+            stats.submitted_instances
+        }
+    }
+}
+
+/// Opens a `gui_sdk` overlay screen inside the active `RhkLiveBox` and synchronizes
+/// `RS_CFG_ACTIVE_SCREEN`. Returns `true` if applied.
+pub fn rs_hooks_open_overlay(overlay: RsGuiSdkOverlay) -> bool needs { marrow.Save } {
+    match rhk_acquire_live_box() {
+        .Busy => false,
+        .Missing => false,
+        .Ready { handle, persisted, slot } => {
+            let box_val: RhkLiveBox = move slot
+            defer rhk_release_live_box(handle, persisted, move box_val)
+            rhk_ensure_world_hydrated(mut box_val)
+            box_val.ui_state.overlay = overlay
+            rhk_sync_active_screen_cfg_with(box_val.state, box_val.ui_state)
+            true
+        }
+    }
+}
+
+/// Returns the `RsRenderStats` captured by the most recent `on_world_render_instanced` call.
+pub fn rs_hooks_last_render_stats() -> RsRenderStats needs { marrow.Save } {
+    match rhk_try_claim_existing() {
+        .Ready { handle, persisted, slot } => {
+            let box_val: RhkLiveBox = move slot
+            let stats: RsRenderStats = box_val.last_render_stats
+            rhk_release_live_box(handle, persisted, move box_val)
+            stats
+        }
+        .Busy => RsRenderStats.zero(),
+        .Missing => RsRenderStats.zero(),
+    }
+}
+
+/// Returns the monotonic `RsRenderCache.frame_seq` from the active `RhkLiveBox` (`0` when absent).
+pub fn rs_hooks_render_cache_frame_seq() -> u64 needs { marrow.Save } {
+    match rhk_try_claim_existing() {
+        .Ready { handle, persisted, slot } => {
+            let box_val: RhkLiveBox = move slot
+            let seq: u64 = box_val.render_cache.frame_seq
+            rhk_release_live_box(handle, persisted, move box_val)
+            seq
+        }
+        .Busy => 0u64,
+        .Missing => 0u64,
     }
 }
