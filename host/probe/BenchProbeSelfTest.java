@@ -2,6 +2,7 @@ package com.marrow.probe;
 
 import java.io.*;
 import java.lang.classfile.*;
+import java.lang.classfile.instruction.ConstantInstruction;
 import java.lang.classfile.instruction.InvokeDynamicInstruction;
 import java.lang.classfile.instruction.NewMultiArrayInstruction;
 import java.lang.classfile.instruction.NewObjectInstruction;
@@ -38,10 +39,13 @@ public final class BenchProbeSelfTest {
             testWorldWaitAndViewport(tmp);
             testEarlyDisplayThreadIgnored(tmp);
             testHideHudAndHand(tmp);
+            testCameraTimeRdParsingAndOverrides(tmp);
+            testFabricIntermediaryHook(tmp);
             testSyntheticClassfilePatchAndVerify();
             testPngEncoderRoundTrip();
             testJsonEscape();
             testGlInfoAndVerifyPngEndToEnd(tmp);
+            testMissingCompanionJarSkip(tmp);
             testRealPrismClasses();
             System.out.println("[BenchProbeSelfTest] ALL " + passed + " CHECKS PASSED");
         } finally {
@@ -76,6 +80,7 @@ public final class BenchProbeSelfTest {
                 var errs = ClassFile.of().verify(bytes);
                 check(errs.isEmpty(), je.getName() + " verifies cleanly: " + errs);
                 if (je.getName().endsWith("BenchProbeAgent$Hook.class")) {
+                    Set<Integer> captureConsts = new HashSet<>();
                     for (MethodModel mm : cm.methods()) {
                         String mn = mm.methodName().stringValue();
                         if (mn.equals("recordFrame") || mn.equals("onGlfw") || mn.equals("onSdl") || mn.equals("onDisplay")) {
@@ -89,8 +94,20 @@ public final class BenchProbeSelfTest {
                                     check(!alloc, "hot method " + mn + " must not allocate: " + ce);
                                 }
                             });
+                        } else if (mn.equals("captureVerifyPng")) {
+                            mm.code().ifPresent(code -> {
+                                for (CodeElement ce : code) {
+                                    if (ce instanceof ConstantInstruction ci && ci.constantValue() instanceof Integer iv) {
+                                        captureConsts.add(iv);
+                                    }
+                                }
+                            });
                         }
                     }
+                    check(captureConsts.contains(0x8CAA), "captureVerifyPng references GL_READ_FRAMEBUFFER_BINDING (0x8CAA)");
+                    check(captureConsts.contains(0x8CA8), "captureVerifyPng references GL_READ_FRAMEBUFFER (0x8CA8)");
+                    check(captureConsts.contains(0x88ED), "captureVerifyPng references GL_PIXEL_PACK_BUFFER_BINDING (0x88ED)");
+                    check(captureConsts.contains(0x88EB), "captureVerifyPng references GL_PIXEL_PACK_BUFFER (0x88EB)");
                 }
             }
             check(classes == 2, "expected exactly 2 classes in bench-probe.jar, got " + classes);
@@ -103,8 +120,16 @@ public final class BenchProbeSelfTest {
         check(BenchProbeAgent.patchStatic(new byte[64], "f", "()V", "onDisplay") == null, "bad magic");
         check(BenchProbeAgent.transformClass("java/lang/String", new byte[64]) == null, "unrelated class ignored");
         check(BenchProbeAgent.transformClass("net/minecraft/client/Minecraft", new byte[64]) == null, "Minecraft bytecode untouched");
+        check(BenchProbeAgent.transformClass("net/minecraft/class_310", new byte[64]) == null, "Fabric Intermediary class_310 bytecode untouched");
         check(BenchProbeAgent.transformClass("fgo", new byte[64]) == null, "1.21.1 fgo bytecode untouched");
         check(BenchProbeAgent.transformClass("bao", new byte[64]) == null, "1.7.10 bao bytecode untouched");
+        check(BenchProbeAgent.isMinecraftClass("net/minecraft/client/Minecraft"), "recognizes Mojang Minecraft");
+        check(BenchProbeAgent.isMinecraftClass("net/minecraft/class_310"), "recognizes Fabric Intermediary class_310");
+        check(BenchProbeAgent.isMinecraftClass("fgo"), "recognizes 1.21.1 obf fgo");
+        check(BenchProbeAgent.isMinecraftClass("bao"), "recognizes 1.7.10 obf bao");
+        check(!BenchProbeAgent.isMinecraftClass("net/minecraft/class_311"), "rejects unrelated intermediary class");
+        check(!BenchProbeAgent.isMinecraftClass("java/lang/String"), "rejects java.lang.String");
+        check(!BenchProbeAgent.isMinecraftClass(null) && !BenchProbeAgent.isMinecraftClass(""), "rejects null/empty");
     }
 
     private static void testZeroAllocHotPath() {
@@ -570,6 +595,424 @@ public final class BenchProbeSelfTest {
         }
     }
 
+    public static final class FakeOption<T> {
+        private T value;
+        public int setCalls;
+        public FakeOption(T initial) { this.value = initial; }
+        public T get() { return value; }
+        public void set(T v) { setCalls++; this.value = v; }
+    }
+
+    public static final class FakeOptionsWithRd {
+        public boolean hideGui;
+        private final FakeOption<Integer> rd;
+        public FakeOptionsWithRd(int initialRd) { this.rd = new FakeOption<>(initialRd); }
+        public FakeOption<Integer> renderDistance() { return rd; }
+    }
+
+    public static final class FakeLevelWithTime {
+        public long dayTime = -1L;
+        public int setCalls;
+        public void setDayTime(long t) { setCalls++; dayTime = t; }
+    }
+
+    public static final class FakePlayer {
+        public double x, y, z;
+        public float yaw, pitch, headYaw;
+        public int snapCalls, headCalls;
+        public void absSnapTo(double x, double y, double z, float yaw, float pitch) {
+            snapCalls++; this.x = x; this.y = y; this.z = z; this.yaw = yaw; this.pitch = pitch;
+        }
+        public void setYHeadRot(float y) { headCalls++; this.headYaw = y; }
+    }
+
+    public static final class FakeMcFull {
+        public static FakeMcFull INST;
+        public FakeLevelWithTime level;
+        public FakePlayer player;
+        public Object screen;
+        private Object overlay;
+        private Thread gameThread;
+        public FakeOptionsWithRd options;
+        public static FakeMcFull getInstance() { return INST; }
+    }
+
+    private static String captureStderr(Runnable task) {
+        PrintStream orig = System.err;
+        ByteArrayOutputStream cap = new ByteArrayOutputStream();
+        System.setErr(new PrintStream(cap, true, StandardCharsets.UTF_8));
+        try {
+            task.run();
+        } finally {
+            System.setErr(orig);
+        }
+        return cap.toString(StandardCharsets.UTF_8);
+    }
+
+    private static void testCameraTimeRdParsingAndOverrides(Path tmp) throws Throwable {
+        clearProbeProps();
+        try {
+            // 1. Direct parser checks: unset values produce null/-1 with zero stderr warnings
+            String unsetErr = captureStderr(() -> {
+                check(BenchProbeAgent.Hook.parseCamera(null) == null, "parseCamera(null)");
+                check(BenchProbeAgent.Hook.parseCamera("") == null, "parseCamera(empty)");
+                check(BenchProbeAgent.Hook.parseCamera("   ") == null, "parseCamera(blank)");
+                check(BenchProbeAgent.Hook.parseTime(null) == -1L, "parseTime(null)");
+                check(BenchProbeAgent.Hook.parseTime("") == -1L, "parseTime(empty)");
+                check(BenchProbeAgent.Hook.parseTime("  ") == -1L, "parseTime(blank)");
+                check(BenchProbeAgent.Hook.parseRd(null) == -1, "parseRd(null)");
+                check(BenchProbeAgent.Hook.parseRd("") == -1, "parseRd(empty)");
+                check(BenchProbeAgent.Hook.parseRd("\t") == -1, "parseRd(blank)");
+            });
+            check(unsetErr.isEmpty(), "unset camera/time/rd must not warn, got: " + unsetErr);
+
+            // 2. Valid camera, time, rd values
+            String validErr = captureStderr(() -> {
+                double[] c1 = BenchProbeAgent.Hook.parseCamera("16.5,84.0,-95.5,-88.0,5.0");
+                check(c1 != null && c1.length == 5 && c1[0] == 16.5 && c1[1] == 84.0 && c1[2] == -95.5 && c1[3] == -88.0 && c1[4] == 5.0,
+                    "parseCamera default protocol value");
+                double[] c2 = BenchProbeAgent.Hook.parseCamera(" -0.0 , 0 , 12.25 , 360 , -90 ");
+                check(c2 != null && Double.doubleToRawLongBits(c2[0]) == 0L && c2[2] == 12.25 && c2[3] == 360.0 && c2[4] == -90.0,
+                    "parseCamera trims whitespace and normalizes -0.0");
+                double[] c3 = BenchProbeAgent.Hook.parseCamera("-30000000,4096,30000000,-360,90");
+                check(c3 != null && c3[0] == -30000000.0 && c3[1] == 4096.0, "parseCamera accepts world bounds");
+                check(BenchProbeAgent.Hook.parseTime("0") == 0L, "parseTime(0)");
+                check(BenchProbeAgent.Hook.parseTime("4500") == 4500L, "parseTime(4500)");
+                check(BenchProbeAgent.Hook.parseTime(" 24000 ") == 24000L, "parseTime(24000)");
+                check(BenchProbeAgent.Hook.parseTime("4294967295") == 4294967295L, "parseTime(u32 max)");
+                check(BenchProbeAgent.Hook.parseRd("2") == 2, "parseRd(2)");
+                check(BenchProbeAgent.Hook.parseRd(" 12 ") == 12, "parseRd(12)");
+                check(BenchProbeAgent.Hook.parseRd("32") == 32, "parseRd(32)");
+                check(BenchProbeAgent.Hook.parseRd("64") == 64, "parseRd(64)");
+            });
+            check(validErr.isEmpty(), "valid camera/time/rd must not warn, got: " + validErr);
+
+            // 3. Invalid camera, time, rd values all rejected with stderr notice
+            for (String bad : new String[] {
+                "1,2,3,4", "1,2,3,4,5,6", "1,2,3,4,5,", "1,,3,4,5", "abc,0,0,0,0",
+                "NaN,0,0,0,0", "0,Infinity,0,0,0", "0,-Infinity,0,0,0", "0x1.0p0,0,0,0,0", "1.0f,0,0,0,0",
+                "30000001,0,0,0,0", "0,4097,0,0,0", "0,-4097,0,0,0", "0,0,-30000001,0,0",
+                "0,0,0,360.1,0", "0,0,0,-361,0", "0,0,0,0,90.1", "0,0,0,0,-91"
+            }) {
+                String err = captureStderr(() -> check(BenchProbeAgent.Hook.parseCamera(bad) == null, "reject bad camera: " + bad));
+                check(err.contains("[BenchProbe]"), "bad camera logs stderr notice for " + bad + ": " + err);
+            }
+            for (String bad : new String[] { "-1", "4294967296", "4500.5", "NaN", "Infinity", "noon", "99999999999999999999" }) {
+                String err = captureStderr(() -> check(BenchProbeAgent.Hook.parseTime(bad) == -1L, "reject bad time: " + bad));
+                check(err.contains("[BenchProbe]"), "bad time logs stderr notice for " + bad + ": " + err);
+            }
+            for (String bad : new String[] { "-4", "0", "1", "65", "12.5", "NaN", "far", "999999999999" }) {
+                String err = captureStderr(() -> check(BenchProbeAgent.Hook.parseRd(bad) == -1, "reject bad rd: " + bad));
+                check(err.contains("[BenchProbe]"), "bad rd logs stderr notice for " + bad + ": " + err);
+            }
+
+            // 4. End-to-end: unset properties record null/false in trial.json
+            Path outUnset = tmp.resolve("ovr-unset.json");
+            System.setProperty("bench.probe.warmup", "0");
+            System.setProperty("bench.probe.frames", "2");
+            System.setProperty("bench.probe.out", outUnset.toString());
+            System.setProperty("bench.probe.quit", "false");
+            BenchProbeAgent.Hook.setMc(null, null);
+            BenchProbeAgent.Hook.init();
+            for (int i = 0; i < 3; i++) BenchProbeAgent.Hook.onGlfw(0L);
+            String ju = Files.readString(outUnset, StandardCharsets.UTF_8);
+            check(ju.contains("\"camera\":null") && ju.contains("\"world_time_ticks\":null") && ju.contains("\"render_distance\":null"),
+                "unset overrides are null in trial.json: " + ju);
+            check(ju.contains("\"camera_applied\":false") && ju.contains("\"time_applied\":false") && ju.contains("\"render_distance_applied\":false"),
+                "unset override applied flags are false: " + ju);
+
+            // 5. End-to-end: malformed properties warn on stderr and record null/false without failing trial
+            Path outBad = tmp.resolve("ovr-bad.json");
+            System.setProperty("bench.probe.camera", "NaN,84,-95,-88,5");
+            System.setProperty("bench.probe.time", "-50");
+            System.setProperty("bench.probe.rd", "128");
+            System.setProperty("bench.probe.out", outBad.toString());
+            String badErr = captureStderr(() -> {
+                BenchProbeAgent.Hook.init();
+                for (int i = 0; i < 3; i++) BenchProbeAgent.Hook.onGlfw(0L);
+            });
+            check(badErr.contains("bench.probe.camera") && badErr.contains("bench.probe.time") && badErr.contains("bench.probe.rd"),
+                "malformed props emit warnings: " + badErr);
+            String jb = Files.readString(outBad, StandardCharsets.UTF_8);
+            check(jb.contains("\"camera\":null") && jb.contains("\"world_time_ticks\":null") && jb.contains("\"render_distance\":null"),
+                "malformed overrides become null in trial.json: " + jb);
+
+            // 6. End-to-end: valid properties with FakeMcFull apply camera/time/rd and record metadata
+            runOnNamedThread("Render thread", () -> {
+                try {
+                    Path outOk = tmp.resolve("ovr-ok.json");
+                    FakeMcFull mc = new FakeMcFull();
+                    mc.gameThread = Thread.currentThread();
+                    mc.level = new FakeLevelWithTime();
+                    mc.player = new FakePlayer();
+                    mc.options = new FakeOptionsWithRd(8);
+                    FakeMcFull.INST = mc;
+                    System.setProperty("bench.probe.world", "blood_bench");
+                    System.setProperty("bench.probe.settle", "1");
+                    System.setProperty("bench.probe.warmup", "0");
+                    System.setProperty("bench.probe.frames", "2");
+                    System.setProperty("bench.probe.camera", "16.5,84.0,-95.5,-88.0,5.0");
+                    System.setProperty("bench.probe.time", "4500");
+                    System.setProperty("bench.probe.rd", "12");
+                    System.setProperty("bench.probe.out", outOk.toString());
+                    BenchProbeAgent.Hook.init();
+                    BenchProbeAgent.Hook.setMc(FakeMcFull.class.getName(), FakeMcFull.class.getClassLoader());
+                    for (int i = 0; i < 3; i++) BenchProbeAgent.Hook.onGlfw(0L);
+                    check(mc.player.snapCalls == 1 && mc.player.x == 16.5 && mc.player.y == 84.0 && mc.player.z == -95.5
+                        && mc.player.yaw == -88.0f && mc.player.pitch == 5.0f, "camera applied to player");
+                    check(mc.player.headCalls == 1 && mc.player.headYaw == -88.0f, "head yaw synced with camera");
+                    check(mc.level.setCalls == 1 && mc.level.dayTime == 4500L, "world time applied to level");
+                    check(mc.options.renderDistance().setCalls == 1 && mc.options.renderDistance().get().intValue() == 12,
+                        "render distance updated from 8 to 12");
+                    String jo = Files.readString(outOk, StandardCharsets.UTF_8);
+                    check(jo.contains("\"camera\":[16.5,84.0,-95.5,-88.0,5.0]"), "camera metadata written: " + jo);
+                    check(jo.contains("\"world_time_ticks\":4500"), "world_time_ticks written: " + jo);
+                    check(jo.contains("\"render_distance\":12"), "render_distance written: " + jo);
+                    check(jo.contains("\"camera_applied\":true") && jo.contains("\"time_applied\":true") && jo.contains("\"render_distance_applied\":true"),
+                        "override applied flags true: " + jo);
+
+                    // 7. When renderDistance already matches 12, OptionInstance.set is skipped while render_distance_applied stays true
+                    Path outSame = tmp.resolve("ovr-same-rd.json");
+                    mc.options.renderDistance().setCalls = 0;
+                    System.setProperty("bench.probe.out", outSame.toString());
+                    BenchProbeAgent.Hook.init();
+                    BenchProbeAgent.Hook.setMc(FakeMcFull.class.getName(), FakeMcFull.class.getClassLoader());
+                    for (int i = 0; i < 3; i++) BenchProbeAgent.Hook.onGlfw(0L);
+                    check(mc.options.renderDistance().setCalls == 0, "matching renderDistance skips redundant set()");
+                    String js = Files.readString(outSame, StandardCharsets.UTF_8);
+                    check(js.contains("\"render_distance_applied\":true"), "matching renderDistance reports applied=true: " + js);
+
+                    // 8. When MC hooks are absent, metadata is still recorded and applied flags stay false
+                    Path outNoHook = tmp.resolve("ovr-nohook.json");
+                    FakeMc bare = new FakeMc();
+                    bare.level = new Object();
+                    FakeMc.INST = bare;
+                    System.setProperty("bench.probe.out", outNoHook.toString());
+                    BenchProbeAgent.Hook.init();
+                    BenchProbeAgent.Hook.setMc(FakeMc.class.getName(), FakeMc.class.getClassLoader());
+                    for (int i = 0; i < 3; i++) BenchProbeAgent.Hook.onGlfw(0L);
+                    String jn = Files.readString(outNoHook, StandardCharsets.UTF_8);
+                    check(jn.contains("\"camera\":[16.5,84.0,-95.5,-88.0,5.0]") && jn.contains("\"world_time_ticks\":4500") && jn.contains("\"render_distance\":12"),
+                        "metadata kept when hooks absent: " + jn);
+                    check(jn.contains("\"camera_applied\":false") && jn.contains("\"time_applied\":false") && jn.contains("\"render_distance_applied\":false"),
+                        "applied flags false when hooks absent: " + jn);
+                } catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                }
+            });
+        } finally {
+            BenchProbeAgent.Hook.setMc(null, null);
+            FakeMcFull.INST = null;
+            FakeMc.INST = null;
+            clearProbeProps();
+        }
+    }
+
+    private static Path compileSources(Path srcRoot, Path clsDir, Map<String, String> relToCode) throws Exception {
+        Files.createDirectories(clsDir);
+        List<String> files = new ArrayList<>();
+        for (Map.Entry<String, String> e : relToCode.entrySet()) {
+            Path p = srcRoot.resolve(e.getKey());
+            Files.createDirectories(p.getParent());
+            Files.writeString(p, e.getValue(), StandardCharsets.UTF_8);
+            files.add(p.toString());
+        }
+        JavaCompiler jc = ToolProvider.getSystemJavaCompiler();
+        check(jc != null, "System JavaCompiler available");
+        List<String> args = new ArrayList<>(List.of("--release", "8", "-Xlint:-options", "-d", clsDir.toString()));
+        args.addAll(files);
+        int rc = jc.run(null, null, null, args.toArray(new String[0]));
+        check(rc == 0, "compiled synthetic sources into " + clsDir);
+        return clsDir;
+    }
+
+    private static void testFabricIntermediaryHook(Path tmp) throws Throwable {
+        clearProbeProps();
+        Path fabCls = compileSources(tmp.resolve("fab-src"), tmp.resolve("fab-cls"), Map.of(
+            "net/minecraft/class_4071.java", "package net.minecraft; public final class class_4071 {}",
+            "net/minecraft/class_437.java", "package net.minecraft; public final class class_437 {}",
+            "net/minecraft/class_638.java", """
+                package net.minecraft;
+                public final class class_638 {
+                    public long gameTime = -1L;
+                    public long dayTime = -1L;
+                    public void method_29089(long t) { gameTime = t; }
+                    public void method_99435(long t) { dayTime = t; }
+                }
+                """,
+            "net/minecraft/class_7172.java", """
+                package net.minecraft;
+                public final class class_7172<T> {
+                    private T val;
+                    public int setCalls;
+                    public class_7172(T v) { val = v; }
+                    public T method_41753() { return val; }
+                    public void method_41748(T v) { setCalls++; val = v; }
+                }
+                """,
+            "net/minecraft/class_315.java", """
+                package net.minecraft;
+                public final class class_315 {
+                    public boolean field_1842;
+                    public final class_7172<Integer> vd = new class_7172<Integer>(Integer.valueOf(8));
+                    public class_7172<Integer> method_42503() { return vd; }
+                }
+                """,
+            "net/minecraft/class_757.java", """
+                package net.minecraft;
+                public final class class_757 {
+                    private boolean field_3992 = true;
+                    public boolean isRenderHand() { return field_3992; }
+                }
+                """,
+            "net/minecraft/class_746.java", """
+                package net.minecraft;
+                public final class class_746 {
+                    public double x, y, z;
+                    public float yaw, pitch;
+                    public int moves;
+                    public void method_5641(double x, double y, double z, float yaw, float pitch) {
+                        moves++; this.x = x; this.y = y; this.z = z; this.yaw = yaw; this.pitch = pitch;
+                    }
+                }
+                """,
+            "net/minecraft/class_310.java", """
+                package net.minecraft;
+                public final class class_310 {
+                    public static class_310 INST;
+                    public class_638 field_1687;
+                    public class_437 field_1755;
+                    private class_4071 field_18175;
+                    private Thread field_1696;
+                    public final class_315 field_1690 = new class_315();
+                    public final class_757 field_1773 = new class_757();
+                    public class_746 field_1724;
+                    public static class_310 method_1551() { return INST; }
+                    public void setOverlay(class_4071 o) { field_18175 = o; }
+                    public void setThread(Thread t) { field_1696 = t; }
+                }
+                """
+        ));
+        try (var fabCl = new java.net.URLClassLoader(new java.net.URL[] { fabCls.toUri().toURL() }, null)) {
+            Class<?> cMc = fabCl.loadClass("net.minecraft.class_310");
+            Class<?> cLvl = fabCl.loadClass("net.minecraft.class_638");
+            Class<?> cScr = fabCl.loadClass("net.minecraft.class_437");
+            Class<?> cOv = fabCl.loadClass("net.minecraft.class_4071");
+            Class<?> cPl = fabCl.loadClass("net.minecraft.class_746");
+            Object mc = cMc.getDeclaredConstructor().newInstance();
+            Object ov = cOv.getDeclaredConstructor().newInstance();
+            Object scr = cScr.getDeclaredConstructor().newInstance();
+            Object lvl = cLvl.getDeclaredConstructor().newInstance();
+            Object pl = cPl.getDeclaredConstructor().newInstance();
+            cMc.getField("INST").set(null, mc);
+            cMc.getMethod("setOverlay", cOv).invoke(mc, ov);
+            cMc.getField("field_1755").set(mc, scr);
+
+            Path out = tmp.resolve("fabric-trial.json");
+            System.setProperty("bench.probe.world", "blood_bench");
+            System.setProperty("bench.probe.settle", "2");
+            System.setProperty("bench.probe.warmup", "1");
+            System.setProperty("bench.probe.frames", "2");
+            System.setProperty("bench.probe.hideHud", "true");
+            System.setProperty("bench.probe.hideHand", "true");
+            System.setProperty("bench.probe.camera", "16.5,84.0,-95.5,-88.0,5.0");
+            System.setProperty("bench.probe.time", "4500");
+            System.setProperty("bench.probe.rd", "16");
+            System.setProperty("bench.probe.out", out.toString());
+            System.setProperty("bench.probe.quit", "false");
+
+            runOnNamedThread("Render thread", () -> {
+                try {
+                    cMc.getMethod("setThread", Thread.class).invoke(mc, Thread.currentThread());
+                    BenchProbeAgent.Hook.init();
+                    BenchProbeAgent.Hook.setMc("net.minecraft.class_310", fabCl);
+                    // Active overlay blocks progress
+                    for (int i = 0; i < 4; i++) BenchProbeAgent.Hook.onGlfw(0L);
+                    check(BenchProbeAgent.Hook.state == 0, "Fabric overlay keeps state=0");
+                    // Clear overlay, still on title screen
+                    cMc.getMethod("setOverlay", cOv).invoke(mc, new Object[] { null });
+                    for (int i = 0; i < 4; i++) BenchProbeAgent.Hook.onGlfw(0L);
+                    check(BenchProbeAgent.Hook.state == 0, "Fabric title screen keeps state=0");
+                    // Enter world: 2 settle + 1 warmup + 2 measured = 5 swaps
+                    cMc.getField("field_1687").set(mc, lvl);
+                    cMc.getField("field_1724").set(mc, pl);
+                    cMc.getField("field_1755").set(mc, null);
+                    for (int i = 0; i < 4; i++) {
+                        BenchProbeAgent.Hook.onGlfw(0L);
+                        check(!Files.exists(out), "Fabric trial must not finish early at " + i);
+                    }
+                    BenchProbeAgent.Hook.onGlfw(0L);
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+            });
+            check(Files.isRegularFile(out), "Fabric Intermediary trial.json written");
+            Object opts = cMc.getField("field_1690").get(mc);
+            check(opts.getClass().getField("field_1842").getBoolean(opts), "Fabric field_1842 (hudHidden) set true");
+            Object gr = cMc.getField("field_1773").get(mc);
+            check(!((Boolean) gr.getClass().getMethod("isRenderHand").invoke(gr)).booleanValue(), "Fabric field_3992 (renderHand) set false");
+            Object vd = opts.getClass().getField("vd").get(opts);
+            check(((Integer) vd.getClass().getMethod("method_41753").invoke(vd)).intValue() == 16, "Fabric viewDistance set to 16");
+            check(cLvl.getField("gameTime").getLong(lvl) == -1L, "Fabric method_29089 (setTime) was NOT called");
+            check(cLvl.getField("dayTime").getLong(lvl) == 4500L, "Fabric setTimeOfDay called with 4500");
+            check(cPl.getField("moves").getInt(pl) == 1 && cPl.getField("x").getDouble(pl) == 16.5 && cPl.getField("yaw").getFloat(pl) == -88.0f,
+                "Fabric method_5641 (camera) called on player");
+            String jf = Files.readString(out, StandardCharsets.UTF_8);
+            check(jf.contains("\"hud_hidden\":true") && jf.contains("\"hand_hidden\":true")
+                && jf.contains("\"camera_applied\":true") && jf.contains("\"time_applied\":true")
+                && jf.contains("\"render_distance_applied\":true"),
+                "Fabric trial.json flags all true: " + jf);
+
+            // Structural descriptor fallback when field/method IDs are shifted on class_310
+            Path fabShiftCls = compileSources(tmp.resolve("fab-shift-src"), tmp.resolve("fab-shift-cls"), Map.of(
+                "net/minecraft/class_638.java", "package net.minecraft; public final class class_638 {}",
+                "net/minecraft/class_315.java", "package net.minecraft; public final class class_315 { public boolean field_1842; }",
+                "net/minecraft/class_310.java", """
+                    package net.minecraft;
+                    public final class class_310 {
+                        public static class_310 INST;
+                        public class_638 field_90001;
+                        private Thread field_90002;
+                        public final class_315 field_90003 = new class_315();
+                        public static class_310 method_99999() { return INST; }
+                        public void setThread(Thread t) { field_90002 = t; }
+                    }
+                    """
+            ));
+            try (var shiftCl = new java.net.URLClassLoader(new java.net.URL[] { fabShiftCls.toUri().toURL() }, null)) {
+                Class<?> sMcCls = shiftCl.loadClass("net.minecraft.class_310");
+                Object sMc = sMcCls.getDeclaredConstructor().newInstance();
+                sMcCls.getField("INST").set(null, sMc);
+                sMcCls.getField("field_90001").set(sMc, shiftCl.loadClass("net.minecraft.class_638").getDeclaredConstructor().newInstance());
+                Path outShift = tmp.resolve("fabric-shift.json");
+                clearProbeProps();
+                System.setProperty("bench.probe.world", "blood_bench");
+                System.setProperty("bench.probe.settle", "1");
+                System.setProperty("bench.probe.warmup", "0");
+                System.setProperty("bench.probe.frames", "2");
+                System.setProperty("bench.probe.hideHud", "true");
+                System.setProperty("bench.probe.out", outShift.toString());
+                System.setProperty("bench.probe.quit", "false");
+                runOnNamedThread("Render thread", () -> {
+                    try {
+                        sMcCls.getMethod("setThread", Thread.class).invoke(sMc, Thread.currentThread());
+                        BenchProbeAgent.Hook.init();
+                        BenchProbeAgent.Hook.setMc("net.minecraft.class_310", shiftCl);
+                        for (int i = 0; i < 3; i++) BenchProbeAgent.Hook.onGlfw(0L);
+                    } catch (Exception e) {
+                        throw new RuntimeException(e);
+                    }
+                });
+                check(Files.isRegularFile(outShift), "Fabric structural fallback trial.json written");
+                Object sOpts = sMcCls.getField("field_90003").get(sMc);
+                check(sOpts.getClass().getField("field_1842").getBoolean(sOpts), "Fabric structural fallback hid HUD");
+            }
+        } finally {
+            BenchProbeAgent.Hook.setMc(null, null);
+            clearProbeProps();
+        }
+    }
+
     public static final class SyntheticTarget {
         public static int calls;
         public static boolean swapBool(long w) { calls++; return w != 0L; }
@@ -631,63 +1074,147 @@ public final class BenchProbeSelfTest {
         return Path.of(System.getProperty("java.io.tmpdir", "."), "PrismLauncher");
     }
 
-    private static void testRealPrismClasses() throws Exception {
-        Path libs = prismRoot().resolve("libraries");
-        String lwjgl333 = libs.resolve("org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3.jar").toString();
-        String lwjgl341 = libs.resolve("org/lwjgl/lwjgl/3.4.1-unsafe/lwjgl-3.4.1-unsafe.jar").toString();
-        String lwjgl343 = libs.resolve("org/lwjgl/lwjgl/3.4.3/lwjgl-3.4.3.jar").toString();
-        String[][] cases = {
-            { libs.resolve("org/lwjgl/lwjgl-glfw/3.3.3/lwjgl-glfw-3.3.3.jar").toString(), lwjgl333, "org/lwjgl/glfw/GLFW.class", "org/lwjgl/glfw/GLFW", "glfwSwapBuffers", "(J)V", "onGlfw", "strict" },
-            { libs.resolve("org/lwjgl/lwjgl-glfw/3.4.1/lwjgl-glfw-3.4.1.jar").toString(), lwjgl341, "org/lwjgl/glfw/GLFW.class", "org/lwjgl/glfw/GLFW", "glfwSwapBuffers", "(J)V", "onGlfw", "strict" },
-            { libs.resolve("org/lwjgl/lwjgl-sdl/3.4.3/lwjgl-sdl-3.4.3.jar").toString(), lwjgl343, "org/lwjgl/sdl/SDLVideo.class", "org/lwjgl/sdl/SDLVideo", "SDL_GL_SwapWindow", "(J)Z", "onSdl", "strict" },
-            { libs.resolve("org/lwjgl/lwjgl/lwjgl/2.9.4-nightly-20150209/lwjgl-2.9.4-nightly-20150209.jar").toString(), null, "org/lwjgl/opengl/Display.class", "org/lwjgl/opengl/Display", "swapBuffers", "()V", "onDisplay", "diff" },
-            { libs.resolve("com/mojang/minecraft/1.21.1/minecraft-1.21.1-client.jar").toString(), lwjgl341, "com/mojang/blaze3d/systems/RenderSystem.class", null, "flipFrame", "(J)V", "onGlfw", "diff" },
-            { libs.resolve("com/mojang/minecraft/26.1.2/minecraft-26.1.2-client.jar").toString(), lwjgl341, "com/mojang/blaze3d/systems/RenderSystem.class", null, "pollEvents", "()V", "onDisplay", "diff" },
+    private record PrismVerifyCase(
+        Path jar,
+        Path companion,
+        String companionLabel,
+        String entry,
+        String transformName,
+        String method,
+        String desc,
+        String hook,
+        boolean strict
+    ) {}
+
+    private static Path resolveCompanionJar(Path libs, String... relCandidates) {
+        for (String rel : relCandidates) {
+            Path p = libs.resolve(rel);
+            if (Files.isRegularFile(p)) return p;
+        }
+        return null;
+    }
+
+    private static int[] verifyPrismLibraries(Path libs, PrintStream log) throws Exception {
+        Path lwjgl333 = resolveCompanionJar(libs, "org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3.jar");
+        Path lwjgl341 = resolveCompanionJar(libs,
+            "org/lwjgl/lwjgl/3.4.1/lwjgl-3.4.1.jar",
+            "org/lwjgl/lwjgl/3.4.1-unsafe/lwjgl-3.4.1-unsafe.jar",
+            "org/lwjgl/lwjgl/3.4.1/lwjgl-3.4.1-unsafe.jar");
+        Path lwjgl343 = resolveCompanionJar(libs, "org/lwjgl/lwjgl/3.4.3/lwjgl-3.4.3.jar");
+        PrismVerifyCase[] cases = {
+            new PrismVerifyCase(libs.resolve("org/lwjgl/lwjgl-glfw/3.3.3/lwjgl-glfw-3.3.3.jar"), lwjgl333, "lwjgl-3.3.3.jar",
+                "org/lwjgl/glfw/GLFW.class", "org/lwjgl/glfw/GLFW", "glfwSwapBuffers", "(J)V", "onGlfw", true),
+            new PrismVerifyCase(libs.resolve("org/lwjgl/lwjgl-glfw/3.4.1/lwjgl-glfw-3.4.1.jar"), lwjgl341, "lwjgl-3.4.1.jar",
+                "org/lwjgl/glfw/GLFW.class", "org/lwjgl/glfw/GLFW", "glfwSwapBuffers", "(J)V", "onGlfw", true),
+            new PrismVerifyCase(libs.resolve("org/lwjgl/lwjgl-sdl/3.4.3/lwjgl-sdl-3.4.3.jar"), lwjgl343, "lwjgl-3.4.3.jar",
+                "org/lwjgl/sdl/SDLVideo.class", "org/lwjgl/sdl/SDLVideo", "SDL_GL_SwapWindow", "(J)Z", "onSdl", true),
+            new PrismVerifyCase(libs.resolve("org/lwjgl/lwjgl/lwjgl/2.9.4-nightly-20150209/lwjgl-2.9.4-nightly-20150209.jar"), null, null,
+                "org/lwjgl/opengl/Display.class", "org/lwjgl/opengl/Display", "swapBuffers", "()V", "onDisplay", false),
+            new PrismVerifyCase(libs.resolve("com/mojang/minecraft/1.21.1/minecraft-1.21.1-client.jar"), lwjgl341, null,
+                "com/mojang/blaze3d/systems/RenderSystem.class", null, "flipFrame", "(J)V", "onGlfw", false),
+            new PrismVerifyCase(libs.resolve("com/mojang/minecraft/26.1.2/minecraft-26.1.2-client.jar"), lwjgl341, null,
+                "com/mojang/blaze3d/systems/RenderSystem.class", null, "pollEvents", "()V", "onDisplay", false),
         };
-        int verified = 0;
-        for (String[] c : cases) {
-            Path p = Paths.get(c[0]);
+        int verified = 0, skipped = 0;
+        for (PrismVerifyCase c : cases) {
+            Path p = c.jar();
             if (!Files.isRegularFile(p)) continue;
             List<java.net.URL> urls = new ArrayList<>();
             urls.add(p.toUri().toURL());
-            if (c[1] != null && Files.isRegularFile(Paths.get(c[1]))) urls.add(Paths.get(c[1]).toUri().toURL());
+            if (c.companion() != null) urls.add(c.companion().toUri().toURL());
             try (var ucl = new java.net.URLClassLoader(urls.toArray(new java.net.URL[0]), BenchProbeSelfTest.class.getClassLoader());
                  JarFile jf = new JarFile(p.toFile())) {
                 ClassHierarchyResolver chr = ClassHierarchyResolver.ofResourceParsing(ucl)
                     .orElse(ClassHierarchyResolver.defaultResolver())
                     .orElse(cd -> ClassHierarchyResolver.ClassHierarchyInfo.ofClass(java.lang.constant.ConstantDescs.CD_Object));
                 ClassFile cf = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(chr));
-                JarEntry je = jf.getJarEntry(c[2]);
-                check(je != null, "entry present: " + c[2] + " in " + p.getFileName());
+                JarEntry je = jf.getJarEntry(c.entry());
+                check(je != null, "entry present: " + c.entry() + " in " + p.getFileName());
                 byte[] orig = jf.getInputStream(je).readAllBytes();
-                byte[] patched = c[3] != null
-                    ? BenchProbeAgent.transformClass(c[3], orig)
-                    : BenchProbeAgent.patchStatic(orig, c[4], c[5], c[6]);
-                check(patched != null, "patched " + p.getFileName() + "!" + c[2]);
+                byte[] patched = c.transformName() != null
+                    ? BenchProbeAgent.transformClass(c.transformName(), orig)
+                    : BenchProbeAgent.patchStatic(orig, c.method(), c.desc(), c.hook());
+                check(patched != null, "patched " + p.getFileName() + "!" + c.entry());
                 // Confirm both renamed original and wrapper exist in patched ClassModel
                 ClassModel pm = cf.parse(patched);
                 boolean hasOrig = false, hasWrap = false;
                 for (MethodModel mm : pm.methods()) {
                     String mn = mm.methodName().stringValue(), md = mm.methodType().stringValue();
-                    if (md.equals(c[5]) && mn.equals("$$probe$" + c[4])) hasOrig = true;
-                    if (md.equals(c[5]) && mn.equals(c[4])) hasWrap = true;
+                    if (md.equals(c.desc()) && mn.equals("$$probe$" + c.method())) hasOrig = true;
+                    if (md.equals(c.desc()) && mn.equals(c.method())) hasWrap = true;
                 }
                 check(hasOrig && hasWrap, "wrapper + renamed original present in " + p.getFileName());
-                var patchedErrs = cf.verify(patched).stream().map(Throwable::getMessage).toList();
-                if ("strict".equals(c[7])) {
-                    check(patchedErrs.isEmpty(), "ClassFile.verify failed for " + p.getFileName() + "!" + c[2] + ": " + patchedErrs);
+                if (c.strict() && c.companionLabel() != null && c.companion() == null) {
+                    log.println("[BenchProbeSelfTest] [SKIP] ClassFile.verify for " + p.getFileName() + "!" + c.entry()
+                        + " (missing companion " + c.companionLabel() + " in " + libs + ")");
+                    skipped++;
                 } else {
-                    var origErrs = cf.verify(orig).stream().map(Throwable::getMessage).toList();
-                    check(patchedErrs.equals(origErrs), "ClassFile.verify introduced errors in " + p.getFileName() + ": orig=" + origErrs + " patched=" + patchedErrs);
-                    for (String e : patchedErrs) {
-                        check(!e.contains(c[4]), "verify error mentions patched method " + c[4] + ": " + e);
+                    var patchedErrs = cf.verify(patched).stream().map(Throwable::getMessage).toList();
+                    if (c.strict()) {
+                        check(patchedErrs.isEmpty(), "ClassFile.verify failed for " + p.getFileName() + "!" + c.entry() + ": " + patchedErrs);
+                    } else {
+                        var origErrs = cf.verify(orig).stream().map(Throwable::getMessage).toList();
+                        check(patchedErrs.equals(origErrs), "ClassFile.verify introduced errors in " + p.getFileName() + ": orig=" + origErrs + " patched=" + patchedErrs);
+                        for (String e : patchedErrs) {
+                            check(!e.contains(c.method()), "verify error mentions patched method " + c.method() + ": " + e);
+                        }
                     }
+                    verified++;
                 }
-                check(BenchProbeAgent.patchStatic(patched, c[4], c[5], c[6]) == null, "idempotent on " + p.getFileName());
-                verified++;
+                check(BenchProbeAgent.patchStatic(patched, c.method(), c.desc(), c.hook()) == null, "idempotent on " + p.getFileName());
             }
         }
-        System.out.println("[BenchProbeSelfTest] verified " + verified + "/" + cases.length + " real PrismLauncher JAR classes");
+        return new int[] { verified, skipped, cases.length };
+    }
+
+    private static void testMissingCompanionJarSkip(Path tmp) throws Exception {
+        // 1. Missing companion lwjgl-3.4.1.jar triggers [SKIP] cleanly without failing ClassFile.verify
+        Path stagedLibs = tmp.resolve("staged-missing-companion/libraries");
+        Path dstGlfw = stagedLibs.resolve("org/lwjgl/lwjgl-glfw/3.4.1/lwjgl-glfw-3.4.1.jar");
+        Files.createDirectories(dstGlfw.getParent());
+        Path realLibs = prismRoot().resolve("libraries");
+        Path realGlfw341 = realLibs.resolve("org/lwjgl/lwjgl-glfw/3.4.1/lwjgl-glfw-3.4.1.jar");
+        if (Files.isRegularFile(realGlfw341)) {
+            Files.copy(realGlfw341, dstGlfw);
+        } else {
+            // Synthetic GLFW.class so the skip path is verified even without local PrismLauncher JARs
+            Path synCls = compileSources(tmp.resolve("syn-glfw-src"), tmp.resolve("syn-glfw-cls"), Map.of(
+                "org/lwjgl/glfw/GLFW.java", "package org.lwjgl.glfw; public final class GLFW { public static void glfwSwapBuffers(long w) {} }"
+            ));
+            try (JarOutputStream jos = new JarOutputStream(Files.newOutputStream(dstGlfw))) {
+                jos.putNextEntry(new JarEntry("org/lwjgl/glfw/GLFW.class"));
+                jos.write(Files.readAllBytes(synCls.resolve("org/lwjgl/glfw/GLFW.class")));
+                jos.closeEntry();
+            }
+        }
+        ByteArrayOutputStream cap = new ByteArrayOutputStream();
+        int[] counts = verifyPrismLibraries(stagedLibs, new PrintStream(cap, true, StandardCharsets.UTF_8));
+        String out = cap.toString(StandardCharsets.UTF_8);
+        check(counts[0] == 0 && counts[1] == 1, "missing companion gives verified=0 skipped=1, got " + Arrays.toString(counts) + " out=" + out);
+        check(out.contains("[SKIP]") && out.contains("lwjgl-glfw-3.4.1.jar") && out.contains("lwjgl-3.4.1.jar"),
+            "skip log names JAR and missing companion: " + out);
+
+        // 2. When lwjgl-3.4.1-unsafe.jar is staged under 3.4.1/ (not 3.4.1-unsafe/), strict verification runs and passes
+        Path realUnsafeAlt = resolveCompanionJar(realLibs,
+            "org/lwjgl/lwjgl/3.4.1/lwjgl-3.4.1-unsafe.jar",
+            "org/lwjgl/lwjgl/3.4.1-unsafe/lwjgl-3.4.1-unsafe.jar");
+        if (Files.isRegularFile(realGlfw341) && realUnsafeAlt != null) {
+            Path dstUnsafe = stagedLibs.resolve("org/lwjgl/lwjgl/3.4.1/lwjgl-3.4.1-unsafe.jar");
+            Files.createDirectories(dstUnsafe.getParent());
+            Files.copy(realUnsafeAlt, dstUnsafe);
+            ByteArrayOutputStream cap2 = new ByteArrayOutputStream();
+            int[] counts2 = verifyPrismLibraries(stagedLibs, new PrintStream(cap2, true, StandardCharsets.UTF_8));
+            String out2 = cap2.toString(StandardCharsets.UTF_8);
+            check(counts2[0] == 1 && counts2[1] == 0, "staged 3.4.1/lwjgl-3.4.1-unsafe.jar runs strict verify: " + Arrays.toString(counts2) + " out=" + out2);
+            check(!out2.contains("[SKIP]"), "no skip when companion JAR is present: " + out2);
+        }
+    }
+
+    private static void testRealPrismClasses() throws Exception {
+        Path libs = prismRoot().resolve("libraries");
+        int[] counts = verifyPrismLibraries(libs, System.out);
+        String suffix = counts[1] > 0 ? " (skipped " + counts[1] + ")" : "";
+        System.out.println("[BenchProbeSelfTest] verified " + counts[0] + "/" + counts[2] + " real PrismLauncher JAR classes" + suffix);
     }
 
     private static void clearProbeProps() {
@@ -698,6 +1225,9 @@ public final class BenchProbeSelfTest {
         System.clearProperty("bench.probe.world");
         System.clearProperty("bench.probe.hideHud");
         System.clearProperty("bench.probe.hideHand");
+        System.clearProperty("bench.probe.camera");
+        System.clearProperty("bench.probe.time");
+        System.clearProperty("bench.probe.rd");
     }
 
     private static byte[] parseAndVerifyPng(byte[] png, int expW, int expH) throws Exception {
@@ -857,12 +1387,7 @@ public final class BenchProbeSelfTest {
     }
 
     private static Path compileMockGl11(Path tmp) throws Exception {
-        Path srcDir = tmp.resolve("mock-gl-src/org/lwjgl/opengl");
-        Path clsDir = tmp.resolve("mock-gl-cls");
-        Files.createDirectories(srcDir);
-        Files.createDirectories(clsDir);
-        Path src = srcDir.resolve("GL11.java");
-        String code = """
+        String gl11Code = """
             package org.lwjgl.opengl;
             import java.nio.ByteBuffer;
             public final class GL11 {
@@ -876,9 +1401,21 @@ public final class BenchProbeSelfTest {
                 public static int packSkipRows = 2;
                 public static int packSkipPix = 3;
                 public static int readBuffer = 0x0405;
+                public static int fboReadBuffer = 0x8CE0;
+                public static int readFbo = 7;
+                public static int pixelPackBuf = 11;
                 public static int alignAtRead = -1;
                 public static int rowLenAtRead = -1;
                 public static int readBufAtRead = -1;
+                public static int readFboAtRead = -1;
+                public static int pboAtRead = -1;
+                public static int readBufQueriedOnFbo = 0;
+                public static int readBufChangedOnFbo = 0;
+                public static int bindFboCalls = 0;
+                public static int bindPboCalls = 0;
+                public static boolean throwOnUnbindFbo;
+                public static boolean throwOnUnbindPbo;
+                public static boolean throwOnRestorePbo;
                 public static boolean directAtRead;
                 public static int readCalls;
                 public static boolean throwOnRead;
@@ -887,9 +1424,12 @@ public final class BenchProbeSelfTest {
                 public static byte[] pixels = new byte[0];
                 public static void reset() {
                     getStringCalls = 0; failGetStringOnce = false;
-                    packAlign = 8; packRowLen = 13; packSkipRows = 2; packSkipPix = 3; readBuffer = 0x0405;
-                    alignAtRead = -1; rowLenAtRead = -1; readBufAtRead = -1; directAtRead = false;
-                    readCalls = 0; throwOnRead = false; errorAfterRead = 0; currentError = 0;
+                    packAlign = 8; packRowLen = 13; packSkipRows = 2; packSkipPix = 3;
+                    readBuffer = 0x0405; fboReadBuffer = 0x8CE0; readFbo = 7; pixelPackBuf = 11;
+                    alignAtRead = -1; rowLenAtRead = -1; readBufAtRead = -1; readFboAtRead = -1; pboAtRead = -1;
+                    readBufQueriedOnFbo = 0; readBufChangedOnFbo = 0; bindFboCalls = 0; bindPboCalls = 0;
+                    throwOnUnbindFbo = false; throwOnUnbindPbo = false; throwOnRestorePbo = false;
+                    directAtRead = false; readCalls = 0; throwOnRead = false; errorAfterRead = 0; currentError = 0;
                 }
                 public static String glGetString(int name) {
                     getStringCalls++;
@@ -907,7 +1447,12 @@ public final class BenchProbeSelfTest {
                     if (pname == 0x0D02) return packRowLen;
                     if (pname == 0x0D03) return packSkipRows;
                     if (pname == 0x0D04) return packSkipPix;
-                    if (pname == 0x0C02) return readBuffer;
+                    if (pname == 0x8CAA) return readFbo;
+                    if (pname == 0x88ED) return pixelPackBuf;
+                    if (pname == 0x0C02) {
+                        if (readFbo != 0) readBufQueriedOnFbo = readFbo;
+                        return readFbo == 0 ? readBuffer : fboReadBuffer;
+                    }
                     return 0;
                 }
                 public static void glPixelStorei(int pname, int param) {
@@ -916,13 +1461,19 @@ public final class BenchProbeSelfTest {
                     else if (pname == 0x0D03) packSkipRows = param;
                     else if (pname == 0x0D04) packSkipPix = param;
                 }
-                public static void glReadBuffer(int mode) { readBuffer = mode; }
+                public static void glReadBuffer(int mode) {
+                    if (readFbo != 0) readBufChangedOnFbo = readFbo;
+                    if (readFbo == 0) readBuffer = mode;
+                    else fboReadBuffer = mode;
+                }
                 public static int glGetError() { int e = currentError; currentError = 0; return e; }
                 public static void glReadPixels(int x, int y, int w, int h, int fmt, int type, ByteBuffer buf) {
                     readCalls++;
                     alignAtRead = packAlign;
                     rowLenAtRead = packRowLen;
                     readBufAtRead = readBuffer;
+                    readFboAtRead = readFbo;
+                    pboAtRead = pixelPackBuf;
                     directAtRead = buf != null && buf.isDirect();
                     if (x != 0 || y != 0 || fmt != 0x1908 || type != 0x1401) throw new IllegalArgumentException("bad glReadPixels args");
                     if (throwOnRead) throw new RuntimeException("simulated read failure");
@@ -933,12 +1484,37 @@ public final class BenchProbeSelfTest {
                 }
             }
             """;
-        Files.writeString(src, code, StandardCharsets.UTF_8);
-        JavaCompiler jc = ToolProvider.getSystemJavaCompiler();
-        check(jc != null, "System JavaCompiler available for mock GL11");
-        int rc = jc.run(null, null, null, "--release", "8", "-Xlint:-options", "-d", clsDir.toString(), src.toString());
-        check(rc == 0, "mock GL11 compiled cleanly");
-        return clsDir;
+        String gl30Code = """
+            package org.lwjgl.opengl;
+            public final class GL30 {
+                public static void glBindFramebuffer(int target, int fb) {
+                    if (target != 0x8CA8) throw new IllegalArgumentException("expected GL_READ_FRAMEBUFFER (0x8CA8), got 0x" + Integer.toHexString(target));
+                    GL11.bindFboCalls++;
+                    if (fb == 0 && GL11.throwOnUnbindFbo) throw new RuntimeException("simulated FBO unbind failure");
+                    GL11.readFbo = fb;
+                }
+            }
+            """;
+        String gl15Code = """
+            package org.lwjgl.opengl;
+            public final class GL15 {
+                public static void glBindBuffer(int target, int buf) {
+                    if (target != 0x88EB) throw new IllegalArgumentException("expected GL_PIXEL_PACK_BUFFER (0x88EB), got 0x" + Integer.toHexString(target));
+                    GL11.bindPboCalls++;
+                    if (buf == 0 && GL11.throwOnUnbindPbo) throw new RuntimeException("simulated PBO unbind failure");
+                    if (buf != 0 && GL11.throwOnRestorePbo) throw new RuntimeException("simulated PBO restore failure");
+                    GL11.pixelPackBuf = buf;
+                }
+            }
+            """;
+        compileSources(tmp.resolve("mock-gl-only11-src"), tmp.resolve("mock-gl-only11-cls"), Map.of(
+            "org/lwjgl/opengl/GL11.java", gl11Code
+        ));
+        return compileSources(tmp.resolve("mock-gl-src"), tmp.resolve("mock-gl-cls"), Map.of(
+            "org/lwjgl/opengl/GL11.java", gl11Code,
+            "org/lwjgl/opengl/GL30.java", gl30Code,
+            "org/lwjgl/opengl/GL15.java", gl15Code
+        ));
     }
 
     private static void testGlInfoAndVerifyPngEndToEnd(Path tmp) throws Exception {
@@ -987,11 +1563,20 @@ public final class BenchProbeSelfTest {
             check(gl.getField("alignAtRead").getInt(null) == 1, "GL_PACK_ALIGNMENT set to 1 during read");
             check(gl.getField("rowLenAtRead").getInt(null) == 0, "GL_PACK_ROW_LENGTH set to 0 during read");
             check(gl.getField("readBufAtRead").getInt(null) == 0x0404, "GL_READ_BUFFER switched to GL_FRONT post-swap");
+            check(gl.getField("readFboAtRead").getInt(null) == 0, "GL_READ_FRAMEBUFFER bound to 0 during read");
+            check(gl.getField("pboAtRead").getInt(null) == 0, "GL_PIXEL_PACK_BUFFER bound to 0 during read");
+            check(gl.getField("readBufQueriedOnFbo").getInt(null) == 0, "GL_READ_BUFFER queried on default FBO 0");
+            check(gl.getField("readBufChangedOnFbo").getInt(null) == 0, "GL_READ_BUFFER changed/restored on default FBO 0");
+            check(gl.getField("bindFboCalls").getInt(null) == 2, "glBindFramebuffer called twice (bind 0 + restore 7)");
+            check(gl.getField("bindPboCalls").getInt(null) == 2, "glBindBuffer called twice (bind 0 + restore 11)");
             check(gl.getField("packAlign").getInt(null) == 8, "GL_PACK_ALIGNMENT restored to 8");
             check(gl.getField("packRowLen").getInt(null) == 13, "GL_PACK_ROW_LENGTH restored to 13");
             check(gl.getField("packSkipRows").getInt(null) == 2, "GL_PACK_SKIP_ROWS restored to 2");
             check(gl.getField("packSkipPix").getInt(null) == 3, "GL_PACK_SKIP_PIXELS restored to 3");
-            check(gl.getField("readBuffer").getInt(null) == 0x0405, "GL_READ_BUFFER restored to GL_BACK");
+            check(gl.getField("readBuffer").getInt(null) == 0x0405, "default FBO GL_READ_BUFFER restored to GL_BACK");
+            check(gl.getField("fboReadBuffer").getInt(null) == 0x8CE0, "custom FBO GL_READ_BUFFER left untouched at COLOR_ATTACHMENT0");
+            check(gl.getField("readFbo").getInt(null) == 7, "GL_READ_FRAMEBUFFER restored to 7");
+            check(gl.getField("pixelPackBuf").getInt(null) == 11, "GL_PIXEL_PACK_BUFFER restored to 11");
             check(Files.isRegularFile(pngPath), "verifyPng written atomically");
             byte[] pngBytes = Files.readAllBytes(pngPath);
             byte[] expectedOpaque = pattern.clone();
@@ -1049,6 +1634,8 @@ public final class BenchProbeSelfTest {
             for (int i = 0; i < 3; i++) BenchProbeAgent.Hook.onGlfw(0L);
             check(gl.getField("packAlign").getInt(null) == 8, "GL_PACK_ALIGNMENT restored after exception");
             check(gl.getField("readBuffer").getInt(null) == 0x0405, "GL_READ_BUFFER restored after exception");
+            check(gl.getField("readFbo").getInt(null) == 7, "GL_READ_FRAMEBUFFER restored after exception");
+            check(gl.getField("pixelPackBuf").getInt(null) == 11, "GL_PIXEL_PACK_BUFFER restored after exception");
             check(!Files.exists(errPng), "no PNG written after exception");
             String ej = Files.readString(errOut, StandardCharsets.UTF_8);
             check(ej.contains("\"verify_png_written\":false") && ej.contains("\"verify_png_sha256\":null"), "throw trial JSON flags false/null");
@@ -1063,6 +1650,8 @@ public final class BenchProbeSelfTest {
             BenchProbeAgent.Hook.init();
             for (int i = 0; i < 3; i++) BenchProbeAgent.Hook.onGlfw(0L);
             check(gl.getField("packAlign").getInt(null) == 8, "GL_PACK_ALIGNMENT restored after GL error");
+            check(gl.getField("readFbo").getInt(null) == 7, "GL_READ_FRAMEBUFFER restored after GL error");
+            check(gl.getField("pixelPackBuf").getInt(null) == 11, "GL_PIXEL_PACK_BUFFER restored after GL error");
             check(!Files.exists(glErrPng), "no PNG written after GL error");
             String gj = Files.readString(glErrOut, StandardCharsets.UTF_8);
             check(gj.contains("\"verify_png_written\":false") && gj.contains("\"verify_png_sha256\":null"), "GL error trial JSON flags false/null");
@@ -1093,6 +1682,74 @@ public final class BenchProbeSelfTest {
             for (int i = 0; i < 3; i++) BenchProbeAgent.Hook.onGlfw(0L);
             byte[] zaDecoded = parseAndVerifyPng(Files.readAllBytes(zaPng), w, h);
             assertVerticallyFlipped(expectedOpaque, zaDecoded, w, h);
+
+            // 7. Failure to unbind non-zero PBO aborts glReadPixels and still restores read FBO
+            reset.invoke(null);
+            gl.getField("throwOnUnbindPbo").setBoolean(null, true);
+            Path pboFailPng = runDir.resolve("should-not-exist-pbo.png");
+            Path pboFailOut = runDir.resolve("trial-pbo-fail.json");
+            System.setProperty("bench.probe.out", pboFailOut.toString());
+            System.setProperty("bench.probe.verifyPng", pboFailPng.toString());
+            BenchProbeAgent.Hook.init();
+            for (int i = 0; i < 3; i++) BenchProbeAgent.Hook.onGlfw(0L);
+            check(gl.getField("readCalls").getInt(null) == 0, "glReadPixels skipped when PBO unbind fails");
+            check(gl.getField("readFbo").getInt(null) == 7, "GL_READ_FRAMEBUFFER restored after PBO unbind failure");
+            check(!Files.exists(pboFailPng), "no PNG written after PBO unbind failure");
+
+            // 8. Failure to unbind non-zero FBO aborts glReadPixels cleanly
+            reset.invoke(null);
+            gl.getField("throwOnUnbindFbo").setBoolean(null, true);
+            Path fboFailPng = runDir.resolve("should-not-exist-fbo.png");
+            Path fboFailOut = runDir.resolve("trial-fbo-fail.json");
+            System.setProperty("bench.probe.out", fboFailOut.toString());
+            System.setProperty("bench.probe.verifyPng", fboFailPng.toString());
+            BenchProbeAgent.Hook.init();
+            for (int i = 0; i < 3; i++) BenchProbeAgent.Hook.onGlfw(0L);
+            check(gl.getField("readCalls").getInt(null) == 0, "glReadPixels skipped when FBO unbind fails");
+            check(!Files.exists(fboFailPng), "no PNG written after FBO unbind failure");
+
+            // 9. Restore failure in GL15.glBindBuffer does not block restoring GL_READ_FRAMEBUFFER or GL_PACK_*
+            reset.invoke(null);
+            gl.getField("pixels").set(null, pattern);
+            gl.getField("throwOnRestorePbo").setBoolean(null, true);
+            Path isoPng = runDir.resolve("verify-restore-iso.png");
+            Path isoOut = runDir.resolve("trial-restore-iso.json");
+            System.setProperty("bench.probe.out", isoOut.toString());
+            System.setProperty("bench.probe.verifyPng", isoPng.toString());
+            BenchProbeAgent.Hook.init();
+            for (int i = 0; i < 3; i++) BenchProbeAgent.Hook.onGlfw(0L);
+            check(gl.getField("readFbo").getInt(null) == 7, "GL_READ_FRAMEBUFFER restored despite PBO restore exception");
+            check(gl.getField("packAlign").getInt(null) == 8, "GL_PACK_ALIGNMENT restored despite PBO restore exception");
+            check(gl.getField("readBuffer").getInt(null) == 0x0405, "GL_READ_BUFFER restored despite PBO restore exception");
+
+            // 10. GL11-only classloader (no GL30/GL15): succeeds when FBO/PBO are 0, aborts when non-zero
+            try (var gl11OnlyCl = new java.net.URLClassLoader(new java.net.URL[] { tmp.resolve("mock-gl-only11-cls").toUri().toURL() }, null)) {
+                Class<?> glOnly = gl11OnlyCl.loadClass("org.lwjgl.opengl.GL11");
+                Method resetOnly = glOnly.getMethod("reset");
+                glOnly.getField("pixels").set(null, pattern);
+                BenchProbeAgent.Hook.setGlLoader(gl11OnlyCl);
+
+                resetOnly.invoke(null);
+                glOnly.getField("readFbo").setInt(null, 0);
+                glOnly.getField("pixelPackBuf").setInt(null, 0);
+                Path ok11Png = runDir.resolve("verify-gl11-only.png");
+                System.setProperty("bench.probe.out", runDir.resolve("trial-gl11-ok.json").toString());
+                System.setProperty("bench.probe.verifyPng", ok11Png.toString());
+                BenchProbeAgent.Hook.init();
+                for (int i = 0; i < 3; i++) BenchProbeAgent.Hook.onGlfw(0L);
+                check(Files.isRegularFile(ok11Png), "GL11-only capture succeeds when FBO/PBO are 0");
+
+                resetOnly.invoke(null);
+                glOnly.getField("readFbo").setInt(null, 7);
+                glOnly.getField("pixelPackBuf").setInt(null, 0);
+                Path bad11Png = runDir.resolve("should-not-exist-gl11-fbo.png");
+                System.setProperty("bench.probe.out", runDir.resolve("trial-gl11-fbo.json").toString());
+                System.setProperty("bench.probe.verifyPng", bad11Png.toString());
+                BenchProbeAgent.Hook.init();
+                for (int i = 0; i < 3; i++) BenchProbeAgent.Hook.onGlfw(0L);
+                check(glOnly.getField("readCalls").getInt(null) == 0 && !Files.exists(bad11Png),
+                    "GL11-only capture aborts safely when non-zero FBO is bound");
+            }
         } finally {
             BenchProbeAgent.Hook.setGlLoader(null);
             clearProbeProps();

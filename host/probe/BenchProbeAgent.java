@@ -50,6 +50,13 @@ public final class BenchProbeAgent {
         if ("org/lwjgl/sdl/SDLVideo".equals(name)) return patchStatic(buf, "SDL_GL_SwapWindow", "(J)Z", "onSdl");
         return "org/lwjgl/opengl/Display".equals(name) ? patchStatic(buf, "swapBuffers", "()V", "onDisplay") : null;
     }
+    /** Returns true when internalName identifies a supported Minecraft client entry class. */
+    public static boolean isMinecraftClass(String name) {
+        return "net/minecraft/client/Minecraft".equals(name)
+            || "net/minecraft/class_310".equals(name)
+            || "fgo".equals(name)
+            || "bao".equals(name);
+    }
     private static byte[] onTransform(Instrumentation inst, Object mod, ClassLoader cl, String name, byte[] buf) {
         if (name == null || buf == null) return null;
         if (name.startsWith("net/neoforged/fml/earlydisplay/") || name.startsWith("net/minecraftforge/fml/earlydisplay/")) {
@@ -57,8 +64,12 @@ public final class BenchProbeAgent {
             return null;
         }
         if ("org/lwjgl/opengl/GL11".equals(name)) { call(mSetGl, cl); return null; }
-        boolean namedMc = "net/minecraft/client/Minecraft".equals(name);
-        if (namedMc || "fgo".equals(name) || "bao".equals(name)) { openModule(inst, mod, hookClass, namedMc); call(mSetMc, name.replace('/', '.'), cl); return null; }
+        if (isMinecraftClass(name)) {
+            boolean openMc = "net/minecraft/client/Minecraft".equals(name) || "net/minecraft/class_310".equals(name);
+            openModule(inst, mod, hookClass, openMc);
+            call(mSetMc, name.replace('/', '.'), cl);
+            return null;
+        }
         byte[] out = transformClass(name, buf);
         if (out != null) { openModule(inst, mod, hookClass, false); call(mSetSwap, cl); }
         return out;
@@ -76,10 +87,13 @@ public final class BenchProbeAgent {
             Map<String, Set<?>> opens = emptyMapStrSet();
             if (openMc) {
                 Set<?> pkgs = (Set<?>) modCls.getMethod("getPackages").invoke(mod);
-                if (pkgs != null && (pkgs.contains("net.minecraft.client") || pkgs.contains("net.minecraft.client.renderer"))) {
+                if (pkgs != null && (pkgs.contains("net.minecraft.client")
+                    || pkgs.contains("net.minecraft.client.renderer")
+                    || pkgs.contains("net.minecraft"))) {
                     opens = new HashMap<String, Set<?>>();
                     if (pkgs.contains("net.minecraft.client")) opens.put("net.minecraft.client", reads);
                     if (pkgs.contains("net.minecraft.client.renderer")) opens.put("net.minecraft.client.renderer", reads);
+                    if (pkgs.contains("net.minecraft")) opens.put("net.minecraft", reads);
                 }
             }
             Instrumentation.class.getMethod("redefineModule", modCls, Set.class, Map.class, Map.class, Set.class, Map.class)
@@ -164,22 +178,33 @@ public final class BenchProbeAgent {
         public static long[] samples = new long[300];
         public static long prevNs;
         public static int count;
-        private static int kind, warmLeft, warmCfg, reqW, reqH, glW, glH, delay, settleNeed, settleCur, boot, mcState, mcInspectRetries, glInfoState, warnMask;
-        private static long startNs, splashNs, lastWin, rssSteady, rssPeak, heapUsed, heapTotal, commitVm;
+        private static final long MAX_WORLD_TIME = 4_294_967_295L;
+        private static final int MIN_RENDER_DIST = 2, MAX_RENDER_DIST = 64;
+        private static final double MAX_CAM_XZ = 30_000_000.0, MAX_CAM_Y = 4096.0, MAX_CAM_YAW = 360.0, MAX_CAM_PITCH = 90.0;
+        private static final int GL_READ_FRAMEBUFFER = 0x8CA8, GL_READ_FRAMEBUFFER_BINDING = 0x8CAA;
+        private static final int GL_PIXEL_PACK_BUFFER = 0x88EB, GL_PIXEL_PACK_BUFFER_BINDING = 0x88ED;
+
+        private static int kind, warmLeft, warmCfg, reqW, reqH, reqRd, glW, glH, delay, settleNeed, settleCur, boot, mcState, mcInspectRetries, glInfoState, warnMask;
+        private static long startNs, splashNs, lastWin, reqTime, rssSteady, rssPeak, heapUsed, heapTotal, commitVm;
         private static double coldMs, joinMs;
+        private static double[] reqCamera;
         private static volatile boolean earlyDisplaySeen;
         private static boolean splashDone, finished, quit, waitWorld, verifyPngWritten, hideHud, hideHand, hudApplied, hudHidden, handHidden;
+        private static boolean overridesApplied, cameraApplied, timeApplied, rdApplied;
         private static volatile String mcName;
         private static volatile ClassLoader mcCl;
         private static volatile Thread renderThread;
         private static String outPath, verifyPngPath, verifyPngSha256, glVendor, glRenderer, glVersion;
         private static ClassLoader swapCl, glCl;
         private static Method mInst, mSetRenderHand;
-        private static Field fLvl, fScr, fOv, fGameThread, fOpts, fHideGui, fGameRenderer;
+        private static Field fLvl, fScr, fOv, fGameThread, fOpts, fHideGui, fGameRenderer, fRenderHand, fPlayer;
 
         public static synchronized void init() {
             warmCfg = pInt("warmup", 120, 0); samples = new long[pInt("frames", 300, 1)];
             reqW = pInt("width", 0, 0); reqH = pInt("height", 0, 0); delay = pInt("delayFrames", 0, 0); settleNeed = pInt("settle", 5, 1);
+            reqCamera = parseCamera(System.getProperty("bench.probe.camera"));
+            reqTime = parseTime(System.getProperty("bench.probe.time"));
+            reqRd = parseRd(System.getProperty("bench.probe.rd"));
             outPath = System.getProperty("bench.probe.out", "");
             verifyPngPath = System.getProperty("bench.probe.verifyPng", "");
             quit = Boolean.parseBoolean(System.getProperty("bench.probe.quit", "true"));
@@ -189,19 +214,94 @@ public final class BenchProbeAgent {
             state = kind = count = glW = glH = settleCur = boot = mcState = mcInspectRetries = glInfoState = warnMask = 0; warmLeft = warmCfg;
             lastWin = 0L; rssSteady = rssPeak = commitVm = -1L; coldMs = joinMs = 0.0;
             splashDone = finished = verifyPngWritten = earlyDisplaySeen = hudApplied = hudHidden = handHidden = false;
+            overridesApplied = cameraApplied = timeApplied = rdApplied = false;
             verifyPngSha256 = glVendor = glRenderer = glVersion = null;
             renderThread = null;
             mInst = mSetRenderHand = null;
-            fLvl = fScr = fOv = fGameThread = fOpts = fHideGui = fGameRenderer = null;
+            fLvl = fScr = fOv = fGameThread = fOpts = fHideGui = fGameRenderer = fRenderHand = fPlayer = null;
             startNs = splashNs = prevNs = System.nanoTime();
+        }
+        /** Parses bench.probe.camera ("x,y,z,yaw,pitch") defensively, returning null when unset or invalid. */
+        public static double[] parseCamera(String raw) {
+            if (raw == null) return null;
+            String trimmed = raw.trim();
+            if (trimmed.isEmpty()) return null;
+            String[] parts = trimmed.split(",", -1);
+            if (parts.length != 5) {
+                warn("invalid bench.probe.camera (expected 5 comma-separated numbers x,y,z,yaw,pitch): " + cleanLine(raw), null);
+                return null;
+            }
+            double[] out = new double[5];
+            for (int i = 0; i < 5; i++) {
+                String tok = parts[i].trim();
+                if (tok.isEmpty()) {
+                    warn("invalid bench.probe.camera (empty component): " + cleanLine(raw), null);
+                    return null;
+                }
+                char last = tok.charAt(tok.length() - 1);
+                if (tok.indexOf('x') >= 0 || tok.indexOf('X') >= 0 || last == 'd' || last == 'D' || last == 'f' || last == 'F') {
+                    warn("invalid bench.probe.camera (unsupported float literal): " + cleanLine(raw), null);
+                    return null;
+                }
+                double v;
+                try { v = Double.parseDouble(tok); } catch (NumberFormatException e) {
+                    warn("invalid bench.probe.camera (non-numeric value): " + cleanLine(raw), null);
+                    return null;
+                }
+                if (!Double.isFinite(v)) {
+                    warn("invalid bench.probe.camera (non-finite value): " + cleanLine(raw), null);
+                    return null;
+                }
+                out[i] = (v == 0.0) ? 0.0 : v;
+            }
+            if (Math.abs(out[0]) > MAX_CAM_XZ || Math.abs(out[2]) > MAX_CAM_XZ
+                || out[1] < -MAX_CAM_Y || out[1] > MAX_CAM_Y
+                || out[3] < -MAX_CAM_YAW || out[3] > MAX_CAM_YAW
+                || out[4] < -MAX_CAM_PITCH || out[4] > MAX_CAM_PITCH) {
+                warn("bench.probe.camera out of range (x/z in [-3e7,3e7], y in [-4096,4096], yaw in [-360,360], pitch in [-90,90]): " + cleanLine(raw), null);
+                return null;
+            }
+            return out;
+        }
+        /** Parses bench.probe.time (integer world ticks in [0, 4294967295]), returning -1 when unset or invalid. */
+        public static long parseTime(String raw) {
+            if (raw == null) return -1L;
+            String trimmed = raw.trim();
+            if (trimmed.isEmpty()) return -1L;
+            long v;
+            try { v = Long.parseLong(trimmed); } catch (NumberFormatException e) {
+                warn("invalid bench.probe.time (expected integer ticks in [0, " + MAX_WORLD_TIME + "]): " + cleanLine(raw), null);
+                return -1L;
+            }
+            if (v < 0L || v > MAX_WORLD_TIME) {
+                warn("bench.probe.time out of range (expected [0, " + MAX_WORLD_TIME + "]): " + cleanLine(raw), null);
+                return -1L;
+            }
+            return v;
+        }
+        /** Parses bench.probe.rd (integer render distance in [2, 64]), returning -1 when unset or invalid. */
+        public static int parseRd(String raw) {
+            if (raw == null) return -1;
+            String trimmed = raw.trim();
+            if (trimmed.isEmpty()) return -1;
+            int v;
+            try { v = Integer.parseInt(trimmed); } catch (NumberFormatException e) {
+                warn("invalid bench.probe.rd (expected integer in [" + MIN_RENDER_DIST + ", " + MAX_RENDER_DIST + "]): " + cleanLine(raw), null);
+                return -1;
+            }
+            if (v < MIN_RENDER_DIST || v > MAX_RENDER_DIST) {
+                warn("bench.probe.rd out of range (expected [" + MIN_RENDER_DIST + ", " + MAX_RENDER_DIST + "]): " + cleanLine(raw), null);
+                return -1;
+            }
+            return v;
         }
         public static void setSwapLoader(ClassLoader cl) { if (cl != null) swapCl = cl; }
         public static void setGlLoader(ClassLoader cl) { glCl = cl; }
         public static void markEarlyDisplay() { earlyDisplaySeen = true; }
         public static synchronized void setMc(String name, ClassLoader cl) {
-            mcName = name; mcCl = cl; mcState = 0; mcInspectRetries = 0; hudApplied = false;
+            mcName = name; mcCl = cl; mcState = 0; mcInspectRetries = 0; hudApplied = false; overridesApplied = false;
             mInst = mSetRenderHand = null;
-            fLvl = fScr = fOv = fGameThread = fOpts = fHideGui = fGameRenderer = null;
+            fLvl = fScr = fOv = fGameThread = fOpts = fHideGui = fGameRenderer = fRenderHand = fPlayer = null;
         }
         /** Returns true when the calling thread belongs to an earlydisplay/FML worker pool rather than the MC render thread. */
         public static boolean isIgnoredThread(Thread t) {
@@ -253,6 +353,7 @@ public final class BenchProbeAgent {
                 long now = System.nanoTime(); if (!splashDone) emitSplash(now);
                 joinMs = (now - splashNs) * 1e-6;
                 applyHideHudAndHand();
+                applyTrialOverrides();
                 queryViewport(); warmLeft = warmCfg; state = 1;
                 if (warmLeft == 0) { sampleMem(); prevNs = System.nanoTime(); state = 1 + kind; }
             } else if (state == 1) {
@@ -268,16 +369,33 @@ public final class BenchProbeAgent {
             if (name == null) return;
             try {
                 Class<?> c = Class.forName(name, false, cl);
-                for (String n : new String[] { "getInstance", "Q", "B", "func_71410_x", "getMinecraft" }) {
-                    if (mInst == null) mInst = optMethod(c, n);
+                boolean fabricInt = "net.minecraft.class_310".equals(name);
+                if (fabricInt) {
+                    // Fabric Intermediary MinecraftClient: method_1551 getInstance, field_1687 world,
+                    // field_1755 currentScreen, field_18175 overlay, field_1696 thread (field_1704 inGameHud).
+                    Method cand = optMethod(c, "method_1551");
+                    if (cand != null && Modifier.isStatic(cand.getModifiers()) && cand.getReturnType() == c) mInst = cand;
+                    if (mInst == null) mInst = findUniqueStaticMethod(c, c);
+                    fLvl = findIntermediaryField(c, "net.minecraft.class_638", "field_1687");
+                    fScr = findIntermediaryField(c, "net.minecraft.class_437", "field_1755");
+                    fOv = findIntermediaryField(c, "net.minecraft.class_4071", "field_18175");
+                    fGameThread = findFType(c, Thread.class, "field_1696");
+                    if (fGameThread == null) fGameThread = findUniqueInstanceFieldByType(c, Thread.class);
+                } else {
+                    for (String n : new String[] { "getInstance", "Q", "B", "func_71410_x", "getMinecraft" }) {
+                        if (mInst == null) {
+                            Method cand = optMethod(c, n);
+                            if (cand != null && Modifier.isStatic(cand.getModifiers())) mInst = cand;
+                        }
+                    }
+                    fLvl = findF(c, "level", "r", "f", "field_71441_e", "theWorld");
+                    fScr = findF(c, "screen", "y", "n", "field_71462_r", "currentScreen");
+                    fOv = findF(c, "overlay", "aW");
+                    fGameThread = findFType(c, Thread.class, "gameThread", "aY");
                 }
-                fLvl = findF(c, "level", "r", "f", "field_71441_e", "theWorld");
-                fScr = findF(c, "screen", "y", "n", "field_71462_r", "currentScreen");
-                fOv = findF(c, "overlay", "aW");
                 if (fOv != null) {
                     try { fOv.setAccessible(true); } catch (Throwable e) { fOv = null; warnOnce(1, "overlay field inaccessible", e); }
                 }
-                fGameThread = findFType(c, Thread.class, "gameThread", "aY");
                 if (fGameThread != null) {
                     try { fGameThread.setAccessible(true); } catch (Throwable e) { fGameThread = null; warnOnce(8192, "gameThread field inaccessible", e); }
                 }
@@ -308,6 +426,16 @@ public final class BenchProbeAgent {
             } catch (Throwable t) { warnOnce(4, "Minecraft state read failed", t); }
             return false;
         }
+        private static Object resolveOptions(Object mc, String name) throws IllegalAccessException {
+            if (fOpts == null) {
+                if ("fgo".equals(name)) fOpts = findFTypeName(mc.getClass(), "fgs", "m");
+                else if ("bao".equals(name)) fOpts = findFTypeName(mc.getClass(), "bbj", "u");
+                else if ("net.minecraft.class_310".equals(name)) fOpts = findIntermediaryField(mc.getClass(), "net.minecraft.class_315", "field_1690");
+                else fOpts = findF(mc.getClass(), "options", "gameSettings", "field_71474_y");
+                makeAccessible(fOpts);
+            }
+            return fOpts != null ? fOpts.get(mc) : null;
+        }
         private static void applyHideHudAndHand() {
             String name = mcName;
             if ((!hideHud && !hideHand) || hudApplied || name == null) return;
@@ -319,18 +447,14 @@ public final class BenchProbeAgent {
                 if (mc == null) { hudApplied = false; return; }
                 boolean obf21 = "fgo".equals(name);
                 boolean obf17 = "bao".equals(name);
+                boolean fabricInt = "net.minecraft.class_310".equals(name);
                 if (hideHud) {
-                    if (fOpts == null) {
-                        if (obf21) fOpts = findFTypeName(mc.getClass(), "fgs", "m");
-                        else if (obf17) fOpts = findFTypeName(mc.getClass(), "bbj", "u");
-                        else fOpts = findF(mc.getClass(), "options", "gameSettings", "field_71474_y");
-                        makeAccessible(fOpts);
-                    }
-                    Object opts = fOpts != null ? fOpts.get(mc) : null;
+                    Object opts = resolveOptions(mc, name);
                     if (opts != null) {
                         if (fHideGui == null) {
                             if (obf21) fHideGui = findFType(opts.getClass(), boolean.class, "Y");
                             else if (obf17) fHideGui = findFType(opts.getClass(), boolean.class, "av");
+                            else if (fabricInt) fHideGui = findFType(opts.getClass(), boolean.class, "field_1842", "hudHidden");
                             else fHideGui = findFType(opts.getClass(), boolean.class, "hideGui", "hideGUI", "field_74319_N");
                             makeAccessible(fHideGui);
                         }
@@ -347,6 +471,7 @@ public final class BenchProbeAgent {
                 if (hideHand) {
                     if (fGameRenderer == null) {
                         if (obf21) fGameRenderer = findFTypeName(mc.getClass(), "ges", "j");
+                        else if (fabricInt) fGameRenderer = findIntermediaryField(mc.getClass(), "net.minecraft.class_757", "field_1773");
                         else if (!obf17) fGameRenderer = findF(mc.getClass(), "gameRenderer");
                         makeAccessible(fGameRenderer);
                     }
@@ -365,6 +490,24 @@ public final class BenchProbeAgent {
                             } catch (Throwable t) {
                                 warnOnce(2048, "hideHand setRenderHand(false) failed", t);
                             }
+                        } else if (fabricInt) {
+                            if (fRenderHand == null) {
+                                // Fabric Intermediary GameRenderer.renderHand (setRenderHand only assigns this field).
+                                fRenderHand = findFType(gr.getClass(), boolean.class, "field_3992", "renderHand");
+                                makeAccessible(fRenderHand);
+                            }
+                            if (fRenderHand != null) {
+                                try {
+                                    fRenderHand.setBoolean(gr, false);
+                                    handHidden = true;
+                                } catch (Throwable t) {
+                                    warnOnce(2048, "hideHand renderHand field write failed", t);
+                                }
+                            } else if (hudHidden) {
+                                handHidden = true;
+                            } else {
+                                warnOnce(2048, "hideHand requested but renderHand toggle not found on " + gr.getClass().getName(), null);
+                            }
                         } else if (hudHidden) {
                             handHidden = true;
                         } else {
@@ -379,6 +522,164 @@ public final class BenchProbeAgent {
             } catch (Throwable t) {
                 warnOnce(4096, "applyHideHudAndHand failed", t);
             }
+        }
+        private static void applyTrialOverrides() {
+            String name = mcName;
+            if ((reqCamera == null && reqTime < 0L && reqRd <= 0) || overridesApplied || name == null) return;
+            if (mcState == 0) inspectMcClass();
+            if (mcState <= 0 || mInst == null) return;
+            overridesApplied = true;
+            Object mc;
+            try {
+                mc = mInst.invoke(null);
+            } catch (Throwable t) {
+                warnOnce(262144, "applyTrialOverrides failed to read Minecraft instance", t);
+                return;
+            }
+            if (mc == null) { overridesApplied = false; return; }
+            boolean obf21 = "fgo".equals(name);
+            boolean obf17 = "bao".equals(name);
+            boolean fabricInt = "net.minecraft.class_310".equals(name);
+            if (reqRd > 0) {
+                try {
+                    rdApplied = applyRenderDistance(mc, name, obf21, obf17, fabricInt);
+                    if (!rdApplied) warnOnce(65536, "rd=" + reqRd + " requested but renderDistance hook unavailable on " + name, null);
+                } catch (Throwable t) {
+                    warnOnce(65536, "apply renderDistance=" + reqRd + " failed", t);
+                }
+            }
+            if (reqTime >= 0L) {
+                try {
+                    timeApplied = applyWorldTime(mc, obf21, obf17, fabricInt);
+                    if (!timeApplied) warnOnce(32768, "time=" + reqTime + " requested but setDayTime hook unavailable on " + name, null);
+                } catch (Throwable t) {
+                    warnOnce(32768, "apply world_time_ticks=" + reqTime + " failed", t);
+                }
+            }
+            if (reqCamera != null) {
+                try {
+                    cameraApplied = applyCamera(mc, obf21, obf17, fabricInt);
+                    if (!cameraApplied) warnOnce(16384, "camera requested but player move hook unavailable on " + name, null);
+                } catch (Throwable t) {
+                    warnOnce(16384, "apply camera failed", t);
+                }
+            }
+        }
+        private static boolean applyRenderDistance(Object mc, String name, boolean obf21, boolean obf17, boolean fabricInt) throws Exception {
+            Object opts = resolveOptions(mc, name);
+            if (opts == null) return false;
+            Class<?> oc = opts.getClass();
+            if (obf17 || (!obf21 && !fabricInt)) {
+                Field fInt = obf17 ? findFType(oc, int.class, "c") : findFType(oc, int.class, "renderDistanceChunks", "field_151451_c");
+                if (fInt != null) {
+                    makeAccessible(fInt);
+                    if (fInt.getInt(opts) != reqRd) fInt.setInt(opts, reqRd);
+                    return true;
+                }
+                if (obf17) return false;
+            }
+            Object opt = null;
+            if (obf21) {
+                Method mg = optMethod(oc, "e");
+                if (mg != null && "fgr".equals(mg.getReturnType().getName())) opt = mg.invoke(opts);
+                if (opt == null) {
+                    Field fr = findFTypeName(oc, "fgr", "aq");
+                    if (fr != null) { makeAccessible(fr); opt = fr.get(opts); }
+                }
+            } else if (fabricInt) {
+                Method mg = optMethod(oc, "method_42503");
+                if (mg == null) mg = optMethod(oc, "getViewDistance");
+                if (mg != null && mg.getReturnType() != void.class) opt = mg.invoke(opts);
+            } else {
+                Method mg = optMethod(oc, "renderDistance");
+                if (mg != null && mg.getReturnType() != void.class) opt = mg.invoke(opts);
+                if (opt == null) {
+                    Field fr = findFObj(oc, "renderDistance");
+                    if (fr != null) { makeAccessible(fr); opt = fr.get(opts); }
+                }
+            }
+            if (opt == null) return false;
+            Class<?> tc = opt.getClass();
+            Method mGet, mSet;
+            if (obf21) {
+                mGet = optMethod(tc, "c");
+                mSet = optMethod(tc, "a", Object.class);
+            } else if (fabricInt) {
+                mGet = optMethod(tc, "getValue");
+                if (mGet == null) mGet = findUniqueInstanceMethod(tc, Object.class);
+                mSet = optMethod(tc, "setValue", Object.class);
+                if (mSet == null) mSet = findUniqueInstanceMethod(tc, void.class, Object.class);
+            } else {
+                mGet = optMethod(tc, "get");
+                mSet = optMethod(tc, "set", Object.class);
+            }
+            if (mSet == null || mSet.getReturnType() != void.class) return false;
+            if (mGet != null) {
+                Object cur = mGet.invoke(opt);
+                if (cur instanceof Number && ((Number) cur).intValue() == reqRd) return true;
+            }
+            mSet.invoke(opt, Integer.valueOf(reqRd));
+            return true;
+        }
+        private static boolean applyWorldTime(Object mc, boolean obf21, boolean obf17, boolean fabricInt) throws Exception {
+            Object lvl = fLvl != null ? fLvl.get(mc) : null;
+            if (lvl == null) return false;
+            Class<?> lc = lvl.getClass();
+            Method mSet = null;
+            if (obf21) mSet = optVoidMethod(lc, "c", long.class);
+            else if (obf17) mSet = optVoidMethod(lc, "b", long.class);
+            else if (fabricInt) {
+                mSet = optVoidMethod(lc, "setTimeOfDay", long.class);
+                if (mSet == null) mSet = optVoidMethod(lc, "setDayTime", long.class);
+                // ClientWorld (class_638) declares only method_29089 (setTime) and setTimeOfDay with (J)V in 1.21.1.
+                if (mSet == null) mSet = findUniqueDeclaredLongSetterExcluding(lc, "net.minecraft.class_638", "method_29089");
+            } else {
+                for (String mn : new String[] { "setDayTime", "setTimeOfDay", "setWorldTime", "func_72877_b" }) {
+                    mSet = optVoidMethod(lc, mn, long.class);
+                    if (mSet != null) break;
+                }
+            }
+            if (mSet == null) return false;
+            mSet.invoke(lvl, Long.valueOf(reqTime));
+            return true;
+        }
+        private static boolean applyCamera(Object mc, boolean obf21, boolean obf17, boolean fabricInt) throws Exception {
+            if (fPlayer == null) {
+                Class<?> mcCls = mc.getClass();
+                if (obf21) fPlayer = findFTypeName(mcCls, "geb", "s");
+                else if (obf17) fPlayer = findFTypeName(mcCls, "bjk", "h");
+                else if (fabricInt) fPlayer = findIntermediaryField(mcCls, "net.minecraft.class_746", "field_1724");
+                else fPlayer = findFObj(mcCls, "player", "thePlayer", "field_71439_g");
+                makeAccessible(fPlayer);
+            }
+            Object player = fPlayer != null ? fPlayer.get(mc) : null;
+            if (player == null) return false;
+            Class<?> pc = player.getClass();
+            Method mMove = null;
+            if (obf21) mMove = optVoidMethod(pc, "a", double.class, double.class, double.class, float.class, float.class);
+            else if (obf17) mMove = optVoidMethod(pc, "b", double.class, double.class, double.class, float.class, float.class);
+            else if (fabricInt) {
+                for (String mn : new String[] { "method_5641", "method_5808", "updatePositionAndAngles", "refreshPositionAndAngles", "absMoveTo", "absSnapTo" }) {
+                    mMove = optVoidMethod(pc, mn, double.class, double.class, double.class, float.class, float.class);
+                    if (mMove != null) break;
+                }
+            } else {
+                for (String mn : new String[] { "absSnapTo", "absMoveTo", "setLocationAndAngles", "func_70012_b", "moveTo" }) {
+                    mMove = optVoidMethod(pc, mn, double.class, double.class, double.class, float.class, float.class);
+                    if (mMove != null) break;
+                }
+            }
+            if (mMove == null) return false;
+            float yaw = (float) reqCamera[3], pitch = (float) reqCamera[4];
+            mMove.invoke(player, Double.valueOf(reqCamera[0]), Double.valueOf(reqCamera[1]), Double.valueOf(reqCamera[2]),
+                Float.valueOf(yaw), Float.valueOf(pitch));
+            if (!obf21 && !obf17 && !fabricInt) {
+                for (String mn : new String[] { "setYHeadRot", "setRotationYawHead", "func_70034_d" }) {
+                    Method mHead = optVoidMethod(pc, mn, float.class);
+                    if (mHead != null) { mHead.invoke(player, Float.valueOf(yaw)); break; }
+                }
+            }
+            return true;
         }
         private static Class<?> findGl11() {
             ClassLoader[] cls = { glCl, swapCl, mcCl, Thread.currentThread().getContextClassLoader() };
@@ -517,22 +818,80 @@ public final class BenchProbeAgent {
                 Method mRead = gl.getMethod("glReadPixels", int.class, int.class, int.class, int.class, int.class, int.class, ByteBuffer.class);
                 Method mErr = optMethod(gl, "glGetError");
                 Method mReadBuf = optMethod(gl, "glReadBuffer", int.class);
+                ClassLoader glLoader = gl.getClassLoader();
+                Method mBindFbo = findGlMethod(glLoader, "org.lwjgl.opengl.GL30", "glBindFramebuffer", int.class, int.class);
+                if (mBindFbo == null) mBindFbo = findGlMethod(glLoader, "org.lwjgl.opengl.ARBFramebufferObject", "glBindFramebuffer", int.class, int.class);
+                Method mBindBuf = findGlMethod(glLoader, "org.lwjgl.opengl.GL15", "glBindBuffer", int.class, int.class);
+                if (mErr != null) drainGlErr(mErr);
+                int prevReadFbo = glInt(mGetInt, GL_READ_FRAMEBUFFER_BINDING);
+                boolean haveReadFbo = (mErr == null || glInt0(mErr) == 0);
+                if (!haveReadFbo) { prevReadFbo = 0; drainGlErr(mErr); }
+                int prevPbo = glInt(mGetInt, GL_PIXEL_PACK_BUFFER_BINDING);
+                boolean havePbo = (mErr == null || glInt0(mErr) == 0);
+                if (!havePbo) { prevPbo = 0; drainGlErr(mErr); }
                 int prevAlign = glInt(mGetInt, 0x0D05), prevRowLen = glInt(mGetInt, 0x0D02);
                 int prevSkipRows = glInt(mGetInt, 0x0D03), prevSkipPix = glInt(mGetInt, 0x0D04);
-                int prevReadBuf = mReadBuf != null ? glInt(mGetInt, 0x0C02) : 0;
-                boolean changedReadBuf = false;
+                int prevReadBuf = 0;
+                boolean changedReadBuf = false, changedReadFbo = false, changedPbo = false, changedPack = false;
                 ByteBuffer buf = ByteBuffer.allocateDirect(glW * glH * 4);
                 try {
-                    if (mErr != null) for (int i = 0; i < 16 && glInt0(mErr) != 0; i++) {}
+                    if (mErr != null) drainGlErr(mErr);
+                    if (haveReadFbo) {
+                        if (mBindFbo == null) {
+                            if (prevReadFbo != 0) { warn("verifyPng aborted: read FBO " + prevReadFbo + " bound but glBindFramebuffer unavailable", null); return; }
+                        } else {
+                            try {
+                                mBindFbo.invoke(null, Integer.valueOf(GL_READ_FRAMEBUFFER), Integer.valueOf(0));
+                                int ferr = mErr != null ? glInt0(mErr) : 0;
+                                if (ferr != 0) {
+                                    drainGlErr(mErr);
+                                    if (prevReadFbo != 0) { warn("verifyPng aborted: glBindFramebuffer(0) error 0x" + Integer.toHexString(ferr), null); return; }
+                                } else {
+                                    changedReadFbo = true;
+                                }
+                            } catch (Throwable ft) {
+                                if (prevReadFbo != 0) { warn("verifyPng aborted: failed to unbind read FBO " + prevReadFbo, ft); return; }
+                                warn("verifyPng skipped GL_READ_FRAMEBUFFER bind(0)", ft);
+                            }
+                        }
+                    }
+                    if (havePbo) {
+                        if (mBindBuf == null) {
+                            if (prevPbo != 0) { warn("verifyPng aborted: pixel pack buffer " + prevPbo + " bound but glBindBuffer unavailable", null); return; }
+                        } else {
+                            try {
+                                mBindBuf.invoke(null, Integer.valueOf(GL_PIXEL_PACK_BUFFER), Integer.valueOf(0));
+                                int perr = mErr != null ? glInt0(mErr) : 0;
+                                if (perr != 0) {
+                                    drainGlErr(mErr);
+                                    if (prevPbo != 0) { warn("verifyPng aborted: glBindBuffer(0) error 0x" + Integer.toHexString(perr), null); return; }
+                                } else {
+                                    changedPbo = true;
+                                }
+                            } catch (Throwable bt) {
+                                if (prevPbo != 0) { warn("verifyPng aborted: failed to unbind pixel pack buffer " + prevPbo, bt); return; }
+                                warn("verifyPng skipped GL_PIXEL_PACK_BUFFER bind(0)", bt);
+                            }
+                        }
+                    }
+                    // GL_READ_BUFFER is per-framebuffer state; inspect and adjust it while default FBO 0 is bound.
+                    if (mReadBuf != null) {
+                        prevReadBuf = glInt(mGetInt, 0x0C02);
+                        if (mErr == null || glInt0(mErr) == 0) {
+                            if (prevReadBuf == 0x0405) {
+                                mReadBuf.invoke(null, Integer.valueOf(0x0404));
+                                if (mErr != null && glInt0(mErr) != 0) { drainGlErr(mErr); mReadBuf.invoke(null, Integer.valueOf(prevReadBuf)); }
+                                else changedReadBuf = true;
+                            }
+                        } else {
+                            drainGlErr(mErr);
+                        }
+                    }
+                    changedPack = true;
                     mStore.invoke(null, Integer.valueOf(0x0D05), Integer.valueOf(1));
                     mStore.invoke(null, Integer.valueOf(0x0D02), Integer.valueOf(0));
                     mStore.invoke(null, Integer.valueOf(0x0D03), Integer.valueOf(0));
                     mStore.invoke(null, Integer.valueOf(0x0D04), Integer.valueOf(0));
-                    if (mReadBuf != null && prevReadBuf == 0x0405) {
-                        mReadBuf.invoke(null, Integer.valueOf(0x0404));
-                        if (mErr != null && glInt0(mErr) != 0) mReadBuf.invoke(null, Integer.valueOf(prevReadBuf));
-                        else changedReadBuf = true;
-                    }
                     mRead.invoke(null, Integer.valueOf(0), Integer.valueOf(0), Integer.valueOf(glW), Integer.valueOf(glH),
                         Integer.valueOf(0x1908), Integer.valueOf(0x1401), buf);
                     if (mErr != null) {
@@ -540,14 +899,28 @@ public final class BenchProbeAgent {
                         if (err != 0) { warn("verifyPng failed: glReadPixels error 0x" + Integer.toHexString(err), null); return; }
                     }
                 } finally {
-                    int safeAlign = (prevAlign == 1 || prevAlign == 2 || prevAlign == 4 || prevAlign == 8) ? prevAlign : 4;
-                    try {
-                        mStore.invoke(null, Integer.valueOf(0x0D05), Integer.valueOf(safeAlign));
-                        mStore.invoke(null, Integer.valueOf(0x0D02), Integer.valueOf(Math.max(0, prevRowLen)));
-                        mStore.invoke(null, Integer.valueOf(0x0D03), Integer.valueOf(Math.max(0, prevSkipRows)));
-                        mStore.invoke(null, Integer.valueOf(0x0D04), Integer.valueOf(Math.max(0, prevSkipPix)));
-                        if (changedReadBuf) mReadBuf.invoke(null, Integer.valueOf(prevReadBuf));
-                    } catch (Throwable rt) { warn("verifyPng failed to restore GL pack state", rt); }
+                    if (changedPack) {
+                        int safeAlign = (prevAlign == 1 || prevAlign == 2 || prevAlign == 4 || prevAlign == 8) ? prevAlign : 4;
+                        try {
+                            mStore.invoke(null, Integer.valueOf(0x0D05), Integer.valueOf(safeAlign));
+                            mStore.invoke(null, Integer.valueOf(0x0D02), Integer.valueOf(Math.max(0, prevRowLen)));
+                            mStore.invoke(null, Integer.valueOf(0x0D03), Integer.valueOf(Math.max(0, prevSkipRows)));
+                            mStore.invoke(null, Integer.valueOf(0x0D04), Integer.valueOf(Math.max(0, prevSkipPix)));
+                        } catch (Throwable rt) { warn("verifyPng failed to restore GL pack state", rt); }
+                    }
+                    // Restore GL_READ_BUFFER while default FBO 0 is still bound.
+                    if (changedReadBuf) {
+                        try { mReadBuf.invoke(null, Integer.valueOf(prevReadBuf)); }
+                        catch (Throwable rt) { warn("verifyPng failed to restore GL_READ_BUFFER", rt); }
+                    }
+                    if (changedPbo) {
+                        try { mBindBuf.invoke(null, Integer.valueOf(GL_PIXEL_PACK_BUFFER), Integer.valueOf(Math.max(0, prevPbo))); }
+                        catch (Throwable rt) { warn("verifyPng failed to restore GL_PIXEL_PACK_BUFFER", rt); }
+                    }
+                    if (changedReadFbo) {
+                        try { mBindFbo.invoke(null, Integer.valueOf(GL_READ_FRAMEBUFFER), Integer.valueOf(Math.max(0, prevReadFbo))); }
+                        catch (Throwable rt) { warn("verifyPng failed to restore GL_READ_FRAMEBUFFER", rt); }
+                    }
                 }
                 int totalBytes = glW * glH * 4;
                 for (int i = 3; i < totalBytes; i += 4) buf.put(i, (byte) 0xFF);
@@ -668,6 +1041,13 @@ public final class BenchProbeAgent {
                     .append(",\"warmup_frames\":").append(warmCfg).append(",\"measured_frames\":").append(count)
                     .append(",\"verify_png_written\":").append(verifyPngWritten).append(",\"verify_png_sha256\":").append(jsonEscape(verifyPngSha256))
                     .append(",\"hud_hidden\":").append(hudHidden).append(",\"hand_hidden\":").append(handHidden)
+                    .append(",\"camera\":");
+                appendCameraJson(sb, reqCamera);
+                sb.append(",\"world_time_ticks\":").append(reqTime >= 0L ? Long.toString(reqTime) : "null")
+                    .append(",\"render_distance\":").append(reqRd > 0 ? Integer.toString(reqRd) : "null")
+                    .append(",\"camera_applied\":").append(cameraApplied)
+                    .append(",\"time_applied\":").append(timeApplied)
+                    .append(",\"render_distance_applied\":").append(rdApplied)
                     .append(",\"frame_ns\":[");
                 for (int i = 0; i < count; i++) { if (i > 0) sb.append(','); sb.append(samples[i]); }
                 Path out = Paths.get(outPath).toAbsolutePath(), tmp = out.resolveSibling(out.getFileName().toString() + ".tmp");
@@ -704,8 +1084,79 @@ public final class BenchProbeAgent {
         private static void warnOnce(int bit, String msg, Throwable t) { if ((warnMask & bit) == 0) { warnMask |= bit; warn(msg, t); } }
         private static int glInt(Method m, int pname) throws Exception { return ((Number) m.invoke(null, Integer.valueOf(pname))).intValue(); }
         private static int glInt0(Method m) throws Exception { return ((Number) m.invoke(null)).intValue(); }
+        private static void drainGlErr(Method mErr) throws Exception {
+            for (int i = 0; i < 16 && glInt0(mErr) != 0; i++) {}
+        }
+        private static Method findGlMethod(ClassLoader cl, String className, String methodName, Class<?>... params) {
+            try {
+                Class<?> c = Class.forName(className, false, cl);
+                Method m = c.getMethod(methodName, params);
+                return Modifier.isStatic(m.getModifiers()) ? m : null;
+            } catch (ClassNotFoundException e) {
+                return null;
+            } catch (NoSuchMethodException e) {
+                return null;
+            } catch (Throwable t) {
+                warnOnce(131072, "lookup " + className + "." + methodName + " failed", t);
+                return null;
+            }
+        }
+        private static void appendCameraJson(StringBuilder sb, double[] cam) {
+            if (cam == null || cam.length != 5) { sb.append("null"); return; }
+            sb.append('[');
+            for (int i = 0; i < 5; i++) {
+                if (i > 0) sb.append(',');
+                double v = cam[i];
+                sb.append(Double.toString(v == 0.0 ? 0.0 : v));
+            }
+            sb.append(']');
+        }
         private static Method optMethod(Class<?> c, String name, Class<?>... params) {
             try { return c.getMethod(name, params); } catch (NoSuchMethodException e) { return null; }
+        }
+        private static Method optVoidMethod(Class<?> c, String name, Class<?>... params) {
+            Method m = optMethod(c, name, params);
+            return (m != null && m.getReturnType() == void.class) ? m : null;
+        }
+        private static Method findUniqueStaticMethod(Class<?> c, Class<?> retType, Class<?>... params) {
+            Method found = null;
+            for (Method m : c.getMethods()) {
+                int mod = m.getModifiers();
+                if (!Modifier.isStatic(mod) || m.isSynthetic() || m.isBridge()) continue;
+                if (m.getReturnType() == retType && Arrays.equals(m.getParameterTypes(), params)) {
+                    if (found != null) return null;
+                    found = m;
+                }
+            }
+            return found;
+        }
+        private static Method findUniqueInstanceMethod(Class<?> c, Class<?> retType, Class<?>... params) {
+            Method found = null;
+            for (Method m : c.getMethods()) {
+                if (Modifier.isStatic(m.getModifiers()) || m.isSynthetic() || m.isBridge() || m.getDeclaringClass() == Object.class) continue;
+                if (m.getReturnType() == retType && Arrays.equals(m.getParameterTypes(), params)) {
+                    if (found != null) return null;
+                    found = m;
+                }
+            }
+            return found;
+        }
+        private static Method findUniqueDeclaredLongSetterExcluding(Class<?> c, String targetClassName, String excludedName) {
+            for (Class<?> cur = c; cur != null && cur != Object.class; cur = cur.getSuperclass()) {
+                if (!targetClassName.equals(cur.getName())) continue;
+                Method found = null;
+                for (Method m : cur.getDeclaredMethods()) {
+                    int mod = m.getModifiers();
+                    if (!Modifier.isPublic(mod) || Modifier.isStatic(mod) || m.isSynthetic() || m.isBridge()) continue;
+                    Class<?>[] pts = m.getParameterTypes();
+                    if (m.getReturnType() == void.class && pts.length == 1 && pts[0] == long.class && !excludedName.equals(m.getName())) {
+                        if (found != null) return null;
+                        found = m;
+                    }
+                }
+                return found;
+            }
+            return null;
         }
         private static int pInt(String k, int def, int min) { return Math.max(min, Integer.getInteger("bench.probe." + k, def).intValue()); }
         private static String mb(long b) { return b >= 0L ? fmt(b / 1048576.0, 1) : "null"; }
@@ -714,6 +1165,13 @@ public final class BenchProbeAgent {
             for (String n : ns) {
                 try { return c.getField(n); } catch (NoSuchFieldException e) { /* check declared */ }
                 try { return c.getDeclaredField(n); } catch (NoSuchFieldException e) { /* try next name */ }
+            }
+            return null;
+        }
+        private static Field findFObj(Class<?> c, String... ns) {
+            for (String n : ns) {
+                Field f = findF(c, n);
+                if (f != null && !f.getType().isPrimitive()) return f;
             }
             return null;
         }
@@ -730,6 +1188,35 @@ public final class BenchProbeAgent {
                 if (f != null && typeName.equals(f.getType().getName())) return f;
             }
             return null;
+        }
+        private static Field findUniqueFieldByTypeName(Class<?> c, String typeName) {
+            Field found = null;
+            for (Field f : c.getDeclaredFields()) {
+                if (Modifier.isStatic(f.getModifiers())) continue;
+                if (typeName.equals(f.getType().getName())) {
+                    if (found != null) return null;
+                    found = f;
+                }
+            }
+            return found;
+        }
+        private static Field findUniqueInstanceFieldByType(Class<?> c, Class<?> type) {
+            Field found = null;
+            for (Field f : c.getDeclaredFields()) {
+                if (Modifier.isStatic(f.getModifiers())) continue;
+                if (f.getType() == type) {
+                    if (found != null) return null;
+                    found = f;
+                }
+            }
+            return found;
+        }
+        private static Field findIntermediaryField(Class<?> c, String typeName, String fieldName) {
+            Field f = findFTypeName(c, typeName, fieldName);
+            if (f != null) return f;
+            f = findFObj(c, fieldName);
+            if (f != null) return f;
+            return findUniqueFieldByTypeName(c, typeName);
         }
         private static void makeAccessible(Field f) {
             if (f == null) return;
