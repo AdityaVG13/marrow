@@ -47,6 +47,12 @@ pub const KEY_ACTION_UP: u8 = 0u8
 /// Virtual key action code representing key press in `pending_keys`.
 pub const KEY_ACTION_DOWN: u8 = 1u8
 
+/// Maximum number of queued `POST /config` updates retained in `pending_configs`.
+pub const MAX_PENDING_CONFIGS: u64 = 256u64
+
+/// Maximum UTF-8 byte length allowed for a `POST /config` key or value.
+pub const MAX_CONFIG_STR_BYTES: u64 = 256u64
+
 /// Maximum UTF-8 byte length written for any single escaped log string.
 priv const MAX_LOG_STR_BYTES: u64 = 1024u64
 
@@ -115,6 +121,14 @@ pub struct PendingReload {
     pub slot: u32
     /// Optional path to the rebuilt dynamic library (`""` reloads the existing path).
     pub path: str
+}
+
+/// Queued runtime configuration update emitted by `POST /config` and drained by `runtime`.
+pub struct ConfigUpdate {
+    /// Config key.
+    pub key: str
+    /// Config value.
+    pub value: str
 }
 
 /// Asynchronous `POST /wait` request parked without blocking the render loop.
@@ -241,6 +255,8 @@ pub struct AgentServer {
     pub trace_active: bool
     /// Queued world-mutation and admin actions drained by `runtime` via `take_pending_world_actions`.
     pub pending_world_actions: Vec<WorldAction>
+    /// Queued runtime config updates drained by `runtime` via `take_pending_configs`.
+    pub pending_configs: Vec<ConfigUpdate>
     /// `true` once `wire.HOST_FLAG_SPLASH_DONE` is set in `HostFrame.host_flags`.
     pub splash_done: bool
     /// Most recent frame draw-call count reported on `GET /bench` (`0` when unset).
@@ -881,6 +897,7 @@ pub fn new_offline(game_dir: str, mc_ver: str, token: str, port: u32) -> AgentSe
         trace: diag.TraceRing.new(),
         trace_active: false,
         pending_world_actions: Vec.new<WorldAction>(),
+        pending_configs: Vec.new<ConfigUpdate>(),
         splash_done: false,
         draw_calls: 0u32,
         log_head: 0u64,
@@ -1126,6 +1143,13 @@ pub fn take_pending_knobs(mut srv: AgentServer) -> Vec<(str, f32)> {
     out
 }
 
+/// Drains and returns all queued `ConfigUpdate` entries from `srv`.
+pub fn take_pending_configs(mut srv: AgentServer) -> Vec<ConfigUpdate> {
+    let out: Vec<ConfigUpdate> = move srv.pending_configs
+    srv.pending_configs = Vec.new<ConfigUpdate>()
+    out
+}
+
 /// Consumes any pending shader pack switch, returning `.Some((index, instant))` or `.None`.
 pub fn take_pending_pack(mut srv: AgentServer) -> Option<(u32, bool)> {
     if srv.pending_pack < 0i32 {
@@ -1309,6 +1333,8 @@ priv fn status_reason(code: u16) -> str {
     if code == 404u16 { return "Not Found" }
     if code == 405u16 { return "Method Not Allowed" }
     if code == 408u16 { return "Request Timeout" }
+    if code == 413u16 { return "Payload Too Large" }
+    if code == 429u16 { return "Too Many Requests" }
     if code == 503u16 { return "Service Unavailable" }
     "Error"
 }
@@ -1959,6 +1985,7 @@ priv fn is_server_idle(srv: AgentServer) -> bool {
         && srv.pending_cmds.is_empty()
         && srv.pending_knobs.is_empty()
         && srv.pending_world_actions.is_empty()
+        && srv.pending_configs.is_empty()
         && srv.pending_pack < 0i32
         && bot.is_idle(srv.bot_ctrl)
 }
@@ -2428,6 +2455,9 @@ priv fn dispatch_http_core(
     now_ns: u64,
     raw_req: [u8],
 ) -> DispatchOutcome {
+    if raw_req.len() > MAX_REQ_BYTES {
+        return .Reply(build_json_response(413u16, "{\"error\":\"payload_too_large\"}"))
+    }
     let .Some((hdr_end, body_start)) = find_header_end(raw_req) else {
         return .Reply(build_json_response(400u16, "{\"error\":\"bad_request\"}"))
     }
@@ -2574,6 +2604,14 @@ priv fn dispatch_http_core(
     if eq_str_bytes("/trace/last", path) {
         if !is_get { return .Reply(build_json_response(405u16, "{\"error\":\"method_not_allowed\"}")) }
         return .Reply(handle_trace_last(srv))
+    }
+    if eq_str_bytes("/trace/export", path) {
+        if !is_get { return .Reply(build_json_response(405u16, "{\"error\":\"method_not_allowed\"}")) }
+        return .Reply(handle_trace_last(srv))
+    }
+    if eq_str_bytes("/config", path) {
+        if !is_post { return .Reply(build_json_response(405u16, "{\"error\":\"method_not_allowed\"}")) }
+        return .Reply(handle_config_post(mut srv, body))
     }
 
     .Reply(build_json_response(404u16, "{\"error\":\"not_found\"}"))

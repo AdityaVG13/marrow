@@ -737,3 +737,309 @@ test "zero alloc budget on lookups and roll_loot" {
     let acc: u64 = zero_alloc_hot_probe(raw, clot_img, blk_h, itm_h, lt)
     assert acc > 0u64
 }
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_shape_probe(
+    raw_plain: [u8],
+    raw_shaped: [u8],
+    h_node: u64,
+    h_slab: u64,
+    h_empty: u64,
+    h_cube: u64,
+    h_missing: u64
+) -> u64 {
+    let acc: u64 = 0u64
+    if verify_header(raw_shaped).is_ok() { acc += 1u64 }
+    if verify_digest(raw_shaped).is_ok() { acc += 2u64 }
+    acc += block_shape_count(raw_plain).to_u64()
+    acc += block_shape_count(raw_shaped).to_u64()
+    let b0: BlockShapeBox = block_shape_at(raw_shaped, 0u32)
+    let b_oob: BlockShapeBox = block_shape_at(raw_shaped, 999u32)
+    let b_plain: BlockShapeBox = block_shape_at(raw_plain, 0u32)
+    acc += b0.max_x.to_u64() + b_oob.max_x.to_u64() + b_plain.max_y.to_u64()
+    if find_block_shape(raw_shaped, h_node) is .Some(sn) {
+        acc += BlockShapeBox.pack_u48(sn) & 0xFFFFu64
+        acc += BlockShapeBox.unpack_u48(BlockShapeBox.pack_u48(sn)).min_x.to_u64()
+    }
+    if find_block_shape(raw_shaped, h_slab) is .Some(ss) { acc += ss.max_y.to_u64() }
+    if find_block_shape(raw_shaped, h_empty) is .Some(se) { acc += se.max_x.to_u64() }
+    if find_block_shape(raw_shaped, h_cube) is .Some(sc) { acc += sc.max_z.to_u64() }
+    if find_block_shape(raw_shaped, h_missing).is_none() { acc += 7u64 }
+    if find_block_shape(raw_plain, h_cube) is .Some(sp) { acc += sp.max_x.to_u64() }
+    acc
+}
+
+test "state_bits canonical constants non-overlapping and roundtrip" {
+    assert STATE_FACING == 1u16
+    assert STATE_LIT == 2u16
+    assert STATE_TIER == 4u16
+    assert STATE_AXIS == 8u16
+    assert STATE_OPEN == 16u16
+    assert STATE_POWERED == 32u16
+    assert STATE_WATERLOGGED == 64u16
+    assert STATE_ACTIVE == 128u16
+    assert STATE_FACING_6 == 256u16
+
+    let bits: [u16; 9] = [
+        STATE_FACING,
+        STATE_LIT,
+        STATE_TIER,
+        STATE_AXIS,
+        STATE_OPEN,
+        STATE_POWERED,
+        STATE_WATERLOGGED,
+        STATE_ACTIVE,
+        STATE_FACING_6,
+    ]
+    let combined: u16 = 0u16
+    let i: u64 = 0u64
+    while i < 9u64 {
+        assert bits[i] != 0u16
+        assert (combined & bits[i]) == 0u16
+        combined = combined | bits[i]
+        i += 1u64
+    }
+    assert combined == 0x01FFu16
+
+    // Round-trip each bit individually plus combined mask through MCNT and check wire offset 30.
+    let b: ContentPackBuilder = ContentPackBuilder.new()
+    i = 0u64
+    while i < 9u64 {
+        let d: BlockDef = make_block_def(i.to_u32())
+        d.state_bits = bits[i]
+        b.add_block("marrow", fmt_path("st_", i.to_u32()), d)
+        i += 1u64
+    }
+    let all_d: BlockDef = make_block_def(99u32)
+    all_d.state_bits = combined
+    b.add_block("marrow", "st_all", all_d)
+    let raw: Vec<u8> = b.finish()
+
+    assert verify_digest(raw).is_ok()
+    assert wire.get_u32_le(raw, CONTENT_HEADER_BYTES + 8u64) == STRIDE_BLOCK
+    assert STRIDE_BLOCK == 48u32
+    let blk_off: u64 = wire.get_u32_le(raw, CONTENT_HEADER_BYTES).to_u64()
+
+    i = 0u64
+    while i < 9u64 {
+        let h: u64 = id_hash("marrow", fmt_path("st_", i.to_u32()))
+        let .Some(idx) = find_index(raw, TBL_BLOCK, h) else {
+            assert false
+            return
+        }
+        let .Some(got) = block_at(raw, idx) else {
+            assert false
+            return
+        }
+        assert got.state_bits == bits[i]
+        let rec: u64 = blk_off + idx.to_u64() * 48u64
+        assert wire.get_u16_le(raw, rec + 30u64) == bits[i]
+        assert raw[rec + 27u64] == 0u8
+        i += 1u64
+    }
+    let .Some(got_all) = find_block(raw, id_hash("marrow", "st_all")) else {
+        assert false
+        return
+    }
+    assert got_all.state_bits == combined
+}
+
+test "BlockShapeBox pack_u48 unpack_u48 edge cases" {
+    let full: BlockShapeBox = BlockShapeBox.full_cube()
+    assert full.min_x == 0u8 && full.min_y == 0u8 && full.min_z == 0u8
+    assert full.max_x == 16u8 && full.max_y == 16u8 && full.max_z == 16u8
+    assert BlockShapeBox.is_full_cube(full)
+    assert BlockShapeBox.is_valid(full)
+    assert BlockShapeBox.pack_u48(full) == 0u64
+    assert BlockShapeBox.unpack_u48(0u64) == full
+    // High 16 bits are ignored on unpack.
+    assert BlockShapeBox.unpack_u48(0xFFFF_0000_0000_0000u64) == full
+
+    let emp: BlockShapeBox = BlockShapeBox.empty()
+    assert !BlockShapeBox.is_full_cube(emp)
+    assert BlockShapeBox.is_valid(emp)
+    let emp_packed: u64 = BlockShapeBox.pack_u48(emp)
+    assert emp_packed == 0x0000_1010_1000_0000u64
+    assert BlockShapeBox.unpack_u48(emp_packed) == emp
+
+    let node: BlockShapeBox = BlockShapeBox.new(3u8, 3u8, 3u8, 13u8, 13u8, 13u8)
+    assert BlockShapeBox.pack_u48(node) == 0x0000_0303_0303_0303u64
+    assert BlockShapeBox.unpack_u48(BlockShapeBox.pack_u48(node)) == node
+
+    // Sweep representative axis values across 0..=16.
+    let vals: [u8; 6] = [0u8, 1u8, 4u8, 8u8, 15u8, 16u8]
+    let a: u64 = 0u64
+    while a < 6u64 {
+        let c: u64 = a
+        while c < 6u64 {
+            let box_v: BlockShapeBox = BlockShapeBox.new(vals[a], 0u8, vals[a], vals[c], vals[c], 16u8)
+            assert BlockShapeBox.is_valid(box_v)
+            let p: u64 = BlockShapeBox.pack_u48(box_v)
+            assert (p >> 48u64) == 0u64
+            assert (p == 0u64) == BlockShapeBox.is_full_cube(box_v)
+            assert BlockShapeBox.unpack_u48(p) == box_v
+            c += 1u64
+        }
+        a += 1u64
+    }
+
+    // Out-of-range and inverted boxes are clamped and ordered cleanly.
+    let bad: BlockShapeBox = BlockShapeBox.new(20u8, 12u8, 5u8, 2u8, 4u8, 255u8)
+    assert !BlockShapeBox.is_valid(bad)
+    let norm: BlockShapeBox = BlockShapeBox.unpack_u48(BlockShapeBox.pack_u48(bad))
+    assert norm == BlockShapeBox.new(2u8, 4u8, 5u8, 16u8, 12u8, 16u8)
+    assert BlockShapeBox.is_valid(norm)
+
+    // Corrupt packed bytes (all 0xFF) never underflow and stay valid.
+    let corrupt_u: BlockShapeBox = BlockShapeBox.unpack_u48(0xFFFF_FFFF_FFFF_FFFFu64)
+    assert corrupt_u == full
+    let inv_u: BlockShapeBox = BlockShapeBox.unpack_u48(0x0000_0A0A_0A0C_0C0Cu64)
+    assert inv_u == BlockShapeBox.new(6u8, 6u8, 6u8, 12u8, 12u8, 12u8)
+}
+
+test "MCNT optional trailing MSHP block shapes roundtrip determinism and zero-overhead" {
+    let full: BlockShapeBox = BlockShapeBox.full_cube()
+    let node: BlockShapeBox = BlockShapeBox.new(3u8, 3u8, 3u8, 13u8, 13u8, 13u8)
+    let slab: BlockShapeBox = BlockShapeBox.new(0u8, 0u8, 0u8, 16u8, 8u8, 16u8)
+    let emp: BlockShapeBox = BlockShapeBox.empty()
+
+    // Full-cube-only pack emits zero trailing bytes and stays byte-identical to add_block.
+    let bp1: ContentPackBuilder = ContentPackBuilder.new()
+    bp1.add_block("marrow", "cube", make_block_def(1u32))
+    let raw_plain: Vec<u8> = bp1.finish()
+
+    let bp2: ContentPackBuilder = ContentPackBuilder.new()
+    bp2.add_block_with_shape("marrow", "cube", make_block_def(1u32), full)
+    assert !bp2.with_shape_box("marrow", "missing_block", node)
+    assert bp2.with_shape_box("marrow", "cube", slab)
+    assert bp2.with_shape_box("marrow", "cube", full)
+    let raw_plain2: Vec<u8> = bp2.finish()
+
+    assert std.bytes.eq(raw_plain, raw_plain2)
+    assert wire.get_u32_le(raw_plain, 8u64) == CONTENT_FLAG_BLAKE3
+    assert wire.get_u32_le(raw_plain, CONTENT_HEADER_BYTES + 12u64) == 0u32
+    assert block_shape_count(raw_plain) == 0u32
+    assert find_block_shape(raw_plain, id_hash("marrow", "cube")) == .Some(full)
+    assert find_block_shape(raw_plain, id_hash("marrow", "missing_block")) is .None
+
+    // Forward vs reverse insertion order with mixed add_block_with_shape and with_shape_box.
+    let bf: ContentPackBuilder = ContentPackBuilder.new()
+    bf.add_block_with_shape("laserio", "laser_node", make_block_def(10u32), node)
+    bf.add_block("marrow", "cube", make_block_def(11u32))
+    bf.add_block("marrow", "slab", make_block_def(12u32))
+    assert bf.with_shape_box("marrow", "slab", slab)
+    bf.add_block_with_shape("marrow", "no_col", make_block_def(13u32), emp)
+    let raw_fwd: Vec<u8> = bf.finish()
+
+    let br: ContentPackBuilder = ContentPackBuilder.new()
+    br.add_block("marrow", "no_col", make_block_def(13u32))
+    br.add_block_with_shape("marrow", "slab", make_block_def(12u32), slab)
+    br.add_block_with_shape("marrow", "cube", make_block_def(11u32), full)
+    br.add_block("laserio", "laser_node", make_block_def(10u32))
+    assert br.with_shape_box("marrow", "no_col", emp)
+    assert br.with_shape_box("laserio", "laser_node", node)
+    let raw_rev: Vec<u8> = br.finish()
+
+    assert std.bytes.eq(raw_fwd, raw_rev)
+    assert verify_header(raw_fwd).is_ok()
+    assert verify_digest(raw_fwd).is_ok()
+
+    // Header/directory backward-compatibility invariants for ClotContentReader.java.
+    assert wire.get_u32_le(raw_fwd, 0u64) == CONTENT_MAGIC
+    assert wire.get_u32_le(raw_fwd, 4u64) == CONTENT_VERSION
+    assert wire.get_u32_le(raw_fwd, 8u64) == (CONTENT_FLAG_BLAKE3 | CONTENT_FLAG_BLOCK_SHAPES)
+    assert wire.get_u32_le(raw_fwd, 12u64) == TABLE_COUNT.to_u32()
+    assert wire.get_u64_le(raw_fwd, 16u64) == raw_fwd.len()
+    assert wire.get_u32_le(raw_fwd, CONTENT_HEADER_BYTES + 8u64) == STRIDE_BLOCK
+    let pool_off: u64 = wire.get_u32_le(raw_fwd, 24u64).to_u64()
+    let pool_len: u64 = wire.get_u32_le(raw_fwd, 28u64).to_u64()
+    let ext_off: u64 = wire.get_u32_le(raw_fwd, CONTENT_HEADER_BYTES + 12u64).to_u64()
+    assert ext_off >= pool_off + pool_len
+    assert (ext_off & 7u64) == 0u64
+    assert wire.get_u32_le(raw_fwd, ext_off) == BLOCK_SHAPE_MAGIC
+    assert wire.get_u32_le(raw_fwd, ext_off + 4u64) == 3u32
+    assert wire.get_u32_le(raw_fwd, ext_off + 8u64) == STRIDE_BLOCK_SHAPE
+    assert raw_fwd.len() == ext_off + BLOCK_SHAPE_HEADER_BYTES + 3u64 * STRIDE_BLOCK_SHAPE.to_u64()
+
+    // Other 15 directory reserved slots stay zero.
+    let t: u64 = 1u64
+    while t < TABLE_COUNT {
+        assert wire.get_u32_le(raw_fwd, CONTENT_HEADER_BYTES + t * 16u64 + 12u64) == 0u32
+        t += 1u64
+    }
+
+    assert count_of(raw_fwd, TBL_BLOCK) == 4u32
+    assert block_shape_count(raw_fwd) == 3u32
+    assert find_block_shape(raw_fwd, id_hash("laserio", "laser_node")) == .Some(node)
+    assert find_block_shape(raw_fwd, id_hash("marrow", "slab")) == .Some(slab)
+    assert find_block_shape(raw_fwd, id_hash("marrow", "no_col")) == .Some(emp)
+    assert find_block_shape(raw_fwd, id_hash("marrow", "cube")) == .Some(full)
+    assert find_block_shape(raw_fwd, id_hash("marrow", "nope")) is .None
+    assert block_shape_at(raw_fwd, 4u32) == full
+
+    // Sparse entries are sorted strictly ascending by block_idx.
+    let e0: u32 = wire.get_u32_le(raw_fwd, ext_off + 16u64)
+    let e1: u32 = wire.get_u32_le(raw_fwd, ext_off + 32u64)
+    let e2: u32 = wire.get_u32_le(raw_fwd, ext_off + 48u64)
+    assert e0 < e1 && e1 < e2
+
+    // Zero-allocation budget on shaped and plain lookups.
+    let acc: u64 = zero_alloc_shape_probe(
+        raw_plain,
+        raw_fwd,
+        id_hash("laserio", "laser_node"),
+        id_hash("marrow", "slab"),
+        id_hash("marrow", "no_col"),
+        id_hash("marrow", "cube"),
+        id_hash("marrow", "nope")
+    )
+    assert acc > 0u64
+
+    // Corruption rejection and safe fallback for MSHP.
+    let zero_ext: Vec<u8> = copy_vec(raw_fwd)
+    wire.put_u32_le(mut zero_ext, CONTENT_HEADER_BYTES + 12u64, 0u32)
+    assert verify_header(zero_ext) is .Err(.TableOutOfBounds)
+    assert block_shape_count(zero_ext) == 0u32
+
+    let overlap_pool: Vec<u8> = copy_vec(raw_fwd)
+    wire.put_u32_le(mut overlap_pool, CONTENT_HEADER_BYTES + 12u64, pool_off.to_u32())
+    assert verify_header(overlap_pool) is .Err(.TableOutOfBounds)
+    assert block_shape_count(overlap_pool) == 0u32
+
+    let bad_magic: Vec<u8> = copy_vec(raw_fwd)
+    bad_magic[ext_off] = bad_magic[ext_off] ^ 0xFFu8
+    assert verify_header(bad_magic) is .Err(.BadMagic)
+    assert block_shape_count(bad_magic) == 0u32
+    assert block_shape_at(bad_magic, e0) == full
+
+    let bad_stride: Vec<u8> = copy_vec(raw_fwd)
+    wire.put_u32_le(mut bad_stride, ext_off + 8u64, 12u32)
+    assert verify_header(bad_stride) is .Err(.BadStride)
+    assert block_shape_count(bad_stride) == 0u32
+
+    let bad_cnt: Vec<u8> = copy_vec(raw_fwd)
+    wire.put_u32_le(mut bad_cnt, ext_off + 4u64, 5u32)
+    assert verify_header(bad_cnt) is .Err(.TableOutOfBounds)
+    assert block_shape_count(bad_cnt) == 0u32
+
+    // scnt <= block_count (4) but exceeds total_bytes body space.
+    let body_oob: Vec<u8> = copy_vec(raw_fwd)
+    wire.put_u32_le(mut body_oob, ext_off + 4u64, 4u32)
+    assert verify_header(body_oob) is .Err(.TableOutOfBounds)
+    assert block_shape_count(body_oob) == 0u32
+
+    let trunc_mshp: [u8] = raw_fwd[0u64..raw_fwd.len() - 1u64]
+    assert verify_header(trunc_mshp) is .Err(.Truncated)
+    assert block_shape_count(trunc_mshp) == 0u32
+
+    let flipped: Vec<u8> = copy_vec(raw_fwd)
+    let tail_i: u64 = flipped.len() - 5u64
+    flipped[tail_i] = flipped[tail_i] ^ 0x01u8
+    assert verify_header(flipped).is_ok()
+    assert verify_digest(flipped) is .Err(.DigestMismatch)
+
+    let cleared_flag: Vec<u8> = copy_vec(raw_fwd)
+    wire.put_u32_le(mut cleared_flag, 8u64, CONTENT_FLAG_BLAKE3)
+    assert verify_digest(cleared_flag) is .Err(.DigestMismatch)
+    assert block_shape_count(cleared_flag) == 0u32
+}

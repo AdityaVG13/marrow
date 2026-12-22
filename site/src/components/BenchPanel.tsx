@@ -11,7 +11,7 @@ function fmtRatio(v: number): string {
 
 export function BenchPanel() {
   const [groupId, setGroupId] = useState(FPS_GROUPS[0].id);
-  const [selectedPack, setSelectedPack] = useState("Comp. Reimagined");
+  const [selectedPack, setSelectedPack] = useState("Complementary Reimagined");
 
   const group = FPS_GROUPS.find((g) => g.id === groupId) ?? FPS_GROUPS[0];
   const activeRow = group.rows.find((r) => r.pack === selectedPack) ?? group.rows[0];

@@ -1,0 +1,803 @@
+namespace laserio
+
+// Live host-bridge adapter for LaserIO (`mods/laserio`).
+//
+// Connects the pure `LaserWorld` simulation, 3D dual-core beam emitter, and
+// `.clot` content pack to Marrow's live host wire protocol:
+// - Exact 28-byte LE `wire.CMD_STORAGE_TRANSFER` (opcode 24) payloads matching
+//   `host/agent/com/marrow/host/ContentBridge.java` and `HostSelfTest.java`.
+// - Canonical `marrow_arena` showcase scene builder (`LaserDemoScene` /
+//   `build_live_demo_scene`) with an open stone-wall depth-occlusion slot at
+//   `(-3, -60, 0)`.
+// - Zero-allocation per-frame beam emission delegating to
+//   `emit_laser_beam_frame` (plus a `@budget(max_heap_allocs: 0)` steady-state
+//   wrapper).
+// - Uniform `.clot` pack entrypoint delegating to `build_laserio_clot`.
+//
+// All private helpers use the `lbr_` prefix (`LBR_` for constants) to avoid
+// collisions across `namespace laserio`.
+
+/// Fixed header length in bytes for `wire.CMD_STORAGE_TRANSFER` (opcode 24).
+///
+/// Layout (all integers little-endian, matching `ContentBridge.java`):
+/// - `0..4`: `dim: i32`
+/// - `4..8`: `x: i32`
+/// - `8..12`: `y: i32`
+/// - `12..16`: `z: i32`
+/// - `16`: `face: u8` (`0..5`, `mesh.FACE_*` / `Direction.from3DDataValue`)
+/// - `17`: `flags: u8` (bit 0 = simulate, bit 1 = exact metadata)
+/// - `18..20`: `id_len: u16` (UTF-8 byte length of `item_id`)
+/// - `20..28`: `signed_delta: i64` (`< 0` extract, `> 0` insert)
+/// - `28..(28 + id_len)`: UTF-8 `item_id` bytes
+pub const STORAGE_TRANSFER_HEADER_BYTES: u64 = 28u64
+
+/// Maximum UTF-8 byte length of `item_id` that fits inside one `wire.CmdRing` record.
+pub const STORAGE_TRANSFER_MAX_ITEM_ID_BYTES: u64 = wire.CMD_MAX_PAYLOAD_BYTES - STORAGE_TRANSFER_HEADER_BYTES
+
+/// `CMD_STORAGE_TRANSFER` flag bit 0: dry-run without mutating the target container.
+pub const STORAGE_FLAG_SIMULATE: u8 = 1u8 << 0u8
+
+/// `CMD_STORAGE_TRANSFER` flag bit 1: require exact component/metadata match.
+///
+/// Bit 0 is masked independently by `ContentBridge.java`, so setting bit 1
+/// never triggers simulation while preserving metadata strictness on the wire.
+pub const STORAGE_FLAG_EXACT_META: u8 = 1u8 << 1u8
+
+/// Overworld dimension ID used by the canonical `marrow_arena` demo scene.
+pub const DEMO_DIM: i32 = 0i32
+
+/// Block X coordinate of Node A in the canonical showcase scene.
+pub const DEMO_NODE_A_X: i32 = -3i32
+
+/// Block Y coordinate of Node A in the canonical showcase scene.
+pub const DEMO_NODE_A_Y: i32 = -60i32
+
+/// Block Z coordinate of Node A in the canonical showcase scene.
+pub const DEMO_NODE_A_Z: i32 = -2i32
+
+/// Block X coordinate of Node B in the canonical showcase scene.
+pub const DEMO_NODE_B_X: i32 = -3i32
+
+/// Block Y coordinate of Node B in the canonical showcase scene.
+pub const DEMO_NODE_B_Y: i32 = -60i32
+
+/// Block Z coordinate of Node B in the canonical showcase scene.
+pub const DEMO_NODE_B_Z: i32 = 2i32
+
+/// Block X coordinate of Chest A (north of Node A) in the canonical showcase scene.
+pub const DEMO_CHEST_A_X: i32 = -3i32
+
+/// Block Y coordinate of Chest A (north of Node A) in the canonical showcase scene.
+pub const DEMO_CHEST_A_Y: i32 = -60i32
+
+/// Block Z coordinate of Chest A (north of Node A) in the canonical showcase scene.
+pub const DEMO_CHEST_A_Z: i32 = -3i32
+
+/// Block X coordinate of Chest B (south of Node B) in the canonical showcase scene.
+pub const DEMO_CHEST_B_X: i32 = -3i32
+
+/// Block Y coordinate of Chest B (south of Node B) in the canonical showcase scene.
+pub const DEMO_CHEST_B_Y: i32 = -60i32
+
+/// Block Z coordinate of Chest B (south of Node B) in the canonical showcase scene.
+pub const DEMO_CHEST_B_Z: i32 = 3i32
+
+/// Block X coordinate of the open midpoint left clear for a depth-occlusion test wall.
+pub const DEMO_WALL_X: i32 = -3i32
+
+/// Block Y coordinate of the open midpoint left clear for a depth-occlusion test wall.
+pub const DEMO_WALL_Y: i32 = -60i32
+
+/// Block Z coordinate of the open midpoint left clear for a depth-occlusion test wall.
+pub const DEMO_WALL_Z: i32 = 0i32
+
+/// Block X coordinate of the lower node in the vertical cyan multi-channel pair.
+pub const DEMO_CYAN_LO_X: i32 = -5i32
+
+/// Block Y coordinate of the lower node in the vertical cyan multi-channel pair.
+pub const DEMO_CYAN_LO_Y: i32 = -60i32
+
+/// Block Z coordinate of the lower node in the vertical cyan multi-channel pair.
+pub const DEMO_CYAN_LO_Z: i32 = -2i32
+
+/// Block X coordinate of the upper node in the vertical cyan multi-channel pair.
+pub const DEMO_CYAN_HI_X: i32 = -5i32
+
+/// Block Y coordinate of the upper node in the vertical cyan multi-channel pair.
+pub const DEMO_CYAN_HI_Y: i32 = -57i32
+
+/// Block Z coordinate of the upper node in the vertical cyan multi-channel pair.
+pub const DEMO_CYAN_HI_Z: i32 = -2i32
+
+/// Transfer channel assigned to the primary horizontal red Node A -> Node B pair.
+pub const DEMO_PRIMARY_CHANNEL: u8 = 0u8
+
+/// Transfer channel assigned to the secondary vertical cyan pair (dye index 9, cyan).
+pub const DEMO_CYAN_CHANNEL: u8 = 9u8
+
+/// Items extracted per transfer cycle on Node A's North card (`8` items).
+pub const DEMO_EXTRACT_AMT: i64 = 8i64
+
+/// Tick period between transfer cycles on Node A's North card (`20` ticks).
+pub const DEMO_TICK_SPEED: u16 = 20u16
+
+/// Pre-bound external inventory slot index for Chest A at `(-3, -60, -3)`.
+pub const DEMO_CHEST_A_INV_ID: u32 = 0u32
+
+/// Pre-bound external inventory slot index for Chest B at `(-3, -60, 3)`.
+pub const DEMO_CHEST_B_INV_ID: u32 = 1u32
+
+/// Default reach in blocks for demo card face sub-beams (to the shared voxel boundary).
+pub const DEMO_CARD_BEAM_REACH: f32 = 0.3125f32
+
+/// Maximum local link beams staged per frame without heap allocation in `emit_demo_frame_beams`.
+pub const DEMO_FRAME_MAX_LINKS: u64 = 64u64
+
+/// Maximum card face sub-beams staged per frame without heap allocation in `emit_demo_frame_beams`.
+pub const DEMO_FRAME_MAX_CARDS: u64 = 128u64
+
+/// Maximum `LaserConnectorAdv` stubs staged per frame without heap allocation in `emit_demo_frame_beams`.
+pub const DEMO_FRAME_MAX_ADV: u64 = 32u64
+
+/// Single-container signed-delta record matching `ContentBridge.java`'s `CMD_STORAGE_TRANSFER` layout.
+@derive(Copy, Eq)
+pub struct StorageDeltaCmd {
+    /// Target dimension ID (`0` Overworld, `-1` Nether, `1` End).
+    pub dim: i32,
+    /// Target container block X coordinate.
+    pub x: i32,
+    /// Target container block Y coordinate.
+    pub y: i32,
+    /// Target container block Z coordinate.
+    pub z: i32,
+    /// Target container face (`0..5`, `mesh.FACE_*`).
+    pub face: u8,
+    /// Option flags (`STORAGE_FLAG_SIMULATE`, `STORAGE_FLAG_EXACT_META`).
+    pub flags: u8,
+    /// Signed item delta (`< 0` extracts from container, `> 0` inserts into container).
+    pub signed_delta: i64,
+}
+
+/// Point-to-point LaserIO storage transfer bridged over `wire.CMD_STORAGE_TRANSFER`.
+///
+/// Because `ContentBridge.java` processes one container per `CMD_STORAGE_TRANSFER`
+/// record (`28`-byte header + UTF-8 `item_id`), a full transfer lowers into two
+/// records: an extract leg at `src` (`-amount`) and an insert leg at `dst` (`+amount`).
+@derive(Copy, Eq)
+pub struct StorageTransferCmd {
+    /// Dimension ID containing both endpoints.
+    pub dim: i32,
+    /// Source container block X coordinate.
+    pub src_x: i32,
+    /// Source container block Y coordinate.
+    pub src_y: i32,
+    /// Source container block Z coordinate.
+    pub src_z: i32,
+    /// Source container face (`0..5`, `mesh.FACE_*`).
+    pub src_face: u8,
+    /// Destination container block X coordinate.
+    pub dst_x: i32,
+    /// Destination container block Y coordinate.
+    pub dst_y: i32,
+    /// Destination container block Z coordinate.
+    pub dst_z: i32,
+    /// Destination container face (`0..5`, `mesh.FACE_*`).
+    pub dst_face: u8,
+    /// Local simulation `ResourceKey` associated with the transferred item.
+    pub item_key: resource.ResourceKey,
+    /// Non-negative number of items moved from `src` to `dst`.
+    pub amount: i64,
+    /// `true` when component/metadata bytes must match strictly.
+    pub exact_meta: bool,
+}
+
+/// Handles and compiled world for the canonical `marrow_arena` LaserIO showcase.
+pub struct LaserDemoScene {
+    /// Compiled `LaserWorld` with both linked pairs, cards, colors, and pre-bound chest ports.
+    pub world: LaserWorld,
+    /// Dense node ID of Node A at `(-3, -60, -2)`.
+    pub node_a: u32,
+    /// Dense node ID of Node B at `(-3, -60, 2)`.
+    pub node_b: u32,
+    /// Dense node ID of the lower vertical cyan node at `(-5, -60, -2)`.
+    pub node_cyan_lo: u32,
+    /// Dense node ID of the upper vertical cyan node at `(-5, -57, -2)`.
+    pub node_cyan_hi: u32,
+    /// External inventory slot index bound to Chest A (`0`).
+    pub chest_a_inv: u32,
+    /// External inventory slot index bound to Chest B (`1`).
+    pub chest_b_inv: u32,
+}
+
+priv const LBR_OFF_DIM: u64 = 0u64
+priv const LBR_OFF_X: u64 = 4u64
+priv const LBR_OFF_Y: u64 = 8u64
+priv const LBR_OFF_Z: u64 = 12u64
+priv const LBR_OFF_FACE: u64 = 16u64
+priv const LBR_OFF_FLAGS: u64 = 17u64
+priv const LBR_OFF_ID_LEN: u64 = 18u64
+priv const LBR_OFF_DELTA: u64 = 20u64
+priv const LBR_OFF_ITEM_ID: u64 = 28u64
+
+priv fn lbr_clamp_nonneg_i64(v: i64) -> i64 {
+    if v < 0i64 { 0i64 } else { v }
+}
+
+priv fn lbr_transfer_flags(exact_meta: bool, simulate: bool) -> u8 {
+    let f: u8 = 0u8
+    if simulate {
+        f = f | STORAGE_FLAG_SIMULATE
+    }
+    if exact_meta {
+        f = f | STORAGE_FLAG_EXACT_META
+    }
+    f
+}
+
+priv fn lbr_decode_utf8(raw: [u8]) -> Option<str> {
+    try {
+        .Some(std.bytes.to_str(raw)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn lbr_align8(n: u64) -> u64 {
+    (n + 7u64) & 0xFFFF_FFFF_FFFF_FFF8u64
+}
+
+priv fn lbr_ring_fits_two(ring: [u8], payload_len: u64) -> bool {
+    if ring.len() < wire.CMD_RING_BYTES || payload_len > wire.CMD_MAX_PAYLOAD_BYTES {
+        return false
+    }
+    let w: u64 = wire.get_u64_le(ring, wire.RING_WRITE_OFF)
+    let r: u64 = wire.get_u64_le(ring, wire.RING_READ_OFF)
+    if w < r || (w & 7u64) != 0u64 || (r & 7u64) != 0u64 {
+        return false
+    }
+    let used: u64 = w - r
+    if used > wire.CMD_RING_DATA_BYTES {
+        return false
+    }
+    let rec_bytes: u64 = wire.CMD_HEADER_BYTES + lbr_align8(payload_len)
+    if rec_bytes > wire.CMD_RING_DATA_BYTES {
+        return false
+    }
+    let w_pos0: u64 = w % wire.CMD_RING_DATA_BYTES
+    let tail0: u64 = wire.CMD_RING_DATA_BYTES - w_pos0
+    let adv0: u64 = if rec_bytes > tail0 { tail0 + rec_bytes } else { rec_bytes }
+    if adv0 > wire.CMD_RING_DATA_BYTES - used {
+        return false
+    }
+    let w1: u64 = w + adv0
+    let w_pos1: u64 = w1 % wire.CMD_RING_DATA_BYTES
+    let tail1: u64 = wire.CMD_RING_DATA_BYTES - w_pos1
+    let adv1: u64 = if rec_bytes > tail1 { tail1 + rec_bytes } else { rec_bytes }
+    adv1 <= wire.CMD_RING_DATA_BYTES - (used + adv0)
+}
+
+priv fn lbr_link_pair(mut w: LaserWorld, dim: i32, pa: u64, pb: u64) {
+    let wr: LaserWrench = LaserWrench.new()
+    let _: WrenchResult = wrench_bind(mut wr, w, dim, pa, false)
+    let _: WrenchResult = wrench_link(wr, mut w, dim, pb)
+}
+
+priv fn lbr_empty_beam_link() -> BeamLink {
+    BeamLink {
+        src_id: 0u32,
+        dst_id: 0u32,
+        src_pos: [0.0f64, 0.0f64, 0.0f64],
+        dst_pos: [0.0f64, 0.0f64, 0.0f64],
+        rgba: 0u32,
+        wrench_alpha: 0u8,
+        channel_tint: BEAM_NO_CHANNEL_TINT,
+        is_connector_link: false,
+        is_cross_dim: false,
+    }
+}
+
+priv fn lbr_empty_card_beam() -> CardFaceBeam {
+    CardFaceBeam {
+        node_pos: [0.0f64, 0.0f64, 0.0f64],
+        face: 0u8,
+        slot: 0u8,
+        card_kind: 0u8,
+        card_mode: 0u8,
+        channel: 0u8,
+        rs_channel: 0u8,
+        enabled: false,
+        reach: 0.0f32,
+    }
+}
+
+priv fn lbr_empty_adv_beam() -> AdvQuantumBeam {
+    AdvQuantumBeam {
+        block_pos: [0.0f64, 0.0f64, 0.0f64],
+        facing: 0u8,
+        rgba: 0u32,
+        wrench_alpha: 0u8,
+        has_partner: false,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lbr_emit_demo_frame_beams_budgeted(
+    world: LaserWorld,
+    cam_x: f64,
+    cam_y: f64,
+    cam_z: f64,
+    tick: u64,
+    holding_wrench: bool,
+    mut batch: BeamBatch,
+) -> u32 {
+    emit_demo_frame_beams(world, cam_x, cam_y, cam_z, tick, holding_wrench, mut batch)
+}
+
+/// Encodes a single-container `StorageDeltaCmd` into the exact `28 + item_id.len()`
+/// little-endian payload expected by `ContentBridge.handleCommand(CMD_STORAGE_TRANSFER, ...)`.
+///
+/// Returns an empty `Vec` if `item_id` exceeds `STORAGE_TRANSFER_MAX_ITEM_ID_BYTES`.
+pub fn encode_storage_delta_cmd(cmd: StorageDeltaCmd, item_id: str) -> Vec<u8> {
+    let id_bytes: [u8] = item_id
+    let id_len: u64 = id_bytes.len()
+    if id_len > STORAGE_TRANSFER_MAX_ITEM_ID_BYTES {
+        return Vec.new<u8>()
+    }
+    let out: Vec<u8> = Vec.filled<u8>(STORAGE_TRANSFER_HEADER_BYTES + id_len, 0u8)
+    wire.put_i32_le(mut out.view_of_mut(), LBR_OFF_DIM, cmd.dim)
+    wire.put_i32_le(mut out.view_of_mut(), LBR_OFF_X, cmd.x)
+    wire.put_i32_le(mut out.view_of_mut(), LBR_OFF_Y, cmd.y)
+    wire.put_i32_le(mut out.view_of_mut(), LBR_OFF_Z, cmd.z)
+    out[LBR_OFF_FACE] = cmd.face
+    out[LBR_OFF_FLAGS] = cmd.flags
+    wire.put_u16_le(mut out.view_of_mut(), LBR_OFF_ID_LEN, id_len.to_u16())
+    wire.put_i64_le(mut out.view_of_mut(), LBR_OFF_DELTA, cmd.signed_delta)
+    let i: u64 = 0u64
+    while i < id_len {
+        out[LBR_OFF_ITEM_ID + i] = id_bytes[i]
+        i += 1u64
+    }
+    out
+}
+
+/// Decodes a `wire.CMD_STORAGE_TRANSFER` payload strictly into `(StorageDeltaCmd, item_id)`.
+///
+/// Returns `.None` if `raw` is shorter than 28 bytes, `28 + id_len != raw.len()`,
+/// or the trailing `item_id` slice is not valid UTF-8.
+pub fn decode_storage_delta_cmd(raw: [u8]) -> Option<(StorageDeltaCmd, str)> {
+    if raw.len() < STORAGE_TRANSFER_HEADER_BYTES {
+        return .None
+    }
+    let id_len: u64 = wire.get_u16_le(raw, LBR_OFF_ID_LEN).to_u64()
+    if raw.len() - STORAGE_TRANSFER_HEADER_BYTES != id_len {
+        return .None
+    }
+    let .Some(item_id) = lbr_decode_utf8(raw[LBR_OFF_ITEM_ID..(LBR_OFF_ITEM_ID + id_len)]) else {
+        return .None
+    }
+    let cmd: StorageDeltaCmd = StorageDeltaCmd {
+        dim: wire.get_i32_le(raw, LBR_OFF_DIM),
+        x: wire.get_i32_le(raw, LBR_OFF_X),
+        y: wire.get_i32_le(raw, LBR_OFF_Y),
+        z: wire.get_i32_le(raw, LBR_OFF_Z),
+        face: raw[LBR_OFF_FACE],
+        flags: raw[LBR_OFF_FLAGS],
+        signed_delta: wire.get_i64_le(raw, LBR_OFF_DELTA),
+    }
+    .Some((cmd, item_id))
+}
+
+/// Encodes the source extract leg (`signed_delta = -amount`) of `cmd` as an exact
+/// `28 + item_id.len()` byte `wire.CMD_STORAGE_TRANSFER` payload.
+///
+/// Negative `cmd.amount` is clamped to `0` so an extract call never turns into an insert.
+pub fn encode_storage_extract_cmd(cmd: StorageTransferCmd, item_id: str, simulate: bool) -> Vec<u8> {
+    let amt: i64 = lbr_clamp_nonneg_i64(cmd.amount)
+    let delta: StorageDeltaCmd = StorageDeltaCmd {
+        dim: cmd.dim,
+        x: cmd.src_x,
+        y: cmd.src_y,
+        z: cmd.src_z,
+        face: cmd.src_face,
+        flags: lbr_transfer_flags(cmd.exact_meta, simulate),
+        signed_delta: -amt,
+    }
+    encode_storage_delta_cmd(delta, item_id)
+}
+
+/// Encodes the destination insert leg (`signed_delta = +amount`) of `cmd` as an exact
+/// `28 + item_id.len()` byte `wire.CMD_STORAGE_TRANSFER` payload.
+///
+/// Negative `cmd.amount` is clamped to `0` so an insert call never turns into an extract.
+pub fn encode_storage_insert_cmd(cmd: StorageTransferCmd, item_id: str, simulate: bool) -> Vec<u8> {
+    let amt: i64 = lbr_clamp_nonneg_i64(cmd.amount)
+    let delta: StorageDeltaCmd = StorageDeltaCmd {
+        dim: cmd.dim,
+        x: cmd.dst_x,
+        y: cmd.dst_y,
+        z: cmd.dst_z,
+        face: cmd.dst_face,
+        flags: lbr_transfer_flags(cmd.exact_meta, simulate),
+        signed_delta: amt,
+    }
+    encode_storage_delta_cmd(delta, item_id)
+}
+
+/// Encodes both `(extract, insert)` `wire.CMD_STORAGE_TRANSFER` payloads for a
+/// point-to-point `StorageTransferCmd`.
+pub fn encode_storage_transfer_pair(
+    cmd: StorageTransferCmd,
+    item_id: str,
+    simulate: bool,
+) -> (Vec<u8>, Vec<u8>) {
+    (
+        encode_storage_extract_cmd(cmd, item_id, simulate),
+        encode_storage_insert_cmd(cmd, item_id, simulate),
+    )
+}
+
+/// Encodes `cmd` as a single live `wire.CMD_STORAGE_TRANSFER` payload (`28`-byte LE
+/// header + UTF-8 `item_id`) targeting the source container with `signed_delta = -amount`.
+///
+/// For a complete point-to-point move against `ContentBridge.java`, pair this with
+/// `encode_storage_insert_cmd`, or call `encode_storage_transfer_pair` /
+/// `push_storage_transfer_cmds`.
+pub fn encode_storage_transfer_cmd(cmd: StorageTransferCmd, item_id: str) -> Vec<u8> {
+    encode_storage_extract_cmd(cmd, item_id, false)
+}
+
+/// Decodes a single `28`-byte-header `wire.CMD_STORAGE_TRANSFER` payload into a
+/// `StorageTransferCmd` and UTF-8 `item_id`.
+///
+/// Negative deltas populate `src_*`; non-negative deltas populate `dst_*`. The
+/// opposite endpoint is zeroed and `item_key` is set to `resource.key_empty()`
+/// because the wire format carries `item_id` strings rather than local keys.
+pub fn decode_storage_transfer_cmd(raw: [u8]) -> Option<(StorageTransferCmd, str)> {
+    let .Some((delta, item_id)) = decode_storage_delta_cmd(raw) else {
+        return .None
+    }
+    let exact: bool = (delta.flags & STORAGE_FLAG_EXACT_META) != 0u8
+    if delta.signed_delta < 0i64 {
+        let amt: i64 = if delta.signed_delta == resource.I64_MIN {
+            resource.I64_MAX
+        } else {
+            -delta.signed_delta
+        }
+        let cmd: StorageTransferCmd = StorageTransferCmd {
+            dim: delta.dim,
+            src_x: delta.x,
+            src_y: delta.y,
+            src_z: delta.z,
+            src_face: delta.face,
+            dst_x: 0i32,
+            dst_y: 0i32,
+            dst_z: 0i32,
+            dst_face: 0u8,
+            item_key: resource.key_empty(),
+            amount: amt,
+            exact_meta: exact,
+        }
+        .Some((cmd, item_id))
+    } else {
+        let cmd: StorageTransferCmd = StorageTransferCmd {
+            dim: delta.dim,
+            src_x: 0i32,
+            src_y: 0i32,
+            src_z: 0i32,
+            src_face: 0u8,
+            dst_x: delta.x,
+            dst_y: delta.y,
+            dst_z: delta.z,
+            dst_face: delta.face,
+            item_key: resource.key_empty(),
+            amount: delta.signed_delta,
+            exact_meta: exact,
+        }
+        .Some((cmd, item_id))
+    }
+}
+
+/// Validates and combines an `(extract, insert)` pair of `wire.CMD_STORAGE_TRANSFER`
+/// payloads into a complete `StorageTransferCmd` with caller-supplied `item_key`.
+///
+/// Rejects mismatched dimensions, flags, `item_id` strings, non-positive amounts,
+/// or deltas that do not sum to zero.
+pub fn decode_storage_transfer_pair(
+    extract_raw: [u8],
+    insert_raw: [u8],
+    item_key: resource.ResourceKey,
+) -> Option<(StorageTransferCmd, str)> {
+    let .Some((ext, ext_id)) = decode_storage_delta_cmd(extract_raw) else {
+        return .None
+    }
+    let .Some((ins, ins_id)) = decode_storage_delta_cmd(insert_raw) else {
+        return .None
+    }
+    if ext.dim != ins.dim || ext.flags != ins.flags || ext_id != ins_id {
+        return .None
+    }
+    if ins.signed_delta <= 0i64 || ext.signed_delta == resource.I64_MIN {
+        return .None
+    }
+    if -ext.signed_delta != ins.signed_delta {
+        return .None
+    }
+    let cmd: StorageTransferCmd = StorageTransferCmd {
+        dim: ext.dim,
+        src_x: ext.x,
+        src_y: ext.y,
+        src_z: ext.z,
+        src_face: ext.face,
+        dst_x: ins.x,
+        dst_y: ins.y,
+        dst_z: ins.z,
+        dst_face: ins.face,
+        item_key,
+        amount: ins.signed_delta,
+        exact_meta: (ext.flags & STORAGE_FLAG_EXACT_META) != 0u8,
+    }
+    .Some((cmd, ext_id))
+}
+
+/// Atomically pushes the extract and insert `wire.CMD_STORAGE_TRANSFER` records for
+/// `cmd` into a `64 KiB` `wire.CmdRing`.
+///
+/// Returns `false` without mutating `ring` if `cmd.amount <= 0`, `item_id` exceeds
+/// `STORAGE_TRANSFER_MAX_ITEM_ID_BYTES`, or fewer than both records fit (accounting
+/// for wrap padding).
+pub fn push_storage_transfer_cmds(
+    mut ring: [u8],
+    cmd: StorageTransferCmd,
+    item_id: str,
+    simulate: bool,
+) -> bool {
+    let id_bytes: [u8] = item_id
+    if cmd.amount <= 0i64 || id_bytes.len() > STORAGE_TRANSFER_MAX_ITEM_ID_BYTES {
+        return false
+    }
+    let plen: u64 = STORAGE_TRANSFER_HEADER_BYTES + id_bytes.len()
+    if !lbr_ring_fits_two(ring, plen) {
+        return false
+    }
+    let (ext, ins): (Vec<u8>, Vec<u8>) = encode_storage_transfer_pair(cmd, item_id, simulate)
+    if ext.len() != plen || ins.len() != plen {
+        return false
+    }
+    let ring_flags: u16 = if simulate { 1u16 } else { 0u16 }
+    let ok_ext: bool = wire.cmd_push(mut ring, wire.CMD_STORAGE_TRANSFER, ring_flags, ext.view_of())
+    let ok_ins: bool = wire.cmd_push(mut ring, wire.CMD_STORAGE_TRANSFER, ring_flags, ins.view_of())
+    ok_ext && ok_ins
+}
+
+/// Builds the canonical `marrow_arena` LaserIO showcase scene and returns all node
+/// and inventory port handles alongside the compiled `LaserWorld`.
+///
+/// Layout (Overworld, `dim = 0`):
+/// - Node A at `(-3, -60, -2)` linked to Node B at `(-3, -60, 2)` (distance `4 < 8`,
+///   glowing red `0xFF2020FF`).
+/// - Node A North face (`(-3, -60, -3)`, pre-bound to inventory `0`): `Item` `Extract`
+///   card on channel `0`, `8` items per `20` ticks.
+/// - Node B South face (`(-3, -60, 3)`, pre-bound to inventory `1`): `Item` `Insert`
+///   card on channel `0`.
+/// - Vertical cyan pair at `(-5, -60, -2)` and `(-5, -57, -2)` (distance `3 < 8`,
+///   channel `9` cyan `0x169C9DFF`) with `Item` cards on channel `9`.
+/// - Midpoint `(-3, -60, 0)` is left open for placing a stone depth-occlusion wall.
+pub fn LaserDemoScene.build() -> LaserDemoScene {
+    let w: LaserWorld = LaserWorld.new(8u64)
+
+    let pos_a: u64 = graph.pack_pos(DEMO_NODE_A_X, DEMO_NODE_A_Y, DEMO_NODE_A_Z)
+    let pos_b: u64 = graph.pack_pos(DEMO_NODE_B_X, DEMO_NODE_B_Y, DEMO_NODE_B_Z)
+    let node_a: u32 = LaserWorld.add_node(mut w, DEMO_DIM, pos_a, .Node, graph.DIR_DOWN)
+    let node_b: u32 = LaserWorld.add_node(mut w, DEMO_DIM, pos_b, .Node, graph.DIR_DOWN)
+    lbr_link_pair(mut w, DEMO_DIM, pos_a, pos_b)
+    let _: u32 = LaserWorld.set_node_color(mut w, node_a, BEAM_DEFAULT_RED_RGBA, DEFAULT_WRENCH_ALPHA)
+
+    let chest_a_pos: u64 = graph.pack_pos(DEMO_CHEST_A_X, DEMO_CHEST_A_Y, DEMO_CHEST_A_Z)
+    let chest_b_pos: u64 = graph.pack_pos(DEMO_CHEST_B_X, DEMO_CHEST_B_Y, DEMO_CHEST_B_Z)
+    let _: bool = LaserWorld.set_port(mut w, DEMO_DIM, chest_a_pos, DEMO_CHEST_A_INV_ID)
+    let _: bool = LaserWorld.set_port(mut w, DEMO_DIM, chest_b_pos, DEMO_CHEST_B_INV_ID)
+
+    let ext_card: CardConfig = CardConfig.new(CARD_ITEM)
+    ext_card.mode = MODE_EXTRACT
+    ext_card.channel = DEMO_PRIMARY_CHANNEL
+    ext_card.extract_amt = DEMO_EXTRACT_AMT
+    ext_card.tick_speed = DEMO_TICK_SPEED
+    let _: bool = LaserWorld.set_card(mut w, node_a, graph.DIR_NORTH, 0u64, ext_card)
+
+    let ins_card: CardConfig = CardConfig.new(CARD_ITEM)
+    ins_card.mode = MODE_INSERT
+    ins_card.channel = DEMO_PRIMARY_CHANNEL
+    let _: bool = LaserWorld.set_card(mut w, node_b, graph.DIR_SOUTH, 0u64, ins_card)
+
+    let pos_lo: u64 = graph.pack_pos(DEMO_CYAN_LO_X, DEMO_CYAN_LO_Y, DEMO_CYAN_LO_Z)
+    let pos_hi: u64 = graph.pack_pos(DEMO_CYAN_HI_X, DEMO_CYAN_HI_Y, DEMO_CYAN_HI_Z)
+    let node_cyan_lo: u32 = LaserWorld.add_node(mut w, DEMO_DIM, pos_lo, .Node, graph.DIR_UP)
+    let node_cyan_hi: u32 = LaserWorld.add_node(mut w, DEMO_DIM, pos_hi, .Node, graph.DIR_DOWN)
+    lbr_link_pair(mut w, DEMO_DIM, pos_lo, pos_hi)
+    let _: u32 = LaserWorld.set_node_color(
+        mut w,
+        node_cyan_lo,
+        channel_beam_rgba(DEMO_CYAN_CHANNEL),
+        DEFAULT_WRENCH_ALPHA,
+    )
+
+    let cyan_ext: CardConfig = CardConfig.new(CARD_ITEM)
+    cyan_ext.mode = MODE_EXTRACT
+    cyan_ext.channel = DEMO_CYAN_CHANNEL
+    cyan_ext.extract_amt = DEMO_EXTRACT_AMT
+    cyan_ext.tick_speed = DEMO_TICK_SPEED
+    let _: bool = LaserWorld.set_card(mut w, node_cyan_lo, graph.DIR_UP, 0u64, cyan_ext)
+
+    let cyan_ins: CardConfig = CardConfig.new(CARD_ITEM)
+    cyan_ins.mode = MODE_INSERT
+    cyan_ins.channel = DEMO_CYAN_CHANNEL
+    let _: bool = LaserWorld.set_card(mut w, node_cyan_hi, graph.DIR_DOWN, 0u64, cyan_ins)
+
+    let _: bool = LaserWorld.rebuild_if_dirty(mut w)
+
+    LaserDemoScene {
+        world: move w,
+        node_a,
+        node_b,
+        node_cyan_lo,
+        node_cyan_hi,
+        chest_a_inv: DEMO_CHEST_A_INV_ID,
+        chest_b_inv: DEMO_CHEST_B_INV_ID,
+    }
+}
+
+/// Builds and returns the canonical compiled `marrow_arena` `LaserWorld`.
+pub fn build_live_demo_scene() -> LaserWorld {
+    let scene: LaserDemoScene = LaserDemoScene.build()
+    scene.world
+}
+
+/// Collects all live, loaded Overworld beams from `world` into fixed stack staging
+/// buffers and delegates to `emit_laser_beam_frame` with zero heap allocations.
+///
+/// Every emitted `48`-byte `gpu.BeamSegment` leaves `gpu.BEAM_XRAY_DASH` unset so
+/// solid world geometry occludes beams against the hardware depth buffer. Returns
+/// the total number of `BeamSegment` records written into `batch`.
+pub fn emit_demo_frame_beams(
+    world: LaserWorld,
+    cam_x: f64,
+    cam_y: f64,
+    cam_z: f64,
+    tick: u64,
+    holding_wrench: bool,
+    mut batch: BeamBatch,
+) -> u32 {
+    let links_buf: [BeamLink; 64] = [lbr_empty_beam_link(); 64]
+    let cards_buf: [CardFaceBeam; 128] = [lbr_empty_card_beam(); 128]
+    let adv_buf: [AdvQuantumBeam; 32] = [lbr_empty_adv_beam(); 32]
+    let link_n: u64 = 0u64
+    let card_n: u64 = 0u64
+    let adv_n: u64 = 0u64
+
+    let node_u8: u8 = BLK_LASER_NODE.to_u8()
+    let adv_u8: u8 = BLK_LASER_CONNECTOR_ADV.to_u8()
+
+    let li: u64 = 0u64
+    while li < world.links.len() && link_n < DEMO_FRAME_MAX_LINKS {
+        let lk: LaserLink = world.links[li]
+        if (lk.flags & LINK_FLAG_ADV) == 0u16 {
+            let lo: u32 = if lk.a < lk.b { lk.a } else { lk.b }
+            let hi: u32 = if lk.a < lk.b { lk.b } else { lk.a }
+            if lo < hi
+                && LaserWorld.is_alive(world, lo)
+                && LaserWorld.is_alive(world, hi)
+                && LaserWorld.is_loaded(world, lo)
+                && LaserWorld.is_loaded(world, hi)
+            {
+                let lu: u64 = lo.to_u64()
+                let hu: u64 = hi.to_u64()
+                if world.grid.node_dim[lu] == DEMO_DIM && world.grid.node_dim[hu] == DEMO_DIM {
+                    let (sx, sy, sz) = graph.unpack_pos(world.grid.node_pos[lu])
+                    let (dx, dy, dz) = graph.unpack_pos(world.grid.node_pos[hu])
+                    let is_conn: bool = world.node_kind[lu] != node_u8 || world.node_kind[hu] != node_u8
+                    links_buf[link_n] = BeamLink.from_blocks(
+                        lo,
+                        sx,
+                        sy,
+                        sz,
+                        hi,
+                        dx,
+                        dy,
+                        dz,
+                        world.node_color_rgba[lu],
+                        world.node_wrench_alpha[lu],
+                        BEAM_NO_CHANNEL_TINT,
+                        is_conn,
+                    )
+                    link_n += 1u64
+                }
+            }
+        }
+        li += 1u64
+    }
+
+    let slots: u64 = graph.GridManager.slot_count(world.grid).to_u64()
+    let ni: u64 = 0u64
+    while ni < slots {
+        let nu: u32 = ni.to_u32()
+        if LaserWorld.is_alive(world, nu)
+            && LaserWorld.is_loaded(world, nu)
+            && world.grid.node_dim[ni] == DEMO_DIM
+        {
+            let (bx, by, bz) = graph.unpack_pos(world.grid.node_pos[ni])
+            let origin: [f64; 3] = [bx.to_f64(), by.to_f64(), bz.to_f64()]
+            let kind: u8 = world.node_kind[ni]
+            if kind == node_u8 {
+                let base: u32 = world.node_card_base[ni]
+                if base != NODE_NONE {
+                    let bu: u64 = base.to_u64()
+                    let f: u8 = 0u8
+                    while f < graph.DIR_COUNT && card_n < DEMO_FRAME_MAX_CARDS {
+                        let fbase: u64 = bu + f.to_u64() * SLOTS_PER_FACE
+                        let s: u8 = 0u8
+                        while s.to_u64() < SLOTS_PER_FACE && card_n < DEMO_FRAME_MAX_CARDS {
+                            let c: CardConfig = world.cards[fbase + s.to_u64()]
+                            if !CardConfig.is_empty(c) {
+                                cards_buf[card_n] = CardFaceBeam {
+                                    node_pos: origin,
+                                    face: f,
+                                    slot: s,
+                                    card_kind: c.kind,
+                                    card_mode: c.mode,
+                                    channel: c.channel,
+                                    rs_channel: c.rs_channel,
+                                    enabled: c.enabled != 0u8,
+                                    reach: DEMO_CARD_BEAM_REACH,
+                                }
+                                card_n += 1u64
+                            }
+                            s += 1u8
+                        }
+                        f += 1u8
+                    }
+                }
+            } else if kind == adv_u8 && adv_n < DEMO_FRAME_MAX_ADV {
+                adv_buf[adv_n] = AdvQuantumBeam {
+                    block_pos: origin,
+                    facing: LaserWorld.node_facing(world, nu),
+                    rgba: world.node_color_rgba[ni],
+                    wrench_alpha: world.node_wrench_alpha[ni],
+                    has_partner: world.adv_partner[ni] != NODE_NONE,
+                }
+                adv_n += 1u64
+            }
+        }
+        ni += 1u64
+    }
+
+    emit_laser_beam_frame(
+        mut batch,
+        links_buf[0u64..link_n],
+        cards_buf[0u64..card_n],
+        adv_buf[0u64..adv_n],
+        [cam_x, cam_y, cam_z],
+        tick,
+        0.0f32,
+        holding_wrench,
+    )
+}
+
+/// Steady-state wrapper around `emit_demo_frame_beams` guarded by
+/// `@budget(max_heap_allocs: 0)` for deterministic allocation-free verification.
+pub fn emit_demo_frame_beams_steady(
+    world: LaserWorld,
+    cam_x: f64,
+    cam_y: f64,
+    cam_z: f64,
+    tick: u64,
+    holding_wrench: bool,
+    mut batch: BeamBatch,
+) -> u32 {
+    lbr_emit_demo_frame_beams_budgeted(world, cam_x, cam_y, cam_z, tick, holding_wrench, mut batch)
+}
+
+/// Builds and returns the sealed BLAKE3-256 LaserIO `.clot` content pack image,
+/// delegating directly to `build_laserio_clot`.
+pub fn build_laserio_demo_clot() -> Vec<u8> {
+    build_laserio_clot()
+}

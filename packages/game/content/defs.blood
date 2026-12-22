@@ -36,6 +36,10 @@ pub const STRIDE_KEYBIND: u32 = 32u32
 pub const STRIDE_ADVANCEMENT: u32 = 56u32
 /// Serialized byte stride of one `StatePropSpec` record.
 pub const STRIDE_STATE_PROP: u32 = 32u32
+/// Serialized byte stride of one sparse `MSHP` block shape record (`16` bytes).
+pub const STRIDE_BLOCK_SHAPE: u32 = 16u32
+/// Maximum pixel coordinate for a `BlockShapeBox` (16 pixels equals one full block).
+pub const BLOCK_SHAPE_MAX_PX: u8 = 16u8
 
 // ---------------------------------------------------------------------------
 // Block constants
@@ -76,16 +80,24 @@ pub const BLK_SUB_BOX_SHAPE: u32 = 1u32 << 5u32
 /// `BlockDef.flags`: block can emit a redstone signal.
 pub const BLK_EMITS_REDSTONE: u32 = 1u32 << 6u32
 
-/// `BlockDef.state_bits`: block carries a `facing` state property.
+/// `BlockDef.state_bits`: block carries a horizontal `facing` state property (`NORTH..EAST`).
 pub const STATE_FACING: u16 = 1u16 << 0u16
 /// `BlockDef.state_bits`: block carries a `lit` boolean state property.
 pub const STATE_LIT: u16 = 1u16 << 1u16
 /// `BlockDef.state_bits`: block carries a `tier` state property.
 pub const STATE_TIER: u16 = 1u16 << 2u16
-/// `BlockDef.state_bits`: block carries an `axis` state property.
+/// `BlockDef.state_bits`: block carries an `axis` state property (`x`, `y`, `z`).
 pub const STATE_AXIS: u16 = 1u16 << 3u16
 /// `BlockDef.state_bits`: block carries an `open` boolean state property.
 pub const STATE_OPEN: u16 = 1u16 << 4u16
+/// `BlockDef.state_bits`: block carries a `powered` boolean state property.
+pub const STATE_POWERED: u16 = 1u16 << 5u16
+/// `BlockDef.state_bits`: block carries a `waterlogged` boolean state property.
+pub const STATE_WATERLOGGED: u16 = 1u16 << 6u16
+/// `BlockDef.state_bits`: block carries an `active` boolean state property.
+pub const STATE_ACTIVE: u16 = 1u16 << 7u16
+/// `BlockDef.state_bits`: block carries a 6-way `facing` state property (`DOWN..EAST`).
+pub const STATE_FACING_6: u16 = 1u16 << 8u16
 
 // ---------------------------------------------------------------------------
 // Item constants
@@ -349,6 +361,142 @@ pub struct BlockDef {
     pub loot_table_id: u32
     /// Map color in `0xAARRGGBB` or `0xRRGGBBAA` pack convention.
     pub map_color: u32
+}
+
+/// Compact axis-aligned block shape in Minecraft `0..=16` pixel units (1/16 block per unit).
+///
+/// The default full cube `(0, 0, 0)..=(16, 16, 16)` packs to `0` under `pack_u48` by storing
+/// `max_*` as insets (`16 - max_*`), keeping zero-initialized values mapped to a full cube
+/// while still distinguishing an empty box `(0, 0, 0)..=(0, 0, 0)`.
+@derive(Copy, Eq)
+pub struct BlockShapeBox {
+    /// Minimum X coordinate in `0..=16` pixels.
+    pub min_x: u8
+    /// Minimum Y coordinate in `0..=16` pixels.
+    pub min_y: u8
+    /// Minimum Z coordinate in `0..=16` pixels.
+    pub min_z: u8
+    /// Maximum X coordinate in `0..=16` pixels.
+    pub max_x: u8
+    /// Maximum Y coordinate in `0..=16` pixels.
+    pub max_y: u8
+    /// Maximum Z coordinate in `0..=16` pixels.
+    pub max_z: u8
+}
+
+priv fn clamp_shape_px(v: u8) -> u8 {
+    if v > BLOCK_SHAPE_MAX_PX { BLOCK_SHAPE_MAX_PX } else { v }
+}
+
+priv fn order_u8_pair(a: u8, b: u8) -> (u8, u8) {
+    if a <= b { (a, b) } else { (b, a) }
+}
+
+/// Returns the default full unit cube `(0, 0, 0)..=(16, 16, 16)`.
+pub fn BlockShapeBox.full_cube() -> BlockShapeBox {
+    BlockShapeBox {
+        min_x: 0u8
+        min_y: 0u8
+        min_z: 0u8
+        max_x: BLOCK_SHAPE_MAX_PX
+        max_y: BLOCK_SHAPE_MAX_PX
+        max_z: BLOCK_SHAPE_MAX_PX
+    }
+}
+
+/// Returns the empty zero-volume box `(0, 0, 0)..=(0, 0, 0)`.
+pub fn BlockShapeBox.empty() -> BlockShapeBox {
+    BlockShapeBox {
+        min_x: 0u8
+        min_y: 0u8
+        min_z: 0u8
+        max_x: 0u8
+        max_y: 0u8
+        max_z: 0u8
+    }
+}
+
+/// Constructs a `BlockShapeBox` from Minecraft `0..=16` pixel coordinates.
+pub fn BlockShapeBox.new(
+    min_x: u8,
+    min_y: u8,
+    min_z: u8,
+    max_x: u8,
+    max_y: u8,
+    max_z: u8
+) -> BlockShapeBox {
+    BlockShapeBox {
+        min_x: min_x
+        min_y: min_y
+        min_z: min_z
+        max_x: max_x
+        max_y: max_y
+        max_z: max_z
+    }
+}
+
+/// Returns `true` when `b` is the exact full unit cube `(0, 0, 0)..=(16, 16, 16)`.
+pub fn BlockShapeBox.is_full_cube(b: BlockShapeBox) -> bool {
+    b.min_x == 0u8
+        && b.min_y == 0u8
+        && b.min_z == 0u8
+        && b.max_x == BLOCK_SHAPE_MAX_PX
+        && b.max_y == BLOCK_SHAPE_MAX_PX
+        && b.max_z == BLOCK_SHAPE_MAX_PX
+}
+
+/// Returns `true` when every axis satisfies `0 <= min <= max <= 16`.
+pub fn BlockShapeBox.is_valid(b: BlockShapeBox) -> bool {
+    b.min_x <= b.max_x
+        && b.max_x <= BLOCK_SHAPE_MAX_PX
+        && b.min_y <= b.max_y
+        && b.max_y <= BLOCK_SHAPE_MAX_PX
+        && b.min_z <= b.max_z
+        && b.max_z <= BLOCK_SHAPE_MAX_PX
+}
+
+/// Packs `b` into the low 48 bits of a `u64` (high 16 bits zero).
+///
+/// Out-of-range coordinates are clamped to `0..=16` and inverted axes are ordered so `min <= max`.
+/// Byte layout: `[min_x, min_y, min_z, 16 - max_x, 16 - max_y, 16 - max_z]`, so a full cube
+/// encodes to `0`.
+pub fn BlockShapeBox.pack_u48(b: BlockShapeBox) -> u64 {
+    let x: (u8, u8) = order_u8_pair(clamp_shape_px(b.min_x), clamp_shape_px(b.max_x))
+    let y: (u8, u8) = order_u8_pair(clamp_shape_px(b.min_y), clamp_shape_px(b.max_y))
+    let z: (u8, u8) = order_u8_pair(clamp_shape_px(b.min_z), clamp_shape_px(b.max_z))
+    let ix: u64 = (BLOCK_SHAPE_MAX_PX - x.1).to_u64()
+    let iy: u64 = (BLOCK_SHAPE_MAX_PX - y.1).to_u64()
+    let iz: u64 = (BLOCK_SHAPE_MAX_PX - z.1).to_u64()
+    x.0.to_u64()
+        | (y.0.to_u64() << 8u64)
+        | (z.0.to_u64() << 16u64)
+        | (ix << 24u64)
+        | (iy << 32u64)
+        | (iz << 40u64)
+}
+
+/// Unpacks a `BlockShapeBox` from the low 48 bits of `packed` (high 16 bits ignored).
+///
+/// `0` decodes to `BlockShapeBox.full_cube()`. Out-of-range bytes are clamped to `0..=16` and
+/// inverted axes are ordered so the returned box always satisfies `is_valid`.
+pub fn BlockShapeBox.unpack_u48(packed: u64) -> BlockShapeBox {
+    let x0: u8 = clamp_shape_px((packed & 0xFFu64).to_u8())
+    let y0: u8 = clamp_shape_px(((packed >> 8u64) & 0xFFu64).to_u8())
+    let z0: u8 = clamp_shape_px(((packed >> 16u64) & 0xFFu64).to_u8())
+    let x1: u8 = BLOCK_SHAPE_MAX_PX - clamp_shape_px(((packed >> 24u64) & 0xFFu64).to_u8())
+    let y1: u8 = BLOCK_SHAPE_MAX_PX - clamp_shape_px(((packed >> 32u64) & 0xFFu64).to_u8())
+    let z1: u8 = BLOCK_SHAPE_MAX_PX - clamp_shape_px(((packed >> 40u64) & 0xFFu64).to_u8())
+    let x: (u8, u8) = order_u8_pair(x0, x1)
+    let y: (u8, u8) = order_u8_pair(y0, y1)
+    let z: (u8, u8) = order_u8_pair(z0, z1)
+    BlockShapeBox {
+        min_x: x.0
+        min_y: y.0
+        min_z: z.0
+        max_x: x.1
+        max_y: y.1
+        max_z: z.1
+    }
 }
 
 /// Declarative definition for an inventory item (`TBL_ITEM`).

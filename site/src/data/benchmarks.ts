@@ -25,8 +25,8 @@ export const FPS_GROUPS: FpsGroup[] = [
     meta: "Apple M4 MacBook Air · 1920×1080 · 12 chunks",
     vanillaFps: 390.1,
     rows: [
-      { pack: "Comp. Reimagined", marrow: 158.4, iris: 57.2, ratio: 2.77 },
-      { pack: "Comp. Unbound", marrow: 156.7, iris: 42.0, ratio: 3.73 },
+      { pack: "Complementary Reimagined", marrow: 158.4, iris: 57.2, ratio: 2.77 },
+      { pack: "Complementary Unbound", marrow: 156.7, iris: 42.0, ratio: 3.73 },
       { pack: "BSL", marrow: 127.8, iris: 42.7, ratio: 2.99 },
       { pack: "MakeUp UltraFast", marrow: 196.4, iris: 84.9, ratio: 2.31 },
       {
@@ -47,8 +47,8 @@ export const FPS_GROUPS: FpsGroup[] = [
     meta: "RTX 5070 Ti · 1920×1080 · 12 chunks",
     vanillaFps: 1679.5,
     rows: [
-      { pack: "Comp. Reimagined", marrow: 910.3, iris: 400.8, ratio: 2.27 },
-      { pack: "Comp. Unbound", marrow: 892.2, iris: 365.4, ratio: 2.44 },
+      { pack: "Complementary Reimagined", marrow: 910.3, iris: 400.8, ratio: 2.27 },
+      { pack: "Complementary Unbound", marrow: 892.2, iris: 365.4, ratio: 2.44 },
       { pack: "BSL", marrow: 807.2, iris: 441.6, ratio: 1.83 },
       { pack: "MakeUp UltraFast", marrow: 1212.3, iris: 750.9, ratio: 1.61 },
     ],
@@ -61,8 +61,8 @@ export const FPS_GROUPS: FpsGroup[] = [
     meta: "RTX 5070 Ti · 3440×1421 · 12 chunks",
     vanillaFps: 2134.9,
     rows: [
-      { pack: "Comp. Reimagined", marrow: 473.9, iris: 174.2, ratio: 2.72 },
-      { pack: "Comp. Unbound", marrow: 463.7, iris: 166.9, ratio: 2.78 },
+      { pack: "Complementary Reimagined", marrow: 473.9, iris: 174.2, ratio: 2.72 },
+      { pack: "Complementary Unbound", marrow: 463.7, iris: 166.9, ratio: 2.78 },
       { pack: "BSL", marrow: 430.8, iris: 196.2, ratio: 2.2 },
       { pack: "MakeUp UltraFast", marrow: 665.7, iris: 271.4, ratio: 2.45 },
     ],

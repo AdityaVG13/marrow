@@ -1,0 +1,424 @@
+namespace agent
+
+priv fn repeat_ascii(ch: u8, n: u64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        b.push_byte(ch)
+        i += 1u64
+    }
+    finish_utf8(b)
+}
+
+priv fn make_req_custom_auth(
+    method: str,
+    target: str,
+    host: str,
+    include_auth: bool,
+    token: str,
+    extra_hdrs: str,
+    body: str,
+) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64 + target.len() + host.len() + extra_hdrs.len() + body.len())
+    b.push_str(method)
+    b.push_byte(' ')
+    b.push_str(target)
+    b.push_str(" HTTP/1.1\r\nHost: ")
+    b.push_str(host)
+    b.push_str("\r\n")
+    if include_auth {
+        b.push_str("Authorization: Bearer ")
+        b.push_str(token)
+        b.push_str("\r\n")
+    }
+    if extra_hdrs.len() > 0u64 {
+        b.push_str(extra_hdrs)
+    }
+    if body.len() > 0u64 {
+        b.push_str("Content-Type: application/json\r\nContent-Length: ")
+        push_dec_u64(mut b, body.len())
+        b.push_str("\r\n")
+    }
+    b.push_str("\r\n")
+    if body.len() > 0u64 {
+        b.push_str(body)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn send_pure_full(
+    mut s: AgentServer,
+    mut f: wire.HostFrame,
+    mut u: ui.UiContext,
+    g: gpu.GpuPipeline,
+    req: [u8],
+) -> (u16, str, str) {
+    let .Some(resp) = dispatch_http_pure(mut s, mut f, mut u, g, 0i32, 0u64, req) else {
+        return (0u16, "", "")
+    }
+    split_resp(resp.view_of())
+}
+
+priv fn contains_ascii(hay: str, needle: str) -> bool {
+    let hb: [u8] = hay
+    let nb: [u8] = needle
+    if nb.len() == 0u64 {
+        return true
+    }
+    if hb.len() < nb.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i + nb.len() <= hb.len() {
+        if eq_bytes(hb[i..(i + nb.len())], nb) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn check_config_ok_resp(body: str, expected_key: str, expected_queued: u64) -> bool {
+    let raw: [u8] = body
+    if !json_object_is_complete(raw) {
+        return false
+    }
+    let c: std.json.Cursor = std.json.Cursor.new(raw)
+    try {
+        c.field("ok")?.as_bool()?
+            && c.field("key")?.as_str()? == expected_key
+            && c.field("queued")?.as_u64()? == expected_queued
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+priv fn check_trace_event(
+    ev: std.json.Cursor,
+    expected_name: str,
+    expected_ts: u64,
+    expected_dur: u64,
+    expected_slot: u64,
+    expected_kind: u64,
+) -> bool {
+    try {
+        let args: std.json.Cursor = ev.field("args")?
+        ev.field("name")?.as_str()? == expected_name
+            && ev.field("cat")?.as_str()? == "marrow"
+            && ev.field("ph")?.as_str()? == "X"
+            && ev.field("ts")?.as_u64()? == expected_ts
+            && ev.field("dur")?.as_u64()? == expected_dur
+            && ev.field("pid")?.as_u64()? == 1u64
+            && ev.field("tid")?.as_u64()? == expected_slot
+            && args.field("slot")?.as_u64()? == expected_slot
+            && args.field("kind")?.as_u64()? == expected_kind
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+test "POST /config queues validated updates and enforces auth, method, and cap (pure)" {
+    let srv: AgentServer = new_offline("", "26.1.2", TEST_TOKEN, 40104u32)
+    let frame: wire.HostFrame = make_frame()
+    let ui_ctx: ui.UiContext = ui.UiContext.new()
+    let gpu_ctx: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+
+    assert srv.pending_configs.is_empty()
+    assert is_server_idle(srv)
+
+    // 1. Auth firewall: 401 missing/wrong token, 403 Origin/Sec-Fetch-Site/Host.
+    let no_auth: Vec<u8> = make_req_custom_auth(
+        "POST",
+        "/config",
+        "127.0.0.1:40104",
+        false,
+        "",
+        "",
+        "{\"key\":\"laserio.demo\",\"value\":\"1\"}",
+    )
+    assert send_pure_full(mut srv, mut frame, mut ui_ctx, gpu_ctx, no_auth.view_of()).0 == 401u16
+
+    let bad_tok: Vec<u8> = make_req_custom_auth(
+        "POST",
+        "/config",
+        "127.0.0.1:40104",
+        true,
+        "deadbeef",
+        "",
+        "{\"key\":\"laserio.demo\",\"value\":\"1\"}",
+    )
+    assert send_pure_full(mut srv, mut frame, mut ui_ctx, gpu_ctx, bad_tok.view_of()).0 == 401u16
+
+    let bad_origin: Vec<u8> = make_req_custom_auth(
+        "POST",
+        "/config",
+        "127.0.0.1:40104",
+        true,
+        TEST_TOKEN,
+        "Origin: https://evil.test\r\n",
+        "{\"key\":\"laserio.demo\",\"value\":\"1\"}",
+    )
+    assert send_pure_full(mut srv, mut frame, mut ui_ctx, gpu_ctx, bad_origin.view_of()).0 == 403u16
+
+    let bad_sfs: Vec<u8> = make_req_custom_auth(
+        "POST",
+        "/config",
+        "127.0.0.1:40104",
+        true,
+        TEST_TOKEN,
+        "Sec-Fetch-Site: cross-site\r\n",
+        "{\"key\":\"laserio.demo\",\"value\":\"1\"}",
+    )
+    assert send_pure_full(mut srv, mut frame, mut ui_ctx, gpu_ctx, bad_sfs.view_of()).0 == 403u16
+
+    let bad_host: Vec<u8> = make_req_custom_auth(
+        "POST",
+        "/config",
+        "evil.test:40104",
+        true,
+        TEST_TOKEN,
+        "",
+        "{\"key\":\"laserio.demo\",\"value\":\"1\"}",
+    )
+    assert send_pure_full(mut srv, mut frame, mut ui_ctx, gpu_ctx, bad_host.view_of()).0 == 403u16
+    assert srv.pending_configs.is_empty()
+
+    // 2. Wrong HTTP methods -> 405.
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/config", 0u64, "").0 == 405u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "PUT", "/config", 0u64, "{\"key\":\"a\",\"value\":\"1\"}").0 == 405u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "DELETE", "/config", 0u64, "").0 == 405u16
+
+    // 3. Oversized raw request -> 413 Payload Too Large.
+    let huge_pad: str = repeat_ascii('a', MAX_REQ_BYTES)
+    let huge_req: Vec<u8> = make_req("POST", "/config", srv.port, TEST_TOKEN, "", huge_pad)
+    let (s413, h413, b413) = send_pure_full(mut srv, mut frame, mut ui_ctx, gpu_ctx, huge_req.view_of())
+    assert s413 == 413u16
+    assert contains_ascii(h413, "413 Payload Too Large")
+    assert b413 == "{\"error\":\"payload_too_large\"}"
+
+    // 4. Happy path, escaped JSON characters, empty value, and 256-byte boundary.
+    let req1: Vec<u8> = make_req("POST", "/config", srv.port, TEST_TOKEN, "", "{\"key\": \"laserio.demo\", \"value\": \"1\"}")
+    let (s1, h1, b1) = send_pure_full(mut srv, mut frame, mut ui_ctx, gpu_ctx, req1.view_of())
+    assert s1 == 200u16
+    assert contains_ascii(h1, "Content-Type: application/json")
+    assert check_config_ok_resp(b1, "laserio.demo", 1u64)
+    assert !is_server_idle(srv)
+
+    let (s2, b2) = send_pure(
+        mut srv,
+        mut frame,
+        mut ui_ctx,
+        gpu_ctx,
+        "POST",
+        "/config",
+        0u64,
+        "  {\"key\":\"k\\\"\\\\\\n\\u001f\",\"value\":\"v\\t2\"}  ",
+    )
+    assert s2 == 200u16
+    assert check_config_ok_resp(b2, "k\"\\\n\u{1f}", 2u64)
+
+    let (s3, b3) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/config", 0u64, "{\"key\":\"showcase.enabled\",\"value\":\"\"}")
+    assert s3 == 200u16
+    assert check_config_ok_resp(b3, "showcase.enabled", 3u64)
+
+    let k256: str = repeat_ascii('k', MAX_CONFIG_STR_BYTES)
+    let v256: str = repeat_ascii('v', MAX_CONFIG_STR_BYTES)
+    let body256_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(540u64)
+    body256_b.push_str("{\"key\":\"")
+    body256_b.push_str(k256)
+    body256_b.push_str("\",\"value\":\"")
+    body256_b.push_str(v256)
+    body256_b.push_str("\"}")
+    let (s4, b4) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/config", 0u64, finish_utf8(body256_b))
+    assert s4 == 200u16
+    assert check_config_ok_resp(b4, k256, 4u64)
+
+    // 5. Validation errors -> 400.
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/config", 0u64, "").0 == 400u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/config", 0u64, "{").0 == 400u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/config", 0u64, "[]").0 == 400u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/config", 0u64, "null").0 == 400u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/config", 0u64, "{\"key\":\"a\",\"value\":\"1\"} junk").0 == 400u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/config", 0u64, "{\"key\":\"a\",\"value\":\"1\",\"bad\":nope}").0 == 400u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/config", 0u64, "{\"key\":\"a\"}").0 == 400u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/config", 0u64, "{\"value\":\"1\"}").0 == 400u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/config", 0u64, "{\"key\":\"\",\"value\":\"1\"}").0 == 400u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/config", 0u64, "{\"key\":123,\"value\":\"1\"}").0 == 400u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/config", 0u64, "{\"key\":true,\"value\":\"1\"}").0 == 400u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/config", 0u64, "{\"key\":null,\"value\":\"1\"}").0 == 400u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/config", 0u64, "{\"key\":\"a\",\"value\":1}").0 == 400u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/config", 0u64, "{\"key\":\"a\",\"value\":false}").0 == 400u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/config", 0u64, "{\"key\":\"a\",\"value\":null}").0 == 400u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/config", 0u64, "{\"key\":\"a\",\"value\":[]}").0 == 400u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/config", 0u64, "{\"key\":\"a\",\"value\":{}}").0 == 400u16
+
+    let k257_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(280u64)
+    k257_b.push_str("{\"key\":\"")
+    k257_b.push_str(repeat_ascii('x', MAX_CONFIG_STR_BYTES + 1u64))
+    k257_b.push_str("\",\"value\":\"1\"}")
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/config", 0u64, finish_utf8(k257_b)).0 == 400u16
+
+    let v257_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(280u64)
+    v257_b.push_str("{\"key\":\"a\",\"value\":\"")
+    v257_b.push_str(repeat_ascii('y', MAX_CONFIG_STR_BYTES + 1u64))
+    v257_b.push_str("\"}")
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/config", 0u64, finish_utf8(v257_b)).0 == 400u16
+    assert srv.pending_configs.len() == 4u64
+
+    // Drain and inspect FIFO ordering and values.
+    let drained: Vec<ConfigUpdate> = take_pending_configs(mut srv)
+    assert drained.len() == 4u64
+    assert drained[0u64].key == "laserio.demo" && drained[0u64].value == "1"
+    assert drained[1u64].key == "k\"\\\n\u{1f}" && drained[1u64].value == "v\t2"
+    assert drained[2u64].key == "showcase.enabled" && drained[2u64].value == ""
+    assert drained[3u64].key == k256 && drained[3u64].value == v256
+    assert take_pending_configs(mut srv).is_empty()
+    assert is_server_idle(srv)
+
+    // 6. Queue cap (256) -> 429 Too Many Requests.
+    let i: u64 = 0u64
+    while i < MAX_PENDING_CONFIGS {
+        let kb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+        kb.push_str("k.")
+        push_dec_u64(mut kb, i)
+        let kstr: str = finish_utf8(kb)
+        let pb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(48u64)
+        pb.push_str("{\"key\":\"")
+        pb.push_str(kstr)
+        pb.push_str("\",\"value\":\"1\"}")
+        let (sc, bc) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/config", 0u64, finish_utf8(pb))
+        assert sc == 200u16
+        assert check_config_ok_resp(bc, kstr, i + 1u64)
+        i += 1u64
+    }
+    assert srv.pending_configs.len() == MAX_PENDING_CONFIGS
+
+    let full_req: Vec<u8> = make_req("POST", "/config", srv.port, TEST_TOKEN, "", "{\"key\":\"overflow\",\"value\":\"1\"}")
+    let (sf, hf, bf) = send_pure_full(mut srv, mut frame, mut ui_ctx, gpu_ctx, full_req.view_of())
+    assert sf == 429u16
+    assert contains_ascii(hf, "429 Too Many Requests")
+    assert bf == "{\"error\":\"config_queue_full\"}"
+    assert srv.pending_configs.len() == MAX_PENDING_CONFIGS
+
+    // Malformed payloads remain 400 even when the queue is full.
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/config", 0u64, "{\"key\":\"\",\"value\":\"1\"}").0 == 400u16
+
+    // Draining frees capacity for subsequent updates.
+    let full_drain: Vec<ConfigUpdate> = take_pending_configs(mut srv)
+    assert full_drain.len() == MAX_PENDING_CONFIGS
+    assert full_drain[0u64].key == "k.0"
+    assert full_drain[MAX_PENDING_CONFIGS - 1u64].key == "k.255"
+    let (sa, ba) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/config", 0u64, "{\"key\":\"ember.enabled\",\"value\":\"true\"}")
+    assert sa == 200u16
+    assert check_config_ok_resp(ba, "ember.enabled", 1u64)
+}
+
+test "GET /trace/export emits valid Chrome/Perfetto JSON when empty and populated (pure)" {
+    let srv: AgentServer = new_offline("", "26.1.2", TEST_TOKEN, 40105u32)
+    let frame: wire.HostFrame = make_frame()
+    let ui_ctx: ui.UiContext = ui.UiContext.new()
+    let gpu_ctx: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+
+    // 1. Auth firewall and method check.
+    let no_auth: Vec<u8> = make_req_custom_auth("GET", "/trace/export", "127.0.0.1:40105", false, "", "", "")
+    assert send_pure_full(mut srv, mut frame, mut ui_ctx, gpu_ctx, no_auth.view_of()).0 == 401u16
+    let bad_origin: Vec<u8> = make_req("GET", "/trace/export", srv.port, TEST_TOKEN, "Origin: https://evil.test\r\n", "")
+    assert send_pure_full(mut srv, mut frame, mut ui_ctx, gpu_ctx, bad_origin.view_of()).0 == 403u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/trace/export", 0u64, "").0 == 405u16
+
+    // 2. Empty trace ring -> valid empty Chrome Trace JSON.
+    let empty_req: Vec<u8> = make_req("GET", "/trace/export", srv.port, TEST_TOKEN, "", "")
+    let (se, he, be) = send_pure_full(mut srv, mut frame, mut ui_ctx, gpu_ctx, empty_req.view_of())
+    assert se == 200u16
+    assert contains_ascii(he, "Content-Type: application/json")
+    assert be == "{\"traceEvents\":[]}"
+    let be_raw: [u8] = be
+    assert json_object_is_complete(be_raw)
+    let ce: std.json.Cursor = std.json.Cursor.new(be_raw)
+    let empty_ok: bool = try {
+        let arr: std.json.Cursor = ce.field("traceEvents")?
+        if arr.kind()? != .Array {
+            false
+        } else {
+            try {
+                let _ = arr.index(0u64)?
+                false
+            } catch {
+                std.json.Bad { .. } => true,
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    assert empty_ok
+
+    // 3. Populated trace covering all event kinds, host sentinel slot, and large timestamp.
+    diag.TraceRing.push(mut srv.trace, diag.TraceEvent { ts_us: 1000u64, dur_us: 250u32, slot: diag.TRACE_SLOT_HOST, kind: diag.TRACE_KIND_FRAME })
+    diag.TraceRing.push(mut srv.trace, diag.TraceEvent { ts_us: 1050u64, dur_us: 40u32, slot: 2u16, kind: diag.TRACE_KIND_HOOK })
+    diag.TraceRing.push(mut srv.trace, diag.TraceEvent { ts_us: 1100u64, dur_us: 180u32, slot: diag.TRACE_SLOT_HOST, kind: diag.TRACE_KIND_GPU })
+    diag.TraceRing.push(mut srv.trace, diag.TraceEvent { ts_us: 2000u64, dur_us: 0u32, slot: 0u16, kind: diag.TRACE_KIND_TICK })
+    diag.TraceRing.push(mut srv.trace, diag.TraceEvent { ts_us: 3000u64, dur_us: 12u32, slot: 7u16, kind: diag.TRACE_KIND_NET })
+    diag.TraceRing.push(mut srv.trace, diag.TraceEvent { ts_us: 9_007_199_254_740_991u64, dur_us: 99u32, slot: 42u16, kind: 99u16 })
+
+    let (sp, bp) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/trace/export", 0u64, "")
+    assert sp == 200u16
+    let (sl, bl) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/trace/last", 0u64, "")
+    assert sl == 200u16 && bp == bl
+
+    let bp_raw: [u8] = bp
+    assert json_object_is_complete(bp_raw)
+    let cp: std.json.Cursor = std.json.Cursor.new(bp_raw)
+    let pop_ok: bool = try {
+        let te: std.json.Cursor = cp.field("traceEvents")?
+        let no_extra: bool = try {
+            let _ = te.index(6u64)?
+            false
+        } catch {
+            std.json.Bad { .. } => true,
+        }
+        check_trace_event(te.index(0u64)?, "frame", 1000u64, 250u64, 65535u64, 0u64)
+            && check_trace_event(te.index(1u64)?, "hook", 1050u64, 40u64, 2u64, 1u64)
+            && check_trace_event(te.index(2u64)?, "gpu", 1100u64, 180u64, 65535u64, 2u64)
+            && check_trace_event(te.index(3u64)?, "tick", 2000u64, 0u64, 0u64, 3u64)
+            && check_trace_event(te.index(4u64)?, "net", 3000u64, 12u64, 7u64, 4u64)
+            && check_trace_event(te.index(5u64)?, "event", 9_007_199_254_740_991u64, 99u64, 42u64, 99u64)
+            && no_extra
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    assert pop_ok
+
+    // 4. Ring wrap-around (600 events into 512-slot TraceRing) keeps chronological order 88..599.
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/trace/start", 0u64, "{}").0 == 200u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/trace/export", 0u64, "").1 == "{\"traceEvents\":[]}"
+    let n: u64 = 0u64
+    while n < 600u64 {
+        diag.TraceRing.push(mut srv.trace, diag.TraceEvent {
+            ts_us: n * 10u64,
+            dur_us: (n % 50u64 + 1u64).to_u32(),
+            slot: (n % 8u64).to_u16(),
+            kind: (n % 5u64).to_u16(),
+        })
+        n += 1u64
+    }
+    let (sw, bw) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/trace/export", 0u64, "")
+    assert sw == 200u16
+    let bw_raw: [u8] = bw
+    assert json_object_is_complete(bw_raw)
+    let cw: std.json.Cursor = std.json.Cursor.new(bw_raw)
+    let wrap_ok: bool = try {
+        let te: std.json.Cursor = cw.field("traceEvents")?
+        let no_512: bool = try {
+            let _ = te.index(512u64)?
+            false
+        } catch {
+            std.json.Bad { .. } => true,
+        }
+        check_trace_event(te.index(0u64)?, "tick", 880u64, 39u64, 0u64, 3u64)
+            && check_trace_event(te.index(511u64)?, "net", 5990u64, 50u64, 7u64, 4u64)
+            && no_512
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    assert wrap_ok
+}

@@ -43,6 +43,7 @@ pub struct ContentPackBuilder {
     priv pool_strs: Vec<str>
     priv pool_map: Map<str, u32>
     priv blocks: Vec<BlockEntry>
+    priv block_shapes: Vec<u64>
     priv items: Vec<ItemEntry>
     priv fluids: Vec<FluidEntry>
     priv chemicals: Vec<ChemicalEntry>
@@ -83,6 +84,21 @@ pub struct ContentPackView {
 // ---------------------------------------------------------------------------
 // Internal string-pool & sorting helpers
 // ---------------------------------------------------------------------------
+
+priv fn str_eq_full_id(s: str, ns: str, path: str) -> bool {
+    let sb: [u8] = s
+    let nb: [u8] = ns
+    let pb: [u8] = path
+    let nlen: u64 = nb.len()
+    let plen: u64 = pb.len()
+    if sb.len() != nlen + 1u64 + plen {
+        return false
+    }
+    if sb[nlen] != ':' {
+        return false
+    }
+    std.bytes.eq(sb[0u64..nlen], nb) && std.bytes.eq(sb[nlen + 1u64..sb.len()], pb)
+}
 
 priv fn make_full_id(ns: str, path: str) -> str {
     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ns.len() + 1u64 + path.len())
@@ -268,6 +284,7 @@ pub fn ContentPackBuilder.new() -> ContentPackBuilder {
         pool_strs: Vec.new<str>()
         pool_map: Map.new<str, u32>()
         blocks: Vec.new<BlockEntry>()
+        block_shapes: Vec.new<u64>()
         items: Vec.new<ItemEntry>()
         fluids: Vec.new<FluidEntry>()
         chemicals: Vec.new<ChemicalEntry>()
@@ -286,6 +303,19 @@ pub fn ContentPackBuilder.new() -> ContentPackBuilder {
     }
 }
 
+priv fn store_block_shape(mut shapes: Vec<u64>, seq: u64, packed: u64) {
+    if packed == 0u64 {
+        if seq < shapes.len() {
+            shapes[seq] = 0u64
+        }
+        return
+    }
+    while shapes.len() <= seq {
+        shapes.push(0u64)
+    }
+    shapes[seq] = packed
+}
+
 /// Adds a `BlockDef` keyed by `id_hash(ns, path)`, populating `id_hash`, `name_off`, and `name_len`.
 pub fn ContentPackBuilder.add_block(mut b: ContentPackBuilder, ns: str, path: str, def: BlockDef) {
     let full: str = make_full_id(ns, path)
@@ -295,6 +325,53 @@ pub fn ContentPackBuilder.add_block(mut b: ContentPackBuilder, ns: str, path: st
     d.name_off = sid
     d.name_len = 0u32
     b.blocks.push(BlockEntry { seq: b.blocks.len(), def: d })
+}
+
+/// Adds a `BlockDef` keyed by `id_hash(ns, path)` with an optional `BlockShapeBox`.
+///
+/// Passing a full unit cube emits no entry in the trailing `MSHP` table (`0 == full cube`).
+/// Callers setting a sub-box shape typically also set `BLK_SUB_BOX_SHAPE` in `def.flags`.
+pub fn ContentPackBuilder.add_block_with_shape(
+    mut b: ContentPackBuilder,
+    ns: str,
+    path: str,
+    def: BlockDef,
+    shape: BlockShapeBox
+) {
+    let seq: u64 = b.blocks.len()
+    let full: str = make_full_id(ns, path)
+    let sid: u32 = intern_string(mut b.pool_strs, mut b.pool_map, full)
+    let d: BlockDef = def
+    d.id_hash = id_hash(ns, path)
+    d.name_off = sid
+    d.name_len = 0u32
+    b.blocks.push(BlockEntry { seq: seq, def: d })
+    store_block_shape(mut b.block_shapes, seq, BlockShapeBox.pack_u48(shape))
+}
+
+/// Sets or clears the optional `BlockShapeBox` on the most recently added block matching `ns:path`.
+///
+/// Passing `BlockShapeBox.full_cube()` clears any custom shape back to the default full cube.
+/// Returns `true` if a matching block was updated, or `false` if no such block exists.
+pub fn ContentPackBuilder.with_shape_box(
+    mut b: ContentPackBuilder,
+    ns: str,
+    path: str,
+    shape: BlockShapeBox
+) -> bool {
+    let h: u64 = id_hash(ns, path)
+    let rem: u64 = b.blocks.len()
+    while rem > 0u64 {
+        rem -= 1u64
+        if b.blocks[rem].def.id_hash == h {
+            let sid: u64 = b.blocks[rem].def.name_off.to_u64()
+            if sid < b.pool_strs.len() && str_eq_full_id(b.pool_strs[sid], ns, path) {
+                store_block_shape(mut b.block_shapes, b.blocks[rem].seq, BlockShapeBox.pack_u48(shape))
+                return true
+            }
+        }
+    }
+    false
 }
 
 /// Adds an `ItemDef` keyed by `id_hash(ns, path)`, populating `id_hash`, `name_off`, and `name_len`.
@@ -1107,12 +1184,54 @@ pub fn ContentPackBuilder.finish(move b: ContentPackBuilder) -> Vec<u8> {
     if pool_len > 0u32 {
         out.push_bytes(pool_buf.view_of())
     }
+
+    // 3b. Append optional trailing sparse MSHP block shape table (8-byte aligned) when needed.
+    let blk_len: u64 = b.blocks.len()
+    let shp_len: u64 = b.block_shapes.len()
+    let shape_count: u32 = 0u32
+    if shp_len > 0u64 {
+        i = 0u64
+        while i < blk_len {
+            let seq: u64 = b.blocks[i].seq
+            if seq < shp_len && b.block_shapes[seq] != 0u64 {
+                shape_count += 1u32
+            }
+            i += 1u64
+        }
+    }
+    let shapes_off: u32 = 0u32
+    if shape_count > 0u32 {
+        pad_8(mut out)
+        shapes_off = out.len().to_u32()
+        out.push_u32_le(BLOCK_SHAPE_MAGIC)
+        out.push_u32_le(shape_count)
+        out.push_u32_le(STRIDE_BLOCK_SHAPE)
+        out.push_u32_le(0u32)
+        i = 0u64
+        while i < blk_len {
+            let seq: u64 = b.blocks[i].seq
+            if seq < shp_len {
+                let packed: u64 = b.block_shapes[seq]
+                if packed != 0u64 {
+                    out.push_u32_le(i.to_u32())
+                    out.push_u32_le(0u32)
+                    out.push_u64_le(packed)
+                }
+            }
+            i += 1u64
+        }
+    }
     let total: u64 = out.len()
 
     // 4. Patch MCNT v1 header (0x00..0x1F) and 16 directory entries (0x40..0x13F).
+    let header_flags: u32 = if shapes_off > 0u32 {
+        CONTENT_FLAG_BLAKE3 | CONTENT_FLAG_BLOCK_SHAPES
+    } else {
+        CONTENT_FLAG_BLAKE3
+    }
     out.put_u32_le(0u64, CONTENT_MAGIC)
     out.put_u32_le(4u64, CONTENT_VERSION)
-    out.put_u32_le(8u64, CONTENT_FLAG_BLAKE3)
+    out.put_u32_le(8u64, header_flags)
     out.put_u32_le(12u64, TABLE_COUNT.to_u32())
     out.put_u64_le(16u64, total)
     out.put_u32_le(24u64, pool_off)
@@ -1121,10 +1240,11 @@ pub fn ContentPackBuilder.finish(move b: ContentPackBuilder) -> Vec<u8> {
     i = 0u64
     while i < TABLE_COUNT {
         let base: u64 = CONTENT_HEADER_BYTES + i * MCNT_DIR_ENTRY_BYTES
+        let dir_ext: u32 = if i == TBL_BLOCK { shapes_off } else { 0u32 }
         out.put_u32_le(base, dir_off[i])
         out.put_u32_le(base + 4u64, dir_cnt[i])
         out.put_u32_le(base + 8u64, dir_str[i])
-        out.put_u32_le(base + 12u64, 0u32)
+        out.put_u32_le(base + 12u64, dir_ext)
         i += 1u64
     }
 
@@ -1167,15 +1287,20 @@ pub fn verify_header(raw: [u8]) -> Result<(), ContentError> {
     if total < CONTENT_HEADER_AND_DIR_BYTES || total > raw.len() {
         return .Err(.Truncated)
     }
+    let max_end: u64 = CONTENT_HEADER_AND_DIR_BYTES
     let pool_off: u64 = wire.get_u32_le(raw, 24u64).to_u64()
     let pool_len: u64 = wire.get_u32_le(raw, 28u64).to_u64()
     if pool_len > 0u64 {
         if pool_off < CONTENT_HEADER_AND_DIR_BYTES || pool_off > total || pool_len > total - pool_off {
             return .Err(.PoolOutOfBounds)
         }
+        if pool_off + pool_len > max_end {
+            max_end = pool_off + pool_len
+        }
     } else if pool_off != 0u64 && (pool_off < CONTENT_HEADER_AND_DIR_BYTES || pool_off > total) {
         return .Err(.PoolOutOfBounds)
     }
+    let blk_count: u64 = 0u64
     let t: u64 = 0u64
     while t < TABLE_COUNT {
         let base: u64 = CONTENT_HEADER_BYTES + t * MCNT_DIR_ENTRY_BYTES
@@ -1186,15 +1311,44 @@ pub fn verify_header(raw: [u8]) -> Result<(), ContentError> {
         if stride != want {
             return .Err(.BadStride)
         }
+        if t == TBL_BLOCK {
+            blk_count = cnt
+        }
         let byte_len: u64 = cnt * stride.to_u64()
         if cnt > 0u64 {
             if off < CONTENT_HEADER_AND_DIR_BYTES || off > total || byte_len > total - off {
                 return .Err(.TableOutOfBounds)
             }
+            if off + byte_len > max_end {
+                max_end = off + byte_len
+            }
         } else if off != 0u64 && (off < CONTENT_HEADER_AND_DIR_BYTES || off > total) {
             return .Err(.TableOutOfBounds)
         }
         t += 1u64
+    }
+    let flags: u32 = wire.get_u32_le(raw, 8u64)
+    if (flags & CONTENT_FLAG_BLOCK_SHAPES) != 0u32 {
+        let ext_off: u64 = wire.get_u32_le(raw, CONTENT_HEADER_BYTES + 12u64).to_u64()
+        if ext_off < max_end || ext_off > total || BLOCK_SHAPE_HEADER_BYTES > total - ext_off {
+            return .Err(.TableOutOfBounds)
+        }
+        if wire.get_u32_le(raw, ext_off) != BLOCK_SHAPE_MAGIC {
+            return .Err(.BadMagic)
+        }
+        let scnt: u64 = wire.get_u32_le(raw, ext_off + 4u64).to_u64()
+        let sstride: u32 = wire.get_u32_le(raw, ext_off + 8u64)
+        if sstride != STRIDE_BLOCK_SHAPE {
+            return .Err(.BadStride)
+        }
+        if scnt > blk_count {
+            return .Err(.TableOutOfBounds)
+        }
+        let body_off: u64 = ext_off + BLOCK_SHAPE_HEADER_BYTES
+        let body_len: u64 = scnt * STRIDE_BLOCK_SHAPE.to_u64()
+        if body_len > total - body_off {
+            return .Err(.TableOutOfBounds)
+        }
     }
     .Ok(())
 }
@@ -1663,6 +1817,106 @@ pub fn find_block(raw: [u8], hash: u64) -> Option<BlockDef> {
     if sp.count == 0u64 { return .None }
     if lower_bound_hash(raw, sp, hash) is .Some(i) {
         return .Some(decode_block(raw, sp.off + i.to_u64() * sp.stride))
+    }
+    .None
+}
+
+priv fn checked_shape_span(raw: [u8], blk_span: TableSpan) -> TableSpan {
+    if blk_span.count == 0u64 || raw.len() < CONTENT_HEADER_AND_DIR_BYTES {
+        return empty_span()
+    }
+    if (wire.get_u32_le(raw, 8u64) & CONTENT_FLAG_BLOCK_SHAPES) == 0u32 {
+        return empty_span()
+    }
+    let total: u64 = wire.get_u64_le(raw, 16u64)
+    if total < CONTENT_HEADER_AND_DIR_BYTES || total > raw.len() {
+        return empty_span()
+    }
+    let ext_off: u64 = wire.get_u32_le(raw, CONTENT_HEADER_BYTES + 12u64).to_u64()
+    let blk_end: u64 = blk_span.off + blk_span.count * blk_span.stride
+    if ext_off < blk_end || ext_off > total || BLOCK_SHAPE_HEADER_BYTES > total - ext_off {
+        return empty_span()
+    }
+    let po: u64 = wire.get_u32_le(raw, 24u64).to_u64()
+    let pl: u64 = wire.get_u32_le(raw, 28u64).to_u64()
+    if pl > 0u64 {
+        if po < CONTENT_HEADER_AND_DIR_BYTES || po > total || pl > total - po || ext_off < po + pl {
+            return empty_span()
+        }
+    }
+    if wire.get_u32_le(raw, ext_off) != BLOCK_SHAPE_MAGIC {
+        return empty_span()
+    }
+    let scnt: u64 = wire.get_u32_le(raw, ext_off + 4u64).to_u64()
+    let sstride: u32 = wire.get_u32_le(raw, ext_off + 8u64)
+    if sstride != STRIDE_BLOCK_SHAPE || scnt == 0u64 || scnt > blk_span.count {
+        return empty_span()
+    }
+    let s64: u64 = STRIDE_BLOCK_SHAPE.to_u64()
+    let body_off: u64 = ext_off + BLOCK_SHAPE_HEADER_BYTES
+    if scnt * s64 > total - body_off {
+        return empty_span()
+    }
+    TableSpan { off: body_off, count: scnt, stride: s64 }
+}
+
+priv fn lookup_shape_u48(raw: [u8], span: TableSpan, block_idx: u32) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = span.count
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let cur: u32 = wire.get_u32_le(raw, span.off + mid * span.stride)
+        if cur < block_idx {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo < span.count {
+        let rec: u64 = span.off + lo * span.stride
+        if wire.get_u32_le(raw, rec) == block_idx {
+            return wire.get_u64_le(raw, rec + 8u64)
+        }
+    }
+    0u64
+}
+
+/// Returns the number of explicit non-full-cube entries in the trailing `MSHP` shape table,
+/// or `0` when the table is absent or corrupt.
+pub fn block_shape_count(raw: [u8]) -> u32 {
+    let blk: TableSpan = checked_table_span(raw, TBL_BLOCK)
+    checked_shape_span(raw, blk).count.to_u32()
+}
+
+/// Returns the `BlockShapeBox` for sorted block index `idx` in `O(log K)` with zero heap
+/// allocations, defaulting to `BlockShapeBox.full_cube()` when omitted or out of bounds.
+pub fn block_shape_at(raw: [u8], idx: u32) -> BlockShapeBox {
+    let blk: TableSpan = checked_table_span(raw, TBL_BLOCK)
+    if idx.to_u64() >= blk.count {
+        return BlockShapeBox.full_cube()
+    }
+    let shp: TableSpan = checked_shape_span(raw, blk)
+    if shp.count == 0u64 {
+        return BlockShapeBox.full_cube()
+    }
+    BlockShapeBox.unpack_u48(lookup_shape_u48(raw, shp, idx))
+}
+
+/// Looks up the `BlockShapeBox` for a block by `id_hash` with zero heap allocations.
+///
+/// Returns `.Some(BlockShapeBox.full_cube())` for a present block without a custom shape,
+/// or `.None` when `hash` is absent from `TBL_BLOCK` or the blob is corrupt.
+pub fn find_block_shape(raw: [u8], hash: u64) -> Option<BlockShapeBox> {
+    let blk: TableSpan = checked_table_span(raw, TBL_BLOCK)
+    if blk.count == 0u64 {
+        return .None
+    }
+    if lower_bound_hash(raw, blk, hash) is .Some(i) {
+        let shp: TableSpan = checked_shape_span(raw, blk)
+        if shp.count == 0u64 {
+            return .Some(BlockShapeBox.full_cube())
+        }
+        return .Some(BlockShapeBox.unpack_u48(lookup_shape_u48(raw, shp, i)))
     }
     .None
 }
