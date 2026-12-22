@@ -1938,6 +1938,7 @@ priv fn mgs_draw_backdrop() needs { marrow.UiV2 } {
     if !(sw > 0.0f32) || !(sh > 0.0f32) {
         return
     }
+    marrow.UiV2.push_layer(marrow.UiLayer.Bg)
     marrow.UiV2.surface(
         marrow.rect(0.0f32, 0.0f32, sw, sh),
         marrow.SurfaceStyle {
@@ -1951,6 +1952,7 @@ priv fn mgs_draw_backdrop() needs { marrow.UiV2 } {
             flags: 0u8,
         },
     )
+    marrow.UiV2.pop_layer()
 }
 
 priv fn mgs_is_bright_bg(rgba: u32) -> bool {
@@ -1996,6 +1998,23 @@ priv fn mgs_swatch(r: marrow.Rect, fill_rgba: u32) needs { marrow.UiV2 } {
     if sr.w > 2.0f32 && sr.h > 2.0f32 {
         mgs_fill(marrow.rect(sr.x + 1.0f32, sr.y + 1.0f32, sr.w - 2.0f32, sr.h - 2.0f32), fill_rgba)
     }
+}
+
+priv fn mgs_display_res_key(canon: Map<u32, u64>, key: resource.ResourceKey) -> u64 {
+    if key.bits == 0u64 {
+        return 0u64
+    }
+    mmh_lookup_canonical_item_bits(canon, key)
+}
+
+priv fn mgs_display_item_key(canon: Map<u32, u64>, key_bits: u64) -> u64 {
+    if key_bits == 0u64 {
+        return 0u64
+    }
+    if mmh_is_raw_canonical_hash(key_bits, 0u32) {
+        return key_bits
+    }
+    mmh_lookup_canonical_item_bits(canon, resource.key_from_bits(key_bits))
 }
 
 priv fn mgs_item_view(key: u64, amount: i64) -> marrow.ItemView {
@@ -2651,7 +2670,7 @@ priv fn mgs_render_chrome(
         let s_in: MekGuiSdkAction = mgs_slot(
             th,
             "mgs.upg.slot.install",
-            sdk.upgrade_install_key,
+            mgs_display_item_key(st.canonical_item_hashes, sdk.upgrade_install_key),
             if sdk.upgrade_install_key != 0u64 { 1i64 } else { 0i64 },
             .Extra,
             900u16,
@@ -2662,7 +2681,7 @@ priv fn mgs_render_chrome(
         let s_out: MekGuiSdkAction = mgs_slot(
             th,
             "mgs.upg.slot.extract",
-            sdk.upgrade_extract_key,
+            mgs_display_item_key(st.canonical_item_hashes, sdk.upgrade_extract_key),
             if sdk.upgrade_extract_key != 0u64 { 1i64 } else { 0i64 },
             .Output,
             901u16,
@@ -3120,7 +3139,7 @@ priv struct MgsMachSnap {
     pub ch_out2_cap: i64,
 }
 
-priv fn mgs_read_mach_snap(pool: MekMachinePool, idx: u64) -> MgsMachSnap {
+priv fn mgs_read_mach_snap(pool: MekMachinePool, canon: Map<u32, u64>, idx: u64) -> MgsMachSnap {
     if idx == MGS_INDEX_NONE || idx >= pool.kind.len() {
         return MgsMachSnap {
             kind: .EnrichmentChamber,
@@ -3179,13 +3198,13 @@ priv fn mgs_read_mach_snap(pool: MekMachinePool, idx: u64) -> MgsMachSnap {
         energy_cap: if pool.energy_cap[idx] > 0i64 { pool.energy_cap[idx] } else { 20_000i64 },
         energy_rate: prof.energy_per_tick,
         progress01: p01,
-        in_key: s_in.key.bits,
+        in_key: mgs_display_res_key(canon, s_in.key),
         in_amt: s_in.amount,
-        extra_key: s_ex.key.bits,
+        extra_key: mgs_display_res_key(canon, s_ex.key),
         extra_amt: s_ex.amount,
-        out_key: s_out.key.bits,
+        out_key: mgs_display_res_key(canon, s_out.key),
         out_amt: s_out.amount,
-        out2_key: s_out2.key.bits,
+        out2_key: mgs_display_res_key(canon, s_out2.key),
         out2_amt: s_out2.amount,
         fl_in_key: pool.fluid_in_key[idx],
         fl_in_mb: pool.fluid_in_mb[idx],
@@ -3220,7 +3239,7 @@ priv fn mgs_render_machine_core(
     mut sdk: MekGuiSdkState,
 ) -> MekGuiSdkAction needs { marrow.UiV2 } {
     let idx: u64 = mgs_find_machine_idx(st.machines, st.selected_id, false)
-    let snap: MgsMachSnap = mgs_read_mach_snap(st.machines, idx)
+    let snap: MgsMachSnap = mgs_read_mach_snap(st.machines, st.canonical_item_hashes, idx)
     let v: MekGuiSdkVariant = if variant_override != .Auto {
         variant_override
     } else if sdk.variant_override != .Auto {
@@ -3782,7 +3801,13 @@ priv fn mgs_render_factory(
             let so: resource.ResourceStack = resource.Inventory.get(st.machines.output_inv[idx], li)
             let fl: FactoryLane = st.machines.lanes[idx]
             let p: f32 = if fl.duration[li] > 0i32 { mgs_ratio01(fl.progress[li].to_i64(), fl.duration[li].to_i64()) } else { 0.0f32 }
-            (si.key.bits, si.amount, so.key.bits, so.amount, p)
+            (
+                mgs_display_res_key(st.canonical_item_hashes, si.key),
+                si.amount,
+                mgs_display_res_key(st.canonical_item_hashes, so.key),
+                so.amount,
+                p,
+            )
         } else {
             (0u64, 0i64, 0u64, 0i64, 0.0f32)
         }
@@ -3868,13 +3893,25 @@ priv fn mgs_render_energy_cube(
     let (ox, oy): (f32, f32) = mgs_center(w, h)
     mgs_panel(th, "mgs.ec.panel", mgs_cat2(mgs_tier_name(cube.tier), " Energy Cube"), marrow.rect(ox, oy, w, h))
 
+    let (ec_ck, ec_ca, ec_dk, ec_da): (u64, i64, u64, i64) = if idx != MGS_INDEX_NONE {
+        let cs: resource.ResourceStack = resource.Inventory.get(st.energy_cubes.charge_inv[idx], 0u64)
+        let ds: resource.ResourceStack = resource.Inventory.get(st.energy_cubes.charge_inv[idx], 1u64)
+        (
+            mgs_display_res_key(st.canonical_item_hashes, cs.key),
+            cs.amount,
+            mgs_display_res_key(st.canonical_item_hashes, ds.key),
+            ds.amount,
+        )
+    } else {
+        (0u64, 0i64, 0u64, 0i64)
+    }
     let act: MekGuiSdkAction = MekGuiSdkAction.none()
-    act = mgs_pick(act, mgs_slot(th, "mgs.ec.charge", 0u64, 0i64, .Input, 0u16, marrow.rect(ox + 16.0f32, oy + 34.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+    act = mgs_pick(act, mgs_slot(th, "mgs.ec.charge", ec_ck, ec_ca, .Input, 0u16, marrow.rect(ox + 16.0f32, oy + 34.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
     mgs_energy_bar(th, "mgs.ec.energy", cube.energy, cube.capacity, cube.max_rate, marrow.rect(ox + 44.0f32, oy + 20.0f32, 16.0f32, 50.0f32))
     mgs_digital_screen(marrow.rect(ox + 66.0f32, oy + 24.0f32, 70.0f32, 38.0f32))
     mgs_label_dark("mgs.ec.stored", text.format_energy_fe(mgs_nonneg(cube.energy)), ox + 69.0f32, oy + 30.0f32, MGS_COL_SCREEN_FG)
     mgs_label_dark("mgs.ec.rate", mgs_cat2("Max ", mgs_fmt_fe_rate(cube.max_rate)), ox + 69.0f32, oy + 44.0f32, MGS_COL_SCREEN_DIM)
-    act = mgs_pick(act, mgs_slot(th, "mgs.ec.discharge", 0u64, 0i64, .Output, 1u16, marrow.rect(ox + 142.0f32, oy + 34.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+    act = mgs_pick(act, mgs_slot(th, "mgs.ec.discharge", ec_dk, ec_da, .Output, 1u16, marrow.rect(ox + 142.0f32, oy + 34.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
     act = mgs_pick(act, mgs_player_inventory(th, st, ox + 8.0f32, oy + 73.0f32))
 
     let chrome: MgsChromeSpec = mgs_chrome_default(ox, oy, w, h)
@@ -4630,7 +4667,7 @@ priv fn mgs_render_qio_dashboard(
         let row: u64 = gi / 8u64
         let eidx: u64 = (first_row + row) * 8u64 + col
         let (ek, ea): (u64, i64) = if eidx < sdk.qio_scratch.len() {
-            (sdk.qio_scratch[eidx].item_key, sdk.qio_scratch[eidx].amount)
+            (mgs_display_item_key(st.canonical_item_hashes, sdk.qio_scratch[eidx].item_key), sdk.qio_scratch[eidx].amount)
         } else {
             (0u64, 0i64)
         }
@@ -4656,12 +4693,12 @@ priv fn mgs_render_qio_dashboard(
     while ci < 9u64 {
         let col: u64 = ci % 3u64
         let row: u64 = ci / 3u64
-        let ck: u64 = sdk.qio_craft_grid[ci]
+        let ck: u64 = mgs_display_item_key(st.canonical_item_hashes, sdk.qio_craft_grid[ci])
         act = mgs_pick(act, mgs_slot(th, mgs_fmt_id_idx("mgs.qio.craft.", ci), ck, if ck != 0u64 { 1i64 } else { 0i64 }, .Normal, (200u64 + ci).to_u16(), marrow.rect(ox + 28.0f32 + col.to_f32() * MGS_SLOT_SZ, oy + 123.0f32 + row.to_f32() * MGS_SLOT_SZ, MGS_SLOT_SZ, MGS_SLOT_SZ)))
         ci += 1u64
     }
     act = mgs_pick(act, mgs_jei_arrow(th, "mgs.jei.recipes", if sdk.qio_craft_out != 0u64 { 1.0f32 } else { 0.0f32 }, MEK_RECIPE_MACHINE_CRAFTING, ox + 88.0f32, oy + 142.0f32))
-    act = mgs_pick(act, mgs_slot(th, "mgs.qio.craft.out", sdk.qio_craft_out, if sdk.qio_craft_out != 0u64 { 1i64 } else { 0i64 }, .Output, 210u16, marrow.rect(ox + 116.0f32, oy + 141.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+    act = mgs_pick(act, mgs_slot(th, "mgs.qio.craft.out", mgs_display_item_key(st.canonical_item_hashes, sdk.qio_craft_out), if sdk.qio_craft_out != 0u64 { 1i64 } else { 0i64 }, .Output, 210u16, marrow.rect(ox + 116.0f32, oy + 141.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
     mgs_label(th, "mgs.qio.counts", mgs_cat3(text.format_compact_count(icnt), "/", text.format_compact_count(icap)), ox + 138.0f32, oy + 136.0f32)
     mgs_label(th, "mgs.qio.tcounts", mgs_cat3(text.format_compact_count(tcnt), "t/", text.format_compact_count(tcap)), ox + 138.0f32, oy + 148.0f32)
 
@@ -5000,7 +5037,7 @@ priv fn mgs_render_assemblicator(
     while gi < 9u64 {
         let col: u64 = gi % 3u64
         let row: u64 = gi / 3u64
-        let fk: u64 = if has { st.assemblicators[idx].formula_grid[gi] } else { 0u64 }
+        let fk: u64 = if has { mgs_display_item_key(st.canonical_item_hashes, st.assemblicators[idx].formula_grid[gi]) } else { 0u64 }
         act = mgs_pick(act, mgs_slot(th, mgs_fmt_id_idx("mgs.asm.grid.", gi), fk, if fk != 0u64 { 1i64 } else { 0i64 }, .GhostDrop, (1u64 + gi).to_u16(), marrow.rect(ox + 28.0f32 + col.to_f32() * MGS_SLOT_SZ, oy + 20.0f32 + row.to_f32() * MGS_SLOT_SZ, MGS_SLOT_SZ, MGS_SLOT_SZ)))
         gi += 1u64
     }
@@ -5034,7 +5071,7 @@ priv fn mgs_render_assemblicator(
         let row: u64 = oi / 3u64
         let (ok, oa): (u64, i64) = if has {
             let s: resource.ResourceStack = resource.Inventory.get(st.assemblicators[idx].outputs, oi)
-            (s.key.bits, s.amount)
+            (mgs_display_res_key(st.canonical_item_hashes, s.key), s.amount)
         } else {
             (0u64, 0i64)
         }
@@ -5065,7 +5102,7 @@ priv fn mgs_render_assemblicator(
         let row: u64 = si / 9u64
         let (sk, sa_amt): (u64, i64) = if has {
             let s: resource.ResourceStack = resource.Inventory.get(st.assemblicators[idx].inputs, si)
-            (s.key.bits, s.amount)
+            (mgs_display_res_key(st.canonical_item_hashes, s.key), s.amount)
         } else {
             (0u64, 0i64)
         }
@@ -5263,7 +5300,7 @@ priv fn mgs_render_entangloporter(
         st.entangle_nodes[nidx] = move node
     }
 
-    act = mgs_pick(act, mgs_slot(th, "mgs.qe.item", ch.item.key.bits, ch.item.amount, .Normal, 0u16, marrow.rect(ox + 178.0f32, oy + 18.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
+    act = mgs_pick(act, mgs_slot(th, "mgs.qe.item", mgs_display_res_key(st.canonical_item_hashes, ch.item.key), ch.item.amount, .Normal, 0u16, marrow.rect(ox + 178.0f32, oy + 18.0f32, MGS_SLOT_SZ, MGS_SLOT_SZ)))
     mgs_tank_gauge(th, "mgs.qe.fluid", mgs_resource_label(ch.fluid_key, "Fluid"), ch.fluid_mb, ENTANGLE_FLUID_CAP_MB, mgs_resource_color(ch.fluid_key, MGS_COL_WATER), true, marrow.rect(ox + 170.0f32, oy + 40.0f32, 10.0f32, 46.0f32))
     mgs_tank_gauge(th, "mgs.qe.chem", mgs_resource_label(ch.chem_key, "Chem"), ch.chem_mb, ENTANGLE_CHEM_CAP_MB, mgs_resource_color(ch.chem_key, MGS_COL_AQUA), false, marrow.rect(ox + 182.0f32, oy + 40.0f32, 10.0f32, 46.0f32))
     mgs_energy_bar(th, "mgs.qe.energy", ch.energy, ENTANGLE_ENERGY_CAP_FE, 0i64, marrow.rect(ox + 194.0f32, oy + 40.0f32, 10.0f32, 46.0f32))
@@ -5568,7 +5605,7 @@ priv fn mgs_render_robit(
             let row: u64 = ii / 9u64
             let (ik, ia): (u64, i64) = if has_r {
                 let s: resource.ResourceStack = resource.Inventory.get(st.robits[ridx].inv, ii)
-                (s.key.bits, s.amount)
+                (mgs_display_res_key(st.canonical_item_hashes, s.key), s.amount)
             } else {
                 (0u64, 0i64)
             }
@@ -5647,6 +5684,7 @@ pub fn mek_gui_sdk_render_screen(
     mut st: MekModState,
     mut sdk: MekGuiSdkState,
 ) -> MekGuiSdkAction needs { marrow.UiV2 } {
+    mmh_seed_canonical_item_hashes(mut st)
     mgs_draw_backdrop()
     let th: kit_vanilla.VanillaTheme = mgs_theme(st.dark)
     match screen {
@@ -5688,6 +5726,7 @@ pub fn mek_gui_sdk_render_variant(
     mut st: MekModState,
     mut sdk: MekGuiSdkState,
 ) -> MekGuiSdkAction needs { marrow.UiV2 } {
+    mmh_seed_canonical_item_hashes(mut st)
     mgs_draw_backdrop()
     let th: kit_vanilla.VanillaTheme = mgs_theme(st.dark)
     mgs_render_machine_core(th, .ElectricMachine, variant, mut st, mut sdk)

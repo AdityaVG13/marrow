@@ -1285,3 +1285,235 @@ test "mek_f5_net_c2s_recipe_transfer_guard_and_passive_lava_heat" {
         on_shutdown()
     }
 }
+
+priv fn mhvt_interact_ev_as(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    player_id: u32,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    block_hash: u64,
+    flags: u32,
+    item_hash: u64,
+) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    let ev: marrow.EventContext = marrow.event_context_empty()
+    ev.hook_id = 22u16
+    ev.player_id = player_id
+    ev.dim = dim
+    ev.x = x
+    ev.y = y
+    ev.z = z
+    ev.face = world_pool.FACE_NORTH
+    ev.block_hash = block_hash
+    ev.flags = flags
+    ev.item_hash = item_hash
+    mhvt_set_event(sim, ev)
+    on_block_interact()
+    mhvt_clear_event(sim)
+}
+
+priv fn mhvt_copy_blob(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    key: u64,
+) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    provide { marrow.SimHostV2(sim) } {
+        let probe: [u8; 0] = []
+        let n: i64 = marrow.Save.load_blob(key, mut probe)
+        if n > 0i64 {
+            let buf: Vec<u8> = Vec.filled<u8>(n.to_u64(), 0u8)
+            if marrow.Save.load_blob(key, mut buf.view_of_mut()) == n {
+                out = move buf
+            }
+        }
+    }
+    out
+}
+
+test "mek_hooks_v2_rejoin_new_player_id_opens_machines_and_lazy_hydrates" {
+    let sim1: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim1)
+    let _p1: ai.EntityId = marrow.sim_add_player(sim1, 1u32, 0i32, marrow.Vec3d { x: 4.5f64, y: 64.0f64, z: 2.0f64 })
+    mhvt_set_viewport(sim1, 640i32, 360i32)
+    let coal_raw: u64 = content.id_hash("minecraft", "coal")
+    let wkey: u64 = save.world_save_schema_hash(MEK_NS)
+
+    provide { marrow.SimHostV2(sim1) } {
+        mek_reset_live_state()
+        on_init()
+        mhvt_place_ev(sim1, "mekanismgenerators", "heat_generator", 0i32, 4i32, 64i32, 0i32, 0u32)
+        mhvt_place_ev(sim1, "mekanism", "metallurgic_infuser", 0i32, 6i32, 64i32, 0i32, 0u32)
+        let h1: u64 = mhvt_load_handle()
+        match std.hot.try_box_claim<MekLiveState>(h1) {
+            .Claimed { value } => {
+                let live: MekLiveState = move value
+                let .Some(hg) = find_machine_at(live.state, 4i32, 64i32, 0i32) else { assert false; return }
+                resource.Inventory.set(mut live.state.machines.input_inv[hg], 0u64, resource.stack_new(mhk_port_to_res_key(coal_raw, 0u32), 63i64))
+                let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h1, move live)
+            },
+            _ => { assert false; return },
+        }
+        assert on_world_save()
+        on_shutdown()
+    }
+    let saved_world: Vec<u8> = mhvt_copy_blob(sim1, wkey)
+    assert saved_world.len() > 0u64
+
+    // Fresh JVM rejoin where the player receives entity ID 18 instead of 1.
+    let sim2: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim2)
+    let _p18: ai.EntityId = marrow.sim_add_player(sim2, 18u32, 0i32, marrow.Vec3d { x: 4.5f64, y: 64.0f64, z: 2.0f64 })
+    mhvt_set_viewport(sim2, 640i32, 360i32)
+    let hg_hash: u64 = content.id_hash("mekanismgenerators", "heat_generator")
+    let mi_hash: u64 = content.id_hash("mekanism", "metallurgic_infuser")
+
+    provide { marrow.SimHostV2(sim2) } {
+        mek_reset_live_state()
+        on_init()
+        assert marrow.Save.save_blob(wkey, saved_world.view_of())
+        assert on_world_load()
+
+        mhvt_interact_ev_as(sim2, 18u32, 0i32, 4i32, 64i32, 0i32, hg_hash, 0u32, 0u64)
+        assert mek_live_active_screen() == .Machine
+        let (opened_p18, grab1): (bool, bool) = std.sync.Shared.with_mutex<marrow.SimState, (bool, bool)>(sim2, |mut s: marrow.SimState| -> (bool, bool) {
+            let last_ok: bool = if s.screens.len() > 0u64 {
+                let ev: marrow.ScreenEvent = s.screens[s.screens.len() - 1u64]
+                ev.opened && ev.player_id == 18u32 && ev.screen_id != 0u16
+            } else {
+                false
+            }
+            (last_ok, s.cursor_grabbed)
+        })
+        assert opened_p18 && !grab1
+
+        // Render after rejoin: coal icon keeps its canonical 64-bit hash and backdrop uses UiLayer.Bg.
+        marrow.sim_advance_frame(sim2)
+        on_hud_2d()
+        let (saw_coal, saw_bg): (bool, bool) = std.sync.Shared.with_mutex<marrow.SimState, (bool, bool)>(sim2, |mut s: marrow.SimState| -> (bool, bool) {
+            let sc: bool = false
+            let i: u64 = 0u64
+            while i < s.item_draws.len() {
+                if s.item_draws[i].id == "mgs.mach.in" && s.item_draws[i].stack.key == coal_raw && s.item_draws[i].stack.count == 63u32 {
+                    sc = true
+                }
+                i += 1u64
+            }
+            let sb: bool = false
+            let j: u64 = 0u64
+            while j < s.surfaces.len() {
+                let (ly, _, sty): (marrow.UiLayer, marrow.Rect, marrow.SurfaceStyle) = s.surfaces[j]
+                if sty.rgba0 == MGS_COL_BACKDROP_TOP && sty.rgba1 == MGS_COL_BACKDROP_BOT && ly == marrow.UiLayer.Bg {
+                    sb = true
+                }
+                j += 1u64
+            }
+            (sc, sb)
+        })
+        assert saw_coal && saw_bg
+
+        // Also open the saved Metallurgic Infuser as entity ID 18.
+        mhvt_interact_ev_as(sim2, 18u32, 0i32, 6i32, 64i32, 0i32, mi_hash, 0u32, 0u64)
+        assert mek_live_active_screen_ref() == .Some(.Core(.MetallurgicInfuser))
+
+        // Lazy hydration: block_hash == 0 or sneaking does not hydrate; bare click hydrates once.
+        mhvt_interact_ev_as(sim2, 18u32, 0i32, 12i32, 64i32, 0i32, 0u64, 0u32, hg_hash)
+        mhvt_interact_ev_as(sim2, 18u32, 0i32, 12i32, 64i32, 0i32, hg_hash, MHK_EV_FLAG_SNEAK, 0u64)
+        let h2: u64 = mhvt_load_handle()
+        match std.hot.try_box_claim<MekLiveState>(h2) {
+            .Claimed { value } => {
+                assert find_machine_at(value.state, 12i32, 64i32, 0i32).is_none()
+                let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h2, move value)
+            },
+            _ => { assert false; return },
+        }
+        mhvt_interact_ev_as(sim2, 18u32, 0i32, 12i32, 64i32, 0i32, hg_hash, 0u32, 0u64)
+        match std.hot.try_box_claim<MekLiveState>(h2) {
+            .Claimed { value } => {
+                assert find_machine_at(value.state, 12i32, 64i32, 0i32).is_some()
+                assert world_pool.WorldPool.count(value.state.world_pool) == 3u32
+                let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h2, move value)
+            },
+            _ => { assert false; return },
+        }
+        on_shutdown()
+    }
+}
+
+test "mek_hooks_v2_escape_single_tap_on_input_client_tick_and_hud" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let _p: ai.EntityId = marrow.sim_add_player(sim, 1u32, 0i32, marrow.Vec3d { x: 2.5f64, y: 64.0f64, z: 2.0f64 })
+    mhvt_set_viewport(sim, 640i32, 360i32)
+
+    provide { marrow.SimHostV2(sim) } {
+        mek_reset_live_state()
+        on_init()
+        mhvt_place_ev(sim, "mekanismgenerators", "heat_generator", 0i32, 2i32, 64i32, 0i32, 0u32)
+
+        // 1. With no Mekanism screen open, Escape tap does not cancel event or close foreign screen.
+        marrow.sim_set_gui_screen(sim, true, 99u32)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| { s.event_cancelled = false })
+        marrow.sim_tap_key(sim, marrow.KEY_ESCAPE)
+        on_input()
+        assert !on_client_tick()
+        let (fo, fid, fcancel): (bool, u32, bool) = std.sync.Shared.with_mutex<marrow.SimState, (bool, u32, bool)>(sim, |mut s: marrow.SimState| -> (bool, u32, bool) {
+            (s.gui_screen_open, s.gui_screen_id, s.event_cancelled)
+        })
+        assert fo && fid == 99u32 && !fcancel
+
+        // 2. Single-tap Escape in on_input dismisses open screen, closes host screen, and cancels event.
+        marrow.sim_advance_frame(sim)
+        mhvt_interact_ev(sim, 0i32, 2i32, 64i32, 0i32, world_pool.FACE_NORTH, 0u32, 0u64)
+        marrow.sim_set_gui_screen(sim, true, 12u32)
+        assert mek_live_active_screen() == .Machine
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| { s.event_cancelled = false })
+        marrow.sim_tap_key(sim, marrow.KEY_ESCAPE)
+        on_input()
+        assert mek_live_active_screen() == .None
+        let (io, iid, icancel, igrab): (bool, u32, bool, bool) = std.sync.Shared.with_mutex<marrow.SimState, (bool, u32, bool, bool)>(sim, |mut s: marrow.SimState| -> (bool, u32, bool, bool) {
+            (s.gui_screen_open, s.gui_screen_id, s.event_cancelled, s.cursor_grabbed)
+        })
+        assert !io && iid == 0u32 && icancel && igrab
+
+        // 3. Reopening on the same frame while tap bit lingers must stay open on on_client_tick / on_hud_2d.
+        mhvt_interact_ev(sim, 0i32, 2i32, 64i32, 0i32, world_pool.FACE_NORTH, 0u32, 0u64)
+        marrow.sim_set_gui_screen(sim, true, 12u32)
+        assert !on_client_tick()
+        on_hud_2d()
+        assert mek_live_active_screen() == .Machine
+
+        // 4. Single-tap Escape in on_client_tick closes immediately (including host screen).
+        marrow.sim_advance_frame(sim)
+        marrow.sim_tap_key(sim, marrow.KEY_ESCAPE)
+        assert on_client_tick()
+        assert mek_live_active_screen() == .None
+        let (co, cid, cgrab): (bool, u32, bool) = mhvt_gui_screen_state(sim)
+        assert !co && cid == 0u32 && cgrab
+
+        // 5. Held Escape + same-frame release with lingering tap latch closes once and keeps reopened screen open.
+        marrow.sim_advance_frame(sim)
+        mhvt_interact_ev(sim, 0i32, 2i32, 64i32, 0i32, world_pool.FACE_NORTH, 0u32, 0u64)
+        marrow.sim_set_gui_screen(sim, true, 12u32)
+        marrow.sim_set_key(sim, marrow.KEY_ESCAPE, true)
+        marrow.sim_tap_key(sim, marrow.KEY_ESCAPE)
+        assert on_client_tick()
+        assert mek_live_active_screen() == .None
+        mhvt_interact_ev(sim, 0i32, 2i32, 64i32, 0i32, world_pool.FACE_NORTH, 0u32, 0u64)
+        marrow.sim_set_gui_screen(sim, true, 12u32)
+        assert !on_client_tick()
+        marrow.sim_set_key(sim, marrow.KEY_ESCAPE, false)
+        assert !on_client_tick()
+        assert mek_live_active_screen() == .Machine
+
+        // 6. Fresh single-tap Escape on next frame in on_hud_2d dismisses immediately.
+        marrow.sim_advance_frame(sim)
+        marrow.sim_tap_key(sim, marrow.KEY_ESCAPE)
+        on_hud_2d()
+        assert mek_live_active_screen() == .None
+        let (ho, hid, hgrab): (bool, u32, bool) = mhvt_gui_screen_state(sim)
+        assert !ho && hid == 0u32 && hgrab
+
+        on_shutdown()
+    }
+}

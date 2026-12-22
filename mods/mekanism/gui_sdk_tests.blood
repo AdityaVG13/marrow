@@ -729,14 +729,16 @@ test "mek_gui_sdk_backdrop_and_bright_badge_contrast" {
         let cnt: u64 = 0u64
         let i: u64 = 0u64
         while i < s.surfaces.len() {
-            let (_, r, sty): (marrow.UiLayer, marrow.Rect, marrow.SurfaceStyle) = s.surfaces[i]
+            let (layer, r, sty): (marrow.UiLayer, marrow.Rect, marrow.SurfaceStyle) = s.surfaces[i]
             if r.x == 0.0f32 && r.y == 0.0f32 && r.w == 640.0f32 && r.h == 360.0f32
                 && sty.rgba0 == 0x1010_10C0u32 && sty.rgba1 == 0x1010_10D0u32
             {
+                assert layer == marrow.UiLayer.Bg
                 cnt += 1u64
             }
             i += 1u64
         }
+        assert s.current_layer == marrow.UiLayer.Base
         cnt
     })
     assert bd_screen == 1u64
@@ -750,8 +752,9 @@ test "mek_gui_sdk_backdrop_and_bright_badge_contrast" {
         let cnt: u64 = 0u64
         let i: u64 = 0u64
         while i < s.surfaces.len() {
-            let (_, r, sty): (marrow.UiLayer, marrow.Rect, marrow.SurfaceStyle) = s.surfaces[i]
+            let (layer, r, sty): (marrow.UiLayer, marrow.Rect, marrow.SurfaceStyle) = s.surfaces[i]
             if r.w == 640.0f32 && r.h == 360.0f32 && sty.rgba0 == 0x1010_10C0u32 && sty.rgba1 == 0x1010_10D0u32 {
+                assert layer == marrow.UiLayer.Bg
                 cnt += 1u64
             }
             i += 1u64
@@ -1160,4 +1163,82 @@ test "mek_gui_sdk_sprite_miss_falls_back_with_dark_ink_and_backdrop" {
         (base_ok, dark_dump, bd)
     })
     assert fb_ok && saw_dark_dump && saw_bd
+}
+
+test "mek_gui_sdk_machine_slots_emit_canonical_xxh64_item_keys" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    mgst_set_viewport(sim, 640i32, 360i32)
+    let st: MekModState = MekModState.new()
+    let sdk: MekGuiSdkState = MekGuiSdkState.new()
+
+    assert mek_on_block_place(mut st, "mekanismgenerators:heat_generator", 0i32, 0i32, 64i32, 0i32)
+    assert mek_on_block_place(mut st, "mekanism:metallurgic_infuser", 0i32, 2i32, 64i32, 0i32)
+    let .Some(hg_idx) = find_machine_at(st, 0i32, 64i32, 0i32) else { assert false; return }
+    let .Some(mi_idx) = find_machine_at(st, 2i32, 64i32, 0i32) else { assert false; return }
+
+    let coal_raw: u64 = content.id_hash(MC_NS, "coal")
+    let red_raw: u64 = content.id_hash(MC_NS, "redstone")
+    let iron_raw: u64 = content.id_hash(MC_NS, "iron_ingot")
+    let synth_key: resource.ResourceKey = item_key(4242u32)
+
+    resource.Inventory.set(mut st.machines.input_inv[hg_idx], 0u64, resource.stack_new(mhk_port_to_res_key(coal_raw, 0u32), 63i64))
+    resource.Inventory.set(mut st.machines.input_inv[mi_idx], 1u64, resource.stack_new(mhk_port_to_res_key(red_raw, 0u32), 8i64))
+    resource.Inventory.set(mut st.machines.input_inv[mi_idx], 0u64, resource.stack_new(mhk_port_to_res_key(iron_raw, 0u32), 8i64))
+    resource.Inventory.set(mut st.machines.output_inv[mi_idx], 0u64, resource.stack_new(synth_key, 2i64))
+
+    // Also record a custom non-vanilla raw hash and verify it survives save/load via mmh_record_slot_res_stack.
+    let custom_raw: u64 = content.id_hash("other_mod", "widget")
+    let custom_rs: resource.ResourceStack = mmh_record_slot_res_stack(
+        mut st.canonical_item_hashes,
+        storage.SlotStack.new(custom_raw, 3i32, 64i32, 0u32),
+    )
+    resource.Inventory.set(mut st.machines.output_inv[hg_idx], 0u64, custom_rs)
+
+    // Render Heat Generator: fuel slot must emit canonical 64-bit coal hash (not folded 28-bit key).
+    st.selected_id = hg_idx.to_u32()
+    marrow.sim_advance_frame(sim)
+    provide { marrow.SimHostV2(sim) } {
+        let _: MekGuiSdkAction = mek_gui_sdk_render_variant(.HeatGenerator, mut st, mut sdk)
+    }
+    let hg_key: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 {
+        let i: u64 = 0u64
+        while i < s.item_draws.len() {
+            if s.item_draws[i].id == "mgs.mach.in" {
+                assert s.item_draws[i].stack.count == 63u32
+                return s.item_draws[i].stack.key
+            }
+            i += 1u64
+        }
+        0u64
+    })
+    assert hg_key == coal_raw
+
+    // Render Metallurgic Infuser: redstone/iron emit canonical hashes, synthetic test key stays intact.
+    st.selected_id = mi_idx.to_u32()
+    marrow.sim_advance_frame(sim)
+    provide { marrow.SimHostV2(sim) } {
+        let _: MekGuiSdkAction = mek_gui_sdk_render_screen(.Core(.MetallurgicInfuser), mut st, mut sdk)
+    }
+    let (mi_in, mi_ex, mi_out): (u64, u64, u64) = std.sync.Shared.with_mutex<marrow.SimState, (u64, u64, u64)>(sim, |mut s: marrow.SimState| -> (u64, u64, u64) {
+        let ki: u64 = 0u64
+        let ke: u64 = 0u64
+        let ko: u64 = 0u64
+        let i: u64 = 0u64
+        while i < s.item_draws.len() {
+            if s.item_draws[i].id == "mgs.mach.in" { ki = s.item_draws[i].stack.key }
+            if s.item_draws[i].id == "mgs.mach.extra" { ke = s.item_draws[i].stack.key }
+            if s.item_draws[i].id == "mgs.mach.out" { ko = s.item_draws[i].stack.key }
+            i += 1u64
+        }
+        (ki, ke, ko)
+    })
+    assert mi_in == iron_raw
+    assert mi_ex == red_raw
+    assert mi_out == synth_key.bits
+
+    // Custom recorded hash stays in canonical_item_hashes across mek_on_world_save -> mek_on_world_load.
+    let saved: Vec<u8> = mek_on_world_save(mut st)
+    assert mek_on_world_load(mut st, saved.view_of()) is .Ok(_)
+    assert mgs_display_res_key(st.canonical_item_hashes, custom_rs.key) == custom_raw
 }

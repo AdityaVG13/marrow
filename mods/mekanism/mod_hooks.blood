@@ -5257,6 +5257,8 @@ pub fn mek_on_world_load(mut st: MekModState, raw: [u8]) -> Result<MekSaveSummar
     let kept_ridx: MekRecipeIndex = std.mem.replace(mut st.recipe_index, MekRecipeIndex.new())
     let kept_has_clot: bool = st.recipe_index_has_clot
     let kept_pending_clot: Vec<u8> = std.mem.replace(mut st.pending_recipe_clot, Vec.new<u8>())
+    let kept_canon: Map<u32, u64> = std.mem.replace(mut st.canonical_item_hashes, Map.new<u32, u64>())
+    let kept_canon_seeded: bool = st.canonical_item_hashes_seeded
     let from_mtlv: bool = schema_hash == save.world_save_schema_hash(MEK_NS)
     let res: Result<MekSaveSummary, str> = if from_mtlv {
         decode_mek_mtlv_envelope(raw, mut st)
@@ -5268,6 +5270,8 @@ pub fn mek_on_world_load(mut st: MekModState, raw: [u8]) -> Result<MekSaveSummar
     st.recipe_index = move kept_ridx
     st.recipe_index_has_clot = kept_has_clot
     st.pending_recipe_clot = move kept_pending_clot
+    st.canonical_item_hashes = move kept_canon
+    st.canonical_item_hashes_seeded = kept_canon_seeded
     let summary: MekSaveSummary = match res {
         .Ok { value } => move value,
         .Err { error } => return .Err(error),
@@ -7142,9 +7146,12 @@ priv fn mmh_sync_slot_if_changed(mut sess: storage.ContainerSession, slot_id: u1
     }
 }
 
-priv fn mmh_res_stack_from_slot(ss: storage.SlotStack) -> resource.ResourceStack {
+priv fn mmh_record_slot_res_stack(mut canon: Map<u32, u64>, ss: storage.SlotStack) -> resource.ResourceStack {
     if storage.SlotStack.is_empty(ss) {
         return resource.stack_empty()
+    }
+    if mmh_is_raw_canonical_hash(ss.item_hash, ss.meta_id) {
+        mmh_record_canonical_item_hash(mut canon, ss.item_hash)
     }
     resource.stack_new(mhk_port_to_res_key(ss.item_hash, ss.meta_id), ss.count.to_i64())
 }
@@ -7255,21 +7262,20 @@ priv fn mmh_pull_active_machine_slots(mut st: MekModState, scr: MekScreenRef, in
                 if aidx != MMH_INDEX_NONE {
                     if include_asm_grid {
                         mek_ext_sync_assemblicator_to_session(st.assemblicators[aidx], mut st.ui.active_session)
-                    } else {
-                        let ai: u64 = 0u64
-                        while ai < 18u64 {
-                            let rs: resource.ResourceStack = resource.Inventory.get(st.assemblicators[aidx].inputs, ai)
-                            let sid_s: u16 = MSE_ASM_SLOT_STOCK_START + ai.to_u16()
-                            mmh_sync_slot_if_changed(mut st.ui.active_session, sid_s, mmh_slot_stack_for_state(st.canonical_item_hashes, st.ui.active_session, sid_s, rs))
-                            ai += 1u64
-                        }
-                        let ao: u64 = 0u64
-                        while ao < 6u64 {
-                            let rs: resource.ResourceStack = resource.Inventory.get(st.assemblicators[aidx].outputs, ao)
-                            let sid_o: u16 = MSE_ASM_SLOT_OUT_START + ao.to_u16()
-                            mmh_sync_slot_if_changed(mut st.ui.active_session, sid_o, mmh_slot_stack_for_state(st.canonical_item_hashes, st.ui.active_session, sid_o, rs))
-                            ao += 1u64
-                        }
+                    }
+                    let ai: u64 = 0u64
+                    while ai < 18u64 {
+                        let rs: resource.ResourceStack = resource.Inventory.get(st.assemblicators[aidx].inputs, ai)
+                        let sid_s: u16 = MSE_ASM_SLOT_STOCK_START + ai.to_u16()
+                        mmh_sync_slot_if_changed(mut st.ui.active_session, sid_s, mmh_slot_stack_for_state(st.canonical_item_hashes, st.ui.active_session, sid_s, rs))
+                        ai += 1u64
+                    }
+                    let ao: u64 = 0u64
+                    while ao < 6u64 {
+                        let rs: resource.ResourceStack = resource.Inventory.get(st.assemblicators[aidx].outputs, ao)
+                        let sid_o: u16 = MSE_ASM_SLOT_OUT_START + ao.to_u16()
+                        mmh_sync_slot_if_changed(mut st.ui.active_session, sid_o, mmh_slot_stack_for_state(st.canonical_item_hashes, st.ui.active_session, sid_o, rs))
+                        ao += 1u64
                     }
                 }
             },
@@ -7278,6 +7284,13 @@ priv fn mmh_pull_active_machine_slots(mut st: MekModState, scr: MekScreenRef, in
                 let ridx: u64 = mmh_select_idx(st.robits.len(), st.selected_id)
                 if ridx != MMH_INDEX_NONE {
                     mek_ext_sync_robit_to_session(st.robits[ridx], st.robit_aux[ridx], mut st.ui.active_session)
+                    let ri: u64 = 0u64
+                    while ri < 27u64 {
+                        let rs: resource.ResourceStack = resource.Inventory.get(st.robits[ridx].inv, ri)
+                        let sid_r: u16 = MSE_ROBIT_SLOT_INV_START + ri.to_u16()
+                        mmh_sync_slot_if_changed(mut st.ui.active_session, sid_r, mmh_slot_stack_for_state(st.canonical_item_hashes, st.ui.active_session, sid_r, rs))
+                        ri += 1u64
+                    }
                 }
             },
             _ => {},
@@ -7329,8 +7342,10 @@ priv fn mmh_push_active_session_slots(mut st: MekModState, scr: MekScreenRef) {
                     while i < lanes {
                         let is_s: storage.SlotStack = storage.ContainerSession.get_slot(st.ui.active_session, i.to_u16())
                         let os_s: storage.SlotStack = storage.ContainerSession.get_slot(st.ui.active_session, (lanes + i).to_u16())
-                        resource.Inventory.set(mut st.machines.input_inv[idx], i, mmh_res_stack_from_slot(is_s))
-                        resource.Inventory.set(mut st.machines.output_inv[idx], i, mmh_res_stack_from_slot(os_s))
+                        let is_rs: resource.ResourceStack = mmh_record_slot_res_stack(mut st.canonical_item_hashes, is_s)
+                        let os_rs: resource.ResourceStack = mmh_record_slot_res_stack(mut st.canonical_item_hashes, os_s)
+                        resource.Inventory.set(mut st.machines.input_inv[idx], i, is_rs)
+                        resource.Inventory.set(mut st.machines.output_inv[idx], i, os_rs)
                         i += 1u64
                     }
                 }
@@ -7340,11 +7355,13 @@ priv fn mmh_push_active_session_slots(mut st: MekModState, scr: MekScreenRef) {
                     let (chg_opt, _, dis_opt): (Option<u16>, Option<u16>, Option<u16>) = mmh_semantic_machine_slots(.EnergyCube)
                     if chg_opt is .Some(cs) {
                         let s: storage.SlotStack = storage.ContainerSession.get_slot(st.ui.active_session, cs)
-                        resource.Inventory.set(mut st.energy_cubes.charge_inv[idx], 0u64, mmh_res_stack_from_slot(s))
+                        let rs: resource.ResourceStack = mmh_record_slot_res_stack(mut st.canonical_item_hashes, s)
+                        resource.Inventory.set(mut st.energy_cubes.charge_inv[idx], 0u64, rs)
                     }
                     if dis_opt is .Some(ds) {
                         let s: storage.SlotStack = storage.ContainerSession.get_slot(st.ui.active_session, ds)
-                        resource.Inventory.set(mut st.energy_cubes.charge_inv[idx], 1u64, mmh_res_stack_from_slot(s))
+                        let rs: resource.ResourceStack = mmh_record_slot_res_stack(mut st.canonical_item_hashes, s)
+                        resource.Inventory.set(mut st.energy_cubes.charge_inv[idx], 1u64, rs)
                     }
                 }
             } else if st.active_screen == .Machine && st.ui.machine_screen_override.is_none() {
@@ -7353,15 +7370,18 @@ priv fn mmh_push_active_session_slots(mut st: MekModState, scr: MekScreenRef) {
                     let (in_opt, ex_opt, out_opt): (Option<u16>, Option<u16>, Option<u16>) = mmh_semantic_machine_slots(sid)
                     if in_opt is .Some(is_idx) {
                         let s: storage.SlotStack = storage.ContainerSession.get_slot(st.ui.active_session, is_idx)
-                        resource.Inventory.set(mut st.machines.input_inv[idx], 0u64, mmh_res_stack_from_slot(s))
+                        let rs: resource.ResourceStack = mmh_record_slot_res_stack(mut st.canonical_item_hashes, s)
+                        resource.Inventory.set(mut st.machines.input_inv[idx], 0u64, rs)
                     }
                     if ex_opt is .Some(ex_idx) {
                         let s: storage.SlotStack = storage.ContainerSession.get_slot(st.ui.active_session, ex_idx)
-                        resource.Inventory.set(mut st.machines.input_inv[idx], 1u64, mmh_res_stack_from_slot(s))
+                        let rs: resource.ResourceStack = mmh_record_slot_res_stack(mut st.canonical_item_hashes, s)
+                        resource.Inventory.set(mut st.machines.input_inv[idx], 1u64, rs)
                     }
                     if out_opt is .Some(out_idx) {
                         let s: storage.SlotStack = storage.ContainerSession.get_slot(st.ui.active_session, out_idx)
-                        resource.Inventory.set(mut st.machines.output_inv[idx], 0u64, mmh_res_stack_from_slot(s))
+                        let rs: resource.ResourceStack = mmh_record_slot_res_stack(mut st.canonical_item_hashes, s)
+                        resource.Inventory.set(mut st.machines.output_inv[idx], 0u64, rs)
                     }
                 }
             }
@@ -7373,13 +7393,15 @@ priv fn mmh_push_active_session_slots(mut st: MekModState, scr: MekScreenRef) {
                     let i: u64 = 0u64
                     while i < 18u64 {
                         let s: storage.SlotStack = storage.ContainerSession.get_slot(st.ui.active_session, MSE_ASM_SLOT_STOCK_START + i.to_u16())
-                        resource.Inventory.set(mut st.assemblicators[aidx].inputs, i, mmh_res_stack_from_slot(s))
+                        let rs: resource.ResourceStack = mmh_record_slot_res_stack(mut st.canonical_item_hashes, s)
+                        resource.Inventory.set(mut st.assemblicators[aidx].inputs, i, rs)
                         i += 1u64
                     }
                     let o: u64 = 0u64
                     while o < 6u64 {
                         let s: storage.SlotStack = storage.ContainerSession.get_slot(st.ui.active_session, MSE_ASM_SLOT_OUT_START + o.to_u16())
-                        resource.Inventory.set(mut st.assemblicators[aidx].outputs, o, mmh_res_stack_from_slot(s))
+                        let rs: resource.ResourceStack = mmh_record_slot_res_stack(mut st.canonical_item_hashes, s)
+                        resource.Inventory.set(mut st.assemblicators[aidx].outputs, o, rs)
                         o += 1u64
                     }
                 }
@@ -7397,7 +7419,8 @@ priv fn mmh_push_active_session_slots(mut st: MekModState, scr: MekScreenRef) {
                     let i: u64 = 0u64
                     while i < 27u64 {
                         let s: storage.SlotStack = storage.ContainerSession.get_slot(st.ui.active_session, MSE_ROBIT_SLOT_INV_START + i.to_u16())
-                        resource.Inventory.set(mut st.robits[ridx].inv, i, mmh_res_stack_from_slot(s))
+                        let rs: resource.ResourceStack = mmh_record_slot_res_stack(mut st.canonical_item_hashes, s)
+                        resource.Inventory.set(mut st.robits[ridx].inv, i, rs)
                         i += 1u64
                     }
                     st.robit_aux[ridx].smelt_input = storage.ContainerSession.get_slot(st.ui.active_session, MSE_ROBIT_SLOT_SMELT_IN)
