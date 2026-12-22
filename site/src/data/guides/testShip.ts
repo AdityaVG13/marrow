@@ -126,10 +126,10 @@ pub fn format_summary() -> (str, str, str) {
           ["tree", "Reads the live semantic `UiNode` tree emitted by Marrow mods (`GET /tree`)."],
           ["act <json|shorthand>", "Posts any `POST /act` JSON payload (or shorthand: `key`, `click`, `slider`, `toggle`, `cmd`, `reload`)."],
           ["cmd <text>", "Submits a slash command or chat message via `POST /act` (`\"type\":\"cmd\"`)."],
-          ["goto <x,y,z>", "Pathfinds to a block coordinate using `ai.AStar3D` with stuck detection."],
-          ["look at <x,y,z>", "Turns smoothly toward a world point or target entity."],
-          ["place <x,y,z>", "Places a block onto the target coordinate and face."],
-          ["interact <x,y,z>", "Right-clicks a block or entity (opens screens, toggles switches)."],
+          ["goto <x> <y> <z>", "Pathfinds to an integer block coordinate using `ai.AStar3D` with stuck detection."],
+          ["look <yaw> <pitch>", "Turns the camera to the given yaw and pitch angles in degrees (or pass `{\"type\":\"look\",\"at\":[x,y,z]}` to `act`)."],
+          ["place <x> <y> <z>", "Places the held block onto the target integer coordinate (use `cmd \"/setblock <x> <y> <z> <id>\"` for a specific block)."],
+          ["interact <x> <y> <z> [face]", "Right-clicks a block or entity (opens screens, toggles switches). Optional `face`: `down|up|north|south|west|east` or `0..5`."],
           ["wait --frames <n>", "Pauses wall time and advances an exact number of rendered frames (`POST /wait`)."],
           ["shot -o <file.png>", "Captures a PNG (`--stage final|world|ui`, optional `--region x,y,w,h`)."],
           ["bench / logs", "Reads frame-time telemetry (`GET /bench`) or log ring entries (`GET /logs?since=<seq>`)."],
@@ -158,8 +158,8 @@ pub fn format_summary() -> (str, str, str) {
         lang: "shell",
         label: "Terminal",
         code: `# Read PORT and TOKEN from <gameDir>/.marrow/control.json
-marrow drive goto 0,64,0
-marrow drive look at 0,65,3
+marrow drive goto 0 64 0
+marrow drive look 0 12
 curl -sf -X POST "http://127.0.0.1:\$PORT/record/start" -H "Authorization: Bearer \$TOKEN" -H "Content-Type: application/json" -d '{"path":"clip.mp4","pace":"fixed_step","fps":60,"codec":"mp4"}'
 marrow drive act '{"type":"attack","target":[0.0,65.0,3.0]}'
 marrow drive wait --frames 30

@@ -271,8 +271,8 @@ marrow inspect pack.clot`,
             lang: "shell",
             code: `marrow drive act '{"type":"cmd","text":"/time set 14000"}'
 marrow drive act '{"type":"cmd","text":"/place structure ember:ember_shrine 0 64 0"}'
-marrow drive goto 12,80,12
-marrow drive look at 2,66,2
+marrow drive goto 12 80 12
+marrow drive look 135 48
 marrow drive wait --frames 10
 marrow drive shot --stage final -o shrine-before.png`,
           },
@@ -313,8 +313,8 @@ marrow dev ember
 
 # Re-run the exact same capture at --seed 0x6D6172726F77:
 marrow drive act '{"type":"cmd","text":"/place structure ember:ember_shrine 0 64 0"}'
-marrow drive goto 12,80,12
-marrow drive look at 2,66,2
+marrow drive goto 12 80 12
+marrow drive look 135 48
 marrow drive wait --frames 10
 marrow drive shot --stage final -o shrine-after.png
 marrow diff-png shrine-before.png shrine-after.png --out-diff shrine-diff.png`,
@@ -595,11 +595,11 @@ marrow inspect pack.clot`,
             lang: "shell",
             code: `# Read PORT and TOKEN from <gameDir>/.marrow/control.json
 marrow drive act '{"type":"cmd","text":"/fill -1 64 4 2 68 4 minecraft:polished_blackstone hollow"}'
-marrow drive goto 0,64,1
-marrow drive look at 0,66,4
-marrow drive interact 0,65,4
+marrow drive goto 0 64 1
+marrow drive look 0 -7
+marrow drive interact 0 65 4
 curl -sf -X POST "http://127.0.0.1:\$PORT/record/start" -H "Authorization: Bearer \$TOKEN" -H "Content-Type: application/json" -d '{"path":"portal-rust.mp4","pace":"fixed_step","fps":60,"codec":"mp4"}'
-marrow drive goto 0,64,4
+marrow drive goto 0 64 4
 marrow drive wait --frames 180
 marrow drive shot --stage final -o portal-rust.png
 curl -sf -X POST "http://127.0.0.1:\$PORT/record/stop" -H "Authorization: Bearer \$TOKEN"`,
@@ -636,7 +636,7 @@ pub const CINDER_FOG_RGBA: u32 = 0x4B1D52FFu32`,
         label: "Terminal",
         code: `# Read PORT and TOKEN from <gameDir>/.marrow/control.json
 curl -sf -X POST "http://127.0.0.1:\$PORT/record/start" -H "Authorization: Bearer \$TOKEN" -H "Content-Type: application/json" -d '{"path":"portal-violet.mp4","pace":"fixed_step","fps":60,"codec":"mp4"}'
-marrow drive goto 0,64,4
+marrow drive goto 0 64 4
 marrow drive wait --frames 180
 marrow drive shot --stage final -o portal-violet.png
 curl -sf -X POST "http://127.0.0.1:\$PORT/record/stop" -H "Authorization: Bearer \$TOKEN"
@@ -656,7 +656,7 @@ marrow diff-png portal-rust.png portal-violet.png --out-diff portal-diff.png`,
           pending: false,
           label: "Cinder Wastes portal: rust red vs. ash violet fog",
           badge: "seed 0x6D6172726F77 · fixed-step · 30 fps · 45 frames",
-          command: "POST /record/start {\"path\":\"portal-violet.mp4\",\"pace\":\"fixed_step\",\"fps\":60} -> marrow drive goto 0,64,4 && marrow drive wait --frames 180 -> POST /record/stop",
+          command: "POST /record/start {\"path\":\"portal-violet.mp4\",\"pace\":\"fixed_step\",\"fps\":60} -> marrow drive goto 0 64 4 && marrow drive wait --frames 180 -> POST /record/stop",
           before: {
             label: "Before · Rust red fog",
             note: "0x8F2D1AFF",
@@ -920,8 +920,8 @@ marrow inspect pack.clot`,
             lang: "shell",
             code: `# Read PORT and TOKEN from <gameDir>/.marrow/control.json
 marrow drive act '{"type":"cmd","text":"/summon ember:ember_relic 0 65 3"}'
-marrow drive goto 0,64,0
-marrow drive look at 0,65.5,3
+marrow drive goto 0 64 0
+marrow drive look 0 2
 curl -sf -X POST "http://127.0.0.1:\$PORT/record/start" -H "Authorization: Bearer \$TOKEN" -H "Content-Type: application/json" -d '{"path":"relic-1x.mp4","pace":"fixed_step","fps":60,"codec":"mp4"}'
 marrow drive wait --frames 30
 marrow drive shot --stage final -o relic-1x-f30.png
@@ -1223,11 +1223,11 @@ marrow inspect pack.clot`,
             lang: "shell",
             code: `# Read PORT and TOKEN from <gameDir>/.marrow/control.json
 marrow drive act '{"type":"cmd","text":"/time set 18000"}'
-marrow drive place 0,64,2 --block ember:ember_forge
-marrow drive goto 0,64,0
-marrow drive look at 0,64.8,2
+marrow drive cmd "/setblock 0 64 2 ember:ember_forge"
+marrow drive goto 0 64 0
+marrow drive look 0 22
 curl -sf -X POST "http://127.0.0.1:\$PORT/record/start" -H "Authorization: Bearer \$TOKEN" -H "Content-Type: application/json" -d '{"path":"effects-amber.mp4","pace":"fixed_step","fps":60,"codec":"mp4"}'
-marrow drive interact 0,64,2
+marrow drive interact 0 64 2
 marrow drive wait --frames 12
 marrow drive shot --stage final -o effects-amber-f12.png
 marrow drive wait --frames 48
@@ -1271,7 +1271,7 @@ pub const HUM_BASE_HZ: f32 = 90.0f32`,
         label: "Terminal",
         code: `# Read PORT and TOKEN from <gameDir>/.marrow/control.json
 curl -sf -X POST "http://127.0.0.1:\$PORT/record/start" -H "Authorization: Bearer \$TOKEN" -H "Content-Type: application/json" -d '{"path":"effects-jade.mp4","pace":"fixed_step","fps":60,"codec":"mp4"}'
-marrow drive interact 0,64,2
+marrow drive interact 0 64 2
 marrow drive wait --frames 12
 marrow drive shot --stage final -o effects-jade-f12.png
 marrow drive wait --frames 48
@@ -1293,7 +1293,7 @@ marrow diff-png effects-amber-f12.png effects-jade-f12.png --out-diff effects-di
           hasAudio: true,
           label: "Ember Forge burst: amber (620 Hz) vs. jade (980 Hz)",
           badge: "seed 0x6D6172726F77 · fixed-step · 30 fps · 45 frames",
-          command: "POST /record/start {\"path\":\"effects-jade.mp4\",\"pace\":\"fixed_step\",\"fps\":60} -> marrow drive interact 0,64,2 && marrow drive wait --frames 60 -> POST /record/stop",
+          command: "POST /record/start {\"path\":\"effects-jade.mp4\",\"pace\":\"fixed_step\",\"fps\":60} -> marrow drive interact 0 64 2 && marrow drive wait --frames 60 -> POST /record/stop",
           before: {
             label: "Before · Amber · 620 Hz",
             note: "0xFF6B2BFF · hum 60 Hz",

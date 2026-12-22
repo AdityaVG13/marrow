@@ -257,14 +257,14 @@ pub const KILN_MIN_VALVES: u32 = 1u32`,
           {
             label: "CLI",
             lang: "shell",
-            code: `marrow drive goto -1,64,1
-marrow drive look at 1,65,3
+            code: `marrow drive goto -1 64 1
+marrow drive look -45 12
 marrow drive act '{"type":"fill_blocks","min":[0,64,2],"max":[2,66,4],"id":"ember:ember_bricks"}'
 marrow drive act '{"type":"fill_blocks","min":[1,65,3],"max":[1,65,3],"id":"minecraft:air"}'
 marrow drive act '{"type":"dig","pos":[2,66,4],"face":"up"}'
 marrow drive wait --frames 4
 marrow drive shot --stage final -o kiln-broken.png
-marrow drive place 2,66,4 --block ember:ember_bricks
+marrow drive cmd "/setblock 2 66 4 ember:ember_bricks"
 marrow drive wait --frames 4
 marrow drive shot --stage final -o kiln-formed.png`,
           },
@@ -466,12 +466,12 @@ pub const RELAY_INVERT: bool = true`,
             label: "CLI",
             lang: "shell",
             code: `marrow drive act '{"type":"fill_blocks","min":[0,64,2],"max":[1,64,3],"id":"ember:ember_relay"}'
-marrow drive place -1,64,2 --block minecraft:lever
-marrow drive place 2,64,3 --block minecraft:redstone_lamp
-marrow drive look at 0.5,64.5,2.5
+marrow drive cmd "/setblock -1 64 2 minecraft:lever"
+marrow drive cmd "/setblock 2 64 3 minecraft:redstone_lamp"
+marrow drive look 0 29
 marrow drive wait --frames 4
 marrow drive shot --stage final -o redstone-off.png
-marrow drive interact -1,64,2
+marrow drive interact -1 64 2
 marrow drive wait --frames 4
 marrow drive shot --stage final -o redstone-on.png`,
           },
@@ -497,7 +497,7 @@ marrow drive shot --stage final -o redstone-on.png`,
           label: "Ember Relay loop: lever off vs. on",
           badge: "seed 0x6D6172726F77 · identical camera",
           command:
-            "marrow drive interact -1,64,2 && marrow drive wait --frames 4 && marrow drive shot --stage final -o redstone-on.png",
+            "marrow drive interact -1 64 2 && marrow drive wait --frames 4 && marrow drive shot --stage final -o redstone-on.png",
           before: { label: "Lever off", note: "strength 0", src: "/media/docs/first-redstone-compare-before.webp" },
           after: { label: "Lever on", note: "strength 15 · lit", src: "/media/docs/first-redstone-compare-after.webp" },
           caption: "The 2x2 relay ring settles in one linear pass and powers the lamp without recursion.",
@@ -1233,12 +1233,12 @@ pub const COMPRESS_SNAPSHOTS: bool = true`,
             label: "CLI",
             lang: "shell",
             code: `marrow drive act cmd "/ember smelt 12"
-marrow drive state --json > state-before.json
+marrow drive state --json | tee state-before.json
 marrow drive shot --stage final -o save-before.png
 marrow drive act '{"type":"save_world","flush":true}'
 marrow drive act '{"type":"reload_world"}'
 marrow drive wait --frames 10
-marrow drive state --json > state-after.json
+marrow drive state --json | tee state-after.json
 marrow drive shot --stage final -o save-after.png`,
           },
           {
@@ -1572,8 +1572,8 @@ pub const KILN_MAX_REACH_SQ: f64 = 25.0f64`,
           {
             label: "CLI",
             lang: "shell",
-            code: `marrow drive goto 2,64,2
-marrow drive interact 0,64,2
+            code: `marrow drive goto 2 64 2
+marrow drive interact 0 64 2
 marrow drive act '{"type":"click_slot","screen_id":1,"rev":1,"region":"container","index":0,"action":"pickup"}'
 marrow drive wait --frames 2
 marrow drive shot --stage ui -o sync-accepted.png

@@ -1533,7 +1533,7 @@ pub fn build_ore_loot() -> content.LootTable {
       { type: "h2", id: "reload-and-test", text: "5. Skip /reload stalls with marrow dev and marrow test" },
       {
         type: "p",
-        text: "On a large modpack, `/reload` can freeze the server for several seconds while re-parsing thousands of JSON files and JS scripts. In Marrow, `marrow dev` provides fast native reload on save (live E2E timing benchmark in progress), and `marrow test` checks your tags, recipes, and deterministic loot tables in memory before you ever open Minecraft. Pass `--include-c-tags` to `marrow fuse` to embed all `284` built-in `#c:` conventional tags.",
+        text: "On a large modpack, `/reload` can freeze the server for several seconds while re-parsing thousands of JSON files and JS scripts. In Marrow, `marrow dev` provides fast native reload on save (live E2E timing benchmark in progress), and `marrow test` checks your tags, recipes, and deterministic loot tables in memory before you ever open Minecraft. Pass `--include-c-tags` to `marrow fuse` to embed the built-in `#c:` conventional tags (`284` block and item tags via `content`; `datapack` also provides `296` conventional tags across block, item, entity type, fluid, and biome registries).",
       },
       {
         type: "code",

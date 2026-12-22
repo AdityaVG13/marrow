@@ -338,7 +338,7 @@ marrow inspect pack.clot`,
             lang: "shell",
             code: `marrow drive act '{"type":"cmd","text":"/give @p ember:ember_pickaxe 1"}'
 marrow drive act '{"type":"cmd","text":"/item replace entity @p armor.chest with ember:ember_chestplate"}'
-marrow drive place 0,64,2 --block minecraft:obsidian
+marrow drive cmd "/setblock 0 64 2 minecraft:obsidian"
 marrow drive act '{"type":"dig","pos":[0,64,2],"face":"up"}'
 marrow drive act '{"type":"cmd","text":"/summon minecraft:zombie 0 64 2"}'
 marrow drive wait --frames 30
@@ -646,10 +646,10 @@ marrow inspect pack.clot`,
           {
             label: "CLI (marrow drive)",
             lang: "shell",
-            code: `marrow drive place 0,64,2 --block ember:ember_tank
-marrow drive look at 0,64.5,2
+            code: `marrow drive cmd "/setblock 0 64 2 ember:ember_tank"
+marrow drive look 0 29
 marrow drive act '{"type":"cmd","text":"/give @p ember:molten_ember_bucket 8"}'
-marrow drive interact 0,64,2
+marrow drive interact 0 64 2
 marrow drive state
 marrow drive wait --frames 6
 marrow drive shot --stage final -o tank-orange.png`,
@@ -676,7 +676,7 @@ marrow drive shot --stage final -o tank-orange.png`,
           label: "Molten Ember tank fill",
           badge: "seed 0x6D6172726F77 · final stage",
           command:
-            "marrow drive place 0,64,2 --block ember:ember_tank && marrow drive shot --stage final -o tank-orange.png",
+            "marrow drive cmd '/setblock 0 64 2 ember:ember_tank' && marrow drive shot --stage final -o tank-orange.png",
           src: "/media/docs/first-fluid-gas-fill.webp",
           caption: "Molten Ember tank gauge filled to 70%.",
         },
@@ -948,7 +948,7 @@ marrow fuse ./mods -o pack.clot`,
 marrow drive act '{"type":"cmd","text":"/give @p ember:ember_blade 1"}'
 marrow drive act '{"type":"cmd","text":"/enchant @p ember:scorching 2"}'
 marrow drive act '{"type":"cmd","text":"/summon minecraft:zombie 0 64 3"}'
-marrow drive look at 0,65,3
+marrow drive look 0 12
 curl -sf -X POST "http://127.0.0.1:\$PORT/record/start" -H "Authorization: Bearer \$TOKEN" -H "Content-Type: application/json" -d '{"path":"scorch-amp0.mp4","pace":"fixed_step","fps":60,"codec":"mp4"}'
 marrow drive wait --frames 8
 marrow drive act '{"type":"attack","target":[0.0,65.0,3.0]}'
@@ -1336,7 +1336,7 @@ marrow drive act '{"type":"key","key":"U"}'
 marrow drive wait --frames 4
 marrow drive shot --stage ui -o jei-uses.png
 marrow drive act '{"type":"key","key":"Escape"}'
-marrow drive place 0,64,2 --block ember:emberite_ore
+marrow drive cmd "/setblock 0 64 2 ember:emberite_ore"
 marrow drive act '{"type":"dig","pos":[0,64,2],"face":"up"}'
 marrow drive wait --frames 10
 marrow drive shot --stage final -o loot-base.png`,
@@ -1373,7 +1373,7 @@ pub const BONUS_CORE_CHANCE_BPS: u16 = 2500u16`,
         lang: "shell",
         label: "Terminal",
         code: `marrow test ember
-marrow drive place 0,64,2 --block ember:emberite_ore
+marrow drive cmd "/setblock 0 64 2 ember:emberite_ore"
 marrow drive act '{"type":"dig","pos":[0,64,2],"face":"up"}'
 marrow drive wait --frames 10
 marrow drive shot --stage final -o loot-bonus.png

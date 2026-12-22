@@ -129,9 +129,9 @@ marrow inspect pack.clot`,
         type: "code",
         lang: "shell",
         label: "Terminal",
-        code: `marrow drive goto 0,64,0
-marrow drive look at 0,64.5,2
-marrow drive place 0,64,2 --block ember:ember_pedestal
+        code: `marrow drive goto 0 64 0
+marrow drive look 0 29
+marrow drive cmd "/setblock 0 64 2 ember:ember_pedestal"
 marrow drive act '{"type":"cmd","text":"/time set 6000"}'
 marrow drive wait --frames 10
 marrow drive shot --stage final -o pedestal-day.png
@@ -148,7 +148,7 @@ marrow drive shot --stage final -o pedestal-night.png`,
           pending: false,
           label: "Ember Pedestal: day vs. night glow",
           badge: "seed 0x6D6172726F77 · identical camera",
-          command: "marrow drive place 0,64,2 --block ember:ember_pedestal && marrow drive shot -o pedestal-night.png",
+          command: "marrow drive cmd '/setblock 0 64 2 ember:ember_pedestal' && marrow drive shot -o pedestal-night.png",
           before: { label: "Daytime (6000)", note: "light_level: 12", src: "/media/docs/first-block-compare-before.webp" },
           after: { label: "Midnight (18000)", note: "warm radial glow", src: "/media/docs/first-block-compare-after.webp" },
           caption: "Same block, player pose, and seed. Only the time of day changes.",
@@ -327,7 +327,7 @@ marrow fuse ./mods -o pack.clot`,
 # Read PORT and TOKEN from <gameDir>/.marrow/control.json
 marrow drive act '{"type":"cmd","text":"/give @p ember:ember_blade 1"}'
 marrow drive act '{"type":"cmd","text":"/summon minecraft:zombie 0 64 3"}'
-marrow drive look at 0,65,3
+marrow drive look 0 12
 curl -sf -X POST "http://127.0.0.1:\$PORT/record/start" -H "Authorization: Bearer \$TOKEN" -H "Content-Type: application/json" -d '{"path":"slash-crimson.mp4","pace":"fixed_step","fps":60,"codec":"mp4"}'
 marrow drive wait --frames 8
 marrow drive act '{"type":"attack","target":[0.0,65.0,3.0]}'
@@ -349,7 +349,7 @@ curl -sf -X POST "http://127.0.0.1:\$PORT/record/stop" -H "Authorization: Bearer
           pending: false,
           label: "Ember Blade: crimson slash",
           badge: "seed 0x6D6172726F77 · fixed-step · 30 fps · 30 frames",
-          command: "marrow drive look at 0,65,3 && marrow drive act '{\"type\":\"attack\",\"target\":[0.0,65.0,3.0]}' && marrow drive shot --stage final -o impact-crimson.png",
+          command: "marrow drive look 0 12 && marrow drive act '{\"type\":\"attack\",\"target\":[0.0,65.0,3.0]}' && marrow drive shot --stage final -o impact-crimson.png",
           src: "/media/docs/first-weapon-crimson.webm",
           poster: "/media/docs/first-weapon-crimson-poster.webp",
           caption: "Fixed-step crimson slash burst recorded headlessly on vanilla 26.1.2.",
@@ -530,7 +530,7 @@ pub fn make_wisp_rig() -> (anim.Skeleton, anim.AnimClip) {
       { type: "h2", id: "capture", text: "3. Spawn headlessly and walk away" },
       {
         type: "p",
-        text: "Summon the wisp right behind you, start a `fixed_step` recording via `POST /record/start`, walk 10 blocks away with `marrow drive goto`, turn around with `look at`, and watch it glide along the `AStar3D` waypoints.",
+        text: "Summon the wisp right behind you, start a `fixed_step` recording via `POST /record/start`, walk 10 blocks away with `marrow drive goto`, turn around with `marrow drive look`, and watch it glide along the `AStar3D` waypoints.",
       },
       {
         type: "code",
@@ -539,8 +539,8 @@ pub fn make_wisp_rig() -> (anim.Skeleton, anim.AnimClip) {
         code: `# Read PORT and TOKEN from <gameDir>/.marrow/control.json
 marrow drive act '{"type":"cmd","text":"/summon ember:cinder_wisp 0 65 1"}'
 curl -sf -X POST "http://127.0.0.1:\$PORT/record/start" -H "Authorization: Bearer \$TOKEN" -H "Content-Type: application/json" -d '{"path":"wisp-follow.mp4","pace":"fixed_step","fps":60,"codec":"mp4"}'
-marrow drive goto 10,64,1
-marrow drive look at 4,65,1
+marrow drive goto 10 64 1
+marrow drive look 90 6
 marrow drive wait --frames 90
 curl -sf -X POST "http://127.0.0.1:\$PORT/record/stop" -H "Authorization: Bearer \$TOKEN"`,
       },
@@ -553,7 +553,7 @@ curl -sf -X POST "http://127.0.0.1:\$PORT/record/stop" -H "Authorization: Bearer
           pending: false,
           label: "Cinder Wisp: warm ember vs. sky cyan",
           badge: "seed 0x6D6172726F77 · fixed-step · 30 fps · 60 frames",
-          command: "marrow drive goto 10,64,1 && marrow drive look at 4,65,1 && marrow drive wait --frames 90",
+          command: "marrow drive goto 10 64 1 && marrow drive look 90 6 && marrow drive wait --frames 90",
           before: { label: "Warm ember", note: "0xFF8A3DFF", src: "/media/docs/first-entity-compare-before.webm", poster: "/media/docs/first-entity-compare-before-poster.webp" },
           after: { label: "Sky cyan", note: "0x38BDF8FF", src: "/media/docs/first-entity-compare-after.webm", poster: "/media/docs/first-entity-compare-after-poster.webp" },
           caption: "2-bone animated Cinder Wisp mesh with orbiting shards and rising embers, comparing warm ember versus sky cyan tint. Bobbing height and AStar3D pathing are verified in SimHost tests.",
@@ -673,9 +673,9 @@ test "forge connects to neighbor and accepts raw iron" {
         code: `# Pass the parent folder holding ember/marrow.blood (for example ./mods)
 # Read PORT and TOKEN from <gameDir>/.marrow/control.json
 marrow fuse ./mods -o pack.clot
-marrow drive place 0,64,2 --block ember:ember_forge
-marrow drive place 1,64,2 --block minecraft:chest
-marrow drive interact 0,64,2
+marrow drive cmd "/setblock 0 64 2 ember:ember_forge"
+marrow drive cmd "/setblock 1 64 2 minecraft:chest"
+marrow drive interact 0 64 2
 marrow drive state
 curl -sf -X POST "http://127.0.0.1:\$PORT/record/start" -H "Authorization: Bearer \$TOKEN" -H "Content-Type: application/json" -d '{"path":"forge-200t.mp4","pace":"fixed_step","fps":60,"codec":"mp4"}'
 marrow drive wait --frames 120
@@ -695,7 +695,7 @@ curl -sf -X POST "http://127.0.0.1:\$PORT/record/stop" -H "Authorization: Bearer
           pending: false,
           label: "Ember Forge: 200 ticks vs. 80 ticks",
           badge: "seed 0x6D6172726F77 · fixed-step · 30 fps · 60 frames",
-          command: "marrow drive interact 0,64,2 && marrow drive state && marrow drive wait --frames 120",
+          command: "marrow drive interact 0 64 2 && marrow drive state && marrow drive wait --frames 120",
           before: { label: "Before · 200 ticks", note: "10.0 s / ingot", src: "/media/docs/first-machine-compare-before.webm", poster: "/media/docs/first-machine-compare-before-poster.webp" },
           after: { label: "After · 80 ticks", note: "4.0 s / ingot", src: "/media/docs/first-machine-compare-after.webm", poster: "/media/docs/first-machine-compare-after-poster.webp" },
           caption: "Same seed, placement, and input stack. Only FORGE_DURATION_TICKS changed.",
@@ -1062,7 +1062,7 @@ marrow inspect run2.clot --json
 
 # Carve a clean slice headlessly and snapshot it
 marrow drive act '{"type":"cmd","text":"/fill 0 -48 0 15 24 0 minecraft:air"}'
-marrow drive look at 8,-12,1
+marrow drive look 0 0
 marrow drive shot --stage final -o ore-slice-062.png`,
       },
       {

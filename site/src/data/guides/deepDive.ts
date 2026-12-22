@@ -77,11 +77,11 @@ export const DEEP_DIVE_GUIDES: DocPage[] = [
           ["0xD00..0xFFF", "768 B", "UTF-8 status and overlay scratch exchange."],
         ],
       },
-      { type: "h2", id: "dag", text: "Strict Tier 0..6 DAG & zero Java ticking" },
+      { type: "h2", id: "dag", text: "Strict Tier 0..7 DAG & zero Java ticking" },
       {
         type: "list",
         items: [
-          "All 75 workspace packages obey `Tier(dep) < Tier(pkg)` across Tiers `0..6` (verified by `marrow check`). Low-level math, `resource`, `graph`, `noise`, and `wire` packages stay completely free of OS or GPU dependencies.",
+          "All 84 workspace packages obey `Tier(dep) < Tier(pkg)` across Tiers `0..7` (verified by `marrow check`, with zero-dependency `prim` at Tier `0`). Low-level math, `resource`, `graph`, `noise`, and `wire` packages stay completely free of OS or GPU dependencies.",
           "Custom machines, cables, and chests use `BLK_TICKLESS`, so zero Java `BlockEntity` objects tick on the JVM heap. Simulation runs in flat SoA and CSR arrays inside Blood.",
           "On Windows x64, a 10,000-node flat-array tick ran in **35.56 µs** (`0 B` allocated, 7,500 edges, **5.10x** faster than OpenJDK 25 `HashMap<Long, BlockEntity>` at **181.44 µs** / `180.0 KB/tick`, and **2.25x** faster than cached direct-ref OOP at **80.03 µs**), all with the same 7,500-edge topology and bit-exact checksum `62670352`.",
         ],

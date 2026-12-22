@@ -1054,7 +1054,7 @@ uniform sampler2D uDepth; // bound explicitly to unit 1 in Blood
           [
             "ModConfigSpec (TOML / JSON5)",
             "`bcfg.BcfgDoc`, `bcfg.parse`, `bcfg.parse_strict`, `bcfg.parse_bytes`, `bcfg.encode`",
-            "Tier-0 pure Blood (`caps: []`). UTF-8 BOM safe, LF/CRLF, `key = value`, optional `[section]` flattened to `section.key`, `#`/`//`/`;` comments. Zero panics on malformed lines.",
+            "Tier-1 pure Blood (`caps: []`). UTF-8 BOM safe, LF/CRLF, `key = value`, optional `[section]` flattened to `section.key`, `#`/`//`/`;` comments. Zero panics on malformed lines.",
           ],
           [
             "Schema-backed file codec",
