@@ -184,21 +184,6 @@ priv fn rt_has_world_save_target(core: RuntimeCore) -> bool needs { RtC } {
     bound
 }
 
-priv fn rt_world_section_count(core: RuntimeCore) -> u64 needs { RtC } {
-    let local_n: u64 = world_mirror.section_count(core.world_mirror.chunks)
-    if local_n > 0u64 || !core.world_borrowed_to_bridge {
-        return local_n
-    }
-    let bh: u64 = bridge_handle()
-    if bh == 0u64 {
-        return 0u64
-    }
-    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-    let n: u64 = world_mirror.section_count(b.world_mirror.chunks)
-    std.hot.box_put<HostBridge>(bh, move b)
-    n
-}
-
 priv fn rt_set_bridge_terrain_host_pass_active(bh: u64, active: bool) needs { RtC } {
     if bh == 0u64 {
         return
@@ -221,6 +206,7 @@ priv const ING_OP_DIRECT: u8 = 2u8
 priv const ING_OP_LEGACY_1710: u8 = 3u8
 priv const ING_OP_UNLOAD_COL: u8 = 0xFEu8
 priv const ING_OP_UNLOAD_SEC: u8 = 0xFFu8
+priv const ING_FLAG_PLAYER_EDIT: u16 = 1u16 << 0u16
 priv const ING_FLAG_SKY_ARR: u16 = 1u16 << 1u16
 priv const ING_FLAG_BLK_ARR: u16 = 1u16 << 2u16
 priv const ING_FLAG_LEGACY_MSB: u16 = 1u16 << 3u16
@@ -457,63 +443,88 @@ priv fn ing_apply_record(
     true
 }
 
-priv fn drain_chunk_ingest_ring_inner(
-    mut cm: world_mirror.ChunkMirror,
-    ring_addr: u64,
-    max_records: u32,
-    record_unloads: bool,
-    mut unloaded_cols: Vec<(i32, i32, i32)>,
-) -> u32 needs { sys.SysC } {
+priv fn ing_ring_bounds(ring_addr: u64, max_records: u32) -> (bool, u64, u64, u64) needs { sys.SysC } {
     if !dual_ring_hdr_valid_addr(ring_addr) || max_records == 0u32 {
-        return 0u32
+        return (false, 0u64, 0u64, 0u64)
     }
     let cap: u64 = sys.SysC.msys_atomic_load_u64_acq(ring_addr + wire.RING_OFF_CAP)
     if cap < ING_HDR_BYTES || cap > ING_MAX_RING_CAP || (cap & 7u64) != 0u64 {
-        return 0u32
+        return (false, 0u64, 0u64, 0u64)
     }
     let head: u64 = sys.SysC.msys_atomic_load_u64_acq(ring_addr + wire.RING_OFF_HEAD)
     let tail: u64 = sys.SysC.msys_atomic_load_u64_acq(ring_addr + wire.RING_OFF_TAIL)
     if head <= tail || (head & 7u64) != 0u64 || (tail & 7u64) != 0u64 || (head - tail) > cap {
-        return 0u32
+        return (false, 0u64, 0u64, 0u64)
     }
-    let rec_buf: [u8; 16384] = [0u8; 16384]
-    let states: Vec<u32> = Vec.filled<u32>(4096u64, 0u32)
-    let sky: Vec<u8> = Vec.filled<u8>(2048u64, 0u8)
-    let blk: Vec<u8> = Vec.filled<u8>(2048u64, 0u8)
-    let biomes: Vec<u32> = Vec.filled<u32>(64u64, 0u32)
-    let drained: u32 = 0u32
-    let wrapped: bool = false
-    while drained < max_records && tail < head {
+    (true, cap, head, tail)
+}
+
+priv fn ing_ring_read_next_record(
+    ring_addr: u64,
+    cap: u64,
+    head: u64,
+    mut tail: u64,
+    mut wrapped: bool,
+    mut rec_buf: [u8; 16384],
+) -> u64 needs { sys.SysC } {
+    while tail < head {
         let avail: u64 = head - tail
         let pos: u64 = tail % cap
         let rem: u64 = cap - pos
         if rem < 4u64 || avail < 4u64 {
-            break
+            return 0u64
         }
         let off: u64 = ring_addr + wire.RING_HEADER_BYTES + pos
         let first_word: u32 = raw_read_u32(off)
         if first_word == ING_WRAP_MARKER {
             if pos == 0u64 || avail < rem || wrapped {
-                break
+                return 0u64
             }
             tail += rem
             wrapped = true
             if tail == head {
                 sys.SysC.msys_atomic_store_u64_rel(ring_addr + wire.RING_OFF_TAIL, tail)
-                break
+                return 0u64
             }
             continue
         }
         wrapped = false
         let rec_len: u64 = first_word.to_u64()
         if (first_word & 7u32) != 0u32 || rec_len < ING_HDR_BYTES || rec_len > ING_MAX_REC_BYTES || rec_len > rem || rec_len > avail {
-            break
+            return 0u64
         }
         sys.SysC.msys_mem_copy(off, mut rec_buf[0u64..rec_len])
-        let rec_op: u8 = rec_buf[4u64]
-        let rec_dim: i32 = wire.get_i32_le(rec_buf, 8u64)
-        let rec_sx: i32 = wire.get_i32_le(rec_buf, 12u64)
-        let rec_sz: i32 = wire.get_i32_le(rec_buf, 20u64)
+        return rec_len
+    }
+    0u64
+}
+
+priv fn drain_chunk_ingest_ring_inner(
+    mut cm: world_mirror.ChunkMirror,
+    ring_addr: u64,
+    max_records: u32,
+    forward_terrain: bool,
+    mut unloaded_terrain: bool,
+) -> u32 needs { sys.SysC, gl_api.GlDispatch, RtC } {
+    let (ok, cap, head, tail): (bool, u64, u64, u64) = ing_ring_bounds(ring_addr, max_records)
+    if !ok {
+        return 0u32
+    }
+    let tp_ready: bool = forward_terrain && rt_gl_aux_terrain_ingest_ready(true)
+    let rec_buf: [u8; 16384] = [0u8; 16384]
+    let states: Vec<u32> = Vec.filled<u32>(4096u64, 0u32)
+    let sky: Vec<u8> = Vec.filled<u8>(2048u64, 0u8)
+    let blk: Vec<u8> = Vec.filled<u8>(2048u64, 0u8)
+    let biomes: Vec<u32> = Vec.filled<u32>(64u64, 0u32)
+    let data_u64: Vec<u64> = if tp_ready { Vec.filled<u64>(1024u64, 0u64) } else { Vec.new<u64>() }
+    let pal_u16: Vec<u16> = if tp_ready { Vec.filled<u16>(256u64, 0u16) } else { Vec.new<u16>() }
+    let drained: u32 = 0u32
+    let wrapped: bool = false
+    while drained < max_records && tail < head {
+        let rec_len: u64 = ing_ring_read_next_record(ring_addr, cap, head, mut tail, mut wrapped, mut rec_buf)
+        if rec_len == 0u64 {
+            break
+        }
         if !ing_apply_record(
             mut cm,
             rec_buf[0u64..rec_len],
@@ -524,8 +535,17 @@ priv fn drain_chunk_ingest_ring_inner(
         ) {
             break
         }
-        if record_unloads && rec_op == ING_OP_UNLOAD_COL {
-            unloaded_cols.push((rec_dim, rec_sx, rec_sz))
+        if tp_ready {
+            if rt_gl_aux_terrain_ingest_record(
+                rec_buf[0u64..rec_len],
+                blk.view_of(),
+                sky.view_of(),
+                biomes.view_of(),
+                mut data_u64.view_of_mut(),
+                mut pal_u16.view_of_mut(),
+            ) {
+                unloaded_terrain = true
+            }
         }
         tail += rec_len
         sys.SysC.msys_atomic_store_u64_rel(ring_addr + wire.RING_OFF_TAIL, tail)
@@ -545,8 +565,37 @@ pub fn drain_chunk_ingest_ring(
     ring_addr: u64,
     max_records: u32,
 ) -> u32 needs { sys.SysC } {
-    let unused_unloads: Vec<(i32, i32, i32)> = Vec.new<(i32, i32, i32)>()
-    drain_chunk_ingest_ring_inner(mut cm, ring_addr, max_records, false, mut unused_unloads)
+    let (ok, cap, head, tail): (bool, u64, u64, u64) = ing_ring_bounds(ring_addr, max_records)
+    if !ok {
+        return 0u32
+    }
+    let rec_buf: [u8; 16384] = [0u8; 16384]
+    let states: Vec<u32> = Vec.filled<u32>(4096u64, 0u32)
+    let sky: Vec<u8> = Vec.filled<u8>(2048u64, 0u8)
+    let blk: Vec<u8> = Vec.filled<u8>(2048u64, 0u8)
+    let biomes: Vec<u32> = Vec.filled<u32>(64u64, 0u32)
+    let drained: u32 = 0u32
+    let wrapped: bool = false
+    while drained < max_records && tail < head {
+        let rec_len: u64 = ing_ring_read_next_record(ring_addr, cap, head, mut tail, mut wrapped, mut rec_buf)
+        if rec_len == 0u64 {
+            break
+        }
+        if !ing_apply_record(
+            mut cm,
+            rec_buf[0u64..rec_len],
+            mut states.view_of_mut(),
+            mut sky.view_of_mut(),
+            mut blk.view_of_mut(),
+            mut biomes.view_of_mut(),
+        ) {
+            break
+        }
+        tail += rec_len
+        sys.SysC.msys_atomic_store_u64_rel(ring_addr + wire.RING_OFF_TAIL, tail)
+        drained += 1u32
+    }
+    drained
 }
 
 /// Synchronizes all active or quarantined `core.loader.slots` entries into `core.mod_count`,
@@ -2237,6 +2286,9 @@ priv fn rt_snapshot_gbuffer_depthtex1(
     copied
 }
 
+priv const RT_SHADER_STATE_FLAG_OLD_LIGHTING_DISABLED: u8 = 0x10u8
+priv const RT_SHADER_STATE_FLAG_SEPARATE_AO: u8 = 0x20u8
+
 priv fn rt_encode_shader_state(bs: bloodstream.BloodstreamState) -> [u8; 124] {
     let out: [u8; 124] = bloodstream.bs_export_shader_state_wire(bs)
     if out[wire.SHADER_STATE_OFF_ENABLED] != 0u8 {
@@ -2276,6 +2328,17 @@ priv fn rt_encode_shader_state(bs: bloodstream.BloodstreamState) -> [u8; 124] {
                 i += 1u64
             }
         }
+    }
+    let lighting_flags: u8 = 0u8
+    if bloodstream.bs_old_lighting_disabled(bs) {
+        lighting_flags = lighting_flags | RT_SHADER_STATE_FLAG_OLD_LIGHTING_DISABLED
+    }
+    if bloodstream.bs_separate_ao_enabled(bs) {
+        lighting_flags = lighting_flags | RT_SHADER_STATE_FLAG_SEPARATE_AO
+    }
+    if lighting_flags != 0u8 {
+        out[wire.SHADER_STATE_OFF_ENABLED] = 1u8
+        out[wire.SHADER_STATE_OFF_FLAGS] = out[wire.SHADER_STATE_OFF_FLAGS] | lighting_flags
     }
     out
 }
@@ -3277,6 +3340,8 @@ priv fn flush_bridge_outputs(
     )
     let _clip_ok: bool = rt_flush_pending_clipboard(mut b)
     let _chat_n: u64 = rt_flush_pending_chats(mut b)
+    let _intern_n: u64 = rt_flush_pending_component_interns(mut b)
+    let _cf_n: u64 = rt_flush_pending_chunk_forces(mut b)
     rt_commit_live_world_to_core(mut core, mut b)
     std.hot.box_put<HostBridge>(bh, move b)
 
@@ -6290,6 +6355,8 @@ pub fn rt_shutdown() needs { sys.SysC, gl_api.GlDispatch, RtC, std.sys.Fs } {
     rt_pending_ui_focus_clear(mut b)
     rt_pending_clipboard_clear(mut b)
     rt_pending_chats_clear(mut b)
+    rt_pending_component_interns_clear(mut b)
+    rt_pending_chunk_forces_clear(mut b)
     b.prev_keys_down = [0u64; 8]
     b.extra_content_packs.clear()
     b.block_hash_by_def_id.clear()
@@ -6370,22 +6437,26 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
     if hook_bit == wire.HOOK_FRAME_BEGIN || hook_bit == wire.HOOK_CLIENT_TICK || hook_bit == wire.HOOK_SERVER_TICK {
         let ingest_addr: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_MAIN_CHUNK_BUF_ADDR)
         if ingest_addr != 0u64 {
-            let unloaded_cols: Vec<(i32, i32, i32)> = Vec.new<(i32, i32, i32)>()
+            if hook_bit == wire.HOOK_FRAME_BEGIN
+                && !core.gl_ready
+                && !core.gl_attempted
+                && rt_gl_aux_has_pending_mmdl2()
+            {
+                maybe_init_gl(mut core, false)
+            }
+            let unloaded_terrain: bool = false
             let _drained_chunks: u32 = drain_chunk_ingest_ring_inner(
                 mut core.world_mirror.chunks,
                 ingest_addr,
                 CHUNK_INGEST_MAX_BATCH,
                 core.gl_ready,
-                mut unloaded_cols,
+                mut unloaded_terrain,
             )
-            // Note: VesselTerrainPipeline.ingest_section_mc17/mc21 take chunk.SectionKey/PaddedSection18,
-            // which packages/runtime cannot import until chunk is added to runtime/package.blood or gpu
-            // exposes byte-level section ingest. Forward column unloads whenever terrain_pipe is active.
-            let uci: u64 = 0u64
-            while uci < unloaded_cols.len() {
-                let col: (i32, i32, i32) = unloaded_cols[uci]
-                rt_gl_aux_terrain_on_chunk_unload(core.gl_ready, col.0, col.1, col.2)
-                uci += 1u64
+            if unloaded_terrain {
+                rt_set_bridge_terrain_host_pass_active(
+                    bridge_handle(),
+                    rt_gl_aux_terrain_pipe_active(core.gl_ready),
+                )
             }
         }
     }
@@ -6401,8 +6472,21 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
         core.frame_begin_ns = t_start
         core.agent.draw_calls = 0u32
         maybe_init_gl(mut core, false)
-        let allow_tp_fb: bool = core.gl_ready && (rt_world_section_count(core) > 0u64 || rt_gl_aux_has_pending_mmdl2())
-        rt_set_bridge_terrain_host_pass_active(bh, rt_gl_aux_terrain_pipe_active_or_init(core.gl_ready, allow_tp_fb))
+        let allow_tp_fb: bool = core.gl_ready && rt_gl_aux_has_pending_mmdl2()
+        let fb_cam_x: f64 = wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS)
+        let fb_cam_y: f64 = wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS + 8u64)
+        let fb_cam_z: f64 = wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS + 16u64)
+        rt_set_bridge_terrain_host_pass_active(
+            bh,
+            rt_gl_aux_terrain_pipe_sync_and_rebuild(
+                core.gl_ready,
+                allow_tp_fb,
+                fb_cam_x,
+                fb_cam_y,
+                fb_cam_z,
+                RT_TERRAIN_REBUILD_BUDGET,
+            ),
+        )
         let dt_frame: f32 = wire.get_f32_le(core.frame.bytes, wire.HF_DT_SEC)
         if builtin_active(core, 1u32) {
             vitals.record_frame(mut mods.vitals, dt_frame)
@@ -6522,7 +6606,9 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
                 let (ev_hook, ev_ctx): (u64, marrow.EventContext) =
                     rt_decode_server_event(sev, core.frame.bytes, frame_player, core.clot_addrs, core.clot_lens, core.clot_gens)
                 if sev.kind == wire.EV_CHUNK_UNLOAD {
-                    rt_gl_aux_terrain_on_chunk_unload(core.gl_ready, ev_ctx.dim, ev_ctx.cx, ev_ctx.cz)
+                    if rt_gl_aux_terrain_on_chunk_unload(core.gl_ready, ev_ctx.dim, ev_ctx.cx, ev_ctx.cz) is .Some(tp_act) {
+                        rt_set_bridge_terrain_host_pass_active(bh, tp_act)
+                    }
                 }
                 if core.agent.ready
                     && block_ev_pushed < RT_MAX_BLOCK_EVENTS_PER_TICK
@@ -6742,8 +6828,18 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
         record_trace_span(mut core, t_start, std.sys.Clock.now(), diag.TRACE_SLOT_HOST, diag.TRACE_KIND_GPU)
     } else if hook_bit == wire.HOOK_VESSEL_TERRAIN_DRAW {
         maybe_init_gl(mut core, false)
-        let allow_tp_draw: bool = core.gl_ready && (rt_world_section_count(core) > 0u64 || rt_gl_aux_has_pending_mmdl2())
-        let tp_active: bool = rt_gl_aux_terrain_pipe_active_or_init(core.gl_ready, allow_tp_draw)
+        let cam_x: f64 = wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS)
+        let cam_y: f64 = wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS + 8u64)
+        let cam_z: f64 = wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS + 16u64)
+        let allow_tp_draw: bool = core.gl_ready && rt_gl_aux_has_pending_mmdl2()
+        let tp_active: bool = rt_gl_aux_terrain_pipe_sync_and_rebuild(
+            core.gl_ready,
+            allow_tp_draw,
+            cam_x,
+            cam_y,
+            cam_z,
+            RT_TERRAIN_REBUILD_BUDGET,
+        )
         rt_set_bridge_terrain_host_pass_active(bh, tp_active)
         let has_dyn: bool = has_subscribed_dyn_mods_with(core, hook_bit)
         if has_dyn {
@@ -6762,9 +6858,6 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
             let atlas_tex: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_TERRAIN_ATLAS_TEX)
             let lightmap_tex: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_LIGHTMAP_TEX_ID)
             let dim: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_DIMENSION_ID)
-            let cam_x: f64 = wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS)
-            let cam_y: f64 = wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS + 8u64)
-            let cam_z: f64 = wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS + 16u64)
             let raw_mv: math.M4 = math.m4_read_le(core.frame.bytes, wire.HF_GBUFFER_MV)
             let raw_proj: math.M4 = math.m4_read_le(core.frame.bytes, wire.HF_GBUFFER_PROJ)
             let mv_ok: bool = rt_m4_is_finite(raw_mv) && !rt_is_zero_mat4(raw_mv)
@@ -7187,7 +7280,9 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
                 .None => rt_event_from_frame(core.frame.bytes, hook_bit, frame_player),
             }
             if want_kind == wire.EV_CHUNK_UNLOAD {
-                rt_gl_aux_terrain_on_chunk_unload(core.gl_ready, ev_ctx.dim, ev_ctx.cx, ev_ctx.cz)
+                if rt_gl_aux_terrain_on_chunk_unload(core.gl_ready, ev_ctx.dim, ev_ctx.cx, ev_ctx.cz) is .Some(tp_act) {
+                    rt_set_bridge_terrain_host_pass_active(bh, tp_act)
+                }
             }
             if core.agent.ready && (want_kind == wire.EV_BLOCK_PLACE || want_kind == wire.EV_BLOCK_BREAK) {
                 rt_push_block_update_event(mut core.agent, want_kind == wire.EV_BLOCK_PLACE, ev_ctx)
@@ -7251,11 +7346,16 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
         }
     } else if hook_bit == wire.HOOK_WORLD_LOAD {
         rt_clear_bridge_port_bus()
-        rt_gl_aux_terrain_on_world_unload(core.gl_ready, wire.get_i32_le(core.frame.bytes, wire.HF_DIMENSION_ID))
+        if rt_gl_aux_terrain_on_world_unload(core.gl_ready, wire.get_i32_le(core.frame.bytes, wire.HF_DIMENSION_ID)) is .Some(tp_act) {
+            rt_set_bridge_terrain_host_pass_active(bh, tp_act)
+        }
         if rt_has_world_save_target(core) {
             commit_bridge_live_world(mut core)
             let wdir: str = core.world_dir.clone()
             let _loaded_saves: u32 = rt_load_world_blobs(mut core, wdir)
+            if rt_save_world_load_blocked(core, wdir) {
+                dyn_dispatched = true
+            }
         }
     } else if hook_bit == wire.HOOK_WORLD_SAVE {
         if has_subscribed_dyn_mods_with(core, hook_bit) {
@@ -7278,6 +7378,23 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
         if mods.bloodstream.dirty_config {
             save_bcfg(core.game_dir, mut mods.bloodstream)
         }
+        record_frame_end_timing(mut core, t_start, std.sys.Clock.now())
+    }
+
+    if !dyn_dispatched {
+        let has_dyn: bool = has_subscribed_dyn_mods_with(core, hook_bit)
+        if has_dyn {
+            let is_srv: bool = rt_is_server_hook(hook_bit)
+            let use_frame_taps: bool = hook_bit == wire.HOOK_FRAME_BEGIN || hook_bit == wire.HOOK_FRAME_END
+            sync_bridge_from_core(mut core, is_srv, use_frame_taps, frame_addr)
+        }
+        out_flags = out_flags | dispatch_dynamic_mods_with(mut core, frame_addr, hook_bit)
+        if has_dyn {
+            out_flags = out_flags | flush_bridge_outputs(mut core, mut mods, frame_addr)
+        }
+    }
+
+    if hook_bit == wire.HOOK_FRAME_END {
         if bh != 0u64 {
             let b_k: HostBridge = std.hot.box_take<HostBridge>(bh)
             rt_advance_bridge_key_edges(mut b_k)
@@ -7286,19 +7403,6 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
         core.keys_tapped_frame = [0u64; 8]
         core.typed_chars.clear()
         core.scroll_y = 0.0f32
-        record_frame_end_timing(mut core, t_start, std.sys.Clock.now())
-    }
-
-    if !dyn_dispatched {
-        let has_dyn: bool = has_subscribed_dyn_mods_with(core, hook_bit)
-        if has_dyn {
-            let is_srv: bool = rt_is_server_hook(hook_bit)
-            sync_bridge_from_core(mut core, is_srv, hook_bit == wire.HOOK_FRAME_BEGIN, frame_addr)
-        }
-        out_flags = out_flags | dispatch_dynamic_mods_with(mut core, frame_addr, hook_bit)
-        if has_dyn {
-            out_flags = out_flags | flush_bridge_outputs(mut core, mut mods, frame_addr)
-        }
     }
 
     if core.agent.quit_requested {
@@ -8546,19 +8650,23 @@ priv fn apply_config_inner(
             let _wp_ok: bool = worker_pool_init(clamped)
         }
     } else if key == CFG_VESSEL_MMDL2_REGION {
-        let .Some(desc) = gpu.parse_mmdl2_region_cfg(val) else {
-            return -2i32
-        }
-        if !core.initialized || core.frame_addr == 0u64 || desc.addr > std.u64.MAX - desc.len {
-            return -2i32
-        }
-        let raw_buf: Vec<u8> = Vec.filled<u8>(desc.len, 0u8)
-        sys.SysC.msys_mem_copy(desc.addr, mut raw_buf.view_of_mut())
-        if std.hash.crc32(raw_buf.view_of()) != desc.crc32 {
-            return -2i32
-        }
-        if !rt_gl_aux_stage_mmdl2_bytes(move raw_buf, desc.crc32) {
-            return -2i32
+        if val.len() == 0u64 {
+            rt_gl_aux_clear_mmdl2()
+        } else {
+            let .Some(desc) = gpu.parse_mmdl2_region_cfg(val) else {
+                return -2i32
+            }
+            if !core.initialized || core.frame_addr == 0u64 || desc.addr > std.u64.MAX - desc.len {
+                return -2i32
+            }
+            let raw_buf: Vec<u8> = Vec.filled<u8>(desc.len, 0u8)
+            sys.SysC.msys_mem_copy(desc.addr, mut raw_buf.view_of_mut())
+            if std.hash.crc32(raw_buf.view_of()) != desc.crc32 {
+                return -2i32
+            }
+            if !rt_gl_aux_stage_mmdl2_bytes(move raw_buf, desc.crc32) {
+                return -2i32
+            }
         }
     } else if key == "demo.hud" {
         let warn_msg: str = "removed legacy config key '${key}' ignored"

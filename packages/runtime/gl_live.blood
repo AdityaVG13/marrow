@@ -2420,9 +2420,36 @@ priv fn rt_gl_aux_stage_mmdl2_bytes(move raw: Vec<u8>, expected_crc32: u32) -> b
     if !gpu.VesselTerrainPipeline.set_mmdl2_bytes_with_crc32(mut probe, raw.view_of(), expected_crc32) {
         return false
     }
+    if !gpu.VesselTerrainPipeline.has_mmdl2_pack(probe) {
+        aux.pending_mmdl2_bytes.clear()
+        aux.pending_mmdl2_crc32 = 0u32
+        return true
+    }
     aux.pending_mmdl2_bytes = move raw
     aux.pending_mmdl2_crc32 = expected_crc32
     true
+}
+
+// Clears any staged pending MMDL2 bytes and any active MMDL2 pack on `terrain_pipe`.
+priv fn rt_gl_aux_clear_mmdl2() needs { RtC } {
+    let h: u64 = RtC.mrt_slot_get(SLOT_GL_AUX)
+    if h == 0u64 {
+        return
+    }
+    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
+    defer std.hot.box_put<RtGlAux>(h, move aux)
+    aux.pending_mmdl2_bytes.clear()
+    aux.pending_mmdl2_crc32 = 0u32
+    if aux.terrain_pipe.is_some() {
+        let opt: Option<gpu.VesselTerrainPipeline> = std.mem.replace<Option<gpu.VesselTerrainPipeline>>(
+            mut aux.terrain_pipe,
+            .None,
+        )
+        if opt is .Some(tp) {
+            gpu.VesselTerrainPipeline.clear_mmdl2_pack(mut tp)
+            aux.terrain_pipe = .Some(move tp)
+        }
+    }
 }
 
 priv fn rt_gl_aux_ensure_terrain_pipe_ready(mut aux: RtGlAux) -> bool needs { gl_api.GlDispatch } {
@@ -2455,9 +2482,231 @@ priv fn rt_gl_aux_ensure_terrain_pipe_ready(mut aux: RtGlAux) -> bool needs { gl
     true
 }
 
-priv fn rt_gl_aux_terrain_pipe_active_or_init(
+priv const RT_TERRAIN_REBUILD_BUDGET: u32 = 8u32
+priv const RT_TERRAIN_COORD_CLAMP_F64: f64 = 3.4e10f64
+
+priv fn rt_floor_section_coord(v: f64) -> i32 {
+    if !std.f64.is_finite(v) {
+        return 0i32
+    }
+    let clamped: f64 = std.num.clamp<f64>(std.f64.floor(v), -RT_TERRAIN_COORD_CLAMP_F64, RT_TERRAIN_COORD_CLAMP_F64)
+    let bi: i64 = clamped.to_i64()
+    let q: i64 = bi / 16i64
+    let r: i64 = bi % 16i64
+    let s: i64 = if r < 0i64 { q - 1i64 } else { q }
+    std.num.clamp<i64>(s, std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32()
+}
+
+// Returns true when `terrain_pipe` is initialized and ready to receive raw ingest records,
+// lazily initializing it only when `gl_ready` is true and non-empty MMDL2 bytes are staged.
+priv fn rt_gl_aux_terrain_ingest_ready(gl_ready: bool) -> bool needs { gl_api.GlDispatch, RtC } {
+    let h: u64 = RtC.mrt_slot_get(SLOT_GL_AUX)
+    if h == 0u64 {
+        return false
+    }
+    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
+    defer std.hot.box_put<RtGlAux>(h, move aux)
+    if aux.terrain_pipe.is_some() {
+        let opt: Option<gpu.VesselTerrainPipeline> = std.mem.replace<Option<gpu.VesselTerrainPipeline>>(
+            mut aux.terrain_pipe,
+            .None,
+        )
+        let ok: bool = false
+        if opt is .Some(tp) {
+            if tp.initialized && aux.pending_mmdl2_bytes.len() > 0u64 {
+                rt_gl_aux_apply_pending_mmdl2(mut aux, mut tp)
+            }
+            ok = tp.initialized
+            aux.terrain_pipe = .Some(move tp)
+        }
+        return ok
+    }
+    if !gl_ready || aux.pending_mmdl2_bytes.len() == 0u64 {
+        return false
+    }
+    rt_gl_aux_ensure_terrain_pipe_ready(mut aux)
+}
+
+// Forwards a validated `ChunkIngestRecord` into `RtGlAux.terrain_pipe` in ring order.
+// Returns true when an `ING_OP_UNLOAD_COL` executed `on_chunk_unload`.
+priv fn rt_gl_aux_terrain_ingest_record(
+    buf: [u8],
+    blk_2048: [u8],
+    sky_2048: [u8],
+    biomes_64: [u32],
+    mut data_u64: [u64],
+    mut pal_u16: [u16],
+) -> bool needs { gl_api.GlDispatch, RtC } {
+    if buf.len() < ING_HDR_BYTES {
+        return false
+    }
+    let op_mode: u8 = buf[4u64]
+    if op_mode == ING_OP_UNLOAD_SEC {
+        return false
+    }
+    let h: u64 = RtC.mrt_slot_get(SLOT_GL_AUX)
+    if h == 0u64 {
+        return false
+    }
+    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
+    defer std.hot.box_put<RtGlAux>(h, move aux)
+    if aux.terrain_pipe.is_none() {
+        return false
+    }
+    let bpe: u8 = buf[5u64]
+    let flags: u16 = wire.get_u16_le(buf, 6u64)
+    let dim: i32 = wire.get_i32_le(buf, 8u64)
+    let sx: i32 = wire.get_i32_le(buf, 12u64)
+    let sy: i32 = wire.get_i32_le(buf, 16u64)
+    let sz: i32 = wire.get_i32_le(buf, 20u64)
+    let pal_len: u16 = wire.get_u16_le(buf, 24u64)
+    let long_cnt: u16 = wire.get_u16_le(buf, 26u64)
+    let immediate: bool = (flags & ING_FLAG_PLAYER_EDIT) != 0u16
+    let opt: Option<gpu.VesselTerrainPipeline> = std.mem.replace<Option<gpu.VesselTerrainPipeline>>(
+        mut aux.terrain_pipe,
+        .None,
+    )
+    let did_unload: bool = false
+    if opt is .Some(tp) {
+        if tp.initialized {
+            if op_mode == ING_OP_UNLOAD_COL {
+                if gl_api.GlDispatch.ready() {
+                    let _rem: u32 = gpu.VesselTerrainPipeline.on_chunk_unload(mut tp, dim, sx, sz)
+                    did_unload = true
+                }
+            } else if op_mode == ING_OP_LEGACY_1710 {
+                let has_msb: bool = (flags & ING_FLAG_LEGACY_MSB) != 0u16
+                let lsb_off: u64 = ING_HDR_BYTES
+                let msb_off: u64 = lsb_off + 4096u64
+                let meta_off: u64 = if has_msb { msb_off + 2048u64 } else { msb_off }
+                let empty_u8_arr: [u8; 0] = []
+                let empty_u8: [u8] = empty_u8_arr
+                let empty_u16: [u16; 0] = []
+                let add_in: [u8] = if has_msb { buf[msb_off..msb_off + 2048u64] } else { empty_u8 }
+                let _gen: u64 = gpu.VesselTerrainPipeline.ingest_section_mc17_raw(
+                    mut tp,
+                    dim,
+                    sx,
+                    sy,
+                    sz,
+                    buf[lsb_off..lsb_off + 4096u64],
+                    buf[meta_off..meta_off + 2048u64],
+                    add_in,
+                    blk_2048,
+                    sky_2048,
+                    empty_u16,
+                    immediate,
+                )
+            } else if op_mode == ING_OP_UNIFORM || op_mode == ING_OP_INDIRECT || op_mode == ING_OP_DIRECT {
+                let has_sky: bool = (flags & ING_FLAG_SKY_ARR) != 0u16
+                let has_blk: bool = (flags & ING_FLAG_BLK_ARR) != 0u16
+                let has_biomes: bool = (flags & ING_FLAG_BIOMES) != 0u16
+                let uni_sky: u8 = ((flags >> 4u16) & 0x0Fu16).to_u8()
+                let uni_blk: u8 = ((flags >> 8u16) & 0x0Fu16).to_u8()
+                let empty_u8_arr: [u8; 0] = []
+                let empty_u8: [u8] = empty_u8_arr
+                let empty_u32_arr: [u32; 0] = []
+                let empty_u32: [u32] = empty_u32_arr
+                let blk_in: [u8] = if has_blk { blk_2048 } else { empty_u8 }
+                let sky_in: [u8] = if has_sky { sky_2048 } else { empty_u8 }
+                let biome_in: [u32] = if has_biomes { biomes_64 } else { empty_u32 }
+                if op_mode == ING_OP_UNIFORM {
+                    if pal_u16.len() >= 1u64 {
+                        let empty_u64: [u64; 0] = []
+                        pal_u16[0u64] = wire.get_u16_le(buf, ING_HDR_BYTES)
+                        let _gen: u64 = gpu.VesselTerrainPipeline.ingest_section_mc21_raw(
+                            mut tp,
+                            dim,
+                            sx,
+                            sy,
+                            sz,
+                            0u8,
+                            empty_u64,
+                            1u32,
+                            pal_u16[0u64..1u64],
+                            blk_in,
+                            sky_in,
+                            uni_blk,
+                            uni_sky,
+                            biome_in,
+                            immediate,
+                        )
+                    }
+                } else if op_mode == ING_OP_INDIRECT {
+                    let pn: u64 = pal_len.to_u64()
+                    let ln: u64 = long_cnt.to_u64()
+                    if pn <= pal_u16.len() && ln <= data_u64.len() {
+                        let pi: u64 = 0u64
+                        while pi < pn {
+                            pal_u16[pi] = wire.get_u16_le(buf, ING_HDR_BYTES + (pi << 1u64))
+                            pi += 1u64
+                        }
+                        let data_off: u64 = ING_HDR_BYTES + ing_align8(pn * 2u64)
+                        let wi: u64 = 0u64
+                        while wi < ln {
+                            data_u64[wi] = wire.get_u64_le(buf, data_off + (wi << 3u64))
+                            wi += 1u64
+                        }
+                        let _gen: u64 = gpu.VesselTerrainPipeline.ingest_section_mc21_raw(
+                            mut tp,
+                            dim,
+                            sx,
+                            sy,
+                            sz,
+                            bpe,
+                            data_u64[0u64..ln],
+                            pal_len.to_u32(),
+                            pal_u16[0u64..pn],
+                            blk_in,
+                            sky_in,
+                            uni_blk,
+                            uni_sky,
+                            biome_in,
+                            immediate,
+                        )
+                    }
+                } else {
+                    let ln: u64 = long_cnt.to_u64()
+                    if ln <= data_u64.len() {
+                        let empty_u16: [u16; 0] = []
+                        let wi: u64 = 0u64
+                        while wi < ln {
+                            data_u64[wi] = wire.get_u64_le(buf, ING_HDR_BYTES + (wi << 3u64))
+                            wi += 1u64
+                        }
+                        let _gen: u64 = gpu.VesselTerrainPipeline.ingest_section_mc21_raw(
+                            mut tp,
+                            dim,
+                            sx,
+                            sy,
+                            sz,
+                            bpe,
+                            data_u64[0u64..ln],
+                            0u32,
+                            empty_u16,
+                            blk_in,
+                            sky_in,
+                            uni_blk,
+                            uni_sky,
+                            biome_in,
+                            immediate,
+                        )
+                    }
+                }
+            }
+        }
+        aux.terrain_pipe = .Some(move tp)
+    }
+    did_unload
+}
+
+priv fn rt_gl_aux_terrain_pipe_sync_and_rebuild(
     gl_ready: bool,
     allow_lazy_init: bool,
+    cam_x: f64,
+    cam_y: f64,
+    cam_z: f64,
+    max_rebuild_sections: u32,
 ) -> bool needs { gl_api.GlDispatch, RtC } {
     if !gl_ready {
         return false
@@ -2472,7 +2721,7 @@ priv fn rt_gl_aux_terrain_pipe_active_or_init(
     let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
     defer std.hot.box_put<RtGlAux>(h, move aux)
     if aux.terrain_pipe.is_none() {
-        if !allow_lazy_init {
+        if !allow_lazy_init || aux.pending_mmdl2_bytes.len() == 0u64 {
             return false
         }
         let _inited: bool = rt_gl_aux_ensure_terrain_pipe_ready(mut aux)
@@ -2485,18 +2734,56 @@ priv fn rt_gl_aux_terrain_pipe_active_or_init(
         .None,
     )
     let has_res: bool = false
+    let gl_ok: bool = gl_api.GlDispatch.ready()
     if opt is .Some(tp) {
         if tp.initialized && aux.pending_mmdl2_bytes.len() > 0u64 {
             rt_gl_aux_apply_pending_mmdl2(mut aux, mut tp)
         }
+        gpu.VesselTerrainPipeline.set_camera(
+            mut tp,
+            rt_floor_section_coord(cam_x),
+            rt_floor_section_coord(cam_y),
+            rt_floor_section_coord(cam_z),
+        )
+        if gl_ok
+            && tp.initialized
+            && max_rebuild_sections > 0u32
+            && gpu.VesselTerrainPipeline.has_mmdl2_pack(tp)
+        {
+            let _rebuilt: u32 = gpu.VesselTerrainPipeline.rebuild_and_upload_mmdl2_budgeted(
+                mut tp,
+                max_rebuild_sections,
+            )
+        }
+        has_res = rt_terrain_pipe_has_resident(tp)
+        aux.terrain_pipe = .Some(move tp)
+    }
+    has_res && gl_ok
+}
+
+priv fn rt_gl_aux_terrain_pipe_active(gl_ready: bool) -> bool needs { gl_api.GlDispatch, RtC } {
+    if !gl_ready {
+        return false
+    }
+    let h: u64 = RtC.mrt_slot_get(SLOT_GL_AUX)
+    if h == 0u64 {
+        return false
+    }
+    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
+    defer std.hot.box_put<RtGlAux>(h, move aux)
+    if aux.terrain_pipe.is_none() {
+        return false
+    }
+    let opt: Option<gpu.VesselTerrainPipeline> = std.mem.replace<Option<gpu.VesselTerrainPipeline>>(
+        mut aux.terrain_pipe,
+        .None,
+    )
+    let has_res: bool = false
+    if opt is .Some(tp) {
         has_res = rt_terrain_pipe_has_resident(tp)
         aux.terrain_pipe = .Some(move tp)
     }
     has_res && gl_api.GlDispatch.ready()
-}
-
-priv fn rt_gl_aux_terrain_pipe_active(gl_ready: bool) -> bool needs { gl_api.GlDispatch, RtC } {
-    rt_gl_aux_terrain_pipe_active_or_init(gl_ready, false)
 }
 
 priv fn rt_gl_aux_terrain_on_chunk_unload(
@@ -2504,49 +2791,53 @@ priv fn rt_gl_aux_terrain_on_chunk_unload(
     dim: i32,
     cx: i32,
     cz: i32,
-) needs { gl_api.GlDispatch, RtC } {
+) -> Option<bool> needs { gl_api.GlDispatch, RtC } {
     if !gl_ready {
-        return
+        return .None
     }
     let h: u64 = RtC.mrt_slot_get(SLOT_GL_AUX)
     if h == 0u64 {
-        return
+        return .None
     }
     let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
     defer std.hot.box_put<RtGlAux>(h, move aux)
     if aux.terrain_pipe.is_none() || !gl_api.GlDispatch.ready() {
-        return
+        return .None
     }
     let opt: Option<gpu.VesselTerrainPipeline> = std.mem.replace<Option<gpu.VesselTerrainPipeline>>(
         mut aux.terrain_pipe,
         .None,
     )
+    let active_after: Option<bool> = .None
     if opt is .Some(tp) {
         let _rem: u32 = gpu.VesselTerrainPipeline.on_chunk_unload(mut tp, dim, cx, cz)
+        active_after = .Some(rt_terrain_pipe_has_resident(tp))
         aux.terrain_pipe = .Some(move tp)
     }
+    active_after
 }
 
 priv fn rt_gl_aux_terrain_on_world_unload(
     gl_ready: bool,
     cur_dim: i32,
-) needs { gl_api.GlDispatch, RtC } {
+) -> Option<bool> needs { gl_api.GlDispatch, RtC } {
     if !gl_ready {
-        return
+        return .None
     }
     let h: u64 = RtC.mrt_slot_get(SLOT_GL_AUX)
     if h == 0u64 {
-        return
+        return .None
     }
     let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
     defer std.hot.box_put<RtGlAux>(h, move aux)
     if aux.terrain_pipe.is_none() || !gl_api.GlDispatch.ready() {
-        return
+        return .None
     }
     let opt: Option<gpu.VesselTerrainPipeline> = std.mem.replace<Option<gpu.VesselTerrainPipeline>>(
         mut aux.terrain_pipe,
         .None,
     )
+    let active_after: Option<bool> = .None
     if opt is .Some(tp) {
         let dims: Vec<i32> = Vec.new<i32>()
         dims.push(cur_dim)
@@ -2574,8 +2865,10 @@ priv fn rt_gl_aux_terrain_on_world_unload(
             let _rem: u32 = gpu.VesselTerrainPipeline.on_world_unload(mut tp, dims[di])
             di += 1u64
         }
+        active_after = .Some(rt_terrain_pipe_has_resident(tp))
         aux.terrain_pipe = .Some(move tp)
     }
+    active_after
 }
 
 priv fn rt_gl_aux_render_one_terrain_pass(
