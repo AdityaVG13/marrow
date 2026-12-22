@@ -24,6 +24,9 @@ pub const MAX_CLOT_VERIFY_BYTES: u64 = 134217728u64
 /// Maximum single raw string slice length accepted across the C ABI (`1 MiB`).
 pub const MAX_ABI_STR_BYTES: u64 = 1048576u64
 
+/// Return status from `rt_query` for a declared opcode whose provider is not yet registered.
+pub const QUERY_STATUS_UNAVAILABLE: i64 = -2i64
+
 priv const SLOT_CORE: u32 = 0u32
 priv const SLOT_UI: u32 = 1u32
 priv const SLOT_MODS: u32 = 2u32
@@ -353,34 +356,8 @@ pub struct RuntimeCore {
     pub showcase_enabled: bool
     /// Whether the opt-in built-in `laserio` mod (slot 7) is enabled.
     pub laserio_enabled: bool
-    /// Whether the LaserIO demo beam scene is emitted on `HOOK_WORLD_RENDER_INSTANCED`.
-    pub laserio_demo: bool
-    /// Active LaserIO demo screen selected via `laserio.screen`, or `.None` when closed.
-    pub laserio_screen: Option<laserio.LaserScreenKind>
     /// Optional fog tint override (`0xRRGGBBAA`) written to `wire.HF_OUT_FOG_RGBA` (`0` = off).
     pub fog_override_rgba: u32
-    /// Active 3D Ember demo scene kind (`EMBER_SCENE_*`, `0` = none).
-    pub ember_scene_kind: u8
-    /// Canonical `0xRRGGBBAA` tint for the active Ember demo scene (default `0xDC1F3AFF`).
-    pub ember_scene_color: u32
-    /// Scene-specific parameter (Relic ring speed multiplier or Ashen Burn amplifier).
-    pub ember_scene_param: f32
-    /// World X origin of the active Ember demo scene.
-    pub ember_scene_x: f64
-    /// World Y origin of the active Ember demo scene.
-    pub ember_scene_y: f64
-    /// World Z origin of the active Ember demo scene.
-    pub ember_scene_z: f64
-    /// Deterministic frame counter incremented once per rendered demo frame.
-    pub ember_scene_frame: u32
-    /// Fixed frame rate used to convert `ember_scene_frame` into seconds (default `60.0`).
-    pub ember_scene_fps: f32
-    /// Explicit pinned demo scene time in seconds (`< 0.0` auto-advances via `ember_scene_frame`).
-    pub ember_scene_t_override: f32
-    /// Lazily uploaded `16x16` RGBA8 white radial sprite texture handle (`0` if uncreated).
-    pub demo_white_tex: u32
-    /// Lazily uploaded `8x1` RGBA8 nearest-neighbor palette atlas for Ember Relic and Wisp (`0` if uncreated).
-    pub demo_palette_tex: u32
     /// Pending decoded Minecraft `ascii.png` font sheet width in texels (`0` when unset).
     pub mc_font_ascii_w: u32
     /// Pending decoded Minecraft `ascii.png` font sheet height in texels (`0` when unset).
@@ -397,12 +374,6 @@ pub struct RuntimeCore {
     pub mc_jar_path: str
     /// `true` when `.clot` VFS or vanilla JAR UI icons and sprites need lazy preloading.
     pub ui_icons_dirty: bool
-    /// Lazily uploaded 1-based `MeshRenderer` ID for the Ember Relic mesh (`0` if uncreated).
-    pub demo_relic_mesh_id: u32
-    /// Lazily uploaded 1-based `MeshRenderer` ID for the `cinder_wisp` mesh (`0` if uncreated).
-    pub demo_wisp_mesh_id: u32
-    /// Active `kit_vanilla` demo HUD overlay kind (`DEMO_HUD_*`, `0` = none).
-    pub demo_hud_kind: u8
     /// Monotonic client tick counter advanced once per `HOOK_CLIENT_TICK`.
     pub client_tick: u64
     /// `true` while `bot.BotController` owns virtual inputs (or needs one release tick).
@@ -435,16 +406,6 @@ pub struct BuiltinMods {
     pub ember_inited: bool
     /// Slot 6: Opt-in UI kit showcase mod state.
     pub showcase: showcase.ShowcaseState
-    /// Slot 7: Pre-populated LaserIO node screen demo state.
-    pub laserio_node_screen: laserio.NodeScreenState
-    /// Slot 7: Pre-populated LaserIO card screen demo state.
-    pub laserio_card_screen: laserio.CardScreenState
-    /// Slot 7: Pre-populated LaserIO filter screen demo state.
-    pub laserio_filter_screen: laserio.FilterScreenState
-    /// Slot 7: Pre-populated LaserIO card holder screen demo state.
-    pub laserio_holder_screen: laserio.HolderScreenState
-    /// Slot 7: Pre-populated LaserIO connector settings screen demo state.
-    pub laserio_conn_screen: laserio.ConnectorScreenState
 }
 
 /// Constructs an empty `wire.HostFrame`.
@@ -679,20 +640,7 @@ pub fn RuntimeCore.new() -> RuntimeCore needs { sys.SysC } {
         ember_enabled: false,
         showcase_enabled: false,
         laserio_enabled: false,
-        laserio_demo: false,
-        laserio_screen: .None,
         fog_override_rgba: 0u32,
-        ember_scene_kind: EMBER_SCENE_NONE,
-        ember_scene_color: DEMO_DEFAULT_COLOR_RGBA,
-        ember_scene_param: 1.0f32,
-        ember_scene_x: 0.0f64,
-        ember_scene_y: 0.0f64,
-        ember_scene_z: 0.0f64,
-        ember_scene_frame: 0u32,
-        ember_scene_fps: DEMO_DEFAULT_FPS,
-        ember_scene_t_override: -1.0f32,
-        demo_white_tex: 0u32,
-        demo_palette_tex: 0u32,
         mc_font_ascii_w: 0u32,
         mc_font_ascii_h: 0u32,
         mc_font_ascii_rgba: Vec.new<u8>(),
@@ -701,9 +649,6 @@ pub fn RuntimeCore.new() -> RuntimeCore needs { sys.SysC } {
         mc_font_nonlatin_rgba: Vec.new<u8>(),
         mc_jar_path: "",
         ui_icons_dirty: false,
-        demo_relic_mesh_id: 0u32,
-        demo_wisp_mesh_id: 0u32,
-        demo_hud_kind: DEMO_HUD_NONE,
         client_tick: 0u64,
         bot_driving: false,
         bot_hotbar_key: 0u32,
@@ -717,95 +662,26 @@ pub fn RuntimeCore.new() -> RuntimeCore needs { sys.SysC } {
     core
 }
 
-priv fn demo_showcase_state() -> showcase.ShowcaseState {
+priv fn default_showcase_state() -> showcase.ShowcaseState {
     let st: showcase.ShowcaseState = showcase.ShowcaseState.new()
     st.open = false
     st
 }
 
-priv fn demo_laserio_node_screen() -> laserio.NodeScreenState {
-    let st: laserio.NodeScreenState = laserio.NodeScreenState.empty()
-    st.active_face = mesh.FACE_NORTH
-    st.face_card_counts = [1u8, 2u8, 3u8, 0u8, 1u8, 2u8]
-    st.card_slots[0u64] = laserio.GuiSlotItem { item_key: laserio.ITEM_CARD_ITEM.to_u64(), amount: 1i64, is_mb: false }
-    st.card_slots[1u64] = laserio.GuiSlotItem { item_key: laserio.ITEM_CARD_ENERGY.to_u64(), amount: 1i64, is_mb: false }
-    st.card_slots[2u64] = laserio.GuiSlotItem { item_key: laserio.ITEM_CARD_FLUID.to_u64(), amount: 1i64, is_mb: false }
-    st.overclocker_slot = laserio.GuiSlotItem { item_key: laserio.ITEM_OVERCLOCKER_NODE.to_u64(), amount: 4i64, is_mb: false }
-    st.show_particles = true
-    st.holder_docked = true
-    st.holder_auto_pickup = true
-    st.holder_slots[0u64] = laserio.GuiSlotItem { item_key: laserio.ITEM_OVERCLOCKER_CARD.to_u64(), amount: 4i64, is_mb: false }
-    st.holder_slots[1u64] = laserio.GuiSlotItem { item_key: laserio.ITEM_CARD_REDSTONE.to_u64(), amount: 2i64, is_mb: false }
-    st.holder_slots[2u64] = laserio.GuiSlotItem { item_key: laserio.ITEM_FILTER_BASIC.to_u64(), amount: 1i64, is_mb: false }
-    st
-}
-
-priv fn demo_laserio_card_screen() -> laserio.CardScreenState {
-    let st: laserio.CardScreenState = laserio.CardScreenState.for_kind(laserio.GUI_CARD_ITEM)
-    st.mode = laserio.MODE_EXTRACT
-    st.channel = 9u8
-    st.overclockers = 2u8
-    st.extract_amt = 16i64
-    st.tick_speed = 10u16
-    st.filter_kind = laserio.GUI_FILTER_BASIC
-    st.filter_slot = laserio.GuiSlotItem { item_key: laserio.ITEM_FILTER_BASIC.to_u64(), amount: 1i64, is_mb: false }
-    st.oc_slot = laserio.GuiSlotItem { item_key: laserio.ITEM_OVERCLOCKER_CARD.to_u64(), amount: 2i64, is_mb: false }
-    st.from_node = true
-    st
-}
-
-priv fn demo_laserio_filter_screen() -> laserio.FilterScreenState {
-    let st: laserio.FilterScreenState = laserio.FilterScreenState.for_kind(laserio.GUI_FILTER_COUNT)
-    st.allow_list = true
-    st.from_card = true
-    st.slots[0u64] = laserio.GuiSlotItem { item_key: laserio.ITEM_LOGIC_CHIP.to_u64(), amount: 64i64, is_mb: false }
-    st.slots[1u64] = laserio.GuiSlotItem { item_key: laserio.ITEM_OVERCLOCKER_CARD.to_u64(), amount: 16i64, is_mb: false }
-    st.slots[2u64] = laserio.GuiSlotItem { item_key: laserio.ITEM_CARD_ITEM.to_u64(), amount: 8i64, is_mb: false }
-    st
-}
-
-priv fn demo_laserio_holder_screen() -> laserio.HolderScreenState {
-    let st: laserio.HolderScreenState = laserio.HolderScreenState.empty()
-    st.auto_pickup = true
-    st.slots[0u64] = laserio.GuiSlotItem { item_key: laserio.ITEM_CARD_ITEM.to_u64(), amount: 4i64, is_mb: false }
-    st.slots[1u64] = laserio.GuiSlotItem { item_key: laserio.ITEM_CARD_FLUID.to_u64(), amount: 2i64, is_mb: false }
-    st.slots[2u64] = laserio.GuiSlotItem { item_key: laserio.ITEM_CARD_ENERGY.to_u64(), amount: 2i64, is_mb: false }
-    st.slots[3u64] = laserio.GuiSlotItem { item_key: laserio.ITEM_OVERCLOCKER_CARD.to_u64(), amount: 8i64, is_mb: false }
-    st.slots[4u64] = laserio.GuiSlotItem { item_key: laserio.ITEM_FILTER_BASIC.to_u64(), amount: 4i64, is_mb: false }
-    st
-}
-
-priv fn demo_laserio_conn_screen() -> laserio.ConnectorScreenState {
-    let st: laserio.ConnectorScreenState = laserio.ConnectorScreenState.default_node()
-    st.is_connector = true
-    st.is_advanced = true
-    st.from_node = false
-    st.wrench_alpha = 64u8
-    st.local_link_count = 3u32
-    st.has_partner = true
-    st.partner_dim = "the_nether"
-    st.partner_x = -3i32
-    st.partner_y = 64i32
-    st.partner_z = 12i32
-    st
-}
-
 /// Constructs default state for all built-in first-party mods (including opt-in slots `5..7`).
 pub fn BuiltinMods.new() -> BuiltinMods {
+    let bs: bloodstream.BloodstreamState = bloodstream.BloodstreamState.new()
+    bs.active_pack = 0u32
+    bs.committed_pack = 0u32
     BuiltinMods {
-        bloodstream: bloodstream.BloodstreamState.new(),
+        bloodstream: move bs,
         vitals: vitals.VitalsState.new(),
         optic: optic.OpticState.new(),
         probe: probe.ProbeState.new(),
         siphon: siphon.SiphonState.new(16u32),
         ember: ember.EmberState.new(),
         ember_inited: false,
-        showcase: demo_showcase_state(),
-        laserio_node_screen: demo_laserio_node_screen(),
-        laserio_card_screen: demo_laserio_card_screen(),
-        laserio_filter_screen: demo_laserio_filter_screen(),
-        laserio_holder_screen: demo_laserio_holder_screen(),
-        laserio_conn_screen: demo_laserio_conn_screen(),
+        showcase: default_showcase_state(),
     }
 }
 
@@ -904,16 +780,12 @@ pub fn read_abi_bytes(ptr: u64, len: u64) -> Vec<u8> needs { sys.SysC } {
     buf
 }
 
-/// Converts a `Vec<u8>` to a UTF-8 string (replacing invalid sequences safely).
+/// Converts raw bytes to a UTF-8 string, returning `""` if empty or invalid UTF-8.
 pub fn bytes_to_str(data: [u8]) -> str {
-    if data.len() == 0u64 {
+    if data.len() == 0u64 || !std.bytes.is_valid_utf8(data) {
         return ""
     }
-    try {
-        std.text.from_utf8_slice(data)?
-    } catch {
-        std.Malformed { .. } => "",
-    }
+    std.text.from_utf8_lossy(data)
 }
 
 /// Reads a NUL-terminated UTF-8 string from a fixed C byte buffer.
@@ -1769,9 +1641,6 @@ pub fn compute_active_hooks(
     if core.agent.ready {
         mask = mask | wire.HOOK_CLIENT_TICK | wire.HOOK_FRAME_BEGIN | wire.HOOK_HUD_2D
     }
-    if (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32 && core.demo_hud_kind != DEMO_HUD_NONE {
-        mask = mask | wire.HOOK_HUD_2D
-    }
     let p_count: u64 = (core.particle_cutout.len() / gpu.PARTICLE_INSTANCE_BYTES)
         + (core.particle_alpha.len() / gpu.PARTICLE_INSTANCE_BYTES)
         + (core.particle_additive.len() / gpu.PARTICLE_INSTANCE_BYTES)
@@ -1780,8 +1649,6 @@ pub fn compute_active_hooks(
             || gpu.BeamRenderer.count(core.beams_alpha) > 0u32
             || gpu.MeshRenderer.count(core.meshes) > 0u32
             || p_count > 0u64
-            || (core.laserio_enabled && core.laserio_demo)
-            || core.ember_scene_kind != EMBER_SCENE_NONE
             || core.agent.trace_active)
     {
         mask = mask | wire.HOOK_WORLD_RENDER_INSTANCED

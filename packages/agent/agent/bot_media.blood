@@ -1023,14 +1023,18 @@ priv fn parse_record_pace(name: str) -> Option<video.PaceMode> {
     }
 }
 
-priv fn handle_record_start(
-    mut srv: AgentServer,
-    mut frame: wire.HostFrame,
+priv enum RecordStartParse {
+    Err(std.bytes.Bytes),
+    Ready(video.RecordConfig, str),
+}
+
+priv fn parse_record_start(
+    srv: AgentServer,
+    frame: wire.HostFrame,
     body: [u8],
-    now_ns: u64,
-) -> std.bytes.Bytes {
+) -> RecordStartParse {
     if !json_object_is_complete(body) {
-        return build_json_response(400u16, "{\"error\":\"bad_record\"}")
+        return .Err(build_json_response(400u16, "{\"error\":\"bad_record\"}"))
     }
     let fb_w: i32 = wire.get_i32_le(frame.bytes, wire.HF_FB_WIDTH)
     let fb_h: i32 = wire.get_i32_le(frame.bytes, wire.HF_FB_HEIGHT)
@@ -1066,9 +1070,13 @@ priv fn handle_record_start(
             .Some(v) => move v,
             .None => c.str_or("path", "")?,
         }
-        let path_raw: [u8] = out_path
-        if path_raw.len() > 0u64 && (path_raw[0u64] == '-' || !is_safe_path_str(out_path)) {
-            fail bad_json(c.offset())
+        let norm_rel: str = if out_path.len() == 0u64 {
+            ""
+        } else {
+            let .Some(nr) = normalize_capture_rel_path(srv.game_dir, out_path) else {
+                fail bad_json(c.offset())
+            }
+            move nr
         }
         let flip_y: bool = c.bool_or("flip_y", true)?
         let max_frames: u64 = c.u64_or("max_frames", 0u64)?
@@ -1096,15 +1104,33 @@ priv fn handle_record_start(
             flip_y: flip_y,
             stage: stage,
         }
-        srv.rec = video.RecordSession.start(cfg, out_path, now_ns)
-        if pace == .FixedStep {
-            srv.clock_mode = .Step
-            wire.put_u32_le(mut frame.bytes, wire.HF_CLOCK_MODE, clock_mode_code(srv.clock_mode))
-        }
-        build_json_response(200u16, video.encode_status_json(srv.rec))
+        .Ready(cfg, move norm_rel)
     } catch {
-        std.json.Bad { .. } => build_json_response(400u16, "{\"error\":\"bad_record\"}"),
+        std.json.Bad { .. } => .Err(build_json_response(400u16, "{\"error\":\"bad_record\"}")),
     }
+}
+
+priv fn commit_record_start(
+    mut srv: AgentServer,
+    mut frame: wire.HostFrame,
+    cfg: video.RecordConfig,
+    norm_rel: str,
+    now_ns: u64,
+) -> std.bytes.Bytes {
+    // Store the confined relative path under `.marrow/captures/` so runtime's
+    // `mvid_resolve_path(core.game_dir, out_rel)` resolves cleanly without doubling
+    // a relative `game_dir`.
+    let stored_path: str = if norm_rel.len() == 0u64 {
+        ""
+    } else {
+        join_path(".marrow/captures", norm_rel)
+    }
+    srv.rec = video.RecordSession.start(cfg, stored_path, now_ns)
+    if cfg.pace == .FixedStep {
+        srv.clock_mode = .Step
+        wire.put_u32_le(mut frame.bytes, wire.HF_CLOCK_MODE, clock_mode_code(srv.clock_mode))
+    }
+    build_json_response(200u16, video.encode_status_json(srv.rec))
 }
 
 priv fn handle_record_stop(mut srv: AgentServer, mut frame: wire.HostFrame) -> std.bytes.Bytes {

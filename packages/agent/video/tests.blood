@@ -644,7 +644,11 @@ test "build ffmpeg argv for libx264 nvenc videotoolbox webm and leading dash rej
     assert t_has_flag_pair(sw_v, "-crf", "18")
     assert t_has_flag_pair(sw_v, "-pix_fmt", "yuv420p")
     assert t_has_flag_pair(sw_v, "-movflags", "+faststart")
-    assert sw[sw.len() - 1u64] == "out/demo.mp4"
+    assert t_has_flag(sw_v, "-an")
+    assert t_has_flag_pair(sw_v, "-protocol_whitelist", "pipe")
+    assert t_has_flag_pair(sw_v, "-protocol_whitelist", "file")
+    assert sw[sw.len() - 2u64] == "--"
+    assert sw[sw.len() - 1u64] == "file:out/demo.mp4"
 
     // NVENC (takes precedence if both hw flags are true) with flip_y = false.
     let nv_cfg: RecordConfig = cfg
@@ -657,7 +661,8 @@ test "build ffmpeg argv for libx264 nvenc videotoolbox webm and leading dash rej
     assert t_has_flag_pair(nv_v, "-cq", "22")
     assert t_has_flag_pair(nv_v, "-pix_fmt", "yuv420p")
     assert t_has_flag_pair(nv_v, "-movflags", "+faststart")
-    assert nv[nv.len() - 1u64] == "C:\\captures\\clip.mp4"
+    assert nv[nv.len() - 2u64] == "--"
+    assert nv[nv.len() - 1u64] == "file:C:\\captures\\clip.mp4"
 
     // VideoToolbox.
     let vt: Vec<str> = build_ffmpeg_argv(cfg, "demo.mp4", false, true)
@@ -783,6 +788,8 @@ test "rle run length boundaries and extra session and ffmpeg edge cases" {
     let pa: Vec<str> = build_ffmpeg_argv(png_cfg, "frames/f_%06d.png", false, false)
     assert t_has_flag_pair(pa.view_of(), "-c:v", "png")
     assert t_has_flag_pair(pa.view_of(), "-pix_fmt", "rgba")
+    assert pa[pa.len() - 2u64] == "--"
+    assert pa[pa.len() - 1u64] == "file:frames/f_%06d.png"
     assert !is_safe_out_path(std.text.from_utf8_lossy([0x61u8, 0x00u8, 0x62u8]))
 
     // patch_mvid_frame_count rejects truncated slice.
@@ -819,7 +826,11 @@ priv fn zero_alloc_mvid_header_and_pts_kernel(mut hdr_buf: [u8]) -> u64 {
     }
     let pts: u64 = frame_pts_us(120u64, 60u32)
     let sat: u64 = frame_pts_us(std.u64.MAX, 1u32)
-    let safe_flag: u64 = if is_safe_out_path("clip.mvid") && !is_safe_out_path("-bad.mvid") { 1u64 } else { 0u64 }
+    let safe_flag: u64 = if is_safe_out_path("clip.mvid")
+        && !is_safe_out_path("-bad.mvid")
+        && !is_safe_out_path("http://evil/x.mp4")
+        && !is_safe_input_path("CON.wav")
+    { 1u64 } else { 0u64 }
     ok + (if pts == 2_000_000u64 { 10u64 } else { 0u64 }) + (if sat == std.u64.MAX { 100u64 } else { 0u64 }) + safe_flag
 }
 
@@ -954,4 +965,125 @@ test "mvid hardening regressions overflow zero dim reserved trailing and pts sat
     wire.put_u32_le(mut zero_hdr.view_of_mut(), 20u64, MVID_FLAG_NONE)
     wire.put_u32_le(mut zero_hdr.view_of_mut(), 24u64, 0u32)
     assert t_stream_err(zero_hdr.view_of(), 16u64, 16u32) == .None
+}
+
+test "ffmpeg security rejects URL schemes traversal devices option injection and supports optional audio" {
+    let bad: [str; 48] = [
+        "",
+        "   ",
+        "-",
+        "-y",
+        "-evil.mp4",
+        "--filter_complex",
+        "..",
+        "../evil.mp4",
+        "..\\evil.mp4",
+        "a/../../evil.mp4",
+        "a\\..\\evil.mp4",
+        "C:\\tmp\\..\\evil.mp4",
+        "/tmp/../evil.mp4",
+        "./out.mp4",
+        "a/./out.mp4",
+        "a//b.mp4",
+        "a\\\\b.mp4",
+        "out/",
+        "out\\",
+        "/",
+        "C:/",
+        "C:\\",
+        ".",
+        "\\root.mp4",
+        "\\\\server\\share\\x.mp4",
+        "//server/share/x.mp4",
+        "\\\\?\\C:\\x.mp4",
+        "\\\\.\\NUL",
+        "http://evil/x.mp4",
+        "HTTP://evil/x.mp4",
+        "https://evil/x.mp4",
+        "tcp://127.0.0.1:9000/x.mp4",
+        "udp://127.0.0.1:9000/x.mp4",
+        "ftp://evil/x.mp4",
+        "rtmp://evil/live",
+        "rtsp://evil/live",
+        "pipe:0",
+        "pipe:1",
+        "concat:a.mp4|b.mp4",
+        "tee:a.mp4",
+        "file:///etc/passwd",
+        "file:out.mp4",
+        "C:rel.mp4",
+        "out.mp4:ads",
+        "CON.mp4",
+        "nul",
+        "COM1.wav",
+        "LPT9.webm",
+    ]
+    let cfg: RecordConfig = RecordConfig.default(640u32, 360u32)
+    for p in bad {
+        assert !is_safe_out_path(p)
+        assert !is_safe_input_path(p)
+        assert build_ffmpeg_argv(cfg, p, false, false).is_empty()
+        if p.len() > 0u64 {
+            assert build_ffmpeg_argv_with_audio(cfg, "out/ok.mp4", p, false, false).is_empty()
+        }
+    }
+    assert !is_safe_out_path("PRN.mp4")
+    assert !is_safe_out_path("AUX")
+    assert !is_safe_out_path("aux .mp4")
+    assert !is_safe_out_path("CONIN$.mp4")
+    assert !is_safe_out_path("CONOUT$.mp4")
+    assert !is_safe_out_path("CLOCK$.mp4")
+    assert !is_safe_out_path("out.mp4.")
+    assert !is_safe_out_path("out.mp4 ")
+    assert !is_safe_out_path("a|b.mp4")
+    assert !is_safe_out_path("a*b.mp4")
+    assert !is_safe_out_path("a?b.mp4")
+    assert !is_safe_out_path("a<b.mp4")
+    assert !is_safe_out_path("a\tb.mp4")
+    assert !is_safe_out_path("a\u{00}b.mp4")
+    assert !is_safe_out_path("a\u{7f}b.mp4")
+
+    // Valid local paths (relative, POSIX, Windows drive, non-reserved names).
+    assert is_safe_out_path("out/demo.mp4")
+    assert is_safe_out_path("/tmp/demo.webm")
+    assert is_safe_out_path("C:\\captures\\demo.mp4")
+    assert is_safe_out_path("C:/captures/demo.mp4")
+    assert is_safe_out_path("frames/f_%06d.png")
+    assert is_safe_out_path("console.mp4")
+    assert is_safe_input_path("com10.wav")
+    assert is_safe_input_path("C:\\tmp\\wave_out.wav")
+
+    // Optional audio muxing: empty audio emits -an; WAV audio emits file: input, protocol_whitelist file, and codec.
+    let webm_cfg: RecordConfig = cfg
+    webm_cfg.codec = RecordCodec.WebmVp9
+    let wb_no_a: Vec<str> = build_ffmpeg_argv_with_audio(webm_cfg, "out/demo.webm", "", false, false)
+    assert t_has_flag(wb_no_a.view_of(), "-an")
+    assert !t_has_flag(wb_no_a.view_of(), "-c:a")
+
+    let wb_a: Vec<str> = build_ffmpeg_argv_with_audio(webm_cfg, "out/demo.webm", "C:\\tmp\\game.wav", false, false)
+    let wb_av: [str] = wb_a.view_of()
+    assert wb_a.len() > 0u64
+    assert !t_has_flag(wb_av, "-an")
+    assert t_has_flag_pair(wb_av, "-i", "file:C:\\tmp\\game.wav")
+    assert t_has_flag_pair(wb_av, "-c:a", "libopus")
+    assert t_has_flag_pair(wb_av, "-b:a", "96k")
+    assert t_has_flag(wb_av, "-shortest")
+    assert wb_a[wb_a.len() - 2u64] == "--"
+    assert wb_a[wb_a.len() - 1u64] == "file:out/demo.webm"
+
+    let mp4_a: Vec<str> = build_ffmpeg_argv_with_audio(cfg, "out/demo.mp4", "audio/game.wav", false, false)
+    let mp4_av: [str] = mp4_a.view_of()
+    assert mp4_a.len() > 0u64
+    assert !t_has_flag(mp4_av, "-an")
+    assert t_has_flag_pair(mp4_av, "-i", "file:audio/game.wav")
+    assert t_has_flag_pair(mp4_av, "-c:a", "aac")
+    assert t_has_flag_pair(mp4_av, "-b:a", "128k")
+    assert t_has_flag(mp4_av, "-shortest")
+    assert mp4_a[mp4_a.len() - 2u64] == "--"
+    assert mp4_a[mp4_a.len() - 1u64] == "file:out/demo.mp4"
+
+    // PngSeq cannot mux audio.
+    let png_cfg: RecordConfig = cfg
+    png_cfg.codec = RecordCodec.PngSeq
+    assert build_ffmpeg_argv_with_audio(png_cfg, "frames/f_%06d.png", "audio/game.wav", false, false).is_empty()
 }

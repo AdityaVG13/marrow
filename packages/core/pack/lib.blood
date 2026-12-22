@@ -513,8 +513,10 @@ pub fn ClotBuilder.set_hook_table(mut b: ClotBuilder, hook_idx: u64, mods: [u16]
 /// Replaces extension section `slot` (`10..=15`, `SECT_CONTENT_DEFS..=SECT_WORLDGEN_DIMS`)
 /// with a copy of `data` and its directory `elem_count`.
 ///
-/// Passing an empty `data` slice clears the slot. Out-of-range slots (`< 10` or `>= 16`)
-/// are ignored so dedicated sections `0..9` retain their canonical builders.
+/// Passing an empty `data` slice clears the slot. When `data` is non-empty, `elem_count`
+/// must be non-zero for `verify_header` and `verify_header_only` to accept the finished
+/// image. Out-of-range slots (`< 10` or `>= 16`) are ignored so dedicated sections `0..9`
+/// retain their canonical builders.
 pub fn ClotBuilder.set_section_bytes(mut b: ClotBuilder, slot: u64, elem_count: u32, data: [u8]) {
     if slot < SECT_CONTENT_DEFS || slot >= MAX_SECTIONS {
         return
@@ -732,11 +734,11 @@ pub fn ClotBuilder.finish(move b: ClotBuilder) -> Vec<u8> {
     write_aligned_section(mut out, mut dir, SECT_HOOK_TABLES, hook_elems, hook_buf.view_of())
     write_aligned_section(mut out, mut dir, SECT_CAP_BITMAP, mod_n.to_u32(), cap_buf.view_of())
     write_aligned_section(mut out, mut dir, SECT_ASSET_VFS, asset_n.to_u32(), asset_buf.view_of())
-    write_aligned_section(mut out, mut dir, SECT_BIN_TABLES, b.bin_tables.len().to_u32(), b.bin_tables.view_of())
+    write_aligned_section(mut out, mut dir, SECT_BIN_TABLES, saturating_u32(b.bin_tables.len()), b.bin_tables.view_of())
     write_aligned_section(mut out, mut dir, SECT_CLASS_PATCHES, patch_n.to_u32(), patch_buf.view_of())
     write_aligned_section(mut out, mut dir, SECT_TEX_ATLAS, tex_n.to_u32(), tex_buf.view_of())
     write_aligned_section(mut out, mut dir, SECT_SHADER_CACHE, shader_n.to_u32(), shader_buf.view_of())
-    write_aligned_section(mut out, mut dir, SECT_DATA_ARENA, b.arena.len().to_u32(), b.arena.view_of())
+    write_aligned_section(mut out, mut dir, SECT_DATA_ARENA, saturating_u32(b.arena.len()), b.arena.view_of())
 
     let sect_count: u32 = CANONICAL_SECTIONS
     i = 0u64
@@ -781,12 +783,41 @@ pub fn ClotBuilder.finish(move b: ClotBuilder) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
+priv fn saturating_u32(n: u64) -> u32 {
+    if n > 4294967295u64 {
+        4294967295u32
+    } else {
+        n.to_u32()
+    }
+}
+
+priv fn align_up_64(n: u64) -> u64 {
+    let rem = n & ALIGN_MASK
+    if rem == 0u64 {
+        n
+    } else {
+        n + (ALIGN_BYTES - rem)
+    }
+}
+
 priv fn dir_entry_layout_ok(
     sect_idx: u64,
+    off: u64,
     elem_count: u32,
     byte_len: u64,
-    header_mod_count: u32
+    header_mod_count: u32,
+    total: u64
 ) -> bool {
+    if (off & ALIGN_MASK) != 0u64 {
+        return false
+    }
+    if byte_len == 0u64 {
+        if elem_count != 0u32 || (off != 0u64 && (off < HEADER_AND_DIR_BYTES || off > total)) {
+            return false
+        }
+    } else if off < HEADER_AND_DIR_BYTES || off > total || byte_len > total - off || elem_count == 0u32 {
+        return false
+    }
     let n = elem_count.to_u64()
     if sect_idx == SECT_MOD_TABLE {
         elem_count == header_mod_count && n * MOD_ENTRY_BYTES == byte_len
@@ -806,6 +837,8 @@ priv fn dir_entry_layout_ok(
         elem_count == header_mod_count && n * 8u64 == byte_len
     } else if sect_idx == SECT_ASSET_VFS {
         n * ASSET_STRIDE_BYTES == byte_len
+    } else if sect_idx == SECT_BIN_TABLES {
+        byte_len == 0u64 || elem_count > 0u32
     } else if sect_idx == SECT_CLASS_PATCHES {
         n * PATCH_STRIDE_BYTES == byte_len
     } else if sect_idx == SECT_TEX_ATLAS {
@@ -813,41 +846,51 @@ priv fn dir_entry_layout_ok(
     } else if sect_idx == SECT_SHADER_CACHE {
         n * SHADER_STRIDE_BYTES == byte_len
     } else if sect_idx == SECT_DATA_ARENA {
-        (byte_len & ALIGN_MASK) == 0u64
+        (byte_len & ALIGN_MASK) == 0u64 && (byte_len == 0u64 || elem_count > 0u32)
+    } else if sect_idx == SECT_CONTENT_DEFS
+        || sect_idx == SECT_RECIPE_GRAPH
+        || sect_idx == SECT_MODELS_PACK
+        || sect_idx == SECT_LOCALIZATION
+        || sect_idx == SECT_ENTITIES_COMBAT
+        || sect_idx == SECT_WORLDGEN_DIMS
+    {
+        if byte_len == 0u64 {
+            elem_count == 0u32
+        } else {
+            elem_count > 0u32
+        }
     } else {
-        true
+        false
     }
 }
 
-/// Validates the `.clot` header magic, version, total size alignment, and directory bounds.
-///
-/// Rejects overlapping non-empty sections, non-zero reserved slots, mismatched `mod_count`,
-/// and fixed-stride or alignment mismatches inside the 320-byte header before checking
-/// `total > raw.len()`. Does not verify the BLAKE3-256 digest; call `verify_digest` for full
-/// integrity validation.
-pub fn verify_header(raw: [u8]) -> Result<(), ClotError> {
-    if raw.len() < 8u64 {
+priv fn verify_header_with_len(hdr: [u8], file_len: u64) -> Result<(), ClotError> {
+    if hdr.len() < 8u64 {
         return .Err(.Truncated)
     }
-    if !std.bytes.eq(raw[0u64..8u64], CLOT_MAGIC) {
+    if !std.bytes.eq(hdr[0u64..8u64], CLOT_MAGIC) {
         return .Err(.BadMagic)
     }
-    if raw.len() < 12u64 {
+    if hdr.len() < 12u64 {
         return .Err(.Truncated)
     }
-    let ver = std.bytes.load_u32_le(raw, 8u64)
+    let ver = std.bytes.load_u32_le(hdr, 8u64)
     if ver != CLOT_FORMAT_VERSION {
         return .Err(.BadVersion)
     }
-    if raw.len() < HEADER_AND_DIR_BYTES {
+    if hdr.len() < HEADER_AND_DIR_BYTES {
         return .Err(.Truncated)
     }
-    let total = std.bytes.load_u64_le(raw, 16u64)
+    let flags = std.bytes.load_u32_le(hdr, 12u64)
+    if flags != CLOT_FLAGS_LE_ALIGN64 {
+        return .Err(.BadVersion)
+    }
+    let total = std.bytes.load_u64_le(hdr, 16u64)
     if total < HEADER_AND_DIR_BYTES || (total & ALIGN_MASK) != 0u64 {
         return .Err(.Truncated)
     }
-    let header_mod_count = std.bytes.load_u32_le(raw, 24u64)
-    let sect_count = std.bytes.load_u32_le(raw, 28u64).to_u64()
+    let header_mod_count = std.bytes.load_u32_le(hdr, 24u64)
+    let sect_count = std.bytes.load_u32_le(hdr, 28u64).to_u64()
     if sect_count < MIN_SECTIONS || sect_count > MAX_SECTIONS {
         return .Err(.SectionOutOfBounds)
     }
@@ -856,42 +899,159 @@ pub fn verify_header(raw: [u8]) -> Result<(), ClotError> {
     let i: u64 = 0u64
     while i < MAX_SECTIONS {
         let base = HEADER_BYTES + i * DIR_ENTRY_BYTES
-        let off_g = std.bytes.load_u32_le(raw, base)
-        let elem_count = std.bytes.load_u32_le(raw, base + 4u64)
-        let byte_len = std.bytes.load_u64_le(raw, base + 8u64)
+        let off_g = std.bytes.load_u32_le(hdr, base)
+        let elem_count = std.bytes.load_u32_le(hdr, base + 4u64)
+        let byte_len = std.bytes.load_u64_le(hdr, base + 8u64)
         if i >= sect_count {
             if off_g != 0u32 || elem_count != 0u32 || byte_len != 0u64 {
                 return .Err(.SectionOutOfBounds)
             }
         } else {
             let off = off_g.to_u64() << ALIGN_SHIFT
+            if !dir_entry_layout_ok(i, off, elem_count, byte_len, header_mod_count, total) {
+                return .Err(.SectionOutOfBounds)
+            }
             if byte_len > 0u64 {
-                if off < HEADER_AND_DIR_BYTES || off > total || byte_len > total - off {
+                let padded_end = align_up_64(off + byte_len)
+                if padded_end > total {
                     return .Err(.SectionOutOfBounds)
                 }
-                let end = off + byte_len
                 let j: u64 = 0u64
                 while j < i {
-                    if ends[j] > 0u64 && off < ends[j] && starts[j] < end {
+                    if ends[j] > 0u64 && off < ends[j] && starts[j] < padded_end {
                         return .Err(.SectionOutOfBounds)
                     }
                     j += 1u64
                 }
                 starts[i] = off
-                ends[i] = end
-            } else if elem_count != 0u32 || (off != 0u64 && (off < HEADER_AND_DIR_BYTES || off > total)) {
-                return .Err(.SectionOutOfBounds)
-            }
-            if !dir_entry_layout_ok(i, elem_count, byte_len, header_mod_count) {
-                return .Err(.SectionOutOfBounds)
+                ends[i] = padded_end
             }
         }
         i += 1u64
     }
-    if total > raw.len() {
+    if total > file_len {
         return .Err(.Truncated)
     }
     .Ok(())
+}
+
+/// Validates the `.clot` header magic, version, flags, total size alignment, and directory bounds.
+///
+/// Rejects overlapping non-empty sections, non-zero reserved slots, mismatched `mod_count`,
+/// zero `elem_count` on non-empty sections, and fixed-stride or alignment mismatches across
+/// all 16 directory slots inside the 320-byte header before checking `total > raw.len()`.
+/// Does not verify the BLAKE3-256 digest; call `verify_digest` or `DigestStream` for full
+/// integrity validation.
+pub fn verify_header(raw: [u8]) -> Result<(), ClotError> {
+    verify_header_with_len(raw, raw.len())
+}
+
+/// Validates the 320-byte `.clot` header and directory against `file_len` without loading
+/// the full image into memory.
+///
+/// Checks `CLOTIMG1` magic, format version, flags (`CLOT_FLAGS_LE_ALIGN64`), 64-byte-aligned
+/// `total_bytes` (`320 <= total_bytes <= file_len`), `section_count` in `10..=16`, zeroed
+/// reserved slots, per-slot layout and non-zero `elem_count` rules across all 16 slots
+/// `0..=15`, and 64-byte-aligned non-overlapping bounds. Does not verify the BLAKE3-256
+/// digest; follow with `DigestStream` to stream-verify the image payload.
+pub fn verify_header_only(hdr_320: [u8], file_len: u64) -> bool {
+    verify_header_with_len(hdr_320, file_len).is_ok()
+}
+
+/// Incremental BLAKE3-256 verifier for a `.clot` image of arbitrary size.
+///
+/// `DigestStream.new` hashes `hdr_320[0..32]` (header prefix before the digest field) and
+/// `hdr_320[64..320]` (16-slot section directory), capturing `hdr_320[32..64]` as the
+/// expected digest. Stream the remaining payload bytes `image[320..total_bytes]` in any
+/// chunk size via `DigestStream.update` (zero heap allocations), then call
+/// `DigestStream.finish`.
+pub struct DigestStream {
+    priv hasher: std.hash.Blake3
+    priv expected: [u8; 32]
+    priv expected_body: u64
+    priv fed: u64
+    priv valid: bool
+}
+
+/// Creates a `DigestStream` initialized from the 320-byte `.clot` header and directory.
+///
+/// If `hdr_320` is shorter than 320 bytes or fails header validation (magic, version, flags,
+/// aligned `total_bytes`, or directory layout), the stream is marked invalid so
+/// `DigestStream.finish` returns `false`.
+pub fn DigestStream.new(hdr_320: [u8]) -> DigestStream {
+    let zero: [u8; 32] = [0u8; 32]
+    if hdr_320.len() < HEADER_AND_DIR_BYTES {
+        return DigestStream {
+            hasher: std.hash.Blake3.new(),
+            expected: zero,
+            expected_body: 0u64,
+            fed: 0u64,
+            valid: false,
+        }
+    }
+    let total = std.bytes.load_u64_le(hdr_320, 16u64)
+    if verify_header_with_len(hdr_320, total).is_err() {
+        return DigestStream {
+            hasher: std.hash.Blake3.new(),
+            expected: zero,
+            expected_body: 0u64,
+            fed: 0u64,
+            valid: false,
+        }
+    }
+    let expected: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < DIGEST_LEN {
+        expected[i] = hdr_320[DIGEST_OFF + i]
+        i += 1u64
+    }
+    let hasher = std.hash.Blake3.new()
+    hasher.update(hdr_320[0u64..DIGEST_OFF])
+    hasher.update(hdr_320[HEADER_BYTES..HEADER_AND_DIR_BYTES])
+    DigestStream {
+        hasher: hasher,
+        expected: expected,
+        expected_body: total - HEADER_AND_DIR_BYTES,
+        fed: 0u64,
+        valid: true,
+    }
+}
+
+/// Feeds the next contiguous chunk of `.clot` payload bytes (`image[320..total_bytes]`) into `s`.
+///
+/// Empty chunks are ignored. Supplying more than `total_bytes - 320` payload bytes in total
+/// marks `s` invalid so `DigestStream.finish` returns `false`. Performs zero heap allocations.
+pub fn DigestStream.update(mut s: DigestStream, chunk: [u8]) {
+    if !s.valid {
+        return
+    }
+    let n = chunk.len()
+    if n == 0u64 {
+        return
+    }
+    let rem = s.expected_body - s.fed
+    if n > rem {
+        s.valid = false
+        return
+    }
+    s.hasher.update(chunk)
+    s.fed += n
+}
+
+/// Finalizes `s` and returns `true` when the header was valid, exactly `total_bytes - 320`
+/// payload bytes were fed, and the BLAKE3-256 digest matches `hdr_320[32..64]`.
+pub fn DigestStream.finish(s: DigestStream) -> bool {
+    if !s.valid || s.fed != s.expected_body {
+        return false
+    }
+    let digest: [u8; 32] = std.hash.Blake3.finish(s.hasher)
+    let diff: u8 = 0u8
+    let i: u64 = 0u64
+    while i < DIGEST_LEN {
+        diff = diff | (digest[i] ^ s.expected[i])
+        i += 1u64
+    }
+    diff == 0u8
 }
 
 /// Validates the header and directory, then verifies the BLAKE3-256 digest stored at `0x20..0x3F`.
@@ -903,14 +1063,9 @@ pub fn verify_digest(raw: [u8]) -> Result<(), ClotError> {
         },
     }
     let total = std.bytes.load_u64_le(raw, 16u64)
-    let digest: [u8; 32] = compute_digest(raw, total)
-    let diff: u8 = 0u8
-    let i: u64 = 0u64
-    while i < DIGEST_LEN {
-        diff = diff | (digest[i] ^ raw[DIGEST_OFF + i])
-        i += 1u64
-    }
-    if diff != 0u8 {
+    let stream = DigestStream.new(raw[0u64..HEADER_AND_DIR_BYTES])
+    DigestStream.update(mut stream, raw[HEADER_AND_DIR_BYTES..total])
+    if !DigestStream.finish(stream) {
         return .Err(.DigestMismatch)
     }
     .Ok(())
@@ -1562,9 +1717,18 @@ test "clot digest matches one-shot blake3 and detects bit flips" {
     assert verify_digest(img) is .Err(e2) && e2 == ClotError.DigestMismatch
     img[32u64] = img[32u64] ^ 128u8
 
-    // Flip a byte in header flags (covered by header[0..32]).
+    // Flip a byte in header flags (offset 12): rejected by header validation.
     img[12u64] = img[12u64] ^ 1u8
+    assert verify_header(img) is .Err(ef) && ef == ClotError.BadVersion
+    assert verify_digest(img) is .Err(ef2) && ef2 == ClotError.BadVersion
+    assert !verify_header_only(img.view_of()[0u64..HEADER_AND_DIR_BYTES], img.len())
+    img[12u64] = img[12u64] ^ 1u8
+
+    // Flip section_count (10 -> 11, covered by header[0..32]) with zeroed slot 10.
+    img[28u64] = 11u8
+    assert verify_header(img).is_ok()
     assert verify_digest(img) is .Err(e3) && e3 == ClotError.DigestMismatch
+    img[28u64] = 10u8
 }
 
 test "clot header errors and corrupt input bounds safety" {
@@ -2141,8 +2305,10 @@ test "clot verify_header checks mod_count and fixed-stride section layouts" {
     patch_u64_le(mut raw.view_of_mut(), 16u64, 1024u64)
     patch_u32_le(mut raw.view_of_mut(), 28u64, 16u32)
 
-    // Non-empty extension section with elem_count = 0 (header-only table) is valid.
+    // Non-empty extension section with elem_count = 0 is rejected consistently.
     patch_dir_slot(mut raw.view_of_mut(), SECT_CONTENT_DEFS, 5u32, 0u32, 32u64)
+    assert verify_header(raw) is .Err(ee0) && ee0 == ClotError.SectionOutOfBounds
+    patch_dir_slot(mut raw.view_of_mut(), SECT_CONTENT_DEFS, 5u32, 1u32, 32u64)
     assert verify_header(raw).is_ok()
     patch_dir_slot(mut raw.view_of_mut(), SECT_CONTENT_DEFS, 0u32, 0u32, 0u64)
 
@@ -2494,4 +2660,354 @@ test "clot all 16 slots zero padding empty 0-asset pack and single-bit flips" {
         std.hash.xxh64("marrow:data/one.bin", 0u64),
     )
     assert acc >= 31u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_digest_stream_update_probe(mut s: DigestStream, chunk: [u8]) {
+    DigestStream.update(mut s, chunk)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_digest_stream_probe(raw: [u8], chunk_size: u64) -> bool {
+    if raw.len() < HEADER_AND_DIR_BYTES || chunk_size == 0u64 {
+        return false
+    }
+    let hdr = raw[0u64..HEADER_AND_DIR_BYTES]
+    if !verify_header_only(hdr, raw.len()) {
+        return false
+    }
+    let total = total_bytes(hdr)
+    let stream = DigestStream.new(hdr)
+    let off: u64 = HEADER_AND_DIR_BYTES
+    while off < total {
+        let rem = total - off
+        let step = if rem < chunk_size { rem } else { chunk_size }
+        zero_alloc_digest_stream_update_probe(mut stream, raw[off..off + step])
+        off += step
+    }
+    DigestStream.finish(stream)
+}
+
+priv fn stream_verify_fixed(raw: [u8], chunk_size: u64) -> bool {
+    if raw.len() < HEADER_AND_DIR_BYTES || chunk_size == 0u64 {
+        return false
+    }
+    let hdr = raw[0u64..HEADER_AND_DIR_BYTES]
+    let stream = DigestStream.new(hdr)
+    let total = total_bytes(hdr)
+    let limit = raw.len()
+    let end = if total >= HEADER_AND_DIR_BYTES && total < limit { total } else { limit }
+    let off: u64 = HEADER_AND_DIR_BYTES
+    while off < end {
+        let rem = end - off
+        let step = if rem < chunk_size { rem } else { chunk_size }
+        DigestStream.update(mut stream, raw[off..off + step])
+        off += step
+    }
+    DigestStream.finish(stream)
+}
+
+test "clot dir_entry_layout_ok and verify_header validate extension slots 10 to 15" {
+    let ext_slots: [u64; 6] = [
+        SECT_CONTENT_DEFS,
+        SECT_RECIPE_GRAPH,
+        SECT_MODELS_PACK,
+        SECT_LOCALIZATION,
+        SECT_ENTITIES_COMBAT,
+        SECT_WORLDGEN_DIMS,
+    ]
+    let total: u64 = 1024u64
+    let bad_offs: [u64; 5] = [1u64, 63u64, 321u64, 352u64, 383u64]
+    let hdr_offs: [u64; 5] = [0u64, 64u64, 128u64, 192u64, 256u64]
+
+    // Out-of-range slot indices are rejected unconditionally (no permissive else).
+    let bad_slots: [u64; 4] = [16u64, 17u64, 64u64, U64_MAX]
+    for bs in bad_slots {
+        assert !dir_entry_layout_ok(bs, 0u64, 0u32, 0u64, 0u32, total)
+        assert !dir_entry_layout_ok(bs, 320u64, 1u32, 64u64, 0u32, total)
+    }
+
+    // Direct slot checks for SECT_BIN_TABLES (5) and SECT_DATA_ARENA (9).
+    assert !dir_entry_layout_ok(SECT_BIN_TABLES, 320u64, 0u32, 16u64, 0u32, total)
+    assert !dir_entry_layout_ok(SECT_BIN_TABLES, 320u64, 1u32, 0u64, 0u32, total)
+    assert dir_entry_layout_ok(SECT_BIN_TABLES, 320u64, 1u32, 16u64, 0u32, total)
+    assert !dir_entry_layout_ok(SECT_DATA_ARENA, 320u64, 0u32, 64u64, 0u32, total)
+    assert !dir_entry_layout_ok(SECT_DATA_ARENA, 320u64, 1u32, 63u64, 0u32, total)
+    assert dir_entry_layout_ok(SECT_DATA_ARENA, 320u64, 64u32, 64u64, 0u32, total)
+
+    let raw = Vec.filled<u8>(total, 0u8)
+    let base_hdr = ClotBuilder.new().finish()
+    let i: u64 = 0u64
+    while i < HEADER_AND_DIR_BYTES {
+        raw[i] = base_hdr[i]
+        i += 1u64
+    }
+    patch_u64_le(mut raw.view_of_mut(), 16u64, total)
+    patch_u32_le(mut raw.view_of_mut(), 28u64, 16u32)
+
+    let si: u64 = 0u64
+    while si < 6u64 {
+        let slot = ext_slots[si]
+
+        // Misaligned offsets rejected for both empty and non-empty entries.
+        for bo in bad_offs {
+            assert !dir_entry_layout_ok(slot, bo, 0u32, 0u64, 0u32, total)
+            assert !dir_entry_layout_ok(slot, bo, 1u32, 16u64, 0u32, total)
+        }
+        // Offsets inside header/directory rejected when non-empty.
+        for ho in hdr_offs {
+            assert !dir_entry_layout_ok(slot, ho, 1u32, 16u64, 0u32, total)
+        }
+        // Overflow and out-of-bounds lengths rejected.
+        assert !dir_entry_layout_ok(slot, 320u64, 1u32, total - 319u64, 0u32, total)
+        assert !dir_entry_layout_ok(slot, 320u64, 1u32, U64_MAX, 0u32, total)
+        assert !dir_entry_layout_ok(slot, 320u64, 1u32, U64_MAX - 319u64, 0u32, total)
+        assert !dir_entry_layout_ok(slot, total, 1u32, 1u64, 0u32, total)
+        assert !dir_entry_layout_ok(slot, total + 64u64, 1u32, 1u64, 0u32, total)
+        assert !dir_entry_layout_ok(slot, total + 64u64, 0u32, 0u64, 0u32, total)
+
+        // Zero elem_count with non-zero byte_len and vice versa rejected.
+        assert !dir_entry_layout_ok(slot, 320u64, 0u32, 16u64, 0u32, total)
+        assert !dir_entry_layout_ok(slot, 320u64, 1u32, 0u64, 0u32, total)
+        assert !dir_entry_layout_ok(slot, 0u64, 1u32, 0u64, 0u32, total)
+
+        // Valid empty and non-empty aligned entries accepted.
+        assert dir_entry_layout_ok(slot, 0u64, 0u32, 0u64, 0u32, total)
+        assert dir_entry_layout_ok(slot, 320u64, 1u32, 1u64, 0u32, total)
+        assert dir_entry_layout_ok(slot, 320u64, 7u32, 65u64, 0u32, total)
+        assert dir_entry_layout_ok(slot, 320u64, 1u32, total - 320u64, 0u32, total)
+
+        // Header-level checks agree on bad elem_count, header offset, and OOB.
+        patch_dir_slot(mut raw.view_of_mut(), slot, 5u32, 0u32, 16u64)
+        assert verify_header(raw) is .Err(e0) && e0 == ClotError.SectionOutOfBounds
+        assert !verify_header_only(raw.view_of()[0u64..HEADER_AND_DIR_BYTES], total)
+
+        patch_dir_slot(mut raw.view_of_mut(), slot, 0u32, 1u32, 0u64)
+        assert verify_header(raw) is .Err(e1) && e1 == ClotError.SectionOutOfBounds
+        assert !verify_header_only(raw.view_of()[0u64..HEADER_AND_DIR_BYTES], total)
+
+        patch_dir_slot(mut raw.view_of_mut(), slot, 4u32, 1u32, 16u64)
+        assert verify_header(raw) is .Err(e2) && e2 == ClotError.SectionOutOfBounds
+
+        patch_dir_slot(mut raw.view_of_mut(), slot, 5u32, 1u32, total - 319u64)
+        assert verify_header(raw) is .Err(e3) && e3 == ClotError.SectionOutOfBounds
+
+        // Reserved slot (slot >= sect_count) must be completely zeroed.
+        patch_u32_le(mut raw.view_of_mut(), 28u64, slot.to_u32())
+        patch_dir_slot(mut raw.view_of_mut(), slot, 5u32, 1u32, 16u64)
+        assert verify_header(raw) is .Err(e4) && e4 == ClotError.SectionOutOfBounds
+        patch_u32_le(mut raw.view_of_mut(), 28u64, 16u32)
+
+        // Clear slot before next iteration.
+        patch_dir_slot(mut raw.view_of_mut(), slot, 0u32, 0u32, 0u64)
+        si += 1u64
+    }
+
+    // All 6 extension slots placed on disjoint adjacent 64-byte granules succeed.
+    si = 0u64
+    while si < 6u64 {
+        patch_dir_slot(mut raw.view_of_mut(), ext_slots[si], (5u64 + si).to_u32(), 1u32, 64u64)
+        si += 1u64
+    }
+    assert verify_header(raw).is_ok()
+    assert verify_header_only(raw.view_of()[0u64..HEADER_AND_DIR_BYTES], total)
+
+    // Extending slot 10 by 1 byte (65 B) spills into granule 6 (occupied by slot 11).
+    patch_dir_slot(mut raw.view_of_mut(), SECT_CONTENT_DEFS, 5u32, 1u32, 65u64)
+    assert verify_header(raw) is .Err(eov) && eov == ClotError.SectionOutOfBounds
+    assert !verify_header_only(raw.view_of()[0u64..HEADER_AND_DIR_BYTES], total)
+    patch_dir_slot(mut raw.view_of_mut(), SECT_CONTENT_DEFS, 5u32, 1u32, 64u64)
+
+    // Extending slot 14 into slot 15 rejects overlap at the tail of the directory.
+    patch_dir_slot(mut raw.view_of_mut(), SECT_ENTITIES_COMBAT, 9u32, 1u32, 65u64)
+    assert verify_header(raw) is .Err(eov2) && eov2 == ClotError.SectionOutOfBounds
+    assert !verify_header_only(raw.view_of()[0u64..HEADER_AND_DIR_BYTES], total)
+}
+
+test "clot verify_header_only handles truncation flags parity and multi-gigabyte headers" {
+    let full = make_all_16_slots_pack()
+    let fv = full.view_of()
+    let hdr_slice = fv[0u64..HEADER_AND_DIR_BYTES]
+    let full_len = full.len()
+
+    assert verify_header_only(hdr_slice, full_len)
+    assert verify_header_only(hdr_slice, full_len + 4096u64)
+    assert !verify_header_only(hdr_slice, full_len - 1u64)
+    assert !verify_header_only(hdr_slice, 0u64)
+
+    // Short header slices always return false.
+    let short_lens: [u64; 6] = [0u64, 7u64, 8u64, 11u64, 64u64, 319u64]
+    for sl in short_lens {
+        assert !verify_header_only(fv[0u64..sl], full_len)
+    }
+
+    // Mutate magic, version, and flags inside a 320-byte copy.
+    let hdr = Vec.filled<u8>(HEADER_AND_DIR_BYTES, 0u8)
+    let i: u64 = 0u64
+    while i < HEADER_AND_DIR_BYTES {
+        hdr[i] = fv[i]
+        i += 1u64
+    }
+    let bad_flag_vals: [u32; 4] = [0u32, 2u32, 3u32, 0xFFFF_FFFFu32]
+    for bf in bad_flag_vals {
+        patch_u32_le(mut hdr.view_of_mut(), 12u64, bf)
+        assert !verify_header_only(hdr.view_of(), full_len)
+    }
+    patch_u32_le(mut hdr.view_of_mut(), 12u64, CLOT_FLAGS_LE_ALIGN64)
+    assert verify_header_only(hdr.view_of(), full_len)
+
+    // Magic and version bit flips fail.
+    hdr[0u64] = hdr[0u64] ^ 1u8
+    assert !verify_header_only(hdr.view_of(), full_len)
+    hdr[0u64] = hdr[0u64] ^ 1u8
+    patch_u32_le(mut hdr.view_of_mut(), 8u64, 2u32)
+    assert !verify_header_only(hdr.view_of(), full_len)
+    patch_u32_le(mut hdr.view_of_mut(), 8u64, CLOT_FORMAT_VERSION)
+
+    // Synthetic 10 GiB header (well above 128 MiB) validates with only 320 bytes in memory.
+    let big_hdr = ClotBuilder.new().finish()
+    let ten_gib: u64 = 10u64 * 1024u64 * 1024u64 * 1024u64
+    let arena_len: u64 = 512u64 * 1024u64 * 1024u64
+    let ext_granule: u32 = ((HEADER_AND_DIR_BYTES + arena_len) >> ALIGN_SHIFT).to_u32()
+    patch_u64_le(mut big_hdr.view_of_mut(), 16u64, ten_gib)
+    patch_u32_le(mut big_hdr.view_of_mut(), 28u64, 16u32)
+    patch_dir_slot(mut big_hdr.view_of_mut(), SECT_DATA_ARENA, 5u32, arena_len.to_u32(), arena_len)
+    patch_dir_slot(mut big_hdr.view_of_mut(), SECT_CONTENT_DEFS, ext_granule, 42u32, 128u64)
+    assert verify_header_only(big_hdr.view_of(), ten_gib)
+    assert verify_header_only(big_hdr.view_of(), ten_gib + 65536u64)
+    assert !verify_header_only(big_hdr.view_of(), ten_gib - 1u64)
+
+    // Overlap by 1 granule (64 B) against the 512 MiB arena is rejected.
+    patch_dir_slot(mut big_hdr.view_of_mut(), SECT_CONTENT_DEFS, ext_granule - 1u32, 42u32, 128u64)
+    assert !verify_header_only(big_hdr.view_of(), ten_gib)
+}
+
+test "clot DigestStream matches verify_digest across chunk sizes and rejects tampering" {
+    // 1. Empty 320-byte pack (0 payload bytes).
+    let empty_img = ClotBuilder.new().finish()
+    assert verify_digest(empty_img.view_of()).is_ok()
+    assert stream_verify_fixed(empty_img.view_of(), 1u64)
+    assert stream_verify_fixed(empty_img.view_of(), 65536u64)
+    let es = DigestStream.new(empty_img.view_of())
+    let no_bytes: [u8; 0] = []
+    DigestStream.update(mut es, no_bytes)
+    assert DigestStream.finish(es)
+    let extra_byte: [u8; 1] = [0u8]
+    DigestStream.update(mut es, extra_byte)
+    assert !DigestStream.finish(es)
+
+    // Short headers passed to DigestStream.new fail cleanly.
+    assert !DigestStream.finish(DigestStream.new(no_bytes))
+    assert !DigestStream.finish(DigestStream.new(empty_img.view_of()[0u64..319u64]))
+
+    // 2. Full 16-slot pack: 1-byte, 64 KiB, and arbitrary chunk splits.
+    let small = make_all_16_slots_pack()
+    assert verify_digest(small.view_of()).is_ok()
+    assert stream_verify_fixed(small.view_of(), 1u64)
+    assert stream_verify_fixed(small.view_of(), 7u64)
+    assert stream_verify_fixed(small.view_of(), 64u64)
+    assert stream_verify_fixed(small.view_of(), 1024u64)
+    assert stream_verify_fixed(small.view_of(), 65536u64)
+    assert stream_verify_fixed(small.view_of(), small.len())
+
+    // Every single byte of the 320-byte header fails DigestStream when a bit is flipped.
+    let bi: u64 = 0u64
+    while bi < HEADER_AND_DIR_BYTES {
+        small[bi] = small[bi] ^ 0x01u8
+        assert !stream_verify_fixed(small.view_of(), 64u64)
+        small[bi] = small[bi] ^ 0x01u8
+        small[bi] = small[bi] ^ 0x80u8
+        assert !stream_verify_fixed(small.view_of(), 64u64)
+        small[bi] = small[bi] ^ 0x80u8
+        bi += 1u64
+    }
+    assert stream_verify_fixed(small.view_of(), 64u64)
+
+    // 3. Large pack (> 128 KiB) crossing multiple BLAKE3 (1 KiB) and mmap (64 KiB) chunks.
+    let big_payload = Vec.filled<u8>(150000u64, 0u8)
+    let k: u64 = 0u64
+    while k < big_payload.len() {
+        big_payload[k] = ((k * 31u64 + 17u64) & 255u64).to_u8()
+        k += 1u64
+    }
+    let ext_payload = Vec.filled<u8>(70000u64, 0u8)
+    k = 0u64
+    while k < ext_payload.len() {
+        ext_payload[k] = ((k * 73u64 + 9u64) & 255u64).to_u8()
+        k += 1u64
+    }
+    let cb = ClotBuilder.new()
+    let _ = cb.add_mod("marrow:stream", "1.0.0", 2u8, 1u64, 0u64)
+    cb.add_asset("marrow:big.bin", big_payload.view_of())
+    cb.set_section_bytes(SECT_CONTENT_DEFS, 123u32, ext_payload.view_of())
+    let big = cb.finish()
+    assert big.len() > 220000u64
+    assert verify_digest(big.view_of()).is_ok()
+    assert stream_verify_fixed(big.view_of(), 65536u64)
+
+    // Arbitrary repeating chunk splits including 0-byte chunks and 1 KiB / 64 KiB boundaries.
+    let splits: [u64; 14] = [0u64, 1u64, 0u64, 13u64, 63u64, 64u64, 65u64, 1023u64, 1024u64, 1025u64, 4093u64, 65535u64, 65536u64, 65537u64]
+    let bv = big.view_of()
+    let btotal = total_bytes(bv)
+    let ir_stream = DigestStream.new(bv[0u64..HEADER_AND_DIR_BYTES])
+    let off: u64 = HEADER_AND_DIR_BYTES
+    let sp: u64 = 0u64
+    while off < btotal {
+        let want = splits[sp % 14u64]
+        let rem = btotal - off
+        let step = if want < rem { want } else { rem }
+        DigestStream.update(mut ir_stream, bv[off..off + step])
+        off += step
+        sp += 1u64
+    }
+    assert DigestStream.finish(ir_stream)
+
+    // Truncated stream (missing final byte) and overlong stream (1 extra byte) fail.
+    let trunc_s = DigestStream.new(bv[0u64..HEADER_AND_DIR_BYTES])
+    DigestStream.update(mut trunc_s, bv[HEADER_AND_DIR_BYTES..btotal - 1u64])
+    assert !DigestStream.finish(trunc_s)
+    let over_s = DigestStream.new(bv[0u64..HEADER_AND_DIR_BYTES])
+    DigestStream.update(mut over_s, bv[HEADER_AND_DIR_BYTES..btotal])
+    DigestStream.update(mut over_s, extra_byte)
+    assert !DigestStream.finish(over_s)
+
+    // Single-bit payload tampering at header edge, chunk boundaries, middle, and tail.
+    let flip_offs: [u64; 7] = [
+        HEADER_AND_DIR_BYTES,
+        HEADER_AND_DIR_BYTES + 63u64,
+        HEADER_AND_DIR_BYTES + 1024u64,
+        HEADER_AND_DIR_BYTES + 65536u64,
+        btotal / 2u64,
+        btotal - 2u64,
+        btotal - 1u64,
+    ]
+    for fo in flip_offs {
+        big[fo] = big[fo] ^ 0x04u8
+        assert verify_digest(big.view_of()) is .Err(edm) && edm == ClotError.DigestMismatch
+        assert !stream_verify_fixed(big.view_of(), 65536u64)
+        big[fo] = big[fo] ^ 0x04u8
+    }
+
+    // Trailing slack bytes past total_bytes: streaming [320..total] passes; feeding slack fails.
+    let padded = std.bytes.Bytes.with_capacity(small.len() + 128u64)
+    padded.push_bytes(small.view_of())
+    let pk: u64 = 0u64
+    while pk < 128u64 {
+        padded.push_byte(0xABu8)
+        pk += 1u64
+    }
+    let pv = padded.view_of()
+    let stotal = total_bytes(pv)
+    assert verify_digest(pv).is_ok()
+    assert stream_verify_fixed(pv, 64u64)
+    let slack_s = DigestStream.new(pv[0u64..HEADER_AND_DIR_BYTES])
+    DigestStream.update(mut slack_s, pv[HEADER_AND_DIR_BYTES..pv.len()])
+    assert !DigestStream.finish(slack_s)
+    assert stotal == small.len()
+
+    // Zero-heap-allocation probes on DigestStream.update and full streaming verification.
+    assert zero_alloc_digest_stream_probe(small.view_of(), 1u64)
+    assert zero_alloc_digest_stream_probe(small.view_of(), 65536u64)
+    assert zero_alloc_digest_stream_probe(big.view_of(), 65536u64)
+    assert zero_alloc_digest_stream_probe(empty_img.view_of(), 65536u64)
 }

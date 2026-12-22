@@ -48,19 +48,6 @@ priv fn has_ctrl_char(s: str) -> bool {
     false
 }
 
-priv fn has_ctrl_or_space(s: str) -> bool {
-    let raw: [u8] = s
-    let i: u64 = 0u64
-    while i < raw.len() {
-        let c: u8 = raw[i]
-        if c <= 32u8 || c == 127u8 {
-            return true
-        }
-        i += 1u64
-    }
-    false
-}
-
 priv fn has_nul_byte(s: str) -> bool {
     let raw: [u8] = s
     let i: u64 = 0u64
@@ -193,6 +180,9 @@ priv fn push_cmd_str(ring_addr: u64, opcode: u16, flags: u16, text: str) -> bool
     if ring_addr == 0u64 || text.len() == 0u64 {
         return false
     }
+    if opcode == wire.CMD_EXEC && !is_safe_exec_cmd(text) {
+        return false
+    }
     let raw: [u8] = text
     raw_cmd_push(ring_addr, opcode, flags, raw)
 }
@@ -230,6 +220,325 @@ priv fn parse_u32_strict(s: str) -> Option<u32> {
         return .None
     }
     .Some(v.to_u32())
+}
+
+priv fn hex_nibble(c: u8) -> i32 {
+    if c >= '0' && c <= '9' {
+        (c - '0').to_i32()
+    } else if c >= 'a' && c <= 'f' {
+        (c - 'a').to_i32() + 10i32
+    } else if c >= 'A' && c <= 'F' {
+        (c - 'A').to_i32() + 10i32
+    } else {
+        -1i32
+    }
+}
+
+/// Parses `"0"` or an 8-hex-digit RGBA string with optional `"0x"` or `"#"` prefix
+/// into canonical `0xRRGGBBAA` form. Returns `.None` on malformed input.
+pub fn parse_hex_rgba(val: str) -> Option<u32> {
+    let t: str = val.trim()
+    if t == "0" {
+        return .Some(0u32)
+    }
+    let raw: [u8] = t
+    let start: u64 = if raw.len() >= 2u64 && raw[0u64] == '0' && (raw[1u64] == 'x' || raw[1u64] == 'X') {
+        2u64
+    } else if raw.len() >= 1u64 && raw[0u64] == '#' {
+        1u64
+    } else {
+        0u64
+    }
+    if raw.len() - start != 8u64 {
+        return .None
+    }
+    let acc: u32 = 0u32
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let nib: i32 = hex_nibble(raw[start + i])
+        if nib < 0i32 {
+            return .None
+        }
+        acc = (acc << 4u32) | nib.to_u32()
+        i += 1u64
+    }
+    .Some(acc)
+}
+
+priv fn parse_f64_finite(val: str) -> Option<f64> {
+    let t: str = val.trim()
+    if t.len() == 0u64 {
+        return .None
+    }
+    let parsed: f64 = try {
+        std.num.parse_f64(t)?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    if !std.f64.is_finite(parsed) {
+        return .None
+    }
+    .Some(parsed)
+}
+
+/// Parses a finite decimal `f32` from `val`, returning `.None` on malformed or non-finite input.
+pub fn parse_f32_finite(val: str) -> Option<f32> {
+    let .Some(d) = parse_f64_finite(val) else {
+        return .None
+    }
+    if d < -F32_MAX_F64 || d > F32_MAX_F64 {
+        return .None
+    }
+    let f: f32 = d.to_f32()
+    if !std.f32.is_finite(f) {
+        return .None
+    }
+    .Some(f)
+}
+
+priv fn is_ascii_ident_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '_'
+        || b == '-'
+}
+
+priv fn has_cmd_forbidden_bytes(raw: [u8]) -> bool {
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = raw[i]
+        if c < 32u8 || c == 127u8 || c == ';' || c == '"' || c == '\'' || c == '\\' {
+            return true
+        }
+        if c == 0xC2u8 && i + 1u64 < n && raw[i + 1u64] >= 0x80u8 && raw[i + 1u64] <= 0x9Fu8 {
+            return true
+        }
+        if c == '.' && i + 1u64 < n && raw[i + 1u64] == '.' {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns `true` when `text` is safe to dispatch over `wire.CMD_EXEC`.
+/// Rejects empty or oversized (`> 4096 B`) strings, ASCII/C1 control characters
+/// (including NUL and newlines), semicolons, quotes, backslashes, and `..`.
+pub fn is_safe_exec_cmd(text: str) -> bool {
+    let raw: [u8] = text
+    let n: u64 = raw.len()
+    if n == 0u64 || n > MAX_ACT_TEXT_BYTES {
+        return false
+    }
+    !has_cmd_forbidden_bytes(raw)
+}
+
+priv fn is_safe_block_props(raw: [u8], start: u64, end: u64) -> bool {
+    if start >= end {
+        return false
+    }
+    let i: u64 = start
+    while i < end {
+        let k_start: u64 = i
+        while i < end && raw[i] != '=' && raw[i] != ',' {
+            let c: u8 = raw[i]
+            if !is_ascii_ident_char(c) && c != '.' {
+                return false
+            }
+            i += 1u64
+        }
+        if i == k_start || i >= end || raw[i] != '=' {
+            return false
+        }
+        i += 1u64
+        let v_start: u64 = i
+        while i < end && raw[i] != ',' {
+            let c: u8 = raw[i]
+            if !is_ascii_ident_char(c) && c != '.' {
+                return false
+            }
+            i += 1u64
+        }
+        if i == v_start {
+            return false
+        }
+        if i < end {
+            i += 1u64
+            if i == end {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Returns `true` when `s` is a valid Minecraft resource identifier (optionally with
+/// trailing `[key=value,...]` blockstate properties when `allow_props` is `true`).
+/// Rejects whitespace, control bytes, quotes, semicolons, backslashes, `..`, and
+/// identifiers exceeding `512` bytes.
+pub fn is_safe_cmd_id(s: str, allow_props: bool) -> bool {
+    let raw: [u8] = s
+    let n: u64 = raw.len()
+    if n == 0u64 || n > MAX_ACT_ID_BYTES || has_cmd_forbidden_bytes(raw) {
+        return false
+    }
+    let base_end: u64 = n
+    if allow_props {
+        let bi: u64 = 0u64
+        while bi < n {
+            if raw[bi] == '[' {
+                base_end = bi
+                break
+            }
+            bi += 1u64
+        }
+    }
+    if base_end == 0u64 {
+        return false
+    }
+    let colon_seen: bool = false
+    let slash_seen: bool = false
+    let path_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < base_end {
+        let c: u8 = raw[i]
+        if c == ':' {
+            if colon_seen || slash_seen || i == 0u64 || i + 1u64 >= base_end {
+                return false
+            }
+            colon_seen = true
+            path_start = i + 1u64
+        } else if c == '/' {
+            if i == path_start || i + 1u64 >= base_end || raw[i - 1u64] == '/' {
+                return false
+            }
+            slash_seen = true
+        } else if !is_ascii_ident_char(c) && c != '.' {
+            return false
+        }
+        i += 1u64
+    }
+    if base_end < n {
+        if raw[n - 1u64] != ']' {
+            return false
+        }
+        return is_safe_block_props(raw, base_end + 1u64, n - 1u64)
+    }
+    true
+}
+
+/// Returns `true` when `s` is a safe template or schematic identifier/relative path
+/// for `LoadSchematic`. Rejects absolute paths, `.` and `..` segments, whitespace,
+/// control bytes, quotes, semicolons, backslashes, and inputs exceeding `4096` bytes.
+pub fn is_safe_cmd_path(s: str) -> bool {
+    let raw: [u8] = s
+    let n: u64 = raw.len()
+    if n == 0u64 || n > MAX_PATH_STR_BYTES || has_cmd_forbidden_bytes(raw) {
+        return false
+    }
+    let colon_seen: bool = false
+    let path_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = raw[i]
+        if c == ':' {
+            if colon_seen || i == 0u64 || i + 1u64 >= n {
+                return false
+            }
+            colon_seen = true
+            path_start = i + 1u64
+            i += 1u64
+            break
+        }
+        if !is_ascii_ident_char(c) && c != '.' {
+            if c == '/' && i > 0u64 {
+                break
+            }
+            return false
+        }
+        i += 1u64
+    }
+    let seg_start: u64 = path_start
+    let j: u64 = path_start
+    while j <= n {
+        let at_sep: bool = j == n || raw[j] == '/'
+        if at_sep {
+            let seg_len: u64 = j - seg_start
+            if seg_len == 0u64 {
+                return false
+            }
+            if seg_len == 1u64 && raw[seg_start] == '.' {
+                return false
+            }
+            seg_start = j + 1u64
+        } else {
+            let c: u8 = raw[j]
+            if !is_ascii_ident_char(c) && c != '.' {
+                return false
+            }
+        }
+        j += 1u64
+    }
+    true
+}
+
+/// Returns `true` when non-empty `s` is a tightly bounded, unquoted SNBT compound
+/// (`{...}`) or, when `allow_components` is `true`, item component list (`[...]`).
+/// Rejects whitespace, control bytes, quotes, semicolons, backslashes, `..`,
+/// unbalanced brackets, nesting deeper than `16`, and inputs exceeding `4096` bytes.
+pub fn is_safe_snbt(s: str, allow_components: bool) -> bool {
+    let raw: [u8] = s
+    let n: u64 = raw.len()
+    if n < 2u64 || n > MAX_ACT_TEXT_BYTES || has_cmd_forbidden_bytes(raw) {
+        return false
+    }
+    let first: u8 = raw[0u64]
+    if !(first == '{' || (allow_components && first == '[')) {
+        return false
+    }
+    let stack: [u8; 16] = [0u8; 16]
+    let depth: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = raw[i]
+        if c == '{' || c == '[' {
+            if depth >= 16u64 {
+                return false
+            }
+            stack[depth] = c
+            depth += 1u64
+        } else if c == '}' {
+            if depth == 0u64 || stack[depth - 1u64] != '{' {
+                return false
+            }
+            depth -= 1u64
+            if depth == 0u64 && i + 1u64 != n {
+                return false
+            }
+        } else if c == ']' {
+            if depth == 0u64 || stack[depth - 1u64] != '[' {
+                return false
+            }
+            depth -= 1u64
+            if depth == 0u64 && i + 1u64 != n {
+                return false
+            }
+        } else {
+            let ok: bool = is_ascii_ident_char(c)
+                || c == '.'
+                || c == ','
+                || c == ':'
+                || c == '+'
+                || c == '='
+            if !ok {
+                return false
+            }
+        }
+        i += 1u64
+    }
+    depth == 0u64
 }
 
 // ---------------------------------------------------------------------------
@@ -335,189 +644,6 @@ priv fn push_packed_beam_segments(mut core: RuntimeCore, raw: [u8], seg_count: u
             .None => break,
         }
         i += 1u64
-    }
-}
-
-/// Emits the opt-in LaserIO demo beam scene into `core.beams` (additive HDR core)
-/// and `core.beams_alpha` (translucent outer halo) using `laserio.emit_link_beam`
-/// and `laserio.emit_card_sub_beam`.
-///
-/// Places the primary dual-core red beam between `(-3.5, -59.5, -2.5)` and
-/// `(-3.5, -59.5, 2.5)` so a stone wall at `(-3.5, -59, 0)` exercises hardware
-/// depth occlusion, plus cyan and gold diagonal channel beams and three `3x3`
-/// card sub-beams anchored on the north node at `(-4, -60, -3)`.
-pub fn emit_laserio_demo_beams(mut core: RuntimeCore) -> u32 {
-    let cam_pos: [f64; 3] = [
-        wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS),
-        wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS + 8u64),
-        wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS + 16u64),
-    ]
-    let world_time: f32 = wire.get_i64_le(core.frame.bytes, wire.HF_WORLD_TIME_TICKS).to_f32()
-    let buf: [u8; 576] = [0u8; 576]
-    let written: u32 = 0u32
-
-    let red_link: laserio.BeamLink = laserio.BeamLink {
-        src_id: 1u32,
-        dst_id: 2u32,
-        src_pos: [-3.5f64, -59.5f64, -2.5f64],
-        dst_pos: [-3.5f64, -59.5f64, 2.5f64],
-        rgba: laserio.BEAM_DEFAULT_RED_RGBA,
-        wrench_alpha: 0u8,
-        channel_tint: laserio.BEAM_NO_CHANNEL_TINT,
-        is_connector_link: false,
-        is_cross_dim: false,
-    }
-    written += laserio.emit_link_beam(
-        mut buf,
-        written.to_u64() * gpu.BEAM_SEGMENT_BYTES,
-        red_link,
-        cam_pos,
-        world_time,
-        false,
-    )
-
-    let cyan_link: laserio.BeamLink = laserio.BeamLink {
-        src_id: 1u32,
-        dst_id: 3u32,
-        src_pos: [-3.5f64, -59.5f64, -2.5f64],
-        dst_pos: [-1.5f64, -57.5f64, -2.5f64],
-        rgba: laserio.BEAM_DEFAULT_RED_RGBA,
-        wrench_alpha: 0u8,
-        channel_tint: 9u8,
-        is_connector_link: false,
-        is_cross_dim: false,
-    }
-    written += laserio.emit_link_beam(
-        mut buf,
-        written.to_u64() * gpu.BEAM_SEGMENT_BYTES,
-        cyan_link,
-        cam_pos,
-        world_time,
-        false,
-    )
-
-    let gold_link: laserio.BeamLink = laserio.BeamLink {
-        src_id: 2u32,
-        dst_id: 4u32,
-        src_pos: [-3.5f64, -59.5f64, 2.5f64],
-        dst_pos: [-1.5f64, -57.5f64, 2.5f64],
-        rgba: laserio.BEAM_DEFAULT_RED_RGBA,
-        wrench_alpha: 0u8,
-        channel_tint: 4u8,
-        is_connector_link: true,
-        is_cross_dim: false,
-    }
-    written += laserio.emit_link_beam(
-        mut buf,
-        written.to_u64() * gpu.BEAM_SEGMENT_BYTES,
-        gold_link,
-        cam_pos,
-        world_time,
-        false,
-    )
-
-    let node_origin: [f64; 3] = [-4.0f64, -60.0f64, -3.0f64]
-    let card_fluid: laserio.CardFaceBeam = laserio.CardFaceBeam {
-        node_pos: node_origin,
-        face: mesh.FACE_EAST,
-        slot: 0u8,
-        card_kind: laserio.GUI_CARD_FLUID,
-        card_mode: laserio.MODE_EXTRACT,
-        channel: 3u8,
-        rs_channel: 0u8,
-        enabled: true,
-        reach: 0.3125f32,
-    }
-    written += laserio.emit_card_sub_beam(
-        mut buf,
-        written.to_u64() * gpu.BEAM_SEGMENT_BYTES,
-        card_fluid,
-        cam_pos,
-        world_time,
-    )
-
-    let card_item: laserio.CardFaceBeam = laserio.CardFaceBeam {
-        node_pos: node_origin,
-        face: mesh.FACE_EAST,
-        slot: 4u8,
-        card_kind: laserio.GUI_CARD_ITEM,
-        card_mode: laserio.MODE_EXTRACT,
-        channel: 9u8,
-        rs_channel: 0u8,
-        enabled: true,
-        reach: 0.3125f32,
-    }
-    written += laserio.emit_card_sub_beam(
-        mut buf,
-        written.to_u64() * gpu.BEAM_SEGMENT_BYTES,
-        card_item,
-        cam_pos,
-        world_time,
-    )
-
-    let card_energy: laserio.CardFaceBeam = laserio.CardFaceBeam {
-        node_pos: node_origin,
-        face: mesh.FACE_EAST,
-        slot: 8u8,
-        card_kind: laserio.GUI_CARD_ENERGY,
-        card_mode: laserio.MODE_INSERT,
-        channel: 4u8,
-        rs_channel: 0u8,
-        enabled: true,
-        reach: 0.3125f32,
-    }
-    written += laserio.emit_card_sub_beam(
-        mut buf,
-        written.to_u64() * gpu.BEAM_SEGMENT_BYTES,
-        card_energy,
-        cam_pos,
-        world_time,
-    )
-
-    push_packed_beam_segments(mut core, buf, written)
-    written
-}
-
-/// Renders the selected pre-populated LaserIO demo screen onto `ctx` with `kit_vanilla.VanillaTheme`.
-pub fn render_laserio_demo_screen(
-    mut ctx: ui.UiContext,
-    mut mods: BuiltinMods,
-    kind: laserio.LaserScreenKind,
-) {
-    let vth: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.light()
-    let inv_keys: [u64; 36] = [0u64; 36]
-    let inv_amts: [i64; 36] = [0i64; 36]
-    // Hotbar occupies indices 27..36 in kit_vanilla.mc_player_inventory.
-    inv_keys[27u64] = content.id_hash_full("minecraft:iron_ingot")
-    inv_amts[27u64] = 16i64
-    inv_keys[28u64] = content.id_hash_full("minecraft:redstone")
-    inv_amts[28u64] = 32i64
-    inv_keys[29u64] = laserio.ITEM_LASER_WRENCH.to_u64()
-    inv_amts[29u64] = 1i64
-    match kind {
-        laserio.LaserScreenKind.Node => {
-            let _act = laserio.draw_node_screen(mut ctx, vth, mut mods.laserio_node_screen, inv_keys, inv_amts)
-        },
-        laserio.LaserScreenKind.Card => {
-            let _act = laserio.draw_card_screen(mut ctx, vth, mut mods.laserio_card_screen, inv_keys, inv_amts)
-        },
-        laserio.LaserScreenKind.Filter => {
-            let empty_entries: Vec<str> = Vec.new<str>()
-            let _act = laserio.draw_filter_screen(
-                mut ctx,
-                vth,
-                mut mods.laserio_filter_screen,
-                empty_entries.view_of(),
-                inv_keys,
-                inv_amts,
-            )
-        },
-        laserio.LaserScreenKind.CardHolder => {
-            let _act = laserio.draw_holder_screen(mut ctx, vth, mut mods.laserio_holder_screen, inv_keys, inv_amts)
-        },
-        laserio.LaserScreenKind.Connector => {
-            let _act = laserio.draw_connector_screen(mut ctx, vth, mut mods.laserio_conn_screen)
-        },
     }
 }
 
@@ -1053,8 +1179,16 @@ priv fn push_utf8_typed_chars(mut core: RuntimeCore, text: str) {
     }
 }
 
+priv fn reject_world_action(mut core: RuntimeCore, action: str, reason: str) {
+    let msg: str = "world action ${action} rejected: ${reason}"
+    core.last_error = msg.clone()
+    agent.record_log(mut core.agent, 2u8, "runtime", msg, "")
+}
+
 /// Drains all queued `agent.WorldAction` items (all 16 variants) and encodes
 /// matching `wire.CMD_*` records into the off-heap `CmdRing`.
+/// Invalid or oversized slash-command payloads are rejected without enqueuing
+/// and recorded in `core.last_error` and the agent error log.
 pub fn drain_world_actions(mut core: RuntimeCore) needs { sys.SysC } {
     let actions: Vec<agent.WorldAction> = agent.take_pending_world_actions(mut core.agent)
     if actions.len() == 0u64 {
@@ -1065,13 +1199,14 @@ pub fn drain_world_actions(mut core: RuntimeCore) needs { sys.SysC } {
     while i < actions.len() {
         match actions[i] {
             .Teleport { x, y, z, yaw, pitch, dim } => {
-                if cmd_ring != 0u64
-                    && std.f64.is_finite(x)
-                    && std.f64.is_finite(y)
-                    && std.f64.is_finite(z)
-                    && std.f32.is_finite(yaw)
-                    && std.f32.is_finite(pitch)
+                if !std.f64.is_finite(x)
+                    || !std.f64.is_finite(y)
+                    || !std.f64.is_finite(z)
+                    || !std.f32.is_finite(yaw)
+                    || !std.f32.is_finite(pitch)
                 {
+                    reject_world_action(mut core, "Teleport", "non-finite coordinate or angle")
+                } else if cmd_ring != 0u64 {
                     let payload: [u8; 40] = [0u8; 40]
                     wire.put_u64_le(mut payload, 0u64, x.to_bits())
                     wire.put_u64_le(mut payload, 8u64, y.to_bits())
@@ -1084,31 +1219,31 @@ pub fn drain_world_actions(mut core: RuntimeCore) needs { sys.SysC } {
                 }
             },
             .Give { item_id, count, meta_id: _, aux_val: _, snbt } => {
-                if item_id.len() > 0u64
-                    && item_id.len() <= MAX_ACT_ID_BYTES
-                    && snbt.len() <= MAX_ACT_TEXT_BYTES
-                    && count > 0u32
-                    && !has_ctrl_or_space(item_id)
-                    && !has_ctrl_char(snbt)
-                {
+                if count == 0u32 || !is_safe_cmd_id(item_id, false) {
+                    reject_world_action(mut core, "Give", "invalid item_id or zero count")
+                } else if snbt.len() > 0u64 && !is_safe_snbt(snbt, true) {
+                    reject_world_action(mut core, "Give", "invalid or oversized snbt")
+                } else {
                     let cmd: str = if snbt.len() > 0u64 {
                         "give @p ${item_id}${snbt} ${count}"
                     } else {
                         "give @p ${item_id} ${count}"
                     }
-                    let _ok: bool = push_cmd_str(cmd_ring, wire.CMD_EXEC, 0u16, cmd)
+                    if !is_safe_exec_cmd(cmd) {
+                        reject_world_action(mut core, "Give", "formatted command invalid or oversized")
+                    } else {
+                        let _ok: bool = push_cmd_str(cmd_ring, wire.CMD_EXEC, 0u16, cmd)
+                    }
                 }
             },
             .SpawnEntity { entity_id, x, y, z, yaw: _, dim, meta_id: _, snbt } => {
-                if entity_id.len() > 0u64
-                    && entity_id.len() <= MAX_ACT_ID_BYTES
-                    && snbt.len() <= MAX_ACT_TEXT_BYTES
-                    && !has_ctrl_or_space(entity_id)
-                    && !has_ctrl_char(snbt)
-                    && std.f64.is_finite(x)
-                    && std.f64.is_finite(y)
-                    && std.f64.is_finite(z)
-                {
+                if !is_safe_cmd_id(entity_id, false) {
+                    reject_world_action(mut core, "SpawnEntity", "invalid entity_id")
+                } else if !std.f64.is_finite(x) || !std.f64.is_finite(y) || !std.f64.is_finite(z) {
+                    reject_world_action(mut core, "SpawnEntity", "non-finite coordinate")
+                } else if snbt.len() > 0u64 && !is_safe_snbt(snbt, false) {
+                    reject_world_action(mut core, "SpawnEntity", "invalid or oversized snbt")
+                } else {
                     let pfx: str = dim_exec_prefix(dim)
                     let xs: str = fmt_f64_clean(x)
                     let ys: str = fmt_f64_clean(y)
@@ -1118,40 +1253,47 @@ pub fn drain_world_actions(mut core: RuntimeCore) needs { sys.SysC } {
                     } else {
                         "${pfx}summon ${entity_id} ${xs} ${ys} ${zs}"
                     }
-                    let _ok: bool = push_cmd_str(cmd_ring, wire.CMD_EXEC, 0u16, cmd)
+                    if !is_safe_exec_cmd(cmd) {
+                        reject_world_action(mut core, "SpawnEntity", "formatted command invalid or oversized")
+                    } else {
+                        let _ok: bool = push_cmd_str(cmd_ring, wire.CMD_EXEC, 0u16, cmd)
+                    }
                 }
             },
             .FillBlocks { min_x, min_y, min_z, max_x, max_y, max_z, block_id, state_meta } => {
-                if cmd_ring != 0u64
-                    && block_id.len() > 0u64
-                    && block_id.len() <= MAX_ACT_ID_BYTES
-                    && !has_ctrl_or_space(block_id)
-                {
+                if !is_safe_cmd_id(block_id, true) {
+                    reject_world_action(mut core, "FillBlocks", "invalid block_id")
+                } else {
                     let lx: i32 = if min_x <= max_x { min_x } else { max_x }
                     let hx: i32 = if min_x <= max_x { max_x } else { min_x }
                     let ly: i32 = if min_y <= max_y { min_y } else { max_y }
                     let hy: i32 = if min_y <= max_y { max_y } else { min_y }
                     let lz: i32 = if min_z <= max_z { min_z } else { max_z }
                     let hz: i32 = if min_z <= max_z { max_z } else { min_z }
-                    match parse_u32_strict(block_id) {
-                        .Some(def_id) => push_fill_blocks_numeric(cmd_ring, lx, ly, lz, hx, hy, hz, def_id, state_meta),
-                        .None => push_fill_blocks_exec(cmd_ring, lx, ly, lz, hx, hy, hz, block_id),
+                    if !fill_volume_ok(lx, ly, lz, hx, hy, hz) {
+                        reject_world_action(mut core, "FillBlocks", "volume out of bounds")
+                    } else if cmd_ring != 0u64 {
+                        match parse_u32_strict(block_id) {
+                            .Some(def_id) => push_fill_blocks_numeric(cmd_ring, lx, ly, lz, hx, hy, hz, def_id, state_meta),
+                            .None => push_fill_blocks_exec(cmd_ring, lx, ly, lz, hx, hy, hz, block_id),
+                        }
                     }
                 }
             },
             .LoadSchematic { path, x, y, z, include_air } => {
-                let path_raw: [u8] = path
-                if path_raw.len() > 0u64
-                    && path_raw.len() <= MAX_PATH_STR_BYTES
-                    && !has_ctrl_char(path)
-                    && !has_dotdot_segment(path_raw)
-                {
+                if !is_safe_cmd_path(path) {
+                    reject_world_action(mut core, "LoadSchematic", "invalid or oversized path")
+                } else {
                     let cmd: str = if include_air {
                         "place template ${path} ${x} ${y} ${z} none none 1.0 0"
                     } else {
                         "place template ${path} ${x} ${y} ${z}"
                     }
-                    let _ok: bool = push_cmd_str(cmd_ring, wire.CMD_EXEC, 0u16, cmd)
+                    if !is_safe_exec_cmd(cmd) {
+                        reject_world_action(mut core, "LoadSchematic", "formatted command invalid or oversized")
+                    } else {
+                        let _ok: bool = push_cmd_str(cmd_ring, wire.CMD_EXEC, 0u16, cmd)
+                    }
                 }
             },
             .LoadChunk { cx, cz, dim, ticket } => {
@@ -1167,12 +1309,16 @@ pub fn drain_world_actions(mut core: RuntimeCore) needs { sys.SysC } {
                         wire.put_i32_le(mut payload, 12u64, bz)
                         let _ok: bool = raw_cmd_push(cmd_ring, wire.CMD_DIRTY_CHUNK, 0u16, payload)
                     }
+                } else {
+                    reject_world_action(mut core, "LoadChunk", "chunk coordinate out of range")
                 }
             },
             .UnloadChunk { cx, cz, dim } => {
                 if chunk_to_block_i32(cx) is .Some(bx) && chunk_to_block_i32(cz) is .Some(bz) {
                     let pfx: str = dim_exec_prefix(dim)
                     let _ok: bool = push_cmd_str(cmd_ring, wire.CMD_EXEC, 0u16, "${pfx}forceload remove ${bx} ${bz}")
+                } else {
+                    reject_world_action(mut core, "UnloadChunk", "chunk coordinate out of range")
                 }
             },
             .SaveWorld { flush } => {
@@ -1200,6 +1346,8 @@ pub fn drain_world_actions(mut core: RuntimeCore) needs { sys.SysC } {
                         "weather ${kind} ${ticks}t"
                     }
                     let _ok: bool = push_cmd_str(cmd_ring, wire.CMD_EXEC, 0u16, cmd)
+                } else {
+                    reject_world_action(mut core, "SetWeather", "unknown weather kind")
                 }
             },
             .Chat { text } => {
@@ -1209,6 +1357,8 @@ pub fn drain_world_actions(mut core: RuntimeCore) needs { sys.SysC } {
                     && !has_ctrl_char(text)
                 {
                     let _ok: bool = push_cmd_str(cmd_ring, wire.CMD_CHAT, 0u16, text)
+                } else {
+                    reject_world_action(mut core, "Chat", "invalid or oversized chat message")
                 }
             },
             .ClickSlot { screen_id, rev, slot_region, index, button, shift, action } => {

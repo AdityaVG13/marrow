@@ -83,6 +83,19 @@ priv fn close_sock_ok(move fd: std.os.Fd) -> bool needs { std.sys.Net } {
     }
 }
 
+priv fn test_temp_dir(leaf: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let base: str = std.sys.temp_dir()
+    let (pid, nonce) = std.sys.Fs.temp_seed(leaf)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(base.len() + leaf.len() + 48u64)
+    out.push_str("marrow-")
+    out.push_str(leaf)
+    out.push_byte('-')
+    push_dec_i64(mut out, pid.to_i64())
+    out.push_byte('-')
+    push_dec_u64(mut out, nonce)
+    join_path(base, finish_utf8(out))
+}
+
 priv fn remove_tree_ok(path: str) -> bool needs { std.sys.Fs } {
     try {
         std.sys.Fs.remove_tree(path)?
@@ -107,7 +120,7 @@ priv fn tcp_exchange(
     mut ui_ctx: ui.UiContext,
     mut gpu_ctx: gpu.GpuPipeline,
     req: [u8],
-) -> Vec<u8> needs { sys.SysC, std.sys.Clock, std.sys.Net } {
+) -> Vec<u8> needs { sys.SysC, std.sys.Clock, std.sys.Fs, std.sys.Net } {
     let fd: std.os.Fd = try {
         std.sys.Net.connect(0x7f000001u32, srv.port.to_u16(), .None)?
     } catch {
@@ -281,7 +294,7 @@ test "record_mod_trap 3-in-60 sliding window, boundary, frame-0, and clear" {
 }
 
 test "record_log ring wrap past 512 and JSON escaping" {
-    provide { sys.SysC, std.sys.SystemClock } {
+    provide { sys.SysC, std.sys.SystemClock, std.sys.SystemFs } {
         let srv: AgentServer = new_offline("", "1.21.1", TEST_TOKEN, 40001u32)
         let i: u64 = 0u64
         while i < 600u64 {
@@ -394,7 +407,7 @@ priv fn send_act(
     mut u: ui.UiContext,
     mut g: gpu.GpuPipeline,
     body: str,
-) -> u16 needs { sys.SysC, std.sys.Clock } {
+) -> u16 needs { sys.SysC, std.sys.Clock, std.sys.Fs } {
     let req: Vec<u8> = make_req("POST", "/act", 40002u32, TEST_TOKEN, "", body)
     let .Some(resp) = dispatch_http_request(mut s, mut f, mut u, mut g, 0i32, req.view_of()) else {
         return 0u16
@@ -404,7 +417,7 @@ priv fn send_act(
 }
 
 test "POST /act dispatches all actions into server, frame, and ui.UiContext" {
-    provide { sys.SysC, std.sys.SystemClock } {
+    provide { sys.SysC, std.sys.SystemClock, std.sys.SystemFs } {
         let srv: AgentServer = new_offline("", "1.21.1", TEST_TOKEN, 40002u32)
         let frame: wire.HostFrame = make_frame()
         let ui_ctx: ui.UiContext = ui.UiContext.new()
@@ -430,7 +443,7 @@ test "POST /act dispatches all actions into server, frame, and ui.UiContext" {
         assert send_act(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, "{\"type\":\"knob\",\"name\":\"exposure\",\"value\":1.5}") == 200u16
         assert send_act(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, "{\"type\":\"cmd\",\"text\":\"time set 12250\"}") == 200u16
         assert send_act(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, "{\"type\":\"clock\",\"mode\":\"step\",\"steps\":4}") == 200u16
-        assert send_act(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, "{\"type\":\"mod_reload\",\"slot\":2,\"path\":\"/tmp/m.dll\"}") == 200u16
+        assert send_act(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, "{\"type\":\"mod_reload\",\"slot\":2,\"path\":\"m.dll\"}") == 200u16
         assert send_act(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, "{\"type\":\"mod_toggle\",\"slot\":1,\"enabled\":false}") == 200u16
         assert send_act(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, "{\"type\":\"quit\"}") == 200u16
 
@@ -461,7 +474,7 @@ test "POST /act dispatches all actions into server, frame, and ui.UiContext" {
         let reloads: Vec<PendingReload> = take_pending_reloads(mut srv)
         assert reloads.len() == 1u64
         assert reloads[0u64].slot == 2u32
-        assert reloads[0u64].path == "/tmp/m.dll"
+        assert reloads[0u64].path == ".marrow/dev/m.dll"
         assert take_pending_reloads(mut srv).is_empty()
 
         let toggles: Vec<(u32, bool)> = take_pending_toggles(mut srv)
@@ -515,7 +528,7 @@ test "POST /act dispatches all actions into server, frame, and ui.UiContext" {
 }
 
 test "GET /state, /tree, /bench, /screenshot, /wait, 404, 405, and 403 error bodies" {
-    provide { sys.SysC, std.sys.SystemClock } {
+    provide { sys.SysC, std.sys.SystemClock, std.sys.SystemFs } {
         let srv: AgentServer = new_offline("", "26.1.2", TEST_TOKEN, 40003u32)
         set_boot_metrics(mut srv, 1234u64, 56u64, 98765u64, 2u32)
         srv.mod_last_us[0u64] = 42u32
@@ -710,11 +723,12 @@ test "live start_server, control.json, loopback HTTP/1.1 round-trip, async wait,
     provide {
         sys.SysC,
         std.sys.SystemFs,
+        std.sys.SystemEnv,
         std.sys.SystemRandom,
         std.sys.SystemClock,
         std.sys.SystemNet,
     } {
-        let tmp_dir: str = "C:\\Users\\Lukem\\AppData\\Local\\Temp\\opencode\\agent-test"
+        let tmp_dir: str = test_temp_dir("agent-test")
         let _pre: bool = remove_tree_ok(tmp_dir)
 
         // Invalid port hint (> 65535) falls back cleanly to OS-assigned ephemeral port.
@@ -865,7 +879,7 @@ priv fn hot_idle_poll_and_trap_check(
     mut frame: wire.HostFrame,
     mut ui_ctx: ui.UiContext,
     mut gpu_ctx: gpu.GpuPipeline,
-) -> (u32, bool, bool) needs { sys.SysC, std.sys.Clock } {
+) -> (u32, bool, bool) needs { sys.SysC, std.sys.Clock, std.sys.Fs } {
     let n: u32 = poll_once(mut srv, mut frame, mut ui_ctx, mut gpu_ctx)
     let q0: bool = is_mod_quarantined(srv, 0u32)
     let t1: bool = record_mod_trap(mut srv, 5u32, 100u64, "m5", "trap")
@@ -886,10 +900,11 @@ test "zero-heap-alloc hot idle poll, quarantine check, and trap recording" {
     provide {
         sys.SysC,
         std.sys.SystemFs,
+        std.sys.SystemEnv,
         std.sys.SystemRandom,
         std.sys.SystemClock,
     } {
-        let tmp_dir: str = "C:\\Users\\Lukem\\AppData\\Local\\Temp\\opencode\\agent-test-budget"
+        let tmp_dir: str = test_temp_dir("agent-test-budget")
         let _pre: bool = remove_tree_ok(tmp_dir)
 
         let srv: AgentServer = start_server(tmp_dir, "1.21.1", 0u32)
@@ -920,6 +935,7 @@ test "edge cases: NaN state floats, escaped Windows reload path, action defaults
     provide {
         sys.SysC,
         std.sys.SystemFs,
+        std.sys.SystemEnv,
         std.sys.SystemRandom,
         std.sys.SystemClock,
         std.sys.SystemNet,
@@ -950,7 +966,7 @@ test "edge cases: NaN state floats, escaped Windows reload path, action defaults
         assert finite_ok
 
         // Escaped Windows path in mod_reload, text fallback field, default instant=false, default path="", negative knob.
-        let r1: Vec<u8> = make_req("POST", "/act", 40004u32, TEST_TOKEN, "", "{\"type\":\"mod_reload\",\"slot\":0,\"path\":\"C:\\\\mods\\\\foo.dll\"}")
+        let r1: Vec<u8> = make_req("POST", "/act", 40004u32, TEST_TOKEN, "", "{\"type\":\"mod_reload\",\"slot\":0,\"path\":\"mods\\\\foo.dll\"}")
         assert split_resp(dispatch_http_request(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r1.view_of()).unwrap_or(Vec.new<u8>()).view_of()).0 == 200u16
         let r2: Vec<u8> = make_req("POST", "/act", 40004u32, TEST_TOKEN, "", "{\"type\":\"mod_reload\",\"slot\":1}")
         assert split_resp(dispatch_http_request(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, 0i32, r2.view_of()).unwrap_or(Vec.new<u8>()).view_of()).0 == 200u16
@@ -965,7 +981,7 @@ test "edge cases: NaN state floats, escaped Windows reload path, action defaults
 
         let rels: Vec<PendingReload> = take_pending_reloads(mut srv)
         assert rels.len() == 2u64
-        assert rels[0u64].path == "C:\\mods\\foo.dll"
+        assert rels[0u64].path == ".marrow/dev/mods/foo.dll"
         assert rels[1u64].path == ""
         assert take_pending_pack(mut srv) == .Some((5u32, false))
         let knobs: Vec<(str, f32)> = take_pending_knobs(mut srv)
@@ -977,7 +993,7 @@ test "edge cases: NaN state floats, escaped Windows reload path, action defaults
         assert ui.input(mut ui_ctx, "box", "", marrow.rect(0.0f32, 0.0f32, 80.0f32, 24.0f32)) == "via_text"
 
         // Live async tree_has wait resolves when widget appears on a subsequent frame.
-        let tmp_dir: str = "C:\\Users\\Lukem\\AppData\\Local\\Temp\\opencode\\agent-test-tree"
+        let tmp_dir: str = test_temp_dir("agent-test-tree")
         let _pre: bool = remove_tree_ok(tmp_dir)
         let live: AgentServer = start_server(tmp_dir, "1.7.10", 0u32)
         assert live.ready
@@ -1307,7 +1323,7 @@ test "wave6 GET /events, /record, /trace, /bench, and auth firewall (pure)" {
             && cr1.field("codec")?.as_str()? == "mvid_rle"
             && !cr1.field("flip_y")?.as_bool()?
             && cr1.field("max_frames")?.as_u64()? == 120u64
-            && cr1.field("out_path")?.as_str()? == "build/test.mvid"
+            && cr1.field("out_path")?.as_str()? == ".marrow/captures/build/test.mvid"
     } catch {
         std.json.Bad { .. } => false,
     }

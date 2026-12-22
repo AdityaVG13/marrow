@@ -129,7 +129,8 @@ pub struct TrapTracker {
 pub struct PendingReload {
     /// Target mod slot index (`0..255`).
     pub slot: u32
-    /// Optional path to the rebuilt dynamic library (`""` reloads the existing path).
+    /// Optional path to the rebuilt dynamic library resolved under `<game_dir>/.marrow/dev/`
+    /// (`""` reloads the existing path).
     pub path: str
 }
 
@@ -375,44 +376,161 @@ priv fn has_dotdot_segment(raw: [u8]) -> bool {
     false
 }
 
-/// Validates a non-empty filesystem path passed over the loopback HTTP API.
-/// Rejects oversized strings, control bytes (including NUL/CR/LF), `..` traversal segments,
-/// UNC/device/drive-relative leading backslashes, leading `//`, colons outside a canonical
-/// Windows drive root (`X:\` or `X:/`), and bare root or `.` paths. Clean absolute paths
-/// without traversal remain permitted for `marrow capture` and `mod_reload`.
-priv fn is_safe_path_str(path: str) -> bool {
+priv fn is_path_sep(b: u8) -> bool {
+    b == '/' || b == '\\'
+}
+
+priv fn is_invalid_path_char(b: u8) -> bool {
+    b == '<' || b == '>' || b == '"' || b == '|' || b == '?' || b == '*'
+}
+
+priv fn is_windows_reserved_device_seg(seg: [u8]) -> bool {
+    let end: u64 = seg.len()
+    while end > 0u64 && (seg[end - 1u64] == ' ' || seg[end - 1u64] == '.') {
+        end -= 1u64
+    }
+    if end == 0u64 {
+        return false
+    }
+    let stem_end: u64 = 0u64
+    while stem_end < end && seg[stem_end] != '.' {
+        stem_end += 1u64
+    }
+    while stem_end > 0u64 && seg[stem_end - 1u64] == ' ' {
+        stem_end -= 1u64
+    }
+    let stem: [u8] = seg[0u64..stem_end]
+    let sn: u64 = stem.len()
+    if sn == 3u64 {
+        return eq_str_bytes_icase("con", stem)
+            || eq_str_bytes_icase("prn", stem)
+            || eq_str_bytes_icase("aux", stem)
+            || eq_str_bytes_icase("nul", stem)
+    }
+    if sn == 4u64 {
+        let last: u8 = stem[3u64]
+        if last >= '1' && last <= '9' {
+            let pfx: [u8] = stem[0u64..3u64]
+            return eq_str_bytes_icase("com", pfx) || eq_str_bytes_icase("lpt", pfx)
+        }
+        return false
+    }
+    if sn == 6u64 {
+        return eq_str_bytes_icase("conin$", stem) || eq_str_bytes_icase("clock$", stem)
+    }
+    if sn == 7u64 {
+        return eq_str_bytes_icase("conout$", stem)
+    }
+    false
+}
+
+priv fn has_ext_icase(seg: [u8], ext: str) -> bool {
+    let eb: [u8] = ext
+    if seg.len() <= eb.len() {
+        return false
+    }
+    eq_ascii_icase(seg[(seg.len() - eb.len())..seg.len()], eb)
+}
+
+priv fn is_dev_lib_ext(seg: [u8]) -> bool {
+    has_ext_icase(seg, ".dll") || has_ext_icase(seg, ".dylib") || has_ext_icase(seg, ".so")
+}
+
+priv fn is_capture_ext(seg: [u8]) -> bool {
+    has_ext_icase(seg, ".mvid")
+        || has_ext_icase(seg, ".mp4")
+        || has_ext_icase(seg, ".webm")
+        || has_ext_icase(seg, ".mkv")
+        || has_ext_icase(seg, ".png")
+        || has_ext_icase(seg, ".webp")
+}
+
+/// Validates a strictly relative file path intended to be confined under a Marrow root.
+/// Rejects empty or oversized paths, leading `-` option injection, ASCII control bytes
+/// (including NUL/CR/LF/DEL), leading/trailing separators, empty segments (`//`, `\\`),
+/// `.` and `..` segments, any colon (drive letters, URL schemes, NTFS ADS), invalid
+/// Windows filename characters (`< > " | ? *`), trailing spaces or dots on any segment,
+/// and Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`-`COM9`,
+/// `LPT1`-`LPT9`, `CONIN$`, `CONOUT$`, `CLOCK$`) on any segment.
+/// Returns the byte offset of the final segment when valid, or `.None` when rejected.
+priv fn validate_confined_rel_path(path: str) -> Option<u64> {
     let raw: [u8] = path
     let n: u64 = raw.len()
     if n == 0u64 || n > MAX_PATH_STR_BYTES {
-        return false
+        return .None
     }
-    if has_ctrl_byte(path) || has_dotdot_segment(raw) {
-        return false
+    if raw[0u64] == '-' || is_path_sep(raw[0u64]) || is_path_sep(raw[n - 1u64]) {
+        return .None
     }
-    if raw[0u64] == '\\' {
-        return false
-    }
-    if raw[0u64] == '/' && n >= 2u64 && raw[1u64] == '/' {
-        return false
-    }
-    let has_drive: bool = n >= 3u64
-        && is_ascii_alpha(raw[0u64])
-        && raw[1u64] == ':'
-        && (raw[2u64] == '\\' || raw[2u64] == '/')
+    let last_seg_start: u64 = 0u64
+    let seg_start: u64 = 0u64
     let i: u64 = 0u64
-    while i < n {
-        if raw[i] == ':' && !(has_drive && i == 1u64) {
-            return false
+    while i <= n {
+        let at_sep: bool = i == n || is_path_sep(raw[i])
+        if !at_sep {
+            let b: u8 = raw[i]
+            if b < 32u8 || b == 127u8 || b == ':' || is_invalid_path_char(b) {
+                return .None
+            }
+        } else {
+            let seg_len: u64 = i - seg_start
+            if seg_len == 0u64 {
+                return .None
+            }
+            let seg: [u8] = raw[seg_start..i]
+            let tail: u8 = seg[seg_len - 1u64]
+            if tail == ' ' || tail == '.' {
+                return .None
+            }
+            if seg_len == 1u64 && seg[0u64] == '.' {
+                return .None
+            }
+            if seg_len == 2u64 && seg[0u64] == '.' && seg[1u64] == '.' {
+                return .None
+            }
+            if is_windows_reserved_device_seg(seg) {
+                return .None
+            }
+            last_seg_start = seg_start
+            seg_start = i + 1u64
         }
         i += 1u64
     }
-    if n == 1u64 && (raw[0u64] == '/' || raw[0u64] == '.') {
+    .Some(last_seg_start)
+}
+
+/// Returns `true` when `path` is a safe relative dynamic-library path for confinement
+/// under `<game_dir>/.marrow/dev/` with a `.dll`, `.dylib`, or `.so` extension.
+pub fn is_safe_dev_rel_path(path: str) -> bool {
+    let .Some(leaf_start) = validate_confined_rel_path(path) else {
         return false
     }
-    if has_drive && n == 3u64 {
+    let raw: [u8] = path
+    is_dev_lib_ext(raw[leaf_start..raw.len()])
+}
+
+/// Returns `true` when `path` is a safe relative capture or screenshot file path for
+/// confinement under `<game_dir>/.marrow/captures/` with a `.mvid`, `.mp4`, `.webm`,
+/// `.mkv`, `.png`, or `.webp` extension.
+pub fn is_safe_capture_rel_path(path: str) -> bool {
+    let .Some(leaf_start) = validate_confined_rel_path(path) else {
         return false
     }
-    true
+    let raw: [u8] = path
+    is_capture_ext(raw[leaf_start..raw.len()])
+}
+
+priv fn normalize_rel_slashes(path: str) -> str {
+    let raw: [u8] = path
+    let n: u64 = raw.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = raw[i]
+        out.push_byte(if b == '\\' { '/' } else { b })
+        i += 1u64
+    }
+    finish_utf8(out)
 }
 
 priv fn f64_to_finite_f32(v: f64) -> Option<f32> {
@@ -687,6 +805,140 @@ pub fn control_json_path(game_dir: str) -> str {
     join_path(marrow_dir_path(game_dir), "control.json")
 }
 
+/// Returns the canonical `<game_dir>/.marrow/dev` confinement root for `mod_reload`.
+pub fn marrow_dev_dir_path(game_dir: str) -> str {
+    join_path(marrow_dir_path(game_dir), "dev")
+}
+
+/// Returns the canonical `<game_dir>/.marrow/captures` confinement root for recordings
+/// and screenshot outputs.
+pub fn marrow_captures_dir_path(game_dir: str) -> str {
+    join_path(marrow_dir_path(game_dir), "captures")
+}
+
+priv fn normalize_dev_rel_path(game_dir: str, rel_path: str) -> Option<str> {
+    if has_ctrl_byte(game_dir) || !is_safe_dev_rel_path(rel_path) {
+        return .None
+    }
+    let norm: str = normalize_rel_slashes(rel_path)
+    let full: str = join_path(marrow_dev_dir_path(game_dir), norm)
+    if full.len() > MAX_PATH_STR_BYTES {
+        return .None
+    }
+    .Some(move norm)
+}
+
+priv fn normalize_capture_rel_path(game_dir: str, rel_path: str) -> Option<str> {
+    if has_ctrl_byte(game_dir) || !is_safe_capture_rel_path(rel_path) {
+        return .None
+    }
+    let norm: str = normalize_rel_slashes(rel_path)
+    let full: str = join_path(marrow_captures_dir_path(game_dir), norm)
+    if full.len() > MAX_PATH_STR_BYTES {
+        return .None
+    }
+    .Some(move norm)
+}
+
+/// Lexically resolves `rel_path` strictly under `<game_dir>/.marrow/dev/` after
+/// verifying traversal, device-name, and `.dll`/`.dylib`/`.so` extension rules.
+/// Returns `.None` if `rel_path` is invalid or escapes the confined root.
+pub fn resolve_dev_path(game_dir: str, rel_path: str) -> Option<str> {
+    let .Some(norm) = normalize_dev_rel_path(game_dir, rel_path) else {
+        return .None
+    }
+    .Some(join_path(marrow_dev_dir_path(game_dir), norm))
+}
+
+/// Lexically resolves `rel_path` strictly under `<game_dir>/.marrow/captures/` after
+/// verifying traversal, device-name, and capture extension rules.
+/// Returns `.None` if `rel_path` is invalid or escapes the confined root.
+pub fn resolve_capture_path(game_dir: str, rel_path: str) -> Option<str> {
+    let .Some(norm) = normalize_capture_rel_path(game_dir, rel_path) else {
+        return .None
+    }
+    .Some(join_path(marrow_captures_dir_path(game_dir), norm))
+}
+
+priv fn lstat_entry_kind(path: str) -> u8 needs { std.sys.Fs } {
+    // 0 = error (fail closed), 1 = NotFound, 2 = Dir, 3 = File, 4 = Symlink/Other.
+    try {
+        let st: std.sys.Stat = std.sys.Fs.lstat(path)?
+        if st.kind == std.sys.FileKind.Dir {
+            2u8
+        } else if st.kind == std.sys.FileKind.File {
+            3u8
+        } else {
+            4u8
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => if kind == std.sys.IoKind.NotFound { 1u8 } else { 0u8 },
+    }
+}
+
+priv fn is_confined_no_symlink(game_dir: str, subroot: str, norm_rel: str) -> bool needs { std.sys.Fs } {
+    let cur: str = marrow_dir_path(game_dir)
+    let k0: u8 = lstat_entry_kind(cur)
+    if k0 == 1u8 { return true }
+    if k0 != 2u8 { return false }
+
+    cur = join_path(cur, subroot)
+    let k1: u8 = lstat_entry_kind(cur)
+    if k1 == 1u8 { return true }
+    if k1 != 2u8 { return false }
+
+    let raw: [u8] = norm_rel
+    let n: u64 = raw.len()
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || raw[i] == '/' {
+            let seg: str = std.text.from_utf8_lossy(raw[seg_start..i])
+            cur = join_path(cur, seg)
+            let is_last: bool = i == n
+            let k: u8 = lstat_entry_kind(cur)
+            if k == 1u8 {
+                return true
+            }
+            if is_last {
+                return k == 3u8
+            }
+            if k != 2u8 {
+                return false
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Resolves `rel_path` strictly under `<game_dir>/.marrow/dev/` and additionally
+/// checks via `std.sys.Fs.lstat` that `.marrow`, `.marrow/dev`, and every existing
+/// component of `rel_path` are free of symlinks and special files.
+pub fn resolve_dev_path_checked(game_dir: str, rel_path: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(norm) = normalize_dev_rel_path(game_dir, rel_path) else {
+        return .None
+    }
+    if !is_confined_no_symlink(game_dir, "dev", norm) {
+        return .None
+    }
+    .Some(join_path(marrow_dev_dir_path(game_dir), norm))
+}
+
+/// Resolves `rel_path` strictly under `<game_dir>/.marrow/captures/` and additionally
+/// checks via `std.sys.Fs.lstat` that `.marrow`, `.marrow/captures`, and every
+/// existing component of `rel_path` are free of symlinks and special files.
+pub fn resolve_capture_path_checked(game_dir: str, rel_path: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(norm) = normalize_capture_rel_path(game_dir, rel_path) else {
+        return .None
+    }
+    if !is_confined_no_symlink(game_dir, "captures", norm) {
+        return .None
+    }
+    .Some(join_path(marrow_captures_dir_path(game_dir), norm))
+}
+
 priv fn encode_hex_lower(raw: [u8]) -> str {
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len() * 2u64)
     let i: u64 = 0u64
@@ -709,69 +961,108 @@ priv fn try_remove_file(path: str) -> bool needs { std.sys.Fs } {
 }
 
 priv fn write_control_atomic(dir: str, path: str, data: [u8]) -> bool needs { std.sys.Fs } {
-    let mk_ok: bool = try {
-        std.sys.Fs.make_dir_all(dir)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-    if !mk_ok {
+    if dir.len() == 0u64 || path.len() == 0u64 || has_ctrl_byte(dir) || has_ctrl_byte(path) {
         return false
     }
-    // Prefer an exclusive sibling temp file created with POSIX mode 0600 (`384`).
-    let (seed_pid, seed_nonce) = std.sys.Fs.temp_seed("control.json")
-    let tmp_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(path.len() + 48u64)
-    tmp_b.push_str(path)
-    tmp_b.push_str(".tmp.")
-    push_dec_i64(mut tmp_b, seed_pid.to_i64())
-    tmp_b.push_byte('.')
-    push_dec_u64(mut tmp_b, seed_nonce)
-    let tmp_path: str = finish_utf8(tmp_b)
-    let staged_ok: bool = try {
-        let fd: std.os.Fd = std.sys.Fs.open_mode_os(
-            std.path.OsPath.from_str(tmp_path),
-            std.sys.OpenHow.CreateNew,
-            384u32,
-        )?
-        let wrote: bool = try {
-            std.sys.Fs.write_all(fd, data)?
+    // Ensure the parent of `.marrow` exists, then create `.marrow` with POSIX mode 0700 (448).
+    // If `.marrow` already exists, verify via lstat that it is a real directory (not a symlink).
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent_in(std.path.host_flavor(), dir)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    if parent_opt is .Some(parent_dir) && parent_dir.len() > 0u64 {
+        let p_ok: bool = try {
+            std.sys.Fs.make_dir_all(parent_dir)?
             true
         } catch {
             std.sys.IoError { .. } => false,
         }
-        let closed: bool = try {
-            std.sys.Fs.close(move fd)?
-            true
-        } catch {
-            std.sys.IoError { .. } => false,
+        if !p_ok {
+            return false
         }
-        if !wrote || !closed {
-            let _cleaned: bool = try_remove_file(tmp_path)
-            false
-        } else {
-            try {
-                std.sys.Fs.rename(tmp_path, path)?
+    }
+    let dir_state: u8 = try {
+        std.sys.Fs.create_dir_mode(dir, 448u32)?
+        1u8
+    } catch {
+        std.sys.IoError { kind, .. } => if kind == std.sys.IoKind.Exists { 2u8 } else { 0u8 },
+    }
+    if dir_state == 0u8 {
+        return false
+    }
+    if dir_state == 2u8 && lstat_entry_kind(dir) != 2u8 {
+        return false
+    }
+    // Refuse to replace a symlink, directory, or special file at `path`.
+    let dst_kind: u8 = lstat_entry_kind(path)
+    if dst_kind != 1u8 && dst_kind != 3u8 {
+        return false
+    }
+    // Stage into an exclusive sibling temp file created with POSIX mode 0600 (384).
+    // Fail closed on any error; never fall back to default-umask `std.sys.Fs.write_atomic`.
+    // Note (MS1-03): `sys.SysC` does not currently expose a Windows NTFS DACL helper.
+    // Once MS1-03 lands the current-user-only DACL symbol in
+    // `packages/engine/sys/c/ipc_win_posix.c`, wire it here for both `dir` and `tmp_path`
+    // so `control.json` enforces user-only permissions on Windows NTFS as well as POSIX.
+    let attempt: u64 = 0u64
+    while attempt < 8u64 {
+        let (seed_pid, seed_nonce) = std.sys.Fs.temp_seed("control.json")
+        let tmp_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(path.len() + 64u64)
+        tmp_b.push_str(path)
+        tmp_b.push_str(".tmp.")
+        push_dec_i64(mut tmp_b, seed_pid.to_i64())
+        tmp_b.push_byte('.')
+        push_dec_u64(mut tmp_b, seed_nonce)
+        if attempt > 0u64 {
+            tmp_b.push_byte('.')
+            push_dec_u64(mut tmp_b, attempt)
+        }
+        let tmp_path: str = finish_utf8(tmp_b)
+        let rc: u8 = try {
+            let fd: std.os.Fd = std.sys.Fs.open_mode_os(
+                std.path.OsPath.from_str(tmp_path),
+                std.sys.OpenHow.CreateNew,
+                384u32,
+            )?
+            let wrote: bool = try {
+                std.sys.Fs.write_all(fd, data)?
                 true
             } catch {
-                std.sys.IoError { .. } => {
-                    let _cleaned: bool = try_remove_file(tmp_path)
-                    false
-                },
+                std.sys.IoError { .. } => false,
             }
+            let closed: bool = try {
+                std.sys.Fs.close(move fd)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !wrote || !closed {
+                let _cleaned: bool = try_remove_file(tmp_path)
+                0u8
+            } else {
+                try {
+                    std.sys.Fs.rename(tmp_path, path)?
+                    1u8
+                } catch {
+                    std.sys.IoError { .. } => {
+                        let _cleaned: bool = try_remove_file(tmp_path)
+                        0u8
+                    },
+                }
+            }
+        } catch {
+            std.sys.IoError { kind, .. } => if kind == std.sys.IoKind.Exists { 2u8 } else { 0u8 },
         }
-    } catch {
-        std.sys.IoError { .. } => false,
+        if rc == 1u8 {
+            return true
+        }
+        if rc == 0u8 {
+            return false
+        }
+        attempt += 1u64
     }
-    if staged_ok {
-        return true
-    }
-    // Fallback to `std.sys.Fs.write_atomic` (for example on virtual/in-memory filesystems).
-    try {
-        std.sys.Fs.write_atomic(path, data)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
+    false
 }
 
 priv fn hex_val(b: u8) -> Option<u8> {
@@ -1792,7 +2083,7 @@ priv fn parse_action_bytes(raw: [u8]) -> Option<AgentAction> {
             .None => "",
             .Some(pc) => try { pc.as_str()? } catch { std.json.Bad { .. } => return .None },
         }
-        if path.len() > 0u64 && !is_safe_path_str(path) { return .None }
+        if path.len() > 0u64 && !is_safe_dev_rel_path(path) { return .None }
         return .Some(.ModReload(slot.to_u32(), move path))
     }
 
@@ -1885,7 +2176,11 @@ pub fn apply_action(
             wire.put_u32_le(mut frame.bytes, wire.HF_STEP_REMAINING, srv.step_budget)
         },
         .ModReload(slot, path) => {
-            srv.pending_reloads.push(PendingReload { slot: slot, path: move path })
+            if path.len() == 0u64 {
+                srv.pending_reloads.push(PendingReload { slot: slot, path: "" })
+            } else if resolve_dev_path(srv.game_dir, path) is .Some(resolved) {
+                srv.pending_reloads.push(PendingReload { slot: slot, path: move resolved })
+            }
         },
         .ModToggle(slot, enabled) => {
             srv.pending_toggles.push((slot, enabled))
@@ -2592,11 +2887,23 @@ priv enum DispatchOutcome {
     Reply(std.bytes.Bytes),
     Parked,
     Screenshot(u64, u64),
+    ModReload(u32, str),
+    RecordStart(video.RecordConfig, str, u64),
 }
 
-/// Pure variant of `dispatch_http_request` requiring neither `sys.SysC` nor `std.sys.Clock`.
-/// Enforces the exact same HTTP/1.1 security firewall and routing for every endpoint except
-/// `GET /screenshot`, which returns `503 {"error":"gpu_unavailable"}`.
+priv fn has_disallowed_screenshot_path_param(query: [u8]) -> bool {
+    let k_out_path: [u8] = "out_path"
+    let k_out: [u8] = "out"
+    let k_path: [u8] = "path"
+    find_query_param_bytes(query, k_out_path) is .Some(_)
+        || find_query_param_bytes(query, k_out) is .Some(_)
+        || find_query_param_bytes(query, k_path) is .Some(_)
+}
+
+/// Pure variant of `dispatch_http_request` requiring neither `sys.SysC`, `std.sys.Clock`,
+/// nor `std.sys.Fs`. Enforces the exact same HTTP/1.1 security firewall, lexical path
+/// confinement, and routing for every endpoint except `GET /screenshot`, which returns
+/// `503 {"error":"gpu_unavailable"}`, and filesystem `lstat` symlink checks.
 pub fn dispatch_http_pure(
     mut srv: AgentServer,
     mut frame: wire.HostFrame,
@@ -2610,6 +2917,13 @@ pub fn dispatch_http_pure(
         .Reply(b) => .Some(std.bytes.Bytes.into_vec(move b)),
         .Parked => .None,
         .Screenshot(_qs, _qe) => .Some(std.bytes.Bytes.into_vec(build_json_response(503u16, "{\"error\":\"gpu_unavailable\"}"))),
+        .ModReload(slot, norm_rel) => {
+            apply_action(mut srv, mut frame, mut ui_ctx, .ModReload(slot, move norm_rel))
+            .Some(std.bytes.Bytes.into_vec(build_json_response(200u16, "{\"ok\":true}")))
+        },
+        .RecordStart(cfg, norm_rel, ts) => {
+            .Some(std.bytes.Bytes.into_vec(commit_record_start(mut srv, mut frame, cfg, norm_rel, ts)))
+        },
     }
 }
 
@@ -2623,7 +2937,7 @@ pub fn dispatch_http_request(
     mut gpu_ctx: gpu.GpuPipeline,
     client_id: i32,
     raw_req: [u8],
-) -> Option<Vec<u8>> needs { sys.SysC, std.sys.Clock } {
+) -> Option<Vec<u8>> needs { sys.SysC, std.sys.Clock, std.sys.Fs } {
     match dispatch_http_bytes(mut srv, mut frame, mut ui_ctx, mut gpu_ctx, client_id, raw_req) {
         .Some(b) => .Some(std.bytes.Bytes.into_vec(move b)),
         .None => .None,
@@ -2637,12 +2951,25 @@ priv fn dispatch_http_bytes(
     mut gpu_ctx: gpu.GpuPipeline,
     client_id: i32,
     raw_req: [u8],
-) -> Option<std.bytes.Bytes> needs { sys.SysC, std.sys.Clock } {
+) -> Option<std.bytes.Bytes> needs { sys.SysC, std.sys.Clock, std.sys.Fs } {
     let now_ns: u64 = std.sys.Clock.now()
     match dispatch_http_core(mut srv, mut frame, mut ui_ctx, gpu_ctx, client_id, now_ns, raw_req) {
         .Reply(b) => .Some(move b),
         .Parked => .None,
         .Screenshot(qs, qe) => .Some(handle_screenshot_request(frame, mut gpu_ctx, raw_req[qs..qe])),
+        .ModReload(slot, norm_rel) => {
+            if !is_confined_no_symlink(srv.game_dir, "dev", norm_rel) {
+                return .Some(build_json_response(403u16, "{\"error\":\"forbidden_path\"}"))
+            }
+            apply_action(mut srv, mut frame, mut ui_ctx, .ModReload(slot, move norm_rel))
+            .Some(build_json_response(200u16, "{\"ok\":true}"))
+        },
+        .RecordStart(cfg, norm_rel, ts) => {
+            if !is_confined_no_symlink(srv.game_dir, "captures", norm_rel) {
+                return .Some(build_json_response(403u16, "{\"error\":\"forbidden_path\"}"))
+            }
+            .Some(commit_record_start(mut srv, mut frame, cfg, norm_rel, ts))
+        },
     }
 }
 
@@ -2732,9 +3059,21 @@ priv fn dispatch_http_core(
     if eq_str_bytes("/act", path) {
         if !is_post { return .Reply(build_json_response(405u16, "{\"error\":\"method_not_allowed\"}")) }
         match parse_action_bytes(body) {
-            .Some(act) => {
-                apply_action(mut srv, mut frame, mut ui_ctx, move act)
-                return .Reply(build_json_response(200u16, "{\"ok\":true}"))
+            .Some(act) => match move act {
+                .ModReload(slot, rel_path) => {
+                    if rel_path.len() > 0u64 {
+                        let .Some(norm_rel) = normalize_dev_rel_path(srv.game_dir, rel_path) else {
+                            return .Reply(build_json_response(400u16, "{\"error\":\"bad_action\"}"))
+                        }
+                        return .ModReload(slot, move norm_rel)
+                    }
+                    apply_action(mut srv, mut frame, mut ui_ctx, .ModReload(slot, ""))
+                    return .Reply(build_json_response(200u16, "{\"ok\":true}"))
+                },
+                other => {
+                    apply_action(mut srv, mut frame, mut ui_ctx, move other)
+                    return .Reply(build_json_response(200u16, "{\"ok\":true}"))
+                },
             },
             .None => return .Reply(handle_bot_media_action(mut srv, frame, mut ui_ctx, body)),
         }
@@ -2748,6 +3087,9 @@ priv fn dispatch_http_core(
     }
     if eq_str_bytes("/screenshot", path) {
         if !is_get { return .Reply(build_json_response(405u16, "{\"error\":\"method_not_allowed\"}")) }
+        if has_disallowed_screenshot_path_param(query) {
+            return .Reply(build_json_response(400u16, "{\"error\":\"bad_query\"}"))
+        }
         return .Screenshot(q_start, q_end)
     }
     if eq_str_bytes("/bench", path) {
@@ -2778,7 +3120,15 @@ priv fn dispatch_http_core(
     }
     if eq_str_bytes("/record/start", path) {
         if !is_post { return .Reply(build_json_response(405u16, "{\"error\":\"method_not_allowed\"}")) }
-        return .Reply(handle_record_start(mut srv, mut frame, body, now_ns))
+        match parse_record_start(srv, frame, body) {
+            .Err(resp) => return .Reply(move resp),
+            .Ready(cfg, norm_rel) => {
+                if norm_rel.len() == 0u64 {
+                    return .Reply(commit_record_start(mut srv, mut frame, cfg, "", now_ns))
+                }
+                return .RecordStart(cfg, move norm_rel, now_ns)
+            },
+        }
     }
     if eq_str_bytes("/record/stop", path) {
         if !is_post { return .Reply(build_json_response(405u16, "{\"error\":\"method_not_allowed\"}")) }
@@ -2841,7 +3191,7 @@ pub fn poll_once(
     mut frame: wire.HostFrame,
     mut ui_ctx: ui.UiContext,
     mut gpu_ctx: gpu.GpuPipeline,
-) -> u32 needs { sys.SysC, std.sys.Clock } {
+) -> u32 needs { sys.SysC, std.sys.Clock, std.sys.Fs } {
     if !srv.ready {
         return 0u32
     }

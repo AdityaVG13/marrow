@@ -2,27 +2,187 @@ namespace video
 
 // Pure `ffmpeg` CLI argument builder for raw RGBA8 `pipe:0` capture.
 // Produces `cmd.args` (excluding the `"ffmpeg"` binary name itself) for
-// `std.sys.command("ffmpeg")`, with leading-dash and control-byte rejection
-// on `out_path`.
+// `std.sys.command("ffmpeg")`, rejecting protocol URLs, traversal segments,
+// leading-dash option injection, control bytes, UNC/device paths, and Windows
+// reserved device names on both output and optional audio input paths.
 
-/// Returns `true` when `out_path` is safe to pass as an `ffmpeg` output argument:
-/// non-empty, does not start with `'-'` (preventing `ffmpeg` option injection),
-/// and contains no NUL, CR, or LF bytes.
-pub fn is_safe_out_path(out_path: str) -> bool {
-    let raw: [u8] = out_path
-    let n: u64 = raw.len()
-    if n == 0u64 || raw[0] == '-' {
+priv const MAX_FFMPEG_PATH_BYTES: u64 = 4096u64
+
+priv fn ff_is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn ff_ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn ff_eq_str_icase(lit: str, seg: [u8]) -> bool {
+    let lb: [u8] = lit
+    if lb.len() != seg.len() {
         return false
     }
     let i: u64 = 0u64
-    while i < n {
-        let b: u8 = raw[i]
-        if b == 0u8 || b == 10u8 || b == 13u8 {
+    while i < lb.len() {
+        if ff_ascii_lower(lb[i]) != ff_ascii_lower(seg[i]) {
             return false
         }
         i += 1u64
     }
     true
+}
+
+priv fn ff_is_sep(b: u8) -> bool {
+    b == '/' || b == '\\'
+}
+
+priv fn ff_is_invalid_char(b: u8) -> bool {
+    b == '<' || b == '>' || b == '"' || b == '|' || b == '?' || b == '*'
+}
+
+priv fn ff_is_windows_reserved_device_seg(seg: [u8]) -> bool {
+    let end: u64 = seg.len()
+    while end > 0u64 && (seg[end - 1u64] == ' ' || seg[end - 1u64] == '.') {
+        end -= 1u64
+    }
+    if end == 0u64 {
+        return false
+    }
+    let stem_end: u64 = 0u64
+    while stem_end < end && seg[stem_end] != '.' {
+        stem_end += 1u64
+    }
+    while stem_end > 0u64 && seg[stem_end - 1u64] == ' ' {
+        stem_end -= 1u64
+    }
+    let stem: [u8] = seg[0u64..stem_end]
+    let sn: u64 = stem.len()
+    if sn == 3u64 {
+        return ff_eq_str_icase("con", stem)
+            || ff_eq_str_icase("prn", stem)
+            || ff_eq_str_icase("aux", stem)
+            || ff_eq_str_icase("nul", stem)
+    }
+    if sn == 4u64 {
+        let last: u8 = stem[3u64]
+        if last >= '1' && last <= '9' {
+            let pfx: [u8] = stem[0u64..3u64]
+            return ff_eq_str_icase("com", pfx) || ff_eq_str_icase("lpt", pfx)
+        }
+        return false
+    }
+    if sn == 6u64 {
+        return ff_eq_str_icase("conin$", stem) || ff_eq_str_icase("clock$", stem)
+    }
+    if sn == 7u64 {
+        return ff_eq_str_icase("conout$", stem)
+    }
+    false
+}
+
+/// Zero-allocation validator for local filesystem paths passed to `ffmpeg`.
+/// Rejects empty, blank, or oversized strings; leading `-` option injection; ASCII
+/// control bytes (including NUL, TAB, CR, LF, DEL); UNC/device/drive-relative leading
+/// backslashes and leading `//`; any colon outside a canonical Windows drive root
+/// (`X:\` or `X:/`, blocking URL schemes such as `http://`, `https://`, `tcp://`,
+/// `udp://`, `ftp://`, `rtmp://`, `pipe:`, `concat:`, `file:`, `tee:`, drive-relative
+/// `C:foo`, and NTFS ADS); invalid characters (`< > " | ? *`); trailing separators;
+/// empty, `.`, or `..` segments; trailing spaces or dots on any segment; and Windows
+/// reserved device names.
+priv fn is_safe_ffmpeg_path(path: str) -> bool {
+    let raw: [u8] = path
+    let n: u64 = raw.len()
+    if n == 0u64 || n > MAX_FFMPEG_PATH_BYTES {
+        return false
+    }
+    let first: u8 = raw[0u64]
+    if first == '-' || first == '\\' {
+        return false
+    }
+    if first == '/' && n >= 2u64 && raw[1u64] == '/' {
+        return false
+    }
+    let has_drive: bool = n >= 3u64
+        && ff_is_ascii_alpha(first)
+        && raw[1u64] == ':'
+        && ff_is_sep(raw[2u64])
+    if ff_is_sep(raw[n - 1u64]) {
+        return false
+    }
+    let has_non_space: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = raw[i]
+        if b < 32u8 || b == 127u8 || ff_is_invalid_char(b) {
+            return false
+        }
+        if b != ' ' {
+            has_non_space = true
+        }
+        if b == ':' && !(has_drive && i == 1u64) {
+            return false
+        }
+        i += 1u64
+    }
+    if !has_non_space {
+        return false
+    }
+    let seg_start: u64 = if has_drive {
+        3u64
+    } else if first == '/' {
+        1u64
+    } else {
+        0u64
+    }
+    if seg_start >= n {
+        return false
+    }
+    let j: u64 = seg_start
+    while j <= n {
+        let at_sep: bool = j == n || ff_is_sep(raw[j])
+        if at_sep {
+            let seg_len: u64 = j - seg_start
+            if seg_len == 0u64 {
+                return false
+            }
+            let seg: [u8] = raw[seg_start..j]
+            let tail: u8 = seg[seg_len - 1u64]
+            if tail == ' ' || tail == '.' {
+                return false
+            }
+            if seg_len == 1u64 && seg[0u64] == '.' {
+                return false
+            }
+            if seg_len == 2u64 && seg[0u64] == '.' && seg[1u64] == '.' {
+                return false
+            }
+            if ff_is_windows_reserved_device_seg(seg) {
+                return false
+            }
+            seg_start = j + 1u64
+        }
+        j += 1u64
+    }
+    true
+}
+
+/// Returns `true` when `out_path` is a safe local filesystem path for an `ffmpeg`
+/// output argument (no URL schemes, no `..` traversal, no leading `-`, no control
+/// bytes, no UNC/device paths, and no Windows reserved device names).
+pub fn is_safe_out_path(out_path: str) -> bool {
+    is_safe_ffmpeg_path(out_path)
+}
+
+/// Returns `true` when `in_path` is a safe local filesystem path for an `ffmpeg`
+/// input argument (such as an optional WAV audio track from `ALSOFT_WAVE_OUT`).
+pub fn is_safe_input_path(in_path: str) -> bool {
+    is_safe_ffmpeg_path(in_path)
+}
+
+priv fn prefix_file_proto(path: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(5u64 + path.len())
+    out.push_str("file:")
+    out.push_str(path)
+    finish_utf8(out)
 }
 
 priv fn clamp_u8(v: u8, lo: u8, hi: u8) -> u8 {
@@ -42,24 +202,49 @@ priv fn videotoolbox_quality(crf: u8) -> u8 {
 }
 
 /// Builds the `ffmpeg` CLI argument vector (for `std.sys.command("ffmpeg").args`)
-/// consuming raw RGBA8 frames from `pipe:0` and writing to `out_path`.
-///
-/// Returns an empty `Vec<str>` when:
-/// - `out_path` is empty, starts with `'-'`, or contains NUL/CR/LF bytes;
-/// - `cfg.width`, `cfg.height`, or `cfg.fps` is zero or exceeds `MAX_DIM`/`MAX_FRAME_PIXELS`/`MAX_FPS`;
-/// - `cfg.codec` is `RecordCodec.MvidRle` (encoded natively in pure Blood without `ffmpeg`).
-///
-/// For `RecordCodec.Mp4H264`, selects `h264_nvenc` when `use_nvenc` is `true`, else
-/// `h264_videotoolbox` when `use_videotoolbox` is `true`, else `libx264`, and emits
-/// `-pix_fmt yuv420p -movflags +faststart`. Callers targeting `yuv420p` should supply
-/// even `width` and `height`.
+/// consuming raw RGBA8 frames from `pipe:0` and writing to `out_path` with no audio
+/// (`-an`). Equivalent to `build_ffmpeg_argv_with_audio(cfg, out_path, "", use_nvenc,
+/// use_videotoolbox)`.
 pub fn build_ffmpeg_argv(
     cfg: RecordConfig,
     out_path: str,
     use_nvenc: bool,
     use_videotoolbox: bool,
 ) -> Vec<str> {
+    build_ffmpeg_argv_with_audio(cfg, out_path, "", use_nvenc, use_videotoolbox)
+}
+
+/// Builds the `ffmpeg` CLI argument vector (for `std.sys.command("ffmpeg").args`)
+/// consuming raw RGBA8 frames from `pipe:0`, optionally muxing a local audio input
+/// file at `audio_path` (for example a WAV file recorded via `ALSOFT_WAVE_OUT`), and
+/// writing to `out_path`.
+///
+/// Each filesystem input and output path is prefixed with `file:` and guarded by a
+/// per-stream `-protocol_whitelist file` option (with `-protocol_whitelist pipe` on the
+/// `pipe:0` rawvideo input and `--` before the output operand) so `ffmpeg` cannot open
+/// network or arbitrary protocols.
+///
+/// When `audio_path` is empty, emits `-an`. When `audio_path` is non-empty, encodes
+/// Opus (`-c:a libopus -b:a 96k -shortest`) for `RecordCodec.WebmVp9` and AAC
+/// (`-c:a aac -b:a 128k -shortest`) for `RecordCodec.Mp4H264`.
+///
+/// Returns an empty `Vec<str>` when:
+/// - `out_path` fails `is_safe_out_path`, or a non-empty `audio_path` fails `is_safe_input_path`;
+/// - `cfg.width`, `cfg.height`, or `cfg.fps` is zero or exceeds `MAX_DIM`/`MAX_FRAME_PIXELS`/`MAX_FPS`;
+/// - `cfg.codec` is `RecordCodec.MvidRle` (encoded natively in pure Blood without `ffmpeg`);
+/// - `audio_path` is non-empty and `cfg.codec` is `RecordCodec.PngSeq` (no audio container).
+pub fn build_ffmpeg_argv_with_audio(
+    cfg: RecordConfig,
+    out_path: str,
+    audio_path: str,
+    use_nvenc: bool,
+    use_videotoolbox: bool,
+) -> Vec<str> {
     if !is_safe_out_path(out_path) {
+        return []
+    }
+    let has_audio: bool = audio_path.len() > 0u64
+    if has_audio && !is_safe_input_path(audio_path) {
         return []
     }
     if checked_frame_pixels(cfg.width, cfg.height, MAX_FRAME_PIXELS) is .None {
@@ -71,6 +256,9 @@ pub fn build_ffmpeg_argv(
     if cfg.codec == RecordCodec.MvidRle {
         return []
     }
+    if has_audio && cfg.codec == RecordCodec.PngSeq {
+        return []
+    }
 
     let size_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
     push_dec_u64(mut size_buf, cfg.width.to_u64())
@@ -79,11 +267,13 @@ pub fn build_ffmpeg_argv(
     let size_arg: str = finish_utf8(size_buf)
     let fps_arg: str = fmt_u64(cfg.fps.to_u64())
 
-    let args: Vec<str> = Vec.with_capacity<str>(28u64)
+    let args: Vec<str> = Vec.with_capacity<str>(42u64)
     args.push("-hide_banner")
     args.push("-loglevel")
     args.push("error")
     args.push("-y")
+    args.push("-protocol_whitelist")
+    args.push("pipe")
     args.push("-f")
     args.push("rawvideo")
     args.push("-pix_fmt")
@@ -94,11 +284,19 @@ pub fn build_ffmpeg_argv(
     args.push(fps_arg)
     args.push("-i")
     args.push("pipe:0")
+    if has_audio {
+        args.push("-protocol_whitelist")
+        args.push("file")
+        args.push("-i")
+        args.push(prefix_file_proto(audio_path))
+    }
     if cfg.flip_y {
         args.push("-vf")
         args.push("vflip")
     }
-    args.push("-an")
+    if !has_audio {
+        args.push("-an")
+    }
 
     match cfg.codec {
         RecordCodec.Mp4H264 => {
@@ -131,6 +329,13 @@ pub fn build_ffmpeg_argv(
             args.push("yuv420p")
             args.push("-movflags")
             args.push("+faststart")
+            if has_audio {
+                args.push("-c:a")
+                args.push("aac")
+                args.push("-b:a")
+                args.push("128k")
+                args.push("-shortest")
+            }
         },
         RecordCodec.WebmVp9 => {
             let crf: u8 = clamp_u8(cfg.crf, 0u8, MAX_CRF_VP9)
@@ -144,6 +349,13 @@ pub fn build_ffmpeg_argv(
             args.push("1")
             args.push("-pix_fmt")
             args.push("yuv420p")
+            if has_audio {
+                args.push("-c:a")
+                args.push("libopus")
+                args.push("-b:a")
+                args.push("96k")
+                args.push("-shortest")
+            }
         },
         RecordCodec.PngSeq => {
             args.push("-c:v")
@@ -156,6 +368,9 @@ pub fn build_ffmpeg_argv(
         },
     }
 
-    args.push(out_path.clone())
+    args.push("-protocol_whitelist")
+    args.push("file")
+    args.push("--")
+    args.push(prefix_file_proto(out_path))
     args
 }
