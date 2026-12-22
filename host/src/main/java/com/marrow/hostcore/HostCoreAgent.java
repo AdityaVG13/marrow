@@ -1210,7 +1210,8 @@ public final class HostCoreAgent {
             if (installed != null
                     && installed != previous
                     && com.marrow.bridge.MarrowBridge.defaultAttributesWrapper == installed) {
-                com.marrow.bridge.MarrowBridge.setDefaultAttributesWrapper(previous);
+                // Defer the wrapper write while any deferred entity registration is in flight.
+                ProxyEntityFactory.restoreDefaultAttributesWrapper(previous);
             }
         }
 
