@@ -3790,3 +3790,84 @@ test "autocraft_exact_ingredient_reserved_before_overlapping_tag" {
     assert p4.ok && CraftPlan.reserved_of(p4, oak) == 0i64 && CraftPlan.reserved_of(p4, birch) == 0i64
     assert !AutocraftSolver.plan(solver, idx, tags, [(oak, 1i64)], jig, 1i64).ok
 }
+
+test "autocraft_disjoint_exact_input_keeps_order_for_earlier_tag_catalyst" {
+    let item_a: u64 = 10u64
+    let item_b: u64 = 20u64
+    let item_c: u64 = 30u64
+    let target: u64 = 40u64
+    let oak: u64 = 50u64
+    let birch: u64 = 51u64
+    let mixed_target: u64 = 60u64
+    let tag_t: u64 = 100u64
+    let tag_wood: u64 = 101u64
+
+    let tags: TagStore = TagStore.new()
+    TagStore.add_member(mut tags, tag_t, item_a)
+    TagStore.add_member(mut tags, tag_wood, oak)
+    TagStore.add_member(mut tags, tag_wood, birch)
+    TagStore.build(mut tags)
+
+    let idx: RecipeIndex = RecipeIndex.new()
+    // Making A consumes C and borrows B as a reusable catalyst. No recipe produces B.
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 1u32, RecipeKind.Shapeless,
+        [Ingredient.item(item_c, 1i64), Ingredient.catalyst(item_b, 1i64)],
+        [Output.guaranteed(item_a, 1i64)],
+        "make_a",
+    )
+    // Target consumes [#T, B] where B is NOT in #T.
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 2u32, RecipeKind.Shapeless,
+        [Ingredient.tag(tag_t, 1i64), Ingredient.item(item_b, 1i64)],
+        [Output.guaranteed(target, 1i64)],
+        "make_target",
+    )
+    // Mixed recipe: [#wood, #T, oak, B] where oak overlaps #wood but B stays disjoint.
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 3u32, RecipeKind.Shapeless,
+        [
+            Ingredient.tag(tag_wood, 1i64),
+            Ingredient.tag(tag_t, 1i64),
+            Ingredient.item(oak, 1i64),
+            Ingredient.item(item_b, 1i64),
+        ],
+        [Output.guaranteed(mixed_target, 1i64)],
+        "make_mixed",
+    )
+    RecipeIndex.build(mut idx)
+
+    let solver: AutocraftSolver = AutocraftSolver.default()
+    let p: CraftPlan = AutocraftSolver.plan(
+        solver, idx, tags, [(item_b, 1i64), (item_c, 1i64)], target, 1i64,
+    )
+    assert p.ok
+    assert CraftPlan.reserved_of(p, item_b) == 1i64
+    assert CraftPlan.reserved_of(p, item_c) == 1i64
+    let task: CraftTask = CraftTask.from_plan(p, target, 1i64)
+    assert CraftTask.start(mut task)
+    let disp: Vec<(u64, i64)> = Vec.new<(u64, i64)>()
+    assert CraftTask.step(mut task, idx, mut disp) == 2u32
+    assert task.state == TaskState.Completed
+    assert find_item_count(CraftTask.take_outputs(mut task).view_of(), target) == 1i64
+
+    // Mixed recipe shifts only oak ahead of #wood while keeping B after #T so A can borrow B.
+    let pm: CraftPlan = AutocraftSolver.plan(
+        solver, idx, tags,
+        [(item_b, 1i64), (item_c, 1i64), (oak, 1i64), (birch, 1i64)],
+        mixed_target, 1i64,
+    )
+    assert pm.ok
+    assert CraftPlan.reserved_of(pm, item_b) == 1i64
+    assert CraftPlan.reserved_of(pm, item_c) == 1i64
+    assert CraftPlan.reserved_of(pm, oak) == 1i64
+    assert CraftPlan.reserved_of(pm, birch) == 1i64
+
+    // Without birch, the overlapping #wood + oak still reports a shortfall.
+    let pm_short: CraftPlan = AutocraftSolver.plan(
+        solver, idx, tags,
+        [(item_b, 1i64), (item_c, 1i64), (oak, 1i64)],
+        mixed_target, 1i64,
+    )
+    assert !pm_short.ok && pm_short.err_code == CRAFT_ERR_MISSING
+}

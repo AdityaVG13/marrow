@@ -1595,9 +1595,25 @@ pub fn MrcpCsrView.uses_for_input(csr: MrcpCsrView, item_hash: u64) -> [u32] fro
     vals[lo..hi]
 }
 
-/// Appends every recipe in `view` directly into `idx`, calls `RecipeIndex.build`, and
-/// returns the number of recipes loaded.
-pub fn MrcpView.load_into(view: MrcpView, raw: [u8], mut idx: RecipeIndex) -> Result<u32, MrcpError> {
+priv fn mrcp_rollback_index(
+    mut idx: RecipeIndex,
+    keep_recipes: u64,
+    keep_ings: u64,
+    keep_outs: u64,
+    keep_names: u64,
+) {
+    idx.recipes.truncate(keep_recipes)
+    idx.ingredients.truncate(keep_ings)
+    idx.outputs.truncate(keep_outs)
+    idx.names.truncate(keep_names)
+}
+
+priv fn mrcp_load_into_with_limit(
+    view: MrcpView,
+    raw: [u8],
+    mut idx: RecipeIndex,
+    max_pool: u64,
+) -> Result<u32, MrcpError> {
     if raw.len() != view.total {
         return .Err(MrcpError.Truncated)
     }
@@ -1615,11 +1631,16 @@ pub fn MrcpView.load_into(view: MrcpView, raw: [u8], mut idx: RecipeIndex) -> Re
     if verified != view {
         return .Err(MrcpError.MalformedHeader)
     }
+    let saved_recipes: u64 = idx.recipes.len()
+    let saved_ings: u64 = idx.ingredients.len()
+    let saved_outs: u64 = idx.outputs.len()
+    let saved_names: u64 = idx.names.len()
     let tmp_ins: Vec<Ingredient> = Vec.new<Ingredient>()
     let tmp_outs: Vec<Output> = Vec.new<Output>()
     let ri: u32 = 0u32
     while ri < verified.recipes_cnt {
         let .Some(rec) = MrcpView.recipe_at(verified, raw, ri) else {
+            mrcp_rollback_index(mut idx, saved_recipes, saved_ings, saved_outs, saved_names)
             return .Err(MrcpError.InvalidRecord)
         }
         tmp_ins.clear()
@@ -1627,6 +1648,7 @@ pub fn MrcpView.load_into(view: MrcpView, raw: [u8], mut idx: RecipeIndex) -> Re
         let in_len: u32 = rec.in_len.to_u32()
         while ii < in_len {
             let .Some(ing) = MrcpView.ingredient_at(verified, raw, rec.in_off + ii) else {
+                mrcp_rollback_index(mut idx, saved_recipes, saved_ings, saved_outs, saved_names)
                 return .Err(MrcpError.InvalidRecord)
             }
             tmp_ins.push(MrcpIngredient.to_ingredient(ing))
@@ -1637,6 +1659,7 @@ pub fn MrcpView.load_into(view: MrcpView, raw: [u8], mut idx: RecipeIndex) -> Re
         let out_len: u32 = rec.out_len.to_u32()
         while oi < out_len {
             let .Some(o) = MrcpView.output_at(verified, raw, rec.out_off + oi) else {
+                mrcp_rollback_index(mut idx, saved_recipes, saved_ings, saved_outs, saved_names)
                 return .Err(MrcpError.InvalidRecord)
             }
             tmp_outs.push(o)
@@ -1656,11 +1679,12 @@ pub fn MrcpView.load_into(view: MrcpView, raw: [u8], mut idx: RecipeIndex) -> Re
                 }
             }
             if !mut_ok {
+                mrcp_rollback_index(mut idx, saved_recipes, saved_ings, saved_outs, saved_names)
                 return .Err(MrcpError.InvalidUtf8)
             }
             move s
         }
-        let _: u32 = RecipeIndex.add_recipe(
+        let inserted: u32 = recipe_index_add_with_limit(
             mut idx,
             rec.id,
             rec.kind,
@@ -1671,11 +1695,25 @@ pub fn MrcpView.load_into(view: MrcpView, raw: [u8], mut idx: RecipeIndex) -> Re
             tmp_ins.view_of(),
             tmp_outs.view_of(),
             name_str,
+            max_pool,
         )
+        if inserted == RECIPE_INVALID_INDEX {
+            mrcp_rollback_index(mut idx, saved_recipes, saved_ings, saved_outs, saved_names)
+            return .Err(MrcpError.TableOutOfBounds)
+        }
         ri += 1u32
     }
     RecipeIndex.build(mut idx)
     .Ok(verified.recipes_cnt)
+}
+
+/// Appends every recipe in `view` directly into `idx`, calls `RecipeIndex.build`, and
+/// returns the number of recipes loaded.
+///
+/// Returns `.Err(MrcpError.TableOutOfBounds)` without keeping partially appended recipes
+/// if inserting a recipe would overflow `RecipeIndex`'s `u32` pool limits.
+pub fn MrcpView.load_into(view: MrcpView, raw: [u8], mut idx: RecipeIndex) -> Result<u32, MrcpError> {
+    mrcp_load_into_with_limit(view, raw, mut idx, RECIPE_U32_MAX)
 }
 
 /// Validates `raw` (including BLAKE3-256), loads all recipes into `idx`, rebuilds `idx`,

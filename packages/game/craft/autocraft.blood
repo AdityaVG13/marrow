@@ -776,7 +776,12 @@ priv fn guaranteed_out_for(recipes: RecipeIndex, r_idx: u32, key: u64) -> Option
     .Some(total)
 }
 
-priv fn coalesce_recipe_ings(mut st: SolverState, recipes: RecipeIndex, r_idx: u32) -> (u8, u32) {
+priv fn coalesce_recipe_ings(
+    mut st: SolverState,
+    recipes: RecipeIndex,
+    tags: TagStore,
+    r_idx: u32,
+) -> (u8, u32) {
     let base: u64 = st.coal_ings.len()
     let r: RecipeDef = recipes.recipes[r_idx.to_u64()]
     let i_lo: u64 = r.in_off.to_u64()
@@ -842,41 +847,42 @@ priv fn coalesce_recipe_ings(mut st: SolverState, recipes: RecipeIndex, r_idx: u
         }
         ii += 1u64
     }
-    // Stably partition so exact (non-tag) ingredients precede tags in the same recipe,
-    // preventing an earlier overlapping tag from consuming stock needed by an exact input.
+    // Move each exact (non-tag) ingredient ahead of earlier tags only when it belongs to an
+    // earlier tag, preventing an overlapping tag from claiming stock needed by an exact input
+    // while keeping disjoint exact inputs in place so earlier tags can borrow them as catalysts.
     let end: u64 = st.coal_ings.len()
     let first_tag: u64 = base
     while first_tag < end && !st.coal_ings[first_tag].is_tag {
         first_tag += 1u64
     }
-    let needs_reorder: bool = false
-    let scan: u64 = first_tag
-    while scan < end {
-        if !st.coal_ings[scan].is_tag {
-            needs_reorder = true
-            break
-        }
-        scan += 1u64
-    }
-    if needs_reorder {
-        let tags_tmp: Vec<CoalIng> = Vec.with_capacity<CoalIng>(end - first_tag)
-        let w: u64 = first_tag
-        let r_i: u64 = first_tag
-        while r_i < end {
-            let item: CoalIng = st.coal_ings[r_i]
-            if item.is_tag {
-                tags_tmp.push(item)
-            } else {
-                st.coal_ings[w] = item
-                w += 1u64
+    if first_tag < end && tags.tag_ids.len() > 0u64 {
+        let scan: u64 = first_tag + 1u64
+        while scan < end {
+            let item: CoalIng = st.coal_ings[scan]
+            if !item.is_tag {
+                let dst: u64 = scan
+                let t: u64 = first_tag
+                while t < scan {
+                    let prev: CoalIng = st.coal_ings[t]
+                    if prev.is_tag && TagStore.has(tags, prev.key_or_tag, item.key_or_tag) {
+                        dst = t
+                        break
+                    }
+                    t += 1u64
+                }
+                if dst < scan {
+                    let shift: u64 = scan
+                    while shift > dst {
+                        st.coal_ings[shift] = st.coal_ings[shift - 1u64]
+                        shift -= 1u64
+                    }
+                    st.coal_ings[dst] = item
+                    if dst == first_tag {
+                        first_tag += 1u64
+                    }
+                }
             }
-            r_i += 1u64
-        }
-        let t_i: u64 = 0u64
-        while t_i < tags_tmp.len() {
-            st.coal_ings[w] = tags_tmp[t_i]
-            w += 1u64
-            t_i += 1u64
+            scan += 1u64
         }
     }
     (COAL_OK, end.to_u32())
@@ -1242,7 +1248,7 @@ priv fn run_solver(
         } else if f.kind == FRAME_RECIPE {
             if f.phase == 0u8 {
                 let saved_coal: u32 = st.coal_ings.len().to_u32()
-                let (coal_status, coal_end): (u8, u32) = coalesce_recipe_ings(mut st, recipes, f.slot)
+                let (coal_status, coal_end): (u8, u32) = coalesce_recipe_ings(mut st, recipes, tags, f.slot)
                 if coal_status == COAL_OVERFLOW {
                     truncate_coal(mut st, saved_coal.to_u64())
                     has_child_res = true

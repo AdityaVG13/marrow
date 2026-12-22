@@ -1049,3 +1049,73 @@ test "mrcp_compact_chance_q16_preserves_endpoints_and_clamps_intermediates" {
     assert t_full.state == TaskState.Completed
     assert find_item_count(CraftTask.take_outputs(mut t_full).view_of(), stick) == 4i64
 }
+
+test "mrcp_load_into_rejects_pool_overflow_and_rolls_back" {
+    let k_a: u64 = mrcp_t_hash("test:a")
+    let k_b: u64 = mrcp_t_hash("test:b")
+    let k_c: u64 = mrcp_t_hash("test:c")
+    let k_d: u64 = mrcp_t_hash("test:d")
+    let cat: u64 = mrcp_t_hash("test:crafting")
+
+    let b: MrcpBuilder = MrcpBuilder.new()
+    let _: u32 = MrcpBuilder.add_recipe(
+        mut b, 10u32, MRCP_TYPE_SHAPELESS, 0u32, 0u32, 0i64, 0i16, 0u32, cat,
+        [Ingredient.item(k_a, 1i64)],
+        [Output.guaranteed(k_c, 1i64)],
+        "test:r1",
+    )
+    let _: u32 = MrcpBuilder.add_recipe(
+        mut b, 11u32, MRCP_TYPE_SHAPELESS, 0u32, 0u32, 0i64, 0i16, 0u32, cat,
+        [Ingredient.item(k_a, 1i64), Ingredient.item(k_b, 1i64)],
+        [Output.guaranteed(k_d, 1i64)],
+        "test:r2",
+    )
+    let blob: Vec<u8> = MrcpBuilder.finish(move b)
+    let raw: [u8] = blob.view_of()
+    let .Ok(view) = MrcpView.open(raw) else { assert false; return }
+
+    // Pre-seed index with 1 recipe (1 ingredient, 1 output).
+    let idx: RecipeIndex = RecipeIndex.new()
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 1u32, RecipeKind.Shapeless,
+        [Ingredient.item(k_a, 1i64)], [Output.guaranteed(k_b, 1i64)], "test:seed",
+    )
+    RecipeIndex.build(mut idx)
+
+    // Total ingredients would be 1 + 1 + 2 = 4; limit 3 rejects the second recipe and rolls back the first.
+    let r_ing: Result<u32, MrcpError> = mrcp_load_into_with_limit(view, raw, mut idx, 3u64)
+    assert r_ing is .Err(MrcpError.TableOutOfBounds)
+    assert idx.recipes.len() == 1u64
+    assert idx.ingredients.len() == 1u64
+    assert idx.outputs.len() == 1u64
+    assert idx.names.len() == 1u64
+
+    // Output-pool and recipe-count limits also reject cleanly without partial mutation.
+    let b_out: MrcpBuilder = MrcpBuilder.new()
+    let _: u32 = MrcpBuilder.add_recipe(
+        mut b_out, 12u32, MRCP_TYPE_SHAPELESS, 0u32, 0u32, 0i64, 0i16, 0u32, cat,
+        [Ingredient.item(k_a, 1i64)],
+        [Output.guaranteed(k_c, 1i64), Output.guaranteed(k_d, 1i64)],
+        "test:two_out",
+    )
+    let out_blob: Vec<u8> = MrcpBuilder.finish(move b_out)
+    let out_raw: [u8] = out_blob.view_of()
+    let .Ok(out_view) = MrcpView.open(out_raw) else { assert false; return }
+    assert mrcp_load_into_with_limit(out_view, out_raw, mut idx, 2u64) is .Err(MrcpError.TableOutOfBounds)
+    assert idx.recipes.len() == 1u64
+    assert idx.ingredients.len() == 1u64
+    assert idx.outputs.len() == 1u64
+    assert idx.names.len() == 1u64
+
+    // Limit 1 rejects when recipe count is already at 1 (max valid recipe index is limit - 1).
+    assert mrcp_load_into_with_limit(view, raw, mut idx, 1u64) is .Err(MrcpError.TableOutOfBounds)
+    assert idx.recipes.len() == 1u64
+
+    // Exact ingredient boundary (4) succeeds for the 2-recipe blob (1 + 1 + 2 = 4).
+    let r_ok: Result<u32, MrcpError> = mrcp_load_into_with_limit(view, raw, mut idx, 4u64)
+    assert r_ok is .Ok(2u32)
+    assert idx.recipes.len() == 3u64
+    assert idx.ingredients.len() == 4u64
+    assert idx.outputs.len() == 3u64
+    assert idx.names.len() == 3u64
+}
