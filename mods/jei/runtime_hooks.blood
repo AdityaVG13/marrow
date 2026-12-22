@@ -161,7 +161,7 @@ pub struct JeiRuntimeState {
     pub tag_cycle_step: u64
     /// Active screen-space player or container inventory slots dimmed during highlight mode.
     pub inventory_slots: Vec<HighlightSlot>
-    /// Matching mode applied to bare and `&resource_id` search terms (defaults to `.RequirePrefix`).
+    /// Matching mode applied to bare and `&resource_id` search terms (defaults to `.Enabled`).
     pub resource_id_search: SearchPrefixMode
 }
 
@@ -229,7 +229,7 @@ pub fn JeiRuntimeState.new() -> JeiRuntimeState {
         edit_mode: false
         tag_cycle_step: 0u64
         inventory_slots: Vec.new<HighlightSlot>()
-        resource_id_search: SearchPrefixMode.RequirePrefix
+        resource_id_search: SearchPrefixMode.Enabled
     }
 }
 
@@ -1530,6 +1530,133 @@ pub fn jei_edit_mode_click_tag(mut st: JeiRuntimeState, tag_id: u64) -> Option<b
     .Some(now_hidden)
 }
 
+priv fn jh_query_has_name_underscore(query: ExtQuery) -> bool {
+    let ci: u64 = 0u64
+    let cn: u64 = query.clauses.len()
+    while ci < cn {
+        let ti: u64 = 0u64
+        let tn: u64 = query.clauses[ci].terms.len()
+        while ti < tn {
+            let t: ExtQueryTerm = query.clauses[ci].terms[ti]
+            if t.field == .Name && (t.mode == .Contains || t.mode == .Exact) && jcat_has_underscore(t.text) {
+                return true
+            }
+            ti += 1u64
+        }
+        ci += 1u64
+    }
+    false
+}
+
+priv fn jh_matches_catalog_entry_sep(
+    query: ExtQuery,
+    cat: JeiCatalog,
+    idx: u32,
+    color: str,
+    creative_tab: str,
+    resource_id: str,
+    resource_id_mode: SearchPrefixMode,
+) -> bool {
+    let cn: u64 = query.clauses.len()
+    if cn == 0u64 {
+        return true
+    }
+    let iu: u64 = idx.to_u64()
+    if iu >= cat.entries.len() {
+        return false
+    }
+    let eff_rid: str = if resource_id.len() > 0u64 {
+        resource_id
+    } else if iu < cat.resource_ids.len() {
+        cat.resource_ids[iu]
+    } else {
+        ""
+    }
+    let ci: u64 = 0u64
+    while ci < cn {
+        let tn: u64 = query.clauses[ci].terms.len()
+        let ok: bool = true
+        let ti: u64 = 0u64
+        while ti < tn {
+            let t: ExtQueryTerm = query.clauses[ci].terms[ti]
+            let term_ok: bool = if t.field == .Name && (t.mode == .Contains || t.mode == .Exact) && jcat_has_underscore(t.text) {
+                let raw_hit: bool = if t.mode == .Contains {
+                    contains_ascii_ci(cat.entries[iu].name, t.text)
+                        || jcat_contains_sep_ci(cat.entries[iu].name, t.text)
+                        || (resource_id_mode == .Enabled && contains_ascii_ci(eff_rid, t.text))
+                } else {
+                    jcat_eq_sep_ci(cat.entries[iu].name, t.text)
+                        || (resource_id_mode == .Enabled && contains_ascii_ci(eff_rid, t.text) && eff_rid.len() == t.text.len())
+                }
+                if t.negated { !raw_hit } else { raw_hit }
+            } else {
+                gs_match_term_catalog(query, t, cat, idx, color, creative_tab, resource_id, resource_id_mode)
+            }
+            if !term_ok {
+                ok = false
+                break
+            }
+            ti += 1u64
+        }
+        if ok {
+            return true
+        }
+        ci += 1u64
+    }
+    false
+}
+
+priv fn jh_matches_catalog_entry_with_mode(
+    query: ExtQuery,
+    cat: JeiCatalog,
+    idx: u32,
+    color: str,
+    creative_tab: str,
+    resource_id: str,
+    resource_id_mode: SearchPrefixMode,
+) -> bool {
+    if !jh_query_has_name_underscore(query) {
+        return ExtQuery.matches_catalog_entry_with_resource_id_mode(
+            query, cat, idx, color, creative_tab, resource_id, resource_id_mode,
+        )
+    }
+    jh_matches_catalog_entry_sep(query, cat, idx, color, creative_tab, resource_id, resource_id_mode)
+}
+
+priv fn jh_filter_catalog_with_mode(
+    query: ExtQuery,
+    cat: JeiCatalog,
+    colors: [str],
+    creative_tabs: [str],
+    resource_ids: [str],
+    resource_id_mode: SearchPrefixMode,
+    mut out: Vec<u32>,
+) {
+    if !jh_query_has_name_underscore(query) {
+        ExtQuery.filter_catalog_with_resource_id_mode(
+            query, cat, colors, creative_tabs, resource_ids, resource_id_mode, mut out,
+        )
+        return
+    }
+    out.clear()
+    let n: u64 = cat.entries.len()
+    let clen: u64 = colors.len()
+    let tlen: u64 = creative_tabs.len()
+    let rlen: u64 = resource_ids.len()
+    let i: u64 = 0u64
+    while i < n {
+        if !cat.entries[i].hidden {
+            let col: str = if i < clen { colors[i] } else { "" }
+            let tab: str = if i < tlen { creative_tabs[i] } else { "" }
+            let rid: str = if i < rlen { resource_ids[i] } else { "" }
+            if jh_matches_catalog_entry_sep(query, cat, i.to_u32(), col, tab, rid, resource_id_mode) {
+                out.push(i.to_u32())
+            }
+        }
+        i += 1u64
+    }
+}
+
 /// Returns `true` when `key` satisfies `st.query` (always `true` for an empty query; `false` for
 /// empty slot key `0` or unknown catalog items when `st.query` is non-empty).
 pub fn jei_item_matches_search(st: JeiRuntimeState, key: u64) -> bool {
@@ -1546,7 +1673,7 @@ pub fn jei_item_matches_search(st: JeiRuntimeState, key: u64) -> bool {
     let col: str = if iu < st.catalog_colors.len() { st.catalog_colors[iu] } else { "" }
     let tab: str = if iu < st.catalog_tabs.len() { st.catalog_tabs[iu] } else { "" }
     let rid: str = if iu < st.catalog_ids.len() { st.catalog_ids[iu] } else { "" }
-    ExtQuery.matches_catalog_entry_with_resource_id_mode(
+    jh_matches_catalog_entry_with_mode(
         st.query, st.catalog, idx, col, tab, rid, st.resource_id_search,
     )
 }
@@ -1662,7 +1789,7 @@ pub fn refresh_visible_rows(mut st: JeiRuntimeState) {
         CollapseRegistry.build(mut st.collapses)
     }
     let matched: Vec<u32> = Vec.new<u32>()
-    ExtQuery.filter_catalog_with_resource_id_mode(
+    jh_filter_catalog_with_mode(
         st.query,
         st.catalog,
         st.catalog_colors.view_of(),
