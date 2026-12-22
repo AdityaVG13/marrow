@@ -932,6 +932,10 @@ priv struct JhkLiveBox {
     pub esc_tap_latched_tick: u64
     /// `true` when the pointer hovered the wrench config button on the most recent HUD frame.
     pub config_btn_hovered: bool
+    /// `true` once the current physical key press for slot 17 (`JHK_KB_CHEAT_CONFIG_BTN`) toggled cheat mode.
+    pub cheat_cfg_key_consumed: bool
+    /// Physical key code tracked by `cheat_cfg_key_consumed` (`0` when unbound or idle).
+    pub cheat_cfg_key_code: u32
 }
 
 @derive(Copy, Eq)
@@ -1099,6 +1103,8 @@ priv fn jhk_fresh_box(gen: u64) -> JhkLiveBox {
         esc_tap_latched: false
         esc_tap_latched_tick: 0u64
         config_btn_hovered: false
+        cheat_cfg_key_consumed: false
+        cheat_cfg_key_code: 0u32
     }
 }
 
@@ -3624,6 +3630,17 @@ priv fn jhk_toggle_cheat_mode(mut box_val: JhkLiveBox) needs { marrow.Save } {
     marrow.Save.cfg_set(JEI_CFG_CHEAT_MODE, if next_cheat { "1" } else { "0" })
 }
 
+priv fn jhk_sync_cheat_cfg_key_consumed(mut box_val: JhkLiveBox) -> (u32, u8, bool) needs { marrow.Input } {
+    let code: u32 = box_val.config.keybind_codes[JHK_KB_CHEAT_CONFIG_BTN]
+    let want_mods: u8 = box_val.config.keybind_mods[JHK_KB_CHEAT_CONFIG_BTN] & JHK_ALL_MOD_MASK
+    let key_down: bool = code >= 32u32 && code < 512u32 && marrow.Input.key_down(code)
+    if !key_down || box_val.cheat_cfg_key_code != code {
+        box_val.cheat_cfg_key_consumed = false
+        box_val.cheat_cfg_key_code = 0u32
+    }
+    (code, want_mods, key_down)
+}
+
 priv fn jhk_dispatch_cfg_keybinds(
     mut box_val: JhkLiveBox,
     cfg_rising: u64,
@@ -3742,8 +3759,10 @@ priv fn jhk_dispatch_cfg_keybinds(
                     } else if i == JHK_KB_TOGGLE_CHEAT {
                         jhk_toggle_cheat_mode(mut box_val)
                     } else if i == JHK_KB_CHEAT_CONFIG_BTN {
-                        if gui_active && box_val.config_btn_hovered {
+                        if gui_active && box_val.config_btn_hovered && !box_val.cheat_cfg_key_consumed {
                             jhk_toggle_cheat_mode(mut box_val)
+                            box_val.cheat_cfg_key_consumed = true
+                            box_val.cheat_cfg_key_code = code
                         }
                     } else if i == JHK_KB_CHEAT_ONE {
                         if gui_active && jh_cheat_enabled(box_val.state) && hovered != 0u64 {
@@ -4471,6 +4490,8 @@ pub fn on_init() needs { marrow.Core, marrow.Assets, marrow.DataV2, marrow.Save 
             box_val.esc_tap_latched = false
             box_val.esc_tap_latched_tick = 0u64
             box_val.config_btn_hovered = false
+            box_val.cheat_cfg_key_consumed = false
+            box_val.cheat_cfg_key_code = 0u32
             jhk_load_config_cfg(mut box_val)
             if box_val.rows_dirty {
                 refresh_visible_rows(mut box_val.state)
@@ -4780,6 +4801,7 @@ pub fn on_client_tick() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.A
             if !marrow.Input.key_just_pressed(marrow.KEY_ESCAPE) {
                 box_val.esc_tap_latched = false
             }
+            let (_, _, _): (u32, u8, bool) = jhk_sync_cheat_cfg_key_consumed(mut box_val)
             let cur_mask: u16 = jhk_read_keys_mask()
             let esc_bit: u16 = box_val.prev_keys_mask & JEI_KEY_BIT_ESCAPE
             let prev_tick_mask: u16 = box_val.prev_keys_mask & (JEI_KEY_BIT_ESCAPE ^ 0xFFFFu16)
@@ -5998,8 +6020,16 @@ priv fn jhk_apply_sdk_action(
         }
         .ConfigClick => {
             if cheat_cfg_active {
-                jhk_toggle_cheat_mode(mut box_val)
-                changed = true
+                let cheat_code: u32 = box_val.config.keybind_codes[JHK_KB_CHEAT_CONFIG_BTN]
+                let is_key_bind: bool = cheat_code >= 32u32 && cheat_code < 512u32
+                if !is_key_bind || !box_val.cheat_cfg_key_consumed {
+                    jhk_toggle_cheat_mode(mut box_val)
+                    if is_key_bind {
+                        box_val.cheat_cfg_key_consumed = true
+                        box_val.cheat_cfg_key_code = cheat_code
+                    }
+                    changed = true
+                }
             } else if (act.flags & JEI_SDK_ACT_FLAG_CTRL) != 0u16 {
                 let _: bool = toggle_edit_mode(mut box_val.state)
                 changed = true
@@ -6445,15 +6475,11 @@ priv fn jhk_render_hud_frame(
         box_val.ghost_drag_owned = false
     }
     box_val.ghost_drag_prev_lmb = lmb_down
-    let cheat_code: u32 = box_val.config.keybind_codes[JHK_KB_CHEAT_CONFIG_BTN]
-    let cheat_mods: u8 = box_val.config.keybind_mods[JHK_KB_CHEAT_CONFIG_BTN] & JHK_ALL_MOD_MASK
+    let (cheat_code, cheat_mods, cheat_key_down): (u32, u8, bool) = jhk_sync_cheat_cfg_key_consumed(mut box_val)
     let cheat_cfg_active: bool = if cheat_code == 0u32 {
         cheat_mods != 0u8 && jhk_mods_match(mods, cheat_mods)
     } else {
-        cheat_code >= 32u32
-            && cheat_code < 512u32
-            && marrow.Input.key_down(cheat_code)
-            && jhk_mods_match(mods, cheat_mods)
+        cheat_key_down && jhk_mods_match(mods, cheat_mods)
     }
     let (changed, profile_changed): (bool, bool) = jhk_apply_sdk_action(
         mut box_val,
@@ -6751,6 +6777,7 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.Assets
             let box_val: JhkLiveBox = move slot
             defer jhk_release_live_box(handle, persisted, move box_val)
             jhk_ensure_hydrated(mut box_val)
+            let (_, _, _): (u32, u8, bool) = jhk_sync_cheat_cfg_key_consumed(mut box_val)
             box_val.hud_frames += 1u64
             let any_modal: bool = box_val.state.recipe_modal.visible || box_val.state.dag_modal.visible
             if !box_val.state.state.visible && !any_modal && !box_val.config_screen.open {
@@ -7319,6 +7346,8 @@ pub fn on_world_load() needs { marrow.Core, marrow.Save } {
             box_val.esc_tap_latched = false
             box_val.esc_tap_latched_tick = 0u64
             box_val.config_btn_hovered = false
+            box_val.cheat_cfg_key_consumed = false
+            box_val.cheat_cfg_key_code = 0u32
             jhk_load_config_cfg(mut box_val)
             jhk_sync_config_from_state(mut box_val)
             marrow.Save.cfg_set(JEI_CFG_DARK_THEME, if box_val.state.dark { "1" } else { "0" })

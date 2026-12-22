@@ -1726,3 +1726,103 @@ test "rs_gui_sdk_search_autofocus_once_per_open_and_accepts_typing" {
     assert rgst_ui_focused_str(uctx) == ""
     assert st_a.portable_grid_state.search_query == "gem"
 }
+
+priv fn rgst_seed_portable_items(mut st: RsLiveState, count: u32) {
+    let disk: storage.StorageDisk = storage.StorageDisk.item(31u64, 42u64, 1_000_000i64)
+    let deltas: Vec<(u64, i64)> = Vec.with_capacity<(u64, i64)>(count.to_u64())
+    let i: u32 = 1u32
+    while i <= count {
+        let rk: resource.ResourceKey = rgst_ikey(2_000u32 + i)
+        let _ = storage.StorageDisk.insert(mut disk, rk, 4i64, false)
+        deltas.push((rk.bits, 4i64))
+        i += 1u32
+    }
+    let _: u32 = GridView.apply_deltas(mut st.grid, deltas.view_of(), 1u64)
+    GridView.search_and_sort(mut st.grid)
+    st.portable_grid_state.disk = .Some(move disk)
+    st.active_screen = RsActiveScreen.PortableGrid
+}
+
+test "rs_gui_sdk_portable_grid_snaps_and_retains_last_row_after_drag" {
+    let nan_f: f32 = 0.0f32 / 0.0f32
+    let inf_f: f32 = 1.0f32 / 0.0f32
+    assert rgs_snap_portable_scroll_row(nan_f, 5u32) == 0u32
+    assert rgs_snap_portable_scroll_row(inf_f, 5u32) == 0u32
+    assert rgs_snap_portable_scroll_row(-12.0f32, 5u32) == 0u32
+    assert rgs_snap_portable_scroll_row(8.9f32, 5u32) == 0u32
+    assert rgs_snap_portable_scroll_row(9.0f32, 5u32) == 1u32
+    assert rgs_snap_portable_scroll_row(40.0f32, 5u32) == 2u32
+    assert rgs_snap_portable_scroll_row(45.0f32, 5u32) == 3u32
+    assert rgs_snap_portable_scroll_row(90.0f32 * 51.0f32 / 52.0f32, 5u32) == 5u32
+    assert rgs_snap_portable_scroll_row(999.0f32, 5u32) == 5u32
+
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = rgst_sim(640i32, 360i32)
+    defer marrow.sim_close(move sim)
+
+    let st: RsLiveState = RsLiveState.new()
+    let ui_st: RsGuiSdkUiState = RsGuiSdkUiState.new()
+    ui_st.grid_size_preset = RS_GRID_SIZE_SMALL
+    st.grid_visible_rows = 3u32
+    rgst_seed_portable_items(mut st, 72u32)
+
+    // 1. Sub-row bottom offset (90 * 51 / 52 px) snaps to row 5 before rendering and persists across release.
+    let near_bottom: f32 = 90.0f32 * 51.0f32 / 52.0f32
+    marrow.sim_advance_frame(sim)
+    marrow.sim_set_slider(sim, "grid_scrollbar", near_bottom)
+    let r1: RsActiveSdkRenderResult = provide { marrow.SimHostV2(sim) } { rs_gui_sdk_frame(mut st, mut ui_st) }
+    assert r1.rendered && r1.changed
+    assert ui_st.next_grid_scroll_y == 90.0f32
+    assert st.portable_grid_state.scroll_row == 5u32
+    assert rgst_find_item_draw(sim, "grid_slot_44") is .None
+    assert rgst_find_item_draw(sim, "grid_slot_45") is .Some(_)
+    assert rgst_find_item_draw(sim, "grid_slot_71") is .Some(_)
+
+    // Confirm release frame retains row 5 with no extra change signal and all 9 final items rendered.
+    marrow.sim_advance_frame(sim)
+    let r2: RsActiveSdkRenderResult = provide { marrow.SimHostV2(sim) } { rs_gui_sdk_frame(mut st, mut ui_st) }
+    assert r2.rendered && !r2.changed
+    assert st.portable_grid_state.scroll_row == 5u32
+    assert rgst_find_item_draw(sim, "grid_slot_71") is .Some(_)
+
+    // 2. Mid-track fractional drag snaps to nearest row (40 px -> row 2, 45 px -> row 3).
+    marrow.sim_advance_frame(sim)
+    marrow.sim_set_slider(sim, "grid_scrollbar", 40.0f32)
+    let r3: RsActiveSdkRenderResult = provide { marrow.SimHostV2(sim) } { rs_gui_sdk_frame(mut st, mut ui_st) }
+    assert r3.rendered && r3.changed
+    assert ui_st.next_grid_scroll_y == 36.0f32
+    assert st.portable_grid_state.scroll_row == 2u32
+
+    marrow.sim_advance_frame(sim)
+    marrow.sim_set_slider(sim, "grid_scrollbar", 45.0f32)
+    let r4: RsActiveSdkRenderResult = provide { marrow.SimHostV2(sim) } { rs_gui_sdk_frame(mut st, mut ui_st) }
+    assert r4.rendered && r4.changed
+    assert ui_st.next_grid_scroll_y == 54.0f32
+    assert st.portable_grid_state.scroll_row == 3u32
+
+    // 3. Direct apply_action also rounds rather than truncating near-row offsets.
+    st.portable_grid_state.scroll_row = 0u32
+    ui_st.next_grid_scroll_y = near_bottom
+    assert rs_gui_sdk_apply_action(mut st, mut ui_st, rs_gui_sdk_action_none(1u32, true))
+    assert st.portable_grid_state.scroll_row == 5u32
+
+    // 4. Shrinking content or stale overflow clamps to the last valid row.
+    st.portable_grid_state.scroll_row = 99u32
+    marrow.sim_advance_frame(sim)
+    let r5: RsActiveSdkRenderResult = provide { marrow.SimHostV2(sim) } { rs_gui_sdk_frame(mut st, mut ui_st) }
+    assert r5.rendered && r5.changed
+    assert ui_st.next_grid_scroll_y == 90.0f32
+    assert st.portable_grid_state.scroll_row == 5u32
+
+    // 5. Track height for 3 visible rows is 52 px (matching runtime drag_axis last-pixel check).
+    let sb_h: f32 = std.sync.Shared.with_mutex<marrow.SimState, f32>(sim, |mut s: marrow.SimState| -> f32 {
+        let i: u64 = 0u64
+        while i < s.tree.len() {
+            if s.tree[i].id == "grid_scrollbar" {
+                return s.tree[i].bounds.h
+            }
+            i += 1u64
+        }
+        0.0f32
+    })
+    assert sb_h == 52.0f32
+}

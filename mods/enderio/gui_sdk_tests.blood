@@ -971,3 +971,99 @@ test "egs_transceiver_channel_wells_scroll_past_five_and_delete_by_absolute_inde
     let _ = egst_assert_crisp_frame(s)
     assert ui_st.tx_send_row_offset == 0u32 && ui_st.tx_recv_row_offset == 0u32
 }
+
+priv fn egst_tx_node_has_channel(list: [TransceiverChannel], key: TransceiverChannel) -> bool {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i] == key {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+test "egs_transceiver_scope_change_clears_selection_and_blocks_hidden_delete" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    egst_set_viewport(s, EGST_VIEW_W, EGST_VIEW_H)
+
+    let host: EioLiveScreenHost = EioLiveScreenHost.new()
+    let st: EnderIoModState = eio_live_state_new()
+    let ui_st: EioGuiSdkState = EioGuiSdkState.new()
+    let rcache: EioRenderCache = EioRenderCache.new()
+    let dim: i32 = 0i32
+    assert eio_handle_block_place(mut st, dim, 6i32, 64i32, 10i32, content.id_hash_full("enderio:dimensional_transceiver"))
+    assert eio_live_open_screen(mut host, mut st, 1u64, EIO_SCREEN_TRANSCEIVER, dim, 6i32, 64i32, 10i32)
+
+    // Add 7 public Send and 6 public Receive channels (s5 and r5 sit at index 5).
+    let si: u64 = 0u64
+    while si < 7u64 {
+        st.tx_view.draft_name = "s${si}"
+        assert eio_gui_sdk_apply_action(mut host, mut st, mut ui_st, mut rcache, dim, 6i32, 64i32, 10i32, .TransceiverChannelOp { is_send: true, add: true })
+        si += 1u64
+    }
+    let ri: u64 = 0u64
+    while ri < 6u64 {
+        st.tx_view.draft_name = "r${ri}"
+        assert eio_gui_sdk_apply_action(mut host, mut st, mut ui_st, mut rcache, dim, 6i32, 64i32, 10i32, .TransceiverChannelOp { is_send: false, add: true })
+        ri += 1u64
+    }
+    let send5_name: str = st.tx_view.send_channels[5u64].clone()
+    let recv5_name: str = st.tx_view.recv_channels[5u64].clone()
+
+    // Add same-named private Send and Receive channels for player 1, then switch back to public.
+    let _: bool = eio_gui_sdk_apply_action(mut host, mut st, mut ui_st, mut rcache, dim, 6i32, 64i32, 10i32, .ToggleTransceiverScope { is_private: true })
+    st.tx_view.draft_name = send5_name.clone()
+    assert eio_gui_sdk_apply_action(mut host, mut st, mut ui_st, mut rcache, dim, 6i32, 64i32, 10i32, .TransceiverChannelOp { is_send: true, add: true })
+    st.tx_view.draft_name = recv5_name.clone()
+    assert eio_gui_sdk_apply_action(mut host, mut st, mut ui_st, mut rcache, dim, 6i32, 64i32, 10i32, .TransceiverChannelOp { is_send: false, add: true })
+    let _: bool = eio_gui_sdk_apply_action(mut host, mut st, mut ui_st, mut rcache, dim, 6i32, 64i32, 10i32, .ToggleTransceiverScope { is_private: false })
+
+    let pub_s5: TransceiverChannel = scoped_transceiver_channel(.Item, send5_name, false, 0u64, 1u64)
+    let priv_s5: TransceiverChannel = scoped_transceiver_channel(.Item, send5_name, true, 0u64, 1u64)
+    let pub_r5: TransceiverChannel = scoped_transceiver_channel(.Item, recv5_name, false, 0u64, 1u64)
+    let priv_r5: TransceiverChannel = scoped_transceiver_channel(.Item, recv5_name, true, 0u64, 1u64)
+    assert egst_tx_node_has_channel(st.transceivers.nodes[0u64].send_channels.view_of(), pub_s5)
+    assert egst_tx_node_has_channel(st.transceivers.nodes[0u64].send_channels.view_of(), priv_s5)
+    assert egst_tx_node_has_channel(st.transceivers.nodes[0u64].recv_channels.view_of(), pub_r5)
+    assert egst_tx_node_has_channel(st.transceivers.nodes[0u64].recv_channels.view_of(), priv_r5)
+
+    // Select row 5 in both Send and Receive while public; same-scope toggle keeps selections.
+    let _: bool = eio_gui_sdk_apply_action(mut host, mut st, mut ui_st, mut rcache, dim, 6i32, 64i32, 10i32, .SelectTransceiverRow { is_send: true, row: 5i32 })
+    let _: bool = eio_gui_sdk_apply_action(mut host, mut st, mut ui_st, mut rcache, dim, 6i32, 64i32, 10i32, .SelectTransceiverRow { is_send: false, row: 5i32 })
+    let _: bool = eio_gui_sdk_apply_action(mut host, mut st, mut ui_st, mut rcache, dim, 6i32, 64i32, 10i32, .ToggleTransceiverScope { is_private: false })
+    assert st.tx_view.selected_send == 5i32 && st.tx_view.selected_recv == 5i32
+
+    // Switching to private clears both selections and resets scroll offsets.
+    let _: bool = eio_gui_sdk_apply_action(mut host, mut st, mut ui_st, mut rcache, dim, 6i32, 64i32, 10i32, .ToggleTransceiverScope { is_private: true })
+    assert st.tx_view.is_private
+    assert st.tx_view.selected_send == -1i32 && st.tx_view.selected_recv == -1i32
+    assert ui_st.tx_send_row_offset == 0u32 && ui_st.tx_recv_row_offset == 0u32
+
+    // Clicking Del in the new scope emits no action and direct delete actions return false.
+    marrow.sim_advance_frame(s)
+    marrow.sim_click(s, "eio.tx.del_send")
+    let (_, act_ds): (bool, EioGuiSdkAction) = provide { marrow.SimHostV2(s) } {
+        eio_gui_sdk_render_live(mut host, mut st, mut ui_st, EGST_VIEW_W, EGST_VIEW_H)
+    }
+    assert act_ds == .None
+    assert !egst_has_node_id(s, "eio.tx.send_5")
+
+    marrow.sim_advance_frame(s)
+    marrow.sim_click(s, "eio.tx.del_recv")
+    let (_, act_dr): (bool, EioGuiSdkAction) = provide { marrow.SimHostV2(s) } {
+        eio_gui_sdk_render_live(mut host, mut st, mut ui_st, EGST_VIEW_W, EGST_VIEW_H)
+    }
+    assert act_dr == .None
+    assert !eio_gui_sdk_apply_action(mut host, mut st, mut ui_st, mut rcache, dim, 6i32, 64i32, 10i32, .TransceiverChannelOp { is_send: true, add: false })
+    assert !eio_gui_sdk_apply_action(mut host, mut st, mut ui_st, mut rcache, dim, 6i32, 64i32, 10i32, .TransceiverChannelOp { is_send: false, add: false })
+    assert egst_tx_node_has_channel(st.transceivers.nodes[0u64].send_channels.view_of(), priv_s5)
+    assert egst_tx_node_has_channel(st.transceivers.nodes[0u64].recv_channels.view_of(), priv_r5)
+
+    // Explicitly re-selecting row 5 in private scope deletes only the private subscription.
+    let _: bool = eio_gui_sdk_apply_action(mut host, mut st, mut ui_st, mut rcache, dim, 6i32, 64i32, 10i32, .SelectTransceiverRow { is_send: true, row: 5i32 })
+    assert eio_gui_sdk_apply_action(mut host, mut st, mut ui_st, mut rcache, dim, 6i32, 64i32, 10i32, .TransceiverChannelOp { is_send: true, add: false })
+    assert !egst_tx_node_has_channel(st.transceivers.nodes[0u64].send_channels.view_of(), priv_s5)
+    assert egst_tx_node_has_channel(st.transceivers.nodes[0u64].send_channels.view_of(), pub_s5)
+}

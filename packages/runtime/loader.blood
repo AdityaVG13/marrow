@@ -3377,7 +3377,8 @@ priv fn svc_dispatch_ui_bytes(
             let span: f32 = if vertical { rect.h } else { rect.w }
             if std.f32.is_finite(span) && span > 0.0f32 {
                 let pos: f32 = if vertical { ctx.mouse_y - rect.y } else { ctx.mouse_x - rect.x }
-                let t: f32 = math.clamp01(pos / span)
+                let denom: f32 = if span > 1.0f32 { span - 1.0f32 } else { span }
+                let t: f32 = math.clamp01(pos / denom)
                 raw_v = min_v + t * (max_v - min_v)
             }
         }
@@ -5123,5 +5124,114 @@ pub fn mrt_svc_dispatch(
             ui_handle(),
             bridge_handle(),
         )
+    }
+}
+
+test "op_ui_drag_axis_last_in_bounds_pixel_reaches_max" {
+    provide { sys.SysC, RtC } {
+        let out_addr: u64 = RtC.mrt_alloc_zero(12u64)
+        defer RtC.mrt_free(out_addr)
+        let out_buf: [u8; 12] = [0u8; 12]
+
+        // Build OP_UI_DRAG_AXIS payload: id="s", label="", val=12, lo=0, hi=90, step=0, vertical=1, rect=(174, 20, 12, 52).
+        let w: prim.ByteWriter = prim.ByteWriter.with_capacity(48u64)
+        w.push_u32_le(1u32)
+        w.push_u8(0x73u8)
+        w.push_u32_le(0u32)
+        w.push_f32_le(12.0f32)
+        w.push_f32_le(0.0f32)
+        w.push_f32_le(90.0f32)
+        w.push_f32_le(0.0f32)
+        w.push_u8(1u8)
+        w.push_f32_le(174.0f32)
+        w.push_f32_le(20.0f32)
+        w.push_f32_le(12.0f32)
+        w.push_f32_le(52.0f32)
+        let req_v: Vec<u8> = w.into_vec()
+
+        let ctx: ui.UiContext = ui.UiContext.new()
+        // First in-bounds pixel (y = 20) -> 0.0.
+        ui.begin_frame_logical(mut ctx, 640i32, 360i32, 1.0f32, 176.0f32, 20.0f32, true, false, 0.0f32)
+        assert svc_dispatch_ui_bytes(mut ctx, 0u64, marrow.OP_UI_DRAG_AXIS, req_v.view_of(), out_addr, 12u32) == 12i32
+        sys.SysC.msys_mem_copy(out_addr, mut out_buf)
+        assert marrow.decode_f32_resp(out_buf[0u64..4u64]) == .Some(0.0f32)
+        let .Some(i_top) = marrow.decode_interaction(out_buf[4u64..12u64]) else { assert false; return }
+        assert i_top.held
+
+        // Last in-bounds pixel (y = 71) -> exact max 90.0.
+        ui.begin_frame_logical(mut ctx, 640i32, 360i32, 1.0f32, 176.0f32, 71.0f32, true, false, 0.0f32)
+        assert svc_dispatch_ui_bytes(mut ctx, 0u64, marrow.OP_UI_DRAG_AXIS, req_v.view_of(), out_addr, 12u32) == 12i32
+        sys.SysC.msys_mem_copy(out_addr, mut out_buf)
+        assert marrow.decode_f32_resp(out_buf[0u64..4u64]) == .Some(90.0f32)
+        let .Some(i_bot) = marrow.decode_interaction(out_buf[4u64..12u64]) else { assert false; return }
+        assert i_bot.held
+
+        // Bottom edge (y = 72) is outside hit area -> held is false and value stays 12.0.
+        ui.begin_frame_logical(mut ctx, 640i32, 360i32, 1.0f32, 176.0f32, 72.0f32, true, false, 0.0f32)
+        assert svc_dispatch_ui_bytes(mut ctx, 0u64, marrow.OP_UI_DRAG_AXIS, req_v.view_of(), out_addr, 12u32) == 12i32
+        sys.SysC.msys_mem_copy(out_addr, mut out_buf)
+        assert marrow.decode_f32_resp(out_buf[0u64..4u64]) == .Some(12.0f32)
+        let .Some(i_out) = marrow.decode_interaction(out_buf[4u64..12u64]) else { assert false; return }
+        assert !i_out.held
+
+        // Large range [0, 1746] on the same 52 px track still reaches 1746.0 at y = 71.
+        let wl: prim.ByteWriter = prim.ByteWriter.with_capacity(48u64)
+        wl.push_u32_le(1u32)
+        wl.push_u8(0x6Cu8)
+        wl.push_u32_le(0u32)
+        wl.push_f32_le(0.0f32)
+        wl.push_f32_le(0.0f32)
+        wl.push_f32_le(1746.0f32)
+        wl.push_f32_le(0.0f32)
+        wl.push_u8(1u8)
+        wl.push_f32_le(174.0f32)
+        wl.push_f32_le(20.0f32)
+        wl.push_f32_le(12.0f32)
+        wl.push_f32_le(52.0f32)
+        let req_l: Vec<u8> = wl.into_vec()
+        ui.begin_frame_logical(mut ctx, 640i32, 360i32, 1.0f32, 176.0f32, 71.0f32, true, false, 0.0f32)
+        assert svc_dispatch_ui_bytes(mut ctx, 0u64, marrow.OP_UI_DRAG_AXIS, req_l.view_of(), out_addr, 12u32) == 12i32
+        sys.SysC.msys_mem_copy(out_addr, mut out_buf)
+        assert marrow.decode_f32_resp(out_buf[0u64..4u64]) == .Some(1746.0f32)
+
+        // Horizontal 100 px track (x = 10..109) reaches exact max 1.0 at x = 109.
+        let wh: prim.ByteWriter = prim.ByteWriter.with_capacity(48u64)
+        wh.push_u32_le(1u32)
+        wh.push_u8(0x68u8)
+        wh.push_u32_le(0u32)
+        wh.push_f32_le(0.25f32)
+        wh.push_f32_le(0.0f32)
+        wh.push_f32_le(1.0f32)
+        wh.push_f32_le(0.0f32)
+        wh.push_u8(0u8)
+        wh.push_f32_le(10.0f32)
+        wh.push_f32_le(20.0f32)
+        wh.push_f32_le(100.0f32)
+        wh.push_f32_le(12.0f32)
+        let req_h: Vec<u8> = wh.into_vec()
+        ui.begin_frame_logical(mut ctx, 640i32, 360i32, 1.0f32, 109.0f32, 24.0f32, true, false, 0.0f32)
+        assert svc_dispatch_ui_bytes(mut ctx, 0u64, marrow.OP_UI_DRAG_AXIS, req_h.view_of(), out_addr, 12u32) == 12i32
+        sys.SysC.msys_mem_copy(out_addr, mut out_buf)
+        assert marrow.decode_f32_resp(out_buf[0u64..4u64]) == .Some(1.0f32)
+
+        // 1 px span does not divide by zero.
+        let w1: prim.ByteWriter = prim.ByteWriter.with_capacity(48u64)
+        w1.push_u32_le(1u32)
+        w1.push_u8(0x31u8)
+        w1.push_u32_le(0u32)
+        w1.push_f32_le(5.0f32)
+        w1.push_f32_le(0.0f32)
+        w1.push_f32_le(10.0f32)
+        w1.push_f32_le(0.0f32)
+        w1.push_u8(1u8)
+        w1.push_f32_le(0.0f32)
+        w1.push_f32_le(0.0f32)
+        w1.push_f32_le(1.0f32)
+        w1.push_f32_le(1.0f32)
+        let req_1: Vec<u8> = w1.into_vec()
+        ui.begin_frame_logical(mut ctx, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, true, false, 0.0f32)
+        assert svc_dispatch_ui_bytes(mut ctx, 0u64, marrow.OP_UI_DRAG_AXIS, req_1.view_of(), out_addr, 12u32) == 12i32
+        sys.SysC.msys_mem_copy(out_addr, mut out_buf)
+        assert marrow.decode_f32_resp(out_buf[0u64..4u64]) == .Some(0.0f32)
     }
 }

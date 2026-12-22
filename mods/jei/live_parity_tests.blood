@@ -1919,3 +1919,244 @@ test "jlp_t_copy_and_share_failure_reporting" {
     }
 }
 
+priv fn jlp_t_find_dag_node_runs(nodes: [DagPos], item_key: u64) -> Option<i64> {
+    let i: u64 = 0u64
+    while i < nodes.len() {
+        if nodes[i].item_key == item_key {
+            return .Some(nodes[i].runs)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+test "jlp_t_dag_multi_output_demand_rounds_once_without_false_cycle" {
+    assert dl_ceil_div_i64(0i64, 9i64) == 0i64
+    assert dl_ceil_div_i64(8i64, 9i64) == 1i64
+    assert dl_ceil_div_i64(9i64, 9i64) == 1i64
+    assert dl_ceil_div_i64(10i64, 9i64) == 2i64
+    assert dl_ceil_div_i64(7i64, 0i64) == 7i64
+    assert dl_ceil_div_i64(std.i64.MAX, 1i64) == std.i64.MAX
+    assert dl_ceil_div_i64(std.i64.MAX, 9i64) == (std.i64.MAX / 9i64) + 1i64
+
+    let k_lantern: u64 = content.canonical_item_hash("minecraft", "lantern")
+    let k_nugget: u64 = content.canonical_item_hash("minecraft", "iron_nugget")
+    let k_ingot: u64 = content.canonical_item_hash("minecraft", "iron_ingot")
+    let k_torch: u64 = content.canonical_item_hash("minecraft", "torch")
+    let k_b: u64 = content.canonical_item_hash("test", "dag_b")
+    let k_c: u64 = content.canonical_item_hash("test", "dag_c")
+    let k_d: u64 = content.canonical_item_hash("test", "dag_d")
+
+    let recipes: craft.RecipeIndex = craft.RecipeIndex.new()
+    let _: u32 = craft.RecipeIndex.add_recipe(
+        mut recipes, 930u32, .Shapeless, 0u32, 0u32, 0i64, 0i16,
+        [craft.Ingredient.item(k_nugget, 8i64), craft.Ingredient.item(k_torch, 1i64)],
+        [craft.Output.guaranteed(k_lantern, 1i64)],
+        "minecraft:lantern",
+    )
+    let _: u32 = craft.RecipeIndex.add_recipe(
+        mut recipes, 931u32, .Shapeless, 0u32, 0u32, 50i64, 0i16,
+        [craft.Ingredient.item(k_ingot, 1i64)],
+        [craft.Output.guaranteed(k_nugget, 9i64)],
+        "minecraft:iron_nugget_from_ingot",
+    )
+    let _: u32 = craft.RecipeIndex.add_recipe(
+        mut recipes, 932u32, .Shapeless, 0u32, 0u32, 0i64, 0i16,
+        [craft.Ingredient.item(k_nugget, 9i64)],
+        [craft.Output.guaranteed(k_ingot, 1i64)],
+        "minecraft:iron_ingot_from_nuggets",
+    )
+    let _: u32 = craft.RecipeIndex.add_recipe(
+        mut recipes, 933u32, .Shapeless, 0u32, 0u32, 0i64, 0i16,
+        [craft.Ingredient.item(k_nugget, 3i64)],
+        [craft.Output.guaranteed(k_b, 1i64)],
+        "test:dag_b",
+    )
+    let _: u32 = craft.RecipeIndex.add_recipe(
+        mut recipes, 934u32, .Shapeless, 0u32, 0u32, 0i64, 0i16,
+        [craft.Ingredient.item(k_nugget, 4i64)],
+        [craft.Output.guaranteed(k_c, 1i64)],
+        "test:dag_c",
+    )
+    let _: u32 = craft.RecipeIndex.add_recipe(
+        mut recipes, 935u32, .Shapeless, 0u32, 0u32, 0i64, 0i16,
+        [craft.Ingredient.item(k_b, 1i64), craft.Ingredient.item(k_c, 1i64)],
+        [craft.Output.guaranteed(k_d, 1i64)],
+        "test:dag_d",
+    )
+    craft.RecipeIndex.build(mut recipes)
+
+    let cat: JeiCatalog = JeiCatalog.new()
+    let tags: craft.TagStore = craft.TagStore.new()
+    let favs: FavoriteRecipes = FavoriteRecipes.new()
+
+    // 1. 1 lantern needs 8 nuggets -> ceil(8 / 9) = 1 run (1 ingot). Stocked 1 ingot + 1 torch has no cycle.
+    let s1: [(u64, i64); 2] = [(k_ingot, 1i64), (k_torch, 1i64)]
+    let d1: DagModalData = dl_build_recipe_dag_modal_with_stock(
+        930u32, k_lantern, 1i64, cat, recipes, tags, favs, s1, 64u32, true,
+    )
+    assert d1.view.visible
+    assert !d1.had_cycle && !d1.view.had_cycle
+    assert d1.view.missing_total == 0i64
+    assert d1.view.total_energy_fe == 50i64
+    assert jlp_t_find_dag_node_runs(d1.nodes.view_of(), k_lantern) == .Some(1i64)
+    assert jlp_t_find_dag_node_runs(d1.nodes.view_of(), k_nugget) == .Some(1i64)
+    assert jlp_t_find_dag_node_runs(d1.nodes.view_of(), k_ingot) == .Some(1i64)
+    assert jlp_t_find_dag_node_runs(d1.nodes.view_of(), k_torch) == .Some(1i64)
+
+    // 2. 2 lanterns need 16 nuggets -> ceil(16 / 9) = 2 runs: 1 ingot cycles, 2 ingots succeed.
+    let s_short: [(u64, i64); 2] = [(k_ingot, 1i64), (k_torch, 2i64)]
+    let d_short: DagModalData = dl_build_recipe_dag_modal_with_stock(
+        930u32, k_lantern, 2i64, cat, recipes, tags, favs, s_short, 64u32, true,
+    )
+    assert d_short.had_cycle && d_short.view.had_cycle
+
+    let s2: [(u64, i64); 2] = [(k_ingot, 2i64), (k_torch, 2i64)]
+    let d2: DagModalData = dl_build_recipe_dag_modal_with_stock(
+        930u32, k_lantern, 2i64, cat, recipes, tags, favs, s2, 64u32, true,
+    )
+    assert !d2.had_cycle && !d2.view.had_cycle
+    assert jlp_t_find_dag_node_runs(d2.nodes.view_of(), k_nugget) == .Some(2i64)
+
+    // 3. Diamond demand (3 + 4 = 7 nuggets) accumulates in units and rounds up once to 1 run, not 2.
+    let s_ing1: [(u64, i64); 1] = [(k_ingot, 1i64)]
+    let d_dia: DagModalData = dl_build_recipe_dag_modal_with_stock(
+        935u32, k_d, 1i64, cat, recipes, tags, favs, s_ing1, 64u32, true,
+    )
+    assert !d_dia.had_cycle && !d_dia.view.had_cycle
+    assert jlp_t_find_dag_node_runs(d_dia.nodes.view_of(), k_nugget) == .Some(1i64)
+
+    // 4. Pinned root multiplier stays in runs (2 runs of 1 ingot -> 9 nuggets needs 2 ingots).
+    let d_pin_ok: DagModalData = dl_build_recipe_dag_modal_with_stock(
+        931u32, k_nugget, 2i64, cat, recipes, tags, favs, s2, 64u32, true,
+    )
+    assert !d_pin_ok.had_cycle
+    assert jlp_t_find_dag_node_runs(d_pin_ok.nodes.view_of(), k_nugget) == .Some(2i64)
+    assert jlp_t_find_dag_node_runs(d_pin_ok.nodes.view_of(), k_ingot) == .Some(2i64)
+
+    let d_pin_short: DagModalData = dl_build_recipe_dag_modal_with_stock(
+        931u32, k_nugget, 2i64, cat, recipes, tags, favs, s_ing1, 64u32, true,
+    )
+    assert d_pin_short.had_cycle
+
+    // 5. Unpinned root multiplier is in units (8 nuggets -> 1 run of 1 ingot).
+    let d_unpin: DagModalData = dl_build_recipe_dag_modal_with_stock(
+        0u32, k_nugget, 8i64, cat, recipes, tags, favs, s_ing1, 64u32, true,
+    )
+    assert !d_unpin.had_cycle
+    assert jlp_t_find_dag_node_runs(d_unpin.nodes.view_of(), k_nugget) == .Some(1i64)
+}
+
+test "jlp_t_cheat_config_rebound_key_click_toggles_once_per_press" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = jlp_t_boot_sim()
+    defer marrow.sim_close(move sim)
+
+    provide { marrow.SimHostV2(sim) } {
+        jhk_inspect_set_keybind(17u64, marrow.KEY_V, 0u8)
+        assert !jhk_inspect_live_hydration().cheat_mode
+        assert !jhk_inspect_hw_counts().config_open
+
+        // Hover the wrench button so the tick path handles the V press.
+        jvl_t_clear_frame_all(sim)
+        marrow.sim_set_hovered(sim, "jei.overlay.config")
+        on_hud_2d()
+
+        // 1. Hold V across client tick, then click wrench while V stays down: toggles once and keeps config closed.
+        jlp_t_set_mods(sim, 0u8)
+        marrow.sim_set_key(sim, marrow.KEY_V, true)
+        on_client_tick()
+        assert jhk_inspect_live_hydration().cheat_mode
+
+        jvl_t_clear_frame_all(sim)
+        jlp_t_set_mods(sim, 0u8)
+        marrow.sim_set_key(sim, marrow.KEY_V, true)
+        marrow.sim_set_hovered(sim, "jei.overlay.config")
+        marrow.sim_click(sim, "jei.overlay.config")
+        on_hud_2d()
+        assert jhk_inspect_live_hydration().cheat_mode
+        assert !jhk_inspect_hw_counts().config_open
+        assert !jhk_inspect_hw_counts().edit_mode
+
+        // Releasing V clears the consumed flag so the next press toggles cheat mode off.
+        marrow.sim_set_key(sim, marrow.KEY_V, false)
+        on_client_tick()
+        marrow.sim_set_key(sim, marrow.KEY_V, true)
+        on_client_tick()
+        assert !jhk_inspect_live_hydration().cheat_mode
+        marrow.sim_set_key(sim, marrow.KEY_V, false)
+        on_client_tick()
+
+        // 2. Reverse order: HUD V+click fires before client tick; tick while V stays down must not undo it.
+        jvl_t_clear_frame_all(sim)
+        jlp_t_set_mods(sim, 0u8)
+        marrow.sim_set_key(sim, marrow.KEY_V, true)
+        marrow.sim_set_hovered(sim, "jei.overlay.config")
+        marrow.sim_click(sim, "jei.overlay.config")
+        on_hud_2d()
+        assert jhk_inspect_live_hydration().cheat_mode
+        assert !jhk_inspect_hw_counts().config_open
+
+        on_client_tick()
+        assert jhk_inspect_live_hydration().cheat_mode
+
+        // A second click while V is still held also stays consumed.
+        jvl_t_clear_frame_all(sim)
+        marrow.sim_set_key(sim, marrow.KEY_V, true)
+        marrow.sim_set_hovered(sim, "jei.overlay.config")
+        marrow.sim_click(sim, "jei.overlay.config")
+        on_hud_2d()
+        assert jhk_inspect_live_hydration().cheat_mode
+        assert !jhk_inspect_hw_counts().config_open
+
+        // Releasing V observed in HUD alone also resets the consumed flag.
+        jvl_t_clear_frame_all(sim)
+        marrow.sim_set_key(sim, marrow.KEY_V, false)
+        on_hud_2d()
+        jvl_t_clear_frame_all(sim)
+        marrow.sim_set_key(sim, marrow.KEY_V, true)
+        marrow.sim_set_hovered(sim, "jei.overlay.config")
+        marrow.sim_click(sim, "jei.overlay.config")
+        on_hud_2d()
+        assert !jhk_inspect_live_hydration().cheat_mode
+        marrow.sim_set_key(sim, marrow.KEY_V, false)
+        on_client_tick()
+
+        // 3. Rebind slot 17 to Ctrl+V: consumed click does not fall through to edit mode or config screen.
+        jhk_inspect_set_keybind(17u64, marrow.KEY_V, marrow.MOD_CTRL)
+        jlp_t_set_mods(sim, marrow.MOD_CTRL)
+        marrow.sim_set_key(sim, marrow.KEY_V, true)
+        on_client_tick()
+        assert jhk_inspect_live_hydration().cheat_mode
+
+        jvl_t_clear_frame_all(sim)
+        jlp_t_set_mods(sim, marrow.MOD_CTRL)
+        marrow.sim_set_key(sim, marrow.KEY_V, true)
+        marrow.sim_set_hovered(sim, "jei.overlay.config")
+        marrow.sim_click(sim, "jei.overlay.config")
+        on_hud_2d()
+        assert jhk_inspect_live_hydration().cheat_mode
+        assert !jhk_inspect_hw_counts().edit_mode
+        assert !jhk_inspect_hw_counts().config_open
+        marrow.sim_set_key(sim, marrow.KEY_V, false)
+        jlp_t_set_mods(sim, 0u8)
+        on_client_tick()
+
+        // 4. Modifier-only chord (Ctrl+Shift, code 0) remains independent across consecutive held clicks.
+        jhk_inspect_set_keybind(17u64, 0u32, marrow.MOD_CTRL | marrow.MOD_SHIFT)
+        jvl_t_clear_frame_all(sim)
+        jlp_t_set_mods(sim, marrow.MOD_CTRL | marrow.MOD_SHIFT)
+        marrow.sim_click(sim, "jei.overlay.config")
+        on_hud_2d()
+        assert !jhk_inspect_live_hydration().cheat_mode
+
+        jvl_t_clear_frame_all(sim)
+        jlp_t_set_mods(sim, marrow.MOD_CTRL | marrow.MOD_SHIFT)
+        marrow.sim_click(sim, "jei.overlay.config")
+        on_hud_2d()
+        assert jhk_inspect_live_hydration().cheat_mode
+        jlp_t_set_mods(sim, 0u8)
+
+        on_shutdown()
+    }
+}
+
