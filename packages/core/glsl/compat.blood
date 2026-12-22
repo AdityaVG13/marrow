@@ -617,6 +617,7 @@ priv struct CompatState {
     priv top_if_has_ext: bool,
     priv top_if_has_code: bool,
     priv insert_at: u64,
+    priv hoisted_exts: std.bytes.Bytes,
     priv paren_depth: u32,
     priv brace_depth: u32,
     priv pending_brace_kind: u8,
@@ -1783,9 +1784,16 @@ priv fn compat_process_extension(
     }
     let behavior: [u8] = raw[beh_start..beh_end]
 
-    if compat_is_obsolete_extension(name) {
+    let is_opt_beh: bool = compat_bytes_eq(behavior, "enable") || compat_bytes_eq(behavior, "warn")
+    if compat_is_obsolete_extension(name)
+        || (compat_bytes_eq(name, "GL_ARB_shader_image_load_store") && st.target_version < 420u16 && is_opt_beh)
+    {
         let name_str: str = raw_to_str(name)
-        st.warnings.push(concat3("stripped obsolete extension ", name_str, ""))
+        if compat_is_obsolete_extension(name) {
+            st.warnings.push(concat3("stripped obsolete extension ", name_str, ""))
+        } else {
+            st.warnings.push("stripped unsupported optional extension GL_ARB_shader_image_load_store below GLSL 420")
+        }
         let trimmed: u64 = skip_hspace(raw, line_start, content_end)
         let unclosed: u64 = compat_find_unclosed_block_open(raw, beh_end, content_end)
         st.body.push_str("// marrow-compat: stripped ")
@@ -1796,6 +1804,21 @@ priv fn compat_process_extension(
             st.in_block_comment = true
         } else {
             st.body.push_bytes(raw[trimmed..after_nl])
+        }
+    } else if st.saw_code && (st.pp_depth == 0u32 || is_opt_beh) {
+        let trimmed: u64 = skip_hspace(raw, line_start, content_end)
+        let unclosed: u64 = compat_find_unclosed_block_open(raw, beh_end, content_end)
+        let ext_end: u64 = if unclosed < content_end { unclosed } else { content_end }
+        st.hoisted_exts.push_bytes(raw[trimmed..ext_end])
+        st.hoisted_exts.push_byte(CC_LF)
+        st.body.push_str("// marrow-compat: hoisted ")
+        st.body.push_bytes(raw[trimmed..ext_end])
+        st.body.push_byte(CC_LF)
+        if unclosed < content_end {
+            st.body.push_bytes(raw[unclosed..after_nl])
+            st.in_block_comment = true
+        } else {
+            st.in_block_comment = compat_scan_block_comment_state(raw, beh_end, content_end, false)
         }
     } else if compat_bytes_eq(name, "GL_ARB_derivative_control")
         && st.target_version < 450u16
@@ -5068,6 +5091,7 @@ pub fn upgrade_to_core_with_pbr(
         top_if_has_ext: false,
         top_if_has_code: false,
         insert_at: 0u64,
+        hoisted_exts: std.bytes.Bytes.new(),
         paren_depth: 0u32,
         brace_depth: 0u32,
         pending_brace_kind: 0u8,
@@ -5146,6 +5170,13 @@ pub fn upgrade_to_core_with_pbr(
         out.push_byte(CC_LF)
     }
     out.push_bytes(body_view[0u64..ins])
+    let hoist_view: [u8] = st.hoisted_exts.view_of()
+    if hoist_view.len() > 0u64 {
+        if out.len() > 0u64 && out.byte(out.len() - 1u64) != CC_LF {
+            out.push_byte(CC_LF)
+        }
+        out.push_bytes(hoist_view)
+    }
     if decl_view.len() > 0u64 {
         if out.len() > 0u64 && out.byte(out.len() - 1u64) != CC_LF {
             out.push_byte(CC_LF)

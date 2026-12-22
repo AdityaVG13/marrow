@@ -359,8 +359,14 @@ public final class MinecraftAdapter21
     private volatile Object vesselMmdl2BiomeLevel;
     private Object cachedBiomeRegistryLevel;
     private Object cachedBiomeRegistry;
+    private static final long LIVE_CHUNK_INGEST_RING_BYTES = 32L * 1024L * 1024L;
+    private static final int PENDING_INGEST_RETRY_MAX = 32_768;
+    private static final int PENDING_INGEST_RETRY_BUDGET = 512;
     private final long[] dirtyDedupKeys = new long[DIRTY_DEDUP_SIZE];
     private int dirtyDedupCount;
+    private final LinkedHashSet<Long> pendingIngestRetry = new LinkedHashSet<Long>();
+    private volatile boolean pendingIngestRetryNonEmpty;
+    private volatile boolean chunkIngestRingInitAttempted;
     private final double[] camPosScratch = new double[3];
     private int lastEyeBx = Integer.MIN_VALUE;
     private int lastEyeBy = Integer.MIN_VALUE;
@@ -1028,6 +1034,8 @@ public final class MinecraftAdapter21
         cachedEyeBlockPos = null;
         cachedEyeBlockPosLoader = null;
         resetDirtySectionDedup();
+        clearPendingIngestRetry();
+        chunkIngestRingInitAttempted = false;
         if (active == this) {
             active = null;
         }
@@ -1269,6 +1277,7 @@ public final class MinecraftAdapter21
             this.minecraftInstance = mc;
         }
         flushPendingMarrowScreenWorldClose();
+        flushPendingIngestRetry(PENDING_INGEST_RETRY_BUDGET);
         if (mc != null) {
             Handles hnd = ensureHandles(mc);
             if (hnd != null) {
@@ -1320,6 +1329,7 @@ public final class MinecraftAdapter21
         resetBlockColorRegistrationState();
         cachedEyeBlockPosLoader = null;
         resetDirtySectionDedup();
+        clearPendingIngestRetry();
         activeSoundVoices.clear();
         runtime.setSoundPlayer(null);
         playersById.clear();
@@ -1377,6 +1387,7 @@ public final class MinecraftAdapter21
             this.minecraftInstance = mc;
         }
         flushPendingMarrowScreenWorldClose();
+        flushPendingIngestRetry(PENDING_INGEST_RETRY_BUDGET);
         Handles hnd = ensureHandles(mc);
         float pt = readPartialTick(hnd, mc, runtime.renderFrameSync().getPartialTick());
         long now = System.nanoTime();
@@ -3089,13 +3100,18 @@ public final class MinecraftAdapter21
     /** Notification fired after {@code LevelRenderer.setSectionDirty(int, int, int)}. */
     public void onSectionDirty(Object levelRenderer, int sx, int sy, int sz, int versionTag) {
         dirtySectionEvents++;
+        boolean vesselOn = VesselPatchHooks.ENABLED;
+        boolean wantIngest = vesselOn || (runtime.activeHooksMask() & TERRAIN_INGEST_HOOK_MASK) != 0L;
         if (!markDirtySection(sx, sy, sz)) {
+            if (wantIngest) {
+                // Defer duplicate same-tick dirties so post-light-update snapshots are not lost.
+                enqueueIngestRetry(sx, sy, sz);
+            }
             return;
         }
         runtime.hostFrame().putInt(HostAbi.HF_CHUNK_DIRTY, 1);
-        boolean vesselOn = VesselPatchHooks.ENABLED;
-        if (vesselOn || (runtime.activeHooksMask() & TERRAIN_INGEST_HOOK_MASK) != 0L) {
-            ingestDirtySection(levelRenderer, sx, sy, sz, vesselOn);
+        if (wantIngest && !ingestDirtySection(levelRenderer, sx, sy, sz, vesselOn)) {
+            enqueueIngestRetry(sx, sy, sz);
         }
     }
 
@@ -3108,16 +3124,100 @@ public final class MinecraftAdapter21
         }
     }
 
-    private boolean markDirtySection(int sx, int sy, int sz) {
+    private static long packDirtySectionKey(int sx, int sy, int sz) {
         if (sx < -(1 << 21) || sx >= (1 << 21)
             || sz < -(1 << 21) || sz >= (1 << 21)
             || sy < -(1 << 18) || sy >= (1 << 18)) {
-            return true;
+            return DIRTY_DEDUP_EMPTY;
         }
         // 22 + 22 + 19 = 63 bits with bit 63 always clear, so DIRTY_DEDUP_EMPTY is never collided with.
-        long key = (((long) sx & 0x3FFFFFL) << 41)
+        return (((long) sx & 0x3FFFFFL) << 41)
             | (((long) sz & 0x3FFFFFL) << 19)
             | ((long) sy & 0x7FFFFL);
+    }
+
+    private static int unpackDirtySx(long key) {
+        int v = (int) ((key >>> 41) & 0x3FFFFFL);
+        return (v << 10) >> 10;
+    }
+
+    private static int unpackDirtySz(long key) {
+        int v = (int) ((key >>> 19) & 0x3FFFFFL);
+        return (v << 10) >> 10;
+    }
+
+    private static int unpackDirtySy(long key) {
+        int v = (int) (key & 0x7FFFFL);
+        return (v << 13) >> 13;
+    }
+
+    private void enqueueIngestRetry(int sx, int sy, int sz) {
+        long key = packDirtySectionKey(sx, sy, sz);
+        if (key == DIRTY_DEDUP_EMPTY) {
+            return;
+        }
+        synchronized (pendingIngestRetry) {
+            if (pendingIngestRetry.size() < PENDING_INGEST_RETRY_MAX) {
+                pendingIngestRetry.add(Long.valueOf(key));
+                pendingIngestRetryNonEmpty = true;
+            }
+        }
+    }
+
+    private void clearPendingIngestRetry() {
+        synchronized (pendingIngestRetry) {
+            pendingIngestRetry.clear();
+            pendingIngestRetryNonEmpty = false;
+        }
+    }
+
+    private void flushPendingIngestRetry(int budget) {
+        if (!pendingIngestRetryNonEmpty || budget <= 0 || runtime.isShutdown()) {
+            return;
+        }
+        if (!VesselPatchHooks.ENABLED && (runtime.activeHooksMask() & TERRAIN_INGEST_HOOK_MASK) == 0L) {
+            return;
+        }
+        long[] batch;
+        int count = 0;
+        synchronized (pendingIngestRetry) {
+            if (pendingIngestRetry.isEmpty()) {
+                pendingIngestRetryNonEmpty = false;
+                return;
+            }
+            int take = Math.min(budget, pendingIngestRetry.size());
+            batch = new long[take];
+            Iterator<Long> it = pendingIngestRetry.iterator();
+            while (count < take && it.hasNext()) {
+                batch[count++] = it.next().longValue();
+                it.remove();
+            }
+            pendingIngestRetryNonEmpty = !pendingIngestRetry.isEmpty();
+        }
+        int i = 0;
+        for (; i < count; i++) {
+            long key = batch[i];
+            if (!ingestDirtySection(null, unpackDirtySx(key), unpackDirtySy(key), unpackDirtySz(key), false)) {
+                break;
+            }
+        }
+        if (i < count) {
+            synchronized (pendingIngestRetry) {
+                for (; i < count; i++) {
+                    if (pendingIngestRetry.size() < PENDING_INGEST_RETRY_MAX) {
+                        pendingIngestRetry.add(Long.valueOf(batch[i]));
+                    }
+                }
+                pendingIngestRetryNonEmpty = !pendingIngestRetry.isEmpty();
+            }
+        }
+    }
+
+    private boolean markDirtySection(int sx, int sy, int sz) {
+        long key = packDirtySectionKey(sx, sy, sz);
+        if (key == DIRTY_DEDUP_EMPTY) {
+            return true;
+        }
         long h = key * 0x9E3779B97F4A7C15L;
         h ^= h >>> 30;
         h *= 0xBF58476D1CE4E5B9L;
@@ -3570,7 +3670,6 @@ public final class MinecraftAdapter21
                         this.vesselMmdl2BiomeLevel = level;
                         exportVesselMmdl2IfReady(level.getClass().getClassLoader(), null);
                     }
-                    resetDirtySectionDedup();
                     ingestChunk(hnd, level, chunkOrPos, dim, cx, cz);
                 }
             } else if (kind == HostAbi.EV_CHUNK_UNLOAD) {
@@ -11672,7 +11771,17 @@ public final class MinecraftAdapter21
         if (runtime.isShutdown()) {
             return null;
         }
-        OffHeapRegion ring = runtime.chunkIngestRing();
+        OffHeapRegion ring;
+        if (chunkIngestRingInitAttempted) {
+            ring = runtime.chunkIngestRing();
+        } else {
+            chunkIngestRingInitAttempted = true;
+            try {
+                ring = runtime.initChunkIngestRing(LIVE_CHUNK_INGEST_RING_BYTES);
+            } catch (IllegalStateException ignored) {
+                ring = runtime.chunkIngestRing();
+            }
+        }
         if (ring != null) {
             long addr = ring.address();
             if (addr != 0L && runtime.hostFrame().getLong(HostAbi.HF_MAIN_CHUNK_BUF_ADDR) != addr) {
@@ -11716,12 +11825,12 @@ public final class MinecraftAdapter21
         }
     }
 
-    private void ingestDirtySection(Object levelRenderer, int sx, int sy, int sz, boolean notifyVessel) {
+    private boolean ingestDirtySection(Object levelRenderer, int sx, int sy, int sz, boolean notifyVessel) {
         boolean vesselNotified = false;
         try {
             Handles hnd = ensureHandles(levelRenderer != null ? levelRenderer : minecraftInstance);
             if (hnd == null) {
-                return;
+                return true;
             }
             Object level = null;
             if (levelRenderer != null && hnd.gLrLevel != null) {
@@ -11732,7 +11841,7 @@ public final class MinecraftAdapter21
                 level = hnd.gMcLevel.invoke(mc);
             }
             if (level == null) {
-                return;
+                return true;
             }
             int dim = readDimensionId(hnd, level);
             if (notifyVessel) {
@@ -11740,38 +11849,39 @@ public final class MinecraftAdapter21
                 vesselNotified = true;
             }
             if (hnd.mChunkGetSections == null) {
-                return;
+                return true;
             }
             Object chunk = getChunkNow(hnd, level, sx, sz);
             if (chunk == null) {
-                return;
+                return true;
             }
             Object sectionsObj = hnd.mChunkGetSections.invoke(chunk);
             if (!(sectionsObj instanceof Object[])) {
-                return;
+                return true;
             }
             Object[] sections = (Object[]) sectionsObj;
             int minSection = readMinSection(hnd, chunk, level, sections.length);
             int idx = sy - minSection;
             if (idx < 0 || idx >= sections.length) {
-                return;
+                return true;
             }
             Object section = sections[idx];
             if (section == null) {
                 emitUnloadSection(dim, sx, sy, sz);
-                return;
+                return true;
             }
             Object lightEngine = hnd.mLevelGetLightEngine != null ? hnd.mLevelGetLightEngine.invoke(level) : null;
             Object skyListener = (lightEngine != null && hnd.mLightGetLayerListener != null && hnd.gLightLayerSky != null)
                 ? hnd.mLightGetLayerListener.invoke(lightEngine, hnd.gLightLayerSky.invoke()) : null;
             Object blkListener = (lightEngine != null && hnd.mLightGetLayerListener != null && hnd.gLightLayerBlock != null)
                 ? hnd.mLightGetLayerListener.invoke(lightEngine, hnd.gLightLayerBlock.invoke()) : null;
-            ingestSection(hnd, dim, sx, sy, sz, section, skyListener, blkListener, true);
+            return ingestSection(hnd, dim, sx, sy, sz, section, skyListener, blkListener, true);
         } catch (Throwable t) {
             if (t instanceof VirtualMachineError) {
                 throw (VirtualMachineError) t;
             }
             logOnceInfo("MC21_INGEST_DIRTY_ERR", "ingestDirtySection failed: " + t.getMessage());
+            return true;
         } finally {
             if (notifyVessel && !vesselNotified) {
                 OffHeapRegion frame = runtime.hostFrame();
@@ -11806,7 +11916,9 @@ public final class MinecraftAdapter21
             for (int i = 0; i < sections.length; i++) {
                 Object section = sections[i];
                 if (section != null) {
-                    ingestSection(hnd, dim, cx, minSection + i, cz, section, skyListener, blkListener, false);
+                    if (!ingestSection(hnd, dim, cx, minSection + i, cz, section, skyListener, blkListener, false)) {
+                        enqueueIngestRetry(cx, minSection + i, cz);
+                    }
                 }
             }
         } catch (Throwable t) {
@@ -11884,13 +11996,13 @@ public final class MinecraftAdapter21
         return null;
     }
 
-    private void ingestSection(
+    private boolean ingestSection(
         Handles hnd, int dim, int sx, int sy, int sz, Object section,
         Object skyListener, Object blkListener, boolean playerEdit
     ) throws Throwable {
         OffHeapRegion ring = ensureChunkIngestRing();
         if (ring == null) {
-            return;
+            return true;
         }
         Object sectionPos = ((skyListener != null || blkListener != null) && hnd.mSectionPosOf3 != null)
             ? hnd.mSectionPosOf3.invoke(sx, sy, sz) : null;
@@ -11902,30 +12014,31 @@ public final class MinecraftAdapter21
             int blkFill = lightFillScratch[0];
 
             if (hnd.mSectionHasOnlyAir != null && (boolean) hnd.mSectionHasOnlyAir.invoke(section)) {
-                if (ChunkIngestBridge.writeUniform(ring, dim, sx, sy, sz, gen, playerEdit, 0,
-                    skyFill, blkFill, skyArr, blkArr, null)) {
+                boolean wrote = ChunkIngestBridge.writeUniform(ring, dim, sx, sy, sz, gen, playerEdit, 0,
+                    skyFill, blkFill, skyArr, blkArr, null);
+                if (wrote) {
                     chunkSectionsIngested++;
                 }
                 recordUniformOpacity21Locked(dim, sx, sy, sz, 0);
-                return;
+                return wrote;
             }
             if (hnd.mSectionGetStates == null || hnd.gPcData == null
                 || hnd.mPcDataStorage == null || hnd.mPcDataPalette == null
                 || hnd.mBitStorageGetBits == null || hnd.mBitStorageGetRaw == null) {
-                return;
+                return true;
             }
             Object states = hnd.mSectionGetStates.invoke(section);
             if (states == null) {
-                return;
+                return true;
             }
             Object data = hnd.gPcData.invoke(states);
             if (data == null) {
-                return;
+                return true;
             }
             Object storage = hnd.mPcDataStorage.invoke(data);
             Object palette = hnd.mPcDataPalette.invoke(data);
             if (storage == null || palette == null) {
-                return;
+                return true;
             }
             int bpe = (int) hnd.mBitStorageGetBits.invoke(storage);
             long[] rawLongs = (long[]) hnd.mBitStorageGetRaw.invoke(storage);
@@ -11937,23 +12050,25 @@ public final class MinecraftAdapter21
                     val = hnd.gSinglePaletteValue.invoke(palette);
                 }
                 int gid = blockStateToGlobalId(hnd, val);
-                if (ChunkIngestBridge.writeUniform(ring, dim, sx, sy, sz, gen, playerEdit, gid,
-                    skyFill, blkFill, skyArr, blkArr, null)) {
+                int[] uniBiomes = gid != 0 ? readSectionBiomes64Locked(hnd, section) : null;
+                boolean wrote = ChunkIngestBridge.writeUniform(ring, dim, sx, sy, sz, gen, playerEdit, gid,
+                    skyFill, blkFill, skyArr, blkArr, uniBiomes);
+                if (wrote) {
                     chunkSectionsIngested++;
                 }
                 recordUniformOpacity21Locked(dim, sx, sy, sz, gid);
-                return;
+                return wrote;
             }
             if (bpe < 1 || bpe > ChunkIngestBridge.MAX_DIRECT_BPE) {
                 logOnceInfo("MC21_INGEST_BAD_BPE", "Unsupported PalettedContainer bpe=" + bpe);
-                return;
+                return true;
             }
             int expectedLongs = ChunkIngestBridge.requiredLongCount(bpe);
             if (rawLongs == null || rawLongs.length != expectedLongs) {
                 logOnceInfo("MC21_INGEST_BAD_LONGS",
                     "BitStorage long[] length mismatch: bpe=" + bpe + " expected=" + expectedLongs
                         + " got=" + (rawLongs != null ? rawLongs.length : -1));
-                return;
+                return true;
             }
             int[] biomes64 = readSectionBiomes64Locked(hnd, section);
             int flags = ChunkIngestBridge.packFlags(
@@ -11962,27 +12077,33 @@ public final class MinecraftAdapter21
                 && (hnd.clsGlobalPalette == null || !hnd.clsGlobalPalette.isInstance(palette))) {
                 int palSize = readPaletteIntoScratch(hnd, palette, bpe);
                 if (palSize <= 0) {
-                    if (ChunkIngestBridge.writeUniform(ring, dim, sx, sy, sz, gen, playerEdit, 0,
-                        skyFill, blkFill, skyArr, blkArr, biomes64)) {
+                    boolean wrote = ChunkIngestBridge.writeUniform(ring, dim, sx, sy, sz, gen, playerEdit, 0,
+                        skyFill, blkFill, skyArr, blkArr, biomes64);
+                    if (wrote) {
                         chunkSectionsIngested++;
                     }
                     recordUniformOpacity21Locked(dim, sx, sy, sz, 0);
-                    return;
+                    return wrote;
                 }
-                if (ChunkIngestBridge.writeSection(ring, ChunkIngestBridge.OP_INDIRECT_PALETTED, bpe, flags,
-                    dim, sx, sy, sz, gen, paletteScratch, palSize, rawLongs, expectedLongs, skyArr, blkArr, biomes64)) {
+                boolean wrote = ChunkIngestBridge.writeSection(ring, ChunkIngestBridge.OP_INDIRECT_PALETTED, bpe, flags,
+                    dim, sx, sy, sz, gen, paletteScratch, palSize, rawLongs, expectedLongs, skyArr, blkArr, biomes64);
+                if (wrote) {
                     chunkSectionsIngested++;
                 }
                 recordSectionOpacity21Locked(dim, sx, sy, sz, ChunkIngestBridge.OP_INDIRECT_PALETTED, bpe,
                     paletteScratch, palSize, rawLongs, expectedLongs);
+                return wrote;
             } else if (bpe >= ChunkIngestBridge.MIN_DIRECT_BPE) {
-                if (ChunkIngestBridge.writeSection(ring, ChunkIngestBridge.OP_DIRECT_GLOBAL, bpe, flags,
-                    dim, sx, sy, sz, gen, null, 0, rawLongs, expectedLongs, skyArr, blkArr, biomes64)) {
+                boolean wrote = ChunkIngestBridge.writeSection(ring, ChunkIngestBridge.OP_DIRECT_GLOBAL, bpe, flags,
+                    dim, sx, sy, sz, gen, null, 0, rawLongs, expectedLongs, skyArr, blkArr, biomes64);
+                if (wrote) {
                     chunkSectionsIngested++;
                 }
                 recordSectionOpacity21Locked(dim, sx, sy, sz, ChunkIngestBridge.OP_DIRECT_GLOBAL, bpe,
                     null, 0, rawLongs, expectedLongs);
+                return wrote;
             }
+            return true;
         }
     }
 
