@@ -354,7 +354,7 @@ test "minimal shaderpack resolves fallback and formats" {
         type: "callout",
         tone: "status",
         title: "Build and benchmark status",
-        text: "`mods/vessel`, `packages/core/patch` (`MCPT1`, `15` targets), and `packages/core/mappings` (`MVMAP`) compile and pass unit and property tests today, and `marrow fuse --compile` embeds `MCPT1` (`marrow/mcpt1`) directly into `.clot`. The unified multi-release `host-core` agent (`marrow-agent-core.jar`) passes all **39/39** registered `host-core` suites (`0` unregistered, `d38db65`) across all 3 Minecraft versions (`1.7.10`, `1.21.1`, `26.1.2`, including `VesselLightSimTest` `260/260`, `VesselServerAccelTest` `583/583`, `VesselPerfBenchTest`, the 15-target `PatcherV2Test` golden, `ShaderGbufferBridgeTest`, `ShaderShadowPassDriverTest`, and `VanillaPortBusBridgeTest`; 39 on JDK 25 with **0** `sun.misc.Unsafe` warnings, 3 repeated with forced JNI, 39 on JRE 8 when available), backed by byte-exact `CrossLangWireTest` checks (`526/526`) and **2,351** `javap`-verified `MVMAP` entries across `1.7.10`, `1.21.1`, and `26.1.2`. Live JVM/OpenGL hookup and multi-machine hardware A/B parity runs are still pending, so no FPS or heap-reduction numbers are published yet.",
+        text: "`mods/vessel`, `packages/core/patch` (`MCPT1`, `20` targets), and `packages/core/mappings` (`MVMAP`) compile and pass unit and property tests today, and `marrow fuse --compile` embeds `MCPT1` (`marrow/mcpt1`) directly into `.clot`. The unified multi-release `host-core` agent (`marrow-agent-core.jar`) passes all **39/39** registered `host-core` suites (`0` unregistered, `d38db65`) across all 3 Minecraft versions (`1.7.10`, `1.21.1`, `26.1.2`, including `VesselLightSimTest` `260/260`, `VesselServerAccelTest` `583/583`, `VesselPerfBenchTest`, the 20-target `PatcherV2Test` golden, `ShaderGbufferBridgeTest`, `ShaderShadowPassDriverTest`, and `VanillaPortBusBridgeTest`; 39 on JDK 25 with **0** `sun.misc.Unsafe` warnings, 3 repeated with forced JNI, 39 on JRE 8 when available), backed by byte-exact `CrossLangWireTest` checks (`526/526`) and **2,351** `javap`-verified `MVMAP` entries across `1.7.10`, `1.21.1`, and `26.1.2`. Live JVM/OpenGL hookup and multi-machine hardware A/B parity runs are still pending, so no FPS or heap-reduction numbers are published yet.",
       },
       {
         type: "h2",
@@ -388,16 +388,22 @@ test "minimal shaderpack resolves fallback and formats" {
             "Defers DFU graph construction and optimization until first access directly inside JVM bytecode",
           ],
           [
-            "EntityType cached renderer (2 targets)",
+            "Entity & block-entity renderer cache (4 targets)",
             "JVM heap (render loop)",
-            "`PatchKind.InjectCachedField` adding `marrow$cachedRenderer` on `EntityType` and `BlockEntityType`",
-            "Turns repeated hash-map lookups into a single JIT-inlined `getfield` instruction",
+            "`PatchKind.InjectCachedField` adding `marrow$cachedRenderer` on `EntityType` and `BlockEntityType`, plus `PatchKind.ReplaceFieldTable` on `EntityRenderDispatcher.getRenderer` and `BlockEntityRenderDispatcher.getRenderer` (`1.21.1` and `26.1.2` -> `getEntityRendererCached` / `getBlockEntityRendererCached`)",
+            "Turns repeated hash-map lookups into a single JIT-inlined cached field read",
           ],
           [
             "Terrain meshing and batching (2 targets)",
             "Off-heap native memory",
             "Single `PatchKind.HeadVeto` per render layer (`LevelRenderer.renderSectionLayer` `1.21.1` / `ChunkSectionsToRender.renderGroup` `26.1.2`) into `MarrowBridge.onTerrainDraw`, backed by `chunk.BakedModelChunkMesher` + `TerrainRegionArena`",
             "Bulk flat-array meshing and `glMultiDrawElementsBaseVertex` submission amortize one boundary crossing over thousands of quads",
+          ],
+          [
+            "Lightmap & entity render gating (3 targets)",
+            "JVM heap (render loop)",
+            "`PatchKind.HeadVeto` on `LightTexture.updateLightTexture` (`1.21.1`), `Lightmap.render` (`26.1.2`), and `EntityRenderDispatcher.shouldRender` (`1.21.1` and `26.1.2`) into `VesselRuntime` (`shouldSkipLightmapUpdate`, `shouldSkipLightmapRender`, `shouldSkipEntityRender`)",
+            "Skips redundant lightmap updates and culled entity renders at method entry with zero-alloc fast paths",
           ],
         ],
       },
@@ -426,7 +432,7 @@ test "minimal shaderpack resolves fallback and formats" {
       },
       {
         type: "p",
-        text: "`patch.vessel_aot_patch_set()` supplies all `15` built-in Vessel targets across `1.21.1` (`wire.MC_1_21_1 = 12101`) and `26.1.2` (`wire.MC_26_1_2 = 260102`). Auxiliary flags such as `PATCH_FLAG_OPTIONAL`, `PATCH_FLAG_STATIC_TARGET`, `PATCH_FLAG_CLIENT_ONLY`, `PATCH_FLAG_SERVER_ONLY`, `PATCH_FLAG_PASS_THIS`, `PATCH_FLAG_PASS_ARGS`, and `PATCH_FLAG_RELOAD_SCOPED` are preserved verbatim in each 64-byte entry.",
+        text: "`patch.vessel_aot_patch_set()` supplies all `20` built-in Vessel `MCPT1` targets (`14` client / `5` server active on `1.21.1` [`wire.MC_1_21_1 = 12101`] and `26.1.2` [`wire.MC_26_1_2 = 260102`], `cd244f4`). Auxiliary flags such as `PATCH_FLAG_OPTIONAL`, `PATCH_FLAG_STATIC_TARGET`, `PATCH_FLAG_CLIENT_ONLY`, `PATCH_FLAG_SERVER_ONLY`, `PATCH_FLAG_PASS_THIS`, `PATCH_FLAG_PASS_ARGS`, and `PATCH_FLAG_RELOAD_SCOPED` are preserved verbatim in each 64-byte entry.",
       },
       {
         type: "code",
@@ -437,7 +443,7 @@ test "minimal shaderpack resolves fallback and formats" {
 import patch
 import wire
 
-/// Packs Vessel's 15 built-in AOT targets plus one optional custom hook into MCPT1 bytes.
+/// Packs Vessel's 20 built-in AOT targets plus one optional custom hook into MCPT1 bytes.
 pub fn build_patch_table() -> Vec<u8> fails { patch.PatchError } {
     let b: patch.PatchSetBuilder = patch.PatchSetBuilder.new()
     let builtin: Vec<patch.PatchTarget> = patch.vessel_aot_patch_set()
@@ -459,7 +465,7 @@ pub fn build_patch_table() -> Vec<u8> fails { patch.PatchError } {
 
     let raw: Vec<u8> = patch.PatchSetBuilder.finish(move b)?
     assert patch.mcpt_verify(raw.view_of())
-    assert patch.mcpt_count(raw.view_of()) == 16u32
+    assert patch.mcpt_count(raw.view_of()) == 21u32
     raw
 }`,
       },
