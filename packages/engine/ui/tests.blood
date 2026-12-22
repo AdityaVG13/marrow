@@ -1691,3 +1691,100 @@ test "unmatched synthetic inputs expire after one complete frame" {
     assert consume_text(mut ctx, "t") == .Some("new")
     assert !has_pending_input(ctx)
 }
+
+test "reused root clip scope is invalidated even when root state matches" {
+    let ctx: UiContext = UiContext.new()
+    begin_frame_logical(mut ctx, 640i32, 360i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+
+    let r_new: marrow.Rect = marrow.rect(12.0f32, 16.0f32, 90.0f32, 60.0f32)
+    let r_other: marrow.Rect = marrow.rect(20.0f32, 24.0f32, 40.0f32, 30.0f32)
+
+    // 1. Save and restore at frame root, push a new clip, then reuse the same token.
+    let root_s: ClipScope = hot_save_clip_scope_zero_alloc(mut ctx)
+    assert root_s != ClipScope.none()
+    hot_restore_clip_scope_zero_alloc(mut ctx, root_s)
+    let c_later: u8 = push_clip(mut ctx, r_new)
+    hot_restore_clip_scope_zero_alloc(mut ctx, root_s)
+    assert ctx.current_clip == c_later
+    assert ctx.clip_depth == 2u8
+    assert ctx.clip_rects_48.len() == 2u64
+    let eff: marrow.Rect = effective_clip(ctx)
+    assert eff.x == 12.0f32 && eff.y == 16.0f32 && eff.w == 90.0f32 && eff.h == 60.0f32
+
+    // A later layer pushed above the new clip is also kept intact on replay.
+    push_ui_layer(mut ctx, marrow.UiLayer.Popover)
+    hot_restore_clip_scope_zero_alloc(mut ctx, root_s)
+    assert layer_depth(ctx) == 2u32
+    assert current_layer(ctx) == LAYER_POPOVER
+    hot_reset_layer_zero_alloc(mut ctx)
+    pop_clip(mut ctx)
+
+    // 2. Unwound nested root scopes cannot be replayed after an outer root restore.
+    let outer_r: ClipScope = hot_save_clip_scope_zero_alloc(mut ctx)
+    let inner_r: ClipScope = hot_save_clip_scope_zero_alloc(mut ctx)
+    assert outer_r != inner_r
+    hot_restore_clip_scope_zero_alloc(mut ctx, outer_r)
+    let active_r: ClipScope = hot_save_clip_scope_zero_alloc(mut ctx)
+    let c_active: u8 = push_clip(mut ctx, r_other)
+    hot_restore_clip_scope_zero_alloc(mut ctx, outer_r)
+    hot_restore_clip_scope_zero_alloc(mut ctx, inner_r)
+    assert ctx.current_clip == c_active
+    assert ctx.clip_depth == 2u8
+    assert ctx.clip_rects_48.len() == 2u64
+    hot_restore_clip_scope_zero_alloc(mut ctx, active_r)
+    assert ctx.clip_depth == 1u8
+    assert ctx.clip_rects_48.len() == 1u64
+
+    // 3. Replaying an earlier root token after a new scope opens at root is a no-op.
+    let c_after: u8 = push_clip(mut ctx, r_new)
+    hot_restore_clip_scope_zero_alloc(mut ctx, active_r)
+    assert ctx.current_clip == c_after
+    assert ctx.clip_depth == 2u8
+    pop_clip(mut ctx)
+
+    // 4. Deep LIFO nesting beyond MAX_CLIP_SCOPES stays zero-alloc and rejects replay.
+    let k: u64 = 0u64
+    let deep_first: ClipScope = ClipScope.none()
+    let deep_last: ClipScope = ClipScope.none()
+    while k < 132u64 {
+        let s: ClipScope = hot_save_clip_scope_zero_alloc(mut ctx)
+        if k == 0u64 {
+            deep_first = s
+        }
+        deep_last = s
+        k += 1u64
+    }
+    assert deep_last != ClipScope.none()
+    let c_deep: u8 = push_clip(mut ctx, r_new)
+    assert c_deep != 0u8
+    hot_restore_clip_scope_zero_alloc(mut ctx, deep_last)
+    assert ctx.clip_depth == 1u8
+    let c_deep_keep: u8 = push_clip(mut ctx, r_other)
+    hot_restore_clip_scope_zero_alloc(mut ctx, deep_last)
+    assert ctx.current_clip == c_deep_keep
+    assert ctx.clip_depth == 2u8
+    hot_restore_clip_scope_zero_alloc(mut ctx, deep_first)
+    assert ctx.clip_depth == 1u8
+}
+
+test "ui font bridge honors bitmap provider before later space provider" {
+    let bridge: UiFontBridge = UiFontBridge.new()
+    let def_json: str = r#"{"providers":[{"type":"bitmap","file":"minecraft:font/ascii.png","ascent":7,"height":8,"chars":["A"]},{"type":"space","advances":{"A":3}}]}"#
+    let _ = load_default_json(mut bridge, def_json)?
+
+    let rgba: Vec<u8> = Vec.filled<u8>(8u64 * 8u64 * 4u64, 0u8)
+    for x in 0u64..5u64 {
+        let off: u64 = (1u64 * 8u64 + x) * 4u64
+        rgba[off] = 255u8
+        rgba[off + 1u64] = 255u8
+        rgba[off + 2u64] = 255u8
+        rgba[off + 3u64] = 255u8
+    }
+    assert load_bitmap_provider_by_file(mut bridge, "font/ascii.png", rgba.view_of(), 8i32, 8i32)? == 1u32
+    if lookup_glyph_uv(bridge, 0x41u32) is .Some(uv) {
+        assert uv.found && uv.w == 5u16 && uv.h == 8u16 && uv.advance == 6u16
+    } else {
+        assert false
+    }
+    assert measure_utf8(bridge, "A", false) == 6i32
+}

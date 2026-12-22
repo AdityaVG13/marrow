@@ -1841,3 +1841,52 @@ test "zero heap allocations across hardened dsp mixer and path validators" {
     assert a != 0x7FFF_FFFFi64
     assert a == b
 }
+
+test "encode_wav_pcm16 clamps channels and trims incomplete stereo frames" {
+    let odd: Vec<f32> = Vec.with_capacity(3u64)
+    odd.push(0.5f32)
+    odd.push(-0.25f32)
+    odd.push(0.75f32)
+    let clip: AudioClip = AudioClip { sample_rate: 44100u32, channels: 2u16, samples: move odd }
+    let enc: Vec<u8> = encode_wav_pcm16(clip)
+    assert enc.len() == WAV_HEADER_BYTES + 4u64
+    assert std.bytes.load_u16_le(enc.view_of(), 22u64) == 2u16
+    assert std.bytes.load_u16_le(enc.view_of(), 32u64) == 4u16
+    assert std.bytes.load_u32_le(enc.view_of(), 40u64) == 4u32
+    let dec: AudioClip = decode_wav_pcm16(enc.view_of())?
+    assert dec.sample_rate == 44100u32 && dec.channels == 2u16 && dec.samples.len() == 2u64
+    assert t_approx(dec.samples[0], 0.5f32, 2.0e-5f32)
+    assert t_approx(dec.samples[1], -0.25f32, 2.0e-5f32)
+
+    // Out-of-range channel counts clamp to 1..=2 without dividing by zero.
+    let zero_ch_samples: Vec<f32> = Vec.with_capacity(3u64)
+    zero_ch_samples.push(0.25f32)
+    zero_ch_samples.push(-0.5f32)
+    zero_ch_samples.push(1.0f32)
+    let enc_zero: Vec<u8> = encode_wav_pcm16(AudioClip {
+        sample_rate: 22050u32,
+        channels: 0u16,
+        samples: move zero_ch_samples,
+    })
+    let dec_zero: AudioClip = decode_wav_pcm16(enc_zero.view_of())?
+    assert dec_zero.channels == 1u16 && dec_zero.samples.len() == 3u64
+
+    let wide_samples: Vec<f32> = Vec.with_capacity(3u64)
+    wide_samples.push(0.25f32)
+    wide_samples.push(-0.5f32)
+    wide_samples.push(1.0f32)
+    let enc_wide: Vec<u8> = encode_wav_pcm16(AudioClip {
+        sample_rate: 22050u32,
+        channels: 6u16,
+        samples: move wide_samples,
+    })
+    let dec_wide: AudioClip = decode_wav_pcm16(enc_wide.view_of())?
+    assert dec_wide.channels == 2u16 && dec_wide.samples.len() == 2u64
+
+    // RIFF 32-bit cap stays aligned to complete stereo frames (wav_max_samples is odd).
+    let cap: u64 = wav_max_samples()
+    assert (cap % 2u64) == 1u64
+    assert wav_aligned_sample_count(cap, 2u16) == cap - 1u64
+    assert wav_aligned_sample_count(cap + 100u64, 2u16) == cap - 1u64
+    assert wav_aligned_sample_count(cap + 100u64, 1u16) == cap
+}

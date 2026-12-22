@@ -181,6 +181,7 @@ priv const LAYER_AUX_48_INIT_BYTES: u64 = 4944u64
 priv const MAX_LAYER_DEPTH: u64 = 16u64
 priv const MAX_CLIP_STACK: u64 = 48u64
 priv const CLIP_STACK_48_INIT_CAP: u64 = 128u64
+priv const MAX_CLIP_SCOPES: u64 = 128u64
 // Matches `marrow.SURF_FLAG_BORDER_ONLY` (bit 0 of `SurfaceStyle.flags`) without editing `packages/sdk`.
 priv const UI_SURF_FLAG_BORDER_ONLY: u8 = 1u8 << 0u8
 priv const MAX_PLOT_BARS: u64 = 512u64
@@ -844,6 +845,9 @@ pub struct UiContext {
     priv layer_clip_empty_saved: [u16; 16]
     priv layer_clip_48_floor: [u64; 16]
     priv layer_clip_48_saved: [u64; 16]
+    priv layer_scope_depth_saved: [u16; 16]
+    priv layer_scope_overflow_saved: [u16; 16]
+    priv layer_scope_active_saved: [u32; 16]
     priv layer_depth: u8
     priv layer_overflow: u16
     priv current_layer: u8
@@ -858,6 +862,13 @@ pub struct UiContext {
     priv clip_gens_48: Vec<u64>
     priv clip_next_gen: u64
     priv clip_frame_gen: u64
+    priv clip_scope_ids: [u32; 128]
+    priv clip_scope_layer_ov: [u16; 128]
+    priv clip_scope_depth: u16
+    priv clip_scope_overflow: u16
+    priv clip_scope_ov_layer_ov: u16
+    priv clip_scope_active_id: u32
+    priv clip_scope_next_id: u32
     priv pending_clicks: Set<str>
     priv pending_sliders: Map<str, f32>
     priv pending_text: Map<str, str>
@@ -1046,6 +1057,9 @@ pub fn UiContext.new() -> UiContext {
         layer_clip_empty_saved: [0u16; 16]
         layer_clip_48_floor: [1u64; 16]
         layer_clip_48_saved: [1u64; 16]
+        layer_scope_depth_saved: [0u16; 16]
+        layer_scope_overflow_saved: [0u16; 16]
+        layer_scope_active_saved: [0u32; 16]
         layer_depth: 1u8
         layer_overflow: 0u16
         current_layer: LAYER_BASE
@@ -1060,6 +1074,13 @@ pub fn UiContext.new() -> UiContext {
         clip_gens_48: move clip_gens_48
         clip_next_gen: 2u64
         clip_frame_gen: 0u64
+        clip_scope_ids: [0u32; 128]
+        clip_scope_layer_ov: [0u16; 128]
+        clip_scope_depth: 0u16
+        clip_scope_overflow: 0u16
+        clip_scope_ov_layer_ov: 0u16
+        clip_scope_active_id: 0u32
+        clip_scope_next_id: 1u32
         pending_clicks: Set.new<str>()
         pending_sliders: Map.new<str, f32>()
         pending_text: Map.new<str, str>()
@@ -2647,6 +2668,9 @@ pub fn begin_frame(
     ctx.layer_clip_empty_saved[0u64] = 0u16
     ctx.layer_clip_48_floor[0u64] = 1u64
     ctx.layer_clip_48_saved[0u64] = 1u64
+    ctx.layer_scope_depth_saved[0u64] = 0u16
+    ctx.layer_scope_overflow_saved[0u64] = 0u16
+    ctx.layer_scope_active_saved[0u64] = 0u32
     ctx.layer_depth = 1u8
     ctx.layer_overflow = 0u16
     ctx.current_layer = LAYER_BASE
@@ -2707,6 +2731,11 @@ pub fn begin_frame(
         std.mem.swap<Map<str, str>>(mut ctx.armed_text, mut ctx.pending_text)
     }
     ctx.clip_frame_gen = if ctx.clip_frame_gen == std.u64.MAX { 1u64 } else { ctx.clip_frame_gen + 1u64 }
+    ctx.clip_scope_depth = 0u16
+    ctx.clip_scope_overflow = 0u16
+    ctx.clip_scope_ov_layer_ov = 0u16
+    ctx.clip_scope_active_id = 0u32
+    ctx.clip_scope_next_id = 1u32
 }
 
 /// Starts a new immediate-mode UI frame using Minecraft logical GUI coordinates
@@ -3372,6 +3401,9 @@ pub fn push_layer(mut ctx: UiContext, layer: u8) {
     ctx.layer_clip_overflow_saved[d] = ctx.clip_overflow
     ctx.layer_clip_empty_saved[d] = ctx.clip_empty_depth
     ctx.layer_clip_48_saved[d] = ctx.clip_rects_48.len()
+    ctx.layer_scope_depth_saved[d] = ctx.clip_scope_depth
+    ctx.layer_scope_overflow_saved[d] = ctx.clip_scope_overflow
+    ctx.layer_scope_active_saved[d] = ctx.clip_scope_active_id
     ctx.clip_overflow = 0u16
     if clamped >= LAYER_POPOVER {
         if ctx.clip_depth.to_u64() < MAX_CLIP_STACK {
@@ -3402,6 +3434,12 @@ priv fn alloc_clip_gen(mut ctx: UiContext) -> u64 {
     g
 }
 
+priv fn alloc_clip_scope_id(mut ctx: UiContext) -> u32 {
+    let g: u32 = ctx.clip_scope_next_id
+    ctx.clip_scope_next_id = if g == std.u32.MAX { 0u32 } else { g + 1u32 }
+    g
+}
+
 priv fn push_clip_rect_48(mut ctx: UiContext, r: marrow.Rect) {
     let g: u64 = alloc_clip_gen(mut ctx)
     ctx.clip_rects_48.push(r)
@@ -3428,6 +3466,22 @@ priv fn pop_last_clip_rect_48(mut ctx: UiContext) {
 pub fn pop_layer(mut ctx: UiContext) {
     if ctx.layer_overflow > 0u16 {
         ctx.layer_overflow -= 1u16
+        if ctx.clip_scope_overflow > 0u16 && ctx.clip_scope_ov_layer_ov > ctx.layer_overflow {
+            ctx.clip_scope_overflow = 0u16
+            ctx.clip_scope_ov_layer_ov = 0u16
+        }
+        while ctx.clip_scope_depth > 0u16
+            && ctx.clip_scope_layer_ov[(ctx.clip_scope_depth - 1u16).to_u64()] > ctx.layer_overflow
+        {
+            ctx.clip_scope_depth -= 1u16
+        }
+        if ctx.clip_scope_overflow == 0u16 {
+            ctx.clip_scope_active_id = if ctx.clip_scope_depth > 0u16 {
+                ctx.clip_scope_ids[(ctx.clip_scope_depth - 1u16).to_u64()]
+            } else {
+                0u32
+            }
+        }
         return
     }
     if ctx.layer_depth <= 1u8 {
@@ -3439,6 +3493,10 @@ pub fn pop_layer(mut ctx: UiContext) {
     ctx.clip_overflow = ctx.layer_clip_overflow_saved[popped]
     ctx.clip_empty_depth = ctx.layer_clip_empty_saved[popped]
     ctx.current_clip = ctx.layer_clip_saved[popped]
+    ctx.clip_scope_depth = ctx.layer_scope_depth_saved[popped]
+    ctx.clip_scope_overflow = ctx.layer_scope_overflow_saved[popped]
+    ctx.clip_scope_active_id = ctx.layer_scope_active_saved[popped]
+    ctx.clip_scope_ov_layer_ov = 0u16
     let saved_48: u64 = ctx.layer_clip_48_saved[popped]
     while ctx.clip_rects_48.len() > saved_48 {
         pop_last_clip_rect_48(mut ctx)
@@ -3502,6 +3560,10 @@ priv fn finalize_deferred_layers(mut ctx: UiContext) {
     let saved_top_cempty: u16 = ctx.layer_clip_empty_saved[top_idx]
     let saved_top_f48: u64 = ctx.layer_clip_48_floor[top_idx]
     let saved_top_s48: u64 = ctx.layer_clip_48_saved[top_idx]
+    let saved_top_sdepth: u16 = ctx.layer_scope_depth_saved[top_idx]
+    let saved_top_sov: u16 = ctx.layer_scope_overflow_saved[top_idx]
+    let saved_top_sact: u32 = ctx.layer_scope_active_saved[top_idx]
+    let saved_ov_layer_ov: u16 = ctx.clip_scope_ov_layer_ov
     if stack_full {
         ctx.layer_depth = top_idx.to_u8()
         ctx.layer_overflow = 0u16
@@ -3525,10 +3587,14 @@ priv fn finalize_deferred_layers(mut ctx: UiContext) {
         ctx.layer_clip_empty_saved[top_idx] = saved_top_cempty
         ctx.layer_clip_48_floor[top_idx] = saved_top_f48
         ctx.layer_clip_48_saved[top_idx] = saved_top_s48
+        ctx.layer_scope_depth_saved[top_idx] = saved_top_sdepth
+        ctx.layer_scope_overflow_saved[top_idx] = saved_top_sov
+        ctx.layer_scope_active_saved[top_idx] = saved_top_sact
         ctx.layer_depth = saved_depth
         ctx.current_layer = saved_layer
     }
     ctx.layer_overflow = saved_overflow
+    ctx.clip_scope_ov_layer_ov = saved_ov_layer_ov
 }
 
 /// Finalizes any unclosed staged tooltip and concatenates all 5 per-layer instance
@@ -3627,17 +3693,19 @@ pub fn pop_clip(mut ctx: UiContext) {
 @derive(Copy, Eq)
 pub struct ClipScope {
     priv frame_gen: u64
-    priv layer_depth: u8
-    priv layer_overflow: u16
     priv layer_gen: u64
-    priv current_clip: u8
-    priv clip_depth: u8
-    priv clip_overflow: u16
-    priv clip_empty_depth: u16
     priv clip_48_len: u64
     priv clip_gen: u64
-    priv clip_floor: u8
     priv clip_48_floor: u64
+    priv scope_id: u32
+    priv parent_scope_id: u32
+    priv layer_overflow: u16
+    priv clip_overflow: u16
+    priv clip_empty_depth: u16
+    priv layer_depth: u8
+    priv current_clip: u8
+    priv clip_depth: u8
+    priv clip_floor: u8
 }
 
 /// Returns an inactive `ClipScope` sentinel for which `restore_clip_scope` is
@@ -3646,17 +3714,19 @@ pub struct ClipScope {
 pub fn ClipScope.none() -> ClipScope {
     ClipScope {
         frame_gen: 0u64
-        layer_depth: 0u8
-        layer_overflow: 0u16
         layer_gen: 0u64
-        current_clip: 0u8
-        clip_depth: 0u8
-        clip_overflow: 0u16
-        clip_empty_depth: 0u16
         clip_48_len: 0u64
         clip_gen: 0u64
-        clip_floor: 0u8
         clip_48_floor: 0u64
+        scope_id: 0u32
+        parent_scope_id: 0u32
+        layer_overflow: 0u16
+        clip_overflow: 0u16
+        clip_empty_depth: 0u16
+        layer_depth: 0u8
+        current_clip: 0u8
+        clip_depth: 0u8
+        clip_floor: 0u8
     }
 }
 
@@ -3666,6 +3736,12 @@ pub fn ClipScope.none() -> ClipScope {
 @budget(max_heap_allocs: 0)
 pub fn save_clip_scope(mut ctx: UiContext) -> ClipScope {
     if ctx.layer_depth == 0u8 || ctx.layer_depth.to_u64() > MAX_LAYER_DEPTH {
+        return ClipScope.none()
+    }
+    if ctx.clip_scope_next_id == 0u32 {
+        return ClipScope.none()
+    }
+    if ctx.clip_scope_depth.to_u64() >= MAX_CLIP_SCOPES && ctx.clip_scope_overflow >= 60000u16 {
         return ClipScope.none()
     }
     let c_len: u64 = ctx.clip_rects_48.len()
@@ -3678,8 +3754,24 @@ pub fn save_clip_scope(mut ctx: UiContext) -> ClipScope {
     if c_gen == 0u64 || l_gen == 0u64 {
         return ClipScope.none()
     }
+    let scope_id: u32 = alloc_clip_scope_id(mut ctx)
+    let parent_scope_id: u32 = ctx.clip_scope_active_id
+    if ctx.clip_scope_depth.to_u64() < MAX_CLIP_SCOPES {
+        let s_idx: u64 = ctx.clip_scope_depth.to_u64()
+        ctx.clip_scope_ids[s_idx] = scope_id
+        ctx.clip_scope_layer_ov[s_idx] = ctx.layer_overflow
+        ctx.clip_scope_depth += 1u16
+    } else {
+        ctx.clip_scope_overflow += 1u16
+        if ctx.layer_overflow > ctx.clip_scope_ov_layer_ov {
+            ctx.clip_scope_ov_layer_ov = ctx.layer_overflow
+        }
+    }
+    ctx.clip_scope_active_id = scope_id
     let scope: ClipScope = ClipScope {
         frame_gen: ctx.clip_frame_gen
+        scope_id: scope_id
+        parent_scope_id: parent_scope_id
         layer_depth: ctx.layer_depth
         layer_overflow: ctx.layer_overflow
         layer_gen: l_gen
@@ -3704,10 +3796,11 @@ pub fn save_clip_scope(mut ctx: UiContext) -> ClipScope {
 /// Restores the scissor clip stack and clip floor captured by `save_clip_scope`,
 /// unwinding any leaked Z-layers and clips pushed inside the scope without
 /// discarding emitted instances, monotonic legacy clip slots, or caller clips.
-/// Inactive (`ClipScope.none()`), cross-frame, or out-of-order scopes are safe no-ops.
+/// Inactive (`ClipScope.none()`), cross-frame, restored, or out-of-order scopes are safe no-ops.
 @budget(max_heap_allocs: 0)
 pub fn restore_clip_scope(mut ctx: UiContext, scope: ClipScope) {
-    if scope.layer_depth == 0u8
+    if scope.scope_id == 0u32
+        || scope.layer_depth == 0u8
         || scope.layer_depth.to_u64() > MAX_LAYER_DEPTH
         || scope.clip_depth == 0u8
         || scope.clip_depth.to_u64() > MAX_CLIP_STACK
@@ -3736,6 +3829,28 @@ pub fn restore_clip_scope(mut ctx: UiContext, scope: ClipScope) {
     {
         return
     }
+    let found_scope: bool = false
+    let new_scope_depth: u16 = ctx.clip_scope_depth
+    let new_scope_overflow: u16 = ctx.clip_scope_overflow
+    if ctx.clip_scope_overflow > 0u16 && ctx.clip_scope_active_id == scope.scope_id {
+        found_scope = true
+        new_scope_overflow = ctx.clip_scope_overflow - 1u16
+    } else {
+        let si: u16 = ctx.clip_scope_depth
+        while si > 0u16 {
+            let idx: u16 = si - 1u16
+            if ctx.clip_scope_ids[idx.to_u64()] == scope.scope_id {
+                found_scope = true
+                new_scope_depth = idx
+                new_scope_overflow = 0u16
+                break
+            }
+            si = idx
+        }
+    }
+    if !found_scope {
+        return
+    }
     if ctx.layer_depth > scope.layer_depth {
         let next_slot: u64 = scope.layer_depth.to_u64()
         if ctx.layer_clip_depth_saved[next_slot] < scope.clip_depth
@@ -3762,6 +3877,12 @@ pub fn restore_clip_scope(mut ctx: UiContext, scope: ClipScope) {
     ctx.clip_overflow = scope.clip_overflow
     ctx.clip_empty_depth = scope.clip_empty_depth
     ctx.current_clip = scope.current_clip
+    ctx.clip_scope_depth = new_scope_depth
+    ctx.clip_scope_overflow = new_scope_overflow
+    if new_scope_overflow == 0u16 {
+        ctx.clip_scope_ov_layer_ov = 0u16
+    }
+    ctx.clip_scope_active_id = scope.parent_scope_id
     while ctx.clip_rects_48.len() > scope.clip_48_len {
         pop_last_clip_rect_48(mut ctx)
     }

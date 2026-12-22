@@ -1055,3 +1055,98 @@ test "apply_space_providers and font_system_apply_spaces roll back on LimitExcee
     }
     assert lookup_glyph(fs.atlas, 0x10000u32) is .None
 }
+
+test "earlier bitmap provider overrides later staged space provider" {
+    // 8x8 cell for 'A' with 5 inked columns (x=0..=4) -> advance 6 at height 8.
+    let rgba: Vec<u8> = Vec.filled<u8>(8u64 * 8u64 * 4u64, 0u8)
+    for x in 0u64..5u64 {
+        let off: u64 = (2u64 * 8u64 + x) * 4u64
+        rgba[off] = 255u8
+        rgba[off + 1u64] = 255u8
+        rgba[off + 2u64] = 255u8
+        rgba[off + 3u64] = 255u8
+    }
+
+    // Bitmap before space: staging spaces first must not hide the bitmap glyph for 'A'.
+    let fs: FontSystem = new_font_system()
+    font_system_load_json(
+        mut fs,
+        "minecraft:default",
+        r#"{"providers":[{"type":"bitmap","file":"minecraft:font/ascii.png","ascent":7,"height":8,"chars":["A"]},{"type":"space","advances":{"A":3}}]}"#,
+    )?
+    font_system_resolve(mut fs, "minecraft:default")?
+    font_system_apply_spaces(mut fs)?
+    if lookup_glyph(fs.atlas, 0x41u32) is .Some(before) {
+        assert before.w == 0u16 && before.advance == 3u16
+    } else {
+        assert false
+    }
+    match fs.providers[0u64].kind {
+        .Bitmap(bp) => {
+            assert ingest_bitmap_sheet(mut fs.atlas, bp, rgba.view_of(), 8i32, 8i32)? == 1u32
+            // Re-ingesting the same provider at the same rank does not count as newly packed.
+            assert ingest_bitmap_sheet(mut fs.atlas, bp, rgba.view_of(), 8i32, 8i32)? == 0u32
+        },
+        _ => assert false,
+    }
+    if lookup_glyph(fs.atlas, 0x41u32) is .Some(after) {
+        assert after.w == 5u16 && after.h == 8u16 && after.advance == 6u16
+    } else {
+        assert false
+    }
+
+    // Space before later bitmap (even with an earlier unrelated bitmap): space keeps precedence.
+    let fs2: FontSystem = new_font_system()
+    font_system_load_json(
+        mut fs2,
+        "minecraft:default",
+        r#"{"providers":[{"type":"bitmap","file":"minecraft:font/other.png","ascent":7,"height":8,"chars":["B"]},{"type":"space","advances":{"A":3}},{"type":"bitmap","file":"minecraft:font/ascii.png","ascent":7,"height":8,"chars":["A"]}]}"#,
+    )?
+    font_system_resolve(mut fs2, "minecraft:default")?
+    font_system_apply_spaces(mut fs2)?
+    match fs2.providers[2u64].kind {
+        .Bitmap(bp2) => {
+            assert ingest_bitmap_sheet(mut fs2.atlas, bp2, rgba.view_of(), 8i32, 8i32)? == 0u32
+        },
+        _ => assert false,
+    }
+    if lookup_glyph(fs2.atlas, 0x41u32) is .Some(kept) {
+        assert kept.w == 0u16 && kept.advance == 3u16
+    } else {
+        assert false
+    }
+
+    // Two bitmaps loaded out of order still resolve to the earliest provider.
+    let narrow: Vec<u8> = Vec.filled<u8>(8u64 * 8u64 * 4u64, 0u8)
+    narrow[(1u64 * 8u64 + 1u64) * 4u64 + 3u64] = 255u8
+    let fs3: FontSystem = new_font_system()
+    font_system_load_json(
+        mut fs3,
+        "minecraft:default",
+        r#"{"providers":[{"type":"bitmap","file":"minecraft:font/first.png","ascent":7,"height":8,"chars":["A"]},{"type":"bitmap","file":"minecraft:font/second.png","ascent":7,"height":8,"chars":["A"]},{"type":"space","advances":{"A":3}}]}"#,
+    )?
+    font_system_resolve(mut fs3, "minecraft:default")?
+    font_system_apply_spaces(mut fs3)?
+    match fs3.providers[1u64].kind {
+        .Bitmap(bp_second) => {
+            assert ingest_bitmap_sheet_at_rank(mut fs3.atlas, bp_second, narrow.view_of(), 8i32, 8i32, 1u64)? == 1u32
+        },
+        _ => assert false,
+    }
+    if lookup_glyph(fs3.atlas, 0x41u32) is .Some(mid) {
+        assert mid.w == 2u16 && mid.advance == 3u16
+    } else {
+        assert false
+    }
+    match fs3.providers[0u64].kind {
+        .Bitmap(bp_first) => {
+            assert ingest_bitmap_sheet_at_rank(mut fs3.atlas, bp_first, rgba.view_of(), 8i32, 8i32, 0u64)? == 1u32
+        },
+        _ => assert false,
+    }
+    if lookup_glyph(fs3.atlas, 0x41u32) is .Some(fin) {
+        assert fin.w == 5u16 && fin.advance == 6u16
+    } else {
+        assert false
+    }
+}

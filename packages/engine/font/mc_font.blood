@@ -49,6 +49,7 @@ priv const MAX_REF_DEPTH: u32 = 32u32
 priv const MAX_REF_VISITS: u64 = 16384u64
 priv const MAX_RESOLVED_PROVIDERS: u64 = 4096u64
 priv const MAX_ATLAS_GLYPHS: u64 = 131072u64
+priv const ATLAS_RANK_MAX: u32 = 0xFFFF_FFFFu32
 
 /// Errors returned while parsing Minecraft font definitions, resolving references, or packing glyphs.
 @derive(Copy, Eq)
@@ -267,6 +268,20 @@ pub struct GlyphEntry {
     pub advance: u16,
 }
 
+@derive(Copy, Eq)
+priv struct BitmapRankKey {
+    priv hash_lo: u64,
+    priv hash_hi: u64,
+    priv rank: u32,
+}
+
+@derive(Copy, Eq)
+priv struct SavedAtlasEntry {
+    priv idx: u64,
+    priv entry: GlyphEntry,
+    priv rank: u32,
+}
+
 /// Shelf-packed multi-page RGBA8 glyph atlas backed by up to 32 `512x512` `GL_TEXTURE_2D_ARRAY` layers.
 pub struct FontAtlasPages {
     /// Lazily allocated `512x512` RGBA8 page buffers (each `ATLAS_PAGE_BYTES` bytes).
@@ -285,6 +300,10 @@ pub struct FontAtlasPages {
     pub entries: Vec<GlyphEntry>,
     /// Open-addressed hash table storing `entry_index + 1` (`0` indicates an empty slot).
     pub slots: Vec<u32>,
+    /// Resolved provider index parallel to `entries` (`0` for direct unranked inserts).
+    priv entry_ranks: Vec<u32>,
+    /// Earliest resolved provider index recorded per `BitmapProvider` fingerprint.
+    priv bitmap_ranks: Vec<BitmapRankKey>,
 }
 
 /// Unified multi-page Minecraft font loader holding parsed definitions, resolved providers, and the glyph atlas.
@@ -1603,6 +1622,110 @@ pub fn unihex_trimmed_bounds(g: UnihexGlyph, overrides: [UnihexSizeOverride]) ->
     (left, right, adv)
 }
 
+priv fn provider_index_to_rank(idx: u64) -> u32 {
+    if idx >= ATLAS_RANK_MAX.to_u64() {
+        ATLAS_RANK_MAX
+    } else {
+        idx.to_u32()
+    }
+}
+
+priv fn xxh64_u32_le(mut h: std.hash.Xxh64, v: u32) {
+    let b: [u8; 4] = [
+        (v & 0xFFu32).to_u8(),
+        ((v >> 8u32) & 0xFFu32).to_u8(),
+        ((v >> 16u32) & 0xFFu32).to_u8(),
+        ((v >> 24u32) & 0xFFu32).to_u8(),
+    ]
+    std.hash.Xxh64.update(mut h, b)
+}
+
+priv fn xxh64_u64_le(mut h: std.hash.Xxh64, v: u64) {
+    let b: [u8; 8] = [
+        (v & 0xFFu64).to_u8(),
+        ((v >> 8u64) & 0xFFu64).to_u8(),
+        ((v >> 16u64) & 0xFFu64).to_u8(),
+        ((v >> 24u64) & 0xFFu64).to_u8(),
+        ((v >> 32u64) & 0xFFu64).to_u8(),
+        ((v >> 40u64) & 0xFFu64).to_u8(),
+        ((v >> 48u64) & 0xFFu64).to_u8(),
+        ((v >> 56u64) & 0xFFu64).to_u8(),
+    ]
+    std.hash.Xxh64.update(mut h, b)
+}
+
+priv fn bitmap_provider_hash_with_seed(bp: BitmapProvider, norm_file: [u8], seed: u64) -> u64 {
+    let h: std.hash.Xxh64 = std.hash.Xxh64.new(seed)
+    xxh64_u64_le(mut h, norm_file.len())
+    std.hash.Xxh64.update(mut h, norm_file)
+    xxh64_u32_le(mut h, (bp.ascent.to_i64() + 2147483648i64).to_u32())
+    xxh64_u32_le(mut h, (bp.height.to_i64() + 2147483648i64).to_u32())
+    xxh64_u32_le(mut h, bp.rows)
+    xxh64_u32_le(mut h, bp.cols)
+    let cn: u64 = bp.codepoints.len()
+    xxh64_u64_le(mut h, cn)
+    for i in 0u64..cn {
+        xxh64_u32_le(mut h, bp.codepoints[i])
+    }
+    std.hash.Xxh64.finish(h)
+}
+
+priv fn bitmap_provider_key(bp: BitmapProvider, rank: u32) -> BitmapRankKey {
+    let norm: str = normalize_font_id(bp.file)
+    let raw: [u8] = norm
+    BitmapRankKey {
+        hash_lo: bitmap_provider_hash_with_seed(bp, raw, 0u64),
+        hash_hi: bitmap_provider_hash_with_seed(bp, raw, HASH_SEED),
+        rank: rank,
+    }
+}
+
+priv fn record_bitmap_rank(mut atlas: FontAtlasPages, bp: BitmapProvider, rank: u32) {
+    let key: BitmapRankKey = bitmap_provider_key(bp, rank)
+    for i in 0u64..atlas.bitmap_ranks.len() {
+        let cur: BitmapRankKey = atlas.bitmap_ranks[i]
+        if cur.hash_lo == key.hash_lo && cur.hash_hi == key.hash_hi && cur.rank <= rank {
+            return
+        }
+    }
+    atlas.bitmap_ranks.push(key)
+}
+
+priv fn lookup_bitmap_rank(atlas: FontAtlasPages, bp: BitmapProvider) -> Option<u32> {
+    if atlas.bitmap_ranks.len() == 0u64 {
+        return .None
+    }
+    let key: BitmapRankKey = bitmap_provider_key(bp, 0u32)
+    let best: Option<u32> = .None
+    for i in 0u64..atlas.bitmap_ranks.len() {
+        let cur: BitmapRankKey = atlas.bitmap_ranks[i]
+        if cur.hash_lo == key.hash_lo && cur.hash_hi == key.hash_hi {
+            best = match best {
+                .Some(prev) => if cur.rank < prev { .Some(cur.rank) } else { .Some(prev) },
+                .None => .Some(cur.rank),
+            }
+        }
+    }
+    best
+}
+
+priv fn atlas_entry_rank(atlas: FontAtlasPages, idx: u64) -> u32 {
+    if idx < atlas.entry_ranks.len() {
+        atlas.entry_ranks[idx]
+    } else {
+        0u32
+    }
+}
+
+priv fn atlas_set_entry_rank(mut atlas: FontAtlasPages, idx: u64, rank: u32) {
+    while atlas.entry_ranks.len() < atlas.entries.len() {
+        atlas.entry_ranks.push(0u32)
+    }
+    if idx < atlas.entry_ranks.len() {
+        atlas.entry_ranks[idx] = rank
+    }
+}
+
 /// Creates an empty `FontAtlasPages` with zero allocated `512x512` pages (allocated lazily on pack).
 pub fn new_font_atlas_pages() -> FontAtlasPages {
     FontAtlasPages {
@@ -1614,6 +1737,8 @@ pub fn new_font_atlas_pages() -> FontAtlasPages {
         shelf_h: 0u16,
         entries: Vec.new<GlyphEntry>(),
         slots: Vec.new<u32>(),
+        entry_ranks: Vec.new<u32>(),
+        bitmap_ranks: Vec.new<BitmapRankKey>(),
     }
 }
 
@@ -1651,10 +1776,11 @@ pub fn clear_font_atlas(mut atlas: FontAtlasPages) {
     atlas.shelf_h = 0u16
     atlas.entries.clear()
     atlas.slots.clear()
+    atlas.entry_ranks.clear()
+    atlas.bitmap_ranks.clear()
 }
 
-/// Looks up `cp` in `atlas` using its open-addressed hash table with zero heap allocations.
-pub fn lookup_glyph(atlas: FontAtlasPages, cp: u32) -> Option<GlyphEntry> {
+priv fn atlas_lookup_index(atlas: FontAtlasPages, cp: u32) -> Option<u64> {
     let cap: u64 = atlas.slots.len()
     if cap == 0u64 {
         return .None
@@ -1668,14 +1794,21 @@ pub fn lookup_glyph(atlas: FontAtlasPages, cp: u32) -> Option<GlyphEntry> {
             return .None
         }
         let idx: u64 = (slot - 1u32).to_u64()
-        let entry: GlyphEntry = atlas.entries[idx]
-        if entry.codepoint == cp {
-            return .Some(entry)
+        if atlas.entries[idx].codepoint == cp {
+            return .Some(idx)
         }
         pos = (pos + 1u64) & mask
         probes += 1u64
     }
     .None
+}
+
+/// Looks up `cp` in `atlas` using its open-addressed hash table with zero heap allocations.
+pub fn lookup_glyph(atlas: FontAtlasPages, cp: u32) -> Option<GlyphEntry> {
+    match atlas_lookup_index(atlas, cp) {
+        .Some(idx) => .Some(atlas.entries[idx]),
+        .None => .None,
+    }
 }
 
 priv fn atlas_rehash_to(mut atlas: FontAtlasPages, new_cap: u64) {
@@ -1703,7 +1836,7 @@ priv fn atlas_rehash(mut atlas: FontAtlasPages) {
     atlas_rehash_to(mut atlas, new_cap)
 }
 
-priv fn atlas_record_entry(mut atlas: FontAtlasPages, entry: GlyphEntry) fails { McFontError } {
+priv fn atlas_record_entry(mut atlas: FontAtlasPages, entry: GlyphEntry, rank: u32) fails { McFontError } {
     if atlas.entries.len() >= MAX_ATLAS_GLYPHS {
         fail .LimitExceeded
     }
@@ -1712,6 +1845,7 @@ priv fn atlas_record_entry(mut atlas: FontAtlasPages, entry: GlyphEntry) fails {
     }
     let idx: u64 = atlas.entries.len()
     atlas.entries.push(entry)
+    atlas_set_entry_rank(mut atlas, idx, rank)
     let cap: u64 = atlas.slots.len()
     let mask: u64 = cap - 1u64
     let pos: u64 = hash_codepoint(entry.codepoint) & mask
@@ -1762,11 +1896,18 @@ priv fn atlas_alloc_rect(mut atlas: FontAtlasPages, w: u16, h: u16) -> (u16, u16
     (atlas.cur_page, dst_x, dst_y)
 }
 
-/// Inserts an invisible zero-size glyph (such as space or `U+200C`) into `atlas` without
-/// allocating or consuming atlas texture space. If `cp` is already present, returns the existing entry.
-pub fn insert_space_glyph(mut atlas: FontAtlasPages, cp: u32, advance: u16) -> GlyphEntry fails { McFontError } {
-    if lookup_glyph(atlas, cp) is .Some(existing) {
-        return existing
+priv fn insert_space_glyph_ranked(
+    mut atlas: FontAtlasPages,
+    cp: u32,
+    advance: u16,
+    rank: u32,
+    allow_replace: bool,
+) -> GlyphEntry fails { McFontError } {
+    let existing_idx: Option<u64> = atlas_lookup_index(atlas, cp)
+    if existing_idx is .Some(idx) {
+        if !allow_replace || rank >= atlas_entry_rank(atlas, idx) {
+            return atlas.entries[idx]
+        }
     }
     let entry: GlyphEntry = GlyphEntry {
         codepoint: cp,
@@ -1780,16 +1921,22 @@ pub fn insert_space_glyph(mut atlas: FontAtlasPages, cp: u32, advance: u16) -> G
         ascent: 0i16,
         advance: advance,
     }
-    atlas_record_entry(mut atlas, entry)?
+    if existing_idx is .Some(idx) {
+        atlas.entries[idx] = entry
+        atlas_set_entry_rank(mut atlas, idx, rank)
+    } else {
+        atlas_record_entry(mut atlas, entry, rank)?
+    }
     entry
 }
 
-/// Shelf-packs a `w x h` RGBA8 glyph bitmap into `atlas` and returns its `GlyphEntry`.
-///
-/// If `cp` is already present, returns the existing entry without modifying any page (matching
-/// Minecraft's first-provider-wins precedence). When `w == 0` or `h == 0`, registers an invisible
-/// entry without allocating texture space.
-pub fn pack_glyph_rgba(
+/// Inserts an invisible zero-size glyph (such as space or `U+200C`) into `atlas` without
+/// allocating or consuming atlas texture space. If `cp` is already present, returns the existing entry.
+pub fn insert_space_glyph(mut atlas: FontAtlasPages, cp: u32, advance: u16) -> GlyphEntry fails { McFontError } {
+    insert_space_glyph_ranked(mut atlas, cp, advance, 0u32, false)?
+}
+
+priv fn pack_glyph_rgba_ranked(
     mut atlas: FontAtlasPages,
     cp: u32,
     w: u16,
@@ -1797,15 +1944,19 @@ pub fn pack_glyph_rgba(
     ascent: i16,
     advance: u16,
     rgba: [u8],
+    rank: u32,
+    allow_replace: bool,
 ) -> GlyphEntry fails { McFontError } {
-    if lookup_glyph(atlas, cp) is .Some(existing) {
-        return existing
-    }
-    if atlas.entries.len() >= MAX_ATLAS_GLYPHS {
+    let existing_idx: Option<u64> = atlas_lookup_index(atlas, cp)
+    if existing_idx is .Some(idx) {
+        if !allow_replace || rank >= atlas_entry_rank(atlas, idx) {
+            return atlas.entries[idx]
+        }
+    } else if atlas.entries.len() >= MAX_ATLAS_GLYPHS {
         fail .LimitExceeded
     }
     if w == 0u16 || h == 0u16 {
-        return insert_space_glyph(mut atlas, cp, advance)?
+        return insert_space_glyph_ranked(mut atlas, cp, advance, rank, allow_replace)?
     }
     if w > ATLAS_PAGE_SIZE || h > ATLAS_PAGE_SIZE {
         fail .GlyphTooLarge
@@ -1842,8 +1993,30 @@ pub fn pack_glyph_rgba(
         ascent: ascent,
         advance: advance,
     }
-    atlas_record_entry(mut atlas, entry)?
+    if existing_idx is .Some(idx) {
+        atlas.entries[idx] = entry
+        atlas_set_entry_rank(mut atlas, idx, rank)
+    } else {
+        atlas_record_entry(mut atlas, entry, rank)?
+    }
     entry
+}
+
+/// Shelf-packs a `w x h` RGBA8 glyph bitmap into `atlas` and returns its `GlyphEntry`.
+///
+/// If `cp` is already present, returns the existing entry without modifying any page (matching
+/// Minecraft's first-provider-wins precedence). When `w == 0` or `h == 0`, registers an invisible
+/// entry without allocating texture space.
+pub fn pack_glyph_rgba(
+    mut atlas: FontAtlasPages,
+    cp: u32,
+    w: u16,
+    h: u16,
+    ascent: i16,
+    advance: u16,
+    rgba: [u8],
+) -> GlyphEntry fails { McFontError } {
+    pack_glyph_rgba_ranked(mut atlas, cp, w, h, ascent, advance, rgba, 0u32, false)?
 }
 
 /// Shelf-packs a `w x h` 8-bit alpha mask into `atlas` as white RGB `(255, 255, 255, a)` RGBA8
@@ -1903,7 +2076,7 @@ pub fn pack_glyph_alpha(
         ascent: ascent,
         advance: advance,
     }
-    atlas_record_entry(mut atlas, entry)?
+    atlas_record_entry(mut atlas, entry, 0u32)?
     entry
 }
 
@@ -2071,10 +2244,14 @@ pub fn font_system_resolve(mut fs: FontSystem, root_id: str) fails { McFontError
 /// Restores `atlas` entries and hash slots if inserting any glyph fails (for example `McFontError.LimitExceeded`).
 pub fn apply_space_providers(mut atlas: FontAtlasPages, providers: [McFontProvider]) fails { McFontError } {
     let prev_len: u64 = atlas.entries.len()
+    let prev_rank_len: u64 = atlas.entry_ranks.len()
+    let prev_bm_len: u64 = atlas.bitmap_ranks.len()
     let prev_cap: u64 = atlas.slots.len()
+    let saved: Vec<SavedAtlasEntry> = Vec.new<SavedAtlasEntry>()
     let res: Result<(), McFontError> = try {
         let pn: u64 = providers.len()
         for i in 0u64..pn {
+            let rank: u32 = provider_index_to_rank(i)
             match providers[i].kind {
                 .Space(sp) => {
                     for j in 0u64..sp.advances.len() {
@@ -2087,10 +2264,21 @@ pub fn apply_space_providers(mut atlas: FontAtlasPages, providers: [McFontProvid
                         } else {
                             rounded.to_u16()
                         }
-                        let _ = insert_space_glyph(mut atlas, sa.codepoint, adv)?
+                        if atlas_lookup_index(atlas, sa.codepoint) is .Some(idx) {
+                            if idx < prev_len && rank < atlas_entry_rank(atlas, idx) {
+                                saved.push(SavedAtlasEntry {
+                                    idx: idx,
+                                    entry: atlas.entries[idx],
+                                    rank: atlas_entry_rank(atlas, idx),
+                                })
+                            }
+                        }
+                        let _ = insert_space_glyph_ranked(mut atlas, sa.codepoint, adv, rank, true)?
                     }
                 },
-                .Bitmap(_) => {},
+                .Bitmap(bp) => {
+                    record_bitmap_rank(mut atlas, bp, rank)
+                },
                 .Unihex(_) => {},
                 .Reference(_) => {},
                 .Ttf(_) => {},
@@ -2101,6 +2289,17 @@ pub fn apply_space_providers(mut atlas: FontAtlasPages, providers: [McFontProvid
     match res {
         .Ok(_) => {},
         .Err(e) => {
+            let si: u64 = saved.len()
+            while si > 0u64 {
+                si -= 1u64
+                let prev: SavedAtlasEntry = saved[si]
+                if prev.idx < prev_len {
+                    atlas.entries[prev.idx] = prev.entry
+                    if prev.idx < atlas.entry_ranks.len() {
+                        atlas.entry_ranks[prev.idx] = prev.rank
+                    }
+                }
+            }
             if atlas.entries.len() != prev_len || atlas.slots.len() != prev_cap {
                 atlas.entries.truncate(prev_len)
                 if prev_cap == 0u64 {
@@ -2109,6 +2308,8 @@ pub fn apply_space_providers(mut atlas: FontAtlasPages, providers: [McFontProvid
                     atlas_rehash_to(mut atlas, prev_cap)
                 }
             }
+            atlas.entry_ranks.truncate(prev_rank_len)
+            atlas.bitmap_ranks.truncate(prev_bm_len)
             fail e
         },
     }
@@ -2122,18 +2323,14 @@ pub fn font_system_apply_spaces(mut fs: FontSystem) fails { McFontError } {
     apply_space_providers(mut fs.atlas, fs.providers.view_of())?
 }
 
-/// Packs all non-empty (`cp != 0`) glyphs from a `BitmapProvider` RGBA8 sprite sheet into `atlas`.
-///
-/// Uses `actual_glyph_width` and `bitmap_glyph_advance`, skipping already-packed codepoints
-/// (first provider wins). A blank ASCII space (`U+0020`) cell with no prior `space` provider
-/// defaults to `4` logical pixels (matching Minecraft `FontRenderer` and `include/space.json`).
-/// Returns the number of newly packed glyphs.
-pub fn ingest_bitmap_sheet(
+priv fn ingest_bitmap_sheet_impl(
     mut atlas: FontAtlasPages,
     provider: BitmapProvider,
     rgba: [u8],
     sheet_w: i32,
     sheet_h: i32,
+    rank: u32,
+    allow_replace: bool,
 ) -> u32 fails { McFontError } {
     if provider.rows == 0u32
         || provider.cols == 0u32
@@ -2175,15 +2372,17 @@ pub fn ingest_bitmap_sheet(
             if cp == 0u32 {
                 continue
             }
-            if lookup_glyph(atlas, cp) is .Some(_) {
-                continue
+            if atlas_lookup_index(atlas, cp) is .Some(idx) {
+                if !allow_replace || rank >= atlas_entry_rank(atlas, idx) {
+                    continue
+                }
             }
             let cx: i32 = c.to_i32() * cell_w
             let actual: i32 = actual_glyph_width(rgba, sheet_w, cx, cy, cell_w, cell_h)
             let adv: u16 = clamp_u16_i32(bitmap_glyph_advance(actual, provider.height, cell_h))
             if actual == 0i32 {
                 let blank_adv: u16 = if cp == ASCII_SPACE_CODEPOINT { DEFAULT_SPACE_ADVANCE } else { adv }
-                let _ = insert_space_glyph(mut atlas, cp, blank_adv)?
+                let _ = insert_space_glyph_ranked(mut atlas, cp, blank_adv, rank, allow_replace)?
                 added += 1u32
                 continue
             }
@@ -2197,7 +2396,7 @@ pub fn ingest_bitmap_sheet(
                     sm[dst_off + bx] = rgba[src_off + bx]
                 }
             }
-            let _ = pack_glyph_rgba(
+            let _ = pack_glyph_rgba_ranked(
                 mut atlas,
                 cp,
                 actual.to_u16(),
@@ -2205,11 +2404,57 @@ pub fn ingest_bitmap_sheet(
                 ascent,
                 adv,
                 scratch.view_of(),
+                rank,
+                allow_replace,
             )?
             added += 1u32
         }
     }
     added
+}
+
+/// Packs all non-empty (`cp != 0`) glyphs from a `BitmapProvider` RGBA8 sprite sheet into `atlas`
+/// at resolved provider index `provider_index`, replacing any entry from a strictly later provider
+/// while keeping entries from earlier or equal providers and direct unranked calls.
+/// Returns the number of newly packed or replaced glyphs.
+pub fn ingest_bitmap_sheet_at_rank(
+    mut atlas: FontAtlasPages,
+    provider: BitmapProvider,
+    rgba: [u8],
+    sheet_w: i32,
+    sheet_h: i32,
+    provider_index: u64,
+) -> u32 fails { McFontError } {
+    ingest_bitmap_sheet_impl(
+        mut atlas,
+        provider,
+        rgba,
+        sheet_w,
+        sheet_h,
+        provider_index_to_rank(provider_index),
+        true,
+    )?
+}
+
+/// Packs all non-empty (`cp != 0`) glyphs from a `BitmapProvider` RGBA8 sprite sheet into `atlas`.
+///
+/// Uses `actual_glyph_width` and `bitmap_glyph_advance`, honoring the provider's recorded index
+/// from `apply_space_providers` when present (so an earlier bitmap replaces a later staged space
+/// entry) and otherwise skipping already-packed codepoints (first provider wins). A blank ASCII
+/// space (`U+0020`) cell with no prior `space` provider defaults to `4` logical pixels (matching
+/// Minecraft `FontRenderer` and `include/space.json`). Returns the number of newly packed or
+/// replaced glyphs.
+pub fn ingest_bitmap_sheet(
+    mut atlas: FontAtlasPages,
+    provider: BitmapProvider,
+    rgba: [u8],
+    sheet_w: i32,
+    sheet_h: i32,
+) -> u32 fails { McFontError } {
+    match lookup_bitmap_rank(atlas, provider) {
+        .Some(rank) => ingest_bitmap_sheet_impl(mut atlas, provider, rgba, sheet_w, sheet_h, rank, true)?,
+        .None => ingest_bitmap_sheet_impl(mut atlas, provider, rgba, sheet_w, sheet_h, 0u32, false)?,
+    }
 }
 
 /// Parses one GNU Unifont `.hex` line and packs its trimmed alpha bitmap into `atlas`.
