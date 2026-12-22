@@ -109,6 +109,16 @@ pub const ICON_MISSING_MAGENTA: u32 = 0xFF00_FFFFu32
 /// Opaque black (`0xRRGGBBAA`) used in the `2x2` missingno fallback tile.
 pub const ICON_MISSING_BLACK: u32 = 0x0000_00FFu32
 
+/// Maximum PNG width in pixels accepted when decoding an item or block icon sprite.
+pub const ICON_PNG_MAX_WIDTH: u32 = 1024u32
+
+/// Maximum PNG height in pixels accepted when decoding an item or block icon sprite
+/// (accommodates long vertical animated `.mcmeta` texture strips).
+pub const ICON_PNG_MAX_HEIGHT: u32 = 16_384u32
+
+/// Maximum number of missing or corrupt canonical keys held in `IconBaker`'s negative cache.
+pub const ICON_MISSING_CACHE_MAX: u32 = 16_384u32
+
 /// `#version 330 core` vertex shader for `IconBaker` reading `MeshVertex` slots
 /// `loc 0` (`aPos`), `loc 2` (`aUv`), and `loc 3` (`aJoints`: `.x` = face index `0..5`,
 /// `.y` = unshaded flag when non-zero, `.z` = untinted flag when non-zero).
@@ -231,6 +241,66 @@ pub fn IconBakeJob.uniform_cube(def_id: u32, uv: [f32; 4], tint_rgba: u32) -> Ic
         face_uvs: [uv, uv, uv, uv, uv, uv],
         tint_rgba: tint_rgba,
     }
+}
+
+/// Block model layout used to map `top`, `side`, and `front` textures onto the three visible
+/// isometric cube faces (top/up, left/west, right/south).
+@derive(Copy, Eq)
+pub enum IconBlockKind {
+    /// Uniform texture across all faces (`block/cube_all` and generic `block/*`).
+    CubeAll,
+    /// Shared top/bottom end texture and shared vertical side texture (`block/cube_column`).
+    CubeColumn,
+    /// Distinct top, side (left/west), and front (right/south) textures (`block/orientable`).
+    Orientable,
+}
+
+/// Returns `true` when a Minecraft model parent string references a `block/*` model.
+pub fn icon_model_is_block(parent: str) -> bool {
+    parent.starts_with("block/") || parent.starts_with("minecraft:block/")
+}
+
+/// Classifies a block model parent string into `CubeAll`, `CubeColumn`, or `Orientable`.
+pub fn icon_block_kind_from_parent(parent: str) -> IconBlockKind {
+    if parent.contains("orientable") {
+        .Orientable
+    } else if parent.contains("cube_column")
+        || parent.contains("cube_bottom_top")
+        || parent.contains("cube_top")
+    {
+        .CubeColumn
+    } else {
+        .CubeAll
+    }
+}
+
+/// Creates a 3D isometric `block/cube_all` `IconBakeJob` (alias for `IconBakeJob.uniform_cube`).
+pub fn IconBakeJob.cube_all(def_id: u32, uv: [f32; 4], tint_rgba: u32) -> IconBakeJob {
+    IconBakeJob.uniform_cube(def_id, uv, tint_rgba)
+}
+
+/// Creates a 3D isometric `block/cube_column` `IconBakeJob` with `end_uv` on down/up and
+/// `side_uv` on all four horizontal faces.
+pub fn IconBakeJob.cube_column(
+    def_id: u32,
+    end_uv: [f32; 4],
+    side_uv: [f32; 4],
+    tint_rgba: u32,
+) -> IconBakeJob {
+    IconBakeJob.cube(def_id, [end_uv, end_uv, side_uv, side_uv, side_uv, side_uv], tint_rgba)
+}
+
+/// Creates a 3D isometric `block/orientable` `IconBakeJob` with `top_uv` on down/up,
+/// `front_uv` on south (visible right face), and `side_uv` on west (visible left face),
+/// north, and east.
+pub fn IconBakeJob.orientable(
+    def_id: u32,
+    top_uv: [f32; 4],
+    side_uv: [f32; 4],
+    front_uv: [f32; 4],
+    tint_rgba: u32,
+) -> IconBakeJob {
+    IconBakeJob.cube(def_id, [top_uv, top_uv, side_uv, front_uv, side_uv, side_uv], tint_rgba)
 }
 
 /// Creates a flat 2D sprite `IconBakeJob` sampling `uv` across the full `64x64` slot.
@@ -678,6 +748,9 @@ pub struct IconBaker {
     pub last_baked_was_missing: bool,
     /// Deduplicated two-tier priority queue of pending icon bakes.
     priv queue: IconBakeQueue,
+    /// Negative cache of canonical keys whose source asset was missing or corrupt,
+    /// preventing per-frame retry loops until cleared on reload.
+    priv missing_keys: Set<u64>,
     /// Reusable `64x64` `RGBA8` readback scratch buffer (`16,384` bytes once initialized).
     priv read_buf: Vec<u8>,
     /// Reusable `64x64` `RGBA8` vertically flipped upload buffer (`16,384` bytes once initialized).
@@ -715,6 +788,7 @@ pub fn IconBaker.new() -> IconBaker {
         frame_budget: MAX_BAKES_PER_FRAME,
         last_baked_was_missing: false,
         queue: IconBakeQueue.new(),
+        missing_keys: Set.new<u64>(),
         read_buf: Vec.new<u8>(),
         flip_buf: Vec.new<u8>(),
         scale_buf: Vec.new<u8>(),
@@ -1184,9 +1258,57 @@ pub fn icon_fill_missingno_rgba8(tile_px: u32, mut out_rgba: [u8]) -> bool {
     true
 }
 
+/// Returns the effective frame-0 height in pixels for a Minecraft texture of size
+/// `src_w x src_h`. When `src_w > 0`, `src_h > src_w`, and `src_h` is an exact multiple
+/// of `src_w` (vertical animated `.mcmeta` strip such as `16x64` or `32x128`), returns
+/// `src_w` so only frame `0` is sampled; otherwise returns `src_h`.
+pub fn icon_frame0_height(src_w: u32, src_h: u32) -> u32 {
+    if src_w > 0u32 && src_h > src_w && (src_h % src_w) == 0u32 {
+        src_w
+    } else {
+        src_h
+    }
+}
+
+/// Decodes raw PNG bytes (RGBA, RGB, indexed PLTE+tRNS, grayscale+alpha, or grayscale)
+/// via `image.decode_png_rgba8` and crops vertical animated strips (`h > w` and
+/// `h % w == 0`) to frame `0` (`w x w`). Returns `.None` on empty, malformed, corrupt,
+/// or oversized PNGs without trapping.
+pub fn icon_decode_png_frame0(png_bytes: [u8]) -> Option<image.RgbaImage> {
+    if png_bytes.len() == 0u64 {
+        return .None
+    }
+    let decoded: Option<image.RgbaImage> = try {
+        .Some(image.decode_png_rgba8(png_bytes)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(img) = decoded else {
+        return .None
+    }
+    if img.width == 0u32
+        || img.height == 0u32
+        || img.width > ICON_PNG_MAX_WIDTH
+        || img.height > ICON_PNG_MAX_HEIGHT
+    {
+        return .None
+    }
+    let fh: u32 = icon_frame0_height(img.width, img.height)
+    let need: u64 = img.width.to_u64() * fh.to_u64() * 4u64
+    if img.pixels.len() < need {
+        return .None
+    }
+    if fh < img.height {
+        img.pixels.truncate(need)
+        img.height = fh
+    }
+    .Some(img)
+}
+
 /// Nearest-neighbor upscales (or resizes) a `src_w x src_h` top-down `RGBA8` 2D
-/// `item/generated` sprite into `dst_px x dst_px` `out_rgba`, applying canonical
-/// `0xRRGGBBAA` `tint_rgba` and crisp alpha-cutout (`out_a < ICON_SPRITE_ALPHA_CUTOUT`
+/// `item/generated` sprite into `dst_px x dst_px` `out_rgba`, cropping vertical animated
+/// strips (`src_h > src_w` and `src_h % src_w == 0`) to frame `0`, applying canonical
+/// `0xRRGGBBAA` `tint_rgba`, and applying crisp alpha-cutout (`out_a < ICON_SPRITE_ALPHA_CUTOUT`
 /// becomes transparent black `(0, 0, 0, 0)`). Returns `false` if dimensions or slices
 /// are invalid. Performs zero heap allocations.
 pub fn icon_bake_sprite_rgba8(
@@ -1206,13 +1328,14 @@ pub fn icon_bake_sprite_rgba8(
     if src_rgba.len() < sw * sh * 4u64 || out_rgba.len() < dp * dp * 4u64 {
         return false
     }
+    let eff_h: u64 = icon_frame0_height(src_w, src_h).to_u64()
     let tr: u32 = (tint_rgba >> 24u32) & 0xFFu32
     let tg: u32 = (tint_rgba >> 16u32) & 0xFFu32
     let tb: u32 = (tint_rgba >> 8u32) & 0xFFu32
     let ta: u32 = tint_rgba & 0xFFu32
     let dy: u64 = 0u64
     while dy < dp {
-        let sy: u64 = (dy * sh) / dp
+        let sy: u64 = (dy * eff_h) / dp
         let srow: u64 = sy * sw * 4u64
         let drow: u64 = dy * dp * 4u64
         let dx: u64 = 0u64
@@ -1277,13 +1400,14 @@ pub fn icon_composite_sprite_rgba8(
     if src_rgba.len() < sw * sh * 4u64 || dst_rgba.len() < dp * dp * 4u64 {
         return false
     }
+    let eff_h: u64 = icon_frame0_height(src_w, src_h).to_u64()
     let tr: u32 = (tint_rgba >> 24u32) & 0xFFu32
     let tg: u32 = (tint_rgba >> 16u32) & 0xFFu32
     let tb: u32 = (tint_rgba >> 8u32) & 0xFFu32
     let ta: u32 = tint_rgba & 0xFFu32
     let dy: u64 = 0u64
     while dy < dp {
-        let sy: u64 = (dy * sh) / dp
+        let sy: u64 = (dy * eff_h) / dp
         let srow: u64 = sy * sw * 4u64
         let drow: u64 = dy * dp * 4u64
         let dx: u64 = 0u64
@@ -1303,6 +1427,28 @@ pub fn icon_composite_sprite_rgba8(
         dy += 1u64
     }
     true
+}
+
+/// Decodes `png_bytes` via `icon_decode_png_frame0` and nearest-neighbor bakes frame `0`
+/// into `dst_px x dst_px` top-down `RGBA8` `out_rgba` with `tint_rgba` (`0xRRGGBBAA`) and
+/// alpha-cutout. Returns `false` on empty, corrupt, or oversized PNGs or undersized output.
+pub fn icon_bake_png_rgba8(
+    png_bytes: [u8],
+    tint_rgba: u32,
+    dst_px: u32,
+    mut out_rgba: [u8],
+) -> bool {
+    if dst_px == 0u32 {
+        return false
+    }
+    let dp: u64 = dst_px.to_u64()
+    if out_rgba.len() < dp * dp * 4u64 {
+        return false
+    }
+    let .Some(img) = icon_decode_png_frame0(png_bytes) else {
+        return false
+    }
+    icon_bake_sprite_rgba8(img.pixels.view_of(), img.width, img.height, tint_rgba, dst_px, mut out_rgba)
 }
 
 /// Nearest-neighbor resizes a square `src_px x src_px` `RGBA8` buffer into
@@ -1610,6 +1756,281 @@ pub fn bake_cube_software_rgba8(face_colors: [u32; 6], mut out_64x64: [u8]) -> b
     true
 }
 
+priv fn ib_sample_face_nearest(
+    src: [u8],
+    w: u32,
+    eff_h: u32,
+    u: f32,
+    v: f32,
+) -> (u8, u8, u8, u8) {
+    let wu: u64 = w.to_u64()
+    let hu: u64 = eff_h.to_u64()
+    let cu: f32 = std.num.clamp<f32>(u, 0.0f32, 0.99999994f32)
+    let cv: f32 = std.num.clamp<f32>(v, 0.0f32, 0.99999994f32)
+    let sx_f: f32 = std.f32.floor(cu * w.to_f32())
+    let sy_f: f32 = std.f32.floor(cv * eff_h.to_f32())
+    let sx: u64 = if sx_f <= 0.0f32 {
+        0u64
+    } else if sx_f.to_u64() >= wu {
+        wu - 1u64
+    } else {
+        sx_f.to_u64()
+    }
+    let sy: u64 = if sy_f <= 0.0f32 {
+        0u64
+    } else if sy_f.to_u64() >= hu {
+        hu - 1u64
+    } else {
+        sy_f.to_u64()
+    }
+    let off: u64 = (sy * wu + sx) * 4u64
+    (src[off + 0u64], src[off + 1u64], src[off + 2u64], src[off + 3u64])
+}
+
+/// Pure CPU nearest-neighbor isometric 3-face block icon rasterizer writing top-down
+/// `dst_px x dst_px` `RGBA8` pixels into `out_rgba` using `build_isometric_mvp()` and
+/// vanilla directional shading (top/up `1.0`, left/west `0.80`, right/south `0.60`).
+///
+/// Animated vertical strip textures (`h > w` and `h % w == 0`) are sampled from frame `0`.
+/// `tint_rgba` is applied in canonical `0xRRGGBBAA` order; texels with output alpha below
+/// `ICON_SPRITE_ALPHA_CUTOUT` and pixels outside the cube are written as transparent black.
+/// Returns `false` if any dimension or slice length is invalid. Performs zero heap allocations.
+pub fn bake_cube_textured_rgba8(
+    top_rgba: [u8],
+    top_w: u32,
+    top_h: u32,
+    left_rgba: [u8],
+    left_w: u32,
+    left_h: u32,
+    right_rgba: [u8],
+    right_w: u32,
+    right_h: u32,
+    tint_rgba: u32,
+    dst_px: u32,
+    mut out_rgba: [u8],
+) -> bool {
+    if top_w == 0u32
+        || top_h == 0u32
+        || left_w == 0u32
+        || left_h == 0u32
+        || right_w == 0u32
+        || right_h == 0u32
+        || dst_px == 0u32
+    {
+        return false
+    }
+    let dp: u64 = dst_px.to_u64()
+    if top_rgba.len() < top_w.to_u64() * top_h.to_u64() * 4u64
+        || left_rgba.len() < left_w.to_u64() * left_h.to_u64() * 4u64
+        || right_rgba.len() < right_w.to_u64() * right_h.to_u64() * 4u64
+        || out_rgba.len() < dp * dp * 4u64
+    {
+        return false
+    }
+    let top_fh: u32 = icon_frame0_height(top_w, top_h)
+    let left_fh: u32 = icon_frame0_height(left_w, left_h)
+    let right_fh: u32 = icon_frame0_height(right_w, right_h)
+
+    let tr: u32 = (tint_rgba >> 24u32) & 0xFFu32
+    let tg: u32 = (tint_rgba >> 16u32) & 0xFFu32
+    let tb: u32 = (tint_rgba >> 8u32) & 0xFFu32
+    let ta: u32 = tint_rgba & 0xFFu32
+
+    let mvp: [f32; 16] = build_isometric_mvp()
+    let faces: [u64; 3] = [ICON_BAKE_FACE_UP, ICON_BAKE_FACE_WEST, ICON_BAKE_FACE_SOUTH]
+    let shades: [f32; 3] = [ICON_BAKE_SHADE_TOP, ICON_BAKE_SHADE_LEFT, ICON_BAKE_SHADE_RIGHT]
+    let px_arr: [f32; 12] = [0.0f32; 12]
+    let py_arr: [f32; 12] = [0.0f32; 12]
+    let pz_arr: [f32; 12] = [0.0f32; 12]
+
+    let fi0: u64 = 0u64
+    while fi0 < 3u64 {
+        let base: u64 = fi0 * 4u64
+        let c: u64 = 0u64
+        while c < 4u64 {
+            let pt: (f32, f32, f32) = ib_transform_point(mvp, ib_cube_corner_pos(faces[fi0], c))
+            px_arr[base + c] = pt.0
+            py_arr[base + c] = pt.1
+            pz_arr[base + c] = pt.2
+            c += 1u64
+        }
+        fi0 += 1u64
+    }
+
+    // Matches ib_cube_corner_uv: corner 0 = (0, 1), 1 = (1, 1), 2 = (1, 0), 3 = (0, 0).
+    let inv_half: f32 = 2.0f32 / dst_px.to_f32()
+    let row_bytes: u64 = dp * 4u64
+    let eps: f32 = -1.0e-5f32
+    let iy: u64 = 0u64
+    while iy < dp {
+        let ndc_y: f32 = 1.0f32 - (iy.to_f32() + 0.5f32) * inv_half
+        let row_off: u64 = iy * row_bytes
+        let ix: u64 = 0u64
+        while ix < dp {
+            let ndc_x: f32 = -1.0f32 + (ix.to_f32() + 0.5f32) * inv_half
+            let best_z: f32 = 2.0f32
+            let best_f: u64 = 3u64
+            let best_u: f32 = 0.0f32
+            let best_v: f32 = 0.0f32
+            let fi: u64 = 0u64
+            while fi < 3u64 {
+                let b0: u64 = fi * 4u64
+                let x0: f32 = px_arr[b0]
+                let y0: f32 = py_arr[b0]
+                let z0: f32 = pz_arr[b0]
+                let x1: f32 = px_arr[b0 + 1u64]
+                let y1: f32 = py_arr[b0 + 1u64]
+                let z1: f32 = pz_arr[b0 + 1u64]
+                let x2: f32 = px_arr[b0 + 2u64]
+                let y2: f32 = py_arr[b0 + 2u64]
+                let z2: f32 = pz_arr[b0 + 2u64]
+                let x3: f32 = px_arr[b0 + 3u64]
+                let y3: f32 = py_arr[b0 + 3u64]
+                let z3: f32 = pz_arr[b0 + 3u64]
+
+                let a0: f32 = ib_edge2d(x0, y0, x1, y1, x2, y2)
+                let e0: f32 = ib_edge2d(x1, y1, x2, y2, ndc_x, ndc_y)
+                let e1: f32 = ib_edge2d(x2, y2, x0, y0, ndc_x, ndc_y)
+                let e2: f32 = ib_edge2d(x0, y0, x1, y1, ndc_x, ndc_y)
+                if a0 > 0.0f32 && e0 >= eps && e1 >= eps && e2 >= eps {
+                    let inv_a0: f32 = 1.0f32 / a0
+                    let z: f32 = (e0 * z0 + e1 * z1 + e2 * z2) * inv_a0
+                    if z < best_z {
+                        best_z = z
+                        best_f = fi
+                        best_u = (e1 + e2) * inv_a0
+                        best_v = (e0 + e1) * inv_a0
+                    }
+                } else {
+                    let a1: f32 = ib_edge2d(x0, y0, x2, y2, x3, y3)
+                    let f0: f32 = ib_edge2d(x2, y2, x3, y3, ndc_x, ndc_y)
+                    let f1: f32 = ib_edge2d(x3, y3, x0, y0, ndc_x, ndc_y)
+                    let f2: f32 = ib_edge2d(x0, y0, x2, y2, ndc_x, ndc_y)
+                    if a1 > 0.0f32 && f0 >= eps && f1 >= eps && f2 >= eps {
+                        let inv_a1: f32 = 1.0f32 / a1
+                        let z: f32 = (f0 * z0 + f1 * z2 + f2 * z3) * inv_a1
+                        if z < best_z {
+                            best_z = z
+                            best_f = fi
+                            best_u = f1 * inv_a1
+                            best_v = f0 * inv_a1
+                        }
+                    }
+                }
+                fi += 1u64
+            }
+            let off: u64 = row_off + ix * 4u64
+            if best_f < 3u64 {
+                let sample: (u8, u8, u8, u8) = if best_f == 0u64 {
+                    ib_sample_face_nearest(top_rgba, top_w, top_fh, best_u, best_v)
+                } else if best_f == 1u64 {
+                    ib_sample_face_nearest(left_rgba, left_w, left_fh, best_u, best_v)
+                } else {
+                    ib_sample_face_nearest(right_rgba, right_w, right_fh, best_u, best_v)
+                }
+                let out_a: u8 = ib_mul_u8(sample.3, ta)
+                if out_a < ICON_SPRITE_ALPHA_CUTOUT {
+                    out_rgba[off + 0u64] = 0u8
+                    out_rgba[off + 1u64] = 0u8
+                    out_rgba[off + 2u64] = 0u8
+                    out_rgba[off + 3u64] = 0u8
+                } else {
+                    let shade: f32 = shades[best_f]
+                    out_rgba[off + 0u64] = ib_shade_channel(ib_mul_u8(sample.0, tr).to_u32(), shade)
+                    out_rgba[off + 1u64] = ib_shade_channel(ib_mul_u8(sample.1, tg).to_u32(), shade)
+                    out_rgba[off + 2u64] = ib_shade_channel(ib_mul_u8(sample.2, tb).to_u32(), shade)
+                    out_rgba[off + 3u64] = out_a
+                }
+            } else {
+                out_rgba[off + 0u64] = 0u8
+                out_rgba[off + 1u64] = 0u8
+                out_rgba[off + 2u64] = 0u8
+                out_rgba[off + 3u64] = 0u8
+            }
+            ix += 1u64
+        }
+        iy += 1u64
+    }
+    true
+}
+
+/// Decodes raw PNG bytes for a block's `top`, `side`, and `front` textures (cropping animated
+/// strips to frame `0`) and rasterizes an isometric 3-face `dst_px x dst_px` icon into
+/// `out_rgba` according to `kind` (`CubeAll`, `CubeColumn`, or `Orientable`).
+///
+/// For `CubeAll`, decodes the first non-empty slice among `top_png`, `side_png`, and `front_png`.
+/// Returns `false` without trapping when any required PNG is missing, corrupt, or oversized.
+pub fn icon_bake_block_pngs_rgba8(
+    kind: IconBlockKind,
+    top_png: [u8],
+    side_png: [u8],
+    front_png: [u8],
+    tint_rgba: u32,
+    dst_px: u32,
+    mut out_rgba: [u8],
+) -> bool {
+    if dst_px == 0u32 {
+        return false
+    }
+    let dp: u64 = dst_px.to_u64()
+    if out_rgba.len() < dp * dp * 4u64 {
+        return false
+    }
+    match kind {
+        .CubeAll => {
+            let src: [u8] = if top_png.len() > 0u64 {
+                top_png
+            } else if side_png.len() > 0u64 {
+                side_png
+            } else {
+                front_png
+            }
+            let .Some(img) = icon_decode_png_frame0(src) else {
+                return false
+            }
+            let pv: [u8] = img.pixels.view_of()
+            bake_cube_textured_rgba8(
+                pv, img.width, img.height,
+                pv, img.width, img.height,
+                pv, img.width, img.height,
+                tint_rgba, dst_px, mut out_rgba,
+            )
+        }
+        .CubeColumn => {
+            let .Some(top_img) = icon_decode_png_frame0(top_png) else {
+                return false
+            }
+            let .Some(side_img) = icon_decode_png_frame0(side_png) else {
+                return false
+            }
+            let sv: [u8] = side_img.pixels.view_of()
+            bake_cube_textured_rgba8(
+                top_img.pixels.view_of(), top_img.width, top_img.height,
+                sv, side_img.width, side_img.height,
+                sv, side_img.width, side_img.height,
+                tint_rgba, dst_px, mut out_rgba,
+            )
+        }
+        .Orientable => {
+            let .Some(top_img) = icon_decode_png_frame0(top_png) else {
+                return false
+            }
+            let .Some(side_img) = icon_decode_png_frame0(side_png) else {
+                return false
+            }
+            let .Some(front_img) = icon_decode_png_frame0(front_png) else {
+                return false
+            }
+            bake_cube_textured_rgba8(
+                top_img.pixels.view_of(), top_img.width, top_img.height,
+                side_img.pixels.view_of(), side_img.width, side_img.height,
+                front_img.pixels.view_of(), front_img.width, front_img.height,
+                tint_rgba, dst_px, mut out_rgba,
+            )
+        }
+    }
+}
+
 /// Resets the per-frame queued bake counter (`bakes_this_frame = 0`) at frame start.
 pub fn IconBaker.begin_frame(mut b: IconBaker) {
     b.bakes_this_frame = 0u32
@@ -1639,14 +2060,50 @@ pub fn IconBaker.queue_contains(b: IconBaker, canonical_key: u64) -> bool {
     b.queue.contains(canonical_key)
 }
 
+/// Returns `true` when `canonical_key` is in the negative cache for missing or corrupt assets.
+pub fn IconBaker.is_missing_cached(b: IconBaker, canonical_key: u64) -> bool {
+    b.missing_keys.contains(canonical_key)
+}
+
+/// Returns the number of canonical keys currently stored in the negative missing-asset cache.
+pub fn IconBaker.missing_cached_count(b: IconBaker) -> u32 {
+    b.missing_keys.len().to_u32()
+}
+
+/// Records `canonical_key` in the bounded negative missing-asset cache (up to
+/// `ICON_MISSING_CACHE_MAX`) so repeated per-frame `enqueue` calls skip retrying it.
+pub fn IconBaker.mark_missing(mut b: IconBaker, canonical_key: u64) {
+    if b.missing_keys.len() < ICON_MISSING_CACHE_MAX.to_u64() {
+        let _: bool = b.missing_keys.insert(canonical_key)
+    }
+}
+
+/// Removes `canonical_key` from the negative missing-asset cache, returning `true` if present.
+pub fn IconBaker.clear_missing_key(mut b: IconBaker, canonical_key: u64) -> bool {
+    b.missing_keys.remove(canonical_key)
+}
+
+/// Clears all entries from the negative missing-asset cache (for resource-pack or mod reload).
+pub fn IconBaker.clear_missing_cache(mut b: IconBaker) {
+    b.missing_keys.clear()
+}
+
 /// Enqueues `(canonical_key, job)` in the background priority band (deduplicated by key).
+/// Returns `false` immediately when `canonical_key` is negative-cached as missing.
 pub fn IconBaker.enqueue(mut b: IconBaker, canonical_key: u64, job: IconBakeJob) -> bool {
+    if b.missing_keys.contains(canonical_key) {
+        return false
+    }
     b.queue.enqueue(canonical_key, job)
 }
 
 /// Enqueues `(canonical_key, job)` in the visible high-priority band, boosting an
 /// existing background entry ahead of all offscreen work (deduplicated by key).
+/// Returns `false` immediately when `canonical_key` is negative-cached as missing.
 pub fn IconBaker.enqueue_visible(mut b: IconBaker, canonical_key: u64, job: IconBakeJob) -> bool {
+    if b.missing_keys.contains(canonical_key) {
+        return false
+    }
     b.queue.enqueue_visible(canonical_key, job)
 }
 
@@ -1656,9 +2113,11 @@ pub fn IconBaker.demote_visible(mut b: IconBaker) {
     b.queue.demote_all_visible()
 }
 
-/// Clears all pending queued icon bakes (call on resource-pack or mod reload).
+/// Clears all pending queued icon bakes and the negative missing-asset cache
+/// (call on resource-pack or mod reload).
 pub fn IconBaker.clear_queue(mut b: IconBaker) {
     b.queue.clear()
+    b.missing_keys.clear()
 }
 
 /// Pops up to `min(out.len(), remaining_frame_budget())` queued requests (visible band
@@ -2212,9 +2671,13 @@ pub fn IconBaker.bake_into_array_slot(
         }
     }
     if ok {
+        let _: bool = b.missing_keys.remove(canonical_key)
         b.last_baked_was_missing = false
     } else {
         ib_write_missing_64(mut b)
+        if b.ready && src_atlas_tex != 0u32 && IconBakeJob.is_empty_uv(job) {
+            b.mark_missing(canonical_key)
+        }
         b.baked_count = std.u64.saturating_add(b.baked_count, 1u64)
     }
     atlas.mark_layer_dirty(entry.layer)
@@ -2407,6 +2870,110 @@ pub fn IconBaker.bake_sprite_into_array_slot(
             let _ = icon_fill_missingno_rgba8(tp, mut b.scale_buf.view_of_mut())
         }
     }
+    if ok {
+        let _: bool = b.missing_keys.remove(canonical_key)
+    } else {
+        b.mark_missing(canonical_key)
+    }
+    b.last_baked_px = tp
+    b.last_baked_was_missing = !ok
+    b.baked_count = std.u64.saturating_add(b.baked_count, 1u64)
+    atlas.mark_layer_dirty(entry.layer)
+    entry
+}
+
+/// Touches `canonical_key` in `atlas`, decodes `png_bytes` (RGBA, RGB, indexed PLTE+tRNS,
+/// grayscale+alpha, or grayscale; animated vertical strips use frame `0`), and bakes it at
+/// `atlas.tile_px` with nearest-neighbor scaling, alpha-cutout, and optional `tint_rgb`.
+///
+/// On empty, corrupt, or oversized PNG bytes, writes the `2x2` magenta/black missingno tile,
+/// negative-caches `canonical_key` so subsequent `enqueue` calls skip retrying it, and clears
+/// `entry.slot` from `atlas`'s pending bake list while marking `entry.layer` dirty for upload.
+pub fn IconBaker.bake_png_into_array_slot(
+    mut b: IconBaker,
+    mut atlas: ItemIconAtlas,
+    canonical_key: u64,
+    png_bytes: [u8],
+    tint_rgb: Option<u32>,
+) -> IconAtlasEntry {
+    let tint: u32 = match tint_rgb {
+        .Some(rgb) => icon_tint_rgb(rgb),
+        .None => 0xFFFF_FFFFu32,
+    }
+    let (entry, _): (IconAtlasEntry, bool) = atlas.touch_entry(canonical_key)
+    let tp: u32 = icon_sanitize_tile_px(atlas.tile_px)
+    let need: u64 = tp.to_u64() * tp.to_u64() * 4u64
+    let ok: bool = false
+    if tp == ICON_TILE_SIZE {
+        ib_ensure_scratch(mut b, ICON_BAKE_BYTES)
+        ok = icon_bake_png_rgba8(png_bytes, tint, tp, mut b.flip_buf.view_of_mut())
+        if !ok {
+            let _ = icon_fill_missingno_rgba8(tp, mut b.flip_buf.view_of_mut())
+        }
+    } else {
+        ib_ensure_scale_buf(mut b, need)
+        ok = icon_bake_png_rgba8(png_bytes, tint, tp, mut b.scale_buf.view_of_mut())
+        if !ok {
+            let _ = icon_fill_missingno_rgba8(tp, mut b.scale_buf.view_of_mut())
+        }
+    }
+    if ok {
+        let _: bool = b.missing_keys.remove(canonical_key)
+    } else {
+        b.mark_missing(canonical_key)
+        atlas.mark_slot_baked(entry.slot)
+    }
+    b.last_baked_px = tp
+    b.last_baked_was_missing = !ok
+    b.baked_count = std.u64.saturating_add(b.baked_count, 1u64)
+    atlas.mark_layer_dirty(entry.layer)
+    entry
+}
+
+/// Touches `canonical_key` in `atlas`, decodes `top_png`, `side_png`, and `front_png`
+/// (respecting animated strip frame `0`), and rasterizes a nearest-neighbor isometric 3-face
+/// block icon (`top 1.0`, `left/west 0.80`, `right/south 0.60`) at `atlas.tile_px`.
+///
+/// On missing or corrupt PNG bytes, writes the `2x2` magenta/black missingno tile,
+/// negative-caches `canonical_key`, clears `entry.slot` from `atlas`'s pending bake list,
+/// and marks `entry.layer` dirty for upload.
+pub fn IconBaker.bake_block_pngs_into_array_slot(
+    mut b: IconBaker,
+    mut atlas: ItemIconAtlas,
+    canonical_key: u64,
+    kind: IconBlockKind,
+    top_png: [u8],
+    side_png: [u8],
+    front_png: [u8],
+    tint_rgb: Option<u32>,
+) -> IconAtlasEntry {
+    let tint: u32 = match tint_rgb {
+        .Some(rgb) => icon_tint_rgb(rgb),
+        .None => 0xFFFF_FFFFu32,
+    }
+    let (entry, _): (IconAtlasEntry, bool) = atlas.touch_entry(canonical_key)
+    let tp: u32 = icon_sanitize_tile_px(atlas.tile_px)
+    let need: u64 = tp.to_u64() * tp.to_u64() * 4u64
+    let ok: bool = false
+    if tp == ICON_TILE_SIZE {
+        ib_ensure_scratch(mut b, ICON_BAKE_BYTES)
+        ok = icon_bake_block_pngs_rgba8(kind, top_png, side_png, front_png, tint, tp, mut b.flip_buf.view_of_mut())
+        if !ok {
+            let _ = icon_fill_missingno_rgba8(tp, mut b.flip_buf.view_of_mut())
+        }
+    } else {
+        ib_ensure_scale_buf(mut b, need)
+        ok = icon_bake_block_pngs_rgba8(kind, top_png, side_png, front_png, tint, tp, mut b.scale_buf.view_of_mut())
+        if !ok {
+            let _ = icon_fill_missingno_rgba8(tp, mut b.scale_buf.view_of_mut())
+        }
+    }
+    if ok {
+        let _: bool = b.missing_keys.remove(canonical_key)
+    } else {
+        b.mark_missing(canonical_key)
+        atlas.mark_slot_baked(entry.slot)
+    }
     b.last_baked_px = tp
     b.last_baked_was_missing = !ok
     b.baked_count = std.u64.saturating_add(b.baked_count, 1u64)
@@ -2497,7 +3064,9 @@ pub fn IconBaker.process_frame_sub_3d(
         let req_job: IconBakeJob = ib_copy_job(req_buf[0].job)
         let entry: IconAtlasEntry = IconBaker.bake_into_array_slot(mut b, mut atlas, req_key, req_job, src_atlas_tex)
         if atlas.gpu_ready {
-            let _ = IconBaker.upload_last_baked_sub_3d(mut b, atlas, entry, tex_sub_image_3d)
+            if IconBaker.upload_last_baked_sub_3d(mut b, atlas, entry, tex_sub_image_3d) {
+                atlas.mark_slot_baked(entry.slot)
+            }
         }
         processed += 1u32
     }
@@ -2520,6 +3089,7 @@ priv fn ib_bake_one_gpu_copy(
             if IconBaker.bake_mmdl_bytes_gpu(mut b, quads_slice, src_atlas_tex, req_job.tint_rgba)
                 && IconBaker.copy_fbo_into_array_entry(mut b, atlas, entry)
             {
+                let _: bool = b.missing_keys.remove(req_key)
                 atlas.mark_slot_baked(entry.slot)
                 return BakedIconResult {
                     key: req_key,
@@ -2548,7 +3118,10 @@ priv fn ib_bake_one_gpu_copy(
         src_atlas_tex,
     )
     if copied {
+        let _: bool = b.missing_keys.remove(req_key)
         atlas.mark_slot_baked(entry.slot)
+    } else if b.ready && src_atlas_tex != 0u32 && IconBakeJob.is_empty_uv(req_job) {
+        b.mark_missing(req_key)
     }
     BakedIconResult {
         key: req_key,

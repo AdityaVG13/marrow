@@ -1251,3 +1251,564 @@ test "HudFbo begin_if_dirty and end_and_composite skip clean redraws and recaptu
     assert gl_api.mock_gl_is_clean(s)
     gl_api.mock_gl_close(move s)
 }
+priv fn ib_test_png_chunk(mut o: std.bytes.Bytes, kind: [u8], data: [u8]) {
+    o.push_u32_be(data.len().to_u32())
+    o.push_bytes(kind)
+    o.push_bytes(data)
+    let c: u32 = std.hash.crc32_from(std.hash.crc32_from(0u32, kind), data)
+    o.push_u32_be(c)
+}
+
+priv fn ib_test_zlib_stored(src: [u8]) -> Vec<u8> {
+    let o: std.bytes.Bytes = std.bytes.Bytes.with_capacity(src.len() + 32u64)
+    o.push_byte(0x78u8)
+    o.push_byte(0x01u8)
+    let i: u64 = 0u64
+    let n: u64 = src.len()
+    loop {
+        let rem: u64 = n - i
+        let take: u64 = if rem > 65535u64 { 65535u64 } else { rem }
+        let last: bool = i + take >= n
+        o.push_byte(if last { 1u8 } else { 0u8 })
+        let tl: u16 = take.to_u16()
+        o.push_u16_le(tl)
+        o.push_u16_le(tl ^ 0xFFFFu16)
+        if take > 0u64 {
+            o.push_bytes(src[i..i + take])
+        }
+        i += take
+        if last { break }
+    }
+    o.push_u32_be(std.compress.deflate.adler32(src))
+    o.into_vec()
+}
+
+priv fn ib_test_make_custom_png(
+    w: u32,
+    h: u32,
+    color_type: u8,
+    raw_scanlines: [u8],
+    plte: [u8],
+    trns: [u8],
+) -> Vec<u8> {
+    let o: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw_scanlines.len() + 128u64)
+    o.push_bytes([0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8])
+    let ihdr: std.bytes.Bytes = std.bytes.Bytes.with_capacity(13u64)
+    ihdr.push_u32_be(w)
+    ihdr.push_u32_be(h)
+    ihdr.push_byte(8u8)
+    ihdr.push_byte(color_type)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    let ihdr_v: Vec<u8> = ihdr.into_vec()
+    ib_test_png_chunk(mut o, "IHDR", ihdr_v.view_of())
+    if plte.len() > 0u64 {
+        ib_test_png_chunk(mut o, "PLTE", plte)
+    }
+    if trns.len() > 0u64 {
+        ib_test_png_chunk(mut o, "tRNS", trns)
+    }
+    let z: Vec<u8> = ib_test_zlib_stored(raw_scanlines)
+    ib_test_png_chunk(mut o, "IDAT", z.view_of())
+    let empty: [u8; 0] = []
+    ib_test_png_chunk(mut o, "IEND", empty)
+    o.into_vec()
+}
+
+priv fn ib_test_solid_rgba_png(w: u32, h: u32, r: u8, g: u8, b: u8, a: u8) -> Vec<u8> {
+    let total: u64 = w.to_u64() * h.to_u64()
+    let px: Vec<u8> = Vec.filled<u8>(total * 4u64, 0u8)
+    let i: u64 = 0u64
+    while i < total {
+        let off: u64 = i * 4u64
+        px[off + 0u64] = r
+        px[off + 1u64] = g
+        px[off + 2u64] = b
+        px[off + 3u64] = a
+        i += 1u64
+    }
+    image.encode_png_rgba8(w, h, px.view_of(), false)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ib_zero_alloc_textured_cube_kernel(
+    top: [u8],
+    left: [u8],
+    right: [u8],
+    mut out_buf: [u8],
+    mut atlas: ItemIconAtlas,
+) -> u8 {
+    let _ = bake_cube_textured_rgba8(top, 16u32, 16u32, left, 16u32, 16u32, right, 16u32, 16u32, 0xFFFF_FFFFu32, 64u32, mut out_buf)
+    let _ = atlas.advance_frame()
+    let (e0, _, _): (IconAtlasEntry, bool, Option<u64>) = atlas.touch_entry_evicting(10u64)
+    let _ = atlas.last_used_frame(e0.slot)
+    let _ = atlas.is_key_at_entry(10u64, e0)
+    atlas.mark_slot_baked(e0.slot)
+    out_buf[ib_test_pixel_off(32u64, 16u64)]
+}
+
+test "IconBaker decodes animated 16x64 strip frame 0 and RGBA, RGB, indexed, and gray+alpha PNGs" {
+    assert icon_frame0_height(16u32, 16u32) == 16u32
+    assert icon_frame0_height(16u32, 64u32) == 16u32
+    assert icon_frame0_height(32u32, 128u32) == 32u32
+    assert icon_frame0_height(16u32, 20u32) == 20u32
+    assert icon_frame0_height(0u32, 64u32) == 64u32
+
+    // Build a 16x64 animated RGBA strip (4 frames of 16x16):
+    // frame 0: solid red, texel (15, 15) = blue, texel (0, 15) = alpha 10 (cut out).
+    // frame 1: green, frame 2: yellow, frame 3: cyan (none may leak into frame 0).
+    let strip: Vec<u8> = Vec.filled<u8>(16u64 * 64u64 * 4u64, 0u8)
+    let y: u64 = 0u64
+    while y < 64u64 {
+        let frame_idx: u64 = y / 16u64
+        let x: u64 = 0u64
+        while x < 16u64 {
+            let off: u64 = (y * 16u64 + x) * 4u64
+            if frame_idx == 0u64 {
+                strip[off + 0u64] = 255u8
+                strip[off + 1u64] = 0u8
+                strip[off + 2u64] = 0u8
+                strip[off + 3u64] = 255u8
+            } else if frame_idx == 1u64 {
+                strip[off + 0u64] = 0u8
+                strip[off + 1u64] = 255u8
+                strip[off + 2u64] = 0u8
+                strip[off + 3u64] = 255u8
+            } else if frame_idx == 2u64 {
+                strip[off + 0u64] = 255u8
+                strip[off + 1u64] = 255u8
+                strip[off + 2u64] = 0u8
+                strip[off + 3u64] = 255u8
+            } else {
+                strip[off + 0u64] = 0u8
+                strip[off + 1u64] = 255u8
+                strip[off + 2u64] = 255u8
+                strip[off + 3u64] = 255u8
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    let f0_blue: u64 = (15u64 * 16u64 + 15u64) * 4u64
+    strip[f0_blue + 0u64] = 0u8
+    strip[f0_blue + 1u64] = 0u8
+    strip[f0_blue + 2u64] = 255u8
+    strip[f0_blue + 3u64] = 255u8
+    let f0_cut: u64 = (15u64 * 16u64 + 0u64) * 4u64
+    strip[f0_cut + 0u64] = 120u8
+    strip[f0_cut + 1u64] = 220u8
+    strip[f0_cut + 2u64] = 40u8
+    strip[f0_cut + 3u64] = 10u8
+
+    let strip_png: Vec<u8> = image.encode_png_rgba8_compressed(16u32, 64u32, strip.view_of(), false)
+    let baker: IconBaker = IconBaker.new()
+    let atlas: ItemIconAtlas = ItemIconAtlas.new_array()
+    let e_strip: IconAtlasEntry = baker.bake_png_into_array_slot(mut atlas, 500u64, strip_png.view_of(), .None)
+    assert !baker.last_baked_was_missing && baker.last_baked_tile_px() == 64u32
+    assert atlas.is_layer_dirty(e_strip.layer) && !baker.is_missing_cached(500u64)
+
+    let out64: Vec<u8> = Vec.filled<u8>(ICON_BAKE_BYTES, 0u8)
+    assert baker.copy_last_baked_rgba8(mut out64.view_of_mut()) == ICON_BAKE_BYTES
+    // Verify zero pixels leaked from frames 1..3 (every green channel is 0 across 64x64).
+    let py: u64 = 0u64
+    while py < 64u64 {
+        let px_i: u64 = 0u64
+        while px_i < 64u64 {
+            let o: u64 = ib_test_pixel_off(px_i, py)
+            assert out64[o + 1u64] == 0u8
+            if px_i < 4u64 && py >= 60u64 {
+                assert out64[o + 0u64] == 0u8 && out64[o + 2u64] == 0u8 && out64[o + 3u64] == 0u8
+            } else if px_i >= 60u64 && py >= 60u64 {
+                assert out64[o + 0u64] == 0u8 && out64[o + 2u64] == 255u8 && out64[o + 3u64] == 255u8
+            } else {
+                assert out64[o + 0u64] == 255u8 && out64[o + 2u64] == 0u8 && out64[o + 3u64] == 255u8
+            }
+            px_i += 1u64
+        }
+        py += 1u64
+    }
+
+    // Also verify direct 16x16 blit of the same strip uses frame 0 cleanly.
+    let a16: ItemIconAtlas = ItemIconAtlas.with_tile_px(16u32)
+    let _ = baker.bake_png_into_array_slot(mut a16, 501u64, strip_png.view_of(), .None)
+    let out16: Vec<u8> = Vec.filled<u8>(16u64 * 16u64 * 4u64, 0u8)
+    assert baker.copy_last_baked_rgba8(mut out16.view_of_mut()) == 1024u64
+    assert out16[f0_blue + 2u64] == 255u8 && out16[f0_cut + 3u64] == 0u8
+
+    // 32x32 RGBA PNG.
+    let png32: Vec<u8> = ib_test_solid_rgba_png(32u32, 32u32, 12u8, 34u8, 56u8, 255u8)
+    let _ = baker.bake_png_into_array_slot(mut atlas, 502u64, png32.view_of(), .None)
+    assert !baker.last_baked_was_missing
+    assert baker.copy_last_baked_rgba8(mut out64.view_of_mut()) == ICON_BAKE_BYTES
+    assert out64[0u64] == 12u8 && out64[1u64] == 34u8 && out64[2u64] == 56u8 && out64[3u64] == 255u8
+
+    // Color type 2: 2x2 RGB PNG.
+    let empty: [u8; 0] = []
+    let rgb_raw: [u8; 14] = [
+        0u8, 0x10u8, 0x20u8, 0x30u8, 0x40u8, 0x50u8, 0x60u8,
+        0u8, 0x70u8, 0x80u8, 0x90u8, 0xA0u8, 0xB0u8, 0xC0u8,
+    ]
+    let rgb_png: Vec<u8> = ib_test_make_custom_png(2u32, 2u32, 2u8, rgb_raw, empty, empty)
+    assert icon_bake_png_rgba8(rgb_png.view_of(), 0xFFFF_FFFFu32, 64u32, mut out64.view_of_mut())
+    assert out64[0u64] == 0x10u8 && out64[1u64] == 0x20u8 && out64[2u64] == 0x30u8 && out64[3u64] == 255u8
+    let br_off: u64 = ib_test_pixel_off(63u64, 63u64)
+    assert out64[br_off] == 0xA0u8 && out64[br_off + 1u64] == 0xB0u8 && out64[br_off + 2u64] == 0xC0u8 && out64[br_off + 3u64] == 255u8
+
+    // Color type 3: 2x1 Indexed PNG with PLTE + tRNS (index 0 transparent, index 1 magenta-gold).
+    let plte: [u8; 6] = [10u8, 20u8, 30u8, 220u8, 180u8, 40u8]
+    let trns: [u8; 2] = [0u8, 255u8]
+    let idx_raw: [u8; 3] = [0u8, 0u8, 1u8]
+    let idx_png: Vec<u8> = ib_test_make_custom_png(2u32, 1u32, 3u8, idx_raw, plte, trns)
+    assert icon_bake_png_rgba8(idx_png.view_of(), 0xFFFF_FFFFu32, 64u32, mut out64.view_of_mut())
+    assert out64[3u64] == 0u8
+    let mid_r: u64 = ib_test_pixel_off(48u64, 32u64)
+    assert out64[mid_r] == 220u8 && out64[mid_r + 1u64] == 180u8 && out64[mid_r + 2u64] == 40u8 && out64[mid_r + 3u64] == 255u8
+
+    // Color type 4: 2x1 Grayscale+Alpha PNG.
+    let ga_raw: [u8; 5] = [0u8, 150u8, 200u8, 90u8, 5u8]
+    let ga_png: Vec<u8> = ib_test_make_custom_png(2u32, 1u32, 4u8, ga_raw, empty, empty)
+    assert icon_bake_png_rgba8(ga_png.view_of(), 0xFFFF_FFFFu32, 64u32, mut out64.view_of_mut())
+    assert out64[0u64] == 150u8 && out64[1u64] == 150u8 && out64[2u64] == 150u8 && out64[3u64] == 200u8
+    assert out64[mid_r + 3u64] == 0u8
+}
+
+test "IconBaker isometric 3-face textured block shading (cube_all, cube_column, orientable)" {
+    assert icon_model_is_block("block/cube_all")
+    assert icon_model_is_block("minecraft:block/orientable")
+    assert !icon_model_is_block("item/generated")
+    assert !icon_model_is_block("minecraft:item/handheld")
+    assert icon_block_kind_from_parent("block/cube_all") == .CubeAll
+    assert icon_block_kind_from_parent("minecraft:block/cube_column") == .CubeColumn
+    assert icon_block_kind_from_parent("block/cube_bottom_top") == .CubeColumn
+    assert icon_block_kind_from_parent("minecraft:block/orientable") == .Orientable
+    assert icon_block_kind_from_parent("block/orientable_with_bottom") == .Orientable
+
+    let uv_t: [f32; 4] = [0.0f32, 0.0f32, 0.1f32, 0.1f32]
+    let uv_s: [f32; 4] = [0.1f32, 0.0f32, 0.2f32, 0.1f32]
+    let uv_f: [f32; 4] = [0.2f32, 0.0f32, 0.3f32, 0.1f32]
+    let j_all: IconBakeJob = IconBakeJob.cube_all(1u32, uv_t, 0xFFFF_FFFFu32)
+    assert j_all.face_uvs[ICON_BAKE_FACE_UP][0] == 0.0f32 && j_all.face_uvs[ICON_BAKE_FACE_SOUTH][0] == 0.0f32
+    let j_col: IconBakeJob = IconBakeJob.cube_column(2u32, uv_t, uv_s, 0xFFFF_FFFFu32)
+    assert j_col.face_uvs[ICON_BAKE_FACE_UP][0] == 0.0f32 && j_col.face_uvs[ICON_BAKE_FACE_WEST][0] == 0.1f32
+    let j_ori: IconBakeJob = IconBakeJob.orientable(3u32, uv_t, uv_s, uv_f, 0xFFFF_FFFFu32)
+    assert j_ori.face_uvs[ICON_BAKE_FACE_UP][0] == 0.0f32
+    assert j_ori.face_uvs[ICON_BAKE_FACE_WEST][0] == 0.1f32
+    assert j_ori.face_uvs[ICON_BAKE_FACE_SOUTH][0] == 0.2f32
+
+    let top_o: u64 = ib_test_pixel_off(32u64, 16u64)
+    let left_o: u64 = ib_test_pixel_off(18u64, 42u64)
+    let right_o: u64 = ib_test_pixel_off(46u64, 42u64)
+
+    // Uniform white 16x16 CubeAll -> exact 1.0 (255) > 0.80 (204) > 0.60 (153).
+    let white_png: Vec<u8> = ib_test_solid_rgba_png(16u32, 16u32, 255u8, 255u8, 255u8, 255u8)
+    let empty: [u8; 0] = []
+    let out64: Vec<u8> = Vec.filled<u8>(ICON_BAKE_BYTES, 0xAAu8)
+    assert icon_bake_block_pngs_rgba8(.CubeAll, white_png.view_of(), empty, empty, 0xFFFF_FFFFu32, 64u32, mut out64.view_of_mut())
+    assert out64[0u64 + 3u64] == 0u8
+    assert out64[top_o] == 255u8 && out64[left_o] == 204u8 && out64[right_o] == 153u8
+    assert out64[top_o] > out64[left_o] && out64[left_o] > out64[right_o]
+
+    // Orientable: top = white, side (left/west) = green, front (right/south) = blue.
+    let green_png: Vec<u8> = ib_test_solid_rgba_png(16u32, 16u32, 0u8, 255u8, 0u8, 255u8)
+    let blue_png: Vec<u8> = ib_test_solid_rgba_png(16u32, 16u32, 0u8, 0u8, 255u8, 255u8)
+    let baker: IconBaker = IconBaker.new()
+    let atlas: ItemIconAtlas = ItemIconAtlas.new_array()
+    let _ = baker.bake_block_pngs_into_array_slot(
+        mut atlas,
+        700u64,
+        .Orientable,
+        white_png.view_of(),
+        green_png.view_of(),
+        blue_png.view_of(),
+        .None,
+    )
+    assert !baker.last_baked_was_missing
+    assert baker.copy_last_baked_rgba8(mut out64.view_of_mut()) == ICON_BAKE_BYTES
+    assert out64[top_o] == 255u8 && out64[top_o + 1u64] == 255u8 && out64[top_o + 2u64] == 255u8
+    assert out64[left_o] == 0u8 && out64[left_o + 1u64] == 204u8 && out64[left_o + 2u64] == 0u8
+    assert out64[right_o] == 0u8 && out64[right_o + 1u64] == 0u8 && out64[right_o + 2u64] == 153u8
+
+    // CubeColumn with animated 16x32 top strip (frame 0 red, frame 1 cyan) and white sides.
+    let anim_top: Vec<u8> = Vec.filled<u8>(16u64 * 32u64 * 4u64, 0u8)
+    let ay: u64 = 0u64
+    while ay < 32u64 {
+        let ax: u64 = 0u64
+        while ax < 16u64 {
+            let ao: u64 = (ay * 16u64 + ax) * 4u64
+            if ay < 16u64 {
+                anim_top[ao] = 255u8
+            } else {
+                anim_top[ao + 1u64] = 255u8
+                anim_top[ao + 2u64] = 255u8
+            }
+            anim_top[ao + 3u64] = 255u8
+            ax += 1u64
+        }
+        ay += 1u64
+    }
+    let anim_top_png: Vec<u8> = image.encode_png_rgba8(16u32, 32u32, anim_top.view_of(), false)
+    let _ = baker.bake_block_pngs_into_array_slot(
+        mut atlas,
+        701u64,
+        .CubeColumn,
+        anim_top_png.view_of(),
+        white_png.view_of(),
+        empty,
+        .None,
+    )
+    assert !baker.last_baked_was_missing
+    assert baker.copy_last_baked_rgba8(mut out64.view_of_mut()) == ICON_BAKE_BYTES
+    assert out64[top_o] == 255u8 && out64[top_o + 1u64] == 0u8 && out64[top_o + 2u64] == 0u8
+    assert out64[left_o] == 204u8 && out64[right_o] == 153u8
+
+    // Nearest-neighbor check: 2-tone (0 vs 255) checkerboard emits only exact shaded values.
+    let chk: Vec<u8> = Vec.filled<u8>(16u64 * 16u64 * 4u64, 0u8)
+    let cy: u64 = 0u64
+    while cy < 16u64 {
+        let cx: u64 = 0u64
+        while cx < 16u64 {
+            let co: u64 = (cy * 16u64 + cx) * 4u64
+            let v: u8 = if ((cx + cy) & 1u64) == 0u64 { 255u8 } else { 0u8 }
+            chk[co] = v
+            chk[co + 1u64] = v
+            chk[co + 2u64] = v
+            chk[co + 3u64] = 255u8
+            cx += 1u64
+        }
+        cy += 1u64
+    }
+    let chk_png: Vec<u8> = image.encode_png_rgba8(16u32, 16u32, chk.view_of(), false)
+    assert icon_bake_block_pngs_rgba8(.CubeAll, chk_png.view_of(), empty, empty, 0xFFFF_FFFFu32, 64u32, mut out64.view_of_mut())
+    let saw_255: bool = false
+    let saw_204: bool = false
+    let saw_153: bool = false
+    let pi: u64 = 0u64
+    while pi < 64u64 * 64u64 {
+        let o: u64 = pi * 4u64
+        if out64[o + 3u64] > 0u8 {
+            let r: u8 = out64[o]
+            assert r == 0u8 || r == 153u8 || r == 204u8 || r == 255u8
+            if r == 255u8 { saw_255 = true }
+            if r == 204u8 { saw_204 = true }
+            if r == 153u8 { saw_153 = true }
+        }
+        pi += 1u64
+    }
+    assert saw_255 && saw_204 && saw_153
+
+    // Zero heap allocations on steady-state textured cube rasterizer + frame-tracked atlas touch.
+    let white16: Vec<u8> = Vec.filled<u8>(16u64 * 16u64 * 4u64, 255u8)
+    let za: ItemIconAtlas = ItemIconAtlas.new_array()
+    assert ib_zero_alloc_textured_cube_kernel(white16.view_of(), white16.view_of(), white16.view_of(), mut out64.view_of_mut(), mut za) == 255u8
+}
+
+test "IconBaker missing and corrupt PNG negative caching and configurable frame budget" {
+    let baker: IconBaker = IconBaker.new()
+    let atlas: ItemIconAtlas = ItemIconAtlas.new_array()
+    let empty: [u8; 0] = []
+    let uv: [f32; 4] = [0.0f32, 0.0f32, 0.0625f32, 0.0625f32]
+
+    // 1. Empty PNG.
+    let _ = baker.bake_png_into_array_slot(mut atlas, 800u64, empty, .None)
+    assert baker.last_baked_was_missing && baker.is_missing_cached(800u64)
+    assert atlas.pending_bake_count() == 0u32
+
+    // 2. Bad signature.
+    let garbage: [u8] = "not a png at all"
+    let _ = baker.bake_png_into_array_slot(mut atlas, 801u64, garbage, .None)
+    assert baker.last_baked_was_missing && baker.is_missing_cached(801u64)
+
+    // 3. Truncated valid PNG and corrupt CRC PNG.
+    let good_png: Vec<u8> = ib_test_solid_rgba_png(16u32, 16u32, 40u8, 200u8, 90u8, 255u8)
+    let _ = baker.bake_png_into_array_slot(mut atlas, 802u64, good_png.view_of()[0u64..16u64], .None)
+    assert baker.last_baked_was_missing && baker.is_missing_cached(802u64)
+
+    let bad_crc: Vec<u8> = Vec.new<u8>()
+    let ci: u64 = 0u64
+    while ci < good_png.len() {
+        bad_crc.push(good_png[ci])
+        ci += 1u64
+    }
+    bad_crc[30u64] = bad_crc[30u64] ^ 0xFFu8
+    let _ = baker.bake_png_into_array_slot(mut atlas, 803u64, bad_crc.view_of(), .None)
+    assert baker.last_baked_was_missing && baker.is_missing_cached(803u64)
+    assert baker.missing_cached_count() == 4u32
+
+    // Verify missingno checkerboard was written to scratch.
+    let out64: Vec<u8> = Vec.filled<u8>(ICON_BAKE_BYTES, 0u8)
+    assert baker.copy_last_baked_rgba8(mut out64.view_of_mut()) == ICON_BAKE_BYTES
+    assert out64[0u64] == 255u8 && out64[1u64] == 0u8 && out64[2u64] == 255u8 && out64[3u64] == 255u8
+    let tr_o: u64 = ib_test_pixel_off(63u64, 0u64)
+    assert out64[tr_o] == 0u8 && out64[tr_o + 1u64] == 0u8 && out64[tr_o + 2u64] == 0u8 && out64[tr_o + 3u64] == 255u8
+
+    // Missing front_png on Orientable falls back cleanly to missingno and negative cache.
+    let _ = baker.bake_block_pngs_into_array_slot(
+        mut atlas,
+        804u64,
+        .Orientable,
+        good_png.view_of(),
+        good_png.view_of(),
+        garbage,
+        .None,
+    )
+    assert baker.last_baked_was_missing && baker.is_missing_cached(804u64)
+    assert atlas.pending_bake_count() == 0u32
+
+    // Re-enqueuing negative-cached keys (background or visible) must be skipped and never poison the queue.
+    let k: u64 = 800u64
+    while k <= 804u64 {
+        assert !baker.enqueue(k, IconBakeJob.flat(k.to_u32(), uv, 0xFFFF_FFFFu32))
+        assert !baker.enqueue_visible(k, IconBakeJob.flat(k.to_u32(), uv, 0xFFFF_FFFFu32))
+        k += 1u64
+    }
+    assert baker.pending_count() == 0u32
+
+    // Clearing a single missing key lets it be enqueued and baked cleanly.
+    assert baker.clear_missing_key(800u64)
+    assert !baker.is_missing_cached(800u64)
+    let _ = baker.bake_png_into_array_slot(mut atlas, 800u64, good_png.view_of(), .None)
+    assert !baker.last_baked_was_missing && !baker.is_missing_cached(800u64)
+    assert baker.copy_last_baked_rgba8(mut out64.view_of_mut()) == ICON_BAKE_BYTES
+    assert out64[0u64] == 40u8 && out64[1u64] == 200u8 && out64[2u64] == 90u8
+
+    // Reload clear_queue clears remaining negative cache entries too.
+    baker.clear_queue()
+    assert baker.missing_cached_count() == 0u32
+    assert baker.enqueue(801u64, IconBakeJob.flat(1u32, uv, 0xFFFF_FFFFu32))
+    assert !baker.enqueue(801u64, IconBakeJob.flat(1u32, uv, 0xFFFF_FFFFu32))
+    assert baker.enqueue(802u64, IconBakeJob.flat(2u32, uv, 0xFFFF_FFFFu32))
+    assert baker.enqueue(803u64, IconBakeJob.flat(3u32, uv, 0xFFFF_FFFFu32))
+    assert baker.pending_count() == 3u32
+
+    // Configurable frame_budget = 2 drains 2 then 1.
+    baker.frame_budget = 2u32
+    baker.begin_frame()
+    let reqs: Vec<IconBakeRequest> = ib_test_req_vec(4u64)
+    assert baker.drain_frame_budget(mut reqs.view_of_mut()) == 2u32
+    assert baker.drain_frame_budget(mut reqs.view_of_mut()) == 0u32
+    baker.begin_frame()
+    assert baker.drain_frame_budget(mut reqs.view_of_mut()) == 1u32
+    assert baker.pending_count() == 0u32
+}
+
+test "ItemIconAtlas LRU eviction across 3,000 items, frame stamps, hole-free mark_slot_baked, and 16-layer sizing" {
+    // 1. Default 8-layer (2,048-slot) atlas under 3,000 unique IDs with 100 pinned hotbar items.
+    let atlas: ItemIconAtlas = ItemIconAtlas.new_array()
+    atlas.set_frame(1u64)
+    let k: u64 = 0u64
+    while k < 3000u64 {
+        if (k % 250u64) == 0u64 && k > 0u64 {
+            let _: u64 = atlas.advance_frame()
+            // Keep hotbar keys 0..99 fresh each frame so they survive eviction.
+            let h: u64 = 0u64
+            while h < 100u64 {
+                let (he, hhit): (IconAtlasEntry, bool) = atlas.touch_entry(h)
+                assert hhit
+                assert atlas.last_used_frame(he.slot) == atlas.current_frame
+                h += 1u64
+            }
+        }
+        let (e, hit, ev): (IconAtlasEntry, bool, Option<u64>) = atlas.touch_entry_evicting(k)
+        assert !hit
+        assert atlas.last_used_frame(e.slot) == atlas.current_frame
+        assert atlas.is_key_at_entry(k, e)
+        if k < 2048u64 {
+            assert ev is .None
+        } else {
+            assert ev is .Some(_)
+            if ev is .Some(old_k) {
+                assert old_k >= 100u64
+                assert !atlas.is_key_at_entry(old_k, e)
+                assert atlas.get_entry(old_k) is .None
+            }
+        }
+        k += 1u64
+    }
+    assert atlas.used == 2048u16
+    assert atlas.evictions == 952u64
+    let hc: u64 = 0u64
+    while hc < 100u64 {
+        assert atlas.get_entry(hc) is .Some(_)
+        hc += 1u64
+    }
+    // Drain queue, then re-draw an evicted key (100): must miss and re-queue for baking.
+    let drain_buf: [(u16, u64); 256] = [(0u16, 0u64); 256]
+    let drained_all: u32 = 0u32
+    while atlas.has_pending_bakes() {
+        drained_all += atlas.drain_bake_queue_u16(mut drain_buf)
+    }
+    assert drained_all == 2048u32
+    assert atlas.get_entry(100u64) is .None
+    let (re, re_hit, re_ev): (IconAtlasEntry, bool, Option<u64>) = atlas.touch_entry_evicting(100u64)
+    assert !re_hit && re_ev is .Some(_)
+    assert atlas.pending_bake_count() == 1u32
+    assert atlas.drain_bake_queue_u16(mut drain_buf) == 1u32
+    assert drain_buf[0u64].0 == re.slot && drain_buf[0u64].1 == 100u64
+
+    // 2. Regression: mark_slot_baked on non-head slots followed by evictions never overflows or loses slot 0.
+    let small: ItemIconAtlas = ItemIconAtlas.new()
+    let si: u64 = 0u64
+    while si < 256u64 {
+        let _ = small.touch_entry(si)
+        si += 1u64
+    }
+    let mi: u16 = 1u16
+    while mi < 256u16 {
+        small.mark_slot_baked(mi)
+        mi += 1u16
+    }
+    assert small.pending_bake_count() == 1u32
+    // Keep key 0 (slot 0, still pending) hot, then evict slots 1..255 with keys 256..510.
+    let _ = small.touch_entry(0u64)
+    let ei: u64 = 256u64
+    while ei < 511u64 {
+        let _ = small.touch_entry(ei)
+        ei += 1u64
+    }
+    assert small.pending_bake_count() == 256u32
+    let n_small: u32 = small.drain_bake_queue_u16(mut drain_buf)
+    assert n_small == 256u32
+    assert drain_buf[0u64].0 == 0u16 && drain_buf[0u64].1 == 0u64
+    let seen_s: [bool; 256] = [false; 256]
+    let vi: u64 = 0u64
+    while vi < 256u64 {
+        let sl: u64 = drain_buf[vi].0.to_u64()
+        assert !seen_s[sl]
+        seen_s[sl] = true
+        vi += 1u64
+    }
+    assert small.pending_bake_count() == 0u32
+
+    // 3. 16-layer sizing helper holds 2,600+ items with zero evictions when GL_MAX_ARRAY_TEXTURE_LAYERS >= 16.
+    let a0: ItemIconAtlas = ItemIconAtlas.new_array_for_max_layers(0u32)
+    assert a0.layers == 8u8 && a0.capacity == 2048u16
+    let a4: ItemIconAtlas = ItemIconAtlas.new_array_for_max_layers(4u32)
+    assert a4.layers == 4u8 && a4.capacity == 1024u16
+    let a8: ItemIconAtlas = ItemIconAtlas.new_array_for_max_layers(8u32)
+    assert a8.layers == 8u8 && a8.capacity == 2048u16
+    let a16: ItemIconAtlas = ItemIconAtlas.new_array_for_max_layers(256u32)
+    assert a16.layers == ICON_ATLAS_EXPANDED_LAYERS.to_u8()
+    assert a16.capacity.to_u64() == ICON_ATLAS_EXPANDED_SLOTS
+    let bi: u64 = 0u64
+    while bi < 2600u64 {
+        let (be, bhit): (IconAtlasEntry, bool) = a16.touch_entry(bi)
+        assert !bhit && be.layer == (bi / 256u64).to_u8()
+        bi += 1u64
+    }
+    assert a16.used == 2600u16 && a16.evictions == 0u64
+
+    // 4. Filter sanitization rejects mipmap filters back to GL_NEAREST.
+    assert icon_sanitize_filter(gl_api.GL_NEAREST) == gl_api.GL_NEAREST
+    assert icon_sanitize_filter(0x2700i32) == gl_api.GL_NEAREST
+    assert icon_sanitize_filter(0x2703i32) == gl_api.GL_NEAREST
+    let s = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(s) } {
+        assert a16.init_gpu_with_filter(0x2703i32)
+        assert a16.filter == gl_api.GL_NEAREST
+        a16.destroy_gpu()
+    }
+    assert gl_api.mock_gl_live_count(s) == 0u64
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}

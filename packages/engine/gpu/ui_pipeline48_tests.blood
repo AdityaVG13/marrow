@@ -601,3 +601,156 @@ test "gpu.create_depth_tex2d and gpu.init_ui_pipeline48 helpers validate and for
     assert gl_api.mock_gl_is_clean(s)
     gl_api.mock_gl_close(move s)
 }
+@budget(max_heap_allocs: 0)
+priv fn ui48_t_zero_alloc_pack_item_slot_kernel(entry: IconAtlasEntry, mut out_48: [u8]) -> u8 {
+    let ok: bool = ui48_pack_item_slot(
+        12.0f32,
+        24.0f32,
+        16.0f32,
+        16.0f32,
+        entry,
+        16u32,
+        0x1122_33FFu32,
+        0u16,
+        0u16,
+        1280u16,
+        720u16,
+        mut out_48,
+    )
+    if ok { out_48[UI48_OFF_TEX_LAYER] } else { 255u8 }
+}
+
+test "ui48_pack_item_slot and UiPipeline48 bind multi-layer 16-slice atlas with zero leaked GL handles" {
+    // Reject short buffers and non-finite coordinates without writing.
+    let short47: [u8; 47] = [0xAAu8; 47]
+    let rec: [u8; 48] = [0xEEu8; 48]
+    let e0: IconAtlasEntry = IconAtlasEntry.empty()
+    assert !ui48_pack_item_slot(0.0f32, 0.0f32, 16.0f32, 16.0f32, e0, 16u32, 0xFFFF_FFFFu32, 0u16, 0u16, 100u16, 100u16, mut short47)
+    assert !ui48_pack_item_slot(std.f32.NAN, 0.0f32, 16.0f32, 16.0f32, e0, 16u32, 0xFFFF_FFFFu32, 0u16, 0u16, 100u16, 100u16, mut rec)
+    assert !ui48_pack_item_slot(0.0f32, 0.0f32, std.f32.INFINITY, 16.0f32, e0, 16u32, 0xFFFF_FFFFu32, 0u16, 0u16, 100u16, 100u16, mut rec)
+    assert rec[0u64] == 0xEEu8
+
+    // Negative w/h clamp to 0.0; high u8 layer 63 and 255 encode verbatim at bytes 30 and 39.
+    let e_hi: IconAtlasEntry = IconAtlasEntry {
+        slot: 0u16,
+        layer: 63u8,
+        tex_layer: 63u8,
+        tile_x: 15u8,
+        tile_y: 15u8,
+        u0: 0.9375f32,
+        v0: 0.9375f32,
+        u1: 1.0f32,
+        v1: 1.0f32,
+        generation: 1u32,
+    }
+    assert ui48_pack_item_slot(4.0f32, 8.0f32, -5.0f32, -2.0f32, e_hi, 16u32, 0x1234_5678u32, 1u16, 2u16, 300u16, 400u16, mut rec)
+    assert wire.get_f32_le(rec, 8u64) == 0.0f32 && wire.get_f32_le(rec, 12u64) == 0.0f32
+    assert rec[24u64] == 0x12u8 && rec[25u64] == 0x34u8 && rec[26u64] == 0x56u8 && rec[27u64] == 0x78u8
+    assert rec[UI48_OFF_TEX_LAYER] == 63u8 && rec[UI48_OFF_FLAGS] == UI48_FLAG_ITEM_TEX
+    assert rec[39u64] == 63u8
+    assert ui48_t_zero_alloc_pack_item_slot_kernel(e_hi, mut rec) == 63u8
+
+    // Pack and submit 16 item slots spanning layers 0..15 of an expanded 16-layer atlas (4,096 slots).
+    let s = gl_api.mock_gl_new()
+    gl_api.mock_gl_set_uniform_loc(s, 1u32, "uViewport", 2i32)
+    gl_api.mock_gl_set_uniform_loc(s, 1u32, "uFontArray", 3i32)
+    gl_api.mock_gl_set_uniform_loc(s, 1u32, "uKit", 4i32)
+    gl_api.mock_gl_set_uniform_loc(s, 1u32, "uItemArray", 5i32)
+
+    provide { gl_api.MockGlDispatch(s) } {
+        let p: UiPipeline48 = UiPipeline48.init_with_capacity(UI48_T_VSH, UI48_T_FSH, 4u32)
+        assert p.ready && p.loc_item_array == 5i32
+        let atlas: ItemIconAtlas = ItemIconAtlas.new_array_for_max_layers(16u32)
+        assert atlas.layers == 16u8 && atlas.capacity == 4096u16
+        assert atlas.init_gpu()
+        let baker: IconBaker = IconBaker.new()
+        assert baker.init_gpu()
+        let font_tex: u32 = gl_api.GlDispatch.create_tex2d_array(
+            256i32, 256i32, 4i32, gl_api.GL_RGBA8, gl_api.GL_RGBA, gl_api.GL_UNSIGNED_BYTE,
+            gl_api.GL_NEAREST, gl_api.GL_CLAMP_TO_EDGE,
+        )
+        let kit_tex: u32 = gl_api.GlDispatch.create_tex2d(
+            256i32, 256i32, gl_api.GL_RGBA8, gl_api.GL_RGBA, gl_api.GL_UNSIGNED_BYTE,
+            gl_api.GL_NEAREST, gl_api.GL_CLAMP_TO_EDGE,
+        )
+
+        let batch: Vec<u8> = Vec.filled<u8>(16u64 * UI48_INSTANCE_BYTES, 0u8)
+        let layer: u32 = 0u32
+        while layer < 16u32 {
+            let slot: u16 = (layer * 256u32 + (15u32 - layer) * 16u32 + layer).to_u16()
+            let entry: IconAtlasEntry = match atlas.entry_for_slot(slot) {
+                .Some(v) => v,
+                .None => {
+                    assert false
+                    IconAtlasEntry.empty()
+                }
+            }
+            assert entry.layer == layer.to_u8() && entry.tex_layer == layer.to_u8()
+            let off: u64 = layer.to_u64() * UI48_INSTANCE_BYTES
+            let slot_rec: [u8; 48] = [0u8; 48]
+            let ok: bool = ui48_pack_item_slot(
+                (layer * 20u32).to_f32(),
+                10.0f32,
+                16.0f32,
+                16.0f32,
+                entry,
+                atlas.grid,
+                0xFFFF_FFFFu32,
+                0u16,
+                0u16,
+                640u16,
+                480u16,
+                mut slot_rec,
+            )
+            assert ok
+            let bi: u64 = 0u64
+            while bi < UI48_INSTANCE_BYTES {
+                batch[off + bi] = slot_rec[bi]
+                bi += 1u64
+            }
+            let want_uv: (u16, u16, u16, u16) = IconAtlasEntry.uv_u16(entry, atlas.grid)
+            assert wire.get_u16_le(batch.view_of(), off + 16u64) == want_uv.0
+            assert wire.get_u16_le(batch.view_of(), off + 18u64) == want_uv.1
+            assert wire.get_u16_le(batch.view_of(), off + 20u64) == want_uv.2
+            assert wire.get_u16_le(batch.view_of(), off + 22u64) == want_uv.3
+            assert batch[off + 28u64] == 0u8 && batch[off + 29u64] == 0u8
+            assert batch[off + UI48_OFF_TEX_LAYER] == layer.to_u8()
+            assert batch[off + UI48_OFF_FLAGS] == UI48_FLAG_ITEM_TEX
+            assert batch[off + 39u64] == layer.to_u8()
+            layer += 1u32
+        }
+
+        // Draw forces VBO + VAO resize (4 -> 16) and binds the 16-layer atlas on unit 2.
+        let item_tex: u32 = atlas.tex_array
+        ui48_t_clear_log(s)
+        assert p.upload_and_draw_48_arrays(
+            batch.view_of(),
+            16u32,
+            1280.0f32,
+            720.0f32,
+            2.0f32,
+            font_tex,
+            kit_tex,
+            item_tex,
+        )
+        assert p.instance_capacity == 16u32 && p.resizes == 1u64 && p.draws == 1u64 && p.instances_drawn == 16u64
+        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut st: gl_api.MockGlState| {
+            assert st.tex2d_array_binds.len() == 2u64
+            assert st.tex2d_array_binds[0u64] == gl_api.MockTex2dArrayBind { unit: UI48_FONT_ARRAY_UNIT, tex: font_tex }
+            assert st.tex2d_array_binds[1u64] == gl_api.MockTex2dArrayBind { unit: UI48_ITEM_ARRAY_UNIT, tex: item_tex }
+        })
+
+        // Teardown frees every texture, VAO, VBO, FBO, RBO, and shader program (0 leaks).
+        p.destroy()
+        p.destroy()
+        assert !p.ready && p.prog == 0u32 && p.inst_vbo == 0u32 && p.vao == 0u32
+        baker.destroy_gpu()
+        atlas.destroy_gpu()
+        gl_api.GlDispatch.delete_tex2d(kit_tex)
+        gl_api.GlDispatch.delete_tex2d(font_tex)
+    }
+    assert gl_api.mock_gl_live_count(s) == 0u64
+    assert gl_api.mock_gl_is_balanced(s)
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
