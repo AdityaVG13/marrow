@@ -1862,10 +1862,13 @@ test "MCNT rejects empty keybind category on finish and open" {
         assert false
         return
     }
+    let kb_hash: u64 = id_hash("demo", "toggle")
     assert ContentPackView.open(raw_good.view_of()).is_ok()
     assert count_of(raw_good.view_of(), TBL_KEYBIND) == 1u32
+    assert keybind_at(raw_good.view_of(), 0u32).is_some()
+    assert find_keybind(raw_good.view_of(), kb_hash).is_some()
 
-    // Crafted MCNT with zero-length in-bounds keybind category is rejected across validators.
+    // Crafted MCNT with zero-length in-bounds keybind category is rejected across validators and lookups.
     let crafted: Vec<u8> = copy_vec(raw_good.view_of())
     let kb_off: u64 = wire.get_u32_le(crafted.view_of(), CONTENT_HEADER_BYTES + TBL_KEYBIND * 16u64).to_u64()
     wire.put_u32_le(mut crafted, kb_off + 16u64, 0u32)
@@ -1875,12 +1878,44 @@ test "MCNT rejects empty keybind category on finish and open" {
     assert verify_digest(crafted.view_of()) is .Err(.MalformedPacket)
     assert ContentPackView.open(crafted.view_of()) is .Err(.MalformedPacket)
     assert ContentPackView.open_fast(crafted.view_of()) is .Err(.MalformedPacket)
+    assert keybind_at(crafted.view_of(), 0u32).is_none()
+    assert find_keybind(crafted.view_of(), kb_hash).is_none()
 
-    // An out-of-bounds zero-length keybind category span still reports PoolOutOfBounds.
+    // Non-zero offset with zero length is also rejected by lookups.
+    let nz_off: Vec<u8> = copy_vec(raw_good.view_of())
+    wire.put_u32_le(mut nz_off, kb_off + 16u64, 4u32)
+    wire.put_u32_le(mut nz_off, kb_off + 20u64, 0u32)
+    resign_mcnt(mut nz_off)
+    assert keybind_at(nz_off.view_of(), 0u32).is_none()
+    assert find_keybind(nz_off.view_of(), kb_hash).is_none()
+
+    // An out-of-bounds zero-length keybind category span still reports PoolOutOfBounds and yields None on lookup.
     let oob: Vec<u8> = copy_vec(raw_good.view_of())
     let pool_len: u32 = wire.get_u32_le(oob.view_of(), 28u64)
     wire.put_u32_le(mut oob, kb_off + 16u64, pool_len + 1u32)
     wire.put_u32_le(mut oob, kb_off + 20u64, 0u32)
     resign_mcnt(mut oob)
     assert verify_header(oob.view_of()) is .Err(.PoolOutOfBounds)
+    assert keybind_at(oob.view_of(), 0u32).is_none()
+    assert find_keybind(oob.view_of(), kb_hash).is_none()
+
+    // In a multi-keybind table, only the corrupt zero-category record returns None.
+    let two: ContentPackBuilder = ContentPackBuilder.new()
+    two.add_keybind("demo", "alpha", "key.categories.demo", kb)
+    two.add_keybind("demo", "beta", "key.categories.demo", kb)
+    let .Ok(raw_two) = two.finish_checked() else {
+        assert false
+        return
+    }
+    let h_alpha: u64 = id_hash("demo", "alpha")
+    let h_beta: u64 = id_hash("demo", "beta")
+    let beta_idx: u32 = if h_beta < h_alpha { 0u32 } else { 1u32 }
+    let alpha_idx: u32 = 1u32 - beta_idx
+    let mixed: Vec<u8> = copy_vec(raw_two.view_of())
+    let two_off: u64 = wire.get_u32_le(mixed.view_of(), CONTENT_HEADER_BYTES + TBL_KEYBIND * 16u64).to_u64()
+    wire.put_u32_le(mut mixed, two_off + beta_idx.to_u64() * STRIDE_KEYBIND.to_u64() + 20u64, 0u32)
+    assert keybind_at(mixed.view_of(), beta_idx).is_none()
+    assert find_keybind(mixed.view_of(), h_beta).is_none()
+    assert keybind_at(mixed.view_of(), alpha_idx).is_some()
+    assert find_keybind(mixed.view_of(), h_alpha).is_some()
 }

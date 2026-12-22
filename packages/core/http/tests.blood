@@ -529,3 +529,84 @@ test "adversarial_http_smuggling_host_injection_and_header_count" {
     assert req_err(h500.view_of(), 100u32, 0u64) == .Some(HttpError.BadHeader)
     assert resp_err("HTTP/1.1 200 OK\r\nX-1: a\r\n\r\n", 0u32) == .Some(HttpError.BadHeader)
 }
+
+test "http_bodyless_responses_and_status_range" {
+    // 1xx, 204, and 304 must omit Content-Length and body even when payload bytes are passed.
+    let bodyless_codes: [u16; 5] = [100u16, 101u16, 199u16, 204u16, 304u16]
+    let i: u64 = 0u64
+    while i < bodyless_codes.len() {
+        let code: u16 = bodyless_codes[i]
+        let with_body: Vec<u8> = format_response(code, "text/plain", "ok")
+        let wb_raw: [u8] = with_body.view_of()
+        let wb_resp: ParsedResp = parse_response(wb_raw, 16u32)?
+        assert wb_resp.status == code
+        assert !wb_resp.has_content_len
+        assert wb_resp.content_len == 0u64
+        assert find_header(wb_raw, wb_resp.hdrs.view_of(), "content-length").is_none()
+        assert opt_bytes_eq(find_header(wb_raw, wb_resp.hdrs.view_of(), "content-type"), "text/plain")
+        assert opt_bytes_eq(find_header(wb_raw, wb_resp.hdrs.view_of(), "connection"), "close")
+        assert wb_resp.body_off.to_u64() == wb_raw.len()
+
+        let empty_body: Vec<u8> = format_response(code, "", [])
+        let eb_raw: [u8] = empty_body.view_of()
+        let eb_resp: ParsedResp = parse_response(eb_raw, 16u32)?
+        assert eb_resp.status == code
+        assert !eb_resp.has_content_len
+        assert find_header(eb_raw, eb_resp.hdrs.view_of(), "content-length").is_none()
+        assert eb_resp.body_off.to_u64() == eb_raw.len()
+        i += 1u64
+    }
+
+    assert eq_bytes_exact(
+        format_response(204u16, "text/plain", "ok").view_of(),
+        "HTTP/1.1 204 No Content\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n"
+    )
+    assert eq_bytes_exact(
+        format_response(204u16, "", []).view_of(),
+        "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"
+    )
+    assert eq_bytes_exact(
+        format_response(304u16, "", "stale").view_of(),
+        "HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n"
+    )
+    assert eq_bytes_exact(
+        format_response(100u16, "", "ignored").view_of(),
+        "HTTP/1.1 100 Continue\r\nConnection: close\r\n\r\n"
+    )
+
+    // Non-bodyless responses keep Content-Length and body, including empty 200.
+    assert eq_bytes_exact(
+        format_response(200u16, "", []).view_of(),
+        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    )
+
+    // Valid RFC 9110 boundary codes 100 and 599 pass through.
+    let r100: ParsedResp = parse_response("HTTP/1.1 100 Continue\r\n\r\n", 8u32)?
+    assert r100.status == 100u16
+    let r599_wire: Vec<u8> = format_response(599u16, "text/plain", "ok")
+    let r599: ParsedResp = parse_response(r599_wire.view_of(), 8u32)?
+    assert r599.status == 599u16
+    assert r599.has_content_len
+    assert r599.content_len == 2u64
+
+    // Status codes outside 100..=599 are rejected by parse_response and mapped to 500 by format_response.
+    assert resp_err("HTTP/1.1 000 Zero\r\n\r\n", 8u32) == .Some(HttpError.BadStatusLine)
+    assert resp_err("HTTP/1.1 099 Low\r\n\r\n", 8u32) == .Some(HttpError.BadStatusLine)
+    assert resp_err("HTTP/1.1 600 High\r\n\r\n", 8u32) == .Some(HttpError.BadStatusLine)
+    assert resp_err("HTTP/1.1 600\r\n\r\n", 8u32) == .Some(HttpError.BadStatusLine)
+    assert resp_err("HTTP/1.1 601 High\r\n\r\n", 8u32) == .Some(HttpError.BadStatusLine)
+    assert resp_err("HTTP/1.1 999 Max\r\n\r\n", 8u32) == .Some(HttpError.BadStatusLine)
+
+    let bad_codes: [u16; 7] = [0u16, 42u16, 99u16, 600u16, 601u16, 999u16, 65535u16]
+    i = 0u64
+    while i < bad_codes.len() {
+        let wire: Vec<u8> = format_response(bad_codes[i], "text/plain", "err")
+        let raw: [u8] = wire.view_of()
+        let parsed: ParsedResp = parse_response(raw, 8u32)?
+        assert parsed.status == 500u16
+        assert parsed.has_content_len
+        assert parsed.content_len == 3u64
+        assert eq_bytes_exact(raw[parsed.body_off.to_u64()..raw.len()], "err")
+        i += 1u64
+    }
+}

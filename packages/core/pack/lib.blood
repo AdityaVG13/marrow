@@ -361,6 +361,20 @@ priv fn validate_tex_rgba8(
     .Ok(arena_len.to_u32())
 }
 
+priv fn validate_section_byte_count(len: u64) -> Result<u32, ClotBuildError> {
+    if len > U32_MAX_U64 {
+        return .Err(.LimitExceeded)
+    }
+    .Ok(len.to_u32())
+}
+
+priv fn validate_padded_byte_count(len: u64) -> Result<u32, ClotBuildError> {
+    if len > U32_MAX_U64 - ALIGN_MASK {
+        return .Err(.LimitExceeded)
+    }
+    validate_section_byte_count(align_up_64(len))
+}
+
 priv fn granule_offset_u32(off: u64) -> Option<u32> {
     let g = off >> ALIGN_SHIFT
     if g > U32_MAX_U64 {
@@ -755,6 +769,12 @@ pub fn ClotBuilder.finish_checked(move b: ClotBuilder) -> Result<Vec<u8>, ClotBu
     {
         return .Err(.LimitExceeded)
     }
+    if validate_section_byte_count(b.bin_tables.len()) is .Err(err) {
+        return .Err(err)
+    }
+    if validate_padded_byte_count(b.arena.len()) is .Err(err) {
+        return .Err(err)
+    }
 
     // Section 0: MOD_TABLE (32 B per mod) and Section 3: CAP_BITMAP (8 B per mod).
     let mod_buf = std.bytes.Bytes.with_capacity(mod_n * MOD_ENTRY_BYTES)
@@ -938,6 +958,15 @@ pub fn ClotBuilder.finish_checked(move b: ClotBuilder) -> Result<Vec<u8>, ClotBu
         pad_to_64(mut b.arena)
     }
 
+    let bin_tables_elems = match validate_section_byte_count(b.bin_tables.len()) {
+        .Ok { value } => value,
+        .Err { error } => return .Err(error),
+    }
+    let arena_elems = match validate_section_byte_count(b.arena.len()) {
+        .Ok { value } => value,
+        .Err { error } => return .Err(error),
+    }
+
     // Reserve header + directory bytes, then append each section 64-byte aligned.
     let out = std.bytes.Bytes.zeroed(HEADER_AND_DIR_BYTES)
     let dir: [DirSlot; 16] = [zero_dir_slot(); 16]
@@ -947,11 +976,11 @@ pub fn ClotBuilder.finish_checked(move b: ClotBuilder) -> Result<Vec<u8>, ClotBu
         || !write_aligned_section(mut out, mut dir, SECT_HOOK_TABLES, hook_elems, hook_buf.view_of())
         || !write_aligned_section(mut out, mut dir, SECT_CAP_BITMAP, mod_n.to_u32(), cap_buf.view_of())
         || !write_aligned_section(mut out, mut dir, SECT_ASSET_VFS, asset_n.to_u32(), asset_buf.view_of())
-        || !write_aligned_section(mut out, mut dir, SECT_BIN_TABLES, saturating_u32(b.bin_tables.len()), b.bin_tables.view_of())
+        || !write_aligned_section(mut out, mut dir, SECT_BIN_TABLES, bin_tables_elems, b.bin_tables.view_of())
         || !write_aligned_section(mut out, mut dir, SECT_CLASS_PATCHES, patch_n.to_u32(), patch_buf.view_of())
         || !write_aligned_section(mut out, mut dir, SECT_TEX_ATLAS, tex_n.to_u32(), tex_buf.view_of())
         || !write_aligned_section(mut out, mut dir, SECT_SHADER_CACHE, shader_n.to_u32(), shader_buf.view_of())
-        || !write_aligned_section(mut out, mut dir, SECT_DATA_ARENA, saturating_u32(b.arena.len()), b.arena.view_of())
+        || !write_aligned_section(mut out, mut dir, SECT_DATA_ARENA, arena_elems, b.arena.view_of())
     {
         return .Err(.LimitExceeded)
     }
@@ -3436,6 +3465,35 @@ test "clot builder rejects u32 arena offset and length overflow" {
     assert validate_mod_bounds(0u64, 0u64, 1u64, 4294967296u64) == .Err(.LimitExceeded)
     assert granule_offset_u32(U32_MAX_U64 << ALIGN_SHIFT) == .Some(4294967295u32)
     assert granule_offset_u32(4294967296u64 << ALIGN_SHIFT) == .None
+
+    // Byte-counted sections (BIN_TABLES and padded DATA_ARENA) must reject u32 overflow instead of clamping.
+    assert validate_section_byte_count(0u64) == .Ok(0u32)
+    assert validate_section_byte_count(U32_MAX_U64) == .Ok(4294967295u32)
+    assert validate_section_byte_count(4294967296u64) == .Err(.LimitExceeded)
+    assert validate_section_byte_count(0xFFFFFFFFFFFFFFFFu64) == .Err(.LimitExceeded)
+    assert validate_padded_byte_count(0u64) == .Ok(0u32)
+    assert validate_padded_byte_count(1u64) == .Ok(64u32)
+    assert validate_padded_byte_count(64u64) == .Ok(64u32)
+    assert validate_padded_byte_count(4294967232u64) == .Ok(4294967232u32)
+    assert validate_padded_byte_count(4294967233u64) == .Err(.LimitExceeded)
+    assert validate_padded_byte_count(U32_MAX_U64) == .Err(.LimitExceeded)
+    assert validate_padded_byte_count(4294967296u64) == .Err(.LimitExceeded)
+    assert validate_padded_byte_count(0xFFFFFFFFFFFFFFFFu64) == .Err(.LimitExceeded)
+
+    // Exact elem_count matches section byte length on valid finish_checked images.
+    let be: ClotBuilder = ClotBuilder.new()
+    let bin_payload: [u8; 5] = [1u8, 2u8, 3u8, 4u8, 5u8]
+    be.set_bin_tables(bin_payload)
+    assert be.add_asset_checked("a:1", "ok").is_ok()
+    let .Ok(img_exact) = be.finish_checked() else {
+        assert false
+        return
+    }
+    assert verify_digest(img_exact.view_of()).is_ok()
+    assert section_slice(img_exact.view_of(), SECT_BIN_TABLES).len() == 5u64
+    assert section_elem_count(img_exact.view_of(), SECT_BIN_TABLES) == 5u32
+    assert section_slice(img_exact.view_of(), SECT_DATA_ARENA).len() == 64u64
+    assert section_elem_count(img_exact.view_of(), SECT_DATA_ARENA) == 64u32
 
     // Deferred builder error propagates through finish_checked and finish without emitting a corrupt image.
     let b1: ClotBuilder = ClotBuilder.new()
