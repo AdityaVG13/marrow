@@ -56,6 +56,7 @@ public final class VirtualPackV2Test {
             testMc26VanillaRenameAliases();
             testLegacy17VanillaClasspathFallback();
             testLegacy17BlockFallbackVanillaMapAndSoundsFilter();
+            testLegacy17FluidPrecedenceAndSoundCycleAndDomainParsing();
             testServerDataRecipeAdvancementLootDeferral();
             testMc26UnresolvedTexturesBuiltinEntityAndPrefilters();
             testAuditV22RegressionsAndAdditions();
@@ -2105,6 +2106,190 @@ public final class VirtualPackV2Test {
 
         // 4. Optional read-only probe against enderio-8.2.12-beta.jar and vanilla 1.7.10 client JAR (no hardcoded user paths).
         probeOptionalLegacy17UpstreamEnderio(paintedCases, leverNames, plateCases);
+    }
+
+    private static void testLegacy17FluidPrecedenceAndSoundCycleAndDomainParsing() throws Exception {
+        List<RawEntry> entries = new ArrayList<RawEntry>();
+
+        // 1. Mounted fluid textures beat vanilla parent/texture fallbacks for PNG and .png.mcmeta.
+        entries.add(entry("assets/demo/models/block/oil.json", "{\"parent\":\"minecraft:block/oak_planks\"}"));
+        entries.add(entry("assets/demo/textures/fluid/oil.png", "mod-oil-fluid"));
+        entries.add(entry("assets/demo/textures/fluid/oil.png.mcmeta", "mod-oil-meta"));
+        entries.add(entry("assets/demo/models/block/tar.json", "{\"textures\":{\"particle\":\"minecraft:block/water_still\"}}"));
+        entries.add(entry("assets/demo/textures/fluid/tar.png", "mod-tar-fluid"));
+        entries.add(entry("assets/demo/models/block/brine.json", "{\"parent\":\"minecraft:block/oak_planks\"}"));
+        entries.add(entry("assets/demo/textures/block/brine_still.png", "mod-brine-still"));
+        entries.add(entry("assets/demo/models/block/sludge.json", "{\"parent\":\"minecraft:block/oak_planks\"}"));
+        entries.add(entry("assets/demo/textures/liquid/sludge.png", "mod-sludge-liquid"));
+
+        // 2. Cyclic type="event" sound aliases on 1.7.10.
+        entries.add(entry("assets/cyc1/sounds.json", "{"
+            + "\"a\":{\"sounds\":[{\"name\":\"b\",\"type\":\"event\"},\"missing_file\"]},"
+            + "\"b\":{\"sounds\":[{\"name\":\"a\",\"type\":\"event\"}]}"
+            + "}"));
+        String pureCycleRaw = "{"
+            + "\"a\":{\"sounds\":[{\"name\":\"b\",\"type\":\"event\"}]},"
+            + "\"b\":{\"sounds\":[{\"name\":\"a\",\"type\":\"event\"}]}"
+            + "}";
+        entries.add(entry("assets/cycpure/sounds.json", pureCycleRaw));
+        entries.add(entry("assets/cycself/sounds.json", "{"
+            + "\"self\":{\"sounds\":[{\"name\":\"self\",\"type\":\"event\"}]},"
+            + "\"self_ok\":{\"sounds\":[{\"name\":\"self_ok\",\"type\":\"event\"},\"ok\"]}"
+            + "}"));
+        entries.add(entry("assets/cycself/sounds/ok.ogg", "OggS-self"));
+        entries.add(entry("assets/cyctail/sounds.json", "{"
+            + "\"entry\":{\"sounds\":[{\"name\":\"c1\",\"type\":\"event\"}]},"
+            + "\"c1\":{\"sounds\":[{\"name\":\"c2\",\"type\":\"event\"}]},"
+            + "\"c2\":{\"sounds\":[{\"name\":\"c3\",\"type\":\"event\"}]},"
+            + "\"c3\":{\"sounds\":[{\"name\":\"c1\",\"type\":\"event\"}]}"
+            + "}"));
+        entries.add(entry("assets/cycmix1/sounds.json", "{"
+            + "\"a\":{\"sounds\":[{\"name\":\"b\",\"type\":\"event\"},\"ok\"]},"
+            + "\"b\":{\"sounds\":[{\"name\":\"a\",\"type\":\"event\"}]}"
+            + "}"));
+        entries.add(entry("assets/cycmix1/sounds/ok.ogg", "OggS-m1"));
+        entries.add(entry("assets/cycmix2/sounds.json", "{"
+            + "\"b\":{\"sounds\":[{\"name\":\"a\",\"type\":\"event\"}]},"
+            + "\"a\":{\"sounds\":[{\"name\":\"b\",\"type\":\"event\"},\"ok\"]}"
+            + "}"));
+        entries.add(entry("assets/cycmix2/sounds/ok.ogg", "OggS-m2"));
+        entries.add(entry("assets/cycqual/sounds.json", "{"
+            + "\"qa\":{\"sounds\":[{\"name\":\"cycqual:qb\",\"type\":\"event\"}]},"
+            + "\"qb\":{\"sounds\":[{\"name\":\"CYCQUAL:qa\",\"type\":\"event\"}]}"
+            + "}"));
+        entries.add(entry("assets/cycdup/sounds.json", "{"
+            + "\"da\":{\"sounds\":[{\"name\":\"db\",\"type\":\"event\"},{\"name\":\"db\",\"type\":\"event\"}]},"
+            + "\"db\":{\"sounds\":[{\"name\":\"da\",\"type\":\"event\"},{\"name\":\"da\",\"type\":\"event\"}]}"
+            + "}"));
+        String dagRaw = "{  \"top\":{\"sounds\":[{\"name\":\"left\",\"type\":\"event\"},{\"name\":\"right\",\"type\":\"event\"}]},"
+            + "\"left\":{\"sounds\":[{\"name\":\"leaf\",\"type\":\"event\"}]},"
+            + "\"right\":{\"sounds\":[{\"name\":\"leaf\",\"type\":\"event\"}]},"
+            + "\"leaf\":{\"sounds\":[\"ok\"]}  }";
+        entries.add(entry("assets/dag/sounds.json", dagRaw));
+        entries.add(entry("assets/dag/sounds/ok.ogg", "OggS-dag"));
+
+        // 5000-node cycle verifies iterative DFS avoids stack overflow.
+        StringBuilder deep = new StringBuilder(5000 * 52);
+        deep.append('{');
+        for (int i = 0; i < 5000; i++) {
+            if (i > 0) {
+                deep.append(',');
+            }
+            int next = (i + 1) % 5000;
+            deep.append("\"e").append(i).append("\":{\"sounds\":[{\"name\":\"e").append(next).append("\",\"type\":\"event\"}]}");
+        }
+        deep.append('}');
+        entries.add(entry("assets/cycdeep/sounds.json", deep.toString()));
+
+        // 3. Qualified sound file domain parsing (1.7.10 single-arg ResourceLocation rules).
+        entries.add(entry("assets/dom/sounds.json", "{"
+            + "\"ev.upper_ok\":{\"sounds\":[\"DOM:hum\"]},"
+            + "\"ev.mixed_ok\":{\"sounds\":[{\"name\":\"DoM:hum\"}]},"
+            + "\"ev.upper_missing\":{\"sounds\":[\"DOM:missing\"]},"
+            + "\"ev.upper_only_vfs\":{\"sounds\":[\"OTHER:only_up\"]},"
+            + "\"ev.colon0\":{\"sounds\":[\":random/pop\"]},"
+            + "\"ev.colon1\":{\"sounds\":[\"a:random/click\"]},"
+            + "\"ev.colon1_unsafe\":{\"sounds\":[\"a:../escape\"]},"
+            + "\"ev.colon2_missing\":{\"sounds\":[\"aa:missing\"]},"
+            + "\"ev.colon2_ok\":{\"sounds\":[\"AA:hit\"]},"
+            + "\"ev.unqual\":{\"sounds\":[\"hum\"]}"
+            + "}"));
+        entries.add(entry("assets/dom/sounds/hum.ogg", "OggS-hum"));
+        entries.add(entry("assets/aa/sounds/hit.ogg", "OggS-hit"));
+        entries.add(entry("assets/OTHER/sounds/only_up.ogg", "OggS-up"));
+        String upperOwnRaw = "{  \"ev.own\":{\"sounds\":[\"tone\"]}  }";
+        entries.add(entry("assets/UPPEROWN/sounds.json", upperOwnRaw));
+        entries.add(entry("assets/UPPEROWN/sounds/tone.ogg", "OggS-tone"));
+        String domExactRaw = "{  \"ev.ok\":{\"sounds\":[\"DOMEXACT:hum\",\"x:random/pop\"]}  }";
+        entries.add(entry("assets/domexact/sounds.json", domExactRaw));
+        entries.add(entry("assets/domexact/sounds/hum.ogg", "OggS-ex"));
+
+        VfsSection slot0 = buildVfsList(entries);
+
+        Path tmpDir = Files.createTempDirectory("vp2-mc17-fluid-snd-");
+        Path blocksDir = tmpDir.resolve("assets/minecraft/textures/blocks");
+        Files.createDirectories(blocksDir);
+        Files.write(blocksDir.resolve("planks_oak.png"), "cp-planks".getBytes(StandardCharsets.UTF_8));
+        Files.write(blocksDir.resolve("planks_oak.png.mcmeta"), "cp-planks-meta".getBytes(StandardCharsets.UTF_8));
+        Files.write(blocksDir.resolve("water_still.png"), "cp-water".getBytes(StandardCharsets.UTF_8));
+        Files.write(blocksDir.resolve("water_still.png.mcmeta"), "cp-water-meta".getBytes(StandardCharsets.UTF_8));
+
+        ClassLoader prevTccl = Thread.currentThread().getContextClassLoader();
+        try (java.net.URLClassLoader cpLoader = new java.net.URLClassLoader(
+            new java.net.URL[] { tmpDir.toUri().toURL() }, prevTccl
+        )) {
+            Thread.currentThread().setContextClassLoader(cpLoader);
+            VirtualPackV2 vp17 = new VirtualPackV2(HostAbi.MC_1_7_10);
+            VirtualPackV2 vp21 = new VirtualPackV2(HostAbi.MC_1_21_1);
+            VirtualPackV2 vp26 = new VirtualPackV2(HostAbi.MC_26_1_2);
+            vp17.mountSlot(0, slot0.vfs, slot0.arena);
+            vp21.mountSlot(0, slot0.vfs, slot0.arena);
+            vp26.mountSlot(0, slot0.vfs, slot0.arena);
+
+            // Fluid precedence checks.
+            check(vp17.resolveLegacy17VanillaTextureName("demo:oil") == null, "oil helper null for mounted fluid");
+            checkStr("mod-oil-fluid", vp17.getResource(false, "demo", "textures/blocks/oil.png"), "oil serves mounted fluid PNG");
+            checkStr("mod-oil-meta", vp17.getResource(false, "demo", "textures/blocks/oil.png.mcmeta"), "oil serves mounted fluid mcmeta");
+            check(vp17.resolveLegacy17VanillaTextureName("demo:tar") == null, "tar helper null for mounted fluid");
+            checkStr("mod-tar-fluid", vp17.getResource(false, "demo", "textures/blocks/tar.png"), "tar serves mounted fluid PNG");
+            check(vp17.getResource(false, "demo", "textures/blocks/tar.png.mcmeta") == null, "tar never inherits vanilla water_still mcmeta");
+            check(!vp17.resourceExists(false, "demo", "textures/blocks/tar.png.mcmeta"), "tar mcmeta resourceExists false");
+            check(vp17.resolveLegacy17VanillaTextureName("demo:brine") == null, "brine helper null for mounted _still");
+            checkStr("mod-brine-still", vp17.getResource(false, "demo", "textures/blocks/brine.png"), "brine serves mounted _still PNG");
+            check(vp17.resolveLegacy17VanillaTextureName("demo:sludge") == null, "sludge helper null for mounted liquid");
+            checkStr("mod-sludge-liquid", vp17.getResource(false, "demo", "textures/blocks/sludge.png"), "sludge serves mounted liquid PNG");
+            check(vp21.getResource(false, "demo", "textures/blocks/oil.png") == null, "1.21.1 ignores legacy fluid fallback");
+
+            // Cyclic event alias checks.
+            checkStr("{}", vp17.getResource(false, "cyc1", "sounds.json"), "2-cycle plus missing file drops both events");
+            checkStr("{}", vp17.getResource(false, "cycpure", "sounds.json"), "pure 2-cycle drops both events without missing files");
+            checkStr(pureCycleRaw, vp17.getRaw("assets/cycpure/sounds.json"), "getRaw leaves pure cycle untouched");
+            checkStr(pureCycleRaw, vp21.getResource(false, "cycpure", "sounds.json"), "1.21.1 leaves pure cycle untouched");
+            checkStr(pureCycleRaw, vp26.getResource(false, "cycpure", "sounds.json"), "26.1.2 leaves pure cycle untouched");
+            String selfOut = new String(vp17.getResource(false, "cycself", "sounds.json"), StandardCharsets.UTF_8);
+            check(!selfOut.contains("\"self\""), "pure self-loop dropped: " + selfOut);
+            check(selfOut.contains("\"self_ok\"") && selfOut.contains("\"ok\"") && !selfOut.contains("\"event\""),
+                "self-loop edge stripped while keeping valid file: " + selfOut);
+            checkStr("{}", vp17.getResource(false, "cyctail", "sounds.json"), "3-cycle and incoming tail all dropped");
+            String mix1Out = new String(vp17.getResource(false, "cycmix1", "sounds.json"), StandardCharsets.UTF_8);
+            check(!mix1Out.contains("\"b\"") && mix1Out.contains("\"a\"") && mix1Out.contains("\"ok\"")
+                && !mix1Out.contains("\"event\""), "cycle with valid file on first node drops empty peer and keeps valid: " + mix1Out);
+            String mix2Out = new String(vp17.getResource(false, "cycmix2", "sounds.json"), StandardCharsets.UTF_8);
+            check(mix2Out.contains("\"b\"") && mix2Out.contains("\"a\"") && mix2Out.contains("\"ok\"")
+                && !mix2Out.contains("\"name\":\"b\""), "cycle with valid file on second node breaks back edge: " + mix2Out);
+            checkStr("{}", vp17.getResource(false, "cycqual", "sounds.json"), "qualified same-file cycle drops both events");
+            checkStr("{}", vp17.getResource(false, "cycdup", "sounds.json"), "duplicate cyclic edges drop both events");
+            checkStr(dagRaw, vp17.getResource(false, "dag", "sounds.json"), "acyclic diamond DAG preserved byte-for-byte");
+            checkStr("{}", vp17.getResource(false, "cycdeep", "sounds.json"), "5000-node cycle handled iteratively");
+
+            // Domain parsing checks.
+            String domOut = new String(vp17.getResource(false, "dom", "sounds.json"), StandardCharsets.UTF_8);
+            check(domOut.contains("ev.upper_ok"), "uppercase explicit domain lowercased to match mounted ogg: " + domOut);
+            check(domOut.contains("ev.mixed_ok"), "mixed-case explicit domain lowercased to match mounted ogg: " + domOut);
+            check(!domOut.contains("ev.upper_missing"), "uppercase explicit domain still drops missing ogg: " + domOut);
+            check(!domOut.contains("ev.upper_only_vfs"), "uppercase explicit domain does not match uppercase-only VFS dir: " + domOut);
+            check(domOut.contains("ev.colon0"), "colon at index 0 treated as minecraft: " + domOut);
+            check(domOut.contains("ev.colon1\""), "colon at index 1 treated as minecraft: " + domOut);
+            check(!domOut.contains("ev.colon1_unsafe"), "colon at index 1 still rejects traversal: " + domOut);
+            check(!domOut.contains("ev.colon2_missing"), "colon at index 2 checks explicit 2-char domain: " + domOut);
+            check(domOut.contains("ev.colon2_ok"), "colon at index 2 lowercases explicit 2-char domain: " + domOut);
+            check(domOut.contains("ev.unqual"), "unqualified name kept in owning domain: " + domOut);
+            checkStr(upperOwnRaw, vp17.getResource(false, "UPPEROWN", "sounds.json"),
+                "unqualified file retains uppercase owning domain");
+            checkStr(domExactRaw, vp17.getResource(false, "domexact", "sounds.json"),
+                "all-valid normalized domain sounds.json preserved byte-for-byte");
+        } finally {
+            Thread.currentThread().setContextClassLoader(prevTccl);
+            Files.deleteIfExists(blocksDir.resolve("planks_oak.png"));
+            Files.deleteIfExists(blocksDir.resolve("planks_oak.png.mcmeta"));
+            Files.deleteIfExists(blocksDir.resolve("water_still.png"));
+            Files.deleteIfExists(blocksDir.resolve("water_still.png.mcmeta"));
+            Files.deleteIfExists(blocksDir);
+            Files.deleteIfExists(tmpDir.resolve("assets/minecraft/textures"));
+            Files.deleteIfExists(tmpDir.resolve("assets/minecraft"));
+            Files.deleteIfExists(tmpDir.resolve("assets"));
+            Files.deleteIfExists(tmpDir);
+        }
     }
 
     private static void probeOptionalLegacy17UpstreamEnderio(

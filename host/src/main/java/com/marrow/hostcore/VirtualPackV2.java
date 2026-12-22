@@ -31,6 +31,7 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -5722,6 +5723,15 @@ public final class VirtualPackV2 {
         if (id.isEmpty() || !isSafePath(id)) {
             return null;
         }
+        if (isBlock) {
+            String fluidKey = probeLegacyBlockFluidInVfs(pub.slots, ns, id);
+            if (fluidKey != null) {
+                Slot winning = findExactSlot(pub.slots, fluidKey);
+                if (winning != null) {
+                    return new LegacyTextureHit(winning, fluidKey, null);
+                }
+            }
+        }
         LinkedHashSet<String> vanillaTexRefs = new LinkedHashSet<String>();
         LinkedHashSet<String> vanillaModelRefs = new LinkedHashSet<String>();
         collectLegacyVanillaCandidates(pub, ns, id, isBlock, vanillaTexRefs, vanillaModelRefs);
@@ -5743,15 +5753,7 @@ public final class VirtualPackV2 {
                 }
             }
         }
-        if (isBlock) {
-            String fluidKey = probeLegacyBlockFluidInVfs(pub.slots, ns, id);
-            if (fluidKey != null) {
-                Slot winning = findExactSlot(pub.slots, fluidKey);
-                if (winning != null) {
-                    return new LegacyTextureHit(winning, fluidKey, null);
-                }
-            }
-        } else if (id.endsWith(SFX_BUCKET) && id.length() > SFX_BUCKET.length()) {
+        if (!isBlock && id.endsWith(SFX_BUCKET) && id.length() > SFX_BUCKET.length()) {
             String stem = id.substring(0, id.length() - SFX_BUCKET.length());
             if (isSafePath(stem)) {
                 String fluidKey = probeLegacyBlockFluidInVfs(pub.slots, ns, stem);
@@ -6863,6 +6865,19 @@ public final class VirtualPackV2 {
             }
         }
 
+        if (removeLegacySameFileSoundCycles(namespace, keptSounds)) {
+            changed = true;
+            Iterator<Map.Entry<String, List<JsonVal>>> it = keptSounds.entrySet().iterator();
+            while (it.hasNext()) {
+                Map.Entry<String, List<JsonVal>> e = it.next();
+                if (e.getValue().isEmpty()) {
+                    String evKey = e.getKey();
+                    it.remove();
+                    keptEvents.remove(evKey);
+                    droppedEvents.add(namespace + ":" + evKey);
+                }
+            }
+        }
         if (!changed) {
             return null;
         }
@@ -6875,7 +6890,8 @@ public final class VirtualPackV2 {
                     Map.Entry<String, List<JsonVal>> e = it.next();
                     List<JsonVal> list = e.getValue();
                     for (int i = list.size() - 1; i >= 0; i--) {
-                        if (!isLegacySoundEntryValid(snap, namespace, list.get(i), droppedEvents)) {
+                        LegacySoundRef ref = parseLegacySoundRef(namespace, list.get(i));
+                        if (ref == null || (ref.isEvent && droppedEvents.contains(ref.namespace + ":" + ref.path))) {
                             list.remove(i);
                         }
                     }
@@ -6915,12 +6931,19 @@ public final class VirtualPackV2 {
         return serializeJson(out);
     }
 
-    private static boolean isLegacySoundEntryValid(
-        Slot[] snap,
-        String defaultNamespace,
-        JsonVal item,
-        Set<String> droppedEvents
-    ) {
+    private static final class LegacySoundRef {
+        final String namespace;
+        final String path;
+        final boolean isEvent;
+
+        LegacySoundRef(String namespace, String path, boolean isEvent) {
+            this.namespace = namespace;
+            this.path = path;
+            this.isEvent = isEvent;
+        }
+    }
+
+    private static LegacySoundRef parseLegacySoundRef(String defaultNamespace, JsonVal item) {
         String name;
         String type = SOUND_TYPE_FILE;
         if (item instanceof JsonStr) {
@@ -6931,34 +6954,108 @@ public final class VirtualPackV2 {
             JsonVal typeVal = obj.get("type");
             if (typeVal != null) {
                 if (!(typeVal instanceof JsonStr)) {
-                    return false;
+                    return null;
                 }
                 type = ((JsonStr) typeVal).value;
             }
         } else {
-            return false;
+            return null;
         }
         if (name == null || name.isEmpty()) {
-            return false;
+            return null;
         }
-        // Minecraft 1.7.10 SoundHandler resolves unqualified names in sounds.json against the
-        // owning sounds.json domain, and a leading ':' against "minecraft".
+        boolean isEvent = SOUND_TYPE_EVENT.equals(type);
+        if (!isEvent && !SOUND_TYPE_FILE.equals(type)) {
+            return null;
+        }
+        // Mirror Minecraft 1.7.10 SoundHandler and single-argument ResourceLocation parsing:
+        // retain the owning sounds.json domain when no colon exists, treat a colon at index 0
+        // or 1 as "minecraft", and lowercase explicit domains with Locale.ROOT.
         int colon = name.indexOf(':');
-        String sNs = colon < 0 ? defaultNamespace : (colon == 0 ? NS_MINECRAFT : name.substring(0, colon));
+        String sNs = colon < 0
+            ? defaultNamespace
+            : (colon <= 1 ? NS_MINECRAFT : name.substring(0, colon).toLowerCase(Locale.ROOT));
         String sSub = colon < 0 ? name : name.substring(colon + 1);
         if (!isSafeNamespace(sNs) || !isSafePath(sSub)) {
+            return null;
+        }
+        return new LegacySoundRef(sNs, sSub, isEvent);
+    }
+
+    private static boolean removeLegacySameFileSoundCycles(
+        String namespace,
+        LinkedHashMap<String, List<JsonVal>> keptSounds
+    ) {
+        if (keptSounds.isEmpty()) {
             return false;
         }
-        if (SOUND_TYPE_EVENT.equals(type)) {
-            return !droppedEvents.contains(sNs + ":" + sSub);
+        final Integer visiting = Integer.valueOf(1);
+        final Integer visited = Integer.valueOf(2);
+        Map<String, Integer> state = new HashMap<String, Integer>(keptSounds.size() * 2);
+        List<String> nodeStack = new ArrayList<String>();
+        List<Integer> indexStack = new ArrayList<Integer>();
+        boolean removed = false;
+
+        for (String start : keptSounds.keySet()) {
+            if (state.containsKey(start)) {
+                continue;
+            }
+            state.put(start, visiting);
+            nodeStack.add(start);
+            indexStack.add(Integer.valueOf(0));
+            while (!nodeStack.isEmpty()) {
+                int top = nodeStack.size() - 1;
+                String cur = nodeStack.get(top);
+                int idx = indexStack.get(top).intValue();
+                List<JsonVal> list = keptSounds.get(cur);
+                if (idx >= list.size()) {
+                    state.put(cur, visited);
+                    nodeStack.remove(top);
+                    indexStack.remove(top);
+                    continue;
+                }
+                LegacySoundRef ref = parseLegacySoundRef(namespace, list.get(idx));
+                if (ref != null && ref.isEvent && namespace.equals(ref.namespace)
+                    && keptSounds.containsKey(ref.path)) {
+                    Integer targetState = state.get(ref.path);
+                    if (visiting.equals(targetState)) {
+                        list.remove(idx);
+                        removed = true;
+                        continue;
+                    }
+                    indexStack.set(top, Integer.valueOf(idx + 1));
+                    if (targetState == null) {
+                        state.put(ref.path, visiting);
+                        nodeStack.add(ref.path);
+                        indexStack.add(Integer.valueOf(0));
+                    }
+                } else {
+                    indexStack.set(top, Integer.valueOf(idx + 1));
+                }
+            }
         }
-        if (!SOUND_TYPE_FILE.equals(type)) {
+        return removed;
+    }
+
+    private static boolean isLegacySoundEntryValid(
+        Slot[] snap,
+        String defaultNamespace,
+        JsonVal item,
+        Set<String> droppedEvents
+    ) {
+        LegacySoundRef ref = parseLegacySoundRef(defaultNamespace, item);
+        if (ref == null) {
             return false;
         }
-        if (NS_MINECRAFT.equals(sNs)) {
+        if (ref.isEvent) {
+            return !droppedEvents.contains(ref.namespace + ":" + ref.path);
+        }
+        if (NS_MINECRAFT.equals(ref.namespace)) {
             return true;
         }
-        return containsCanonicalAcrossSlots(snap, PFX_ASSETS + sNs + "/", sNs + ":", PFX_SOUNDS + sSub + SFX_OGG);
+        return containsCanonicalAcrossSlots(
+            snap, PFX_ASSETS + ref.namespace + "/", ref.namespace + ":", PFX_SOUNDS + ref.path + SFX_OGG
+        );
     }
 
     private static byte[] maybeNormalizeClientModel(
