@@ -186,6 +186,61 @@ public final class ShaderGbufferBridge {
     public static final int STAGE_TABLE_SIZE = MAX_STAGE_ID + 1;
 
     // -----------------------------------------------------------------------
+    // Canonical Iris/OptiFine renderStage ordinals (matches glsl/compat.blood 1:1)
+    // -----------------------------------------------------------------------
+
+    /** No active render stage ({@code MC_RENDER_STAGE_NONE}). */
+    public static final int MC_RENDER_STAGE_NONE = 0;
+    /** Untextured sky dome ({@code MC_RENDER_STAGE_SKY}). */
+    public static final int MC_RENDER_STAGE_SKY = 1;
+    /** Sunrise and sunset horizon band ({@code MC_RENDER_STAGE_SUNSET}). */
+    public static final int MC_RENDER_STAGE_SUNSET = 2;
+    /** Custom textured skybox ({@code MC_RENDER_STAGE_CUSTOM_SKY}). */
+    public static final int MC_RENDER_STAGE_CUSTOM_SKY = 3;
+    /** Sun quad ({@code MC_RENDER_STAGE_SUN}). */
+    public static final int MC_RENDER_STAGE_SUN = 4;
+    /** Moon quad ({@code MC_RENDER_STAGE_MOON}). */
+    public static final int MC_RENDER_STAGE_MOON = 5;
+    /** Stars geometry ({@code MC_RENDER_STAGE_STARS}). */
+    public static final int MC_RENDER_STAGE_STARS = 6;
+    /** Dark lower-hemisphere sky / void disc ({@code MC_RENDER_STAGE_VOID}). */
+    public static final int MC_RENDER_STAGE_VOID = 7;
+    /** Opaque solid terrain ({@code MC_RENDER_STAGE_TERRAIN_SOLID}). */
+    public static final int MC_RENDER_STAGE_TERRAIN_SOLID = 8;
+    /** Mipped cutout terrain ({@code MC_RENDER_STAGE_TERRAIN_CUTOUT_MIPPED}). */
+    public static final int MC_RENDER_STAGE_TERRAIN_CUTOUT_MIPPED = 9;
+    /** Non-mipped cutout terrain ({@code MC_RENDER_STAGE_TERRAIN_CUTOUT}). */
+    public static final int MC_RENDER_STAGE_TERRAIN_CUTOUT = 10;
+    /** Entities ({@code MC_RENDER_STAGE_ENTITIES}). */
+    public static final int MC_RENDER_STAGE_ENTITIES = 11;
+    /** Block entities ({@code MC_RENDER_STAGE_BLOCK_ENTITIES}). */
+    public static final int MC_RENDER_STAGE_BLOCK_ENTITIES = 12;
+    /** Block breaking overlay ({@code MC_RENDER_STAGE_DESTROY}). */
+    public static final int MC_RENDER_STAGE_DESTROY = 13;
+    /** Block selection outline ({@code MC_RENDER_STAGE_OUTLINE}). */
+    public static final int MC_RENDER_STAGE_OUTLINE = 14;
+    /** Debug renderers ({@code MC_RENDER_STAGE_DEBUG}). */
+    public static final int MC_RENDER_STAGE_DEBUG = 15;
+    /** Opaque first-person hand ({@code MC_RENDER_STAGE_HAND_SOLID}). */
+    public static final int MC_RENDER_STAGE_HAND_SOLID = 16;
+    /** Translucent terrain and water ({@code MC_RENDER_STAGE_TERRAIN_TRANSLUCENT}). */
+    public static final int MC_RENDER_STAGE_TERRAIN_TRANSLUCENT = 17;
+    /** Tripwire terrain layer ({@code MC_RENDER_STAGE_TRIPWIRE}). */
+    public static final int MC_RENDER_STAGE_TRIPWIRE = 18;
+    /** Particles ({@code MC_RENDER_STAGE_PARTICLES}). */
+    public static final int MC_RENDER_STAGE_PARTICLES = 19;
+    /** Clouds ({@code MC_RENDER_STAGE_CLOUDS}). */
+    public static final int MC_RENDER_STAGE_CLOUDS = 20;
+    /** Rain and snow precipitation ({@code MC_RENDER_STAGE_RAIN_SNOW}). */
+    public static final int MC_RENDER_STAGE_RAIN_SNOW = 21;
+    /** World border ({@code MC_RENDER_STAGE_WORLD_BORDER}). */
+    public static final int MC_RENDER_STAGE_WORLD_BORDER = 22;
+    /** Translucent first-person hand ({@code MC_RENDER_STAGE_HAND_TRANSLUCENT}). */
+    public static final int MC_RENDER_STAGE_HAND_TRANSLUCENT = 23;
+    /** Highest canonical {@code MC_RENDER_STAGE_*} ordinal ({@code 0..23}). */
+    public static final int MAX_MC_RENDER_STAGE = MC_RENDER_STAGE_HAND_TRANSLUCENT;
+
+    // -----------------------------------------------------------------------
     // Canonical vertex attribute locations (matches glsl/compat.blood 1:1)
     // -----------------------------------------------------------------------
 
@@ -349,6 +404,7 @@ public final class ShaderGbufferBridge {
     private final float[] textureMatrices = new float[TEXTURE_MATRIX_FLOATS];
     private final float[] chunkOffset = new float[3];
     private int entityId = -1;
+    private int renderStageOverride = -1;
 
     private static final int MAX_GBUFFER_COLOR_ATTACHMENTS = 8;
     private static final int DIRTY_CHUNK = 1 << 0;
@@ -358,7 +414,8 @@ public final class ShaderGbufferBridge {
     private static final int DIRTY_SAMPLERS = 1 << 4;
     private static final int DIRTY_STAGE_SCALARS = 1 << 5;
     private static final int DIRTY_COLOR_MOD = 1 << 6;
-    private static final int DIRTY_ALL = 0x7F;
+    private static final int DIRTY_RENDER_STAGE = 1 << 7;
+    private static final int DIRTY_ALL = 0xFF;
 
     private static volatile String renderTargetFboFieldName;
     private static volatile Class<?> renderTargetFboClass;
@@ -370,6 +427,8 @@ public final class ShaderGbufferBridge {
     private final int[] cachedLocAlphaTestRef = new int[UNIFORM_CACHE_SLOTS];
     private final int[] cachedLocEntityColor = new int[UNIFORM_CACHE_SLOTS];
     private final int[] cachedLocEntityId = new int[UNIFORM_CACHE_SLOTS];
+    private final int[] cachedLocRenderStage = new int[UNIFORM_CACHE_SLOTS];
+    private final int[] cachedLastRenderStage = new int[UNIFORM_CACHE_SLOTS];
 
     private final int[] cachedDrawProgId = new int[UNIFORM_CACHE_SLOTS];
     private final int[] dLocMarrowChunkOffset = new int[UNIFORM_CACHE_SLOTS];
@@ -550,6 +609,7 @@ public final class ShaderGbufferBridge {
         this.uniforms = Objects.requireNonNull(uniforms, "uniforms");
         this.diag = diag;
         Arrays.fill(this.stageAlphaTestRef, Float.NaN);
+        Arrays.fill(this.cachedLastRenderStage, -1);
         resetTextureMatrices();
     }
 
@@ -679,6 +739,53 @@ public final class ShaderGbufferBridge {
     }
 
     /**
+     * Returns the default Iris/OptiFine {@code MC_RENDER_STAGE_*} ordinal ({@code 0..23})
+     * for a canonical {@code STAGE_*} ID when no fine-grained override is active.
+     */
+    public static int defaultRenderStageForGbufferStage(int stage) {
+        switch (stage) {
+            case STAGE_SHADOW_SOLID:
+            case STAGE_GBUFFERS_TERRAIN:
+                return MC_RENDER_STAGE_TERRAIN_SOLID;
+            case STAGE_SHADOW_CUTOUT:
+                return MC_RENDER_STAGE_TERRAIN_CUTOUT;
+            case STAGE_SHADOW_WATER:
+            case STAGE_GBUFFERS_WATER:
+                return MC_RENDER_STAGE_TERRAIN_TRANSLUCENT;
+            case STAGE_SHADOW_ENTITIES:
+            case STAGE_GBUFFERS_ENTITIES:
+            case STAGE_GBUFFERS_ITEM:
+            case STAGE_GBUFFERS_ARMOR_GLINT:
+                return MC_RENDER_STAGE_ENTITIES;
+            case STAGE_GBUFFERS_SKYBASIC:
+                return MC_RENDER_STAGE_SKY;
+            case STAGE_GBUFFERS_SKYTEXTURED:
+                return MC_RENDER_STAGE_CUSTOM_SKY;
+            case STAGE_GBUFFERS_CLOUDS:
+                return MC_RENDER_STAGE_CLOUDS;
+            case STAGE_GBUFFERS_DAMAGEDBLOCK:
+                return MC_RENDER_STAGE_DESTROY;
+            case STAGE_GBUFFERS_BLOCK:
+            case STAGE_GBUFFERS_BEACONBEAM:
+                return MC_RENDER_STAGE_BLOCK_ENTITIES;
+            case STAGE_GBUFFERS_WEATHER:
+                return MC_RENDER_STAGE_RAIN_SNOW;
+            case STAGE_GBUFFERS_HAND:
+                return MC_RENDER_STAGE_HAND_SOLID;
+            case STAGE_GBUFFERS_HAND_WATER:
+                return MC_RENDER_STAGE_HAND_TRANSLUCENT;
+            case STAGE_GBUFFERS_TEXTURED:
+            case STAGE_GBUFFERS_TEXTURED_LIT:
+                return MC_RENDER_STAGE_PARTICLES;
+            case STAGE_GBUFFERS_BASIC:
+            case STAGE_SHADOW:
+            case STAGE_NONE:
+            default:
+                return MC_RENDER_STAGE_NONE;
+        }
+    }
+
+    /**
      * Returns {@code true} when {@code stage} writes opaque world/entity depth
      * prior to translucent water/hand rendering (triggering a {@code depthtex1}
      * snapshot on subsequent entry into a translucent water stage).
@@ -781,7 +888,12 @@ public final class ShaderGbufferBridge {
         if (eqAscii(name, start, end, "cutout")
                 || eqAscii(name, start, end, "cutout_terrain")
                 || eqAscii(name, start, end, "terrain_cutout")
+                || eqAscii(name, start, end, "shadow_cutout")
                 || startsWithAscii(name, start, end, "entity_cutout")
+                || eqAscii(name, start, end, "entity_smooth_cutout")
+                || startsWithAscii(name, start, end, "armor_cutout")
+                || eqAscii(name, start, end, "entity_alpha")
+                || eqAscii(name, start, end, "entity_decal")
                 || eqAscii(name, start, end, "crumbling")
                 || eqAscii(name, start, end, "damagedblock")
                 || eqAscii(name, start, end, "damaged_block")
@@ -1198,6 +1310,8 @@ public final class ShaderGbufferBridge {
         hasRenderLevelSavedFbo = false;
         renderLevelSavedDrawFbo = 0;
         renderLevelSavedReadFbo = 0;
+        renderStageOverride = -1;
+        Arrays.fill(cachedLastRenderStage, -1);
         drawUniformUploadedProgram = 0;
         drawUniformDirtyMask = DIRTY_ALL;
         hasCapturedChunkOffset = false;
@@ -1450,6 +1564,7 @@ public final class ShaderGbufferBridge {
      */
     public void invalidateUniformLocationCache() {
         Arrays.fill(this.cachedProgId, 0);
+        Arrays.fill(this.cachedLastRenderStage, -1);
         Arrays.fill(this.cachedDrawProgId, 0);
         Arrays.fill(this.cachedVanillaProgId, 0);
         this.drawUniformUploadedProgram = 0;
@@ -1465,7 +1580,13 @@ public final class ShaderGbufferBridge {
         if (!isValidStage(stage)) {
             throw new IllegalArgumentException("Invalid stage ID: " + stage);
         }
-        this.stageAlphaTestRef[stage] = (Float.isFinite(ref) && ref >= 0.0f) ? ref : Float.NaN;
+        float next = (Float.isFinite(ref) && ref >= 0.0f) ? ref : Float.NaN;
+        if (Float.floatToRawIntBits(this.stageAlphaTestRef[stage]) != Float.floatToRawIntBits(next)) {
+            this.stageAlphaTestRef[stage] = next;
+            if (this.currentStage == stage || this.activeStageResolved == stage) {
+                this.drawUniformDirtyMask |= DIRTY_STAGE_SCALARS;
+            }
+        }
     }
 
     /**
@@ -1570,14 +1691,15 @@ public final class ShaderGbufferBridge {
 
     /**
      * Updates {@link ShaderFrameUniforms#alphaTestRef} and uploads it via
-     * {@link GlCallbacks#uniform1f(int, float)} when a {@code gbuffers_*} stage
-     * program is active.
+     * {@link GlCallbacks#uniform1f(int, float)} when a stage program (gbuffer or
+     * shadow) is active.
      */
     public void setAlphaTestRef(float ref) {
         float safe = sanitizeFinite(ref);
         this.uniforms.alphaTestRef = safe;
         this.drawUniformDirtyMask |= DIRTY_STAGE_SCALARS;
-        if (enabled && currentProgram > 0 && isGbufferStage(currentStage) && canUploadToActiveProgram()) {
+        if (enabled && activeStageProgram > 0 && currentProgram == activeStageProgram
+                && isValidStage(currentStage) && canUploadToActiveProgram()) {
             bypassDepth++;
             try {
                 int slot = resolveUniformCacheSlot(currentProgram);
@@ -1648,6 +1770,94 @@ public final class ShaderGbufferBridge {
     /** Returns the active per-draw {@code entityId} ({@code -1} when unset). */
     public int getEntityId() {
         return this.entityId;
+    }
+
+    /**
+     * Sets a fine-grained {@code MC_RENDER_STAGE_*} override ({@code 0..23}) for
+     * sub-draws within a stage (for example {@link #MC_RENDER_STAGE_VOID},
+     * {@link #MC_RENDER_STAGE_STARS}, {@link #MC_RENDER_STAGE_SUN}, or
+     * {@link #MC_RENDER_STAGE_MOON}). Pass {@code -1} to clear the override and
+     * revert to {@link #defaultRenderStageForGbufferStage(int)}.
+     *
+     * <p>Uploads immediately (dirty-checked, zero extra uniform lookups) when a
+     * pack stage program is actively bound; in draw-scoped mode, defers the upload
+     * until {@link #onBeforeDraw()}.
+     */
+    public void setRenderStageOverride(int mcRenderStage) {
+        if (mcRenderStage < -1 || mcRenderStage > MAX_MC_RENDER_STAGE) {
+            throw new IllegalArgumentException(
+                    "renderStage out of range [-1.." + MAX_MC_RENDER_STAGE + "]: " + mcRenderStage);
+        }
+        if (this.renderStageOverride == mcRenderStage) {
+            return;
+        }
+        this.renderStageOverride = mcRenderStage;
+        this.drawUniformDirtyMask |= DIRTY_RENDER_STAGE;
+        if (enabled && activeStageProgram > 0 && currentProgram == activeStageProgram
+                && isValidStage(currentStage) && canUploadToActiveProgram()) {
+            bypassDepth++;
+            try {
+                uploadRenderStageIfDirty(currentProgram, currentStage);
+            } finally {
+                bypassDepth--;
+            }
+        }
+    }
+
+    /**
+     * Clears any active {@code MC_RENDER_STAGE_*} override (resetting it to {@code -1})
+     * so {@link #defaultRenderStageForGbufferStage(int)} is used again.
+     */
+    public void clearRenderStageOverride() {
+        setRenderStageOverride(-1);
+    }
+
+    /** Returns the active {@code MC_RENDER_STAGE_*} override, or {@code -1} when unset. */
+    public int getRenderStageOverride() {
+        return this.renderStageOverride;
+    }
+
+    /**
+     * Returns the effective {@code MC_RENDER_STAGE_*} ordinal ({@code 0..23}) that
+     * applies to the current stage (override when non-negative, otherwise the default
+     * mapping from {@link #defaultRenderStageForGbufferStage(int)}).
+     */
+    public int getEffectiveRenderStage() {
+        return resolveRenderStage(this.currentStage);
+    }
+
+    private int resolveRenderStage(int stage) {
+        return this.renderStageOverride >= 0
+                ? this.renderStageOverride
+                : defaultRenderStageForGbufferStage(stage);
+    }
+
+    private void resetRenderStageOverride() {
+        if (this.renderStageOverride != -1) {
+            this.renderStageOverride = -1;
+            this.drawUniformDirtyMask |= DIRTY_RENDER_STAGE;
+        }
+    }
+
+    private void uploadRenderStageIfDirty(int program, int stage) {
+        if (program <= 0) {
+            return;
+        }
+        int slot = resolveUniformCacheSlot(program);
+        uploadRenderStageForSlotIfDirty(slot, stage);
+    }
+
+    private void uploadRenderStageForSlotIfDirty(int slot, int stage) {
+        int loc = this.cachedLocRenderStage[slot];
+        if (loc < 0) {
+            return;
+        }
+        int value = resolveRenderStage(stage);
+        if (this.cachedLastRenderStage[slot] == value) {
+            return;
+        }
+        gl.uniform1i(loc, value);
+        this.cachedLastRenderStage[slot] = value;
     }
 
     /** Resolves the effective program ID for {@code stage} using the current stage table. */
@@ -2720,6 +2930,9 @@ public final class ShaderGbufferBridge {
                 }
             }
         }
+        if ((dirty & DIRTY_RENDER_STAGE) != 0 && isValidStage(stage)) {
+            uploadRenderStageForSlotIfDirty(baseSlot, stage);
+        }
         if ((dirty & DIRTY_COLOR_MOD) != 0 && hasCapturedColorMod) {
             int lcm = dLocColorModulator[drawSlot];
             if (lcm >= 0) {
@@ -2983,6 +3196,8 @@ public final class ShaderGbufferBridge {
                 hasSavedFrameStageFbo = false;
                 savedFrameStageDrawFbo = 0;
                 savedFrameStageReadFbo = 0;
+                renderStageOverride = -1;
+                Arrays.fill(cachedLastRenderStage, -1);
                 drawUniformUploadedProgram = 0;
                 drawUniformDirtyMask = DIRTY_ALL;
                 resetCapturedVanillaUniforms();
@@ -3191,6 +3406,7 @@ public final class ShaderGbufferBridge {
                 bindFramebufferInternal(GL_FRAMEBUFFER, shadowFbo);
                 gl.viewport(0, 0, shadowResolution, shadowResolution);
                 resetChunkOffset();
+                resetRenderStageOverride();
                 int shadowProg = resolveProgramId(STAGE_SHADOW, stagePrograms);
                 if (shadowProg > 0 && !drawScoped) {
                     useProgramInternal(shadowProg, false);
@@ -3328,6 +3544,7 @@ public final class ShaderGbufferBridge {
             hasSavedShadowViewport = false;
             stageFboBound = false;
             resetChunkOffset();
+            resetRenderStageOverride();
             drawUniformUploadedProgram = 0;
             interceptActive = false;
             bypassDepth--;
@@ -3430,10 +3647,16 @@ public final class ShaderGbufferBridge {
             int prevActiveResolved = activeStageResolved;
             boolean prevIntercept = interceptActive;
             int prevSavedStageProgram = savedStageProgram;
+            int prevRenderStageOverride = this.renderStageOverride;
+            int prevCapturedMainFbo = capturedMainFbo;
+            boolean prevStageFboBound = stageFboBound;
             boolean prevStageCustomBufs = stageUsedCustomDrawBuffers;
             boolean prevGbufferCustomBufs = gbufferUsedCustomDrawBuffers;
             boolean wasStageNone = (currentStage == STAGE_NONE);
             boolean boundStandaloneFbo = false;
+            boolean hasStandaloneRollbackFbo = false;
+            int standaloneRollbackDrawFbo = 0;
+            int standaloneRollbackReadFbo = 0;
             boolean reboundFrameGbuffer = false;
             int reboundPrevDrawFbo = 0;
             int reboundPrevReadFbo = 0;
@@ -3448,6 +3671,9 @@ public final class ShaderGbufferBridge {
                 if (claimedStandalone) {
                     int snapFbo = gl.getBoundFramebuffer();
                     int snapReadFbo = gl.getBoundReadFramebuffer();
+                    standaloneRollbackDrawFbo = snapFbo;
+                    standaloneRollbackReadFbo = snapReadFbo;
+                    hasStandaloneRollbackFbo = true;
                     int snapProg = gl.getBoundProgram();
                     boolean gotSnapVp = gl.getViewport(scratchStageViewport);
                     synchronized (lifecycleLock) {
@@ -3552,6 +3778,9 @@ public final class ShaderGbufferBridge {
                         || (prevStage != STAGE_NONE && prevStage != STAGE_SHADOW && prevStage != stage)) {
                     resetChunkOffset();
                 }
+                if (prevStage != STAGE_NONE && prevStage != STAGE_SHADOW && prevStage != stage) {
+                    resetRenderStageOverride();
+                }
                 if (prog > 0 && !drawScoped && isValidStage(stage)) {
                     uploadGbufferUniforms(prog, stage, resolvedStage);
                 }
@@ -3618,6 +3847,7 @@ public final class ShaderGbufferBridge {
                     }
                     throw (VirtualMachineError) t;
                 }
+                this.renderStageOverride = prevRenderStageOverride;
                 stageUsedCustomDrawBuffers = prevStageCustomBufs;
                 gbufferUsedCustomDrawBuffers = prevGbufferCustomBufs;
                 hasSavedFrameStageFbo = prevHasFrameStageFbo;
@@ -3636,15 +3866,19 @@ public final class ShaderGbufferBridge {
                 if (reboundFrameGbuffer) {
                     restoreReadDrawFramebuffers("beginStage.frameFbo", reboundPrevReadFbo, reboundPrevDrawFbo, t);
                 }
+                boolean clearedStandaloneStage = false;
                 if (!inShadowPass && !inFrame && wasStageNone && hasSavedStageFbo) {
                     if (boundStandaloneFbo) {
-                        restoreReadDrawFramebuffers("beginStage", savedStageReadFbo, savedStageFbo, t);
+                        int rbRead = hasStandaloneRollbackFbo ? standaloneRollbackReadFbo : savedStageReadFbo;
+                        int rbDraw = hasStandaloneRollbackFbo ? standaloneRollbackDrawFbo : savedStageFbo;
+                        restoreReadDrawFramebuffers("beginStage", rbRead, rbDraw, t);
                     }
                     hasSavedStageFbo = false;
                     standaloneStageBoundFbo = false;
                     hasSavedStageViewport = false;
-                    capturedMainFbo = 0;
+                    clearedStandaloneStage = true;
                 }
+                stageFboBound = prevStageFboBound;
                 synchronized (lifecycleLock) {
                     activeStageFbo = prevActiveFbo;
                     activeStageProgram = prevActiveProg;
@@ -3655,6 +3889,9 @@ public final class ShaderGbufferBridge {
                         renderLevelFboLocked = false;
                         renderLevelFboBoundByLock = false;
                         renderLevelFboLockPending = hasRenderLevelSavedFbo && enabled && !pendingDisableRestore;
+                    }
+                    if (clearedStandaloneStage) {
+                        capturedMainFbo = (renderLevelFboLocked || renderLevelFboLockPending) ? prevCapturedMainFbo : 0;
                     }
                     if (!inShadowPass && !inFrame && !hasRenderLevelSavedFbo
                             && prevStage == STAGE_NONE && frameThread == self) {
@@ -3696,6 +3933,7 @@ public final class ShaderGbufferBridge {
      */
     public void endStage() {
         if (currentStage == STAGE_NONE) {
+            resetRenderStageOverride();
             return;
         }
         synchronized (lifecycleLock) {
@@ -3710,6 +3948,11 @@ public final class ShaderGbufferBridge {
         try {
             if (inShadowPass) {
                 if (currentStage == STAGE_SHADOW) {
+                    resetRenderStageOverride();
+                    if (!isEffectiveDrawScopedSwap() && activeStageProgram > 0
+                            && currentProgram == activeStageProgram) {
+                        uploadRenderStageIfDirty(activeStageProgram, STAGE_SHADOW);
+                    }
                     return;
                 }
                 int shadowRoot = resolveProgramId(STAGE_SHADOW, stagePrograms);
@@ -3717,6 +3960,7 @@ public final class ShaderGbufferBridge {
                 try {
                     firstError = restoreDrawSwappedIfNeeded("endStage.shadow", firstError);
                     resetChunkOffset();
+                    resetRenderStageOverride();
                     if (!isEffectiveDrawScopedSwap()) {
                         if (targetProg != currentProgram) {
                             useProgramInternal(targetProg, true);
@@ -3725,9 +3969,11 @@ public final class ShaderGbufferBridge {
                         }
                         if (shadowRoot > 0 && currentProgram == shadowRoot) {
                             uploadChunkOffsetIfPresent(shadowRoot);
+                            uploadRenderStageIfDirty(shadowRoot, STAGE_SHADOW);
                         }
                     }
                 } finally {
+                    resetRenderStageOverride();
                     drawUniformUploadedProgram = 0;
                     synchronized (lifecycleLock) {
                         currentStage = STAGE_SHADOW;
@@ -3816,6 +4062,7 @@ public final class ShaderGbufferBridge {
                 }
                 stageFboBound = false;
                 resetChunkOffset();
+                resetRenderStageOverride();
                 drawUniformUploadedProgram = 0;
                 stageUsedCustomDrawBuffers = false;
                 interceptActive = false;
@@ -3848,6 +4095,7 @@ public final class ShaderGbufferBridge {
      */
     public void endFrame() {
         if (!inFrame) {
+            resetRenderStageOverride();
             return;
         }
         synchronized (lifecycleLock) {
@@ -3922,6 +4170,8 @@ public final class ShaderGbufferBridge {
             stageUsedCustomDrawBuffers = false;
             gbufferUsedCustomDrawBuffers = false;
             resetChunkOffset();
+            resetRenderStageOverride();
+            Arrays.fill(cachedLastRenderStage, -1);
             capturedMainFbo = 0;
             prevShadowCapturedMainFbo = 0;
             hasPrevShadowCapturedMainFbo = false;
@@ -4348,6 +4598,7 @@ public final class ShaderGbufferBridge {
         if (locEntityId >= 0) {
             gl.uniform1i(locEntityId, this.entityId);
         }
+        uploadRenderStageForSlotIfDirty(slot, stage);
     }
 
     private float resolveAlphaTestRef(int stage, int resolvedStage) {
@@ -4392,6 +4643,8 @@ public final class ShaderGbufferBridge {
         this.cachedLocAlphaTestRef[slot] = gl.getUniformLocation(program, "alphaTestRef");
         this.cachedLocEntityColor[slot] = gl.getUniformLocation(program, "entityColor");
         this.cachedLocEntityId[slot] = gl.getUniformLocation(program, "entityId");
+        this.cachedLocRenderStage[slot] = gl.getUniformLocation(program, "renderStage");
+        this.cachedLastRenderStage[slot] = -1;
         this.cachedProgId[slot] = program;
     }
 
@@ -6635,6 +6888,11 @@ public final class ShaderGbufferBridge {
         @Override
         public void onInvalidateUniformCache() {
             owner.invalidateUniformLocationCache();
+        }
+
+        @Override
+        public void onRenderStage(int mcRenderStage) {
+            owner.setRenderStageOverride(mcRenderStage);
         }
     }
 

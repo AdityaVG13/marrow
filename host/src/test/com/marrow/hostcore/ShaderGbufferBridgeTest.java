@@ -60,6 +60,7 @@ public final class ShaderGbufferBridgeTest {
         testUniformPopulatedFlagAndRenderDistance();
         testMidDrawAndRenderLevelOffThreadDisableCleanup();
         testVanillaFogClearAndStageDrawBuffersAndShadowChunkOffset();
+        testRenderStageMappingOverrideAndDirtyUpload();
         System.out.println("[ShaderGbufferBridgeTest] PASS (" + passed + " checks)");
     }
 
@@ -1217,7 +1218,7 @@ public final class ShaderGbufferBridgeTest {
 
         // Live per-draw updates while terrain is active upload immediately with 0 extra lookups.
         int lookupsAfterFirstBind = gl.uniformLookupCount;
-        checkEq(5, lookupsAfterFirstBind - lookupsBeforeTerrain, "5 uniform lookups on first bind of prog 104");
+        checkEq(6, lookupsAfterFirstBind - lookupsBeforeTerrain, "6 uniform lookups on first bind of prog 104");
         bridge.setChunkOffset(Float.NaN, 12.0f, Float.POSITIVE_INFINITY);
         checkNear(0.0f, gl.lastVec3[0], 0.0f, "NaN chunkOffset x -> 0");
         checkNear(12.0f, gl.lastVec3[1], 0.0f, "live chunkOffset y");
@@ -1269,7 +1270,7 @@ public final class ShaderGbufferBridgeTest {
 
         bridge.invalidateUniformLocationCache();
         bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
-        checkEq(lookupsAfterFirstBind + 5, gl.uniformLookupCount, "invalidate forces re-query");
+        checkEq(lookupsAfterFirstBind + 6, gl.uniformLookupCount, "invalidate forces re-query");
         bridge.endStage();
 
         // Program 105 resolves marrow_TextureMatrix[0] fallback and entityId=2026.
@@ -3408,6 +3409,138 @@ public final class ShaderGbufferBridgeTest {
             checkEq(2, afterCounts[0], "case E promoted main listener received onAfterDraw");
             check(MarrowBridge.gbufferDrawListener == null, "case E promoted listener detached");
             check(!MarrowBridge.isGbufferDrawDetachPending(), "case E detach pending cleared");
+
+            // Case F: Main-only listener A pinned on draw entry; installing draw listener B mid-draw defers B until A cleans up.
+            final int[] ownerCounts = new int[] { 0, 0, 0, 0 };
+            MarrowBridge.GbufferListener mainA = new MarrowBridge.GbufferListener() {
+                @Override public void onBeforeDraw() {
+                    MarrowBridge.setGbufferDrawSwapped(true);
+                }
+                @Override public void onAfterDraw() {
+                    ownerCounts[0]++;
+                }
+                @Override public void onRenderLevelBegin() {
+                    MarrowBridge.setGbufferFboLockActive(true);
+                }
+                @Override public void onRenderLevelEnd() {
+                    ownerCounts[2]++;
+                }
+            };
+            MarrowBridge.GbufferListener drawB = new MarrowBridge.GbufferListener() {
+                @Override public void onAfterDraw() {
+                    ownerCounts[1]++;
+                }
+                @Override public void onRenderLevelEnd() {
+                    ownerCounts[3]++;
+                }
+            };
+            MarrowBridge.setGbufferListener(mainA);
+            check(MarrowBridge.gbufferDrawListener == null, "case F starts with null draw listener");
+            MarrowBridge.gbufferInterceptActive = true;
+            MarrowBridge.onBeforeDraw();
+            check(MarrowBridge.gbufferDrawSwapped, "case F mainA marked draw swapped");
+            MarrowBridge.setGbufferDrawListener(drawB);
+            check(MarrowBridge.gbufferDrawListener == mainA, "case F pinned mainA instead of installing drawB");
+            check(MarrowBridge.isGbufferDrawDetachPending(), "case F deferred drawB while mainA owns swap");
+            MarrowBridge.onAfterDraw();
+            checkEq(1, ownerCounts[0], "case F mainA received onAfterDraw cleanup");
+            checkEq(0, ownerCounts[1], "case F drawB did not steal mainA onAfterDraw");
+            check(!MarrowBridge.gbufferDrawSwapped, "case F swap flag cleared after mainA cleanup");
+            check(MarrowBridge.gbufferDrawListener == drawB, "case F drawB installed after mainA cleaned up");
+            check(!MarrowBridge.isGbufferDrawDetachPending(), "case F detach pending cleared");
+            MarrowBridge.setGbufferDrawListener(null);
+
+            // Case F2: Same deferred handoff for renderLevel lock owned by main-only listener A, plus null clear safety.
+            MarrowBridge.onRenderLevelBegin();
+            check(MarrowBridge.gbufferFboLockActive, "case F2 mainA locked FBO");
+            MarrowBridge.setGbufferDrawListener(null);
+            check(MarrowBridge.gbufferFboLockActive, "case F2 null draw-listener clear preserves mainA FBO lock");
+            MarrowBridge.setGbufferDrawListener(drawB);
+            check(MarrowBridge.gbufferDrawListener == mainA, "case F2 pinned mainA for renderLevel cleanup");
+            MarrowBridge.onRenderLevelEnd();
+            checkEq(1, ownerCounts[2], "case F2 mainA received onRenderLevelEnd");
+            checkEq(0, ownerCounts[3], "case F2 drawB did not steal mainA onRenderLevelEnd");
+            check(MarrowBridge.gbufferDrawListener == drawB, "case F2 drawB installed after renderLevelEnd");
+            MarrowBridge.gbufferInterceptActive = false;
+            MarrowBridge.setGbufferDrawListener(null);
+
+            // Case F3: Replacing main listener A with C while mainA owns a draw swap still delivers cleanup to A.
+            final int[] mainCCount = new int[] { 0 };
+            MarrowBridge.GbufferListener mainC = new MarrowBridge.GbufferListener() {
+                @Override public void onAfterDraw() {
+                    mainCCount[0]++;
+                }
+            };
+            MarrowBridge.gbufferInterceptActive = true;
+            MarrowBridge.onBeforeDraw();
+            MarrowBridge.setGbufferListener(mainC);
+            check(MarrowBridge.gbufferListener == mainC, "case F3 mainC installed");
+            check(MarrowBridge.gbufferDrawListener == mainA, "case F3 mainA pinned until cleanup");
+            MarrowBridge.onAfterDraw();
+            checkEq(2, ownerCounts[0], "case F3 mainA received onAfterDraw");
+            checkEq(0, mainCCount[0], "case F3 mainC did not steal mainA onAfterDraw");
+            check(MarrowBridge.gbufferDrawListener == null, "case F3 promoted mainA detached");
+            check(MarrowBridge.gbufferListener == mainC, "case F3 mainC remains active");
+            MarrowBridge.gbufferInterceptActive = false;
+            MarrowBridge.setGbufferListener(null);
+
+            // Case G: Standalone beginRenderLevel (no beginFrame) rollback restores pre-stage draw/read FBOs 1/2
+            // and preserves capturedMainFbo when rearming the pending lock.
+            FakeGl rlGl = new FakeGl();
+            rlGl.boundFbo = 1;
+            rlGl.boundReadFbo = 2;
+            rlGl.boundProgram = 11;
+            ShaderGbufferBridge rlBridge = new ShaderGbufferBridge(rlGl);
+            rlBridge.configureFramebuffers(10, 0, 20, 1024);
+            rlBridge.setStageProgram(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN, 104);
+            rlBridge.setStageDrawBuffers(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN,
+                    new int[] { ShaderGbufferBridge.GL_COLOR_ATTACHMENT0 });
+            rlBridge.setEnabled(true);
+
+            rlBridge.beginRenderLevel();
+            check(!rlBridge.isRenderLevelFboLocked(), "case G lock deferred until first stage");
+            rlGl.throwOnDrawBuffers = true;
+            boolean rlThrew = false;
+            try {
+                rlBridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+            } catch (RuntimeException expected) {
+                rlThrew = true;
+            } finally {
+                rlGl.throwOnDrawBuffers = false;
+            }
+            check(rlThrew, "case G drawBuffers exception propagated");
+            checkEq(1, rlGl.boundFbo, "case G rollback restored pre-stage draw FBO 1");
+            checkEq(2, rlGl.boundReadFbo, "case G rollback restored pre-stage read FBO 2");
+            check(!rlBridge.isRenderLevelFboLocked(), "case G lock cleared back to pending");
+
+            // Retrying beginStage activates the rearmed pending lock and still redirects capturedMainFbo 1 -> 10.
+            rlBridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+            check(rlBridge.isRenderLevelFboLocked(), "case G retry activated lock");
+            checkEq(10, rlBridge.interceptBindFramebuffer(ShaderGbufferBridge.GL_FRAMEBUFFER, 1),
+                    "case G capturedMainFbo 1 preserved across rollback");
+            rlBridge.endStage();
+            rlBridge.endRenderLevel();
+            checkEq(1, rlGl.boundFbo, "case G endRenderLevel restored draw FBO 1");
+            checkEq(2, rlGl.boundReadFbo, "case G endRenderLevel restored read FBO 2");
+
+            // Calling endRenderLevel directly after rollback (without retry) also leaves draw/read at 1/2.
+            rlBridge.beginRenderLevel();
+            rlGl.throwOnDrawBuffers = true;
+            boolean rlThrew2 = false;
+            try {
+                rlBridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+            } catch (RuntimeException expected) {
+                rlThrew2 = true;
+            } finally {
+                rlGl.throwOnDrawBuffers = false;
+            }
+            check(rlThrew2, "case G2 drawBuffers exception propagated");
+            rlBridge.endRenderLevel();
+            checkEq(1, rlGl.boundFbo, "case G2 direct endRenderLevel leaves draw FBO 1");
+            checkEq(2, rlGl.boundReadFbo, "case G2 direct endRenderLevel leaves read FBO 2");
+            check(!rlBridge.isRenderLevelFboLocked(), "case G2 lock inactive after endRenderLevel");
+            rlBridge.setEnabled(false);
+
             gl.expectedThread = null;
         } finally {
             MarrowBridge.gbufferDrawSwapped = false;
@@ -3579,6 +3712,416 @@ public final class ShaderGbufferBridgeTest {
 
         sb.endShadowPass();
         sb.endFrame();
+    }
+
+    private static void testRenderStageMappingOverrideAndDirtyUpload() {
+        // 1. Canonical MC_RENDER_STAGE_* ordinals match glsl/compat.blood and pass_graph_rt.blood (0..23).
+        int[] ordinals = new int[] {
+            ShaderGbufferBridge.MC_RENDER_STAGE_NONE,
+            ShaderGbufferBridge.MC_RENDER_STAGE_SKY,
+            ShaderGbufferBridge.MC_RENDER_STAGE_SUNSET,
+            ShaderGbufferBridge.MC_RENDER_STAGE_CUSTOM_SKY,
+            ShaderGbufferBridge.MC_RENDER_STAGE_SUN,
+            ShaderGbufferBridge.MC_RENDER_STAGE_MOON,
+            ShaderGbufferBridge.MC_RENDER_STAGE_STARS,
+            ShaderGbufferBridge.MC_RENDER_STAGE_VOID,
+            ShaderGbufferBridge.MC_RENDER_STAGE_TERRAIN_SOLID,
+            ShaderGbufferBridge.MC_RENDER_STAGE_TERRAIN_CUTOUT_MIPPED,
+            ShaderGbufferBridge.MC_RENDER_STAGE_TERRAIN_CUTOUT,
+            ShaderGbufferBridge.MC_RENDER_STAGE_ENTITIES,
+            ShaderGbufferBridge.MC_RENDER_STAGE_BLOCK_ENTITIES,
+            ShaderGbufferBridge.MC_RENDER_STAGE_DESTROY,
+            ShaderGbufferBridge.MC_RENDER_STAGE_OUTLINE,
+            ShaderGbufferBridge.MC_RENDER_STAGE_DEBUG,
+            ShaderGbufferBridge.MC_RENDER_STAGE_HAND_SOLID,
+            ShaderGbufferBridge.MC_RENDER_STAGE_TERRAIN_TRANSLUCENT,
+            ShaderGbufferBridge.MC_RENDER_STAGE_TRIPWIRE,
+            ShaderGbufferBridge.MC_RENDER_STAGE_PARTICLES,
+            ShaderGbufferBridge.MC_RENDER_STAGE_CLOUDS,
+            ShaderGbufferBridge.MC_RENDER_STAGE_RAIN_SNOW,
+            ShaderGbufferBridge.MC_RENDER_STAGE_WORLD_BORDER,
+            ShaderGbufferBridge.MC_RENDER_STAGE_HAND_TRANSLUCENT
+        };
+        for (int i = 0; i < ordinals.length; i++) {
+            checkEq(i, ordinals[i], "MC_RENDER_STAGE ordinal " + i);
+        }
+        checkEq(23, ShaderGbufferBridge.MAX_MC_RENDER_STAGE, "MAX_MC_RENDER_STAGE");
+
+        // 2. defaultRenderStageForGbufferStage covers all 23 canonical STAGE_* IDs plus invalid IDs.
+        checkEq(ShaderGbufferBridge.MC_RENDER_STAGE_NONE,
+                ShaderGbufferBridge.defaultRenderStageForGbufferStage(ShaderGbufferBridge.STAGE_NONE), "map NONE");
+        checkEq(ShaderGbufferBridge.MC_RENDER_STAGE_NONE,
+                ShaderGbufferBridge.defaultRenderStageForGbufferStage(ShaderGbufferBridge.STAGE_SHADOW), "map SHADOW");
+        checkEq(ShaderGbufferBridge.MC_RENDER_STAGE_TERRAIN_SOLID,
+                ShaderGbufferBridge.defaultRenderStageForGbufferStage(ShaderGbufferBridge.STAGE_SHADOW_SOLID), "map SHADOW_SOLID");
+        checkEq(ShaderGbufferBridge.MC_RENDER_STAGE_TERRAIN_CUTOUT,
+                ShaderGbufferBridge.defaultRenderStageForGbufferStage(ShaderGbufferBridge.STAGE_SHADOW_CUTOUT), "map SHADOW_CUTOUT");
+        checkEq(ShaderGbufferBridge.MC_RENDER_STAGE_TERRAIN_TRANSLUCENT,
+                ShaderGbufferBridge.defaultRenderStageForGbufferStage(ShaderGbufferBridge.STAGE_SHADOW_WATER), "map SHADOW_WATER");
+        checkEq(ShaderGbufferBridge.MC_RENDER_STAGE_ENTITIES,
+                ShaderGbufferBridge.defaultRenderStageForGbufferStage(ShaderGbufferBridge.STAGE_SHADOW_ENTITIES), "map SHADOW_ENTITIES");
+        checkEq(ShaderGbufferBridge.MC_RENDER_STAGE_NONE,
+                ShaderGbufferBridge.defaultRenderStageForGbufferStage(ShaderGbufferBridge.STAGE_GBUFFERS_BASIC), "map BASIC");
+        checkEq(ShaderGbufferBridge.MC_RENDER_STAGE_SKY,
+                ShaderGbufferBridge.defaultRenderStageForGbufferStage(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC), "map SKYBASIC");
+        checkEq(ShaderGbufferBridge.MC_RENDER_STAGE_CUSTOM_SKY,
+                ShaderGbufferBridge.defaultRenderStageForGbufferStage(ShaderGbufferBridge.STAGE_GBUFFERS_SKYTEXTURED), "map SKYTEXTURED");
+        checkEq(ShaderGbufferBridge.MC_RENDER_STAGE_CLOUDS,
+                ShaderGbufferBridge.defaultRenderStageForGbufferStage(ShaderGbufferBridge.STAGE_GBUFFERS_CLOUDS), "map CLOUDS");
+        checkEq(ShaderGbufferBridge.MC_RENDER_STAGE_TERRAIN_SOLID,
+                ShaderGbufferBridge.defaultRenderStageForGbufferStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN), "map TERRAIN");
+        checkEq(ShaderGbufferBridge.MC_RENDER_STAGE_DESTROY,
+                ShaderGbufferBridge.defaultRenderStageForGbufferStage(ShaderGbufferBridge.STAGE_GBUFFERS_DAMAGEDBLOCK), "map DAMAGEDBLOCK");
+        checkEq(ShaderGbufferBridge.MC_RENDER_STAGE_BLOCK_ENTITIES,
+                ShaderGbufferBridge.defaultRenderStageForGbufferStage(ShaderGbufferBridge.STAGE_GBUFFERS_BLOCK), "map BLOCK");
+        checkEq(ShaderGbufferBridge.MC_RENDER_STAGE_BLOCK_ENTITIES,
+                ShaderGbufferBridge.defaultRenderStageForGbufferStage(ShaderGbufferBridge.STAGE_GBUFFERS_BEACONBEAM), "map BEACONBEAM");
+        checkEq(ShaderGbufferBridge.MC_RENDER_STAGE_ENTITIES,
+                ShaderGbufferBridge.defaultRenderStageForGbufferStage(ShaderGbufferBridge.STAGE_GBUFFERS_ITEM), "map ITEM");
+        checkEq(ShaderGbufferBridge.MC_RENDER_STAGE_ENTITIES,
+                ShaderGbufferBridge.defaultRenderStageForGbufferStage(ShaderGbufferBridge.STAGE_GBUFFERS_ENTITIES), "map ENTITIES");
+        checkEq(ShaderGbufferBridge.MC_RENDER_STAGE_ENTITIES,
+                ShaderGbufferBridge.defaultRenderStageForGbufferStage(ShaderGbufferBridge.STAGE_GBUFFERS_ARMOR_GLINT), "map ARMOR_GLINT");
+        checkEq(ShaderGbufferBridge.MC_RENDER_STAGE_RAIN_SNOW,
+                ShaderGbufferBridge.defaultRenderStageForGbufferStage(ShaderGbufferBridge.STAGE_GBUFFERS_WEATHER), "map WEATHER");
+        checkEq(ShaderGbufferBridge.MC_RENDER_STAGE_HAND_SOLID,
+                ShaderGbufferBridge.defaultRenderStageForGbufferStage(ShaderGbufferBridge.STAGE_GBUFFERS_HAND), "map HAND");
+        checkEq(ShaderGbufferBridge.MC_RENDER_STAGE_TERRAIN_TRANSLUCENT,
+                ShaderGbufferBridge.defaultRenderStageForGbufferStage(ShaderGbufferBridge.STAGE_GBUFFERS_WATER), "map WATER");
+        checkEq(ShaderGbufferBridge.MC_RENDER_STAGE_HAND_TRANSLUCENT,
+                ShaderGbufferBridge.defaultRenderStageForGbufferStage(ShaderGbufferBridge.STAGE_GBUFFERS_HAND_WATER), "map HAND_WATER");
+        checkEq(ShaderGbufferBridge.MC_RENDER_STAGE_PARTICLES,
+                ShaderGbufferBridge.defaultRenderStageForGbufferStage(ShaderGbufferBridge.STAGE_GBUFFERS_TEXTURED), "map TEXTURED");
+        checkEq(ShaderGbufferBridge.MC_RENDER_STAGE_PARTICLES,
+                ShaderGbufferBridge.defaultRenderStageForGbufferStage(ShaderGbufferBridge.STAGE_GBUFFERS_TEXTURED_LIT), "map TEXTURED_LIT");
+        checkEq(ShaderGbufferBridge.MC_RENDER_STAGE_NONE,
+                ShaderGbufferBridge.defaultRenderStageForGbufferStage(-1), "map -1");
+        checkEq(ShaderGbufferBridge.MC_RENDER_STAGE_NONE,
+                ShaderGbufferBridge.defaultRenderStageForGbufferStage(6), "map gap 6");
+        checkEq(ShaderGbufferBridge.MC_RENDER_STAGE_NONE,
+                ShaderGbufferBridge.defaultRenderStageForGbufferStage(99), "map 99");
+
+        // 3. Additional cutout alphaTestRef helper names stay 0.1f (and cutout_mipped 0.5f).
+        checkNear(0.1f, ShaderGbufferBridge.defaultAlphaTestRef("shadow_cutout"), 0.0f, "shadow_cutout alphaTestRef");
+        checkNear(0.1f, ShaderGbufferBridge.defaultAlphaTestRef("entity_smooth_cutout"), 0.0f, "entity_smooth_cutout");
+        checkNear(0.1f, ShaderGbufferBridge.defaultAlphaTestRef("armor_cutout_no_cull"), 0.0f, "armor_cutout_no_cull");
+        checkNear(0.1f, ShaderGbufferBridge.defaultAlphaTestRef("entity_alpha"), 0.0f, "entity_alpha");
+        checkNear(0.1f, ShaderGbufferBridge.defaultAlphaTestRef("entity_decal"), 0.0f, "entity_decal");
+
+        final int[] floatUploadCount = new int[1];
+        final int[] throwOnIntLoc = new int[] { -1 };
+        FakeExtendedGl gl = new FakeExtendedGl() {
+            @Override
+            public void uniform1i(int location, int value) {
+                if (location == throwOnIntLoc[0]) {
+                    throwOnIntLoc[0] = -1;
+                    throw new RuntimeException("boom uniform1i renderStage");
+                }
+                super.uniform1i(location, value);
+            }
+
+            @Override
+            public void uniform1f(int location, float value) {
+                floatUploadCount[0]++;
+                super.uniform1f(location, value);
+            }
+        };
+        gl.setUniformLocation(101, "renderStage", 41);
+        gl.setUniformLocation(101, "alphaTestRef", 42);
+        gl.setUniformLocation(102, "renderStage", 43);
+        gl.setUniformLocation(104, "renderStage", 44);
+        gl.setUniformLocation(104, "alphaTestRef", 45);
+        gl.setUniformLocation(104, "entityId", 46);
+        gl.setUniformLocation(50, "renderStage", 51);
+        gl.setUniformLocation(50, "alphaTestRef", 52);
+        // Program 109 intentionally omits renderStage; vanilla program 11 must never be touched.
+        gl.setUniformLocation(11, "renderStage", 99);
+
+        // 4. Eager mode: dirty-checked upload, live override, reset on endStage/beginFrame/endFrame, shadow pass.
+        ShaderGbufferBridge bridge = new ShaderGbufferBridge(gl);
+        bridge.setDrawScopedSwap(false);
+        bridge.setShadowFbo(30);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_SHADOW, 50);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC, 101);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_GBUFFERS_SKYTEXTURED, 102);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN, 104);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_GBUFFERS_CLOUDS, 109);
+        bridge.setStageDrawBuffers(ShaderGbufferBridge.STAGE_GBUFFERS_CLOUDS,
+                new int[] { ShaderGbufferBridge.GL_COLOR_ATTACHMENT0 });
+        bridge.setEnabled(true);
+
+        checkEq(-1, bridge.getRenderStageOverride(), "initial override -1");
+        checkEq(ShaderGbufferBridge.MC_RENDER_STAGE_NONE, bridge.getEffectiveRenderStage(), "initial effective NONE");
+        expectIllegalArg(() -> bridge.setRenderStageOverride(-2), "override -2 rejected");
+        expectIllegalArg(() -> bridge.setRenderStageOverride(24), "override 24 rejected");
+
+        // beginFrame clears any pre-frame override.
+        bridge.setRenderStageOverride(ShaderGbufferBridge.MC_RENDER_STAGE_STARS);
+        checkEq(ShaderGbufferBridge.MC_RENDER_STAGE_STARS, bridge.getRenderStageOverride(), "pre-frame override stored");
+        checkEq(0, gl.intUploadCount, "no GL upload before stage");
+        bridge.beginFrame();
+        checkEq(-1, bridge.getRenderStageOverride(), "beginFrame clears override");
+
+        // Enter SKYBASIC -> uploads MC_RENDER_STAGE_SKY (1).
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC);
+        int lookupsAfterSky = gl.uniformLookupCount;
+        checkEq(1, gl.intUploadCount, "SKYBASIC uploaded renderStage once");
+        checkEq(41, gl.lastIntLoc, "SKYBASIC renderStage loc");
+        checkEq(ShaderGbufferBridge.MC_RENDER_STAGE_SKY, gl.lastIntVal, "SKYBASIC default SKY");
+        checkEq(ShaderGbufferBridge.MC_RENDER_STAGE_SKY, bridge.getEffectiveRenderStage(), "effective SKY");
+
+        // Live overrides are dirty-checked with zero extra uniform lookups.
+        bridge.setRenderStageOverride(ShaderGbufferBridge.MC_RENDER_STAGE_STARS);
+        checkEq(2, gl.intUploadCount, "override STARS uploaded");
+        checkEq(ShaderGbufferBridge.MC_RENDER_STAGE_STARS, gl.lastIntVal, "STARS value 6");
+        bridge.setRenderStageOverride(ShaderGbufferBridge.MC_RENDER_STAGE_STARS);
+        checkEq(2, gl.intUploadCount, "duplicate STARS skipped");
+        bridge.setRenderStageOverride(ShaderGbufferBridge.MC_RENDER_STAGE_VOID);
+        checkEq(3, gl.intUploadCount, "override VOID uploaded");
+        checkEq(ShaderGbufferBridge.MC_RENDER_STAGE_VOID, gl.lastIntVal, "VOID value 7");
+        bridge.clearRenderStageOverride();
+        checkEq(-1, bridge.getRenderStageOverride(), "clearRenderStageOverride resets to -1");
+        checkEq(4, gl.intUploadCount, "clear restored SKY");
+        checkEq(ShaderGbufferBridge.MC_RENDER_STAGE_SKY, gl.lastIntVal, "restored SKY value 1");
+        bridge.clearRenderStageOverride();
+        checkEq(4, gl.intUploadCount, "duplicate clear skipped");
+        checkEq(lookupsAfterSky, gl.uniformLookupCount, "0 extra lookups during live overrides");
+
+        // Exception during uniform1i does not poison cachedLastRenderStage.
+        throwOnIntLoc[0] = 41;
+        boolean threwRs = false;
+        try {
+            bridge.setRenderStageOverride(ShaderGbufferBridge.MC_RENDER_STAGE_SUNSET);
+        } catch (RuntimeException expected) {
+            threwRs = true;
+        }
+        check(threwRs, "uniform1i exception propagated");
+        bridge.clearRenderStageOverride(); // returns to SKY (1 == 1, no upload)
+        checkEq(4, gl.intUploadCount, "clear after failed SUNSET saw cached SKY");
+        bridge.setRenderStageOverride(ShaderGbufferBridge.MC_RENDER_STAGE_SUNSET);
+        checkEq(5, gl.intUploadCount, "retry SUNSET uploaded after failed write");
+        checkEq(ShaderGbufferBridge.MC_RENDER_STAGE_SUNSET, gl.lastIntVal, "SUNSET value 2");
+
+        // endStage resets override to -1; re-enter SKYBASIC uploads 1, then second re-enter skips redundant write.
+        bridge.endStage();
+        checkEq(-1, bridge.getRenderStageOverride(), "endStage resets override");
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC);
+        checkEq(6, gl.intUploadCount, "re-enter SKYBASIC after SUNSET uploads SKY");
+        checkEq(ShaderGbufferBridge.MC_RENDER_STAGE_SKY, gl.lastIntVal, "SKY value 1 after reset");
+        bridge.endStage();
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC);
+        checkEq(6, gl.intUploadCount, "re-enter SKYBASIC with unchanged SKY skipped");
+        bridge.endStage();
+
+        // Pre-stage override from STAGE_NONE is preserved on beginStage (e.g. SUN for SKYTEXTURED).
+        bridge.setRenderStageOverride(ShaderGbufferBridge.MC_RENDER_STAGE_SUN);
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_SKYTEXTURED);
+        checkEq(7, gl.intUploadCount, "pre-stage SUN uploaded");
+        checkEq(43, gl.lastIntLoc, "SKYTEXTURED loc 43");
+        checkEq(ShaderGbufferBridge.MC_RENDER_STAGE_SUN, gl.lastIntVal, "SUN value 4");
+
+        // Direct transition to a different stage resets stale override; rollback on drawBuffers error preserves it.
+        gl.throwOnDrawBuffers = true;
+        boolean threwDb = false;
+        try {
+            bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_CLOUDS);
+        } catch (RuntimeException expected) {
+            threwDb = true;
+        } finally {
+            gl.throwOnDrawBuffers = false;
+        }
+        check(threwDb, "drawBuffers exception propagated");
+        checkEq(ShaderGbufferBridge.MC_RENDER_STAGE_SUN, bridge.getRenderStageOverride(),
+                "rollback restored pre-transition override");
+        bridge.endStage();
+
+        // Shared fallback program (104 for TERRAIN and BLOCK): distinct renderStage uploaded on transition.
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+        checkEq(ShaderGbufferBridge.MC_RENDER_STAGE_TERRAIN_SOLID,
+                gl.intUploads.get(Integer.valueOf(44)).intValue(), "TERRAIN -> TERRAIN_SOLID");
+        checkNear(0.1f, gl.floatUploads.get(Integer.valueOf(45)).floatValue(), 0.0f, "TERRAIN default alphaTestRef 0.1");
+        bridge.setRenderStageOverride(ShaderGbufferBridge.MC_RENDER_STAGE_TERRAIN_CUTOUT);
+        checkEq(ShaderGbufferBridge.MC_RENDER_STAGE_TERRAIN_CUTOUT,
+                gl.intUploads.get(Integer.valueOf(44)).intValue(), "TERRAIN override CUTOUT");
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_BLOCK);
+        checkEq(-1, bridge.getRenderStageOverride(), "direct stage switch cleared override");
+        checkEq(ShaderGbufferBridge.MC_RENDER_STAGE_BLOCK_ENTITIES,
+                gl.intUploads.get(Integer.valueOf(44)).intValue(), "BLOCK fallback -> BLOCK_ENTITIES");
+        bridge.endStage();
+
+        // Program without renderStage (109) does not call uniform1i.
+        int intsBeforeClouds = gl.intUploadCount;
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_CLOUDS);
+        bridge.setRenderStageOverride(ShaderGbufferBridge.MC_RENDER_STAGE_WORLD_BORDER);
+        checkEq(intsBeforeClouds, gl.intUploadCount, "absent renderStage performs 0 uniform1i calls");
+        bridge.endStage();
+
+        // Unresolved stage (WATER has no program if cleared) never writes onto vanilla program 11.
+        ShaderGbufferBridge noProgBridge = new ShaderGbufferBridge(gl);
+        noProgBridge.setDrawScopedSwap(false);
+        noProgBridge.setEnabled(true);
+        gl.boundProgram = 11;
+        gl.intUploads.remove(Integer.valueOf(99));
+        checkEq(0, noProgBridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_BASIC), "unresolved BASIC -> 0");
+        noProgBridge.setRenderStageOverride(ShaderGbufferBridge.MC_RENDER_STAGE_OUTLINE);
+        check(!gl.intUploads.containsKey(Integer.valueOf(99)), "vanilla prog 11 never received renderStage");
+        noProgBridge.endStage();
+        checkEq(-1, noProgBridge.getRenderStageOverride(), "endStage cleared override on unresolved stage");
+
+        // Shadow pass: root NONE (0), sub-stage SHADOW_CUTOUT (10), override (9), live alphaTestRef, endStage restores NONE.
+        bridge.setRenderStageOverride(ShaderGbufferBridge.MC_RENDER_STAGE_STARS);
+        check(bridge.beginShadowPass(), "shadow pass entered");
+        checkEq(-1, bridge.getRenderStageOverride(), "beginShadowPass clears override");
+        checkEq(ShaderGbufferBridge.MC_RENDER_STAGE_NONE,
+                gl.intUploads.get(Integer.valueOf(51)).intValue(), "shadow root -> NONE");
+        bridge.beginStage(ShaderGbufferBridge.STAGE_SHADOW_CUTOUT);
+        checkEq(ShaderGbufferBridge.MC_RENDER_STAGE_TERRAIN_CUTOUT,
+                gl.intUploads.get(Integer.valueOf(51)).intValue(), "SHADOW_CUTOUT -> TERRAIN_CUTOUT");
+        bridge.setAlphaTestRef(0.5f);
+        checkNear(0.5f, gl.floatUploads.get(Integer.valueOf(52)).floatValue(), 0.0f, "shadow live alphaTestRef 0.5");
+        bridge.setAlphaTestRef(0.1f);
+        bridge.setRenderStageOverride(ShaderGbufferBridge.MC_RENDER_STAGE_TERRAIN_CUTOUT_MIPPED);
+        checkEq(ShaderGbufferBridge.MC_RENDER_STAGE_TERRAIN_CUTOUT_MIPPED,
+                gl.intUploads.get(Integer.valueOf(51)).intValue(), "shadow override CUTOUT_MIPPED");
+        bridge.endStage();
+        checkEq(-1, bridge.getRenderStageOverride(), "shadow sub-stage endStage clears override");
+        checkEq(ShaderGbufferBridge.MC_RENDER_STAGE_NONE,
+                gl.intUploads.get(Integer.valueOf(51)).intValue(), "shadow endStage restored NONE on root");
+        bridge.setRenderStageOverride(ShaderGbufferBridge.MC_RENDER_STAGE_ENTITIES);
+        bridge.endShadowPass();
+        checkEq(-1, bridge.getRenderStageOverride(), "endShadowPass clears override");
+
+        // endFrame clears override; next beginFrame resets per-frame cache so SKY uploads again.
+        bridge.setRenderStageOverride(ShaderGbufferBridge.MC_RENDER_STAGE_DEBUG);
+        bridge.endFrame();
+        checkEq(-1, bridge.getRenderStageOverride(), "endFrame clears override");
+        int intsBeforeFrame2 = gl.intUploadCount;
+        bridge.beginFrame();
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC);
+        checkEq(intsBeforeFrame2 + 1, gl.intUploadCount, "fresh frame re-uploads SKY");
+        bridge.endStage();
+        bridge.invalidateUniformLocationCache();
+        int intsBeforeRequery = gl.intUploadCount;
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC);
+        checkEq(intsBeforeRequery + 1, gl.intUploadCount, "invalidate cache re-uploads SKY");
+        bridge.endStage();
+        bridge.endFrame();
+
+        // 5. Draw-scoped mode: deferred upload until onBeforeDraw, independent dirty bit, zero redundant writes.
+        bridge.setDrawScopedSwap(true);
+        gl.boundProgram = 11;
+        gl.intUploads.clear();
+        gl.floatUploads.clear();
+        bridge.beginFrame();
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC);
+        bridge.interceptUseProgram(11);
+        bridge.setRenderStageOverride(ShaderGbufferBridge.MC_RENDER_STAGE_MOON);
+        check(!gl.intUploads.containsKey(Integer.valueOf(41)), "draw-scoped defers renderStage while V bound");
+
+        int lookupsBeforeDraw1 = gl.uniformLookupCount;
+        bridge.onBeforeDraw();
+        checkEq(ShaderGbufferBridge.MC_RENDER_STAGE_MOON,
+                gl.intUploads.get(Integer.valueOf(41)).intValue(), "draw 1 uploaded MOON");
+        bridge.onAfterDraw();
+
+        // Draw 2: unchanged -> 0 int uploads, 0 lookups.
+        int lookupsAfterDraw1 = gl.uniformLookupCount;
+        int intsAfterDraw1 = gl.intUploadCount;
+        int floatsAfterDraw1 = floatUploadCount[0];
+        bridge.onBeforeDraw();
+        checkEq(lookupsAfterDraw1, gl.uniformLookupCount, "draw 2 zero lookups");
+        checkEq(intsAfterDraw1, gl.intUploadCount, "draw 2 skipped unchanged renderStage");
+        checkEq(floatsAfterDraw1, floatUploadCount[0], "draw 2 skipped unchanged alphaTestRef");
+        bridge.onAfterDraw();
+        check(lookupsAfterDraw1 >= lookupsBeforeDraw1, "lookups monotonic");
+
+        // Draw 3: only renderStage changes -> alphaTestRef and mat4 untouched.
+        int mat4BeforeDraw3 = gl.mat4UploadCount;
+        bridge.setRenderStageOverride(ShaderGbufferBridge.MC_RENDER_STAGE_STARS);
+        bridge.onBeforeDraw();
+        checkEq(intsAfterDraw1 + 1, gl.intUploadCount, "draw 3 uploaded STARS only");
+        checkEq(ShaderGbufferBridge.MC_RENDER_STAGE_STARS,
+                gl.intUploads.get(Integer.valueOf(41)).intValue(), "draw 3 STARS value");
+        checkEq(floatsAfterDraw1, floatUploadCount[0], "draw 3 did not re-upload alphaTestRef");
+        checkEq(mat4BeforeDraw3, gl.mat4UploadCount, "draw 3 did not re-upload mat4");
+        bridge.onAfterDraw();
+
+        // Draw 4: only setStageAlphaTestRef changes -> renderStage untouched, alphaTestRef uploaded.
+        int intsAfterDraw3 = gl.intUploadCount;
+        bridge.setStageAlphaTestRef(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC, 0.5f);
+        bridge.onBeforeDraw();
+        checkEq(intsAfterDraw3, gl.intUploadCount, "draw 4 did not re-upload renderStage on alphaTestRef change");
+        checkNear(0.5f, gl.floatUploads.get(Integer.valueOf(42)).floatValue(), 0.0f, "draw 4 uploaded stage alphaTestRef");
+        bridge.onAfterDraw();
+        bridge.setStageAlphaTestRef(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC, Float.NaN);
+
+        // Draw 5: toggle override away and back to STARS before draw -> 0 int uploads.
+        bridge.setRenderStageOverride(ShaderGbufferBridge.MC_RENDER_STAGE_VOID);
+        bridge.setRenderStageOverride(ShaderGbufferBridge.MC_RENDER_STAGE_STARS);
+        bridge.onBeforeDraw();
+        checkEq(intsAfterDraw3, gl.intUploadCount, "draw 5 skipped net-unchanged renderStage");
+        bridge.onAfterDraw();
+
+        bridge.endStage();
+        checkEq(-1, bridge.getRenderStageOverride(), "draw-scoped endStage reset override");
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC);
+        bridge.interceptUseProgram(11);
+        bridge.onBeforeDraw();
+        checkEq(ShaderGbufferBridge.MC_RENDER_STAGE_SKY,
+                gl.intUploads.get(Integer.valueOf(41)).intValue(), "next stage uploaded SKY after reset");
+        bridge.onAfterDraw();
+        bridge.endStage();
+        bridge.endFrame();
+
+        // 6. MarrowBridge.onRenderStage trampoline routes through BridgeHook and handles detach/errors safely.
+        MarrowBridge.GbufferListener prevListener = MarrowBridge.gbufferListener;
+        boolean prevDrawSwapped = MarrowBridge.gbufferDrawSwapped;
+        boolean prevIntercept = MarrowBridge.gbufferInterceptActive;
+        long prevErrors = MarrowBridge.errorCount();
+        try {
+            MarrowBridge.setGbufferListener(null);
+            MarrowBridge.onRenderStage(ShaderGbufferBridge.MC_RENDER_STAGE_SUN); // no-op without listener
+            checkEq(-1, bridge.getRenderStageOverride(), "no-op without listener");
+
+            MarrowBridge.setGbufferListener(new MarrowBridge.GbufferListener() {});
+            bridge.beginFrame();
+            // Pre-stage trampoline call while BridgeHook is attached.
+            MarrowBridge.onRenderStage(ShaderGbufferBridge.MC_RENDER_STAGE_SUN);
+            checkEq(ShaderGbufferBridge.MC_RENDER_STAGE_SUN, bridge.getRenderStageOverride(),
+                    "trampoline set pre-stage override");
+            MarrowBridge.onRenderStage(-1);
+            checkEq(-1, bridge.getRenderStageOverride(), "trampoline -1 cleared override");
+            // In-stage trampoline call.
+            bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC);
+            bridge.interceptUseProgram(11);
+            MarrowBridge.onRenderStage(ShaderGbufferBridge.MC_RENDER_STAGE_VOID);
+            bridge.onBeforeDraw();
+            checkEq(ShaderGbufferBridge.MC_RENDER_STAGE_VOID,
+                    gl.intUploads.get(Integer.valueOf(41)).intValue(), "trampoline uploaded VOID on draw");
+            bridge.onAfterDraw();
+            // Out-of-range value reports error instead of throwing.
+            MarrowBridge.onRenderStage(99);
+            check(MarrowBridge.errorCount() > prevErrors, "out-of-range trampoline reported error");
+            checkEq(ShaderGbufferBridge.MC_RENDER_STAGE_VOID, bridge.getRenderStageOverride(),
+                    "out-of-range trampoline left override intact");
+            // Ignored while listener detach is pending.
+            MarrowBridge.setGbufferDrawSwapped(true);
+            MarrowBridge.setGbufferListener(null);
+            check(MarrowBridge.isGbufferDrawDetachPending(), "detach pending");
+            MarrowBridge.onRenderStage(ShaderGbufferBridge.MC_RENDER_STAGE_STARS);
+            checkEq(ShaderGbufferBridge.MC_RENDER_STAGE_VOID, bridge.getRenderStageOverride(),
+                    "trampoline ignored while detach pending");
+            MarrowBridge.setGbufferDrawSwapped(false);
+            bridge.endStage();
+            bridge.endFrame();
+        } finally {
+            MarrowBridge.setGbufferDrawSwapped(false);
+            MarrowBridge.setGbufferFboLockActive(false);
+            MarrowBridge.gbufferInterceptActive = prevIntercept;
+            MarrowBridge.setGbufferListener(prevListener);
+            MarrowBridge.setGbufferDrawSwapped(prevDrawSwapped);
+            MarrowBridge.resetErrorsForTest();
+        }
     }
 
     private static class FakeExtendedGl extends FakeGl {

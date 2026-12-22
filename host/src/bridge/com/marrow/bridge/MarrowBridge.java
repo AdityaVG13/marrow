@@ -63,6 +63,8 @@ public final class MarrowBridge {
     private static volatile boolean gbufferDrawDetachPending = false;
     private static GbufferListener gbufferPendingDrawListener;
     private static GbufferListener gbufferDeferredDrawOwner;
+    private static GbufferListener gbufferActiveDrawOwner;
+    private static GbufferListener gbufferActiveRenderLevelOwner;
     private static int gbufferDrawEnterDepth;
     private static int gbufferRenderLevelEnterDepth;
     /** Right-anchored HUD exclusion edge in logical GUI pixels ({@code <= 0} disables tooltip clamping). */
@@ -353,6 +355,9 @@ public final class MarrowBridge {
 
         /** Invalidates cached vanilla/pack uniform locations after a resource reload. */
         default void onInvalidateUniformCache() {}
+
+        /** Sets or clears ({@code -1}) the active {@code MC_RENDER_STAGE_*} override. */
+        default void onRenderStage(int mcRenderStage) {}
     }
 
     private MarrowBridge() {}
@@ -386,6 +391,16 @@ public final class MarrowBridge {
             || gbufferRenderLevelEnterDepth > 0;
     }
 
+    private static GbufferListener activeGbufferCleanupOwnerLocked() {
+        if (gbufferActiveDrawOwner != null) {
+            return gbufferActiveDrawOwner;
+        }
+        if (gbufferActiveRenderLevelOwner != null) {
+            return gbufferActiveRenderLevelOwner;
+        }
+        return gbufferDrawListener != null ? gbufferDrawListener : gbufferListener;
+    }
+
     private static void finishPendingGbufferDetachLocked(GbufferListener expected) {
         if (!gbufferDrawDetachPending || isGbufferCleanupPendingLocked()) {
             return;
@@ -396,6 +411,8 @@ public final class MarrowBridge {
         gbufferDrawListener = gbufferPendingDrawListener;
         gbufferPendingDrawListener = null;
         gbufferDeferredDrawOwner = null;
+        gbufferActiveDrawOwner = null;
+        gbufferActiveRenderLevelOwner = null;
         gbufferDrawDetachPending = false;
     }
 
@@ -415,6 +432,9 @@ public final class MarrowBridge {
         }
         synchronized (GBUFFER_LISTENER_LOCK) {
             gbufferDrawSwapped = false;
+            if (gbufferDrawEnterDepth == 0) {
+                gbufferActiveDrawOwner = null;
+            }
             if (gbufferDrawDetachPending) {
                 finishPendingGbufferDetachLocked(null);
             }
@@ -432,6 +452,9 @@ public final class MarrowBridge {
         }
         synchronized (GBUFFER_LISTENER_LOCK) {
             gbufferFboLockActive = false;
+            if (gbufferRenderLevelEnterDepth == 0) {
+                gbufferActiveRenderLevelOwner = null;
+            }
             if (gbufferDrawDetachPending) {
                 finishPendingGbufferDetachLocked(null);
             }
@@ -446,8 +469,13 @@ public final class MarrowBridge {
                 GbufferListener prevMain = gbufferListener;
                 gbufferListener = null;
                 if (isGbufferCleanupPendingLocked()) {
-                    if (gbufferDrawListener == null && prevMain != null) {
-                        gbufferDrawListener = prevMain;
+                    if (gbufferDrawListener == null) {
+                        GbufferListener pinned = gbufferActiveDrawOwner != null
+                            ? gbufferActiveDrawOwner
+                            : (gbufferActiveRenderLevelOwner != null ? gbufferActiveRenderLevelOwner : prevMain);
+                        if (pinned != null) {
+                            gbufferDrawListener = pinned;
+                        }
                     }
                     if (gbufferDrawListener != null) {
                         if (!gbufferDrawDetachPending && prevMain != null) {
@@ -460,19 +488,36 @@ public final class MarrowBridge {
                     } else {
                         gbufferDrawSwapped = false;
                         gbufferFboLockActive = false;
+                        gbufferActiveDrawOwner = null;
+                        gbufferActiveRenderLevelOwner = null;
                         gbufferPendingDrawListener = null;
                         gbufferDeferredDrawOwner = null;
                         gbufferDrawDetachPending = false;
                     }
                 } else {
                     gbufferDrawListener = null;
+                    gbufferActiveDrawOwner = null;
+                    gbufferActiveRenderLevelOwner = null;
                     gbufferPendingDrawListener = null;
                     gbufferDeferredDrawOwner = null;
                     gbufferDrawDetachPending = false;
                 }
                 return;
             }
+            GbufferListener prevMain = gbufferListener;
             gbufferListener = listener;
+            if (isGbufferCleanupPendingLocked() && gbufferDrawListener == null && prevMain != null && prevMain != listener) {
+                GbufferListener active = gbufferActiveDrawOwner != null
+                    ? gbufferActiveDrawOwner
+                    : (gbufferActiveRenderLevelOwner != null ? gbufferActiveRenderLevelOwner : prevMain);
+                if (active != null && active != listener) {
+                    gbufferDrawListener = active;
+                    gbufferPendingDrawListener = null;
+                    gbufferDeferredDrawOwner = null;
+                    gbufferDrawDetachPending = true;
+                    return;
+                }
+            }
             if (gbufferDrawDetachPending) {
                 if (!isGbufferCleanupPendingLocked()) {
                     if (gbufferDeferredDrawOwner == listener
@@ -504,26 +549,41 @@ public final class MarrowBridge {
                         gbufferDrawDetachPending = true;
                         gbufferPendingDrawListener = null;
                         gbufferDeferredDrawOwner = null;
+                    } else if (activeGbufferCleanupOwnerLocked() != null) {
+                        gbufferPendingDrawListener = null;
                     } else {
                         gbufferDrawSwapped = false;
                         gbufferFboLockActive = false;
+                        gbufferActiveDrawOwner = null;
+                        gbufferActiveRenderLevelOwner = null;
                         gbufferPendingDrawListener = null;
                         gbufferDeferredDrawOwner = null;
                         gbufferDrawDetachPending = false;
                     }
                 } else {
                     gbufferDrawListener = null;
+                    gbufferActiveDrawOwner = null;
+                    gbufferActiveRenderLevelOwner = null;
                     gbufferPendingDrawListener = null;
                     gbufferDeferredDrawOwner = null;
                     gbufferDrawDetachPending = false;
                 }
                 return;
             }
-            if (isGbufferCleanupPendingLocked() && gbufferDrawListener != null && gbufferDrawListener != listener) {
-                gbufferDrawDetachPending = true;
-                gbufferPendingDrawListener = listener;
-                gbufferDeferredDrawOwner = null;
-                return;
+            if (isGbufferCleanupPendingLocked()) {
+                GbufferListener active = activeGbufferCleanupOwnerLocked();
+                if (active != null && active != listener) {
+                    if (gbufferDrawListener == null) {
+                        gbufferDrawListener = active;
+                    }
+                    gbufferDrawDetachPending = true;
+                    gbufferPendingDrawListener = listener;
+                    gbufferDeferredDrawOwner = null;
+                    return;
+                }
+            } else {
+                gbufferActiveDrawOwner = null;
+                gbufferActiveRenderLevelOwner = null;
             }
             gbufferDrawListener = listener;
             gbufferPendingDrawListener = null;
@@ -547,6 +607,8 @@ public final class MarrowBridge {
                     gbufferDeferredDrawOwner = null;
                 } else {
                     gbufferDrawListener = null;
+                    gbufferActiveDrawOwner = null;
+                    gbufferActiveRenderLevelOwner = null;
                     gbufferPendingDrawListener = null;
                     gbufferDeferredDrawOwner = null;
                     gbufferDrawDetachPending = false;
@@ -788,6 +850,9 @@ public final class MarrowBridge {
             if (l == null) {
                 return;
             }
+            if (gbufferRenderLevelEnterDepth == 0 && !gbufferFboLockActive) {
+                gbufferActiveRenderLevelOwner = l;
+            }
             gbufferRenderLevelEnterDepth++;
         }
         try {
@@ -800,6 +865,9 @@ public final class MarrowBridge {
         } finally {
             synchronized (GBUFFER_LISTENER_LOCK) {
                 gbufferRenderLevelEnterDepth--;
+                if (gbufferRenderLevelEnterDepth == 0 && !gbufferFboLockActive) {
+                    gbufferActiveRenderLevelOwner = null;
+                }
                 if (gbufferDrawDetachPending) {
                     finishPendingGbufferDetachLocked(l);
                 }
@@ -819,10 +887,15 @@ public final class MarrowBridge {
         final GbufferListener l;
         synchronized (GBUFFER_LISTENER_LOCK) {
             if (gbufferDrawDetachPending && !gbufferFboLockActive) {
+                if (gbufferRenderLevelEnterDepth == 0) {
+                    gbufferActiveRenderLevelOwner = null;
+                }
                 finishPendingGbufferDetachLocked(null);
                 return;
             }
-            l = gbufferDrawListener != null ? gbufferDrawListener : gbufferListener;
+            l = gbufferActiveRenderLevelOwner != null
+                ? gbufferActiveRenderLevelOwner
+                : (gbufferDrawListener != null ? gbufferDrawListener : gbufferListener);
             if (l == null) {
                 gbufferFboLockActive = false;
                 if (gbufferDrawDetachPending) {
@@ -841,6 +914,9 @@ public final class MarrowBridge {
         } finally {
             synchronized (GBUFFER_LISTENER_LOCK) {
                 gbufferFboLockActive = false;
+                if (gbufferRenderLevelEnterDepth == 0) {
+                    gbufferActiveRenderLevelOwner = null;
+                }
                 if (gbufferDrawDetachPending) {
                     finishPendingGbufferDetachLocked(l);
                 }
@@ -891,6 +967,9 @@ public final class MarrowBridge {
             if (l == null) {
                 return;
             }
+            if (gbufferDrawEnterDepth == 0 && !gbufferDrawSwapped) {
+                gbufferActiveDrawOwner = l;
+            }
             gbufferDrawEnterDepth++;
         }
         try {
@@ -903,6 +982,9 @@ public final class MarrowBridge {
         } finally {
             synchronized (GBUFFER_LISTENER_LOCK) {
                 gbufferDrawEnterDepth--;
+                if (gbufferDrawEnterDepth == 0 && !gbufferDrawSwapped) {
+                    gbufferActiveDrawOwner = null;
+                }
                 if (gbufferDrawDetachPending) {
                     finishPendingGbufferDetachLocked(l);
                 }
@@ -925,9 +1007,14 @@ public final class MarrowBridge {
         final GbufferListener l;
         synchronized (GBUFFER_LISTENER_LOCK) {
             if (!gbufferDrawSwapped) {
+                if (gbufferDrawEnterDepth == 0) {
+                    gbufferActiveDrawOwner = null;
+                }
                 return;
             }
-            l = gbufferDrawListener != null ? gbufferDrawListener : gbufferListener;
+            l = gbufferActiveDrawOwner != null
+                ? gbufferActiveDrawOwner
+                : (gbufferDrawListener != null ? gbufferDrawListener : gbufferListener);
             if (l == null) {
                 gbufferDrawSwapped = false;
                 if (gbufferDrawDetachPending) {
@@ -946,6 +1033,9 @@ public final class MarrowBridge {
         } finally {
             synchronized (GBUFFER_LISTENER_LOCK) {
                 gbufferDrawSwapped = false;
+                if (gbufferDrawEnterDepth == 0) {
+                    gbufferActiveDrawOwner = null;
+                }
                 if (gbufferDrawDetachPending) {
                     finishPendingGbufferDetachLocked(l);
                 }
@@ -1100,6 +1190,32 @@ public final class MarrowBridge {
             l.onGbufferRenderType(renderTypeOrName, enter);
         } catch (Throwable t) {
             reportError("onGbufferRenderType", t);
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+        }
+    }
+
+    /**
+     * Bootstrap trampoline to set or clear ({@code -1}) the active
+     * {@code MC_RENDER_STAGE_*} override for sub-draws within a shader stage.
+     * Exits immediately when listener detach is pending or no listener is attached.
+     */
+    public static void onRenderStage(int mcRenderStage) {
+        if (gbufferDrawDetachPending) {
+            return;
+        }
+        GbufferListener l = gbufferDrawListener;
+        if (l == null) {
+            l = gbufferListener;
+        }
+        if (l == null) {
+            return;
+        }
+        try {
+            l.onRenderStage(mcRenderStage);
+        } catch (Throwable t) {
+            reportError("onRenderStage", t);
             if (t instanceof VirtualMachineError) {
                 throw (VirtualMachineError) t;
             }
