@@ -100,9 +100,25 @@ priv const MSN_SF_VALID_MASK: u8 = 0x7Fu8
 priv const MSN_S2C_FLAGS_MASK: u8 = 0x7Fu8
 
 priv const MSN_TX_NODE_NONE: u32 = 0xFFFF_FFFFu32
+priv const MSN_TX_NODE_DEAD: u32 = 0xFFFF_FFFEu32
 priv const MSN_TX_HEADER_BYTES: u64 = 16u64
 priv const MSN_TX_CHUNK_REC_BYTES: u64 = 12u64
 priv const MSN_TX_NODE_REC_BYTES: u64 = 36u64
+
+priv const MSN_INV_WIRE_OVERHEAD: u64 = 40u64
+priv const MSN_INV_SLOT_BYTES_EST: u64 = 24u64
+priv const MSN_COMP_REC_SOLAR_BYTES: u64 = 128u64
+priv const MSN_COMP_REC_LASER_BYTES: u64 = 128u64
+priv const MSN_COMP_REC_LAMP_BYTES: u64 = 160u64
+priv const MSN_COMP_REC_TRACTOR_BYTES: u64 = 128u64
+priv const MSN_COMP_REC_HEATER_BYTES: u64 = 192u64
+priv const MSN_COMP_REC_PUMP_BYTES: u64 = 192u64
+priv const MSN_COMP_REC_BIN_BYTES: u64 = 96u64
+priv const MSN_COMP_REC_PERSONAL_BYTES: u64 = 128u64
+priv const MSN_COMP_REC_AUX_BYTES: u64 = 416u64
+priv const MSN_COMP_REC_UTIL_BYTES: u64 = 128u64
+priv const MSN_COMP_REC_MINER_INV_BYTES: u64 = 96u64
+priv const MSN_COMP_REC_MINER_KEY_BYTES: u64 = 16u64
 
 priv const MSN_C2S_HEADER_BYTES: u64 = 8u64
 priv const MSN_OP_SET_FISSION_BURN: u8 = 1u8
@@ -661,6 +677,167 @@ priv fn msn_charge_blob_budget(raw: [u8], per_blob_cap: u32, mut budget: u64) ->
     .Ok(allowed.to_u32())
 }
 
+priv fn msn_charge_bytes(n: u64, mut budget: u64) -> Result<(), str> {
+    if n > budget {
+        return .Err("blob too large")
+    }
+    budget -= n
+    .Ok(())
+}
+
+priv fn msn_try_charge_blob(raw: [u8], per_blob_cap: u32, mut budget: u64, mut wire_floor: u64) -> bool {
+    match msn_charge_blob_budget(raw, per_blob_cap, mut budget) {
+        .Ok { .. } => {},
+        .Err { .. } => return false,
+    }
+    if raw.len() > budget || wire_floor > budget - raw.len() {
+        return false
+    }
+    wire_floor += raw.len()
+    true
+}
+
+priv fn msn_try_charge_wire(n: u64, budget: u64, mut wire_floor: u64) -> bool {
+    if n > budget || wire_floor > budget - n {
+        return false
+    }
+    wire_floor += n
+    true
+}
+
+priv fn msn_try_charge_comp_pool(count: u64, per_entry: u64, mut budget: u64, wire_floor: u64) -> bool {
+    if count > MEK_SAVE_MAX_LIST_LEN.to_u64() {
+        return false
+    }
+    let cost: u64 = count * per_entry
+    if cost > budget || wire_floor > budget - cost {
+        return false
+    }
+    budget -= cost
+    true
+}
+
+priv fn msn_clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+priv fn msn_clamp_i64_to_i32(v: i64, lo: i32, hi: i32) -> i32 {
+    let lo64: i64 = lo.to_i64()
+    let hi64: i64 = hi.to_i64()
+    if v < lo64 {
+        lo
+    } else if v > hi64 {
+        hi
+    } else {
+        v.to_i32()
+    }
+}
+
+priv fn msn_norm_tank(key: u64, mb: i64, cap: i64) -> (u64, i64) {
+    if key == 0u64 || cap <= 0i64 {
+        return (0u64, 0i64)
+    }
+    let clamped: i64 = msn_clamp_i64(mb, 0i64, cap)
+    if clamped == 0i64 {
+        (0u64, 0i64)
+    } else {
+        (key, clamped)
+    }
+}
+
+priv fn msn_mark_top_tag(tag: u16, mut lo: u64, mut hi: u64) -> bool {
+    let tu: u64 = tag.to_u64()
+    if tu < 64u64 {
+        let bit: u64 = 1u64 << tu
+        if (lo & bit) != 0u64 {
+            return false
+        }
+        lo = lo | bit
+        true
+    } else if tu < 128u64 {
+        let bit: u64 = 1u64 << (tu - 64u64)
+        if (hi & bit) != 0u64 {
+            return false
+        }
+        hi = hi | bit
+        true
+    } else {
+        true
+    }
+}
+
+priv fn msn_mark_field_tag(tag: u16, max_tag: u16, mut seen: u64) -> bool {
+    if tag == 0u16 || tag > max_tag || tag >= 64u16 {
+        return true
+    }
+    let bit: u64 = 1u64 << tag.to_u64()
+    if (seen & bit) != 0u64 {
+        return false
+    }
+    seen = seen | bit
+    true
+}
+
+priv fn msn_decode_fixed_inv(ib: [u8], expected_slots: u64) -> Option<resource.Inventory> {
+    let expected_bytes: u64 = MSN_INV_WIRE_OVERHEAD + expected_slots * MSN_INV_SLOT_BYTES_EST
+    if ib.len() != expected_bytes {
+        return .None
+    }
+    if std.bytes.load_u32_le(ib, 8u64).to_u64() != expected_slots {
+        return .None
+    }
+    let .Some(inv) = resource.Inventory.deserialize_bin(ib) else {
+        return .None
+    }
+    if inv.keys.len() != expected_slots {
+        return .None
+    }
+    .Some(move inv)
+}
+
+priv fn msn_laser_amp_mode_to_u8(m: LaserAmplifierMode) -> u8 {
+    match m {
+        .Disabled => 0u8,
+        .Energy => 1u8,
+        .RedstoneHigh => 2u8,
+    }
+}
+
+priv fn msn_laser_amp_mode_from_u8(v: u8) -> LaserAmplifierMode {
+    if v == 1u8 {
+        .Energy
+    } else if v == 2u8 {
+        .RedstoneHigh
+    } else {
+        .Disabled
+    }
+}
+
+priv fn msn_encode_upgrades_7(u: UpgradeCounts) -> [u8; 7] {
+    [u.speed, u.energy, u.gas, u.filter, u.muffling, u.anchor, u.stone_gen]
+}
+
+priv fn msn_decode_upgrades_7(raw: [u8]) -> Option<UpgradeCounts> {
+    if raw.len() != 7u64 {
+        return .None
+    }
+    .Some(UpgradeCounts.clamped(UpgradeCounts {
+        speed: raw[0u64],
+        energy: raw[1u64],
+        gas: raw[2u64],
+        filter: raw[3u64],
+        muffling: raw[4u64],
+        anchor: raw[5u64],
+        stone_gen: raw[6u64],
+    }))
+}
+
 priv fn msn_uuid_key(hi: u64, lo: u64) -> world_pool.DimPos {
     world_pool.DimPos.new(
         (hi & 0xFFFF_FFFFu64).to_u32().to_i32(),
@@ -753,6 +930,7 @@ priv fn msn_is_known_top_tag(tag: u16) -> bool {
         || (tag >= 10u16 && tag <= 22u16)
         || (tag >= 30u16 && tag <= 36u16)
         || (tag >= 40u16 && tag <= 54u16)
+        || (tag >= 60u16 && tag <= 71u16)
 }
 
 priv fn msn_all_le_6(a: [u8; 6], max_v: u8) -> bool {
@@ -884,7 +1062,7 @@ priv fn msn_distribute_proportional(
     }
 }
 
-priv fn msn_encode_transmitters_ro(grid: TransmitterGrid) -> Vec<u8> {
+priv fn msn_encode_transmitters_ro(grid: TransmitterGrid) -> (Vec<u8>, Vec<u32>, bool) {
     let slots: u64 = grid.gm.node_alive.len()
     let comp_count: u64 = grid.clusters.len()
     let comp_id_len: u64 = grid.gm.csr.comp_id.len()
@@ -972,9 +1150,13 @@ priv fn msn_encode_transmitters_ro(grid: TransmitterGrid) -> Vec<u8> {
         ui += 1u64
     }
 
+    let tx_map: Vec<u32> = Vec.filled<u32>(slots, MSN_TX_NODE_NONE)
+    let saved_idx: u32 = 0u32
     let ni: u64 = 0u64
     while ni < slots {
         if grid.gm.node_alive[ni] != 0u8 {
+            tx_map[ni] = saved_idx
+            saved_idx += 1u32
             buf.push_u32_le(grid.gm.node_dim[ni].to_u32())
             buf.push_u64_le(grid.gm.node_pos[ni])
             buf.push_byte(grid.node_kind[ni])
@@ -989,7 +1171,54 @@ priv fn msn_encode_transmitters_ro(grid: TransmitterGrid) -> Vec<u8> {
         ni += 1u64
     }
 
-    save.encode_blob(TX_SCHEMA_HASH, TX_SCHEMA_VERSION, buf.view_of(), false)
+    let compacted: bool = saved_idx.to_u64() < slots
+    (save.encode_blob(TX_SCHEMA_HASH, TX_SCHEMA_VERSION, buf.view_of(), false), move tx_map, compacted)
+}
+
+priv fn msn_remap_tx_node_for_transit(node: u32, tx_map: [u32]) -> u32 {
+    if node == TRANSIT_NODE_NONE {
+        return MSN_TX_NODE_DEAD
+    }
+    let nu: u64 = node.to_u64()
+    if nu < tx_map.len() {
+        let mapped: u32 = tx_map[nu]
+        if mapped != MSN_TX_NODE_NONE { mapped } else { MSN_TX_NODE_DEAD }
+    } else {
+        MSN_TX_NODE_DEAD
+    }
+}
+
+priv fn msn_encode_transit_ring_remapped(ring: TransitRing, tx_map: [u32], compacted: bool) -> Vec<u8> {
+    if !compacted || ring.active_count == 0u32 {
+        return encode_transit_ring(ring)
+    }
+    let payload_len: u64 = TR_HEADER_BYTES + ring.active_count.to_u64() * TR_RECORD_BYTES
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(payload_len)
+    buf.push_u32_le(ring.capacity)
+    buf.push_u32_le(ring.active_count)
+    buf.push_u64_le(ring.next_id)
+    let i: u32 = 0u32
+    while i < ring.high_water {
+        let iu: u64 = i.to_u64()
+        if ring.active[iu] != 0u8 {
+            buf.push_u64_le(ring.ids[iu])
+            buf.push_u64_le(ring.key_bits[iu])
+            buf.push_u64_le(ring.amounts[iu].to_u64())
+            buf.push_u32_le(msn_remap_tx_node_for_transit(ring.cur_nodes[iu], tx_map))
+            buf.push_u32_le(msn_remap_tx_node_for_transit(ring.dst_nodes[iu], tx_map))
+            buf.push_u32_le(msn_remap_tx_node_for_transit(ring.origin_nodes[iu], tx_map))
+            buf.push_u32_le(ring.progress_q16[iu])
+            buf.push_u32_le(ring.speed_q16[iu])
+            buf.push_byte(ring.colors[iu])
+            buf.push_byte(ring.dst_faces[iu])
+            buf.push_byte(ring.origin_faces[iu])
+            buf.push_byte(if ring.returning[iu] != 0u8 { TR_FLAG_RETURNING } else { 0u8 })
+            buf.push_u32_le(0u32)
+        }
+        i += 1u32
+    }
+    let raw: Vec<u8> = std.bytes.Bytes.into_vec(move buf)
+    save.encode_blob(TRANSIT_SCHEMA_HASH, TRANSIT_SCHEMA_VERSION, raw.view_of(), true)
 }
 
 // ---------------------------------------------------------------------------
@@ -997,6 +1226,11 @@ priv fn msn_encode_transmitters_ro(grid: TransmitterGrid) -> Vec<u8> {
 // ---------------------------------------------------------------------------
 
 priv fn msn_encode_qio_array(mut out: std.bytes.Bytes, arr: QioDriveArray) {
+    let unlimited: u64 = std.u64.MAX
+    let _: bool = msn_encode_qio_array_checked(mut out, arr, mut unlimited)
+}
+
+priv fn msn_encode_qio_array_checked(mut out: std.bytes.Bytes, arr: QioDriveArray, mut budget: u64) -> bool {
     out.push_u32_le(arr.array_id)
     out.push_u32_le(arr.dim.to_u32())
     out.push_u32_le(arr.x.to_u32())
@@ -1033,9 +1267,14 @@ priv fn msn_encode_qio_array(mut out: std.bytes.Bytes, arr: QioDriveArray) {
     let di: u64 = 0u64
     while di < off_n {
         let disk_raw: Vec<u8> = qio_encode_drive(arr.offline_disks[di])
+        match msn_charge_blob_budget(disk_raw.view_of(), MSN_SAVE_DISK_MAX_BYTES, mut budget) {
+            .Ok { .. } => {},
+            .Err { .. } => return false,
+        }
         msn_push_blob(mut out, disk_raw.view_of())
         di += 1u64
     }
+    true
 }
 
 priv fn msn_decode_qio_array(buf: [u8], mut pos: u64, mut budget: u64) -> Result<QioDriveArray, str> {
@@ -1294,10 +1533,10 @@ pub fn encode_mek_mod_save(st: MekModState) -> Vec<u8> {
     let mach_blob: Vec<u8> = encode_machine_pool_blob(st.machines, false)
     msn_push_blob(mut out, mach_blob.view_of())
 
-    let tx_blob: Vec<u8> = msn_encode_transmitters_ro(st.transmitters)
+    let (tx_blob, tx_map, tx_compacted): (Vec<u8>, Vec<u32>, bool) = msn_encode_transmitters_ro(st.transmitters)
     msn_push_blob(mut out, tx_blob.view_of())
 
-    let tr_blob: Vec<u8> = encode_transit_ring(st.transit)
+    let tr_blob: Vec<u8> = msn_encode_transit_ring_remapped(st.transit, tx_map.view_of(), tx_compacted)
     msn_push_blob(mut out, tr_blob.view_of())
 
     let mb_blob: Vec<u8> = encode_all_multiblocks(st.multiblocks, false)
@@ -2475,6 +2714,18 @@ priv const MSN_TLV_PLAYER_SUIT: u16 = 51u16
 priv const MSN_TLV_PLAYER_TOOL: u16 = 52u16
 priv const MSN_TLV_PLAYER_CONFIGURATOR: u16 = 53u16
 priv const MSN_TLV_PLAYER_DROPPER: u16 = 54u16
+priv const MSN_TLV_ADVANCED_SOLARS: u16 = 60u16
+priv const MSN_TLV_LASERS: u16 = 61u16
+priv const MSN_TLV_LASER_AMPLIFIERS: u16 = 62u16
+priv const MSN_TLV_LASER_TRACTOR_BEAMS: u16 = 63u16
+priv const MSN_TLV_HEATERS: u16 = 64u16
+priv const MSN_TLV_PUMPS: u16 = 65u16
+priv const MSN_TLV_BINS: u16 = 66u16
+priv const MSN_TLV_PERSONAL_STORAGES: u16 = 67u16
+priv const MSN_TLV_AUX_MACHINES: u16 = 68u16
+priv const MSN_TLV_UTILITIES: u16 = 69u16
+priv const MSN_TLV_MINER_OUT_INVS: u16 = 70u16
+priv const MSN_TLV_MINER_DROP_KEYS: u16 = 71u16
 
 priv const MSN_SLOT_STACK_BYTES: u64 = 20u64
 priv const MSN_ROBIT_AUX_SLOT_COUNT: u64 = 16u64
@@ -2588,10 +2839,313 @@ priv fn msn_dropper_kind_from_u8(v: u8) -> Option<DropperContentKind> {
     }
 }
 
+priv fn msn_encode_companion_pools(
+    mut w: save.SaveWriter,
+    st: MekModState,
+    mut budget: u64,
+    wire_floor: u64,
+) -> bool {
+    if st.advanced_solars.len() > 0u64 {
+        if !msn_try_charge_comp_pool(st.advanced_solars.len(), MSN_COMP_REC_SOLAR_BYTES, mut budget, wire_floor) {
+            return false
+        }
+        save.SaveWriter.begin_nested(mut w, MSN_TLV_ADVANCED_SOLARS)
+        let i: u64 = 0u64
+        while i < st.advanced_solars.len() {
+            let s: MekAdvancedSolarState = st.advanced_solars[i]
+            save.SaveWriter.begin_nested(mut w, 1u16)
+            save.SaveWriter.put_i64(mut w, 1u16, s.dim.to_i64())
+            save.SaveWriter.put_i64(mut w, 2u16, s.x.to_i64())
+            save.SaveWriter.put_i64(mut w, 3u16, s.y.to_i64())
+            save.SaveWriter.put_i64(mut w, 4u16, s.z.to_i64())
+            save.SaveWriter.put_i64(mut w, 5u16, s.energy)
+            save.SaveWriter.put_i64(mut w, 6u16, s.energy_cap)
+            save.SaveWriter.put_i64(mut w, 7u16, s.gen_per_tick)
+            save.SaveWriter.put_bool(mut w, 8u16, s.active)
+            save.SaveWriter.end_nested(mut w)
+            i += 1u64
+        }
+        save.SaveWriter.end_nested(mut w)
+    }
+
+    if st.lasers.len() > 0u64 {
+        if !msn_try_charge_comp_pool(st.lasers.len(), MSN_COMP_REC_LASER_BYTES, mut budget, wire_floor) {
+            return false
+        }
+        save.SaveWriter.begin_nested(mut w, MSN_TLV_LASERS)
+        let i: u64 = 0u64
+        while i < st.lasers.len() {
+            let lz: MekLaserState = st.lasers[i]
+            save.SaveWriter.begin_nested(mut w, 1u16)
+            save.SaveWriter.put_i64(mut w, 1u16, lz.energy)
+            save.SaveWriter.put_i64(mut w, 2u16, lz.energy_cap)
+            save.SaveWriter.put_i64(mut w, 3u16, lz.emit_per_tick_j)
+            save.SaveWriter.put_i64(mut w, 4u16, lz.cost_per_tick_fe)
+            save.SaveWriter.put_u8(mut w, 5u16, lz.facing)
+            save.SaveWriter.put_bool(mut w, 6u16, lz.active)
+            save.SaveWriter.put_i64(mut w, 7u16, lz.total_emitted_j)
+            save.SaveWriter.end_nested(mut w)
+            i += 1u64
+        }
+        save.SaveWriter.end_nested(mut w)
+    }
+
+    if st.laser_amplifiers.len() > 0u64 {
+        if !msn_try_charge_comp_pool(st.laser_amplifiers.len(), MSN_COMP_REC_LAMP_BYTES, mut budget, wire_floor) {
+            return false
+        }
+        save.SaveWriter.begin_nested(mut w, MSN_TLV_LASER_AMPLIFIERS)
+        let i: u64 = 0u64
+        while i < st.laser_amplifiers.len() {
+            let la: MekLaserAmpEntry = st.laser_amplifiers[i]
+            save.SaveWriter.begin_nested(mut w, 1u16)
+            save.SaveWriter.put_i64(mut w, 1u16, la.amp.stored_j)
+            save.SaveWriter.put_i64(mut w, 2u16, la.amp.capacity_j)
+            save.SaveWriter.put_i64(mut w, 3u16, la.amp.min_threshold_j)
+            save.SaveWriter.put_i64(mut w, 4u16, la.amp.max_threshold_j)
+            save.SaveWriter.put_u32(mut w, 5u16, la.amp.delay_ticks)
+            save.SaveWriter.put_u32(mut w, 6u16, la.amp.delay_accum)
+            save.SaveWriter.put_u8(mut w, 7u16, msn_laser_amp_mode_to_u8(la.amp.mode))
+            save.SaveWriter.put_bool(mut w, 8u16, la.amp.last_fired)
+            save.SaveWriter.put_u8(mut w, 9u16, la.facing)
+            save.SaveWriter.put_bool(mut w, 10u16, la.redstone_high)
+            save.SaveWriter.put_i64(mut w, 11u16, la.total_fired_j)
+            save.SaveWriter.end_nested(mut w)
+            i += 1u64
+        }
+        save.SaveWriter.end_nested(mut w)
+    }
+
+    if st.laser_tractor_beams.len() > 0u64 {
+        let per_tr: u64 = MSN_COMP_REC_TRACTOR_BYTES + MMH_LASER_TRACTOR_SLOTS * MSN_INV_SLOT_BYTES_EST
+        if !msn_try_charge_comp_pool(st.laser_tractor_beams.len(), per_tr, mut budget, wire_floor) {
+            return false
+        }
+        save.SaveWriter.begin_nested(mut w, MSN_TLV_LASER_TRACTOR_BEAMS)
+        let i: u64 = 0u64
+        while i < st.laser_tractor_beams.len() {
+            save.SaveWriter.begin_nested(mut w, 1u16)
+            save.SaveWriter.put_i64(mut w, 1u16, st.laser_tractor_beams[i].energy_j)
+            save.SaveWriter.put_i64(mut w, 2u16, st.laser_tractor_beams[i].energy_cap_j)
+            save.SaveWriter.put_u8(mut w, 3u16, st.laser_tractor_beams[i].facing)
+            save.SaveWriter.put_bool(mut w, 4u16, st.laser_tractor_beams[i].active)
+            let ib: Vec<u8> = resource.Inventory.serialize_bin(st.laser_tractor_beams[i].inv)
+            save.SaveWriter.put_bytes(mut w, 5u16, ib.view_of())
+            save.SaveWriter.end_nested(mut w)
+            i += 1u64
+        }
+        save.SaveWriter.end_nested(mut w)
+    }
+
+    if st.heaters.len() > 0u64 {
+        let per_ht: u64 = MSN_COMP_REC_HEATER_BYTES + MSN_INV_SLOT_BYTES_EST
+        if !msn_try_charge_comp_pool(st.heaters.len(), per_ht, mut budget, wire_floor) {
+            return false
+        }
+        save.SaveWriter.begin_nested(mut w, MSN_TLV_HEATERS)
+        let i: u64 = 0u64
+        while i < st.heaters.len() {
+            save.SaveWriter.begin_nested(mut w, 1u16)
+            save.SaveWriter.put_bool(mut w, 1u16, st.heaters[i].is_resistive)
+            save.SaveWriter.put_i64(mut w, 2u16, st.heaters[i].energy)
+            save.SaveWriter.put_i64(mut w, 3u16, st.heaters[i].energy_cap)
+            save.SaveWriter.put_i64(mut w, 4u16, st.heaters[i].usage_fe_per_tick)
+            save.SaveWriter.put_i64(mut w, 5u16, st.heaters[i].fuel_ticks_rem.to_i64())
+            let fb: Vec<u8> = resource.Inventory.serialize_bin(st.heaters[i].fuel_inv)
+            save.SaveWriter.put_bytes(mut w, 6u16, fb.view_of())
+            save.SaveWriter.put_i64(mut w, 7u16, st.heaters[i].temp_mk)
+            save.SaveWriter.put_i64(mut w, 8u16, st.heaters[i].last_heat_j)
+            save.SaveWriter.put_bool(mut w, 9u16, st.heaters[i].active)
+            save.SaveWriter.end_nested(mut w)
+            i += 1u64
+        }
+        save.SaveWriter.end_nested(mut w)
+    }
+
+    if st.pumps.len() > 0u64 {
+        if !msn_try_charge_comp_pool(st.pumps.len(), MSN_COMP_REC_PUMP_BYTES, mut budget, wire_floor) {
+            return false
+        }
+        save.SaveWriter.begin_nested(mut w, MSN_TLV_PUMPS)
+        let i: u64 = 0u64
+        while i < st.pumps.len() {
+            save.SaveWriter.begin_nested(mut w, 1u16)
+            save.SaveWriter.put_bool(mut w, 1u16, st.pumps[i].is_plenisher)
+            save.SaveWriter.put_i64(mut w, 2u16, st.pumps[i].energy)
+            save.SaveWriter.put_i64(mut w, 3u16, st.pumps[i].energy_cap)
+            save.SaveWriter.put_u64(mut w, 4u16, st.pumps[i].fluid_key)
+            save.SaveWriter.put_i64(mut w, 5u16, st.pumps[i].fluid_mb)
+            save.SaveWriter.put_i64(mut w, 6u16, st.pumps[i].fluid_cap_mb)
+            save.SaveWriter.put_u64(mut w, 7u16, st.pumps[i].source_fluid_key)
+            save.SaveWriter.put_bool(mut w, 8u16, st.pumps[i].has_source_fluid)
+            save.SaveWriter.put_u32(mut w, 9u16, st.pumps[i].tick_acc)
+            save.SaveWriter.put_u64(mut w, 10u16, st.pumps[i].ops_done)
+            let ub: [u8; 7] = msn_encode_upgrades_7(st.pumps[i].upgrades)
+            save.SaveWriter.put_bytes(mut w, 11u16, ub)
+            save.SaveWriter.put_bool(mut w, 12u16, st.pumps[i].active)
+            save.SaveWriter.end_nested(mut w)
+            i += 1u64
+        }
+        save.SaveWriter.end_nested(mut w)
+    }
+
+    if st.bins.len() > 0u64 {
+        if !msn_try_charge_comp_pool(st.bins.len(), MSN_COMP_REC_BIN_BYTES, mut budget, wire_floor) {
+            return false
+        }
+        save.SaveWriter.begin_nested(mut w, MSN_TLV_BINS)
+        let i: u64 = 0u64
+        while i < st.bins.len() {
+            let b: MekBinState = st.bins[i]
+            save.SaveWriter.begin_nested(mut w, 1u16)
+            save.SaveWriter.put_u8(mut w, 1u16, b.tier)
+            save.SaveWriter.put_u64(mut w, 2u16, b.item_key)
+            save.SaveWriter.put_i64(mut w, 3u16, b.count)
+            save.SaveWriter.put_i64(mut w, 4u16, b.capacity)
+            save.SaveWriter.put_bool(mut w, 5u16, b.locked)
+            save.SaveWriter.end_nested(mut w)
+            i += 1u64
+        }
+        save.SaveWriter.end_nested(mut w)
+    }
+
+    if st.personal_storages.len() > 0u64 {
+        let per_ps: u64 = MSN_COMP_REC_PERSONAL_BYTES + MMH_PERSONAL_SLOTS * MSN_INV_SLOT_BYTES_EST
+        if !msn_try_charge_comp_pool(st.personal_storages.len(), per_ps, mut budget, wire_floor) {
+            return false
+        }
+        save.SaveWriter.begin_nested(mut w, MSN_TLV_PERSONAL_STORAGES)
+        let i: u64 = 0u64
+        while i < st.personal_storages.len() {
+            save.SaveWriter.begin_nested(mut w, 1u16)
+            save.SaveWriter.put_bool(mut w, 1u16, st.personal_storages[i].is_barrel)
+            save.SaveWriter.put_u64(mut w, 2u16, st.personal_storages[i].owner_id)
+            save.SaveWriter.put_u8(mut w, 3u16, st.personal_storages[i].security_mode)
+            let ib: Vec<u8> = resource.Inventory.serialize_bin(st.personal_storages[i].inv)
+            save.SaveWriter.put_bytes(mut w, 4u16, ib.view_of())
+            save.SaveWriter.end_nested(mut w)
+            i += 1u64
+        }
+        save.SaveWriter.end_nested(mut w)
+    }
+
+    if st.aux_machines.len() > 0u64 {
+        let per_aux: u64 = MSN_COMP_REC_AUX_BYTES + 4u64 * MSN_INV_SLOT_BYTES_EST
+        if !msn_try_charge_comp_pool(st.aux_machines.len(), per_aux, mut budget, wire_floor) {
+            return false
+        }
+        save.SaveWriter.begin_nested(mut w, MSN_TLV_AUX_MACHINES)
+        let i: u64 = 0u64
+        while i < st.aux_machines.len() {
+            save.SaveWriter.begin_nested(mut w, 1u16)
+            save.SaveWriter.put_u16(mut w, 1u16, mek_block_kind_to_u16(st.aux_machines[i].kind))
+            save.SaveWriter.put_u32(mut w, 2u16, st.aux_machines[i].recipe_machine_type)
+            save.SaveWriter.put_i64(mut w, 3u16, st.aux_machines[i].energy)
+            save.SaveWriter.put_i64(mut w, 4u16, st.aux_machines[i].energy_cap)
+            save.SaveWriter.put_i64(mut w, 5u16, st.aux_machines[i].energy_per_tick)
+            save.SaveWriter.put_i64(mut w, 6u16, st.aux_machines[i].progress.to_i64())
+            save.SaveWriter.put_i64(mut w, 7u16, st.aux_machines[i].duration.to_i64())
+            let inb: Vec<u8> = resource.Inventory.serialize_bin(st.aux_machines[i].input_inv)
+            save.SaveWriter.put_bytes(mut w, 8u16, inb.view_of())
+            let outb: Vec<u8> = resource.Inventory.serialize_bin(st.aux_machines[i].output_inv)
+            save.SaveWriter.put_bytes(mut w, 9u16, outb.view_of())
+            save.SaveWriter.put_u64(mut w, 10u16, st.aux_machines[i].chem_in_key)
+            save.SaveWriter.put_i64(mut w, 11u16, st.aux_machines[i].chem_in_mb)
+            save.SaveWriter.put_u64(mut w, 12u16, st.aux_machines[i].chem_in2_key)
+            save.SaveWriter.put_i64(mut w, 13u16, st.aux_machines[i].chem_in2_mb)
+            save.SaveWriter.put_u64(mut w, 14u16, st.aux_machines[i].chem_out_key)
+            save.SaveWriter.put_i64(mut w, 15u16, st.aux_machines[i].chem_out_mb)
+            save.SaveWriter.put_i64(mut w, 16u16, st.aux_machines[i].chem_cap)
+            save.SaveWriter.put_u64(mut w, 17u16, st.aux_machines[i].fluid_out_key)
+            save.SaveWriter.put_i64(mut w, 18u16, st.aux_machines[i].fluid_out_mb)
+            save.SaveWriter.put_i64(mut w, 19u16, st.aux_machines[i].fluid_cap)
+            save.SaveWriter.put_bool(mut w, 20u16, st.aux_machines[i].active)
+            save.SaveWriter.end_nested(mut w)
+            i += 1u64
+        }
+        save.SaveWriter.end_nested(mut w)
+    }
+
+    if st.utilities.len() > 0u64 {
+        if !msn_try_charge_comp_pool(st.utilities.len(), MSN_COMP_REC_UTIL_BYTES, mut budget, wire_floor) {
+            return false
+        }
+        save.SaveWriter.begin_nested(mut w, MSN_TLV_UTILITIES)
+        let i: u64 = 0u64
+        while i < st.utilities.len() {
+            let u: MekUtilityBlockState = st.utilities[i]
+            save.SaveWriter.begin_nested(mut w, 1u16)
+            save.SaveWriter.put_u16(mut w, 1u16, mek_block_kind_to_u16(u.kind))
+            save.SaveWriter.put_i64(mut w, 2u16, u.energy)
+            save.SaveWriter.put_i64(mut w, 3u16, u.energy_cap)
+            save.SaveWriter.put_u64(mut w, 4u16, u.owner_id)
+            save.SaveWriter.put_u8(mut w, 5u16, u.security_mode)
+            save.SaveWriter.put_u8(mut w, 6u16, u.redstone_mode)
+            save.SaveWriter.put_bool(mut w, 7u16, u.active)
+            save.SaveWriter.put_u64(mut w, 8u16, u.ticks_active)
+            save.SaveWriter.put_u32(mut w, 9u16, u.chunk_mask_25)
+            save.SaveWriter.put_bool(mut w, 10u16, u.alarm_sounding)
+            save.SaveWriter.end_nested(mut w)
+            i += 1u64
+        }
+        save.SaveWriter.end_nested(mut w)
+    }
+
+    if st.miner_out_invs.len() > 0u64 {
+        let per_mi: u64 = MSN_COMP_REC_MINER_INV_BYTES + MMH_MINER_INV_SLOTS * MSN_INV_SLOT_BYTES_EST
+        if !msn_try_charge_comp_pool(st.miner_out_invs.len(), per_mi, mut budget, wire_floor) {
+            return false
+        }
+        save.SaveWriter.begin_nested(mut w, MSN_TLV_MINER_OUT_INVS)
+        let i: u64 = 0u64
+        while i < st.miner_out_invs.len() {
+            let ib: Vec<u8> = resource.Inventory.serialize_bin(st.miner_out_invs[i])
+            save.SaveWriter.put_bytes(mut w, 1u16, ib.view_of())
+            i += 1u64
+        }
+        save.SaveWriter.end_nested(mut w)
+    }
+
+    if st.miner_drop_keys.len() > 0u64 {
+        if !msn_try_charge_comp_pool(st.miner_drop_keys.len(), MSN_COMP_REC_MINER_KEY_BYTES, mut budget, wire_floor) {
+            return false
+        }
+        save.SaveWriter.begin_nested(mut w, MSN_TLV_MINER_DROP_KEYS)
+        let i: u64 = 0u64
+        while i < st.miner_drop_keys.len() {
+            save.SaveWriter.put_u64(mut w, 1u16, st.miner_drop_keys[i])
+            i += 1u64
+        }
+        save.SaveWriter.end_nested(mut w)
+    }
+
+    true
+}
+
 /// Encodes the complete unified `MekModState` (including `world_pool`, `ports`, `energy_cubes`,
 /// `qio_nodes`, machine dimensions, and multiblock reserve caches) into a forward-compatible
-/// tagged `MTLV` v1 byte stream via `save.SaveWriter`.
+/// tagged `MTLV` v1 byte stream via `save.SaveWriter`. Returns an empty vector if the encoded
+/// stream exceeds the shared cumulative `MTLV` decode budget or list limits.
 pub fn encode_mek_mtlv(st: MekModState) -> Vec<u8> {
+    match msn_encode_mek_mtlv(st) {
+        .Some((tlv, _)) => move tlv,
+        .None => Vec.new<u8>(),
+    }
+}
+
+priv fn msn_encode_mek_mtlv(st: MekModState) -> Option<(Vec<u8>, u64)> {
+    let max_budget: u64 = MEK_SAVE_MAX_RAW_BYTES.to_u64()
+    let max_list: u64 = MEK_SAVE_MAX_LIST_LEN.to_u64()
+    if st.miners.len() > max_list
+        || st.assemblicators.len() > max_list
+        || st.robits.len() > max_list
+        || st.qio_arrays.len() > max_list
+        || st.world_pool.dense_pos.len() > max_list
+    {
+        return .None
+    }
+    let sub_budget: u64 = max_budget
+    let wire_floor: u64 = 0u64
     let w: save.SaveWriter = save.SaveWriter.with_capacity(MEK_MTLV_SCHEMA_VERSION, 1024u64)
 
     let flags: u8 = 0u8
@@ -2625,22 +3179,29 @@ pub fn encode_mek_mtlv(st: MekModState) -> Vec<u8> {
     save.SaveWriter.end_nested(mut w)
 
     let mach_blob: Vec<u8> = encode_machine_pool_blob(st.machines, false)
+    if !msn_try_charge_blob(mach_blob.view_of(), MSN_SAVE_SUB_MAX_BYTES, mut sub_budget, mut wire_floor) { return .None }
     save.SaveWriter.put_bytes(mut w, MSN_TLV_MACHINES, mach_blob.view_of())
-    let tx_blob: Vec<u8> = msn_encode_transmitters_ro(st.transmitters)
+    let (tx_blob, tx_map, tx_compacted): (Vec<u8>, Vec<u32>, bool) = msn_encode_transmitters_ro(st.transmitters)
+    if !msn_try_charge_blob(tx_blob.view_of(), MSN_SAVE_SUB_MAX_BYTES, mut sub_budget, mut wire_floor) { return .None }
     save.SaveWriter.put_bytes(mut w, MSN_TLV_TRANSMITTERS, tx_blob.view_of())
-    let tr_blob: Vec<u8> = encode_transit_ring(st.transit)
+    let tr_blob: Vec<u8> = msn_encode_transit_ring_remapped(st.transit, tx_map.view_of(), tx_compacted)
+    if !msn_try_charge_blob(tr_blob.view_of(), MSN_SAVE_SUB_MAX_BYTES, mut sub_budget, mut wire_floor) { return .None }
     save.SaveWriter.put_bytes(mut w, MSN_TLV_TRANSIT, tr_blob.view_of())
     let mb_blob: Vec<u8> = encode_all_multiblocks(st.multiblocks, false)
+    if !msn_try_charge_blob(mb_blob.view_of(), MSN_SAVE_SUB_MAX_BYTES, mut sub_budget, mut wire_floor) { return .None }
     save.SaveWriter.put_bytes(mut w, MSN_TLV_MULTIBLOCKS, mb_blob.view_of())
     let qio_blob: Vec<u8> = QioManager.encode_blob(st.qio) catch { e => msn_fail_encode_blob(e) }
+    if !msn_try_charge_blob(qio_blob.view_of(), MSN_SAVE_SUB_MAX_BYTES, mut sub_budget, mut wire_floor) { return .None }
     save.SaveWriter.put_bytes(mut w, MSN_TLV_QIO, qio_blob.view_of())
     let tp_blob: Vec<u8> = TeleporterRegistry.encode_blob(st.teleporters) catch { e => msn_fail_encode_blob(e) }
+    if !msn_try_charge_blob(tp_blob.view_of(), MSN_SAVE_SUB_MAX_BYTES, mut sub_budget, mut wire_floor) { return .None }
     save.SaveWriter.put_bytes(mut w, MSN_TLV_TELEPORTERS, tp_blob.view_of())
 
     save.SaveWriter.begin_nested(mut w, MSN_TLV_MINERS)
     let i: u64 = 0u64
     while i < st.miners.len() {
         let mb: Vec<u8> = encode_miner_blob(st.miners[i], false)
+        if !msn_try_charge_blob(mb.view_of(), MSN_SAVE_SUB_MAX_BYTES, mut sub_budget, mut wire_floor) { return .None }
         save.SaveWriter.put_bytes(mut w, 1u16, mb.view_of())
         i += 1u64
     }
@@ -2650,6 +3211,7 @@ pub fn encode_mek_mtlv(st: MekModState) -> Vec<u8> {
     i = 0u64
     while i < st.assemblicators.len() {
         let ab: Vec<u8> = FormulaicAssemblicator.encode_blob(st.assemblicators[i], false)
+        if !msn_try_charge_blob(ab.view_of(), MSN_SAVE_SUB_MAX_BYTES, mut sub_budget, mut wire_floor) { return .None }
         save.SaveWriter.put_bytes(mut w, 1u16, ab.view_of())
         i += 1u64
     }
@@ -2659,6 +3221,7 @@ pub fn encode_mek_mtlv(st: MekModState) -> Vec<u8> {
     i = 0u64
     while i < st.robits.len() {
         let rb: Vec<u8> = RobitState.encode_blob(st.robits[i]) catch { e => msn_fail_encode_blob(e) }
+        if !msn_try_charge_blob(rb.view_of(), MSN_SAVE_SUB_MAX_BYTES, mut sub_budget, mut wire_floor) { return .None }
         save.SaveWriter.put_bytes(mut w, 1u16, rb.view_of())
         i += 1u64
     }
@@ -2668,7 +3231,8 @@ pub fn encode_mek_mtlv(st: MekModState) -> Vec<u8> {
     i = 0u64
     while i < st.qio_arrays.len() {
         let qb: std.bytes.Bytes = std.bytes.Bytes.new()
-        msn_encode_qio_array(mut qb, st.qio_arrays[i])
+        if !msn_encode_qio_array_checked(mut qb, st.qio_arrays[i], mut sub_budget) { return .None }
+        if !msn_try_charge_wire(qb.len(), sub_budget, mut wire_floor) { return .None }
         save.SaveWriter.put_bytes(mut w, 1u16, qb.view_of())
         i += 1u64
     }
@@ -2765,11 +3329,18 @@ pub fn encode_mek_mtlv(st: MekModState) -> Vec<u8> {
 
     // Unified `world_pool` placed blocks + lockstep `ports` + `world_payload`.
     save.SaveWriter.begin_nested(mut w, MSN_TLV_WORLD_BLOCKS)
+    let tx_kind_u16: u16 = mek_block_kind_to_u16(.Transmitter)
     let wn: u64 = st.world_pool.dense_pos.len()
     i = 0u64
     while i < wn {
         let p: world_pool.DimPos = st.world_pool.dense_pos[i]
-        let payload: u32 = if i < st.world_payload.len() { st.world_payload[i] } else { MEK_WORLD_PAYLOAD_NONE }
+        let raw_payload: u32 = if i < st.world_payload.len() { st.world_payload[i] } else { MEK_WORLD_PAYLOAD_NONE }
+        let payload: u32 = if tx_compacted && st.world_pool.dense_kind[i] == tx_kind_u16 && raw_payload != MEK_WORLD_PAYLOAD_NONE {
+            let pu: u64 = raw_payload.to_u64()
+            if pu < tx_map.len() { tx_map[pu] } else { MEK_WORLD_PAYLOAD_NONE }
+        } else {
+            raw_payload
+        }
         save.SaveWriter.begin_nested(mut w, 1u16)
         save.SaveWriter.put_i64(mut w, 1u16, p.dim.to_i64())
         save.SaveWriter.put_i64(mut w, 2u16, p.x.to_i64())
@@ -2988,7 +3559,18 @@ pub fn encode_mek_mtlv(st: MekModState) -> Vec<u8> {
     save.SaveWriter.put_i64(mut w, 4u16, st.player_dropper.capacity_mb)
     save.SaveWriter.end_nested(mut w)
 
-    save.SaveWriter.finish(move w)
+    // Optional additive tags (60..=71) for remaining companion pools (omitted when empty).
+    if !msn_encode_companion_pools(mut w, st, mut sub_budget, wire_floor) {
+        return .None
+    }
+
+    let .Some(tlv) = save.SaveWriter.try_finish(move w) else {
+        return .None
+    }
+    if tlv.len() > sub_budget {
+        return .None
+    }
+    .Some((move tlv, max_budget - sub_budget))
 }
 
 priv fn msn_i64_to_i32_checked(v: i64) -> Option<i32> {
@@ -3067,6 +3649,16 @@ priv fn msn_relink_handles(mut tmp: MekModState) -> Result<(), str> {
     let seen_ent: Vec<bool> = Vec.filled<bool>(tmp.entangle_nodes.len(), false)
     let seen_tp: Vec<bool> = Vec.filled<bool>(tmp.tp_blocks.len(), false)
     let seen_tanks: Vec<bool> = Vec.filled<bool>(tmp.standalone_tanks.len(), false)
+    let seen_solars: Vec<bool> = Vec.filled<bool>(tmp.advanced_solars.len(), false)
+    let seen_lasers: Vec<bool> = Vec.filled<bool>(tmp.lasers.len(), false)
+    let seen_lamps: Vec<bool> = Vec.filled<bool>(tmp.laser_amplifiers.len(), false)
+    let seen_ltract: Vec<bool> = Vec.filled<bool>(tmp.laser_tractor_beams.len(), false)
+    let seen_heaters: Vec<bool> = Vec.filled<bool>(tmp.heaters.len(), false)
+    let seen_pumps: Vec<bool> = Vec.filled<bool>(tmp.pumps.len(), false)
+    let seen_bins: Vec<bool> = Vec.filled<bool>(tmp.bins.len(), false)
+    let seen_pstor: Vec<bool> = Vec.filled<bool>(tmp.personal_storages.len(), false)
+    let seen_aux: Vec<bool> = Vec.filled<bool>(tmp.aux_machines.len(), false)
+    let seen_utils: Vec<bool> = Vec.filled<bool>(tmp.utilities.len(), false)
     let none_u64: u64 = MEK_WORLD_PAYLOAD_NONE.to_u64()
     let wn: u64 = tmp.world_pool.dense_pos.len()
     let i: u64 = 0u64
@@ -3186,6 +3778,101 @@ priv fn msn_relink_handles(mut tmp: MekModState) -> Result<(), str> {
                             } else {
                                 tmp.world_payload[i] = MEK_WORLD_PAYLOAD_NONE
                             }
+                        } else if bk == .AdvancedSolarGenerator {
+                            if pu < tmp.advanced_solars.len() {
+                                if !msn_claim_payload(mut seen_solars, pu) {
+                                    return .Err("duplicate world payload")
+                                }
+                            } else {
+                                tmp.world_payload[i] = MEK_WORLD_PAYLOAD_NONE
+                            }
+                        } else if bk == .Laser {
+                            if pu < tmp.lasers.len() {
+                                if !msn_claim_payload(mut seen_lasers, pu) {
+                                    return .Err("duplicate world payload")
+                                }
+                            } else {
+                                tmp.world_payload[i] = MEK_WORLD_PAYLOAD_NONE
+                            }
+                        } else if bk == .LaserAmplifier {
+                            if pu < tmp.laser_amplifiers.len() {
+                                if !msn_claim_payload(mut seen_lamps, pu) {
+                                    return .Err("duplicate world payload")
+                                }
+                            } else {
+                                tmp.world_payload[i] = MEK_WORLD_PAYLOAD_NONE
+                            }
+                        } else if bk == .LaserTractorBeam {
+                            if pu < tmp.laser_tractor_beams.len() {
+                                if !msn_claim_payload(mut seen_ltract, pu) {
+                                    return .Err("duplicate world payload")
+                                }
+                            } else {
+                                tmp.world_payload[i] = MEK_WORLD_PAYLOAD_NONE
+                            }
+                        } else if bk == .ResistiveHeater || bk == .FuelwoodHeater {
+                            if pu < tmp.heaters.len() {
+                                if (bk == .ResistiveHeater) != tmp.heaters[pu].is_resistive {
+                                    return .Err("mismatched heater kind")
+                                }
+                                if !msn_claim_payload(mut seen_heaters, pu) {
+                                    return .Err("duplicate world payload")
+                                }
+                            } else {
+                                tmp.world_payload[i] = MEK_WORLD_PAYLOAD_NONE
+                            }
+                        } else if bk == .ElectricPump || bk == .FluidicPlenisher {
+                            if pu < tmp.pumps.len() {
+                                if (bk == .FluidicPlenisher) != tmp.pumps[pu].is_plenisher {
+                                    return .Err("mismatched pump kind")
+                                }
+                                if !msn_claim_payload(mut seen_pumps, pu) {
+                                    return .Err("duplicate world payload")
+                                }
+                            } else {
+                                tmp.world_payload[i] = MEK_WORLD_PAYLOAD_NONE
+                            }
+                        } else if bk == .Bin {
+                            if pu < tmp.bins.len() {
+                                if !msn_claim_payload(mut seen_bins, pu) {
+                                    return .Err("duplicate world payload")
+                                }
+                            } else {
+                                tmp.world_payload[i] = MEK_WORLD_PAYLOAD_NONE
+                            }
+                        } else if bk == .PersonalChest || bk == .PersonalBarrel {
+                            if pu < tmp.personal_storages.len() {
+                                if (bk == .PersonalBarrel) != tmp.personal_storages[pu].is_barrel {
+                                    return .Err("mismatched personal storage kind")
+                                }
+                                if !msn_claim_payload(mut seen_pstor, pu) {
+                                    return .Err("duplicate world payload")
+                                }
+                            } else {
+                                tmp.world_payload[i] = MEK_WORLD_PAYLOAD_NONE
+                            }
+                        } else if mmh_is_aux_machine_kind(bk) {
+                            if pu < tmp.aux_machines.len() {
+                                if tmp.aux_machines[pu].kind != bk {
+                                    return .Err("mismatched aux machine kind")
+                                }
+                                if !msn_claim_payload(mut seen_aux, pu) {
+                                    return .Err("duplicate world payload")
+                                }
+                            } else {
+                                tmp.world_payload[i] = MEK_WORLD_PAYLOAD_NONE
+                            }
+                        } else if mmh_is_utility_kind(bk) {
+                            if pu < tmp.utilities.len() {
+                                if tmp.utilities[pu].kind != bk {
+                                    return .Err("mismatched utility kind")
+                                }
+                                if !msn_claim_payload(mut seen_utils, pu) {
+                                    return .Err("duplicate world payload")
+                                }
+                            } else {
+                                tmp.world_payload[i] = MEK_WORLD_PAYLOAD_NONE
+                            }
                         } else {
                             tmp.world_payload[i] = MEK_WORLD_PAYLOAD_NONE
                         }
@@ -3198,6 +3885,1026 @@ priv fn msn_relink_handles(mut tmp: MekModState) -> Result<(), str> {
         i += 1u64
     }
     .Ok(())
+}
+
+priv fn msn_charge_comp_entry(ef: save.SaveField, alloc_est: u64, mut budget: u64) -> Result<(), str> {
+    let wire_len: u64 = save.SaveField.payload_len(ef)
+    let cost: u64 = if alloc_est > wire_len { alloc_est } else { wire_len }
+    msn_charge_bytes(cost, mut budget)
+}
+
+priv fn msn_decode_advanced_solars(
+    r: save.SaveReader,
+    f: save.SaveField,
+    mut out: Vec<MekAdvancedSolarState>,
+    mut budget: u64,
+    mut seen_solars: Map<world_pool.DimPos, u64>,
+    max_list: u64,
+) -> Result<(), str> {
+    let .Some(sr) = save.SaveReader.read_nested(r, f) else { return .Err("bad advanced solars") }
+    loop {
+        let .Some(ef) = save.SaveReader.next_field(mut sr) else { break }
+        if ef.tag == 1u16 {
+            if out.len() >= max_list { return .Err("too many advanced solars") }
+            match msn_charge_comp_entry(ef, MSN_COMP_REC_SOLAR_BYTES, mut budget) {
+                .Ok { .. } => {},
+                .Err { error } => return .Err(error),
+            }
+            let .Some(ir) = save.SaveReader.read_nested(sr, ef) else { return .Err("bad advanced solar rec") }
+            let seen_f: u64 = 0u64
+            let di: i32 = 0i32
+            let xi: i32 = 0i32
+            let yi: i32 = 0i32
+            let zi: i32 = 0i32
+            let en: i64 = 0i64
+            let has_cap: bool = false
+            let cap_in: i64 = 0i64
+            let has_gen: bool = false
+            let gen_in: i64 = 0i64
+            let active: bool = false
+            loop {
+                let .Some(rf) = save.SaveReader.next_field(mut ir) else { break }
+                if !msn_mark_field_tag(rf.tag, 8u16, mut seen_f) { return .Err("duplicate field tag") }
+                if rf.tag == 1u16 {
+                    let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad solar dim") }
+                    let .Some(cv) = msn_i64_to_i32_checked(v) else { return .Err("bad solar dim") }
+                    di = cv
+                } else if rf.tag == 2u16 {
+                    let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad solar x") }
+                    let .Some(cv) = msn_i64_to_i32_checked(v) else { return .Err("bad solar x") }
+                    xi = cv
+                } else if rf.tag == 3u16 {
+                    let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad solar y") }
+                    let .Some(cv) = msn_i64_to_i32_checked(v) else { return .Err("bad solar y") }
+                    yi = cv
+                } else if rf.tag == 4u16 {
+                    let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad solar z") }
+                    let .Some(cv) = msn_i64_to_i32_checked(v) else { return .Err("bad solar z") }
+                    zi = cv
+                } else if rf.tag == 5u16 {
+                    let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad solar energy") }
+                    en = v
+                } else if rf.tag == 6u16 {
+                    let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad solar cap") }
+                    cap_in = v
+                    has_cap = true
+                } else if rf.tag == 7u16 {
+                    let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad solar gen") }
+                    gen_in = v
+                    has_gen = true
+                } else if rf.tag == 8u16 {
+                    let .Some(v) = save.SaveReader.read_bool(ir, rf) else { return .Err("bad solar active") }
+                    active = v
+                } else {
+                    save.SaveReader.skip_field(mut ir, rf)
+                }
+            }
+            if !msn_track_pos(mut seen_solars, world_pool.DimPos.new(di, xi, yi, zi)) {
+                return .Err("duplicate advanced solar pos")
+            }
+            let cap: i64 = msn_clamp_i64(if has_cap { cap_in } else { MMH_ADV_SOLAR_CAP_FE }, 0i64, MMH_ADV_SOLAR_CAP_FE)
+            let gen: i64 = msn_clamp_i64(if has_gen { gen_in } else { MMH_ADV_SOLAR_GEN_FE }, 0i64, MMH_ADV_SOLAR_GEN_FE)
+            out.push(MekAdvancedSolarState {
+                dim: di,
+                x: xi,
+                y: yi,
+                z: zi,
+                energy: msn_clamp_i64(en, 0i64, cap),
+                energy_cap: cap,
+                gen_per_tick: gen,
+                active: active,
+            })
+        } else {
+            save.SaveReader.skip_field(mut sr, ef)
+        }
+    }
+    .Ok(())
+}
+
+priv fn msn_decode_lasers(
+    r: save.SaveReader,
+    f: save.SaveField,
+    mut out: Vec<MekLaserState>,
+    mut budget: u64,
+    max_list: u64,
+) -> Result<(), str> {
+    let .Some(sr) = save.SaveReader.read_nested(r, f) else { return .Err("bad lasers") }
+    loop {
+        let .Some(ef) = save.SaveReader.next_field(mut sr) else { break }
+        if ef.tag == 1u16 {
+            if out.len() >= max_list { return .Err("too many lasers") }
+            match msn_charge_comp_entry(ef, MSN_COMP_REC_LASER_BYTES, mut budget) {
+                .Ok { .. } => {},
+                .Err { error } => return .Err(error),
+            }
+            let .Some(ir) = save.SaveReader.read_nested(sr, ef) else { return .Err("bad laser rec") }
+            let seen_f: u64 = 0u64
+            let en: i64 = 0i64
+            let has_cap: bool = false
+            let cap_in: i64 = 0i64
+            let has_emit: bool = false
+            let emit_in: i64 = 0i64
+            let has_cost: bool = false
+            let cost_in: i64 = 0i64
+            let facing: u8 = world_pool.FACE_EAST
+            let active: bool = false
+            let total: i64 = 0i64
+            loop {
+                let .Some(rf) = save.SaveReader.next_field(mut ir) else { break }
+                if !msn_mark_field_tag(rf.tag, 7u16, mut seen_f) { return .Err("duplicate field tag") }
+                if rf.tag == 1u16 {
+                    let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad laser energy") }
+                    en = v
+                } else if rf.tag == 2u16 {
+                    let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad laser cap") }
+                    cap_in = v
+                    has_cap = true
+                } else if rf.tag == 3u16 {
+                    let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad laser emit") }
+                    emit_in = v
+                    has_emit = true
+                } else if rf.tag == 4u16 {
+                    let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad laser cost") }
+                    cost_in = v
+                    has_cost = true
+                } else if rf.tag == 5u16 {
+                    let .Some(v) = save.SaveReader.read_u8(ir, rf) else { return .Err("bad laser facing") }
+                    facing = v
+                } else if rf.tag == 6u16 {
+                    let .Some(v) = save.SaveReader.read_bool(ir, rf) else { return .Err("bad laser active") }
+                    active = v
+                } else if rf.tag == 7u16 {
+                    let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad laser total") }
+                    total = v
+                } else {
+                    save.SaveReader.skip_field(mut ir, rf)
+                }
+            }
+            let cap: i64 = msn_clamp_i64(if has_cap { cap_in } else { MMH_LASER_CAP_FE }, 0i64, MMH_LASER_CAP_FE)
+            out.push(MekLaserState {
+                energy: msn_clamp_i64(en, 0i64, cap),
+                energy_cap: cap,
+                emit_per_tick_j: msn_clamp_i64(if has_emit { emit_in } else { MMH_LASER_EMIT_J }, 0i64, MMH_LASER_EMIT_J),
+                cost_per_tick_fe: msn_clamp_i64(if has_cost { cost_in } else { MMH_LASER_COST_FE }, 0i64, MMH_LASER_COST_FE),
+                facing: msn_clamp_u8(facing, 0u8, world_pool.FACE_COUNT - 1u8),
+                active: active,
+                total_emitted_j: msn_clamp_i64(total, 0i64, resource.I64_MAX),
+            })
+        } else {
+            save.SaveReader.skip_field(mut sr, ef)
+        }
+    }
+    .Ok(())
+}
+
+priv fn msn_decode_laser_amplifiers(
+    r: save.SaveReader,
+    f: save.SaveField,
+    mut out: Vec<MekLaserAmpEntry>,
+    mut budget: u64,
+    max_list: u64,
+) -> Result<(), str> {
+    let .Some(sr) = save.SaveReader.read_nested(r, f) else { return .Err("bad laser amplifiers") }
+    loop {
+        let .Some(ef) = save.SaveReader.next_field(mut sr) else { break }
+        if ef.tag == 1u16 {
+            if out.len() >= max_list { return .Err("too many laser amplifiers") }
+            match msn_charge_comp_entry(ef, MSN_COMP_REC_LAMP_BYTES, mut budget) {
+                .Ok { .. } => {},
+                .Err { error } => return .Err(error),
+            }
+            let .Some(ir) = save.SaveReader.read_nested(sr, ef) else { return .Err("bad laser amplifier rec") }
+            let seen_f: u64 = 0u64
+            let stored: i64 = 0i64
+            let has_cap: bool = false
+            let cap_in: i64 = 0i64
+            let min_t: i64 = 0i64
+            let max_t: i64 = 0i64
+            let delay_ticks: u32 = 0u32
+            let delay_accum: u32 = 0u32
+            let mode_raw: u8 = 0u8
+            let last_fired: bool = false
+            let facing: u8 = world_pool.FACE_EAST
+            let redstone_high: bool = false
+            let total_fired: i64 = 0i64
+            loop {
+                let .Some(rf) = save.SaveReader.next_field(mut ir) else { break }
+                if !msn_mark_field_tag(rf.tag, 11u16, mut seen_f) { return .Err("duplicate field tag") }
+                if rf.tag == 1u16 {
+                    let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad amp stored") }
+                    stored = v
+                } else if rf.tag == 2u16 {
+                    let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad amp cap") }
+                    cap_in = v
+                    has_cap = true
+                } else if rf.tag == 3u16 {
+                    let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad amp min") }
+                    min_t = v
+                } else if rf.tag == 4u16 {
+                    let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad amp max") }
+                    max_t = v
+                } else if rf.tag == 5u16 {
+                    let .Some(v) = save.SaveReader.read_u32(ir, rf) else { return .Err("bad amp delay") }
+                    delay_ticks = v
+                } else if rf.tag == 6u16 {
+                    let .Some(v) = save.SaveReader.read_u32(ir, rf) else { return .Err("bad amp accum") }
+                    delay_accum = v
+                } else if rf.tag == 7u16 {
+                    let .Some(v) = save.SaveReader.read_u8(ir, rf) else { return .Err("bad amp mode") }
+                    mode_raw = v
+                } else if rf.tag == 8u16 {
+                    let .Some(v) = save.SaveReader.read_bool(ir, rf) else { return .Err("bad amp fired") }
+                    last_fired = v
+                } else if rf.tag == 9u16 {
+                    let .Some(v) = save.SaveReader.read_u8(ir, rf) else { return .Err("bad amp facing") }
+                    facing = v
+                } else if rf.tag == 10u16 {
+                    let .Some(v) = save.SaveReader.read_bool(ir, rf) else { return .Err("bad amp rs") }
+                    redstone_high = v
+                } else if rf.tag == 11u16 {
+                    let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad amp total") }
+                    total_fired = v
+                } else {
+                    save.SaveReader.skip_field(mut ir, rf)
+                }
+            }
+            let cap: i64 = msn_clamp_i64(if has_cap { cap_in } else { LASER_AMPLIFIER_CAP_J }, 0i64, LASER_AMPLIFIER_CAP_J)
+            let amp: LaserAmplifier = LaserAmplifier {
+                stored_j: msn_clamp_i64(stored, 0i64, cap),
+                capacity_j: cap,
+                min_threshold_j: 0i64,
+                max_threshold_j: 0i64,
+                delay_ticks: delay_ticks,
+                delay_accum: if delay_accum > delay_ticks { delay_ticks } else { delay_accum },
+                mode: msn_laser_amp_mode_from_u8(mode_raw),
+                last_fired: last_fired,
+            }
+            LaserAmplifier.set_thresholds(mut amp, min_t, max_t)
+            out.push(MekLaserAmpEntry {
+                amp: amp,
+                facing: msn_clamp_u8(facing, 0u8, world_pool.FACE_COUNT - 1u8),
+                redstone_high: redstone_high,
+                total_fired_j: msn_clamp_i64(total_fired, 0i64, resource.I64_MAX),
+            })
+        } else {
+            save.SaveReader.skip_field(mut sr, ef)
+        }
+    }
+    .Ok(())
+}
+
+priv fn msn_decode_laser_tractor_beams(
+    r: save.SaveReader,
+    f: save.SaveField,
+    mut out: Vec<MekLaserTractorBeamState>,
+    mut budget: u64,
+    max_list: u64,
+) -> Result<(), str> {
+    let .Some(sr) = save.SaveReader.read_nested(r, f) else { return .Err("bad tractor beams") }
+    let per_tr: u64 = MSN_COMP_REC_TRACTOR_BYTES + MMH_LASER_TRACTOR_SLOTS * MSN_INV_SLOT_BYTES_EST
+    loop {
+        let .Some(ef) = save.SaveReader.next_field(mut sr) else { break }
+        if ef.tag == 1u16 {
+            if out.len() >= max_list { return .Err("too many tractor beams") }
+            match msn_charge_comp_entry(ef, per_tr, mut budget) {
+                .Ok { .. } => {},
+                .Err { error } => return .Err(error),
+            }
+            let .Some(ir) = save.SaveReader.read_nested(sr, ef) else { return .Err("bad tractor beam rec") }
+            let seen_f: u64 = 0u64
+            let en: i64 = 0i64
+            let has_cap: bool = false
+            let cap_in: i64 = 0i64
+            let facing: u8 = world_pool.FACE_EAST
+            let active: bool = false
+            let has_inv: bool = false
+            let inv_val: resource.Inventory = resource.Inventory.new(0u64, 64i64)
+            loop {
+                let .Some(rf) = save.SaveReader.next_field(mut ir) else { break }
+                if !msn_mark_field_tag(rf.tag, 5u16, mut seen_f) { return .Err("duplicate field tag") }
+                if rf.tag == 1u16 {
+                    let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad tractor energy") }
+                    en = v
+                } else if rf.tag == 2u16 {
+                    let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad tractor cap") }
+                    cap_in = v
+                    has_cap = true
+                } else if rf.tag == 3u16 {
+                    let .Some(v) = save.SaveReader.read_u8(ir, rf) else { return .Err("bad tractor facing") }
+                    facing = v
+                } else if rf.tag == 4u16 {
+                    let .Some(v) = save.SaveReader.read_bool(ir, rf) else { return .Err("bad tractor active") }
+                    active = v
+                } else if rf.tag == 5u16 {
+                    let .Some(ib) = save.SaveReader.read_bytes(ir, rf) else { return .Err("bad tractor inv") }
+                    let .Some(inv) = msn_decode_fixed_inv(ib, MMH_LASER_TRACTOR_SLOTS) else { return .Err("bad tractor inv") }
+                    inv_val = move inv
+                    has_inv = true
+                } else {
+                    save.SaveReader.skip_field(mut ir, rf)
+                }
+            }
+            let cap: i64 = msn_clamp_i64(if has_cap { cap_in } else { MMH_LASER_TRACTOR_CAP_J }, 0i64, MMH_LASER_TRACTOR_CAP_J)
+            out.push(MekLaserTractorBeamState {
+                energy_j: msn_clamp_i64(en, 0i64, cap),
+                energy_cap_j: cap,
+                facing: msn_clamp_u8(facing, 0u8, world_pool.FACE_COUNT - 1u8),
+                active: active,
+                inv: if has_inv { move inv_val } else { resource.Inventory.new(MMH_LASER_TRACTOR_SLOTS, 64i64) },
+            })
+        } else {
+            save.SaveReader.skip_field(mut sr, ef)
+        }
+    }
+    .Ok(())
+}
+
+priv fn msn_decode_heaters(
+    r: save.SaveReader,
+    f: save.SaveField,
+    mut out: Vec<MekHeaterState>,
+    mut budget: u64,
+    max_list: u64,
+) -> Result<(), str> {
+    let .Some(sr) = save.SaveReader.read_nested(r, f) else { return .Err("bad heaters") }
+    let per_ht: u64 = MSN_COMP_REC_HEATER_BYTES + MSN_INV_SLOT_BYTES_EST
+    loop {
+        let .Some(ef) = save.SaveReader.next_field(mut sr) else { break }
+        if ef.tag == 1u16 {
+            if out.len() >= max_list { return .Err("too many heaters") }
+            match msn_charge_comp_entry(ef, per_ht, mut budget) {
+                .Ok { .. } => {},
+                .Err { error } => return .Err(error),
+            }
+            let .Some(ir) = save.SaveReader.read_nested(sr, ef) else { return .Err("bad heater rec") }
+            let seen_f: u64 = 0u64
+            let is_res: bool = false
+            let en: i64 = 0i64
+            let has_cap: bool = false
+            let cap_in: i64 = 0i64
+            let has_usage: bool = false
+            let usage_in: i64 = 0i64
+            let fuel_rem: i64 = 0i64
+            let has_inv: bool = false
+            let inv_val: resource.Inventory = resource.Inventory.new(0u64, 64i64)
+            let has_temp: bool = false
+            let temp_in: i64 = 0i64
+            let last_heat: i64 = 0i64
+            let active: bool = false
+            loop {
+                let .Some(rf) = save.SaveReader.next_field(mut ir) else { break }
+                if !msn_mark_field_tag(rf.tag, 9u16, mut seen_f) { return .Err("duplicate field tag") }
+                if rf.tag == 1u16 {
+                    let .Some(v) = save.SaveReader.read_bool(ir, rf) else { return .Err("bad heater kind") }
+                    is_res = v
+                } else if rf.tag == 2u16 {
+                    let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad heater energy") }
+                    en = v
+                } else if rf.tag == 3u16 {
+                    let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad heater cap") }
+                    cap_in = v
+                    has_cap = true
+                } else if rf.tag == 4u16 {
+                    let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad heater usage") }
+                    usage_in = v
+                    has_usage = true
+                } else if rf.tag == 5u16 {
+                    let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad heater fuel") }
+                    fuel_rem = v
+                } else if rf.tag == 6u16 {
+                    let .Some(ib) = save.SaveReader.read_bytes(ir, rf) else { return .Err("bad heater inv") }
+                    let .Some(inv) = msn_decode_fixed_inv(ib, 1u64) else { return .Err("bad heater inv") }
+                    inv_val = move inv
+                    has_inv = true
+                } else if rf.tag == 7u16 {
+                    let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad heater temp") }
+                    temp_in = v
+                    has_temp = true
+                } else if rf.tag == 8u16 {
+                    let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad heater heat") }
+                    last_heat = v
+                } else if rf.tag == 9u16 {
+                    let .Some(v) = save.SaveReader.read_bool(ir, rf) else { return .Err("bad heater active") }
+                    active = v
+                } else {
+                    save.SaveReader.skip_field(mut ir, rf)
+                }
+            }
+            let cap: i64 = if is_res {
+                msn_clamp_i64(if has_cap { cap_in } else { MMH_HEATER_CAP_FE }, 0i64, MMH_HEATER_CAP_FE)
+            } else {
+                0i64
+            }
+            let usage: i64 = if is_res {
+                msn_clamp_i64(if has_usage { usage_in } else { MMH_HEATER_DEFAULT_USAGE_FE }, 0i64, resource.I64_MAX)
+            } else {
+                0i64
+            }
+            let f_rem: i32 = if is_res {
+                0i32
+            } else {
+                msn_clamp_i64_to_i32(fuel_rem, 0i32, 2_147_483_647i32)
+            }
+            out.push(MekHeaterState {
+                is_resistive: is_res,
+                energy: msn_clamp_i64(en, 0i64, cap),
+                energy_cap: cap,
+                usage_fe_per_tick: usage,
+                fuel_ticks_rem: f_rem,
+                fuel_inv: if has_inv { move inv_val } else { resource.Inventory.new(1u64, 64i64) },
+                temp_mk: msn_clamp_i64(if has_temp { temp_in } else { thermo.TEMP_AMBIENT_MK }, thermo.TEMP_ZERO_MK, MMH_HEATER_MAX_TEMP_MK),
+                last_heat_j: msn_clamp_i64(last_heat, 0i64, resource.I64_MAX),
+                active: active,
+            })
+        } else {
+            save.SaveReader.skip_field(mut sr, ef)
+        }
+    }
+    .Ok(())
+}
+
+priv fn msn_decode_pumps(
+    r: save.SaveReader,
+    f: save.SaveField,
+    mut out: Vec<MekPumpState>,
+    mut budget: u64,
+    max_list: u64,
+) -> Result<(), str> {
+    let .Some(sr) = save.SaveReader.read_nested(r, f) else { return .Err("bad pumps") }
+    let default_src: u64 = fluid_key(FLUID_WATER).bits
+    loop {
+        let .Some(ef) = save.SaveReader.next_field(mut sr) else { break }
+        if ef.tag == 1u16 {
+            if out.len() >= max_list { return .Err("too many pumps") }
+            match msn_charge_comp_entry(ef, MSN_COMP_REC_PUMP_BYTES, mut budget) {
+                .Ok { .. } => {},
+                .Err { error } => return .Err(error),
+            }
+            let .Some(ir) = save.SaveReader.read_nested(sr, ef) else { return .Err("bad pump rec") }
+            let seen_f: u64 = 0u64
+            let is_plen: bool = false
+            let en: i64 = 0i64
+            let has_cap: bool = false
+            let cap_in: i64 = 0i64
+            let fkey_in: u64 = 0u64
+            let fmb_in: i64 = 0i64
+            let has_fcap: bool = false
+            let fcap_in: i64 = 0i64
+            let has_src: bool = false
+            let src_in: u64 = default_src
+            let has_source_fluid: bool = false
+            let tick_acc_in: u32 = 0u32
+            let ops_done: u64 = 0u64
+            let upg: UpgradeCounts = UpgradeCounts.none()
+            let active: bool = false
+            loop {
+                let .Some(rf) = save.SaveReader.next_field(mut ir) else { break }
+                if !msn_mark_field_tag(rf.tag, 12u16, mut seen_f) { return .Err("duplicate field tag") }
+                if rf.tag == 1u16 {
+                    let .Some(v) = save.SaveReader.read_bool(ir, rf) else { return .Err("bad pump kind") }
+                    is_plen = v
+                } else if rf.tag == 2u16 {
+                    let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad pump energy") }
+                    en = v
+                } else if rf.tag == 3u16 {
+                    let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad pump cap") }
+                    cap_in = v
+                    has_cap = true
+                } else if rf.tag == 4u16 {
+                    let .Some(v) = save.SaveReader.read_u64(ir, rf) else { return .Err("bad pump fluid key") }
+                    fkey_in = v
+                } else if rf.tag == 5u16 {
+                    let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad pump fluid mb") }
+                    fmb_in = v
+                } else if rf.tag == 6u16 {
+                    let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad pump fluid cap") }
+                    fcap_in = v
+                    has_fcap = true
+                } else if rf.tag == 7u16 {
+                    let .Some(v) = save.SaveReader.read_u64(ir, rf) else { return .Err("bad pump src key") }
+                    src_in = v
+                    has_src = true
+                } else if rf.tag == 8u16 {
+                    let .Some(v) = save.SaveReader.read_bool(ir, rf) else { return .Err("bad pump has src") }
+                    has_source_fluid = v
+                } else if rf.tag == 9u16 {
+                    let .Some(v) = save.SaveReader.read_u32(ir, rf) else { return .Err("bad pump tick acc") }
+                    tick_acc_in = v
+                } else if rf.tag == 10u16 {
+                    let .Some(v) = save.SaveReader.read_u64(ir, rf) else { return .Err("bad pump ops") }
+                    ops_done = v
+                } else if rf.tag == 11u16 {
+                    let .Some(ub) = save.SaveReader.read_bytes(ir, rf) else { return .Err("bad pump upgrades") }
+                    let .Some(cu) = msn_decode_upgrades_7(ub) else { return .Err("bad pump upgrades") }
+                    upg = cu
+                } else if rf.tag == 12u16 {
+                    let .Some(v) = save.SaveReader.read_bool(ir, rf) else { return .Err("bad pump active") }
+                    active = v
+                } else {
+                    save.SaveReader.skip_field(mut ir, rf)
+                }
+            }
+            let max_ecap: i64 = upgrade_max_energy(MMH_PUMP_CAP_FE, upg)
+            let cap: i64 = msn_clamp_i64(if has_cap { cap_in } else { MMH_PUMP_CAP_FE }, 0i64, max_ecap)
+            let fcap: i64 = msn_clamp_i64(if has_fcap { fcap_in } else { MMH_PUMP_FLUID_CAP_MB }, 0i64, MMH_PUMP_FLUID_CAP_MB)
+            let (fk, fmb): (u64, i64) = msn_norm_tank(fkey_in, fmb_in, fcap)
+            let delay_i32: i32 = factory_ticks_for_speed(MMH_PUMP_BASE_TICKS, upg)
+            let delay: u32 = if delay_i32 <= 0i32 { 1u32 } else { delay_i32.to_u32() }
+            let tick_acc: u32 = if tick_acc_in >= delay { delay - 1u32 } else { tick_acc_in }
+            out.push(MekPumpState {
+                is_plenisher: is_plen,
+                energy: msn_clamp_i64(en, 0i64, cap),
+                energy_cap: cap,
+                fluid_key: fk,
+                fluid_mb: fmb,
+                fluid_cap_mb: fcap,
+                source_fluid_key: if has_src { src_in } else { default_src },
+                has_source_fluid: has_source_fluid,
+                tick_acc: tick_acc,
+                ops_done: ops_done,
+                upgrades: upg,
+                active: active,
+            })
+        } else {
+            save.SaveReader.skip_field(mut sr, ef)
+        }
+    }
+    .Ok(())
+}
+
+priv fn msn_decode_bins(
+    r: save.SaveReader,
+    f: save.SaveField,
+    mut out: Vec<MekBinState>,
+    mut budget: u64,
+    max_list: u64,
+) -> Result<(), str> {
+    let .Some(sr) = save.SaveReader.read_nested(r, f) else { return .Err("bad bins") }
+    loop {
+        let .Some(ef) = save.SaveReader.next_field(mut sr) else { break }
+        if ef.tag == 1u16 {
+            if out.len() >= max_list { return .Err("too many bins") }
+            match msn_charge_comp_entry(ef, MSN_COMP_REC_BIN_BYTES, mut budget) {
+                .Ok { .. } => {},
+                .Err { error } => return .Err(error),
+            }
+            let .Some(ir) = save.SaveReader.read_nested(sr, ef) else { return .Err("bad bin rec") }
+            let seen_f: u64 = 0u64
+            let tier_in: u8 = 0u8
+            let key_in: u64 = 0u64
+            let count_in: i64 = 0i64
+            let has_cap: bool = false
+            let cap_in: i64 = 0i64
+            let locked_in: bool = false
+            loop {
+                let .Some(rf) = save.SaveReader.next_field(mut ir) else { break }
+                if !msn_mark_field_tag(rf.tag, 5u16, mut seen_f) { return .Err("duplicate field tag") }
+                if rf.tag == 1u16 {
+                    let .Some(v) = save.SaveReader.read_u8(ir, rf) else { return .Err("bad bin tier") }
+                    tier_in = v
+                } else if rf.tag == 2u16 {
+                    let .Some(v) = save.SaveReader.read_u64(ir, rf) else { return .Err("bad bin key") }
+                    key_in = v
+                } else if rf.tag == 3u16 {
+                    let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad bin count") }
+                    count_in = v
+                } else if rf.tag == 4u16 {
+                    let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad bin cap") }
+                    cap_in = v
+                    has_cap = true
+                } else if rf.tag == 5u16 {
+                    let .Some(v) = save.SaveReader.read_bool(ir, rf) else { return .Err("bad bin locked") }
+                    locked_in = v
+                } else {
+                    save.SaveReader.skip_field(mut ir, rf)
+                }
+            }
+            let tier: u8 = msn_clamp_u8(tier_in, 0u8, 4u8)
+            let max_cap: i64 = mek_bin_capacity(tier)
+            let cap: i64 = msn_clamp_i64(if has_cap { cap_in } else { max_cap }, 0i64, max_cap)
+            let count: i64 = if key_in == 0u64 { 0i64 } else { msn_clamp_i64(count_in, 0i64, cap) }
+            let locked: bool = key_in != 0u64 && locked_in
+            let item_key: u64 = if count == 0i64 && !locked { 0u64 } else { key_in }
+            out.push(MekBinState {
+                tier: tier,
+                item_key: item_key,
+                count: count,
+                capacity: cap,
+                locked: locked,
+            })
+        } else {
+            save.SaveReader.skip_field(mut sr, ef)
+        }
+    }
+    .Ok(())
+}
+
+priv fn msn_decode_personal_storages(
+    r: save.SaveReader,
+    f: save.SaveField,
+    mut out: Vec<MekPersonalStorageState>,
+    mut budget: u64,
+    max_list: u64,
+) -> Result<(), str> {
+    let .Some(sr) = save.SaveReader.read_nested(r, f) else { return .Err("bad personal storages") }
+    let per_ps: u64 = MSN_COMP_REC_PERSONAL_BYTES + MMH_PERSONAL_SLOTS * MSN_INV_SLOT_BYTES_EST
+    loop {
+        let .Some(ef) = save.SaveReader.next_field(mut sr) else { break }
+        if ef.tag == 1u16 {
+            if out.len() >= max_list { return .Err("too many personal storages") }
+            match msn_charge_comp_entry(ef, per_ps, mut budget) {
+                .Ok { .. } => {},
+                .Err { error } => return .Err(error),
+            }
+            let .Some(ir) = save.SaveReader.read_nested(sr, ef) else { return .Err("bad personal storage rec") }
+            let seen_f: u64 = 0u64
+            let is_barrel: bool = false
+            let owner_id: u64 = 0u64
+            let sec_in: u8 = 0u8
+            let has_inv: bool = false
+            let inv_val: resource.Inventory = resource.Inventory.new(0u64, 64i64)
+            loop {
+                let .Some(rf) = save.SaveReader.next_field(mut ir) else { break }
+                if !msn_mark_field_tag(rf.tag, 4u16, mut seen_f) { return .Err("duplicate field tag") }
+                if rf.tag == 1u16 {
+                    let .Some(v) = save.SaveReader.read_bool(ir, rf) else { return .Err("bad personal kind") }
+                    is_barrel = v
+                } else if rf.tag == 2u16 {
+                    let .Some(v) = save.SaveReader.read_u64(ir, rf) else { return .Err("bad personal owner") }
+                    owner_id = v
+                } else if rf.tag == 3u16 {
+                    let .Some(v) = save.SaveReader.read_u8(ir, rf) else { return .Err("bad personal security") }
+                    sec_in = v
+                } else if rf.tag == 4u16 {
+                    let .Some(ib) = save.SaveReader.read_bytes(ir, rf) else { return .Err("bad personal inv") }
+                    let .Some(inv) = msn_decode_fixed_inv(ib, MMH_PERSONAL_SLOTS) else { return .Err("bad personal inv") }
+                    inv_val = move inv
+                    has_inv = true
+                } else {
+                    save.SaveReader.skip_field(mut ir, rf)
+                }
+            }
+            out.push(MekPersonalStorageState {
+                is_barrel: is_barrel,
+                owner_id: owner_id,
+                security_mode: msn_clamp_u8(sec_in, 0u8, 2u8),
+                inv: if has_inv { move inv_val } else { resource.Inventory.new(MMH_PERSONAL_SLOTS, 64i64) },
+            })
+        } else {
+            save.SaveReader.skip_field(mut sr, ef)
+        }
+    }
+    .Ok(())
+}
+
+priv fn msn_decode_aux_machines(
+    r: save.SaveReader,
+    f: save.SaveField,
+    mut out: Vec<MekAuxMachineState>,
+    mut budget: u64,
+    max_list: u64,
+) -> Result<(), str> {
+    let .Some(sr) = save.SaveReader.read_nested(r, f) else { return .Err("bad aux machines") }
+    let per_aux: u64 = MSN_COMP_REC_AUX_BYTES + 4u64 * MSN_INV_SLOT_BYTES_EST
+    loop {
+        let .Some(ef) = save.SaveReader.next_field(mut sr) else { break }
+        if ef.tag == 1u16 {
+            if out.len() >= max_list { return .Err("too many aux machines") }
+            match msn_charge_comp_entry(ef, per_aux, mut budget) {
+                .Ok { .. } => {},
+                .Err { error } => return .Err(error),
+            }
+            let .Some(ir) = save.SaveReader.read_nested(sr, ef) else { return .Err("bad aux machine rec") }
+            let seen_f: u64 = 0u64
+            let has_kind: bool = false
+            let kind_raw: u16 = 0u16
+            let en: i64 = 0i64
+            let has_ecap: bool = false
+            let ecap_in: i64 = 0i64
+            let has_rate: bool = false
+            let rate_in: i64 = 0i64
+            let prog_in: i64 = 0i64
+            let has_dur: bool = false
+            let dur_in: i64 = 0i64
+            let has_in: bool = false
+            let in_inv: resource.Inventory = resource.Inventory.new(0u64, 64i64)
+            let has_out: bool = false
+            let out_inv: resource.Inventory = resource.Inventory.new(0u64, 64i64)
+            let ci1_k: u64 = 0u64
+            let ci1_m: i64 = 0i64
+            let ci2_k: u64 = 0u64
+            let ci2_m: i64 = 0i64
+            let co_k: u64 = 0u64
+            let co_m: i64 = 0i64
+            let has_ccap: bool = false
+            let ccap_in: i64 = 0i64
+            let fo_k: u64 = 0u64
+            let fo_m: i64 = 0i64
+            let has_fcap: bool = false
+            let fcap_in: i64 = 0i64
+            let active: bool = false
+            loop {
+                let .Some(rf) = save.SaveReader.next_field(mut ir) else { break }
+                if !msn_mark_field_tag(rf.tag, 20u16, mut seen_f) { return .Err("duplicate field tag") }
+                if rf.tag == 1u16 {
+                    let .Some(v) = save.SaveReader.read_u16(ir, rf) else { return .Err("bad aux kind") }
+                    kind_raw = v
+                    has_kind = true
+                } else if rf.tag == 2u16 {
+                    let .Some(_) = save.SaveReader.read_u32(ir, rf) else { return .Err("bad aux machine type") }
+                } else if rf.tag == 3u16 {
+                    let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad aux energy") }
+                    en = v
+                } else if rf.tag == 4u16 {
+                    let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad aux cap") }
+                    ecap_in = v
+                    has_ecap = true
+                } else if rf.tag == 5u16 {
+                    let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad aux rate") }
+                    rate_in = v
+                    has_rate = true
+                } else if rf.tag == 6u16 {
+                    let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad aux progress") }
+                    prog_in = v
+                } else if rf.tag == 7u16 {
+                    let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad aux duration") }
+                    dur_in = v
+                    has_dur = true
+                } else if rf.tag == 8u16 {
+                    let .Some(ib) = save.SaveReader.read_bytes(ir, rf) else { return .Err("bad aux input inv") }
+                    let .Some(inv) = msn_decode_fixed_inv(ib, 2u64) else { return .Err("bad aux input inv") }
+                    in_inv = move inv
+                    has_in = true
+                } else if rf.tag == 9u16 {
+                    let .Some(ib) = save.SaveReader.read_bytes(ir, rf) else { return .Err("bad aux output inv") }
+                    let .Some(inv) = msn_decode_fixed_inv(ib, 2u64) else { return .Err("bad aux output inv") }
+                    out_inv = move inv
+                    has_out = true
+                } else if rf.tag == 10u16 {
+                    let .Some(v) = save.SaveReader.read_u64(ir, rf) else { return .Err("bad aux chem key") }
+                    ci1_k = v
+                } else if rf.tag == 11u16 {
+                    let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad aux chem mb") }
+                    ci1_m = v
+                } else if rf.tag == 12u16 {
+                    let .Some(v) = save.SaveReader.read_u64(ir, rf) else { return .Err("bad aux chem key") }
+                    ci2_k = v
+                } else if rf.tag == 13u16 {
+                    let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad aux chem mb") }
+                    ci2_m = v
+                } else if rf.tag == 14u16 {
+                    let .Some(v) = save.SaveReader.read_u64(ir, rf) else { return .Err("bad aux chem key") }
+                    co_k = v
+                } else if rf.tag == 15u16 {
+                    let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad aux chem mb") }
+                    co_m = v
+                } else if rf.tag == 16u16 {
+                    let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad aux chem cap") }
+                    ccap_in = v
+                    has_ccap = true
+                } else if rf.tag == 17u16 {
+                    let .Some(v) = save.SaveReader.read_u64(ir, rf) else { return .Err("bad aux fluid key") }
+                    fo_k = v
+                } else if rf.tag == 18u16 {
+                    let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad aux fluid mb") }
+                    fo_m = v
+                } else if rf.tag == 19u16 {
+                    let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad aux fluid cap") }
+                    fcap_in = v
+                    has_fcap = true
+                } else if rf.tag == 20u16 {
+                    let .Some(v) = save.SaveReader.read_bool(ir, rf) else { return .Err("bad aux active") }
+                    active = v
+                } else {
+                    save.SaveReader.skip_field(mut ir, rf)
+                }
+            }
+            if !has_kind { return .Err("missing aux machine kind") }
+            let .Some(bk) = mek_block_kind_from_u16(kind_raw) else { return .Err("bad aux machine kind") }
+            if !mmh_is_aux_machine_kind(bk) { return .Err("bad aux machine kind") }
+            let def: MekAuxMachineState = mmh_new_aux_machine(bk)
+            let ecap: i64 = msn_clamp_i64(if has_ecap { ecap_in } else { def.energy_cap }, 0i64, def.energy_cap)
+            let rate: i64 = msn_clamp_i64(if has_rate { rate_in } else { def.energy_per_tick }, 0i64, def.energy_per_tick)
+            let dur: i32 = msn_clamp_i64_to_i32(if has_dur { dur_in } else { def.duration.to_i64() }, 1i32, 2_147_483_646i32)
+            let prog: i32 = msn_clamp_i64_to_i32(prog_in, 0i32, dur)
+            let ccap: i64 = msn_clamp_i64(if has_ccap { ccap_in } else { MMH_AUX_MACHINE_TANK_CAP }, 0i64, MMH_AUX_MACHINE_TANK_CAP)
+            let fcap: i64 = msn_clamp_i64(if has_fcap { fcap_in } else { MMH_AUX_MACHINE_TANK_CAP }, 0i64, MMH_AUX_MACHINE_TANK_CAP)
+            let (nc1k, nc1m): (u64, i64) = msn_norm_tank(ci1_k, ci1_m, ccap)
+            let (nc2k, nc2m): (u64, i64) = msn_norm_tank(ci2_k, ci2_m, ccap)
+            let (ncok, ncom): (u64, i64) = msn_norm_tank(co_k, co_m, ccap)
+            let (nfok, nfom): (u64, i64) = msn_norm_tank(fo_k, fo_m, fcap)
+            def.energy = msn_clamp_i64(en, 0i64, ecap)
+            def.energy_cap = ecap
+            def.energy_per_tick = rate
+            def.progress = prog
+            def.duration = dur
+            if has_in { def.input_inv = move in_inv }
+            if has_out { def.output_inv = move out_inv }
+            def.chem_in_key = nc1k
+            def.chem_in_mb = nc1m
+            def.chem_in2_key = nc2k
+            def.chem_in2_mb = nc2m
+            def.chem_out_key = ncok
+            def.chem_out_mb = ncom
+            def.chem_cap = ccap
+            def.fluid_out_key = nfok
+            def.fluid_out_mb = nfom
+            def.fluid_cap = fcap
+            def.active = active
+            out.push(move def)
+        } else {
+            save.SaveReader.skip_field(mut sr, ef)
+        }
+    }
+    .Ok(())
+}
+
+priv fn msn_decode_utilities(
+    r: save.SaveReader,
+    f: save.SaveField,
+    mut out: Vec<MekUtilityBlockState>,
+    mut budget: u64,
+    max_list: u64,
+) -> Result<(), str> {
+    let .Some(sr) = save.SaveReader.read_nested(r, f) else { return .Err("bad utilities") }
+    loop {
+        let .Some(ef) = save.SaveReader.next_field(mut sr) else { break }
+        if ef.tag == 1u16 {
+            if out.len() >= max_list { return .Err("too many utilities") }
+            match msn_charge_comp_entry(ef, MSN_COMP_REC_UTIL_BYTES, mut budget) {
+                .Ok { .. } => {},
+                .Err { error } => return .Err(error),
+            }
+            let .Some(ir) = save.SaveReader.read_nested(sr, ef) else { return .Err("bad utility rec") }
+            let seen_f: u64 = 0u64
+            let has_kind: bool = false
+            let kind_raw: u16 = 0u16
+            let en: i64 = 0i64
+            let has_ecap: bool = false
+            let ecap_in: i64 = 0i64
+            let owner_id: u64 = 0u64
+            let sec_in: u8 = 0u8
+            let rs_in: u8 = world_pool.REDSTONE_IGNORE
+            let active: bool = false
+            let ticks_active: u64 = 0u64
+            let has_mask: bool = false
+            let mask_in: u32 = 0u32
+            let alarm_in: bool = false
+            loop {
+                let .Some(rf) = save.SaveReader.next_field(mut ir) else { break }
+                if !msn_mark_field_tag(rf.tag, 10u16, mut seen_f) { return .Err("duplicate field tag") }
+                if rf.tag == 1u16 {
+                    let .Some(v) = save.SaveReader.read_u16(ir, rf) else { return .Err("bad utility kind") }
+                    kind_raw = v
+                    has_kind = true
+                } else if rf.tag == 2u16 {
+                    let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad utility energy") }
+                    en = v
+                } else if rf.tag == 3u16 {
+                    let .Some(v) = save.SaveReader.read_i64(ir, rf) else { return .Err("bad utility cap") }
+                    ecap_in = v
+                    has_ecap = true
+                } else if rf.tag == 4u16 {
+                    let .Some(v) = save.SaveReader.read_u64(ir, rf) else { return .Err("bad utility owner") }
+                    owner_id = v
+                } else if rf.tag == 5u16 {
+                    let .Some(v) = save.SaveReader.read_u8(ir, rf) else { return .Err("bad utility security") }
+                    sec_in = v
+                } else if rf.tag == 6u16 {
+                    let .Some(v) = save.SaveReader.read_u8(ir, rf) else { return .Err("bad utility rs") }
+                    rs_in = v
+                } else if rf.tag == 7u16 {
+                    let .Some(v) = save.SaveReader.read_bool(ir, rf) else { return .Err("bad utility active") }
+                    active = v
+                } else if rf.tag == 8u16 {
+                    let .Some(v) = save.SaveReader.read_u64(ir, rf) else { return .Err("bad utility ticks") }
+                    ticks_active = v
+                } else if rf.tag == 9u16 {
+                    let .Some(v) = save.SaveReader.read_u32(ir, rf) else { return .Err("bad utility mask") }
+                    mask_in = v
+                    has_mask = true
+                } else if rf.tag == 10u16 {
+                    let .Some(v) = save.SaveReader.read_bool(ir, rf) else { return .Err("bad utility alarm") }
+                    alarm_in = v
+                } else {
+                    save.SaveReader.skip_field(mut ir, rf)
+                }
+            }
+            if !has_kind { return .Err("missing utility kind") }
+            let .Some(bk) = mek_block_kind_from_u16(kind_raw) else { return .Err("bad utility kind") }
+            if !mmh_is_utility_kind(bk) { return .Err("bad utility kind") }
+            let def: MekUtilityBlockState = mmh_new_utility(bk)
+            let ecap: i64 = msn_clamp_i64(if has_ecap { ecap_in } else { def.energy_cap }, 0i64, def.energy_cap)
+            let cmask: u32 = if bk == .DimensionalStabilizer {
+                (if has_mask { mask_in } else { def.chunk_mask_25 }) & 0x01FF_FFFFu32
+            } else {
+                0u32
+            }
+            out.push(MekUtilityBlockState {
+                kind: bk,
+                energy: msn_clamp_i64(en, 0i64, ecap),
+                energy_cap: ecap,
+                owner_id: owner_id,
+                security_mode: msn_clamp_u8(sec_in, 0u8, 2u8),
+                redstone_mode: msn_clamp_u8(rs_in, 0u8, world_pool.REDSTONE_NEVER),
+                active: active,
+                ticks_active: ticks_active,
+                chunk_mask_25: cmask,
+                alarm_sounding: bk == .IndustrialAlarm && alarm_in,
+            })
+        } else {
+            save.SaveReader.skip_field(mut sr, ef)
+        }
+    }
+    .Ok(())
+}
+
+priv fn msn_decode_miner_out_invs(
+    r: save.SaveReader,
+    f: save.SaveField,
+    mut out: Vec<resource.Inventory>,
+    mut budget: u64,
+    max_list: u64,
+) -> Result<(), str> {
+    let .Some(mr) = save.SaveReader.read_nested(r, f) else { return .Err("bad miner out invs") }
+    let per_mi: u64 = MSN_COMP_REC_MINER_INV_BYTES + MMH_MINER_INV_SLOTS * MSN_INV_SLOT_BYTES_EST
+    loop {
+        let .Some(ef) = save.SaveReader.next_field(mut mr) else { break }
+        if ef.tag == 1u16 {
+            if out.len() >= max_list { return .Err("too many miner out invs") }
+            match msn_charge_comp_entry(ef, per_mi, mut budget) {
+                .Ok { .. } => {},
+                .Err { error } => return .Err(error),
+            }
+            let .Some(ib) = save.SaveReader.read_bytes(mr, ef) else { return .Err("bad miner out inv") }
+            let .Some(inv) = msn_decode_fixed_inv(ib, MMH_MINER_INV_SLOTS) else { return .Err("bad miner out inv") }
+            out.push(move inv)
+        } else {
+            save.SaveReader.skip_field(mut mr, ef)
+        }
+    }
+    .Ok(())
+}
+
+priv fn msn_decode_miner_drop_keys(
+    r: save.SaveReader,
+    f: save.SaveField,
+    mut out: Vec<u64>,
+    mut budget: u64,
+    max_list: u64,
+) -> Result<(), str> {
+    let .Some(kr) = save.SaveReader.read_nested(r, f) else { return .Err("bad miner drop keys") }
+    loop {
+        let .Some(ef) = save.SaveReader.next_field(mut kr) else { break }
+        if ef.tag == 1u16 {
+            if out.len() >= max_list { return .Err("too many miner drop keys") }
+            match msn_charge_comp_entry(ef, MSN_COMP_REC_MINER_KEY_BYTES, mut budget) {
+                .Ok { .. } => {},
+                .Err { error } => return .Err(error),
+            }
+            let .Some(v) = save.SaveReader.read_u64(kr, ef) else { return .Err("bad miner drop key") }
+            let k: u64 = if v != 0u64 && resource.key_is_valid(resource.key_from_bits(v)) { v } else { 0u64 }
+            out.push(k)
+        } else {
+            save.SaveReader.skip_field(mut kr, ef)
+        }
+    }
+    .Ok(())
+}
+
+priv fn msn_decode_companion_tag(
+    r: save.SaveReader,
+    f: save.SaveField,
+    mut tmp: MekModState,
+    mut budget: u64,
+    mut seen_solars: Map<world_pool.DimPos, u64>,
+    max_list: u64,
+) -> Result<(), str> {
+    if f.tag == MSN_TLV_ADVANCED_SOLARS {
+        msn_decode_advanced_solars(r, f, mut tmp.advanced_solars, mut budget, mut seen_solars, max_list)
+    } else if f.tag == MSN_TLV_LASERS {
+        msn_decode_lasers(r, f, mut tmp.lasers, mut budget, max_list)
+    } else if f.tag == MSN_TLV_LASER_AMPLIFIERS {
+        msn_decode_laser_amplifiers(r, f, mut tmp.laser_amplifiers, mut budget, max_list)
+    } else if f.tag == MSN_TLV_LASER_TRACTOR_BEAMS {
+        msn_decode_laser_tractor_beams(r, f, mut tmp.laser_tractor_beams, mut budget, max_list)
+    } else if f.tag == MSN_TLV_HEATERS {
+        msn_decode_heaters(r, f, mut tmp.heaters, mut budget, max_list)
+    } else if f.tag == MSN_TLV_PUMPS {
+        msn_decode_pumps(r, f, mut tmp.pumps, mut budget, max_list)
+    } else if f.tag == MSN_TLV_BINS {
+        msn_decode_bins(r, f, mut tmp.bins, mut budget, max_list)
+    } else if f.tag == MSN_TLV_PERSONAL_STORAGES {
+        msn_decode_personal_storages(r, f, mut tmp.personal_storages, mut budget, max_list)
+    } else if f.tag == MSN_TLV_AUX_MACHINES {
+        msn_decode_aux_machines(r, f, mut tmp.aux_machines, mut budget, max_list)
+    } else if f.tag == MSN_TLV_UTILITIES {
+        msn_decode_utilities(r, f, mut tmp.utilities, mut budget, max_list)
+    } else if f.tag == MSN_TLV_MINER_OUT_INVS {
+        msn_decode_miner_out_invs(r, f, mut tmp.miner_out_invs, mut budget, max_list)
+    } else {
+        msn_decode_miner_drop_keys(r, f, mut tmp.miner_drop_keys, mut budget, max_list)
+    }
 }
 
 priv fn msn_decode_mek_mtlv(
@@ -3216,7 +4923,8 @@ priv fn msn_decode_mek_mtlv(
         return .Err("unsupported mtlv schema version")
     }
     let tmp: MekModState = MekModState.new()
-    let seen_tags: u64 = 0u64
+    let seen_tags_lo: u64 = 0u64
+    let seen_tags_hi: u64 = 0u64
     let flags: u8 = 0u8
     let dims: Vec<i32> = Vec.new<i32>()
     let has_dims: bool = false
@@ -3233,6 +4941,7 @@ priv fn msn_decode_mek_mtlv(
     let seen_tp_pos: Map<world_pool.DimPos, u64> = Map.new<world_pool.DimPos, u64>()
     let seen_tp_ids: Set<u64> = Set.new<u64>()
     let seen_cb: Map<world_pool.DimPos, u64> = Map.new<world_pool.DimPos, u64>()
+    let seen_solars: Map<world_pool.DimPos, u64> = Map.new<world_pool.DimPos, u64>()
     let max_list: u64 = MEK_SAVE_MAX_LIST_LEN.to_u64()
     let max_chan: u8 = (graph.CHANNEL_COUNT - 1u32).to_u8()
     let kind_mask_all: u8 = resource.kind_mask_all()
@@ -3240,11 +4949,9 @@ priv fn msn_decode_mek_mtlv(
     loop {
         let .Some(f) = save.SaveReader.next_field(mut r) else { break }
         if msn_is_known_top_tag(f.tag) {
-            let bit: u64 = 1u64 << f.tag.to_u64()
-            if (seen_tags & bit) != 0u64 {
+            if !msn_mark_top_tag(f.tag, mut seen_tags_lo, mut seen_tags_hi) {
                 return .Err("duplicate mtlv tag")
             }
-            seen_tags = seen_tags | bit
         }
         if f.tag == MSN_TLV_TICK {
             let .Some(v) = save.SaveReader.read_u64(r, f) else { return .Err("bad tick") }
@@ -4449,6 +6156,11 @@ priv fn msn_decode_mek_mtlv(
                 amount_mb: clamped_amt,
                 capacity_mb: cap,
             }
+        } else if f.tag >= MSN_TLV_ADVANCED_SOLARS && f.tag <= MSN_TLV_MINER_DROP_KEYS {
+            match msn_decode_companion_tag(r, f, mut tmp, mut budget, mut seen_solars, max_list) {
+                .Ok { .. } => {},
+                .Err { error } => return .Err(error),
+            }
         } else {
             save.SaveReader.skip_field(mut r, f)
         }
@@ -4567,13 +6279,29 @@ pub fn decode_mek_mtlv(raw: [u8], mut st: MekModState) -> Result<MekSaveSummary,
 }
 
 /// Encodes `st` as an authenticated `save.WorldSaveEnvelope` wrapping `encode_mek_mtlv(st)`.
+/// Returns an empty vector if the encoded envelope or its nested payloads exceed the shared
+/// cumulative decode budget, allowing callers to preserve the previous readable save blob.
 pub fn encode_mek_mtlv_envelope(st: MekModState, compress: bool) -> Vec<u8> {
-    let tlv: Vec<u8> = encode_mek_mtlv(st)
-    try {
-        save.encode_world_save_envelope(MEK_NS, MEK_MTLV_ENVELOPE_VERSION, st.tick, tlv.view_of(), compress)?
-    } catch {
-        e => msn_fail_encode_blob(e),
+    let .Some((tlv, sub_charged)) = msn_encode_mek_mtlv(st) else {
+        return Vec.new<u8>()
     }
+    let env_res: Result<Vec<u8>, save.SaveError> =
+        try save.encode_world_save_envelope(MEK_NS, MEK_MTLV_ENVELOPE_VERSION, st.tick, tlv.view_of(), compress)
+    let env: Vec<u8> = match env_res {
+        .Ok { value } => move value,
+        .Err { .. } => return Vec.new<u8>(),
+    }
+    let hdr_res: Result<save.BlobFrame, save.SaveError> = try save.inspect_blob(env.view_of())
+    let outer_raw_len: u64 = match hdr_res {
+        .Ok { value } => value.raw_len.to_u64(),
+        .Err { .. } => return Vec.new<u8>(),
+    }
+    let max_budget: u64 = MEK_SAVE_MAX_RAW_BYTES.to_u64()
+    let used: u64 = if outer_raw_len > tlv.len() { outer_raw_len } else { tlv.len() }
+    if env.len() > max_budget || used > max_budget || sub_charged > max_budget - used {
+        return Vec.new<u8>()
+    }
+    move env
 }
 
 /// Decodes and verifies a `save.WorldSaveEnvelope` wrapping `encode_mek_mtlv`, leaving `st`

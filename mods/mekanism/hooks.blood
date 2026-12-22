@@ -60,6 +60,7 @@ priv const MHK_INITIAL_LOAD_BUF_BYTES: u64 = 65_536u64
 priv const MHK_NET_BUF_BYTES: u64 = 512u64
 priv const MHK_DEFAULT_SEED: u64 = 0x4D45_4B41_4E49_534Du64
 priv const MHK_LIVE_HANDLE_CFG_KEY: str = "mekanism.__live_state_handle"
+priv const MHK_PENDING_GPU_UNREG_CFG_KEY: str = "mekanism.__pending_gpu_unregisters"
 priv const MHK_MAGIC_CAM: u32 = 0x4D4B_434Du32
 priv const MHK_MAGIC_INTERACT: u32 = 0x4D4B_494Eu32
 priv const MHK_TIME_WRAP_NS: u64 = 1_000_000_000_000u64
@@ -4438,8 +4439,8 @@ priv fn mhk_snapshot_of(live: MekLiveState, persisted: bool) -> MekLiveSnapshot 
     }
 }
 
-priv fn mhk_load_handle() -> u64 needs { marrow.Save } {
-    let raw: str = marrow.Save.cfg_get(MHK_LIVE_HANDLE_CFG_KEY, "")
+priv fn mhk_load_hex_handle(key: str) -> u64 needs { marrow.Save } {
+    let raw: str = marrow.Save.cfg_get(key, "")
     if raw.len() == 0u64 || raw.len() > 16u64 {
         return 0u64
     }
@@ -4448,6 +4449,90 @@ priv fn mhk_load_handle() -> u64 needs { marrow.Save } {
     } catch {
         std.Malformed { .. } => 0u64,
         std.Overflow { .. } => 0u64,
+    }
+}
+
+priv fn mhk_load_handle() -> u64 needs { marrow.Save } {
+    mhk_load_hex_handle(MHK_LIVE_HANDLE_CFG_KEY)
+}
+
+priv fn mhk_push_unique_u32(mut dst: Vec<u32>, id: u32) {
+    if id == 0u32 {
+        return
+    }
+    let i: u64 = 0u64
+    while i < dst.len() {
+        if dst[i] == id {
+            return
+        }
+        i += 1u64
+    }
+    dst.push(id)
+}
+
+priv fn mhk_stash_pending_gpu_unregisters(mut src: Vec<u32>) needs { marrow.Save } {
+    if src.len() == 0u64 {
+        return
+    }
+    let eh: u64 = mhk_load_hex_handle(MHK_PENDING_GPU_UNREG_CFG_KEY)
+    if eh != 0u64 {
+        if std.hot.try_box_claim<Vec<u32>>(eh) is .Claimed { value } {
+            let queued: Vec<u32> = move value
+            let i: u64 = 0u64
+            while i < src.len() {
+                mhk_push_unique_u32(mut queued, src[i])
+                i += 1u64
+            }
+            src.clear()
+            let _: Option<Vec<u32>> = std.hot.try_box_put<Vec<u32>>(eh, move queued)
+            return
+        }
+    }
+    let moved: Vec<u32> = std.mem.replace(mut src, Vec.new<u32>())
+    let new_h: u64 = match std.hot.try_box_new_shared<Vec<u32>>(move moved) {
+        .Ok(val) => val,
+        .Err(_) => return,
+    }
+    let hex: str = std.text.fmt_hex_u64(new_h, 16u64)
+    marrow.Save.cfg_set(MHK_PENDING_GPU_UNREG_CFG_KEY, hex)
+    if mhk_load_hex_handle(MHK_PENDING_GPU_UNREG_CFG_KEY) != new_h {
+        let _: bool = std.hot.try_box_drop<Vec<u32>>(new_h)
+    }
+}
+
+priv fn mhk_take_stashed_gpu_unregisters() -> Vec<u32> needs { marrow.Save } {
+    let eh: u64 = mhk_load_hex_handle(MHK_PENDING_GPU_UNREG_CFG_KEY)
+    if eh == 0u64 {
+        return Vec.new<u32>()
+    }
+    marrow.Save.cfg_set(MHK_PENDING_GPU_UNREG_CFG_KEY, "")
+    match std.hot.try_box_into_inner<Vec<u32>>(eh) {
+        .Some(v) => move v,
+        .None => {
+            let _: bool = std.hot.try_box_drop<Vec<u32>>(eh)
+            Vec.new<u32>()
+        },
+    }
+}
+
+priv fn mhk_restore_pending_gpu_unregisters(mut dst: Vec<u32>) needs { marrow.Save } {
+    let stashed: Vec<u32> = mhk_take_stashed_gpu_unregisters()
+    let i: u64 = 0u64
+    while i < stashed.len() {
+        mhk_push_unique_u32(mut dst, stashed[i])
+        i += 1u64
+    }
+}
+
+priv fn mhk_drain_stashed_gpu_unregisters() needs { marrow.GpuV2, marrow.Save } {
+    let stashed: Vec<u32> = mhk_take_stashed_gpu_unregisters()
+    let i: u64 = 0u64
+    while i < stashed.len() {
+        let id: u32 = stashed[i]
+        if id != 0u32 {
+            let _: bool = marrow.GpuV2.mesh_unregister(id)
+        }
+        i += 1u64
     }
 }
 
@@ -4460,7 +4545,9 @@ priv fn mhk_acquire_live_state() -> MhkLiveAcquire needs { marrow.Save } {
             .Invalid => {},
         }
     }
-    let new_h: u64 = match std.hot.try_box_new_shared<MekLiveState>(MekLiveState.new()) {
+    let fresh: MekLiveState = MekLiveState.new()
+    mhk_restore_pending_gpu_unregisters(mut fresh.render_cache.pending_unregisters)
+    let new_h: u64 = match std.hot.try_box_new_shared<MekLiveState>(move fresh) {
         .Ok(val) => val,
         .Err(err_st) => return .Ready { handle: 0u64, persisted: false, state: move err_st },
     }
@@ -5882,6 +5969,7 @@ pub fn mek_reset_live_state() needs { marrow.Save } {
         if std.hot.try_box_claim<MekLiveState>(h) is .Claimed { value } {
             let live: MekLiveState = move value
             MekRenderCache.invalidate(mut live.render_cache)
+            mhk_stash_pending_gpu_unregisters(mut live.render_cache.pending_unregisters)
             live.render_last_stats = MekRenderStats.zero()
             let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h, move live)
         }
@@ -6071,6 +6159,7 @@ pub fn on_shutdown() needs { marrow.Core, marrow.GpuV2, marrow.WorldRead, marrow
         let _tick: u64 = marrow.Core.tick()
         marrow.Core.log(marrow.LogLevel.Info, "mekanism: shutdown (idle)")
     }
+    mhk_drain_stashed_gpu_unregisters()
 }
 
 /// Canonical SDK v2 `HOOK_CLIENT_TICK` entrypoint (`bmod_entry`): advances `MekLiveState.tick_client`
@@ -6548,6 +6637,7 @@ pub fn on_world_load() -> bool needs { marrow.Core, marrow.GpuV2, marrow.WorldRe
             let live: MekLiveState = move state
             defer mhk_release_live_state(handle, persisted, move live)
             MekRenderCache.release_gpu_handles(mut live.render_cache)
+            mhk_drain_stashed_gpu_unregisters()
             live.render_last_stats = MekRenderStats.zero()
             live.gui_sdk = MekGuiSdkState.new()
             live.last_gui_handle = world_pool.WORLD_HANDLE_INVALID

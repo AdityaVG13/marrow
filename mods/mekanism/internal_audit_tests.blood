@@ -808,3 +808,101 @@ test "miat_render_nan_handle_leak_hud_hidden_and_ghost_eof" {
     assert plive.state.multiblocks.tanks[0u64].amount + nb_amt == 10_000i64
     assert nb_amt <= 250i64
 }
+
+test "miat_tx_compaction_save_budget_and_reset_gpu_unregisters" {
+    // 1. Breaking transmitter A and saving/reloading compacts B and C node IDs cleanly
+    // in both world_payload and in-flight TransitRing packets (dead targets map to dead sentinel).
+    let st: MekModState = MekModState.new()
+    assert mek_on_block_place(mut st, "basic_logistical_transporter", 0i32, 0i32, 64i32, 0i32)
+    assert mek_on_block_place(mut st, "basic_logistical_transporter", 0i32, 1i32, 64i32, 0i32)
+    assert mek_on_block_place(mut st, "basic_logistical_transporter", 0i32, 2i32, 64i32, 0i32)
+    let .Some(na) = mek_world_payload_at(st, 0i32, 0i32, 64i32, 0i32) else { assert false; return }
+    let .Some(nb) = mek_world_payload_at(st, 0i32, 1i32, 64i32, 0i32) else { assert false; return }
+    let .Some(nc) = mek_world_payload_at(st, 0i32, 2i32, 64i32, 0i32) else { assert false; return }
+    assert na == 0u32 && nb == 1u32 && nc == 2u32
+
+    let k_item: resource.ResourceKey = item_key(42u32)
+    assert TransitRing.spawn_packet(mut st.transit, k_item, 3i64, 0u8, nb, nc, 0u8, 4_096u32).is_some()
+    assert TransitRing.spawn_packet(mut st.transit, k_item, 7i64, 0u8, nb, na, 0u8, 4_096u32).is_some()
+    let _: Vec<(u64, i64)> = mek_on_block_break(mut st, 0i32, 0i32, 64i32, 0i32)
+
+    let saved: Vec<u8> = mek_on_world_save(mut st)
+    let loaded: MekModState = MekModState.new()
+    assert mek_on_world_load(mut loaded, saved.view_of()) is .Ok(_)
+    let .Some(lb) = mek_world_payload_at(loaded, 0i32, 1i32, 64i32, 0i32) else { assert false; return }
+    let .Some(lc) = mek_world_payload_at(loaded, 0i32, 2i32, 64i32, 0i32) else { assert false; return }
+    assert lb == 0u32 && lc == 1u32
+    assert loaded.transit.active_count == 2u32
+    let found_bc: bool = false
+    let found_ba: bool = false
+    let pi: u32 = 0u32
+    while pi < loaded.transit.high_water {
+        let pu: u64 = pi.to_u64()
+        if loaded.transit.active[pu] != 0u8 {
+            if loaded.transit.amounts[pu] == 3i64 {
+                assert loaded.transit.cur_nodes[pu] == 0u32
+                assert loaded.transit.dst_nodes[pu] == 1u32
+                assert loaded.transit.origin_nodes[pu] == 0u32
+                found_bc = true
+            } else if loaded.transit.amounts[pu] == 7i64 {
+                assert loaded.transit.cur_nodes[pu] == 0u32
+                assert loaded.transit.dst_nodes[pu] == MSN_TX_NODE_DEAD
+                assert loaded.transit.origin_nodes[pu] == 0u32
+                found_ba = true
+            }
+        }
+        pi += 1u32
+    }
+    assert found_bc && found_ba
+
+    // 2. Oversized save exceeding cumulative decode budget is rejected before replacing
+    // the previous readable save blob, keeping live.dirty true.
+    let bsim = marrow.sim_new()
+    defer marrow.sim_close(move bsim)
+    let live: MekLiveState = MekLiveState.new()
+    assert mek_on_block_place(mut live.state, "laser", 0i32, 5i32, 64i32, 5i32)
+    live.dirty = true
+    provide { marrow.SimHostV2(bsim) } {
+        assert MekLiveState.save_world(mut live)
+    }
+    assert !live.dirty
+    let need_ab: u64 = 42_000u64
+    assert need_ab <= MEK_SAVE_MAX_LIST_LEN.to_u64()
+    let ai: u64 = 0u64
+    while ai < need_ab {
+        live.state.assemblicators.push(FormulaicAssemblicator.new())
+        ai += 1u64
+    }
+    live.dirty = true
+    provide { marrow.SimHostV2(bsim) } {
+        assert !MekLiveState.save_world(mut live)
+    }
+    assert live.dirty
+    let prev: MekLiveState = MekLiveState.new()
+    provide { marrow.SimHostV2(bsim) } {
+        assert MekLiveState.load_world(mut prev)
+    }
+    assert prev.state.lasers.len() == 1u64 && prev.state.assemblicators.len() == 0u64
+
+    // 3. mek_reset_live_state preserves pending GPU mesh unregisters until on_shutdown drains them.
+    let gsim = marrow.sim_new()
+    defer marrow.sim_close(move gsim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(gsim, |mut s: marrow.SimState| {
+        s.viewport_w = 1280i32
+        s.viewport_h = 720i32
+    })
+    let seed: MekLiveState = MekLiveState.new()
+    assert mek_on_block_place(mut seed.state, "basic_energy_cube", 0i32, 0i32, 64i32, 0i32)
+    provide { marrow.SimHostV2(gsim) } {
+        assert MekLiveState.save_world(mut seed)
+        on_init()
+        assert on_world_load()
+        assert mek_stage_render_camera(MekRenderCamera { dim: 0i32, x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+        on_world_render_instanced()
+        assert miat_sim_upload_count(gsim) > 0u64
+        mek_reset_live_state()
+        assert !mek_live_state_snapshot().present
+        on_shutdown()
+    }
+    assert miat_sim_upload_count(gsim) == 0u64
+}
