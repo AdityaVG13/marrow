@@ -3610,3 +3610,504 @@ test "v142_rt_gl_aux_terrain_queue_bound_and_offline_clear" {
     assert gl_api.mock_gl_is_clean(mock)
 }
 
+priv fn ivt_v208_block_def(map_color: u32) -> content.BlockDef {
+    content.BlockDef {
+        id_hash: 0u64,
+        name_off: 0u32,
+        name_len: 0u32,
+        hardness: 1.0f32,
+        blast_res: 1.0f32,
+        light_level: 0u8,
+        min_tool_tier: 0u8,
+        tool_kind_mask: 0u16,
+        render_layer: 0u8,
+        flags: 0u32,
+        state_bits: 0u16,
+        model_id: 0u32,
+        loot_table_id: 0u32,
+        map_color: map_color,
+    }
+}
+
+priv fn ivt_v208_build_cube_pack(state_count: u32, cube_a: u32, cube_b: u32) -> Vec<u8> {
+    let total: u64 = 32u64 + state_count.to_u64() * 16u64
+    let out: Vec<u8> = Vec.filled<u8>(total, 0u8)
+    wire.put_u32_le(mut out.view_of_mut(), 0u64, 0x3244_4D4Du32)
+    wire.put_u32_le(mut out.view_of_mut(), 4u64, 1u32)
+    wire.put_u32_le(mut out.view_of_mut(), 12u64, state_count)
+    wire.put_u32_le(mut out.view_of_mut(), 28u64, total.to_u32())
+    let si: u32 = 0u32
+    while si < state_count {
+        let off: u64 = 32u64 + si.to_u64() * 16u64
+        let is_cube: bool = si == cube_a || si == cube_b
+        out[off + 7u64] = if is_cube { 4u8 } else { 0u8 }
+        wire.put_u16_le(mut out.view_of_mut(), off + 8u64, if is_cube { 1u16 } else { 0xFFFFu16 })
+        wire.put_u32_le(mut out.view_of_mut(), off + 12u64, 0xFFFF_FFFFu32)
+        si += 1u32
+    }
+    out
+}
+
+priv fn ivt_v208_build_indirect_rec(dim: i32, sx: i32, sy: i32, sz: i32, state_id: u16) -> Vec<u8> {
+    let total: u64 = ING_HDR_BYTES + 8u64 + 256u64 * 8u64
+    let out: Vec<u8> = Vec.filled<u8>(total, 0u8)
+    wire.put_u32_le(mut out.view_of_mut(), 0u64, total.to_u32())
+    out[4u64] = ING_OP_INDIRECT
+    out[5u64] = 4u8
+    wire.put_u16_le(mut out.view_of_mut(), 6u64, (15u16 << 4u16))
+    wire.put_i32_le(mut out.view_of_mut(), 8u64, dim)
+    wire.put_i32_le(mut out.view_of_mut(), 12u64, sx)
+    wire.put_i32_le(mut out.view_of_mut(), 16u64, sy)
+    wire.put_i32_le(mut out.view_of_mut(), 20u64, sz)
+    wire.put_u16_le(mut out.view_of_mut(), 24u64, 2u16)
+    wire.put_u16_le(mut out.view_of_mut(), 26u64, 256u16)
+    wire.put_u16_le(mut out.view_of_mut(), ING_HDR_BYTES, 0u16)
+    wire.put_u16_le(mut out.view_of_mut(), ING_HDR_BYTES + 2u64, state_id)
+    wire.put_u64_le(mut out.view_of_mut(), ING_HDR_BYTES + 8u64, 1u64)
+    out
+}
+
+priv fn ivt_v208_build_uniform_rec(dim: i32, sx: i32, sy: i32, sz: i32, state_id: u16) -> Vec<u8> {
+    let total: u64 = ING_HDR_BYTES + 8u64
+    let out: Vec<u8> = Vec.filled<u8>(total, 0u8)
+    wire.put_u32_le(mut out.view_of_mut(), 0u64, total.to_u32())
+    out[4u64] = ING_OP_UNIFORM
+    wire.put_u16_le(mut out.view_of_mut(), 6u64, (15u16 << 4u16))
+    wire.put_i32_le(mut out.view_of_mut(), 8u64, dim)
+    wire.put_i32_le(mut out.view_of_mut(), 12u64, sx)
+    wire.put_i32_le(mut out.view_of_mut(), 16u64, sy)
+    wire.put_i32_le(mut out.view_of_mut(), 20u64, sz)
+    wire.put_u16_le(mut out.view_of_mut(), 24u64, 1u16)
+    wire.put_u16_le(mut out.view_of_mut(), ING_HDR_BYTES, state_id)
+    out
+}
+
+priv fn ivt_v208_build_unload_sec(dim: i32, sx: i32, sy: i32, sz: i32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled<u8>(ING_HDR_BYTES, 0u8)
+    wire.put_u32_le(mut out.view_of_mut(), 0u64, ING_HDR_BYTES.to_u32())
+    out[4u64] = ING_OP_UNLOAD_SEC
+    wire.put_i32_le(mut out.view_of_mut(), 8u64, dim)
+    wire.put_i32_le(mut out.view_of_mut(), 12u64, sx)
+    wire.put_i32_le(mut out.view_of_mut(), 16u64, sy)
+    wire.put_i32_le(mut out.view_of_mut(), 20u64, sz)
+    out
+}
+
+priv fn ivt_v208_terrain_state() -> (u32, bool, bool) needs { RtC } {
+    let ah: u64 = RtC.mrt_slot_get(SLOT_GL_AUX)
+    if ah == 0u64 {
+        return (0u32, false, false)
+    }
+    let a: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+    defer std.hot.box_put<RtGlAux>(ah, move a)
+    let opt: Option<gpu.VesselTerrainPipeline> = std.mem.replace<Option<gpu.VesselTerrainPipeline>>(
+        mut a.terrain_pipe,
+        .None,
+    )
+    let active: u32 = 0u32
+    if opt is .Some(tp) {
+        active = tp.active_sections
+        a.terrain_pipe = .Some(move tp)
+    }
+    (active, a.terrain_pending_clear, a.terrain_pending_resync)
+}
+
+test "v208_icon_drain_syncs_mmdl_before_deferred_and_published_migration" {
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { sys.SysC, RtC, std.sys.SystemFs } {
+        provide { gl_api.MockGlDispatch(mock) } {
+            let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+            let dummy_png: Vec<u8> = ivt_make_solid_png(120u8, 130u8, 140u8)
+            cb.add_asset("assets/testmod/textures/item/pin.png", dummy_png.view_of())
+            let clot_img: Vec<u8> = cb.finish()
+            let clot_addr: u64 = test_alloc_copy(clot_img.view_of())
+            defer RtC.mrt_free(clot_addr)
+
+            let core: RuntimeCore = RuntimeCore.new()
+            core.gl_ready = true
+            core.clot_addrs[0u64] = clot_addr
+            core.clot_lens[0u64] = clot_img.len()
+            core.clot_gens[0u64] = 1u64
+
+            rt_gl_aux_reset_offline()
+            let ah: u64 = rt_gl_aux_ensure_slot()
+            let k_apple: u64 = content.id_hash_full("minecraft:apple")
+            let k_alias: u64 = content.id_hash_full("minecraft:apple_alias")
+            let px: [u8; 4] = [0x10u8, 0xA0u8, 0x20u8, 0xFFu8]
+
+            // 1. Deferred migration with active item draws latches clot slots before early return,
+            //    so the next frame publishes the staged atlas instead of wiping and re-migrating it.
+            let ctx: ui.UiContext = ui.UiContext.new()
+            ui.init_gpu_gl(mut ctx)
+            defer ui.destroy_gpu_gl(mut ctx)
+            assert ui.queue_item_icon_rgba8(mut ctx, k_apple, px, 1u32, 1u32) == 0i32
+            ui.register_icon_slot(mut ctx, k_alias, 0u16)
+            ui.flush_gpu_gl(mut ctx)
+            let owned_tex: u32 = ctx.item_array_tex
+            assert ctx.item_array_owned && owned_tex != 0u32
+
+            ui.begin_frame_logical(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+            assert ui.draw_item_icon_uv_layer(mut ctx, k_apple, 0xFFFF_FFFFu32, marrow.rect(0.0f32, 0.0f32, 16.0f32, 16.0f32))
+            assert ui.has_pending_item_draws(ctx)
+            assert rt_gl_aux_drain_icons(core, mut ctx) == 0u32
+
+            let a1: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+            let arr_tex: u32 = a1.icon_atlas.tex_array
+            let gen1: u32 = a1.icon_atlas.generation
+            assert arr_tex != 0u32 && arr_tex != owned_tex
+            assert a1.pending_migrate_ready
+            assert a1.icon_atlas.used == 1u16
+            assert !a1.mmdl_dirty && rt_gl_aux_slots_match(a1, core)
+            std.hot.box_put<RtGlAux>(ah, move a1)
+            ui.flush_gpu_gl(mut ctx)
+
+            rt_gl_aux_stage_missing_icons(core, mut ctx)
+            assert !ctx.item_array_owned && ctx.item_array_tex == arr_tex
+            assert ui.lookup_item_icon_uv_layer(ctx, k_apple) is .Some(_)
+            assert ui.lookup_item_icon_uv_layer(ctx, k_alias) == ui.lookup_item_icon_uv_layer(ctx, k_apple)
+            let a2: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+            assert !a2.pending_migrate_ready
+            assert a2.icon_atlas.used == 1u16
+            assert a2.icon_atlas.generation == gen1
+            std.hot.box_put<RtGlAux>(ah, move a2)
+
+            assert !rt_gl_aux_prepare_icon_work(core, mut ctx)
+            ui.flush_gpu_gl(mut ctx)
+
+            // 2. Immediate published migration with zero queued bakes also latches clot slots,
+            //    and a real clot generation change still invalidates the atlas.
+            rt_gl_aux_destroy_gpu()
+            let ctx2: ui.UiContext = ui.UiContext.new()
+            ui.init_gpu_gl(mut ctx2)
+            defer ui.destroy_gpu_gl(mut ctx2)
+            assert ui.queue_item_icon_rgba8(mut ctx2, k_apple, px, 1u32, 1u32) == 0i32
+            ui.flush_gpu_gl(mut ctx2)
+            assert rt_gl_aux_drain_icons(core, mut ctx2) == 0u32
+            assert !ctx2.item_array_owned
+            assert !rt_gl_aux_prepare_icon_work(core, mut ctx2)
+            let a3: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+            assert a3.icon_atlas.used == 1u16
+            assert !a3.mmdl_dirty && rt_gl_aux_slots_match(a3, core)
+            std.hot.box_put<RtGlAux>(ah, move a3)
+
+            core.clot_gens[0u64] = 2u64
+            let _: bool = rt_gl_aux_prepare_icon_work(core, mut ctx2)
+            let a4: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+            assert a4.icon_atlas.used == 0u16
+            assert a4.mmdl_dirty
+            std.hot.box_put<RtGlAux>(ah, move a4)
+
+            rt_gl_aux_destroy_gpu()
+        }
+    }
+    assert gl_api.mock_gl_is_clean(mock)
+}
+
+test "v208_icon_vfs_mcnt_block_map_color_tints_only_tintindex_faces" {
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { sys.SysC, RtC, std.sys.SystemFs } {
+        provide { gl_api.MockGlDispatch(mock) } {
+            let white_png: Vec<u8> = ivt_make_solid_png(255u8, 255u8, 255u8)
+            let cpb0: content.ContentPackBuilder = content.ContentPackBuilder.new()
+            content.ContentPackBuilder.add_block(mut cpb0, "enderio", "clear_glass_purple", ivt_v208_block_def(0x7F3F_B2FFu32))
+            content.ContentPackBuilder.add_block(mut cpb0, "enderio", "clear_glass_plain", ivt_v208_block_def(0u32))
+            content.ContentPackBuilder.add_block(mut cpb0, "enderio", "alloy_smelter", ivt_v208_block_def(0x2030_40FFu32))
+            content.ContentPackBuilder.add_block(mut cpb0, "enderio", "tinted_flat_block", ivt_v208_block_def(0xFF00_00FFu32))
+            content.ContentPackBuilder.add_block(mut cpb0, "enderio", "mixed_tint_block", ivt_v208_block_def(0xFF20_20FFu32))
+            content.ContentPackBuilder.add_block(mut cpb0, "enderio", "no_asset_block", ivt_v208_block_def(0x1122_33FFu32))
+            let mcnt0: Vec<u8> = content.ContentPackBuilder.finish(move cpb0)
+
+            let cb0: pack.ClotBuilder = pack.ClotBuilder.new()
+            cb0.set_section_bytes(pack.SECT_CONTENT_DEFS, 6u32, mcnt0.view_of())
+            cb0.add_asset("assets/enderio/textures/block/glass_gray.png", white_png.view_of())
+            cb0.add_asset(
+                "assets/enderio/models/block/tinted_cube_all.json",
+                "{\"elements\":[{\"from\":[0,0,0],\"to\":[16,16,16],\"faces\":{\"down\":{\"texture\":\"#all\",\"tintindex\":0},\"up\":{\"texture\":\"#all\",\"tintindex\":0},\"north\":{\"texture\":\"#all\",\"tintindex\":0},\"south\":{\"texture\":\"#all\",\"tintindex\":0},\"west\":{\"texture\":\"#all\",\"tintindex\":0},\"east\":{\"texture\":\"#all\",\"tintindex\":0}}}]}",
+            )
+            cb0.add_asset(
+                "assets/enderio/models/block/clear_glass.json",
+                "{\"parent\":\"enderio:block/tinted_cube_all\",\"textures\":{\"all\":\"enderio:block/glass_gray\"}}",
+            )
+            cb0.add_asset(
+                "assets/enderio/models/item/clear_glass_purple.json",
+                "{\"parent\":\"enderio:block/clear_glass\"}",
+            )
+            cb0.add_asset(
+                "assets/enderio/models/item/clear_glass_plain.json",
+                "{\"parent\":\"enderio:block/clear_glass\"}",
+            )
+            cb0.add_asset(
+                "assets/enderio/models/block/alloy_smelter.json",
+                "{\"parent\":\"minecraft:block/cube_all\",\"textures\":{\"all\":\"enderio:block/glass_gray\"}}",
+            )
+            cb0.add_asset(
+                "assets/enderio/models/item/tinted_flat_block.json",
+                "{\"parent\":\"minecraft:item/generated\",\"textures\":{\"layer0\":\"enderio:block/glass_gray\"}}",
+            )
+            cb0.add_asset(
+                "assets/enderio/models/item/mixed_tint_block.json",
+                "{\"textures\":{\"all\":\"enderio:block/glass_gray\"},\"elements\":[{\"from\":[0,0,0],\"to\":[16,16,16],\"faces\":{\"down\":{\"texture\":\"#all\"},\"up\":{\"texture\":\"#all\",\"tintindex\":0},\"north\":{\"texture\":\"#all\"},\"south\":{\"texture\":\"#all\"},\"west\":{\"texture\":\"#all\"},\"east\":{\"texture\":\"#all\"}}}]}",
+            )
+            let clot0: Vec<u8> = cb0.finish()
+            let addr0: u64 = test_alloc_copy(clot0.view_of())
+            defer RtC.mrt_free(addr0)
+
+            // Slot 1 tries to override clear_glass_purple with green; slot 0 purple must win.
+            let cpb1: content.ContentPackBuilder = content.ContentPackBuilder.new()
+            content.ContentPackBuilder.add_block(mut cpb1, "enderio", "clear_glass_purple", ivt_v208_block_def(0x00FF_00FFu32))
+            let mcnt1: Vec<u8> = content.ContentPackBuilder.finish(move cpb1)
+            let cb1: pack.ClotBuilder = pack.ClotBuilder.new()
+            cb1.set_section_bytes(pack.SECT_CONTENT_DEFS, 1u32, mcnt1.view_of())
+            let clot1: Vec<u8> = cb1.finish()
+            let addr1: u64 = test_alloc_copy(clot1.view_of())
+            defer RtC.mrt_free(addr1)
+
+            let core: RuntimeCore = RuntimeCore.new()
+            core.gl_ready = true
+            core.clot_addrs[0u64] = addr0
+            core.clot_lens[0u64] = clot0.len()
+            core.clot_addrs[1u64] = addr1
+            core.clot_lens[1u64] = clot1.len()
+
+            rt_gl_aux_reset_offline()
+            let ah: u64 = rt_gl_aux_ensure_slot()
+            let aux: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+            assert gpu.ItemIconAtlas.init_gpu(mut aux.icon_atlas)
+            assert gpu.IconBaker.init_gpu(mut aux.icon_baker)
+            rt_gl_aux_sync_mmdl(mut aux, core)
+
+            let k_purple: u64 = content.id_hash_full("enderio:clear_glass_purple")
+            let k_plain: u64 = content.id_hash_full("enderio:clear_glass_plain")
+            let k_alloy: u64 = content.id_hash_full("enderio:alloy_smelter")
+            let k_flat: u64 = content.id_hash_full("enderio:tinted_flat_block")
+            let k_mixed: u64 = content.id_hash_full("enderio:mixed_tint_block")
+            let k_none: u64 = content.id_hash_full("enderio:no_asset_block")
+
+            // Indexing TBL_BLOCK map_color preserves .Item heuristic kind and does not synthesize missing VFS entries.
+            let .Some(ent_p) = gpu.IconVfsIndex.lookup_id(aux.icon_vfs, k_purple) else { assert false; return }
+            assert ent_p.kind == gpu.IconEntryKind.Item
+            assert gpu.IconVfsIndex.lookup_id(aux.icon_vfs, k_none) is .None
+
+            // 1. Dyed clear glass (tintindex 0) is purple-tinted (0x7F3FB2FF -> b > r > g).
+            assert rt_gl_aux_try_bake_vfs_icon(mut aux, core, k_purple) is .Some(_)
+            let tp: u32 = gpu.IconBaker.last_baked_tile_px(aux.icon_baker)
+            let tile: Vec<u8> = Vec.filled<u8>(tp.to_u64() * tp.to_u64() * 4u64, 0u8)
+            assert gpu.IconBaker.copy_last_baked_rgba8(aux.icon_baker, mut tile.view_of_mut()) == tile.len()
+            let purple_px: u64 = 0u64
+            let opaque_px: u64 = 0u64
+            let pi: u64 = 0u64
+            while pi < tile.len() {
+                if tile[pi + 3u64] >= 128u8 {
+                    opaque_px += 1u64
+                    if tile[pi + 2u64] > tile[pi] && tile[pi] > tile[pi + 1u64] {
+                        purple_px += 1u64
+                    }
+                }
+                pi += 4u64
+            }
+            assert opaque_px > 0u64 && purple_px == opaque_px
+
+            // 2. Plain clear glass (map_color == 0) remains neutral untinted.
+            assert rt_gl_aux_try_bake_vfs_icon(mut aux, core, k_plain) is .Some(_)
+            assert gpu.IconBaker.copy_last_baked_rgba8(aux.icon_baker, mut tile.view_of_mut()) == tile.len()
+            let neutral_plain: u64 = 0u64
+            let pi2: u64 = 0u64
+            while pi2 < tile.len() {
+                if tile[pi2 + 3u64] >= 128u8 {
+                    assert tile[pi2] == tile[pi2 + 1u64] && tile[pi2 + 1u64] == tile[pi2 + 2u64]
+                    assert tile[pi2] >= 120u8
+                    neutral_plain += 1u64
+                }
+                pi2 += 4u64
+            }
+            assert neutral_plain > 0u64
+
+            // 3. cube_all block without elements (alloy_smelter) stays untinted despite map_color != 0.
+            assert rt_gl_aux_try_bake_vfs_icon(mut aux, core, k_alloy) is .Some(_)
+            assert gpu.IconBaker.copy_last_baked_rgba8(aux.icon_baker, mut tile.view_of_mut()) == tile.len()
+            let neutral_alloy: u64 = 0u64
+            let pi3: u64 = 0u64
+            while pi3 < tile.len() {
+                if tile[pi3 + 3u64] >= 128u8 {
+                    assert tile[pi3] == tile[pi3 + 1u64] && tile[pi3 + 1u64] == tile[pi3 + 2u64]
+                    assert tile[pi3] >= 120u8
+                    neutral_alloy += 1u64
+                }
+                pi3 += 4u64
+            }
+            assert neutral_alloy > 0u64
+
+            // 4. Flat item/generated layer0 fallback stays untinted white despite map_color != 0.
+            assert rt_gl_aux_try_bake_vfs_icon(mut aux, core, k_flat) is .Some(_)
+            assert gpu.IconBaker.copy_last_baked_rgba8(aux.icon_baker, mut tile.view_of_mut()) == tile.len()
+            let mid: u64 = (tp.to_u64() / 2u64) * tp.to_u64() * 4u64 + (tp.to_u64() / 2u64) * 4u64
+            assert tile[mid] == 255u8 && tile[mid + 1u64] == 255u8 && tile[mid + 2u64] == 255u8 && tile[mid + 3u64] == 255u8
+
+            // 5. Mixed element model tints only the face with tintindex >= 0 (up) and leaves sides neutral.
+            assert rt_gl_aux_try_bake_vfs_icon(mut aux, core, k_mixed) is .Some(_)
+            assert gpu.IconBaker.copy_last_baked_rgba8(aux.icon_baker, mut tile.view_of_mut()) == tile.len()
+            let red_px: u64 = 0u64
+            let gray_px: u64 = 0u64
+            let pi4: u64 = 0u64
+            while pi4 < tile.len() {
+                if tile[pi4 + 3u64] >= 128u8 {
+                    let r: u8 = tile[pi4]
+                    let g: u8 = tile[pi4 + 1u64]
+                    let b: u8 = tile[pi4 + 2u64]
+                    if r > 180u8 && g < 60u8 && b < 60u8 {
+                        red_px += 1u64
+                    } else if r == g && g == b && r >= 100u8 {
+                        gray_px += 1u64
+                    }
+                }
+                pi4 += 4u64
+            }
+            assert red_px > 0u64 && gray_px > 0u64
+
+            rt_gl_aux_clear_vfs_index(mut aux)
+            assert aux.icon_vfs_block_tints.lookup(k_purple) is .None
+            std.hot.box_put<RtGlAux>(ah, move aux)
+            rt_gl_aux_destroy_gpu()
+        }
+    }
+    assert gl_api.mock_gl_is_clean(mock)
+}
+
+test "v208_terrain_unload_overflow_resyncs_surviving_sections_from_mirror" {
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { sys.SysC, RtC } {
+        provide { gl_api.MockGlDispatch(mock) } {
+            rt_gl_aux_reset_offline()
+            let hi_state: u16 = 33000u16
+            let pack: Vec<u8> = ivt_v208_build_cube_pack(33002u32, 1u32, hi_state.to_u32())
+            let crc: u32 = std.hash.crc32(pack.view_of())
+            assert rt_gl_aux_stage_mmdl2_bytes(move pack, crc)
+
+            let core: RuntimeCore = RuntimeCore.new()
+            core.initialized = true
+            core.gl_ready = true
+
+            // Load 4 sections into both world_mirror and terrain_pipe:
+            // A (0,0,0) indirect state 1 (resyncs via 15-bit direct),
+            // B (1,0,0) indirect state 1 (will be unloaded),
+            // C (2,0,0) indirect state 33000 (resyncs via 12-bit palette),
+            // D (3,0,0) uniform state 1 (resyncs via 0-bit single-val).
+            assert world_mirror.load_section_empty(mut core.world_mirror.chunks, 0i32, 0i32, 0i32, 0i32, 15u8)
+            assert world_mirror.set_block(mut core.world_mirror.chunks, 0i32, 0i32, 0i32, 0i32, 1u32)
+            assert world_mirror.load_section_empty(mut core.world_mirror.chunks, 0i32, 1i32, 0i32, 0i32, 15u8)
+            assert world_mirror.set_block(mut core.world_mirror.chunks, 0i32, 16i32, 0i32, 0i32, 1u32)
+            assert world_mirror.load_section_empty(mut core.world_mirror.chunks, 0i32, 2i32, 0i32, 0i32, 15u8)
+            assert world_mirror.set_block(mut core.world_mirror.chunks, 0i32, 32i32, 0i32, 0i32, hi_state.to_u32())
+            let uni_states: Vec<u32> = Vec.filled<u32>(4096u64, 1u32)
+            let empty_u8_arr: [u8; 0] = []
+            let empty_u32_arr: [u32; 0] = []
+            let empty_u64_arr: [u64; 0] = []
+            assert world_mirror.load_section(
+                mut core.world_mirror.chunks,
+                0i32,
+                3i32,
+                0i32,
+                0i32,
+                uni_states.view_of(),
+                empty_u8_arr,
+                empty_u8_arr,
+                empty_u32_arr,
+                empty_u64_arr,
+            )
+
+            let ra: Vec<u8> = ivt_v208_build_indirect_rec(0i32, 0i32, 0i32, 0i32, 1u16)
+            let rb: Vec<u8> = ivt_v208_build_indirect_rec(0i32, 1i32, 0i32, 0i32, 1u16)
+            let rc: Vec<u8> = ivt_v208_build_indirect_rec(0i32, 2i32, 0i32, 0i32, hi_state)
+            let rd: Vec<u8> = ivt_v208_build_uniform_rec(0i32, 3i32, 0i32, 0i32, 1u16)
+            rt_gl_aux_terrain_enqueue_record(ra.view_of())
+            rt_gl_aux_terrain_enqueue_record(rb.view_of())
+            rt_gl_aux_terrain_enqueue_record(rc.view_of())
+            rt_gl_aux_terrain_enqueue_record(rd.view_of())
+            assert rt_gl_aux_terrain_pipe_sync_and_rebuild(true, true, 0.0f64, 0.0f64, 0.0f64, 8u32)
+            let (act0, clr0, res0): (u32, bool, bool) = ivt_v208_terrain_state()
+            assert act0 == 4u32 && !clr0 && !res0
+
+            // Unload B in the mirror and overflow the terrain queue with B plus 1,024 distinct unloads.
+            assert world_mirror.unload_section(mut core.world_mirror.chunks, 0i32, 1i32, 0i32, 0i32)
+            let ub: Vec<u8> = ivt_v208_build_unload_sec(0i32, 1i32, 0i32, 0i32)
+            rt_gl_aux_terrain_enqueue_record(ub.view_of())
+            let i: u64 = 1u64
+            while i <= RT_TERRAIN_PENDING_MAX_OPS {
+                let ui_rec: Vec<u8> = ivt_v208_build_unload_sec(0i32, i.to_i32(), 0i32, 9i32)
+                rt_gl_aux_terrain_enqueue_record(ui_rec.view_of())
+                i += 1u64
+            }
+            let (_act_ov, clr_ov, res_ov): (u32, bool, bool) = ivt_v208_terrain_state()
+            assert clr_ov && res_ov
+
+            // Resync waits until the pending clear completes.
+            assert rt_gl_aux_terrain_resync_from_mirror(core.world_mirror.chunks) == 0u32
+            let (_act_wait, clr_wait, res_wait): (u32, bool, bool) = ivt_v208_terrain_state()
+            assert clr_wait && res_wait
+
+            // Replay executes the full clear and leaves terrain_pending_resync armed.
+            assert !rt_gl_aux_terrain_pipe_sync_and_rebuild(true, false, 0.0f64, 0.0f64, 0.0f64, 8u32)
+            let (act_clr, clr_post, res_post): (u32, bool, bool) = ivt_v208_terrain_state()
+            assert act_clr == 0u32 && !clr_post && res_post
+
+            // Borrowed mirror is skipped without resetting the flag.
+            core.world_borrowed_to_bridge = true
+            let _: u32 = rt_gl_aux_apply_agent_key_mirror(mut core, 0u64, false, false)
+            let (_act_b, _clr_b, res_b): (u32, bool, bool) = ivt_v208_terrain_state()
+            assert res_b
+
+            // Unborrowed tick hook consumes terrain_pending_resync and re-ingests A, C, D (not B).
+            core.world_borrowed_to_bridge = false
+            let _: u32 = rt_gl_aux_apply_agent_key_mirror(mut core, 0u64, false, false)
+            let (_act_r, _clr_r, res_r): (u32, bool, bool) = ivt_v208_terrain_state()
+            assert !res_r
+
+            assert rt_gl_aux_terrain_pipe_sync_and_rebuild(true, false, 0.0f64, 0.0f64, 0.0f64, 8u32)
+            let (act_reb, _clr_reb, res_reb): (u32, bool, bool) = ivt_v208_terrain_state()
+            assert act_reb == 3u32 && !res_reb
+
+            // B was not resurrected; unloading A, C, D removes all remaining geometry.
+            rt_gl_aux_terrain_enqueue_record(ub.view_of())
+            assert rt_gl_aux_terrain_pipe_sync_and_rebuild(true, false, 0.0f64, 0.0f64, 0.0f64, 8u32)
+            assert ivt_v208_terrain_state().0 == 3u32
+
+            let ua: Vec<u8> = ivt_v208_build_unload_sec(0i32, 0i32, 0i32, 0i32)
+            let uc: Vec<u8> = ivt_v208_build_unload_sec(0i32, 2i32, 0i32, 0i32)
+            let ud: Vec<u8> = ivt_v208_build_unload_sec(0i32, 3i32, 0i32, 0i32)
+            rt_gl_aux_terrain_enqueue_record(uc.view_of())
+            rt_gl_aux_terrain_enqueue_record(ud.view_of())
+            assert world_mirror.unload_section(mut core.world_mirror.chunks, 0i32, 2i32, 0i32, 0i32)
+            assert world_mirror.unload_section(mut core.world_mirror.chunks, 0i32, 3i32, 0i32, 0i32)
+            assert rt_gl_aux_terrain_pipe_sync_and_rebuild(true, false, 0.0f64, 0.0f64, 0.0f64, 8u32)
+            assert ivt_v208_terrain_state().0 == 1u32
+
+            // Second overflow with only A + an air halo section recovers via rt_gl_aux_stage_missing_icons.
+            assert world_mirror.load_section_empty(mut core.world_mirror.chunks, 0i32, 0i32, 1i32, 0i32, 15u8)
+            let j: u64 = 1u64
+            while j <= RT_TERRAIN_PENDING_MAX_OPS + 1u64 {
+                let uj: Vec<u8> = ivt_v208_build_unload_sec(0i32, j.to_i32(), 0i32, 11i32)
+                rt_gl_aux_terrain_enqueue_record(uj.view_of())
+                j += 1u64
+            }
+            assert !rt_gl_aux_terrain_pipe_sync_and_rebuild(true, false, 0.0f64, 0.0f64, 0.0f64, 8u32)
+            assert ivt_v208_terrain_state().2
+            let ctx: ui.UiContext = ui.UiContext.new()
+            rt_gl_aux_stage_missing_icons(core, mut ctx)
+            assert !ivt_v208_terrain_state().2
+            assert rt_gl_aux_terrain_pipe_sync_and_rebuild(true, false, 0.0f64, 0.0f64, 0.0f64, 8u32)
+            assert ivt_v208_terrain_state().0 == 1u32
+
+            rt_gl_aux_terrain_enqueue_record(ua.view_of())
+            assert !rt_gl_aux_terrain_pipe_sync_and_rebuild(true, false, 0.0f64, 0.0f64, 0.0f64, 8u32)
+            assert ivt_v208_terrain_state().0 == 0u32
+
+            rt_gl_aux_destroy_gpu()
+        }
+    }
+    assert gl_api.mock_gl_is_balanced(mock)
+    assert gl_api.mock_gl_is_clean(mock)
+}
+

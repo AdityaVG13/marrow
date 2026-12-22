@@ -1104,6 +1104,8 @@ priv struct RtGlAux {
     pub icon_vfs: gpu.IconVfsIndex
     /// Maps canonical `xxh64("assets/<ns>/models/<rel>.json", 0)` to its `models/marrow_fallback/` asset hash.
     pub icon_vfs_fb_hashes: Map<u64, u64>
+    /// Maps canonical `xxh64("ns:id", 0)` to non-zero `MCNT` `TBL_BLOCK` `map_color` tints (`0xRRGGBBAA`) for `tintindex >= 0` faces.
+    pub icon_vfs_block_tints: Map<u64, u32>
     /// Canonical `owner_key` currently occupying each linear `icon_atlas` slot (`0` when empty).
     pub icon_slot_owners: Vec<u64>
     /// Last-observed `ItemIconAtlas.slot_gen` for each tracked linear `icon_atlas` slot.
@@ -1221,6 +1223,7 @@ priv fn RtGlAux.new() -> RtGlAux {
         mmdl_gens: [0u64; 16],
         icon_vfs: gpu.IconVfsIndex.new(),
         icon_vfs_fb_hashes: Map.new<u64, u64>(),
+        icon_vfs_block_tints: Map.new<u64, u32>(),
         icon_slot_owners: Vec.new<u64>(),
         icon_slot_gens: Vec.new<u64>(),
         icon_eviction_gen: 0u64,
@@ -1416,6 +1419,7 @@ priv fn rt_gl_aux_enqueue_icon(mut aux: RtGlAux, key: u64, job: gpu.IconBakeJob,
 priv fn rt_gl_aux_clear_vfs_index(mut aux: RtGlAux) {
     gpu.IconVfsIndex.clear(mut aux.icon_vfs)
     aux.icon_vfs_fb_hashes.clear()
+    aux.icon_vfs_block_tints.clear()
 }
 
 priv fn rt_gl_aux_clear_slot_tracking(mut aux: RtGlAux) {
@@ -3258,6 +3262,267 @@ priv fn rt_gl_aux_terrain_replay_pending(
     }
 }
 
+priv fn rt_gl_aux_terrain_ingest_mirrored_section(
+    mut tp: gpu.VesselTerrainPipeline,
+    sk: world_mirror.SectionKey,
+    sec: world_mirror.MirroredSection,
+    mut data_u64: Vec<u64>,
+    mut pal: Vec<u16>,
+    mut pal_map: Map<u16, u16>,
+) -> u64 {
+    if sec.states.len() != 4096u64 {
+        return 0u64
+    }
+    let empty_u8_arr: [u8; 0] = []
+    let empty_u8: [u8] = empty_u8_arr
+    let empty_u16_arr: [u16; 0] = []
+    let empty_u16: [u16] = empty_u16_arr
+    let empty_u32_arr: [u32; 0] = []
+    let empty_u32: [u32] = empty_u32_arr
+    let empty_u64: [u64; 0] = []
+    let blk_in: [u8] = if sec.block_light.len() >= 2048u64 { sec.block_light.view_of() } else { empty_u8 }
+    let sky_in: [u8] = if sec.sky_light.len() >= 2048u64 { sec.sky_light.view_of() } else { empty_u8 }
+    let biome_in: [u32] = if sec.biomes.len() >= 64u64 { sec.biomes.view_of() } else { empty_u32 }
+
+    let first: u32 = sec.states[0u64]
+    let all_same: bool = true
+    let max_state: u32 = first
+    let si: u64 = 1u64
+    while si < 4096u64 {
+        let st: u32 = sec.states[si]
+        if st != first {
+            all_same = false
+        }
+        if st > max_state {
+            max_state = st
+        }
+        si += 1u64
+    }
+    if all_same {
+        let pal1: [u16; 1] = [if first > 0xFFFFu32 { 0u16 } else { first.to_u16() }]
+        return gpu.VesselTerrainPipeline.ingest_section_mc21_raw(
+            mut tp,
+            sk.dim,
+            sk.sx,
+            sk.sy,
+            sk.sz,
+            0u8,
+            empty_u64,
+            1u32,
+            pal1,
+            blk_in,
+            sky_in,
+            0u8,
+            0u8,
+            biome_in,
+            false,
+        )
+    }
+    if max_state <= 0x7FFFu32 {
+        let wi: u64 = 0u64
+        while wi < 1024u64 {
+            let base: u64 = wi << 2u64
+            let w: u64 = sec.states[base].to_u64()
+                | (sec.states[base + 1u64].to_u64() << 15u64)
+                | (sec.states[base + 2u64].to_u64() << 30u64)
+                | (sec.states[base + 3u64].to_u64() << 45u64)
+            data_u64[wi] = w
+            wi += 1u64
+        }
+        return gpu.VesselTerrainPipeline.ingest_section_mc21_raw(
+            mut tp,
+            sk.dim,
+            sk.sx,
+            sk.sy,
+            sk.sz,
+            15u8,
+            data_u64[0u64..1024u64],
+            0u32,
+            empty_u16,
+            blk_in,
+            sky_in,
+            0u8,
+            0u8,
+            biome_in,
+            false,
+        )
+    }
+    // 12-bit indirect palette holds all 4,096 distinct u16 state IDs possible in one section.
+    pal.clear()
+    pal_map.clear()
+    let wi: u64 = 0u64
+    let vi: u64 = 0u64
+    while wi < 820u64 {
+        let word: u64 = 0u64
+        let lane: u64 = 0u64
+        while lane < 5u64 && vi < 4096u64 {
+            let raw_st: u32 = sec.states[vi]
+            let st16: u16 = if raw_st > 0xFFFFu32 { 0u16 } else { raw_st.to_u16() }
+            let pidx: u64 = match pal_map.lookup(st16) {
+                .Some(idx16) => idx16.to_u64(),
+                .None => {
+                    let next_idx: u64 = pal.len()
+                    pal.push(st16)
+                    pal_map.insert(st16, next_idx.to_u16())
+                    next_idx
+                },
+            }
+            word = word | (pidx << (lane * 12u64))
+            vi += 1u64
+            lane += 1u64
+        }
+        data_u64[wi] = word
+        wi += 1u64
+    }
+    gpu.VesselTerrainPipeline.ingest_section_mc21_raw(
+        mut tp,
+        sk.dim,
+        sk.sx,
+        sk.sy,
+        sk.sz,
+        12u8,
+        data_u64[0u64..820u64],
+        pal.len().to_u32(),
+        pal.view_of(),
+        blk_in,
+        sky_in,
+        0u8,
+        0u8,
+        biome_in,
+        false,
+    )
+}
+
+priv fn rt_gl_aux_terrain_resync_pass(
+    mut aux: RtGlAux,
+    mut tp: gpu.VesselTerrainPipeline,
+    cm: world_mirror.ChunkMirror,
+    want_non_air: bool,
+    mut data_u64: Vec<u64>,
+    mut pal: Vec<u16>,
+    mut pal_map: Map<u16, u16>,
+    mut hit_cap: bool,
+) -> u32 {
+    let total: u64 = world_mirror.section_count(cm)
+    let slots: u64 = world_mirror.section_slot_count(cm)
+    let visited: u64 = 0u64
+    let ingested: u32 = 0u32
+    let slot: u64 = 0u64
+    while slot < slots && visited < total {
+        if world_mirror.section_key_at(cm, slot) is .Some(sk) {
+            visited += 1u64
+            if world_mirror.get_section_meta(cm, sk.dim, sk.sx, sk.sy, sk.sz) is .Some(meta) {
+                let is_non_air: bool = meta.non_air_count > 0u16
+                if is_non_air == want_non_air {
+                    if world_mirror.copy_section(cm, sk.dim, sk.sx, sk.sy, sk.sz) is .Some(sec) {
+                        let gen: u64 = rt_gl_aux_terrain_ingest_mirrored_section(
+                            mut tp,
+                            sk,
+                            sec,
+                            mut data_u64,
+                            mut pal,
+                            mut pal_map,
+                        )
+                        if gen > 0u64 {
+                            rt_gl_aux_terrain_record_seen_dim(mut aux, sk.dim)
+                            ingested = std.u32.saturating_add(ingested, 1u32)
+                        } else {
+                            hit_cap = true
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        slot += 1u64
+    }
+    ingested
+}
+
+// Consumes `terrain_pending_resync` once `terrain_pending_clear` finishes by re-ingesting
+// surviving sections from `cm` into `terrain_pipe` (non-air sections first, then air-only
+// sections while capacity remains for neighbor light halos), leaving any pending queue ops
+// intact to replay afterward. Pure CPU; never calls GL.
+priv fn rt_gl_aux_terrain_resync_from_mirror_inner(
+    mut aux: RtGlAux,
+    cm: world_mirror.ChunkMirror,
+) -> u32 {
+    if !aux.terrain_pending_resync || aux.terrain_pending_clear {
+        return 0u32
+    }
+    if aux.terrain_pipe.is_none() {
+        aux.terrain_pending_resync = false
+        return 0u32
+    }
+    let opt: Option<gpu.VesselTerrainPipeline> = std.mem.replace<Option<gpu.VesselTerrainPipeline>>(
+        mut aux.terrain_pipe,
+        .None,
+    )
+    let ingested: u32 = 0u32
+    if opt is .Some(tp) {
+        if tp.initialized {
+            if gpu.VesselTerrainPipeline.has_mmdl2_pack(tp) {
+                if world_mirror.section_count(cm) > 0u64 {
+                    let data_u64: Vec<u64> = Vec.filled<u64>(1024u64, 0u64)
+                    let pal: Vec<u16> = Vec.new<u16>()
+                    let pal_map: Map<u16, u16> = Map.new<u16, u16>()
+                    let hit_cap: bool = false
+                    let non_air_n: u32 = rt_gl_aux_terrain_resync_pass(
+                        mut aux,
+                        mut tp,
+                        cm,
+                        true,
+                        mut data_u64,
+                        mut pal,
+                        mut pal_map,
+                        mut hit_cap,
+                    )
+                    ingested = non_air_n
+                    if non_air_n > 0u32 && !hit_cap {
+                        let air_n: u32 = rt_gl_aux_terrain_resync_pass(
+                            mut aux,
+                            mut tp,
+                            cm,
+                            false,
+                            mut data_u64,
+                            mut pal,
+                            mut pal_map,
+                            mut hit_cap,
+                        )
+                        ingested = std.u32.saturating_add(ingested, air_n)
+                    }
+                }
+                aux.terrain_pending_resync = false
+            } else if aux.pending_mmdl2_bytes.len() == 0u64 {
+                aux.terrain_pending_resync = false
+            }
+        }
+        aux.terrain_pipe = .Some(move tp)
+    }
+    ingested
+}
+
+priv fn rt_gl_aux_terrain_resync_from_mirror(cm: world_mirror.ChunkMirror) -> u32 needs { RtC } {
+    let h: u64 = RtC.mrt_slot_get(SLOT_GL_AUX)
+    if h == 0u64 {
+        return 0u32
+    }
+    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
+    defer std.hot.box_put<RtGlAux>(h, move aux)
+    rt_gl_aux_terrain_resync_from_mirror_inner(mut aux, cm)
+}
+
+priv fn rt_gl_aux_terrain_resync_from_core(mut aux: RtGlAux, core: RuntimeCore) -> u32 {
+    if !aux.terrain_pending_resync
+        || aux.terrain_pending_clear
+        || !core.initialized
+        || core.world_borrowed_to_bridge
+    {
+        return 0u32
+    }
+    rt_gl_aux_terrain_resync_from_mirror_inner(mut aux, core.world_mirror.chunks)
+}
+
 // Flushes queued terrain clears and ops on the client/render thread when `terrain_pipe`
 // is already live. Never lazily initializes `terrain_pipe` or probes GL when idle.
 priv fn rt_gl_aux_terrain_flush_if_live(mut unloaded_terrain: bool) -> bool needs { gl_api.GlDispatch, RtC } {
@@ -3962,6 +4227,7 @@ priv fn rt_gl_aux_apply_agent_key_mirror(
     }
     let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
     defer std.hot.box_put<RtGlAux>(h, move aux)
+    let _: u32 = rt_gl_aux_terrain_resync_from_core(mut aux, core)
 
     let desired: [u64; 8] = [0u64; 8]
     let any_desired: bool = false
@@ -4223,6 +4489,21 @@ priv fn rt_gl_aux_index_slot_mcnt_icons(
             }
         }
         ci += 1u32
+    }
+    let bn_cnt: u32 = content.ContentPackView.count(view, content.TBL_BLOCK)
+    let bi: u32 = 0u32
+    while bi < bn_cnt {
+        if content.block_at(raw, bi) is .Some(d) {
+            if d.map_color != 0u32 {
+                if split_content_id(content.ContentPackView.read_str(view, raw, d.name_off, d.name_len)) is .Some((ns, id)) {
+                    let key: u64 = prim.id_hash(ns, id)
+                    if key != 0u64 && !seen.contains(key) && aux.icon_vfs_block_tints.lookup(key) is .None {
+                        aux.icon_vfs_block_tints.insert(key, d.map_color)
+                    }
+                }
+            }
+        }
+        bi += 1u32
     }
 }
 
@@ -6426,11 +6707,12 @@ priv fn rt_icon_try_bake_rich_acc(
     core: RuntimeCore,
     acc: RtIconResolvedRich,
     tint_rgba: u32,
+    elem_tint_rgba: u32,
     rtp: u32,
     mut cache: RtIconTexCache,
 ) -> RtRichBake needs { sys.SysC, std.sys.Fs } {
     if acc.has_elements && acc.elements.len() > 0u64 {
-        match rt_icon_rasterize_elements(mut aux, core, acc, tint_rgba, rtp, mut cache) {
+        match rt_icon_rasterize_elements(mut aux, core, acc, elem_tint_rgba, rtp, mut cache) {
             .Baked(rgba) => return .Baked(move rgba),
             .Deferred => return .Deferred,
             .Missing => {}
@@ -6554,6 +6836,7 @@ priv fn rt_icon_resolve_and_bake_node(
     mut visited: Vec<u64>,
     depth: u32,
     tint_rgba: u32,
+    elem_tint_rgba: u32,
     rtp: u32,
     mut cache: RtIconTexCache,
 ) -> RtRichBake needs { sys.SysC, std.sys.Fs } {
@@ -6591,6 +6874,7 @@ priv fn rt_icon_resolve_and_bake_node(
                 mut gui_vis,
                 depth + 1u32,
                 tint_rgba,
+                elem_tint_rgba,
                 rtp,
                 mut gui_cache,
             ) {
@@ -6612,6 +6896,7 @@ priv fn rt_icon_resolve_and_bake_node(
                 mut base_vis,
                 depth + 1u32,
                 tint_rgba,
+                elem_tint_rgba,
                 rtp,
                 mut cache,
             ) {
@@ -6673,6 +6958,7 @@ priv fn rt_icon_resolve_and_bake_node(
                             mut visited,
                             depth + 1u32,
                             tint_rgba,
+                            elem_tint_rgba,
                             rtp,
                             mut cache,
                         )
@@ -6681,7 +6967,7 @@ priv fn rt_icon_resolve_and_bake_node(
             }
         }
     }
-    rt_icon_try_bake_rich_acc(mut aux, core, acc, tint_rgba, rtp, mut cache)
+    rt_icon_try_bake_rich_acc(mut aux, core, acc, tint_rgba, elem_tint_rgba, rtp, mut cache)
 }
 
 priv fn rt_gl_aux_resolve_vfs_model_rich_rgba(
@@ -6746,6 +7032,11 @@ priv fn rt_gl_aux_resolve_vfs_model_rich_rgba(
         }
         let visited: Vec<u64> = Vec.new<u64>()
         visited.push(vh)
+        let elem_tint: u32 = if ent.tint_rgba != 0u32 && ent.tint_rgba != 0xFFFF_FFFFu32 {
+            ent.tint_rgba
+        } else {
+            aux.icon_vfs_block_tints.lookup(key) ?? ent.tint_rgba
+        }
         let cache: RtIconTexCache = rt_icon_tex_cache_new()
         match rt_icon_resolve_and_bake_node(
             mut aux,
@@ -6756,6 +7047,7 @@ priv fn rt_gl_aux_resolve_vfs_model_rich_rgba(
             mut visited,
             0u32,
             ent.tint_rgba,
+            elem_tint,
             rtp,
             mut cache,
         ) {
@@ -7604,6 +7896,7 @@ priv fn rt_gl_aux_stage_missing_icons(core: RuntimeCore, mut ctx: ui.UiContext) 
     let h: u64 = if existing_h != 0u64 { existing_h } else { rt_gl_aux_ensure_slot() }
     let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
     defer std.hot.box_put<RtGlAux>(h, move aux)
+    let _: u32 = rt_gl_aux_terrain_resync_from_core(mut aux, core)
     rt_gl_aux_sync_mc_jar_path_retry(mut aux, core)
     if aux.pending_migrate_ready {
         let src_atlas_tex: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_TERRAIN_ATLAS_TEX)
@@ -7697,6 +7990,11 @@ priv fn rt_gl_aux_drain_icons(core: RuntimeCore, mut ctx: ui.UiContext) -> u32 n
         }
     }
 
+    // Latch clot slot metadata before migrating owned icons so deferred or
+    // empty-queue early returns do not cause rt_gl_aux_sync_icon_invalidation
+    // to wipe icon_atlas on the next frame.
+    rt_gl_aux_sync_mmdl(mut aux, core)
+
     let defer_publish: bool = ui.has_pending_item_draws(ctx)
     let use_array: bool = rt_gl_aux_can_bind_array_atlas(ctx, aux.icon_atlas.tex_array)
     let migration_deferred: bool = false
@@ -7771,7 +8069,6 @@ priv fn rt_gl_aux_drain_icons(core: RuntimeCore, mut ctx: ui.UiContext) -> u32 n
         return 0u32
     }
 
-    rt_gl_aux_sync_mmdl(mut aux, core)
     gpu.IconBaker.begin_frame(mut aux.icon_baker)
 
     let baked_total_now: u32 = 0u32
