@@ -114,6 +114,11 @@ priv const LHK_EV_FLAG_COPY_NODE: u32 = 1u32 << 2u32
 // Read only on HOOK_BLOCK_BREAK (LHK_EV_FLAG_COPY_NODE is read only on HOOK_ITEM_ACTION);
 // matches mods/refinedstorage/hooks.blood RHK_EV_FLAG_CREATIVE (4u32).
 priv const LHK_EV_FLAG_CREATIVE: u32 = 1u32 << 2u32
+/// Event flag bit (`8`) on `HOOK_BLOCK_BREAK` marking a non-cancellable committed or passive
+/// block removal (such as `/setblock air` or `Block.onRemove`) after the block is already gone.
+/// When set and `MCP1` encoding cannot fit, LaserIO still removes the node, unregisters its ports,
+/// closes open screens, and stashes unencoded card and overclocker drops for deferred retry.
+pub const LHK_EV_FLAG_COMMITTED: u32 = 1u32 << 3u32
 priv const LHK_POS_XZ_MIN: i32 = -33_554_432i32
 priv const LHK_POS_XZ_MAX: i32 = 33_554_431i32
 priv const LHK_POS_Y_MIN: i32 = -2048i32
@@ -134,6 +139,14 @@ priv const LHK_MTAG_DEF_BYTES: u64 = 16u64
 priv const LHK_MTAG_FLAG_CUSTOM: u32 = 1u32 << 2u32
 priv const LHK_PUSH_MAX_TARGETS: u64 = 64u64
 priv const LHK_PENDING_DROPS_MAX: u64 = 4096u64
+priv const LHK_PENDING_UNENCODED_DROPS_MAX: u64 = 4096u64
+priv const LHK_MTLV_TAG_PENDING_UNENCODED_DROP: u16 = 16u16
+priv const LHK_PUDROP_DIM: u16 = 1u16
+priv const LHK_PUDROP_X: u16 = 2u16
+priv const LHK_PUDROP_Y: u16 = 3u16
+priv const LHK_PUDROP_Z: u16 = 4u16
+priv const LHK_PUDROP_FACE_OC: u16 = 5u16
+priv const LHK_PUDROP_CARD: u16 = 6u16
 priv const LHK_DROP_SPAWNED: u8 = 0u8
 priv const LHK_DROP_QUEUED: u8 = 1u8
 priv const LHK_DROP_OVERFLOW: u8 = 2u8
@@ -145,6 +158,15 @@ priv struct LhkPendingDrop {
     pub y: f64,
     pub z: f64,
     pub stack: resource.ResourceStack,
+}
+
+priv struct LhkPendingUnencodedDrop {
+    pub dim: i32,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub cards: Vec<CardItemData>,
+    pub face_overclockers: [u8; 6],
 }
 
 @derive(Copy, Eq)
@@ -480,6 +502,7 @@ pub struct LaserLiveState {
     priv port_sync_state_calls: u64,
     priv close_screen_calls: u64,
     priv pending_drops: Vec<LhkPendingDrop>,
+    priv pending_unencoded_drops: Vec<LhkPendingUnencodedDrop>,
     priv load_failed: bool,
 }
 
@@ -573,6 +596,7 @@ pub fn LaserLiveState.new() -> LaserLiveState {
         port_sync_state_calls: 0u64,
         close_screen_calls: 0u64,
         pending_drops: Vec.new<LhkPendingDrop>(),
+        pending_unencoded_drops: Vec.new<LhkPendingUnencodedDrop>(),
         load_failed: false,
     }
 }
@@ -3592,6 +3616,291 @@ priv fn lhk_validate_meta_refs(
     true
 }
 
+priv fn lhk_unencoded_has_face_oc(face_oc: [u8; 6]) -> bool {
+    let fi: u64 = 0u64
+    while fi < FACE_COUNT {
+        if clamp_node_oc(face_oc[fi]) > 0u8 {
+            return true
+        }
+        fi += 1u64
+    }
+    false
+}
+
+priv fn lhk_empty_pending_unencoded_drop() -> LhkPendingUnencodedDrop {
+    LhkPendingUnencodedDrop {
+        dim: 0i32,
+        x: 0.0f64,
+        y: 0.0f64,
+        z: 0.0f64,
+        cards: Vec.new<CardItemData>(),
+        face_overclockers: [0u8; 6],
+    }
+}
+
+priv fn lhk_empty_card_item_data() -> CardItemData {
+    CardItemData {
+        card: CardConfig.empty(),
+        filter: .None,
+    }
+}
+
+priv fn lhk_validate_unencoded_meta_refs(
+    unencoded: [LhkPendingUnencodedDrop],
+    table: component.ComponentInternTable,
+    available_ids: [u32],
+) -> bool {
+    let ui: u64 = 0u64
+    while ui < unencoded.len() {
+        let ci: u64 = 0u64
+        while ci < unencoded[ui].cards.len() {
+            if unencoded[ui].cards[ci].filter is .Some(fdef) {
+                let si: u64 = 0u64
+                while si < FILTER_SLOT_COUNT {
+                    let rk: resource.ResourceKey = fdef.slots[si].key
+                    if !resource.key_is_empty(rk) {
+                        let mid: u32 = resource_key_meta_id(rk)
+                        if mid != component.META_ID_EMPTY {
+                            let required: bool = component.ComponentInternTable.contains(table, mid)
+                                || lhk_is_laserio_meta_item(rk)
+                            if required && !lhk_sorted_contains_u32(available_ids, mid) {
+                                return false
+                            }
+                        }
+                    }
+                    si += 1u64
+                }
+            }
+            ci += 1u64
+        }
+        ui += 1u64
+    }
+    true
+}
+
+priv fn lhk_encode_unencoded_drops_mtlv(unencoded: [LhkPendingUnencodedDrop]) -> Option<Vec<u8>> {
+    if unencoded.len() > LHK_PENDING_UNENCODED_DROPS_MAX {
+        return .None
+    }
+    let sw: save.SaveWriter = save.SaveWriter.with_capacity(
+        LASER_MTLV_SCHEMA_VER,
+        64u64 + unencoded.len() * 128u64,
+    )
+    let card_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    let ui: u64 = 0u64
+    while ui < unencoded.len() {
+        let dim: i32 = unencoded[ui].dim
+        let x: f64 = unencoded[ui].x
+        let y: f64 = unencoded[ui].y
+        let z: f64 = unencoded[ui].z
+        if !std.f64.is_finite(x) || !std.f64.is_finite(y) || !std.f64.is_finite(z) {
+            return .None
+        }
+        let card_len: u64 = unencoded[ui].cards.len()
+        if card_len > CARDS_PER_NODE {
+            return .None
+        }
+        let face_oc: [u8; 6] = [0u8; 6]
+        let has_oc: bool = false
+        let fi: u64 = 0u64
+        while fi < FACE_COUNT {
+            let oc: u8 = clamp_node_oc(unencoded[ui].face_overclockers[fi])
+            face_oc[fi] = oc
+            if oc > 0u8 {
+                has_oc = true
+            }
+            fi += 1u64
+        }
+        let valid_cards: u64 = 0u64
+        let vci: u64 = 0u64
+        while vci < card_len {
+            if card_item_id_for_kind(unencoded[ui].cards[vci].card.kind) != 0u32 {
+                valid_cards += 1u64
+            }
+            vci += 1u64
+        }
+        if valid_cards > 0u64 || has_oc {
+            sw.begin_nested(LHK_MTLV_TAG_PENDING_UNENCODED_DROP)
+            sw.put_i64(LHK_PUDROP_DIM, dim.to_i64())
+            sw.put_f64(LHK_PUDROP_X, x)
+            sw.put_f64(LHK_PUDROP_Y, y)
+            sw.put_f64(LHK_PUDROP_Z, z)
+            if has_oc {
+                sw.put_bytes(LHK_PUDROP_FACE_OC, face_oc)
+            }
+            let ci: u64 = 0u64
+            while ci < card_len {
+                let c: CardConfig = unencoded[ui].cards[ci].card
+                if card_item_id_for_kind(c.kind) != 0u32 {
+                    card_buf.clear()
+                    lc_write_card_inline_bytes(c, unencoded[ui].cards[ci].filter, mut card_buf)
+                    sw.put_bytes(LHK_PUDROP_CARD, card_buf.view_of())
+                }
+                ci += 1u64
+            }
+            sw.end_nested()
+        }
+        ui += 1u64
+    }
+    sw.try_finish()
+}
+
+priv fn lhk_encode_envelope_with_unencoded_drops(
+    w: LaserWorld,
+    drops: [LhkPendingDrop],
+    unencoded: [LhkPendingUnencodedDrop],
+    meta_blob: [u8],
+    compress: bool,
+) -> Vec<u8> {
+    let max_tlv: u64 = LASER_SAVE_MAX_BYTES.to_u64()
+    let base_tlv: Vec<u8> = encode_laserio_mtlv_with_drops_and_meta(w, drops, true, meta_blob)
+    if base_tlv.len() < save.TLV_MIN_BYTES || base_tlv.len() > max_tlv {
+        return Vec.new<u8>()
+    }
+    let .Some(extra_tlv) = lhk_encode_unencoded_drops_mtlv(unencoded) else {
+        return Vec.new<u8>()
+    }
+    if extra_tlv.len() < save.TLV_MIN_BYTES {
+        return Vec.new<u8>()
+    }
+    let base_body_end: u64 = base_tlv.len() - save.TLV_FOOTER_BYTES
+    let extra_body_start: u64 = save.TLV_HEADER_BYTES
+    let extra_body_end: u64 = extra_tlv.len() - save.TLV_FOOTER_BYTES
+    let extra_body_len: u64 = extra_body_end - extra_body_start
+    if extra_body_len > max_tlv - base_tlv.len() {
+        return Vec.new<u8>()
+    }
+    let merged: std.bytes.Bytes = std.bytes.Bytes.with_capacity(base_tlv.len() + extra_body_len)
+    merged.push_bytes(base_tlv.view_of()[0u64..base_body_end])
+    if extra_body_len > 0u64 {
+        merged.push_bytes(extra_tlv.view_of()[extra_body_start..extra_body_end])
+    }
+    let crc: u32 = std.hash.crc32(merged.view_of())
+    merged.push_u32_le(crc)
+    try {
+        save.encode_world_save_envelope(MOD_ID, LASER_MTLV_ENVELOPE_VER, w.tick_count, merged.view_of(), compress)?
+    } catch {
+        save.SaveError.Truncated => Vec.new<u8>(),
+        save.SaveError.BadMagic => Vec.new<u8>(),
+        save.SaveError.BadChecksum => Vec.new<u8>(),
+        save.SaveError.TooLarge => Vec.new<u8>(),
+        save.SaveError.CorruptStream => Vec.new<u8>(),
+        save.SaveError.UnsupportedVersion => Vec.new<u8>(),
+        save.SaveError.BadHeader => Vec.new<u8>(),
+        save.SaveError.DuplicateKey => Vec.new<u8>(),
+    }
+}
+
+priv fn lhk_mtlv_decode_unencoded_drop(mut dr: save.SaveReader) -> Option<LhkPendingUnencodedDrop> {
+    let dim: i32 = 0i32
+    let x: f64 = 0.0f64
+    let y: f64 = 0.0f64
+    let z: f64 = 0.0f64
+    let face_oc: [u8; 6] = [0u8; 6]
+    let has_oc: bool = false
+    let cards: Vec<CardItemData> = Vec.new<CardItemData>()
+    let mask: u8 = 0u8
+    while dr.next_field() is .Some(df) {
+        if df.tag == LHK_PUDROP_DIM {
+            let .Some(v) = dr.read_i64(df) else { return .None }
+            let .Some(iv) = mtlv_decode_i32_field(v) else { return .None }
+            dim = iv
+            mask = mask | 1u8
+        } else if df.tag == LHK_PUDROP_X {
+            let .Some(v) = dr.read_f64(df) else { return .None }
+            if !std.f64.is_finite(v) {
+                return .None
+            }
+            x = v
+            mask = mask | 2u8
+        } else if df.tag == LHK_PUDROP_Y {
+            let .Some(v) = dr.read_f64(df) else { return .None }
+            if !std.f64.is_finite(v) {
+                return .None
+            }
+            y = v
+            mask = mask | 4u8
+        } else if df.tag == LHK_PUDROP_Z {
+            let .Some(v) = dr.read_f64(df) else { return .None }
+            if !std.f64.is_finite(v) {
+                return .None
+            }
+            z = v
+            mask = mask | 8u8
+        } else if df.tag == LHK_PUDROP_FACE_OC {
+            let .Some(bs) = dr.read_bytes(df) else { return .None }
+            if bs.len() != FACE_COUNT {
+                return .None
+            }
+            has_oc = false
+            let fi: u64 = 0u64
+            while fi < FACE_COUNT {
+                let oc: u8 = clamp_node_oc(bs[fi])
+                face_oc[fi] = oc
+                if oc > 0u8 {
+                    has_oc = true
+                }
+                fi += 1u64
+            }
+        } else if df.tag == LHK_PUDROP_CARD {
+            if cards.len() >= CARDS_PER_NODE {
+                return .None
+            }
+            let .Some(raw) = dr.read_bytes(df) else { return .None }
+            let .Some((data, end)) = lc_read_card_inline_bytes(raw, 0u64) else { return .None }
+            if end != raw.len()
+                || CardConfig.is_empty(data.card)
+                || card_item_id_for_kind(data.card.kind) == 0u32
+            {
+                return .None
+            }
+            cards.push(move data)
+        } else {
+            dr.skip_field(df)
+        }
+    }
+    if mask != 15u8 || (cards.len() == 0u64 && !has_oc) {
+        return .None
+    }
+    .Some(LhkPendingUnencodedDrop {
+        dim: dim,
+        x: x,
+        y: y,
+        z: z,
+        cards: move cards,
+        face_overclockers: face_oc,
+    })
+}
+
+priv fn lhk_decode_unencoded_drops_mtlv(raw: [u8]) -> Option<Vec<LhkPendingUnencodedDrop>> {
+    if raw.len() > LASER_SAVE_MAX_BYTES.to_u64() {
+        return .None
+    }
+    let .Some(r0) = save.SaveReader.open(raw) else {
+        return .None
+    }
+    let r: save.SaveReader = r0
+    let out: Vec<LhkPendingUnencodedDrop> = Vec.new<LhkPendingUnencodedDrop>()
+    while r.next_field() is .Some(f) {
+        if f.tag == LHK_MTLV_TAG_PENDING_UNENCODED_DROP {
+            if out.len() >= LHK_PENDING_UNENCODED_DROPS_MAX {
+                return .None
+            }
+            let .Some(dr0) = r.read_nested(f) else {
+                return .None
+            }
+            let dr: save.SaveReader = dr0
+            let .Some(entry) = lhk_mtlv_decode_unencoded_drop(mut dr) else {
+                return .None
+            }
+            out.push(move entry)
+        } else {
+            r.skip_field(f)
+        }
+    }
+    .Some(move out)
+}
+
 priv fn lhk_encode_meta_v2_bounded(
     meta: component.ComponentInternTable,
     max_bytes: u64,
@@ -3895,16 +4204,28 @@ priv fn lhk_save_world_store_with_meta_cap(
     let .Some((meta_blob, written_ids)) = lhk_encode_meta_v2_bounded(st.meta, max_meta_bytes) else {
         return false
     }
-    if !lhk_validate_meta_refs(st.world, st.pending_drops.view_of(), st.meta, written_ids.view_of()) {
+    if !lhk_validate_meta_refs(st.world, st.pending_drops.view_of(), st.meta, written_ids.view_of())
+        || !lhk_validate_unencoded_meta_refs(st.pending_unencoded_drops.view_of(), st.meta, written_ids.view_of())
+    {
         return false
     }
-    let blob: Vec<u8> = encode_laserio_envelope_with_drops_and_meta(
-        st.world,
-        st.pending_drops.view_of(),
-        true,
-        meta_blob.view_of(),
-        true,
-    )
+    let blob: Vec<u8> = if st.pending_unencoded_drops.len() == 0u64 {
+        encode_laserio_envelope_with_drops_and_meta(
+            st.world,
+            st.pending_drops.view_of(),
+            true,
+            meta_blob.view_of(),
+            true,
+        )
+    } else {
+        lhk_encode_envelope_with_unencoded_drops(
+            st.world,
+            st.pending_drops.view_of(),
+            st.pending_unencoded_drops.view_of(),
+            meta_blob.view_of(),
+            true,
+        )
+    }
     if blob.len() == 0u64 || blob.len() > LASER_SAVE_MAX_BYTES.to_u64() {
         return false
     }
@@ -3955,10 +4276,30 @@ priv fn lhk_load_world_store_status(mut st: LaserLiveState) -> LhkLoadStatus nee
         }
         buf = move big
     }
-    let .Some((w, drops, inline_meta)) = decode_laserio_envelope_with_drops_and_meta(
-        buf.view_of()[0u64..need],
+    let env: save.WorldSaveEnvelope = try {
+        save.decode_world_save_envelope(buf.view_of()[0u64..need], MOD_ID, LASER_SAVE_MAX_BYTES.to_u64())?
+    } catch {
+        save.SaveError.Truncated => { st.load_failed = true; return LhkLoadStatus.Failed }
+        save.SaveError.BadMagic => { st.load_failed = true; return LhkLoadStatus.Failed }
+        save.SaveError.BadChecksum => { st.load_failed = true; return LhkLoadStatus.Failed }
+        save.SaveError.TooLarge => { st.load_failed = true; return LhkLoadStatus.Failed }
+        save.SaveError.CorruptStream => { st.load_failed = true; return LhkLoadStatus.Failed }
+        save.SaveError.UnsupportedVersion => { st.load_failed = true; return LhkLoadStatus.Failed }
+        save.SaveError.BadHeader => { st.load_failed = true; return LhkLoadStatus.Failed }
+        save.SaveError.DuplicateKey => { st.load_failed = true; return LhkLoadStatus.Failed }
+    }
+    if env.schema_version < LASER_MTLV_ENVELOPE_VER {
+        st.load_failed = true
+        return LhkLoadStatus.Failed
+    }
+    let .Some((w, drops, inline_meta)) = decode_laserio_mtlv_with_drops_and_meta(
+        env.payload.view_of(),
         true,
     ) else {
+        st.load_failed = true
+        return LhkLoadStatus.Failed
+    }
+    let .Some(unencoded_drops) = lhk_decode_unencoded_drops_mtlv(env.payload.view_of()) else {
         st.load_failed = true
         return LhkLoadStatus.Failed
     }
@@ -3980,7 +4321,9 @@ priv fn lhk_load_world_store_status(mut st: LaserLiveState) -> LhkLoadStatus nee
         },
     }
     let loaded_ids: Vec<u32> = component.ComponentInternTable.iter_ids_sorted(loaded_meta)
-    if !lhk_validate_meta_refs(w, drops.view_of(), loaded_meta, loaded_ids.view_of()) {
+    if !lhk_validate_meta_refs(w, drops.view_of(), loaded_meta, loaded_ids.view_of())
+        || !lhk_validate_unencoded_meta_refs(unencoded_drops.view_of(), loaded_meta, loaded_ids.view_of())
+    {
         st.load_failed = true
         return LhkLoadStatus.Failed
     }
@@ -3990,6 +4333,7 @@ priv fn lhk_load_world_store_status(mut st: LaserLiveState) -> LhkLoadStatus nee
     st.meta = move loaded_meta
     st.wrenches.clear()
     st.pending_drops = move drops
+    st.pending_unencoded_drops = move unencoded_drops
     lhk_close_screen(mut st)
     st.dirty = false
     st.load_failed = false
@@ -4303,21 +4647,126 @@ priv fn lhk_flush_pending_drops(mut st: LaserLiveState) -> u64 needs { marrow.Wo
     flushed
 }
 
-priv fn lhk_spawn_removed_drops(
+priv fn lhk_flush_pending_unencoded_drops(mut st: LaserLiveState) -> u64 needs { marrow.WorldWrite, marrow.Save } {
+    if st.pending_unencoded_drops.len() == 0u64 {
+        return 0u64
+    }
+    let queue: Vec<LhkPendingUnencodedDrop> = std.mem.replace<Vec<LhkPendingUnencodedDrop>>(
+        mut st.pending_unencoded_drops,
+        Vec.new<LhkPendingUnencodedDrop>(),
+    )
+    let kept: Vec<LhkPendingUnencodedDrop> = Vec.new<LhkPendingUnencodedDrop>()
+    let flushed: u64 = 0u64
+    let blocked: bool = false
+    let qi: u64 = 0u64
+    while qi < queue.len() {
+        let entry: LhkPendingUnencodedDrop = std.mem.replace<LhkPendingUnencodedDrop>(
+            mut queue[qi],
+            lhk_empty_pending_unencoded_drop(),
+        )
+        if blocked {
+            if entry.cards.len() > 0u64 || lhk_unencoded_has_face_oc(entry.face_overclockers) {
+                kept.push(move entry)
+            }
+            qi += 1u64
+            continue
+        }
+        let pos: marrow.Vec3d = marrow.Vec3d { x: entry.x, y: entry.y, z: entry.z }
+        let rem_cards: Vec<CardItemData> = Vec.new<CardItemData>()
+        let ci: u64 = 0u64
+        while ci < entry.cards.len() {
+            let item: CardItemData = std.mem.replace<CardItemData>(
+                mut entry.cards[ci],
+                lhk_empty_card_item_data(),
+            )
+            let iid: u32 = card_item_id_for_kind(item.card.kind)
+            if iid == 0u32 {
+                ci += 1u64
+                continue
+            }
+            if blocked || lhk_pending_drops_headroom(st) == 0u64 {
+                blocked = true
+                rem_cards.push(move item)
+                ci += 1u64
+                continue
+            }
+            if encode_card_component_inline(mut st.meta, item.card, item.filter) is .Some(mid) {
+                let rstack: resource.ResourceStack = lhk_slot_stack_to_resource(
+                    storage.SlotStack.new(mod_item_hash(iid), 1i32, 1i32, mid),
+                )
+                let status: u8 = lhk_try_drop_item(mut st, entry.dim, pos, rstack)
+                if status == LHK_DROP_OVERFLOW {
+                    if mid != component.META_ID_EMPTY {
+                        let _: bool = st.meta.release(mid)
+                    }
+                    blocked = true
+                    rem_cards.push(move item)
+                } else {
+                    flushed += 1u64
+                }
+            } else {
+                rem_cards.push(move item)
+            }
+            ci += 1u64
+        }
+        if rem_cards.len() == 0u64 {
+            let fi: u64 = 0u64
+            while fi < FACE_COUNT {
+                let oc: u8 = clamp_node_oc(entry.face_overclockers[fi])
+                if oc > 0u8 {
+                    if blocked || lhk_pending_drops_headroom(st) == 0u64 {
+                        blocked = true
+                        entry.face_overclockers[fi] = oc
+                    } else {
+                        let rstack: resource.ResourceStack = lhk_slot_stack_to_resource(
+                            storage.SlotStack.new(
+                                mod_item_hash(ITEM_OVERCLOCKER_NODE),
+                                oc.to_i32(),
+                                64i32,
+                                component.META_ID_EMPTY,
+                            ),
+                        )
+                        let status: u8 = lhk_try_drop_item(mut st, entry.dim, pos, rstack)
+                        if status == LHK_DROP_OVERFLOW {
+                            blocked = true
+                            entry.face_overclockers[fi] = oc
+                        } else {
+                            entry.face_overclockers[fi] = 0u8
+                            flushed += 1u64
+                        }
+                    }
+                }
+                fi += 1u64
+            }
+        }
+        if rem_cards.len() > 0u64 || lhk_unencoded_has_face_oc(entry.face_overclockers) {
+            kept.push(LhkPendingUnencodedDrop {
+                dim: entry.dim,
+                x: entry.x,
+                y: entry.y,
+                z: entry.z,
+                cards: move rem_cards,
+                face_overclockers: entry.face_overclockers,
+            })
+        }
+        qi += 1u64
+    }
+    st.pending_unencoded_drops = move kept
+    if flushed > 0u64 {
+        st.dirty = true
+        marrow.Save.mark_dirty()
+    }
+    flushed
+}
+
+priv fn lhk_spawn_encoded_stacks(
     mut st: LaserLiveState,
     dim: i32,
     x: i32,
     y: i32,
     z: i32,
-    drops: RemovedNodeDrops,
+    stacks: [storage.SlotStack],
 ) needs { marrow.Core, marrow.WorldWrite, marrow.Save } {
-    let .Some(stacks) = encode_removed_node_drops_checked(drops, st.world.filters, mut st.meta) else {
-        marrow.Core.log(
-            marrow.LogLevel.Warn,
-            "LASERIO_MCP1_TABLE_FULL: aborted node drop encoding at (${dim}, ${x}, ${y}, ${z}) to avoid downgrading configured cards",
-        )
-        return
-    }
     let pos: marrow.Vec3d = marrow.Vec3d {
         x: x.to_f64() + 0.5f64,
         y: y.to_f64() + 0.5f64,
@@ -4344,6 +4793,94 @@ priv fn lhk_spawn_removed_drops(
             "LASERIO_DROP_RING_FULL: queued=${queued}, overflowed=${overflowed} stack(s) at (${dim}, ${x}, ${y}, ${z})",
         )
     }
+}
+
+priv fn lhk_stash_unencoded_drops(
+    mut st: LaserLiveState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    drops: RemovedNodeDrops,
+) needs { marrow.Core, marrow.Save } {
+    let cards: Vec<CardItemData> = Vec.new<CardItemData>()
+    let ci: u64 = 0u64
+    while ci < drops.cards.len() && cards.len() < CARDS_PER_NODE {
+        let c: CardConfig = drops.cards[ci]
+        if card_item_id_for_kind(c.kind) != 0u32 {
+            let flt: Option<FilterDef> = lc_resolve_card_filter(c, st.world.filters)
+            let norm: CardConfig = lc_canonical_card_for_item(c)
+            cards.push(CardItemData { card: norm, filter: move flt })
+        }
+        ci += 1u64
+    }
+    let face_oc: [u8; 6] = [0u8; 6]
+    let oc_total: u64 = 0u64
+    let fi: u64 = 0u64
+    while fi < FACE_COUNT {
+        let oc: u8 = clamp_node_oc(drops.face_overclockers[fi])
+        face_oc[fi] = oc
+        oc_total += oc.to_u64()
+        fi += 1u64
+    }
+    let card_cnt: u64 = cards.len()
+    if card_cnt == 0u64 && oc_total == 0u64 {
+        return
+    }
+    if st.pending_unencoded_drops.len() >= LHK_PENDING_UNENCODED_DROPS_MAX {
+        marrow.Core.log(
+            marrow.LogLevel.Warn,
+            "LASERIO_MCP1_TABLE_FULL: pending unencoded drop queue is full (${LHK_PENDING_UNENCODED_DROPS_MAX}); could not stash ${card_cnt} card(s) and ${oc_total} overclocker(s) at (${dim}, ${x}, ${y}, ${z})",
+        )
+        return
+    }
+    st.pending_unencoded_drops.push(LhkPendingUnencodedDrop {
+        dim: dim,
+        x: x.to_f64() + 0.5f64,
+        y: y.to_f64() + 0.5f64,
+        z: z.to_f64() + 0.5f64,
+        cards: move cards,
+        face_overclockers: face_oc,
+    })
+    st.dirty = true
+    marrow.Save.mark_dirty()
+    marrow.Core.log(
+        marrow.LogLevel.Warn,
+        "LASERIO_MCP1_TABLE_FULL: removed committed node at (${dim}, ${x}, ${y}, ${z}); stashed ${card_cnt} card(s) and ${oc_total} overclocker(s) for deferred encoding",
+    )
+}
+
+priv fn lhk_spawn_removed_drops(
+    mut st: LaserLiveState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    drops: RemovedNodeDrops,
+) needs { marrow.Core, marrow.WorldWrite, marrow.Save } {
+    let .Some(stacks) = encode_removed_node_drops_checked(drops, st.world.filters, mut st.meta) else {
+        marrow.Core.log(
+            marrow.LogLevel.Warn,
+            "LASERIO_MCP1_TABLE_FULL: aborted node drop encoding at (${dim}, ${x}, ${y}, ${z}) to avoid downgrading configured cards",
+        )
+        return
+    }
+    lhk_spawn_encoded_stacks(mut st, dim, x, y, z, stacks.view_of())
+}
+
+priv fn lhk_spawn_or_stash_removed_drops(
+    mut st: LaserLiveState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    drops: RemovedNodeDrops,
+) needs { marrow.Core, marrow.WorldWrite, marrow.Save } {
+    if encode_removed_node_drops_checked(drops, st.world.filters, mut st.meta) is .Some(stacks) {
+        lhk_spawn_encoded_stacks(mut st, dim, x, y, z, stacks.view_of())
+        return
+    }
+    lhk_stash_unencoded_drops(mut st, dim, x, y, z, drops)
 }
 
 priv fn lhk_count_spare_card_oc(player_id: u32) -> u8 needs { marrow.WorldRead } {
@@ -4980,7 +5517,7 @@ pub fn LaserLiveState.interact_block(
     out
 }
 
-/// Persists `st.world`, pending drops, and inline `LIOM1` component metadata as a compressed
+/// Persists `st.world`, pending drops, deferred unencoded drops (additive `MTLV` tag 16 when non-empty), and inline `LIOM1` component metadata as a compressed
 /// `WorldSaveEnvelope` wrapping `MTLV` via
 /// `marrow.World.save_blob(save.world_save_schema_hash("laserio"), ...)`.
 /// Refuses to write while `load_failed` is set, when metadata exceeds limits, or when any
@@ -4991,7 +5528,7 @@ pub fn LaserLiveState.save_world_state(mut st: LaserLiveState) -> bool needs { m
     }
 }
 
-/// Loads `st.world`, pending drops, and `LIOM1` component metadata from
+/// Loads `st.world`, pending drops, optional deferred unencoded drops (`MTLV` tag 16), and `LIOM1` component metadata from
 /// `marrow.World.load_blob(save.world_save_schema_hash("laserio"), ...)`, reading legacy
 /// `LASERIO_SAVE_KEY_META` only when inline `MTLV` metadata (tag 15) is absent.
 /// Returns `true` when a valid blob was decoded, validated, and applied; leaves state untouched
@@ -5393,10 +5930,17 @@ pub fn on_shutdown() needs {
                     lhk_flush_holder_to_player(mut st)
                 }
                 let _: u64 = lhk_flush_pending_drops(mut st)
+                let _: u64 = lhk_flush_pending_unencoded_drops(mut st)
                 if st.pending_drops.len() > 0u64 {
                     marrow.Core.log(
                         marrow.LogLevel.Warn,
                         "LASERIO_DROP_RING_FULL: ${st.pending_drops.len()} pending drop(s) still undelivered at shutdown",
+                    )
+                }
+                if st.pending_unencoded_drops.len() > 0u64 {
+                    marrow.Core.log(
+                        marrow.LogLevel.Warn,
+                        "LASERIO_MCP1_TABLE_FULL: ${st.pending_unencoded_drops.len()} pending unencoded drop batch(es) still undelivered at shutdown",
                     )
                 }
                 let saved: bool = false
@@ -5447,6 +5991,7 @@ pub fn on_server_tick() needs {
             let st: LaserLiveState = move state
             defer lhk_release_live_state(handle, persisted, move st)
             let flushed_drops: u64 = lhk_flush_pending_drops(mut st)
+            let flushed_unencoded: u64 = lhk_flush_pending_unencoded_drops(mut st)
             lhk_sync_active_session_to_world(mut st)
             let pctx_h: u64 = if LaserWorld.node_count(st.world) > 0u32 {
                 match std.hot.try_box_new_shared<LhkPortCtx>(LhkPortCtx.new()) {
@@ -5477,6 +6022,7 @@ pub fn on_server_tick() needs {
                 || stats.rebuilt
                 || refunds_changed
                 || flushed_drops > 0u64
+                || flushed_unencoded > 0u64
             {
                 st.dirty = true
                 marrow.Save.mark_dirty()
@@ -5701,6 +6247,7 @@ priv fn lhk_apply_block_break(
     block_hash: u64,
     creative: bool,
     is_live_event: bool,
+    committed: bool,
 ) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     if block_hash == 0u64 || laserio_block_kind_from_hash(block_hash).is_some() {
         let target_node: Option<u32> = if lhk_event_pos_in_bounds(x, y, z) {
@@ -5725,7 +6272,7 @@ priv fn lhk_apply_block_break(
         if evict_open {
             lhk_sync_active_session_to_world(mut st)
         }
-        if !creative {
+        if !creative && !committed {
             if target_node is .Some(nid) {
                 if !can_encode_node_drops(st.world, nid, st.meta) {
                     marrow.Core.log(
@@ -5742,7 +6289,7 @@ priv fn lhk_apply_block_break(
         }
         if evict_open {
             lhk_close_screen_live(mut st)
-            if !creative {
+            if !creative && !committed {
                 if target_node is .Some(nid) {
                     if !can_encode_node_drops(st.world, nid, st.meta) {
                         marrow.Core.log(
@@ -5775,7 +6322,11 @@ priv fn lhk_apply_block_break(
                     cards: move drops.cards,
                     face_overclockers: drops.face_overclockers,
                 }
-                lhk_spawn_removed_drops(mut st, dim, x, y, z, content_drops)
+                if committed {
+                    lhk_spawn_or_stash_removed_drops(mut st, dim, x, y, z, content_drops)
+                } else {
+                    lhk_spawn_removed_drops(mut st, dim, x, y, z, content_drops)
+                }
             }
             marrow.Save.mark_dirty()
             marrow.WorldWrite.mark_section_dirty(
@@ -6093,7 +6644,9 @@ pub fn on_block_place() needs {
 /// records only when `hook_id == 0`. Removes broken LaserIO blocks, evicts open sessions,
 /// preflights `ComponentInternTable` capacity via `can_encode_node_drops` when not in
 /// Creative mode (logging `LASERIO_MCP1_TABLE_FULL`, cancelling the live break event, and
-/// keeping the node intact when full), spawns lossless `MCP1`-encoded internal content drops
+/// keeping the node intact when full unless `LHK_EV_FLAG_COMMITTED` is set, in which case the
+/// node is still removed, its ports unregistered, its screen closed, and unencoded drops are
+/// stashed in additive `MTLV` tag 16 for deferred retry on later ticks), spawns lossless `MCP1`-encoded internal content drops
 /// (installed cards and node overclockers, omitting the bare self-block drop already owned by
 /// vanilla block loot tables, and suppressing all drops when `LHK_EV_FLAG_CREATIVE` is set)
 /// via `encode_removed_node_drops_checked` and `WorldWrite.drop_item` (queueing stacks for
@@ -6114,6 +6667,7 @@ pub fn on_block_break() needs {
             let ev: marrow.EventContext = marrow.Core.event_context()
             if ev.hook_id != 0u16 {
                 let creative: bool = (ev.flags & LHK_EV_FLAG_CREATIVE) != 0u32
+                let committed: bool = (ev.flags & LHK_EV_FLAG_COMMITTED) != 0u32
                 lhk_apply_block_break(
                     mut st,
                     ev.player_id,
@@ -6124,6 +6678,7 @@ pub fn on_block_break() needs {
                     ev.block_hash,
                     creative,
                     true,
+                    committed,
                 )
                 return
             }
@@ -6138,7 +6693,7 @@ pub fn on_block_break() needs {
                 if n >= LASER_EV_BLOCK_BREAK_BYTES && n <= buf.len() {
                     if decode_block_break_event(buf[0u64..n]) is .Some(msg) {
                         let pid: u32 = if msg.player_id != 0u32 { msg.player_id } else { sender_id }
-                        lhk_apply_block_break(mut st, pid, msg.dim, msg.x, msg.y, msg.z, 0u64, false, false)
+                        lhk_apply_block_break(mut st, pid, msg.dim, msg.x, msg.y, msg.z, 0u64, false, false, false)
                     }
                 }
                 processed += 1u64
