@@ -23,8 +23,9 @@ import java.util.Objects;
  *   <li>Exact little-endian wire codecs for {@link JeiTransferC2s} (opcode 7,
  *       22 B), {@link JeiTransferC2sV2} (opcode 11, 30 B), and
  *       {@link JeiTransferResultS2c} (opcode 10, 48 B) matching
- *       {@code packages/game/net/screen_session.blood}, plus {@code JUT1}/{@code JUP1}
- *       utility packet decoders matching {@code mods/jei/utility.blood}.</li>
+ *       {@code packages/game/net/screen_session.blood}, plus {@code JUT1}/{@code JUT2}/{@code JUP1}
+ *       utility packet decoders matching {@code mods/jei/utility.blood} and Minecraft 1.7.10
+ *       custom-payload channel/frame bounds helpers.</li>
  *   <li>Mass-conserving, atomic dry-run/commit recipe transfer via
  *       {@link #executeTransfer(MenuOps, VanillaMenuLayout, TransferRequest, RecipeSlot[])}.</li>
  *   <li>Reflective {@link MethodHandle} {@link ReflectiveMenuOps} and
@@ -37,6 +38,14 @@ public final class VanillaJeiTransferBridge {
     public static final String RECIPE_TRANSFER_CHANNEL = "marrow:recipe_transfer";
     /** Canonical custom payload channel for JEI utility/cheat packets. */
     public static final String UTILITY_CHANNEL = "marrow:jei_utility";
+    /** Maximum channel identifier length accepted by Minecraft 1.7.10 custom-payload packets. */
+    public static final int LEGACY_17_MAX_CHANNEL_LEN = 20;
+    /** Maximum payload length accepted by Minecraft 1.7.10 custom-payload packets (unsigned 16-bit length). */
+    public static final int LEGACY_17_MAX_PAYLOAD_BYTES = 65_535;
+    /** Shortened Minecraft 1.7.10 wire channel mapping for {@link #RECIPE_TRANSFER_CHANNEL} (13 chars). */
+    public static final String CHANNEL_LEGACY_17 = "marrow:jei_tx";
+    /** Shortened Minecraft 1.7.10 wire channel mapping for {@link #UTILITY_CHANNEL} (15 chars). */
+    public static final String UTILITY_CHANNEL_LEGACY_17 = "marrow:jei_util";
 
     /** Wire opcode for legacy client-to-server JEI transfer requests ({@code PKT_JEI_TRANSFER_C2S}). */
     public static final int PKT_JEI_TRANSFER_C2S = 7;
@@ -80,6 +89,14 @@ public final class VanillaJeiTransferBridge {
     public static final int UTILITY_PKT_VERSION = 1;
     /** Fixed byte length of a sequenced {@code JUP1} utility envelope. */
     public static final int UTILITY_PKT_BYTES = 36;
+    /** Little-endian magic for 32-byte {@code JUT2} extended cheat-give packets. */
+    public static final int UTILITY_GIVE_EX_MAGIC = 0x4A555432;
+    /** Wire protocol version for {@code JUT2} extended cheat-give packets. */
+    public static final int UTILITY_GIVE_EX_VERSION = 1;
+    /** Fixed byte length of a {@code JUT2} extended cheat-give packet. */
+    public static final int UTILITY_GIVE_EX_BYTES = 32;
+    /** Number of player hotbar slots ({@code 0..8}) addressed by {@code JUT2} hotbar placement. */
+    public static final int UTILITY_HOTBAR_SLOTS = 9;
 
     /** Minimum vanilla operator permission level required for utility actions. */
     public static final int REQUIRED_OP_LEVEL = 2;
@@ -607,13 +624,72 @@ public final class VanillaJeiTransferBridge {
     // 2. Wire protocol enums and packet codecs (screen_session.blood parity)
     // -----------------------------------------------------------------------
 
+    /**
+     * Maps a canonical channel name to its Minecraft 1.7.10 wire channel name
+     * (at most {@link #LEGACY_17_MAX_CHANNEL_LEN} chars).
+     *
+     * <p>Maps {@link #RECIPE_TRANSFER_CHANNEL} to {@link #CHANNEL_LEGACY_17} and
+     * {@link #UTILITY_CHANNEL} to {@link #UTILITY_CHANNEL_LEGACY_17}. Other non-empty
+     * channel names of length {@code <= 20} are returned unchanged; {@code null}, empty
+     * strings, and unknown channels longer than {@code 20} chars return {@code null}.
+     */
+    public static String toLegacy17WireChannel(String canonicalChannel) {
+        if (canonicalChannel == null || canonicalChannel.isEmpty()) {
+            return null;
+        }
+        if (RECIPE_TRANSFER_CHANNEL.equals(canonicalChannel)) {
+            return CHANNEL_LEGACY_17;
+        }
+        if (UTILITY_CHANNEL.equals(canonicalChannel)) {
+            return UTILITY_CHANNEL_LEGACY_17;
+        }
+        return canonicalChannel.length() <= LEGACY_17_MAX_CHANNEL_LEN ? canonicalChannel : null;
+    }
+
+    /**
+     * Maps a Minecraft 1.7.10 wire channel name back to its canonical channel name.
+     *
+     * <p>Inverse of {@link #toLegacy17WireChannel(String)}: maps {@link #CHANNEL_LEGACY_17}
+     * to {@link #RECIPE_TRANSFER_CHANNEL} and {@link #UTILITY_CHANNEL_LEGACY_17} to
+     * {@link #UTILITY_CHANNEL}. Returns {@code null} for {@code null} or empty strings,
+     * and returns all other channel names unchanged.
+     */
+    public static String fromLegacy17WireChannel(String wireChannel) {
+        if (wireChannel == null || wireChannel.isEmpty()) {
+            return null;
+        }
+        if (CHANNEL_LEGACY_17.equals(wireChannel)) {
+            return RECIPE_TRANSFER_CHANNEL;
+        }
+        if (UTILITY_CHANNEL_LEGACY_17.equals(wireChannel)) {
+            return UTILITY_CHANNEL;
+        }
+        return wireChannel;
+    }
+
+    /**
+     * Returns {@code true} when {@code (wireChannel, payload)} fits within Minecraft 1.7.10
+     * custom-payload framing: {@code wireChannel} non-null with {@code 1..20} chars and
+     * {@code payload} non-null with {@code 0..65535} bytes so the unsigned 16-bit length
+     * field cannot wrap.
+     */
+    public static boolean isValidLegacy17Frame(String wireChannel, byte[] payload) {
+        if (wireChannel == null || payload == null) {
+            return false;
+        }
+        int channelLen = wireChannel.length();
+        return channelLen >= 1
+            && channelLen <= LEGACY_17_MAX_CHANNEL_LEN
+            && payload.length <= LEGACY_17_MAX_PAYLOAD_BYTES;
+    }
+
     /** Execution mode carried by {@link JeiTransferC2sV2} and {@link JeiTransferResultS2c}. */
     public enum TransferMode {
         /** Transfer ingredients for one craft batch (bare click; tag {@code 0}). */
         CRAFT_ONE(0),
         /** Transfer ingredients for up to 64 craft batches (Shift+click; tag {@code 1}). */
         CRAFT_STACK(1),
-        /** Transfer ingredients for as many batches as slot caps allow (Ctrl+Shift+click; tag {@code 2}). */
+        /** Transfer ingredients for as many batches as slot caps allow (Ctrl+click, including Ctrl+Shift+click; tag {@code 2}). */
         CRAFT_ALL(2),
         /** Populate virtual ghost slots without moving real items (tag {@code 3}). */
         FILL_GHOST_PATTERN(3);
@@ -2543,6 +2619,229 @@ public final class VanillaJeiTransferBridge {
                 default:
                     throw new IllegalArgumentException("Unsupported JUT1 host utility opcode: " + op);
             }
+        }
+
+        /**
+         * Decodes a 32-byte {@code JUT2} extended cheat-give packet into a
+         * {@link UtilityRequest}, preserving {@code key}, {@code count}, and {@code metaId}.
+         *
+         * @throws IllegalArgumentException if framing, target, reserved bytes, key, or count are invalid.
+         */
+        public static UtilityRequest decodeJut2(byte[] src, int off, int len) {
+            return CheatGiveRequest.decode(src, off, len).toUtilityRequest();
+        }
+    }
+
+    /** Placement destination carried by a 32-byte {@code JUT2} {@link CheatGiveRequest}. */
+    public enum CheatGiveTarget {
+        /** Insert into the player's inventory slots (tag {@code 0}). */
+        INVENTORY(0),
+        /** Place directly onto the player's carried cursor stack (tag {@code 1}). */
+        MOUSE_PICKUP(1),
+        /** Place directly into hotbar slot {@code 0..8} (tag {@code 2}). */
+        HOTBAR_SLOT(2);
+
+        private final int code;
+
+        CheatGiveTarget(int code) {
+            this.code = code;
+        }
+
+        /** Canonical unsigned wire tag ({@code 0..2}). */
+        public int code() {
+            return code;
+        }
+
+        /** Decodes a canonical wire tag ({@code 0..2}), returning {@code null} when invalid. */
+        public static CheatGiveTarget fromCode(int raw) {
+            switch (raw) {
+                case 0:
+                    return INVENTORY;
+                case 1:
+                    return MOUSE_PICKUP;
+                case 2:
+                    return HOTBAR_SLOT;
+                default:
+                    return null;
+            }
+        }
+    }
+
+    /**
+     * Decoded 32-byte {@code JUT2} extended cheat-give packet matching
+     * {@code mods/jei/utility.blood}.
+     *
+     * <p>Little-endian wire layout: magic {@code 0..4}, version {@code 4..6},
+     * target tag {@code 6}, hotbar slot {@code 7}, resource kind {@code 8},
+     * reserved zero pad {@code 9..12}, {@code meta_id} {@code 12..16},
+     * {@code key} {@code 16..24}, {@code count} {@code 24..32}.
+     */
+    public static final class CheatGiveRequest {
+        /** Unsigned resource kind discriminator ({@code 0..255}). */
+        public final int kind;
+        /** Non-zero packed resource key or canonical item hash. */
+        public final long key;
+        /** 32-bit metadata or component intern identifier ({@code 0} when absent). */
+        public final int metaId;
+        /** Requested item count in {@code [1..MAX_GIVE_COUNT]}. */
+        public final int count;
+        /** Placement destination. */
+        public final CheatGiveTarget target;
+        /** Hotbar slot index ({@code 0..8} for {@link CheatGiveTarget#HOTBAR_SLOT}, {@code 0} otherwise). */
+        public final int hotbarSlot;
+
+        /** Constructs a validated {@code JUT2} extended cheat-give request. */
+        public CheatGiveRequest(int kind, long key, int metaId, int count, CheatGiveTarget target, int hotbarSlot) {
+            if ((kind & ~0xFF) != 0) {
+                throw new IllegalArgumentException("Invalid JUT2 kind: " + kind);
+            }
+            if (key == 0L) {
+                throw new IllegalArgumentException("Invalid JUT2 key: 0");
+            }
+            if (count <= 0 || count > MAX_GIVE_COUNT) {
+                throw new IllegalArgumentException("Invalid JUT2 count: " + count);
+            }
+            if (target == null) {
+                throw new IllegalArgumentException("JUT2 target is null");
+            }
+            validateTargetSlot(target, hotbarSlot);
+            this.kind = kind;
+            this.key = key;
+            this.metaId = metaId;
+            this.count = count;
+            this.target = target;
+            this.hotbarSlot = hotbarSlot;
+        }
+
+        private static void validateTargetSlot(CheatGiveTarget target, int hotbarSlot) {
+            if (target == CheatGiveTarget.HOTBAR_SLOT) {
+                if (hotbarSlot < 0 || hotbarSlot >= UTILITY_HOTBAR_SLOTS) {
+                    throw new IllegalArgumentException("Invalid JUT2 hotbar slot: " + hotbarSlot);
+                }
+            } else if (hotbarSlot != 0) {
+                throw new IllegalArgumentException("Non-zero JUT2 hotbar slot for target " + target + ": " + hotbarSlot);
+            }
+        }
+
+        /**
+         * Projects this request to {@link UtilityRequest#giveItem(long, int, int)},
+         * preserving {@code key}, {@code count}, and {@code metaId}. Placement metadata
+         * ({@code kind}, {@code target}, {@code hotbarSlot}) remains on this record.
+         */
+        public UtilityRequest toUtilityRequest() {
+            return UtilityRequest.giveItem(key, count, metaId);
+        }
+
+        /** Encodes this 32-byte little-endian {@code JUT2} packet into a fresh array. */
+        public byte[] encode() {
+            byte[] out = new byte[UTILITY_GIVE_EX_BYTES];
+            encode(out, 0);
+            return out;
+        }
+
+        /** Encodes this 32-byte little-endian {@code JUT2} packet into {@code dst} starting at {@code off}. */
+        public void encode(byte[] dst, int off) {
+            checkSlice(dst, off, UTILITY_GIVE_EX_BYTES);
+            Xxh64.putLe32(dst, off, UTILITY_GIVE_EX_MAGIC);
+            dst[off + 4] = (byte) UTILITY_GIVE_EX_VERSION;
+            dst[off + 5] = (byte) (UTILITY_GIVE_EX_VERSION >>> 8);
+            dst[off + 6] = (byte) target.code();
+            dst[off + 7] = (byte) hotbarSlot;
+            dst[off + 8] = (byte) kind;
+            dst[off + 9] = 0;
+            dst[off + 10] = 0;
+            dst[off + 11] = 0;
+            Xxh64.putLe32(dst, off + 12, metaId);
+            putLe64(dst, off + 16, key);
+            putLe64(dst, off + 24, count);
+        }
+
+        /** Decodes a 32-byte {@code JUT2} extended cheat-give packet. */
+        public static CheatGiveRequest decode(byte[] src) {
+            if (src == null) {
+                throw new IllegalArgumentException("Buffer is null");
+            }
+            return decode(src, 0, src.length);
+        }
+
+        /**
+         * Decodes a 32-byte {@code JUT2} extended cheat-give slice directly with no
+         * intermediate buffer copies.
+         *
+         * @throws IllegalArgumentException if framing, target, reserved bytes, key, or count are invalid.
+         */
+        public static CheatGiveRequest decode(byte[] src, int off, int len) {
+            checkSlice(src, off, len);
+            if (len != UTILITY_GIVE_EX_BYTES) {
+                throw new IllegalArgumentException(
+                    "Invalid JUT2 length: " + len + " (expected " + UTILITY_GIVE_EX_BYTES + ")");
+            }
+            int magic = Xxh64.le32(src, off);
+            if (magic != UTILITY_GIVE_EX_MAGIC) {
+                throw new IllegalArgumentException("Invalid JUT2 magic: 0x" + Integer.toHexString(magic));
+            }
+            int ver = le16(src, off + 4);
+            if (ver != UTILITY_GIVE_EX_VERSION) {
+                throw new IllegalArgumentException("Unsupported JUT2 version: " + ver);
+            }
+            if (src[off + 9] != 0 || src[off + 10] != 0 || src[off + 11] != 0) {
+                throw new IllegalArgumentException("Non-zero JUT2 reserved bytes");
+            }
+            int targetTag = src[off + 6] & 0xFF;
+            CheatGiveTarget target = CheatGiveTarget.fromCode(targetTag);
+            if (target == null) {
+                throw new IllegalArgumentException("Unsupported JUT2 target tag: " + targetTag);
+            }
+            int hotbarSlot = src[off + 7] & 0xFF;
+            validateTargetSlot(target, hotbarSlot);
+            int kind = src[off + 8] & 0xFF;
+            int metaId = Xxh64.le32(src, off + 12);
+            long key = Xxh64.le64(src, off + 16);
+            long rawCount = Xxh64.le64(src, off + 24);
+            if (key == 0L) {
+                throw new IllegalArgumentException("Invalid JUT2 key: 0");
+            }
+            if (rawCount <= 0L || rawCount > MAX_GIVE_COUNT) {
+                throw new IllegalArgumentException("Invalid JUT2 count: " + rawCount);
+            }
+            return new CheatGiveRequest(kind, key, metaId, (int) rawCount, target, hotbarSlot);
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) {
+                return true;
+            }
+            if (!(o instanceof CheatGiveRequest)) {
+                return false;
+            }
+            CheatGiveRequest that = (CheatGiveRequest) o;
+            return kind == that.kind
+                && key == that.key
+                && metaId == that.metaId
+                && count == that.count
+                && target == that.target
+                && hotbarSlot == that.hotbarSlot;
+        }
+
+        @Override
+        public int hashCode() {
+            int h = kind;
+            h = 31 * h + Long.hashCode(key);
+            h = 31 * h + metaId;
+            h = 31 * h + count;
+            h = 31 * h + target.code();
+            return 31 * h + hotbarSlot;
+        }
+
+        @Override
+        public String toString() {
+            return "CheatGiveRequest{kind=" + kind
+                + ", key=0x" + Long.toHexString(key)
+                + ", metaId=" + Integer.toUnsignedString(metaId)
+                + ", count=" + count
+                + ", target=" + target
+                + ", hotbarSlot=" + hotbarSlot + "}";
         }
     }
 
