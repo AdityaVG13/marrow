@@ -589,3 +589,586 @@ pub fn decode_darksteel_blob(raw: [u8]) -> DarkSteelItem fails { save.SaveError 
     }
     item
 }
+
+// ---------------------------------------------------------------------------
+// Live Dark Steel gameplay: anvil upgrades, FE damage shield, glider, night vision
+// ---------------------------------------------------------------------------
+
+/// Canonical Minecraft numeric status effect ID for Night Vision (`16`).
+pub const DS_EFFECT_NIGHT_VISION: u16 = 16u16
+
+/// Forge Energy drained per server tick while Dark Steel Night Vision is active (`10 FE/t`).
+pub const DS_NIGHT_VISION_FE_T: i64 = 10i64
+
+/// Duration in ticks applied when refreshing Night Vision (`220` ticks = `11` seconds).
+pub const DS_NIGHT_VISION_DURATION_TICKS: i32 = 220i32
+
+/// Maximum downward vertical velocity (blocks/tick) while gliding with the Dark Steel Glider.
+pub const DS_GLIDER_MAX_FALL_SPEED: f32 = -0.15f32
+
+/// Forward horizontal glide speed (blocks/tick) while gliding.
+pub const DS_GLIDER_FORWARD_SPEED: f32 = 0.08f32
+
+/// Forward horizontal glide speed (blocks/tick) while sprinting during a glide.
+pub const DS_GLIDER_SPRINT_FORWARD_SPEED: f32 = 0.14f32
+
+/// Step-assist block height granted by powered `UPG_STEP_ASSIST` boots (`1.0` block).
+pub const DS_STEP_ASSIST_HEIGHT: f32 = 1.0f32
+
+/// Default vanilla player step height in blocks (`0.6`).
+pub const DS_BASE_STEP_HEIGHT: f32 = 0.6f32
+
+/// Forge Energy consumed per HP of incoming damage absorbed by `absorb_darksteel_damage`.
+pub const DS_SHIELD_ABSORB_FE_PER_HP: i64 = 750i64
+
+/// `HOOK_ITEM_ACTION` selector for toggling helmet Night Vision.
+pub const DS_ACTION_TOGGLE_NIGHT_VISION: u8 = 1u8
+
+/// `HOOK_ITEM_ACTION` selector for toggling chestplate Glider deployment.
+pub const DS_ACTION_TOGGLE_GLIDER: u8 = 2u8
+
+/// `HF_COMBAT_LOOT_ACTION_RES` code: Dark Steel action ignored.
+pub const DS_ACTION_PASS: u16 = 0u16
+
+/// `HF_COMBAT_LOOT_ACTION_RES` code: Dark Steel action applied.
+pub const DS_ACTION_SUCCESS: u16 = 1u16
+
+priv const DS_DEG_TO_RAD: f32 = 0.017453292519943295f32
+
+/// Equipment slot category determining which Dark Steel anvil upgrades are compatible.
+@derive(Copy, Eq)
+pub enum DarkSteelSlot {
+    /// Helmet slot (`Empowered`, `SoundLocator`, `NightVision`, `Solar`).
+    Helmet,
+    /// Chestplate slot (`Empowered`, `Glider`).
+    Chestplate,
+    /// Leggings slot (`Empowered`, `Speed`).
+    Leggings,
+    /// Boots slot (`Empowered`, `StepAssist`, `Jump`).
+    Boots,
+    /// Sword slot (`Empowered`, `Direct`, `Travel`).
+    Sword,
+    /// Pickaxe slot (`Empowered`, `Direct`, `Spoon`, `Travel`, `Explosive`).
+    Pickaxe,
+    /// Axe slot (`Empowered`, `Direct`, `Travel`).
+    Axe,
+    /// Shears slot (`Empowered`, `Direct`).
+    Shears,
+    /// Bow slot (`Empowered`, `Direct`).
+    Bow,
+    /// Staff slot (`Empowered`, `Travel`).
+    Staff,
+}
+
+/// Returns `true` when upgrade `upg` may be installed on equipment in `slot`.
+pub fn darksteel_upgrade_allowed_on(upg: u8, slot: DarkSteelSlot) -> bool {
+    match upg {
+        UPG_EMPOWERED => true,
+        UPG_GLIDER => slot == .Chestplate,
+        UPG_SOUND_LOCATOR => slot == .Helmet,
+        UPG_NIGHT_VISION => slot == .Helmet,
+        UPG_SOLAR => slot == .Helmet,
+        UPG_SPEED => slot == .Leggings,
+        UPG_STEP_ASSIST => slot == .Boots,
+        UPG_JUMP => slot == .Boots,
+        UPG_DIRECT => slot == .Sword || slot == .Pickaxe || slot == .Axe || slot == .Shears || slot == .Bow,
+        UPG_SPOON => slot == .Pickaxe,
+        UPG_TRAVEL => slot == .Sword || slot == .Pickaxe || slot == .Axe || slot == .Staff,
+        UPG_EXPLOSIVE => slot == .Pickaxe,
+        _ => false,
+    }
+}
+
+/// Returns the anvil experience-level cost to install upgrade `upg` at `next_level` (`1..=max`),
+/// or `0` when `upg` or `next_level` is out of range.
+pub fn darksteel_upgrade_xp_cost(upg: u8, next_level: u8) -> i32 {
+    let max_lvl: u8 = darksteel_upgrade_max_level(upg)
+    if max_lvl == 0u8 || next_level == 0u8 || next_level > max_lvl {
+        return 0i32
+    }
+    match upg {
+        UPG_EMPOWERED => match next_level {
+            1u8 => 4i32,
+            2u8 => 8i32,
+            3u8 => 12i32,
+            _ => 16i32,
+        },
+        UPG_GLIDER => 4i32,
+        UPG_SOUND_LOCATOR => 4i32,
+        UPG_NIGHT_VISION => 4i32,
+        UPG_STEP_ASSIST => 4i32,
+        UPG_JUMP => match next_level {
+            1u8 => 4i32,
+            2u8 => 8i32,
+            _ => 12i32,
+        },
+        UPG_SPEED => match next_level {
+            1u8 => 4i32,
+            2u8 => 8i32,
+            _ => 12i32,
+        },
+        UPG_DIRECT => 6i32,
+        UPG_SPOON => 4i32,
+        UPG_TRAVEL => 8i32,
+        UPG_SOLAR => match next_level {
+            1u8 => 4i32,
+            2u8 => 8i32,
+            3u8 => 12i32,
+            _ => 16i32,
+        },
+        UPG_EXPLOSIVE => next_level.to_i32() * 6i32,
+        _ => 0i32,
+    }
+}
+
+/// Resolves a canonical anvil upgrade reagent `CanonicalKey` to `(upg, target_level)`,
+/// returning `.None` if `key` is not a recognized Dark Steel upgrade item.
+pub fn darksteel_upgrade_from_item_key(key: content.CanonicalKey) -> Option<(u8, u8)> {
+    if key.kind != content.RES_KIND_ITEM || !content.CanonicalKey.is_valid(key) {
+        return .None
+    }
+    let h: u64 = key.id_hash
+    if h == content.CanonicalKey.item("enderio", "dark_steel_upgrade_empowered_1").id_hash {
+        .Some((UPG_EMPOWERED, 1u8))
+    } else if h == content.CanonicalKey.item("enderio", "dark_steel_upgrade_empowered_2").id_hash {
+        .Some((UPG_EMPOWERED, 2u8))
+    } else if h == content.CanonicalKey.item("enderio", "dark_steel_upgrade_empowered_3").id_hash {
+        .Some((UPG_EMPOWERED, 3u8))
+    } else if h == content.CanonicalKey.item("enderio", "dark_steel_upgrade_empowered_4").id_hash {
+        .Some((UPG_EMPOWERED, 4u8))
+    } else if h == content.CanonicalKey.item("enderio", "dark_steel_upgrade_glider").id_hash
+        || h == content.CanonicalKey.item("enderio", "glider_wing").id_hash
+    {
+        .Some((UPG_GLIDER, 1u8))
+    } else if h == content.CanonicalKey.item("enderio", "dark_steel_upgrade_sound_locator").id_hash {
+        .Some((UPG_SOUND_LOCATOR, 1u8))
+    } else if h == content.CanonicalKey.item("enderio", "dark_steel_upgrade_night_vision").id_hash {
+        .Some((UPG_NIGHT_VISION, 1u8))
+    } else if h == content.CanonicalKey.item("enderio", "dark_steel_upgrade_step_assist").id_hash {
+        .Some((UPG_STEP_ASSIST, 1u8))
+    } else if h == content.CanonicalKey.item("enderio", "dark_steel_upgrade_jump_1").id_hash {
+        .Some((UPG_JUMP, 1u8))
+    } else if h == content.CanonicalKey.item("enderio", "dark_steel_upgrade_jump_2").id_hash {
+        .Some((UPG_JUMP, 2u8))
+    } else if h == content.CanonicalKey.item("enderio", "dark_steel_upgrade_jump_3").id_hash {
+        .Some((UPG_JUMP, 3u8))
+    } else if h == content.CanonicalKey.item("enderio", "dark_steel_upgrade_speed_1").id_hash {
+        .Some((UPG_SPEED, 1u8))
+    } else if h == content.CanonicalKey.item("enderio", "dark_steel_upgrade_speed_2").id_hash {
+        .Some((UPG_SPEED, 2u8))
+    } else if h == content.CanonicalKey.item("enderio", "dark_steel_upgrade_speed_3").id_hash {
+        .Some((UPG_SPEED, 3u8))
+    } else if h == content.CanonicalKey.item("enderio", "dark_steel_upgrade_direct").id_hash {
+        .Some((UPG_DIRECT, 1u8))
+    } else if h == content.CanonicalKey.item("enderio", "dark_steel_upgrade_spoon").id_hash
+        || h == content.CanonicalKey.item("minecraft", "diamond_shovel").id_hash
+    {
+        .Some((UPG_SPOON, 1u8))
+    } else if h == content.CanonicalKey.item("enderio", "dark_steel_upgrade_travel").id_hash {
+        .Some((UPG_TRAVEL, 1u8))
+    } else if h == content.CanonicalKey.item("enderio", "dark_steel_upgrade_solar_1").id_hash {
+        .Some((UPG_SOLAR, 1u8))
+    } else if h == content.CanonicalKey.item("enderio", "dark_steel_upgrade_solar_2").id_hash {
+        .Some((UPG_SOLAR, 2u8))
+    } else if h == content.CanonicalKey.item("enderio", "dark_steel_upgrade_solar_3").id_hash {
+        .Some((UPG_SOLAR, 3u8))
+    } else if h == content.CanonicalKey.item("enderio", "dark_steel_upgrade_solar_4").id_hash {
+        .Some((UPG_SOLAR, 4u8))
+    } else {
+        .None
+    }
+}
+
+/// Outcome status returned by `apply_darksteel_anvil_upgrade`.
+@derive(Copy, Eq)
+pub enum AnvilUpgradeStatus {
+    /// Upgrade installed cleanly on the returned item.
+    Applied,
+    /// Upgrade slot index is unknown (`>= UPG_COUNT`).
+    UnknownUpgrade,
+    /// Upgrade cannot be installed on the supplied `DarkSteelSlot`.
+    IncompatibleSlot,
+    /// Item already holds the maximum level for this upgrade.
+    AlreadyAtMax,
+    /// Requested `target_level` does not equal `current_level + 1`.
+    LevelMismatch,
+    /// Player lacked the required anvil experience levels.
+    InsufficientXp,
+}
+
+/// Result returned by `apply_darksteel_anvil_upgrade`.
+@derive(Copy, Eq)
+pub struct AnvilUpgradeResult {
+    /// Outcome discriminant.
+    pub status: AnvilUpgradeStatus
+    /// Resulting `DarkSteelItem` (unchanged on failure).
+    pub item: DarkSteelItem
+    /// Experience levels charged (`0` on failure).
+    pub xp_cost: i32
+    /// Resulting installed upgrade level.
+    pub new_level: u8
+}
+
+/// Validates and applies upgrade `upg` at `target_level` to `item` in an anvil, enforcing slot
+/// compatibility, sequential tier progression (`current + 1`), maximum level, and XP cost.
+pub fn apply_darksteel_anvil_upgrade(
+    item: DarkSteelItem,
+    slot: DarkSteelSlot,
+    upg: u8,
+    target_level: u8,
+    player_xp_levels: i32,
+) -> AnvilUpgradeResult {
+    let max_lvl: u8 = darksteel_upgrade_max_level(upg)
+    if max_lvl == 0u8 {
+        return AnvilUpgradeResult { status: .UnknownUpgrade, item: item, xp_cost: 0i32, new_level: 0u8 }
+    }
+    if !darksteel_upgrade_allowed_on(upg, slot) {
+        return AnvilUpgradeResult {
+            status: .IncompatibleSlot,
+            item: item,
+            xp_cost: 0i32,
+            new_level: DarkSteelItem.upgrade_level(item, upg),
+        }
+    }
+    let cur: u8 = DarkSteelItem.upgrade_level(item, upg)
+    if cur >= max_lvl {
+        return AnvilUpgradeResult { status: .AlreadyAtMax, item: item, xp_cost: 0i32, new_level: cur }
+    }
+    if target_level != cur + 1u8 {
+        return AnvilUpgradeResult { status: .LevelMismatch, item: item, xp_cost: 0i32, new_level: cur }
+    }
+    let cost: i32 = darksteel_upgrade_xp_cost(upg, target_level)
+    if player_xp_levels < cost {
+        return AnvilUpgradeResult { status: .InsufficientXp, item: item, xp_cost: cost, new_level: cur }
+    }
+    let next: DarkSteelItem = item
+    DarkSteelItem.set_upgrade(mut next, upg, target_level)
+    AnvilUpgradeResult { status: .Applied, item: next, xp_cost: cost, new_level: target_level }
+}
+
+/// Outcome returned by `absorb_darksteel_damage` and `absorb_darksteel_armor_set`.
+@derive(Copy)
+pub struct DamageShieldResult {
+    /// Sanitized incoming damage before FE absorption.
+    pub raw_damage: f32
+    /// Damage absorbed by stored Forge Energy.
+    pub absorbed_damage: f32
+    /// Remaining damage passed through to the player.
+    pub final_damage: f32
+    /// Exact Forge Energy deducted across participating gear.
+    pub energy_consumed: i64
+    /// Highest `UPG_EMPOWERED` tier (`0..=4`) governing the absorption cap.
+    pub empowered_tier: u8
+}
+
+priv fn ds_drain_shield_fe(mut item: DarkSteelItem, want_hp: f64) -> (f64, i64) {
+    if want_hp <= 0.0f64 || item.energy <= 0i64 || DS_SHIELD_ABSORB_FE_PER_HP <= 0i64 {
+        return (0.0f64, 0i64)
+    }
+    let per_hp: f64 = DS_SHIELD_ABSORB_FE_PER_HP.to_f64()
+    let max_hp: f64 = item.energy.to_f64() / per_hp
+    let taken_hp: f64 = if want_hp < max_hp { want_hp } else { max_hp }
+    let fe_f: f64 = std.f64.ceil(taken_hp * per_hp)
+    let fe: i64 = if fe_f >= item.energy.to_f64() {
+        item.energy
+    } else if fe_f <= 0.0f64 {
+        0i64
+    } else {
+        fe_f.to_i64()
+    }
+    if fe <= 0i64 {
+        return (0.0f64, 0i64)
+    }
+    item.energy -= fe
+    (taken_hp, fe)
+}
+
+/// Absorbs incoming `raw_damage` using `item`'s stored FE scaled by its `UPG_EMPOWERED` tier
+/// (`0% / 50% / 75% / 85% / 95%` for Empowered `0..=4`). Deducts FE from `item.energy`.
+pub fn absorb_darksteel_damage(mut item: DarkSteelItem, raw_damage: f32) -> DamageShieldResult {
+    let tier: u8 = DarkSteelItem.upgrade_level(item, UPG_EMPOWERED)
+    if !std.f32.is_finite(raw_damage) || raw_damage <= 0.0f32 {
+        return DamageShieldResult {
+            raw_damage: 0.0f32,
+            absorbed_damage: 0.0f32,
+            final_damage: 0.0f32,
+            energy_consumed: 0i64,
+            empowered_tier: tier,
+        }
+    }
+    let ratio: f64 = DarkSteelItem.absorption_ratio(item).to_f64()
+    let raw64: f64 = raw_damage.to_f64()
+    let (absorbed, fe): (f64, i64) = ds_drain_shield_fe(mut item, raw64 * ratio)
+    let rem: f64 = if absorbed >= raw64 { 0.0f64 } else { raw64 - absorbed }
+    DamageShieldResult {
+        raw_damage: raw_damage,
+        absorbed_damage: absorbed.to_f32(),
+        final_damage: rem.to_f32(),
+        energy_consumed: fe,
+        empowered_tier: tier,
+    }
+}
+
+priv fn ds_max_u8(a: u8, b: u8) -> u8 {
+    if a > b { a } else { b }
+}
+
+/// Absorbs incoming `raw_damage` across a 4-piece Dark Steel armor set, capping total absorption
+/// at the highest installed `UPG_EMPOWERED` tier ratio (`0%..95%`) and draining FE across empowered
+/// pieces in order.
+pub fn absorb_darksteel_armor_set(
+    mut helm: DarkSteelItem,
+    mut chest: DarkSteelItem,
+    mut legs: DarkSteelItem,
+    mut boots: DarkSteelItem,
+    raw_damage: f32,
+) -> DamageShieldResult {
+    let t_h: u8 = DarkSteelItem.upgrade_level(helm, UPG_EMPOWERED)
+    let t_c: u8 = DarkSteelItem.upgrade_level(chest, UPG_EMPOWERED)
+    let t_l: u8 = DarkSteelItem.upgrade_level(legs, UPG_EMPOWERED)
+    let t_b: u8 = DarkSteelItem.upgrade_level(boots, UPG_EMPOWERED)
+    let best_t: u8 = ds_max_u8(ds_max_u8(t_h, t_c), ds_max_u8(t_l, t_b))
+    if !std.f32.is_finite(raw_damage) || raw_damage <= 0.0f32 || best_t == 0u8 {
+        let safe_raw: f32 = if std.f32.is_finite(raw_damage) && raw_damage > 0.0f32 { raw_damage } else { 0.0f32 }
+        return DamageShieldResult {
+            raw_damage: safe_raw,
+            absorbed_damage: 0.0f32,
+            final_damage: safe_raw,
+            energy_consumed: 0i64,
+            empowered_tier: best_t,
+        }
+    }
+    let ratio: f64 = match best_t {
+        1u8 => 0.50f64,
+        2u8 => 0.75f64,
+        3u8 => 0.85f64,
+        _ => 0.95f64,
+    }
+    let raw64: f64 = raw_damage.to_f64()
+    let mut_need: f64 = raw64 * ratio
+    let total_abs: f64 = 0.0f64
+    let total_fe: i64 = 0i64
+    if t_c > 0u8 && mut_need > 0.0f64 {
+        let (a, f): (f64, i64) = ds_drain_shield_fe(mut chest, mut_need)
+        total_abs += a
+        total_fe += f
+        mut_need -= a
+    }
+    if t_l > 0u8 && mut_need > 0.0f64 {
+        let (a, f): (f64, i64) = ds_drain_shield_fe(mut legs, mut_need)
+        total_abs += a
+        total_fe += f
+        mut_need -= a
+    }
+    if t_h > 0u8 && mut_need > 0.0f64 {
+        let (a, f): (f64, i64) = ds_drain_shield_fe(mut helm, mut_need)
+        total_abs += a
+        total_fe += f
+        mut_need -= a
+    }
+    if t_b > 0u8 && mut_need > 0.0f64 {
+        let (a, f): (f64, i64) = ds_drain_shield_fe(mut boots, mut_need)
+        total_abs += a
+        total_fe += f
+        mut_need -= a
+    }
+    let rem: f64 = if total_abs >= raw64 { 0.0f64 } else { raw64 - total_abs }
+    DamageShieldResult {
+        raw_damage: raw_damage,
+        absorbed_damage: total_abs.to_f32(),
+        final_damage: rem.to_f32(),
+        energy_consumed: total_fe,
+        empowered_tier: best_t,
+    }
+}
+
+/// Velocity output produced by `step_darksteel_glider`.
+@derive(Copy)
+pub struct GlideStepResult {
+    /// `true` when glider descent physics are active this tick.
+    pub gliding: bool
+    /// Resulting horizontal X velocity in blocks/tick.
+    pub vx: f32
+    /// Resulting vertical Y velocity in blocks/tick (clamped `>= DS_GLIDER_MAX_FALL_SPEED`).
+    pub vy: f32
+    /// Resulting horizontal Z velocity in blocks/tick.
+    pub vz: f32
+    /// `true` when fall damage should be suppressed (`marrow.MOVE_NO_FALL_DAMAGE`).
+    pub suppress_fall_damage: bool
+}
+
+priv fn ds_finite_f32(v: f32) -> f32 {
+    if std.f32.is_finite(v) { v } else { 0.0f32 }
+}
+
+/// Computes one tick of Dark Steel Glider descent physics (`vy` clamp + forward glide along `yaw_deg`).
+pub fn step_darksteel_glider(
+    chest: DarkSteelItem,
+    active: bool,
+    on_ground: bool,
+    sprinting: bool,
+    yaw_deg: f32,
+    cur_vx: f32,
+    cur_vy: f32,
+    cur_vz: f32,
+) -> GlideStepResult {
+    let sx: f32 = ds_finite_f32(cur_vx)
+    let sy: f32 = ds_finite_f32(cur_vy)
+    let sz: f32 = ds_finite_f32(cur_vz)
+    if !active || on_ground || !DarkSteelItem.has_upgrade(chest, UPG_GLIDER) || !std.f32.is_finite(yaw_deg) {
+        return GlideStepResult { gliding: false, vx: sx, vy: sy, vz: sz, suppress_fall_damage: false }
+    }
+    let yr: f32 = yaw_deg * DS_DEG_TO_RAD
+    let fx: f32 = -std.f32.sin(yr)
+    let fz: f32 = std.f32.cos(yr)
+    let spd: f32 = if sprinting { DS_GLIDER_SPRINT_FORWARD_SPEED } else { DS_GLIDER_FORWARD_SPEED }
+    let ny: f32 = if sy < DS_GLIDER_MAX_FALL_SPEED { DS_GLIDER_MAX_FALL_SPEED } else { sy }
+    GlideStepResult {
+        gliding: true,
+        vx: fx * spd,
+        vy: ny,
+        vz: fz * spd,
+        suppress_fall_damage: true,
+    }
+}
+
+/// Applies Dark Steel Glider descent physics, Speed leggings multiplier, and Step Assist boots
+/// to `player_id` via `marrow.World.player_set_move`.
+pub fn apply_darksteel_movement_world(
+    player_id: u32,
+    chest: DarkSteelItem,
+    legs: DarkSteelItem,
+    boots: DarkSteelItem,
+    glider_active: bool,
+    on_ground: bool,
+    sprinting: bool,
+    yaw_deg: f32,
+    cur_vx: f32,
+    cur_vy: f32,
+    cur_vz: f32,
+) -> GlideStepResult needs { marrow.World } {
+    let g: GlideStepResult = step_darksteel_glider(
+        chest, glider_active, on_ground, sprinting, yaw_deg, cur_vx, cur_vy, cur_vz,
+    )
+    let walk_mult: f32 = DarkSteelItem.move_speed_mul(legs)
+    let step_h: f32 = if boots.energy > 0i64 && DarkSteelItem.has_upgrade(boots, UPG_STEP_ASSIST) {
+        DS_STEP_ASSIST_HEIGHT
+    } else {
+        DS_BASE_STEP_HEIGHT
+    }
+    let flags: u32 = if g.gliding {
+        marrow.MOVE_SET_THRUST | marrow.MOVE_NO_FALL_DAMAGE
+    } else {
+        0u32
+    }
+    let _: bool = marrow.World.player_set_move(player_id, flags, 0.05f32, walk_mult, step_h, g.vx, g.vy, g.vz)
+    g
+}
+
+/// Per-player Night Vision toggle state for a Dark Steel helmet.
+@derive(Copy, Eq)
+pub struct NightVisionState {
+    /// Player-requested toggle switch (`true` when switched on).
+    pub enabled: bool
+    /// `true` when Night Vision was powered and applied on the most recent tick.
+    pub active: bool
+    /// Total ticks spent with Night Vision actively powered.
+    pub ticks_active: u64
+}
+
+/// Constructs an idle `NightVisionState` (disabled, inactive, `0` ticks).
+pub fn NightVisionState.new() -> NightVisionState {
+    NightVisionState { enabled: false, active: false, ticks_active: 0u64 }
+}
+
+/// Toggles Dark Steel Night Vision when `helm` carries `UPG_NIGHT_VISION`.
+/// Returns the resulting `nv.enabled` flag (`false` if the upgrade is missing).
+pub fn toggle_darksteel_night_vision(mut nv: NightVisionState, helm: DarkSteelItem) -> bool {
+    if !DarkSteelItem.has_upgrade(helm, UPG_NIGHT_VISION) {
+        nv.enabled = false
+        nv.active = false
+        return false
+    }
+    nv.enabled = !nv.enabled
+    if !nv.enabled {
+        nv.active = false
+    }
+    nv.enabled
+}
+
+/// Advances one tick of Dark Steel Night Vision, draining `DS_NIGHT_VISION_FE_T` (`10 FE/t`)
+/// from `helm` while enabled and powered. Returns FE drained (`0` when inactive or unpowered).
+pub fn tick_darksteel_night_vision(mut nv: NightVisionState, mut helm: DarkSteelItem) -> i64 {
+    if !nv.enabled || !DarkSteelItem.has_upgrade(helm, UPG_NIGHT_VISION) || helm.energy < DS_NIGHT_VISION_FE_T {
+        nv.active = false
+        return 0i64
+    }
+    helm.energy -= DS_NIGHT_VISION_FE_T
+    nv.active = true
+    nv.ticks_active += 1u64
+    DS_NIGHT_VISION_FE_T
+}
+
+/// Advances one tick of Dark Steel Night Vision and applies or clears `DS_EFFECT_NIGHT_VISION`
+/// on `player_id` via `marrow.World.player_effect`.
+pub fn tick_darksteel_night_vision_world(
+    player_id: u32,
+    mut nv: NightVisionState,
+    mut helm: DarkSteelItem,
+) -> i64 needs { marrow.World } {
+    let was_active: bool = nv.active
+    let drained: i64 = tick_darksteel_night_vision(mut nv, mut helm)
+    if nv.active {
+        let _: bool = marrow.World.player_effect(
+            player_id,
+            DS_EFFECT_NIGHT_VISION,
+            0u8,
+            DS_NIGHT_VISION_DURATION_TICKS,
+        )
+    } else if was_active {
+        let _: bool = marrow.World.player_effect(player_id, DS_EFFECT_NIGHT_VISION, 0u8, 0i32)
+    }
+    drained
+}
+
+/// Combined per-player Dark Steel active toggle flags driven by `HOOK_ITEM_ACTION`.
+@derive(Copy, Eq)
+pub struct DarkSteelToggleState {
+    /// Helmet Night Vision toggle and active-power state.
+    pub night_vision: NightVisionState
+    /// Chestplate Glider deployment toggle (`true` when armed while airborne).
+    pub glider_enabled: bool
+}
+
+/// Constructs a default `DarkSteelToggleState` with both toggles disabled.
+pub fn DarkSteelToggleState.new() -> DarkSteelToggleState {
+    DarkSteelToggleState {
+        night_vision: NightVisionState.new(),
+        glider_enabled: false,
+    }
+}
+
+/// Canonical `HOOK_ITEM_ACTION` handler toggling Dark Steel helmet Night Vision or chestplate Glider.
+pub fn on_darksteel_item_action(
+    action_kind: u8,
+    mut toggle: DarkSteelToggleState,
+    helm: DarkSteelItem,
+    chest: DarkSteelItem,
+) -> u16 {
+    if action_kind == DS_ACTION_TOGGLE_NIGHT_VISION {
+        if !DarkSteelItem.has_upgrade(helm, UPG_NIGHT_VISION) {
+            return DS_ACTION_PASS
+        }
+        let _: bool = toggle_darksteel_night_vision(mut toggle.night_vision, helm)
+        DS_ACTION_SUCCESS
+    } else if action_kind == DS_ACTION_TOGGLE_GLIDER {
+        if !DarkSteelItem.has_upgrade(chest, UPG_GLIDER) {
+            toggle.glider_enabled = false
+            return DS_ACTION_PASS
+        }
+        toggle.glider_enabled = !toggle.glider_enabled
+        DS_ACTION_SUCCESS
+    } else {
+        DS_ACTION_PASS
+    }
+}

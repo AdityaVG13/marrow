@@ -392,40 +392,18 @@ pub fn travel_energy_cost(dist: f64, base_per_block: i64) -> i64 {
     }
 }
 
+priv fn trv_take(total: u64, mut pos: u64, n: u64) -> u64 fails { save.SaveError } {
+    if total - pos < n {
+        fail save.SaveError.Truncated
+    }
+    let start: u64 = pos
+    pos += n
+    start
+}
+
 priv fn trv_read_u8(raw: [u8], mut pos: u64) -> u8 fails { save.SaveError } {
-    if pos >= raw.len() {
-        fail save.SaveError.Truncated
-    }
-    let v: u8 = raw[pos]
-    pos += 1u64
-    v
-}
-
-priv fn trv_read_u32_le(raw: [u8], mut pos: u64) -> u32 fails { save.SaveError } {
-    if raw.len() - pos < 4u64 {
-        fail save.SaveError.Truncated
-    }
-    let v: u32 = wire.get_u32_le(raw, pos)
-    pos += 4u64
-    v
-}
-
-priv fn trv_read_i32_le(raw: [u8], mut pos: u64) -> i32 fails { save.SaveError } {
-    if raw.len() - pos < 4u64 {
-        fail save.SaveError.Truncated
-    }
-    let v: i32 = wire.get_i32_le(raw, pos)
-    pos += 4u64
-    v
-}
-
-priv fn trv_read_u64_le(raw: [u8], mut pos: u64) -> u64 fails { save.SaveError } {
-    if raw.len() - pos < 8u64 {
-        fail save.SaveError.Truncated
-    }
-    let v: u64 = wire.get_u64_le(raw, pos)
-    pos += 8u64
-    v
+    let at: u64 = trv_take(raw.len(), mut pos, 1u64)?
+    raw[at]
 }
 
 /// Encodes `anchors` into a checksummed `save.BlobFrame` (`TRAVEL_SCHEMA_HASH`).
@@ -477,18 +455,18 @@ pub fn decode_travel_anchors_blob(raw: [u8]) -> Vec<TravelAnchor> fails { save.S
     }
     let buf: [u8] = decoded.payload.view_of()
     let pos: u64 = 0u64
-    let count: u64 = trv_read_u32_le(buf, mut pos)?.to_u64()
+    let count: u64 = wire.get_u32_le(buf, trv_take(buf.len(), mut pos, 4u64)?).to_u64()
     if count > TRAVEL_MAX_ANCHORS {
         fail save.SaveError.TooLarge
     }
     let out: Vec<TravelAnchor> = Vec.with_capacity<TravelAnchor>(count)
     let i: u64 = 0u64
     while i < count {
-        let id: u32 = trv_read_u32_le(buf, mut pos)?
-        let dim: i32 = trv_read_i32_le(buf, mut pos)?
-        let x: i32 = trv_read_i32_le(buf, mut pos)?
-        let y: i32 = trv_read_i32_le(buf, mut pos)?
-        let z: i32 = trv_read_i32_le(buf, mut pos)?
+        let id: u32 = wire.get_u32_le(buf, trv_take(buf.len(), mut pos, 4u64)?)
+        let dim: i32 = wire.get_i32_le(buf, trv_take(buf.len(), mut pos, 4u64)?)
+        let x: i32 = wire.get_i32_le(buf, trv_take(buf.len(), mut pos, 4u64)?)
+        let y: i32 = wire.get_i32_le(buf, trv_take(buf.len(), mut pos, 4u64)?)
+        let z: i32 = wire.get_i32_le(buf, trv_take(buf.len(), mut pos, 4u64)?)
         let vis_b: u8 = trv_read_u8(buf, mut pos)?
         let visible: bool = if vis_b == 0u8 {
             false
@@ -501,9 +479,9 @@ pub fn decode_travel_anchors_blob(raw: [u8]) -> Vec<TravelAnchor> fails { save.S
             .Some(a) => a,
             .None => fail save.SaveError.BadHeader,
         }
-        let owner_hi: u64 = trv_read_u64_le(buf, mut pos)?
-        let owner_lo: u64 = trv_read_u64_le(buf, mut pos)?
-        let lbl_len: u64 = trv_read_u32_le(buf, mut pos)?.to_u64()
+        let owner_hi: u64 = wire.get_u64_le(buf, trv_take(buf.len(), mut pos, 8u64)?)
+        let owner_lo: u64 = wire.get_u64_le(buf, trv_take(buf.len(), mut pos, 8u64)?)
+        let lbl_len: u64 = wire.get_u32_le(buf, trv_take(buf.len(), mut pos, 4u64)?).to_u64()
         if lbl_len > TRAVEL_MAX_LABEL_BYTES {
             fail save.SaveError.TooLarge
         }
@@ -538,4 +516,584 @@ pub fn decode_travel_anchors_blob(raw: [u8]) -> Vec<TravelAnchor> fails { save.S
         fail save.SaveError.BadHeader
     }
     move out
+}
+
+// ---------------------------------------------------------------------------
+// Live Staff of Travelling: aim-cone highlight, teleport, blink, HOOK_ITEM_ACTION
+// ---------------------------------------------------------------------------
+
+/// Default internal Forge Energy capacity of a Staff of Travelling (`100,000 FE`).
+pub const STAFF_DEFAULT_ENERGY_CAP: i64 = 100_000i64
+
+/// Cooldown in server ticks enforced after a Staff of Travelling blink.
+pub const STAFF_BLINK_COOLDOWN_TICKS: u64 = 10u64
+
+/// Cooldown in server ticks enforced after a Staff of Travelling anchor teleport.
+pub const STAFF_ANCHOR_COOLDOWN_TICKS: u64 = 4u64
+
+/// Standard standing player eye height offset above feet Y coordinate in blocks.
+pub const STAFF_PLAYER_EYE_HEIGHT: f64 = 1.62f64
+
+/// Default Staff of Travelling aim-cone cosine threshold (`cos(10 deg)`).
+pub const STAFF_ANCHOR_CONE_COS: f64 = 0.984807753012208f64
+
+/// Minimum net forward blink displacement required to commit a blink in blocks.
+pub const STAFF_MIN_BLINK_DIST: f64 = 0.5f64
+
+/// Canonical item path for the Staff of Travelling (`enderio:staff_of_travelling`).
+pub const STAFF_ITEM_PATH: str = "staff_of_travelling"
+
+/// `HF_COMBAT_LOOT_ACTION_RES` code: event not handled by the Staff of Travelling.
+pub const STAFF_ACTION_PASS: u16 = 0u16
+
+/// `HF_COMBAT_LOOT_ACTION_RES` code: teleport or blink succeeded.
+pub const STAFF_ACTION_SUCCESS: u16 = 1u16
+
+/// `HF_COMBAT_LOOT_ACTION_RES` code: action claimed and rejected.
+pub const STAFF_ACTION_FAIL: u16 = 3u16
+
+priv const TRV_DEG_TO_RAD: f64 = 0.017453292519943295f64
+priv const TRV_BLINK_BACKTRACK_STEP: f64 = 0.5f64
+
+/// Per-staff runtime state holding energy, cooldown tracking, and targeting parameters.
+@derive(Eq)
+pub struct StaffState {
+    /// Currently stored Forge Energy (FE).
+    pub energy: i64
+    /// Maximum Forge Energy capacity (FE).
+    pub energy_cap: i64
+    /// Server tick of the most recent successful teleport or blink.
+    pub last_use_tick: u64
+    /// `true` once the staff has completed at least one use (so cooldown applies from `last_use_tick`).
+    pub has_used: bool
+    /// `true` when the most recent use was a blink (selecting `STAFF_BLINK_COOLDOWN_TICKS`).
+    pub last_was_blink: bool
+    /// Most recently highlighted or targeted `TravelAnchor.id` (`0` when none).
+    pub highlighted_anchor_id: u32
+    /// Maximum anchor-to-anchor teleport range in blocks.
+    pub anchor_range: f64
+    /// Maximum shift-right-click blink range in blocks.
+    pub blink_range: f64
+    /// Forge Energy cost per block travelled.
+    pub cost_per_block: i64
+    /// Minimum cosine between normalized look vector and vector to anchor center.
+    pub cone_cos: f64
+    /// When `true`, anchor selection and teleport require unobstructed voxel line of sight.
+    pub require_line_of_sight: bool
+}
+
+/// Constructs a `StaffState` with `energy` (clamped to `[0, STAFF_DEFAULT_ENERGY_CAP]`)
+/// and default range, cost, cone, and line-of-sight rules.
+pub fn StaffState.new(energy: i64) -> StaffState {
+    let clamped: i64 = if energy < 0i64 {
+        0i64
+    } else if energy > STAFF_DEFAULT_ENERGY_CAP {
+        STAFF_DEFAULT_ENERGY_CAP
+    } else {
+        energy
+    }
+    StaffState {
+        energy: clamped,
+        energy_cap: STAFF_DEFAULT_ENERGY_CAP,
+        last_use_tick: 0u64,
+        has_used: false,
+        last_was_blink: false,
+        highlighted_anchor_id: 0u32,
+        anchor_range: TRAVEL_DEFAULT_STAFF_RANGE,
+        blink_range: TRAVEL_DEFAULT_BLINK_RANGE,
+        cost_per_block: TRAVEL_DEFAULT_BASE_COST_PER_BLOCK,
+        cone_cos: STAFF_ANCHOR_CONE_COS,
+        require_line_of_sight: true,
+    }
+}
+
+/// Selected `TravelAnchor` candidate highlighted inside the player's aim cone.
+@derive(Copy)
+pub struct StaffHighlight {
+    /// Matched `TravelAnchor.id`.
+    pub anchor_id: u32
+    /// Slice index of the matched anchor in the caller's anchor array.
+    pub anchor_index: u64
+    /// Euclidean distance in blocks from the player's eye position to the anchor center.
+    pub distance: f64
+    /// Clamped dot-product cosine between look direction and anchor direction (`[-1.0, 1.0]`).
+    pub alignment_cos: f64
+    /// Forge Energy required to teleport to this anchor.
+    pub energy_cost: i64
+    /// `true` when `StaffState.energy >= energy_cost`.
+    pub has_energy: bool
+    /// `true` when voxel raycast from eye to anchor center hits nothing before the anchor.
+    pub line_of_sight_clear: bool
+}
+
+/// Outcome status returned by `staff_teleport_to_anchor`, `staff_blink`, and `on_staff_item_action`.
+@derive(Copy, Eq)
+pub enum StaffActionStatus {
+    /// Player teleported onto the targeted `TravelAnchor`.
+    TeleportedAnchor,
+    /// Player blinked forward along their look direction.
+    Blinked,
+    /// Staff cooldown has not yet expired.
+    OnCooldown,
+    /// No visible, accessible anchor was inside range and aim cone (or ID not found).
+    NoTarget,
+    /// Staff lacked sufficient Forge Energy for the requested travel distance.
+    InsufficientEnergy,
+    /// Source or destination lay inside an active, powered Inhibitor Obelisk.
+    BlockedByInhibitor,
+    /// A solid voxel obstructed line of sight to the target anchor.
+    LineOfSightBlocked,
+    /// Destination lacked clear 2-block standing space (or blink hit an immediate wall).
+    UnsafeDestination,
+    /// Player lacked permission to use the target `TravelAnchor`.
+    AccessDenied,
+    /// Player identifier was not present in `marrow.World`.
+    InvalidPlayer,
+    /// Look angles, position, or range parameters were non-finite or invalid.
+    InvalidInput,
+    /// Held item was not `enderio:staff_of_travelling`.
+    NotStaff,
+}
+
+/// Structured outcome produced by Staff of Travelling live action handlers.
+@derive(Copy)
+pub struct StaffActionResult {
+    /// Outcome discriminant.
+    pub status: StaffActionStatus
+    /// Action result code matching `wire.HF_COMBAT_LOOT_ACTION_RES` (`STAFF_ACTION_*`).
+    pub action_res: u16
+    /// Targeted `TravelAnchor.id` (`0` for blinks or failures without an anchor).
+    pub anchor_id: u32
+    /// Resulting destination feet coordinates on success (`(0, 0, 0)` on failure).
+    pub dest: marrow.Vec3d
+    /// Euclidean travel distance in blocks on success (`0.0` on failure).
+    pub distance: f64
+    /// Forge Energy deducted from `StaffState.energy`.
+    pub energy_consumed: i64
+    /// Remaining cooldown ticks when `status == .OnCooldown` (`0` otherwise).
+    pub cooldown_remaining: u64
+}
+
+priv fn trv_zero_vec() -> marrow.Vec3d {
+    marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+}
+
+priv fn trv_action_fail(status: StaffActionStatus, action_res: u16, cd: u64) -> StaffActionResult {
+    StaffActionResult {
+        status: status,
+        action_res: action_res,
+        anchor_id: 0u32,
+        dest: trv_zero_vec(),
+        distance: 0.0f64,
+        energy_consumed: 0i64,
+        cooldown_remaining: cd,
+    }
+}
+
+/// Converts Minecraft `(yaw_deg, pitch_deg)` into a normalized 3D look direction vector.
+/// Returns `.None` when either angle is non-finite.
+pub fn staff_look_dir(yaw_deg: f64, pitch_deg: f64) -> Option<marrow.Vec3d> {
+    if !std.f64.is_finite(yaw_deg) || !std.f64.is_finite(pitch_deg) {
+        return .None
+    }
+    let cpitch: f64 = if pitch_deg < -90.0f64 {
+        -90.0f64
+    } else if pitch_deg > 90.0f64 {
+        90.0f64
+    } else {
+        pitch_deg
+    }
+    let yr: f64 = yaw_deg * TRV_DEG_TO_RAD
+    let pr: f64 = cpitch * TRV_DEG_TO_RAD
+    let cp: f64 = std.f64.cos(pr)
+    let dx: f64 = -std.f64.sin(yr) * cp
+    let dy: f64 = -std.f64.sin(pr)
+    let dz: f64 = std.f64.cos(yr) * cp
+    let len_sq: f64 = dx * dx + dy * dy + dz * dz
+    if !std.f64.is_finite(len_sq) || len_sq <= TRV_DIR_EPS_SQ {
+        return .None
+    }
+    let inv: f64 = 1.0f64 / std.f64.sqrt(len_sq)
+    .Some(marrow.Vec3d { x: dx * inv, y: dy * inv, z: dz * inv })
+}
+
+/// Returns the remaining cooldown ticks for `st` at `now_tick` (`0` when ready).
+pub fn staff_cooldown_remaining(st: StaffState, now_tick: u64) -> u64 {
+    if !st.has_used {
+        return 0u64
+    }
+    let cd: u64 = if st.last_was_blink { STAFF_BLINK_COOLDOWN_TICKS } else { STAFF_ANCHOR_COOLDOWN_TICKS }
+    if now_tick < st.last_use_tick {
+        return cd
+    }
+    let elapsed: u64 = now_tick - st.last_use_tick
+    if elapsed >= cd { 0u64 } else { cd - elapsed }
+}
+
+/// Returns `true` when both the feet block and head block at `(dim, x, feet_y, z)` are air (`0`).
+pub fn is_safe_stand_pos(dim: i32, x: f64, feet_y: f64, z: f64) -> bool needs { marrow.World } {
+    if !std.f64.is_finite(x) || !std.f64.is_finite(feet_y) || !std.f64.is_finite(z) {
+        return false
+    }
+    let bx: i32 = std.f64.floor(x).to_i32()
+    let by: i32 = std.f64.floor(feet_y).to_i32()
+    let bz: i32 = std.f64.floor(z).to_i32()
+    marrow.World.get_block(dim, bx, by, bz) == 0u32
+        && marrow.World.get_block(dim, bx, by + 1i32, bz) == 0u32
+}
+
+/// Returns `true` when a voxel raycast from `eye` to the center of `anchor` hits no solid block
+/// before reaching `(anchor.x, anchor.y, anchor.z)`.
+pub fn has_anchor_line_of_sight(dim: i32, eye: marrow.Vec3d, anchor: TravelAnchor) -> bool needs { marrow.World } {
+    if dim != anchor.dim {
+        return false
+    }
+    let vx: f64 = (anchor.x.to_f64() + 0.5f64) - eye.x
+    let vy: f64 = (anchor.y.to_f64() + 0.5f64) - eye.y
+    let vz: f64 = (anchor.z.to_f64() + 0.5f64) - eye.z
+    let dist_sq: f64 = vx * vx + vy * vy + vz * vz
+    if !std.f64.is_finite(dist_sq) || dist_sq <= TRV_DIST_EPS_SQ {
+        return true
+    }
+    let dist: f64 = std.f64.sqrt(dist_sq)
+    let dir: marrow.Vec3d = marrow.Vec3d { x: vx / dist, y: vy / dist, z: vz / dist }
+    match marrow.World.raycast(dim, eye, dir, dist.to_f32()) {
+        .None => true,
+        .Some(hit) => hit.x == anchor.x && hit.y == anchor.y && hit.z == anchor.z,
+    }
+}
+
+/// Selects the highest-alignment visible, accessible `TravelAnchor` in `dim` within `st.anchor_range`
+/// and `cos(angle) >= st.cone_cos`, checking voxel line of sight via `marrow.World.raycast`.
+pub fn select_staff_highlight(
+    anchors: [TravelAnchor],
+    dim: i32,
+    eye: marrow.Vec3d,
+    dir: marrow.Vec3d,
+    st: StaffState,
+    player_hi: u64,
+    player_lo: u64,
+    has_passcode: bool,
+) -> Option<StaffHighlight> needs { marrow.World } {
+    if !std.f64.is_finite(eye.x)
+        || !std.f64.is_finite(eye.y)
+        || !std.f64.is_finite(eye.z)
+        || !std.f64.is_finite(dir.x)
+        || !std.f64.is_finite(dir.y)
+        || !std.f64.is_finite(dir.z)
+        || !std.f64.is_finite(st.anchor_range)
+        || !std.f64.is_finite(st.cone_cos)
+        || st.anchor_range <= 0.0f64
+        || st.cone_cos > 1.0f64
+    {
+        return .None
+    }
+    let dlen_sq: f64 = dir.x * dir.x + dir.y * dir.y + dir.z * dir.z
+    if !std.f64.is_finite(dlen_sq) || dlen_sq <= TRV_DIR_EPS_SQ {
+        return .None
+    }
+    let inv: f64 = 1.0f64 / std.f64.sqrt(dlen_sq)
+    let ndx: f64 = dir.x * inv
+    let ndy: f64 = dir.y * inv
+    let ndz: f64 = dir.z * inv
+    let max_sq: f64 = st.anchor_range * st.anchor_range
+
+    let found: bool = false
+    let best_idx: u64 = 0u64
+    let best_id: u32 = 0u32
+    let best_cos: f64 = -2.0f64
+    let best_dist_sq: f64 = max_sq
+    let best_los: bool = false
+
+    let i: u64 = 0u64
+    while i < anchors.len() {
+        let allowed: bool = anchors[i].dim == dim
+            && anchors[i].visible
+            && TravelAnchor.can_access(anchors[i], player_hi, player_lo, has_passcode)
+        if allowed {
+            let vx: f64 = (anchors[i].x.to_f64() + 0.5f64) - eye.x
+            let vy: f64 = (anchors[i].y.to_f64() + 0.5f64) - eye.y
+            let vz: f64 = (anchors[i].z.to_f64() + 0.5f64) - eye.z
+            let dist_sq: f64 = vx * vx + vy * vy + vz * vz
+            if std.f64.is_finite(dist_sq) && dist_sq > TRV_DIST_EPS_SQ && dist_sq <= max_sq {
+                let dot: f64 = vx * ndx + vy * ndy + vz * ndz
+                let raw_cos: f64 = dot / std.f64.sqrt(dist_sq)
+                let cos_val: f64 = if raw_cos > 1.0f64 {
+                    1.0f64
+                } else if raw_cos < -1.0f64 {
+                    -1.0f64
+                } else {
+                    raw_cos
+                }
+                if cos_val >= st.cone_cos {
+                    let los: bool = has_anchor_line_of_sight(dim, eye, anchors[i])
+                    if !st.require_line_of_sight || los {
+                        let aid: u32 = anchors[i].id
+                        let better: bool = if !found {
+                            true
+                        } else if cos_val > best_cos + TRV_COS_TIE_EPS {
+                            true
+                        } else if std.f64.abs(cos_val - best_cos) <= TRV_COS_TIE_EPS {
+                            dist_sq < best_dist_sq || (dist_sq == best_dist_sq && aid < best_id)
+                        } else {
+                            false
+                        }
+                        if better {
+                            found = true
+                            best_idx = i
+                            best_id = aid
+                            best_cos = cos_val
+                            best_dist_sq = dist_sq
+                            best_los = los
+                        }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    if !found {
+        return .None
+    }
+    let dist: f64 = std.f64.sqrt(best_dist_sq)
+    let cost: i64 = travel_energy_cost(dist, st.cost_per_block)
+    .Some(StaffHighlight {
+        anchor_id: best_id,
+        anchor_index: best_idx,
+        distance: dist,
+        alignment_cos: best_cos,
+        energy_cost: cost,
+        has_energy: st.energy >= cost,
+        line_of_sight_clear: best_los,
+    })
+}
+
+priv fn trv_find_anchor_idx(anchors: [TravelAnchor], id: u32) -> Option<u64> {
+    if id == 0u32 {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < anchors.len() {
+        if anchors[i].id == id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Teleports `player_id` onto `anchor_id` via `marrow.World.player_teleport`, validating cooldown,
+/// access, range, line of sight, Inhibitor Obelisks, safe standing space, and Forge Energy cost.
+pub fn staff_teleport_to_anchor(
+    mut st: StaffState,
+    player_id: u32,
+    anchors: [TravelAnchor],
+    obelisks: [Obelisk],
+    anchor_id: u32,
+    has_passcode: bool,
+    now_tick: u64,
+) -> StaffActionResult needs { marrow.World } {
+    let cd: u64 = staff_cooldown_remaining(st, now_tick)
+    if cd > 0u64 {
+        return trv_action_fail(.OnCooldown, STAFF_ACTION_FAIL, cd)
+    }
+    let .Some((pos, yaw, pitch)) = marrow.World.player_pose(player_id) else {
+        return trv_action_fail(.InvalidPlayer, STAFF_ACTION_FAIL, 0u64)
+    }
+    let .Some(dim) = marrow.World.player_dim(player_id) else {
+        return trv_action_fail(.InvalidPlayer, STAFF_ACTION_FAIL, 0u64)
+    }
+    let (p_hi, p_lo): (u64, u64) = marrow.World.player_uuid(player_id) ?? (0u64, 0u64)
+    let .Some(idx) = trv_find_anchor_idx(anchors, anchor_id) else {
+        return trv_action_fail(.NoTarget, STAFF_ACTION_FAIL, 0u64)
+    }
+    if anchors[idx].dim != dim || !anchors[idx].visible {
+        return trv_action_fail(.NoTarget, STAFF_ACTION_FAIL, 0u64)
+    }
+    if !TravelAnchor.can_access(anchors[idx], p_hi, p_lo, has_passcode) {
+        return trv_action_fail(.AccessDenied, STAFF_ACTION_FAIL, 0u64)
+    }
+    let eye: marrow.Vec3d = marrow.Vec3d { x: pos.x, y: pos.y + STAFF_PLAYER_EYE_HEIGHT, z: pos.z }
+    let vx: f64 = (anchors[idx].x.to_f64() + 0.5f64) - eye.x
+    let vy: f64 = (anchors[idx].y.to_f64() + 0.5f64) - eye.y
+    let vz: f64 = (anchors[idx].z.to_f64() + 0.5f64) - eye.z
+    let dist_sq: f64 = vx * vx + vy * vy + vz * vz
+    if !std.f64.is_finite(dist_sq) || dist_sq <= TRV_DIST_EPS_SQ || dist_sq > st.anchor_range * st.anchor_range {
+        return trv_action_fail(.NoTarget, STAFF_ACTION_FAIL, 0u64)
+    }
+    if st.require_line_of_sight && !has_anchor_line_of_sight(dim, eye, anchors[idx]) {
+        return trv_action_fail(.LineOfSightBlocked, STAFF_ACTION_FAIL, 0u64)
+    }
+    let dest: marrow.Vec3d = marrow.Vec3d {
+        x: anchors[idx].x.to_f64() + 0.5f64,
+        y: anchors[idx].y.to_f64() + 1.0f64,
+        z: anchors[idx].z.to_f64() + 0.5f64,
+    }
+    let sx: i32 = std.f64.floor(pos.x).to_i32()
+    let sy: i32 = std.f64.floor(pos.y).to_i32()
+    let sz: i32 = std.f64.floor(pos.z).to_i32()
+    if is_teleport_blocked(obelisks, dim, sx, sy, sz)
+        || is_teleport_blocked(obelisks, dim, anchors[idx].x, anchors[idx].y + 1i32, anchors[idx].z)
+    {
+        return trv_action_fail(.BlockedByInhibitor, STAFF_ACTION_FAIL, 0u64)
+    }
+    if !is_safe_stand_pos(dim, dest.x, dest.y, dest.z) {
+        return trv_action_fail(.UnsafeDestination, STAFF_ACTION_FAIL, 0u64)
+    }
+    let dist: f64 = std.f64.sqrt(dist_sq)
+    let cost: i64 = travel_energy_cost(dist, st.cost_per_block)
+    if st.energy < cost {
+        return trv_action_fail(.InsufficientEnergy, STAFF_ACTION_FAIL, 0u64)
+    }
+    if !marrow.World.player_teleport(player_id, dim, dest, yaw, pitch) {
+        return trv_action_fail(.InvalidPlayer, STAFF_ACTION_FAIL, 0u64)
+    }
+    st.energy -= cost
+    st.last_use_tick = now_tick
+    st.has_used = true
+    st.last_was_blink = false
+    st.highlighted_anchor_id = anchor_id
+    StaffActionResult {
+        status: .TeleportedAnchor,
+        action_res: STAFF_ACTION_SUCCESS,
+        anchor_id: anchor_id,
+        dest: dest,
+        distance: dist,
+        energy_consumed: cost,
+        cooldown_remaining: STAFF_ANCHOR_COOLDOWN_TICKS,
+    }
+}
+
+/// Performs a shift-right-click forward blink along `player_id`'s look ray up to `st.blink_range`,
+/// checking cooldown, obstacle raycast + safe 2-block standing collision (with `0.5`-block
+/// backtracking), Inhibitor Obelisks, and Forge Energy cost.
+pub fn staff_blink(
+    mut st: StaffState,
+    player_id: u32,
+    obelisks: [Obelisk],
+    now_tick: u64,
+) -> StaffActionResult needs { marrow.World } {
+    let cd: u64 = staff_cooldown_remaining(st, now_tick)
+    if cd > 0u64 {
+        return trv_action_fail(.OnCooldown, STAFF_ACTION_FAIL, cd)
+    }
+    let .Some((pos, yaw, pitch)) = marrow.World.player_pose(player_id) else {
+        return trv_action_fail(.InvalidPlayer, STAFF_ACTION_FAIL, 0u64)
+    }
+    let .Some(dim) = marrow.World.player_dim(player_id) else {
+        return trv_action_fail(.InvalidPlayer, STAFF_ACTION_FAIL, 0u64)
+    }
+    let sx: i32 = std.f64.floor(pos.x).to_i32()
+    let sy: i32 = std.f64.floor(pos.y).to_i32()
+    let sz: i32 = std.f64.floor(pos.z).to_i32()
+    if is_teleport_blocked(obelisks, dim, sx, sy, sz) {
+        return trv_action_fail(.BlockedByInhibitor, STAFF_ACTION_FAIL, 0u64)
+    }
+    if !std.f64.is_finite(st.blink_range) || st.blink_range < STAFF_MIN_BLINK_DIST {
+        return trv_action_fail(.InvalidInput, STAFF_ACTION_FAIL, 0u64)
+    }
+    let .Some(dir) = staff_look_dir(yaw.to_f64(), pitch.to_f64()) else {
+        return trv_action_fail(.InvalidInput, STAFF_ACTION_FAIL, 0u64)
+    }
+    let eye: marrow.Vec3d = marrow.Vec3d { x: pos.x, y: pos.y + STAFF_PLAYER_EYE_HEIGHT, z: pos.z }
+    let hit_dist: f64 = match marrow.World.raycast(dim, eye, dir, st.blink_range.to_f32()) {
+        .Some(hit) => hit.dist.to_f64(),
+        .None => st.blink_range + 1.0f64,
+    }
+    let (tx, ty, tz): (f64, f64, f64) = compute_blink_target(
+        eye.x, eye.y, eye.z, dir.x, dir.y, dir.z, st.blink_range, hit_dist,
+    )
+    let rdx: f64 = tx - eye.x
+    let rdy: f64 = ty - eye.y
+    let rdz: f64 = tz - eye.z
+    let max_d: f64 = std.f64.sqrt(rdx * rdx + rdy * rdy + rdz * rdz)
+    if max_d < STAFF_MIN_BLINK_DIST {
+        return trv_action_fail(.UnsafeDestination, STAFF_ACTION_FAIL, 0u64)
+    }
+    let found_safe: bool = false
+    let safe_d: f64 = max_d
+    let safe_dest: marrow.Vec3d = pos
+    while safe_d >= STAFF_MIN_BLINK_DIST {
+        let cx: f64 = eye.x + dir.x * safe_d
+        let cy_feet: f64 = (eye.y + dir.y * safe_d) - STAFF_PLAYER_EYE_HEIGHT
+        let cz: f64 = eye.z + dir.z * safe_d
+        if is_safe_stand_pos(dim, cx, cy_feet, cz) {
+            found_safe = true
+            safe_dest = marrow.Vec3d { x: cx, y: cy_feet, z: cz }
+            break
+        }
+        safe_d -= TRV_BLINK_BACKTRACK_STEP
+    }
+    if !found_safe {
+        return trv_action_fail(.UnsafeDestination, STAFF_ACTION_FAIL, 0u64)
+    }
+    let dx_b: i32 = std.f64.floor(safe_dest.x).to_i32()
+    let dy_b: i32 = std.f64.floor(safe_dest.y).to_i32()
+    let dz_b: i32 = std.f64.floor(safe_dest.z).to_i32()
+    if is_teleport_blocked(obelisks, dim, dx_b, dy_b, dz_b) {
+        return trv_action_fail(.BlockedByInhibitor, STAFF_ACTION_FAIL, 0u64)
+    }
+    let cost: i64 = travel_energy_cost(safe_d, st.cost_per_block)
+    if st.energy < cost {
+        return trv_action_fail(.InsufficientEnergy, STAFF_ACTION_FAIL, 0u64)
+    }
+    if !marrow.World.player_teleport(player_id, dim, safe_dest, yaw, pitch) {
+        return trv_action_fail(.InvalidPlayer, STAFF_ACTION_FAIL, 0u64)
+    }
+    st.energy -= cost
+    st.last_use_tick = now_tick
+    st.has_used = true
+    st.last_was_blink = true
+    StaffActionResult {
+        status: .Blinked,
+        action_res: STAFF_ACTION_SUCCESS,
+        anchor_id: 0u32,
+        dest: safe_dest,
+        distance: safe_d,
+        energy_consumed: cost,
+        cooldown_remaining: STAFF_BLINK_COOLDOWN_TICKS,
+    }
+}
+
+/// Canonical `HOOK_ITEM_ACTION` handler for `enderio:staff_of_travelling`:
+/// - `sneaking == true`: performs a short-range forward blink (`staff_blink`).
+/// - `sneaking == false`: selects the aimed `TravelAnchor` highlight (dot-product + LOS + range)
+///   and teleports onto it (`staff_teleport_to_anchor`).
+pub fn on_staff_item_action(
+    item_key: content.CanonicalKey,
+    mut st: StaffState,
+    player_id: u32,
+    sneaking: bool,
+    anchors: [TravelAnchor],
+    obelisks: [Obelisk],
+    has_passcode: bool,
+    now_tick: u64,
+) -> StaffActionResult needs { marrow.World } {
+    if item_key != content.CanonicalKey.item("enderio", STAFF_ITEM_PATH) {
+        return trv_action_fail(.NotStaff, STAFF_ACTION_PASS, 0u64)
+    }
+    if sneaking {
+        return staff_blink(mut st, player_id, obelisks, now_tick)
+    }
+    let cd: u64 = staff_cooldown_remaining(st, now_tick)
+    if cd > 0u64 {
+        return trv_action_fail(.OnCooldown, STAFF_ACTION_FAIL, cd)
+    }
+    let .Some((pos, yaw, pitch)) = marrow.World.player_pose(player_id) else {
+        return trv_action_fail(.InvalidPlayer, STAFF_ACTION_FAIL, 0u64)
+    }
+    let .Some(dim) = marrow.World.player_dim(player_id) else {
+        return trv_action_fail(.InvalidPlayer, STAFF_ACTION_FAIL, 0u64)
+    }
+    let .Some(dir) = staff_look_dir(yaw.to_f64(), pitch.to_f64()) else {
+        return trv_action_fail(.InvalidInput, STAFF_ACTION_FAIL, 0u64)
+    }
+    let (p_hi, p_lo): (u64, u64) = marrow.World.player_uuid(player_id) ?? (0u64, 0u64)
+    let eye: marrow.Vec3d = marrow.Vec3d { x: pos.x, y: pos.y + STAFF_PLAYER_EYE_HEIGHT, z: pos.z }
+    let .Some(hl) = select_staff_highlight(anchors, dim, eye, dir, st, p_hi, p_lo, has_passcode) else {
+        st.highlighted_anchor_id = 0u32
+        return trv_action_fail(.NoTarget, STAFF_ACTION_FAIL, 0u64)
+    }
+    st.highlighted_anchor_id = hl.anchor_id
+    staff_teleport_to_anchor(mut st, player_id, anchors, obelisks, hl.anchor_id, has_passcode, now_tick)
 }
