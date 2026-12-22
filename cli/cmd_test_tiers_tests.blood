@@ -1,0 +1,216 @@
+namespace cli
+
+test "cli_test_tiers_arg_parsing_and_tier_selection" {
+    // Defaults.
+    match parse_test_tiers_args([]) {
+        .Ok(o) => {
+            assert o.tier == .All
+            assert !o.update_snapshots
+            assert o.filter == ""
+            assert o.report_path == TEST_TIERS_DEFAULT_REPORT
+            assert o.cases == TEST_TIERS_DEFAULT_CASES
+            assert !o.dry_run
+            assert !o.as_json
+            assert !o.show_help
+        },
+        .Err(_) => assert false,
+    }
+
+    // Tier inclusion matrix (0..3, all).
+    let t0: TestTier = match parse_test_tier("0") { .Ok(t) => t, .Err(_) => .All }
+    assert test_tier_includes(t0, 0u8) && !test_tier_includes(t0, 1u8) && !test_tier_includes(t0, 2u8) && !test_tier_includes(t0, 3u8)
+    let t1: TestTier = match parse_test_tier("1") { .Ok(t) => t, .Err(_) => .All }
+    assert !test_tier_includes(t1, 0u8) && test_tier_includes(t1, 1u8) && !test_tier_includes(t1, 2u8) && !test_tier_includes(t1, 3u8)
+    let t2: TestTier = match parse_test_tier("2") { .Ok(t) => t, .Err(_) => .All }
+    assert !test_tier_includes(t2, 0u8) && !test_tier_includes(t2, 1u8) && test_tier_includes(t2, 2u8) && !test_tier_includes(t2, 3u8)
+    let t3: TestTier = match parse_test_tier("3") { .Ok(t) => t, .Err(_) => .All }
+    assert !test_tier_includes(t3, 0u8) && !test_tier_includes(t3, 1u8) && !test_tier_includes(t3, 2u8) && test_tier_includes(t3, 3u8)
+    let tall: TestTier = match parse_test_tier("ALL") { .Ok(t) => t, .Err(_) => .Tier0 }
+    assert test_tier_includes(tall, 0u8) && test_tier_includes(tall, 1u8) && test_tier_includes(tall, 2u8) && test_tier_includes(tall, 3u8)
+    assert test_tier_name(t0) == "0"
+    assert test_tier_name(t3) == "3"
+    assert test_tier_name(tall) == "all"
+
+    // Full valid args.
+    match parse_test_tiers_args([
+        "test-tiers",
+        "--tier", "2",
+        "--update-snapshots",
+        "--filter", "tier2:*",
+        "--report", "tmp/custom-report.json",
+        "--seed", "0x1234",
+        "--cases", "50",
+        "--dry-run",
+        "--json",
+    ]) {
+        .Ok(o) => {
+            assert o.tier == .Tier2
+            assert o.update_snapshots
+            assert o.filter == "tier2:*"
+            assert o.report_path == "tmp/custom-report.json"
+            assert o.seed == 0x1234u64
+            assert o.cases == 50u32
+            assert o.dry_run
+            assert o.as_json
+        },
+        .Err(_) => assert false,
+    }
+
+    // Reject unknown flags, invalid tiers, traversal paths, bad seed/cases.
+    assert parse_test_tiers_args(["--bogus"]) is .Err(_)
+    assert parse_test_tiers_args(["--tier"]) is .Err(_)
+    assert parse_test_tiers_args(["--tier", "4"]) is .Err(_)
+    assert parse_test_tiers_args(["--tier", "bogus"]) is .Err(_)
+    assert parse_test_tiers_args(["--report", "../escape.json"]) is .Err(_)
+    assert parse_test_tiers_args(["--report", "-dash"]) is .Err(_)
+    assert parse_test_tiers_args(["--filter", "   "]) is .Err(_)
+    assert parse_test_tiers_args(["--prism", "../prism"]) is .Err(_)
+    assert parse_test_tiers_args(["--dll", "../marrow.dll"]) is .Err(_)
+    assert parse_test_tiers_args(["--cases", "0"]) is .Err(_)
+    assert parse_test_tiers_args(["--cases", "2000000"]) is .Err(_)
+    assert parse_test_tiers_args(["--seed", "0x_1"]) is .Err(_)
+}
+
+test "cli_test_tiers_filter_parsers_and_report_json" {
+    // Filter matching (empty, substring, glob).
+    assert test_tiers_matches_filter("tier0:docs_verify", "")
+    assert test_tiers_matches_filter("tier0:docs_verify", "DOCS")
+    assert !test_tiers_matches_filter("tier0:docs_verify", "tier1")
+    assert test_tiers_matches_filter("unit:core/pack", "unit:*pack")
+    assert !test_tiers_matches_filter("unit:core/pack", "unit:*zip")
+    assert test_tiers_matches_filter("tier2:e2e_validate", "tier2:*validate")
+
+    // Parse blood test summary line.
+    match parse_blood_test_counts("ok  cli\npicked=12 executed=12 passed=11 failed=1 skipped=0 refused=0\n") {
+        .Some(c) => {
+            assert c.picked == 12u64
+            assert c.executed == 12u64
+            assert c.passed == 11u64
+            assert c.failed == 1u64
+            assert c.skipped == 0u64
+            assert c.refused == 0u64
+        },
+        .None => assert false,
+    }
+    assert parse_blood_test_counts("no summary here") is .None
+
+    // Unrelated load refusal detection.
+    let other_ref: str = "refused request: [load]\n  at mods/broken/lib.blood:12:4: syntax error\n"
+    assert detect_unrelated_load_refusal(other_ref, "packages/core/pack") == .Some("mods/broken")
+    let own_ref: str = "refused request: [load]\n  at packages/core/pack/lib.blood:4:1: bad token\n"
+    assert detect_unrelated_load_refusal(own_ref, "packages/core/pack") is .None
+    assert detect_unrelated_load_refusal("normal failure", "cli") is .None
+
+    // Deterministic JSON report matches run.ts schema.
+    let rows: Vec<McDriverRow> = [
+        McDriverRow {
+            version: "core", scenario: "tier0:docs_verify", status: "pass",
+            boot_ms: .None, fps: .None, traps: .Some(0u64), mae_pct: .None, diff_path: .None,
+            elapsed_ms: 42u64, detail: "10 files, 0 errors",
+        },
+        McDriverRow {
+            version: "core", scenario: "unit:core/pack", status: "refused",
+            boot_ms: .None, fps: .None, traps: .None, mae_pct: .None, diff_path: .None,
+            elapsed_ms: 15u64, detail: "1 refused",
+        },
+        McDriverRow {
+            version: "native", scenario: "native_ffi", status: "pending_runtime",
+            boot_ms: .None, fps: .None, traps: .None, mae_pct: .None, diff_path: .None,
+            elapsed_ms: 5u64, detail: "marrow.dll not built",
+        },
+    ]
+    let arts: TestTiersArtifacts = TestTiersArtifacts {
+        marrow_dll: "", marrow_exe: "dist/marrow.exe",
+        agent_jar: "host/build/marrow-agent-core.jar",
+        bridge_jar: "host/build/marrow-bridge-core.jar",
+        clot: "", java: "",
+    }
+    let j1: str = test_tiers_format_report_json("2026-12-22T00:00:00Z", .All, 0x6D6172726F77u64, 100u32, "win32", "x64", false, arts, rows.view_of())
+    let j2: str = test_tiers_format_report_json("2026-12-22T00:00:00Z", .All, 0x6D6172726F77u64, 100u32, "win32", "x64", false, arts, rows.view_of())
+    assert j1 == j2
+    assert eb_json_is_object(j1)
+    assert j1.contains("\"schema_version\":1")
+    assert j1.contains("\"tier\":\"all\"")
+    assert j1.contains("\"seed_hex\":\"0x6D6172726F77\"")
+    assert j1.contains("\"total\":3")
+    assert j1.contains("\"pass\":1")
+    assert j1.contains("\"refused\":1")
+    assert j1.contains("\"pending_runtime\":1")
+    assert j1.contains("\"marrow_dll\":null")
+    assert j1.contains("marrow-agent-core.jar")
+    assert j1.contains("marrow-bridge-core.jar")
+}
+
+test "cli_test_tiers_help_dry_run_and_strict_wiring" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemClock, std.sys.SystemProcess, sys.SysC } {
+        let cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+        defer { std.sync.Shared.release_mutex(move cap) }
+        provide { TtCaptureStdio(cap) } {
+            // --help exits 0.
+            let rc_h: i32 = cmd_test_tiers(["test-tiers", "--help"])
+            let out_h: str = tt_take_buf(cap)
+            assert rc_h == 0i32
+            assert out_h.contains("usage: marrow test-tiers")
+
+            // Invalid tier / traversal exits 2.
+            assert cmd_test_tiers(["--tier", "99"]) == 2i32
+            let _ = tt_take_buf(cap)
+            assert cmd_test_tiers(["--report", "../bad.json", "--json"]) == 2i32
+            let out_bad: str = tt_take_buf(cap)
+            assert out_bad.contains("\"ok\":false")
+
+            // --dry-run on tier 0 emits all 4 Tier 0 checks and does NOT write report file.
+            let tmp_rep: str = pjoin(std.sys.temp_dir(), "marrow-tt-dry-rep-${std.sys.Clock.now()}.json")
+            defer { fs_remove_quiet(tmp_rep) }
+            let rc_t0: i32 = cmd_test_tiers(["test-tiers", "--tier", "0", "--report", tmp_rep.clone(), "--dry-run", "--json"])
+            let out_t0: str = tt_take_buf(cap)
+            assert rc_t0 == 0i32
+            assert !fs_exists(tmp_rep)
+            assert eb_json_is_object(out_t0.trim())
+            assert out_t0.contains("tier0:check_strict_wiring")
+            assert out_t0.contains("tier0:docs_verify")
+            assert out_t0.contains("tier0:prop")
+            assert out_t0.contains("tier0:abi_gen_check")
+            assert out_t0.contains("\"dry_run\":true")
+            assert !out_t0.contains("native_ffi")
+
+            // --dry-run on tier 2 includes native_ffi, e2e_validate, snapshot_selftest.
+            let rc_t2: i32 = cmd_test_tiers(["--tier", "2", "--report", tmp_rep.clone(), "--dry-run", "--json"])
+            let out_t2: str = tt_take_buf(cap)
+            assert rc_t2 == 0i32
+            assert out_t2.contains("native_ffi")
+            assert out_t2.contains("tier2:e2e_validate")
+            assert out_t2.contains("snapshot_selftest")
+
+            // --dry-run on tier 3 filtered to hostcore_smoke discovers the live scenario for 26.1.2 and 1.21.1.
+            let rc_t3: i32 = cmd_test_tiers(["--tier", "3", "--filter", "hostcore_smoke", "--report", tmp_rep.clone(), "--dry-run", "--json"])
+            let out_t3: str = tt_take_buf(cap)
+            assert rc_t3 == 0i32
+            assert out_t3.contains("mc:26.1.2:hostcore_smoke")
+            assert out_t3.contains("mc:1.21.1:hostcore_smoke")
+
+            // --filter narrows dry-run rows to matching check only.
+            let rc_f: i32 = cmd_test_tiers(["--tier", "all", "--filter", "abi_gen", "--report", tmp_rep.clone(), "--dry-run", "--json"])
+            let out_f: str = tt_take_buf(cap)
+            assert rc_f == 0i32
+            assert out_f.contains("tier0:abi_gen_check")
+            assert out_f.contains("\"total\":1")
+        }
+
+        // Strict-wiring scan: 0 violations on both files.
+        let ws_root: str = eb_find_workspace_ancestor(".") ?? "."
+        let files: [str; 2] = ["cli/cmd_test_tiers.blood", "cli/cmd_test_tiers_tests.blood"]
+        let checked: u64 = 0u64
+        let fi: u64 = 0u64
+        while fi < 2u64 {
+            if fs_read_text(pjoin(ws_root, files[fi])) is .Some(src) {
+                let vs: Vec<WiringViolation> = Vec.new<WiringViolation>()
+                scan_strict_wiring_blood(files[fi], src, mut vs)
+                assert vs.len() == 0u64
+                checked += 1u64
+            }
+            fi += 1u64
+        }
+        assert checked == 2u64
+    }
+}

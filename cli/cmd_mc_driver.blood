@@ -1,0 +1,2219 @@
+namespace cli
+
+// Subcommand: `mc-driver` - pure cross-platform vanilla Minecraft lifecycle driver.
+//
+// Ports `tests/e2e/mc_driver.ts` to Blood with zero JS/Bun dependency. Resolves
+// PrismLauncher metadata and LWJGL classpaths across 1.7.10, 1.21.1, and 26.1.2
+// using `packages/agent/launcher`, extracts native shared libraries via
+// `bab_extract_natives_from_zip` (`packages/core/zip`), selects JRE 8 vs JDK 25,
+// defaults strictly to `marrow-agent-core.jar` + `marrow-bridge-core.jar` + `-Xss8m`,
+// writes deterministic silent `options.txt` with `ALSOFT_DRIVERS=null|wave`,
+// isolates a temporary `--gameDir` (cleaned via `defer` unless `--keep-gamedir`),
+// polls `.marrow/control.json` with early-exit detection, executes JSON scenarios
+// (reusing `run_e2e_scenario_with_gamedir` and supporting `preamble`, `relaunch`,
+// `reload_steps`, and `.msav` persistence checks), terminates the process tree on
+// timeout (`taskkill /T /F` on Windows, `kill -TERM`/`-KILL` on POSIX), and
+// verifies clean `process_exit == 0`.
+
+/// Default Minecraft version targeted when `--mc` and `--versions` are omitted.
+pub const MC_DRIVER_DEFAULT_VERSION: str = "26.1.2"
+
+/// Default per-launch timeout in seconds for `marrow mc-driver`.
+pub const MC_DRIVER_DEFAULT_TIMEOUT_SEC: u32 = 120u32
+
+/// Maximum accepted `--timeout-sec` value in seconds (1 hour).
+pub const MC_DRIVER_MAX_TIMEOUT_SEC: u32 = 3600u32
+
+/// Default Minecraft window width in pixels.
+pub const MC_DRIVER_DEFAULT_WIDTH: u32 = 1280u32
+
+/// Default Minecraft window height in pixels.
+pub const MC_DRIVER_DEFAULT_HEIGHT: u32 = 720u32
+
+/// Minimum accepted viewport dimension in pixels.
+pub const MC_DRIVER_MIN_DIM: u32 = 64u32
+
+/// Maximum accepted viewport dimension in pixels.
+pub const MC_DRIVER_MAX_DIM: u32 = 15360u32
+
+/// Default repository-relative path to the unified host-core Java agent JAR.
+pub const MC_DRIVER_DEFAULT_AGENT_JAR: str = "host/build/marrow-agent-core.jar"
+
+/// Default repository-relative path to the unified host-core bootstrap bridge JAR.
+pub const MC_DRIVER_DEFAULT_BRIDGE_JAR: str = "host/build/marrow-bridge-core.jar"
+
+/// Default JVM thread stack size flag injected on every standalone launch.
+pub const MC_DRIVER_DEFAULT_STACK_ARG: str = "-Xss8m"
+
+/// Grace window in milliseconds to wait for clean exit after sending `quit`.
+pub const MC_DRIVER_QUIT_WAIT_MS: u64 = 10_000u64
+
+priv const MC_DRIVER_USAGE: str = "usage: marrow mc-driver [--mc <1.7.10|1.21.1|26.1.2>] [--versions <list>] [--scenario <path>] [--prism <dir>] [--world <dir>] [--clot <path>] [--dll <path>] [--agent-jar <path>] [--mvmap <path>] [--mcpt <path>] [--shaderpacks <dir>] [--audio-wav <path>] [--java <path>] [--out-dir <dir>] [--width <u32>] [--height <u32>] [--timeout-sec <u32>] [--threshold <f64>] [--headless|--no-headless] [--update-snapshots] [--require-runtime] [--keep-gamedir] [--dry-run] [--json] [-h|--help]"
+
+priv const MC_DRIVER_HTTP_TEXT_MAX: u64 = 2_097_152u64
+priv const MC_DRIVER_HTTP_SHOT_MAX: u64 = 16_777_216u64
+priv const MC_DRIVER_POLL_MS: i64 = 100i64
+
+// ---------------------------------------------------------------------------
+// 1. Public data model
+// ---------------------------------------------------------------------------
+
+/// Parsed CLI options for `marrow mc-driver`.
+pub struct McDriverOptions {
+    /// Ordered list of target Minecraft versions (`1.7.10`, `1.21.1`, or `26.1.2`).
+    pub mc_versions: Vec<str>
+    /// Optional path to an E2E scenario JSON file (empty runs the built-in smoke flow).
+    pub scenario_path: str
+    /// Optional explicit PrismLauncher data root directory (read-only).
+    pub prism_dir: str
+    /// Optional world save directory copied read-only into `<gameDir>/saves/`.
+    pub world_dir: str
+    /// Optional fused `.clot` pack passed via `-Dmarrow.clot=`.
+    pub clot_path: str
+    /// Optional Marrow runtime shared library passed via `-Dmarrow.dll=`.
+    pub dll_path: str
+    /// Unified host-core agent JAR path (defaults to `host/build/marrow-agent-core.jar`).
+    pub agent_jar: str
+    /// True when the caller explicitly passed `--agent-jar`.
+    pub agent_jar_explicit: bool
+    /// Optional version mapping table passed via `-Dmarrow.mvmap=`.
+    pub mvmap_path: str
+    /// Optional patch table passed via `-Dmarrow.mcpt=`.
+    pub mcpt_path: str
+    /// Optional external shaderpacks directory copied read-only into `<gameDir>/shaderpacks/`.
+    pub shaderpacks_dir: str
+    /// Optional WAV file path for silent offline OpenAL Soft capture (`ALSOFT_DRIVERS=wave`).
+    pub audio_wav: str
+    /// Optional explicit Java executable override.
+    pub java_exe: str
+    /// Optional directory for saved scenario screenshots and 5x diffs.
+    pub out_dir: str
+    /// Window width in pixels passed via `--width`.
+    pub width: u32
+    /// Window height in pixels passed via `--height`.
+    pub height: u32
+    /// Per-launch readiness and execution timeout in seconds.
+    pub timeout_sec: u32
+    /// Maximum normalized RGBA MAE threshold in `[0.0, 1.0]` for keyframe diffs.
+    pub threshold: f64
+    /// True when `-Dmarrow.headless=true` is passed (default `true`).
+    pub headless: bool
+    /// True when golden keyframe PNGs should be written/updated.
+    pub update_snapshots: bool
+    /// True when missing native runtime library should fail instead of `pending_runtime`.
+    pub require_runtime: bool
+    /// True when the temporary `--gameDir` should be preserved after exit.
+    pub keep_gamedir: bool
+    /// True when only resolving and printing the launch plan without spawning Java.
+    pub dry_run: bool
+    /// True when emitting RFC 8259 JSON to stdout.
+    pub as_json: bool
+    /// True when `-h` or `--help` was requested.
+    pub show_help: bool
+}
+
+/// Optional relaunch block extracted from a scenario JSON document.
+pub struct McDriverRelaunchSpec {
+    /// True when the scenario declares a `relaunch` block.
+    pub has_relaunch: bool
+    /// True when the second launch must reuse the first launch's `--gameDir`.
+    pub reuse_game_dir: bool
+    /// Optional world name to rejoin on the second launch.
+    pub world_name: str
+    /// Relative `.msav` persistence files verified between first quit and relaunch.
+    pub expected_msav_files: Vec<str>
+}
+
+/// Extra lifecycle metadata parsed alongside `E2eScenario` for driver execution.
+pub struct McDriverScenarioExtra {
+    /// Optional preamble steps executed before `steps` on the first launch.
+    pub preamble: Vec<E2eStep>
+    /// Optional relaunch configuration and expected `.msav` files.
+    pub relaunch: McDriverRelaunchSpec
+    /// Optional steps executed after relaunching Minecraft.
+    pub reload_steps: Vec<E2eStep>
+    /// Optional world folder name declared under `world.name`.
+    pub world_name: str
+    /// Optional world preset declared under `world.preset` (for example `superflat`).
+    pub world_preset: str
+}
+
+/// One ordered lifecycle phase planned for a scenario run.
+pub struct McDriverPhase {
+    /// Stable phase name (`launch_1`, `preamble`, `steps`, `quit_1`, `verify_msav`, `launch_2`, `reload_steps`, `quit_2`, `assertions`).
+    pub name: str
+    /// Number of steps, `.msav` checks, or assertions associated with this phase.
+    pub step_count: u64
+    /// True when this phase reuses the existing `--gameDir` without wiping saves.
+    pub reuse_game_dir: bool
+}
+
+/// Fully resolved standalone vanilla Minecraft launch specification.
+pub struct McDriverLaunchSpec {
+    /// Target Minecraft version string.
+    pub version: str
+    /// Selected Java executable path (JRE 8 for `1.7.10`, JDK 25 otherwise).
+    pub java_exe: str
+    /// True when `java_exe` was verified as an existing file on disk.
+    pub java_found: bool
+    /// Resolved path to `marrow-agent-core.jar` (or explicit custom agent JAR).
+    pub agent_jar: str
+    /// Resolved path to companion `marrow-bridge-core.jar`.
+    pub bridge_jar: str
+    /// Resolved Marrow runtime library path (empty when absent).
+    pub dll_path: str
+    /// Resolved `.clot` pack path (empty when omitted).
+    pub clot_path: str
+    /// Resolved `.mvmap` path (empty when omitted).
+    pub mvmap_path: str
+    /// Resolved `.mcpt` path (empty when omitted).
+    pub mcpt_path: str
+    /// Read-only PrismLauncher data root directory.
+    pub prism_root: str
+    /// Path to `meta/net.minecraft/<version>.json`.
+    pub meta_path: str
+    /// Resolved LWJGL 2 or LWJGL 3 version string.
+    pub lwjgl_version: str
+    /// Path to the LWJGL metadata JSON under `prism_root`.
+    pub lwjgl_meta_path: str
+    /// Isolated temporary `--gameDir` path.
+    pub game_dir: str
+    /// Directory where native `.dll`/`.dylib`/`.so` files are extracted.
+    pub natives_dir: str
+    /// Read-only PrismLauncher `assets/` directory.
+    pub assets_dir: str
+    /// Minecraft asset index identifier (for example `17` or `30`).
+    pub asset_index: str
+    /// Main class declared by version metadata.
+    pub main_class: str
+    /// Existing resolved JAR paths joined into `-cp`.
+    pub classpath: Vec<str>
+    /// Existing native classifier JAR paths extracted into `natives_dir`.
+    pub native_jars: Vec<str>
+    /// Required classpath or native JARs missing on disk.
+    pub missing_jars: Vec<str>
+    /// Ordered JVM flags preceding `-cp`.
+    pub jvm_args: Vec<str>
+    /// Ordered Minecraft client arguments following `main_class`.
+    pub game_args: Vec<str>
+    /// OpenAL Soft audio environment overrides (`ALSOFT_DRIVERS`, optional `ALSOFT_WAVE_OUT`).
+    pub audio_env: Vec<launcher.EnvVar>
+    /// Active audio mode (`"null"` or `"wave"`).
+    pub audio_mode: str
+    /// Deterministic LF-terminated `options.txt` contents.
+    pub options_txt: str
+    /// Ordered lifecycle phase names planned for this launch.
+    pub phases: Vec<str>
+    /// Non-fatal planning warnings (for example absent metadata during `--dry-run`).
+    pub warnings: Vec<str>
+}
+
+/// One deterministic result row shared by `mc-driver` and `test-tiers` reports.
+pub struct McDriverRow {
+    /// Target version or domain (`26.1.2`, `1.21.1`, `1.7.10`, `core`, `host`, `native`).
+    pub version: str
+    /// Short scenario or check identifier.
+    pub scenario: str
+    /// Outcome (`pass`, `fail`, `refused`, `pending_runtime`, `pending_cli`, `pending_baseline`, `pending_standalone_1_7_10`, `dry_run`, `skipped`).
+    pub status: str
+    /// Optional boot time in milliseconds.
+    pub boot_ms: Option<f64>
+    /// Optional measured frames per second.
+    pub fps: Option<f64>
+    /// Optional observed trap count.
+    pub traps: Option<u64>
+    /// Optional mean absolute channel error percentage (`0..100`).
+    pub mae_pct: Option<f64>
+    /// Optional path to a generated 5x diff PNG or unbaselined capture.
+    pub diff_path: Option<str>
+    /// Wall-clock duration in milliseconds.
+    pub elapsed_ms: u64
+    /// Concise human-readable status detail.
+    pub detail: str
+}
+
+// ---------------------------------------------------------------------------
+// 2. Option defaults, validation, and argument parsing
+// ---------------------------------------------------------------------------
+
+/// Returns default `McDriverOptions` configured for `26.1.2` and `marrow-agent-core.jar`.
+pub fn mc_driver_default_options() -> McDriverOptions {
+    McDriverOptions {
+        mc_versions: [MC_DRIVER_DEFAULT_VERSION]
+        scenario_path: ""
+        prism_dir: ""
+        world_dir: ""
+        clot_path: ""
+        dll_path: ""
+        agent_jar: MC_DRIVER_DEFAULT_AGENT_JAR
+        agent_jar_explicit: false
+        mvmap_path: ""
+        mcpt_path: ""
+        shaderpacks_dir: ""
+        audio_wav: ""
+        java_exe: ""
+        out_dir: ""
+        width: MC_DRIVER_DEFAULT_WIDTH
+        height: MC_DRIVER_DEFAULT_HEIGHT
+        timeout_sec: MC_DRIVER_DEFAULT_TIMEOUT_SEC
+        threshold: DEFAULT_DIFF_THRESHOLD
+        headless: true
+        update_snapshots: false
+        require_runtime: false
+        keep_gamedir: false
+        dry_run: false
+        as_json: false
+        show_help: false
+    }
+}
+
+/// Returns `true` when `ver` is one of Marrow's supported vanilla Minecraft versions.
+pub fn mc_driver_is_supported_version(ver: str) -> bool {
+    ver == "1.7.10" || ver == "1.21.1" || ver == "26.1.2"
+}
+
+/// Parses a comma-separated list of supported Minecraft versions without duplicates.
+pub fn mc_driver_parse_versions(raw: str) -> Result<Vec<str>, str> {
+    let parts: Vec<str> = bab_split_byte(raw, ',')
+    let out: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let v: str = parts[i].trim().clone()
+        if v.len() > 0u64 {
+            if !mc_driver_is_supported_version(v) {
+                return .Err("unsupported Minecraft version '${v}' (expected 1.7.10, 1.21.1, or 26.1.2)")
+            }
+            if !str_vec_contains(out, v) {
+                out.push(move v)
+            }
+        }
+        i += 1u64
+    }
+    if out.len() == 0u64 {
+        return .Err("expected at least one Minecraft version (1.7.10, 1.21.1, or 26.1.2)")
+    }
+    .Ok(move out)
+}
+
+priv fn md_require_file_path(val: str, flag: str) -> Result<str, str> {
+    if !is_safe_cli_file_path(val) || !is_safe_launch_path(val) {
+        return .Err("unsafe or invalid file path for ${flag}: '${val}'")
+    }
+    .Ok(val.clone())
+}
+
+priv fn md_require_dir_path(val: str, flag: str) -> Result<str, str> {
+    if !is_safe_cli_dir_path(val) || !is_safe_launch_path(val) {
+        return .Err("unsafe or invalid directory path for ${flag}: '${val}'")
+    }
+    .Ok(val.clone())
+}
+
+priv fn md_require_u32_range(raw: str, lo: u32, hi: u32, flag: str) -> Result<u32, str> {
+    let v: u32 = match parse_u32_dec_opt(raw.trim()) {
+        .Some(n) => n,
+        .None => return .Err("invalid integer for ${flag}: '${raw}'"),
+    }
+    if v < lo || v > hi {
+        return .Err("${flag} must be between ${lo} and ${hi}, got ${v}")
+    }
+    .Ok(v)
+}
+
+priv fn md_reject_legacy_agent_jar(path: str) -> Result<(), str> {
+    let base: str = ascii_lower_str(pbase(path))
+    if base == PRISM_AGENT_LEGACY_JAR || base == PRISM_AGENT17_LEGACY_JAR {
+        return .Err("legacy agent JAR '${base}' is retired; use ${MC_DRIVER_DEFAULT_AGENT_JAR}")
+    }
+    .Ok(())
+}
+
+/// Parses and validates CLI arguments for `marrow mc-driver`.
+/// Accepts an optional leading `"mc-driver"` token and rejects unknown flags,
+/// missing values, traversal paths, retired legacy agent JARs, and out-of-range numbers.
+pub fn parse_mc_driver_args(args: [str]) -> Result<McDriverOptions, str> {
+    let opts: McDriverOptions = mc_driver_default_options()
+    let i: u64 = 0u64
+    if args.len() > 0u64 && args[0u64] == "mc-driver" {
+        i = 1u64
+    }
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "-h" || a == "--help" {
+            opts.show_help = true
+            return .Ok(move opts)
+        } else if a == "--mc" {
+            let v: str = bab_next_arg(args, mut i, a)?
+            opts.mc_versions = mc_driver_parse_versions(v)?
+        } else if a == "--versions" {
+            let v: str = bab_next_arg(args, mut i, a)?
+            opts.mc_versions = mc_driver_parse_versions(v)?
+        } else if a == "--scenario" {
+            let v: str = bab_next_arg(args, mut i, a)?
+            opts.scenario_path = md_require_file_path(v, a)?
+        } else if a == "--prism" {
+            let v: str = bab_next_arg(args, mut i, a)?
+            opts.prism_dir = md_require_dir_path(v, a)?
+        } else if a == "--world" {
+            let v: str = bab_next_arg(args, mut i, a)?
+            opts.world_dir = md_require_dir_path(v, a)?
+        } else if a == "--clot" {
+            let v: str = bab_next_arg(args, mut i, a)?
+            opts.clot_path = md_require_file_path(v, a)?
+        } else if a == "--dll" || a == "--marrow-dll" {
+            let v: str = bab_next_arg(args, mut i, a)?
+            opts.dll_path = md_require_file_path(v, a)?
+        } else if a == "--agent-jar" {
+            let v: str = bab_next_arg(args, mut i, a)?
+            let clean: str = md_require_file_path(v, a)?
+            md_reject_legacy_agent_jar(clean)?
+            opts.agent_jar = move clean
+            opts.agent_jar_explicit = true
+        } else if a == "--mvmap" {
+            let v: str = bab_next_arg(args, mut i, a)?
+            opts.mvmap_path = md_require_file_path(v, a)?
+        } else if a == "--mcpt" {
+            let v: str = bab_next_arg(args, mut i, a)?
+            opts.mcpt_path = md_require_file_path(v, a)?
+        } else if a == "--shaderpacks" {
+            let v: str = bab_next_arg(args, mut i, a)?
+            opts.shaderpacks_dir = md_require_dir_path(v, a)?
+        } else if a == "--audio-wav" || a == "--record-audio" {
+            let v: str = bab_next_arg(args, mut i, a)?
+            let clean: str = md_require_file_path(v, a)?
+            if !launcher.is_valid_wave_out_path(clean) {
+                return .Err("invalid WAV output path for ${a}: '${clean}'")
+            }
+            opts.audio_wav = move clean
+        } else if a == "--java" {
+            let v: str = bab_next_arg(args, mut i, a)?
+            opts.java_exe = md_require_file_path(v, a)?
+        } else if a == "--out-dir" {
+            let v: str = bab_next_arg(args, mut i, a)?
+            opts.out_dir = md_require_dir_path(v, a)?
+        } else if a == "--width" {
+            let v: str = bab_next_arg(args, mut i, a)?
+            opts.width = md_require_u32_range(v, MC_DRIVER_MIN_DIM, MC_DRIVER_MAX_DIM, a)?
+        } else if a == "--height" {
+            let v: str = bab_next_arg(args, mut i, a)?
+            opts.height = md_require_u32_range(v, MC_DRIVER_MIN_DIM, MC_DRIVER_MAX_DIM, a)?
+        } else if a == "--timeout-sec" || a == "--timeout" {
+            let v: str = bab_next_arg(args, mut i, a)?
+            opts.timeout_sec = md_require_u32_range(v, 1u32, MC_DRIVER_MAX_TIMEOUT_SEC, a)?
+        } else if a == "--threshold" {
+            let v: str = bab_next_arg(args, mut i, a)?
+            let parsed: f64 = match parse_f64_opt(v.trim()) {
+                .Some(n) => n,
+                .None => return .Err("invalid float for --threshold: '${v}'"),
+            }
+            if !(parsed >= 0.0f64 && parsed <= 1.0f64) {
+                return .Err("--threshold must be in [0.0, 1.0], got ${v}")
+            }
+            opts.threshold = parsed
+        } else if a == "--headless" {
+            opts.headless = true
+        } else if a == "--no-headless" {
+            opts.headless = false
+        } else if a == "--update-snapshots" {
+            opts.update_snapshots = true
+        } else if a == "--require-runtime" {
+            opts.require_runtime = true
+        } else if a == "--keep-gamedir" || a == "--keep-temp" {
+            opts.keep_gamedir = true
+        } else if a == "--dry-run" {
+            opts.dry_run = true
+        } else if a == "--json" {
+            opts.as_json = true
+        } else {
+            return .Err("unknown argument '${a}' (run `marrow mc-driver --help`)")
+        }
+        i += 1u64
+    }
+    .Ok(move opts)
+}
+
+// ---------------------------------------------------------------------------
+// 3. Pure planning helpers (options.txt, audio env, JVM args, relaunch phases)
+// ---------------------------------------------------------------------------
+
+/// Renders deterministic LF-terminated `options.txt` for headless or WAV-captured runs.
+/// Always includes `tutorialStep:none`, `narrator:0`, `onboardAccessibility:false`,
+/// `fboEnable:true`, and `soundCategory_music:0.0`, with `soundCategory_master:0.0`
+/// when muted or `1.0` when `capture_audio` is `true`.
+pub fn mc_driver_render_options_txt(version: str, capture_audio: bool, width: u32, height: u32) -> str {
+    let base: str = if launcher.is_mc_1_7_10(version) {
+        let cfg17: launcher.OptionsConfig = if capture_audio {
+            launcher.OptionsConfig.wave_capture_1_7_10()
+        } else {
+            launcher.OptionsConfig.silent_headless_1_7_10()
+        }
+        launcher.render_options_txt_1_7_10(cfg17, width, height)
+    } else {
+        let cfg: launcher.OptionsConfig = if capture_audio {
+            launcher.OptionsConfig.wave_capture()
+        } else {
+            launcher.OptionsConfig.silent_headless()
+        }
+        launcher.render_options_txt(cfg)
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(base.len() + 64u64)
+    out.push_str(base)
+    if base.len() > 0u64 && base.byte(base.len() - 1u64) != '\n' {
+        out.push_byte('\n')
+    }
+    if !base.contains("onboardAccessibility:") {
+        out.push_str("onboardAccessibility:false\n")
+    }
+    if !base.contains("fboEnable:") {
+        out.push_str("fboEnable:true\n")
+    }
+    if !launcher.is_mc_1_7_10(version) && !base.contains("inactivityFpsLimit:") {
+        out.push_str("inactivityFpsLimit:\"minimized\"\n")
+    }
+    bytes_to_str_lossy(out)
+}
+
+/// Returns OpenAL Soft environment overrides (`ALSOFT_DRIVERS=null`, or `wave` plus
+/// `ALSOFT_WAVE_OUT=<audio_wav>` when `audio_wav` is non-empty).
+pub fn mc_driver_audio_env(audio_wav: str) -> Result<Vec<launcher.EnvVar>, str> {
+    let mode: launcher.AudioMode = if audio_wav.len() > 0u64 {
+        .Wave(audio_wav.clone())
+    } else {
+        .Null
+    }
+    try {
+        .Ok(launcher.audio_env_vars(mode)?)
+    } catch {
+        e => .Err("failed to build audio environment: ${format_launcher_err(e)}"),
+    }
+}
+
+/// Returns the ordered platform-specific command arguments used to terminate a
+/// timed-out process tree (`taskkill /T /F /PID <pid>` on Windows, `kill -TERM -- -<pid>`
+/// for graceful escalation or `kill -KILL -- -<pid>` when `force` is `true` on POSIX).
+pub fn mc_driver_kill_tree_command(pid: u64, os: launcher.OsKind, force: bool) -> Vec<str> {
+    if os is .Windows {
+        ["taskkill", "/T", "/F", "/PID", fmt_u64(pid)]
+    } else if force {
+        ["kill", "-KILL", "--", "-${pid}"]
+    } else {
+        ["kill", "-TERM", "--", "-${pid}"]
+    }
+}
+
+/// Named inputs for `mc_driver_build_jvm_args` so path fields cannot be transposed.
+pub struct McDriverJvmSpec {
+    /// Target Minecraft version string (`1.7.10`, `1.21.1`, or `26.1.2`).
+    pub version: str
+    /// Target operating system kind (`Windows`, `Macos`, or `Linux`).
+    pub os: launcher.OsKind
+    /// Isolated `--gameDir` directory path.
+    pub game_dir: str
+    /// Directory holding extracted native shared libraries.
+    pub natives_dir: str
+    /// Resolved `marrow-agent-core.jar` path.
+    pub agent_jar: str
+    /// Resolved companion `marrow-bridge-core.jar` path.
+    pub bridge_jar: str
+    /// Resolved Marrow runtime library path (empty when absent).
+    pub dll_path: str
+    /// Optional `.clot` pack path.
+    pub clot_path: str
+    /// Optional `.mvmap` mapping table path.
+    pub mvmap_path: str
+    /// Optional `.mcpt` patch table path.
+    pub mcpt_path: str
+    /// True when `-Dmarrow.headless=true` should be included.
+    pub headless: bool
+}
+
+/// Named target coordinates for `mc_driver_resolve_launch_plan`.
+pub struct McDriverLaunchTarget {
+    /// Target Minecraft version string (`1.7.10`, `1.21.1`, or `26.1.2`).
+    pub version: str
+    /// Repository root directory used to resolve default host-core JARs and runtime library.
+    pub repo_root: str
+    /// Isolated temporary `--gameDir` directory path.
+    pub game_dir: str
+    /// Optional world folder name passed via `--quickPlaySingleplayer` on modern versions.
+    pub world_name: str
+}
+
+/// Builds the ordered JVM argument vector preceding `-cp` for a standalone Marrow launch.
+/// Always emits `-Xss8m` and `-javaagent:<agent_jar>` and avoids retired legacy agent JARs.
+pub fn mc_driver_build_jvm_args(spec: McDriverJvmSpec) -> Vec<str> {
+    let is_1710: bool = launcher.is_mc_1_7_10(spec.version)
+    let jvm: Vec<str> = Vec.with_capacity<str>(16u64)
+    jvm.push("-Xms1G")
+    jvm.push("-Xmx4G")
+    jvm.push(MC_DRIVER_DEFAULT_STACK_ARG.clone())
+    if spec.natives_dir.len() > 0u64 {
+        jvm.push("-Djava.library.path=${spec.natives_dir}")
+        jvm.push("-Dorg.lwjgl.librarypath=${spec.natives_dir}")
+    }
+    if spec.agent_jar.len() > 0u64 {
+        jvm.push("-javaagent:${spec.agent_jar}")
+    }
+    // `marrow-agent-core.jar` sets `Boot-Class-Path: marrow-bridge-core.jar` in its
+    // manifest when both JARs share a directory; only append `-Xbootclasspath/a:`
+    // when a companion bridge JAR lives in a different folder.
+    if spec.bridge_jar.len() > 0u64 && pparent(spec.bridge_jar) != pparent(spec.agent_jar) {
+        jvm.push("-Xbootclasspath/a:${spec.bridge_jar}")
+    }
+    if !is_1710 {
+        jvm.push("--enable-native-access=ALL-UNNAMED")
+    }
+    if (spec.os is .Macos) && !is_1710 {
+        jvm.push("-XstartOnFirstThread")
+    }
+    jvm.push("-Dmarrow.gamedir=${spec.game_dir}")
+    jvm.push("-Dmarrow.agent=true")
+    jvm.push("-Dmarrow.mc=${spec.version}")
+    if spec.mvmap_path.len() > 0u64 {
+        jvm.push("-Dmarrow.mvmap=${spec.mvmap_path}")
+    }
+    if spec.mcpt_path.len() > 0u64 {
+        jvm.push("-Dmarrow.mcpt=${spec.mcpt_path}")
+    }
+    if spec.dll_path.len() > 0u64 {
+        jvm.push("-Dmarrow.dll=${spec.dll_path}")
+    }
+    if spec.clot_path.len() > 0u64 {
+        jvm.push("-Dmarrow.clot=${spec.clot_path}")
+    }
+    if spec.headless {
+        jvm.push("-Dmarrow.headless=true")
+    }
+    jvm
+}
+
+/// Returns an empty `McDriverRelaunchSpec` with `has_relaunch = false`.
+pub fn mc_driver_empty_relaunch() -> McDriverRelaunchSpec {
+    McDriverRelaunchSpec {
+        has_relaunch: false
+        reuse_game_dir: true
+        world_name: ""
+        expected_msav_files: Vec.new<str>()
+    }
+}
+
+/// Computes the deterministic ordered lifecycle phases for a single-launch or
+/// two-launch (save, quit, `.msav` check, relaunch, `reload_steps`) scenario.
+pub fn mc_driver_plan_phases(
+    preamble_len: u64,
+    steps_len: u64,
+    relaunch: McDriverRelaunchSpec,
+    reload_steps_len: u64,
+    assertions_len: u64,
+) -> Vec<McDriverPhase> {
+    let phases: Vec<McDriverPhase> = Vec.with_capacity<McDriverPhase>(9u64)
+    phases.push(McDriverPhase { name: "launch_1", step_count: 1u64, reuse_game_dir: false })
+    if preamble_len > 0u64 {
+        phases.push(McDriverPhase { name: "preamble", step_count: preamble_len, reuse_game_dir: false })
+    }
+    phases.push(McDriverPhase { name: "steps", step_count: steps_len, reuse_game_dir: false })
+    phases.push(McDriverPhase { name: "quit_1", step_count: 1u64, reuse_game_dir: false })
+    if relaunch.has_relaunch || reload_steps_len > 0u64 {
+        if relaunch.expected_msav_files.len() > 0u64 {
+            phases.push(McDriverPhase {
+                name: "verify_msav"
+                step_count: relaunch.expected_msav_files.len()
+                reuse_game_dir: relaunch.reuse_game_dir
+            })
+        }
+        phases.push(McDriverPhase { name: "launch_2", step_count: 1u64, reuse_game_dir: relaunch.reuse_game_dir })
+        if reload_steps_len > 0u64 {
+            phases.push(McDriverPhase { name: "reload_steps", step_count: reload_steps_len, reuse_game_dir: relaunch.reuse_game_dir })
+        }
+        phases.push(McDriverPhase { name: "quit_2", step_count: 1u64, reuse_game_dir: relaunch.reuse_game_dir })
+    }
+    if assertions_len > 0u64 {
+        phases.push(McDriverPhase { name: "assertions", step_count: assertions_len, reuse_game_dir: false })
+    }
+    phases
+}
+
+priv fn md_parse_opt_step_array(
+    obj: std.json.Cursor,
+    key: str,
+    golden_path: str,
+    max_mae_full: f64,
+    max_mae_crop: f64,
+) -> Result<Vec<E2eStep>, str> {
+    let out: Vec<E2eStep> = Vec.new<E2eStep>()
+    let fo: Option<std.json.Cursor> = try {
+        obj.opt_field(key)?
+    } catch {
+        std.json.Bad { .. } => return .Err("malformed JSON reading '${key}'"),
+    }
+    let .Some(cur) = fo else {
+        return .Ok(move out)
+    }
+    let kind: std.json.Kind = try {
+        cur.kind()?
+    } catch {
+        std.json.Bad { .. } => return .Err("malformed value for '${key}'"),
+    }
+    if kind == .Null {
+        return .Ok(move out)
+    }
+    if kind != .Array {
+        return .Err("'${key}' must be an array")
+    }
+    let it: std.json.Cursor = cur
+    while true {
+        let eo: Option<std.json.Cursor> = try {
+            it.next_elem()?
+        } catch {
+            std.json.Bad { .. } => return .Err("malformed element in '${key}'"),
+        }
+        let .Some(el) = eo else { break }
+        if out.len() >= E2E_MAX_STEPS {
+            return .Err("'${key}' exceeds limit of ${E2E_MAX_STEPS} steps")
+        }
+        let st: E2eStep = e2e_parse_step(el, golden_path, max_mae_full, max_mae_crop, "${key}[${out.len()}]")?
+        out.push(move st)
+    }
+    .Ok(move out)
+}
+
+/// Parses optional `preamble`, `relaunch`, `reload_steps`, and `world` metadata from a
+/// single scenario JSON document. Rejects unsafe `.msav` traversal paths.
+pub fn mc_driver_parse_scenario_lifecycle(
+    raw_json: str,
+    golden_path: str,
+    max_mae_full: f64,
+    max_mae_crop: f64,
+) -> Result<McDriverScenarioExtra, str> {
+    if !e2e_is_valid_json_object(raw_json) {
+        return .Err("scenario document must be a valid JSON object")
+    }
+    let raw: [u8] = raw_json
+    let root: std.json.Cursor = std.json.Cursor.new(raw)
+    let preamble: Vec<E2eStep> = md_parse_opt_step_array(root, "preamble", golden_path, max_mae_full, max_mae_crop)?
+    let reload_steps: Vec<E2eStep> = md_parse_opt_step_array(root, "reload_steps", golden_path, max_mae_full, max_mae_crop)?
+    let relaunch: McDriverRelaunchSpec = mc_driver_empty_relaunch()
+
+    let ro: Option<std.json.Cursor> = try {
+        root.opt_field("relaunch")?
+    } catch {
+        std.json.Bad { .. } => return .Err("malformed JSON reading 'relaunch'"),
+    }
+    if ro is .Some(rc) {
+        let rk: std.json.Kind = try {
+            rc.kind()?
+        } catch {
+            std.json.Bad { .. } => return .Err("malformed value for 'relaunch'"),
+        }
+        if rk == .Object {
+            relaunch.has_relaunch = true
+            match e2e_opt_bool_field(rc, "reuse_game_dir", "relaunch")? {
+                .Some(b) => { relaunch.reuse_game_dir = b },
+                .None => { relaunch.reuse_game_dir = true },
+            }
+            match e2e_opt_str_field(rc, "world", "relaunch")? {
+                .Some(w) => { relaunch.world_name = move w },
+                .None => (),
+            }
+            let mo: Option<std.json.Cursor> = try {
+                rc.opt_field("expected_msav_files")?
+            } catch {
+                std.json.Bad { .. } => return .Err("malformed 'relaunch.expected_msav_files'"),
+            }
+            if mo is .Some(mc_cur) {
+                let mk: std.json.Kind = try {
+                    mc_cur.kind()?
+                } catch {
+                    std.json.Bad { .. } => return .Err("malformed 'relaunch.expected_msav_files'"),
+                }
+                if mk != .Array {
+                    return .Err("'relaunch.expected_msav_files' must be an array")
+                }
+                let mit: std.json.Cursor = mc_cur
+                while true {
+                    let eo: Option<std.json.Cursor> = try {
+                        mit.next_elem()?
+                    } catch {
+                        std.json.Bad { .. } => return .Err("malformed element in 'relaunch.expected_msav_files'"),
+                    }
+                    let .Some(el) = eo else { break }
+                    let rel: str = try {
+                        el.as_str()?
+                    } catch {
+                        std.json.Bad { .. } => return .Err("'relaunch.expected_msav_files' entries must be strings"),
+                    }
+                    if !is_confined_rel_file_path(rel) {
+                        return .Err("unsafe relative path in relaunch.expected_msav_files: '${rel}'")
+                    }
+                    relaunch.expected_msav_files.push(move rel)
+                }
+            }
+        } else if rk != .Null {
+            return .Err("'relaunch' must be a JSON object")
+        }
+    }
+
+    let world_name: str = ""
+    let world_preset: str = ""
+    if eb_json_field_obj(raw_json, "world") is .Some(wobj) {
+        match eb_json_field_str(wobj, "name") {
+            .Some(n) => { world_name = move n },
+            .None => (),
+        }
+        match eb_json_field_str(wobj, "preset") {
+            .Some(p) => { world_preset = move p },
+            .None => (),
+        }
+    }
+
+    .Ok(McDriverScenarioExtra {
+        preamble: move preamble
+        relaunch: move relaunch
+        reload_steps: move reload_steps
+        world_name: move world_name
+        world_preset: move world_preset
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 4. Discovery & PrismLauncher launch plan resolution
+// ---------------------------------------------------------------------------
+
+priv fn md_host_arch() -> launcher.ArchKind needs { std.sys.Env } {
+    if eb_arch_name() == "arm64" {
+        .Arm64
+    } else {
+        .X64
+    }
+}
+
+priv fn md_native_lib_filename() -> str {
+    let os: u8 = std.os.target_os()
+    if os == 2u8 {
+        "marrow.dll"
+    } else if os == 1u8 {
+        "libmarrow.dylib"
+    } else {
+        "libmarrow.so"
+    }
+}
+
+/// Locates the Marrow runtime shared library (`marrow.dll`, `libmarrow.dylib`, or
+/// `libmarrow.so`), preferring `explicit` when non-empty.
+pub fn mc_driver_find_dll(explicit: str, repo_root: str) -> str needs { std.sys.Fs } {
+    if explicit.len() > 0u64 {
+        return resolve_abs_path(explicit)
+    }
+    let name: str = md_native_lib_filename()
+    let cands: Vec<str> = [
+        pjoin(pjoin(repo_root, "dist"), name),
+        pjoin(pjoin(pjoin(repo_root, "packages"), "runtime"), pjoin("build", name)),
+        pjoin(pjoin(pjoin(repo_root, "packages"), "runtime"), name),
+        pjoin(pjoin(pjoin(repo_root, "host"), "build"), name),
+        pjoin(pjoin(repo_root, "build"), name),
+    ]
+    match find_first_existing(cands) {
+        .Some(found) => resolve_abs_path(found),
+        .None => "",
+    }
+}
+
+/// Locates an appropriate Java executable for `version` (JRE 8 for `1.7.10`, JDK 25
+/// otherwise). Returns `(path, found_on_disk)`.
+pub fn mc_driver_find_java(version: str, prism_root: str, explicit: str) -> (str, bool) needs { std.sys.Fs, std.sys.Env } {
+    let os: launcher.OsKind = lp_host_os()
+    let exe_name: str = if os is .Windows { "java.exe" } else { "java" }
+    let cands: Vec<str> = Vec.new<str>()
+    if explicit.len() > 0u64 {
+        cands.push(explicit.clone())
+    }
+    if launcher.is_mc_1_7_10(version) {
+        let env_keys: [str; 3] = ["MARROW_JAVA8_HOME", "JAVA8_HOME", "JAVA_HOME_8"]
+        let ei: u64 = 0u64
+        while ei < 3u64 {
+            if std.sys.Env.var(env_keys[ei]) is .Some(jh) {
+                if jh.trim().len() > 0u64 {
+                    cands.push(lp_join_os(jh.trim(), "bin/${exe_name}", os))
+                }
+            }
+            ei += 1u64
+        }
+        let j8: Vec<str> = launcher.prism_java8_candidates(prism_root, os)
+        let i: u64 = 0u64
+        while i < j8.len() {
+            bab_push_unique_str(mut cands, j8[i])
+            i += 1u64
+        }
+    } else {
+        if std.sys.Env.var("MARROW_JDK25_HOME") is .Some(jh25) {
+            if jh25.trim().len() > 0u64 {
+                cands.push(lp_join_os(jh25.trim(), "bin/${exe_name}", os))
+            }
+        }
+        let jh: str = (std.sys.Env.var("JAVA_HOME") ?? "").trim().clone()
+        let j25: Vec<str> = launcher.prism_java25_candidates(
+            os,
+            launcher.JavaDiscovery {
+                prism_root: prism_root.clone(),
+                java_home: move jh,
+                explicit_java: "",
+            },
+        )
+        let i: u64 = 0u64
+        while i < j25.len() {
+            bab_push_unique_str(mut cands, j25[i])
+            i += 1u64
+        }
+        if os is .Macos {
+            bab_push_unique_str(mut cands, HOMEBREW_JAVA25_MAC)
+        }
+    }
+    let ci: u64 = 0u64
+    while ci < cands.len() {
+        let p: str = cands[ci].clone()
+        if p.len() > 0u64 && bab_fs_is_file(p) {
+            return (resolve_abs_path(p), true)
+        }
+        ci += 1u64
+    }
+    if cands.len() > 0u64 && cands[0u64].len() > 0u64 {
+        (cands[0u64].clone(), false)
+    } else {
+        (exe_name, false)
+    }
+}
+
+priv fn md_resolve_prism_root(explicit: str, os: launcher.OsKind) -> str needs { std.sys.Env, std.sys.Fs } {
+    if explicit.len() > 0u64 {
+        return explicit.clone()
+    }
+    if std.sys.Env.var("MARROW_PRISM_DIR") is .Some(p) {
+        if p.trim().len() > 0u64 {
+            return p.trim().clone()
+        }
+    }
+    let from_eb: str = eb_default_prism_root()
+    if from_eb.len() > 0u64 {
+        return from_eb
+    }
+    launcher.prism_default_root(
+        os,
+        launcher.PrismEnv {
+            appdata: std.sys.Env.var("APPDATA") ?? "",
+            home: std.sys.home_dir() ?? "",
+            xdg_data_home: std.sys.Env.var("XDG_DATA_HOME") ?? "",
+        },
+    )
+}
+
+priv fn md_default_asset_index(version: str) -> str {
+    if version == "26.1.2" {
+        "30"
+    } else if version == "1.21.1" {
+        "17"
+    } else {
+        "1.7.10"
+    }
+}
+
+priv fn md_push_jar_checked(
+    full: str,
+    is_native: bool,
+    mut seen_low: Vec<str>,
+    mut classpath: Vec<str>,
+    mut native_jars: Vec<str>,
+    mut missing: Vec<str>,
+) needs { std.sys.Fs } {
+    let low: str = ascii_lower_str(full)
+    if str_vec_contains(seen_low, low) {
+        return
+    }
+    seen_low.push(move low)
+    if bab_fs_is_file(full) {
+        if !str_vec_contains(classpath, full) {
+            classpath.push(full.clone())
+        }
+        if is_native && !str_vec_contains(native_jars, full) {
+            native_jars.push(full.clone())
+        }
+    } else {
+        missing.push(full.clone())
+    }
+}
+
+priv fn md_resolve_abs_or_rel(raw: str, repo_root: str) -> str {
+    if raw.len() == 0u64 {
+        return ""
+    }
+    if raw.len() >= 2u64 && raw.byte(1u64) == ':' {
+        return raw.clone()
+    }
+    if raw.byte(0u64) == '/' || raw.byte(0u64) == '\\' {
+        return raw.clone()
+    }
+    pjoin(repo_root, raw)
+}
+
+/// Resolves the full standalone launch specification for `target` using PrismLauncher's
+/// cached metadata and `packages/agent/launcher`. PrismLauncher is never modified.
+pub fn mc_driver_resolve_launch_plan(
+    opts: McDriverOptions,
+    target: McDriverLaunchTarget,
+) -> Result<McDriverLaunchSpec, str> needs { std.sys.Fs, std.sys.Env } {
+    let version: str = target.version.clone()
+    let repo_root: str = target.repo_root.clone()
+    let game_dir: str = target.game_dir.clone()
+    let world_name: str = target.world_name.clone()
+    let os: launcher.OsKind = lp_host_os()
+    let arch: launcher.ArchKind = md_host_arch()
+    let is_1710: bool = launcher.is_mc_1_7_10(version)
+    let prism_root: str = md_resolve_prism_root(opts.prism_dir, os)
+    let libs_dir: str = lp_join_os(prism_root, "libraries", os)
+    let assets_dir: str = lp_join_os(prism_root, "assets", os)
+    let natives_dir: str = lp_join_os(game_dir, "natives", os)
+
+    let meta_rel: str = launcher.prism_meta_rel_path("net.minecraft", version)
+    let meta_path: str = lp_join_os(prism_root, meta_rel, os)
+
+    let warnings: Vec<str> = Vec.new<str>()
+    let classpath: Vec<str> = Vec.new<str>()
+    let native_jars: Vec<str> = Vec.new<str>()
+    let missing_jars: Vec<str> = Vec.new<str>()
+    let seen_low: Vec<str> = Vec.new<str>()
+
+    let main_class: str = "net.minecraft.client.main.Main"
+    let asset_index: str = md_default_asset_index(version)
+    let java_major: u32 = if is_1710 { launcher.JAVA8_MAJOR } else { LAUNCH_PLAN_JAVA_MAJOR }
+    let lwjgl_version: str = launcher.resolve_lwjgl_version_for_java(version, default_suggested_lwjgl(version), java_major)
+    let lwjgl_uid: str = launcher.prism_lwjgl_uid(lwjgl_version)
+    let lwjgl_meta_path: str = lp_join_os(prism_root, launcher.prism_meta_rel_path(lwjgl_uid, lwjgl_version), os)
+
+    match fs_read_text(meta_path) {
+        .Some(mc_json) => {
+            let parsed_plan: launcher.LaunchPlan = try {
+                launcher.parse_minecraft_meta(mc_json, os, arch)?
+            } catch {
+                e => return .Err("failed to parse ${meta_path}: ${format_launcher_err(e)}"),
+            }
+            if parsed_plan.main_class.len() > 0u64 {
+                main_class = parsed_plan.main_class.clone()
+            }
+            if parsed_plan.asset_index.len() > 0u64 {
+                asset_index = parsed_plan.asset_index.clone()
+            }
+            let suggested: str = if parsed_plan.lwjgl_version.len() > 0u64 {
+                parsed_plan.lwjgl_version.clone()
+            } else {
+                default_suggested_lwjgl(version)
+            }
+            lwjgl_version = launcher.resolve_lwjgl_version_for_java(version, suggested, java_major)
+            lwjgl_uid = launcher.prism_lwjgl_uid(lwjgl_version)
+            lwjgl_meta_path = lp_join_os(prism_root, launcher.prism_meta_rel_path(lwjgl_uid, lwjgl_version), os)
+            match fs_read_text(lwjgl_meta_path) {
+                .Some(lw_json) => {
+                    let lw_res: Result<(), str> = try {
+                        if is_1710 {
+                            launcher.parse_lwjgl_meta(lw_json, os, arch, mut parsed_plan)?
+                        } else {
+                            launcher.substitute_lwjgl_meta(lw_json, os, arch, mut parsed_plan)?
+                        }
+                        .Ok(())
+                    } catch {
+                        e => .Err("failed to parse ${lwjgl_meta_path}: ${format_launcher_err(e)}"),
+                    }
+                    match lw_res {
+                        .Ok(()) => (),
+                        .Err(msg) => return .Err(move msg),
+                    }
+                },
+                .None => {
+                    warnings.push("LWJGL metadata missing: ${lwjgl_meta_path}")
+                },
+            }
+
+            let ni: u64 = 0u64
+            while ni < parsed_plan.native_jars_rel.len() {
+                let full_n: str = lp_join_os(libs_dir, parsed_plan.native_jars_rel[ni], os)
+                md_push_jar_checked(full_n, true, mut seen_low, mut classpath, mut native_jars, mut missing_jars)
+                ni += 1u64
+            }
+            let ci: u64 = 0u64
+            while ci < parsed_plan.classpath_rel.len() {
+                let rel: str = parsed_plan.classpath_rel[ci].clone()
+                let is_nat: bool = str_vec_contains(parsed_plan.native_jars_rel, rel)
+                let full_c: str = lp_join_os(libs_dir, rel, os)
+                md_push_jar_checked(full_c, is_nat, mut seen_low, mut classpath, mut native_jars, mut missing_jars)
+                ci += 1u64
+            }
+            if parsed_plan.client_jar_rel.len() > 0u64 {
+                let full_main: str = lp_join_os(libs_dir, parsed_plan.client_jar_rel, os)
+                md_push_jar_checked(full_main, false, mut seen_low, mut classpath, mut native_jars, mut missing_jars)
+            }
+        },
+        .None => {
+            warnings.push("PrismLauncher metadata missing: ${meta_path}")
+        },
+    }
+
+    let (java_exe, java_found) = mc_driver_find_java(version, prism_root, opts.java_exe)
+    if !java_found {
+        warnings.push("Java executable not found: ${java_exe}")
+    }
+
+    let agent_jar_raw: str = if opts.agent_jar_explicit {
+        opts.agent_jar.clone()
+    } else {
+        md_resolve_abs_or_rel(MC_DRIVER_DEFAULT_AGENT_JAR, repo_root)
+    }
+    let agent_jar: str = if fs_exists(agent_jar_raw) { resolve_abs_path(agent_jar_raw) } else { agent_jar_raw }
+    let sibling_bridge: str = pjoin(pparent(agent_jar), PRISM_BRIDGE_CORE_JAR)
+    let default_bridge: str = md_resolve_abs_or_rel(MC_DRIVER_DEFAULT_BRIDGE_JAR, repo_root)
+    let bridge_jar: str = if fs_exists(sibling_bridge) {
+        resolve_abs_path(sibling_bridge)
+    } else if fs_exists(default_bridge) {
+        resolve_abs_path(default_bridge)
+    } else {
+        default_bridge
+    }
+    if !fs_exists(agent_jar) {
+        warnings.push("agent JAR not found: ${agent_jar}")
+    }
+    if !fs_exists(bridge_jar) {
+        warnings.push("companion bridge JAR not found: ${bridge_jar}")
+    }
+
+    let dll_path: str = mc_driver_find_dll(opts.dll_path, repo_root)
+    let clot_path: str = if opts.clot_path.len() > 0u64 { resolve_abs_path(opts.clot_path) } else { "" }
+    let mvmap_path: str = if opts.mvmap_path.len() > 0u64 { resolve_abs_path(opts.mvmap_path) } else { "" }
+    let mcpt_path: str = if opts.mcpt_path.len() > 0u64 { resolve_abs_path(opts.mcpt_path) } else { "" }
+
+    let audio_wav_resolved: str = if opts.audio_wav.len() > 0u64 { resolve_abs_path(opts.audio_wav) } else { "" }
+    let audio_env: Vec<launcher.EnvVar> = mc_driver_audio_env(audio_wav_resolved)?
+    let capture_audio: bool = audio_wav_resolved.len() > 0u64
+    let audio_mode: str = launcher.alsoft_driver_name(capture_audio)
+    let options_txt: str = mc_driver_render_options_txt(version, capture_audio, opts.width, opts.height)
+
+    let jvm_args: Vec<str> = mc_driver_build_jvm_args(McDriverJvmSpec {
+        version: version.clone()
+        os: os
+        game_dir: game_dir.clone()
+        natives_dir: natives_dir.clone()
+        agent_jar: agent_jar.clone()
+        bridge_jar: bridge_jar.clone()
+        dll_path: dll_path.clone()
+        clot_path: clot_path.clone()
+        mvmap_path: mvmap_path.clone()
+        mcpt_path: mcpt_path.clone()
+        headless: opts.headless
+    })
+
+    let game_args: Vec<str> = Vec.with_capacity<str>(26u64)
+    game_args.push("--username")
+    game_args.push("MarrowE2E")
+    game_args.push("--version")
+    game_args.push(version.clone())
+    game_args.push("--gameDir")
+    game_args.push(game_dir.clone())
+    game_args.push("--assetsDir")
+    game_args.push(assets_dir.clone())
+    game_args.push("--assetIndex")
+    game_args.push(asset_index.clone())
+    game_args.push("--uuid")
+    game_args.push("00000000000030008000000000000001")
+    game_args.push("--accessToken")
+    game_args.push("0")
+    if is_1710 {
+        game_args.push("--userProperties")
+        game_args.push("{}")
+        game_args.push("--userType")
+        game_args.push("legacy")
+    } else {
+        game_args.push("--userType")
+        game_args.push("msa")
+    }
+    game_args.push("--versionType")
+    game_args.push("release")
+    game_args.push("--width")
+    game_args.push("${opts.width}")
+    game_args.push("--height")
+    game_args.push("${opts.height}")
+    if !is_1710 && world_name.len() > 0u64 {
+        game_args.push("--quickPlaySingleplayer")
+        game_args.push(world_name.clone())
+    }
+
+    .Ok(McDriverLaunchSpec {
+        version: version.clone()
+        java_exe: move java_exe
+        java_found: java_found
+        agent_jar: move agent_jar
+        bridge_jar: move bridge_jar
+        dll_path: move dll_path
+        clot_path: move clot_path
+        mvmap_path: move mvmap_path
+        mcpt_path: move mcpt_path
+        prism_root: move prism_root
+        meta_path: move meta_path
+        lwjgl_version: move lwjgl_version
+        lwjgl_meta_path: move lwjgl_meta_path
+        game_dir: game_dir.clone()
+        natives_dir: move natives_dir
+        assets_dir: move assets_dir
+        asset_index: move asset_index
+        main_class: move main_class
+        classpath: move classpath
+        native_jars: move native_jars
+        missing_jars: move missing_jars
+        jvm_args: move jvm_args
+        game_args: move game_args
+        audio_env: move audio_env
+        audio_mode: move audio_mode
+        options_txt: move options_txt
+        phases: Vec.new<str>()
+        warnings: move warnings
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 5. Process lifecycle, control.json polling, staging, and smoke/scenario run
+// ---------------------------------------------------------------------------
+
+priv fn md_row(version: str, scenario: str, status: str, elapsed_ms: u64, detail: str) -> McDriverRow {
+    McDriverRow {
+        version: version.clone()
+        scenario: scenario.clone()
+        status: status.clone()
+        boot_ms: .None
+        fps: .None
+        traps: .None
+        mae_pct: .None
+        diff_path: .None
+        elapsed_ms: elapsed_ms
+        detail: detail.clone()
+    }
+}
+
+priv fn md_clone_row(r: McDriverRow) -> McDriverRow {
+    McDriverRow {
+        version: r.version.clone()
+        scenario: r.scenario.clone()
+        status: r.status.clone()
+        boot_ms: r.boot_ms
+        fps: r.fps
+        traps: r.traps
+        mae_pct: r.mae_pct
+        diff_path: bab_clone_opt_str(r.diff_path)
+        elapsed_ms: r.elapsed_ms
+        detail: r.detail.clone()
+    }
+}
+
+priv fn md_env_remove_ci(mut items: Vec<BenchAbEnvEntry>, key: str) {
+    let want: str = ascii_lower_str(key)
+    let out: Vec<BenchAbEnvEntry> = Vec.with_capacity<BenchAbEnvEntry>(items.len())
+    let i: u64 = 0u64
+    while i < items.len() {
+        if ascii_lower_str(items[i].key) != want {
+            out.push(BenchAbEnvEntry {
+                key: items[i].key.clone()
+                value: items[i].value.clone()
+            })
+        }
+        i += 1u64
+    }
+    items = move out
+}
+
+priv fn md_build_spawn_env(audio_env: Vec<launcher.EnvVar>) -> Vec<str> needs { std.sys.Env } {
+    let entries: Vec<BenchAbEnvEntry> = bab_current_process_env_entries()
+    md_env_remove_ci(mut entries, "MARROW_CAPTURE_AUDIO")
+    md_env_remove_ci(mut entries, launcher.ALSOFT_WAVE_OUT_ENV)
+    md_env_remove_ci(mut entries, launcher.ALSOFT_DRIVERS_ENV)
+    let i: u64 = 0u64
+    while i < audio_env.len() {
+        bab_env_set(mut entries, audio_env[i].key, audio_env[i].value)
+        i += 1u64
+    }
+    bab_env_entries_to_kv_strs(entries)
+}
+
+priv fn md_kill_process_tree(cpid: u64, self_pid: u64) needs { std.sys.Env, std.sys.Clock, std.sys.Process } {
+    if cpid == 0u64 || cpid == self_pid {
+        return
+    }
+    let os: launcher.OsKind = lp_host_os()
+    if os is .Windows {
+        let cmd: Vec<str> = mc_driver_kill_tree_command(cpid, os, true)
+        let _r: CmdResult = run_cmd_capture(cmd[0u64].clone(), [cmd[1u64].clone(), cmd[2u64].clone(), cmd[3u64].clone(), cmd[4u64].clone()], "")
+        return
+    }
+    let term_cmd: Vec<str> = mc_driver_kill_tree_command(cpid, os, false)
+    let _rt: CmdResult = run_cmd_capture(term_cmd[0u64].clone(), [term_cmd[1u64].clone(), term_cmd[2u64].clone(), term_cmd[3u64].clone()], "")
+    let _ok_t: bool = try {
+        std.sys.Process.kill(cpid, 15i32)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    let w: u32 = 0u32
+    while w < 10u32 {
+        if !bab_pid_is_alive(cpid) {
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(MC_DRIVER_POLL_MS))
+        w += 1u32
+    }
+    let kill_cmd: Vec<str> = mc_driver_kill_tree_command(cpid, os, true)
+    let _rk: CmdResult = run_cmd_capture(kill_cmd[0u64].clone(), [kill_cmd[1u64].clone(), kill_cmd[2u64].clone(), kill_cmd[3u64].clone()], "")
+    let _ok_k: bool = try {
+        std.sys.Process.kill(cpid, 9i32)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+}
+
+priv fn md_wait_or_kill_child(
+    move child: std.sys.PipeChild,
+    self_pid: u64,
+    wait_ms: u64,
+) -> (Option<i64>, u64) needs { std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let t0: u64 = std.sys.Clock.now()
+    let deadline: u64 = t0 + wait_ms * 1_000_000u64
+    let cpid: u64 = child.pid().to_u64()
+    while std.sys.Clock.now() < deadline {
+        if !bab_pid_is_alive(cpid) {
+            let rc: u8 = try {
+                exit_code_of(std.sys.PipeChild.close_exit(move child)?)
+            } catch {
+                std.sys.IoError { .. } => 1u8,
+            }
+            return (.Some(rc.to_i64()), e2e_elapsed_ms(t0, std.sys.Clock.now()))
+        }
+        std.sys.Clock.sleep(std.time.millis(MC_DRIVER_POLL_MS))
+    }
+    md_kill_process_tree(cpid, self_pid)
+    std.sys.PipeChild.abort(move child)
+    (.None, e2e_elapsed_ms(t0, std.sys.Clock.now()))
+}
+
+priv fn md_http(ctrl: ControlInfo, method: str, path: str, body: str, max_resp: u64, timeout_ms: u32) -> Result<HttpResp, str> needs { sys.SysC } {
+    http_local_request_strict(
+        LocalHttpRequest {
+            port: ctrl.port
+            token: ctrl.token.clone()
+            method: method.clone()
+            path: path.clone()
+            body: body.clone()
+        },
+        max_resp,
+        timeout_ms,
+    )
+}
+
+priv fn md_spawn_minecraft(
+    plan: McDriverLaunchSpec,
+    stdout_log: str,
+    stderr_log: str,
+) -> Result<std.sys.PipeChild, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    fs_remove_quiet(control_json_path(plan.game_dir))
+    let cp_sep: str = if is_win() { ";" } else { ":" }
+    let argv: Vec<str> = Vec.with_capacity<str>(plan.jvm_args.len() + plan.game_args.len() + 3u64)
+    let i: u64 = 0u64
+    while i < plan.jvm_args.len() {
+        argv.push(plan.jvm_args[i].clone())
+        i += 1u64
+    }
+    argv.push("-cp")
+    argv.push(bab_join_str(plan.classpath, cp_sep))
+    argv.push(plan.main_class.clone())
+    let j: u64 = 0u64
+    while j < plan.game_args.len() {
+        argv.push(plan.game_args[j].clone())
+        j += 1u64
+    }
+    let cmd: std.sys.Command = std.sys.command(plan.java_exe)
+    cmd.args = move argv
+    cmd.cwd = plan.game_dir.clone()
+    cmd.env = .Some(md_build_spawn_env(plan.audio_env))
+    cmd.stdout = std.sys.Stream.File { path: stdout_log.clone() }
+    cmd.stderr = std.sys.Stream.File { path: stderr_log.clone() }
+    let ch_res: Result<std.sys.PipeChild, str> = try {
+        let ch: std.sys.PipeChild = std.sys.spawn_stdin(cmd)?
+        ch.close_stdin()
+        .Ok(move ch)
+    } catch {
+        std.sys.IoError { .. } => .Err("failed to spawn Java process: ${plan.java_exe}"),
+    }
+    ch_res
+}
+
+priv fn md_wait_for_control(
+    cpid: u64,
+    game_dir: str,
+    timeout_sec: u32,
+) -> Result<ControlInfo, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let ctrl_path: str = control_json_path(game_dir)
+    let deadline: u64 = std.sys.Clock.now() + timeout_sec.to_u64() * 1_000_000_000u64
+    while std.sys.Clock.now() < deadline {
+        if !bab_pid_is_alive(cpid) {
+            return .Err("Minecraft exited early before creating ${ctrl_path}")
+        }
+        if fs_exists(ctrl_path) {
+            if fs_read_text(ctrl_path) is .Some(txt) {
+                if parse_control_json(txt) is .Some(ci) {
+                    if ci.token.len() >= 16u64 {
+                        return .Ok(move ci)
+                    }
+                }
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(MC_DRIVER_POLL_MS))
+    }
+    .Err("timed out after ${timeout_sec}s waiting for ${ctrl_path}")
+}
+
+priv fn md_wait_for_splash(
+    cpid: u64,
+    ctrl: ControlInfo,
+    stdout_log: str,
+    timeout_sec: u32,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, sys.SysC } {
+    let deadline: u64 = std.sys.Clock.now() + timeout_sec.to_u64() * 1_000_000_000u64
+    while std.sys.Clock.now() < deadline {
+        if !bab_pid_is_alive(cpid) {
+            return .Err("Minecraft exited early while waiting for splash_done")
+        }
+        if fs_read_text(stdout_log) is .Some(txt) {
+            if txt.contains("[Marrow] splash_done") {
+                return .Ok("splash_done observed in stdout.log")
+            }
+        }
+        if md_http(ctrl, "GET", "/state", "", MC_DRIVER_HTTP_TEXT_MAX, 5000u32) is .Ok(resp) {
+            if resp.status == 200u32 {
+                let raw: str = slice_to_str_lossy(resp.body.view_of())
+                if eb_json_field_bool(raw, "splash_done") == .Some(true) {
+                    return .Ok("splash_done=true in /state")
+                }
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(MC_DRIVER_POLL_MS))
+    }
+    .Err("timed out after ${timeout_sec}s waiting for [Marrow] splash_done")
+}
+
+priv fn md_stage_superflat_world(game_dir: str, version: str, world_name: str) -> Result<(), str> needs { std.sys.Fs } {
+    let wdir: str = pjoin(pjoin(game_dir, "saves"), world_name)
+    if fs_exists(pjoin(wdir, "level.dat")) {
+        return .Ok(())
+    }
+    let cfg: launcher.ArenaConfig = if launcher.is_mc_1_7_10(version) {
+        launcher.ArenaConfig.default_1_7_10()
+    } else if version == "26.1.2" {
+        launcher.ArenaConfig.default_26_1_2()
+    } else {
+        launcher.ArenaConfig.default_1_21_1()
+    }
+    cfg.name = world_name.clone()
+    let files: Vec<launcher.ArenaFile> = launcher.build_quiet_arena_world_files(cfg)
+    let i: u64 = 0u64
+    while i < files.len() {
+        let dst: str = pjoin(wdir, files[i].rel_path)
+        let _mk: bool = fs_mkdir_all(pparent(dst))
+        if !fs_write_bytes(dst, files[i].bytes.view_of()) {
+            return .Err("failed to write superflat world file: ${dst}")
+        }
+        i += 1u64
+    }
+    .Ok(())
+}
+
+priv fn md_stage_gamedir(
+    plan: McDriverLaunchSpec,
+    opts: McDriverOptions,
+    world_name: str,
+    world_preset: str,
+    mut warnings: Vec<str>,
+) -> Result<(), str> needs { std.sys.Fs } {
+    fs_remove_tree_quiet(plan.game_dir)
+    if !fs_mkdir_all(plan.natives_dir) {
+        return .Err("failed to create natives directory: ${plan.natives_dir}")
+    }
+    let ni: u64 = 0u64
+    while ni < plan.native_jars.len() {
+        let _ex: u64 = bab_extract_natives_from_zip(plan.native_jars[ni], plan.natives_dir, mut warnings)
+        ni += 1u64
+    }
+    if !fs_write_text(pjoin(plan.game_dir, "options.txt"), plan.options_txt) {
+        return .Err("failed to write options.txt in ${plan.game_dir}")
+    }
+    if opts.audio_wav.len() > 0u64 {
+        let _mk_a: bool = fs_mkdir_all(pparent(resolve_abs_path(opts.audio_wav)))
+    }
+    if opts.world_dir.len() > 0u64 {
+        if !fs_is_dir(opts.world_dir) {
+            return .Err("world directory not found: ${opts.world_dir}")
+        }
+        let target_name: str = if world_name.len() > 0u64 { world_name.clone() } else { pbase(opts.world_dir) }
+        bab_copy_world_read_only(opts.world_dir, pjoin(pjoin(plan.game_dir, "saves"), target_name))?
+    } else if world_name.len() > 0u64 && (world_preset.len() == 0u64 || ascii_lower_str(world_preset) == "superflat") {
+        md_stage_superflat_world(plan.game_dir, plan.version, world_name)?
+    }
+    if opts.shaderpacks_dir.len() > 0u64 {
+        if !fs_is_dir(opts.shaderpacks_dir) {
+            return .Err("shaderpacks directory not found: ${opts.shaderpacks_dir}")
+        }
+        bab_copy_world_read_only(opts.shaderpacks_dir, pjoin(plan.game_dir, "shaderpacks"))?
+    }
+    .Ok(())
+}
+
+priv fn md_capture_keyframe(
+    plan: McDriverLaunchSpec,
+    repo_root: str,
+    keyframe: str,
+    ctrl: ControlInfo,
+    opts: McDriverOptions,
+    fps: Option<f64>,
+    traps: Option<u64>,
+) -> McDriverRow needs { std.sys.Fs, std.sys.Env, std.sys.Clock, sys.SysC } {
+    let t0: u64 = std.sys.Clock.now()
+    let scenario: str = "snapshot_${keyframe}"
+    let shot: HttpResp = match md_http(ctrl, "GET", "/screenshot?stage=final", "", MC_DRIVER_HTTP_SHOT_MAX, 15000u32) {
+        .Ok(r) => move r,
+        .Err(msg) => {
+            let r: McDriverRow = md_row(plan.version, scenario, "fail", e2e_elapsed_ms(t0, std.sys.Clock.now()), msg)
+            r.fps = fps
+            r.traps = traps
+            return r
+        },
+    }
+    if shot.status != 200u32 || shot.body.len() < 33u64 {
+        let r: McDriverRow = md_row(plan.version, scenario, "fail", e2e_elapsed_ms(t0, std.sys.Clock.now()), "GET /screenshot -> ${shot.status} (${shot.body.len()} B)")
+        r.fps = fps
+        r.traps = traps
+        return r
+    }
+    let actual_path: str = pjoin(plan.game_dir, "${keyframe}.png")
+    let _wa: bool = fs_write_bytes(actual_path, shot.body.view_of())
+    let golden_path: str = pjoin(pjoin(pjoin(pjoin(repo_root, "tests"), "e2e"), "snapshots"), pjoin(plan.version, "${keyframe}.png"))
+    if opts.update_snapshots {
+        let _mk: bool = fs_mkdir_all(pparent(golden_path))
+        let _wg: bool = fs_write_bytes(golden_path, shot.body.view_of())
+        let r: McDriverRow = md_row(plan.version, scenario, "pass", e2e_elapsed_ms(t0, std.sys.Clock.now()), "updated golden ${golden_path} (${shot.body.len()} B)")
+        r.fps = fps
+        r.traps = traps
+        r.mae_pct = .Some(0.0f64)
+        return r
+    }
+    let golden_bytes: Vec<u8> = match fs_read_bytes(golden_path) {
+        .Some(b) => move b,
+        .None => {
+            let r: McDriverRow = md_row(plan.version, scenario, "pending_baseline", e2e_elapsed_ms(t0, std.sys.Clock.now()), "no golden at ${golden_path}; rerun with --update-snapshots")
+            r.fps = fps
+            r.traps = traps
+            r.diff_path = .Some(actual_path)
+            return r
+        },
+    }
+    let thresh_pct: f64 = opts.threshold * 100.0f64
+    let cmp_res: Result<(launcher.DiffResult, Vec<u8>), launcher.LauncherError> = try {
+        .Ok(launcher.compare_pngs(shot.body.view_of(), golden_bytes.view_of(), thresh_pct, true)?)
+    } catch {
+        e => .Err(e),
+    }
+    match move cmp_res {
+        .Ok((diff, diff_png)) => {
+            let diff_out: Option<str> = .None
+            if !diff.passed && diff_png.len() > 0u64 {
+                let ddir: str = pjoin(pjoin(std.sys.temp_dir(), "opencode"), "marrow-e2e-diffs")
+                let _mkd: bool = fs_mkdir_all(ddir)
+                let dp: str = pjoin(ddir, "${plan.version}-${keyframe}-diff.png")
+                if fs_write_bytes(dp, diff_png.view_of()) {
+                    diff_out = .Some(move dp)
+                }
+            }
+            let st_name: str = if diff.passed { "pass" } else { "fail" }
+            let det: str = "MAE=${fmt_f64_n(diff.mae_pct, 4u8)}% RMSE=${fmt_f64_n(diff.rmse, 3u8)} max=${diff.max_delta}"
+            let r: McDriverRow = md_row(plan.version, scenario, st_name, e2e_elapsed_ms(t0, std.sys.Clock.now()), det)
+            r.fps = fps
+            r.traps = traps
+            r.mae_pct = .Some(eb_round_f64(diff.mae_pct, 4u8))
+            r.diff_path = move diff_out
+            r
+        },
+        .Err(err) => {
+            let r: McDriverRow = md_row(plan.version, scenario, "fail", e2e_elapsed_ms(t0, std.sys.Clock.now()), "PNG diff failed: ${format_launcher_err(err)}")
+            r.fps = fps
+            r.traps = traps
+            r
+        },
+    }
+}
+
+priv fn md_version_id(ver: str) -> u64 {
+    if ver == "1.7.10" {
+        10710u64
+    } else if ver == "1.21.1" {
+        12101u64
+    } else {
+        260102u64
+    }
+}
+
+priv fn md_read_num_any(raw_json: str, keys: [str]) -> Option<f64> {
+    let i: u64 = 0u64
+    while i < keys.len() {
+        if eb_json_field_f64(raw_json, keys[i]) is .Some(v) {
+            return .Some(v)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn md_send_quit_quiet(ctrl: ControlInfo) needs { sys.SysC } {
+    let _q: Result<HttpResp, str> = md_http(ctrl, "POST", "/act", "{\"type\":\"quit\"}", MC_DRIVER_HTTP_TEXT_MAX, 5000u32)
+}
+
+priv fn md_run_builtin_smoke(
+    plan: McDriverLaunchSpec,
+    repo_root: str,
+    opts: McDriverOptions,
+) -> Vec<McDriverRow> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, sys.SysC } {
+    let rows: Vec<McDriverRow> = Vec.new<McDriverRow>()
+    let stdout_log: str = pjoin(plan.game_dir, "stdout.log")
+    let stderr_log: str = pjoin(plan.game_dir, "stderr.log")
+    let self_pid: u64 = std.sys.Process.pid().to_u64()
+    let t_launch: u64 = std.sys.Clock.now()
+
+    let child: std.sys.PipeChild = match md_spawn_minecraft(plan, stdout_log, stderr_log) {
+        .Ok(c) => move c,
+        .Err(msg) => {
+            rows.push(md_row(plan.version, "live_e2e", "fail", 0u64, msg))
+            return rows
+        },
+    }
+    let cpid: u64 = child.pid().to_u64()
+    let ctrl: ControlInfo = match md_wait_for_control(cpid, plan.game_dir, opts.timeout_sec) {
+        .Ok(c) => move c,
+        .Err(msg) => {
+            let (rc_opt, _ems) = md_wait_or_kill_child(move child, self_pid, 1000u64)
+            let code_txt: str = match rc_opt { .Some(c) => " (exit=${c})", .None => " (killed)" }
+            rows.push(md_row(plan.version, "live_e2e", "fail", e2e_elapsed_ms(t_launch, std.sys.Clock.now()), "${msg}${code_txt}"))
+            return rows
+        },
+    }
+
+    let boot_ms: Option<f64> = .None
+    let fps: Option<f64> = .None
+    let traps: Option<u64> = .None
+    let abort_err: Option<str> = .None
+
+    // 1. GET /state
+    let ts0: u64 = std.sys.Clock.now()
+    match md_http(ctrl, "GET", "/state", "", MC_DRIVER_HTTP_TEXT_MAX, 15000u32) {
+        .Ok(resp) => {
+            let body: str = slice_to_str_lossy(resp.body.view_of())
+            if resp.status != 200u32 {
+                abort_err = .Some("GET /state -> ${resp.status}")
+            } else {
+                let ver_ok: bool = match eb_json_field_str(body, "mc_version") {
+                    .Some(s) => s == plan.version || s.contains(plan.version),
+                    .None => match eb_json_field_u64(body, "mc_version_id") {
+                        .Some(id) => id == md_version_id(plan.version),
+                        .None => false,
+                    },
+                }
+                let tc: u64 = eb_json_field_u64(body, "trap_count") ?? (eb_json_field_u64(body, "traps") ?? 0u64)
+                let boot_us: u64 = eb_json_field_u64(body, "boot_us") ?? 0u64
+                traps = .Some(tc)
+                boot_ms = if boot_us > 0u64 {
+                    .Some(eb_round_f64(boot_us.to_f64() / 1000.0f64, 2u8))
+                } else {
+                    .Some(e2e_elapsed_ms(t_launch, std.sys.Clock.now()).to_f64())
+                }
+                fps = md_read_num_any(body, ["fps", "fps_ewma"])
+                let ok: bool = ver_ok && tc == 0u64 && boot_us > 0u64
+                let r: McDriverRow = md_row(plan.version, "state", if ok { "pass" } else { "fail" }, e2e_elapsed_ms(ts0, std.sys.Clock.now()), "port=${ctrl.port} boot_us=${boot_us} traps=${tc}")
+                r.boot_ms = boot_ms
+                r.fps = fps
+                r.traps = traps
+                rows.push(move r)
+            }
+        },
+        .Err(msg) => { abort_err = .Some(move msg) },
+    }
+
+    // 2. Wait for splash_done
+    if abort_err is .None {
+        let tw0: u64 = std.sys.Clock.now()
+        match md_wait_for_splash(cpid, ctrl, stdout_log, opts.timeout_sec) {
+            .Ok(info) => {
+                std.sys.Clock.sleep(std.time.millis(1500i64))
+                let _w5: Result<HttpResp, str> = md_http(ctrl, "POST", "/wait", "{\"frames\":5}", MC_DRIVER_HTTP_TEXT_MAX, 15000u32)
+                let r: McDriverRow = md_row(plan.version, "splash_done", "pass", e2e_elapsed_ms(tw0, std.sys.Clock.now()), info)
+                r.traps = traps
+                rows.push(move r)
+            },
+            .Err(msg) => { abort_err = .Some(move msg) },
+        }
+    }
+
+    // 3. GET /tree
+    if abort_err is .None {
+        let tt0: u64 = std.sys.Clock.now()
+        match md_http(ctrl, "GET", "/tree", "", MC_DRIVER_HTTP_TEXT_MAX, 15000u32) {
+            .Ok(resp) => {
+                let body: str = slice_to_str_lossy(resp.body.view_of())
+                let ok: bool = resp.status == 200u32 && eb_validate_json_doc(body) is .Ok(_)
+                let r: McDriverRow = md_row(plan.version, "tree", if ok { "pass" } else { "fail" }, e2e_elapsed_ms(tt0, std.sys.Clock.now()), if ok { "valid JSON (${resp.body.len()} B)" } else { "HTTP ${resp.status}" })
+                r.traps = traps
+                rows.push(move r)
+            },
+            .Err(msg) => { abort_err = .Some(move msg) },
+        }
+    }
+
+    // 4. Refresh post-splash telemetry & capture title.png
+    if abort_err is .None {
+        if md_http(ctrl, "GET", "/state", "", MC_DRIVER_HTTP_TEXT_MAX, 10000u32) is .Ok(sr) {
+            if sr.status == 200u32 {
+                let sb: str = slice_to_str_lossy(sr.body.view_of())
+                if md_read_num_any(sb, ["fps", "fps_ewma"]) is .Some(v) { fps = .Some(v) }
+                if eb_json_field_u64(sb, "trap_count") is .Some(t) { traps = .Some(t) }
+            }
+        }
+        if md_http(ctrl, "GET", "/bench", "", MC_DRIVER_HTTP_TEXT_MAX, 10000u32) is .Ok(br) {
+            if br.status == 200u32 {
+                let bb: str = slice_to_str_lossy(br.body.view_of())
+                if md_read_num_any(bb, ["fps", "fps_ewma", "avg_fps"]) is .Some(v) { fps = .Some(v) }
+            }
+        }
+        rows.push(md_capture_keyframe(plan, repo_root, "title", ctrl, opts, fps, traps))
+
+        // 5. KeyB drawer tap and drawer.png capture
+        let tk0: u64 = std.sys.Clock.now()
+        match md_http(ctrl, "POST", "/act", "{\"type\":\"key\",\"key\":\"KeyB\",\"action\":\"tap\"}", MC_DRIVER_HTTP_TEXT_MAX, 10000u32) {
+            .Ok(act) => {
+                if act.status != 200u32 {
+                    rows.push(md_row(plan.version, "drawer_key_b", "fail", e2e_elapsed_ms(tk0, std.sys.Clock.now()), "POST /act -> ${act.status}"))
+                } else {
+                    let has_drawer: bool = false
+                    let dl: u64 = std.sys.Clock.now() + 4_000_000_000u64
+                    while std.sys.Clock.now() < dl {
+                        let _w2: Result<HttpResp, str> = md_http(ctrl, "POST", "/wait", "{\"frames\":2}", MC_DRIVER_HTTP_TEXT_MAX, 5000u32)
+                        if md_http(ctrl, "GET", "/tree", "", MC_DRIVER_HTTP_TEXT_MAX, 5000u32) is .Ok(tr) {
+                            if tr.status == 200u32 {
+                                let low: str = ascii_lower_str(slice_to_str_lossy(tr.body.view_of()))
+                                if low.contains("drawer") || low.contains("marrow") || low.contains("packs") || low.contains("knobs") {
+                                    has_drawer = true
+                                    break
+                                }
+                            }
+                        }
+                        std.sys.Clock.sleep(std.time.millis(50i64))
+                    }
+                    if has_drawer {
+                        let _w3: Result<HttpResp, str> = md_http(ctrl, "POST", "/wait", "{\"frames\":3}", MC_DRIVER_HTTP_TEXT_MAX, 5000u32)
+                    }
+                    rows.push(md_row(plan.version, "drawer_key_b", if has_drawer { "pass" } else { "fail" }, e2e_elapsed_ms(tk0, std.sys.Clock.now()), if has_drawer { "drawer UI nodes visible in /tree" } else { "no drawer UI node found after KeyB tap" }))
+                }
+            },
+            .Err(msg) => {
+                rows.push(md_row(plan.version, "drawer_key_b", "fail", e2e_elapsed_ms(tk0, std.sys.Clock.now()), msg))
+            },
+        }
+        rows.push(md_capture_keyframe(plan, repo_root, "drawer", ctrl, opts, fps, traps))
+    }
+
+    // 6. Send quit and verify process_exit == 0 within MC_DRIVER_QUIT_WAIT_MS.
+    let tq0: u64 = std.sys.Clock.now()
+    md_send_quit_quiet(ctrl)
+    let (exit_opt, exit_ms) = md_wait_or_kill_child(move child, self_pid, MC_DRIVER_QUIT_WAIT_MS)
+    match abort_err {
+        .Some(msg) => {
+            rows.push(md_row(plan.version, "live_e2e", "fail", e2e_elapsed_ms(t_launch, std.sys.Clock.now()), "${msg} (logs: ${stdout_log}, ${stderr_log})"))
+        },
+        .None => match exit_opt {
+            .Some(code) => {
+                rows.push(md_row(plan.version, "quit", if code == 0i64 { "pass" } else { "fail" }, e2e_elapsed_ms(tq0, std.sys.Clock.now()), "exit_code=${code} (${exit_ms} ms)"))
+            },
+            .None => {
+                rows.push(md_row(plan.version, "quit", "fail", e2e_elapsed_ms(tq0, std.sys.Clock.now()), "did not exit within 10s after quit; killed process tree"))
+            },
+        },
+    }
+    rows
+}
+
+priv fn md_exec_step_list(
+    sc: E2eScenario,
+    steps: [E2eStep],
+    ctrl: ControlInfo,
+    out_dir: str,
+    timeout_ms: u64,
+    mut st: E2eRunState,
+    mut idx: u64,
+    mut passed: u64,
+    mut failed: u64,
+    mut first_err: str,
+) needs { std.sys.Fs, std.sys.Clock, sys.SysC } {
+    let i: u64 = 0u64
+    while i < steps.len() {
+        let r: E2eStepResult = e2e_exec_one_step(sc, steps[i], idx, ctrl, out_dir, timeout_ms, mut st)
+        if r.ok {
+            passed += 1u64
+        } else {
+            failed += 1u64
+            if first_err.len() == 0u64 {
+                first_err = "${r.label}: ${r.detail}"
+            }
+        }
+        idx += 1u64
+        i += 1u64
+    }
+}
+
+priv fn md_run_scenario_live(
+    plan: McDriverLaunchSpec,
+    opts: McDriverOptions,
+    sc: E2eScenario,
+    extra: McDriverScenarioExtra,
+) -> Vec<McDriverRow> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, sys.SysC } {
+    let rows: Vec<McDriverRow> = Vec.new<McDriverRow>()
+    let t0: u64 = std.sys.Clock.now()
+    let self_pid: u64 = std.sys.Process.pid().to_u64()
+    let timeout_ms: u64 = opts.timeout_sec.to_u64() * 1000u64
+    let out_dir: str = if opts.out_dir.len() > 0u64 { opts.out_dir.clone() } else { pjoin(plan.game_dir, "captures") }
+    let needs_relaunch: bool = extra.relaunch.has_relaunch || extra.reload_steps.len() > 0u64
+    let has_proc_exit: bool = false
+    let pai: u64 = 0u64
+    while pai < sc.assertions.len() {
+        if sc.assertions[pai].kind is .ProcessExit {
+            has_proc_exit = true
+            break
+        }
+        pai += 1u64
+    }
+    let use_simple: bool = extra.preamble.len() == 0u64 && !needs_relaunch && !has_proc_exit
+
+    let child1: std.sys.PipeChild = match md_spawn_minecraft(plan, pjoin(plan.game_dir, "stdout.log"), pjoin(plan.game_dir, "stderr.log")) {
+        .Ok(c) => move c,
+        .Err(msg) => {
+            rows.push(md_row(plan.version, sc.id, "fail", 0u64, msg))
+            return rows
+        },
+    }
+    let ctrl1: ControlInfo = match md_wait_for_control(child1.pid().to_u64(), plan.game_dir, opts.timeout_sec) {
+        .Ok(c) => move c,
+        .Err(msg) => {
+            let (rc_opt, _e) = md_wait_or_kill_child(move child1, self_pid, 1000u64)
+            let suf: str = match rc_opt { .Some(c) => " (exit=${c})", .None => " (killed)" }
+            rows.push(md_row(plan.version, sc.id, "fail", e2e_elapsed_ms(t0, std.sys.Clock.now()), "${msg}${suf}"))
+            return rows
+        },
+    }
+
+    if use_simple {
+        let rep: E2eScenarioReport = run_e2e_scenario_with_gamedir(sc, opts.scenario_path, ctrl1, plan.game_dir, out_dir, timeout_ms)
+        md_send_quit_quiet(ctrl1)
+        let (exit_opt, exit_ms) = md_wait_or_kill_child(move child1, self_pid, MC_DRIVER_QUIT_WAIT_MS)
+        let exit_ok: bool = exit_opt == .Some(0i64)
+        let ok: bool = rep.failed == 0u64 && exit_ok
+        let exit_desc: str = match exit_opt {
+            .Some(c) => "exit=${c} (${exit_ms} ms)",
+            .None => "killed after timeout",
+        }
+        rows.push(md_row(plan.version, sc.id, if ok { "pass" } else { "fail" }, e2e_elapsed_ms(t0, std.sys.Clock.now()), "${rep.passed}/${rep.total_steps} passed, ${rep.failed} failed, ${exit_desc}"))
+        return rows
+    }
+
+    let st: E2eRunState = e2e_new_run_state(plan.game_dir)
+    let idx: u64 = 0u64
+    let passed: u64 = 0u64
+    let failed: u64 = 0u64
+    let first_err: str = ""
+
+    md_exec_step_list(sc, extra.preamble.view_of(), ctrl1, out_dir, timeout_ms, mut st, mut idx, mut passed, mut failed, mut first_err)
+    md_exec_step_list(sc, sc.steps.view_of(), ctrl1, out_dir, timeout_ms, mut st, mut idx, mut passed, mut failed, mut first_err)
+
+    if !st.quit_sent {
+        md_send_quit_quiet(ctrl1)
+        st.quit_sent = true
+    }
+    let (exit1, exit1_ms) = md_wait_or_kill_child(move child1, self_pid, MC_DRIVER_QUIT_WAIT_MS)
+    st.quit_exit_code = exit1
+    st.quit_exit_ms = .Some(exit1_ms)
+    if exit1 != .Some(0i64) {
+        failed += 1u64
+        if first_err.len() == 0u64 {
+            first_err = match exit1 {
+                .Some(c) => "launch_1 exited with code ${c}",
+                .None => "launch_1 did not exit cleanly; killed process tree",
+            }
+        }
+    }
+
+    if needs_relaunch && exit1 == .Some(0i64) {
+        let mi: u64 = 0u64
+        while mi < extra.relaunch.expected_msav_files.len() {
+            let rel_msav: str = extra.relaunch.expected_msav_files[mi].clone()
+            match eval_e2e_msav_exists(plan.game_dir, rel_msav, true) {
+                .Ok(_) => { passed += 1u64 },
+                .Err(msg) => {
+                    failed += 1u64
+                    if first_err.len() == 0u64 { first_err = move msg }
+                },
+            }
+            mi += 1u64
+        }
+
+        st.quit_sent = false
+        let child2_res: Result<std.sys.PipeChild, str> = md_spawn_minecraft(plan, pjoin(plan.game_dir, "stdout_relaunch.log"), pjoin(plan.game_dir, "stderr_relaunch.log"))
+        match move child2_res {
+            .Ok(child2) => {
+                match md_wait_for_control(child2.pid().to_u64(), plan.game_dir, opts.timeout_sec) {
+                    .Ok(ctrl2) => {
+                        md_exec_step_list(sc, extra.reload_steps.view_of(), ctrl2, out_dir, timeout_ms, mut st, mut idx, mut passed, mut failed, mut first_err)
+                        if !st.quit_sent {
+                            md_send_quit_quiet(ctrl2)
+                            st.quit_sent = true
+                        }
+                        let (exit2, exit2_ms) = md_wait_or_kill_child(move child2, self_pid, MC_DRIVER_QUIT_WAIT_MS)
+                        st.quit_exit_code = exit2
+                        st.quit_exit_ms = .Some(exit2_ms)
+                        if exit2 != .Some(0i64) {
+                            failed += 1u64
+                            if first_err.len() == 0u64 {
+                                first_err = match exit2 {
+                                    .Some(c) => "launch_2 exited with code ${c}",
+                                    .None => "launch_2 did not exit cleanly; killed process tree",
+                                }
+                            }
+                        }
+                        md_exec_step_list(sc, sc.assertions.view_of(), ctrl2, out_dir, timeout_ms, mut st, mut idx, mut passed, mut failed, mut first_err)
+                    },
+                    .Err(msg) => {
+                        let _w2: (Option<i64>, u64) = md_wait_or_kill_child(move child2, self_pid, 1000u64)
+                        failed += 1u64
+                        if first_err.len() == 0u64 { first_err = "relaunch: ${msg}" }
+                    },
+                }
+            },
+            .Err(msg) => {
+                failed += 1u64
+                if first_err.len() == 0u64 { first_err = "relaunch: ${msg}" }
+            },
+        }
+    } else {
+        md_exec_step_list(sc, sc.assertions.view_of(), ctrl1, out_dir, timeout_ms, mut st, mut idx, mut passed, mut failed, mut first_err)
+    }
+
+    let detail: str = if failed == 0u64 {
+        "${passed}/${passed} checks passed (relaunch=${needs_relaunch})"
+    } else {
+        "${passed} passed, ${failed} failed: ${first_err}"
+    }
+    rows.push(md_row(plan.version, sc.id, if failed == 0u64 { "pass" } else { "fail" }, e2e_elapsed_ms(t0, std.sys.Clock.now()), detail))
+    rows
+}
+
+priv fn md_run_single_version(
+    version: str,
+    opts: McDriverOptions,
+    repo_root: str,
+    sc_opt: Option<(E2eScenario, McDriverScenarioExtra)>,
+    mut plans_out: Vec<McDriverLaunchSpec>,
+) -> Result<Vec<McDriverRow>, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, sys.SysC } {
+    let pid: u64 = std.sys.Process.pid().to_u64()
+    let salt: u64 = std.sys.Clock.now()
+    let temp_base: str = pjoin(std.sys.temp_dir(), "opencode")
+    let game_dir: str = pjoin(temp_base, "marrow-e2e-${version}-${pid}-${salt}")
+
+    let world_name: str = ""
+    let world_preset: str = ""
+    match sc_opt {
+        .Some((_, ref_ex)) => {
+            world_name = ref_ex.world_name.clone()
+            world_preset = ref_ex.world_preset.clone()
+        },
+        .None => (),
+    }
+    if world_name.len() == 0u64 && opts.world_dir.len() > 0u64 {
+        world_name = pbase(opts.world_dir)
+    }
+
+    let plan: McDriverLaunchSpec = mc_driver_resolve_launch_plan(opts, McDriverLaunchTarget {
+        version: version.clone()
+        repo_root: repo_root.clone()
+        game_dir: game_dir.clone()
+        world_name: world_name.clone()
+    })?
+    let planned_phases: Vec<McDriverPhase> = match sc_opt {
+        .Some((sc_ref, ex_ref)) => mc_driver_plan_phases(
+            ex_ref.preamble.len(),
+            sc_ref.steps.len(),
+            ex_ref.relaunch,
+            ex_ref.reload_steps.len(),
+            sc_ref.assertions.len(),
+        ),
+        .None => mc_driver_plan_phases(0u64, 0u64, mc_driver_empty_relaunch(), 0u64, 0u64),
+    }
+    let phase_names: Vec<str> = Vec.with_capacity<str>(planned_phases.len())
+    let pni: u64 = 0u64
+    while pni < planned_phases.len() {
+        phase_names.push(planned_phases[pni].name.clone())
+        pni += 1u64
+    }
+    plan.phases = move phase_names
+    if opts.dry_run {
+        let ready: bool = plan.java_found
+            && plan.missing_jars.len() == 0u64
+            && fs_exists(plan.agent_jar)
+            && fs_exists(plan.meta_path)
+        let det: str = "ready=${ready}, cp=${plan.classpath.len()}, native_jars=${plan.native_jars.len()}, missing_jars=${plan.missing_jars.len()}, lwjgl=${plan.lwjgl_version}, agent=${pbase(plan.agent_jar)}, bridge=${pbase(plan.bridge_jar)}, audio=${plan.audio_mode}, phases=${plan.phases.len()}, warnings=${plan.warnings.len()}"
+        plans_out.push(move plan)
+        return .Ok([md_row(version, "launch_plan", "dry_run", 0u64, det)])
+    }
+
+    if plan.dll_path.len() == 0u64 || !fs_exists(plan.dll_path) {
+        let st: str = if opts.require_runtime { "fail" } else { "pending_runtime" }
+        return .Ok([md_row(version, "live_e2e", st, 0u64, "marrow runtime library not built yet (build packages/runtime or pass --dll)")])
+    }
+    if !fs_exists(plan.meta_path) {
+        return .Ok([md_row(version, "live_e2e", "fail", 0u64, "PrismLauncher metadata missing: ${plan.meta_path}")])
+    }
+    if !plan.java_found {
+        return .Ok([md_row(version, "live_e2e", "fail", 0u64, "Java executable not found: ${plan.java_exe}")])
+    }
+    if !fs_exists(plan.agent_jar) {
+        return .Ok([md_row(version, "live_e2e", "fail", 0u64, "agent JAR not found: ${plan.agent_jar}")])
+    }
+    if plan.missing_jars.len() > 0u64 {
+        return .Ok([md_row(version, "live_e2e", "fail", 0u64, "missing ${plan.missing_jars.len()} jars (${pbase(plan.missing_jars[0u64])})")])
+    }
+
+    let cleanup_dir: str = game_dir.clone()
+    let keep: bool = opts.keep_gamedir
+    defer {
+        if !keep {
+            fs_remove_tree_quiet(cleanup_dir)
+        }
+    }
+
+    let stage_warnings: Vec<str> = Vec.new<str>()
+    match md_stage_gamedir(plan, opts, world_name, world_preset, mut stage_warnings) {
+        .Ok(()) => (),
+        .Err(msg) => return .Ok([md_row(version, "live_e2e", "fail", 0u64, msg)]),
+    }
+
+    let rows: Vec<McDriverRow> = match sc_opt {
+        .Some((sc, extra)) => md_run_scenario_live(plan, opts, sc, extra),
+        .None => md_run_builtin_smoke(plan, repo_root, opts),
+    }
+    .Ok(move rows)
+}
+
+/// Runs `marrow mc-driver` across all configured versions and returns the collected rows.
+pub fn run_mc_driver(opts: McDriverOptions, repo_root: str) -> Result<(Vec<McDriverRow>, Vec<McDriverLaunchSpec>), str> needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Process,
+    sys.SysC,
+} {
+    let sc_raw_opt: Option<str> = .None
+    if opts.scenario_path.len() > 0u64 {
+        match fs_read_text(opts.scenario_path) {
+            .Some(txt) => {
+                let _parsed: (Vec<E2eScenario>, bool) = parse_e2e_scenarios_json(txt)?
+                sc_raw_opt = .Some(move txt)
+            },
+            .None => return .Err("scenario file not found: ${opts.scenario_path}"),
+        }
+    }
+
+    let all_rows: Vec<McDriverRow> = Vec.new<McDriverRow>()
+    let plans: Vec<McDriverLaunchSpec> = Vec.new<McDriverLaunchSpec>()
+    let vi: u64 = 0u64
+    while vi < opts.mc_versions.len() {
+        let ver: str = opts.mc_versions[vi].clone()
+        let sc_pair: Option<(E2eScenario, McDriverScenarioExtra)> = match sc_raw_opt {
+            .Some(raw) => {
+                let (scs, _is_batch) = parse_e2e_scenarios_json(raw)?
+                if scs.len() == 0u64 {
+                    return .Err("scenario file contains zero scenarios: ${opts.scenario_path}")
+                }
+                let sc0: E2eScenario = try {
+                    scs.swap_remove(0u64)?
+                } catch {
+                    NotFound { .. } => return .Err("scenario file contains zero scenarios: ${opts.scenario_path}"),
+                }
+                let extra: McDriverScenarioExtra = mc_driver_parse_scenario_lifecycle(raw, sc0.golden_path, sc0.max_mae_full, sc0.max_mae_crop)?
+                .Some((move sc0, move extra))
+            },
+            .None => .None,
+        }
+        let vrows: Vec<McDriverRow> = md_run_single_version(ver, opts, repo_root, sc_pair, mut plans)?
+        let ri: u64 = 0u64
+        while ri < vrows.len() {
+            all_rows.push(md_clone_row(vrows[ri]))
+            ri += 1u64
+        }
+        vi += 1u64
+    }
+    .Ok((move all_rows, move plans))
+}
+
+// ---------------------------------------------------------------------------
+// 6. Deterministic JSON formatting and CLI entrypoint
+// ---------------------------------------------------------------------------
+
+/// Encodes one `McDriverRow` as a compact deterministic RFC 8259 JSON object.
+pub fn mc_driver_format_row_json(r: McDriverRow) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("{\"version\":")
+    json_push_str(mut b, r.version)
+    b.push_str(",\"scenario\":")
+    json_push_str(mut b, r.scenario)
+    b.push_str(",\"status\":")
+    json_push_str(mut b, r.status)
+    b.push_str(",\"boot_ms\":")
+    bab_json_push_opt_f64(mut b, r.boot_ms, 2u8)
+    b.push_str(",\"fps\":")
+    bab_json_push_opt_f64(mut b, r.fps, 2u8)
+    b.push_str(",\"traps\":")
+    match r.traps {
+        .Some(t) => b.push_u64(t),
+        .None => b.push_str("null"),
+    }
+    b.push_str(",\"mae_pct\":")
+    bab_json_push_opt_f64(mut b, r.mae_pct, 4u8)
+    b.push_str(",\"diff_path\":")
+    bab_json_push_opt_str(mut b, r.diff_path)
+    b.push_str(",\"elapsed_ms\":")
+    b.push_u64(r.elapsed_ms)
+    b.push_str(",\"detail\":")
+    json_push_str(mut b, r.detail)
+    b.push_byte('}')
+    bytes_to_str_lossy(b)
+}
+
+priv fn md_format_plan_json(p: McDriverLaunchSpec) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("{\"version\":")
+    json_push_str(mut b, p.version)
+    b.push_str(",\"java_exe\":")
+    json_push_str(mut b, p.java_exe)
+    b.push_str(",\"java_found\":")
+    b.push_str(if p.java_found { "true" } else { "false" })
+    b.push_str(",\"agent_jar\":")
+    json_push_str(mut b, p.agent_jar)
+    b.push_str(",\"bridge_jar\":")
+    json_push_str(mut b, p.bridge_jar)
+    b.push_str(",\"prism_root\":")
+    json_push_str(mut b, p.prism_root)
+    b.push_str(",\"meta_path\":")
+    json_push_str(mut b, p.meta_path)
+    b.push_str(",\"lwjgl_version\":")
+    json_push_str(mut b, p.lwjgl_version)
+    b.push_str(",\"main_class\":")
+    json_push_str(mut b, p.main_class)
+    b.push_str(",\"asset_index\":")
+    json_push_str(mut b, p.asset_index)
+    b.push_str(",\"audio_mode\":")
+    json_push_str(mut b, p.audio_mode)
+    b.push_str(",\"classpath_count\":")
+    b.push_u64(p.classpath.len())
+    b.push_str(",\"native_jar_count\":")
+    b.push_u64(p.native_jars.len())
+    b.push_str(",\"missing_jar_count\":")
+    b.push_u64(p.missing_jars.len())
+    b.push_str(",\"jvm_args\":")
+    b.push_str(eb_str_arr_encode(p.jvm_args))
+    b.push_str(",\"phases\":")
+    b.push_str(eb_str_arr_encode(p.phases))
+    b.push_str(",\"warnings\":")
+    b.push_str(eb_str_arr_encode(p.warnings))
+    b.push_byte('}')
+    bytes_to_str_lossy(b)
+}
+
+/// Executes `marrow mc-driver`. Returns `0` on success (including `--help` and `--dry-run`),
+/// `1` on runtime or assertion failure, and `2` on invalid arguments or unsafe paths.
+pub fn cmd_mc_driver(args: [str]) -> i32 needs {
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Process,
+    sys.SysC,
+} {
+    let want_json: bool = false
+    let ai: u64 = 0u64
+    while ai < args.len() {
+        if args[ai] == "--json" {
+            want_json = true
+        }
+        ai += 1u64
+    }
+    let opts: McDriverOptions = match parse_mc_driver_args(args) {
+        .Ok(o) => move o,
+        .Err(msg) => {
+            ba_emit_error(want_json, msg)
+            return 2i32
+        },
+    }
+    if opts.show_help {
+        out_line(MC_DRIVER_USAGE)
+        return 0i32
+    }
+    let repo_root: str = eb_find_workspace_ancestor(".") ?? "."
+    let (rows, plans) = match run_mc_driver(opts, repo_root) {
+        .Ok(pair) => move pair,
+        .Err(msg) => {
+            ba_emit_error(opts.as_json, msg)
+            return 2i32
+        },
+    }
+    let has_fail: bool = false
+    let i: u64 = 0u64
+    while i < rows.len() {
+        if rows[i].status == "fail" || rows[i].status == "refused" {
+            has_fail = true
+        }
+        i += 1u64
+    }
+    if opts.as_json {
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        b.push_str("{\"ok\":")
+        b.push_str(if !has_fail { "true" } else { "false" })
+        b.push_str(",\"dry_run\":")
+        b.push_str(if opts.dry_run { "true" } else { "false" })
+        b.push_str(",\"rows\":[")
+        let ri: u64 = 0u64
+        while ri < rows.len() {
+            if ri > 0u64 { b.push_byte(',') }
+            b.push_str(mc_driver_format_row_json(rows[ri]))
+            ri += 1u64
+        }
+        b.push_str("],\"plans\":[")
+        let pi: u64 = 0u64
+        while pi < plans.len() {
+            if pi > 0u64 { b.push_byte(',') }
+            b.push_str(md_format_plan_json(plans[pi]))
+            pi += 1u64
+        }
+        b.push_str("]}")
+        out_line(bytes_to_str_lossy(b))
+    } else {
+        let ri: u64 = 0u64
+        while ri < rows.len() {
+            let r: McDriverRow = rows[ri]
+            out_line("[mc ${r.version}] ${r.scenario} ${r.status} - ${r.detail}")
+            ri += 1u64
+        }
+    }
+    if has_fail { 1i32 } else { 0i32 }
+}

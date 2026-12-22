@@ -1,0 +1,1417 @@
+namespace cli
+
+// Subcommand: `test-tiers` - pure cross-platform multi-tier test orchestrator.
+//
+// Ports `tests/e2e/run.ts` to Blood with zero JS/Bun dependency:
+//   - Tier 0: `marrow check . --json --strict-wiring`, `marrow docs --verify`,
+//             `marrow prop --json`, and `marrow abi-gen --check --out-java
+//             host/src/main/java/com/marrow/hostcore/HostAbi.java`.
+//   - Tier 1: workspace `blood test` suites (with isolated dependency-closure
+//             fallback on unrelated `[load]` refusals) plus `host/src/build-core.{ps1,sh}`
+//             and `host/probe/build.{ps1,sh}`.
+//   - Tier 2: compile and run `tests/e2e/NativeE2eTest.java`, validate all
+//             scenarios via `marrow e2e --validate --dir tests/e2e/scenarios`,
+//             and run `run_snapshot` self-verification on `tests/e2e/snapshots`.
+//   - Tier 3: live headless Minecraft scenarios via `run_mc_driver` and
+//             snapshot diffing (`--update-snapshots`).
+//
+// Writes a deterministic JSON summary report (default `tests/e2e/report.json`,
+// skipped on `--dry-run`) matching `tests/e2e/run.ts`.
+
+/// Default repository-relative path where `marrow test-tiers` writes its JSON report.
+pub const TEST_TIERS_DEFAULT_REPORT: str = "tests/e2e/report.json"
+
+/// Default property-test case count per suite for Tier 0.
+pub const TEST_TIERS_DEFAULT_CASES: u32 = 100u32
+
+/// Maximum accepted `--cases` value for Tier 0 property tests.
+pub const TEST_TIERS_MAX_CASES: u32 = 1_000_000u32
+
+/// Repository-relative path to the generated Java 8 host-core ABI header checked in Tier 0.
+pub const TEST_TIERS_HOST_ABI_JAVA: str = "host/src/main/java/com/marrow/hostcore/HostAbi.java"
+
+priv const TEST_TIERS_USAGE: str = "usage: marrow test-tiers [--tier <0|1|2|3|all>] [--update-snapshots] [--filter <pat>] [--report <path>] [--versions <list>] [--mc <ver>] [--seed <N|0xHEX>] [--cases <n>] [--threshold <f64>] [--prism <dir>] [--dll <path>] [--marrow-exe <path>] [--clot <path>] [--require-runtime] [--headless|--no-headless] [--keep-gamedir] [--dry-run] [--json] [-h|--help]"
+
+// ---------------------------------------------------------------------------
+// 1. Public data model
+// ---------------------------------------------------------------------------
+
+/// Selected verification tier for `marrow test-tiers`.
+@derive(Copy, Eq)
+pub enum TestTier {
+    /// Static wiring, docs verify, property suites, and HostAbi drift check.
+    Tier0,
+    /// Workspace `blood test` suites plus host core and probe builds.
+    Tier1,
+    /// `NativeE2eTest.java`, E2E scenario validation, and snapshot self-test.
+    Tier2,
+    /// Live headless Minecraft scenarios via `mc-driver` and snapshot diffing.
+    Tier3,
+    /// All four tiers (`0`, `1`, `2`, `3`) in order.
+    All,
+}
+
+/// Parsed CLI options for `marrow test-tiers`.
+pub struct TestTiersOptions {
+    /// Selected verification tier (`0`, `1`, `2`, `3`, or `all`).
+    pub tier: TestTier
+    /// True when Tier 3 should record or update golden PNG snapshots.
+    pub update_snapshots: bool
+    /// Optional case-insensitive substring or `*` glob filter matched against scenario names.
+    pub filter: str
+    /// Destination path for the JSON summary report (default `tests/e2e/report.json`).
+    pub report_path: str
+    /// Target Minecraft versions passed to Tier 3 (default `26.1.2`, `1.21.1`).
+    pub versions: Vec<str>
+    /// Root 64-bit SplitMix64 seed for Tier 0 property suites.
+    pub seed: u64
+    /// Property-test case count per suite for Tier 0.
+    pub cases: u32
+    /// Maximum normalized RGBA MAE threshold in `[0.0, 1.0]`.
+    pub threshold: f64
+    /// Optional explicit PrismLauncher data root override.
+    pub prism_dir: str
+    /// Optional explicit Marrow runtime shared library override.
+    pub dll_path: str
+    /// Optional explicit `marrow` CLI binary path passed to `NativeE2eTest.java`.
+    pub marrow_exe: str
+    /// Optional fused `.clot` pack override.
+    pub clot_path: str
+    /// True when missing runtime library fails instead of reporting `pending_runtime`.
+    pub require_runtime: bool
+    /// True when Tier 3 launches Minecraft headlessly (default `true`).
+    pub headless: bool
+    /// True when temporary directories should be retained after execution.
+    pub keep_gamedir: bool
+    /// True when printing the execution plan without running suites or writing `report.json`.
+    pub dry_run: bool
+    /// True when printing the JSON report to stdout instead of a Markdown table.
+    pub as_json: bool
+    /// True when `-h` or `--help` was requested.
+    pub show_help: bool
+}
+
+/// Aggregated row counts emitted under `summary` in `tests/e2e/report.json`.
+@derive(Eq)
+pub struct TestTiersSummary {
+    /// Total number of recorded rows.
+    pub total: u64
+    /// Rows with `status == "pass"`.
+    pub pass: u64
+    /// Rows with `status == "fail"`.
+    pub fail: u64
+    /// Rows with `status == "refused"`.
+    pub refused: u64
+    /// Rows with `status == "pending_runtime"`.
+    pub pending_runtime: u64
+    /// Rows with `status == "pending_cli"`.
+    pub pending_cli: u64
+    /// Rows with `status == "pending_baseline"`.
+    pub pending_baseline: u64
+    /// Rows with `status == "pending_standalone_1_7_10"`.
+    pub pending_standalone_1_7_10: u64
+    /// Rows with `status == "dry_run"`.
+    pub dry_run: u64
+    /// Rows with `status == "skipped"`.
+    pub skipped: u64
+}
+
+/// Resolved artifact paths included under `artifacts` in `tests/e2e/report.json`.
+pub struct TestTiersArtifacts {
+    /// Resolved Marrow runtime library path (empty encodes as JSON `null`).
+    pub marrow_dll: str
+    /// Resolved `marrow` CLI binary path (empty encodes as JSON `null`).
+    pub marrow_exe: str
+    /// Resolved `marrow-agent-core.jar` path when present on disk.
+    pub agent_jar: str
+    /// Resolved `marrow-bridge-core.jar` path when present on disk.
+    pub bridge_jar: str
+    /// Optional fused `.clot` path (empty encodes as JSON `null`).
+    pub clot: str
+    /// Resolved JDK 25 executable path (empty encodes as JSON `null`).
+    pub java: str
+}
+
+/// Parsed counters from a `blood test` summary line.
+@derive(Copy, Eq)
+pub struct BloodTestCounts {
+    /// Total picked tests.
+    pub picked: u64
+    /// Total executed tests.
+    pub executed: u64
+    /// Total passing tests.
+    pub passed: u64
+    /// Total failing tests.
+    pub failed: u64
+    /// Total skipped tests.
+    pub skipped: u64
+    /// Total refused tests.
+    pub refused: u64
+}
+
+priv struct TtPkgMeta {
+    priv rel: str
+    priv name: str
+    priv deps: Vec<str>
+    priv has_tests: bool
+}
+
+/// Capturing `std.sys.Stdio` layer used when invoking CLI subcommands in-process.
+priv layer TtCaptureStdio(buf: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>>): std.sys.Stdio {
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex(buf) { mut b =>
+            let i: u64 = 0u64
+            while i < bytes.len() {
+                b.push_byte(bytes[i])
+                i += 1u64
+            }
+        }
+    }
+    fn write_err_bytes(_bytes: [u8]) fails { std.sys.IoError } { () }
+    fn eprintln(_s: str) { () }
+    fn is_tty(_fd: i32) -> bool { false }
+}
+
+priv fn tt_take_buf(buf: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>>) -> str {
+    std.sync.Shared.with_mutex(buf) { mut b =>
+        let s: str = bytes_to_str_lossy(b)
+        b.clear()
+        s
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Pure helpers (tier parsing, filtering, summary, blood test output)
+// ---------------------------------------------------------------------------
+
+/// Parses `--tier` values (`"0"`, `"1"`, `"2"`, `"3"`, or `"all"`).
+pub fn parse_test_tier(raw: str) -> Result<TestTier, str> {
+    let t: str = ascii_lower_str(raw.trim())
+    if t == "0" {
+        .Ok(.Tier0)
+    } else if t == "1" {
+        .Ok(.Tier1)
+    } else if t == "2" {
+        .Ok(.Tier2)
+    } else if t == "3" {
+        .Ok(.Tier3)
+    } else if t == "all" {
+        .Ok(.All)
+    } else {
+        .Err("unknown tier '${raw}' (expected 0, 1, 2, 3, or all)")
+    }
+}
+
+/// Returns the canonical lowercase label for `tier` (`"0"`, `"1"`, `"2"`, `"3"`, or `"all"`).
+pub fn test_tier_name(tier: TestTier) -> str {
+    match tier {
+        .Tier0 => "0",
+        .Tier1 => "1",
+        .Tier2 => "2",
+        .Tier3 => "3",
+        .All => "all",
+    }
+}
+
+/// Returns `true` when `sel` includes numeric tier `tier_num` (`0..=3`).
+pub fn test_tier_includes(sel: TestTier, tier_num: u8) -> bool {
+    match sel {
+        .All => tier_num <= 3u8,
+        .Tier0 => tier_num == 0u8,
+        .Tier1 => tier_num == 1u8,
+        .Tier2 => tier_num == 2u8,
+        .Tier3 => tier_num == 3u8,
+    }
+}
+
+/// Returns default `TestTiersOptions` matching `tests/e2e/run.ts` defaults.
+pub fn test_tiers_default_options() -> TestTiersOptions {
+    TestTiersOptions {
+        tier: .All
+        update_snapshots: false
+        filter: ""
+        report_path: TEST_TIERS_DEFAULT_REPORT
+        versions: ["26.1.2", "1.21.1"]
+        seed: prim.CANONICAL_SEED
+        cases: TEST_TIERS_DEFAULT_CASES
+        threshold: DEFAULT_DIFF_THRESHOLD
+        prism_dir: ""
+        dll_path: ""
+        marrow_exe: ""
+        clot_path: ""
+        require_runtime: false
+        headless: true
+        keep_gamedir: false
+        dry_run: false
+        as_json: false
+        show_help: false
+    }
+}
+
+/// Parses and validates CLI arguments for `marrow test-tiers`.
+/// Accepts an optional leading `"test-tiers"` token and rejects unknown flags,
+/// missing values, traversal paths, unknown tiers, and out-of-range numbers.
+pub fn parse_test_tiers_args(args: [str]) -> Result<TestTiersOptions, str> {
+    let opts: TestTiersOptions = test_tiers_default_options()
+    let i: u64 = 0u64
+    if args.len() > 0u64 && args[0u64] == "test-tiers" {
+        i = 1u64
+    }
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "-h" || a == "--help" {
+            opts.show_help = true
+            return .Ok(move opts)
+        } else if a == "--tier" {
+            let v: str = bab_next_arg(args, mut i, a)?
+            opts.tier = parse_test_tier(v)?
+        } else if a == "--update-snapshots" {
+            opts.update_snapshots = true
+        } else if a == "--filter" {
+            let v: str = bab_next_arg(args, mut i, a)?
+            if v.trim().len() == 0u64 || bab_contains_nul(v) {
+                return .Err("invalid empty or NUL-containing --filter value")
+            }
+            opts.filter = v.trim().clone()
+        } else if a == "--report" {
+            let v: str = bab_next_arg(args, mut i, a)?
+            if !is_safe_cli_file_path(v) || !is_safe_launch_path(v) {
+                return .Err("unsafe or invalid --report path: '${v}'")
+            }
+            opts.report_path = move v
+        } else if a == "--versions" || a == "--mc" {
+            let v: str = bab_next_arg(args, mut i, a)?
+            opts.versions = mc_driver_parse_versions(v)?
+        } else if a == "--seed" {
+            let v: str = bab_next_arg(args, mut i, a)?
+            match parse_prop_seed(v) {
+                .Some(s) => { opts.seed = s },
+                .None => return .Err("invalid --seed value: '${v}'"),
+            }
+        } else if a == "--cases" {
+            let v: str = bab_next_arg(args, mut i, a)?
+            let parsed: u32 = match parse_u32_dec_opt(v.trim()) {
+                .Some(n) => n,
+                .None => return .Err("invalid --cases value: '${v}'"),
+            }
+            if parsed < 1u32 || parsed > TEST_TIERS_MAX_CASES {
+                return .Err("--cases must be between 1 and ${TEST_TIERS_MAX_CASES}, got ${parsed}")
+            }
+            opts.cases = parsed
+        } else if a == "--threshold" {
+            let v: str = bab_next_arg(args, mut i, a)?
+            let parsed: f64 = match parse_f64_opt(v.trim()) {
+                .Some(n) => n,
+                .None => return .Err("invalid --threshold value: '${v}'"),
+            }
+            if !(parsed >= 0.0f64 && parsed <= 1.0f64) {
+                return .Err("--threshold must be in [0.0, 1.0], got ${v}")
+            }
+            opts.threshold = parsed
+        } else if a == "--prism" {
+            let v: str = bab_next_arg(args, mut i, a)?
+            if !is_safe_cli_dir_path(v) || !is_safe_launch_path(v) {
+                return .Err("unsafe or invalid --prism path: '${v}'")
+            }
+            opts.prism_dir = move v
+        } else if a == "--dll" || a == "--marrow-dll" {
+            let v: str = bab_next_arg(args, mut i, a)?
+            if !is_safe_cli_file_path(v) || !is_safe_launch_path(v) {
+                return .Err("unsafe or invalid ${a} path: '${v}'")
+            }
+            opts.dll_path = move v
+        } else if a == "--marrow-exe" {
+            let v: str = bab_next_arg(args, mut i, a)?
+            if !is_safe_cli_file_path(v) || !is_safe_launch_path(v) {
+                return .Err("unsafe or invalid --marrow-exe path: '${v}'")
+            }
+            opts.marrow_exe = move v
+        } else if a == "--clot" {
+            let v: str = bab_next_arg(args, mut i, a)?
+            if !is_safe_cli_file_path(v) || !is_safe_launch_path(v) {
+                return .Err("unsafe or invalid --clot path: '${v}'")
+            }
+            opts.clot_path = move v
+        } else if a == "--require-runtime" {
+            opts.require_runtime = true
+        } else if a == "--headless" {
+            opts.headless = true
+        } else if a == "--no-headless" {
+            opts.headless = false
+        } else if a == "--keep-gamedir" || a == "--keep-temp" {
+            opts.keep_gamedir = true
+        } else if a == "--dry-run" {
+            opts.dry_run = true
+        } else if a == "--json" {
+            opts.as_json = true
+        } else {
+            return .Err("unknown argument '${a}' (run `marrow test-tiers --help`)")
+        }
+        i += 1u64
+    }
+    .Ok(move opts)
+}
+
+/// Returns `true` when `name` matches `pattern` (empty matches everything; otherwise
+/// case-insensitive substring match, or `*`-separated wildcard sequence when `*` appears).
+pub fn test_tiers_matches_filter(name: str, pattern: str) -> bool {
+    if pattern.len() == 0u64 {
+        return true
+    }
+    let low_name: str = ascii_lower_str(name)
+    let low_pat: str = ascii_lower_str(pattern)
+    if !low_pat.contains("*") {
+        return low_name.contains(low_pat)
+    }
+    let parts: Vec<str> = bab_split_byte(low_pat, '*')
+    let pos: u64 = 0u64
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let seg: str = parts[i].clone()
+        if seg.len() > 0u64 {
+            match bab_find_substr(low_name, seg, pos) {
+                .Some(at) => {
+                    if i == 0u64 && at != 0u64 {
+                        return false
+                    }
+                    pos = at + seg.len()
+                },
+                .None => return false,
+            }
+        }
+        i += 1u64
+    }
+    if low_pat.byte(low_pat.len() - 1u64) != '*' {
+        let last: str = parts[parts.len() - 1u64].clone()
+        if !low_name.ends_with(last) {
+            return false
+        }
+    }
+    true
+}
+
+/// Aggregates row status counts into a `TestTiersSummary`.
+pub fn test_tiers_summarize(rows: [McDriverRow]) -> TestTiersSummary {
+    let s: TestTiersSummary = TestTiersSummary {
+        total: rows.len()
+        pass: 0u64
+        fail: 0u64
+        refused: 0u64
+        pending_runtime: 0u64
+        pending_cli: 0u64
+        pending_baseline: 0u64
+        pending_standalone_1_7_10: 0u64
+        dry_run: 0u64
+        skipped: 0u64
+    }
+    let i: u64 = 0u64
+    while i < rows.len() {
+        let st: str = rows[i].status.clone()
+        if st == "pass" { s.pass += 1u64 }
+        else if st == "fail" { s.fail += 1u64 }
+        else if st == "refused" { s.refused += 1u64 }
+        else if st == "pending_runtime" { s.pending_runtime += 1u64 }
+        else if st == "pending_cli" { s.pending_cli += 1u64 }
+        else if st == "pending_baseline" { s.pending_baseline += 1u64 }
+        else if st == "pending_standalone_1_7_10" { s.pending_standalone_1_7_10 += 1u64 }
+        else if st == "dry_run" { s.dry_run += 1u64 }
+        else if st == "skipped" { s.skipped += 1u64 }
+        i += 1u64
+    }
+    s
+}
+
+priv fn tt_read_kv_u64(text: str, prefix: str, start: u64) -> Option<(u64, u64)> {
+    let at: u64 = match bab_find_substr(text, prefix, start) {
+        .Some(p) => p + prefix.len(),
+        .None => return .None,
+    }
+    let end: u64 = at
+    while end < text.len() && text.byte(end) >= '0' && text.byte(end) <= '9' {
+        end += 1u64
+    }
+    if end == at {
+        return .None
+    }
+    let val: u64 = match parse_u64_dec_opt(text[at..end]) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    .Some((val, end))
+}
+
+/// Parses `picked=N executed=N passed=N failed=N skipped=N refused=N` from `blood test` output.
+pub fn parse_blood_test_counts(output: str) -> Option<BloodTestCounts> {
+    let (picked, p1) = match tt_read_kv_u64(output, "picked=", 0u64) { .Some(v) => v, .None => return .None }
+    let (executed, p2) = match tt_read_kv_u64(output, "executed=", p1) { .Some(v) => v, .None => return .None }
+    let (passed, p3) = match tt_read_kv_u64(output, "passed=", p2) { .Some(v) => v, .None => return .None }
+    let (failed, p4) = match tt_read_kv_u64(output, "failed=", p3) { .Some(v) => v, .None => return .None }
+    let (skipped, p5) = match tt_read_kv_u64(output, "skipped=", p4) { .Some(v) => v, .None => return .None }
+    let (refused, _p6) = match tt_read_kv_u64(output, "refused=", p5) { .Some(v) => v, .None => return .None }
+    .Some(BloodTestCounts {
+        picked: picked
+        executed: executed
+        passed: passed
+        failed: failed
+        skipped: skipped
+        refused: refused
+    })
+}
+
+/// Detects when `blood test` failed due to a `[load]` refusal in an unrelated sibling
+/// package rather than inside `pkg_rel`, returning the blocking package path if so.
+pub fn detect_unrelated_load_refusal(output: str, pkg_rel: str) -> Option<str> {
+    if !output.contains("refused request: [load]") {
+        return .None
+    }
+    let first_other: str = ""
+    let found_any: bool = false
+    let pos: u64 = 0u64
+    while pos < output.len() {
+        let at: u64 = match bab_find_substr(output, "at ", pos) {
+            .Some(p) => p + 3u64,
+            .None => break,
+        }
+        let end: u64 = at
+        while end < output.len() {
+            let c: u8 = output.byte(end)
+            if c == ':' || c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+                break
+            }
+            end += 1u64
+        }
+        let cite: str = doc_normalize_path(output[at..end])
+        if cite.ends_with(".blood") {
+            found_any = true
+            if cite.starts_with("${pkg_rel}/") || cite == pkg_rel {
+                return .None
+            }
+            if first_other.len() == 0u64 {
+                first_other = move cite
+            }
+        }
+        pos = end
+    }
+    if !found_any || first_other.len() == 0u64 {
+        return .None
+    }
+    let parts: Vec<str> = bab_split_byte(first_other, '/')
+    if parts.len() >= 3u64 && parts[0u64] == "packages" && parts[1u64] != "sdk" && parts[1u64] != "runtime" {
+        .Some("${parts[0u64]}/${parts[1u64]}/${parts[2u64]}")
+    } else if parts.len() >= 2u64 {
+        .Some("${parts[0u64]}/${parts[1u64]}")
+    } else {
+        .Some(first_other)
+    }
+}
+
+priv fn tt_row(version: str, scenario: str, status: str, elapsed_ms: u64, detail: str) -> McDriverRow {
+    McDriverRow {
+        version: version.clone()
+        scenario: scenario.clone()
+        status: status.clone()
+        boot_ms: .None
+        fps: .None
+        traps: .None
+        mae_pct: .None
+        diff_path: .None
+        elapsed_ms: elapsed_ms
+        detail: detail.clone()
+    }
+}
+
+priv fn tt_run_cmd_env(
+    prog: str,
+    args: Vec<str>,
+    cwd: str,
+    std_store: str,
+) -> (CmdResult, u64) needs { std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let entries: Vec<BenchAbEnvEntry> = bab_current_process_env_entries()
+    bab_env_set(mut entries, launcher.ALSOFT_DRIVERS_ENV, launcher.ALSOFT_DRIVER_NULL)
+    if std_store.len() > 0u64 {
+        bab_env_set(mut entries, "BLOOD_STD_STORE", std_store)
+    }
+    let cmd: std.sys.Command = std.sys.command(prog)
+    cmd.args = args.clone()
+    cmd.cwd = cwd.clone()
+    cmd.env = .Some(bab_env_entries_to_kv_strs(entries))
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    let t0: u64 = std.sys.Clock.now()
+    let res: CmdResult = try {
+        let out: std.sys.Output = std.sys.Process.run_status(cmd)?
+        CmdResult {
+            code: exit_code_of(out.status)
+            stdout: out.stdout.clone()
+            stderr: out.stderr.clone()
+        }
+    } catch {
+        std.sys.IoError { .. } => CmdResult {
+            code: 127u8
+            stdout: ""
+            stderr: "failed to launch ${prog}"
+        },
+    }
+    (move res, e2e_elapsed_ms(t0, std.sys.Clock.now()))
+}
+
+priv fn tt_first_matching_line(text: str, need_err: bool) -> str {
+    let lines: Vec<str> = doc_split_lines(text)
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let t: str = lines[i].trim()
+        if t.len() > 0u64 {
+            let low: str = ascii_lower_str(t)
+            let hit: bool = if need_err {
+                low.contains("error") || low.contains("rejected") || low.contains("fail") || low.contains("assert") || low.contains("panic") || low.contains("refused ")
+            } else {
+                low.contains("refused ") || low.contains("rejected ")
+            }
+            if hit {
+                return if t.len() > 180u64 { t[0u64..180u64].clone() } else { t.clone() }
+            }
+        }
+        i += 1u64
+    }
+    if lines.len() > 0u64 {
+        let f: str = lines[0u64].trim()
+        if f.len() > 180u64 { f[0u64..180u64].clone() } else { f.clone() }
+    } else {
+        ""
+    }
+}
+
+priv fn tt_find_std_store(repo_root: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var("BLOOD_STD_STORE") is .Some(v) {
+        if v.trim().len() > 0u64 {
+            return v.trim().clone()
+        }
+    }
+    if is_win() {
+        pjoin(repo_root, ".toolchain/blood-win/share/blood/std-store")
+    } else {
+        pjoin(repo_root, ".toolchain/blood/share/blood/std-store")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Tier 0: check --strict-wiring, docs --verify, prop, abi-gen --check
+// ---------------------------------------------------------------------------
+
+priv fn tt_run_tier0(
+    opts: TestTiersOptions,
+    repo_root: str,
+    mut rows: Vec<McDriverRow>,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, sys.SysC } {
+    // 0a. marrow check . --json --strict-wiring
+    if test_tiers_matches_filter("tier0:check_strict_wiring", opts.filter) {
+        if opts.dry_run {
+            rows.push(tt_row("core", "tier0:check_strict_wiring", "dry_run", 0u64, "would run `marrow check . --json --strict-wiring`"))
+        } else {
+            let cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+            defer { std.sync.Shared.release_mutex(move cap) }
+            let t0: u64 = std.sys.Clock.now()
+            let rc: u8 = provide { TtCaptureStdio(cap) } {
+                cmd_check(["check", repo_root.clone(), "--json", "--strict-wiring"])
+            }
+            let elapsed: u64 = e2e_elapsed_ms(t0, std.sys.Clock.now())
+            let out: str = tt_take_buf(cap).trim().clone()
+            let ok: bool = rc == 0u8 && eb_json_field_bool(out, "ok") == .Some(true)
+            let det: str = if ok {
+                let pkgs: u64 = eb_json_field_u64(out, "packages") ?? 0u64
+                let edges: u64 = eb_json_field_u64(out, "edges") ?? 0u64
+                "verified ${pkgs} packages, ${edges} edges, 0 strict-wiring violations"
+            } else {
+                let vcnt: u64 = match eb_json_field_obj(out, "strict_wiring") {
+                    .Some(sw) => eb_json_field_u64(sw, "violations") ?? 0u64,
+                    .None => 0u64,
+                }
+                if vcnt > 0u64 {
+                    "strict-wiring check reported ${vcnt} violation(s)"
+                } else {
+                    "marrow check exited ${rc}"
+                }
+            }
+            rows.push(tt_row("core", "tier0:check_strict_wiring", if ok { "pass" } else { "fail" }, elapsed, det))
+        }
+    }
+
+    // 0b. marrow docs --verify
+    if test_tiers_matches_filter("tier0:docs_verify", opts.filter) {
+        if opts.dry_run {
+            rows.push(tt_row("core", "tier0:docs_verify", "dry_run", 0u64, "would run `marrow docs --verify`"))
+        } else {
+            let t0: u64 = std.sys.Clock.now()
+            let rep: DocsVerifyReport = verify_docs_root(repo_root)
+            let elapsed: u64 = e2e_elapsed_ms(t0, std.sys.Clock.now())
+            let ok: bool = rep.errors.len() == 0u64
+            let det: str = "${rep.files} files, ${rep.blocks} blocks, ${rep.errors.len()} errors"
+            rows.push(tt_row("core", "tier0:docs_verify", if ok { "pass" } else { "fail" }, elapsed, det))
+        }
+    }
+
+    // 0c. marrow prop --json
+    let seed_hex: str = format_prop_seed_hex(opts.seed)
+    if opts.dry_run {
+        if test_tiers_matches_filter("tier0:prop", opts.filter) {
+            rows.push(tt_row("core", "tier0:prop", "dry_run", 0u64, "would run `marrow prop --seed ${seed_hex} --cases ${opts.cases} --json`"))
+        }
+    } else if opts.filter.len() == 0u64 || ascii_lower_str(opts.filter).contains("prop") || test_tiers_matches_filter("tier0:prop", opts.filter) {
+        let rep: PropReport = prop_run_suites_timed(opts.seed, opts.cases.to_u64())
+        let si: u64 = 0u64
+        while si < rep.suites.len() {
+            let s: PropSuiteResult = rep.suites[si]
+            let sname: str = "prop:${s.name}"
+            if test_tiers_matches_filter(sname, opts.filter) || test_tiers_matches_filter("tier0:${sname}", opts.filter) {
+                let det: str = if s.ok {
+                    "${s.passed}/${s.cases} cases passed (seed=${seed_hex})"
+                } else {
+                    "${s.passed}/${s.cases} passed, ${s.failed} failed (seed=${seed_hex}): ${s.first_failure}"
+                }
+                let r: McDriverRow = tt_row("core", sname, if s.ok { "pass" } else { "fail" }, s.elapsed_ms.to_u64(), det)
+                r.traps = .Some(0u64)
+                rows.push(move r)
+            }
+            si += 1u64
+        }
+    }
+
+    // 0d. marrow abi-gen --check --out-java host/src/main/java/com/marrow/hostcore/HostAbi.java
+    if test_tiers_matches_filter("tier0:abi_gen_check", opts.filter) {
+        let java_out: str = pjoin(repo_root, TEST_TIERS_HOST_ABI_JAVA)
+        if opts.dry_run {
+            rows.push(tt_row("core", "tier0:abi_gen_check", "dry_run", 0u64, "would run `marrow abi-gen --check --out-java ${TEST_TIERS_HOST_ABI_JAVA}`"))
+        } else {
+            let cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+            defer { std.sync.Shared.release_mutex(move cap) }
+            let t0: u64 = std.sys.Clock.now()
+            let rc: u8 = provide { TtCaptureStdio(cap) } {
+                cmd_abi_gen(["abi-gen", "--check", "--out-java", java_out.clone(), "--json"])
+            }
+            let elapsed: u64 = e2e_elapsed_ms(t0, std.sys.Clock.now())
+            let out: str = tt_take_buf(cap).trim().clone()
+            let ok: bool = rc == 0u8
+            let det: str = if ok {
+                "HostAbi.java matches canonical ABI schema"
+            } else {
+                let msg: str = eb_json_field_str(out, "error") ?? "exit=${rc}"
+                "ABI check failed: ${msg}"
+            }
+            rows.push(tt_row("core", "tier0:abi_gen_check", if ok { "pass" } else { "fail" }, elapsed, det))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Tier 1: workspace `blood test` + isolated closure + host core/probe build
+// ---------------------------------------------------------------------------
+
+priv fn tt_dir_has_tests(dir: str) -> bool needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = fs_list_dir(dir)
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let nm: str = entries[i].name.clone()
+        if nm.ends_with(".blood") {
+            let full: str = pjoin(dir, nm)
+            if bab_fs_is_file(full) {
+                if fs_read_text(full) is .Some(txt) {
+                    let lines: Vec<str> = doc_split_lines(txt)
+                    let li: u64 = 0u64
+                    while li < lines.len() {
+                        if lines[li].starts_with("test \"") {
+                            return true
+                        }
+                        li += 1u64
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn tt_read_workspace_pkgs(repo_root: str) -> Vec<TtPkgMeta> needs { std.sys.Fs } {
+    let out: Vec<TtPkgMeta> = Vec.new<TtPkgMeta>()
+    let ws_src: str = match fs_read_text(pjoin(repo_root, "workspace.blood")) {
+        .Some(t) => move t,
+        .None => return out,
+    }
+    let rels: Vec<str> = doc_parse_workspace_members(ws_src)
+    let i: u64 = 0u64
+    while i < rels.len() {
+        let rel: str = rels[i].clone()
+        let dir: str = pjoin(repo_root, rel)
+        if fs_read_text(pjoin(dir, "package.blood")) is .Some(psrc) {
+            let parsed: ParsedPkg = parse_package_blood(psrc)
+            let name: str = if parsed.name.len() > 0u64 { parsed.name.clone() } else { pbase(rel) }
+            out.push(TtPkgMeta {
+                rel: move rel
+                name: move name
+                deps: move parsed.deps
+                has_tests: tt_dir_has_tests(dir)
+            })
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn tt_is_marrow_unit_member(rel: str) -> bool {
+    rel == "cli"
+        || rel.starts_with("packages/")
+        || rel.starts_with("kits/")
+        || rel.starts_with("mods/")
+        || rel.starts_with("examples/")
+}
+
+priv fn tt_find_pkg_idx_by_name(pkgs: [TtPkgMeta], name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < pkgs.len() {
+        if pkgs[i].name == name {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn tt_collect_closure(pkgs: [TtPkgMeta], target_idx: u64, mut seen: Vec<str>, mut out: Vec<str>) {
+    let rel: str = pkgs[target_idx].rel.clone()
+    if str_vec_contains(seen, rel) {
+        return
+    }
+    seen.push(rel.clone())
+    let di: u64 = 0u64
+    while di < pkgs[target_idx].deps.len() {
+        if tt_find_pkg_idx_by_name(pkgs, pkgs[target_idx].deps[di]) is .Some(didx) {
+            tt_collect_closure(pkgs, didx, mut seen, mut out)
+        }
+        di += 1u64
+    }
+    out.push(move rel)
+}
+
+priv fn tt_copy_pkg_dir(src: str, dst: str) needs { std.sys.Fs } {
+    let _mk: bool = fs_mkdir_all(dst)
+    let entries: Vec<std.sys.DirEntry> = fs_list_dir(src)
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let nm: str = entries[i].name.clone()
+        if nm == "build" || nm == "target" || nm.starts_with(".") {
+            i += 1u64
+            continue
+        }
+        let sp: str = pjoin(src, nm)
+        let dp: str = pjoin(dst, nm)
+        if bab_fs_is_symlink(sp) {
+            i += 1u64
+            continue
+        }
+        if fs_is_dir(sp) {
+            tt_copy_pkg_dir(sp, dp)
+        } else if bab_fs_is_file(sp) {
+            let _cp: bool = bab_copy_file(sp, dp)
+        }
+        i += 1u64
+    }
+}
+
+priv fn tt_unit_label(rel: str) -> str {
+    if rel.starts_with("packages/") {
+        "unit:${rel[9u64..rel.len()]}"
+    } else {
+        "unit:${rel}"
+    }
+}
+
+priv struct TtHostScriptSpec {
+    priv rel_win: str
+    priv rel_posix: str
+    priv scenario: str
+}
+
+priv fn tt_run_host_script(
+    repo_root: str,
+    spec: TtHostScriptSpec,
+    opts: TestTiersOptions,
+    mut rows: Vec<McDriverRow>,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    if !test_tiers_matches_filter(spec.scenario, opts.filter) {
+        return
+    }
+    let win: bool = is_win()
+    let rel: str = if win { spec.rel_win.clone() } else { spec.rel_posix.clone() }
+    let full: str = pjoin(repo_root, rel)
+    if opts.dry_run {
+        rows.push(tt_row("host", spec.scenario, "dry_run", 0u64, "would run ${rel}"))
+        return
+    }
+    if !fs_exists(full) {
+        rows.push(tt_row("host", spec.scenario, "fail", 0u64, "host build script missing: ${rel}"))
+        return
+    }
+    let shell: str = find_shell_for_host_script(win)
+    let args: Vec<str> = if win {
+        ["-NoProfile", "-File", full.clone()]
+    } else {
+        [full.clone()]
+    }
+    let (res, elapsed) = tt_run_cmd_env(shell, args, repo_root, tt_find_std_store(repo_root))
+    let combined: str = "${res.stdout}\n${res.stderr}".trim().clone()
+    let det: str = if res.code == 0u8 {
+        "OK (${rel})"
+    } else {
+        let msg: str = tt_first_matching_line(combined, true)
+        "exit=${res.code}: ${msg}"
+    }
+    rows.push(tt_row("host", spec.scenario, if res.code == 0u8 { "pass" } else { "fail" }, elapsed, det))
+}
+
+priv fn tt_run_tier1(
+    opts: TestTiersOptions,
+    repo_root: str,
+    mut rows: Vec<McDriverRow>,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let blood_exe: str = find_blood_exe()
+    let std_store: str = tt_find_std_store(repo_root)
+    let all_pkgs: Vec<TtPkgMeta> = tt_read_workspace_pkgs(repo_root)
+    let pid: u64 = std.sys.Process.pid().to_u64()
+    let shared_db: str = pjoin(pjoin(std.sys.temp_dir(), "opencode"), "db-e2e-unit-${pid}-${std.sys.Clock.now()}")
+    let cleanup_db: str = shared_db.clone()
+    let keep: bool = opts.keep_gamedir
+    defer {
+        if !keep {
+            fs_remove_tree_quiet(cleanup_db)
+        }
+    }
+
+    let blood_args: Vec<str> = ["--db", shared_db.clone(), "test", ""]
+    let pi: u64 = 0u64
+    while pi < all_pkgs.len() {
+        let rel: str = all_pkgs[pi].rel.clone()
+        if !tt_is_marrow_unit_member(rel) {
+            pi += 1u64
+            continue
+        }
+        let label: str = tt_unit_label(rel)
+        if !test_tiers_matches_filter(label, opts.filter) {
+            pi += 1u64
+            continue
+        }
+        if !all_pkgs[pi].has_tests {
+            rows.push(tt_row("core", label, "skipped", 0u64, "0 tests defined (stub/pending)"))
+            pi += 1u64
+            continue
+        }
+        if opts.dry_run {
+            rows.push(tt_row("core", label, "dry_run", 0u64, "would run `blood test ${rel}`"))
+            pi += 1u64
+            continue
+        }
+        blood_args[3u64] = rel.clone()
+        let (res, elapsed) = tt_run_cmd_env(blood_exe, blood_args, repo_root, std_store)
+        let combined: str = "${res.stdout}\n${res.stderr}".trim().clone()
+        let iso_note: str = ""
+        if res.code != 0u8 {
+            if detect_unrelated_load_refusal(combined, rel) is .Some(blocker) {
+                let slug: str = bab_replace_char(rel, '/', '_')
+                let iso_dir: str = pjoin(pjoin(std.sys.temp_dir(), "opencode"), "e2e-iso-${slug}-${pid}-${std.sys.Clock.now()}")
+                let iso_cleanup: str = iso_dir.clone()
+                defer {
+                    if !keep {
+                        fs_remove_tree_quiet(iso_cleanup)
+                    }
+                }
+                let seen: Vec<str> = Vec.new<str>()
+                let members: Vec<str> = Vec.new<str>()
+                tt_collect_closure(all_pkgs.view_of(), pi, mut seen, mut members)
+                let mi: u64 = 0u64
+                while mi < members.len() {
+                    tt_copy_pkg_dir(pjoin(repo_root, members[mi]), pjoin(iso_dir, members[mi]))
+                    mi += 1u64
+                }
+                let _ww: bool = write_workspace_blood(iso_dir, members)
+                let (iso_res, iso_ms) = tt_run_cmd_env(blood_exe, ["--db", pjoin(iso_dir, "db"), "test", rel.clone()], iso_dir, std_store)
+                res = move iso_res
+                elapsed = iso_ms
+                combined = "${res.stdout}\n${res.stderr}".trim().clone()
+                iso_note = " [isolated; sibling ${blocker} refused load]"
+            }
+        }
+        match parse_blood_test_counts(combined) {
+            .Some(cnt) => {
+                if res.code == 0u8 && cnt.failed == 0u64 && cnt.refused == 0u64 {
+                    let st: str = if cnt.picked == 0u64 { "skipped" } else { "pass" }
+                    let r: McDriverRow = tt_row("core", label, st, elapsed, "${cnt.passed}/${cnt.picked} passed${iso_note}")
+                    r.traps = .Some(0u64)
+                    rows.push(move r)
+                } else if cnt.failed == 0u64 && cnt.refused > 0u64 {
+                    let first_ref: str = tt_first_matching_line(combined, false)
+                    rows.push(tt_row("core", label, "refused", elapsed, "${cnt.passed}/${cnt.picked} passed, ${cnt.refused} refused: ${first_ref}${iso_note}"))
+                } else {
+                    let first_err: str = tt_first_matching_line(combined, true)
+                    rows.push(tt_row("core", label, "fail", elapsed, "${cnt.passed}/${cnt.picked} passed, failed=${cnt.failed}, refused=${cnt.refused}: ${first_err}${iso_note}"))
+                }
+            },
+            .None => {
+                if res.code == 0u8 {
+                    let r: McDriverRow = tt_row("core", label, "pass", elapsed, "0/0 passed${iso_note}")
+                    r.traps = .Some(0u64)
+                    rows.push(move r)
+                } else {
+                    let first_err: str = tt_first_matching_line(combined, true)
+                    rows.push(tt_row("core", label, "fail", elapsed, "exit=${res.code}: ${first_err}${iso_note}"))
+                }
+            },
+        }
+        pi += 1u64
+    }
+
+    tt_run_host_script(repo_root, TtHostScriptSpec { rel_win: "host/src/build-core.ps1", rel_posix: "host/src/build-core.sh", scenario: "tier1:host_build_core" }, opts, mut rows)
+    tt_run_host_script(repo_root, TtHostScriptSpec { rel_win: "host/probe/build.ps1", rel_posix: "host/probe/build.sh", scenario: "tier1:host_probe_build" }, opts, mut rows)
+}
+
+// ---------------------------------------------------------------------------
+// 5. Tier 2: NativeE2eTest.java, e2e --validate, snapshot self-test
+// ---------------------------------------------------------------------------
+
+priv fn tt_run_native_e2e(
+    opts: TestTiersOptions,
+    repo_root: str,
+    arts: TestTiersArtifacts,
+    mut rows: Vec<McDriverRow>,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    if !test_tiers_matches_filter("native_ffi", opts.filter) && !test_tiers_matches_filter("ffi:", opts.filter) {
+        return
+    }
+    if opts.dry_run {
+        rows.push(tt_row("native", "native_ffi", "dry_run", 0u64, "would compile and run tests/e2e/NativeE2eTest.java"))
+        return
+    }
+    let javac_name: str = if is_win() { "javac.exe" } else { "javac" }
+    let javac: str = if arts.java.len() > 0u64 { pjoin(pparent(arts.java), javac_name) } else { "" }
+    if arts.java.len() == 0u64 || javac.len() == 0u64 || !bab_fs_is_file(javac) {
+        rows.push(tt_row("native", "native_ffi", "fail", 0u64, "Java 25 javac/java not found"))
+        return
+    }
+    let pid: u64 = std.sys.Process.pid().to_u64()
+    let salt: u64 = std.sys.Clock.now()
+    let tmp: str = pjoin(std.sys.temp_dir(), "opencode")
+    let cls_dir: str = pjoin(tmp, "marrow-native-e2e-cls-${pid}-${salt}")
+    let work_dir: str = pjoin(tmp, "marrow-native-e2e-${pid}-${salt}")
+    let keep: bool = opts.keep_gamedir
+    let cls_cleanup: str = cls_dir.clone()
+    let work_cleanup: str = work_dir.clone()
+    defer {
+        fs_remove_tree_quiet(cls_cleanup)
+        if !keep {
+            fs_remove_tree_quiet(work_cleanup)
+        }
+    }
+    let _mkc: bool = fs_mkdir_all(cls_dir)
+    let _mkw: bool = fs_mkdir_all(work_dir)
+    let java_src: str = pjoin(repo_root, "tests/e2e/NativeE2eTest.java")
+    let std_store: str = tt_find_std_store(repo_root)
+    let (cr, cr_ms) = tt_run_cmd_env(javac, ["--release", "25", "-d", cls_dir.clone(), java_src], repo_root, std_store)
+    if cr.code != 0u8 {
+        let msg: str = tt_first_matching_line("${cr.stderr}\n${cr.stdout}", true)
+        rows.push(tt_row("native", "native_ffi_compile", "fail", cr_ms, msg))
+        return
+    }
+    let cp_parts: Vec<str> = [cls_dir]
+    if arts.bridge_jar.len() > 0u64 { cp_parts.push(arts.bridge_jar.clone()) }
+    if arts.agent_jar.len() > 0u64 { cp_parts.push(arts.agent_jar.clone()) }
+    let cp_sep: str = if is_win() { ";" } else { ":" }
+    let run_args: Vec<str> = [
+        "--enable-native-access=ALL-UNNAMED",
+        "-cp",
+        bab_join_str(cp_parts, cp_sep),
+        "NativeE2eTest",
+        "--work-dir",
+        work_dir,
+        "--json",
+    ]
+    if arts.marrow_dll.len() > 0u64 {
+        run_args.push("--dll")
+        run_args.push(arts.marrow_dll.clone())
+    }
+    if arts.clot.len() > 0u64 {
+        run_args.push("--clot")
+        run_args.push(arts.clot.clone())
+    }
+    if arts.marrow_exe.len() > 0u64 {
+        run_args.push("--marrow-exe")
+        run_args.push(arts.marrow_exe.clone())
+    }
+    let blood_exe: str = find_blood_exe()
+    if fs_exists(blood_exe) {
+        run_args.push("--blood")
+        run_args.push(move blood_exe)
+        run_args.push("--std-store")
+        run_args.push(std_store.clone())
+    }
+    let mods_dir: str = pjoin(repo_root, "mods")
+    if fs_is_dir(mods_dir) {
+        run_args.push("--mods-dir")
+        run_args.push(move mods_dir)
+    }
+    if opts.require_runtime {
+        run_args.push("--require-runtime")
+    }
+    let (rr, rr_ms) = tt_run_cmd_env(arts.java, run_args, repo_root, std_store)
+    let text: str = rr.stdout.trim().clone()
+    if eb_json_is_object(text) {
+        let status: str = eb_json_field_str(text, "status") ?? ""
+        if status == "pending_runtime" {
+            let st: str = if opts.require_runtime { "fail" } else { "pending_runtime" }
+            rows.push(tt_row("native", "native_ffi", st, cr_ms + rr_ms, "compiled OK (${cr_ms} ms), marrow runtime library not built yet"))
+            return
+        }
+        let checks: Vec<str> = eb_json_field_arr_elems(text, "checks")
+        if checks.len() > 0u64 {
+            let ci: u64 = 0u64
+            while ci < checks.len() {
+                let cobj: str = checks[ci].clone()
+                let cname: str = eb_json_field_str(cobj, "name") ?? "unknown"
+                let cst: str = eb_json_field_str(cobj, "status") ?? "fail"
+                let cms: u64 = eb_json_field_u64(cobj, "elapsedMs") ?? 0u64
+                let cdet: str = eb_json_field_str(cobj, "detail") ?? ""
+                rows.push(tt_row("native", "ffi:${cname}", cst, cms, cdet))
+                ci += 1u64
+            }
+            return
+        }
+    }
+    let err_msg: str = tt_first_matching_line("${rr.stderr}\n${text}", true)
+    rows.push(tt_row("native", "native_ffi", "fail", rr_ms, "exit=${rr.code}: ${err_msg}"))
+}
+
+priv fn tt_run_tier2(
+    opts: TestTiersOptions,
+    repo_root: str,
+    arts: TestTiersArtifacts,
+    mut rows: Vec<McDriverRow>,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, sys.SysC } {
+    tt_run_native_e2e(opts, repo_root, arts, mut rows)
+
+    if test_tiers_matches_filter("tier2:e2e_validate", opts.filter) {
+        let sc_dir: str = pjoin(repo_root, DEFAULT_E2E_SCENARIOS_DIR)
+        if opts.dry_run {
+            rows.push(tt_row("core", "tier2:e2e_validate", "dry_run", 0u64, "would run `marrow e2e --validate --dir ${DEFAULT_E2E_SCENARIOS_DIR}`"))
+        } else {
+            let cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+            defer { std.sync.Shared.release_mutex(move cap) }
+            let t0: u64 = std.sys.Clock.now()
+            let rc: i32 = provide { TtCaptureStdio(cap) } {
+                cmd_e2e(["e2e", "--validate", "--dir", sc_dir, "--json"])
+            }
+            let elapsed: u64 = e2e_elapsed_ms(t0, std.sys.Clock.now())
+            let out: str = tt_take_buf(cap).trim().clone()
+            let ok: bool = rc == 0i32
+            let total: u64 = eb_json_field_u64(out, "total_scenarios") ?? 0u64
+            let failed: u64 = eb_json_field_u64(out, "failed") ?? 0u64
+            let det: str = if ok {
+                "validated ${total} scenario(s), 0 failed"
+            } else {
+                "e2e validate failed (exit=${rc}, failed=${failed})"
+            }
+            rows.push(tt_row("core", "tier2:e2e_validate", if ok { "pass" } else { "fail" }, elapsed, det))
+        }
+    }
+
+    if test_tiers_matches_filter("snapshot_selftest", opts.filter) {
+        let snaps_dir: str = pjoin(repo_root, "tests/e2e/snapshots")
+        if opts.dry_run {
+            rows.push(tt_row("core", "snapshot_selftest", "dry_run", 0u64, "would run `marrow snapshot` self-check on tests/e2e/snapshots"))
+        } else if !fs_is_dir(snaps_dir) {
+            rows.push(tt_row("core", "snapshot_selftest", "pending_baseline", 0u64, "no golden snapshot directory at ${snaps_dir}"))
+        } else {
+            let t0: u64 = std.sys.Clock.now()
+            match run_snapshot(snaps_dir, snaps_dir, "", false, opts.threshold) {
+                .Ok(rep) => {
+                    let ok: bool = rep.failed == 0u64
+                    let r: McDriverRow = tt_row("core", "snapshot_selftest", if ok { "pass" } else { "fail" }, e2e_elapsed_ms(t0, std.sys.Clock.now()), "verified ${rep.passed}/${rep.total} golden PNG(s) (max_mae=${fmt_f64_n(opts.threshold, 4u8)})")
+                    r.traps = .Some(0u64)
+                    if ok { r.mae_pct = .Some(0.0f64) }
+                    rows.push(move r)
+                },
+                .Err(msg) => {
+                    rows.push(tt_row("core", "snapshot_selftest", "fail", e2e_elapsed_ms(t0, std.sys.Clock.now()), msg))
+                },
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Tier 3: live headless scenarios via `mc-driver` + snapshot diffing
+// ---------------------------------------------------------------------------
+
+priv fn tt_run_tier3_one(
+    opts: TestTiersOptions,
+    repo_root: str,
+    versions: Vec<str>,
+    scenario_path: str,
+    fallback_label: str,
+    mut rows: Vec<McDriverRow>,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, sys.SysC } {
+    let drv: McDriverOptions = mc_driver_default_options()
+    drv.mc_versions = versions.clone()
+    drv.scenario_path = scenario_path.clone()
+    drv.prism_dir = opts.prism_dir.clone()
+    drv.dll_path = opts.dll_path.clone()
+    drv.clot_path = opts.clot_path.clone()
+    drv.headless = opts.headless
+    drv.update_snapshots = opts.update_snapshots
+    drv.threshold = opts.threshold
+    drv.require_runtime = opts.require_runtime && !opts.dry_run
+    drv.keep_gamedir = opts.keep_gamedir
+    drv.dry_run = opts.dry_run
+    match run_mc_driver(drv, repo_root) {
+        .Ok((mc_rows, _plans)) => {
+            let start_idx: u64 = rows.len()
+            let i: u64 = 0u64
+            while i < mc_rows.len() {
+                rows.push(md_clone_row(mc_rows[i]))
+                i += 1u64
+            }
+            if opts.dry_run && scenario_path.len() > 0u64 && rows.len() == start_idx + 1u64 {
+                rows[start_idx].scenario = fallback_label.clone()
+            }
+        },
+        .Err(msg) => {
+            rows.push(tt_row("mc", fallback_label, "fail", 0u64, msg))
+        },
+    }
+}
+
+priv fn tt_run_tier3(
+    opts: TestTiersOptions,
+    repo_root: str,
+    mut rows: Vec<McDriverRow>,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, sys.SysC } {
+    if test_tiers_matches_filter("tier3:mc", opts.filter)
+        || test_tiers_matches_filter("launch_plan", opts.filter)
+        || test_tiers_matches_filter("snapshot_", opts.filter)
+    {
+        tt_run_tier3_one(opts, repo_root, bab_clone_str_vec(opts.versions), "", "tier3:mc", mut rows)
+    }
+
+    let sc_dir: str = pjoin(repo_root, DEFAULT_E2E_SCENARIOS_DIR)
+    if !fs_is_dir(sc_dir) {
+        return
+    }
+    let names: Vec<str> = fs_list_sorted_names(sc_dir)
+    let ni: u64 = 0u64
+    while ni < names.len() {
+        let nm: str = names[ni].clone()
+        if nm.ends_with(".json") && !nm.starts_with(".") && !e2e_is_record_spec_filename(nm) {
+            let full: str = pjoin(sc_dir, nm)
+            if fs_read_text(full) is .Some(txt) {
+                if parse_e2e_scenarios_json(txt) is .Ok((scs, _)) {
+                    if scs.len() > 0u64 {
+                        let sc_id: str = scs[0u64].id.clone()
+                        let vi: u64 = 0u64
+                        while vi < opts.versions.len() {
+                            let ver: str = opts.versions[vi].clone()
+                            if str_vec_contains(scs[0u64].mc_versions, ver) {
+                                let label: str = "mc:${ver}:${sc_id}"
+                                if test_tiers_matches_filter(label, opts.filter) || test_tiers_matches_filter(sc_id, opts.filter) {
+                                    tt_run_tier3_one(opts, repo_root, [ver.clone()], full, label, mut rows)
+                                }
+                            }
+                            vi += 1u64
+                        }
+                    }
+                }
+            }
+        }
+        ni += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Report formatting (deterministic JSON + Markdown table) & entrypoint
+// ---------------------------------------------------------------------------
+
+priv fn tt_opt_path_str(p: str) -> Option<str> {
+    if p.len() > 0u64 { .Some(p.clone()) } else { .None }
+}
+
+/// Formats the full multi-tier report as a deterministic RFC 8259 JSON object matching
+/// `tests/e2e/run.ts` (`schema_version`, `timestamp`, `tier`, `seed`, `summary`, `rows`).
+pub fn test_tiers_format_report_json(
+    timestamp: str,
+    tier: TestTier,
+    seed: u64,
+    cases: u32,
+    platform: str,
+    arch: str,
+    dry_run: bool,
+    arts: TestTiersArtifacts,
+    rows: [McDriverRow],
+) -> str {
+    let summary: TestTiersSummary = test_tiers_summarize(rows)
+    let seed_hex: str = format_prop_seed_hex(seed)
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("{\"schema_version\":1,\"timestamp\":")
+    json_push_str(mut b, timestamp)
+    b.push_str(",\"tier\":")
+    json_push_str(mut b, test_tier_name(tier))
+    b.push_str(",\"seed\":")
+    b.push_u64(seed)
+    b.push_str(",\"seed_hex\":")
+    json_push_str(mut b, seed_hex)
+    b.push_str(",\"cases\":")
+    b.push_u64(cases.to_u64())
+    b.push_str(",\"platform\":")
+    json_push_str(mut b, platform)
+    b.push_str(",\"arch\":")
+    json_push_str(mut b, arch)
+    b.push_str(",\"cli_version\":")
+    json_push_str(mut b, CLI_VERSION)
+    b.push_str(",\"dry_run\":")
+    b.push_str(if dry_run { "true" } else { "false" })
+    b.push_str(",\"artifacts\":{\"marrow_dll\":")
+    bab_json_push_opt_str(mut b, tt_opt_path_str(arts.marrow_dll))
+    b.push_str(",\"marrow_exe\":")
+    bab_json_push_opt_str(mut b, tt_opt_path_str(arts.marrow_exe))
+    b.push_str(",\"agent_jar\":")
+    bab_json_push_opt_str(mut b, tt_opt_path_str(arts.agent_jar))
+    b.push_str(",\"bridge_jar\":")
+    bab_json_push_opt_str(mut b, tt_opt_path_str(arts.bridge_jar))
+    b.push_str(",\"clot\":")
+    bab_json_push_opt_str(mut b, tt_opt_path_str(arts.clot))
+    b.push_str(",\"java\":")
+    bab_json_push_opt_str(mut b, tt_opt_path_str(arts.java))
+    b.push_str("},\"summary\":{\"total\":")
+    b.push_u64(summary.total)
+    b.push_str(",\"pass\":")
+    b.push_u64(summary.pass)
+    b.push_str(",\"fail\":")
+    b.push_u64(summary.fail)
+    b.push_str(",\"refused\":")
+    b.push_u64(summary.refused)
+    b.push_str(",\"pending_runtime\":")
+    b.push_u64(summary.pending_runtime)
+    b.push_str(",\"pending_cli\":")
+    b.push_u64(summary.pending_cli)
+    b.push_str(",\"pending_baseline\":")
+    b.push_u64(summary.pending_baseline)
+    b.push_str(",\"pending_standalone_1_7_10\":")
+    b.push_u64(summary.pending_standalone_1_7_10)
+    b.push_str(",\"dry_run\":")
+    b.push_u64(summary.dry_run)
+    b.push_str(",\"skipped\":")
+    b.push_u64(summary.skipped)
+    b.push_str("},\"rows\":[")
+    let i: u64 = 0u64
+    while i < rows.len() {
+        if i > 0u64 { b.push_byte(',') }
+        b.push_str(mc_driver_format_row_json(rows[i]))
+        i += 1u64
+    }
+    b.push_str("]}")
+    bytes_to_str_lossy(b)
+}
+
+priv fn tt_print_markdown(tier: TestTier, seed: u64, report_path: str, summary: TestTiersSummary, rows: [McDriverRow]) needs { std.sys.Stdio } {
+    out_line("## Marrow Test Tiers Report (tier: ${test_tier_name(tier)}, seed: ${format_prop_seed_hex(seed)})")
+    out_line("pass=${summary.pass} fail=${summary.fail} refused=${summary.refused} dry_run=${summary.dry_run} pending_runtime=${summary.pending_runtime} skipped=${summary.skipped} | report=${pbase(report_path)}")
+    out_line("")
+    out_line("| version | scenario | status | elapsed_ms | detail |")
+    out_line("|---|---|---|---:|---|")
+    let i: u64 = 0u64
+    while i < rows.len() {
+        let r: McDriverRow = rows[i]
+        out_line("| ${r.version} | ${r.scenario} | ${r.status} | ${r.elapsed_ms} | ${r.detail} |")
+        i += 1u64
+    }
+}
+
+/// Executes `marrow test-tiers`. Returns `0` when zero checks fail or are refused
+/// (including `--help` and `--dry-run`), `1` on failure or refusal, and `2` on invalid
+/// arguments or unsafe paths.
+pub fn cmd_test_tiers(args: [str]) -> i32 needs {
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Process,
+    sys.SysC,
+} {
+    let want_json: bool = false
+    let ai: u64 = 0u64
+    while ai < args.len() {
+        if args[ai] == "--json" {
+            want_json = true
+        }
+        ai += 1u64
+    }
+    let opts: TestTiersOptions = match parse_test_tiers_args(args) {
+        .Ok(o) => move o,
+        .Err(msg) => {
+            ba_emit_error(want_json, msg)
+            return 2i32
+        },
+    }
+    if opts.show_help {
+        out_line(TEST_TIERS_USAGE)
+        return 0i32
+    }
+
+    let repo_root: str = eb_find_workspace_ancestor(".") ?? "."
+    let prism_root: str = if opts.prism_dir.len() > 0u64 { opts.prism_dir.clone() } else { eb_default_prism_root() }
+    let (java_path, java_found) = mc_driver_find_java("26.1.2", prism_root, "")
+    let agent_cand: str = pjoin(repo_root, MC_DRIVER_DEFAULT_AGENT_JAR)
+    let bridge_cand: str = pjoin(repo_root, MC_DRIVER_DEFAULT_BRIDGE_JAR)
+    let arts: TestTiersArtifacts = TestTiersArtifacts {
+        marrow_dll: mc_driver_find_dll(opts.dll_path, repo_root)
+        marrow_exe: ba_resolve_marrow_exe(opts.marrow_exe, repo_root) ?? ""
+        agent_jar: if fs_exists(agent_cand) { agent_cand } else { "" }
+        bridge_jar: if fs_exists(bridge_cand) { bridge_cand } else { "" }
+        clot: if opts.clot_path.len() > 0u64 { resolve_abs_path(opts.clot_path) } else { "" }
+        java: if java_found { java_path } else { "" }
+    }
+
+    let rows: Vec<McDriverRow> = Vec.new<McDriverRow>()
+    if test_tier_includes(opts.tier, 0u8) {
+        tt_run_tier0(opts, repo_root, mut rows)
+    }
+    if test_tier_includes(opts.tier, 1u8) {
+        tt_run_tier1(opts, repo_root, mut rows)
+    }
+    if test_tier_includes(opts.tier, 2u8) {
+        tt_run_tier2(opts, repo_root, arts, mut rows)
+    }
+    if test_tier_includes(opts.tier, 3u8) {
+        tt_run_tier3(opts, repo_root, mut rows)
+    }
+
+    let ts: str = std.time.format_rfc3339(std.sys.Clock.wall())
+    let report_json: str = test_tiers_format_report_json(
+        ts,
+        opts.tier,
+        opts.seed,
+        opts.cases,
+        platform_name(),
+        eb_arch_name(),
+        opts.dry_run,
+        arts,
+        rows.view_of(),
+    )
+    if !opts.dry_run {
+        let out_path: str = md_resolve_abs_or_rel(opts.report_path, repo_root)
+        let _mk: bool = fs_mkdir_all(pparent(out_path))
+        let _wr: bool = fs_write_text(out_path, "${report_json}\n")
+    }
+    let summary: TestTiersSummary = test_tiers_summarize(rows.view_of())
+    if opts.as_json {
+        out_line(report_json)
+    } else {
+        tt_print_markdown(opts.tier, opts.seed, opts.report_path, summary, rows.view_of())
+    }
+    if summary.fail == 0u64 && summary.refused == 0u64 { 0i32 } else { 1i32 }
+}

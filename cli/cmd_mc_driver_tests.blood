@@ -1,0 +1,400 @@
+namespace cli
+
+priv fn md_test_create_and_defer_cleanup(dir: str, keep: bool) needs { std.sys.Fs } {
+    let cleanup: str = dir.clone()
+    defer {
+        if !keep {
+            fs_remove_tree_quiet(cleanup)
+        }
+    }
+    let _mk: bool = fs_mkdir_all(pjoin(dir, "saves"))
+    let _wr: bool = fs_write_text(pjoin(dir, "options.txt"), "narrator:0\n")
+    assert fs_exists(pjoin(dir, "options.txt"))
+}
+
+test "cli_mc_driver_arg_parsing_and_rejection" {
+    // Defaults: 26.1.2, marrow-agent-core.jar, headless, 1280x720, 120s.
+    match parse_mc_driver_args([]) {
+        .Ok(o) => {
+            assert o.mc_versions.len() == 1u64
+            assert o.mc_versions[0u64] == MC_DRIVER_DEFAULT_VERSION
+            assert o.agent_jar == MC_DRIVER_DEFAULT_AGENT_JAR
+            assert !o.agent_jar_explicit
+            assert o.agent_jar.contains("marrow-agent-core.jar")
+            assert !o.agent_jar.contains("marrow-agent.jar")
+            assert o.headless
+            assert o.width == 1280u32
+            assert o.height == 720u32
+            assert o.timeout_sec == 120u32
+            assert !o.keep_gamedir
+            assert !o.dry_run
+            assert !o.as_json
+            assert !o.show_help
+        },
+        .Err(_) => assert false,
+    }
+
+    // Full valid flag set with leading subcommand token.
+    match parse_mc_driver_args([
+        "mc-driver",
+        "--mc", "1.7.10",
+        "--scenario", "tests/e2e/scenarios/hostcore_smoke.json",
+        "--prism", "tmp/prism",
+        "--world", "tmp/world",
+        "--clot", "tmp/pack.clot",
+        "--dll", "tmp/marrow.dll",
+        "--agent-jar", "host/build/marrow-agent-core.jar",
+        "--mvmap", "tmp/1.7.10.mvmap",
+        "--mcpt", "tmp/1.7.10.mcpt",
+        "--shaderpacks", "tmp/shaders",
+        "--audio-wav", "tmp/out.wav",
+        "--timeout-sec", "240",
+        "--width", "1920",
+        "--height", "1080",
+        "--keep-gamedir",
+        "--dry-run",
+        "--json",
+    ]) {
+        .Ok(o) => {
+            assert o.mc_versions.len() == 1u64
+            assert o.mc_versions[0u64] == "1.7.10"
+            assert o.scenario_path == "tests/e2e/scenarios/hostcore_smoke.json"
+            assert o.prism_dir == "tmp/prism"
+            assert o.world_dir == "tmp/world"
+            assert o.clot_path == "tmp/pack.clot"
+            assert o.dll_path == "tmp/marrow.dll"
+            assert o.agent_jar == "host/build/marrow-agent-core.jar"
+            assert o.agent_jar_explicit
+            assert o.mvmap_path == "tmp/1.7.10.mvmap"
+            assert o.mcpt_path == "tmp/1.7.10.mcpt"
+            assert o.shaderpacks_dir == "tmp/shaders"
+            assert o.audio_wav == "tmp/out.wav"
+            assert o.timeout_sec == 240u32
+            assert o.width == 1920u32
+            assert o.height == 1080u32
+            assert o.keep_gamedir
+            assert o.dry_run
+            assert o.as_json
+        },
+        .Err(_) => assert false,
+    }
+
+    // Comma-separated version list deduplicates cleanly.
+    match parse_mc_driver_args(["--versions", "26.1.2,1.21.1,26.1.2"]) {
+        .Ok(o) => {
+            assert o.mc_versions.len() == 2u64
+            assert o.mc_versions[0u64] == "26.1.2"
+            assert o.mc_versions[1u64] == "1.21.1"
+        },
+        .Err(_) => assert false,
+    }
+
+    // Help flags.
+    match parse_mc_driver_args(["-h"]) {
+        .Ok(o) => assert o.show_help,
+        .Err(_) => assert false,
+    }
+    match parse_mc_driver_args(["mc-driver", "--help"]) {
+        .Ok(o) => assert o.show_help,
+        .Err(_) => assert false,
+    }
+
+    // Invalid versions, flags, missing values, traversal paths, retired JAR, bad bounds.
+    assert parse_mc_driver_args(["--bogus"]) is .Err(_)
+    assert parse_mc_driver_args(["--mc"]) is .Err(_)
+    assert parse_mc_driver_args(["--mc", "1.12.2"]) is .Err(_)
+    assert parse_mc_driver_args(["--mc", ""]) is .Err(_)
+    assert parse_mc_driver_args(["--scenario", "../escape.json"]) is .Err(_)
+    assert parse_mc_driver_args(["--prism", "a/../b"]) is .Err(_)
+    assert parse_mc_driver_args(["--world", "-flag"]) is .Err(_)
+    assert parse_mc_driver_args(["--clot", "../bad.clot"]) is .Err(_)
+    assert parse_mc_driver_args(["--dll", "../bad.dll"]) is .Err(_)
+    assert parse_mc_driver_args(["--agent-jar", "host/build/marrow-agent.jar"]) is .Err(_)
+    assert parse_mc_driver_args(["--agent-jar", "host/build/marrow-agent17.jar"]) is .Err(_)
+    assert parse_mc_driver_args(["--mvmap", "../x.mvmap"]) is .Err(_)
+    assert parse_mc_driver_args(["--shaderpacks", "../sp"]) is .Err(_)
+    assert parse_mc_driver_args(["--audio-wav", "../out.wav"]) is .Err(_)
+    assert parse_mc_driver_args(["--timeout-sec", "0"]) is .Err(_)
+    assert parse_mc_driver_args(["--timeout-sec", "9999"]) is .Err(_)
+    assert parse_mc_driver_args(["--timeout-sec", "abc"]) is .Err(_)
+    assert parse_mc_driver_args(["--width", "10"]) is .Err(_)
+    assert parse_mc_driver_args(["--height", "99999"]) is .Err(_)
+    assert parse_mc_driver_args(["--threshold", "1.5"]) is .Err(_)
+    assert parse_mc_driver_args(["--threshold", "-0.1"]) is .Err(_)
+}
+
+test "cli_mc_driver_defaults_options_audio_and_kill_cmd" {
+    // Silent options.txt contract for 1.7.10, 1.21.1, and 26.1.2.
+    let opts26: str = mc_driver_render_options_txt("26.1.2", false, 1280u32, 720u32)
+    assert opts26.contains("tutorialStep:none\n")
+    assert opts26.contains("narrator:0\n")
+    assert opts26.contains("soundCategory_master:0.0\n")
+    assert opts26.contains("onboardAccessibility:false\n")
+    assert opts26.contains("fboEnable:true\n")
+    assert opts26.contains("inactivityFpsLimit:\"minimized\"\n")
+
+    let opts21: str = mc_driver_render_options_txt("1.21.1", true, 1280u32, 720u32)
+    assert opts21.contains("soundCategory_master:1.0\n")
+    assert opts21.contains("soundCategory_music:0.0\n")
+    assert opts21.contains("onboardAccessibility:false\n")
+
+    let opts17: str = mc_driver_render_options_txt("1.7.10", false, 1280u32, 720u32)
+    assert opts17.contains("tutorialStep:none\n")
+    assert opts17.contains("narrator:0\n")
+    assert opts17.contains("soundCategory_master:0.0\n")
+    assert opts17.contains("onboardAccessibility:false\n")
+    assert opts17.contains("fboEnable:true\n")
+    assert !opts17.contains("inactivityFpsLimit:")
+
+    // Audio environment defaults to ALSOFT_DRIVERS=null and switches to wave on --audio-wav.
+    match mc_driver_audio_env("") {
+        .Ok(ev) => {
+            assert ev.len() == 1u64
+            assert ev[0u64].key == "ALSOFT_DRIVERS"
+            assert ev[0u64].value == "null"
+        },
+        .Err(_) => assert false,
+    }
+    match mc_driver_audio_env("tmp/capture.wav") {
+        .Ok(ev) => {
+            assert ev.len() == 2u64
+            assert ev[0u64].key == "ALSOFT_DRIVERS"
+            assert ev[0u64].value == "wave"
+            assert ev[1u64].key == "ALSOFT_WAVE_OUT"
+            assert ev[1u64].value == "tmp/capture.wav"
+        },
+        .Err(_) => assert false,
+    }
+
+    // Default JVM args include -Xss8m and marrow-agent-core.jar, never retired legacy agent JARs.
+    let jvm26: Vec<str> = mc_driver_build_jvm_args(McDriverJvmSpec {
+        version: "26.1.2"
+        os: .Windows
+        game_dir: "tmp/gd"
+        natives_dir: "tmp/gd/natives"
+        agent_jar: "host/build/marrow-agent-core.jar"
+        bridge_jar: "host/build/marrow-bridge-core.jar"
+        dll_path: "dist/marrow.dll"
+        clot_path: "tmp/pack.clot"
+        mvmap_path: ""
+        mcpt_path: ""
+        headless: true
+    })
+    assert str_vec_contains(jvm26, "-Xss8m")
+    assert str_vec_contains(jvm26, "-javaagent:host/build/marrow-agent-core.jar")
+    assert str_vec_contains(jvm26, "--enable-native-access=ALL-UNNAMED")
+    assert str_vec_contains(jvm26, "-Dmarrow.mc=26.1.2")
+    assert str_vec_contains(jvm26, "-Dmarrow.headless=true")
+    assert !str_vec_contains(jvm26, "-javaagent:host/build/marrow-agent.jar")
+    // Sibling bridge JAR uses manifest Boot-Class-Path, so no -Xbootclasspath/a:.
+    assert !str_vec_contains(jvm26, "-Xbootclasspath/a:host/build/marrow-bridge-core.jar")
+
+    // JRE 8 (1.7.10) omits --enable-native-access and retains -Xss8m.
+    let jvm17: Vec<str> = mc_driver_build_jvm_args(McDriverJvmSpec {
+        version: "1.7.10"
+        os: .Linux
+        game_dir: "tmp/gd17"
+        natives_dir: "tmp/gd17/natives"
+        agent_jar: "custom/marrow-agent-core.jar"
+        bridge_jar: "other/marrow-bridge-core.jar"
+        dll_path: ""
+        clot_path: ""
+        mvmap_path: "tmp/17.mvmap"
+        mcpt_path: ""
+        headless: false
+    })
+    assert str_vec_contains(jvm17, "-Xss8m")
+    assert str_vec_contains(jvm17, "-Xbootclasspath/a:other/marrow-bridge-core.jar")
+    assert str_vec_contains(jvm17, "-Dmarrow.mvmap=tmp/17.mvmap")
+    assert !str_vec_contains(jvm17, "--enable-native-access=ALL-UNNAMED")
+    assert !str_vec_contains(jvm17, "-Dmarrow.headless=true")
+
+    // Kill-tree command vectors.
+    let kwin: Vec<str> = mc_driver_kill_tree_command(4321u64, .Windows, true)
+    assert kwin.len() == 5u64
+    assert kwin[0u64] == "taskkill"
+    assert kwin[1u64] == "/T"
+    assert kwin[2u64] == "/F"
+    assert kwin[3u64] == "/PID"
+    assert kwin[4u64] == "4321"
+    let kterm: Vec<str> = mc_driver_kill_tree_command(4321u64, .Linux, false)
+    assert kterm[0u64] == "kill" && kterm[1u64] == "-TERM" && kterm[3u64] == "-4321"
+    let kkill: Vec<str> = mc_driver_kill_tree_command(4321u64, .Macos, true)
+    assert kkill[0u64] == "kill" && kkill[1u64] == "-KILL" && kkill[3u64] == "-4321"
+}
+
+test "cli_mc_driver_relaunch_plan_ordering_and_msav_safety" {
+    // Single-launch plan without relaunch.
+    let p1: Vec<McDriverPhase> = mc_driver_plan_phases(0u64, 5u64, mc_driver_empty_relaunch(), 0u64, 2u64)
+    assert p1.len() == 4u64
+    assert p1[0u64].name == "launch_1"
+    assert p1[1u64].name == "steps" && p1[1u64].step_count == 5u64
+    assert p1[2u64].name == "quit_1"
+    assert p1[3u64].name == "assertions" && p1[3u64].step_count == 2u64
+
+    // Two-launch persistence plan with preamble, relaunch, .msav checks, and reload_steps.
+    let rel: McDriverRelaunchSpec = McDriverRelaunchSpec {
+        has_relaunch: true
+        reuse_game_dir: true
+        world_name: "marrow_slice"
+        expected_msav_files: ["saves/marrow_slice/data/marrow/laserio.msav", "saves/marrow_slice/data/marrow/jei.msav"]
+    }
+    let p2: Vec<McDriverPhase> = mc_driver_plan_phases(20u64, 142u64, rel, 17u64, 19u64)
+    assert p2.len() == 9u64
+    assert p2[0u64].name == "launch_1" && !p2[0u64].reuse_game_dir
+    assert p2[1u64].name == "preamble" && p2[1u64].step_count == 20u64
+    assert p2[2u64].name == "steps" && p2[2u64].step_count == 142u64
+    assert p2[3u64].name == "quit_1"
+    assert p2[4u64].name == "verify_msav" && p2[4u64].step_count == 2u64
+    assert p2[5u64].name == "launch_2" && p2[5u64].reuse_game_dir
+    assert p2[6u64].name == "reload_steps" && p2[6u64].step_count == 17u64
+    assert p2[7u64].name == "quit_2"
+    assert p2[8u64].name == "assertions" && p2[8u64].step_count == 19u64
+
+    // Parse lifecycle metadata from a JSON object and reject traversal in expected_msav_files.
+    let good_json: str = "{\"world\":{\"name\":\"w1\",\"preset\":\"superflat\"},\"relaunch\":{\"reuse_game_dir\":true,\"world\":\"w1\",\"expected_msav_files\":[\"saves/w1/data/marrow/a.msav\"]},\"reload_steps\":[{\"method\":\"GET\",\"path\":\"/state\"}]}"
+    match mc_driver_parse_scenario_lifecycle(good_json, "", 0.015f64, 0.015f64) {
+        .Ok(ex) => {
+            assert ex.world_name == "w1"
+            assert ex.world_preset == "superflat"
+            assert ex.relaunch.has_relaunch
+            assert ex.relaunch.reuse_game_dir
+            assert ex.relaunch.expected_msav_files.len() == 1u64
+            assert ex.reload_steps.len() == 1u64
+        },
+        .Err(_) => assert false,
+    }
+    let bad_msav: str = "{\"relaunch\":{\"expected_msav_files\":[\"../escape.msav\"]}}"
+    assert mc_driver_parse_scenario_lifecycle(bad_msav, "", 0.015f64, 0.015f64) is .Err(_)
+}
+
+test "cli_mc_driver_help_dry_run_defer_and_strict_wiring" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemClock, std.sys.SystemProcess, sys.SysC } {
+        let cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+        defer { std.sync.Shared.release_mutex(move cap) }
+        provide { TtCaptureStdio(cap) } {
+            // --help exits 0.
+            let rc_h: i32 = cmd_mc_driver(["mc-driver", "--help"])
+            let out_h: str = tt_take_buf(cap)
+            assert rc_h == 0i32
+            assert out_h.contains("usage: marrow mc-driver")
+
+            // Invalid / traversal exits 2.
+            assert cmd_mc_driver(["--nope"]) == 2i32
+            let _ = tt_take_buf(cap)
+            assert cmd_mc_driver(["--prism", "../evil", "--json"]) == 2i32
+            let out_bad: str = tt_take_buf(cap)
+            assert out_bad.contains("\"ok\":false")
+            assert eb_json_is_object(out_bad.trim())
+
+            // --dry-run with synthetic nonexistent Prism root emits valid JSON plan and exits 0.
+            let fake_prism: str = pjoin(std.sys.temp_dir(), "marrow-md-test-prism-${std.sys.Clock.now()}")
+            let rc_dry: i32 = cmd_mc_driver(["mc-driver", "--mc", "26.1.2", "--prism", fake_prism.clone(), "--dry-run", "--json"])
+            let out_dry: str = tt_take_buf(cap)
+            assert rc_dry == 0i32
+            assert eb_json_is_object(out_dry.trim())
+            assert out_dry.contains("\"dry_run\":true")
+            assert out_dry.contains("marrow-agent-core.jar")
+            assert out_dry.contains("marrow-bridge-core.jar")
+            assert out_dry.contains("-Xss8m")
+            assert out_dry.contains("\"audio_mode\":\"null\"")
+
+            // --dry-run with a real relaunch scenario emits ordered lifecycle phases including verify_msav and launch_2.
+            let ws_sc: str = pjoin(eb_find_workspace_ancestor(".") ?? ".", "tests/e2e/scenarios/laserio_jei_live_slice.json")
+            if fs_exists(ws_sc) {
+                let rc_rel: i32 = cmd_mc_driver(["mc-driver", "--mc", "1.21.1", "--prism", fake_prism.clone(), "--scenario", ws_sc, "--dry-run", "--json"])
+                let out_rel: str = tt_take_buf(cap)
+                assert rc_rel == 0i32
+                assert eb_json_is_object(out_rel.trim())
+                assert out_rel.contains("\"verify_msav\"")
+                assert out_rel.contains("\"launch_2\"")
+                assert out_rel.contains("\"reload_steps\"")
+                assert out_rel.contains("\"lwjgl_version\":\"3.4.1\"")
+            }
+
+            // --dry-run for 1.7.10 selects LWJGL 2 (2.9.4-nightly-20150209).
+            let rc_17: i32 = cmd_mc_driver(["--mc", "1.7.10", "--prism", fake_prism, "--dry-run", "--json"])
+            let out_17: str = tt_take_buf(cap)
+            assert rc_17 == 0i32
+            assert out_17.contains("\"lwjgl_version\":\"2.9.4-nightly-20150209\"")
+
+            // Synthetic PrismLauncher meta resolution: 26.1.2 picks LWJGL 3.4.1 & java-runtime-epsilon, 1.7.10 picks LWJGL 2 & jre-legacy.
+            let syn_root: str = pjoin(std.sys.temp_dir(), "marrow-md-syn-${std.sys.Clock.now()}")
+            let syn_cleanup: str = syn_root.clone()
+            defer { fs_remove_tree_quiet(syn_cleanup) }
+            let java_bin: str = if is_win() { "java.exe" } else { "java" }
+            let _m1: bool = fs_mkdir_all(pjoin(syn_root, "meta/net.minecraft"))
+            let _m2: bool = fs_mkdir_all(pjoin(syn_root, "meta/org.lwjgl3"))
+            let _m3: bool = fs_mkdir_all(pjoin(syn_root, "meta/org.lwjgl"))
+            let _m4: bool = fs_mkdir_all(pjoin(syn_root, "libraries/com/mojang/minecraft/26.1.2"))
+            let _m5: bool = fs_mkdir_all(pjoin(syn_root, "java/java-runtime-epsilon/bin"))
+            let _m6: bool = fs_mkdir_all(pjoin(syn_root, "java/jre-legacy/bin"))
+            let _w1: bool = fs_write_text(
+                pjoin(syn_root, "meta/net.minecraft/26.1.2.json"),
+                "{\"version\":\"26.1.2\",\"mainClass\":\"net.minecraft.client.main.Main\",\"assetIndex\":{\"id\":\"30\"},\"requires\":[{\"uid\":\"org.lwjgl3\",\"suggests\":\"3.3.3\"}],\"mainJar\":{\"name\":\"com.mojang:minecraft:26.1.2\"},\"libraries\":[]}",
+            )
+            let _w2: bool = fs_write_text(
+                pjoin(syn_root, "meta/org.lwjgl3/3.4.1.json"),
+                "{\"version\":\"3.4.1\",\"libraries\":[]}",
+            )
+            let _w3: bool = fs_write_text(pjoin(syn_root, "libraries/com/mojang/minecraft/26.1.2/minecraft-26.1.2.jar"), "PK")
+            let _w4: bool = fs_write_text(pjoin(syn_root, "java/java-runtime-epsilon/bin/${java_bin}"), "")
+            let _w5: bool = fs_write_text(pjoin(syn_root, "java/jre-legacy/bin/${java_bin}"), "")
+            let syn_opts: McDriverOptions = mc_driver_default_options()
+            syn_opts.prism_dir = syn_root.clone()
+            match mc_driver_resolve_launch_plan(syn_opts, McDriverLaunchTarget {
+                version: "26.1.2"
+                repo_root: "."
+                game_dir: pjoin(syn_root, "gd")
+                world_name: "arena"
+            }) {
+                .Ok(sp) => {
+                    assert sp.java_found
+                    if std.sys.Env.var("MARROW_JDK25_HOME") is .None {
+                        assert sp.java_exe.contains("java-runtime-epsilon")
+                    }
+                    assert sp.lwjgl_version == "3.4.1"
+                    assert sp.asset_index == "30"
+                    assert sp.classpath.len() == 1u64
+                    assert sp.missing_jars.len() == 0u64
+                    assert str_vec_contains(sp.game_args, "--quickPlaySingleplayer")
+                    assert str_vec_contains(sp.game_args, "arena")
+                },
+                .Err(_) => assert false,
+            }
+            let (j8_path, j8_ok) = mc_driver_find_java("1.7.10", syn_root, "")
+            assert j8_ok
+            assert j8_path.len() > 0u64
+            // Missing scenario file exits 2.
+            let rc_ms: i32 = cmd_mc_driver(["--scenario", "nonexistent_scenario_xyz.json", "--dry-run"])
+            let _ = tt_take_buf(cap)
+            assert rc_ms == 2i32
+        }
+
+        // Verify defer cleanup removes temp gameDir when keep=false and preserves when keep=true.
+        let tmp_drop: str = pjoin(std.sys.temp_dir(), "marrow-md-defer-drop-${std.sys.Clock.now()}")
+        let tmp_keep: str = pjoin(std.sys.temp_dir(), "marrow-md-defer-keep-${std.sys.Clock.now()}")
+        md_test_create_and_defer_cleanup(tmp_drop, false)
+        assert !fs_exists(tmp_drop)
+        md_test_create_and_defer_cleanup(tmp_keep, true)
+        assert fs_exists(tmp_keep)
+        fs_remove_tree_quiet(tmp_keep)
+        assert !fs_exists(tmp_keep)
+
+        // Strict-wiring scan: 0 violations on both files.
+        let ws_root: str = eb_find_workspace_ancestor(".") ?? "."
+        let files: [str; 2] = ["cli/cmd_mc_driver.blood", "cli/cmd_mc_driver_tests.blood"]
+        let checked: u64 = 0u64
+        let fi: u64 = 0u64
+        while fi < 2u64 {
+            if fs_read_text(pjoin(ws_root, files[fi])) is .Some(src) {
+                let vs: Vec<WiringViolation> = Vec.new<WiringViolation>()
+                scan_strict_wiring_blood(files[fi], src, mut vs)
+                assert vs.len() == 0u64
+                checked += 1u64
+            }
+            fi += 1u64
+        }
+        assert checked == 2u64
+    }
+}
