@@ -21,7 +21,7 @@ export const ARCHITECTURE_EXTRA_GUIDES: DocPage[] = [
         type: "callout",
         tone: "status",
         title: "Bloodstream presets vs. glsl Core-profile compiler",
-        text: "`mods/bloodstream` defaults to **Off** (`0`) and ships **30** built-in 28-float LDR grading presets (`31` catalog entries total) uploaded straight into `BloodUbo` for instant swapping with zero GLSL recompilation on standalone vanilla `1.21.1` and `26.1.2`. Those presets are original single-pass LDR grading approximations, not upstream third-party `.zip` shaderpacks. `packages/core/glsl` is the separate clean-room compiler for multi-pass OptiFine and Iris style `.zip` archives, including the GLSL `120` to `330` / `410` Core upgrader (`compat.blood`). Across 5 external packs x 3 dimensions, **1,200/1,200** pass pairs (**2,400/2,400** stages) pass `glslangValidator -l` at GLSL `330`/`410` Core over **101** `GlDispatch` ops; composite `BSL` renders live today, **100%** of live `gbuffers_*` and `shadow` stages compile and link cleanly (**22/22** canonical geometry stages compile and deduplicate behind opt-in `bloodstream.gbuffers_enabled`), and the `-2` slug recompile loop is fixed. Live G-buffer and shadow frame wiring is still in progress, so live cast shadows are not visible yet (controlled standalone FPS receipts remain pending).",
+        text: "`mods/bloodstream` defaults to **Off** (`0`) and ships **30** built-in 28-float LDR grading presets (`31` catalog entries total) uploaded straight into `BloodUbo` for instant swapping with zero GLSL recompilation on standalone vanilla `1.21.1` and `26.1.2`. Those presets are original single-pass LDR grading approximations, not upstream third-party `.zip` shaderpacks. `packages/core/glsl` is the separate clean-room compiler for multi-pass OptiFine and Iris style `.zip` archives, including the GLSL `120` to `330` / `410` Core upgrader (`compat.blood`). Across 5 external packs x 3 dimensions, **1,200/1,200** pass pairs (**2,400/2,400** stages) pass `glslangValidator -l` at GLSL `330`/`410` Core over **101** `GlDispatch` ops; in `v9` live runs on unmodified vanilla `1.21.1`, **4/4** passed with `0` GL errors, `0` GLSL compile/link errors, and `0` traps: `BSL` sky is fixed, fused `bloodstream` (`bs-v9.clot`) activates live matching built-in `BSL`, and `Complementary Reimagined` gained shaded 3D clouds and blue water. Follow-up `v10` fixes (`e5214a2`, `106193a`, `187b812`, `1e83a4b`, `f3d2366`, `d25ecd9`, including recycled-FBO hot-switch invalidation and `oldLighting`/`separateAo` sync) have landed and `v10` live shader verification is running now for the remaining `v9` visual defects (geometry-stage sampler binding for `MakeUp-UltraFast` sky and `Complementary Reimagined` terrain, `BSL` lower-horizon band, and pre-water deferred pass). Full 3-trial idle `bench-ab` FPS receipts remain in progress.",
       },
       {
         type: "table",
@@ -37,7 +37,7 @@ export const ARCHITECTURE_EXTRA_GUIDES: DocPage[] = [
             "glsl PassGraph compiler",
             "Multi-pass `.zip` archives under `shaders/` (`shaders.properties`, `block.properties`, `.vsh`/`.fsh`/`.gsh`)",
             "Full `#include` expansion, option scanning, stage fallback resolution, and 7-phase `CompiledPassGraph`",
-            "Composite `BSL` live; `100%` of live `gbuffers_*` + `shadow` stages compile and link (`22/22` geometry stages behind opt-in `bloodstream.gbuffers_enabled`); live G-buffer/shadow frame wiring in progress",
+            "`v9` live `4/4` on vanilla `1.21.1` (`0` GL errors, `0` traps); `v10` fixes landed and live verification is running now",
           ],
           [
             "glsl Core upgrader",
@@ -217,15 +217,15 @@ pub fn inspect_graph(g: glsl.CompiledPassGraph) {
         type: "table",
         headers: ["Shaderpack", "Shadow map config", "Core 330 & 410", "Runtime status"],
         rows: [
-          ["BSL", "`2048 px`", "Compiles & links (100%)", "Composite live; `22/22` geometry stages opt-in; live G-buffer/shadow frame wiring in progress"],
-          ["Complementary Reimagined", "`2048 px`", "Compiles & links (100%)", "Voxel clouds and `-2` slug loop fixed; live wiring and parity re-verification in progress"],
-          ["MakeUp-UltraFast", "`840 px`", "Compiles & links (100%)", "`840 px` config; `-2` slug loop fixed; live wiring and fog parity re-verification in progress"],
-          ["Bliss", "`2048 px`", "Compiles & links (100%)", "`-2` slug loop fixed; live wiring and sky parity re-verification in progress"],
+          ["BSL", "`2048 px`", "Compiles & links (100%)", "`v9` live (`0` GL errors); sky fixed, fused `bs-v9.clot` matches built-in; lower-horizon band in `v10`"],
+          ["Complementary Reimagined", "`2048 px`", "Compiles & links (100%)", "`v9` live (`0` GL errors); shaded 3D clouds and blue water; terrain samplers and pre-water deferred in `v10`"],
+          ["MakeUp-UltraFast", "`840 px`", "Compiles & links (100%)", "`v9` live (`0` GL errors); sky sampler binding in `v10`"],
+          ["Bliss", "`2048 px`", "Compiles & links (100%)", "`v9` live (`0` GL errors); `v10` parity checks running"],
         ],
       },
       {
         type: "p",
-        text: "Across 5 packs x 3 dimensions, `glsl.upgrade_to_core` (`packages/core/glsl/compat.blood`) passes **1,200/1,200** pass pairs (**2,400/2,400** stages) through `glslangValidator -l` from legacy GLSL `120` compatibility syntax to `#version 330 core` / `#version 410 core`. Composite `BSL` renders live today, **100%** of live `gbuffers_*` and `shadow` stages compile and link cleanly (**22/22** canonical geometry stages compile and deduplicate behind opt-in `bloodstream.gbuffers_enabled`), and the `-2` slug recompile loop is fixed while live G-buffer and shadow frame wiring is still in progress (live cast shadows are not visible yet). Because macOS caps OpenGL at `4.1 Core` (where `layout(binding = N)` is rejected on samplers and UBOs), `glsl.UpgradeOpts.new(410u16)` enables `strip_layout_binding` automatically whenever `target_version <= 410` and returns the stripped `(uniform_name, binding)` pairs in `UpgradeResult.bindings` for `glUniform1i` and `glUniformBlockBinding`.",
+        text: "Across 5 packs x 3 dimensions, `glsl.upgrade_to_core` (`packages/core/glsl/compat.blood`) passes **1,200/1,200** pass pairs (**2,400/2,400** stages) through `glslangValidator -l` from legacy GLSL `120` compatibility syntax to `#version 330 core` / `#version 410 core`. In `v9` live runs on unmodified vanilla `1.21.1`, **4/4** passed with `0` GL errors, `0` GLSL compile/link errors, and `0` traps (`BSL` sky fixed, fused `bloodstream` matches built-in `BSL`, and `Complementary Reimagined` gained shaded 3D clouds and blue water); `v10` fixes have landed and live verification for the remaining `v9` visual defects is running now. Because macOS caps OpenGL at `4.1 Core` (where `layout(binding = N)` is rejected on samplers and UBOs), `glsl.UpgradeOpts.new(410u16)` enables `strip_layout_binding` automatically whenever `target_version <= 410` and returns the stripped `(uniform_name, binding)` pairs in `UpgradeResult.bindings` for `glUniform1i` and `glUniformBlockBinding`.",
       },
       {
         type: "code",
@@ -354,7 +354,7 @@ test "minimal shaderpack resolves fallback and formats" {
         type: "callout",
         tone: "status",
         title: "Build and benchmark status",
-        text: "`mods/vessel`, `packages/core/patch` (`MCPT1`, `29` targets, `6,813 B`, `7c6f517`), and `packages/core/mappings` (`MVMAP`) compile and pass unit and property tests today, and `marrow fuse --compile` embeds `MCPT1` (`marrow/mcpt1`) directly into `.clot`. The unified multi-release `host-core` agent (`marrow-agent-core.jar`) passes all **40/40** registered `host-core` suites (`0` unregistered, `20c4a5f`, adding `ProxyEntityFactoryTest` `183/183` with `8` classfiles verified after `39/39` in `d38db65`) across all 3 Minecraft versions (`1.7.10`, `1.21.1`, `26.1.2`, alongside `VesselLightSimTest` `260/260`, `VesselServerAccelTest` `583/583`, `VesselPerfBenchTest`, the 29-target `PatcherV2Test` golden (`ce20bb5`), `ShaderGbufferBridgeTest`, `ShaderShadowPassDriverTest`, and `VanillaPortBusBridgeTest`; 40 on JDK 25 with **0** `sun.misc.Unsafe` warnings, 3 repeated with forced JNI, 40 on JRE 8 when available), backed by byte-exact `CrossLangWireTest` checks (`526/526`) and **2,725** `javap`-verified `MVMAP` entries (`625` `1.7.10` + `1,021` `1.21.1` + `1,079` `26.1.2`, `374,659 B` total, `0` JAR errors, `2d3e6fc`). Live JVM/OpenGL hookup and multi-machine hardware A/B parity runs are still pending, so no FPS or heap-reduction numbers are published yet.",
+        text: "`mods/vessel`, `packages/core/patch` (`MCPT1`, `34` targets, `7,670 B`, `c4f3765`), and `packages/core/mappings` (`MVMAP`) compile and pass unit and property tests today, and `marrow fuse --compile` embeds `MCPT1` (`marrow/mcpt1`) directly into `.clot`. The unified multi-release `host-core` agent (`marrow-agent-core.jar`) passes all **40/40** registered `host-core` suites (`0` warnings, `0` unregistered, including `ProxyEntityFactoryTest`, `VesselLightSimTest`, `VesselServerAccelTest`, `VesselPerfBenchTest`, the prior 29-entry embedded `PatcherV2Test` golden (`ce20bb5`), `ShaderGbufferBridgeTest`, `ShaderShadowPassDriverTest`, and `VanillaPortBusBridgeTest`; 40 on JDK 25 with **0** `sun.misc.Unsafe` warnings, 3 repeated with forced JNI, 40 on JRE 8 when available) across all 3 Minecraft versions (`1.7.10`, `1.21.1`, `26.1.2`), backed by byte-exact `CrossLangWireTest` checks (**900/900** on JDK 25 FFM, forced JNI, and JRE 8) and **2,851** `javap`-verified `MVMAP` entries (`640` `1.7.10` + `1,073` `1.21.1` + `1,138` `26.1.2`, `393,041 B` total, `0` JAR errors, `b407a09`). Full 3-trial idle `bench-ab` runs across all three machines are still in progress, so no FPS or RSS numbers are published yet.",
       },
       {
         type: "h2",
@@ -432,7 +432,7 @@ test "minimal shaderpack resolves fallback and formats" {
       },
       {
         type: "p",
-        text: "`patch.vessel_aot_patch_set()` supplies all `29` built-in Vessel `MCPT1` targets (`6,813 B`, `21` client / `10` server active on `1.21.1` [`wire.MC_1_21_1 = 12101`, `19/19` owner classes verified], `23` client / `10` server on `26.1.2` [`wire.MC_26_1_2 = 260102`, `20/20` owner classes verified], `0` on `1.7.10`, `0` `VerifyError`s via JDK 25 `ClassFile.of().verify`, `7c6f517`). Auxiliary flags such as `PATCH_FLAG_OPTIONAL`, `PATCH_FLAG_STATIC_TARGET`, `PATCH_FLAG_CLIENT_ONLY`, `PATCH_FLAG_SERVER_ONLY`, `PATCH_FLAG_PASS_THIS`, `PATCH_FLAG_PASS_ARGS`, and `PATCH_FLAG_RELOAD_SCOPED` are preserved verbatim in each 64-byte entry.",
+        text: "`patch.vessel_aot_patch_set()` supplies all `34` built-in Vessel `MCPT1` targets (`7,670 B`, `25` client / `11` server active on `1.21.1` [`wire.MC_1_21_1 = 12101`] and `26.1.2` [`wire.MC_26_1_2 = 260102`], `0` on `1.7.10`, `20/20` owner classes verified with `0` `VerifyError`s via JDK 25 `ClassFile.of().verify`, `c4f3765`). Auxiliary flags such as `PATCH_FLAG_OPTIONAL`, `PATCH_FLAG_STATIC_TARGET`, `PATCH_FLAG_CLIENT_ONLY`, `PATCH_FLAG_SERVER_ONLY`, `PATCH_FLAG_PASS_THIS`, `PATCH_FLAG_PASS_ARGS`, and `PATCH_FLAG_RELOAD_SCOPED` are preserved verbatim in each 64-byte entry.",
       },
       {
         type: "code",
@@ -443,7 +443,7 @@ test "minimal shaderpack resolves fallback and formats" {
 import patch
 import wire
 
-/// Packs Vessel's 29 built-in AOT targets plus one optional custom hook into MCPT1 bytes.
+/// Packs Vessel's 34 built-in AOT targets plus one optional custom hook into MCPT1 bytes.
 pub fn build_patch_table() -> Vec<u8> fails { patch.PatchError } {
     let b: patch.PatchSetBuilder = patch.PatchSetBuilder.new()
     let builtin: Vec<patch.PatchTarget> = patch.vessel_aot_patch_set()
@@ -465,7 +465,7 @@ pub fn build_patch_table() -> Vec<u8> fails { patch.PatchError } {
 
     let raw: Vec<u8> = patch.PatchSetBuilder.finish(move b)?
     assert patch.mcpt_verify(raw.view_of())
-    assert patch.mcpt_count(raw.view_of()) == 30u32
+    assert patch.mcpt_count(raw.view_of()) == 35u32
     raw
 }`,
       },
@@ -476,7 +476,7 @@ pub fn build_patch_table() -> Vec<u8> fails { patch.PatchError } {
       },
       {
         type: "p",
-        text: "`MCPT1` always records Mojang internal names (slash-separated, never `.`-separated). To rewrite obfuscated targets without shipping text parsers inside `marrow-agent-core.jar`, `packages/core/mappings` (`mvmap.blood`, Tier 2) compiles mappings into the compact `MVMAP` v1 binary table: an 8-byte magic header (`\"MVMAP\\0\\0\\1\"`), a `32 B` `MVMAP_HEADER_BYTES` header, `36 B` `MVMAP_ENTRY_BYTES` records sorted by `xxh64(canonical_key, 0)` for `O(log N)` binary search, a UTF-8 string pool, and a trailing `32 B` `MVMAP_CHECKSUM_BYTES` BLAKE3-256 digest. Built-in tables (`packages/core/mappings/builtin.blood`) ship **2,725** `javap`-verified entries across `1.7.10` (`625`, `67,806 B`), `1.21.1` (`1,021`, `125,824 B`), and `26.1.2` (`1,079`, `181,029 B`), `374,659 B` total, with `0` JAR errors (`2d3e6fc`).",
+        text: "`MCPT1` always records Mojang internal names (slash-separated, never `.`-separated). To rewrite obfuscated targets without shipping text parsers inside `marrow-agent-core.jar`, `packages/core/mappings` (`mvmap.blood`, Tier 2) compiles mappings into the compact `MVMAP` v1 binary table: an 8-byte magic header (`\"MVMAP\\0\\0\\1\"`), a `32 B` `MVMAP_HEADER_BYTES` header, `36 B` `MVMAP_ENTRY_BYTES` records sorted by `xxh64(canonical_key, 0)` for `O(log N)` binary search, a UTF-8 string pool, and a trailing `32 B` `MVMAP_CHECKSUM_BYTES` BLAKE3-256 digest. Built-in tables (`packages/core/mappings/builtin.blood`) ship **2,851** `javap`-verified entries across `1.7.10` (`640`, `69,532 B`), `1.21.1` (`1,073`, `132,482 B`), and `26.1.2` (`1,138`, `191,027 B`), `393,041 B` total, with `0` JAR errors (`b407a09`).",
       },
       {
         type: "p",
@@ -602,11 +602,11 @@ test "vessel vanilla parity disables all ten modules" {
     short: "Multi-tier packages",
     readTime: "6 min",
     summary:
-      "How Marrow's 84-package strict DAG (411 edges, Tier 0 prim through Tier 7 runtime), marrow check --strict-wiring, manifest v2 capability-scoped provide, and the MVT1 abi_vtable boundary keep builds acyclic and sandboxed.",
+      "How Marrow's 84-package strict DAG (410 edges, Tier 0 prim through Tier 7 runtime), marrow check --strict-wiring, manifest v2 capability-scoped provide, and the MVT1 abi_vtable boundary keep builds acyclic and sandboxed.",
     blocks: [
       {
         type: "p",
-        text: "Marrow organizes all **84** workspace members declared in `workspace.blood` (**411** dependency edges, **0** cycles, **0** upward deps, **0** refused tests, `9aabae4`) into **8** numbered tiers (`0` through `7`), enforced by `package_tier` and `find_workspace_dag_violation` in `cli/cmd_new_check.blood`. A strict upward-only graph stops circular imports, keeps OS and GPU symbols out of pure game math, and prevents every package from reinventing endian or hashing helpers.",
+        text: "Marrow organizes all **84** workspace members declared in `workspace.blood` (**410** dependency edges, **0** cycles, **0** upward deps, **0** refused tests, **0** strict-wiring violations, `e7092bd` dropping `probe` from `mods/bloodstream`) into **8** numbered tiers (`0` through `7`), enforced by `package_tier` and `find_workspace_dag_violation` in `cli/cmd_new_check.blood`. A strict upward-only graph stops circular imports, keeps OS and GPU symbols out of pure game math, and prevents every package from reinventing endian or hashing helpers.",
       },
       {
         type: "h2",
@@ -712,14 +712,14 @@ marrow check --strict-wiring --json`,
         type: "table",
         headers: ["Verified check", "Result"],
         rows: [
-          ["Workspace DAG", "`84` packages (`Tier 0..7`), `411` edges, `0` cycles, `0` upward deps (`9aabae4`)"],
-          ["Test suite & strict wiring", "`0` refused tests; `0` strict-wiring violations (all 6 legacy harness scripts retired); `8` `marrow prop` suites"],
+          ["Workspace DAG", "`84` packages (`Tier 0..7`), `410` edges, `0` cycles, `0` upward deps, `0` strict-wiring violations (`e7092bd`)"],
+          ["Test suite & strict wiring", "`0` refused tests; `0` strict-wiring violations (all 6 legacy harness scripts retired); `8` `marrow prop` suites (`800/800` property checks)"],
           ["Single native CLI", "`41` CLI commands (including `mvmap`, `e2e`, `record`, `mc-driver`, `test-tiers`, `bench-ab`, `bench-all`, `mod-parity`, `capture-site`, `extract-baselines`, `prop`, `parity`, `snapshot`, `sdk install`, `audit-mods`, `gen-200-mods`)"],
           ["OpenGL dispatch & shaders", "`101` `GlDispatch` GL 3.3/4.1 Core ops; `4,096`-slot lazy multi-layer item icon atlas; zero-GL empty `HOOK_HUD_2D`; `1,200/1,200` pass pairs (`2,400/2,400` stages) pass `glslangValidator -l` across 5 packs x 3 dimensions at GLSL 330/410 Core; `100%` of live `gbuffers_*` + `shadow` stages compile and link (`22/22` geometry stages behind opt-in `bloodstream.gbuffers_enabled`; live G-buffer/shadow frame wiring in progress)"],
-          ["MVMAP mappings", "`2,725` `javap`-verified entries across `1.7.10` (`625`: `126/187/312`, `67,806 B`), `1.21.1` (`1,021`: `254/193/574`, `125,824 B`), and `26.1.2` (`1,079`: `298/194/587`, `181,029 B`), `374,659 B` total, `0` JAR errors (`2d3e6fc`)"],
+          ["MVMAP mappings", "`2,851` `javap`-verified entries across `1.7.10` (`640`: `127/187/326`, `69,532 B`), `1.21.1` (`1,073`: `266/205/602`, `132,482 B`), and `26.1.2` (`1,138`: `314/207/617`, `191,027 B`), `393,041 B` total, `0` JAR errors (`b407a09`)"],
           ["Vanilla recipes & fonts", "`2,805/2,805` vanilla `1.21.1` + `26.1.2` recipes compiled (`0` dropped); active `ascii.png`, `nonlatin_european.png`, and `default.json` fonts from `ResourceManager` / JAR"],
-          ["Host bridge & wire ABI", "`40/40` registered `host-core` suites (`marrow-agent-core.jar`, `0` unregistered, `20c4a5f`, adding `ProxyEntityFactoryTest` `183/183` with `8` classfiles verified after `39/39` in `d38db65`, alongside `VesselLightSimTest` `260/260`, `VesselServerAccelTest` `583/583`, `VesselPerfBenchTest`, and `CrossLangWireTest` `526/526`; 40 on JDK 25 with `0` `sun.misc.Unsafe` warnings, 3 repeated with forced JNI, 40 on JRE 8 when available) across all 3 MC versions (legacy `host/agent*` retired)"],
-          ["Live 3-version world entry", "All `3/3` vanilla versions (`1.7.10`, `1.21.1`, `26.1.2`) enter a real world live with `17` mods (`0` traps); `0` tag/model load errors on `1.21.1`/`26.1.2`; `1.7.10` missing textures cut from `666` to `26`; `175/176` JEI page-1 icons filled"],
+          ["Host bridge & wire ABI", "`40/40` registered `host-core` suites (`marrow-agent-core.jar`, `0` unregistered, `20c4a5f`, adding `ProxyEntityFactoryTest` `183/183` with `8` classfiles verified after `39/39` in `d38db65`, alongside `VesselLightSimTest` `260/260`, `VesselServerAccelTest` `583/583`, `VesselPerfBenchTest`, and `CrossLangWireTest` `900/900` on JDK 25 FFM, forced JNI, and JRE 8; 40 on JDK 25 with `0` `sun.misc.Unsafe` warnings, 3 repeated with forced JNI, 40 on JRE 8 when available) across all 3 MC versions (legacy `host/agent*` retired)"],
+          ["Live 3-version world entry", "All `3/3` vanilla versions (`1.7.10`, `1.21.1`, `26.1.2`) enter a real world live with `17` mods (`0` traps); `0` tag/model load errors on `1.21.1`/`26.1.2`; `1.7.10` `0` live missing-texture `FileNotFoundException` (`666 -> 0` in `all17-v4`); `176/176` JEI page-1 and page-2 icons filled (`all18-v5`; `all18-v6` finishing)"],
           ["Native runtime sizes", "Win x64 `marrow.dll` `3.70 MiB` (`3,875,840 B`), `marrow-bridge-core.jar` `93,018 B`, `marrow-agent-core.jar` `1,994,483 B`, core total `5.69 MiB` (`5,963,341 B`; Fabric + API is `1.07x` and NeoForge is `2.61x` that size); macOS ARM64 `libmarrow.dylib` `3.59 MiB` (`3,760,704 B`, `blood 0.0.13`, `d006aaf`); `pack_clot` pending (`bundle_sizes.json`)"],
         ],
       },

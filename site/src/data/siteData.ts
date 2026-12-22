@@ -75,7 +75,7 @@ export const SITE_COUNTS = {
   workspacePackages: 84,
   hooks: 45,
   sdkV2Opcodes: 118,
-  mvmapEntries: 2725,
+  mvmapEntries: 2851,
   hostCoreSuites: 40,
   clotSections: 16,
   gradingPresets: 30,
@@ -201,11 +201,11 @@ export interface ModPortEntry {
 }
 
 export const MOD_PORTS: readonly ModPortEntry[] = [
-  { name: "LaserIO", license: "MIT", status: "Prototype slice", active: true },
-  { name: "Ender IO", license: "Unlicense / CC0", status: "Sim & assets" },
-  { name: "Refined Storage", license: "MIT", status: "Sim & assets" },
-  { name: "Mekanism", license: "MIT", status: "Sim & assets" },
-  { name: "JEI", license: "MIT", status: "Sim & assets" },
+  { name: "LaserIO", license: "MIT", status: "Catalog parity; live WIP", active: true },
+  { name: "Ender IO", license: "Unlicense / CC0", status: "Catalog parity; live WIP" },
+  { name: "Refined Storage", license: "MIT", status: "Catalog parity; live WIP" },
+  { name: "Mekanism", license: "MIT", status: "Catalog parity; live WIP" },
+  { name: "JEI", license: "MIT", status: "Catalog parity; live WIP" },
 ];
 
 export type McVersion = "1.7.10" | "1.21.1" | "26.1.2";
@@ -490,59 +490,58 @@ export interface GlslVerifiedPack {
 }
 
 // External OptiFine/Iris shaderpacks: 1,200/1,200 pass pairs (2,400/2,400 stages) pass
-// glslangValidator -l across 5 packs x 3 dimensions at GLSL 330/410 Core, and 100% of live
-// gbuffers_* and shadow stages compile and link cleanly (22/22 canonical geometry stages compile
-// and deduplicate behind opt-in bloodstream.gbuffers_enabled). Built-in LDR grading presets render
-// live; live G-buffer and shadow frame wiring is still in progress (no live cast shadows yet).
-// Uncontrolled dev-machine FPS numbers are omitted; standalone A/B receipts stay pending.
+// glslangValidator -l across 5 packs x 3 dimensions at GLSL 330/410 Core. Built-in LDR grading
+// presets render live. In v9 live runs on unmodified vanilla 1.21.1, 4/4 passed with 0 GL errors,
+// 0 GLSL compile/link errors, and 0 traps; v10 fixes have landed and live verification is running.
+// Uncontrolled dev-machine FPS numbers are omitted; full 3-trial idle bench-ab receipts stay pending.
 export const GLSL_VERIFIED_PACKS: readonly GlslVerifiedPack[] = [
   {
     id: "bsl",
     name: "BSL",
     shadowResPx: 2048,
-    summary: "100% of gbuffers_* and shadow stages compile and link at GLSL 330/410 Core (2048px shadow map config). Composite pass is live; 22/22 geometry stages compile behind opt-in bloodstream.gbuffers_enabled while live G-buffer and shadow frame wiring is still in progress.",
+    summary: "100% of gbuffers_* and shadow stages compile and link at GLSL 330/410 Core (2048px shadow map config). In v9 live vanilla 1.21.1 runs (0 GL errors), BSL sky is fixed and fused bloodstream (bs-v9.clot) matches built-in BSL; the lower-horizon band is tracked for v10.",
     highlights: [
-      "RGBA16F and R11F_G11F_B10F buffer formats",
-      "Composite live; 22/22 geometry stages opt-in (live G-buffer/shadow wiring in progress)",
+      "Sky fixed; fused bloodstream (bs-v9.clot) matches built-in BSL",
+      "v9 live run passed with 0 GL errors; lower-horizon band tracked for v10",
       "#line-accurate #include expansion",
     ],
-    status: "Composite live; wiring in progress",
+    status: "v9 live (sky fixed); v10 defects open",
   },
   {
     id: "comp-reimagined",
     name: "Complementary Reimagined",
     shadowResPx: 2048,
-    summary: "100% of gbuffers_* and shadow stages compile and link at GLSL 330/410 Core (2048px shadow map config). Voxel clouds and the -2 slug recompile loop are fixed; live G-buffer/shadow frame wiring and parity re-verification are in progress.",
+    summary: "100% of gbuffers_* and shadow stages compile and link at GLSL 330/410 Core (2048px shadow map config). In v9 live vanilla 1.21.1 runs (0 GL errors), shaded 3D clouds and blue water render; geometry-stage terrain sampler binding and pre-water deferred pass are tracked for v10.",
     highlights: [
-      "Voxel clouds fixed visually; -2 slug recompile loop fixed",
-      "Live G-buffer/shadow wiring and parity re-verification in progress; controlled A/B FPS pending",
+      "Shaded 3D clouds and blue water in v9 live runs (0 GL errors)",
+      "Geometry-stage terrain sampler binding and pre-water deferred pass tracked for v10",
       "Conditional DRAWBUFFERS and RENDERTARGETS",
     ],
-    status: "Compiles 100%; wiring in progress",
+    status: "v9 live (clouds/water); v10 defects open",
   },
   {
     id: "makeup-ultrafast",
     name: "MakeUp-UltraFast",
     shadowResPx: 840,
-    summary: "100% of gbuffers_* and shadow stages compile and link at GLSL 330/410 Core (840px shadow map config). The -2 slug recompile loop is fixed; live G-buffer/shadow frame wiring and fog parity re-verification are in progress.",
+    summary: "100% of gbuffers_* and shadow stages compile and link at GLSL 330/410 Core (840px shadow map config). v9 live vanilla 1.21.1 run passed with 0 GL errors; geometry-stage sky sampler binding is tracked for v10.",
     highlights: [
       "Conditional shadowMapResolution (840px config)",
-      "-2 slug recompile loop fixed; live wiring and fog parity in progress",
+      "v9 live run passed with 0 GL errors; sky sampler binding tracked for v10",
       "Custom RPN uniform evaluation",
     ],
-    status: "Compiles 100%; wiring in progress",
+    status: "v9 live (0 GL errors); v10 defects open",
   },
   {
     id: "bliss",
     name: "Bliss",
     shadowResPx: 2048,
-    summary: "100% of gbuffers_* and shadow stages compile and link at GLSL 330/410 Core (2048px shadow map config). The -2 slug recompile loop is fixed; live G-buffer/shadow frame wiring and sky parity re-verification are in progress.",
+    summary: "100% of gbuffers_* and shadow stages compile and link at GLSL 330/410 Core (2048px shadow map config). v9 live vanilla 1.21.1 run passed with 0 GL errors; remaining v10 visual parity checks and controlled A/B FPS runs are pending.",
     highlights: [
       "R11F_G11F_B10F colortex targets",
-      "-2 slug recompile loop fixed; live wiring and sky parity in progress",
+      "v9 live run passed with 0 GL errors; v10 parity and A/B FPS pending",
       "Phase-scoped texture overrides",
     ],
-    status: "Compiles 100%; wiring in progress",
+    status: "v9 live (0 GL errors); v10 checks open",
   },
 ];
 
@@ -1266,7 +1265,7 @@ export interface EraComparison {
 }
 
 // Mapping counts verified directly against packages/core/mappings/builtin.blood
-// (2,725 javap-verified MVMAP entries total: 625 + 1,021 + 1,079; 374,659 B; 0 JAR errors, 2d3e6fc).
+// (2,851 javap-verified MVMAP entries total: 640 + 1,073 + 1,138; 393,041 B; 0 JAR errors, b407a09).
 export const ERA_COMPARISONS: readonly EraComparison[] = [
   {
     version: "1.7.10",
@@ -1275,10 +1274,10 @@ export const ERA_COMPARISONS: readonly EraComparison[] = [
     adapter: "host-core (--release 8)",
     status: "10/10 captures live",
     tone: "live",
-    mappings: { classes: 126, fields: 187, methods: 312 },
+    mappings: { classes: 127, fields: 187, methods: 326 },
     imageSrc: "/media/standalone-1710-title.webp",
     imageAlt: "Unmodified vanilla Minecraft 1.7.10 title screen running Marrow's Mojangles vitals HUD with zero Forge or LWJGL3ify",
-    note: "10/10 cold-start 200 OK PNG captures (fboEnable:true, zero Forge, clean exit 0 in 6.16 s) plus live world entry with 17 mods, 0 traps, and missing textures cut from 666 to 26.",
+    note: "10/10 cold-start 200 OK PNG captures (fboEnable:true, zero Forge, clean exit 0 in 6.16 s) plus live world entry with 17 mods, 0 traps, and 0 missing-texture FileNotFoundException entries (down from 666).",
   },
   {
     version: "1.21.1",
@@ -1287,7 +1286,7 @@ export const ERA_COMPARISONS: readonly EraComparison[] = [
     adapter: "host-core (versions/25)",
     status: "Runtime live",
     tone: "live",
-    mappings: { classes: 254, fields: 193, methods: 574 },
+    mappings: { classes: 266, fields: 205, methods: 602 },
     note: "Java 25 ClassFile API + FFM bridge; enters a real world live with 17 mods, 0 traps, and 0 tag or model load errors.",
   },
   {
@@ -1297,7 +1296,7 @@ export const ERA_COMPARISONS: readonly EraComparison[] = [
     adapter: "host-core (versions/25)",
     status: "Runtime live",
     tone: "live",
-    mappings: { classes: 298, fields: 194, methods: 587 },
+    mappings: { classes: 314, fields: 207, methods: 617 },
     imageSrc: "/media/docs/quickstart-title.webp",
     imageAlt: "Unmodified vanilla Minecraft 26.1.2 cherry-blossom title screen running Marrow's vitals HUD",
     note: "Unobfuscated vanilla host with native FFM fast-path; enters a real world live with 17 mods, 0 traps, and 0 tag or model load errors.",

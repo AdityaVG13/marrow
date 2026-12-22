@@ -8,25 +8,25 @@ const OTHER_PORTS = [
     name: "JEI",
     pkg: "jei",
     license: "MIT",
-    desc: "Item index, recipe and use lookup across 58 data-driven categories, and transfer.",
+    desc: "40 keybinds, DAG recipe tree and BOM calculator (1x/16x/64x), bookmark groups, ^color search, and JUT2 cheat give.",
   },
   {
     name: "Refined Storage 2",
     pkg: "refinedstorage",
     license: "MIT",
-    desc: "20 interactive storage, crafting, pattern, fluid, and wireless screens across 28 node kinds.",
+    desc: "352/352 upstream blocks (368 total), 423 items, lossless 64-bit inventory hashes, and 6 keybinds.",
   },
   {
     name: "Ender IO",
     pkg: "enderio",
     license: "CC0",
-    desc: "4-in-1 conduits, painted facades, 26 interactive screens, Soul Vial, and Dark Steel gear.",
+    desc: "825/825 blocks (838 total), 939/939 real items (982 total), conduits, painted facades, and Modded Conduits.",
   },
   {
     name: "Mekanism",
     pkg: "mekanism",
     license: "MIT",
-    desc: "7-metal 5x ore chains, 8 multiblocks, 34 screens, Robit, and modular MekaSuit.",
+    desc: "Mekanism + Generators: 228/228 registered blocks, 414/414 items, 22 fluids, 67 chemicals, 2 entities, 10 keybinds, 11 vanilla worldgen features.",
   },
 ] as const;
 
@@ -64,7 +64,7 @@ export function ModsShowcaseBeat() {
               />
             )}
           </div>
-          <figcaption>LaserIO 3D nodes and beams (MIT, unofficial port).</figcaption>
+          <figcaption>LaserIO 3D nodes and beams: 3/3 blocks, 20/20 items, inline LIOM1 metadata (MIT, unofficial port).</figcaption>
         </figure>
 
         <figure className="home-media-fig">
@@ -100,8 +100,10 @@ export function ModsShowcaseBeat() {
       </ul>
 
       <p className="hero-caption">
-        All five are unofficial Blood ports preserving upstream permissive licenses. Live in-game
-        parity captures for the remaining four are in progress.
+        All five are unofficial Blood ports under permissive licenses (MIT, BSD, Apache-2.0, CC0,
+        Unlicense) with standalone LICENSE and THIRD_PARTY_NOTICES.md files. All five reach 100%
+        registered block and item catalog parity with unit tests; live end-to-end gameplay
+        verification is finishing.
       </p>
     </div>
   );

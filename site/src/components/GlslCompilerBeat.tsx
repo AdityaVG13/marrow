@@ -13,11 +13,11 @@ export function GlslCompilerBeat() {
           Across 5 external OptiFine and Iris shaderpacks and 3 dimensions (including BSL,
           Complementary Reimagined, MakeUp-UltraFast, and Bliss),{" "}
           <strong>1,200/1,200</strong> pass pairs (<strong>2,400/2,400</strong> stages, 0 failed at
-          GLSL 330/410 Core) pass <span className="mono">glslangValidator</span>. Composite BSL is
-          live today; <strong>22/22</strong> opt-in geometry stages compile behind{" "}
-          <span className="mono">bloodstream.gbuffers_enabled</span> while full{" "}
-          <span className="mono">gbuffers_*</span> and <span className="mono">shadow</span> pass
-          parity rolls out.
+          GLSL 330/410 Core) pass <span className="mono">glslangValidator</span>. In v9 live runs on unmodified vanilla 1.21.1, <strong>4/4</strong> passed with 0 GL
+          errors, 0 GLSL compile/link errors, and 0 traps: BSL sky is fixed, fused{" "}
+          <span className="mono">bloodstream</span> (<span className="mono">bs-v9.clot</span>)
+          matches built-in BSL, and Complementary Reimagined gained shaded 3D clouds and blue water.
+          v10 fixes have landed and live shader verification is running now.
         </span>
         <span className="home-shader-note-actions">
           <button

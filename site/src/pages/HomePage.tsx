@@ -135,8 +135,9 @@ export function HomePage() {
           <div className="sec-head">
             <h2 className="sec-title">Instant shader presets.</h2>
             <p className="sec-sub">
-              Built-in LDR grading presets render live with no reload pause. Live G-buffer and
-              shadow frame wiring for external shaderpacks is still in progress.
+              Built-in LDR grading presets render live with no reload pause. External shaderpack
+              v9 runs passed 4/4 on vanilla 1.21.1 with 0 GL errors; v10 live verification
+              for the remaining visual defects is running now.
             </p>
           </div>
           <ShaderWipeBeat />
@@ -161,7 +162,7 @@ export function HomePage() {
           <div className="sec-head">
             <h2 className="sec-title">1.7.10 to 26.1.2. One codebase.</h2>
             <p className="sec-sub">
-              One multi-release host JAR and 2,725 MVMAP entries. All 3 vanilla versions enter a real world live with all 17 mods and 0 traps.
+              One multi-release host JAR and 2,851 MVMAP entries. All 3 vanilla versions enter a real world live with all 17 mods and 0 traps.
             </p>
           </div>
           <ErasBeat />
@@ -173,7 +174,7 @@ export function HomePage() {
           <div className="sec-head">
             <h2 className="sec-title">Classic mods, rebuilt in Blood.</h2>
             <p className="sec-sub">
-              Real tech mods ported cleanly onto the same shared primitives (175/176 JEI page-1 icons filled).
+              Five unofficial ports with 100% registered block and item catalog parity; live end-to-end verification is finishing.
             </p>
           </div>
           <ModsShowcaseBeat />
@@ -235,7 +236,7 @@ export function HomePage() {
           <div className="home-stats-note">
             <span>
               Offline measurements on Windows 11 and macOS ARM64 (fused pack.clot size pending).
-              In-game performance runs are in progress across three machines.
+              Full 3-trial idle bench-ab runs are in progress across three machines.
             </span>
             <Link href="/docs/vessel-and-aot-patching/" className="text-link">
               <span>Performance docs</span>
