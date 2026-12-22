@@ -5,6 +5,7 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.BitSet;
 import java.util.Collections;
 import java.util.HashMap;
@@ -1266,6 +1267,15 @@ public final class ClassFilePatcherV2 {
                 dos.writeShort(saNameIdx);
                 dos.writeInt(remapped.length);
                 dos.write(remapped);
+            } else if ("RuntimeVisibleTypeAnnotations".equals(saName)
+                    || "RuntimeInvisibleTypeAnnotations".equals(saName)) {
+                byte[] remapped = remapTypeAnnotations(b, pos, saLen, slotMap, instrMap, validPc, codeLen);
+                if (remapped == null) {
+                    return null;
+                }
+                dos.writeShort(saNameIdx);
+                dos.writeInt(remapped.length);
+                dos.write(remapped);
             } else if (major >= 50 && "StackMapTable".equals(saName)) {
                 Map<Integer, VerifType> pinnedParams = computePinnedParams(
                     b, codeStart, instrs, appliedBodyHooks, cp, thisClassName, methodFlags, methodName, methodDesc);
@@ -1566,6 +1576,181 @@ public final class ClassFilePatcherV2 {
         }
         dos.flush();
         return out.toByteArray();
+    }
+
+    private static final int MAX_ANNOTATION_DEPTH = 256;
+
+    /**
+     * Remaps bytecode offsets and local-variable ranges inside a {@code Code} sub-attribute
+     * ({@code RuntimeVisibleTypeAnnotations} or {@code RuntimeInvisibleTypeAnnotations}, JVMS 4.7.20).
+     * Returns {@code null} when an entry has an unsupported {@code target_type}, unmappable PC,
+     * unknown element-value tag, or exceeds {@link #MAX_ANNOTATION_DEPTH}, signaling the caller
+     * to decline patching the method rather than corrupting annotation targets.
+     */
+    static byte[] remapTypeAnnotations(
+            byte[] b, int pos, int len, int[] slotMap, int[] instrMap, boolean[] validPc, int codeLen) {
+        if (len < 2) {
+            throw new IllegalArgumentException("truncated TypeAnnotations");
+        }
+        int end = pos + len;
+        byte[] out = Arrays.copyOfRange(b, pos, end);
+        int numAnnotations = u16(b, pos);
+        int p = pos + 2;
+        for (int i = 0; i < numAnnotations; i++) {
+            if (p >= end) {
+                throw new IllegalArgumentException("truncated type_annotation entry " + i);
+            }
+            int targetType = b[p++] & 0xFF;
+            if (targetType == 0x40 || targetType == 0x41) {
+                // localvar_target: u2 table_length; { u2 start_pc; u2 length; u2 index; }
+                if (p + 2 > end) {
+                    throw new IllegalArgumentException("truncated localvar_target header");
+                }
+                int tableLen = u16(b, p);
+                p += 2;
+                if (tableLen * 6 > end - p) {
+                    throw new IllegalArgumentException("truncated localvar_target table");
+                }
+                for (int t = 0; t < tableLen; t++) {
+                    int sp = u16(b, p);
+                    int lvLen = u16(b, p + 2);
+                    if (!(sp == 0xFFFF && lvLen == 0xFFFF)) {
+                        int ep = sp + lvLen;
+                        if (ep > codeLen || !validPc[sp] || !validPc[ep]) {
+                            return null;
+                        }
+                        int nsp = slotMap[sp];
+                        int nep = slotMap[ep];
+                        writeU16(out, p - pos, nsp);
+                        writeU16(out, p - pos + 2, nep - nsp);
+                    }
+                    p += 6;
+                }
+            } else if (targetType == 0x42) {
+                // catch_target: u2 exception_table_index (table order and count are unchanged).
+                if (p + 2 > end) {
+                    throw new IllegalArgumentException("truncated catch_target");
+                }
+                p += 2;
+            } else if (targetType >= 0x43 && targetType <= 0x46) {
+                // offset_target: u2 offset (instanceof, new, method/ctor ref).
+                if (p + 2 > end) {
+                    throw new IllegalArgumentException("truncated offset_target");
+                }
+                int off = u16(b, p);
+                if (off >= codeLen || !validPc[off]) {
+                    return null;
+                }
+                writeU16(out, p - pos, instrMap[off]);
+                p += 2;
+            } else if (targetType >= 0x47 && targetType <= 0x4B) {
+                // type_argument_target: u2 offset; u1 type_argument_index.
+                if (p + 3 > end) {
+                    throw new IllegalArgumentException("truncated type_argument_target");
+                }
+                int off = u16(b, p);
+                if (off >= codeLen || !validPc[off]) {
+                    return null;
+                }
+                writeU16(out, p - pos, instrMap[off]);
+                p += 3;
+            } else {
+                // Unsupported or future target_type inside Code: decline rather than corrupt.
+                return null;
+            }
+            // type_path: u1 path_length; { u1 type_path_kind; u1 type_argument_index; }
+            if (p >= end) {
+                throw new IllegalArgumentException("truncated type_path");
+            }
+            int pathLen = b[p++] & 0xFF;
+            if (pathLen * 2 > end - p) {
+                throw new IllegalArgumentException("truncated type_path entries");
+            }
+            p += pathLen * 2;
+            p = skipAnnotationBody(b, p, end, 0);
+            if (p < 0) {
+                return null;
+            }
+        }
+        if (p != end) {
+            throw new IllegalArgumentException("trailing bytes in TypeAnnotations: " + (end - p));
+        }
+        return out;
+    }
+
+    private static int skipAnnotationBody(byte[] b, int p, int end, int depth) {
+        if (depth > MAX_ANNOTATION_DEPTH) {
+            return -1;
+        }
+        if (p + 4 > end) {
+            throw new IllegalArgumentException("truncated annotation header");
+        }
+        int numPairs = u16(b, p + 2);
+        p += 4;
+        for (int i = 0; i < numPairs; i++) {
+            if (p + 2 > end) {
+                throw new IllegalArgumentException("truncated element_value_pair");
+            }
+            p += 2; // element_name_index
+            p = skipElementValue(b, p, end, depth + 1);
+            if (p < 0) {
+                return -1;
+            }
+        }
+        return p;
+    }
+
+    private static int skipElementValue(byte[] b, int p, int end, int depth) {
+        if (depth > MAX_ANNOTATION_DEPTH) {
+            return -1;
+        }
+        if (p >= end) {
+            throw new IllegalArgumentException("truncated element_value tag");
+        }
+        int tag = b[p++] & 0xFF;
+        switch (tag) {
+            case 'B':
+            case 'C':
+            case 'D':
+            case 'F':
+            case 'I':
+            case 'J':
+            case 'S':
+            case 'Z':
+            case 's':
+            case 'c':
+                if (p + 2 > end) {
+                    throw new IllegalArgumentException("truncated element_value index");
+                }
+                return p + 2;
+            case 'e':
+                if (p + 4 > end) {
+                    throw new IllegalArgumentException("truncated enum_const_value");
+                }
+                return p + 4;
+            case '@':
+                return skipAnnotationBody(b, p, end, depth + 1);
+            case '[':
+                if (p + 2 > end) {
+                    throw new IllegalArgumentException("truncated array_value header");
+                }
+                int count = u16(b, p);
+                p += 2;
+                for (int i = 0; i < count; i++) {
+                    p = skipElementValue(b, p, end, depth + 1);
+                    if (p < 0) {
+                        return -1;
+                    }
+                }
+                return p;
+            default:
+                return -1;
+        }
+    }
+
+    private static void writeU16(byte[] out, int off, int value) {
+        out[off] = (byte) ((value >>> 8) & 0xFF);
+        out[off + 1] = (byte) (value & 0xFF);
     }
 
     private static byte[] remapLocalVars(byte[] b, int pos, int len, int[] slotMap, boolean[] validPc, int codeLen)

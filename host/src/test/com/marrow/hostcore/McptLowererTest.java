@@ -91,6 +91,8 @@ public final class McptLowererTest {
         testSubAttrOverflowAndBadOpcodeGuards();
         testInvertVetoFlag();
         testStateHolder26MatrixLowering();
+        testStateHolderUnrelatedHeadVetoAndPopulateAtomicity();
+        testInterleavedRefVetoAndHeadHookPriority();
         System.out.println("[McptLowererTest] OK: checks=" + passed
             + " classFileVerified=" + verifiedCount
             + (verifier25 == null ? " (JDK < 24: skipped ClassFile.verify)" : " (JDK 24+ verified)"));
@@ -371,6 +373,7 @@ public final class McptLowererTest {
         public static boolean vetoFlag;
         public static boolean replaceBoolResult = true;
         public static Object cachedLazyValue;
+        public static Object cachedLazyValue2;
         public static Object cachedLazyFieldValue;
         public static Object cachedInstanceFieldValue;
 
@@ -391,6 +394,7 @@ public final class McptLowererTest {
             vetoFlag = false;
             replaceBoolResult = true;
             cachedLazyValue = null;
+            cachedLazyValue2 = null;
             cachedLazyFieldValue = null;
             cachedInstanceFieldValue = null;
             throwOnLazy = false;
@@ -548,6 +552,25 @@ public final class McptLowererTest {
         public static Object lazyCombined(Object self, String s) {
             events.add("lazyCombined:" + s);
             return cachedLazyValue;
+        }
+
+        public static Object lazyVeto10(Object self, String s) {
+            events.add("veto10:" + s);
+            return cachedLazyValue;
+        }
+
+        public static void recordHook20(Object self, String s) {
+            events.add("hook20:" + s);
+        }
+
+        public static Object lazyVeto30(Object self, String s) {
+            events.add("veto30:" + s);
+            return cachedLazyValue2;
+        }
+
+        public static boolean alwaysContinueHasProperty(Object self, Object prop) {
+            events.add("hasProperty:" + (prop != null));
+            return false;
         }
 
         public static void recordInnerHead(Object self, String s) {
@@ -2660,6 +2683,8 @@ public final class McptLowererTest {
             cb.addMethod(0x0001, "leak", "()[[Ljava/lang/Object;", 1, 1,
                 new byte[] { 0x2A, (byte) 0xB4, (byte) (nbrFr >>> 8), (byte) nbrFr, (byte) 0xB0 }, null);
         }
+        cb.addMethod(0x0001, "hasProperty", "(L" + propInternal + ";)Z", 1, 2,
+            new byte[] { 0x04, (byte) 0xAC }, null);
         return cb.toBytes();
     }
 
@@ -2933,6 +2958,289 @@ public final class McptLowererTest {
         byte[] fakeShPatched = fl.transform("fake/StateHolderObf", fakeShRaw);
         check(fakeShPatched != null, "mapped StateHolderObf patched");
         verify25(fakeShPatched, "fake/StateHolderObf patched", Collections.singletonMap(fakeProp, fakePropBytes));
+    }
+
+    private static void testStateHolderUnrelatedHeadVetoAndPopulateAtomicity() throws Exception {
+        String shInternal = "net/minecraft/world/level/block/state/StateHolder";
+        String propInternal = "net/minecraft/world/level/block/state/properties/Property";
+        byte[] propBytes = buildPropertyStubClass(propInternal);
+        Map<String, byte[]> extra = Collections.singletonMap(propInternal, propBytes);
+
+        // 1. Unrelated HEAD_VETO on StateHolder.hasProperty must NOT bypass StateHolderMatrixPatch
+        //    and replace initializeNeighbors alone without wiring setValueInternal.
+        PatchTable withHasPropVeto = McptPatchReader.read(buildMcpt(Arrays.asList(
+            spec(shInternal, "initializeNeighbors", "([[Ljava/lang/Object;)V",
+                "com/marrow/bridge/VesselRuntime", "installCompactNeighborMatrix", "(Ljava/lang/Object;[[Ljava/lang/Object;)V",
+                MC_26_1_2, MC_26_1_2, 100,
+                McptPatchReader.FLAG_PASS_THIS | McptPatchReader.FLAG_PASS_ARGS | McptPatchReader.FLAG_OPTIONAL,
+                PatchKind.REPLACE_FIELD_TABLE),
+            spec(shInternal, "hasProperty", "(L" + propInternal + ";)Z",
+                RUNTIME_CLASS, "alwaysContinueHasProperty", "(Ljava/lang/Object;Ljava/lang/Object;)Z",
+                MC_26_1_2, MC_26_1_2, 50,
+                McptPatchReader.FLAG_PASS_THIS | McptPatchReader.FLAG_PASS_ARGS,
+                PatchKind.HEAD_VETO)
+        )));
+
+        HostDiagRing diagOk = new HostDiagRing();
+        McptLowerer lowOk = McptLowerer.compile(
+            MC_26_1_2, false, true, SymbolTable.identity(MC_26_1_2), withHasPropVeto, diagOk);
+        ClassPlan planOk = lowOk.lower(shInternal, null);
+        checkEq(0, planOk.headReturnVetos().size(),
+            "unrelated hasProperty HEAD_VETO must not emit standalone UNCONDITIONAL_VOID on initializeNeighbors");
+        checkEq(1, planOk.hooks().size(), "hasProperty HEAD_VETO hook retained");
+
+        byte[] shValid = buildSyntheticStateHolder26(
+            shInternal, propInternal, "initializeNeighbors", "setValueInternal", "neighbors", "owner",
+            0x0002, false, false, false);
+        byte[] shValidPatched = lowOk.transform(shInternal, shValid);
+        check(shValidPatched != null, "valid StateHolder + hasProperty HEAD_VETO patched");
+        verify25(shValidPatched, "StateHolder26+hasProperty valid", extra);
+        String validLatin = new String(shValidPatched, StandardCharsets.ISO_8859_1);
+        check(validLatin.contains("marrow$matrix") && validLatin.contains("lookupNeighborMatrix"),
+            "valid StateHolder with hasProperty veto wires compact matrix reader + writer together");
+
+        // Live execution: initializeNeighbors + setValueInternal works without NullPointerException.
+        VesselRuntime.clearInstalledStateFallbackForTest();
+        TestVesselRuntime.reset();
+        Map<String, byte[]> bundle = new HashMap<String, byte[]>();
+        bundle.put(propInternal, propBytes);
+        bundle.put(shInternal, shValidPatched);
+        ClassLoader cl = isolatedBundleLoader(bundle);
+        Class<?> propCls = cl.loadClass(propInternal.replace('/', '.'));
+        Class<?> shCls = cl.loadClass(shInternal.replace('/', '.'));
+        Object ownerObj = new Object();
+        Object s0 = shCls.getConstructor(Object.class).newInstance(ownerObj);
+        Object s1 = shCls.getConstructor(Object.class).newInstance(ownerObj);
+        Object prop = propCls.getDeclaredConstructor().newInstance();
+        Object[][] mat = new Object[][] { new Object[] { s0, s1 } };
+        shCls.getMethod("initializeNeighbors", Object[][].class).invoke(s0, new Object[] { mat });
+        Object readBack = shCls.getMethod("callReader", propCls, int.class, Comparable.class)
+            .invoke(s0, prop, Integer.valueOf(0), Integer.valueOf(1));
+        check(readBack == s1, "setValueInternal returns s1 instead of NPE when hasProperty HEAD_VETO is present");
+        Object hasP = shCls.getMethod("hasProperty", propCls).invoke(s0, prop);
+        check(Boolean.TRUE.equals(hasP), "hasProperty HEAD_VETO returning false falls through to true");
+        checkEq(Collections.singletonList("hasProperty:true"), TestVesselRuntime.events,
+            "hasProperty HEAD_VETO executed");
+
+        // 2. When setValueInternal fails bytecode verification, initializeNeighbors MUST NOT be
+        //    replaced even though hasProperty HEAD_VETO is present; vanilla neighbors stays intact.
+        HostDiagRing diagBad = new HostDiagRing();
+        McptLowerer lowBad = McptLowerer.compile(
+            MC_26_1_2, false, true, SymbolTable.identity(MC_26_1_2), withHasPropVeto, diagBad);
+        byte[] shBad = buildSyntheticStateHolder26(
+            shInternal, propInternal, "initializeNeighbors", "setValueInternal", "neighbors", "owner",
+            0x0002, false, true, false);
+        byte[] shBadPatched = lowBad.transform(shInternal, shBad);
+        check(shBadPatched != null, "bad-reader StateHolder still gets hasProperty HEAD_VETO");
+        verify25(shBadPatched, "StateHolder26+hasProperty badReader", extra);
+        String badLatin = new String(shBadPatched, StandardCharsets.ISO_8859_1);
+        check(!badLatin.contains("installCompactNeighborMatrix") && !badLatin.contains("marrow$matrix"),
+            "initializeNeighbors is NOT replaced when setValueInternal verification fails");
+        check(hasDiag(diagBad, McptLowerer.DIAG_STATE_HOLDER_UNVERIFIED),
+            "bad-reader StateHolder logs DIAG_STATE_HOLDER_UNVERIFIED");
+
+        // 3. Partial non-identity MVMAP (setValueInternal unmapped) + hasProperty HEAD_VETO:
+        //    initializeNeighbors is skipped (not replaced with UNCONDITIONAL_VOID).
+        PatchTable wideWithHasPropVeto = McptPatchReader.read(buildMcpt(Arrays.asList(
+            spec(shInternal, "initializeNeighbors", "([[Ljava/lang/Object;)V",
+                "com/marrow/bridge/VesselRuntime", "installCompactNeighborMatrix", "(Ljava/lang/Object;[[Ljava/lang/Object;)V",
+                MC_1_21_1, MC_26_1_2, 100,
+                McptPatchReader.FLAG_PASS_THIS | McptPatchReader.FLAG_PASS_ARGS | McptPatchReader.FLAG_OPTIONAL,
+                PatchKind.REPLACE_FIELD_TABLE),
+            spec(shInternal, "hasProperty", "(L" + propInternal + ";)Z",
+                RUNTIME_CLASS, "alwaysContinueHasProperty", "(Ljava/lang/Object;Ljava/lang/Object;)Z",
+                MC_1_21_1, MC_26_1_2, 50,
+                McptPatchReader.FLAG_PASS_THIS | McptPatchReader.FLAG_PASS_ARGS,
+                PatchKind.HEAD_VETO)
+        )));
+        SymbolTable partialSym = SymbolTable.parse(buildMvmap(MC_1_21_1,
+            new String[][] {
+                { shInternal, "fake/StateHolderPartial" },
+                { propInternal, "fake/PropPartial" }
+            },
+            new String[0][],
+            new String[][] {
+                { shInternal, "initializeNeighbors", "([[Ljava/lang/Object;)V", "initNbrs", "([[Ljava/lang/Object;)V" },
+                { shInternal, "hasProperty", "(L" + propInternal + ";)Z", "hasProp", "(Lfake/PropPartial;)Z" }
+            }));
+        HostDiagRing diagPartial = new HostDiagRing();
+        McptLowerer lowPartial = McptLowerer.compile(
+            MC_1_21_1, false, true, partialSym, wideWithHasPropVeto, diagPartial);
+        ClassPlan partialPlan = lowPartial.lower("fake/StateHolderPartial", null);
+        checkEq(0, partialPlan.headReturnVetos().size(),
+            "partial MVMAP + hasProperty HEAD_VETO emits 0 HeadReturnVetos");
+        checkEq(1, partialPlan.hooks().size(), "only hasProperty HEAD_VETO remains");
+        checkEq(1, lowPartial.activeEntryCount(), "active count excludes skipped initializeNeighbors");
+        checkEq(1, lowPartial.skippedCount(), "skipped count includes initializeNeighbors");
+        check(hasDiag(diagPartial, McptLowerer.DIAG_STATE_HOLDER_UNVERIFIED),
+            "partial MVMAP + hasProperty HEAD_VETO logs DIAG_STATE_HOLDER_UNVERIFIED");
+
+        // 4. Unrelated LAZY_FIELD_INIT (NON_NULL_REF) on StateHolder.toString must also not unlock
+        //    initializeNeighbors when setValueInternal is unmapped.
+        PatchTable withUnrelatedLazy = McptPatchReader.read(buildMcpt(Arrays.asList(
+            spec(shInternal, "initializeNeighbors", "([[Ljava/lang/Object;)V",
+                "com/marrow/bridge/VesselRuntime", "installCompactNeighborMatrix", "(Ljava/lang/Object;[[Ljava/lang/Object;)V",
+                MC_1_21_1, MC_26_1_2, 100,
+                McptPatchReader.FLAG_PASS_THIS | McptPatchReader.FLAG_PASS_ARGS,
+                PatchKind.REPLACE_FIELD_TABLE),
+            spec(shInternal, "toString", "()Ljava/lang/String;",
+                RUNTIME_CLASS, "lazyDataFixer", "()Ljava/lang/Object;",
+                MC_1_21_1, MC_26_1_2, 50,
+                McptPatchReader.FLAG_NONE,
+                PatchKind.LAZY_FIELD_INIT)
+        )));
+        SymbolTable partialLazySym = SymbolTable.parse(buildMvmap(MC_1_21_1,
+            new String[][] { { shInternal, "fake/StateHolderLazyPartial" } },
+            new String[0][],
+            new String[][] {
+                { shInternal, "initializeNeighbors", "([[Ljava/lang/Object;)V", "initNbrs", "([[Ljava/lang/Object;)V" },
+                { shInternal, "toString", "()Ljava/lang/String;", "toString", "()Ljava/lang/String;" }
+            }));
+        McptLowerer lowLazyPartial = McptLowerer.compile(
+            MC_1_21_1, false, true, partialLazySym, withUnrelatedLazy, new HostDiagRing());
+        ClassPlan partialLazyPlan = lowLazyPartial.lower("fake/StateHolderLazyPartial", null);
+        checkEq(1, lowLazyPartial.skippedCount(), "initializeNeighbors skipped when only toString lazy veto exists");
+        checkEq(1, partialLazyPlan.headReturnVetos().size(), "only unrelated toString veto present");
+        checkEq("toString", partialLazyPlan.headReturnVetos().get(0).methodName,
+            "initializeNeighbors not replaced on unrelated LAZY_FIELD_INIT");
+
+        // 5. StateHolder.populateNeighbours + hasProperty HEAD_VETO: downgrades to TAIL when
+        //    setValue/trySetValue are unmapped, and skips atomically if trySetValue is missing from bytecode.
+        PatchTable popWithHasProp = McptPatchReader.read(buildMcpt(Arrays.asList(
+            spec(shInternal, "populateNeighbours", "(Ljava/util/Map;)V",
+                "com/marrow/bridge/VesselRuntime", "installCompactNeighbours", "(Ljava/lang/Object;Ljava/util/Map;)V",
+                MC_1_21_1, MC_1_21_1, 100,
+                McptPatchReader.FLAG_PASS_THIS | McptPatchReader.FLAG_PASS_ARGS,
+                PatchKind.REPLACE_FIELD_TABLE),
+            spec(shInternal, "hasProperty", "(L" + propInternal + ";)Z",
+                RUNTIME_CLASS, "alwaysContinueHasProperty", "(Ljava/lang/Object;Ljava/lang/Object;)Z",
+                MC_1_21_1, MC_1_21_1, 50,
+                McptPatchReader.FLAG_PASS_THIS | McptPatchReader.FLAG_PASS_ARGS,
+                PatchKind.HEAD_VETO)
+        )));
+        SymbolTable popPartialSym = SymbolTable.parse(buildMvmap(MC_1_21_1,
+            new String[][] {
+                { shInternal, "fake/StateHolderPopPartial" },
+                { propInternal, "fake/PropPopPartial" }
+            },
+            new String[0][],
+            new String[][] {
+                { shInternal, "populateNeighbours", "(Ljava/util/Map;)V", "popNbrs", "(Ljava/util/Map;)V" },
+                { shInternal, "hasProperty", "(L" + propInternal + ";)Z", "hasProp", "(Lfake/PropPopPartial;)Z" }
+            }));
+        ClassPlan popPartialPlan = McptLowerer.compile(
+            MC_1_21_1, false, true, popPartialSym, popWithHasProp, new HostDiagRing())
+            .lower("fake/StateHolderPopPartial", null);
+        checkEq(0, popPartialPlan.headReturnVetos().size(),
+            "populateNeighbours + unrelated hasProperty HEAD_VETO emits 0 HeadReturnVetos when readers unmapped");
+        checkEq(2, popPartialPlan.hooks().size(), "hasProperty HEAD_VETO + populateNeighbours TAIL_HOOK");
+
+        // All three mapped in MVMAP, but classfile only has populateNeighbours + setValue (no trySetValue).
+        SymbolTable popFullSym = SymbolTable.parse(buildMvmap(MC_1_21_1,
+            new String[][] {
+                { shInternal, "fake/StateHolderPopMissing" },
+                { propInternal, "fake/PropPopMissing" }
+            },
+            new String[0][],
+            new String[][] {
+                { shInternal, "populateNeighbours", "(Ljava/util/Map;)V", "popNbrs", "(Ljava/util/Map;)V" },
+                { shInternal, "setValue",
+                  "(L" + propInternal + ";Ljava/lang/Comparable;)Ljava/lang/Object;",
+                  "setVal", "(Lfake/PropPopMissing;Ljava/lang/Comparable;)Ljava/lang/Object;" },
+                { shInternal, "trySetValue",
+                  "(L" + propInternal + ";Ljava/lang/Comparable;)Ljava/lang/Object;",
+                  "trySetVal", "(Lfake/PropPopMissing;Ljava/lang/Comparable;)Ljava/lang/Object;" },
+                { shInternal, "hasProperty", "(L" + propInternal + ";)Z", "hasProp", "(Lfake/PropPopMissing;)Z" }
+            }));
+        MiniClassBuilder popCb = new MiniClassBuilder(52, "fake/StateHolderPopMissing");
+        popCb.addMethod(0x0001, "popNbrs", "(Ljava/util/Map;)V", 1, 2, new byte[] { (byte) 0xB1 }, null);
+        popCb.addMethod(0x0001, "setVal", "(Lfake/PropPopMissing;Ljava/lang/Comparable;)Ljava/lang/Object;",
+            1, 3, new byte[] { 0x01, (byte) 0xB0 }, null);
+        popCb.addMethod(0x0001, "hasProp", "(Lfake/PropPopMissing;)Z",
+            1, 2, new byte[] { 0x04, (byte) 0xAC }, null);
+        HostDiagRing popDiag = new HostDiagRing();
+        byte[] popPatched = McptLowerer.compile(MC_1_21_1, false, true, popFullSym, popWithHasProp, popDiag)
+            .transform("fake/StateHolderPopMissing", popCb.toBytes());
+        check(popPatched != null, "hasProp HEAD_VETO still applies when trySetValue is missing");
+        String popLatin = new String(popPatched, StandardCharsets.ISO_8859_1);
+        check(!popLatin.contains("installCompactNeighbours") && !popLatin.contains("lookupNeighbour"),
+            "populateNeighbours and auto-wired setValue skipped atomically when trySetValue is missing");
+        check(hasDiag(popDiag, McptLowerer.DIAG_STATE_HOLDER_UNVERIFIED),
+            "missing trySetValue logs DIAG_STATE_HOLDER_UNVERIFIED");
+    }
+
+    private static void testInterleavedRefVetoAndHeadHookPriority() throws Exception {
+        String owner = CombinedFixture.class.getName().replace('.', '/');
+        PatchTable table = McptPatchReader.read(buildMcpt(Arrays.asList(
+            spec(owner, "run", "(Ljava/lang/String;)Ljava/lang/String;",
+                RUNTIME_CLASS, "lazyVeto10", "(Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/Object;",
+                MC_26_1_2, MC_26_1_2, 10, McptPatchReader.FLAG_PASS_THIS | McptPatchReader.FLAG_PASS_ARGS, PatchKind.LAZY_FIELD_INIT),
+            spec(owner, "run", "(Ljava/lang/String;)Ljava/lang/String;",
+                RUNTIME_CLASS, "recordHook20", "(Ljava/lang/Object;Ljava/lang/String;)V",
+                MC_26_1_2, MC_26_1_2, 20, McptPatchReader.FLAG_PASS_THIS | McptPatchReader.FLAG_PASS_ARGS, PatchKind.HEAD_HOOK),
+            spec(owner, "run", "(Ljava/lang/String;)Ljava/lang/String;",
+                RUNTIME_CLASS, "lazyVeto30", "(Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/Object;",
+                MC_26_1_2, MC_26_1_2, 30, McptPatchReader.FLAG_PASS_THIS | McptPatchReader.FLAG_PASS_ARGS, PatchKind.LAZY_FIELD_INIT),
+            spec(owner, "run", "(Ljava/lang/String;)Ljava/lang/String;",
+                RUNTIME_CLASS, "recordTail", "()V",
+                MC_26_1_2, MC_26_1_2, 40, McptPatchReader.FLAG_NONE, PatchKind.TAIL_HOOK),
+            spec(owner, "run", "(Ljava/lang/String;)Ljava/lang/String;",
+                RUNTIME_CLASS, "dedupCombined", "(Ljava/lang/Object;)Ljava/lang/Object;",
+                MC_26_1_2, MC_26_1_2, 50, McptPatchReader.FLAG_NONE, PatchKind.DEDUPLICATE_RETURN)
+        )));
+
+        McptLowerer lowerer = McptLowerer.compile(
+            MC_26_1_2, false, true, SymbolTable.identity(MC_26_1_2), table, new HostDiagRing());
+        byte[] patched = lowerer.transform(owner, readClassBytes(CombinedFixture.class));
+        check(patched != null, "interleaved veto@10/hook@20/veto@30 patched");
+        verify25(patched, "CombinedFixture interleaved", Collections.<String, byte[]>emptyMap());
+
+        Class<?> cls = defineIsolated(CombinedFixture.class.getName(), patched);
+        Object inst = cls.getDeclaredConstructor().newInstance();
+        Method run = cls.getMethod("run", String.class);
+
+        // 1. veto@10 hits: hook@20, veto@30, body, dedup, tail all skipped.
+        TestVesselRuntime.reset();
+        TestVesselRuntime.cachedLazyValue = "V10";
+        TestVesselRuntime.cachedLazyValue2 = "V30";
+        checkEq("V10", run.invoke(inst, "k"), "veto@10 hit returns V10");
+        checkEq(Collections.singletonList("veto10:k"), TestVesselRuntime.events,
+            "veto@10 hit runs only veto10");
+
+        // 2. veto@10 misses, veto@30 hits: hook@20 MUST run before veto@30!
+        TestVesselRuntime.reset();
+        TestVesselRuntime.cachedLazyValue = null;
+        TestVesselRuntime.cachedLazyValue2 = "V30";
+        checkEq("V30", run.invoke(inst, "k"), "veto@30 hit returns V30");
+        checkEq(Arrays.asList("veto10:k", "hook20:k", "veto30:k"), TestVesselRuntime.events,
+            "veto@30 must never be pulled ahead of hook@20");
+
+        // 3. Both vetoes miss: veto10 -> hook20 -> veto30 -> body -> dedup -> tail.
+        TestVesselRuntime.reset();
+        checkEq("val:k", run.invoke(inst, "k"), "both vetoes miss returns body value");
+        checkEq(Arrays.asList("veto10:k", "hook20:k", "veto30:k", "body:k", "dedup:val:k", "tail"),
+            TestVesselRuntime.events, "all miss preserves strict priority order");
+
+        // 4. Equal priority: HEAD_HOOK runs before NON_NULL_REF veto.
+        PatchTable tied = McptPatchReader.read(buildMcpt(Arrays.asList(
+            spec(owner, "run", "(Ljava/lang/String;)Ljava/lang/String;",
+                RUNTIME_CLASS, "lazyVeto10", "(Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/Object;",
+                MC_26_1_2, MC_26_1_2, 10, McptPatchReader.FLAG_PASS_THIS | McptPatchReader.FLAG_PASS_ARGS, PatchKind.LAZY_FIELD_INIT),
+            spec(owner, "run", "(Ljava/lang/String;)Ljava/lang/String;",
+                RUNTIME_CLASS, "recordHook20", "(Ljava/lang/Object;Ljava/lang/String;)V",
+                MC_26_1_2, MC_26_1_2, 10, McptPatchReader.FLAG_PASS_THIS | McptPatchReader.FLAG_PASS_ARGS, PatchKind.HEAD_HOOK)
+        )));
+        byte[] tiedPatched = McptLowerer.compile(
+            MC_26_1_2, false, true, SymbolTable.identity(MC_26_1_2), tied, new HostDiagRing())
+            .transform(owner, readClassBytes(CombinedFixture.class));
+        verify25(tiedPatched, "CombinedFixture tied", Collections.<String, byte[]>emptyMap());
+        Class<?> tiedCls = defineIsolated(CombinedFixture.class.getName(), tiedPatched);
+        Object tiedInst = tiedCls.getDeclaredConstructor().newInstance();
+        TestVesselRuntime.reset();
+        TestVesselRuntime.cachedLazyValue = "HIT";
+        checkEq("HIT", tiedCls.getMethod("run", String.class).invoke(tiedInst, "t"), "tied hit");
+        checkEq(Arrays.asList("hook20:t", "veto10:t"), TestVesselRuntime.events,
+            "equal-priority HEAD_HOOK runs before NON_NULL_REF veto");
     }
 
     private static void checkEq(int expected, int actual, String msg) {

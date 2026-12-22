@@ -145,6 +145,7 @@ public final class PatcherV2Test {
         testMc21ShiftStackMapTableAndOverflow();
         testInvertedHeadVeto();
         testHeadFilterIntArgs();
+        testCodeTypeAnnotationsRemappedAndUnknownDeclined();
 
         System.out.println("[PatcherV2Test] passed=" + passed + " failed=" + failed
             + " classFileVerified=" + verifiedCount
@@ -1982,6 +1983,8 @@ public final class PatcherV2Test {
         int smtFirstDelta = -1;
         byte[] smtRaw = new byte[0];
         byte[] codeRaw = new byte[0];
+        byte[] rvtaRaw;
+        byte[] ritaRaw;
     }
 
     private static CodeInfo inspectCode(byte[] cf, String methodName, String methodDesc) {
@@ -2064,6 +2067,10 @@ public final class PatcherV2Test {
                                 ci.lvtRanges[v][0] = u16(cf, sb + 2 + v * 10);
                                 ci.lvtRanges[v][1] = u16(cf, sb + 4 + v * 10);
                             }
+                        } else if ("RuntimeVisibleTypeAnnotations".equals(sn)) {
+                            ci.rvtaRaw = Arrays.copyOfRange(cf, sb, sb + sl);
+                        } else if ("RuntimeInvisibleTypeAnnotations".equals(sn)) {
+                            ci.ritaRaw = Arrays.copyOfRange(cf, sb, sb + sl);
                         } else if ("StackMapTable".equals(sn)) {
                             ci.hasSmt = true;
                             ci.smtRaw = Arrays.copyOfRange(cf, sb, sb + sl);
@@ -3019,6 +3026,187 @@ public final class PatcherV2Test {
                 }
             }
         }
+    }
+
+    private static void testCodeTypeAnnotationsRemappedAndUnknownDeclined() throws Exception {
+        MiniClassBuilder cb = new MiniClassBuilder(52, "com/marrow/hostcore/TypeAnnoTarget");
+        int objCls = cb.cpClass("java/lang/Object");
+        int objInit = cb.cpMethodref("java/lang/Object", "<init>", "()V");
+        int thrCls = cb.cpClass("java/lang/Throwable");
+        int annoDesc = cb.cpUtf8("Ljava/lang/Deprecated;");
+        int nestedDesc = cb.cpUtf8("Ljava/lang/SuppressWarnings;");
+        int enumDesc = cb.cpUtf8("Ljava/lang/annotation/RetentionPolicy;");
+        int enumVal = cb.cpUtf8("RUNTIME");
+        int strVal = cb.cpUtf8("hello");
+        int clsDesc = cb.cpUtf8("Ljava/lang/String;");
+        int elemS = cb.cpUtf8("s");
+        int elemE = cb.cpUtf8("e");
+        int elemC = cb.cpUtf8("c");
+        int elemArr = cb.cpUtf8("a");
+        int elemNested = cb.cpUtf8("n");
+
+        // static Object make(int x):
+        //   0: new Object (3)
+        //   3: dup (1)
+        //   4: invokespecial Object.<init>()V (3)
+        //   7: checkcast Object (3)
+        //  10: astore_1 (1)
+        //  11: aload_1 (1)
+        //  12: areturn (1)
+        //  13: athrow (1)  <-- handler for [0, 12)
+        byte[] code = new byte[] {
+            (byte) 0xBB, (byte) (objCls >>> 8), (byte) objCls,
+            0x59,
+            (byte) 0xB7, (byte) (objInit >>> 8), (byte) objInit,
+            (byte) 0xC0, (byte) (objCls >>> 8), (byte) objCls,
+            0x4C,
+            0x2B,
+            (byte) 0xB0,
+            (byte) 0xBF
+        };
+        int[][] exTable = new int[][] { { 0, 12, 13, 0 } };
+        byte[] smt = new byte[] { 0, 1, (byte) (64 + 13), 7, (byte) (thrCls >>> 8), (byte) thrCls };
+
+        ByteArrayOutputStream rvta = new ByteArrayOutputStream();
+        DataOutputStream rd = new DataOutputStream(rvta);
+        rd.writeShort(5); // num_annotations
+
+        // #0: 0x44 NEW at offset 0 (with path_len=1 and rich element_value_pairs covering s/e/c/[/nested @)
+        rd.writeByte(0x44);
+        int offNew0 = rd.size();
+        rd.writeShort(0);
+        rd.writeByte(1); // target_path length
+        rd.writeByte(3); // TYPE_ARGUMENT
+        rd.writeByte(0); // arg index
+        rd.writeShort(annoDesc);
+        rd.writeShort(5); // 5 element_value_pairs
+        rd.writeShort(elemS); rd.writeByte('s'); rd.writeShort(strVal);
+        rd.writeShort(elemE); rd.writeByte('e'); rd.writeShort(enumDesc); rd.writeShort(enumVal);
+        rd.writeShort(elemC); rd.writeByte('c'); rd.writeShort(clsDesc);
+        rd.writeShort(elemArr); rd.writeByte('['); rd.writeShort(1); rd.writeByte('s'); rd.writeShort(strVal);
+        rd.writeShort(elemNested); rd.writeByte('@'); rd.writeShort(nestedDesc); rd.writeShort(0);
+
+        // #1: 0x40 localvar_target with 2 entries: (11, 2, 1) and (0, 13, 0)
+        rd.writeByte(0x40);
+        rd.writeShort(2);
+        int offLvStart = rd.size();
+        rd.writeShort(11);
+        rd.writeShort(2);
+        rd.writeShort(1);
+        int offLvZero = rd.size();
+        rd.writeShort(0);
+        rd.writeShort(13);
+        rd.writeShort(0);
+        rd.writeByte(0); // path_length
+        rd.writeShort(annoDesc);
+        rd.writeShort(0);
+
+        // #2: 0x42 catch_target referencing exception_table[0]
+        rd.writeByte(0x42);
+        int offCatch = rd.size();
+        rd.writeShort(0);
+        rd.writeByte(0);
+        rd.writeShort(annoDesc);
+        rd.writeShort(0);
+
+        // #3: 0x47 CAST type_argument_target at offset 7, arg_index 1
+        rd.writeByte(0x47);
+        int offCast = rd.size();
+        rd.writeShort(7);
+        rd.writeByte(1);
+        rd.writeByte(0);
+        rd.writeShort(annoDesc);
+        rd.writeShort(0);
+
+        // #4: trailing 0x44 NEW at offset 0 (verifies parser stayed aligned after complex entries)
+        rd.writeByte(0x44);
+        int offNew4 = rd.size();
+        rd.writeShort(0);
+        rd.writeByte(0);
+        rd.writeShort(annoDesc);
+        rd.writeShort(0);
+        rd.flush();
+
+        // RuntimeInvisibleTypeAnnotations: single 0x44 NEW at offset 0
+        ByteArrayOutputStream rita = new ByteArrayOutputStream();
+        DataOutputStream id = new DataOutputStream(rita);
+        id.writeShort(1);
+        id.writeByte(0x44);
+        int offInvisNew = id.size();
+        id.writeShort(0);
+        id.writeByte(0);
+        id.writeShort(annoDesc);
+        id.writeShort(0);
+        id.flush();
+
+        cb.addMethod(ACC_PUBLIC | ACC_STATIC, "make", "(I)Ljava/lang/Object;", 2, 2,
+            code, exTable,
+            new String[] { "StackMapTable", "RuntimeVisibleTypeAnnotations", "RuntimeInvisibleTypeAnnotations" },
+            new byte[][] { smt, rvta.toByteArray(), rita.toByteArray() });
+        byte[] orig = cb.toBytes();
+        verify25(orig, "TypeAnnoTarget orig");
+
+        byte[] patched = ClassFilePatcherV2.patch(orig, Collections.singletonList(
+            MethodHook.headFilterIntArg0("make", "(I)Ljava/lang/Object;", SINK, "filterArg0", "(I)I")));
+        check(patched != null, "TypeAnnoTarget patched with HEAD_FILTER_INT_ARG0");
+        verify25(patched, "TypeAnnoTarget patched");
+
+        CodeInfo ci = inspectCode(patched, "make", "(I)Ljava/lang/Object;");
+        check(ci.codeLen == code.length + 5, "HEAD_FILTER_INT_ARG0 shifted code by 5 bytes");
+        check((ci.codeRaw[0] & 0xFF) == 0x1A, "PC 0 is iload_0");
+        check((ci.codeRaw[5] & 0xFF) == 0xBB, "PC 5 is relocated NEW");
+        check((ci.codeRaw[12] & 0xFF) == 0xC0, "PC 12 is relocated CHECKCAST");
+        check(ci.rvtaRaw != null && ci.rvtaRaw.length == rvta.size(), "RVTA preserved with identical length");
+        check(u16(ci.rvtaRaw, offNew0) == 5, "RVTA NEW #0 remapped 0 -> 5 (not 0/iload_0)");
+        check(u16(ci.rvtaRaw, offLvStart) == 16 && u16(ci.rvtaRaw, offLvStart + 2) == 2,
+            "RVTA localvar_target remapped (11,2) -> (16,2)");
+        check(u16(ci.rvtaRaw, offLvZero) == 5 && u16(ci.rvtaRaw, offLvZero + 2) == 13,
+            "RVTA localvar_target (0,13) remapped -> (5,13)");
+        check(u16(ci.rvtaRaw, offCatch) == 0, "RVTA catch_target exception_table_index unchanged");
+        check(u16(ci.rvtaRaw, offCast) == 12 && (ci.rvtaRaw[offCast + 2] & 0xFF) == 1,
+            "RVTA CAST type_argument_target remapped 7 -> 12 with arg_index 1");
+        check(u16(ci.rvtaRaw, offNew4) == 5, "RVTA trailing NEW #4 remapped 0 -> 5");
+        check(ci.ritaRaw != null && u16(ci.ritaRaw, offInvisNew) == 5,
+            "RITA NEW remapped 0 -> 5");
+
+        // Legacy javac 0xFFFF/0xFFFF dead-local sentinel is preserved without crashing.
+        MiniClassBuilder sentCb = new MiniClassBuilder(52, "com/marrow/hostcore/TypeAnnoSentinel");
+        int sentAnnoDesc = sentCb.cpUtf8("Ljava/lang/Deprecated;");
+        byte[] sentRvta = new byte[] {
+            0, 1, 0x40, 0, 1, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF, 0, 0,
+            0, (byte) (sentAnnoDesc >>> 8), (byte) sentAnnoDesc, 0, 0
+        };
+        sentCb.addMethod(ACC_PUBLIC | ACC_STATIC, "s", "(I)V", 1, 1,
+            new byte[] { (byte) 0xB1 }, null,
+            new String[] { "RuntimeVisibleTypeAnnotations" }, new byte[][] { sentRvta });
+        byte[] sentPatched = ClassFilePatcherV2.patch(sentCb.toBytes(), Collections.singletonList(
+            MethodHook.headFilterIntArg0("s", "(I)V", SINK, "filterArg0", "(I)I")));
+        check(sentPatched != null, "legacy 0xFFFF/0xFFFF localvar_target sentinel patched");
+        CodeInfo sentCi = inspectCode(sentPatched, "s", "(I)V");
+        check(u16(sentCi.rvtaRaw, 5) == 0xFFFF && u16(sentCi.rvtaRaw, 7) == 0xFFFF,
+            "legacy 0xFFFF/0xFFFF localvar_target sentinel preserved");
+
+        // Unsupported target_type (0x7F) inside Code: patcher cleanly declines patching that method.
+        MiniClassBuilder badCb = new MiniClassBuilder(52, "com/marrow/hostcore/TypeAnnoUnknown");
+        int badAnnoDesc = badCb.cpUtf8("Ljava/lang/Deprecated;");
+        byte[] badRvta = new byte[] {
+            0, 1, 0x7F, 0, 0, 0, (byte) (badAnnoDesc >>> 8), (byte) badAnnoDesc, 0, 0
+        };
+        badCb.addMethod(ACC_PUBLIC | ACC_STATIC, "bad", "(I)V", 1, 1,
+            new byte[] { (byte) 0xB1 }, null,
+            new String[] { "RuntimeVisibleTypeAnnotations" }, new byte[][] { badRvta });
+        badCb.addMethod(ACC_PUBLIC | ACC_STATIC, "good", "(I)V", 1, 1,
+            new byte[] { (byte) 0xB1 }, null, null, null);
+        byte[] badOrig = badCb.toBytes();
+        check(ClassFilePatcherV2.patch(badOrig, Collections.singletonList(
+                MethodHook.headFilterIntArg0("bad", "(I)V", SINK, "filterArg0", "(I)I"))) == null,
+            "unknown Code target_type 0x7F returns null instead of corrupting");
+        byte[] mixed = ClassFilePatcherV2.patch(badOrig, Arrays.asList(
+            MethodHook.headFilterIntArg0("bad", "(I)V", SINK, "filterArg0", "(I)I"),
+            MethodHook.headFilterIntArg0("good", "(I)V", SINK, "filterArg0", "(I)I")));
+        check(mixed != null, "sibling method without unknown target_type still patches");
+        check(inspectCode(mixed, "bad", "(I)V").codeLen == 1, "declined method kept unpatched (1 B)");
+        check(inspectCode(mixed, "good", "(I)V").codeLen == 6, "sibling method patched (6 B)");
     }
 
     private static void collectJars(Path root, List<URL> urls) throws IOException {
