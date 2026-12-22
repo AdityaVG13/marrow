@@ -5,6 +5,7 @@ SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
 HOST_DIR="$(cd "$SRC_DIR/.." && pwd)"
 REPO_ROOT="$(cd "$HOST_DIR/.." && pwd)"
 BUILD_DIR="$HOST_DIR/build"
+cd "$REPO_ROOT"
 
 is_jdk25_bin() {
     local bin="$1"

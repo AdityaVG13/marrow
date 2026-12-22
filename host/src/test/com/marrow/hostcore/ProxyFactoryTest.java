@@ -92,6 +92,7 @@ public final class ProxyFactoryTest {
             testProxyBlockPreSuperFieldInit(verifier);
             testItemActionLogicalSideGuard(verifier);
             testEnumCacheScopedByClassLoader();
+            testClientRenderLayers(verifier);
         } finally {
             resetAll();
         }
@@ -1715,6 +1716,312 @@ public final class ProxyFactoryTest {
         check(!srA.isAssignableFrom(enumB), "loaderB enum does not implement loaderA StringRepresentable");
         check(!srB.isAssignableFrom(enumA1), "loaderA enum does not implement loaderB StringRepresentable");
         check(enumB.getClassLoader().getParent() == loaderB, "loaderB enum child loader parents loaderB");
+    }
+
+    // -----------------------------------------------------------------------
+    // 14. Client render-layer resolution, 1.21.1 / 26.1.2 application, 1.7.10 pass
+    // -----------------------------------------------------------------------
+
+    private static void testClientRenderLayers(Verifier24 verifier) throws Exception {
+        resetAll();
+        // Token-based classification and explicit renderLayer precedence.
+        eq(ProxyBlockFactory.RENDER_CUTOUT,
+                ProxyBlockFactory.resolveClientRenderLayer(ProxyBlockFactory.RENDER_SOLID, "fluid_tank"),
+                "fluid_tank resolves to CUTOUT");
+        eq(ProxyBlockFactory.RENDER_CUTOUT,
+                ProxyBlockFactory.resolveClientRenderLayer(ProxyBlockFactory.RENDER_SOLID, "enderio:fluid_tank"),
+                "enderio:fluid_tank resolves to CUTOUT");
+        eq(ProxyBlockFactory.RENDER_CUTOUT,
+                ProxyBlockFactory.resolveClientRenderLayer(ProxyBlockFactory.RENDER_SOLID, "EnderIO:Pressurized_Fluid_Tank"),
+                "case-insensitive fluid_tank resolves to CUTOUT");
+        eq(ProxyBlockFactory.RENDER_CUTOUT,
+                ProxyBlockFactory.resolveClientRenderLayer(ProxyBlockFactory.RENDER_SOLID, "laserio:laser_node"),
+                "laser_node resolves to CUTOUT");
+        eq(ProxyBlockFactory.RENDER_CUTOUT,
+                ProxyBlockFactory.resolveClientRenderLayer(ProxyBlockFactory.RENDER_SOLID, "enderio:dark_steel_bars"),
+                "bars resolves to CUTOUT");
+        eq(ProxyBlockFactory.RENDER_CUTOUT,
+                ProxyBlockFactory.resolveClientRenderLayer(ProxyBlockFactory.RENDER_SOLID, "enderio:cold_fire"),
+                "cold_fire resolves to CUTOUT");
+        eq(ProxyBlockFactory.RENDER_CUTOUT,
+                ProxyBlockFactory.resolveClientRenderLayer(ProxyBlockFactory.RENDER_SOLID, "refinedstorage:cable"),
+                "cable resolves to CUTOUT");
+        eq(ProxyBlockFactory.RENDER_CUTOUT,
+                ProxyBlockFactory.resolveClientRenderLayer(ProxyBlockFactory.RENDER_SOLID, "enderio:conduit"),
+                "conduit resolves to CUTOUT");
+
+        eq(ProxyBlockFactory.RENDER_TRANSLUCENT,
+                ProxyBlockFactory.resolveClientRenderLayer(ProxyBlockFactory.RENDER_SOLID, "dark_clear_glass"),
+                "dark_clear_glass resolves to TRANSLUCENT");
+        eq(ProxyBlockFactory.RENDER_TRANSLUCENT,
+                ProxyBlockFactory.resolveClientRenderLayer(ProxyBlockFactory.RENDER_SOLID, "enderio:dark_clear_glass"),
+                "enderio:dark_clear_glass resolves to TRANSLUCENT");
+        eq(ProxyBlockFactory.RENDER_TRANSLUCENT,
+                ProxyBlockFactory.resolveClientRenderLayer(ProxyBlockFactory.RENDER_SOLID, "enderio:fused_quartz"),
+                "fused_quartz resolves to TRANSLUCENT");
+
+        eq(ProxyBlockFactory.RENDER_SOLID,
+                ProxyBlockFactory.resolveClientRenderLayer(ProxyBlockFactory.RENDER_SOLID, "dark_steel_block"),
+                "dark_steel_block resolves to SOLID");
+        eq(ProxyBlockFactory.RENDER_SOLID,
+                ProxyBlockFactory.resolveClientRenderLayer(ProxyBlockFactory.RENDER_SOLID, "enderio:dark_steel_block"),
+                "enderio:dark_steel_block resolves to SOLID");
+        eq(ProxyBlockFactory.RENDER_SOLID,
+                ProxyBlockFactory.resolveClientRenderLayer(ProxyBlockFactory.RENDER_SOLID, ""),
+                "empty id resolves to SOLID");
+        eq(ProxyBlockFactory.RENDER_SOLID,
+                ProxyBlockFactory.resolveClientRenderLayer(ProxyBlockFactory.RENDER_SOLID, null),
+                "null id resolves to SOLID");
+
+        eq(ProxyBlockFactory.RENDER_TRANSLUCENT,
+                ProxyBlockFactory.resolveClientRenderLayer(ProxyBlockFactory.RENDER_TRANSLUCENT, "enderio:fluid_tank"),
+                "explicit TRANSLUCENT overrides fluid_tank token");
+        eq(ProxyBlockFactory.RENDER_CUTOUT,
+                ProxyBlockFactory.resolveClientRenderLayer(ProxyBlockFactory.RENDER_CUTOUT, "enderio:dark_steel_block"),
+                "explicit CUTOUT overrides solid id");
+
+        check(ProxyBlockFactory.isNonOccludingBlockId("enderio:cold_fire"), "cold_fire is non-occluding");
+        eq(ProxyBlockFactory.RENDER_SOLID, ProxyBlockFactory.resolveClientRenderLayer(999),
+                "unregistered defId resolves to SOLID");
+
+        int opaque = ProxyBlockFactory.BLK_OPAQUE | ProxyBlockFactory.BLK_REQUIRES_TOOL;
+        ProxyBlockFactory.registerBlockState(new BlockStateSpec(
+                101, 0, opaque, null, "enderio:fluid_tank", ProxyBlockFactory.RENDER_SOLID));
+        ProxyBlockFactory.registerBlockState(new BlockStateSpec(
+                102, 0, opaque, null, "enderio:dark_clear_glass", ProxyBlockFactory.RENDER_SOLID));
+        ProxyBlockFactory.registerBlockState(new BlockStateSpec(
+                103, 0, opaque, null, "enderio:dark_steel_block", ProxyBlockFactory.RENDER_SOLID));
+        ProxyBlockFactory.registerBlockState(new BlockStateSpec(
+                104, 0, opaque, null, "enderio:cold_fire", ProxyBlockFactory.RENDER_SOLID));
+        ProxyBlockFactory.registerBlockState(new BlockStateSpec(
+                105, 0, opaque, null, "mymod:tinted_stone", ProxyBlockFactory.RENDER_TRANSLUCENT));
+
+        eq(ProxyBlockFactory.RENDER_CUTOUT, ProxyBlockFactory.resolveClientRenderLayer(101), "def 101 CUTOUT");
+        eq(ProxyBlockFactory.RENDER_TRANSLUCENT, ProxyBlockFactory.resolveClientRenderLayer(102), "def 102 TRANSLUCENT");
+        eq(ProxyBlockFactory.RENDER_SOLID, ProxyBlockFactory.resolveClientRenderLayer(103), "def 103 SOLID");
+        check(ProxyBlockFactory.requiresNoOcclusion(104), "cold_fire requires noOcclusion");
+        eq(ProxyBlockFactory.RENDER_TRANSLUCENT, ProxyBlockFactory.resolveClientRenderLayer(105), "def 105 TRANSLUCENT");
+
+        ClassLoader cl = ProxyFactoryTest.class.getClassLoader();
+        FakeRenderBlock tankBlk = new FakeRenderBlock("fluid_tank");
+        FakeRenderBlock glassBlk = new FakeRenderBlock("dark_clear_glass");
+        FakeRenderBlock steelBlk = new FakeRenderBlock("dark_steel_block");
+
+        // 1.21.1 via SymbolTable-mapped setRenderLayer(Block, RenderType) with obfuscated member names.
+        FakeIbrtSet121.reset();
+        String blkInt = FakeRenderBlock.class.getName().replace('.', '/');
+        String rtInt = FakeRenderType121.class.getName().replace('.', '/');
+        String ibrtSetInt = FakeIbrtSet121.class.getName().replace('.', '/');
+        SymbolTable symsSet121 = SymbolTable.parse(buildTestMvmap(MC_1_21_1, Arrays.asList(
+                new MvEntry("C\tnet/minecraft/world/level/block/Block", blkInt, "", SymbolTable.KIND_CLASS),
+                new MvEntry("C\tnet/minecraft/client/renderer/RenderType", rtInt, "", SymbolTable.KIND_CLASS),
+                new MvEntry("C\tnet/minecraft/client/renderer/ItemBlockRenderTypes", ibrtSetInt, "", SymbolTable.KIND_CLASS),
+                new MvEntry("M\tnet/minecraft/client/renderer/RenderType\tcutout\t()Lnet/minecraft/client/renderer/RenderType;",
+                        "mkCut", "()L" + rtInt + ";", SymbolTable.KIND_METHOD),
+                new MvEntry("M\tnet/minecraft/client/renderer/RenderType\ttranslucent\t()Lnet/minecraft/client/renderer/RenderType;",
+                        "mkTrans", "()L" + rtInt + ";", SymbolTable.KIND_METHOD),
+                new MvEntry("M\tnet/minecraft/client/renderer/ItemBlockRenderTypes\tsetRenderLayer\t(Lnet/minecraft/world/level/block/Block;Lnet/minecraft/client/renderer/RenderType;)V",
+                        "putLayer", "(L" + blkInt + ";L" + rtInt + ";)V", SymbolTable.KIND_METHOD)
+        )));
+        HostDiagRing diag = new HostDiagRing();
+        check(ProxyBlockFactory.applyClientRenderLayer(tankBlk, 101, MC_1_21_1, symsSet121, cl, diag),
+                "1.21.1 setRenderLayer applied for fluid_tank");
+        check(ProxyBlockFactory.applyClientRenderLayer(glassBlk, 102, MC_1_21_1, symsSet121, null, diag),
+                "1.21.1 setRenderLayer applied for dark_clear_glass with null loader");
+        check(!ProxyBlockFactory.applyClientRenderLayer(steelBlk, 103, MC_1_21_1, symsSet121, cl, diag),
+                "1.21.1 setRenderLayer skipped for solid dark_steel_block");
+        check(FakeIbrtSet121.layers.get(tankBlk) == FakeRenderType121.CUTOUT,
+                "1.21.1 fluid_tank mapped to RenderType.cutout()");
+        check(FakeIbrtSet121.layers.get(glassBlk) == FakeRenderType121.TRANSLUCENT,
+                "1.21.1 dark_clear_glass mapped to RenderType.translucent()");
+        check(!FakeIbrtSet121.layers.containsKey(steelBlk), "1.21.1 solid block absent from setRenderLayer map");
+        eq(2, FakeIbrtSet121.layers.size(), "1.21.1 setRenderLayer recorded 2 blocks");
+        eq(0, diag.size(), "1.21.1 setRenderLayer happy path logs zero diagnostics");
+
+        // Type mismatch against setRenderLayer fails safely and logs WARN.
+        check(!ProxyBlockFactory.applyClientRenderLayer(new Object(), 101, MC_1_21_1, symsSet121, cl, diag),
+                "1.21.1 setRenderLayer rejects incompatible block type");
+        check(diag.size() == 1 && diag.snapshot().get(0).severity() == HostDiagRing.Severity.WARN,
+                "1.21.1 setRenderLayer type mismatch records WARN");
+
+        // 1.21.1 via private static final TYPE_BY_BLOCK Map (matches vanilla 1.21.1 without setRenderLayer).
+        FakeIbrtMap121.reset();
+        String ibrtMapInt = FakeIbrtMap121.class.getName().replace('.', '/');
+        SymbolTable symsMap121 = SymbolTable.parse(buildTestMvmap(MC_1_21_1, Arrays.asList(
+                new MvEntry("C\tnet/minecraft/client/renderer/RenderType", rtInt, "", SymbolTable.KIND_CLASS),
+                new MvEntry("C\tnet/minecraft/client/renderer/ItemBlockRenderTypes", ibrtMapInt, "", SymbolTable.KIND_CLASS),
+                new MvEntry("F\tnet/minecraft/client/renderer/ItemBlockRenderTypes\tTYPE_BY_BLOCK",
+                        "mapField", "Ljava/util/Map;", SymbolTable.KIND_FIELD),
+                new MvEntry("M\tnet/minecraft/client/renderer/RenderType\tcutout\t()Lnet/minecraft/client/renderer/RenderType;",
+                        "mkCut", "()L" + rtInt + ";", SymbolTable.KIND_METHOD),
+                new MvEntry("M\tnet/minecraft/client/renderer/RenderType\ttranslucent\t()Lnet/minecraft/client/renderer/RenderType;",
+                        "mkTrans", "()L" + rtInt + ";", SymbolTable.KIND_METHOD)
+        )));
+        Map<Integer, Object> batch = new LinkedHashMap<Integer, Object>();
+        batch.put(Integer.valueOf(101), tankBlk);
+        batch.put(Integer.valueOf(102), glassBlk);
+        batch.put(Integer.valueOf(103), steelBlk);
+        HostDiagRing mapDiag = new HostDiagRing();
+        eq(2, ProxyBlockFactory.applyAllClientRenderLayers(batch, MC_1_21_1, symsMap121, cl, mapDiag),
+                "1.21.1 applyAllClientRenderLayers via TYPE_BY_BLOCK applies 2 blocks");
+        check(FakeIbrtMap121.get(tankBlk) == FakeRenderType121.CUTOUT,
+                "1.21.1 TYPE_BY_BLOCK tank == CUTOUT");
+        check(FakeIbrtMap121.get(glassBlk) == FakeRenderType121.TRANSLUCENT,
+                "1.21.1 TYPE_BY_BLOCK glass == TRANSLUCENT");
+        eq(2, FakeIbrtMap121.size(), "1.21.1 TYPE_BY_BLOCK size == 2");
+        eq(0, mapDiag.size(), "1.21.1 TYPE_BY_BLOCK happy path logs zero diagnostics");
+
+        // Unmodifiable TYPE_BY_BLOCK map fails safely with WARN.
+        String ibrtRoInt = FakeIbrtReadOnly121.class.getName().replace('.', '/');
+        SymbolTable symsRo121 = SymbolTable.parse(buildTestMvmap(MC_1_21_1, Arrays.asList(
+                new MvEntry("C\tnet/minecraft/client/renderer/RenderType", rtInt, "", SymbolTable.KIND_CLASS),
+                new MvEntry("C\tnet/minecraft/client/renderer/ItemBlockRenderTypes", ibrtRoInt, "", SymbolTable.KIND_CLASS),
+                new MvEntry("F\tnet/minecraft/client/renderer/ItemBlockRenderTypes\tTYPE_BY_BLOCK",
+                        "mapField", "Ljava/util/Map;", SymbolTable.KIND_FIELD),
+                new MvEntry("M\tnet/minecraft/client/renderer/RenderType\tcutout\t()Lnet/minecraft/client/renderer/RenderType;",
+                        "mkCut", "()L" + rtInt + ";", SymbolTable.KIND_METHOD)
+        )));
+        HostDiagRing roDiag = new HostDiagRing();
+        check(!ProxyBlockFactory.applyClientRenderLayer(tankBlk, 101, MC_1_21_1, symsRo121, cl, roDiag),
+                "1.21.1 unmodifiable TYPE_BY_BLOCK returns false");
+        check(roDiag.size() == 1 && roDiag.snapshot().get(0).severity() == HostDiagRing.Severity.WARN,
+                "1.21.1 unmodifiable TYPE_BY_BLOCK records WARN");
+
+        // 26.1.2 via ChunkSectionLayer enum constants (CUTOUT / TRANSLUCENT) with synthetic registry.
+        FakeIbrt26.reset();
+        String cslInt = FakeChunkSectionLayer26.class.getName().replace('.', '/');
+        String ibrt26Int = FakeIbrt26.class.getName().replace('.', '/');
+        SymbolTable syms26 = SymbolTable.parse(buildTestMvmap(MC_26_1_2, Arrays.asList(
+                new MvEntry("C\tnet/minecraft/world/level/block/Block", blkInt, "", SymbolTable.KIND_CLASS),
+                new MvEntry("C\tnet/minecraft/client/renderer/chunk/ChunkSectionLayer", cslInt, "", SymbolTable.KIND_CLASS),
+                new MvEntry("C\tnet/minecraft/client/renderer/ItemBlockRenderTypes", ibrt26Int, "", SymbolTable.KIND_CLASS)
+        )));
+        HostDiagRing diag26 = new HostDiagRing();
+        eq(2, ProxyBlockFactory.applyAllClientRenderLayers(batch, MC_26_1_2, syms26, cl, diag26),
+                "26.1.2 applyAllClientRenderLayers applies 2 blocks");
+        check(FakeIbrt26.layers.get(tankBlk) == FakeChunkSectionLayer26.CUTOUT,
+                "26.1.2 fluid_tank mapped to ChunkSectionLayer.CUTOUT");
+        check(FakeIbrt26.layers.get(glassBlk) == FakeChunkSectionLayer26.TRANSLUCENT,
+                "26.1.2 dark_clear_glass mapped to ChunkSectionLayer.TRANSLUCENT");
+        eq(0, diag26.size(), "26.1.2 synthetic happy path logs zero diagnostics");
+
+        // 26.1.2 identity SymbolTable without ItemBlockRenderTypes class (matches vanilla 26.1.2) fails safely.
+        HostDiagRing absent26Diag = new HostDiagRing();
+        eq(0, ProxyBlockFactory.applyAllClientRenderLayers(batch, MC_26_1_2, SymbolTable.identity(MC_26_1_2), cl, absent26Diag),
+                "26.1.2 absent ItemBlockRenderTypes returns 0 without throwing");
+        check(absent26Diag.size() == 1 && absent26Diag.snapshot().get(0).severity() == HostDiagRing.Severity.INFO,
+                "26.1.2 absent ItemBlockRenderTypes records single INFO diagnostic");
+
+        // Null inputs, empty maps, unmapped 1.21.1 table, and 1.7.10 no-op.
+        check(!ProxyBlockFactory.applyClientRenderLayer(null, 101, MC_1_21_1, symsSet121, cl, null),
+                "null block returns false");
+        check(!ProxyBlockFactory.applyClientRenderLayer(tankBlk, 101, MC_1_21_1, null, cl, null),
+                "null SymbolTable returns false");
+        eq(0, ProxyBlockFactory.applyAllClientRenderLayers(null, MC_1_21_1, symsSet121, cl, null),
+                "null map returns 0");
+        eq(0, ProxyBlockFactory.applyAllClientRenderLayers(Collections.<Integer, Object>emptyMap(), MC_1_21_1, symsSet121, cl, null),
+                "empty map returns 0");
+        HostDiagRing unmappedDiag = new HostDiagRing();
+        SymbolTable empty121 = SymbolTable.parse(buildTestMvmap(MC_1_21_1, Collections.<MvEntry>emptyList()));
+        check(!ProxyBlockFactory.applyClientRenderLayer(tankBlk, 101, MC_1_21_1, empty121, cl, unmappedDiag),
+                "unmapped 1.21.1 SymbolTable returns false");
+        check(unmappedDiag.size() == 1 && unmappedDiag.snapshot().get(0).severity() == HostDiagRing.Severity.INFO,
+                "unmapped 1.21.1 SymbolTable records INFO");
+        HostDiagRing diag17 = new HostDiagRing();
+        check(!ProxyBlockFactory.applyClientRenderLayer(glassBlk, 102, MC_1_7_10, empty121, cl, diag17),
+                "1.7.10 applyClientRenderLayer returns false cleanly");
+        eq(0, diag17.size(), "1.7.10 applyClientRenderLayer logs zero diagnostics");
+
+        // 1.7.10 resolveRenderPass17 + generated getRenderBlockPass() returning 1 for translucent blocks.
+        eq(1, ProxyBlockFactory.resolveRenderPass17(102, 0), "1.7.10 dark_clear_glass pass == 1");
+        eq(1, ProxyBlockFactory.resolveRenderPass17(105, 0), "1.7.10 explicit translucent pass == 1");
+        eq(0, ProxyBlockFactory.resolveRenderPass17(101, 0), "1.7.10 fluid_tank cutout stays pass 0");
+        eq(0, ProxyBlockFactory.resolveRenderPass17(103, 0), "1.7.10 dark_steel_block stays pass 0");
+        eq(1, ProxyBlockFactory.resolveRenderPass17(999, 1), "1.7.10 explicit requested pass 1 preserved");
+
+        BlockSymbols syms17 = BlockSymbols.forVersion(MC_1_7_10, null).toBuilder()
+                .block(FakeBlock17.class.getName())
+                .material17(FakeMaterial17.class.getName())
+                .world17(FakeLevel.class.getName())
+                .blockAccess17(FakeBlockGetter.class.getName())
+                .aabb17(FakeAabb17.class.getName())
+                .tileEntity17(FakeTile17.class.getName())
+                .tileEntityProvider17(FakeTileProvider17.class.getName())
+                .sidedInventory17(FakeSidedInv17.class.getName())
+                .player(FakePlayer.class.getName())
+                .itemStack(FakeItemStack.class.getName())
+                .build();
+        byte[] b17 = ProxyBlockFactory.generate(BlockSpec.builder(MC_1_7_10)
+                .className("com/marrow/generated/RenderPassBlock_17")
+                .symbols(syms17)
+                .build());
+        verify(verifier, "RenderPassBlock_17", b17);
+        Class<?> c17 = ProxyBlockFactory.defineClass(cl, "com.marrow.generated.RenderPassBlock_17", b17);
+
+        FakeBlock17 glass17 = (FakeBlock17) c17.getConstructor(FakeMaterial17.class, int.class)
+                .newInstance(new FakeMaterial17(), Integer.valueOf(102));
+        eq(1, glass17.w(), "1.7.10 generated glass getRenderBlockPass() == 1");
+        eq(1, glass17.cachedRenderPass, "1.7.10 generated glass cachedRenderPass == 1 during super.<init>");
+        check(!glass17.c(), "1.7.10 generated glass isOpaqueCube() == false");
+
+        FakeBlock17 tank17 = (FakeBlock17) c17.getConstructor(FakeMaterial17.class, int.class)
+                .newInstance(new FakeMaterial17(), Integer.valueOf(101));
+        eq(0, tank17.w(), "1.7.10 generated fluid_tank getRenderBlockPass() == 0");
+        check(!tank17.c(), "1.7.10 generated fluid_tank isOpaqueCube() == false");
+
+        FakeBlock17 tinted17 = (FakeBlock17) c17.getConstructor(FakeMaterial17.class, int.class, boolean.class, int.class)
+                .newInstance(new FakeMaterial17(), Integer.valueOf(105), Boolean.TRUE, Integer.valueOf(0));
+        eq(1, tinted17.w(), "1.7.10 generated explicit translucent getRenderBlockPass() == 1");
+        check(!tinted17.c(), "1.7.10 generated explicit translucent isOpaqueCube() == false");
+
+        FakeBlock17 steel17 = (FakeBlock17) c17.getConstructor(FakeMaterial17.class, int.class)
+                .newInstance(new FakeMaterial17(), Integer.valueOf(103));
+        eq(0, steel17.w(), "1.7.10 generated dark_steel_block getRenderBlockPass() == 0");
+        check(steel17.c(), "1.7.10 generated dark_steel_block isOpaqueCube() == true");
+    }
+
+    public static final class FakeRenderBlock {
+        public final String id;
+        public FakeRenderBlock(String id) { this.id = id; }
+    }
+
+    public static final class FakeRenderType121 {
+        public static final FakeRenderType121 CUTOUT = new FakeRenderType121("cutout");
+        public static final FakeRenderType121 TRANSLUCENT = new FakeRenderType121("translucent");
+        public final String name;
+        private FakeRenderType121(String name) { this.name = name; }
+        public static FakeRenderType121 mkCut() { return CUTOUT; }
+        public static FakeRenderType121 mkTrans() { return TRANSLUCENT; }
+    }
+
+    public static final class FakeIbrtSet121 {
+        static final Map<Object, Object> layers = new HashMap<Object, Object>();
+        static void reset() { layers.clear(); }
+        public static void putLayer(FakeRenderBlock block, FakeRenderType121 type) { layers.put(block, type); }
+    }
+
+    public static final class FakeIbrtMap121 {
+        private static final Map<Object, Object> mapField = new HashMap<Object, Object>();
+        static void reset() { mapField.clear(); }
+        static Object get(Object key) { return mapField.get(key); }
+        static int size() { return mapField.size(); }
+    }
+
+    public static final class FakeIbrtReadOnly121 {
+        @SuppressWarnings("unused")
+        private static final Map<Object, Object> mapField = Collections.emptyMap();
+    }
+
+    public enum FakeChunkSectionLayer26 {
+        SOLID, CUTOUT, TRANSLUCENT
+    }
+
+    public static final class FakeIbrt26 {
+        static final Map<Object, Object> layers = new HashMap<Object, Object>();
+        static void reset() { layers.clear(); }
+        public static void setRenderLayer(FakeRenderBlock block, FakeChunkSectionLayer26 layer) {
+            layers.put(block, layer);
+        }
     }
 
     private static final class IsolatedEnumLoader extends ClassLoader {

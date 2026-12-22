@@ -4,7 +4,9 @@ import com.marrow.bridge.MarrowBridge;
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.lang.invoke.MethodType;
 import java.lang.ref.WeakReference;
+import java.lang.reflect.AccessibleObject;
 import java.lang.reflect.Array;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationHandler;
@@ -142,11 +144,25 @@ public final class ProxyBlockFactory {
     private static final Object NO_METHOD_SENTINEL = new Object();
     private static final Map<Class<?>, ConcurrentHashMap<String, Object>> NO_OCCLUSION_METHOD_CACHE =
             new WeakHashMap<Class<?>, ConcurrentHashMap<String, Object>>();
+    private static final String MOJANG_BLOCK = "net/minecraft/world/level/block/Block";
+    private static final String MOJANG_ITEM_BLOCK_RENDER_TYPES =
+            "net/minecraft/client/renderer/ItemBlockRenderTypes";
+    private static final String MOJANG_RENDER_TYPE = "net/minecraft/client/renderer/RenderType";
+    private static final String MOJANG_CHUNK_SECTION_LAYER =
+            "net/minecraft/client/renderer/chunk/ChunkSectionLayer";
+
     private static final String[] NON_OCCLUDING_ID_TOKENS = {
         "disk_drive", "cable", "importer", "exporter", "external_storage",
         "fluid_tank", "capacitor_bank", "energy_cube", "wind_generator",
         "laser_node", "laser_connector", "conduit", "glass", "quartz",
-        "bars", "pipe", "tube", "transporter", "solar"
+        "bars", "cold_fire", "pipe", "tube", "transporter", "solar"
+    };
+    private static final String[] TRANSLUCENT_ID_TOKENS = {
+        "glass", "quartz"
+    };
+    private static final String[] CUTOUT_ID_TOKENS = {
+        "fluid_tank", "laser_node", "laser_connector", "bars", "cold_fire",
+        "cable", "conduit"
     };
     // Scoped by defining parent ClassLoader with WeakReference values so generated child loaders
     // never retain their parent loader and distinct loaders never share StringRepresentable enums.
@@ -755,7 +771,9 @@ public final class ProxyBlockFactory {
                 .aload(0).iload(2).iload(3)
                 .invokestatic(INTERNAL_FACTORY, "resolveOpaque17", "(IZ)Z")
                 .putfield(self, "marrowOpaque", "Z")
-                .aload(0).iload(4).putfield(self, "marrowRenderPass", "I")
+                .aload(0).iload(2).iload(4)
+                .invokestatic(INTERNAL_FACTORY, "resolveRenderPass17", "(II)I")
+                .putfield(self, "marrowRenderPass", "I")
                 .aload(0).aload(1).invokespecial(s.block, "<init>", "(" + matD + ")V")
                 .vreturn().finish();
 
@@ -1121,23 +1139,465 @@ public final class ProxyBlockFactory {
         CUSTOM_LOADER_BLOCKS.put(Integer.valueOf(defId), Boolean.TRUE);
     }
 
+    private static String blockIdPathLower(String blockId) {
+        if (blockId == null || blockId.isEmpty()) {
+            return "";
+        }
+        int col = blockId.indexOf(':');
+        return (col >= 0 ? blockId.substring(col + 1) : blockId).toLowerCase(Locale.ROOT);
+    }
+
+    private static boolean containsAnyToken(String path, String[] tokens) {
+        for (int i = 0; i < tokens.length; i++) {
+            if (path.contains(tokens[i])) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /**
      * Returns {@code true} when {@code blockId} matches a known non-occluding block family
      * (such as {@code disk_drive}, {@code cable}, {@code fluid_tank}, {@code capacitor_bank},
      * {@code energy_cube}, {@code wind_generator}, {@code conduit}, {@code glass}, or {@code bars}).
      */
     public static boolean isNonOccludingBlockId(String blockId) {
-        if (blockId == null || blockId.isEmpty()) {
+        String path = blockIdPathLower(blockId);
+        return !path.isEmpty() && containsAnyToken(path, NON_OCCLUDING_ID_TOKENS);
+    }
+
+    /**
+     * Resolves the effective client render layer ({@link #RENDER_SOLID}, {@link #RENDER_CUTOUT},
+     * or {@link #RENDER_TRANSLUCENT}) from an explicit {@code renderLayer} and block identifier.
+     *
+     * <p>An explicit {@link #RENDER_CUTOUT} or {@link #RENDER_TRANSLUCENT} value is preserved.
+     * Otherwise known translucent tokens ({@code glass}, {@code quartz}) resolve to
+     * {@link #RENDER_TRANSLUCENT} and cutout tokens ({@code fluid_tank}, {@code laser_node},
+     * {@code laser_connector}, {@code bars}, {@code cold_fire}, {@code cable}, {@code conduit})
+     * resolve to {@link #RENDER_CUTOUT}.
+     */
+    public static int resolveClientRenderLayer(int explicitRenderLayer, String blockId) {
+        if (explicitRenderLayer == RENDER_CUTOUT || explicitRenderLayer == RENDER_TRANSLUCENT) {
+            return explicitRenderLayer;
+        }
+        String path = blockIdPathLower(blockId);
+        if (path.isEmpty()) {
+            return RENDER_SOLID;
+        }
+        if (containsAnyToken(path, TRANSLUCENT_ID_TOKENS)) {
+            return RENDER_TRANSLUCENT;
+        }
+        if (containsAnyToken(path, CUTOUT_ID_TOKENS)) {
+            return RENDER_CUTOUT;
+        }
+        return RENDER_SOLID;
+    }
+
+    /**
+     * Resolves the effective client render layer ({@link #RENDER_SOLID}, {@link #RENDER_CUTOUT},
+     * or {@link #RENDER_TRANSLUCENT}) for a registered block {@code defId}.
+     */
+    public static int resolveClientRenderLayer(int defId) {
+        BlockStateSpec spec = BLOCK_STATES.get(Integer.valueOf(defId));
+        if (spec == null) {
+            return RENDER_SOLID;
+        }
+        return resolveClientRenderLayer(spec.renderLayer, spec.blockId);
+    }
+
+    /**
+     * Applies the resolved non-solid client render layer for one proxy {@code block} using only
+     * {@link SymbolTable}-resolved Mojang symbols (no hardcoded obfuscated names).
+     *
+     * <p>On 1.21.1, resolves {@code RenderType.cutout()} or {@code RenderType.translucent()} and
+     * registers the block through {@code ItemBlockRenderTypes.setRenderLayer} when mapped or by
+     * inserting into {@code ItemBlockRenderTypes.TYPE_BY_BLOCK}. On 26.1.2+, resolves
+     * {@code ChunkSectionLayer.CUTOUT} or {@code ChunkSectionLayer.TRANSLUCENT} and applies it
+     * through {@code ItemBlockRenderTypes} when present (returning {@code false} safely when the
+     * class is absent, such as on vanilla 26.1.2 or dedicated servers). On 1.7.10, render passes
+     * are supplied per block by {@link #resolveRenderPass17(int, int)} in the generated
+     * {@code getRenderBlockPass()} override.
+     *
+     * @return {@code true} if a non-solid layer was registered; {@code false} for solid blocks,
+     *     1.7.10, or when the target registry is absent or unavailable
+     */
+    public static boolean applyClientRenderLayer(
+            Object block, int defId, int mcVersion, SymbolTable syms, ClassLoader loader, HostDiagRing diag) {
+        if (block == null || syms == null) {
             return false;
         }
-        int col = blockId.indexOf(':');
-        String path = (col >= 0 ? blockId.substring(col + 1) : blockId).toLowerCase(Locale.ROOT);
-        for (int i = 0; i < NON_OCCLUDING_ID_TOKENS.length; i++) {
-            if (path.contains(NON_OCCLUDING_ID_TOKENS[i])) {
-                return true;
+        int layer = resolveClientRenderLayer(defId);
+        if (layer == RENDER_SOLID) {
+            return false;
+        }
+        ClassLoader useLoader = resolveLayerClassLoader(loader, block);
+        ClientRenderTarget target = resolveClientRenderTarget(mcVersion, syms, useLoader, diag);
+        return target != null && target.apply(block, layer, diag);
+    }
+
+    /**
+     * Applies resolved non-solid client render layers for every {@code (defId, block)} entry in
+     * {@code blocks}, resolving the target render-layer registry at most once.
+     *
+     * @return number of blocks whose non-solid render layer was applied
+     */
+    public static int applyAllClientRenderLayers(
+            Map<Integer, Object> blocks, int mcVersion, SymbolTable syms, ClassLoader loader, HostDiagRing diag) {
+        if (blocks == null || blocks.isEmpty() || syms == null) {
+            return 0;
+        }
+        ClientRenderTarget target = null;
+        boolean targetLookedUp = false;
+        int applied = 0;
+        for (Map.Entry<Integer, Object> entry : blocks.entrySet()) {
+            Integer defId = entry.getKey();
+            Object block = entry.getValue();
+            if (defId == null || block == null) {
+                continue;
+            }
+            int layer = resolveClientRenderLayer(defId.intValue());
+            if (layer == RENDER_SOLID) {
+                continue;
+            }
+            if (!targetLookedUp) {
+                targetLookedUp = true;
+                ClassLoader useLoader = resolveLayerClassLoader(loader, block);
+                target = resolveClientRenderTarget(mcVersion, syms, useLoader, diag);
+                if (target == null) {
+                    return 0;
+                }
+            }
+            if (target.apply(block, layer, diag)) {
+                applied++;
             }
         }
-        return false;
+        return applied;
+    }
+
+    private static ClassLoader resolveLayerClassLoader(ClassLoader loader, Object block) {
+        if (loader != null) {
+            return loader;
+        }
+        ClassLoader blockLoader = block.getClass().getClassLoader();
+        return blockLoader != null ? blockLoader : ProxyBlockFactory.class.getClassLoader();
+    }
+
+    private static ClientRenderTarget resolveClientRenderTarget(
+            int mcVersion, SymbolTable syms, ClassLoader loader, HostDiagRing diag) {
+        boolean useChunkSectionLayer;
+        if (mcVersion == MC_1_21_1) {
+            useChunkSectionLayer = false;
+        } else if (mcVersion >= SymbolTable.IDENTITY_MIN_MC_CODE) {
+            useChunkSectionLayer = true;
+        } else {
+            return null;
+        }
+        String ibrtInternal = syms.findClass(MOJANG_ITEM_BLOCK_RENDER_TYPES);
+        if (ibrtInternal == null || ibrtInternal.isEmpty()) {
+            reportRenderLayer(diag, false, "PROXY_RENDER_LAYER_UNMAPPED",
+                    "Missing class mapping for " + MOJANG_ITEM_BLOCK_RENDER_TYPES, null);
+            return null;
+        }
+        Class<?> ibrtClass = loadClassForRenderLayer(ibrtInternal, loader, diag);
+        if (ibrtClass == null) {
+            return null;
+        }
+        String layerMojang = useChunkSectionLayer ? MOJANG_CHUNK_SECTION_LAYER : MOJANG_RENDER_TYPE;
+        Method setMethod = resolveSetRenderLayerMethod(ibrtClass, syms, loader, layerMojang, diag);
+        Map<Object, Object> typeMap = null;
+        if (setMethod == null) {
+            typeMap = resolveTypeByBlockMap(ibrtClass, syms, diag);
+        }
+        if (setMethod == null && typeMap == null) {
+            reportRenderLayer(diag, false, "PROXY_RENDER_LAYER_UNAVAILABLE",
+                    "Neither setRenderLayer nor TYPE_BY_BLOCK is available on " + ibrtClass.getName(), null);
+            return null;
+        }
+        return new ClientRenderTarget(useChunkSectionLayer, syms, loader, setMethod, typeMap);
+    }
+
+    private static Class<?> loadClassForRenderLayer(String internalName, ClassLoader loader, HostDiagRing diag) {
+        String binaryName = internalName.replace('/', '.');
+        try {
+            return Class.forName(binaryName, false, loader);
+        } catch (ClassNotFoundException e) {
+            reportRenderLayer(diag, false, "PROXY_RENDER_LAYER_UNAVAILABLE",
+                    "Client render-layer class absent: " + binaryName, null);
+            return null;
+        } catch (LinkageError | SecurityException e) {
+            reportRenderLayer(diag, true, "PROXY_RENDER_LAYER_LOAD_FAIL",
+                    "Failed loading client render-layer class " + binaryName, e);
+            return null;
+        }
+    }
+
+    private static Method resolveSetRenderLayerMethod(
+            Class<?> ibrtClass, SymbolTable syms, ClassLoader loader, String layerMojang, HostDiagRing diag) {
+        String mojangDesc = "(L" + MOJANG_BLOCK + ";L" + layerMojang + ";)V";
+        SymbolTable.Entry entry = syms.findMethod(MOJANG_ITEM_BLOCK_RENDER_TYPES, "setRenderLayer", mojangDesc);
+        if (entry == null || entry.name().isEmpty()) {
+            return null;
+        }
+        Class<?>[] params;
+        try {
+            if (!entry.desc().isEmpty() && !entry.isIdentity()) {
+                MethodType mt = MethodType.fromMethodDescriptorString(entry.desc(), loader);
+                params = mt.parameterArray();
+            } else {
+                String blkInternal = syms.findClass(MOJANG_BLOCK);
+                String layerInternal = syms.findClass(layerMojang);
+                if (blkInternal == null || layerInternal == null) {
+                    return null;
+                }
+                params = new Class<?>[] {
+                    Class.forName(blkInternal.replace('/', '.'), false, loader),
+                    Class.forName(layerInternal.replace('/', '.'), false, loader)
+                };
+            }
+        } catch (ClassNotFoundException | TypeNotPresentException | IllegalArgumentException e) {
+            return null;
+        } catch (LinkageError | SecurityException e) {
+            reportRenderLayer(diag, true, "PROXY_RENDER_LAYER_BIND_FAIL",
+                    "Failed resolving setRenderLayer parameter types on " + ibrtClass.getName(), e);
+            return null;
+        }
+        if (params.length != 2) {
+            return null;
+        }
+        Method m = findStaticMethod(ibrtClass, entry.name(), params);
+        if (m == null) {
+            return null;
+        }
+        try {
+            ensureAccessible(m, m.getModifiers(), m.getDeclaringClass());
+            return m;
+        } catch (RuntimeException e) {
+            reportRenderLayer(diag, true, "PROXY_RENDER_LAYER_BIND_FAIL",
+                    "Cannot access setRenderLayer on " + ibrtClass.getName(), e);
+            return null;
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<Object, Object> resolveTypeByBlockMap(
+            Class<?> ibrtClass, SymbolTable syms, HostDiagRing diag) {
+        SymbolTable.Entry entry = syms.findField(MOJANG_ITEM_BLOCK_RENDER_TYPES, "TYPE_BY_BLOCK");
+        if (entry == null || entry.name().isEmpty()) {
+            return null;
+        }
+        Field f = findStaticField(ibrtClass, entry.name());
+        if (f == null) {
+            return null;
+        }
+        try {
+            ensureAccessible(f, f.getModifiers(), f.getDeclaringClass());
+            Object raw = f.get(null);
+            if (raw instanceof Map<?, ?>) {
+                return (Map<Object, Object>) raw;
+            }
+            if (raw != null) {
+                reportRenderLayer(diag, true, "PROXY_RENDER_LAYER_MAP_TYPE",
+                        "TYPE_BY_BLOCK is not a Map: " + raw.getClass().getName(), null);
+            }
+            return null;
+        } catch (Exception | LinkageError e) {
+            reportRenderLayer(diag, true, "PROXY_RENDER_LAYER_MAP_FAIL",
+                    "Failed reading TYPE_BY_BLOCK on " + ibrtClass.getName(), e);
+            return null;
+        }
+    }
+
+    private static Field findStaticField(Class<?> cls, String name) {
+        Class<?> c = cls;
+        while (c != null) {
+            try {
+                Field f = c.getDeclaredField(name);
+                if (Modifier.isStatic(f.getModifiers())) {
+                    return f;
+                }
+            } catch (NoSuchFieldException ignored) {
+                // Walk superclass chain when field is declared on a parent type.
+            }
+            c = c.getSuperclass();
+        }
+        return null;
+    }
+
+    private static Method findStaticMethod(Class<?> cls, String name, Class<?>... params) {
+        Class<?> c = cls;
+        while (c != null) {
+            try {
+                Method m = c.getDeclaredMethod(name, params);
+                if (Modifier.isStatic(m.getModifiers())) {
+                    return m;
+                }
+            } catch (NoSuchMethodException ignored) {
+                // Walk superclass chain when method is declared on a parent type.
+            }
+            c = c.getSuperclass();
+        }
+        return null;
+    }
+
+    private static void ensureAccessible(AccessibleObject obj, int modifiers, Class<?> owner) {
+        if (!Modifier.isPublic(modifiers) || !Modifier.isPublic(owner.getModifiers())) {
+            obj.setAccessible(true);
+        }
+    }
+
+    private static void reportRenderLayer(
+            HostDiagRing diag, boolean warn, String code, String message, Throwable err) {
+        Throwable cause = (err instanceof InvocationTargetException && err.getCause() != null)
+                ? err.getCause() : err;
+        String full = cause != null ? (message + ": " + cause) : message;
+        if (diag != null) {
+            if (warn) {
+                diag.warn(code, full);
+            } else {
+                diag.info(code, full);
+            }
+        } else if (warn) {
+            System.err.println("[Marrow] ProxyBlockFactory." + code + ": " + full);
+        }
+    }
+
+    private static final class ClientRenderTarget {
+        private final boolean useChunkSectionLayer;
+        private final SymbolTable syms;
+        private final ClassLoader loader;
+        private final Method setRenderLayer;
+        private final Map<Object, Object> typeByBlock;
+        private boolean layerClassLookedUp;
+        private Class<?> layerClass;
+        private boolean cutoutLookedUp;
+        private Object cutoutValue;
+        private boolean translucentLookedUp;
+        private Object translucentValue;
+
+        ClientRenderTarget(
+                boolean useChunkSectionLayer,
+                SymbolTable syms,
+                ClassLoader loader,
+                Method setRenderLayer,
+                Map<Object, Object> typeByBlock) {
+            this.useChunkSectionLayer = useChunkSectionLayer;
+            this.syms = syms;
+            this.loader = loader;
+            this.setRenderLayer = setRenderLayer;
+            this.typeByBlock = typeByBlock;
+        }
+
+        boolean apply(Object block, int layer, HostDiagRing diag) {
+            Object value = resolveValue(layer, diag);
+            if (value == null) {
+                return false;
+            }
+            if (setRenderLayer != null) {
+                Class<?>[] pts = setRenderLayer.getParameterTypes();
+                if (!pts[0].isInstance(block) || !pts[1].isInstance(value)) {
+                    reportRenderLayer(diag, true, "PROXY_RENDER_LAYER_TYPE_MISMATCH",
+                            "setRenderLayer expects (" + pts[0].getName() + ", " + pts[1].getName()
+                                    + "), got (" + block.getClass().getName() + ", "
+                                    + value.getClass().getName() + ")", null);
+                    return false;
+                }
+                try {
+                    setRenderLayer.invoke(null, block, value);
+                    return true;
+                } catch (Exception | LinkageError e) {
+                    reportRenderLayer(diag, true, "PROXY_RENDER_LAYER_APPLY_FAIL",
+                            "setRenderLayer invocation failed for layer " + layer, e);
+                    return false;
+                }
+            }
+            if (typeByBlock != null) {
+                try {
+                    synchronized (typeByBlock) {
+                        typeByBlock.put(block, value);
+                    }
+                    return true;
+                } catch (RuntimeException e) {
+                    reportRenderLayer(diag, true, "PROXY_RENDER_LAYER_APPLY_FAIL",
+                            "TYPE_BY_BLOCK.put failed for layer " + layer, e);
+                    return false;
+                }
+            }
+            return false;
+        }
+
+        private Object resolveValue(int layer, HostDiagRing diag) {
+            if (layer == RENDER_TRANSLUCENT) {
+                if (!translucentLookedUp) {
+                    translucentLookedUp = true;
+                    translucentValue = loadLayerConstant(true, diag);
+                }
+                return translucentValue;
+            }
+            if (layer == RENDER_CUTOUT) {
+                if (!cutoutLookedUp) {
+                    cutoutLookedUp = true;
+                    cutoutValue = loadLayerConstant(false, diag);
+                }
+                return cutoutValue;
+            }
+            return null;
+        }
+
+        private Object loadLayerConstant(boolean translucent, HostDiagRing diag) {
+            String ownerMojang = useChunkSectionLayer ? MOJANG_CHUNK_SECTION_LAYER : MOJANG_RENDER_TYPE;
+            if (!layerClassLookedUp) {
+                layerClassLookedUp = true;
+                String internal = syms.findClass(ownerMojang);
+                if (internal == null || internal.isEmpty()) {
+                    reportRenderLayer(diag, false, "PROXY_RENDER_LAYER_UNMAPPED",
+                            "Missing class mapping for " + ownerMojang, null);
+                    return null;
+                }
+                layerClass = loadClassForRenderLayer(internal, loader, diag);
+            }
+            if (layerClass == null) {
+                return null;
+            }
+            try {
+                if (useChunkSectionLayer) {
+                    String fieldName = translucent ? "TRANSLUCENT" : "CUTOUT";
+                    SymbolTable.Entry entry = syms.findField(MOJANG_CHUNK_SECTION_LAYER, fieldName);
+                    if (entry == null || entry.name().isEmpty()) {
+                        reportRenderLayer(diag, false, "PROXY_RENDER_LAYER_UNMAPPED",
+                                "Missing field mapping for " + MOJANG_CHUNK_SECTION_LAYER + "." + fieldName, null);
+                        return null;
+                    }
+                    Field f = findStaticField(layerClass, entry.name());
+                    if (f == null) {
+                        reportRenderLayer(diag, true, "PROXY_RENDER_LAYER_MISSING",
+                                "Missing static field " + layerClass.getName() + "." + entry.name(), null);
+                        return null;
+                    }
+                    ensureAccessible(f, f.getModifiers(), f.getDeclaringClass());
+                    return f.get(null);
+                }
+                String methodName = translucent ? "translucent" : "cutout";
+                String desc = "()L" + MOJANG_RENDER_TYPE + ";";
+                SymbolTable.Entry entry = syms.findMethod(MOJANG_RENDER_TYPE, methodName, desc);
+                if (entry == null || entry.name().isEmpty()) {
+                    reportRenderLayer(diag, false, "PROXY_RENDER_LAYER_UNMAPPED",
+                            "Missing method mapping for " + MOJANG_RENDER_TYPE + "." + methodName, null);
+                    return null;
+                }
+                Method m = findStaticMethod(layerClass, entry.name());
+                if (m == null) {
+                    reportRenderLayer(diag, true, "PROXY_RENDER_LAYER_MISSING",
+                            "Missing static method " + layerClass.getName() + "." + entry.name() + "()", null);
+                    return null;
+                }
+                ensureAccessible(m, m.getModifiers(), m.getDeclaringClass());
+                return m.invoke(null);
+            } catch (Exception | LinkageError e) {
+                reportRenderLayer(diag, true, "PROXY_RENDER_LAYER_LOAD_FAIL",
+                        "Failed resolving render-layer constant on " + layerClass.getName(), e);
+                return null;
+            }
+        }
     }
 
     /**
@@ -1213,6 +1673,18 @@ public final class ProxyBlockFactory {
             return false;
         }
         return true;
+    }
+
+    /**
+     * Called from generated 1.7.10 proxy block constructors to supply the
+     * {@code Block.getRenderBlockPass()} value ({@code 1} for translucent blocks, otherwise
+     * {@code requestedPass}).
+     */
+    public static int resolveRenderPass17(int defId, int requestedPass) {
+        if (requestedPass == 1) {
+            return 1;
+        }
+        return resolveClientRenderLayer(defId) == RENDER_TRANSLUCENT ? 1 : requestedPass;
     }
 
     private static Method resolveNoOcclusionMethod(Class<?> cls, String methodName) {

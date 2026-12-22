@@ -122,172 +122,177 @@ function Find-BloodExe([string]$Root) {
     return $null
 }
 
-$Jdk25Bin = Find-Jdk25Bin
-$Javac = Join-Path $Jdk25Bin "javac.exe"
-$Java = Join-Path $Jdk25Bin "java.exe"
-$Jar = Join-Path $Jdk25Bin "jar.exe"
-Write-Output "[build-core] JDK 25: $Jdk25Bin"
+Push-Location -LiteralPath $RepoRoot
+try {
+    $Jdk25Bin = Find-Jdk25Bin
+    $Javac = Join-Path $Jdk25Bin "javac.exe"
+    $Java = Join-Path $Jdk25Bin "java.exe"
+    $Jar = Join-Path $Jdk25Bin "jar.exe"
+    Write-Output "[build-core] JDK 25: $Jdk25Bin"
 
-# Static hygiene gate (zero LOC golf cap).
-$AllSrc = @(Get-ChildItem -Path $SrcDir -Recurse -File)
-foreach ($f in $AllSrc) {
-    $raw = [IO.File]::ReadAllText($f.FullName, [Text.Encoding]::UTF8)
-    if ($raw.IndexOf([char]0x2014) -ge 0) {
-        throw "Hygiene failure: U+2014 em dash found in $($f.FullName)"
-    }
-    if ($f.Extension -eq ".java") {
-        if ($raw -match 'catch\s*\(\s*Throwable\s+\w+\s*\)\s*\{\s*\}') {
-            throw "Hygiene failure: empty catch (Throwable) block in $($f.FullName)"
+    # Static hygiene gate (zero LOC golf cap).
+    $AllSrc = @(Get-ChildItem -Path $SrcDir -Recurse -File)
+    foreach ($f in $AllSrc) {
+        $raw = [IO.File]::ReadAllText($f.FullName, [Text.Encoding]::UTF8)
+        if ($raw.IndexOf([char]0x2014) -ge 0) {
+            throw "Hygiene failure: U+2014 em dash found in $($f.FullName)"
         }
-        if ($raw -match '[A-Za-z]:\\Users\\') {
-            throw "Hygiene failure: hardcoded user path in $($f.FullName)"
+        if ($f.Extension -eq ".java") {
+            if ($raw -match 'catch\s*\(\s*Throwable\s+\w+\s*\)\s*\{\s*\}') {
+                throw "Hygiene failure: empty catch (Throwable) block in $($f.FullName)"
+            }
+            if ($raw -match '[A-Za-z]:\\Users\\') {
+                throw "Hygiene failure: hardcoded user path in $($f.FullName)"
+            }
+        }
+        if ($f.Name -eq "build-core.ps1" -or $f.Name -eq "build-core.sh") {
+            if ($raw.IndexOf("`r") -ge 0) {
+                throw "Hygiene failure: CRLF line ending found in $($f.FullName)"
+            }
         }
     }
-    if ($f.Name -eq "build-core.ps1" -or $f.Name -eq "build-core.sh") {
-        if ($raw.IndexOf("`r") -ge 0) {
-            throw "Hygiene failure: CRLF line ending found in $($f.FullName)"
-        }
+
+    # Clean only core artifacts so legacy host/build outputs remain untouched.
+    $BridgeClasses = Join-Path $BuildDir "core-classes-bridge"
+    $AgentClasses = Join-Path $BuildDir "core-classes-agent"
+    $Agent25Classes = Join-Path $AgentClasses "META-INF\versions\25"
+    $TestClasses = Join-Path $BuildDir "core-classes-test"
+    $BridgeJar = Join-Path $BuildDir "marrow-bridge-core.jar"
+    $AgentJar = Join-Path $BuildDir "marrow-agent-core.jar"
+    $Manifest = Join-Path $BuildDir "core-MANIFEST.MF"
+
+    foreach ($p in @($BridgeClasses, $AgentClasses, $TestClasses, $BridgeJar, $AgentJar, $Manifest)) {
+        if (Test-Path $p) { Remove-Item -Recurse -Force $p }
     }
-}
+    New-Item -ItemType Directory -Force -Path $BridgeClasses, $Agent25Classes, $TestClasses | Out-Null
 
-# Clean only core artifacts so legacy host/build outputs remain untouched.
-$BridgeClasses = Join-Path $BuildDir "core-classes-bridge"
-$AgentClasses = Join-Path $BuildDir "core-classes-agent"
-$Agent25Classes = Join-Path $AgentClasses "META-INF\versions\25"
-$TestClasses = Join-Path $BuildDir "core-classes-test"
-$BridgeJar = Join-Path $BuildDir "marrow-bridge-core.jar"
-$AgentJar = Join-Path $BuildDir "marrow-agent-core.jar"
-$Manifest = Join-Path $BuildDir "core-MANIFEST.MF"
+    # 1. Compile marrow-bridge-core.jar (--release 8, java.base only).
+    $BridgeSrc = @(Get-ChildItem -Path (Join-Path $SrcDir "bridge") -Recurse -Filter "*.java" | Sort-Object FullName | Select-Object -ExpandProperty FullName)
+    & $Javac --release 8 -Xlint:all,-options -Werror -d $BridgeClasses @BridgeSrc
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    & $Jar --create --file $BridgeJar -C $BridgeClasses .
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    & $Jar --validate --file $BridgeJar
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-foreach ($p in @($BridgeClasses, $AgentClasses, $TestClasses, $BridgeJar, $AgentJar, $Manifest)) {
-    if (Test-Path $p) { Remove-Item -Recurse -Force $p }
-}
-New-Item -ItemType Directory -Force -Path $BridgeClasses, $Agent25Classes, $TestClasses | Out-Null
+    # 2. Compile base hostcore classes (--release 8).
+    $Main8Src = @(Get-ChildItem -Path (Join-Path $SrcDir "main\java") -Recurse -Filter "*.java" | Sort-Object FullName | Select-Object -ExpandProperty FullName)
+    & $Javac --release 8 -Xlint:all,-options -Werror -cp $BridgeJar -d $AgentClasses @Main8Src
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-# 1. Compile marrow-bridge-core.jar (--release 8, java.base only).
-$BridgeSrc = @(Get-ChildItem -Path (Join-Path $SrcDir "bridge") -Recurse -Filter "*.java" | Sort-Object FullName | Select-Object -ExpandProperty FullName)
-& $Javac --release 8 -Xlint:all,-options -Werror -d $BridgeClasses @BridgeSrc
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-& $Jar --create --file $BridgeJar -C $BridgeClasses .
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-& $Jar --validate --file $BridgeJar
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    # 3. Compile Java 25 FFM overlay into META-INF/versions/25 (--release 25).
+    $Main25Src = @(Get-ChildItem -Path (Join-Path $SrcDir "main\java25") -Recurse -Filter "*.java" | Sort-Object FullName | Select-Object -ExpandProperty FullName)
+    & $Javac --release 25 -Xlint:all -Werror -cp "$BridgeJar;$AgentClasses" -d $Agent25Classes @Main25Src
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-# 2. Compile base hostcore classes (--release 8).
-$Main8Src = @(Get-ChildItem -Path (Join-Path $SrcDir "main\java") -Recurse -Filter "*.java" | Sort-Object FullName | Select-Object -ExpandProperty FullName)
-& $Javac --release 8 -Xlint:all,-options -Werror -cp $BridgeJar -d $AgentClasses @Main8Src
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    # 4. Package multi-release marrow-agent-core.jar and validate it.
+    Copy-Item $BridgeJar (Join-Path $AgentClasses "META-INF\marrow-bridge-core.jar")
+    $ManifestText = @(
+        "Manifest-Version: 1.0",
+        "Multi-Release: true",
+        "Premain-Class: com.marrow.hostcore.HostCoreAgent",
+        "Agent-Class: com.marrow.hostcore.HostCoreAgent",
+        "Main-Class: com.marrow.hostcore.HostCoreAgent",
+        "Boot-Class-Path: marrow-bridge-core.jar",
+        "Class-Path: marrow-bridge-core.jar",
+        "Enable-Native-Access: ALL-UNNAMED",
+        "",
+        ""
+    ) -join "`n"
+    [IO.File]::WriteAllText($Manifest, $ManifestText, (New-Object Text.ASCIIEncoding))
+    & $Jar --create --file $AgentJar --manifest $Manifest -C $AgentClasses .
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    & $Jar --validate --file $AgentJar
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-# 3. Compile Java 25 FFM overlay into META-INF/versions/25 (--release 25).
-$Main25Src = @(Get-ChildItem -Path (Join-Path $SrcDir "main\java25") -Recurse -Filter "*.java" | Sort-Object FullName | Select-Object -ExpandProperty FullName)
-& $Javac --release 25 -Xlint:all -Werror -cp "$BridgeJar;$AgentClasses" -d $Agent25Classes @Main25Src
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    # 5. Compile all 29 hostcore test suites (--release 8).
+    $TestSrc = @(Get-ChildItem -Path (Join-Path $SrcDir "test") -Recurse -Filter "*.java" | Sort-Object FullName | Select-Object -ExpandProperty FullName)
+    & $Javac --release 8 -Xlint:all,-options -Werror -cp "$BridgeJar;$AgentJar" -d $TestClasses @TestSrc
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-# 4. Package multi-release marrow-agent-core.jar and validate it.
-Copy-Item $BridgeJar (Join-Path $AgentClasses "META-INF\marrow-bridge-core.jar")
-$ManifestText = @(
-    "Manifest-Version: 1.0",
-    "Multi-Release: true",
-    "Premain-Class: com.marrow.hostcore.HostCoreAgent",
-    "Agent-Class: com.marrow.hostcore.HostCoreAgent",
-    "Main-Class: com.marrow.hostcore.HostCoreAgent",
-    "Boot-Class-Path: marrow-bridge-core.jar",
-    "Class-Path: marrow-bridge-core.jar",
-    "Enable-Native-Access: ALL-UNNAMED",
-    "",
-    ""
-) -join "`n"
-[IO.File]::WriteAllText($Manifest, $ManifestText, (New-Object Text.ASCIIEncoding))
-& $Jar --create --file $AgentJar --manifest $Manifest -C $AgentClasses .
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-& $Jar --validate --file $AgentJar
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    $Suites = @(
+        "com.marrow.hostcore.HostCoreRingTest",
+        "com.marrow.hostcore.SymbolTableTest",
+        "com.marrow.hostcore.PatcherV2Test",
+        "com.marrow.hostcore.McptLowererTest",
+        "com.marrow.hostcore.EventAndComponentTest",
+        "com.marrow.hostcore.McComponentSerializersTest",
+        "com.marrow.hostcore.ProxyHelpersTest",
+        "com.marrow.hostcore.ProxyFactoryTest",
+        "com.marrow.hostcore.InputDpiSyncTest",
+        "com.marrow.hostcore.VesselAotRuntimeTest",
+        "com.marrow.hostcore.VesselRuntimeTest",
+        "com.marrow.hostcore.VesselPatchHooksTest",
+        "com.marrow.hostcore.VesselConfigBridgeTest",
+        "com.marrow.hostcore.VesselChunkIoTest",
+        "com.marrow.hostcore.VesselStartupAccelTest",
+        "com.marrow.hostcore.VirtualPackV2Test",
+        "com.marrow.hostcore.CreativeTabBridgeTest",
+        "com.marrow.hostcore.VanillaPortBusBridgeTest",
+        "com.marrow.hostcore.VanillaRegistryCatalogTest",
+        "com.marrow.hostcore.ShaderGbufferBridgeTest",
+        "com.marrow.hostcore.ShaderShadowPassDriverTest",
+        "com.marrow.hostcore.MinecraftAdapter17Test",
+        "com.marrow.hostcore.MinecraftAdapter21Test",
+        "com.marrow.hostcore.MinecraftAdapter26Test",
+        "com.marrow.hostcore.HostWorldActionsTest",
+        "com.marrow.hostcore.HostCoreRuntimeTest",
+        "com.marrow.hostcore.HostCoreIntegrationTest",
+        "com.marrow.hostcore.HostCoreLifecycleStressTest",
+        "com.marrow.hostcore.CrossLangWireTest"
+    )
 
-# 5. Compile all 29 hostcore test suites (--release 8).
-$TestSrc = @(Get-ChildItem -Path (Join-Path $SrcDir "test") -Recurse -Filter "*.java" | Sort-Object FullName | Select-Object -ExpandProperty FullName)
-& $Javac --release 8 -Xlint:all,-options -Werror -cp "$BridgeJar;$AgentJar" -d $TestClasses @TestSrc
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-$Suites = @(
-    "com.marrow.hostcore.HostCoreRingTest",
-    "com.marrow.hostcore.SymbolTableTest",
-    "com.marrow.hostcore.PatcherV2Test",
-    "com.marrow.hostcore.McptLowererTest",
-    "com.marrow.hostcore.EventAndComponentTest",
-    "com.marrow.hostcore.McComponentSerializersTest",
-    "com.marrow.hostcore.ProxyHelpersTest",
-    "com.marrow.hostcore.ProxyFactoryTest",
-    "com.marrow.hostcore.InputDpiSyncTest",
-    "com.marrow.hostcore.VesselAotRuntimeTest",
-    "com.marrow.hostcore.VesselRuntimeTest",
-    "com.marrow.hostcore.VesselPatchHooksTest",
-    "com.marrow.hostcore.VesselConfigBridgeTest",
-    "com.marrow.hostcore.VesselChunkIoTest",
-    "com.marrow.hostcore.VesselStartupAccelTest",
-    "com.marrow.hostcore.VirtualPackV2Test",
-    "com.marrow.hostcore.CreativeTabBridgeTest",
-    "com.marrow.hostcore.VanillaPortBusBridgeTest",
-    "com.marrow.hostcore.VanillaRegistryCatalogTest",
-    "com.marrow.hostcore.ShaderGbufferBridgeTest",
-    "com.marrow.hostcore.ShaderShadowPassDriverTest",
-    "com.marrow.hostcore.MinecraftAdapter17Test",
-    "com.marrow.hostcore.MinecraftAdapter21Test",
-    "com.marrow.hostcore.MinecraftAdapter26Test",
-    "com.marrow.hostcore.HostWorldActionsTest",
-    "com.marrow.hostcore.HostCoreRuntimeTest",
-    "com.marrow.hostcore.HostCoreIntegrationTest",
-    "com.marrow.hostcore.HostCoreLifecycleStressTest",
-    "com.marrow.hostcore.CrossLangWireTest"
-)
-
-$BloodExe = Find-BloodExe $RepoRoot
-$CrossArgs = @("--repo", $RepoRoot)
-if ($BloodExe) {
-    Write-Output "[build-core] Blood: $BloodExe (CrossLangWireTest --require-real)"
-    $CrossArgs = @("--require-real", "--repo", $RepoRoot, "--blood", $BloodExe)
-} else {
-    Write-Output "[build-core] Blood not found; CrossLangWireTest will skip Blood dump"
-}
-
-# 6. Run all 29 test suites on JDK 25 (default FFM) plus forced JNI checks and --self-test.
-$TestCp = "$BridgeJar;$AgentJar;$TestClasses"
-foreach ($suite in $Suites) {
-    if ($suite -eq "com.marrow.hostcore.CrossLangWireTest") {
-        & $Java --enable-native-access=ALL-UNNAMED -ea -cp $TestCp $suite @CrossArgs
+    $BloodExe = Find-BloodExe $RepoRoot
+    $CrossArgs = @("--repo", $RepoRoot)
+    if ($BloodExe) {
+        Write-Output "[build-core] Blood: $BloodExe (CrossLangWireTest --require-real)"
+        $CrossArgs = @("--require-real", "--repo", $RepoRoot, "--blood", $BloodExe)
     } else {
-        & $Java --enable-native-access=ALL-UNNAMED -ea -cp $TestCp $suite
+        Write-Output "[build-core] Blood not found; CrossLangWireTest will skip Blood dump"
     }
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-}
 
-foreach ($suite in @("com.marrow.hostcore.HostCoreRingTest", "com.marrow.hostcore.HostCoreIntegrationTest", "com.marrow.hostcore.HostCoreLifecycleStressTest")) {
-    & $Java --enable-native-access=ALL-UNNAMED -ea "-Dmarrow.backend=jni" -cp $TestCp $suite
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-}
-
-& $Java --enable-native-access=ALL-UNNAMED -jar $AgentJar --self-test
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-# 7. Run all 29 test suites and --self-test on JRE 8 if available.
-$Java8 = Find-Java8Exe
-if ($Java8) {
-    Write-Output "[build-core] JRE 8: $Java8"
+    # 6. Run all 29 test suites on JDK 25 (default FFM) plus forced JNI checks and --self-test.
+    $TestCp = "$BridgeJar;$AgentJar;$TestClasses"
     foreach ($suite in $Suites) {
         if ($suite -eq "com.marrow.hostcore.CrossLangWireTest") {
-            & $Java8 -ea -cp $TestCp $suite @CrossArgs
+            & $Java --enable-native-access=ALL-UNNAMED -ea -cp $TestCp $suite @CrossArgs
         } else {
-            & $Java8 -ea -cp $TestCp $suite
+            & $Java --enable-native-access=ALL-UNNAMED -ea -cp $TestCp $suite
         }
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }
-    & $Java8 -jar $AgentJar --self-test
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-} elseif ($env:MARROW_REQUIRE_JAVA8 -eq "1") {
-    throw "JRE 8 required (MARROW_REQUIRE_JAVA8=1) but not found. Set MARROW_JAVA8_HOME."
-} else {
-    Write-Output "[build-core] JRE 8 not found; skipping Java 8 runtime tests (set MARROW_JAVA8_HOME to enable)."
-}
 
-$agentBytes = (Get-Item $AgentJar).Length
-$bridgeBytes = (Get-Item $BridgeJar).Length
-Write-Output "[build-core] OK: $BridgeJar ($bridgeBytes B), $AgentJar ($agentBytes B)"
+    foreach ($suite in @("com.marrow.hostcore.HostCoreRingTest", "com.marrow.hostcore.HostCoreIntegrationTest", "com.marrow.hostcore.HostCoreLifecycleStressTest")) {
+        & $Java --enable-native-access=ALL-UNNAMED -ea "-Dmarrow.backend=jni" -cp $TestCp $suite
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    }
+
+    & $Java --enable-native-access=ALL-UNNAMED -jar $AgentJar --self-test
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+    # 7. Run all 29 test suites and --self-test on JRE 8 if available.
+    $Java8 = Find-Java8Exe
+    if ($Java8) {
+        Write-Output "[build-core] JRE 8: $Java8"
+        foreach ($suite in $Suites) {
+            if ($suite -eq "com.marrow.hostcore.CrossLangWireTest") {
+                & $Java8 -ea -cp $TestCp $suite @CrossArgs
+            } else {
+                & $Java8 -ea -cp $TestCp $suite
+            }
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        }
+        & $Java8 -jar $AgentJar --self-test
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    } elseif ($env:MARROW_REQUIRE_JAVA8 -eq "1") {
+        throw "JRE 8 required (MARROW_REQUIRE_JAVA8=1) but not found. Set MARROW_JAVA8_HOME."
+    } else {
+        Write-Output "[build-core] JRE 8 not found; skipping Java 8 runtime tests (set MARROW_JAVA8_HOME to enable)."
+    }
+
+    $agentBytes = (Get-Item $AgentJar).Length
+    $bridgeBytes = (Get-Item $BridgeJar).Length
+    Write-Output "[build-core] OK: $BridgeJar ($bridgeBytes B), $AgentJar ($agentBytes B)"
+} finally {
+    Pop-Location
+}
