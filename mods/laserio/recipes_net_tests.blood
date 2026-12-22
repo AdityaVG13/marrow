@@ -7,7 +7,7 @@ priv fn lrn_test_header(dim: i32, x: f64, y: f64, z: f64) -> LaserC2sHeader {
     LaserC2sHeader.new(42u32, 7u32, dim, x, y, z)
 }
 
-priv fn lrn_test_count_ing(recipes: craft.RecipeIndex, r_idx: u32, key: u64) -> i64 {
+priv fn lrn_test_count_ing(recipes: craft.RecipeIndex, tags: craft.TagStore, r_idx: u32, key: u64) -> i64 {
     let r: craft.RecipeDef = recipes.recipes[r_idx.to_u64()]
     let lo: u64 = r.in_off.to_u64()
     let hi: u64 = lo + r.in_len.to_u64()
@@ -15,12 +15,48 @@ priv fn lrn_test_count_ing(recipes: craft.RecipeIndex, r_idx: u32, key: u64) -> 
     let i: u64 = lo
     while i < hi {
         let ing: craft.Ingredient = recipes.ingredients[i]
-        if !ing.is_tag && ing.key_or_tag == key && ing.count > 0i64 {
+        if recipe_ingredient_matches(ing, key, tags) {
             total += ing.count
         }
         i += 1u64
     }
     total
+}
+
+priv fn lrn_test_count_tag(recipes: craft.RecipeIndex, r_idx: u32, tag_key: u64) -> i64 {
+    let r: craft.RecipeDef = recipes.recipes[r_idx.to_u64()]
+    let lo: u64 = r.in_off.to_u64()
+    let hi: u64 = lo + r.in_len.to_u64()
+    let total: i64 = 0i64
+    let i: u64 = lo
+    while i < hi {
+        let ing: craft.Ingredient = recipes.ingredients[i]
+        if ing.is_tag && ing.key_or_tag == tag_key && ing.count > 0i64 {
+            total += ing.count
+        }
+        i += 1u64
+    }
+    total
+}
+
+priv fn lrn_test_mrcp_has_input(raw: [u8], expected_recipes: u32, item_key: u64, expect_non_empty: bool) -> bool {
+    match craft.MrcpView.open(raw) {
+        .Ok { value } => {
+            if craft.MrcpView.recipe_count(value) != expected_recipes {
+                return false
+            }
+            let rng: craft.MrcpRange = craft.MrcpView.uses_for_input(value, raw, item_key)
+            if expect_non_empty {
+                !craft.MrcpRange.is_empty(rng)
+            } else {
+                true
+            }
+        }
+        .Err { error } => {
+            let _ = error
+            false
+        }
+    }
 }
 
 priv fn lrn_test_assert_recipe_out(recipes: craft.RecipeIndex, recipe_id: u32, out_key: u64, out_count: i64) -> u32 {
@@ -144,18 +180,57 @@ test "recipes_all_30_registered_and_distinct_keys" {
     assert !resource.key_matches(resource.key_from_bits(card_k), card_with_meta, true)
 
     // Verify all 30 recipe IDs exist with exact names and kinds (15 shaped, 1 smelt, 14 shapeless).
+    let tagged: craft.RecipeIndex = build_laserio_recipes_tagged()
+    let tags: craft.TagStore = build_laserio_recipe_tags()
+    assert craft.RecipeIndex.recipe_count(tagged) == RECIPE_COUNT
+    assert RECIPE_SMELT_XP_LOGIC_CHIP_X100 == 100i64
+
     let shaped_n: u32 = 0u32
     let smelt_n: u32 = 0u32
     let shapeless_n: u32 = 0u32
     let nbtclear_n: u32 = 0u32
+    let cardclear_n: u32 = 0u32
+    let tagged_slots_n: u32 = 0u32
     let rid: u32 = 1u32
     while rid <= RECIPE_COUNT {
         let .Some(ri) = craft.RecipeIndex.find_by_id(recipes, rid) else {
             assert false
             return
         }
+        let .Some(ti) = craft.RecipeIndex.find_by_id(tagged, rid) else {
+            assert false
+            return
+        }
         let r: craft.RecipeDef = recipes.recipes[ri.to_u64()]
+        let tr: craft.RecipeDef = tagged.recipes[ti.to_u64()]
         assert recipes.names[ri.to_u64()] == recipe_registry_id(rid)
+        assert tagged.names[ti.to_u64()] == recipe_registry_id(rid)
+        assert r.kind == tr.kind
+        assert r.machine_type == tr.machine_type
+        assert r.duration_ticks == tr.duration_ticks
+        assert r.energy_cost == tr.energy_cost
+        assert r.priority == tr.priority
+        assert r.in_len == tr.in_len
+        assert r.out_len == tr.out_len
+        let ii: u64 = 0u64
+        while ii < r.in_len.to_u64() {
+            let ing: craft.Ingredient = recipes.ingredients[r.in_off.to_u64() + ii]
+            let ting: craft.Ingredient = tagged.ingredients[tr.in_off.to_u64() + ii]
+            assert ing.is_tag == ting.is_tag
+            assert ing.key_or_tag == ting.key_or_tag
+            assert ing.count == ting.count
+            if ing.is_tag {
+                tagged_slots_n += 1u32
+            }
+            ii += 1u64
+        }
+        let oi: u64 = 0u64
+        while oi < r.out_len.to_u64() {
+            let o: craft.Output = recipes.outputs[r.out_off.to_u64() + oi]
+            let to: craft.Output = tagged.outputs[tr.out_off.to_u64() + oi]
+            assert o.key == to.key && o.count == to.count && o.chance_bps == to.chance_bps
+            oi += 1u64
+        }
         match r.kind {
             .Shaped => {
                 assert r.in_len == 9u16
@@ -166,6 +241,7 @@ test "recipes_all_30_registered_and_distinct_keys" {
                 assert r.in_len == 1u16
                 assert r.machine_type == RECIPE_MACHINE_FURNACE
                 assert r.duration_ticks == RECIPE_SMELT_TICKS_LOGIC_CHIP
+                assert r.energy_cost == RECIPE_SMELT_XP_LOGIC_CHIP_X100
                 smelt_n += 1u32
             },
             .Shapeless => {
@@ -174,11 +250,15 @@ test "recipes_all_30_registered_and_distinct_keys" {
             },
             _ => { assert false },
         }
+        if recipe_is_cardclear(rid) {
+            cardclear_n += 1u32
+        }
         if recipe_is_nbtclear(rid) {
             assert r.priority == RECIPE_PRIORITY_NBTCLEAR
             assert r.kind == .Shapeless
             assert r.in_len == 1u16
             assert r.out_len == 1u16
+            assert !recipes.ingredients[r.in_off.to_u64()].is_tag
             assert recipes.ingredients[r.in_off.to_u64()].key_or_tag == recipes.outputs[r.out_off.to_u64()].key
             nbtclear_n += 1u32
         } else {
@@ -190,16 +270,17 @@ test "recipes_all_30_registered_and_distinct_keys" {
     assert smelt_n == 1u32
     assert shapeless_n == 14u32
     assert nbtclear_n == 10u32
+    assert cardclear_n == 5u32
+    assert tagged_slots_n > 0u32
 
     // Empty 3x3 slot sentinel 0 must never appear in reverse input keys.
-    let empty_tags: craft.TagStore = craft.TagStore.new()
-    craft.TagStore.build(mut empty_tags)
     let using_zero: Vec<u32> = Vec.new<u32>()
-    assert craft.RecipeIndex.recipes_using(recipes, 0u64, empty_tags, mut using_zero) == 0u32
+    assert craft.RecipeIndex.recipes_using(recipes, 0u64, tags, mut using_zero) == 0u32
 }
 
 test "recipes_exact_stoichiometry_and_priority_order" {
     let recipes: craft.RecipeIndex = build_laserio_recipes()
+    let tags: craft.TagStore = build_laserio_recipe_tags()
 
     let v_iron: u64 = recipe_vanilla_key("iron_ingot")
     let v_bars: u64 = recipe_vanilla_key("iron_bars")
@@ -213,15 +294,24 @@ test "recipes_exact_stoichiometry_and_priority_order" {
     let v_lapis: u64 = recipe_vanilla_key("lapis_lazuli")
     let v_clay: u64 = recipe_vanilla_key("clay_ball")
     let v_glass: u64 = recipe_vanilla_key("glass")
+    let v_tinted: u64 = recipe_vanilla_key("tinted_glass")
     let v_pane: u64 = recipe_vanilla_key("glass_pane")
+    let v_blue_pane: u64 = recipe_vanilla_key("blue_stained_glass_pane")
     let v_pearl: u64 = recipe_vanilla_key("ender_pearl")
     let v_chest: u64 = recipe_vanilla_key("chest")
+    let v_trapped: u64 = recipe_vanilla_key("trapped_chest")
     let v_paper: u64 = recipe_vanilla_key("paper")
     let v_book: u64 = recipe_vanilla_key("book")
     let v_bucket: u64 = recipe_vanilla_key("bucket")
     let v_comp: u64 = recipe_vanilla_key("comparator")
+    let v_mek_circ: u64 = recipe_item_key("mekanism", "basic_control_circuit")
     let v_obs: u64 = recipe_vanilla_key("observer")
     let v_wool: u64 = recipe_vanilla_key("white_wool")
+
+    let t_panes: u64 = recipe_tag_key("c", "glass_panes")
+    let t_glass: u64 = recipe_tag_key("c", "glass_blocks")
+    let t_chests: u64 = recipe_tag_key("c", "chests")
+    let t_circuit: u64 = recipe_tag_key("c", "circuits/basic")
 
     let k_conn: u64 = recipe_block_key(BLK_LASER_CONNECTOR)
     let k_raw: u64 = recipe_mod_item_key(ITEM_LOGIC_CHIP_RAW)
@@ -230,104 +320,136 @@ test "recipes_exact_stoichiometry_and_priority_order" {
 
     // 1. laser_node
     let r1: u32 = lrn_test_assert_recipe_out(recipes, RECIPE_LASER_NODE, recipe_block_key(BLK_LASER_NODE), 1i64)
-    assert lrn_test_count_ing(recipes, r1, v_iron) == 4i64
-    assert lrn_test_count_ing(recipes, r1, v_pane) == 4i64
-    assert lrn_test_count_ing(recipes, r1, k_conn) == 1i64
+    assert lrn_test_count_ing(recipes, tags, r1, v_iron) == 4i64
+    assert lrn_test_count_ing(recipes, tags, r1, v_pane) == 4i64
+    assert lrn_test_count_ing(recipes, tags, r1, v_blue_pane) == 4i64
+    assert lrn_test_count_tag(recipes, r1, t_panes) == 4i64
+    assert lrn_test_count_ing(recipes, tags, r1, k_conn) == 1i64
 
     // 2. laser_connector
     let r2: u32 = lrn_test_assert_recipe_out(recipes, RECIPE_LASER_CONNECTOR, k_conn, 1i64)
-    assert lrn_test_count_ing(recipes, r2, v_glass) == 1i64
-    assert lrn_test_count_ing(recipes, r2, v_red) == 2i64
-    assert lrn_test_count_ing(recipes, r2, k_chip) == 1i64
-    assert lrn_test_count_ing(recipes, r2, v_iron) == 3i64
+    assert lrn_test_count_ing(recipes, tags, r2, v_glass) == 1i64
+    assert lrn_test_count_ing(recipes, tags, r2, v_tinted) == 1i64
+    assert lrn_test_count_tag(recipes, r2, t_glass) == 1i64
+    assert lrn_test_count_ing(recipes, tags, r2, v_red) == 2i64
+    assert lrn_test_count_ing(recipes, tags, r2, k_chip) == 1i64
+    assert lrn_test_count_ing(recipes, tags, r2, v_iron) == 3i64
 
     // 3. laser_connector_advanced
     let r3: u32 = lrn_test_assert_recipe_out(recipes, RECIPE_LASER_CONNECTOR_ADV, recipe_block_key(BLK_LASER_CONNECTOR_ADV), 1i64)
-    assert lrn_test_count_ing(recipes, r3, v_pearl) == 2i64
-    assert lrn_test_count_ing(recipes, r3, v_diam) == 1i64
-    assert lrn_test_count_ing(recipes, r3, v_red) == 2i64
-    assert lrn_test_count_ing(recipes, r3, k_conn) == 1i64
-    assert lrn_test_count_ing(recipes, r3, v_gold) == 3i64
+    assert lrn_test_count_ing(recipes, tags, r3, v_pearl) == 2i64
+    assert lrn_test_count_ing(recipes, tags, r3, v_diam) == 1i64
+    assert lrn_test_count_ing(recipes, tags, r3, v_red) == 2i64
+    assert lrn_test_count_ing(recipes, tags, r3, k_conn) == 1i64
+    assert lrn_test_count_ing(recipes, tags, r3, v_gold) == 3i64
 
     // 4. logic_chip_raw (x4)
     let r4: u32 = lrn_test_assert_recipe_out(recipes, RECIPE_LOGIC_CHIP_RAW, k_raw, 4i64)
-    assert lrn_test_count_ing(recipes, r4, v_red) == 4i64
-    assert lrn_test_count_ing(recipes, r4, v_gnug) == 2i64
-    assert lrn_test_count_ing(recipes, r4, v_clay) == 2i64
-    assert lrn_test_count_ing(recipes, r4, v_qblk) == 1i64
+    assert lrn_test_count_ing(recipes, tags, r4, v_red) == 4i64
+    assert lrn_test_count_ing(recipes, tags, r4, v_gnug) == 2i64
+    assert lrn_test_count_ing(recipes, tags, r4, v_clay) == 2i64
+    assert lrn_test_count_ing(recipes, tags, r4, v_qblk) == 1i64
 
-    // 5. logic_chip (smelting)
+    // 5. logic_chip (smelting, 100 ticks, 1.0 XP = 100)
     let r5: u32 = lrn_test_assert_recipe_out(recipes, RECIPE_LOGIC_CHIP_SMELT, k_chip, 1i64)
-    assert lrn_test_count_ing(recipes, r5, k_raw) == 1i64
+    assert lrn_test_count_ing(recipes, tags, r5, k_raw) == 1i64
+    assert recipes.recipes[r5.to_u64()].duration_ticks == RECIPE_SMELT_TICKS_LOGIC_CHIP
+    assert recipes.recipes[r5.to_u64()].energy_cost == RECIPE_SMELT_XP_LOGIC_CHIP_X100
 
     // 6. laser_wrench
     let r6: u32 = lrn_test_assert_recipe_out(recipes, RECIPE_LASER_WRENCH, recipe_mod_item_key(ITEM_LASER_WRENCH), 1i64)
-    assert lrn_test_count_ing(recipes, r6, v_iron) == 3i64
-    assert lrn_test_count_ing(recipes, r6, k_chip) == 1i64
+    assert lrn_test_count_ing(recipes, tags, r6, v_iron) == 3i64
+    assert lrn_test_count_ing(recipes, tags, r6, k_chip) == 1i64
 
     // 7. card_holder
     let r7: u32 = lrn_test_assert_recipe_out(recipes, RECIPE_CARD_HOLDER, recipe_mod_item_key(ITEM_CARD_HOLDER), 1i64)
-    assert lrn_test_count_ing(recipes, r7, v_iron) == 4i64
-    assert lrn_test_count_ing(recipes, r7, v_chest) == 2i64
-    assert lrn_test_count_ing(recipes, r7, k_chip) == 1i64
+    assert lrn_test_count_ing(recipes, tags, r7, v_iron) == 4i64
+    assert lrn_test_count_ing(recipes, tags, r7, v_chest) == 2i64
+    assert lrn_test_count_ing(recipes, tags, r7, v_trapped) == 2i64
+    assert lrn_test_count_tag(recipes, r7, t_chests) == 2i64
+    assert lrn_test_count_ing(recipes, tags, r7, k_chip) == 1i64
 
     // 8. card_cloner
     let r8: u32 = lrn_test_assert_recipe_out(recipes, RECIPE_CARD_CLONER, recipe_mod_item_key(ITEM_CARD_CLONER), 1i64)
-    assert lrn_test_count_ing(recipes, r8, v_iron) == 4i64
-    assert lrn_test_count_ing(recipes, r8, v_paper) == 2i64
-    assert lrn_test_count_ing(recipes, r8, k_chip) == 1i64
+    assert lrn_test_count_ing(recipes, tags, r8, v_iron) == 4i64
+    assert lrn_test_count_ing(recipes, tags, r8, v_paper) == 2i64
+    assert lrn_test_count_ing(recipes, tags, r8, k_chip) == 1i64
 
     // 9. overclocker_card
     let r9: u32 = lrn_test_assert_recipe_out(recipes, RECIPE_OVERCLOCKER_CARD, recipe_mod_item_key(ITEM_OVERCLOCKER_CARD), 1i64)
-    assert lrn_test_count_ing(recipes, r9, v_gold) == 4i64
-    assert lrn_test_count_ing(recipes, r9, v_red) == 2i64
-    assert lrn_test_count_ing(recipes, r9, k_chip) == 1i64
+    assert lrn_test_count_ing(recipes, tags, r9, v_gold) == 4i64
+    assert lrn_test_count_ing(recipes, tags, r9, v_red) == 2i64
+    assert lrn_test_count_ing(recipes, tags, r9, k_chip) == 1i64
 
     // 10. overclocker_node
     let r10: u32 = lrn_test_assert_recipe_out(recipes, RECIPE_OVERCLOCKER_NODE, recipe_mod_item_key(ITEM_OVERCLOCKER_NODE), 1i64)
-    assert lrn_test_count_ing(recipes, r10, v_diam) == 4i64
-    assert lrn_test_count_ing(recipes, r10, v_red) == 2i64
-    assert lrn_test_count_ing(recipes, r10, k_chip) == 1i64
+    assert lrn_test_count_ing(recipes, tags, r10, v_diam) == 4i64
+    assert lrn_test_count_ing(recipes, tags, r10, v_red) == 2i64
+    assert lrn_test_count_ing(recipes, tags, r10, k_chip) == 1i64
 
     // 11..15. 5 cards
     let r11: u32 = lrn_test_assert_recipe_out(recipes, RECIPE_CARD_ITEM, recipe_mod_item_key(ITEM_CARD_ITEM), 1i64)
-    assert lrn_test_count_ing(recipes, r11, v_lapis) == 1i64
-    assert lrn_test_count_ing(recipes, r11, v_quartz) == 2i64
-    assert lrn_test_count_ing(recipes, r11, v_gnug) == 3i64
+    assert lrn_test_count_ing(recipes, tags, r11, v_lapis) == 1i64
+    assert lrn_test_count_ing(recipes, tags, r11, v_quartz) == 2i64
+    assert lrn_test_count_ing(recipes, tags, r11, v_gnug) == 3i64
 
     let r12: u32 = lrn_test_assert_recipe_out(recipes, RECIPE_CARD_FLUID, recipe_mod_item_key(ITEM_CARD_FLUID), 1i64)
-    assert lrn_test_count_ing(recipes, r12, v_bucket) == 1i64
+    assert lrn_test_count_ing(recipes, tags, r12, v_bucket) == 1i64
 
     let r13: u32 = lrn_test_assert_recipe_out(recipes, RECIPE_CARD_ENERGY, recipe_mod_item_key(ITEM_CARD_ENERGY), 1i64)
-    assert lrn_test_count_ing(recipes, r13, v_red_blk) == 1i64
+    assert lrn_test_count_ing(recipes, tags, r13, v_red_blk) == 1i64
 
     let r14: u32 = lrn_test_assert_recipe_out(recipes, RECIPE_CARD_REDSTONE, recipe_mod_item_key(ITEM_CARD_REDSTONE), 1i64)
-    assert lrn_test_count_ing(recipes, r14, v_red) == 3i64
+    assert lrn_test_count_ing(recipes, tags, r14, v_red) == 3i64
 
     let r15: u32 = lrn_test_assert_recipe_out(recipes, RECIPE_CARD_CHEMICAL, recipe_mod_item_key(ITEM_CARD_CHEMICAL), 1i64)
-    assert lrn_test_count_ing(recipes, r15, v_comp) == 1i64
+    assert lrn_test_count_ing(recipes, tags, r15, v_comp) == 1i64
+    assert lrn_test_count_ing(recipes, tags, r15, v_mek_circ) == 1i64
+    assert lrn_test_count_tag(recipes, r15, t_circuit) == 1i64
 
     // 16..20. 5 filters
     let r16: u32 = lrn_test_assert_recipe_out(recipes, RECIPE_FILTER_BASIC, k_f_basic, 4i64)
-    assert lrn_test_count_ing(recipes, r16, v_bars) == 4i64
-    assert lrn_test_count_ing(recipes, r16, v_pane) == 4i64
-    assert lrn_test_count_ing(recipes, r16, k_chip) == 1i64
+    assert lrn_test_count_ing(recipes, tags, r16, v_bars) == 4i64
+    assert lrn_test_count_ing(recipes, tags, r16, v_pane) == 4i64
+    assert lrn_test_count_ing(recipes, tags, r16, v_blue_pane) == 4i64
+    assert lrn_test_count_tag(recipes, r16, t_panes) == 4i64
+    assert lrn_test_count_ing(recipes, tags, r16, k_chip) == 1i64
 
     let r17: u32 = lrn_test_assert_recipe_out(recipes, RECIPE_FILTER_COUNT, recipe_mod_item_key(ITEM_FILTER_COUNT), 1i64)
-    assert lrn_test_count_ing(recipes, r17, k_f_basic) == 1i64
-    assert lrn_test_count_ing(recipes, r17, v_obs) == 1i64
+    assert lrn_test_count_ing(recipes, tags, r17, k_f_basic) == 1i64
+    assert lrn_test_count_ing(recipes, tags, r17, v_obs) == 1i64
 
     let r18: u32 = lrn_test_assert_recipe_out(recipes, RECIPE_FILTER_TAG, recipe_mod_item_key(ITEM_FILTER_TAG), 1i64)
-    assert lrn_test_count_ing(recipes, r18, k_f_basic) == 1i64
-    assert lrn_test_count_ing(recipes, r18, v_paper) == 1i64
+    assert lrn_test_count_ing(recipes, tags, r18, k_f_basic) == 1i64
+    assert lrn_test_count_ing(recipes, tags, r18, v_paper) == 1i64
 
     let r19: u32 = lrn_test_assert_recipe_out(recipes, RECIPE_FILTER_MOD, recipe_mod_item_key(ITEM_FILTER_MOD), 1i64)
-    assert lrn_test_count_ing(recipes, r19, k_f_basic) == 1i64
-    assert lrn_test_count_ing(recipes, r19, v_book) == 1i64
+    assert lrn_test_count_ing(recipes, tags, r19, k_f_basic) == 1i64
+    assert lrn_test_count_ing(recipes, tags, r19, v_book) == 1i64
 
     let r20: u32 = lrn_test_assert_recipe_out(recipes, RECIPE_FILTER_NBT, recipe_mod_item_key(ITEM_FILTER_NBT), 1i64)
-    assert lrn_test_count_ing(recipes, r20, k_f_basic) == 1i64
-    assert lrn_test_count_ing(recipes, r20, v_wool) == 1i64
+    assert lrn_test_count_ing(recipes, tags, r20, k_f_basic) == 1i64
+    assert lrn_test_count_ing(recipes, tags, r20, v_wool) == 1i64
+
+    // Tag-backed crafting grids accept stained glass panes, tinted glass, trapped chests, and both circuits.
+    let e: u64 = 0u64
+    assert match_laserio_crafting_grid(recipes, tags, [v_iron, v_blue_pane, v_iron, v_blue_pane, k_conn, v_blue_pane, v_iron, v_blue_pane, v_iron]) == .Some(RECIPE_LASER_NODE)
+    assert match_laserio_crafting_grid(recipes, tags, [e, v_tinted, e, v_red, k_chip, v_red, v_iron, v_iron, v_iron]) == .Some(RECIPE_LASER_CONNECTOR)
+    assert match_laserio_crafting_grid(recipes, tags, [v_iron, e, v_iron, v_trapped, k_chip, v_trapped, v_iron, e, v_iron]) == .Some(RECIPE_CARD_HOLDER)
+    assert match_laserio_crafting_grid(recipes, tags, [v_red, v_mek_circ, v_red, v_quartz, k_chip, v_quartz, v_gnug, v_gnug, v_gnug]) == .Some(RECIPE_CARD_CHEMICAL)
+    assert match_laserio_crafting_grid(recipes, tags, [v_red, v_comp, v_red, v_quartz, k_chip, v_quartz, v_gnug, v_gnug, v_gnug]) == .Some(RECIPE_CARD_CHEMICAL)
+    assert match_laserio_crafting_grid(recipes, tags, [v_bars, v_blue_pane, v_bars, v_blue_pane, k_chip, v_blue_pane, v_bars, v_blue_pane, v_bars]) == .Some(RECIPE_FILTER_BASIC)
+
+    // Tag-expanded MRCP v2 graph encodes all 30 recipes and expands tag members into by_input CSR.
+    let mrcp_tagged: Vec<u8> = build_laserio_recipe_mrcp_tagged()
+    let mt: [u8] = mrcp_tagged.view_of()
+    assert lrn_test_mrcp_has_input(mt, RECIPE_COUNT, v_blue_pane, true)
+    assert lrn_test_mrcp_has_input(mt, RECIPE_COUNT, v_tinted, true)
+    assert lrn_test_mrcp_has_input(mt, RECIPE_COUNT, v_trapped, true)
+    assert lrn_test_mrcp_has_input(mt, RECIPE_COUNT, v_mek_circ, true)
+    assert lrn_test_mrcp_has_input(mt, RECIPE_COUNT, v_comp, true)
+    let mrcp_base: Vec<u8> = build_laserio_recipe_mrcp()
+    assert lrn_test_mrcp_has_input(mrcp_base.view_of(), RECIPE_COUNT, k_raw, true)
 
     // Core recipe always sorts ahead of *_nbtclear for all 5 cards and 5 filters.
     let prods: Vec<u32> = Vec.new<u32>()
@@ -447,6 +569,116 @@ test "nbtclear_preserves_embedded_filter_and_overclockers" {
     assert ft.tags.len() == 0u64
     assert ft.allow_list
     assert nbtclear_recipe_for_filter(FILTER_NONE).is_none()
+}
+
+test "cardclear_3_stage_remainder_and_rejection" {
+    // Only the 5 card reset recipes (21..=25) are laserio:cardclear recipes.
+    let rid: u32 = 1u32
+    while rid <= RECIPE_COUNT {
+        let expect_cc: bool = rid >= RECIPE_CARD_ITEM_NBTCLEAR && rid <= RECIPE_CARD_CHEMICAL_NBTCLEAR
+        assert recipe_is_cardclear(rid) == expect_cc
+        rid += 1u32
+    }
+    assert card_clear_stage(CardConfig.empty(), false) == 0u8
+
+    let meta: component.ComponentInternTable = component.ComponentInternTable.new()
+    let kinds: [u8; 3] = [CARD_ITEM, CARD_FLUID, CARD_CHEMICAL]
+    let ki: u64 = 0u64
+    while ki < 3u64 {
+        let kind: u8 = kinds[ki]
+        let .Some(card_rid) = nbtclear_recipe_for_card(kind) else {
+            assert false
+            return
+        }
+        let card_hash: u64 = mod_item_hash(card_item_id_for_kind(kind))
+
+        let flt: FilterDef = FilterDef.new(FILTER_TAG)
+        FilterDef.set_allow_list(mut flt, false)
+        assert FilterDef.add_tag(mut flt, 321u32)
+
+        let c: CardConfig = CardConfig.new(kind)
+        c.mode = MODE_STOCK
+        c.channel = 6u8
+        c.priority = 12i16
+        CardConfig.set_overclockers(mut c, 3u8, DEFAULT_MAX_FE_TICK)
+        assert card_clear_stage(c, true) == CARD_CLEAR_STAGE_FILTER
+        assert card_clear_stage(c, false) == CARD_CLEAR_STAGE_OVERCLOCKERS
+
+        let .Some(mid) = encode_card_component_inline(mut meta, c, .Some(flt)) else {
+            assert false
+            return
+        }
+        let st0: storage.SlotStack = storage.SlotStack.new(card_hash, 1i32, 1i32, mid)
+
+        // Stage 1: pops embedded Filter preserving MCP1 payload; card retains overclockers and config.
+        let .Some(s1) = apply_card_clear_recipe_for_stack(card_rid, st0, mut meta) else {
+            assert false
+            return
+        }
+        assert s1.stage == CARD_CLEAR_STAGE_FILTER
+        assert s1.output.item_hash == mod_item_hash(ITEM_FILTER_TAG) && s1.output.count == 1i32
+        let .Some(dec_f) = decode_filter_component(meta, s1.output.meta_id, FILTER_TAG) else {
+            assert false
+            return
+        }
+        assert !dec_f.allow_list && dec_f.tags.len() == 1u64 && dec_f.tags[0u64] == 321u32
+        assert s1.remainder.item_hash == card_hash && s1.remainder.count == 1i32
+        assert s1.remainder_card.overclockers == 3u8 && s1.remainder_card.channel == 6u8
+        assert s1.remainder_card.filter_id == FILTER_NONE_ID
+
+        // Stage 2: pops OverclockerCard stack; card drops to 0 overclockers and clamps speed/amount.
+        let .Some(s2) = apply_card_clear_stack(s1.remainder, mut meta) else {
+            assert false
+            return
+        }
+        assert s2.stage == CARD_CLEAR_STAGE_OVERCLOCKERS
+        assert s2.output.item_hash == mod_item_hash(ITEM_OVERCLOCKER_CARD) && s2.output.count == 3i32
+        assert s2.returned_overclockers == 3u8
+        assert s2.remainder.item_hash == card_hash && s2.remainder.count == 1i32
+        assert s2.remainder_card.overclockers == 0u8 && s2.remainder_card.channel == 6u8
+        assert card_clear_stage(s2.remainder_card, false) == CARD_CLEAR_STAGE_RESET
+
+        // Stage 3: emits clean default card with META_ID_EMPTY and empty remainder.
+        let .Some(s3) = apply_card_clear_stack(s2.remainder, mut meta) else {
+            assert false
+            return
+        }
+        assert s3.stage == CARD_CLEAR_STAGE_RESET
+        assert s3.output.item_hash == card_hash && s3.output.count == 1i32
+        assert s3.output.meta_id == component.META_ID_EMPTY
+        assert s3.output_card == CardConfig.new(kind)
+        assert storage.SlotStack.is_empty(s3.remainder)
+
+        // Mismatched recipe ID and stacked card (count > 1) are rejected.
+        assert apply_card_clear_recipe_for_stack(RECIPE_CARD_ENERGY_NBTCLEAR, st0, mut meta).is_none()
+        let stacked: storage.SlotStack = storage.SlotStack.new(card_hash, 2i32, 64i32, mid)
+        assert apply_card_clear_stack(stacked, mut meta).is_none()
+        ki += 1u64
+    }
+
+    // Energy and Redstone cards skip straight to stage 3 reset with empty remainder.
+    let no_slot_kinds: [u8; 2] = [CARD_ENERGY, CARD_REDSTONE]
+    let ni: u64 = 0u64
+    while ni < 2u64 {
+        let nk: u8 = no_slot_kinds[ni]
+        let nc: CardConfig = CardConfig.new(nk)
+        nc.channel = 5u8
+        nc.rs_channel = 8u8
+        let .Some(nmid) = encode_card_component_inline(mut meta, nc, .None) else {
+            assert false
+            return
+        }
+        let nst: storage.SlotStack = storage.SlotStack.new(mod_item_hash(card_item_id_for_kind(nk)), 1i32, 1i32, nmid)
+        let .Some(ns) = apply_card_clear_stack(nst, mut meta) else {
+            assert false
+            return
+        }
+        assert ns.stage == CARD_CLEAR_STAGE_RESET
+        assert ns.output.meta_id == component.META_ID_EMPTY
+        assert ns.output_card == CardConfig.new(nk)
+        assert storage.SlotStack.is_empty(ns.remainder)
+        ni += 1u64
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -973,7 +1205,9 @@ test "packet_encode_decode_zero_heap_allocs" {
 test "edge_cases_grids_filters_cloner_and_s2c_apply" {
     // 1. Exact 3x3 positional layout on sparse shaped recipes (laser_wrench: I _ I / _ B _ / _ I _).
     let recipes: craft.RecipeIndex = build_laserio_recipes()
+    let tags: craft.TagStore = build_laserio_recipe_tags()
     let v_iron: u64 = recipe_vanilla_key("iron_ingot")
+    let t_iron: u64 = recipe_tag_key("c", "ingots/iron")
     let k_chip: u64 = recipe_mod_item_key(ITEM_LOGIC_CHIP)
     let .Some(wi) = craft.RecipeIndex.find_by_id(recipes, RECIPE_LASER_WRENCH) else {
         assert false
@@ -981,14 +1215,17 @@ test "edge_cases_grids_filters_cloner_and_s2c_apply" {
     }
     let wr_def: craft.RecipeDef = recipes.recipes[wi.to_u64()]
     let wo: u64 = wr_def.in_off.to_u64()
-    assert recipes.ingredients[wo + 0u64].key_or_tag == v_iron
+    assert recipes.ingredients[wo + 0u64].is_tag && recipes.ingredients[wo + 0u64].key_or_tag == t_iron
+    assert recipe_ingredient_matches(recipes.ingredients[wo + 0u64], v_iron, tags)
     assert recipes.ingredients[wo + 1u64].count == 0i64
-    assert recipes.ingredients[wo + 2u64].key_or_tag == v_iron
+    assert recipes.ingredients[wo + 2u64].is_tag && recipes.ingredients[wo + 2u64].key_or_tag == t_iron
+    assert recipe_ingredient_matches(recipes.ingredients[wo + 2u64], v_iron, tags)
     assert recipes.ingredients[wo + 3u64].count == 0i64
-    assert recipes.ingredients[wo + 4u64].key_or_tag == k_chip
+    assert !recipes.ingredients[wo + 4u64].is_tag && recipes.ingredients[wo + 4u64].key_or_tag == k_chip
     assert recipes.ingredients[wo + 5u64].count == 0i64
     assert recipes.ingredients[wo + 6u64].count == 0i64
-    assert recipes.ingredients[wo + 7u64].key_or_tag == v_iron
+    assert recipes.ingredients[wo + 7u64].is_tag && recipes.ingredients[wo + 7u64].key_or_tag == t_iron
+    assert recipe_ingredient_matches(recipes.ingredients[wo + 7u64], v_iron, tags)
     assert recipes.ingredients[wo + 8u64].count == 0i64
 
     // 2. Direct apply_laserio_c2s security guards: NaN bypass, kind swap, empty slot, spoofed filter, FE cap.
