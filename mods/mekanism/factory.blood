@@ -2058,16 +2058,51 @@ priv fn lane_can_satisfy_inputs_tags(
     true
 }
 
-priv fn lane_can_fit_outputs(
+priv struct FacOutputPlan {
+    priv emit_keys: [u64; 9],
+    priv emit_amts: [i64; 9],
+    priv emit_fo_k: u64,
+    priv emit_fo_a: i64,
+    priv emit_c1_k: u64,
+    priv emit_c1_a: i64,
+    priv emit_c2_k: u64,
+    priv emit_c2_a: i64,
+    priv has_item_emit: bool,
+}
+
+priv fn FacOutputPlan.empty() -> FacOutputPlan {
+    FacOutputPlan {
+        emit_keys: [0u64; 9],
+        emit_amts: [0i64; 9],
+        emit_fo_k: 0u64,
+        emit_fo_a: 0i64,
+        emit_c1_k: 0u64,
+        emit_c1_a: 0i64,
+        emit_c2_k: 0u64,
+        emit_c2_a: 0i64,
+        has_item_emit: false,
+    }
+}
+
+priv fn fac_plan_outputs(
     pool: MekMachinePool,
     m: u64,
     lane: u64,
     recipes: craft.RecipeIndex,
     r_idx: u64,
+    roll: bool,
+    world_tick: u64,
+    mut plan: FacOutputPlan,
 ) -> bool {
+    if r_idx >= recipes.recipes.len() || m >= pool.output_inv.len() {
+        return false
+    }
     let r: craft.RecipeDef = recipes.recipes[r_idx]
     let lo: u64 = r.out_off.to_u64()
     let hi: u64 = lo + r.out_len.to_u64()
+    if hi > recipes.outputs.len() {
+        return false
+    }
     let fo_k: u64 = pool.fluid_out_key[m]
     let fo_a: i64 = if fo_k == 0u64 || pool.fluid_out_mb[m] < 0i64 { 0i64 } else { pool.fluid_out_mb[m] }
     let fo_cap: i64 = pool.fluid_out_cap[m]
@@ -2088,6 +2123,11 @@ priv fn lane_can_fit_outputs(
         if o.count > 0i64 && o.chance_bps > 0u16 {
             let rk: resource.ResourceKey = resource.key_from_bits(o.key)
             let kind_raw: u8 = resource.key_kind_raw(rk)
+            // Reserve roles and slots unconditionally so missed chance rolls
+            // never shift later item or chemical outputs into conflicting slots.
+            let trigger: bool = roll
+                && (o.chance_bps >= craft.CHANCE_FULL_BPS
+                    || det_chance_roll(world_tick, m, lane, o.key) < o.chance_bps)
             if kind_raw == 0u8 {
                 if !resource.key_is_valid(rk) {
                     return false
@@ -2116,6 +2156,11 @@ priv fn lane_can_fit_outputs(
                     slot_keys[lane] = o.key
                     slot_amts[lane] = cur_a + o.count
                     primary_item_seen = true
+                    if trigger {
+                        plan.emit_keys[lane] = o.key
+                        plan.emit_amts[lane] = plan.emit_amts[lane] + o.count
+                        plan.has_item_emit = true
+                    }
                 } else {
                     let rem: i64 = o.count
                     let s: u64 = 0u64
@@ -2129,6 +2174,11 @@ priv fn lane_can_fit_outputs(
                                 let take: i64 = if rem < space { rem } else { space }
                                 slot_keys[s] = o.key
                                 slot_amts[s] = cur_a + take
+                                if trigger {
+                                    plan.emit_keys[s] = o.key
+                                    plan.emit_amts[s] = plan.emit_amts[s] + take
+                                    plan.has_item_emit = true
+                                }
                                 rem -= take
                             }
                         }
@@ -2144,13 +2194,25 @@ priv fn lane_can_fit_outputs(
                 }
                 fo_k = o.key
                 fo_a += o.count
+                if trigger {
+                    plan.emit_fo_k = o.key
+                    plan.emit_fo_a = plan.emit_fo_a + o.count
+                }
             } else if kind_raw == 2u8 {
                 if (c1_k == 0u64 || c1_k == o.key) && c1_cap > c1_a && c1_cap - c1_a >= o.count {
                     c1_k = o.key
                     c1_a += o.count
+                    if trigger {
+                        plan.emit_c1_k = o.key
+                        plan.emit_c1_a = plan.emit_c1_a + o.count
+                    }
                 } else if (c2_k == 0u64 || c2_k == o.key) && c2_cap > c2_a && c2_cap - c2_a >= o.count {
                     c2_k = o.key
                     c2_a += o.count
+                    if trigger {
+                        plan.emit_c2_k = o.key
+                        plan.emit_c2_a = plan.emit_c2_a + o.count
+                    }
                 } else {
                     return false
                 }
@@ -2161,6 +2223,17 @@ priv fn lane_can_fit_outputs(
         i += 1u64
     }
     true
+}
+
+priv fn lane_can_fit_outputs(
+    pool: MekMachinePool,
+    m: u64,
+    lane: u64,
+    recipes: craft.RecipeIndex,
+    r_idx: u64,
+) -> bool {
+    let plan: FacOutputPlan = FacOutputPlan.empty()
+    fac_plan_outputs(pool, m, lane, recipes, r_idx, false, 0u64, mut plan)
 }
 
 priv fn find_matching_recipe_tags(
@@ -2821,53 +2894,49 @@ priv fn lane_emit_outputs(
     recipes: craft.RecipeIndex,
     r_idx: u64,
     world_tick: u64,
-) {
-    let r: craft.RecipeDef = recipes.recipes[r_idx]
-    let lo: u64 = r.out_off.to_u64()
-    let hi: u64 = lo + r.out_len.to_u64()
-    let primary_item_seen: bool = false
-    let i: u64 = lo
-    while i < hi {
-        let o: craft.Output = recipes.outputs[i]
-        let trigger: bool = o.count > 0i64
-            && (o.chance_bps >= craft.CHANCE_FULL_BPS
-                || (o.chance_bps > 0u16 && det_chance_roll(world_tick, m, lane, o.key) < o.chance_bps))
-        if trigger {
-            let rk: resource.ResourceKey = resource.key_from_bits(o.key)
-            let kind_raw: u8 = resource.key_kind_raw(rk)
-            if kind_raw == 0u8 {
-                if !primary_item_seen {
-                    let _ins: i64 = resource.Inventory.insert_at(mut pool.output_inv[m], lane, rk, o.count, false)
-                    primary_item_seen = true
-                } else {
-                    let rem: i64 = o.count
-                    let s: u64 = 0u64
-                    while s < MAX_FACTORY_LANES && rem > 0i64 {
-                        if s != lane {
-                            let ins: i64 = resource.Inventory.insert_at(mut pool.output_inv[m], s, rk, rem, false)
-                            if ins > 0i64 {
-                                rem -= ins
-                            }
-                        }
-                        s += 1u64
+) -> bool {
+    let plan: FacOutputPlan = FacOutputPlan.empty()
+    if !fac_plan_outputs(pool, m, lane, recipes, r_idx, true, world_tick, mut plan) {
+        return false
+    }
+    let ok: bool = true
+    if plan.has_item_emit {
+        let s: u64 = 0u64
+        while s < MAX_FACTORY_LANES {
+            let amt: i64 = plan.emit_amts[s]
+            if amt > 0i64 {
+                let rk: resource.ResourceKey = resource.key_from_bits(plan.emit_keys[s])
+                let ins: i64 = resource.Inventory.insert_at(mut pool.output_inv[m], s, rk, amt, false)
+                if ins < amt {
+                    let rem: i64 = amt - ins
+                    let spilled: i64 = resource.Inventory.insert(mut pool.output_inv[m], rk, rem, false)
+                    if spilled < rem {
+                        ok = false
                     }
                 }
-            } else if kind_raw == 1u8 {
-                let _ins: i64 = tank_insert(mut pool.fluid_out_key, mut pool.fluid_out_mb, pool.fluid_out_cap.view_of(), m, o.key, o.count)
-            } else if kind_raw == 2u8 {
-                let c1_a: i64 = if pool.chem_out_key[m] == 0u64 || pool.chem_out_mb[m] < 0i64 { 0i64 } else { pool.chem_out_mb[m] }
-                if (pool.chem_out_key[m] == 0u64 || pool.chem_out_key[m] == o.key)
-                    && pool.chem_out_cap[m] > c1_a
-                    && pool.chem_out_cap[m] - c1_a >= o.count
-                {
-                    let _ins: i64 = tank_insert(mut pool.chem_out_key, mut pool.chem_out_mb, pool.chem_out_cap.view_of(), m, o.key, o.count)
-                } else {
-                    let _ins: i64 = tank_insert(mut pool.chem_out2_key, mut pool.chem_out2_mb, pool.chem_out2_cap.view_of(), m, o.key, o.count)
-                }
             }
+            s += 1u64
         }
-        i += 1u64
     }
+    if plan.emit_fo_a > 0i64 {
+        let ins: i64 = tank_insert(mut pool.fluid_out_key, mut pool.fluid_out_mb, pool.fluid_out_cap.view_of(), m, plan.emit_fo_k, plan.emit_fo_a)
+        if ins < plan.emit_fo_a {
+            ok = false
+        }
+    }
+    if plan.emit_c1_a > 0i64 {
+        let ins: i64 = tank_insert(mut pool.chem_out_key, mut pool.chem_out_mb, pool.chem_out_cap.view_of(), m, plan.emit_c1_k, plan.emit_c1_a)
+        if ins < plan.emit_c1_a {
+            ok = false
+        }
+    }
+    if plan.emit_c2_a > 0i64 {
+        let ins: i64 = tank_insert(mut pool.chem_out2_key, mut pool.chem_out2_mb, pool.chem_out2_cap.view_of(), m, plan.emit_c2_k, plan.emit_c2_a)
+        if ins < plan.emit_c2_a {
+            ok = false
+        }
+    }
+    ok
 }
 
 priv fn step_processing_machine_tags(
@@ -2955,9 +3024,11 @@ priv fn step_processing_machine_tags(
                         if pool.energy[m] < fe_op {
                             break
                         }
+                        if !lane_emit_outputs(mut pool, m, l, recipes, ru, env.world_tick ^ op.to_u64()) {
+                            break
+                        }
                         pool.energy[m] = pool.energy[m] - fe_op
                         lane_consume_inputs_tags(mut pool, m, l, recipes, ru, tag_ids, member_offs, members)
-                        lane_emit_outputs(mut pool, m, l, recipes, ru, env.world_tick ^ op.to_u64())
                         any_active = true
                         op += 1u32
                     }
@@ -2969,19 +3040,22 @@ priv fn step_processing_machine_tags(
                         }
                     }
                 } else if pool.energy[m] >= fe_t {
-                    pool.energy[m] = pool.energy[m] - fe_t
                     let cur_p: i32 = if pool.lanes[m].progress[l] < 0i32 { 0i32 } else { pool.lanes[m].progress[l] }
                     let prog: i32 = prim.sat_add_i32(cur_p, 1i32)
-                    any_active = true
                     if prog >= dur {
-                        lane_consume_inputs_tags(mut pool, m, l, recipes, ru, tag_ids, member_offs, members)
-                        lane_emit_outputs(mut pool, m, l, recipes, ru, env.world_tick)
-                        pool.lanes[m].progress[l] = 0i32
-                        if !lane_can_satisfy_inputs_tags(pool, m, l, recipes, ru, tag_ids, member_offs, members) {
-                            pool.lanes[m].active_recipe[l] = NO_ACTIVE_RECIPE
-                            pool.lanes[m].duration[l] = 0i32
+                        if lane_emit_outputs(mut pool, m, l, recipes, ru, env.world_tick) {
+                            pool.energy[m] = pool.energy[m] - fe_t
+                            lane_consume_inputs_tags(mut pool, m, l, recipes, ru, tag_ids, member_offs, members)
+                            any_active = true
+                            pool.lanes[m].progress[l] = 0i32
+                            if !lane_can_satisfy_inputs_tags(pool, m, l, recipes, ru, tag_ids, member_offs, members) {
+                                pool.lanes[m].active_recipe[l] = NO_ACTIVE_RECIPE
+                                pool.lanes[m].duration[l] = 0i32
+                            }
                         }
                     } else {
+                        pool.energy[m] = pool.energy[m] - fe_t
+                        any_active = true
                         pool.lanes[m].progress[l] = prog
                     }
                 }
@@ -3093,12 +3167,14 @@ priv fn step_processing_machine_index(
                         if pool.energy[m] < fe_op {
                             break
                         }
+                        if !lane_emit_outputs(mut pool, m, l, mrecipes.index, ru, env.world_tick ^ op.to_u64()) {
+                            break
+                        }
                         pool.energy[m] = pool.energy[m] - fe_op
                         if per_tick {
                             fac_lane_consume_per_tick_chems_index(mut pool, m, l, mrecipes, ru, meta_opt, kind, u, ops_cap)
                         }
                         fac_lane_consume_inputs_index(mut pool, m, l, mrecipes, ru, meta_opt, kind, u, per_tick)
-                        lane_emit_outputs(mut pool, m, l, mrecipes.index, ru, env.world_tick ^ op.to_u64())
                         any_active = true
                         op += 1u32
                     }
@@ -3110,22 +3186,28 @@ priv fn step_processing_machine_index(
                         }
                     }
                 } else if pool.energy[m] >= fe_t {
-                    pool.energy[m] = pool.energy[m] - fe_t
-                    if per_tick {
-                        fac_lane_consume_per_tick_chems_index(mut pool, m, l, mrecipes, ru, meta_opt, kind, u, 1u32)
-                    }
                     let cur_p: i32 = if pool.lanes[m].progress[l] < 0i32 { 0i32 } else { pool.lanes[m].progress[l] }
                     let prog: i32 = prim.sat_add_i32(cur_p, 1i32)
-                    any_active = true
                     if prog >= dur {
-                        fac_lane_consume_inputs_index(mut pool, m, l, mrecipes, ru, meta_opt, kind, u, per_tick)
-                        lane_emit_outputs(mut pool, m, l, mrecipes.index, ru, env.world_tick)
-                        pool.lanes[m].progress[l] = 0i32
-                        if !fac_lane_can_satisfy_index(pool, m, l, mrecipes, ru, meta_opt, kind, u, per_tick) {
-                            pool.lanes[m].active_recipe[l] = NO_ACTIVE_RECIPE
-                            pool.lanes[m].duration[l] = 0i32
+                        if lane_emit_outputs(mut pool, m, l, mrecipes.index, ru, env.world_tick) {
+                            pool.energy[m] = pool.energy[m] - fe_t
+                            if per_tick {
+                                fac_lane_consume_per_tick_chems_index(mut pool, m, l, mrecipes, ru, meta_opt, kind, u, 1u32)
+                            }
+                            fac_lane_consume_inputs_index(mut pool, m, l, mrecipes, ru, meta_opt, kind, u, per_tick)
+                            any_active = true
+                            pool.lanes[m].progress[l] = 0i32
+                            if !fac_lane_can_satisfy_index(pool, m, l, mrecipes, ru, meta_opt, kind, u, per_tick) {
+                                pool.lanes[m].active_recipe[l] = NO_ACTIVE_RECIPE
+                                pool.lanes[m].duration[l] = 0i32
+                            }
                         }
                     } else {
+                        pool.energy[m] = pool.energy[m] - fe_t
+                        if per_tick {
+                            fac_lane_consume_per_tick_chems_index(mut pool, m, l, mrecipes, ru, meta_opt, kind, u, 1u32)
+                        }
+                        any_active = true
                         pool.lanes[m].progress[l] = prog
                     }
                 }
