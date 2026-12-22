@@ -16,6 +16,7 @@ priv const COL_TEXT_SEC: u32 = 0xB8BDC9FFu32
 priv const COL_HEALTHY: u32 = 0x6BD586FFu32
 priv const COL_WARN: u32 = 0xF2CF76FFu32
 priv const COL_TRAP: u32 = 0xF17471FFu32
+priv const COL_PLOT_GRID: u32 = 0x2D313CFFu32
 
 /// Persistent client state for the Vitals telemetry HUD.
 pub struct VitalsState {
@@ -60,6 +61,28 @@ priv fn pct_index(n: u64, pct: u64) -> u64 {
     if rank == 0u64 { 0u64 } else if rank >= n { n - 1u64 } else { rank - 1u64 }
 }
 
+priv fn snap_px(v: f32) -> f32 {
+    if std.f32.is_finite(v) { std.f32.floor(v + 0.5f32) } else { 0.0f32 }
+}
+
+// Copies strictly valid (> 0, finite) ring samples into `out` from oldest to newest
+// without leaving empty zero holes between entries.
+priv fn collect_ordered_samples(st: VitalsState, mut out: [f32]) -> u64 {
+    let cap: u64 = WINDOW_FRAMES.to_u64()
+    let n: u64 = clamp_count(st.sample_count).to_u64()
+    let head: u64 = (st.sample_head % WINDOW_FRAMES).to_u64()
+    let start: u64 = (head + cap - n) % cap
+    let written: u64 = 0u64
+    for k in 0u64..n {
+        let v: f32 = st.samples_ms[(start + k) % cap]
+        if v > 0.0f32 && std.f32.is_finite(v) && written < out.len() {
+            out[written] = v
+            written += 1u64
+        }
+    }
+    written
+}
+
 /// Records one frame duration in seconds and updates `fps_ewma`, `p95_ms`, and `p1_low_fps`.
 /// Keeps `fps_ewma` responsive from the first valid frame while skipping the first 4 warmup
 /// frames before writing into `samples_ms`, `p95_ms`, and `p1_low_fps` (avoiding chunk-join
@@ -69,7 +92,7 @@ pub fn record_frame(mut st: VitalsState, dt_sec: f32) {
     if !(dt_sec > 0.0f32) || !std.f32.is_finite(dt_sec) { return }
     let ms: f32 = math.clamp_f32(dt_sec * 1000.0f32, 0.01f32, 10000.0f32)
     let inst_fps: f32 = 1000.0f32 / ms
-    st.fps_ewma = if !(st.fps_ewma > 0.0f32) {
+    st.fps_ewma = if !(st.fps_ewma > 0.0f32) || !std.f32.is_finite(st.fps_ewma) {
         inst_fps
     } else {
         math.damp_exp(st.fps_ewma, inst_fps, 8.0f32, dt_sec)
@@ -84,10 +107,15 @@ pub fn record_frame(mut st: VitalsState, dt_sec: f32) {
     st.sample_head = (head + 1u32) % WINDOW_FRAMES
     st.sample_count = clamp_count(st.sample_count + 1u32)
 
-    let n: u64 = st.sample_count.to_u64()
     let sorted: [f32; 120] = [0.0f32; 120]
-    for i in 0u64..n {
-        let key: f32 = st.samples_ms[i]
+    let n: u64 = collect_ordered_samples(st, mut sorted)
+    if n == 0u64 {
+        st.p95_ms = 0.0f32
+        st.p1_low_fps = 0.0f32
+        return
+    }
+    for i in 1u64..n {
+        let key: f32 = sorted[i]
         let j: u64 = i
         while j > 0u64 && sorted[j - 1u64] > key {
             sorted[j] = sorted[j - 1u64]
@@ -113,6 +141,109 @@ priv fn round_u32(v: f32) -> u32 {
 priv fn fmt_tenths(v: f32) -> str {
     let t: u32 = (math.clamp_f32(v, 0.0f32, 99999.9f32) * 10.0f32 + 0.5f32).to_u32()
     "${t / 10u32}.${t % 10u32}"
+}
+
+priv fn format_boot_us(boot_us: u64) -> str {
+    if boot_us < 1000u64 {
+        return "${boot_us} µs"
+    }
+    let tenths: u64 = if boot_us >= std.u64.MAX - 50u64 {
+        boot_us / 100u64
+    } else {
+        (boot_us + 50u64) / 100u64
+    }
+    "${tenths / 10u64}.${tenths % 10u64} ms"
+}
+
+// Draws a recessed, edge-to-edge contiguous sparkline bar plot with zero artificial
+// inter-bar pixel gaps (unlike `ui.plot`, which floors `slot_w` to a constant `bar_w`).
+priv fn draw_contiguous_sparkline(mut ctx: ui.UiContext, id: str, samples: [f32], r: marrow.Rect, rgba: u32) {
+    let sw_raw: f32 = snap_px(r.w)
+    let sh_raw: f32 = snap_px(r.h)
+    let sr: marrow.Rect = marrow.rect(
+        snap_px(r.x),
+        snap_px(r.y),
+        if sw_raw > 0.0f32 { sw_raw } else { 0.0f32 },
+        if sh_raw > 0.0f32 { sh_raw } else { 0.0f32 },
+    )
+    if ui.is_hovered(ctx, sr) {
+        ui.set_capture_mouse(mut ctx, true)
+    }
+    ui.inset_well(mut ctx, sr)
+
+    let s: f32 = ui.ui_scale(ctx)
+    let grid_h: f32 = snap_px(s)
+    let inset: f32 = snap_px(s * 2.0f32)
+    let ix: f32 = sr.x + inset
+    let iy: f32 = sr.y + inset
+    let iw: f32 = if sr.w > inset * 2.0f32 { sr.w - inset * 2.0f32 } else { 0.0f32 }
+    let ih: f32 = if sr.h > inset * 2.0f32 { sr.h - inset * 2.0f32 } else { 0.0f32 }
+    if iw > 0.0f32 && ih >= s * 6.0f32 {
+        ui.rect_fill(mut ctx, marrow.rect(ix, snap_px(iy + ih * 0.333f32), iw, grid_h), COL_PLOT_GRID, 0u8)
+        ui.rect_fill(mut ctx, marrow.rect(ix, snap_px(iy + ih * 0.666f32), iw, grid_h), COL_PLOT_GRID, 0u8)
+    }
+
+    let n: u64 = samples.len()
+    let max_v: f32 = 0.0f32
+    let latest: f32 = 0.0f32
+    for i in 0u64..n {
+        let sv: f32 = samples[i]
+        if sv > 0.0f32 && std.f32.is_finite(sv) {
+            if sv > max_v { max_v = sv }
+            latest = sv
+        }
+    }
+
+    let iw_px: u64 = if iw > 0.0f32 { iw.to_u64() } else { 0u64 }
+    if max_v > 0.0f32 && iw_px > 0u64 && ih > 0.0f32 && n > 0u64 {
+        let scale_max: f32 = max_v * 1.1f32
+        let bars: u64 = if n <= iw_px { n } else { iw_px }
+        for bi in 0u64..bars {
+            let s_start: u64 = (bi * n) / bars
+            let s_end_raw: u64 = ((bi + 1u64) * n) / bars
+            let s_end: u64 = if s_end_raw > s_start { s_end_raw } else { s_start + 1u64 }
+            let bucket_max: f32 = 0.0f32
+            let si: u64 = s_start
+            while si < s_end && si < n {
+                let raw_v: f32 = samples[si]
+                if raw_v > bucket_max && std.f32.is_finite(raw_v) {
+                    bucket_max = raw_v
+                }
+                si += 1u64
+            }
+            let bx: f32 = ix + ((bi * iw_px) / bars).to_f32()
+            let next_bx: f32 = ix + (((bi + 1u64) * iw_px) / bars).to_f32()
+            let bw: f32 = next_bx - bx
+            if bw > 0.0f32 {
+                let t: f32 = math.clamp_f32(bucket_max / scale_max, 0.0f32, 1.0f32)
+                let raw_bh: f32 = snap_px(t * ih)
+                let bh: f32 = if raw_bh < 1.0f32 { 1.0f32 } else if raw_bh > ih { ih } else { raw_bh }
+                ui.rect_fill(mut ctx, marrow.rect(bx, iy + ih - bh, bw, bh), rgba, 0u8)
+            }
+        }
+    }
+
+    let full_id: str = if ctx.owner_mod.len() == 0u64 {
+        id.clone()
+    } else {
+        "mod:${ctx.owner_mod}/${id}"
+    }
+    let vw: f32 = ctx.width.to_f32()
+    let vh: f32 = ctx.height.to_f32()
+    let vis: bool = sr.w > 0.0f32 && sr.h > 0.0f32
+        && sr.x < vw && sr.y < vh && sr.x + sr.w > 0.0f32 && sr.y + sr.h > 0.0f32
+    ctx.nodes.push(ui.UiNode {
+        id: full_id
+        role: marrow.UiRole.Plot
+        owner_mod: ctx.owner_mod.clone()
+        label: ""
+        value: latest
+        checked: false
+        enabled: true
+        focused: false
+        visible: vis
+        bounds: sr
+    })
 }
 
 priv const COL_SEP: u32 = 0x6B7282FFu32
@@ -153,7 +284,7 @@ priv fn collect_top_mods(mods: u32, mut top_slot: [u32; 4], mut top_us: [u32; 4]
 pub fn on_hud(mut st: VitalsState) needs { marrow.Host, marrow.Ui } {
     if !st.visible { return }
     let mods: u32 = marrow.Host.mod_count()
-    let ms_avg: f32 = if st.fps_ewma > 0.0f32 { 1000.0f32 / st.fps_ewma } else { 0.0f32 }
+    let ms_avg: f32 = if st.fps_ewma > 0.0f32 && std.f32.is_finite(st.fps_ewma) { 1000.0f32 / st.fps_ewma } else { 0.0f32 }
     let unit: str = if mods == 1u32 { "mod" } else { "mods" }
     let summary: str = "${round_u32(st.fps_ewma)} FPS · ${fmt_tenths(ms_avg)} ms · ${mods} ${unit}"
 
@@ -169,13 +300,11 @@ pub fn on_hud(mut st: VitalsState) needs { marrow.Host, marrow.Ui } {
     let top_n: u64 = collect_top_mods(mods, mut top_slot, mut top_us)
 
     let _: bool = marrow.Ui.panel("vitals.card", "", marrow.rect(8.0f32, 34.0f32, 240.0f32, 86.0f32 + top_n.to_f32() * 14.0f32))
-    let n: u64 = clamp_count(st.sample_count).to_u64()
-    let start: u64 = if n < WINDOW_FRAMES.to_u64() { 0u64 } else { (st.sample_head % WINDOW_FRAMES).to_u64() }
     let ordered: [f32; 120] = [0.0f32; 120]
-    for k in 0u64..n { ordered[k] = st.samples_ms[(start + k) % WINDOW_FRAMES.to_u64()] }
+    let n: u64 = collect_ordered_samples(st, mut ordered)
     marrow.Ui.plot("vitals.spark", ordered[0u64..n], marrow.rect(14.0f32, 40.0f32, 228.0f32, 38.0f32), fps_color(st))
 
-    let boot: str = if st.boot_us >= 1000u64 { "${fmt_tenths(st.boot_us.to_f32() / 1000.0f32)} ms" } else { "${st.boot_us} µs" }
+    let boot: str = format_boot_us(st.boot_us)
     marrow.Ui.text("vitals.stats", "p95 ${fmt_tenths(st.p95_ms)} ms · 1% ${round_u32(st.p1_low_fps)} fps · boot ${boot}", 14.0f32, 86.0f32, COL_TEXT_STATS)
     for r in 0u64..top_n {
         let id: str = marrow.Host.mod_id(top_slot[r])
@@ -190,7 +319,7 @@ pub fn on_hud_ui(mut st: VitalsState, mut ctx: ui.UiContext) needs { marrow.Host
     if !st.visible { return }
     let s: f32 = ui.ui_scale(ctx)
     let mods: u32 = marrow.Host.mod_count()
-    let ms_avg: f32 = if st.fps_ewma > 0.0f32 { 1000.0f32 / st.fps_ewma } else { 0.0f32 }
+    let ms_avg: f32 = if st.fps_ewma > 0.0f32 && std.f32.is_finite(st.fps_ewma) { 1000.0f32 / st.fps_ewma } else { 0.0f32 }
     let unit: str = if mods == 1u32 { "mod" } else { "mods" }
     let fps_str: str = "${round_u32(st.fps_ewma)} FPS"
     let sep_str: str = " · "
@@ -234,7 +363,7 @@ pub fn on_hud_ui(mut st: VitalsState, mut ctx: ui.UiContext) needs { marrow.Host
     let top_us: [u32; 4] = [0u32; 4]
     let top_n: u64 = collect_top_mods(mods, mut top_slot, mut top_us)
 
-    let boot: str = if st.boot_us >= 1000u64 { "${fmt_tenths(st.boot_us.to_f32() / 1000.0f32)} ms" } else { "${st.boot_us} µs" }
+    let boot: str = format_boot_us(st.boot_us)
     let stats_str: str = "p95 ${fmt_tenths(st.p95_ms)} ms · 1% ${round_u32(st.p1_low_fps)} fps · boot ${boot}"
     let stats_w: f32 = ui.measure_text(stats_str, s)
     let min_card_w: f32 = if plate_w >= stats_w + pad_x * 2.0f32 { plate_w } else { stats_w + pad_x * 2.0f32 }
@@ -255,13 +384,11 @@ pub fn on_hud_ui(mut st: VitalsState, mut ctx: ui.UiContext) needs { marrow.Host
     let card_h: f32 = pad_top + spark_h + spark_gap + row_step + top_n.to_f32() * row_step + pad_bot
     let _: bool = ui.panel(mut ctx, "vitals.card", "", marrow.rect(px, card_y, card_w, card_h))
 
-    let n: u64 = clamp_count(st.sample_count).to_u64()
-    let start: u64 = if n < WINDOW_FRAMES.to_u64() { 0u64 } else { (st.sample_head % WINDOW_FRAMES).to_u64() }
     let ordered: [f32; 120] = [0.0f32; 120]
-    for k in 0u64..n { ordered[k] = st.samples_ms[(start + k) % WINDOW_FRAMES.to_u64()] }
+    let n: u64 = collect_ordered_samples(st, mut ordered)
     let inner_x: f32 = px + pad_x
     let inner_w: f32 = card_w - pad_x * 2.0f32
-    ui.plot(mut ctx, "vitals.spark", ordered[0u64..n], marrow.rect(inner_x, card_y + pad_top, inner_w, spark_h), fps_color(st))
+    draw_contiguous_sparkline(mut ctx, "vitals.spark", ordered[0u64..n], marrow.rect(inner_x, card_y + pad_top, inner_w, spark_h), fps_color(st))
 
     let sy: f32 = card_y + pad_top + spark_h + spark_gap
     ui.text(mut ctx, "vitals.stats", stats_str, inner_x, sy, COL_TEXT_STATS)
@@ -279,7 +406,7 @@ pub fn on_hud_ui(mut st: VitalsState, mut ctx: ui.UiContext) needs { marrow.Host
 }
 
 priv fn finite_or_zero(v: f32) -> f32 {
-    if std.f32.is_finite(v) { v } else { 0.0f32 }
+    if std.f32.is_finite(v) && v >= 0.0f32 { v } else { 0.0f32 }
 }
 
 /// Encodes `st` as 516 little-endian bytes for state-preserving hot reload.
@@ -597,6 +724,87 @@ test "vitals_hud_ui_sharp_radius_and_integer_snap" {
         assert ctx.nodes[7u64].label == "vitals · 76 µs"
         assert ctx.nodes[8u64].label == "optic · 2 µs"
         assert ctx.nodes[9u64].label == "probe · 1 µs"
+    }
+    marrow.sim_close(move sim)
+}
+
+test "vitals_sparkline_contiguous_zero_gaps_and_exact_boot_and_percentiles" {
+    // Exact integer boot_us formatting without f32 precision loss.
+    assert format_boot_us(0u64) == "0 µs"
+    assert format_boot_us(1u64) == "1 µs"
+    assert format_boot_us(999u64) == "999 µs"
+    assert format_boot_us(1000u64) == "1.0 ms"
+    assert format_boot_us(1450u64) == "1.5 ms"
+    assert format_boot_us(3600000100u64) == "3600000.1 ms"
+
+    // Partial ring with non-zero head reads the newest valid slice and skips holes.
+    let st: VitalsState = VitalsState.new()
+    st.warmup_frames = WARMUP_FRAMES
+    st.sample_head = 50u32
+    st.sample_count = 4u32
+    st.samples_ms[0u64] = 999.0f32
+    st.samples_ms[46u64] = 10.0f32
+    st.samples_ms[47u64] = 0.0f32
+    st.samples_ms[48u64] = 20.0f32
+    st.samples_ms[49u64] = 0.0f32 / 0.0f32
+    let ordered: [f32; 120] = [0.0f32; 120]
+    let got_n: u64 = collect_ordered_samples(st, mut ordered)
+    assert got_n == 2u64
+    assert ordered[0u64] == 10.0f32 && ordered[1u64] == 20.0f32
+
+    // record_frame on non-zero-head partial ring excludes stale index 0.
+    record_frame(mut st, 0.008f32)
+    assert st.sample_head == 51u32 && st.sample_count == 5u32
+    assert std.f32.abs(st.p95_ms - 20.0f32) < 0.01f32
+    assert std.f32.abs(st.p1_low_fps - 50.0f32) < 0.1f32
+
+    // Rendered sparkline bars cover [ix, ix + iw) contiguously with zero gaps across sample counts.
+    let counts: [u32; 5] = [1u32, 16u32, 40u32, 73u32, 120u32]
+    let sim = marrow.sim_new()
+    for ci in 0u64..5u64 {
+        let vst: VitalsState = VitalsState.new()
+        vst.expanded = true
+        vst.boot_us = 2500u64
+        for _ in 0u32..WARMUP_FRAMES { record_frame(mut vst, 0.010f32) }
+        let total: u32 = counts[ci]
+        for k in 0u32..total {
+            record_frame(mut vst, 0.006f32 + (k % 9u32).to_f32() * 0.001f32)
+        }
+        // Inject a zero hole into the middle of the ring to verify compaction skips it.
+        if total >= 16u32 {
+            vst.samples_ms[5u64] = 0.0f32
+        }
+        let ctx: ui.UiContext = ui.UiContext.new()
+        ui.begin_frame(mut ctx, 1280i32, 720i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        ui.set_owner_mod(mut ctx, "vitals")
+        provide { marrow.SimHost(sim) } { on_hud_ui(mut vst, mut ctx) }
+        ui.assemble_layers(mut ctx)
+
+        let spark_b: marrow.Rect = ctx.nodes[4u64].bounds
+        let ix: f32 = spark_b.x + 2.0f32
+        let iw: f32 = spark_b.w - 4.0f32
+        let bar_col: u32 = fps_color(vst)
+        let raw: [u8] = ctx.inst_bytes.view_of()
+        let prev_end: f32 = ix
+        let bar_cnt: u64 = 0u64
+        for i in 0u64..ctx.inst_count.to_u64() {
+            let base: u64 = i * ui.UI_INSTANCE_BYTES
+            let flags: u8 = raw[base + 31u64]
+            let rgba: u32 = ui.unpack_rgba_le(std.bytes.load_u32_le(raw, base + 24u64))
+            let x: f32 = std.f32.from_bits(std.bytes.load_u32_le(raw, base))
+            let y: f32 = std.f32.from_bits(std.bytes.load_u32_le(raw, base + 4u64))
+            let w: f32 = std.f32.from_bits(std.bytes.load_u32_le(raw, base + 8u64))
+            let h: f32 = std.f32.from_bits(std.bytes.load_u32_le(raw, base + 12u64))
+            if flags == 0u8 && rgba == bar_col && y >= spark_b.y && y < spark_b.y + spark_b.h {
+                assert is_whole_px(x) && is_whole_px(y) && is_whole_px(w) && is_whole_px(h)
+                assert w >= 1.0f32 && h >= 1.0f32
+                assert x == prev_end
+                prev_end = x + w
+                bar_cnt += 1u64
+            }
+        }
+        assert bar_cnt > 0u64
+        assert prev_end == ix + iw
     }
     marrow.sim_close(move sim)
 }

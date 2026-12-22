@@ -144,93 +144,18 @@ priv fn validate_json_root_object(raw: [u8]) -> std.json.Cursor fails { Launcher
     root
 }
 
-priv fn eval_rules_array(c: std.json.Cursor, os: OsKind, arch: ArchKind) -> bool fails { LauncherError } {
-    let k: std.json.Kind = j_kind(c)?
-    if !(k is .Array) {
-        fail .InvalidType
+priv fn eval_rules_array_with_context(
+    c: std.json.Cursor,
+    ctx: RuleContext,
+    prism_mode: bool,
+) -> bool fails { LauncherError } {
+    try {
+        eval_rules_cursor(c, ctx, prism_mode)?
+    } catch {
+        e => fail map_provision_err(e),
     }
-    let it: std.json.Cursor = c
-    let count: u64 = 0u64
-    let allowed: bool = false
-    loop {
-        let e_opt: Option<std.json.Cursor> = j_next_elem(mut it)?
-        match e_opt {
-            .None => break,
-            .Some(rc) => {
-                count += 1u64
-                if count > MAX_RULES_PER_LIB {
-                    fail .InvalidJson
-                }
-                let rk: std.json.Kind = j_kind(rc)?
-                if !(rk is .Object) {
-                    fail .InvalidType
-                }
-                let action: str = ""
-                let os_name: str = ""
-                let os_arch: str = ""
-                let has_os_version: bool = false
-                let has_features: bool = false
-                let fit: std.json.Cursor = rc
-                loop {
-                    let f_opt: Option<std.json.Field> = j_next_field(mut fit)?
-                    match f_opt {
-                        .None => break,
-                        .Some(f) => {
-                            if f.key_eq("action") {
-                                action = j_str(f.value)?
-                            } else if f.key_eq("os") {
-                                let ok: std.json.Kind = j_kind(f.value)?
-                                if !(ok is .Object) {
-                                    fail .InvalidType
-                                }
-                                let oit: std.json.Cursor = f.value
-                                loop {
-                                    let of_opt: Option<std.json.Field> = j_next_field(mut oit)?
-                                    match of_opt {
-                                        .None => break,
-                                        .Some(of) => {
-                                            if of.key_eq("name") {
-                                                os_name = j_str(of.value)?
-                                            } else if of.key_eq("arch") {
-                                                os_arch = j_str(of.value)?
-                                            } else if of.key_eq("version") {
-                                                let _v: str = j_str(of.value)?
-                                                has_os_version = true
-                                            }
-                                        },
-                                    }
-                                }
-                            } else if f.key_eq("features") {
-                                let fk: std.json.Kind = j_kind(f.value)?
-                                if !(fk is .Object) {
-                                    fail .InvalidType
-                                }
-                                let ffit: std.json.Cursor = f.value
-                                let first_feat: Option<std.json.Field> = j_next_field(mut ffit)?
-                                if first_feat is .Some(_) {
-                                    has_features = true
-                                }
-                            }
-                        },
-                    }
-                }
-                if !has_features && !has_os_version {
-                    let is_allow: bool = bytes_eq(action, "allow")
-                    let is_disallow: bool = bytes_eq(action, "disallow")
-                    if is_allow || is_disallow {
-                        if rule_matches(os, arch, os_name, os_arch) {
-                            allowed = is_allow
-                        }
-                    }
-                }
-            },
-        }
-    }
-    if count == 0u64 {
-        return true
-    }
-    allowed
 }
+
 
 priv fn expand_arch_placeholder(tpl: str) -> str {
     let raw: [u8] = tpl
@@ -501,6 +426,17 @@ priv fn parse_libraries(
     arch: ArchKind,
     mut plan: LaunchPlan,
 ) fails { LauncherError } {
+    parse_libraries_with_context(c, RuleContext.new(os, arch, ""), true, mut plan)?
+}
+
+priv fn parse_libraries_with_context(
+    c: std.json.Cursor,
+    ctx: RuleContext,
+    prism_mode: bool,
+    mut plan: LaunchPlan,
+) fails { LauncherError } {
+    let os: OsKind = ctx.os
+    let arch: ArchKind = ctx.arch
     let k: std.json.Kind = j_kind(c)?
     if !(k is .Array) {
         fail .InvalidType
@@ -536,7 +472,7 @@ priv fn parse_libraries(
                             if f.key_eq("name") {
                                 name = j_str(f.value)?
                             } else if f.key_eq("rules") {
-                                allowed = eval_rules_array(f.value, os, arch)?
+                                allowed = eval_rules_array_with_context(f.value, ctx, prism_mode)?
                             } else if f.key_eq("natives") {
                                 has_natives = true
                                 nat_cls = parse_natives_classifier(f.value, os, arch)?
@@ -684,6 +620,25 @@ priv fn infer_lwjgl_version_from_paths(paths: [str]) -> str {
 /// empty, and `InvalidCoordinate` on unsafe `mainClass` names, malformed Maven
 /// coordinates, or unsafe artifact paths.
 pub fn parse_minecraft_meta(json: str, os: OsKind, arch: ArchKind) -> LaunchPlan fails { LauncherError } {
+    parse_minecraft_meta_inner(json, RuleContext.new(os, arch, ""), true)?
+}
+
+/// Parses a standalone vanilla Mojang or PrismLauncher version metadata JSON document
+/// using full Mojang rule evaluation (`os.name`, `os.arch`, `os.version`, and `features`)
+/// against `ctx`.
+///
+/// Mirrors `parse_minecraft_meta`, except base `os.name` values (such as `"osx"` and
+/// `"windows"`) match both 64-bit architectures and `os.version` / `features` rules are
+/// evaluated directly against `ctx`.
+pub fn parse_minecraft_meta_with_context(json: str, ctx: RuleContext) -> LaunchPlan fails { LauncherError } {
+    parse_minecraft_meta_inner(json, ctx, false)?
+}
+
+priv fn parse_minecraft_meta_inner(
+    json: str,
+    ctx: RuleContext,
+    prism_mode: bool,
+) -> LaunchPlan fails { LauncherError } {
     let raw: [u8] = json
     let root: std.json.Cursor = validate_json_root_object(raw)?
     let plan: LaunchPlan = empty_launch_plan()
@@ -720,7 +675,7 @@ pub fn parse_minecraft_meta(json: str, os: OsKind, arch: ArchKind) -> LaunchPlan
                 } else if f.key_eq("mainJar") {
                     plan.client_jar_rel = parse_main_jar(f.value)?
                 } else if f.key_eq("libraries") {
-                    parse_libraries(f.value, os, arch, mut plan)?
+                    parse_libraries_with_context(f.value, ctx, prism_mode, mut plan)?
                 } else if f.key_eq("requires") {
                     plan.lwjgl_version = parse_requires_lwjgl(f.value)?
                 }

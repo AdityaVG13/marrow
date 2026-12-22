@@ -1,0 +1,2334 @@
+namespace launcher
+
+// Pure-Blood, standalone vanilla Minecraft provisioning (`caps: []`):
+// - SHA-1 hex digests (RFC 3174, backed by `std.crypto.sha1` and `std.enc.hex_str`).
+// - Strict HTTPS host allowlist for Mojang metadata, libraries, assets, and Adoptium JDKs.
+// - Deterministic, zero-allocation Thompson NFA matcher for Mojang `os.version` rules
+//   (`^10\.`, `^5\.1\.`, `^14\.`, `a|b`, `\d+`, `.*`, `[...]`) with linear worst-case time.
+// - Full Mojang rule evaluator (`os.name`, `os.arch`, `os.version`, `features`).
+// - Strict `std.json.Cursor` parser for `version_manifest_v2.json` and `<version>.json`.
+// - Maven coordinate mapping, Adoptium Temurin JDK selection, Java 25 LWJGL 3.4.1
+//   override (`BLK-008`), deterministic `InstallPlan`, and SHA-1 cache diffing.
+
+/// Official Mojang `version_manifest_v2.json` catalog URL.
+pub const MOJANG_VERSION_MANIFEST_URL: str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json"
+
+/// Official Mojang Maven base URL for vanilla Minecraft libraries.
+pub const MOJANG_LIBRARIES_BASE_URL: str = "https://libraries.minecraft.net/"
+
+/// Official Mojang base URL for content-addressed asset objects.
+pub const MOJANG_RESOURCES_BASE_URL: str = "https://resources.download.minecraft.net/"
+
+/// Official Adoptium Temurin API v3 binary endpoint prefix.
+pub const ADOPTIUM_API_BASE_URL: str = "https://api.adoptium.net/v3/binary/latest/"
+
+/// Target Java LTS major version used by Marrow for modern Minecraft (`1.21.1` and `26.1.2`).
+pub const JAVA25_MAJOR: u32 = 25u32
+
+priv const MAX_MANIFEST_VERSIONS: u64 = 8192u64
+priv const MAX_FEATURES_PER_RULE: u64 = 64u64
+priv const SHA1_HEX_LEN: u64 = 40u64
+priv const MAX_VERSION_PATTERN_BYTES: u64 = 128u64
+priv const MAX_NFA_STATES: u64 = 256u64
+priv const MAX_CHAR_CLASSES: u64 = 16u64
+priv const MAX_REGEX_DEPTH: u32 = 16u32
+priv const NO_STATE: u16 = 0xFFFFu16
+priv const MC_LIBS_PREFIX: str = "mc/libraries/"
+priv const MC_LWJGL_PREFIX: [u8; 23] = [
+    'm', 'c', '/', 'l', 'i', 'b', 'r', 'a', 'r', 'i', 'e', 's', '/',
+    'o', 'r', 'g', '/', 'l', 'w', 'j', 'g', 'l', '/',
+]
+priv const GITHUB_ADOPTIUM_PREFIX: [u8; 10] = ['/', 'a', 'd', 'o', 'p', 't', 'i', 'u', 'm', '/']
+
+priv const OP_LIT: u8 = 0u8
+priv const OP_DOT: u8 = 1u8
+priv const OP_DIGIT: u8 = 2u8
+priv const OP_NOT_DIGIT: u8 = 3u8
+priv const OP_WORD: u8 = 4u8
+priv const OP_NOT_WORD: u8 = 5u8
+priv const OP_SPACE: u8 = 6u8
+priv const OP_NOT_SPACE: u8 = 7u8
+priv const OP_CLASS: u8 = 8u8
+priv const OP_START: u8 = 9u8
+priv const OP_END: u8 = 10u8
+priv const OP_SPLIT: u8 = 11u8
+priv const OP_JUMP: u8 = 12u8
+priv const OP_MATCH: u8 = 13u8
+
+/// Errors returned by standalone vanilla Minecraft provisioning helpers.
+@derive(Copy, Eq)
+pub enum ProvisionError {
+    /// Input JSON is syntactically malformed, empty, exceeds bounds, or has trailing tokens.
+    InvalidJson,
+    /// A JSON value does not match the expected RFC 8259 kind or integer range.
+    InvalidType,
+    /// A required manifest or version metadata field is missing or empty.
+    MissingField,
+    /// A Maven coordinate, version identifier, or relative path is malformed or unsafe.
+    InvalidCoordinate,
+    /// A URL is malformed, not HTTPS, carries forbidden components, or leaves the host allowlist.
+    DisallowedUrl,
+    /// A SHA-1 digest is not exactly 40 hexadecimal characters.
+    InvalidDigest,
+    /// An `os.version` rule pattern is malformed or exceeds NFA complexity limits.
+    InvalidPattern,
+    /// A size sum overflows `u64` or no allowlisted override exists for the requested target.
+    Unsupported,
+}
+
+/// Optional Mojang launcher feature flags evaluated by metadata `rules`.
+@derive(Copy, Eq)
+pub struct RuleFeatures {
+    /// True when launching in Minecraft demo mode (`is_demo_user`).
+    pub is_demo_user: bool,
+    /// True when a custom window resolution is requested (`has_custom_resolution`).
+    pub has_custom_resolution: bool,
+    /// True when quick-play log output is enabled (`has_quick_plays_support`).
+    pub has_quick_plays_support: bool,
+    /// True when launching directly into a singleplayer world (`is_quick_play_singleplayer`).
+    pub is_quick_play_singleplayer: bool,
+    /// True when launching directly into a multiplayer server (`is_quick_play_multiplayer`).
+    pub is_quick_play_multiplayer: bool,
+    /// True when launching directly into a Realms world (`is_quick_play_realms`).
+    pub is_quick_play_realms: bool,
+}
+
+/// Returns a `RuleFeatures` value with every launcher feature flag disabled.
+pub fn RuleFeatures.none() -> RuleFeatures {
+    RuleFeatures {
+        is_demo_user: false,
+        has_custom_resolution: false,
+        has_quick_plays_support: false,
+        is_quick_play_singleplayer: false,
+        is_quick_play_multiplayer: false,
+        is_quick_play_realms: false,
+    }
+}
+
+/// Target platform and feature flags used to evaluate Mojang metadata `rules`.
+pub struct RuleContext {
+    /// Target operating system family.
+    pub os: OsKind,
+    /// Target CPU architecture.
+    pub arch: ArchKind,
+    /// Target OS version string (for example `"10.0.22631"`, `"14.5"`, or `"6.8.0"`).
+    pub os_version: str,
+    /// Active Mojang launcher feature flags.
+    pub features: RuleFeatures,
+}
+
+/// Builds a `RuleContext` for `(os, arch, os_version)` with all feature flags disabled.
+pub fn RuleContext.new(os: OsKind, arch: ArchKind, os_version: str) -> RuleContext {
+    RuleContext {
+        os: os,
+        arch: arch,
+        os_version: os_version.clone(),
+        features: RuleFeatures.none(),
+    }
+}
+
+/// Release channel of an entry in Mojang's `version_manifest_v2.json`.
+@derive(Copy, Eq)
+pub enum VersionKind {
+    /// Stable public Minecraft release (`"release"`).
+    Release,
+    /// Development snapshot build (`"snapshot"`).
+    Snapshot,
+    /// Historical beta build (`"old_beta"`).
+    OldBeta,
+    /// Historical alpha build (`"old_alpha"`).
+    OldAlpha,
+}
+
+/// Latest release and snapshot pointers from `version_manifest_v2.json`.
+pub struct LatestVersions {
+    /// Latest stable release version identifier (`latest.release`).
+    pub release: str,
+    /// Latest snapshot version identifier (`latest.snapshot`).
+    pub snapshot: str,
+}
+
+/// Single Minecraft version entry parsed from `version_manifest_v2.json`.
+pub struct VersionEntry {
+    /// Version identifier (for example `"1.7.10"`, `"1.21.1"`, or `"26.1.2"`).
+    pub id: str,
+    /// Release classification mapped from the JSON `"type"` field.
+    pub kind: VersionKind,
+    /// Allowlisted HTTPS URL (`piston-meta.mojang.com` or `launchermeta.mojang.com`).
+    pub url: str,
+    /// Expected 40-character lowercase hexadecimal SHA-1 digest of the `<version>.json`.
+    pub sha1: str,
+    /// Mojang player-safety compliance level (defaults to `0` when omitted).
+    pub compliance_level: u32,
+}
+
+/// Parsed Mojang `version_manifest_v2.json` catalog.
+pub struct VersionManifest {
+    /// Latest release and snapshot identifiers.
+    pub latest: LatestVersions,
+    /// Ordered list of verified version entries.
+    pub versions: Vec<VersionEntry>,
+}
+
+/// Category of an artifact inside a standalone `InstallPlan`.
+@derive(Copy, Eq)
+pub enum ArtifactKind {
+    /// Regular Maven library JAR under `mc/libraries/...`.
+    Library,
+    /// Platform native shared-library JAR under `mc/libraries/...`.
+    Native,
+    /// Vanilla Minecraft client JAR under `mc/versions/<id>/<id>.jar`.
+    Client,
+    /// Mojang asset index JSON under `mc/assets/indexes/<id>.json`.
+    AssetIndex,
+    /// Content-addressed asset object under `mc/assets/objects/<p>/<sha1>`.
+    AssetObject,
+}
+
+/// Single deterministic file download in a standalone `InstallPlan`.
+pub struct ArtifactDownload {
+    /// Safe forward-slash path relative to `<marrow_home>`.
+    pub rel_path: str,
+    /// Verified allowlisted HTTPS download URL.
+    pub url: str,
+    /// Expected 40-character lowercase hexadecimal SHA-1 digest (empty only when coordinate-only).
+    pub sha1_hex: str,
+    /// Expected file size in bytes (`0` when absent on a coordinate-only Maven entry).
+    pub size: u64,
+    /// Artifact category.
+    pub kind: ArtifactKind,
+}
+
+/// Required Adoptium Temurin JDK specification for launching a planned Minecraft version.
+pub struct JdkSpec {
+    /// Required Java major feature release (`8` for `1.7.10`, `25` for `1.21.1` and `26.1.2`).
+    pub major_version: u32,
+    /// Adoptium OS/arch target tag (for example `"windows/x64"` or `"mac/aarch64"`).
+    pub target_tag: str,
+    /// Adoptium OS identifier (`"windows"`, `"mac"`, or `"linux"`).
+    pub os_tag: str,
+    /// Adoptium architecture identifier (`"x64"` or `"aarch64"`).
+    pub arch_tag: str,
+    /// Allowlisted Adoptium Temurin API v3 binary download URL.
+    pub api_url: str,
+    /// Relative install directory under `<marrow_home>`.
+    pub rel_dir: str,
+}
+
+/// Pure, deterministic standalone Minecraft provisioning plan.
+pub struct InstallPlan {
+    /// Minecraft version identifier (for example `"1.7.10"`, `"1.21.1"`, or `"26.1.2"`).
+    pub mc_version: str,
+    /// Fully qualified vanilla main class.
+    pub main_class: str,
+    /// Mojang asset index identifier (for example `"1.7.10"`, `"17"`, or `"30"`).
+    pub asset_index_id: str,
+    /// Java major version declared by Mojang's `javaVersion.majorVersion` (`0` if omitted).
+    pub manifest_java_major: u32,
+    /// Effective LWJGL version after applying the Java 25 override when required.
+    pub lwjgl_version: str,
+    /// Deduplicated artifacts scheduled relative to `<marrow_home>`.
+    pub artifacts: Vec<ArtifactDownload>,
+    /// Required Adoptium Temurin JDK specification.
+    pub jdk: JdkSpec,
+    /// Checked sum of `size` across `artifacts` in bytes.
+    pub total_bytes: u64,
+    /// Number of artifacts queued for download (`artifacts.len()`).
+    pub missing_count: u32,
+}
+
+@derive(Copy, Eq)
+priv struct BitSet256 {
+    pub w: [u64; 4],
+}
+
+@derive(Copy, Eq)
+priv struct NfaState {
+    pub op: u8,
+    pub lit: u8,
+    pub out1: u16,
+    pub out2: u16,
+}
+
+@derive(Copy, Eq)
+priv struct NfaFrag {
+    pub start: u16,
+    pub end: u16,
+}
+
+priv struct NfaProgram {
+    pub states: [NfaState; 256],
+    pub num_states: u16,
+    pub classes: [BitSet256; 16],
+    pub num_classes: u8,
+    pub start: u16,
+    pub match_state: u16,
+}
+
+@derive(Copy, Eq)
+priv struct RegexParser {
+    pub pos: u64,
+    pub depth: u32,
+}
+
+priv struct ParsedDownloadFile {
+    pub present: bool,
+    pub path: str,
+    pub url: str,
+    pub sha1: str,
+    pub has_size: bool,
+    pub size: u64,
+}
+
+priv struct ParsedLibDownloads {
+    pub artifact: ParsedDownloadFile,
+    pub classifier: ParsedDownloadFile,
+}
+
+priv struct LwjglPin {
+    pub rel: str,
+    pub sha1: str,
+    pub size: u64,
+}
+
+priv fn map_launcher_err(err: LauncherError) -> ProvisionError {
+    match err {
+        .InvalidJson => .InvalidJson,
+        .InvalidType => .InvalidType,
+        .MissingField => .MissingField,
+        .InvalidCoordinate => .InvalidCoordinate,
+        .InvalidPath => .InvalidCoordinate,
+        .InvalidPng => .InvalidJson,
+        .DimensionMismatch => .InvalidType,
+    }
+}
+
+priv fn map_provision_err(err: ProvisionError) -> LauncherError {
+    match err {
+        .InvalidJson => .InvalidJson,
+        .InvalidType => .InvalidType,
+        .MissingField => .MissingField,
+        .InvalidCoordinate => .InvalidCoordinate,
+        .DisallowedUrl => .InvalidPath,
+        .InvalidDigest => .InvalidJson,
+        .InvalidPattern => .InvalidJson,
+        .Unsupported => .InvalidJson,
+    }
+}
+
+priv fn clone_artifact(a: ArtifactDownload) -> ArtifactDownload {
+    ArtifactDownload {
+        rel_path: a.rel_path.clone(),
+        url: a.url.clone(),
+        sha1_hex: a.sha1_hex.clone(),
+        size: a.size,
+        kind: a.kind,
+    }
+}
+
+priv fn clone_jdk_spec(j: JdkSpec) -> JdkSpec {
+    JdkSpec {
+        major_version: j.major_version,
+        target_tag: j.target_tag.clone(),
+        os_tag: j.os_tag.clone(),
+        arch_tag: j.arch_tag.clone(),
+        api_url: j.api_url.clone(),
+        rel_dir: j.rel_dir.clone(),
+    }
+}
+
+priv fn starts_with_bytes(raw: [u8], prefix: [u8]) -> bool {
+    let pn: u64 = prefix.len()
+    if raw.len() < pn {
+        return false
+    }
+    bytes_eq(raw[0u64..pn], prefix)
+}
+
+priv fn starts_with_ascii_ci(raw: [u8], prefix: [u8]) -> bool {
+    let pn: u64 = prefix.len()
+    if raw.len() < pn {
+        return false
+    }
+    http.eq_ascii_ci(raw[0u64..pn], prefix)
+}
+
+priv fn checked_add_u64(a: u64, b: u64) -> u64 fails { ProvisionError } {
+    if b > std.u64.MAX - a {
+        fail .Unsupported
+    }
+    a + b
+}
+
+priv fn p_kind(c: std.json.Cursor) -> std.json.Kind fails { ProvisionError } {
+    try { c.kind()? } catch { std.json.Bad { .. } => fail .InvalidJson }
+}
+
+priv fn p_str(c: std.json.Cursor) -> str fails { ProvisionError } {
+    let k: std.json.Kind = p_kind(c)?
+    if !(k is .Str) {
+        fail .InvalidType
+    }
+    try { c.as_str()? } catch { std.json.Bad { .. } => fail .InvalidJson }
+}
+
+priv fn p_bool(c: std.json.Cursor) -> bool fails { ProvisionError } {
+    let k: std.json.Kind = p_kind(c)?
+    if !(k is .Bool) {
+        fail .InvalidType
+    }
+    try { c.as_bool()? } catch { std.json.Bad { .. } => fail .InvalidJson }
+}
+
+priv fn p_u64(c: std.json.Cursor) -> u64 fails { ProvisionError } {
+    let k: std.json.Kind = p_kind(c)?
+    if !(k is .Number) {
+        fail .InvalidType
+    }
+    try { c.as_u64()? } catch { std.json.Bad { .. } => fail .InvalidType }
+}
+
+priv fn p_u32(c: std.json.Cursor) -> u32 fails { ProvisionError } {
+    let v: u64 = p_u64(c)?
+    if v > 0xFFFF_FFFFu64 {
+        fail .InvalidType
+    }
+    v.to_u32()
+}
+
+priv fn p_next_field(mut c: std.json.Cursor) -> Option<std.json.Field> fails { ProvisionError } {
+    try { c.next_field()? } catch { std.json.Bad { .. } => fail .InvalidJson }
+}
+
+priv fn p_next_elem(mut c: std.json.Cursor) -> Option<std.json.Cursor> fails { ProvisionError } {
+    try { c.next_elem()? } catch { std.json.Bad { .. } => fail .InvalidJson }
+}
+
+priv fn p_field_key(f: std.json.Field) -> str fails { ProvisionError } {
+    try { f.key_str()? } catch { std.json.Bad { .. } => fail .InvalidJson }
+}
+
+priv fn p_validate_root(raw: [u8]) -> std.json.Cursor fails { ProvisionError } {
+    let root: std.json.Cursor = std.json.Cursor.new(raw)
+    let verify: std.json.Cursor = root
+    try {
+        verify.skip_value()?
+    } catch {
+        std.json.Bad { .. } => fail .InvalidJson,
+    }
+    if !verify.at_end() {
+        fail .InvalidJson
+    }
+    root
+}
+
+priv fn p_validate_root_object(raw: [u8]) -> std.json.Cursor fails { ProvisionError } {
+    let root: std.json.Cursor = p_validate_root(raw)?
+    let rk: std.json.Kind = p_kind(root)?
+    if !(rk is .Object) {
+        fail .InvalidType
+    }
+    root
+}
+
+priv fn p_validate_root_array(raw: [u8]) -> std.json.Cursor fails { ProvisionError } {
+    let root: std.json.Cursor = p_validate_root(raw)?
+    let rk: std.json.Kind = p_kind(root)?
+    if !(rk is .Array) {
+        fail .InvalidType
+    }
+    root
+}
+
+/// Computes the SHA-1 digest (RFC 3174) of `data` as 20 raw big-endian bytes.
+pub fn sha1_bytes(data: [u8]) -> [u8; 20] {
+    if data.len() >= (1u64 << 61u64) {
+        return [0u8; 20]
+    }
+    std.crypto.sha1(data)
+}
+
+/// Computes the lowercase 40-character hexadecimal SHA-1 digest (RFC 3174) of `data`.
+pub fn sha1_hex(data: [u8]) -> str {
+    let digest: [u8; 20] = sha1_bytes(data)
+    std.enc.hex_str(digest)
+}
+
+/// Returns `true` when `s` is exactly 40 ASCII hexadecimal digits (either case).
+///
+/// Allocates zero heap memory.
+pub fn is_valid_sha1_hex(s: str) -> bool {
+    let raw: [u8] = s
+    if raw.len() != SHA1_HEX_LEN {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < SHA1_HEX_LEN {
+        if std.enc.hex_nibble(raw[i]) is .None {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Returns `true` when `a` and `b` are both valid 40-character SHA-1 hex digests
+/// representing the same 20-byte value (ASCII case-insensitive).
+///
+/// Allocates zero heap memory.
+pub fn sha1_hex_eq(a: str, b: str) -> bool {
+    let ra: [u8] = a
+    let rb: [u8] = b
+    if ra.len() != SHA1_HEX_LEN || rb.len() != SHA1_HEX_LEN {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < SHA1_HEX_LEN {
+        let .Some(na) = std.enc.hex_nibble(ra[i]) else { return false }
+        let .Some(nb) = std.enc.hex_nibble(rb[i]) else { return false }
+        if na != nb {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn normalize_sha1_hex(s: str) -> str fails { ProvisionError } {
+    let raw: [u8] = s
+    if raw.len() != SHA1_HEX_LEN {
+        fail .InvalidDigest
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(SHA1_HEX_LEN)
+    let i: u64 = 0u64
+    while i < SHA1_HEX_LEN {
+        let .Some(nib) = std.enc.hex_nibble(raw[i]) else { fail .InvalidDigest }
+        out.push_byte(std.enc.hex_digit_lower(nib.to_u64()))
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn is_safe_url_path(path: [u8]) -> bool {
+    let n: u64 = path.len()
+    if n <= 1u64 || path[0u64] != '/' {
+        return false
+    }
+    let seg_start: u64 = 1u64
+    let i: u64 = 1u64
+    while i <= n {
+        if i == n || path[i] == '/' {
+            let seg: [u8] = path[seg_start..i]
+            if seg.len() == 0u64 || is_dot_or_dotdot(seg) {
+                return false
+            }
+            seg_start = i + 1u64
+        } else {
+            let b: u8 = path[i]
+            if b <= 0x20u8 || b == 0x7Fu8 || b == '\\' {
+                return false
+            }
+            if b == '%' {
+                if i + 2u64 >= n {
+                    return false
+                }
+                let .Some(hi) = std.enc.hex_nibble(path[i + 1u64]) else { return false }
+                let .Some(lo) = std.enc.hex_nibble(path[i + 2u64]) else { return false }
+                let dec: u8 = (hi << 4u8) | lo
+                if dec <= 0x20u8 || dec == 0x7Fu8 || dec == '/' || dec == '\\' || dec == '.' {
+                    return false
+                }
+                i += 2u64
+            }
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn parse_https_url(url: str) -> Option<std.url.Url> {
+    if !starts_with_ascii_ci(url, "https://") {
+        return .None
+    }
+    let parsed: std.url.Url = try {
+        std.url.parse(url)?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    if !bytes_eq(parsed.scheme, "https") {
+        return .None
+    }
+    if parsed.userinfo.len() != 0u64 || parsed.host.len() == 0u64 {
+        return .None
+    }
+    let port_ok: bool = match parsed.port {
+        .None => true,
+        .Some(p) => p == 443u16,
+    }
+    if !port_ok || !(parsed.fragment is .None) {
+        return .None
+    }
+    if !is_safe_url_path(parsed.path) {
+        return .None
+    }
+    .Some(move parsed)
+}
+
+/// Returns `true` when `url` is a safe HTTPS URL on Mojang's version-manifest host allowlist
+/// (`piston-meta.mojang.com` or `launchermeta.mojang.com`).
+pub fn is_allowed_manifest_url(url: str) -> bool {
+    let .Some(parsed) = parse_https_url(url) else { return false }
+    bytes_eq(parsed.host, "piston-meta.mojang.com")
+        || bytes_eq(parsed.host, "launchermeta.mojang.com")
+}
+
+/// Returns `true` when `url` is a safe HTTPS URL on Marrow's standalone download allowlist:
+/// `piston-meta.mojang.com`, `piston-data.mojang.com`, `launchermeta.mojang.com`,
+/// `launcher.mojang.com`, `libraries.minecraft.net`, `resources.download.minecraft.net`,
+/// `api.adoptium.net`, or `github.com/adoptium/...`.
+pub fn is_allowed_download_url(url: str) -> bool {
+    let .Some(parsed) = parse_https_url(url) else { return false }
+    let host: [u8] = parsed.host
+    if bytes_eq(host, "piston-meta.mojang.com")
+        || bytes_eq(host, "piston-data.mojang.com")
+        || bytes_eq(host, "launchermeta.mojang.com")
+        || bytes_eq(host, "launcher.mojang.com")
+        || bytes_eq(host, "libraries.minecraft.net")
+        || bytes_eq(host, "resources.download.minecraft.net")
+        || bytes_eq(host, "api.adoptium.net")
+    {
+        return true
+    }
+    if bytes_eq(host, "github.com") {
+        let p: [u8] = parsed.path
+        return starts_with_bytes(p, GITHUB_ADOPTIUM_PREFIX) && p.len() > GITHUB_ADOPTIUM_PREFIX.len()
+    }
+    false
+}
+
+// --- Zero-allocation Thompson NFA for `os.version` rules ---
+
+priv fn bs_zero() -> BitSet256 {
+    BitSet256 { w: [0u64, 0u64, 0u64, 0u64] }
+}
+
+priv fn bs_has(bs: BitSet256, idx: u64) -> bool {
+    let wi: u64 = idx >> 6u64
+    let bi: u64 = idx & 63u64
+    (bs.w[wi] & (1u64 << bi)) != 0u64
+}
+
+priv fn bs_set(mut bs: BitSet256, idx: u64) {
+    let wi: u64 = idx >> 6u64
+    let bi: u64 = idx & 63u64
+    bs.w[wi] = bs.w[wi] | (1u64 << bi)
+}
+
+priv fn bs_empty(bs: BitSet256) -> bool {
+    (bs.w[0u64] | bs.w[1u64] | bs.w[2u64] | bs.w[3u64]) == 0u64
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ascii_word(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == '_'
+}
+
+priv fn is_ascii_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0Bu8 || b == 0x0Cu8
+}
+
+priv fn nfa_add_state(mut prog: NfaProgram, op: u8, lit: u8, out1: u16, out2: u16) -> u16 fails { ProvisionError } {
+    if prog.num_states.to_u64() >= MAX_NFA_STATES {
+        fail .InvalidPattern
+    }
+    let idx: u16 = prog.num_states
+    prog.states[idx.to_u64()] = NfaState { op: op, lit: lit, out1: out1, out2: out2 }
+    prog.num_states = (idx.to_u64() + 1u64).to_u16()
+    idx
+}
+
+priv fn cls_add_shorthand(mut cls: BitSet256, esc: u8) -> bool {
+    let is_known: bool = esc == 'd' || esc == 'D' || esc == 'w' || esc == 'W' || esc == 's' || esc == 'S'
+    if !is_known {
+        return false
+    }
+    let b: u64 = 0u64
+    while b < 256u64 {
+        let ch: u8 = b.to_u8()
+        let hit: bool = if esc == 'd' {
+            is_ascii_digit(ch)
+        } else if esc == 'D' {
+            !is_ascii_digit(ch)
+        } else if esc == 'w' {
+            is_ascii_word(ch)
+        } else if esc == 'W' {
+            !is_ascii_word(ch)
+        } else if esc == 's' {
+            is_ascii_space(ch)
+        } else {
+            !is_ascii_space(ch)
+        }
+        if hit {
+            bs_set(mut cls, b)
+        }
+        b += 1u64
+    }
+    true
+}
+
+priv fn is_shorthand_escape(b: u8) -> bool {
+    b == 'd' || b == 'D' || b == 'w' || b == 'W' || b == 's' || b == 'S'
+}
+
+priv fn regex_parse_class(
+    pat: [u8],
+    mut st: RegexParser,
+    mut prog: NfaProgram,
+) -> NfaFrag fails { ProvisionError } {
+    let n: u64 = pat.len()
+    st.pos += 1u64
+    let negated: bool = false
+    if st.pos < n && pat[st.pos] == '^' {
+        negated = true
+        st.pos += 1u64
+    }
+    let cls: BitSet256 = bs_zero()
+    let first: bool = true
+    let closed: bool = false
+    while st.pos < n {
+        if !first && pat[st.pos] == ']' {
+            st.pos += 1u64
+            closed = true
+            break
+        }
+        first = false
+        let lo: u8 = 0u8
+        let used_shorthand: bool = false
+        if pat[st.pos] == '\\' {
+            st.pos += 1u64
+            if st.pos >= n {
+                fail .InvalidPattern
+            }
+            let esc: u8 = pat[st.pos]
+            st.pos += 1u64
+            if cls_add_shorthand(mut cls, esc) {
+                used_shorthand = true
+            } else {
+                lo = esc
+            }
+        } else {
+            lo = pat[st.pos]
+            st.pos += 1u64
+        }
+        if used_shorthand {
+            continue
+        }
+        if st.pos + 1u64 < n && pat[st.pos] == '-' && pat[st.pos + 1u64] != ']' {
+            st.pos += 1u64
+            let hi: u8 = 0u8
+            if pat[st.pos] == '\\' {
+                st.pos += 1u64
+                if st.pos >= n {
+                    fail .InvalidPattern
+                }
+                let esc_hi: u8 = pat[st.pos]
+                if is_shorthand_escape(esc_hi) {
+                    fail .InvalidPattern
+                }
+                hi = esc_hi
+                st.pos += 1u64
+            } else {
+                hi = pat[st.pos]
+                st.pos += 1u64
+            }
+            if hi < lo {
+                fail .InvalidPattern
+            }
+            let v: u64 = lo.to_u64()
+            let end_v: u64 = hi.to_u64()
+            while v <= end_v {
+                bs_set(mut cls, v)
+                v += 1u64
+            }
+        } else {
+            bs_set(mut cls, lo.to_u64())
+        }
+    }
+    if !closed {
+        fail .InvalidPattern
+    }
+    if negated {
+        cls.w[0u64] = ~cls.w[0u64]
+        cls.w[1u64] = ~cls.w[1u64]
+        cls.w[2u64] = ~cls.w[2u64]
+        cls.w[3u64] = ~cls.w[3u64]
+    }
+    if prog.num_classes.to_u64() >= MAX_CHAR_CLASSES {
+        fail .InvalidPattern
+    }
+    let cid: u8 = prog.num_classes
+    prog.classes[cid.to_u64()] = cls
+    prog.num_classes = (cid.to_u64() + 1u64).to_u8()
+    let sid: u16 = nfa_add_state(mut prog, OP_CLASS, cid, NO_STATE, NO_STATE)?
+    NfaFrag { start: sid, end: sid }
+}
+
+priv fn regex_parse_atom(
+    pat: [u8],
+    mut st: RegexParser,
+    mut prog: NfaProgram,
+) -> NfaFrag fails { ProvisionError } {
+    let n: u64 = pat.len()
+    if st.pos >= n {
+        fail .InvalidPattern
+    }
+    let b: u8 = pat[st.pos]
+    if b == '(' {
+        if st.depth >= MAX_REGEX_DEPTH {
+            fail .InvalidPattern
+        }
+        st.pos += 1u64
+        st.depth += 1u32
+        if st.pos + 1u64 < n && pat[st.pos] == '?' && pat[st.pos + 1u64] == ':' {
+            st.pos += 2u64
+        } else if st.pos < n && pat[st.pos] == '?' {
+            fail .InvalidPattern
+        }
+        let inner: NfaFrag = regex_parse_alt(pat, mut st, mut prog)?
+        st.depth -= 1u32
+        if st.pos >= n || pat[st.pos] != ')' {
+            fail .InvalidPattern
+        }
+        st.pos += 1u64
+        return inner
+    }
+    if b == '[' {
+        return regex_parse_class(pat, mut st, mut prog)?
+    }
+    if b == '*' || b == '+' || b == '?' || b == ')' || b == '|' {
+        fail .InvalidPattern
+    }
+    st.pos += 1u64
+    if b == '^' {
+        let s: u16 = nfa_add_state(mut prog, OP_START, 0u8, NO_STATE, NO_STATE)?
+        return NfaFrag { start: s, end: s }
+    }
+    if b == '$' {
+        let s: u16 = nfa_add_state(mut prog, OP_END, 0u8, NO_STATE, NO_STATE)?
+        return NfaFrag { start: s, end: s }
+    }
+    if b == '.' {
+        let s: u16 = nfa_add_state(mut prog, OP_DOT, 0u8, NO_STATE, NO_STATE)?
+        return NfaFrag { start: s, end: s }
+    }
+    if b == '\\' {
+        if st.pos >= n {
+            fail .InvalidPattern
+        }
+        let esc: u8 = pat[st.pos]
+        st.pos += 1u64
+        let op: u8 = if esc == 'd' {
+            OP_DIGIT
+        } else if esc == 'D' {
+            OP_NOT_DIGIT
+        } else if esc == 'w' {
+            OP_WORD
+        } else if esc == 'W' {
+            OP_NOT_WORD
+        } else if esc == 's' {
+            OP_SPACE
+        } else if esc == 'S' {
+            OP_NOT_SPACE
+        } else {
+            OP_LIT
+        }
+        let s: u16 = nfa_add_state(mut prog, op, esc, NO_STATE, NO_STATE)?
+        return NfaFrag { start: s, end: s }
+    }
+    let s: u16 = nfa_add_state(mut prog, OP_LIT, b, NO_STATE, NO_STATE)?
+    NfaFrag { start: s, end: s }
+}
+
+priv fn regex_parse_quant(
+    pat: [u8],
+    mut st: RegexParser,
+    mut prog: NfaProgram,
+) -> NfaFrag fails { ProvisionError } {
+    let frag: NfaFrag = regex_parse_atom(pat, mut st, mut prog)?
+    let n: u64 = pat.len()
+    if st.pos >= n {
+        return frag
+    }
+    let q: u8 = pat[st.pos]
+    if q != '*' && q != '+' && q != '?' {
+        return frag
+    }
+    st.pos += 1u64
+    // Lazy suffix has identical boolean match semantics.
+    if st.pos < n && pat[st.pos] == '?' {
+        st.pos += 1u64
+    }
+    if st.pos < n && (pat[st.pos] == '*' || pat[st.pos] == '+' || pat[st.pos] == '?') {
+        fail .InvalidPattern
+    }
+    let sp: u16 = nfa_add_state(mut prog, OP_SPLIT, 0u8, frag.start, NO_STATE)?
+    let join: u16 = nfa_add_state(mut prog, OP_JUMP, 0u8, NO_STATE, NO_STATE)?
+    prog.states[sp.to_u64()].out2 = join
+    if q == '?' {
+        prog.states[frag.end.to_u64()].out1 = join
+        return NfaFrag { start: sp, end: join }
+    }
+    prog.states[frag.end.to_u64()].out1 = sp
+    if q == '*' {
+        NfaFrag { start: sp, end: join }
+    } else {
+        NfaFrag { start: frag.start, end: join }
+    }
+}
+
+priv fn regex_parse_seq(
+    pat: [u8],
+    mut st: RegexParser,
+    mut prog: NfaProgram,
+) -> NfaFrag fails { ProvisionError } {
+    let n: u64 = pat.len()
+    if st.pos >= n || pat[st.pos] == '|' || pat[st.pos] == ')' {
+        let empty: u16 = nfa_add_state(mut prog, OP_JUMP, 0u8, NO_STATE, NO_STATE)?
+        return NfaFrag { start: empty, end: empty }
+    }
+    let acc: NfaFrag = regex_parse_quant(pat, mut st, mut prog)?
+    while st.pos < n && pat[st.pos] != '|' && pat[st.pos] != ')' {
+        let rhs: NfaFrag = regex_parse_quant(pat, mut st, mut prog)?
+        prog.states[acc.end.to_u64()].out1 = rhs.start
+        acc.end = rhs.end
+    }
+    acc
+}
+
+priv fn regex_parse_alt(
+    pat: [u8],
+    mut st: RegexParser,
+    mut prog: NfaProgram,
+) -> NfaFrag fails { ProvisionError } {
+    let acc: NfaFrag = regex_parse_seq(pat, mut st, mut prog)?
+    let n: u64 = pat.len()
+    while st.pos < n && pat[st.pos] == '|' {
+        st.pos += 1u64
+        let rhs: NfaFrag = regex_parse_seq(pat, mut st, mut prog)?
+        let sp: u16 = nfa_add_state(mut prog, OP_SPLIT, 0u8, acc.start, rhs.start)?
+        let join: u16 = nfa_add_state(mut prog, OP_JUMP, 0u8, NO_STATE, NO_STATE)?
+        prog.states[acc.end.to_u64()].out1 = join
+        prog.states[rhs.end.to_u64()].out1 = join
+        acc = NfaFrag { start: sp, end: join }
+    }
+    acc
+}
+
+priv fn nfa_push_if_new(
+    sid: u16,
+    mut set: BitSet256,
+    mut stack: [u16; 256],
+    mut sp: u64,
+) {
+    if sid == NO_STATE {
+        return
+    }
+    let idx: u64 = sid.to_u64()
+    if bs_has(set, idx) {
+        return
+    }
+    bs_set(mut set, idx)
+    stack[sp] = sid
+    sp += 1u64
+}
+
+priv fn nfa_add_closure(
+    prog: NfaProgram,
+    entry: u16,
+    pos: u64,
+    text_len: u64,
+    mut set: BitSet256,
+    mut stack: [u16; 256],
+) {
+    let sp: u64 = 0u64
+    nfa_push_if_new(entry, mut set, mut stack, mut sp)
+    while sp > 0u64 {
+        sp -= 1u64
+        let sid: u16 = stack[sp]
+        let node: NfaState = prog.states[sid.to_u64()]
+        if node.op == OP_JUMP {
+            nfa_push_if_new(node.out1, mut set, mut stack, mut sp)
+        } else if node.op == OP_SPLIT {
+            nfa_push_if_new(node.out1, mut set, mut stack, mut sp)
+            nfa_push_if_new(node.out2, mut set, mut stack, mut sp)
+        } else if node.op == OP_START {
+            if pos == 0u64 {
+                nfa_push_if_new(node.out1, mut set, mut stack, mut sp)
+            }
+        } else if node.op == OP_END {
+            if pos == text_len {
+                nfa_push_if_new(node.out1, mut set, mut stack, mut sp)
+            }
+        }
+    }
+}
+
+priv fn nfa_state_matches_byte(prog: NfaProgram, node: NfaState, b: u8) -> bool {
+    if node.op == OP_LIT {
+        return b == node.lit
+    }
+    if node.op == OP_DOT {
+        return b != '\n'
+    }
+    if node.op == OP_DIGIT {
+        return is_ascii_digit(b)
+    }
+    if node.op == OP_NOT_DIGIT {
+        return !is_ascii_digit(b)
+    }
+    if node.op == OP_WORD {
+        return is_ascii_word(b)
+    }
+    if node.op == OP_NOT_WORD {
+        return !is_ascii_word(b)
+    }
+    if node.op == OP_SPACE {
+        return is_ascii_space(b)
+    }
+    if node.op == OP_NOT_SPACE {
+        return !is_ascii_space(b)
+    }
+    if node.op == OP_CLASS {
+        return bs_has(prog.classes[node.lit.to_u64()], b.to_u64())
+    }
+    false
+}
+
+priv fn nfa_match_bytes(pat: [u8], text: [u8]) -> bool fails { ProvisionError } {
+    if pat.len() > MAX_VERSION_PATTERN_BYTES {
+        fail .InvalidPattern
+    }
+    let init_state: NfaState = NfaState { op: OP_MATCH, lit: 0u8, out1: NO_STATE, out2: NO_STATE }
+    let prog: NfaProgram = NfaProgram {
+        states: [init_state; 256],
+        num_states: 0u16,
+        classes: [bs_zero(); 16],
+        num_classes: 0u8,
+        start: 0u16,
+        match_state: 0u16,
+    }
+    let parser: RegexParser = RegexParser { pos: 0u64, depth: 0u32 }
+    let root: NfaFrag = regex_parse_alt(pat, mut parser, mut prog)?
+    if parser.pos != pat.len() {
+        fail .InvalidPattern
+    }
+    let ms: u16 = nfa_add_state(mut prog, OP_MATCH, 0u8, NO_STATE, NO_STATE)?
+    prog.states[root.end.to_u64()].out1 = ms
+    prog.start = root.start
+    prog.match_state = ms
+
+    let anchored_start: bool = prog.states[prog.start.to_u64()].op == OP_START
+    let text_len: u64 = text.len()
+    let match_idx: u64 = prog.match_state.to_u64()
+    let stack: [u16; 256] = [0u16; 256]
+    let curr: BitSet256 = bs_zero()
+    let pos: u64 = 0u64
+    loop {
+        if pos == 0u64 || !anchored_start {
+            nfa_add_closure(prog, prog.start, pos, text_len, mut curr, mut stack)
+        }
+        if bs_has(curr, match_idx) {
+            return true
+        }
+        if pos >= text_len || (anchored_start && bs_empty(curr)) {
+            break
+        }
+        let b: u8 = text[pos]
+        let next_pos: u64 = pos + 1u64
+        let next: BitSet256 = bs_zero()
+        let wi: u64 = 0u64
+        while wi < 4u64 {
+            let word: u64 = curr.w[wi]
+            while word != 0u64 {
+                let bit: u64 = std.u64.trailing_zeros(word)
+                word = word & (word - 1u64)
+                let sid: u64 = (wi << 6u64) + bit
+                let node: NfaState = prog.states[sid]
+                if nfa_state_matches_byte(prog, node, b) {
+                    nfa_add_closure(prog, node.out1, next_pos, text_len, mut next, mut stack)
+                }
+            }
+            wi += 1u64
+        }
+        curr = next
+        pos = next_pos
+    }
+    false
+}
+
+/// Matches a Mojang `os.version` regex `pattern` against `version` using a deterministic,
+/// linear-time Thompson NFA (unanchored `find` semantics unless `^` or `$` is written).
+///
+/// Supports `^`, `$`, `.`, escapes (`\.`, `\\`, `\d`, `\D`, `\w`, `\W`, `\s`, `\S`),
+/// alternation `a|b`, groups `(...)` and `(?:...)`, character classes `[...]` and `[^...]`,
+/// and quantifiers `*`, `+`, `?` (plus optional lazy `?`). Bounded to 128 pattern bytes,
+/// 256 NFA states, 16 character classes, and nesting depth 16; never backtracks exponentially.
+/// Allocates zero heap memory.
+pub fn match_os_version(pattern: str, version: str) -> bool fails { ProvisionError } {
+    nfa_match_bytes(pattern, version)?
+}
+
+// --- Full Mojang rule evaluation ---
+
+priv fn feature_flag_value(features: RuleFeatures, key: [u8]) -> bool {
+    if bytes_eq(key, "is_demo_user") {
+        return features.is_demo_user
+    }
+    if bytes_eq(key, "has_custom_resolution") {
+        return features.has_custom_resolution
+    }
+    if bytes_eq(key, "has_quick_plays_support") {
+        return features.has_quick_plays_support
+    }
+    if bytes_eq(key, "is_quick_play_singleplayer") {
+        return features.is_quick_play_singleplayer
+    }
+    if bytes_eq(key, "is_quick_play_multiplayer") {
+        return features.is_quick_play_multiplayer
+    }
+    if bytes_eq(key, "is_quick_play_realms") {
+        return features.is_quick_play_realms
+    }
+    false
+}
+
+priv fn eval_features_object(c: std.json.Cursor, features: RuleFeatures) -> bool fails { ProvisionError } {
+    let fk: std.json.Kind = p_kind(c)?
+    if !(fk is .Object) {
+        fail .InvalidType
+    }
+    let matched: bool = true
+    let count: u64 = 0u64
+    let it: std.json.Cursor = c
+    loop {
+        let f_opt: Option<std.json.Field> = p_next_field(mut it)?
+        match f_opt {
+            .None => break,
+            .Some(f) => {
+                count += 1u64
+                if count > MAX_FEATURES_PER_RULE {
+                    fail .InvalidJson
+                }
+                let expected: bool = p_bool(f.value)?
+                let key: str = p_field_key(f)?
+                let actual: bool = feature_flag_value(features, key)
+                if actual != expected {
+                    matched = false
+                }
+            },
+        }
+    }
+    matched
+}
+
+priv fn rule_os_matches_mode(
+    os: OsKind,
+    arch: ArchKind,
+    os_name_filter: [u8],
+    arch_filter: [u8],
+    prism_mode: bool,
+) -> bool {
+    if prism_mode {
+        return rule_matches(os, arch, os_name_filter, arch_filter)
+    }
+    if !arch_filter_matches(arch, arch_filter) {
+        return false
+    }
+    if os_name_filter.len() == 0u64 {
+        return true
+    }
+    if os_name_matches_arm64(os, os_name_filter) {
+        return arch is .Arm64
+    }
+    if os_name_matches_x64(os, os_name_filter) {
+        return arch is .X64
+    }
+    os_name_matches_base(os, os_name_filter)
+}
+
+/// Evaluates a single Mojang OS rule predicate against `ctx`.
+///
+/// Empty filters act as wildcards. `os_name_filter` matches `windows`, `osx`/`macos`,
+/// or `linux` across both 64-bit architectures (as well as explicit `<os>-<arch>` suffixes).
+/// `os_arch_filter` matches `x64`/`x86_64`/`amd64` on `X64` and `arm64`/`aarch64` on `Arm64`,
+/// rejecting `x86` on 64-bit targets. `os_version_pattern` is validated and matched via
+/// `match_os_version`. Allocates zero heap memory.
+pub fn mojang_rule_matches(
+    ctx: RuleContext,
+    os_name_filter: str,
+    os_arch_filter: str,
+    os_version_pattern: str,
+) -> bool fails { ProvisionError } {
+    let ver_ok: bool = if os_version_pattern.len() == 0u64 {
+        true
+    } else {
+        nfa_match_bytes(os_version_pattern, ctx.os_version)?
+    }
+    if !ver_ok {
+        return false
+    }
+    rule_os_matches_mode(ctx.os, ctx.arch, os_name_filter, os_arch_filter, false)
+}
+
+priv fn eval_rules_cursor(
+    c: std.json.Cursor,
+    ctx: RuleContext,
+    prism_mode: bool,
+) -> bool fails { ProvisionError } {
+    let k: std.json.Kind = p_kind(c)?
+    if !(k is .Array) {
+        fail .InvalidType
+    }
+    let it: std.json.Cursor = c
+    let count: u64 = 0u64
+    let allowed: bool = false
+    loop {
+        let e_opt: Option<std.json.Cursor> = p_next_elem(mut it)?
+        match e_opt {
+            .None => break,
+            .Some(rc) => {
+                count += 1u64
+                if count > MAX_RULES_PER_LIB {
+                    fail .InvalidJson
+                }
+                let rk: std.json.Kind = p_kind(rc)?
+                if !(rk is .Object) {
+                    fail .InvalidType
+                }
+                let has_action: bool = false
+                let action: str = ""
+                let os_name: str = ""
+                let os_arch: str = ""
+                let has_os_version: bool = false
+                let os_version: str = ""
+                let features_ok: bool = true
+                let fit: std.json.Cursor = rc
+                loop {
+                    let f_opt: Option<std.json.Field> = p_next_field(mut fit)?
+                    match f_opt {
+                        .None => break,
+                        .Some(f) => {
+                            if f.key_eq("action") {
+                                has_action = true
+                                action = p_str(f.value)?
+                            } else if f.key_eq("os") {
+                                let ok: std.json.Kind = p_kind(f.value)?
+                                if !(ok is .Object) {
+                                    fail .InvalidType
+                                }
+                                let oit: std.json.Cursor = f.value
+                                loop {
+                                    let of_opt: Option<std.json.Field> = p_next_field(mut oit)?
+                                    match of_opt {
+                                        .None => break,
+                                        .Some(of) => {
+                                            if of.key_eq("name") {
+                                                os_name = p_str(of.value)?
+                                            } else if of.key_eq("arch") {
+                                                os_arch = p_str(of.value)?
+                                            } else if of.key_eq("version") {
+                                                has_os_version = true
+                                                os_version = p_str(of.value)?
+                                            }
+                                        },
+                                    }
+                                }
+                            } else if f.key_eq("features") {
+                                if !eval_features_object(f.value, ctx.features)? {
+                                    features_ok = false
+                                }
+                            }
+                        },
+                    }
+                }
+                let is_allow: bool = bytes_eq(action, "allow")
+                let is_disallow: bool = bytes_eq(action, "disallow")
+                if !prism_mode {
+                    if !has_action {
+                        fail .MissingField
+                    }
+                    if !is_allow && !is_disallow {
+                        fail .InvalidType
+                    }
+                }
+                let ver_ok: bool = if has_os_version {
+                    nfa_match_bytes(os_version, ctx.os_version)?
+                } else {
+                    true
+                }
+                if (is_allow || is_disallow)
+                    && features_ok
+                    && ver_ok
+                    && rule_os_matches_mode(ctx.os, ctx.arch, os_name, os_arch, prism_mode)
+                {
+                    allowed = is_allow
+                }
+            },
+        }
+    }
+    if count == 0u64 {
+        return true
+    }
+    allowed
+}
+
+/// Evaluates a JSON-encoded Mojang `rules` array against `ctx`.
+///
+/// An empty array returns `true`. Non-empty arrays start disallowed and apply each matching
+/// rule's `"allow"` or `"disallow"` action in order. Fails with `MissingField` or
+/// `InvalidType` on invalid actions or field kinds, and `InvalidPattern` on malformed
+/// `os.version` patterns.
+pub fn eval_rules_json(rules_json: str, ctx: RuleContext) -> bool fails { ProvisionError } {
+    let root: std.json.Cursor = p_validate_root_array(rules_json)?
+    eval_rules_cursor(root, ctx, false)?
+}
+
+// --- `version_manifest_v2.json` parser ---
+
+priv fn is_safe_manifest_version_id(id: [u8]) -> bool {
+    let n: u64 = id.len()
+    if n == 0u64 || is_dot_or_dotdot(id) {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = id[i]
+        if b < 0x20u8 || b == 0x7Fu8 || b == '/' || b == '\\' || b == ':' || b == ';' {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn parse_version_kind(kind_str: [u8]) -> VersionKind fails { ProvisionError } {
+    if bytes_eq(kind_str, "release") {
+        return .Release
+    }
+    if bytes_eq(kind_str, "snapshot") {
+        return .Snapshot
+    }
+    if bytes_eq(kind_str, "old_beta") {
+        return .OldBeta
+    }
+    if bytes_eq(kind_str, "old_alpha") {
+        return .OldAlpha
+    }
+    fail .InvalidType
+}
+
+priv fn parse_latest_object(c: std.json.Cursor) -> LatestVersions fails { ProvisionError } {
+    let k: std.json.Kind = p_kind(c)?
+    if !(k is .Object) {
+        fail .InvalidType
+    }
+    let release: str = ""
+    let snapshot: str = ""
+    let it: std.json.Cursor = c
+    loop {
+        let f_opt: Option<std.json.Field> = p_next_field(mut it)?
+        match f_opt {
+            .None => break,
+            .Some(f) => {
+                if f.key_eq("release") {
+                    release = p_str(f.value)?
+                } else if f.key_eq("snapshot") {
+                    snapshot = p_str(f.value)?
+                }
+            },
+        }
+    }
+    if release.len() == 0u64 || snapshot.len() == 0u64 {
+        fail .MissingField
+    }
+    if !is_safe_manifest_version_id(release) || !is_safe_manifest_version_id(snapshot) {
+        fail .InvalidCoordinate
+    }
+    LatestVersions { release: move release, snapshot: move snapshot }
+}
+
+priv fn parse_version_entry(c: std.json.Cursor) -> VersionEntry fails { ProvisionError } {
+    let k: std.json.Kind = p_kind(c)?
+    if !(k is .Object) {
+        fail .InvalidType
+    }
+    let id: str = ""
+    let kind_str: str = ""
+    let has_kind: bool = false
+    let url: str = ""
+    let sha1_raw: str = ""
+    let compliance_level: u32 = 0u32
+    let it: std.json.Cursor = c
+    loop {
+        let f_opt: Option<std.json.Field> = p_next_field(mut it)?
+        match f_opt {
+            .None => break,
+            .Some(f) => {
+                if f.key_eq("id") {
+                    id = p_str(f.value)?
+                } else if f.key_eq("type") {
+                    has_kind = true
+                    kind_str = p_str(f.value)?
+                } else if f.key_eq("url") {
+                    url = p_str(f.value)?
+                } else if f.key_eq("sha1") {
+                    sha1_raw = p_str(f.value)?
+                } else if f.key_eq("complianceLevel") {
+                    compliance_level = p_u32(f.value)?
+                }
+            },
+        }
+    }
+    if id.len() == 0u64 || !has_kind || url.len() == 0u64 || sha1_raw.len() == 0u64 {
+        fail .MissingField
+    }
+    if !is_safe_manifest_version_id(id) {
+        fail .InvalidCoordinate
+    }
+    let kind: VersionKind = parse_version_kind(kind_str)?
+    if !is_allowed_manifest_url(url) {
+        fail .DisallowedUrl
+    }
+    let sha1: str = normalize_sha1_hex(sha1_raw)?
+    VersionEntry {
+        id: move id,
+        kind: kind,
+        url: move url,
+        sha1: move sha1,
+        compliance_level: compliance_level,
+    }
+}
+
+/// Parses Mojang's `version_manifest_v2.json` via strict `std.json.Cursor`.
+///
+/// Validates `latest.release`, `latest.snapshot`, and every `versions` entry (requiring
+/// safe identifiers, valid 40-character SHA-1 digests normalized to lowercase, and HTTPS
+/// URLs hosted on `piston-meta.mojang.com` or `launchermeta.mojang.com`). Fails with
+/// `DisallowedUrl` if any version entry points outside that allowlist.
+pub fn parse_version_manifest(json: str) -> VersionManifest fails { ProvisionError } {
+    let root: std.json.Cursor = p_validate_root_object(json)?
+    let has_latest: bool = false
+    let latest: LatestVersions = LatestVersions { release: "", snapshot: "" }
+    let has_versions: bool = false
+    let versions: Vec<VersionEntry> = Vec.new<VersionEntry>()
+    let it: std.json.Cursor = root
+    loop {
+        let f_opt: Option<std.json.Field> = p_next_field(mut it)?
+        match f_opt {
+            .None => break,
+            .Some(f) => {
+                if f.key_eq("latest") {
+                    latest = parse_latest_object(f.value)?
+                    has_latest = true
+                } else if f.key_eq("versions") {
+                    let vk: std.json.Kind = p_kind(f.value)?
+                    if !(vk is .Array) {
+                        fail .InvalidType
+                    }
+                    has_versions = true
+                    versions = Vec.new<VersionEntry>()
+                    let vit: std.json.Cursor = f.value
+                    let count: u64 = 0u64
+                    loop {
+                        let e_opt: Option<std.json.Cursor> = p_next_elem(mut vit)?
+                        match e_opt {
+                            .None => break,
+                            .Some(ec) => {
+                                count += 1u64
+                                if count > MAX_MANIFEST_VERSIONS {
+                                    fail .InvalidJson
+                                }
+                                versions.push(parse_version_entry(ec)?)
+                            },
+                        }
+                    }
+                }
+            },
+        }
+    }
+    if !has_latest || !has_versions {
+        fail .MissingField
+    }
+    VersionManifest { latest: move latest, versions: move versions }
+}
+
+/// Returns the index of the first `VersionEntry` matching `id` in `manifest`, or `.None`.
+pub fn find_version_entry(manifest: VersionManifest, id: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < manifest.versions.len() {
+        if bytes_eq(manifest.versions[i].id, id) {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+// --- Maven paths, URLs, and Adoptium JDK selection ---
+
+priv fn validate_prov_rel_path(path: str) fails { ProvisionError } {
+    try {
+        validate_rel_artifact_path(path)?
+    } catch {
+        e => fail map_launcher_err(e),
+    }
+}
+
+/// Maps a Maven coordinate `group:artifact:version[:classifier][@ext]` to its safe
+/// forward-slash path relative to `<marrow_home>` (`mc/libraries/...`).
+///
+/// Fails with `InvalidCoordinate` on malformed coordinates, `..` traversal, or unsafe bytes.
+pub fn maven_to_library_rel_path(coord: str) -> str fails { ProvisionError } {
+    let rel: str = maven_to_rel_path(coord)
+    if rel.len() == 0u64 {
+        fail .InvalidCoordinate
+    }
+    validate_prov_rel_path(rel)?
+    prefixed_arg(MC_LIBS_PREFIX, rel)
+}
+
+/// Maps a Maven coordinate `group:artifact:version[:classifier][@ext]` to its official
+/// `https://libraries.minecraft.net/...` download URL.
+///
+/// Fails with `InvalidCoordinate` on malformed or unsafe coordinates.
+pub fn maven_to_library_url(coord: str) -> str fails { ProvisionError } {
+    let rel: str = maven_to_rel_path(coord)
+    if rel.len() == 0u64 {
+        fail .InvalidCoordinate
+    }
+    validate_prov_rel_path(rel)?
+    let url: str = prefixed_arg(MOJANG_LIBRARIES_BASE_URL, rel)
+    if !is_allowed_download_url(url) {
+        fail .DisallowedUrl
+    }
+    url
+}
+
+/// Joins `marrow_home` with a validated forward-slash `rel_path` using the native path
+/// separator for `os` (`\` on Windows, `/` on macOS and Linux).
+///
+/// Fails with `InvalidCoordinate` if `marrow_home` is empty or contains control bytes, or
+/// if `rel_path` is unsafe (contains `..`, leading `/`, `\`, `:`, `;`, or control bytes).
+pub fn library_local_path(marrow_home: str, os: OsKind, rel_path: str) -> str fails { ProvisionError } {
+    let hr: [u8] = marrow_home
+    if hr.len() == 0u64 {
+        fail .InvalidCoordinate
+    }
+    let i: u64 = 0u64
+    while i < hr.len() {
+        let b: u8 = hr[i]
+        if b < 0x20u8 || b == 0x7Fu8 {
+            fail .InvalidCoordinate
+        }
+        i += 1u64
+    }
+    validate_prov_rel_path(rel_path)?
+    let sep: u8 = if os is .Windows { '\\' } else { '/' }
+    join_path_str(marrow_home, rel_path, sep)
+}
+
+/// Builds the `ArtifactDownload` for a single Mojang content-addressed asset object.
+///
+/// Maps `<sha1>` to `mc/assets/objects/<sha1[0..2]>/<sha1>` and
+/// `https://resources.download.minecraft.net/<sha1[0..2]>/<sha1>`.
+pub fn asset_object_download(sha1: str, size: u64) -> ArtifactDownload fails { ProvisionError } {
+    let norm: str = normalize_sha1_hex(sha1)?
+    let nr: [u8] = norm
+    let p_bytes: [u8] = nr[0u64..2u64]
+    let rel: std.bytes.Bytes = std.bytes.Bytes.with_capacity(19u64 + 2u64 + 1u64 + SHA1_HEX_LEN)
+    rel.push_str("mc/assets/objects/")
+    rel.push_bytes(p_bytes)
+    rel.push_byte('/')
+    rel.push_bytes(nr)
+    let url: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MOJANG_RESOURCES_BASE_URL.len() + 2u64 + 1u64 + SHA1_HEX_LEN)
+    url.push_str(MOJANG_RESOURCES_BASE_URL)
+    url.push_bytes(p_bytes)
+    url.push_byte('/')
+    url.push_bytes(nr)
+    let url_str: str = std.text.from_utf8_lossy(url.view_of())
+    if !is_allowed_download_url(url_str) {
+        fail .DisallowedUrl
+    }
+    ArtifactDownload {
+        rel_path: std.text.from_utf8_lossy(rel.view_of()),
+        url: move url_str,
+        sha1_hex: move norm,
+        size: size,
+        kind: .AssetObject,
+    }
+}
+
+/// Selects the required Adoptium Temurin JDK specification for `(mc_version,
+/// manifest_java_major, os, arch)`.
+///
+/// Selects Java `8` for `1.7.10` (or when `manifest_java_major == 8`), `25` for `1.21.1`
+/// and `26.1.2` (and any other modern release requiring `<= 25`), or `manifest_java_major`
+/// when a future release requires newer than `25`.
+pub fn select_jdk_spec(
+    mc_version: str,
+    manifest_java_major: u32,
+    os: OsKind,
+    arch: ArchKind,
+) -> JdkSpec {
+    let major: u32 = if is_mc_1_7_10(mc_version) || manifest_java_major == JAVA8_MAJOR {
+        JAVA8_MAJOR
+    } else if manifest_java_major > JAVA25_MAJOR {
+        manifest_java_major
+    } else {
+        JAVA25_MAJOR
+    }
+    let os_tag: str = match os {
+        .Windows => "windows",
+        .Macos => "mac",
+        .Linux => "linux",
+    }
+    let arch_tag: str = match arch {
+        .X64 => "x64",
+        .Arm64 => "aarch64",
+    }
+    let major_str: str = u32_to_str(major)
+
+    let tag_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(os_tag.len() + 1u64 + arch_tag.len())
+    tag_b.push_str(os_tag)
+    tag_b.push_byte('/')
+    tag_b.push_str(arch_tag)
+    let target_tag: str = std.text.from_utf8_lossy(tag_b.view_of())
+
+    let url_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96u64)
+    url_b.push_str(ADOPTIUM_API_BASE_URL)
+    url_b.push_str(major_str)
+    url_b.push_str("/ga/")
+    url_b.push_str(target_tag)
+    url_b.push_str("/jdk/hotspot/normal/eclipse")
+    let api_url: str = std.text.from_utf8_lossy(url_b.view_of())
+
+    let dir_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    dir_b.push_str("jdk/temurin-")
+    dir_b.push_str(major_str)
+    dir_b.push_byte('-')
+    dir_b.push_str(os_tag)
+    dir_b.push_byte('-')
+    dir_b.push_str(arch_tag)
+    let rel_dir: str = std.text.from_utf8_lossy(dir_b.view_of())
+
+    JdkSpec {
+        major_version: major,
+        target_tag: move target_tag,
+        os_tag: move os_tag,
+        arch_tag: move arch_tag,
+        api_url: move api_url,
+        rel_dir: move rel_dir,
+    }
+}
+
+// --- LWJGL 3.4.1 override table for Java 24+/25 (BLK-008) ---
+// Official `https://libraries.minecraft.net/` JARs covering the 8 LWJGL modules used by 1.21.1.
+
+priv fn push_lwjgl_pins(mut out: Vec<ArtifactDownload>, pins: [LwjglPin], kind: ArtifactKind) {
+    let i: u64 = 0u64
+    while i < pins.len() {
+        let p: LwjglPin = pins[i]
+        out.push(ArtifactDownload {
+            rel_path: prefixed_arg(MC_LIBS_PREFIX, p.rel),
+            url: prefixed_arg(MOJANG_LIBRARIES_BASE_URL, p.rel),
+            sha1_hex: p.sha1.clone(),
+            size: p.size,
+            kind: kind,
+        })
+        i += 1u64
+    }
+}
+
+/// Returns the official `libraries.minecraft.net` LWJGL `3.4.1` override JARs (8 common
+/// library JARs plus 8 matching platform native JARs) used when running Minecraft `1.21.1`
+/// on Java 25 (`BLK-008`, `JNI_VERSION_24` `ThreadLocalUtil` fix).
+///
+/// Fails with `Unsupported` on `(.Linux, .Arm64)` because Mojang's `libraries.minecraft.net`
+/// does not host LWJGL `3.4.1` `linux-arm64` natives.
+pub fn lwjgl_3_4_1_override_artifacts(
+    os: OsKind,
+    arch: ArchKind,
+) -> Vec<ArtifactDownload> fails { ProvisionError } {
+    let natives: [LwjglPin; 8] = match os {
+        .Windows => match arch {
+            .X64 => [
+                LwjglPin { rel: "org/lwjgl/lwjgl/3.4.1/lwjgl-3.4.1-natives-windows.jar", sha1: "96a217f0428ab73487f114a54179a4f41e851a04", size: 176521u64 },
+                LwjglPin { rel: "org/lwjgl/lwjgl-freetype/3.4.1-mojang-2.15.0.3/lwjgl-freetype-3.4.1-mojang-2.15.0.3-natives-windows.jar", sha1: "c9d78fd1df6e7ff7eff4db0126786755a6a19cd9", size: 1190827u64 },
+                LwjglPin { rel: "org/lwjgl/lwjgl-glfw/3.4.1/lwjgl-glfw-3.4.1-natives-windows.jar", sha1: "2eb4aa895ea190ba8cf4356f8cea24d3ebb40ea1", size: 173265u64 },
+                LwjglPin { rel: "org/lwjgl/lwjgl-jemalloc/3.4.1/lwjgl-jemalloc-3.4.1-natives-windows.jar", sha1: "70db8048d1aca8a6365f46f9963b8d6cd77b9e94", size: 184339u64 },
+                LwjglPin { rel: "org/lwjgl/lwjgl-openal/3.4.1/lwjgl-openal-3.4.1-natives-windows.jar", sha1: "08e83fdfdf65c80c9877c6fb6cb645d239ed7638", size: 978825u64 },
+                LwjglPin { rel: "org/lwjgl/lwjgl-opengl/3.4.1/lwjgl-opengl-3.4.1-natives-windows.jar", sha1: "617f37ef4e2ffb727bd5e74333e8073ef43ca1ec", size: 97635u64 },
+                LwjglPin { rel: "org/lwjgl/lwjgl-stb/3.4.1/lwjgl-stb-3.4.1-natives-windows.jar", sha1: "b4e13ece83c228ecf57354639d8555076a989d74", size: 293099u64 },
+                LwjglPin { rel: "org/lwjgl/lwjgl-tinyfd/3.4.1/lwjgl-tinyfd-3.4.1-natives-windows.jar", sha1: "bdd8c03151cc94460247986f843d134ae8f9406a", size: 131192u64 },
+            ],
+            .Arm64 => [
+                LwjglPin { rel: "org/lwjgl/lwjgl/3.4.1/lwjgl-3.4.1-natives-windows-arm64.jar", sha1: "d1d3a7052da47ccde2a5fdf3a1bd45d801c3157c", size: 147895u64 },
+                LwjglPin { rel: "org/lwjgl/lwjgl-freetype/3.4.1-mojang-2.15.0.3/lwjgl-freetype-3.4.1-mojang-2.15.0.3-natives-windows-arm64.jar", sha1: "c97ff519f79011208e5fb8be9bed7743d3b6da51", size: 1043882u64 },
+                LwjglPin { rel: "org/lwjgl/lwjgl-glfw/3.4.1/lwjgl-glfw-3.4.1-natives-windows-arm64.jar", sha1: "196101d96d9b2aa73264a96ae1dc8944a1446cee", size: 153879u64 },
+                LwjglPin { rel: "org/lwjgl/lwjgl-jemalloc/3.4.1/lwjgl-jemalloc-3.4.1-natives-windows-arm64.jar", sha1: "662e0926dd990f679e1cfb31d710d22d175bdabc", size: 158939u64 },
+                LwjglPin { rel: "org/lwjgl/lwjgl-openal/3.4.1/lwjgl-openal-3.4.1-natives-windows-arm64.jar", sha1: "4b996cc3321a807ee34e7ce53aba7fe529dc485a", size: 885200u64 },
+                LwjglPin { rel: "org/lwjgl/lwjgl-opengl/3.4.1/lwjgl-opengl-3.4.1-natives-windows-arm64.jar", sha1: "4b6a9c5d7d5325312b740d9886087b7292b43bf9", size: 84348u64 },
+                LwjglPin { rel: "org/lwjgl/lwjgl-stb/3.4.1/lwjgl-stb-3.4.1-natives-windows-arm64.jar", sha1: "7f4c39b3d56c7bae4900ee6e59d8f75432bdb18f", size: 241125u64 },
+                LwjglPin { rel: "org/lwjgl/lwjgl-tinyfd/3.4.1/lwjgl-tinyfd-3.4.1-natives-windows-arm64.jar", sha1: "9c93b8211856bfe682f3225ccac811e74243f98e", size: 114061u64 },
+            ],
+        },
+        .Macos => match arch {
+            .X64 => [
+                LwjglPin { rel: "org/lwjgl/lwjgl/3.4.1/lwjgl-3.4.1-natives-macos.jar", sha1: "b034fd9a67cb8646c01af7efcefcb93be835542b", size: 77298u64 },
+                LwjglPin { rel: "org/lwjgl/lwjgl-freetype/3.4.1-mojang-2.15.0.3/lwjgl-freetype-3.4.1-mojang-2.15.0.3-natives-macos.jar", sha1: "5491169c04d6fd9088d7c0e1efa58820ad26d303", size: 1225021u64 },
+                LwjglPin { rel: "org/lwjgl/lwjgl-glfw/3.4.1/lwjgl-glfw-3.4.1-natives-macos.jar", sha1: "3c8538942f58377d59cd7be2dc164ba71a53868a", size: 153018u64 },
+                LwjglPin { rel: "org/lwjgl/lwjgl-jemalloc/3.4.1/lwjgl-jemalloc-3.4.1-natives-macos.jar", sha1: "581b4d542e841015ce3265eed0495e2cde15b1d0", size: 145738u64 },
+                LwjglPin { rel: "org/lwjgl/lwjgl-openal/3.4.1/lwjgl-openal-3.4.1-natives-macos.jar", sha1: "a4dc57b7b0880d3fffb4d0b61649f45712bccc93", size: 663508u64 },
+                LwjglPin { rel: "org/lwjgl/lwjgl-opengl/3.4.1/lwjgl-opengl-3.4.1-natives-macos.jar", sha1: "ba18fc6012b88494ee893506934b92b01c4ef14b", size: 54108u64 },
+                LwjglPin { rel: "org/lwjgl/lwjgl-stb/3.4.1/lwjgl-stb-3.4.1-natives-macos.jar", sha1: "fd1ea36b717b0832babca09324a6cfc43906e2aa", size: 217615u64 },
+                LwjglPin { rel: "org/lwjgl/lwjgl-tinyfd/3.4.1/lwjgl-tinyfd-3.4.1-natives-macos.jar", sha1: "211ae9e8720e8f10f2ce85a118fa7bd5ee71584b", size: 37152u64 },
+            ],
+            .Arm64 => [
+                LwjglPin { rel: "org/lwjgl/lwjgl/3.4.1/lwjgl-3.4.1-natives-macos-arm64.jar", sha1: "b4cbdef4818abd714ee66985344c0949fd1cd6d6", size: 52299u64 },
+                LwjglPin { rel: "org/lwjgl/lwjgl-freetype/3.4.1-mojang-2.15.0.3/lwjgl-freetype-3.4.1-mojang-2.15.0.3-natives-macos-arm64.jar", sha1: "8f1c52741cbb1ba5f5a9af7ec122dea7e3f68946", size: 1125234u64 },
+                LwjglPin { rel: "org/lwjgl/lwjgl-glfw/3.4.1/lwjgl-glfw-3.4.1-natives-macos-arm64.jar", sha1: "ef1f8efca5a60ba3512bc4982b88e446ecc43378", size: 147477u64 },
+                LwjglPin { rel: "org/lwjgl/lwjgl-jemalloc/3.4.1/lwjgl-jemalloc-3.4.1-natives-macos-arm64.jar", sha1: "dcd7e3f9a2ca386e8c5b8f508a8511d9dd63bab0", size: 136454u64 },
+                LwjglPin { rel: "org/lwjgl/lwjgl-openal/3.4.1/lwjgl-openal-3.4.1-natives-macos-arm64.jar", sha1: "1c709a38c4a0e86aae96db7b8c78432307f2322a", size: 613138u64 },
+                LwjglPin { rel: "org/lwjgl/lwjgl-opengl/3.4.1/lwjgl-opengl-3.4.1-natives-macos-arm64.jar", sha1: "35b5550058de4960525f465243bd01805f04fd8b", size: 42897u64 },
+                LwjglPin { rel: "org/lwjgl/lwjgl-stb/3.4.1/lwjgl-stb-3.4.1-natives-macos-arm64.jar", sha1: "da554e04f819f09b0f3473bd931628ebf557965e", size: 185543u64 },
+                LwjglPin { rel: "org/lwjgl/lwjgl-tinyfd/3.4.1/lwjgl-tinyfd-3.4.1-natives-macos-arm64.jar", sha1: "7bcde70f6164b2e72f84cac5257b7e9877b88510", size: 34365u64 },
+            ],
+        },
+        .Linux => match arch {
+            .X64 => [
+                LwjglPin { rel: "org/lwjgl/lwjgl/3.4.1/lwjgl-3.4.1-natives-linux.jar", sha1: "2734e106bd95db49fe0da8cf8bf7fd96475c436c", size: 127853u64 },
+                LwjglPin { rel: "org/lwjgl/lwjgl-freetype/3.4.1-mojang-2.15.0.3/lwjgl-freetype-3.4.1-mojang-2.15.0.3-natives-linux.jar", sha1: "0a6df23d807a883883eda82941b7d0dc31813259", size: 1423205u64 },
+                LwjglPin { rel: "org/lwjgl/lwjgl-glfw/3.4.1/lwjgl-glfw-3.4.1-natives-linux.jar", sha1: "23cdf7655ce9f3b27ad90f08e73345e0d5b46362", size: 139793u64 },
+                LwjglPin { rel: "org/lwjgl/lwjgl-jemalloc/3.4.1/lwjgl-jemalloc-3.4.1-natives-linux.jar", sha1: "b83c82d941f2e624d150d6d1e2efcf4ea49ff8ea", size: 226748u64 },
+                LwjglPin { rel: "org/lwjgl/lwjgl-openal/3.4.1/lwjgl-openal-3.4.1-natives-linux.jar", sha1: "dbff577119266cd4312e4eb9cc2b171407c56360", size: 976446u64 },
+                LwjglPin { rel: "org/lwjgl/lwjgl-opengl/3.4.1/lwjgl-opengl-3.4.1-natives-linux.jar", sha1: "b750599f0e75ddb19f1d0fe993f3011334b710ae", size: 81196u64 },
+                LwjglPin { rel: "org/lwjgl/lwjgl-stb/3.4.1/lwjgl-stb-3.4.1-natives-linux.jar", sha1: "7e1cfae909da6c68f3cb6073a9bfeb6c90e82a57", size: 285924u64 },
+                LwjglPin { rel: "org/lwjgl/lwjgl-tinyfd/3.4.1/lwjgl-tinyfd-3.4.1-natives-linux.jar", sha1: "fc6a72690afc8defb60d82ad1de64dd8f537154c", size: 45105u64 },
+            ],
+            .Arm64 => fail .Unsupported,
+        },
+    }
+    let common: [LwjglPin; 8] = [
+        LwjglPin { rel: "org/lwjgl/lwjgl/3.4.1/lwjgl-3.4.1-unsafe.jar", sha1: "129e06a04f93992cb2a45172435b21fc4b60dd7d", size: 1062128u64 },
+        LwjglPin { rel: "org/lwjgl/lwjgl-freetype/3.4.1-mojang-2.15.0.3/lwjgl-freetype-3.4.1-mojang-2.15.0.3.jar", sha1: "adc701da456af7e4efd08385e55428ce986739e8", size: 465189u64 },
+        LwjglPin { rel: "org/lwjgl/lwjgl-glfw/3.4.1/lwjgl-glfw-3.4.1.jar", sha1: "a782b1ddd175c9107bf300fd92920579ea65e2a4", size: 151893u64 },
+        LwjglPin { rel: "org/lwjgl/lwjgl-jemalloc/3.4.1/lwjgl-jemalloc-3.4.1.jar", sha1: "16b663092854fc6adfe0a941e61cae2bb2e437b6", size: 47872u64 },
+        LwjglPin { rel: "org/lwjgl/lwjgl-openal/3.4.1/lwjgl-openal-3.4.1.jar", sha1: "8508bd60589de0539aa465b78fcf838efd07ae9a", size: 153919u64 },
+        LwjglPin { rel: "org/lwjgl/lwjgl-opengl/3.4.1/lwjgl-opengl-3.4.1.jar", sha1: "830412cab823c029cda6b9729f9d2ed36cf79959", size: 937660u64 },
+        LwjglPin { rel: "org/lwjgl/lwjgl-stb/3.4.1/lwjgl-stb-3.4.1.jar", sha1: "f077c3dafc31924fbe8acb0b913f08977ba27f8e", size: 142927u64 },
+        LwjglPin { rel: "org/lwjgl/lwjgl-tinyfd/3.4.1/lwjgl-tinyfd-3.4.1.jar", sha1: "562697d40dbd2ed0424bf24dcf65d51170f81adf", size: 15931u64 },
+    ]
+    let out: Vec<ArtifactDownload> = Vec.with_capacity<ArtifactDownload>(16u64)
+    push_lwjgl_pins(mut out, common, .Library)
+    push_lwjgl_pins(mut out, natives, .Native)
+    out
+}
+
+// --- Mojang `<version>.json` standalone install planner ---
+
+priv fn empty_dl_file() -> ParsedDownloadFile {
+    ParsedDownloadFile {
+        present: false,
+        path: "",
+        url: "",
+        sha1: "",
+        has_size: false,
+        size: 0u64,
+    }
+}
+
+priv fn parse_dl_file(c: std.json.Cursor) -> ParsedDownloadFile fails { ProvisionError } {
+    let k: std.json.Kind = p_kind(c)?
+    if !(k is .Object) {
+        fail .InvalidType
+    }
+    let out: ParsedDownloadFile = empty_dl_file()
+    out.present = true
+    let it: std.json.Cursor = c
+    loop {
+        let f_opt: Option<std.json.Field> = p_next_field(mut it)?
+        match f_opt {
+            .None => break,
+            .Some(f) => {
+                if f.key_eq("path") {
+                    out.path = p_str(f.value)?
+                } else if f.key_eq("url") {
+                    out.url = p_str(f.value)?
+                } else if f.key_eq("sha1") {
+                    out.sha1 = p_str(f.value)?
+                } else if f.key_eq("size") {
+                    out.size = p_u64(f.value)?
+                    out.has_size = true
+                }
+            },
+        }
+    }
+    out
+}
+
+priv fn parse_lib_downloads(
+    c: std.json.Cursor,
+    want_classifier: str,
+) -> ParsedLibDownloads fails { ProvisionError } {
+    let k: std.json.Kind = p_kind(c)?
+    if !(k is .Object) {
+        fail .InvalidType
+    }
+    let out: ParsedLibDownloads = ParsedLibDownloads {
+        artifact: empty_dl_file(),
+        classifier: empty_dl_file(),
+    }
+    let it: std.json.Cursor = c
+    loop {
+        let f_opt: Option<std.json.Field> = p_next_field(mut it)?
+        match f_opt {
+            .None => break,
+            .Some(f) => {
+                if f.key_eq("artifact") {
+                    out.artifact = parse_dl_file(f.value)?
+                } else if f.key_eq("classifiers") && want_classifier.len() > 0u64 {
+                    let ck: std.json.Kind = p_kind(f.value)?
+                    if !(ck is .Object) {
+                        fail .InvalidType
+                    }
+                    let cit: std.json.Cursor = f.value
+                    loop {
+                        let cf_opt: Option<std.json.Field> = p_next_field(mut cit)?
+                        match cf_opt {
+                            .None => break,
+                            .Some(cf) => {
+                                if cf.key_eq(want_classifier) {
+                                    out.classifier = parse_dl_file(cf.value)?
+                                }
+                            },
+                        }
+                    }
+                }
+            },
+        }
+    }
+    out
+}
+
+priv fn build_repo_url(base_url: str, maven_rel: str) -> str fails { ProvisionError } {
+    let base: [u8] = if base_url.len() > 0u64 { base_url } else { MOJANG_LIBRARIES_BASE_URL }
+    let bn: u64 = base.len()
+    let need_slash: bool = bn > 0u64 && base[bn - 1u64] != '/'
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bn + 1u64 + maven_rel.len())
+    out.push_bytes(base)
+    if need_slash {
+        out.push_byte('/')
+    }
+    out.push_str(maven_rel)
+    let url: str = std.text.from_utf8_lossy(out.view_of())
+    if !is_allowed_download_url(url) {
+        fail .DisallowedUrl
+    }
+    url
+}
+
+priv fn artifacts_contains_rel(xs: [ArtifactDownload], rel_path: str) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if bytes_eq(xs[i].rel_path, rel_path) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn push_unique_artifact(mut xs: Vec<ArtifactDownload>, move item: ArtifactDownload) {
+    if !artifacts_contains_rel(xs.view_of(), item.rel_path) {
+        xs.push(move item)
+    }
+}
+
+priv fn build_lib_artifact(
+    maven_rel: str,
+    dl: ParsedDownloadFile,
+    lib_base_url: str,
+    kind: ArtifactKind,
+) -> ArtifactDownload fails { ProvisionError } {
+    validate_prov_rel_path(maven_rel)?
+    let url: str = if dl.present && dl.url.len() > 0u64 {
+        if !is_allowed_download_url(dl.url) {
+            fail .DisallowedUrl
+        }
+        dl.url.clone()
+    } else {
+        build_repo_url(lib_base_url, maven_rel)?
+    }
+    let sha1_norm: str = if dl.present && dl.sha1.len() > 0u64 {
+        normalize_sha1_hex(dl.sha1)?
+    } else {
+        ""
+    }
+    let size: u64 = if dl.present && dl.has_size { dl.size } else { 0u64 }
+    ArtifactDownload {
+        rel_path: prefixed_arg(MC_LIBS_PREFIX, maven_rel),
+        url: move url,
+        sha1_hex: move sha1_norm,
+        size: size,
+        kind: kind,
+    }
+}
+
+priv fn parse_version_libraries(
+    c: std.json.Cursor,
+    ctx: RuleContext,
+    mut out: Vec<ArtifactDownload>,
+) fails { ProvisionError } {
+    let k: std.json.Kind = p_kind(c)?
+    if !(k is .Array) {
+        fail .InvalidType
+    }
+    let it: std.json.Cursor = c
+    let count: u64 = 0u64
+    loop {
+        let e_opt: Option<std.json.Cursor> = p_next_elem(mut it)?
+        match e_opt {
+            .None => break,
+            .Some(lc) => {
+                count += 1u64
+                if count > MAX_LIBRARIES {
+                    fail .InvalidJson
+                }
+                let lk: std.json.Kind = p_kind(lc)?
+                if !(lk is .Object) {
+                    fail .InvalidType
+                }
+
+                // Pass 1: read metadata, evaluate full Mojang rules, and resolve natives classifier.
+                let name: str = ""
+                let lib_base_url: str = ""
+                let allowed: bool = true
+                let has_natives: bool = false
+                let nat_cls: str = ""
+                let has_downloads: bool = false
+                let fit1: std.json.Cursor = lc
+                loop {
+                    let f_opt: Option<std.json.Field> = p_next_field(mut fit1)?
+                    match f_opt {
+                        .None => break,
+                        .Some(f) => {
+                            if f.key_eq("name") {
+                                name = p_str(f.value)?
+                            } else if f.key_eq("url") {
+                                lib_base_url = p_str(f.value)?
+                            } else if f.key_eq("rules") {
+                                allowed = eval_rules_cursor(f.value, ctx, false)?
+                            } else if f.key_eq("natives") {
+                                has_natives = true
+                                nat_cls = try {
+                                    parse_natives_classifier(f.value, ctx.os, ctx.arch)?
+                                } catch {
+                                    e => fail map_launcher_err(e),
+                                }
+                            } else if f.key_eq("downloads") {
+                                has_downloads = true
+                            }
+                        },
+                    }
+                }
+
+                if !allowed {
+                    continue
+                }
+
+                // Always validate the Maven coordinate on allowed entries even when downloads.path is set.
+                let derived_base: str = if name.len() > 0u64 {
+                    let d: str = maven_to_rel_path(name)
+                    if d.len() == 0u64 {
+                        fail .InvalidCoordinate
+                    }
+                    validate_prov_rel_path(d)?
+                    move d
+                } else {
+                    ""
+                }
+
+                // Pass 2: parse downloads after `nat_cls` is known regardless of key order.
+                let dl: ParsedLibDownloads = ParsedLibDownloads {
+                    artifact: empty_dl_file(),
+                    classifier: empty_dl_file(),
+                }
+                if has_downloads {
+                    let fit2: std.json.Cursor = lc
+                    loop {
+                        let f_opt: Option<std.json.Field> = p_next_field(mut fit2)?
+                        match f_opt {
+                            .None => break,
+                            .Some(f) => {
+                                if f.key_eq("downloads") {
+                                    dl = parse_lib_downloads(f.value, nat_cls)?
+                                }
+                            },
+                        }
+                    }
+                }
+
+                let is_classifier_only: bool = has_natives && !dl.artifact.present
+                let maven_rel: str = if dl.artifact.present && dl.artifact.path.len() > 0u64 {
+                    validate_prov_rel_path(dl.artifact.path)?
+                    dl.artifact.path.clone()
+                } else if !is_classifier_only && derived_base.len() > 0u64 {
+                    derived_base.clone()
+                } else {
+                    ""
+                }
+
+                if maven_rel.len() > 0u64 {
+                    let cm_rel: NativeMatch = classify_native_bytes(maven_rel, ctx.os, ctx.arch)
+                    let cm_name: NativeMatch = if name.len() > 0u64 {
+                        classify_native_bytes(name, ctx.os, ctx.arch)
+                    } else {
+                        .None
+                    }
+                    let is_wrong: bool = (cm_rel is .WrongTarget) || (cm_name is .WrongTarget)
+                    let is_match: bool = !is_wrong && ((cm_rel is .MatchTarget) || (cm_name is .MatchTarget))
+                    if !is_wrong {
+                        let kind: ArtifactKind = if is_match { .Native } else { .Library }
+                        let item: ArtifactDownload = build_lib_artifact(maven_rel, dl.artifact, lib_base_url, kind)?
+                        push_unique_artifact(mut out, move item)
+                    }
+                }
+
+                if nat_cls.len() > 0u64 {
+                    let cls_rel: str = if dl.classifier.present && dl.classifier.path.len() > 0u64 {
+                        validate_prov_rel_path(dl.classifier.path)?
+                        dl.classifier.path.clone()
+                    } else if name.len() > 0u64 && (dl.classifier.present || !has_downloads) {
+                        let coord_cls: str = append_classifier_to_coord(name, nat_cls)
+                        let derived_cls: str = maven_to_rel_path(coord_cls)
+                        if derived_cls.len() == 0u64 {
+                            fail .InvalidCoordinate
+                        }
+                        validate_prov_rel_path(derived_cls)?
+                        move derived_cls
+                    } else {
+                        ""
+                    }
+                    if cls_rel.len() > 0u64 {
+                        let cm_cls: NativeMatch = classify_native_bytes(cls_rel, ctx.os, ctx.arch)
+                        if !(cm_cls is .WrongTarget) {
+                            let item: ArtifactDownload = build_lib_artifact(cls_rel, dl.classifier, lib_base_url, .Native)?
+                            push_unique_artifact(mut out, move item)
+                        }
+                    }
+                }
+            },
+        }
+    }
+}
+
+priv fn infer_lwjgl_from_artifacts(artifacts: [ArtifactDownload]) -> str {
+    let lwjgl3_prefix: [u8] = "org/lwjgl/lwjgl/"
+    let lwjgl2_prefix: [u8] = "org/lwjgl/lwjgl/lwjgl/"
+    let pn: u64 = MC_LIBS_PREFIX.len()
+    let lwjgl2_fallback: str = ""
+    let i: u64 = 0u64
+    while i < artifacts.len() {
+        let raw: [u8] = artifacts[i].rel_path
+        if raw.len() > pn && starts_with_bytes(raw, MC_LIBS_PREFIX) {
+            let sub: [u8] = raw[pn..raw.len()]
+            match extract_version_after_prefix(sub, lwjgl3_prefix) {
+                .Some(v) => return v,
+                .None => {},
+            }
+            if lwjgl2_fallback.len() == 0u64 {
+                match extract_version_after_prefix(sub, lwjgl2_prefix) {
+                    .Some(v) => lwjgl2_fallback = move v,
+                    .None => {},
+                }
+            }
+        }
+        i += 1u64
+    }
+    lwjgl2_fallback
+}
+
+priv fn strip_lwjgl_artifacts(mut xs: Vec<ArtifactDownload>) {
+    let kept: Vec<ArtifactDownload> = Vec.with_capacity<ArtifactDownload>(xs.len())
+    let pn: u64 = MC_LWJGL_PREFIX.len()
+    let i: u64 = 0u64
+    while i < xs.len() {
+        let raw: [u8] = xs[i].rel_path
+        let is_lwjgl: bool = raw.len() > pn && http.eq_ascii_ci(raw[0u64..pn], MC_LWJGL_PREFIX)
+        if !is_lwjgl {
+            kept.push(clone_artifact(xs[i]))
+        }
+        i += 1u64
+    }
+    xs = move kept
+}
+
+/// Parses a Mojang `<version>.json` document and builds a pure, deterministic standalone
+/// `InstallPlan` for the platform and feature flags in `ctx`.
+///
+/// Extracts `downloads.client`, `assetIndex`, `javaVersion.majorVersion`, and filtered
+/// `libraries` (evaluating `os.name`, `os.arch`, `os.version`, `features`, and native
+/// classifier architecture tags). Rejects non-HTTPS or non-allowlisted download URLs,
+/// malformed SHA-1 digests, and unsafe paths or Maven coordinates. Automatically replaces
+/// LWJGL `3.x < 3.4.1` entries (such as `1.21.1`'s `3.3.3`) with official LWJGL `3.4.1`
+/// entries on Java 25 (`BLK-008`).
+pub fn plan_standalone_install(
+    version_json: str,
+    ctx: RuleContext,
+) -> InstallPlan fails { ProvisionError } {
+    let root: std.json.Cursor = p_validate_root_object(version_json)?
+    let mc_version: str = ""
+    let fallback_version: str = ""
+    let main_class: str = ""
+    let manifest_java_major: u32 = 0u32
+    let requires_lwjgl: str = ""
+    let client_dl: ParsedDownloadFile = empty_dl_file()
+    let has_asset_index: bool = false
+    let asset_index_id: str = ""
+    let asset_index_dl: ParsedDownloadFile = empty_dl_file()
+    let has_libraries: bool = false
+    let lib_artifacts: Vec<ArtifactDownload> = Vec.new<ArtifactDownload>()
+
+    let it: std.json.Cursor = root
+    loop {
+        let f_opt: Option<std.json.Field> = p_next_field(mut it)?
+        match f_opt {
+            .None => break,
+            .Some(f) => {
+                if f.key_eq("id") {
+                    mc_version = p_str(f.value)?
+                } else if f.key_eq("version") {
+                    fallback_version = p_str(f.value)?
+                } else if f.key_eq("mainClass") {
+                    main_class = p_str(f.value)?
+                } else if f.key_eq("javaVersion") {
+                    let jk: std.json.Kind = p_kind(f.value)?
+                    if !(jk is .Object) {
+                        fail .InvalidType
+                    }
+                    let jit: std.json.Cursor = f.value
+                    loop {
+                        let jf_opt: Option<std.json.Field> = p_next_field(mut jit)?
+                        match jf_opt {
+                            .None => break,
+                            .Some(jf) => {
+                                if jf.key_eq("majorVersion") {
+                                    manifest_java_major = p_u32(jf.value)?
+                                }
+                            },
+                        }
+                    }
+                } else if f.key_eq("downloads") {
+                    let dk: std.json.Kind = p_kind(f.value)?
+                    if !(dk is .Object) {
+                        fail .InvalidType
+                    }
+                    let dit: std.json.Cursor = f.value
+                    loop {
+                        let df_opt: Option<std.json.Field> = p_next_field(mut dit)?
+                        match df_opt {
+                            .None => break,
+                            .Some(df) => {
+                                if df.key_eq("client") {
+                                    client_dl = parse_dl_file(df.value)?
+                                }
+                            },
+                        }
+                    }
+                } else if f.key_eq("assetIndex") {
+                    let ak: std.json.Kind = p_kind(f.value)?
+                    if !(ak is .Object) {
+                        fail .InvalidType
+                    }
+                    has_asset_index = true
+                    asset_index_id = ""
+                    asset_index_dl = empty_dl_file()
+                    asset_index_dl.present = true
+                    let ait: std.json.Cursor = f.value
+                    loop {
+                        let af_opt: Option<std.json.Field> = p_next_field(mut ait)?
+                        match af_opt {
+                            .None => break,
+                            .Some(af) => {
+                                if af.key_eq("id") {
+                                    asset_index_id = p_str(af.value)?
+                                } else if af.key_eq("url") {
+                                    asset_index_dl.url = p_str(af.value)?
+                                } else if af.key_eq("sha1") {
+                                    asset_index_dl.sha1 = p_str(af.value)?
+                                } else if af.key_eq("size") {
+                                    asset_index_dl.size = p_u64(af.value)?
+                                    asset_index_dl.has_size = true
+                                }
+                            },
+                        }
+                    }
+                } else if f.key_eq("libraries") {
+                    has_libraries = true
+                    lib_artifacts = Vec.new<ArtifactDownload>()
+                    parse_version_libraries(f.value, ctx, mut lib_artifacts)?
+                } else if f.key_eq("requires") {
+                    requires_lwjgl = try {
+                        parse_requires_lwjgl(f.value)?
+                    } catch {
+                        e => fail map_launcher_err(e),
+                    }
+                }
+            },
+        }
+    }
+
+    if mc_version.len() == 0u64 {
+        mc_version = move fallback_version
+    }
+    if mc_version.len() == 0u64 || main_class.len() == 0u64 || !client_dl.present || !has_asset_index || asset_index_id.len() == 0u64 || !has_libraries {
+        fail .MissingField
+    }
+    if !is_safe_maven_part(mc_version) || !is_safe_main_class(main_class) || !is_safe_maven_part(asset_index_id) {
+        fail .InvalidCoordinate
+    }
+    if client_dl.url.len() == 0u64 || client_dl.sha1.len() == 0u64 || !client_dl.has_size {
+        fail .MissingField
+    }
+    if !is_allowed_download_url(client_dl.url) {
+        fail .DisallowedUrl
+    }
+    let client_sha1: str = normalize_sha1_hex(client_dl.sha1)?
+
+    if asset_index_dl.url.len() == 0u64 || asset_index_dl.sha1.len() == 0u64 || !asset_index_dl.has_size {
+        fail .MissingField
+    }
+    if !is_allowed_download_url(asset_index_dl.url) {
+        fail .DisallowedUrl
+    }
+    let asset_sha1: str = normalize_sha1_hex(asset_index_dl.sha1)?
+
+    let client_rel_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(17u64 + mc_version.len() * 2u64)
+    client_rel_b.push_str("mc/versions/")
+    client_rel_b.push_str(mc_version)
+    client_rel_b.push_byte('/')
+    client_rel_b.push_str(mc_version)
+    client_rel_b.push_str(".jar")
+    let client_rel: str = std.text.from_utf8_lossy(client_rel_b.view_of())
+
+    let asset_rel_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(23u64 + asset_index_id.len())
+    asset_rel_b.push_str("mc/assets/indexes/")
+    asset_rel_b.push_str(asset_index_id)
+    asset_rel_b.push_str(".json")
+    let asset_rel: str = std.text.from_utf8_lossy(asset_rel_b.view_of())
+
+    let jdk: JdkSpec = select_jdk_spec(mc_version, manifest_java_major, ctx.os, ctx.arch)
+    let lwjgl_version: str = if requires_lwjgl.len() > 0u64 {
+        move requires_lwjgl
+    } else {
+        infer_lwjgl_from_artifacts(lib_artifacts.view_of())
+    }
+    if needs_lwjgl_3_4_1_for_java(mc_version, lwjgl_version, jdk.major_version) {
+        let overrides: Vec<ArtifactDownload> = lwjgl_3_4_1_override_artifacts(ctx.os, ctx.arch)?
+        strip_lwjgl_artifacts(mut lib_artifacts)
+        let oi: u64 = 0u64
+        while oi < overrides.len() {
+            push_unique_artifact(mut lib_artifacts, clone_artifact(overrides[oi]))
+            oi += 1u64
+        }
+        lwjgl_version = LWJGL_JAVA25_VERSION
+    }
+
+    let artifacts: Vec<ArtifactDownload> = Vec.with_capacity<ArtifactDownload>(2u64 + lib_artifacts.len())
+    push_unique_artifact(mut artifacts, ArtifactDownload {
+        rel_path: move client_rel,
+        url: move client_dl.url,
+        sha1_hex: move client_sha1,
+        size: client_dl.size,
+        kind: .Client,
+    })
+    push_unique_artifact(mut artifacts, ArtifactDownload {
+        rel_path: move asset_rel,
+        url: move asset_index_dl.url,
+        sha1_hex: move asset_sha1,
+        size: asset_index_dl.size,
+        kind: .AssetIndex,
+    })
+    let li: u64 = 0u64
+    while li < lib_artifacts.len() {
+        push_unique_artifact(mut artifacts, clone_artifact(lib_artifacts[li]))
+        li += 1u64
+    }
+
+    let total_bytes: u64 = 0u64
+    let ai: u64 = 0u64
+    while ai < artifacts.len() {
+        total_bytes = checked_add_u64(total_bytes, artifacts[ai].size)?
+        ai += 1u64
+    }
+    let missing_count: u32 = artifacts.len().to_u32()
+
+    InstallPlan {
+        mc_version: move mc_version,
+        main_class: move main_class,
+        asset_index_id: move asset_index_id,
+        manifest_java_major: manifest_java_major,
+        lwjgl_version: move lwjgl_version,
+        artifacts: move artifacts,
+        jdk: move jdk,
+        total_bytes: total_bytes,
+        missing_count: missing_count,
+    }
+}
+
+/// Filters `plan` against an existing local cache by invoking `existing_sha1_checker`
+/// with each artifact's `rel_path`.
+///
+/// Any artifact with a non-empty expected `sha1_hex` whose cached SHA-1 matches (case-
+/// insensitive 40-character hex) is skipped. Missing files (`.None`), corrupted digests,
+/// and coordinate-only artifacts lacking an expected SHA-1 remain queued. Returns a new
+/// `InstallPlan` with updated `artifacts`, `total_bytes`, and `missing_count`.
+pub fn diff_missing_artifacts(
+    plan: InstallPlan,
+    existing_sha1_checker: |str| -> Option<str>,
+) -> InstallPlan {
+    let missing: Vec<ArtifactDownload> = Vec.new<ArtifactDownload>()
+    let total_bytes: u64 = 0u64
+    let i: u64 = 0u64
+    while i < plan.artifacts.len() {
+        let item: ArtifactDownload = clone_artifact(plan.artifacts[i])
+        let keep: bool = if item.sha1_hex.len() != SHA1_HEX_LEN {
+            true
+        } else {
+            match existing_sha1_checker(item.rel_path) {
+                .None => true,
+                .Some(actual) => !sha1_hex_eq(actual, item.sha1_hex),
+            }
+        }
+        if keep {
+            total_bytes = std.u64.saturating_add(total_bytes, item.size)
+            missing.push(move item)
+        }
+        i += 1u64
+    }
+    let missing_count: u32 = missing.len().to_u32()
+    InstallPlan {
+        mc_version: plan.mc_version.clone(),
+        main_class: plan.main_class.clone(),
+        asset_index_id: plan.asset_index_id.clone(),
+        manifest_java_major: plan.manifest_java_major,
+        lwjgl_version: plan.lwjgl_version.clone(),
+        artifacts: move missing,
+        jdk: clone_jdk_spec(plan.jdk),
+        total_bytes: total_bytes,
+        missing_count: missing_count,
+    }
+}

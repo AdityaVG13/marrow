@@ -153,6 +153,9 @@ priv const SPARK_H: f32 = 28.0f32
 priv const DEFAULT_HUD_W: f32 = 640.0f32
 priv const DEFAULT_HUD_H: f32 = 360.0f32
 
+/// Capacity of the rolling frame-time sparkline ring buffer in `ShowcaseState`.
+pub const SPARK_CAPACITY: u32 = 20u32
+
 /// Mutable UI state owned by the `showcase` example mod.
 pub struct ShowcaseState {
     /// Whether the showcase overlay and panels are currently visible.
@@ -179,6 +182,16 @@ pub struct ShowcaseState {
     pub scroll: f32
     /// Live filter text entered into the right-side studio inspector search field.
     pub search: str
+    /// `true` once live mod telemetry has been populated via `sync_host_telemetry` or `set_telemetry`.
+    pub telemetry_live: bool
+    /// Live mod rows displayed by `Marrow Inspector` when `telemetry_live` is `true`.
+    pub live_mods: Vec<kit_studio.ModRowData>
+    /// Rolling ring buffer of measured frame durations in milliseconds (`0.0` when unset).
+    pub frame_samples_ms: [f32; 20]
+    /// Next write index into `frame_samples_ms` modulo `SPARK_CAPACITY`.
+    pub frame_sample_head: u32
+    /// Number of valid recorded samples stored in `frame_samples_ms` (`0..=SPARK_CAPACITY`).
+    pub frame_sample_count: u32
 }
 
 /// Returns the default 6-face side I/O configuration showcasing all five mode badges.
@@ -193,7 +206,8 @@ pub fn default_io_modes() -> [u8; 6] {
     ]
 }
 
-/// Creates a fresh `ShowcaseState` pre-populated with realistic Ember Forge telemetry.
+/// Creates a fresh `ShowcaseState` with sample Ember Forge widget values and empty,
+/// unmeasured inspector telemetry (`telemetry_live == false`, zero fabricated timings).
 pub fn ShowcaseState.new() -> ShowcaseState {
     ShowcaseState {
         open: true
@@ -208,7 +222,106 @@ pub fn ShowcaseState.new() -> ShowcaseState {
         tab: TAB_SMELT
         scroll: 0.0f32
         search: ""
+        telemetry_live: false
+        live_mods: Vec.new<kit_studio.ModRowData>()
+        frame_samples_ms: [0.0f32; 20]
+        frame_sample_head: 0u32
+        frame_sample_count: 0u32
     }
+}
+
+priv fn compact_caps_label(mask: u64) -> str {
+    if mask == 0u64 {
+        "pure"
+    } else if manifest.has_host_caps(mask) {
+        "host"
+    } else if (mask & manifest.CAP_RENDER) != 0u64 {
+        "gpu"
+    } else if (mask & manifest.CAP_NET) != 0u64 {
+        "net"
+    } else if (mask & manifest.CAP_WORLD_WRITE) != 0u64 || (mask & manifest.CAP_WORLD_READ) != 0u64 {
+        "world"
+    } else if (mask & manifest.CAP_MACHINE) != 0u64 {
+        "mach"
+    } else if (mask & manifest.CAP_GEN) != 0u64 {
+        "gen"
+    } else if (mask & manifest.CAP_HUD) != 0u64 {
+        "hud"
+    } else if (mask & manifest.CAP_INPUT) != 0u64 {
+        "input"
+    } else if (mask & manifest.CAP_ASSETS) != 0u64 {
+        "asset"
+    } else {
+        "host"
+    }
+}
+
+/// Appends one measured frame duration in milliseconds to the inspector sparkline ring.
+/// Ignores non-positive or non-finite values.
+pub fn record_frame_sample(mut st: ShowcaseState, ms: f32) {
+    if !(ms > 0.0f32) || !std.f32.is_finite(ms) {
+        return
+    }
+    let head: u32 = st.frame_sample_head % SPARK_CAPACITY
+    st.frame_samples_ms[head.to_u64()] = ms
+    st.frame_sample_head = (head + 1u32) % SPARK_CAPACITY
+    if st.frame_sample_count < SPARK_CAPACITY {
+        st.frame_sample_count += 1u32
+    }
+}
+
+/// Replaces `st`'s inspector telemetry with caller-supplied `mods` and measured frame
+/// durations in milliseconds (keeping the latest `SPARK_CAPACITY` valid samples).
+pub fn set_telemetry(mut st: ShowcaseState, move mods: Vec<kit_studio.ModRowData>, samples_ms: [f32]) {
+    st.live_mods = move mods
+    st.frame_samples_ms = [0.0f32; 20]
+    st.frame_sample_head = 0u32
+    st.frame_sample_count = 0u32
+    let i: u64 = 0u64
+    while i < samples_ms.len() {
+        record_frame_sample(mut st, samples_ms[i])
+        i += 1u64
+    }
+    st.telemetry_live = true
+}
+
+/// Clears live inspector telemetry, restoring the honest unmeasured `static` / `0 µs` display.
+pub fn clear_telemetry(mut st: ShowcaseState) {
+    st.live_mods.clear()
+    st.frame_samples_ms = [0.0f32; 20]
+    st.frame_sample_head = 0u32
+    st.frame_sample_count = 0u32
+    st.telemetry_live = false
+}
+
+/// Samples live loaded mod metadata from `marrow.Host` (`mod_count`, `mod_info`, `mod_id`)
+/// and records the current `Host.dt()` frame duration into `st`.
+pub fn sync_host_telemetry(mut st: ShowcaseState) needs { marrow.Host } {
+    st.live_mods.clear()
+    let count: u32 = marrow.Host.mod_count()
+    let slot: u32 = 0u32
+    while slot < count {
+        let info: marrow.ModInfo = marrow.Host.mod_info(slot)
+        let raw_id: str = marrow.Host.mod_id(slot)
+        let id: str = if raw_id.len() > 0u64 { raw_id } else { "slot_${slot}" }
+        let name: str = id.clone()
+        st.live_mods.push(kit_studio.ModRowData {
+            slot: info.slot
+            id: move id
+            name: move name
+            caps_label: compact_caps_label(info.caps_mask)
+            has_host_caps: manifest.has_host_caps(info.caps_mask)
+            enabled: info.enabled
+            traps: info.traps
+            last_us: info.last_us
+        })
+        slot += 1u32
+    }
+    let dt: f32 = marrow.Host.dt()
+    if dt > 0.0f32 && std.f32.is_finite(dt) {
+        record_frame_sample(mut st, dt * 1000.0f32)
+    }
+    st.telemetry_live = true
 }
 
 /// Advances the vanilla container theme mode cyclically (`Light -> Dark -> HighContrast -> Light`).
@@ -861,7 +974,9 @@ priv fn render_sample_inventory(mut ctx: ui.UiContext, vth: kit_vanilla.VanillaT
     }
 }
 
-priv fn sample_studio_mods() -> Vec<kit_studio.ModRowData> {
+// Static preview catalog used only when no live telemetry has been supplied yet.
+// Every timing is strictly `0` (never fabricated numbers).
+priv fn static_studio_mods() -> Vec<kit_studio.ModRowData> {
     let rows: Vec<kit_studio.ModRowData> = Vec.with_capacity<kit_studio.ModRowData>(5u64)
     rows.push(kit_studio.ModRowData {
         slot: 0u32
@@ -871,7 +986,7 @@ priv fn sample_studio_mods() -> Vec<kit_studio.ModRowData> {
         has_host_caps: false
         enabled: true
         traps: 0u32
-        last_us: 14u32
+        last_us: 0u32
     })
     rows.push(kit_studio.ModRowData {
         slot: 1u32
@@ -881,7 +996,7 @@ priv fn sample_studio_mods() -> Vec<kit_studio.ModRowData> {
         has_host_caps: false
         enabled: true
         traps: 0u32
-        last_us: 28u32
+        last_us: 0u32
     })
     rows.push(kit_studio.ModRowData {
         slot: 2u32
@@ -891,7 +1006,7 @@ priv fn sample_studio_mods() -> Vec<kit_studio.ModRowData> {
         has_host_caps: false
         enabled: true
         traps: 0u32
-        last_us: 142u32
+        last_us: 0u32
     })
     rows.push(kit_studio.ModRowData {
         slot: 3u32
@@ -901,7 +1016,7 @@ priv fn sample_studio_mods() -> Vec<kit_studio.ModRowData> {
         has_host_caps: false
         enabled: true
         traps: 0u32
-        last_us: 9u32
+        last_us: 0u32
     })
     rows.push(kit_studio.ModRowData {
         slot: 4u32
@@ -911,9 +1026,46 @@ priv fn sample_studio_mods() -> Vec<kit_studio.ModRowData> {
         has_host_caps: true
         enabled: true
         traps: 0u32
-        last_us: 19u32
+        last_us: 0u32
     })
     rows
+}
+
+priv fn format_total_us(total_us: u64) -> str {
+    if total_us < 1000u64 {
+        return "${total_us}µs"
+    }
+    let hundredths: u64 = if total_us >= std.u64.MAX - 5u64 {
+        total_us / 10u64
+    } else {
+        (total_us + 5u64) / 10u64
+    }
+    let whole: u64 = hundredths / 100u64
+    let frac: u64 = hundredths % 100u64
+    if frac < 10u64 {
+        "${whole}.0${frac}ms"
+    } else {
+        "${whole}.${frac}ms"
+    }
+}
+
+priv fn collect_frame_samples(st: ShowcaseState, mut out: [f32]) -> u64 {
+    let cap: u64 = SPARK_CAPACITY.to_u64()
+    let raw_n: u64 = st.frame_sample_count.to_u64()
+    let n: u64 = if raw_n <= cap { raw_n } else { cap }
+    let head: u64 = (st.frame_sample_head % SPARK_CAPACITY).to_u64()
+    let start: u64 = (head + cap - n) % cap
+    let written: u64 = 0u64
+    let k: u64 = 0u64
+    while k < n {
+        let v: f32 = st.frame_samples_ms[(start + k) % cap]
+        if v > 0.0f32 && std.f32.is_finite(v) && written < out.len() {
+            out[written] = v
+            written += 1u64
+        }
+        k += 1u64
+    }
+    written
 }
 
 priv fn render_studio_inspector(
@@ -938,15 +1090,42 @@ priv fn render_studio_inspector(
     let y: f32 = inner.y
     let bottom: f32 = inner.y + inner.h - (INSPECTOR_BOTTOM_PAD - INSPECTOR_PAD)
 
-    // Compact status pills row reflecting sandbox isolation and active vanilla theme.
+    let total_us: u64 = 0u64
+    let total_traps: u64 = 0u64
+    let host_caps: u64 = 0u64
+    if st.telemetry_live {
+        let mi: u64 = 0u64
+        while mi < st.live_mods.len() {
+            total_us += st.live_mods[mi].last_us.to_u64()
+            total_traps += st.live_mods[mi].traps.to_u64()
+            if st.live_mods[mi].has_host_caps {
+                host_caps += 1u64
+            }
+            mi += 1u64
+        }
+    }
+
+    // Compact status pills row reflecting live telemetry (or honest `static` when unmeasured).
     let px: f32 = inner.x
-    px += kit_studio.status_pill(mut ctx, sth, "studio.pill.pure", "pure", sth.tokens.success, px, y) + 4.0f32
-    px += kit_studio.status_pill(mut ctx, sth, "studio.pill.traps", "0 traps", sth.tokens.text_secondary, px, y) + 4.0f32
+    let caps_lbl: str = if st.telemetry_live && host_caps > 0u64 { "${host_caps} host" } else { "pure" }
+    let caps_col: u32 = if st.telemetry_live && host_caps > 0u64 { sth.tokens.warning } else { sth.tokens.success }
+    px += kit_studio.status_pill(mut ctx, sth, "studio.pill.pure", caps_lbl, caps_col, px, y) + 4.0f32
+    let traps_lbl: str = "${total_traps} traps"
+    let traps_col: u32 = if total_traps > 0u64 { sth.tokens.danger } else { sth.tokens.text_secondary }
+    px += kit_studio.status_pill(mut ctx, sth, "studio.pill.traps", traps_lbl, traps_col, px, y) + 4.0f32
     let mode_lbl: str = theme_mode_label(st.mode)
     px += kit_studio.status_pill(mut ctx, sth, "studio.pill.mode", mode_lbl, sth.tokens.accent, px, y) + 4.0f32
-    let ms_pill_w: f32 = kit_vanilla.snap_px(ui.measure_text("0.21ms", 1.0f32)) + 8.0f32
+    let ms_lbl: str = if st.telemetry_live { format_total_us(total_us) } else { "static" }
+    let ms_col: u32 = if !st.telemetry_live {
+        sth.tokens.text_muted
+    } else if total_us > 0u64 {
+        sth.tokens.warning
+    } else {
+        sth.tokens.text_secondary
+    }
+    let ms_pill_w: f32 = kit_vanilla.snap_px(ui.measure_text(ms_lbl, 1.0f32)) + 8.0f32
     if px + ms_pill_w <= inner.x + inner.w {
-        let _: f32 = kit_studio.status_pill(mut ctx, sth, "studio.pill.ms", "0.21ms", sth.tokens.warning, px, y)
+        let _: f32 = kit_studio.status_pill(mut ctx, sth, "studio.pill.ms", ms_lbl, ms_col, px, y)
     }
     y += kit_studio.PILL_HEIGHT + 5.0f32
 
@@ -960,7 +1139,13 @@ priv fn render_studio_inspector(
     st.search = kit_studio.search_field(mut ctx, sth, "studio.search", st.search, "Filter mods...", search_r)
     y += INSPECTOR_SEARCH_H + 5.0f32
 
-    let mods: Vec<kit_studio.ModRowData> = sample_studio_mods()
+    let static_mods: Vec<kit_studio.ModRowData> = if st.telemetry_live {
+        Vec.new<kit_studio.ModRowData>()
+    } else {
+        static_studio_mods()
+    }
+    let row_count: u64 = if st.telemetry_live { st.live_mods.len() } else { static_mods.len() }
+    let vis_rows: u64 = if row_count > 0u64 { row_count } else { 1u64 }
     let footer_h: f32 = kit_studio.KEYCAP_HEIGHT
     let spark_block_h: f32 = 6.0f32 + 12.0f32 + SPARK_H + 6.0f32
     let rem_h: f32 = max_f32(0.0f32, bottom - y)
@@ -973,19 +1158,16 @@ priv fn render_studio_inspector(
     } else {
         rem_h
     }
-    let full_list_h: f32 = mods.len().to_f32() * kit_studio.MOD_ROW_HEIGHT + 4.0f32
+    let full_list_h: f32 = vis_rows.to_f32() * kit_studio.MOD_ROW_HEIGHT + 4.0f32
     let list_h: f32 = snap_floor(min_f32(full_list_h, list_budget))
 
     if list_h >= 8.0f32 {
         let list_r: layout.Rect = layout.rect(inner.x, y, inner.w, list_h)
-        let _act: kit_studio.ModListAction = kit_studio.mod_list_view(
-            mut ctx,
-            sth,
-            "studio.mods",
-            mods.view_of(),
-            st.search,
-            list_r,
-        )
+        let _act: kit_studio.ModListAction = if st.telemetry_live {
+            kit_studio.mod_list_view(mut ctx, sth, "studio.mods", st.live_mods.view_of(), st.search, list_r)
+        } else {
+            kit_studio.mod_list_view(mut ctx, sth, "studio.mods", static_mods.view_of(), st.search, list_r)
+        }
         y += list_h + 5.0f32
     }
 
@@ -995,14 +1177,19 @@ priv fn render_studio_inspector(
         kit_studio.section_header(mut ctx, sth, "Frame time (ms)", inner.x, y)
         y += 12.0f32
 
-        let samples: [f32; 20] = [
-            0.16f32, 0.18f32, 0.17f32, 0.21f32, 0.19f32,
-            0.22f32, 0.20f32, 0.18f32, 0.24f32, 0.27f32,
-            0.23f32, 0.19f32, 0.21f32, 0.25f32, 0.29f32,
-            0.24f32, 0.20f32, 0.22f32, 0.19f32, 0.21f32,
-        ]
+        let samples: [f32; 20] = [0.0f32; 20]
+        let sample_n: u64 = collect_frame_samples(st, mut samples)
         let spark_r: layout.Rect = layout.rect(inner.x, y, inner.w, SPARK_H)
-        kit_studio.sparkline_bars(mut ctx, sth, "studio.spark", samples, 0.40f32, spark_r, sth.tokens.accent)
+        kit_studio.sparkline_bars(mut ctx, sth, "studio.spark", samples[0u64..sample_n], 0.0f32, spark_r, sth.tokens.accent)
+        if sample_n == 0u64 {
+            let empty_lbl: str = "static"
+            let tw: f32 = ui.measure_text(empty_lbl, 1.0f32)
+            if spark_r.w >= tw + 8.0f32 && spark_r.h >= ui.FONT_CAP_H + 6.0f32 {
+                let tx: f32 = snap_floor(spark_r.x + (spark_r.w - tw) * 0.5f32)
+                let ty: f32 = snap_floor(spark_r.y + (spark_r.h - ui.FONT_CAP_H) * 0.5f32)
+                ui.draw_text_shadow(mut ctx, empty_lbl, tx, ty, 1.0f32, sth.tokens.text_muted)
+            }
+        }
         y += SPARK_H + 6.0f32
     }
 
@@ -1155,6 +1342,17 @@ pub fn render_showcase_ui(
     ui.pop_clip(mut ctx)
 }
 
+/// Samples live telemetry from `marrow.Host` and renders the showcase onto `ctx`.
+pub fn render_showcase_ui_with_host(
+    mut st: ShowcaseState,
+    mut ctx: ui.UiContext,
+    screen_w: f32,
+    screen_h: f32,
+) needs { marrow.Host } {
+    sync_host_telemetry(mut st)
+    render_showcase_ui(mut st, mut ctx, screen_w, screen_h)
+}
+
 /// Convenience `.Hud2d` direct-context adapter that draws onto `ctx` using its viewport.
 pub fn on_hud_ui(mut st: ShowcaseState, mut ctx: ui.UiContext) {
     render_showcase_ui(mut st, mut ctx, ctx.width.to_f32(), ctx.height.to_f32())
@@ -1209,10 +1407,11 @@ pub fn on_hud(mut st: ShowcaseState) needs { marrow.Ui } {
             st.search,
             marrow.rect(drawer_r.x + INSPECTOR_PAD, drawer_r.y + 63.0f32, drawer_r.w - INSPECTOR_PAD * 2.0f32, INSPECTOR_SEARCH_H),
         )
-        let samples: [f32; 4] = [0.18f32, 0.24f32, 0.20f32, 0.21f32]
+        let samples: [f32; 20] = [0.0f32; 20]
+        let sample_n: u64 = collect_frame_samples(st, mut samples)
         marrow.Ui.plot(
             "showcase.spark",
-            samples,
+            samples[0u64..sample_n],
             marrow.rect(drawer_r.x + INSPECTOR_PAD, drawer_r.y + 198.0f32, drawer_r.w - INSPECTOR_PAD * 2.0f32, SPARK_H),
             0xDC1F3AFFu32,
         )

@@ -1,0 +1,998 @@
+namespace launcher
+
+// Unit, security, zero-allocation budget, and deterministic fuzz tests for `provision.blood`.
+
+priv const T_SHA_ASSET: str = "2222222222222222222222222222222222222222"
+priv const T_SHA_LIB_A: str = "3333333333333333333333333333333333333333"
+priv const T_SHA_UPPER: str = "ABCDEF0123456789ABCDEF0123456789ABCDEF01"
+priv const T_SHA_LOWER: str = "abcdef0123456789abcdef0123456789abcdef01"
+priv const T_SHA_BAD: str = "ffffffffffffffffffffffffffffffffffffffff"
+
+priv fn tp_manifest_err(json: str) -> Option<ProvisionError> {
+    try {
+        let _m: VersionManifest = parse_version_manifest(json)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+priv fn tp_plan_err(json: str, ctx: RuleContext) -> Option<ProvisionError> {
+    try {
+        let _p: InstallPlan = plan_standalone_install(json, ctx)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+priv fn tp_regex_err(pat: str, ver: str) -> Option<ProvisionError> {
+    try {
+        let _ok: bool = match_os_version(pat, ver)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+priv fn tp_regex_ok(pat: str, ver: str) -> bool {
+    try {
+        match_os_version(pat, ver)?
+    } catch {
+        _ => {
+            assert false
+            false
+        },
+    }
+}
+
+priv fn tp_rules_ok(json: str, ctx: RuleContext) -> bool {
+    try {
+        eval_rules_json(json, ctx)?
+    } catch {
+        _ => {
+            assert false
+            false
+        },
+    }
+}
+
+priv fn tp_rules_err(json: str, ctx: RuleContext) -> Option<ProvisionError> {
+    try {
+        let _ok: bool = eval_rules_json(json, ctx)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+priv fn tp_find_artifact(xs: [ArtifactDownload], rel_path: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if bytes_eq(xs[i].rel_path, rel_path) {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn tp_has_substr(haystack: str, needle: str) -> bool {
+    let h: [u8] = haystack
+    let nd: [u8] = needle
+    if nd.len() == 0u64 {
+        return true
+    }
+    if h.len() < nd.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    let lim: u64 = h.len() - nd.len()
+    while i <= lim {
+        if bytes_eq(h[i..i + nd.len()], nd) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn tp_check_plan_invariants(plan: InstallPlan) {
+    assert plan.missing_count.to_u64() == plan.artifacts.len()
+    let sum: u64 = 0u64
+    let i: u64 = 0u64
+    while i < plan.artifacts.len() {
+        let a: ArtifactDownload = clone_artifact(plan.artifacts[i])
+        assert is_allowed_download_url(a.url)
+        assert zip.is_safe_rel_path(a.rel_path)
+        if a.sha1_hex.len() > 0u64 {
+            assert is_valid_sha1_hex(a.sha1_hex)
+        }
+        sum += a.size
+        // No duplicate rel_path entries.
+        let j: u64 = i + 1u64
+        while j < plan.artifacts.len() {
+            assert !bytes_eq(plan.artifacts[i].rel_path, plan.artifacts[j].rel_path)
+            j += 1u64
+        }
+        i += 1u64
+    }
+    assert sum == plan.total_bytes
+    assert is_allowed_download_url(plan.jdk.api_url)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn tp_zero_alloc_hot(
+    p_win10: str,
+    v_win10: str,
+    v_win81: str,
+    p_mac14: str,
+    v_mac14: str,
+    p_alt: str,
+    h_up: str,
+    h_lo: str,
+    h_short: str,
+) -> u64 {
+    let acc: u64 = 0u64
+    let r1: bool = match_os_version(p_win10, v_win10) ?? false
+    if r1 { acc += 1u64 }
+    let r2: bool = match_os_version(p_win10, v_win81) ?? true
+    if !r2 { acc += 2u64 }
+    let r3: bool = match_os_version(p_mac14, v_mac14) ?? false
+    if r3 { acc += 4u64 }
+    let r4: bool = match_os_version(p_alt, v_win10) ?? false
+    if r4 { acc += 8u64 }
+    if is_valid_sha1_hex(h_up) { acc += 16u64 }
+    if !is_valid_sha1_hex(h_short) { acc += 32u64 }
+    if sha1_hex_eq(h_up, h_lo) { acc += 64u64 }
+    if !sha1_hex_eq(h_up, h_short) { acc += 128u64 }
+    acc
+}
+
+test "provision_sha1_rfc3174_vectors" {
+    assert sha1_hex("") == "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+    assert sha1_hex("abc") == "a9993e364706816aba3e25717850c26c9cd0d89d"
+    assert sha1_hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+        == "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
+    assert sha1_hex("abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu")
+        == "a49b2446a02c645bf419f995b67091253a04a259"
+
+    let b: [u8; 20] = sha1_bytes("abc")
+    assert b[0u64] == 0xA9u8 && b[1u64] == 0x99u8 && b[19u64] == 0x9Du8
+
+    assert is_valid_sha1_hex(T_SHA_UPPER)
+    assert is_valid_sha1_hex(T_SHA_LOWER)
+    assert !is_valid_sha1_hex("")
+    assert !is_valid_sha1_hex("a9993e36")
+    assert !is_valid_sha1_hex("a9993e364706816aba3e25717850c26c9cd0d89d00")
+    assert !is_valid_sha1_hex("g9993e364706816aba3e25717850c26c9cd0d89d")
+    assert sha1_hex_eq(T_SHA_UPPER, T_SHA_LOWER)
+    assert !sha1_hex_eq(T_SHA_UPPER, T_SHA_BAD)
+    assert !sha1_hex_eq("", "")
+}
+
+test "provision_os_version_matcher_and_rules" {
+    // Windows 10/11 vs Windows 8.1/7.
+    assert tp_regex_ok(r"^10\.", "10.0")
+    assert tp_regex_ok(r"^10\.", "10.0.19045")
+    assert tp_regex_ok(r"^10\.", "10.0.22631")
+    assert !tp_regex_ok(r"^10\.", "6.3")
+    assert !tp_regex_ok(r"^10\.", "6.1")
+    assert !tp_regex_ok(r"^10\.", "8.1")
+    assert !tp_regex_ok(r"^10\.", "210.0")
+    assert !tp_regex_ok(r"^10\.", "10")
+    assert !tp_regex_ok(r"^10\.", "")
+
+    // Windows XP and dotted prefix.
+    assert tp_regex_ok(r"^5\.1\.", "5.1.2600")
+    assert !tp_regex_ok(r"^5\.1\.", "5.2.3790")
+    assert tp_regex_ok(r"^10\.0\.", "10.0.22631")
+    assert !tp_regex_ok(r"^10\.0\.", "10.1.0")
+
+    // macOS Sonoma.
+    assert tp_regex_ok(r"^14\.", "14.0")
+    assert tp_regex_ok(r"^14\.", "14.5.1")
+    assert !tp_regex_ok(r"^14\.", "13.6.7")
+    assert !tp_regex_ok(r"^14\.", "15.0")
+    assert !tp_regex_ok(r"^14\.", "4.14.0")
+
+    // Alternation, grouping, digits, wildcards, classes, anchors.
+    assert tp_regex_ok(r"^10\.|^11\.", "10.0")
+    assert tp_regex_ok(r"^10\.|^11\.", "11.0.1")
+    assert !tp_regex_ok(r"^10\.|^11\.", "x11.0")
+    assert tp_regex_ok(r"^10\.(5|6)\.\d+$", "10.5.8")
+    assert tp_regex_ok(r"^10\.(5|6)\.\d+$", "10.6.12")
+    assert !tp_regex_ok(r"^10\.(5|6)\.\d+$", "10.7.0")
+    assert !tp_regex_ok(r"^10\.(5|6)\.\d+$", "10.5.8.1")
+    assert !tp_regex_ok(r"^10\.(5|6)\.\d+$", "10.5.beta")
+    assert tp_regex_ok(r"(?:^10\.|^14\.)", "14.2")
+    assert tp_regex_ok(r"^1[4-9]\.", "15.3")
+    assert !tp_regex_ok(r"^1[4-9]\.", "13.3")
+    assert tp_regex_ok(r"^[^0-5]+\.", "6.8.0")
+    assert !tp_regex_ok(r"^[^0-5]+\.", "5.15.0")
+    assert tp_regex_ok(r"6\.8.*", "6.8.0-generic")
+    assert tp_regex_ok(r".*", "anything")
+    assert tp_regex_ok(r"^$", "")
+    assert !tp_regex_ok(r"^$", "1")
+    assert tp_regex_ok("", "anything")
+    assert tp_regex_ok(r"a|b", "xbx")
+    assert tp_regex_ok(r"^10\.0+?\.0$", "10.00.0")
+
+    // ReDoS-prone patterns finish instantaneously in linear time.
+    let redos_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(81u64)
+    let k: u64 = 0u64
+    while k < 80u64 {
+        redos_buf.push_byte('a')
+        k += 1u64
+    }
+    redos_buf.push_byte('b')
+    let redos_in: str = std.text.from_utf8_lossy(redos_buf.view_of())
+    assert !tp_regex_ok(r"^(a+)+$", redos_in)
+    assert !tp_regex_ok(r"^(a|aa)+$", redos_in)
+    assert !tp_regex_ok(r"^(a*)*$", redos_in)
+    assert !tp_regex_ok(r"^(.*a)(.*a)(.*a)(.*a)(.*a)x$", redos_in)
+
+    // Invalid and over-limit patterns rejected cleanly.
+    assert tp_regex_err(r"(10", "10") is .Some(.InvalidPattern)
+    assert tp_regex_err(r"10)", "10") is .Some(.InvalidPattern)
+    assert tp_regex_err(r"[0-9", "5") is .Some(.InvalidPattern)
+    assert tp_regex_err(r"[z-a]", "m") is .Some(.InvalidPattern)
+    assert tp_regex_err("10\\", "10") is .Some(.InvalidPattern)
+    assert tp_regex_err(r"*10", "10") is .Some(.InvalidPattern)
+    assert tp_regex_err(r"10**", "10") is .Some(.InvalidPattern)
+    assert tp_regex_err(r"(?=10)", "10") is .Some(.InvalidPattern)
+
+    let long_pat_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(130u64)
+    k = 0u64
+    while k < 130u64 {
+        long_pat_b.push_byte('a')
+        k += 1u64
+    }
+    assert tp_regex_err(std.text.from_utf8_lossy(long_pat_b.view_of()), "a") is .Some(.InvalidPattern)
+
+    // Character class edge cases (shorthand, leading/trailing '-', leading ']').
+    assert tp_regex_ok(r"^[\d]+\.[a-z0-9-]+$", "10.2-beta")
+    assert !tp_regex_ok(r"^[\d]+\.[a-z0-9-]+$", "xx.2-beta")
+    assert tp_regex_ok(r"^[-a]$", "-")
+    assert tp_regex_ok(r"^[a-]$", "-")
+    assert tp_regex_ok(r"^[]a]$", "]")
+    assert !tp_regex_ok(r"^[^]a]$", "]")
+    assert tp_regex_ok(r"^[^]a]$", "b")
+
+    // Full Mojang rules: os.name, os.arch (x86/x64/arm64), os.version, and features.
+    let win10: RuleContext = RuleContext.new(.Windows, .X64, "10.0.22631")
+    assert (mojang_rule_matches(win10, "windows", "x64", r"^10\.") ?? false)
+    assert !(mojang_rule_matches(win10, "windows", "x86", r"^10\.") ?? true)
+    assert is_allowed_manifest_url(MOJANG_VERSION_MANIFEST_URL)
+    let win81: RuleContext = RuleContext.new(.Windows, .X64, "6.3.9600")
+    let mac14_arm: RuleContext = RuleContext.new(.Macos, .Arm64, "14.5")
+    let mac13_x64: RuleContext = RuleContext.new(.Macos, .X64, "13.6")
+
+    let win10_rule: str = r#"[{"action":"allow","os":{"name":"windows","version":"^10\\."}}]"#
+    assert tp_rules_ok(win10_rule, win10)
+    assert !tp_rules_ok(win10_rule, win81)
+    assert !tp_rules_ok(win10_rule, mac14_arm)
+
+    // Mojang osx rule applies to Apple Silicon too (unlike PrismLauncher osx-arm64 split).
+    let mac14_rule: str = r#"[{"action":"allow","os":{"name":"osx","version":"^14\\."}}]"#
+    assert tp_rules_ok(mac14_rule, mac14_arm)
+    assert !tp_rules_ok(mac14_rule, mac13_x64)
+
+    // Architecture filters (x86 rejected on 64-bit targets).
+    let x86_rule: str = r#"[{"action":"allow","os":{"arch":"x86"}}]"#
+    let x64_rule: str = r#"[{"action":"allow","os":{"arch":"x64"}}]"#
+    let arm_rule: str = r#"[{"action":"allow","os":{"arch":"arm64"}}]"#
+    assert !tp_rules_ok(x86_rule, win10)
+    assert !tp_rules_ok(x86_rule, mac14_arm)
+    assert tp_rules_ok(x64_rule, win10)
+    assert !tp_rules_ok(x64_rule, mac14_arm)
+    assert tp_rules_ok(arm_rule, mac14_arm)
+    assert !tp_rules_ok(arm_rule, win10)
+
+    // Features gating.
+    let feat_ctx: RuleContext = RuleContext {
+        os: .Linux,
+        arch: .X64,
+        os_version: "6.8.0",
+        features: RuleFeatures {
+            is_demo_user: false,
+            has_custom_resolution: true,
+            has_quick_plays_support: true,
+            is_quick_play_singleplayer: true,
+            is_quick_play_multiplayer: false,
+            is_quick_play_realms: false,
+        },
+    }
+    assert tp_rules_ok(r#"[{"action":"allow","features":{"has_custom_resolution":true}}]"#, feat_ctx)
+    assert !tp_rules_ok(r#"[{"action":"allow","features":{"is_demo_user":true}}]"#, feat_ctx)
+    assert tp_rules_ok(r#"[{"action":"allow","features":{"is_demo_user":false}}]"#, feat_ctx)
+    assert tp_rules_ok(r#"[{"action":"allow","features":{"has_quick_plays_support":true,"is_quick_play_singleplayer":true}}]"#, feat_ctx)
+    assert !tp_rules_ok(r#"[{"action":"allow","features":{"is_quick_play_multiplayer":true}}]"#, feat_ctx)
+    assert !tp_rules_ok(r#"[{"action":"allow","features":{"unknown_future_flag":true}}]"#, feat_ctx)
+    assert tp_rules_ok(r#"[]"#, feat_ctx)
+
+    // Allow then disallow for specific OS version.
+    let order_rule: str = r#"[{"action":"allow"},{"action":"disallow","os":{"name":"windows","version":"^6\\."}}]"#
+    assert tp_rules_ok(order_rule, win10)
+    assert !tp_rules_ok(order_rule, win81)
+
+    // Strict rule validation errors.
+    assert tp_rules_err(r#"[{"os":{"name":"linux"}}]"#, feat_ctx) is .Some(.MissingField)
+    assert tp_rules_err(r#"[{"action":"maybe"}]"#, feat_ctx) is .Some(.InvalidType)
+    assert tp_rules_err(r#"[{"action":"allow","features":{"is_demo_user":"yes"}}]"#, feat_ctx) is .Some(.InvalidType)
+    assert tp_rules_err(r#"[{"action":"allow","os":{"version":"[unclosed"}}]"#, feat_ctx) is .Some(.InvalidPattern)
+
+    // `meta.blood` `parse_minecraft_meta_with_context` honors `os.version`.
+    let meta_json: str = """
+    {
+        "id": "1.21.1",
+        "mainClass": "net.minecraft.client.main.Main",
+        "libraries": [
+            {
+                "name": "org.example:win10-only:1.0",
+                "rules": [{"action": "allow", "os": {"name": "windows", "version": "^10\\\\."}}]
+            }
+        ]
+    }
+    """
+    let p_w10: LaunchPlan = try { parse_minecraft_meta_with_context(meta_json, win10)? } catch { _ => { assert false; return } }
+    let p_w81: LaunchPlan = try { parse_minecraft_meta_with_context(meta_json, win81)? } catch { _ => { assert false; return } }
+    assert p_w10.classpath_rel.len() == 1u64
+    assert p_w81.classpath_rel.len() == 0u64
+
+    // Zero-allocation budget check.
+    assert tp_zero_alloc_hot(
+        r"^10\.",
+        "10.0.22631",
+        "6.3.9600",
+        r"^14\.",
+        "14.5",
+        r"^10\.|^11\.",
+        T_SHA_UPPER,
+        T_SHA_LOWER,
+        "deadbeef",
+    ) == 255u64
+}
+
+test "provision_version_manifest_and_url_allowlist" {
+    let manifest_json: str = """
+    {
+        "latest": { "release": "26.1.2", "snapshot": "26w14a" },
+        "versions": [
+            {
+                "id": "26.1.2",
+                "type": "release",
+                "url": "https://piston-meta.mojang.com/v1/packages/abcdef/26.1.2.json",
+                "time": "2026-04-01T12:00:00+00:00",
+                "releaseTime": "2026-04-01T12:00:00+00:00",
+                "sha1": "ABCDEF0123456789ABCDEF0123456789ABCDEF01",
+                "complianceLevel": 1
+            },
+            {
+                "id": "1.7.10",
+                "type": "release",
+                "url": "https://launchermeta.mojang.com/v1/packages/186378/1.7.10.json",
+                "sha1": "1111111111111111111111111111111111111111",
+                "complianceLevel": 0
+            },
+            {
+                "id": "b1.7.3",
+                "type": "old_beta",
+                "url": "https://launchermeta.mojang.com/v1/packages/bbbb/b1.7.3.json",
+                "sha1": "2222222222222222222222222222222222222222"
+            },
+            {
+                "id": "26w14a",
+                "type": "snapshot",
+                "url": "https://piston-meta.mojang.com/v1/packages/cccc/26w14a.json",
+                "sha1": "3333333333333333333333333333333333333333"
+            },
+            {
+                "id": "a1.2.6",
+                "type": "old_alpha",
+                "url": "https://launchermeta.mojang.com/v1/packages/dddd/a1.2.6.json",
+                "sha1": "4444444444444444444444444444444444444444"
+            }
+        ]
+    }
+    """
+    let m: VersionManifest = try {
+        parse_version_manifest(manifest_json)?
+    } catch {
+        _ => { assert false; return },
+    }
+    assert m.latest.release == "26.1.2"
+    assert m.latest.snapshot == "26w14a"
+    assert m.versions.len() == 5u64
+    assert m.versions[0u64].id == "26.1.2"
+    assert m.versions[0u64].kind is .Release
+    assert m.versions[0u64].sha1 == T_SHA_LOWER
+    assert m.versions[0u64].compliance_level == 1u32
+    assert m.versions[2u64].kind is .OldBeta
+    assert m.versions[2u64].compliance_level == 0u32
+    assert m.versions[3u64].kind is .Snapshot
+    assert m.versions[4u64].kind is .OldAlpha
+    assert find_version_entry(m, "1.7.10") is .Some(1u64)
+    assert find_version_entry(m, "9.9.9") is .None
+
+    // Rogue URLs rejected in manifest parsing.
+    let rogue_urls: [str; 10] = [
+        "http://piston-meta.mojang.com/v1/packages/x/1.json",
+        "https://evil.example.com/v1/packages/x/1.json",
+        "https://piston-meta.mojang.com.evil.com/v1/1.json",
+        "https://piston-meta.mojang.com@evil.com/v1/1.json",
+        "https://piston-meta.mojang.com:8443/v1/1.json",
+        "https://libraries.minecraft.net/v1/1.json",
+        "https://github.com/adoptium/v1/1.json",
+        "https://piston-meta.mojang.com/../secret.json",
+        "https://piston-meta.mojang.com/%2e%2e/secret.json",
+        "https://piston-meta.mojang.com/",
+    ]
+    let i: u64 = 0u64
+    while i < rogue_urls.len() {
+        let u: str = rogue_urls[i]
+        let doc: str = "{\"latest\":{\"release\":\"1\",\"snapshot\":\"1\"},\"versions\":[{\"id\":\"1\",\"type\":\"release\",\"url\":\"${u}\",\"sha1\":\"1111111111111111111111111111111111111111\"}]}"
+        assert tp_manifest_err(doc) is .Some(.DisallowedUrl)
+        i += 1u64
+    }
+
+    // Download allowlist accepts all 8 allowed hosts and rejects spoofs/traversals.
+    assert is_allowed_download_url("https://piston-meta.mojang.com/v1/pkg/17.json")
+    assert is_allowed_download_url("https://piston-data.mojang.com/v1/objects/abc/client.jar")
+    assert is_allowed_download_url("https://launchermeta.mojang.com/v1/pkg/1.json")
+    assert is_allowed_download_url("https://launcher.mojang.com/v1/objects/abc/client.jar")
+    assert is_allowed_download_url("https://libraries.minecraft.net/org/slf4j/slf4j-api/2.0.9/slf4j-api-2.0.9.jar")
+    assert is_allowed_download_url("https://resources.download.minecraft.net/ab/abcdef")
+    assert is_allowed_download_url("https://api.adoptium.net/v3/binary/latest/25/ga/windows/x64/jdk/hotspot/normal/eclipse")
+    assert is_allowed_download_url("https://github.com/adoptium/temurin25-binaries/releases/download/jdk-25/OpenJDK25.zip")
+    assert is_allowed_download_url("https://piston-data.mojang.com:443/v1/objects/abc/client.jar")
+
+    assert !is_allowed_download_url("http://libraries.minecraft.net/org/a/1.jar")
+    assert !is_allowed_download_url("https://github.com/evil/repo/releases/x.zip")
+    assert !is_allowed_download_url("https://github.com/adoptium-evil/repo/x.zip")
+    assert !is_allowed_download_url("https://github.com/adoptium/")
+    assert !is_allowed_download_url("https://github.com/adoptium/../evil/x.zip")
+    assert !is_allowed_download_url("https://github.com/adoptium/%2E%2E/evil/x.zip")
+    assert !is_allowed_download_url("https://github.com/adoptium/x.zip#frag")
+    assert !is_allowed_download_url("https://build.lwjgl.org/release/3.4.1/x.jar")
+    assert !is_allowed_download_url("https:libraries.minecraft.net/org/a/1.jar")
+    assert !is_allowed_download_url("https://libraries.minecraft.net/org//a/1.jar")
+    assert !is_allowed_download_url("https://libraries.minecraft.net/org/%5c/a.jar")
+
+    // Structural errors in manifest parsing.
+    assert tp_manifest_err("{") is .Some(.InvalidJson)
+    assert tp_manifest_err(r#"{"latest":{"release":"1","snapshot":"1"},"versions":[]} trailing"#) is .Some(.InvalidJson)
+    assert tp_manifest_err("[]") is .Some(.InvalidType)
+    assert tp_manifest_err(r#"{"versions":[]}"#) is .Some(.MissingField)
+    assert tp_manifest_err(r#"{"latest":{"release":"1","snapshot":"1"}}"#) is .Some(.MissingField)
+    assert tp_manifest_err(r#"{"latest":{"release":"1","snapshot":"1"},"versions":[{"id":"1","type":"weird","url":"https://piston-meta.mojang.com/1.json","sha1":"1111111111111111111111111111111111111111"}]}"#) is .Some(.InvalidType)
+    assert tp_manifest_err(r#"{"latest":{"release":"1","snapshot":"1"},"versions":[{"id":"1","type":"release","url":"https://piston-meta.mojang.com/1.json","sha1":"not-sha1"}]}"#) is .Some(.InvalidDigest)
+    assert tp_manifest_err(r#"{"latest":{"release":"1","snapshot":"1"},"versions":[{"id":"../evil","type":"release","url":"https://piston-meta.mojang.com/1.json","sha1":"1111111111111111111111111111111111111111"}]}"#) is .Some(.InvalidCoordinate)
+}
+
+test "provision_plan_1_7_10_1_21_1_and_26_1_2" {
+    // 1.7.10: Java 8, LWJGL 2.9.1 retained, legacy classifier natives filtered.
+    let v_1710: str = """
+    {
+        "id": "1.7.10",
+        "mainClass": "net.minecraft.client.main.Main",
+        "javaVersion": { "component": "jre-legacy", "majorVersion": 8 },
+        "downloads": {
+            "client": {
+                "sha1": "1111111111111111111111111111111111111111",
+                "size": 5256245,
+                "url": "https://launcher.mojang.com/v1/objects/1111/client.jar"
+            }
+        },
+        "assetIndex": {
+            "id": "1.7.10",
+            "sha1": "2222222222222222222222222222222222222222",
+            "size": 72996,
+            "url": "https://launchermeta.mojang.com/v1/packages/2222/1.7.10.json"
+        },
+        "libraries": [
+            {
+                "name": "org.lwjgl.lwjgl:lwjgl:2.9.1",
+                "downloads": {
+                    "artifact": {
+                        "path": "org/lwjgl/lwjgl/lwjgl/2.9.1/lwjgl-2.9.1.jar",
+                        "sha1": "3333333333333333333333333333333333333333",
+                        "size": 1014790,
+                        "url": "https://libraries.minecraft.net/org/lwjgl/lwjgl/lwjgl/2.9.1/lwjgl-2.9.1.jar"
+                    }
+                }
+            },
+            {
+                "name": "tv.twitch:twitch-platform:5.16",
+                "natives": { "windows": "natives-windows-$${arch}", "osx": "natives-osx" },
+                "rules": [{ "action": "allow" }, { "action": "disallow", "os": { "name": "linux" } }],
+                "downloads": {
+                    "classifiers": {
+                        "natives-windows-64": {
+                            "path": "tv/twitch/twitch-platform/5.16/twitch-platform-5.16-natives-windows-64.jar",
+                            "sha1": "4444444444444444444444444444444444444444",
+                            "size": 580098,
+                            "url": "https://libraries.minecraft.net/tv/twitch/twitch-platform/5.16/twitch-platform-5.16-natives-windows-64.jar"
+                        },
+                        "natives-windows-32": {
+                            "path": "tv/twitch/twitch-platform/5.16/twitch-platform-5.16-natives-windows-32.jar",
+                            "sha1": "5555555555555555555555555555555555555555",
+                            "size": 486220,
+                            "url": "https://libraries.minecraft.net/tv/twitch/twitch-platform/5.16/twitch-platform-5.16-natives-windows-32.jar"
+                        }
+                    }
+                }
+            }
+        ]
+    }
+    """
+    let p17_win: InstallPlan = try {
+        plan_standalone_install(v_1710, RuleContext.new(.Windows, .X64, "10.0.22631"))?
+    } catch {
+        _ => { assert false; return },
+    }
+    tp_check_plan_invariants(p17_win)
+    assert p17_win.jdk.major_version == 8u32
+    assert p17_win.jdk.target_tag == "windows/x64"
+    assert p17_win.manifest_java_major == 8u32
+    assert p17_win.lwjgl_version == "2.9.1"
+    // client + assetIndex + lwjgl 2.9.1 + twitch-windows-64 (no 32-bit, no phantom base jar).
+    assert p17_win.artifacts.len() == 4u64
+    assert tp_find_artifact(p17_win.artifacts.view_of(), "mc/versions/1.7.10/1.7.10.jar") is .Some(_)
+    assert tp_find_artifact(p17_win.artifacts.view_of(), "mc/assets/indexes/1.7.10.json") is .Some(_)
+    assert tp_find_artifact(p17_win.artifacts.view_of(), "mc/libraries/org/lwjgl/lwjgl/lwjgl/2.9.1/lwjgl-2.9.1.jar") is .Some(_)
+    assert tp_find_artifact(p17_win.artifacts.view_of(), "mc/libraries/tv/twitch/twitch-platform/5.16/twitch-platform-5.16-natives-windows-64.jar") is .Some(_)
+
+    let p17_lin: InstallPlan = try {
+        plan_standalone_install(v_1710, RuleContext.new(.Linux, .X64, "6.8.0"))?
+    } catch {
+        _ => { assert false; return },
+    }
+    assert p17_lin.artifacts.len() == 3u64
+    assert p17_lin.jdk.target_tag == "linux/x64"
+
+    // 1.21.1: manifest says Java 21 + LWJGL 3.3.3 -> Marrow selects Java 25 + swaps LWJGL 3.4.1.
+    let v_1211: str = """
+    {
+        "id": "1.21.1",
+        "mainClass": "net.minecraft.client.main.Main",
+        "javaVersion": { "component": "java-runtime-delta", "majorVersion": 21 },
+        "downloads": {
+            "client": {
+                "sha1": "1111111111111111111111111111111111111111",
+                "size": 26000000,
+                "url": "https://piston-data.mojang.com/v1/objects/1111/client.jar"
+            }
+        },
+        "assetIndex": {
+            "id": "17",
+            "sha1": "2222222222222222222222222222222222222222",
+            "size": 450000,
+            "url": "https://piston-meta.mojang.com/v1/packages/2222/17.json"
+        },
+        "libraries": [
+            {
+                "name": "org.slf4j:slf4j-api:2.0.9",
+                "downloads": {
+                    "artifact": {
+                        "path": "org/slf4j/slf4j-api/2.0.9/slf4j-api-2.0.9.jar",
+                        "sha1": "3333333333333333333333333333333333333333",
+                        "size": 64579,
+                        "url": "https://libraries.minecraft.net/org/slf4j/slf4j-api/2.0.9/slf4j-api-2.0.9.jar"
+                    }
+                }
+            },
+            {
+                "name": "org.example:win10-helper:1.0",
+                "rules": [{ "action": "allow", "os": { "name": "windows", "version": "^10\\\\." } }],
+                "downloads": {
+                    "artifact": {
+                        "path": "org/example/win10-helper/1.0/win10-helper-1.0.jar",
+                        "sha1": "5555555555555555555555555555555555555555",
+                        "size": 1000,
+                        "url": "https://libraries.minecraft.net/org/example/win10-helper/1.0/win10-helper-1.0.jar"
+                    }
+                }
+            },
+            {
+                "name": "org.lwjgl:lwjgl:3.3.3",
+                "downloads": {
+                    "artifact": {
+                        "path": "org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3.jar",
+                        "sha1": "4444444444444444444444444444444444444444",
+                        "size": 800000,
+                        "url": "https://libraries.minecraft.net/org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3.jar"
+                    }
+                }
+            },
+            {
+                "name": "org.lwjgl:lwjgl:3.3.3:natives-windows",
+                "rules": [{ "action": "allow", "os": { "name": "windows" } }],
+                "downloads": {
+                    "artifact": {
+                        "path": "org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3-natives-windows.jar",
+                        "sha1": "4444444444444444444444444444444444444444",
+                        "size": 150000,
+                        "url": "https://libraries.minecraft.net/org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3-natives-windows.jar"
+                    }
+                }
+            },
+            {
+                "name": "org.lwjgl:lwjgl-glfw:3.3.3",
+                "downloads": {
+                    "artifact": {
+                        "path": "org/lwjgl/lwjgl-glfw/3.3.3/lwjgl-glfw-3.3.3.jar",
+                        "sha1": "4444444444444444444444444444444444444444",
+                        "size": 140000,
+                        "url": "https://libraries.minecraft.net/org/lwjgl/lwjgl-glfw/3.3.3/lwjgl-glfw-3.3.3.jar"
+                    }
+                }
+            }
+        ]
+    }
+    """
+    let p121_win10: InstallPlan = try {
+        plan_standalone_install(v_1211, RuleContext.new(.Windows, .X64, "10.0.22631"))?
+    } catch {
+        _ => { assert false; return },
+    }
+    tp_check_plan_invariants(p121_win10)
+    assert p121_win10.manifest_java_major == 21u32
+    assert p121_win10.jdk.major_version == 25u32
+    assert p121_win10.jdk.target_tag == "windows/x64"
+    assert p121_win10.lwjgl_version == "3.4.1"
+    // client + assetIndex + slf4j + win10-helper + 16 LWJGL 3.4.1 jars = 20.
+    assert p121_win10.artifacts.len() == 20u64
+    let i: u64 = 0u64
+    while i < p121_win10.artifacts.len() {
+        assert !tp_has_substr(p121_win10.artifacts[i].rel_path, "3.3.3")
+        i += 1u64
+    }
+    assert tp_find_artifact(p121_win10.artifacts.view_of(), "mc/libraries/org/lwjgl/lwjgl/3.4.1/lwjgl-3.4.1-unsafe.jar") is .Some(_)
+    assert tp_find_artifact(p121_win10.artifacts.view_of(), "mc/libraries/org/lwjgl/lwjgl-freetype/3.4.1-mojang-2.15.0.3/lwjgl-freetype-3.4.1-mojang-2.15.0.3-natives-windows.jar") is .Some(_)
+    assert tp_find_artifact(p121_win10.artifacts.view_of(), "mc/libraries/org/example/win10-helper/1.0/win10-helper-1.0.jar") is .Some(_)
+
+    // Same 1.21.1 on Windows 8.1 excludes win10-helper -> 19 artifacts.
+    let p121_win81: InstallPlan = try {
+        plan_standalone_install(v_1211, RuleContext.new(.Windows, .X64, "6.3.9600"))?
+    } catch {
+        _ => { assert false; return },
+    }
+    assert p121_win81.artifacts.len() == 19u64
+    assert tp_find_artifact(p121_win81.artifacts.view_of(), "mc/libraries/org/example/win10-helper/1.0/win10-helper-1.0.jar") is .None
+
+    // 1.21.1 on macOS arm64 selects macos-arm64 LWJGL 3.4.1 natives and mac/aarch64 JDK 25.
+    let p121_mac: InstallPlan = try {
+        plan_standalone_install(v_1211, RuleContext.new(.Macos, .Arm64, "14.5"))?
+    } catch {
+        _ => { assert false; return },
+    }
+    tp_check_plan_invariants(p121_mac)
+    assert p121_mac.jdk.target_tag == "mac/aarch64"
+    assert tp_find_artifact(p121_mac.artifacts.view_of(), "mc/libraries/org/lwjgl/lwjgl/3.4.1/lwjgl-3.4.1-natives-macos-arm64.jar") is .Some(_)
+
+    // All remaining Adoptium OS/arch tags.
+    assert select_jdk_spec("26.1.2", 25u32, .Macos, .X64).target_tag == "mac/x64"
+    assert select_jdk_spec("26.1.2", 25u32, .Linux, .Arm64).target_tag == "linux/aarch64"
+    assert select_jdk_spec("26.1.2", 25u32, .Windows, .Arm64).target_tag == "windows/aarch64"
+
+    // 1.21.1 LWJGL 3.4.1 override on Linux arm64 fails honestly (not hosted on libraries.minecraft.net).
+    assert tp_plan_err(v_1211, RuleContext.new(.Linux, .Arm64, "6.8.0")) is .Some(.Unsupported)
+
+    // 26.1.2: already LWJGL 3.4.1 + Java 25 -> preserved untouched, coordinate-only fallback works.
+    let v_2612: str = """
+    {
+        "id": "26.1.2",
+        "mainClass": "net.minecraft.client.main.Main",
+        "javaVersion": { "majorVersion": 25 },
+        "downloads": {
+            "client": {
+                "sha1": "1111111111111111111111111111111111111111",
+                "size": 30000000,
+                "url": "https://piston-data.mojang.com/v1/objects/1111/client.jar"
+            }
+        },
+        "assetIndex": {
+            "id": "30",
+            "sha1": "2222222222222222222222222222222222222222",
+            "size": 500000,
+            "url": "https://piston-meta.mojang.com/v1/packages/2222/30.json"
+        },
+        "libraries": [
+            {
+                "name": "org.lwjgl:lwjgl:3.4.1:unsafe",
+                "downloads": {
+                    "artifact": {
+                        "path": "org/lwjgl/lwjgl/3.4.1/lwjgl-3.4.1-unsafe.jar",
+                        "sha1": "129e06a04f93992cb2a45172435b21fc4b60dd7d",
+                        "size": 1062128,
+                        "url": "https://libraries.minecraft.net/org/lwjgl/lwjgl/3.4.1/lwjgl-3.4.1-unsafe.jar"
+                    }
+                }
+            },
+            { "name": "org.slf4j:slf4j-api:2.0.16" },
+            { "name": "org.slf4j:slf4j-api:2.0.16" }
+        ]
+    }
+    """
+    let p26: InstallPlan = try {
+        plan_standalone_install(v_2612, RuleContext.new(.Linux, .Arm64, "6.8.0"))?
+    } catch {
+        _ => { assert false; return },
+    }
+    tp_check_plan_invariants(p26)
+    assert p26.jdk.major_version == 25u32
+    assert p26.jdk.target_tag == "linux/aarch64"
+    assert p26.lwjgl_version == "3.4.1"
+    // client + assetIndex + lwjgl + deduped slf4j = 4 (not expanded to 16 override jars).
+    assert p26.artifacts.len() == 4u64
+    let .Some(sidx) = tp_find_artifact(p26.artifacts.view_of(), "mc/libraries/org/slf4j/slf4j-api/2.0.16/slf4j-api-2.0.16.jar") else {
+        assert false
+        return
+    }
+    assert p26.artifacts[sidx].url == "https://libraries.minecraft.net/org/slf4j/slf4j-api/2.0.16/slf4j-api-2.0.16.jar"
+    assert p26.artifacts[sidx].sha1_hex == ""
+
+    // Asset object download helper.
+    let ao: ArtifactDownload = try { asset_object_download(T_SHA_UPPER, 4096u64)? } catch { _ => { assert false; return } }
+    assert ao.rel_path == "mc/assets/objects/ab/abcdef0123456789abcdef0123456789abcdef01"
+    assert ao.url == "https://resources.download.minecraft.net/ab/abcdef0123456789abcdef0123456789abcdef01"
+    assert ao.kind is .AssetObject
+}
+
+test "provision_maven_traversal_and_rogue_artifact_urls" {
+    let ok_rel: str = try { maven_to_library_rel_path("org.lwjgl:lwjgl-glfw:3.4.1:natives-windows")? } catch { _ => { assert false; return } }
+    assert ok_rel == "mc/libraries/org/lwjgl/lwjgl-glfw/3.4.1/lwjgl-glfw-3.4.1-natives-windows.jar"
+    let ok_url: str = try { maven_to_library_url("org.lwjgl:lwjgl:3.4.1")? } catch { _ => { assert false; return } }
+    assert ok_url == "https://libraries.minecraft.net/org/lwjgl/lwjgl/3.4.1/lwjgl-3.4.1.jar"
+    let loc_win: str = try { library_local_path("C:\\Users\\Dev\\.marrow", .Windows, ok_rel)? } catch { _ => { assert false; return } }
+    assert loc_win == "C:\\Users\\Dev\\.marrow\\mc\\libraries\\org\\lwjgl\\lwjgl-glfw\\3.4.1\\lwjgl-glfw-3.4.1-natives-windows.jar"
+    let loc_pos: str = try { library_local_path("/home/dev/.marrow", .Linux, ok_rel)? } catch { _ => { assert false; return } }
+    assert loc_pos == "/home/dev/.marrow/mc/libraries/org/lwjgl/lwjgl-glfw/3.4.1/lwjgl-glfw-3.4.1-natives-windows.jar"
+
+    let bad_coords: [str; 10] = [
+        "",
+        "org.evil:..:1.0",
+        "org.evil:art:../1.0",
+        "..org:art:1.0",
+        "org..evil:art:1.0",
+        "org.evil:art:1.0:../cls",
+        "org.evil:art/sub:1.0",
+        "org.evil:art\\sub:1.0",
+        "org.evil:art:1.0;evil",
+        "onlytwo:parts",
+    ]
+    let i: u64 = 0u64
+    while i < bad_coords.len() {
+        let e1: Option<ProvisionError> = try { let _ = maven_to_library_rel_path(bad_coords[i])?; .None } catch { e => .Some(e) }
+        let e2: Option<ProvisionError> = try { let _ = maven_to_library_url(bad_coords[i])?; .None } catch { e => .Some(e) }
+        assert e1 is .Some(.InvalidCoordinate)
+        assert e2 is .Some(.InvalidCoordinate)
+        i += 1u64
+    }
+
+    let bad_loc: Option<ProvisionError> = try { let _ = library_local_path("/home/dev", .Linux, "mc/../etc/passwd")?; .None } catch { e => .Some(e) }
+    assert bad_loc is .Some(.InvalidCoordinate)
+    let bad_home: Option<ProvisionError> = try { let _ = library_local_path("", .Linux, "mc/a.jar")?; .None } catch { e => .Some(e) }
+    assert bad_home is .Some(.InvalidCoordinate)
+
+    let ctx: RuleContext = RuleContext.new(.Windows, .X64, "10.0")
+    // Traversal in artifact.path, malicious name paired with clean path, bad id, bad assetIndex.id.
+    assert tp_plan_err(r#"{"id":"26.1.2","mainClass":"Main","downloads":{"client":{"url":"https://piston-data.mojang.com/c.jar","sha1":"1111111111111111111111111111111111111111","size":1}},"assetIndex":{"id":"30","url":"https://piston-meta.mojang.com/a.json","sha1":"2222222222222222222222222222222222222222","size":1},"libraries":[{"name":"org.a:b:1","downloads":{"artifact":{"path":"../escape.jar","url":"https://libraries.minecraft.net/x.jar","sha1":"3333333333333333333333333333333333333333","size":1}}}]}"#, ctx) is .Some(.InvalidCoordinate)
+    assert tp_plan_err(r#"{"id":"26.1.2","mainClass":"Main","downloads":{"client":{"url":"https://piston-data.mojang.com/c.jar","sha1":"1111111111111111111111111111111111111111","size":1}},"assetIndex":{"id":"30","url":"https://piston-meta.mojang.com/a.json","sha1":"2222222222222222222222222222222222222222","size":1},"libraries":[{"name":"org.evil:..:1.0","downloads":{"artifact":{"path":"org/a/b/1/b-1.jar","url":"https://libraries.minecraft.net/x.jar","sha1":"3333333333333333333333333333333333333333","size":1}}}]}"#, ctx) is .Some(.InvalidCoordinate)
+    assert tp_plan_err(r#"{"id":"../evil","mainClass":"Main","downloads":{"client":{"url":"https://piston-data.mojang.com/c.jar","sha1":"1111111111111111111111111111111111111111","size":1}},"assetIndex":{"id":"30","url":"https://piston-meta.mojang.com/a.json","sha1":"2222222222222222222222222222222222222222","size":1},"libraries":[]}"#, ctx) is .Some(.InvalidCoordinate)
+    assert tp_plan_err(r#"{"id":"26.1.2","mainClass":"Main","downloads":{"client":{"url":"https://piston-data.mojang.com/c.jar","sha1":"1111111111111111111111111111111111111111","size":1}},"assetIndex":{"id":"../30","url":"https://piston-meta.mojang.com/a.json","sha1":"2222222222222222222222222222222222222222","size":1},"libraries":[]}"#, ctx) is .Some(.InvalidCoordinate)
+
+    // Rogue URLs in client, assetIndex, allowed library, and legacy library base URL.
+    assert tp_plan_err(r#"{"id":"26.1.2","mainClass":"Main","downloads":{"client":{"url":"http://piston-data.mojang.com/c.jar","sha1":"1111111111111111111111111111111111111111","size":1}},"assetIndex":{"id":"30","url":"https://piston-meta.mojang.com/a.json","sha1":"2222222222222222222222222222222222222222","size":1},"libraries":[]}"#, ctx) is .Some(.DisallowedUrl)
+    assert tp_plan_err(r#"{"id":"26.1.2","mainClass":"Main","downloads":{"client":{"url":"https://piston-data.mojang.com/c.jar","sha1":"1111111111111111111111111111111111111111","size":1}},"assetIndex":{"id":"30","url":"https://evil.example/a.json","sha1":"2222222222222222222222222222222222222222","size":1},"libraries":[]}"#, ctx) is .Some(.DisallowedUrl)
+    assert tp_plan_err(r#"{"id":"26.1.2","mainClass":"Main","downloads":{"client":{"url":"https://piston-data.mojang.com/c.jar","sha1":"1111111111111111111111111111111111111111","size":1}},"assetIndex":{"id":"30","url":"https://piston-meta.mojang.com/a.json","sha1":"2222222222222222222222222222222222222222","size":1},"libraries":[{"name":"org.a:b:1","downloads":{"artifact":{"url":"https://evil.example/b.jar","sha1":"3333333333333333333333333333333333333333","size":1}}}]}"#, ctx) is .Some(.DisallowedUrl)
+    assert tp_plan_err(r#"{"id":"26.1.2","mainClass":"Main","downloads":{"client":{"url":"https://piston-data.mojang.com/c.jar","sha1":"1111111111111111111111111111111111111111","size":1}},"assetIndex":{"id":"30","url":"https://piston-meta.mojang.com/a.json","sha1":"2222222222222222222222222222222222222222","size":1},"libraries":[{"name":"org.a:b:1","url":"https://evil.example/maven/"}]}"#, ctx) is .Some(.DisallowedUrl)
+}
+
+test "provision_diff_missing_artifacts" {
+    let jdk: JdkSpec = select_jdk_spec("26.1.2", 25u32, .Windows, .X64)
+    let plan: InstallPlan = InstallPlan {
+        mc_version: "26.1.2",
+        main_class: "net.minecraft.client.main.Main",
+        asset_index_id: "30",
+        manifest_java_major: 25u32,
+        lwjgl_version: "3.4.1",
+        artifacts: [
+            ArtifactDownload {
+                rel_path: "mc/versions/26.1.2/26.1.2.jar",
+                url: "https://piston-data.mojang.com/c.jar",
+                sha1_hex: T_SHA_LOWER,
+                size: 1000u64,
+                kind: .Client,
+            },
+            ArtifactDownload {
+                rel_path: "mc/assets/indexes/30.json",
+                url: "https://piston-meta.mojang.com/30.json",
+                sha1_hex: T_SHA_ASSET,
+                size: 200u64,
+                kind: .AssetIndex,
+            },
+            ArtifactDownload {
+                rel_path: "mc/libraries/a/a/1/a-1.jar",
+                url: "https://libraries.minecraft.net/a/a/1/a-1.jar",
+                sha1_hex: T_SHA_LIB_A,
+                size: 300u64,
+                kind: .Library,
+            },
+            ArtifactDownload {
+                rel_path: "mc/libraries/b/b/1/b-1.jar",
+                url: "https://libraries.minecraft.net/b/b/1/b-1.jar",
+                sha1_hex: "",
+                size: 400u64,
+                kind: .Library,
+            },
+        ],
+        jdk: move jdk,
+        total_bytes: 1900u64,
+        missing_count: 4u32,
+    }
+
+    // All missing.
+    let all_miss: InstallPlan = diff_missing_artifacts(plan, |_rel: str| -> Option<str> { .None })
+    assert all_miss.missing_count == 4u32
+    assert all_miss.total_bytes == 1900u64
+
+    // Client matches (uppercase cached hex), asset is corrupted, lib A is missing, lib B has empty expected sha1.
+    let partial: InstallPlan = diff_missing_artifacts(plan, |rel: str| -> Option<str> {
+        if bytes_eq(rel, "mc/versions/26.1.2/26.1.2.jar") {
+            return .Some(T_SHA_UPPER)
+        }
+        if bytes_eq(rel, "mc/assets/indexes/30.json") {
+            return .Some(T_SHA_BAD)
+        }
+        if bytes_eq(rel, "mc/libraries/b/b/1/b-1.jar") {
+            return .Some("")
+        }
+        .None
+    })
+    assert partial.missing_count == 3u32
+    assert partial.artifacts.len() == 3u64
+    assert partial.total_bytes == 900u64
+    assert tp_find_artifact(partial.artifacts.view_of(), "mc/versions/26.1.2/26.1.2.jar") is .None
+    assert tp_find_artifact(partial.artifacts.view_of(), "mc/assets/indexes/30.json") is .Some(_)
+    assert tp_find_artifact(partial.artifacts.view_of(), "mc/libraries/a/a/1/a-1.jar") is .Some(_)
+    assert tp_find_artifact(partial.artifacts.view_of(), "mc/libraries/b/b/1/b-1.jar") is .Some(_)
+
+    // All hashed artifacts cached -> only the unhashed coordinate-only entry remains.
+    let only_unhashed: InstallPlan = diff_missing_artifacts(plan, |rel: str| -> Option<str> {
+        if bytes_eq(rel, "mc/versions/26.1.2/26.1.2.jar") { return .Some(T_SHA_UPPER) }
+        if bytes_eq(rel, "mc/assets/indexes/30.json") { return .Some(T_SHA_ASSET) }
+        if bytes_eq(rel, "mc/libraries/a/a/1/a-1.jar") { return .Some(T_SHA_LIB_A) }
+        .Some(T_SHA_BAD)
+    })
+    assert only_unhashed.missing_count == 1u32
+    assert only_unhashed.total_bytes == 400u64
+
+    // Original plan remains untouched.
+    assert plan.missing_count == 4u32
+    assert plan.total_bytes == 1900u64
+}
+
+priv fn tp_mutate_json(seed_bytes: [u8], mut rng: std.rand.Rng, idx: u64) -> str {
+    let n: u64 = seed_bytes.len()
+    let mode: u64 = idx % 8u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 32u64)
+    if mode == 0u64 {
+        // Truncate at pseudo-random offset.
+        let cut: u64 = std.rand.Rng.below(mut rng, n)
+        out.push_bytes(seed_bytes[0u64..cut])
+    } else if mode == 1u64 {
+        // Flip 1..4 bytes to punctuation/control bytes.
+        out.push_bytes(seed_bytes)
+        let raw: Vec<u8> = out.into_vec()
+        let flips: u64 = 1u64 + std.rand.Rng.below(mut rng, 4u64)
+        let f: u64 = 0u64
+        let bad_chars: [u8; 10] = ['{', '}', '[', ']', '"', '\\', ',', ':', 0u8, 0xFFu8]
+        while f < flips && raw.len() > 0u64 {
+            let at: u64 = std.rand.Rng.below(mut rng, raw.len())
+            let pick: u64 = std.rand.Rng.below(mut rng, bad_chars.len())
+            raw[at] = bad_chars[pick]
+            f += 1u64
+        }
+        return std.text.from_utf8_lossy(raw.view_of())
+    } else if mode == 2u64 {
+        // Append trailing garbage.
+        out.push_bytes(seed_bytes)
+        out.push_str(" {} junk")
+    } else if mode == 3u64 {
+        // Deep bracket/brace nesting.
+        let depth: u64 = 16u64 + std.rand.Rng.below(mut rng, 192u64)
+        let d: u64 = 0u64
+        while d < depth {
+            out.push_byte('[')
+            d += 1u64
+        }
+        out.push_byte('0')
+        d = 0u64
+        while d < depth {
+            out.push_byte(']')
+            d += 1u64
+        }
+    } else if mode == 4u64 {
+        // Drop a slice from the middle.
+        let a: u64 = std.rand.Rng.below(mut rng, n)
+        let rem: u64 = n - a
+        let b: u64 = a + 1u64 + std.rand.Rng.below(mut rng, rem)
+        out.push_bytes(seed_bytes[0u64..a])
+        if b < n {
+            out.push_bytes(seed_bytes[b..n])
+        }
+    } else if mode == 5u64 {
+        // Inject invalid UTF-8 / control bytes inside the JSON.
+        let a: u64 = std.rand.Rng.below(mut rng, n)
+        out.push_bytes(seed_bytes[0u64..a])
+        out.push_byte(0x07u8)
+        out.push_byte(0x1Bu8)
+        out.push_bytes(seed_bytes[a..n])
+    } else if mode == 6u64 {
+        // Duplicate the whole document (trailing root value).
+        out.push_bytes(seed_bytes)
+        out.push_byte(' ')
+        out.push_bytes(seed_bytes)
+    } else {
+        // Random short byte garbage.
+        let len: u64 = std.rand.Rng.below(mut rng, 64u64)
+        let j: u64 = 0u64
+        while j < len {
+            let v: u8 = (std.rand.Rng.next(mut rng) & 0x7Fu64).to_u8()
+            out.push_byte(v)
+            j += 1u64
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+test "provision_fuzz_128_malformed_manifests" {
+    let seed_manifest: str = r#"{"latest":{"release":"26.1.2","snapshot":"26w14a"},"versions":[{"id":"26.1.2","type":"release","url":"https://piston-meta.mojang.com/v1/packages/a/26.1.2.json","sha1":"1111111111111111111111111111111111111111","complianceLevel":1}]}"#
+    let seed_version: str = r#"{"id":"26.1.2","mainClass":"net.minecraft.client.main.Main","javaVersion":{"majorVersion":25},"downloads":{"client":{"url":"https://piston-data.mojang.com/c.jar","sha1":"1111111111111111111111111111111111111111","size":1234}},"assetIndex":{"id":"30","url":"https://piston-meta.mojang.com/30.json","sha1":"2222222222222222222222222222222222222222","size":56},"libraries":[{"name":"org.slf4j:slf4j-api:2.0.16","rules":[{"action":"allow","os":{"name":"windows","version":"^10\\."}}]}]}"#
+    let ctx: RuleContext = RuleContext.new(.Windows, .X64, "10.0.22631")
+    let rng: std.rand.Rng = std.rand.seeded(0x6D61_7272_6F77_0014u64)
+
+    let rejected: u64 = 0u64
+    let accepted: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 128u64 {
+        let input: str = if (i & 1u64) == 0u64 {
+            tp_mutate_json(seed_manifest, mut rng, i)
+        } else {
+            tp_mutate_json(seed_version, mut rng, i)
+        }
+        if (i & 1u64) == 0u64 {
+            try {
+                let m: VersionManifest = parse_version_manifest(input)?
+                let vi: u64 = 0u64
+                while vi < m.versions.len() {
+                    assert is_allowed_manifest_url(m.versions[vi].url)
+                    assert is_valid_sha1_hex(m.versions[vi].sha1)
+                    vi += 1u64
+                }
+                accepted += 1u64
+            } catch {
+                err => {
+                    assert err is .InvalidJson || err is .InvalidType || err is .MissingField || err is .InvalidCoordinate || err is .DisallowedUrl || err is .InvalidDigest || err is .InvalidPattern || err is .Unsupported
+                    rejected += 1u64
+                },
+            }
+        } else {
+            try {
+                let p: InstallPlan = plan_standalone_install(input, ctx)?
+                tp_check_plan_invariants(p)
+                accepted += 1u64
+            } catch {
+                err => {
+                    assert err is .InvalidJson || err is .InvalidType || err is .MissingField || err is .InvalidCoordinate || err is .DisallowedUrl || err is .InvalidDigest || err is .InvalidPattern || err is .Unsupported
+                    rejected += 1u64
+                },
+            }
+        }
+        i += 1u64
+    }
+    assert rejected + accepted == 128u64
+    assert rejected >= 100u64
+}

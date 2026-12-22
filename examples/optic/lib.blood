@@ -6,10 +6,15 @@ namespace optic
 /// Byte length of a serialized `OpticState` hot-reload snapshot.
 pub const STATE_BYTES: u64 = 57u64
 
+/// Input-suppression bit indicating freecam owns locomotion keys (`WASD`/`Space`/`Ctrl`/`Shift`)
+/// and the host/runtime input layer should block vanilla player-body movement while set.
+pub const INPUT_FLAG_BLOCK_MOVE: u32 = 1u32 << 0u32
+
 priv const STATE_MAGIC: u32 = 0x3154_504Fu32
 priv const ZOOM_SCROLL_STEP: f32 = 1.18f32
 priv const ZOOM_DAMP_RATE: f32 = 18.0f32
 priv const FREECAM_SPRINT: f32 = 3.0f32
+priv const PITCH_LIMIT_DEG: f32 = 90.0f32
 
 /// Persistent per-client zoom and freecam state preserved across hot reload.
 @derive(Copy)
@@ -32,10 +37,14 @@ pub struct OpticState {
     pub fc_z: f64 = 0.0f64
     /// Detached freecam yaw angle in degrees (`0` south `+Z`, `90` west `-X`).
     pub fc_yaw: f32 = 0.0f32
-    /// Detached freecam pitch angle in degrees.
+    /// Detached freecam pitch angle in degrees (clamped to `[-90, 90]`).
     pub fc_pitch: f32 = 0.0f32
     /// Base freecam flight speed in blocks per second.
     pub fc_speed: f32 = 12.0f32
+    /// `true` while freecam is active and vanilla player-body movement should be blocked.
+    /// Derived from `freecam` during `on_frame` and `deserialize` (`marrow.Host` does not
+    /// expose an input-suppression setter yet; dispatchers inspect `input_flags` to block movement).
+    pub block_player_move: bool = false
 }
 
 /// Creates a fresh `OpticState` with default zoom (`4.0x`, `1.5x..20.0x`) and
@@ -44,13 +53,40 @@ pub fn OpticState.new() -> OpticState {
     OpticState {}
 }
 
+/// Returns `true` when freecam owns locomotion input and vanilla player-body movement should be blocked.
+pub fn blocks_player_move(st: OpticState) -> bool {
+    st.freecam || st.block_player_move
+}
+
+/// Returns the active `INPUT_FLAG_*` bitmask for `st` (`INPUT_FLAG_BLOCK_MOVE` while freecam is active).
+pub fn input_flags(st: OpticState) -> u32 {
+    if blocks_player_move(st) { INPUT_FLAG_BLOCK_MOVE } else { 0u32 }
+}
+
 priv fn axis(pos_key: u32, neg_key: u32) -> f32 needs { marrow.Host } {
     let p: f32 = if marrow.Host.key(pos_key) { 1.0f32 } else { 0.0f32 }
     let n: f32 = if marrow.Host.key(neg_key) { 1.0f32 } else { 0.0f32 }
     p - n
 }
 
+priv fn sync_look_angles(mut st: OpticState) needs { marrow.Host } {
+    let (yaw, pitch): (f32, f32) = marrow.Host.angles()
+    if std.f32.is_finite(yaw) {
+        st.fc_yaw = yaw
+    }
+    if std.f32.is_finite(pitch) {
+        st.fc_pitch = math.clamp_f32(pitch, -PITCH_LIMIT_DEG, PITCH_LIMIT_DEG)
+    }
+}
+
 /// Advances optic zoom and detached freecam for the current render frame.
+///
+/// While freecam is active (`KEY_F7`), tracks live finite `Host.angles()` yaw/pitch
+/// every frame, sets `st.block_player_move = true` (`INPUT_FLAG_BLOCK_MOVE`), and calls
+/// `Gpu.set_camera(true, ...)` so `RuntimeGpu` raises `wire.OUT_CAMERA_OVERRIDE` and writes
+/// `HF_OUT_FREECAM_*`. On exit, clears `st.block_player_move` and calls `Gpu.set_camera(false, ...)`
+/// to clear `wire.OUT_CAMERA_OVERRIDE`. Idle frames leave `Gpu.set_camera` untouched so
+/// other overrides sharing `HF_OUT_FREECAM_YAW_PITCH` (such as `OUT_SET_ANGLES`) stay intact.
 pub fn on_frame(mut st: OpticState) needs { marrow.Host, marrow.Gpu } {
     let dt: f32 = marrow.Host.dt()
     let zooming: bool = marrow.Host.key(marrow.KEY_C)
@@ -65,38 +101,43 @@ pub fn on_frame(mut st: OpticState) needs { marrow.Host, marrow.Gpu } {
     st.zoom_current = math.damp_exp(st.zoom_current, goal, ZOOM_DAMP_RATE, dt)
     marrow.Gpu.set_fov(1.0f32 / st.zoom_current)
 
+    let was_active: bool = st.freecam || st.block_player_move
     if marrow.Host.tapped(marrow.KEY_F7) {
         st.freecam = !st.freecam
         if st.freecam {
             let pos: marrow.Vec3d = marrow.Host.pos()
-            let (yaw, pitch): (f32, f32) = marrow.Host.angles()
-            st.fc_x = pos.x
-            st.fc_y = pos.y
-            st.fc_z = pos.z
-            st.fc_yaw = yaw
-            st.fc_pitch = pitch
+            st.fc_x = if std.f64.is_finite(pos.x) { pos.x } else { 0.0f64 }
+            st.fc_y = if std.f64.is_finite(pos.y) { pos.y } else { 0.0f64 }
+            st.fc_z = if std.f64.is_finite(pos.z) { pos.z } else { 0.0f64 }
+            sync_look_angles(mut st)
         }
     }
-    if st.freecam && dt > 0.0f32 && std.f32.is_finite(dt) {
-        let fwd: f32 = axis(marrow.KEY_W, marrow.KEY_S)
-        let right: f32 = axis(marrow.KEY_D, marrow.KEY_A)
-        let up: f32 = axis(marrow.KEY_SPACE, marrow.KEY_LEFT_CONTROL)
-        let h2: f32 = fwd * fwd + right * right
-        if h2 > 1.0f32 {
-            let inv: f32 = 1.0f32 / std.f32.sqrt(h2)
-            fwd *= inv
-            right *= inv
+    st.block_player_move = st.freecam
+    if st.freecam {
+        sync_look_angles(mut st)
+        if dt > 0.0f32 && std.f32.is_finite(dt) {
+            let fwd: f32 = axis(marrow.KEY_W, marrow.KEY_S)
+            let right: f32 = axis(marrow.KEY_D, marrow.KEY_A)
+            let up: f32 = axis(marrow.KEY_SPACE, marrow.KEY_LEFT_CONTROL)
+            let h2: f32 = fwd * fwd + right * right
+            if h2 > 1.0f32 {
+                let inv: f32 = 1.0f32 / std.f32.sqrt(h2)
+                fwd *= inv
+                right *= inv
+            }
+            let yaw_rad: f32 = st.fc_yaw * math.DEG_TO_RAD
+            let sy: f32 = std.f32.sin(yaw_rad)
+            let cy: f32 = std.f32.cos(yaw_rad)
+            let mult: f32 = if marrow.Host.key(marrow.KEY_LEFT_SHIFT) { FREECAM_SPRINT } else { 1.0f32 }
+            let step: f64 = (st.fc_speed * mult * dt).to_f64()
+            st.fc_x += (-sy * fwd - cy * right).to_f64() * step
+            st.fc_y += up.to_f64() * step
+            st.fc_z += (cy * fwd - sy * right).to_f64() * step
         }
-        let yaw_rad: f32 = st.fc_yaw * math.DEG_TO_RAD
-        let sy: f32 = std.f32.sin(yaw_rad)
-        let cy: f32 = std.f32.cos(yaw_rad)
-        let mult: f32 = if marrow.Host.key(marrow.KEY_LEFT_SHIFT) { FREECAM_SPRINT } else { 1.0f32 }
-        let step: f64 = (st.fc_speed * mult * dt).to_f64()
-        st.fc_x += (-sy * fwd - cy * right).to_f64() * step
-        st.fc_y += up.to_f64() * step
-        st.fc_z += (cy * fwd - sy * right).to_f64() * step
     }
-    marrow.Gpu.set_camera(st.freecam, st.fc_x, st.fc_y, st.fc_z, st.fc_yaw, st.fc_pitch)
+    if st.freecam || was_active {
+        marrow.Gpu.set_camera(st.freecam, st.fc_x, st.fc_y, st.fc_z, st.fc_yaw, st.fc_pitch)
+    }
 }
 
 priv fn put_f32(mut out: [u8], at: u64, v: f32) {
@@ -176,6 +217,7 @@ pub fn deserialize(data: [u8]) -> Option<OpticState> {
         fc_yaw: fyaw
         fc_pitch: fpitch
         fc_speed: fspeed
+        block_player_move: flag == 1u8
     })
 }
 
@@ -377,15 +419,43 @@ test "optic_freecam_toggle_and_yaw_movement" {
     set_key(sim, marrow.KEY_D, false)
     assert near_f64(st.fc_z, -6.0f64, 1.0e-4f64)
 
+    // Live yaw/pitch updates from Host.angles() while freecam is active clamp pitch and steer W.
+    assert st.block_player_move && input_flags(st) == INPUT_FLAG_BLOCK_MOVE
+    set_pose(sim, 0.0f64, 70.0f64, 0.0f64, 180.0f32, 135.0f32)
+    step(sim, mut st)
+    assert near_f32(st.fc_yaw, 180.0f32, 1.0e-4f32)
+    assert near_f32(st.fc_pitch, 90.0f32, 1.0e-4f32)
+    let look_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        s.camera_active && near_f32(s.camera_yaw, 180.0f32, 1.0e-4f32) && near_f32(s.camera_pitch, 90.0f32, 1.0e-4f32)
+    })
+    assert look_ok
+
+    // Non-finite angles are ignored without poisoning freecam orientation.
+    set_pose(sim, 0.0f64, 70.0f64, 0.0f64, std.f32.NAN, std.f32.NAN)
+    step(sim, mut st)
+    assert near_f32(st.fc_yaw, 180.0f32, 1.0e-4f32)
+    assert near_f32(st.fc_pitch, 90.0f32, 1.0e-4f32)
+
     // Diagonal W+D is normalized to base horizontal speed.
+    set_pose(sim, 0.0f64, 70.0f64, 0.0f64, 0.0f32, 0.0f32)
     st.fc_x = 0.0f64
     st.fc_z = 0.0f64
-    st.fc_yaw = 0.0f32
     set_key(sim, marrow.KEY_W, true)
     set_key(sim, marrow.KEY_D, true)
     step(sim, mut st)
     let dist: f64 = std.f64.sqrt(st.fc_x * st.fc_x + st.fc_z * st.fc_z)
     assert near_f64(dist, 6.0f64, 1.0e-4f64)
+
+    // Exiting freecam clears block_player_move, input_flags, and camera_active.
+    set_key(sim, marrow.KEY_W, false)
+    set_key(sim, marrow.KEY_D, false)
+    marrow.sim_tap_key(sim, marrow.KEY_F7)
+    step(sim, mut st)
+    assert !st.freecam && !st.block_player_move && !blocks_player_move(st) && input_flags(st) == 0u32
+    let off_after: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        !s.camera_active
+    })
+    assert off_after
     marrow.sim_close(move sim)
 }
 
@@ -440,6 +510,7 @@ test "optic_serialize_round_trip" {
         assert got.fc_yaw.to_bits() == orig.fc_yaw.to_bits()
         assert got.fc_pitch.to_bits() == orig.fc_pitch.to_bits()
         assert got.fc_speed.to_bits() == orig.fc_speed.to_bits()
+        assert got.block_player_move && input_flags(got) == INPUT_FLAG_BLOCK_MOVE
     } else {
         assert false
     }
@@ -448,7 +519,8 @@ test "optic_serialize_round_trip" {
     let def_buf: [u8; 57] = [0u8; 57]
     assert serialize(OpticState.new(), mut def_buf) == STATE_BYTES
     if deserialize(def_buf) is .Some(got_def) {
-        assert !got_def.freecam && got_def.zoom_target == 4.0f32 && got_def.zoom_current == 1.0f32
+        assert !got_def.freecam && !got_def.block_player_move && input_flags(got_def) == 0u32
+        assert got_def.zoom_target == 4.0f32 && got_def.zoom_current == 1.0f32
     } else {
         assert false
     }

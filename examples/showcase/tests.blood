@@ -876,3 +876,95 @@ test "canonical xxh64 icon keys centered pair layout tight inspector and hover b
     assert_all_instances_sharp_40b(mut ctx_b)
     assert count_rgba_instances(ctx_b.inst_bytes.view_of(), ctx_b.inst_count.to_u64(), d_in) == 0u64
 }
+
+test "inspector shows honest static and zero timings until live telemetry is provided" {
+    let st: ShowcaseState = ShowcaseState.new()
+    assert !st.telemetry_live && st.live_mods.len() == 0u64 && st.frame_sample_count == 0u32
+
+    // Static fallback rows have strictly zero last_us and zero traps.
+    let srows: Vec<kit_studio.ModRowData> = static_studio_mods()
+    let si: u64 = 0u64
+    while si < srows.len() {
+        assert srows[si].last_us == 0u32 && srows[si].traps == 0u32
+        si += 1u64
+    }
+
+    // Without live telemetry: pill reports `static` (never `0.21ms`) and sparkline value is 0.
+    let ctx: ui.UiContext = ui.UiContext.new()
+    render_frame(mut st, mut ctx, 640i32, 360i32, 0.0f32, 0.0f32, false)
+    assert_all_instances_sharp_40b(mut ctx)
+    match find_node_idx(ctx, "mod:showcase/studio.pill.ms") {
+        .Some(pi) => assert ctx.nodes[pi].label == "static",
+        .None => assert false,
+    }
+    match find_node_idx(ctx, "mod:showcase/studio.spark") {
+        .Some(ki) => assert approx_eq(ctx.nodes[ki].value, 0.0f32, 0.0001f32),
+        .None => assert false,
+    }
+
+    // Pure `on_hud` sparkline is also 0 when unmeasured and tracks recorded samples.
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    provide { marrow.SimHost(sim) } { on_hud(mut st) }
+    let spark_empty: f32 = std.sync.Shared.with_mutex<marrow.SimState, f32>(sim, |mut hs: marrow.SimState| -> f32 {
+        let i: u64 = 0u64
+        while i < hs.tree.len() {
+            if hs.tree[i].id == "showcase.spark" { return hs.tree[i].value }
+            i += 1u64
+        }
+        -1.0f32
+    })
+    assert approx_eq(spark_empty, 0.0f32, 0.0001f32)
+
+    // Syncing from SimHost reflects real ModInfo timings, traps, caps, and Host.dt().
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut hs: marrow.SimState| {
+        hs.dt = 0.0125f32
+        hs.mods.push(marrow.ModInfo { slot: 0u32, caps_mask: manifest.CAP_RENDER, hooks_mask: 0u64, traps: 0u32, enabled: true, last_us: 350u32 })
+        hs.mod_ids.push("alpha")
+        hs.mods.push(marrow.ModInfo { slot: 1u32, caps_mask: manifest.CAP_FS, hooks_mask: 0u64, traps: 2u32, enabled: false, last_us: 1070u32 })
+        hs.mod_ids.push("beta")
+    })
+    let ctx_live: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut ctx_live, 640i32, 360i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    provide { marrow.SimHost(sim) } {
+        render_showcase_ui_with_host(mut st, mut ctx_live, 640.0f32, 360.0f32)
+    }
+    assert_all_instances_sharp_40b(mut ctx_live)
+    assert st.telemetry_live && st.live_mods.len() == 2u64
+    assert st.live_mods[0u64].last_us == 350u32 && st.live_mods[0u64].caps_label == "gpu"
+    assert st.live_mods[1u64].last_us == 1070u32 && st.live_mods[1u64].has_host_caps
+    assert find_node_idx(ctx_live, "mod:showcase/studio.mods.alpha.row") is .Some(_)
+    assert find_node_idx(ctx_live, "mod:showcase/studio.mods.beta.row") is .Some(_)
+    assert find_node_idx(ctx_live, "mod:showcase/studio.mods.ember.row") is .None
+    match find_node_idx(ctx_live, "mod:showcase/studio.pill.ms") {
+        .Some(pi) => assert ctx_live.nodes[pi].label == "1.42ms",
+        .None => assert false,
+    }
+    match find_node_idx(ctx_live, "mod:showcase/studio.pill.traps") {
+        .Some(ti) => assert ctx_live.nodes[ti].label == "2 traps",
+        .None => assert false,
+    }
+    match find_node_idx(ctx_live, "mod:showcase/studio.spark") {
+        .Some(ki) => assert approx_eq(ctx_live.nodes[ki].value, 12.5f32, 0.01f32),
+        .None => assert false,
+    }
+
+    // `set_telemetry` wraps at SPARK_CAPACITY, ignores invalid samples, and `clear_telemetry` resets.
+    let custom: Vec<kit_studio.ModRowData> = Vec.new<kit_studio.ModRowData>()
+    let raw_s: [f32; 4] = [0.0f32, -2.0f32, 0.0f32 / 0.0f32, 4.5f32]
+    set_telemetry(mut st, move custom, raw_s)
+    assert st.telemetry_live && st.frame_sample_count == 1u32
+    let k: u32 = 0u32
+    while k < 25u32 {
+        record_frame_sample(mut st, (k + 1u32).to_f32())
+        k += 1u32
+    }
+    assert st.frame_sample_count == SPARK_CAPACITY
+    let ord: [f32; 20] = [0.0f32; 20]
+    assert collect_frame_samples(st, mut ord) == 20u64
+    assert approx_eq(ord[0u64], 6.0f32, 0.001f32) && approx_eq(ord[19u64], 25.0f32, 0.001f32)
+    assert format_total_us(0u64) == "0µs" && format_total_us(999u64) == "999µs" && format_total_us(1005u64) == "1.01ms"
+
+    clear_telemetry(mut st)
+    assert !st.telemetry_live && st.frame_sample_count == 0u32
+    marrow.sim_close(move sim)
+}
