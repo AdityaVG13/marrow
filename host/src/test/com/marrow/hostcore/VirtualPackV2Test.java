@@ -48,6 +48,7 @@ public final class VirtualPackV2Test {
             testOffHeapSlotAndClotFileMount(backend);
             testVanillaServerDataCompatibilityGuard();
             testClientModelNormalizationAndFallbacks();
+            testMc26UvAtlasParticleAndOverrides();
             testProxyBlockNoOcclusion();
 
             testChunkIngestHeaderAndLayout(backend);
@@ -295,6 +296,50 @@ public final class VirtualPackV2Test {
         check(vp21.getResource(false, "ember", "textures/items/ingot.png") == null, "1.21.1 no plural fallback");
         check(vp26.getResource(false, "ember", "textures/blocks/sub/ore.png") == null, "26.1.2 no plural fallback");
         checkStr("ingot-png", vp21.getResource(false, "ember", "textures/item/ingot.png"), "1.21.1 direct singular");
+
+        // Winning-slot isolation for 1.7.10 .png.mcmeta: a static PNG in slot 0 must never inherit
+        // animation metadata from slot 1 (direct plural, flat singular, extended nested, or orphan mcmeta).
+        VirtualPackV2 vp17Iso = new VirtualPackV2(HostAbi.MC_1_7_10);
+        VfsSection iso0 = buildVfs(
+            entry("assets/ember/textures/item/static_flat.png", "s0-flat"),
+            entry("assets/ember/textures/items/static_exact.png", "s0-exact"),
+            entry("assets/ember/textures/block/static_nest/front.png", "s0-nest"),
+            entry("assets/ember/textures/item/both_anim.png", "s0-anim"),
+            entry("assets/ember/textures/item/both_anim.png.mcmeta", "s0-meta"),
+            entry("assets/ember/textures/item/orphan_meta.png.mcmeta", "s0-orphan-meta")
+        );
+        VfsSection iso1 = buildVfs(
+            entry("assets/ember/textures/item/static_flat.png", "s1-flat"),
+            entry("assets/ember/textures/item/static_flat.png.mcmeta", "s1-flat-meta"),
+            entry("assets/ember/textures/items/static_exact.png", "s1-exact"),
+            entry("assets/ember/textures/items/static_exact.png.mcmeta", "s1-exact-meta"),
+            entry("assets/ember/textures/block/static_nest/front.png", "s1-nest"),
+            entry("assets/ember/textures/block/static_nest/front.png.mcmeta", "s1-nest-meta"),
+            entry("assets/ember/textures/item/both_anim.png", "s1-anim"),
+            entry("assets/ember/textures/item/both_anim.png.mcmeta", "s1-meta"),
+            entry("assets/ember/textures/item/orphan_meta.png", "s1-orphan-png"),
+            entry("assets/ember/textures/item/slot1_only.png", "s1-only-png"),
+            entry("assets/ember/textures/item/slot1_only.png.mcmeta", "s1-only-meta")
+        );
+        vp17Iso.mountSlot(0, iso0.vfs, iso0.arena);
+        vp17Iso.mountSlot(1, iso1.vfs, iso1.arena);
+        checkStr("s0-flat", vp17Iso.getResource(false, "ember", "textures/items/static_flat.png"), "slot0 flat png wins");
+        check(vp17Iso.getResource(false, "ember", "textures/items/static_flat.png.mcmeta") == null, "slot0 static flat does not inherit slot1 mcmeta");
+        check(!vp17Iso.resourceExists(false, "ember", "textures/items/static_flat.png.mcmeta"), "slot0 static flat resourceExists false for slot1 mcmeta");
+        checkStr("s0-exact", vp17Iso.getResource(false, "ember", "textures/items/static_exact.png"), "slot0 exact png wins");
+        check(vp17Iso.getResource(false, "ember", "textures/items/static_exact.png.mcmeta") == null, "slot0 static exact does not inherit slot1 mcmeta");
+        check(!vp17Iso.resourceExists(false, "ember", "textures/items/static_exact.png.mcmeta"), "slot0 static exact resourceExists false for slot1 mcmeta");
+        checkStr("s0-nest", vp17Iso.getResource(false, "ember", "textures/blocks/static_nest.png"), "slot0 extended nested png wins");
+        check(vp17Iso.getResource(false, "ember", "textures/blocks/static_nest.png.mcmeta") == null, "slot0 static nested does not inherit slot1 mcmeta");
+        check(!vp17Iso.resourceExists(false, "ember", "textures/blocks/static_nest.png.mcmeta"), "slot0 static nested resourceExists false for slot1 mcmeta");
+        checkStr("s0-meta", vp17Iso.getResource(false, "ember", "textures/items/both_anim.png.mcmeta"), "slot0 mcmeta returned when both png and mcmeta in slot0");
+        check(vp17Iso.resourceExists(false, "ember", "textures/items/both_anim.png.mcmeta"), "slot0 mcmeta resourceExists true");
+        checkStr("s1-orphan-png", vp17Iso.getResource(false, "ember", "textures/items/orphan_meta.png"), "slot1 png wins when slot0 only has mcmeta");
+        check(vp17Iso.getResource(false, "ember", "textures/items/orphan_meta.png.mcmeta") == null, "slot1 static png does not inherit slot0 orphan mcmeta");
+        check(!vp17Iso.resourceExists(false, "ember", "textures/items/orphan_meta.png.mcmeta"), "slot1 static png resourceExists false for slot0 orphan mcmeta");
+        checkStr("s1-only-png", vp17Iso.getResource(false, "ember", "textures/items/slot1_only.png"), "slot1-only png returned");
+        checkStr("s1-only-meta", vp17Iso.getResource(false, "ember", "textures/items/slot1_only.png.mcmeta"), "slot1-only mcmeta returned from same slot1");
+        check(vp17Iso.resourceExists(false, "ember", "textures/items/slot1_only.png.mcmeta"), "slot1-only mcmeta resourceExists true");
     }
 
     private static void testLegacy17ExtendedNestedTextureFallback() throws IOException {
@@ -1262,6 +1307,215 @@ public final class VirtualPackV2Test {
             vp21.getResource(false, "enderio", "models/item/fac_particle.json"), "facades_item falls back to particle");
         checkStr("{\"parent\":\"minecraft:block/cube_all\",\"textures\":{\"all\":\"enderio:block/conduit_binder\"}}",
             vp21.getResource(false, "enderio", "models/item/fac_bare.json"), "facades_item falls back to conduit_binder");
+    }
+
+    private static void testMc26UvAtlasParticleAndOverrides() {
+        // 1. Out-of-range UVs without texture_size clamp strictly to [0, 16] on 26.1.2 only.
+        String chemOxLike = "{"
+            + "\"parent\":\"block/cube_all\","
+            + "\"textures\":{\"particle\":\"demo:block/co\",\"all\":\"demo:block/co\"},"
+            + "\"elements\":[{"
+            + "\"name\":\"bridge\",\"from\":[9,6,6],\"to\":[13,15,7],"
+            + "\"faces\":{"
+            + "\"up\":{\"uv\":[3.75,0.25,2.75,0],\"texture\":\"#all\"},"
+            + "\"down\":{\"uv\":[19.75,0,14.75,1],\"texture\":\"#all\"}"
+            + "}}]}";
+        String uv29 = "{"
+            + "\"textures\":{\"particle\":\"demo:block/a\",\"all\":\"demo:block/a\"},"
+            + "\"elements\":[{\"from\":[0,0,0],\"to\":[16,16,16],"
+            + "\"faces\":{\"north\":{\"uv\":[29,0,40,2],\"texture\":\"#all\"}}}]}";
+        String uvNegAndInf = "{"
+            + "\"textures\":{\"particle\":\"demo:block/a\",\"all\":\"demo:block/a\"},"
+            + "\"elements\":[{\"from\":[0,0,0],\"to\":[16,16,16],"
+            + "\"faces\":{\"north\":{\"uv\":[-4,18,1e400,-1e400],\"texture\":\"#all\"}}}]}";
+        String uvTexSize64 = "{"
+            + "\"texture_size\":[64,64],"
+            + "\"textures\":{\"particle\":\"demo:block/a\",\"all\":\"demo:block/a\"},"
+            + "\"elements\":[{\"from\":[0,0,0],\"to\":[16,16,16],"
+            + "\"faces\":{"
+            + "\"north\":{\"uv\":[29,0,40,2],\"texture\":\"#all\"},"
+            + "\"south\":{\"uv\":[0,0,16,16],\"texture\":\"#all\"}"
+            + "}}]}";
+        String uvTexSize32Overshoot = "{"
+            + "\"texture_size\":[32,32],"
+            + "\"textures\":{\"particle\":\"demo:block/a\",\"all\":\"demo:block/a\"},"
+            + "\"elements\":[{\"from\":[0,0,0],\"to\":[16,16,16],"
+            + "\"faces\":{\"north\":{\"uv\":[29,0,40,2],\"texture\":\"#all\"}}}]}";
+        String uvTexSize32NegOnly = "{"
+            + "\"texture_size\":[32,32],"
+            + "\"textures\":{\"particle\":\"demo:block/a\",\"all\":\"demo:block/a\"},"
+            + "\"elements\":[{\"from\":[0,0,0],\"to\":[16,16,16],"
+            + "\"faces\":{\"north\":{\"uv\":[-2,0,16,16],\"texture\":\"#all\"}}}]}";
+        // Extra whitespace verifies byte-for-byte preservation when already valid in [0, 16].
+        String uvAlreadyValid = "{  \"texture_size\" : [32, 32], "
+            + "\"textures\": {\"particle\": \"demo:block/a\", \"all\": \"demo:block/a\"}, "
+            + "\"elements\": [{\"from\": [0, 0, 0], \"to\": [16, 16, 16], "
+            + "\"faces\": {\"north\": {\"uv\": [0, 0, 16, 16], \"texture\": \"#all\"}}}] }";
+
+        // 2. Block model referencing vanilla item/book and a mounted mod item texture + missing mod item texture.
+        String blockWithItemTex = "{"
+            + "\"textures\":{\"particle\":\"demo:block/frame\",\"book\":\"item/book\","
+            + "\"present\":\"demo:item/facade\",\"absent\":\"demo:item/nope\"}}";
+        String compositeBlock = "{"
+            + "\"parent\":\"minecraft:block/block\",\"loader\":\"neoforge:composite\","
+            + "\"children\":{\"a\":{\"parent\":\"demo:block/book_part\"}}}";
+        String bookPart = "{"
+            + "\"textures\":{\"book\":\"minecraft:item/book\",\"page\":\"demo:block/page\"},"
+            + "\"elements\":[{\"from\":[0,0,0],\"to\":[16,16,16],"
+            + "\"faces\":{\"up\":{\"uv\":[0,0,16,16],\"texture\":\"#book\"}}}]}";
+        // Pure item model using only item/ stays untouched (single items.png atlas).
+        String pureItem = "{ \"parent\": \"minecraft:item/generated\", \"textures\": {\"layer0\": \"demo:item/facade\"} }";
+        // Mixed item model referencing both block/ and item/ aliases item/ onto blocks.png.
+        String mixedItem = "{"
+            + "\"textures\":{\"particle\":\"demo:block/frame\",\"base\":\"demo:block/frame\",\"icon\":\"item/book\"}}";
+        // 3. Missing particle on particleless parent chain vs vanilla cube_all parent.
+        String parentBaseNoParticle = "{"
+            + "\"parent\":\"block/block\",\"textures\":{\"border\":\"demo:block/border\"}}";
+        String childNoParticle = "{"
+            + "\"parent\":\"demo:item/base_part\",\"textures\":{\"cable\":\"demo:block/red\"}}";
+        String parentWithParticle = "{"
+            + "\"parent\":\"block/block\",\"textures\":{\"particle\":\"#cable\"}}";
+        String childInheritsParticle = "{"
+            + "\"parent\":\"demo:item/base_with_p\",\"textures\":{\"cable\":\"demo:block/blue\"}}";
+        String cubeAllNoParticle = "{ \"parent\": \"minecraft:block/cube_all\", \"textures\": {\"all\": \"demo:block/a\"} }";
+        // 4. Legacy overrides-only item/generated model.
+        String overridesOnly = "{"
+            + "\"parent\":\"minecraft:item/generated\","
+            + "\"overrides\":["
+            + "{\"predicate\":{\"demo:state\":0},\"model\":\"demo:block/ctrl_off\"},"
+            + "{\"predicate\":{\"demo:state\":1},\"model\":\"demo:block/ctrl_on\"}"
+            + "]}";
+
+        String existingBlocksAtlas = "{"
+            + "\"sources\":["
+            + "{\"type\":\"minecraft:single\",\"resource\":\"demo:liquid/oil\"},"
+            + "{\"type\":\"minecraft:single\",\"resource\":\"minecraft:item/book\",\"sprite\":\"minecraft:block/marrow_item_alias/book\"}"
+            + "]}";
+
+        VfsSection slot = buildVfs(
+            entry("assets/demo/models/block/chem_ox.json", chemOxLike),
+            entry("assets/demo/models/block/uv29.json", uv29),
+            entry("assets/demo/models/block/uv_neg_inf.json", uvNegAndInf),
+            entry("assets/demo/models/block/uv_ts64.json", uvTexSize64),
+            entry("assets/demo/models/block/uv_ts32_over.json", uvTexSize32Overshoot),
+            entry("assets/demo/models/block/uv_ts32_neg.json", uvTexSize32NegOnly),
+            entry("assets/demo/models/block/uv_valid.json", uvAlreadyValid),
+            entry("assets/demo/models/block/book_block.json", blockWithItemTex),
+            entry("assets/demo/models/block/book_part.json", bookPart),
+            entry("assets/demo/models/block/composite_book.json", compositeBlock),
+            entry("assets/demo/textures/item/facade.png", "facade-png"),
+            entry("assets/demo/models/item/pure.json", pureItem),
+            entry("assets/demo/models/item/mixed.json", mixedItem),
+            entry("assets/demo/models/item/base_part.json", parentBaseNoParticle),
+            entry("assets/demo/models/item/red_part.json", childNoParticle),
+            entry("assets/demo/models/item/base_with_p.json", parentWithParticle),
+            entry("assets/demo/models/item/blue_part.json", childInheritsParticle),
+            entry("assets/demo/models/block/cube_all.json", cubeAllNoParticle),
+            entry("assets/demo/models/item/ctrl.json", overridesOnly),
+            entry("assets/minecraft/atlases/blocks.json", existingBlocksAtlas)
+        );
+
+        // On 1.21.1 and 1.7.10, UV, atlas, particle, and overrides stay completely untouched.
+        VirtualPackV2 vp21 = new VirtualPackV2(HostAbi.MC_1_21_1);
+        vp21.mountSlot(0, slot.vfs, slot.arena);
+        checkStr(chemOxLike, vp21.getResource(false, "demo", "models/block/chem_ox.json"), "1.21.1 chem_ox untouched");
+        checkStr(uv29, vp21.getResource(false, "demo", "models/block/uv29.json"), "1.21.1 uv29 untouched");
+        checkStr(uvTexSize64, vp21.getResource(false, "demo", "models/block/uv_ts64.json"), "1.21.1 uv_ts64 untouched");
+        checkStr(blockWithItemTex, vp21.getResource(false, "demo", "models/block/book_block.json"), "1.21.1 block item tex untouched");
+        checkStr(childNoParticle, vp21.getResource(false, "demo", "models/item/red_part.json"), "1.21.1 particle untouched");
+        checkStr(overridesOnly, vp21.getResource(false, "demo", "models/item/ctrl.json"), "1.21.1 overrides untouched");
+        checkStr(existingBlocksAtlas, vp21.getResource(false, "minecraft", "atlases/blocks.json"), "1.21.1 blocks atlas untouched");
+
+        VirtualPackV2 vp17 = new VirtualPackV2(HostAbi.MC_1_7_10);
+        vp17.mountSlot(0, slot.vfs, slot.arena);
+        checkStr(chemOxLike, vp17.getResource(false, "demo", "models/block/chem_ox.json"), "1.7.10 chem_ox untouched");
+
+        // On 26.1.2, verify UV sanitization, atlas merging, particle fallback, and overrides rewrite.
+        VirtualPackV2 vp26 = new VirtualPackV2(HostAbi.MC_26_1_2);
+        vp26.mountSlot(0, slot.vfs, slot.arena);
+
+        String chemOut = new String(vp26.getResource(false, "demo", "models/block/chem_ox.json"), StandardCharsets.UTF_8);
+        check(chemOut.contains("\"uv\":[3.75,0.25,2.75,0]"), "26.1.2 valid face UV kept exact: " + chemOut);
+        check(chemOut.contains("\"uv\":[16,0,14.75,1]"), "26.1.2 out-of-range 19.75 clamped to 16: " + chemOut);
+
+        String uv29Out = new String(vp26.getResource(false, "demo", "models/block/uv29.json"), StandardCharsets.UTF_8);
+        check(uv29Out.contains("\"uv\":[16,0,16,2]"), "26.1.2 [29,0,40,2] clamped to [16,0,16,2]: " + uv29Out);
+
+        String uvNegOut = new String(vp26.getResource(false, "demo", "models/block/uv_neg_inf.json"), StandardCharsets.UTF_8);
+        check(uvNegOut.contains("\"uv\":[0,16,16,0]"), "26.1.2 neg/inf clamped to [0,16,16,0]: " + uvNegOut);
+
+        String uv64Out = new String(vp26.getResource(false, "demo", "models/block/uv_ts64.json"), StandardCharsets.UTF_8);
+        check(uv64Out.contains("\"uv\":[7.25,0,10,0.5]"), "26.1.2 texture_size [64,64] scales [29,0,40,2]: " + uv64Out);
+        check(uv64Out.contains("\"uv\":[0,0,4,4]"), "26.1.2 texture_size [64,64] scales sibling face [0,0,16,16]: " + uv64Out);
+
+        String uv32OverOut = new String(vp26.getResource(false, "demo", "models/block/uv_ts32_over.json"), StandardCharsets.UTF_8);
+        check(uv32OverOut.contains("\"uv\":[14.5,0,16,1]"), "26.1.2 texture_size [32,32] scales then clamps [29,0,40,2]: " + uv32OverOut);
+
+        String uv32NegOut = new String(vp26.getResource(false, "demo", "models/block/uv_ts32_neg.json"), StandardCharsets.UTF_8);
+        check(uv32NegOut.contains("\"uv\":[0,0,16,16]"), "26.1.2 negative-only UV with texture_size clamps without shrinking: " + uv32NegOut);
+
+        checkStr(uvAlreadyValid, vp26.getResource(false, "demo", "models/block/uv_valid.json"), "26.1.2 valid UV model untouched byte-for-byte");
+
+        // Block atlas item sprite aliasing (vanilla item/book + present mod item/facade; absent mod item untouched).
+        String bookBlockOut = new String(vp26.getResource(false, "demo", "models/block/book_block.json"), StandardCharsets.UTF_8);
+        check(bookBlockOut.contains("\"book\":\"minecraft:block/marrow_item_alias/book\""), "26.1.2 vanilla item/book aliased: " + bookBlockOut);
+        check(bookBlockOut.contains("\"present\":\"demo:block/marrow_item_alias/facade\""), "26.1.2 present mod item aliased: " + bookBlockOut);
+        check(bookBlockOut.contains("\"absent\":\"demo:item/nope\""), "26.1.2 absent mod item not aliased: " + bookBlockOut);
+
+        String compOut = new String(vp26.getResource(false, "demo", "models/block/composite_book.json"), StandardCharsets.UTF_8);
+        check(compOut.contains("minecraft:block/marrow_item_alias/book"), "26.1.2 flattened composite aliases item/book: " + compOut);
+        check(compOut.contains("\"particle\":"), "26.1.2 flattened composite has particle: " + compOut);
+
+        checkStr(pureItem, vp26.getResource(false, "demo", "models/item/pure.json"), "26.1.2 pure item/ model untouched byte-for-byte");
+        String mixedOut = new String(vp26.getResource(false, "demo", "models/item/mixed.json"), StandardCharsets.UTF_8);
+        check(mixedOut.contains("\"icon\":\"minecraft:block/marrow_item_alias/book\""), "26.1.2 mixed item model aliases item/book: " + mixedOut);
+
+        // Merged assets/minecraft/atlases/blocks.json preserves existing entries, deduplicates book, appends facade.
+        check(vp26.resourceExists(false, "minecraft", "atlases/blocks.json"), "26.1.2 blocks.json exists");
+        String atlasOut = new String(vp26.getResource(false, "minecraft", "atlases/blocks.json"), StandardCharsets.UTF_8);
+        check(atlasOut.contains("\"resource\":\"demo:liquid/oil\""), "26.1.2 blocks.json preserves existing source: " + atlasOut);
+        check(atlasOut.contains("\"resource\":\"demo:item/facade\",\"sprite\":\"demo:block/marrow_item_alias/facade\""), "26.1.2 blocks.json appends facade alias: " + atlasOut);
+        check(!atlasOut.contains("demo:item/nope"), "26.1.2 blocks.json omits absent item sprite: " + atlasOut);
+        int firstBook = atlasOut.indexOf("minecraft:block/marrow_item_alias/book");
+        int lastBook = atlasOut.lastIndexOf("minecraft:block/marrow_item_alias/book");
+        check(firstBook > 0 && firstBook == lastBook, "26.1.2 blocks.json deduplicates existing book alias: " + atlasOut);
+        checkStr(existingBlocksAtlas, vp26.getRaw("assets/minecraft/atlases/blocks.json"), "26.1.2 getRaw returns unmerged blocks.json");
+
+        // Particle injection on particleless parent chains only.
+        String redOut = new String(vp26.getResource(false, "demo", "models/item/red_part.json"), StandardCharsets.UTF_8);
+        check(redOut.contains("\"particle\":\"demo:block/red\""), "26.1.2 missing particle injected on particleless chain: " + redOut);
+        checkStr(childInheritsParticle, vp26.getResource(false, "demo", "models/item/blue_part.json"), "26.1.2 child inheriting parent particle untouched");
+        checkStr(cubeAllNoParticle, vp26.getResource(false, "demo", "models/block/cube_all.json"), "26.1.2 vanilla cube_all parent untouched");
+
+        // Legacy overrides-only item/generated rewritten to first override model.
+        String ctrlOut = new String(vp26.getResource(false, "demo", "models/item/ctrl.json"), StandardCharsets.UTF_8);
+        check(ctrlOut.contains("\"parent\":\"demo:block/ctrl_off\""), "26.1.2 overrides-only parent rewritten: " + ctrlOut);
+        check(!ctrlOut.contains("\"overrides\""), "26.1.2 overrides removed: " + ctrlOut);
+
+        // Synthesized assets/minecraft/atlases/blocks.json when pack has no minecraft namespace yet.
+        VfsSection noMcSlot = buildVfs(
+            entry("assets/solo/models/block/b.json", "{\"textures\":{\"particle\":\"solo:block/a\",\"t\":\"item/book\"}}")
+        );
+        VirtualPackV2 vp26Synth = new VirtualPackV2(HostAbi.MC_26_1_2);
+        vp26Synth.mountSlot(0, noMcSlot.vfs, noMcSlot.arena);
+        check(vp26Synth.getNamespaces(false).contains("minecraft"), "26.1.2 synthesizes minecraft ns when atlas emitted");
+        check(vp26Synth.resourceExists(false, "minecraft", "atlases/blocks.json"), "26.1.2 synthesized blocks.json exists");
+        check(vp26Synth.listPaths(false, "minecraft", "atlases").contains("atlases/blocks.json"), "26.1.2 synthesized blocks.json listed");
+        String synthAtlas = new String(vp26Synth.getResource(false, "minecraft", "atlases/blocks.json"), StandardCharsets.UTF_8);
+        checkStr(
+            "{\"sources\":[{\"type\":\"minecraft:single\",\"resource\":\"minecraft:item/book\",\"sprite\":\"minecraft:block/marrow_item_alias/book\"}]}",
+            synthAtlas.getBytes(StandardCharsets.UTF_8),
+            "26.1.2 synthesized blocks.json exact content"
+        );
+        final Map<String, String> listedAtlas = new LinkedHashMap<String, String>();
+        vp26Synth.listResources(false, "minecraft", "atlases", new BiConsumer<String, byte[]>() {
+            @Override
+            public void accept(String rel, byte[] data) {
+                listedAtlas.put(rel, new String(data, StandardCharsets.UTF_8));
+            }
+        });
+        checkEq(synthAtlas, listedAtlas.get("atlases/blocks.json"), "26.1.2 listResources emits synthesized blocks.json");
+        check(vp26Synth.getRaw("assets/minecraft/atlases/blocks.json") == null, "26.1.2 getRaw stays null when synthesized");
     }
 
     public static class TestOccProps {

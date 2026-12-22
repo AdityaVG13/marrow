@@ -5,6 +5,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.PrintStream;
 import java.io.RandomAccessFile;
+import java.math.BigDecimal;
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.CharsetDecoder;
@@ -108,7 +109,14 @@ public final class VirtualPackV2 {
     private static final String PFX_TEXTURES = "textures/";
     private static final String PFX_BLOCKSTATES = "blockstates/";
     private static final String PFX_MODELS = "models/";
+    private static final String PFX_MODELS_BLOCK = "models/block/";
+    private static final String PFX_MODELS_ITEM = "models/item/";
     private static final String PFX_MODELS_FALLBACK = "models/marrow_fallback/";
+    private static final String PATH_ATLAS_BLOCKS = "atlases/blocks.json";
+    private static final String PFX_SPRITE_ITEM = "item/";
+    private static final String PFX_SPRITE_BLOCK = "block/";
+    private static final String PFX_MARROW_ITEM_ALIAS = "block/marrow_item_alias/";
+    private static final String ATLAS_SOURCE_SINGLE = "minecraft:single";
     private static final String SFX_JSON = ".json";
     private static final String SFX_PNG = ".png";
     private static final String SFX_MCMETA = ".mcmeta";
@@ -131,8 +139,13 @@ public final class VirtualPackV2 {
     private static final String PARENT_NEOFORGE_BUCKET = "neoforge:item/bucket";
     private static final String PARENT_BLOCK_BASE = "block/block";
     private static final String PARENT_MC_BLOCK_BASE = "minecraft:block/block";
+    private static final String PARENT_BLOCK_CUBE = "block/cube";
+    private static final String PARENT_MC_BLOCK_CUBE = "minecraft:block/cube";
+    private static final String PARENT_ITEM_GENERATED = "item/generated";
     private static final String PARENT_MC_ITEM_GENERATED = "minecraft:item/generated";
     private static final String PARENT_MC_BLOCK_CUBE_ALL = "minecraft:block/cube_all";
+    private static final double MIN_UV_COORD = 0.0;
+    private static final double MAX_UV_COORD = 16.0;
     private static final String PATH_MODEL_ITEM_BUCKET = "models/item/bucket.json";
     private static final String PFX_TEX_LIQUID = "textures/liquid/";
     private static final String NS_ENDERIO = "enderio";
@@ -710,6 +723,13 @@ public final class VirtualPackV2 {
         if (!isSafeNamespace(namespace) || !isSafePath(path)) {
             return null;
         }
+        if (!isServerData && mcVersion >= HostAbi.MC_26_1_2
+            && NS_MINECRAFT.equals(namespace) && PATH_ATLAS_BLOCKS.equals(path)) {
+            byte[] mergedAtlas = ensureIndex().mergedBlocksAtlas;
+            if (mergedAtlas != null) {
+                return mergedAtlas.clone();
+            }
+        }
         String primaryKey = (isServerData ? PFX_DATA : PFX_ASSETS) + namespace + "/" + path;
         Slot[] snap;
         PublishedSlots pub = null;
@@ -726,8 +746,8 @@ public final class VirtualPackV2 {
             cache = pub.modelCache;
             if (isExtendedLegacyTextureEnabled() && isLegacyPluralTextureMcmeta(path)) {
                 String basePngPath = path.substring(0, path.length() - SFX_MCMETA.length());
-                String targetPngKey = resolveLegacyTextureTargetKey(pub, namespace, basePngPath);
-                return targetPngKey != null ? lookupExactAcrossSlots(snap, targetPngKey + SFX_MCMETA) : null;
+                LegacyTextureHit target = resolveLegacyTextureTarget(pub, namespace, basePngPath);
+                return target != null ? lookupExactInSlot(target.slot, target.key + SFX_MCMETA) : null;
             }
         }
         boolean cacheMatches = cache != null;
@@ -784,8 +804,8 @@ public final class VirtualPackV2 {
             }
         }
         if (!isServerData && isExtendedLegacyTextureEnabled() && isLegacyPluralTexturePng(path)) {
-            String resolvedKey = resolveExtendedLegacyTexture(pub, namespace, path);
-            return resolvedKey != null ? lookupExactAcrossSlots(snap, resolvedKey) : null;
+            LegacyTextureHit resolved = resolveExtendedLegacyTexture(pub, namespace, path);
+            return resolved != null ? lookupExactInSlot(resolved.slot, resolved.key) : null;
         }
         if (!isServerData && NS_NEOFORGE.equals(namespace) && PATH_MODEL_ITEM_BUCKET.equals(path)) {
             return SYNTH_NEOFORGE_BUCKET_MODEL.clone();
@@ -804,6 +824,11 @@ public final class VirtualPackV2 {
         if (!isSafeNamespace(namespace) || !isSafePath(path)) {
             return false;
         }
+        if (!isServerData && mcVersion >= HostAbi.MC_26_1_2
+            && NS_MINECRAFT.equals(namespace) && PATH_ATLAS_BLOCKS.equals(path)
+            && ensureIndex().mergedBlocksAtlas != null) {
+            return true;
+        }
         String primaryKey = (isServerData ? PFX_DATA : PFX_ASSETS) + namespace + "/" + path;
         Slot[] snap;
         PublishedSlots pub = null;
@@ -817,8 +842,8 @@ public final class VirtualPackV2 {
             snap = pub.slots;
             if (isExtendedLegacyTextureEnabled() && isLegacyPluralTextureMcmeta(path)) {
                 String basePngPath = path.substring(0, path.length() - SFX_MCMETA.length());
-                String targetPngKey = resolveLegacyTextureTargetKey(pub, namespace, basePngPath);
-                return targetPngKey != null && containsExactAcrossSlots(snap, targetPngKey + SFX_MCMETA);
+                LegacyTextureHit target = resolveLegacyTextureTarget(pub, namespace, basePngPath);
+                return target != null && containsExactInSlot(target.slot, target.key + SFX_MCMETA);
             }
         }
         byte[] primaryUtf8 = utf8(primaryKey);
@@ -976,11 +1001,17 @@ public final class VirtualPackV2 {
         ConcurrentHashMap<String, byte[]> cache = (pub != null && pub.slots == snap) ? pub.modelCache : null;
         for (int i = 0; i < matches.size(); i++) {
             String rel = matches.get(i);
-            byte[] data = lookupCanonicalAcrossSlots(snap, dirPrefix, colonPrefix, rel);
-            if (data != null) {
-                if (!isServerData) {
+            byte[] data;
+            if (!isServerData && idx.mergedBlocksAtlas != null
+                && NS_MINECRAFT.equals(namespace) && PATH_ATLAS_BLOCKS.equals(rel)) {
+                data = idx.mergedBlocksAtlas.clone();
+            } else {
+                data = lookupCanonicalAcrossSlots(snap, dirPrefix, colonPrefix, rel);
+                if (data != null && !isServerData) {
                     data = maybeNormalizeClientModel(snap, cache, mcVersion, namespace, rel, data);
                 }
+            }
+            if (data != null) {
                 out.accept(rel, data);
             }
         }
@@ -1221,6 +1252,22 @@ public final class VirtualPackV2 {
                     + ", transitive=" + deferredTransitive + ")";
             }
 
+            byte[] mergedBlocksAtlas = null;
+            if (mcVersion >= HostAbi.MC_26_1_2 && !clientMap.isEmpty()) {
+                TreeSet<String> blockAtlasItems = collectBlockAtlasItemAliases(snap, mcVersion, clientMap);
+                if (!blockAtlasItems.isEmpty()) {
+                    byte[] existingAtlas = lookupCanonicalAcrossSlots(
+                        snap,
+                        PFX_ASSETS + NS_MINECRAFT + "/",
+                        NS_MINECRAFT + ":",
+                        PATH_ATLAS_BLOCKS
+                    );
+                    mergedBlocksAtlas = mergeBlocksAtlasSources(existingAtlas, blockAtlasItems);
+                    clientNs.add(NS_MINECRAFT);
+                    addPath(clientMap, NS_MINECRAFT, PATH_ATLAS_BLOCKS);
+                }
+            }
+
             built = new IndexSnapshot(
                 snap,
                 Collections.unmodifiableSet(new LinkedHashSet<String>(clientNs)),
@@ -1231,7 +1278,8 @@ public final class VirtualPackV2 {
                     ? Collections.<String>emptySet()
                     : Collections.unmodifiableSet(excludedServerKeys),
                 skipped,
-                deferredTotal
+                deferredTotal,
+                mergedBlocksAtlas
             );
             indexSnapshot = built;
         }
@@ -1321,6 +1369,36 @@ public final class VirtualPackV2 {
             byte[] hit = s.lookup(keyUtf8, keyHash);
             if (hit != null) {
                 return hit;
+            }
+        }
+        return null;
+    }
+
+    private static byte[] lookupExactInSlot(Slot slot, String key) {
+        if (slot == null || slot.count == 0) {
+            return null;
+        }
+        byte[] keyUtf8 = utf8(key);
+        long keyHash = Xxh64.hash(keyUtf8, 0, keyUtf8.length, 0L);
+        return slot.lookup(keyUtf8, keyHash);
+    }
+
+    private static boolean containsExactInSlot(Slot slot, String key) {
+        if (slot == null || slot.count == 0) {
+            return false;
+        }
+        byte[] keyUtf8 = utf8(key);
+        long keyHash = Xxh64.hash(keyUtf8, 0, keyUtf8.length, 0L);
+        return slot.contains(keyUtf8, keyHash);
+    }
+
+    private static Slot findExactSlot(Slot[] snap, String key) {
+        byte[] keyUtf8 = utf8(key);
+        long keyHash = Xxh64.hash(keyUtf8, 0, keyUtf8.length, 0L);
+        for (int i = 0; i < MAX_SLOTS; i++) {
+            Slot s = snap[i];
+            if (s != null && s.count != 0 && s.contains(keyUtf8, keyHash)) {
+                return s;
             }
         }
         return null;
@@ -1885,10 +1963,21 @@ public final class VirtualPackV2 {
         }
     }
 
+    private static final class LegacyTextureHit {
+        static final LegacyTextureHit MISS = new LegacyTextureHit(null, LEGACY_TEX_MISS);
+        final Slot slot;
+        final String key;
+
+        LegacyTextureHit(Slot slot, String key) {
+            this.slot = slot;
+            this.key = key;
+        }
+    }
+
     private static final class PublishedSlots {
         final Slot[] slots;
         final ConcurrentHashMap<String, byte[]> modelCache = new ConcurrentHashMap<String, byte[]>();
-        final ConcurrentHashMap<String, String> legacyTextureCache = new ConcurrentHashMap<String, String>();
+        final ConcurrentHashMap<String, LegacyTextureHit> legacyTextureCache = new ConcurrentHashMap<String, LegacyTextureHit>();
         final AtomicInteger legacyTextureResolves = new AtomicInteger();
 
         PublishedSlots(Slot[] slots) {
@@ -1934,15 +2023,15 @@ public final class VirtualPackV2 {
         return false;
     }
 
-    private static String resolveLegacyTextureTargetKey(PublishedSlots pub, String namespace, String basePngPath) {
-        String direct = findDirectOrFlatLegacyTextureKey(pub.slots, namespace, basePngPath);
+    private static LegacyTextureHit resolveLegacyTextureTarget(PublishedSlots pub, String namespace, String basePngPath) {
+        LegacyTextureHit direct = findDirectOrFlatLegacyTexture(pub.slots, namespace, basePngPath);
         if (direct != null) {
             return direct;
         }
         return resolveExtendedLegacyTexture(pub, namespace, basePngPath);
     }
 
-    private static String findDirectOrFlatLegacyTextureKey(Slot[] snap, String namespace, String basePngPath) {
+    private static LegacyTextureHit findDirectOrFlatLegacyTexture(Slot[] snap, String namespace, String basePngPath) {
         String primaryKey = PFX_ASSETS + namespace + "/" + basePngPath;
         byte[] primaryUtf8 = utf8(primaryKey);
         long primaryHash = Xxh64.hash(primaryUtf8, 0, primaryUtf8.length, 0L);
@@ -1970,37 +2059,39 @@ public final class VirtualPackV2 {
                 continue;
             }
             if (s.contains(primaryUtf8, primaryHash)) {
-                return primaryKey;
+                return new LegacyTextureHit(s, primaryKey);
             }
             if (s.contains(colonUtf8, colonHash)) {
-                return colonKey;
+                return new LegacyTextureHit(s, colonKey);
             }
             if (mappedUtf8 != null) {
                 if (s.contains(mappedUtf8, mappedHash)) {
-                    return mappedKey;
+                    return new LegacyTextureHit(s, mappedKey);
                 }
                 if (s.contains(mappedColonUtf8, mappedColonHash)) {
-                    return mappedColonKey;
+                    return new LegacyTextureHit(s, mappedColonKey);
                 }
             }
         }
         return null;
     }
 
-    private static String resolveExtendedLegacyTexture(PublishedSlots pub, String namespace, String basePngPath) {
+    private static LegacyTextureHit resolveExtendedLegacyTexture(PublishedSlots pub, String namespace, String basePngPath) {
         String cacheKey = namespace + ":" + basePngPath;
-        ConcurrentHashMap<String, String> cache = pub.legacyTextureCache;
-        String cached = cache.get(cacheKey);
+        ConcurrentHashMap<String, LegacyTextureHit> cache = pub.legacyTextureCache;
+        LegacyTextureHit cached = cache.get(cacheKey);
         if (cached != null) {
-            return cached.isEmpty() ? null : cached;
+            return cached == LegacyTextureHit.MISS ? null : cached;
         }
         pub.legacyTextureResolves.incrementAndGet();
-        String resolved = computeExtendedLegacyTexture(pub, namespace, basePngPath);
-        String stored = resolved != null ? resolved : LEGACY_TEX_MISS;
+        String resolvedKey = computeExtendedLegacyTexture(pub, namespace, basePngPath);
+        Slot winningSlot = resolvedKey != null ? findExactSlot(pub.slots, resolvedKey) : null;
+        LegacyTextureHit resolved = winningSlot != null ? new LegacyTextureHit(winningSlot, resolvedKey) : null;
+        LegacyTextureHit stored = resolved != null ? resolved : LegacyTextureHit.MISS;
         if (cache.size() < MAX_LEGACY_TEX_CACHE_ENTRIES) {
-            String prev = cache.putIfAbsent(cacheKey, stored);
+            LegacyTextureHit prev = cache.putIfAbsent(cacheKey, stored);
             if (prev != null) {
-                return prev.isEmpty() ? null : prev;
+                return prev == LegacyTextureHit.MISS ? null : prev;
             }
         }
         return resolved;
@@ -2032,7 +2123,8 @@ public final class VirtualPackV2 {
         }
         // Step 4: cross-folder fallback for block-items.
         String blockBasePath = PFX_TEX_BLOCKS + id + SFX_PNG;
-        hit = findDirectOrFlatLegacyTextureKey(pub.slots, ns, blockBasePath);
+        LegacyTextureHit directHit = findDirectOrFlatLegacyTexture(pub.slots, ns, blockBasePath);
+        hit = directHit != null ? directHit.key : null;
         if (hit != null) {
             return hit;
         }
@@ -2496,17 +2588,35 @@ public final class VirtualPackV2 {
         return null;
     }
 
-    private static boolean containsExactAcrossSlots(Slot[] snap, String key) {
-        byte[] keyUtf8 = utf8(key);
-        long keyHash = Xxh64.hash(keyUtf8, 0, keyUtf8.length, 0L);
+    private static boolean containsCanonicalAcrossSlots(
+        Slot[] snap,
+        String dirPrefix,
+        String colonPrefix,
+        String rel
+    ) {
+        byte[] dirUtf8 = utf8(dirPrefix + rel);
+        long dirHash = Xxh64.hash(dirUtf8, 0, dirUtf8.length, 0L);
+        byte[] colonUtf8 = null;
+        long colonHash = 0L;
+        if (colonPrefix != null) {
+            colonUtf8 = utf8(colonPrefix + rel);
+            colonHash = Xxh64.hash(colonUtf8, 0, colonUtf8.length, 0L);
+        }
         for (int i = 0; i < MAX_SLOTS; i++) {
             Slot s = snap[i];
-            if (s != null && s.count != 0 && s.contains(keyUtf8, keyHash)) {
+            if (s == null || s.count == 0) {
+                continue;
+            }
+            if (s.contains(dirUtf8, dirHash)) {
+                return true;
+            }
+            if (colonUtf8 != null && s.contains(colonUtf8, colonHash)) {
                 return true;
             }
         }
         return false;
     }
+
 
     private static byte[] maybeNormalizeClientModel(
         Slot[] snap,
@@ -2522,7 +2632,7 @@ public final class VirtualPackV2 {
             || path.startsWith(PFX_MODELS_FALLBACK)) {
             return raw;
         }
-        if (!mightNeedModelNormalization(raw)) {
+        if (!mightNeedModelNormalization(raw, mcVersion)) {
             return raw;
         }
         String cacheKey = namespace + ":" + path;
@@ -2532,19 +2642,34 @@ public final class VirtualPackV2 {
                 return cached == MODEL_UNMODIFIED ? raw : cached.clone();
             }
         }
-        byte[] normalized = normalizeClientModel(snap, mcVersion, namespace, path, raw);
+        byte[] normalized = normalizeClientModel(snap, mcVersion, namespace, path, raw, null);
         if (cache != null && cache.size() < MAX_MODEL_CACHE_ENTRIES) {
             cache.putIfAbsent(cacheKey, normalized != null ? normalized : MODEL_UNMODIFIED);
         }
         return normalized != null ? normalized.clone() : raw;
     }
 
-    private static boolean mightNeedModelNormalization(byte[] raw) {
+    private static boolean mightNeedModelNormalization(byte[] raw, int mcVersion) {
+        if (mightNeedCustomModelRewrite(raw)) {
+            return true;
+        }
+        return mcVersion >= HostAbi.MC_26_1_2 && mightNeedModel26PostPass(raw);
+    }
+
+    private static boolean mightNeedCustomModelRewrite(byte[] raw) {
         return containsAscii(raw, "loader")
             || containsAscii(raw, "children")
             || containsAscii(raw, "nothing")
             || containsAscii(raw, "builtin/entity")
             || containsAscii(raw, PARENT_NEOFORGE_BUCKET)
+            || containsAscii(raw, "\\u");
+    }
+
+    private static boolean mightNeedModel26PostPass(byte[] raw) {
+        return containsAscii(raw, "\"uv\"")
+            || containsAscii(raw, PFX_SPRITE_ITEM)
+            || containsAscii(raw, "overrides")
+            || (containsAscii(raw, "textures") && !containsAscii(raw, "particle"))
             || containsAscii(raw, "\\u");
     }
 
@@ -2578,7 +2703,8 @@ public final class VirtualPackV2 {
         int mcVersion,
         String namespace,
         String path,
-        byte[] raw
+        byte[] raw,
+        Set<String> outBlockAtlasItems
     ) {
         String text = decodeStrictUtf8(raw);
         if (text == null) {
@@ -2589,6 +2715,7 @@ public final class VirtualPackV2 {
             return null;
         }
         JsonObj root = (JsonObj) parsed;
+        boolean is26 = mcVersion >= HostAbi.MC_26_1_2;
         String rel = path.substring(PFX_MODELS.length());
         String loader = root.getString("loader");
         boolean hasCustomLoader = loader != null && isNonMinecraftNamespaced(loader);
@@ -2618,13 +2745,18 @@ public final class VirtualPackV2 {
                 PFX_MODELS_FALLBACK + rel
             );
             if (fallback != null && fallback.length > 0 && decodeStrictUtf8(fallback) != null) {
-                return fallback;
+                return is26
+                    ? applyModel26PostPassToBytes(snap, namespace, rel, fallback, outBlockAtlasItems)
+                    : fallback;
             }
         }
 
         // 2a. Normalize neoforge:fluid_container into a clean vanilla item/generated model.
         if (LOADER_NEOFORGE_FLUID_CONTAINER.equals(loader)) {
-            return synthesizeGeneratedItem(resolveFluidContainerTexture(snap, mcVersion, root, namespace));
+            byte[] synth = synthesizeGeneratedItem(resolveFluidContainerTexture(snap, mcVersion, root, namespace));
+            return (is26 && rel.startsWith(PFX_SPRITE_BLOCK))
+                ? applyModel26PostPassToBytes(snap, namespace, rel, synth, outBlockAtlasItems)
+                : synth;
         }
 
         // 2b. Recursively resolve and flatten composite, modloaded, separate_transforms,
@@ -2640,13 +2772,19 @@ public final class VirtualPackV2 {
             visiting.add(namespace + ":" + path);
             JsonObj flattened = flattenCustomModel(snap, mcVersion, root, namespace, visiting);
             if (flattened != null) {
+                if (is26) {
+                    applyModel26PostPass(snap, namespace, rel, flattened, outBlockAtlasItems);
+                }
                 return serializeJson(flattened);
             }
         }
 
         // 2c. Rewrite missing parent "neoforge:item/bucket" to vanilla item/generated.
         if (isNeoForgeBucketParent) {
-            return rewriteNeoForgeBucketParent(root, hasElements);
+            byte[] rewritten = rewriteNeoForgeBucketParent(root, hasElements);
+            return is26
+                ? applyModel26PostPassToBytes(snap, namespace, rel, rewritten, outBlockAtlasItems)
+                : rewritten;
         }
 
         // 3. Remaining custom loader with a textures map (and no elements or geometry parent):
@@ -2654,12 +2792,549 @@ public final class VirtualPackV2 {
         if (hasCustomLoader && !hasElements && !hasGeometryParent) {
             String best = pickBestTexture(root.getObject("textures"));
             if (best != null) {
-                return rel.startsWith("item/")
+                byte[] synth = rel.startsWith("item/")
                     ? synthesizeGeneratedItem(best)
                     : synthesizeCubeAllBlock(best);
+                return is26
+                    ? applyModel26PostPassToBytes(snap, namespace, rel, synth, outBlockAtlasItems)
+                    : synth;
             }
         }
+
+        // 4. Minecraft 26.1.2+ compatibility post-pass (UV bounds, atlas split, overrides, particle).
+        if (is26 && applyModel26PostPass(snap, namespace, rel, root, outBlockAtlasItems)) {
+            return serializeJson(root);
+        }
         return null;
+    }
+
+    private static byte[] applyModel26PostPassToBytes(
+        Slot[] snap,
+        String namespace,
+        String rel,
+        byte[] bytes,
+        Set<String> outBlockAtlasItems
+    ) {
+        if (bytes == null || bytes.length == 0 || !mightNeedModel26PostPass(bytes)) {
+            return bytes;
+        }
+        String text = decodeStrictUtf8(bytes);
+        if (text == null) {
+            return bytes;
+        }
+        JsonVal parsed = new StrictJsonParser(text, MAX_MODEL_JSON_DEPTH).parse();
+        if (!(parsed instanceof JsonObj)) {
+            return bytes;
+        }
+        JsonObj obj = (JsonObj) parsed;
+        if (applyModel26PostPass(snap, namespace, rel, obj, outBlockAtlasItems)) {
+            return serializeJson(obj);
+        }
+        return bytes;
+    }
+
+    private static boolean applyModel26PostPass(
+        Slot[] snap,
+        String namespace,
+        String rel,
+        JsonObj root,
+        Set<String> outBlockAtlasItems
+    ) {
+        boolean changed = false;
+        if (rewriteLegacyOverridesOnlyFor26(namespace, rel, root)) {
+            changed = true;
+        }
+        if (sanitizeModelUvsFor26(root)) {
+            changed = true;
+        }
+        if (rewriteBlockAtlasItemTexturesFor26(snap, rel, root, outBlockAtlasItems)) {
+            changed = true;
+        }
+        if (ensureParticleTextureFor26(snap, namespace, rel, root)) {
+            changed = true;
+        }
+        return changed;
+    }
+
+    private static boolean rewriteLegacyOverridesOnlyFor26(String namespace, String rel, JsonObj root) {
+        if (root.getObject("textures") != null || root.getArray("elements") != null) {
+            return false;
+        }
+        String parent = root.getString("parent");
+        if (!PARENT_ITEM_GENERATED.equals(parent) && !PARENT_MC_ITEM_GENERATED.equals(parent)) {
+            return false;
+        }
+        JsonArr overrides = root.getArray("overrides");
+        if (overrides == null || overrides.items.isEmpty()) {
+            return false;
+        }
+        String selfId = namespace + ":" + rel.substring(0, rel.length() - SFX_JSON.length());
+        for (int i = 0; i < overrides.items.size(); i++) {
+            JsonVal item = overrides.items.get(i);
+            if (!(item instanceof JsonObj)) {
+                continue;
+            }
+            String target = ((JsonObj) item).getString("model");
+            if (isSafeResourceRef(target) && !selfId.equals(normalizeResourceId(target))) {
+                root.put("parent", new JsonStr(target));
+                root.fields.remove("overrides");
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean sanitizeModelUvsFor26(JsonObj root) {
+        JsonArr elements = root.getArray("elements");
+        if (elements == null || elements.items.isEmpty()) {
+            return false;
+        }
+        boolean anyOutOfRange = false;
+        boolean anyAbove16U = false;
+        boolean anyAbove16V = false;
+        double[] uvVals = new double[4];
+        for (int ei = 0; ei < elements.items.size(); ei++) {
+            JsonVal ev = elements.items.get(ei);
+            if (!(ev instanceof JsonObj)) {
+                continue;
+            }
+            JsonObj faces = ((JsonObj) ev).getObject("faces");
+            if (faces == null || faces.fields.isEmpty()) {
+                continue;
+            }
+            for (JsonVal fv : faces.fields.values()) {
+                if (!(fv instanceof JsonObj)) {
+                    continue;
+                }
+                JsonArr uv = ((JsonObj) fv).getArray("uv");
+                if (!readUvQuad(uv, uvVals)) {
+                    continue;
+                }
+                for (int k = 0; k < 4; k++) {
+                    double v = uvVals[k];
+                    if (!Double.isFinite(v) || v < MIN_UV_COORD || v > MAX_UV_COORD) {
+                        anyOutOfRange = true;
+                        if (Double.isFinite(v) && v > MAX_UV_COORD) {
+                            if (k == 0 || k == 2) {
+                                anyAbove16U = true;
+                            } else {
+                                anyAbove16V = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (!anyOutOfRange) {
+            return false;
+        }
+
+        double factorU = 1.0;
+        double factorV = 1.0;
+        boolean scaled = false;
+        JsonArr ts = root.getArray("texture_size");
+        if (ts != null && ts.items.size() == 2) {
+            double[] dims = new double[2];
+            if (parseJsonDouble(ts.items.get(0), dims, 0)
+                && parseJsonDouble(ts.items.get(1), dims, 1)
+                && Double.isFinite(dims[0]) && Double.isFinite(dims[1])
+                && dims[0] > 0.0 && dims[1] > 0.0
+                && ((anyAbove16U && dims[0] > MAX_UV_COORD) || (anyAbove16V && dims[1] > MAX_UV_COORD))) {
+                factorU = dims[0] > MAX_UV_COORD ? (MAX_UV_COORD / dims[0]) : 1.0;
+                factorV = dims[1] > MAX_UV_COORD ? (MAX_UV_COORD / dims[1]) : 1.0;
+                scaled = true;
+            }
+        }
+
+        for (int ei = 0; ei < elements.items.size(); ei++) {
+            JsonVal ev = elements.items.get(ei);
+            if (!(ev instanceof JsonObj)) {
+                continue;
+            }
+            JsonObj faces = ((JsonObj) ev).getObject("faces");
+            if (faces == null || faces.fields.isEmpty()) {
+                continue;
+            }
+            for (JsonVal fv : faces.fields.values()) {
+                if (!(fv instanceof JsonObj)) {
+                    continue;
+                }
+                JsonArr uv = ((JsonObj) fv).getArray("uv");
+                if (!readUvQuad(uv, uvVals)) {
+                    continue;
+                }
+                for (int k = 0; k < 4; k++) {
+                    double orig = uvVals[k];
+                    boolean out = !Double.isFinite(orig) || orig < MIN_UV_COORD || orig > MAX_UV_COORD;
+                    if (!scaled && !out) {
+                        continue;
+                    }
+                    double next;
+                    if (Double.isNaN(orig) || orig == Double.NEGATIVE_INFINITY) {
+                        next = MIN_UV_COORD;
+                    } else if (orig == Double.POSITIVE_INFINITY) {
+                        next = MAX_UV_COORD;
+                    } else {
+                        next = orig * ((k == 0 || k == 2) ? factorU : factorV);
+                    }
+                    if (next < MIN_UV_COORD) {
+                        next = MIN_UV_COORD;
+                    } else if (next > MAX_UV_COORD) {
+                        next = MAX_UV_COORD;
+                    }
+                    uv.items.set(k, new JsonNum(formatUvNumber(next)));
+                }
+            }
+        }
+        return true;
+    }
+
+    private static boolean readUvQuad(JsonArr uv, double[] out) {
+        if (uv == null || uv.items.size() != 4) {
+            return false;
+        }
+        for (int k = 0; k < 4; k++) {
+            if (!parseJsonDouble(uv.items.get(k), out, k)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean parseJsonDouble(JsonVal val, double[] out, int idx) {
+        if (!(val instanceof JsonNum)) {
+            return false;
+        }
+        try {
+            out[idx] = Double.parseDouble(((JsonNum) val).raw);
+            return true;
+        } catch (NumberFormatException e) {
+            return false;
+        }
+    }
+
+    private static String formatUvNumber(double v) {
+        if (!Double.isFinite(v) || v <= MIN_UV_COORD) {
+            return "0";
+        }
+        if (v >= MAX_UV_COORD) {
+            return "16";
+        }
+        double rounded = Math.rint(v);
+        if (v == rounded) {
+            return Integer.toString((int) rounded);
+        }
+        return BigDecimal.valueOf(v).stripTrailingZeros().toPlainString();
+    }
+
+    private static boolean rewriteBlockAtlasItemTexturesFor26(
+        Slot[] snap,
+        String rel,
+        JsonObj root,
+        Set<String> outBlockAtlasItems
+    ) {
+        JsonObj textures = root.getObject("textures");
+        if (textures == null || textures.fields.isEmpty()) {
+            return false;
+        }
+        boolean isBlock = rel.startsWith(PFX_SPRITE_BLOCK);
+        boolean shouldRewrite = isBlock;
+        if (!isBlock && rel.startsWith(PFX_SPRITE_ITEM)) {
+            boolean hasBlock = false;
+            boolean hasItem = false;
+            for (JsonVal v : textures.fields.values()) {
+                String sprite = extractTextureSprite(v);
+                if (sprite == null) {
+                    continue;
+                }
+                if (canonicalSpriteHasPrefix(sprite, PFX_SPRITE_BLOCK)) {
+                    hasBlock = true;
+                } else {
+                    String canonItem = canonicalItemTextureId(sprite);
+                    if (canonItem != null && shouldAliasItemTextureForBlockAtlas(snap, canonItem)) {
+                        hasItem = true;
+                    }
+                }
+                if (hasBlock && hasItem) {
+                    shouldRewrite = true;
+                    break;
+                }
+            }
+        }
+        if (!shouldRewrite) {
+            return false;
+        }
+        boolean changed = false;
+        for (Map.Entry<String, JsonVal> e : textures.fields.entrySet()) {
+            JsonVal v = e.getValue();
+            if (v instanceof JsonStr) {
+                String canon = canonicalItemTextureId(((JsonStr) v).value);
+                if (canon != null && shouldAliasItemTextureForBlockAtlas(snap, canon)) {
+                    if (outBlockAtlasItems != null) {
+                        outBlockAtlasItems.add(canon);
+                    }
+                    e.setValue(new JsonStr(blockAtlasAliasForCanonicalItem(canon)));
+                    changed = true;
+                }
+            } else if (v instanceof JsonObj) {
+                JsonObj matObj = (JsonObj) v;
+                String canon = canonicalItemTextureId(matObj.getString("sprite"));
+                if (canon != null && shouldAliasItemTextureForBlockAtlas(snap, canon)) {
+                    if (outBlockAtlasItems != null) {
+                        outBlockAtlasItems.add(canon);
+                    }
+                    matObj.put("sprite", new JsonStr(blockAtlasAliasForCanonicalItem(canon)));
+                    changed = true;
+                }
+            }
+        }
+        return changed;
+    }
+
+    private static String extractTextureSprite(JsonVal v) {
+        if (v instanceof JsonStr) {
+            return ((JsonStr) v).value;
+        }
+        if (v instanceof JsonObj) {
+            return ((JsonObj) v).getString("sprite");
+        }
+        return null;
+    }
+
+    private static boolean canonicalSpriteHasPrefix(String rawTex, String spritePrefix) {
+        if (rawTex == null || rawTex.isEmpty() || rawTex.charAt(0) == '#') {
+            return false;
+        }
+        int colon = rawTex.indexOf(':');
+        String sub = colon < 0 ? rawTex : rawTex.substring(colon + 1);
+        return sub.startsWith(spritePrefix) && sub.length() > spritePrefix.length();
+    }
+
+    private static String canonicalItemTextureId(String rawTex) {
+        if (rawTex == null || rawTex.isEmpty() || rawTex.charAt(0) == '#') {
+            return null;
+        }
+        String ns;
+        String sub;
+        int colon = rawTex.indexOf(':');
+        if (colon < 0) {
+            ns = NS_MINECRAFT;
+            sub = rawTex;
+        } else {
+            ns = rawTex.substring(0, colon);
+            sub = rawTex.substring(colon + 1);
+        }
+        if (!sub.startsWith(PFX_SPRITE_ITEM) || sub.length() <= PFX_SPRITE_ITEM.length()) {
+            return null;
+        }
+        String rest = sub.substring(PFX_SPRITE_ITEM.length());
+        if (!isSafeNamespace(ns) || !isSafePath(rest)) {
+            return null;
+        }
+        return ns + ":" + PFX_SPRITE_ITEM + rest;
+    }
+
+    private static String blockAtlasAliasForCanonicalItem(String canonicalItemTex) {
+        int colon = canonicalItemTex.indexOf(':');
+        String ns = canonicalItemTex.substring(0, colon);
+        String rest = canonicalItemTex.substring(colon + 1 + PFX_SPRITE_ITEM.length());
+        return ns + ":" + PFX_MARROW_ITEM_ALIAS + rest;
+    }
+
+    private static boolean shouldAliasItemTextureForBlockAtlas(Slot[] snap, String canonicalItemTex) {
+        int colon = canonicalItemTex.indexOf(':');
+        String ns = canonicalItemTex.substring(0, colon);
+        if (NS_MINECRAFT.equals(ns)) {
+            return true;
+        }
+        String sub = canonicalItemTex.substring(colon + 1);
+        return containsCanonicalAcrossSlots(snap, PFX_ASSETS + ns + "/", ns + ":", PFX_TEXTURES + sub + SFX_PNG);
+    }
+
+    private static boolean ensureParticleTextureFor26(Slot[] snap, String namespace, String rel, JsonObj root) {
+        JsonObj textures = root.getObject("textures");
+        if (textures == null || textures.fields.containsKey("particle")) {
+            return false;
+        }
+        String picked = pickBestTexture(textures);
+        if (picked == null) {
+            return false;
+        }
+        if (parentChainProvidesParticle(snap, namespace, rel, root.getString("parent"))) {
+            return false;
+        }
+        textures.put("particle", new JsonStr(picked));
+        return true;
+    }
+
+    private static boolean parentChainProvidesParticle(
+        Slot[] snap,
+        String selfNs,
+        String selfRel,
+        String initialParent
+    ) {
+        String cur = initialParent;
+        Set<String> visited = null;
+        String selfSub = selfRel.substring(0, selfRel.length() - SFX_JSON.length());
+        for (int depth = 0; depth < MAX_MODEL_FLATTEN_DEPTH; depth++) {
+            if (cur == null || cur.isEmpty()) {
+                return false;
+            }
+            if (PARENT_BLOCK_BASE.equals(cur) || PARENT_MC_BLOCK_BASE.equals(cur)
+                || PARENT_BLOCK_CUBE.equals(cur) || PARENT_MC_BLOCK_CUBE.equals(cur)) {
+                return false;
+            }
+            String ns;
+            String sub;
+            int colon = cur.indexOf(':');
+            if (colon < 0) {
+                ns = NS_MINECRAFT;
+                sub = cur;
+            } else {
+                ns = cur.substring(0, colon);
+                sub = cur.substring(colon + 1);
+            }
+            if (NS_MINECRAFT.equals(ns)) {
+                return true;
+            }
+            if (!isSafeNamespace(ns) || !isSafePath(sub)) {
+                return true;
+            }
+            if (visited == null) {
+                visited = new HashSet<String>();
+                visited.add(selfNs + ":" + selfSub);
+            }
+            if (!visited.add(ns + ":" + sub)) {
+                return true;
+            }
+            byte[] raw = lookupCanonicalAcrossSlots(snap, PFX_ASSETS + ns + "/", ns + ":", PFX_MODELS + sub + SFX_JSON);
+            if (raw == null || raw.length == 0) {
+                return true;
+            }
+            String text = decodeStrictUtf8(raw);
+            if (text == null) {
+                return true;
+            }
+            JsonVal parsed = new StrictJsonParser(text, MAX_MODEL_JSON_DEPTH).parse();
+            if (!(parsed instanceof JsonObj)) {
+                return true;
+            }
+            JsonObj pObj = (JsonObj) parsed;
+            JsonObj pTex = pObj.getObject("textures");
+            if (pTex != null && pTex.fields.containsKey("particle")) {
+                return true;
+            }
+            String pLoader = pObj.getString("loader");
+            if (pLoader != null && isNonMinecraftNamespaced(pLoader)) {
+                return true;
+            }
+            cur = pObj.getString("parent");
+        }
+        return true;
+    }
+
+    private static boolean isSafeResourceRef(String ref) {
+        if (ref == null || ref.isEmpty()) {
+            return false;
+        }
+        int colon = ref.indexOf(':');
+        if (colon < 0) {
+            return isSafePath(ref);
+        }
+        return isSafeNamespace(ref.substring(0, colon)) && isSafePath(ref.substring(colon + 1));
+    }
+
+    private static TreeSet<String> collectBlockAtlasItemAliases(
+        Slot[] snap,
+        int mcVersion,
+        Map<String, TreeSet<String>> clientMap
+    ) {
+        TreeSet<String> aliases = new TreeSet<String>();
+        for (Map.Entry<String, TreeSet<String>> nsEntry : clientMap.entrySet()) {
+            String ns = nsEntry.getKey();
+            String dirPrefix = PFX_ASSETS + ns + "/";
+            String colonPrefix = ns + ":";
+            for (String rel : nsEntry.getValue()) {
+                if (!rel.endsWith(SFX_JSON) || rel.startsWith(PFX_MODELS_FALLBACK)) {
+                    continue;
+                }
+                boolean isBlock = rel.startsWith(PFX_MODELS_BLOCK);
+                boolean isItem = !isBlock && rel.startsWith(PFX_MODELS_ITEM);
+                if (!isBlock && !isItem) {
+                    continue;
+                }
+                byte[] raw = lookupCanonicalAcrossSlots(snap, dirPrefix, colonPrefix, rel);
+                if (raw == null || raw.length == 0) {
+                    continue;
+                }
+                if (isBlock) {
+                    if (!containsAscii(raw, PFX_SPRITE_ITEM) && !mightNeedCustomModelRewrite(raw)) {
+                        continue;
+                    }
+                } else {
+                    if ((!containsAscii(raw, PFX_SPRITE_ITEM) || !containsAscii(raw, PFX_SPRITE_BLOCK))
+                        && !mightNeedCustomModelRewrite(raw)) {
+                        continue;
+                    }
+                }
+                normalizeClientModel(snap, mcVersion, ns, rel, raw, aliases);
+            }
+        }
+        return aliases;
+    }
+
+    private static byte[] mergeBlocksAtlasSources(byte[] existingAtlas, TreeSet<String> blockAtlasItems) {
+        JsonObj root = null;
+        JsonArr sources = null;
+        if (existingAtlas != null && existingAtlas.length > 0) {
+            String text = decodeStrictUtf8(existingAtlas);
+            if (text != null) {
+                JsonVal parsed = new StrictJsonParser(text, MAX_MODEL_JSON_DEPTH).parse();
+                if (parsed instanceof JsonObj) {
+                    JsonObj obj = (JsonObj) parsed;
+                    JsonArr existingSources = obj.getArray("sources");
+                    if (existingSources != null) {
+                        root = obj;
+                        sources = existingSources;
+                    }
+                }
+            }
+        }
+        if (root == null) {
+            root = new JsonObj();
+            sources = new JsonArr();
+            root.put("sources", sources);
+        }
+        Set<String> existingSprites = new HashSet<String>();
+        for (int i = 0; i < sources.items.size(); i++) {
+            JsonVal v = sources.items.get(i);
+            if (!(v instanceof JsonObj)) {
+                continue;
+            }
+            JsonObj entry = (JsonObj) v;
+            String sprite = entry.getString("sprite");
+            if (sprite == null) {
+                String type = entry.getString("type");
+                if ("single".equals(type) || ATLAS_SOURCE_SINGLE.equals(type)) {
+                    sprite = entry.getString("resource");
+                }
+            }
+            String norm = normalizeResourceId(sprite);
+            if (norm != null) {
+                existingSprites.add(norm);
+            }
+        }
+        for (String canonicalItem : blockAtlasItems) {
+            String spriteAlias = blockAtlasAliasForCanonicalItem(canonicalItem);
+            if (existingSprites.add(spriteAlias)) {
+                JsonObj src = new JsonObj();
+                src.put("type", new JsonStr(ATLAS_SOURCE_SINGLE));
+                src.put("resource", new JsonStr(canonicalItem));
+                src.put("sprite", new JsonStr(spriteAlias));
+                sources.add(src);
+            }
+        }
+        return serializeJson(root);
     }
 
     private static byte[] rewriteNeoForgeBucketParent(JsonObj root, boolean hasElements) {
@@ -3750,6 +4425,7 @@ public final class VirtualPackV2 {
         final Set<String> excludedServerKeys;
         final int skippedInvalidEntries;
         final int deferredServerDataEntries;
+        final byte[] mergedBlocksAtlas;
 
         IndexSnapshot(
             Slot[] slots,
@@ -3759,7 +4435,8 @@ public final class VirtualPackV2 {
             Map<String, String[]> serverPaths,
             Set<String> excludedServerKeys,
             int skippedInvalidEntries,
-            int deferredServerDataEntries
+            int deferredServerDataEntries,
+            byte[] mergedBlocksAtlas
         ) {
             this.slots = slots;
             this.clientNamespaces = clientNamespaces;
@@ -3769,6 +4446,7 @@ public final class VirtualPackV2 {
             this.excludedServerKeys = excludedServerKeys;
             this.skippedInvalidEntries = skippedInvalidEntries;
             this.deferredServerDataEntries = deferredServerDataEntries;
+            this.mergedBlocksAtlas = mergedBlocksAtlas;
         }
     }
 
