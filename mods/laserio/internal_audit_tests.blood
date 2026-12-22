@@ -1,0 +1,1135 @@
+namespace laserio
+
+// Targeted regression, conservation, overflow, UTF-8 boundary, cycle-safety,
+// CardCloner anti-dupe, MCP1/MTLV corruption, NaN/Inf render/GUI, UI ID uniqueness,
+// and `@budget(max_heap_allocs: 0)` tests for `mods/laserio/`.
+//
+// All private items use the `lia_` / `LIA_` prefix to avoid sibling collisions.
+
+priv fn lia_repeat_bytes(pat: [u8], count: u64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pat.len() * count)
+    let i: u64 = 0u64
+    while i < count {
+        b.push_bytes(pat)
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn lia_make_nbt_string_compound(val: [u8]) -> Vec<u8> {
+    let mutf: Vec<u8> = match prim.utf8_bytes_encode_to_mutf8(val) {
+        .Some(m) => move m,
+        .None => Vec.new<u8>(),
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(10u64 + mutf.len())
+    b.push_byte(nbt.TAG_COMPOUND)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_byte(nbt.TAG_STRING)
+    b.push_byte(0u8)
+    b.push_byte(1u8)
+    b.push_byte('s')
+    b.push_byte(((mutf.len() >> 8u64) & 0xFFu64).to_u8())
+    b.push_byte((mutf.len() & 0xFFu64).to_u8())
+    b.push_bytes(mutf.view_of())
+    b.push_byte(nbt.TAG_END)
+    let out: Vec<u8> = Vec.with_capacity<u8>(b.len())
+    let raw: [u8] = b.view_of()
+    let i: u64 = 0u64
+    while i < raw.len() {
+        out.push(raw[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn lia_empty_gui_input() -> LioGuiInput {
+    LioGuiInput {
+        mods_mask: 0u8,
+        scroll_y: 0.0f32,
+        mouse_buttons: 0u32,
+        mouse_pressed: 0u32,
+        cursor_empty: true,
+        cursor_has_cloner: false,
+    }
+}
+
+priv fn lia_assert_unique_nonempty_ui_ids(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    let (ok, count): (bool, u64) = std.sync.Shared.with_mutex<marrow.SimState, (bool, u64)>(s, |mut st: marrow.SimState| -> (bool, u64) {
+        let n: u64 = st.tree.len()
+        let i: u64 = 0u64
+        while i < n {
+            if st.tree[i].id.len() == 0u64 {
+                return (false, i)
+            }
+            let j: u64 = i + 1u64
+            while j < n {
+                if st.tree[i].id == st.tree[j].id {
+                    return (false, i * 10_000u64 + j)
+                }
+                j += 1u64
+            }
+            i += 1u64
+        }
+        (true, n)
+    })
+    assert ok && count > 0u64
+}
+
+priv fn lia_count_player_item(pid: u32, key: resource.ResourceKey) -> i64 needs { marrow.WorldRead } {
+    let total: i64 = 0i64
+    let slot: u16 = 0u16
+    while slot < LASERIO_PLAYER_INV_SLOTS {
+        let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, slot)
+        if !marrow.stack_handle_is_empty(sh) && sh.key.bits == key.bits {
+            total += sh.amount
+        }
+        slot += 1u16
+    }
+    total
+}
+
+priv fn lia_count_player_item_kind(pid: u32, item_id: u32) -> i64 needs { marrow.WorldRead } {
+    let total: i64 = 0i64
+    let slot: u16 = 0u16
+    while slot < LASERIO_PLAYER_INV_SLOTS {
+        let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, slot)
+        if !marrow.stack_handle_is_empty(sh) {
+            if laserio_item_id_from_resource_key(sh.key) == .Some(item_id) {
+                total += sh.amount
+            }
+        }
+        slot += 1u16
+    }
+    total
+}
+
+priv const LIA_HOOK_ITEM_ACTION: u16 = 35u16
+priv const LIA_FLAG_SNEAKING: u32 = 1u32 << 0u32
+
+priv fn lia_make_ev(
+    hook_id: u16,
+    pid: u32,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    face: u8,
+    flags: u32,
+    item_hash: u64,
+) -> marrow.EventContext {
+    let ev: marrow.EventContext = marrow.event_context_empty()
+    ev.hook_id = hook_id
+    ev.player_id = pid
+    ev.dim = dim
+    ev.x = x
+    ev.y = y
+    ev.z = z
+    ev.face = face
+    ev.flags = flags
+    ev.item_hash = item_hash
+    ev
+}
+
+priv fn lia_bytes_has_nonfinite_beam(buf: [u8], segs: u32) -> bool {
+    let i: u64 = 0u64
+    while i < segs.to_u64() {
+        let off: u64 = i * gpu.BEAM_SEGMENT_BYTES
+        if gpu.read_beam_segment_le(buf, off) is .Some(g) {
+            if !std.f32.is_finite(g.rel_start[0])
+                || !std.f32.is_finite(g.rel_start[1])
+                || !std.f32.is_finite(g.rel_start[2])
+                || !std.f32.is_finite(g.width)
+                || !std.f32.is_finite(g.rel_end[0])
+                || !std.f32.is_finite(g.rel_end[1])
+                || !std.f32.is_finite(g.rel_end[2])
+                || !std.f32.is_finite(g.glow_or_dash)
+            {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn lia_v32_has_nonfinite(b: mesh.Vertex32Builder) -> bool {
+    let raw: [u8] = b.verts.view_of()
+    let n: u64 = raw.len() / mesh.VERTEX32_BYTES
+    let i: u64 = 0u64
+    while i < n {
+        if mesh.read_vertex32_le(raw, i * mesh.VERTEX32_BYTES) is .Some(v) {
+            if !std.f32.is_finite(v.pos[0]) || !std.f32.is_finite(v.pos[1]) || !std.f32.is_finite(v.pos[2]) {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// 1. Fluid 81 u/mB exact saturation, card clamping, i64.MAX rate counters
+// ---------------------------------------------------------------------------
+
+test "lia_fluid_81_exact_saturation_and_card_clamping" {
+    assert FLUID_UNITS_PER_MB == 81i64
+    assert FLUID_UNITS_PER_BUCKET == 81_000i64
+    assert mb_to_fluid_units(resource.I64_MIN) == 0i64
+    assert mb_to_fluid_units(-1i64) == 0i64
+    assert mb_to_fluid_units(0i64) == 0i64
+    assert mb_to_fluid_units(1i64) == 81i64
+
+    let max_mb: i64 = resource.I64_MAX / 81i64
+    assert mb_to_fluid_units(max_mb) == max_mb * 81i64
+    assert mb_to_fluid_units(max_mb) == resource.I64_MAX - 25i64
+    assert mb_to_fluid_units(max_mb + 1i64) == resource.I64_MAX
+    assert mb_to_fluid_units(resource.I64_MAX) == resource.I64_MAX
+    assert mb_to_fluid_units(std.i32.MAX.to_i64()) == std.i32.MAX.to_i64() * 81i64
+
+    let max_b: i64 = resource.I64_MAX / 81_000i64
+    assert buckets_to_fluid_units(resource.I64_MIN) == 0i64
+    assert buckets_to_fluid_units(0i64) == 0i64
+    assert buckets_to_fluid_units(max_b) == max_b * 81_000i64
+    assert buckets_to_fluid_units(max_b) == resource.I64_MAX - 1807i64
+    assert buckets_to_fluid_units(max_b + 1i64) == resource.I64_MAX
+    assert buckets_to_fluid_units(resource.I64_MAX) == resource.I64_MAX
+
+    assert fluid_units_to_mb(resource.I64_MIN) == 0i64
+    assert fluid_units_to_mb(80i64) == 0i64
+    assert fluid_units_to_mb(81i64) == 1i64
+    assert fluid_units_to_mb(resource.I64_MAX) == max_mb
+
+    // Overclocker bounds (0..=4 card, 0..=8 node => 1..=9 ops/tick) and all 5 card kinds.
+    assert clamp_card_oc(0u8) == 0u8 && clamp_card_oc(4u8) == 4u8 && clamp_card_oc(255u8) == 4u8
+    assert clamp_node_oc(0u8) == 0u8 && clamp_node_oc(8u8) == 8u8 && clamp_node_oc(255u8) == 8u8
+    assert node_ops_per_tick(0u8) == 1u8 && node_ops_per_tick(8u8) == 9u8 && node_ops_per_tick(99u8) == 9u8
+
+    let kind: u8 = CARD_ITEM
+    while kind <= CARD_CHEMICAL {
+        let c: CardConfig = CardConfig.new(kind)
+        c.mode = 250u8
+        c.channel = 200u8
+        c.rs_channel = 199u8
+        c.rs_mode = 99u8
+        c.sneaky_face = -128i8
+        c.round_robin = 77u8
+        c.overclockers = 255u8
+        c.priority = -32_768i16
+        c.tick_speed = 0u16
+        c.extract_amt = resource.I64_MAX
+        CardConfig.sanitize(mut c, resource.I64_MAX)
+        assert c.channel < CHANNEL_COUNT && c.rs_channel < CHANNEL_COUNT
+        assert c.rs_mode == RS_MODE_IGNORED
+        assert c.sneaky_face == SNEAKY_DEFAULT
+        assert c.round_robin == RR_FALSE
+        assert c.priority == MIN_PRIORITY
+        assert c.tick_speed == card_min_tick_speed(kind, c.overclockers)
+        if kind == CARD_REDSTONE {
+            assert c.mode == RS_CARD_INPUT && c.overclockers == 0u8 && c.extract_amt == 0i64
+        } else {
+            assert c.mode == MODE_INSERT
+            if kind == CARD_ENERGY {
+                assert c.overclockers == 0u8 && c.extract_amt == resource.I64_MAX
+            } else {
+                assert c.overclockers == 4u8 && c.extract_amt == card_max_extract(kind, 4u8, resource.I64_MAX)
+            }
+        }
+        c.priority = 32_767i16
+        c.extract_amt = resource.I64_MIN
+        CardConfig.sanitize(mut c, resource.I64_MAX)
+        assert c.priority == MAX_PRIORITY
+        if kind != CARD_REDSTONE {
+            assert c.extract_amt == 1i64
+        }
+        kind += 1u8
+    }
+
+    // adjust_filter_count_slot saturates without overflowing on I64_MAX / I64_MIN.
+    let sess: storage.ContainerSession = new_filter_session(1u64, 1u32, 0i32, 0i32, 64i32, 0i32, FILTER_COUNT)
+    let water_h: u64 = content.id_hash("minecraft", "water")
+    assert sess.set_slot(FILTER_SLOT_GHOST_START, storage.SlotStack.new(water_h, 100i32, FILTER_COUNT_MB_MAX, 0u32))
+    assert adjust_filter_count_slot(mut sess, FILTER_SLOT_GHOST_START, resource.I64_MAX, content.RES_KIND_FLUID) == FILTER_COUNT_MB_MAX
+    assert adjust_filter_count_slot(mut sess, FILTER_SLOT_GHOST_START, resource.I64_MIN, content.RES_KIND_FLUID) == 0i32
+    assert storage.SlotStack.is_empty(sess.get_slot(FILTER_SLOT_GHOST_START))
+}
+
+test "lia_i64_max_energy_rate_saturation_and_negative_filter_target" {
+    let w: LaserWorld = LaserWorld.new(4u64)
+    w.max_fe_tick = resource.I64_MAX
+    let n0: u32 = LaserWorld.add_node(mut w, 0i32, graph.pack_pos(0i32, 64i32, 0i32), .Node, graph.DIR_DOWN)
+    let n1: u32 = LaserWorld.add_node(mut w, 0i32, graph.pack_pos(2i32, 64i32, 0i32), .Node, graph.DIR_DOWN)
+    let wr: LaserWrench = LaserWrench.new()
+    assert wrench_bind(mut wr, w, 0i32, graph.pack_pos(0i32, 64i32, 0i32), false) == .Bound
+    assert wrench_link(wr, mut w, 0i32, graph.pack_pos(2i32, 64i32, 0i32)) == .LinkedLocal
+
+    let ek: resource.ResourceKey = energy_key()
+    let invs: Vec<resource.Inventory> = Vec.new<resource.Inventory>()
+    invs.push(resource.Inventory.new(1u64, resource.I64_MAX))
+    invs.push(resource.Inventory.new(1u64, resource.I64_MAX))
+    assert resource.Inventory.insert(mut invs[0u64], ek, resource.I64_MAX - 10i64, false) == resource.I64_MAX - 10i64
+    // Negative slot limit must not reduce total capacity below positive slots.
+    let inv_neg: resource.Inventory = resource.Inventory.new(2u64, 1000i64)
+    inv_neg.limits[1u64] = -500i64
+    invs.push(move inv_neg)
+    invs.push(resource.Inventory.new(1u64, resource.I64_MAX))
+    assert resource.Inventory.insert(mut invs[3u64], ek, resource.I64_MAX - 10i64, false) == resource.I64_MAX - 10i64
+
+    LaserWorld.set_port(mut w, 0i32, graph.pack_pos(0i32, 65i32, 0i32), 0u32)
+    LaserWorld.set_port(mut w, 0i32, graph.pack_pos(0i32, 63i32, 0i32), 3u32)
+    LaserWorld.set_port(mut w, 0i32, graph.pack_pos(2i32, 65i32, 0i32), 1u32)
+    LaserWorld.set_port(mut w, 0i32, graph.pack_pos(2i32, 63i32, 0i32), 2u32)
+
+    let ext0: CardConfig = CardConfig.new(CARD_ENERGY)
+    ext0.mode = MODE_EXTRACT
+    ext0.channel = 0u8
+    ext0.extract_amt = resource.I64_MAX
+    assert LaserWorld.set_card(mut w, n0, graph.DIR_UP, 0u64, ext0)
+
+    let ext1: CardConfig = CardConfig.new(CARD_ENERGY)
+    ext1.mode = MODE_EXTRACT
+    ext1.channel = 1u8
+    ext1.extract_amt = resource.I64_MAX
+    assert LaserWorld.set_card(mut w, n0, graph.DIR_DOWN, 0u64, ext1)
+
+    let ins0: CardConfig = CardConfig.new(CARD_ENERGY)
+    ins0.mode = MODE_INSERT
+    ins0.channel = 0u8
+    assert LaserWorld.set_card(mut w, n1, graph.DIR_UP, 0u64, ins0)
+
+    let ins1: CardConfig = CardConfig.new(CARD_ENERGY)
+    ins1.mode = MODE_INSERT
+    ins1.channel = 1u8
+    assert LaserWorld.set_card(mut w, n1, graph.DIR_DOWN, 0u64, ins1)
+
+    let meta: component.ComponentInternTable = component.ComponentInternTable.new()
+    let st: StepStats = LaserWorld.step(mut w, mut invs.view_of_mut(), meta)
+    assert st.units_moved == resource.I64_MAX
+    assert resource.Inventory.count_of(invs[0u64], ek, true) == 0i64
+    assert resource.Inventory.count_of(invs[1u64], ek, true) == resource.I64_MAX - 10i64
+    assert resource.Inventory.count_of(invs[2u64], ek, true) == 1000i64
+    assert resource.Inventory.count_of(invs[3u64], ek, true) == resource.I64_MAX - 1010i64
+
+    // Stock + Regulate with a manually negative FilterCount slot amount must not trap.
+    let fdef: FilterDef = FilterDef.new(FILTER_COUNT)
+    let iron: resource.ResourceKey = resource.key_new(.Item, 100u32, 0u32)
+    fdef.slots[0u64] = FilterSlotEntry { key: iron, amount: resource.I64_MIN }
+    let fid: u32 = FilterPool.insert(mut w.filters, move fdef)
+    let stk: CardConfig = CardConfig.new(CARD_ITEM)
+    stk.mode = MODE_STOCK
+    stk.channel = 2u8
+    stk.filter_id = fid
+    stk.tick_speed = 1u16
+    stk.overclockers = 4u8
+    stk.extract_amt = 64i64
+    card_set_regulate(mut stk, true)
+    assert LaserWorld.set_card(mut w, n0, graph.DIR_EAST, 0u64, stk)
+    let _: StepStats = LaserWorld.step(mut w, mut invs.view_of_mut(), meta)
+}
+
+// ---------------------------------------------------------------------------
+// 2. UTF-8 boundary safety in FilterNBT, FilterDef.write_le, tags, and hex
+// ---------------------------------------------------------------------------
+
+test "lia_utf8_boundary_safety_filters_and_previews" {
+    // 2-byte (0xC3 0xA9), 3-byte (0xE4 0xB8 0xAD), and 4-byte (0xF0 0x9F 0x94 0xA5) straddling byte 64.
+    let prefix63: str = lia_repeat_bytes(['a'], 63u64)
+    let p2: std.bytes.Bytes = std.bytes.Bytes.with_capacity(72u64)
+    p2.push_str(prefix63)
+    p2.push_byte(0xC3u8)
+    p2.push_byte(0xA9u8)
+    p2.push_byte('!')
+
+    let p3: std.bytes.Bytes = std.bytes.Bytes.with_capacity(72u64)
+    p3.push_str(lia_repeat_bytes(['a'], 62u64))
+    p3.push_byte(0xE4u8)
+    p3.push_byte(0xB8u8)
+    p3.push_byte(0xADu8)
+    p3.push_byte('!')
+
+    let p4: std.bytes.Bytes = std.bytes.Bytes.with_capacity(72u64)
+    p4.push_str(prefix63)
+    p4.push_byte(0xF0u8)
+    p4.push_byte(0x9Fu8)
+    p4.push_byte(0x94u8)
+    p4.push_byte(0xA5u8)
+    p4.push_byte('!')
+
+    let fdef: FilterDef = FilterDef.new(FILTER_NBT)
+    let samples: [[u8]; 3] = [p2.view_of(), p3.view_of(), p4.view_of()]
+    let si: u64 = 0u64
+    while si < 3u64 {
+        let patch: component.ComponentPatch = component.ComponentPatch.new()
+        patch.set_key(component.KEY_CUSTOM_NAME, samples[si])
+        let nbt_raw: Vec<u8> = lia_make_nbt_string_compound(samples[si])
+        patch.set_key(component.KEY_CUSTOM_DATA, nbt_raw.view_of())
+        let nodes: Vec<NbtTreeNode> = extract_nbt_tree_from_patch(patch, fdef)
+        let .Some(cn_prev) = filter_nbt_preview_for(nodes.view_of(), component.KEY_CUSTOM_NAME) else { assert false; return }
+        assert cn_prev != "<invalid-utf8>" && std.bytes.is_valid_utf8(cn_prev)
+        assert cn_prev.ends_with("...\"")
+        let .Some(ns_prev) = filter_nbt_preview_for(nodes.view_of(), "minecraft:custom_data.s") else { assert false; return }
+        assert ns_prev != "<invalid-utf8>" && std.bytes.is_valid_utf8(ns_prev)
+        assert ns_prev.ends_with("...\"")
+        si += 1u64
+    }
+
+    // parse_nbt_predicate / nbt_pred_eq_bytes reject > 65535-byte fields that cannot fit in u16 wire length.
+    let big_seg: str = lia_repeat_bytes(['x'], 65_536u64)
+    assert parse_nbt_predicate(big_seg).is_none()
+    let big_val_expr: str = "k=${big_seg}"
+    assert parse_nbt_predicate(big_val_expr).is_none()
+    let big_bytes: Vec<u8> = Vec.filled<u8>(65_536u64, 1u8)
+    assert nbt_pred_eq_bytes("k", big_bytes.view_of()).is_none()
+
+    // Manually constructed oversized UTF-8 FilterNBT val_str clamps on a UTF-8 boundary in write_le and decodes cleanly.
+    let raw_huge: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65_540u64)
+    let hi: u64 = 0u64
+    while hi < 65_534u64 {
+        raw_huge.push_byte('b')
+        hi += 1u64
+    }
+    raw_huge.push_byte(0xF0u8)
+    raw_huge.push_byte(0x9Fu8)
+    raw_huge.push_byte(0x94u8)
+    raw_huge.push_byte(0xA5u8)
+    let huge_str: str = std.text.from_utf8_lossy(raw_huge.view_of())
+    let segs: Vec<str> = Vec.new<str>()
+    segs.push("label")
+    let f_huge: FilterDef = FilterDef.new(FILTER_NBT)
+    f_huge.nbt_preds.push(NbtPredicate {
+        segments: move segs,
+        op: NBT_PRED_EQ_TEXT,
+        val_str: move huge_str,
+        val_i64: 0i64,
+        val_flags: 0u8,
+        val_bytes: Vec.new<u8>(),
+    })
+    let enc: std.bytes.Bytes = std.bytes.Bytes.with_capacity(66_000u64)
+    FilterDef.write_le(f_huge, mut enc)
+    let .Some((f_dec, next_off)) = FilterDef.read_le(enc.view_of(), 0u64) else { assert false; return }
+    assert next_off == enc.len()
+    assert f_dec.nbt_preds.len() == 1u64
+    assert f_dec.nbt_preds[0u64].val_str.len() == 65_534u64
+    assert std.bytes.is_valid_utf8(f_dec.nbt_preds[0u64].val_str)
+
+    // FilterTag / FilterMod multi-byte UTF-8 and lio_parse_rgba_tag safety.
+    let utf8_mod: str = lia_repeat_bytes([0xE4u8, 0xB8u8, 0xADu8], 4u64)
+    assert namespace_mod_id(utf8_mod) != 0u16
+    assert tag_hash_to_filter_id(0u64) == 1u32
+    assert lio_parse_rgba_tag("#FF00AA") == .Some(0xFF00_AAFFu32)
+    assert lio_parse_rgba_tag("FF00AA") == .Some(0xFF00_AAFFu32)
+    assert lio_parse_rgba_tag("#01020304") == .Some(0x0102_0304u32)
+    assert lio_parse_rgba_tag("#${lia_repeat_bytes([0xF0u8, 0x9Fu8, 0x94u8, 0xA5u8], 2u64)}").is_none()
+    assert lio_parse_rgba_tag("+12345").is_none()
+    assert lio_parse_rgba_tag("#+12345").is_none()
+    assert lio_parse_rgba_tag("-12345").is_none()
+}
+
+// ---------------------------------------------------------------------------
+// 3. Cyclic 100-node & 1,024-node graphs, cross-dim adv unload/break, conservation
+// ---------------------------------------------------------------------------
+
+test "lia_cyclic_100_and_1024_node_graphs_conservation_and_cross_dim_adv" {
+    // 1,024-node cyclic ring: must rebuild iteratively with 0 stack overflow into 1 component.
+    let big: LaserWorld = LaserWorld.new(1024u64)
+    let big_ids: Vec<u32> = Vec.with_capacity<u32>(1024u64)
+    let i: i32 = 0i32
+    while i < 1024i32 {
+        let px: i32 = if i < 512i32 { i } else { 1023i32 - i }
+        let pz: i32 = if i < 512i32 { 0i32 } else { 1i32 }
+        big_ids.push(LaserWorld.add_node(mut big, 0i32, graph.pack_pos(px, 64i32, pz), .Connector, graph.DIR_DOWN))
+        i += 1i32
+    }
+    let j: u64 = 0u64
+    while j < 1024u64 {
+        let next_j: u64 = (j + 1u64) % 1024u64
+        let pa: u64 = big.grid.node_pos[big_ids[j].to_u64()]
+        let pb: u64 = big.grid.node_pos[big_ids[next_j].to_u64()]
+        let wr: LaserWrench = LaserWrench.new()
+        assert wrench_bind(mut wr, big, 0i32, pa, false) == .Bound
+        assert wrench_link(wr, mut big, 0i32, pb) == .LinkedLocal
+        j += 1u64
+    }
+    assert LaserWorld.rebuild_if_dirty(mut big)
+    assert graph.GridManager.component_count(big.grid) == 1u32
+    let c0: u32 = graph.GridManager.component_of(big.grid, big_ids[0u64])
+    assert c0 != graph.COMP_NONE && graph.GridManager.component_of(big.grid, big_ids[511u64]) == c0
+
+    // 100-node cyclic ring + cross-dim adv connector unload/break + exact RR & priority conservation.
+    let w: LaserWorld = LaserWorld.new(104u64)
+    let nids: Vec<u32> = Vec.with_capacity<u32>(100u64)
+    let k: i32 = 0i32
+    while k < 100i32 {
+        let px: i32 = if k < 50i32 { k } else { 99i32 - k }
+        let pz: i32 = if k < 50i32 { 0i32 } else { 1i32 }
+        let kind: LaserBlockKind = if k == 0i32 || k == 33i32 || k == 66i32 { .Node } else { .Connector }
+        nids.push(LaserWorld.add_node(mut w, 0i32, graph.pack_pos(px, 64i32, pz), kind, graph.DIR_DOWN))
+        k += 1i32
+    }
+    let e: u64 = 0u64
+    while e < 100u64 {
+        let ne: u64 = (e + 1u64) % 100u64
+        let pa: u64 = w.grid.node_pos[nids[e].to_u64()]
+        let pb: u64 = w.grid.node_pos[nids[ne].to_u64()]
+        let wr: LaserWrench = LaserWrench.new()
+        assert wrench_bind(mut wr, w, 0i32, pa, false) == .Bound
+        assert wrench_link(wr, mut w, 0i32, pb) == .LinkedLocal
+        e += 1u64
+    }
+    // Cross-dimension LaserConnectorAdvanced pair; unload Nether partner before breaking Overworld partner.
+    let adv_ow: u32 = LaserWorld.add_node(mut w, 0i32, graph.pack_pos(0i32, 66i32, 0i32), .ConnectorAdv, graph.DIR_DOWN)
+    let adv_ne: u32 = LaserWorld.add_node(mut w, -1i32, graph.pack_pos(160i32, 70i32, -160i32), .ConnectorAdv, graph.DIR_DOWN)
+    let wr_adv: LaserWrench = LaserWrench.new()
+    assert wrench_bind(mut wr_adv, w, 0i32, graph.pack_pos(0i32, 66i32, 0i32), false) == .Bound
+    assert wrench_link(wr_adv, mut w, -1i32, graph.pack_pos(160i32, 70i32, -160i32)) == .LinkedAdv
+    assert LaserWorld.adv_partner_of(w, adv_ow) == adv_ne && LaserWorld.adv_partner_of(w, adv_ne) == adv_ow
+    LaserWorld.set_chunk_loaded(mut w, -1i32, 10i32, -10i32, false)
+    let _: RemovedNodeDrops = LaserWorld.remove_node(mut w, adv_ow)
+    assert !LaserWorld.is_alive(w, adv_ow)
+    assert LaserWorld.adv_partner_of(w, adv_ne) == NODE_NONE
+    assert LaserWorld.link_count(w) == 100u32
+    LaserWorld.set_chunk_loaded(mut w, -1i32, 10i32, -10i32, true)
+    assert LaserWorld.adv_partner_of(w, adv_ne) == NODE_NONE
+
+    // Exact mass conservation across RR_TRUE on equal-priority sinks in the 100-node cycle.
+    let stone: resource.ResourceKey = resource.key_new(.Item, 7u32, 0u32)
+    let invs: Vec<resource.Inventory> = Vec.new<resource.Inventory>()
+    invs.push(resource.Inventory.new(4u64, 64i64))
+    invs.push(resource.Inventory.new(4u64, 64i64))
+    invs.push(resource.Inventory.new(4u64, 64i64))
+    assert resource.Inventory.insert(mut invs[0u64], stone, 100i64, false) == 100i64
+
+    LaserWorld.set_port(mut w, 0i32, graph.offset_pos(w.grid.node_pos[nids[0u64].to_u64()], graph.DIR_UP), 0u32)
+    LaserWorld.set_port(mut w, 0i32, graph.offset_pos(w.grid.node_pos[nids[33u64].to_u64()], graph.DIR_UP), 1u32)
+    LaserWorld.set_port(mut w, 0i32, graph.offset_pos(w.grid.node_pos[nids[66u64].to_u64()], graph.DIR_UP), 2u32)
+
+    let ext: CardConfig = CardConfig.new(CARD_ITEM)
+    ext.mode = MODE_EXTRACT
+    ext.overclockers = 4u8
+    ext.tick_speed = 1u16
+    ext.extract_amt = 10i64
+    ext.round_robin = RR_TRUE
+    assert LaserWorld.set_card(mut w, nids[0u64], graph.DIR_UP, 0u64, ext)
+
+    let ins: CardConfig = CardConfig.new(CARD_ITEM)
+    ins.mode = MODE_INSERT
+    ins.priority = 100i16
+    assert LaserWorld.set_card(mut w, nids[33u64], graph.DIR_UP, 0u64, ins)
+    assert LaserWorld.set_card(mut w, nids[66u64], graph.DIR_UP, 0u64, ins)
+
+    let meta: component.ComponentInternTable = component.ComponentInternTable.new()
+    let total_moved: i64 = 0i64
+    let t: u64 = 0u64
+    while t < 12u64 {
+        let st: StepStats = LaserWorld.step(mut w, mut invs.view_of_mut(), meta)
+        total_moved += st.units_moved
+        let s0: i64 = resource.Inventory.count_of(invs[0u64], stone, true)
+        let s1: i64 = resource.Inventory.count_of(invs[1u64], stone, true)
+        let s2: i64 = resource.Inventory.count_of(invs[2u64], stone, true)
+        assert s0 + s1 + s2 == 100i64
+        t += 1u64
+    }
+    assert total_moved == 100i64
+    assert resource.Inventory.count_of(invs[1u64], stone, true) == 50i64
+    assert resource.Inventory.count_of(invs[2u64], stone, true) == 50i64
+}
+
+// ---------------------------------------------------------------------------
+// 4. CardCloner anti-dupe (unit + live hooks.blood OC consume & refund) + overflow split
+// ---------------------------------------------------------------------------
+
+test "lia_card_cloner_anti_dupe_and_overflow_chunk_split" {
+    let pool: FilterPool = FilterPool.new()
+    let fb: FilterDef = FilterDef.new(FILTER_BASIC)
+    assert FilterDef.set_slot(mut fb, 0u64, resource.key_new(.Item, 12u32, 0u32), 1i64)
+    let fid: u32 = FilterPool.insert(mut pool, move fb)
+
+    let src: CardConfig = CardConfig.new(CARD_ITEM)
+    src.overclockers = 4u8
+    src.filter_id = fid
+    let cl: CardCloner = CardCloner.new()
+    assert CardCloner.copy_card(mut cl, src, pool)
+
+    // Dangling filter_id on target must never be returned as a valid filter handle.
+    let tgt: CardConfig = CardConfig.new(CARD_ITEM)
+    tgt.filter_id = 9999u32
+    let r_fail_oc: CardPasteResult = CardCloner.paste_card(cl, tgt, mut pool, 3u8, FILTER_BASIC, DEFAULT_MAX_FE_TICK)
+    assert !r_fail_oc.ok && r_fail_oc.updated.overclockers == 0u8
+    let r_fail_f: CardPasteResult = CardCloner.paste_card(cl, tgt, mut pool, 4u8, FILTER_NONE, DEFAULT_MAX_FE_TICK)
+    assert !r_fail_f.ok
+    let r_ok: CardPasteResult = CardCloner.paste_card(cl, tgt, mut pool, 4u8, FILTER_BASIC, DEFAULT_MAX_FE_TICK)
+    assert r_ok.ok && r_ok.oc_delta == 4i16 && r_ok.consumed_filter_item && r_ok.returned_filter_id == FILTER_NONE_ID
+
+    // Invalid filter_snap.kind is rejected.
+    cl.filter_snap.kind = 99u8
+    assert !CardCloner.paste_card(cl, CardConfig.new(CARD_ITEM), mut pool, 4u8, 99u8, DEFAULT_MAX_FE_TICK).ok
+
+    // Stripping a full 54-card x 4-OC node (216 OCs) into a full CardHolder splits overflow into <= 64 stacks.
+    let w: LaserWorld = LaserWorld.new(2u64)
+    let nid: u32 = LaserWorld.add_node(mut w, 0i32, graph.pack_pos(0i32, 64i32, 0i32), .Node, graph.DIR_DOWN)
+    let f: u8 = 0u8
+    while f < 6u8 {
+        let s: u64 = 0u64
+        while s < SLOTS_PER_FACE {
+            let c: CardConfig = CardConfig.new(CARD_ITEM)
+            c.overclockers = 4u8
+            assert LaserWorld.set_card(mut w, nid, f, s, c)
+            s += 1u64
+        }
+        f += 1u8
+    }
+    let empty_nid: u32 = LaserWorld.add_node(mut w, 0i32, graph.pack_pos(2i32, 64i32, 0i32), .Node, graph.DIR_DOWN)
+    let f2: u8 = 0u8
+    while f2 < 6u8 {
+        let s2: u64 = 0u64
+        while s2 < SLOTS_PER_FACE {
+            assert LaserWorld.set_card(mut w, empty_nid, f2, s2, CardConfig.new(CARD_ITEM))
+            s2 += 1u64
+        }
+        f2 += 1u8
+    }
+    let cdata: ClonerItemData = ClonerItemData.new()
+    assert cloner_copy_node(mut cdata, w, empty_nid)
+    let full_h: HolderItemData = HolderItemData.new()
+    let hi: u64 = 0u64
+    while hi < CARD_HOLDER_SLOTS {
+        full_h.holder.slots[hi] = HolderSlot { item_id: ITEM_OVERCLOCKER_NODE, count: 64u8, config_hash: 0u64 }
+        hi += 1u64
+    }
+    HolderItemData.refresh_full(mut full_h)
+    let meta: component.ComponentInternTable = component.ComponentInternTable.new()
+    let op: ClonerOpResult = cloner_paste_node_from_holder(cdata, mut w, nid, mut full_h, mut meta, false)
+    assert op.ok && op.oc_card_delta == -216i32
+    let total_oc: i32 = 0i32
+    let oi: u64 = 0u64
+    while oi < op.overflow.len() {
+        assert op.overflow[oi].count > 0i32 && op.overflow[oi].count <= 64i32
+        total_oc += op.overflow[oi].count
+        oi += 1u64
+    }
+    assert total_oc == 216i32
+}
+
+test "lia_live_hooks_card_cloner_consumes_and_refunds_oc_and_filter" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let pid: u32 = 1u32
+    let _ = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: 1.0f64, y: 64.0f64, z: 1.0f64 })
+    let oc_rk: resource.ResourceKey = mod_item_resource_key(ITEM_OVERCLOCKER_CARD, 0u32)
+    let h_cloner: u64 = mod_item_hash(ITEM_CARD_CLONER)
+
+    let na: u32 = NODE_NONE
+    let nb: u32 = NODE_NONE
+    let nc: u32 = NODE_NONE
+    provide { marrow.SimHostV2(sim) } {
+        reset_live_state()
+        on_init()
+    }
+    let ch_place: u64 = marrow.channel_hash(LASER_EV_CHANNEL_BLOCK_PLACE)
+    marrow.sim_push_packet(sim, ch_place, pid, encode_block_place_event(LaserBlockPlaceEvent {
+        dim: 0i32, x: 0i32, y: 64i32, z: 0i32,
+        block_hash: content.id_hash_full("laserio:laser_node"), clicked_face: graph.DIR_UP,
+    }))
+    marrow.sim_push_packet(sim, ch_place, pid, encode_block_place_event(LaserBlockPlaceEvent {
+        dim: 0i32, x: 2i32, y: 64i32, z: 0i32,
+        block_hash: content.id_hash_full("laserio:laser_node"), clicked_face: graph.DIR_UP,
+    }))
+    marrow.sim_push_packet(sim, ch_place, pid, encode_block_place_event(LaserBlockPlaceEvent {
+        dim: 0i32, x: 4i32, y: 64i32, z: 0i32,
+        block_hash: content.id_hash_full("laserio:laser_node"), clicked_face: graph.DIR_UP,
+    }))
+    provide { marrow.SimHostV2(sim) } {
+        on_block_place()
+        let .Some(a) = live_state_node_at(0i32, 0i32, 64i32, 0i32) else { assert false; return }
+        let .Some(b) = live_state_node_at(0i32, 2i32, 64i32, 0i32) else { assert false; return }
+        let .Some(c) = live_state_node_at(0i32, 4i32, 64i32, 0i32) else { assert false; return }
+        na = a
+        nb = b
+        nc = c
+        let src: CardConfig = CardConfig.new(CARD_ITEM)
+        src.mode = MODE_EXTRACT
+        src.channel = 3u8
+        src.overclockers = 4u8
+        src.tick_speed = 1u16
+        assert live_state_set_card(na, graph.DIR_NORTH, 0u64, src)
+        assert live_state_set_card(nb, graph.DIR_NORTH, 0u64, CardConfig.new(CARD_ITEM))
+        assert live_state_set_card(nc, graph.DIR_NORTH, 0u64, CardConfig.new(CARD_ITEM))
+        // Give player exactly 4 OverclockerCards in slot 2.
+        assert marrow.WorldWrite.set_player_slot(pid, 2u16, marrow.StackHandle {
+            key: oc_rk, amount: 4i64, aux_val: 0u64,
+        })
+    }
+    // Sneak-copy from A.
+    marrow.sim_set_event_context(sim, lia_make_ev(LIA_HOOK_ITEM_ACTION, pid, 0i32, 0i32, 64i32, 0i32, graph.DIR_NORTH, LIA_FLAG_SNEAKING, h_cloner))
+    provide { marrow.SimHostV2(sim) } { on_item_action() }
+    // Paste onto B -> must succeed AND consume all 4 OCs from player inventory!
+    marrow.sim_set_event_context(sim, lia_make_ev(LIA_HOOK_ITEM_ACTION, pid, 0i32, 2i32, 64i32, 0i32, graph.DIR_NORTH, 0u32, h_cloner))
+    provide { marrow.SimHostV2(sim) } {
+        on_item_action()
+        assert live_state_get_card(nb, graph.DIR_NORTH, 0u64).overclockers == 4u8
+        assert lia_count_player_item(pid, oc_rk) == 0i64
+    }
+    // Paste onto C with 0 OCs left -> must fail (no dupe!).
+    marrow.sim_set_event_context(sim, lia_make_ev(LIA_HOOK_ITEM_ACTION, pid, 0i32, 4i32, 64i32, 0i32, graph.DIR_NORTH, 0u32, h_cloner))
+    provide { marrow.SimHostV2(sim) } {
+        on_item_action()
+        assert live_state_get_card(nc, graph.DIR_NORTH, 0u64).overclockers == 0u8
+        assert lia_count_player_item(pid, oc_rk) == 0i64
+    }
+    // Equip B with a FilterBasic, copy blank C (0 OC, no filter), paste onto B -> refunds 4 OCs + FilterBasic!
+    provide { marrow.SimHostV2(sim) } {
+        let fb: FilterDef = FilterDef.new(FILTER_BASIC)
+        assert FilterDef.set_slot(mut fb, 0u64, resource.key_new(.Item, 55u32, 0u32), 1i64)
+        assert live_state_set_card_filter(nb, graph.DIR_NORTH, 0u64, move fb) != FILTER_NONE_ID
+    }
+    marrow.sim_set_event_context(sim, lia_make_ev(LIA_HOOK_ITEM_ACTION, pid, 0i32, 4i32, 64i32, 0i32, graph.DIR_NORTH, LIA_FLAG_SNEAKING, h_cloner))
+    provide { marrow.SimHostV2(sim) } { on_item_action() }
+    marrow.sim_set_event_context(sim, lia_make_ev(LIA_HOOK_ITEM_ACTION, pid, 0i32, 2i32, 64i32, 0i32, graph.DIR_NORTH, 0u32, h_cloner))
+    provide { marrow.SimHostV2(sim) } {
+        on_item_action()
+        let after_b: CardConfig = live_state_get_card(nb, graph.DIR_NORTH, 0u64)
+        assert after_b.overclockers == 0u8 && after_b.filter_id == FILTER_NONE_ID
+        assert lia_count_player_item(pid, oc_rk) == 4i64
+        assert lia_count_player_item_kind(pid, ITEM_FILTER_BASIC) == 1i64
+    }
+    // Also verify on_net_c2s CopyCardCloner paste consumes the 4 refunded OCs and refuses a second paste.
+    let ch_c2s: u64 = marrow.channel_hash(LASER_NET_CHANNEL_C2S)
+    let hdr: LaserC2sHeader = LaserC2sHeader.new(0u32, 0u32, 0i32, 2.0f64, 64.0f64, 0.0f64)
+    if encode_laserio_c2s(LaserC2sPacket.new(hdr, .CopyCardCloner(CopyCardClonerPkt {
+        node_id: na, face: graph.DIR_NORTH, slot: 0u8, op: CLONER_OP_COPY_CARD,
+    }))) is .Some(raw_copy) {
+        marrow.sim_push_packet(sim, ch_c2s, pid, raw_copy.view_of())
+    }
+    if encode_laserio_c2s(LaserC2sPacket.new(hdr, .CopyCardCloner(CopyCardClonerPkt {
+        node_id: nc, face: graph.DIR_NORTH, slot: 0u8, op: CLONER_OP_PASTE_CARD,
+    }))) is .Some(raw_p1) {
+        marrow.sim_push_packet(sim, ch_c2s, pid, raw_p1.view_of())
+    }
+    if encode_laserio_c2s(LaserC2sPacket.new(hdr, .CopyCardCloner(CopyCardClonerPkt {
+        node_id: nb, face: graph.DIR_NORTH, slot: 0u8, op: CLONER_OP_PASTE_CARD,
+    }))) is .Some(raw_p2) {
+        marrow.sim_push_packet(sim, ch_c2s, pid, raw_p2.view_of())
+    }
+    provide { marrow.SimHostV2(sim) } {
+        on_net_c2s()
+        assert live_state_get_card(nc, graph.DIR_NORTH, 0u64).overclockers == 4u8
+        assert live_state_get_card(nb, graph.DIR_NORTH, 0u64).overclockers == 0u8
+        assert lia_count_player_item(pid, oc_rk) == 0i64
+        on_shutdown()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Truncated/corrupt MSAV1/MTLV/MCP1/camera, CardHolder MCP1, 3-stage cardclear
+// ---------------------------------------------------------------------------
+
+test "lia_corrupt_msav_mtlv_mcp1_camera_holder_and_cardclear" {
+    // OOM-amplification MSAV1 header: node_cnt = 262_144 inside 28-byte payload.
+    let oom_body: [u8; 28] = [0u8; 28]
+    wire.put_i64_le(mut oom_body, 0u64, 1_000_000i64)
+    wire.put_u32_le(mut oom_body, 16u64, 262_144u32)
+    let oom_blob: Vec<u8> = save.encode_blob(LASER_SAVE_SCHEMA_HASH, LASER_SAVE_VERSION, oom_body, false)
+    assert decode_world(oom_blob.view_of()).is_none()
+
+    // Duplicate (dim, pos) in MSAV1: Connector followed by Node (used to trap OOB on NODE_NONE card_base).
+    let dup: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2700u64)
+    dup.push_u64_le(1_000_000u64)
+    dup.push_u64_le(0u64)
+    dup.push_u32_le(2u32)
+    dup.push_u32_le(0u32)
+    dup.push_u32_le(0u32)
+    let p0: u64 = graph.pack_pos(1i32, 64i32, 1i32)
+    // Node 0: Connector (36 B)
+    dup.push_u32_le(0u32)
+    dup.push_u64_le(p0)
+    dup.push_byte(BLK_LASER_CONNECTOR.to_u8())
+    dup.push_byte(0u8)
+    dup.push_byte(0u8)
+    dup.push_byte(1u8)
+    dup.push_u32_le(DEFAULT_LASER_COLOR_RGBA)
+    dup.push_u32_le(NODE_NONE)
+    let z: u64 = 0u64
+    while z < 12u64 { dup.push_byte(0u8); z += 1u64 }
+    // Node 1: Node at same pos (36 B + 54*48 B)
+    dup.push_u32_le(0u32)
+    dup.push_u64_le(p0)
+    dup.push_byte(BLK_LASER_NODE.to_u8())
+    dup.push_byte(0u8)
+    dup.push_byte(0u8)
+    dup.push_byte(1u8)
+    dup.push_u32_le(DEFAULT_LASER_COLOR_RGBA)
+    dup.push_u32_le(NODE_NONE)
+    z = 0u64
+    while z < 12u64 { dup.push_byte(0u8); z += 1u64 }
+    z = 0u64
+    while z < CARDS_PER_NODE * CARD_CONFIG_BYTES { dup.push_byte(0u8); z += 1u64 }
+    let dup_blob: Vec<u8> = save.encode_blob(LASER_SAVE_SCHEMA_HASH, LASER_SAVE_VERSION, dup.view_of(), false)
+    assert decode_world(dup_blob.view_of()).is_none()
+
+    // MTLV with self-partner and with > 54 cards rejected; invalid facing clamped to 0..=5.
+    let sw_self: save.SaveWriter = save.SaveWriter.new(LASER_MTLV_SCHEMA_VER)
+    sw_self.begin_nested(10u16)
+    sw_self.put_i64(1u16, 0i64)
+    sw_self.put_u64(2u16, p0)
+    sw_self.put_u8(3u16, BLK_LASER_CONNECTOR_ADV.to_u8())
+    sw_self.put_u32(8u16, 0u32)
+    sw_self.end_nested()
+    assert decode_laserio_mtlv(sw_self.finish().view_of()).is_none()
+
+    let sw_face: save.SaveWriter = save.SaveWriter.new(LASER_MTLV_SCHEMA_VER)
+    sw_face.begin_nested(10u16)
+    sw_face.put_i64(1u16, 0i64)
+    sw_face.put_u64(2u16, p0)
+    sw_face.put_u8(3u16, BLK_LASER_CONNECTOR.to_u8())
+    sw_face.put_u8(4u16, 7u8)
+    sw_face.end_nested()
+    let .Some(wf) = decode_laserio_mtlv(sw_face.finish().view_of()) else { assert false; return }
+    let .Some(fnid) = LaserWorld.node_at(wf, 0i32, p0) else { assert false; return }
+    assert LaserWorld.node_facing(wf, fnid) == graph.DIR_DOWN
+
+    // Truncated / corrupt MCP1 payloads rejected and out-of-range CardConfig sanitized on decode.
+    let meta: component.ComponentInternTable = component.ComponentInternTable.new()
+    let bad_p: component.ComponentPatch = component.ComponentPatch.new()
+    bad_p.set_key(COMP_KEY_CARD_DATA, [1u8, 2u8, 3u8])
+    bad_p.set_key(COMP_KEY_FILTER_DATA, [1u8])
+    bad_p.set_key(COMP_KEY_HOLDER_DATA, [1u8, 0u8])
+    bad_p.set_key(COMP_KEY_CLONER_DATA, [1u8, 0x80u8, 0u8, 0u8])
+    bad_p.set_key(COMP_KEY_WRENCH_BOUND, [1u8, 0u8, 0u8])
+    let .Some(bad_mid) = meta.intern_patch(bad_p) else { assert false; return }
+    assert decode_card_component(meta, bad_mid, CARD_ITEM).is_none()
+    assert decode_filter_component(meta, bad_mid, FILTER_BASIC).is_none()
+    assert decode_holder_component(mut meta, bad_mid).is_none()
+    assert decode_cloner_component(meta, bad_mid).is_none()
+    assert decode_wrench_component(meta, bad_mid).is_none()
+
+    // Out-of-range raw CardConfig inside MCP1 is sanitized.
+    let wild_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    wild_b.push_byte(1u8)
+    let wild_c: CardConfig = CardConfig.new(CARD_ITEM)
+    wild_c.channel = 200u8
+    wild_c.overclockers = 99u8
+    wild_c.priority = 30_000i16
+    wild_c.extract_amt = resource.I64_MAX
+    CardConfig.write_le(wild_c, mut wild_b)
+    wild_b.push_byte(0u8)
+    let wp: component.ComponentPatch = component.ComponentPatch.new()
+    wp.set_key(COMP_KEY_CARD_DATA, wild_b.view_of())
+    let .Some(wmid) = meta.intern_patch(wp) else { assert false; return }
+    let .Some(wdec) = decode_card_component(meta, wmid, CARD_ITEM) else { assert false; return }
+    assert wdec.card.channel == 15u8 && wdec.card.overclockers == 4u8
+    assert wdec.card.priority == MAX_PRIORITY && wdec.card.extract_amt == 64i64
+
+    // CardHolder nested MCP1 round-trip across two independent intern tables.
+    let fc: FilterDef = FilterDef.new(FILTER_COUNT)
+    assert FilterDef.set_slot(mut fc, 0u64, resource.key_new(.Item, 33u32, 0u32), 17i64)
+    let card_in: CardConfig = CardConfig.new(CARD_ITEM)
+    card_in.mode = MODE_STOCK
+    card_in.channel = 9u8
+    card_in.overclockers = 3u8
+    card_in.tick_speed = 5u16
+    let .Some(cmid) = encode_card_component_inline(mut meta, card_in, .Some(FilterDef.clone_def(fc))) else { assert false; return }
+    let hd: HolderItemData = HolderItemData.with_uuid(0x11u64, 0x22u64, true)
+    assert holder_deposit_stack(mut hd, storage.SlotStack.new(mod_item_hash(ITEM_CARD_ITEM), 1i32, 1i32, cmid)) == 1i32
+    let .Some(hmid) = encode_holder_component(mut meta, hd) else { assert false; return }
+    let .Some(hraw) = meta.lookup_by_id(hmid) else { assert false; return }
+    let meta2: component.ComponentInternTable = component.ComponentInternTable.new()
+    let .Some(hmid2) = meta2.intern_canonical(hraw) else { assert false; return }
+    let .Some(hd2) = decode_holder_component(mut meta2, hmid2) else { assert false; return }
+    assert hd2.holder.active && hd2.uuid_lo == 0x11u64 && hd2.uuid_hi == 0x22u64
+    let .Some(c2) = decode_card_component(meta2, hd2.slot_meta_ids[0u64], CARD_ITEM) else { assert false; return }
+    assert c2.card.channel == 9u8 && c2.card.overclockers == 3u8 && c2.filter.is_some()
+
+    // 3-stage cardclear remainder conservation (and rejects stacked count != 1).
+    let stacked: storage.SlotStack = storage.SlotStack.new(mod_item_hash(ITEM_CARD_ITEM), 2i32, 64i32, cmid)
+    assert apply_card_clear_stack(stacked, mut meta).is_none()
+    let s1_in: storage.SlotStack = storage.SlotStack.new(mod_item_hash(ITEM_CARD_ITEM), 1i32, 1i32, cmid)
+    let .Some(st1) = apply_card_clear_stack(s1_in, mut meta) else { assert false; return }
+    assert st1.stage == CARD_CLEAR_STAGE_FILTER && st1.output.item_hash == mod_item_hash(ITEM_FILTER_COUNT) && st1.output.count == 1i32
+    let .Some(st2) = apply_card_clear_stack(st1.remainder, mut meta) else { assert false; return }
+    assert st2.stage == CARD_CLEAR_STAGE_OVERCLOCKERS && st2.output.item_hash == mod_item_hash(ITEM_OVERCLOCKER_CARD) && st2.output.count == 3i32
+    let .Some(st3) = apply_card_clear_stack(st2.remainder, mut meta) else { assert false; return }
+    assert st3.stage == CARD_CLEAR_STAGE_RESET && st3.output.item_hash == mod_item_hash(ITEM_CARD_ITEM)
+    assert st3.output.meta_id == component.META_ID_EMPTY && storage.SlotStack.is_empty(st3.remainder)
+
+    // decode_laserio_camera rejects truncated (31, 35), oversized (41), and non-finite coords.
+    let nan64: f64 = 0.0f64 / 0.0f64
+    let cam_ok: [u8; 40] = encode_laserio_camera(LaserRenderCamera {
+        dim: 0i32, x: 1.0f64, y: 64.0f64, z: -2.0f64, partial_tick: 0.5f32, selected_hotbar: 3u8,
+    })
+    assert decode_laserio_camera(cam_ok).is_some()
+    assert decode_laserio_camera(cam_ok[0u64..32u64]).is_some()
+    assert decode_laserio_camera(cam_ok[0u64..31u64]).is_none()
+    assert decode_laserio_camera(cam_ok[0u64..35u64]).is_none()
+    let cam_big: [u8; 41] = [0u8; 41]
+    let ci: u64 = 0u64
+    while ci < 40u64 { cam_big[ci] = cam_ok[ci]; ci += 1u64 }
+    assert decode_laserio_camera(cam_big).is_none()
+    let cam_nan: [u8; 40] = encode_laserio_camera(LaserRenderCamera {
+        dim: 0i32, x: nan64, y: 0.0f64, z: 0.0f64, partial_tick: 0.0f32, selected_hotbar: 0u8,
+    })
+    assert decode_laserio_camera(cam_nan).is_none()
+
+    // Legacy 28-byte push_storage_transfer_cmds rejects write_off near u64.MAX without trapping or half-pushing.
+    let ring: Vec<u8> = Vec.filled<u8>(wire.CMD_RING_BYTES, 0u8)
+    let near_max: u64 = std.u64.MAX - 15u64
+    wire.put_u64_le(mut ring.view_of_mut(), wire.RING_WRITE_OFF, near_max)
+    wire.put_u64_le(mut ring.view_of_mut(), wire.RING_READ_OFF, near_max)
+    let xcmd: StorageTransferCmd = StorageTransferCmd {
+        dim: 0i32, src_x: 0i32, src_y: 64i32, src_z: 0i32, src_face: 0u8,
+        dst_x: 1i32, dst_y: 64i32, dst_z: 0i32, dst_face: 0u8,
+        item_key: resource.key_new(.Item, 1u32, 0u32), amount: 4i64, exact_meta: false,
+    }
+    assert !push_storage_transfer_cmds(mut ring.view_of_mut(), xcmd, "minecraft:stone", false)
+    assert wire.get_u64_le(ring.view_of(), wire.RING_WRITE_OFF) == near_max
+}
+
+// ---------------------------------------------------------------------------
+// 6. NaN/Inf render & GUI guards, Vertex32 safety, 5-screen UI ID uniqueness, recipes & MCNT
+// ---------------------------------------------------------------------------
+
+test "lia_nan_inf_render_gui_ui_ids_and_content_uniqueness" {
+    let nan64: f64 = 0.0f64 / 0.0f64
+    let inf64: f64 = 1.0f64 / 0.0f64
+    let nan32: f32 = 0.0f32 / 0.0f32
+    let inf32: f32 = 1.0f32 / 0.0f32
+
+    let buf: [u8; 256] = [0u8; 256]
+    let lk: BeamLink = BeamLink.from_blocks(0u32, 0i32, 64i32, 0i32, 1u32, 3i32, 64i32, 0i32, BEAM_DEFAULT_RED_RGBA, 0u8, BEAM_NO_CHANNEL_TINT, false)
+    assert emit_link_beam(mut buf, 0u64, lk, [nan64, 0.0f64, 0.0f64], 0.0f32, false) == 0u32
+    assert emit_link_beam(mut buf, 0u64, lk, [inf64, 0.0f64, 0.0f64], 0.0f32, false) == 0u32
+    assert emit_link_beam(mut buf, 0u64, lk, [1.0e39f64, 0.0f64, 0.0f64], 0.0f32, false) == 0u32
+    let cbeam: CardFaceBeam = CardFaceBeam {
+        node_pos: [0.0f64, 64.0f64, 0.0f64], face: 0u8, slot: 0u8,
+        card_kind: CARD_ITEM, card_mode: MODE_EXTRACT, channel: 0u8, rs_channel: 0u8, enabled: true, reach: 0.3f32,
+    }
+    assert emit_card_sub_beam(mut buf, 0u64, cbeam, [nan64, 0.0f64, 0.0f64], 0.0f32) == 0u32
+    let adv: AdvQuantumBeam = AdvQuantumBeam {
+        block_pos: [0.0f64, 64.0f64, 0.0f64], facing: 0u8, rgba: BEAM_DEFAULT_RED_RGBA, wrench_alpha: 0u8, has_partner: true,
+    }
+    assert emit_adv_quantum_beam(mut buf, 0u64, adv, [nan64, 0.0f64, 0.0f64], 10u64, nan32, false) == 0u32
+    assert !emit_adv_quantum_cube(mut buf, 0u64, adv, [inf64, 0.0f64, 0.0f64], 10u64, nan32)
+    let ok_segs: u32 = emit_adv_quantum_beam(mut buf, 0u64, adv, [0.0f64, 64.0f64, 0.0f64], 10u64, nan32, false)
+    assert ok_segs == 2u32 && !lia_bytes_has_nonfinite_beam(buf, ok_segs)
+
+    // Vertex32Builder corner overflow & NaN safety.
+    let vb: mesh.Vertex32Builder = mesh.Vertex32Builder.with_capacity(64u64, 96u64)
+    assert emit_beam_ribbon_v32(mut vb, [3.0e38f32, 0.0f32, 0.0f32], [3.0e38f32, 1.0f32, 0.0f32], 1.0e38f32, mesh.SpriteUv.full(), MAT_ID_BEAM) == 0u32
+    assert emit_beam_ribbon_v32(mut vb, [nan32, 0.0f32, 0.0f32], [1.0f32, 0.0f32, 0.0f32], 0.1f32, mesh.SpriteUv.full(), MAT_ID_BEAM) == 0u32
+    assert emit_node_overlay_box_v32(mut vb, [0.0f64, 64.0f64, 0.0f64], [nan64, 0.0f64, 0.0f64], 1.0f32, 0.01f32, mesh.SpriteUv.full(), MAT_ID_NODE_FRAME) == 0u32
+    assert emit_node_overlay_box_v32(mut vb, [0.0f64, 64.0f64, 0.0f64], [0.0f64, 64.0f64, 0.0f64], nan32, 0.01f32, mesh.SpriteUv.full(), MAT_ID_NODE_FRAME) == 0u32
+    assert !lia_v32_has_nonfinite(vb)
+
+    // GUI scroll delta NaN/Inf returns 0 (never -1).
+    let mods: StepperMods = StepperMods { shift: true, ctrl: true, is_mb: false }
+    assert filter_count_scroll_delta(nan32, mods) == 0i64
+    assert filter_count_scroll_delta(inf32, mods) == 0i64
+    assert filter_count_scroll_delta(-inf32, mods) == 0i64
+    assert filter_count_scroll_delta(0.0f32, mods) == 0i64
+
+    // Live render with NaN camera emits 0 draws; release_gpu_handles leaves 0 registered handles.
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let st: LaserLiveState = LaserLiveState.new()
+    let _: u32 = LaserWorld.add_node(mut st.world, 0i32, graph.pack_pos(0i32, 64i32, 0i32), .Node, graph.DIR_DOWN)
+    let cache: LioRenderCache = LioRenderCache.new()
+    provide { marrow.SimHostV2(sim) } {
+        let rs_nan: LioRenderStats = lio_submit_world_render(mut cache, st, 0i32, nan32, nan32, 64.0f32, 0.0f32, 64.0f32, .None)
+        assert rs_nan.mesh_instances_submitted == 0u32 && rs_nan.beam_segments_submitted == 0u32
+        let rs_ok: LioRenderStats = lio_submit_world_render(mut cache, st, 0i32, 1.0f32, 0.0f32, 64.0f32, 0.0f32, 64.0f32, .None)
+        assert rs_ok.mesh_instances_submitted > 0u32 && LioRenderCache.registered_count(cache) > 0u32
+        LioRenderCache.release_gpu_handles(mut cache)
+        assert LioRenderCache.registered_count(cache) == 0u32 && cache.mesh_tried_mask == 0u64
+        let after_uploads: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut ss: marrow.SimState| -> u64 { ss.mesh_uploads.len() })
+        assert after_uploads == 0u64
+    }
+
+    // Zero empty or duplicate UI node IDs across all 5 SDK v2 screens (and all card/mode/filter variants).
+    let inp: LioGuiInput = lia_empty_gui_input()
+    let th: kit_vanilla.VanillaTheme = provide { marrow.SimHostV2(sim) } { lio_sdk_theme_from_ui() }
+    let empty_cards: Vec<marrow.ItemView> = Vec.new<marrow.ItemView>()
+    let empty_holder: Vec<marrow.ItemView> = Vec.new<marrow.ItemView>()
+    let empty_player: Vec<marrow.ItemView> = Vec.new<marrow.ItemView>()
+    let empty_tips: Vec<LioCardTooltipInfo> = Vec.new<LioCardTooltipInfo>()
+
+    marrow.sim_advance_frame(sim)
+    provide { marrow.SimHostV2(sim) } {
+        let nv: LioNodeSdkView = LioNodeSdkView {
+            active_face: graph.DIR_NORTH, face_card_counts: [1u8; 6], face_has_adj: [true; 6],
+            show_particles: true, holder_docked: true, holder_auto_pull: true,
+            card_occupied: [true; 9], holder_is_card: [false; 15],
+        }
+        let _ = draw_node_screen_sdk(th, nv, empty_cards.view_of(), marrow.item_view_empty(), empty_holder.view_of(), empty_player.view_of(), empty_tips.view_of(), inp)
+    }
+    lia_assert_unique_nonempty_ui_ids(sim)
+
+    let ck: u8 = CARD_ITEM
+    while ck <= CARD_CHEMICAL {
+        let max_m: u8 = if ck == CARD_REDSTONE { 2u8 } else { 4u8 }
+        let cm: u8 = 0u8
+        while cm < max_m {
+            marrow.sim_advance_frame(sim)
+            provide { marrow.SimHostV2(sim) } {
+                let cc: CardConfig = CardConfig.new(ck)
+                cc.mode = cm
+                let cv: LioCardSdkView = LioCardSdkView {
+                    card: cc, max_fe_tick: DEFAULT_MAX_FE_TICK,
+                    filter_kind: if card_supports_filter(ck) { FILTER_BASIC } else { FILTER_NONE },
+                    inline_allow: true, inline_match_meta: false, from_node: true, from_holder: false,
+                    stack_locked: false, stack_count: 1u8, holder_docked: true, holder_auto_pull: false,
+                    holder_is_card: [false; 15],
+                }
+                let _ = draw_card_screen_sdk(th, cv, marrow.item_view_empty(), marrow.item_view_empty(), empty_cards.view_of(), empty_holder.view_of(), empty_player.view_of(), inp)
+            }
+            lia_assert_unique_nonempty_ui_ids(sim)
+            cm += 1u8
+        }
+        ck += 1u8
+    }
+
+    let fk: u8 = FILTER_BASIC
+    while fk <= FILTER_NBT {
+        marrow.sim_advance_frame(sim)
+        provide { marrow.SimHostV2(sim) } {
+            let fv: LioFilterSdkView = LioFilterSdkView {
+                filter_kind: fk, allow_list: true, match_meta: false, is_mb: false,
+                from_card: true, selected_idx: -1i32, input_text: "test",
+            }
+            let rows: Vec<LioFilterListRow> = Vec.new<LioFilterListRow>()
+            let _ = draw_filter_screen_sdk(th, mut fv, empty_cards.view_of(), marrow.item_view_empty(), rows.view_of(), empty_player.view_of(), inp)
+        }
+        lia_assert_unique_nonempty_ui_ids(sim)
+        fk += 1u8
+    }
+
+    marrow.sim_advance_frame(sim)
+    provide { marrow.SimHostV2(sim) } {
+        let conv: LioConnectorSdkView = LioConnectorSdkView {
+            is_connector: true, is_advanced: true, from_node: true,
+            r: 255u8, g: 0u8, b: 0u8, a: 84u8, wrench_alpha: 0u8, show_particles: true,
+            hex_input: "#FF000054", local_link_count: 1u32, has_partner: true,
+            partner_id: 2u32, partner_dim: -1i32, partner_x: 0i32, partner_y: 64i32, partner_z: 0i32,
+        }
+        let _ = draw_connector_screen_sdk(th, mut conv, inp)
+    }
+    lia_assert_unique_nonempty_ui_ids(sim)
+
+    marrow.sim_advance_frame(sim)
+    provide { marrow.SimHostV2(sim) } {
+        let hv: LioHolderSdkView = LioHolderSdkView {
+            auto_pull: true, slot_is_card: [false; 15], slot_counts: [0u8; 15],
+        }
+        let _ = draw_holder_screen_sdk(th, hv, empty_holder.view_of(), empty_player.view_of(), empty_tips.view_of(), inp)
+    }
+    lia_assert_unique_nonempty_ui_ids(sim)
+
+    // All 30 tagged recipes: zero duplicate IDs, zero duplicate registry IDs, zero 0-count outputs.
+    let recipes: craft.RecipeIndex = build_laserio_recipes_tagged()
+    assert recipes.recipes.len() == 30u64
+    let ri: u64 = 0u64
+    while ri < recipes.recipes.len() {
+        let r: craft.RecipeDef = recipes.recipes[ri]
+        assert r.out_len > 0u32
+        let oi: u64 = 0u64
+        while oi < r.out_len.to_u64() {
+            assert recipes.outputs[r.out_off.to_u64() + oi].count > 0i64
+            oi += 1u64
+        }
+        let rid_i: str = recipe_registry_id(r.id)
+        assert rid_i.len() > 0u64
+        let rj: u64 = ri + 1u64
+        while rj < recipes.recipes.len() {
+            assert recipes.recipes[rj].id != r.id
+            assert recipe_registry_id(recipes.recipes[rj].id) != rid_i
+            rj += 1u64
+        }
+        ri += 1u64
+    }
+
+    // All 3 blocks and 17 items have distinct non-empty registry IDs and positive max stack sizes.
+    let bi: u32 = 1u32
+    while bi <= BLOCK_COUNT {
+        let bs: str = block_registry_id(bi)
+        assert bs.len() > 0u64
+        let bj: u32 = bi + 1u32
+        while bj <= BLOCK_COUNT {
+            assert block_registry_id(bj) != bs
+            bj += 1u32
+        }
+        bi += 1u32
+    }
+    let ii: u32 = 1u32
+    while ii <= ITEM_COUNT {
+        let is_str: str = item_registry_id(ii)
+        assert is_str.len() > 0u64 && item_max_stack(ii) > 0u8
+        let ij: u32 = ii + 1u32
+        while ij <= ITEM_COUNT {
+            assert item_registry_id(ij) != is_str
+            ij += 1u32
+        }
+        ii += 1u32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Zero-allocation @budget(max_heap_allocs: 0) hot-path probes
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn lia_budget_hot_probe(
+    mut out: [u8],
+    lk: BeamLink,
+    cam_ok: [f64; 3],
+    cam_nan: [f64; 3],
+    fdef: FilterDef,
+    key: resource.ResourceKey,
+    cat: ResourceCatalog,
+    meta: component.ComponentInternTable,
+    mut w: LaserWorld,
+    mut invs: [resource.Inventory],
+) -> i64 {
+    let acc: i64 = mb_to_fluid_units(resource.I64_MAX / 81i64)
+    acc = resource.sat_add_i64(acc, buckets_to_fluid_units(resource.I64_MAX / 81_000i64))
+    let c: CardConfig = CardConfig.new(CARD_FLUID)
+    CardConfig.sanitize(mut c, DEFAULT_MAX_FE_TICK)
+    if FilterDef.matches(fdef, key, cat, meta) {
+        acc = resource.sat_add_i64(acc, 1i64)
+    }
+    let s1: u32 = emit_link_beam(mut out, 0u64, lk, cam_ok, 1.0f32, false)
+    let s2: u32 = emit_link_beam(mut out, 0u64, lk, cam_nan, 1.0f32, false)
+    let st: StepStats = LaserWorld.step(mut w, mut invs, meta)
+    resource.sat_add_i64(acc, s1.to_i64() + s2.to_i64() + st.units_moved + c.extract_amt)
+}
+
+test "lia_zero_alloc_hot_path_budget" {
+    let out: [u8; 128] = [0u8; 128]
+    let lk: BeamLink = BeamLink.from_blocks(0u32, 0i32, 64i32, 0i32, 1u32, 2i32, 64i32, 0i32, BEAM_DEFAULT_RED_RGBA, 0u8, BEAM_NO_CHANNEL_TINT, false)
+    let key: resource.ResourceKey = resource.key_new(.Item, 42u32, 0u32)
+    let fdef: FilterDef = FilterDef.new(FILTER_BASIC)
+    assert FilterDef.set_slot(mut fdef, 0u64, key, 1i64)
+    let cat: ResourceCatalog = ResourceCatalog.new()
+    let meta: component.ComponentInternTable = component.ComponentInternTable.new()
+    let w: LaserWorld = LaserWorld.new(4u64)
+    let n0: u32 = LaserWorld.add_node(mut w, 0i32, graph.pack_pos(0i32, 64i32, 0i32), .Node, graph.DIR_DOWN)
+    let n1: u32 = LaserWorld.add_node(mut w, 0i32, graph.pack_pos(2i32, 64i32, 0i32), .Node, graph.DIR_DOWN)
+    let wr: LaserWrench = LaserWrench.new()
+    assert wrench_bind(mut wr, w, 0i32, graph.pack_pos(0i32, 64i32, 0i32), false) == .Bound
+    assert wrench_link(wr, mut w, 0i32, graph.pack_pos(2i32, 64i32, 0i32)) == .LinkedLocal
+    let invs: Vec<resource.Inventory> = Vec.new<resource.Inventory>()
+    invs.push(resource.Inventory.new(1u64, 64i64))
+    invs.push(resource.Inventory.new(1u64, 64i64))
+    LaserWorld.set_port(mut w, 0i32, graph.pack_pos(0i32, 65i32, 0i32), 0u32)
+    LaserWorld.set_port(mut w, 0i32, graph.pack_pos(2i32, 65i32, 0i32), 1u32)
+    let ext: CardConfig = CardConfig.new(CARD_ITEM)
+    ext.mode = MODE_EXTRACT
+    ext.overclockers = 4u8
+    ext.tick_speed = 1u16
+    assert LaserWorld.set_card(mut w, n0, graph.DIR_UP, 0u64, ext)
+    assert LaserWorld.set_card(mut w, n1, graph.DIR_UP, 0u64, CardConfig.new(CARD_ITEM))
+    let _: bool = LaserWorld.rebuild_if_dirty(mut w)
+    let nan64: f64 = 0.0f64 / 0.0f64
+    let r: i64 = lia_budget_hot_probe(
+        mut out, lk, [0.0f64, 64.0f64, 0.0f64], [nan64, 0.0f64, 0.0f64],
+        fdef, key, cat, meta, mut w, mut invs.view_of_mut(),
+    )
+    assert r == resource.I64_MAX
+}

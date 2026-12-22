@@ -652,7 +652,7 @@ pub fn adjust_filter_count_slot(
     if storage.SlotStack.is_empty(st) {
         return 0i32
     }
-    let next: i32 = clamp_filter_count(st.count.to_i64() + delta, res_kind)
+    let next: i32 = clamp_filter_count(resource.sat_add_i64(st.count.to_i64(), delta), res_kind)
     if next <= 0i32 {
         let _: bool = s.set_slot(slot, storage.SlotStack.empty())
         return 0i32
@@ -948,8 +948,14 @@ priv fn lc_read_card_inline_bytes(raw: [u8], at: u64) -> Option<(CardItemData, u
         return .None
     }
     let pos: u64 = at + 1u64
-    let .Some(card) = CardConfig.read_le(raw, pos) else {
+    let .Some(raw_card) = CardConfig.read_le(raw, pos) else {
         return .None
+    }
+    let card: CardConfig = raw_card
+    if !CardConfig.is_empty(card) {
+        CardConfig.sanitize(mut card, resource.I64_MAX)
+        card.filter_id = FILTER_NONE_ID
+        card.router_ep = ROUTER_EP_NONE
     }
     pos += CARD_CONFIG_BYTES
     if pos >= raw.len() {
@@ -967,13 +973,13 @@ priv fn lc_read_card_inline_bytes(raw: [u8], at: u64) -> Option<(CardItemData, u
         if raw.len() - pos < flen {
             return .None
         }
-        let .Some((f, fend)) = lc_read_filter_payload(raw, pos) else {
+        let .Some((f, fend)) = lc_read_filter_payload(raw[pos..pos + flen], 0u64) else {
             return .None
         }
-        if fend != pos + flen {
+        if fend != flen {
             return .None
         }
-        pos = fend
+        pos += flen
         flt = .Some(move f)
     } else if has_flt != 0u8 {
         return .None
@@ -1522,6 +1528,9 @@ pub fn decode_cloner_component(
         let .Some((cd, next)) = lc_read_card_inline_bytes(raw, pos) else {
             return .None
         }
+        if CardConfig.is_empty(cd.card) {
+            return .None
+        }
         pos = next
         out.cloner.has_card = true
         out.cloner.card_snap = cd.card
@@ -1531,7 +1540,7 @@ pub fn decode_cloner_component(
         }
     }
     if (flags & LC_CLONER_BIT_FACE) != 0u8 {
-        if raw.len() - pos < 2u64 {
+        if raw.len() - pos < 2u64 || raw[pos] >= graph.DIR_COUNT {
             return .None
         }
         out.face.valid = true
@@ -2354,9 +2363,9 @@ priv fn lc_format_nbt_preview(doc: nbt.NbtDoc, node: u32) -> str {
             .Some(s) => {
                 b.push_byte(34u8)
                 let sb: [u8] = s
-                let lim: u64 = if sb.len() > 64u64 { 64u64 } else { sb.len() }
+                let lim: u64 = prim.utf8_clamp_boundary(sb, 64u64)
                 b.push_bytes(sb[0u64..lim])
-                if sb.len() > 64u64 {
+                if lim < sb.len() {
                     b.push_str("...")
                 }
                 b.push_byte(34u8)
@@ -2379,8 +2388,11 @@ priv fn lc_format_nbt_preview(doc: nbt.NbtDoc, node: u32) -> str {
     if raw.len() <= 64u64 {
         snbt
     } else {
-        b.push_bytes(raw[0u64..64u64])
-        b.push_str("...")
+        let lim: u64 = prim.utf8_clamp_boundary(raw, 64u64)
+        b.push_bytes(raw[0u64..lim])
+        if lim < raw.len() {
+            b.push_str("...")
+        }
         lc_finish_str(move b)
     }
 }
@@ -2463,10 +2475,10 @@ priv fn lc_format_component_preview(key_id: str, removed: bool, payload: [u8]) -
         }
     }
     if (key_id == component.KEY_CUSTOM_NAME || key_id == component.KEY_ITEM_NAME) && std.bytes.is_valid_utf8(payload) {
-        let lim: u64 = if payload.len() > 64u64 { 64u64 } else { payload.len() }
+        let lim: u64 = prim.utf8_clamp_boundary(payload, 64u64)
         b.push_byte(34u8)
         b.push_bytes(payload[0u64..lim])
-        if payload.len() > 64u64 {
+        if lim < payload.len() {
             b.push_str("...")
         }
         b.push_byte(34u8)
@@ -2975,8 +2987,11 @@ priv fn lc_return_stack_to_holder_or_overflow(
     }
     let put: i32 = holder_deposit_stack(mut holder, st)
     let left: i32 = st.count - put
-    if left > 0i32 {
-        overflow.push(storage.SlotStack.new(st.item_hash, left, st.max_stack, st.meta_id))
+    let cap: i32 = if st.max_stack > 0i32 { st.max_stack } else { CARD_HOLDER_MAX_STACK.to_i32() }
+    while left > 0i32 {
+        let chunk: i32 = if left < cap { left } else { cap }
+        overflow.push(storage.SlotStack.new(st.item_hash, chunk, cap, st.meta_id))
+        left -= chunk
     }
 }
 
@@ -3024,7 +3039,8 @@ pub fn cloner_copy_node(mut data: ClonerItemData, w: LaserWorld, node: u32) -> b
 
 priv fn lc_pool_filter_kind(pool: FilterPool, fid: u32) -> u8 {
     if fid != FILTER_NONE_ID && fid.to_u64() < pool.items.len() {
-        pool.items[fid.to_u64()].kind
+        let k: u8 = pool.items[fid.to_u64()].kind
+        if k <= FILTER_KIND_COUNT { k } else { FILTER_NONE }
     } else {
         FILTER_NONE
     }
@@ -3056,6 +3072,9 @@ pub fn cloner_paste_single_from_holder(
     let oc_delta: i32 = want_oc - have_oc
 
     let want_fkind: u8 = if card_supports_filter(target.kind) { data.cloner.filter_snap.kind } else { FILTER_NONE }
+    if want_fkind > FILTER_KIND_COUNT {
+        return lc_cloner_fail(false)
+    }
     let have_fid: u32 = if card_supports_filter(target.kind) { target.filter_id } else { FILTER_NONE_ID }
     let have_fkind: u8 = lc_pool_filter_kind(w.filters, have_fid)
     let need_new_filter: bool = want_fkind != FILTER_NONE && have_fkind != want_fkind

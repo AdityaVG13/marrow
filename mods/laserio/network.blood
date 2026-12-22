@@ -589,7 +589,8 @@ pub fn LaserWorld.node_facing(w: LaserWorld, node: u32) -> u8 {
     if !LaserWorld.is_alive(w, node) {
         return graph.DIR_DOWN
     }
-    w.node_state_bits[node.to_u64()] & NODE_STATE_FACING_MASK
+    let raw: u8 = w.node_state_bits[node.to_u64()] & NODE_STATE_FACING_MASK
+    if raw >= graph.DIR_COUNT { graph.DIR_DOWN } else { raw }
 }
 
 /// Sets the waterlogged flag on `node` (all 3 blocks resist water wash-away).
@@ -1658,7 +1659,9 @@ priv fn inv_total_capacity(inv: resource.Inventory) -> i64 {
     let n: u64 = inv.limits.len()
     let i: u64 = 0u64
     while i < n {
-        sum = resource.sat_add_i64(sum, inv.limits[i])
+        if inv.limits[i] > 0i64 {
+            sum = resource.sat_add_i64(sum, inv.limits[i])
+        }
         i += 1u64
     }
     sum
@@ -2186,7 +2189,7 @@ priv fn commit_move_from_inv_to_plan(
                 if put < taken {
                     let _: i64 = resource.Inventory.insert(mut invs[su], rk, taken - put, false)
                 }
-                moved += put
+                moved = resource.sat_add_i64(moved, put)
             }
         }
         ri += 1u64
@@ -2208,7 +2211,9 @@ priv fn commit_insert_into_plan(
         let dinv: u32 = plan_inv[ri]
         if amt > 0i64 && dinv != PORT_NONE {
             let put: i64 = resource.Inventory.insert(mut invs[dinv.to_u64()], rk, amt, false)
-            moved += put
+            if put > 0i64 {
+                moved = resource.sat_add_i64(moved, put)
+            }
         }
         ri += 1u64
     }
@@ -2926,7 +2931,8 @@ pub fn LaserWorld.step(
                                                             while fs < FILTER_SLOT_COUNT && moved_total == 0i64 {
                                                                 let sk: resource.ResourceKey = w.filters.items[fiu].slots[fs].key
                                                                 if !resource.key_is_empty(sk) && key_matches_card_domain(c.kind, sk) {
-                                                                    let target: i64 = w.filters.items[fiu].slots[fs].amount
+                                                                    let raw_target: i64 = w.filters.items[fiu].slots[fs].amount
+                                                                    let target: i64 = if raw_target < 0i64 { 0i64 } else { raw_target }
                                                                     let had: i64 = resource.Inventory.count_of(invs[tu], sk, mm)
                                                                     if regulate && had > target {
                                                                         let surplus: i64 = had - target
@@ -3336,7 +3342,14 @@ pub fn decode_world(raw: [u8]) -> Option<LaserWorld> {
     let node_cnt: u64 = wire.get_u32_le(data, 16u64).to_u64()
     let link_cnt: u64 = wire.get_u32_le(data, 20u64).to_u64()
     let filter_cnt: u64 = wire.get_u32_le(data, 24u64).to_u64()
-    if node_cnt > SAVE_MAX_NODES || link_cnt > SAVE_MAX_LINKS || filter_cnt > SAVE_MAX_FILTERS {
+    let body_len: u64 = n - SAVE_HDR_BYTES
+    if node_cnt > SAVE_MAX_NODES
+        || link_cnt > SAVE_MAX_LINKS
+        || filter_cnt > SAVE_MAX_FILTERS
+        || node_cnt > body_len / 36u64
+        || link_cnt > body_len / 10u64
+        || filter_cnt > body_len / 276u64
+    {
         return .None
     }
     let w: LaserWorld = LaserWorld.new(node_cnt)
@@ -3365,9 +3378,17 @@ pub fn decode_world(raw: [u8]) -> Option<LaserWorld> {
         let .Some(bkind) = block_kind_from_u8(kb) else {
             return .None
         }
-        let nid: u32 = LaserWorld.add_node(mut w, dim, bpos, bkind, state & NODE_STATE_FACING_MASK)
+        if LaserWorld.node_at(w, dim, bpos).is_some() {
+            return .None
+        }
+        let safe_state: u8 = if (state & NODE_STATE_FACING_MASK) >= graph.DIR_COUNT {
+            state & (0xFFu8 ^ NODE_STATE_FACING_MASK)
+        } else {
+            state
+        }
+        let nid: u32 = LaserWorld.add_node(mut w, dim, bpos, bkind, safe_state & NODE_STATE_FACING_MASK)
         let nu: u64 = nid.to_u64()
-        w.node_state_bits[nu] = state
+        w.node_state_bits[nu] = safe_state
         w.node_color_rgba[nu] = rgba
         w.node_wrench_alpha[nu] = walpha
         let f: u64 = 0u64
@@ -3382,7 +3403,11 @@ pub fn decode_world(raw: [u8]) -> Option<LaserWorld> {
             if n - pos < cards_bytes {
                 return .None
             }
-            let bu: u64 = w.node_card_base[nu].to_u64()
+            let raw_base: u32 = w.node_card_base[nu]
+            if raw_base == NODE_NONE {
+                return .None
+            }
+            let bu: u64 = raw_base.to_u64()
             let ci: u64 = 0u64
             while ci < CARDS_PER_NODE {
                 let .Some(c) = CardConfig.read_le(data, pos) else {
@@ -3412,8 +3437,19 @@ pub fn decode_world(raw: [u8]) -> Option<LaserWorld> {
     ni = 0u64
     while ni < node_cnt {
         let ps: u32 = saved_partners[ni]
-        if ps != NODE_NONE && ps.to_u64() < node_cnt {
-            w.adv_partner[save_to_new[ni].to_u64()] = save_to_new[ps.to_u64()]
+        if ps != NODE_NONE {
+            let psu: u64 = ps.to_u64()
+            if psu >= node_cnt || ps == ni.to_u32() || saved_partners[psu] != ni.to_u32() {
+                return .None
+            }
+            let a_id: u32 = save_to_new[ni]
+            let b_id: u32 = save_to_new[psu]
+            if w.node_kind[a_id.to_u64()] != BLK_LASER_CONNECTOR_ADV.to_u8()
+                || w.node_kind[b_id.to_u64()] != BLK_LASER_CONNECTOR_ADV.to_u8()
+            {
+                return .None
+            }
+            w.adv_partner[a_id.to_u64()] = b_id
         }
         ni += 1u64
     }
@@ -3470,6 +3506,24 @@ pub fn decode_world(raw: [u8]) -> Option<LaserWorld> {
 // ---------------------------------------------------------------------------
 
 priv const LIVE_STORAGE_LIST_CAP: u64 = 64u64
+
+priv fn live_neg_moved(m: i64, cap: i64) -> i64 {
+    if m >= 0i64 || cap <= 0i64 {
+        return 0i64
+    }
+    if m == resource.I64_MIN {
+        return cap
+    }
+    let mag: i64 = 0i64 - m
+    if mag > cap { cap } else { mag }
+}
+
+priv fn live_pos_moved(m: i64, cap: i64) -> i64 {
+    if m <= 0i64 || cap <= 0i64 {
+        return 0i64
+    }
+    if m > cap { cap } else { m }
+}
 
 priv fn live_count_exact_key(stacks: [resource.ResourceStack], count: u32, key: resource.ResourceKey, match_meta: bool) -> i64 {
     let total: i64 = 0i64
@@ -3836,7 +3890,7 @@ priv fn live_commit_push_plan(
         return 0i64
     }
     let taken: marrow.TransferResult = marrow.World.storage_transfer(sdim, tx, ty, tz, tside, rk, -planned, false)
-    let to_send: i64 = if taken.moved < 0i64 { -taken.moved } else { 0i64 }
+    let to_send: i64 = live_neg_moved(taken.moved, planned)
     let delivered: i64 = 0i64
     let ri: u64 = 0u64
     while ri < rcnt && ri < MAX_PLANNED_ROUTES && to_send > 0i64 {
@@ -3845,9 +3899,10 @@ priv fn live_commit_push_plan(
             let ask: i64 = if pa < to_send { pa } else { to_send }
             let (dx, dy, dz) = graph.unpack_pos(plan_pos[ri])
             let put: marrow.TransferResult = marrow.World.storage_transfer(plan_dim[ri], dx, dy, dz, plan_side[ri], rk, ask, false)
-            if put.moved > 0i64 {
-                delivered = resource.sat_add_i64(delivered, put.moved)
-                to_send -= put.moved
+            let put_amt: i64 = live_pos_moved(put.moved, ask)
+            if put_amt > 0i64 {
+                delivered = resource.sat_add_i64(delivered, put_amt)
+                to_send -= put_amt
             }
         }
         ri += 1u64
@@ -3924,7 +3979,7 @@ priv fn live_pull_from_dedup_inserts(
                 {
                     let ask_s: i64 = if cand.amount < want - avail_sum { cand.amount } else { want - avail_sum }
                     let sim_e: marrow.TransferResult = marrow.World.storage_transfer(seen_dim[si], px, py, pz, seen_side[si], cand.key, -ask_s, true)
-                    let can_e: i64 = if sim_e.moved < 0i64 { -sim_e.moved } else { 0i64 }
+                    let can_e: i64 = live_neg_moved(sim_e.moved, ask_s)
                     avail_sum = resource.sat_add_i64(avail_sum, can_e)
                 }
                 pi += 1u64
@@ -3976,15 +4031,17 @@ priv fn live_pull_from_dedup_inserts(
             {
                 let ask: i64 = if cand.amount < rem { cand.amount } else { rem }
                 let sim_in: marrow.TransferResult = marrow.World.storage_transfer(ddim, dx, dy, dz, dside, cand.key, ask, true)
-                if sim_in.moved > 0i64 {
-                    let ext: marrow.TransferResult = marrow.World.storage_transfer(seen_dim[si], px, py, pz, seen_side[si], cand.key, -sim_in.moved, false)
-                    let got: i64 = if ext.moved < 0i64 { -ext.moved } else { 0i64 }
+                let fit_in: i64 = live_pos_moved(sim_in.moved, ask)
+                if fit_in > 0i64 {
+                    let ext: marrow.TransferResult = marrow.World.storage_transfer(seen_dim[si], px, py, pz, seen_side[si], cand.key, -fit_in, false)
+                    let got: i64 = live_neg_moved(ext.moved, fit_in)
                     if got > 0i64 {
                         let ins: marrow.TransferResult = marrow.World.storage_transfer(ddim, dx, dy, dz, dside, cand.key, got, false)
-                        if ins.moved < got {
-                            let _: marrow.TransferResult = marrow.World.storage_transfer(seen_dim[si], px, py, pz, seen_side[si], cand.key, got - ins.moved, false)
+                        let put_amt: i64 = live_pos_moved(ins.moved, got)
+                        if put_amt < got {
+                            let _: marrow.TransferResult = marrow.World.storage_transfer(seen_dim[si], px, py, pz, seen_side[si], cand.key, got - put_amt, false)
                         }
-                        rem -= ins.moved
+                        rem -= put_amt
                     }
                 }
             }
@@ -4406,7 +4463,7 @@ pub fn LaserWorld.step_live(mut w: LaserWorld, meta: component.ComponentInternTa
                                                         let want0: i64 = if avail < c.extract_amt { avail } else { c.extract_amt }
                                                         if want0 > 0i64 {
                                                             let sim_ext: marrow.TransferResult = marrow.World.storage_transfer(sdim, tx, ty, tz, tside, ek, -want0, true)
-                                                            let can_ext: i64 = if sim_ext.moved < 0i64 { -sim_ext.moved } else { 0i64 }
+                                                            let can_ext: i64 = live_neg_moved(sim_ext.moved, want0)
                                                             let want: i64 = if can_ext < want0 { can_ext } else { want0 }
                                                             if want > 0i64 && (!exact || want == c.extract_amt) {
                                                                 let planned: i64 = live_plan_push_targets(
@@ -4442,7 +4499,7 @@ pub fn LaserWorld.step_live(mut w: LaserWorld, meta: component.ComponentInternTa
                                                                     let sim_ext: marrow.TransferResult = marrow.World.storage_transfer(
                                                                         sdim, tx, ty, tz, tside, rk, -want0, true,
                                                                     )
-                                                                    let can_ext: i64 = if sim_ext.moved < 0i64 { -sim_ext.moved } else { 0i64 }
+                                                                    let can_ext: i64 = live_neg_moved(sim_ext.moved, want0)
                                                                     let want: i64 = if can_ext < want0 { can_ext } else { want0 }
                                                                     if want > 0i64 && (!exact || want == c.extract_amt) {
                                                                         let planned: i64 = live_plan_push_targets(
@@ -4506,8 +4563,9 @@ pub fn LaserWorld.step_live(mut w: LaserWorld, meta: component.ComponentInternTa
                                                                 let fentry: FilterSlotEntry = w.filters.items[fiu].slots[fs]
                                                                 if !resource.key_is_empty(fentry.key) && key_matches_card_domain(c.kind, fentry.key) {
                                                                     let have: i64 = live_count_exact_key(src_buf, dn, fentry.key, match_meta)
-                                                                    if regulate && have > fentry.amount {
-                                                                        let surplus: i64 = have - fentry.amount
+                                                                    let safe_tgt: i64 = if fentry.amount < 0i64 { 0i64 } else { fentry.amount }
+                                                                    if regulate && have > safe_tgt {
+                                                                        let surplus: i64 = have - safe_tgt
                                                                         let push_w: i64 = if surplus < c.extract_amt { surplus } else { c.extract_amt }
                                                                         let di: u64 = 0u64
                                                                         while di < dn.to_u64() && di < LIVE_STORAGE_LIST_CAP && push_w > 0i64 {
@@ -4578,15 +4636,17 @@ pub fn LaserWorld.step_live(mut w: LaserWorld, meta: component.ComponentInternTa
                                                                             {
                                                                                 let ask: i64 = if cand.amount < c.extract_amt { cand.amount } else { c.extract_amt }
                                                                                 let sim_in: marrow.TransferResult = marrow.World.storage_transfer(sdim, tx, ty, tz, tside, cand.key, ask, true)
-                                                                                if sim_in.moved > 0i64 && (!exact || sim_in.moved == c.extract_amt) {
-                                                                                    let ext: marrow.TransferResult = marrow.World.storage_transfer(pdim, px, py, pz, pside, cand.key, -sim_in.moved, false)
-                                                                                    let got: i64 = if ext.moved < 0i64 { -ext.moved } else { 0i64 }
+                                                                                let fit_in: i64 = live_pos_moved(sim_in.moved, ask)
+                                                                                if fit_in > 0i64 && (!exact || fit_in == c.extract_amt) {
+                                                                                    let ext: marrow.TransferResult = marrow.World.storage_transfer(pdim, px, py, pz, pside, cand.key, -fit_in, false)
+                                                                                    let got: i64 = live_neg_moved(ext.moved, fit_in)
                                                                                     if got > 0i64 {
                                                                                         let ins: marrow.TransferResult = marrow.World.storage_transfer(sdim, tx, ty, tz, tside, cand.key, got, false)
-                                                                                        if ins.moved < got {
-                                                                                            let _: marrow.TransferResult = marrow.World.storage_transfer(pdim, px, py, pz, pside, cand.key, got - ins.moved, false)
+                                                                                        let put_amt: i64 = live_pos_moved(ins.moved, got)
+                                                                                        if put_amt < got {
+                                                                                            let _: marrow.TransferResult = marrow.World.storage_transfer(pdim, px, py, pz, pside, cand.key, got - put_amt, false)
                                                                                         }
-                                                                                        moved_total = ins.moved
+                                                                                        moved_total = put_amt
                                                                                     }
                                                                                 }
                                                                             }
@@ -5092,6 +5152,9 @@ priv fn mtlv_decode_node(mut nr: save.SaveReader, max_fe: i64) -> Option<MtlvDec
                 i += 1u64
             }
         } else if f.tag == MTLV_NODE_CARD {
+            if out.card_slots.len() >= CARDS_PER_NODE {
+                return .None
+            }
             let .Some(cr0) = nr.read_nested(f) else { return .None }
             let cr: save.SaveReader = cr0
             let .Some((cs, cc)) = mtlv_decode_card(mut cr, max_fe) else { return .None }
@@ -5197,6 +5260,9 @@ priv fn mtlv_decode_filter(mut fr: save.SaveReader) -> Option<FilterDef> {
 /// Unknown tags at every nesting level are skipped safely for forward compatibility.
 /// Returns `.None` on truncated, tampered (CRC-32 mismatch), invalid, or out-of-range input.
 pub fn decode_laserio_mtlv(raw: [u8]) -> Option<LaserWorld> {
+    if raw.len() > LASER_SAVE_MAX_BYTES.to_u64() {
+        return .None
+    }
     let .Some(r0) = save.SaveReader.open(raw) else {
         return .None
     }
@@ -5311,9 +5377,14 @@ pub fn decode_laserio_mtlv(raw: [u8]) -> Option<LaserWorld> {
             return .None
         }
         let .Some(bkind) = block_kind_from_u8(kb) else { return .None }
-        let nid: u32 = LaserWorld.add_node(mut w, dim, bpos, bkind, state & NODE_STATE_FACING_MASK)
+        let safe_state: u8 = if (state & NODE_STATE_FACING_MASK) >= graph.DIR_COUNT {
+            state & (0xFFu8 ^ NODE_STATE_FACING_MASK)
+        } else {
+            state
+        }
+        let nid: u32 = LaserWorld.add_node(mut w, dim, bpos, bkind, safe_state & NODE_STATE_FACING_MASK)
         let nu: u64 = nid.to_u64()
-        w.node_state_bits[nu] = state
+        w.node_state_bits[nu] = safe_state
         w.node_color_rgba[nu] = rgba
         w.node_wrench_alpha[nu] = walpha
         let fi: u64 = 0u64
@@ -5371,8 +5442,19 @@ pub fn decode_laserio_mtlv(raw: [u8]) -> Option<LaserWorld> {
     ni = 0u64
     while ni < node_cnt {
         let ps: u32 = saved_partners[ni]
-        if ps != NODE_NONE && ps.to_u64() < node_cnt {
-            w.adv_partner[save_to_new[ni].to_u64()] = save_to_new[ps.to_u64()]
+        if ps != NODE_NONE {
+            let psu: u64 = ps.to_u64()
+            if psu >= node_cnt || ps == ni.to_u32() || saved_partners[psu] != ni.to_u32() {
+                return .None
+            }
+            let a_id: u32 = save_to_new[ni]
+            let b_id: u32 = save_to_new[psu]
+            if w.node_kind[a_id.to_u64()] != BLK_LASER_CONNECTOR_ADV.to_u8()
+                || w.node_kind[b_id.to_u64()] != BLK_LASER_CONNECTOR_ADV.to_u8()
+            {
+                return .None
+            }
+            w.adv_partner[a_id.to_u64()] = b_id
         }
         ni += 1u64
     }
