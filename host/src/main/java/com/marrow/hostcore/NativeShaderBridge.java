@@ -117,6 +117,20 @@ public final class NativeShaderBridge {
     public static final int FLAG_SUPPRESS_CLOUDS = HostAbi.SHADER_STATE_FLAG_SUPPRESS_CLOUDS;
 
     /**
+     * {@code ShaderStateWire.flags} bit 4 ({@code 0x10}): active shaderpack disables vanilla
+     * directional face lighting ({@code oldLighting = false}).
+     */
+    public static final int FLAG_OLD_LIGHTING_DISABLED = 1 << 4;
+
+    /**
+     * {@code ShaderStateWire.flags} bit 5 ({@code 0x20}): active shaderpack enables the separate
+     * ambient occlusion vertex channel ({@code separateAo = true}).
+     */
+    public static final int FLAG_SEPARATE_AO = 1 << 5;
+
+    private static final int FLAG_LIGHTING_MASK = FLAG_OLD_LIGHTING_DISABLED | FLAG_SEPARATE_AO;
+
+    /**
      * Minimum readable {@code HostFrame} byte length required by
      * {@link #populateUniformsFromHostFrame(OffHeapRegion, ShaderFrameUniforms)}
      * (covers through {@link HostAbi#HF_GBUFFER_PROJ} inclusive).
@@ -210,6 +224,16 @@ public final class NativeShaderBridge {
                 int depthTex1);
     }
 
+    /**
+     * Optional listener notified outside internal locks whenever the effective lighting flags
+     * ({@link #FLAG_OLD_LIGHTING_DISABLED} and {@link #FLAG_SEPARATE_AO}) change, including when
+     * cleared to {@code (false, false)} on disable or {@link #reset()}.
+     */
+    @FunctionalInterface
+    public interface LightingFlagsListener {
+        void onLightingFlagsChanged(boolean oldLightingDisabled, boolean separateAoEnabled);
+    }
+
     // -----------------------------------------------------------------------
     // Decoded QUERY_SHADER_STATE record (124 B)
     // -----------------------------------------------------------------------
@@ -237,6 +261,16 @@ public final class NativeShaderBridge {
         /** Returns the unsigned {@code ShaderStateWire.flags} byte ({@code 0..255}). */
         public int flags() {
             return flags;
+        }
+
+        /** Returns {@code true} when {@link #FLAG_OLD_LIGHTING_DISABLED} (bit 4) is set in {@link #flags()}. */
+        public boolean oldLightingDisabled() {
+            return (flags & FLAG_OLD_LIGHTING_DISABLED) != 0;
+        }
+
+        /** Returns {@code true} when {@link #FLAG_SEPARATE_AO} (bit 5) is set in {@link #flags()}. */
+        public boolean separateAoEnabled() {
+            return (flags & FLAG_SEPARATE_AO) != 0;
         }
 
         /** Alias for {@link #flags()} retained for existing callers. */
@@ -447,10 +481,36 @@ public final class NativeShaderBridge {
     private static final int PIPELINE_INACTIVE = 1;
     private static final int PIPELINE_ACTIVE = 2;
 
-    /** Immutable state-change payload dispatched outside internal locks (zero alloc on steady state). */
-    private static final class StateDispatch {
-        static final StateDispatch DISABLE = new StateDispatch(false, null, 0, 0, 0, 0, 0);
+    private static final int DISPATCH_NONE = 0;
+    private static final int DISPATCH_LIGHTING = 1;
+    private static final int DISPATCH_APPLIED = 2;
 
+    /** Immutable lighting-flag notification dispatched outside internal locks. */
+    private static final class LightingDispatch {
+        final LightingFlagsListener listener;
+        final boolean oldLightingDisabled;
+        final boolean separateAoEnabled;
+
+        LightingDispatch(
+                LightingFlagsListener listener,
+                boolean oldLightingDisabled,
+                boolean separateAoEnabled) {
+            this.listener = listener;
+            this.oldLightingDisabled = oldLightingDisabled;
+            this.separateAoEnabled = separateAoEnabled;
+        }
+
+        void notifyListener() {
+            listener.onLightingFlagsChanged(oldLightingDisabled, separateAoEnabled);
+        }
+    }
+
+    /**
+     * Commit-ordered state-change queue node drained by a single caller outside internal locks
+     * (zero allocation on steady state).
+     */
+    private static final class StateDispatch {
+        final boolean hasStateApply;
         final boolean enabled;
         final int[] stagePrograms;
         final int gbufferFbo;
@@ -458,15 +518,28 @@ public final class NativeShaderBridge {
         final int shadowRes;
         final int depthTex1;
         final int depthSnapshotFbo;
+        final HostCoreRuntime runtime;
+        final StateTarget target;
+        final int mainColorTex;
+        final int mainDepthTex;
+        final LightingDispatch lighting;
+        StateDispatch next;
 
         StateDispatch(
+                boolean hasStateApply,
                 boolean enabled,
                 int[] stagePrograms,
                 int gbufferFbo,
                 int shadowFbo,
                 int shadowRes,
                 int depthTex1,
-                int depthSnapshotFbo) {
+                int depthSnapshotFbo,
+                HostCoreRuntime runtime,
+                StateTarget target,
+                int mainColorTex,
+                int mainDepthTex,
+                LightingDispatch lighting) {
+            this.hasStateApply = hasStateApply;
             this.enabled = enabled;
             this.stagePrograms = stagePrograms;
             this.gbufferFbo = gbufferFbo;
@@ -474,9 +547,25 @@ public final class NativeShaderBridge {
             this.shadowRes = shadowRes;
             this.depthTex1 = depthTex1;
             this.depthSnapshotFbo = depthSnapshotFbo;
+            this.runtime = runtime;
+            this.target = target;
+            this.mainColorTex = mainColorTex;
+            this.mainDepthTex = mainDepthTex;
+            this.lighting = lighting;
         }
 
-        void apply(HostCoreRuntime runtime, StateTarget target, int mainColorTex, int mainDepthTex) {
+        static StateDispatch disable(
+                HostCoreRuntime runtime, StateTarget target, LightingDispatch lighting) {
+            return new StateDispatch(
+                    true, false, null, 0, 0, 0, 0, 0, runtime, target, 0, 0, lighting);
+        }
+
+        static StateDispatch lightingOnly(LightingDispatch lighting) {
+            return new StateDispatch(
+                    false, false, null, 0, 0, 0, 0, 0, null, null, 0, 0, lighting);
+        }
+
+        void apply() {
             if (enabled) {
                 int mc = Math.max(0, mainColorTex);
                 int md = Math.max(0, mainDepthTex);
@@ -497,8 +586,8 @@ public final class NativeShaderBridge {
 
     private final HostDiagRing diag;
     // Strict lock hierarchy: runtime/caller -> queryLock -> uniformLock -> stateLock.
-    // stateLock is strictly a leaf lock; StateTarget/HostCoreRuntime callbacks and queryBytes
-    // are always invoked outside queryLock, uniformLock, and stateLock.
+    // stateLock is strictly a leaf lock; StateTarget/HostCoreRuntime/LightingFlagsListener
+    // callbacks and queryBytes are always invoked outside queryLock, uniformLock, and stateLock.
     private final Object queryLock = new Object();
     private final Object uniformLock = new Object();
     private final Object stateLock = new Object();
@@ -518,6 +607,11 @@ public final class NativeShaderBridge {
     private volatile boolean suppressVanillaClouds;
     private volatile boolean appliedPipelineActive;
     private volatile int pipelineState = PIPELINE_UNSET;
+    // FIFO transition queue guarded by stateLock; drained outside locks by one caller at a time.
+    private StateDispatch dispatchHead;
+    private StateDispatch dispatchTail;
+    private boolean dispatchDraining;
+    private volatile boolean dispatchPending;
 
     private NativeBackend offHeapBackend;
     private OffHeapRegion offHeapMsfu;
@@ -534,6 +628,7 @@ public final class NativeShaderBridge {
     private boolean deduplicateUniforms = true;
     private boolean requirePopulatedProjection;
     private MsfuSink msfuSink;
+    private LightingFlagsListener lightingFlagsListener;
 
     private boolean hasLastSentMsfu;
     private WeakReference<Object> lastSentDestination;
@@ -541,6 +636,7 @@ public final class NativeShaderBridge {
     private long uniformCacheRevision;
     private int uniformDispatchDepth;
     volatile Runnable afterAutoPopulateLookupForTest;
+    volatile Runnable beforeDrainDispatchesForTest;
     private boolean warnedInvalidMatrix;
     private boolean warnedIdentityProjection;
     private boolean warnedAutoPopulateFailed;
@@ -644,6 +740,17 @@ public final class NativeShaderBridge {
     }
 
     /**
+     * Installs an optional {@link LightingFlagsListener} invoked outside internal locks whenever
+     * the effective lighting flags change, or {@code null} to clear. Preserved across
+     * {@link #reset()}.
+     */
+    public void setLightingFlagsListener(LightingFlagsListener listener) {
+        synchronized (stateLock) {
+            this.lightingFlagsListener = listener;
+        }
+    }
+
+    /**
      * Forces the next enabled {@link #pushUniforms} call to transmit even if bytes are unchanged.
      * Retains per-{@link ShaderFrameUniforms} auto-populated matrix tracking so disable/re-enable
      * or cache invalidation continues refreshing from {@code HostFrame} until the caller modifies
@@ -667,12 +774,17 @@ public final class NativeShaderBridge {
 
     /** Clears the cached shader state so the next {@link #syncShaderState} re-evaluates cleanly. */
     public void invalidateStateCache() {
+        boolean enqueued;
         synchronized (stateLock) {
-            invalidateStateCacheLocked();
+            enqueued = enqueueLightingLocked(invalidateStateCacheLocked()) != DISPATCH_NONE;
+        }
+        if (enqueued) {
+            drainAfterCommit();
         }
     }
 
-    private void invalidateStateCacheLocked() {
+    private LightingDispatch invalidateStateCacheLocked() {
+        int prevLighting = effectiveLightingMaskLocked();
         this.hasAppliedState = false;
         this.appliedState.clear();
         this.appliedFlags = 0;
@@ -682,6 +794,22 @@ public final class NativeShaderBridge {
         this.pipelineState = PIPELINE_UNSET;
         this.forceStateReapply = false;
         this.stateGeneration++;
+        return lightingDispatchLocked(prevLighting, 0);
+    }
+
+    private int effectiveLightingMaskLocked() {
+        return (hasAppliedState && appliedState.enabled) ? (appliedFlags & FLAG_LIGHTING_MASK) : 0;
+    }
+
+    private LightingDispatch lightingDispatchLocked(int prevMask, int nextMask) {
+        LightingFlagsListener listener = this.lightingFlagsListener;
+        if (listener == null || prevMask == nextMask) {
+            return null;
+        }
+        return new LightingDispatch(
+                listener,
+                (nextMask & FLAG_OLD_LIGHTING_DISABLED) != 0,
+                (nextMask & FLAG_SEPARATE_AO) != 0);
     }
 
     /**
@@ -707,6 +835,7 @@ public final class NativeShaderBridge {
 
     /** Resets cached state, cached uniform snapshot, and off-heap scratch bindings (preserves config). */
     public void reset() {
+        boolean enqueued;
         synchronized (uniformLock) {
             invalidateUniformCacheLocked();
             clearLastAutoPopulated();
@@ -714,8 +843,11 @@ public final class NativeShaderBridge {
             this.offHeapMsfu = null;
             this.offHeapQuery = null;
             synchronized (stateLock) {
-                invalidateStateCacheLocked();
+                enqueued = enqueueLightingLocked(invalidateStateCacheLocked()) != DISPATCH_NONE;
             }
+        }
+        if (enqueued) {
+            drainAfterCommit();
         }
     }
 
@@ -754,33 +886,43 @@ public final class NativeShaderBridge {
         if (runtime == null) {
             return false;
         }
+        boolean pushed = false;
+        boolean needDrain = false;
         synchronized (uniformLock) {
-            ShaderGbufferBridge bridge = runtime.gbufferBridge();
-            NativeBackend backend = runtime.backend();
-            if (bridge == null || !bridge.isEnabled() || pipelineState == PIPELINE_INACTIVE) {
-                return false;
-            }
-            if (this.msfuSink == null && (backend == null || !backend.isBound())) {
-                return false;
-            }
-            OffHeapRegion hf = runtime.hostFrame();
-            ShaderFrameUniforms uniforms = bridge.getUniforms();
-            if (hf != null && shouldAutoPopulateFromHostFrame(uniforms)) {
-                if (populateUniformsFromHostFrame(hf, uniforms, hostFrameScratch)) {
-                    recordLastAutoPopulated(uniforms);
-                    warnedAutoPopulateFailed = false;
-                } else if (requirePopulatedProjection) {
-                    uniformSkipCount++;
-                    if (!warnedAutoPopulateFailed) {
-                        warnedAutoPopulateFailed = true;
-                        logWarn(diag, "SHADER_MSFU_HOST_FRAME_UNPOPULATED",
-                                "Skipped MSFU upload: HostFrame projection is missing or invalid while requirePopulatedProjection is enabled");
-                    }
+            try {
+                ShaderGbufferBridge bridge = runtime.gbufferBridge();
+                NativeBackend backend = runtime.backend();
+                if (bridge == null || !bridge.isEnabled() || pipelineState == PIPELINE_INACTIVE) {
                     return false;
                 }
+                if (this.msfuSink == null && (backend == null || !backend.isBound())) {
+                    return false;
+                }
+                OffHeapRegion hf = runtime.hostFrame();
+                ShaderFrameUniforms uniforms = bridge.getUniforms();
+                if (hf != null && shouldAutoPopulateFromHostFrame(uniforms)) {
+                    if (populateUniformsFromHostFrame(hf, uniforms, hostFrameScratch)) {
+                        recordLastAutoPopulated(uniforms);
+                        warnedAutoPopulateFailed = false;
+                    } else if (requirePopulatedProjection) {
+                        uniformSkipCount++;
+                        if (!warnedAutoPopulateFailed) {
+                            warnedAutoPopulateFailed = true;
+                            logWarn(diag, "SHADER_MSFU_HOST_FRAME_UNPOPULATED",
+                                    "Skipped MSFU upload: HostFrame projection is missing or invalid while requirePopulatedProjection is enabled");
+                        }
+                        return false;
+                    }
+                }
+                pushed = pushUniformsLocked(bridge, backend);
+            } finally {
+                needDrain = dispatchPending;
             }
-            return pushUniformsLocked(bridge, backend);
         }
+        if (needDrain) {
+            drainDispatches();
+        }
+        return pushed;
     }
 
     static int mixIdentityHash(int h) {
@@ -973,9 +1115,19 @@ public final class NativeShaderBridge {
      * @return {@code true} when a packet was transmitted and accepted.
      */
     public boolean pushUniforms(ShaderGbufferBridge bridge, NativeBackend backend) {
+        boolean pushed;
+        boolean needDrain = false;
         synchronized (uniformLock) {
-            return pushUniformsLocked(bridge, backend);
+            try {
+                pushed = pushUniformsLocked(bridge, backend);
+            } finally {
+                needDrain = dispatchPending;
+            }
         }
+        if (needDrain) {
+            drainDispatches();
+        }
+        return pushed;
     }
 
     private boolean pushUniformsLocked(ShaderGbufferBridge bridge, NativeBackend backend) {
@@ -1183,36 +1335,57 @@ public final class NativeShaderBridge {
             int mainDepthTex,
             int depthSnapshotFbo,
             boolean fallbackEnabled) {
+        if (Thread.holdsLock(uniformLock)) {
+            // Avoid queryLock -> uniformLock inversion when a uniform sink or backend.setConfig
+            // callback re-enters syncShaderState on the same thread.
+            synchronized (stateLock) {
+                forceStateReapply = true;
+                stateGeneration++;
+            }
+            logWarn(diag, "SHADER_STATE_REENTRANT_SYNC",
+                    "Skipped re-entrant backend syncShaderState while uniformLock is held; deferred to next sync");
+            return false;
+        }
         if (backend == null || !backend.isBound()) {
-            return finishDispatch(prepareDisabled(fallbackEnabled, false, 0L),
-                    runtimeTarget, callbackTarget, mainColorTex, mainDepthTex);
+            return finishOutcome(
+                    commitDisabled(fallbackEnabled, false, 0L, runtimeTarget, callbackTarget),
+                    false);
         }
         long qk = this.queryKind;
         boolean usedOffHeap = false;
         long badLength = -1L;
-        StateDispatch dispatch = null;
+        int outcome = DISPATCH_NONE;
+        boolean needDrain = false;
         synchronized (queryLock) {
-            OffHeapRegion queryBuf = ensureOffHeapQueryBuffer(backend);
-            if (queryBuf != null && queryBuf.address() != 0L
-                    && queryBuf.byteSize() >= HostAbi.SHADER_STATE_WIRE_BYTES) {
-                usedOffHeap = true;
-                long startGen;
-                synchronized (stateLock) {
-                    stateQueryCount++;
-                    startGen = stateGeneration;
+            try {
+                OffHeapRegion queryBuf = ensureOffHeapQueryBuffer(backend);
+                if (queryBuf != null && queryBuf.address() != 0L
+                        && queryBuf.byteSize() >= HostAbi.SHADER_STATE_WIRE_BYTES) {
+                    usedOffHeap = true;
+                    long startGen;
+                    synchronized (stateLock) {
+                        stateQueryCount++;
+                        startGen = stateGeneration;
+                    }
+                    long got = backend.query(qk, 0L, queryBuf.address(), HostAbi.SHADER_STATE_WIRE_BYTES);
+                    if (got <= 0L) {
+                        outcome = commitDisabled(
+                                fallbackEnabled, true, startGen, runtimeTarget, callbackTarget);
+                    } else if (got != HostAbi.SHADER_STATE_WIRE_BYTES) {
+                        badLength = got;
+                        outcome = commitDisabled(
+                                fallbackEnabled, true, startGen, runtimeTarget, callbackTarget);
+                    } else {
+                        backend.acquireFence();
+                        queryBuf.getBytes(0L, scratchQuery, 0, HostAbi.SHADER_STATE_WIRE_BYTES);
+                        outcome = commitParsedSlice(
+                                scratchQuery, 0, HostAbi.SHADER_STATE_WIRE_BYTES,
+                                runtimeTarget, callbackTarget, mainColorTex, mainDepthTex,
+                                depthSnapshotFbo, fallbackEnabled, true, startGen);
+                    }
                 }
-                long got = backend.query(qk, 0L, queryBuf.address(), HostAbi.SHADER_STATE_WIRE_BYTES);
-                if (got <= 0L) {
-                    dispatch = prepareDisabled(fallbackEnabled, true, startGen);
-                } else if (got != HostAbi.SHADER_STATE_WIRE_BYTES) {
-                    badLength = got;
-                    dispatch = prepareDisabled(fallbackEnabled, true, startGen);
-                } else {
-                    backend.acquireFence();
-                    queryBuf.getBytes(0L, scratchQuery, 0, HostAbi.SHADER_STATE_WIRE_BYTES);
-                    dispatch = prepareParsedSlice(scratchQuery, 0, HostAbi.SHADER_STATE_WIRE_BYTES,
-                            depthSnapshotFbo, fallbackEnabled, true, startGen);
-                }
+            } finally {
+                needDrain = dispatchPending;
             }
         }
         if (badLength > 0L) {
@@ -1221,7 +1394,10 @@ public final class NativeShaderBridge {
                             + HostAbi.SHADER_STATE_WIRE_BYTES + ")");
         }
         if (usedOffHeap) {
-            return finishDispatch(dispatch, runtimeTarget, callbackTarget, mainColorTex, mainDepthTex);
+            return finishOutcome(outcome, needDrain);
+        }
+        if (needDrain) {
+            drainDispatches();
         }
         if (runtimeTarget != null) {
             long startGen;
@@ -1234,8 +1410,9 @@ public final class NativeShaderBridge {
                     runtimeTarget, callbackTarget, mainColorTex, mainDepthTex, depthSnapshotFbo,
                     fallbackEnabled, true, startGen);
         }
-        return finishDispatch(prepareDisabled(fallbackEnabled, false, 0L),
-                runtimeTarget, callbackTarget, mainColorTex, mainDepthTex);
+        return finishOutcome(
+                commitDisabled(fallbackEnabled, false, 0L, runtimeTarget, callbackTarget),
+                false);
     }
 
     private boolean applyRawBytes(
@@ -1250,38 +1427,116 @@ public final class NativeShaderBridge {
             boolean checkStartGen,
             long startGen) {
         if (raw == null || length <= 0) {
-            return finishDispatch(prepareDisabled(fallbackEnabled, checkStartGen, startGen),
-                    runtimeTarget, callbackTarget, mainColorTex, mainDepthTex);
+            return finishOutcome(
+                    commitDisabled(fallbackEnabled, checkStartGen, startGen, runtimeTarget, callbackTarget),
+                    false);
         }
         if (length != HostAbi.SHADER_STATE_WIRE_BYTES) {
             logWarn(diag, "SHADER_STATE_BAD_LENGTH",
                     "QUERY_SHADER_STATE payload length " + length + " (expected "
                             + HostAbi.SHADER_STATE_WIRE_BYTES + ")");
-            return finishDispatch(prepareDisabled(fallbackEnabled, checkStartGen, startGen),
-                    runtimeTarget, callbackTarget, mainColorTex, mainDepthTex);
+            return finishOutcome(
+                    commitDisabled(fallbackEnabled, checkStartGen, startGen, runtimeTarget, callbackTarget),
+                    false);
         }
-        StateDispatch dispatch = prepareParsedSlice(
-                raw, 0, length, depthSnapshotFbo, fallbackEnabled, checkStartGen, startGen);
-        return finishDispatch(dispatch, runtimeTarget, callbackTarget, mainColorTex, mainDepthTex);
+        int outcome = commitParsedSlice(
+                raw, 0, length, runtimeTarget, callbackTarget, mainColorTex, mainDepthTex,
+                depthSnapshotFbo, fallbackEnabled, checkStartGen, startGen);
+        return finishOutcome(outcome, false);
     }
 
-    private static boolean finishDispatch(
-            StateDispatch dispatch,
-            HostCoreRuntime runtimeTarget,
-            StateTarget callbackTarget,
-            int mainColorTex,
-            int mainDepthTex) {
-        if (dispatch == null) {
-            return false;
+    private boolean finishOutcome(int outcome, boolean forceDrainCheck) {
+        if (outcome != DISPATCH_NONE) {
+            drainAfterCommit();
+        } else if (forceDrainCheck || dispatchPending) {
+            drainDispatches();
         }
-        dispatch.apply(runtimeTarget, callbackTarget, mainColorTex, mainDepthTex);
-        return true;
+        return (outcome & DISPATCH_APPLIED) != 0;
     }
 
-    private StateDispatch prepareParsedSlice(
+    private void drainAfterCommit() {
+        Runnable hook = this.beforeDrainDispatchesForTest;
+        if (hook != null
+                && !Thread.holdsLock(queryLock)
+                && !Thread.holdsLock(uniformLock)
+                && !Thread.holdsLock(stateLock)) {
+            hook.run();
+        }
+        drainDispatches();
+    }
+
+    private void enqueueDispatchLocked(StateDispatch node) {
+        if (dispatchTail == null) {
+            dispatchHead = node;
+            dispatchTail = node;
+        } else {
+            dispatchTail.next = node;
+            dispatchTail = node;
+        }
+        dispatchPending = true;
+    }
+
+    private int enqueueLightingLocked(LightingDispatch lighting) {
+        if (lighting == null) {
+            return DISPATCH_NONE;
+        }
+        enqueueDispatchLocked(StateDispatch.lightingOnly(lighting));
+        return DISPATCH_LIGHTING;
+    }
+
+    private void drainDispatches() {
+        if (Thread.holdsLock(queryLock) || Thread.holdsLock(uniformLock) || Thread.holdsLock(stateLock)) {
+            return;
+        }
+        synchronized (stateLock) {
+            if (dispatchDraining || dispatchHead == null) {
+                return;
+            }
+            dispatchDraining = true;
+        }
+        boolean finishedNormally = false;
+        try {
+            while (true) {
+                StateDispatch next;
+                synchronized (stateLock) {
+                    next = dispatchHead;
+                    if (next == null) {
+                        dispatchPending = false;
+                        dispatchDraining = false;
+                        finishedNormally = true;
+                        return;
+                    }
+                    dispatchHead = next.next;
+                    if (dispatchHead == null) {
+                        dispatchTail = null;
+                    }
+                    next.next = null;
+                }
+                if (next.hasStateApply) {
+                    next.apply();
+                }
+                if (next.lighting != null) {
+                    next.lighting.notifyListener();
+                }
+            }
+        } finally {
+            if (!finishedNormally) {
+                synchronized (stateLock) {
+                    dispatchDraining = false;
+                    dispatchPending = dispatchHead != null;
+                }
+            }
+        }
+    }
+
+    private int commitParsedSlice(
             byte[] raw,
             int offset,
             int length,
+            HostCoreRuntime runtimeTarget,
+            StateTarget callbackTarget,
+            int mainColorTex,
+            int mainDepthTex,
             int depthSnapshotFbo,
             boolean fallbackEnabled,
             boolean checkStartGen,
@@ -1291,8 +1546,7 @@ public final class NativeShaderBridge {
             boolean raced = checkStartGen && stateGeneration != startGen;
             if (!ShaderState.parseInto(raw, offset, length, parsedState) || !parsedState.enabled) {
                 if (!((hasAppliedState && appliedPipelineActive) || fallbackEnabled)) {
-                    commitDisabledLocked(raced);
-                    return null;
+                    return enqueueLightingLocked(commitDisabledLocked(raced));
                 }
             } else {
                 int rawFlags = parsedState.flags & 0xFF;
@@ -1301,8 +1555,7 @@ public final class NativeShaderBridge {
                 boolean wantDepthSnapshot = (rawFlags & FLAG_DEPTH_SNAPSHOT) != 0;
                 if (!wantShadow && !wantGbuffers) {
                     if (!((hasAppliedState && appliedPipelineActive) || fallbackEnabled)) {
-                        commitCompositeOnlyInactiveLocked(rawFlags, raced);
-                        return null;
+                        return enqueueLightingLocked(commitCompositeOnlyInactiveLocked(rawFlags, raced));
                     }
                 } else {
                     int resolvedDepthSnapshotFbo = wantDepthSnapshot ? Math.max(0, depthSnapshotFbo) : 0;
@@ -1310,26 +1563,28 @@ public final class NativeShaderBridge {
                             && hasAppliedState && appliedPipelineActive && appliedState.enabled
                             && appliedState.sameAs(parsedState)
                             && appliedDepthSnapshotFbo == resolvedDepthSnapshotFbo) {
-                        return null;
+                        return DISPATCH_NONE;
                     }
                 }
             }
         }
 
         // Transition path: acquire uniformLock -> stateLock so pipelineState updates and
-        // MSFU uniform cache invalidation are atomic with respect to pushUniforms.
+        // MSFU uniform cache invalidation are atomic with respect to pushUniforms, and enqueue
+        // the dispatch node under the same stateLock hold to preserve commit order.
         synchronized (uniformLock) {
             synchronized (stateLock) {
                 boolean raced = checkStartGen && stateGeneration != startGen;
                 if (!ShaderState.parseInto(raw, offset, length, parsedState) || !parsedState.enabled) {
                     boolean currentlyEnabled = (hasAppliedState && appliedPipelineActive) || fallbackEnabled;
-                    commitDisabledLocked(raced);
+                    LightingDispatch lighting = commitDisabledLocked(raced);
                     if (!currentlyEnabled) {
-                        return null;
+                        return enqueueLightingLocked(lighting);
                     }
                     invalidateUniformCacheLocked();
                     stateApplyCount++;
-                    return StateDispatch.DISABLE;
+                    enqueueDispatchLocked(StateDispatch.disable(runtimeTarget, callbackTarget, lighting));
+                    return lighting != null ? (DISPATCH_APPLIED | DISPATCH_LIGHTING) : DISPATCH_APPLIED;
                 }
                 int rawFlags = parsedState.flags & 0xFF;
                 boolean nextSuppressClouds = (rawFlags & FLAG_SUPPRESS_CLOUDS) != 0;
@@ -1340,21 +1595,23 @@ public final class NativeShaderBridge {
                     // Composite-only or unallocated geometry pipeline: retain suppressVanillaClouds
                     // and appliedFlags while disabling ShaderGbufferBridge overrides and MSFU uploads.
                     boolean wasPipeline = (hasAppliedState && appliedPipelineActive) || fallbackEnabled;
-                    commitCompositeOnlyInactiveLocked(rawFlags, raced);
+                    LightingDispatch lighting = commitCompositeOnlyInactiveLocked(rawFlags, raced);
                     if (!wasPipeline) {
-                        return null;
+                        return enqueueLightingLocked(lighting);
                     }
                     invalidateUniformCacheLocked();
                     stateApplyCount++;
-                    return StateDispatch.DISABLE;
+                    enqueueDispatchLocked(StateDispatch.disable(runtimeTarget, callbackTarget, lighting));
+                    return lighting != null ? (DISPATCH_APPLIED | DISPATCH_LIGHTING) : DISPATCH_APPLIED;
                 }
                 int resolvedDepthSnapshotFbo = wantDepthSnapshot ? Math.max(0, depthSnapshotFbo) : 0;
                 if (!forceStateReapply && !raced
                         && hasAppliedState && appliedPipelineActive && appliedState.enabled
                         && appliedState.sameAs(parsedState)
                         && appliedDepthSnapshotFbo == resolvedDepthSnapshotFbo) {
-                    return null;
+                    return DISPATCH_NONE;
                 }
+                int prevLighting = effectiveLightingMaskLocked();
                 boolean wasPipeline = (hasAppliedState && appliedPipelineActive) || fallbackEnabled;
                 boolean bindingsChanged = !wasPipeline
                         || !hasAppliedState
@@ -1364,11 +1621,12 @@ public final class NativeShaderBridge {
                         || appliedState.shadowFbo != parsedState.shadowFbo
                         || appliedState.shadowRes != parsedState.shadowRes
                         || appliedState.depthTex1 != parsedState.depthTex1
-                        || ((appliedFlags ^ rawFlags) & (FLAG_SHADOW | FLAG_GBUFFERS | FLAG_DEPTH_SNAPSHOT)) != 0
+                        || ((appliedFlags ^ rawFlags)
+                                & (FLAG_SHADOW | FLAG_GBUFFERS | FLAG_DEPTH_SNAPSHOT | FLAG_LIGHTING_MASK)) != 0
                         || !Arrays.equals(appliedState.stagePrograms, parsedState.stagePrograms);
                 if (bindingsChanged) {
-                    // Re-enabling, swapping packs/bindings, or forcing re-apply must re-upload
-                    // the MSFU packet even if serialized uniforms match an earlier frame.
+                    // Re-enabling, swapping packs/bindings, changing lighting flags, or forcing
+                    // re-apply must re-upload the MSFU packet even if serialized uniforms match.
                     invalidateUniformCacheLocked();
                 }
                 appliedState.copyFrom(parsedState);
@@ -1380,40 +1638,55 @@ public final class NativeShaderBridge {
                 hasAppliedState = true;
                 forceStateReapply = raced;
                 stateApplyCount++;
-                return new StateDispatch(
+                LightingDispatch lighting = lightingDispatchLocked(prevLighting, rawFlags & FLAG_LIGHTING_MASK);
+                enqueueDispatchLocked(new StateDispatch(
+                        true,
                         true,
                         filterStagePrograms(appliedState, wantShadow, wantGbuffers),
                         wantGbuffers ? appliedState.gbufferFbo : 0,
                         wantShadow ? appliedState.shadowFbo : 0,
                         appliedState.shadowRes,
                         wantDepthSnapshot ? appliedState.depthTex1 : 0,
-                        resolvedDepthSnapshotFbo);
+                        resolvedDepthSnapshotFbo,
+                        runtimeTarget,
+                        callbackTarget,
+                        mainColorTex,
+                        mainDepthTex,
+                        lighting));
+                return lighting != null ? (DISPATCH_APPLIED | DISPATCH_LIGHTING) : DISPATCH_APPLIED;
             }
         }
     }
 
-    private StateDispatch prepareDisabled(boolean fallbackEnabled, boolean checkStartGen, long startGen) {
+    private int commitDisabled(
+            boolean fallbackEnabled,
+            boolean checkStartGen,
+            long startGen,
+            HostCoreRuntime runtimeTarget,
+            StateTarget callbackTarget) {
         synchronized (stateLock) {
             if (!((hasAppliedState && appliedPipelineActive) || fallbackEnabled)) {
-                commitDisabledLocked(checkStartGen && stateGeneration != startGen);
-                return null;
+                return enqueueLightingLocked(
+                        commitDisabledLocked(checkStartGen && stateGeneration != startGen));
             }
         }
         synchronized (uniformLock) {
             synchronized (stateLock) {
                 boolean currentlyEnabled = (hasAppliedState && appliedPipelineActive) || fallbackEnabled;
-                commitDisabledLocked(checkStartGen && stateGeneration != startGen);
+                LightingDispatch lighting = commitDisabledLocked(checkStartGen && stateGeneration != startGen);
                 if (!currentlyEnabled) {
-                    return null;
+                    return enqueueLightingLocked(lighting);
                 }
                 invalidateUniformCacheLocked();
                 stateApplyCount++;
-                return StateDispatch.DISABLE;
+                enqueueDispatchLocked(StateDispatch.disable(runtimeTarget, callbackTarget, lighting));
+                return lighting != null ? (DISPATCH_APPLIED | DISPATCH_LIGHTING) : DISPATCH_APPLIED;
             }
         }
     }
 
-    private void commitDisabledLocked(boolean raced) {
+    private LightingDispatch commitDisabledLocked(boolean raced) {
+        int prevLighting = effectiveLightingMaskLocked();
         appliedState.clear();
         appliedFlags = 0;
         appliedDepthSnapshotFbo = 0;
@@ -1422,9 +1695,11 @@ public final class NativeShaderBridge {
         pipelineState = PIPELINE_INACTIVE;
         hasAppliedState = true;
         forceStateReapply = raced;
+        return lightingDispatchLocked(prevLighting, 0);
     }
 
-    private void commitCompositeOnlyInactiveLocked(int rawFlags, boolean raced) {
+    private LightingDispatch commitCompositeOnlyInactiveLocked(int rawFlags, boolean raced) {
+        int prevLighting = effectiveLightingMaskLocked();
         appliedState.copyFrom(parsedState);
         appliedFlags = rawFlags;
         suppressVanillaClouds = (rawFlags & FLAG_SUPPRESS_CLOUDS) != 0;
@@ -1433,6 +1708,7 @@ public final class NativeShaderBridge {
         appliedDepthSnapshotFbo = 0;
         hasAppliedState = true;
         forceStateReapply = raced;
+        return lightingDispatchLocked(prevLighting, rawFlags & FLAG_LIGHTING_MASK);
     }
 
     private static int[] filterStagePrograms(ShaderState state, boolean wantShadow, boolean wantGbuffers) {
@@ -1566,6 +1842,30 @@ public final class NativeShaderBridge {
     /** Alias for {@link #isSuppressVanillaClouds()}. */
     public boolean shouldSuppressVanillaClouds() {
         return suppressVanillaClouds;
+    }
+
+    /**
+     * Returns {@code true} when shaders are enabled and {@link #FLAG_OLD_LIGHTING_DISABLED} (bit 4)
+     * is set in {@code ShaderStateWire.flags} (including in composite-only mode), or {@code false}
+     * when disabled or not yet applied.
+     */
+    public boolean isOldLightingDisabled() {
+        synchronized (stateLock) {
+            return hasAppliedState && appliedState.enabled
+                    && (appliedFlags & FLAG_OLD_LIGHTING_DISABLED) != 0;
+        }
+    }
+
+    /**
+     * Returns {@code true} when shaders are enabled and {@link #FLAG_SEPARATE_AO} (bit 5) is set in
+     * {@code ShaderStateWire.flags} (including in composite-only mode), or {@code false} when
+     * disabled or not yet applied.
+     */
+    public boolean isSeparateAoEnabled() {
+        synchronized (stateLock) {
+            return hasAppliedState && appliedState.enabled
+                    && (appliedFlags & FLAG_SEPARATE_AO) != 0;
+        }
     }
 
     /** Returns {@code true} when shaders are enabled, {@link #FLAG_SHADOW} is set, and {@code shadowFbo > 0}. */

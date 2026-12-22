@@ -1,5 +1,6 @@
 package com.marrow.hostcore;
 
+import com.marrow.hostcore.NativeShaderBridge.LightingFlagsListener;
 import com.marrow.hostcore.NativeShaderBridge.MsfuSink;
 import com.marrow.hostcore.NativeShaderBridge.ShaderState;
 import com.marrow.hostcore.NativeShaderBridge.StateTarget;
@@ -40,6 +41,10 @@ public final class NativeShaderBridgeTest {
         testInvalidateDeduplicationDuringSinkAndQuery();
         testConcurrentStateSyncAndSnapshotConsistency();
         testRuntimeSyncReapplyAndConcurrentRuntimeTargets();
+        testLightingFlagsDecodeTransitionsAndMsfuDedup();
+        testLightingFlagsListenerInvokedOutsideLocks();
+        testReentrantUniformSinkBackendSyncDoesNotDeadlock();
+        testCommitOrderedSingleDrainerPreventsStaleOverwrite();
         System.out.println("[NativeShaderBridgeTest] PASS (" + checks + " checks)");
     }
 
@@ -527,6 +532,798 @@ public final class NativeShaderBridgeTest {
         }
     }
 
+    private static void testLightingFlagsDecodeTransitionsAndMsfuDedup() {
+        // Constants match ShaderStateWire.flags bits 4 and 5 and are disjoint from bits 0..3.
+        eq(0x10, NativeShaderBridge.FLAG_OLD_LIGHTING_DISABLED, "FLAG_OLD_LIGHTING_DISABLED == 0x10");
+        eq(0x20, NativeShaderBridge.FLAG_SEPARATE_AO, "FLAG_SEPARATE_AO == 0x20");
+        int lowBits = NativeShaderBridge.FLAG_SHADOW
+                | NativeShaderBridge.FLAG_GBUFFERS
+                | NativeShaderBridge.FLAG_DEPTH_SNAPSHOT
+                | NativeShaderBridge.FLAG_SUPPRESS_CLOUDS;
+        eq(0, lowBits & NativeShaderBridge.FLAG_OLD_LIGHTING_DISABLED, "bit 4 disjoint from 0..3");
+        eq(0, lowBits & NativeShaderBridge.FLAG_SEPARATE_AO, "bit 5 disjoint from 0..3");
+
+        int[] progs = new int[NativeShaderBridge.SHADER_STATE_STAGE_COUNT];
+        progs[ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN] = 301;
+
+        // ShaderState round-trip preserves all 8 bits (never masked to 0x0F).
+        byte[] rawBase = new byte[NativeShaderBridge.SHADER_STATE_BYTES];
+        byte[] rawOld = new byte[NativeShaderBridge.SHADER_STATE_BYTES];
+        byte[] rawAo = new byte[NativeShaderBridge.SHADER_STATE_BYTES];
+        byte[] rawBoth = new byte[NativeShaderBridge.SHADER_STATE_BYTES];
+        byte[] rawAll = new byte[NativeShaderBridge.SHADER_STATE_BYTES];
+        int gb = NativeShaderBridge.FLAG_GBUFFERS;
+        int fOld = NativeShaderBridge.FLAG_OLD_LIGHTING_DISABLED;
+        int fAo = NativeShaderBridge.FLAG_SEPARATE_AO;
+        ShaderState.encode(true, gb, 1024, 10, 0, 0, progs, rawBase, 0);
+        ShaderState.encode(true, gb | fOld, 1024, 10, 0, 0, progs, rawOld, 0);
+        ShaderState.encode(true, gb | fAo, 1024, 10, 0, 0, progs, rawAo, 0);
+        ShaderState.encode(true, gb | fOld | fAo, 1024, 10, 0, 0, progs, rawBoth, 0);
+        ShaderState.encode(true, 0xFF, 1024, 10, 0, 0, progs, rawAll, 0);
+
+        ShaderState pBase = ShaderState.parse(rawBase);
+        ShaderState pOld = ShaderState.parse(rawOld);
+        ShaderState pAo = ShaderState.parse(rawAo);
+        ShaderState pBoth = ShaderState.parse(rawBoth);
+        ShaderState pAll = ShaderState.parse(rawAll);
+        eq(gb, pBase.flags(), "pBase flags");
+        check(!pBase.oldLightingDisabled() && !pBase.separateAoEnabled(), "pBase accessors false");
+        eq(gb | fOld, pOld.flags(), "pOld flags");
+        check(pOld.oldLightingDisabled() && !pOld.separateAoEnabled(), "pOld accessors");
+        eq(gb | fAo, pAo.flags(), "pAo flags");
+        check(!pAo.oldLightingDisabled() && pAo.separateAoEnabled(), "pAo accessors");
+        eq(gb | fOld | fAo, pBoth.flags(), "pBoth flags");
+        check(pBoth.oldLightingDisabled() && pBoth.separateAoEnabled(), "pBoth accessors");
+        eq(0xFF, pAll.flags(), "pAll preserves all 8 flag bits");
+        check(pAll.oldLightingDisabled() && pAll.separateAoEnabled(), "pAll accessors");
+        check(!pBase.sameAs(pOld), "sameAs detects bit 4");
+        check(!pBase.sameAs(pAo), "sameAs detects bit 5");
+        check(!pOld.sameAs(pAo), "sameAs distinguishes bit 4 and bit 5");
+
+        final NativeShaderBridge nsb = new NativeShaderBridge();
+        final List<String> order = new ArrayList<String>();
+        final List<String> events = new ArrayList<String>();
+        StateTarget target = new StateTarget() {
+            @Override
+            public void apply(boolean en, int[] sp, int gf, int sf, int sr, int mc, int md, int d1) {
+                order.add("apply:" + en + ":" + sr);
+            }
+        };
+        LightingFlagsListener listener = new LightingFlagsListener() {
+            @Override
+            public void onLightingFlagsChanged(boolean oldLightingDisabled, boolean separateAoEnabled) {
+                String tag = oldLightingDisabled + ":" + separateAoEnabled;
+                events.add(tag);
+                order.add("light:" + tag);
+            }
+        };
+        nsb.setLightingFlagsListener(listener);
+
+        // Initial defaults are false.
+        check(!nsb.isOldLightingDisabled(), "initial isOldLightingDisabled false");
+        check(!nsb.isSeparateAoEnabled(), "initial isSeparateAoEnabled false");
+
+        // Disabled packet carrying bits 4 and 5 stays false and does not fire listener.
+        byte[] offWithBits = new byte[NativeShaderBridge.SHADER_STATE_BYTES];
+        ShaderState.encode(false, gb | fOld | fAo, 1024, 10, 0, 0, progs, offWithBits, 0);
+        check(!nsb.syncShaderState(offWithBits, target, 1, 2), "disabled packet with bits 4/5 skipped");
+        check(!nsb.isOldLightingDisabled(), "disabled packet oldLighting false");
+        check(!nsb.isSeparateAoEnabled(), "disabled packet separateAo false");
+        eq(0, nsb.appliedFlags(), "disabled packet appliedFlags == 0");
+        eq(0, events.size(), "no listener event on initial disabled packet");
+
+        // Active packet without lighting flags does not fire listener.
+        MockBackend backend = new MockBackend();
+        ShaderGbufferBridge gbBridge = new ShaderGbufferBridge(new NoopGl());
+        gbBridge.setEnabled(true);
+        populateMatrices(gbBridge.getUniforms(), 70.0f);
+        check(nsb.syncShaderState(rawBase, target, 1, 2), "apply base");
+        check(!nsb.isOldLightingDisabled() && !nsb.isSeparateAoEnabled(), "base getters false");
+        eq(0, events.size(), "no event when lighting flags remain false");
+        check(nsb.pushUniforms(gbBridge, backend), "initial MSFU push");
+        check(!nsb.pushUniforms(gbBridge, backend), "identical MSFU deduplicated");
+
+        // Toggle bit 4 on: triggers StateDispatch, runs apply before listener, invalidates MSFU dedup.
+        order.clear();
+        check(nsb.syncShaderState(rawOld, target, 1, 2), "bit 4 on applies");
+        check(nsb.isOldLightingDisabled() && !nsb.isSeparateAoEnabled(), "bit 4 on getters");
+        eq(gb | fOld, nsb.appliedFlags(), "appliedFlags includes bit 4");
+        eq(1, events.size(), "1 lighting event after bit 4 on");
+        check("true:false".equals(events.get(0)), "event 0 is true:false");
+        check(order.equals(Arrays.asList("apply:true:1024", "light:true:false")),
+                "StateTarget.apply runs before LightingFlagsListener");
+        check(nsb.pushUniforms(gbBridge, backend), "bit 4 toggle invalidates MSFU dedup");
+        check(!nsb.pushUniforms(gbBridge, backend), "MSFU dedup restored after bit 4 push");
+
+        // Steady-state repeat produces neither apply nor listener event.
+        check(!nsb.syncShaderState(rawOld, target, 1, 2), "steady bit 4 skipped");
+        eq(1, events.size(), "no duplicate event on steady bit 4");
+
+        // Toggle bit 4 off, bit 5 on: invalidates MSFU dedup and fires (false, true).
+        check(nsb.syncShaderState(rawAo, target, 1, 2), "bit 4->5 applies");
+        check(!nsb.isOldLightingDisabled() && nsb.isSeparateAoEnabled(), "bit 5 on getters");
+        eq(2, events.size(), "2 lighting events");
+        check("false:true".equals(events.get(1)), "event 1 is false:true");
+        check(nsb.pushUniforms(gbBridge, backend), "bit 5 toggle invalidates MSFU dedup");
+
+        // Both bits on.
+        check(nsb.syncShaderState(rawBoth, target, 1, 2), "both bits on applies");
+        check(nsb.isOldLightingDisabled() && nsb.isSeparateAoEnabled(), "both bits getters");
+        eq(3, events.size(), "3 lighting events");
+        check("true:true".equals(events.get(2)), "event 2 is true:true");
+        ShaderState snap = new ShaderState();
+        check(nsb.lastState(snap), "lastState returns true");
+        eq(gb | fOld | fAo, snap.flags(), "lastState preserves bits 4/5");
+        check(snap.oldLightingDisabled() && snap.separateAoEnabled(), "lastState accessors true");
+
+        // Unchanged lighting flags with shadowRes change do not fire listener again.
+        byte[] rawBoth2048 = new byte[NativeShaderBridge.SHADER_STATE_BYTES];
+        ShaderState.encode(true, gb | fOld | fAo, 2048, 10, 0, 0, progs, rawBoth2048, 0);
+        check(nsb.syncShaderState(rawBoth2048, target, 1, 2), "shadowRes update applies");
+        eq(3, events.size(), "unchanged lighting flags do not refire listener");
+        check(nsb.pushUniforms(gbBridge, backend), "push after shadowRes update");
+
+        // Toggle both bits off back to base invalidates MSFU dedup.
+        check(nsb.syncShaderState(rawBase, target, 1, 2), "clear lighting flags applies");
+        check(!nsb.isOldLightingDisabled() && !nsb.isSeparateAoEnabled(), "cleared getters false");
+        eq(4, events.size(), "4 lighting events");
+        check("false:false".equals(events.get(3)), "event 3 is false:false");
+        check(nsb.pushUniforms(gbBridge, backend), "clearing lighting bits invalidates MSFU dedup");
+
+        // Explicit DISABLE packet (even with non-zero bits 4/5) clears to (false, false).
+        check(nsb.syncShaderState(rawBoth, target, 1, 2), "re-enable both");
+        eq(5, events.size(), "5 events");
+        check(nsb.syncShaderState(offWithBits, target, 1, 2), "explicit disable applies");
+        check(!nsb.isOldLightingDisabled() && !nsb.isSeparateAoEnabled(), "getters cleared on disable");
+        eq(6, events.size(), "6 events after disable");
+        check("false:false".equals(events.get(5)), "disable fires false:false");
+        check(!nsb.syncShaderState(offWithBits, target, 1, 2), "repeat disable skipped");
+        eq(6, events.size(), "no duplicate event on repeat disable");
+
+        // DISABLE via null, malformed payload, empty backend query, and unbound backend.
+        check(nsb.syncShaderState(rawOld, target, 1, 2), "re-enable old before null");
+        check(nsb.syncShaderState((byte[]) null, target, 1, 2), "null disables");
+        check(!nsb.isOldLightingDisabled(), "null clears oldLighting");
+        check("false:false".equals(events.get(events.size() - 1)), "null fires false:false");
+
+        check(nsb.syncShaderState(rawAo, target, 1, 2), "re-enable ao before malformed");
+        check(nsb.syncShaderState(new byte[64], target, 1, 2), "malformed disables");
+        check(!nsb.isSeparateAoEnabled(), "malformed clears separateAo");
+        check("false:false".equals(events.get(events.size() - 1)), "malformed fires false:false");
+
+        backend.shaderStateResponse = rawOld;
+        check(nsb.syncShaderState(backend, target, 1, 2), "backend enable old");
+        backend.shaderStateResponse = null;
+        check(nsb.syncShaderState(backend, target, 1, 2), "backend empty disables");
+        check(!nsb.isOldLightingDisabled(), "backend empty clears oldLighting");
+        check("false:false".equals(events.get(events.size() - 1)), "backend empty fires false:false");
+
+        backend.shaderStateResponse = rawAo;
+        check(nsb.syncShaderState(backend, target, 1, 2), "backend enable ao");
+        backend.bound = false;
+        check(nsb.syncShaderState(backend, target, 1, 2), "unbound backend disables");
+        check(!nsb.isSeparateAoEnabled(), "unbound backend clears separateAo");
+        check("false:false".equals(events.get(events.size() - 1)), "unbound fires false:false");
+        backend.bound = true;
+
+        // Composite-only transitions notify listener without activating pipeline.
+        int beforeComp = events.size();
+        byte[] compOld = new byte[NativeShaderBridge.SHADER_STATE_BYTES];
+        byte[] compAo = new byte[NativeShaderBridge.SHADER_STATE_BYTES];
+        ShaderState.encode(true, fOld, 1024, 0, 0, 0, null, compOld, 0);
+        ShaderState.encode(true, fAo, 1024, 0, 0, 0, null, compAo, 0);
+        check(!nsb.syncShaderState(compOld, target, 1, 2), "comp-only old does not activate pipeline");
+        check(nsb.isOldLightingDisabled() && !nsb.isSeparateAoEnabled(), "comp-only old getters");
+        eq(beforeComp + 1, events.size(), "comp-only old fired listener");
+        check("true:false".equals(events.get(beforeComp)), "comp-only old event");
+        check(!nsb.syncShaderState(compAo, target, 1, 2), "comp-only ao does not activate pipeline");
+        check(!nsb.isOldLightingDisabled() && nsb.isSeparateAoEnabled(), "comp-only ao getters");
+        eq(beforeComp + 2, events.size(), "comp-only ao fired listener");
+        check("false:true".equals(events.get(beforeComp + 1)), "comp-only ao event");
+        check(!nsb.syncShaderState((byte[]) null, target, 1, 2), "comp-only -> null skips pipeline disable");
+        check(!nsb.isSeparateAoEnabled(), "comp-only -> null clears ao");
+        eq(beforeComp + 3, events.size(), "comp-only -> null fired listener");
+        check("false:false".equals(events.get(beforeComp + 2)), "comp-only -> null event");
+
+        // Active -> composite-only retaining bit 4 keeps bit 4 without falsely firing false:false.
+        check(nsb.syncShaderState(rawOld, target, 1, 2), "active old before comp-only");
+        int afterActiveOld = events.size();
+        check(nsb.syncShaderState(compOld, target, 1, 2), "active -> comp-only disables pipeline");
+        check(nsb.isOldLightingDisabled(), "comp-only retains oldLighting");
+        eq(afterActiveOld, events.size(), "no spurious clear when comp-only retains oldLighting");
+        check(!nsb.syncShaderState((byte[]) null, target, 1, 2), "comp-only -> null after active");
+        check(!nsb.isOldLightingDisabled(), "null clears retained comp-only oldLighting");
+        eq(afterActiveOld + 1, events.size(), "null fires false:false after retained comp-only");
+
+        // invalidateDeduplicationState preserves lighting flags; reset/invalidateStateCache clear and notify.
+        check(nsb.syncShaderState(rawBoth, target, 1, 2), "enable both before invalidate");
+        int beforeInv = events.size();
+        nsb.invalidateDeduplicationState();
+        check(nsb.isOldLightingDisabled() && nsb.isSeparateAoEnabled(), "invalidateDedup retains flags");
+        eq(beforeInv, events.size(), "invalidateDedup does not fire listener");
+        check(nsb.syncShaderState(rawBoth, target, 1, 2), "re-apply identical both after invalidateDedup");
+        eq(beforeInv, events.size(), "identical re-apply does not refire listener");
+
+        nsb.reset();
+        check(!nsb.isOldLightingDisabled() && !nsb.isSeparateAoEnabled(), "reset clears flags");
+        eq(beforeInv + 1, events.size(), "reset fires listener once");
+        check("false:false".equals(events.get(beforeInv)), "reset fires false:false");
+        nsb.reset();
+        eq(beforeInv + 1, events.size(), "repeat reset does not refire listener");
+
+        // Listener is preserved across reset and fires on invalidateStateCache.
+        check(nsb.syncShaderState(rawOld, target, 1, 2), "re-enable old after reset");
+        eq(beforeInv + 2, events.size(), "listener preserved across reset");
+        check("true:false".equals(events.get(beforeInv + 1)), "re-enable event after reset");
+        nsb.invalidateStateCache();
+        check(!nsb.isOldLightingDisabled(), "invalidateStateCache clears flags");
+        eq(beforeInv + 3, events.size(), "invalidateStateCache fires listener");
+        check("false:false".equals(events.get(beforeInv + 2)), "invalidateStateCache fires false:false");
+
+        // Clearing listener stops further events; installing late still notifies on reset.
+        nsb.setLightingFlagsListener(null);
+        check(nsb.syncShaderState(rawBoth, target, 1, 2), "enable both without listener");
+        eq(beforeInv + 3, events.size(), "cleared listener receives nothing");
+        nsb.setLightingFlagsListener(listener);
+        nsb.reset();
+        eq(beforeInv + 4, events.size(), "late-installed listener receives reset clear");
+        check("false:false".equals(events.get(beforeInv + 3)), "late reset event false:false");
+    }
+
+    private static void testLightingFlagsListenerInvokedOutsideLocks() throws Exception {
+        final NativeShaderBridge nsb = new NativeShaderBridge();
+        final MockBackend backend = new MockBackend();
+        final StateTarget noop = new StateTarget() {
+            @Override
+            public void apply(boolean en, int[] sp, int gf, int sf, int sr, int mc, int md, int d1) {
+            }
+        };
+        int[] progs = new int[NativeShaderBridge.SHADER_STATE_STAGE_COUNT];
+        progs[ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN] = 404;
+        final byte[] pktOld = new byte[NativeShaderBridge.SHADER_STATE_BYTES];
+        final byte[] pktAo = new byte[NativeShaderBridge.SHADER_STATE_BYTES];
+        ShaderState.encode(true,
+                NativeShaderBridge.FLAG_GBUFFERS | NativeShaderBridge.FLAG_OLD_LIGHTING_DISABLED,
+                1024, 10, 0, 0, progs, pktOld, 0);
+        ShaderState.encode(true,
+                NativeShaderBridge.FLAG_GBUFFERS | NativeShaderBridge.FLAG_SEPARATE_AO,
+                1024, 10, 0, 0, progs, pktAo, 0);
+        backend.shaderStateResponse = pktOld;
+
+        // Verify a distinct thread can acquire stateLock, uniformLock, and queryLock during callback.
+        assertListenerOutsideLocks("backend-sync", nsb, backend, noop, true, false, new Runnable() {
+            @Override
+            public void run() {
+                check(nsb.syncShaderState(backend, noop, 1, 2), "backend sync applies pktOld");
+            }
+        });
+        assertListenerOutsideLocks("raw-sync", nsb, backend, noop, false, true, new Runnable() {
+            @Override
+            public void run() {
+                backend.shaderStateResponse = pktAo;
+                check(nsb.syncShaderState(pktAo, noop, 1, 2), "raw sync applies pktAo");
+            }
+        });
+        assertListenerOutsideLocks("disable-null", nsb, backend, noop, false, false, new Runnable() {
+            @Override
+            public void run() {
+                backend.shaderStateResponse = null;
+                check(nsb.syncShaderState((byte[]) null, noop, 1, 2), "null disable applies");
+            }
+        });
+        backend.shaderStateResponse = pktOld;
+        check(nsb.syncShaderState(pktOld, noop, 1, 2), "re-enable before reset lock check");
+        assertListenerOutsideLocks("reset", nsb, backend, noop, false, false, new Runnable() {
+            @Override
+            public void run() {
+                backend.shaderStateResponse = null;
+                nsb.reset();
+            }
+        });
+        backend.shaderStateResponse = pktAo;
+        check(nsb.syncShaderState(pktAo, noop, 1, 2), "re-enable before invalidateStateCache lock check");
+        assertListenerOutsideLocks("invalidateStateCache", nsb, backend, noop, false, false, new Runnable() {
+            @Override
+            public void run() {
+                backend.shaderStateResponse = null;
+                nsb.invalidateStateCache();
+            }
+        });
+
+        // Re-entrant syncShaderState inside LightingFlagsListener completes cleanly in commit order.
+        final List<String> reentrantEvents = new ArrayList<String>();
+        final AtomicBoolean triggered = new AtomicBoolean(true);
+        nsb.setLightingFlagsListener(new LightingFlagsListener() {
+            @Override
+            public void onLightingFlagsChanged(boolean oldLit, boolean sepAo) {
+                reentrantEvents.add(oldLit + ":" + sepAo);
+                if (triggered.compareAndSet(true, false)) {
+                    check(nsb.syncShaderState(pktAo, noop, 1, 2), "re-entrant sync from listener accepted");
+                }
+            }
+        });
+        check(nsb.syncShaderState(pktOld, noop, 1, 2), "outer sync for re-entrant listener");
+        check(reentrantEvents.equals(Arrays.asList("true:false", "false:true")),
+                "re-entrant listener events delivered in commit order");
+        check(!nsb.isOldLightingDisabled() && nsb.isSeparateAoEnabled(), "final getters match pktAo");
+    }
+
+    private static void assertListenerOutsideLocks(
+            final String label,
+            final NativeShaderBridge nsb,
+            final MockBackend backend,
+            final StateTarget noop,
+            final boolean expectedOld,
+            final boolean expectedAo,
+            Runnable trigger) throws Exception {
+        final AtomicInteger calls = new AtomicInteger();
+        final AtomicReference<Throwable> probeErr = new AtomicReference<Throwable>();
+        nsb.setLightingFlagsListener(new LightingFlagsListener() {
+            @Override
+            public void onLightingFlagsChanged(boolean oldLit, boolean sepAo) {
+                if (calls.incrementAndGet() > 1) {
+                    return;
+                }
+                check(oldLit == expectedOld, label + ": callback oldLit");
+                check(sepAo == expectedAo, label + ": callback sepAo");
+                check(nsb.isOldLightingDisabled() == expectedOld, label + ": getter oldLit inside callback");
+                check(nsb.isSeparateAoEnabled() == expectedAo, label + ": getter sepAo inside callback");
+                Thread probe = new Thread(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            nsb.isOldLightingDisabled(); // stateLock
+                            nsb.invalidateUniformCache(); // uniformLock
+                            nsb.syncShaderState(backend, noop, 1, 2); // queryLock
+                        } catch (Throwable t) {
+                            probeErr.compareAndSet(null, t);
+                        }
+                    }
+                }, "nsb-lock-probe-" + label);
+                probe.setDaemon(true);
+                probe.start();
+                try {
+                    probe.join(5_000L);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    probeErr.compareAndSet(null, e);
+                }
+                if (probe.isAlive()) {
+                    probeErr.compareAndSet(null, new AssertionError(label + ": lock held during listener callback"));
+                }
+            }
+        });
+        trigger.run();
+        nsb.setLightingFlagsListener(null);
+        eq(1, calls.get(), label + ": listener invoked once");
+        if (probeErr.get() != null) {
+            throw new AssertionError(label + ": probe failed", probeErr.get());
+        }
+    }
+
+    private static void testReentrantUniformSinkBackendSyncDoesNotDeadlock() throws Exception {
+        int[] progsA = new int[NativeShaderBridge.SHADER_STATE_STAGE_COUNT];
+        int[] progsB = new int[NativeShaderBridge.SHADER_STATE_STAGE_COUNT];
+        progsA[ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN] = 501;
+        progsB[ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN] = 502;
+        final byte[] pktA = new byte[NativeShaderBridge.SHADER_STATE_BYTES];
+        final byte[] pktB = new byte[NativeShaderBridge.SHADER_STATE_BYTES];
+        ShaderState.encode(true, NativeShaderBridge.FLAG_GBUFFERS, 1024, 10, 0, 0, progsA, pktA, 0);
+        ShaderState.encode(true,
+                NativeShaderBridge.FLAG_GBUFFERS | NativeShaderBridge.FLAG_OLD_LIGHTING_DISABLED,
+                2048, 11, 0, 0, progsB, pktB, 0);
+
+        // (a) Thread B holds queryLock and blocks on uniformLock in commitParsedSlice while Thread A is in writeMsfu.
+        final HostDiagRing diag = new HostDiagRing();
+        final NativeShaderBridge nsb = new NativeShaderBridge(diag);
+        final MockBackend backend = new MockBackend();
+        final RecordingTarget targetA = new RecordingTarget();
+        final RecordingTarget targetB = new RecordingTarget();
+        backend.shaderStateResponse = pktA;
+        check(nsb.syncShaderState(backend, targetA, 1, 2), "initial sync pktA");
+        eq(1, targetA.calls.size(), "initial apply count");
+
+        final ShaderGbufferBridge gb = new ShaderGbufferBridge(new NoopGl());
+        gb.setEnabled(true);
+        populateMatrices(gb.getUniforms(), 70.0f);
+
+        final CountDownLatch aInSink = new CountDownLatch(1);
+        final CountDownLatch bInQuery = new CountDownLatch(1);
+        final AtomicBoolean reentrantResult = new AtomicBoolean(true);
+        final AtomicReference<Throwable> threadErr = new AtomicReference<Throwable>();
+        final AtomicReference<Thread> threadBRef = new AtomicReference<Thread>();
+
+        backend.shaderStateResponse = pktB;
+        backend.onQuery = new Runnable() {
+            @Override
+            public void run() {
+                bInQuery.countDown();
+                try {
+                    check(aInSink.await(5L, TimeUnit.SECONDS), "thread A entered sink while B in query");
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    threadErr.compareAndSet(null, e);
+                }
+            }
+        };
+
+        nsb.setMsfuSink(new MsfuSink() {
+            @Override
+            public boolean writeMsfu(byte[] bytes, int offset, int length, ByteBuffer directView, long offHeapAddr) {
+                aInSink.countDown();
+                try {
+                    Thread tb = threadBRef.get();
+                    waitForBlocked(tb, 5_000_000_000L, "thread B blocked on uniformLock");
+                    reentrantResult.set(nsb.syncShaderState(backend, targetA, 1, 2));
+                } catch (Throwable t) {
+                    threadErr.compareAndSet(null, t);
+                }
+                return true;
+            }
+        });
+
+        Thread threadA = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    check(bInQuery.await(5L, TimeUnit.SECONDS), "thread B entered query before pushUniforms");
+                    nsb.pushUniforms(gb, backend);
+                } catch (Throwable t) {
+                    threadErr.compareAndSet(null, t);
+                }
+            }
+        }, "nsb-sink-deadlock-a");
+        Thread threadB = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    nsb.syncShaderState(backend, targetB, 1, 2);
+                } catch (Throwable t) {
+                    threadErr.compareAndSet(null, t);
+                }
+            }
+        }, "nsb-sink-deadlock-b");
+        threadBRef.set(threadB);
+        threadA.setDaemon(true);
+        threadB.setDaemon(true);
+        threadA.start();
+        threadB.start();
+        threadA.join(10_000L);
+        threadB.join(10_000L);
+        check(!threadA.isAlive() && !threadB.isAlive(), "no deadlock in query->uniform re-entrant sink sync");
+        if (threadErr.get() != null) {
+            throw new AssertionError("deadlock test (a) failed", threadErr.get());
+        }
+        check(!reentrantResult.get(), "re-entrant backend syncShaderState returned false");
+        eq(1, targetA.calls.size(), "re-entrant backend sync did not apply to targetA");
+        eq(1, targetB.calls.size(), "thread B applied pktB after uniformLock released");
+        eq(2048, targetB.calls.get(0).shadowRes, "targetB received pktB shadowRes");
+        boolean sawWarn = false;
+        for (HostDiagRing.Entry entry : diag.snapshot()) {
+            if ("SHADER_STATE_REENTRANT_SYNC".equals(entry.code())) {
+                sawWarn = true;
+                break;
+            }
+        }
+        check(sawWarn, "SHADER_STATE_REENTRANT_SYNC warning recorded");
+
+        // Next sync re-applies cleanly because re-entrant rejection armed forceStateReapply.
+        backend.onQuery = null;
+        check(nsb.syncShaderState(backend, targetA, 1, 2), "follow-up sync re-applies after rejection");
+        eq(2, targetA.calls.size(), "targetA updated on follow-up sync");
+        eq(2048, targetA.calls.get(1).shadowRes, "targetA received pktB");
+
+        // (b) Unallocated offHeapQuery: Thread B blocks on uniformLock inside ensureOffHeapQueryBuffer.
+        final NativeShaderBridge nsb2 = new NativeShaderBridge();
+        final MockBackend backend2 = new MockBackend();
+        backend2.shaderStateResponse = pktB;
+        final RecordingTarget target2A = new RecordingTarget();
+        final RecordingTarget target2B = new RecordingTarget();
+        final CountDownLatch a2InSink = new CountDownLatch(1);
+        final CountDownLatch b2Started = new CountDownLatch(1);
+        final AtomicBoolean reentrant2 = new AtomicBoolean(true);
+        final AtomicReference<Throwable> err2 = new AtomicReference<Throwable>();
+        final AtomicReference<Thread> tb2Ref = new AtomicReference<Thread>();
+
+        nsb2.setMsfuSink(new MsfuSink() {
+            @Override
+            public boolean writeMsfu(byte[] bytes, int offset, int length, ByteBuffer directView, long offHeapAddr) {
+                a2InSink.countDown();
+                try {
+                    check(b2Started.await(5L, TimeUnit.SECONDS), "thread B2 started");
+                    waitForBlocked(tb2Ref.get(), 5_000_000_000L, "thread B2 blocked on ensureOffHeapQueryBuffer");
+                    reentrant2.set(nsb2.syncShaderState(backend2, target2A, 1, 2));
+                    // Cache invalidation remains callable from the sink without deadlock.
+                    nsb2.invalidateUniformCache();
+                    nsb2.invalidateDeduplicationState();
+                } catch (Throwable t) {
+                    err2.compareAndSet(null, t);
+                }
+                return true;
+            }
+        });
+        Thread ta2 = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    nsb2.pushUniforms(gb, null);
+                } catch (Throwable t) {
+                    err2.compareAndSet(null, t);
+                }
+            }
+        }, "nsb-sink-alloc-a");
+        Thread tb2 = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    check(a2InSink.await(5L, TimeUnit.SECONDS), "thread A2 entered sink");
+                    b2Started.countDown();
+                    nsb2.syncShaderState(backend2, target2B, 1, 2);
+                } catch (Throwable t) {
+                    err2.compareAndSet(null, t);
+                }
+            }
+        }, "nsb-sink-alloc-b");
+        tb2Ref.set(tb2);
+        ta2.setDaemon(true);
+        tb2.setDaemon(true);
+        ta2.start();
+        tb2.start();
+        ta2.join(10_000L);
+        tb2.join(10_000L);
+        check(!ta2.isAlive() && !tb2.isAlive(), "no deadlock when offHeapQuery is unallocated");
+        if (err2.get() != null) {
+            throw new AssertionError("deadlock test (b) failed", err2.get());
+        }
+        check(!reentrant2.get(), "re-entrant backend sync (b) returned false");
+        eq(0, target2A.calls.size(), "target2A untouched by rejected sync");
+        eq(1, target2B.calls.size(), "target2B applied pktB");
+        // tb2 acquired uniformLock and queried backend2 after ta2's rejection, so identical pktB deduplicates.
+        check(!nsb2.syncShaderState(backend2, target2A, 1, 2), "post-rejection fresh query by tb2 satisfies dedup");
+        // Single-threaded re-entrant rejection without a concurrent query arms forceStateReapply for the next sync.
+        final AtomicBoolean reentrantSingle = new AtomicBoolean(true);
+        final AtomicBoolean fireSingle = new AtomicBoolean(true);
+        nsb2.setMsfuSink(new MsfuSink() {
+            @Override
+            public boolean writeMsfu(byte[] bytes, int offset, int length, ByteBuffer directView, long offHeapAddr) {
+                if (fireSingle.compareAndSet(true, false)) {
+                    reentrantSingle.set(nsb2.syncShaderState(backend2, target2A, 1, 2));
+                }
+                return true;
+            }
+        });
+        check(nsb2.pushUniforms(gb, backend2), "single-threaded sink push succeeds");
+        check(!reentrantSingle.get(), "single-threaded re-entrant backend sync returned false");
+        check(nsb2.syncShaderState(backend2, target2A, 1, 2), "follow-up sync re-applies solely from rejection arm");
+        eq(1, target2A.calls.size(), "target2A updated after single-threaded rejection");
+
+        // (c) Re-entrant raw-byte syncShaderState and reset inside writeMsfu defer callbacks until pushUniforms exits.
+        final NativeShaderBridge nsb3 = new NativeShaderBridge();
+        final List<String> log3 = new ArrayList<String>();
+        final StateTarget target3 = new StateTarget() {
+            @Override
+            public void apply(boolean en, int[] sp, int gf, int sf, int sr, int mc, int md, int d1) {
+                log3.add("apply:" + en + ":" + sr);
+            }
+        };
+        nsb3.setLightingFlagsListener(new LightingFlagsListener() {
+            @Override
+            public void onLightingFlagsChanged(boolean oldLit, boolean sepAo) {
+                log3.add("light:" + oldLit + ":" + sepAo);
+            }
+        });
+        final AtomicInteger sinkAppliesObserved = new AtomicInteger(-1);
+        final AtomicBoolean fireRawInSink = new AtomicBoolean(true);
+        nsb3.setMsfuSink(new MsfuSink() {
+            @Override
+            public boolean writeMsfu(byte[] bytes, int offset, int length, ByteBuffer directView, long offHeapAddr) {
+                if (fireRawInSink.compareAndSet(true, false)) {
+                    check(nsb3.syncShaderState(pktB, target3, 1, 2), "re-entrant raw sync committed");
+                    nsb3.reset();
+                    sinkAppliesObserved.set(log3.size());
+                }
+                return true;
+            }
+        });
+        check(nsb3.pushUniforms(gb, null), "pushUniforms (c) succeeds");
+        eq(0, sinkAppliesObserved.get(), "callbacks deferred while writeMsfu held uniformLock");
+        check(log3.equals(Arrays.asList("apply:true:2048", "light:true:false", "light:false:false")),
+                "deferred callbacks drained in commit order after uniformLock released");
+    }
+
+    private static void testCommitOrderedSingleDrainerPreventsStaleOverwrite() throws Exception {
+        int[] progsA = new int[NativeShaderBridge.SHADER_STATE_STAGE_COUNT];
+        int[] progsB = new int[NativeShaderBridge.SHADER_STATE_STAGE_COUNT];
+        progsA[ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN] = 601;
+        progsB[ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN] = 602;
+        final byte[] pktA = new byte[NativeShaderBridge.SHADER_STATE_BYTES];
+        final byte[] pktB = new byte[NativeShaderBridge.SHADER_STATE_BYTES];
+        ShaderState.encode(true,
+                NativeShaderBridge.FLAG_GBUFFERS | NativeShaderBridge.FLAG_OLD_LIGHTING_DISABLED,
+                1024, 10, 0, 0, progsA, pktA, 0);
+        ShaderState.encode(true,
+                NativeShaderBridge.FLAG_GBUFFERS | NativeShaderBridge.FLAG_SEPARATE_AO,
+                4096, 20, 0, 0, progsB, pktB, 0);
+
+        // (a) Thread A pauses strictly between commit/unlock and drain; Thread B commits and drains both [A, B].
+        final NativeShaderBridge nsb = new NativeShaderBridge();
+        final List<Integer> appliedRes = new ArrayList<Integer>();
+        final List<String> lightingEvents = new ArrayList<String>();
+        final StateTarget target = new StateTarget() {
+            @Override
+            public void apply(boolean en, int[] sp, int gf, int sf, int sr, int mc, int md, int d1) {
+                appliedRes.add(Integer.valueOf(sr));
+            }
+        };
+        nsb.setLightingFlagsListener(new LightingFlagsListener() {
+            @Override
+            public void onLightingFlagsChanged(boolean oldLit, boolean sepAo) {
+                lightingEvents.add(oldLit + ":" + sepAo);
+            }
+        });
+
+        final CountDownLatch aCommitted = new CountDownLatch(1);
+        final CountDownLatch allowADrain = new CountDownLatch(1);
+        final AtomicBoolean pauseFirst = new AtomicBoolean(true);
+        final AtomicReference<Throwable> err = new AtomicReference<Throwable>();
+        nsb.beforeDrainDispatchesForTest = new Runnable() {
+            @Override
+            public void run() {
+                if (pauseFirst.compareAndSet(true, false)) {
+                    aCommitted.countDown();
+                    try {
+                        check(allowADrain.await(5L, TimeUnit.SECONDS), "allowADrain signaled");
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        err.compareAndSet(null, e);
+                    }
+                }
+            }
+        };
+
+        Thread threadA = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    check(nsb.syncShaderState(pktA, target, 1, 2), "thread A sync pktA returned true");
+                } catch (Throwable t) {
+                    err.compareAndSet(null, t);
+                }
+            }
+        }, "nsb-order-a");
+        threadA.setDaemon(true);
+        threadA.start();
+
+        check(aCommitted.await(5L, TimeUnit.SECONDS), "thread A committed pktA");
+        check(nsb.syncShaderState(pktB, target, 1, 2), "thread B sync pktB returned true");
+        check(appliedRes.equals(Arrays.asList(Integer.valueOf(1024), Integer.valueOf(4096))),
+                "thread B drained A then B in commit order");
+        allowADrain.countDown();
+        threadA.join(10_000L);
+        nsb.beforeDrainDispatchesForTest = null;
+        check(!threadA.isAlive(), "thread A finished");
+        if (err.get() != null) {
+            throw new AssertionError("commit-order test (a) failed", err.get());
+        }
+        check(appliedRes.equals(Arrays.asList(Integer.valueOf(1024), Integer.valueOf(4096))),
+                "resuming thread A did not overwrite B with stale A");
+        check(lightingEvents.equals(Arrays.asList("true:false", "false:true")),
+                "lighting events delivered in commit order");
+        check(!nsb.syncShaderState(pktB, target, 1, 2), "subsequent pktB deduplicated with target at B");
+
+        // (b) Re-entrant syncShaderState inside StateTarget.apply defers B until A completes.
+        final NativeShaderBridge nsb2 = new NativeShaderBridge();
+        final List<Integer> order2 = new ArrayList<Integer>();
+        final int[] currentBoundRes = new int[] { 0 };
+        final AtomicBoolean reenter = new AtomicBoolean(true);
+        final StateTarget[] target2Holder = new StateTarget[1];
+        target2Holder[0] = new StateTarget() {
+            @Override
+            public void apply(boolean en, int[] sp, int gf, int sf, int sr, int mc, int md, int d1) {
+                order2.add(Integer.valueOf(sr));
+                if (reenter.compareAndSet(true, false)) {
+                    check(nsb2.syncShaderState(pktB, target2Holder[0], 1, 2), "re-entrant pktB committed");
+                }
+                // Write after re-entrant call: single drainer guarantees B runs after A returns.
+                currentBoundRes[0] = sr;
+            }
+        };
+        check(nsb2.syncShaderState(pktA, target2Holder[0], 1, 2), "outer pktA committed");
+        check(order2.equals(Arrays.asList(Integer.valueOf(1024), Integer.valueOf(4096))),
+                "re-entrant order is [1024, 4096]");
+        eq(4096, currentBoundRes[0], "final bound shadowRes is 4096 (not overwritten by A)");
+
+        // (c) Exception during A.apply clears dispatchDraining so queued B drains on next sync.
+        final NativeShaderBridge nsb3 = new NativeShaderBridge();
+        final List<Integer> order3 = new ArrayList<Integer>();
+        final AtomicBoolean failFirst = new AtomicBoolean(true);
+        final StateTarget[] target3Holder = new StateTarget[1];
+        target3Holder[0] = new StateTarget() {
+            @Override
+            public void apply(boolean en, int[] sp, int gf, int sf, int sr, int mc, int md, int d1) {
+                order3.add(Integer.valueOf(sr));
+                if (failFirst.compareAndSet(true, false)) {
+                    check(nsb3.syncShaderState(pktB, target3Holder[0], 1, 2), "queue pktB before throw");
+                    throw new IllegalStateException("boom");
+                }
+            }
+        };
+        boolean threw = false;
+        try {
+            nsb3.syncShaderState(pktA, target3Holder[0], 1, 2);
+        } catch (IllegalStateException expected) {
+            threw = "boom".equals(expected.getMessage());
+        }
+        check(threw, "callback exception propagated");
+        check(!nsb3.syncShaderState(pktB, target3Holder[0], 1, 2), "steady pktB returns false while draining queued B");
+        check(order3.equals(Arrays.asList(Integer.valueOf(1024), Integer.valueOf(4096))),
+                "queued pktB drained cleanly after exception");
+
+        // (d) Thread A paused inside apply(A) while Thread B commits B and returns non-blockingly.
+        final NativeShaderBridge nsb4 = new NativeShaderBridge();
+        final List<Integer> order4 = new ArrayList<Integer>();
+        final List<String> light4 = new ArrayList<String>();
+        final CountDownLatch inApplyA = new CountDownLatch(1);
+        final CountDownLatch releaseApplyA = new CountDownLatch(1);
+        final AtomicReference<Throwable> err4 = new AtomicReference<Throwable>();
+        final StateTarget target4 = new StateTarget() {
+            @Override
+            public void apply(boolean en, int[] sp, int gf, int sf, int sr, int mc, int md, int d1) {
+                order4.add(Integer.valueOf(sr));
+                if (sr == 1024) {
+                    inApplyA.countDown();
+                    try {
+                        check(releaseApplyA.await(5L, TimeUnit.SECONDS), "releaseApplyA signaled");
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        err4.compareAndSet(null, e);
+                    }
+                }
+            }
+        };
+        nsb4.setLightingFlagsListener(new LightingFlagsListener() {
+            @Override
+            public void onLightingFlagsChanged(boolean oldLit, boolean sepAo) {
+                light4.add(oldLit + ":" + sepAo);
+            }
+        });
+        Thread ta4 = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    check(nsb4.syncShaderState(pktA, target4, 1, 2), "ta4 applied pktA");
+                } catch (Throwable t) {
+                    err4.compareAndSet(null, t);
+                }
+            }
+        }, "nsb-drainer-a");
+        ta4.setDaemon(true);
+        ta4.start();
+        check(inApplyA.await(5L, TimeUnit.SECONDS), "ta4 entered apply(A)");
+        check(nsb4.syncShaderState(pktB, target4, 1, 2), "thread B enqueued pktB without blocking on apply(A)");
+        releaseApplyA.countDown();
+        ta4.join(10_000L);
+        check(!ta4.isAlive(), "ta4 finished draining pktB");
+        if (err4.get() != null) {
+            throw new AssertionError("commit-order test (d) failed", err4.get());
+        }
+        check(order4.equals(Arrays.asList(Integer.valueOf(1024), Integer.valueOf(4096))),
+                "single drainer delivered [1024, 4096]");
+        check(light4.equals(Arrays.asList("true:false", "false:true")),
+                "single drainer delivered lighting events [true:false, false:true]");
+    }
+
+    private static void waitForBlocked(Thread thread, long timeoutNs, String msg) {
+        long deadline = System.nanoTime() + timeoutNs;
+        while (thread == null || thread.getState() != Thread.State.BLOCKED) {
+            if (System.nanoTime() - deadline > 0L) {
+                throw new AssertionError("FAIL: timed out waiting for " + msg
+                        + " (state=" + (thread != null ? thread.getState() : "null") + ")");
+            }
+            Thread.yield();
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Helpers
     // -----------------------------------------------------------------------
@@ -644,6 +1441,7 @@ public final class NativeShaderBridgeTest {
         final AtomicInteger setConfigCalls = new AtomicInteger();
         volatile byte[] shaderStateResponse;
         volatile Runnable onQuery;
+        volatile boolean bound = true;
 
         private synchronized HeapRegion find(long addr) {
             return regions.get(Long.valueOf(addr));
@@ -652,7 +1450,7 @@ public final class NativeShaderBridgeTest {
         @Override public String backendName() { return "mock-nsb"; }
         @Override public long hostCapBit() { return HostAbi.HCAP_JNI_8; }
         @Override public boolean bind(String absDllPath) { return true; }
-        @Override public boolean isBound() { return true; }
+        @Override public boolean isBound() { return bound; }
 
         @Override
         public synchronized OffHeapRegion allocAligned(long bytes, long align) {
