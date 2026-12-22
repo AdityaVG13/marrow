@@ -232,6 +232,21 @@ public final class MinecraftAdapter17 implements
     private static final String MC_IMETADATA_SECTION = "net/minecraft/client/resources/data/IMetadataSection";
     private static final String MC_RESOURCE_LOCATION = "net/minecraft/util/ResourceLocation";
     private static final String MC_TILE_ENTITY = "net/minecraft/tileentity/TileEntity";
+    private static final String MC_AXIS_ALIGNED_BB = "net/minecraft/util/AxisAlignedBB";
+    private static final String MC_RENDER_MANAGER = "net/minecraft/client/renderer/entity/RenderManager";
+    private static final String MC_TILE_ENTITY_RENDERER_DISPATCHER =
+        "net/minecraft/client/renderer/tileentity/TileEntityRendererDispatcher";
+    private static final MethodType MT_O_ = MethodType.methodType(Object.class);
+    private static final MethodType MT_O_O = MethodType.methodType(Object.class, Object.class);
+    private static final MethodType MT_O_OO = MethodType.methodType(Object.class, Object.class, Object.class);
+    private static final MethodType MT_I_O = MethodType.methodType(int.class, Object.class);
+    private static final MethodType MT_J_O = MethodType.methodType(long.class, Object.class);
+    private static final MethodType MT_F_O = MethodType.methodType(float.class, Object.class);
+    private static final MethodType MT_F_OF = MethodType.methodType(float.class, Object.class, float.class);
+    private static final MethodType MT_F_OOF = MethodType.methodType(float.class, Object.class, Object.class, float.class);
+    private static final MethodType MT_D_O = MethodType.methodType(double.class, Object.class);
+    private static final MethodType MT_Z_O = MethodType.methodType(boolean.class, Object.class);
+    private static final MethodType MT_Z_OO = MethodType.methodType(boolean.class, Object.class, Object.class);
     private static final String MC_IINVENTORY = "net/minecraft/inventory/IInventory";
     private static final String MC_ISIDED_INVENTORY = "net/minecraft/inventory/ISidedInventory";
     private static final String MC_CONTAINER = "net/minecraft/inventory/Container";
@@ -511,6 +526,13 @@ public final class MinecraftAdapter17 implements
             requestDestroyShadowResources(false);
         }
     };
+    private final Object vesselLock = new Object();
+    private VesselSuite.EntityAabbReader vesselEntityReader;
+    private VesselSuite.BlockEntityPosReader vesselBeReader;
+    private VesselSuite.LightmapKeyProvider vesselLightmapProvider;
+    private VesselChunkRenderDriver.TerrainGl vesselTerrainGl;
+    private boolean vesselRendererNamesRegistered;
+    private boolean tooltip17WidthRegistered;
     private volatile boolean portChangeListenerInstalled;
     private volatile Path lastLoadedWorldDir;
     private volatile Path lastPreLoadedWorldDir;
@@ -917,6 +939,11 @@ public final class MinecraftAdapter17 implements
         MarrowBridge.errorSink = this;
         MarrowBridge.dispatcher = this;
         MarrowBridge.hooks17 = this;
+        SymbolTable.Entry guiWidth = symbols.findField(MC_GUI_SCREEN, "width");
+        if (guiWidth != null && guiWidth.name() != null && !guiWidth.name().isEmpty()) {
+            MarrowBridge.registerTooltip17WidthField(guiWidth.name());
+            tooltip17WidthRegistered = true;
+        }
         installed = true;
         syncBridgeState();
     }
@@ -973,6 +1000,11 @@ public final class MinecraftAdapter17 implements
         rt.clearDefaultNetS2cSender(defaultNetS2cSender17);
         serverThread = null;
         jeiMenuRevisions.clear();
+        detachVesselSuiteReaders();
+        if (tooltip17WidthRegistered) {
+            tooltip17WidthRegistered = false;
+            MarrowBridge.registerTooltip17WidthField(null);
+        }
         rt.uninstallFromBridge();
     }
 
@@ -1080,6 +1112,9 @@ public final class MinecraftAdapter17 implements
         if (justInitialized) {
             rt.setClientInstance(mcInst);
         }
+        if (!rt.isDedicatedServer()) {
+            attachVesselSuiteReaders(cl, sh);
+        }
         publishVanillaRegistryCatalogIfNeeded(cl);
         syncBridgeState();
         lastFrameNs = System.nanoTime();
@@ -1126,6 +1161,7 @@ public final class MinecraftAdapter17 implements
         requestDestroyShadowResources(true);
         clearPendingDrops();
         this.lastHideGui = -1;
+        detachVesselSuiteReaders();
         rt.shutdown();
         rt.hostFrame().putLong(HostAbi.HF_MAIN_CHUNK_BUF_ADDR, 0L);
         clientThread = null;
@@ -1204,9 +1240,7 @@ public final class MinecraftAdapter17 implements
         // without calling backend.pollControl.
         int out = rt.onFrameBegin(mcInst);
         OffHeapRegion frame = rt.hostFrame();
-        if (VesselPatchHooks.ENABLED) {
-            forwardVesselBeginFrame(frame);
-        }
+        forwardVesselBeginFrame(frame);
         rt.onShaderFrameBegin(frame != null ? frame.address() : 0L);
         try {
             applyOut(out);
@@ -1244,14 +1278,273 @@ public final class MinecraftAdapter17 implements
             : (16.0f / 9.0f);
         int dim = frame != null ? frame.getInt(HostAbi.HF_DIMENSION_ID) : 0;
         long frameIdx = frame != null ? frame.getLong(HostAbi.HF_FRAME_INDEX) : rt.frameCount();
-        VesselPatchHooks.beginFrame(
+        HostCoreRuntime.forwardVesselFrameBegin(
             dim,
             rfs.getCamX(), rfs.getCamY(), rfs.getCamZ(),
             rfs.getYaw(), rfs.getPitch(),
             rfs.getEffectiveFovDeg(),
             aspect,
             rfs.getDepthNear(), rfs.getDepthFar(),
-            frameIdx);
+            frameIdx,
+            diag);
+    }
+
+    private static MethodHandle adaptOpt(MethodHandle mh, MethodType mt) {
+        return mh != null ? mh.asType(mt) : null;
+    }
+
+    private void attachVesselSuiteReaders(ClassLoader cl, final SymHandles sh) {
+        if (sh == null) {
+            return;
+        }
+        VesselSuite suite = VesselSuite.getInstance();
+        synchronized (vesselLock) {
+            VesselSuite.EntityAabbReader nextEntity = buildVesselEntityReader(sh);
+            if (suite != null && (suite.entityAabbReader() == null || suite.entityAabbReader() == vesselEntityReader)) {
+                suite.setEntityAabbReader(nextEntity);
+                vesselEntityReader = nextEntity;
+            }
+            VesselSuite.BlockEntityPosReader nextBe = buildVesselBeReader(sh);
+            if (suite != null && (suite.blockEntityPosReader() == null || suite.blockEntityPosReader() == vesselBeReader)) {
+                suite.setBlockEntityPosReader(nextBe);
+                vesselBeReader = nextBe;
+            }
+            VesselSuite.LightmapKeyProvider nextLm = buildVesselLightmapProvider(sh);
+            if (suite != null && (suite.lightmapKeyProvider() == null || suite.lightmapKeyProvider() == vesselLightmapProvider)) {
+                suite.setLightmapKeyProvider(nextLm);
+                vesselLightmapProvider = nextLm;
+            }
+            if (suite != null) {
+                vesselTerrainGl = HostCoreRuntime.attachVesselTerrainGl(
+                    HostAbi.MC_1_7_10, cl, suite, vesselTerrainGl, diag);
+            }
+            if (HostCoreRuntime.registerVesselRendererMemberNames(
+                symbols,
+                MC_ENTITY, null, null,
+                MC_TILE_ENTITY, null, null,
+                MC_RENDER_MANAGER, "entityRenderMap",
+                MC_TILE_ENTITY_RENDERER_DISPATCHER, "mapSpecialRenderers",
+                MC_ENTITY_PLAYER,
+                null
+            )) {
+                vesselRendererNamesRegistered = true;
+            }
+        }
+    }
+
+    private void detachVesselSuiteReaders() {
+        VesselSuite suite = VesselSuite.getInstance();
+        synchronized (vesselLock) {
+            if (suite != null) {
+                if (vesselEntityReader != null && suite.entityAabbReader() == vesselEntityReader) {
+                    suite.setEntityAabbReader(null);
+                }
+                if (vesselBeReader != null && suite.blockEntityPosReader() == vesselBeReader) {
+                    suite.setBlockEntityPosReader(null);
+                }
+                if (vesselLightmapProvider != null && suite.lightmapKeyProvider() == vesselLightmapProvider) {
+                    suite.setLightmapKeyProvider(null);
+                }
+                if (vesselTerrainGl != null && suite.terrainGl() == vesselTerrainGl) {
+                    suite.setTerrainGl(null);
+                }
+            }
+            vesselEntityReader = null;
+            vesselBeReader = null;
+            vesselLightmapProvider = null;
+            vesselTerrainGl = null;
+            if (vesselRendererNamesRegistered) {
+                vesselRendererNamesRegistered = false;
+                HostCoreRuntime.resetVesselRendererMemberNames();
+            }
+        }
+    }
+
+    private VesselSuite.EntityAabbReader buildVesselEntityReader(final SymHandles sh) {
+        final MethodHandle getBb = adaptOpt(sh.entBoundingBox, MT_O_O);
+        final MethodHandle minX = adaptOpt(sh.aabbMinX, MT_D_O);
+        final MethodHandle minY = adaptOpt(sh.aabbMinY, MT_D_O);
+        final MethodHandle minZ = adaptOpt(sh.aabbMinZ, MT_D_O);
+        final MethodHandle maxX = adaptOpt(sh.aabbMaxX, MT_D_O);
+        final MethodHandle maxY = adaptOpt(sh.aabbMaxY, MT_D_O);
+        final MethodHandle maxZ = adaptOpt(sh.aabbMaxZ, MT_D_O);
+        if (getBb == null || minX == null || minY == null || minZ == null
+            || maxX == null || maxY == null || maxZ == null) {
+            return null;
+        }
+        final Class<?> clsEntity = sh.clsEntity;
+        final MethodHandle ignoreFrustum = adaptOpt(sh.entIgnoreFrustumCheck, MT_Z_O);
+        final MethodHandle posX = adaptOpt(sh.entPosX, MT_D_O);
+        final MethodHandle posY = adaptOpt(sh.entPosY, MT_D_O);
+        final MethodHandle posZ = adaptOpt(sh.entPosZ, MT_D_O);
+        return new VesselSuite.EntityAabbReader() {
+            @Override
+            public boolean readEntityAabb(Object entity, double[] outMinMax6) {
+                if (entity == null || outMinMax6 == null || outMinMax6.length < 6
+                    || (clsEntity != null && !clsEntity.isInstance(entity))) {
+                    return false;
+                }
+                try {
+                    if (ignoreFrustum != null && (boolean) ignoreFrustum.invokeExact(entity)) {
+                        return false;
+                    }
+                    Object bb = getBb.invokeExact(entity);
+                    if (bb != null && HostCoreRuntime.writeInflatedEntityAabb(
+                        (double) minX.invokeExact(bb),
+                        (double) minY.invokeExact(bb),
+                        (double) minZ.invokeExact(bb),
+                        (double) maxX.invokeExact(bb),
+                        (double) maxY.invokeExact(bb),
+                        (double) maxZ.invokeExact(bb),
+                        outMinMax6
+                    )) {
+                        return true;
+                    }
+                    if (posX != null && posY != null && posZ != null) {
+                        return HostCoreRuntime.writeFallbackEntityAabb(
+                            (double) posX.invokeExact(entity),
+                            (double) posY.invokeExact(entity),
+                            (double) posZ.invokeExact(entity),
+                            outMinMax6
+                        );
+                    }
+                    return false;
+                } catch (Throwable t) {
+                    reportInvokeErrorOnce("vessel.entityAabb", t);
+                    return false;
+                }
+            }
+
+            @Override
+            public int readCullFlags(Object entity) {
+                if (entity == null || ignoreFrustum == null
+                    || (clsEntity != null && !clsEntity.isInstance(entity))) {
+                    return VesselPatchHooks.CULL_FLAG_NONE;
+                }
+                try {
+                    return (boolean) ignoreFrustum.invokeExact(entity)
+                        ? VesselPatchHooks.CULL_FLAG_ALWAYS_VISIBLE
+                        : VesselPatchHooks.CULL_FLAG_NONE;
+                } catch (Throwable t) {
+                    reportInvokeErrorOnce("vessel.entityCullFlags", t);
+                    return VesselPatchHooks.CULL_FLAG_NONE;
+                }
+            }
+        };
+    }
+
+    private VesselSuite.BlockEntityPosReader buildVesselBeReader(final SymHandles sh) {
+        final MethodHandle getX = adaptOpt(sh.teXCoord, MT_I_O);
+        final MethodHandle getY = adaptOpt(sh.teYCoord, MT_I_O);
+        final MethodHandle getZ = adaptOpt(sh.teZCoord, MT_I_O);
+        if (getX == null || getY == null || getZ == null) {
+            return null;
+        }
+        final Class<?> clsTe = sh.clsTileEntity;
+        return new VesselSuite.BlockEntityPosReader() {
+            @Override
+            public boolean readBlockEntityPos(Object blockEntity, int[] outXyz3) {
+                if (blockEntity == null || outXyz3 == null || outXyz3.length < 3
+                    || (clsTe != null && !clsTe.isInstance(blockEntity))) {
+                    return false;
+                }
+                try {
+                    outXyz3[0] = (int) getX.invokeExact(blockEntity);
+                    outXyz3[1] = (int) getY.invokeExact(blockEntity);
+                    outXyz3[2] = (int) getZ.invokeExact(blockEntity);
+                    return true;
+                } catch (Throwable t) {
+                    reportInvokeErrorOnce("vessel.bePos", t);
+                    return false;
+                }
+            }
+        };
+    }
+
+    private VesselSuite.LightmapKeyProvider buildVesselLightmapProvider(final SymHandles sh) {
+        final MethodHandle getWorld = adaptOpt(sh.mcTheWorld, MT_O_O);
+        final MethodHandle getPlayer = adaptOpt(sh.mcThePlayer, MT_O_O);
+        final MethodHandle getSettings = adaptOpt(sh.mcGameSettings, MT_O_O);
+        final MethodHandle getEr = adaptOpt(sh.mcEntityRenderer, MT_O_O);
+        final MethodHandle getProvider = adaptOpt(sh.worldProvider, MT_O_O);
+        final MethodHandle getDimId = adaptOpt(sh.providerDimId, MT_I_O);
+        final MethodHandle getTime = adaptOpt(sh.worldGetTime, MT_J_O);
+        final MethodHandle getRain = adaptOpt(sh.worldGetRain, MT_F_OF);
+        final MethodHandle getThunder = adaptOpt(sh.worldGetThunder, MT_F_OF);
+        final MethodHandle getGamma = adaptOpt(sh.optGamma, MT_F_O);
+        final MethodHandle getNvPotion = adaptOpt(sh.potionNightVisionGet, MT_O_);
+        final MethodHandle isPotionActive = adaptOpt(sh.livingIsPotionActive, MT_Z_OO);
+        final MethodHandle getNvBrightness = adaptOpt(sh.erGetNightVisionBrightness, MT_F_OOF);
+        final MethodHandle getActiveEffect = adaptOpt(sh.livingGetActivePotionEffect, MT_O_OO);
+        final MethodHandle getEffectDur = adaptOpt(sh.potionEffectGetDuration, MT_I_O);
+        final MethodHandle getSkyFlash = adaptOpt(sh.worldLastLightningBolt, MT_I_O);
+        final boolean ready = getWorld != null && getPlayer != null && getSettings != null
+            && getProvider != null && getDimId != null && getTime != null
+            && getRain != null && getThunder != null && getGamma != null
+            && getNvPotion != null && isPotionActive != null && getSkyFlash != null;
+        return new VesselSuite.LightmapKeyProvider() {
+            @Override
+            public boolean readLightmapEnvKey(float partialTick, long[] outEnvKey1) {
+                if (!ready || !Float.isFinite(partialTick) || outEnvKey1 == null || outEnvKey1.length < 1) {
+                    return false;
+                }
+                Object inst = mc;
+                if (inst == null) {
+                    return false;
+                }
+                try {
+                    Object world = getWorld.invokeExact(inst);
+                    Object player = getPlayer.invokeExact(inst);
+                    Object settings = getSettings.invokeExact(inst);
+                    if (world == null || player == null || settings == null) {
+                        return false;
+                    }
+                    int skyFlash = (int) getSkyFlash.invokeExact(world);
+                    if (skyFlash > 0) {
+                        return false;
+                    }
+                    Object provider = getProvider.invokeExact(world);
+                    if (provider == null) {
+                        return false;
+                    }
+                    int dim = (int) getDimId.invokeExact(provider);
+                    long worldTime = (long) getTime.invokeExact(world);
+                    float pt = Math.max(0.0f, Math.min(1.0f, partialTick));
+                    float rain = (float) getRain.invokeExact(world, pt);
+                    float thunder = (float) getThunder.invokeExact(world, pt);
+                    float gamma = (float) getGamma.invokeExact(settings);
+                    float nightVision = 0.0f;
+                    Object nvPotion = getNvPotion.invokeExact();
+                    if (nvPotion == null) {
+                        return false;
+                    }
+                    if ((boolean) isPotionActive.invokeExact(player, nvPotion)) {
+                        nightVision = 1.0f;
+                        if (getEr != null && getNvBrightness != null) {
+                            Object er = getEr.invokeExact(inst);
+                            if (er != null) {
+                                float f = (float) getNvBrightness.invokeExact(er, player, pt);
+                                if (Float.isFinite(f)) {
+                                    nightVision = Math.max(0.0f, Math.min(1.0f, f));
+                                }
+                            }
+                        } else if (getActiveEffect != null && getEffectDur != null) {
+                            Object eff = getActiveEffect.invokeExact(player, nvPotion);
+                            if (eff != null) {
+                                int dur = (int) getEffectDur.invokeExact(eff);
+                                nightVision = nightVisionFromDuration(dur, pt);
+                            }
+                        }
+                    }
+                    // Darkness effect was introduced in 1.19 and does not exist in 1.7.10.
+                    return HostCoreRuntime.computeLightmapEnvKey(
+                        dim, worldTime, rain, thunder, gamma, nightVision, 0.0f, skyFlash, outEnvKey1);
+                } catch (Throwable t) {
+                    reportInvokeErrorOnce("vessel.lightmapKey", t);
+                    return false;
+                }
+            }
+        };
     }
 
     private void syncHideGui(Object mcInst) {
@@ -1289,6 +1582,7 @@ public final class MinecraftAdapter17 implements
         applyActiveCameraOverrideFromFrame();
         captureGlMatrices();
         rt.flushRenderToHostFrame();
+        rt.syncShaderUniforms();
         maybeRunShadowPass(partialTick);
         applyOut(rt.dispatchIfActive(HostAbi.HOOK_WORLD_GBUFFER));
     }
@@ -1498,6 +1792,7 @@ public final class MinecraftAdapter17 implements
         applyActiveCameraOverrideFromFrame();
         captureGlMatrices();
         rt.flushRenderToHostFrame();
+        rt.syncShaderUniforms();
         applyOut(rt.dispatchIfActive(HostAbi.HOOK_WORLD_RENDER_INSTANCED));
         int out = rt.onWorldPost(target, mv, proj, HostAbi.MC_1_7_10);
         applyOut(out);
@@ -2138,10 +2433,12 @@ public final class MinecraftAdapter17 implements
                 }
                 int rd = readIntField(h.optRenderDistance, opt, 0);
                 if (rd > 0) {
+                    float rdBlocks = (float) rd * 16.0f;
                     rfs.setDepthRange(
                         RenderFrameSync.DEFAULT_DEPTH_NEAR,
                         RenderFrameSync.computeDepthFarFromRenderDistance(rd));
-                    rt.hostFrame().putFloat(HostAbi.HF_RENDER_DISTANCE, (float) rd * 16.0f);
+                    rfs.setRenderDistanceBlocks(rdBlocks);
+                    rt.hostFrame().putFloat(HostAbi.HF_RENDER_DISTANCE, rdBlocks);
                 }
             }
 
@@ -3972,7 +4269,7 @@ public final class MinecraftAdapter17 implements
             return false;
         }
         long localPid = readLocalPlayerEntityId17();
-        return playerEntityId == 0L || localPid == 0L || playerEntityId == localPid;
+        return playerEntityId == 0L || (localPid != 0L && playerEntityId == localPid);
     }
 
     private boolean sendPlayerNetS2c17(long playerEntityId, String channel, byte[] payload, int off, int len) {
@@ -4154,9 +4451,7 @@ public final class MinecraftAdapter17 implements
                     ingestChunk(chunk, false);
                 }
             } else {
-                if (VesselPatchHooks.ENABLED) {
-                    VesselPatchHooks.onChunkUnload(dim, cx, cz);
-                }
+                rt.onChunkUnload(dim, cx, cz);
                 OffHeapRegion ring = rt.chunkIngestRingIfAllocated();
                 if (ring != null) {
                     synchronized (chunkIngestWriteLock) {
@@ -4249,7 +4544,7 @@ public final class MinecraftAdapter17 implements
         int cx = readIntField(sh.chunkX, chunk, 0);
         int cz = readIntField(sh.chunkZ, chunk, 0);
         if (vesselOn) {
-            VesselPatchHooks.onSectionDirty(dim, cx, sy, cz);
+            rt.onSectionDirty(dim, cx, sy, cz);
         }
         Object[] sections = readChunkStorageArrays(sh, chunk);
         if (sections == null) {
@@ -8483,7 +8778,7 @@ public final class MinecraftAdapter17 implements
         final MethodHandles.Lookup lookup = MethodHandles.lookup();
 
         Class<?> clsBlock, clsItemBlock, clsItemStack, clsMaterial, clsArmorMaterial;
-        Class<?> clsTileEntity, clsIInventory, clsISidedInventory, clsISaveHandler;
+        Class<?> clsEntity, clsTileEntity, clsIInventory, clsISidedInventory, clsISaveHandler;
         Class<?> clsIResourcePack, clsReloadListener, clsResourceLocation, clsMetadataSerializer;
         Object matRock, matGlass, matWater, matLava, tabBlock, tabMisc, tabTools, tabCombat;
 
@@ -8504,7 +8799,7 @@ public final class MinecraftAdapter17 implements
         MethodHandle erGetNightVisionBrightness;
         MethodHandle texGetGlId, texGlIdField;
 
-        MethodHandle optPauseSet, optFov, optGuiScale, optRenderDistance, optKeyInventory, optHideGui, optHideGuiSet;
+        MethodHandle optPauseSet, optFov, optGuiScale, optRenderDistance, optGamma, optKeyInventory, optHideGui, optHideGuiSet;
         final MethodHandle[] botKeyGetters = new MethodHandle[BOT_KEY_FIELDS.length];
         MethodHandle kbPressedSet, kbUnpressAll, kbSetState, kbOnTick, kbGetKeyCode;
 
@@ -8522,7 +8817,7 @@ public final class MinecraftAdapter17 implements
         MethodHandle stackGetMaxStackSize, stackCtorItemInt, stackCtorItemIntInt;
 
         MethodHandle worldProvider, providerDimId, providerHasNoSky, worldIsRemote;
-        MethodHandle worldGetBlock, worldSetBlock, worldGetTime, worldGetRain, worldGetThunder;
+        MethodHandle worldGetBlock, worldSetBlock, worldGetTime, worldGetRain, worldGetThunder, worldLastLightningBolt;
         MethodHandle worldGetCelestialAngleRad, worldGetCelestialAngle;
         MethodHandle worldGetTileEntity, worldGetChunkFromChunkCoords;
         MethodHandle worldGetSaveHandler, worldSaveHandlerField, saveHandlerGetWorldDir;
@@ -8545,6 +8840,8 @@ public final class MinecraftAdapter17 implements
         MethodHandle entYaw, entPitch, entPrevYaw, entPrevPitch;
         MethodHandle entYawSet, entPitchSet, entPrevYawSet, entPrevPitchSet;
         MethodHandle entGetEntityId, entIsSneaking, entGetUniqueId, entIsInsideMaterial;
+        MethodHandle entBoundingBox, entIgnoreFrustumCheck;
+        MethodHandle aabbMinX, aabbMinY, aabbMinZ, aabbMaxX, aabbMaxY, aabbMaxZ;
         MethodHandle livingGetHealth, livingSetYawHead, livingGetHeldItem;
         MethodHandle potionNightVisionGet, livingIsPotionActive, livingGetActivePotionEffect, potionEffectGetDuration;
         MethodHandle playerInventory, playerCapabilities, playerGetEquipped, playerGetFoodStats;
@@ -8587,6 +8884,7 @@ public final class MinecraftAdapter17 implements
             clsItemStack = loadMappedClass(cl, MC_ITEM_STACK, false);
             clsMaterial = loadMappedClass(cl, MC_MATERIAL, false);
             clsArmorMaterial = loadMappedOrFallbackClass(cl, MC_ITEM_ARMOR_MATERIAL, isyms.armorMaterial17);
+            clsEntity = loadMappedClass(cl, MC_ENTITY, false);
             clsTileEntity = loadMappedClass(cl, MC_TILE_ENTITY, false);
             clsIInventory = loadMappedClass(cl, MC_IINVENTORY, false);
             clsISidedInventory = loadMappedOrFallbackClass(cl, MC_ISIDED_INVENTORY, bsyms.sidedInventory17);
@@ -8690,6 +8988,7 @@ public final class MinecraftAdapter17 implements
             optFov = fieldGet(cl, MC_GAME_SETTINGS, "fovSetting", false);
             optGuiScale = fieldGet(cl, MC_GAME_SETTINGS, "guiScale", false);
             optRenderDistance = fieldGet(cl, MC_GAME_SETTINGS, "renderDistanceChunks", false);
+            optGamma = fieldGet(cl, MC_GAME_SETTINGS, "gammaSetting", false);
             optKeyInventory = fieldGet(cl, MC_GAME_SETTINGS, "keyBindInventory", false);
             MethodHandle hg = fieldGet(cl, MC_GAME_SETTINGS, "hideGUI", false);
             optHideGui = hg != null ? hg : fieldGet(cl, MC_GAME_SETTINGS, "hideGui", false);
@@ -8757,6 +9056,7 @@ public final class MinecraftAdapter17 implements
             worldGetTime = method(cl, MC_WORLD, "getWorldTime", "()J", false);
             worldGetRain = method(cl, MC_WORLD, "getRainStrength", "(F)F", false);
             worldGetThunder = method(cl, MC_WORLD, "getWeightedThunderStrength", "(F)F", false);
+            worldLastLightningBolt = fieldGet(cl, MC_WORLD, "lastLightningBolt", false);
             worldGetCelestialAngleRad = method(cl, MC_WORLD, "getCelestialAngleRadians", "(F)F", false);
             worldGetCelestialAngle = method(cl, MC_WORLD, "getCelestialAngle", "(F)F", false);
             worldGetTileEntity = method(cl, MC_WORLD, "getTileEntity", "(III)L" + MC_TILE_ENTITY + ";", false);
@@ -8871,6 +9171,14 @@ public final class MinecraftAdapter17 implements
             entIsSneaking = method(cl, MC_ENTITY, "isSneaking", "()Z", false);
             entGetUniqueId = method(cl, MC_ENTITY, "getUniqueID", "()Ljava/util/UUID;", false);
             entIsInsideMaterial = method(cl, MC_ENTITY, "isInsideOfMaterial", "(L" + MC_MATERIAL + ";)Z", false);
+            entBoundingBox = fieldGet(cl, MC_ENTITY, "boundingBox", false);
+            entIgnoreFrustumCheck = fieldGet(cl, MC_ENTITY, "ignoreFrustumCheck", false);
+            aabbMinX = fieldGet(cl, MC_AXIS_ALIGNED_BB, "minX", false);
+            aabbMinY = fieldGet(cl, MC_AXIS_ALIGNED_BB, "minY", false);
+            aabbMinZ = fieldGet(cl, MC_AXIS_ALIGNED_BB, "minZ", false);
+            aabbMaxX = fieldGet(cl, MC_AXIS_ALIGNED_BB, "maxX", false);
+            aabbMaxY = fieldGet(cl, MC_AXIS_ALIGNED_BB, "maxY", false);
+            aabbMaxZ = fieldGet(cl, MC_AXIS_ALIGNED_BB, "maxZ", false);
 
             livingGetHealth = method(cl, MC_ENTITY_LIVING, "getHealth", "()F", false);
             livingSetYawHead = method(cl, MC_ENTITY_LIVING, "setRotationYawHead", "(F)V", false);

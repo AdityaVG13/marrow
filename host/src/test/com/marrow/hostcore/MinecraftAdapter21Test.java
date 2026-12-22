@@ -101,6 +101,7 @@ public final class MinecraftAdapter21Test {
         testV13RenderLayersAndJeiTransfer();
         testV15GbufReloadF1HeldItemAndHideGuiRetry();
         testV20JeiDefaultsOffhandScopeAndSenderDeferral();
+        testV29VesselReadersRenderDistAndLocalS2c();
         testPackRepositoryWrapExecution();
         testRealMvmapAndJarVerification(repoRoot, explicitMvmap, requireReal);
 
@@ -4080,7 +4081,7 @@ public final class MinecraftAdapter21Test {
                 checkEq(secondHash, rt.hostFrame().getLong(HostAbi.HF_HELD_ITEM_HASH), "21 HOOK_ITEM_ACTION updates to second item");
                 checkEq(0L, rt.hostFrame().getLong(HostAbi.HF_COMBAT_LOOT_HASH), "21 HF_COMBAT_LOOT_HASH stays 0 on second item");
 
-                // Offhand override is visible during HOOK_ITEM_ACTION dispatch and restored to 0L afterward.
+                // Offhand override is visible during HOOK_ITEM_ACTION dispatch and restores prior prevHeld afterward.
                 long offHash = Xxh64.hash("ember:shield");
                 mc.player.held = null;
                 mc.player.offhand = new V15Stack21(new V15Item21("ember:shield"), 1);
@@ -4094,9 +4095,16 @@ public final class MinecraftAdapter21Test {
                     }
                 };
                 MarrowBridge.onHook(HostAbi.HOOK_ITEM_ACTION);
-                b.onDispatch = null;
                 checkEq(offHash, seenDuring[0], "21 offhand hash visible during HOOK_ITEM_ACTION dispatch");
-                checkEq(0L, rt.hostFrame().getLong(HostAbi.HF_HELD_ITEM_HASH), "21 offhand override restored to 0L in finally");
+                checkEq(secondHash, rt.hostFrame().getLong(HostAbi.HF_HELD_ITEM_HASH),
+                    "21 offhand override restores prior prevHeld in finally");
+                rt.hostFrame().putLong(HostAbi.HF_HELD_ITEM_HASH, 0L);
+                seenDuring[0] = -1L;
+                MarrowBridge.onHook(HostAbi.HOOK_ITEM_ACTION);
+                b.onDispatch = null;
+                checkEq(offHash, seenDuring[0], "21 offhand hash visible when prevHeld was 0L");
+                checkEq(0L, rt.hostFrame().getLong(HostAbi.HF_HELD_ITEM_HASH),
+                    "21 offhand override restores 0L when prevHeld was 0L");
                 checkEq(0L, rt.hostFrame().getLong(HostAbi.HF_COMBAT_LOOT_HASH), "21 offhand does not write HF_COMBAT_LOOT_HASH");
 
                 // F1 (GLFW 290) synthetic key tap forwards to KeyboardHandler.keyPress edge-triggered.
@@ -4281,6 +4289,209 @@ public final class MinecraftAdapter21Test {
         } finally {
             ProxyBlockFactory.resetRuntimeStateForTest();
             VesselSuite.getInstance().resetForTest();
+            deleteRecursive(tmp);
+        }
+    }
+
+    public static final class V29Aabb21 {
+        public double a, b, c, d, e, f;
+        public V29Aabb21(double a, double b, double c, double d, double e, double f) {
+            this.a = a; this.b = b; this.c = c; this.d = d; this.e = e; this.f = f;
+        }
+    }
+    public static final class V29Pos21 {
+        public final long packed;
+        public V29Pos21(int x, int y, int z) {
+            this.packed = (((long) x & 0x3FFFFFFL) << 38) | (((long) z & 0x3FFFFFFL) << 12) | ((long) y & 0xFFFL);
+        }
+        public long a() { return packed; }
+    }
+    public static final class V29Be21 {
+        public final V29Pos21 pos;
+        public V29Be21(int x, int y, int z) { this.pos = new V29Pos21(x, y, z); }
+        public V29Pos21 aD_() { return pos; }
+    }
+    public static final class V29MobEffects21 {
+        public static final Object p = new Object();
+        public static final Object G = new Object();
+    }
+    public static final class V29Entity21 {
+        public boolean au;
+        public V29Aabb21 bb;
+        public V29Aabb21 cullBb;
+        public double x, y, z;
+        public boolean nv;
+        public boolean dark;
+        public V29Aabb21 cK() { return bb; }
+        public V29Aabb21 h_() { return cullBb; }
+        public double dt() { return x; }
+        public double dv() { return y; }
+        public double dz() { return z; }
+        public boolean b(Object h) { return (h == V29MobEffects21.p && nv) || (h == V29MobEffects21.G && dark); }
+    }
+    public static final class V29OptInst21 {
+        public Double val = Double.valueOf(0.5d);
+        public Object c() { return val; }
+    }
+    public static final class V29Opts21 {
+        public V29OptInst21 g = new V29OptInst21();
+        public int rd = 10;
+        public V29OptInst21 ag() { return g; }
+        public int getEffectiveRenderDistance() { return rd; }
+    }
+    public static final class V29Rk21 {
+        public String id = "minecraft:overworld";
+        public String a() { return id; }
+    }
+    public static final class V29Level21 {
+        public V29Rk21 rk = new V29Rk21();
+        public long dayTime = 1000L;
+        public float rain;
+        public float thunder;
+        public int skyFlash;
+        public V29Rk21 af() { return rk; }
+        public long aa() { return dayTime; }
+        public float d(float pt) { return rain; }
+        public float b(float pt) { return thunder; }
+        public int getSkyFlashTime() { return skyFlash; }
+    }
+    public static final class V29Mc21 {
+        public V29Level21 r = new V29Level21();
+        public V29Entity21 s = new V29Entity21();
+        public V29Opts21 m = new V29Opts21();
+    }
+
+    private static void testV29VesselReadersRenderDistAndLocalS2c() throws Exception {
+        VesselSuite suite = VesselSuite.getInstance();
+        suite.resetForTest();
+        Path tmp = Files.createTempDirectory("marrow-ad21-v29-");
+        try {
+            List<RawEntry> e = new ArrayList<RawEntry>();
+            e.add(rawClass(Mc21PatchPlan.MOJANG_MINECRAFT, iname(V29Mc21.class)));
+            e.add(rawClass(Mc21PatchPlan.MOJANG_LEVEL, iname(V29Level21.class)));
+            e.add(rawClass(Mc21PatchPlan.MOJANG_CLIENT_LEVEL, iname(V29Level21.class)));
+            e.add(rawClass("net/minecraft/resources/ResourceKey", iname(V29Rk21.class)));
+            e.add(rawClass("net/minecraft/resources/ResourceLocation", "java/lang/String"));
+            e.add(rawClass("net/minecraft/client/Options", iname(V29Opts21.class)));
+            e.add(rawClass("net/minecraft/client/OptionInstance", iname(V29OptInst21.class)));
+            e.add(rawClass("net/minecraft/world/entity/Entity", iname(V29Entity21.class)));
+            e.add(rawClass("net/minecraft/world/entity/LivingEntity", iname(V29Entity21.class)));
+            e.add(rawClass("net/minecraft/world/entity/player/Player", iname(V29Entity21.class)));
+            e.add(rawClass("net/minecraft/world/phys/AABB", iname(V29Aabb21.class)));
+            e.add(rawClass("net/minecraft/world/level/block/entity/BlockEntity", iname(V29Be21.class)));
+            e.add(rawClass(Mc21PatchPlan.MOJANG_BLOCK_POS, iname(V29Pos21.class)));
+            e.add(rawClass("net/minecraft/world/effect/MobEffects", iname(V29MobEffects21.class)));
+            e.add(rawClass("net/minecraft/core/Holder", "java/lang/Object"));
+            e.add(rawField(Mc21PatchPlan.MOJANG_MINECRAFT, "level", "r", ldesc(V29Level21.class)));
+            e.add(rawField(Mc21PatchPlan.MOJANG_MINECRAFT, "player", "s", ldesc(V29Entity21.class)));
+            e.add(rawField(Mc21PatchPlan.MOJANG_MINECRAFT, "options", "m", ldesc(V29Opts21.class)));
+            e.add(rawField("net/minecraft/world/entity/Entity", "noCulling", "au", "Z"));
+            e.add(rawField("net/minecraft/world/phys/AABB", "minX", "a", "D"));
+            e.add(rawField("net/minecraft/world/phys/AABB", "minY", "b", "D"));
+            e.add(rawField("net/minecraft/world/phys/AABB", "minZ", "c", "D"));
+            e.add(rawField("net/minecraft/world/phys/AABB", "maxX", "d", "D"));
+            e.add(rawField("net/minecraft/world/phys/AABB", "maxY", "e", "D"));
+            e.add(rawField("net/minecraft/world/phys/AABB", "maxZ", "f", "D"));
+            e.add(rawField("net/minecraft/world/effect/MobEffects", "NIGHT_VISION", "p", "Ljava/lang/Object;"));
+            e.add(rawField("net/minecraft/world/effect/MobEffects", "DARKNESS", "G", "Ljava/lang/Object;"));
+            e.add(rawMethod("net/minecraft/world/entity/Entity", "getBoundingBox", "()Lnet/minecraft/world/phys/AABB;", "cK", "()" + ldesc(V29Aabb21.class)));
+            e.add(rawMethod("net/minecraft/world/entity/Entity", "getBoundingBoxForCulling", "()Lnet/minecraft/world/phys/AABB;", "h_", "()" + ldesc(V29Aabb21.class)));
+            e.add(rawMethod("net/minecraft/world/entity/Entity", "getX", "()D", "dt", "()D"));
+            e.add(rawMethod("net/minecraft/world/entity/Entity", "getY", "()D", "dv", "()D"));
+            e.add(rawMethod("net/minecraft/world/entity/Entity", "getZ", "()D", "dz", "()D"));
+            e.add(rawMethod("net/minecraft/world/entity/LivingEntity", "hasEffect", "(Lnet/minecraft/core/Holder;)Z", "b", "(Ljava/lang/Object;)Z"));
+            e.add(rawMethod("net/minecraft/world/level/block/entity/BlockEntity", "getBlockPos", "()Lnet/minecraft/core/BlockPos;", "aD_", "()" + ldesc(V29Pos21.class)));
+            e.add(rawMethod(Mc21PatchPlan.MOJANG_BLOCK_POS, "asLong", "()J", "a", "()J"));
+            e.add(rawMethod("net/minecraft/client/Options", "gamma", "()Lnet/minecraft/client/OptionInstance;", "ag", "()" + ldesc(V29OptInst21.class)));
+            e.add(rawMethod("net/minecraft/client/Options", "getEffectiveRenderDistance", "()I", "getEffectiveRenderDistance", "()I"));
+            e.add(rawMethod("net/minecraft/client/OptionInstance", "get", "()Ljava/lang/Object;", "c", "()Ljava/lang/Object;"));
+            e.add(rawMethod(Mc21PatchPlan.MOJANG_LEVEL, "dimension", "()Lnet/minecraft/resources/ResourceKey;", "af", "()" + ldesc(V29Rk21.class)));
+            e.add(rawMethod("net/minecraft/resources/ResourceKey", "location", "()Lnet/minecraft/resources/ResourceLocation;", "a", "()Ljava/lang/String;"));
+            e.add(rawMethod(Mc21PatchPlan.MOJANG_LEVEL, "getDayTime", "()J", "aa", "()J"));
+            e.add(rawMethod(Mc21PatchPlan.MOJANG_LEVEL, "getRainLevel", "(F)F", "d", "(F)F"));
+            e.add(rawMethod(Mc21PatchPlan.MOJANG_LEVEL, "getThunderLevel", "(F)F", "b", "(F)F"));
+            e.add(rawMethod(Mc21PatchPlan.MOJANG_CLIENT_LEVEL, "getSkyFlashTime", "()I", "getSkyFlashTime", "()I"));
+
+            HostCoreRuntime rt = new HostCoreRuntime(new MockBackend(), tmp.resolve("c"), HostAbi.MC_1_21_1, true, false, false);
+            rt.loadMappings(buildMvmap(HostAbi.MC_1_21_1, e));
+            MinecraftAdapter21 ad = new MinecraftAdapter21(rt);
+            try {
+                ad.install();
+                V29Mc21 mc = new V29Mc21();
+                ad.onInit(mc, HostAbi.MC_1_21_1);
+
+                VesselSuite.EntityAabbReader er = suite.entityAabbReader();
+                VesselSuite.BlockEntityPosReader ber = suite.blockEntityPosReader();
+                VesselSuite.LightmapKeyProvider lmp = suite.lightmapKeyProvider();
+                check(er != null && ber != null && lmp != null, "21 onInit binds all 3 VesselSuite readers");
+
+                V29Entity21 ent = new V29Entity21();
+                ent.bb = new V29Aabb21(0, 0, 0, 1, 2, 1);
+                ent.cullBb = new V29Aabb21(2, 3, 4, 5, 6, 7);
+                ent.x = 10; ent.y = 64; ent.z = -5;
+                double[] out = new double[6];
+                check(er.readEntityAabb(ent, out), "21 reads culling AABB");
+                check(out[0] == 1.5d && out[3] == 5.5d, "21 prefers getBoundingBoxForCulling with +0.5d inflation");
+                ent.cullBb = null;
+                check(er.readEntityAabb(ent, out) && out[0] == -0.5d && out[4] == 2.5d, "21 falls back to getBoundingBox");
+                ent.au = true;
+                check(!er.readEntityAabb(ent, out), "21 noCulling fails open");
+                checkEq(VesselPatchHooks.CULL_FLAG_ALWAYS_VISIBLE, er.readCullFlags(ent), "21 noCulling cull flag");
+                ent.au = false;
+                ent.bb = null;
+                check(er.readEntityAabb(ent, out) && out[0] == 8.0d && out[3] == 12.0d, "21 null AABB fallback [x-2..x+2]");
+                ent.bb = new V29Aabb21(Double.NaN, 0, 0, 1, 1, 1);
+                check(er.readEntityAabb(ent, out) && out[2] == -7.0d && out[5] == -3.0d, "21 NaN AABB fallback [x-2..x+2]");
+
+                int[] pos = new int[3];
+                check(ber.readBlockEntityPos(new V29Be21(-12, -32, 48), pos), "21 reads BlockEntity pos");
+                check(pos[0] == -12 && pos[1] == -32 && pos[2] == 48, "21 BlockEntity pos unpacked");
+
+                long[] k0 = new long[1];
+                long[] k1 = new long[1];
+                check(lmp.readLightmapEnvKey(0.5f, k0), "21 lightmap key valid");
+                mc.s.dark = true;
+                check(lmp.readLightmapEnvKey(0.5f, k1) && k0[0] != k1[0], "21 darkness alters lightmap key");
+                mc.r.skyFlash = 1;
+                check(!lmp.readLightmapEnvKey(0.5f, k1), "21 skyFlash > 0 fails open");
+
+                final int[] fb = { 0 };
+                suite.registerSubsystem("v29-21-l", new VesselSuite.LifecycleListener() {
+                    @Override public void onFrameBegin(int d, double x, double y, double z, float yaw, float p, float f, float a, float n, float far, long idx) { fb[0]++; }
+                });
+                ad.onFrameBegin(mc);
+                checkEq(1, fb[0], "21 onFrameBegin forwards to VesselSuite");
+                check(Math.abs(rt.renderFrameSync().getRenderDistanceBlocks() - 160.0f) < 1.0e-5f,
+                    "21 RenderFrameSync renderDistanceBlocks == 160");
+
+                // Integrated S2C local routing guard when localPid == 0 vs published.
+                byte[] pkt = new byte[] { 7, 8 };
+                rt.hostFrame().putLong(HostAbi.HF_LOCAL_PLAYER_ENTITY, 0L);
+                check(!rt.sendNetS2c(55L, VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL, pkt),
+                    "21 integrated rejects non-zero recipient before localPid is published");
+                check(rt.popNetS2c(VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL) == null,
+                    "21 integrated does not enqueue remote recipient locally");
+                check(rt.sendNetS2c(0L, VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL, pkt),
+                    "21 integrated allows explicit recipient 0 locally");
+                check(rt.popNetS2c(VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL) != null,
+                    "21 integrated recipient 0 popped once");
+                rt.hostFrame().putLong(HostAbi.HF_LOCAL_PLAYER_ENTITY, 55L);
+                check(rt.sendNetS2c(55L, VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL, pkt),
+                    "21 integrated allows matching localPid locally");
+                check(rt.popNetS2c(VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL) != null,
+                    "21 integrated localPid popped once");
+                check(!rt.sendNetS2c(56L, VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL, pkt),
+                    "21 integrated rejects non-matching recipient 56 locally");
+
+                ad.uninstall();
+                check(suite.entityAabbReader() == null && suite.blockEntityPosReader() == null
+                    && suite.lightmapKeyProvider() == null, "21 uninstall clears all VesselSuite readers");
+            } finally {
+                ad.uninstall();
+                rt.shutdown();
+            }
+        } finally {
+            suite.resetForTest();
             deleteRecursive(tmp);
         }
     }

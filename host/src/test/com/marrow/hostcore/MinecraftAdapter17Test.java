@@ -186,6 +186,7 @@ public final class MinecraftAdapter17Test {
             testV13JeiTransferUtilityAndVesselUnload(tmpRoot);
             testV15CloudsF1LatchAndHideGuiRetry(tmpRoot);
             testV20JeiDefaultsSenderDeferralAndServerRef(tmpRoot);
+            testV29VesselReadersRenderDistAndCleanup(tmpRoot);
 
             System.out.println("[MinecraftAdapter17Test] ALL PASS (" + checks + " checks, java="
                 + System.getProperty("java.version") + ")");
@@ -2728,14 +2729,29 @@ public final class MinecraftAdapter17Test {
             check(rtInt.jeiRecipeResolver().resolveRecipe(99, 0L, VanillaJeiTransferBridge.VanillaMenuLayout.CRAFTING) == null,
                 "1.7.10 default resolver returns null for absent recipe");
 
-            // Integrated local S2C routes once to PacketArena (no duplicate push).
+            // Before local player ID publication (localPid == 0), only recipient 0 routes locally.
             byte[] payload = new byte[] { 10, 1, 2, 3 };
+            check(!rtInt.sendNetS2c(11L, VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL, payload),
+                "1.7.10 integrated rejects non-zero recipient before localPid is published");
+            check(rtInt.popNetS2c(VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL) == null,
+                "1.7.10 integrated does not enqueue remote recipient locally");
+            check(rtInt.sendNetS2c(0L, VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL, payload),
+                "1.7.10 integrated allows explicit recipient 0 locally");
+            check(rtInt.popNetS2c(VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL) != null,
+                "1.7.10 integrated recipient 0 popped once");
+
+            // Once localPid is published, matching localPid routes once; other IDs do not.
+            rtInt.hostFrame().putLong(HostAbi.HF_LOCAL_PLAYER_ENTITY, 11L);
             check(rtInt.sendNetS2c(11L, VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL, payload),
-                "1.7.10 integrated sendNetS2c succeeds");
+                "1.7.10 integrated sendNetS2c succeeds for localPid");
             byte[] got = rtInt.popNetS2c(VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL);
             check(got != null && got.length == 4, "1.7.10 integrated S2C popped once");
             check(rtInt.popNetS2c(VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL) == null,
                 "1.7.10 integrated S2C does not double-push");
+            check(!rtInt.sendNetS2c(12L, VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL, payload),
+                "1.7.10 integrated does not route non-matching recipient 12 locally");
+            check(rtInt.popNetS2c(VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL) == null,
+                "1.7.10 integrated local queue remains empty for recipient 12");
 
             // onWorldBeforeChunksLoad clears pending drops on new server instance for same save, preserves on same server.
             Path saves = tmp.resolve("v20-17-saves");
@@ -2754,6 +2770,7 @@ public final class MinecraftAdapter17Test {
                 "1.7.10 new server instance clears pending drops for same save");
 
             // Sender ID mutation between off-thread enqueue and server-tick execution is rejected.
+            rtInt.hostFrame().putLong(HostAbi.HF_LOCAL_PLAYER_ENTITY, 33L);
             adInt.onServerTick(srv2);
             final V20Player17 mutP = new V20Player17(33);
             final byte[] c2s = new VanillaJeiTransferBridge.JeiTransferC2sV2(
@@ -2830,6 +2847,211 @@ public final class MinecraftAdapter17Test {
         } finally {
             adUn.uninstall();
             rtUn.shutdown();
+            suite.resetForTest();
+        }
+    }
+
+    public static final class V29Aabb17 {
+        public double a, b, c, d, e, f;
+        public V29Aabb17(double a, double b, double c, double d, double e, double f) {
+            this.a = a; this.b = b; this.c = c; this.d = d; this.e = e; this.f = f;
+        }
+    }
+    public static final class V29Potion17 {
+        public static final V29Potion17 r = new V29Potion17();
+    }
+    public static final class V29Entity17 {
+        public V29Aabb17 C;
+        public boolean ak;
+        public double s, t, u;
+        public boolean nightVision;
+        public boolean a(V29Potion17 p) { return p == V29Potion17.r && nightVision; }
+    }
+    public static final class V29Tile17 {
+        public int c, d, e;
+        public V29Tile17(int x, int y, int z) { this.c = x; this.d = y; this.e = z; }
+    }
+    public static final class V29Provider17 {
+        public int i;
+    }
+    public static final class V29World17 {
+        public V29Provider17 t = new V29Provider17();
+        public int q;
+        public long time = 6000L;
+        public float rain;
+        public float thunder;
+        public long J() { return time; }
+        public float j(float pt) { return rain; }
+        public float h(float pt) { return thunder; }
+    }
+    public static final class V29Settings17 {
+        public int c = 12;
+        public float aG = 0.5f;
+    }
+    public static final class V29Chunk17 {
+        public V29World17 d;
+        public int g;
+        public int h;
+    }
+    public static final class V29Mc17 {
+        public V29World17 f = new V29World17();
+        public V29Entity17 h = new V29Entity17();
+        public V29Settings17 u = new V29Settings17();
+    }
+
+    private static void testV29VesselReadersRenderDistAndCleanup(Path tmp) throws Exception {
+        VesselSuite suite = VesselSuite.getInstance();
+        suite.resetForTest();
+        String cMc = V29Mc17.class.getName().replace('.', '/');
+        String cW = V29World17.class.getName().replace('.', '/');
+        String cP = V29Provider17.class.getName().replace('.', '/');
+        String cS = V29Settings17.class.getName().replace('.', '/');
+        String cE = V29Entity17.class.getName().replace('.', '/');
+        String cBb = V29Aabb17.class.getName().replace('.', '/');
+        String cTe = V29Tile17.class.getName().replace('.', '/');
+        String cPot = V29Potion17.class.getName().replace('.', '/');
+        String cCh = V29Chunk17.class.getName().replace('.', '/');
+        byte[] mv = buildV13Mvmap17(
+            new String[][] {
+                { "net/minecraft/client/Minecraft", cMc },
+                { "net/minecraft/world/World", cW },
+                { "net/minecraft/world/WorldProvider", cP },
+                { "net/minecraft/client/settings/GameSettings", cS },
+                { "net/minecraft/entity/Entity", cE },
+                { "net/minecraft/entity/EntityLivingBase", cE },
+                { "net/minecraft/entity/player/EntityPlayer", cE },
+                { "net/minecraft/util/AxisAlignedBB", cBb },
+                { "net/minecraft/tileentity/TileEntity", cTe },
+                { "net/minecraft/potion/Potion", cPot },
+                { "net/minecraft/world/chunk/Chunk", cCh },
+            },
+            new String[][] {
+                { "net/minecraft/client/Minecraft", "theWorld", "f", "L" + cW + ";" },
+                { "net/minecraft/client/Minecraft", "thePlayer", "h", "L" + cE + ";" },
+                { "net/minecraft/client/Minecraft", "gameSettings", "u", "L" + cS + ";" },
+                { "net/minecraft/client/settings/GameSettings", "renderDistanceChunks", "c", "I" },
+                { "net/minecraft/client/settings/GameSettings", "gammaSetting", "aG", "F" },
+                { "net/minecraft/world/World", "provider", "t", "L" + cP + ";" },
+                { "net/minecraft/world/World", "lastLightningBolt", "q", "I" },
+                { "net/minecraft/world/WorldProvider", "dimensionId", "i", "I" },
+                { "net/minecraft/entity/Entity", "boundingBox", "C", "L" + cBb + ";" },
+                { "net/minecraft/entity/Entity", "ignoreFrustumCheck", "ak", "Z" },
+                { "net/minecraft/entity/Entity", "posX", "s", "D" },
+                { "net/minecraft/entity/Entity", "posY", "t", "D" },
+                { "net/minecraft/entity/Entity", "posZ", "u", "D" },
+                { "net/minecraft/util/AxisAlignedBB", "minX", "a", "D" },
+                { "net/minecraft/util/AxisAlignedBB", "minY", "b", "D" },
+                { "net/minecraft/util/AxisAlignedBB", "minZ", "c", "D" },
+                { "net/minecraft/util/AxisAlignedBB", "maxX", "d", "D" },
+                { "net/minecraft/util/AxisAlignedBB", "maxY", "e", "D" },
+                { "net/minecraft/util/AxisAlignedBB", "maxZ", "f", "D" },
+                { "net/minecraft/tileentity/TileEntity", "xCoord", "c", "I" },
+                { "net/minecraft/tileentity/TileEntity", "yCoord", "d", "I" },
+                { "net/minecraft/tileentity/TileEntity", "zCoord", "e", "I" },
+                { "net/minecraft/potion/Potion", "nightVision", "r", "L" + cPot + ";" },
+                { "net/minecraft/world/chunk/Chunk", "worldObj", "d", "L" + cW + ";" },
+                { "net/minecraft/world/chunk/Chunk", "xPosition", "g", "I" },
+                { "net/minecraft/world/chunk/Chunk", "zPosition", "h", "I" },
+            },
+            new String[][] {
+                { "net/minecraft/world/World", "getWorldTime", "()J", "J", "()J" },
+                { "net/minecraft/world/World", "getRainStrength", "(F)F", "j", "(F)F" },
+                { "net/minecraft/world/World", "getWeightedThunderStrength", "(F)F", "h", "(F)F" },
+                { "net/minecraft/entity/EntityLivingBase", "isPotionActive", "(Lnet/minecraft/potion/Potion;)Z", "a", "(L" + cPot + ";)Z" },
+            }
+        );
+        HostCoreRuntime rt = new HostCoreRuntime(new MockBackend(), tmp.resolve("v29-17"), HostAbi.MC_1_7_10, true, false, false);
+        rt.loadMappings(mv);
+        MinecraftAdapter17 ad = new MinecraftAdapter17(rt);
+        try {
+            ad.install();
+            V29Mc17 mc = new V29Mc17();
+            ad.onInit(mc, HostAbi.MC_1_7_10);
+
+            VesselSuite.EntityAabbReader er = suite.entityAabbReader();
+            VesselSuite.BlockEntityPosReader ber = suite.blockEntityPosReader();
+            VesselSuite.LightmapKeyProvider lmp = suite.lightmapKeyProvider();
+            check(er != null, "1.7.10 onInit binds EntityAabbReader");
+            check(ber != null, "1.7.10 onInit binds BlockEntityPosReader");
+            check(lmp != null, "1.7.10 onInit binds LightmapKeyProvider");
+
+            V29Entity17 ent = new V29Entity17();
+            ent.C = new V29Aabb17(1, 2, 3, 4, 5, 6);
+            ent.s = 20; ent.t = 70; ent.u = -10;
+            double[] out = new double[6];
+            check(er.readEntityAabb(ent, out), "1.7.10 reads normal AABB");
+            check(out[0] == 0.5d && out[1] == 1.5d && out[2] == 2.5d
+                && out[3] == 4.5d && out[4] == 5.5d && out[5] == 6.5d, "1.7.10 AABB inflated by +0.5d");
+            ent.ak = true;
+            check(!er.readEntityAabb(ent, out), "1.7.10 ignoreFrustumCheck fails open");
+            checkEq(VesselPatchHooks.CULL_FLAG_ALWAYS_VISIBLE, er.readCullFlags(ent), "1.7.10 ignoreFrustumCheck cull flag");
+            ent.ak = false;
+            ent.C = null;
+            check(er.readEntityAabb(ent, out) && out[0] == 18.0d && out[3] == 22.0d, "1.7.10 null AABB fallback [x-2..x+2]");
+            ent.C = new V29Aabb17(Double.NaN, 0, 0, 1, 1, 1);
+            check(er.readEntityAabb(ent, out) && out[1] == 68.0d && out[4] == 72.0d, "1.7.10 NaN AABB fallback [x-2..x+2]");
+
+            int[] pos = new int[3];
+            check(ber.readBlockEntityPos(new V29Tile17(10, 64, -5), pos), "1.7.10 reads TileEntity pos");
+            check(pos[0] == 10 && pos[1] == 64 && pos[2] == -5, "1.7.10 TileEntity pos matches");
+
+            long[] k0 = new long[1];
+            long[] k1 = new long[1];
+            check(lmp.readLightmapEnvKey(0.25f, k0), "1.7.10 lightmap key valid");
+            mc.u.aG = 1.0f;
+            check(lmp.readLightmapEnvKey(0.25f, k1) && k0[0] != k1[0], "1.7.10 gamma change alters lightmap key");
+            mc.f.q = 2;
+            check(!lmp.readLightmapEnvKey(0.25f, k1), "1.7.10 skyFlash > 0 fails open");
+
+            // RenderFrameSync receives renderDistanceChunks * 16.0f.
+            check(Math.abs(rt.renderFrameSync().getRenderDistanceBlocks() - 192.0f) < 1.0e-5f,
+                "1.7.10 RenderFrameSync renderDistanceBlocks == 192");
+            check(Math.abs(rt.hostFrame().getFloat(HostAbi.HF_RENDER_DISTANCE) - 192.0f) < 1.0e-5f,
+                "1.7.10 HF_RENDER_DISTANCE == 192");
+
+            // onFrameBegin & onChunkUnload forward to VesselSuite.
+            final AtomicInteger fb = new AtomicInteger();
+            final AtomicInteger cu = new AtomicInteger();
+            suite.registerSubsystem("v29-17-l", new VesselSuite.LifecycleListener() {
+                @Override public void onFrameBegin(int d, double x, double y, double z, float yaw, float p, float f, float a, float n, float far, long idx) { fb.incrementAndGet(); }
+                @Override public void onChunkUnload(int d, int cx, int cz) { cu.incrementAndGet(); }
+            });
+            ad.onFrameBegin(mc);
+            V29Chunk17 ch = new V29Chunk17();
+            ch.d = mc.f; ch.g = 3; ch.h = -4;
+            ad.onChunkUnload(ch);
+            checkEq(1L, fb.get(), "1.7.10 onFrameBegin forwards to VesselSuite");
+            checkEq(1L, cu.get(), "1.7.10 onChunkUnload forwards to VesselSuite");
+
+            // uninstall clears bound readers cleanly.
+            ad.uninstall();
+            check(suite.entityAabbReader() == null, "1.7.10 uninstall clears EntityAabbReader");
+            check(suite.blockEntityPosReader() == null, "1.7.10 uninstall clears BlockEntityPosReader");
+            check(suite.lightmapKeyProvider() == null, "1.7.10 uninstall clears LightmapKeyProvider");
+        } finally {
+            ad.uninstall();
+            rt.shutdown();
+            suite.resetForTest();
+        }
+
+        // Missing optional gamma handle: boot succeeds and lightmap provider fails open.
+        byte[] mvMin = buildV13Mvmap17(
+            new String[][] { { "net/minecraft/client/Minecraft", cMc } },
+            new String[0][],
+            new String[0][]
+        );
+        HostCoreRuntime rtMin = new HostCoreRuntime(new MockBackend(), tmp.resolve("v29-17-min"), HostAbi.MC_1_7_10, true, false, false);
+        rtMin.loadMappings(mvMin);
+        MinecraftAdapter17 adMin = new MinecraftAdapter17(rtMin);
+        try {
+            adMin.install();
+            adMin.onInit(new V29Mc17(), HostAbi.MC_1_7_10);
+            check(suite.entityAabbReader() == null, "1.7.10 unmapped AABB skips EntityAabbReader");
+            check(suite.lightmapKeyProvider() != null && !suite.lightmapKeyProvider().readLightmapEnvKey(0.0f, new long[1]),
+                "1.7.10 missing lightmap handles fail open");
+        } finally {
+            adMin.uninstall();
+            rtMin.shutdown();
             suite.resetForTest();
         }
     }

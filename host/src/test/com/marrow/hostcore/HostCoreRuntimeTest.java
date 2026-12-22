@@ -62,6 +62,7 @@ public final class HostCoreRuntimeTest {
             testV13MidFrameShaderDisableAndPreBindRingMigration(tmp);
             testV15GbufferInterceptPropsAndPacketArena(tmp);
             testV20ProductionFixes(tmp);
+            testV29VesselShaderUniformsRenderDistAndMrcpAtomic(tmp);
             System.out.println("[HostCoreRuntimeTest] PASS (" + passed + " checks)");
         } finally {
             deleteRecursive(tmp);
@@ -523,16 +524,60 @@ public final class HostCoreRuntimeTest {
             checkEq(2048, rt.gbufferBridge().getShadowResolution(), "shadowRes updated to 2048");
             checkEq(34, rt.gbufferShadowFbo(), "gbufferShadowFbo updated to 34");
             checkEq(66, rt.gbufferBridge().getResolvedProgramId(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN), "terrain prog 66");
-            String hex = b.configs.get(NativeShaderBridge.CFG_SHADER_MSFU_HEX);
-            check(hex != null && hex.length() == NativeShaderBridge.MSFU_HEX_CHARS, "MSFU hex uploaded (1984 chars)");
+            check(!b.configs.containsKey(NativeShaderBridge.CFG_SHADER_MSFU_HEX),
+                "no MSFU upload while gbufferProjection is still identity");
             NativeShaderBridge nsb = rt.nativeShaderBridge();
             check(nsb != null, "nativeShaderBridge lazily created");
             checkEq(1L, nsb.stateApplyCount(), "state applied once");
             rt.onShaderFrameEnd();
 
-            // Steady frame: query runs, state does not re-apply.
+            // Populate real non-identity perspective projection and frame scalars -> MSFU uploads and uniforms sync.
+            float[] proj = new float[] {
+                1.0f, 0.0f, 0.0f, 0.0f,
+                0.0f, 1.732f, 0.0f, 0.0f,
+                0.0f, 0.0f, -1.001f, -1.0f,
+                0.0f, 0.0f, -0.1f, 0.0f
+            };
+            float[] mv = new float[] {
+                1.0f, 0.0f, 0.0f, 0.0f,
+                0.0f, 1.0f, 0.0f, 0.0f,
+                0.0f, 0.0f, 1.0f, 0.0f,
+                0.0f, -1.62f, 0.0f, 1.0f
+            };
+            rt.renderFrameSync().setProjection(proj);
+            rt.renderFrameSync().setModelView(mv);
+            rt.renderFrameSync().setCamera(10.5d, 64.0d, -20.25d, 45.0f, -10.0f);
+            rt.renderFrameSync().setDepthRange(0.05f, 768.0f);
+            rt.renderFrameSync().setRenderDistanceBlocks(192.0f);
+            rt.inputNormalizer().updateGlfwViewport(1280, 720, 1280, 720, 2);
+            rt.hostFrame().putLong(HostAbi.HF_WORLD_TIME_TICKS, 24000L * 3L + 6000L);
+            rt.hostFrame().putFloat(HostAbi.HF_RAIN_STRENGTH, 0.5f);
+            rt.hostFrame().putInt(HostAbi.HF_EYE_BLOCK_LIGHT, 128);
+            rt.hostFrame().putInt(HostAbi.HF_EYE_SKY_LIGHT, 240);
+            rt.hostFrame().putInt(HostAbi.HF_DIMENSION_ID, -1);
             rt.onFrameBegin(null);
             rt.onShaderFrameBegin(addr);
+            String hex = b.configs.get(NativeShaderBridge.CFG_SHADER_MSFU_HEX);
+            check(hex != null && hex.length() == NativeShaderBridge.MSFU_HEX_CHARS, "MSFU hex uploaded (1984 chars)");
+            ShaderGbufferBridge.ShaderFrameUniforms su = rt.gbufferBridge().getUniforms();
+            check(Math.abs(su.gbufferProjection[11] - (-1.0f)) < 1.0e-5f, "synced real gbufferProjection");
+            check(Math.abs(su.gbufferModelView[13] - (-1.62f)) < 1.0e-5f, "synced real gbufferModelView");
+            check(Math.abs(su.cameraPosition[0] - 10.5d) < 1.0e-6d && Math.abs(su.cameraPosition[2] - (-20.25d)) < 1.0e-6d,
+                "synced real cameraPosition");
+            checkEq(6000, su.worldTime, "synced worldTime");
+            checkEq(3, su.worldDay, "synced worldDay");
+            check(Math.abs(su.sunAngle - 0.25f) < 1.0e-5f, "synced noon sunAngle 0.25");
+            check(Math.abs(su.far - 192.0f) < 1.0e-4f, "synced far from HF_RENDER_DISTANCE");
+            check(Math.abs(su.rainStrength - 0.5f) < 1.0e-5f, "synced rainStrength");
+            checkEq(128, su.eyeBrightness[0], "synced eyeBrightness block");
+            checkEq(240, su.eyeBrightness[1], "synced eyeBrightness sky");
+            checkEq(-1, su.dimensionId, "synced dimensionId");
+            check(Math.abs(su.viewWidth - 1280.0f) < 1.0e-4f && Math.abs(su.viewHeight - 720.0f) < 1.0e-4f,
+                "synced viewport size");
+            float[] lmMat = new float[16];
+            rt.gbufferBridge().getTextureMatrix(1, lmMat);
+            check(Math.abs(lmMat[0] - (1.0f / 256.0f)) < 1.0e-6f && Math.abs(lmMat[12] - (1.0f / 32.0f)) < 1.0e-6f,
+                "textureMatrices[1] has vanilla lightmap matrix");
             checkEq(1L, nsb.stateApplyCount(), "steady frame skips redundant setGbufferShaderPrograms");
             rt.onShaderFrameEnd();
 
@@ -688,7 +733,7 @@ public final class HostCoreRuntimeTest {
         }
     }
 
-    private static final class StubGl implements GlCallbacks {
+    private static class StubGl implements GlCallbacks {
         int drawFbo;
         int readFbo;
         int prog;
@@ -2575,6 +2620,221 @@ public final class HostCoreRuntimeTest {
             suite.resetForTest();
             VesselPatchHooks.resetForTest();
             VesselConfigBridge.applyConfig("vessel.profile", "off");
+        }
+    }
+
+    private static byte[] buildClotWithSection(int sectionId, byte[] payload) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        out.write(new byte[HostCoreRuntime.CLOT_HEADER_AND_DIR_BYTES]);
+        pad64(out);
+        int offGran = out.size() >>> 6;
+        out.write(payload);
+        pad64(out);
+        byte[] img = out.toByteArray();
+        System.arraycopy("CLOTIMG1".getBytes(StandardCharsets.US_ASCII), 0, img, 0, 8);
+        Xxh64.putLe32(img, 8, 1);
+        Xxh64.putLe32(img, 12, 1);
+        HostCoreRuntime.putLe64(img, 16, img.length);
+        Xxh64.putLe32(img, 24, 0);
+        Xxh64.putLe32(img, 28, sectionId + 1);
+        int base = HostCoreRuntime.CLOT_HEADER_BYTES + sectionId * 16;
+        Xxh64.putLe32(img, base, offGran);
+        Xxh64.putLe32(img, base + 4, 1);
+        HostCoreRuntime.putLe64(img, base + 8, payload.length);
+        Blake3.Hasher h = new Blake3.Hasher();
+        h.update(img, 0, 32);
+        h.update(img, HostCoreRuntime.CLOT_HEADER_BYTES, img.length - HostCoreRuntime.CLOT_HEADER_BYTES);
+        System.arraycopy(h.digest(), 0, img, 32, 32);
+        return img;
+    }
+
+    private static byte[] buildCompactMrcpInvalidSecondRecipe(long firstIdHash, long itemHash) {
+        // 64 hdr + 2*56 rec + 8 slot + 16 atom + 16 out + 0 shaped + 4 okOff + 4 ikOff = 224 bytes
+        int total = 224;
+        byte[] buf = new byte[total];
+        ByteBuffer bb = ByteBuffer.wrap(buf).order(ByteOrder.LITTLE_ENDIAN);
+        bb.putInt(0, 0x3243524D);
+        bb.putInt(4, 2);
+        bb.putInt(8, 2); // rn = 2
+        bb.putInt(12, 1); // sln = 1
+        bb.putInt(16, 1); // an = 1
+        bb.putInt(20, 1); // on = 1
+        bb.putInt(24, 0); // shn = 0
+        bb.putInt(56, 64); // recipesOff
+        bb.putInt(60, total); // payloadOff
+        int r0 = 64;
+        bb.putLong(r0, firstIdHash);
+        bb.putLong(r0 + 8, Xxh64.hash("minecraft:crafting_shapeless"));
+        bb.putInt(r0 + 16, 0);
+        bb.putInt(r0 + 20, 0);
+        bb.putInt(r0 + 24, 0xFFFFFFFF);
+        buf[r0 + 48] = 1;
+        buf[r0 + 49] = 1;
+        buf[r0 + 50] = 1;
+        int r1 = 64 + 56;
+        bb.putLong(r1, Xxh64.hash("bad:second"));
+        bb.putLong(r1 + 8, Xxh64.hash("minecraft:crafting_shapeless"));
+        bb.putInt(r1 + 16, 99); // OOB inOff triggers IllegalArgumentException on 2nd recipe
+        bb.putInt(r1 + 20, 0);
+        bb.putInt(r1 + 24, 0xFFFFFFFF);
+        buf[r1 + 48] = 1;
+        buf[r1 + 49] = 1;
+        buf[r1 + 50] = 1;
+        int so = 64 + 112;
+        bb.putInt(so, 0);
+        bb.putShort(so + 4, (short) 1);
+        buf[so + 6] = 0;
+        int ao = so + 8;
+        bb.putLong(ao, itemHash);
+        buf[ao + 8] = 0;
+        bb.putInt(ao + 12, 3);
+        int oo = ao + 16;
+        bb.putLong(oo, itemHash);
+        bb.putInt(oo + 8, 1);
+        return buf;
+    }
+
+    private static void testV29VesselShaderUniformsRenderDistAndMrcpAtomic(Path tmp) throws Exception {
+        VesselSuite suite = VesselSuite.getInstance();
+        suite.resetForTest();
+        try {
+            // RenderFrameSync.HF_RENDER_DISTANCE flushed to hostFrame (valid + reset to 0).
+            MockBackend b = new MockBackend();
+            HostCoreRuntime rt = new HostCoreRuntime(b, tmp.resolve("v29-rd"), HostAbi.MC_1_21_1, true, false, false);
+            try {
+                rt.init(0x1234L);
+                rt.renderFrameSync().setRenderDistanceBlocks(192.0f);
+                rt.flushRenderToHostFrame();
+                check(Math.abs(rt.hostFrame().getFloat(HostAbi.HF_RENDER_DISTANCE) - 192.0f) < 1.0e-5f,
+                    "flushRenderToHostFrame writes HF_RENDER_DISTANCE=192");
+                check(Math.abs(rt.renderFrameSync().toImmutableSnapshot().renderDistanceBlocks - 192.0f) < 1.0e-5f,
+                    "RenderFrameSync snapshot matches 192");
+                rt.renderFrameSync().reset();
+                rt.flushRenderToHostFrame();
+                checkEq(0, Float.floatToRawIntBits(rt.hostFrame().getFloat(HostAbi.HF_RENDER_DISTANCE)),
+                    "flushRenderToHostFrame resets HF_RENDER_DISTANCE to +0.0f");
+
+                // VesselSuite helper forwarding (onFrameBegin, onChunkUnload, onSectionDirty).
+                final int[] counts = new int[3];
+                suite.registerSubsystem("v29-hcr", new VesselSuite.LifecycleListener() {
+                    @Override public void onFrameBegin(int d, double x, double y, double z, float yaw, float p, float f, float a, float n, float far, long idx) {
+                        counts[0]++;
+                    }
+                    @Override public void onChunkUnload(int d, int cx, int cz) {
+                        counts[1]++;
+                    }
+                    @Override public void onSectionDirty(int d, int sx, int sy, int sz) {
+                        counts[2]++;
+                    }
+                });
+                HostCoreRuntime.forwardVesselFrameBegin(0, 1, 2, 3, 0, 0, 70, 1.5f, 0.05f, 256, 1L, rt.diagnostics());
+                rt.onChunkUnload(0, 4, -5);
+                rt.onSectionDirty(0, 4, 2, -5);
+                checkEq(1, counts[0], "forwardVesselFrameBegin delivered to VesselSuite");
+                checkEq(1, counts[1], "onChunkUnload delivered to VesselSuite");
+                checkEq(1, counts[2], "onSectionDirty delivered to VesselSuite");
+
+                // rightExclusionX syncs from HF_OUT_RIGHT_EXCL_X (clamped >= 0) and resets to 0 on uninstallFromBridge.
+                rt.installIntoBridge();
+                rt.hostFrame().putInt(HostAbi.HF_OUT_RIGHT_EXCL_X, 940);
+                rt.syncClientOutputs(0);
+                checkEq(940, MarrowBridge.rightExclusionX, "syncClientOutputs forwards HF_OUT_RIGHT_EXCL_X");
+                rt.hostFrame().putInt(HostAbi.HF_OUT_RIGHT_EXCL_X, -25);
+                rt.syncClientOutputs(0);
+                checkEq(0, MarrowBridge.rightExclusionX, "syncClientOutputs clamps negative HF_OUT_RIGHT_EXCL_X to 0");
+                rt.hostFrame().putInt(HostAbi.HF_OUT_RIGHT_EXCL_X, 800);
+                rt.syncClientOutputs(0);
+                rt.uninstallFromBridge();
+                checkEq(0, MarrowBridge.rightExclusionX, "uninstallFromBridge resets rightExclusionX to 0");
+
+                // LazyGbufferGlCallbacks forwards extended GL ops and uniformMatrix3fv.
+                final boolean[] extHit = new boolean[4];
+                rt.setGbufferGlCallbacksForTest(new StubGl() {
+                    @Override public boolean hasExtendedGlOps() { extHit[0] = true; return true; }
+                    @Override public void uniformMatrix3fv(int loc, boolean t, float[] m) { extHit[1] = true; }
+                    @Override public void clear(int mask) { extHit[2] = true; }
+                    @Override public int getFramebufferAttachmentObjectType(int target, int att) { extHit[3] = true; return 0x1702; }
+                });
+                java.lang.reflect.Field fGl = HostCoreRuntime.class.getDeclaredField("gbufferGl");
+                fGl.setAccessible(true);
+                ShaderGbufferBridge.GlCallbacks lazy = (ShaderGbufferBridge.GlCallbacks) fGl.get(rt);
+                check(lazy.hasExtendedGlOps(), "LazyGbufferGlCallbacks forwards hasExtendedGlOps");
+                lazy.uniformMatrix3fv(1, false, new float[9]);
+                lazy.clear(0x4000);
+                checkEq(0x1702, lazy.getFramebufferAttachmentObjectType(0x8D40, 0x8CE0),
+                    "LazyGbufferGlCallbacks forwards getFramebufferAttachmentObjectType");
+                check(extHit[0] && extHit[1] && extHit[2] && extHit[3],
+                    "all extended LazyGbufferGlCallbacks methods reached delegate");
+            } finally {
+                rt.uninstallFromBridge();
+                rt.shutdown();
+            }
+
+            // Shared geometry and lightmap key helpers.
+            double[] box = new double[6];
+            check(HostCoreRuntime.writeInflatedEntityAabb(1.0d, 2.0d, 3.0d, 4.0d, 5.0d, 6.0d, box),
+                "writeInflatedEntityAabb accepts finite box");
+            check(box[0] == 0.5d && box[1] == 1.5d && box[2] == 2.5d
+                && box[3] == 4.5d && box[4] == 5.5d && box[5] == 6.5d, "AABB inflated by +0.5d");
+            check(!HostCoreRuntime.writeInflatedEntityAabb(Double.NaN, 0, 0, 1, 1, 1, box), "NaN AABB rejected");
+            check(!HostCoreRuntime.writeInflatedEntityAabb(5, 0, 0, 1, 1, 1, box), "inverted AABB rejected");
+            check(HostCoreRuntime.writeFallbackEntityAabb(10.0d, 64.0d, -3.0d, box), "fallback AABB succeeds");
+            check(box[0] == 8.0d && box[1] == 62.0d && box[2] == -5.0d
+                && box[3] == 12.0d && box[4] == 66.0d && box[5] == -1.0d, "fallback AABB is [x-2..x+2]");
+            int[] xyz = new int[3];
+            long packed = (((long) (-17) & 0x3FFFFFFL) << 38) | (((long) (-64) & 0xFFFL)) | (((long) 42 & 0x3FFFFFFL) << 12);
+            HostCoreRuntime.unpackBlockPosLong(packed, xyz);
+            checkEq(-17, xyz[0], "unpackBlockPosLong x");
+            checkEq(-64, xyz[1], "unpackBlockPosLong y");
+            checkEq(42, xyz[2], "unpackBlockPosLong z");
+
+            long[] k1 = new long[1];
+            long[] k2 = new long[1];
+            check(HostCoreRuntime.computeLightmapEnvKey(0, 6000L, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0, k1), "lm key valid");
+            check(HostCoreRuntime.computeLightmapEnvKey(0, 6000L, -0.0f, -0.0f, 1.0f, -0.0f, -0.0f, 0, k2), "lm -0.0f valid");
+            checkEq(k1[0], k2[0], "lm key canonicalizes -0.0f");
+            check(!HostCoreRuntime.computeLightmapEnvKey(0, 6000L, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1, k2),
+                "lm key fails open when skyFlash > 0");
+            check(!HostCoreRuntime.computeLightmapEnvKey(0, 6000L, Float.NaN, 0.0f, 1.0f, 0.0f, 0.0f, 0, k2),
+                "lm key fails open on NaN");
+
+            // isPopulatedProjectionMatrix rejects null, zero, identity, NaN; accepts perspective.
+            check(!HostCoreRuntime.isPopulatedProjectionMatrix(null), "null proj rejected");
+            check(!HostCoreRuntime.isPopulatedProjectionMatrix(new float[16]), "zero proj rejected");
+            float[] id = new float[16];
+            id[0] = 1.0f; id[5] = 1.0f; id[10] = 1.0f; id[15] = 1.0f;
+            check(!HostCoreRuntime.isPopulatedProjectionMatrix(id), "identity proj rejected");
+            id[11] = -1.0f;
+            check(HostCoreRuntime.isPopulatedProjectionMatrix(id), "perspective proj accepted");
+
+            // Atomic per-graph MRCP2 parse across multiple clots (rejected graph must not leak prefix or shift index).
+            long plank = Xxh64.hash("minecraft:oak_planks");
+            long badFirst = Xxh64.hash("bad:first_prefix");
+            long goodId = Xxh64.hash("good:only_recipe");
+            Path clotBad = tmp.resolve("v29-bad.clot");
+            Path clotGood = tmp.resolve("v29-good.clot");
+            Files.write(clotBad, buildClotWithSection(HostCoreRuntime.SECT_RECIPE_GRAPH,
+                buildCompactMrcpInvalidSecondRecipe(badFirst, plank)));
+            Files.write(clotGood, buildClotWithSection(HostCoreRuntime.SECT_RECIPE_GRAPH,
+                buildCompactMrcpSingleShapeless(goodId, plank)));
+            HostCoreRuntime rtMrcp = new HostCoreRuntime(new MockBackend(), tmp.resolve("v29-mrcp"), HostAbi.MC_1_21_1, true, false, true);
+            try {
+                checkEq(2, rtMrcp.mountClots(Arrays.asList(clotBad, clotGood)), "mounted bad + good MRCP2 clots");
+                check(rtMrcp.resolveMrcpJeiRecipe((int) badFirst, 0L, VanillaJeiTransferBridge.VanillaMenuLayout.CRAFTING) == null,
+                    "rejected MRCP2 graph did not leak its 1st valid recipe");
+                HostCoreRuntime.ResolvedJeiRecipe atZero = rtMrcp.resolveMrcpJeiRecipe(
+                    0, 0L, VanillaJeiTransferBridge.VanillaMenuLayout.CRAFTING);
+                check(atZero != null && atZero.slots.length == 1 && atZero.slots[0].countPerCraft == 2,
+                    "good MRCP2 recipe stays at compact index 0 (unshifted)");
+                check(rtMrcp.resolveMrcpJeiRecipe((int) goodId, 0L, VanillaJeiTransferBridge.VanillaMenuLayout.CRAFTING) != null,
+                    "good MRCP2 recipe resolves by hash");
+                check(countDiag(rtMrcp.diagnostics(), "JEI_MRCP_INVALID") >= 1,
+                    "JEI_MRCP_INVALID warning logged for rejected graph");
+            } finally {
+                rtMrcp.shutdown();
+            }
+        } finally {
+            suite.resetForTest();
         }
     }
 

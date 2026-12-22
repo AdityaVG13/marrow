@@ -158,6 +158,7 @@ public final class MinecraftAdapter26
     private static final MethodType MT_J_O = MethodType.methodType(long.class, Object.class);
     private static final MethodType MT_F_O = MethodType.methodType(float.class, Object.class);
     private static final MethodType MT_F_OF = MethodType.methodType(float.class, Object.class, float.class);
+    private static final MethodType MT_F_OOF = MethodType.methodType(float.class, Object.class, Object.class, float.class);
     private static final MethodType MT_F_OZ = MethodType.methodType(float.class, Object.class, boolean.class);
     private static final MethodType MT_D_O = MethodType.methodType(double.class, Object.class);
     private static final MethodType MT_Z_O = MethodType.methodType(boolean.class, Object.class);
@@ -460,9 +461,16 @@ public final class MinecraftAdapter26
     private final float[] invScratch = new float[16];
     private final long[] keyBitmapWords = new long[8];
     private int mouseButtonsMask;
+    private int prevSynthMouseButtons;
     private boolean prevSynthKeyE;
     private boolean prevSynthKeyEsc;
     private boolean prevSynthKeyF1;
+    private final Object vesselLock = new Object();
+    private VesselSuite.EntityAabbReader vesselEntityReader;
+    private VesselSuite.BlockEntityPosReader vesselBeReader;
+    private VesselSuite.LightmapKeyProvider vesselLightmapProvider;
+    private VesselChunkRenderDriver.TerrainGl vesselTerrainGl;
+    private boolean vesselRendererNamesRegistered;
     private boolean dispatchingSyntheticKey;
     private boolean clientInitDone;
     private long shaderEnvFrameSeq;
@@ -722,6 +730,7 @@ public final class MinecraftAdapter26
         if (active == this) {
             active = null;
         }
+        prevSynthMouseButtons = 0;
         prevSynthKeyE = false;
         prevSynthKeyEsc = false;
         prevSynthKeyF1 = false;
@@ -758,6 +767,7 @@ public final class MinecraftAdapter26
         runtime.setBlockDefIdResolver(null);
         runtime.portStore().setChangeListener(null);
         activeSoundVoices.clear();
+        detachVesselSuiteReaders();
     }
 
     /** Pre-binds client-side {@link MethodHandle}s strictly via {@link SymbolTable} against {@code loader}. */
@@ -1780,6 +1790,9 @@ public final class MinecraftAdapter26
             refreshLightmapFromMinecraft(mc);
         }
         ClassLoader initCl = mc != null ? mc.getClass().getClassLoader() : resolveGameClassLoader();
+        if (!runtime.isDedicatedServer()) {
+            attachVesselSuiteReaders(initCl, clientHandles, serverHandles);
+        }
         applyClientRenderLayersIfNeeded(initCl);
         publishVanillaRegistryCatalogIfNeeded(initCl);
         lastFrameNs = System.nanoTime();
@@ -1828,14 +1841,14 @@ public final class MinecraftAdapter26
         ClientHandles ch = clientHandles;
         Object vanillaScreen = (activeMc != null && ch != null && ch.mcScreen != null)
             ? ch.mcScreen.invokeExact(activeMc) : null;
-        runtime.hostFrame().putInt(
-            HostAbi.HF_MC_SCREEN_OPEN,
-            (vanillaScreen != null || isMarrowScreenOpen()) ? 1 : 0);
+        boolean screenOpen = vanillaScreen != null || isMarrowScreenOpen();
+        if (screenOpen) {
+            prevSynthMouseButtons = 0;
+        }
+        runtime.hostFrame().putInt(HostAbi.HF_MC_SCREEN_OPEN, screenOpen ? 1 : 0);
         int out = runtime.onFrameBegin(mc);
         OffHeapRegion frame = runtime.hostFrame();
-        if (VesselPatchHooks.ENABLED) {
-            forwardVesselBeginFrame(frame);
-        }
+        forwardVesselBeginFrame(frame);
         runtime.onShaderFrameBegin(frame != null ? frame.address() : 0L);
         try {
             applyClientControlOutputs(mc, out);
@@ -1870,6 +1883,7 @@ public final class MinecraftAdapter26
         int out = pending | runtime.onClientTick(mc, HostAbi.MC_26_1_2) | consumeFrameOut();
         applyClientControlOutputs(mc, out);
         if ((out & HostAbi.OUT_MOVEMENT_OVERRIDE) == 0) {
+            prevSynthMouseButtons = 0;
             prevSynthKeyE = false;
             prevSynthKeyEsc = false;
             prevSynthKeyF1 = false;
@@ -1939,6 +1953,7 @@ public final class MinecraftAdapter26
 
     private void handleShutdown(Object mc) {
         quitRequested = true;
+        prevSynthMouseButtons = 0;
         prevSynthKeyE = false;
         prevSynthKeyEsc = false;
         prevSynthKeyF1 = false;
@@ -1955,11 +1970,13 @@ public final class MinecraftAdapter26
         clearPendingDrops();
         this.lastHideGui = -1;
         renderThread = null;
+        detachVesselSuiteReaders();
         runtime.shutdown();
     }
 
     /** Releases any managed shadow framebuffer target and notifies Vessel on world unload. */
     public void onWorldUnload() {
+        prevSynthMouseButtons = 0;
         requestDestroyShadowResources(false);
         jeiMenuRevisions.clear();
         OffHeapRegion frame = runtime.hostFrame();
@@ -1974,14 +1991,314 @@ public final class MinecraftAdapter26
             : (16.0f / 9.0f);
         int dim = frame != null ? frame.getInt(HostAbi.HF_DIMENSION_ID) : 0;
         long frameIdx = frame != null ? frame.getLong(HostAbi.HF_FRAME_INDEX) : runtime.frameCount();
-        VesselPatchHooks.beginFrame(
+        HostCoreRuntime.forwardVesselFrameBegin(
             dim,
             rfs.getCamX(), rfs.getCamY(), rfs.getCamZ(),
             rfs.getYaw(), rfs.getPitch(),
             rfs.getEffectiveFovDeg(),
             aspect,
             rfs.getDepthNear(), rfs.getDepthFar(),
-            frameIdx);
+            frameIdx,
+            diag);
+    }
+
+    private void attachVesselSuiteReaders(ClassLoader cl, final ClientHandles ch, final ServerHandles sh) {
+        VesselSuite suite = VesselSuite.getInstance();
+        SymbolTable sym = runtime.symbolTable();
+        synchronized (vesselLock) {
+            VesselSuite.EntityAabbReader nextEntity = ch != null ? buildVesselEntityReader(ch) : null;
+            if (suite != null && (suite.entityAabbReader() == null || suite.entityAabbReader() == vesselEntityReader)) {
+                suite.setEntityAabbReader(nextEntity);
+                vesselEntityReader = nextEntity;
+            }
+            VesselSuite.BlockEntityPosReader nextBe = ch != null ? buildVesselBeReader(ch) : null;
+            if (suite != null && (suite.blockEntityPosReader() == null || suite.blockEntityPosReader() == vesselBeReader)) {
+                suite.setBlockEntityPosReader(nextBe);
+                vesselBeReader = nextBe;
+            }
+            VesselSuite.LightmapKeyProvider nextLm = ch != null ? buildVesselLightmapProvider(ch, sh) : null;
+            if (suite != null && (suite.lightmapKeyProvider() == null || suite.lightmapKeyProvider() == vesselLightmapProvider)) {
+                suite.setLightmapKeyProvider(nextLm);
+                vesselLightmapProvider = nextLm;
+            }
+            if (suite != null) {
+                vesselTerrainGl = HostCoreRuntime.attachVesselTerrainGl(
+                    HostAbi.MC_26_1_2, cl, suite, vesselTerrainGl, diag);
+            }
+            if (HostCoreRuntime.registerVesselRendererMemberNames(
+                sym,
+                "net/minecraft/world/entity/Entity", "getType", "()Lnet/minecraft/world/entity/EntityType;",
+                "net/minecraft/world/level/block/entity/BlockEntity", "getType",
+                "()Lnet/minecraft/world/level/block/entity/BlockEntityType;",
+                "net/minecraft/client/renderer/entity/EntityRenderDispatcher", "renderers",
+                "net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher", "renderers",
+                "net/minecraft/world/entity/player/Player",
+                "net/minecraft/client/entity/ClientMannequin"
+            )) {
+                vesselRendererNamesRegistered = true;
+            }
+        }
+    }
+
+    private void detachVesselSuiteReaders() {
+        VesselSuite suite = VesselSuite.getInstance();
+        synchronized (vesselLock) {
+            if (suite != null) {
+                if (vesselEntityReader != null && suite.entityAabbReader() == vesselEntityReader) {
+                    suite.setEntityAabbReader(null);
+                }
+                if (vesselBeReader != null && suite.blockEntityPosReader() == vesselBeReader) {
+                    suite.setBlockEntityPosReader(null);
+                }
+                if (vesselLightmapProvider != null && suite.lightmapKeyProvider() == vesselLightmapProvider) {
+                    suite.setLightmapKeyProvider(null);
+                }
+                if (vesselTerrainGl != null && suite.terrainGl() == vesselTerrainGl) {
+                    suite.setTerrainGl(null);
+                }
+            }
+            vesselEntityReader = null;
+            vesselBeReader = null;
+            vesselLightmapProvider = null;
+            vesselTerrainGl = null;
+            if (vesselRendererNamesRegistered) {
+                vesselRendererNamesRegistered = false;
+                HostCoreRuntime.resetVesselRendererMemberNames();
+            }
+        }
+    }
+
+    private VesselSuite.EntityAabbReader buildVesselEntityReader(final ClientHandles ch) {
+        final MethodHandle getCullBb = ch.entityGetBoundingBoxForCulling;
+        final MethodHandle getBb = ch.entityGetBoundingBox;
+        final MethodHandle minX = ch.aabbMinX;
+        final MethodHandle minY = ch.aabbMinY;
+        final MethodHandle minZ = ch.aabbMinZ;
+        final MethodHandle maxX = ch.aabbMaxX;
+        final MethodHandle maxY = ch.aabbMaxY;
+        final MethodHandle maxZ = ch.aabbMaxZ;
+        if ((getCullBb == null && getBb == null)
+            || minX == null || minY == null || minZ == null
+            || maxX == null || maxY == null || maxZ == null) {
+            return null;
+        }
+        final Class<?> clsEntity = ch.clsEntity;
+        final MethodHandle noCulling = ch.entityNoCulling;
+        final MethodHandle getErd = ch.mcGetEntityRenderDispatcher;
+        final MethodHandle erdGetRenderer = ch.erdGetRenderer;
+        final MethodHandle erAffectedByCulling = ch.erAffectedByCulling;
+        final MethodHandle posX = ch.entityGetX;
+        final MethodHandle posY = ch.entityGetY;
+        final MethodHandle posZ = ch.entityGetZ;
+        return new VesselSuite.EntityAabbReader() {
+            @Override
+            public boolean readEntityAabb(Object entity, double[] outMinMax6) {
+                if (entity == null || outMinMax6 == null || outMinMax6.length < 6
+                    || (clsEntity != null && !clsEntity.isInstance(entity))) {
+                    return false;
+                }
+                try {
+                    if (noCulling != null && (boolean) noCulling.invokeExact(entity)) {
+                        return false;
+                    }
+                    if (erAffectedByCulling != null && getErd != null && erdGetRenderer != null) {
+                        Object mc = minecraftInstance;
+                        if (mc != null) {
+                            Object erd = getErd.invokeExact(mc);
+                            Object renderer = erd != null ? erdGetRenderer.invokeExact(erd, entity) : null;
+                            if (renderer != null && !(boolean) erAffectedByCulling.invokeExact(renderer, entity)) {
+                                return false;
+                            }
+                        }
+                    }
+                    Object bb = getCullBb != null ? getCullBb.invokeExact(entity) : null;
+                    if (bb == null && getBb != null) {
+                        bb = getBb.invokeExact(entity);
+                    }
+                    if (bb != null && HostCoreRuntime.writeInflatedEntityAabb(
+                        (double) minX.invokeExact(bb),
+                        (double) minY.invokeExact(bb),
+                        (double) minZ.invokeExact(bb),
+                        (double) maxX.invokeExact(bb),
+                        (double) maxY.invokeExact(bb),
+                        (double) maxZ.invokeExact(bb),
+                        outMinMax6
+                    )) {
+                        return true;
+                    }
+                    if (posX != null && posY != null && posZ != null) {
+                        return HostCoreRuntime.writeFallbackEntityAabb(
+                            (double) posX.invokeExact(entity),
+                            (double) posY.invokeExact(entity),
+                            (double) posZ.invokeExact(entity),
+                            outMinMax6
+                        );
+                    }
+                    return false;
+                } catch (Throwable t) {
+                    reportHookError("vessel.entityAabb", t);
+                    return false;
+                }
+            }
+
+            @Override
+            public int readCullFlags(Object entity) {
+                if (entity == null || (clsEntity != null && !clsEntity.isInstance(entity))) {
+                    return VesselPatchHooks.CULL_FLAG_NONE;
+                }
+                try {
+                    if (noCulling != null && (boolean) noCulling.invokeExact(entity)) {
+                        return VesselPatchHooks.CULL_FLAG_ALWAYS_VISIBLE;
+                    }
+                    if (erAffectedByCulling != null && getErd != null && erdGetRenderer != null) {
+                        Object mc = minecraftInstance;
+                        if (mc != null) {
+                            Object erd = getErd.invokeExact(mc);
+                            Object renderer = erd != null ? erdGetRenderer.invokeExact(erd, entity) : null;
+                            if (renderer != null && !(boolean) erAffectedByCulling.invokeExact(renderer, entity)) {
+                                return VesselPatchHooks.CULL_FLAG_ALWAYS_VISIBLE;
+                            }
+                        }
+                    }
+                } catch (Throwable t) {
+                    reportHookError("vessel.entityCullFlags", t);
+                }
+                return VesselPatchHooks.CULL_FLAG_NONE;
+            }
+        };
+    }
+
+    private VesselSuite.BlockEntityPosReader buildVesselBeReader(final ClientHandles ch) {
+        final MethodHandle getPos = ch.beGetBlockPos;
+        final MethodHandle asLong = ch.blockPosAsLong;
+        if (getPos == null || asLong == null) {
+            return null;
+        }
+        final Class<?> clsBe = ch.clsBlockEntity;
+        return new VesselSuite.BlockEntityPosReader() {
+            @Override
+            public boolean readBlockEntityPos(Object blockEntity, int[] outXyz3) {
+                if (blockEntity == null || outXyz3 == null || outXyz3.length < 3
+                    || (clsBe != null && !clsBe.isInstance(blockEntity))) {
+                    return false;
+                }
+                try {
+                    Object pos = getPos.invokeExact(blockEntity);
+                    if (pos == null) {
+                        return false;
+                    }
+                    long packed = (long) asLong.invokeExact(pos);
+                    HostCoreRuntime.unpackBlockPosLong(packed, outXyz3);
+                    return true;
+                } catch (Throwable t) {
+                    reportHookError("vessel.bePos", t);
+                    return false;
+                }
+            }
+        };
+    }
+
+    private VesselSuite.LightmapKeyProvider buildVesselLightmapProvider(final ClientHandles ch, final ServerHandles shInit) {
+        final MethodHandle getLevel = ch.mcLevel;
+        final MethodHandle getPlayer = ch.mcPlayer;
+        final MethodHandle getOptions = ch.mcOptions;
+        final MethodHandle getGammaOpt = ch.optGamma;
+        final MethodHandle getOptVal = ch.optInstanceGet;
+        final MethodHandle getNvHolder = ch.mobEffectsNightVision;
+        final MethodHandle getDarkHolder = ch.mobEffectsDarkness;
+        final MethodHandle hasEffect = ch.livingHasEffect;
+        final MethodHandle getEffect = ch.livingGetEffect;
+        final MethodHandle getEffectDur = ch.effectGetDuration;
+        final MethodHandle getNvScale = ch.grGetNightVisionScale;
+        final MethodHandle getBlendFactor = ch.effectGetBlendFactor;
+        final MethodHandle getSkyFlash = ch.clientLevelSkyFlashTime;
+        final MethodHandle fallbackDayTime = ch.levelGetDayTime;
+        final boolean clientReady = getLevel != null && getPlayer != null && getOptions != null
+            && getGammaOpt != null && getOptVal != null
+            && getNvHolder != null && getDarkHolder != null && hasEffect != null && getSkyFlash != null;
+        return new VesselSuite.LightmapKeyProvider() {
+            @Override
+            public boolean readLightmapEnvKey(float partialTick, long[] outEnvKey1) {
+                if (!clientReady || !Float.isFinite(partialTick) || outEnvKey1 == null || outEnvKey1.length < 1) {
+                    return false;
+                }
+                Object mc = minecraftInstance;
+                ServerHandles sh = serverHandles != null ? serverHandles : shInit;
+                if (mc == null || sh == null || sh.levelDimension == null
+                    || sh.levelGetRainLevel == null || sh.levelGetThunderLevel == null) {
+                    return false;
+                }
+                MethodHandle getTime = sh.levelGetDefaultClockTime != null ? sh.levelGetDefaultClockTime : fallbackDayTime;
+                if (getTime == null) {
+                    return false;
+                }
+                try {
+                    Object lvl = getLevel.invokeExact(mc);
+                    Object player = getPlayer.invokeExact(mc);
+                    Object opts = getOptions.invokeExact(mc);
+                    if (lvl == null || player == null || opts == null) {
+                        return false;
+                    }
+                    int skyFlash = (int) getSkyFlash.invokeExact(lvl);
+                    if (skyFlash > 0) {
+                        return false;
+                    }
+                    Object dimKey = sh.levelDimension.invokeExact(lvl);
+                    if (dimKey == null) {
+                        return false;
+                    }
+                    int dim = resolveDimensionId(sh, lvl);
+                    long worldTime = (long) getTime.invokeExact(lvl);
+                    float pt = Math.max(0.0f, Math.min(1.0f, partialTick));
+                    float rain = (float) sh.levelGetRainLevel.invokeExact(lvl, pt);
+                    float thunder = (float) sh.levelGetThunderLevel.invokeExact(lvl, pt);
+                    Object gammaInst = getGammaOpt.invokeExact(opts);
+                    Object gammaObj = gammaInst != null ? getOptVal.invokeExact(gammaInst) : null;
+                    if (!(gammaObj instanceof Number)) {
+                        return false;
+                    }
+                    float gamma = ((Number) gammaObj).floatValue();
+                    Object nvHolder = getNvHolder.invokeExact();
+                    Object darkHolder = getDarkHolder.invokeExact();
+                    if (nvHolder == null || darkHolder == null) {
+                        return false;
+                    }
+                    float nightVision = 0.0f;
+                    if ((boolean) hasEffect.invokeExact(player, nvHolder)) {
+                        nightVision = 1.0f;
+                        if (getNvScale != null) {
+                            float s = (float) getNvScale.invokeExact(player, pt);
+                            if (Float.isFinite(s)) {
+                                nightVision = Math.max(0.0f, Math.min(1.0f, s));
+                            }
+                        } else if (getEffect != null && getEffectDur != null) {
+                            Object eff = getEffect.invokeExact(player, nvHolder);
+                            if (eff != null) {
+                                nightVision = nightVisionFromDuration((int) getEffectDur.invokeExact(eff), pt);
+                            }
+                        }
+                    }
+                    float darkness = 0.0f;
+                    if ((boolean) hasEffect.invokeExact(player, darkHolder)) {
+                        darkness = 1.0f;
+                        if (getEffect != null && getBlendFactor != null) {
+                            Object eff = getEffect.invokeExact(player, darkHolder);
+                            if (eff != null) {
+                                float bf = (float) getBlendFactor.invokeExact(eff, player, pt);
+                                if (Float.isFinite(bf)) {
+                                    darkness = Math.max(0.0f, Math.min(1.0f, bf));
+                                }
+                            }
+                        }
+                    }
+                    return HostCoreRuntime.computeLightmapEnvKey(
+                        dim, worldTime, rain, thunder, gamma, nightVision, darkness, skyFlash, outEnvKey1);
+                } catch (Throwable t) {
+                    reportHookError("vessel.lightmapKey", t);
+                    return false;
+                }
+            }
+        };
     }
 
     private void syncHideGui(ClientHandles ch, Object mc) throws Throwable {
@@ -2090,6 +2407,10 @@ public final class MinecraftAdapter26
     private boolean handleTerrainDraw(Object sections, Object group, Object sampler) throws Throwable {
         if (inShadowPass) {
             return false;
+        }
+        if (runtime.shaderGbufferBridge().isEnabled()) {
+            runtime.flushRenderToHostFrame();
+            runtime.syncShaderUniforms();
         }
         maybeRunShadowPass(sections, sampler);
         ClientHandles ch = ensureClientHandles(sections != null ? sections : group);
@@ -2358,6 +2679,10 @@ public final class MinecraftAdapter26
         }
         if (crs != null) {
             extractCameraRenderState(ch, crs, null);
+            if (runtime.shaderGbufferBridge().isEnabled()) {
+                runtime.flushRenderToHostFrame();
+                runtime.syncShaderUniforms();
+            }
             applyCameraOverrideToRenderState(ch, crs);
         }
     }
@@ -2613,7 +2938,9 @@ public final class MinecraftAdapter26
             updateEyeInWaterFromCamera(ch, camera);
         }
         if (renderDistanceChunks > 0) {
-            runtime.hostFrame().putFloat(HostAbi.HF_RENDER_DISTANCE, (float) renderDistanceChunks * 16.0f);
+            float rdBlocks = (float) renderDistanceChunks * 16.0f;
+            runtime.renderFrameSync().setRenderDistanceBlocks(rdBlocks);
+            runtime.hostFrame().putFloat(HostAbi.HF_RENDER_DISTANCE, rdBlocks);
             if (runtime.renderFrameSync().getDepthFar() <= RenderFrameSync.DEFAULT_DEPTH_NEAR) {
                 float computed = RenderFrameSync.computeDepthFarFromRenderDistance(renderDistanceChunks);
                 runtime.renderFrameSync().setDepthRange(RenderFrameSync.DEFAULT_DEPTH_NEAR, computed);
@@ -2773,9 +3100,7 @@ public final class MinecraftAdapter26
         if (eventKind == HostAbi.EV_CHUNK_LOAD) {
             ingestChunk(sh, serverLevel, chunk, dim, cx, cz);
         } else if (eventKind == HostAbi.EV_CHUNK_UNLOAD) {
-            if (VesselPatchHooks.ENABLED) {
-                VesselPatchHooks.onChunkUnload(dim, cx, cz);
-            }
+            runtime.onChunkUnload(dim, cx, cz);
             emitUnloadColumn(dim, cx, cz);
         }
         if (isClientSideLevel(sh, serverLevel)) {
@@ -3083,7 +3408,7 @@ public final class MinecraftAdapter26
         }
         OffHeapRegion frame = runtime.hostFrame();
         long localPid = frame != null ? frame.getLong(HostAbi.HF_LOCAL_PLAYER_ENTITY) : 0L;
-        return playerEntityId == 0L || localPid == 0L || playerEntityId == localPid;
+        return playerEntityId == 0L || (localPid != 0L && playerEntityId == localPid);
     }
 
     private JeiDefaultHandles26 ensureJeiDefaultHandles26(ClassLoader cl) {
@@ -5231,6 +5556,7 @@ public final class MinecraftAdapter26
         if (open) {
             marrowScreenOpen = true;
             marrowScreenId = screenId;
+            prevSynthMouseButtons = 0;
             releaseHeldGameKeys();
             setCursorGrab(false);
         } else {
@@ -5356,6 +5682,7 @@ public final class MinecraftAdapter26
         int mf = moveOvr ? runtime.hostFrame().getInt(HostAbi.HF_OUT_MOVE_FLAGS) : 0;
         if (moveOvr) {
             dispatchSyntheticKeys(inst);
+            dispatchSyntheticMouseButtons(inst);
         }
         if ((outFlags & HostAbi.OUT_SET_ANGLES) != 0 || (mf & MOVE_SET_ANGLES) != 0) {
             OffHeapRegion frame = runtime.hostFrame();
@@ -5379,6 +5706,41 @@ public final class MinecraftAdapter26
             } catch (Throwable t) {
                 reportHookError("mc.stop", t);
             }
+        }
+    }
+
+    private void dispatchSyntheticMouseButtons(Object mc) {
+        if (mc == null || marrowScreenOpen) {
+            prevSynthMouseButtons = 0;
+            return;
+        }
+        OffHeapRegion frame = runtime.hostFrame();
+        int rawMb = (frame.getInt(HostAbi.HF_MOUSE_BUTTONS) & ~mouseButtonsMask) & 0x3;
+        ClientHandles ch = ensureClientHandles(mc);
+        if (ch == null) {
+            prevSynthMouseButtons = 0;
+            return;
+        }
+        try {
+            Object screen = ch.mcScreen != null ? ch.mcScreen.invokeExact(mc) : null;
+            Object player = ch.mcPlayer != null ? ch.mcPlayer.invokeExact(mc) : null;
+            if (screen != null || player == null) {
+                prevSynthMouseButtons = 0;
+                return;
+            }
+            int rising = rawMb & ~prevSynthMouseButtons;
+            prevSynthMouseButtons = rawMb;
+            if ((rising & 1) != 0 && ch.mcStartAttack != null) {
+                boolean ignored = (boolean) ch.mcStartAttack.invokeExact(mc);
+                if (ignored) {
+                    // Attack consumed by Minecraft.
+                }
+            }
+            if ((rising & 2) != 0 && ch.mcStartUseItem != null) {
+                ch.mcStartUseItem.invokeExact(mc);
+            }
+        } catch (Throwable t) {
+            reportHookError("mouse.synthButtons", t);
         }
     }
 
@@ -5904,6 +6266,17 @@ public final class MinecraftAdapter26
                 frame.putInt(HostAbi.HF_MAIN_FBO_ID, fboId);
                 frame.putInt(HostAbi.HF_MAIN_COLOR_TEX, colId);
                 frame.putInt(HostAbi.HF_MAIN_DEPTH_TEX, depId);
+            }
+        }
+        if (ch.mcOptions != null && ch.optEffectiveRenderDistance != null) {
+            Object opts = ch.mcOptions.invokeExact(mc);
+            if (opts != null) {
+                int chunks = (int) ch.optEffectiveRenderDistance.invokeExact(opts);
+                if (chunks > 0) {
+                    float rdBlocks = (float) chunks * 16.0f;
+                    runtime.renderFrameSync().setRenderDistanceBlocks(rdBlocks);
+                    frame.putFloat(HostAbi.HF_RENDER_DISTANCE, rdBlocks);
+                }
             }
         }
         Object screen = ch.mcScreen != null ? ch.mcScreen.invokeExact(mc) : null;
@@ -7002,6 +7375,11 @@ public final class MinecraftAdapter26
         } else {
             runtime.dispatchIfActive(1L << (hookBitIdx & 63));
         }
+    }
+
+    @Override
+    public void onCommandExec(Object source, String cmd, int tag) {
+        runtime.dispatchIfActive(HostAbi.HOOK_COMMAND_EXEC);
     }
 
     @Override
@@ -8178,7 +8556,7 @@ public final class MinecraftAdapter26
                 ? resolveDimensionId(sh, level)
                 : runtime.hostFrame().getInt(HostAbi.HF_DIMENSION_ID);
             if (notifyVessel) {
-                VesselPatchHooks.onSectionDirty(dim, sx, sy, sz);
+                runtime.onSectionDirty(dim, sx, sy, sz);
                 vesselNotified = true;
             }
             if (sh == null || sh.chunkGetSections == null) {
@@ -8217,7 +8595,7 @@ public final class MinecraftAdapter26
         } finally {
             if (notifyVessel && !vesselNotified) {
                 OffHeapRegion frame = runtime.hostFrame();
-                VesselPatchHooks.onSectionDirty(frame != null ? frame.getInt(HostAbi.HF_DIMENSION_ID) : 0, sx, sy, sz);
+                runtime.onSectionDirty(frame != null ? frame.getInt(HostAbi.HF_DIMENSION_ID) : 0, sx, sy, sz);
             }
         }
     }
@@ -8952,6 +9330,87 @@ public final class MinecraftAdapter26
         }
     }
 
+    private static MethodHandle bindMethodPriv(
+        SymbolTable sym,
+        ClassLoader loader,
+        MethodHandles.Lookup lookup,
+        HostDiagRing diag,
+        String owner,
+        String name,
+        String desc,
+        boolean isStatic,
+        MethodType adapted
+    ) {
+        MethodHandle mh = bindMethod(sym, loader, lookup, diag, owner, name, desc, isStatic, adapted, false);
+        if (mh != null) {
+            return mh;
+        }
+        String obfOwner = sym.findClass(owner);
+        SymbolTable.Entry entry = sym.findMethod(owner, name, desc);
+        if (obfOwner == null || entry == null) {
+            return null;
+        }
+        String obfDesc = (entry.desc() != null && !entry.desc().isEmpty()) ? entry.desc() : desc;
+        try {
+            Class<?> cls = Class.forName(obfOwner.replace('/', '.'), false, loader);
+            MethodType mt = MethodType.fromMethodDescriptorString(obfDesc, loader);
+            Class<?>[] params = mt.parameterArray();
+            for (Class<?> c = cls; c != null; c = c.getSuperclass()) {
+                try {
+                    Method m = c.getDeclaredMethod(entry.name(), params);
+                    if (Modifier.isStatic(m.getModifiers()) == isStatic) {
+                        m.setAccessible(true);
+                        return CALLER_LOOKUP.unreflect(m).asType(adapted);
+                    }
+                } catch (NoSuchMethodException ignored) {
+                    // Continue scanning superclass chain.
+                }
+            }
+        } catch (ReflectiveOperationException | IllegalArgumentException | TypeNotPresentException
+            | LinkageError | SecurityException e) {
+            diag.info("AD26_BIND_MISS", "Optional reflective method " + owner + "." + name + desc + ": " + e.getMessage());
+        }
+        return null;
+    }
+
+    private static MethodHandle bindGetterPriv(
+        SymbolTable sym,
+        ClassLoader loader,
+        MethodHandles.Lookup lookup,
+        HostDiagRing diag,
+        String owner,
+        String name,
+        boolean isStatic,
+        MethodType adapted
+    ) {
+        MethodHandle mh = bindGetter(sym, loader, lookup, diag, owner, name, isStatic, adapted, false);
+        if (mh != null) {
+            return mh;
+        }
+        String obfOwner = sym.findClass(owner);
+        SymbolTable.Entry entry = sym.findField(owner, name);
+        if (obfOwner == null || entry == null) {
+            return null;
+        }
+        try {
+            Class<?> cls = Class.forName(obfOwner.replace('/', '.'), false, loader);
+            for (Class<?> c = cls; c != null; c = c.getSuperclass()) {
+                try {
+                    Field f = c.getDeclaredField(entry.name());
+                    if (Modifier.isStatic(f.getModifiers()) == isStatic) {
+                        f.setAccessible(true);
+                        return CALLER_LOOKUP.unreflectGetter(f).asType(adapted);
+                    }
+                } catch (NoSuchFieldException ignored) {
+                    // Continue scanning superclass chain.
+                }
+            }
+        } catch (ReflectiveOperationException | IllegalArgumentException | LinkageError | SecurityException e) {
+            diag.info("AD26_BIND_MISS", "Optional reflective field getter " + owner + "." + name + ": " + e.getMessage());
+        }
+        return null;
+    }
+
     private static MethodHandle bindGetter(
         SymbolTable sym,
         ClassLoader loader,
@@ -9039,6 +9498,9 @@ public final class MinecraftAdapter26
         final MethodHandle mcOverlay;
         final MethodHandle mcGetOverlay;
         final MethodHandle mcStop;
+        final MethodHandle mcStartAttack;
+        final MethodHandle mcStartUseItem;
+        final MethodHandle mcGetEntityRenderDispatcher;
         final MethodHandle mcGetSingleplayer;
         final MethodHandle mcGetConnection;
         final MethodHandle connSendCommand;
@@ -9138,6 +9600,11 @@ public final class MinecraftAdapter26
         final MethodHandle mouseRelease;
         final MethodHandle mouseSetIgnoreFirstMove;
         final MethodHandle optHideGui;
+        final MethodHandle optGamma;
+        final MethodHandle optInstanceGet;
+        final MethodHandle optEffectiveRenderDistance;
+        final MethodHandle clientLevelSkyFlashTime;
+        final MethodHandle levelGetDayTime;
         final MethodHandle[] movementKeyGetters = new MethodHandle[MOVEMENT_KEY_FIELDS.length];
         final MethodHandle keyMappingSetDown;
 
@@ -9149,10 +9616,30 @@ public final class MinecraftAdapter26
         final MethodHandle entitySetXRot;
         final MethodHandle entitySetYHeadRot;
         final MethodHandle livingGetHealth;
+        final Class<?> clsEntity;
+        final Class<?> clsBlockEntity;
+        final MethodHandle entityNoCulling;
+        final MethodHandle entityGetBoundingBox;
+        final MethodHandle entityGetBoundingBoxForCulling;
+        final MethodHandle entityGetX;
+        final MethodHandle entityGetY;
+        final MethodHandle entityGetZ;
+        final MethodHandle aabbMinX;
+        final MethodHandle aabbMinY;
+        final MethodHandle aabbMinZ;
+        final MethodHandle aabbMaxX;
+        final MethodHandle aabbMaxY;
+        final MethodHandle aabbMaxZ;
+        final MethodHandle erdGetRenderer;
+        final MethodHandle erAffectedByCulling;
+        final MethodHandle beGetBlockPos;
+        final MethodHandle blockPosAsLong;
         final MethodHandle mobEffectsNightVision;
+        final MethodHandle mobEffectsDarkness;
         final MethodHandle livingHasEffect;
         final MethodHandle livingGetEffect;
         final MethodHandle effectGetDuration;
+        final MethodHandle effectGetBlendFactor;
         final MethodHandle grGetNightVisionScale;
         final MethodHandle playerGetFoodData;
         final MethodHandle foodGetFoodLevel;
@@ -9181,10 +9668,17 @@ public final class MinecraftAdapter26
             mcLevel = bindGetter(sym, cl, pub, diag, mc, "level", false, MT_O_O, false);
             mcPlayer = bindGetter(sym, cl, pub, diag, mc, "player", false, MT_O_O, false);
             mcScreen = bindGetter(sym, cl, pub, diag, mc, "screen", false, MT_O_O, false);
-            mcOverlay = bindGetter(sym, cl, privateLookupFor(sym, cl, mc, diag), diag, mc, "overlay", false, MT_O_O, false);
+            MethodHandles.Lookup mcPriv = privateLookupFor(sym, cl, mc, diag);
+            mcOverlay = bindGetter(sym, cl, mcPriv, diag, mc, "overlay", false, MT_O_O, false);
             mcGetOverlay = bindMethod(sym, cl, pub, diag, mc, "getOverlay",
                 "()Lnet/minecraft/client/gui/screens/Overlay;", false, MT_O_O, false);
             mcStop = bindMethod(sym, cl, pub, diag, mc, "stop", "()V", false, MT_V_O, false);
+            mcStartAttack = bindMethodPriv(sym, cl, mcPriv, diag, mc, "startAttack", "()Z", false, MT_Z_O);
+            mcStartUseItem = bindMethodPriv(sym, cl, mcPriv, diag, mc, "startUseItem", "()V", false, MT_V_O);
+            String erdCls = "net/minecraft/client/renderer/entity/EntityRenderDispatcher";
+            mcGetEntityRenderDispatcher = sym.findMethodExact(mc, "getEntityRenderDispatcher", "()L" + erdCls + ";") != null
+                ? bindMethodPriv(sym, cl, mcPriv, diag, mc, "getEntityRenderDispatcher", "()L" + erdCls + ";", false, MT_O_O)
+                : null;
             mcGetSingleplayer = bindMethod(sym, cl, pub, diag, mc, "getSingleplayerServer",
                 "()Lnet/minecraft/client/server/IntegratedServer;", false, MT_O_O, false);
             String cpl = "net/minecraft/client/multiplayer/ClientPacketListener";
@@ -9378,6 +9872,21 @@ public final class MinecraftAdapter26
             String opts = "net/minecraft/client/Options";
             MethodHandles.Lookup optsLookup = privateLookupFor(sym, cl, opts, diag);
             optHideGui = bindGetter(sym, cl, optsLookup, diag, opts, "hideGui", false, MT_Z_O, false);
+            String optInstCls = "net/minecraft/client/OptionInstance";
+            MethodHandle ogm = bindMethodPriv(sym, cl, optsLookup, diag, opts, "gamma",
+                "()L" + optInstCls + ";", false, MT_O_O);
+            optGamma = ogm != null ? ogm : bindGetterPriv(sym, cl, optsLookup, diag, opts, "gamma", false, MT_O_O);
+            optInstanceGet = bindMethodPriv(sym, cl, privateLookupFor(sym, cl, optInstCls, diag), diag,
+                optInstCls, "get", "()Ljava/lang/Object;", false, MT_O_O);
+            optEffectiveRenderDistance = bindMethodPriv(sym, cl, optsLookup, diag, opts,
+                "getEffectiveRenderDistance", "()I", false, MT_I_O);
+            String clientLvlCls = "net/minecraft/client/multiplayer/ClientLevel";
+            clientLevelSkyFlashTime = bindMethodPriv(sym, cl, privateLookupFor(sym, cl, clientLvlCls, diag), diag,
+                clientLvlCls, "getSkyFlashTime", "()I", false, MT_I_O);
+            levelGetDayTime = sym.findMethodExact(Mc26PatchPlan.CLS_LEVEL, "getDayTime", "()J") != null
+                ? bindMethodPriv(sym, cl, privateLookupFor(sym, cl, Mc26PatchPlan.CLS_LEVEL, diag), diag,
+                    Mc26PatchPlan.CLS_LEVEL, "getDayTime", "()J", false, MT_J_O)
+                : null;
             for (int i = 0; i < MOVEMENT_KEY_FIELDS.length; i++) {
                 movementKeyGetters[i] = bindGetter(sym, cl, pub, diag, opts, MOVEMENT_KEY_FIELDS[i], false, MT_O_O, false);
             }
@@ -9395,8 +9904,47 @@ public final class MinecraftAdapter26
             entitySetYHeadRot = bindMethod(sym, cl, pub, diag, ent, "setYHeadRot", "(F)V", false, MT_V_OF, false);
             livingGetHealth = bindMethod(sym, cl, pub, diag, "net/minecraft/world/entity/LivingEntity",
                 "getHealth", "()F", false, MT_F_O, false);
+            MethodHandles.Lookup entPriv = privateLookupFor(sym, cl, ent, diag);
+            clsEntity = loadClassOpt(sym, cl, ent, diag);
+            String beCls = "net/minecraft/world/level/block/entity/BlockEntity";
+            clsBlockEntity = loadClassOpt(sym, cl, beCls, diag);
+            String aabbCls = "net/minecraft/world/phys/AABB";
+            MethodHandles.Lookup aabbPriv = privateLookupFor(sym, cl, aabbCls, diag);
+            entityNoCulling = sym.findFieldExact(ent, "noCulling") != null
+                ? bindGetterPriv(sym, cl, entPriv, diag, ent, "noCulling", false, MT_Z_O) : null;
+            entityGetBoundingBox = bindMethodPriv(sym, cl, entPriv, diag, ent, "getBoundingBox",
+                "()L" + aabbCls + ";", false, MT_O_O);
+            entityGetBoundingBoxForCulling = sym.findMethodExact(ent, "getBoundingBoxForCulling", "()L" + aabbCls + ";") != null
+                ? bindMethodPriv(sym, cl, entPriv, diag, ent, "getBoundingBoxForCulling",
+                    "()L" + aabbCls + ";", false, MT_O_O) : null;
+            entityGetX = bindMethodPriv(sym, cl, entPriv, diag, ent, "getX", "()D", false, MT_D_O);
+            entityGetY = bindMethodPriv(sym, cl, entPriv, diag, ent, "getY", "()D", false, MT_D_O);
+            entityGetZ = bindMethodPriv(sym, cl, entPriv, diag, ent, "getZ", "()D", false, MT_D_O);
+            aabbMinX = bindGetterPriv(sym, cl, aabbPriv, diag, aabbCls, "minX", false, MT_D_O);
+            aabbMinY = bindGetterPriv(sym, cl, aabbPriv, diag, aabbCls, "minY", false, MT_D_O);
+            aabbMinZ = bindGetterPriv(sym, cl, aabbPriv, diag, aabbCls, "minZ", false, MT_D_O);
+            aabbMaxX = bindGetterPriv(sym, cl, aabbPriv, diag, aabbCls, "maxX", false, MT_D_O);
+            aabbMaxY = bindGetterPriv(sym, cl, aabbPriv, diag, aabbCls, "maxY", false, MT_D_O);
+            aabbMaxZ = bindGetterPriv(sym, cl, aabbPriv, diag, aabbCls, "maxZ", false, MT_D_O);
+            String erCls = "net/minecraft/client/renderer/entity/EntityRenderer";
+            if (mcGetEntityRenderDispatcher != null
+                && sym.findMethodExact(erCls, "affectedByCulling", "(L" + ent + ";)Z") != null) {
+                erdGetRenderer = bindMethodPriv(sym, cl, privateLookupFor(sym, cl, erdCls, diag), diag,
+                    erdCls, "getRenderer", "(L" + ent + ";)L" + erCls + ";", false, MT_O_OO);
+                erAffectedByCulling = bindMethodPriv(sym, cl, privateLookupFor(sym, cl, erCls, diag), diag,
+                    erCls, "affectedByCulling", "(L" + ent + ";)Z", false, MT_Z_OO);
+            } else {
+                erdGetRenderer = null;
+                erAffectedByCulling = null;
+            }
+            beGetBlockPos = bindMethodPriv(sym, cl, privateLookupFor(sym, cl, beCls, diag), diag,
+                beCls, "getBlockPos", "()Lnet/minecraft/core/BlockPos;", false, MT_O_O);
+            blockPosAsLong = bindMethodPriv(sym, cl, privateLookupFor(sym, cl, "net/minecraft/core/BlockPos", diag), diag,
+                "net/minecraft/core/BlockPos", "asLong", "()J", false, MT_J_O);
             mobEffectsNightVision = bindGetter(sym, cl, pub, diag, "net/minecraft/world/effect/MobEffects",
                 "NIGHT_VISION", true, MT_O_, false);
+            mobEffectsDarkness = bindGetter(sym, cl, pub, diag, "net/minecraft/world/effect/MobEffects",
+                "DARKNESS", true, MT_O_, false);
             livingHasEffect = bindMethod(sym, cl, pub, diag, "net/minecraft/world/entity/LivingEntity",
                 "hasEffect", "(Lnet/minecraft/core/Holder;)Z", false, MT_Z_OO, false);
             livingGetEffect = bindMethod(sym, cl, pub, diag, "net/minecraft/world/entity/LivingEntity",
@@ -9404,6 +9952,10 @@ public final class MinecraftAdapter26
                 false, MT_O_OO, false);
             effectGetDuration = bindMethod(sym, cl, pub, diag, "net/minecraft/world/effect/MobEffectInstance",
                 "getDuration", "()I", false, MT_I_O, false);
+            effectGetBlendFactor = bindMethodPriv(sym, cl,
+                privateLookupFor(sym, cl, "net/minecraft/world/effect/MobEffectInstance", diag), diag,
+                "net/minecraft/world/effect/MobEffectInstance", "getBlendFactor",
+                "(Lnet/minecraft/world/entity/LivingEntity;F)F", false, MT_F_OOF);
             grGetNightVisionScale = bindMethod(sym, cl, pub, diag, Mc26PatchPlan.CLS_GAME_RENDERER,
                 "getNightVisionScale", "(Lnet/minecraft/world/entity/LivingEntity;F)F", true, MT_F_OF, false);
             playerGetFoodData = bindMethod(sym, cl, pub, diag, "net/minecraft/world/entity/player/Player",

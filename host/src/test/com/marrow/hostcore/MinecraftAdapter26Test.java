@@ -95,6 +95,7 @@ public final class MinecraftAdapter26Test {
             testV13RenderLayersAndJeiTransfer(tmp);
             testV15CloudsRetargetF1DropsAndHeldItem(tmp);
             testV20JeiDefaultsUninstallAndSenderDeferral(tmp);
+            testV29VesselReadersMouseButtonsCommandExecAndCleanup(tmp);
         } finally {
             deleteRecursive(tmp);
             MinecraftAdapter26 cur = MinecraftAdapter26.active();
@@ -2367,12 +2368,23 @@ public final class MinecraftAdapter26Test {
                 adInt.install();
                 check(rtInt.jeiRecipeResolver() != null, "26 stock install registers default JEI resolver");
                 check(rtInt.netS2cSender() != null, "26 stock install registers default NetS2cSender");
+                check(!rtInt.sendNetS2c(1L, VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL, new byte[] { 5, 6 }),
+                    "26 integrated rejects non-zero recipient before localPid is published");
+                check(rtInt.popNetS2c(VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL) == null,
+                    "26 integrated does not enqueue remote recipient locally");
+                check(rtInt.sendNetS2c(0L, VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL, new byte[] { 5, 6 }),
+                    "26 integrated allows explicit recipient 0 locally");
+                check(rtInt.popNetS2c(VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL) != null,
+                    "26 integrated recipient 0 popped once");
+                rtInt.hostFrame().putLong(HostAbi.HF_LOCAL_PLAYER_ENTITY, 1L);
                 check(rtInt.sendNetS2c(1L, VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL, new byte[] { 5, 6 }),
-                    "26 integrated sendNetS2c succeeds");
+                    "26 integrated sendNetS2c succeeds for localPid");
                 byte[] popped = rtInt.popNetS2c(VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL);
                 check(popped != null && popped.length == 2, "26 integrated S2C popped once");
                 check(rtInt.popNetS2c(VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL) == null,
                     "26 integrated S2C does not double-push");
+                check(!rtInt.sendNetS2c(2L, VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL, new byte[] { 5, 6 }),
+                    "26 integrated rejects non-matching recipient 2 locally");
 
                 // Simulate partial install (installed=false while callbacks are registered): uninstall still cleans up!
                 Field fInst = MinecraftAdapter26.class.getDeclaredField("installed");
@@ -4098,6 +4110,254 @@ public final class MinecraftAdapter26Test {
         @Override public synchronized long loadLongAcquire(long o) { return buf.getLong((int) o); }
         @Override public synchronized void storeLongRelease(long o, long v) { buf.putLong((int) o, v); }
         @Override public void fillZero(long o, long len) { Arrays.fill(buf.array(), (int) o, (int) (o + len), (byte) 0); }
+    }
+
+    public static final class V29Aabb26 {
+        public double minX, minY, minZ, maxX, maxY, maxZ;
+        public V29Aabb26(double minX, double minY, double minZ, double maxX, double maxY, double maxZ) {
+            this.minX = minX; this.minY = minY; this.minZ = minZ;
+            this.maxX = maxX; this.maxY = maxY; this.maxZ = maxZ;
+        }
+    }
+    public static final class V29Pos26 {
+        public final long packed;
+        public V29Pos26(int x, int y, int z) {
+            this.packed = (((long) x & 0x3FFFFFFL) << 38) | (((long) z & 0x3FFFFFFL) << 12) | ((long) y & 0xFFFL);
+        }
+        public long asLong() { return packed; }
+    }
+    public static final class V29Be26 {
+        public final V29Pos26 pos;
+        public V29Be26(int x, int y, int z) { this.pos = new V29Pos26(x, y, z); }
+        public V29Pos26 getBlockPos() { return pos; }
+    }
+    public static final class V29MobEffects26 {
+        public static final Object NIGHT_VISION = new Object();
+        public static final Object DARKNESS = new Object();
+    }
+    public static final class V29Entity26 {
+        public V29Aabb26 bb;
+        public double x, y, z;
+        public boolean nv;
+        public boolean dark;
+        public boolean cullable = true;
+        public V29Aabb26 getBoundingBox() { return bb; }
+        public double getX() { return x; }
+        public double getY() { return y; }
+        public double getZ() { return z; }
+        public boolean hasEffect(Object h) { return (h == V29MobEffects26.NIGHT_VISION && nv) || (h == V29MobEffects26.DARKNESS && dark); }
+    }
+    public static final class V29OptInst26 {
+        public Double val = Double.valueOf(0.5d);
+        public Object get() { return val; }
+    }
+    public static final class V29Opts26 {
+        public V29OptInst26 g = new V29OptInst26();
+        public int rd = 8;
+        public V29OptInst26 gamma() { return g; }
+        public int getEffectiveRenderDistance() { return rd; }
+    }
+    public static final class V29Rk26 {
+        public V20Id26 id = new V20Id26("minecraft:overworld");
+        public V20Id26 identifier() { return id; }
+    }
+    public static final class V29Level26 {
+        public V29Rk26 rk = new V29Rk26();
+        public long clock = 3000L;
+        public float rain;
+        public float thunder;
+        public int skyFlash;
+        public V29Rk26 dimension() { return rk; }
+        public long getDefaultClockTime() { return clock; }
+        public float getRainLevel(float pt) { return rain; }
+        public float getThunderLevel(float pt) { return thunder; }
+        public int getSkyFlashTime() { return skyFlash; }
+    }
+    public static final class V29Mc26 {
+        public V29Level26 level = new V29Level26();
+        public V29Entity26 player = new V29Entity26();
+        public Object screen;
+        public V29Opts26 options = new V29Opts26();
+        public int attackCalls;
+        public int useCalls;
+        private boolean startAttack() { attackCalls++; return true; }
+        private void startUseItem() { useCalls++; }
+    }
+
+    private static void testV29VesselReadersMouseButtonsCommandExecAndCleanup(Path tmp) throws Exception {
+        VesselSuite suite = VesselSuite.getInstance();
+        suite.resetForTest();
+        String cMc = V29Mc26.class.getName().replace('.', '/');
+        String cL = V29Level26.class.getName().replace('.', '/');
+        String cRk = V29Rk26.class.getName().replace('.', '/');
+        String cId = V20Id26.class.getName().replace('.', '/');
+        String cO = V29Opts26.class.getName().replace('.', '/');
+        String cOi = V29OptInst26.class.getName().replace('.', '/');
+        String cE = V29Entity26.class.getName().replace('.', '/');
+        String cBb = V29Aabb26.class.getName().replace('.', '/');
+        String cBe = V29Be26.class.getName().replace('.', '/');
+        String cBp = V29Pos26.class.getName().replace('.', '/');
+        String cMe = V29MobEffects26.class.getName().replace('.', '/');
+        byte[] mv = buildV13Mvmap26(
+            new String[][] {
+                { Mc26PatchPlan.CLS_MINECRAFT, cMc },
+                { Mc26PatchPlan.CLS_LEVEL, cL },
+                { "net/minecraft/client/multiplayer/ClientLevel", cL },
+                { "net/minecraft/resources/ResourceKey", cRk },
+                { "net/minecraft/resources/Identifier", cId },
+                { "net/minecraft/client/Options", cO },
+                { "net/minecraft/client/OptionInstance", cOi },
+                { "net/minecraft/world/entity/Entity", cE },
+                { "net/minecraft/world/entity/LivingEntity", cE },
+                { "net/minecraft/world/entity/player/Player", cE },
+                { "net/minecraft/world/phys/AABB", cBb },
+                { "net/minecraft/world/level/block/entity/BlockEntity", cBe },
+                { "net/minecraft/core/BlockPos", cBp },
+                { "net/minecraft/world/effect/MobEffects", cMe },
+                { "net/minecraft/core/Holder", "java/lang/Object" },
+            },
+            new String[][] {
+                { Mc26PatchPlan.CLS_MINECRAFT, "level", "level", "L" + cL + ";" },
+                { Mc26PatchPlan.CLS_MINECRAFT, "player", "player", "L" + cE + ";" },
+                { Mc26PatchPlan.CLS_MINECRAFT, "screen", "screen", "Ljava/lang/Object;" },
+                { Mc26PatchPlan.CLS_MINECRAFT, "options", "options", "L" + cO + ";" },
+                { "net/minecraft/world/phys/AABB", "minX", "minX", "D" },
+                { "net/minecraft/world/phys/AABB", "minY", "minY", "D" },
+                { "net/minecraft/world/phys/AABB", "minZ", "minZ", "D" },
+                { "net/minecraft/world/phys/AABB", "maxX", "maxX", "D" },
+                { "net/minecraft/world/phys/AABB", "maxY", "maxY", "D" },
+                { "net/minecraft/world/phys/AABB", "maxZ", "maxZ", "D" },
+                { "net/minecraft/world/effect/MobEffects", "NIGHT_VISION", "NIGHT_VISION", "Ljava/lang/Object;" },
+                { "net/minecraft/world/effect/MobEffects", "DARKNESS", "DARKNESS", "Ljava/lang/Object;" },
+            },
+            new String[][] {
+                { Mc26PatchPlan.CLS_MINECRAFT, "startAttack", "()Z", "startAttack", "()Z" },
+                { Mc26PatchPlan.CLS_MINECRAFT, "startUseItem", "()V", "startUseItem", "()V" },
+                { "net/minecraft/world/entity/Entity", "getBoundingBox", "()Lnet/minecraft/world/phys/AABB;", "getBoundingBox", "()L" + cBb + ";" },
+                { "net/minecraft/world/entity/Entity", "getX", "()D", "getX", "()D" },
+                { "net/minecraft/world/entity/Entity", "getY", "()D", "getY", "()D" },
+                { "net/minecraft/world/entity/Entity", "getZ", "()D", "getZ", "()D" },
+                { "net/minecraft/world/entity/LivingEntity", "hasEffect", "(Lnet/minecraft/core/Holder;)Z", "hasEffect", "(Ljava/lang/Object;)Z" },
+                { "net/minecraft/world/level/block/entity/BlockEntity", "getBlockPos", "()Lnet/minecraft/core/BlockPos;", "getBlockPos", "()L" + cBp + ";" },
+                { "net/minecraft/core/BlockPos", "asLong", "()J", "asLong", "()J" },
+                { "net/minecraft/client/Options", "gamma", "()Lnet/minecraft/client/OptionInstance;", "gamma", "()L" + cOi + ";" },
+                { "net/minecraft/client/Options", "getEffectiveRenderDistance", "()I", "getEffectiveRenderDistance", "()I" },
+                { "net/minecraft/client/OptionInstance", "get", "()Ljava/lang/Object;", "get", "()Ljava/lang/Object;" },
+                { Mc26PatchPlan.CLS_LEVEL, "dimension", "()Lnet/minecraft/resources/ResourceKey;", "dimension", "()L" + cRk + ";" },
+                { "net/minecraft/resources/ResourceKey", "identifier", "()Lnet/minecraft/resources/Identifier;", "identifier", "()L" + cId + ";" },
+                { Mc26PatchPlan.CLS_LEVEL, "getDefaultClockTime", "()J", "getDefaultClockTime", "()J" },
+                { Mc26PatchPlan.CLS_LEVEL, "getRainLevel", "(F)F", "getRainLevel", "(F)F" },
+                { Mc26PatchPlan.CLS_LEVEL, "getThunderLevel", "(F)F", "getThunderLevel", "(F)F" },
+                { "net/minecraft/client/multiplayer/ClientLevel", "getSkyFlashTime", "()I", "getSkyFlashTime", "()I" },
+            }
+        );
+        MockBackend b = new MockBackend();
+        final AtomicInteger cmdCount = new AtomicInteger();
+        final int[] nextOut = { 0 };
+        b.hooksMask = HostAbi.HOOK_COMMAND_EXEC | HostAbi.HOOK_CLIENT_TICK;
+        b.onDispatch = new MockBackend.DispatchCallback() {
+            @Override public int onDispatch(OffHeapRegion frame, long hookBit) {
+                if (hookBit == HostAbi.HOOK_COMMAND_EXEC) {
+                    cmdCount.incrementAndGet();
+                }
+                return nextOut[0];
+            }
+        };
+        HostCoreRuntime rt = new HostCoreRuntime(b, tmp.resolve("v29-26"), HostAbi.MC_26_1_2, true, false, false);
+        rt.loadMappings(mv);
+        MinecraftAdapter26 ad = new MinecraftAdapter26(rt);
+        try {
+            ad.install();
+            V29Mc26 mc = new V29Mc26();
+            MinecraftAdapter26.onMinecraftInit(mc);
+
+            // VesselSuite readers bound and functional.
+            VesselSuite.EntityAabbReader er = suite.entityAabbReader();
+            VesselSuite.BlockEntityPosReader ber = suite.blockEntityPosReader();
+            VesselSuite.LightmapKeyProvider lmp = suite.lightmapKeyProvider();
+            check(er != null && ber != null && lmp != null, "26 init binds all 3 VesselSuite readers");
+            V29Entity26 ent = new V29Entity26();
+            ent.bb = new V29Aabb26(1, 2, 3, 4, 5, 6);
+            ent.x = 5; ent.y = 65; ent.z = -15;
+            double[] out = new double[6];
+            check(er.readEntityAabb(ent, out) && out[0] == 0.5d && out[3] == 4.5d, "26 reads inflated AABB");
+            ent.bb = null;
+            check(er.readEntityAabb(ent, out) && out[0] == 3.0d && out[3] == 7.0d, "26 null AABB fallback [x-2..x+2]");
+            ent.bb = new V29Aabb26(0, Double.NaN, 0, 1, 1, 1);
+            check(er.readEntityAabb(ent, out) && out[2] == -17.0d && out[5] == -13.0d, "26 NaN AABB fallback [x-2..x+2]");
+            int[] pos = new int[3];
+            check(ber.readBlockEntityPos(new V29Be26(7, 80, -9), pos)
+                && pos[0] == 7 && pos[1] == 80 && pos[2] == -9, "26 reads BlockEntity pos");
+            long[] k0 = new long[1];
+            long[] k1 = new long[1];
+            check(lmp.readLightmapEnvKey(0.5f, k0), "26 lightmap key valid");
+            mc.options.g.val = Double.valueOf(1.0d);
+            check(lmp.readLightmapEnvKey(0.5f, k1) && k0[0] != k1[0], "26 gamma alters lightmap key");
+            mc.level.skyFlash = 3;
+            check(!lmp.readLightmapEnvKey(0.5f, k1), "26 skyFlash > 0 fails open");
+
+            // RenderFrameSync receives renderDistanceChunks * 16.0f.
+            check(Math.abs(rt.renderFrameSync().getRenderDistanceBlocks() - 128.0f) < 1.0e-5f,
+                "26 RenderFrameSync renderDistanceBlocks == 128 from Options");
+            MinecraftAdapter26.onSetupFog(null, null, 14, null, 0.0f, null);
+            check(Math.abs(rt.renderFrameSync().getRenderDistanceBlocks() - 224.0f) < 1.0e-5f,
+                "26 onSetupFog updates RenderFrameSync renderDistanceBlocks == 224");
+
+            // MarrowBridge.onCommandExec dispatches HOOK_COMMAND_EXEC.
+            MarrowBridge.onCommandExec(null, "/say hi", HostAbi.MC_26_1_2);
+            checkEq(1L, cmdCount.get(), "26 MarrowBridge.onCommandExec delivers HOOK_COMMAND_EXEC");
+
+            // HF_MOUSE_BUTTONS rising-edge startAttack/startUseItem + screen/null-player suppression.
+            nextOut[0] = HostAbi.OUT_MOVEMENT_OVERRIDE;
+            rt.hostFrame().putInt(HostAbi.HF_MOUSE_BUTTONS, 1);
+            MinecraftAdapter26.onClientTickHook(mc);
+            checkEq(1L, mc.attackCalls, "26 rising bit 0 invokes startAttack");
+            checkEq(0L, mc.useCalls, "26 bit 1 unset does not invoke startUseItem");
+            MinecraftAdapter26.onClientTickHook(mc);
+            checkEq(1L, mc.attackCalls, "26 held bit 0 does not double-fire");
+            rt.hostFrame().putInt(HostAbi.HF_MOUSE_BUTTONS, 3);
+            MinecraftAdapter26.onClientTickHook(mc);
+            checkEq(1L, mc.attackCalls, "26 held bit 0 still suppressed when bit 1 rises");
+            checkEq(1L, mc.useCalls, "26 rising bit 1 invokes startUseItem");
+            mc.screen = new Object();
+            MinecraftAdapter26.onClientTickHook(mc);
+            checkEq(1L, mc.attackCalls, "26 screen open suppresses startAttack");
+            checkEq(1L, mc.useCalls, "26 screen open suppresses startUseItem");
+            mc.screen = null;
+            rt.hostFrame().putInt(HostAbi.HF_MOUSE_BUTTONS, 0);
+            MinecraftAdapter26.onClientTickHook(mc);
+            V29Entity26 savedPlayer = mc.player;
+            mc.player = null;
+            rt.hostFrame().putInt(HostAbi.HF_MOUSE_BUTTONS, 3);
+            MinecraftAdapter26.onClientTickHook(mc);
+            checkEq(1L, mc.attackCalls, "26 null player suppresses startAttack");
+            checkEq(1L, mc.useCalls, "26 null player suppresses startUseItem");
+            mc.player = savedPlayer;
+            rt.hostFrame().putInt(HostAbi.HF_MOUSE_BUTTONS, 1);
+            MinecraftAdapter26.onClientTickHook(mc);
+            checkEq(2L, mc.attackCalls, "26 bit 0 fires again after player restored");
+            // World unload resets previous button bits.
+            ad.onWorldUnload();
+            rt.hostFrame().putInt(HostAbi.HF_MOUSE_BUTTONS, 1);
+            MinecraftAdapter26.onClientTickHook(mc);
+            checkEq(3L, mc.attackCalls, "26 onWorldUnload resets prevSynthMouseButtons");
+
+            // onRunTickHead forwards onFrameBegin to VesselSuite.
+            final int[] fb = { 0 };
+            suite.registerSubsystem("v29-26-l", new VesselSuite.LifecycleListener() {
+                @Override public void onFrameBegin(int d, double x, double y, double z, float yaw, float p, float f, float a, float n, float far, long idx) { fb[0]++; }
+            });
+            MinecraftAdapter26.onRunTickHead(mc, true);
+            checkEq(1L, fb[0], "26 onRunTickHead forwards onFrameBegin to VesselSuite");
+
+            ad.uninstall();
+            check(suite.entityAabbReader() == null && suite.blockEntityPosReader() == null
+                && suite.lightmapKeyProvider() == null, "26 uninstall clears all VesselSuite readers");
+        } finally {
+            ad.uninstall();
+            rt.shutdown();
+            suite.resetForTest();
+        }
     }
 
     private static final class MockBackend implements NativeBackend {

@@ -367,6 +367,17 @@ public final class HostCoreRuntime {
     private volatile boolean vesselReloadActive;
     private volatile boolean vesselSysPropsApplied;
     private volatile VesselSuite.Lease vesselSuiteLease;
+    private final float[] shaderMvScratch = new float[16];
+    private final float[] shaderProjScratch = new float[16];
+    private final float[] shaderLightmapMatScratch = new float[16];
+    private final float[] shaderMatProbeScratch = new float[16];
+    private static final long VESSEL_LIGHTMAP_KEY_SEED = 0x56455353454C4C4DL;
+    private static final ThreadLocal<byte[]> VESSEL_LIGHTMAP_SCRATCH = new ThreadLocal<byte[]>() {
+        @Override
+        protected byte[] initialValue() {
+            return new byte[36];
+        }
+    };
     private volatile boolean bridgeInstalled;
     private volatile long clientTickCount;
     private volatile long serverTickCount;
@@ -2360,6 +2371,7 @@ public final class HostCoreRuntime {
         try {
             SymbolTable parsed = SymbolTable.parse(mvmapRaw);
             this.symbolTable = parsed;
+            ProxyBlockFactory.setSymbols(mcVersion, parsed);
             resetOwnedDefaultSoundDispatcher();
             if (parsed.mcCode() != mcVersion) {
                 diagRing.warn(
@@ -2718,6 +2730,9 @@ public final class HostCoreRuntime {
 
     /** Publishes this runtime's shape reader, port store, and item definitions into {@link ProxyBlockFactory} and {@link ProxyItemFactory}. */
     public synchronized void syncProxyFactories() {
+        if (symbolTable != null) {
+            ProxyBlockFactory.setSymbols(mcVersion, symbolTable);
+        }
         ProxyBlockFactory.setShapeReader(shapeReader);
         ProxyBlockFactory.setPortStore(portStore);
         ItemDef88[] defs = itemDefs;
@@ -2948,6 +2963,16 @@ public final class HostCoreRuntime {
     /** Runs the post-world 3D render hook on the client/render thread. */
     public int onWorldPost(Object target, Object mv, Object proj, int versionTag) {
         flushRenderToHostFrame();
+        if (gbufferBridge.isEnabled()) {
+            syncShaderUniforms();
+            if (!worldGbufferDispatchedThisFrame
+                && gbufferBridge.isDrawScopedSwap()
+                && gbufferBridge.hasRenderedGbufferThisFrame()
+                && (activeHooksMask & HostAbi.HOOK_WORLD_GBUFFER) != 0L) {
+                worldGbufferDispatchedThisFrame = true;
+                dispatch(HostAbi.HOOK_WORLD_GBUFFER);
+            }
+        }
         int out = dispatchClientHookWithDimension(HostAbi.HOOK_WORLD_POST);
         syncClientOutputs(out);
         return out;
@@ -3249,6 +3274,282 @@ public final class HostCoreRuntime {
         if (!suiteNotified) {
             VesselPatchHooks.onWorldUnload(dim);
         }
+    }
+
+    /** Notifies {@link VesselSuite} (or {@link VesselPatchHooks} when uninitialized) that chunk {@code (dim, cx, cz)} unloaded. */
+    public void onChunkUnload(int dim, int cx, int cz) {
+        boolean suiteNotified = false;
+        try {
+            VesselSuite suite = VesselSuite.getInstance();
+            if (suite != null && suite.isInitialized()) {
+                suite.onChunkUnload(dim, cx, cz);
+                suiteNotified = true;
+            }
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            diagRing.warn("VESSEL_SUITE_CHUNK_UNLOAD_FAIL", "VesselSuite.onChunkUnload failed: " + t);
+        }
+        if (!suiteNotified && VesselPatchHooks.ENABLED) {
+            VesselPatchHooks.onChunkUnload(dim, cx, cz);
+        }
+    }
+
+    /** Notifies {@link VesselSuite} (or {@link VesselPatchHooks} when uninitialized) that section {@code (dim, sx, sy, sz)} became dirty. */
+    public void onSectionDirty(int dim, int sx, int sy, int sz) {
+        boolean suiteNotified = false;
+        try {
+            VesselSuite suite = VesselSuite.getInstance();
+            if (suite != null && suite.isInitialized()) {
+                suite.onSectionDirty(dim, sx, sy, sz);
+                suiteNotified = true;
+            }
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            diagRing.warn("VESSEL_SUITE_SECTION_DIRTY_FAIL", "VesselSuite.onSectionDirty failed: " + t);
+        }
+        if (!suiteNotified && VesselPatchHooks.ENABLED) {
+            VesselPatchHooks.onSectionDirty(dim, sx, sy, sz);
+        }
+    }
+
+    /** Forwards per-frame camera and clip state to {@link VesselSuite} (or {@link VesselPatchHooks} when uninitialized). */
+    static void forwardVesselFrameBegin(
+        int dim,
+        double camX,
+        double camY,
+        double camZ,
+        float yawDeg,
+        float pitchDeg,
+        float fovDeg,
+        float aspect,
+        float near,
+        float far,
+        long frameIdx,
+        HostDiagRing diag
+    ) {
+        boolean suiteNotified = false;
+        try {
+            VesselSuite suite = VesselSuite.getInstance();
+            if (suite != null && suite.isInitialized()) {
+                suite.onFrameBegin(dim, camX, camY, camZ, yawDeg, pitchDeg, fovDeg, aspect, near, far, frameIdx);
+                suiteNotified = true;
+            }
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            if (diag != null) {
+                diag.warn("VESSEL_SUITE_FRAME_BEGIN_FAIL", "VesselSuite.onFrameBegin failed: " + t);
+            }
+        }
+        if (!suiteNotified && VesselPatchHooks.ENABLED) {
+            VesselPatchHooks.beginFrame(dim, camX, camY, camZ, yawDeg, pitchDeg, fovDeg, aspect, near, far, frameIdx);
+        }
+    }
+
+    /** Writes a finite, non-inverted AABB inflated by {@code +0.5d} on every axis into {@code outMinMax6}. */
+    static boolean writeInflatedEntityAabb(
+        double minX,
+        double minY,
+        double minZ,
+        double maxX,
+        double maxY,
+        double maxZ,
+        double[] outMinMax6
+    ) {
+        if (outMinMax6 == null || outMinMax6.length < 6
+            || !Double.isFinite(minX) || !Double.isFinite(minY) || !Double.isFinite(minZ)
+            || !Double.isFinite(maxX) || !Double.isFinite(maxY) || !Double.isFinite(maxZ)
+            || minX > maxX || minY > maxY || minZ > maxZ) {
+            return false;
+        }
+        double x0 = minX - 0.5d;
+        double y0 = minY - 0.5d;
+        double z0 = minZ - 0.5d;
+        double x1 = maxX + 0.5d;
+        double y1 = maxY + 0.5d;
+        double z1 = maxZ + 0.5d;
+        if (!Double.isFinite(x0) || !Double.isFinite(y0) || !Double.isFinite(z0)
+            || !Double.isFinite(x1) || !Double.isFinite(y1) || !Double.isFinite(z1)) {
+            return false;
+        }
+        outMinMax6[0] = x0;
+        outMinMax6[1] = y0;
+        outMinMax6[2] = z0;
+        outMinMax6[3] = x1;
+        outMinMax6[4] = y1;
+        outMinMax6[5] = z1;
+        return true;
+    }
+
+    /** Writes the {@code [x-2..x+2]} degenerate fallback AABB when an entity AABB is null or non-finite. */
+    static boolean writeFallbackEntityAabb(double x, double y, double z, double[] outMinMax6) {
+        if (outMinMax6 == null || outMinMax6.length < 6
+            || !Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)) {
+            return false;
+        }
+        double x0 = x - 2.0d;
+        double y0 = y - 2.0d;
+        double z0 = z - 2.0d;
+        double x1 = x + 2.0d;
+        double y1 = y + 2.0d;
+        double z1 = z + 2.0d;
+        if (!Double.isFinite(x0) || !Double.isFinite(y0) || !Double.isFinite(z0)
+            || !Double.isFinite(x1) || !Double.isFinite(y1) || !Double.isFinite(z1)) {
+            return false;
+        }
+        outMinMax6[0] = x0;
+        outMinMax6[1] = y0;
+        outMinMax6[2] = z0;
+        outMinMax6[3] = x1;
+        outMinMax6[4] = y1;
+        outMinMax6[5] = z1;
+        return true;
+    }
+
+    /** Unpacks a modern Minecraft {@code BlockPos.asLong()} value (26-bit X, 26-bit Z, 12-bit Y) into {@code outXyz3}. */
+    static void unpackBlockPosLong(long packed, int[] outXyz3) {
+        outXyz3[0] = (int) (packed >> 38);
+        outXyz3[1] = (int) ((packed << 52) >> 52);
+        outXyz3[2] = (int) ((packed << 26) >> 38);
+    }
+
+    /**
+     * Computes the zero-allocation 64-bit {@link Xxh64} lightmap environment key over
+     * {@code (dim, worldTime, rain, thunder, gamma, nightVision, darkness, skyFlash)},
+     * failing open ({@code false}) when {@code skyFlash > 0} or any float input is non-finite.
+     */
+    static boolean computeLightmapEnvKey(
+        int dim,
+        long worldTime,
+        float rain,
+        float thunder,
+        float gamma,
+        float nightVision,
+        float darkness,
+        int skyFlash,
+        long[] outEnvKey1
+    ) {
+        if (skyFlash > 0 || outEnvKey1 == null || outEnvKey1.length < 1
+            || !Float.isFinite(rain) || !Float.isFinite(thunder) || !Float.isFinite(gamma)
+            || !Float.isFinite(nightVision) || !Float.isFinite(darkness)) {
+            return false;
+        }
+        byte[] buf = VESSEL_LIGHTMAP_SCRATCH.get();
+        Xxh64.putLe32(buf, 0, dim);
+        putLe64(buf, 4, worldTime);
+        Xxh64.putLe32(buf, 12, Float.floatToIntBits(rain == 0.0f ? 0.0f : rain));
+        Xxh64.putLe32(buf, 16, Float.floatToIntBits(thunder == 0.0f ? 0.0f : thunder));
+        Xxh64.putLe32(buf, 20, Float.floatToIntBits(gamma == 0.0f ? 0.0f : gamma));
+        Xxh64.putLe32(buf, 24, Float.floatToIntBits(nightVision == 0.0f ? 0.0f : nightVision));
+        Xxh64.putLe32(buf, 28, Float.floatToIntBits(darkness == 0.0f ? 0.0f : darkness));
+        Xxh64.putLe32(buf, 32, skyFlash);
+        outEnvKey1[0] = Xxh64.hash(buf, 0, 36, VESSEL_LIGHTMAP_KEY_SEED);
+        return true;
+    }
+
+    /**
+     * Resolves {@link VesselChunkRenderDriver.TerrainGl#bindAuto} and attaches it to {@code suite}
+     * without clobbering a caller-owned backend or aborting boot when live GL handles block replacement.
+     */
+    static VesselChunkRenderDriver.TerrainGl attachVesselTerrainGl(
+        int mcVersion,
+        ClassLoader loader,
+        VesselSuite suite,
+        VesselChunkRenderDriver.TerrainGl previousOwned,
+        HostDiagRing diag
+    ) {
+        if (suite == null) {
+            return previousOwned;
+        }
+        VesselChunkRenderDriver.TerrainGl existing = suite.terrainGl();
+        if (existing != null && existing != previousOwned) {
+            return previousOwned;
+        }
+        VesselChunkRenderDriver.TerrainGl bound;
+        try {
+            bound = VesselChunkRenderDriver.TerrainGl.bindAuto(mcVersion, loader, diag);
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            if (diag != null) {
+                diag.warn("VESSEL_TERRAIN_GL_BIND_FAIL", "TerrainGl.bindAuto failed: " + t);
+            }
+            return previousOwned;
+        }
+        if (bound == null) {
+            if (previousOwned != null && suite.terrainGl() == previousOwned) {
+                suite.setTerrainGl(null);
+            }
+            return null;
+        }
+        try {
+            suite.setTerrainGl(bound);
+            return bound;
+        } catch (IllegalStateException e) {
+            if (diag != null) {
+                diag.warn("VESSEL_TERRAIN_GL_ATTACH_SKIP", "Skipped replacing active TerrainGl: " + e.getMessage());
+            }
+            return previousOwned;
+        }
+    }
+
+    /**
+     * Registers {@link VesselRuntime} renderer-cache member names resolved strictly from {@code sym}
+     * (never using hardcoded obfuscated literals). Returns {@code true} when at least one non-null
+     * symbol override was resolved and registered.
+     */
+    static boolean registerVesselRendererMemberNames(
+        SymbolTable sym,
+        String entityCls,
+        String entityGetTypeMethod,
+        String entityGetTypeDesc,
+        String beCls,
+        String beGetTypeMethod,
+        String beGetTypeDesc,
+        String entityDispCls,
+        String entityRenderersField,
+        String beDispCls,
+        String beRenderersField,
+        String playerCls,
+        String mannequinCls
+    ) {
+        if (sym == null) {
+            return false;
+        }
+        SymbolTable.Entry eGet = (entityCls != null && entityGetTypeMethod != null && entityGetTypeDesc != null)
+            ? sym.findMethod(entityCls, entityGetTypeMethod, entityGetTypeDesc) : null;
+        SymbolTable.Entry bGet = (beCls != null && beGetTypeMethod != null && beGetTypeDesc != null)
+            ? sym.findMethod(beCls, beGetTypeMethod, beGetTypeDesc) : null;
+        SymbolTable.Entry eFld = (entityDispCls != null && entityRenderersField != null)
+            ? sym.findField(entityDispCls, entityRenderersField) : null;
+        SymbolTable.Entry bFld = (beDispCls != null && beRenderersField != null)
+            ? sym.findField(beDispCls, beRenderersField) : null;
+        String pCls = playerCls != null ? sym.findClass(playerCls) : null;
+        String mCls = mannequinCls != null ? sym.findClass(mannequinCls) : null;
+
+        String eName = eGet != null ? eGet.name() : null;
+        String eDesc = (eGet != null && eGet.desc() != null && !eGet.desc().isEmpty())
+            ? eGet.desc() : null;
+        String bName = bGet != null ? bGet.name() : null;
+        String bDesc = (bGet != null && bGet.desc() != null && !bGet.desc().isEmpty())
+            ? bGet.desc() : null;
+        String efName = eFld != null ? eFld.name() : null;
+        String bfName = bFld != null ? bFld.name() : null;
+
+        VesselRuntime.registerRendererMemberNames(eName, eDesc, bName, bDesc, efName, bfName, pCls, mCls);
+        return eName != null || eDesc != null || bName != null || bDesc != null
+            || efName != null || bfName != null || pCls != null || mCls != null;
+    }
+
+    /** Restores {@link VesselRuntime} renderer-cache member names to built-in defaults. */
+    static void resetVesselRendererMemberNames() {
+        VesselRuntime.registerRendererMemberNames(null, null, null, null, null, null, null, null);
     }
 
     /** Shuts down the runtime cleanly (idempotent). */
@@ -3951,6 +4252,7 @@ public final class HostCoreRuntime {
         copyScratchToHostFrame(RenderFrameSync.HF_CAM_POS, 56);
         hostFrame.putInt(RenderFrameSync.HF_EYE_IN_WATER, renderFrameSync.getEyeInWater());
         hostFrame.putFloat(RenderFrameSync.HF_DEPTH_FAR, renderFrameSync.getDepthFar());
+        hostFrame.putFloat(RenderFrameSync.HF_RENDER_DISTANCE, renderFrameSync.getRenderDistanceBlocks());
         copyScratchToHostFrame(RenderFrameSync.HF_GBUFFER_MV, 128);
         copyScratchToHostFrame(RenderFrameSync.UBO_CAM_POS, 12);
         copyScratchToHostFrame(RenderFrameSync.UBO_NEAR_PLANE, 8);
@@ -3973,6 +4275,7 @@ public final class HostCoreRuntime {
         }
         if (bridgeInstalled) {
             BridgeAdapter.syncFogAndMask(hostFrame.getInt(HostAbi.HF_OUT_FOG_RGBA), activeHooksMask);
+            BridgeAdapter.setRightExclusionX(Math.max(0, hostFrame.getInt(HostAbi.HF_OUT_RIGHT_EXCL_X)));
         }
     }
 
@@ -4135,7 +4438,10 @@ public final class HostCoreRuntime {
                 hostFrame.putInt(HostAbi.HF_MAIN_DEPTH_TEX, gbufferMainDepthTex);
             }
         }
+        ShaderGbufferBridge.computeVanillaLightmapTextureMatrix(shaderLightmapMatScratch, 0);
+        gbufferBridge.setTextureMatrix(1, shaderLightmapMatScratch);
         gbufferBridge.setEnabled(true);
+        syncGbufferUniformsFromHostFrameLocked(0.0f);
         syncGbufferBridgeListener(true);
         syncGbufferInterceptActive();
     }
@@ -4262,13 +4568,18 @@ public final class HostCoreRuntime {
             this.shaderRenderThread = Thread.currentThread();
             this.worldGbufferDispatchedThisFrame = false;
             try {
+                if (frameAddr != 0L && hostFrame != null && hostFrame.address() == frameAddr) {
+                    gbufferBridge.syncRenderDistanceFromHostFrame(hostFrame);
+                }
+                syncGbufferUniformsFromHostFrameLocked(dtSec);
                 if (dtSec > 0.0f) {
                     gbufferBridge.beginFrame(dtSec);
                 } else {
                     gbufferBridge.beginFrame();
                 }
                 if (syncThisCall && nsb != null && !shutdownDone && gbufferBridge.isEnabled()) {
-                    if (this.nativeShaderBridge == nsb) {
+                    if (this.nativeShaderBridge == nsb
+                        && isPopulatedProjectionMatrix(gbufferBridge.getUniforms().gbufferProjection)) {
                         nsb.pushUniforms(this);
                     }
                 }
@@ -4326,10 +4637,19 @@ public final class HostCoreRuntime {
         try {
             if (stage == ShaderGbufferBridge.STAGE_NONE) {
                 gbufferBridge.endStage();
+                if (!worldGbufferDispatchedThisFrame
+                    && gbufferBridge.isDrawScopedSwap()
+                    && gbufferBridge.hasRenderedGbufferThisFrame()
+                    && (activeHooksMask & HostAbi.HOOK_WORLD_GBUFFER) != 0L) {
+                    worldGbufferDispatchedThisFrame = true;
+                    dispatch(HostAbi.HOOK_WORLD_GBUFFER);
+                }
             } else {
+                syncShaderUniforms();
                 if (!worldGbufferDispatchedThisFrame
                     && stage >= ShaderGbufferBridge.STAGE_GBUFFERS_BASIC
                     && stage <= ShaderGbufferBridge.MAX_STAGE_ID
+                    && (!gbufferBridge.isDrawScopedSwap() || gbufferBridge.hasRenderedGbufferThisFrame())
                     && (activeHooksMask & HostAbi.HOOK_WORLD_GBUFFER) != 0L) {
                     worldGbufferDispatchedThisFrame = true;
                     dispatch(HostAbi.HOOK_WORLD_GBUFFER);
@@ -4338,6 +4658,213 @@ public final class HostCoreRuntime {
             }
         } finally {
             syncGbufferInterceptActive();
+        }
+    }
+
+    /**
+     * Populates {@link ShaderGbufferBridge#getUniforms()} from the latest {@link RenderFrameSync}
+     * and {@code HostFrame} state, and pushes the {@code MSFU} packet via {@link NativeShaderBridge}
+     * only when {@code gbufferProjection} has been populated with a non-zero, non-identity matrix.
+     *
+     * @return {@code true} when a new {@code MSFU} packet was transmitted to the native backend
+     */
+    public boolean syncShaderUniforms() {
+        if (shutdownDone || !gbufferBridge.isEnabled()) {
+            return false;
+        }
+        synchronized (this) {
+            if (shutdownDone || !gbufferBridge.isEnabled()) {
+                return false;
+            }
+            syncGbufferUniformsFromHostFrameLocked(0.0f);
+            NativeShaderBridge nsb = this.nativeShaderBridge;
+            if (nsb != null && isPopulatedProjectionMatrix(gbufferBridge.getUniforms().gbufferProjection)) {
+                return nsb.pushUniforms(this);
+            }
+            return false;
+        }
+    }
+
+    private void syncGbufferUniformsFromHostFrameLocked(float dtSec) {
+        if (shutdownDone || !gbufferBridge.isEnabled()) {
+            return;
+        }
+        ShaderGbufferBridge.ShaderFrameUniforms u = gbufferBridge.getUniforms();
+        OffHeapRegion frame = this.hostFrame;
+        boolean hasFrame = frame != null && frame.address() != 0L;
+
+        renderFrameSync.copyModelView(shaderMvScratch, 0);
+        if (hasFrame && (!isNonZeroFiniteMatrix(shaderMvScratch) || isIdentityMatrix(shaderMvScratch))) {
+            readMat4FromHostFrame(frame, HostAbi.HF_GBUFFER_MV, shaderMatProbeScratch);
+            if (isNonZeroFiniteMatrix(shaderMatProbeScratch) && !isIdentityMatrix(shaderMatProbeScratch)) {
+                System.arraycopy(shaderMatProbeScratch, 0, shaderMvScratch, 0, 16);
+            }
+        }
+        if (isNonZeroFiniteMatrix(shaderMvScratch) && !Arrays.equals(shaderMvScratch, u.gbufferModelView)) {
+            u.setGbufferModelView(shaderMvScratch);
+        }
+
+        renderFrameSync.copyProjection(shaderProjScratch, 0);
+        if (hasFrame && !isPopulatedProjectionMatrix(shaderProjScratch)) {
+            readMat4FromHostFrame(frame, HostAbi.HF_GBUFFER_PROJ, shaderMatProbeScratch);
+            if (isPopulatedProjectionMatrix(shaderMatProbeScratch)) {
+                System.arraycopy(shaderMatProbeScratch, 0, shaderProjScratch, 0, 16);
+            }
+        }
+        if (isNonZeroFiniteMatrix(shaderProjScratch) && !Arrays.equals(shaderProjScratch, u.gbufferProjection)) {
+            u.setGbufferProjection(shaderProjScratch);
+        }
+
+        double cx = renderFrameSync.getCamX();
+        double cy = renderFrameSync.getCamY();
+        double cz = renderFrameSync.getCamZ();
+        if (hasFrame && cx == 0.0d && cy == 0.0d && cz == 0.0d) {
+            double hx = frame.getDouble(HostAbi.HF_CAM_POS);
+            double hy = frame.getDouble(HostAbi.HF_CAM_POS + 8L);
+            double hz = frame.getDouble(HostAbi.HF_CAM_POS + 16L);
+            if (Double.isFinite(hx) && Double.isFinite(hy) && Double.isFinite(hz)
+                && (hx != 0.0d || hy != 0.0d || hz != 0.0d)) {
+                cx = hx;
+                cy = hy;
+                cz = hz;
+            }
+        }
+        u.setCameraPosition(cx, cy, cz);
+
+        int vw = hasFrame ? frame.getInt(HostAbi.HF_FB_WIDTH) : 0;
+        int vh = hasFrame ? frame.getInt(HostAbi.HF_FB_HEIGHT) : 0;
+        if (vw <= 0 || vh <= 0) {
+            InputDpiNormalizer.Viewport vp = inputNormalizer.getCurrentViewport();
+            if (vp != null && vp.fbWidth > 0 && vp.fbHeight > 0) {
+                vw = vp.fbWidth;
+                vh = vp.fbHeight;
+            }
+        }
+        if (vw > 0 && vh > 0) {
+            gbufferBridge.setViewportSize(vw, vh);
+            u.setViewport((float) vw, (float) vh);
+        }
+
+        float near = renderFrameSync.getDepthNear();
+        if (Float.isFinite(near) && near > 0.0f) {
+            u.near = near;
+        }
+        float far = renderFrameSync.getDepthFar();
+        if (hasFrame) {
+            float hfDf = frame.getFloat(HostAbi.HF_DEPTH_FAR);
+            if (Float.isFinite(hfDf) && hfDf > u.near && hfDf <= 1_000_000.0f
+                && far == RenderFrameSync.DEFAULT_DEPTH_FAR && hfDf != far) {
+                far = hfDf;
+            }
+        }
+        float rdBlocks = renderFrameSync.getRenderDistanceBlocks();
+        if (rdBlocks <= 0.0f && hasFrame) {
+            rdBlocks = frame.getFloat(HostAbi.HF_RENDER_DISTANCE);
+        }
+        if (Float.isFinite(rdBlocks) && rdBlocks > u.near && rdBlocks <= 4096.0f) {
+            far = rdBlocks;
+        }
+        if (Float.isFinite(far) && far > u.near) {
+            u.far = far;
+            u.fogEnd = far;
+            u.fogStart = far * 0.75f;
+        }
+
+        if (hasFrame) {
+            long ticks = frame.getLong(HostAbi.HF_WORLD_TIME_TICKS);
+            long dayRem = ((ticks % 24000L) + 24000L) % 24000L;
+            u.worldTime = (int) dayRem;
+            long dayNum = ticks >= 0L ? (ticks / 24000L) : 0L;
+            u.worldDay = (int) (dayNum % 2_147_483_647L);
+            u.moonPhase = (int) (((dayNum % 8L) + 8L) % 8L);
+
+            float sunRad = frame.getFloat(HostAbi.HF_SUN_ANGLE_RAD);
+            float sunAngle;
+            if (Float.isFinite(sunRad) && Math.abs(sunRad) > 1.0e-5f) {
+                double frac = ((double) sunRad / (Math.PI * 2.0d)) + 0.25d;
+                sunAngle = (float) (frac - Math.floor(frac));
+            } else {
+                sunAngle = (float) ((double) dayRem / 24000.0d);
+            }
+            u.computeCelestialPositions(sunAngle, 0.0f);
+
+            long frameIdx = frame.getLong(HostAbi.HF_FRAME_INDEX);
+            if (frameIdx > 0L) {
+                u.frameCounter = (int) (frameIdx % 2_147_483_647L);
+            }
+            long vns = frame.getLong(HostAbi.HF_VIRTUAL_TIME_NS);
+            long tns = vns > 0L ? vns : ((dtSec <= 0.0f && u.frameTimeCounter == 0.0f) ? frame.getLong(HostAbi.HF_WALL_TIME_NS) : 0L);
+            if (tns > 0L) {
+                double secs = (double) tns * 1.0e-9d;
+                double wrapped = secs - Math.floor(secs / 3600.0d) * 3600.0d;
+                u.frameTimeCounter = (float) wrapped;
+            }
+
+            float rawRain = frame.getFloat(HostAbi.HF_RAIN_STRENGTH);
+            float rain = Float.isFinite(rawRain) ? Math.max(0.0f, Math.min(1.0f, rawRain)) : 0.0f;
+            u.rainStrength = rain;
+            if (!u.hasCommittedFrame() && dtSec <= 0.0f) {
+                u.wetness = rain;
+            }
+
+            float rawNv = frame.getFloat(HostAbi.HF_NIGHT_VISION);
+            u.nightVision = Float.isFinite(rawNv) ? Math.max(0.0f, Math.min(1.0f, rawNv)) : 0.0f;
+
+            int eyeWater = frame.getInt(HostAbi.HF_EYE_IN_WATER);
+            u.isEyeInWater = Math.max(0, eyeWater);
+
+            int blk = Math.max(0, Math.min(240, frame.getInt(HostAbi.HF_EYE_BLOCK_LIGHT)));
+            int sky = Math.max(0, Math.min(240, frame.getInt(HostAbi.HF_EYE_SKY_LIGHT)));
+            u.eyeBrightness[0] = blk;
+            u.eyeBrightness[1] = sky;
+            if (!u.hasCommittedFrame() && dtSec <= 0.0f) {
+                u.eyeBrightnessSmooth[0] = blk;
+                u.eyeBrightnessSmooth[1] = sky;
+            }
+
+            u.dimensionId = frame.getInt(HostAbi.HF_DIMENSION_ID);
+            float heldLight = frame.getFloat(HostAbi.HF_HELD_LIGHT);
+            if (Float.isFinite(heldLight) && heldLight >= 0.0f) {
+                u.heldBlockLightValue = Math.min(15, Math.round(heldLight <= 1.0f ? heldLight * 15.0f : heldLight));
+            }
+        }
+    }
+
+    /** Returns {@code true} when {@code m} is 16 finite floats that are neither all-zero nor identity. */
+    static boolean isPopulatedProjectionMatrix(float[] m) {
+        return isNonZeroFiniteMatrix(m) && !isIdentityMatrix(m);
+    }
+
+    private static boolean isNonZeroFiniteMatrix(float[] m) {
+        if (m == null || m.length < 16) {
+            return false;
+        }
+        boolean anyNonZero = false;
+        for (int i = 0; i < 16; i++) {
+            float v = m[i];
+            if (!Float.isFinite(v)) {
+                return false;
+            }
+            if (v != 0.0f) {
+                anyNonZero = true;
+            }
+        }
+        return anyNonZero;
+    }
+
+    private static boolean isIdentityMatrix(float[] m) {
+        for (int i = 0; i < 16; i++) {
+            float expected = (i % 5 == 0) ? 1.0f : 0.0f;
+            if (Math.abs(m[i] - expected) > 1.0e-6f) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static void readMat4FromHostFrame(OffHeapRegion frame, long off, float[] dst) {
+        for (int i = 0; i < 16; i++) {
+            dst[i] = frame.getFloat(off + (long) i * 4L);
         }
     }
 
@@ -5361,9 +5888,9 @@ public final class HostCoreRuntime {
                     if (Xxh64.le32(raw, 0) != MRCP2_MAGIC || Xxh64.le32(raw, 4) != MRCP2_VERSION) {
                         continue;
                     }
-                    if (index.parseSigned(raw)) {
-                        any = true;
-                    } else if (index.parseCompact(raw)) {
+                    MrcpJeiIndex staged = new MrcpJeiIndex();
+                    if (staged.parseSigned(raw) || staged.parseCompact(raw)) {
+                        index.mergeFrom(staged);
                         any = true;
                     }
                 } catch (IllegalArgumentException e) {
@@ -5371,6 +5898,15 @@ public final class HostCoreRuntime {
                 }
             }
             return any ? index : null;
+        }
+
+        private void mergeFrom(MrcpJeiIndex other) {
+            for (Map.Entry<Integer, MrcpJeiEntry> e : other.byId.entrySet()) {
+                if (!byId.containsKey(e.getKey())) {
+                    byId.put(e.getKey(), e.getValue());
+                }
+            }
+            byIndex.addAll(other.byIndex);
         }
 
         private boolean parseSigned(byte[] raw) {
@@ -6135,6 +6671,114 @@ public final class HostCoreRuntime {
                 d.uniform4f(location, x, y, z, w);
             }
         }
+
+        @Override
+        public void uniformMatrix3fv(int location, boolean transpose, float[] mat9) {
+            ShaderGbufferBridge.GlCallbacks d = delegate;
+            if (d != null) {
+                d.uniformMatrix3fv(location, transpose, mat9);
+            }
+        }
+
+        @Override
+        public boolean hasExtendedGlOps() {
+            ShaderGbufferBridge.GlCallbacks d = delegate;
+            return d != null && d.hasExtendedGlOps();
+        }
+
+        @Override
+        public void clearColor(float r, float g, float b, float a) {
+            ShaderGbufferBridge.GlCallbacks d = delegate;
+            if (d != null) {
+                d.clearColor(r, g, b, a);
+            }
+        }
+
+        @Override
+        public void clearDepth(double depth) {
+            ShaderGbufferBridge.GlCallbacks d = delegate;
+            if (d != null) {
+                d.clearDepth(depth);
+            }
+        }
+
+        @Override
+        public void clear(int mask) {
+            ShaderGbufferBridge.GlCallbacks d = delegate;
+            if (d != null) {
+                d.clear(mask);
+            }
+        }
+
+        @Override
+        public void colorMask(boolean r, boolean g, boolean b, boolean a) {
+            ShaderGbufferBridge.GlCallbacks d = delegate;
+            if (d != null) {
+                d.colorMask(r, g, b, a);
+            }
+        }
+
+        @Override
+        public void depthMask(boolean flag) {
+            ShaderGbufferBridge.GlCallbacks d = delegate;
+            if (d != null) {
+                d.depthMask(flag);
+            }
+        }
+
+        @Override
+        public void setGlCapEnabled(int cap, boolean enabled) {
+            ShaderGbufferBridge.GlCallbacks d = delegate;
+            if (d != null) {
+                d.setGlCapEnabled(cap, enabled);
+            }
+        }
+
+        @Override
+        public boolean isGlCapEnabled(int cap) {
+            ShaderGbufferBridge.GlCallbacks d = delegate;
+            return d != null && d.isGlCapEnabled(cap);
+        }
+
+        @Override
+        public void getColorWriteMask(boolean[] out4) {
+            ShaderGbufferBridge.GlCallbacks d = delegate;
+            if (d != null) {
+                d.getColorWriteMask(out4);
+            }
+        }
+
+        @Override
+        public boolean getDepthWriteMask() {
+            ShaderGbufferBridge.GlCallbacks d = delegate;
+            return d == null || d.getDepthWriteMask();
+        }
+
+        @Override
+        public void getClearColor(float[] out4) {
+            ShaderGbufferBridge.GlCallbacks d = delegate;
+            if (d != null) {
+                d.getClearColor(out4);
+            }
+        }
+
+        @Override
+        public double getClearDepth() {
+            ShaderGbufferBridge.GlCallbacks d = delegate;
+            return d != null ? d.getClearDepth() : 1.0d;
+        }
+
+        @Override
+        public int getGlInteger(int pname) {
+            ShaderGbufferBridge.GlCallbacks d = delegate;
+            return d != null ? d.getGlInteger(pname) : 0;
+        }
+
+        @Override
+        public int getFramebufferAttachmentObjectType(int target, int attachment) {
+            ShaderGbufferBridge.GlCallbacks d = delegate;
+            return d != null ? d.getFramebufferAttachmentObjectType(target, attachment) : -1;
+        }
     }
 
     private static int classifyGbufferRenderType(Object renderTypeOrName, boolean shadowPass) {
@@ -6196,6 +6840,7 @@ public final class HostCoreRuntime {
             MarrowBridge.packetArenaAddr = 0L;
             MarrowBridge.activeHooksMask = 0L;
             MarrowBridge.suppressVanillaClouds = false;
+            MarrowBridge.setRightExclusionX(0);
         }
 
         static void setSuppressVanillaClouds(boolean suppress) {
@@ -6296,6 +6941,10 @@ public final class HostCoreRuntime {
         static void syncFogAndMask(int fogRgba, long mask) {
             MarrowBridge.fogOverrideRgba = fogRgba;
             MarrowBridge.activeHooksMask = mask;
+        }
+
+        static void setRightExclusionX(int x) {
+            MarrowBridge.setRightExclusionX(x);
         }
 
         static void beginVesselReload() {
