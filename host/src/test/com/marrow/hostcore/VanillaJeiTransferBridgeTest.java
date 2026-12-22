@@ -197,6 +197,9 @@ public final class VanillaJeiTransferBridgeTest {
         run("recipeSynthesizerUpstreamCorpusProbe", new TestBody() {
             @Override public void run() throws Exception { testRecipeSynthesizerUpstreamCorpusProbe(); }
         });
+        run("isGenuineVanillaContainerMenuGating", new TestBody() {
+            @Override public void run() throws Exception { testIsGenuineVanillaContainerMenuGating(); }
+        });
 
         System.out.println("[VanillaJeiTransferBridgeTest] passed=" + passed + " failed=" + failed
             + " java=" + System.getProperty("java.version"));
@@ -5171,5 +5174,42 @@ public final class VanillaJeiTransferBridgeTest {
         checkEq(3, excludedByType.get("refinedstorage:fluid_storage_disk_upgrade").intValue(), "excluded fluid_storage_disk_upgrade");
         checkEq(3, excludedByType.get("refinedstorage:fluid_storage_block_upgrade").intValue(), "excluded fluid_storage_block_upgrade");
         checkEq(4, excludedByType.get("refinedstorage:upgrade_with_enchanted_book").intValue(), "excluded upgrade_with_enchanted_book");
+    }
+
+    private static final class CraftingMenu {}
+    private static final class InventoryMenu {}
+
+    private static void testIsGenuineVanillaContainerMenuGating() throws Exception {
+        Object craft = new CraftingMenu();
+        Object inv = new InventoryMenu();
+        Object unknown = new Object();
+        SymbolTable syms = SymbolTable.identity(SymbolTable.MC_26_1_2);
+        check(!VanillaJeiTransferBridge.VanillaMenuLayout.isGenuineVanillaContainerMenu(
+            craft, inv, true, true, true, syms), "marrowScreenOpen rejects CraftingMenu");
+        check(!VanillaJeiTransferBridge.VanillaMenuLayout.isGenuineVanillaContainerMenu(
+            null, inv, false, true, true, syms), "null menu rejected");
+        check(!VanillaJeiTransferBridge.VanillaMenuLayout.isGenuineVanillaContainerMenu(
+            unknown, inv, false, true, true, syms), "unknown menu rejected");
+        check(!VanillaJeiTransferBridge.VanillaMenuLayout.isGenuineVanillaContainerMenu(
+            new PortMirrorContainer(0, 0, 0, 0, 0, 1, 0), inv, false, true, true, syms),
+            "PortMirrorContainer proxy rejected");
+        check(VanillaJeiTransferBridge.VanillaMenuLayout.isGenuineVanillaContainerMenu(
+            inv, inv, false, false, true, syms) == false,
+            "InventoryMenu rejected when checkClientScreenForInventory && !vanillaScreenOpen");
+        // Verify classify with explicit SymbolTable mapping.
+        SymbolTable mapped = SymbolTable.parse(buildMvmap(SymbolTable.MC_1_21_1, Arrays.asList(
+            clsEntry("net/minecraft/world/inventory/CraftingMenu", CraftingMenu.class.getName().replace('.', '/')),
+            clsEntry("net/minecraft/world/inventory/InventoryMenu", InventoryMenu.class.getName().replace('.', '/'))
+        )));
+        check(VanillaJeiTransferBridge.VanillaMenuLayout.isGenuineVanillaContainerMenu(
+            craft, inv, false, false, true, mapped), "CraftingMenu allowed when !marrowScreenOpen");
+        check(!VanillaJeiTransferBridge.VanillaMenuLayout.isGenuineVanillaContainerMenu(
+            craft, inv, true, true, true, mapped), "CraftingMenu rejected when marrowScreenOpen");
+        check(!VanillaJeiTransferBridge.VanillaMenuLayout.isGenuineVanillaContainerMenu(
+            inv, inv, false, false, true, mapped), "InventoryMenu rejected without vanilla screen on client");
+        check(VanillaJeiTransferBridge.VanillaMenuLayout.isGenuineVanillaContainerMenu(
+            inv, inv, false, true, true, mapped), "InventoryMenu allowed when vanilla screen open");
+        check(VanillaJeiTransferBridge.VanillaMenuLayout.isGenuineVanillaContainerMenu(
+            inv, inv, false, false, false, mapped), "InventoryMenu allowed when client screen check disabled");
     }
 }

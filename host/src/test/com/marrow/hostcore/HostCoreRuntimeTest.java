@@ -74,6 +74,7 @@ public final class HostCoreRuntimeTest {
             testWaterEntitySyncClientTickPollGuardAndBatchMetaPoison(tmp);
             testPortBusSerializerDeltaRingWorldSwitchCappedPoisonAndOldLightingRebuild(tmp);
             testBlockEntityLutQueryPublishingAndChunkRebuild(tmp);
+            testTrackF2PortMirrorRingNetC2sMrcpAndBlockStates(tmp);
             System.out.println("[HostCoreRuntimeTest] PASS (" + passed + " checks)");
         } finally {
             deleteRecursive(tmp);
@@ -6279,6 +6280,210 @@ public final class HostCoreRuntimeTest {
             bDed.shaderBlockEntityLutResponse = new byte[] { 1, 0 };
             rtDed.pollShaderPackMeta();
             check(!rtDed.hasPendingOldLightingChunkRebuild(), "dedicated server never latches LUT rebuild");
+        } finally {
+            rtDed.shutdown();
+        }
+    }
+
+    private static void testTrackF2PortMirrorRingNetC2sMrcpAndBlockStates(Path tmp) throws Exception {
+        // 1. Port mirror ring is lazy, publishes addr:len on first delta, clears on stop & shutdown.
+        MockBackend b = new MockBackend();
+        b.hooksMask = HostAbi.HOOK_SERVER_TICK | HostAbi.HOOK_NET_C2S;
+        HostCoreRuntime rt = new HostCoreRuntime(b, tmp.resolve("f2-hcr"), HostAbi.MC_1_21_1, true, false, false);
+        try {
+            rt.init(1L);
+            check(rt.portMirrorRingIfAllocated() == null, "portMirrorRing lazy before first publish");
+            check(!b.configs.containsKey(HostCoreRuntime.CFG_PORT_MIRROR_RING), "no port_mirror_ring config before use");
+
+            long iron = Xxh64.hash("minecraft:iron_ingot");
+            PortMirrorContainer.Slot[] slots = new PortMirrorContainer.Slot[] {
+                new PortMirrorContainer.Slot(0, PortMirrorContainer.PORT_KIND_ITEM, PortMirrorContainer.PORT_DIR_BOTH,
+                    0, iron, 16L, 64L, 0, 1)
+            };
+            long pos64 = WorldEventGate.packBlockPos(10, 64, -4);
+            check(rt.publishPortMirrorSync(0, PortMirrorContainer.FACE_EAST, PortMirrorContainer.PORT_KIND_ITEM,
+                pos64, 3L, 0, slots), "publishPortMirrorSync pushed record");
+            OffHeapRegion ringReg = rt.portMirrorRingIfAllocated();
+            check(ringReg != null, "portMirrorRing allocated after publish");
+            String desc = b.configs.get(HostCoreRuntime.CFG_PORT_MIRROR_RING);
+            checkEq(Long.toUnsignedString(ringReg.address()) + ":" + Long.toUnsignedString(ringReg.byteSize()),
+                desc, "marrow.port_mirror_ring published as addr:len");
+            byte[] rec = rt.portMirrorSpscRing().tryPop();
+            check(rec != null && rec.length == 24 + 40, "port mirror record has raw 24+40 length");
+            checkEq(0, Xxh64.le32(rec, 0), "port mirror dim == 0");
+            checkEq(PortMirrorContainer.FACE_EAST, rec[4] & 0xFF, "port mirror face == EAST");
+            checkEq(1, (rec[6] & 0xFF) | ((rec[7] & 0xFF) << 8), "slot_count == 1");
+            checkEq(pos64, Xxh64.le64(rec, 8), "port mirror pos64 matches");
+            checkEq(iron, Xxh64.le64(rec, 24 + 8), "slot 0 resource_hash == iron");
+
+            // Push removal delta, verify raw 24 B header with slot_count == 0, and verify onServerStop clears unread.
+            VanillaPortBusBridge.InventoryDelta rem = new VanillaPortBusBridge.InventoryDelta(
+                new VanillaPortBusBridge.EndpointKey(0, 10, 64, -4, PortMirrorContainer.FACE_EAST),
+                VanillaPortBusBridge.InventoryDelta.Kind.REMOVED, 3L, 4L, 1L, 0L, null,
+                Collections.<VanillaPortBusBridge.SlotDelta>emptyList());
+            check(rt.publishPortMirrorDelta(rem), "publishPortMirrorDelta REMOVED pushed");
+            byte[] remRec = rt.portMirrorSpscRing().tryPop();
+            check(remRec != null && remRec.length == 24, "REMOVED record length 24");
+            checkEq(0, (remRec[6] & 0xFF) | ((remRec[7] & 0xFF) << 8), "REMOVED slot_count == 0");
+            check(Arrays.equals(rem.toPortMirrorSyncPayload(), remRec), "REMOVED matches toPortMirrorSyncPayload()");
+            check(rt.publishPortMirrorDelta(rem), "re-push REMOVED for stop clear");
+            rt.onServerStop();
+            check(rt.portMirrorSpscRing().tryPop() == null, "onServerStop clears unread port mirror records");
+
+            // 2. HOOK_NET_C2S dispatched on onServerTick only when C2S pending, before drainJeiC2sPackets,
+            //    and drainJeiC2sPackets gates marrow:recipe_transfer on activeScreenOpen & JeiTransferGate.
+            b.hooksMask = HostAbi.HOOK_SERVER_TICK | HostAbi.HOOK_NET_C2S;
+            b.dispatchedHooks.clear();
+            rt.onServerTick(null);
+            checkEq(0, countHook(b, HostAbi.HOOK_NET_C2S), "HOOK_NET_C2S skipped when C2S ring empty");
+
+            final List<String> order = new ArrayList<String>();
+            final boolean[] gateAllow = new boolean[] { false };
+            final MockBackend bRef = b;
+            b.onDispatch = new Runnable() {
+                @Override
+                public void run() {
+                    int n = bRef.dispatchedHooks.size();
+                    if (n > 0 && bRef.dispatchedHooks.get(n - 1).longValue() == HostAbi.HOOK_NET_C2S) {
+                        order.add("hook:net_c2s");
+                    }
+                }
+            };
+            rt.setJeiPayloadHandler(new HostCoreRuntime.JeiPayloadHandler() {
+                @Override
+                public boolean onJeiPayload(long sender, String ch, byte[] p, int o, int l) {
+                    order.add("jei:" + ch);
+                    return true;
+                }
+            });
+            rt.setJeiTransferGate(new HostCoreRuntime.JeiTransferGate() {
+                @Override
+                public boolean allowsVanillaRecipeTransfer(long senderPlayerId) {
+                    return gateAllow[0];
+                }
+            });
+            byte[] txPkt = new VanillaJeiTransferBridge.JeiTransferC2sV2(
+                7L, 1, 0, 99, 0L, VanillaJeiTransferBridge.TransferMode.CRAFT_ONE, false).encode();
+            check(rt.pushNetC2s(7L, VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL, txPkt, 0, txPkt.length),
+                "pushNetC2s recipe_transfer");
+            b.dispatchedHooks.clear();
+            rt.onServerTick(null);
+            checkEq(1, countHook(b, HostAbi.HOOK_NET_C2S), "HOOK_NET_C2S dispatched when C2S pending");
+            checkEq(1, order.size(), "only hook:net_c2s fired while gate=false");
+            checkEq("hook:net_c2s", order.get(0), "HOOK_NET_C2S ran before drainJeiC2sPackets");
+
+            // Also blocked by activeScreenOpen even when gate=true.
+            gateAllow[0] = true;
+            byte[] openPayload = HostCoreRuntime.encodeOpenScreenPayload(7, 42, 0, pos64);
+            byte[] openRec = HostCoreRuntime.encodeCommandRecord(
+                HostAbi.CMD_OPEN_SCREEN, HostCoreRuntime.OPEN_SCREEN_FLAG_OPEN, openPayload, 0, openPayload.length);
+            check(rt.rings().clientCmd.tryPush(openRec, 0, openRec.length), "push CMD_OPEN_SCREEN open");
+            rt.drainClientCommands();
+            check(rt.isActiveScreenOpen(), "activeScreenOpen true");
+            checkEq(0, rt.drainJeiC2sPackets(), "activeScreenOpen blocks marrow:recipe_transfer");
+
+            // Close screen -> packet drains cleanly.
+            byte[] closeRec = HostCoreRuntime.encodeCommandRecord(
+                HostAbi.CMD_OPEN_SCREEN, 0, openPayload, 0, openPayload.length);
+            check(rt.rings().clientCmd.tryPush(closeRec, 0, closeRec.length), "push CMD_OPEN_SCREEN close");
+            rt.drainClientCommands();
+            checkEq(1, rt.drainJeiC2sPackets(), "closing screen lets marrow:recipe_transfer drain");
+            checkEq("jei:" + VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL, order.get(1), "drained recipe_transfer after hook:net_c2s");
+            order.clear();
+            check(rt.pushNetC2s(7L, VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL, txPkt, 0, txPkt.length),
+                "re-push recipe_transfer for ordering check");
+            rt.onServerTick(null);
+            checkEq(2, order.size(), "both HOOK_NET_C2S and drainJeiC2sPackets ran on server tick");
+            checkEq("hook:net_c2s", order.get(0), "HOOK_NET_C2S strictly precedes drainJeiC2sPackets");
+            checkEq("jei:" + VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL, order.get(1), "drainJeiC2sPackets follows HOOK_NET_C2S");
+            b.onDispatch = null;
+
+            // Utility packet STILL drains while activeScreenOpen is true.
+            check(rt.rings().clientCmd.tryPush(openRec, 0, openRec.length), "reopen screen");
+            rt.drainClientCommands();
+            byte[] jut = buildJut1Packet(5);
+            check(rt.pushNetC2s(7L, VanillaJeiTransferBridge.UTILITY_CHANNEL, jut, 0, jut.length), "push utility");
+            checkEq(1, rt.drainJeiC2sPackets(), "marrow:jei_utility drains even while activeScreenOpen");
+
+            // 3. loadMrcpJeiIndex reads queried + ALL active .clot MRC2 files + cachedVanillaMrcp.
+            long r0 = Xxh64.hash("mod_a:alpha");
+            long r1 = Xxh64.hash("mod_b:beta");
+            long rVan = Xxh64.hash("minecraft:oak_planks");
+            long oakLog = Xxh64.hash("minecraft:oak_log");
+            long oakPlanks = Xxh64.hash("minecraft:oak_planks");
+            byte[] m0 = buildCompactMrcpSingleShapeless(r0, iron);
+            byte[] m1 = buildCompactMrcpSingleShapeless(r1, oakPlanks);
+            Path clot0 = tmp.resolve("f2-a.clot");
+            Path clot1 = tmp.resolve("f2-b.clot");
+            Files.write(clot0, buildClotWithSection(HostCoreRuntime.SECT_RECIPE_GRAPH, m0));
+            Files.write(clot1, buildClotWithSection(HostCoreRuntime.SECT_RECIPE_GRAPH, m1));
+            b.clotSectionResponse = m0; // native returns only slot 0!
+            checkEq(2, rt.mountClots(Arrays.asList(clot0, clot1)), "mounted 2 clots");
+            check(rt.resolveMrcpJeiRecipe((int) r0, 0L, VanillaJeiTransferBridge.VanillaMenuLayout.CRAFTING) != null,
+                "resolved slot 0 recipe");
+            check(rt.resolveMrcpJeiRecipe((int) r1, 0L, VanillaJeiTransferBridge.VanillaMenuLayout.CRAFTING) != null,
+                "resolved sibling slot 1 recipe even when QUERY_CLOT_SECTION returned only slot 0");
+
+            // 4. encodeCompactMrcp2 + encodeMtagV1 + publishVanillaRecipesAndTags (exact keys & dedup).
+            long rStick = Xxh64.hash("minecraft:stick");
+            long stick = Xxh64.hash("minecraft:stick");
+            List<HostCoreRuntime.ExportedRecipe> recs = new ArrayList<HostCoreRuntime.ExportedRecipe>();
+            recs.add(new HostCoreRuntime.ExportedRecipe(
+                rVan, HostCoreRuntime.vanillaRecipeCategoryHash(1), 1, 0, 0, 0, 0.0f,
+                new long[][] { new long[] { oakLog } }, null, oakPlanks, 4));
+            recs.add(new HostCoreRuntime.ExportedRecipe(
+                rStick, HostCoreRuntime.vanillaRecipeCategoryHash(0), 0, 1, 2, 0, 0.0f,
+                new long[][] { new long[] { oakPlanks }, new long[] { oakPlanks } },
+                new int[] { 0, 1 }, stick, 4));
+            byte[] mrcp = HostCoreRuntime.encodeCompactMrcp2(HostAbi.MC_1_21_1, recs);
+            checkEq(0x3243524D, Xxh64.le32(mrcp, 0), "MRC2 magic");
+            checkEq(2, Xxh64.le32(mrcp, 4), "MRC2 version 2");
+            checkEq(2, Xxh64.le32(mrcp, 8), "MRC2 recipe count 2");
+            checkEq(mrcp.length, Xxh64.le32(mrcp, 60), "MRC2 payload_off == length");
+
+            Map<Long, long[]> tags = new LinkedHashMap<Long, long[]>();
+            tags.put(Long.valueOf(Xxh64.hash("minecraft:logs")), new long[] { oakLog, oakLog });
+            byte[] mtag = HostCoreRuntime.encodeMtagV1(tags);
+            checkEq(0x4741544D, Xxh64.le32(mtag, 0), "MTAG magic");
+            checkEq(1, Xxh64.le32(mtag, 4), "MTAG version 1");
+            checkEq(1, Xxh64.le32(mtag, 8), "MTAG tag_n == 1");
+            checkEq(1, Xxh64.le32(mtag, 12), "MTAG deduped mem_n == 1");
+            checkEq(0, Xxh64.le32(mtag, 20), "MTAG kind_offs[1] == 0 (Item)");
+            checkEq(1, Xxh64.le32(mtag, 24), "MTAG kind_offs[2] == 1");
+
+            check(rt.publishVanillaRecipesAndTags(mrcp, mtag), "first vanilla recipes/tags publish returns true");
+            check(b.configs.containsKey("ui.vanilla_recipes_mrc2_hex"), "published ui.vanilla_recipes_mrc2_hex");
+            check(b.configs.containsKey("ui.vanilla_tags_mtag_hex"), "published ui.vanilla_tags_mtag_hex");
+            check(!rt.publishVanillaRecipesAndTags(mrcp, mtag), "duplicate vanilla recipes/tags publish deduped");
+            HostCoreRuntime.ResolvedJeiRecipe resStick = rt.resolveMrcpJeiRecipe(
+                (int) rStick, Xxh64.hash("minecraft:crafting"), VanillaJeiTransferBridge.VanillaMenuLayout.CRAFTING);
+            check(resStick != null && resStick.width == 1 && resStick.height == 2 && resStick.slots.length == 2,
+                "vanilla shaped stick recipe resolved from cachedVanillaMrcp");
+
+            // 5. publishShaderBlockStatesRegion on client, cleared on shutdown, skipped on dedicated server.
+            byte[] bsBytes = "minecraft:air\nminecraft:oak_leaves[distance=7,persistent=true]".getBytes(StandardCharsets.UTF_8);
+            check(rt.publishShaderBlockStatesRegion(bsBytes), "publishShaderBlockStatesRegion returns true");
+            OffHeapRegion bsReg = rt.shaderBlockStatesRegionForTest();
+            check(bsReg != null, "blockStatesRegion retained");
+            checkEq(Long.toUnsignedString(bsReg.address()) + ":" + bsBytes.length,
+                b.configs.get("shader.block_states_region"), "shader.block_states_region descriptor matches");
+            byte[] readBack = new byte[bsBytes.length];
+            bsReg.getBytes(0L, readBack, 0, bsBytes.length);
+            check(Arrays.equals(bsBytes, readBack), "blockStatesRegion payload matches UTF-8 LF bytes");
+        } finally {
+            rt.shutdown();
+        }
+        checkEq("", b.configs.get(HostCoreRuntime.CFG_PORT_MIRROR_RING), "shutdown clears marrow.port_mirror_ring");
+        checkEq("", b.configs.get("shader.block_states_region"), "shutdown clears shader.block_states_region");
+        check(rt.shaderBlockStatesRegionForTest() == null, "shutdown releases blockStatesRegion");
+
+        MockBackend bDed = new MockBackend();
+        HostCoreRuntime rtDed = new HostCoreRuntime(bDed, tmp.resolve("f2-ded"), HostAbi.MC_1_21_1, true, false, true);
+        try {
+            rtDed.init(0L);
+            check(!rtDed.publishShaderBlockStatesRegion("minecraft:air".getBytes(StandardCharsets.UTF_8)),
+                "dedicated server skips shader.block_states_region");
+            check(!bDed.configs.containsKey("shader.block_states_region"), "no config key written on dedicated server");
         } finally {
             rtDed.shutdown();
         }

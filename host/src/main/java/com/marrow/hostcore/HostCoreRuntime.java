@@ -118,6 +118,27 @@ public final class HostCoreRuntime {
     /** Circular data byte capacity of the off-heap {@code MCD1} component delta ring ({@code 256 KiB}). */
     public static final long COMPONENT_DELTA_RING_CAPACITY = 256L * 1024L;
 
+    /**
+     * Native config key publishing the off-heap vanilla-container {@link HostAbi#CMD_PORT_MIRROR_SYNC}
+     * {@link DualSpscRing} descriptor formatted as {@code "<addr>:<len>"}.
+     */
+    public static final String CFG_PORT_MIRROR_RING = "marrow.port_mirror_ring";
+
+    /** Circular data byte capacity of the off-heap vanilla port mirror ring ({@code 256 KiB}). */
+    public static final long PORT_MIRROR_RING_CAPACITY = 256L * 1024L;
+
+    /**
+     * Native config key publishing the retained dense UTF-8 LF-delimited
+     * {@code Block.BLOCK_STATE_REGISTRY} off-heap region formatted as {@code "<addr>:<len>"}.
+     */
+    public static final String CFG_SHADER_BLOCK_STATES_REGION = "shader.block_states_region";
+
+    /** Native config key carrying lowercase hex of host-exported vanilla {@code MRC2} recipes. */
+    public static final String CFG_VANILLA_RECIPES_MRC2_HEX = "ui.vanilla_recipes_mrc2_hex";
+
+    /** Native config key carrying lowercase hex of host-exported vanilla {@code MTAG} item tags. */
+    public static final String CFG_VANILLA_TAGS_MTAG_HEX = "ui.vanilla_tags_mtag_hex";
+
     private static final String FONT_ASCII_REL_PATH = "textures/font/ascii.png";
     private static final String FONT_ASCII_FULL_PATH = "assets/minecraft/" + FONT_ASCII_REL_PATH;
     private static final String FONT_NONLATIN_REL_PATH = "textures/font/nonlatin_european.png";
@@ -310,6 +331,56 @@ public final class HostCoreRuntime {
         boolean onJeiPayload(long senderPlayerId, String channel, byte[] payload, int off, int len);
     }
 
+    /**
+     * Gate consulted before {@link #drainJeiC2sPackets()} pops a {@code marrow:recipe_transfer}
+     * packet for {@link VanillaJeiTransferBridge}. Returning {@code false} leaves the packet
+     * untouched so Blood mod screens (RS2, Mekanism, Ember) can consume it instead.
+     */
+    public interface JeiTransferGate {
+        boolean allowsVanillaRecipeTransfer(long senderPlayerId);
+    }
+
+    /** Immutable host-extracted vanilla recipe descriptor for compact {@code MRC2} encoding. */
+    public static final class ExportedRecipe {
+        public final long recipeIdHash;
+        public final long typeHash;
+        public final int kind;
+        public final int width;
+        public final int height;
+        public final int durationTicks;
+        public final float experience;
+        public final long[][] slotAtomHashes;
+        public final int[] patternCells;
+        public final long outputItemHash;
+        public final int outputCount;
+
+        public ExportedRecipe(
+            long recipeIdHash,
+            long typeHash,
+            int kind,
+            int width,
+            int height,
+            int durationTicks,
+            float experience,
+            long[][] slotAtomHashes,
+            int[] patternCells,
+            long outputItemHash,
+            int outputCount
+        ) {
+            this.recipeIdHash = recipeIdHash;
+            this.typeHash = typeHash;
+            this.kind = kind;
+            this.width = width;
+            this.height = height;
+            this.durationTicks = durationTicks;
+            this.experience = experience;
+            this.slotAtomHashes = slotAtomHashes;
+            this.patternCells = patternCells;
+            this.outputItemHash = outputItemHash;
+            this.outputCount = outputCount;
+        }
+    }
+
     /** Host-side transport delivering server-to-client custom payloads to a connected player. */
     public interface NetS2cSender {
         boolean sendS2c(long playerEntityId, String channel, byte[] payload, int off, int len);
@@ -358,6 +429,17 @@ public final class HostCoreRuntime {
     private volatile boolean componentDeltaPublishPending;
     private long componentDeltaPublishedAddr;
     private long componentDeltaPublishedLen;
+    private final Object portMirrorPublishLock = new Object();
+    private final Object portMirrorLock = new Object();
+    private volatile DualSpscRing portMirrorRing;
+    private volatile boolean portMirrorPublishPending;
+    private long portMirrorPublishedAddr;
+    private long portMirrorPublishedLen;
+    private final Object blockStatesRegionLock = new Object();
+    private OffHeapRegion blockStatesRegion;
+    private long blockStatesPublishedAddr;
+    private int blockStatesPublishedLen;
+    private boolean blockStatesPublished;
     private final ComponentInternBridge.DeltaSink componentDeltaSink =
         new ComponentInternBridge.DeltaSink() {
             @Override
@@ -592,6 +674,12 @@ public final class HostCoreRuntime {
     private volatile ClassLoader jeiHandlesBoundLoader;
     private volatile JeiRecipeResolver jeiRecipeResolver;
     private volatile JeiPayloadHandler jeiPayloadHandler;
+    private volatile JeiTransferGate jeiTransferGate;
+    private final Object vanillaDataLock = new Object();
+    private volatile byte[] cachedVanillaMrcp;
+    private volatile byte[] cachedVanillaMrcpDigest;
+    private byte[] publishedVanillaMrcpDigest;
+    private byte[] publishedVanillaMtagDigest;
     private volatile NetS2cSender netS2cSender;
     private volatile NetS2cSender adapterDefaultNetS2cSender;
     private volatile boolean jeiCheatEnabled;
@@ -1011,6 +1099,16 @@ public final class HostCoreRuntime {
         return jeiPayloadHandler;
     }
 
+    /** Installs or clears the {@link JeiTransferGate} protecting {@code marrow:recipe_transfer}. */
+    public void setJeiTransferGate(JeiTransferGate gate) {
+        this.jeiTransferGate = gate;
+    }
+
+    /** Returns the installed {@link JeiTransferGate}, or {@code null} when unset. */
+    public JeiTransferGate jeiTransferGate() {
+        return this.jeiTransferGate;
+    }
+
     /** Sets the host-side S2C transport for custom-payload responses (for example 48 B JEI results). */
     public void setNetS2cSender(NetS2cSender sender) {
         synchronized (jeiHandlesLock) {
@@ -1226,6 +1324,20 @@ public final class HostCoreRuntime {
                     }
                 }
             }
+            synchronized (portMirrorLock) {
+                DualSpscRing curPort = this.portMirrorRing;
+                if (curPort != null && curPort.address() == 0L) {
+                    DualSpscRing freshPort = allocatePortMirrorRing();
+                    if (freshPort != null && freshPort.address() != 0L) {
+                        migrateRingRecords(curPort, freshPort);
+                        this.portMirrorRing = freshPort;
+                        this.portMirrorPublishPending = true;
+                        reboundAny = true;
+                    } else {
+                        allNonZero = false;
+                    }
+                }
+            }
         }
 
         synchronized (chunkIngestLock) {
@@ -1262,6 +1374,9 @@ public final class HostCoreRuntime {
         }
         if (initialized && this.componentDeltaRing != null) {
             publishComponentDeltaRingIfNeeded();
+        }
+        if (initialized && this.portMirrorRing != null) {
+            publishPortMirrorRingIfNeeded();
         }
     }
 
@@ -1484,6 +1599,9 @@ public final class HostCoreRuntime {
         initialized = true;
         if (this.componentDeltaRing != null) {
             publishComponentDeltaRingIfNeeded();
+        }
+        if (this.portMirrorRing != null) {
+            publishPortMirrorRingIfNeeded();
         }
         if (!hasContentDefs) {
             contentLoaded = false;
@@ -3507,6 +3625,10 @@ public final class HostCoreRuntime {
         hostFrame.putLong(HostAbi.HF_SERVER_TICK, tick);
         int out = dispatchIfActive(HostAbi.HOOK_SERVER_TICK);
         drainServerCommands();
+        if (hasPendingNetC2s()) {
+            dispatchIfActive(HostAbi.HOOK_NET_C2S);
+            drainServerCommands();
+        }
         drainJeiC2sPackets();
         if (dedicatedServer) {
             drainNativeDiag();
@@ -3786,6 +3908,9 @@ public final class HostCoreRuntime {
         if (initialized && backend.isBound() && !shutdownDone) {
             ensureComponentDeltaRing();
             publishComponentDeltaRingIfNeeded();
+            if (this.portMirrorRing != null) {
+                publishPortMirrorRingIfNeeded();
+            }
         }
         // Do not discard unread ChunkIngestRing records at loadLevel completion: spawn chunks
         // published during loadLevel must survive for the first tick (stale records from a prior
@@ -4012,6 +4137,7 @@ public final class HostCoreRuntime {
             componentBridge.clear();
         }
         clearComponentDeltaRing();
+        clearPortMirrorRing();
         if (this.batchMetaPoisonCarryOver) {
             this.pendingClearBatchMetaPoison = true;
         }
@@ -4739,6 +4865,8 @@ public final class HostCoreRuntime {
             pendingS2cNotify = false;
         }
         clearComponentDeltaRingOnShutdown();
+        clearPortMirrorRingOnShutdown();
+        clearShaderBlockStatesRegionOnShutdown();
         synchronized (chunkIngestConsumerLock) {
             synchronized (chunkIngestLock) {
                 this.pendingWorldLoadChunkIngest = false;
@@ -4812,6 +4940,13 @@ public final class HostCoreRuntime {
             jeiHandlesBoundSymbols = null;
             jeiHandlesBoundLoader = null;
         }
+        synchronized (vanillaDataLock) {
+            cachedVanillaMrcp = null;
+            cachedVanillaMrcpDigest = null;
+            publishedVanillaMrcpDigest = null;
+            publishedVanillaMtagDigest = null;
+        }
+        this.jeiTransferGate = null;
         synchronized (jeiRecipeCacheLock) {
             jeiRecipeCacheDirty = true;
             cachedMrcpSourceKey = null;
@@ -4884,6 +5019,9 @@ public final class HostCoreRuntime {
         }
         if (componentDeltaPublishPending && hookBit != HostAbi.HOOK_SHUTDOWN) {
             publishComponentDeltaRingIfNeeded();
+        }
+        if (portMirrorPublishPending && hookBit != HostAbi.HOOK_SHUTDOWN) {
+            publishPortMirrorRingIfNeeded();
         }
         if (hookBit == HostAbi.HOOK_WORLD_GBUFFER) {
             worldGbufferDispatchedThisFrame = true;
@@ -7636,6 +7774,814 @@ public final class HostCoreRuntime {
     }
 
     /**
+     * Returns the off-heap vanilla-container {@link HostAbi#CMD_PORT_MIRROR_SYNC}
+     * {@link DualSpscRing} backing region ({@value #PORT_MIRROR_RING_CAPACITY} bytes of circular
+     * data capacity), lazily allocating it, or {@code null} after shutdown.
+     */
+    public OffHeapRegion portMirrorRing() {
+        DualSpscRing ring = ensurePortMirrorRing();
+        if (ring != null && initialized && backend.isBound()) {
+            publishPortMirrorRingIfNeeded();
+        }
+        return ring != null ? ring.region() : null;
+    }
+
+    /** Returns the native address of the vanilla port mirror ring, or {@code 0L} when unallocated or unpinned. */
+    public long portMirrorRingAddress() {
+        DualSpscRing ring = this.portMirrorRing;
+        return ring != null ? ring.address() : 0L;
+    }
+
+    OffHeapRegion portMirrorRingIfAllocated() {
+        DualSpscRing ring = this.portMirrorRing;
+        return ring != null ? ring.region() : null;
+    }
+
+    DualSpscRing portMirrorSpscRing() {
+        return this.portMirrorRing;
+    }
+
+    /**
+     * Enqueues one {@link VanillaPortBusBridge.InventoryDelta} into the off-heap
+     * {@value #CFG_PORT_MIRROR_RING} ring using raw
+     * {@link VanillaPortBusBridge.InventoryDelta#toPortMirrorSyncPayload()} framing
+     * ({@code 24 B PortMirrorSyncHeader + slot_count * 40 B PortSlotDesc}, with
+     * {@code slot_count == 0} for removals).
+     */
+    public boolean publishPortMirrorDelta(VanillaPortBusBridge.InventoryDelta delta) {
+        if (shutdownDone || delta == null || delta.endpoint == null) {
+            return false;
+        }
+        PortMirrorContainer.Slot[] slots = (delta.kind == VanillaPortBusBridge.InventoryDelta.Kind.REMOVED
+                || delta.summary == null)
+            ? new PortMirrorContainer.Slot[0]
+            : delta.summary.toPortSlots();
+        return publishPortMirrorSync(
+            delta.endpoint.dim,
+            delta.endpoint.face,
+            PortMirrorContainer.PORT_KIND_ITEM,
+            delta.endpoint.pos64(),
+            delta.generation,
+            0,
+            slots
+        );
+    }
+
+    /**
+     * Encodes and pushes one raw {@code CMD_PORT_MIRROR_SYNC} payload ({@code 24 B} header plus
+     * {@code slot_count * 40 B} {@code PortSlotDesc} records; {@code slot_count == 0} removes the
+     * mirrored port) into the off-heap {@value #CFG_PORT_MIRROR_RING} ring for native
+     * {@code world_mirror.ports} ingestion.
+     */
+    public boolean publishPortMirrorSync(
+        int dim, int face, int kind, long pos64, long generation, int flags, PortMirrorContainer.Slot[] slots
+    ) {
+        if (shutdownDone || !PortMirrorContainer.isValidSide(face)) {
+            return false;
+        }
+        int count = (flags & PORT_SYNC_FLAG_REMOVE) != 0 ? 0 : (slots == null ? 0 : slots.length);
+        if (count > PortMirrorContainer.MAX_SLOTS_PER_PORT) {
+            return false;
+        }
+        PortMirrorContainer.Slot[] effective = count == 0 ? new PortMirrorContainer.Slot[0] : slots;
+        byte[] payload = encodePortMirrorSyncPayload(dim, face, kind, pos64, generation, effective);
+        boolean pushed;
+        if (!offHeapAddressesReady && !offHeapRebindFailed) {
+            synchronized (ringRebindLock) {
+                pushed = enqueuePortMirrorLocked(payload);
+            }
+        } else {
+            pushed = enqueuePortMirrorLocked(payload);
+        }
+        if (pushed && initialized && backend.isBound() && portMirrorPublishPending) {
+            publishPortMirrorRingIfNeeded();
+        }
+        return pushed;
+    }
+
+    private DualSpscRing ensurePortMirrorRing() {
+        if (shutdownDone) {
+            return null;
+        }
+        if (offHeapAddressesReady || offHeapRebindFailed) {
+            DualSpscRing existing = this.portMirrorRing;
+            if (existing != null) {
+                return existing;
+            }
+            synchronized (portMirrorLock) {
+                return ensurePortMirrorRingLocked();
+            }
+        }
+        synchronized (ringRebindLock) {
+            synchronized (portMirrorLock) {
+                return ensurePortMirrorRingLocked();
+            }
+        }
+    }
+
+    private DualSpscRing ensurePortMirrorRingLocked() {
+        if (shutdownDone) {
+            return null;
+        }
+        DualSpscRing existing = this.portMirrorRing;
+        if (existing != null) {
+            return existing;
+        }
+        DualSpscRing created = allocatePortMirrorRing();
+        if (created != null) {
+            this.portMirrorRing = created;
+            this.portMirrorPublishPending = true;
+        }
+        return created;
+    }
+
+    private DualSpscRing allocatePortMirrorRing() {
+        long total = DualSpscRing.totalBytesForCapacity(PORT_MIRROR_RING_CAPACITY);
+        OffHeapRegion region = backend.allocAligned(total, HostAbi.ALIGNMENT);
+        if (region == null || region.byteSize() < total) {
+            diagRing.warn("PORT_MIRROR_RING_ALLOC_FAIL", "Failed allocating port mirror ring bytes=" + total);
+            return null;
+        }
+        return DualSpscRing.initialize(region, PORT_MIRROR_RING_CAPACITY);
+    }
+
+    private boolean enqueuePortMirrorLocked(byte[] record) {
+        synchronized (portMirrorLock) {
+            if (shutdownDone) {
+                return false;
+            }
+            DualSpscRing ring = ensurePortMirrorRingLocked();
+            if (ring == null) {
+                return false;
+            }
+            boolean pushed = ring.tryPush(record, 0, record.length);
+            if (!pushed) {
+                diagRing.warn("PORT_MIRROR_RING_FULL", "Dropped CMD_PORT_MIRROR_SYNC snapshot len=" + record.length);
+            }
+            return pushed;
+        }
+    }
+
+    private void publishPortMirrorRingIfNeeded() {
+        if (shutdownDone || !initialized || !backend.isBound()) {
+            return;
+        }
+        synchronized (portMirrorPublishLock) {
+            if (shutdownDone || !initialized || !backend.isBound()) {
+                return;
+            }
+            DualSpscRing ring = this.portMirrorRing;
+            if (ring == null) {
+                this.portMirrorPublishPending = false;
+                return;
+            }
+            long addr = ring.address();
+            long len = ring.region().byteSize();
+            if (addr == 0L || len <= 0L) {
+                if (offHeapRebindFailed) {
+                    this.portMirrorPublishPending = false;
+                }
+                return;
+            }
+            boolean hadDifferentPublished;
+            synchronized (portMirrorLock) {
+                if (shutdownDone || this.portMirrorRing != ring) {
+                    return;
+                }
+                if (this.portMirrorPublishedAddr == addr && this.portMirrorPublishedLen == len) {
+                    this.portMirrorPublishPending = false;
+                    return;
+                }
+                hadDifferentPublished = (this.portMirrorPublishedAddr != 0L);
+            }
+            this.portMirrorPublishPending = false;
+            if (hadDifferentPublished) {
+                try {
+                    backend.setConfig(0L, CFG_PORT_MIRROR_RING, "");
+                } catch (Throwable t) {
+                    rethrowIfVmError(t);
+                    diagRing.warn("PORT_MIRROR_CLEAR_CONFIG_FAIL",
+                        "Failed clearing " + CFG_PORT_MIRROR_RING + " before rebind: " + t);
+                }
+            }
+            String descriptor = Long.toUnsignedString(addr) + ":" + Long.toUnsignedString(len);
+            int rc;
+            try {
+                rc = backend.setConfig(0L, CFG_PORT_MIRROR_RING, descriptor);
+            } catch (Throwable t) {
+                rethrowIfVmError(t);
+                diagRing.warn("PORT_MIRROR_PUBLISH_FAIL", "Failed publishing " + CFG_PORT_MIRROR_RING + ": " + t);
+                return;
+            }
+            if (rc < 0) {
+                diagRing.warn("PORT_MIRROR_PUBLISH_FAIL", "setConfig rejected " + CFG_PORT_MIRROR_RING + " rc=" + rc);
+                return;
+            }
+            synchronized (portMirrorLock) {
+                if (!shutdownDone && this.portMirrorRing == ring) {
+                    this.portMirrorPublishedAddr = addr;
+                    this.portMirrorPublishedLen = len;
+                }
+            }
+        }
+    }
+
+    private void clearPortMirrorRing() {
+        synchronized (portMirrorLock) {
+            DualSpscRing ring = this.portMirrorRing;
+            if (ring == null) {
+                return;
+            }
+            OffHeapRegion region = ring.region();
+            long cap = ring.capacity();
+            long head = region.loadLongAcquire(DualSpscRing.RING_OFF_HEAD);
+            long tail = region.loadLongAcquire(DualSpscRing.RING_OFF_TAIL);
+            long used = head - tail;
+            if (used != 0L && Long.compareUnsigned(used, cap) <= 0) {
+                region.storeLongRelease(DualSpscRing.RING_OFF_TAIL, head);
+            } else if (Long.compareUnsigned(used, cap) > 0) {
+                ring.reset();
+            }
+        }
+    }
+
+    private void clearPortMirrorRingOnShutdown() {
+        DualSpscRing prev;
+        synchronized (portMirrorPublishLock) {
+            boolean wasPublished;
+            synchronized (portMirrorLock) {
+                prev = this.portMirrorRing;
+                wasPublished = (this.portMirrorPublishedAddr != 0L);
+                this.portMirrorRing = null;
+                this.portMirrorPublishPending = false;
+                this.portMirrorPublishedAddr = 0L;
+                this.portMirrorPublishedLen = 0L;
+            }
+            if (wasPublished && backend.isBound()) {
+                try {
+                    backend.setConfig(0L, CFG_PORT_MIRROR_RING, "");
+                } catch (Throwable t) {
+                    rethrowIfVmError(t);
+                    diagRing.warn(
+                        "PORT_MIRROR_CLEAR_CONFIG_FAIL",
+                        "Failed clearing " + CFG_PORT_MIRROR_RING + ": " + t
+                    );
+                }
+            }
+        }
+        if (prev != null) {
+            prev.reset();
+        }
+    }
+
+    /**
+     * Copies UTF-8 LF-delimited {@code Block.BLOCK_STATE_REGISTRY} state strings into a retained
+     * off-heap buffer and publishes {@code "<addr>:<len>"} under
+     * {@value #CFG_SHADER_BLOCK_STATES_REGION} on client runtimes.
+     */
+    public boolean publishShaderBlockStatesRegion(byte[] utf8LfBytes) {
+        if (dedicatedServer || shutdownDone || utf8LfBytes == null || utf8LfBytes.length == 0
+                || backend == null || !backend.isBound()) {
+            return false;
+        }
+        synchronized (blockStatesRegionLock) {
+            if (dedicatedServer || shutdownDone || !backend.isBound()) {
+                return false;
+            }
+            int len = utf8LfBytes.length;
+            OffHeapRegion prev = this.blockStatesRegion;
+            OffHeapRegion allocated = backend.allocAligned((long) len, HostAbi.ALIGNMENT);
+            if (allocated == null || allocated.address() == 0L || allocated.byteSize() < (long) len) {
+                retireOffHeapRegion(allocated, "SHADER_BLOCK_STATES_RETIRE_FAIL");
+                diagRing.warn("SHADER_BLOCK_STATES_ALLOC_FAIL", "Failed allocating block states region len=" + len);
+                return false;
+            }
+            allocated.putBytes(0L, utf8LfBytes, 0, len);
+            backend.releaseFence();
+            long addr = allocated.address();
+            String descriptor = Long.toUnsignedString(addr) + ":" + Integer.toUnsignedString(len);
+            int rc;
+            try {
+                rc = backend.setConfig(0L, CFG_SHADER_BLOCK_STATES_REGION, descriptor);
+            } catch (Throwable t) {
+                rethrowIfVmError(t);
+                retireOffHeapRegion(allocated, "SHADER_BLOCK_STATES_RETIRE_FAIL");
+                diagRing.warn("SHADER_BLOCK_STATES_PUBLISH_FAIL",
+                    "Failed publishing " + CFG_SHADER_BLOCK_STATES_REGION + ": " + t);
+                return false;
+            }
+            if (rc < 0) {
+                retireOffHeapRegion(allocated, "SHADER_BLOCK_STATES_RETIRE_FAIL");
+                diagRing.warn("SHADER_BLOCK_STATES_PUBLISH_FAIL",
+                    "setConfig rejected " + CFG_SHADER_BLOCK_STATES_REGION + " rc=" + rc);
+                return false;
+            }
+            this.blockStatesRegion = allocated;
+            this.blockStatesPublishedAddr = addr;
+            this.blockStatesPublishedLen = len;
+            this.blockStatesPublished = true;
+            if (prev != null && prev != allocated) {
+                retireOffHeapRegion(prev, "SHADER_BLOCK_STATES_RETIRE_FAIL");
+            }
+            return true;
+        }
+    }
+
+    private void retireOffHeapRegion(OffHeapRegion region, String diagCode) {
+        if (region == null) {
+            return;
+        }
+        try {
+            if (region instanceof AutoCloseable) {
+                ((AutoCloseable) region).close();
+            }
+        } catch (Throwable t) {
+            rethrowIfVmError(t);
+            diagRing.warn(diagCode, "Failed retiring off-heap region: " + t);
+        }
+    }
+
+    OffHeapRegion shaderBlockStatesRegionForTest() {
+        synchronized (blockStatesRegionLock) {
+            return this.blockStatesRegion;
+        }
+    }
+
+    private void clearShaderBlockStatesRegionOnShutdown() {
+        synchronized (blockStatesRegionLock) {
+            OffHeapRegion prev = this.blockStatesRegion;
+            boolean wasPublished = this.blockStatesPublished || this.blockStatesPublishedAddr != 0L;
+            this.blockStatesRegion = null;
+            this.blockStatesPublishedAddr = 0L;
+            this.blockStatesPublishedLen = 0;
+            this.blockStatesPublished = false;
+            if (wasPublished && backend != null && backend.isBound()) {
+                try {
+                    backend.setConfig(0L, CFG_SHADER_BLOCK_STATES_REGION, "");
+                } catch (Throwable t) {
+                    rethrowIfVmError(t);
+                    diagRing.warn("SHADER_BLOCK_STATES_CLEAR_FAIL",
+                        "Failed clearing " + CFG_SHADER_BLOCK_STATES_REGION + ": " + t);
+                }
+            }
+            if (prev != null) {
+                retireOffHeapRegion(prev, "SHADER_BLOCK_STATES_RETIRE_FAIL");
+            }
+        }
+    }
+
+    /**
+     * Publishes host-exported vanilla {@code MRC2} recipes and {@code MTAG} item tags under
+     * {@value #CFG_VANILLA_RECIPES_MRC2_HEX} and {@value #CFG_VANILLA_TAGS_MTAG_HEX} (deduplicated
+     * by BLAKE3 digest) and caches the {@code MRC2} blob for {@link #resolveMrcpJeiRecipe}.
+     */
+    public boolean publishVanillaRecipesAndTags(byte[] mrcp2, byte[] mtag) {
+        if (shutdownDone) {
+            return false;
+        }
+        boolean anyPublished = false;
+        synchronized (vanillaDataLock) {
+            if (shutdownDone) {
+                return false;
+            }
+            if (mrcp2 != null && mrcp2.length >= MRCP2_COMPACT_HDR
+                    && Xxh64.le32(mrcp2, 0) == MRCP2_MAGIC && Xxh64.le32(mrcp2, 4) == MRCP2_VERSION) {
+                byte[] dig = blake3Digest(mrcp2);
+                boolean cacheChanged = this.cachedVanillaMrcpDigest == null
+                    || !Blake3.constantTimeEquals(this.cachedVanillaMrcpDigest, 0, dig, 0, Blake3.DIGEST_LEN);
+                if (cacheChanged) {
+                    this.cachedVanillaMrcp = Arrays.copyOf(mrcp2, mrcp2.length);
+                    this.cachedVanillaMrcpDigest = dig;
+                    invalidateJeiRecipeCache();
+                }
+                boolean cfgChanged = this.publishedVanillaMrcpDigest == null
+                    || !Blake3.constantTimeEquals(this.publishedVanillaMrcpDigest, 0, dig, 0, Blake3.DIGEST_LEN);
+                if (cfgChanged && backend != null && backend.isBound()) {
+                    try {
+                        int rc = backend.setConfig(0L, CFG_VANILLA_RECIPES_MRC2_HEX, toLowerHex(mrcp2));
+                        if (rc == 0) {
+                            this.publishedVanillaMrcpDigest = dig;
+                            anyPublished = true;
+                        } else {
+                            diagRing.warn("VANILLA_MRC2_PUBLISH_REJECTED",
+                                "setConfig rejected " + CFG_VANILLA_RECIPES_MRC2_HEX + " bytes=" + mrcp2.length + " rc=" + rc);
+                        }
+                    } catch (Throwable t) {
+                        rethrowIfVmError(t);
+                        diagRing.warn("VANILLA_MRC2_PUBLISH_ERR",
+                            "Failed publishing " + CFG_VANILLA_RECIPES_MRC2_HEX + ": " + t);
+                    }
+                }
+            }
+            if (mtag != null && mtag.length >= MTAG_V1_HEADER_BYTES
+                    && Xxh64.le32(mtag, 0) == MTAG_V1_MAGIC && Xxh64.le32(mtag, 4) == MTAG_V1_VERSION) {
+                byte[] dig = blake3Digest(mtag);
+                boolean cfgChanged = this.publishedVanillaMtagDigest == null
+                    || !Blake3.constantTimeEquals(this.publishedVanillaMtagDigest, 0, dig, 0, Blake3.DIGEST_LEN);
+                if (cfgChanged && backend != null && backend.isBound()) {
+                    try {
+                        int rc = backend.setConfig(0L, CFG_VANILLA_TAGS_MTAG_HEX, toLowerHex(mtag));
+                        if (rc == 0) {
+                            this.publishedVanillaMtagDigest = dig;
+                            anyPublished = true;
+                        } else {
+                            diagRing.warn("VANILLA_MTAG_PUBLISH_REJECTED",
+                                "setConfig rejected " + CFG_VANILLA_TAGS_MTAG_HEX + " bytes=" + mtag.length + " rc=" + rc);
+                        }
+                    } catch (Throwable t) {
+                        rethrowIfVmError(t);
+                        diagRing.warn("VANILLA_MTAG_PUBLISH_ERR",
+                            "Failed publishing " + CFG_VANILLA_TAGS_MTAG_HEX + ": " + t);
+                    }
+                }
+            }
+        }
+        return anyPublished;
+    }
+
+    byte[] cachedVanillaMrcpForTest() {
+        byte[] b = this.cachedVanillaMrcp;
+        return b != null ? Arrays.copyOf(b, b.length) : null;
+    }
+
+    private static byte[] blake3Digest(byte[] data) {
+        Blake3.Hasher h = new Blake3.Hasher();
+        h.update(data, 0, data.length);
+        return h.digest();
+    }
+
+    private static final int MTAG_V1_MAGIC = 0x4741544D;
+    private static final int MTAG_V1_VERSION = 1;
+    private static final int MTAG_V1_HEADER_BYTES = 48;
+    private static final int MTAG_V1_DEF_BYTES = 16;
+
+    /**
+     * Encodes {@code recipes} into the compact 64-byte-header {@code MRC2} v2 format matching
+     * {@code packages/game/datapack/recipes.blood} and {@link MrcpJeiIndex}.
+     */
+    public static byte[] encodeCompactMrcp2(int mcCode, List<ExportedRecipe> recipes) {
+        List<ExportedRecipe> sorted = new ArrayList<ExportedRecipe>();
+        if (recipes != null) {
+            for (int i = 0; i < recipes.size(); i++) {
+                ExportedRecipe r = recipes.get(i);
+                if (r == null || r.recipeIdHash == 0L || r.outputItemHash == 0L || r.outputCount <= 0
+                        || r.kind < 0 || r.kind > 9 || r.slotAtomHashes == null) {
+                    continue;
+                }
+                if (r.kind == 0) {
+                    if (r.width < 1 || r.width > 3 || r.height < 1 || r.height > 3
+                            || r.patternCells == null || r.patternCells.length < r.width * r.height) {
+                        continue;
+                    }
+                }
+                if (r.slotAtomHashes.length > 255) {
+                    continue;
+                }
+                sorted.add(r);
+            }
+        }
+        Collections.sort(sorted, new Comparator<ExportedRecipe>() {
+            @Override
+            public int compare(ExportedRecipe a, ExportedRecipe b) {
+                return Long.compareUnsigned(a.recipeIdHash, b.recipeIdHash);
+            }
+        });
+        List<ExportedRecipe> deduped = new ArrayList<ExportedRecipe>(sorted.size());
+        for (int i = 0; i < sorted.size(); i++) {
+            ExportedRecipe r = sorted.get(i);
+            if (!deduped.isEmpty() && deduped.get(deduped.size() - 1).recipeIdHash == r.recipeIdHash) {
+                continue;
+            }
+            deduped.add(r);
+        }
+
+        int rn = deduped.size();
+        int[] recInOff = new int[rn];
+        int[] recInLen = new int[rn];
+        int[] recOutOff = new int[rn];
+        int[] recShapedIdx = new int[rn];
+
+        List<long[]> flatSlots = new ArrayList<long[]>();
+        List<Integer> flatSlotIndex = new ArrayList<Integer>();
+        List<Long> flatAtoms = new ArrayList<Long>();
+        List<int[]> flatShaped = new ArrayList<int[]>();
+
+        Map<Long, List<Integer>> outCsr = new HashMap<Long, List<Integer>>();
+        Map<Long, List<Integer>> inCsr = new HashMap<Long, List<Integer>>();
+
+        for (int ri = 0; ri < rn; ri++) {
+            ExportedRecipe r = deduped.get(ri);
+            int inOff = flatSlots.size();
+            int localCount = 0;
+            int[] remap = new int[r.slotAtomHashes.length];
+            for (int si = 0; si < r.slotAtomHashes.length; si++) {
+                long[] atoms = r.slotAtomHashes[si];
+                if (atoms == null || atoms.length == 0) {
+                    remap[si] = MRCP2_NO_PATTERN;
+                    continue;
+                }
+                int aOff = flatAtoms.size();
+                int aLen = 0;
+                for (int ai = 0; ai < atoms.length && aLen < 65535; ai++) {
+                    long ah = atoms[ai];
+                    if (ah == 0L) {
+                        continue;
+                    }
+                    boolean dup = false;
+                    for (int prev = 0; prev < aLen; prev++) {
+                        if (flatAtoms.get(aOff + prev).longValue() == ah) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) {
+                        flatAtoms.add(Long.valueOf(ah));
+                        addCsrEdge(inCsr, ah, ri);
+                        aLen++;
+                    }
+                }
+                if (aLen == 0) {
+                    remap[si] = MRCP2_NO_PATTERN;
+                    continue;
+                }
+                remap[si] = localCount++;
+                flatSlots.add(new long[] { aOff, aLen });
+                flatSlotIndex.add(Integer.valueOf(r.kind == 0 ? (localCount - 1) : si));
+            }
+            recInOff[ri] = inOff;
+            recInLen[ri] = localCount;
+            recOutOff[ri] = ri;
+            addCsrEdge(outCsr, r.outputItemHash, ri);
+            if (r.kind == 0) {
+                int[] pat = new int[11];
+                pat[0] = r.width;
+                pat[1] = r.height;
+                Arrays.fill(pat, 2, 11, MRCP2_NO_PATTERN);
+                int cells = r.width * r.height;
+                for (int c = 0; c < cells; c++) {
+                    int orig = r.patternCells[c];
+                    pat[2 + c] = (orig >= 0 && orig < remap.length) ? remap[orig] : MRCP2_NO_PATTERN;
+                }
+                recShapedIdx[ri] = flatShaped.size();
+                flatShaped.add(pat);
+            } else {
+                recShapedIdx[ri] = MRCP2_NO_PATTERN;
+            }
+        }
+
+        List<Long> okKeys = sortedUnsignedKeys(outCsr);
+        int okn = okKeys.size();
+        int oen = countCsrEdges(outCsr, okKeys);
+        List<Long> ikKeys = sortedUnsignedKeys(inCsr);
+        int ikn = ikKeys.size();
+        int ien = countCsrEdges(inCsr, ikKeys);
+
+        int sln = flatSlots.size();
+        int an = flatAtoms.size();
+        int on = rn;
+        int shn = flatShaped.size();
+
+        long payloadOffL = (long) MRCP2_COMPACT_HDR
+            + (long) rn * MRCP2_COMPACT_REC_STRIDE
+            + (long) sln * MRCP2_COMPACT_SLOT_STRIDE
+            + (long) an * MRCP2_COMPACT_ATOM_STRIDE
+            + (long) on * MRCP2_COMPACT_OUT_STRIDE
+            + (long) shn * MRCP2_COMPACT_SHAPED_STRIDE
+            + (long) okn * 8L
+            + (long) (okn + 1) * 4L
+            + (long) oen * 4L
+            + (long) ikn * 8L
+            + (long) (ikn + 1) * 4L
+            + (long) ien * 4L;
+        if (payloadOffL > 64L * 1024L * 1024L) {
+            return new byte[0];
+        }
+        int total = (int) payloadOffL;
+        byte[] out = new byte[total];
+        int p = 0;
+        Xxh64.putLe32(out, p, MRCP2_MAGIC); p += 4;
+        Xxh64.putLe32(out, p, MRCP2_VERSION); p += 4;
+        Xxh64.putLe32(out, p, rn); p += 4;
+        Xxh64.putLe32(out, p, sln); p += 4;
+        Xxh64.putLe32(out, p, an); p += 4;
+        Xxh64.putLe32(out, p, on); p += 4;
+        Xxh64.putLe32(out, p, shn); p += 4;
+        Xxh64.putLe32(out, p, okn); p += 4;
+        Xxh64.putLe32(out, p, oen); p += 4;
+        Xxh64.putLe32(out, p, ikn); p += 4;
+        Xxh64.putLe32(out, p, ien); p += 4;
+        Xxh64.putLe32(out, p, 0); p += 4;
+        Xxh64.putLe32(out, p, 0); p += 4;
+        Xxh64.putLe32(out, p, mcCode); p += 4;
+        Xxh64.putLe32(out, p, MRCP2_COMPACT_HDR); p += 4;
+        Xxh64.putLe32(out, p, total); p += 4;
+
+        for (int ri = 0; ri < rn; ri++) {
+            ExportedRecipe r = deduped.get(ri);
+            putLe64(out, p, r.recipeIdHash); p += 8;
+            putLe64(out, p, r.typeHash); p += 8;
+            Xxh64.putLe32(out, p, recInOff[ri]); p += 4;
+            Xxh64.putLe32(out, p, recOutOff[ri]); p += 4;
+            Xxh64.putLe32(out, p, recShapedIdx[ri]); p += 4;
+            Xxh64.putLe32(out, p, Math.max(0, r.durationTicks)); p += 4;
+            Xxh64.putLe32(out, p, 0); p += 4;
+            Xxh64.putLe32(out, p, Float.floatToRawIntBits(r.experience)); p += 4;
+            Xxh64.putLe32(out, p, 0); p += 4;
+            Xxh64.putLe32(out, p, 0); p += 4;
+            out[p++] = (byte) r.kind;
+            out[p++] = (byte) recInLen[ri];
+            out[p++] = (byte) 1;
+            out[p++] = (byte) 0;
+            Xxh64.putLe32(out, p, 0); p += 4;
+        }
+        for (int si = 0; si < sln; si++) {
+            long[] sl = flatSlots.get(si);
+            Xxh64.putLe32(out, p, (int) sl[0]); p += 4;
+            putU16Le(out, p, (int) sl[1]); p += 2;
+            out[p++] = (byte) (flatSlotIndex.get(si).intValue() & 0xFF);
+            out[p++] = (byte) 0;
+        }
+        for (int ai = 0; ai < an; ai++) {
+            putLe64(out, p, flatAtoms.get(ai).longValue()); p += 8;
+            out[p++] = (byte) MRCP2_COMPACT_ATOM_ITEM;
+            out[p++] = (byte) 0;
+            putU16Le(out, p, 0); p += 2;
+            Xxh64.putLe32(out, p, 1); p += 4;
+        }
+        for (int ri = 0; ri < rn; ri++) {
+            ExportedRecipe r = deduped.get(ri);
+            putLe64(out, p, r.outputItemHash); p += 8;
+            Xxh64.putLe32(out, p, r.outputCount); p += 4;
+            putU16Le(out, p, 0xFFFF); p += 2;
+            out[p++] = (byte) MRCP2_COMPACT_ATOM_ITEM;
+            out[p++] = (byte) 0;
+        }
+        for (int pi = 0; pi < shn; pi++) {
+            int[] pat = flatShaped.get(pi);
+            out[p++] = (byte) pat[0];
+            out[p++] = (byte) pat[1];
+            putU16Le(out, p, 0); p += 2;
+            for (int c = 0; c < 9; c++) {
+                Xxh64.putLe32(out, p, pat[2 + c]); p += 4;
+            }
+        }
+        p = writeCsr(out, p, okKeys, outCsr);
+        writeCsr(out, p, ikKeys, inCsr);
+        return out;
+    }
+
+    private static void addCsrEdge(Map<Long, List<Integer>> csr, long key, int recIdx) {
+        Long k = Long.valueOf(key);
+        List<Integer> list = csr.get(k);
+        if (list == null) {
+            list = new ArrayList<Integer>(2);
+            csr.put(k, list);
+            list.add(Integer.valueOf(recIdx));
+        } else if (list.get(list.size() - 1).intValue() != recIdx) {
+            list.add(Integer.valueOf(recIdx));
+        }
+    }
+
+    private static List<Long> sortedUnsignedKeys(Map<Long, List<Integer>> csr) {
+        List<Long> keys = new ArrayList<Long>(csr.keySet());
+        Collections.sort(keys, new Comparator<Long>() {
+            @Override
+            public int compare(Long a, Long b) {
+                return Long.compareUnsigned(a.longValue(), b.longValue());
+            }
+        });
+        return keys;
+    }
+
+    private static int countCsrEdges(Map<Long, List<Integer>> csr, List<Long> keys) {
+        int total = 0;
+        for (int i = 0; i < keys.size(); i++) {
+            total += csr.get(keys.get(i)).size();
+        }
+        return total;
+    }
+
+    private static int writeCsr(byte[] out, int p, List<Long> keys, Map<Long, List<Integer>> csr) {
+        for (int i = 0; i < keys.size(); i++) {
+            putLe64(out, p, keys.get(i).longValue()); p += 8;
+        }
+        int off = 0;
+        Xxh64.putLe32(out, p, 0); p += 4;
+        for (int i = 0; i < keys.size(); i++) {
+            off += csr.get(keys.get(i)).size();
+            Xxh64.putLe32(out, p, off); p += 4;
+        }
+        for (int i = 0; i < keys.size(); i++) {
+            List<Integer> edges = csr.get(keys.get(i));
+            for (int j = 0; j < edges.size(); j++) {
+                Xxh64.putLe32(out, p, edges.get(j).intValue()); p += 4;
+            }
+        }
+        return p;
+    }
+
+    /**
+     * Encodes item tags ({@code tagHash -> memberItemHashes}) into the {@code MTAG} v1 CSR format
+     * matching {@code packages/game/datapack/tags.blood} ({@code TagRegistryKind.Item = 1}).
+     */
+    public static byte[] encodeMtagV1(Map<Long, long[]> itemTags) {
+        List<Long> tagKeys = new ArrayList<Long>();
+        if (itemTags != null) {
+            for (Long k : itemTags.keySet()) {
+                if (k != null && k.longValue() != 0L) {
+                    tagKeys.add(k);
+                }
+            }
+        }
+        Collections.sort(tagKeys, new Comparator<Long>() {
+            @Override
+            public int compare(Long a, Long b) {
+                return Long.compareUnsigned(a.longValue(), b.longValue());
+            }
+        });
+        int tagN = tagKeys.size();
+        int[] memOffs = new int[tagN];
+        int[] memLens = new int[tagN];
+        List<Long> allMembers = new ArrayList<Long>();
+        for (int i = 0; i < tagN; i++) {
+            long[] raw = itemTags.get(tagKeys.get(i));
+            memOffs[i] = allMembers.size();
+            if (raw == null || raw.length == 0) {
+                memLens[i] = 0;
+                continue;
+            }
+            Long[] boxed = new Long[raw.length];
+            int n = 0;
+            for (int j = 0; j < raw.length; j++) {
+                if (raw[j] != 0L) {
+                    boxed[n++] = Long.valueOf(raw[j]);
+                }
+            }
+            Arrays.sort(boxed, 0, n, new Comparator<Long>() {
+                @Override
+                public int compare(Long a, Long b) {
+                    return Long.compareUnsigned(a.longValue(), b.longValue());
+                }
+            });
+            int kept = 0;
+            for (int j = 0; j < n; j++) {
+                if (kept > 0 && allMembers.get(allMembers.size() - 1).longValue() == boxed[j].longValue()) {
+                    continue;
+                }
+                allMembers.add(boxed[j]);
+                kept++;
+            }
+            memLens[i] = kept;
+        }
+        int memN = allMembers.size();
+        byte[] out = new byte[MTAG_V1_HEADER_BYTES + tagN * MTAG_V1_DEF_BYTES + memN * 8];
+        int p = 0;
+        Xxh64.putLe32(out, p, MTAG_V1_MAGIC); p += 4;
+        Xxh64.putLe32(out, p, MTAG_V1_VERSION); p += 4;
+        Xxh64.putLe32(out, p, tagN); p += 4;
+        Xxh64.putLe32(out, p, memN); p += 4;
+        // kind_offs[0..5]: Block=[0,0), Item=[0,tagN), Fluid/EntityType/Biome=[tagN,tagN).
+        Xxh64.putLe32(out, p, 0); p += 4;
+        Xxh64.putLe32(out, p, 0); p += 4;
+        Xxh64.putLe32(out, p, tagN); p += 4;
+        Xxh64.putLe32(out, p, tagN); p += 4;
+        Xxh64.putLe32(out, p, tagN); p += 4;
+        Xxh64.putLe32(out, p, tagN); p += 4;
+        Xxh64.putLe32(out, p, 0); p += 4;
+        Xxh64.putLe32(out, p, 0); p += 4;
+        for (int i = 0; i < tagN; i++) {
+            putLe64(out, p, tagKeys.get(i).longValue()); p += 8;
+            Xxh64.putLe32(out, p, memOffs[i]); p += 4;
+            Xxh64.putLe32(out, p, memLens[i]); p += 4;
+        }
+        for (int i = 0; i < memN; i++) {
+            putLe64(out, p, allMembers.get(i).longValue()); p += 8;
+        }
+        return out;
+    }
+
+    /** Returns the canonical category hash for compact {@code MRC2} recipe kind {@code 0..6}. */
+    public static long vanillaRecipeCategoryHash(int mrcpKind) {
+        switch (mrcpKind) {
+            case 0:
+            case 1:
+                return Xxh64.hash("minecraft:crafting");
+            case 2:
+                return Xxh64.hash("minecraft:smelting");
+            case 3:
+                return Xxh64.hash("minecraft:blasting");
+            case 4:
+                return Xxh64.hash("minecraft:smoking");
+            case 5:
+                return Xxh64.hash("minecraft:campfire_cooking");
+            case 6:
+                return Xxh64.hash("minecraft:stonecutting");
+            default:
+                return 0L;
+        }
+    }
+
+    /**
      * Returns the lazily bound {@link VanillaJeiTransferBridge.ReflectiveHandles} for the active
      * {@link SymbolTable} and default client {@link ClassLoader} (zero startup/idle cost).
      */
@@ -8096,28 +9042,71 @@ public final class HostCoreRuntime {
         return frame;
     }
 
-    private byte[] popNextJeiC2sLocked(long[] metaOut) {
+    private boolean hasPendingNetC2s() {
+        if (shutdownDone) {
+            return false;
+        }
+        OffHeapRegion arena = this.packetArena;
+        if (arena == null) {
+            return false;
+        }
+        long r = arena.loadLongAcquire(HostAbi.PACKET_C2S_OFF + HostAbi.RING_READ_OFF);
+        long w = arena.loadLongAcquire(HostAbi.PACKET_C2S_OFF + HostAbi.RING_WRITE_OFF);
+        return r != w;
+    }
+
+    private boolean allowsVanillaRecipeTransfer(long senderPlayerId) {
+        if (this.activeScreenOpen) {
+            if (!dedicatedServer) {
+                return false;
+            }
+            int activePid = this.activeScreenPlayer;
+            if (activePid == 0 || (senderPlayerId != 0L && activePid == (int) senderPlayerId)) {
+                return false;
+            }
+        }
+        JeiTransferGate gate = this.jeiTransferGate;
+        if (gate != null) {
+            try {
+                if (!gate.allowsVanillaRecipeTransfer(senderPlayerId)) {
+                    return false;
+                }
+            } catch (Throwable t) {
+                rethrowIfVmError(t);
+                diagRing.warn("JEI_TRANSFER_GATE_FAIL", "JeiTransferGate threw: " + t);
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private boolean peekJeiC2sHeadLocked(long[] metaOut) {
+        synchronized (packetArenaLock) {
+            OffHeapRegion cur = this.packetArena;
+            return cur != null && peekPacketArenaMeta(cur, HostAbi.PACKET_C2S_OFF, metaOut);
+        }
+    }
+
+    private byte[] popJeiC2sChannelLocked(long wantChan, long[] metaOut) {
         synchronized (packetArenaLock) {
             OffHeapRegion cur = this.packetArena;
             if (cur == null) {
                 return null;
             }
-            long headChan = peekPacketArenaChannel(cur, HostAbi.PACKET_C2S_OFF);
-            if (headChan == CHANNEL_HASH_RECIPE_TRANSFER || headChan == CHANNEL_HASH_JEI_UTILITY) {
-                byte[] payload = tryPopPacketArena(cur, HostAbi.PACKET_C2S_OFF, headChan, metaOut);
-                if (payload != null) {
-                    metaOut[2] = headChan;
-                }
-                return payload;
+            byte[] payload = tryPopPacketArena(cur, HostAbi.PACKET_C2S_OFF, wantChan, metaOut);
+            if (payload != null) {
+                metaOut[2] = wantChan;
             }
-            return null;
+            return payload;
         }
     }
 
     /**
      * Drains contiguous head-of-line JEI C2S packets ({@code marrow:recipe_transfer} and
      * {@code marrow:jei_utility}) from {@code PacketArena} into the installed {@link JeiPayloadHandler}.
-     * Leaves unrelated channels untouched at the head of the queue.
+     * Leaves unrelated channels untouched at the head of the queue, and leaves
+     * {@code marrow:recipe_transfer} untouched while a Marrow mod screen is open or when the
+     * installed {@link JeiTransferGate} rejects vanilla handling.
      */
     public int drainJeiC2sPackets() {
         JeiPayloadHandler handler = this.jeiPayloadHandler;
@@ -8125,26 +9114,40 @@ public final class HostCoreRuntime {
             return 0;
         }
         if (offHeapAddressesReady || offHeapRebindFailed) {
-            OffHeapRegion arena = this.packetArena;
-            if (arena == null) {
-                return 0;
-            }
-            long r = arena.loadLongAcquire(HostAbi.PACKET_C2S_OFF + HostAbi.RING_READ_OFF);
-            long w = arena.loadLongAcquire(HostAbi.PACKET_C2S_OFF + HostAbi.RING_WRITE_OFF);
-            if (r == w) {
+            if (!hasPendingNetC2s()) {
                 return 0;
             }
         }
         int drained = 0;
         long[] meta = new long[3];
         while (drained < MAX_DRAIN_PER_CALL && !shutdownDone) {
+            final boolean hasHead;
+            if (!offHeapAddressesReady && !offHeapRebindFailed) {
+                synchronized (ringRebindLock) {
+                    hasHead = peekJeiC2sHeadLocked(meta);
+                }
+            } else {
+                hasHead = peekJeiC2sHeadLocked(meta);
+            }
+            if (!hasHead) {
+                break;
+            }
+            long headChan = meta[2];
+            if (headChan == CHANNEL_HASH_RECIPE_TRANSFER) {
+                long peekSender = Integer.toUnsignedLong((int) meta[0]);
+                if (!allowsVanillaRecipeTransfer(peekSender)) {
+                    break;
+                }
+            } else if (headChan != CHANNEL_HASH_JEI_UTILITY) {
+                break;
+            }
             final byte[] payload;
             if (!offHeapAddressesReady && !offHeapRebindFailed) {
                 synchronized (ringRebindLock) {
-                    payload = popNextJeiC2sLocked(meta);
+                    payload = popJeiC2sChannelLocked(headChan, meta);
                 }
             } else {
-                payload = popNextJeiC2sLocked(meta);
+                payload = popJeiC2sChannelLocked(headChan, meta);
             }
             if (payload == null) {
                 break;
@@ -8447,33 +9450,36 @@ public final class HostCoreRuntime {
         }
     }
 
+    private static void addUniqueMrcpSection(List<byte[]> sections, List<byte[]> digests, byte[] sec) {
+        if (sec == null || sec.length < 4 || Xxh64.le32(sec, 0) != MRCP2_MAGIC) {
+            return;
+        }
+        byte[] dig = blake3Digest(sec);
+        for (int i = 0; i < digests.size(); i++) {
+            if (Blake3.constantTimeEquals(digests.get(i), 0, dig, 0, Blake3.DIGEST_LEN)) {
+                return;
+            }
+        }
+        digests.add(dig);
+        sections.add(sec);
+    }
+
     private MrcpJeiIndex loadMrcpJeiIndex() {
         byte[] queried = backend.isBound() ? queryBytes(HostAbi.QUERY_CLOT_SECTION, SECT_RECIPE_GRAPH) : null;
-        if (queried != null && queried.length >= 4 && Xxh64.le32(queried, 0) == MRCP2_MAGIC) {
-            Blake3.Hasher hasher = new Blake3.Hasher();
-            hasher.update(queried, 0, queried.length);
-            byte[] digest = hasher.digest();
-            synchronized (jeiRecipeCacheLock) {
-                if (!jeiRecipeCacheDirty && "query".equals(cachedMrcpSourceKey)
-                    && cachedMrcpDigest != null && cachedMrcpIndex != null
-                    && Blake3.constantTimeEquals(cachedMrcpDigest, 0, digest, 0, Blake3.DIGEST_LEN)) {
-                    return cachedMrcpIndex;
-                }
-            }
-            MrcpJeiIndex parsed = MrcpJeiIndex.parseAll(Collections.singletonList(queried), diagRing);
-            synchronized (jeiRecipeCacheLock) {
-                cachedMrcpSourceKey = "query";
-                cachedMrcpDigest = digest;
-                cachedMrcpIndex = parsed;
-                jeiRecipeCacheDirty = false;
-            }
-            return parsed;
+        if (queried != null && (queried.length < 4 || Xxh64.le32(queried, 0) != MRCP2_MAGIC)) {
+            queried = null;
         }
+        byte[] queriedDigest = queried != null ? blake3Digest(queried) : null;
+        byte[] vanilla = this.cachedVanillaMrcp;
+        byte[] vanillaDigest = this.cachedVanillaMrcpDigest;
         List<Path> clots = activeClotPaths();
-        if (clots.isEmpty()) {
+        if (queried == null && vanilla == null && clots.isEmpty()) {
             return null;
         }
-        StringBuilder keySb = new StringBuilder("files:");
+        StringBuilder keySb = new StringBuilder("mrcp:");
+        if (queriedDigest != null) {
+            keySb.append("q=").append(toLowerHex(queriedDigest)).append(';');
+        }
         for (int i = 0; i < clots.size(); i++) {
             Path clot = clots.get(i);
             keySb.append(clot.toString()).append(':');
@@ -8484,20 +9490,26 @@ public final class HostCoreRuntime {
             }
             keySb.append(';');
         }
+        if (vanilla != null && vanillaDigest != null) {
+            keySb.append("v=").append(toLowerHex(vanillaDigest)).append(';');
+        }
         String sourceKey = keySb.toString();
         synchronized (jeiRecipeCacheLock) {
             if (!jeiRecipeCacheDirty && sourceKey.equals(cachedMrcpSourceKey)) {
                 return cachedMrcpIndex;
             }
         }
-        List<byte[]> sections = new ArrayList<byte[]>(clots.size());
+        List<byte[]> sections = new ArrayList<byte[]>(clots.size() + 2);
+        List<byte[]> digests = new ArrayList<byte[]>(clots.size() + 2);
+        if (queried != null) {
+            digests.add(queriedDigest);
+            sections.add(queried);
+        }
         for (int i = 0; i < clots.size(); i++) {
             Path clot = clots.get(i);
             try {
                 byte[] sec = ClotReader.readSection(clot, SECT_RECIPE_GRAPH);
-                if (sec != null && sec.length >= 4 && Xxh64.le32(sec, 0) == MRCP2_MAGIC) {
-                    sections.add(sec);
-                }
+                addUniqueMrcpSection(sections, digests, sec);
             } catch (IOException | IllegalArgumentException e) {
                 diagRing.warn(
                     "JEI_MRCP_READ_FAIL",
@@ -8505,10 +9517,13 @@ public final class HostCoreRuntime {
                 );
             }
         }
+        if (vanilla != null) {
+            addUniqueMrcpSection(sections, digests, vanilla);
+        }
         MrcpJeiIndex parsed = sections.isEmpty() ? null : MrcpJeiIndex.parseAll(sections, diagRing);
         synchronized (jeiRecipeCacheLock) {
             cachedMrcpSourceKey = sourceKey;
-            cachedMrcpDigest = null;
+            cachedMrcpDigest = queriedDigest;
             cachedMrcpIndex = parsed;
             jeiRecipeCacheDirty = false;
         }

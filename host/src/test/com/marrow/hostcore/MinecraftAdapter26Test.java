@@ -105,6 +105,7 @@ public final class MinecraftAdapter26Test {
             testOpaquePortBusRebuildAndResolverEpoch26(tmp);
             testDropSuppressionNetS2cAndBeforeWorldLoad26(tmp);
             testScreenClosePauseBlockColorsAndPatchCache26(tmp);
+            testTrackF2PlacementFaceHudDeferAndInput26(tmp);
         } finally {
             deleteRecursive(tmp);
             MinecraftAdapter26 cur = MinecraftAdapter26.active();
@@ -6671,6 +6672,134 @@ public final class MinecraftAdapter26Test {
         } finally {
             adS.uninstall();
             rtS.shutdown();
+            ProxyBlockFactory.resetRuntimeStateForTest();
+        }
+    }
+
+    public static final class F2Dir26 {
+        public final int id3d;
+        public F2Dir26(int id3d) { this.id3d = id3d; }
+        public int get3DDataValue() { return id3d; }
+    }
+    public static final class F2Pos26 {
+        public final long packed;
+        public F2Pos26(int x, int y, int z) { this.packed = WorldEventGate.packBlockPos(x, y, z); }
+        public long asLong() { return packed; }
+    }
+    public static final class F2Level26 {
+        public boolean isClientSide() { return false; }
+    }
+    public static final class F2Uoc26 {
+        public final F2Level26 level;
+        public final F2Pos26 pos;
+        public final F2Dir26 face;
+        public F2Uoc26(F2Level26 level, F2Pos26 pos, F2Dir26 face) {
+            this.level = level; this.pos = pos; this.face = face;
+        }
+        public F2Level26 getLevel() { return level; }
+        public F2Pos26 getClickedPos() { return pos; }
+        public F2Dir26 getClickedFace() { return face; }
+    }
+    public static final class F2Btn26 {
+        public final int button;
+        public F2Btn26(int button) { this.button = button; }
+        public int button() { return button; }
+        public int modifiers() { return 0; }
+    }
+    public static final class F2Mc26 {
+        public Object screen;
+    }
+    public static final class F2Gui26 {}
+
+    private static void testTrackF2PlacementFaceHudDeferAndInput26(Path tmp) throws Exception {
+        String cDir = F2Dir26.class.getName().replace('.', '/');
+        String cPos = F2Pos26.class.getName().replace('.', '/');
+        String cLvl = F2Level26.class.getName().replace('.', '/');
+        String cUoc = F2Uoc26.class.getName().replace('.', '/');
+        String cBtn = F2Btn26.class.getName().replace('.', '/');
+        String cMc = F2Mc26.class.getName().replace('.', '/');
+        String cGui = F2Gui26.class.getName().replace('.', '/');
+        byte[] mv = buildV13Mvmap26(
+            new String[][] {
+                { "net/minecraft/core/Direction", cDir },
+                { "net/minecraft/core/BlockPos", cPos },
+                { Mc26PatchPlan.CLS_LEVEL, cLvl },
+                { "net/minecraft/world/item/context/UseOnContext", cUoc },
+                { "net/minecraft/client/input/MouseButtonInfo", cBtn },
+                { Mc26PatchPlan.CLS_MINECRAFT, cMc },
+                { Mc26PatchPlan.CLS_GUI, cGui },
+            },
+            new String[][] {
+                { Mc26PatchPlan.CLS_MINECRAFT, "screen", "screen", "Ljava/lang/Object;" },
+            },
+            new String[][] {
+                { "net/minecraft/core/Direction", "get3DDataValue", "()I", "get3DDataValue", "()I" },
+                { "net/minecraft/core/BlockPos", "asLong", "()J", "asLong", "()J" },
+                { Mc26PatchPlan.CLS_LEVEL, "isClientSide", "()Z", "isClientSide", "()Z" },
+                { "net/minecraft/world/item/context/UseOnContext", "getLevel",
+                    "()Lnet/minecraft/world/level/Level;", "getLevel", "()L" + cLvl + ";" },
+                { "net/minecraft/world/item/context/UseOnContext", "getClickedPos",
+                    "()Lnet/minecraft/core/BlockPos;", "getClickedPos", "()L" + cPos + ";" },
+                { "net/minecraft/world/item/context/UseOnContext", "getClickedFace",
+                    "()Lnet/minecraft/core/Direction;", "getClickedFace", "()L" + cDir + ";" },
+                { "net/minecraft/client/input/MouseButtonInfo", "button", "()I", "button", "()I" },
+                { "net/minecraft/client/input/MouseButtonInfo", "modifiers", "()I", "modifiers", "()I" },
+            }
+        );
+        MockBackend b = new MockBackend();
+        final List<Integer> faces = new ArrayList<Integer>();
+        final AtomicInteger hudCalls = new AtomicInteger();
+        final AtomicInteger inputOut = new AtomicInteger();
+        b.hooksMask = HostAbi.HOOK_BLOCK_PLACE | HostAbi.HOOK_HUD_2D | HostAbi.HOOK_INPUT;
+        b.onDispatch = new MockBackend.DispatchCallback() {
+            @Override
+            public int onDispatch(OffHeapRegion frame, long hookBit) {
+                if (hookBit == HostAbi.HOOK_BLOCK_PLACE) {
+                    faces.add(Integer.valueOf(frame.getInt(HostAbi.HF_CLICKED_FACE)));
+                } else if (hookBit == HostAbi.HOOK_HUD_2D) {
+                    hudCalls.incrementAndGet();
+                } else if (hookBit == HostAbi.HOOK_INPUT) {
+                    return inputOut.get();
+                }
+                return 0;
+            }
+        };
+        HostCoreRuntime rt = new HostCoreRuntime(b, tmp.resolve("f2-26"), HostAbi.MC_26_1_2, true, false, false);
+        MinecraftAdapter26 ad = new MinecraftAdapter26(rt);
+        try {
+            rt.loadMappings(mv);
+            rt.init(1L);
+            ad.install();
+            F2Level26 lvl = new F2Level26();
+            F2Pos26 pos = new F2Pos26(12, 70, -3);
+            Object baseSt = new Object();
+            ProxyBlockFactory.getStateForPlacement(new Object(), 2, baseSt, new F2Uoc26(lvl, pos, new F2Dir26(5)), HostAbi.MC_26_1_2);
+            ad.onBlockPlace(2, baseSt, lvl, pos, null, null, HostAbi.MC_26_1_2);
+            check(!faces.isEmpty() && faces.get(faces.size() - 1).intValue() == 5,
+                "26.1.2 onBlockPlace carries clicked face 5 (EAST) from PlacementHandler");
+
+            // With vanilla screen open, onGuiExtractTail defers HOOK_HUD_2D until onPreFlipFrame.
+            F2Mc26 mc = new F2Mc26();
+            mc.screen = new Object();
+            ad.onFrameBegin(mc);
+            MinecraftAdapter26.onGuiExtractTail(new F2Gui26(), null, null);
+            checkEq(0L, hudCalls.get(), "26.1.2 onGuiExtractTail defers HOOK_HUD_2D while vanilla screen open");
+            MinecraftAdapter26.onPreFlipFrame(mc);
+            checkEq(1L, hudCalls.get(), "26.1.2 onPreFlipFrame dispatches HOOK_HUD_2D once above screen");
+            MinecraftAdapter26.onPreFlipFrame(mc);
+            checkEq(1L, hudCalls.get(), "26.1.2 onPreFlipFrame does not double-fire in same frame");
+
+            // Cancelled mouse press over vanilla screen suppresses matching release.
+            inputOut.set(HostAbi.OUT_CANCEL_EVENT);
+            check(MinecraftAdapter26.onMouseButton(null, 1L, new F2Btn26(0), 1), "26.1.2 cancelled press vetoed");
+            inputOut.set(0);
+            check(MinecraftAdapter26.onMouseButton(null, 1L, new F2Btn26(0), 0),
+                "26.1.2 matching release suppressed after cancelled press");
+            check(!MinecraftAdapter26.onMouseButton(null, 1L, new F2Btn26(0), 0),
+                "26.1.2 subsequent release not suppressed");
+        } finally {
+            ad.uninstall();
+            rt.shutdown();
             ProxyBlockFactory.resetRuntimeStateForTest();
         }
     }

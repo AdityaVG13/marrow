@@ -2105,6 +2105,88 @@ public final class VanillaPortBusBridge {
         return false;
     }
 
+    /**
+     * Returns all currently tracked {@link EndpointKey}s at block coordinates {@code (dim, x, y, z)}
+     * (excluding {@code excludeFace} when {@code excludeFace >= 0}), or an empty list when none exist.
+     */
+    public List<EndpointKey> trackedEndpointsAt(int dim, int x, int y, int z, int excludeFace) {
+        List<EndpointKey> hits = null;
+        synchronized (trackerLock) {
+            if (tracked.isEmpty()) {
+                return Collections.emptyList();
+            }
+            for (EndpointKey k : tracked.keySet()) {
+                if (k.dim == dim && k.x == x && k.y == y && k.z == z && k.face != excludeFace) {
+                    if (hits == null) {
+                        hits = new ArrayList<EndpointKey>(2);
+                    }
+                    hits.add(k);
+                }
+            }
+        }
+        return hits != null ? hits : Collections.<EndpointKey>emptyList();
+    }
+
+    /**
+     * Removes all currently tracked endpoints whose block coordinates fall inside chunk
+     * {@code (dim, cx, cz)}, emitting and returning one {@link InventoryDelta.Kind#REMOVED} delta
+     * per removed endpoint so mirrors purge unloaded containers.
+     */
+    public List<InventoryDelta> untrackChunk(int dim, int cx, int cz) {
+        List<InventoryDelta> deltas = null;
+        List<SlotSnapshot[]> removedSlots = null;
+        synchronized (trackerLock) {
+            if (tracked.isEmpty()) {
+                return Collections.emptyList();
+            }
+            Iterator<Map.Entry<EndpointKey, TrackedEndpoint>> it = tracked.entrySet().iterator();
+            while (it.hasNext()) {
+                Map.Entry<EndpointKey, TrackedEndpoint> entry = it.next();
+                EndpointKey k = entry.getKey();
+                if (k.dim == dim && (k.x >> 4) == cx && (k.z >> 4) == cz) {
+                    TrackedEndpoint prev = entry.getValue();
+                    List<SlotDelta> slotDeltas = diffSlotsRemoved(prev.slots);
+                    if (deltas == null) {
+                        deltas = new ArrayList<InventoryDelta>();
+                        removedSlots = new ArrayList<SlotSnapshot[]>();
+                    }
+                    deltas.add(new InventoryDelta(
+                        k, InventoryDelta.Kind.REMOVED, prev.generation, prev.generation + 1L,
+                        prev.fingerprint, 0L, null, slotDeltas));
+                    removedSlots.add(prev.slots);
+                    it.remove();
+                }
+            }
+        }
+        if (deltas == null) {
+            return Collections.emptyList();
+        }
+        for (int i = 0; i < removedSlots.size(); i++) {
+            releaseSlots(removedSlots.get(i));
+        }
+        for (int i = 0; i < deltas.size(); i++) {
+            notifyDelta(deltas.get(i));
+        }
+        return deltas;
+    }
+
+    /**
+     * Forces a fresh snapshot publication for {@code key} even when the local tracker baseline
+     * already matches {@code container} (for example after a partial or rejected
+     * {@link HostAbi#CMD_STORAGE_TRANSFER} whose optimistic native mirror must be reconciled).
+     */
+    public InventoryDelta forceRepublishEndpoint(EndpointKey key, Object container) {
+        Objects.requireNonNull(key, "key");
+        boolean wasTracked = untrackEndpoint(key);
+        InventoryDelta delta = pollEndpoint(key, container);
+        if (delta == null && wasTracked) {
+            delta = new InventoryDelta(
+                key, InventoryDelta.Kind.REMOVED, 1L, 2L, 0L, 0L, null, Collections.<SlotDelta>emptyList());
+            notifyDelta(delta);
+        }
+        return delta;
+    }
+
     /** Removes all tracked endpoints belonging to {@code dim} and returns how many were removed. */
     public int clearDimension(int dim) {
         List<SlotSnapshot[]> removedSlots = null;

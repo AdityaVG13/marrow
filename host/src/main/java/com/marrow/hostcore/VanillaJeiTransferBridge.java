@@ -618,6 +618,35 @@ public final class VanillaJeiTransferBridge {
         }
 
         /**
+         * Returns {@code true} when {@code menu} is a genuine supported vanilla container menu
+         * eligible for {@link VanillaJeiTransferBridge}. When {@code menu} is the player's own
+         * always-present {@code inventoryMenu}, requires {@code requireScreenForInventory} to be
+         * satisfied by an open vanilla screen so closing/opening a Blood mod screen (or walking in
+         * the world) never hijacks {@code marrow:recipe_transfer}.
+         */
+        public static boolean isGenuineVanillaContainerMenu(
+            Object menu,
+            Object inventoryMenu,
+            boolean marrowScreenOpen,
+            boolean vanillaScreenOpen,
+            boolean checkClientScreenForInventory,
+            SymbolTable symbols
+        ) {
+            if (marrowScreenOpen || menu == null || VanillaPortBusBridge.isMarrowProxy(menu)) {
+                return false;
+            }
+            VanillaMenuLayout layout = classify(menu, symbols);
+            if (layout == null) {
+                return false;
+            }
+            if ((layout == INVENTORY || (inventoryMenu != null && menu == inventoryMenu))
+                && checkClientScreenForInventory && !vanillaScreenOpen) {
+                return false;
+            }
+            return true;
+        }
+
+        /**
          * Classifies a server menu class (walking superclasses up to {@link Object})
          * via {@code symbols} and canonical Mojang/1.7.10 internal names.
          */

@@ -72,6 +72,7 @@ public final class VanillaPortBusBridgeTest {
         testKeyedTransferFlushesExternalEditsBeforeRefresh();
         testKeyedTransferRejectsOnPreTransferPollReadFailure();
         testEpochStackSerializerOwningVsReadOnly();
+        testTrackedEndpointsAtUntrackChunkAndForceRepublish();
 
         System.out.println("[VanillaPortBusBridgeTest] passed=" + passed + " failed=" + failed);
         if (failed > 0) {
@@ -3265,5 +3266,53 @@ public final class VanillaPortBusBridgeTest {
         eq(1, intern.refCount(metaId), "direct internStack holds exactly 1 ref");
         check(intern.release(metaId), "caller releases direct metaId");
         eq(0, intern.refCount(metaId), "refCount drops to 0 after caller release");
+    }
+
+    private static void testTrackedEndpointsAtUntrackChunkAndForceRepublish() {
+        MockOps ops = new MockOps();
+        VanillaPortBusBridge bridge = new VanillaPortBusBridge(ops, new ComponentInternBridge(), ops.serializer(), null);
+        final List<InventoryDelta> events = new ArrayList<InventoryDelta>();
+        bridge.setDeltaListener(new DeltaListener() {
+            @Override public void onInventoryDelta(InventoryDelta delta) { events.add(delta); }
+        });
+        SimpleMockContainer chestA = new SimpleMockContainer(3, 64);
+        chestA.putRaw(0, new MockStack("minecraft:iron_ingot", 8, 64, null));
+        SimpleMockContainer chestB = new SimpleMockContainer(3, 64);
+        chestB.putRaw(0, new MockStack("minecraft:oak_planks", 4, 64, null));
+
+        EndpointKey aWest = new EndpointKey(0, 5, 64, 7, VanillaPortBusBridge.FACE_WEST);
+        EndpointKey aEast = new EndpointKey(0, 5, 64, 7, VanillaPortBusBridge.FACE_EAST);
+        EndpointKey bUp = new EndpointKey(0, 20, 64, 7, VanillaPortBusBridge.FACE_UP);
+
+        check(bridge.pollEndpoint(aWest, chestA) != null, "poll aWest emits ADDED");
+        check(bridge.pollEndpoint(aEast, chestA) != null, "poll aEast emits ADDED");
+        check(bridge.pollEndpoint(bUp, chestB) != null, "poll bUp emits ADDED");
+        eq(3, events.size(), "3 ADDED deltas emitted");
+
+        List<EndpointKey> siblings = bridge.trackedEndpointsAt(0, 5, 64, 7, VanillaPortBusBridge.FACE_WEST);
+        eq(1, siblings.size(), "trackedEndpointsAt excludes requested face");
+        eq(aEast, siblings.get(0), "trackedEndpointsAt returns sibling face");
+
+        // Unchanged poll emits null, while forceRepublishEndpoint emits a fresh snapshot for reconciliation.
+        check(bridge.pollEndpoint(aWest, chestA) == null, "unchanged poll emits null");
+        InventoryDelta forced = bridge.forceRepublishEndpoint(aWest, chestA);
+        check(forced != null && forced.summary != null && forced.summary.totalItemCount == 8L,
+            "forceRepublishEndpoint republishes snapshot even when baseline matches");
+        eq(4, events.size(), "forceRepublishEndpoint notifies DeltaListener");
+
+        // untrackChunk(0, 0, 0) removes aWest & aEast and leaves bUp (chunk 1, 0) intact.
+        List<InventoryDelta> removed = bridge.untrackChunk(0, 0, 0);
+        eq(2, removed.size(), "untrackChunk removed both endpoints in chunk (0,0)");
+        for (int i = 0; i < removed.size(); i++) {
+            eq(InventoryDelta.Kind.REMOVED, removed.get(i).kind, "untrackChunk delta kind is REMOVED");
+        }
+        check(!bridge.isTracked(aWest) && !bridge.isTracked(aEast), "chunk (0,0) endpoints untracked");
+        check(bridge.isTracked(bUp), "chunk (1,0) endpoint preserved");
+        eq(6, events.size(), "untrackChunk notified DeltaListener twice");
+
+        // forceRepublishEndpoint on removed container emits REMOVED.
+        InventoryDelta gone = bridge.forceRepublishEndpoint(bUp, null);
+        check(gone != null && gone.kind == InventoryDelta.Kind.REMOVED, "forceRepublishEndpoint emits REMOVED when absent");
+        check(!bridge.isTracked(bUp), "absent endpoint removed");
     }
 }

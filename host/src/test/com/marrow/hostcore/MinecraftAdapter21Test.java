@@ -115,6 +115,7 @@ public final class MinecraftAdapter21Test {
         testCodecMapWrapDropSuppressionAndScreenWorldSwitch21();
         testScreenClosePauseBlockColorsAndPatchCache21();
         testVanillaChunkEntityAttrib21EndToEndWiring();
+        testTrackF2PlacementFaceOverlayInputAndBlockStates21();
         testRealMvmapAndJarVerification(repoRoot, explicitMvmap, requireReal);
 
         System.out.println("[MinecraftAdapter21Test] passed=" + passed + " failed=" + failed);
@@ -7660,6 +7661,186 @@ public final class MinecraftAdapter21Test {
             rt.shutdown();
             deleteRecursive(tmp);
         }
+    }
+
+    public static final class F2Dir21 {
+        public final int id3d;
+        public F2Dir21(int id3d) { this.id3d = id3d; }
+        public int get3DDataValue() { return id3d; }
+    }
+    public static final class F2Pos21 {
+        public final long packed;
+        public F2Pos21(int x, int y, int z) { this.packed = WorldEventGate.packBlockPos(x, y, z); }
+        public long asLong() { return packed; }
+    }
+    public static final class F2Level21 {
+        public boolean isClientSide;
+    }
+    public static final class F2Uoc21 {
+        public final F2Level21 level;
+        public final F2Pos21 pos;
+        public final F2Dir21 face;
+        public F2Uoc21(F2Level21 level, F2Pos21 pos, F2Dir21 face) {
+            this.level = level; this.pos = pos; this.face = face;
+        }
+        public F2Level21 getLevel() { return level; }
+        public F2Pos21 getClickedPos() { return pos; }
+        public F2Dir21 getClickedFace() { return face; }
+    }
+    public static final class F2State21 {
+        private final String s;
+        public F2State21(String s) { this.s = s; }
+        @Override public String toString() { return s; }
+    }
+    public static final class F2IdMapper21 {
+        public final List<F2State21> items = new ArrayList<F2State21>();
+        public int size() { return items.size(); }
+        public Object byId(int i) { return items.get(i); }
+    }
+    public static final class F2Block21 {
+        public static final F2IdMapper21 REG = new F2IdMapper21();
+    }
+    public static final class F2Screen21 {}
+    public static final class F2Gfx21 {
+        public int flushes;
+        public void flush() { flushes++; }
+    }
+    public static final class F2Mc21 {
+        public F2Screen21 screen;
+    }
+
+    private static void testTrackF2PlacementFaceOverlayInputAndBlockStates21() throws Exception {
+        checkEq("minecraft:oak_leaves[distance=7,persistent=true]",
+            MinecraftAdapter21.formatBlockStateStringRaw(null, "Block{minecraft:oak_leaves}[distance=7,persistent=true]"),
+            "formatBlockStateStringRaw strips Block{} and keeps properties");
+        checkEq("minecraft:stone",
+            MinecraftAdapter21.formatBlockStateStringRaw("minecraft:stone", "Block{other}[a=1]".substring(0, 12)),
+            "formatBlockStateStringRaw prefers resolved blockId");
+        checkEq("minecraft:air",
+            MinecraftAdapter21.formatBlockStateStringRaw(null, "minecraft:air\r\n"),
+            "formatBlockStateStringRaw strips CR/LF");
+
+        F2Block21.REG.items.clear();
+        F2Block21.REG.items.add(new F2State21("Block{minecraft:air}"));
+        F2Block21.REG.items.add(new F2State21("Block{minecraft:water}[level=0]"));
+        F2Block21.REG.items.add(new F2State21("Block{minecraft:oak_leaves}[distance=7,persistent=true]"));
+
+        List<RawEntry> entries = new ArrayList<RawEntry>();
+        String cDir = iname(F2Dir21.class);
+        String cPos = iname(F2Pos21.class);
+        String cLvl = iname(F2Level21.class);
+        String cUoc = iname(F2Uoc21.class);
+        String cBlk = iname(F2Block21.class);
+        String cIm = iname(F2IdMapper21.class);
+        String cMc = iname(F2Mc21.class);
+        String cScr = iname(F2Screen21.class);
+        String cGfx = iname(F2Gfx21.class);
+        entries.add(rawClass("net/minecraft/core/Direction", cDir));
+        entries.add(rawMethod("net/minecraft/core/Direction", "get3DDataValue", "()I", "get3DDataValue", "()I"));
+        entries.add(rawClass(Mc21PatchPlan.MOJANG_BLOCK_POS, cPos));
+        entries.add(rawMethod(Mc21PatchPlan.MOJANG_BLOCK_POS, "asLong", "()J", "asLong", "()J"));
+        entries.add(rawClass(Mc21PatchPlan.MOJANG_LEVEL, cLvl));
+        entries.add(rawField(Mc21PatchPlan.MOJANG_LEVEL, "isClientSide", "isClientSide", "Z"));
+        entries.add(rawClass("net/minecraft/world/item/context/UseOnContext", cUoc));
+        entries.add(rawMethod("net/minecraft/world/item/context/UseOnContext", "getLevel",
+            "()L" + Mc21PatchPlan.MOJANG_LEVEL + ";", "getLevel", "()L" + cLvl + ";"));
+        entries.add(rawMethod("net/minecraft/world/item/context/UseOnContext", "getClickedPos",
+            "()L" + Mc21PatchPlan.MOJANG_BLOCK_POS + ";", "getClickedPos", "()L" + cPos + ";"));
+        entries.add(rawMethod("net/minecraft/world/item/context/UseOnContext", "getClickedFace",
+            "()Lnet/minecraft/core/Direction;", "getClickedFace", "()L" + cDir + ";"));
+        entries.add(rawClass("net/minecraft/world/level/block/Block", cBlk));
+        entries.add(rawField("net/minecraft/world/level/block/Block", "BLOCK_STATE_REGISTRY", "REG", "L" + cIm + ";"));
+        entries.add(rawClass("net/minecraft/core/IdMapper", cIm));
+        entries.add(rawMethod("net/minecraft/core/IdMapper", "size", "()I", "size", "()I"));
+        entries.add(rawMethod("net/minecraft/core/IdMapper", "byId", "(I)Ljava/lang/Object;", "byId", "(I)Ljava/lang/Object;"));
+        entries.add(rawClass(Mc21PatchPlan.MOJANG_MINECRAFT, cMc));
+        entries.add(rawField(Mc21PatchPlan.MOJANG_MINECRAFT, "screen", "screen", "L" + cScr + ";"));
+        entries.add(rawClass("net/minecraft/client/gui/screens/inventory/AbstractContainerScreen", cScr));
+        entries.add(rawClass(Mc21PatchPlan.MOJANG_GUI_GRAPHICS, cGfx));
+        entries.add(rawMethod(Mc21PatchPlan.MOJANG_GUI_GRAPHICS, "flush", "()V", "flush", "()V"));
+
+        Path tmp = Files.createTempDirectory("marrow-f2-21-");
+        MockBackend b = new MockBackend();
+        final List<Integer> placeFaces = new ArrayList<Integer>();
+        final AtomicInteger hudCalls = new AtomicInteger();
+        b.hooksMask = HostAbi.HOOK_BLOCK_PLACE | HostAbi.HOOK_HUD_2D | HostAbi.HOOK_INPUT;
+        b.onDispatch = new MockBackend.DispatchCallback() {
+            @Override
+            public int onDispatch(OffHeapRegion frame, long hookBit) {
+                if (hookBit == HostAbi.HOOK_BLOCK_PLACE) {
+                    placeFaces.add(Integer.valueOf(frame.getInt(HostAbi.HF_CLICKED_FACE)));
+                } else if (hookBit == HostAbi.HOOK_HUD_2D) {
+                    hudCalls.incrementAndGet();
+                } else if (hookBit == HostAbi.HOOK_INPUT) {
+                    return b.nextOutFlags;
+                }
+                return 0;
+            }
+        };
+        HostCoreRuntime rt = new HostCoreRuntime(b, tmp.resolve("cli"), HostAbi.MC_1_21_1, true, false, false);
+        MinecraftAdapter21 ad = new MinecraftAdapter21(rt);
+        try {
+            rt.loadMappings(buildMvmap(HostAbi.MC_1_21_1, entries));
+            rt.init(1L);
+            ad.install();
+            F2Mc21 mc = new F2Mc21();
+            ad.onInit(mc, HostAbi.MC_1_21_1);
+            String desc1 = b.configs.get("shader.block_states_region");
+            check(desc1 != null && desc1.indexOf(':') > 0, "1.21.1 onInit publishes shader.block_states_region");
+            int calls1 = b.setConfigCalls.get();
+            ad.onInit(mc, HostAbi.MC_1_21_1);
+            checkEq(calls1, b.setConfigCalls.get(), "1.21.1 skips duplicate shader.block_states_region publish");
+            // Grow registry size -> re-publishes once.
+            F2Block21.REG.items.add(new F2State21("Block{minecraft:stone}"));
+            ad.onRegisterContent(HostAbi.MC_1_21_1);
+            String desc2 = b.configs.get("shader.block_states_region");
+            check(desc2 != null && !desc2.equals(desc1), "1.21.1 re-publishes when BLOCK_STATE_REGISTRY grows");
+
+            // Placement face via BlockItem.place -> EV_BLOCK_PLACE AND via PlacementHandler -> onBlockPlace.
+            F2Level21 lvl = new F2Level21();
+            F2Pos21 p1 = new F2Pos21(4, 64, 5);
+            ad.onBlockEvent(HostAbi.EV_BLOCK_PLACE, new Object(), new F2Uoc21(lvl, p1, new F2Dir21(5)), null, null, HostAbi.MC_1_21_1);
+            check(placeFaces.size() >= 1 && placeFaces.get(placeFaces.size() - 1).intValue() == 5,
+                "1.21.1 EV_BLOCK_PLACE carries clicked face 5 (EAST)");
+
+            F2Pos21 p2 = new F2Pos21(8, 64, 9);
+            F2State21 baseSt = new F2State21("Block{test:imp}");
+            ProxyBlockFactory.getStateForPlacement(new Object(), 1, baseSt, new F2Uoc21(lvl, p2, new F2Dir21(3)), HostAbi.MC_1_21_1);
+            ad.onBlockPlace(1, baseSt, lvl, p2, null, null, HostAbi.MC_1_21_1);
+            check(placeFaces.get(placeFaces.size() - 1).intValue() == 3,
+                "1.21.1 onBlockPlace carries clicked face 3 (SOUTH) from PlacementHandler");
+
+            // Cancelled mouse press over open vanilla screen suppresses matching release.
+            mc.screen = new F2Screen21();
+            ad.onFrameBegin(mc);
+            b.nextOutFlags = HostAbi.OUT_CANCEL_EVENT;
+            check(ad.onMouseButton(0L, 0, InputDpiNormalizer.KEY_ACTION_PRESS, 0), "cancelled press vetoed");
+            b.nextOutFlags = 0;
+            check(ad.onMouseButton(0L, 0, InputDpiNormalizer.KEY_ACTION_RELEASE, 0),
+                "matching release suppressed after cancelled press over vanilla screen");
+            check(!ad.onMouseButton(0L, 0, InputDpiNormalizer.KEY_ACTION_RELEASE, 0),
+                "subsequent unmatched release not suppressed");
+
+            // Cancelled KEY_E over open vanilla screen returns true.
+            b.nextOutFlags = HostAbi.OUT_CANCEL_EVENT;
+            check(ad.onKey(0L, 69, 18, InputDpiNormalizer.KEY_ACTION_PRESS, 0), "cancelled KEY_E vetoed");
+            b.nextOutFlags = 0;
+
+            // onScreenOverlay after onHud in same frame for AbstractContainerScreen flushes and re-dispatches HUD.
+            hudCalls.set(0);
+            ad.onHud(mc, 0.5f, HostAbi.MC_1_21_1);
+            checkEq(1, hudCalls.get(), "onHud dispatched HOOK_HUD_2D");
+            F2Gfx21 gfx = new F2Gfx21();
+            ad.onScreenOverlay(mc.screen, gfx, 10, 10, 0.5f, HostAbi.MC_1_21_1);
+            checkEq(1, gfx.flushes, "onScreenOverlay flushed GuiGraphics before overlay HUD");
+            checkEq(2, hudCalls.get(), "onScreenOverlay re-dispatched HOOK_HUD_2D above AbstractContainerScreen");
+        } finally {
+            ad.uninstall();
+            rt.shutdown();
+            ProxyBlockFactory.resetRuntimeStateForTest();
+            deleteRecursive(tmp);
+        }
+        checkEq("", b.configs.get("shader.block_states_region"), "1.21.1 shutdown clears shader.block_states_region");
     }
 
     private static void checkEq(long expected, long actual, String msg) {
