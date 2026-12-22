@@ -813,3 +813,253 @@ test "codegen shims block identifier and sandbox escape on hostile inputs" {
     }
     assert saw_top_1
 }
+
+priv fn t_find_entry_version(entries: Vec<LockEntryV2>, id: str) -> str {
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].id == id {
+            return entries[i].version.clone()
+        }
+        i += 1u64
+    }
+    ""
+}
+
+priv fn t_find_entry_pos(entries: Vec<LockEntryV2>, id: str) -> i32 {
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].id == id {
+            return i.to_i32()
+        }
+        i += 1u64
+    }
+    -1i32
+}
+
+test "solve_pack_v2 filters virtual provides aliases per candidate release" {
+    // energy 1.0.0 provides energy-api; 2.0.0 drops it. Both caller orderings select 1.0.0.
+    let fwd: Vec<ModManifest> = [
+        mk_v2("consumer", "1.0.0", ["1.21.1"], 0u64, 0u64, [dep("energy-api", "*")]),
+        mk_v2_ext("energy", "2.0.0", PkgKind.Library, ["1.21.1"], CAP_RENDER, 0u64, [], [], [], []),
+        mk_v2_ext("energy", "1.0.0", PkgKind.Library, ["1.21.1"], CAP_HUD, 0u64, [], ["energy-api"], [], []),
+    ]
+    match solve_pack_v2(fwd, "1.21.1", 0u64) {
+        .Ok { value } => {
+            assert value.entries.len() == 2u64
+            assert value.entries[0u64].id == "energy" && value.entries[0u64].version == "1.0.0"
+            assert value.entries[1u64].id == "consumer"
+            assert value.entries[1u64].deps.len() == 1u64 && value.entries[1u64].deps[0u64] == "energy"
+            assert value.union_caps_mask == CAP_HUD
+            assert verify_lockfile_v2(value.lockfile, value).is_ok()
+        },
+        .Err { .. } => assert false,
+    }
+
+    // Consumer sorted lexicographically after energy forces backtracking from 2.0.0 to 1.0.0.
+    let rev: Vec<ModManifest> = [
+        mk_v2_ext("energy", "1.0.0", PkgKind.Library, ["1.21.1"], CAP_HUD, 0u64, [], ["energy-api"], [], []),
+        mk_v2_ext("energy", "2.0.0", PkgKind.Library, ["1.21.1"], CAP_RENDER, 0u64, [], [], [], []),
+        mk_v2("zeta_consumer", "1.0.0", ["1.21.1"], 0u64, 0u64, [dep("energy-api", "*")]),
+    ]
+    match solve_pack_v2(rev, "1.21.1", 0u64) {
+        .Ok { value } => {
+            assert t_find_entry_version(value.entries, "energy") == "1.0.0"
+            assert value.union_caps_mask == CAP_HUD
+        },
+        .Err { .. } => assert false,
+    }
+
+    // Among multiple providing releases, selects the highest providing release (1.2.0, not 2.0.0).
+    let multi: Vec<ModManifest> = [
+        mk_v2("consumer", "1.0.0", ["1.21.1"], 0u64, 0u64, [dep("energy-api", "*")]),
+        mk_v2_ext("energy", "1.0.0", PkgKind.Library, ["1.21.1"], 0u64, 0u64, [], ["energy-api"], [], []),
+        mk_v2_ext("energy", "1.2.0", PkgKind.Library, ["1.21.1"], 0u64, 0u64, [], ["energy-api"], [], []),
+        mk_v2_ext("energy", "2.0.0", PkgKind.Library, ["1.21.1"], 0u64, 0u64, [], [], [], []),
+    ]
+    match solve_pack_v2(multi, "1.21.1", 0u64) {
+        .Ok { value } => assert t_find_entry_version(value.entries, "energy") == "1.2.0",
+        .Err { .. } => assert false,
+    }
+
+    // Requiring energy-api ^2.0 fails when only 1.0.0 provides the alias.
+    let dropped_range: Vec<ModManifest> = [
+        mk_v2("consumer", "1.0.0", ["1.21.1"], 0u64, 0u64, [dep("energy-api", "^2.0")]),
+        mk_v2_ext("energy", "1.0.0", PkgKind.Library, ["1.21.1"], 0u64, 0u64, [], ["energy-api"], [], []),
+        mk_v2_ext("energy", "2.0.0", PkgKind.Library, ["1.21.1"], 0u64, 0u64, [], [], [], []),
+    ]
+    match solve_pack_v2(dropped_range, "1.21.1", 0u64) {
+        .Ok { .. } => assert false,
+        .Err { error } => assert error is SolveError.VersionConflict { .. },
+    }
+
+    // Pinning energy =2.0.0 while consumer requires energy-api * produces VersionConflict.
+    let pinned_conflict: Vec<ModManifest> = [
+        mk_v2("consumer", "1.0.0", ["1.21.1"], 0u64, 0u64, [dep("energy-api", "*")]),
+        mk_v2("pin", "1.0.0", ["1.21.1"], 0u64, 0u64, [dep("energy", "=2.0.0")]),
+        mk_v2_ext("energy", "1.0.0", PkgKind.Library, ["1.21.1"], 0u64, 0u64, [], ["energy-api"], [], []),
+        mk_v2_ext("energy", "2.0.0", PkgKind.Library, ["1.21.1"], 0u64, 0u64, [], [], [], []),
+    ]
+    match solve_pack_v2(pinned_conflict, "1.21.1", 0u64) {
+        .Ok { .. } => assert false,
+        .Err { error } => assert error is SolveError.VersionConflict { .. },
+    }
+
+    // Backtracking selects consumer 1.0.0 (no alias dep) when energy 2.0.0 is pinned.
+    let consumer_bt: Vec<ModManifest> = [
+        mk_v2("consumer", "2.0.0", ["1.21.1"], 0u64, 0u64, [dep("energy-api", "*")]),
+        mk_v2("consumer", "1.0.0", ["1.21.1"], 0u64, 0u64, []),
+        mk_v2("pin", "1.0.0", ["1.21.1"], 0u64, 0u64, [dep("energy", "=2.0.0")]),
+        mk_v2_ext("energy", "1.0.0", PkgKind.Library, ["1.21.1"], 0u64, 0u64, [], ["energy-api"], [], []),
+        mk_v2_ext("energy", "2.0.0", PkgKind.Library, ["1.21.1"], 0u64, 0u64, [], [], [], []),
+    ]
+    match solve_pack_v2(consumer_bt, "1.21.1", 0u64) {
+        .Ok { value } => {
+            assert t_find_entry_version(value.entries, "consumer") == "1.0.0"
+            assert t_find_entry_version(value.entries, "energy") == "2.0.0"
+        },
+        .Err { .. } => assert false,
+    }
+
+    // Prerelease providing release is narrowed to an exact prerelease comparator (never locking
+    // 1.0.0 without the alias); root "*" still gates prereleases out with VersionConflict.
+    let pre_alias: Vec<ModManifest> = [
+        mk_v2("consumer", "1.0.0", ["1.21.1"], 0u64, 0u64, [dep("energy-api", ">=1.0.0-rc.1")]),
+        mk_v2_ext("energy", "1.0.0-rc.1", PkgKind.Library, ["1.21.1"], 0u64, 0u64, [], ["energy-api"], [], []),
+        mk_v2_ext("energy", "1.0.0", PkgKind.Library, ["1.21.1"], 0u64, 0u64, [], [], [], []),
+    ]
+    let pre_vers: Vec<semver.Version> = [
+        semver.parse_version("1.0.0")?,
+        semver.parse_version("1.0.0-rc.1")?,
+        semver.parse_version("1.0.0")?,
+    ]
+    let pre_cands: [u32; 2] = [1u32, 2u32]
+    let pre_narrow: NarrowedAliasReq = narrow_alias_req(
+        pre_cands,
+        pre_alias,
+        pre_vers,
+        "energy-api",
+        semver.parse_req(">=1.0.0-rc.1")?,
+    )
+    assert !pre_narrow.empty_after_filter
+    assert semver.matches(pre_narrow.req, semver.parse_version("1.0.0-rc.1")?)
+    assert !semver.matches(pre_narrow.req, semver.parse_version("1.0.0-rc.2")?)
+    assert !semver.matches(pre_narrow.req, semver.parse_version("1.0.0")?)
+    match solve_pack_v2(pre_alias, "1.21.1", 0u64) {
+        .Ok { .. } => assert false,
+        .Err { error } => assert error is SolveError.VersionConflict { .. },
+    }
+
+    // optional_deps on alias skips activation when selected 2.0.0 dropped the alias,
+    // and activates (ordering provider first) when 1.0.0 is selected.
+    let opt_dropped: Vec<ModManifest> = [
+        mk_v2_ext("alpha_app", "1.0.0", PkgKind.Mod, ["1.21.1"], 0u64, 0u64, [], [], [dep("energy-api", "*")], []),
+        mk_v2_ext("energy", "1.0.0", PkgKind.Library, ["1.21.1"], 0u64, 0u64, [], ["energy-api"], [], []),
+        mk_v2_ext("energy", "2.0.0", PkgKind.Library, ["1.21.1"], 0u64, 0u64, [], [], [], []),
+    ]
+    match solve_pack_v2(opt_dropped, "1.21.1", 0u64) {
+        .Ok { value } => {
+            assert t_find_entry_version(value.entries, "energy") == "2.0.0"
+            assert t_find_entry_pos(value.entries, "alpha_app") < t_find_entry_pos(value.entries, "energy")
+        },
+        .Err { .. } => assert false,
+    }
+    let opt_active: Vec<ModManifest> = [
+        mk_v2_ext("alpha_app", "1.0.0", PkgKind.Mod, ["1.21.1"], 0u64, 0u64, [], [], [dep("energy-api", "*")], []),
+        mk_v2_ext("energy", "1.0.0", PkgKind.Library, ["1.21.1"], 0u64, 0u64, [], ["energy-api"], [], []),
+    ]
+    match solve_pack_v2(opt_active, "1.21.1", 0u64) {
+        .Ok { value } => {
+            assert t_find_entry_pos(value.entries, "energy") < t_find_entry_pos(value.entries, "alpha_app")
+        },
+        .Err { .. } => assert false,
+    }
+
+    // breaks on alias only forbids releases that actually provide the alias.
+    let brk_dropped: Vec<ModManifest> = [
+        mk_v2_ext("shader_a", "1.0.0", PkgKind.Mod, ["26.1.2"], CAP_RENDER, HOOK_FRAME_BEGIN, [], ["shader-api"], [], [dep("shader-api", "*")]),
+        mk_v2_ext("shader_b", "1.0.0", PkgKind.Mod, ["26.1.2"], CAP_RENDER, HOOK_FRAME_BEGIN, [], ["shader-api"], [], []),
+        mk_v2_ext("shader_b", "2.0.0", PkgKind.Mod, ["26.1.2"], CAP_RENDER, HOOK_FRAME_BEGIN, [], [], [], []),
+    ]
+    match solve_pack_v2(brk_dropped, "26.1.2", 0u64) {
+        .Ok { value } => assert t_find_entry_version(value.entries, "shader_b") == "2.0.0",
+        .Err { .. } => assert false,
+    }
+}
+
+test "emit_fused_dispatch_v2 resolves per-index namespaces and rejects collisions" {
+    let colliding: Vec<ModManifest> = [
+        mk_v2("a-b", "1.0.0", ["1.21.1"], 0u64, HOOK_INIT, []),
+        mk_v2("a_b", "1.0.0", ["1.21.1"], 0u64, HOOK_INIT, []),
+    ]
+    let ord: [u32; 2] = [0u32, 1u32]
+    match emit_fused_dispatch_v2_with_namespaces(colliding, ord, []) {
+        .Ok { .. } => assert false,
+        .Err { error } => {
+            assert error.contains("a-b") && error.contains("a_b") && error.contains("collision")
+        },
+    }
+    assert emit_fused_dispatch_v2_ordered(colliding, ord) == ""
+    assert emit_fused_dispatch_v2(colliding) == ""
+    match emit_fused_bmod_shim_checked("fp", "fp", colliding, ord, []) {
+        .Ok { .. } => assert false,
+        .Err { error } => {
+            assert error.contains("a-b") && error.contains("a_b") && error.contains("collision")
+        },
+    }
+    assert emit_fused_bmod_shim("fp", "fp", colliding, ord, []) == ""
+
+    // Explicit per-index namespaces separate a-b and a_b and track original mods indices under reordering.
+    let ns: Vec<str> = ["a_dash_b", "a_under_b"]
+    let rev_ord: [u32; 2] = [1u32, 0u32]
+    match emit_fused_dispatch_v2_with_namespaces(colliding, rev_ord, ns) {
+        .Ok { value } => {
+            assert value.contains("0u32 => \"a_b\"")
+            assert value.contains("1u32 => \"a-b\"")
+            assert value.contains("a_under_b.on_init()")
+            assert value.contains("a_dash_b.on_init()")
+            assert !value.contains("a_b.on_init()")
+            assert value.find("a_under_b.on_init()")? < value.find("a_dash_b.on_init()")?
+        },
+        .Err { .. } => assert false,
+    }
+    match emit_fused_bmod_shim_checked("fp", "fp", colliding, rev_ord, ns) {
+        .Ok { value } => {
+            assert value.contains("a_under_b.on_init()")
+            assert value.contains("a_dash_b.on_init()")
+            assert !value.contains("a_b.on_init()")
+            assert value.find("a_under_b.on_init()")? < value.find("a_dash_b.on_init()")?
+            assert value.contains("pub const BMOD_FN_DISPATCH_VIA_ENTRY: u64 = 1u64")
+            assert value.contains("bmod_entry")
+            let hdr_raw: [u8; 88] = encode_bmod_header_le(0u64, 0u64, 0u64)
+            assert wire.get_u64_le(hdr_raw, 48u64) == BMOD_FN_DISPATCH_VIA_ENTRY
+        },
+        .Err { .. } => assert false,
+    }
+
+    // Digit-prefixed collision (2cool vs m_2cool) across distinct hooks is rejected.
+    let digit_col: Vec<ModManifest> = [
+        mk_v2("2cool", "1.0.0", ["1.21.1"], 0u64, HOOK_INIT, []),
+        mk_v2("m_2cool", "1.0.0", ["1.21.1"], 0u64, HOOK_CLIENT_TICK, []),
+    ]
+    assert emit_fused_dispatch_v2_with_namespaces(digit_col, ord, []).is_err()
+
+    // Duplicate explicit namespaces for distinct hooked mods are rejected.
+    let dup_ns: Vec<ModManifest> = [
+        mk_v2("alpha", "1.0.0", ["1.21.1"], 0u64, HOOK_INIT, []),
+        mk_v2("beta", "1.0.0", ["1.21.1"], 0u64, HOOK_INIT, []),
+    ]
+    assert emit_fused_dispatch_v2_with_namespaces(dup_ns, ord, ["shared_pkg", "shared_pkg"]).is_err()
+
+    // An unhooked data-only mod does not collide with a hooked mod's dispatch call.
+    let data_pair: Vec<ModManifest> = [
+        mk_v2("a-b", "1.0.0", ["1.21.1"], 0u64, HOOK_INIT, []),
+        mk_v2("a_b", "1.0.0", ["1.21.1"], 0u64, 0u64, []),
+    ]
+    match emit_fused_dispatch_v2_with_namespaces(data_pair, ord, []) {
+        .Ok { value } => {
+            assert value.contains("a_b.on_init()")
+            assert value.contains("pub const MOD_COUNT: u32 = 2u32")
+        },
+        .Err { .. } => assert false,
+    }
+}

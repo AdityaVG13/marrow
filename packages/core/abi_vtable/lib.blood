@@ -38,6 +38,12 @@ pub const ABI_VTABLE_VERSION: u32 = 1u32
 /// Exported C symbol name resolved by `msys_dyn_load_slot` in every `.bmod` library.
 pub const BMOD_ENTRY_SYMBOL: str = "bmod_entry"
 
+/// Reserved sentinel value (`1`) for `BmodHeader.fn_dispatch` indicating that the
+/// module routes hook dispatch through `bmod_entry` with `wire.BMOD_OP_DISPATCH` (`3`).
+///
+/// This value is never a callable address; consumers must not jump to it.
+pub const BMOD_FN_DISPATCH_VIA_ENTRY: u64 = 1u64
+
 /// Canonical C signature of every capability-grouped service trampoline slot in `MarrowServiceVtable`.
 pub const SVC_TRAMPOLINE_SIG: str = "(host_ctx: u64, mod_slot: u32, op: u32, in_ptr: u64, in_len: u32, out_ptr: u64, out_cap: u32) -> i32"
 
@@ -228,7 +234,11 @@ pub struct BmodHeader {
     pub mod_id_hash: u64
     /// Optional function pointer address for mod initialization (`0` if unused).
     pub fn_init: u64
-    /// Required function pointer address for hook dispatch (must be non-zero).
+    /// Required non-zero hook dispatch address, or `BMOD_FN_DISPATCH_VIA_ENTRY` (`1`).
+    ///
+    /// When equal to `BMOD_FN_DISPATCH_VIA_ENTRY`, the value is a non-callable
+    /// opcode-dispatch sentinel and consumers must invoke `bmod_entry` with
+    /// `wire.BMOD_OP_DISPATCH` (`3`) instead of calling this address directly.
     pub fn_dispatch: u64
     /// Optional function pointer address for graceful shutdown (`0` if unused).
     pub fn_shutdown: u64
@@ -394,7 +404,7 @@ pub enum VtableErr {
     BadSize
     /// `reserved` was non-zero.
     ReservedNonZero
-    /// `BmodHeader.fn_dispatch` was null (`0`).
+    /// `BmodHeader.fn_dispatch` was null (`0`); note `BMOD_FN_DISPATCH_VIA_ENTRY` (`1`) is accepted as a non-callable opcode-dispatch sentinel.
     NullDispatch
     /// `BmodHeader.hooks_mask` contained bits outside `valid_hooks`.
     UnknownHooks
@@ -485,8 +495,16 @@ pub fn op_is_allowed(svc_id: u32, granted_caps: u64) -> bool {
 
 /// Validates a `BmodHeader` before admitting a dynamic `.bmod` library into a runtime slot.
 ///
+/// Returns `true` when `hdr.fn_dispatch` is the `BMOD_FN_DISPATCH_VIA_ENTRY` (`1`)
+/// opcode-dispatch sentinel, meaning callers must dispatch hooks via `bmod_entry`
+/// with `wire.BMOD_OP_DISPATCH` (`3`) rather than calling `hdr.fn_dispatch`.
+pub fn bmod_dispatch_uses_entry(hdr: BmodHeader) -> bool {
+    hdr.fn_dispatch == BMOD_FN_DISPATCH_VIA_ENTRY
+}
+
 /// Rejects bad `magic`, `abi_version`, or `struct_size`, non-zero `reserved`, null `fn_dispatch`,
 /// hook bits outside `valid_hooks`, and capability bits outside `allowed_caps`.
+/// Accepts `BMOD_FN_DISPATCH_VIA_ENTRY` (`1`) as the non-callable opcode-dispatch sentinel.
 pub fn check_bmod_load(hdr: BmodHeader, allowed_caps: u64, valid_hooks: u64) -> VtableErr {
     if hdr.magic != ABI_VTABLE_MAGIC {
         return .BadMagic
@@ -929,7 +947,8 @@ pub fn bmod_trampoline_doc(mod_ns: str, hooks_mask: u64, caps_required: u64) -> 
     b.push_str("        },\n")
     b.push_str("        // wire.BMOD_OP_HOOKS_MASK (6): returns subscribed wire.HOOK_* bitmask.\n")
     b.push_str("        6u64 => BMOD_HOOKS_MASK.to_i64(),\n")
-    b.push_str("        // wire.BMOD_OP_EXPORT_VTBL (7): a0 = dst_addr, a1 = cap; writes 88-byte BmodHeader and returns 88.\n")
+    b.push_str("        // wire.BMOD_OP_EXPORT_VTBL (7): a0 = dst_addr, a1 = cap; writes 88-byte BmodHeader\n")
+    b.push_str("        // with fn_dispatch = BMOD_FN_DISPATCH_VIA_ENTRY (route hooks via bmod_entry opcode 3).\n")
     b.push_str("        7u64 => {\n")
     b.push_str("            if a0 == 0u64 {\n")
     b.push_str("                return 0i64\n")
@@ -938,7 +957,7 @@ pub fn bmod_trampoline_doc(mod_ns: str, hooks_mask: u64, caps_required: u64) -> 
     b.push_str("                return abi_vtable.SVC_ERR_TOO_SMALL.to_i64()\n")
     b.push_str("            }\n")
     b.push_str("            let hdr: [u8; 88] = [0u8; 88]\n")
-    b.push_str("            if !abi_vtable.bmod_header_encode(bmod_header(1u64), mut hdr) {\n")
+    b.push_str("            if !abi_vtable.bmod_header_encode(bmod_header(abi_vtable.BMOD_FN_DISPATCH_VIA_ENTRY), mut hdr) {\n")
     b.push_str("                return abi_vtable.SVC_ERR_TOO_SMALL.to_i64()\n")
     b.push_str("            }\n")
     b.push_str("            provide { std.Unsafe } {\n")

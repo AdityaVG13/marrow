@@ -467,8 +467,87 @@ pub fn emit_fused_dispatch_v2(mods: Vec<ModManifest>) -> str {
     emit_fused_dispatch_v2_ordered(mods, order.view_of())
 }
 
+priv fn sanitize_ident_str(raw: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len() + 2u64)
+    push_ident(mut b, raw)
+    finish_utf8(b)
+}
+
+priv fn format_ns_collision(first_id: str, first_slot: u64, second_id: str, second_slot: u64, ns: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("dispatch namespace collision: mods '")
+    b.push_str(first_id)
+    b.push_str("' (slot ")
+    push_dec_u64(mut b, first_slot)
+    b.push_str(") and '")
+    b.push_str(second_id)
+    b.push_str("' (slot ")
+    push_dec_u64(mut b, second_slot)
+    b.push_str(") both resolve to '")
+    b.push_str(ns)
+    b.push_byte('\'')
+    finish_utf8(b)
+}
+
+priv fn resolve_slot_namespaces(
+    mods: Vec<ModManifest>,
+    valid_slots: [u32],
+    mod_namespaces: Vec<str>,
+) -> Result<Vec<str>, str> {
+    let count: u64 = valid_slots.len()
+    let resolved: Vec<str> = Vec.with_capacity<str>(count)
+    let seen_ns: Map<str, u64> = Map.new<str, u64>()
+    let s: u64 = 0u64
+    while s < count {
+        let midx: u64 = valid_slots[s].to_u64()
+        let raw_ns: str = if midx < mod_namespaces.len() && mod_namespaces[midx].len() > 0u64 {
+            mod_namespaces[midx]
+        } else {
+            mods[midx].id
+        }
+        let clean_ns: str = sanitize_ident_str(raw_ns)
+        if (mods[midx].hooks_mask & HOOK_VALID_MASK) != 0u64 {
+            match seen_ns.lookup(clean_ns) {
+                .Some(prev_s) => {
+                    let prev_idx: u64 = valid_slots[prev_s].to_u64()
+                    return .Err(format_ns_collision(mods[prev_idx].id, prev_s, mods[midx].id, s, clean_ns))
+                },
+                .None => {
+                    seen_ns.insert(clean_ns.clone(), s)
+                },
+            }
+        }
+        resolved.push(move clean_ns)
+        s += 1u64
+    }
+    .Ok(move resolved)
+}
+
 /// Same as `emit_fused_dispatch_v2`, emitting `mods` in explicit topological `order`.
+///
+/// Returns `""` if two distinct hooked slots in `order` collapse to the same
+/// sanitized Blood namespace; call `emit_fused_dispatch_v2_with_namespaces` to
+/// pass explicit per-index namespaces and inspect collision errors.
 pub fn emit_fused_dispatch_v2_ordered(mods: Vec<ModManifest>, order: [u32]) -> str {
+    let empty_ns: Vec<str> = []
+    match emit_fused_dispatch_v2_with_namespaces(mods, order, empty_ns) {
+        .Ok { value } => move value,
+        .Err { .. } => "",
+    }
+}
+
+/// Same as `emit_fused_dispatch_v2_ordered`, taking an explicit resolved namespace
+/// per original `mods` index (`mod_namespaces`; empty or omitted entries fall back
+/// to the sanitized `mods[idx].id`).
+///
+/// Rejects collisions with `.Err` before emission whenever two distinct hooked
+/// slots resolve to the same sanitized Blood namespace (for example `a-b` and `a_b`
+/// without distinct package names).
+pub fn emit_fused_dispatch_v2_with_namespaces(
+    mods: Vec<ModManifest>,
+    order: [u32],
+    mod_namespaces: Vec<str>,
+) -> Result<str, str> {
     let n_mods: u64 = mods.len()
     let seen: Vec<bool> = Vec.filled<bool>(n_mods, false)
     let valid_slots: Vec<u32> = Vec.with_capacity<u32>(order.len())
@@ -498,6 +577,11 @@ pub fn emit_fused_dispatch_v2_ordered(mods: Vec<ModManifest>, order: [u32]) -> s
             }
         }
         i += 1u64
+    }
+
+    let slot_ns: Vec<str> = match resolve_slot_namespaces(mods, valid_slots.view_of(), mod_namespaces) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(move error),
     }
 
     let count: u64 = valid_slots.len()
@@ -589,7 +673,7 @@ pub fn emit_fused_dispatch_v2_ordered(mods: Vec<ModManifest>, order: [u32]) -> s
         b.push_str("    let _uh: u64 = uh\n")
         b.push_str("    let _hot_len: u64 = hot_slots.len()\n")
         b.push_str("    0u32\n}\n")
-        return finish_utf8(b)
+        return .Ok(finish_utf8(b))
     }
 
     b.push_str("    if (hook_bit & UNION_HOOKS_MASK) == 0u64 {\n        return 0u32\n    }\n")
@@ -618,7 +702,7 @@ pub fn emit_fused_dispatch_v2_ordered(mods: Vec<ModManifest>, order: [u32]) -> s
                     b.push_str("            // slot ")
                     push_dec_u64(mut b, s)
                     b.push_str(": ")
-                    push_ident(mut b, mods[mod_idx].id)
+                    b.push_str(slot_ns[s])
                     b.push_str(" caps=")
                     b.push_str(format_caps(mods[mod_idx].caps_mask))
                     b.push_str(" hook=.")
@@ -643,7 +727,7 @@ pub fn emit_fused_dispatch_v2_ordered(mods: Vec<ModManifest>, order: [u32]) -> s
                     push_bmod_provide_list(mut b, caps_arr[s])
                     b.push_str(" } {\n")
                     b.push_str("                    let _ = ")
-                    push_ident(mut b, mods[mod_idx].id)
+                    b.push_str(slot_ns[s])
                     b.push_byte('.')
                     b.push_str(hook_fn_name(bit))
                     b.push_str("()\n")
@@ -659,7 +743,7 @@ pub fn emit_fused_dispatch_v2_ordered(mods: Vec<ModManifest>, order: [u32]) -> s
 
     b.push_str("    }\n")
     b.push_str("    out_flags\n}\n")
-    finish_utf8(b)
+    .Ok(finish_utf8(b))
 }
 
 priv fn count_set_hooks(hooks_mask: u64) -> u64 {
@@ -692,6 +776,10 @@ priv fn resolve_bmod_hook_fn(bit: u32, set_rank: u64, set_count: u64, hook_fns: 
     canon
 }
 
+/// Matches `abi_vtable.BMOD_FN_DISPATCH_VIA_ENTRY` (`1`): non-callable opcode-dispatch
+/// sentinel telling consumers to dispatch hooks via `bmod_entry` opcode `3`.
+priv const BMOD_FN_DISPATCH_VIA_ENTRY: u64 = 1u64
+
 priv fn encode_bmod_header_le(hooks_mask: u64, caps_required: u64, mod_id_hash: u64) -> [u8; 88] {
     let hdr: [u8; 88] = [0u8; 88]
     wire.put_u32_le(mut hdr, 0u64, 0x4D56_5431u32)
@@ -701,7 +789,7 @@ priv fn encode_bmod_header_le(hooks_mask: u64, caps_required: u64, mod_id_hash: 
     wire.put_u64_le(mut hdr, 16u64, hooks_mask)
     wire.put_u64_le(mut hdr, 24u64, caps_required)
     wire.put_u64_le(mut hdr, 32u64, mod_id_hash)
-    wire.put_u64_le(mut hdr, 48u64, 1u64)
+    wire.put_u64_le(mut hdr, 48u64, BMOD_FN_DISPATCH_VIA_ENTRY)
     hdr
 }
 
@@ -789,6 +877,9 @@ priv fn push_bmod_shim_prelude(
     b.push_str("pub const BMOD_HEADER_SIZE: u32 = 88u32\n")
     b.push_str("/// Exact byte size of `BmodHeader` as `u64`.\n")
     b.push_str("pub const BMOD_HEADER_BYTES_LEN: u64 = 88u64\n")
+    b.push_str("/// Reserved `BmodHeader.fn_dispatch` sentinel (`1`, matching `abi_vtable.BMOD_FN_DISPATCH_VIA_ENTRY`).\n")
+    b.push_str("/// Never a callable address; consumers must route hooks through `bmod_entry` opcode `3` (`BMOD_OP_DISPATCH`).\n")
+    b.push_str("pub const BMOD_FN_DISPATCH_VIA_ENTRY: u64 = 1u64\n")
     b.push_str("/// Exact byte size of `MarrowServiceVtable` (`152` bytes).\n")
     b.push_str("pub const BMOD_VTABLE_SIZE: u32 = 152u32\n")
     b.push_str("/// Maximum runtime mod slot count matching `runtime.MAX_MOD_SLOTS` (`256`).\n")
@@ -845,14 +936,15 @@ priv fn push_bmod_shim_prelude(
     b.push_str("    /// Requested `SVC_BIT_*` capability bitmask.\n    pub caps_required: u64\n")
     b.push_str("    /// `xxh64(mod_id, 0)` hash.\n    pub mod_id_hash: u64\n")
     b.push_str("    /// Optional initialization function pointer (`0` if unused).\n    pub fn_init: u64\n")
-    b.push_str("    /// Hook dispatch function pointer.\n    pub fn_dispatch: u64\n")
+    b.push_str("    /// Hook dispatch address, or `BMOD_FN_DISPATCH_VIA_ENTRY` (`1`, route hooks via `bmod_entry` opcode `3`).\n    pub fn_dispatch: u64\n")
     b.push_str("    /// Optional shutdown function pointer (`0` if unused).\n    pub fn_shutdown: u64\n")
     b.push_str("    /// Optional query function pointer (`0` if unused).\n    pub fn_query: u64\n")
     b.push_str("    /// Optional state save function pointer (`0` if unused).\n    pub fn_save: u64\n")
     b.push_str("    /// Optional state load function pointer (`0` if unused).\n    pub fn_load: u64\n")
     b.push_str("}\n\n")
 
-    b.push_str("/// Canonical little-endian 88-byte encoding of this mod's `BmodHeader`.\n")
+    b.push_str("/// Canonical little-endian 88-byte encoding of this mod's `BmodHeader` with\n")
+    b.push_str("/// `fn_dispatch` set to `BMOD_FN_DISPATCH_VIA_ENTRY` (`1`; route via `bmod_entry` opcode `3`).\n")
     b.push_str("pub const BMOD_HEADER_BYTES: [u8; 88] = [\n")
     let bi: u64 = 0u64
     while bi < 88u64 {
@@ -1126,6 +1218,21 @@ pub fn emit_fused_bmod_shim(
     order: [u32],
     mod_namespaces: Vec<str>,
 ) -> str {
+    match emit_fused_bmod_shim_checked(pkg_ns, pack_id, mods, order, mod_namespaces) {
+        .Ok { value } => move value,
+        .Err { .. } => "",
+    }
+}
+
+/// Same as `emit_fused_bmod_shim`, returning `.Err` before emission whenever two
+/// distinct hooked slots in `order` resolve to the same sanitized Blood namespace.
+pub fn emit_fused_bmod_shim_checked(
+    pkg_ns: str,
+    pack_id: str,
+    mods: Vec<ModManifest>,
+    order: [u32],
+    mod_namespaces: Vec<str>,
+) -> Result<str, str> {
     let n_mods: u64 = mods.len()
     let seen: Vec<bool> = Vec.filled<bool>(n_mods, false)
     let valid_slots: Vec<u32> = Vec.with_capacity<u32>(order.len())
@@ -1142,6 +1249,11 @@ pub fn emit_fused_bmod_shim(
             union_caps = union_caps | (mods[idx].caps_mask & CAP_VALID_MASK)
         }
         i += 1u64
+    }
+
+    let slot_ns: Vec<str> = match resolve_slot_namespaces(mods, valid_slots.view_of(), mod_namespaces) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(move error),
     }
 
     let canon_ns: str = if pkg_ns.len() == 0u64 { "fused_pack" } else { pkg_ns }
@@ -1176,15 +1288,10 @@ pub fn emit_fused_bmod_shim(
                         let m_caps: u64 = mods[midx].caps_mask & CAP_VALID_MASK
                         let m_svc: u64 = caps_to_svc_mask(m_caps)
                         let slot_off: u64 = if s >= BMOD_MAX_MOD_SLOTS { BMOD_MAX_MOD_SLOTS } else { s }
-                        let m_ns: str = if midx < mod_namespaces.len() && mod_namespaces[midx].len() > 0u64 {
-                            mod_namespaces[midx]
-                        } else {
-                            mods[midx].id
-                        }
                         b.push_str("            // slot ")
                         push_dec_u64(mut b, s)
                         b.push_str(": ")
-                        push_ident(mut b, m_ns)
+                        b.push_str(slot_ns[s])
                         b.push_str(" caps=")
                         b.push_str(format_caps(m_caps))
                         b.push_str(" hook=.")
@@ -1199,7 +1306,7 @@ pub fn emit_fused_bmod_shim(
                         push_bmod_provide_list(mut b, m_caps)
                         b.push_str(" } {\n")
                         b.push_str("                    let _ = ")
-                        push_ident(mut b, m_ns)
+                        b.push_str(slot_ns[s])
                         b.push_byte('.')
                         b.push_str(hook_fn_name(bit))
                         b.push_str("()\n")
@@ -1218,5 +1325,5 @@ pub fn emit_fused_bmod_shim(
     }
 
     push_bmod_entry_fn(mut b, union_hooks)
-    finish_utf8(b)
+    .Ok(finish_utf8(b))
 }

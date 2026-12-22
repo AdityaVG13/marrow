@@ -518,6 +518,124 @@ priv fn parse_ver_v2(raw: str, mod_idx: u32) -> Result<semver.Version, SolveErro
     }
 }
 
+priv struct NarrowedAliasReq {
+    pub req: semver.VersionReq
+    pub empty_after_filter: bool
+}
+
+priv fn mod_provides_alias(m: ModManifest, alias: str) -> bool {
+    let i: u64 = 0u64
+    while i < m.provides.len() {
+        if m.provides[i] == alias {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn make_impossible_req() -> semver.VersionReq {
+    let lt: semver.Comparator = semver.Comparator {
+        op: semver.Op.Less
+        major: .Some(0u32)
+        minor: .Some(0u32)
+        patch: .Some(0u32)
+        pre: ""
+    }
+    let gt: semver.Comparator = semver.Comparator {
+        op: semver.Op.Greater
+        major: .Some(0u32)
+        minor: .Some(0u32)
+        patch: .Some(0u32)
+        pre: ""
+    }
+    semver.VersionReq {
+        sets: [semver.ComparatorSet { comparators: [move lt, move gt] }]
+    }
+}
+
+priv fn narrow_alias_req(
+    cand_indices: [u32],
+    mods: Vec<ModManifest>,
+    versions: Vec<semver.Version>,
+    alias: str,
+    base_req: semver.VersionReq,
+) -> NarrowedAliasReq {
+    let allowed_idx: Vec<u32> = []
+    let dropped_any: bool = false
+    let i: u64 = 0u64
+    while i < cand_indices.len() {
+        let mi_u32: u32 = cand_indices[i]
+        let mi: u64 = mi_u32.to_u64()
+        if semver.matches(base_req, versions[mi]) {
+            if mod_provides_alias(mods[mi], alias) {
+                allowed_idx.push(mi_u32)
+            } else {
+                dropped_any = true
+            }
+        }
+        i += 1u64
+    }
+    if !dropped_any {
+        return NarrowedAliasReq {
+            req: semver.clone_req(base_req)
+            empty_after_filter: false
+        }
+    }
+    if allowed_idx.len() == 0u64 {
+        return NarrowedAliasReq {
+            req: make_impossible_req()
+            empty_after_filter: true
+        }
+    }
+    // Sort descending by SemVer precedence for deterministic requirement formatting.
+    let si: u64 = 1u64
+    while si < allowed_idx.len() {
+        let sj: u64 = si
+        while sj > 0u64 {
+            let cur: u64 = allowed_idx[sj].to_u64()
+            let prev: u64 = allowed_idx[sj - 1u64].to_u64()
+            if semver.compare(versions[cur], versions[prev]) > 0i32 {
+                let tmp: u32 = allowed_idx[sj]
+                allowed_idx[sj] = allowed_idx[sj - 1u64]
+                allowed_idx[sj - 1u64] = tmp
+                sj -= 1u64
+            } else {
+                break
+            }
+        }
+        si += 1u64
+    }
+    let sets: Vec<semver.ComparatorSet> = Vec.with_capacity<semver.ComparatorSet>(allowed_idx.len())
+    let ai: u64 = 0u64
+    while ai < allowed_idx.len() {
+        let v: semver.Version = versions[allowed_idx[ai].to_u64()]
+        let cmp: semver.Comparator = semver.Comparator {
+            op: semver.Op.Exact
+            major: .Some(v.major)
+            minor: .Some(v.minor)
+            patch: .Some(v.patch)
+            pre: v.pre.clone()
+        }
+        sets.push(semver.ComparatorSet { comparators: [move cmp] })
+        ai += 1u64
+    }
+    NarrowedAliasReq {
+        req: semver.VersionReq { sets: move sets }
+        empty_after_filter: false
+    }
+}
+
+priv fn format_missing_alias_provider(dep_id: str, alias: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("selected release of '")
+    b.push_str(dep_id)
+    b.push_str("' does not provide alias '")
+    b.push_str(alias)
+    b.push_byte('\'')
+    finish_utf8(b)
+}
+
 priv fn resolve_dep_target(
     target: str,
     real_ids: Set<str>,
@@ -790,13 +908,25 @@ pub fn solve_pack_v2(mods: Vec<ModManifest>, mc_code: str, allowed_caps_default:
         ai += 1u64
     }
 
-    // Index virtual `provides` aliases across MC-compatible candidates.
+    // Index virtual `provides` aliases and per-package releases across MC-compatible candidates.
     let alias_to_idx: Map<str, u32> = Map.new<str, u32>()
     let alias_providers: Vec<Vec<str>> = []
+    let pkg_to_slot: Map<str, u32> = Map.new<str, u32>()
+    let pkg_cands: Vec<Vec<u32>> = []
     let ci: u64 = 0u64
     while ci < compat_indices.len() {
-        let mi: u64 = compat_indices[ci].to_u64()
+        let mi_u32: u32 = compat_indices[ci]
+        let mi: u64 = mi_u32.to_u64()
         let mid: str = mods[mi].id
+        match pkg_to_slot.lookup(mid) {
+            .Some(pslot) => pkg_cands[pslot.to_u64()].push(mi_u32),
+            .None => {
+                let pslot: u32 = pkg_cands.len().to_u32()
+                pkg_to_slot.insert(mid.clone(), pslot)
+                let prow: Vec<u32> = [mi_u32]
+                pkg_cands.push(move prow)
+            },
+        }
         let pi: u64 = 0u64
         while pi < mods[mi].provides.len() {
             let tok: str = mods[mi].provides[pi]
@@ -845,13 +975,30 @@ pub fn solve_pack_v2(mods: Vec<ModManifest>, mc_code: str, allowed_caps_default:
 
         let di: u64 = 0u64
         while di < m.deps.len() {
-            let resolved_id: str = match resolve_dep_target(m.deps[di].id, compat_ids, alias_to_idx, alias_providers) {
+            let raw_target: str = m.deps[di].id
+            let is_alias: bool = !compat_ids.contains(raw_target) && alias_to_idx.lookup(raw_target).is_some()
+            let resolved_id: str = match resolve_dep_target(raw_target, compat_ids, alias_to_idx, alias_providers) {
                 .Ok { value } => move value,
                 .Err { error } => return .Err(error),
             }
             let dep_req: semver.VersionReq = match parse_req_v2(m.deps[di].req, mi.to_u32()) {
                 .Ok { value } => move value,
                 .Err { error } => return .Err(error),
+            }
+            if is_alias {
+                match pkg_to_slot.lookup(resolved_id) {
+                    .Some(pslot) => {
+                        let narrowed: NarrowedAliasReq = narrow_alias_req(
+                            pkg_cands[pslot.to_u64()].view_of(),
+                            mods,
+                            versions,
+                            raw_target,
+                            dep_req,
+                        )
+                        dep_req = move narrowed.req
+                    },
+                    .None => {},
+                }
             }
             edges.push(semver.DepEdge {
                 pkg_name: resolved_id
@@ -864,7 +1011,9 @@ pub fn solve_pack_v2(mods: Vec<ModManifest>, mc_code: str, allowed_caps_default:
 
         let oi: u64 = 0u64
         while oi < m.optional_deps.len() {
-            let resolved_id: str = match resolve_dep_target(m.optional_deps[oi].id, compat_ids, alias_to_idx, alias_providers) {
+            let raw_target: str = m.optional_deps[oi].id
+            let is_alias: bool = !compat_ids.contains(raw_target) && alias_to_idx.lookup(raw_target).is_some()
+            let resolved_id: str = match resolve_dep_target(raw_target, compat_ids, alias_to_idx, alias_providers) {
                 .Ok { value } => move value,
                 .Err { error } => return .Err(error),
             }
@@ -872,12 +1021,34 @@ pub fn solve_pack_v2(mods: Vec<ModManifest>, mc_code: str, allowed_caps_default:
                 .Ok { value } => move value,
                 .Err { error } => return .Err(error),
             }
-            edges.push(semver.DepEdge {
-                pkg_name: resolved_id
-                req: move opt_req
-                optional: true
-                breaks: false
-            })
+            let skip_opt: bool = false
+            if is_alias {
+                match pkg_to_slot.lookup(resolved_id) {
+                    .Some(pslot) => {
+                        let narrowed: NarrowedAliasReq = narrow_alias_req(
+                            pkg_cands[pslot.to_u64()].view_of(),
+                            mods,
+                            versions,
+                            raw_target,
+                            opt_req,
+                        )
+                        if narrowed.empty_after_filter {
+                            skip_opt = true
+                        } else {
+                            opt_req = move narrowed.req
+                        }
+                    },
+                    .None => {},
+                }
+            }
+            if !skip_opt {
+                edges.push(semver.DepEdge {
+                    pkg_name: resolved_id
+                    req: move opt_req
+                    optional: true
+                    breaks: false
+                })
+            }
             oi += 1u64
         }
 
@@ -902,12 +1073,26 @@ pub fn solve_pack_v2(mods: Vec<ModManifest>, mc_code: str, allowed_caps_default:
                     let qi: u64 = 0u64
                     while qi < provs.len() {
                         if provs[qi] != m.id && provs[qi] != btarget {
-                            edges.push(semver.DepEdge {
-                                pkg_name: provs[qi].clone()
-                                req: semver.clone_req(breq)
-                                optional: false
-                                breaks: true
-                            })
+                            match pkg_to_slot.lookup(provs[qi]) {
+                                .Some(pslot) => {
+                                    let narrowed: NarrowedAliasReq = narrow_alias_req(
+                                        pkg_cands[pslot.to_u64()].view_of(),
+                                        mods,
+                                        versions,
+                                        btarget,
+                                        breq,
+                                    )
+                                    if !narrowed.empty_after_filter {
+                                        edges.push(semver.DepEdge {
+                                            pkg_name: provs[qi].clone()
+                                            req: move narrowed.req
+                                            optional: false
+                                            breaks: true
+                                        })
+                                    }
+                                },
+                                .None => {},
+                            }
                         }
                         qi += 1u64
                     }
@@ -966,6 +1151,7 @@ pub fn solve_pack_v2(mods: Vec<ModManifest>, mc_code: str, allowed_caps_default:
     let allowed_host: u64 = allowed_caps_default & CAP_HOST_MASK
     let union_caps: u64 = 0u64
     let union_hooks: u64 = 0u64
+    let selected_by_id: Map<str, u64> = Map.new<str, u64>()
 
     let s: u64 = 0u64
     while s < sel_len {
@@ -985,6 +1171,7 @@ pub fn solve_pack_v2(mods: Vec<ModManifest>, mc_code: str, allowed_caps_default:
         }
         let f_u64: u64 = found_idx.to_u64()
         let m: ModManifest = mods[f_u64]
+        selected_by_id.insert(m.id.clone(), f_u64)
         match check_cap_gate_v2(m, allowed_host) {
             .Ok { value } => {
                 let _ok: () = value
@@ -1001,9 +1188,21 @@ pub fn solve_pack_v2(mods: Vec<ModManifest>, mc_code: str, allowed_caps_default:
         let seen_ld: Set<str> = Set.new<str>()
         let di: u64 = 0u64
         while di < m.deps.len() {
-            let dep_id: str = match resolve_dep_target(m.deps[di].id, compat_ids, alias_to_idx, alias_providers) {
+            let raw_dep: str = m.deps[di].id
+            let dep_id: str = match resolve_dep_target(raw_dep, compat_ids, alias_to_idx, alias_providers) {
                 .Ok { value } => move value,
                 .Err { error } => return .Err(error),
+            }
+            if !compat_ids.contains(raw_dep) && alias_to_idx.lookup(raw_dep).is_some() {
+                let provides_ok: bool = match selected_by_id.lookup(dep_id) {
+                    .Some(sel_mi) => mod_provides_alias(mods[sel_mi], raw_dep),
+                    .None => false,
+                }
+                if !provides_ok {
+                    return .Err(SolveError.VersionConflict {
+                        detail: format_missing_alias_provider(dep_id, raw_dep)
+                    })
+                }
             }
             if dep_id != m.id && !seen_ld.contains(dep_id) {
                 let _ins_ld: bool = seen_ld.insert(dep_id.clone())

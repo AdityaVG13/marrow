@@ -947,7 +947,11 @@ priv fn fuse_mods_from_dir_with_outputs(
 
     let t_cg0: u64 = std.sys.Clock.now()
     let lock_text: str = manifest.encode_lockfile(mods, order.view_of())
-    let dispatch_text: str = manifest.emit_fused_dispatch(mods, order.view_of())
+    let mod_namespaces: Vec<str> = fuse_collect_mod_namespaces(mod_dirs)
+    let dispatch_text: str = match manifest.emit_fused_dispatch_v2_with_namespaces(mods, order.view_of(), mod_namespaces) {
+        .Ok { value } => move value,
+        .Err { error } => return empty_fuse_run_err(error),
+    }
     let codegen_ns: u64 = std.sys.Clock.now() - t_cg0
     let total_ns: u64 = std.sys.Clock.now() - t_start
 
@@ -1035,13 +1039,35 @@ priv struct StagedRecipe {
     pub raw: Vec<u8>
 }
 
+priv fn fuse_collect_mod_namespaces(mod_dirs: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.with_capacity<str>(mod_dirs.len())
+    let i: u64 = 0u64
+    while i < mod_dirs.len() {
+        let mdir: str = mod_dirs[i]
+        let ns: str = match fs_read_text(pjoin(mdir, "package.blood")) {
+            .Some(pkg_src) => {
+                let parsed: ParsedPkg = parse_package_blood(pkg_src)
+                if parsed.name.len() > 0u64 {
+                    parsed.name.clone()
+                } else {
+                    sanitize_ident(pbase(mdir))
+                }
+            },
+            .None => "",
+        }
+        out.push(move ns)
+        i += 1u64
+    }
+    out
+}
+
 priv fn validate_fused_bmod_header(pack_id: str, union_hooks: u64, union_caps: u64) -> Result<(), str> {
     let hdr: abi_vtable.BmodHeader = abi_vtable.bmod_header_empty()
     hdr.hooks_mask = union_hooks
     hdr.caps_required = manifest.caps_to_svc_mask(union_caps)
     hdr.mod_id_hash = std.hash.xxh64(pack_id, 0u64)
-    // Non-zero placeholder at fuse time; runtime binds the real symbol pointer on load.
-    hdr.fn_dispatch = 1u64
+    // Opcode-dispatch sentinel (never callable); consumers route hooks through bmod_entry opcode 3.
+    hdr.fn_dispatch = abi_vtable.BMOD_FN_DISPATCH_VIA_ENTRY
     let err: abi_vtable.VtableErr = abi_vtable.check_bmod_load(
         hdr,
         abi_vtable.SVC_ALL_MASK,
@@ -4121,7 +4147,10 @@ priv fn emit_and_build_fused_bmod(
     }
 
     let pkg_src: str = gen_fused_pack_package(mod_pkg_names)
-    let shim_src: str = manifest.emit_fused_bmod_shim("fused_pack", pack_id, mods, order, mod_namespaces)
+    let shim_src: str = match manifest.emit_fused_bmod_shim_checked("fused_pack", pack_id, mods, order, mod_namespaces) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(move error),
+    }
     let tramp_c: str = manifest.emit_bmod_tramp_c()
 
     if !write_workspace_blood(ws_dir, all_members)
@@ -4431,7 +4460,11 @@ priv fn assemble_compiled_clot_with_outputs(
     }
 
     let t_cg0: u64 = std.sys.Clock.now()
-    let dispatch_text: str = manifest.emit_fused_dispatch_v2_ordered(mods, solved.order.view_of())
+    let mod_namespaces: Vec<str> = fuse_collect_mod_namespaces(mod_dirs)
+    let dispatch_text: str = match manifest.emit_fused_dispatch_v2_with_namespaces(mods, solved.order.view_of(), mod_namespaces) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(move error),
+    }
     let codegen_ns: u64 = std.sys.Clock.now() - t_cg0
 
     let .Some(mvmap_bytes) = mappings.builtin_mvmap_for(mc_code) else {
@@ -4650,7 +4683,11 @@ priv fn fuse_compile_mods_dir_with_outputs(
         oi += 1u64
     }
 
-    let dispatch_v2: str = manifest.emit_fused_dispatch_v2_ordered(mods, solved.order.view_of())
+    let mod_namespaces: Vec<str> = fuse_collect_mod_namespaces(mod_dirs)
+    let dispatch_v2: str = match manifest.emit_fused_dispatch_v2_with_namespaces(mods, solved.order.view_of(), mod_namespaces) {
+        .Ok { value } => move value,
+        .Err { error } => return empty_fuse_run_err(error),
+    }
     let ws_dir: str = fuse_workspace_dir(solved.lockfile, mc_ver, t_fuse0)
     let export_dir: str = temp_stage_dir("fuse-mcnt", std.hash.xxh64(ws_dir, prim.CANONICAL_SEED) ^ t_fuse0)
     let export_cleanup: str = export_dir.clone()
@@ -7384,5 +7421,100 @@ test "cli_fuse_skips_previous_outputs_inside_assets_data_and_extra_dirs" {
             return
         }
         assert std.bytes.eq(pb1.view_of(), pb2.view_of())
+    }
+}
+
+test "cli_fuse_plain_emits_v2_dispatch_and_handles_namespaces" {
+    provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemClock, std.sys.SystemProcess } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-fuse-v2-ns-tmp")
+        fs_remove_tree_quiet(base)
+        defer fs_remove_tree_quiet(base)
+
+        // 1. Plain cmd_fuse (without --compile) emits v2 0-arg dispatch with dispatch_hot_slot defined.
+        let bs_dir: str = pjoin(base, "bloodstream")
+        let bs_out_dir: str = pjoin(base, "bs_out")
+        assert fs_mkdir_all(bs_dir)
+        assert fs_mkdir_all(bs_out_dir)
+        assert fs_write_text(
+            pjoin(bs_dir, "package.blood"),
+            "Package {\n    name: \"bloodstream\"\n    caps: []\n}\n",
+        )
+        assert fs_write_text(
+            pjoin(bs_dir, "marrow.blood"),
+            "Mod {\n    id: \"bloodstream\"\n    name: \"Bloodstream\"\n    version: \"0.1.0\"\n    side: .Client\n    mc: [\"1.21.1\"]\n    caps: [.Render, .WorldRead, .Input, .Hud]\n    hooks: [.Init, .Shutdown, .ClientTick, .Hud2d]\n    deps: []\n}\n",
+        )
+        let bs_clot: str = pjoin(bs_out_dir, "pack.clot")
+        assert cmd_fuse(["fuse", bs_dir.clone(), "-o", bs_clot]) == 0u8
+        let bs_summary: FusedPackSummary = fuse_mods_from_dir(bs_dir, false)
+        assert bs_summary.err.len() == 0u64
+        assert bs_summary.union_caps == 27u64
+        let .Some(bs_disp) = fs_read_text(pjoin(bs_out_dir, "generated_dispatch.blood")) else {
+            assert false
+            return
+        }
+        assert bs_disp.contains("pub fn dispatch_hook_v2(")
+        assert bs_disp.contains("priv layer FusedRuntimeInvoker(")
+        assert bs_disp.contains("priv fn dispatch_hot_slot(")
+        assert bs_disp.contains("provide { marrow.Core = marrow.BmodCoreLayer(ctx)")
+        assert bs_disp.contains("bloodstream.on_init()")
+        assert !bs_disp.contains("bloodstream.on_init(frame_addr)")
+
+        // 2. Distinct package.blood names let a-b and a_b coexist without dispatch collision.
+        let ok_pack: str = pjoin(base, "distinct_ns")
+        let ok_a: str = pjoin(ok_pack, "a-b")
+        let ok_b: str = pjoin(ok_pack, "a_b")
+        assert fs_mkdir_all(ok_a)
+        assert fs_mkdir_all(ok_b)
+        assert fs_write_text(pjoin(ok_a, "package.blood"), "Package { name: \"alpha_dash\", caps: [] }\n")
+        assert fs_write_text(pjoin(ok_b, "package.blood"), "Package { name: \"alpha_under\", caps: [] }\n")
+        assert fs_write_text(
+            pjoin(ok_a, "marrow.blood"),
+            "Mod { id: \"a-b\", version: \"1.0.0\", side: .Both, mc: [\"1.21.1\"], caps: [], hooks: [.Init], deps: [] }\n",
+        )
+        assert fs_write_text(
+            pjoin(ok_b, "marrow.blood"),
+            "Mod { id: \"a_b\", version: \"1.0.0\", side: .Both, mc: [\"1.21.1\"], caps: [], hooks: [.Init], deps: [] }\n",
+        )
+        let ok_plain: FusedPackSummary = fuse_mods_from_dir(ok_pack, false)
+        assert ok_plain.err.len() == 0u64
+        assert ok_plain.dispatch_text.contains("alpha_dash.on_init()")
+        assert ok_plain.dispatch_text.contains("alpha_under.on_init()")
+        assert !ok_plain.dispatch_text.contains("a_b.on_init()")
+        let fake_bmod: [u8; 4] = [0x4Du8, 0x5Au8, 0x90u8, 0x00u8]
+        match assemble_compiled_clot(ok_pack, "1.21.1", false, false, fake_bmod) {
+            .Ok { value } => {
+                assert value.summary.dispatch_text.contains("alpha_dash.on_init()")
+                assert value.summary.dispatch_text.contains("alpha_under.on_init()")
+                assert !value.summary.dispatch_text.contains("a_b.on_init()")
+            },
+            .Err { error } => {
+                err_line(error)
+                assert false
+            },
+        }
+
+        // 3. Colliding sanitized namespaces (a-b and a_b without distinct package names) are rejected.
+        let bad_pack: str = pjoin(base, "colliding_ns")
+        let bad_a: str = pjoin(bad_pack, "a-b")
+        let bad_b: str = pjoin(bad_pack, "a_b")
+        assert fs_mkdir_all(bad_a)
+        assert fs_mkdir_all(bad_b)
+        assert fs_write_text(
+            pjoin(bad_a, "marrow.blood"),
+            "Mod { id: \"a-b\", version: \"1.0.0\", side: .Both, mc: [\"1.21.1\"], caps: [], hooks: [.Init], deps: [] }\n",
+        )
+        assert fs_write_text(
+            pjoin(bad_b, "marrow.blood"),
+            "Mod { id: \"a_b\", version: \"1.0.0\", side: .Both, mc: [\"1.21.1\"], caps: [], hooks: [.Init], deps: [] }\n",
+        )
+        let bad_out: str = pjoin(base, "colliding.clot")
+        assert cmd_fuse(["fuse", bad_pack.clone(), "-o", bad_out.clone()]) == 1u8
+        assert !fs_exists(bad_out)
+        match assemble_compiled_clot(bad_pack, "1.21.1", false, false, fake_bmod) {
+            .Ok { .. } => assert false,
+            .Err { error } => {
+                assert error.contains("a-b") && error.contains("a_b") && error.contains("collision")
+            },
+        }
     }
 }
