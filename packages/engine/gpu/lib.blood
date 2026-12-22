@@ -1233,9 +1233,80 @@ pub fn BeamRenderer.destroy(mut br: BeamRenderer) needs { gl_api.GlDispatch } {
     br.builder.clear()
 }
 
+priv fn bind_mesh_program_locs(
+    prog: u32,
+    bind_bones: bool,
+    query_scene_depth: bool,
+) -> (i32, i32, i32, i32) needs { gl_api.GlDispatch } {
+    if prog == 0u32 {
+        return (-1i32, -1i32, -1i32, -1i32)
+    }
+    gl_api.GlDispatch.bind_ubo_block(prog, "BloodUbo", BLOOD_UBO_ALT_SLOT)
+    if bind_bones {
+        gl_api.GlDispatch.bind_ubo_block(prog, "BonePaletteUbo", BONE_PALETTE_UBO_SLOT)
+    }
+    let loc_atlas: i32 = gl_api.GlDispatch.query_uniform_loc(prog, "uAtlas")
+    let loc_mat_lut: i32 = gl_api.GlDispatch.query_uniform_loc(prog, "uMatLut")
+    let loc_lightmap: i32 = gl_api.GlDispatch.query_uniform_loc(prog, "uLightmap")
+    let loc_depth: i32 = if query_scene_depth {
+        gl_api.GlDispatch.query_uniform_loc(prog, "uSceneDepth")
+    } else {
+        -1i32
+    }
+    if loc_atlas >= 0i32 || loc_mat_lut >= 0i32 || loc_lightmap >= 0i32 || loc_depth >= 0i32 {
+        gl_api.GlDispatch.save_state()
+        gl_api.GlDispatch.use_program(prog)
+        if loc_atlas >= 0i32 {
+            let u: [i32; 1] = [SAMPLER_ATLAS_UNIT]
+            gl_api.GlDispatch.uniform_1iv(loc_atlas, u)
+        }
+        if loc_mat_lut >= 0i32 {
+            let u: [i32; 1] = [SAMPLER_MAT_LUT_UNIT]
+            gl_api.GlDispatch.uniform_1iv(loc_mat_lut, u)
+        }
+        if loc_lightmap >= 0i32 {
+            let u: [i32; 1] = [SAMPLER_LIGHTMAP_UNIT]
+            gl_api.GlDispatch.uniform_1iv(loc_lightmap, u)
+        }
+        if loc_depth >= 0i32 {
+            let u: [i32; 1] = [SAMPLER_SCENE_DEPTH_UNIT]
+            gl_api.GlDispatch.uniform_1iv(loc_depth, u)
+        }
+        gl_api.GlDispatch.restore_state()
+    }
+    (loc_atlas, loc_mat_lut, loc_lightmap, loc_depth)
+}
+
+priv fn bind_atlas_grid_program_locs(
+    prog: u32,
+    grid_name: [u8],
+) -> (i32, i32) needs { gl_api.GlDispatch } {
+    if prog == 0u32 {
+        return (-1i32, -1i32)
+    }
+    gl_api.GlDispatch.bind_ubo_block(prog, "BloodUbo", BLOOD_UBO_ALT_SLOT)
+    let loc_atlas: i32 = gl_api.GlDispatch.query_uniform_loc(prog, "uAtlas")
+    let loc_grid: i32 = gl_api.GlDispatch.query_uniform_loc(prog, grid_name)
+    if loc_atlas >= 0i32 || loc_grid >= 0i32 {
+        gl_api.GlDispatch.save_state()
+        gl_api.GlDispatch.use_program(prog)
+        if loc_atlas >= 0i32 {
+            let u: [i32; 1] = [SAMPLER_ATLAS_UNIT]
+            gl_api.GlDispatch.uniform_1iv(loc_atlas, u)
+        }
+        if loc_grid >= 0i32 {
+            let g: [f32; 4] = [1.0f32, 1.0f32, 0.0f32, 0.0f32]
+            gl_api.GlDispatch.uniform_4fv(loc_grid, g)
+        }
+        gl_api.GlDispatch.restore_state()
+    }
+    (loc_atlas, loc_grid)
+}
+
 /// Compiles `VSH_INSTANCED_MESH` / `FSH_INSTANCED_MESH`, binds canonical 3D UBO
-/// slots and samplers (`bind_program_3d`), and allocates the streaming instance
-/// VBO (`64 B` stride) and `12,288 B` `BonePaletteUbo` buffer (slot `6`).
+/// slots (`BloodUbo` -> `7`, `BonePaletteUbo` -> `6`), caches sampler uniform locations
+/// once via `query_uniform_loc` (`0` per-frame string lookups), and allocates the
+/// streaming instance VBO (`64 B` stride) and `12,288 B` `BonePaletteUbo` buffer (slot `6`).
 /// Returns a non-ready `MeshRenderer` with `last_error` set when GL is unavailable or compilation fails.
 pub fn MeshRenderer.init() -> MeshRenderer needs { gl_api.GlDispatch } {
     let mr: MeshRenderer = MeshRenderer.with_capacity(256u64)
@@ -1250,7 +1321,6 @@ pub fn MeshRenderer.init() -> MeshRenderer needs { gl_api.GlDispatch } {
         }
         return mr
     }
-    bind_program_3d(prog)
     let inst_vbo: u32 = gl_api.GlDispatch.create_buffer(MESH_INSTANCE_BYTES * 256u64, GL_STREAM_DRAW)
     if inst_vbo == 0u32 {
         gl_api.GlDispatch.delete_program(prog)
@@ -1264,20 +1334,29 @@ pub fn MeshRenderer.init() -> MeshRenderer needs { gl_api.GlDispatch } {
         mr.last_error = "failed to allocate bone palette uniform buffer"
         return mr
     }
+    let locs: (i32, i32, i32, i32) = bind_mesh_program_locs(prog, true, false)
     mr.prog = prog
     mr.inst_vbo = inst_vbo
     mr.bone_ubo = bone_ubo
+    mr.loc_atlas = locs.0
+    mr.loc_mat_lut = locs.1
+    mr.loc_lightmap = locs.2
     mr.ready = true
     mr
 }
 
 /// Uploads packed `32 B` `MeshVertex` bytes (`verts`) and packed little-endian
-/// `u32` triangle index bytes (`indices`) into static GL buffers and creates a
-/// matching instanced VAO. Returns a 1-based `mesh_id`, or `0` on invalid input
-/// or allocation failure. Uploads both buffers via `GL_ARRAY_BUFFER` inside a
-/// saved state frame so no caller VAO element-array binding is mutated.
-pub fn MeshRenderer.upload_mesh(
+/// `u32` triangle index bytes (`indices`) with explicit ownership metadata and
+/// optional local-space culling bounds, recycling freed slots from `unregister_mesh`.
+/// Returns a 1-based `mesh_id`, or `0` on invalid input or allocation failure (leaking
+/// zero GL handles). Uploads both buffers via `GL_ARRAY_BUFFER` inside a saved state
+/// frame so no caller VAO element-array binding is mutated.
+pub fn MeshRenderer.upload_mesh_with_meta(
     mut mr: MeshRenderer,
+    owner_mod_slot: u16,
+    asset_hash: u64,
+    local_bounds: Aabb3,
+    has_bounds: bool,
     verts: [u8],
     indices: [u8],
 ) -> u32 needs { gl_api.GlDispatch } {
@@ -1287,17 +1366,38 @@ pub fn MeshRenderer.upload_mesh(
     if (verts.len() % MESH_VERTEX_BYTES) != 0u64 || (indices.len() % MESH_INDEX_BYTES) != 0u64 {
         return 0u32
     }
+    if has_bounds && !Aabb3.is_valid(local_bounds) {
+        return 0u32
+    }
     let idx_count_u64: u64 = indices.len() / MESH_INDEX_BYTES
     if idx_count_u64 == 0u64 || idx_count_u64 > 0x7FFF_FFFFu64 {
         return 0u32
     }
+    mesh_sync_meta(mut mr)
+    let recycled: u32 = std.u32.MAX
+    while mr.free_slots.len() > 0u64 {
+        let cand: u32 = try { mr.free_slots.pop()? } catch { std.NotFound { .. } => std.u32.MAX }
+        if cand != std.u32.MAX && cand.to_u64() < mr.meshes.len() && cand.to_u64() < mr.meta.len() && !mr.meta[cand.to_u64()].alive {
+            recycled = cand
+            break
+        }
+    }
+    if recycled == std.u32.MAX && mr.meshes.len() >= std.u32.MAX.to_u64() {
+        return 0u32
+    }
     let vert_vbo: u32 = gl_api.GlDispatch.create_buffer(verts.len(), GL_STATIC_DRAW)
     if vert_vbo == 0u32 {
+        if recycled != std.u32.MAX {
+            mr.free_slots.push(recycled)
+        }
         return 0u32
     }
     let idx_ebo: u32 = gl_api.GlDispatch.create_buffer(indices.len(), GL_STATIC_DRAW)
     if idx_ebo == 0u32 {
         gl_api.GlDispatch.delete_buffer(vert_vbo)
+        if recycled != std.u32.MAX {
+            mr.free_slots.push(recycled)
+        }
         return 0u32
     }
     gl_api.GlDispatch.save_state()
@@ -1309,15 +1409,98 @@ pub fn MeshRenderer.upload_mesh(
     if vao == 0u32 {
         gl_api.GlDispatch.delete_buffer(idx_ebo)
         gl_api.GlDispatch.delete_buffer(vert_vbo)
+        if recycled != std.u32.MAX {
+            mr.free_slots.push(recycled)
+        }
         return 0u32
     }
-    mr.meshes.push(GpuMesh {
+    let gm: GpuMesh = GpuMesh {
         vert_vbo: vert_vbo,
         idx_ebo: idx_ebo,
         vao: vao,
         idx_count: idx_count_u64.to_u32(),
-    })
-    mr.meshes.len().to_u32()
+    }
+    let info: MeshSlotInfo = MeshSlotInfo {
+        local_bounds: local_bounds,
+        asset_hash: asset_hash,
+        owner_mod_slot: owner_mod_slot,
+        alive: true,
+        has_bounds: has_bounds,
+    }
+    let slot: u32 = if recycled != std.u32.MAX {
+        mr.meshes[recycled.to_u64()] = gm
+        mr.meta[recycled.to_u64()] = info
+        recycled
+    } else {
+        let next: u32 = mr.meshes.len().to_u32()
+        mr.meshes.push(gm)
+        mr.meta.push(info)
+        next
+    }
+    mr.live_count += 1u32
+    slot + 1u32
+}
+
+/// Uploads packed `32 B` `MeshVertex` bytes (`verts`) and packed little-endian
+/// `u32` triangle index bytes (`indices`) into static GL buffers and creates a
+/// matching instanced VAO. Computes tight local-space culling bounds when all vertex
+/// positions are finite. Returns a 1-based `mesh_id`, or `0` on invalid input or
+/// allocation failure.
+pub fn MeshRenderer.upload_mesh(
+    mut mr: MeshRenderer,
+    verts: [u8],
+    indices: [u8],
+) -> u32 needs { gl_api.GlDispatch } {
+    if aabb_from_mesh_vertices(verts) is .Some(bounds) {
+        mr.upload_mesh_with_meta(0u16, 0u64, bounds, true, verts, indices)
+    } else {
+        mr.upload_mesh_with_meta(0u16, 0u64, Aabb3.zero(), false, verts, indices)
+    }
+}
+
+/// Unregisters the 1-based `mesh_id`, deletes its VAO, VBO, and EBO, and marks its
+/// slot available for reuse. Idempotent: returns `false` without issuing double-deletes
+/// when `mesh_id == 0`, out of range, or already unregistered.
+pub fn MeshRenderer.unregister_mesh(mut mr: MeshRenderer, mesh_id: u32) -> bool needs { gl_api.GlDispatch } {
+    if mesh_id == 0u32 {
+        return false
+    }
+    let idx: u64 = (mesh_id - 1u32).to_u64()
+    if !mesh_slot_is_alive(mr, idx) {
+        return false
+    }
+    mesh_sync_meta(mut mr)
+    let m: GpuMesh = mr.meshes[idx]
+    gl_api.GlDispatch.delete_vao(m.vao)
+    gl_api.GlDispatch.delete_buffer(m.vert_vbo)
+    gl_api.GlDispatch.delete_buffer(m.idx_ebo)
+    mr.meshes[idx] = empty_gpu_mesh()
+    mr.meta[idx] = empty_mesh_slot_info()
+    mr.free_slots.push(idx.to_u32())
+    if mr.live_count > 0u32 {
+        mr.live_count -= 1u32
+    }
+    true
+}
+
+/// Unregisters and frees every live mesh slot owned by `owner_mod_slot` (for hot reload).
+/// Returns the number of meshes removed.
+pub fn MeshRenderer.unregister_mod_meshes(
+    mut mr: MeshRenderer,
+    owner_mod_slot: u16,
+) -> u32 needs { gl_api.GlDispatch } {
+    let removed: u32 = 0u32
+    let i: u64 = 0u64
+    let n: u64 = mr.meshes.len()
+    while i < n {
+        if i < mr.meta.len() && mr.meta[i].alive && mr.meta[i].owner_mod_slot == owner_mod_slot {
+            if mr.unregister_mesh((i + 1u64).to_u32()) {
+                removed += 1u32
+            }
+        }
+        i += 1u64
+    }
+    removed
 }
 
 /// Uploads up to `BONE_PALETTE_BYTES` (`12,288 B`, `256` affine `mat3x4` bones)
@@ -1349,7 +1532,7 @@ priv fn draw_mesh_groups(
         let g: MeshDrawGroup = mr.batch.groups[gi]
         if g.mesh_id > 0u32 && g.instance_count > 0u32 {
             let midx: u64 = (g.mesh_id - 1u32).to_u64()
-            if midx < mesh_len {
+            if midx < mesh_len && mesh_slot_is_alive(mr, midx) {
                 let m: GpuMesh = mr.meshes[midx]
                 let byte_len: u64 = g.instance_count.to_u64() * MESH_INSTANCE_BYTES
                 if m.vao != 0u32 && m.idx_count > 0u32 && g.byte_offset <= total_len && byte_len <= total_len - g.byte_offset {
@@ -1411,19 +1594,27 @@ pub fn MeshRenderer.destroy(mut mr: MeshRenderer) needs { gl_api.GlDispatch } {
     let i: u64 = 0u64
     let n: u64 = mr.meshes.len()
     while i < n {
-        let m: GpuMesh = mr.meshes[i]
-        gl_api.GlDispatch.delete_vao(m.vao)
-        gl_api.GlDispatch.delete_buffer(m.vert_vbo)
-        gl_api.GlDispatch.delete_buffer(m.idx_ebo)
+        if mesh_slot_is_alive(mr, i) {
+            let m: GpuMesh = mr.meshes[i]
+            gl_api.GlDispatch.delete_vao(m.vao)
+            gl_api.GlDispatch.delete_buffer(m.vert_vbo)
+            gl_api.GlDispatch.delete_buffer(m.idx_ebo)
+        }
         i += 1u64
     }
     mr.meshes.clear()
+    mr.meta.clear()
+    mr.free_slots.clear()
+    mr.live_count = 0u32
     gl_api.GlDispatch.delete_buffer(mr.inst_vbo)
     mr.inst_vbo = 0u32
     gl_api.GlDispatch.delete_buffer(mr.bone_ubo)
     mr.bone_ubo = 0u32
     gl_api.GlDispatch.delete_program(mr.prog)
     mr.prog = 0u32
+    mr.loc_atlas = -1i32
+    mr.loc_mat_lut = -1i32
+    mr.loc_lightmap = -1i32
     mr.ready = false
     mr.last_error = ""
     mr.batch.clear()
@@ -1446,8 +1637,6 @@ pub fn ParticleRenderer.init() -> ParticleRenderer needs { gl_api.GlDispatch } {
         }
         return pr
     }
-    bind_program_3d(prog)
-    gl_api.GlDispatch.uniform_4f(prog, "uParticleAtlasGrid", 1.0f32, 1.0f32, 0.0f32, 0.0f32)
     let vbo: u32 = gl_api.GlDispatch.create_buffer(PARTICLE_INSTANCE_BYTES * 1024u64, GL_STREAM_DRAW)
     if vbo == 0u32 {
         gl_api.GlDispatch.delete_program(prog)
@@ -1461,19 +1650,36 @@ pub fn ParticleRenderer.init() -> ParticleRenderer needs { gl_api.GlDispatch } {
         pr.last_error = "failed to create particle vertex array"
         return pr
     }
+    let locs: (i32, i32) = bind_atlas_grid_program_locs(prog, "uParticleAtlasGrid")
     pr.prog = prog
     pr.vao = vao
     pr.inst_vbo = vbo
+    pr.loc_atlas = locs.0
+    pr.loc_atlas_grid = locs.1
     pr.ready = true
     pr.grid_dirty = false
     pr
 }
 
+priv fn sync_particle_grid_inside_state(mut pr: ParticleRenderer) needs { gl_api.GlDispatch } {
+    if !pr.grid_dirty {
+        return
+    }
+    if pr.loc_atlas_grid >= 0i32 && pr.prog != 0u32 {
+        let cols: u32 = if pr.atlas_cols > 0u32 { pr.atlas_cols } else { 1u32 }
+        let rows: u32 = if pr.atlas_rows > 0u32 { pr.atlas_rows } else { 1u32 }
+        let grid: [f32; 4] = [cols.to_f32(), rows.to_f32(), 0.0f32, 0.0f32]
+        gl_api.GlDispatch.use_program(pr.prog)
+        gl_api.GlDispatch.uniform_4fv(pr.loc_atlas_grid, grid)
+    }
+    pr.grid_dirty = false
+}
+
 /// Flushes `count` pre-packed `32 B` `ParticleInstance` records from `data` for
 /// one blend bucket (`PARTICLE_BLEND_CUTOUT`, `PARTICLE_BLEND_ALPHA`, or
-/// `PARTICLE_BLEND_ADDITIVE`). When `main_fbo != 0`, binds `main_fbo` and
-/// viewport `(w, h)` inside a saved GL state frame; when `main_fbo == 0`, draws
-/// into the currently bound framebuffer.
+/// `PARTICLE_BLEND_ADDITIVE`). Uploads `uParticleAtlasGrid` through its link-time
+/// cached location (`0` per-frame string lookups). When `main_fbo != 0`, binds
+/// `main_fbo` and viewport `(w, h)` inside a saved GL state frame.
 pub fn ParticleRenderer.flush_bucket(
     mut pr: ParticleRenderer,
     data: [u8],
@@ -1488,22 +1694,16 @@ pub fn ParticleRenderer.flush_bucket(
     if !pr.ready || count == 0u32 || data.len() < PARTICLE_INSTANCE_BYTES || pr.prog == 0u32 || pr.vao == 0u32 || pr.inst_vbo == 0u32 {
         return
     }
-    if pr.grid_dirty {
-        let cols: u32 = if pr.atlas_cols > 0u32 { pr.atlas_cols } else { 1u32 }
-        let rows: u32 = if pr.atlas_rows > 0u32 { pr.atlas_rows } else { 1u32 }
-        gl_api.GlDispatch.uniform_4f(
-            pr.prog,
-            "uParticleAtlasGrid",
-            cols.to_f32(),
-            rows.to_f32(),
-            0.0f32,
-            0.0f32,
-        )
+    let need_grid_upload: bool = pr.grid_dirty && pr.loc_atlas_grid >= 0i32
+    if pr.grid_dirty && !need_grid_upload {
         pr.grid_dirty = false
     }
-    if main_fbo != 0u32 {
+    if main_fbo != 0u32 || need_grid_upload {
         gl_api.GlDispatch.save_state()
-        gl_api.GlDispatch.bind_fbo(main_fbo, w, h)
+        if main_fbo != 0u32 {
+            gl_api.GlDispatch.bind_fbo(main_fbo, w, h)
+        }
+        sync_particle_grid_inside_state(mut pr)
         gl_api.GlDispatch.draw_particles_instanced(
             pr.prog,
             pr.vao,
@@ -1538,6 +1738,8 @@ pub fn ParticleRenderer.destroy(mut pr: ParticleRenderer) needs { gl_api.GlDispa
     pr.inst_vbo = 0u32
     gl_api.GlDispatch.delete_program(pr.prog)
     pr.prog = 0u32
+    pr.loc_atlas = -1i32
+    pr.loc_atlas_grid = -1i32
     pr.ready = false
     pr.last_error = ""
     pr.grid_dirty = true
@@ -1561,9 +1763,10 @@ pub fn ChunkRenderer.init() -> ChunkRenderer needs { gl_api.GlDispatch } {
         }
         return cr
     }
-    bind_program_3d(prog)
-    gl_api.GlDispatch.uniform_4f(prog, "uChunkAtlasGrid", 1.0f32, 1.0f32, 0.0f32, 0.0f32)
+    let locs: (i32, i32) = bind_atlas_grid_program_locs(prog, "uChunkAtlasGrid")
     cr.prog = prog
+    cr.loc_atlas = locs.0
+    cr.loc_atlas_grid = locs.1
     cr.ready = true
     cr.grid_dirty = false
     cr
@@ -1677,23 +1880,24 @@ pub fn ChunkRenderer.draw_section(
     if sec.vao == 0u32 || sec.quad_count == 0u32 {
         return
     }
-    if cr.grid_dirty {
-        let cols: u32 = if cr.atlas_cols > 0u32 { cr.atlas_cols } else { 1u32 }
-        let rows: u32 = if cr.atlas_rows > 0u32 { cr.atlas_rows } else { 1u32 }
-        gl_api.GlDispatch.uniform_4f(
-            cr.prog,
-            "uChunkAtlasGrid",
-            cols.to_f32(),
-            rows.to_f32(),
-            0.0f32,
-            0.0f32,
-        )
+    let need_grid_upload: bool = cr.grid_dirty && cr.loc_atlas_grid >= 0i32
+    if cr.grid_dirty && !need_grid_upload {
         cr.grid_dirty = false
     }
     let origin: [f32; 3] = chunk_section_origin_rel(sx, sy, sz, cam_pos)
-    if main_fbo != 0u32 {
+    if main_fbo != 0u32 || need_grid_upload {
         gl_api.GlDispatch.save_state()
-        gl_api.GlDispatch.bind_fbo(main_fbo, w, h)
+        if main_fbo != 0u32 {
+            gl_api.GlDispatch.bind_fbo(main_fbo, w, h)
+        }
+        if need_grid_upload {
+            let cols: u32 = if cr.atlas_cols > 0u32 { cr.atlas_cols } else { 1u32 }
+            let rows: u32 = if cr.atlas_rows > 0u32 { cr.atlas_rows } else { 1u32 }
+            let grid: [f32; 4] = [cols.to_f32(), rows.to_f32(), 0.0f32, 0.0f32]
+            gl_api.GlDispatch.use_program(cr.prog)
+            gl_api.GlDispatch.uniform_4fv(cr.loc_atlas_grid, grid)
+            cr.grid_dirty = false
+        }
         gl_api.GlDispatch.draw_chunk_quads(
             cr.prog,
             sec.vao,
@@ -1757,7 +1961,793 @@ pub fn ChunkRenderer.destroy(mut cr: ChunkRenderer) needs { gl_api.GlDispatch } 
     cr.live_count = 0u32
     gl_api.GlDispatch.delete_program(cr.prog)
     cr.prog = 0u32
+    cr.loc_atlas = -1i32
+    cr.loc_atlas_grid = -1i32
     cr.ready = false
     cr.last_error = ""
     cr.grid_dirty = true
+}
+
+// ---------------------------------------------------------------------------
+// `Batch3D` OpenGL lifecycle and batched flush
+// ---------------------------------------------------------------------------
+
+/// Initializes a `Batch3D` renderer with default capacities (`256` meshes, `256` beams,
+/// `1,024` particles per bucket). Returns a non-ready `Batch3D` with `last_error` set
+/// and zero leaked GL handles if compilation or allocation fails.
+pub fn Batch3D.init() -> Batch3D needs { gl_api.GlDispatch } {
+    Batch3D.init_with_capacity(
+        BATCH3D_DEFAULT_MESH_CAP,
+        BATCH3D_DEFAULT_BEAM_CAP,
+        BATCH3D_DEFAULT_PARTICLE_CAP,
+    )
+}
+
+/// Initializes a `Batch3D` renderer pre-sized for `mesh_cap` opaque and `mesh_cap`
+/// translucent instances, `beam_cap` segments per bucket, and `particle_cap` particles
+/// per bucket. Compiles mesh (opaque and translucent), beam, and particle shaders once,
+/// binds UBO slots (`BloodUbo` -> `7`, `BonePaletteUbo` -> `6`), and caches every uniform
+/// location at link time via `GlDispatch.query_uniform_loc` (`0` per-frame string lookups).
+/// Cleans up every allocated GL handle on any partial failure.
+pub fn Batch3D.init_with_capacity(
+    mesh_cap: u64,
+    beam_cap: u64,
+    particle_cap: u64,
+) -> Batch3D needs { gl_api.GlDispatch } {
+    let b: Batch3D = Batch3D.with_capacity(mesh_cap, beam_cap, particle_cap)
+    if !gl_api.GlDispatch.ready() {
+        b.last_error = "OpenGL context is not ready"
+        return b
+    }
+    let mr: MeshRenderer = MeshRenderer.init()
+    if !mr.ready {
+        let err: str = mr.last_error.clone()
+        b.meshes = move mr
+        b.destroy()
+        b.last_error = err
+        return b
+    }
+    b.meshes = move mr
+
+    let br: BeamRenderer = BeamRenderer.init()
+    if !br.ready {
+        let err: str = br.last_error.clone()
+        b.beams = move br
+        b.destroy()
+        b.last_error = err
+        return b
+    }
+    let bc: u64 = clamp_prealloc(beam_cap, MAX_PREALLOC_BEAMS)
+    if bc > 256u64 {
+        br.builder = WireframeBuilder.with_capacity(bc)
+    }
+    b.beams = move br
+
+    let pr: ParticleRenderer = ParticleRenderer.init()
+    if !pr.ready {
+        let err: str = pr.last_error.clone()
+        b.particles = move pr
+        b.destroy()
+        b.last_error = err
+        return b
+    }
+    b.particles = move pr
+
+    let err_buf: [u8; 2048] = [0u8; 2048]
+    let tprog: u32 = gl_api.GlDispatch.compile_program(
+        VSH_INSTANCED_MESH,
+        FSH_INSTANCED_MESH_TRANSLUCENT,
+        mut err_buf,
+    )
+    if tprog == 0u32 {
+        let msg: str = cstr_to_str(err_buf)
+        b.destroy()
+        b.last_error = if msg.is_empty() {
+            "translucent mesh shader compilation or link failed"
+        } else {
+            msg
+        }
+        return b
+    }
+    let tlocs: (i32, i32, i32, i32) = bind_mesh_program_locs(tprog, true, true)
+    let loc_dp: i32 = gl_api.GlDispatch.query_uniform_loc(tprog, "uDepthParams")
+    b.trans_prog = tprog
+    b.loc_trans_atlas = tlocs.0
+    b.loc_trans_mat_lut = tlocs.1
+    b.loc_trans_lightmap = tlocs.2
+    b.loc_trans_scene_depth = tlocs.3
+    b.loc_trans_depth_params = loc_dp
+    b.caps_mask = gl_api.GlDispatch.caps_mask()
+    b.ready = true
+    b.last_error = ""
+    b
+}
+
+/// Registers a `32 B` `MeshVertex` (`mesh.Vertex32`) mesh with little-endian `u32`
+/// triangle indices under `owner_mod_slot` and `asset_hash`, computing tight
+/// model-space culling bounds automatically from `verts`. Returns a 1-based `mesh_id`
+/// (recycling freed slots when available), or `0` on invalid/non-finite input or GL
+/// allocation failure (with zero leaked handles).
+pub fn Batch3D.mesh_register(
+    mut b: Batch3D,
+    owner_mod_slot: u16,
+    asset_hash: u64,
+    verts: [u8],
+    indices: [u8],
+) -> u32 needs { gl_api.GlDispatch } {
+    if !b.ready {
+        return 0u32
+    }
+    let .Some(bounds) = aabb_from_mesh_vertices(verts) else {
+        return 0u32
+    }
+    b.meshes.upload_mesh_with_meta(owner_mod_slot, asset_hash, bounds, true, verts, indices)
+}
+
+/// Registers a `32 B` `MeshVertex` mesh with explicit model-space `bounds` (useful for
+/// skinned rigs or procedural billboard meshes needing wider animation envelopes).
+/// Returns a 1-based `mesh_id`, or `0` on invalid input or allocation failure.
+pub fn Batch3D.mesh_register_with_bounds(
+    mut b: Batch3D,
+    owner_mod_slot: u16,
+    asset_hash: u64,
+    bounds: Aabb3,
+    verts: [u8],
+    indices: [u8],
+) -> u32 needs { gl_api.GlDispatch } {
+    if !b.ready || !Aabb3.is_valid(bounds) {
+        return 0u32
+    }
+    b.meshes.upload_mesh_with_meta(owner_mod_slot, asset_hash, bounds, true, verts, indices)
+}
+
+/// Unregisters `mesh_id`, frees its VAO/VBO/EBO, recycles its slot, and scrubs any
+/// queued (unflushed) instances referencing `mesh_id` so a recycled ID cannot alias
+/// stale pending draws. Idempotent; returns `false` when absent or already freed.
+pub fn Batch3D.mesh_unregister(mut b: Batch3D, mesh_id: u32) -> bool needs { gl_api.GlDispatch } {
+    if !b.meshes.unregister_mesh(mesh_id) {
+        return false
+    }
+    batch3d_scrub_mesh_id(mut b, mesh_id)
+    true
+}
+
+/// Unregisters every live mesh registered under `owner_mod_slot` (for mod hot reload),
+/// freeing all GL handles, recycling slots, and scrubbing queued pending instances.
+/// Returns the number of meshes removed.
+pub fn Batch3D.unregister_mod_meshes(
+    mut b: Batch3D,
+    owner_mod_slot: u16,
+) -> u32 needs { gl_api.GlDispatch } {
+    let removed: u32 = 0u32
+    let i: u64 = 0u64
+    let n: u64 = b.meshes.meshes.len()
+    while i < n {
+        if i < b.meshes.meta.len() && b.meshes.meta[i].alive && b.meshes.meta[i].owner_mod_slot == owner_mod_slot {
+            let mid: u32 = (i + 1u64).to_u32()
+            if b.mesh_unregister(mid) {
+                removed += 1u32
+            }
+        }
+        i += 1u64
+    }
+    removed
+}
+
+/// Uploads up to `BONE_PALETTE_BYTES` (`12,288 B`, `256` affine `mat3x4` bones) into
+/// `b.meshes.bone_ubo` while preserving caller GL state.
+pub fn Batch3D.upload_bones(b: Batch3D, bone_bytes: [u8]) needs { gl_api.GlDispatch } {
+    b.meshes.upload_bones(bone_bytes)
+}
+
+priv fn batch3d_destroy_wrap(mut b: Batch3D) needs { gl_api.GlDispatch } {
+    // Only delete the owned wrapper FBO; `wrap_color` and `wrap_depth` are host-owned.
+    gl_api.GlDispatch.delete_fbo(b.wrap_fbo)
+    b.wrap_fbo = 0u32
+    b.wrap_color = 0u32
+    b.wrap_depth = 0u32
+    b.wrap_has_depth = false
+}
+
+priv fn batch3d_destroy_depth(mut b: Batch3D) needs { gl_api.GlDispatch } {
+    gl_api.GlDispatch.delete_fbo(b.depth_fbo)
+    gl_api.GlDispatch.delete_tex2d(b.depth_tex)
+    b.depth_fbo = 0u32
+    b.depth_tex = 0u32
+    b.depth_width = 0i32
+    b.depth_height = 0i32
+}
+
+priv fn batch3d_ensure_wrap(
+    mut b: Batch3D,
+    main_fbo: u32,
+    main_color: u32,
+    main_depth: u32,
+) needs { gl_api.GlDispatch } {
+    if main_fbo == 0u32 && main_color != 0u32 {
+        if b.wrap_fbo == 0u32 || b.wrap_color != main_color || b.wrap_depth != main_depth {
+            batch3d_destroy_wrap(mut b)
+            let wf: u32 = gl_api.GlDispatch.create_fbo(main_color, 0u32, 0u32, main_depth)
+            if wf != 0u32 {
+                b.wrap_fbo = wf
+                b.wrap_color = main_color
+                b.wrap_depth = main_depth
+                b.wrap_has_depth = main_depth != 0u32
+            } else if main_depth != 0u32 {
+                let fallback_wf: u32 = gl_api.GlDispatch.create_fbo(main_color, 0u32, 0u32, 0u32)
+                if fallback_wf != 0u32 {
+                    b.wrap_fbo = fallback_wf
+                    b.wrap_color = main_color
+                    b.wrap_depth = main_depth
+                    b.wrap_has_depth = false
+                } else {
+                    b.last_error = "failed to create wrapper framebuffer for host color texture"
+                }
+            } else {
+                b.last_error = "failed to create wrapper framebuffer for host color texture"
+            }
+        }
+    } else if b.wrap_fbo != 0u32 {
+        batch3d_destroy_wrap(mut b)
+    }
+}
+
+priv fn batch3d_ensure_depth_copy(mut b: Batch3D, w: i32, h: i32) needs { gl_api.GlDispatch } {
+    if w <= 0i32 || h <= 0i32 || w > MAX_TEX_DIM || h > MAX_TEX_DIM {
+        return
+    }
+    if b.depth_fbo != 0u32 && b.depth_tex != 0u32 && b.depth_width == w && b.depth_height == h {
+        return
+    }
+    batch3d_destroy_depth(mut b)
+    let tex32: u32 = gl_api.GlDispatch.create_depth_tex2d(w, h, gl_api.GL_DEPTH_COMPONENT32F, 0i32)
+    let tex: u32 = if tex32 != 0u32 {
+        tex32
+    } else {
+        gl_api.GlDispatch.create_depth_tex2d(w, h, gl_api.GL_DEPTH_COMPONENT24, 0i32)
+    }
+    if tex == 0u32 {
+        return
+    }
+    let fbo: u32 = gl_api.GlDispatch.create_fbo(0u32, 0u32, 0u32, tex)
+    if fbo == 0u32 {
+        gl_api.GlDispatch.delete_tex2d(tex)
+        return
+    }
+    b.depth_tex = tex
+    b.depth_fbo = fbo
+    b.depth_width = w
+    b.depth_height = h
+}
+
+/// Pre-allocates or updates the cached wrapper FBO (when `main_fbo == 0 && main_color_tex != 0`)
+/// and the translucent depth snapshot target for `target`'s dimensions. Call on resize or
+/// before entering a zero-allocation steady-state frame loop; `flush` also invokes this
+/// lazily whenever targets or viewport dimensions change.
+pub fn Batch3D.prepare_targets(mut b: Batch3D, target: Batch3DTarget) needs { gl_api.GlDispatch } {
+    if !b.ready {
+        return
+    }
+    batch3d_ensure_wrap(mut b, target.main_fbo, target.main_color_tex, target.main_depth_tex)
+    let has_depth: bool = (target.main_fbo != 0u32 && (target.main_depth_tex != 0u32 || target.depth_is_rbo))
+        || (target.main_fbo == 0u32 && b.wrap_fbo != 0u32 && b.wrap_has_depth)
+    if has_depth {
+        batch3d_ensure_depth_copy(mut b, target.width, target.height)
+    }
+}
+
+priv fn batch3d_enter_firewall(
+    saved: bool,
+    target_fbo: u32,
+    w: i32,
+    h: i32,
+) -> bool needs { gl_api.GlDispatch } {
+    if !saved {
+        gl_api.GlDispatch.save_state()
+        if target_fbo != 0u32 || (w > 0i32 && h > 0i32) {
+            gl_api.GlDispatch.bind_fbo(target_fbo, w, h)
+        }
+        return true
+    }
+    true
+}
+
+priv fn batch3d_draw_opaque_pass(
+    b: Batch3D,
+    target: Batch3DTarget,
+    bone_buf: u32,
+) -> (u32, u32) needs { gl_api.GlDispatch } {
+    let drawn_inst: u32 = 0u32
+    let draws: u32 = 0u32
+    let all_bytes: [u8] = b.opaque_packed.view_of()
+    let total_len: u64 = all_bytes.len()
+    let mesh_len: u64 = b.meshes.meshes.len()
+    let gcount: u64 = b.opaque_groups.len()
+    let gi: u64 = 0u64
+    while gi < gcount {
+        let g: MeshDrawGroup = b.opaque_groups[gi]
+        if g.mesh_id > 0u32 && g.instance_count > 0u32 {
+            let midx: u64 = (g.mesh_id - 1u32).to_u64()
+            if midx < mesh_len && mesh_slot_is_alive(b.meshes, midx) {
+                let m: GpuMesh = b.meshes.meshes[midx]
+                let byte_len: u64 = g.instance_count.to_u64() * MESH_INSTANCE_BYTES
+                if m.vao != 0u32 && m.idx_count > 0u32 && g.byte_offset <= total_len && byte_len <= total_len - g.byte_offset {
+                    let slice: [u8] = all_bytes[g.byte_offset .. g.byte_offset + byte_len]
+                    gl_api.GlDispatch.draw_meshes_instanced(
+                        b.meshes.prog,
+                        m.vao,
+                        m.idx_count,
+                        b.meshes.inst_vbo,
+                        slice,
+                        g.instance_count,
+                        target.ubo_buf,
+                        bone_buf,
+                        target.atlas_tex,
+                        target.mat_lut_tex,
+                        target.lightmap_tex,
+                    )
+                    drawn_inst += g.instance_count
+                    draws += 1u32
+                }
+            }
+        }
+        gi += 1u64
+    }
+    (drawn_inst, draws)
+}
+
+priv fn batch3d_draw_translucent_pass(
+    b: Batch3D,
+    target: Batch3DTarget,
+    bone_buf: u32,
+    depth_bind_tex: u32,
+) -> (u32, u32) needs { gl_api.GlDispatch } {
+    let tcount: u64 = b.trans_sorted_meshes.len()
+    if tcount == 0u64 || b.trans_prog == 0u32 || b.meshes.inst_vbo == 0u32 {
+        return (0u32, 0u32)
+    }
+    if (b.caps_mask & gl_api.GL_CAP_MULTI_DRAW_ELEMENTS_BASE_VERTEX) == 0u32 {
+        return (0u32, 0u32)
+    }
+    // Caller is inside `save_state()`, whose post-processing baseline keeps
+    // `GL_DEPTH_MASK = GL_FALSE` and `GL_DEPTH_TEST = GL_FALSE`. Depth occlusion
+    // against `main_depth_tex` plus the just-drawn opaque pass is enforced via
+    // `uSceneDepth` (unit 3) in `FSH_INSTANCED_MESH_TRANSLUCENT`.
+    gl_api.GlDispatch.use_program(b.trans_prog)
+    if b.loc_trans_depth_params >= 0i32 {
+        let has_d: f32 = if depth_bind_tex != 0u32 { 1.0f32 } else { 0.0f32 }
+        let dp: [f32; 4] = [has_d, 0.0f32, 0.0f32, 0.0f32]
+        gl_api.GlDispatch.uniform_4fv(b.loc_trans_depth_params, dp)
+    }
+    if target.ubo_buf != 0u32 {
+        gl_api.GlDispatch.bind_ubo_base(BLOOD_UBO_ALT_SLOT, target.ubo_buf, 0u64, 0u64)
+    }
+    if bone_buf != 0u32 {
+        gl_api.GlDispatch.bind_ubo_base(BONE_PALETTE_UBO_SLOT, bone_buf, 0u64, 0u64)
+    }
+    gl_api.GlDispatch.bind_tex2d(0u32, target.atlas_tex)
+    gl_api.GlDispatch.bind_tex2d(1u32, target.mat_lut_tex)
+    gl_api.GlDispatch.bind_tex2d(2u32, target.lightmap_tex)
+    gl_api.GlDispatch.bind_tex2d(3u32, depth_bind_tex)
+
+    let packed: [u8] = b.trans_packed.view_of()
+    let total_len: u64 = packed.len()
+    let mesh_len: u64 = b.meshes.meshes.len()
+    let cur_blend: u8 = 0u8
+    let drawn_inst: u32 = 0u32
+    let draws: u32 = 0u32
+    let i: u64 = 0u64
+    let offsets: [u64; 1] = [0u64]
+    let base_verts: [i32; 1] = [0i32]
+    while i < tcount {
+        let mid: u32 = b.trans_sorted_meshes[i]
+        let blend: u8 = b.trans_sorted_blends[i]
+        let off: u64 = i * MESH_INSTANCE_BYTES
+        if mid > 0u32 && off + MESH_INSTANCE_BYTES <= total_len {
+            let midx: u64 = (mid - 1u32).to_u64()
+            if midx < mesh_len && mesh_slot_is_alive(b.meshes, midx) {
+                let m: GpuMesh = b.meshes.meshes[midx]
+                if m.vao != 0u32 && m.idx_ebo != 0u32 && m.idx_count > 0u32 && m.idx_count <= 0x7FFF_FFFFu32 {
+                    if blend != cur_blend {
+                        if blend == MESH_BLEND_PREMULTIPLIED {
+                            gl_api.GlDispatch.set_blend(
+                                1i32,
+                                gl_api.GL_ONE,
+                                gl_api.GL_ONE_MINUS_SRC_ALPHA,
+                                gl_api.GL_ONE,
+                                gl_api.GL_ONE_MINUS_SRC_ALPHA,
+                            )
+                        } else {
+                            gl_api.GlDispatch.set_blend(
+                                1i32,
+                                gl_api.GL_SRC_ALPHA,
+                                gl_api.GL_ONE_MINUS_SRC_ALPHA,
+                                gl_api.GL_ONE,
+                                gl_api.GL_ONE_MINUS_SRC_ALPHA,
+                            )
+                        }
+                        cur_blend = blend
+                    }
+                    gl_api.GlDispatch.update_buffer(
+                        b.meshes.inst_vbo,
+                        GL_ARRAY_BUFFER,
+                        0u64,
+                        packed[off .. off + MESH_INSTANCE_BYTES],
+                    )
+                    let counts: [i32; 1] = [m.idx_count.to_i32()]
+                    let rc: i32 = gl_api.GlDispatch.multi_draw_elements_base_vertex(
+                        m.vao,
+                        m.idx_ebo,
+                        gl_api.GL_TRIANGLES,
+                        counts,
+                        offsets,
+                        base_verts,
+                        1i32,
+                    )
+                    if rc > 0i32 {
+                        drawn_inst += 1u32
+                        draws += 1u32
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    gl_api.GlDispatch.bind_tex2d(3u32, 0u32)
+    gl_api.GlDispatch.set_blend(0i32, gl_api.GL_ONE, gl_api.GL_ZERO, gl_api.GL_ONE, gl_api.GL_ZERO)
+    (drawn_inst, draws)
+}
+
+/// Culls, sorts, and renders all queued meshes, beams, lines, and particles into `target`:
+/// 1. Opaque/cutout meshes (instanced, front-to-back, depth-write on, blend off).
+/// 2. Cutout particles (depth-write on, blend off).
+/// 3. Translucent meshes (back-to-front, depth-write off, standard/premultiplied blend,
+///    depth-tested against `main_depth_tex` plus opaque geometry via `uSceneDepth`).
+/// 4. Alpha-blended wireframe lines and beams (depth-write off, `SRC_ALPHA / ONE_MINUS_SRC_ALPHA`).
+/// 5. Additive HDR beams (depth-write off, `SRC_ALPHA / ONE`).
+/// 6. Alpha-blended particles (back-to-front, depth-write off, `SRC_ALPHA / ONE_MINUS_SRC_ALPHA`).
+/// 7. Additive particles (depth-write off, `ONE / ONE`).
+///
+/// Wraps active draws in a single balanced `save_state` / `restore_state` firewall (zero
+/// GL calls when empty or fully culled). Issues zero per-frame uniform-name string lookups.
+/// Clears submission staging queues after flushing while keeping `b.last_stats` and sorted
+/// opaque/translucent output buffers inspectable until the next `begin_frame`, `clear`, or `flush`.
+pub fn Batch3D.flush(mut b: Batch3D, target: Batch3DTarget) -> Batch3DStats needs { gl_api.GlDispatch } {
+    let stats: Batch3DStats = Batch3DStats.zero()
+    if !b.ready {
+        batch3d_clear_queues(mut b)
+        b.last_stats = stats
+        return stats
+    }
+    let has_any: bool = b.opaque_count > 0u32
+        || b.trans_count > 0u32
+        || b.beams.count() > 0u32
+        || b.beams_alpha.count() > 0u32
+        || b.particle_cutout.len() >= PARTICLE_INSTANCE_BYTES
+        || b.particle_alpha.len() >= PARTICLE_INSTANCE_BYTES
+        || b.particle_additive.len() >= PARTICLE_INSTANCE_BYTES
+    if !has_any {
+        batch3d_clear_queues(mut b)
+        batch3d_clear_sorted(mut b)
+        b.last_stats = stats
+        return stats
+    }
+
+    let uses_wrap: bool = target.main_fbo == 0u32 && target.main_color_tex != 0u32
+    if uses_wrap {
+        batch3d_ensure_wrap(mut b, target.main_fbo, target.main_color_tex, target.main_depth_tex)
+        if b.wrap_fbo == 0u32 {
+            batch3d_clear_queues(mut b)
+            b.last_stats = stats
+            return stats
+        }
+    }
+    let target_fbo: u32 = if uses_wrap { b.wrap_fbo } else { target.main_fbo }
+    let w: i32 = target.width
+    let h: i32 = target.height
+    stats.depth_attached = if uses_wrap {
+        b.wrap_has_depth
+    } else {
+        target.main_fbo != 0u32 && (target.main_depth_tex != 0u32 || target.depth_is_rbo)
+    }
+
+    let m_counts: (u32, u32, u32, u32) = batch3d_prepare_meshes(mut b)
+    stats.opaque_submitted = m_counts.0
+    stats.opaque_culled = m_counts.1
+    stats.opaque_groups = b.opaque_groups.len().to_u32()
+    stats.translucent_submitted = m_counts.2
+    stats.translucent_culled = m_counts.3
+
+    let need_trans_depth: bool = b.trans_sorted_meshes.len() > 0u64
+        && b.trans_prog != 0u32
+        && (b.caps_mask & gl_api.GL_CAP_MULTI_DRAW_ELEMENTS_BASE_VERTEX) != 0u32
+        && stats.depth_attached
+        && w > 0i32
+        && h > 0i32
+    if need_trans_depth {
+        batch3d_ensure_depth_copy(mut b, w, h)
+    }
+
+    let bone_buf: u32 = if target.bone_ubo_buf != 0u32 { target.bone_ubo_buf } else { b.meshes.bone_ubo }
+    let cull: bool = b.culling_enabled
+    let frustum: math.Frustum = b.frustum
+    let state_saved: bool = false
+
+    // Pass 1: Opaque / cutout instanced meshes (front-to-back, depth-write on).
+    if b.opaque_groups.len() > 0u64 && b.meshes.prog != 0u32 && b.meshes.inst_vbo != 0u32 {
+        state_saved = batch3d_enter_firewall(state_saved, target_fbo, w, h)
+        let res_o: (u32, u32) = batch3d_draw_opaque_pass(b, target, bone_buf)
+        stats.opaque_drawn = res_o.0
+        stats.draw_calls += res_o.1
+    }
+
+    // Pass 2: Cutout particles (depth-write on) so translucent meshes occlude behind them.
+    if b.particle_cutout.len() >= PARTICLE_INSTANCE_BYTES && b.particles.ready {
+        let cut_n: u32 = 0u32
+        if cull {
+            let r: (u32, u32) = batch3d_filter_particles(
+                b.particle_cutout.view_of(),
+                true,
+                false,
+                frustum,
+                mut b.particle_sort_keys,
+                mut b.particle_scratch,
+            )
+            cut_n = r.0
+            stats.particles_culled += r.1
+            if cut_n > 0u32 {
+                state_saved = batch3d_enter_firewall(state_saved, target_fbo, w, h)
+                sync_particle_grid_inside_state(mut b.particles)
+                gl_api.GlDispatch.draw_particles_instanced(
+                    b.particles.prog,
+                    b.particles.vao,
+                    b.particles.inst_vbo,
+                    b.particle_scratch.view_of(),
+                    cut_n,
+                    target.ubo_buf,
+                    target.atlas_tex,
+                    PARTICLE_BLEND_CUTOUT,
+                )
+                stats.particles_cutout_drawn = cut_n
+                stats.draw_calls += 1u32
+            }
+        } else {
+            cut_n = (b.particle_cutout.len() / PARTICLE_INSTANCE_BYTES).to_u32()
+            state_saved = batch3d_enter_firewall(state_saved, target_fbo, w, h)
+            sync_particle_grid_inside_state(mut b.particles)
+            gl_api.GlDispatch.draw_particles_instanced(
+                b.particles.prog,
+                b.particles.vao,
+                b.particles.inst_vbo,
+                b.particle_cutout.view_of(),
+                cut_n,
+                target.ubo_buf,
+                target.atlas_tex,
+                PARTICLE_BLEND_CUTOUT,
+            )
+            stats.particles_cutout_drawn = cut_n
+            stats.draw_calls += 1u32
+        }
+    }
+
+    // Pass 3: Translucent meshes (back-to-front, depth-write off, blended, depth-tested).
+    if b.trans_sorted_meshes.len() > 0u64 && b.trans_prog != 0u32 && (b.caps_mask & gl_api.GL_CAP_MULTI_DRAW_ELEMENTS_BASE_VERTEX) != 0u32 {
+        state_saved = batch3d_enter_firewall(state_saved, target_fbo, w, h)
+        let depth_bind_tex: u32 = 0u32
+        if need_trans_depth && b.depth_fbo != 0u32 && b.depth_tex != 0u32 {
+            gl_api.GlDispatch.blit_depth(target_fbo, b.depth_fbo, w, h)
+            depth_bind_tex = b.depth_tex
+            stats.depth_copy_blitted = true
+        }
+        let res_t: (u32, u32) = batch3d_draw_translucent_pass(b, target, bone_buf, depth_bind_tex)
+        stats.translucent_drawn = res_t.0
+        stats.draw_calls += res_t.1
+    }
+
+    // Pass 4: Alpha-blended lines and beams (depth-write off, SRC_ALPHA / ONE_MINUS_SRC_ALPHA).
+    if b.beams_alpha.count() > 0u32 && b.beams.ready {
+        let ba_raw: u32 = b.beams_alpha.count()
+        if cull {
+            let r: (u32, u32) = batch3d_filter_beams(
+                b.beams_alpha.builder.bytes.view_of(),
+                ba_raw,
+                frustum,
+                mut b.beam_scratch,
+            )
+            stats.beams_culled += r.1
+            if r.0 > 0u32 {
+                state_saved = batch3d_enter_firewall(state_saved, target_fbo, w, h)
+                gl_api.GlDispatch.draw_beams_instanced(
+                    b.beams.prog,
+                    b.beams.vao,
+                    b.beams.inst_vbo,
+                    b.beam_scratch.view_of(),
+                    r.0,
+                    target.ubo_buf,
+                    0u32,
+                )
+                stats.beams_alpha_drawn = r.0
+                stats.draw_calls += 1u32
+            }
+        } else {
+            state_saved = batch3d_enter_firewall(state_saved, target_fbo, w, h)
+            gl_api.GlDispatch.draw_beams_instanced(
+                b.beams.prog,
+                b.beams.vao,
+                b.beams.inst_vbo,
+                b.beams_alpha.builder.bytes.view_of(),
+                ba_raw,
+                target.ubo_buf,
+                0u32,
+            )
+            stats.beams_alpha_drawn = ba_raw
+            stats.draw_calls += 1u32
+        }
+    }
+
+    // Pass 5: Additive HDR beams (depth-write off, SRC_ALPHA / ONE).
+    if b.beams.count() > 0u32 && b.beams.ready {
+        let b_raw: u32 = b.beams.count()
+        if cull {
+            let r: (u32, u32) = batch3d_filter_beams(
+                b.beams.builder.bytes.view_of(),
+                b_raw,
+                frustum,
+                mut b.beam_scratch,
+            )
+            stats.beams_culled += r.1
+            if r.0 > 0u32 {
+                state_saved = batch3d_enter_firewall(state_saved, target_fbo, w, h)
+                gl_api.GlDispatch.draw_beams_instanced(
+                    b.beams.prog,
+                    b.beams.vao,
+                    b.beams.inst_vbo,
+                    b.beam_scratch.view_of(),
+                    r.0,
+                    target.ubo_buf,
+                    1u32,
+                )
+                stats.beams_additive_drawn = r.0
+                stats.draw_calls += 1u32
+            }
+        } else {
+            state_saved = batch3d_enter_firewall(state_saved, target_fbo, w, h)
+            gl_api.GlDispatch.draw_beams_instanced(
+                b.beams.prog,
+                b.beams.vao,
+                b.beams.inst_vbo,
+                b.beams.builder.bytes.view_of(),
+                b_raw,
+                target.ubo_buf,
+                1u32,
+            )
+            stats.beams_additive_drawn = b_raw
+            stats.draw_calls += 1u32
+        }
+    }
+
+    // Pass 6: Alpha-blended particles (sorted back-to-front, depth-write off).
+    if b.particle_alpha.len() >= PARTICLE_INSTANCE_BYTES && b.particles.ready {
+        let alp_raw: u64 = b.particle_alpha.len() / PARTICLE_INSTANCE_BYTES
+        if cull || alp_raw > 1u64 {
+            let r: (u32, u32) = batch3d_filter_particles(
+                b.particle_alpha.view_of(),
+                cull,
+                true,
+                frustum,
+                mut b.particle_sort_keys,
+                mut b.particle_scratch,
+            )
+            stats.particles_culled += r.1
+            if r.0 > 0u32 {
+                state_saved = batch3d_enter_firewall(state_saved, target_fbo, w, h)
+                sync_particle_grid_inside_state(mut b.particles)
+                gl_api.GlDispatch.draw_particles_instanced(
+                    b.particles.prog,
+                    b.particles.vao,
+                    b.particles.inst_vbo,
+                    b.particle_scratch.view_of(),
+                    r.0,
+                    target.ubo_buf,
+                    target.atlas_tex,
+                    PARTICLE_BLEND_ALPHA,
+                )
+                stats.particles_alpha_drawn = r.0
+                stats.draw_calls += 1u32
+            }
+        } else {
+            state_saved = batch3d_enter_firewall(state_saved, target_fbo, w, h)
+            sync_particle_grid_inside_state(mut b.particles)
+            gl_api.GlDispatch.draw_particles_instanced(
+                b.particles.prog,
+                b.particles.vao,
+                b.particles.inst_vbo,
+                b.particle_alpha.view_of(),
+                alp_raw.to_u32(),
+                target.ubo_buf,
+                target.atlas_tex,
+                PARTICLE_BLEND_ALPHA,
+            )
+            stats.particles_alpha_drawn = alp_raw.to_u32()
+            stats.draw_calls += 1u32
+        }
+    }
+
+    // Pass 7: Additive particles (depth-write off, ONE / ONE).
+    if b.particle_additive.len() >= PARTICLE_INSTANCE_BYTES && b.particles.ready {
+        if cull {
+            let r: (u32, u32) = batch3d_filter_particles(
+                b.particle_additive.view_of(),
+                true,
+                false,
+                frustum,
+                mut b.particle_sort_keys,
+                mut b.particle_scratch,
+            )
+            stats.particles_culled += r.1
+            if r.0 > 0u32 {
+                state_saved = batch3d_enter_firewall(state_saved, target_fbo, w, h)
+                sync_particle_grid_inside_state(mut b.particles)
+                gl_api.GlDispatch.draw_particles_instanced(
+                    b.particles.prog,
+                    b.particles.vao,
+                    b.particles.inst_vbo,
+                    b.particle_scratch.view_of(),
+                    r.0,
+                    target.ubo_buf,
+                    target.atlas_tex,
+                    PARTICLE_BLEND_ADDITIVE,
+                )
+                stats.particles_additive_drawn = r.0
+                stats.draw_calls += 1u32
+            }
+        } else {
+            let add_n: u32 = (b.particle_additive.len() / PARTICLE_INSTANCE_BYTES).to_u32()
+            state_saved = batch3d_enter_firewall(state_saved, target_fbo, w, h)
+            sync_particle_grid_inside_state(mut b.particles)
+            gl_api.GlDispatch.draw_particles_instanced(
+                b.particles.prog,
+                b.particles.vao,
+                b.particles.inst_vbo,
+                b.particle_additive.view_of(),
+                add_n,
+                target.ubo_buf,
+                target.atlas_tex,
+                PARTICLE_BLEND_ADDITIVE,
+            )
+            stats.particles_additive_drawn = add_n
+            stats.draw_calls += 1u32
+        }
+    }
+
+    if state_saved {
+        gl_api.GlDispatch.restore_state()
+    }
+    batch3d_clear_queues(mut b)
+    b.last_stats = stats
+    stats
+}
+
+/// Releases every OpenGL object owned by `b` (meshes, beams, particles, translucent
+/// shader program, wrapper FBO, and depth snapshot FBO/texture) without touching
+/// host-owned `wrap_color` or `wrap_depth`. Clears all queued and sorted buffers.
+/// Idempotent: safe to call repeatedly or on an uninitialized `Batch3D`.
+pub fn Batch3D.destroy(mut b: Batch3D) needs { gl_api.GlDispatch } {
+    batch3d_destroy_wrap(mut b)
+    batch3d_destroy_depth(mut b)
+    gl_api.GlDispatch.delete_program(b.trans_prog)
+    b.trans_prog = 0u32
+    b.loc_trans_atlas = -1i32
+    b.loc_trans_mat_lut = -1i32
+    b.loc_trans_lightmap = -1i32
+    b.loc_trans_scene_depth = -1i32
+    b.loc_trans_depth_params = -1i32
+    b.meshes.destroy()
+    b.beams.destroy()
+    b.beams_alpha.destroy()
+    b.particles.destroy()
+    b.clear()
+    b.caps_mask = 0u32
+    b.ready = false
+    b.last_error = ""
 }

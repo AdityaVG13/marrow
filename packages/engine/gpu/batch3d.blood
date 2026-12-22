@@ -83,6 +83,176 @@ pub const MESH_FLAG_CUTOUT: u16 = 1u16 << 3u16
 /// `MeshInstance.meta[2]` bit `4`: skip Minecraft directional face shading in forward pass.
 pub const MESH_FLAG_UNSHADED: u16 = 1u16 << 4u16
 
+/// `MeshInstance.meta[2]` bit `5`: route instance into the translucent back-to-front pass
+/// (depth-write off, blended, depth-tested against the scene depth snapshot).
+pub const MESH_FLAG_TRANSLUCENT: u16 = 1u16 << 5u16
+
+/// `MeshInstance.meta[2]` bit `6`: when combined with `MESH_FLAG_TRANSLUCENT`, use
+/// premultiplied alpha blending (`GL_ONE / GL_ONE_MINUS_SRC_ALPHA`) instead of
+/// standard straight-alpha blending (`GL_SRC_ALPHA / GL_ONE_MINUS_SRC_ALPHA`).
+pub const MESH_FLAG_PREMULTIPLIED: u16 = 1u16 << 6u16
+
+/// Sampler texture unit assigned to `uSceneDepth` (blitted depth snapshot for translucent meshes).
+pub const SAMPLER_SCENE_DEPTH_UNIT: i32 = 3i32
+
+/// Mesh blend mode `0`: opaque or alpha-tested cutout (`GL_DEPTH_MASK = GL_TRUE`, blending off).
+pub const MESH_BLEND_OPAQUE: u8 = 0u8
+
+/// Mesh blend mode `1`: translucent straight-alpha (`GL_DEPTH_MASK = GL_FALSE`,
+/// `GL_SRC_ALPHA / GL_ONE_MINUS_SRC_ALPHA`, alpha `GL_ONE / GL_ONE_MINUS_SRC_ALPHA`).
+pub const MESH_BLEND_ALPHA: u8 = 1u8
+
+/// Mesh blend mode `2`: translucent premultiplied-alpha (`GL_DEPTH_MASK = GL_FALSE`,
+/// `GL_ONE / GL_ONE_MINUS_SRC_ALPHA`, alpha `GL_ONE / GL_ONE_MINUS_SRC_ALPHA`).
+pub const MESH_BLEND_PREMULTIPLIED: u8 = 2u8
+
+/// Returns the canonical `MESH_BLEND_*` mode for `inst` from `inst.meta[2]`.
+pub fn mesh_instance_blend_mode(inst: MeshInstance) -> u8 {
+    let flags: u16 = inst.meta[2]
+    if (flags & MESH_FLAG_TRANSLUCENT) == 0u16 {
+        MESH_BLEND_OPAQUE
+    } else if (flags & MESH_FLAG_PREMULTIPLIED) != 0u16 {
+        MESH_BLEND_PREMULTIPLIED
+    } else {
+        MESH_BLEND_ALPHA
+    }
+}
+
+/// `#version 330 core` translucent forward fragment shader paired with `VSH_INSTANCED_MESH`.
+/// Matches `FSH_INSTANCED_MESH` lighting and `uMatLut` emissive behavior while performing
+/// exact `texelFetch` `GL_LEQUAL`-equivalent occlusion against `uSceneDepth` (unit `3`) when
+/// `uDepthParams.x > 0.5`. Uses zero `layout(binding = N)` qualifiers (macOS GL 4.1 safe).
+pub const FSH_INSTANCED_MESH_TRANSLUCENT: str = """
+#version 330 core
+uniform sampler2D uAtlas;
+uniform sampler2D uMatLut;
+uniform sampler2D uLightmap;
+uniform sampler2D uSceneDepth;
+uniform vec4 uDepthParams;
+
+in vec2 vUv;
+in vec3 vWorldNorm;
+in vec3 vWorldRel;
+in vec4 vColor;
+in vec4 vLightMat;
+flat in uint vMatHint;
+flat in uint vFlags;
+flat in vec3 vKeyDir;
+
+layout(location = 0) out vec4 fragColor;
+
+const vec3 DEFAULT_KEY_DIR = vec3(0.459908, 0.719856, 0.519896);
+const vec3 DEFAULT_FILL_DIR = vec3(-0.59202, 0.42287, -0.68608);
+
+vec3 safeNormalize(vec3 v, vec3 fallback) {
+    float lenSq = dot(v, v);
+    return (lenSq > 1e-8) ? (v * inversesqrt(lenSq)) : fallback;
+}
+
+void main() {
+    if (uDepthParams.x > 0.5) {
+        ivec2 depthSz = textureSize(uSceneDepth, 0);
+        if (depthSz.x > 0 && depthSz.y > 0) {
+            ivec2 dc = clamp(ivec2(gl_FragCoord.xy), ivec2(0), depthSz - ivec2(1));
+            if (gl_FragCoord.z > texelFetch(uSceneDepth, dc, 0).r) {
+                discard;
+            }
+        }
+    }
+
+    ivec2 atlasSz = textureSize(uAtlas, 0);
+    vec4 texCol = (atlasSz.x > 0 && atlasSz.y > 0) ? texture(uAtlas, vUv) : vec4(1.0);
+    vec4 albedo = texCol * vColor;
+    if ((vFlags & 8u) != 0u && albedo.a < 0.1) {
+        discard;
+    }
+
+    vec4 emTex = vec4(0.0);
+    uint matFlags = 0u;
+    ivec2 lutSz = textureSize(uMatLut, 0);
+    int hintsPerRow = lutSz.x >> 2;
+    if (hintsPerRow > 0 && lutSz.y > 0) {
+        int id = int(vMatHint);
+        int tx = (id % hintsPerRow) * 4;
+        int ty = id / hintsPerRow;
+        if (ty < lutSz.y) {
+            emTex = texelFetch(uMatLut, ivec2(tx, ty), 0);
+            vec4 pbrTex = texelFetch(uMatLut, ivec2(tx + 1, ty), 0);
+            matFlags = uint(pbrTex.a * 255.0 + 0.5);
+        }
+    }
+
+    vec3 lm = vec3(1.0);
+    if ((matFlags & 128u) == 0u) {
+        ivec2 lmSz = textureSize(uLightmap, 0);
+        if (lmSz.x > 0 && lmSz.y > 0) {
+            vec2 halfLm = vec2(0.5) / vec2(lmSz);
+            vec2 lmUv = clamp(vLightMat.xy, halfLm, vec2(1.0) - halfLm);
+            lm = texture(uLightmap, lmUv).rgb;
+        } else {
+            float blk = clamp(vLightMat.x, 0.0, 1.0);
+            float sky = clamp(vLightMat.y, 0.0, 1.0);
+            float blkC = blk / ((1.0 - blk) * 3.0 + 1.0);
+            float skyC = sky / ((1.0 - sky) * 3.0 + 1.0);
+            lm = max(vec3(0.12), max(vec3(1.0, 0.91, 0.76) * blkC, vec3(0.92, 0.96, 1.0) * skyC));
+        }
+    }
+
+    float emissive = clamp(vLightMat.z, 0.0, 1.0);
+    float maxC = max(albedo.r, max(albedo.g, albedo.b));
+    float minC = min(albedo.r, min(albedo.g, albedo.b));
+    float sat = (maxC > 1e-5) ? ((maxC - minC) / maxC) : 0.0;
+    float warmGlow = smoothstep(0.90, 0.98, albedo.r) * smoothstep(0.55, 0.80, sat);
+    float cyanGlow = smoothstep(0.90, 0.98, albedo.b) * smoothstep(0.60, 0.82, albedo.g) * smoothstep(0.45, 0.70, sat);
+    float hotCore = smoothstep(0.80, 0.94, minC) * smoothstep(0.50, 0.70, emissive);
+    float emBypass = smoothstep(0.78, 0.98, emissive);
+    float selfLit = clamp(max(emBypass, max(max(warmGlow, cyanGlow), hotCore)), 0.0, 1.0);
+    vec3 irr = max(lm, vec3(max(emissive, selfLit)));
+    float ao = mix(mix(1.0, vLightMat.w, 0.5), 1.0, selfLit);
+
+    vec3 shade = vec3(1.0);
+    vec3 rimCol = vec3(0.0);
+    float emMod = 1.0;
+    if ((vFlags & 16u) == 0u && (matFlags & 128u) == 0u) {
+        vec3 n = safeNormalize(vWorldNorm, vec3(0.0, 1.0, 0.0));
+        vec3 v = safeNormalize(-vWorldRel, vec3(0.0, 0.0, 1.0));
+        vec3 k = safeNormalize(vKeyDir, DEFAULT_KEY_DIR);
+
+        float yShade = (n.y >= 0.0) ? 1.0 : 0.56;
+        float faceShade = n.x * n.x * 0.70 + n.y * n.y * yShade + n.z * n.z * 0.84;
+
+        float hemiT = n.y * 0.5 + 0.5;
+        vec3 skyHemi = vec3(0.76, 0.78, 0.82);
+        vec3 groundHemi = vec3(0.46, 0.44, 0.50);
+        vec3 hemi = mix(groundHemi, skyHemi, hemiT);
+
+        float ndl = dot(n, k);
+        float key = max(ndl, 0.0);
+        vec3 fillDir = safeNormalize(vec3(-k.x, 0.32, -k.z), DEFAULT_FILL_DIR);
+        float fill = max(dot(n, fillDir), 0.0);
+        vec3 dirShade = hemi + vec3(1.06, 0.98, 0.88) * (key * 0.24) + vec3(0.84, 0.91, 1.04) * (fill * 0.10);
+        shade = mix(mix(vec3(faceShade), dirShade, 0.25), vec3(1.0), selfLit);
+
+        float ndv = clamp(dot(n, v), 0.0, 1.0);
+        float fres = 1.0 - ndv;
+        float rim = fres * fres * fres;
+        float rimGate = (0.45 + 0.55 * clamp(-ndl, 0.0, 1.0)) * (0.60 + 0.40 * hemiT);
+        vec3 neutralRim = irr * vec3(0.88, 0.94, 1.04);
+        vec3 glowRim = mix(albedo.rgb, vec3(1.0, 0.93, 0.85), 0.35);
+        vec3 rimTint = mix(neutralRim, glowRim, selfLit);
+        rimCol = rimTint * (rim * rimGate * (0.12 + 0.26 * selfLit));
+
+        emMod = 0.82 + 0.12 * hemiT + 0.06 * key;
+    }
+
+    float hdrEmissive = emTex.a * (255.0 / 32.0);
+    float boostAmt = max(selfLit * 0.40, emissive * 0.08);
+    vec3 emBoost = albedo.rgb * (boostAmt * emMod) + albedo.rgb * emTex.rgb * hdrEmissive;
+    vec3 lit = albedo.rgb * irr * shade * ao + emBoost + rimCol;
+    fragColor = vec4(lit, albedo.a);
+}
+"""
+
 /// `BeamSegment.uv_flags[0]` mode `0`: world-unit thickness beam with HDR core falloff.
 pub const BEAM_WORLD_WIDTH: u16 = 0u16
 
@@ -1153,6 +1323,69 @@ pub struct GpuMesh {
     pub idx_count: u32,
 }
 
+/// Metadata tracked alongside each `GpuMesh` slot for frustum culling and mod hot reload.
+@derive(Copy)
+pub struct MeshSlotInfo {
+    /// Tight or caller-supplied model-space bounding box used for frustum culling.
+    pub local_bounds: Aabb3,
+    /// Optional content-pack asset hash supplied by `mesh_register` (`0` if unspecified).
+    pub asset_hash: u64,
+    /// Owning dynamic mod slot (`0` for engine/unowned meshes) used by `unregister_mod_meshes`.
+    pub owner_mod_slot: u16,
+    /// True while this slot holds a live uploaded mesh (`false` after unregistration).
+    pub alive: bool,
+    /// True when `local_bounds` is valid and should participate in frustum culling.
+    pub has_bounds: bool,
+}
+
+priv fn empty_gpu_mesh() -> GpuMesh {
+    GpuMesh {
+        vert_vbo: 0u32,
+        idx_ebo: 0u32,
+        vao: 0u32,
+        idx_count: 0u32,
+    }
+}
+
+priv fn empty_mesh_slot_info() -> MeshSlotInfo {
+    MeshSlotInfo {
+        local_bounds: Aabb3.zero(),
+        asset_hash: 0u64,
+        owner_mod_slot: 0u16,
+        alive: false,
+        has_bounds: false,
+    }
+}
+
+priv fn mesh_slot_is_alive(mr: MeshRenderer, idx: u64) -> bool {
+    if idx >= mr.meshes.len() {
+        return false
+    }
+    if idx < mr.meta.len() {
+        return mr.meta[idx].alive
+    }
+    let m: GpuMesh = mr.meshes[idx]
+    m.vao != 0u32 || m.vert_vbo != 0u32 || m.idx_ebo != 0u32
+}
+
+priv fn mesh_sync_meta(mut mr: MeshRenderer) {
+    while mr.meta.len() < mr.meshes.len() {
+        let i: u64 = mr.meta.len()
+        let m: GpuMesh = mr.meshes[i]
+        let alive: bool = m.vao != 0u32 || m.vert_vbo != 0u32 || m.idx_ebo != 0u32
+        mr.meta.push(MeshSlotInfo {
+            local_bounds: Aabb3.zero(),
+            asset_hash: 0u64,
+            owner_mod_slot: 0u16,
+            alive: alive,
+            has_bounds: false,
+        })
+        if alive && mr.live_count < std.u32.MAX {
+            mr.live_count += 1u32
+        }
+    }
+}
+
 /// Batched GPU renderer for depth-tested instanced static and skeletal 3D meshes.
 pub struct MeshRenderer {
     /// Compiled `VSH_INSTANCED_MESH` + `FSH_INSTANCED_MESH` OpenGL program handle (`0` before `init`).
@@ -1169,6 +1402,18 @@ pub struct MeshRenderer {
     pub ready: bool,
     /// Most recent shader compilation or initialization error message.
     pub last_error: str,
+    /// Parallel per-slot culling bounds and ownership metadata (indexed by `mesh_id - 1`).
+    priv meta: Vec<MeshSlotInfo>,
+    /// Recycled zero-based slot indices released by `unregister_mesh`.
+    priv free_slots: Vec<u32>,
+    /// Number of currently live uploaded meshes (excluding unregistered slots).
+    priv live_count: u32,
+    /// Cached link-time uniform location for `uAtlas` (`-1` if inactive).
+    priv loc_atlas: i32,
+    /// Cached link-time uniform location for `uMatLut` (`-1` if inactive).
+    priv loc_mat_lut: i32,
+    /// Cached link-time uniform location for `uLightmap` (`-1` if inactive).
+    priv loc_lightmap: i32,
 }
 
 /// Creates an uninitialized `MeshRenderer` with zero initial instance capacity.
@@ -1181,6 +1426,12 @@ pub fn MeshRenderer.new() -> MeshRenderer {
         batch: InstanceBatch.new(),
         ready: false,
         last_error: "",
+        meta: Vec.new<MeshSlotInfo>(),
+        free_slots: Vec.new<u32>(),
+        live_count: 0u32,
+        loc_atlas: -1i32,
+        loc_mat_lut: -1i32,
+        loc_lightmap: -1i32,
     }
 }
 
@@ -1194,6 +1445,12 @@ pub fn MeshRenderer.with_capacity(inst_cap: u64) -> MeshRenderer {
         batch: InstanceBatch.with_capacity(inst_cap),
         ready: false,
         last_error: "",
+        meta: Vec.new<MeshSlotInfo>(),
+        free_slots: Vec.new<u32>(),
+        live_count: 0u32,
+        loc_atlas: -1i32,
+        loc_mat_lut: -1i32,
+        loc_lightmap: -1i32,
     }
 }
 
@@ -1207,21 +1464,50 @@ pub fn MeshRenderer.count(mr: MeshRenderer) -> u32 {
     mr.batch.count
 }
 
-/// Returns the number of uploaded GPU meshes stored in `mr`.
+/// Returns the total length of `mr.meshes` (including recycled slots for legacy compatibility).
 pub fn MeshRenderer.mesh_count(mr: MeshRenderer) -> u32 {
     mr.meshes.len().to_u32()
 }
 
-/// Looks up an uploaded `GpuMesh` by its 1-based `mesh_id`, or `.None` if out of range.
+/// Returns the number of currently live (registered and not unregistered) GPU meshes in `mr`.
+pub fn MeshRenderer.live_mesh_count(mr: MeshRenderer) -> u32 {
+    mr.live_count
+}
+
+/// Looks up a live uploaded `GpuMesh` by its 1-based `mesh_id`, or `.None` if out of range
+/// or unregistered.
 pub fn MeshRenderer.get_mesh(mr: MeshRenderer, mesh_id: u32) -> Option<GpuMesh> {
     if mesh_id == 0u32 {
         return .None
     }
     let idx: u64 = (mesh_id - 1u32).to_u64()
-    if idx >= mr.meshes.len() {
+    if !mesh_slot_is_alive(mr, idx) {
         return .None
     }
     .Some(mr.meshes[idx])
+}
+
+/// Looks up `MeshSlotInfo` for a live 1-based `mesh_id`, or `.None` if out of range
+/// or unregistered.
+pub fn MeshRenderer.get_mesh_info(mr: MeshRenderer, mesh_id: u32) -> Option<MeshSlotInfo> {
+    if mesh_id == 0u32 {
+        return .None
+    }
+    let idx: u64 = (mesh_id - 1u32).to_u64()
+    if !mesh_slot_is_alive(mr, idx) {
+        return .None
+    }
+    if idx < mr.meta.len() {
+        .Some(mr.meta[idx])
+    } else {
+        .Some(MeshSlotInfo {
+            local_bounds: Aabb3.zero(),
+            asset_hash: 0u64,
+            owner_mod_slot: 0u16,
+            alive: true,
+            has_bounds: false,
+        })
+    }
 }
 
 /// Appends one camera-relative `MeshInstance` for `mesh_id`.
@@ -1260,6 +1546,10 @@ pub struct ParticleRenderer {
     pub last_error: str,
     /// True when `uParticleAtlasGrid` must be uploaded before the next draw.
     priv grid_dirty: bool,
+    /// Cached link-time uniform location for `uAtlas` (`-1` if inactive).
+    priv loc_atlas: i32,
+    /// Cached link-time uniform location for `uParticleAtlasGrid` (`-1` if inactive).
+    priv loc_atlas_grid: i32,
 }
 
 /// Creates an uninitialized `ParticleRenderer` with zero staging bytes and a `1x1` atlas grid.
@@ -1274,6 +1564,8 @@ pub fn ParticleRenderer.new() -> ParticleRenderer {
         ready: false,
         last_error: "",
         grid_dirty: true,
+        loc_atlas: -1i32,
+        loc_atlas_grid: -1i32,
     }
 }
 
@@ -1294,6 +1586,8 @@ pub fn ParticleRenderer.with_capacity(inst_cap: u64) -> ParticleRenderer {
         ready: false,
         last_error: "",
         grid_dirty: true,
+        loc_atlas: -1i32,
+        loc_atlas_grid: -1i32,
     }
 }
 
@@ -1400,6 +1694,10 @@ pub struct ChunkRenderer {
     priv buckets: Vec<u32>,
     /// True when `uChunkAtlasGrid` must be uploaded before the next draw.
     priv grid_dirty: bool,
+    /// Cached link-time uniform location for `uAtlas` (`-1` if inactive).
+    priv loc_atlas: i32,
+    /// Cached link-time uniform location for `uChunkAtlasGrid` (`-1` if inactive).
+    priv loc_atlas_grid: i32,
 }
 
 @overflow(wrap)
@@ -1434,6 +1732,8 @@ pub fn ChunkRenderer.new() -> ChunkRenderer {
         free_slots: Vec.new<u32>(),
         buckets: Vec.new<u32>(),
         grid_dirty: true,
+        loc_atlas: -1i32,
+        loc_atlas_grid: -1i32,
     }
 }
 
@@ -1456,6 +1756,8 @@ pub fn ChunkRenderer.with_capacity(section_cap: u64) -> ChunkRenderer {
         free_slots: Vec.with_capacity<u32>(section_cap),
         buckets: buckets,
         grid_dirty: true,
+        loc_atlas: -1i32,
+        loc_atlas_grid: -1i32,
     }
 }
 
@@ -1636,4 +1938,1010 @@ priv fn chunk_remove_slot(mut cr: ChunkRenderer, sx: i32, sy: i32, sz: i32) -> O
     }
     chunk_bucket_delete(mut cr, hit.1)
     .Some(prev)
+}
+
+// ---------------------------------------------------------------------------
+// Unified `Batch3D` front-end (meshes, beams, lines, particles)
+// ---------------------------------------------------------------------------
+
+/// Default initial mesh instance capacity reserved by `Batch3D.init`.
+pub const BATCH3D_DEFAULT_MESH_CAP: u64 = 256u64
+
+/// Default initial beam/line segment capacity reserved by `Batch3D.init`.
+pub const BATCH3D_DEFAULT_BEAM_CAP: u64 = 256u64
+
+/// Default initial particle capacity per blend bucket reserved by `Batch3D.init`.
+pub const BATCH3D_DEFAULT_PARTICLE_CAP: u64 = 1024u64
+
+/// Framebuffer and resource bindings supplied to `Batch3D.flush` and `Batch3D.prepare_targets`.
+@derive(Copy, Eq)
+pub struct Batch3DTarget {
+    /// Uniform buffer holding the `std140` `BloodUbo` (bound to slot `7`).
+    pub ubo_buf: u32,
+    /// Optional external `BonePaletteUbo` (`0` uses `Batch3D.meshes.bone_ubo` on slot `6`).
+    pub bone_ubo_buf: u32,
+    /// Texture atlas bound to `uAtlas` (unit `0`).
+    pub atlas_tex: u32,
+    /// Packed `256x4` `MaterialHint` LUT texture bound to `uMatLut` (unit `1`).
+    pub mat_lut_tex: u32,
+    /// Host `16x16` block/sky lightmap texture bound to `uLightmap` (unit `2`).
+    pub lightmap_tex: u32,
+    /// Host destination framebuffer (`0` on MC 26.1.2 bare-texture targets or default FBO).
+    pub main_fbo: u32,
+    /// Host-owned color texture wrapped when `main_fbo == 0` (never deleted by `Batch3D`).
+    pub main_color_tex: u32,
+    /// Host-owned depth texture or RBO for occlusion against vanilla geometry (never deleted).
+    pub main_depth_tex: u32,
+    /// True when `main_depth_tex` is a `GL_RENDERBUFFER` (such as MC 1.7.10).
+    pub depth_is_rbo: bool,
+    /// Viewport width in pixels.
+    pub width: i32,
+    /// Viewport height in pixels.
+    pub height: i32,
+}
+
+/// Returns a zeroed `Batch3DTarget`.
+pub fn Batch3DTarget.empty() -> Batch3DTarget {
+    Batch3DTarget {
+        ubo_buf: 0u32,
+        bone_ubo_buf: 0u32,
+        atlas_tex: 0u32,
+        mat_lut_tex: 0u32,
+        lightmap_tex: 0u32,
+        main_fbo: 0u32,
+        main_color_tex: 0u32,
+        main_depth_tex: 0u32,
+        depth_is_rbo: false,
+        width: 0i32,
+        height: 0i32,
+    }
+}
+
+/// Per-flush submission, culling, depth, and draw-call counters returned by `Batch3D.flush`.
+@derive(Copy, Eq)
+pub struct Batch3DStats {
+    /// Total opaque/cutout mesh instances queued before culling.
+    pub opaque_submitted: u32,
+    /// Opaque/cutout mesh instances issued to `GlDispatch.draw_meshes_instanced`.
+    pub opaque_drawn: u32,
+    /// Opaque/cutout mesh instances skipped by frustum culling or unregistered `mesh_id`.
+    pub opaque_culled: u32,
+    /// Number of contiguous opaque instanced draw groups emitted (front-to-back).
+    pub opaque_groups: u32,
+    /// Total translucent mesh instances queued before culling.
+    pub translucent_submitted: u32,
+    /// Translucent mesh instances drawn back-to-front with depth writes disabled.
+    pub translucent_drawn: u32,
+    /// Translucent mesh instances skipped by frustum culling or unregistered `mesh_id`.
+    pub translucent_culled: u32,
+    /// Alpha-blended line and beam segments submitted to the GPU after culling.
+    pub beams_alpha_drawn: u32,
+    /// Additive HDR beam segments submitted to the GPU after culling.
+    pub beams_additive_drawn: u32,
+    /// Beam and line segments rejected by frustum culling across alpha and additive queues.
+    pub beams_culled: u32,
+    /// Cutout particle billboards submitted after culling.
+    pub particles_cutout_drawn: u32,
+    /// Alpha-blended particle billboards submitted after culling (sorted back-to-front).
+    pub particles_alpha_drawn: u32,
+    /// Additive particle billboards submitted after culling.
+    pub particles_additive_drawn: u32,
+    /// Particle billboards rejected by frustum culling across all three blend buckets.
+    pub particles_culled: u32,
+    /// Total OpenGL draw calls issued during the flush.
+    pub draw_calls: u32,
+    /// True when the active draw FBO carried `main_depth_tex` (or a host depth RBO).
+    pub depth_attached: bool,
+    /// True when the depth buffer was blitted into the owned `uSceneDepth` snapshot.
+    pub depth_copy_blitted: bool,
+}
+
+/// Returns a zeroed `Batch3DStats`.
+pub fn Batch3DStats.zero() -> Batch3DStats {
+    Batch3DStats {
+        opaque_submitted: 0u32,
+        opaque_drawn: 0u32,
+        opaque_culled: 0u32,
+        opaque_groups: 0u32,
+        translucent_submitted: 0u32,
+        translucent_drawn: 0u32,
+        translucent_culled: 0u32,
+        beams_alpha_drawn: 0u32,
+        beams_additive_drawn: 0u32,
+        beams_culled: 0u32,
+        particles_cutout_drawn: 0u32,
+        particles_alpha_drawn: 0u32,
+        particles_additive_drawn: 0u32,
+        particles_culled: 0u32,
+        draw_calls: 0u32,
+        depth_attached: false,
+        depth_copy_blitted: false,
+    }
+}
+
+/// Unified 3D batched renderer coordinating instanced `Vertex32` (`MeshVertex`) meshes,
+/// camera-facing beams and wireframe lines, and billboard particles.
+///
+/// Features:
+/// - Camera-relative `math.Frustum` AABB culling (`cull.blood`) across meshes, beams, lines, and particles.
+/// - Separate opaque (instanced, depth-write on, front-to-back) and translucent (depth-write off,
+///   back-to-front, standard or premultiplied alpha blend) mesh passes.
+/// - Depth testing against Minecraft's `main_depth_tex` (including MC 26.1.2 wrapper FBOs and a
+///   blitted `uSceneDepth` snapshot for translucent meshes).
+/// - Single balanced `save_state` / `restore_state` firewall, link-time `query_uniform_loc`
+///   caching (`0` per-frame string lookups), and idempotent `destroy`.
+/// - Zero steady-state heap allocations across `begin_frame`, submit, and `flush` once pre-sized
+///   or warmed.
+pub struct Batch3D {
+    /// Instanced static and skeletal `Vertex32` mesh renderer and slot table.
+    pub meshes: MeshRenderer,
+    /// Additive HDR beam renderer (owns the compiled beam program, VAO, and VBO).
+    pub beams: BeamRenderer,
+    /// CPU-side alpha-blended beam and wireframe-line queue sharing `beams`'s GPU handles.
+    pub beams_alpha: BeamRenderer,
+    /// Billboard particle renderer (owns the compiled particle program, VAO, and VBO).
+    pub particles: ParticleRenderer,
+    /// Compiled `VSH_INSTANCED_MESH` + `FSH_INSTANCED_MESH_TRANSLUCENT` program (`0` before `init`).
+    pub trans_prog: u32,
+    /// Owned wrapper framebuffer around `(wrap_color, wrap_depth)` when `main_fbo == 0`.
+    pub wrap_fbo: u32,
+    /// Host-owned color texture attached to `wrap_fbo` (never deleted by `Batch3D`).
+    pub wrap_color: u32,
+    /// Host-owned depth texture or RBO requested for `wrap_fbo` (never deleted by `Batch3D`).
+    pub wrap_depth: u32,
+    /// True when `wrap_fbo` actually has `wrap_depth` attached and complete.
+    pub wrap_has_depth: bool,
+    /// Owned sampleable depth texture populated by `blit_depth` for translucent mesh occlusion.
+    pub depth_tex: u32,
+    /// Owned depth-only framebuffer wrapping `depth_tex`.
+    pub depth_fbo: u32,
+    /// Allocated width of `depth_tex` in pixels (`0` before allocation).
+    pub depth_width: i32,
+    /// Allocated height of `depth_tex` in pixels (`0` before allocation).
+    pub depth_height: i32,
+    /// Camera world position set by `begin_frame` for `f64 -> f32` subtraction.
+    pub cam_pos: [f64; 3],
+    /// Camera-relative frustum planes set by `begin_frame`.
+    pub frustum: math.Frustum,
+    /// Enables frustum culling when `true` (default `true` after `begin_frame`).
+    pub culling_enabled: bool,
+    /// True after `init` compiles all shaders and allocates all persistent GPU buffers.
+    pub ready: bool,
+    /// Most recent initialization or target-creation error message.
+    pub last_error: str,
+    /// Counters recorded by the most recent `flush`.
+    pub last_stats: Batch3DStats,
+    /// Cached OpenGL capability bitmask sampled once at `init`.
+    priv caps_mask: u32,
+    /// Cached link-time uniform location for `uAtlas` on `trans_prog`.
+    priv loc_trans_atlas: i32,
+    /// Cached link-time uniform location for `uMatLut` on `trans_prog`.
+    priv loc_trans_mat_lut: i32,
+    /// Cached link-time uniform location for `uLightmap` on `trans_prog`.
+    priv loc_trans_lightmap: i32,
+    /// Cached link-time uniform location for `uSceneDepth` on `trans_prog`.
+    priv loc_trans_scene_depth: i32,
+    /// Cached link-time uniform location for `uDepthParams` on `trans_prog`.
+    priv loc_trans_depth_params: i32,
+    /// Unsorted opaque `64 B` `MeshInstance` staging bytes for the current frame.
+    priv opaque_staging: Vec<u8>,
+    /// Parallel `mesh_id` per staged opaque instance (`0` marks a scrubbed slot).
+    priv opaque_mesh_ids: Vec<u32>,
+    /// Parallel order-preserving squared-distance key per staged opaque instance.
+    priv opaque_dist_keys: Vec<u32>,
+    /// Surviving opaque staging indices sorted by `(mesh_id, dist_key, index)`.
+    priv opaque_order: Vec<u32>,
+    /// Sorted opaque `64 B` `MeshInstance` records packed for instanced upload.
+    priv opaque_packed: Vec<u8>,
+    /// Final front-to-back sorted opaque draw groups referencing `opaque_packed`.
+    priv opaque_groups: Vec<MeshDrawGroup>,
+    /// Scratch group buffer used when reordering `opaque_groups` front-to-back.
+    priv opaque_groups_tmp: Vec<MeshDrawGroup>,
+    /// Packed `(min_dist_key << 32) | group_idx` keys for front-to-back group sorting.
+    priv group_keys: Vec<u64>,
+    /// Number of opaque instances queued since the last `begin_frame` / `flush` / `clear`.
+    priv opaque_count: u32,
+    /// Unsorted translucent `64 B` `MeshInstance` staging bytes for the current frame.
+    priv trans_staging: Vec<u8>,
+    /// Parallel `mesh_id` per staged translucent instance (`0` marks a scrubbed slot).
+    priv trans_mesh_ids: Vec<u32>,
+    /// Parallel `MESH_BLEND_*` mode per staged translucent instance.
+    priv trans_blends: Vec<u8>,
+    /// Packed `((~dist_key) << 32) | index` keys for strict back-to-front sorting.
+    priv trans_keys: Vec<u64>,
+    /// Sorted back-to-front translucent `64 B` `MeshInstance` bytes.
+    priv trans_packed: Vec<u8>,
+    /// Parallel `mesh_id` for each entry in `trans_packed`.
+    priv trans_sorted_meshes: Vec<u32>,
+    /// Parallel `MESH_BLEND_*` mode for each entry in `trans_packed`.
+    priv trans_sorted_blends: Vec<u8>,
+    /// Number of translucent instances queued since the last `begin_frame` / `flush` / `clear`.
+    priv trans_count: u32,
+    /// Scratch byte buffer holding culled `48 B` `BeamSegment` records during `flush`.
+    priv beam_scratch: Vec<u8>,
+    /// Queued packed `32 B` cutout particle records.
+    priv particle_cutout: Vec<u8>,
+    /// Queued packed `32 B` alpha-blended particle records.
+    priv particle_alpha: Vec<u8>,
+    /// Queued packed `32 B` additive particle records.
+    priv particle_additive: Vec<u8>,
+    /// Scratch byte buffer holding culled/sorted `32 B` particle records during `flush`.
+    priv particle_scratch: Vec<u8>,
+    /// Sort keys for back-to-front alpha particle ordering.
+    priv particle_sort_keys: Vec<u64>,
+}
+
+priv fn clamp_prealloc(cap: u64, ceiling: u64) -> u64 {
+    if cap == 0u64 || cap > ceiling { 0u64 } else { cap }
+}
+
+/// Creates an uninitialized `Batch3D` with zero initial scratch capacity.
+pub fn Batch3D.new() -> Batch3D {
+    Batch3D.with_capacity(0u64, 0u64, 0u64)
+}
+
+/// Creates an uninitialized `Batch3D` pre-sized for `mesh_cap` opaque and `mesh_cap`
+/// translucent instances, `beam_cap` beam/line segments per bucket, and `particle_cap`
+/// particles per blend bucket so steady-state submit and flush allocate zero heap bytes.
+/// Capacities above the internal safety ceilings fall back to `0` (grow-on-demand).
+pub fn Batch3D.with_capacity(mesh_cap: u64, beam_cap: u64, particle_cap: u64) -> Batch3D {
+    let mc: u64 = clamp_prealloc(mesh_cap, MAX_PREALLOC_INSTANCES)
+    let bc: u64 = clamp_prealloc(beam_cap, MAX_PREALLOC_BEAMS)
+    let pc: u64 = clamp_prealloc(particle_cap, MAX_PREALLOC_PARTICLES)
+    Batch3D {
+        meshes: MeshRenderer.new(),
+        beams: BeamRenderer.with_capacity(bc),
+        beams_alpha: BeamRenderer.with_capacity(bc),
+        particles: ParticleRenderer.new(),
+        trans_prog: 0u32,
+        wrap_fbo: 0u32,
+        wrap_color: 0u32,
+        wrap_depth: 0u32,
+        wrap_has_depth: false,
+        depth_tex: 0u32,
+        depth_fbo: 0u32,
+        depth_width: 0i32,
+        depth_height: 0i32,
+        cam_pos: [0.0f64, 0.0f64, 0.0f64],
+        frustum: frustum_open_all(),
+        culling_enabled: false,
+        ready: false,
+        last_error: "",
+        last_stats: Batch3DStats.zero(),
+        caps_mask: 0u32,
+        loc_trans_atlas: -1i32,
+        loc_trans_mat_lut: -1i32,
+        loc_trans_lightmap: -1i32,
+        loc_trans_scene_depth: -1i32,
+        loc_trans_depth_params: -1i32,
+        opaque_staging: Vec.with_capacity<u8>(mc * MESH_INSTANCE_BYTES),
+        opaque_mesh_ids: Vec.with_capacity<u32>(mc),
+        opaque_dist_keys: Vec.with_capacity<u32>(mc),
+        opaque_order: Vec.with_capacity<u32>(mc),
+        opaque_packed: Vec.with_capacity<u8>(mc * MESH_INSTANCE_BYTES),
+        opaque_groups: Vec.with_capacity<MeshDrawGroup>(mc),
+        opaque_groups_tmp: Vec.with_capacity<MeshDrawGroup>(mc),
+        group_keys: Vec.with_capacity<u64>(mc),
+        opaque_count: 0u32,
+        trans_staging: Vec.with_capacity<u8>(mc * MESH_INSTANCE_BYTES),
+        trans_mesh_ids: Vec.with_capacity<u32>(mc),
+        trans_blends: Vec.with_capacity<u8>(mc),
+        trans_keys: Vec.with_capacity<u64>(mc),
+        trans_packed: Vec.with_capacity<u8>(mc * MESH_INSTANCE_BYTES),
+        trans_sorted_meshes: Vec.with_capacity<u32>(mc),
+        trans_sorted_blends: Vec.with_capacity<u8>(mc),
+        trans_count: 0u32,
+        beam_scratch: Vec.with_capacity<u8>(bc * BEAM_SEGMENT_BYTES),
+        particle_cutout: Vec.with_capacity<u8>(pc * PARTICLE_INSTANCE_BYTES),
+        particle_alpha: Vec.with_capacity<u8>(pc * PARTICLE_INSTANCE_BYTES),
+        particle_additive: Vec.with_capacity<u8>(pc * PARTICLE_INSTANCE_BYTES),
+        particle_scratch: Vec.with_capacity<u8>(pc * PARTICLE_INSTANCE_BYTES),
+        particle_sort_keys: Vec.with_capacity<u64>(pc),
+    }
+}
+
+priv fn batch3d_clear_queues(mut b: Batch3D) {
+    b.opaque_staging.clear()
+    b.opaque_mesh_ids.clear()
+    b.opaque_dist_keys.clear()
+    b.opaque_count = 0u32
+    b.trans_staging.clear()
+    b.trans_mesh_ids.clear()
+    b.trans_blends.clear()
+    b.trans_count = 0u32
+    b.beams.clear()
+    b.beams_alpha.clear()
+    b.particle_cutout.clear()
+    b.particle_alpha.clear()
+    b.particle_additive.clear()
+}
+
+priv fn batch3d_clear_sorted(mut b: Batch3D) {
+    b.opaque_order.clear()
+    b.opaque_packed.clear()
+    b.opaque_groups.clear()
+    b.opaque_groups_tmp.clear()
+    b.group_keys.clear()
+    b.trans_keys.clear()
+    b.trans_packed.clear()
+    b.trans_sorted_meshes.clear()
+    b.trans_sorted_blends.clear()
+    b.beam_scratch.clear()
+    b.particle_scratch.clear()
+    b.particle_sort_keys.clear()
+}
+
+priv fn batch3d_scrub_mesh_id(mut b: Batch3D, mesh_id: u32) {
+    if mesh_id == 0u32 {
+        return
+    }
+    let i: u64 = 0u64
+    let on: u64 = b.opaque_mesh_ids.len()
+    while i < on {
+        if b.opaque_mesh_ids[i] == mesh_id {
+            b.opaque_mesh_ids[i] = 0u32
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    let tn: u64 = b.trans_mesh_ids.len()
+    while j < tn {
+        if b.trans_mesh_ids[j] == mesh_id {
+            b.trans_mesh_ids[j] = 0u32
+        }
+        j += 1u64
+    }
+}
+
+/// Clears all queued and sorted frame data while retaining every allocated buffer
+/// capacity and uploaded mesh. Zero heap allocations.
+pub fn Batch3D.clear(mut b: Batch3D) {
+    batch3d_clear_queues(mut b)
+    batch3d_clear_sorted(mut b)
+}
+
+/// Starts a new render frame anchored at camera world position `cam_pos` with
+/// camera-relative frustum `frustum` (extracted via `math.frustum_from_vp` from
+/// `gbufferProjection * gbufferModelView`). Clears queued data while retaining
+/// allocated buffer capacities and enables frustum culling. Zero heap allocations.
+pub fn Batch3D.begin_frame(mut b: Batch3D, cam_pos: [f64; 3], frustum: math.Frustum) {
+    batch3d_clear_queues(mut b)
+    batch3d_clear_sorted(mut b)
+    b.cam_pos = cam_pos
+    b.frustum = frustum
+    b.culling_enabled = true
+    b.beams.begin(cam_pos)
+    b.beams_alpha.begin(cam_pos)
+}
+
+/// Enables or disables frustum culling for subsequent `flush` calls.
+pub fn Batch3D.set_culling(mut b: Batch3D, enabled: bool) {
+    b.culling_enabled = enabled
+}
+
+/// Updates the particle sprite atlas grid dimensions (`cols x rows`, clamped to
+/// `1..=16384`). Applied on the next particle flush via the cached uniform location.
+pub fn Batch3D.set_particle_atlas_grid(mut b: Batch3D, cols: u32, rows: u32) {
+    b.particles.set_atlas_grid(cols, rows)
+}
+
+priv fn push_bytes_range(mut dst: Vec<u8>, src: [u8], off: u64, len: u64) {
+    let i: u64 = 0u64
+    while i < len {
+        dst.push(src[off + i])
+        i += 1u64
+    }
+}
+
+/// Queues one camera-relative `MeshInstance` for `mesh_id`. Routes instances with
+/// `MESH_FLAG_TRANSLUCENT` into the back-to-front translucent queue and all others
+/// into the front-to-back opaque instanced queue. Ignores `mesh_id == 0`, non-finite
+/// transforms, or queue saturation (`u32.MAX`). Zero allocations when pre-sized.
+pub fn Batch3D.mesh_draw(mut b: Batch3D, mesh_id: u32, inst: MeshInstance) {
+    if mesh_id == 0u32 || !mesh_instance_is_finite(inst) {
+        return
+    }
+    let blend: u8 = mesh_instance_blend_mode(inst)
+    if blend == MESH_BLEND_OPAQUE {
+        if b.opaque_count == std.u32.MAX {
+            return
+        }
+        let off: u64 = extend_zeros(mut b.opaque_staging, MESH_INSTANCE_BYTES)
+        write_mesh_instance_rel_le(mut b.opaque_staging.view_of_mut(), off, inst)
+        b.opaque_mesh_ids.push(mesh_id)
+        b.opaque_dist_keys.push(0u32)
+        b.opaque_count += 1u32
+    } else {
+        if b.trans_count == std.u32.MAX {
+            return
+        }
+        let off: u64 = extend_zeros(mut b.trans_staging, MESH_INSTANCE_BYTES)
+        write_mesh_instance_rel_le(mut b.trans_staging.view_of_mut(), off, inst)
+        b.trans_mesh_ids.push(mesh_id)
+        b.trans_blends.push(blend)
+        b.trans_count += 1u32
+    }
+}
+
+/// Queues one `MeshInstance` at world-space `world_pos`, subtracting `b.cam_pos`
+/// in `f64` before narrowing to `f32`. Zero allocations when pre-sized.
+pub fn Batch3D.mesh_draw_world(
+    mut b: Batch3D,
+    mesh_id: u32,
+    inst: MeshInstance,
+    world_pos: [f64; 3],
+) {
+    let rel: MeshInstance = MeshInstance {
+        rel_pos_sx: [
+            (world_pos[0] - b.cam_pos[0]).to_f32(),
+            (world_pos[1] - b.cam_pos[1]).to_f32(),
+            (world_pos[2] - b.cam_pos[2]).to_f32(),
+            inst.rel_pos_sx[3],
+        ],
+        quat: inst.quat,
+        scale_yz: inst.scale_yz,
+        uv_rect: inst.uv_rect,
+        rgba_le: inst.rgba_le,
+        light_mat: inst.light_mat,
+        meta: inst.meta,
+    }
+    b.mesh_draw(mesh_id, rel)
+}
+
+/// Queues a slice of camera-relative `MeshInstance` records for `mesh_id`.
+/// Zero allocations when pre-sized.
+pub fn Batch3D.mesh_draw_instanced(mut b: Batch3D, mesh_id: u32, instances: [MeshInstance]) {
+    let i: u64 = 0u64
+    let n: u64 = instances.len()
+    while i < n {
+        b.mesh_draw(mesh_id, instances[i])
+        i += 1u64
+    }
+}
+
+/// Queues one pre-packed camera-relative `BeamSegment` into the additive or alpha queue.
+/// Zero allocations when pre-sized.
+pub fn Batch3D.beam_draw_segment(mut b: Batch3D, seg: BeamSegment, additive: bool) {
+    if additive || (seg.uv_flags[0] & BEAM_ADDITIVE_HDR) != 0u16 {
+        b.beams.builder.push_segment(seg)
+    } else {
+        b.beams_alpha.builder.push_segment(seg)
+    }
+}
+
+/// Queues one world-space volumetric beam segment (`width_world` thickness in blocks,
+/// `glow` core multiplier, canonical `0xRRGGBBAA` colors). Routes additive HDR beams
+/// to the additive pass and soft beams to the alpha pass. Zero allocations when pre-sized.
+pub fn Batch3D.beam_draw(
+    mut b: Batch3D,
+    start_world: [f64; 3],
+    end_world: [f64; 3],
+    width_world: f32,
+    glow: f32,
+    rgba_start: u32,
+    rgba_end: u32,
+    additive: bool,
+) {
+    let flags: u16 = if additive { BEAM_WORLD_WIDTH | BEAM_ADDITIVE_HDR } else { BEAM_WORLD_WIDTH }
+    let seg: BeamSegment = BeamSegment {
+        rel_start: [
+            (start_world[0] - b.cam_pos[0]).to_f32(),
+            (start_world[1] - b.cam_pos[1]).to_f32(),
+            (start_world[2] - b.cam_pos[2]).to_f32(),
+        ],
+        width: width_world,
+        rel_end: [
+            (end_world[0] - b.cam_pos[0]).to_f32(),
+            (end_world[1] - b.cam_pos[1]).to_f32(),
+            (end_world[2] - b.cam_pos[2]).to_f32(),
+        ],
+        glow_or_dash: glow,
+        rgba_start: pack_rgba_le(rgba_start),
+        rgba_end: pack_rgba_le(rgba_end),
+        uv_flags: [flags, 0u16, 0u16, 0u16],
+    }
+    b.beam_draw_segment(seg, additive)
+}
+
+/// Queues a batch of camera-relative `BeamSegment` records. Zero allocations when pre-sized.
+pub fn Batch3D.beam_draw_batch(mut b: Batch3D, segments: [BeamSegment], additive: bool) {
+    let i: u64 = 0u64
+    let n: u64 = segments.len()
+    while i < n {
+        b.beam_draw_segment(segments[i], additive)
+        i += 1u64
+    }
+}
+
+/// Queues one world-space pixel-width analytical-AA line segment (for JEI F7/F9 overlays,
+/// selection cages, and gizmos; zero `glLineWidth` usage). Zero allocations when pre-sized.
+pub fn Batch3D.line_draw(
+    mut b: Batch3D,
+    start_world: [f64; 3],
+    end_world: [f64; 3],
+    rgba: u32,
+    width_px: f32,
+    flags: u16,
+    additive: bool,
+) {
+    let is_add: bool = additive || (flags & BEAM_ADDITIVE_HDR) != 0u16
+    if is_add {
+        b.beams.builder.push_line(start_world, end_world, rgba, width_px, flags | BEAM_ADDITIVE_HDR)
+    } else {
+        b.beams_alpha.builder.push_line(start_world, end_world, rgba, width_px, flags)
+    }
+}
+
+/// Queues the 12 wireframe edges of the world-space axis-aligned box `[bounds_min..bounds_max]`
+/// into the alpha-blended line queue. Zero allocations when pre-sized.
+pub fn Batch3D.line_draw_box(
+    mut b: Batch3D,
+    bounds_min: [f64; 3],
+    bounds_max: [f64; 3],
+    rgba: u32,
+    width_px: f32,
+) {
+    push_line_box(
+        mut b.beams_alpha.builder,
+        bounds_min[0],
+        bounds_min[1],
+        bounds_min[2],
+        bounds_max[0],
+        bounds_max[1],
+        bounds_max[2],
+        rgba,
+        width_px,
+    )
+}
+
+/// Queues the outer `16x16` chunk boundary cage and sub-chunk rings for `(chunk_x, chunk_z)`
+/// across `[min_y, max_y]` into the alpha-blended line queue (JEI F9). Zero allocations when pre-sized.
+pub fn Batch3D.line_draw_chunk_border(
+    mut b: Batch3D,
+    chunk_x: i32,
+    chunk_z: i32,
+    min_y: f64,
+    max_y: f64,
+    rgba: u32,
+    width_px: f32,
+) {
+    push_chunk_border(mut b.beams_alpha.builder, chunk_x, chunk_z, min_y, max_y, rgba, width_px)
+}
+
+/// Queues a batch of camera-relative `BeamSegment` line segments (sets `BEAM_PIXEL_WIDTH`).
+/// Zero allocations when pre-sized.
+pub fn Batch3D.line_draw_batch(mut b: Batch3D, segments: [BeamSegment], additive: bool) {
+    let i: u64 = 0u64
+    let n: u64 = segments.len()
+    while i < n {
+        let s: BeamSegment = segments[i]
+        let flagged: BeamSegment = BeamSegment {
+            rel_start: s.rel_start,
+            width: s.width,
+            rel_end: s.rel_end,
+            glow_or_dash: s.glow_or_dash,
+            rgba_start: s.rgba_start,
+            rgba_end: s.rgba_end,
+            uv_flags: [s.uv_flags[0] | BEAM_PIXEL_WIDTH, s.uv_flags[1], s.uv_flags[2], s.uv_flags[3]],
+        }
+        b.beam_draw_segment(flagged, additive)
+        i += 1u64
+    }
+}
+
+/// Queues packed `32 B` `ParticleInstance` records into the requested `PARTICLE_BLEND_*`
+/// bucket (`0` cutout, `1` alpha, `2` additive). Returns `false` when `blend > 2` or
+/// `instances_32b.len()` is not a multiple of `32`; returns `true` (no-op) when empty.
+/// Zero allocations when pre-sized.
+pub fn Batch3D.particles_draw(mut b: Batch3D, blend: u32, instances_32b: [u8]) -> bool {
+    if blend > PARTICLE_BLEND_ADDITIVE || (instances_32b.len() % PARTICLE_INSTANCE_BYTES) != 0u64 {
+        return false
+    }
+    if instances_32b.len() == 0u64 {
+        return true
+    }
+    if blend == PARTICLE_BLEND_CUTOUT {
+        push_bytes_range(mut b.particle_cutout, instances_32b, 0u64, instances_32b.len())
+    } else if blend == PARTICLE_BLEND_ALPHA {
+        push_bytes_range(mut b.particle_alpha, instances_32b, 0u64, instances_32b.len())
+    } else {
+        push_bytes_range(mut b.particle_additive, instances_32b, 0u64, instances_32b.len())
+    }
+    true
+}
+
+/// Returns the number of currently live registered meshes in `b.meshes`.
+pub fn Batch3D.live_mesh_count(b: Batch3D) -> u32 {
+    b.meshes.live_mesh_count()
+}
+
+/// Returns the total number of queued mesh instances (opaque plus translucent) pending `flush`.
+pub fn Batch3D.queued_mesh_count(b: Batch3D) -> u32 {
+    std.u32.saturating_add(b.opaque_count, b.trans_count)
+}
+
+/// Returns the total number of queued beam and line segments (alpha plus additive) pending `flush`.
+pub fn Batch3D.queued_beam_count(b: Batch3D) -> u32 {
+    std.u32.saturating_add(b.beams_alpha.count(), b.beams.count())
+}
+
+/// Returns the total number of queued particles across all three blend buckets pending `flush`.
+pub fn Batch3D.queued_particle_count(b: Batch3D) -> u32 {
+    let total: u64 = (b.particle_cutout.len() / PARTICLE_INSTANCE_BYTES)
+        + (b.particle_alpha.len() / PARTICLE_INSTANCE_BYTES)
+        + (b.particle_additive.len() / PARTICLE_INSTANCE_BYTES)
+    if total > std.u32.MAX.to_u64() { std.u32.MAX } else { total.to_u32() }
+}
+
+/// Returns the number of sorted opaque draw groups produced by the most recent `flush`.
+pub fn Batch3D.opaque_group_count(b: Batch3D) -> u32 {
+    b.opaque_groups.len().to_u32()
+}
+
+/// Returns the `idx`-th front-to-back sorted opaque `MeshDrawGroup` from the most recent `flush`.
+pub fn Batch3D.opaque_group_at(b: Batch3D, idx: u64) -> Option<MeshDrawGroup> {
+    if idx < b.opaque_groups.len() { .Some(b.opaque_groups[idx]) } else { .None }
+}
+
+/// Returns the total number of surviving opaque instances packed by the most recent `flush`.
+pub fn Batch3D.opaque_packed_count(b: Batch3D) -> u32 {
+    (b.opaque_packed.len() / MESH_INSTANCE_BYTES).to_u32()
+}
+
+/// Reads the `idx`-th packed opaque `MeshInstance` from the most recent `flush`, or `.None`.
+pub fn Batch3D.read_opaque_instance(b: Batch3D, idx: u64) -> Option<MeshInstance> {
+    let count: u64 = b.opaque_packed.len() / MESH_INSTANCE_BYTES
+    if idx >= count {
+        return .None
+    }
+    read_mesh_instance_le(b.opaque_packed.view_of(), idx * MESH_INSTANCE_BYTES)
+}
+
+/// Returns the number of surviving back-to-front translucent instances from the most recent `flush`.
+pub fn Batch3D.translucent_sorted_count(b: Batch3D) -> u32 {
+    b.trans_sorted_meshes.len().to_u32()
+}
+
+/// Returns the `mesh_id` of the `idx`-th back-to-front translucent instance, or `0` if out of range.
+pub fn Batch3D.translucent_mesh_at(b: Batch3D, idx: u64) -> u32 {
+    if idx < b.trans_sorted_meshes.len() { b.trans_sorted_meshes[idx] } else { 0u32 }
+}
+
+/// Returns the `MESH_BLEND_*` mode of the `idx`-th back-to-front translucent instance, or `0` if out of range.
+pub fn Batch3D.translucent_blend_at(b: Batch3D, idx: u64) -> u8 {
+    if idx < b.trans_sorted_blends.len() { b.trans_sorted_blends[idx] } else { 0u8 }
+}
+
+/// Reads the `idx`-th back-to-front packed translucent `MeshInstance`, or `.None`.
+pub fn Batch3D.read_translucent_instance(b: Batch3D, idx: u64) -> Option<MeshInstance> {
+    let count: u64 = b.trans_packed.len() / MESH_INSTANCE_BYTES
+    if idx >= count {
+        return .None
+    }
+    read_mesh_instance_le(b.trans_packed.view_of(), idx * MESH_INSTANCE_BYTES)
+}
+
+priv fn opaque_entry_less(a: u32, b: u32, mesh_ids: [u32], dist_keys: [u32]) -> bool {
+    let ai: u64 = a.to_u64()
+    let bi: u64 = b.to_u64()
+    let ma: u32 = mesh_ids[ai]
+    let mb: u32 = mesh_ids[bi]
+    if ma != mb {
+        return ma < mb
+    }
+    let da: u32 = dist_keys[ai]
+    let db: u32 = dist_keys[bi]
+    if da != db {
+        return da < db
+    }
+    a < b
+}
+
+priv fn sift_down_opaque(
+    mut order: [u32],
+    mesh_ids: [u32],
+    dist_keys: [u32],
+    start: u64,
+    end: u64,
+) {
+    let root: u64 = start
+    while root * 2u64 + 1u64 < end {
+        let child: u64 = root * 2u64 + 1u64
+        let pick: u64 = root
+        if opaque_entry_less(order[pick], order[child], mesh_ids, dist_keys) {
+            pick = child
+        }
+        if child + 1u64 < end && opaque_entry_less(order[pick], order[child + 1u64], mesh_ids, dist_keys) {
+            pick = child + 1u64
+        }
+        if pick == root {
+            return
+        }
+        let tmp: u32 = order[root]
+        order[root] = order[pick]
+        order[pick] = tmp
+        root = pick
+    }
+}
+
+priv fn heapsort_opaque_indices(
+    mut order: [u32],
+    mesh_ids: [u32],
+    dist_keys: [u32],
+    len: u64,
+) {
+    let n: u64 = std.num.min<u64>(order.len(), len)
+    if n < 2u64 {
+        return
+    }
+    let start: u64 = n / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        sift_down_opaque(mut order, mesh_ids, dist_keys, start, n)
+    }
+    let end: u64 = n
+    while end > 1u64 {
+        end -= 1u64
+        let tmp: u32 = order[0]
+        order[0] = order[end]
+        order[end] = tmp
+        sift_down_opaque(mut order, mesh_ids, dist_keys, 0u64, end)
+    }
+}
+
+priv fn eval_mesh_visibility_and_dist(
+    mr: MeshRenderer,
+    mesh_id: u32,
+    inst: MeshInstance,
+    cull: bool,
+    frustum: math.Frustum,
+) -> (bool, u32) {
+    if mesh_id == 0u32 {
+        return (false, 0u32)
+    }
+    let slot: u64 = (mesh_id - 1u32).to_u64()
+    if !mesh_slot_is_alive(mr, slot) {
+        return (false, 0u32)
+    }
+    let m: GpuMesh = mr.meshes[slot]
+    if m.vao == 0u32 || m.idx_count == 0u32 {
+        return (false, 0u32)
+    }
+    let has_bounds: bool = slot < mr.meta.len() && mr.meta[slot].has_bounds
+    if has_bounds {
+        let local: Aabb3 = mr.meta[slot].local_bounds
+        if !Aabb3.is_valid(local) {
+            return (false, 0u32)
+        }
+        let wb: Aabb3 = aabb_transform_instance(local, inst)
+        if !Aabb3.is_valid(wb) {
+            return (false, 0u32)
+        }
+        if cull && !aabb_visible_in_frustum(frustum, wb) {
+            return (false, 0u32)
+        }
+        let cx: f32 = (wb.min_x + wb.max_x) * 0.5f32
+        let cy: f32 = (wb.min_y + wb.max_y) * 0.5f32
+        let cz: f32 = (wb.min_z + wb.max_z) * 0.5f32
+        return (true, dist_sq_sort_key_u32(camera_dist_sq_rel(cx, cy, cz)))
+    }
+    let d2: f32 = camera_dist_sq_rel(inst.rel_pos_sx[0], inst.rel_pos_sx[1], inst.rel_pos_sx[2])
+    (true, dist_sq_sort_key_u32(d2))
+}
+
+priv fn batch3d_prepare_meshes(mut b: Batch3D) -> (u32, u32, u32, u32) {
+    batch3d_clear_sorted(mut b)
+    let cull: bool = b.culling_enabled
+    let frustum: math.Frustum = b.frustum
+
+    // 1. Opaque pass: filter visible instances, sort by (mesh_id, dist_sq, idx),
+    //    pack contiguous runs, and sort draw groups front-to-back by nearest instance.
+    let o_sub_u64: u64 = std.num.min<u64>(
+        b.opaque_count.to_u64(),
+        std.num.min<u64>(
+            b.opaque_mesh_ids.len(),
+            std.num.min<u64>(b.opaque_dist_keys.len(), b.opaque_staging.len() / MESH_INSTANCE_BYTES),
+        ),
+    )
+    let o_culled: u32 = 0u32
+    let oi: u64 = 0u64
+    while oi < o_sub_u64 {
+        let mid: u32 = b.opaque_mesh_ids[oi]
+        let off: u64 = oi * MESH_INSTANCE_BYTES
+        let keep: bool = false
+        let dkey: u32 = 0u32
+        if read_mesh_instance_le(b.opaque_staging.view_of(), off) is .Some(inst) {
+            let res: (bool, u32) = eval_mesh_visibility_and_dist(b.meshes, mid, inst, cull, frustum)
+            keep = res.0
+            dkey = res.1
+        }
+        if keep {
+            b.opaque_dist_keys[oi] = dkey
+            b.opaque_order.push(oi.to_u32())
+        } else {
+            o_culled += 1u32
+        }
+        oi += 1u64
+    }
+
+    let o_live: u64 = b.opaque_order.len()
+    if o_live > 0u64 {
+        heapsort_opaque_indices(
+            mut b.opaque_order.view_of_mut(),
+            b.opaque_mesh_ids.view_of(),
+            b.opaque_dist_keys.view_of(),
+            o_live,
+        )
+        let o_src: [u8] = b.opaque_staging.view_of()
+        let first_idx: u64 = b.opaque_order[0].to_u64()
+        let cur_mesh: u32 = b.opaque_mesh_ids[first_idx]
+        let cur_min_dist: u32 = b.opaque_dist_keys[first_idx]
+        let cur_off: u64 = 0u64
+        let cur_count: u32 = 0u32
+        let pi: u64 = 0u64
+        while pi < o_live {
+            let sidx: u64 = b.opaque_order[pi].to_u64()
+            let mid: u32 = b.opaque_mesh_ids[sidx]
+            push_bytes_range(mut b.opaque_packed, o_src, sidx * MESH_INSTANCE_BYTES, MESH_INSTANCE_BYTES)
+            if mid != cur_mesh {
+                let gidx: u64 = b.opaque_groups_tmp.len()
+                b.opaque_groups_tmp.push(MeshDrawGroup {
+                    mesh_id: cur_mesh,
+                    byte_offset: cur_off,
+                    instance_count: cur_count,
+                })
+                b.group_keys.push((cur_min_dist.to_u64() << 32u64) | gidx)
+                cur_mesh = mid
+                cur_min_dist = b.opaque_dist_keys[sidx]
+                cur_off = pi * MESH_INSTANCE_BYTES
+                cur_count = 1u32
+            } else {
+                cur_count += 1u32
+            }
+            pi += 1u64
+        }
+        let last_gidx: u64 = b.opaque_groups_tmp.len()
+        b.opaque_groups_tmp.push(MeshDrawGroup {
+            mesh_id: cur_mesh,
+            byte_offset: cur_off,
+            instance_count: cur_count,
+        })
+        b.group_keys.push((cur_min_dist.to_u64() << 32u64) | last_gidx)
+
+        let gcount: u64 = b.opaque_groups_tmp.len()
+        if gcount > 1u64 {
+            heapsort_u64(mut b.group_keys.view_of_mut(), gcount)
+        }
+        let gi: u64 = 0u64
+        while gi < gcount {
+            let src_g: u64 = b.group_keys[gi] & 0xFFFF_FFFFu64
+            b.opaque_groups.push(b.opaque_groups_tmp[src_g])
+            gi += 1u64
+        }
+    }
+
+    // 2. Translucent pass: filter visible instances and sort strictly back-to-front.
+    let t_sub_u64: u64 = std.num.min<u64>(
+        b.trans_count.to_u64(),
+        std.num.min<u64>(
+            b.trans_mesh_ids.len(),
+            std.num.min<u64>(b.trans_blends.len(), b.trans_staging.len() / MESH_INSTANCE_BYTES),
+        ),
+    )
+    let t_culled: u32 = 0u32
+    let ti: u64 = 0u64
+    while ti < t_sub_u64 {
+        let mid: u32 = b.trans_mesh_ids[ti]
+        let off: u64 = ti * MESH_INSTANCE_BYTES
+        let keep: bool = false
+        let dkey: u32 = 0u32
+        if read_mesh_instance_le(b.trans_staging.view_of(), off) is .Some(inst) {
+            let res: (bool, u32) = eval_mesh_visibility_and_dist(b.meshes, mid, inst, cull, frustum)
+            keep = res.0
+            dkey = res.1
+        }
+        if keep {
+            let inv_d: u32 = dkey ^ 0xFFFF_FFFFu32
+            b.trans_keys.push((inv_d.to_u64() << 32u64) | ti)
+        } else {
+            t_culled += 1u32
+        }
+        ti += 1u64
+    }
+
+    let t_live: u64 = b.trans_keys.len()
+    if t_live > 0u64 {
+        if t_live > 1u64 {
+            heapsort_u64(mut b.trans_keys.view_of_mut(), t_live)
+        }
+        let t_src: [u8] = b.trans_staging.view_of()
+        let ki: u64 = 0u64
+        while ki < t_live {
+            let sidx: u64 = b.trans_keys[ki] & 0xFFFF_FFFFu64
+            push_bytes_range(mut b.trans_packed, t_src, sidx * MESH_INSTANCE_BYTES, MESH_INSTANCE_BYTES)
+            b.trans_sorted_meshes.push(b.trans_mesh_ids[sidx])
+            b.trans_sorted_blends.push(b.trans_blends[sidx])
+            ki += 1u64
+        }
+    }
+
+    (o_sub_u64.to_u32(), o_culled, t_sub_u64.to_u32(), t_culled)
+}
+
+priv fn batch3d_filter_beams(
+    src: [u8],
+    count: u32,
+    frustum: math.Frustum,
+    mut dst: Vec<u8>,
+) -> (u32, u32) {
+    dst.clear()
+    let avail: u64 = src.len() / BEAM_SEGMENT_BYTES
+    let n: u64 = std.num.min<u64>(count.to_u64(), avail)
+    let drawn: u32 = 0u32
+    let culled: u32 = 0u32
+    let i: u64 = 0u64
+    while i < n {
+        let off: u64 = i * BEAM_SEGMENT_BYTES
+        let keep: bool = if read_beam_segment_le(src, off) is .Some(seg) {
+            beam_segment_visible(frustum, seg)
+        } else {
+            false
+        }
+        if keep {
+            push_bytes_range(mut dst, src, off, BEAM_SEGMENT_BYTES)
+            drawn += 1u32
+        } else {
+            culled += 1u32
+        }
+        i += 1u64
+    }
+    (drawn, culled)
+}
+
+priv fn batch3d_filter_particles(
+    src: [u8],
+    cull: bool,
+    sort_back_to_front: bool,
+    frustum: math.Frustum,
+    mut keys: Vec<u64>,
+    mut dst: Vec<u8>,
+) -> (u32, u32) {
+    dst.clear()
+    keys.clear()
+    let n: u64 = src.len() / PARTICLE_INSTANCE_BYTES
+    let drawn: u32 = 0u32
+    let culled: u32 = 0u32
+    let i: u64 = 0u64
+    while i < n {
+        let off: u64 = i * PARTICLE_INSTANCE_BYTES
+        let keep: bool = if cull { particle_visible_at(frustum, src, off) } else { true }
+        if keep {
+            if sort_back_to_front {
+                let px: f32 = wire.get_f32_le(src, off + 0u64)
+                let py: f32 = wire.get_f32_le(src, off + 4u64)
+                let pz: f32 = wire.get_f32_le(src, off + 8u64)
+                let inv_d: u32 = dist_sq_sort_key_u32(camera_dist_sq_rel(px, py, pz)) ^ 0xFFFF_FFFFu32
+                keys.push((inv_d.to_u64() << 32u64) | i)
+            } else {
+                push_bytes_range(mut dst, src, off, PARTICLE_INSTANCE_BYTES)
+            }
+            drawn += 1u32
+        } else {
+            culled += 1u32
+        }
+        i += 1u64
+    }
+    if sort_back_to_front && keys.len() > 0u64 {
+        let kn: u64 = keys.len()
+        if kn > 1u64 {
+            heapsort_u64(mut keys.view_of_mut(), kn)
+        }
+        let ki: u64 = 0u64
+        while ki < kn {
+            let sidx: u64 = keys[ki] & 0xFFFF_FFFFu64
+            push_bytes_range(mut dst, src, sidx * PARTICLE_INSTANCE_BYTES, PARTICLE_INSTANCE_BYTES)
+            ki += 1u64
+        }
+    }
+    (drawn, culled)
 }

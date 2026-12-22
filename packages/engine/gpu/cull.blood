@@ -1,0 +1,381 @@
+namespace gpu
+
+// Pure-Blood axis-aligned bounding box (AABB) utilities, oriented instance-box
+// transformation (Arvo 1990), and `math.Frustum` visibility culling for `Batch3D`.
+//
+// Zero OpenGL dispatch and zero heap allocations so steady-state `flush` and
+// headless dedicated-server or unit-test callers share one canonical contract.
+// All visibility checks operate in camera-relative coordinates (camera at the
+// origin `(0, 0, 0)`), matching `MeshInstance.rel_pos_sx`, `BeamSegment`,
+// `ParticleInstance`, and `BloodUbo.gbufferProjection * BloodUbo.gbufferModelView`.
+
+/// Axis-aligned bounding box `[min, max]` in single-precision coordinates.
+@derive(Copy)
+pub struct Aabb3 {
+    /// Minimum X coordinate.
+    pub min_x: f32,
+    /// Minimum Y coordinate.
+    pub min_y: f32,
+    /// Minimum Z coordinate.
+    pub min_z: f32,
+    /// Maximum X coordinate.
+    pub max_x: f32,
+    /// Maximum Y coordinate.
+    pub max_y: f32,
+    /// Maximum Z coordinate.
+    pub max_z: f32,
+}
+
+/// Constructs an `Aabb3` from explicit minimum and maximum corner coordinates.
+pub fn Aabb3.new(
+    min_x: f32,
+    min_y: f32,
+    min_z: f32,
+    max_x: f32,
+    max_y: f32,
+    max_z: f32,
+) -> Aabb3 {
+    Aabb3 {
+        min_x: min_x,
+        min_y: min_y,
+        min_z: min_z,
+        max_x: max_x,
+        max_y: max_y,
+        max_z: max_z,
+    }
+}
+
+/// Returns a degenerate zero-volume `Aabb3` at the origin `(0, 0, 0)`.
+pub fn Aabb3.zero() -> Aabb3 {
+    Aabb3.new(0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+}
+
+/// Returns the canonical Minecraft block-space unit cube `[0, 0, 0]..[1, 1, 1]`.
+pub fn Aabb3.unit_cube() -> Aabb3 {
+    Aabb3.new(0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32)
+}
+
+/// Returns an origin-centered unit cube `[-0.5, -0.5, -0.5]..[0.5, 0.5, 0.5]`.
+pub fn Aabb3.centered_unit() -> Aabb3 {
+    Aabb3.new(-0.5f32, -0.5f32, -0.5f32, 0.5f32, 0.5f32, 0.5f32)
+}
+
+/// Returns `true` when all six corner coordinates of `b` are finite.
+pub fn Aabb3.is_finite(b: Aabb3) -> bool {
+    std.f32.is_finite(b.min_x)
+        && std.f32.is_finite(b.min_y)
+        && std.f32.is_finite(b.min_z)
+        && std.f32.is_finite(b.max_x)
+        && std.f32.is_finite(b.max_y)
+        && std.f32.is_finite(b.max_z)
+}
+
+/// Returns `true` when `b` is finite and satisfies `min <= max` on all three axes.
+pub fn Aabb3.is_valid(b: Aabb3) -> bool {
+    Aabb3.is_finite(b)
+        && b.min_x <= b.max_x
+        && b.min_y <= b.max_y
+        && b.min_z <= b.max_z
+}
+
+priv fn cull_min_f32(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+priv fn cull_max_f32(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+/// Builds a bounding box enclosing the line segment `(ax, ay, az)..(bx, by, bz)`
+/// expanded symmetrically by `|pad|` on every axis.
+pub fn Aabb3.from_segment(
+    ax: f32,
+    ay: f32,
+    az: f32,
+    bx: f32,
+    by: f32,
+    bz: f32,
+    pad: f32,
+) -> Aabb3 {
+    let p: f32 = std.f32.abs(pad)
+    Aabb3 {
+        min_x: cull_min_f32(ax, bx) - p,
+        min_y: cull_min_f32(ay, by) - p,
+        min_z: cull_min_f32(az, bz) - p,
+        max_x: cull_max_f32(ax, bx) + p,
+        max_y: cull_max_f32(ay, by) + p,
+        max_z: cull_max_f32(az, bz) + p,
+    }
+}
+
+/// Builds a conservative cube enclosing the sphere centered at `(cx, cy, cz)`
+/// with half-extent `|radius|`.
+pub fn Aabb3.from_sphere(cx: f32, cy: f32, cz: f32, radius: f32) -> Aabb3 {
+    let r: f32 = std.f32.abs(radius)
+    Aabb3 {
+        min_x: cx - r,
+        min_y: cy - r,
+        min_z: cz - r,
+        max_x: cx + r,
+        max_y: cy + r,
+        max_z: cz + r,
+    }
+}
+
+/// Returns a neutral `math.Frustum` whose six planes are `(0, 0, 0, 0)`,
+/// accepting every finite `Aabb3` until a real view-projection frustum is supplied.
+pub fn frustum_open_all() -> math.Frustum {
+    let z: math.V4 = math.v4(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    math.Frustum { planes: [z, z, z, z, z, z] }
+}
+
+/// Computes the tight local-space `Aabb3` over packed `32 B` `MeshVertex`
+/// (`mesh.Vertex32`) records stored in `verts` (positions at byte offsets `0, 4, 8`).
+/// Returns `.None` when `verts` is empty, not a multiple of `MESH_VERTEX_BYTES`,
+/// or contains any non-finite vertex coordinate. Performs zero heap allocations.
+pub fn aabb_from_mesh_vertices(verts: [u8]) -> Option<Aabb3> {
+    let total: u64 = verts.len()
+    if total == 0u64 || (total % MESH_VERTEX_BYTES) != 0u64 {
+        return .None
+    }
+    let count: u64 = total / MESH_VERTEX_BYTES
+    let x0: f32 = wire.get_f32_le(verts, 0u64)
+    let y0: f32 = wire.get_f32_le(verts, 4u64)
+    let z0: f32 = wire.get_f32_le(verts, 8u64)
+    if !std.f32.is_finite(x0) || !std.f32.is_finite(y0) || !std.f32.is_finite(z0) {
+        return .None
+    }
+    let min_x: f32 = x0
+    let min_y: f32 = y0
+    let min_z: f32 = z0
+    let max_x: f32 = x0
+    let max_y: f32 = y0
+    let max_z: f32 = z0
+    let i: u64 = 1u64
+    while i < count {
+        let off: u64 = i * MESH_VERTEX_BYTES
+        let vx: f32 = wire.get_f32_le(verts, off + 0u64)
+        let vy: f32 = wire.get_f32_le(verts, off + 4u64)
+        let vz: f32 = wire.get_f32_le(verts, off + 8u64)
+        if !std.f32.is_finite(vx) || !std.f32.is_finite(vy) || !std.f32.is_finite(vz) {
+            return .None
+        }
+        if vx < min_x { min_x = vx }
+        if vy < min_y { min_y = vy }
+        if vz < min_z { min_z = vz }
+        if vx > max_x { max_x = vx }
+        if vy > max_y { max_y = vy }
+        if vz > max_z { max_z = vz }
+        i += 1u64
+    }
+    .Some(Aabb3.new(min_x, min_y, min_z, max_x, max_y, max_z))
+}
+
+/// Transforms a model-space `local` `Aabb3` into a tight camera-relative `Aabb3`
+/// using `inst`'s non-uniform scale, quaternion rotation, and camera-relative
+/// translation (Arvo's method). Billboard instances (`MESH_FLAG_BILLBOARD` or
+/// `MESH_FLAG_BILLBOARD_Y`) and skinned instances (`MESH_FLAG_SKINNED`) receive
+/// conservative enclosing bounding cubes so arbitrary camera orientations or bone
+/// rotations never falsely cull visible geometry. Performs zero heap allocations.
+pub fn aabb_transform_instance(local: Aabb3, inst: MeshInstance) -> Aabb3 {
+    let cx: f32 = (local.min_x + local.max_x) * 0.5f32
+    let cy: f32 = (local.min_y + local.max_y) * 0.5f32
+    let cz: f32 = (local.min_z + local.max_z) * 0.5f32
+    let ex: f32 = (local.max_x - local.min_x) * 0.5f32
+    let ey: f32 = (local.max_y - local.min_y) * 0.5f32
+    let ez: f32 = (local.max_z - local.min_z) * 0.5f32
+
+    let px: f32 = inst.rel_pos_sx[0]
+    let py: f32 = inst.rel_pos_sx[1]
+    let pz: f32 = inst.rel_pos_sx[2]
+    let sx: f32 = inst.rel_pos_sx[3]
+    let sy: f32 = inst.scale_yz[0]
+    let sz: f32 = inst.scale_yz[1]
+
+    let scx: f32 = cx * sx
+    let scy: f32 = cy * sy
+    let scz: f32 = cz * sz
+    let sex: f32 = ex * std.f32.abs(sx)
+    let sey: f32 = ey * std.f32.abs(sy)
+    let sez: f32 = ez * std.f32.abs(sz)
+
+    let flags: u16 = inst.meta[2]
+    if (flags & (MESH_FLAG_BILLBOARD | MESH_FLAG_BILLBOARD_Y)) != 0u16 {
+        let rx: f32 = std.f32.abs(scx) + sex
+        let ry: f32 = std.f32.abs(scy) + sey
+        let r: f32 = std.f32.sqrt(rx * rx + ry * ry)
+        return Aabb3.from_sphere(px, py, pz, r)
+    }
+    if (flags & MESH_FLAG_SKINNED) != 0u16 {
+        let rx: f32 = std.f32.abs(scx) + sex
+        let ry: f32 = std.f32.abs(scy) + sey
+        let rz: f32 = std.f32.abs(scz) + sez
+        let r: f32 = std.f32.sqrt(rx * rx + ry * ry + rz * rz)
+        return Aabb3.from_sphere(px, py, pz, r)
+    }
+
+    let qx0: f32 = inst.quat[0]
+    let qy0: f32 = inst.quat[1]
+    let qz0: f32 = inst.quat[2]
+    let qw0: f32 = inst.quat[3]
+    let qlen_sq: f32 = qx0 * qx0 + qy0 * qy0 + qz0 * qz0 + qw0 * qw0
+    let qx: f32 = 0.0f32
+    let qy: f32 = 0.0f32
+    let qz: f32 = 0.0f32
+    let qw: f32 = 1.0f32
+    if qlen_sq > 1.0e-8f32 && std.f32.is_finite(qlen_sq) {
+        let inv: f32 = 1.0f32 / std.f32.sqrt(qlen_sq)
+        qx = qx0 * inv
+        qy = qy0 * inv
+        qz = qz0 * inv
+        qw = qw0 * inv
+    }
+
+    let xx: f32 = qx * qx
+    let yy: f32 = qy * qy
+    let zz: f32 = qz * qz
+    let xy: f32 = qx * qy
+    let xz: f32 = qx * qz
+    let yz: f32 = qy * qz
+    let wx: f32 = qw * qx
+    let wy: f32 = qw * qy
+    let wz: f32 = qw * qz
+
+    let r00: f32 = 1.0f32 - 2.0f32 * (yy + zz)
+    let r01: f32 = 2.0f32 * (xy - wz)
+    let r02: f32 = 2.0f32 * (xz + wy)
+    let r10: f32 = 2.0f32 * (xy + wz)
+    let r11: f32 = 1.0f32 - 2.0f32 * (xx + zz)
+    let r12: f32 = 2.0f32 * (yz - wx)
+    let r20: f32 = 2.0f32 * (xz - wy)
+    let r21: f32 = 2.0f32 * (yz + wx)
+    let r22: f32 = 1.0f32 - 2.0f32 * (xx + yy)
+
+    let wcx: f32 = px + r00 * scx + r01 * scy + r02 * scz
+    let wcy: f32 = py + r10 * scx + r11 * scy + r12 * scz
+    let wcz: f32 = pz + r20 * scx + r21 * scy + r22 * scz
+
+    let wex: f32 = std.f32.abs(r00) * sex + std.f32.abs(r01) * sey + std.f32.abs(r02) * sez
+    let wey: f32 = std.f32.abs(r10) * sex + std.f32.abs(r11) * sey + std.f32.abs(r12) * sez
+    let wez: f32 = std.f32.abs(r20) * sex + std.f32.abs(r21) * sey + std.f32.abs(r22) * sez
+
+    Aabb3.new(wcx - wex, wcy - wey, wcz - wez, wcx + wex, wcy + wey, wcz + wez)
+}
+
+/// Returns `true` when `bounds` is valid (finite with `min <= max`) and intersects
+/// or lies inside `frustum` according to `math.frustum_test_aabb`. Zero allocations.
+pub fn aabb_visible_in_frustum(frustum: math.Frustum, bounds: Aabb3) -> bool {
+    if !Aabb3.is_valid(bounds) {
+        return false
+    }
+    math.frustum_test_aabb(
+        frustum,
+        math.v3(bounds.min_x, bounds.min_y, bounds.min_z),
+        math.v3(bounds.max_x, bounds.max_y, bounds.max_z),
+    )
+}
+
+/// Returns `true` when a mesh with model-space `local_bounds` instantiated via
+/// `inst` intersects or lies inside camera-relative `frustum`. Zero allocations.
+pub fn mesh_instance_visible(
+    frustum: math.Frustum,
+    local_bounds: Aabb3,
+    inst: MeshInstance,
+) -> bool {
+    if !Aabb3.is_valid(local_bounds) {
+        return false
+    }
+    let world_box: Aabb3 = aabb_transform_instance(local_bounds, inst)
+    aabb_visible_in_frustum(frustum, world_box)
+}
+
+/// Returns `true` when a camera-relative `BeamSegment` intersects or lies inside
+/// `frustum`. World-width beams expand by half their width; screen-space pixel-width
+/// wireframe lines expand by a conservative distance-scaled margin. Zero allocations.
+pub fn beam_segment_visible(frustum: math.Frustum, seg: BeamSegment) -> bool {
+    let ax: f32 = seg.rel_start[0]
+    let ay: f32 = seg.rel_start[1]
+    let az: f32 = seg.rel_start[2]
+    let bx: f32 = seg.rel_end[0]
+    let by: f32 = seg.rel_end[1]
+    let bz: f32 = seg.rel_end[2]
+    if !std.f32.is_finite(ax) || !std.f32.is_finite(ay) || !std.f32.is_finite(az)
+        || !std.f32.is_finite(bx) || !std.f32.is_finite(by) || !std.f32.is_finite(bz)
+        || !std.f32.is_finite(seg.width)
+    {
+        return false
+    }
+    let pad: f32 = if (seg.uv_flags[0] & BEAM_PIXEL_WIDTH) != 0u16 {
+        let mx: f32 = (ax + bx) * 0.5f32
+        let my: f32 = (ay + by) * 0.5f32
+        let mz: f32 = (az + bz) * 0.5f32
+        let dist: f32 = std.f32.sqrt(camera_dist_sq_rel(mx, my, mz))
+        std.f32.abs(seg.width) * 0.01f32 * dist + 0.0625f32
+    } else {
+        std.f32.abs(seg.width) * 0.5f32
+    }
+    let box: Aabb3 = Aabb3.from_segment(ax, ay, az, bx, by, bz, pad)
+    aabb_visible_in_frustum(frustum, box)
+}
+
+/// Returns `true` when the packed `32 B` `ParticleInstance` at byte offset `off`
+/// inside `data` intersects or lies inside camera-relative `frustum`. Uses a
+/// `0.75 * max(size, 0)` half-extent to cover arbitrary billboard roll angles
+/// (`sqrt(2) / 2` plus rounding margin). Zero allocations.
+pub fn particle_visible_at(frustum: math.Frustum, data: [u8], off: u64) -> bool {
+    if off > data.len() || data.len() - off < PARTICLE_INSTANCE_BYTES {
+        return false
+    }
+    let px: f32 = wire.get_f32_le(data, off + 0u64)
+    let py: f32 = wire.get_f32_le(data, off + 4u64)
+    let pz: f32 = wire.get_f32_le(data, off + 8u64)
+    let sz: f32 = wire.get_f32_le(data, off + 12u64)
+    if !std.f32.is_finite(px) || !std.f32.is_finite(py) || !std.f32.is_finite(pz)
+        || !std.f32.is_finite(sz)
+    {
+        return false
+    }
+    let r: f32 = if sz > 0.0f32 { sz * 0.75f32 } else { 0.0f32 }
+    let box: Aabb3 = Aabb3.from_sphere(px, py, pz, r)
+    aabb_visible_in_frustum(frustum, box)
+}
+
+/// Largest finite single-precision distance returned by `camera_dist_sq_rel` on overflow.
+pub const CULL_F32_MAX: f32 = 3.4028234e38f32
+
+priv const CULL_F32_MAX_BITS: u32 = 0x7F7F_FFFFu32
+
+/// Computes squared Euclidean distance `x^2 + y^2 + z^2` from the camera origin in
+/// `f64`, saturating to `CULL_F32_MAX` on overflow and returning `0.0` on non-finite
+/// inputs. Zero allocations.
+pub fn camera_dist_sq_rel(x: f32, y: f32, z: f32) -> f32 {
+    if !std.f32.is_finite(x) || !std.f32.is_finite(y) || !std.f32.is_finite(z) {
+        return 0.0f32
+    }
+    let dx: f64 = x.to_f64()
+    let dy: f64 = y.to_f64()
+    let dz: f64 = z.to_f64()
+    let d2: f64 = dx * dx + dy * dy + dz * dz
+    let max_f64: f64 = CULL_F32_MAX.to_f64()
+    if !std.f64.is_finite(d2) || d2 >= max_f64 {
+        return CULL_F32_MAX
+    }
+    let out: f32 = d2.to_f32()
+    if out <= 0.0f32 { 0.0f32 } else { out }
+}
+
+/// Converts a non-negative `f32` squared distance into a strictly order-preserving
+/// `u32` sort key using its IEEE-754 little-endian bit representation (clamping
+/// negative, `-0.0`, and `NaN` values to `0`, and `+Inf` to `0x7F7F_FFFF`).
+/// Invert (`key ^ 0xFFFF_FFFFu32`) for descending back-to-front sorting. Zero allocations.
+pub fn dist_sq_sort_key_u32(dist_sq: f32) -> u32 {
+    if !(dist_sq > 0.0f32) {
+        return 0u32
+    }
+    if !std.f32.is_finite(dist_sq) {
+        return CULL_F32_MAX_BITS
+    }
+    let tmp: [u8; 4] = [0u8; 4]
+    wire.put_f32_le(mut tmp, 0u64, dist_sq)
+    wire.get_u32_le(tmp, 0u64)
+}
