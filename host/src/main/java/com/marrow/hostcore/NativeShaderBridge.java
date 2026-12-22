@@ -481,9 +481,9 @@ public final class NativeShaderBridge {
     private static final int PIPELINE_INACTIVE = 1;
     private static final int PIPELINE_ACTIVE = 2;
 
-    private static final int DISPATCH_NONE = 0;
-    private static final int DISPATCH_LIGHTING = 1;
-    private static final int DISPATCH_APPLIED = 2;
+    private static final int SYNC_NONE = 0;
+    private static final int SYNC_APPLIED = 1;
+    private static final int SYNC_APPLIED_PUSH_DEFERRED = 2;
 
     /** Immutable lighting-flag notification dispatched outside internal locks. */
     private static final class LightingDispatch {
@@ -523,6 +523,7 @@ public final class NativeShaderBridge {
         final int mainColorTex;
         final int mainDepthTex;
         final LightingDispatch lighting;
+        final boolean pushUniformsAfterApply;
         StateDispatch next;
 
         StateDispatch(
@@ -538,7 +539,8 @@ public final class NativeShaderBridge {
                 StateTarget target,
                 int mainColorTex,
                 int mainDepthTex,
-                LightingDispatch lighting) {
+                LightingDispatch lighting,
+                boolean pushUniformsAfterApply) {
             this.hasStateApply = hasStateApply;
             this.enabled = enabled;
             this.stagePrograms = stagePrograms;
@@ -552,17 +554,18 @@ public final class NativeShaderBridge {
             this.mainColorTex = mainColorTex;
             this.mainDepthTex = mainDepthTex;
             this.lighting = lighting;
+            this.pushUniformsAfterApply = pushUniformsAfterApply;
         }
 
         static StateDispatch disable(
                 HostCoreRuntime runtime, StateTarget target, LightingDispatch lighting) {
             return new StateDispatch(
-                    true, false, null, 0, 0, 0, 0, 0, runtime, target, 0, 0, lighting);
+                    true, false, null, 0, 0, 0, 0, 0, runtime, target, 0, 0, lighting, false);
         }
 
         static StateDispatch lightingOnly(LightingDispatch lighting) {
             return new StateDispatch(
-                    false, false, null, 0, 0, 0, 0, 0, null, null, 0, 0, lighting);
+                    false, false, null, 0, 0, 0, 0, 0, null, null, 0, 0, lighting, false);
         }
 
         void apply() {
@@ -570,19 +573,28 @@ public final class NativeShaderBridge {
                 int mc = Math.max(0, mainColorTex);
                 int md = Math.max(0, mainDepthTex);
                 if (runtime != null) {
+                    // QUERY_SHADER_STATE carries a dense, natively resolved stage_programs[27]
+                    // table where zero means intentionally absent. Pass stageProgramsFullyResolved
+                    // explicitly so deferred draining never reads a restored false flag.
                     runtime.setGbufferShaderPrograms(
                             true, stagePrograms, gbufferFbo, shadowFbo, shadowRes,
-                            mc, md, depthTex1, depthSnapshotFbo);
+                            mc, md, depthTex1, depthSnapshotFbo, true);
                 } else if (target != null) {
                     target.apply(true, stagePrograms, gbufferFbo, shadowFbo, shadowRes, mc, md, depthTex1);
                 }
             } else if (runtime != null) {
-                runtime.setGbufferShaderPrograms(false, null, 0, 0, 0, 0, 0, 0, 0);
+                runtime.setGbufferShaderPrograms(false, null, 0, 0, 0, 0, 0, 0, 0, false);
             } else if (target != null) {
                 target.apply(false, null, 0, 0, 0, 0, 0, 0);
             }
         }
     }
+
+    // Allocation-free commit outcome sentinels; any other StateDispatch reference is an enqueued
+    // enable node whose caller requested a deferred uniform push when drained elsewhere.
+    private static final StateDispatch OUTCOME_NONE = StateDispatch.lightingOnly(null);
+    private static final StateDispatch OUTCOME_LIGHTING = StateDispatch.lightingOnly(null);
+    private static final StateDispatch OUTCOME_APPLIED = StateDispatch.lightingOnly(null);
 
     private final HostDiagRing diag;
     // Strict lock hierarchy: runtime/caller -> queryLock -> uniformLock -> stateLock.
@@ -776,10 +788,10 @@ public final class NativeShaderBridge {
     public void invalidateStateCache() {
         boolean enqueued;
         synchronized (stateLock) {
-            enqueued = enqueueLightingLocked(invalidateStateCacheLocked()) != DISPATCH_NONE;
+            enqueued = enqueueLightingLocked(invalidateStateCacheLocked()) != OUTCOME_NONE;
         }
         if (enqueued) {
-            drainAfterCommit();
+            drainAfterCommit(null);
         }
     }
 
@@ -843,11 +855,11 @@ public final class NativeShaderBridge {
             this.offHeapMsfu = null;
             this.offHeapQuery = null;
             synchronized (stateLock) {
-                enqueued = enqueueLightingLocked(invalidateStateCacheLocked()) != DISPATCH_NONE;
+                enqueued = enqueueLightingLocked(invalidateStateCacheLocked()) != OUTCOME_NONE;
             }
         }
         if (enqueued) {
-            drainAfterCommit();
+            drainAfterCommit(null);
         }
     }
 
@@ -861,9 +873,12 @@ public final class NativeShaderBridge {
         if (runtime == null) {
             return false;
         }
-        boolean stateChanged = syncShaderState(runtime);
+        int sync = syncShaderState(runtime, true);
+        if (sync == SYNC_APPLIED_PUSH_DEFERRED) {
+            return true;
+        }
         boolean pushed = pushUniforms(runtime);
-        return stateChanged || pushed;
+        return sync != SYNC_NONE || pushed;
     }
 
     /**
@@ -888,39 +903,50 @@ public final class NativeShaderBridge {
         }
         boolean pushed = false;
         boolean needDrain = false;
-        synchronized (uniformLock) {
-            try {
-                ShaderGbufferBridge bridge = runtime.gbufferBridge();
-                NativeBackend backend = runtime.backend();
-                if (bridge == null || !bridge.isEnabled() || pipelineState == PIPELINE_INACTIVE) {
-                    return false;
-                }
-                if (this.msfuSink == null && (backend == null || !backend.isBound())) {
-                    return false;
-                }
-                OffHeapRegion hf = runtime.hostFrame();
-                ShaderFrameUniforms uniforms = bridge.getUniforms();
-                if (hf != null && shouldAutoPopulateFromHostFrame(uniforms)) {
-                    if (populateUniformsFromHostFrame(hf, uniforms, hostFrameScratch)) {
-                        recordLastAutoPopulated(uniforms);
-                        warnedAutoPopulateFailed = false;
-                    } else if (requirePopulatedProjection) {
-                        uniformSkipCount++;
-                        if (!warnedAutoPopulateFailed) {
-                            warnedAutoPopulateFailed = true;
-                            logWarn(diag, "SHADER_MSFU_HOST_FRAME_UNPOPULATED",
-                                    "Skipped MSFU upload: HostFrame projection is missing or invalid while requirePopulatedProjection is enabled");
-                        }
+        Throwable failure = null;
+        try {
+            synchronized (uniformLock) {
+                try {
+                    ShaderGbufferBridge bridge = runtime.gbufferBridge();
+                    NativeBackend backend = runtime.backend();
+                    if (bridge == null || !bridge.isEnabled() || pipelineState == PIPELINE_INACTIVE) {
                         return false;
                     }
+                    if (this.msfuSink == null && (backend == null || !backend.isBound())) {
+                        return false;
+                    }
+                    OffHeapRegion hf = runtime.hostFrame();
+                    ShaderFrameUniforms uniforms = bridge.getUniforms();
+                    if (hf != null && shouldAutoPopulateFromHostFrame(uniforms)) {
+                        if (populateUniformsFromHostFrame(hf, uniforms, hostFrameScratch)) {
+                            recordLastAutoPopulated(uniforms);
+                            warnedAutoPopulateFailed = false;
+                        } else if (requirePopulatedProjection) {
+                            uniformSkipCount++;
+                            if (!warnedAutoPopulateFailed) {
+                                warnedAutoPopulateFailed = true;
+                                logWarn(diag, "SHADER_MSFU_HOST_FRAME_UNPOPULATED",
+                                        "Skipped MSFU upload: HostFrame projection is missing or invalid while requirePopulatedProjection is enabled");
+                            }
+                            return false;
+                        }
+                    }
+                    pushed = pushUniformsLocked(bridge, backend);
+                } finally {
+                    needDrain = dispatchPending;
                 }
-                pushed = pushUniformsLocked(bridge, backend);
-            } finally {
-                needDrain = dispatchPending;
             }
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                needDrain = false;
+                throw (VirtualMachineError) t;
+            }
+            failure = t;
+        } finally {
+            drainPendingAfterUnlock(needDrain, failure);
         }
-        if (needDrain) {
-            drainDispatches();
+        if (failure != null) {
+            rethrowUnchecked(failure);
         }
         return pushed;
     }
@@ -1115,17 +1141,28 @@ public final class NativeShaderBridge {
      * @return {@code true} when a packet was transmitted and accepted.
      */
     public boolean pushUniforms(ShaderGbufferBridge bridge, NativeBackend backend) {
-        boolean pushed;
+        boolean pushed = false;
         boolean needDrain = false;
-        synchronized (uniformLock) {
-            try {
-                pushed = pushUniformsLocked(bridge, backend);
-            } finally {
-                needDrain = dispatchPending;
+        Throwable failure = null;
+        try {
+            synchronized (uniformLock) {
+                try {
+                    pushed = pushUniformsLocked(bridge, backend);
+                } finally {
+                    needDrain = dispatchPending;
+                }
             }
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                needDrain = false;
+                throw (VirtualMachineError) t;
+            }
+            failure = t;
+        } finally {
+            drainPendingAfterUnlock(needDrain, failure);
         }
-        if (needDrain) {
-            drainDispatches();
+        if (failure != null) {
+            rethrowUnchecked(failure);
         }
         return pushed;
     }
@@ -1259,8 +1296,12 @@ public final class NativeShaderBridge {
      * @return {@code true} if {@code setGbufferShaderPrograms} was invoked.
      */
     public boolean syncShaderState(final HostCoreRuntime runtime) {
+        return syncShaderState(runtime, false) != SYNC_NONE;
+    }
+
+    private int syncShaderState(final HostCoreRuntime runtime, boolean deferUniformPush) {
         if (runtime == null) {
-            return false;
+            return SYNC_NONE;
         }
         int mainColorTex = 0;
         int mainDepthTex = 0;
@@ -1273,7 +1314,7 @@ public final class NativeShaderBridge {
         boolean fallbackEnabled = runtime.gbufferBridge().isEnabled();
         return syncFromBackend(
                 runtime.backend(), runtime, null,
-                mainColorTex, mainDepthTex, depthSnapshotFbo, fallbackEnabled);
+                mainColorTex, mainDepthTex, depthSnapshotFbo, fallbackEnabled, deferUniformPush);
     }
 
     /**
@@ -1285,7 +1326,7 @@ public final class NativeShaderBridge {
     public boolean syncShaderState(
             NativeBackend backend, StateTarget target, int mainColorTex, int mainDepthTex) {
         Objects.requireNonNull(target, "target");
-        return syncFromBackend(backend, null, target, mainColorTex, mainDepthTex, 0, false);
+        return syncFromBackend(backend, null, target, mainColorTex, mainDepthTex, 0, false, false) != SYNC_NONE;
     }
 
     /**
@@ -1306,7 +1347,8 @@ public final class NativeShaderBridge {
         int depthSnapshotFbo = readDepthSnapshotFbo(hf);
         boolean fallbackEnabled = runtime.gbufferBridge().isEnabled();
         return applyRawBytes(rawResponse, rawResponse != null ? rawResponse.length : 0,
-                runtime, null, mainColorTex, mainDepthTex, depthSnapshotFbo, fallbackEnabled, false, 0L);
+                runtime, null, mainColorTex, mainDepthTex, depthSnapshotFbo, fallbackEnabled, false, 0L, false)
+                != SYNC_NONE;
     }
 
     /**
@@ -1317,7 +1359,7 @@ public final class NativeShaderBridge {
             byte[] rawResponse, StateTarget target, int mainColorTex, int mainDepthTex) {
         Objects.requireNonNull(target, "target");
         return applyRawBytes(rawResponse, rawResponse != null ? rawResponse.length : 0,
-                null, target, mainColorTex, mainDepthTex, 0, false, false, 0L);
+                null, target, mainColorTex, mainDepthTex, 0, false, false, 0L, false) != SYNC_NONE;
     }
 
     private static int readDepthSnapshotFbo(OffHeapRegion hf) {
@@ -1327,14 +1369,15 @@ public final class NativeShaderBridge {
         return 0;
     }
 
-    private boolean syncFromBackend(
+    private int syncFromBackend(
             NativeBackend backend,
             HostCoreRuntime runtimeTarget,
             StateTarget callbackTarget,
             int mainColorTex,
             int mainDepthTex,
             int depthSnapshotFbo,
-            boolean fallbackEnabled) {
+            boolean fallbackEnabled,
+            boolean deferUniformPush) {
         if (Thread.holdsLock(uniformLock)) {
             // Avoid queryLock -> uniformLock inversion when a uniform sink or backend.setConfig
             // callback re-enters syncShaderState on the same thread.
@@ -1344,7 +1387,7 @@ public final class NativeShaderBridge {
             }
             logWarn(diag, "SHADER_STATE_REENTRANT_SYNC",
                     "Skipped re-entrant backend syncShaderState while uniformLock is held; deferred to next sync");
-            return false;
+            return SYNC_NONE;
         }
         if (backend == null || !backend.isBound()) {
             return finishOutcome(
@@ -1354,39 +1397,55 @@ public final class NativeShaderBridge {
         long qk = this.queryKind;
         boolean usedOffHeap = false;
         long badLength = -1L;
-        int outcome = DISPATCH_NONE;
+        StateDispatch outcome = OUTCOME_NONE;
         boolean needDrain = false;
-        synchronized (queryLock) {
-            try {
-                OffHeapRegion queryBuf = ensureOffHeapQueryBuffer(backend);
-                if (queryBuf != null && queryBuf.address() != 0L
-                        && queryBuf.byteSize() >= HostAbi.SHADER_STATE_WIRE_BYTES) {
-                    usedOffHeap = true;
-                    long startGen;
-                    synchronized (stateLock) {
-                        stateQueryCount++;
-                        startGen = stateGeneration;
+        Throwable queryFailure = null;
+        try {
+            synchronized (queryLock) {
+                try {
+                    OffHeapRegion queryBuf = ensureOffHeapQueryBuffer(backend);
+                    if (queryBuf != null && queryBuf.address() != 0L
+                            && queryBuf.byteSize() >= HostAbi.SHADER_STATE_WIRE_BYTES) {
+                        usedOffHeap = true;
+                        long startGen;
+                        synchronized (stateLock) {
+                            stateQueryCount++;
+                            startGen = stateGeneration;
+                        }
+                        long got = backend.query(qk, 0L, queryBuf.address(), HostAbi.SHADER_STATE_WIRE_BYTES);
+                        if (got <= 0L) {
+                            outcome = commitDisabled(
+                                    fallbackEnabled, true, startGen, runtimeTarget, callbackTarget);
+                        } else if (got != HostAbi.SHADER_STATE_WIRE_BYTES) {
+                            badLength = got;
+                            outcome = commitDisabled(
+                                    fallbackEnabled, true, startGen, runtimeTarget, callbackTarget);
+                        } else {
+                            backend.acquireFence();
+                            queryBuf.getBytes(0L, scratchQuery, 0, HostAbi.SHADER_STATE_WIRE_BYTES);
+                            outcome = commitParsedSlice(
+                                    scratchQuery, 0, HostAbi.SHADER_STATE_WIRE_BYTES,
+                                    runtimeTarget, callbackTarget, mainColorTex, mainDepthTex,
+                                    depthSnapshotFbo, fallbackEnabled, true, startGen, deferUniformPush);
+                        }
                     }
-                    long got = backend.query(qk, 0L, queryBuf.address(), HostAbi.SHADER_STATE_WIRE_BYTES);
-                    if (got <= 0L) {
-                        outcome = commitDisabled(
-                                fallbackEnabled, true, startGen, runtimeTarget, callbackTarget);
-                    } else if (got != HostAbi.SHADER_STATE_WIRE_BYTES) {
-                        badLength = got;
-                        outcome = commitDisabled(
-                                fallbackEnabled, true, startGen, runtimeTarget, callbackTarget);
-                    } else {
-                        backend.acquireFence();
-                        queryBuf.getBytes(0L, scratchQuery, 0, HostAbi.SHADER_STATE_WIRE_BYTES);
-                        outcome = commitParsedSlice(
-                                scratchQuery, 0, HostAbi.SHADER_STATE_WIRE_BYTES,
-                                runtimeTarget, callbackTarget, mainColorTex, mainDepthTex,
-                                depthSnapshotFbo, fallbackEnabled, true, startGen);
-                    }
+                } finally {
+                    needDrain = dispatchPending;
                 }
-            } finally {
-                needDrain = dispatchPending;
             }
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                needDrain = false;
+                throw (VirtualMachineError) t;
+            }
+            queryFailure = t;
+        } finally {
+            if (queryFailure != null) {
+                drainPendingAfterUnlock(needDrain, queryFailure);
+            }
+        }
+        if (queryFailure != null) {
+            rethrowUnchecked(queryFailure);
         }
         if (badLength > 0L) {
             logWarn(diag, "SHADER_STATE_BAD_LENGTH",
@@ -1397,7 +1456,7 @@ public final class NativeShaderBridge {
             return finishOutcome(outcome, needDrain);
         }
         if (needDrain) {
-            drainDispatches();
+            drainDispatches(null);
         }
         if (runtimeTarget != null) {
             long startGen;
@@ -1408,14 +1467,14 @@ public final class NativeShaderBridge {
             byte[] raw = runtimeTarget.queryBytes(qk, 0L);
             return applyRawBytes(raw, raw != null ? raw.length : 0,
                     runtimeTarget, callbackTarget, mainColorTex, mainDepthTex, depthSnapshotFbo,
-                    fallbackEnabled, true, startGen);
+                    fallbackEnabled, true, startGen, deferUniformPush);
         }
         return finishOutcome(
                 commitDisabled(fallbackEnabled, false, 0L, runtimeTarget, callbackTarget),
                 false);
     }
 
-    private boolean applyRawBytes(
+    private int applyRawBytes(
             byte[] raw,
             int length,
             HostCoreRuntime runtimeTarget,
@@ -1425,7 +1484,8 @@ public final class NativeShaderBridge {
             int depthSnapshotFbo,
             boolean fallbackEnabled,
             boolean checkStartGen,
-            long startGen) {
+            long startGen,
+            boolean deferUniformPush) {
         if (raw == null || length <= 0) {
             return finishOutcome(
                     commitDisabled(fallbackEnabled, checkStartGen, startGen, runtimeTarget, callbackTarget),
@@ -1439,22 +1499,30 @@ public final class NativeShaderBridge {
                     commitDisabled(fallbackEnabled, checkStartGen, startGen, runtimeTarget, callbackTarget),
                     false);
         }
-        int outcome = commitParsedSlice(
+        StateDispatch outcome = commitParsedSlice(
                 raw, 0, length, runtimeTarget, callbackTarget, mainColorTex, mainDepthTex,
-                depthSnapshotFbo, fallbackEnabled, checkStartGen, startGen);
+                depthSnapshotFbo, fallbackEnabled, checkStartGen, startGen, deferUniformPush);
         return finishOutcome(outcome, false);
     }
 
-    private boolean finishOutcome(int outcome, boolean forceDrainCheck) {
-        if (outcome != DISPATCH_NONE) {
-            drainAfterCommit();
+    private int finishOutcome(StateDispatch outcome, boolean forceDrainCheck) {
+        boolean applied = outcome != OUTCOME_NONE && outcome != OUTCOME_LIGHTING;
+        StateDispatch callerPushNode = (applied && outcome != OUTCOME_APPLIED) ? outcome : null;
+        boolean drainedCallerPush = false;
+        if (outcome != OUTCOME_NONE) {
+            drainedCallerPush = drainAfterCommit(callerPushNode);
         } else if (forceDrainCheck || dispatchPending) {
-            drainDispatches();
+            drainDispatches(null);
         }
-        return (outcome & DISPATCH_APPLIED) != 0;
+        if (!applied) {
+            return SYNC_NONE;
+        }
+        return (callerPushNode != null && !drainedCallerPush)
+                ? SYNC_APPLIED_PUSH_DEFERRED
+                : SYNC_APPLIED;
     }
 
-    private void drainAfterCommit() {
+    private boolean drainAfterCommit(StateDispatch callerPushNode) {
         Runnable hook = this.beforeDrainDispatchesForTest;
         if (hook != null
                 && !Thread.holdsLock(queryLock)
@@ -1462,7 +1530,22 @@ public final class NativeShaderBridge {
                 && !Thread.holdsLock(stateLock)) {
             hook.run();
         }
-        drainDispatches();
+        return drainDispatches(callerPushNode);
+    }
+
+    private void drainPendingAfterUnlock(boolean needDrain, Throwable primary) {
+        if (!needDrain) {
+            return;
+        }
+        if (primary == null) {
+            drainDispatches(null);
+            return;
+        }
+        try {
+            drainDispatches(null);
+        } catch (Throwable secondary) {
+            addSuppressedSafely(primary, secondary);
+        }
     }
 
     private void enqueueDispatchLocked(StateDispatch node) {
@@ -1476,25 +1559,26 @@ public final class NativeShaderBridge {
         dispatchPending = true;
     }
 
-    private int enqueueLightingLocked(LightingDispatch lighting) {
+    private StateDispatch enqueueLightingLocked(LightingDispatch lighting) {
         if (lighting == null) {
-            return DISPATCH_NONE;
+            return OUTCOME_NONE;
         }
         enqueueDispatchLocked(StateDispatch.lightingOnly(lighting));
-        return DISPATCH_LIGHTING;
+        return OUTCOME_LIGHTING;
     }
 
-    private void drainDispatches() {
+    private boolean drainDispatches(StateDispatch callerPushNode) {
         if (Thread.holdsLock(queryLock) || Thread.holdsLock(uniformLock) || Thread.holdsLock(stateLock)) {
-            return;
+            return false;
         }
         synchronized (stateLock) {
             if (dispatchDraining || dispatchHead == null) {
-                return;
+                return false;
             }
             dispatchDraining = true;
         }
         boolean finishedNormally = false;
+        boolean drainedCallerPush = false;
         try {
             while (true) {
                 StateDispatch next;
@@ -1504,7 +1588,7 @@ public final class NativeShaderBridge {
                         dispatchPending = false;
                         dispatchDraining = false;
                         finishedNormally = true;
-                        return;
+                        return drainedCallerPush;
                     }
                     dispatchHead = next.next;
                     if (dispatchHead == null) {
@@ -1512,11 +1596,43 @@ public final class NativeShaderBridge {
                     }
                     next.next = null;
                 }
+                boolean isCallerPush = callerPushNode != null && next == callerPushNode;
+                Throwable failure = null;
                 if (next.hasStateApply) {
-                    next.apply();
+                    try {
+                        next.apply();
+                    } catch (Throwable t) {
+                        if (t instanceof VirtualMachineError) {
+                            throw (VirtualMachineError) t;
+                        }
+                        failure = t;
+                    }
+                }
+                if (isCallerPush) {
+                    drainedCallerPush = true;
+                } else if (failure == null && next.pushUniformsAfterApply && next.runtime != null) {
+                    try {
+                        pushUniforms(next.runtime);
+                    } catch (Throwable t) {
+                        if (t instanceof VirtualMachineError) {
+                            throw (VirtualMachineError) t;
+                        }
+                        failure = t;
+                    }
                 }
                 if (next.lighting != null) {
-                    next.lighting.notifyListener();
+                    if (failure != null) {
+                        try {
+                            next.lighting.notifyListener();
+                        } catch (Throwable secondary) {
+                            addSuppressedSafely(failure, secondary);
+                        }
+                    } else {
+                        next.lighting.notifyListener();
+                    }
+                }
+                if (failure != null) {
+                    rethrowUnchecked(failure);
                 }
             }
         } finally {
@@ -1529,7 +1645,7 @@ public final class NativeShaderBridge {
         }
     }
 
-    private int commitParsedSlice(
+    private StateDispatch commitParsedSlice(
             byte[] raw,
             int offset,
             int length,
@@ -1540,7 +1656,8 @@ public final class NativeShaderBridge {
             int depthSnapshotFbo,
             boolean fallbackEnabled,
             boolean checkStartGen,
-            long startGen) {
+            long startGen,
+            boolean deferUniformPush) {
         // Steady-state fast path acquires only the leaf stateLock (no uniformLock contention).
         synchronized (stateLock) {
             boolean raced = checkStartGen && stateGeneration != startGen;
@@ -1563,7 +1680,7 @@ public final class NativeShaderBridge {
                             && hasAppliedState && appliedPipelineActive && appliedState.enabled
                             && appliedState.sameAs(parsedState)
                             && appliedDepthSnapshotFbo == resolvedDepthSnapshotFbo) {
-                        return DISPATCH_NONE;
+                        return OUTCOME_NONE;
                     }
                 }
             }
@@ -1584,7 +1701,7 @@ public final class NativeShaderBridge {
                     invalidateUniformCacheLocked();
                     stateApplyCount++;
                     enqueueDispatchLocked(StateDispatch.disable(runtimeTarget, callbackTarget, lighting));
-                    return lighting != null ? (DISPATCH_APPLIED | DISPATCH_LIGHTING) : DISPATCH_APPLIED;
+                    return OUTCOME_APPLIED;
                 }
                 int rawFlags = parsedState.flags & 0xFF;
                 boolean nextSuppressClouds = (rawFlags & FLAG_SUPPRESS_CLOUDS) != 0;
@@ -1602,14 +1719,14 @@ public final class NativeShaderBridge {
                     invalidateUniformCacheLocked();
                     stateApplyCount++;
                     enqueueDispatchLocked(StateDispatch.disable(runtimeTarget, callbackTarget, lighting));
-                    return lighting != null ? (DISPATCH_APPLIED | DISPATCH_LIGHTING) : DISPATCH_APPLIED;
+                    return OUTCOME_APPLIED;
                 }
                 int resolvedDepthSnapshotFbo = wantDepthSnapshot ? Math.max(0, depthSnapshotFbo) : 0;
                 if (!forceStateReapply && !raced
                         && hasAppliedState && appliedPipelineActive && appliedState.enabled
                         && appliedState.sameAs(parsedState)
                         && appliedDepthSnapshotFbo == resolvedDepthSnapshotFbo) {
-                    return DISPATCH_NONE;
+                    return OUTCOME_NONE;
                 }
                 int prevLighting = effectiveLightingMaskLocked();
                 boolean wasPipeline = (hasAppliedState && appliedPipelineActive) || fallbackEnabled;
@@ -1639,7 +1756,8 @@ public final class NativeShaderBridge {
                 forceStateReapply = raced;
                 stateApplyCount++;
                 LightingDispatch lighting = lightingDispatchLocked(prevLighting, rawFlags & FLAG_LIGHTING_MASK);
-                enqueueDispatchLocked(new StateDispatch(
+                boolean pushAfterApply = deferUniformPush && runtimeTarget != null;
+                StateDispatch node = new StateDispatch(
                         true,
                         true,
                         filterStagePrograms(appliedState, wantShadow, wantGbuffers),
@@ -1652,13 +1770,15 @@ public final class NativeShaderBridge {
                         callbackTarget,
                         mainColorTex,
                         mainDepthTex,
-                        lighting));
-                return lighting != null ? (DISPATCH_APPLIED | DISPATCH_LIGHTING) : DISPATCH_APPLIED;
+                        lighting,
+                        pushAfterApply);
+                enqueueDispatchLocked(node);
+                return pushAfterApply ? node : OUTCOME_APPLIED;
             }
         }
     }
 
-    private int commitDisabled(
+    private StateDispatch commitDisabled(
             boolean fallbackEnabled,
             boolean checkStartGen,
             long startGen,
@@ -1680,7 +1800,7 @@ public final class NativeShaderBridge {
                 invalidateUniformCacheLocked();
                 stateApplyCount++;
                 enqueueDispatchLocked(StateDispatch.disable(runtimeTarget, callbackTarget, lighting));
-                return lighting != null ? (DISPATCH_APPLIED | DISPATCH_LIGHTING) : DISPATCH_APPLIED;
+                return OUTCOME_APPLIED;
             }
         }
     }
@@ -2353,6 +2473,25 @@ public final class NativeShaderBridge {
             return 10 + (c - 'A');
         }
         return -1;
+    }
+
+    private static void addSuppressedSafely(Throwable primary, Throwable secondary) {
+        if (secondary instanceof VirtualMachineError) {
+            throw (VirtualMachineError) secondary;
+        }
+        if (secondary != null && secondary != primary) {
+            primary.addSuppressed(secondary);
+        }
+    }
+
+    private static void rethrowUnchecked(Throwable t) {
+        if (t instanceof RuntimeException) {
+            throw (RuntimeException) t;
+        }
+        if (t instanceof Error) {
+            throw (Error) t;
+        }
+        throw new RuntimeException(t);
     }
 
     private static void logWarn(HostDiagRing diag, String code, String message) {

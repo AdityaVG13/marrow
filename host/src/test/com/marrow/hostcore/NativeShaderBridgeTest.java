@@ -45,7 +45,10 @@ public final class NativeShaderBridgeTest {
         testLightingFlagsListenerInvokedOutsideLocks();
         testReentrantUniformSinkBackendSyncDoesNotDeadlock();
         testCommitOrderedSingleDrainerPreventsStaleOverwrite();
-        System.out.println("[NativeShaderBridgeTest] PASS (" + checks + " checks)");
+        testDeferredRuntimeApplyPreservesFullyResolvedStages();
+        testFailedApplyStillDeliversLightingNotification();
+        testBackendExceptionDrainsDeferredNotifications();
+        testReentrantSyncFrameQueuesUniformUploadAfterApply();        System.out.println("[NativeShaderBridgeTest] PASS (" + checks + " checks)");
     }
 
     private static void testSunPathRotationAndShadowMapResolution() {
@@ -1313,6 +1316,643 @@ public final class NativeShaderBridgeTest {
                 "single drainer delivered lighting events [true:false, false:true]");
     }
 
+    private static void testDeferredRuntimeApplyPreservesFullyResolvedStages() throws Exception {
+        Path tmp1 = Files.createTempDirectory("marrow-nsb-resolved-1");
+        Path tmp2 = Files.createTempDirectory("marrow-nsb-resolved-2");
+        HostCoreRuntime rt = null;
+        HostCoreRuntime rtDirect = null;
+        try {
+            // (a) Deferred drain after onShaderFrameBegin restores syncingNativeShaderState=false
+            //     must keep stageProgramsFullyResolved=true so absent child stages stay disabled.
+            final MockBackend backend = new MockBackend();
+            rt = new HostCoreRuntime(backend, tmp1, HostAbi.MC_1_21_1, true, false, false);
+            rt.setGbufferGlCallbacksForTest(new NoopGl());
+            rt.init(0x1234L);
+            final NativeShaderBridge nsb = rt.nativeShaderBridge();
+
+            int[] progs = new int[NativeShaderBridge.SHADER_STATE_STAGE_COUNT];
+            progs[ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN] = 104;
+            progs[ShaderGbufferBridge.STAGE_GBUFFERS_WATER] = 0;
+            final byte[] compOnlyOld = new byte[NativeShaderBridge.SHADER_STATE_BYTES];
+            final byte[] terrainOnly = new byte[NativeShaderBridge.SHADER_STATE_BYTES];
+            ShaderState.encode(true, NativeShaderBridge.FLAG_OLD_LIGHTING_DISABLED,
+                    1024, 0, 0, 0, null, compOnlyOld, 0);
+            ShaderState.encode(true,
+                    NativeShaderBridge.FLAG_GBUFFERS | NativeShaderBridge.FLAG_OLD_LIGHTING_DISABLED,
+                    1024, 12, 0, 0, progs, terrainOnly, 0);
+
+            final CountDownLatch inListener = new CountDownLatch(1);
+            final CountDownLatch releaseListener = new CountDownLatch(1);
+            final AtomicBoolean pausedOnce = new AtomicBoolean(true);
+            final AtomicBoolean releasedInTime = new AtomicBoolean(false);
+            final AtomicBoolean threadASynced = new AtomicBoolean(true);
+            final AtomicReference<Throwable> threadAErr = new AtomicReference<Throwable>();
+            nsb.setLightingFlagsListener(new LightingFlagsListener() {
+                @Override
+                public void onLightingFlagsChanged(boolean oldLit, boolean sepAo) {
+                    if (pausedOnce.compareAndSet(true, false)) {
+                        inListener.countDown();
+                        try {
+                            releasedInTime.set(releaseListener.await(5L, TimeUnit.SECONDS));
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            threadAErr.compareAndSet(null, e);
+                        }
+                    }
+                }
+            });
+
+            final HostCoreRuntime fRt = rt;
+            Thread drainer = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        threadASynced.set(nsb.syncShaderState(compOnlyOld, fRt));
+                    } catch (Throwable t) {
+                        threadAErr.compareAndSet(null, t);
+                    }
+                }
+            }, "nsb-deferred-resolved");
+            drainer.setDaemon(true);
+            drainer.start();
+            check(inListener.await(5L, TimeUnit.SECONDS), "drainer entered lighting listener");
+
+            // Frame sync commits terrainOnly while drainer holds dispatchDraining, then returns
+            // and restores HostCoreRuntime's internal syncingNativeShaderState flag to false.
+            backend.shaderStateResponse = terrainOnly;
+            long frameAddr = rt.hostFrame().address();
+            rt.onFrameBegin(null);
+            rt.onShaderFrameBegin(frameAddr);
+            check(!rt.gbufferBridge().isEnabled(), "runtime apply remained deferred while listener ran");
+            eq(1L, nsb.stateApplyCount(), "deferred native table committed once");
+
+            releaseListener.countDown();
+            drainer.join(10_000L);
+            check(!drainer.isAlive(), "drainer finished");
+            if (threadAErr.get() != null) {
+                throw new AssertionError("drainer thread failed", threadAErr.get());
+            }
+            check(releasedInTime.get(), "listener release latch signaled");
+            check(!threadASynced.get(), "composite-only sync did not activate pipeline");
+            check(rt.gbufferBridge().isEnabled(), "deferred runtime apply enabled bridge");
+            check(rt.gbufferBridge().isStageProgramsFullyResolved(),
+                    "deferred runtime apply preserved stageProgramsFullyResolved=true");
+            eq(104, rt.gbufferBridge().getResolvedProgramId(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN),
+                    "deferred terrain program bound");
+            eq(0, rt.gbufferBridge().getResolvedProgramId(ShaderGbufferBridge.STAGE_GBUFFERS_WATER),
+                    "deferred absent water stage stayed 0 instead of inheriting terrain");
+            eq(ShaderGbufferBridge.STAGE_NONE,
+                    rt.gbufferBridge().resolveStageId(ShaderGbufferBridge.STAGE_GBUFFERS_WATER),
+                    "deferred absent water stage resolved to STAGE_NONE");
+
+            // Identical follow-up poll deduplicates and preserves fully resolved state.
+            rt.onFrameBegin(null);
+            rt.onShaderFrameBegin(frameAddr);
+            eq(1L, nsb.stateApplyCount(), "steady poll deduplicated after deferred apply");
+            check(rt.gbufferBridge().isStageProgramsFullyResolved(), "steady poll kept fullyResolved=true");
+            eq(0, rt.gbufferBridge().getResolvedProgramId(ShaderGbufferBridge.STAGE_GBUFFERS_WATER),
+                    "steady poll kept absent water stage at 0");
+            if (rt.gbufferBridge().isInFrame()) {
+                rt.onShaderFrameEnd();
+            }
+
+            // Manual 9-arg setGbufferShaderPrograms remains sparse (fallback enabled).
+            rt.setGbufferShaderPrograms(true, progs, 12, 0, 1024, 0, 0, 0, 0);
+            check(!rt.gbufferBridge().isStageProgramsFullyResolved(),
+                    "manual 9-arg setter remains sparse");
+            eq(104, rt.gbufferBridge().getResolvedProgramId(ShaderGbufferBridge.STAGE_GBUFFERS_WATER),
+                    "manual 9-arg setter still inherits terrain for water");
+
+            // (b) Direct syncFrame(runtime) also passes fullyResolved=true for native wire tables.
+            MockBackend backend2 = new MockBackend();
+            backend2.shaderStateResponse = terrainOnly;
+            rtDirect = new HostCoreRuntime(backend2, tmp2, HostAbi.MC_1_21_1, true, false, false);
+            rtDirect.setGbufferGlCallbacksForTest(new NoopGl());
+            NativeShaderBridge nsb2 = new NativeShaderBridge();
+            check(nsb2.syncFrame(rtDirect), "direct syncFrame applied native table");
+            check(rtDirect.gbufferBridge().isStageProgramsFullyResolved(),
+                    "direct syncFrame sets stageProgramsFullyResolved=true");
+            eq(0, rtDirect.gbufferBridge().getResolvedProgramId(ShaderGbufferBridge.STAGE_GBUFFERS_WATER),
+                    "direct syncFrame kept absent water stage disabled");
+        } finally {
+            if (rt != null) {
+                rt.shutdown();
+            }
+            if (rtDirect != null) {
+                rtDirect.shutdown();
+            }
+            deleteRecursively(tmp1);
+            deleteRecursively(tmp2);
+        }
+    }
+
+    private static void testFailedApplyStillDeliversLightingNotification() {
+        int[] progs = new int[NativeShaderBridge.SHADER_STATE_STAGE_COUNT];
+        progs[ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN] = 202;
+        byte[] pktAo = new byte[NativeShaderBridge.SHADER_STATE_BYTES];
+        byte[] pktOld = new byte[NativeShaderBridge.SHADER_STATE_BYTES];
+        ShaderState.encode(true, NativeShaderBridge.FLAG_GBUFFERS | NativeShaderBridge.FLAG_SEPARATE_AO,
+                1024, 10, 0, 0, progs, pktAo, 0);
+        ShaderState.encode(true, NativeShaderBridge.FLAG_GBUFFERS | NativeShaderBridge.FLAG_OLD_LIGHTING_DISABLED,
+                1024, 10, 0, 0, progs, pktOld, 0);
+
+        final NativeShaderBridge nsb = new NativeShaderBridge();
+        final List<String> events = new ArrayList<String>();
+        final AtomicReference<RuntimeException> listenerFailure = new AtomicReference<RuntimeException>();
+        nsb.setLightingFlagsListener(new LightingFlagsListener() {
+            @Override
+            public void onLightingFlagsChanged(boolean oldLit, boolean sepAo) {
+                events.add(oldLit + ":" + sepAo);
+                RuntimeException err = listenerFailure.getAndSet(null);
+                if (err != null) {
+                    throw err;
+                }
+            }
+        });
+
+        final AtomicBoolean targetEnabled = new AtomicBoolean(false);
+        final AtomicReference<RuntimeException> applyRuntimeErr = new AtomicReference<RuntimeException>();
+        final AtomicReference<AssertionError> applyAssertErr = new AtomicReference<AssertionError>();
+        final StateTarget target = new StateTarget() {
+            @Override
+            public void apply(boolean en, int[] sp, int gf, int sf, int sr, int mc, int md, int d1) {
+                targetEnabled.set(en);
+                RuntimeException re = applyRuntimeErr.getAndSet(null);
+                if (re != null) {
+                    throw re;
+                }
+                AssertionError ae = applyAssertErr.getAndSet(null);
+                if (ae != null) {
+                    throw ae;
+                }
+            }
+        };
+
+        // (a) Disable throws IllegalStateException: listener still receives (false, false).
+        check(nsb.syncShaderState(pktAo, target, 1, 2), "enable separate AO");
+        check(nsb.isSeparateAoEnabled() && !nsb.isOldLightingDisabled(), "getters show separate AO");
+        check(events.equals(Arrays.asList("false:true")), "initial lighting notification recorded");
+
+        IllegalStateException disableEx = new IllegalStateException("disable-boom");
+        applyRuntimeErr.set(disableEx);
+        Throwable caught = null;
+        try {
+            nsb.syncShaderState((byte[]) null, target, 1, 2);
+        } catch (Throwable t) {
+            caught = t;
+        }
+        check(caught == disableEx, "disable IllegalStateException propagated unchanged");
+        check(!targetEnabled.get(), "target disabled before throwing");
+        check(!nsb.isSeparateAoEnabled() && !nsb.isOldLightingDisabled(), "getters cleared after failed disable");
+        check(events.equals(Arrays.asList("false:true", "false:false")),
+                "lighting clear (false, false) delivered despite IllegalStateException in disable");
+        check(!nsb.syncShaderState((byte[]) null, target, 1, 2), "duplicate Off deduplicated");
+        eq(2, events.size(), "duplicate Off did not emit extra lighting event");
+
+        // (b) Disable throws AssertionError: listener still receives (false, false).
+        check(nsb.syncShaderState(pktAo, target, 1, 2), "re-enable separate AO");
+        AssertionError disableErr = new AssertionError("disable-assert");
+        applyAssertErr.set(disableErr);
+        caught = null;
+        try {
+            nsb.syncShaderState((byte[]) null, target, 1, 2);
+        } catch (Throwable t) {
+            caught = t;
+        }
+        check(caught == disableErr, "disable AssertionError propagated unchanged");
+        check(events.equals(Arrays.asList("false:true", "false:false", "false:true", "false:false")),
+                "lighting clear delivered despite AssertionError in disable");
+
+        // (c) Both apply() and listener throw: primary failure is preserved and secondary suppressed.
+        check(nsb.syncShaderState(pktAo, target, 1, 2), "re-enable before double failure");
+        IllegalStateException primary = new IllegalStateException("primary-disable");
+        IllegalArgumentException secondary = new IllegalArgumentException("secondary-listener");
+        applyRuntimeErr.set(primary);
+        listenerFailure.set(secondary);
+        caught = null;
+        try {
+            nsb.syncShaderState((byte[]) null, target, 1, 2);
+        } catch (Throwable t) {
+            caught = t;
+        }
+        check(caught == primary, "primary disable failure preserved");
+        eq(1, primary.getSuppressed().length, "one suppressed secondary listener failure");
+        check(primary.getSuppressed()[0] == secondary, "secondary listener failure attached");
+        check(events.equals(Arrays.asList(
+                "false:true", "false:false", "false:true", "false:false", "false:true", "false:false")),
+                "listener invoked even when both callbacks throw");
+
+        // (d) Enable apply() throws while queuing a follow-up node: current lighting fires once and
+        //     the queued follow-up node still drains on the next sync.
+        final List<String> order = new ArrayList<String>();
+        final NativeShaderBridge nsb2 = new NativeShaderBridge();
+        nsb2.setLightingFlagsListener(new LightingFlagsListener() {
+            @Override
+            public void onLightingFlagsChanged(boolean oldLit, boolean sepAo) {
+                order.add("light:" + oldLit + ":" + sepAo);
+            }
+        });
+        final AtomicBoolean failEnable = new AtomicBoolean(true);
+        final StateTarget[] holder = new StateTarget[1];
+        final byte[] fPktAo = pktAo;
+        holder[0] = new StateTarget() {
+            @Override
+            public void apply(boolean en, int[] sp, int gf, int sf, int sr, int mc, int md, int d1) {
+                order.add("apply:" + en);
+                if (failEnable.compareAndSet(true, false)) {
+                    check(nsb2.syncShaderState(fPktAo, holder[0], 1, 2), "queue follow-up pktAo");
+                    throw new IllegalStateException("enable-boom");
+                }
+            }
+        };
+        IllegalStateException enableCaught = null;
+        try {
+            nsb2.syncShaderState(pktOld, holder[0], 1, 2);
+        } catch (IllegalStateException e) {
+            enableCaught = e;
+        }
+        check(enableCaught != null && "enable-boom".equals(enableCaught.getMessage()),
+                "enable failure propagated");
+        check(order.equals(Arrays.asList("apply:true", "light:true:false")),
+                "current node lighting delivered immediately after failed enable");
+        check(!nsb2.syncShaderState(pktAo, holder[0], 1, 2), "steady pktAo drains queued follow-up");
+        check(order.equals(Arrays.asList("apply:true", "light:true:false", "apply:true", "light:false:true")),
+                "queued follow-up drained once without duplicating prior lighting notification");
+    }
+
+    private static void testBackendExceptionDrainsDeferredNotifications() throws Exception {
+        int[] progs = new int[NativeShaderBridge.SHADER_STATE_STAGE_COUNT];
+        progs[ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN] = 303;
+        final byte[] pktAo = new byte[NativeShaderBridge.SHADER_STATE_BYTES];
+        ShaderState.encode(true, NativeShaderBridge.FLAG_GBUFFERS | NativeShaderBridge.FLAG_SEPARATE_AO,
+                1024, 10, 0, 0, progs, pktAo, 0);
+
+        final StateTarget noop = new StateTarget() {
+            @Override
+            public void apply(boolean en, int[] sp, int gf, int sf, int sr, int mc, int md, int d1) {
+            }
+        };
+
+        // (a) backend.query() invalidates cache and throws: deferred clear drains immediately after unlock.
+        final NativeShaderBridge nsbQ = new NativeShaderBridge();
+        final MockBackend backendQ = new MockBackend();
+        backendQ.shaderStateResponse = pktAo;
+        final List<String> eventsQ = new ArrayList<String>();
+        final AtomicReference<RuntimeException> listenerErrQ = new AtomicReference<RuntimeException>();
+        final AtomicBoolean probeLocksQ = new AtomicBoolean(false);
+        final AtomicReference<Throwable> probeErrQ = new AtomicReference<Throwable>();
+        nsbQ.setLightingFlagsListener(new LightingFlagsListener() {
+            @Override
+            public void onLightingFlagsChanged(boolean oldLit, boolean sepAo) {
+                eventsQ.add(oldLit + ":" + sepAo);
+                if (probeLocksQ.compareAndSet(true, false)) {
+                    Thread probe = new Thread(new Runnable() {
+                        @Override
+                        public void run() {
+                            try {
+                                nsbQ.isSeparateAoEnabled();
+                                nsbQ.invalidateUniformCache();
+                                nsbQ.syncShaderState(backendQ, noop, 1, 2);
+                            } catch (Throwable t) {
+                                probeErrQ.compareAndSet(null, t);
+                            }
+                        }
+                    }, "nsb-exc-drain-probe");
+                    probe.setDaemon(true);
+                    probe.start();
+                    try {
+                        probe.join(5_000L);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        probeErrQ.compareAndSet(null, e);
+                    }
+                    if (probe.isAlive()) {
+                        probeErrQ.compareAndSet(null, new AssertionError("lock still held during exception drain"));
+                    }
+                }
+                RuntimeException err = listenerErrQ.getAndSet(null);
+                if (err != null) {
+                    throw err;
+                }
+            }
+        });
+        check(nsbQ.syncShaderState(backendQ, noop, 1, 2), "initial query enabled separate AO");
+        check(eventsQ.equals(Arrays.asList("false:true")), "initial query lighting event");
+
+        final IllegalStateException queryEx = new IllegalStateException("query-boom");
+        final AtomicBoolean deferredInsideQuery = new AtomicBoolean(false);
+        backendQ.onQuery = new Runnable() {
+            @Override
+            public void run() {
+                backendQ.onQuery = null;
+                backendQ.shaderStateResponse = null;
+                nsbQ.invalidateStateCache();
+                deferredInsideQuery.set(eventsQ.size() == 1);
+                throw queryEx;
+            }
+        };
+        probeLocksQ.set(true);
+        Throwable caught = null;
+        try {
+            nsbQ.syncShaderState(backendQ, noop, 1, 2);
+        } catch (Throwable t) {
+            caught = t;
+        }
+        check(caught == queryEx, "query exception propagated");
+        check(deferredInsideQuery.get(), "clear remained deferred while queryLock was held");
+        if (probeErrQ.get() != null) {
+            throw new AssertionError("lock probe failed during query-exception drain", probeErrQ.get());
+        }
+        check(eventsQ.equals(Arrays.asList("false:true", "false:false")),
+                "deferred clear drained immediately when backend.query threw");
+
+        // (b) backend.query() throws and the drained listener also throws: suppress secondary failure.
+        backendQ.shaderStateResponse = pktAo;
+        check(nsbQ.syncShaderState(backendQ, noop, 1, 2), "re-enable before query double failure");
+        final IllegalStateException queryPrimary = new IllegalStateException("query-primary");
+        final IllegalArgumentException querySecondary = new IllegalArgumentException("query-drain-secondary");
+        listenerErrQ.set(querySecondary);
+        backendQ.onQuery = new Runnable() {
+            @Override
+            public void run() {
+                backendQ.onQuery = null;
+                nsbQ.invalidateStateCache();
+                throw queryPrimary;
+            }
+        };
+        caught = null;
+        try {
+            nsbQ.syncShaderState(backendQ, noop, 1, 2);
+        } catch (Throwable t) {
+            caught = t;
+        }
+        check(caught == queryPrimary, "query primary exception preserved over drain failure");
+        eq(1, queryPrimary.getSuppressed().length, "one suppressed drain failure on query exception");
+        check(queryPrimary.getSuppressed()[0] == querySecondary, "drain failure attached to query exception");
+
+        // (c) backend.setConfig() via pushUniforms(bridge, backend) calls reset() and throws.
+        final NativeShaderBridge nsbU = new NativeShaderBridge();
+        final MockBackend backendU = new MockBackend();
+        final List<String> eventsU = new ArrayList<String>();
+        final AtomicReference<RuntimeException> listenerErrU = new AtomicReference<RuntimeException>();
+        nsbU.setLightingFlagsListener(new LightingFlagsListener() {
+            @Override
+            public void onLightingFlagsChanged(boolean oldLit, boolean sepAo) {
+                eventsU.add(oldLit + ":" + sepAo);
+                RuntimeException err = listenerErrU.getAndSet(null);
+                if (err != null) {
+                    throw err;
+                }
+            }
+        });
+        ShaderGbufferBridge gb = new ShaderGbufferBridge(new NoopGl());
+        gb.setStagePrograms(progs);
+        gb.setEnabled(true);
+        populateMatrices(gb.getUniforms(), 70.0f);
+        check(nsbU.syncShaderState(pktAo, noop, 1, 2), "enable separate AO before pushUniforms(bridge, backend)");
+
+        final IllegalStateException cfgEx = new IllegalStateException("setConfig-boom");
+        final AtomicBoolean deferredInsideCfg = new AtomicBoolean(false);
+        backendU.onSetConfig = new Runnable() {
+            @Override
+            public void run() {
+                backendU.onSetConfig = null;
+                nsbU.reset();
+                deferredInsideCfg.set(eventsU.size() == 1);
+                throw cfgEx;
+            }
+        };
+        caught = null;
+        try {
+            nsbU.pushUniforms(gb, backendU);
+        } catch (Throwable t) {
+            caught = t;
+        }
+        check(caught == cfgEx, "setConfig exception propagated from pushUniforms(bridge, backend)");
+        check(deferredInsideCfg.get(), "reset clear remained deferred while uniformLock was held");
+        check(eventsU.equals(Arrays.asList("false:true", "false:false")),
+                "reset clear drained immediately when setConfig threw in pushUniforms(bridge, backend)");
+
+        // (d) backend.setConfig() via pushUniforms(runtime) calls reset() and throws (with secondary failure).
+        Path tmp = Files.createTempDirectory("marrow-nsb-exc-rt");
+        HostCoreRuntime rt = null;
+        try {
+            final MockBackend backendR = new MockBackend();
+            rt = new HostCoreRuntime(backendR, tmp, HostAbi.MC_1_21_1, true, false, false);
+            rt.setGbufferGlCallbacksForTest(new NoopGl());
+            writeMat4(rt.hostFrame(), HostAbi.HF_GBUFFER_PROJ,
+                    makePerspective(70.0f, 16.0f / 9.0f, 0.05f, 512.0f));
+            writeMat4(rt.hostFrame(), HostAbi.HF_GBUFFER_MV, makeIdentity());
+
+            final NativeShaderBridge nsbR = new NativeShaderBridge();
+            final List<String> eventsR = new ArrayList<String>();
+            final AtomicReference<RuntimeException> listenerErrR = new AtomicReference<RuntimeException>();
+            nsbR.setLightingFlagsListener(new LightingFlagsListener() {
+                @Override
+                public void onLightingFlagsChanged(boolean oldLit, boolean sepAo) {
+                    eventsR.add(oldLit + ":" + sepAo);
+                    RuntimeException err = listenerErrR.getAndSet(null);
+                    if (err != null) {
+                        throw err;
+                    }
+                }
+            });
+            check(nsbR.syncShaderState(pktAo, rt), "enable runtime before pushUniforms(runtime)");
+            final AssertionError rtCfgErr = new AssertionError("setConfig-rt-assert");
+            final IllegalArgumentException rtDrainErr = new IllegalArgumentException("setConfig-rt-drain");
+            listenerErrR.set(rtDrainErr);
+            backendR.onSetConfig = new Runnable() {
+                @Override
+                public void run() {
+                    backendR.onSetConfig = null;
+                    nsbR.reset();
+                    throw rtCfgErr;
+                }
+            };
+            caught = null;
+            try {
+                nsbR.pushUniforms(rt);
+            } catch (Throwable t) {
+                caught = t;
+            }
+            check(caught == rtCfgErr, "setConfig AssertionError propagated from pushUniforms(runtime)");
+            eq(1, rtCfgErr.getSuppressed().length, "one suppressed drain failure on runtime pushUniforms");
+            check(rtCfgErr.getSuppressed()[0] == rtDrainErr, "drain failure attached to runtime pushUniforms");
+            check(eventsR.equals(Arrays.asList("false:true", "false:false")),
+                    "reset clear drained immediately when setConfig threw in pushUniforms(runtime)");
+        } finally {
+            if (rt != null) {
+                rt.shutdown();
+            }
+            deleteRecursively(tmp);
+        }
+    }
+
+    private static void testReentrantSyncFrameQueuesUniformUploadAfterApply() throws Exception {
+        Path tmp1 = Files.createTempDirectory("marrow-nsb-syncframe-1");
+        Path tmp2 = Files.createTempDirectory("marrow-nsb-syncframe-2");
+        HostCoreRuntime rt = null;
+        HostCoreRuntime rtConc = null;
+        try {
+            int[] progs = new int[NativeShaderBridge.SHADER_STATE_STAGE_COUNT];
+            progs[ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN] = 104;
+            progs[ShaderGbufferBridge.STAGE_GBUFFERS_WATER] = 0;
+            byte[] compOnlyOld = new byte[NativeShaderBridge.SHADER_STATE_BYTES];
+            final byte[] activeAo = new byte[NativeShaderBridge.SHADER_STATE_BYTES];
+            ShaderState.encode(true, NativeShaderBridge.FLAG_OLD_LIGHTING_DISABLED,
+                    1024, 0, 0, 0, null, compOnlyOld, 0);
+            ShaderState.encode(true,
+                    NativeShaderBridge.FLAG_GBUFFERS | NativeShaderBridge.FLAG_SEPARATE_AO,
+                    2048, 14, 0, 0, progs, activeAo, 0);
+
+            // (a) Re-entrant syncFrame(runtime) from a composite-only lighting listener while the
+            //     G-buffer bridge is still disabled queues its MSFU push right after the deferred apply.
+            final MockBackend backend = new MockBackend();
+            rt = new HostCoreRuntime(backend, tmp1, HostAbi.MC_1_21_1, true, false, false);
+            rt.setGbufferGlCallbacksForTest(new NoopGl());
+            float[] proj = makePerspective(70.0f, 16.0f / 9.0f, 0.05f, 512.0f);
+            float[] mv = makeIdentity();
+            writeMat4(rt.hostFrame(), HostAbi.HF_GBUFFER_PROJ, proj);
+            writeMat4(rt.hostFrame(), HostAbi.HF_GBUFFER_MV, mv);
+
+            final NativeShaderBridge nsb = new NativeShaderBridge();
+            nsb.setRequirePopulatedProjection(true);
+            final List<String> trace = new ArrayList<String>();
+            final AtomicBoolean entered = new AtomicBoolean(true);
+            final AtomicBoolean nestedResult = new AtomicBoolean(false);
+            final AtomicBoolean enabledAfterNested = new AtomicBoolean(true);
+            final AtomicInteger pushesAfterNested = new AtomicInteger(-1);
+            final HostCoreRuntime fRt = rt;
+            backend.onSetConfig = new Runnable() {
+                @Override
+                public void run() {
+                    trace.add("setConfig:enabled=" + fRt.gbufferBridge().isEnabled());
+                }
+            };
+            nsb.setLightingFlagsListener(new LightingFlagsListener() {
+                @Override
+                public void onLightingFlagsChanged(boolean oldLit, boolean sepAo) {
+                    trace.add("light:" + oldLit + ":" + sepAo);
+                    if (entered.compareAndSet(true, false)) {
+                        backend.shaderStateResponse = activeAo;
+                        nestedResult.set(nsb.syncFrame(fRt));
+                        enabledAfterNested.set(fRt.gbufferBridge().isEnabled());
+                        pushesAfterNested.set((int) nsb.uniformPushCount());
+                    }
+                }
+            });
+
+            check(!rt.gbufferBridge().isEnabled(), "bridge initially disabled");
+            check(!nsb.syncShaderState(compOnlyOld, rt), "composite-only outer sync does not activate pipeline");
+            check(nestedResult.get(), "nested syncFrame returned true");
+            check(!enabledAfterNested.get(), "enable stayed queued until outer drainer resumed");
+            eq(0, pushesAfterNested.get(), "uniform push waited for deferred enable instead of skipping early");
+            check(rt.gbufferBridge().isEnabled(), "outer drainer enabled runtime bridge");
+            eq(1L, nsb.stateApplyCount(), "active pack applied once");
+            eq(1L, nsb.uniformPushCount(), "first uniform upload completed after deferred apply");
+            eq(0L, nsb.uniformSkipCount(), "no skipped uniform upload");
+            eq(1, backend.setConfigCalls.get(), "backend received exactly one MSFU upload");
+            check(rt.gbufferBridge().isStageProgramsFullyResolved(), "deferred syncFrame preserved fullyResolved");
+            eq(0, rt.gbufferBridge().getResolvedProgramId(ShaderGbufferBridge.STAGE_GBUFFERS_WATER),
+                    "deferred syncFrame kept absent water stage disabled");
+            check(trace.equals(Arrays.asList("light:true:false", "setConfig:enabled=true", "light:false:true")),
+                    "deferred uniform upload ran immediately after runtime apply enabled bridge");
+            check(!nsb.syncFrame(rt), "steady syncFrame deduplicates both state and MSFU");
+            eq(1L, nsb.uniformPushCount(), "steady syncFrame did not re-upload");
+
+            // (b) Non-deferred syncFrame(runtime) keeps direct push after apply + lighting listener.
+            backend.shaderStateResponse = null;
+            check(nsb.syncFrame(rt), "disable runtime before direct syncFrame test");
+            trace.clear();
+            backend.shaderStateResponse = activeAo;
+            check(nsb.syncFrame(rt), "direct syncFrame enabled and pushed");
+            eq(2L, nsb.uniformPushCount(), "direct syncFrame uploaded once");
+            check(trace.equals(Arrays.asList("light:false:true", "setConfig:enabled=true")),
+                    "direct syncFrame kept lighting notification before direct uniform push");
+            populateMatrices(rt.gbufferBridge().getUniforms(), 90.0f);
+            check(nsb.syncFrame(rt), "steady syncFrame uploads updated projection directly");
+            eq(3L, nsb.uniformPushCount(), "updated projection uploaded");
+
+            // (c) Concurrent syncFrame(runtime) while another thread holds dispatchDraining also uploads.
+            final MockBackend backend2 = new MockBackend();
+            rtConc = new HostCoreRuntime(backend2, tmp2, HostAbi.MC_1_21_1, true, false, false);
+            rtConc.setGbufferGlCallbacksForTest(new NoopGl());
+            writeMat4(rtConc.hostFrame(), HostAbi.HF_GBUFFER_PROJ, proj);
+            writeMat4(rtConc.hostFrame(), HostAbi.HF_GBUFFER_MV, mv);
+            final NativeShaderBridge nsb2 = new NativeShaderBridge();
+            nsb2.setRequirePopulatedProjection(true);
+            final CountDownLatch inListener = new CountDownLatch(1);
+            final CountDownLatch releaseListener = new CountDownLatch(1);
+            final AtomicBoolean pausedOnce = new AtomicBoolean(true);
+            final AtomicReference<Throwable> err = new AtomicReference<Throwable>();
+            nsb2.setLightingFlagsListener(new LightingFlagsListener() {
+                @Override
+                public void onLightingFlagsChanged(boolean oldLit, boolean sepAo) {
+                    if (pausedOnce.compareAndSet(true, false)) {
+                        inListener.countDown();
+                        try {
+                            releaseListener.await(5L, TimeUnit.SECONDS);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            err.compareAndSet(null, e);
+                        }
+                    }
+                }
+            });
+            final byte[] fCompOnly = compOnlyOld;
+            final HostCoreRuntime fRt2 = rtConc;
+            Thread tDrainer = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        nsb2.syncShaderState(fCompOnly, fRt2);
+                    } catch (Throwable t) {
+                        err.compareAndSet(null, t);
+                    }
+                }
+            }, "nsb-syncframe-drainer");
+            tDrainer.setDaemon(true);
+            tDrainer.start();
+            check(inListener.await(5L, TimeUnit.SECONDS), "concurrent drainer entered listener");
+            backend2.shaderStateResponse = activeAo;
+            check(nsb2.syncFrame(rtConc), "concurrent syncFrame returned true without blocking");
+            check(!rtConc.gbufferBridge().isEnabled(), "concurrent enable still deferred while drainer paused");
+            releaseListener.countDown();
+            tDrainer.join(10_000L);
+            check(!tDrainer.isAlive(), "concurrent drainer finished");
+            if (err.get() != null) {
+                throw new AssertionError("concurrent drainer failed", err.get());
+            }
+            check(rtConc.gbufferBridge().isEnabled(), "concurrent drainer enabled bridge");
+            eq(1L, nsb2.uniformPushCount(), "concurrent drainer uploaded deferred first MSFU");
+        } finally {
+            if (rt != null) {
+                rt.shutdown();
+            }
+            if (rtConc != null) {
+                rtConc.shutdown();
+            }
+            deleteRecursively(tmp1);
+            deleteRecursively(tmp2);
+        }
+    }
+
+    private static void deleteRecursively(Path root) {
+        if (root == null) {
+            return;
+        }
+        java.io.File file = root.toFile();
+        if (!file.exists()) {
+            return;
+        }
+        java.io.File[] children = file.listFiles();
+        if (children != null) {
+            for (int i = 0; i < children.length; i++) {
+                deleteRecursively(children[i].toPath());
+            }
+        }
+        file.delete();
+    }
     private static void waitForBlocked(Thread thread, long timeoutNs, String msg) {
         long deadline = System.nanoTime() + timeoutNs;
         while (thread == null || thread.getState() != Thread.State.BLOCKED) {
@@ -1441,6 +2081,7 @@ public final class NativeShaderBridgeTest {
         final AtomicInteger setConfigCalls = new AtomicInteger();
         volatile byte[] shaderStateResponse;
         volatile Runnable onQuery;
+        volatile Runnable onSetConfig;
         volatile boolean bound = true;
 
         private synchronized HeapRegion find(long addr) {
@@ -1478,6 +2119,10 @@ public final class NativeShaderBridgeTest {
         @Override
         public int setConfig(long flags, String key, String val) {
             setConfigCalls.incrementAndGet();
+            Runnable hook = this.onSetConfig;
+            if (hook != null) {
+                hook.run();
+            }
             return 0;
         }
 
