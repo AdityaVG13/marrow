@@ -1325,6 +1325,16 @@ pub fn rt_load_world_blob_slot(
     {
         core.save_blobs.bound_from_core_cfg = true
     }
+    wsave_load_bound_slot(mut core, paths, slot, mod_id)
+}
+
+priv fn wsave_load_bound_slot(
+    mut core: RuntimeCore,
+    paths: save.WorldSaveJournalPaths,
+    slot: u32,
+    mod_id: str,
+) -> i32 needs { std.sys.Fs } {
+    let idx: u64 = slot.to_u64()
     if core.save_blobs.mod_ids[idx].len() > 0u64 && core.save_blobs.mod_ids[idx] != mod_id {
         return WORLD_LOAD_NONE
     }
@@ -1343,6 +1353,22 @@ pub fn rt_load_world_blob_slot(
         return WORLD_LOAD_BACKUP
     }
     WORLD_LOAD_NONE
+}
+
+priv fn wsave_load_discovered_slot(
+    mut core: RuntimeCore,
+    norm_target: str,
+    slot: u32,
+    mod_id: str,
+) -> i32 needs { std.sys.Fs } {
+    let idx: u64 = slot.to_u64()
+    if idx >= MAX_MOD_SLOTS.to_u64() || idx >= core.save_blobs.mod_ids.len() {
+        return WORLD_LOAD_NONE
+    }
+    let .Some(paths) = save.build_world_save_journal_paths(norm_target, mod_id) else {
+        return WORLD_LOAD_NONE
+    }
+    wsave_load_bound_slot(mut core, paths, slot, mod_id)
 }
 
 priv fn wsave_strip_mod_id(name: str) -> Option<str> {
@@ -1500,7 +1526,8 @@ priv fn wsave_list_save_dir(save_dir: str) -> Option<Vec<std.sys.DirEntry>> need
 /// remains, the transition aborts without clearing the store. Same-world reloads likewise
 /// flush dirty slots first and keep the existing store intact if flushing or directory
 /// listing fails. Same-world reloads and pre-tagged clean empty slots preserve their slot
-/// indices for mods present on disk.
+/// indices for mods present on disk. If any discovered mod fails to load from both primary
+/// and backup, the target world stays blocked until a retry loads every discovered mod.
 ///
 /// Returns the number of mod slots loaded cleanly.
 pub fn rt_load_world_blobs(mut core: RuntimeCore, world_dir: str) -> u32 needs { std.sys.Fs } {
@@ -1554,7 +1581,6 @@ pub fn rt_load_world_blobs(mut core: RuntimeCore, world_dir: str) -> u32 needs {
         }
     }
     wsave_reset_store(mut core.save_blobs, mut core.dirty_saves)
-    wsave_clear_load_blocked(mut core.save_blobs, norm_target)
     core.save_blobs.bound_world_dir = norm_target.clone()
     core.save_blobs.bound_from_core_cfg = wsave_dir_eq_normalized(core.world_dir, norm_target)
 
@@ -1587,7 +1613,7 @@ pub fn rt_load_world_blobs(mut core: RuntimeCore, world_dir: str) -> u32 needs {
     while p1 < unique_ids.len() {
         let mid: str = unique_ids[p1].clone()
         if wsave_find_hint_slot(hint_mod_ids.view_of(), mid) is .Some(slot) {
-            let rc: i32 = rt_load_world_blob_slot(mut core, norm_target, slot, mid)
+            let rc: i32 = wsave_load_discovered_slot(mut core, norm_target, slot, mid)
             if rc >= 0i32 {
                 loaded += 1u32
             }
@@ -1599,13 +1625,18 @@ pub fn rt_load_world_blobs(mut core: RuntimeCore, world_dir: str) -> u32 needs {
         let mid: str = unique_ids[p2].clone()
         if wsave_find_hint_slot(hint_mod_ids.view_of(), mid) is .None {
             if wsave_find_or_alloc_slot(core.save_blobs, mid) is .Some(slot) {
-                let rc: i32 = rt_load_world_blob_slot(mut core, norm_target, slot, mid)
+                let rc: i32 = wsave_load_discovered_slot(mut core, norm_target, slot, mid)
                 if rc >= 0i32 {
                     loaded += 1u32
                 }
             }
         }
         p2 += 1u64
+    }
+    if loaded.to_u64() == unique_ids.len() {
+        wsave_clear_load_blocked(mut core.save_blobs, norm_target)
+    } else {
+        wsave_mark_load_blocked(mut core.save_blobs, norm_target)
     }
     loaded
 }

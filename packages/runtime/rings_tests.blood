@@ -2471,3 +2471,103 @@ test "msav multiple failed switches stay blocked independently across resets unt
         assert bytes_to_str(buf[0u64..10u64]) == "a-v2-dirty"
     }
 }
+
+test "msav partial or empty reload keeps world blocked until every mod loads" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemEnv } {
+        let dir_a: str = rt_test_temp_dir("msav_part_a")
+        let dir_b: str = rt_test_temp_dir("msav_part_b")
+        let dir_m: str = rt_test_temp_dir("msav_part_m")
+        defer lt_rm_tree_quiet(dir_a)
+        defer lt_rm_tree_quiet(dir_b)
+        defer lt_rm_tree_quiet(dir_m)
+        let buf: [u8; 64] = [0u8; 64]
+
+        // Seed world A (active), world B (single mod, no backup), and world M (two mods, no backups).
+        let seed_b: RuntimeCore = RuntimeCore.new()
+        assert rt_save_blob_put(mut seed_b, 0u32, "enderio", 1u64, "b-only-safe")
+        assert rt_save_world_blobs(mut seed_b, dir_b, 10u64) == 1u32
+
+        let seed_m: RuntimeCore = RuntimeCore.new()
+        assert rt_save_blob_put(mut seed_m, 0u32, "enderio", 1u64, "m-ender")
+        assert rt_save_blob_put(mut seed_m, 1u32, "laserio", 2u64, "m-laser")
+        assert rt_save_world_blobs(mut seed_m, dir_m, 20u64) == 2u32
+
+        let .Some(bp) = save.build_world_save_journal_paths(dir_b, "enderio") else {
+            assert false
+            return
+        }
+        let .Some(mp_l) = save.build_world_save_journal_paths(dir_m, "laserio") else {
+            assert false
+            return
+        }
+        assert !rt_test_path_exists(bp.backup)
+        assert !rt_test_path_exists(mp_l.backup)
+
+        let core: RuntimeCore = RuntimeCore.new()
+        core.world_dir = dir_a.clone()
+        assert rt_save_blob_put(mut core, 0u32, "enderio", 1u64, "a-active")
+        assert rt_save_world_blobs(mut core, dir_a, 30u64) == 1u32
+        assert rt_load_world_blobs(mut core, dir_a) == 1u32
+
+        // Block world B via a directory listing failure when switching A -> B.
+        let b_save_dir: str = path_join(dir_b, save.WORLD_SAVE_REL_DIR)
+        let b_save_bak: str = path_join(dir_b, "data/marrow_bak")
+        std.sys.Fs.rename(b_save_dir, b_save_bak)?
+        std.sys.Fs.write_atomic(b_save_dir, "not-a-dir")?
+        core.world_dir = dir_b.clone()
+        assert rt_load_world_blobs(mut core, dir_b) == 0u32
+        assert rt_save_world_load_blocked(core, dir_b)
+
+        // Restore directory listing, but replace B's only .msav with empty bytes (no backup).
+        std.sys.Fs.remove(b_save_dir)?
+        std.sys.Fs.rename(b_save_bak, b_save_dir)?
+        let b_saved_file: str = path_join(dir_b, "data/enderio.saved")
+        std.sys.Fs.rename(bp.primary, b_saved_file)?
+        std.sys.Fs.write_atomic(bp.primary, "")?
+
+        // Retrying the blocked world returns 0 loaded and must stay blocked.
+        assert rt_load_world_blobs(mut core, dir_b) == 0u32
+        assert rt_save_world_load_blocked(core, dir_b)
+        assert rt_save_blob_get(core, 0u32, 1u64, mut buf) == -1i64
+        assert !rt_save_blob_put(mut core, 0u32, "enderio", 1u64, "must-not-replace")
+        assert rt_save_world_blobs(mut core, dir_b, 40u64) == 0u32
+        assert rt_load_world_blob_slot(mut core, dir_b, 0u32, "enderio") == WORLD_LOAD_NONE
+        assert wsave_read_bounded_opt(bp.primary).len() == 0u64
+
+        // Disconnecting preserves B in the blocked set until a retry succeeds.
+        assert rt_load_world_blobs(mut core, "") == 0u32
+        assert rt_save_world_load_blocked(core, dir_b)
+
+        // Restoring B's primary file unblocks writes and restores the saved blob.
+        std.sys.Fs.rename(b_saved_file, bp.primary)?
+        core.world_dir = dir_b.clone()
+        assert rt_load_world_blobs(mut core, dir_b) == 1u32
+        assert !rt_save_world_load_blocked(core, dir_b)
+        assert rt_save_blob_get(core, 0u32, 1u64, mut buf) == 11i64
+        assert bytes_to_str(buf[0u64..11u64]) == "b-only-safe"
+
+        // Multi-mod partial load: 1 of 2 mods fails (corrupt primary, no backup).
+        let m_laser_saved: str = path_join(dir_m, "data/laserio.saved")
+        std.sys.Fs.rename(mp_l.primary, m_laser_saved)?
+        std.sys.Fs.write_atomic(mp_l.primary, "corrupt-msav")?
+
+        let fresh: RuntimeCore = RuntimeCore.new()
+        fresh.world_dir = dir_m.clone()
+        assert rt_load_world_blobs(mut fresh, dir_m) == 1u32
+        assert rt_save_world_load_blocked(fresh, dir_m)
+        assert rt_save_blob_get(fresh, 0u32, 1u64, mut buf) == -1i64
+        assert !rt_save_blob_put(mut fresh, 1u32, "laserio", 2u64, "must-not-clobber")
+        assert rt_save_world_blobs(mut fresh, dir_m, 50u64) == 0u32
+        let raw_bad: Vec<u8> = wsave_read_bounded_opt(mp_l.primary)
+        assert raw_bad.len() == 12u64 && bytes_to_str(raw_bad.view_of()) == "corrupt-msav"
+
+        // Retrying after restoring a valid backup recovers the missing mod and unblocks.
+        std.sys.Fs.rename(m_laser_saved, mp_l.backup)?
+        assert rt_load_world_blobs(mut fresh, dir_m) == 2u32
+        assert !rt_save_world_load_blocked(fresh, dir_m)
+        assert rt_save_blob_get(fresh, 0u32, 1u64, mut buf) == 7i64
+        assert bytes_to_str(buf[0u64..7u64]) == "m-ender"
+        assert rt_save_blob_get(fresh, 1u32, 2u64, mut buf) == 7i64
+        assert bytes_to_str(buf[0u64..7u64]) == "m-laser"
+    }
+}

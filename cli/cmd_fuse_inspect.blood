@@ -817,6 +817,18 @@ priv fn fuse_mods_from_dir_with_opts(
     include_c_tags: bool,
     extra: FuseExtraOptions,
 ) -> FuseRunResult needs { std.sys.Fs, std.sys.Clock } {
+    fuse_mods_from_dir_with_outputs(mods_dir, sdk_root, mc_ver, allow_host_caps, include_c_tags, extra, Vec.new<str>())
+}
+
+priv fn fuse_mods_from_dir_with_outputs(
+    mods_dir: str,
+    sdk_root: str,
+    mc_ver: str,
+    allow_host_caps: bool,
+    include_c_tags: bool,
+    extra: FuseExtraOptions,
+    excluded_keys: Vec<str>,
+) -> FuseRunResult needs { std.sys.Fs, std.sys.Clock } {
     if !fs_is_dir(mods_dir) {
         return empty_fuse_run_err("mods directory not found: ${mods_dir}")
     }
@@ -911,13 +923,13 @@ priv fn fuse_mods_from_dir_with_opts(
     let ai: u64 = 0u64
     while ai < order.len() {
         let orig_idx: u64 = order[ai].to_u64()
-        match fuse_stage_ingest_mod_dir(mut stage, mut cb, mods[orig_idx].id, mod_dirs[orig_idx]) {
+        match fuse_stage_ingest_mod_dir(mut stage, mut cb, mods[orig_idx].id, mod_dirs[orig_idx], excluded_keys) {
             .Ok { .. } => (),
             .Err { error } => return empty_fuse_run_err(error),
         }
         ai += 1u64
     }
-    match fuse_stage_ingest_extra(mut stage, mut cb, mod_dirs, order.view_of(), extra, mc_ver) {
+    match fuse_stage_ingest_extra(mut stage, mut cb, mod_dirs, order.view_of(), extra, mc_ver, excluded_keys) {
         .Ok { .. } => (),
         .Err { error } => return empty_fuse_run_err(error),
     }
@@ -2945,45 +2957,63 @@ priv fn fuse_stage_ingest_auto_clot_file(
     }
 }
 
+priv fn fuse_rel_is_excluded(excluded_rels: Vec<str>, rel: str, case_insensitive: bool) -> bool {
+    if excluded_rels.len() == 0u64 {
+        return false
+    }
+    let rel_key: str = cli_canonical_path_key(rel, case_insensitive)
+    str_vec_contains(excluded_rels, rel_key)
+}
+
 priv fn fuse_stage_ingest_mod_dir(
     mut st: FuseAssetStage,
     mut cb: pack.ClotBuilder,
     mod_id: str,
     mod_dir: str,
+    excluded_keys: Vec<str>,
 ) -> Result<(), str> needs { std.sys.Fs } {
+    let ci: bool = cli_is_case_insensitive_fs()
     let adir: str = pjoin(mod_dir, "assets")
     if fs_is_dir(adir) {
+        let excluded_rels: Vec<str> = fuse_collect_excluded_rels(adir, excluded_keys, ci)
         let rels: Vec<str> = Vec.new<str>()
         collect_files_rec(adir, "", mut rels)
         let ri: u64 = 0u64
         while ri < rels.len() {
-            let full: str = pjoin(adir, rels[ri])
-            match fs_read_bytes(full) {
-                .Some(data) => {
-                    let ns_path: str = make_asset_ns_path(mod_id, rels[ri])
-                    let _ = fuse_stage_add_vfs(mut st, mut cb, ns_path, data.view_of())
-                    let pack_path: str = pjoin("assets", rels[ri])
-                    fuse_stage_datapack_file(mut st, pack_path, data.view_of())
-                },
-                .None => return .Err("cannot read asset ${full}"),
+            let rel: str = rels[ri]
+            if !fuse_rel_is_excluded(excluded_rels, rel, ci) {
+                let full: str = pjoin(adir, rel)
+                match fs_read_bytes(full) {
+                    .Some(data) => {
+                        let ns_path: str = make_asset_ns_path(mod_id, rel)
+                        let _ = fuse_stage_add_vfs(mut st, mut cb, ns_path, data.view_of())
+                        let pack_path: str = pjoin("assets", rel)
+                        fuse_stage_datapack_file(mut st, pack_path, data.view_of())
+                    },
+                    .None => return .Err("cannot read asset ${full}"),
+                }
             }
             ri += 1u64
         }
     }
     let ddir: str = pjoin(mod_dir, "data")
     if fs_is_dir(ddir) {
+        let excluded_rels: Vec<str> = fuse_collect_excluded_rels(ddir, excluded_keys, ci)
         let drels: Vec<str> = Vec.new<str>()
         collect_files_rec(ddir, "", mut drels)
         let di: u64 = 0u64
         while di < drels.len() {
-            let full: str = pjoin(ddir, drels[di])
-            match fs_read_bytes(full) {
-                .Some(data) => {
-                    let pack_path: str = pjoin("data", drels[di])
-                    let _ = fuse_stage_add_vfs(mut st, mut cb, pack_path, data.view_of())
-                    fuse_stage_datapack_file(mut st, pack_path, data.view_of())
-                },
-                .None => return .Err("cannot read data file ${full}"),
+            let rel: str = drels[di]
+            if !fuse_rel_is_excluded(excluded_rels, rel, ci) {
+                let full: str = pjoin(ddir, rel)
+                match fs_read_bytes(full) {
+                    .Some(data) => {
+                        let pack_path: str = pjoin("data", rel)
+                        let _ = fuse_stage_add_vfs(mut st, mut cb, pack_path, data.view_of())
+                        fuse_stage_datapack_file(mut st, pack_path, data.view_of())
+                    },
+                    .None => return .Err("cannot read data file ${full}"),
+                }
             }
             di += 1u64
         }
@@ -2995,58 +3025,71 @@ priv fn fuse_stage_ingest_assets_dir(
     mut st: FuseAssetStage,
     mut cb: pack.ClotBuilder,
     dir: str,
+    excluded_keys: Vec<str>,
 ) -> Result<(), str> needs { std.sys.Fs } {
+    let ci: bool = cli_is_case_insensitive_fs()
+    let top_excluded: Vec<str> = fuse_collect_excluded_rels(dir, excluded_keys, ci)
     let names: Vec<str> = fs_list_sorted_names(dir)
     let i: u64 = 0u64
     while i < names.len() {
         let nm: str = names[i]
-        let full: str = pjoin(dir, nm)
-        if !fs_is_dir(full) && fuse_ends_with_ci(nm, ".clot") {
-            match fuse_stage_ingest_clot_file(mut st, mut cb, full) {
-                .Ok { .. } => (),
-                .Err { error } => return .Err(move error),
+        if !fuse_rel_is_excluded(top_excluded, nm, ci) {
+            let full: str = pjoin(dir, nm)
+            if !fs_is_dir(full) && fuse_ends_with_ci(nm, ".clot") {
+                match fuse_stage_ingest_clot_file(mut st, mut cb, full) {
+                    .Ok { .. } => (),
+                    .Err { error } => return .Err(move error),
+                }
             }
         }
         i += 1u64
     }
     let adir: str = pjoin(dir, "assets")
     if fs_is_dir(adir) {
+        let excluded_rels: Vec<str> = fuse_collect_excluded_rels(adir, excluded_keys, ci)
         let rels: Vec<str> = Vec.new<str>()
         collect_files_rec(adir, "", mut rels)
         let ri: u64 = 0u64
         while ri < rels.len() {
-            let full: str = pjoin(adir, rels[ri])
-            match fs_read_bytes(full) {
-                .Some(data) => {
-                    let pack_path: str = pjoin("assets", rels[ri])
-                    let _ = fuse_stage_add_vfs(mut st, mut cb, pack_path, data.view_of())
-                    fuse_stage_datapack_file(mut st, pack_path, data.view_of())
-                },
-                .None => return .Err("cannot read asset ${full}"),
+            let rel: str = rels[ri]
+            if !fuse_rel_is_excluded(excluded_rels, rel, ci) {
+                let full: str = pjoin(adir, rel)
+                match fs_read_bytes(full) {
+                    .Some(data) => {
+                        let pack_path: str = pjoin("assets", rel)
+                        let _ = fuse_stage_add_vfs(mut st, mut cb, pack_path, data.view_of())
+                        fuse_stage_datapack_file(mut st, pack_path, data.view_of())
+                    },
+                    .None => return .Err("cannot read asset ${full}"),
+                }
             }
             ri += 1u64
         }
     }
     let ddir: str = pjoin(dir, "data")
     if fs_is_dir(ddir) {
+        let excluded_rels: Vec<str> = fuse_collect_excluded_rels(ddir, excluded_keys, ci)
         let drels: Vec<str> = Vec.new<str>()
         collect_files_rec(ddir, "", mut drels)
         let di: u64 = 0u64
         while di < drels.len() {
-            let full: str = pjoin(ddir, drels[di])
-            match fs_read_bytes(full) {
-                .Some(data) => {
-                    let pack_path: str = pjoin("data", drels[di])
-                    let _ = fuse_stage_add_vfs(mut st, mut cb, pack_path, data.view_of())
-                    fuse_stage_datapack_file(mut st, pack_path, data.view_of())
-                },
-                .None => return .Err("cannot read data file ${full}"),
+            let rel: str = drels[di]
+            if !fuse_rel_is_excluded(excluded_rels, rel, ci) {
+                let full: str = pjoin(ddir, rel)
+                match fs_read_bytes(full) {
+                    .Some(data) => {
+                        let pack_path: str = pjoin("data", rel)
+                        let _ = fuse_stage_add_vfs(mut st, mut cb, pack_path, data.view_of())
+                        fuse_stage_datapack_file(mut st, pack_path, data.view_of())
+                    },
+                    .None => return .Err("cannot read data file ${full}"),
+                }
             }
             di += 1u64
         }
     }
     let meta_path: str = pjoin(dir, "pack.mcmeta")
-    if fs_exists(meta_path) && !fs_is_dir(meta_path) {
+    if !fuse_rel_is_excluded(top_excluded, "pack.mcmeta", ci) && fs_exists(meta_path) && !fs_is_dir(meta_path) {
         if fs_read_bytes(meta_path) is .Some(data) {
             let _ = fuse_stage_add_vfs(mut st, mut cb, "pack.mcmeta", data.view_of())
         }
@@ -3272,6 +3315,7 @@ priv fn fuse_stage_ingest_extra(
     order: [u32],
     extra: FuseExtraOptions,
     mc_ver: str,
+    excluded_keys: Vec<str>,
 ) -> Result<(), str> needs { std.sys.Fs } {
     let i: u64 = 0u64
     while i < extra.merge_clots.len() {
@@ -3283,7 +3327,7 @@ priv fn fuse_stage_ingest_extra(
     }
     i = 0u64
     while i < extra.assets_dirs.len() {
-        match fuse_stage_ingest_assets_dir(mut st, mut cb, extra.assets_dirs[i]) {
+        match fuse_stage_ingest_assets_dir(mut st, mut cb, extra.assets_dirs[i], excluded_keys) {
             .Ok { .. } => (),
             .Err { error } => return .Err(move error),
         }
@@ -4443,13 +4487,13 @@ priv fn assemble_compiled_clot_with_outputs(
     let ai: u64 = 0u64
     while ai < resolved_n {
         let orig_idx: u64 = solved.order[ai].to_u64()
-        match fuse_stage_ingest_mod_dir(mut stage, mut cb, mods[orig_idx].id, mod_dirs[orig_idx]) {
+        match fuse_stage_ingest_mod_dir(mut stage, mut cb, mods[orig_idx].id, mod_dirs[orig_idx], excluded_keys) {
             .Ok { .. } => (),
             .Err { error } => return .Err(move error),
         }
         ai += 1u64
     }
-    match fuse_stage_ingest_extra(mut stage, mut cb, mod_dirs, solved.order.view_of(), extra, mc_ver) {
+    match fuse_stage_ingest_extra(mut stage, mut cb, mod_dirs, solved.order.view_of(), extra, mc_ver, excluded_keys) {
         .Ok { .. } => (),
         .Err { error } => return .Err(move error),
     }
@@ -5067,7 +5111,8 @@ priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
                 .Err { .. } => "",
             }
         }
-        fuse_mods_from_dir_with_opts(mods_dir, opt_sdk, mc_ver, allow_host, include_c_tags, extra)
+        let excluded_keys: Vec<str> = fuse_build_excluded_output_keys(out_clot, lock_path, dispatch_path)
+        fuse_mods_from_dir_with_outputs(mods_dir, opt_sdk, mc_ver, allow_host, include_c_tags, extra, excluded_keys)
     }
     let res: FusedPackSummary = move run.summary
     let c_tag_count: u64 = run.c_tag_count
@@ -7187,5 +7232,157 @@ test "cli_fuse_plain_hook_caps_digest_exclusions_and_mcnt_filenames" {
             },
         }
         assert r3.summary.lock_text != r1.summary.lock_text
+    }
+}
+
+test "cli_fuse_skips_previous_outputs_inside_assets_data_and_extra_dirs" {
+    provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemClock, std.sys.SystemProcess } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-fuse-self-excl-tmp")
+        fs_remove_tree_quiet(base)
+        defer fs_remove_tree_quiet(base)
+
+        let mod_dir: str = pjoin(base, "demo")
+        let assets_dir: str = pjoin(mod_dir, "assets")
+        let data_dir: str = pjoin(mod_dir, "data")
+        let extra_dir: str = pjoin(base, "extra_assets")
+        assert fs_mkdir_all(assets_dir)
+        assert fs_mkdir_all(data_dir)
+        assert fs_mkdir_all(pjoin(extra_dir, "assets"))
+        assert fs_mkdir_all(pjoin(extra_dir, "data"))
+        assert fs_write_text(
+            pjoin(mod_dir, "marrow.blood"),
+            "Mod {\n    id: \"demo\"\n    name: \"Demo\"\n    version: \"1.0.0\"\n    side: .Both\n    mc: [\"1.21.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n",
+        )
+        assert fs_write_text(pjoin(assets_dir, "note.txt"), "hello-asset")
+        assert fs_write_text(pjoin(data_dir, "info.txt"), "hello-data")
+        assert fs_write_text(pjoin(extra_dir, "assets/ext.txt"), "hello-extra")
+
+        // 1. Compiled assembly with pack/lock under assets/ and dispatch under data/.
+        let out_clot: str = pjoin(assets_dir, "pack.clot")
+        let out_lock: str = pjoin(assets_dir, "marrow.lock")
+        let out_disp: str = pjoin(data_dir, "generated_dispatch.blood")
+        let excluded: Vec<str> = fuse_build_excluded_output_keys(out_clot, out_lock, out_disp)
+        let fake_bmod: [u8; 4] = [0x4Du8, 0x5Au8, 0x90u8, 0x00u8]
+        let extra: FuseExtraOptions = FuseExtraOptions {
+            merge_clots: Vec.new<str>()
+            assets_dirs: [extra_dir.clone()]
+            upstream_dirs: Vec.new<str>()
+            auto_clots: Vec.new<str>()
+            no_export_content: false
+            no_vessel_patches: false
+        }
+
+        let r1: FuseRunResult = match assemble_compiled_clot_with_outputs(
+            mod_dir, "1.21.1", "", false, false, fake_bmod, extra, excluded,
+        ) {
+            .Ok { value } => move value,
+            .Err { error } => {
+                err_line(error)
+                assert false
+                empty_fuse_run_err("")
+            },
+        }
+        assert fs_write_bytes(out_clot, r1.summary.image.view_of())
+        assert fs_write_text(out_lock, r1.summary.lock_text)
+        assert fs_write_text(out_disp, r1.summary.dispatch_text)
+
+        let r2: FuseRunResult = match assemble_compiled_clot_with_outputs(
+            mod_dir, "1.21.1", "", false, false, fake_bmod, extra, excluded,
+        ) {
+            .Ok { value } => move value,
+            .Err { error } => {
+                err_line(error)
+                assert false
+                empty_fuse_run_err("")
+            },
+        }
+        assert r2.summary.asset_count == r1.summary.asset_count
+        assert r2.summary.clot_bytes == r1.summary.clot_bytes
+        assert r2.summary.blake3_hex == r1.summary.blake3_hex
+        assert r2.summary.lock_text == r1.summary.lock_text
+        assert std.bytes.eq(r2.summary.image.view_of(), r1.summary.image.view_of())
+
+        // Non-canonical output spellings also remain excluded on subsequent runs.
+        let excl_alt: Vec<str> = fuse_build_excluded_output_keys(
+            pjoin(mod_dir, "./assets/pack.clot"),
+            pjoin(mod_dir, "./assets/marrow.lock"),
+            pjoin(mod_dir, "./data/generated_dispatch.blood"),
+        )
+        let r2_alt: FuseRunResult = match assemble_compiled_clot_with_outputs(
+            mod_dir, "1.21.1", "", false, false, fake_bmod, extra, excl_alt,
+        ) {
+            .Ok { value } => move value,
+            .Err { error } => {
+                err_line(error)
+                assert false
+                empty_fuse_run_err("")
+            },
+        }
+        assert r2_alt.summary.asset_count == r1.summary.asset_count
+        assert std.bytes.eq(r2_alt.summary.image.view_of(), r1.summary.image.view_of())
+
+        // 2. Outputs written inside --assets-dir (top-level .clot, pack.mcmeta, data/) are also skipped.
+        let ext_out: str = pjoin(extra_dir, "out.clot")
+        let ext_lock: str = pjoin(extra_dir, "pack.mcmeta")
+        let ext_disp: str = pjoin(extra_dir, "data/dispatch.blood")
+        assert fs_write_bytes(ext_out, r1.summary.image.view_of())
+        assert fs_write_text(ext_lock, "lock-as-mcmeta")
+        assert fs_write_text(ext_disp, "dispatch-data")
+        let excl_ext: Vec<str> = fuse_build_excluded_output_keys(ext_out, ext_lock, ext_disp)
+        // Include previous assets/data outputs too so the comparison matches r1's exact source set.
+        let all_excl: Vec<str> = excluded.clone()
+        let ei: u64 = 0u64
+        while ei < excl_ext.len() {
+            all_excl.push(excl_ext[ei].clone())
+            ei += 1u64
+        }
+        let r_ext: FuseRunResult = match assemble_compiled_clot_with_outputs(
+            mod_dir, "1.21.1", "", false, false, fake_bmod, extra, all_excl,
+        ) {
+            .Ok { value } => move value,
+            .Err { error } => {
+                err_line(error)
+                assert false
+                empty_fuse_run_err("")
+            },
+        }
+        assert r_ext.summary.asset_count == r1.summary.asset_count
+        assert std.bytes.eq(r_ext.summary.image.view_of(), r1.summary.image.view_of())
+
+        // 3. Adding a new non-output file inside assets/ still enters the pack.
+        assert fs_write_text(pjoin(assets_dir, "real_extra.txt"), "new-content")
+        let r3: FuseRunResult = match assemble_compiled_clot_with_outputs(
+            mod_dir, "1.21.1", "", false, false, fake_bmod, extra, all_excl,
+        ) {
+            .Ok { value } => move value,
+            .Err { error } => {
+                err_line(error)
+                assert false
+                empty_fuse_run_err("")
+            },
+        }
+        assert r3.summary.asset_count == r1.summary.asset_count + 1u64
+        assert r3.summary.blake3_hex != r1.summary.blake3_hex
+
+        // 4. Plain cmd_fuse writing directly into <mod>/assets/ stays identical across repeated runs.
+        let p_mod: str = pjoin(base, "plain_mod")
+        assert fs_mkdir_all(pjoin(p_mod, "assets"))
+        assert fs_write_text(
+            pjoin(p_mod, "marrow.blood"),
+            "Mod {\n    id: \"plain_mod\"\n    name: \"Plain\"\n    version: \"1.0.0\"\n    side: .Both\n    mc: [\"1.21.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n",
+        )
+        assert fs_write_text(pjoin(p_mod, "assets/icon.txt"), "icon")
+        let po: str = pjoin(p_mod, "assets/plain.clot")
+        assert cmd_fuse(["fuse", p_mod.clone(), "-o", po.clone()]) == 0u8
+        let .Some(pb1) = fs_read_bytes(po) else {
+            assert false
+            return
+        }
+        assert cmd_fuse(["fuse", p_mod, "-o", po.clone()]) == 0u8
+        let .Some(pb2) = fs_read_bytes(po) else {
+            assert false
+            return
+        }
+        assert std.bytes.eq(pb1.view_of(), pb2.view_of())
     }
 }
