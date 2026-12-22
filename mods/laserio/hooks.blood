@@ -53,7 +53,9 @@ pub const LASER_NET_CHANNEL_SLOT: str = "laserio:slot_action"
 pub const LASER_NET_CHANNEL_GHOST_SET: str = "marrow:ghost_set"
 /// Shared `marrow.Save` config key signaling JEI to open a recipe category (`16`-hex hash).
 pub const LASERIO_CFG_JEI_OPEN_CATEGORY: str = "jei.open_category"
-/// `marrow.Save` blob key storing interned `MCP1` component patches (`"LIOMET01"`).
+/// Legacy `marrow.Save` blob key storing interned `MCP1` component patches (`"LIOMET01"`).
+/// New saves embed metadata directly inside the world `MTLV` envelope; this key is read only
+/// when loading legacy envelopes without an inline metadata tag.
 pub const LASERIO_SAVE_KEY_META: u64 = 0x4C49_4F4D_4554_3031u64
 
 /// Serialized byte length of `LaserBlockPlaceEvent`.
@@ -475,6 +477,7 @@ pub struct LaserLiveState {
     priv port_sync_state_calls: u64,
     priv close_screen_calls: u64,
     priv pending_drops: Vec<LhkPendingDrop>,
+    priv load_failed: bool,
 }
 
 /// Creates a fresh empty `LaserLiveState`.
@@ -567,6 +570,7 @@ pub fn LaserLiveState.new() -> LaserLiveState {
         port_sync_state_calls: 0u64,
         close_screen_calls: 0u64,
         pending_drops: Vec.new<LhkPendingDrop>(),
+        load_failed: false,
     }
 }
 
@@ -3528,12 +3532,28 @@ priv fn lhk_sorted_contains_u32(sorted: [u32], target: u32) -> bool {
     false
 }
 
+@derive(Copy, Eq)
+priv enum LhkLoadStatus {
+    Loaded,
+    Missing,
+    Failed,
+}
+
+priv enum LhkMetaLoad {
+    Loaded { table: component.ComponentInternTable },
+    Missing,
+    Failed,
+}
+
 priv fn lhk_is_laserio_meta_item(rk: resource.ResourceKey) -> bool {
     let base: u64 = resource.key_base(rk).bits
     if base == 0u64 {
         return false
     }
-    if base == mod_item_resource_key(ITEM_CARD_HOLDER, 0u32).bits {
+    if base == mod_item_resource_key(ITEM_LASER_WRENCH, 0u32).bits
+        || base == mod_item_resource_key(ITEM_CARD_HOLDER, 0u32).bits
+        || base == mod_item_resource_key(ITEM_CARD_CLONER, 0u32).bits
+    {
         return true
     }
     let id: u32 = ITEM_CARD_ITEM
@@ -3544,6 +3564,29 @@ priv fn lhk_is_laserio_meta_item(rk: resource.ResourceKey) -> bool {
         id += 1u32
     }
     false
+}
+
+priv fn lhk_validate_meta_refs(
+    w: LaserWorld,
+    drops: [LhkPendingDrop],
+    table: component.ComponentInternTable,
+    available_ids: [u32],
+) -> bool {
+    let referenced: Vec<resource.ResourceKey> = collect_laserio_referenced_meta_keys(w, drops)
+    let ri: u64 = 0u64
+    while ri < referenced.len() {
+        let rk: resource.ResourceKey = referenced[ri]
+        let mid: u32 = resource_key_meta_id(rk)
+        if mid != component.META_ID_EMPTY {
+            let required: bool = component.ComponentInternTable.contains(table, mid)
+                || lhk_is_laserio_meta_item(rk)
+            if required && !lhk_sorted_contains_u32(available_ids, mid) {
+                return false
+            }
+        }
+        ri += 1u64
+    }
+    true
 }
 
 priv fn lhk_encode_meta_v2_bounded(
@@ -3602,23 +3645,11 @@ priv fn lhk_encode_meta_v2_bounded(
     .Some((buf.into_vec(), move ids))
 }
 
-priv fn lhk_load_meta_v2() -> Option<component.ComponentInternTable> needs { marrow.Save } {
-    let tbl: component.ComponentInternTable = component.ComponentInternTable.new()
-    let empty: [u8; 0] = []
-    let total: i64 = marrow.Save.load_blob(LASERIO_SAVE_KEY_META, mut empty)
-    if total <= 0i64 {
-        return .Some(move tbl)
-    }
-    if total < LHK_META_HDR_BYTES.to_i64() || total.to_u64() > LHK_META_MAX_BYTES {
+priv fn lhk_decode_meta_v2(raw: [u8]) -> Option<component.ComponentInternTable> {
+    let need: u64 = raw.len()
+    if need < LHK_META_HDR_BYTES || need > LHK_META_MAX_BYTES {
         return .None
     }
-    let need: u64 = total.to_u64()
-    let buf: Vec<u8> = Vec.filled<u8>(need, 0u8)
-    let got: i64 = marrow.Save.load_blob(LASERIO_SAVE_KEY_META, mut buf.view_of_mut())
-    if got != total {
-        return .None
-    }
-    let raw: [u8] = buf.view_of()
     if wire.get_u32_le(raw, 0u64) != LHK_META_MAGIC {
         return .None
     }
@@ -3626,6 +3657,7 @@ priv fn lhk_load_meta_v2() -> Option<component.ComponentInternTable> needs { mar
     if cnt.to_u64() > component.DEFAULT_MAX_ENTRIES {
         return .None
     }
+    let tbl: component.ComponentInternTable = component.ComponentInternTable.new()
     let pos: u64 = LHK_META_HDR_BYTES
     let i: u32 = 0u32
     while i < cnt {
@@ -3638,6 +3670,9 @@ priv fn lhk_load_meta_v2() -> Option<component.ComponentInternTable> needs { mar
         if blen == 0u64 || blen > need - pos || mid == component.META_ID_EMPTY {
             return .None
         }
+        if component.ComponentInternTable.contains(tbl, mid) {
+            return .None
+        }
         if !component.ComponentInternTable.insert_with_id(mut tbl, mid, raw[pos..(pos + blen)]) {
             return .None
         }
@@ -3648,6 +3683,27 @@ priv fn lhk_load_meta_v2() -> Option<component.ComponentInternTable> needs { mar
         return .None
     }
     .Some(move tbl)
+}
+
+priv fn lhk_load_meta_v2() -> LhkMetaLoad needs { marrow.Save } {
+    let empty: [u8; 0] = []
+    let total: i64 = marrow.Save.load_blob(LASERIO_SAVE_KEY_META, mut empty)
+    if total == -1i64 {
+        return LhkMetaLoad.Missing
+    }
+    if total < LHK_META_HDR_BYTES.to_i64() || total.to_u64() > LHK_META_MAX_BYTES {
+        return LhkMetaLoad.Failed
+    }
+    let need: u64 = total.to_u64()
+    let buf: Vec<u8> = Vec.filled<u8>(need, 0u8)
+    let got: i64 = marrow.Save.load_blob(LASERIO_SAVE_KEY_META, mut buf.view_of_mut())
+    if got != total {
+        return LhkMetaLoad.Failed
+    }
+    match lhk_decode_meta_v2(buf.view_of()) {
+        .Some(tbl) => LhkMetaLoad.Loaded { table: move tbl },
+        .None => LhkMetaLoad.Failed,
+    }
 }
 
 priv fn lhk_read_clot_section_bytes(section_id: u8) -> Option<Vec<u8>> needs { marrow.DataV2 } {
@@ -3807,31 +3863,23 @@ priv fn lhk_save_world_v2_with_meta_cap(
     mut st: LaserLiveState,
     max_meta_bytes: u64,
 ) -> bool needs { marrow.Save } {
+    if st.load_failed {
+        return false
+    }
     let .Some((meta_blob, written_ids)) = lhk_encode_meta_v2_bounded(st.meta, max_meta_bytes) else {
         return false
     }
-    let referenced: Vec<resource.ResourceKey> = collect_laserio_referenced_meta_keys(
-        st.world,
-        st.pending_drops.view_of(),
-    )
-    let ri: u64 = 0u64
-    while ri < referenced.len() {
-        let rk: resource.ResourceKey = referenced[ri]
-        let mid: u32 = resource_key_meta_id(rk)
-        if mid != component.META_ID_EMPTY {
-            let required: bool = component.ComponentInternTable.contains(st.meta, mid)
-                || lhk_is_laserio_meta_item(rk)
-            if required && !lhk_sorted_contains_u32(written_ids.view_of(), mid) {
-                return false
-            }
-        }
-        ri += 1u64
-    }
-    let blob: Vec<u8> = encode_laserio_envelope_with_drops(st.world, st.pending_drops.view_of(), true)
-    if blob.len() == 0u64 {
+    if !lhk_validate_meta_refs(st.world, st.pending_drops.view_of(), st.meta, written_ids.view_of()) {
         return false
     }
-    if !marrow.Save.save_blob(LASERIO_SAVE_KEY_META, meta_blob.view_of()) {
+    let blob: Vec<u8> = encode_laserio_envelope_with_drops_and_meta(
+        st.world,
+        st.pending_drops.view_of(),
+        true,
+        meta_blob.view_of(),
+        true,
+    )
+    if blob.len() == 0u64 || blob.len() > LASER_SAVE_MAX_BYTES.to_u64() {
         return false
     }
     let key: u64 = save.world_save_schema_hash(MOD_ID)
@@ -3846,42 +3894,75 @@ priv fn lhk_save_world_v2(mut st: LaserLiveState) -> bool needs { marrow.Save } 
     lhk_save_world_v2_with_meta_cap(mut st, LHK_META_MAX_BYTES)
 }
 
-priv fn lhk_load_world_v2(mut st: LaserLiveState) -> bool needs { marrow.Save } {
+priv fn lhk_load_world_v2_status(mut st: LaserLiveState) -> LhkLoadStatus needs { marrow.Save } {
     let key: u64 = save.world_save_schema_hash(MOD_ID)
     let buf: Vec<u8> = Vec.filled<u8>(LHK_INITIAL_LOAD_BUF_BYTES, 0u8)
     let total: i64 = marrow.Save.load_blob(key, mut buf.view_of_mut())
+    if total == -1i64 {
+        st.load_failed = false
+        return LhkLoadStatus.Missing
+    }
     if total <= 0i64 {
-        return false
+        st.load_failed = true
+        return LhkLoadStatus.Failed
     }
     let need: u64 = total.to_u64()
     if need > LASER_SAVE_MAX_BYTES.to_u64() {
-        return false
+        st.load_failed = true
+        return LhkLoadStatus.Failed
     }
     if need > buf.len() {
         let big: Vec<u8> = Vec.filled<u8>(need, 0u8)
         let got: i64 = marrow.Save.load_blob(key, mut big.view_of_mut())
         if got != total {
-            return false
+            st.load_failed = true
+            return LhkLoadStatus.Failed
         }
         buf = move big
     }
-    match decode_laserio_envelope_with_drops(buf.view_of()[0u64..need]) {
-        .Some((w, drops)) => {
-            let .Some(loaded_meta) = lhk_load_meta_v2() else {
-                return false
-            }
-            let loaded: LaserWorld = move w
-            let _: bool = LaserWorld.rebuild_if_dirty(mut loaded)
-            st.world = move loaded
-            st.meta = move loaded_meta
-            st.wrenches.clear()
-            st.pending_drops = move drops
-            lhk_close_screen(mut st)
-            st.dirty = false
-            true
-        }
-        .None => false,
+    let .Some((w, drops, inline_meta)) = decode_laserio_envelope_with_drops_and_meta(
+        buf.view_of()[0u64..need],
+        true,
+    ) else {
+        st.load_failed = true
+        return LhkLoadStatus.Failed
     }
+    let loaded_meta: component.ComponentInternTable = match move inline_meta {
+        .Some(raw_meta) => match lhk_decode_meta_v2(raw_meta.view_of()) {
+            .Some(tbl) => move tbl,
+            .None => {
+                st.load_failed = true
+                return LhkLoadStatus.Failed
+            }
+        },
+        .None => match lhk_load_meta_v2() {
+            .Loaded { table } => move table,
+            .Missing => component.ComponentInternTable.new(),
+            .Failed => {
+                st.load_failed = true
+                return LhkLoadStatus.Failed
+            }
+        },
+    }
+    let loaded_ids: Vec<u32> = component.ComponentInternTable.iter_ids_sorted(loaded_meta)
+    if !lhk_validate_meta_refs(w, drops.view_of(), loaded_meta, loaded_ids.view_of()) {
+        st.load_failed = true
+        return LhkLoadStatus.Failed
+    }
+    let loaded: LaserWorld = move w
+    let _: bool = LaserWorld.rebuild_if_dirty(mut loaded)
+    st.world = move loaded
+    st.meta = move loaded_meta
+    st.wrenches.clear()
+    st.pending_drops = move drops
+    lhk_close_screen(mut st)
+    st.dirty = false
+    st.load_failed = false
+    LhkLoadStatus.Loaded
+}
+
+priv fn lhk_load_world_v2(mut st: LaserLiveState) -> bool needs { marrow.Save } {
+    lhk_load_world_v2_status(mut st) == LhkLoadStatus.Loaded
 }
 
 priv fn lhk_send_s2c_tracking(
@@ -4861,6 +4942,9 @@ pub fn LaserLiveState.interact_block(
 /// Persists `st.world` as a compressed `WorldSaveEnvelope` wrapping `MTLV` via
 /// `marrow.World.save_blob(save.world_save_schema_hash("laserio"), ...)`.
 pub fn LaserLiveState.save_world_state(mut st: LaserLiveState) -> bool needs { marrow.World } {
+    if st.load_failed {
+        return false
+    }
     let blob: Vec<u8> = encode_laserio_envelope_with_drops(st.world, st.pending_drops.view_of(), true)
     if blob.len() == 0u64 {
         return false
@@ -4880,17 +4964,24 @@ pub fn LaserLiveState.load_world_state(mut st: LaserLiveState) -> bool needs { m
     let key: u64 = save.world_save_schema_hash(MOD_ID)
     let buf: Vec<u8> = Vec.filled<u8>(LHK_INITIAL_LOAD_BUF_BYTES, 0u8)
     let total: i64 = marrow.World.load_blob(key, mut buf.view_of_mut())
+    if total == -1i64 {
+        st.load_failed = false
+        return false
+    }
     if total <= 0i64 {
+        st.load_failed = true
         return false
     }
     let need: u64 = total.to_u64()
     if need > LASER_SAVE_MAX_BYTES.to_u64() {
+        st.load_failed = true
         return false
     }
     if need > buf.len() {
         let big: Vec<u8> = Vec.filled<u8>(need, 0u8)
         let got: i64 = marrow.World.load_blob(key, mut big.view_of_mut())
         if got != total {
+            st.load_failed = true
             return false
         }
         buf = move big
@@ -4902,9 +4993,13 @@ pub fn LaserLiveState.load_world_state(mut st: LaserLiveState) -> bool needs { m
             st.pending_drops = move drops
             lhk_close_screen(mut st)
             st.dirty = false
+            st.load_failed = false
             true
         }
-        .None => false,
+        .None => {
+            st.load_failed = true
+            false
+        }
     }
 }
 
@@ -5306,7 +5401,12 @@ pub fn on_shutdown() needs {
                     )
                 }
                 let saved: bool = false
-                if st.dirty {
+                if st.load_failed {
+                    marrow.Core.log(
+                        marrow.LogLevel.Warn,
+                        "laserio: shutdown save skipped because the last world load failed",
+                    )
+                } else if st.dirty {
                     saved = lhk_save_world_v2(mut st)
                 }
                 let nodes: u32 = LaserWorld.node_count(st.world)
@@ -6238,7 +6338,8 @@ pub fn on_world_load() needs {
             let was_open: bool = st.active_screen_kind != LIVE_SCREEN_NONE
             lhk_portbus_unregister_all(mut st)
             lhk_release_render_cache(mut st)
-            let ok: bool = lhk_load_world_v2(mut st)
+            let status: LhkLoadStatus = lhk_load_world_v2_status(mut st)
+            let ok: bool = status == LhkLoadStatus.Loaded
             if was_open {
                 lhk_close_screen(mut st)
                 let _: bool = marrow.WorldWrite.close_screen()
@@ -6255,6 +6356,11 @@ pub fn on_world_load() needs {
                     marrow.LogLevel.Info,
                     "laserio: loaded world state (nodes=${nodes}, links=${links}, ticks=${st.world.tick_count})",
                 )
+            } else if status == LhkLoadStatus.Failed {
+                marrow.Core.log(
+                    marrow.LogLevel.Warn,
+                    "laserio: world load failed; saves blocked until a clean load succeeds",
+                )
             }
         }
     }
@@ -6268,6 +6374,13 @@ pub fn on_world_save() needs { marrow.Core, marrow.Save } {
         .Ready { handle, persisted, state } => {
             let st: LaserLiveState = move state
             defer lhk_release_live_state(handle, persisted, move st)
+            if st.load_failed {
+                marrow.Core.log(
+                    marrow.LogLevel.Warn,
+                    "laserio: world save skipped because the last world load failed",
+                )
+                return
+            }
             lhk_sync_active_session_to_world(mut st)
             if !lhk_save_world_v2(mut st) {
                 marrow.Core.log(marrow.LogLevel.Warn, "laserio: world save rejected by host")

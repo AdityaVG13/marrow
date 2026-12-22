@@ -5050,6 +5050,7 @@ priv const MTLV_TAG_LINK: u16 = 11u16
 priv const MTLV_TAG_FILTER: u16 = 12u16
 priv const MTLV_TAG_PENDING_REFUND: u16 = 13u16
 priv const MTLV_TAG_PENDING_DROP: u16 = 14u16
+priv const MTLV_TAG_META: u16 = 15u16
 
 priv const MTLV_PREF_DIM: u16 = 1u16
 priv const MTLV_PREF_X: u16 = 2u16
@@ -5152,6 +5153,19 @@ pub fn encode_laserio_mtlv(w: LaserWorld) -> Vec<u8> {
 }
 
 priv fn encode_laserio_mtlv_with_drops(w: LaserWorld, drops: [LhkPendingDrop]) -> Vec<u8> {
+    let empty_meta: [u8; 0] = []
+    encode_laserio_mtlv_with_drops_and_meta(w, drops, false, empty_meta)
+}
+
+priv fn encode_laserio_mtlv_with_drops_and_meta(
+    w: LaserWorld,
+    drops: [LhkPendingDrop],
+    has_meta: bool,
+    meta_blob: [u8],
+) -> Vec<u8> {
+    if has_meta && meta_blob.len() > LHK_META_MAX_BYTES {
+        return Vec.new<u8>()
+    }
     let slots: u64 = graph.GridManager.slot_count(w.grid).to_u64()
     let old_to_save: Vec<u32> = Vec.filled<u32>(slots, NODE_NONE)
     let live_ids: Vec<u32> = Vec.new<u32>()
@@ -5175,9 +5189,10 @@ priv fn encode_laserio_mtlv_with_drops(w: LaserWorld, drops: [LhkPendingDrop]) -
     } else {
         LHK_PENDING_DROPS_MAX
     }
+    let meta_cap: u64 = if has_meta { 8u64 + meta_blob.len() } else { 0u64 }
     let sw: save.SaveWriter = save.SaveWriter.with_capacity(
         LASER_MTLV_SCHEMA_VER,
-        256u64 + live_ids.len() * 128u64 + ref_cap * 48u64 + drop_cap * 48u64,
+        256u64 + live_ids.len() * 128u64 + ref_cap * 48u64 + drop_cap * 48u64 + meta_cap,
     )
     sw.put_i64(MTLV_TAG_MAX_FE_TICK, w.max_fe_tick)
     sw.put_u64(MTLV_TAG_TICK_COUNT, w.tick_count)
@@ -5333,6 +5348,10 @@ priv fn encode_laserio_mtlv_with_drops(w: LaserWorld, drops: [LhkPendingDrop]) -
             drop_written += 1u64
         }
         di += 1u64
+    }
+
+    if has_meta {
+        sw.put_bytes(MTLV_TAG_META, meta_blob)
     }
 
     sw.finish()
@@ -5785,6 +5804,16 @@ pub fn decode_laserio_mtlv(raw: [u8]) -> Option<LaserWorld> {
 }
 
 priv fn decode_laserio_mtlv_with_drops(raw: [u8]) -> Option<(LaserWorld, Vec<LhkPendingDrop>)> {
+    match decode_laserio_mtlv_with_drops_and_meta(raw, false) {
+        .Some((w, drops, _)) => .Some((move w, move drops)),
+        .None => .None,
+    }
+}
+
+priv fn decode_laserio_mtlv_with_drops_and_meta(
+    raw: [u8],
+    want_meta: bool,
+) -> Option<(LaserWorld, Vec<LhkPendingDrop>, Option<Vec<u8>>)> {
     if raw.len() > LASER_SAVE_MAX_BYTES.to_u64() {
         return .None
     }
@@ -5802,6 +5831,7 @@ priv fn decode_laserio_mtlv_with_drops(raw: [u8]) -> Option<(LaserWorld, Vec<Lhk
     let filters: Vec<FilterDef> = Vec.new<FilterDef>()
     let pending_refunds: Vec<LivePendingRefund> = Vec.new<LivePendingRefund>()
     let pending_drops: Vec<LhkPendingDrop> = Vec.new<LhkPendingDrop>()
+    let inline_meta: Option<Vec<u8>> = .None
 
     while r.next_field() is .Some(f) {
         if f.tag == MTLV_TAG_MAX_FE_TICK {
@@ -5872,6 +5902,23 @@ priv fn decode_laserio_mtlv_with_drops(raw: [u8]) -> Option<(LaserWorld, Vec<Lhk
             let dr: save.SaveReader = dr0
             let .Some(pd) = mtlv_decode_pending_drop(mut dr) else { return .None }
             pending_drops.push(pd)
+        } else if f.tag == MTLV_TAG_META {
+            if want_meta {
+                if inline_meta.is_some() {
+                    return .None
+                }
+                let .Some(mb) = r.read_bytes(f) else { return .None }
+                if mb.len() > LHK_META_MAX_BYTES {
+                    return .None
+                }
+                let copy_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(mb.len())
+                if mb.len() > 0u64 {
+                    copy_buf.push_bytes(mb)
+                }
+                inline_meta = .Some(copy_buf.into_vec())
+            } else {
+                r.skip_field(f)
+            }
         } else {
             r.skip_field(f)
         }
@@ -6025,7 +6072,7 @@ priv fn decode_laserio_mtlv_with_drops(raw: [u8]) -> Option<(LaserWorld, Vec<Lhk
     w.pending_refunds = move pending_refunds
     w.pending_refunds_dirty = false
     w.topology_dirty = true
-    .Some((move w, move pending_drops))
+    .Some((move w, move pending_drops, move inline_meta))
 }
 
 /// Encodes `w` as an authenticated `save.WorldSaveEnvelope` wrapping `encode_laserio_mtlv(w)`.
@@ -6035,7 +6082,21 @@ pub fn encode_laserio_envelope(w: LaserWorld, compress: bool) -> Vec<u8> {
 }
 
 priv fn encode_laserio_envelope_with_drops(w: LaserWorld, drops: [LhkPendingDrop], compress: bool) -> Vec<u8> {
-    let tlv: Vec<u8> = encode_laserio_mtlv_with_drops(w, drops)
+    let empty_meta: [u8; 0] = []
+    encode_laserio_envelope_with_drops_and_meta(w, drops, false, empty_meta, compress)
+}
+
+priv fn encode_laserio_envelope_with_drops_and_meta(
+    w: LaserWorld,
+    drops: [LhkPendingDrop],
+    has_meta: bool,
+    meta_blob: [u8],
+    compress: bool,
+) -> Vec<u8> {
+    let tlv: Vec<u8> = encode_laserio_mtlv_with_drops_and_meta(w, drops, has_meta, meta_blob)
+    if tlv.len() == 0u64 || tlv.len() > LASER_SAVE_MAX_BYTES.to_u64() {
+        return Vec.new<u8>()
+    }
     try {
         save.encode_world_save_envelope(MOD_ID, LASER_MTLV_ENVELOPE_VER, w.tick_count, tlv.view_of(), compress)?
     } catch {
@@ -6059,6 +6120,16 @@ pub fn decode_laserio_envelope(raw: [u8]) -> Option<LaserWorld> {
 }
 
 priv fn decode_laserio_envelope_with_drops(raw: [u8]) -> Option<(LaserWorld, Vec<LhkPendingDrop>)> {
+    match decode_laserio_envelope_with_drops_and_meta(raw, false) {
+        .Some((w, drops, _)) => .Some((move w, move drops)),
+        .None => .None,
+    }
+}
+
+priv fn decode_laserio_envelope_with_drops_and_meta(
+    raw: [u8],
+    want_meta: bool,
+) -> Option<(LaserWorld, Vec<LhkPendingDrop>, Option<Vec<u8>>)> {
     let env: save.WorldSaveEnvelope = try {
         save.decode_world_save_envelope(raw, MOD_ID, LASER_SAVE_MAX_BYTES.to_u64())?
     } catch {
@@ -6074,5 +6145,5 @@ priv fn decode_laserio_envelope_with_drops(raw: [u8]) -> Option<(LaserWorld, Vec
     if env.schema_version < LASER_MTLV_ENVELOPE_VER {
         return .None
     }
-    decode_laserio_mtlv_with_drops(env.payload.view_of())
+    decode_laserio_mtlv_with_drops_and_meta(env.payload.view_of(), want_meta)
 }
