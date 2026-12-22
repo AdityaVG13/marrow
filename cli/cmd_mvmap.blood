@@ -457,16 +457,141 @@ priv fn mvmap_inspect_dest(path: str) -> Result<Option<std.sys.Stat>, str> needs
     }
 }
 
-priv fn mvmap_same_file_identity(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+priv const MVMAP_LOCK_NAME: str = ".mvmap.lock"
+
+// Compares regular-file fields that stay stable across closing an exclusively
+// created staging descriptor and inspecting the same path via lstat.
+priv fn mvmap_same_file_id_and_len(a: std.sys.Stat, b: std.sys.Stat) -> bool {
     a.kind == std.sys.FileKind.File
         && b.kind == std.sys.FileKind.File
         && a.len == b.len
-        && a.modified == b.modified
-        && a.changed == b.changed
         && a.mode == b.mode
         && a.dev == b.dev
         && a.inode == b.inode
         && a.inode_hi == b.inode_hi
+}
+
+// Compares regular-file fields invariant across hard-link publication
+// (link_os + remove) and rename, where changed (ctime / NTFS ChangeTime) may
+// advance due to link-count or directory metadata updates.
+priv fn mvmap_same_staged_identity(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    mvmap_same_file_id_and_len(a, b) && a.modified == b.modified
+}
+
+priv fn mvmap_same_file_identity(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    mvmap_same_staged_identity(a, b) && a.changed == b.changed
+}
+
+// Exclusive per-directory lock file created via OpenHow.CreateNew (O_CREAT|O_EXCL
+// on POSIX, CREATE_NEW on Windows) and removed on release.
+// Serializes cooperating `mvmap dump` invocations (both single-file and
+// `--mc all`) from before destination inspection through commit or rollback.
+// A hard crash (such as SIGKILL or TerminateProcess) before exit leaves the
+// lock file on disk until removed. Non-cooperating external writers that do not
+// take this lock are still checked via lstat identity and no-replace link_os for
+// absent targets, though neither POSIX rename nor Windows MoveFileExW provides
+// an atomic rename-if-unchanged primitive against concurrent external writes to
+// an already-existing regular file.
+priv linear struct MvmapDirLock {
+    pub path: str
+    pub fd: std.os.Fd
+    pub stat: std.sys.Stat
+}
+
+priv enum MvmapLockErr {
+    Busy(str)
+    Failed(str)
+}
+
+priv fn mvmap_nonregular_lock_error(path: str, kind: std.sys.FileKind) -> str {
+    if kind == std.sys.FileKind.Dir {
+        "lock path '${path}' is a directory"
+    } else if kind == std.sys.FileKind.Symlink {
+        "lock path '${path}' is a symlink"
+    } else {
+        "lock path '${path}' is not a regular file"
+    }
+}
+
+priv fn mvmap_acquire_dir_lock(dir: str) -> Result<MvmapDirLock, MvmapLockErr> needs { std.sys.Fs } {
+    let lock_path: str = pjoin(dir, MVMAP_LOCK_NAME)
+    let dir_label: str = if dir.len() == 0u64 { "." } else { dir }
+    let opened: Result<std.os.Fd, std.sys.IoKind> = try {
+        .Ok(std.sys.Fs.open(lock_path, std.sys.OpenHow.CreateNew)?)
+    } catch {
+        std.sys.IoError { kind, .. } => .Err(kind),
+    }
+    match move opened {
+        .Ok(fd) => {
+            let st_res: Result<std.sys.Stat, ()> = try {
+                .Ok(std.sys.Fs.stat_fd(fd)?)
+            } catch {
+                std.sys.IoError { .. } => .Err(()),
+            }
+            match st_res {
+                .Ok(st) => {
+                    if st.kind != std.sys.FileKind.File {
+                        std.sys.Fs.close_quiet(move fd)
+                        fs_remove_quiet(lock_path)
+                        return .Err(MvmapLockErr.Failed(mvmap_nonregular_lock_error(lock_path, st.kind)))
+                    }
+                    .Ok(MvmapDirLock {
+                        path: move lock_path,
+                        fd: move fd,
+                        stat: st,
+                    })
+                },
+                .Err(()) => {
+                    std.sys.Fs.close_quiet(move fd)
+                    fs_remove_quiet(lock_path)
+                    .Err(MvmapLockErr.Failed("failed to inspect lock file '${lock_path}'"))
+                },
+            }
+        },
+        .Err(kind) => {
+            if kind == std.sys.IoKind.Exists {
+                let kind_res: Result<std.sys.FileKind, ()> = try {
+                    .Ok(std.sys.Fs.lstat(lock_path)?.kind)
+                } catch {
+                    std.sys.IoError { .. } => .Err(()),
+                }
+                if kind_res is .Ok(fk) && fk != std.sys.FileKind.File {
+                    return .Err(MvmapLockErr.Busy(mvmap_nonregular_lock_error(lock_path, fk)))
+                }
+                .Err(MvmapLockErr.Busy("output directory '${dir_label}' is locked by another mvmap dump (${lock_path})"))
+            } else {
+                .Err(MvmapLockErr.Failed("failed to acquire lock file '${lock_path}'"))
+            }
+        },
+    }
+}
+
+priv fn mvmap_release_dir_lock(move lock: MvmapDirLock) -> Option<str> needs { std.sys.Fs } {
+    let MvmapDirLock { path, fd, stat } = move lock
+    std.sys.Fs.close_quiet(move fd)
+    let st_res: Result<std.sys.Stat, std.sys.IoKind> = try {
+        .Ok(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { kind, .. } => .Err(kind),
+    }
+    match st_res {
+        .Err(kind) => {
+            if kind == std.sys.IoKind.NotFound {
+                .None
+            } else {
+                .Some("failed to inspect lock file ${path}")
+            }
+        },
+        .Ok(cur) => {
+            if !mvmap_same_file_identity(stat, cur) {
+                return .Some("lock file ${path} changed before release; leaving it in place")
+            }
+            if !mvmap_remove_if_exists(path) {
+                return .Some("failed to remove lock file ${path}")
+            }
+            .None
+        },
+    }
 }
 
 priv fn mvmap_verify_dest_unchanged(path: str, expected: std.sys.Stat) -> Result<(), str> needs { std.sys.Fs } {
@@ -522,7 +647,7 @@ priv fn mvmap_temp_name(dir: str, prefix: str, label: str, pid_u64: u64, nonce: 
     pjoin(dir, "${prefix}-${label}-${pid_u64}-${nonce}.tmp")
 }
 
-priv fn mvmap_stage_write_exclusive(dir: str, label: str, data: [u8]) -> Option<str> needs { std.sys.Fs } {
+priv fn mvmap_stage_write_exclusive(dir: str, label: str, data: [u8]) -> Option<(str, std.sys.Stat)> needs { std.sys.Fs } {
     let (pid, seed) = std.sys.Fs.temp_seed(label)
     let pid_u64: u64 = if pid < 0i32 { 0u64 } else { pid.to_u64() }
     let attempt: u64 = 0u64
@@ -546,6 +671,16 @@ priv fn mvmap_stage_write_exclusive(dir: str, label: str, data: [u8]) -> Option<
                     fs_remove_quiet(cand)
                     return .None
                 }
+                let fd_stat_res: Result<std.sys.Stat, ()> = try {
+                    .Ok(std.sys.Fs.stat_fd(fd)?)
+                } catch {
+                    std.sys.IoError { .. } => .Err(()),
+                }
+                let .Ok(fd_stat) = fd_stat_res else {
+                    std.sys.Fs.close_quiet(move fd)
+                    fs_remove_quiet(cand)
+                    return .None
+                }
                 let closed: bool = try {
                     std.sys.Fs.close(move fd)?
                     true
@@ -556,7 +691,19 @@ priv fn mvmap_stage_write_exclusive(dir: str, label: str, data: [u8]) -> Option<
                     fs_remove_quiet(cand)
                     return .None
                 }
-                return .Some(move cand)
+                let closed_stat_res: Result<std.sys.Stat, ()> = try {
+                    .Ok(std.sys.Fs.lstat(cand)?)
+                } catch {
+                    std.sys.IoError { .. } => .Err(()),
+                }
+                let .Ok(closed_stat) = closed_stat_res else {
+                    fs_remove_quiet(cand)
+                    return .None
+                }
+                if !mvmap_same_file_id_and_len(fd_stat, closed_stat) {
+                    return .None
+                }
+                return .Some((move cand, closed_stat))
             },
             .Err(kind) => {
                 if kind == std.sys.IoKind.Exists {
@@ -696,29 +843,134 @@ priv fn mvmap_backup_dest(dir: str, label: str, dest: str) -> Result<MvmapBackup
     }
 }
 
+@derive(Copy)
+priv enum MvmapCommitRecord {
+    Uncommitted
+    Committed(std.sys.Stat)
+    CommittedChanged
+}
+
+// Re-reads the published path right after link_os/rename and verifies it still
+// matches the staged file's invariant identity fields. Capturing the post-commit
+// stat pins any link/rename ctime update for rollback's full identity check.
+priv fn mvmap_capture_committed_stat(dest: str, staged_stat: std.sys.Stat) -> MvmapCommitRecord needs { std.sys.Fs } {
+    let st_res: Result<std.sys.Stat, ()> = try {
+        .Ok(std.sys.Fs.lstat(dest)?)
+    } catch {
+        std.sys.IoError { .. } => .Err(()),
+    }
+    match st_res {
+        .Ok(cur) => {
+            if mvmap_same_staged_identity(staged_stat, cur) {
+                MvmapCommitRecord.Committed(cur)
+            } else {
+                MvmapCommitRecord.CommittedChanged
+            }
+        },
+        .Err(()) => MvmapCommitRecord.CommittedChanged,
+    }
+}
+
+priv fn mvmap_rollback_restore_entry(
+    dest: str,
+    backup_path: str,
+    commit_rec: MvmapCommitRecord,
+    mut issues: Vec<str>,
+) needs { std.sys.Fs } {
+    match commit_rec {
+        MvmapCommitRecord.Uncommitted => {
+            if !mvmap_remove_if_exists(backup_path) {
+                issues.push("failed to remove backup ${backup_path}")
+            }
+        },
+        MvmapCommitRecord.CommittedChanged => {
+            issues.push("skipped restoring ${dest} because it changed after commit; backup kept at ${backup_path}")
+        },
+        MvmapCommitRecord.Committed(expected) => {
+            let st_res: Result<std.sys.Stat, std.sys.IoKind> = try {
+                .Ok(std.sys.Fs.lstat(dest)?)
+            } catch {
+                std.sys.IoError { kind, .. } => .Err(kind),
+            }
+            match st_res {
+                .Err(kind) => {
+                    if kind == std.sys.IoKind.NotFound {
+                        issues.push("skipped restoring ${dest} because it was removed after commit; backup kept at ${backup_path}")
+                    } else {
+                        issues.push("skipped restoring ${dest} because it could not be inspected; backup kept at ${backup_path}")
+                    }
+                },
+                .Ok(cur) => {
+                    if !mvmap_same_file_identity(expected, cur) {
+                        issues.push("skipped restoring ${dest} because it changed after commit; backup kept at ${backup_path}")
+                    } else if !mvmap_rename(backup_path, dest) {
+                        // Keep the backup path on disk and report if restore fails.
+                        issues.push("failed to restore ${dest} from backup ${backup_path}")
+                    }
+                },
+            }
+        },
+    }
+}
+
+priv fn mvmap_rollback_remove_entry(
+    dest: str,
+    commit_rec: MvmapCommitRecord,
+    mut issues: Vec<str>,
+) needs { std.sys.Fs } {
+    match commit_rec {
+        MvmapCommitRecord.Uncommitted => {},
+        MvmapCommitRecord.CommittedChanged => {
+            issues.push("skipped removing ${dest} because it changed after commit")
+        },
+        MvmapCommitRecord.Committed(expected) => {
+            let st_res: Result<std.sys.Stat, std.sys.IoKind> = try {
+                .Ok(std.sys.Fs.lstat(dest)?)
+            } catch {
+                std.sys.IoError { kind, .. } => .Err(kind),
+            }
+            match st_res {
+                .Err(kind) => {
+                    if kind != std.sys.IoKind.NotFound {
+                        issues.push("skipped removing ${dest} because it could not be inspected")
+                    }
+                },
+                .Ok(cur) => {
+                    if !mvmap_same_file_identity(expected, cur) {
+                        issues.push("skipped removing ${dest} because it changed after commit")
+                    } else if !mvmap_remove_if_exists(dest) {
+                        issues.push("failed to remove partially committed ${dest}")
+                    }
+                },
+            }
+        },
+    }
+}
+
 priv fn mvmap_rollback_dump_all(
     built: [MvmapBuilt],
     staged: [str],
     stage_live: [bool],
     backups: [MvmapBackupEntry],
-    committed: u64,
+    commits: [MvmapCommitRecord],
 ) -> Vec<str> needs { std.sys.Fs } {
+    // Runs while holding MvmapDirLock. Each committed destination is re-checked
+    // with lstat before restoring or removing so another writer's replacement is
+    // preserved (and any backup is retained and reported). As with commit, a
+    // separate lstat and rename/remove cannot be atomic against a non-cooperating
+    // external writer on POSIX or Windows.
     let issues: Vec<str> = Vec.new<str>()
     let ri: u64 = 0u64
     while ri < built.len() {
+        let commit_rec: MvmapCommitRecord = if ri < commits.len() {
+            commits[ri]
+        } else {
+            MvmapCommitRecord.Uncommitted
+        }
         if ri < backups.len() && backups[ri].exists {
-            if ri < committed {
-                // Restore original file; keep the backup path on disk and report if restore fails.
-                if !mvmap_rename(backups[ri].path, built[ri].out_path) {
-                    issues.push("failed to restore ${built[ri].out_path} from backup ${backups[ri].path}")
-                }
-            } else if !mvmap_remove_if_exists(backups[ri].path) {
-                issues.push("failed to remove backup ${backups[ri].path}")
-            }
-        } else if ri < committed {
-            if !mvmap_remove_if_exists(built[ri].out_path) {
-                issues.push("failed to remove partially committed ${built[ri].out_path}")
-            }
+            mvmap_rollback_restore_entry(built[ri].out_path, backups[ri].path, commit_rec, mut issues)
+        } else {
+            mvmap_rollback_remove_entry(built[ri].out_path, commit_rec, mut issues)
         }
         if ri < staged.len() && stage_live[ri] {
             if !mvmap_remove_if_exists(staged[ri]) {
@@ -748,18 +1000,40 @@ priv fn mvmap_format_rollback_error(primary: str, issues: [str]) -> str {
     bytes_to_str_lossy(out)
 }
 
+priv fn mvmap_abort_dump_single(
+    as_json: bool,
+    parent: str,
+    parent_existed: bool,
+    move dir_lock: MvmapDirLock,
+    primary_msg: str,
+) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let issues: Vec<str> = Vec.new<str>()
+    if mvmap_release_dir_lock(move dir_lock) is .Some(lock_issue) {
+        issues.push(move lock_issue)
+    }
+    if !parent_existed && issues.len() == 0u64 {
+        fs_remove_quiet(parent)
+    }
+    mvmap_emit_error(as_json, "io_error", mvmap_format_rollback_error(primary_msg, issues.view_of()))
+    1u8
+}
+
 priv fn mvmap_abort_dump_all(
     as_json: bool,
     out_dir: str,
     out_dir_existed: bool,
+    move dir_lock: MvmapDirLock,
     built: [MvmapBuilt],
     staged: [str],
     stage_live: [bool],
     backups: [MvmapBackupEntry],
-    committed: u64,
+    commits: [MvmapCommitRecord],
     primary_msg: str,
 ) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
-    let issues: Vec<str> = mvmap_rollback_dump_all(built, staged, stage_live, backups, committed)
+    let issues: Vec<str> = mvmap_rollback_dump_all(built, staged, stage_live, backups, commits)
+    if mvmap_release_dir_lock(move dir_lock) is .Some(lock_issue) {
+        issues.push(move lock_issue)
+    }
     if !out_dir_existed && issues.len() == 0u64 {
         if !mvmap_remove_if_exists(out_dir) {
             issues.push("failed to remove directory ${out_dir}")
@@ -770,12 +1044,9 @@ priv fn mvmap_abort_dump_all(
 }
 
 priv fn mvmap_run_dump_single(opts: MvmapDumpSingleOpts) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
-    let orig_stat: Option<std.sys.Stat> = match mvmap_inspect_dest(opts.out_path) {
-        .Ok(st) => st,
-        .Err(msg) => {
-            mvmap_emit_error(opts.as_json, "io_error", msg)
-            return 1u8
-        },
+    if pbase(opts.out_path) == MVMAP_LOCK_NAME {
+        mvmap_emit_error(opts.as_json, "io_error", "output path '${opts.out_path}' uses reserved lock filename '${MVMAP_LOCK_NAME}'")
+        return 1u8
     }
     let built: MvmapBuilt = match mvmap_build_one(opts.version, opts.mc_code, opts.out_path) {
         .Ok(b) => move b,
@@ -790,13 +1061,32 @@ priv fn mvmap_run_dump_single(opts: MvmapDumpSingleOpts) -> u8 needs { std.sys.S
         mvmap_emit_error(opts.as_json, "io_error", "failed to write ${built.out_path}")
         return 1u8
     }
-    let .Some(staged) = mvmap_stage_write_exclusive(parent, built.version, built.raw.view_of()) else {
-        if !parent_existed {
-            fs_remove_quiet(parent)
-        }
-        mvmap_emit_error(opts.as_json, "io_error", "failed to write ${built.out_path}")
-        return 1u8
+    let dir_lock: MvmapDirLock = match mvmap_acquire_dir_lock(parent) {
+        .Ok(lk) => move lk,
+        .Err(MvmapLockErr.Busy(msg)) => {
+            mvmap_emit_error(opts.as_json, "io_error", msg)
+            return 1u8
+        },
+        .Err(MvmapLockErr.Failed(msg)) => {
+            if !parent_existed {
+                fs_remove_quiet(parent)
+            }
+            mvmap_emit_error(opts.as_json, "io_error", msg)
+            return 1u8
+        },
     }
+    let orig_stat: Option<std.sys.Stat> = match mvmap_inspect_dest(built.out_path) {
+        .Ok(st) => st,
+        .Err(msg) => {
+            return mvmap_abort_dump_single(opts.as_json, parent, parent_existed, move dir_lock, msg)
+        },
+    }
+    let .Some((staged, _staged_stat)) = mvmap_stage_write_exclusive(parent, built.version, built.raw.view_of()) else {
+        return mvmap_abort_dump_single(opts.as_json, parent, parent_existed, move dir_lock, "failed to write ${built.out_path}")
+    }
+    // MvmapDirLock coordinates cooperating mvmap writers across check and commit.
+    // Neither POSIX nor Windows exposes a portable atomic rename-if-unchanged
+    // syscall against non-cooperating external writers replacing an existing file.
     let commit_res: Result<bool, str> = match orig_stat {
         .None => mvmap_publish_absent(staged, built.out_path),
         .Some(st) => match mvmap_verify_dest_unchanged(built.out_path, st) {
@@ -818,12 +1108,12 @@ priv fn mvmap_run_dump_single(opts: MvmapDumpSingleOpts) -> u8 needs { std.sys.S
         },
         .Err(msg) => {
             fs_remove_quiet(staged)
-            if !parent_existed {
-                fs_remove_quiet(parent)
-            }
-            mvmap_emit_error(opts.as_json, "io_error", msg)
-            return 1u8
+            return mvmap_abort_dump_single(opts.as_json, parent, parent_existed, move dir_lock, msg)
         },
+    }
+    if mvmap_release_dir_lock(move dir_lock) is .Some(lock_issue) {
+        mvmap_emit_error(opts.as_json, "io_error", lock_issue)
+        return 1u8
     }
     if opts.as_json {
         let jb: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -848,19 +1138,11 @@ priv fn mvmap_run_dump_all(opts: MvmapDumpAllOpts) -> u8 needs { std.sys.Stdio, 
         ("26.1.2", wire.MC_26_1_2),
     ]
     let built: Vec<MvmapBuilt> = Vec.with_capacity<MvmapBuilt>(3u64)
-    let initial_stats: Vec<Option<std.sys.Stat>> = Vec.with_capacity<Option<std.sys.Stat>>(3u64)
     let ti: u64 = 0u64
     while ti < 3u64 {
         let ver: str = targets[ti].0
         let code: u32 = targets[ti].1
         let dest: str = pjoin(opts.out_dir, "${ver}.mvmap")
-        match mvmap_inspect_dest(dest) {
-            .Ok(st) => initial_stats.push(st),
-            .Err(msg) => {
-                mvmap_emit_error(opts.as_json, "io_error", msg)
-                return 1u8
-            },
-        }
         match mvmap_build_one(ver, code, dest) {
             .Ok(item) => built.push(move item),
             .Err(e) => {
@@ -871,22 +1153,63 @@ priv fn mvmap_run_dump_all(opts: MvmapDumpAllOpts) -> u8 needs { std.sys.Stdio, 
         ti += 1u64
     }
 
-    let out_dir_existed: bool = fs_exists(opts.out_dir)
+    let out_dir_existed: bool = opts.out_dir.len() == 0u64 || opts.out_dir == "." || fs_exists(opts.out_dir)
     if !fs_mkdir_all(opts.out_dir) {
         mvmap_emit_error(opts.as_json, "io_error", "failed to create directory ${opts.out_dir}")
         return 1u8
     }
+    let dir_lock: MvmapDirLock = match mvmap_acquire_dir_lock(opts.out_dir) {
+        .Ok(lk) => move lk,
+        .Err(MvmapLockErr.Busy(msg)) => {
+            mvmap_emit_error(opts.as_json, "io_error", msg)
+            return 1u8
+        },
+        .Err(MvmapLockErr.Failed(msg)) => {
+            if !out_dir_existed {
+                fs_remove_quiet(opts.out_dir)
+            }
+            mvmap_emit_error(opts.as_json, "io_error", msg)
+            return 1u8
+        },
+    }
 
+    let initial_stats: Vec<Option<std.sys.Stat>> = Vec.with_capacity<Option<std.sys.Stat>>(built.len())
     let staged: Vec<str> = Vec.with_capacity<str>(built.len())
+    let staged_stats: Vec<std.sys.Stat> = Vec.with_capacity<std.sys.Stat>(built.len())
     let stage_live: Vec<bool> = Vec.with_capacity<bool>(built.len())
     let backups: Vec<MvmapBackupEntry> = Vec.with_capacity<MvmapBackupEntry>(built.len())
+    let commits: Vec<MvmapCommitRecord> = Vec.with_capacity<MvmapCommitRecord>(built.len())
+
+    // Inspect all destinations under the output-directory lock before staging.
+    let ii: u64 = 0u64
+    while ii < built.len() {
+        match mvmap_inspect_dest(built[ii].out_path) {
+            .Ok(st) => initial_stats.push(st),
+            .Err(msg) => {
+                return mvmap_abort_dump_all(
+                    opts.as_json,
+                    opts.out_dir,
+                    out_dir_existed,
+                    move dir_lock,
+                    built.view_of(),
+                    staged.view_of(),
+                    stage_live.view_of(),
+                    backups.view_of(),
+                    commits.view_of(),
+                    msg,
+                )
+            },
+        }
+        ii += 1u64
+    }
 
     // Stage all tables into exclusive sibling files before modifying any destination.
     let wi: u64 = 0u64
     while wi < built.len() {
         match mvmap_stage_write_exclusive(opts.out_dir, built[wi].version, built[wi].raw.view_of()) {
-            .Some(sp) => {
+            .Some((sp, st)) => {
                 staged.push(move sp)
+                staged_stats.push(st)
                 stage_live.push(true)
             },
             .None => {
@@ -895,11 +1218,12 @@ priv fn mvmap_run_dump_all(opts: MvmapDumpAllOpts) -> u8 needs { std.sys.Stdio, 
                     opts.as_json,
                     opts.out_dir,
                     out_dir_existed,
+                    move dir_lock,
                     built.view_of(),
                     staged.view_of(),
                     stage_live.view_of(),
                     backups.view_of(),
-                    0u64,
+                    commits.view_of(),
                     "failed to write ${failed_path}",
                 )
             },
@@ -931,11 +1255,12 @@ priv fn mvmap_run_dump_all(opts: MvmapDumpAllOpts) -> u8 needs { std.sys.Stdio, 
                         opts.as_json,
                         opts.out_dir,
                         out_dir_existed,
+                        move dir_lock,
                         built.view_of(),
                         staged.view_of(),
                         stage_live.view_of(),
                         backups.view_of(),
-                        0u64,
+                        commits.view_of(),
                         msg,
                     )
                 }
@@ -945,11 +1270,12 @@ priv fn mvmap_run_dump_all(opts: MvmapDumpAllOpts) -> u8 needs { std.sys.Stdio, 
                     opts.as_json,
                     opts.out_dir,
                     out_dir_existed,
+                    move dir_lock,
                     built.view_of(),
                     staged.view_of(),
                     stage_live.view_of(),
                     backups.view_of(),
-                    0u64,
+                    commits.view_of(),
                     msg,
                 )
             },
@@ -957,7 +1283,10 @@ priv fn mvmap_run_dump_all(opts: MvmapDumpAllOpts) -> u8 needs { std.sys.Stdio, 
         bi += 1u64
     }
 
-    // Publish all destinations after checking identity; roll back committed entries on failure.
+    // Publish all destinations after checking identity and record each published
+    // file's identity for guarded rollback. MvmapDirLock serializes cooperating
+    // mvmap writers; neither POSIX nor Windows provides a portable atomic
+    // rename-if-unchanged syscall against non-cooperating external writers.
     let ci: u64 = 0u64
     while ci < built.len() {
         let dest_path: str = built[ci].out_path.clone()
@@ -977,17 +1306,34 @@ priv fn mvmap_run_dump_all(opts: MvmapDumpAllOpts) -> u8 needs { std.sys.Stdio, 
         match commit_res {
             .Ok(still_live) => {
                 stage_live[ci] = still_live
+                let rec: MvmapCommitRecord = mvmap_capture_committed_stat(dest_path, staged_stats[ci])
+                commits.push(rec)
+                if rec is MvmapCommitRecord.CommittedChanged {
+                    return mvmap_abort_dump_all(
+                        opts.as_json,
+                        opts.out_dir,
+                        out_dir_existed,
+                        move dir_lock,
+                        built.view_of(),
+                        staged.view_of(),
+                        stage_live.view_of(),
+                        backups.view_of(),
+                        commits.view_of(),
+                        "output path '${dest_path}' changed after commit",
+                    )
+                }
             },
             .Err(msg) => {
                 return mvmap_abort_dump_all(
                     opts.as_json,
                     opts.out_dir,
                     out_dir_existed,
+                    move dir_lock,
                     built.view_of(),
                     staged.view_of(),
                     stage_live.view_of(),
                     backups.view_of(),
-                    ci,
+                    commits.view_of(),
                     msg,
                 )
             },
@@ -1004,6 +1350,11 @@ priv fn mvmap_run_dump_all(opts: MvmapDumpAllOpts) -> u8 needs { std.sys.Stdio, 
             fs_remove_quiet(staged[di])
         }
         di += 1u64
+    }
+
+    if mvmap_release_dir_lock(move dir_lock) is .Some(lock_issue) {
+        mvmap_emit_error(opts.as_json, "io_error", lock_issue)
+        return 1u8
     }
 
     let total_bytes: u64 = 0u64
