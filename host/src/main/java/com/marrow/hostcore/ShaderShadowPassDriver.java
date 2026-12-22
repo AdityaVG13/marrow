@@ -1,0 +1,2781 @@
+package com.marrow.hostcore;
+
+import com.marrow.hostcore.ShaderGbufferBridge.GlCallbacks;
+import com.marrow.hostcore.ShaderGbufferBridge.Lwjgl2GlCallbacks;
+import com.marrow.hostcore.ShaderGbufferBridge.Lwjgl3GlCallbacks;
+import com.marrow.hostcore.ShaderGbufferBridge.ShaderFrameUniforms;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
+import java.lang.reflect.Method;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.FloatBuffer;
+import java.util.Objects;
+
+/**
+ * Standalone real-time sun/moon shadow map pass orchestrator built directly on top of
+ * {@link ShaderGbufferBridge} with zero dependency on external shader or mod loaders.
+ *
+ * <p>Provides four cohesive primitives:
+ * <ul>
+ *   <li>{@link ShadowTarget}: manages square {@code shadowtex0}, pre-translucent
+ *       {@code shadowtex1}, {@code shadowcolor0}, {@code shadowcolor1}, hardware PCF compare
+ *       parameters, white border clamp, safe recreation on resolution change (including custom
+ *       sizes such as {@code 840}), and idempotent {@link ShadowTarget#destroy(ShadowGl)}.</li>
+ *   <li>{@link ShadowCamera}: computes sun-space (day, {@code sunAngle} in {@code [0.0, 0.5)}) or
+ *       moon-space (night, {@code sunAngle} in {@code [0.5, 1.0)}) orthographic matrices with
+ *       {@code shadowIntervalSize} texel snapping via
+ *       {@link ShaderFrameUniforms#computeShadowMatrices}, extracts normalized 6-plane
+ *       orthographic frustums ({@code [6][4]}), and performs fast world-space AABB culling for
+ *       chunks ({@code shadowDistance}) and entities ({@code shadowEntityRenderDistance}).</li>
+ *   <li>{@link #executeShadowPass}: exception-safe shadow pass execution with immediate
+ *       zero-allocation bypass when disabled or unconfigured, full GL state save/restore inside
+ *       {@code finally}, ordered {@code SOLID -> CUTOUT -> ENTITIES -> copy(shadowtex0->shadowtex1)
+ *       -> WATER} transitions, polygon-offset acne bias, and configurable frame interval.</li>
+ *   <li>{@link ChunkDrawFactory}: reflective {@link MethodHandle} chunk-draw bindings resolved
+ *       exclusively through {@link SymbolTable} for Minecraft {@code 1.7.10}, {@code 1.21.1},
+ *       and {@code 26.1.2} (zero hardcoded obfuscated names, zero compile-time LWJGL or JOML
+ *       imports).</li>
+ * </ul>
+ *
+ * <p>All instance methods are single-threaded and must be called on the active OpenGL context
+ * thread.
+ */
+public final class ShaderShadowPassDriver {
+
+    // -----------------------------------------------------------------------
+    // OpenGL constants (zero compile-time org.lwjgl.* dependency)
+    // -----------------------------------------------------------------------
+
+    public static final int GL_NONE = ShaderGbufferBridge.GL_NONE;
+    public static final int GL_FALSE = 0;
+    public static final int GL_TRUE = 1;
+    public static final int GL_DEPTH_BUFFER_BIT = ShaderGbufferBridge.GL_DEPTH_BUFFER_BIT;
+    public static final int GL_COLOR_BUFFER_BIT = 0x4000;
+    public static final int GL_LEQUAL = 0x0203;
+    public static final int GL_FRONT = 0x0404;
+    public static final int GL_BACK = 0x0405;
+    public static final int GL_CULL_FACE = 0x0B44;
+    public static final int GL_CULL_FACE_MODE = 0x0B45;
+    public static final int GL_DEPTH_TEST = 0x0B71;
+    public static final int GL_DEPTH_WRITEMASK = 0x0B72;
+    public static final int GL_DEPTH_FUNC = 0x0B74;
+    public static final int GL_VIEWPORT = ShaderGbufferBridge.GL_VIEWPORT;
+    public static final int GL_COLOR_WRITEMASK = 0x0C23;
+    public static final int GL_TEXTURE_2D = ShaderGbufferBridge.GL_TEXTURE_2D;
+    public static final int GL_TEXTURE_BORDER_COLOR = 0x1004;
+    public static final int GL_UNSIGNED_BYTE = 0x1401;
+    public static final int GL_UNSIGNED_INT = 0x1405;
+    public static final int GL_FLOAT = 0x1406;
+    public static final int GL_DEPTH_COMPONENT = 0x1902;
+    public static final int GL_RGBA = 0x1908;
+    public static final int GL_NEAREST = ShaderGbufferBridge.GL_NEAREST;
+    public static final int GL_LINEAR = 0x2601;
+    public static final int GL_TEXTURE_MAG_FILTER = 0x2800;
+    public static final int GL_TEXTURE_MIN_FILTER = 0x2801;
+    public static final int GL_TEXTURE_WRAP_S = 0x2802;
+    public static final int GL_TEXTURE_WRAP_T = 0x2803;
+    public static final int GL_POLYGON_OFFSET_UNITS = 0x2A00;
+    public static final int GL_POLYGON_OFFSET_FILL = 0x8037;
+    public static final int GL_POLYGON_OFFSET_FACTOR = 0x8038;
+    public static final int GL_RGBA8 = 0x8058;
+    public static final int GL_TEXTURE_BINDING_2D = 0x8069;
+    public static final int GL_CLAMP_TO_BORDER = 0x812D;
+    public static final int GL_DEPTH_COMPONENT24 = 0x81A6;
+    public static final int GL_TEXTURE0 = ShaderGbufferBridge.GL_TEXTURE0;
+    public static final int GL_ACTIVE_TEXTURE = 0x84E0;
+    public static final int GL_TEXTURE_COMPARE_MODE = 0x884C;
+    public static final int GL_TEXTURE_COMPARE_FUNC = 0x884D;
+    public static final int GL_COMPARE_REF_TO_TEXTURE = 0x884E;
+    public static final int GL_CURRENT_PROGRAM = ShaderGbufferBridge.GL_CURRENT_PROGRAM;
+    public static final int GL_FRAMEBUFFER_BINDING = ShaderGbufferBridge.GL_FRAMEBUFFER_BINDING;
+    public static final int GL_READ_FRAMEBUFFER = ShaderGbufferBridge.GL_READ_FRAMEBUFFER;
+    public static final int GL_DRAW_FRAMEBUFFER = ShaderGbufferBridge.GL_DRAW_FRAMEBUFFER;
+    public static final int GL_READ_FRAMEBUFFER_BINDING = ShaderGbufferBridge.GL_READ_FRAMEBUFFER_BINDING;
+    public static final int GL_DEPTH_COMPONENT32F = 0x8CAC;
+    public static final int GL_FRAMEBUFFER_COMPLETE = 0x8CD5;
+    public static final int GL_COLOR_ATTACHMENT0 = ShaderGbufferBridge.GL_COLOR_ATTACHMENT0;
+    public static final int GL_COLOR_ATTACHMENT1 = ShaderGbufferBridge.GL_COLOR_ATTACHMENT0 + 1;
+    public static final int GL_DEPTH_ATTACHMENT = 0x8D00;
+    public static final int GL_FRAMEBUFFER = ShaderGbufferBridge.GL_FRAMEBUFFER;
+
+    // -----------------------------------------------------------------------
+    // Shadow pass defaults
+    // -----------------------------------------------------------------------
+
+    /** Custom shadow map resolution commonly requested by lightweight shader packs (for example 840x840). */
+    public static final int SHADOW_RES_840 = 840;
+    /** Standard 1024x1024 shadow map resolution. */
+    public static final int SHADOW_RES_1024 = ShaderGbufferBridge.SHADOW_RES_1024;
+    /** Standard 2048x2048 shadow map resolution. */
+    public static final int SHADOW_RES_2048 = ShaderGbufferBridge.SHADOW_RES_2048;
+    /** High 4096x4096 shadow map resolution. */
+    public static final int SHADOW_RES_4096 = ShaderGbufferBridge.SHADOW_RES_4096;
+    /** Minimum valid square shadow map dimension in texels. */
+    public static final int MIN_SHADOW_RESOLUTION = 1;
+    /** Maximum valid square shadow map dimension in texels. */
+    public static final int MAX_SHADOW_RESOLUTION = ShaderGbufferBridge.MAX_SHADOW_RESOLUTION;
+    /** Default {@code glPolygonOffset} slope-scale factor to reduce shadow acne. */
+    public static final float DEFAULT_POLYGON_OFFSET_FACTOR = 2.0f;
+    /** Default {@code glPolygonOffset} constant depth units to reduce shadow acne. */
+    public static final float DEFAULT_POLYGON_OFFSET_UNITS = 4.0f;
+    /** Default shadow update cadence ({@code 1} = every frame). */
+    public static final int DEFAULT_SHADOW_PASS_INTERVAL = 1;
+    /** Upper bound accepted by {@link #setShadowPassInterval(int)}. */
+    public static final int MAX_SHADOW_PASS_INTERVAL = 60;
+    /** Number of shadow color attachments ({@code shadowcolor0}, {@code shadowcolor1}). */
+    public static final int SHADOW_COLOR_COUNT = 2;
+
+    private static final float[] DEPTH_BORDER_WHITE = new float[] { 1.0f, 1.0f, 1.0f, 1.0f };
+    private static final float[] COLOR_BORDER_CLEAR = new float[] { 1.0f, 1.0f, 1.0f, 0.0f };
+    private static final int[] SHADOW_COLOR_DRAW_BUFFERS = new int[] {
+        GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1
+    };
+    private static final int[] NONE_DRAW_BUFFERS = new int[] { GL_NONE };
+
+    // -----------------------------------------------------------------------
+    // Driver instance state
+    // -----------------------------------------------------------------------
+
+    private final HostDiagRing diag;
+    private final ShadowTarget target;
+    private final ShadowCamera camera;
+
+    private int externalShadowFbo;
+    private int externalDepthCopyFbo;
+    private int externalResolution;
+    private boolean useExternalTarget;
+    private boolean hasColorAttachments = true;
+
+    private float sunPathRotationDeg;
+    private float shadowDistance = ShaderGbufferBridge.DEFAULT_SHADOW_DISTANCE;
+    private float shadowEntityRenderDistance = ShaderGbufferBridge.DEFAULT_SHADOW_DISTANCE;
+    private float shadowIntervalSize = ShaderGbufferBridge.DEFAULT_SHADOW_INTERVAL_SIZE;
+    private boolean shadowConfigExplicit;
+
+    private float polygonOffsetFactor = DEFAULT_POLYGON_OFFSET_FACTOR;
+    private float polygonOffsetUnits = DEFAULT_POLYGON_OFFSET_UNITS;
+    private boolean polygonOffsetEnabled = true;
+    private boolean cullingEnabled;
+    private int cullFaceMode = GL_BACK;
+
+    private int shadowPassInterval = DEFAULT_SHADOW_PASS_INTERVAL;
+    private long intervalCounter;
+    private long completedPasses;
+    private long skippedPasses;
+    private long shadowTex1CopyCount;
+    private boolean inShadowPass;
+
+    // Reusable per-pass saved GL state scratch (zero per-frame heap allocation).
+    private final int[] savedViewport = new int[4];
+    private final boolean[] savedColorMask = new boolean[4];
+
+    /** Creates a shadow pass driver without a diagnostic ring. */
+    public ShaderShadowPassDriver() {
+        this(null);
+    }
+
+    /** Creates a shadow pass driver that records warnings and binding notices to {@code diag}. */
+    public ShaderShadowPassDriver(HostDiagRing diag) {
+        this.diag = diag;
+        this.target = new ShadowTarget(diag);
+        this.camera = new ShadowCamera();
+    }
+
+    /** Returns the managed {@link ShadowTarget} owned by this driver. */
+    public ShadowTarget target() {
+        return target;
+    }
+
+    /** Returns the reusable {@link ShadowCamera} owned by this driver. */
+    public ShadowCamera camera() {
+        return camera;
+    }
+
+    /**
+     * Ensures the managed {@link ShadowTarget} is allocated at {@code resolution} using the
+     * current hardware-filtering and depth-precision flags. Switches away from any external
+     * target binding.
+     */
+    public boolean ensureTarget(ShadowGl gl, int resolution) {
+        return ensureTarget(gl, resolution, target.isHardwareFiltering(), target.isFloatDepth());
+    }
+
+    /**
+     * Ensures the managed {@link ShadowTarget} is allocated at {@code resolution} with the
+     * requested {@code shadowHardwareFiltering} mode.
+     */
+    public boolean ensureTarget(ShadowGl gl, int resolution, boolean hardwareFiltering) {
+        return ensureTarget(gl, resolution, hardwareFiltering, target.isFloatDepth());
+    }
+
+    /**
+     * Ensures the managed {@link ShadowTarget} is allocated at {@code resolution} with the
+     * requested {@code shadowHardwareFiltering} and 32-bit float depth flags.
+     */
+    public boolean ensureTarget(ShadowGl gl, int resolution, boolean hardwareFiltering, boolean floatDepth) {
+        useExternalTarget = false;
+        externalShadowFbo = 0;
+        externalDepthCopyFbo = 0;
+        externalResolution = 0;
+        hasColorAttachments = true;
+        return target.ensureCreated(gl, resolution, hardwareFiltering, floatDepth);
+    }
+
+    /** Destroys the managed {@link ShadowTarget} resources (idempotent). */
+    public void destroyTarget(ShadowGl gl) {
+        target.destroy(gl);
+    }
+
+    /**
+     * Attaches an externally owned shadow FBO (for example allocated by native {@code marrow.dll}).
+     * Passing {@code shadowFbo <= 0} disables the external binding and leaves the active shadow
+     * FBO at {@code 0} until reconfigured.
+     */
+    public void setExternalShadowTarget(
+            int shadowFbo, int shadowDepthCopyFbo, int resolution, boolean hasColorAttachments) {
+        if (shadowFbo <= 0) {
+            clearExternalShadowTarget();
+            return;
+        }
+        validateResolution(resolution);
+        this.externalShadowFbo = shadowFbo;
+        this.externalDepthCopyFbo = Math.max(0, shadowDepthCopyFbo);
+        this.externalResolution = resolution;
+        this.hasColorAttachments = hasColorAttachments;
+        this.useExternalTarget = true;
+    }
+
+    /** Clears any external shadow target binding so the managed {@link ShadowTarget} is used. */
+    public void clearExternalShadowTarget() {
+        this.useExternalTarget = false;
+        this.externalShadowFbo = 0;
+        this.externalDepthCopyFbo = 0;
+        this.externalResolution = 0;
+        this.hasColorAttachments = true;
+    }
+
+    /** Returns the currently active shadow FBO handle, or {@code 0} when unavailable. */
+    public int activeShadowFbo() {
+        if (useExternalTarget) {
+            return externalShadowFbo;
+        }
+        return target.isValid() ? target.shadowFbo() : 0;
+    }
+
+    /** Returns the active square shadow resolution in texels, or {@code 0} when unconfigured. */
+    public int activeShadowResolution() {
+        if (useExternalTarget) {
+            return externalResolution;
+        }
+        return target.isValid() ? target.resolution() : 0;
+    }
+
+    /** Configures sun path tilt, chunk shadow distance, entity shadow distance, and snap interval. */
+    public void configureShadow(
+            float sunPathRotationDeg,
+            float shadowDistance,
+            float shadowEntityRenderDistance,
+            float shadowIntervalSize) {
+        this.sunPathRotationDeg = Float.isFinite(sunPathRotationDeg) ? sunPathRotationDeg : 0.0f;
+        this.shadowDistance = sanitizeShadowDistance(shadowDistance);
+        this.shadowEntityRenderDistance = sanitizeEntityDistance(shadowEntityRenderDistance, this.shadowDistance);
+        this.shadowIntervalSize = (Float.isFinite(shadowIntervalSize) && shadowIntervalSize >= 0.0f)
+                ? shadowIntervalSize
+                : ShaderGbufferBridge.DEFAULT_SHADOW_INTERVAL_SIZE;
+        this.shadowConfigExplicit = true;
+    }
+
+    /** Configures {@code glPolygonOffset} slope-scale factor and constant units for shadow acne bias. */
+    public void setPolygonOffset(boolean enabled, float factor, float units) {
+        this.polygonOffsetEnabled = enabled;
+        this.polygonOffsetFactor = Float.isFinite(factor) ? factor : 0.0f;
+        this.polygonOffsetUnits = Float.isFinite(units) ? units : 0.0f;
+    }
+
+    /** Configures face culling inside the shadow pass (disabled by default to prevent light leaks). */
+    public void setFaceCulling(boolean enabled, int mode) {
+        this.cullingEnabled = enabled;
+        this.cullFaceMode = (mode == GL_FRONT || mode == GL_BACK) ? mode : GL_BACK;
+    }
+
+    /**
+     * Sets how often the shadow pass runs ({@code 1} = every frame, {@code 2} = every second frame).
+     */
+    public void setShadowPassInterval(int interval) {
+        if (interval < 1 || interval > MAX_SHADOW_PASS_INTERVAL) {
+            throw new IllegalArgumentException(
+                    "shadowPassInterval must be in [1, " + MAX_SHADOW_PASS_INTERVAL + "]: " + interval);
+        }
+        if (this.shadowPassInterval != interval) {
+            this.shadowPassInterval = interval;
+            this.intervalCounter = 0L;
+        }
+    }
+
+    /** Returns the configured shadow pass interval ({@code >= 1}). */
+    public int shadowPassInterval() {
+        return shadowPassInterval;
+    }
+
+    /** Resets the interval phase so the next enabled shadow pass executes immediately. */
+    public void resetPassInterval() {
+        this.intervalCounter = 0L;
+    }
+
+    /** Returns whether a shadow pass is currently executing on this driver. */
+    public boolean isInShadowPass() {
+        return inShadowPass;
+    }
+
+    /** Returns the total number of completed shadow passes. */
+    public long completedPasses() {
+        return completedPasses;
+    }
+
+    /** Returns the total number of shadow passes skipped due to {@link #shadowPassInterval()}. */
+    public long skippedPasses() {
+        return skippedPasses;
+    }
+
+    /** Returns the total number of {@code shadowtex0 -> shadowtex1} depth copies performed. */
+    public long shadowTex1CopyCount() {
+        return shadowTex1CopyCount;
+    }
+
+    /**
+     * Returns {@code true} when at least one shadow stage on {@code bridge} resolves to a live
+     * OpenGL shader program ({@code > 0}).
+     */
+    public static boolean hasShadowProgram(ShaderGbufferBridge bridge) {
+        if (bridge == null) {
+            return false;
+        }
+        return bridge.getResolvedProgramId(ShaderGbufferBridge.STAGE_SHADOW) > 0
+                || bridge.getResolvedProgramId(ShaderGbufferBridge.STAGE_SHADOW_SOLID) > 0
+                || bridge.getResolvedProgramId(ShaderGbufferBridge.STAGE_SHADOW_CUTOUT) > 0
+                || bridge.getResolvedProgramId(ShaderGbufferBridge.STAGE_SHADOW_ENTITIES) > 0
+                || bridge.getResolvedProgramId(ShaderGbufferBridge.STAGE_SHADOW_WATER) > 0;
+    }
+
+    /**
+     * Executes one full real-time shadow pass with strict exception safety.
+     *
+     * <p>Returns {@code false} immediately with zero OpenGL calls when {@code bridge} or {@code gl}
+     * is {@code null}, {@code !bridge.isEnabled()}, no active shadow FBO is configured
+     * ({@code shadowFbo == 0}), no shadow stage program is bound ({@code shadowProgram == 0}), a
+     * pass is already executing re-entrantly, or the current frame is skipped by
+     * {@link #shadowPassInterval()}.
+     *
+     * <p>Every saved host GL binding (read/draw FBO, active program, viewport, cull face and mode,
+     * depth test/mask/func, polygon offset enable/factor/units, and color write mask) is restored
+     * inside {@code finally} even when a draw callback throws.
+     *
+     * @return {@code true} when the shadow pass executed and completed; {@code false} when bypassed.
+     */
+    public boolean executeShadowPass(
+            ShaderGbufferBridge bridge,
+            ShadowGl gl,
+            ShadowDrawCallback drawOpaque,
+            ShadowDrawCallback drawCutout,
+            ShadowDrawCallback drawEntities,
+            ShadowDrawCallback drawWater) {
+        if (bridge == null || gl == null || !bridge.isEnabled()) {
+            return false;
+        }
+        int shadowFbo = activeShadowFbo();
+        int resolution = activeShadowResolution();
+        int depthCopyFbo = useExternalTarget ? externalDepthCopyFbo : (target.isValid() ? target.shadowDepthCopyFbo() : 0);
+        if (shadowFbo <= 0 || resolution <= 0 || !hasShadowProgram(bridge)) {
+            return false;
+        }
+        if (inShadowPass) {
+            logWarn(diag, "SHADOW_PASS_REENTRANT", "executeShadowPass ignored re-entrant invocation");
+            return false;
+        }
+        if (shadowPassInterval > 1 && (intervalCounter % shadowPassInterval) != 0L) {
+            intervalCounter++;
+            skippedPasses++;
+            return false;
+        }
+
+        // Save all host GL state before mutating any pipeline binding.
+        final int savedDrawFbo = gl.getInteger(GL_FRAMEBUFFER_BINDING);
+        final int savedReadFbo = gl.getInteger(GL_READ_FRAMEBUFFER_BINDING);
+        final int savedProgram = gl.getInteger(GL_CURRENT_PROGRAM);
+        final boolean savedHasViewport = gl.getViewport(savedViewport);
+        final boolean savedCullEnabled = gl.isEnabled(GL_CULL_FACE);
+        final int savedCullMode = gl.getInteger(GL_CULL_FACE_MODE);
+        final boolean savedDepthTestEnabled = gl.isEnabled(GL_DEPTH_TEST);
+        final boolean savedDepthMask = gl.getBoolean(GL_DEPTH_WRITEMASK);
+        final int savedDepthFunc = gl.getInteger(GL_DEPTH_FUNC);
+        final boolean savedPolyOffsetEnabled = gl.isEnabled(GL_POLYGON_OFFSET_FILL);
+        final float savedPolyOffsetFactor = gl.getFloat(GL_POLYGON_OFFSET_FACTOR);
+        final float savedPolyOffsetUnits = gl.getFloat(GL_POLYGON_OFFSET_UNITS);
+        savedColorMask[0] = true;
+        savedColorMask[1] = true;
+        savedColorMask[2] = true;
+        savedColorMask[3] = true;
+        gl.getBooleanv(GL_COLOR_WRITEMASK, savedColorMask);
+
+        boolean enteredBridge = false;
+        Throwable primaryFailure = null;
+        inShadowPass = true;
+        try {
+            bridge.setShadowFbo(shadowFbo);
+            bridge.setShadowResolution(resolution);
+            if (shadowConfigExplicit) {
+                bridge.configureShadow(sunPathRotationDeg, shadowDistance, shadowIntervalSize);
+            }
+            ShaderFrameUniforms uniforms = bridge.getUniforms();
+            uniforms.computeCelestialPositions(uniforms.sunAngle, sunPathRotationDeg);
+
+            enteredBridge = bridge.beginShadowPass();
+            if (!enteredBridge) {
+                return false;
+            }
+            camera.extractFromUniforms(
+                    uniforms, sunPathRotationDeg, shadowDistance, shadowEntityRenderDistance, shadowIntervalSize);
+
+            if (gl.getBoundFramebuffer() != shadowFbo) {
+                gl.bindFramebuffer(GL_FRAMEBUFFER, shadowFbo);
+            }
+            gl.viewport(0, 0, resolution, resolution);
+            gl.drawBuffers(hasColorAttachments ? SHADOW_COLOR_DRAW_BUFFERS : NONE_DRAW_BUFFERS);
+            gl.colorMask(true, true, true, true);
+            gl.depthMask(true);
+            gl.enable(GL_DEPTH_TEST);
+            gl.depthFunc(GL_LEQUAL);
+            if (cullingEnabled) {
+                gl.enable(GL_CULL_FACE);
+                gl.cullFace(cullFaceMode);
+            } else {
+                gl.disable(GL_CULL_FACE);
+            }
+
+            if (hasColorAttachments) {
+                gl.clearColor(1.0f, 1.0f, 1.0f, 0.0f);
+                gl.clearDepth(1.0);
+                gl.clear(GL_DEPTH_BUFFER_BIT | GL_COLOR_BUFFER_BIT);
+            } else {
+                gl.clearDepth(1.0);
+                gl.clear(GL_DEPTH_BUFFER_BIT);
+            }
+
+            if (polygonOffsetEnabled) {
+                gl.enable(GL_POLYGON_OFFSET_FILL);
+                gl.polygonOffset(polygonOffsetFactor, polygonOffsetUnits);
+            } else {
+                gl.disable(GL_POLYGON_OFFSET_FILL);
+            }
+
+            runStage(bridge, ShaderGbufferBridge.STAGE_SHADOW_SOLID, drawOpaque);
+            runStage(bridge, ShaderGbufferBridge.STAGE_SHADOW_CUTOUT, drawCutout);
+            runStage(bridge, ShaderGbufferBridge.STAGE_SHADOW_ENTITIES, drawEntities);
+
+            if (depthCopyFbo > 0 && depthCopyFbo != shadowFbo) {
+                gl.blitDepth(shadowFbo, depthCopyFbo, resolution, resolution, resolution, resolution);
+                shadowTex1CopyCount++;
+            }
+
+            runStage(bridge, ShaderGbufferBridge.STAGE_SHADOW_WATER, drawWater);
+
+            completedPasses++;
+            intervalCounter++;
+            return true;
+        } catch (Throwable t) {
+            primaryFailure = t;
+            throw rethrowUnchecked(t);
+        } finally {
+            Throwable restoreFailure = null;
+            if (enteredBridge) {
+                try {
+                    bridge.endShadowPass();
+                } catch (Throwable t) {
+                    restoreFailure = recordRestoreFailure(
+                            diag, "executeShadowPass.endShadowPass", primaryFailure, restoreFailure, t);
+                }
+            }
+            try {
+                gl.polygonOffset(savedPolyOffsetFactor, savedPolyOffsetUnits);
+                setCap(gl, GL_POLYGON_OFFSET_FILL, savedPolyOffsetEnabled);
+            } catch (Throwable t) {
+                restoreFailure = recordRestoreFailure(
+                        diag, "executeShadowPass.polygonOffset", primaryFailure, restoreFailure, t);
+            }
+            try {
+                gl.colorMask(savedColorMask[0], savedColorMask[1], savedColorMask[2], savedColorMask[3]);
+            } catch (Throwable t) {
+                restoreFailure = recordRestoreFailure(
+                        diag, "executeShadowPass.colorMask", primaryFailure, restoreFailure, t);
+            }
+            try {
+                gl.depthFunc(savedDepthFunc);
+                gl.depthMask(savedDepthMask);
+                setCap(gl, GL_DEPTH_TEST, savedDepthTestEnabled);
+            } catch (Throwable t) {
+                restoreFailure = recordRestoreFailure(
+                        diag, "executeShadowPass.depthState", primaryFailure, restoreFailure, t);
+            }
+            try {
+                gl.cullFace(savedCullMode);
+                setCap(gl, GL_CULL_FACE, savedCullEnabled);
+            } catch (Throwable t) {
+                restoreFailure = recordRestoreFailure(
+                        diag, "executeShadowPass.cullState", primaryFailure, restoreFailure, t);
+            }
+            if (savedHasViewport) {
+                try {
+                    gl.viewport(savedViewport[0], savedViewport[1], savedViewport[2], savedViewport[3]);
+                } catch (Throwable t) {
+                    restoreFailure = recordRestoreFailure(
+                            diag, "executeShadowPass.viewport", primaryFailure, restoreFailure, t);
+                }
+            }
+            try {
+                if (gl.getBoundProgram() != savedProgram) {
+                    gl.useProgram(savedProgram);
+                }
+            } catch (Throwable t) {
+                restoreFailure = recordRestoreFailure(
+                        diag, "executeShadowPass.useProgram", primaryFailure, restoreFailure, t);
+            }
+            try {
+                restoreReadDrawFbos(gl, savedReadFbo, savedDrawFbo, diag);
+            } catch (Throwable t) {
+                restoreFailure = recordRestoreFailure(
+                        diag, "executeShadowPass.bindFramebuffer", primaryFailure, restoreFailure, t);
+            } finally {
+                inShadowPass = false;
+            }
+            if (primaryFailure == null && restoreFailure != null) {
+                throw rethrowUnchecked(restoreFailure);
+            }
+        }
+    }
+
+    private void runStage(ShaderGbufferBridge bridge, int stage, ShadowDrawCallback callback) {
+        if (callback == null) {
+            return;
+        }
+        bridge.beginStage(stage);
+        try {
+            callback.draw(camera);
+        } finally {
+            bridge.endStage();
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // ShadowDrawCallback & ShadowDrawBundle
+    // -----------------------------------------------------------------------
+
+    /** Draw callback invoked for one shadow sub-stage with the active {@link ShadowCamera}. */
+    @FunctionalInterface
+    public interface ShadowDrawCallback {
+        /** Submits geometry for the active shadow sub-stage. */
+        void draw(ShadowCamera camera);
+    }
+
+    /** Immutable triple of terrain chunk callbacks (opaque, cutout, translucent water). */
+    public static final class ShadowDrawBundle {
+        private final ShadowDrawCallback opaque;
+        private final ShadowDrawCallback cutout;
+        private final ShadowDrawCallback water;
+
+        /** Creates a draw bundle; any slot may be {@code null} when unused by the version. */
+        public ShadowDrawBundle(
+                ShadowDrawCallback opaque, ShadowDrawCallback cutout, ShadowDrawCallback water) {
+            this.opaque = opaque;
+            this.cutout = cutout;
+            this.water = water;
+        }
+
+        /** Callback bound during {@link ShaderGbufferBridge#STAGE_SHADOW_SOLID}, or {@code null}. */
+        public ShadowDrawCallback opaque() {
+            return opaque;
+        }
+
+        /** Callback bound during {@link ShaderGbufferBridge#STAGE_SHADOW_CUTOUT}, or {@code null}. */
+        public ShadowDrawCallback cutout() {
+            return cutout;
+        }
+
+        /** Callback bound during {@link ShaderGbufferBridge#STAGE_SHADOW_WATER}, or {@code null}. */
+        public ShadowDrawCallback water() {
+            return water;
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // ShadowTarget (FBO + shadowtex0/1 + shadowcolor0/1 lifecycle)
+    // -----------------------------------------------------------------------
+
+    /**
+     * Owns the OpenGL framebuffer objects and square textures for the shadow pass:
+     * {@code shadowtex0} (all casters), {@code shadowtex1} (pre-translucent depth snapshot via a
+     * dedicated depth-copy FBO), and {@code shadowcolor0..1} (translucent tinted shadows).
+     */
+    public static final class ShadowTarget {
+        private final HostDiagRing diag;
+
+        private int resolution;
+        private boolean hardwareFiltering;
+        private boolean floatDepth;
+        private int shadowFbo;
+        private int shadowDepthCopyFbo;
+        private int shadowTex0;
+        private int shadowTex1;
+        private int shadowColor0;
+        private int shadowColor1;
+        private boolean valid;
+        private int createCount;
+
+        /** Creates an unallocated shadow target without a diagnostic ring. */
+        public ShadowTarget() {
+            this(null);
+        }
+
+        /** Creates an unallocated shadow target reporting failures to {@code diag}. */
+        public ShadowTarget(HostDiagRing diag) {
+            this.diag = diag;
+        }
+
+        /** Returns {@code true} when all textures and framebuffers are allocated and complete. */
+        public boolean isValid() {
+            return valid;
+        }
+
+        /** Returns the allocated square resolution in texels, or {@code 0} when destroyed. */
+        public int resolution() {
+            return resolution;
+        }
+
+        /** Returns whether hardware PCF depth comparison ({@code GL_COMPARE_REF_TO_TEXTURE}) is enabled. */
+        public boolean isHardwareFiltering() {
+            return hardwareFiltering;
+        }
+
+        /** Returns whether {@code GL_DEPTH_COMPONENT32F} is used instead of {@code GL_DEPTH_COMPONENT24}. */
+        public boolean isFloatDepth() {
+            return floatDepth;
+        }
+
+        /** Returns the primary shadow framebuffer handle, or {@code 0}. */
+        public int shadowFbo() {
+            return shadowFbo;
+        }
+
+        /** Returns the auxiliary framebuffer attaching {@code shadowtex1} as depth target, or {@code 0}. */
+        public int shadowDepthCopyFbo() {
+            return shadowDepthCopyFbo;
+        }
+
+        /** Returns the {@code shadowtex0} texture handle (all shadow casters), or {@code 0}. */
+        public int shadowTex0() {
+            return shadowTex0;
+        }
+
+        /** Returns the {@code shadowtex1} texture handle (opaque-only snapshot), or {@code 0}. */
+        public int shadowTex1() {
+            return shadowTex1;
+        }
+
+        /** Returns the {@code shadowcolor0} texture handle, or {@code 0}. */
+        public int shadowColor0() {
+            return shadowColor0;
+        }
+
+        /** Returns the {@code shadowcolor1} texture handle, or {@code 0}. */
+        public int shadowColor1() {
+            return shadowColor1;
+        }
+
+        /** Returns how many full allocations have succeeded on this target. */
+        public int createCount() {
+            return createCount;
+        }
+
+        /** Allocates or resizes the target using current filtering and depth-precision flags. */
+        public boolean ensureCreated(ShadowGl gl, int resolution) {
+            return ensureCreated(gl, resolution, this.hardwareFiltering, this.floatDepth);
+        }
+
+        /** Allocates or resizes the target with explicit {@code shadowHardwareFiltering}. */
+        public boolean ensureCreated(ShadowGl gl, int resolution, boolean hardwareFiltering) {
+            return ensureCreated(gl, resolution, hardwareFiltering, this.floatDepth);
+        }
+
+        /**
+         * Allocates or recreates all shadow attachments when absent, resized, or when depth
+         * precision changes. Toggling {@code hardwareFiltering} at the same resolution and format
+         * updates texture compare parameters in place without reallocating handles.
+         *
+         * <p>If creation fails partway through (or a framebuffer reports incomplete status), every
+         * newly allocated handle is deleted before returning {@code false}.
+         */
+        public boolean ensureCreated(
+                ShadowGl gl, int resolution, boolean hardwareFiltering, boolean floatDepth) {
+            Objects.requireNonNull(gl, "gl");
+            validateResolution(resolution);
+
+            if (valid && this.resolution == resolution && this.floatDepth == floatDepth) {
+                if (this.hardwareFiltering == hardwareFiltering) {
+                    return true;
+                }
+                int prevActiveTex = gl.getInteger(GL_ACTIVE_TEXTURE);
+                gl.activeTexture(GL_TEXTURE0);
+                int prevTex2D = gl.getInteger(GL_TEXTURE_BINDING_2D);
+                try {
+                    gl.bindTexture2D(shadowTex0);
+                    applyDepthFiltering(gl, hardwareFiltering);
+                    gl.bindTexture2D(shadowTex1);
+                    applyDepthFiltering(gl, hardwareFiltering);
+                    this.hardwareFiltering = hardwareFiltering;
+                    return true;
+                } finally {
+                    gl.bindTexture2D(prevTex2D);
+                    gl.activeTexture(prevActiveTex);
+                }
+            }
+
+            destroy(gl);
+
+            int prevDrawFbo = gl.getInteger(GL_FRAMEBUFFER_BINDING);
+            int prevReadFbo = gl.getInteger(GL_READ_FRAMEBUFFER_BINDING);
+            int prevActiveTex = gl.getInteger(GL_ACTIVE_TEXTURE);
+            gl.activeTexture(GL_TEXTURE0);
+            int prevTex2D = gl.getInteger(GL_TEXTURE_BINDING_2D);
+
+            boolean ok = false;
+            try {
+                this.shadowTex0 = createDepthTexture(gl, resolution, hardwareFiltering, floatDepth);
+                if (this.shadowTex0 <= 0) {
+                    logWarn(diag, "SHADOW_TEX_ALLOC_FAIL", "Failed to allocate shadowtex0 at " + resolution);
+                    return false;
+                }
+                this.shadowTex1 = createDepthTexture(gl, resolution, hardwareFiltering, floatDepth);
+                if (this.shadowTex1 <= 0) {
+                    logWarn(diag, "SHADOW_TEX_ALLOC_FAIL", "Failed to allocate shadowtex1 at " + resolution);
+                    return false;
+                }
+                this.shadowColor0 = createColorTexture(gl, resolution);
+                if (this.shadowColor0 <= 0) {
+                    logWarn(diag, "SHADOW_TEX_ALLOC_FAIL", "Failed to allocate shadowcolor0 at " + resolution);
+                    return false;
+                }
+                this.shadowColor1 = createColorTexture(gl, resolution);
+                if (this.shadowColor1 <= 0) {
+                    logWarn(diag, "SHADOW_TEX_ALLOC_FAIL", "Failed to allocate shadowcolor1 at " + resolution);
+                    return false;
+                }
+
+                this.shadowFbo = gl.genFramebuffer();
+                if (this.shadowFbo <= 0) {
+                    logWarn(diag, "SHADOW_FBO_ALLOC_FAIL", "Failed to allocate shadowFbo");
+                    return false;
+                }
+                gl.bindFramebuffer(GL_FRAMEBUFFER, this.shadowFbo);
+                gl.framebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, this.shadowTex0, 0);
+                gl.framebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, this.shadowColor0, 0);
+                gl.framebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, this.shadowColor1, 0);
+                gl.drawBuffers(SHADOW_COLOR_DRAW_BUFFERS);
+                gl.readBuffer(GL_NONE);
+                int status = gl.checkFramebufferStatus(GL_FRAMEBUFFER);
+                if (status != GL_FRAMEBUFFER_COMPLETE) {
+                    logWarn(diag, "SHADOW_FBO_INCOMPLETE",
+                            "shadowFbo incomplete status=0x" + Integer.toHexString(status));
+                    return false;
+                }
+
+                this.shadowDepthCopyFbo = gl.genFramebuffer();
+                if (this.shadowDepthCopyFbo <= 0) {
+                    logWarn(diag, "SHADOW_FBO_ALLOC_FAIL", "Failed to allocate shadowDepthCopyFbo");
+                    return false;
+                }
+                gl.bindFramebuffer(GL_FRAMEBUFFER, this.shadowDepthCopyFbo);
+                gl.framebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, this.shadowTex1, 0);
+                gl.drawBuffers(NONE_DRAW_BUFFERS);
+                gl.readBuffer(GL_NONE);
+                int copyStatus = gl.checkFramebufferStatus(GL_FRAMEBUFFER);
+                if (copyStatus != GL_FRAMEBUFFER_COMPLETE) {
+                    logWarn(diag, "SHADOW_FBO_INCOMPLETE",
+                            "shadowDepthCopyFbo incomplete status=0x" + Integer.toHexString(copyStatus));
+                    return false;
+                }
+
+                this.resolution = resolution;
+                this.hardwareFiltering = hardwareFiltering;
+                this.floatDepth = floatDepth;
+                this.valid = true;
+                this.createCount++;
+                ok = true;
+                return true;
+            } finally {
+                if (!ok) {
+                    try {
+                        destroy(gl);
+                    } catch (Throwable t) {
+                        if (t instanceof VirtualMachineError) {
+                            throw (VirtualMachineError) t;
+                        }
+                        logWarn(diag, "SHADOW_CLEANUP_FAIL", "Partial shadow target cleanup failed: " + t);
+                    }
+                }
+                try {
+                    gl.activeTexture(GL_TEXTURE0);
+                    gl.bindTexture2D(prevTex2D);
+                    gl.activeTexture(prevActiveTex);
+                } catch (Throwable t) {
+                    if (t instanceof VirtualMachineError) {
+                        throw (VirtualMachineError) t;
+                    }
+                    logWarn(diag, "SHADOW_RESTORE_TEX_FAIL", "Failed to restore texture binding: " + t);
+                }
+                try {
+                    restoreReadDrawFbos(gl, prevReadFbo, prevDrawFbo, diag);
+                } catch (Throwable t) {
+                    if (t instanceof VirtualMachineError) {
+                        throw (VirtualMachineError) t;
+                    }
+                    logWarn(diag, "SHADOW_RESTORE_FBO_FAIL", "Failed to restore FBO binding: " + t);
+                }
+            }
+        }
+
+        /** Copies {@code shadowtex0 -> shadowtex1} at full resolution via depth blit. */
+        public boolean copyDepthToShadowTex1(ShadowGl gl) {
+            Objects.requireNonNull(gl, "gl");
+            if (!valid || shadowFbo <= 0 || shadowDepthCopyFbo <= 0 || resolution <= 0) {
+                return false;
+            }
+            gl.blitDepth(shadowFbo, shadowDepthCopyFbo, resolution, resolution, resolution, resolution);
+            return true;
+        }
+
+        /**
+         * Deletes every allocated framebuffer and texture handle and clears all fields to
+         * {@code 0}. Safe to call repeatedly; performs zero GL calls once destroyed.
+         */
+        public void destroy(ShadowGl gl) {
+            int fboCopy = this.shadowDepthCopyFbo;
+            int fboMain = this.shadowFbo;
+            int c1 = this.shadowColor1;
+            int c0 = this.shadowColor0;
+            int d1 = this.shadowTex1;
+            int d0 = this.shadowTex0;
+            this.shadowDepthCopyFbo = 0;
+            this.shadowFbo = 0;
+            this.shadowColor1 = 0;
+            this.shadowColor0 = 0;
+            this.shadowTex1 = 0;
+            this.shadowTex0 = 0;
+            this.resolution = 0;
+            this.valid = false;
+
+            if (fboCopy == 0 && fboMain == 0 && c1 == 0 && c0 == 0 && d1 == 0 && d0 == 0) {
+                return;
+            }
+            Objects.requireNonNull(gl, "gl");
+
+            Throwable first = null;
+            first = deleteFboSafe(gl, fboCopy, first, diag);
+            first = deleteFboSafe(gl, fboMain, first, diag);
+            first = deleteTexSafe(gl, c1, first, diag);
+            first = deleteTexSafe(gl, c0, first, diag);
+            first = deleteTexSafe(gl, d1, first, diag);
+            first = deleteTexSafe(gl, d0, first, diag);
+            if (first != null) {
+                throw rethrowUnchecked(first);
+            }
+        }
+
+        private static int createDepthTexture(
+                ShadowGl gl, int resolution, boolean hardwareFiltering, boolean floatDepth) {
+            int tex = gl.genTexture();
+            if (tex <= 0) {
+                return 0;
+            }
+            int internalFmt = floatDepth ? GL_DEPTH_COMPONENT32F : GL_DEPTH_COMPONENT24;
+            int pixelType = floatDepth ? GL_FLOAT : GL_UNSIGNED_INT;
+            gl.bindTexture2D(tex);
+            gl.texImage2DNull(GL_TEXTURE_2D, 0, internalFmt, resolution, resolution, GL_DEPTH_COMPONENT, pixelType);
+            gl.texParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER);
+            gl.texParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_BORDER);
+            gl.texParameterfv(GL_TEXTURE_2D, GL_TEXTURE_BORDER_COLOR, DEPTH_BORDER_WHITE);
+            applyDepthFiltering(gl, hardwareFiltering);
+            return tex;
+        }
+
+        private static void applyDepthFiltering(ShadowGl gl, boolean hardwareFiltering) {
+            if (hardwareFiltering) {
+                gl.texParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
+                gl.texParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_FUNC, GL_LEQUAL);
+                gl.texParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                gl.texParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            } else {
+                gl.texParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_NONE);
+                gl.texParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                gl.texParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            }
+        }
+
+        private static int createColorTexture(ShadowGl gl, int resolution) {
+            int tex = gl.genTexture();
+            if (tex <= 0) {
+                return 0;
+            }
+            gl.bindTexture2D(tex);
+            gl.texImage2DNull(GL_TEXTURE_2D, 0, GL_RGBA8, resolution, resolution, GL_RGBA, GL_UNSIGNED_BYTE);
+            gl.texParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER);
+            gl.texParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_BORDER);
+            gl.texParameterfv(GL_TEXTURE_2D, GL_TEXTURE_BORDER_COLOR, COLOR_BORDER_CLEAR);
+            gl.texParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            gl.texParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            return tex;
+        }
+
+        private static Throwable deleteFboSafe(ShadowGl gl, int fbo, Throwable first, HostDiagRing diag) {
+            if (fbo <= 0) {
+                return first;
+            }
+            try {
+                gl.deleteFramebuffer(fbo);
+                return first;
+            } catch (Throwable t) {
+                return recordRestoreFailure(diag, "ShadowTarget.deleteFramebuffer", null, first, t);
+            }
+        }
+
+        private static Throwable deleteTexSafe(ShadowGl gl, int tex, Throwable first, HostDiagRing diag) {
+            if (tex <= 0) {
+                return first;
+            }
+            try {
+                gl.deleteTexture(tex);
+                return first;
+            } catch (Throwable t) {
+                return recordRestoreFailure(diag, "ShadowTarget.deleteTexture", null, first, t);
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // ShadowCamera (sun/moon ortho + texel snap + 6-plane frustum culling)
+    // -----------------------------------------------------------------------
+
+    /**
+     * Sun/moon orthographic shadow camera backed by
+     * {@link ShaderFrameUniforms#computeShadowMatrices}.
+     *
+     * <p>Frustum planes are stored in camera-relative coordinates as {@code [6][4]} normalized
+     * inward-facing equations {@code (nx, ny, nz, d)} where {@code nx*x + ny*y + nz*z + d >= 0}
+     * denotes the interior of the symmetric orthographic volume {@code [-shadowDistance, +shadowDistance]}.
+     * Because the volume is centered on the snapped camera origin, shadow casters positioned up to
+     * {@code +shadowDistance} toward the sun or moon behind the player camera remain inside the
+     * near plane. Subtracting the {@code double}-precision camera position per AABB preserves
+     * culling accuracy at large world coordinates.
+     */
+    public static final class ShadowCamera {
+        public static final int PLANE_LEFT = 0;
+        public static final int PLANE_RIGHT = 1;
+        public static final int PLANE_BOTTOM = 2;
+        public static final int PLANE_TOP = 3;
+        public static final int PLANE_NEAR = 4;
+        public static final int PLANE_FAR = 5;
+        public static final int PLANE_COUNT = 6;
+
+        private final ShaderFrameUniforms standaloneUniforms = new ShaderFrameUniforms();
+        private final float[] viewMatrix = new float[16];
+        private final float[] projectionMatrix = new float[16];
+        private final float[] viewProjectionMatrix = new float[16];
+        private final float[] entityProjScratch = new float[16];
+        private final float[] entityVpScratch = new float[16];
+        private final float[][] frustumPlanes = new float[PLANE_COUNT][4];
+        private final float[][] entityPlanes = new float[PLANE_COUNT][4];
+
+        private double cameraX;
+        private double cameraY;
+        private double cameraZ;
+        private float sunAngle = 0.25f;
+        private float shadowAngle = 0.25f;
+        private boolean usingMoon;
+        private float sunPathRotationDeg;
+        private float shadowDistance = ShaderGbufferBridge.DEFAULT_SHADOW_DISTANCE;
+        private float shadowEntityRenderDistance = ShaderGbufferBridge.DEFAULT_SHADOW_DISTANCE;
+        private float shadowIntervalSize = ShaderGbufferBridge.DEFAULT_SHADOW_INTERVAL_SIZE;
+        private boolean valid;
+
+        /** Creates a shadow camera initialized to identity matrices. */
+        public ShadowCamera() {
+            ShaderGbufferBridge.setIdentity4x4(viewMatrix);
+            ShaderGbufferBridge.setIdentity4x4(projectionMatrix);
+            ShaderGbufferBridge.setIdentity4x4(viewProjectionMatrix);
+        }
+
+        /** Computes the world-space width of a single square shadow map texel. */
+        public static float texelWorldSize(float shadowDistance, int resolution) {
+            validateResolution(resolution);
+            float d = sanitizeShadowDistance(shadowDistance);
+            return (2.0f * d) / (float) resolution;
+        }
+
+        /**
+         * Updates celestial vectors, shadow matrices on {@code uniforms}, and the 6 normalized
+         * frustum planes using {@code shadowDistance} for both chunks and entities.
+         */
+        public void update(
+                ShaderFrameUniforms uniforms,
+                float sunAngle,
+                float sunPathRotationDeg,
+                float shadowDistance,
+                float shadowIntervalSize) {
+            update(uniforms, sunAngle, sunPathRotationDeg, shadowDistance, shadowDistance, shadowIntervalSize);
+        }
+
+        /**
+         * Updates celestial vectors, shadow matrices on {@code uniforms}, and the 6 normalized
+         * frustum planes for both chunks ({@code shadowDistance}) and entities
+         * ({@code shadowEntityRenderDistance}). Performs zero heap allocations.
+         */
+        public void update(
+                ShaderFrameUniforms uniforms,
+                float sunAngle,
+                float sunPathRotationDeg,
+                float shadowDistance,
+                float shadowEntityRenderDistance,
+                float shadowIntervalSize) {
+            Objects.requireNonNull(uniforms, "uniforms");
+            float rot = Float.isFinite(sunPathRotationDeg) ? sunPathRotationDeg : 0.0f;
+            float dist = sanitizeShadowDistance(shadowDistance);
+            float entDist = sanitizeEntityDistance(shadowEntityRenderDistance, dist);
+            float interval = (Float.isFinite(shadowIntervalSize) && shadowIntervalSize >= 0.0f)
+                    ? shadowIntervalSize
+                    : 0.0f;
+
+            uniforms.computeCelestialPositions(sunAngle, rot);
+            uniforms.computeShadowMatrices(sunAngle, rot, dist, interval);
+            extractFromUniforms(uniforms, rot, dist, entDist, interval);
+        }
+
+        /**
+         * Standalone update using an explicit world-space camera position without modifying an
+         * external {@link ShaderFrameUniforms}. Performs zero heap allocations.
+         */
+        public void update(
+                double camX,
+                double camY,
+                double camZ,
+                float sunAngle,
+                float sunPathRotationDeg,
+                float shadowDistance,
+                float shadowEntityRenderDistance,
+                float shadowIntervalSize) {
+            standaloneUniforms.setCameraPosition(camX, camY, camZ);
+            update(standaloneUniforms, sunAngle, sunPathRotationDeg, shadowDistance,
+                    shadowEntityRenderDistance, shadowIntervalSize);
+        }
+
+        /**
+         * Extracts cached matrices and 6 normalized frustum planes directly from {@code uniforms}
+         * without recomputing {@code shadowModelView} or {@code shadowProjection}.
+         */
+        public void extractFromUniforms(
+                ShaderFrameUniforms uniforms,
+                float sunPathRotationDeg,
+                float shadowDistance,
+                float shadowEntityRenderDistance,
+                float shadowIntervalSize) {
+            Objects.requireNonNull(uniforms, "uniforms");
+            float dist = sanitizeShadowDistance(shadowDistance);
+            float entDist = sanitizeEntityDistance(shadowEntityRenderDistance, dist);
+
+            this.cameraX = Double.isFinite(uniforms.cameraPosition[0]) ? uniforms.cameraPosition[0] : 0.0;
+            this.cameraY = Double.isFinite(uniforms.cameraPosition[1]) ? uniforms.cameraPosition[1] : 0.0;
+            this.cameraZ = Double.isFinite(uniforms.cameraPosition[2]) ? uniforms.cameraPosition[2] : 0.0;
+            this.sunAngle = uniforms.sunAngle;
+            this.shadowAngle = uniforms.shadowAngle;
+            this.usingMoon = this.sunAngle >= 0.5f;
+            this.sunPathRotationDeg = Float.isFinite(sunPathRotationDeg) ? sunPathRotationDeg : 0.0f;
+            this.shadowDistance = dist;
+            this.shadowEntityRenderDistance = entDist;
+            this.shadowIntervalSize = (Float.isFinite(shadowIntervalSize) && shadowIntervalSize >= 0.0f)
+                    ? shadowIntervalSize
+                    : 0.0f;
+
+            System.arraycopy(uniforms.shadowModelView, 0, this.viewMatrix, 0, 16);
+            System.arraycopy(uniforms.shadowProjection, 0, this.projectionMatrix, 0, 16);
+            ShaderGbufferBridge.multiply4x4(this.projectionMatrix, this.viewMatrix, this.viewProjectionMatrix);
+            extractNormalizedPlanes(this.viewProjectionMatrix, this.frustumPlanes);
+
+            if (entDist < dist) {
+                float invE = (float) (1.0 / (double) entDist);
+                for (int i = 0; i < 16; i++) {
+                    entityProjScratch[i] = 0.0f;
+                }
+                entityProjScratch[0] = invE;
+                entityProjScratch[5] = invE;
+                entityProjScratch[10] = -invE;
+                entityProjScratch[15] = 1.0f;
+                ShaderGbufferBridge.multiply4x4(entityProjScratch, this.viewMatrix, entityVpScratch);
+                extractNormalizedPlanes(entityVpScratch, this.entityPlanes);
+            } else {
+                for (int i = 0; i < PLANE_COUNT; i++) {
+                    System.arraycopy(this.frustumPlanes[i], 0, this.entityPlanes[i], 0, 4);
+                }
+            }
+            this.valid = true;
+        }
+
+        /**
+         * Returns {@code true} if the world-space axis-aligned box intersects or lies inside the
+         * 6-plane orthographic chunk shadow frustum ({@code shadowDistance}).
+         */
+        public boolean isChunkBoxVisible(
+                double minX, double minY, double minZ, double maxX, double maxY, double maxZ) {
+            return valid && isBoxVisibleAgainst(frustumPlanes, minX, minY, minZ, maxX, maxY, maxZ);
+        }
+
+        /**
+         * Returns {@code true} if the world-space axis-aligned box intersects or lies inside the
+         * 6-plane orthographic entity shadow frustum ({@code shadowEntityRenderDistance}).
+         */
+        public boolean isEntityBoxVisible(
+                double minX, double minY, double minZ, double maxX, double maxY, double maxZ) {
+            return valid && isBoxVisibleAgainst(entityPlanes, minX, minY, minZ, maxX, maxY, maxZ);
+        }
+
+        private boolean isBoxVisibleAgainst(
+                float[][] planes,
+                double minX, double minY, double minZ,
+                double maxX, double maxY, double maxZ) {
+            double rx0 = (minX <= maxX ? minX : maxX) - cameraX;
+            double ry0 = (minY <= maxY ? minY : maxY) - cameraY;
+            double rz0 = (minZ <= maxZ ? minZ : maxZ) - cameraZ;
+            double rx1 = (minX <= maxX ? maxX : minX) - cameraX;
+            double ry1 = (minY <= maxY ? maxY : minY) - cameraY;
+            double rz1 = (minZ <= maxZ ? maxZ : minZ) - cameraZ;
+            for (int i = 0; i < PLANE_COUNT; i++) {
+                float[] p = planes[i];
+                double nx = p[0];
+                double ny = p[1];
+                double nz = p[2];
+                double px = nx >= 0.0 ? rx1 : rx0;
+                double py = ny >= 0.0 ? ry1 : ry0;
+                double pz = nz >= 0.0 ? rz1 : rz0;
+                if (nx * px + ny * py + nz * pz + (double) p[3] < 0.0) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        /** Copies all 6 normalized frustum planes into {@code dst[6][4]} (zero allocations). */
+        public void copyFrustumPlanes(float[][] dst) {
+            if (dst == null || dst.length < PLANE_COUNT) {
+                throw new IllegalArgumentException("dst must have length >= " + PLANE_COUNT);
+            }
+            for (int i = 0; i < PLANE_COUNT; i++) {
+                if (dst[i] == null || dst[i].length < 4) {
+                    throw new IllegalArgumentException("dst[" + i + "] must have length >= 4");
+                }
+                System.arraycopy(frustumPlanes[i], 0, dst[i], 0, 4);
+            }
+        }
+
+        /** Returns a defensive {@code float[6][4]} copy of the normalized chunk frustum planes. */
+        public float[][] copyFrustumPlanes() {
+            float[][] out = new float[PLANE_COUNT][4];
+            copyFrustumPlanes(out);
+            return out;
+        }
+
+        /** Copies plane {@code index} ({@code 0..5}) into {@code dst4} and returns {@code dst4}. */
+        public float[] getPlane(int index, float[] dst4) {
+            if (index < 0 || index >= PLANE_COUNT) {
+                throw new IllegalArgumentException("plane index out of range: " + index);
+            }
+            if (dst4 == null || dst4.length < 4) {
+                throw new IllegalArgumentException("dst4 must have length >= 4");
+            }
+            System.arraycopy(frustumPlanes[index], 0, dst4, 0, 4);
+            return dst4;
+        }
+
+        /** Copies the 4x4 column-major shadow view matrix into {@code dst16}. */
+        public void copyViewMatrix(float[] dst16) {
+            copyMat4(viewMatrix, dst16, "dst16");
+        }
+
+        /** Copies the 4x4 column-major shadow projection matrix into {@code dst16}. */
+        public void copyProjectionMatrix(float[] dst16) {
+            copyMat4(projectionMatrix, dst16, "dst16");
+        }
+
+        /** Copies the 4x4 column-major combined {@code projection * view} matrix into {@code dst16}. */
+        public void copyViewProjectionMatrix(float[] dst16) {
+            copyMat4(viewProjectionMatrix, dst16, "dst16");
+        }
+
+        public boolean isValid() {
+            return valid;
+        }
+
+        /** Returns {@code true} when {@code sunAngle} is in {@code [0.5, 1.0)} (moon casts shadows). */
+        public boolean isUsingMoon() {
+            return usingMoon;
+        }
+
+        /** Returns {@code true} when {@code sunAngle} is in {@code [0.0, 0.5)} (sun casts shadows). */
+        public boolean isUsingSun() {
+            return !usingMoon;
+        }
+
+        public float sunAngle() {
+            return sunAngle;
+        }
+
+        public float shadowAngle() {
+            return shadowAngle;
+        }
+
+        public float sunPathRotationDeg() {
+            return sunPathRotationDeg;
+        }
+
+        public float shadowDistance() {
+            return shadowDistance;
+        }
+
+        public float shadowEntityRenderDistance() {
+            return shadowEntityRenderDistance;
+        }
+
+        public float shadowIntervalSize() {
+            return shadowIntervalSize;
+        }
+
+        public double cameraX() {
+            return cameraX;
+        }
+
+        public double cameraY() {
+            return cameraY;
+        }
+
+        public double cameraZ() {
+            return cameraZ;
+        }
+
+        private static void extractNormalizedPlanes(float[] m, float[][] out) {
+            // Gribb-Hartmann extraction for column-major OpenGL clip matrix m = P * V.
+            // Row r = (m[r], m[4 + r], m[8 + r], m[12 + r]).
+            setNormalizedPlane(out[PLANE_LEFT],
+                    (double) m[3] + m[0], (double) m[7] + m[4], (double) m[11] + m[8], (double) m[15] + m[12]);
+            setNormalizedPlane(out[PLANE_RIGHT],
+                    (double) m[3] - m[0], (double) m[7] - m[4], (double) m[11] - m[8], (double) m[15] - m[12]);
+            setNormalizedPlane(out[PLANE_BOTTOM],
+                    (double) m[3] + m[1], (double) m[7] + m[5], (double) m[11] + m[9], (double) m[15] + m[13]);
+            setNormalizedPlane(out[PLANE_TOP],
+                    (double) m[3] - m[1], (double) m[7] - m[5], (double) m[11] - m[9], (double) m[15] - m[13]);
+            setNormalizedPlane(out[PLANE_NEAR],
+                    (double) m[3] + m[2], (double) m[7] + m[6], (double) m[11] + m[10], (double) m[15] + m[14]);
+            setNormalizedPlane(out[PLANE_FAR],
+                    (double) m[3] - m[2], (double) m[7] - m[6], (double) m[11] - m[10], (double) m[15] - m[14]);
+        }
+
+        private static void setNormalizedPlane(float[] dst, double a, double b, double c, double d) {
+            double len = Math.sqrt(a * a + b * b + c * c);
+            if (len > 1.0e-12 && Double.isFinite(len)) {
+                double inv = 1.0 / len;
+                dst[0] = (float) (a * inv);
+                dst[1] = (float) (b * inv);
+                dst[2] = (float) (c * inv);
+                dst[3] = (float) (d * inv);
+            } else {
+                dst[0] = 0.0f;
+                dst[1] = 0.0f;
+                dst[2] = 0.0f;
+                dst[3] = 0.0f;
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // ShadowGl interface + reflective LWJGL 3 & LWJGL 2 MethodHandle bindings
+    // -----------------------------------------------------------------------
+
+    /**
+     * Minimal OpenGL callback surface extending {@link GlCallbacks} with FBO/texture allocation
+     * and shadow-pass pipeline state operations. Zero compile-time {@code org.lwjgl.*} imports.
+     */
+    public interface ShadowGl extends GlCallbacks {
+        int genFramebuffer();
+        void deleteFramebuffer(int framebuffer);
+        int genTexture();
+        void deleteTexture(int texture);
+        void texImage2DNull(
+                int target, int level, int internalFormat, int width, int height, int format, int type);
+        void texParameteri(int target, int pname, int param);
+        void texParameterfv(int target, int pname, float[] params4);
+        void framebufferTexture2D(int target, int attachment, int textarget, int texture, int level);
+        int checkFramebufferStatus(int target);
+        void readBuffer(int mode);
+        void clearColor(float r, float g, float b, float a);
+        void clearDepth(double depth);
+        void clear(int mask);
+        boolean isEnabled(int cap);
+        void enable(int cap);
+        void disable(int cap);
+        void depthMask(boolean flag);
+        void depthFunc(int func);
+        void colorMask(boolean r, boolean g, boolean b, boolean a);
+        void polygonOffset(float factor, float units);
+        void cullFace(int mode);
+        int getInteger(int pname);
+        float getFloat(int pname);
+        boolean getBoolean(int pname);
+        void getBooleanv(int pname, boolean[] out);
+
+        /**
+         * Resolves LWJGL 3 (first) or LWJGL 2 (fallback) OpenGL entry points from {@code loader},
+         * or returns {@code null} when neither binding is available.
+         */
+        static ShadowGl bindAuto(int mcVersion, ClassLoader loader, HostDiagRing diag) {
+            if (mcVersion == HostAbi.MC_1_7_10) {
+                ShadowGl gl2 = Lwjgl2ShadowGl.bind(loader, diag);
+                return gl2 != null ? gl2 : Lwjgl3ShadowGl.bind(loader, diag);
+            }
+            ShadowGl gl3 = Lwjgl3ShadowGl.bind(loader, diag);
+            return gl3 != null ? gl3 : Lwjgl2ShadowGl.bind(loader, diag);
+        }
+    }
+
+    /**
+     * Reflective LWJGL 3 implementation of {@link ShadowGl} (Minecraft 1.21.1 and 26.1.2) resolved
+     * once via {@link MethodHandle}. Uses a reusable 16-byte direct buffer for
+     * {@code glGetBooleanv} so steady-state calls allocate zero heap memory.
+     */
+    public static final class Lwjgl3ShadowGl implements ShadowGl {
+        private static final int BOOL_SCRATCH_BYTES = 16;
+
+        private final GlCallbacks base;
+        private final MethodHandle glGenFramebuffers;
+        private final MethodHandle glDeleteFramebuffers;
+        private final MethodHandle glGenTextures;
+        private final MethodHandle glDeleteTextures;
+        private final MethodHandle glTexImage2D;
+        private final MethodHandle glTexParameteri;
+        private final MethodHandle glTexParameterfv;
+        private final MethodHandle glFramebufferTexture2D;
+        private final MethodHandle glCheckFramebufferStatus;
+        private final MethodHandle glReadBuffer;
+        private final MethodHandle glClearColor;
+        private final MethodHandle glClearDepth;
+        private final MethodHandle glClear;
+        private final MethodHandle glIsEnabled;
+        private final MethodHandle glEnable;
+        private final MethodHandle glDisable;
+        private final MethodHandle glDepthMask;
+        private final MethodHandle glDepthFunc;
+        private final MethodHandle glColorMask;
+        private final MethodHandle glPolygonOffset;
+        private final MethodHandle glCullFace;
+        private final MethodHandle glGetInteger;
+        private final MethodHandle glGetFloat;
+        private final MethodHandle glGetBoolean;
+        private final MethodHandle glGetBooleanv;
+        private final ByteBuffer boolScratch;
+        private final HostDiagRing diag;
+
+        private Lwjgl3ShadowGl(
+                GlCallbacks base,
+                MethodHandle glGenFramebuffers,
+                MethodHandle glDeleteFramebuffers,
+                MethodHandle glGenTextures,
+                MethodHandle glDeleteTextures,
+                MethodHandle glTexImage2D,
+                MethodHandle glTexParameteri,
+                MethodHandle glTexParameterfv,
+                MethodHandle glFramebufferTexture2D,
+                MethodHandle glCheckFramebufferStatus,
+                MethodHandle glReadBuffer,
+                MethodHandle glClearColor,
+                MethodHandle glClearDepth,
+                MethodHandle glClear,
+                MethodHandle glIsEnabled,
+                MethodHandle glEnable,
+                MethodHandle glDisable,
+                MethodHandle glDepthMask,
+                MethodHandle glDepthFunc,
+                MethodHandle glColorMask,
+                MethodHandle glPolygonOffset,
+                MethodHandle glCullFace,
+                MethodHandle glGetInteger,
+                MethodHandle glGetFloat,
+                MethodHandle glGetBoolean,
+                MethodHandle glGetBooleanv,
+                HostDiagRing diag) {
+            this.base = base;
+            this.glGenFramebuffers = glGenFramebuffers;
+            this.glDeleteFramebuffers = glDeleteFramebuffers;
+            this.glGenTextures = glGenTextures;
+            this.glDeleteTextures = glDeleteTextures;
+            this.glTexImage2D = glTexImage2D;
+            this.glTexParameteri = glTexParameteri;
+            this.glTexParameterfv = glTexParameterfv;
+            this.glFramebufferTexture2D = glFramebufferTexture2D;
+            this.glCheckFramebufferStatus = glCheckFramebufferStatus;
+            this.glReadBuffer = glReadBuffer;
+            this.glClearColor = glClearColor;
+            this.glClearDepth = glClearDepth;
+            this.glClear = glClear;
+            this.glIsEnabled = glIsEnabled;
+            this.glEnable = glEnable;
+            this.glDisable = glDisable;
+            this.glDepthMask = glDepthMask;
+            this.glDepthFunc = glDepthFunc;
+            this.glColorMask = glColorMask;
+            this.glPolygonOffset = glPolygonOffset;
+            this.glCullFace = glCullFace;
+            this.glGetInteger = glGetInteger;
+            this.glGetFloat = glGetFloat;
+            this.glGetBoolean = glGetBoolean;
+            this.glGetBooleanv = glGetBooleanv;
+            this.boolScratch = ByteBuffer.allocateDirect(BOOL_SCRATCH_BYTES).order(ByteOrder.nativeOrder());
+            this.diag = diag;
+        }
+
+        /** Binds LWJGL 3 entry points from {@code loader}, or returns {@code null} if unavailable. */
+        public static Lwjgl3ShadowGl bind(ClassLoader loader, HostDiagRing diag) {
+            ClassLoader cl = loader != null ? loader : ShaderShadowPassDriver.class.getClassLoader();
+            try {
+                Class<?> gl11 = Class.forName("org.lwjgl.opengl.GL11", false, cl);
+                Class<?> gl13 = Class.forName("org.lwjgl.opengl.GL13", false, cl);
+                Class<?> gl20 = Class.forName("org.lwjgl.opengl.GL20", false, cl);
+                Class<?> gl30 = Class.forName("org.lwjgl.opengl.GL30", false, cl);
+                return bindFromClasses(gl11, gl13, gl20, gl30, diag);
+            } catch (ClassNotFoundException | LinkageError e) {
+                logInfo(diag, "SHADOW_LWJGL3_UNAVAILABLE", "LWJGL 3 OpenGL classes unavailable: " + e);
+                return null;
+            }
+        }
+
+        static Lwjgl3ShadowGl bindFromClasses(
+                Class<?> gl11, Class<?> gl13, Class<?> gl20, Class<?> gl30, HostDiagRing diag) {
+            GlCallbacks base = Lwjgl3GlCallbacks.bindFromClasses(gl11, gl13, gl20, gl30, diag);
+            if (base == null) {
+                return null;
+            }
+            MethodHandles.Lookup pub = MethodHandles.publicLookup();
+            try {
+                MethodHandle genFbo = pub.findStatic(gl30, "glGenFramebuffers", MethodType.methodType(int.class));
+                MethodHandle delFbo = pub.findStatic(
+                        gl30, "glDeleteFramebuffers", MethodType.methodType(void.class, int.class));
+                MethodHandle genTex = pub.findStatic(gl11, "glGenTextures", MethodType.methodType(int.class));
+                MethodHandle delTex = pub.findStatic(
+                        gl11, "glDeleteTextures", MethodType.methodType(void.class, int.class));
+                MethodHandle texImg = pub.findStatic(
+                        gl11,
+                        "glTexImage2D",
+                        MethodType.methodType(
+                                void.class,
+                                int.class, int.class, int.class, int.class,
+                                int.class, int.class, int.class, int.class, ByteBuffer.class));
+                MethodHandle texParami = pub.findStatic(
+                        gl11, "glTexParameteri", MethodType.methodType(void.class, int.class, int.class, int.class));
+                MethodHandle texParamfv = pub.findStatic(
+                        gl11, "glTexParameterfv",
+                        MethodType.methodType(void.class, int.class, int.class, float[].class));
+                MethodHandle fbTex2D = pub.findStatic(
+                        gl30,
+                        "glFramebufferTexture2D",
+                        MethodType.methodType(
+                                void.class, int.class, int.class, int.class, int.class, int.class));
+                MethodHandle checkFb = pub.findStatic(
+                        gl30, "glCheckFramebufferStatus", MethodType.methodType(int.class, int.class));
+                MethodHandle readBuf = pub.findStatic(
+                        gl11, "glReadBuffer", MethodType.methodType(void.class, int.class));
+                MethodHandle clearCol = pub.findStatic(
+                        gl11, "glClearColor",
+                        MethodType.methodType(void.class, float.class, float.class, float.class, float.class));
+                MethodHandle clearDep = pub.findStatic(
+                        gl11, "glClearDepth", MethodType.methodType(void.class, double.class));
+                MethodHandle clear = pub.findStatic(gl11, "glClear", MethodType.methodType(void.class, int.class));
+                MethodHandle isEn = pub.findStatic(
+                        gl11, "glIsEnabled", MethodType.methodType(boolean.class, int.class));
+                MethodHandle en = pub.findStatic(gl11, "glEnable", MethodType.methodType(void.class, int.class));
+                MethodHandle dis = pub.findStatic(gl11, "glDisable", MethodType.methodType(void.class, int.class));
+                MethodHandle dMask = pub.findStatic(
+                        gl11, "glDepthMask", MethodType.methodType(void.class, boolean.class));
+                MethodHandle dFunc = pub.findStatic(
+                        gl11, "glDepthFunc", MethodType.methodType(void.class, int.class));
+                MethodHandle cMask = pub.findStatic(
+                        gl11, "glColorMask",
+                        MethodType.methodType(void.class, boolean.class, boolean.class, boolean.class, boolean.class));
+                MethodHandle polyOff = pub.findStatic(
+                        gl11, "glPolygonOffset", MethodType.methodType(void.class, float.class, float.class));
+                MethodHandle cull = pub.findStatic(gl11, "glCullFace", MethodType.methodType(void.class, int.class));
+                MethodHandle getInt = pub.findStatic(
+                        gl11, "glGetInteger", MethodType.methodType(int.class, int.class));
+                MethodHandle getFlt = pub.findStatic(
+                        gl11, "glGetFloat", MethodType.methodType(float.class, int.class));
+                MethodHandle getBool = pub.findStatic(
+                        gl11, "glGetBoolean", MethodType.methodType(boolean.class, int.class));
+                MethodHandle getBoolv = pub.findStatic(
+                        gl11, "glGetBooleanv", MethodType.methodType(void.class, int.class, ByteBuffer.class));
+                return new Lwjgl3ShadowGl(
+                        base, genFbo, delFbo, genTex, delTex, texImg, texParami, texParamfv,
+                        fbTex2D, checkFb, readBuf, clearCol, clearDep, clear, isEn, en, dis,
+                        dMask, dFunc, cMask, polyOff, cull, getInt, getFlt, getBool, getBoolv, diag);
+            } catch (NoSuchMethodException | IllegalAccessException | LinkageError e) {
+                logInfo(diag, "SHADOW_LWJGL3_BIND_FAILED", "LWJGL 3 shadow method binding failed: " + e);
+                return null;
+            }
+        }
+
+        @Override public void bindFramebuffer(int target, int framebuffer) { base.bindFramebuffer(target, framebuffer); }
+        @Override public void drawBuffers(int[] buffers) { base.drawBuffers(buffers); }
+        @Override public void useProgram(int program) { base.useProgram(program); }
+        @Override public void viewport(int x, int y, int width, int height) { base.viewport(x, y, width, height); }
+        @Override public void activeTexture(int textureUnit) { base.activeTexture(textureUnit); }
+        @Override public void bindTexture2D(int texture) { base.bindTexture2D(texture); }
+        @Override public void blitDepth(int sf, int df, int sw, int sh, int dw, int dh) {
+            base.blitDepth(sf, df, sw, sh, dw, dh);
+        }
+        @Override public int getBoundFramebuffer() { return base.getBoundFramebuffer(); }
+        @Override public int getBoundProgram() { return base.getBoundProgram(); }
+        @Override public boolean getViewport(int[] out4) { return base.getViewport(out4); }
+
+        @Override public int genFramebuffer() {
+            try { return (int) glGenFramebuffers.invokeExact(); }
+            catch (Throwable t) { throw wrapGlFailure(diag, "LWJGL3.glGenFramebuffers", t); }
+        }
+        @Override public void deleteFramebuffer(int framebuffer) {
+            try { glDeleteFramebuffers.invokeExact(framebuffer); }
+            catch (Throwable t) { throw wrapGlFailure(diag, "LWJGL3.glDeleteFramebuffers", t); }
+        }
+        @Override public int genTexture() {
+            try { return (int) glGenTextures.invokeExact(); }
+            catch (Throwable t) { throw wrapGlFailure(diag, "LWJGL3.glGenTextures", t); }
+        }
+        @Override public void deleteTexture(int texture) {
+            try { glDeleteTextures.invokeExact(texture); }
+            catch (Throwable t) { throw wrapGlFailure(diag, "LWJGL3.glDeleteTextures", t); }
+        }
+        @Override public void texImage2DNull(
+                int target, int level, int internalFormat, int width, int height, int format, int type) {
+            try { glTexImage2D.invokeExact(target, level, internalFormat, width, height, 0, format, type, (ByteBuffer) null); }
+            catch (Throwable t) { throw wrapGlFailure(diag, "LWJGL3.glTexImage2D", t); }
+        }
+        @Override public void texParameteri(int target, int pname, int param) {
+            try { glTexParameteri.invokeExact(target, pname, param); }
+            catch (Throwable t) { throw wrapGlFailure(diag, "LWJGL3.glTexParameteri", t); }
+        }
+        @Override public void texParameterfv(int target, int pname, float[] params4) {
+            try { glTexParameterfv.invokeExact(target, pname, params4); }
+            catch (Throwable t) { throw wrapGlFailure(diag, "LWJGL3.glTexParameterfv", t); }
+        }
+        @Override public void framebufferTexture2D(
+                int target, int attachment, int textarget, int texture, int level) {
+            try { glFramebufferTexture2D.invokeExact(target, attachment, textarget, texture, level); }
+            catch (Throwable t) { throw wrapGlFailure(diag, "LWJGL3.glFramebufferTexture2D", t); }
+        }
+        @Override public int checkFramebufferStatus(int target) {
+            try { return (int) glCheckFramebufferStatus.invokeExact(target); }
+            catch (Throwable t) { throw wrapGlFailure(diag, "LWJGL3.glCheckFramebufferStatus", t); }
+        }
+        @Override public void readBuffer(int mode) {
+            try { glReadBuffer.invokeExact(mode); }
+            catch (Throwable t) { throw wrapGlFailure(diag, "LWJGL3.glReadBuffer", t); }
+        }
+        @Override public void clearColor(float r, float g, float b, float a) {
+            try { glClearColor.invokeExact(r, g, b, a); }
+            catch (Throwable t) { throw wrapGlFailure(diag, "LWJGL3.glClearColor", t); }
+        }
+        @Override public void clearDepth(double depth) {
+            try { glClearDepth.invokeExact(depth); }
+            catch (Throwable t) { throw wrapGlFailure(diag, "LWJGL3.glClearDepth", t); }
+        }
+        @Override public void clear(int mask) {
+            try { glClear.invokeExact(mask); }
+            catch (Throwable t) { throw wrapGlFailure(diag, "LWJGL3.glClear", t); }
+        }
+        @Override public boolean isEnabled(int cap) {
+            try { return (boolean) glIsEnabled.invokeExact(cap); }
+            catch (Throwable t) { throw wrapGlFailure(diag, "LWJGL3.glIsEnabled", t); }
+        }
+        @Override public void enable(int cap) {
+            try { glEnable.invokeExact(cap); }
+            catch (Throwable t) { throw wrapGlFailure(diag, "LWJGL3.glEnable", t); }
+        }
+        @Override public void disable(int cap) {
+            try { glDisable.invokeExact(cap); }
+            catch (Throwable t) { throw wrapGlFailure(diag, "LWJGL3.glDisable", t); }
+        }
+        @Override public void depthMask(boolean flag) {
+            try { glDepthMask.invokeExact(flag); }
+            catch (Throwable t) { throw wrapGlFailure(diag, "LWJGL3.glDepthMask", t); }
+        }
+        @Override public void depthFunc(int func) {
+            try { glDepthFunc.invokeExact(func); }
+            catch (Throwable t) { throw wrapGlFailure(diag, "LWJGL3.glDepthFunc", t); }
+        }
+        @Override public void colorMask(boolean r, boolean g, boolean b, boolean a) {
+            try { glColorMask.invokeExact(r, g, b, a); }
+            catch (Throwable t) { throw wrapGlFailure(diag, "LWJGL3.glColorMask", t); }
+        }
+        @Override public void polygonOffset(float factor, float units) {
+            try { glPolygonOffset.invokeExact(factor, units); }
+            catch (Throwable t) { throw wrapGlFailure(diag, "LWJGL3.glPolygonOffset", t); }
+        }
+        @Override public void cullFace(int mode) {
+            try { glCullFace.invokeExact(mode); }
+            catch (Throwable t) { throw wrapGlFailure(diag, "LWJGL3.glCullFace", t); }
+        }
+        @Override public int getInteger(int pname) {
+            try { return (int) glGetInteger.invokeExact(pname); }
+            catch (Throwable t) { throw wrapGlFailure(diag, "LWJGL3.glGetInteger", t); }
+        }
+        @Override public float getFloat(int pname) {
+            try { return (float) glGetFloat.invokeExact(pname); }
+            catch (Throwable t) { throw wrapGlFailure(diag, "LWJGL3.glGetFloat", t); }
+        }
+        @Override public boolean getBoolean(int pname) {
+            try { return (boolean) glGetBoolean.invokeExact(pname); }
+            catch (Throwable t) { throw wrapGlFailure(diag, "LWJGL3.glGetBoolean", t); }
+        }
+        @Override public void getBooleanv(int pname, boolean[] out) {
+            readBooleans(glGetBooleanv, boolScratch, pname, out, diag, "LWJGL3.glGetBooleanv");
+        }
+    }
+
+    /**
+     * Reflective LWJGL 2 implementation of {@link ShadowGl} (Minecraft 1.7.10) resolved once via
+     * {@link MethodHandle}, falling back from {@code GL30} to {@code EXTFramebufferObject} and
+     * {@code EXTFramebufferBlit}. Uses reusable direct NIO buffers for zero steady-state heap
+     * allocation.
+     */
+    public static final class Lwjgl2ShadowGl implements ShadowGl {
+        private static final int BOOL_SCRATCH_BYTES = 16;
+
+        private final GlCallbacks base;
+        private final MethodHandle glGenFramebuffers;
+        private final MethodHandle glDeleteFramebuffers;
+        private final MethodHandle glGenTextures;
+        private final MethodHandle glDeleteTextures;
+        private final MethodHandle glTexImage2D;
+        private final MethodHandle glTexParameteri;
+        private final MethodHandle glTexParameterFloatBuf;
+        private final MethodHandle glFramebufferTexture2D;
+        private final MethodHandle glCheckFramebufferStatus;
+        private final MethodHandle glReadBuffer;
+        private final MethodHandle glClearColor;
+        private final MethodHandle glClearDepth;
+        private final MethodHandle glClear;
+        private final MethodHandle glIsEnabled;
+        private final MethodHandle glEnable;
+        private final MethodHandle glDisable;
+        private final MethodHandle glDepthMask;
+        private final MethodHandle glDepthFunc;
+        private final MethodHandle glColorMask;
+        private final MethodHandle glPolygonOffset;
+        private final MethodHandle glCullFace;
+        private final MethodHandle glGetInteger;
+        private final MethodHandle glGetFloat;
+        private final MethodHandle glGetBoolean;
+        private final MethodHandle glGetBooleanBuf;
+        private final FloatBuffer floatScratch;
+        private final ByteBuffer boolScratch;
+        private final HostDiagRing diag;
+
+        private Lwjgl2ShadowGl(
+                GlCallbacks base,
+                MethodHandle glGenFramebuffers,
+                MethodHandle glDeleteFramebuffers,
+                MethodHandle glGenTextures,
+                MethodHandle glDeleteTextures,
+                MethodHandle glTexImage2D,
+                MethodHandle glTexParameteri,
+                MethodHandle glTexParameterFloatBuf,
+                MethodHandle glFramebufferTexture2D,
+                MethodHandle glCheckFramebufferStatus,
+                MethodHandle glReadBuffer,
+                MethodHandle glClearColor,
+                MethodHandle glClearDepth,
+                MethodHandle glClear,
+                MethodHandle glIsEnabled,
+                MethodHandle glEnable,
+                MethodHandle glDisable,
+                MethodHandle glDepthMask,
+                MethodHandle glDepthFunc,
+                MethodHandle glColorMask,
+                MethodHandle glPolygonOffset,
+                MethodHandle glCullFace,
+                MethodHandle glGetInteger,
+                MethodHandle glGetFloat,
+                MethodHandle glGetBoolean,
+                MethodHandle glGetBooleanBuf,
+                HostDiagRing diag) {
+            this.base = base;
+            this.glGenFramebuffers = glGenFramebuffers;
+            this.glDeleteFramebuffers = glDeleteFramebuffers;
+            this.glGenTextures = glGenTextures;
+            this.glDeleteTextures = glDeleteTextures;
+            this.glTexImage2D = glTexImage2D;
+            this.glTexParameteri = glTexParameteri;
+            this.glTexParameterFloatBuf = glTexParameterFloatBuf;
+            this.glFramebufferTexture2D = glFramebufferTexture2D;
+            this.glCheckFramebufferStatus = glCheckFramebufferStatus;
+            this.glReadBuffer = glReadBuffer;
+            this.glClearColor = glClearColor;
+            this.glClearDepth = glClearDepth;
+            this.glClear = glClear;
+            this.glIsEnabled = glIsEnabled;
+            this.glEnable = glEnable;
+            this.glDisable = glDisable;
+            this.glDepthMask = glDepthMask;
+            this.glDepthFunc = glDepthFunc;
+            this.glColorMask = glColorMask;
+            this.glPolygonOffset = glPolygonOffset;
+            this.glCullFace = glCullFace;
+            this.glGetInteger = glGetInteger;
+            this.glGetFloat = glGetFloat;
+            this.glGetBoolean = glGetBoolean;
+            this.glGetBooleanBuf = glGetBooleanBuf;
+            this.floatScratch = ByteBuffer.allocateDirect(4 * 4).order(ByteOrder.nativeOrder()).asFloatBuffer();
+            this.boolScratch = ByteBuffer.allocateDirect(BOOL_SCRATCH_BYTES).order(ByteOrder.nativeOrder());
+            this.diag = diag;
+        }
+
+        /** Binds LWJGL 2 entry points from {@code loader}, or returns {@code null} if unavailable. */
+        public static Lwjgl2ShadowGl bind(ClassLoader loader, HostDiagRing diag) {
+            ClassLoader cl = loader != null ? loader : ShaderShadowPassDriver.class.getClassLoader();
+            try {
+                Class<?> gl11 = Class.forName("org.lwjgl.opengl.GL11", false, cl);
+                Class<?> gl13 = Class.forName("org.lwjgl.opengl.GL13", false, cl);
+                Class<?> gl20 = Class.forName("org.lwjgl.opengl.GL20", false, cl);
+                Class<?> gl30 = loadClassOptional("org.lwjgl.opengl.GL30", cl);
+                Class<?> extFbo = gl30 == null ? loadClassOptional("org.lwjgl.opengl.EXTFramebufferObject", cl) : null;
+                Class<?> extBlit = gl30 == null ? loadClassOptional("org.lwjgl.opengl.EXTFramebufferBlit", cl) : null;
+                return bindFromClasses(gl11, gl13, gl20, gl30, extFbo, extBlit, diag);
+            } catch (ClassNotFoundException | LinkageError e) {
+                logInfo(diag, "SHADOW_LWJGL2_UNAVAILABLE", "LWJGL 2 OpenGL classes unavailable: " + e);
+                return null;
+            }
+        }
+
+        static Lwjgl2ShadowGl bindFromClasses(
+                Class<?> gl11,
+                Class<?> gl13,
+                Class<?> gl20,
+                Class<?> gl30,
+                Class<?> extFbo,
+                Class<?> extBlit,
+                HostDiagRing diag) {
+            GlCallbacks base = Lwjgl2GlCallbacks.bindFromClasses(gl11, gl13, gl20, gl30, extFbo, extBlit, diag);
+            if (base == null) {
+                return null;
+            }
+            MethodHandles.Lookup pub = MethodHandles.publicLookup();
+            MethodHandle genFbo = findStaticPair(
+                    pub, gl30, "glGenFramebuffers", extFbo, "glGenFramebuffersEXT",
+                    MethodType.methodType(int.class));
+            MethodHandle delFbo = findStaticPair(
+                    pub, gl30, "glDeleteFramebuffers", extFbo, "glDeleteFramebuffersEXT",
+                    MethodType.methodType(void.class, int.class));
+            MethodHandle fbTex2D = findStaticPair(
+                    pub, gl30, "glFramebufferTexture2D", extFbo, "glFramebufferTexture2DEXT",
+                    MethodType.methodType(void.class, int.class, int.class, int.class, int.class, int.class));
+            MethodHandle checkFb = findStaticPair(
+                    pub, gl30, "glCheckFramebufferStatus", extFbo, "glCheckFramebufferStatusEXT",
+                    MethodType.methodType(int.class, int.class));
+            if (genFbo == null || delFbo == null || fbTex2D == null || checkFb == null) {
+                logInfo(diag, "SHADOW_LWJGL2_NO_FBO", "LWJGL 2 shadow FBO methods not found");
+                return null;
+            }
+            try {
+                MethodHandle genTex = pub.findStatic(gl11, "glGenTextures", MethodType.methodType(int.class));
+                MethodHandle delTex = pub.findStatic(
+                        gl11, "glDeleteTextures", MethodType.methodType(void.class, int.class));
+                MethodHandle texImg = pub.findStatic(
+                        gl11,
+                        "glTexImage2D",
+                        MethodType.methodType(
+                                void.class,
+                                int.class, int.class, int.class, int.class,
+                                int.class, int.class, int.class, int.class, ByteBuffer.class));
+                MethodHandle texParami = pub.findStatic(
+                        gl11, "glTexParameteri", MethodType.methodType(void.class, int.class, int.class, int.class));
+                MethodHandle texParamBuf = pub.findStatic(
+                        gl11, "glTexParameter",
+                        MethodType.methodType(void.class, int.class, int.class, FloatBuffer.class));
+                MethodHandle readBuf = pub.findStatic(
+                        gl11, "glReadBuffer", MethodType.methodType(void.class, int.class));
+                MethodHandle clearCol = pub.findStatic(
+                        gl11, "glClearColor",
+                        MethodType.methodType(void.class, float.class, float.class, float.class, float.class));
+                MethodHandle clearDep = pub.findStatic(
+                        gl11, "glClearDepth", MethodType.methodType(void.class, double.class));
+                MethodHandle clear = pub.findStatic(gl11, "glClear", MethodType.methodType(void.class, int.class));
+                MethodHandle isEn = pub.findStatic(
+                        gl11, "glIsEnabled", MethodType.methodType(boolean.class, int.class));
+                MethodHandle en = pub.findStatic(gl11, "glEnable", MethodType.methodType(void.class, int.class));
+                MethodHandle dis = pub.findStatic(gl11, "glDisable", MethodType.methodType(void.class, int.class));
+                MethodHandle dMask = pub.findStatic(
+                        gl11, "glDepthMask", MethodType.methodType(void.class, boolean.class));
+                MethodHandle dFunc = pub.findStatic(
+                        gl11, "glDepthFunc", MethodType.methodType(void.class, int.class));
+                MethodHandle cMask = pub.findStatic(
+                        gl11, "glColorMask",
+                        MethodType.methodType(void.class, boolean.class, boolean.class, boolean.class, boolean.class));
+                MethodHandle polyOff = pub.findStatic(
+                        gl11, "glPolygonOffset", MethodType.methodType(void.class, float.class, float.class));
+                MethodHandle cull = pub.findStatic(gl11, "glCullFace", MethodType.methodType(void.class, int.class));
+                MethodHandle getInt = pub.findStatic(
+                        gl11, "glGetInteger", MethodType.methodType(int.class, int.class));
+                MethodHandle getFlt = pub.findStatic(
+                        gl11, "glGetFloat", MethodType.methodType(float.class, int.class));
+                MethodHandle getBool = pub.findStatic(
+                        gl11, "glGetBoolean", MethodType.methodType(boolean.class, int.class));
+                MethodHandle getBoolBuf = pub.findStatic(
+                        gl11, "glGetBoolean", MethodType.methodType(void.class, int.class, ByteBuffer.class));
+                return new Lwjgl2ShadowGl(
+                        base, genFbo, delFbo, genTex, delTex, texImg, texParami, texParamBuf,
+                        fbTex2D, checkFb, readBuf, clearCol, clearDep, clear, isEn, en, dis,
+                        dMask, dFunc, cMask, polyOff, cull, getInt, getFlt, getBool, getBoolBuf, diag);
+            } catch (NoSuchMethodException | IllegalAccessException | LinkageError e) {
+                logInfo(diag, "SHADOW_LWJGL2_BIND_FAILED", "LWJGL 2 shadow method binding failed: " + e);
+                return null;
+            }
+        }
+
+        @Override public void bindFramebuffer(int target, int framebuffer) { base.bindFramebuffer(target, framebuffer); }
+        @Override public void drawBuffers(int[] buffers) { base.drawBuffers(buffers); }
+        @Override public void useProgram(int program) { base.useProgram(program); }
+        @Override public void viewport(int x, int y, int width, int height) { base.viewport(x, y, width, height); }
+        @Override public void activeTexture(int textureUnit) { base.activeTexture(textureUnit); }
+        @Override public void bindTexture2D(int texture) { base.bindTexture2D(texture); }
+        @Override public void blitDepth(int sf, int df, int sw, int sh, int dw, int dh) {
+            base.blitDepth(sf, df, sw, sh, dw, dh);
+        }
+        @Override public int getBoundFramebuffer() { return base.getBoundFramebuffer(); }
+        @Override public int getBoundProgram() { return base.getBoundProgram(); }
+        @Override public boolean getViewport(int[] out4) { return base.getViewport(out4); }
+
+        @Override public int genFramebuffer() {
+            try { return (int) glGenFramebuffers.invokeExact(); }
+            catch (Throwable t) { throw wrapGlFailure(diag, "LWJGL2.glGenFramebuffers", t); }
+        }
+        @Override public void deleteFramebuffer(int framebuffer) {
+            try { glDeleteFramebuffers.invokeExact(framebuffer); }
+            catch (Throwable t) { throw wrapGlFailure(diag, "LWJGL2.glDeleteFramebuffers", t); }
+        }
+        @Override public int genTexture() {
+            try { return (int) glGenTextures.invokeExact(); }
+            catch (Throwable t) { throw wrapGlFailure(diag, "LWJGL2.glGenTextures", t); }
+        }
+        @Override public void deleteTexture(int texture) {
+            try { glDeleteTextures.invokeExact(texture); }
+            catch (Throwable t) { throw wrapGlFailure(diag, "LWJGL2.glDeleteTextures", t); }
+        }
+        @Override public void texImage2DNull(
+                int target, int level, int internalFormat, int width, int height, int format, int type) {
+            try { glTexImage2D.invokeExact(target, level, internalFormat, width, height, 0, format, type, (ByteBuffer) null); }
+            catch (Throwable t) { throw wrapGlFailure(diag, "LWJGL2.glTexImage2D", t); }
+        }
+        @Override public void texParameteri(int target, int pname, int param) {
+            try { glTexParameteri.invokeExact(target, pname, param); }
+            catch (Throwable t) { throw wrapGlFailure(diag, "LWJGL2.glTexParameteri", t); }
+        }
+        @Override public void texParameterfv(int target, int pname, float[] params4) {
+            if (params4 == null || params4.length < 4) {
+                throw new IllegalArgumentException("params4 must have length >= 4");
+            }
+            floatScratch.clear();
+            floatScratch.put(params4, 0, 4);
+            floatScratch.flip();
+            try { glTexParameterFloatBuf.invokeExact(target, pname, floatScratch); }
+            catch (Throwable t) { throw wrapGlFailure(diag, "LWJGL2.glTexParameter", t); }
+        }
+        @Override public void framebufferTexture2D(
+                int target, int attachment, int textarget, int texture, int level) {
+            try { glFramebufferTexture2D.invokeExact(target, attachment, textarget, texture, level); }
+            catch (Throwable t) { throw wrapGlFailure(diag, "LWJGL2.glFramebufferTexture2D", t); }
+        }
+        @Override public int checkFramebufferStatus(int target) {
+            try { return (int) glCheckFramebufferStatus.invokeExact(target); }
+            catch (Throwable t) { throw wrapGlFailure(diag, "LWJGL2.glCheckFramebufferStatus", t); }
+        }
+        @Override public void readBuffer(int mode) {
+            try { glReadBuffer.invokeExact(mode); }
+            catch (Throwable t) { throw wrapGlFailure(diag, "LWJGL2.glReadBuffer", t); }
+        }
+        @Override public void clearColor(float r, float g, float b, float a) {
+            try { glClearColor.invokeExact(r, g, b, a); }
+            catch (Throwable t) { throw wrapGlFailure(diag, "LWJGL2.glClearColor", t); }
+        }
+        @Override public void clearDepth(double depth) {
+            try { glClearDepth.invokeExact(depth); }
+            catch (Throwable t) { throw wrapGlFailure(diag, "LWJGL2.glClearDepth", t); }
+        }
+        @Override public void clear(int mask) {
+            try { glClear.invokeExact(mask); }
+            catch (Throwable t) { throw wrapGlFailure(diag, "LWJGL2.glClear", t); }
+        }
+        @Override public boolean isEnabled(int cap) {
+            try { return (boolean) glIsEnabled.invokeExact(cap); }
+            catch (Throwable t) { throw wrapGlFailure(diag, "LWJGL2.glIsEnabled", t); }
+        }
+        @Override public void enable(int cap) {
+            try { glEnable.invokeExact(cap); }
+            catch (Throwable t) { throw wrapGlFailure(diag, "LWJGL2.glEnable", t); }
+        }
+        @Override public void disable(int cap) {
+            try { glDisable.invokeExact(cap); }
+            catch (Throwable t) { throw wrapGlFailure(diag, "LWJGL2.glDisable", t); }
+        }
+        @Override public void depthMask(boolean flag) {
+            try { glDepthMask.invokeExact(flag); }
+            catch (Throwable t) { throw wrapGlFailure(diag, "LWJGL2.glDepthMask", t); }
+        }
+        @Override public void depthFunc(int func) {
+            try { glDepthFunc.invokeExact(func); }
+            catch (Throwable t) { throw wrapGlFailure(diag, "LWJGL2.glDepthFunc", t); }
+        }
+        @Override public void colorMask(boolean r, boolean g, boolean b, boolean a) {
+            try { glColorMask.invokeExact(r, g, b, a); }
+            catch (Throwable t) { throw wrapGlFailure(diag, "LWJGL2.glColorMask", t); }
+        }
+        @Override public void polygonOffset(float factor, float units) {
+            try { glPolygonOffset.invokeExact(factor, units); }
+            catch (Throwable t) { throw wrapGlFailure(diag, "LWJGL2.glPolygonOffset", t); }
+        }
+        @Override public void cullFace(int mode) {
+            try { glCullFace.invokeExact(mode); }
+            catch (Throwable t) { throw wrapGlFailure(diag, "LWJGL2.glCullFace", t); }
+        }
+        @Override public int getInteger(int pname) {
+            try { return (int) glGetInteger.invokeExact(pname); }
+            catch (Throwable t) { throw wrapGlFailure(diag, "LWJGL2.glGetInteger", t); }
+        }
+        @Override public float getFloat(int pname) {
+            try { return (float) glGetFloat.invokeExact(pname); }
+            catch (Throwable t) { throw wrapGlFailure(diag, "LWJGL2.glGetFloat", t); }
+        }
+        @Override public boolean getBoolean(int pname) {
+            try { return (boolean) glGetBoolean.invokeExact(pname); }
+            catch (Throwable t) { throw wrapGlFailure(diag, "LWJGL2.glGetBoolean", t); }
+        }
+        @Override public void getBooleanv(int pname, boolean[] out) {
+            readBooleans(glGetBooleanBuf, boolScratch, pname, out, diag, "LWJGL2.glGetBoolean");
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Reflective chunk-draw callback factory (1.7.10, 1.21.1, 26.1.2)
+    // -----------------------------------------------------------------------
+
+    /**
+     * Reflective {@link MethodHandle} factory producing shadow chunk-draw bindings for Minecraft
+     * {@code 1.7.10}, {@code 1.21.1}, and {@code 26.1.2} via {@link SymbolTable}. All class and
+     * method identifiers are canonical Mojang/MCP names; zero obfuscated literals appear here.
+     */
+    public static final class ChunkDrawFactory {
+        public static final String MC17_RENDER_GLOBAL = "net/minecraft/client/renderer/RenderGlobal";
+        public static final String MC17_RENDER_ALL_RENDER_LISTS = "renderAllRenderLists";
+        public static final String MC17_RENDER_ALL_RENDER_LISTS_DESC = "(ID)V";
+
+        public static final String MC21_LEVEL_RENDERER = "net/minecraft/client/renderer/LevelRenderer";
+        public static final String MC21_RENDER_TYPE = "net/minecraft/client/renderer/RenderType";
+        public static final String MC21_RENDER_SECTION_LAYER = "renderSectionLayer";
+        public static final String MC21_RENDER_SECTION_LAYER_DESC =
+                "(Lnet/minecraft/client/renderer/RenderType;DDDLorg/joml/Matrix4f;Lorg/joml/Matrix4f;)V";
+
+        public static final String MC26_CHUNK_SECTIONS_TO_RENDER =
+                "net/minecraft/client/renderer/chunk/ChunkSectionsToRender";
+        public static final String MC26_CHUNK_SECTION_LAYER_GROUP =
+                "net/minecraft/client/renderer/chunk/ChunkSectionLayerGroup";
+        public static final String MC26_RENDER_GROUP = "renderGroup";
+        public static final String MC26_RENDER_GROUP_DESC =
+                "(Lnet/minecraft/client/renderer/chunk/ChunkSectionLayerGroup;"
+                        + "Lcom/mojang/blaze3d/textures/GpuSampler;)V";
+
+        private ChunkDrawFactory() {
+        }
+
+        /** Binds Minecraft 1.7.10 {@code RenderGlobal.renderAllRenderLists(int, double)}. */
+        public static Mc17ChunkDrawer bind17(SymbolTable symbols, ClassLoader loader, HostDiagRing diag) {
+            if (symbols == null || loader == null) {
+                return null;
+            }
+            MethodHandle raw = bindAccessibleMethod(
+                    symbols, loader, MC17_RENDER_GLOBAL,
+                    MC17_RENDER_ALL_RENDER_LISTS, MC17_RENDER_ALL_RENDER_LISTS_DESC, false, diag);
+            if (raw == null) {
+                return null;
+            }
+            MethodHandle adapted = raw.asType(
+                    MethodType.methodType(void.class, Object.class, int.class, double.class));
+            return new Mc17ChunkDrawer(adapted, diag);
+        }
+
+        /**
+         * Binds Minecraft 1.21.1 {@code LevelRenderer.renderSectionLayer} and the static
+         * {@code RenderType} getters {@code solid}, {@code cutoutMipped}, {@code cutout}, and
+         * {@code translucent}.
+         */
+        public static Mc21ChunkDrawer bind21(SymbolTable symbols, ClassLoader loader, HostDiagRing diag) {
+            if (symbols == null || loader == null) {
+                return null;
+            }
+            MethodHandle raw = bindAccessibleMethod(
+                    symbols, loader, MC21_LEVEL_RENDERER,
+                    MC21_RENDER_SECTION_LAYER, MC21_RENDER_SECTION_LAYER_DESC, false, diag);
+            if (raw == null) {
+                return null;
+            }
+            String rtGetterDesc = "()L" + MC21_RENDER_TYPE + ";";
+            MethodHandle solid = bindAccessibleMethod(symbols, loader, MC21_RENDER_TYPE, "solid", rtGetterDesc, true, diag);
+            MethodHandle cutoutMipped = bindAccessibleMethod(
+                    symbols, loader, MC21_RENDER_TYPE, "cutoutMipped", rtGetterDesc, true, diag);
+            MethodHandle cutout = bindAccessibleMethod(symbols, loader, MC21_RENDER_TYPE, "cutout", rtGetterDesc, true, diag);
+            MethodHandle translucent = bindAccessibleMethod(
+                    symbols, loader, MC21_RENDER_TYPE, "translucent", rtGetterDesc, true, diag);
+            if (solid == null && cutoutMipped == null && cutout == null && translucent == null) {
+                logWarn(diag, "SHADOW_MC21_NO_RENDERTYPES",
+                        "LevelRenderer.renderSectionLayer bound but no RenderType getters resolved");
+                return null;
+            }
+            MethodHandle adapted = raw.asType(MethodType.methodType(
+                    void.class,
+                    Object.class, Object.class,
+                    double.class, double.class, double.class,
+                    Object.class, Object.class));
+            return new Mc21ChunkDrawer(
+                    adapted,
+                    adaptSupplier(solid),
+                    adaptSupplier(cutoutMipped),
+                    adaptSupplier(cutout),
+                    adaptSupplier(translucent),
+                    diag);
+        }
+
+        /**
+         * Binds Minecraft 26.1.2 {@code ChunkSectionsToRender.renderGroup} and resolves the
+         * {@code ChunkSectionLayerGroup} enum constants ({@code OPAQUE}, {@code TRANSLUCENT},
+         * optional {@code CUTOUT}, optional {@code TRIPWIRE}).
+         */
+        public static Mc26ChunkDrawer bind26(SymbolTable symbols, ClassLoader loader, HostDiagRing diag) {
+            if (symbols == null || loader == null) {
+                return null;
+            }
+            MethodHandle raw = bindAccessibleMethod(
+                    symbols, loader, MC26_CHUNK_SECTIONS_TO_RENDER,
+                    MC26_RENDER_GROUP, MC26_RENDER_GROUP_DESC, false, diag);
+            if (raw == null) {
+                return null;
+            }
+            String groupClassName = symbols.findClass(MC26_CHUNK_SECTION_LAYER_GROUP);
+            if (groupClassName == null) {
+                logInfo(diag, "SHADOW_MC26_NO_GROUP", "Missing mapping for " + MC26_CHUNK_SECTION_LAYER_GROUP);
+                return null;
+            }
+            Class<?> groupClass;
+            try {
+                groupClass = Class.forName(groupClassName.replace('/', '.'), false, loader);
+            } catch (ClassNotFoundException | LinkageError e) {
+                logInfo(diag, "SHADOW_MC26_GROUP_LOAD_FAIL",
+                        "Failed to load " + groupClassName + ": " + e);
+                return null;
+            }
+            Object[] constants = groupClass.getEnumConstants();
+            Object opaque = findEnumByName(constants, "OPAQUE");
+            Object cutout = findEnumByName(constants, "CUTOUT");
+            Object translucent = findEnumByName(constants, "TRANSLUCENT");
+            Object tripwire = findEnumByName(constants, "TRIPWIRE");
+            if (opaque == null && cutout == null && translucent == null) {
+                logWarn(diag, "SHADOW_MC26_NO_GROUP_CONSTANTS",
+                        "ChunkSectionLayerGroup enum constants OPAQUE/CUTOUT/TRANSLUCENT not found");
+                return null;
+            }
+            MethodHandle adapted = raw.asType(
+                    MethodType.methodType(void.class, Object.class, Object.class, Object.class));
+            return new Mc26ChunkDrawer(adapted, opaque, cutout, translucent, tripwire, diag);
+        }
+
+        private static MethodHandle adaptSupplier(MethodHandle mh) {
+            return mh != null ? mh.asType(MethodType.methodType(Object.class)) : null;
+        }
+
+        private static Object findEnumByName(Object[] constants, String name) {
+            if (constants == null) {
+                return null;
+            }
+            for (int i = 0; i < constants.length; i++) {
+                Object c = constants[i];
+                if (c instanceof Enum<?> && name.equals(((Enum<?>) c).name())) {
+                    return c;
+                }
+            }
+            return null;
+        }
+
+        private static MethodHandle bindAccessibleMethod(
+                SymbolTable symbols,
+                ClassLoader loader,
+                String owner,
+                String name,
+                String desc,
+                boolean isStatic,
+                HostDiagRing diag) {
+            try {
+                return symbols.bindMethod(loader, MethodHandles.publicLookup(), owner, name, desc, isStatic);
+            } catch (IllegalStateException firstErr) {
+                // Fall back to declared method lookup with setAccessible(true) for non-public
+                // methods such as LevelRenderer.renderSectionLayer on Minecraft 1.21.1.
+                String obfOwner = symbols.findClass(owner);
+                SymbolTable.Entry entry = symbols.findMethod(owner, name, desc);
+                if (obfOwner == null || entry == null) {
+                    logInfo(diag, "SHADOW_SYM_MISSING",
+                            "Unmapped shadow method " + owner + "." + name + desc);
+                    return null;
+                }
+                String obfName = entry.name();
+                String obfDesc = entry.desc().isEmpty() ? desc : entry.desc();
+                try {
+                    Class<?> cls = Class.forName(obfOwner.replace('/', '.'), false, loader);
+                    Class<?>[] params = MethodType.fromMethodDescriptorString(obfDesc, loader).parameterArray();
+                    Method m = findDeclaredMethodHierarchy(cls, obfName, params);
+                    if (m == null) {
+                        logInfo(diag, "SHADOW_METHOD_MISSING",
+                                "Shadow method not found " + obfOwner + "." + obfName + obfDesc + ": " + firstErr);
+                        return null;
+                    }
+                    m.setAccessible(true);
+                    return MethodHandles.lookup().unreflect(m);
+                } catch (ReflectiveOperationException | SecurityException | TypeNotPresentException
+                        | IllegalArgumentException | LinkageError e) {
+                    logInfo(diag, "SHADOW_METHOD_BIND_FAIL",
+                            "Failed to bind " + owner + "." + name + desc + ": " + e);
+                    return null;
+                }
+            }
+        }
+
+        private static Method findDeclaredMethodHierarchy(Class<?> start, String name, Class<?>[] params) {
+            for (Class<?> cur = start; cur != null; cur = cur.getSuperclass()) {
+                try {
+                    return cur.getDeclaredMethod(name, params);
+                } catch (NoSuchMethodException e) {
+                    // Continue walking superclasses.
+                }
+            }
+            return null;
+        }
+    }
+
+    /** Bound Minecraft 1.7.10 chunk drawer wrapping {@code RenderGlobal.renderAllRenderLists}. */
+    public static final class Mc17ChunkDrawer {
+        private final MethodHandle renderAllRenderLists;
+        private final HostDiagRing diag;
+        private Object activeRenderGlobal;
+        private double activePartialTick;
+        private final ShadowDrawCallback reusableOpaque = new ShadowDrawCallback() {
+            @Override public void draw(ShadowCamera camera) {
+                drawPass(activeRenderGlobal, 0, activePartialTick);
+            }
+        };
+        private final ShadowDrawCallback reusableWater = new ShadowDrawCallback() {
+            @Override public void draw(ShadowCamera camera) {
+                drawPass(activeRenderGlobal, 1, activePartialTick);
+            }
+        };
+
+        Mc17ChunkDrawer(MethodHandle renderAllRenderLists, HostDiagRing diag) {
+            this.renderAllRenderLists = renderAllRenderLists;
+            this.diag = diag;
+        }
+
+        /** Invokes {@code RenderGlobal.renderAllRenderLists(pass, partialTick)}. */
+        public void drawPass(Object renderGlobal, int pass, double partialTick) {
+            if (renderGlobal == null) {
+                return;
+            }
+            try {
+                renderAllRenderLists.invokeExact(renderGlobal, pass, partialTick);
+            } catch (Throwable t) {
+                throw wrapInvokeFailure(diag, "MC17.renderAllRenderLists", t);
+            }
+        }
+
+        /** Creates a {@link ShadowDrawBundle} bound to {@code renderGlobal} and {@code partialTick}. */
+        public ShadowDrawBundle createCallbacks(final Object renderGlobal, final double partialTick) {
+            if (renderGlobal == null) {
+                return new ShadowDrawBundle(null, null, null);
+            }
+            ShadowDrawCallback opaque = new ShadowDrawCallback() {
+                @Override public void draw(ShadowCamera camera) {
+                    drawPass(renderGlobal, 0, partialTick);
+                }
+            };
+            ShadowDrawCallback water = new ShadowDrawCallback() {
+                @Override public void draw(ShadowCamera camera) {
+                    drawPass(renderGlobal, 1, partialTick);
+                }
+            };
+            return new ShadowDrawBundle(opaque, null, water);
+        }
+
+        /** Executes a shadow pass using reusable callbacks (zero per-frame callback allocation). */
+        public boolean execute(
+                ShaderShadowPassDriver driver,
+                ShaderGbufferBridge bridge,
+                ShadowGl gl,
+                Object renderGlobal,
+                double partialTick,
+                ShadowDrawCallback drawEntities) {
+            if (driver == null || renderGlobal == null) {
+                return false;
+            }
+            this.activeRenderGlobal = renderGlobal;
+            this.activePartialTick = partialTick;
+            try {
+                return driver.executeShadowPass(bridge, gl, reusableOpaque, null, drawEntities, reusableWater);
+            } finally {
+                this.activeRenderGlobal = null;
+                this.activePartialTick = 0.0;
+            }
+        }
+    }
+
+    /** Bound Minecraft 1.21.1 chunk drawer wrapping {@code LevelRenderer.renderSectionLayer}. */
+    public static final class Mc21ChunkDrawer {
+        private final MethodHandle renderSectionLayer;
+        private final MethodHandle solidGetter;
+        private final MethodHandle cutoutMippedGetter;
+        private final MethodHandle cutoutGetter;
+        private final MethodHandle translucentGetter;
+        private final HostDiagRing diag;
+
+        private Object solidLayer;
+        private Object cutoutMippedLayer;
+        private Object cutoutLayer;
+        private Object translucentLayer;
+        private boolean layersResolved;
+
+        private Object activeLevelRenderer;
+        private Object activeFrustumMatrix;
+        private Object activeProjectionMatrix;
+        private double activeCamX;
+        private double activeCamY;
+        private double activeCamZ;
+        private boolean activeUseExplicitCam;
+
+        private final ShadowDrawCallback reusableOpaque = new ShadowDrawCallback() {
+            @Override public void draw(ShadowCamera camera) {
+                drawOpaque(activeLevelRenderer,
+                        activeUseExplicitCam ? activeCamX : camera.cameraX(),
+                        activeUseExplicitCam ? activeCamY : camera.cameraY(),
+                        activeUseExplicitCam ? activeCamZ : camera.cameraZ(),
+                        activeFrustumMatrix, activeProjectionMatrix);
+            }
+        };
+        private final ShadowDrawCallback reusableCutout = new ShadowDrawCallback() {
+            @Override public void draw(ShadowCamera camera) {
+                drawCutout(activeLevelRenderer,
+                        activeUseExplicitCam ? activeCamX : camera.cameraX(),
+                        activeUseExplicitCam ? activeCamY : camera.cameraY(),
+                        activeUseExplicitCam ? activeCamZ : camera.cameraZ(),
+                        activeFrustumMatrix, activeProjectionMatrix);
+            }
+        };
+        private final ShadowDrawCallback reusableWater = new ShadowDrawCallback() {
+            @Override public void draw(ShadowCamera camera) {
+                drawWater(activeLevelRenderer,
+                        activeUseExplicitCam ? activeCamX : camera.cameraX(),
+                        activeUseExplicitCam ? activeCamY : camera.cameraY(),
+                        activeUseExplicitCam ? activeCamZ : camera.cameraZ(),
+                        activeFrustumMatrix, activeProjectionMatrix);
+            }
+        };
+
+        Mc21ChunkDrawer(
+                MethodHandle renderSectionLayer,
+                MethodHandle solidGetter,
+                MethodHandle cutoutMippedGetter,
+                MethodHandle cutoutGetter,
+                MethodHandle translucentGetter,
+                HostDiagRing diag) {
+            this.renderSectionLayer = renderSectionLayer;
+            this.solidGetter = solidGetter;
+            this.cutoutMippedGetter = cutoutMippedGetter;
+            this.cutoutGetter = cutoutGetter;
+            this.translucentGetter = translucentGetter;
+            this.diag = diag;
+        }
+
+        private void ensureLayersResolved() {
+            if (layersResolved) {
+                return;
+            }
+            layersResolved = true;
+            solidLayer = invokeGetter(solidGetter, "RenderType.solid");
+            cutoutMippedLayer = invokeGetter(cutoutMippedGetter, "RenderType.cutoutMipped");
+            cutoutLayer = invokeGetter(cutoutGetter, "RenderType.cutout");
+            translucentLayer = invokeGetter(translucentGetter, "RenderType.translucent");
+        }
+
+        private Object invokeGetter(MethodHandle getter, String label) {
+            if (getter == null) {
+                return null;
+            }
+            try {
+                return getter.invokeExact();
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                logWarn(diag, "SHADOW_MC21_LAYER_FAIL", label + " failed: " + t);
+                return null;
+            }
+        }
+
+        /** Invokes {@code LevelRenderer.renderSectionLayer} for a single {@code RenderType}. */
+        public void drawLayer(
+                Object levelRenderer,
+                Object renderType,
+                double camX, double camY, double camZ,
+                Object frustumMatrix,
+                Object projectionMatrix) {
+            if (levelRenderer == null || renderType == null) {
+                return;
+            }
+            try {
+                renderSectionLayer.invokeExact(
+                        levelRenderer, renderType, camX, camY, camZ, frustumMatrix, projectionMatrix);
+            } catch (Throwable t) {
+                throw wrapInvokeFailure(diag, "MC21.renderSectionLayer", t);
+            }
+        }
+
+        /** Draws the {@code solid} terrain section layer. */
+        public void drawOpaque(
+                Object levelRenderer, double camX, double camY, double camZ,
+                Object frustumMatrix, Object projectionMatrix) {
+            ensureLayersResolved();
+            drawLayer(levelRenderer, solidLayer, camX, camY, camZ, frustumMatrix, projectionMatrix);
+        }
+
+        /** Draws {@code cutoutMipped} followed by {@code cutout}. */
+        public void drawCutout(
+                Object levelRenderer, double camX, double camY, double camZ,
+                Object frustumMatrix, Object projectionMatrix) {
+            ensureLayersResolved();
+            drawLayer(levelRenderer, cutoutMippedLayer, camX, camY, camZ, frustumMatrix, projectionMatrix);
+            drawLayer(levelRenderer, cutoutLayer, camX, camY, camZ, frustumMatrix, projectionMatrix);
+        }
+
+        /** Draws the {@code translucent} terrain section layer. */
+        public void drawWater(
+                Object levelRenderer, double camX, double camY, double camZ,
+                Object frustumMatrix, Object projectionMatrix) {
+            ensureLayersResolved();
+            drawLayer(levelRenderer, translucentLayer, camX, camY, camZ, frustumMatrix, projectionMatrix);
+        }
+
+        /** Creates a {@link ShadowDrawBundle} reading camera coordinates from {@link ShadowCamera}. */
+        public ShadowDrawBundle createCallbacks(
+                final Object levelRenderer, final Object frustumMatrix, final Object projectionMatrix) {
+            if (levelRenderer == null) {
+                return new ShadowDrawBundle(null, null, null);
+            }
+            ShadowDrawCallback opaque = new ShadowDrawCallback() {
+                @Override public void draw(ShadowCamera camera) {
+                    drawOpaque(levelRenderer, camera.cameraX(), camera.cameraY(), camera.cameraZ(),
+                            frustumMatrix, projectionMatrix);
+                }
+            };
+            ShadowDrawCallback cutout = new ShadowDrawCallback() {
+                @Override public void draw(ShadowCamera camera) {
+                    drawCutout(levelRenderer, camera.cameraX(), camera.cameraY(), camera.cameraZ(),
+                            frustumMatrix, projectionMatrix);
+                }
+            };
+            ShadowDrawCallback water = new ShadowDrawCallback() {
+                @Override public void draw(ShadowCamera camera) {
+                    drawWater(levelRenderer, camera.cameraX(), camera.cameraY(), camera.cameraZ(),
+                            frustumMatrix, projectionMatrix);
+                }
+            };
+            return new ShadowDrawBundle(opaque, cutout, water);
+        }
+
+        /** Executes a shadow pass using reusable callbacks and the active {@link ShadowCamera} position. */
+        public boolean execute(
+                ShaderShadowPassDriver driver,
+                ShaderGbufferBridge bridge,
+                ShadowGl gl,
+                Object levelRenderer,
+                Object frustumMatrix,
+                Object projectionMatrix,
+                ShadowDrawCallback drawEntities) {
+            return executeInternal(driver, bridge, gl, levelRenderer, 0.0, 0.0, 0.0, false,
+                    frustumMatrix, projectionMatrix, drawEntities);
+        }
+
+        /** Executes a shadow pass using reusable callbacks and explicit camera coordinates. */
+        public boolean execute(
+                ShaderShadowPassDriver driver,
+                ShaderGbufferBridge bridge,
+                ShadowGl gl,
+                Object levelRenderer,
+                double camX, double camY, double camZ,
+                Object frustumMatrix,
+                Object projectionMatrix,
+                ShadowDrawCallback drawEntities) {
+            return executeInternal(driver, bridge, gl, levelRenderer, camX, camY, camZ, true,
+                    frustumMatrix, projectionMatrix, drawEntities);
+        }
+
+        private boolean executeInternal(
+                ShaderShadowPassDriver driver,
+                ShaderGbufferBridge bridge,
+                ShadowGl gl,
+                Object levelRenderer,
+                double camX, double camY, double camZ,
+                boolean useExplicitCam,
+                Object frustumMatrix,
+                Object projectionMatrix,
+                ShadowDrawCallback drawEntities) {
+            if (driver == null || levelRenderer == null) {
+                return false;
+            }
+            this.activeLevelRenderer = levelRenderer;
+            this.activeCamX = camX;
+            this.activeCamY = camY;
+            this.activeCamZ = camZ;
+            this.activeUseExplicitCam = useExplicitCam;
+            this.activeFrustumMatrix = frustumMatrix;
+            this.activeProjectionMatrix = projectionMatrix;
+            try {
+                return driver.executeShadowPass(
+                        bridge, gl, reusableOpaque, reusableCutout, drawEntities, reusableWater);
+            } finally {
+                this.activeLevelRenderer = null;
+                this.activeFrustumMatrix = null;
+                this.activeProjectionMatrix = null;
+                this.activeUseExplicitCam = false;
+            }
+        }
+    }
+
+    /** Bound Minecraft 26.1.2 chunk drawer wrapping {@code ChunkSectionsToRender.renderGroup}. */
+    public static final class Mc26ChunkDrawer {
+        private final MethodHandle renderGroup;
+        private final Object opaqueGroup;
+        private final Object cutoutGroup;
+        private final Object translucentGroup;
+        private final Object tripwireGroup;
+        private final HostDiagRing diag;
+
+        private Object activeSections;
+        private Object activeSampler;
+
+        private final ShadowDrawCallback reusableOpaque = new ShadowDrawCallback() {
+            @Override public void draw(ShadowCamera camera) {
+                drawGroup(activeSections, opaqueGroup, activeSampler);
+            }
+        };
+        private final ShadowDrawCallback reusableCutout = new ShadowDrawCallback() {
+            @Override public void draw(ShadowCamera camera) {
+                drawGroup(activeSections, cutoutGroup, activeSampler);
+            }
+        };
+        private final ShadowDrawCallback reusableWater = new ShadowDrawCallback() {
+            @Override public void draw(ShadowCamera camera) {
+                drawGroup(activeSections, translucentGroup, activeSampler);
+            }
+        };
+
+        Mc26ChunkDrawer(
+                MethodHandle renderGroup,
+                Object opaqueGroup,
+                Object cutoutGroup,
+                Object translucentGroup,
+                Object tripwireGroup,
+                HostDiagRing diag) {
+            this.renderGroup = renderGroup;
+            this.opaqueGroup = opaqueGroup;
+            this.cutoutGroup = cutoutGroup;
+            this.translucentGroup = translucentGroup;
+            this.tripwireGroup = tripwireGroup;
+            this.diag = diag;
+        }
+
+        public Object opaqueGroup() {
+            return opaqueGroup;
+        }
+
+        public Object cutoutGroup() {
+            return cutoutGroup;
+        }
+
+        public Object translucentGroup() {
+            return translucentGroup;
+        }
+
+        public Object tripwireGroup() {
+            return tripwireGroup;
+        }
+
+        /** Invokes {@code ChunkSectionsToRender.renderGroup(group, sampler)}. */
+        public void drawGroup(Object sectionsToRender, Object group, Object sampler) {
+            if (sectionsToRender == null || group == null) {
+                return;
+            }
+            try {
+                renderGroup.invokeExact(sectionsToRender, group, sampler);
+            } catch (Throwable t) {
+                throw wrapInvokeFailure(diag, "MC26.renderGroup", t);
+            }
+        }
+
+        /** Creates a {@link ShadowDrawBundle} bound to {@code sectionsToRender} and {@code sampler}. */
+        public ShadowDrawBundle createCallbacks(final Object sectionsToRender, final Object sampler) {
+            if (sectionsToRender == null) {
+                return new ShadowDrawBundle(null, null, null);
+            }
+            ShadowDrawCallback opaque = opaqueGroup == null ? null : new ShadowDrawCallback() {
+                @Override public void draw(ShadowCamera camera) {
+                    drawGroup(sectionsToRender, opaqueGroup, sampler);
+                }
+            };
+            ShadowDrawCallback cutout = cutoutGroup == null ? null : new ShadowDrawCallback() {
+                @Override public void draw(ShadowCamera camera) {
+                    drawGroup(sectionsToRender, cutoutGroup, sampler);
+                }
+            };
+            ShadowDrawCallback water = translucentGroup == null ? null : new ShadowDrawCallback() {
+                @Override public void draw(ShadowCamera camera) {
+                    drawGroup(sectionsToRender, translucentGroup, sampler);
+                }
+            };
+            return new ShadowDrawBundle(opaque, cutout, water);
+        }
+
+        /** Executes a shadow pass using reusable callbacks (zero per-frame callback allocation). */
+        public boolean execute(
+                ShaderShadowPassDriver driver,
+                ShaderGbufferBridge bridge,
+                ShadowGl gl,
+                Object sectionsToRender,
+                Object sampler,
+                ShadowDrawCallback drawEntities) {
+            if (driver == null || sectionsToRender == null) {
+                return false;
+            }
+            this.activeSections = sectionsToRender;
+            this.activeSampler = sampler;
+            try {
+                return driver.executeShadowPass(
+                        bridge, gl,
+                        opaqueGroup != null ? reusableOpaque : null,
+                        cutoutGroup != null ? reusableCutout : null,
+                        drawEntities,
+                        translucentGroup != null ? reusableWater : null);
+            } finally {
+                this.activeSections = null;
+                this.activeSampler = null;
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Internal helpers
+    // -----------------------------------------------------------------------
+
+    private static void validateResolution(int resolution) {
+        if (resolution < MIN_SHADOW_RESOLUTION || resolution > MAX_SHADOW_RESOLUTION) {
+            throw new IllegalArgumentException(
+                    "shadow resolution must be in [" + MIN_SHADOW_RESOLUTION + ", "
+                            + MAX_SHADOW_RESOLUTION + "]: " + resolution);
+        }
+    }
+
+    private static float sanitizeShadowDistance(float shadowDistance) {
+        if (Float.isFinite(shadowDistance) && shadowDistance > 1.0e-6f && shadowDistance < 1.0e12f) {
+            return shadowDistance;
+        }
+        return ShaderGbufferBridge.DEFAULT_SHADOW_DISTANCE;
+    }
+
+    private static float sanitizeEntityDistance(float entityDistance, float chunkDistance) {
+        if (Float.isFinite(entityDistance) && entityDistance > 1.0e-6f && entityDistance < 1.0e12f) {
+            return Math.min(entityDistance, chunkDistance);
+        }
+        return chunkDistance;
+    }
+
+    private static void copyMat4(float[] src, float[] dst, String name) {
+        if (dst == null || dst.length < 16) {
+            throw new IllegalArgumentException(name + " must have length >= 16");
+        }
+        System.arraycopy(src, 0, dst, 0, 16);
+    }
+
+    private static void setCap(ShadowGl gl, int cap, boolean enabled) {
+        if (enabled) {
+            gl.enable(cap);
+        } else {
+            gl.disable(cap);
+        }
+    }
+
+    private static void restoreReadDrawFbos(ShadowGl gl, int savedReadFbo, int savedDrawFbo, HostDiagRing diag) {
+        if (savedReadFbo == savedDrawFbo) {
+            if (gl.getBoundFramebuffer() != savedDrawFbo
+                    || gl.getInteger(GL_READ_FRAMEBUFFER_BINDING) != savedReadFbo) {
+                gl.bindFramebuffer(GL_FRAMEBUFFER, savedDrawFbo);
+            }
+            return;
+        }
+        Throwable first = null;
+        try {
+            gl.bindFramebuffer(GL_READ_FRAMEBUFFER, savedReadFbo);
+        } catch (Throwable t) {
+            first = recordRestoreFailure(diag, "restoreReadDrawFbos.read", null, first, t);
+        }
+        try {
+            gl.bindFramebuffer(GL_DRAW_FRAMEBUFFER, savedDrawFbo);
+        } catch (Throwable t) {
+            first = recordRestoreFailure(diag, "restoreReadDrawFbos.draw", null, first, t);
+        }
+        if (first != null) {
+            throw rethrowUnchecked(first);
+        }
+    }
+
+    private static void readBooleans(
+            MethodHandle handle,
+            ByteBuffer scratch,
+            int pname,
+            boolean[] out,
+            HostDiagRing diag,
+            String callName) {
+        if (out == null || out.length == 0) {
+            return;
+        }
+        int count = Math.min(out.length, scratch.capacity());
+        scratch.clear();
+        for (int i = 0; i < count; i++) {
+            scratch.put(i, (byte) 0);
+        }
+        try {
+            handle.invokeExact(pname, scratch);
+        } catch (Throwable t) {
+            throw wrapGlFailure(diag, callName, t);
+        }
+        for (int i = 0; i < count; i++) {
+            out[i] = scratch.get(i) != 0;
+        }
+    }
+
+    private static Class<?> loadClassOptional(String name, ClassLoader loader) {
+        try {
+            return Class.forName(name, false, loader);
+        } catch (ClassNotFoundException | LinkageError e) {
+            return null;
+        }
+    }
+
+    private static MethodHandle findStaticPair(
+            MethodHandles.Lookup lookup,
+            Class<?> primary,
+            String primaryName,
+            Class<?> fallback,
+            String fallbackName,
+            MethodType type) {
+        if (primary != null) {
+            MethodHandle mh = findStaticOptional(lookup, primary, primaryName, type);
+            if (mh != null) {
+                return mh;
+            }
+        }
+        if (fallback != null) {
+            return findStaticOptional(lookup, fallback, fallbackName, type);
+        }
+        return null;
+    }
+
+    private static MethodHandle findStaticOptional(
+            MethodHandles.Lookup lookup, Class<?> owner, String name, MethodType type) {
+        try {
+            return lookup.findStatic(owner, name, type);
+        } catch (NoSuchMethodException | IllegalAccessException | LinkageError e) {
+            return null;
+        }
+    }
+
+    private static Throwable recordRestoreFailure(
+            HostDiagRing diag, String site, Throwable primary, Throwable firstRestore, Throwable t) {
+        if (t instanceof VirtualMachineError) {
+            throw (VirtualMachineError) t;
+        }
+        logWarn(diag, "SHADOW_RESTORE_FAILED", site + " failed: " + t);
+        if (primary != null) {
+            primary.addSuppressed(t);
+            return firstRestore;
+        }
+        if (firstRestore != null) {
+            firstRestore.addSuppressed(t);
+            return firstRestore;
+        }
+        return t;
+    }
+
+    private static RuntimeException wrapGlFailure(HostDiagRing diag, String callName, Throwable t) {
+        if (t instanceof Error) {
+            throw (Error) t;
+        }
+        logWarn(diag, "SHADOW_GL_CALL_FAILED", callName + " failed: " + t);
+        if (t instanceof RuntimeException) {
+            return (RuntimeException) t;
+        }
+        return new IllegalStateException(callName + " failed", t);
+    }
+
+    private static RuntimeException wrapInvokeFailure(HostDiagRing diag, String callName, Throwable t) {
+        if (t instanceof Error) {
+            throw (Error) t;
+        }
+        logWarn(diag, "SHADOW_DRAW_FAILED", callName + " failed: " + t);
+        if (t instanceof RuntimeException) {
+            return (RuntimeException) t;
+        }
+        return new IllegalStateException(callName + " failed", t);
+    }
+
+    private static RuntimeException rethrowUnchecked(Throwable t) {
+        if (t instanceof Error) {
+            throw (Error) t;
+        }
+        if (t instanceof RuntimeException) {
+            return (RuntimeException) t;
+        }
+        return new IllegalStateException("Unexpected shadow pass failure", t);
+    }
+
+    private static void logInfo(HostDiagRing diag, String code, String message) {
+        if (diag != null) {
+            diag.info(code, message);
+        }
+    }
+
+    private static void logWarn(HostDiagRing diag, String code, String message) {
+        if (diag != null) {
+            diag.warn(code, message);
+        }
+    }
+}

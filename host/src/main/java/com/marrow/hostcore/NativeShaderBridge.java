@@ -1,0 +1,877 @@
+package com.marrow.hostcore;
+
+import com.marrow.hostcore.ShaderGbufferBridge.ShaderFrameUniforms;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.util.Arrays;
+import java.util.Objects;
+
+/**
+ * Bidirectional shader synchronization bridge between Java host render state
+ * ({@link ShaderGbufferBridge}, {@link HostCoreRuntime}) and the native Marrow runtime
+ * ({@link NativeBackend}).
+ *
+ * <p>Handles two complementary transfers with reusable scratch buffers (zero per-frame heap
+ * allocation in steady state):
+ * <ol>
+ *   <li><b>Host -> Native ({@code MSFU}):</b> serializes
+ *       {@link ShaderGbufferBridge#getUniforms()} via
+ *       {@link ShaderFrameUniforms#serializeToLittleEndian(byte[], int)} ({@value #MSFU_BYTES} B)
+ *       into reusable {@code byte[992]}, direct {@link ByteBuffer}, and aligned
+ *       {@link OffHeapRegion} storage, deduplicating identical frames and forwarding changes
+ *       only when {@link ShaderGbufferBridge#isEnabled()} is {@code true} (either through an
+ *       optional zero-copy {@link MsfuSink} or via lowercase hex on
+ *       {@link NativeBackend#setConfig(long, String, String)} with key
+ *       {@value #CFG_SHADER_MSFU_HEX}).</li>
+ *   <li><b>Native -> Host ({@code QUERY_SHADER_STATE}):</b> queries and parses the fixed
+ *       {@value #SHADER_STATE_BYTES}-byte little-endian binary state record
+ *       ({@code enabled: u8, pad: u8, shadow_res: u16, gbuffer_fbo: i32, shadow_fbo: i32,
+ *       depthtex1: i32, stage_programs[27]: i32}) and calls
+ *       {@link HostCoreRuntime#setGbufferShaderPrograms} only when active state, FBO handles,
+ *       shadow resolution, or stage program bindings change. Cleanly disables on {@code Off} or
+ *       empty/unavailable queries.</li>
+ * </ol>
+ */
+public final class NativeShaderBridge {
+
+    // -----------------------------------------------------------------------
+    // Wire constants
+    // -----------------------------------------------------------------------
+
+    /** Byte size of the serialized {@code "MSFU"} uniform snapshot (992 B). */
+    public static final int MSFU_BYTES = ShaderFrameUniforms.SERIALIZED_BYTES;
+
+    /** Lowercase hexadecimal character length representing one {@code MSFU} snapshot (1984 chars). */
+    public static final int MSFU_HEX_CHARS = MSFU_BYTES * 2;
+
+    /** Default {@code marrow_set_config} key used to stream hex-encoded {@code MSFU} snapshots. */
+    public static final String CFG_SHADER_MSFU_HEX = "shader.msfu_hex";
+
+    /**
+     * Default {@code marrow_query} kind reading the 124-byte native shader state snapshot
+     * (immediately following {@link HostCoreRuntime#QUERY_ABI_SCHEMA_HASH} = {@code 13}).
+     */
+    public static final long QUERY_SHADER_STATE = 14L;
+
+    /** Number of {@code i32} stage program slots in {@link #QUERY_SHADER_STATE} (27). */
+    public static final int SHADER_STATE_STAGE_COUNT = ShaderGbufferBridge.STAGE_TABLE_SIZE;
+
+    /** Byte size of the {@link #QUERY_SHADER_STATE} header before {@code stage_programs[27]} (16 B). */
+    public static final int SHADER_STATE_HEADER_BYTES = 16;
+
+    /** Total byte size of a valid {@link #QUERY_SHADER_STATE} payload (16 + 27 * 4 = 124 B). */
+    public static final int SHADER_STATE_BYTES = SHADER_STATE_HEADER_BYTES + SHADER_STATE_STAGE_COUNT * 4;
+
+    /** Byte offset of {@code enabled: u8} ({@code 0} = off, non-zero = enabled). */
+    public static final int OFF_ENABLED = 0;
+
+    /** Byte offset of {@code pad: u8} (reserved, ignored by change detection). */
+    public static final int OFF_PAD = 1;
+
+    /** Byte offset of {@code shadow_res: u16} (little-endian unsigned texel dimension). */
+    public static final int OFF_SHADOW_RES = 2;
+
+    /** Byte offset of {@code gbuffer_fbo: i32} (little-endian OpenGL FBO name). */
+    public static final int OFF_GBUFFER_FBO = 4;
+
+    /** Byte offset of {@code shadow_fbo: i32} (little-endian OpenGL FBO name). */
+    public static final int OFF_SHADOW_FBO = 8;
+
+    /** Byte offset of {@code depthtex1: i32} (little-endian OpenGL texture name). */
+    public static final int OFF_DEPTHTEX1 = 12;
+
+    /** Byte offset of {@code stage_programs[27]: i32} (little-endian OpenGL program names). */
+    public static final int OFF_STAGE_PROGRAMS = 16;
+
+    private static final char[] HEX_LOWER = new char[] {
+        '0', '1', '2', '3', '4', '5', '6', '7',
+        '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'
+    };
+
+    // -----------------------------------------------------------------------
+    // Callback interfaces
+    // -----------------------------------------------------------------------
+
+    /**
+     * Optional zero-copy destination for serialized 992-byte {@code MSFU} uniform snapshots.
+     * When installed via {@link #setMsfuSink(MsfuSink)}, bypasses hex encoding and
+     * {@link NativeBackend#setConfig(long, String, String)}.
+     */
+    @FunctionalInterface
+    public interface MsfuSink {
+        /**
+         * Receives a 992-byte {@code MSFU} packet. {@code directView} is flipped to
+         * {@code [0, length)} over the reusable direct buffer; {@code offHeapAddr} is the native
+         * address of the aligned off-heap mirror or {@code 0L} when unavailable.
+         *
+         * @return {@code true} if the snapshot was accepted (updates deduplication state).
+         */
+        boolean writeMsfu(byte[] bytes, int offset, int length, ByteBuffer directView, long offHeapAddr);
+    }
+
+    /** Receiver mirroring {@link HostCoreRuntime#setGbufferShaderPrograms}. */
+    @FunctionalInterface
+    public interface StateTarget {
+        void apply(
+                boolean enabled,
+                int[] stagePrograms,
+                int gbufferFbo,
+                int shadowFbo,
+                int shadowRes,
+                int mainColorTex,
+                int mainDepthTex,
+                int depthTex1);
+    }
+
+    // -----------------------------------------------------------------------
+    // Decoded QUERY_SHADER_STATE record (124 B)
+    // -----------------------------------------------------------------------
+
+    /**
+     * Mutable container representing one decoded 124-byte {@link #QUERY_SHADER_STATE} payload.
+     */
+    public static final class ShaderState {
+        private boolean enabled;
+        private int pad;
+        private int shadowRes;
+        private int gbufferFbo;
+        private int shadowFbo;
+        private int depthTex1;
+        private final int[] stagePrograms = new int[SHADER_STATE_STAGE_COUNT];
+
+        /** Creates a zeroed (disabled) shader state container. */
+        public ShaderState() {
+        }
+
+        public boolean enabled() {
+            return enabled;
+        }
+
+        public int pad() {
+            return pad;
+        }
+
+        public int shadowRes() {
+            return shadowRes;
+        }
+
+        public int gbufferFbo() {
+            return gbufferFbo;
+        }
+
+        public int shadowFbo() {
+            return shadowFbo;
+        }
+
+        public int depthTex1() {
+            return depthTex1;
+        }
+
+        /** Returns the program ID for {@code stage} ({@code 0..26}). */
+        public int stageProgram(int stage) {
+            if (stage < 0 || stage >= SHADER_STATE_STAGE_COUNT) {
+                throw new IndexOutOfBoundsException("stage out of range: " + stage);
+            }
+            return stagePrograms[stage];
+        }
+
+        /** Returns a defensive copy of {@code stage_programs[27]}. */
+        public int[] stageProgramsCopy() {
+            return stagePrograms.clone();
+        }
+
+        /** Copies all 27 stage program IDs into {@code dst} (length {@code >= 27}). */
+        public void copyStagePrograms(int[] dst) {
+            if (dst == null || dst.length < SHADER_STATE_STAGE_COUNT) {
+                throw new IllegalArgumentException("dst must have length >= " + SHADER_STATE_STAGE_COUNT);
+            }
+            System.arraycopy(stagePrograms, 0, dst, 0, SHADER_STATE_STAGE_COUNT);
+        }
+
+        /** Resets all fields to disabled/zero. */
+        public void clear() {
+            this.enabled = false;
+            this.pad = 0;
+            this.shadowRes = 0;
+            this.gbufferFbo = 0;
+            this.shadowFbo = 0;
+            this.depthTex1 = 0;
+            Arrays.fill(this.stagePrograms, 0);
+        }
+
+        /** Copies every field from {@code other} into this instance. */
+        public void copyFrom(ShaderState other) {
+            Objects.requireNonNull(other, "other");
+            this.enabled = other.enabled;
+            this.pad = other.pad;
+            this.shadowRes = other.shadowRes;
+            this.gbufferFbo = other.gbufferFbo;
+            this.shadowFbo = other.shadowFbo;
+            this.depthTex1 = other.depthTex1;
+            System.arraycopy(other.stagePrograms, 0, this.stagePrograms, 0, SHADER_STATE_STAGE_COUNT);
+        }
+
+        /**
+         * Returns {@code true} when semantic shader state matches {@code other} (ignoring the
+         * reserved {@code pad} byte).
+         */
+        public boolean sameAs(ShaderState other) {
+            if (other == null) {
+                return false;
+            }
+            if (this.enabled != other.enabled
+                    || this.shadowRes != other.shadowRes
+                    || this.gbufferFbo != other.gbufferFbo
+                    || this.shadowFbo != other.shadowFbo
+                    || this.depthTex1 != other.depthTex1) {
+                return false;
+            }
+            return Arrays.equals(this.stagePrograms, other.stagePrograms);
+        }
+
+        /** Parses a 124-byte {@link #QUERY_SHADER_STATE} buffer starting at offset 0. */
+        public static ShaderState parse(byte[] raw) {
+            return parse(raw, 0);
+        }
+
+        /** Parses a 124-byte {@link #QUERY_SHADER_STATE} buffer starting at {@code offset}. */
+        public static ShaderState parse(byte[] raw, int offset) {
+            if (raw == null) {
+                throw new IllegalArgumentException("raw must not be null");
+            }
+            ShaderState out = new ShaderState();
+            if (!parseInto(raw, offset, raw.length - offset, out)) {
+                throw new IllegalArgumentException(
+                        "Invalid QUERY_SHADER_STATE slice: offset=" + offset
+                                + ", available=" + (raw.length - offset)
+                                + ", required=" + SHADER_STATE_BYTES);
+            }
+            return out;
+        }
+
+        /**
+         * Zero-allocation decode of {@code raw[offset .. offset + SHADER_STATE_BYTES)} into
+         * {@code dst}. Negative FBO/texture/program handles are clamped to {@code 0}.
+         *
+         * @return {@code true} if the slice is valid and {@code dst} was populated.
+         */
+        public static boolean parseInto(byte[] raw, int offset, int length, ShaderState dst) {
+            if (raw == null || dst == null || offset < 0 || length < SHADER_STATE_BYTES
+                    || offset > raw.length - SHADER_STATE_BYTES || length > raw.length - offset) {
+                return false;
+            }
+            dst.enabled = (raw[offset + OFF_ENABLED] & 0xFF) != 0;
+            dst.pad = raw[offset + OFF_PAD] & 0xFF;
+            dst.shadowRes = (raw[offset + OFF_SHADOW_RES] & 0xFF)
+                    | ((raw[offset + OFF_SHADOW_RES + 1] & 0xFF) << 8);
+            dst.gbufferFbo = Math.max(0, getIntLe(raw, offset + OFF_GBUFFER_FBO));
+            dst.shadowFbo = Math.max(0, getIntLe(raw, offset + OFF_SHADOW_FBO));
+            dst.depthTex1 = Math.max(0, getIntLe(raw, offset + OFF_DEPTHTEX1));
+            for (int i = 0; i < SHADER_STATE_STAGE_COUNT; i++) {
+                dst.stagePrograms[i] = Math.max(0, getIntLe(raw, offset + OFF_STAGE_PROGRAMS + i * 4));
+            }
+            return true;
+        }
+
+        /** Encodes a shader state record into a freshly allocated 124-byte array (pad = 0). */
+        public static byte[] encode(
+                boolean enabled,
+                int shadowRes,
+                int gbufferFbo,
+                int shadowFbo,
+                int depthTex1,
+                int[] stagePrograms) {
+            byte[] out = new byte[SHADER_STATE_BYTES];
+            encode(enabled, 0, shadowRes, gbufferFbo, shadowFbo, depthTex1, stagePrograms, out, 0);
+            return out;
+        }
+
+        /**
+         * Encodes a shader state record into {@code dst[offset .. offset + 124)} and returns
+         * {@value #SHADER_STATE_BYTES}.
+         */
+        public static int encode(
+                boolean enabled,
+                int pad,
+                int shadowRes,
+                int gbufferFbo,
+                int shadowFbo,
+                int depthTex1,
+                int[] stagePrograms,
+                byte[] dst,
+                int offset) {
+            if (dst == null || offset < 0 || dst.length - offset < SHADER_STATE_BYTES) {
+                throw new IllegalArgumentException(
+                        "dst must have at least " + SHADER_STATE_BYTES + " bytes from offset " + offset);
+            }
+            if (shadowRes < 0 || shadowRes > 0xFFFF) {
+                throw new IllegalArgumentException("shadowRes must fit in u16 [0, 65535]: " + shadowRes);
+            }
+            dst[offset + OFF_ENABLED] = (byte) (enabled ? 1 : 0);
+            dst[offset + OFF_PAD] = (byte) (pad & 0xFF);
+            dst[offset + OFF_SHADOW_RES] = (byte) (shadowRes & 0xFF);
+            dst[offset + OFF_SHADOW_RES + 1] = (byte) ((shadowRes >>> 8) & 0xFF);
+            putIntLe(dst, offset + OFF_GBUFFER_FBO, gbufferFbo);
+            putIntLe(dst, offset + OFF_SHADOW_FBO, shadowFbo);
+            putIntLe(dst, offset + OFF_DEPTHTEX1, depthTex1);
+            int limit = stagePrograms != null ? Math.min(stagePrograms.length, SHADER_STATE_STAGE_COUNT) : 0;
+            for (int i = 0; i < limit; i++) {
+                putIntLe(dst, offset + OFF_STAGE_PROGRAMS + i * 4, stagePrograms[i]);
+            }
+            for (int i = limit; i < SHADER_STATE_STAGE_COUNT; i++) {
+                putIntLe(dst, offset + OFF_STAGE_PROGRAMS + i * 4, 0);
+            }
+            return SHADER_STATE_BYTES;
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Instance state (reusable zero-alloc scratch buffers)
+    // -----------------------------------------------------------------------
+
+    private final HostDiagRing diag;
+
+    private final byte[] scratchMsfu = new byte[MSFU_BYTES];
+    private final byte[] lastSentMsfu = new byte[MSFU_BYTES];
+    private final ByteBuffer directMsfu = ByteBuffer.allocateDirect(MSFU_BYTES).order(ByteOrder.LITTLE_ENDIAN);
+    private final char[] hexChars = new char[MSFU_HEX_CHARS];
+    private final byte[] scratchQuery = new byte[SHADER_STATE_BYTES];
+
+    private final ShaderState parsedState = new ShaderState();
+    private final ShaderState appliedState = new ShaderState();
+    private HostCoreRuntime activeRuntimeTarget;
+    private final StateTarget reusableRuntimeTarget = new StateTarget() {
+        @Override public void apply(
+                boolean enabled, int[] stagePrograms, int gbufferFbo, int shadowFbo,
+                int shadowRes, int mc, int md, int depthTex1) {
+            HostCoreRuntime rt = activeRuntimeTarget;
+            if (rt != null) {
+                rt.setGbufferShaderPrograms(
+                        enabled, stagePrograms, gbufferFbo, shadowFbo, shadowRes, mc, md, depthTex1);
+            }
+        }
+    };
+
+    private NativeBackend offHeapBackend;
+    private OffHeapRegion offHeapMsfu;
+    private OffHeapRegion offHeapQuery;
+
+    private String configKey = CFG_SHADER_MSFU_HEX;
+    private long queryKind = QUERY_SHADER_STATE;
+    private boolean deduplicateUniforms = true;
+    private MsfuSink msfuSink;
+
+    private boolean hasLastSentMsfu;
+    private boolean hasAppliedState;
+    private long uniformPushCount;
+    private long uniformSkipCount;
+    private long uniformFailCount;
+    private long stateQueryCount;
+    private long stateApplyCount;
+
+    /** Creates a bridge without a diagnostic ring. */
+    public NativeShaderBridge() {
+        this(null);
+    }
+
+    /** Creates a bridge recording transfer and framing warnings to {@code diag}. */
+    public NativeShaderBridge(HostDiagRing diag) {
+        this.diag = diag;
+    }
+
+    /** Sets the {@code setConfig} key used when sending hex-encoded {@code MSFU} packets. */
+    public void setConfigKey(String configKey) {
+        if (configKey == null || configKey.isEmpty()) {
+            throw new IllegalArgumentException("configKey must not be null or empty");
+        }
+        this.configKey = configKey;
+    }
+
+    public String configKey() {
+        return configKey;
+    }
+
+    /** Sets the {@code marrow_query} kind used to fetch shader state (default {@value #QUERY_SHADER_STATE}). */
+    public void setQueryKind(long queryKind) {
+        if (queryKind <= 0L) {
+            throw new IllegalArgumentException("queryKind must be positive: " + queryKind);
+        }
+        this.queryKind = queryKind;
+    }
+
+    public long queryKind() {
+        return queryKind;
+    }
+
+    /** Controls whether identical consecutive 992-byte {@code MSFU} snapshots are skipped (default {@code true}). */
+    public void setDeduplicateUniforms(boolean deduplicateUniforms) {
+        this.deduplicateUniforms = deduplicateUniforms;
+    }
+
+    public boolean isDeduplicateUniforms() {
+        return deduplicateUniforms;
+    }
+
+    /** Installs an optional zero-copy {@link MsfuSink}, or {@code null} to use {@code setConfig} hex. */
+    public void setMsfuSink(MsfuSink msfuSink) {
+        this.msfuSink = msfuSink;
+    }
+
+    /** Forces the next enabled {@link #pushUniforms} call to transmit even if bytes are unchanged. */
+    public void invalidateUniformCache() {
+        this.hasLastSentMsfu = false;
+    }
+
+    /** Clears the cached shader state so the next {@link #syncShaderState} re-evaluates cleanly. */
+    public void invalidateStateCache() {
+        this.hasAppliedState = false;
+        this.appliedState.clear();
+    }
+
+    /** Resets cached state, cached uniform snapshot, and off-heap scratch bindings (preserves config). */
+    public void reset() {
+        invalidateUniformCache();
+        invalidateStateCache();
+        this.offHeapBackend = null;
+        this.offHeapMsfu = null;
+        this.offHeapQuery = null;
+    }
+
+    /**
+     * Synchronizes native shader state into {@code runtime} and, if shaders remain enabled,
+     * uploads the latest 992-byte {@code MSFU} uniform snapshot.
+     *
+     * @return {@code true} if shader state changed or uniforms were transmitted.
+     */
+    public boolean syncFrame(HostCoreRuntime runtime) {
+        if (runtime == null) {
+            return false;
+        }
+        boolean stateChanged = syncShaderState(runtime);
+        boolean pushed = pushUniforms(runtime);
+        return stateChanged || pushed;
+    }
+
+    /**
+     * Packs {@code runtime.gbufferBridge().getUniforms()} into the reusable 992-byte {@code MSFU}
+     * buffers and transfers it to {@code runtime.backend()} only when enabled.
+     */
+    public boolean pushUniforms(HostCoreRuntime runtime) {
+        if (runtime == null) {
+            return false;
+        }
+        return pushUniforms(runtime.gbufferBridge(), runtime.backend());
+    }
+
+    /**
+     * Packs {@code bridge.getUniforms()} into the reusable 992-byte {@code MSFU} buffers and
+     * transfers it to {@link #setMsfuSink} (if configured) or {@code backend.setConfig} (hex).
+     *
+     * <p>Immediately returns {@code false} without serializing when {@code bridge == null} or
+     * {@code !bridge.isEnabled()}. When {@link #isDeduplicateUniforms()} is {@code true} and the
+     * packed bytes match the previous successfully transmitted packet, skips transmission with
+     * zero heap allocation and returns {@code false}.
+     *
+     * @return {@code true} when a packet was transmitted and accepted.
+     */
+    public boolean pushUniforms(ShaderGbufferBridge bridge, NativeBackend backend) {
+        if (bridge == null || !bridge.isEnabled()) {
+            return false;
+        }
+        MsfuSink sink = this.msfuSink;
+        if (sink == null && (backend == null || !backend.isBound())) {
+            return false;
+        }
+
+        bridge.getUniforms().serializeToLittleEndian(scratchMsfu, 0);
+        if (deduplicateUniforms && hasLastSentMsfu && Arrays.equals(scratchMsfu, lastSentMsfu)) {
+            uniformSkipCount++;
+            return false;
+        }
+
+        directMsfu.clear();
+        directMsfu.put(scratchMsfu, 0, MSFU_BYTES);
+        directMsfu.flip();
+
+        long offHeapAddr = 0L;
+        if (backend != null && backend.isBound()) {
+            ensureOffHeapBuffers(backend);
+            if (offHeapMsfu != null && offHeapMsfu.address() != 0L && offHeapMsfu.byteSize() >= MSFU_BYTES) {
+                offHeapMsfu.putBytes(0L, scratchMsfu, 0, MSFU_BYTES);
+                backend.releaseFence();
+                offHeapAddr = offHeapMsfu.address();
+            }
+        }
+
+        boolean accepted;
+        if (sink != null) {
+            try {
+                accepted = sink.writeMsfu(scratchMsfu, 0, MSFU_BYTES, directMsfu, offHeapAddr);
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                uniformFailCount++;
+                logWarn(diag, "SHADER_MSFU_SINK_FAILED", "MSFU sink write failed: " + t);
+                return false;
+            }
+        } else {
+            encodeHex(scratchMsfu, 0, MSFU_BYTES, hexChars, 0);
+            int rc = backend.setConfig(0L, configKey, new String(hexChars));
+            accepted = rc >= 0;
+            if (!accepted) {
+                uniformFailCount++;
+                logWarn(diag, "SHADER_MSFU_SEND_FAILED",
+                        "setConfig('" + configKey + "') rejected MSFU packet rc=" + rc);
+                return false;
+            }
+        }
+
+        if (accepted) {
+            System.arraycopy(scratchMsfu, 0, lastSentMsfu, 0, MSFU_BYTES);
+            hasLastSentMsfu = true;
+            uniformPushCount++;
+        } else {
+            uniformFailCount++;
+        }
+        return accepted;
+    }
+
+    /**
+     * Queries {@link #queryKind()} from {@code runtime.backend()} and synchronizes
+     * {@link HostCoreRuntime#setGbufferShaderPrograms} when shader state changes.
+     *
+     * @return {@code true} if {@code setGbufferShaderPrograms} was invoked.
+     */
+    public boolean syncShaderState(final HostCoreRuntime runtime) {
+        if (runtime == null) {
+            return false;
+        }
+        int mainColorTex = 0;
+        int mainDepthTex = 0;
+        OffHeapRegion hf = runtime.hostFrame();
+        if (hf != null && hf.address() != 0L) {
+            mainColorTex = Math.max(0, hf.getInt(HostAbi.HF_MAIN_COLOR_TEX));
+            mainDepthTex = Math.max(0, hf.getInt(HostAbi.HF_MAIN_DEPTH_TEX));
+        }
+        boolean fallbackEnabled = runtime.gbufferBridge().isEnabled();
+        activeRuntimeTarget = runtime;
+        try {
+            return syncFromBackend(
+                    runtime.backend(), runtime, reusableRuntimeTarget, mainColorTex, mainDepthTex, fallbackEnabled);
+        } finally {
+            activeRuntimeTarget = null;
+        }
+    }
+
+    /**
+     * Queries {@link #queryKind()} from {@code backend} using the reusable aligned off-heap buffer
+     * and invokes {@code target} only when state changes (zero heap allocation on steady frames).
+     *
+     * @return {@code true} if {@code target.apply} was invoked.
+     */
+    public boolean syncShaderState(
+            NativeBackend backend, StateTarget target, int mainColorTex, int mainDepthTex) {
+        Objects.requireNonNull(target, "target");
+        return syncFromBackend(backend, null, target, mainColorTex, mainDepthTex, false);
+    }
+
+    /**
+     * Parses a pre-fetched {@link #QUERY_SHADER_STATE} byte array and applies changes to
+     * {@code runtime.setGbufferShaderPrograms}. A {@code null} or empty array disables cleanly.
+     */
+    public boolean syncShaderState(byte[] rawResponse, final HostCoreRuntime runtime) {
+        if (runtime == null) {
+            return false;
+        }
+        int mainColorTex = 0;
+        int mainDepthTex = 0;
+        OffHeapRegion hf = runtime.hostFrame();
+        if (hf != null && hf.address() != 0L) {
+            mainColorTex = Math.max(0, hf.getInt(HostAbi.HF_MAIN_COLOR_TEX));
+            mainDepthTex = Math.max(0, hf.getInt(HostAbi.HF_MAIN_DEPTH_TEX));
+        }
+        boolean fallbackEnabled = runtime.gbufferBridge().isEnabled();
+        activeRuntimeTarget = runtime;
+        try {
+            return applyRawBytes(rawResponse, rawResponse != null ? rawResponse.length : 0,
+                    reusableRuntimeTarget, mainColorTex, mainDepthTex, fallbackEnabled);
+        } finally {
+            activeRuntimeTarget = null;
+        }
+    }
+
+    /**
+     * Parses a pre-fetched {@link #QUERY_SHADER_STATE} byte array and applies changes to
+     * {@code target}. A {@code null} or empty array disables cleanly.
+     */
+    public boolean syncShaderState(
+            byte[] rawResponse, StateTarget target, int mainColorTex, int mainDepthTex) {
+        Objects.requireNonNull(target, "target");
+        return applyRawBytes(rawResponse, rawResponse != null ? rawResponse.length : 0,
+                target, mainColorTex, mainDepthTex, false);
+    }
+
+    private boolean syncFromBackend(
+            NativeBackend backend,
+            HostCoreRuntime runtimeFallback,
+            StateTarget target,
+            int mainColorTex,
+            int mainDepthTex,
+            boolean fallbackEnabled) {
+        if (backend == null || !backend.isBound()) {
+            return applyDisabled(target, fallbackEnabled);
+        }
+        ensureOffHeapBuffers(backend);
+        if (offHeapQuery != null && offHeapQuery.address() != 0L && offHeapQuery.byteSize() >= SHADER_STATE_BYTES) {
+            stateQueryCount++;
+            long got = backend.query(queryKind, 0L, offHeapQuery.address(), SHADER_STATE_BYTES);
+            if (got <= 0L) {
+                return applyDisabled(target, fallbackEnabled);
+            }
+            if (got != SHADER_STATE_BYTES) {
+                logWarn(diag, "SHADER_STATE_BAD_LENGTH",
+                        "QUERY_SHADER_STATE returned " + got + " bytes (expected " + SHADER_STATE_BYTES + ")");
+                return applyDisabled(target, fallbackEnabled);
+            }
+            backend.acquireFence();
+            offHeapQuery.getBytes(0L, scratchQuery, 0, SHADER_STATE_BYTES);
+            return applyParsedSlice(scratchQuery, 0, SHADER_STATE_BYTES, target, mainColorTex, mainDepthTex, fallbackEnabled);
+        }
+        if (runtimeFallback != null) {
+            stateQueryCount++;
+            byte[] raw = runtimeFallback.queryBytes(queryKind, 0L);
+            return applyRawBytes(raw, raw != null ? raw.length : 0, target, mainColorTex, mainDepthTex, fallbackEnabled);
+        }
+        return applyDisabled(target, fallbackEnabled);
+    }
+
+    private boolean applyRawBytes(
+            byte[] raw,
+            int length,
+            StateTarget target,
+            int mainColorTex,
+            int mainDepthTex,
+            boolean fallbackEnabled) {
+        if (raw == null || length <= 0) {
+            return applyDisabled(target, fallbackEnabled);
+        }
+        if (length != SHADER_STATE_BYTES) {
+            logWarn(diag, "SHADER_STATE_BAD_LENGTH",
+                    "QUERY_SHADER_STATE payload length " + length + " (expected " + SHADER_STATE_BYTES + ")");
+            return applyDisabled(target, fallbackEnabled);
+        }
+        return applyParsedSlice(raw, 0, length, target, mainColorTex, mainDepthTex, fallbackEnabled);
+    }
+
+    private boolean applyParsedSlice(
+            byte[] raw,
+            int offset,
+            int length,
+            StateTarget target,
+            int mainColorTex,
+            int mainDepthTex,
+            boolean fallbackEnabled) {
+        if (!ShaderState.parseInto(raw, offset, length, parsedState)) {
+            return applyDisabled(target, fallbackEnabled);
+        }
+        if (!parsedState.enabled) {
+            return applyDisabled(target, fallbackEnabled);
+        }
+        if (hasAppliedState && appliedState.enabled && appliedState.sameAs(parsedState)) {
+            return false;
+        }
+        boolean wasEnabled = hasAppliedState ? appliedState.enabled : fallbackEnabled;
+        if (!wasEnabled) {
+            // Re-enabling shaders must re-upload the MSFU packet even if uniforms match an earlier run.
+            hasLastSentMsfu = false;
+        }
+        appliedState.copyFrom(parsedState);
+        hasAppliedState = true;
+        stateApplyCount++;
+        target.apply(
+                true,
+                appliedState.stageProgramsCopy(),
+                appliedState.gbufferFbo,
+                appliedState.shadowFbo,
+                appliedState.shadowRes,
+                Math.max(0, mainColorTex),
+                Math.max(0, mainDepthTex),
+                appliedState.depthTex1);
+        return true;
+    }
+
+    private boolean applyDisabled(StateTarget target, boolean fallbackEnabled) {
+        boolean currentlyEnabled = hasAppliedState ? appliedState.enabled : fallbackEnabled;
+        appliedState.clear();
+        hasAppliedState = true;
+        if (!currentlyEnabled) {
+            return false;
+        }
+        hasLastSentMsfu = false;
+        stateApplyCount++;
+        target.apply(false, null, 0, 0, 0, 0, 0, 0);
+        return true;
+    }
+
+    private void ensureOffHeapBuffers(NativeBackend backend) {
+        if (offHeapBackend == backend) {
+            return;
+        }
+        offHeapBackend = backend;
+        offHeapMsfu = null;
+        offHeapQuery = null;
+        try {
+            offHeapMsfu = backend.allocAligned(MSFU_BYTES, HostAbi.ALIGNMENT);
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            logWarn(diag, "SHADER_MSFU_ALLOC_FAILED", "Off-heap MSFU buffer allocation failed: " + t);
+        }
+        try {
+            offHeapQuery = backend.allocAligned(SHADER_STATE_BYTES, HostAbi.ALIGNMENT);
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            logWarn(diag, "SHADER_STATE_ALLOC_FAILED", "Off-heap query buffer allocation failed: " + t);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Inspection & counters
+    // -----------------------------------------------------------------------
+
+    public long uniformPushCount() {
+        return uniformPushCount;
+    }
+
+    public long uniformSkipCount() {
+        return uniformSkipCount;
+    }
+
+    public long uniformFailCount() {
+        return uniformFailCount;
+    }
+
+    public long stateQueryCount() {
+        return stateQueryCount;
+    }
+
+    public long stateApplyCount() {
+        return stateApplyCount;
+    }
+
+    public boolean hasAppliedState() {
+        return hasAppliedState;
+    }
+
+    public boolean isShaderEnabled() {
+        return hasAppliedState && appliedState.enabled;
+    }
+
+    /** Copies the last applied shader state into {@code dst}; returns {@code false} if none yet. */
+    public boolean lastState(ShaderState dst) {
+        Objects.requireNonNull(dst, "dst");
+        if (!hasAppliedState) {
+            dst.clear();
+            return false;
+        }
+        dst.copyFrom(appliedState);
+        return true;
+    }
+
+    /** Returns a read-only view of the reusable 992-byte direct {@code MSFU} buffer. */
+    public ByteBuffer directMsfuBuffer() {
+        return directMsfu.asReadOnlyBuffer().order(ByteOrder.LITTLE_ENDIAN);
+    }
+
+    /** Copies the most recently accepted 992-byte {@code MSFU} packet into {@code dst}. */
+    public boolean copyLastMsfu(byte[] dst, int offset) {
+        if (dst == null || offset < 0 || dst.length - offset < MSFU_BYTES) {
+            throw new IllegalArgumentException(
+                    "dst must have at least " + MSFU_BYTES + " bytes from offset " + offset);
+        }
+        if (!hasLastSentMsfu) {
+            return false;
+        }
+        System.arraycopy(lastSentMsfu, 0, dst, offset, MSFU_BYTES);
+        return true;
+    }
+
+    // -----------------------------------------------------------------------
+    // Hex & little-endian helpers
+    // -----------------------------------------------------------------------
+
+    /** Encodes {@code src[srcOff .. srcOff + len)} as lowercase ASCII hex into {@code dst}. */
+    public static void encodeHex(byte[] src, int srcOff, int len, char[] dst, int dstOff) {
+        if (src == null || dst == null || srcOff < 0 || dstOff < 0 || len < 0
+                || srcOff > src.length - len || dstOff > dst.length - len * 2) {
+            throw new IllegalArgumentException("Hex encode slice out of bounds");
+        }
+        for (int i = 0; i < len; i++) {
+            int b = src[srcOff + i] & 0xFF;
+            dst[dstOff + i * 2] = HEX_LOWER[b >>> 4];
+            dst[dstOff + i * 2 + 1] = HEX_LOWER[b & 0x0F];
+        }
+    }
+
+    /** Encodes {@code src[srcOff .. srcOff + len)} as a lowercase hexadecimal {@link String}. */
+    public static String toHex(byte[] src, int srcOff, int len) {
+        char[] out = new char[len * 2];
+        encodeHex(src, srcOff, len, out, 0);
+        return new String(out);
+    }
+
+    /** Strictly decodes an even-length ASCII hexadecimal string into raw bytes. */
+    public static byte[] decodeHex(String hex) {
+        if (hex == null || (hex.length() & 1) != 0) {
+            throw new IllegalArgumentException("Hex string must be non-null with even length");
+        }
+        int n = hex.length() >>> 1;
+        byte[] out = new byte[n];
+        for (int i = 0; i < n; i++) {
+            int hi = hexNibble(hex.charAt(i * 2));
+            int lo = hexNibble(hex.charAt(i * 2 + 1));
+            if (hi < 0 || lo < 0) {
+                throw new IllegalArgumentException("Invalid hex digit at index " + (i * 2));
+            }
+            out[i] = (byte) ((hi << 4) | lo);
+        }
+        return out;
+    }
+
+    private static int hexNibble(char c) {
+        if (c >= '0' && c <= '9') {
+            return c - '0';
+        }
+        if (c >= 'a' && c <= 'f') {
+            return 10 + (c - 'a');
+        }
+        if (c >= 'A' && c <= 'F') {
+            return 10 + (c - 'A');
+        }
+        return -1;
+    }
+
+    private static int getIntLe(byte[] buf, int off) {
+        return (buf[off] & 0xFF)
+                | ((buf[off + 1] & 0xFF) << 8)
+                | ((buf[off + 2] & 0xFF) << 16)
+                | ((buf[off + 3] & 0xFF) << 24);
+    }
+
+    private static void putIntLe(byte[] buf, int off, int value) {
+        buf[off] = (byte) (value & 0xFF);
+        buf[off + 1] = (byte) ((value >>> 8) & 0xFF);
+        buf[off + 2] = (byte) ((value >>> 16) & 0xFF);
+        buf[off + 3] = (byte) ((value >>> 24) & 0xFF);
+    }
+
+    private static void logWarn(HostDiagRing diag, String code, String message) {
+        if (diag != null) {
+            diag.warn(code, message);
+        }
+    }
+}
