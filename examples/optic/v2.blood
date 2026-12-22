@@ -1,10 +1,12 @@
 namespace optic
 
-// Standalone SDK v2 entrypoints for Optic (`caps: [.Render, .Input]`, `hooks: [.FrameBegin]`).
+// Standalone SDK v2 entrypoints for Optic (`caps: [.Render, .Input]`, `hooks: [.Shutdown, .FrameBegin]`).
 //
 // Depends strictly on SDK-closure packages (`marrow`, `math`, `wire`, `bcfg`) and the
 // capability-split `Core`, `Input`, and `GpuV2` services granted by `marrow.blood`.
-// Zero heap allocations on every frame path.
+// Persistent zoom and freecam state lives in a private type- and generation-tagged
+// `std.hot` shared box anchored via `marrow.Core.state_handle_get` / `state_handle_set`
+// (zero heap allocations when idle and in steady state).
 
 priv const V2_ZOOM_SCROLL_STEP: f32 = 1.18f32
 priv const V2_ZOOM_DAMP_RATE: f32 = 18.0f32
@@ -257,27 +259,216 @@ pub fn on_frame_v2(
     camera_out_flags(st)
 }
 
+priv const OHK_LIVE_BOX_TAG: u64 = 0x4F50_5443_4C49_5631u64
+priv const OHK_LIVE_BOX_GEN: u64 = 1u64
+
+priv struct OpticLiveBox {
+    pub tag: u64
+    pub generation: u64
+    pub state: OpticState
+    pub prev_f7: bool
+    pub frames: u64
+}
+
+priv enum OpticLiveClaim {
+    Ready { handle: u64, persisted: bool, slot: OpticLiveBox },
+    Busy,
+    Missing,
+}
+
+priv enum OpticLiveAcquire {
+    Ready { handle: u64, persisted: bool, slot: OpticLiveBox },
+    Busy,
+}
+
+/// Read-only diagnostic snapshot of the resident `std.hot` `OpticState` holder.
+@derive(Copy)
+pub struct OpticLiveSnapshot {
+    /// `true` when a valid resident `OpticState` box is anchored in `marrow.Core`.
+    pub present: bool
+    /// Opaque `std.hot` handle stored in `marrow.Core` (`0` when absent).
+    pub handle: u64
+    /// Layout generation tag of the anchored box (`0` when absent).
+    pub generation: u64
+    /// Cumulative `on_frame_begin()` frames processed while the box is resident.
+    pub frames: u64
+    /// Current target zoom magnification while holding `KEY_C`.
+    pub zoom_target: f32
+    /// Current exponentially damped zoom magnification (`1.0` is neutral).
+    pub zoom_current: f32
+    /// Whether the detached freecam camera override is currently toggled on.
+    pub freecam: bool
+    /// Whether `KEY_F7` was held on the most recent processed frame.
+    pub prev_f7: bool
+}
+
+priv fn ohk_empty_snapshot() -> OpticLiveSnapshot {
+    OpticLiveSnapshot {
+        present: false
+        handle: 0u64
+        generation: 0u64
+        frames: 0u64
+        zoom_target: V2_ZOOM_DEFAULT
+        zoom_current: 1.0f32
+        freecam: false
+        prev_f7: false
+    }
+}
+
+priv fn ohk_fresh_box() -> OpticLiveBox {
+    OpticLiveBox {
+        tag: OHK_LIVE_BOX_TAG
+        generation: OHK_LIVE_BOX_GEN
+        state: OpticState.new()
+        prev_f7: false
+        frames: 0u64
+    }
+}
+
+priv fn ohk_box_valid(slot: OpticLiveBox) -> bool {
+    slot.tag == OHK_LIVE_BOX_TAG && slot.generation == OHK_LIVE_BOX_GEN
+}
+
+priv fn ohk_try_claim_existing() -> OpticLiveClaim needs { marrow.Core } {
+    let h: u64 = marrow.Core.state_handle_get()
+    if h == 0u64 {
+        return .Missing
+    }
+    match std.hot.try_box_claim<OpticLiveBox>(h) {
+        .Claimed { value } => {
+            if ohk_box_valid(value) {
+                .Ready { handle: h, persisted: true, slot: move value }
+            } else {
+                let _: Option<OpticLiveBox> = std.hot.try_box_put<OpticLiveBox>(h, move value)
+                let _: bool = std.hot.try_box_drop<OpticLiveBox>(h)
+                marrow.Core.state_handle_set(0u64)
+                .Missing
+            }
+        }
+        .Busy => .Busy,
+        .Invalid => {
+            // Do not call try_box_drop on an invalid handle that may belong to another type.
+            marrow.Core.state_handle_set(0u64)
+            .Missing
+        }
+    }
+}
+
+priv fn ohk_acquire_live_box() -> OpticLiveAcquire needs { marrow.Core } {
+    match ohk_try_claim_existing() {
+        .Ready { handle, persisted, slot } => return .Ready { handle, persisted, slot: move slot },
+        .Busy => return .Busy,
+        .Missing => {},
+    }
+    let new_h: u64 = match std.hot.try_box_new_shared<OpticLiveBox>(ohk_fresh_box()) {
+        .Ok(val) => val,
+        .Err(err_box) => return .Ready { handle: 0u64, persisted: false, slot: move err_box },
+    }
+    marrow.Core.state_handle_set(new_h)
+    if marrow.Core.state_handle_get() != new_h {
+        let fallback: OpticLiveBox = std.hot.try_box_into_inner<OpticLiveBox>(new_h) ?? ohk_fresh_box()
+        return .Ready { handle: 0u64, persisted: false, slot: move fallback }
+    }
+    match std.hot.try_box_claim<OpticLiveBox>(new_h) {
+        .Claimed { value } => .Ready { handle: new_h, persisted: true, slot: move value },
+        .Busy => .Busy,
+        .Invalid => {
+            marrow.Core.state_handle_set(0u64)
+            .Ready { handle: 0u64, persisted: false, slot: ohk_fresh_box() }
+        }
+    }
+}
+
+priv fn ohk_release_live_box(handle: u64, persisted: bool, move slot: OpticLiveBox) {
+    if persisted && handle != 0u64 {
+        let _: Option<OpticLiveBox> = std.hot.try_box_put<OpticLiveBox>(handle, move slot)
+    }
+}
+
+/// Drops any resident `std.hot` `OpticState` box and resets the mod slot's `marrow.Core`
+/// state handle to `0`. Idempotent when idle, stale, or pointing at a foreign-type handle
+/// (foreign boxes are cleared from the slot without being dropped).
+pub fn reset_optic_v2_state() needs { marrow.Core } {
+    let h: u64 = marrow.Core.state_handle_get()
+    if h == 0u64 {
+        return
+    }
+    match std.hot.try_box_claim<OpticLiveBox>(h) {
+        .Claimed { value } => {
+            let valid: bool = ohk_box_valid(value)
+            let _: Option<OpticLiveBox> = std.hot.try_box_put<OpticLiveBox>(h, move value)
+            if valid {
+                let _: bool = std.hot.try_box_drop<OpticLiveBox>(h)
+            }
+            marrow.Core.state_handle_set(0u64)
+        }
+        .Busy => {}
+        .Invalid => {
+            marrow.Core.state_handle_set(0u64)
+        }
+    }
+}
+
+/// Returns a read-only `OpticLiveSnapshot` of the anchored `OpticState` box, or an empty
+/// snapshot (`present == false`) when uninitialized, invalid, or currently claimed elsewhere.
+pub fn optic_v2_snapshot() -> OpticLiveSnapshot needs { marrow.Core } {
+    match ohk_try_claim_existing() {
+        .Ready { handle, persisted, slot } => {
+            let snap: OpticLiveSnapshot = OpticLiveSnapshot {
+                present: true
+                handle
+                generation: slot.generation
+                frames: slot.frames
+                zoom_target: slot.state.zoom_target
+                zoom_current: slot.state.zoom_current
+                freecam: slot.state.freecam
+                prev_f7: slot.prev_f7
+            }
+            ohk_release_live_box(handle, persisted, move slot)
+            snap
+        }
+        .Busy => ohk_empty_snapshot(),
+        .Missing => ohk_empty_snapshot(),
+    }
+}
+
+/// Standalone 0-argument `.Shutdown` entrypoint invoked before `.bmod` retirement.
+/// Drops the resident `std.hot` `OpticState` box and resets the `marrow.Core` state handle.
+pub fn on_shutdown() needs { marrow.Core } {
+    reset_optic_v2_state()
+}
+
 /// Standalone 0-argument `.FrameBegin` entrypoint invoked by fused `.bmod` shims.
 ///
 /// Strictly scoped to `marrow.Core`, `marrow.Input`, and `marrow.GpuV2` (matching
-/// `caps: [.Render, .Input]`). Applies scroll-adjusted zoom while `KEY_C` is held
-/// and raises `wire.OUT_CAMERA_OVERRIDE` whenever zoom or `KEY_F7` freecam override
-/// is active. Performs zero heap allocations.
+/// `caps: [.Render, .Input]`). Anchors `OpticState` and `KEY_F7` edge-latch state in a
+/// resident `std.hot` shared box via `marrow.Core.state_handle_get` / `state_handle_set`
+/// so damped zoom and toggled freecam persist across frames. Stays zero-allocation when
+/// idle (before first input) and on every steady-state frame after the initial box claim.
 pub fn on_frame_begin() -> u32 needs { marrow.Core, marrow.Input, marrow.GpuV2 } {
-    let _dt: f32 = marrow.Core.dt()
-    let zooming: bool = marrow.Input.key_down(marrow.KEY_C)
-    let flags: u32 = 0u32
-    if zooming {
-        let dy: f32 = marrow.Input.scroll_delta()
-        let zoom: f32 = v2_scroll_zoom(V2_ZOOM_DEFAULT, dy, V2_ZOOM_MIN, V2_ZOOM_MAX)
-        marrow.GpuV2.set_fov(1.0f32 / zoom)
-        flags = flags | wire.OUT_CAMERA_OVERRIDE
-    } else {
+    if marrow.Core.state_handle_get() == 0u64
+        && !marrow.Input.key_down(marrow.KEY_C)
+        && !marrow.Input.key_down(marrow.KEY_F7)
+    {
         marrow.GpuV2.set_fov(1.0f32)
+        return 0u32
     }
-    if marrow.Input.key_down(marrow.KEY_F7) {
-        marrow.GpuV2.set_camera(true, 0.0f64, 0.0f64, 0.0f64, 0.0f32, 0.0f32)
-        flags = flags | wire.OUT_CAMERA_OVERRIDE
+    match ohk_acquire_live_box() {
+        .Busy => 0u32,
+        .Ready { handle, persisted, slot } => {
+            let live: OpticLiveBox = move slot
+            defer ohk_release_live_box(handle, persisted, move live)
+            let flags: u32 = on_frame_v2(
+                mut live.state,
+                mut live.prev_f7,
+                0.0f64,
+                0.0f64,
+                0.0f64,
+                0.0f32,
+                0.0f32,
+            )
+            live.frames += 1u64
+            flags
+        }
     }
-    flags
 }

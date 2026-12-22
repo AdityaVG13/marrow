@@ -1397,3 +1397,190 @@ test "v2 initial pack config via Core.cfg_get_str and autoscan status with activ
         assert marrow.Core.state_handle_get() == 0u64
     }
 }
+
+priv fn mock_gl_call_count(s: view std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>>) -> u64 {
+    std.sync.Shared.with_mutex<gl_api.MockGlState, u64>(s, |mut st: gl_api.MockGlState| -> u64 {
+        st.call_log.len()
+    })
+}
+
+test "autoscan and host zip config deduplicate relative and absolute shaderpack paths" {
+    let raw_zip: Vec<u8> = bs_v2_test_pack_zip()
+    let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+    let frame: [u8; 4096] = [0u8; 4096]
+    wire.put_i32_le(mut frame, wire.HF_FB_WIDTH, 640i32)
+    wire.put_i32_le(mut frame, wire.HF_FB_HEIGHT, 360i32)
+
+    // 1. Register relative path first, then autoscan discovers absolute Windows path:
+    // yields 1 row (no -2 slug) and upgrades the existing path to the discovered path.
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("C:\\game/shaderpacks")?
+        std.sys.Fs.write_atomic("C:\\game/shaderpacks/BSL_v10.1.1.zip", raw_zip.view_of())?
+
+        let st: BloodstreamState = BloodstreamState.new()
+        assert register_zip_pack(mut st, "", "shaderpacks/BSL_v10.1.1.zip", raw_zip.view_of(), 0i32, "", no_ov.view_of()) == .Ok(0u32)
+        assert zip_pack_count(st) == 1u32
+        assert st.zip_packs[0u64].id == "bsl-v10-1-1"
+
+        let added: u32 = bs_autoscan_shaderpacks_dir(mut st, "C:\\game")
+        assert added == 0u32
+        assert zip_pack_count(st) == 1u32
+        assert st.zip_packs[0u64].id == "bsl-v10-1-1"
+        assert st.zip_packs[0u64].path == "C:\\game/shaderpacks/BSL_v10.1.1.zip"
+    }
+
+    // 2. Vice versa: register absolute Windows path first, then autoscan discovers relative path.
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("shaderpacks")?
+        std.sys.Fs.write_atomic("shaderpacks/BSL_v10.1.1.zip", raw_zip.view_of())?
+
+        let st: BloodstreamState = BloodstreamState.new()
+        assert register_zip_pack(mut st, "", "C:\\game\\shaderpacks\\BSL_v10.1.1.zip", raw_zip.view_of(), 0i32, "", no_ov.view_of()) == .Ok(0u32)
+        let added: u32 = bs_autoscan_shaderpacks_dir(mut st, ".")
+        assert added == 0u32
+        assert zip_pack_count(st) == 1u32
+        assert st.zip_packs[0u64].id == "bsl-v10-1-1"
+        assert st.zip_packs[0u64].path == "C:\\game\\shaderpacks\\BSL_v10.1.1.zip"
+    }
+
+    // 3. Custom display name + different casing deduplicate by canonical lowercase basename,
+    // while a distinct archive still appends a second row.
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("C:\\game/shaderpacks")?
+        std.sys.Fs.write_atomic("C:\\game/shaderpacks/bsl_v10.1.1.ZIP", raw_zip.view_of())?
+        std.sys.Fs.write_atomic("C:\\game/shaderpacks/AlphaPack.zip", raw_zip.view_of())?
+
+        let st: BloodstreamState = BloodstreamState.new()
+        assert register_zip_pack(mut st, "BSL Custom", "shaderpacks/BSL_v10.1.1.zip", raw_zip.view_of(), 0i32, "", no_ov.view_of()) == .Ok(0u32)
+        assert st.zip_packs[0u64].id == "bsl-custom"
+
+        let added: u32 = bs_autoscan_shaderpacks_dir(mut st, "C:\\game")
+        assert added == 1u32
+        assert zip_pack_count(st) == 2u32
+        assert st.zip_packs[0u64].id == "bsl-custom"
+        assert st.zip_packs[0u64].path == "C:\\game/shaderpacks/bsl_v10.1.1.ZIP"
+        assert st.zip_packs[1u64].id == "alphapack"
+    }
+
+    // 4. Autoscan absolute path first, then /config bloodstream.zip_pack with relative path
+    // via sync_host_zip_config (on_tick) and GPU activation: selects slot 0 with no -2 duplicate.
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { marrow.SimHost(sim), std.sys.MemFs(), gl_api.MockGlDispatch(mock) } {
+        std.sys.Fs.make_dir_all("C:\\game/shaderpacks")?
+        std.sys.Fs.write_atomic("C:\\game/shaderpacks/ComplementaryReimagined_r5.9.3.zip", raw_zip.view_of())?
+        std.sys.Fs.make_dir_all("shaderpacks")?
+        std.sys.Fs.write_atomic("shaderpacks/ComplementaryReimagined_r5.9.3.zip", raw_zip.view_of())?
+
+        let st: BloodstreamState = BloodstreamState.new()
+        let g: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+        assert bs_autoscan_shaderpacks_dir(mut st, "C:\\game") == 1u32
+        assert zip_pack_count(st) == 1u32
+        let expected_id: str = st.zip_packs[0u64].id.clone()
+        assert expected_id == "complementaryreimagined-r5-9-3"
+
+        sim_v2_set_cfg(sim, "game_dir", "C:\\game")
+        sim_v2_set_cfg(sim, "bloodstream.zip_pack", "shaderpacks/ComplementaryReimagined_r5.9.3.zip")
+        on_tick(mut st)
+        assert zip_pack_count(st) == 1u32
+        assert st.active_zip_pack == .Some(0u32)
+        assert st.pending_zip_pack_id.is_empty()
+        assert st.zip_packs[0u64].path == "C:\\game/shaderpacks/ComplementaryReimagined_r5.9.3.zip"
+
+        let _: u64 = on_world_post(mut st, mut g, frame, 0u32, 0u32, 0u32)
+        assert zip_pack_count(st) == 1u32
+        assert st.zip_packs[0u64].id == expected_id
+        assert st.active_zip_pack == .Some(0u32)
+        assert st.pass_rt.ready
+
+        // 5. Direct relative pending path after autoscan also resolves slot 0 inside
+        // maybe_activate_pending_zip_gpu without appending -2.
+        st.active_zip_pack = .None
+        st.committed_zip_pack = .None
+        st.pending_zip_pack_id = "shaderpacks/ComplementaryReimagined_r5.9.3.zip"
+        let _: u64 = on_world_post(mut st, mut g, frame, 0u32, 0u32, 0u32)
+        assert zip_pack_count(st) == 1u32
+        assert st.zip_packs[0u64].id == expected_id
+        assert st.active_zip_pack == .Some(0u32)
+        assert st.pending_zip_pack_id.is_empty()
+        assert st.pass_rt.ready
+
+        destroy(mut st)
+    }
+    assert gl_api.mock_gl_is_clean(mock)
+
+    // 6. Relative path registered first, then sync_host_zip_config sets absolute path:
+    // upgrades path in place without duplicating.
+    let sim2: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim2)
+    provide { marrow.SimHost(sim2) } {
+        let st: BloodstreamState = BloodstreamState.new()
+        assert register_zip_pack(mut st, "", "shaderpacks/BSL_v10.1.1.zip", raw_zip.view_of(), 0i32, "", no_ov.view_of()) == .Ok(0u32)
+        sim_v2_set_cfg(sim2, "bloodstream.zip_pack", "C:\\game\\shaderpacks\\BSL_v10.1.1.zip")
+        on_tick(mut st)
+        assert zip_pack_count(st) == 1u32
+        assert st.zip_packs[0u64].id == "bsl-v10-1-1"
+        assert st.zip_packs[0u64].path == "C:\\game\\shaderpacks\\BSL_v10.1.1.zip"
+        assert st.active_zip_pack == .Some(0u32)
+    }
+}
+
+test "should_skip_world_post and on_world_post drain pending autoscan once with zero GL calls when Off" {
+    let raw_zip: Vec<u8> = bs_v2_test_pack_zip()
+    let frame: [u8; 4096] = [0u8; 4096]
+    wire.put_i32_le(mut frame, wire.HF_FB_WIDTH, 1280i32)
+    wire.put_i32_le(mut frame, wire.HF_FB_HEIGHT, 720i32)
+
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+
+    provide { marrow.SimHost(sim), std.sys.MemFs(), gl_api.MockGlDispatch(mock) } {
+        std.sys.Fs.make_dir_all("mc_off/shaderpacks")?
+        std.sys.Fs.write_atomic("mc_off/shaderpacks/BSL_v10.1.1.zip", raw_zip.view_of())?
+        sim_v2_set_cfg(sim, "game_dir", "mc_off")
+
+        let st: BloodstreamState = BloodstreamState.new()
+        let g: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+        g.width = 1280i32
+        g.height = 720i32
+        g.last_gpu_ns = 42u64
+
+        assert st.active_pack == 0u32
+        assert !has_pending_shaderpacks_scan(st)
+        assert should_skip_world_post(st)
+
+        // First client tick schedules the boot shaderpacks scan while active_pack remains 0.
+        on_tick(mut st)
+        assert st.active_pack == 0u32
+        assert st.active_zip_pack is .None
+        assert !st.transition.active
+        assert has_pending_shaderpacks_scan(st)
+        assert !should_skip_world_post(st)
+        assert zip_pack_count(st) == 0u32
+
+        // First on_world_post executes the scan once, clears the pending flag, and emits 0 GL calls.
+        let ns1: u64 = on_world_post(mut st, mut g, frame, 0u32, 0u32, 0u32)
+        assert ns1 == 42u64
+        assert zip_pack_count(st) == 1u32
+        assert st.zip_packs[0u64].id == "bsl-v10-1-1"
+        assert !has_pending_shaderpacks_scan(st)
+        assert should_skip_world_post(st)
+        assert !st.programs_ready && !st.pass_rt.ready
+        assert mock_gl_call_count(mock) == 0u64
+        assert gl_api.mock_gl_draw_count(mock) == 0u64
+
+        // Next frame skips immediately with 0 GL calls and no duplicate rescan.
+        let ns2: u64 = on_world_post(mut st, mut g, frame, 0u32, 0u32, 0u32)
+        assert ns2 == 42u64
+        assert !has_pending_shaderpacks_scan(st)
+        assert should_skip_world_post(st)
+        assert zip_pack_count(st) == 1u32
+        assert mock_gl_call_count(mock) == 0u64
+        assert gl_api.mock_gl_draw_count(mock) == 0u64
+    }
+    assert gl_api.mock_gl_is_clean(mock)
+}

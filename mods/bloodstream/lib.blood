@@ -741,7 +741,7 @@ priv fn sync_host_zip_config(mut st: BloodstreamState) needs { marrow.Host } {
     let cfg_zip: str = marrow.Host.cfg("bloodstream.zip_pack", "").trim().clone()
     if cfg_zip != st.last_host_zip_cfg {
         st.last_host_zip_cfg = cfg_zip.clone()
-        let changed: bool = apply_host_zip_config(mut st, cfg_zip)
+        let changed: bool = bs_as_apply_zip_config_dedup(mut st, cfg_zip)
         if changed && cfg_zip.is_empty() {
             st.dirty_config = true
             let kind_now: PackSourceKind = if st.active_pack == 0u32 { .Off } else { .BuiltinLdrPreset }
@@ -876,6 +876,187 @@ priv fn bs_as_leaf_name(path: str) -> str {
     } else {
         path[start..end].clone()
     }
+}
+
+priv fn bs_as_canonical_basename(path: str) -> str {
+    let trimmed: str = path.trim().clone()
+    let leaf: str = bs_as_leaf_name(trimmed)
+    let raw: [u8] = leaf
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0u64
+    while i < raw.len() {
+        buf.push_byte(ascii_lower_byte(raw[i]))
+        i += 1u64
+    }
+    bytes_to_str_lossy(buf)
+}
+
+priv fn bs_as_has_alnum(s: str) -> bool {
+    let raw: [u8] = s
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let c: u8 = ascii_lower_byte(raw[i])
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn bs_as_norm_slug(id_or_path: str) -> str {
+    let trimmed: str = id_or_path.trim().clone()
+    let leaf: str = bs_as_leaf_name(trimmed)
+    if leaf.is_empty() {
+        return ""
+    }
+    let stem: str = strip_dir_and_zip(leaf)
+    if !bs_as_has_alnum(stem) {
+        return ""
+    }
+    normalize_pack_slug(leaf)
+}
+
+priv fn bs_as_has_path_sep(path: str) -> bool {
+    let raw: [u8] = path
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if raw[i] == '/' || raw[i] == '\\' {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn bs_as_is_abs_path(path: str) -> bool {
+    let raw: [u8] = path
+    if raw.len() == 0u64 {
+        return false
+    }
+    if raw[0u64] == '/' {
+        return true
+    }
+    if raw.len() >= 2u64 && raw[0u64] == '\\' && raw[1u64] == '\\' {
+        return true
+    }
+    if raw.len() >= 3u64 && raw[1u64] == ':' && (raw[2u64] == '/' || raw[2u64] == '\\') {
+        let c: u8 = ascii_lower_byte(raw[0u64])
+        return c >= 'a' && c <= 'z'
+    }
+    false
+}
+
+priv fn bs_as_looks_like_pack_path(raw_val: str) -> bool {
+    let trimmed: str = raw_val.trim().clone()
+    !trimmed.is_empty() && (bs_as_has_path_sep(trimmed) || has_zip_extension(trimmed))
+}
+
+priv fn bs_as_should_replace_zip_path(existing: str, candidate: str) -> bool {
+    if candidate.is_empty() || existing == candidate {
+        return false
+    }
+    if existing.is_empty() {
+        return true
+    }
+    let cand_abs: bool = bs_as_is_abs_path(candidate)
+    let cur_abs: bool = bs_as_is_abs_path(existing)
+    if cand_abs {
+        return true
+    }
+    if cur_abs {
+        return false
+    }
+    let cand_sep: bool = bs_as_has_path_sep(candidate)
+    let cur_sep: bool = bs_as_has_path_sep(existing)
+    if cand_sep != cur_sep {
+        return cand_sep
+    }
+    candidate.len() >= existing.len()
+}
+
+priv fn bs_as_zip_matches_query(meta: ZipPackMeta, id_or_path: str) -> bool {
+    let trimmed: str = id_or_path.trim().clone()
+    if trimmed.is_empty() {
+        return false
+    }
+    if meta.id == trimmed || (!meta.path.is_empty() && meta.path == trimmed) {
+        return true
+    }
+    let q_base: str = bs_as_canonical_basename(trimmed)
+    if !q_base.is_empty() && !meta.path.is_empty() && bs_as_canonical_basename(meta.path) == q_base {
+        return true
+    }
+    let q_slug: str = bs_as_norm_slug(trimmed)
+    if !q_slug.is_empty() {
+        if meta.id == q_slug {
+            return true
+        }
+        if !meta.path.is_empty() && bs_as_norm_slug(meta.path) == q_slug {
+            return true
+        }
+    }
+    false
+}
+
+priv fn bs_as_find_zip_pack(st: BloodstreamState, id_or_path: str) -> Option<u32> {
+    let trimmed: str = id_or_path.trim().clone()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < st.zip_packs.len() {
+        if st.zip_packs[i].id == trimmed || (!st.zip_packs[i].path.is_empty() && st.zip_packs[i].path == trimmed) {
+            return .Some(i.to_u32())
+        }
+        i += 1u64
+    }
+    let q_base: str = bs_as_canonical_basename(trimmed)
+    if !q_base.is_empty() {
+        i = 0u64
+        while i < st.zip_packs.len() {
+            if !st.zip_packs[i].path.is_empty() && bs_as_canonical_basename(st.zip_packs[i].path) == q_base {
+                return .Some(i.to_u32())
+            }
+            i += 1u64
+        }
+    }
+    let q_slug: str = bs_as_norm_slug(trimmed)
+    if !q_slug.is_empty() {
+        i = 0u64
+        while i < st.zip_packs.len() {
+            if st.zip_packs[i].id == q_slug
+                || (!st.zip_packs[i].path.is_empty() && bs_as_norm_slug(st.zip_packs[i].path) == q_slug)
+            {
+                return .Some(i.to_u32())
+            }
+            i += 1u64
+        }
+    }
+    .None
+}
+
+priv fn bs_as_apply_zip_config_dedup(mut st: BloodstreamState, raw_zip_cfg: str) -> bool {
+    let trimmed: str = raw_zip_cfg.trim().clone()
+    if !trimmed.is_empty() && is_safe_cfg_path(trimmed) {
+        if bs_as_find_zip_pack(st, trimmed) is .Some(zidx) {
+            let zi: u64 = zidx.to_u64()
+            if zi < st.zip_packs.len()
+                && bs_as_looks_like_pack_path(trimmed)
+                && bs_as_should_replace_zip_path(st.zip_packs[zi].path, trimmed)
+            {
+                st.zip_packs[zi].path = trimmed.clone()
+            }
+            if st.active_zip_pack == .Some(zidx) && st.committed_zip_pack == .Some(zidx) {
+                if !st.pending_zip_pack_id.is_empty() {
+                    st.pending_zip_pack_id = ""
+                }
+                return false
+            }
+            return select_zip_pack(mut st, zidx, true)
+        }
+    }
+    apply_host_zip_config(mut st, trimmed)
 }
 
 priv fn bs_as_is_safe_entry_name(name: str) -> bool {
@@ -1064,7 +1245,9 @@ priv fn bs_as_read_pack_source_bounded(path: str) -> Option<Vec<u8>> needs { std
 /// Scans `<game_dir>/shaderpacks/` (falling back to `"."` when `game_dir` is blank)
 /// for regular `*.zip` archives and unzipped directories containing `shaders/final.fsh`.
 /// Registers newly discovered packs in sorted alphabetical order, deduplicated by
-/// canonical slug ID, queues diagnostic log lines, and returns the newly added count.
+/// canonical lowercase basename and normalized slug (updating the existing entry's path
+/// when a more specific or absolute path is found), queues diagnostic log lines, and
+/// returns the newly added count.
 pub fn bs_autoscan_shaderpacks_dir(mut st: BloodstreamState, game_dir: str) -> u32 needs { std.sys.Fs } {
     let trimmed_dir: str = game_dir.trim().clone()
     let root_dir: str = if trimmed_dir.is_empty() { "." } else { trimmed_dir }
@@ -1099,40 +1282,55 @@ pub fn bs_autoscan_shaderpacks_dir(mut st: BloodstreamState, game_dir: str) -> u
     while ci < candidates.len() {
         let ename: str = candidates[ci].clone()
         let full_path: str = bs_as_path_join(packs_dir, ename)
-        let canon_id: str = normalize_pack_slug(ename)
-        if find_zip_pack(st, full_path).is_none() && find_zip_pack(st, canon_id).is_none() {
-            let fail_key: str = match bs_as_stat_info(full_path) {
-                .Some((std.sys.FileKind.Dir, _)) => "${full_path}#dir",
-                .Some((_, sz)) => "${full_path}#${sz}",
-                .None => "${full_path}#0",
-            }
-            if !bs_as_str_vec_contains(st.failed_scan_keys, fail_key) {
-                match bs_as_read_pack_source_bounded(full_path) {
-                    .Some(raw_bytes) => {
-                        match register_zip_pack(mut st, ename, full_path, raw_bytes.view_of(), 0i32, "", no_ov.view_of()) {
-                            .Ok(slot) => {
-                                if !st.pending_zip_pack_id.is_empty()
-                                    && st.active_zip_pack.is_none()
-                                    && slot.to_u64() < st.zip_packs.len()
-                                    && normalize_pack_slug(st.pending_zip_pack_id) == st.zip_packs[slot.to_u64()].id
-                                {
-                                    let _: bool = select_zip_pack(mut st, slot, true)
-                                }
-                                added += 1u32
-                            },
-                            .Err(err) => {
-                                bs_as_record_failed_key(mut st, fail_key)
-                                let reason: str = format_pack_load_err(err)
-                                bs_as_push_log(mut st, BS_AS_LOG_WARN, "bloodstream: skipped shaderpack '${ename}': ${reason}")
-                            },
-                        }
-                    },
-                    .None => {
-                        bs_as_record_failed_key(mut st, fail_key)
-                        bs_as_push_log(mut st, BS_AS_LOG_WARN, "bloodstream: skipped unreadable shaderpack '${ename}'")
-                    },
+        match bs_as_find_zip_pack(st, full_path) {
+            .Some(slot) => {
+                let sidx: u64 = slot.to_u64()
+                if sidx < st.zip_packs.len() {
+                    if bs_as_should_replace_zip_path(st.zip_packs[sidx].path, full_path) {
+                        st.zip_packs[sidx].path = full_path.clone()
+                    }
+                    if !st.pending_zip_pack_id.is_empty()
+                        && st.active_zip_pack.is_none()
+                        && bs_as_zip_matches_query(st.zip_packs[sidx], st.pending_zip_pack_id)
+                    {
+                        let _: bool = select_zip_pack(mut st, slot, true)
+                    }
                 }
-            }
+            },
+            .None => {
+                let fail_key: str = match bs_as_stat_info(full_path) {
+                    .Some((std.sys.FileKind.Dir, _)) => "${full_path}#dir",
+                    .Some((_, sz)) => "${full_path}#${sz}",
+                    .None => "${full_path}#0",
+                }
+                if !bs_as_str_vec_contains(st.failed_scan_keys, fail_key) {
+                    match bs_as_read_pack_source_bounded(full_path) {
+                        .Some(raw_bytes) => {
+                            match register_zip_pack(mut st, ename, full_path, raw_bytes.view_of(), 0i32, "", no_ov.view_of()) {
+                                .Ok(slot) => {
+                                    if !st.pending_zip_pack_id.is_empty()
+                                        && st.active_zip_pack.is_none()
+                                        && slot.to_u64() < st.zip_packs.len()
+                                        && bs_as_zip_matches_query(st.zip_packs[slot.to_u64()], st.pending_zip_pack_id)
+                                    {
+                                        let _: bool = select_zip_pack(mut st, slot, true)
+                                    }
+                                    added += 1u32
+                                },
+                                .Err(err) => {
+                                    bs_as_record_failed_key(mut st, fail_key)
+                                    let reason: str = format_pack_load_err(err)
+                                    bs_as_push_log(mut st, BS_AS_LOG_WARN, "bloodstream: skipped shaderpack '${ename}': ${reason}")
+                                },
+                            }
+                        },
+                        .None => {
+                            bs_as_record_failed_key(mut st, fail_key)
+                            bs_as_push_log(mut st, BS_AS_LOG_WARN, "bloodstream: skipped unreadable shaderpack '${ename}'")
+                        },
+                    }
+                }
+            },
         }
         ci += 1u64
     }
@@ -1360,18 +1558,38 @@ priv fn maybe_activate_pending_zip_gpu(
 
     if st.active_zip_pack.is_none() && st.active_pack == 0u32 && !st.pending_zip_pack_id.is_empty() {
         let pid: str = st.pending_zip_pack_id.clone()
-        if find_zip_pack(st, pid) is .Some(zidx) {
+        if bs_as_find_zip_pack(st, pid) is .Some(zidx) {
+            let zi: u64 = zidx.to_u64()
+            let pid_trimmed: str = pid.trim().clone()
+            if zi < st.zip_packs.len()
+                && bs_as_looks_like_pack_path(pid_trimmed)
+                && bs_as_should_replace_zip_path(st.zip_packs[zi].path, pid_trimmed)
+            {
+                st.zip_packs[zi].path = pid_trimmed.clone()
+            }
             let _: bool = select_zip_pack(mut st, zidx, true)
-            let target_name: str = st.zip_packs[zidx.to_u64()].name.clone()
-            let target_path: str = st.zip_packs[zidx.to_u64()].path.clone()
-            let dim_id: i32 = if has_dim && frame_dim != 0i32 { frame_dim } else { st.zip_packs[zidx.to_u64()].dim_id }
+            let target_name: str = st.zip_packs[zi].name.clone()
+            let target_path: str = st.zip_packs[zi].path.clone()
+            let dim_id: i32 = if has_dim && frame_dim != 0i32 { frame_dim } else { st.zip_packs[zi].dim_id }
             if !target_path.is_empty() {
                 match bs_as_read_pack_source_bounded(target_path) {
                     .Some(zbytes) => {
                         bs_as_activate_and_log(mut st, target_name, target_path, zbytes.view_of(), dim_id, opts, cfg, vw, vh)
                     },
                     .None => {
-                        bs_as_log_quarantine(mut st, "failed to read shaderpack archive: ${target_path}")
+                        if bs_as_looks_like_pack_path(pid_trimmed) && pid_trimmed != target_path {
+                            match bs_as_read_pack_source_bounded(pid_trimmed) {
+                                .Some(zbytes) => {
+                                    st.zip_packs[zi].path = pid_trimmed.clone()
+                                    bs_as_activate_and_log(mut st, target_name, pid_trimmed, zbytes.view_of(), dim_id, opts, cfg, vw, vh)
+                                },
+                                .None => {
+                                    bs_as_log_quarantine(mut st, "failed to read shaderpack archive: ${target_path}")
+                                },
+                            }
+                        } else {
+                            bs_as_log_quarantine(mut st, "failed to read shaderpack archive: ${target_path}")
+                        }
                     },
                 }
             }
@@ -1453,10 +1671,20 @@ priv fn upload_capture_ubo(
     st.trans_progress = saved_prog
 }
 
-/// Returns `true` when `on_world_post` skips rendering because preset `0` (`Off`) is
-/// active with no in-flight transition sweep and no GPU-ready external `.zip` runtime.
+/// Returns `true` when a deferred `<gameDir>/shaderpacks/` scan is queued for the
+/// next `on_world_post` invocation.
+pub fn has_pending_shaderpacks_scan(st: BloodstreamState) -> bool {
+    st.pending_shaderpacks_scan
+}
+
+/// Returns `true` when `on_world_post` skips execution because preset `0` (`Off`) is
+/// active with no in-flight transition sweep, no GPU-ready external `.zip` runtime,
+/// and no pending `<gameDir>/shaderpacks/` scan.
 pub fn should_skip_world_post(st: BloodstreamState) -> bool {
-    st.active_pack == 0u32 && !st.transition.active && !(st.active_zip_pack.is_some() && st.pass_rt.ready)
+    st.active_pack == 0u32
+        && !st.transition.active
+        && !(st.active_zip_pack.is_some() && st.pass_rt.ready)
+        && !st.pending_shaderpacks_scan
 }
 
 /// Executes Bloodstream's Tier A post-world pass: ensures programs, flushes any queued
@@ -1492,6 +1720,13 @@ pub fn on_world_post(
         st.pending_shaderpacks_scan = false
         let _: u32 = bs_autoscan_shaderpacks_dir(mut st, st.cached_game_dir)
         st.has_scanned_once = true
+        let zip_active: bool = st.active_zip_pack.is_some()
+            || !st.pending_zip_pack_id.is_empty()
+            || st.pass_rt.ready
+        if st.active_pack == 0u32 && !zip_active && !st.transition.active {
+            st.trans_needs_capture = false
+            return g.last_gpu_ns
+        }
     }
 
     if st.active_zip_pack.is_none() && st.committed_zip_pack.is_none() && st.pass_rt.ready {
@@ -2928,7 +3163,7 @@ priv fn bs_v2_apply_initial_config(mut st: BloodstreamState) needs { marrow.Core
     let raw_pack: str = marrow.Core.cfg_get_str("pack", "0").trim().clone()
     if !raw_zip.is_empty() && is_safe_cfg_path(raw_zip) {
         st.last_host_zip_cfg = raw_zip.clone()
-        let _: bool = apply_host_zip_config(mut st, raw_zip)
+        let _: bool = bs_as_apply_zip_config_dedup(mut st, raw_zip)
     } else {
         if !st.last_host_zip_cfg.is_empty() {
             st.last_host_zip_cfg = ""

@@ -21,11 +21,35 @@ priv fn v2t_near_f64(a: f64, b: f64, eps: f64) -> bool {
     std.f64.abs(a - b) <= eps
 }
 
+priv layer V2tNoopInvoker: marrow.VtableInvoker {
+    fn call(
+        _ctx: marrow.VtableCallCtx,
+        _svc_id: u32,
+        _op: u32,
+        _in_bytes: [u8],
+        mut _out_buf: [u8],
+    ) -> i32 {
+        -1i32
+    }
+}
+
+priv fn v2t_zero_ctx() -> marrow.VtableCallCtx {
+    marrow.VtableCallCtx {
+        vtable_addr: 0u64
+        host_ctx: 0u64
+        mod_slot: 0u32
+        granted_caps: 0u64
+    }
+}
+
 test "optic_v2_on_frame_begin_zoom_and_camera_override" {
     let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
-    defer marrow.sim_close(move sim)
+    defer {
+        provide { marrow.SimHostV2(sim) } { on_shutdown() }
+        marrow.sim_close(move sim)
+    }
 
-    // Idle frame stays neutral with zero OUT_CAMERA_OVERRIDE and leaves camera_active untouched.
+    // Idle frame stays neutral, allocates zero bytes, and leaves state_handle at 0.
     std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
         s.camera_active = false
         s.dt = 1.0f32 / 60.0f32
@@ -34,36 +58,177 @@ test "optic_v2_on_frame_begin_zoom_and_camera_override" {
         v2t_budget_frame_begin()
     }
     assert idle_flags == 0u32
+    let idle_h: u64 = provide { marrow.SimHostV2(sim) } { marrow.Core.state_handle_get() }
+    assert idle_h == 0u64
     let idle_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
         v2t_near_f32(s.fov_scale, 1.0f32, 1.0e-5f32) && !s.camera_active
     })
     assert idle_ok
 
-    // Holding KEY_C + positive scroll tightens FOV and returns OUT_CAMERA_OVERRIDE.
+    // Holding KEY_C + positive scroll anchors the resident box and eases FOV smoothly toward ~1/5.57.
     marrow.sim_set_key(sim, marrow.KEY_C, true)
     std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
         s.scroll = 2.0f32
     })
-    let zoom_flags: u32 = provide { marrow.SimHostV2(sim) } {
-        v2t_budget_frame_begin()
+    let first_flags: u32 = provide { marrow.SimHostV2(sim) } {
+        on_frame_begin()
     }
-    assert (zoom_flags & wire.OUT_CAMERA_OVERRIDE) != 0u32
+    assert (first_flags & wire.OUT_CAMERA_OVERRIDE) != 0u32
+    let h0: u64 = provide { marrow.SimHostV2(sim) } { marrow.Core.state_handle_get() }
+    assert h0 != 0u64
+    let first_fov: f32 = std.sync.Shared.with_mutex<marrow.SimState, f32>(sim, |mut s: marrow.SimState| -> f32 {
+        s.fov_scale
+    })
+    assert first_fov > 0.25f32 && first_fov < 1.0f32
+
+    // Subsequent steady-state frames reuse the same handle with zero heap allocations and keep zoom_target.
+    let step: u32 = 0u32
+    while step < 60u32 {
+        marrow.sim_advance_frame(sim)
+        let f: u32 = provide { marrow.SimHostV2(sim) } {
+            v2t_budget_frame_begin()
+        }
+        assert (f & wire.OUT_CAMERA_OVERRIDE) != 0u32
+        step += 1u32
+    }
+    assert provide { marrow.SimHostV2(sim) } { marrow.Core.state_handle_get() } == h0
     let zoomed_fov: f32 = std.sync.Shared.with_mutex<marrow.SimState, f32>(sim, |mut s: marrow.SimState| -> f32 {
         s.fov_scale
     })
     assert zoomed_fov < 0.20f32 && zoomed_fov > 0.15f32
 
-    // Holding KEY_F7 activates detached camera override.
+    // Releasing KEY_C retains damped override instead of snapping immediately to 1.0.
     marrow.sim_set_key(sim, marrow.KEY_C, false)
-    marrow.sim_set_key(sim, marrow.KEY_F7, true)
-    let fc_flags: u32 = provide { marrow.SimHostV2(sim) } {
+    marrow.sim_advance_frame(sim)
+    let rel_flags: u32 = provide { marrow.SimHostV2(sim) } {
         v2t_budget_frame_begin()
     }
+    assert (rel_flags & wire.OUT_CAMERA_OVERRIDE) != 0u32
+    let rel_fov: f32 = std.sync.Shared.with_mutex<marrow.SimState, f32>(sim, |mut s: marrow.SimState| -> f32 {
+        s.fov_scale
+    })
+    assert rel_fov > zoomed_fov && rel_fov < 1.0f32
+
+    // Settle zoom back to neutral.
+    let settle: u32 = 0u32
+    while settle < 120u32 {
+        marrow.sim_advance_frame(sim)
+        let _: u32 = provide { marrow.SimHostV2(sim) } { v2t_budget_frame_begin() }
+        settle += 1u32
+    }
+
+    // KEY_F7 rising edge toggles freecam ON, stays ON when released, and flies with KEY_W.
+    marrow.sim_set_key(sim, marrow.KEY_F7, true)
+    marrow.sim_advance_frame(sim)
+    let fc_flags: u32 = provide { marrow.SimHostV2(sim) } { v2t_budget_frame_begin() }
     assert fc_flags == wire.OUT_CAMERA_OVERRIDE
+    marrow.sim_set_key(sim, marrow.KEY_F7, false)
+    marrow.sim_set_key(sim, marrow.KEY_W, true)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.dt = 0.5f32
+    })
+    let fly_flags: u32 = provide { marrow.SimHostV2(sim) } { v2t_budget_frame_begin() }
+    assert fly_flags == wire.OUT_CAMERA_OVERRIDE
     let fc_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
-        s.camera_active && v2t_near_f32(s.fov_scale, 1.0f32, 1.0e-5f32)
+        s.camera_active && v2t_near_f64(s.camera_pos.z, 6.0f64, 1.0e-4f64)
     })
     assert fc_ok
+
+    // Second KEY_F7 rising edge disables freecam and clears camera_active.
+    marrow.sim_set_key(sim, marrow.KEY_W, false)
+    marrow.sim_set_key(sim, marrow.KEY_F7, true)
+    let off_flags: u32 = provide { marrow.SimHostV2(sim) } { v2t_budget_frame_begin() }
+    assert off_flags == 0u32
+    let off_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        !s.camera_active && v2t_near_f32(s.fov_scale, 1.0f32, 1.0e-4f32)
+    })
+    assert off_ok
+    assert provide { marrow.SimHostV2(sim) } { optic_v2_snapshot().frames } > 180u64
+}
+
+test "optic_v2_state_handle_lifecycle_and_safety" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer {
+        provide { marrow.SimHostV2(sim) } { on_shutdown() }
+        marrow.sim_close(move sim)
+    }
+
+    provide { marrow.SimHostV2(sim) } {
+        // Idempotent shutdown when idle.
+        on_shutdown()
+        assert marrow.Core.state_handle_get() == 0u64
+        assert !optic_v2_snapshot().present
+
+        // Active frame anchors a box; shutdown drops it and resets slot to 0.
+        marrow.sim_set_key(sim, marrow.KEY_C, true)
+        let _: u32 = on_frame_begin()
+        let h0: u64 = marrow.Core.state_handle_get()
+        assert h0 != 0u64 && optic_v2_snapshot().present
+        on_shutdown()
+        assert marrow.Core.state_handle_get() == 0u64
+        assert !optic_v2_snapshot().present
+        let dropped_ok: bool = match std.hot.try_box_claim<OpticLiveBox>(h0) {
+            .Invalid => true,
+            _ => false,
+        }
+        assert dropped_ok
+
+        // Busy handle skips safely without trapping or clearing the slot.
+        let _: u32 = on_frame_begin()
+        let h1: u64 = marrow.Core.state_handle_get()
+        assert h1 != 0u64 && h1 != h0
+        match std.hot.try_box_claim<OpticLiveBox>(h1) {
+            .Claimed { value } => {
+                let held: OpticLiveBox = move value
+                assert on_frame_begin() == 0u32
+                on_shutdown()
+                assert marrow.Core.state_handle_get() == h1
+                assert !optic_v2_snapshot().present
+                let _: Option<OpticLiveBox> = std.hot.try_box_put<OpticLiveBox>(h1, move held)
+            }
+            _ => assert false,
+        }
+        reset_optic_v2_state()
+        assert marrow.Core.state_handle_get() == 0u64
+
+        // Corrupt handle is cleared and replaced cleanly.
+        marrow.Core.state_handle_set(0xDEAD_BEEF_0000_1234u64)
+        on_shutdown()
+        assert marrow.Core.state_handle_get() == 0u64
+        marrow.Core.state_handle_set(0xDEAD_BEEF_0000_5678u64)
+        let _: u32 = on_frame_begin()
+        let h2: u64 = marrow.Core.state_handle_get()
+        assert h2 != 0u64 && h2 != 0xDEAD_BEEF_0000_5678u64
+        on_shutdown()
+
+        // Foreign std.hot handle of another type is cleared without dropping it.
+        let foreign_h: u64 = match std.hot.try_box_new_shared<u64>(77u64) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                0u64
+            }
+        }
+        marrow.Core.state_handle_set(foreign_h)
+        on_shutdown()
+        assert marrow.Core.state_handle_get() == 0u64
+        marrow.Core.state_handle_set(foreign_h)
+        let _: u32 = on_frame_begin()
+        assert marrow.Core.state_handle_get() != foreign_h
+        on_shutdown()
+        assert std.hot.try_box_into_inner<u64>(foreign_h) == .Some(77u64)
+
+        // Stub Core dropping state_handle_set reclaims the box via try_box_into_inner.
+        let zero: marrow.VtableCallCtx = v2t_zero_ctx()
+        provide { marrow.VtableInvoker = V2tNoopInvoker } {
+            provide { marrow.Core = marrow.BmodCoreLayer(zero) } {
+                let _: u32 = on_frame_begin()
+                assert marrow.Core.state_handle_get() == 0u64
+                assert !optic_v2_snapshot().present
+                on_shutdown()
+            }
+        }
+    }
 }
 
 test "optic_v2_stateful_freecam_toggle_and_zero_alloc" {

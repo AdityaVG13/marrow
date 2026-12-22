@@ -16,7 +16,10 @@ priv fn v2t_whole(v: f32) -> bool {
 
 test "showcase_v2_live_telemetry_zero_alloc_and_honest_static" {
     let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
-    defer marrow.sim_close(move sim)
+    defer {
+        provide { marrow.SimHostV2(sim) } { on_shutdown() }
+        marrow.sim_close(move sim)
+    }
 
     // Unmeasured state renders `--` across timing and frame labels.
     let st_unmeas: ShowcaseState = ShowcaseState.new()
@@ -114,5 +117,113 @@ test "showcase_v2_live_telemetry_zero_alloc_and_honest_static" {
         })
         assert sharp_ok
         tab += 1u32
+    }
+}
+
+priv layer V2tNoopInvoker: marrow.VtableInvoker {
+    fn call(
+        _ctx: marrow.VtableCallCtx,
+        _svc_id: u32,
+        _op: u32,
+        _in_bytes: [u8],
+        mut _out_buf: [u8],
+    ) -> i32 {
+        -1i32
+    }
+}
+
+priv fn v2t_zero_ctx() -> marrow.VtableCallCtx {
+    marrow.VtableCallCtx {
+        vtable_addr: 0u64
+        host_ctx: 0u64
+        mod_slot: 0u32
+        granted_caps: 0u64
+    }
+}
+
+test "showcase_v2_sparkline_persistence_and_lifecycle" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer {
+        provide { marrow.SimHostV2(sim) } { on_shutdown() }
+        marrow.sim_close(move sim)
+    }
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.viewport_w = 640i32
+        s.viewport_h = 360i32
+        s.dt = 0.016f32
+    })
+
+    provide { marrow.SimHostV2(sim) } {
+        on_shutdown()
+        assert marrow.Core.state_handle_get() == 0u64
+        assert !showcase_v2_snapshot().present
+
+        // Accumulate 25 frames and verify handle reuse and SPARK_CAPACITY (20) wraparound.
+        on_hud_2d()
+        let h0: u64 = marrow.Core.state_handle_get()
+        assert h0 != 0u64
+        let i: u32 = 1u32
+        while i < 25u32 {
+            marrow.sim_advance_frame(sim)
+            on_hud_2d()
+            assert marrow.Core.state_handle_get() == h0
+            i += 1u32
+        }
+        let snap: ShowcaseLiveSnapshot = showcase_v2_snapshot()
+        assert snap.present && snap.handle == h0 && snap.telemetry_live && snap.open
+        assert snap.hud_frames == 25u64
+        assert snap.sample_count == SPARK_CAPACITY
+        assert snap.sample_head == (25u32 % SPARK_CAPACITY)
+
+        // Busy handle skips safely without trapping or clearing the slot.
+        match std.hot.try_box_claim<ShowcaseLiveBox>(h0) {
+            .Claimed { value } => {
+                let held: ShowcaseLiveBox = move value
+                on_hud_2d()
+                on_shutdown()
+                assert marrow.Core.state_handle_get() == h0
+                assert !showcase_v2_snapshot().present
+                let _: Option<ShowcaseLiveBox> = std.hot.try_box_put<ShowcaseLiveBox>(h0, move held)
+            }
+            _ => assert false,
+        }
+
+        // Shutdown drops the box and clears the handle.
+        reset_showcase_v2_state()
+        assert marrow.Core.state_handle_get() == 0u64
+        let dropped_ok: bool = match std.hot.try_box_claim<ShowcaseLiveBox>(h0) {
+            .Invalid => true,
+            _ => false,
+        }
+        assert dropped_ok
+
+        // Foreign std.hot handle is cleared without dropping it.
+        let foreign_h: u64 = match std.hot.try_box_new_shared<u64>(55u64) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                0u64
+            }
+        }
+        marrow.Core.state_handle_set(foreign_h)
+        on_shutdown()
+        assert marrow.Core.state_handle_get() == 0u64
+        marrow.Core.state_handle_set(foreign_h)
+        on_hud_2d()
+        assert marrow.Core.state_handle_get() != foreign_h
+        on_shutdown()
+        assert std.hot.try_box_into_inner<u64>(foreign_h) == .Some(55u64)
+
+        // Stub Core dropping state_handle_set reclaims the box via try_box_into_inner.
+        let zero: marrow.VtableCallCtx = v2t_zero_ctx()
+        provide { marrow.VtableInvoker = V2tNoopInvoker } {
+            provide { marrow.Core = marrow.BmodCoreLayer(zero) } {
+                on_hud_2d()
+                assert marrow.Core.state_handle_get() == 0u64
+                assert !showcase_v2_snapshot().present
+                on_shutdown()
+            }
+        }
     }
 }

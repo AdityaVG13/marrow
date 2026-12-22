@@ -55,9 +55,12 @@ test "probe_v2_tick_zero_alloc_and_origin_labels" {
 
 test "probe_v2_hud_lists_builtin_vs_external_and_sharp_geometry" {
     let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
-    defer marrow.sim_close(move sim)
+    defer {
+        provide { marrow.SimHostV2(sim) } { on_shutdown() }
+        marrow.sim_close(move sim)
+    }
 
-    // Closed by default when F8 is not held.
+    // Closed by default before F8 is tapped.
     provide { marrow.SimHostV2(sim) } { on_hud_2d() }
     assert std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.surfaces.len() }) == 0u64
 
@@ -120,4 +123,128 @@ test "probe_v2_hud_lists_builtin_vs_external_and_sharp_geometry" {
         saw_summary && saw_bi_0 && saw_ext_1 && saw_ext_8 && saw_bi_9 && saw_ext_caps
     })
     assert list_ok
+}
+
+priv layer V2tNoopInvoker: marrow.VtableInvoker {
+    fn call(
+        _ctx: marrow.VtableCallCtx,
+        _svc_id: u32,
+        _op: u32,
+        _in_bytes: [u8],
+        mut _out_buf: [u8],
+    ) -> i32 {
+        -1i32
+    }
+}
+
+priv fn v2t_zero_ctx() -> marrow.VtableCallCtx {
+    marrow.VtableCallCtx {
+        vtable_addr: 0u64
+        host_ctx: 0u64
+        mod_slot: 0u32
+        granted_caps: 0u64
+    }
+}
+
+test "probe_v2_resident_toggle_persistence_and_lifecycle" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer {
+        provide { marrow.SimHostV2(sim) } { on_shutdown() }
+        marrow.sim_close(move sim)
+    }
+
+    provide { marrow.SimHostV2(sim) } {
+        // Idle tick allocates zero bytes and leaves state_handle at 0.
+        let _: u64 = v2t_budget_client_tick()
+        on_hud_2d()
+        assert marrow.Core.state_handle_get() == 0u64
+        assert !probe_v2_snapshot().present
+
+        // Tap F8 during on_client_tick: opens drawer and anchors the box.
+        marrow.sim_set_key(sim, marrow.KEY_F8, true)
+        let _: u64 = on_client_tick()
+        let h0: u64 = marrow.Core.state_handle_get()
+        assert h0 != 0u64 && probe_v2_snapshot().open
+
+        // Subsequent HUD frame and steady-state tick while F8 stays held do not double-toggle.
+        on_hud_2d()
+        let _: u64 = v2t_budget_client_tick()
+        assert probe_v2_snapshot().open
+        assert marrow.Core.state_handle_get() == h0
+
+        // Releasing F8 keeps the drawer open across frames.
+        marrow.sim_set_key(sim, marrow.KEY_F8, false)
+        let _: u64 = v2t_budget_client_tick()
+        marrow.sim_advance_frame(sim)
+        on_hud_2d()
+        assert probe_v2_snapshot().open
+        let open_surfaces: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 {
+            s.surfaces.len()
+        })
+        assert open_surfaces >= 2u64
+
+        // Pressing ESC closes the drawer and persists closed across frames.
+        marrow.sim_set_key(sim, marrow.KEY_ESCAPE, true)
+        let _: u64 = v2t_budget_client_tick()
+        marrow.sim_set_key(sim, marrow.KEY_ESCAPE, false)
+        marrow.sim_advance_frame(sim)
+        on_hud_2d()
+        assert !probe_v2_snapshot().open
+        let closed_surfaces: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 {
+            s.surfaces.len()
+        })
+        assert closed_surfaces == 0u64
+
+        // Busy handle skips safely without trapping or clearing the slot.
+        match std.hot.try_box_claim<ProbeLiveBox>(h0) {
+            .Claimed { value } => {
+                let held: ProbeLiveBox = move value
+                let _: u64 = on_client_tick()
+                on_hud_2d()
+                on_shutdown()
+                assert marrow.Core.state_handle_get() == h0
+                assert !probe_v2_snapshot().present
+                let _: Option<ProbeLiveBox> = std.hot.try_box_put<ProbeLiveBox>(h0, move held)
+            }
+            _ => assert false,
+        }
+
+        // Shutdown drops the box and clears the handle.
+        reset_probe_v2_state()
+        assert marrow.Core.state_handle_get() == 0u64
+        let dropped_ok: bool = match std.hot.try_box_claim<ProbeLiveBox>(h0) {
+            .Invalid => true,
+            _ => false,
+        }
+        assert dropped_ok
+
+        // Foreign std.hot handle is cleared without dropping it.
+        let foreign_h: u64 = match std.hot.try_box_new_shared<u64>(91u64) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                0u64
+            }
+        }
+        marrow.Core.state_handle_set(foreign_h)
+        on_shutdown()
+        assert marrow.Core.state_handle_get() == 0u64
+        marrow.Core.state_handle_set(foreign_h)
+        marrow.sim_set_key(sim, marrow.KEY_F8, true)
+        let _: u64 = on_client_tick()
+        assert marrow.Core.state_handle_get() != foreign_h
+        on_shutdown()
+        assert std.hot.try_box_into_inner<u64>(foreign_h) == .Some(91u64)
+
+        // Stub Core dropping state_handle_set reclaims the box via try_box_into_inner.
+        let zero: marrow.VtableCallCtx = v2t_zero_ctx()
+        provide { marrow.VtableInvoker = V2tNoopInvoker } {
+            provide { marrow.Core = marrow.BmodCoreLayer(zero) } {
+                let _: u64 = on_client_tick()
+                assert marrow.Core.state_handle_get() == 0u64
+                assert !probe_v2_snapshot().present
+                on_shutdown()
+            }
+        }
+    }
 }
