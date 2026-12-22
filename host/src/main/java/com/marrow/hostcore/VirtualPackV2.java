@@ -150,6 +150,8 @@ public final class VirtualPackV2 {
     private static final String NS_NEOFORGE = "neoforge";
     private static final String NS_FORGE = "forge";
     private static final String NS_COMMON = "c";
+    private static final String NS_MARROW = "marrow";
+    private static final String PFX_MARROW_ENCHANT_MASK_TAG = PFX_TAGS_ITEM + "enchantable/mask_";
     private static final int MAX_REGISTRY_JSON_DEPTH = 128;
     private static final int MAX_MODEL_JSON_DEPTH = 64;
     private static final int MAX_MODEL_FLATTEN_DEPTH = 8;
@@ -523,11 +525,14 @@ public final class VirtualPackV2 {
      * {@code banner_pattern/**}, {@code chat_type/**}) because non-{@code minecraft:} entries in
      * those vanilla dynamic registries mark the world {@code Lifecycle.experimental()} and open
      * {@code BackupConfirmScreen}. Data-driven {@code enchantment/*.json} entries (in non-loader
-     * namespaces) are permitted when they are valid JSON objects containing only vanilla
-     * codecs/effect keys and no {@code neoforge:}/{@code forge:} keys, plus any {@code minecraft:}
-     * {@code RegistryDataLoader} JSON that is valid UTF-8/JSON without non-{@code minecraft:}
-     * codec/serializer types. Standard {@code tags}, {@code loot_table}, {@code recipe},
-     * {@code advancement}, and {@code marrow_recipe} entries return {@code true}.
+     * namespaces) are permitted when their namespace and extension-free stem form a valid
+     * Minecraft resource identifier within {@link #MAX_PATH_BYTES} and their payload is a valid
+     * vanilla enchantment JSON object (with required fields, types, and ranges, only vanilla
+     * codecs/effect keys, and no {@code neoforge:}/{@code forge:} keys), plus any
+     * {@code minecraft:} {@code RegistryDataLoader} JSON that is valid UTF-8/JSON without
+     * non-{@code minecraft:} codec/serializer types (and, for {@code enchantment/*.json}, the same
+     * identifier and schema requirements). Standard {@code tags}, {@code loot_table},
+     * {@code recipe}, {@code advancement}, and {@code marrow_recipe} entries return {@code true}.
      */
     public static boolean isSafeVanillaServerData(String path, byte[] bytes) {
         if (path == null || path.isEmpty()) {
@@ -546,7 +551,11 @@ public final class VirtualPackV2 {
             return false;
         }
         if (isRegistryDataLoaderPath(rel)) {
-            RegistryJsonScan scan = scanRegistryJson(bytes, rel.startsWith(PFX_ENCHANTMENT));
+            boolean isEnchantment = rel.startsWith(PFX_ENCHANTMENT);
+            if (isEnchantment && !isValidEnchantmentJson(ns, rel)) {
+                return false;
+            }
+            RegistryJsonScan scan = scanRegistryJson(bytes, isEnchantment, 0);
             return !scan.invalid && !scan.hasCustomCodec;
         }
         int kind = classifyServerDataEntry(ns, rel);
@@ -825,8 +834,15 @@ public final class VirtualPackV2 {
                 if (synth != null) {
                     return synth.clone();
                 }
-                if (idx.excludedServerKeys.contains(primaryKey)) {
+                if (idx.excludedServerKeys.contains(primaryKey) || !isIndexedServerPath(idx, namespace, path)) {
                     return null;
+                }
+                snap = idx.slots;
+            } else if (isModernMcVersion(mcVersion) && isSynthesizedMarrowEnchantmentTag(namespace, path)) {
+                IndexSnapshot idx = ensureIndex();
+                byte[] synth = idx.synthesizedServerData.get(primaryKey);
+                if (synth != null) {
+                    return synth.clone();
                 }
                 snap = idx.slots;
             } else {
@@ -943,8 +959,14 @@ public final class VirtualPackV2 {
                 if (idx.synthesizedServerData.containsKey(primaryKey)) {
                     return true;
                 }
-                if (idx.excludedServerKeys.contains(primaryKey)) {
+                if (idx.excludedServerKeys.contains(primaryKey) || !isIndexedServerPath(idx, namespace, path)) {
                     return false;
+                }
+                snap = idx.slots;
+            } else if (isModernMcVersion(mcVersion) && isSynthesizedMarrowEnchantmentTag(namespace, path)) {
+                IndexSnapshot idx = ensureIndex();
+                if (idx.synthesizedServerData.containsKey(primaryKey)) {
+                    return true;
                 }
                 snap = idx.slots;
             } else {
@@ -1335,8 +1357,15 @@ public final class VirtualPackV2 {
                     String rel = relIt.next();
                     if (isRegistryDataLoaderPath(rel)) {
                         String fullKey = PFX_DATA + ns + "/" + rel;
+                        boolean isEnchantment = rel.startsWith(PFX_ENCHANTMENT);
+                        if (isEnchantment && !isValidEnchantmentJson(ns, rel)) {
+                            relIt.remove();
+                            excludedServerKeys.add(fullKey);
+                            deferredRegistry++;
+                            continue;
+                        }
                         byte[] payload = lookupExactAcrossSlots(snap, fullKey);
-                        RegistryJsonScan scan = scanRegistryJson(payload, rel.startsWith(PFX_ENCHANTMENT));
+                        RegistryJsonScan scan = scanRegistryJson(payload, isEnchantment, mcVersion);
                         if (scan.invalid || scan.hasCustomCodec) {
                             relIt.remove();
                             excludedServerKeys.add(fullKey);
@@ -1430,6 +1459,7 @@ public final class VirtualPackV2 {
 
             Map<String, byte[]> synthesizedServerData = null;
             if (allowCustomEnchantments) {
+                List<ProxyEntityFactory.EnchantmentDef> synthesizedDefs = null;
                 for (int si = 0; si < MAX_SLOTS; si++) {
                     Slot s = snap[si];
                     if (s == null || s.contentEnchantments == null) {
@@ -1446,25 +1476,19 @@ public final class VirtualPackV2 {
                             skipped++;
                             continue;
                         }
-                        String fullKey;
-                        try {
-                            fullKey = ProxyEntityFactory.enchantmentResourcePath(id);
-                        } catch (IllegalArgumentException e) {
-                            skipped++;
-                            continue;
-                        }
-                        if (fullKey.length() > MAX_PATH_BYTES) {
-                            skipped++;
-                            continue;
-                        }
                         int colon = id.indexOf(':');
+                        if (colon <= 0 || colon == id.length() - 1 || id.indexOf(':', colon + 1) >= 0) {
+                            skipped++;
+                            continue;
+                        }
                         String ns = id.substring(0, colon);
                         String path = id.substring(colon + 1);
-                        String rel = fullKey.substring(PFX_DATA.length() + ns.length() + 1);
-                        if (!isSafeNamespace(ns) || !isSafePath(path) || !isSafePath(rel) || !isSafeResourceRef(id)) {
+                        String rel = PFX_ENCHANTMENT + path + SFX_JSON;
+                        if (!isValidEnchantmentJson(ns, rel)) {
                             skipped++;
                             continue;
                         }
+                        String fullKey = PFX_DATA + ns + "/" + rel;
                         if (NS_MINECRAFT.equals(ns) || isExcludedServerNamespace(ns)
                             || isUnconditionallyExcludedServerData(ns, rel)) {
                             continue;
@@ -1486,8 +1510,40 @@ public final class VirtualPackV2 {
                         if (synthesizedServerData == null) {
                             synthesizedServerData = new HashMap<String, byte[]>();
                         }
+                        if (synthesizedDefs == null) {
+                            synthesizedDefs = new ArrayList<ProxyEntityFactory.EnchantmentDef>();
+                        }
                         synthesizedServerData.put(fullKey, jsonBytes);
+                        synthesizedDefs.add(def);
                         addPath(serverMap, ns, rel);
+                    }
+                }
+                if (synthesizedDefs != null && synthesizedServerData != null) {
+                    Map<String, String> tags = ProxyEntityFactory.synthesizeSupportedItemsTags(synthesizedDefs, mcVersion);
+                    for (Map.Entry<String, String> tagEntry : tags.entrySet()) {
+                        String tagKey = tagEntry.getKey();
+                        String tagJson = tagEntry.getValue();
+                        if (tagKey == null || tagJson == null
+                            || tagKey.length() > MAX_PATH_BYTES || !tagKey.startsWith(PFX_DATA)) {
+                            continue;
+                        }
+                        int tagSep = tagKey.indexOf('/', PFX_DATA.length());
+                        if (tagSep <= PFX_DATA.length() || tagSep + 1 >= tagKey.length()) {
+                            continue;
+                        }
+                        String tagNs = tagKey.substring(PFX_DATA.length(), tagSep);
+                        String tagRel = tagKey.substring(tagSep + 1);
+                        if (!isSynthesizedMarrowEnchantmentTag(tagNs, tagRel)
+                            || !isValidMcNamespace(tagNs) || !isValidMcPath(tagRel)
+                            || isUnconditionallyExcludedServerData(tagNs, tagRel)) {
+                            continue;
+                        }
+                        TreeSet<String> existingTagRels = serverMap.get(tagNs);
+                        if (existingTagRels != null && existingTagRels.contains(tagRel)) {
+                            continue;
+                        }
+                        synthesizedServerData.put(tagKey, utf8(tagJson));
+                        addPath(serverMap, tagNs, tagRel);
                     }
                 }
             }
@@ -1562,6 +1618,11 @@ public final class VirtualPackV2 {
             }
         }
         return built;
+    }
+
+    private static boolean isIndexedServerPath(IndexSnapshot idx, String namespace, String path) {
+        String[] paths = idx.serverPaths.get(namespace);
+        return paths != null && Arrays.binarySearch(paths, path) >= 0;
     }
 
     private static List<String> matchPaths(IndexSnapshot idx, boolean isServerData, String namespace, String prefix) {
@@ -1852,12 +1913,82 @@ public final class VirtualPackV2 {
         return mcVersion == HostAbi.MC_1_21_1 || mcVersion == HostAbi.MC_26_1_2;
     }
 
-    private static boolean isEnchantmentJsonPath(String rel) {
-        if (rel == null || !rel.startsWith(PFX_ENCHANTMENT) || !rel.endsWith(SFX_JSON)) {
+    private static boolean isSynthesizedMarrowEnchantmentTag(String namespace, String path) {
+        return NS_MARROW.equals(namespace)
+            && path != null
+            && path.startsWith(PFX_MARROW_ENCHANT_MASK_TAG)
+            && path.endsWith(SFX_JSON);
+    }
+
+    private static boolean isMcIdentifierChar(char c) {
+        return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';
+    }
+
+    private static boolean isValidMcNamespace(String namespace) {
+        if (!isSafeNamespace(namespace)) {
             return false;
         }
-        int stemLen = rel.length() - PFX_ENCHANTMENT.length() - SFX_JSON.length();
-        return stemLen > 0 && rel.charAt(PFX_ENCHANTMENT.length() + stemLen - 1) != '/';
+        for (int i = 0; i < namespace.length(); i++) {
+            if (!isMcIdentifierChar(namespace.charAt(i))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isValidMcPath(String path) {
+        if (!isSafePath(path)) {
+            return false;
+        }
+        for (int i = 0; i < path.length(); i++) {
+            char c = path.charAt(i);
+            if (c != '/' && !isMcIdentifierChar(c)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isValidMcResourceLocation(String raw) {
+        if (raw == null || raw.isEmpty()) {
+            return false;
+        }
+        int colon = raw.indexOf(':');
+        if (colon < 0) {
+            return isValidMcPath(raw);
+        }
+        if (colon == 0 || colon == raw.length() - 1 || raw.indexOf(':', colon + 1) >= 0) {
+            return false;
+        }
+        return isValidMcNamespace(raw.substring(0, colon)) && isValidMcPath(raw.substring(colon + 1));
+    }
+
+    private static boolean isValidEnchantmentJson(String namespace, String rel) {
+        if (namespace == null || rel == null || !rel.startsWith(PFX_ENCHANTMENT) || !rel.endsWith(SFX_JSON)) {
+            return false;
+        }
+        if (namespace.length() > MAX_PATH_BYTES
+            || rel.length() > MAX_PATH_BYTES
+            || PFX_DATA.length() + namespace.length() + 1 + rel.length() > MAX_PATH_BYTES) {
+            return false;
+        }
+        int stemEnd = rel.length() - SFX_JSON.length();
+        if (stemEnd <= PFX_ENCHANTMENT.length()) {
+            return false;
+        }
+        String stem = rel.substring(PFX_ENCHANTMENT.length(), stemEnd);
+        if (!isValidMcNamespace(namespace) || !isValidMcPath(stem)) {
+            return false;
+        }
+        String id = namespace + ":" + stem;
+        if (!isSafePath(rel) || !isSafeResourceRef(id)) {
+            return false;
+        }
+        try {
+            return (PFX_DATA + namespace + "/" + rel).equals(ProxyEntityFactory.enchantmentResourcePath(id));
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
     }
 
     private static boolean isNonMinecraftRegistryData(
@@ -1868,7 +1999,7 @@ public final class VirtualPackV2 {
         if (NS_MINECRAFT.equals(namespace) || !isRegistryDataLoaderDir(rel)) {
             return false;
         }
-        return !(allowCustomEnchantments && isEnchantmentJsonPath(rel));
+        return !(allowCustomEnchantments && isValidEnchantmentJson(namespace, rel));
     }
 
     private static boolean isRegistryDataLoaderPath(String rel) {
@@ -2483,7 +2614,7 @@ public final class VirtualPackV2 {
         }
     }
 
-    private static RegistryJsonScan scanRegistryJson(byte[] bytes, boolean checkEnchantmentMaps) {
+    private static RegistryJsonScan scanRegistryJson(byte[] bytes, boolean checkEnchantmentMaps, int mcVersion) {
         RegistryJsonScan out = new RegistryJsonScan();
         String text = decodeStrictUtf8(bytes);
         if (text == null) {
@@ -2491,7 +2622,195 @@ public final class VirtualPackV2 {
             return out;
         }
         new JsonCodecScanner(text, checkEnchantmentMaps, out).scan();
+        if (checkEnchantmentMaps && !out.invalid && !out.hasCustomCodec) {
+            JsonVal parsed = new StrictJsonParser(text, MAX_REGISTRY_JSON_DEPTH).parse();
+            if (!(parsed instanceof JsonObj) || !isValidVanillaEnchantment((JsonObj) parsed, mcVersion)) {
+                out.invalid = true;
+            }
+        }
         return out;
+    }
+
+    /**
+     * Validates an explicit vanilla {@code enchantment/*.json} definition against Minecraft's
+     * {@code Enchantment.DIRECT_CODEC} required fields, types, and numeric ranges so incomplete
+     * definitions are deferred instead of breaking registry loading or hiding MCNT synthesis.
+     */
+    private static boolean isValidVanillaEnchantment(JsonObj root, int mcVersion) {
+        if (root == null) {
+            return false;
+        }
+        if (!isValidTextComponent(root.get("description"), 0)) {
+            return false;
+        }
+        if (!isValidHolderSet(root.get("supported_items"))) {
+            return false;
+        }
+        JsonVal primaryItems = root.get("primary_items");
+        if (primaryItems != null && !isValidHolderSet(primaryItems)) {
+            return false;
+        }
+        if (!isJsonIntInRange(root.get("weight"), 1, 1024)) {
+            return false;
+        }
+        if (!isJsonIntInRange(root.get("max_level"), 1, 255)) {
+            return false;
+        }
+        if (!isValidEnchantmentCost(root.get("min_cost"))
+            || !isValidEnchantmentCost(root.get("max_cost"))) {
+            return false;
+        }
+        if (!isJsonIntInRange(root.get("anvil_cost"), 0, Integer.MAX_VALUE)) {
+            return false;
+        }
+        JsonVal slotsVal = root.get("slots");
+        if (!(slotsVal instanceof JsonArr)) {
+            return false;
+        }
+        JsonArr slots = (JsonArr) slotsVal;
+        for (int i = 0; i < slots.items.size(); i++) {
+            JsonVal item = slots.items.get(i);
+            if (!(item instanceof JsonStr) || !isValidEquipmentSlotGroup(((JsonStr) item).value, mcVersion)) {
+                return false;
+            }
+        }
+        JsonVal exclusiveSet = root.get("exclusive_set");
+        if (exclusiveSet != null && !isValidHolderSet(exclusiveSet)) {
+            return false;
+        }
+        JsonVal effects = root.get("effects");
+        return effects == null || effects instanceof JsonObj;
+    }
+
+    private static boolean isValidTextComponent(JsonVal val, int depth) {
+        if (val == null || depth > MAX_REGISTRY_JSON_DEPTH) {
+            return false;
+        }
+        if (val instanceof JsonStr) {
+            return true;
+        }
+        if (val instanceof JsonArr) {
+            JsonArr arr = (JsonArr) val;
+            if (arr.items.isEmpty()) {
+                return false;
+            }
+            for (int i = 0; i < arr.items.size(); i++) {
+                if (!isValidTextComponent(arr.items.get(i), depth + 1)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (!(val instanceof JsonObj)) {
+            return false;
+        }
+        JsonObj obj = (JsonObj) val;
+        if (obj.fields.isEmpty()) {
+            return false;
+        }
+        boolean hasContent = false;
+        for (Map.Entry<String, JsonVal> entry : obj.fields.entrySet()) {
+            String key = entry.getKey();
+            JsonVal child = entry.getValue();
+            if ("text".equals(key) || "translate".equals(key) || "keybind".equals(key)
+                || "selector".equals(key) || "nbt".equals(key) || "sprite".equals(key)) {
+                if (!(child instanceof JsonStr)) {
+                    return false;
+                }
+                hasContent = true;
+            } else if ("score".equals(key) || "player".equals(key)) {
+                if (!(child instanceof JsonObj)) {
+                    return false;
+                }
+                hasContent = true;
+            } else if ("extra".equals(key)) {
+                if (!(child instanceof JsonArr) || !isValidTextComponent(child, depth + 1)) {
+                    return false;
+                }
+            }
+        }
+        return hasContent;
+    }
+
+    private static boolean isValidHolderSet(JsonVal val) {
+        if (val instanceof JsonStr) {
+            String raw = ((JsonStr) val).value;
+            if (raw.isEmpty()) {
+                return false;
+            }
+            if (raw.charAt(0) == '#') {
+                return raw.length() > 1 && isValidMcResourceLocation(raw.substring(1));
+            }
+            return isValidMcResourceLocation(raw);
+        }
+        if (val instanceof JsonArr) {
+            JsonArr arr = (JsonArr) val;
+            for (int i = 0; i < arr.items.size(); i++) {
+                JsonVal item = arr.items.get(i);
+                if (!(item instanceof JsonStr)) {
+                    return false;
+                }
+                String raw = ((JsonStr) item).value;
+                if (raw.isEmpty() || raw.charAt(0) == '#' || !isValidMcResourceLocation(raw)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
+    private static boolean isJsonIntInRange(JsonVal val, int min, int max) {
+        if (!(val instanceof JsonNum)) {
+            return false;
+        }
+        String raw = ((JsonNum) val).raw;
+        int len = raw.length();
+        if (len == 0) {
+            return false;
+        }
+        int start = raw.charAt(0) == '-' ? 1 : 0;
+        if (start == len) {
+            return false;
+        }
+        for (int i = start; i < len; i++) {
+            char c = raw.charAt(i);
+            if (c < '0' || c > '9') {
+                return false;
+            }
+        }
+        int parsed;
+        try {
+            parsed = Integer.parseInt(raw);
+        } catch (NumberFormatException e) {
+            return false;
+        }
+        return parsed >= min && parsed <= max;
+    }
+
+    private static boolean isValidEnchantmentCost(JsonVal val) {
+        if (!(val instanceof JsonObj)) {
+            return false;
+        }
+        JsonObj obj = (JsonObj) val;
+        return isJsonIntInRange(obj.get("base"), Integer.MIN_VALUE, Integer.MAX_VALUE)
+            && isJsonIntInRange(obj.get("per_level_above_first"), Integer.MIN_VALUE, Integer.MAX_VALUE);
+    }
+
+    private static boolean isValidEquipmentSlotGroup(String slot, int mcVersion) {
+        if ("any".equals(slot)
+            || "mainhand".equals(slot)
+            || "offhand".equals(slot)
+            || "hand".equals(slot)
+            || "feet".equals(slot)
+            || "legs".equals(slot)
+            || "chest".equals(slot)
+            || "head".equals(slot)
+            || "armor".equals(slot)
+            || "body".equals(slot)) {
+            return true;
+        }
+        return "saddle".equals(slot) && mcVersion != HostAbi.MC_1_21_1;
     }
 
     private static final class RegistryJsonScan {

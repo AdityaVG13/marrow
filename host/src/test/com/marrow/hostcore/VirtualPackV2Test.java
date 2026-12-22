@@ -929,9 +929,13 @@ public final class VirtualPackV2Test {
         String escapedCustomCodec = "{\"type\":\"mekanism\\u003aore\"}";
         String vanillaDamage = "{\"exhaustion\":0.0,\"message_id\":\"mekanism.radiation\",\"scaling\":\"when_caused_by_living_non_player\"}";
         String customDamage = "{\"type\":\"mymod:custom_damage\",\"exhaustion\":0.0,\"message_id\":\"mymod.zap\",\"scaling\":\"always\"}";
-        String vanillaEnchant = "{\"effects\":{\"minecraft:damage\":[{\"effect\":{\"type\":\"minecraft:add\",\"value\":1.0}}]}}";
-        String customEnchantKey = "{\"effects\":{\"mymod:lifesteal\":[{\"effect\":{\"type\":\"minecraft:add\",\"value\":1.0}}]}}";
-        String customEnchantCodec = "{\"effects\":{\"minecraft:post_attack\":[{\"effect\":{\"type\":\"mymod:zap\"}}]}}";
+        String enchantCore = "\"anvil_cost\":1,\"description\":{\"translate\":\"enchantment.mymod.sharp\"},"
+            + "\"max_cost\":{\"base\":21,\"per_level_above_first\":11},\"max_level\":5,"
+            + "\"min_cost\":{\"base\":1,\"per_level_above_first\":11},\"slots\":[\"mainhand\"],"
+            + "\"supported_items\":\"#minecraft:enchantable/sword\",\"weight\":10,";
+        String vanillaEnchant = "{" + enchantCore + "\"effects\":{\"minecraft:damage\":[{\"effect\":{\"type\":\"minecraft:add\",\"value\":1.0}}]}}";
+        String customEnchantKey = "{" + enchantCore + "\"effects\":{\"mymod:lifesteal\":[{\"effect\":{\"type\":\"minecraft:add\",\"value\":1.0}}]}}";
+        String customEnchantCodec = "{" + enchantCore + "\"effects\":{\"minecraft:post_attack\":[{\"effect\":{\"type\":\"mymod:zap\"}}]}}";
         String marrowRecipe = "{\"type\":\"mekanism:enriching\",\"input\":{\"item\":\"mekanism:raw_lead\"},\"output\":{\"id\":\"mekanism:dust_lead\"}}";
         String vanillaRecipe = "{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[{\"item\":\"mekanism:block_lead\"}],\"result\":{\"id\":\"mekanism:ingot_lead\",\"count\":9}}";
         String tagJson = "{\"values\":[\"mekanism:ingot_lead\"]}";
@@ -1892,16 +1896,96 @@ public final class VirtualPackV2Test {
         return out.toByteArray();
     }
 
+    private static String repeatChar(char c, int count) {
+        char[] buf = new char[count];
+        Arrays.fill(buf, c);
+        return new String(buf);
+    }
+
+    private static String buildEnchantJson(
+        String description,
+        String supportedItems,
+        String weight,
+        String maxLevel,
+        String minCost,
+        String maxCost,
+        String anvilCost,
+        String slots,
+        String extraFields
+    ) {
+        StringBuilder sb = new StringBuilder();
+        sb.append('{');
+        boolean first = true;
+        String[][] fields = {
+            {"description", description},
+            {"supported_items", supportedItems},
+            {"weight", weight},
+            {"max_level", maxLevel},
+            {"min_cost", minCost},
+            {"max_cost", maxCost},
+            {"anvil_cost", anvilCost},
+            {"slots", slots}
+        };
+        for (int i = 0; i < fields.length; i++) {
+            if (fields[i][1] != null) {
+                if (!first) {
+                    sb.append(',');
+                }
+                first = false;
+                sb.append('"').append(fields[i][0]).append("\":").append(fields[i][1]);
+            }
+        }
+        if (extraFields != null && !extraFields.isEmpty()) {
+            if (!first) {
+                sb.append(',');
+            }
+            sb.append(extraFields);
+        }
+        sb.append('}');
+        return sb.toString();
+    }
+
     private static void testEnchantmentSynthesisAndExplicitAllowlist() throws IOException {
-        // 1. Direct isSafeVanillaServerData checks for explicit enchantment JSONs (including loader-only keys).
-        String validEnch = "{\"anvil_cost\":2,\"effects\":{},\"max_level\":2,\"slots\":[\"mainhand\"],"
-            + "\"supported_items\":\"#minecraft:enchantable/sword\",\"weight\":5}";
-        String nfCondEnch = "{\"neoforge:conditions\":[],\"effects\":{}}";
-        String nfNestedEnch = "{\"effects\":{\"minecraft:damage\":[{\"effect\":{\"type\":\"minecraft:add\",\"neoforge:scale\":2}}]}}";
-        String forgeCondEnch = "{\"forge:conditions\":[],\"effects\":{}}";
-        String customKeyEnch = "{\"effects\":{\"ember:burn\":[]}}";
-        String customCodecEnch = "{\"effects\":{\"minecraft:post_attack\":[{\"effect\":{\"type\":\"ember:zap\"}}]}}";
-        check(VirtualPackV2.isSafeVanillaServerData("data/ember/enchantment/scorching.json", validEnch.getBytes(StandardCharsets.UTF_8)), "valid enchantment json allowed");
+        // 1. Direct isSafeVanillaServerData checks for explicit enchantment JSONs (complete schema + loader-only keys).
+        String baseDesc = "{\"translate\":\"enchantment.ember.scorching\"}";
+        String baseItems = "\"#minecraft:enchantable/sword\"";
+        String baseMinCost = "{\"base\":12,\"per_level_above_first\":10}";
+        String baseMaxCost = "{\"base\":32,\"per_level_above_first\":15}";
+        String baseSlots = "[\"mainhand\"]";
+        String validEnch = buildEnchantJson(baseDesc, baseItems, "5", "2", baseMinCost, baseMaxCost, "2", baseSlots, "\"effects\":{}");
+        String nfCondEnch = buildEnchantJson(baseDesc, baseItems, "5", "2", baseMinCost, baseMaxCost, "2", baseSlots, "\"neoforge:conditions\":[],\"effects\":{}");
+        String nfNestedEnch = buildEnchantJson(baseDesc, baseItems, "5", "2", baseMinCost, baseMaxCost, "2", baseSlots, "\"effects\":{\"minecraft:damage\":[{\"effect\":{\"type\":\"minecraft:add\",\"neoforge:scale\":2}}]}");
+        String forgeCondEnch = buildEnchantJson(baseDesc, baseItems, "5", "2", baseMinCost, baseMaxCost, "2", baseSlots, "\"forge:conditions\":[],\"effects\":{}");
+        String customKeyEnch = buildEnchantJson(baseDesc, baseItems, "5", "2", baseMinCost, baseMaxCost, "2", baseSlots, "\"effects\":{\"ember:burn\":[]}");
+        String customCodecEnch = buildEnchantJson(baseDesc, baseItems, "5", "2", baseMinCost, baseMaxCost, "2", baseSlots, "\"effects\":{\"minecraft:post_attack\":[{\"effect\":{\"type\":\"ember:zap\"}}]}");
+        String partialNoDescOrCosts = "{\"anvil_cost\":2,\"effects\":{},\"max_level\":2,\"slots\":[\"mainhand\"],\"supported_items\":\"#minecraft:enchantable/sword\",\"weight\":5}";
+        String effectsOnly = "{\"effects\":{}}";
+        String validNoEffects = buildEnchantJson(baseDesc, baseItems, "5", "2", baseMinCost, baseMaxCost, "2", baseSlots, null);
+        String validWithOptionals = buildEnchantJson(
+            "[\"Scorching\",{\"text\":\"!\",\"extra\":[\"+\"]}]",
+            "[\"minecraft:diamond_sword\",\"iron_sword\"]",
+            "1024",
+            "255",
+            "{\"base\":-5,\"per_level_above_first\":0}",
+            "{\"base\":0,\"per_level_above_first\":20}",
+            "0",
+            "[\"any\",\"mainhand\",\"offhand\",\"hand\",\"feet\",\"legs\",\"chest\",\"head\",\"armor\",\"body\"]",
+            "\"primary_items\":\"#minecraft:enchantable/sword\",\"exclusive_set\":\"#minecraft:exclusive_set/damage\",\"effects\":{}"
+        );
+        String validStringDesc = buildEnchantJson("\"Scorching\"", "\"diamond_sword\"", "1", "1", baseMinCost, baseMaxCost, "2147483647", "[]", null);
+        String validObjectDesc = buildEnchantJson("{\"type\":\"object\",\"sprite\":\"minecraft:item/diamond\"}", baseItems, "5", "2", baseMinCost, baseMaxCost, "2", baseSlots, null);
+        String saddleEnch = buildEnchantJson(baseDesc, baseItems, "5", "2", baseMinCost, baseMaxCost, "2", "[\"saddle\"]", "\"effects\":{}");
+
+        check(VirtualPackV2.isSafeVanillaServerData("data/ember/enchantment/scorching.json", validEnch.getBytes(StandardCharsets.UTF_8)), "valid complete enchantment json allowed");
+        check(VirtualPackV2.isSafeVanillaServerData("data/ember/enchantment/no_effects.json", validNoEffects.getBytes(StandardCharsets.UTF_8)), "enchantment without optional effects allowed");
+        check(VirtualPackV2.isSafeVanillaServerData("data/ember/enchantment/optionals.json", validWithOptionals.getBytes(StandardCharsets.UTF_8)), "enchantment with optional fields and array description allowed");
+        check(VirtualPackV2.isSafeVanillaServerData("data/ember/enchantment/str_desc.json", validStringDesc.getBytes(StandardCharsets.UTF_8)), "enchantment with plain string description and boundary ints allowed");
+        check(VirtualPackV2.isSafeVanillaServerData("data/ember/enchantment/obj_desc.json", validObjectDesc.getBytes(StandardCharsets.UTF_8)), "enchantment with object sprite description allowed");
+        check(VirtualPackV2.isSafeVanillaServerData("data/ember/enchantment/saddle.json", saddleEnch.getBytes(StandardCharsets.UTF_8)), "saddle slot allowed in version-agnostic check");
+        check(!VirtualPackV2.isSafeVanillaServerData("data/ember/enchantment/empty.json", "{}".getBytes(StandardCharsets.UTF_8)), "empty object enchantment rejected");
+        check(!VirtualPackV2.isSafeVanillaServerData("data/minecraft/enchantment/empty.json", "{}".getBytes(StandardCharsets.UTF_8)), "empty object minecraft enchantment rejected");
+        check(!VirtualPackV2.isSafeVanillaServerData("data/ember/enchantment/partial.json", partialNoDescOrCosts.getBytes(StandardCharsets.UTF_8)), "partial enchantment missing description/costs rejected");
+        check(!VirtualPackV2.isSafeVanillaServerData("data/ember/enchantment/effects_only.json", effectsOnly.getBytes(StandardCharsets.UTF_8)), "effects-only enchantment rejected");
         check(!VirtualPackV2.isSafeVanillaServerData("data/ember/enchantment/nf.json", nfCondEnch.getBytes(StandardCharsets.UTF_8)), "neoforge:conditions enchantment rejected");
         check(!VirtualPackV2.isSafeVanillaServerData("data/ember/enchantment/nf_nested.json", nfNestedEnch.getBytes(StandardCharsets.UTF_8)), "nested neoforge key enchantment rejected");
         check(!VirtualPackV2.isSafeVanillaServerData("data/ember/enchantment/forge.json", forgeCondEnch.getBytes(StandardCharsets.UTF_8)), "forge:conditions enchantment rejected");
@@ -1913,6 +1997,65 @@ public final class VirtualPackV2Test {
         check(!VirtualPackV2.isSafeVanillaServerData("data/neoforge/enchantment/nf_ns.json", validEnch.getBytes(StandardCharsets.UTF_8)), "neoforge namespace enchantment rejected");
         check(!VirtualPackV2.isSafeVanillaServerData("data/forge/enchantment/f_ns.json", validEnch.getBytes(StandardCharsets.UTF_8)), "forge namespace enchantment rejected");
 
+        // Missing required fields and malformed field shapes/ranges.
+        String[][] invalidSchemas = {
+            {"missing description", buildEnchantJson(null, baseItems, "5", "2", baseMinCost, baseMaxCost, "2", baseSlots, null)},
+            {"missing supported_items", buildEnchantJson(baseDesc, null, "5", "2", baseMinCost, baseMaxCost, "2", baseSlots, null)},
+            {"missing weight", buildEnchantJson(baseDesc, baseItems, null, "2", baseMinCost, baseMaxCost, "2", baseSlots, null)},
+            {"missing max_level", buildEnchantJson(baseDesc, baseItems, "5", null, baseMinCost, baseMaxCost, "2", baseSlots, null)},
+            {"missing min_cost", buildEnchantJson(baseDesc, baseItems, "5", "2", null, baseMaxCost, "2", baseSlots, null)},
+            {"missing max_cost", buildEnchantJson(baseDesc, baseItems, "5", "2", baseMinCost, null, "2", baseSlots, null)},
+            {"missing anvil_cost", buildEnchantJson(baseDesc, baseItems, "5", "2", baseMinCost, baseMaxCost, null, baseSlots, null)},
+            {"missing slots", buildEnchantJson(baseDesc, baseItems, "5", "2", baseMinCost, baseMaxCost, "2", null, null)},
+            {"null description", buildEnchantJson("null", baseItems, "5", "2", baseMinCost, baseMaxCost, "2", baseSlots, null)},
+            {"empty object description", buildEnchantJson("{}", baseItems, "5", "2", baseMinCost, baseMaxCost, "2", baseSlots, null)},
+            {"empty array description", buildEnchantJson("[]", baseItems, "5", "2", baseMinCost, baseMaxCost, "2", baseSlots, null)},
+            {"numeric description", buildEnchantJson("42", baseItems, "5", "2", baseMinCost, baseMaxCost, "2", baseSlots, null)},
+            {"boolean description", buildEnchantJson("true", baseItems, "5", "2", baseMinCost, baseMaxCost, "2", baseSlots, null)},
+            {"style-only description", buildEnchantJson("{\"color\":\"red\"}", baseItems, "5", "2", baseMinCost, baseMaxCost, "2", baseSlots, null)},
+            {"non-string translate", buildEnchantJson("{\"translate\":123}", baseItems, "5", "2", baseMinCost, baseMaxCost, "2", baseSlots, null)},
+            {"empty extra array", buildEnchantJson("{\"text\":\"hi\",\"extra\":[]}", baseItems, "5", "2", baseMinCost, baseMaxCost, "2", baseSlots, null)},
+            {"non-array extra", buildEnchantJson("{\"text\":\"hi\",\"extra\":\"bad\"}", baseItems, "5", "2", baseMinCost, baseMaxCost, "2", baseSlots, null)},
+            {"empty supported_items", buildEnchantJson(baseDesc, "\"\"", "5", "2", baseMinCost, baseMaxCost, "2", baseSlots, null)},
+            {"bare hash supported_items", buildEnchantJson(baseDesc, "\"#\"", "5", "2", baseMinCost, baseMaxCost, "2", baseSlots, null)},
+            {"uppercase tag supported_items", buildEnchantJson(baseDesc, "\"#Bad:tag\"", "5", "2", baseMinCost, baseMaxCost, "2", baseSlots, null)},
+            {"uppercase item supported_items", buildEnchantJson(baseDesc, "\"Bad:sword\"", "5", "2", baseMinCost, baseMaxCost, "2", baseSlots, null)},
+            {"tag inside supported_items array", buildEnchantJson(baseDesc, "[\"#minecraft:enchantable/sword\"]", "5", "2", baseMinCost, baseMaxCost, "2", baseSlots, null)},
+            {"traversal supported_items", buildEnchantJson(baseDesc, "\"minecraft:../evil\"", "5", "2", baseMinCost, baseMaxCost, "2", baseSlots, null)},
+            {"numeric supported_items", buildEnchantJson(baseDesc, "123", "5", "2", baseMinCost, baseMaxCost, "2", baseSlots, null)},
+            {"null primary_items", buildEnchantJson(baseDesc, baseItems, "5", "2", baseMinCost, baseMaxCost, "2", baseSlots, "\"primary_items\":null")},
+            {"bad primary_items", buildEnchantJson(baseDesc, baseItems, "5", "2", baseMinCost, baseMaxCost, "2", baseSlots, "\"primary_items\":\"#\"")},
+            {"weight zero", buildEnchantJson(baseDesc, baseItems, "0", "2", baseMinCost, baseMaxCost, "2", baseSlots, null)},
+            {"weight negative", buildEnchantJson(baseDesc, baseItems, "-1", "2", baseMinCost, baseMaxCost, "2", baseSlots, null)},
+            {"weight too high", buildEnchantJson(baseDesc, baseItems, "1025", "2", baseMinCost, baseMaxCost, "2", baseSlots, null)},
+            {"weight float", buildEnchantJson(baseDesc, baseItems, "1.5", "2", baseMinCost, baseMaxCost, "2", baseSlots, null)},
+            {"weight string", buildEnchantJson(baseDesc, baseItems, "\"5\"", "2", baseMinCost, baseMaxCost, "2", baseSlots, null)},
+            {"weight duplicate invalid", buildEnchantJson(baseDesc, baseItems, "5", "2", baseMinCost, baseMaxCost, "2", baseSlots, "\"weight\":0")},
+            {"max_level zero", buildEnchantJson(baseDesc, baseItems, "5", "0", baseMinCost, baseMaxCost, "2", baseSlots, null)},
+            {"max_level too high", buildEnchantJson(baseDesc, baseItems, "5", "256", baseMinCost, baseMaxCost, "2", baseSlots, null)},
+            {"max_level float", buildEnchantJson(baseDesc, baseItems, "5", "2.0", baseMinCost, baseMaxCost, "2", baseSlots, null)},
+            {"min_cost missing base", buildEnchantJson(baseDesc, baseItems, "5", "2", "{\"per_level_above_first\":5}", baseMaxCost, "2", baseSlots, null)},
+            {"min_cost missing per_level", buildEnchantJson(baseDesc, baseItems, "5", "2", "{\"base\":5}", baseMaxCost, "2", baseSlots, null)},
+            {"min_cost float base", buildEnchantJson(baseDesc, baseItems, "5", "2", "{\"base\":1.5,\"per_level_above_first\":5}", baseMaxCost, "2", baseSlots, null)},
+            {"max_cost scalar", buildEnchantJson(baseDesc, baseItems, "5", "2", baseMinCost, "10", "2", baseSlots, null)},
+            {"anvil_cost negative", buildEnchantJson(baseDesc, baseItems, "5", "2", baseMinCost, baseMaxCost, "-1", baseSlots, null)},
+            {"anvil_cost overflow", buildEnchantJson(baseDesc, baseItems, "5", "2", baseMinCost, baseMaxCost, "2147483648", baseSlots, null)},
+            {"anvil_cost float", buildEnchantJson(baseDesc, baseItems, "5", "2", baseMinCost, baseMaxCost, "1.5", baseSlots, null)},
+            {"slots string", buildEnchantJson(baseDesc, baseItems, "5", "2", baseMinCost, baseMaxCost, "2", "\"mainhand\"", null)},
+            {"slots unknown value", buildEnchantJson(baseDesc, baseItems, "5", "2", baseMinCost, baseMaxCost, "2", "[\"bogus\"]", null)},
+            {"slots numeric element", buildEnchantJson(baseDesc, baseItems, "5", "2", baseMinCost, baseMaxCost, "2", "[123]", null)},
+            {"null exclusive_set", buildEnchantJson(baseDesc, baseItems, "5", "2", baseMinCost, baseMaxCost, "2", baseSlots, "\"exclusive_set\":null")},
+            {"tag in exclusive_set array", buildEnchantJson(baseDesc, baseItems, "5", "2", baseMinCost, baseMaxCost, "2", baseSlots, "\"exclusive_set\":[\"#minecraft:exclusive_set/damage\"]")},
+            {"null effects", buildEnchantJson(baseDesc, baseItems, "5", "2", baseMinCost, baseMaxCost, "2", baseSlots, "\"effects\":null")},
+            {"array effects", buildEnchantJson(baseDesc, baseItems, "5", "2", baseMinCost, baseMaxCost, "2", baseSlots, "\"effects\":[]")}
+        };
+        for (int i = 0; i < invalidSchemas.length; i++) {
+            check(
+                !VirtualPackV2.isSafeVanillaServerData("data/ember/enchantment/bad_" + i + ".json", invalidSchemas[i][1].getBytes(StandardCharsets.UTF_8)),
+                "invalid enchantment rejected: " + invalidSchemas[i][0]
+            );
+        }
+
         // 2. MCNT synthesis across 1.21.1, 26.1.2, and 1.7.10 no-op (including MCNT-only clot without SECT_ASSET_VFS).
         ProxyEntityFactory.EnchantmentDef scorching = makeEnchantDef("ember:scorching", 4, ProxyEntityFactory.TOOL_SWORD);
         ProxyEntityFactory.EnchantmentDef nested = makeEnchantDef("ember:sub/cinder", 7, ProxyEntityFactory.TOOL_PICKAXE);
@@ -1921,8 +2064,8 @@ public final class VirtualPackV2Test {
 
         String expected21 = ProxyEntityFactory.synthesizeEnchantmentJson(scorching, HostAbi.MC_1_21_1, "ember:scorching");
         String expected26 = ProxyEntityFactory.synthesizeEnchantmentJson(scorching, HostAbi.MC_26_1_2, "ember:scorching");
-        check(expected21.contains("#minecraft:enchantable/sword"), "1.21.1 expected json uses sword tag");
-        check(expected26.contains("#minecraft:enchantable/fire_aspect"), "26.1.2 expected json uses fire_aspect tag");
+        check(expected21.contains("#minecraft:swords"), "1.21.1 expected json uses swords tag");
+        check(expected26.contains("#minecraft:swords"), "26.1.2 expected json uses swords tag");
 
         VirtualPackV2 vp21 = new VirtualPackV2(HostAbi.MC_1_21_1);
         vp21.mountClotImage(0, mcntOnlyClot, true);
@@ -1961,13 +2104,13 @@ public final class VirtualPackV2Test {
         checkStr(expected21, vp21.getResource(true, "ember", "enchantment/scorching.json"), "1.21.1 listResources returns defensive copy");
         check(vp21.getRaw("data/ember/enchantment/scorching.json") == null, "1.21.1 getRaw returns null for synthesized-only entry");
 
-        // 26.1.2 mountClotFile (BLAKE3-verified) emits #minecraft:enchantable/fire_aspect.
+        // 26.1.2 mountClotFile (BLAKE3-verified) emits #minecraft:swords.
         Path tmpClot = Files.createTempFile("vp2-ench-", ".clot");
         try {
             Files.write(tmpClot, mcntOnlyClot);
             VirtualPackV2 vp26 = new VirtualPackV2(HostAbi.MC_26_1_2);
             vp26.mountClotFile(0, tmpClot);
-            checkStr(expected26, vp26.getResource(true, "ember", "enchantment/scorching.json"), "26.1.2 mountClotFile synthesizes fire_aspect tag");
+            checkStr(expected26, vp26.getResource(true, "ember", "enchantment/scorching.json"), "26.1.2 mountClotFile synthesizes swords tag");
             checkEq(setOf("ember"), vp26.getNamespaces(true), "26.1.2 server namespaces");
             check(vp26.getRaw("data/ember/enchantment/scorching.json") == null, "26.1.2 getRaw untouched");
         } finally {
@@ -2108,6 +2251,226 @@ public final class VirtualPackV2Test {
         vpMalformed.mountClotImage(0, buildMcntOnlyClotImage(badStrideMcnt), true);
         checkEq(Collections.emptySet(), vpMalformed.getNamespaces(true), "malformed MCNT enchantment table ignored cleanly");
         check(vpMalformed.getResource(true, "ember", "enchantment/scorching.json") == null, "malformed MCNT produces no synthesized enchantment");
+
+        // 7. Incomplete/invalid explicit enchantment JSON falls back to MCNT synthesis instead of suppressing it.
+        check(VirtualPackV2.isSafeVanillaServerData("data/ember/enchantment/scorching.json", expected21.getBytes(StandardCharsets.UTF_8)), "synthesized 1.21.1 enchantment passes schema check");
+        check(VirtualPackV2.isSafeVanillaServerData("data/ember/enchantment/scorching.json", expected26.getBytes(StandardCharsets.UTF_8)), "synthesized 26.1.2 enchantment passes schema check");
+
+        ProxyEntityFactory.EnchantmentDef blaze = makeEnchantDef("ember:blaze", 5, ProxyEntityFactory.TOOL_SWORD);
+        ProxyEntityFactory.EnchantmentDef spark = makeEnchantDef("ember:spark", 6, ProxyEntityFactory.TOOL_SWORD);
+        ProxyEntityFactory.EnchantmentDef rider = makeEnchantDef("ember:rider", 3, ProxyEntityFactory.TOOL_SWORD);
+        String expectedBlaze21 = ProxyEntityFactory.synthesizeEnchantmentJson(blaze, HostAbi.MC_1_21_1, "ember:blaze");
+        String expectedSpark21 = ProxyEntityFactory.synthesizeEnchantmentJson(spark, HostAbi.MC_1_21_1, "ember:spark");
+        String expectedRider21 = ProxyEntityFactory.synthesizeEnchantmentJson(rider, HostAbi.MC_1_21_1, "ember:rider");
+        String expectedBlaze26 = ProxyEntityFactory.synthesizeEnchantmentJson(blaze, HostAbi.MC_26_1_2, "ember:blaze");
+        VfsSection vfsIncomplete = buildVfs(
+            entry("data/ember/enchantment/blaze.json", "{}"),
+            entry("data/ember/enchantment/spark.json", partialNoDescOrCosts),
+            entry("data/ember/enchantment/rider.json", saddleEnch),
+            entry("data/ember/enchantment/orphan_empty.json", "{}")
+        );
+        byte[] mcntIncomplete = buildMcntWithEnchantments(blaze, spark, rider);
+        byte[] clotIncomplete = buildClotImageWithMcnt(vfsIncomplete.vfs, vfsIncomplete.count, vfsIncomplete.arena, mcntIncomplete);
+
+        VirtualPackV2 vpInc21 = new VirtualPackV2(HostAbi.MC_1_21_1);
+        vpInc21.mountClotImage(0, clotIncomplete, true);
+        checkStr(expectedBlaze21, vpInc21.getResource(true, "ember", "enchantment/blaze.json"), "1.21.1 empty explicit enchantment falls back to MCNT synthesis");
+        checkStr(expectedSpark21, vpInc21.getResource(true, "ember", "enchantment/spark.json"), "1.21.1 partial explicit enchantment falls back to MCNT synthesis");
+        checkStr(expectedRider21, vpInc21.getResource(true, "ember", "enchantment/rider.json"), "1.21.1 saddle slot enchantment deferred to MCNT synthesis");
+        check(vpInc21.getResource(true, "ember", "enchantment/orphan_empty.json") == null, "1.21.1 empty explicit enchantment without MCNT hidden");
+        check(!vpInc21.resourceExists(true, "ember", "enchantment/orphan_empty.json"), "1.21.1 empty explicit enchantment resourceExists false");
+        checkStr("{}", vpInc21.getRaw("data/ember/enchantment/blaze.json"), "1.21.1 getRaw retains empty explicit enchantment");
+        checkEq(
+            Arrays.asList("enchantment/blaze.json", "enchantment/rider.json", "enchantment/spark.json"),
+            vpInc21.listPaths(true, "ember", "enchantment"),
+            "1.21.1 listPaths exposes synthesized fallbacks and omits orphan invalid entry"
+        );
+
+        VirtualPackV2 vpInc26 = new VirtualPackV2(HostAbi.MC_26_1_2);
+        vpInc26.mountClotImage(0, clotIncomplete, true);
+        checkStr(expectedBlaze26, vpInc26.getResource(true, "ember", "enchantment/blaze.json"), "26.1.2 empty explicit enchantment falls back to MCNT synthesis");
+        checkStr(saddleEnch, vpInc26.getResource(true, "ember", "enchantment/rider.json"), "26.1.2 saddle slot explicit enchantment accepted");
+
+        // Slot-0 invalid explicit winner yields to MCNT synthesis even when slot-1 has a valid explicit entry.
+        VfsSection vfsBadSlot0 = buildVfs(entry("data/ember/enchantment/blaze.json", "{}"));
+        VfsSection vfsGoodSlot1 = buildVfs(entry("data/ember/enchantment/blaze.json", validEnch));
+        VirtualPackV2 vpSlotFallback = new VirtualPackV2(HostAbi.MC_1_21_1);
+        vpSlotFallback.mountClotImage(1, buildClotImageWithMcnt(vfsGoodSlot1.vfs, vfsGoodSlot1.count, vfsGoodSlot1.arena, buildMcntWithEnchantments(blaze)), true);
+        vpSlotFallback.mountSlot(0, vfsBadSlot0.vfs, vfsBadSlot0.arena);
+        checkStr(expectedBlaze21, vpSlotFallback.getResource(true, "ember", "enchantment/blaze.json"), "deferred slot-0 explicit winner permits MCNT synthesis");
+
+        // 8. Oversized or index-skipped filtered server entries must not leak through direct lookups; getRaw stays unchanged.
+        String hugeStem = repeatChar('a', VirtualPackV2.MAX_PATH_BYTES);
+        String hugeEnchRel = "enchantment/" + hugeStem + ".json";
+        String hugeEnchKey = "data/ember/" + hugeEnchRel;
+        String hugeMcEnchRel = "enchantment/" + hugeStem + ".json";
+        String hugeMcEnchKey = "data/minecraft/" + hugeMcEnchRel;
+        String hugeDamageRel = "damage_type/" + hugeStem + ".json";
+        String hugeDamageKey = "data/minecraft/" + hugeDamageRel;
+        String hugeRecipeRel = "recipe/" + hugeStem + ".json";
+        String hugeRecipeKey = "data/ember/" + hugeRecipeRel;
+        int boundaryOverhead = "data/ember/enchantment/".length() + ".json".length();
+        String exactMaxStem = repeatChar('b', VirtualPackV2.MAX_PATH_BYTES - boundaryOverhead);
+        String overMaxStem = repeatChar('c', VirtualPackV2.MAX_PATH_BYTES - boundaryOverhead + 1);
+        String exactMaxRel = "enchantment/" + exactMaxStem + ".json";
+        String overMaxRel = "enchantment/" + overMaxStem + ".json";
+        String exactMaxKey = "data/ember/" + exactMaxRel;
+        String overMaxKey = "data/ember/" + overMaxRel;
+        checkEq(VirtualPackV2.MAX_PATH_BYTES, exactMaxKey.length(), "boundary exact key is MAX_PATH_BYTES");
+        checkEq(VirtualPackV2.MAX_PATH_BYTES + 1, overMaxKey.length(), "boundary over key is MAX_PATH_BYTES + 1");
+        check(VirtualPackV2.isSafeVanillaServerData(exactMaxKey, validEnch.getBytes(StandardCharsets.UTF_8)), "exact MAX_PATH_BYTES enchantment path allowed");
+        check(!VirtualPackV2.isSafeVanillaServerData(overMaxKey, validEnch.getBytes(StandardCharsets.UTF_8)), "MAX_PATH_BYTES + 1 enchantment path rejected");
+        check(!VirtualPackV2.isSafeVanillaServerData(hugeEnchKey, "[]".getBytes(StandardCharsets.UTF_8)), "oversized enchantment path rejected");
+
+        VfsSection vfsOversized = buildVfs(
+            entry(hugeEnchKey, "[]"),
+            entry(hugeMcEnchKey, "[]"),
+            entry(hugeDamageKey, "{}"),
+            entry(hugeRecipeKey, "[]"),
+            entry(exactMaxKey, validEnch),
+            entry(overMaxKey, validEnch)
+        );
+        VirtualPackV2 vpOversized = new VirtualPackV2(HostAbi.MC_1_21_1);
+        vpOversized.mountSlot(0, vfsOversized.vfs, vfsOversized.arena);
+        checkEq(Collections.singletonList(exactMaxRel), vpOversized.listPaths(true, "ember", "enchantment"), "listPaths includes only exact-MAX_PATH_BYTES enchantment");
+        checkStr(validEnch, vpOversized.getResource(true, "ember", exactMaxRel), "getResource returns exact-MAX_PATH_BYTES enchantment");
+        check(vpOversized.resourceExists(true, "ember", exactMaxRel), "resourceExists true for exact-MAX_PATH_BYTES enchantment");
+        check(vpOversized.getResource(true, "ember", hugeEnchRel) == null, "getResource hides oversized enchantment");
+        check(!vpOversized.resourceExists(true, "ember", hugeEnchRel), "resourceExists false for oversized enchantment");
+        check(vpOversized.openResource(true, "ember", hugeEnchRel) == null, "openResource null for oversized enchantment");
+        check(vpOversized.getResource(true, "ember", overMaxRel) == null, "getResource hides MAX_PATH_BYTES + 1 enchantment");
+        check(!vpOversized.resourceExists(true, "ember", overMaxRel), "resourceExists false for MAX_PATH_BYTES + 1 enchantment");
+        check(vpOversized.getResource(true, "minecraft", hugeMcEnchRel) == null, "getResource hides oversized minecraft enchantment");
+        check(!vpOversized.resourceExists(true, "minecraft", hugeMcEnchRel), "resourceExists false for oversized minecraft enchantment");
+        check(vpOversized.getResource(true, "minecraft", hugeDamageRel) == null, "getResource hides oversized filtered damage_type");
+        check(!vpOversized.resourceExists(true, "minecraft", hugeDamageRel), "resourceExists false for oversized filtered damage_type");
+        check(vpOversized.getResource(true, "ember", hugeRecipeRel) == null, "getResource hides oversized filtered recipe");
+        check(!vpOversized.resourceExists(true, "ember", hugeRecipeRel), "resourceExists false for oversized filtered recipe");
+        checkStr("[]", vpOversized.getRaw(hugeEnchKey), "getRaw unchanged for oversized enchantment");
+        checkStr("{}", vpOversized.getRaw(hugeDamageKey), "getRaw unchanged for oversized damage_type");
+        checkStr("[]", vpOversized.getRaw(hugeRecipeKey), "getRaw unchanged for oversized recipe");
+        checkStr(validEnch, vpOversized.getRaw(overMaxKey), "getRaw unchanged for MAX_PATH_BYTES + 1 enchantment");
+
+        // MCNT synthesis enforces the same MAX_PATH_BYTES key boundary.
+        VirtualPackV2 vpSynthBoundary = new VirtualPackV2(HostAbi.MC_1_21_1);
+        vpSynthBoundary.mountClotImage(0, buildMcntOnlyClotImage(buildMcntWithEnchantments(
+            makeEnchantDef("ember:" + exactMaxStem, 2, ProxyEntityFactory.TOOL_SWORD),
+            makeEnchantDef("ember:" + overMaxStem, 2, ProxyEntityFactory.TOOL_SWORD)
+        )), true);
+        checkEq(Collections.singletonList(exactMaxRel), vpSynthBoundary.listPaths(true, "ember", "enchantment"), "synthesis keeps exact-MAX_PATH_BYTES id and skips over-limit id");
+        checkEq(1, vpSynthBoundary.skippedInvalidEntryCount(), "over-limit synthesized id counted as skipped");
+
+        // 9. Explicit enchantment identifiers share the same strict resource ID rules as synthesis.
+        String[][] badExplicitIds = {
+            {"Bad", "enchantment/Fire Bolt.json"},
+            {"Bad", "enchantment/fire.json"},
+            {"ember", "enchantment/Fire.json"},
+            {"ember", "enchantment/fire bolt.json"},
+            {"ember", "enchantment/caf\u00e9.json"},
+            {"ember", "enchantment/..json"},
+            {"ember", "enchantment/...json"},
+            {"ember", "enchantment/sub/..json"},
+            {"ember", "enchantment/sub/...json"},
+            {"minecraft", "enchantment/Fire Bolt.json"},
+            {"minecraft", "enchantment/..json"}
+        };
+        RawEntry[] badExplicitEntries = new RawEntry[badExplicitIds.length + 2];
+        for (int i = 0; i < badExplicitIds.length; i++) {
+            String full = "data/" + badExplicitIds[i][0] + "/" + badExplicitIds[i][1];
+            check(!VirtualPackV2.isSafeVanillaServerData(full, validEnch.getBytes(StandardCharsets.UTF_8)), "invalid explicit enchantment id rejected: " + full);
+            badExplicitEntries[i] = entry(full, validEnch);
+        }
+        badExplicitEntries[badExplicitIds.length] = entry("data/ember/enchantment/good.json", validEnch);
+        badExplicitEntries[badExplicitIds.length + 1] = entry("data/ember/enchantment/sub/a.b-1_2.json", validEnch);
+        VfsSection vfsBadIds = buildVfs(badExplicitEntries);
+        VirtualPackV2 vpBadExplicit = new VirtualPackV2(HostAbi.MC_1_21_1);
+        vpBadExplicit.mountSlot(0, vfsBadIds.vfs, vfsBadIds.arena);
+        checkEq(setOf("ember"), vpBadExplicit.getNamespaces(true), "invalid explicit enchantment namespaces not advertised");
+        checkEq(Collections.emptyList(), vpBadExplicit.listPaths(true, "Bad", "enchantment"), "invalid namespace enchantment listing empty");
+        checkEq(Collections.emptyList(), vpBadExplicit.listPaths(true, "minecraft", "enchantment"), "invalid minecraft enchantment listing empty");
+        checkEq(
+            Arrays.asList("enchantment/good.json", "enchantment/sub/a.b-1_2.json"),
+            vpBadExplicit.listPaths(true, "ember", "enchantment"),
+            "only valid explicit enchantment ids survive"
+        );
+        for (int i = 0; i < badExplicitIds.length; i++) {
+            String ns = badExplicitIds[i][0];
+            String rel = badExplicitIds[i][1];
+            check(vpBadExplicit.getResource(true, ns, rel) == null, "getResource rejects invalid explicit enchantment id: " + ns + ":" + rel);
+            check(!vpBadExplicit.resourceExists(true, ns, rel), "resourceExists false for invalid explicit enchantment id: " + ns + ":" + rel);
+            check(vpBadExplicit.openResource(true, ns, rel) == null, "openResource null for invalid explicit enchantment id: " + ns + ":" + rel);
+        }
+        checkStr(validEnch, vpBadExplicit.getRaw("data/Bad/enchantment/Fire Bolt.json"), "getRaw unchanged for invalid explicit enchantment id");
+        checkStr(validEnch, vpBadExplicit.getRaw("data/minecraft/enchantment/Fire Bolt.json"), "getRaw unchanged for invalid minecraft enchantment id");
+
+        // 10. Synthesize #marrow:enchantable/mask_XX item tags for mixed-mask synthesized MCNT enchantments.
+        ProxyEntityFactory.EnchantmentDef combo = makeEnchantDef(
+            "ember:combo", 3, ProxyEntityFactory.TOOL_SWORD | ProxyEntityFactory.TOOL_PICKAXE
+        );
+        ProxyEntityFactory.EnchantmentDef cleave = makeEnchantDef(
+            "ember:cleave", 3, ProxyEntityFactory.TOOL_SWORD | ProxyEntityFactory.TOOL_AXE
+        );
+        ProxyEntityFactory.EnchantmentDef shadowed = makeEnchantDef(
+            "ember:combo", 9, ProxyEntityFactory.TOOL_SWORD | ProxyEntityFactory.TOOL_SHOVEL
+        );
+        String comboTagRel = "tags/item/enchantable/mask_21.json";
+        String cleaveTagRel = "tags/item/enchantable/mask_22.json";
+        String expectedComboTag21 = ProxyEntityFactory.synthesizeSupportedItemsTagJson(combo.targetMask, HostAbi.MC_1_21_1).get();
+        String expectedCleaveTag26 = ProxyEntityFactory.synthesizeSupportedItemsTagJson(cleave.targetMask, HostAbi.MC_26_1_2).get();
+        byte[] mcntMixed0 = buildMcntOnlyClotImage(buildMcntWithEnchantments(combo, cleave));
+        byte[] mcntMixed1 = buildMcntOnlyClotImage(buildMcntWithEnchantments(shadowed));
+
+        VirtualPackV2 vpTag21 = new VirtualPackV2(HostAbi.MC_1_21_1);
+        vpTag21.mountClotImage(0, mcntMixed0, true);
+        vpTag21.mountClotImage(1, mcntMixed1, true);
+        checkEq(setOf("ember", "marrow"), vpTag21.getNamespaces(true), "1.21.1 server namespaces include marrow for mixed-mask tag");
+        checkEq(Collections.singletonList(comboTagRel), vpTag21.listPaths(true, "marrow", "tags/item"), "1.21.1 synthesizes only mask_21 (cleave uses sharp_weapon, slot-1 shadowed skipped)");
+        check(vpTag21.resourceExists(true, "marrow", comboTagRel), "1.21.1 resourceExists true for mask_21 tag");
+        check(!vpTag21.resourceExists(true, "marrow", cleaveTagRel), "1.21.1 resourceExists false for mask_22 tag");
+        check(!vpTag21.resourceExists(false, "marrow", comboTagRel), "1.21.1 client resourceExists false for mask_21 tag");
+        check(vpTag21.getRaw("data/marrow/" + comboTagRel) == null, "1.21.1 getRaw null for synthesized mask_21 tag");
+        byte[] gotTag21 = vpTag21.getResource(true, "marrow", comboTagRel);
+        checkStr(expectedComboTag21, gotTag21, "1.21.1 synthesized mask_21 tag matches ProxyEntityFactory");
+        gotTag21[0] = 'Z';
+        checkStr(expectedComboTag21, vpTag21.getResource(true, "marrow", comboTagRel), "1.21.1 synthesized mask_21 tag returns defensive copy");
+        final Map<String, String> listedTags21 = new LinkedHashMap<String, String>();
+        vpTag21.listResources(true, "marrow", "tags/item", new BiConsumer<String, byte[]>() {
+            @Override
+            public void accept(String rel, byte[] bytes) {
+                listedTags21.put(rel, new String(bytes, StandardCharsets.UTF_8));
+            }
+        });
+        checkEq(expectedComboTag21, listedTags21.get(comboTagRel), "1.21.1 listResources emits synthesized mask_21 tag");
+
+        // 26.1.2 synthesizes both mask_21 and mask_22 (sword|axe cannot use sharp_weapon on 26.1.2).
+        VirtualPackV2 vpTag26 = new VirtualPackV2(HostAbi.MC_26_1_2);
+        vpTag26.mountClotImage(0, mcntMixed0, true);
+        checkEq(
+            Arrays.asList(comboTagRel, cleaveTagRel),
+            vpTag26.listPaths(true, "marrow", "tags/item"),
+            "26.1.2 synthesizes both mask_21 and mask_22 tags"
+        );
+        checkStr(expectedCleaveTag26, vpTag26.getResource(true, "marrow", cleaveTagRel), "26.1.2 mask_22 tag matches ProxyEntityFactory");
+
+        // Explicit tag at the same path takes precedence over synthesized mask tag.
+        String customMaskTag = "{\"replace\":false,\"values\":[\"minecraft:diamond_sword\"]}";
+        VfsSection vfsExplicitTag = buildVfs(entry("data/marrow/" + comboTagRel, customMaskTag));
+        VirtualPackV2 vpTagOverride = new VirtualPackV2(HostAbi.MC_1_21_1);
+        vpTagOverride.mountClotImage(0, buildClotImageWithMcnt(vfsExplicitTag.vfs, vfsExplicitTag.count, vfsExplicitTag.arena, buildMcntWithEnchantments(combo)), true);
+        checkStr(customMaskTag, vpTagOverride.getResource(true, "marrow", comboTagRel), "explicit mask_21 tag beats synthesis");
+        checkStr(customMaskTag, vpTagOverride.getRaw("data/marrow/" + comboTagRel), "getRaw retains explicit mask_21 tag");
+
+        // 1.7.10 never synthesizes mask tags; explicit valid enchantment without synthesis does not emit unused mask tag.
+        VirtualPackV2 vpTag17 = new VirtualPackV2(HostAbi.MC_1_7_10);
+        vpTag17.mountClotImage(0, mcntMixed0, true);
+        check(vpTag17.getResource(true, "marrow", comboTagRel) == null, "1.7.10 does not synthesize mask_21 tag");
+        checkEq(Collections.emptySet(), vpTag17.getNamespaces(true), "1.7.10 server namespaces stay empty");
+
+        VfsSection vfsExplicitCombo = buildVfs(entry("data/ember/enchantment/combo.json", validEnch));
+        VirtualPackV2 vpNoUnusedTag = new VirtualPackV2(HostAbi.MC_1_21_1);
+        vpNoUnusedTag.mountClotImage(0, buildClotImageWithMcnt(vfsExplicitCombo.vfs, vfsExplicitCombo.count, vfsExplicitCombo.arena, buildMcntWithEnchantments(combo)), true);
+        checkEq(setOf("ember"), vpNoUnusedTag.getNamespaces(true), "explicit valid enchantment does not synthesize unused marrow mask tag");
+        check(!vpNoUnusedTag.resourceExists(true, "marrow", comboTagRel), "unused mask_21 tag absent when explicit enchantment won");
     }
 
     private static byte[] buildMinimalMcnt(String... itemIds) {
