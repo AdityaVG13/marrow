@@ -3,11 +3,15 @@ namespace cli
 // Subcommands: `diff-png` and `docs`.
 
 // ---------------------------------------------------------------------------
-// 14. `marrow diff-png <a.png> <b.png> [--out-diff <diff.png>] [--threshold 0.015] [--json]`
+// 14. `marrow diff-png <a.png> <b.png> [--out-diff <diff.png>] [--always-diff] [--threshold <0..1> | --threshold-pct <0..100>] [--json]`
+//     `marrow diff-png --info <file.png> [--json]`
 // ---------------------------------------------------------------------------
 
-/// Default MAE percentage threshold for `marrow diff-png`.
-pub const DEFAULT_DIFF_THRESHOLD_PCT: f64 = 0.015f64
+/// Default normalized MAE threshold on the `0..1` scale for `marrow diff-png` (`0.015` = `1.5%`).
+pub const DEFAULT_DIFF_THRESHOLD: f64 = 0.015f64
+
+/// Default MAE percentage threshold on the `0..100` scale for `marrow diff-png` (`1.5%`, matching `0.015` normalized MAE).
+pub const DEFAULT_DIFF_THRESHOLD_PCT: f64 = 1.5f64
 
 /// Pixel-level RGBA8 comparison metrics produced by `compute_png_diff`.
 pub struct PngDiff {
@@ -134,6 +138,263 @@ pub fn compute_png_diff(
     .Some((res, move diff_px))
 }
 
+/// Header metadata, byte length, SHA-256 digest, and decode status returned by `inspect_png_info`.
+pub struct PngInfo {
+    /// Image width in pixels from the `IHDR` chunk.
+    pub width: u32
+    /// Image height in pixels from the `IHDR` chunk.
+    pub height: u32
+    /// Bits per sample from the `IHDR` chunk.
+    pub bit_depth: u8
+    /// PNG color type from the `IHDR` chunk (`0`, `2`, `3`, `4`, or `6`).
+    pub color_type: u8
+    /// PNG interlace method from the `IHDR` chunk (`0` none, `1` Adam7).
+    pub interlace: u8
+    /// Encoded PNG size in bytes.
+    pub bytes: u64
+    /// Lowercase hexadecimal SHA-256 digest of the raw PNG bytes.
+    pub sha256: str
+    /// Decode validation status (`"ok"` when valid, or the concise decoder error reason).
+    pub status: str
+}
+
+/// Parsed CLI options for `marrow diff-png`.
+priv struct DiffPngOptions {
+    priv info_mode: bool
+    priv path_a: str
+    priv path_b: str
+    priv out_diff: str
+    priv always_diff: bool
+    priv threshold: f64
+    priv threshold_pct: f64
+    priv as_json: bool
+    priv show_help: bool
+}
+
+priv const DIFF_PNG_USAGE: str = "usage: marrow diff-png <a.png> <b.png> [--out-diff <diff.png>] [--always-diff] [--threshold <0..1> | --threshold-pct <0..100>] [--json]"
+priv const DIFF_PNG_INFO_USAGE: str = "usage: marrow diff-png --info <file.png> [--json]"
+
+priv fn has_png_signature(raw: [u8]) -> bool {
+    raw.len() >= 8u64
+        && raw[0u64] == 0x89u8
+        && raw[1u64] == 0x50u8
+        && raw[2u64] == 0x4Eu8
+        && raw[3u64] == 0x47u8
+        && raw[4u64] == 0x0Du8
+        && raw[5u64] == 0x0Au8
+        && raw[6u64] == 0x1Au8
+        && raw[7u64] == 0x0Au8
+}
+
+/// Inspects a PNG byte slice, reading `IHDR` metadata, byte length, SHA-256 digest, and decode status.
+/// Returns `.Err(reason)` when the input is too short or lacks a valid signature, 13-byte `IHDR`, or non-zero size.
+pub fn inspect_png_info(raw: [u8]) -> Result<PngInfo, str> {
+    if raw.len() < 33u64 {
+        return .Err("PNG too small (${raw.len()} bytes)")
+    }
+    if !has_png_signature(raw) {
+        return .Err("invalid PNG signature")
+    }
+    let ihdr_len: u32 = std.bytes.load_u32_be(raw, 8u64)
+    if ihdr_len != 13u32
+        || raw[12u64] != 'I'
+        || raw[13u64] != 'H'
+        || raw[14u64] != 'D'
+        || raw[15u64] != 'R'
+    {
+        return .Err("expected 13-byte IHDR chunk")
+    }
+    let width: u32 = std.bytes.load_u32_be(raw, 16u64)
+    let height: u32 = std.bytes.load_u32_be(raw, 20u64)
+    if width == 0u32 || height == 0u32 {
+        return .Err("zero PNG dimensions (${width}x${height})")
+    }
+    let expected_crc: u32 = std.bytes.load_u32_be(raw, 29u64)
+    let actual_crc: u32 = std.hash.crc32(raw[12u64..29u64])
+    let status: str = if actual_crc != expected_crc {
+        "bad crc"
+    } else {
+        image.decode_png_reason(raw)
+    }
+    let digest: [u8; 32] = std.crypto.sha256(raw)
+    let sha_hex: str = fmt_hex_bytes(digest)
+    .Ok(PngInfo {
+        width: width
+        height: height
+        bit_depth: raw[24u64]
+        color_type: raw[25u64]
+        interlace: raw[28u64]
+        bytes: raw.len()
+        sha256: move sha_hex
+        status: move status
+    })
+}
+
+priv fn should_write_diff_png(out_diff: str, changed_pixels: u64, always_diff: bool) -> bool {
+    out_diff.len() > 0u64 && (changed_pixels > 0u64 || always_diff)
+}
+
+priv fn parse_diff_png_args(args: Vec<str>) -> Result<DiffPngOptions, str> {
+    let info_mode: bool = false
+    let path_a: str = ""
+    let path_b: str = ""
+    let out_diff: str = ""
+    let always_diff: bool = false
+    let threshold: f64 = DEFAULT_DIFF_THRESHOLD
+    let threshold_pct: f64 = DEFAULT_DIFF_THRESHOLD_PCT
+    let seen_threshold: bool = false
+    let seen_threshold_pct: bool = false
+    let as_json: bool = false
+    let show_help: bool = false
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "-h" || a == "--help" {
+            show_help = true
+        } else if a == "--json" {
+            as_json = true
+        } else if a == "--info" {
+            info_mode = true
+        } else if a == "--always-diff" {
+            always_diff = true
+        } else if a == "--out-diff" {
+            if i + 1u64 >= args.len() {
+                return .Err("missing value for --out-diff")
+            }
+            i += 1u64
+            if args[i].len() == 0u64 {
+                return .Err("--out-diff requires a non-empty path")
+            }
+            out_diff = args[i].clone()
+        } else if a == "--threshold" {
+            if i + 1u64 >= args.len() {
+                return .Err("missing value for --threshold")
+            }
+            if seen_threshold_pct {
+                return .Err("cannot specify both --threshold and --threshold-pct")
+            }
+            i += 1u64
+            match parse_f64_opt(args[i]) {
+                .Some(v) => {
+                    if v < 0.0f64 || v > 1.0f64 {
+                        return .Err("--threshold must be in [0, 1] (normalized MAE; use --threshold-pct for 0..100)")
+                    }
+                    threshold = v
+                    threshold_pct = v * 100.0f64
+                    seen_threshold = true
+                },
+                .None => {
+                    return .Err("invalid --threshold value: ${args[i]}")
+                },
+            }
+        } else if a == "--threshold-pct" {
+            if i + 1u64 >= args.len() {
+                return .Err("missing value for --threshold-pct")
+            }
+            if seen_threshold {
+                return .Err("cannot specify both --threshold and --threshold-pct")
+            }
+            i += 1u64
+            match parse_f64_opt(args[i]) {
+                .Some(v) => {
+                    if v < 0.0f64 || v > 100.0f64 {
+                        return .Err("--threshold-pct must be in [0, 100]")
+                    }
+                    threshold_pct = v
+                    threshold = v / 100.0f64
+                    seen_threshold_pct = true
+                },
+                .None => {
+                    return .Err("invalid --threshold-pct value: ${args[i]}")
+                },
+            }
+        } else if a.len() > 0u64 && a.byte(0u64) != '-' {
+            if path_a.len() == 0u64 {
+                path_a = a
+            } else if path_b.len() == 0u64 {
+                path_b = a
+            } else {
+                return .Err("unexpected argument: ${a}")
+            }
+        } else {
+            return .Err("unknown argument: ${a}")
+        }
+        i += 1u64
+    }
+
+    if show_help {
+        return .Ok(DiffPngOptions {
+            info_mode: info_mode
+            path_a: move path_a
+            path_b: move path_b
+            out_diff: move out_diff
+            always_diff: always_diff
+            threshold: threshold
+            threshold_pct: threshold_pct
+            as_json: as_json
+            show_help: true
+        })
+    }
+
+    if info_mode {
+        if out_diff.len() > 0u64 || always_diff || seen_threshold || seen_threshold_pct {
+            return .Err("--info cannot be combined with compare options")
+        }
+        if path_a.len() == 0u64 {
+            return .Err(DIFF_PNG_INFO_USAGE)
+        }
+        if path_b.len() > 0u64 {
+            return .Err("--info accepts exactly one PNG file")
+        }
+    } else if path_a.len() == 0u64 || path_b.len() == 0u64 {
+        return .Err(DIFF_PNG_USAGE)
+    }
+
+    .Ok(DiffPngOptions {
+        info_mode: info_mode
+        path_a: move path_a
+        path_b: move path_b
+        out_diff: move out_diff
+        always_diff: always_diff
+        threshold: threshold
+        threshold_pct: threshold_pct
+        as_json: as_json
+        show_help: false
+    })
+}
+
+priv fn format_png_info_json(path: str, info: PngInfo) -> str {
+    let ok: bool = info.status == "ok"
+    let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+    jb.push_str("{\"ok\":")
+    jb.push_str(if ok { "true" } else { "false" })
+    jb.push_str(",\"status\":")
+    json_push_str(mut jb, info.status)
+    if !ok {
+        jb.push_str(",\"error\":")
+        json_push_str(mut jb, "invalid PNG file: ${path}: ${info.status}")
+    }
+    jb.push_str(",\"path\":")
+    json_push_str(mut jb, path)
+    jb.push_str(",\"width\":")
+    jb.push_u64(info.width.to_u64())
+    jb.push_str(",\"height\":")
+    jb.push_u64(info.height.to_u64())
+    jb.push_str(",\"bit_depth\":")
+    jb.push_u64(info.bit_depth.to_u64())
+    jb.push_str(",\"color_type\":")
+    jb.push_u64(info.color_type.to_u64())
+    jb.push_str(",\"interlace\":")
+    jb.push_u64(info.interlace.to_u64())
+    jb.push_str(",\"bytes\":")
+    jb.push_u64(info.bytes)
+    jb.push_str(",\"sha256\":")
+    json_push_str(mut jb, info.sha256)
+    jb.push_byte('}')
+    bytes_to_str_lossy(jb)
+}
+
 priv fn diff_png_err(as_json: bool, msg: str) needs { std.sys.Stdio } {
     if as_json {
         let jb: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -146,67 +407,60 @@ priv fn diff_png_err(as_json: bool, msg: str) needs { std.sys.Stdio } {
     }
 }
 
-priv fn cmd_diff_png(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
-    let path_a: str = ""
-    let path_b: str = ""
-    let out_diff: str = ""
-    let threshold: f64 = DEFAULT_DIFF_THRESHOLD_PCT
-    let as_json: bool = false
-    let i: u64 = 1u64
-    while i < args.len() {
-        let a: str = args[i].clone()
-        if a == "--out-diff" && i + 1u64 < args.len() {
-            i += 1u64
-            out_diff = args[i].clone()
-        } else if a == "--threshold" && i + 1u64 < args.len() {
-            i += 1u64
-            match parse_f64_opt(args[i]) {
-                .Some(v) => {
-                    if v < 0.0f64 {
-                        diff_png_err(has_flag(args, "--json"), "--threshold must be >= 0")
-                        return 2u8
-                    }
-                    threshold = v
-                },
-                .None => {
-                    diff_png_err(has_flag(args, "--json"), "invalid --threshold value: ${args[i]}")
-                    return 2u8
-                },
-            }
-        } else if a == "--json" {
-            as_json = true
-        } else if a.len() > 0u64 && a.byte(0u64) != '-' {
-            if path_a.len() == 0u64 {
-                path_a = a
-            } else if path_b.len() == 0u64 {
-                path_b = a
-            } else {
-                diff_png_err(has_flag(args, "--json"), "unexpected argument: ${a}")
-                return 2u8
-            }
-        } else {
-            diff_png_err(has_flag(args, "--json"), "unknown argument: ${a}")
-            return 2u8
-        }
-        i += 1u64
-    }
-
-    if path_a.len() == 0u64 || path_b.len() == 0u64 {
-        diff_png_err(as_json, "usage: marrow diff-png <a.png> <b.png> [--out-diff <diff.png>] [--threshold 0.015] [--json]")
-        return 2u8
-    }
-
-    let raw_a: Vec<u8> = match fs_read_bytes(path_a) {
+priv fn cmd_diff_png_info(path: str, as_json: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let raw: Vec<u8> = match fs_read_bytes(path) {
         .Some(v) => move v,
         .None => {
-            diff_png_err(as_json, "cannot read ${path_a}")
+            diff_png_err(as_json, "cannot read ${path}")
             return 2u8
         },
     }
-    let raw_b: Vec<u8> = match fs_read_bytes(path_b) {
+    let info: PngInfo = match inspect_png_info(raw.view_of()) {
+        .Ok(v) => move v,
+        .Err(reason) => {
+            diff_png_err(as_json, "invalid PNG file: ${path}: ${reason}")
+            return 2u8
+        },
+    }
+    let ok: bool = info.status == "ok"
+    if as_json {
+        out_line(format_png_info_json(path, info))
+    } else if ok {
+        out_line("OK | ${info.width}x${info.height} | ${info.bit_depth}-bit color_type=${info.color_type} interlace=${info.interlace} | ${info.bytes} B | sha256=${info.sha256}")
+    } else {
+        err_line("error: invalid PNG file: ${path}: ${info.status}")
+    }
+    if ok { 0u8 } else { 2u8 }
+}
+
+priv fn cmd_diff_png(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let opts: DiffPngOptions = match parse_diff_png_args(args) {
+        .Ok(v) => move v,
+        .Err(msg) => {
+            diff_png_err(has_flag(args, "--json"), msg)
+            return 2u8
+        },
+    }
+    if opts.show_help {
+        out_line(DIFF_PNG_USAGE)
+        out_line(DIFF_PNG_INFO_USAGE)
+        return 0u8
+    }
+    if opts.info_mode {
+        return cmd_diff_png_info(opts.path_a, opts.as_json)
+    }
+
+    let raw_a: Vec<u8> = match fs_read_bytes(opts.path_a) {
         .Some(v) => move v,
         .None => {
-            diff_png_err(as_json, "cannot read ${path_b}")
+            diff_png_err(opts.as_json, "cannot read ${opts.path_a}")
+            return 2u8
+        },
+    }
+    let raw_b: Vec<u8> = match fs_read_bytes(opts.path_b) {
+        .Some(v) => move v,
+        .None => {
+            diff_png_err(opts.as_json, "cannot read ${opts.path_b}")
             return 2u8
         },
     }
@@ -215,7 +469,8 @@ priv fn cmd_diff_png(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
         image.decode_png_rgba8(raw_a.view_of())?
     } catch {
         std.Malformed { .. } => {
-            diff_png_err(as_json, "invalid PNG file: ${path_a}")
+            let reason: str = image.decode_png_reason(raw_a.view_of())
+            diff_png_err(opts.as_json, "invalid PNG file: ${opts.path_a}: ${reason}")
             return 2u8
         },
     }
@@ -223,13 +478,14 @@ priv fn cmd_diff_png(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
         image.decode_png_rgba8(raw_b.view_of())?
     } catch {
         std.Malformed { .. } => {
-            diff_png_err(as_json, "invalid PNG file: ${path_b}")
+            let reason: str = image.decode_png_reason(raw_b.view_of())
+            diff_png_err(opts.as_json, "invalid PNG file: ${opts.path_b}: ${reason}")
             return 2u8
         },
     }
 
     if img_a.width != img_b.width || img_a.height != img_b.height {
-        if as_json {
+        if opts.as_json {
             let jb: std.bytes.Bytes = std.bytes.Bytes.new()
             jb.push_str("{\"ok\":false,\"passed\":false,\"dimension_mismatch\":true,\"error\":\"dimension mismatch\",\"width\":")
             jb.push_u64(img_a.width.to_u64())
@@ -242,32 +498,43 @@ priv fn cmd_diff_png(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
             jb.push_byte('}')
             out_line(bytes_to_str_lossy(jb))
         } else {
-            err_line("error: dimension mismatch: ${path_a} is ${img_a.width}x${img_a.height}, ${path_b} is ${img_b.width}x${img_b.height}")
+            err_line("error: dimension mismatch: ${opts.path_a} is ${img_a.width}x${img_a.height}, ${opts.path_b} is ${img_b.width}x${img_b.height}")
         }
         return 2u8
     }
 
-    let want_diff: bool = out_diff.len() > 0u64
+    let want_diff: bool = opts.out_diff.len() > 0u64
     let (diff, diff_px): (PngDiff, Vec<u8>) = match compute_png_diff(img_a, img_b, want_diff) {
         .Some(pair) => move pair,
         .None => {
-            diff_png_err(as_json, "failed to compare decoded RGBA8 buffers")
+            diff_png_err(opts.as_json, "failed to compare decoded RGBA8 buffers")
             return 2u8
         },
     }
 
     let wrote_diff: bool = false
-    if want_diff && diff.changed_pixels > 0u64 {
+    if should_write_diff_png(opts.out_diff, diff.changed_pixels, opts.always_diff) {
         let encoded: Vec<u8> = image.encode_png_rgba8(diff.width, diff.height, diff_px.view_of(), false)
-        if !fs_write_bytes(out_diff, encoded.view_of()) {
-            diff_png_err(as_json, "failed to write diff PNG: ${out_diff}")
+        if !fs_write_bytes(opts.out_diff, encoded.view_of()) {
+            diff_png_err(opts.as_json, "failed to write diff PNG: ${opts.out_diff}")
             return 2u8
         }
         wrote_diff = true
     }
 
-    let passed: bool = diff.mae_pct <= threshold
-    if as_json {
+    let total_channels: u64 = diff.total_pixels * 4u64
+    let mae: f64 = if total_channels > 0u64 {
+        diff.sum_abs.to_f64() / (total_channels.to_f64() * 255.0f64)
+    } else {
+        0.0f64
+    }
+    let changed_pixel_pct: f64 = if diff.total_pixels > 0u64 {
+        (diff.changed_pixels.to_f64() / diff.total_pixels.to_f64()) * 100.0f64
+    } else {
+        0.0f64
+    }
+    let passed: bool = diff.mae_pct <= opts.threshold_pct
+    if opts.as_json {
         let jb: std.bytes.Bytes = std.bytes.Bytes.new()
         jb.push_str("{\"ok\":")
         jb.push_str(if passed { "true" } else { "false" })
@@ -277,6 +544,8 @@ priv fn cmd_diff_png(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
         jb.push_u64(diff.width.to_u64())
         jb.push_str(",\"height\":")
         jb.push_u64(diff.height.to_u64())
+        jb.push_str(",\"mae\":")
+        json_push_f64(mut jb, mae, 6u8)
         jb.push_str(",\"mae_pct\":")
         json_push_f64(mut jb, diff.mae_pct, 6u8)
         jb.push_str(",\"rmse\":")
@@ -289,11 +558,15 @@ priv fn cmd_diff_png(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
         jb.push_u64(diff.changed_pixels)
         jb.push_str(",\"total_pixels\":")
         jb.push_u64(diff.total_pixels)
+        jb.push_str(",\"changed_pixel_pct\":")
+        json_push_f64(mut jb, changed_pixel_pct, 6u8)
         jb.push_str(",\"threshold\":")
-        json_push_f64(mut jb, threshold, 6u8)
+        json_push_f64(mut jb, opts.threshold, 6u8)
+        jb.push_str(",\"threshold_pct\":")
+        json_push_f64(mut jb, opts.threshold_pct, 6u8)
         jb.push_str(",\"diff_path\":")
         if wrote_diff {
-            json_push_str(mut jb, out_diff)
+            json_push_str(mut jb, opts.out_diff)
         } else {
             jb.push_str("null")
         }
@@ -309,7 +582,7 @@ priv fn cmd_diff_png(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
         line.push_str("% (")
         line.push_str(cmp_op)
         line.push_str(" ")
-        line.push_str(fmt_f64_n(threshold, 6u8))
+        line.push_str(fmt_f64_n(opts.threshold_pct, 6u8))
         line.push_str("%) | RMSE=")
         line.push_str(fmt_f64_n(diff.rmse, 4u8))
         line.push_str(" | max=")
@@ -320,7 +593,7 @@ priv fn cmd_diff_png(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
         line.push_u64(diff.total_pixels)
         if wrote_diff {
             line.push_str(" | diff=")
-            line.push_str(out_diff)
+            line.push_str(opts.out_diff)
         }
         out_line(bytes_to_str_lossy(line))
     }
@@ -938,8 +1211,22 @@ priv fn doc_read_word(s: str, mut pos: u64, allow_dot: bool) -> str {
     while pos < n && doc_is_space(s.byte(pos)) { pos += 1u64 }
     let start: u64 = pos
     if pos < n && doc_is_ident_start(s.byte(pos)) {
-        pos += 1u64
-        while pos < n && (doc_is_ident_char(s.byte(pos)) || (allow_dot && s.byte(pos) == '.')) {
+        while true {
+            if pos + 2u64 < n
+                && s.byte(pos) == 'r'
+                && s.byte(pos + 1u64) == '#'
+                && doc_is_ident_start(s.byte(pos + 2u64))
+            {
+                pos += 3u64
+            } else {
+                pos += 1u64
+            }
+            while pos < n && doc_is_ident_char(s.byte(pos)) {
+                pos += 1u64
+            }
+            if !allow_dot || pos + 1u64 >= n || s.byte(pos) != '.' || !doc_is_ident_start(s.byte(pos + 1u64)) {
+                break
+            }
             pos += 1u64
         }
     }
@@ -2537,22 +2824,25 @@ test "docs_extracts_attrs_fields_variants_and_from_clause" {
 }
 
 test "docs_multiline_service_method_and_callback_clauses" {
-    let sample: str = "namespace marrow\n\n/// World service.\npub service World {\n    /// Transfers items.\n    fn transfer(\n        dim: i32,\n        key: u64,\n    ) -> i64 fails { IoErr }\n}\n\n/// Empty service.\npub service Marker {}\n\n/// Higher-order helper.\npub fn with_cb(f: () -> () needs { Inner }) -> bool needs { Outer } {\n    true\n}\n"
+    let sample: str = "namespace marrow\n\n/// World service.\npub service World {\n    /// Transfers items.\n    fn transfer(\n        dim: i32,\n        key: u64,\n    ) -> i64 fails { IoErr }\n    /// Raw-identifier method.\n    fn r#region(id: str)\n}\n\n/// Empty service.\npub service Marker {}\n\n/// Higher-order helper.\npub fn with_cb(f: () -> () needs { Inner }) -> bool needs { Outer } {\n    true\n}\n\n/// Raw-identifier companion helper.\npub fn Ui.r#region(id: str) {}\n"
     let items: Vec<DocItem> = extract_blood_docs(sample, "marrow", "packages/sdk/lib.blood")
-    assert items.len() == 3u64
-    assert items[0u64].methods.len() == 1u64
+    assert items.len() == 4u64
+    assert items[0u64].methods.len() == 2u64
     assert items[0u64].methods[0u64].name == "transfer"
     assert items[0u64].methods[0u64].signature == "fn transfer( dim: i32, key: u64, ) -> i64 fails { IoErr }"
     assert items[0u64].methods[0u64].fails.len() == 1u64 && items[0u64].methods[0u64].fails[0u64] == "IoErr"
+    assert items[0u64].methods[1u64].name == "r#region"
     assert items[1u64].name == "Marker" && items[1u64].methods.len() == 0u64
     // Callback `needs { Inner }` inside parens must not attach to outer function.
     assert items[2u64].needs.len() == 1u64 && items[2u64].needs[0u64] == "Outer"
+    assert items[3u64].name == "Ui.r#region"
 
     // Site schema includes empty `methods` on service items and omits legacy `package` alias.
     let empty_dirs: Map<str, str> = Map.new<str, str>()
     let pkgs: Vec<DocPackage> = doc_build_packages(items, empty_dirs)
     let strict: str = format_docs_json_full(items, pkgs, true)
     assert strict.contains("\"methods\":[]")
+    assert strict.contains("\"name\":\"r#region\"")
     assert strict.contains("\"pkg\":\"marrow\"")
     assert !strict.contains("\"package\":")
     assert strict.contains("\"packages\":[{")
@@ -2601,4 +2891,175 @@ test "docs_dedup_ids_and_workspace_parser_and_tiers" {
     assert sorted[2u64].id == "dup:const:X:2"
     assert sorted[3u64].id == "dup:const:X:2:4"
     assert doc_normalize_path(".\\packages\\sdk\\lib.blood") == "packages/sdk/lib.blood"
+}
+
+test "cli_diff_png_threshold_defaults_and_arg_parsing" {
+    // 0.015 normalized MAE equals 1.5% (not 0.015%).
+    assert std.f64.abs(DEFAULT_DIFF_THRESHOLD - 0.015f64) < 1.0e-12f64
+    assert std.f64.abs(DEFAULT_DIFF_THRESHOLD_PCT - 1.5f64) < 1.0e-12f64
+
+    match parse_diff_png_args(["diff-png", "a.png", "b.png"]) {
+        .Ok(o) => {
+            assert !o.info_mode && !o.always_diff && !o.as_json && !o.show_help
+            assert o.path_a == "a.png" && o.path_b == "b.png" && o.out_diff == ""
+            assert std.f64.abs(o.threshold - 0.015f64) < 1.0e-12f64
+            assert std.f64.abs(o.threshold_pct - 1.5f64) < 1.0e-12f64
+        },
+        .Err(_) => assert false,
+    }
+
+    // --threshold accepts normalized [0, 1] and converts to percentage [0, 100].
+    match parse_diff_png_args(["diff-png", "a.png", "b.png", "--threshold", "0.02"]) {
+        .Ok(o) => {
+            assert std.f64.abs(o.threshold - 0.02f64) < 1.0e-12f64
+            assert std.f64.abs(o.threshold_pct - 2.0f64) < 1.0e-12f64
+        },
+        .Err(_) => assert false,
+    }
+    assert parse_diff_png_args(["diff-png", "a.png", "b.png", "--threshold", "0"]) is .Ok(_)
+    assert parse_diff_png_args(["diff-png", "a.png", "b.png", "--threshold", "1"]) is .Ok(_)
+    assert parse_diff_png_args(["diff-png", "a.png", "b.png", "--threshold", "1.5"]) is .Err(_)
+    assert parse_diff_png_args(["diff-png", "a.png", "b.png", "--threshold", "-0.01"]) is .Err(_)
+    assert parse_diff_png_args(["diff-png", "a.png", "b.png", "--threshold", "NaN"]) is .Err(_)
+    assert parse_diff_png_args(["diff-png", "a.png", "b.png", "--threshold"]) is .Err(_)
+
+    // --threshold-pct accepts [0, 100] and converts to normalized [0, 1].
+    match parse_diff_png_args(["diff-png", "a.png", "b.png", "--threshold-pct", "2.5"]) {
+        .Ok(o) => {
+            assert std.f64.abs(o.threshold_pct - 2.5f64) < 1.0e-12f64
+            assert std.f64.abs(o.threshold - 0.025f64) < 1.0e-12f64
+        },
+        .Err(_) => assert false,
+    }
+    assert parse_diff_png_args(["diff-png", "a.png", "b.png", "--threshold-pct", "0"]) is .Ok(_)
+    assert parse_diff_png_args(["diff-png", "a.png", "b.png", "--threshold-pct", "100"]) is .Ok(_)
+    assert parse_diff_png_args(["diff-png", "a.png", "b.png", "--threshold-pct", "100.1"]) is .Err(_)
+    assert parse_diff_png_args(["diff-png", "a.png", "b.png", "--threshold-pct", "-1"]) is .Err(_)
+    assert parse_diff_png_args(["diff-png", "a.png", "b.png", "--threshold-pct", "inf"]) is .Err(_)
+    assert parse_diff_png_args(["diff-png", "a.png", "b.png", "--threshold-pct"]) is .Err(_)
+
+    // Combining --threshold and --threshold-pct is rejected.
+    assert parse_diff_png_args(["diff-png", "a.png", "b.png", "--threshold", "0.015", "--threshold-pct", "1.5"]) is .Err(_)
+
+    // --out-diff, --always-diff, and --json flags.
+    match parse_diff_png_args(["diff-png", "a.png", "b.png", "--out-diff", "d.png", "--always-diff", "--json"]) {
+        .Ok(o) => assert o.out_diff == "d.png" && o.always_diff && o.as_json,
+        .Err(_) => assert false,
+    }
+    assert parse_diff_png_args(["diff-png", "a.png", "b.png", "--out-diff"]) is .Err(_)
+    assert parse_diff_png_args(["diff-png", "a.png", "b.png", "--out-diff", ""]) is .Err(_)
+
+    // --info mode accepts either flag order and rejects compare-only flags or extra paths.
+    match parse_diff_png_args(["diff-png", "--info", "frame.png", "--json"]) {
+        .Ok(o) => assert o.info_mode && o.path_a == "frame.png" && o.as_json,
+        .Err(_) => assert false,
+    }
+    match parse_diff_png_args(["diff-png", "--json", "--info", "frame.png"]) {
+        .Ok(o) => assert o.info_mode && o.path_a == "frame.png" && o.as_json,
+        .Err(_) => assert false,
+    }
+    assert parse_diff_png_args(["diff-png", "--info"]) is .Err(_)
+    assert parse_diff_png_args(["diff-png", "--info", "--json"]) is .Err(_)
+    assert parse_diff_png_args(["diff-png", "--info", "a.png", "b.png"]) is .Err(_)
+    assert parse_diff_png_args(["diff-png", "--info", "a.png", "--threshold", "0.01"]) is .Err(_)
+    assert parse_diff_png_args(["diff-png", "--info", "a.png", "--out-diff", "d.png"]) is .Err(_)
+    assert parse_diff_png_args(["diff-png", "--info", "a.png", "--always-diff"]) is .Err(_)
+
+    // Help and invalid invocations.
+    match parse_diff_png_args(["diff-png", "--help"]) {
+        .Ok(o) => assert o.show_help,
+        .Err(_) => assert false,
+    }
+    assert parse_diff_png_args(["diff-png"]) is .Err(_)
+    assert parse_diff_png_args(["diff-png", "a.png"]) is .Err(_)
+    assert parse_diff_png_args(["diff-png", "a.png", "b.png", "--bogus"]) is .Err(_)
+
+    // Only write diff PNG when changed_pixels > 0 or --always-diff is passed.
+    assert !should_write_diff_png("", 10u64, false)
+    assert !should_write_diff_png("", 10u64, true)
+    assert !should_write_diff_png("d.png", 0u64, false)
+    assert should_write_diff_png("d.png", 0u64, true)
+    assert should_write_diff_png("d.png", 1u64, false)
+    assert should_write_diff_png("d.png", 1u64, true)
+}
+
+test "cli_diff_png_threshold_scale_and_info_inspection" {
+    // 2x2 RGBA8 (16 channels), 1 pixel R+10 -> MAE = 10 / 4080 = 0.00245098... (0.245098%).
+    // Passes the 1.5% default (previously failed under the buggy 0.015% threshold).
+    let base_px: Vec<u8> = Vec.filled<u8>(16u64, 100u8)
+    let mod_px: Vec<u8> = base_px.clone()
+    mod_px[0u64] = 110u8
+    let img_a: image.RgbaImage = image.RgbaImage { width: 2u32, height: 2u32, pixels: base_px }
+    let img_b: image.RgbaImage = image.RgbaImage { width: 2u32, height: 2u32, pixels: mod_px }
+    match compute_png_diff(img_a, img_b, false) {
+        .Some((d, _)) => {
+            assert d.changed_pixels == 1u64
+            assert d.mae_pct <= DEFAULT_DIFF_THRESHOLD_PCT
+            assert d.mae_pct > 0.2f64
+            assert d.mae_pct <= 0.25f64
+        },
+        .None => assert false,
+    }
+
+    // Valid 3x2 RGBA8 PNG reports metadata, exact byte count, SHA-256, and "ok" status.
+    let px: Vec<u8> = Vec.filled<u8>(24u64, 64u8)
+    let encoded: Vec<u8> = image.encode_png_rgba8(3u32, 2u32, px.view_of(), false)
+    let expected_sha: str = fmt_hex_bytes(std.crypto.sha256(encoded.view_of()))
+    match inspect_png_info(encoded.view_of()) {
+        .Ok(info) => {
+            assert info.width == 3u32 && info.height == 2u32
+            assert info.bit_depth == 8u8 && info.color_type == 6u8 && info.interlace == 0u8
+            assert info.bytes == encoded.len()
+            assert info.sha256 == expected_sha && info.sha256.len() == 64u64
+            assert info.status == "ok"
+            let js: str = format_png_info_json("frame.png", info)
+            assert js.contains("\"ok\":true")
+            assert js.contains("\"status\":\"ok\"")
+            assert js.contains("\"width\":3")
+            assert js.contains("\"height\":2")
+            assert js.contains("\"sha256\":\"${expected_sha}\"")
+            let jc: std.json.Cursor = std.json.Cursor.new(js)
+            let valid: bool = try {
+                let _r: [u8] = jc.raw()?
+                true
+            } catch {
+                std.json.Bad { .. } => false,
+            }
+            assert valid
+        },
+        .Err(_) => assert false,
+    }
+
+    // Corrupted IHDR CRC reports status "bad crc" with ok=false in JSON.
+    let bad_crc: Vec<u8> = encoded.clone()
+    bad_crc[29u64] = bad_crc[29u64] ^ 0xFFu8
+    match inspect_png_info(bad_crc.view_of()) {
+        .Ok(info) => {
+            assert info.status == "bad crc"
+            let js: str = format_png_info_json("bad.png", info)
+            assert js.contains("\"ok\":false") && js.contains("\"status\":\"bad crc\"")
+        },
+        .Err(_) => assert false,
+    }
+
+    // Corrupted trailing byte reports non-ok decode status.
+    let bad_body: Vec<u8> = encoded.clone()
+    let last_idx: u64 = bad_body.len() - 1u64
+    bad_body[last_idx] = bad_body[last_idx] ^ 0xFFu8
+    match inspect_png_info(bad_body.view_of()) {
+        .Ok(info) => assert info.status != "ok",
+        .Err(_) => assert false,
+    }
+
+    // Too-small, bad-signature, and zero-dimension inputs return .Err.
+    let tiny: Vec<u8> = Vec.filled<u8>(4u64, 0x89u8)
+    assert inspect_png_info(tiny.view_of()) is .Err(_)
+    let zeros: Vec<u8> = Vec.filled<u8>(33u64, 0u8)
+    assert inspect_png_info(zeros.view_of()) is .Err(_)
+    let zero_dim: Vec<u8> = encoded.clone()
+    zero_dim[16u64] = 0u8
+    zero_dim[17u64] = 0u8
+    zero_dim[18u64] = 0u8
+    zero_dim[19u64] = 0u8
+    assert inspect_png_info(zero_dim.view_of()) is .Err(_)
 }

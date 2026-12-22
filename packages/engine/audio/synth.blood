@@ -28,7 +28,8 @@ pub struct AudioClip {
 }
 
 /// Accumulates `src * gain` into `dst` starting at element `offset` without allocating.
-/// Samples past the end of `dst` are ignored, and non-finite inputs are skipped safely.
+/// Samples past the end of `dst` are ignored, non-finite inputs are skipped safely, and
+/// finite sums that exceed `f32` range saturate to finite bounds instead of zeroing.
 pub fn mix_into(mut dst: [f32], src: [f32], gain: f32, offset: u64) {
     if !std.f32.is_finite(gain) || gain == 0.0f32 {
         return
@@ -40,12 +41,13 @@ pub fn mix_into(mut dst: [f32], src: [f32], gain: f32, offset: u64) {
     }
     let avail: u64 = dst_len - offset
     let count: u64 = if src_len < avail { src_len } else { avail }
+    let gain64: f64 = gain.to_f64()
     for i in 0..count {
         let s: f32 = src[i]
         if std.f32.is_finite(s) {
-            let base: f32 = finite_or_zero(dst[offset + i])
-            let sum: f32 = base + s * gain
-            dst[offset + i] = finite_or_zero(sum)
+            let base64: f64 = finite_or_zero(dst[offset + i]).to_f64()
+            let sum: f64 = clamp_f64(base64 + s.to_f64() * gain64, -F32_MAX_F64, F32_MAX_F64)
+            dst[offset + i] = sum.to_f32()
         }
     }
 }
@@ -76,7 +78,7 @@ priv fn snap_loop_hz(hz: f32, sr_f: f32, n: u64) -> f32 {
     let dur: f64 = n.to_f64() / sr_f.to_f64()
     let raw_cycles: f64 = hz.to_f64() * dur
     let cycles: f64 = std.f64.round(raw_cycles)
-    let c: f64 = if cycles < 1.0f64 { 1.0f64 } else { cycles }
+    let c: f64 = if !std.f64.is_finite(cycles) || !(cycles >= 1.0f64) { 1.0f64 } else { cycles }
     (c / dur).to_f32()
 }
 
@@ -496,7 +498,9 @@ pub fn laser_zap_sample(
     mut phase: f32,
     mut rng: u64
 ) -> f32 {
+    let p0: f32 = wrap_phase01(phase)
     if !(sample_rate > 0.0f32) || !std.f32.is_finite(sample_rate) {
+        phase = p0
         return 0.0f32
     }
     let u: f32 = clamp01(u01)
@@ -504,7 +508,8 @@ pub fn laser_zap_sample(
     let hi: f32 = if start_hz > lo && std.f32.is_finite(start_hz) { start_hz } else { lo + 1800.0f32 }
     let sweep: f32 = std.f32.exp(-u * 4.8f32)
     let freq: f32 = lo + (hi - lo) * sweep
-    phase = wrap_phase01(phase + freq / sample_rate)
+    let step: f32 = finite_or_zero(freq / sample_rate)
+    phase = wrap_phase01(p0 + step)
     let body: f32 = osc_sample(OscKind.Sine, phase, mut rng) * 0.62f32
         + osc_sample(OscKind.Triangle, wrap_phase01(phase * 1.5f32), mut rng) * 0.24f32
         + osc_sample(OscKind.Saw, phase, mut rng) * (0.18f32 * sweep)

@@ -1,0 +1,582 @@
+namespace cli
+
+// Subcommand:
+//   marrow launch-plan --version <1.21.1|26.1.2> --game-dir <dir> [--prism-root <dir>] [--audio null|wave] [--out-wav <path>] [--write-options] [--json]
+
+/// Target Java feature release for Marrow standalone launches (Java 25 LTS).
+pub const LAUNCH_PLAN_JAVA_MAJOR: u32 = 25u32
+
+/// Default silent OpenAL Soft audio routing mode (`ALSOFT_DRIVERS=null`).
+pub const LAUNCH_PLAN_AUDIO_NULL: str = "null"
+
+/// Silent offline WAV capture OpenAL Soft audio routing mode (`ALSOFT_DRIVERS=wave`).
+pub const LAUNCH_PLAN_AUDIO_WAVE: str = "wave"
+
+/// Parsed CLI options for `marrow launch-plan`.
+pub struct LaunchPlanOptions {
+    /// Target vanilla Minecraft version (`"1.21.1"` or `"26.1.2"`).
+    pub version: str
+    /// Target isolated Minecraft game directory (receives `options.txt` with `--write-options`).
+    pub game_dir: str
+    /// Explicit PrismLauncher data root override (empty when omitted).
+    pub prism_root: str
+    /// OpenAL Soft audio routing mode (`"null"` or `"wave"`).
+    pub audio_mode: str
+    /// Destination WAV file path when `audio_mode` is `"wave"` (empty otherwise).
+    pub out_wav: str
+    /// Write deterministic silent `options.txt` into `game_dir`.
+    pub write_options: bool
+    /// Emit compact deterministic RFC 8259 JSON output.
+    pub as_json: bool
+    /// True when `-h` or `--help` was requested.
+    pub show_help: bool
+}
+
+/// Resolved launch plan reported by `marrow launch-plan`.
+pub struct LaunchPlanReport {
+    /// True when the launch plan resolved cleanly.
+    pub ok: bool
+    /// Target vanilla Minecraft version (`"1.21.1"` or `"26.1.2"`).
+    pub version: str
+    /// Resolved PrismLauncher data root directory (empty when unset).
+    pub prism_root: str
+    /// Path to `meta/net.minecraft/<version>.json` under `prism_root` (empty when unset).
+    pub meta_path: str
+    /// Resolved LWJGL 3 version after applying Java 25 substitution rules.
+    pub lwjgl_version: str
+    /// Path to `meta/org.lwjgl3/<lwjgl_version>.json` under `prism_root` (empty when unset).
+    pub lwjgl_meta_path: str
+    /// Ordered, deduplicated candidate Java 25 executable paths.
+    pub java_candidates: Vec<str>
+    /// Selected OpenAL Soft audio mode (`"null"` or `"wave"`).
+    pub audio_mode: str
+    /// Environment variable overrides for silent or WAV-captured audio.
+    pub env: Vec<launcher.EnvVar>
+    /// True when `<game-dir>/options.txt` was written during this invocation.
+    pub options_written: bool
+    /// Target isolated Minecraft game directory.
+    pub game_dir: str
+}
+
+priv fn lp_is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn lp_is_sep(b: u8) -> bool {
+    b == '/' || b == '\\'
+}
+
+priv fn lp_host_os() -> launcher.OsKind {
+    let os: u8 = std.os.target_os()
+    if os == 2u8 {
+        .Windows
+    } else if os == 1u8 {
+        .Macos
+    } else {
+        .Linux
+    }
+}
+
+priv fn lp_join_os(base: str, rel_slash: str, os: launcher.OsKind) -> str {
+    let sep: u8 = if os is .Windows { '\\' } else { '/' }
+    let bn: u64 = base.len()
+    while bn > 0u64 && lp_is_sep(base.byte(bn - 1u64)) {
+        bn -= 1u64
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bn + 1u64 + rel_slash.len())
+    let raw_base: [u8] = base
+    if bn > 0u64 {
+        out.push_bytes(raw_base[0u64..bn])
+        out.push_byte(sep)
+    }
+    let i: u64 = 0u64
+    while i < rel_slash.len() {
+        let c: u8 = rel_slash.byte(i)
+        if c == '/' || c == '\\' {
+            out.push_byte(sep)
+        } else {
+            out.push_byte(c)
+        }
+        i += 1u64
+    }
+    bytes_to_str_lossy(out)
+}
+
+priv fn format_launcher_err(err: launcher.LauncherError) -> str {
+    match err {
+        .InvalidJson => "invalid JSON",
+        .InvalidType => "unexpected JSON value type",
+        .MissingField => "missing required metadata field",
+        .InvalidCoordinate => "invalid Maven coordinate or artifact path",
+        .InvalidPath => "invalid filesystem path",
+        .InvalidPng => "invalid PNG data",
+        .DimensionMismatch => "image dimensions do not match",
+    }
+}
+
+/// Returns `true` when `path` is safe to use as a launch directory or file path.
+///
+/// Rejects empty or blank strings, leading `'-'` (option injection), ASCII control
+/// bytes (`< 0x20` or `0x7F`), Win32 device namespace prefixes (`\\.\`, `\\?\`),
+/// non-drive colons (such as NTFS alternate data streams or drive-relative `C:foo`),
+/// `..` traversal segments, and bare filesystem roots (`/` or `C:\`).
+pub fn is_safe_launch_path(path: str) -> bool {
+    let n: u64 = path.len()
+    if n == 0u64 {
+        return false
+    }
+    let first: u8 = path.byte(0u64)
+    if first == '-' {
+        return false
+    }
+    if n >= 3u64 && lp_is_sep(first) && lp_is_sep(path.byte(1u64)) {
+        let third: u8 = path.byte(2u64)
+        if (third == '.' || third == '?') && (n == 3u64 || lp_is_sep(path.byte(3u64))) {
+            return false
+        }
+    }
+
+    let has_drive: bool = false
+    let has_non_space: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = path.byte(i)
+        if c < 0x20u8 || c == 0x7Fu8 {
+            return false
+        }
+        if c != ' ' {
+            has_non_space = true
+        }
+        if c == ':' {
+            if i == 1u64 && lp_is_ascii_alpha(first) && n >= 3u64 && lp_is_sep(path.byte(2u64)) {
+                has_drive = true
+            } else {
+                return false
+            }
+        }
+        i += 1u64
+    }
+    if !has_non_space {
+        return false
+    }
+
+    let seg_start: u64 = if has_drive { 3u64 } else { 0u64 }
+    let has_non_empty_seg: bool = false
+    let j: u64 = seg_start
+    while j <= n {
+        let at_sep: bool = j == n || lp_is_sep(path.byte(j))
+        if at_sep {
+            let seg_len: u64 = j - seg_start
+            if seg_len > 0u64 {
+                if seg_len == 2u64 && path.byte(seg_start) == '.' && path.byte(seg_start + 1u64) == '.' {
+                    return false
+                }
+                has_non_empty_seg = true
+            }
+            seg_start = j + 1u64
+        }
+        j += 1u64
+    }
+    has_non_empty_seg
+}
+
+/// Returns the default suggested LWJGL 3 version when `net.minecraft/<version>.json`
+/// is not cached locally.
+pub fn default_suggested_lwjgl(version: str) -> str {
+    if version == "1.21.1" {
+        "3.3.3"
+    } else {
+        launcher.LWJGL_JAVA25_VERSION
+    }
+}
+
+priv fn lp_audio_mode(audio_mode: str, out_wav: str) -> launcher.AudioMode {
+    if audio_mode == LAUNCH_PLAN_AUDIO_WAVE {
+        launcher.AudioMode.Wave(out_wav.clone())
+    } else {
+        launcher.AudioMode.Null
+    }
+}
+
+/// Parses and validates `marrow launch-plan` CLI arguments (`args[0]` is `"launch-plan"`).
+pub fn parse_launch_plan_args(args: Vec<str>) -> Result<LaunchPlanOptions, str> {
+    let version: str = ""
+    let game_dir: str = ""
+    let prism_root: str = ""
+    let has_prism_root: bool = false
+    let audio_mode: str = LAUNCH_PLAN_AUDIO_NULL
+    let out_wav: str = ""
+    let has_out_wav: bool = false
+    let write_options: bool = false
+    let as_json: bool = false
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "-h" || a == "--help" {
+            return .Ok(LaunchPlanOptions {
+                version: "",
+                game_dir: "",
+                prism_root: "",
+                audio_mode: LAUNCH_PLAN_AUDIO_NULL,
+                out_wav: "",
+                write_options: false,
+                as_json: false,
+                show_help: true,
+            })
+        } else if a == "--write-options" {
+            write_options = true
+        } else if a == "--json" {
+            as_json = true
+        } else if a == "--version" {
+            if i + 1u64 >= args.len() {
+                return .Err("missing value for --version (expected 1.21.1 or 26.1.2)")
+            }
+            i += 1u64
+            version = args[i].clone()
+        } else if a == "--game-dir" {
+            if i + 1u64 >= args.len() {
+                return .Err("missing value for --game-dir")
+            }
+            i += 1u64
+            game_dir = args[i].clone()
+        } else if a == "--prism-root" {
+            if i + 1u64 >= args.len() {
+                return .Err("missing value for --prism-root")
+            }
+            i += 1u64
+            prism_root = args[i].clone()
+            has_prism_root = true
+        } else if a == "--audio" {
+            if i + 1u64 >= args.len() {
+                return .Err("missing value for --audio (expected null or wave)")
+            }
+            i += 1u64
+            audio_mode = args[i].clone()
+        } else if a == "--out-wav" {
+            if i + 1u64 >= args.len() {
+                return .Err("missing value for --out-wav")
+            }
+            i += 1u64
+            out_wav = args[i].clone()
+            has_out_wav = true
+        } else {
+            return .Err("unknown option '${a}' (run `marrow launch-plan --help`)")
+        }
+        i += 1u64
+    }
+
+    if version.len() == 0u64 {
+        return .Err("missing required option --version <1.21.1|26.1.2>")
+    }
+    if version != "1.21.1" && version != "26.1.2" {
+        return .Err("unsupported --version '${version}' (expected 1.21.1 or 26.1.2)")
+    }
+    if game_dir.len() == 0u64 {
+        return .Err("missing required option --game-dir <dir>")
+    }
+    if !is_safe_launch_path(game_dir) {
+        return .Err("unsafe --game-dir '${game_dir}'")
+    }
+    if has_prism_root && !is_safe_launch_path(prism_root) {
+        return .Err("unsafe --prism-root '${prism_root}'")
+    }
+    if audio_mode != LAUNCH_PLAN_AUDIO_NULL && audio_mode != LAUNCH_PLAN_AUDIO_WAVE {
+        return .Err("invalid --audio '${audio_mode}' (expected null or wave)")
+    }
+    if audio_mode == LAUNCH_PLAN_AUDIO_WAVE {
+        if !has_out_wav || out_wav.len() == 0u64 {
+            return .Err("--audio wave requires --out-wav <path>")
+        }
+        if !is_safe_launch_path(out_wav) || !launcher.is_valid_wave_out_path(out_wav) {
+            return .Err("unsafe --out-wav '${out_wav}'")
+        }
+    } else if has_out_wav {
+        return .Err("--out-wav requires --audio wave")
+    }
+
+    .Ok(LaunchPlanOptions {
+        version: move version,
+        game_dir: move game_dir,
+        prism_root: move prism_root,
+        audio_mode: move audio_mode,
+        out_wav: move out_wav,
+        write_options: write_options,
+        as_json: as_json,
+        show_help: false,
+    })
+}
+
+/// Resolves a deterministic `LaunchPlanReport` for a specific `os`, environment, and
+/// optional `suggested_lwjgl` version without performing filesystem or environment I/O.
+pub fn resolve_launch_plan_for_os(
+    opts: LaunchPlanOptions,
+    os: launcher.OsKind,
+    prism_env: launcher.PrismEnv,
+    java_home: str,
+    suggested_lwjgl: str,
+    options_written: bool,
+) -> Result<LaunchPlanReport, str> {
+    let prism_root: str = if opts.prism_root.len() > 0u64 {
+        opts.prism_root.clone()
+    } else {
+        launcher.prism_default_root(os, prism_env)
+    }
+
+    let meta_rel: str = launcher.prism_meta_rel_path("net.minecraft", opts.version)
+    let meta_path: str = if prism_root.len() > 0u64 && meta_rel.len() > 0u64 {
+        lp_join_os(prism_root, meta_rel, os)
+    } else {
+        ""
+    }
+
+    let eff_suggested: str = if suggested_lwjgl.len() > 0u64 {
+        suggested_lwjgl.clone()
+    } else {
+        default_suggested_lwjgl(opts.version)
+    }
+    let lwjgl_version: str = launcher.resolve_lwjgl_version_for_java(
+        opts.version,
+        eff_suggested,
+        LAUNCH_PLAN_JAVA_MAJOR,
+    )
+    let lwjgl_rel: str = launcher.prism_meta_rel_path("org.lwjgl3", lwjgl_version)
+    let lwjgl_meta_path: str = if prism_root.len() > 0u64 && lwjgl_rel.len() > 0u64 {
+        lp_join_os(prism_root, lwjgl_rel, os)
+    } else {
+        ""
+    }
+
+    let java_candidates: Vec<str> = launcher.prism_java25_candidates(
+        os,
+        launcher.JavaDiscovery {
+            prism_root: prism_root.clone(),
+            java_home: java_home.clone(),
+            explicit_java: "",
+        },
+    )
+
+    let mode: launcher.AudioMode = lp_audio_mode(opts.audio_mode, opts.out_wav)
+    let env: Vec<launcher.EnvVar> = try {
+        launcher.audio_env_vars(mode)?
+    } catch {
+        e => return .Err("failed to configure audio environment: ${format_launcher_err(e)}"),
+    }
+
+    .Ok(LaunchPlanReport {
+        ok: true,
+        version: opts.version.clone(),
+        prism_root: move prism_root,
+        meta_path: move meta_path,
+        lwjgl_version: move lwjgl_version,
+        lwjgl_meta_path: move lwjgl_meta_path,
+        java_candidates: move java_candidates,
+        audio_mode: opts.audio_mode.clone(),
+        env: move env,
+        options_written: options_written,
+        game_dir: opts.game_dir.clone(),
+    })
+}
+
+/// Formats `report` as compact deterministic RFC 8259 JSON for `marrow launch-plan --json`.
+pub fn format_launch_plan_json(report: LaunchPlanReport) -> str {
+    let jb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(
+        384u64 + report.java_candidates.len() * 64u64 + report.env.len() * 48u64,
+    )
+    jb.push_str("{\"ok\":")
+    jb.push_str(if report.ok { "true" } else { "false" })
+    jb.push_str(",\"version\":")
+    json_push_str(mut jb, report.version)
+    jb.push_str(",\"prism_root\":")
+    json_push_str(mut jb, report.prism_root)
+    jb.push_str(",\"meta_path\":")
+    json_push_str(mut jb, report.meta_path)
+    jb.push_str(",\"lwjgl_version\":")
+    json_push_str(mut jb, report.lwjgl_version)
+    jb.push_str(",\"lwjgl_meta_path\":")
+    json_push_str(mut jb, report.lwjgl_meta_path)
+    jb.push_str(",\"java_candidates\":[")
+    let i: u64 = 0u64
+    while i < report.java_candidates.len() {
+        if i > 0u64 {
+            jb.push_byte(',')
+        }
+        json_push_str(mut jb, report.java_candidates[i])
+        i += 1u64
+    }
+    jb.push_str("],\"audio_mode\":")
+    json_push_str(mut jb, report.audio_mode)
+    jb.push_str(",\"env\":{")
+    let j: u64 = 0u64
+    while j < report.env.len() {
+        if j > 0u64 {
+            jb.push_byte(',')
+        }
+        json_push_str(mut jb, report.env[j].key)
+        jb.push_byte(':')
+        json_push_str(mut jb, report.env[j].value)
+        j += 1u64
+    }
+    jb.push_str("},\"options_written\":")
+    jb.push_str(if report.options_written { "true" } else { "false" })
+    jb.push_str(",\"game_dir\":")
+    json_push_str(mut jb, report.game_dir)
+    jb.push_byte('}')
+    bytes_to_str_lossy(jb)
+}
+
+/// Formats `report` as a concise human-readable multi-line summary.
+pub fn format_launch_plan_text(report: LaunchPlanReport) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    b.push_str("marrow launch-plan (")
+    b.push_str(report.version)
+    b.push_str(")\n  game_dir:        ")
+    b.push_str(report.game_dir)
+    b.push_str("\n  prism_root:      ")
+    b.push_str(if report.prism_root.len() > 0u64 { report.prism_root } else { "(unset)" })
+    b.push_str("\n  meta_path:       ")
+    b.push_str(if report.meta_path.len() > 0u64 { report.meta_path } else { "(none)" })
+    b.push_str("\n  lwjgl_version:   ")
+    b.push_str(report.lwjgl_version)
+    b.push_str("\n  lwjgl_meta_path: ")
+    b.push_str(if report.lwjgl_meta_path.len() > 0u64 { report.lwjgl_meta_path } else { "(none)" })
+    b.push_str("\n  audio_mode:      ")
+    b.push_str(report.audio_mode)
+    b.push_str("\n  env:             ")
+    let j: u64 = 0u64
+    while j < report.env.len() {
+        if j > 0u64 {
+            b.push_str(", ")
+        }
+        b.push_str(report.env[j].key)
+        b.push_byte('=')
+        b.push_str(report.env[j].value)
+        j += 1u64
+    }
+    b.push_str("\n  options_written: ")
+    b.push_str(if report.options_written { "true" } else { "false" })
+    b.push_str("\n  java_candidates: ")
+    b.push_u64(report.java_candidates.len())
+    b.push_byte('\n')
+    let i: u64 = 0u64
+    while i < report.java_candidates.len() {
+        b.push_str("    - ")
+        b.push_str(report.java_candidates[i])
+        b.push_byte('\n')
+        i += 1u64
+    }
+    bytes_to_str_lossy(b)
+}
+
+priv fn lp_print_usage() needs { std.sys.Stdio } {
+    out_line("usage: marrow launch-plan --version <1.21.1|26.1.2> --game-dir <dir> [options]")
+    out_line("  --version <1.21.1|26.1.2>  target vanilla Minecraft version (required)")
+    out_line("  --game-dir <dir>           target Minecraft game directory (required)")
+    out_line("  --prism-root <dir>         override default PrismLauncher data root")
+    out_line("  --audio <null|wave>        OpenAL Soft routing mode (default: null)")
+    out_line("  --out-wav <path>           destination .wav path (required with --audio wave)")
+    out_line("  --write-options            write silent <game-dir>/options.txt")
+    out_line("  --json                     emit compact deterministic JSON output")
+    out_line("  -h, --help                 show this help message")
+}
+
+priv fn cmd_launch_plan(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let opts: LaunchPlanOptions = match parse_launch_plan_args(args) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            err_line("error: ${error}")
+            return 2u8
+        },
+    }
+    if opts.show_help {
+        lp_print_usage()
+        return 0u8
+    }
+
+    let os: launcher.OsKind = lp_host_os()
+    let appdata: str = std.sys.Env.var("APPDATA") ?? ""
+    let home_raw: str = std.sys.Env.var("HOME") ?? ""
+    let home: str = if home_raw.len() > 0u64 {
+        move home_raw
+    } else {
+        std.sys.Env.var("USERPROFILE") ?? ""
+    }
+    let xdg_data_home: str = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+    let java_home: str = std.sys.Env.var("JAVA_HOME") ?? ""
+    let prism_env: launcher.PrismEnv = launcher.PrismEnv {
+        appdata: move appdata,
+        home: move home,
+        xdg_data_home: move xdg_data_home,
+    }
+
+    let probe_root: str = if opts.prism_root.len() > 0u64 {
+        opts.prism_root.clone()
+    } else {
+        launcher.prism_default_root(os, prism_env)
+    }
+    let meta_rel: str = launcher.prism_meta_rel_path("net.minecraft", opts.version)
+    let suggested_lwjgl: str = ""
+    if probe_root.len() > 0u64 && meta_rel.len() > 0u64 {
+        let probe_meta: str = lp_join_os(probe_root, meta_rel, os)
+        if fs_exists(probe_meta) {
+            let meta_json: str = match fs_read_text(probe_meta) {
+                .Some(txt) => move txt,
+                .None => {
+                    err_line("error: failed to read '${probe_meta}'")
+                    return 1u8
+                },
+            }
+            let parsed: launcher.LaunchPlan = try {
+                launcher.parse_minecraft_meta(meta_json, os, launcher.ArchKind.X64)?
+            } catch {
+                e => {
+                    err_line("error: invalid metadata in '${probe_meta}': ${format_launcher_err(e)}")
+                    return 1u8
+                },
+            }
+            suggested_lwjgl = move parsed.lwjgl_version
+        }
+    }
+
+    let report: LaunchPlanReport = match resolve_launch_plan_for_os(
+        opts,
+        os,
+        prism_env,
+        java_home,
+        suggested_lwjgl,
+        false,
+    ) {
+        .Ok { value } => move value,
+        .Err { error } => {
+            err_line("error: ${error}")
+            return 2u8
+        },
+    }
+
+    if opts.write_options {
+        if fs_exists(opts.game_dir) && !fs_is_dir(opts.game_dir) {
+            err_line("error: game directory path '${opts.game_dir}' is not a directory")
+            return 1u8
+        }
+        let opts_path: str = lp_join_os(opts.game_dir, "options.txt", os)
+        if fs_is_dir(opts_path) {
+            err_line("error: '${opts_path}' is a directory")
+            return 1u8
+        }
+        let mode_for_opts: launcher.AudioMode = lp_audio_mode(opts.audio_mode, opts.out_wav)
+        let opts_cfg: launcher.OptionsConfig = launcher.OptionsConfig.for_audio_mode(mode_for_opts)
+        let opts_txt: str = launcher.render_options_txt(opts_cfg)
+        if !fs_write_text(opts_path, opts_txt) {
+            err_line("error: failed to write '${opts_path}'")
+            return 1u8
+        }
+        report.options_written = true
+    }
+
+    if opts.as_json {
+        out_line(format_launch_plan_json(report))
+    } else {
+        out_str(format_launch_plan_text(report))
+    }
+    0u8
+}

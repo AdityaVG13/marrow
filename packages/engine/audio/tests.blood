@@ -1037,3 +1037,807 @@ test "zero heap allocations in laser zap sample and wav header helpers" {
     assert sum_a == sum_b
     assert sum_a != 0i64
 }
+
+// ---------------------------------------------------------------------------
+// Adversarial hardening regression tests and 256-case seeded fuzz tests
+// (seed 0x6D6172726F77u64)
+// ---------------------------------------------------------------------------
+
+priv fn t_clone_bytes(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for i in 0..src.len() {
+        out.push(src[i])
+    }
+    out
+}
+
+priv fn t_fuzz_f32(mut rng: u64) -> f32 {
+    let r: u64 = rng_next_u64(mut rng)
+    let mode: u64 = r & 15u64
+    if mode == 0u64 {
+        0.0f32 / 0.0f32
+    } else if mode == 1u64 {
+        1.0f32 / 0.0f32
+    } else if mode == 2u64 {
+        -1.0f32 / 0.0f32
+    } else if mode == 3u64 {
+        -0.0f32
+    } else if mode == 4u64 {
+        0.0f32
+    } else if mode == 5u64 {
+        std.f32.from_bits(0x7F7F_FFFFu32)
+    } else if mode == 6u64 {
+        std.f32.from_bits(0xFF7F_FFFFu32)
+    } else if mode == 7u64 {
+        std.f32.from_bits(0x0000_0001u32)
+    } else if mode == 8u64 {
+        std.f32.from_bits(0x8000_0001u32)
+    } else if mode == 9u64 {
+        1.0f32
+    } else if mode == 10u64 {
+        -1.0f32
+    } else {
+        std.f32.from_bits((r >> 16u64).to_u32())
+    }
+}
+
+priv fn t_fuzz_ascii_str(mut rng: u64, max_len: u64) -> str {
+    let n: u64 = rng_next_u64(mut rng) % (max_len + 1u64)
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let alphabet: [u8] = b"ab09_-. /\\:\"'{}[],\n\r\t\x00\x01\x1f\x7f%C"
+    for _ in 0..n {
+        let pick: u64 = rng_next_u64(mut rng)
+        if (pick & 7u64) == 0u64 {
+            b.push_byte((pick >> 8u64).to_u8() & 0x7Fu8)
+        } else {
+            b.push_byte(alphabet[(pick >> 8u64) % alphabet.len()])
+        }
+    }
+    b.to_str() ?? ""
+}
+
+priv fn t_is_safe_emitted_asset_path(p: str) -> bool {
+    let raw: [u8] = p
+    if raw.len() < 12u64 {
+        return false
+    }
+    let prefix: [u8] = b"assets/"
+    for i in 0..7u64 {
+        if raw[i] != prefix[i] {
+            return false
+        }
+    }
+    let seg_start: u64 = 0u64
+    for i in 0..raw.len() {
+        let c: u8 = raw[i]
+        if c < 0x20u8 || c >= 0x7Fu8 || c == '\\' || c == ':' || c == '%' || c == ' ' {
+            return false
+        }
+        if c == '/' {
+            let slen: u64 = i - seg_start
+            if slen == 0u64 {
+                return false
+            }
+            if raw[i - 1u64] == '.' {
+                return false
+            }
+            seg_start = i + 1u64
+        }
+    }
+    if seg_start >= raw.len() || raw[raw.len() - 1u64] == '.' {
+        return false
+    }
+    true
+}
+
+test "wav rejects corrupt chunk sizes missing odd pad and bad fmt extensions" {
+    let good_fmt: Vec<u8> = t_make_fmt(1u16, 1u16, 22050u32, 44100u32, 2u16, 16u16)
+
+    // RIFF size extremes: 0..=4 and 0xFFFF_FFF8 / 0xFFFF_FFFF.
+    let base: Vec<u8> = encode_wav_pcm16_i16(22050u32, 1u16, [0i16, -32768i16, 32767i16])
+    for rs in 0..5u32 {
+        let mut_w: Vec<u8> = t_clone_bytes(base.view_of())
+        let ms: [u8] = mut_w.view_of_mut()
+        std.bytes.store_u32_le_slice(mut ms, 4u64, rs)
+        assert t_decode_err(mut_w.view_of()) is .Some(AudioError.BadChunk)
+    }
+    let big_rs: [u32; 3] = [0xFFFF_FFF8u32, 0xFFFF_FFFEu32, 0xFFFF_FFFFu32]
+    for i in 0..3u64 {
+        let mut_w: Vec<u8> = t_clone_bytes(base.view_of())
+        let ms: [u8] = mut_w.view_of_mut()
+        std.bytes.store_u32_le_slice(mut ms, 4u64, big_rs[i])
+        assert t_decode_err(mut_w.view_of()) is .Some(AudioError.Truncated)
+    }
+
+    // Subchunk size 0xFFFF_FFFF and 0xFFFF_FFFE (must not wrap u32 or loop forever).
+    let bad_cs: [u32; 2] = [0xFFFF_FFFEu32, 0xFFFF_FFFFu32]
+    for i in 0..2u64 {
+        let mut_w: Vec<u8> = t_clone_bytes(base.view_of())
+        let ms: [u8] = mut_w.view_of_mut()
+        std.bytes.store_u32_le_slice(mut ms, 16u64, bad_cs[i])
+        assert t_decode_err(mut_w.view_of()) is .Some(AudioError.BadChunk)
+
+        let mut_d: Vec<u8> = t_clone_bytes(base.view_of())
+        let md: [u8] = mut_d.view_of_mut()
+        std.bytes.store_u32_le_slice(mut md, 40u64, bad_cs[i])
+        assert t_decode_err(mut_d.view_of()) is .Some(AudioError.BadChunk)
+    }
+
+    // Missing pad byte on trailing odd-sized JUNK chunk must fail with BadChunk.
+    let no_pad: std.bytes.Bytes = std.bytes.Bytes.new()
+    t_push_chunk(mut no_pad, b"fmt ", good_fmt.view_of())
+    t_push_chunk(mut no_pad, b"data", [0u8, 0u8])
+    no_pad.push_bytes(b"JUNK")
+    no_pad.push_u32_le(3u32)
+    no_pad.push_bytes([1u8, 2u8, 3u8])
+    assert t_decode_err(t_wrap_riff(no_pad.view_of()).view_of()) is .Some(AudioError.BadChunk)
+
+    // Trailing odd-sized JUNK chunk WITH pad byte succeeds.
+    no_pad.push_byte(0u8)
+    let dec_pad: AudioClip = decode_wav_pcm16(t_wrap_riff(no_pad.view_of()).view_of())?
+    assert dec_pad.samples.len() == 1u64
+
+    // Zero-length unknown chunk succeeds without stalling.
+    let zjunk: std.bytes.Bytes = std.bytes.Bytes.new()
+    t_push_chunk(mut zjunk, b"JUNK", [])
+    t_push_chunk(mut zjunk, b"fmt ", good_fmt.view_of())
+    t_push_chunk(mut zjunk, b"data", [0u8, 0x80u8])
+    let dec_z: AudioClip = decode_wav_pcm16(t_wrap_riff(zjunk.view_of()).view_of())?
+    assert dec_z.samples.len() == 1u64 && dec_z.samples[0] == -1.0f32
+
+    // Trailing 1..=7 leftover bytes inside RIFF payload fail with BadChunk.
+    for extra in 1..8u64 {
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        t_push_chunk(mut b, b"fmt ", good_fmt.view_of())
+        t_push_chunk(mut b, b"data", [])
+        for _ in 0..extra {
+            b.push_byte(0u8)
+        }
+        assert t_decode_err(t_wrap_riff(b.view_of()).view_of()) is .Some(AudioError.BadChunk)
+    }
+
+    // fmt chunk extension handling: 17 bytes rejected, 18 with cbSize=0 accepted,
+    // 18 with cbSize=1 rejected, 18 with non-PCM format rejected as UnsupportedFormat.
+    let fmt17: std.bytes.Bytes = std.bytes.Bytes.new()
+    fmt17.push_bytes(good_fmt.view_of())
+    fmt17.push_byte(0u8)
+    let b17: std.bytes.Bytes = std.bytes.Bytes.new()
+    t_push_chunk(mut b17, b"fmt ", fmt17.view_of())
+    t_push_chunk(mut b17, b"data", [])
+    assert t_decode_err(t_wrap_riff(b17.view_of()).view_of()) is .Some(AudioError.BadChunk)
+
+    let fmt18_ok: std.bytes.Bytes = std.bytes.Bytes.new()
+    fmt18_ok.push_bytes(good_fmt.view_of())
+    fmt18_ok.push_u16_le(0u16)
+    let b18_ok: std.bytes.Bytes = std.bytes.Bytes.new()
+    t_push_chunk(mut b18_ok, b"fmt ", fmt18_ok.view_of())
+    t_push_chunk(mut b18_ok, b"data", [0xFFu8, 0x7Fu8])
+    let dec18: AudioClip = decode_wav_pcm16(t_wrap_riff(b18_ok.view_of()).view_of())?
+    assert dec18.samples.len() == 1u64 && dec18.samples[0] == 1.0f32
+
+    let fmt18_bad: std.bytes.Bytes = std.bytes.Bytes.new()
+    fmt18_bad.push_bytes(good_fmt.view_of())
+    fmt18_bad.push_u16_le(1u16)
+    let b18_bad: std.bytes.Bytes = std.bytes.Bytes.new()
+    t_push_chunk(mut b18_bad, b"fmt ", fmt18_bad.view_of())
+    t_push_chunk(mut b18_bad, b"data", [])
+    assert t_decode_err(t_wrap_riff(b18_bad.view_of()).view_of()) is .Some(AudioError.BadChunk)
+
+    let fmt18_flt: std.bytes.Bytes = std.bytes.Bytes.new()
+    fmt18_flt.push_bytes(t_make_fmt(3u16, 1u16, 22050u32, 44100u32, 2u16, 16u16).view_of())
+    fmt18_flt.push_u16_le(22u16)
+    let b18_flt: std.bytes.Bytes = std.bytes.Bytes.new()
+    t_push_chunk(mut b18_flt, b"fmt ", fmt18_flt.view_of())
+    t_push_chunk(mut b18_flt, b"data", [])
+    assert t_decode_err(t_wrap_riff(b18_flt.view_of()).view_of()) is .Some(AudioError.UnsupportedFormat)
+
+    // Duplicate fmt and duplicate data fail with BadChunk.
+    let dup_fmt: std.bytes.Bytes = std.bytes.Bytes.new()
+    t_push_chunk(mut dup_fmt, b"fmt ", good_fmt.view_of())
+    t_push_chunk(mut dup_fmt, b"fmt ", good_fmt.view_of())
+    t_push_chunk(mut dup_fmt, b"data", [])
+    assert t_decode_err(t_wrap_riff(dup_fmt.view_of()).view_of()) is .Some(AudioError.BadChunk)
+
+    let dup_data: std.bytes.Bytes = std.bytes.Bytes.new()
+    t_push_chunk(mut dup_data, b"fmt ", good_fmt.view_of())
+    t_push_chunk(mut dup_data, b"data", [])
+    t_push_chunk(mut dup_data, b"data", [])
+    assert t_decode_err(t_wrap_riff(dup_data.view_of()).view_of()) is .Some(AudioError.BadChunk)
+
+    // More unsupported formats: fmt_tag 0/2/0xFFFE, bits 0/24/32, sr 0/7999/96001.
+    let more_bad: [Vec<u8>; 9] = [
+        t_make_fmt(0u16, 1u16, 22050u32, 44100u32, 2u16, 16u16),
+        t_make_fmt(2u16, 1u16, 22050u32, 44100u32, 2u16, 16u16),
+        t_make_fmt(0xFFFEu16, 1u16, 22050u32, 44100u32, 2u16, 16u16),
+        t_make_fmt(1u16, 1u16, 22050u32, 44100u32, 2u16, 0u16),
+        t_make_fmt(1u16, 1u16, 22050u32, 66150u32, 3u16, 24u16),
+        t_make_fmt(1u16, 1u16, 22050u32, 88200u32, 4u16, 32u16),
+        t_make_fmt(1u16, 1u16, 0u32, 0u32, 2u16, 16u16),
+        t_make_fmt(1u16, 1u16, 7999u32, 15998u32, 2u16, 16u16),
+        t_make_fmt(1u16, 1u16, 96001u32, 192002u32, 2u16, 16u16),
+    ]
+    for i in 0..9u64 {
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        t_push_chunk(mut b, b"fmt ", more_bad[i].view_of())
+        t_push_chunk(mut b, b"data", [])
+        assert t_decode_err(t_wrap_riff(b.view_of()).view_of()) is .Some(AudioError.UnsupportedFormat)
+    }
+
+    // Mismatched block_align and unaligned stereo data (6 bytes = 1.5 frames).
+    let bad_ba: std.bytes.Bytes = std.bytes.Bytes.new()
+    t_push_chunk(mut bad_ba, b"fmt ", t_make_fmt(1u16, 1u16, 22050u32, 44100u32, 4u16, 16u16).view_of())
+    t_push_chunk(mut bad_ba, b"data", [])
+    assert t_decode_err(t_wrap_riff(bad_ba.view_of()).view_of()) is .Some(AudioError.BadChunk)
+
+    let bad_st: std.bytes.Bytes = std.bytes.Bytes.new()
+    t_push_chunk(mut bad_st, b"fmt ", t_make_fmt(1u16, 2u16, 22050u32, 88200u32, 4u16, 16u16).view_of())
+    t_push_chunk(mut bad_st, b"data", [0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    assert t_decode_err(t_wrap_riff(bad_st.view_of()).view_of()) is .Some(AudioError.BadChunk)
+
+    // data before fmt is accepted when valid, and i16::MIN round-trips without overflow.
+    let reord: std.bytes.Bytes = std.bytes.Bytes.new()
+    t_push_chunk(mut reord, b"data", [0x00u8, 0x80u8, 0xFFu8, 0x7Fu8])
+    t_push_chunk(mut reord, b"fmt ", good_fmt.view_of())
+    let dec_r: AudioClip = decode_wav_pcm16(t_wrap_riff(reord.view_of()).view_of())?
+    assert dec_r.samples.len() == 2u64
+    assert dec_r.samples[0] == -1.0f32 && dec_r.samples[1] == 1.0f32
+    let rt: Vec<u8> = encode_wav_pcm16_i16(22050u32, 1u16, [-32768i16, -32768i16, 32767i16, 0i16])
+    let dec_min: AudioClip = decode_wav_pcm16(rt.view_of())?
+    assert f32_to_pcm16(dec_min.samples[0]) == -32768i16
+    assert f32_to_pcm16(dec_min.samples[1]) == -32768i16
+    assert f32_to_pcm16(dec_min.samples[2]) == 32767i16
+    assert f32_to_pcm16(dec_min.samples[3]) == 0i16
+}
+
+test "mixer normalize fade adsr and synth float overflow and nan hardening" {
+    let fmax: f32 = std.f32.from_bits(0x7F7F_FFFFu32)
+    let submin: f32 = std.f32.from_bits(0x0000_0001u32)
+    let nan32: f32 = 0.0f32 / 0.0f32
+    let inf32: f32 = 1.0f32 / 0.0f32
+    assert std.f32.is_finite(F32_MAX_F64.to_f32())
+    assert F32_MAX_F64.to_f32() == fmax
+
+    // clamp_f32 never traps on NaN bounds.
+    assert clamp_f32(0.5f32, 0.0f32, nan32) == 0.0f32
+    assert clamp_f32(0.5f32, nan32, 1.0f32) == 1.0f32
+    assert clamp_f32(0.5f32, nan32, nan32) == 0.0f32
+    assert clamp_f32(0.5f32, 2.0f32, 1.0f32) == 1.0f32
+
+    // mix_into saturates finite overflow instead of collapsing to 0.0, and avoids
+    // spurious intermediate f32 overflow when cancelling terms stay in range.
+    let dst: [f32; 4] = [3.0e38f32, -3.0e38f32, -3.0e38f32, nan32]
+    let src: [f32; 4] = [3.0e38f32, -3.0e38f32, 3.0e38f32, 0.5f32]
+    mix_into(mut dst, src, 2.0f32, 0u64)
+    assert dst[0] == fmax
+    assert dst[1] == -fmax
+    assert t_approx(dst[2], 3.0e38f32, 1.0e32f32)
+    assert dst[3] == 1.0f32
+    mix_into(mut dst, src, inf32, 0u64)
+    mix_into(mut dst, src, -inf32, 0u64)
+    mix_into(mut dst, src, nan32, 0u64)
+    mix_into(mut dst, src, 1.0f32, 0xFFFF_FFFF_FFFF_FFFFu64)
+    assert dst[0] == fmax
+
+    // normalize_peak with subnormal peak and target_peak == f32::MAX must not zero out.
+    let tiny: [f32; 3] = [submin, -submin, 0.0f32]
+    normalize_peak(mut tiny, fmax)
+    assert std.f32.is_finite(tiny[0]) && tiny[0] == fmax
+    assert std.f32.is_finite(tiny[1]) && tiny[1] == -fmax
+    assert tiny[2] == 0.0f32
+
+    // normalize_peak with all-i16::MIN normalized (-1.0) and non-finite targets.
+    let mins: [f32; 2] = [-1.0f32, -1.0f32]
+    normalize_peak(mut mins, 0.9f32)
+    assert t_approx(mins[0], -0.9f32, 1.0e-6f32) && mins[1] == mins[0]
+    normalize_peak(mut mins, inf32)
+    assert t_approx(mins[0], -1.0f32, 1.0e-6f32)
+    normalize_peak(mut mins, nan32)
+    assert mins[0] == 0.0f32 && mins[1] == 0.0f32
+    let neg_t: [f32; 2] = [0.5f32, -0.5f32]
+    normalize_peak(mut neg_t, -inf32)
+    assert neg_t[0] == 0.0f32 && neg_t[1] == 0.0f32
+
+    // fade_loop_seam on extreme finite samples stays finite without Inf/NaN.
+    let hi: [f32; 6] = [3.0e38f32, -3.0e38f32, 0.0f32, 0.0f32, 3.0e38f32, 3.0e38f32]
+    fade_loop_seam(mut hi, 0xFFFF_FFFF_FFFF_FFFFu64)
+    assert hi[0] == hi[5]
+    for i in 0..6u64 {
+        assert std.f32.is_finite(hi[i])
+    }
+
+    // adsr_gain honors +Inf stage durations even past 1e30 seconds.
+    let inf_hold: Adsr = Adsr { attack_s: 0.0f32, decay_s: 0.0f32, sustain: 0.7f32, release_s: 0.0f32 }
+    assert t_approx(adsr_gain(inf_hold, 2.0e30f32, inf32), 0.7f32, 1.0e-5f32)
+    let inf_atk: Adsr = Adsr { attack_s: inf32, decay_s: 0.0f32, sustain: 1.0f32, release_s: 0.0f32 }
+    assert adsr_gain(inf_atk, 2.0e30f32, inf32) == 0.0f32
+
+    // Caller-constructed Biquad with NaN/Inf coefficients and state stays finite.
+    let bad_bq: Biquad = Biquad { b0: nan32, b1: inf32, b2: 0.0f32, a1: -inf32, a2: nan32, z1: inf32, z2: nan32 }
+    assert Biquad.process(mut bad_bq, 1.0f32) == 0.0f32
+    assert bad_bq.z1 == 0.0f32 && bad_bq.z2 == 0.0f32
+
+    // laser_zap_sample with NaN/Inf phase, frequencies, and subnormal sample_rate.
+    let phase: f32 = nan32
+    let rng: u64 = 1u64
+    let s0: f32 = laser_zap_sample(nan32, nan32, inf32, -inf32, mut phase, mut rng)
+    assert s0 == 0.0f32 && phase == 0.0f32
+    phase = inf32
+    let s1: f32 = laser_zap_sample(0.5f32, submin, fmax, fmax, mut phase, mut rng)
+    assert std.f32.is_finite(s1) && s1 >= -1.0f32 && s1 <= 1.0f32
+    assert std.f32.is_finite(phase) && phase >= 0.0f32 && phase < 1.0f32
+
+    // Synth presets survive NaN/Inf/zero/max parameters.
+    t_check_clip(synth_ui_click(0u32), MIN_SAMPLE_RATE, false)
+    t_check_clip(synth_ui_click(0xFFFF_FFFFu32), MAX_SAMPLE_RATE, false)
+    t_check_clip(synth_machine_hum(0u32, nan32, nan32), MIN_SAMPLE_RATE, true)
+    t_check_clip(synth_machine_hum(8000u32, -inf32, inf32), MIN_SAMPLE_RATE, true)
+    t_check_clip(synth_machine_hum(8000u32, 0.05f32, -inf32), MIN_SAMPLE_RATE, true)
+    t_check_clip(synth_reactor_alarm(8000u32, nan32), MIN_SAMPLE_RATE, false)
+    t_check_clip(synth_sag_mill(8000u32, -5.0f32), MIN_SAMPLE_RATE, true)
+    t_check_clip(synth_alloy_smelter(8000u32, nan32), MIN_SAMPLE_RATE, true)
+    t_check_clip(synth_generator_loop(8000u32, -inf32), MIN_SAMPLE_RATE, true)
+}
+
+test "sounds_json escapes all control bytes and rejects path traversal" {
+    // Every control byte 0x00..=0x1F plus quote, backslash, and injection-shaped JSON text.
+    let all_ctrl: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    for c in 0..32u64 {
+        all_ctrl.push_byte(c.to_u8())
+    }
+    all_ctrl.push_str("\",\"injected\":{\"sounds\":[]},\"tail\\")
+    let payload: str = all_ctrl.to_str() ?? ""
+    let submin: f32 = std.f32.from_bits(0x0000_0001u32)
+
+    let evs: [SoundEventSpec; 1] = [
+        SoundEventSpec {
+            event_name: payload.clone()
+            sound_id: payload.clone()
+            volume: submin
+            pitch: 1.0f32
+            stream: false
+            subtitle_key: payload.clone()
+        },
+    ]
+    let out: str = build_sounds_json(evs)
+    let raw: [u8] = out
+    for i in 0..raw.len() {
+        assert raw[i] >= 0x20u8
+    }
+    let iter: std.json.Cursor = std.json.Cursor.new(out)
+    let keys_seen: u64 = 0u64
+    while iter.next_field()? is .Some(f) {
+        assert f.key_str()? == payload
+        assert f.value.field("subtitle")?.as_str()? == payload
+        let s0: std.json.Cursor = f.value.field("sounds")?.index(0u64)?
+        assert s0.field("name")?.as_str()? == payload
+        let v: f64 = s0.field("volume")?.as_f64()?
+        assert std.f64.is_finite(v) && v >= 0.0f64 && v <= 1.0f64
+        keys_seen += 1u64
+    }
+    assert keys_seen == 1u64
+
+    // Exercise JSON string escaping across SWAR/SIMD chunk length boundaries.
+    let lens: [u64; 14] = [1u64, 2u64, 3u64, 4u64, 5u64, 7u64, 8u64, 15u64, 16u64, 17u64, 32u64, 64u64, 128u64, 129u64]
+    for li in 0..14u64 {
+        let sz: u64 = lens[li]
+        let sb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(sz)
+        for j in 0..sz {
+            if j == sz - 1u64 {
+                sb.push_byte(if (li & 1u64) == 0u64 { '"' } else { '\\' })
+            } else if j == 0u64 && sz >= 4u64 {
+                sb.push_byte(0u8)
+            } else {
+                sb.push_byte('a')
+            }
+        }
+        let s: str = sb.to_str() ?? ""
+        let one: [SoundEventSpec; 1] = [
+            SoundEventSpec {
+                event_name: s.clone()
+                sound_id: s.clone()
+                volume: 0.5f32
+                pitch: 1.0f32
+                stream: false
+                subtitle_key: ""
+            },
+        ]
+        let jtxt: str = build_sounds_json(one)
+        let jraw: [u8] = jtxt
+        for j in 0..jraw.len() {
+            assert jraw[j] >= 0x20u8
+        }
+        let it: std.json.Cursor = std.json.Cursor.new(jtxt)
+        let seen: u64 = 0u64
+        while it.next_field()? is .Some(fld) {
+            assert fld.key_str()? == s
+            assert fld.value.field("sounds")?.index(0u64)?.field("name")?.as_str()? == s
+            seen += 1u64
+        }
+        assert seen == 1u64
+    }
+
+    // Unsafe namespace IDs return "" and produce an empty bundle.
+    let nul_ns_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    nul_ns_b.push_str("mod")
+    nul_ns_b.push_byte(0u8)
+    nul_ns_b.push_str("x")
+    let nul_ns: str = nul_ns_b.to_str() ?? ""
+    let bad_ns: [str; 12] = [
+        "", ".", "..", "...", "../x", "a/b", "a\\b", "a:b", "mod.", "MyMod", "C:", nul_ns,
+    ]
+    for i in 0..12u64 {
+        assert sounds_json_path(bad_ns[i]) == ""
+        let empty: Vec<SoundClipSpec> = Vec.new()
+        assert bundle_sound_pack(bad_ns[i], empty.view_of()).len() == 0u64
+    }
+
+    // Unsafe sound IDs return "".
+    let nul_id_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    nul_id_b.push_str("mod:a")
+    nul_id_b.push_byte(0u8)
+    nul_id_b.push_str("b")
+    let nul_id: str = nul_id_b.to_str() ?? ""
+    let bad_ids: [str; 24] = [
+        "", "/", "///", ".", "..", "mod:", "mod:/", "../x", "/../x",
+        "mod:../x", "mod:a/../b", "mod:a/..", "mod:./x", "mod:a/./b",
+        "mod:a//b", "mod:a/", "mod:a\\b", "mod:a\\..\\b", "mod:a:b",
+        "C:/x", "..:x", "a/b:x", "BAD:x", nul_id,
+    ]
+    for i in 0..24u64 {
+        assert sound_asset_path("mod", bad_ids[i]) == ""
+    }
+    assert sound_asset_path("mod", ".wav") == ""
+    assert sound_asset_path("mod", ".WAV") == ""
+    assert sound_asset_path("mod", "..wav") == ""
+    assert sound_asset_path("mod", "...wav") == ""
+    assert sound_asset_path("mod", "mod:sub/.wav") == ""
+    assert sound_asset_path("mod", "mod:foo..wav") == ""
+    assert sound_asset_path("mod", "mod:foo.") == ""
+    assert sound_asset_path("mod", "mod:%2e%2e/x") == ""
+
+    // bundle_sound_pack keeps only valid clips and preserves exact clip-to-WAV mapping.
+    let clips: Vec<SoundClipSpec> = Vec.new()
+    let bad_s: Vec<i16> = Vec.new()
+    bad_s.push(111i16)
+    clips.push(SoundClipSpec {
+        event: SoundEventSpec {
+            event_name: "ev.bad"
+            sound_id: "mod:../../outside"
+            volume: 1.0f32
+            pitch: 1.0f32
+            stream: false
+            subtitle_key: ""
+        }
+        sample_rate: DEFAULT_SAMPLE_RATE
+        channels: 1u16
+        samples: move bad_s
+    })
+    let ok_s: Vec<i16> = Vec.new()
+    ok_s.push(-32768i16)
+    ok_s.push(12345i16)
+    clips.push(SoundClipSpec {
+        event: SoundEventSpec {
+            event_name: "ev.ok"
+            sound_id: "mod:sub/ok"
+            volume: 0.8f32
+            pitch: 1.0f32
+            stream: false
+            subtitle_key: ""
+        }
+        sample_rate: DEFAULT_SAMPLE_RATE
+        channels: 1u16
+        samples: move ok_s
+    })
+    let bad2_s: Vec<i16> = Vec.new()
+    bad2_s.push(222i16)
+    clips.push(SoundClipSpec {
+        event: SoundEventSpec {
+            event_name: "ev.bad2"
+            sound_id: "mod:a\\..\\b"
+            volume: 1.0f32
+            pitch: 1.0f32
+            stream: false
+            subtitle_key: ""
+        }
+        sample_rate: DEFAULT_SAMPLE_RATE
+        channels: 1u16
+        samples: move bad2_s
+    })
+    let pack: Vec<SoundPackAsset> = bundle_sound_pack("mod", clips.view_of())
+    assert pack.len() == 2u64
+    assert pack[0].path == "assets/mod/sounds.json"
+    assert pack[1].path == "assets/mod/sounds/sub/ok.wav"
+    let cur: std.json.Cursor = std.json.Cursor.new(pack[0].data.view_of())
+    assert cur.get_field("ev.bad")? is .None
+    assert cur.get_field("ev.bad2")? is .None
+    assert cur.field("ev.ok")?.field("sounds")?.index(0u64)?.field("name")?.as_str()? == "mod:sub/ok"
+    let dec_ok: AudioClip = decode_wav_pcm16(pack[1].data.view_of())?
+    assert dec_ok.samples.len() == 2u64
+    assert f32_to_pcm16(dec_ok.samples[0]) == -32768i16
+    assert f32_to_pcm16(dec_ok.samples[1]) == 12345i16
+}
+
+test "seeded 256-case wav decode fuzz never traps and satisfies invariants" {
+    let rng: u64 = 0x6D6172726F77u64
+    let seed_wav: Vec<u8> = encode_wav_pcm16_i16(22050u32, 2u16, [-32768i16, 32767i16, 0i16, -1i16])
+    let valid_count: u64 = 0u64
+    for trial in 0..256u64 {
+        let mode: u64 = trial & 3u64
+        let buf: Vec<u8> = if mode == 0u64 {
+            let n: u64 = rng_next_u64(mut rng) % 160u64
+            let v: Vec<u8> = Vec.with_capacity(n)
+            for _ in 0..n {
+                v.push((rng_next_u64(mut rng) & 0xFFu64).to_u8())
+            }
+            move v
+        } else if mode == 1u64 {
+            let v: Vec<u8> = t_clone_bytes(seed_wav.view_of())
+            let flips: u64 = 1u64 + (rng_next_u64(mut rng) % 6u64)
+            for _ in 0..flips {
+                let idx: u64 = rng_next_u64(mut rng) % v.len()
+                v[idx] = v[idx] ^ (rng_next_u64(mut rng) & 0xFFu64).to_u8()
+            }
+            move v
+        } else if mode == 2u64 {
+            let v: Vec<u8> = t_clone_bytes(seed_wav.view_of())
+            let vs: [u8] = v.view_of_mut()
+            let pick: u64 = rng_next_u64(mut rng) % 3u64
+            let off: u64 = if pick == 0u64 { 4u64 } else if pick == 1u64 { 16u64 } else { 40u64 }
+            let sz: u32 = if (rng_next_u64(mut rng) & 1u64) == 0u64 {
+                0xFFFF_FFFFu32
+            } else {
+                (rng_next_u64(mut rng) % 128u64).to_u32()
+            }
+            std.bytes.store_u32_le_slice(mut vs, off, sz)
+            move v
+        } else {
+            let body: std.bytes.Bytes = std.bytes.Bytes.new()
+            let jlen: u64 = rng_next_u64(mut rng) % 7u64
+            let jpay: Vec<u8> = Vec.with_capacity(jlen)
+            for _ in 0..jlen {
+                jpay.push((rng_next_u64(mut rng) & 0xFFu64).to_u8())
+            }
+            t_push_chunk(mut body, b"JUNK", jpay.view_of())
+            let ch: u16 = 1u16 + (rng_next_u64(mut rng) % 2u64).to_u16()
+            let sr: u32 = MIN_SAMPLE_RATE + (rng_next_u64(mut rng) % 40000u64).to_u32()
+            let ba: u16 = ch * 2u16
+            let br: u32 = sr * ba.to_u32()
+            t_push_chunk(mut body, b"fmt ", t_make_fmt(1u16, ch, sr, br, ba, 16u16).view_of())
+            let frames: u64 = rng_next_u64(mut rng) % 8u64
+            let dlen: u64 = frames * ba.to_u64()
+            let dp: Vec<u8> = Vec.with_capacity(dlen)
+            for _ in 0..dlen {
+                dp.push((rng_next_u64(mut rng) & 0xFFu64).to_u8())
+            }
+            t_push_chunk(mut body, b"data", dp.view_of())
+            t_wrap_riff(body.view_of())
+        }
+        let ok: bool = try {
+            let clip: AudioClip = decode_wav_pcm16(buf.view_of())?
+            assert clip.channels >= 1u16 && clip.channels <= 2u16
+            assert clip.sample_rate >= MIN_SAMPLE_RATE && clip.sample_rate <= MAX_SAMPLE_RATE
+            assert (clip.samples.len() % clip.channels.to_u64()) == 0u64
+            for i in 0..clip.samples.len() {
+                let s: f32 = clip.samples[i]
+                assert std.f32.is_finite(s) && s >= -1.0f32 && s <= 1.0f32
+            }
+            true
+        } catch {
+            AudioError.Truncated => false,
+            AudioError.BadMagic => false,
+            AudioError.UnsupportedFormat => false,
+            AudioError.BadChunk => false,
+        }
+        if ok {
+            valid_count += 1u64
+        }
+    }
+    assert valid_count >= 64u64
+}
+
+test "seeded 256-case dsp mixer and synth fuzz stays finite and bounded" {
+    let rng: u64 = 0x6D6172726F77u64
+    let kinds: [OscKind; 5] = [OscKind.Sine, OscKind.Square, OscKind.Saw, OscKind.Triangle, OscKind.Noise]
+    for trial in 0..256u64 {
+        let a: f32 = t_fuzz_f32(mut rng)
+        let b: f32 = t_fuzz_f32(mut rng)
+        let c: f32 = t_fuzz_f32(mut rng)
+        let d: f32 = t_fuzz_f32(mut rng)
+
+        let k: OscKind = kinds[trial % 5u64]
+        let osc_rng: u64 = trial ^ 0x6D6172726F77u64
+        let ov: f32 = osc_sample(k, a, mut osc_rng)
+        assert std.f32.is_finite(ov) && ov >= -1.0f32 && ov <= 1.0f32
+
+        let env: Adsr = Adsr { attack_s: a, decay_s: b, sustain: c, release_s: d }
+        let gv: f32 = adsr_gain(env, t_fuzz_f32(mut rng), t_fuzz_f32(mut rng))
+        assert std.f32.is_finite(gv) && gv >= 0.0f32 && gv <= 1.0f32
+
+        let lp: Biquad = Biquad.lowpass(a, b, c)
+        let hp: Biquad = Biquad.highpass(a, b, c)
+        let bp: Biquad = Biquad.bandpass(a, b, c)
+        assert std.f32.is_finite(Biquad.process(mut lp, d))
+        assert std.f32.is_finite(Biquad.process(mut hp, d))
+        assert std.f32.is_finite(Biquad.process(mut bp, d))
+
+        let sc: f32 = soft_clip(a)
+        assert std.f32.is_finite(sc) && sc >= -1.0f32 && sc <= 1.0f32
+        let _q: i16 = f32_to_pcm16(a)
+
+        let phase: f32 = a
+        let zv: f32 = laser_zap_sample(b, c, d, t_fuzz_f32(mut rng), mut phase, mut osc_rng)
+        assert std.f32.is_finite(zv) && zv >= -1.0f32 && zv <= 1.0f32
+        assert std.f32.is_finite(phase) && phase >= 0.0f32 && phase < 1.0f32
+
+        let dst: [f32; 4] = [a, b, c, d]
+        let src: [f32; 4] = [t_fuzz_f32(mut rng), t_fuzz_f32(mut rng), t_fuzz_f32(mut rng), t_fuzz_f32(mut rng)]
+        mix_into(mut dst, src, t_fuzz_f32(mut rng), rng_next_u64(mut rng) % 8u64)
+        fade_loop_seam(mut dst, rng_next_u64(mut rng))
+        normalize_peak(mut dst, t_fuzz_f32(mut rng))
+        for i in 0..4u64 {
+            assert std.f32.is_finite(dst[i])
+        }
+    }
+}
+
+test "seeded 256-case sounds_json and bundle_sound_pack fuzz stays valid and safe" {
+    let rng: u64 = 0x6D6172726F77u64
+    for _ in 0..256u64 {
+        let ns: str = if (rng_next_u64(mut rng) & 3u64) == 0u64 {
+            "fuzzmod"
+        } else {
+            t_fuzz_ascii_str(mut rng, 16u64)
+        }
+        let jp: str = sounds_json_path(ns)
+        if jp.len() > 0u64 {
+            assert t_is_safe_emitted_asset_path(jp)
+        }
+
+        let count: u64 = rng_next_u64(mut rng) % 4u64
+        let clips_a: Vec<SoundClipSpec> = Vec.with_capacity(count)
+        let clips_b: Vec<SoundClipSpec> = Vec.with_capacity(count)
+        let evs_a: Vec<SoundEventSpec> = Vec.with_capacity(count)
+        let evs_b: Vec<SoundEventSpec> = Vec.with_capacity(count)
+        for j in 0..count {
+            let ev_name: str = t_fuzz_ascii_str(mut rng, 40u64)
+            let sid: str = if (rng_next_u64(mut rng) & 3u64) == 0u64 {
+                "fuzzmod:ok/clip_0"
+            } else {
+                t_fuzz_ascii_str(mut rng, 40u64)
+            }
+            let sub: str = t_fuzz_ascii_str(mut rng, 40u64)
+            let vol: f32 = t_fuzz_f32(mut rng)
+            let pitch: f32 = t_fuzz_f32(mut rng)
+            let stream: bool = (rng_next_u64(mut rng) & 1u64) == 1u64
+            let ap: str = sound_asset_path(ns, sid)
+            if ap.len() > 0u64 {
+                assert t_is_safe_emitted_asset_path(ap)
+            }
+            evs_a.push(SoundEventSpec {
+                event_name: ev_name.clone()
+                sound_id: sid.clone()
+                volume: vol
+                pitch: pitch
+                stream: stream
+                subtitle_key: sub.clone()
+            })
+            let pcm: Vec<i16> = Vec.new()
+            pcm.push(-32768i16)
+            pcm.push(j.to_i64().to_i16())
+            clips_a.push(SoundClipSpec {
+                event: SoundEventSpec {
+                    event_name: ev_name
+                    sound_id: sid
+                    volume: vol
+                    pitch: pitch
+                    stream: stream
+                    subtitle_key: sub
+                }
+                sample_rate: (rng_next_u64(mut rng) & 0xFFFF_FFFFu64).to_u32()
+                channels: (rng_next_u64(mut rng) & 0xFFFFu64).to_u16()
+                samples: move pcm
+            })
+        }
+        for k in 0..count {
+            let ri: u64 = count - 1u64 - k
+            evs_b.push(SoundEventSpec {
+                event_name: evs_a[ri].event_name.clone()
+                sound_id: evs_a[ri].sound_id.clone()
+                volume: evs_a[ri].volume
+                pitch: evs_a[ri].pitch
+                stream: evs_a[ri].stream
+                subtitle_key: evs_a[ri].subtitle_key.clone()
+            })
+            let pcm_b: Vec<i16> = Vec.new()
+            for si in 0..clips_a[ri].samples.len() {
+                pcm_b.push(clips_a[ri].samples[si])
+            }
+            clips_b.push(SoundClipSpec {
+                event: SoundEventSpec {
+                    event_name: clips_a[ri].event.event_name.clone()
+                    sound_id: clips_a[ri].event.sound_id.clone()
+                    volume: clips_a[ri].event.volume
+                    pitch: clips_a[ri].event.pitch
+                    stream: clips_a[ri].event.stream
+                    subtitle_key: clips_a[ri].event.subtitle_key.clone()
+                }
+                sample_rate: clips_a[ri].sample_rate
+                channels: clips_a[ri].channels
+                samples: move pcm_b
+            })
+        }
+
+        let ja: str = build_sounds_json(evs_a.view_of())
+        let jb: str = build_sounds_json(evs_b.view_of())
+        assert ja == jb
+        let jbytes: [u8] = ja
+        for i in 0..jbytes.len() {
+            assert jbytes[i] >= 0x20u8
+        }
+        let iter: std.json.Cursor = std.json.Cursor.new(ja)
+        while iter.next_field()? is .Some(field) {
+            let _k: str = field.key_str()?
+            let _sub_opt: Option<std.json.Cursor> = field.value.get_field("subtitle")?
+            let sounds: std.json.Cursor = field.value.field("sounds")?
+            let s0: std.json.Cursor = sounds.index(0u64)?
+            let _nm: str = s0.field("name")?.as_str()?
+            let _vl: f64 = s0.field("volume")?.as_f64()?
+            let _pt: f64 = s0.field("pitch")?.as_f64()?
+            let _st: bool = s0.field("stream")?.as_bool()?
+        }
+
+        let pack_a: Vec<SoundPackAsset> = bundle_sound_pack(ns, clips_a.view_of())
+        let pack_b: Vec<SoundPackAsset> = bundle_sound_pack(ns, clips_b.view_of())
+        assert pack_a.len() == pack_b.len()
+        if jp.len() == 0u64 {
+            assert pack_a.len() == 0u64
+        } else {
+            assert pack_a.len() >= 1u64
+        }
+        for i in 0..pack_a.len() {
+            assert pack_a[i].path == pack_b[i].path
+            assert t_is_safe_emitted_asset_path(pack_a[i].path)
+            if i > 0u64 {
+                assert std.text.cmp(pack_a[i - 1u64].path, pack_a[i].path) is Ordering.Less
+            }
+            if pack_a[i].path == jp {
+                let _pcur: std.json.Cursor = std.json.Cursor.new(pack_a[i].data.view_of())
+                assert _pcur.kind()? == std.json.Kind.Object
+            } else {
+                let _wav: AudioClip = decode_wav_pcm16(pack_a[i].data.view_of())?
+            }
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_hardened_audio_paths() -> i64 {
+    let nan32: f32 = 0.0f32 / 0.0f32
+    let inf32: f32 = 1.0f32 / 0.0f32
+    let fmax: f32 = std.f32.from_bits(0x7F7F_FFFFu32)
+    let dst: [f32; 8] = [3.0e38f32, -3.0e38f32, nan32, inf32, 0.25f32, -0.5f32, 0.0f32, 3.0e38f32]
+    let src: [f32; 4] = [3.0e38f32, -3.0e38f32, nan32, 0.5f32]
+    mix_into(mut dst, src, 2.0f32, 0u64)
+    fade_loop_seam(mut dst, 4u64)
+    normalize_peak(mut dst, 0.9f32)
+    let env: Adsr = Adsr { attack_s: 0.01f32, decay_s: 0.02f32, sustain: 0.5f32, release_s: inf32 }
+    let g: f32 = adsr_gain(env, 2.0e30f32, inf32)
+    let phase: f32 = nan32
+    let rng: u64 = 0x6D6172726F77u64
+    let z: f32 = laser_zap_sample(0.5f32, 22050.0f32, fmax, inf32, mut phase, mut rng)
+    let hdr: [u8; 44] = [0u8; 44]
+    let ok_h: bool = write_wav_header(mut hdr, 22050u32, 2u16, 64u64)
+    let ok_ns: bool = is_safe_path_segment(b"enderio", false)
+    let bad_ns: bool = is_safe_path_segment(b"..", false)
+    let ok_rel: bool = is_safe_rel_sound_path(b"machine/sag_mill.wav")
+    let bad_rel: bool = is_safe_rel_sound_path(b"machine/../x")
+    let acc: i64 = f32_to_pcm16(dst[0]).to_i64() + f32_to_pcm16(g).to_i64() + f32_to_pcm16(z).to_i64()
+    if ok_h && ok_ns && !bad_ns && ok_rel && !bad_rel { acc } else { 0x7FFF_FFFFi64 }
+}
+
+test "zero heap allocations across hardened dsp mixer and path validators" {
+    let a: i64 = zero_alloc_hardened_audio_paths()
+    let b: i64 = zero_alloc_hardened_audio_paths()
+    assert a != 0x7FFF_FFFFi64
+    assert a == b
+}

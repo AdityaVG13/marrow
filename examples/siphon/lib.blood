@@ -859,14 +859,14 @@ pub fn on_hud(st: SiphonState) needs { marrow.Ui } {
     if !st.hud_open {
         return
     }
-    if !marrow.Ui.panel("siphon:card", "Siphon", marrow.rect(12.0f32, 12.0f32, 224.0f32, 108.0f32)) {
+    if !marrow.Ui.panel("siphon:card", "Siphon", marrow.rect(12.0f32, 12.0f32, 224.0f32, 124.0f32)) {
         return
     }
     let s: SiphonSyncMsg = st.last_sync
-    marrow.Ui.text("siphon:nodes", "nodes ${s.node_count}", 22.0f32, 40.0f32, 0xF2F2F2FFu32)
-    marrow.Ui.text("siphon:energy", "energy ${s.total_energy}", 22.0f32, 58.0f32, 0xF2F2F2FFu32)
-    marrow.Ui.text("siphon:throughput", "items/tick ${s.throughput}", 22.0f32, 76.0f32, 0xDC1F3AFFu32)
-    marrow.Ui.text("siphon:chunks", "chunks ${st.chunks_generated}", 22.0f32, 94.0f32, 0xB8B8C0FFu32)
+    marrow.Ui.text("siphon:nodes", "nodes ${s.node_count}", 24.0f32, 54.0f32, 0xF2F2F2FFu32)
+    marrow.Ui.text("siphon:energy", "energy ${s.total_energy}", 24.0f32, 72.0f32, 0xF2F2F2FFu32)
+    marrow.Ui.text("siphon:throughput", "items/tick ${s.throughput}", 24.0f32, 90.0f32, 0xDC1F3AFFu32)
+    marrow.Ui.text("siphon:chunks", "chunks ${st.chunks_generated}", 24.0f32, 108.0f32, 0xB8B8C0FFu32)
 }
 
 // ---------------------------------------------------------------------------
@@ -1292,4 +1292,199 @@ test "siphon_on_server_tick_zero_heap_allocs" {
     }
     assert st.tick == 40u64
     assert st.last_throughput > 0u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_graph_step(mut g: ResourceGraph, ticks: u32) -> u64 {
+    ResourceGraph.step(mut g, ticks)
+}
+
+priv fn is_whole_px(v: f32) -> bool {
+    std.f32.is_finite(v) && v == std.f32.floor(v)
+}
+
+test "siphon_manifest_parses_cleanly" {
+    let bytes: Vec<u8> = provide { std.sys.SystemFs } {
+        std.sys.Fs.read("examples/siphon/marrow.blood")?
+    }
+    let src: str = std.text.from_utf8_lossy(bytes.view_of())
+    let parsed: manifest.ModManifest = manifest.parse_manifest(src)?
+    assert parsed.kind == manifest.PkgKind.Mod
+    assert parsed.id == "siphon"
+    assert parsed.name == "Siphon"
+    assert parsed.version == "0.1.0"
+    assert parsed.side == manifest.Side.Both
+    assert parsed.mc.len() == 3u64
+    assert parsed.mc[0u64] == "1.7.10"
+    assert parsed.mc[1u64] == "1.21.1"
+    assert parsed.mc[2u64] == "26.1.2"
+    let expected_caps: u64 =
+        manifest.CAP_GEN | manifest.CAP_MACHINE | manifest.CAP_HUD | manifest.CAP_NET
+    assert parsed.caps_mask == expected_caps
+    assert !manifest.has_host_caps(parsed.caps_mask)
+    let expected_hooks: u64 = manifest.HOOK_SERVER_TICK
+        | manifest.HOOK_CLIENT_TICK
+        | manifest.HOOK_CHUNK_GEN
+        | manifest.HOOK_HUD_2D
+        | manifest.HOOK_NET_S2C
+    assert parsed.hooks_mask == expected_hooks
+    assert parsed.deps.len() == 0u64
+}
+
+test "siphon_hud_sharp_radius_and_integer_snap" {
+    let shared: std.sync.Shared<std.sync.Mutex<ui.UiContext>> =
+        std.sync.Shared.new_mutex<ui.UiContext>(ui.UiContext.new())
+    let st: SiphonState = SiphonState.new(0u32)
+    st.chunks_generated = 3u32
+    st.last_sync = SiphonSyncMsg {
+        tick: 40u64
+        node_count: 10000u32
+        total_energy: 9500u64
+        throughput: 320u32
+    }
+
+    let scales: [f32; 4] = [1.0f32, 1.25f32, 1.5f32, 2.0f32]
+    let checked_scales: u64 = 0u64
+    for si in 0u64..4u64 {
+        let gs: f32 = scales[si]
+
+        // Closed HUD emits zero instances and zero semantic nodes.
+        st.hud_open = false
+        std.sync.Shared.with_mutex<ui.UiContext, ()>(shared, |mut ctx: ui.UiContext| {
+            ui.begin_frame(mut ctx, 1280i32, 720i32, gs, 0.0f32, 0.0f32, false, false, 0.0f32)
+            ui.set_owner_mod(mut ctx, "siphon")
+        })
+        provide { ui.LiveUi(shared) } {
+            on_hud(st)
+        }
+        std.sync.Shared.with_mutex<ui.UiContext, ()>(shared, |mut ctx: ui.UiContext| {
+            ui.assemble_layers(mut ctx)
+            assert ctx.inst_count == 0u32
+            assert ctx.nodes.len() == 0u64
+        })
+
+        // Open HUD emits crisp radius_px == 0 integer-snapped geometry with no header overlap.
+        st.hud_open = true
+        std.sync.Shared.with_mutex<ui.UiContext, ()>(shared, |mut ctx: ui.UiContext| {
+            ui.begin_frame(mut ctx, 1280i32, 720i32, gs, 0.0f32, 0.0f32, false, false, 0.0f32)
+            ui.set_owner_mod(mut ctx, "siphon")
+        })
+        provide { ui.LiveUi(shared) } {
+            on_hud(st)
+        }
+        std.sync.Shared.with_mutex<ui.UiContext, ()>(shared, |mut ctx: ui.UiContext| {
+            ui.assemble_layers(mut ctx)
+            assert ctx.inst_count > 0u32
+            let raw: [u8] = ctx.inst_bytes.view_of()
+            assert raw.len() == ctx.inst_count.to_u64() * ui.UI_INSTANCE_BYTES
+            let i: u64 = 0u64
+            while i < ctx.inst_count.to_u64() {
+                let base: u64 = i * ui.UI_INSTANCE_BYTES
+                let x: f32 = std.f32.from_bits(std.bytes.load_u32_le(raw, base))
+                let y: f32 = std.f32.from_bits(std.bytes.load_u32_le(raw, base + 4u64))
+                let w: f32 = std.f32.from_bits(std.bytes.load_u32_le(raw, base + 8u64))
+                let h: f32 = std.f32.from_bits(std.bytes.load_u32_le(raw, base + 12u64))
+                assert is_whole_px(x) && is_whole_px(y) && is_whole_px(w) && is_whole_px(h)
+                assert raw[base + 28u64] == 0u8
+                i += 1u64
+            }
+
+            assert ctx.nodes.len() == 5u64
+            assert ctx.nodes[0u64].role == marrow.UiRole.Panel
+            assert ctx.nodes[0u64].label == "Siphon"
+            assert ctx.nodes[1u64].label == "nodes 10000"
+            assert ctx.nodes[2u64].label == "energy 9500"
+            assert ctx.nodes[3u64].label == "items/tick 320"
+            assert ctx.nodes[4u64].label == "chunks 3"
+
+            let s: f32 = ui.ui_scale(ctx)
+            let pb: marrow.Rect = ctx.nodes[0u64].bounds
+            assert is_whole_px(pb.x) && is_whole_px(pb.y) && is_whole_px(pb.w) && is_whole_px(pb.h)
+            let bevel: f32 = 4.0f32 * s
+            let header_h: f32 = if s >= 2.0f32 { 32.0f32 } else { 22.0f32 }
+            let prev_bottom: f32 = pb.y + header_h + 2.0f32 * s
+            for ni in 1u64..ctx.nodes.len() {
+                let nb: marrow.Rect = ctx.nodes[ni].bounds
+                assert is_whole_px(nb.x) && is_whole_px(nb.y) && is_whole_px(nb.w) && is_whole_px(nb.h)
+                assert nb.x >= pb.x + bevel
+                assert nb.x + nb.w <= pb.x + pb.w - bevel
+                assert nb.y >= prev_bottom
+                assert nb.y + nb.h <= pb.y + pb.h - bevel
+                prev_bottom = nb.y + nb.h
+            }
+        })
+        checked_scales += 1u64
+    }
+    assert checked_scales == 4u64
+    std.sync.Shared.release_mutex<ui.UiContext>(move shared)
+}
+
+test "siphon_resource_graph_empty_single_and_10k_parity" {
+    // Empty graph (compiled and uncompiled) steps cleanly with zero heap allocations.
+    let g_empty: ResourceGraph = ResourceGraph.new(0u64)
+    assert ResourceGraph.node_count(g_empty) == 0u32
+    assert ResourceGraph.edge_count(g_empty) == 0u32
+    assert zero_alloc_graph_step(mut g_empty, 0u32) == 0u64
+    assert zero_alloc_graph_step(mut g_empty, 16u32) == 0u64
+    assert ResourceGraph.total_energy(g_empty) == 0u64
+    assert ResourceGraph.total_items(g_empty) == 0u64
+
+    let g_zero: ResourceGraph = build_demo_graph(0u32)
+    assert zero_alloc_graph_step(mut g_zero, 16u32) == 0u64
+    assert ResourceGraph.total_energy(g_zero) == 0u64
+    assert ResourceGraph.total_items(g_zero) == 0u64
+
+    // Single-node demo source generates 8 energy and 8 items per tick up to 10000 cap, no transfers.
+    let g1: ResourceGraph = build_demo_graph(1u32)
+    assert ResourceGraph.node_count(g1) == 1u32
+    assert ResourceGraph.edge_count(g1) == 0u32
+    assert zero_alloc_graph_step(mut g1, 0u32) == 0u64
+    assert ResourceGraph.total_energy(g1) == 0u64 && ResourceGraph.total_items(g1) == 0u64
+    assert zero_alloc_graph_step(mut g1, 1u32) == 0u64
+    assert ResourceGraph.total_energy(g1) == 8u64 && ResourceGraph.total_items(g1) == 8u64
+    assert zero_alloc_graph_step(mut g1, 1249u32) == 0u64
+    assert ResourceGraph.total_energy(g1) == 10000u64 && ResourceGraph.total_items(g1) == 10000u64
+    assert zero_alloc_graph_step(mut g1, 10u32) == 0u64
+    assert ResourceGraph.total_energy(g1) == 10000u64 && ResourceGraph.total_items(g1) == 10000u64
+
+    // Single-node graph with uncompiled CSR and a self-loop edge ignores the self-loop safely.
+    let g_self: ResourceGraph = ResourceGraph.new(1u64)
+    let _id: u32 = ResourceGraph.add_node(mut g_self, 0i32, 64i32, 0i32, NodeProfile {
+        flags: NODE_GEN_ENERGY | NODE_GEN_RESOURCE | NODE_FWD_ENERGY
+        energy_cap: 100u32
+        slot_cap: 100u32
+        rate: 4u16
+        work_cost: 0u16
+        in_key: resource.key_empty()
+        out_key: raw_resource_key()
+    })
+    assert zero_alloc_graph_step(mut g_self, 2u32) == 0u64
+    assert ResourceGraph.total_energy(g_self) == 8u64 && ResourceGraph.total_items(g_self) == 8u64
+    let loop_edges: [graph.CsrEdge; 1] = [graph.CsrEdge {
+        src: 0u32
+        dst: 0u32
+        w: 16u32
+        flags: EDGE_FLOW_ENERGY | EDGE_FLOW_RESOURCE
+    }]
+    ResourceGraph.compile_edges(mut g_self, loop_edges)
+    assert zero_alloc_graph_step(mut g_self, 2u32) == 0u64
+    assert ResourceGraph.total_energy(g_self) == 16u64 && ResourceGraph.total_items(g_self) == 16u64
+
+    // Single-lane (4 nodes) x 2500 equals 10k-node parity under `@budget(max_heap_allocs: 0)`.
+    let lane: ResourceGraph = build_demo_graph(4u32)
+    let _lane_warm: u64 = zero_alloc_graph_step(mut lane, 200u32)
+    let lane_moved: u64 = zero_alloc_graph_step(mut lane, 1000u32)
+    let lane_energy: u64 = ResourceGraph.total_energy(lane)
+    let lane_items: u64 = ResourceGraph.total_items(lane)
+
+    let g10k: ResourceGraph = build_demo_graph(10000u32)
+    let _warm: u64 = zero_alloc_graph_step(mut g10k, 200u32)
+    let moved: u64 = zero_alloc_graph_step(mut g10k, 1000u32)
+    let energy: u64 = ResourceGraph.total_energy(g10k)
+    let items: u64 = ResourceGraph.total_items(g10k)
+    assert moved == lane_moved * 2500u64
+    assert energy == lane_energy * 2500u64
+    assert items == lane_items * 2500u64
+    assert moved == 62970000u64
+    assert (moved ^ energy ^ items) == 62670352u64
 }
