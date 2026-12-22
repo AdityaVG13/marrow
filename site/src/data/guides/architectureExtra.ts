@@ -714,7 +714,7 @@ marrow check --strict-wiring --json`,
           ["Vanilla recipes & fonts", "`2,805/2,805` vanilla `1.21.1` + `26.1.2` recipes compiled (`0` dropped); active `ascii.png`, `nonlatin_european.png`, and `default.json` fonts from `ResourceManager` / JAR"],
           ["Host bridge & wire ABI", "`37/37` registered `host-core` suites (`marrow-agent-core.jar`, `0` unregistered, including `VesselPerfBenchTest`, `CrossLangWireTest` `526/526`, `0` JDK 25 `sun.misc.Unsafe` warnings) across all 3 MC versions (legacy `host/agent*` retired)"],
           ["Live 3-version world entry", "All `3/3` vanilla versions (`1.7.10`, `1.21.1`, `26.1.2`) enter a real world live with `17` mods (`0` traps); `0` tag/model load errors on `1.21.1`/`26.1.2`; `1.7.10` missing textures cut from `666` to `26`; `175/176` JEI page-1 icons filled"],
-          ["Native runtime sizes", "Win x64 `marrow.dll` `3.63 MiB` (`3,804,672 B`), core total `5.24 MiB` (`5,493,755 B`); macOS ARM64 `libmarrow.dylib` `3.57 MiB` (`3,744,176 B`, `blood 0.0.13`, `cfb58fa`); `pack_clot` pending (`bundle_sizes.json`)"],
+          ["Native runtime sizes", "Win x64 `marrow.dll` `3.70 MiB` (`3,875,840 B`), `marrow-bridge-core.jar` `93,018 B`, `marrow-agent-core.jar` `1,994,483 B`, core total `5.69 MiB` (`5,963,341 B`; Fabric + API is `1.07x` and NeoForge is `2.61x` that size); macOS ARM64 `libmarrow.dylib` `3.59 MiB` (`3,760,704 B`, `blood 0.0.13`, `d006aaf`); `pack_clot` pending (`bundle_sizes.json`)"],
         ],
       },
       {

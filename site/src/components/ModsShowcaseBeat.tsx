@@ -90,7 +90,7 @@ export function ModsShowcaseBeat() {
             <span className="home-mods-desc">{mod.desc}</span>
             <span className="home-mods-meta">
               <span>{mod.license}</span>
-              <Link href={`/api?pkg=${mod.pkg}`} className="text-link">
+              <Link href={`/api/?pkg=${mod.pkg}`} className="text-link">
                 <span>API</span>
                 <IconArrowRight size={12} />
               </Link>

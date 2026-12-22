@@ -76,12 +76,12 @@ function getBaseIndex(): BaseSearchIndex {
       id: "go-docs",
       label: "Quickstart",
       group: "Docs",
-      hint: "/docs/quickstart",
+      hint: "/docs/quickstart/",
       keywords: quickstart ? `${quickstart.group} ${quickstart.slug} ${quickstart.short} ${quickstart.summary}` : "start docs",
-      action: { kind: "route", to: "/docs/quickstart" },
+      action: { kind: "route", to: "/docs/quickstart/" },
     }),
-    makeItem({ id: "go-api", label: "API reference", group: "Pages", hint: "/api", action: { kind: "route", to: "/api" } }),
-    makeItem({ id: "go-pg", label: "Playground", group: "Pages", hint: "/playground", action: { kind: "route", to: "/playground" } }),
+    makeItem({ id: "go-api", label: "API reference", group: "Pages", hint: "/api/", action: { kind: "route", to: "/api/" } }),
+    makeItem({ id: "go-pg", label: "Playground", group: "Pages", hint: "/playground/", action: { kind: "route", to: "/playground/" } }),
     makeItem({ id: "go-bench", label: "Benchmarks", group: "Home", hint: "#benchmarks", action: { kind: "route", to: "/#benchmarks" } }),
     makeItem({ id: "go-install", label: "Install", group: "Home", hint: "#install", action: { kind: "route", to: "/#install" } }),
     makeItem({ id: "act-video", label: "View showcase", group: "Actions", action: { kind: "play-demo" } }),
@@ -100,7 +100,7 @@ function getBaseIndex(): BaseSearchIndex {
         hint: d.group,
         altName: d.short,
         keywords: `${d.slug} ${d.short} ${d.summary}`,
-        action: { kind: "route", to: `/docs/${d.slug}` },
+        action: { kind: "route", to: `/docs/${d.slug}/` },
       })
     ),
   ];
@@ -113,7 +113,7 @@ function getBaseIndex(): BaseSearchIndex {
       hint: `T${p.tier} · ${p.itemCount}`,
       altName: p.path,
       keywords: `${p.path} ${p.summary} tier ${p.tier} t${p.tier} package api`,
-      action: { kind: "route", to: `/api?pkg=${encodeURIComponent(p.pkg)}` },
+      action: { kind: "route", to: `/api/?pkg=${encodeURIComponent(p.pkg)}` },
     })
   );
 
@@ -138,7 +138,7 @@ function symbolToItem(s: ApiSearchEntry): IndexedItem {
     label,
     group: "API",
     hint: s.kind,
-    action: { kind: "route", to: `/api#${s.id}` },
+    action: { kind: "route", to: `/api/#${s.id}` },
     labelLow: s.labelLow,
     nameLow: s.nameLow,
     metaLow: "",

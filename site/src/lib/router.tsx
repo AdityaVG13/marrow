@@ -12,19 +12,29 @@ const RouterCtx = createContext<RouterState>({
   navigate: () => {},
 });
 
-function normalizePath(raw: string): { path: string; hash: string } {
-  const [pPart, hPart] = raw.split("#");
-  let path = pPart || "/";
-  if (!path.startsWith("/")) path = "/" + path;
-  if (path.length > 1 && path.endsWith("/")) path = path.slice(0, -1);
-  return { path, hash: hPart ? "#" + hPart : "" };
+function normalizePath(raw: string): { path: string; hash: string; url: string } {
+  const splitIdx = raw.search(/[?#]/);
+  const rawPathname = splitIdx >= 0 ? raw.slice(0, splitIdx) : raw;
+  const suffix = splitIdx >= 0 ? raw.slice(splitIdx) : "";
+  const hashIdx = suffix.indexOf("#");
+  const query = hashIdx >= 0 ? suffix.slice(0, hashIdx) : suffix;
+  const hash = hashIdx >= 0 && hashIdx + 1 < suffix.length ? suffix.slice(hashIdx) : "";
+  let pathname = rawPathname || "/";
+  if (!pathname.startsWith("/")) pathname = "/" + pathname;
+  const publicPath = pathname;
+  if (pathname.length > 1 && pathname.endsWith("/")) pathname = pathname.slice(0, -1);
+  return { path: pathname + query, hash, url: publicPath + query + hash };
 }
 
 export function RouterProvider({ initialUrl, children }: { initialUrl?: string; children: ReactNode }) {
   const [loc, setLoc] = useState<{ path: string; hash: string }>(() => {
-    if (initialUrl) return normalizePath(initialUrl);
+    if (initialUrl) {
+      const { path, hash } = normalizePath(initialUrl);
+      return { path, hash };
+    }
     if (typeof window !== "undefined") {
-      return normalizePath(window.location.pathname + window.location.hash);
+      const { path, hash } = normalizePath(window.location.pathname + window.location.search + window.location.hash);
+      return { path, hash };
     }
     return { path: "/", hash: "" };
   });
@@ -42,11 +52,10 @@ export function RouterProvider({ initialUrl, children }: { initialUrl?: string; 
     (to: string, opts?: { replace?: boolean }) => {
       if (typeof window === "undefined") return;
       const next = normalizePath(to);
-      const url = next.path + next.hash;
       const samePath = next.path === loc.path;
-      if (opts?.replace) window.history.replaceState(null, "", url);
-      else window.history.pushState(null, "", url);
-      setLoc(next);
+      if (opts?.replace) window.history.replaceState(null, "", next.url);
+      else window.history.pushState(null, "", next.url);
+      setLoc({ path: next.path, hash: next.hash });
       if (next.hash) {
         scrollToHash(next.hash);
       } else if (!samePath) {
@@ -58,7 +67,8 @@ export function RouterProvider({ initialUrl, children }: { initialUrl?: string; 
 
   useEffect(() => {
     const onPop = () => {
-      setLoc(normalizePath(window.location.pathname + window.location.hash));
+      const { path, hash } = normalizePath(window.location.pathname + window.location.search + window.location.hash);
+      setLoc({ path, hash });
     };
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
