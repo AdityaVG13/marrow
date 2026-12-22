@@ -67,6 +67,20 @@ public final class Mc21PatchPlan {
         "net/minecraft/client/renderer/chunk/SectionRenderDispatcher$RenderSection$RebuildTask";
     public static final String MOJANG_SECTION_BUFFER_BUILDER_PACK =
         "net/minecraft/client/renderer/SectionBufferBuilderPack";
+    public static final String MOJANG_SECTION_COMPILER =
+        "net/minecraft/client/renderer/chunk/SectionCompiler";
+    public static final String MOJANG_SECTION_COMPILER_RESULTS =
+        "net/minecraft/client/renderer/chunk/SectionCompiler$Results";
+    public static final String MOJANG_BLOCK_RENDER_DISPATCHER =
+        "net/minecraft/client/renderer/block/BlockRenderDispatcher";
+    public static final String MOJANG_BUFFER_BUILDER =
+        VanillaChunkEntityAttrib21.MOJANG_BUFFER_BUILDER;
+    public static final String MOJANG_VERTEX_BUFFER =
+        VanillaChunkEntityAttrib21.MOJANG_VERTEX_BUFFER;
+    public static final String MOJANG_MESH_DATA =
+        "com/mojang/blaze3d/vertex/MeshData";
+    public static final String MOJANG_FLUID_STATE =
+        "net/minecraft/world/level/material/FluidState";
     public static final String MOJANG_CLIENT_LEVEL = "net/minecraft/client/multiplayer/ClientLevel";
     public static final String MOJANG_MINECRAFT_SERVER = "net/minecraft/server/MinecraftServer";
     public static final String MOJANG_SERVER_LEVEL = "net/minecraft/server/level/ServerLevel";
@@ -197,6 +211,32 @@ public final class Mc21PatchPlan {
             + "Ljava/util/List;)Lnet/minecraft/network/codec/StreamCodec;";
     private static final String DESC_HANDLE_CLIENTBOUND_CUSTOM_PAYLOAD =
         "(L" + MOJANG_CLIENTBOUND_CUSTOM_PAYLOAD_PACKET + ";)V";
+    static final String DESC_SECTION_COMPILE =
+        "(Lnet/minecraft/core/SectionPos;"
+            + "Lnet/minecraft/client/renderer/chunk/RenderSectionRegion;"
+            + "Lcom/mojang/blaze3d/vertex/VertexSorting;"
+            + "L" + MOJANG_SECTION_BUFFER_BUILDER_PACK + ";)"
+            + "L" + MOJANG_SECTION_COMPILER_RESULTS + ";";
+    static final String DESC_RENDER_LIQUID =
+        "(L" + MOJANG_BLOCK_POS + ";"
+            + "Lnet/minecraft/world/level/BlockAndTintGetter;"
+            + "Lcom/mojang/blaze3d/vertex/VertexConsumer;"
+            + "Lnet/minecraft/world/level/block/state/BlockState;"
+            + "L" + MOJANG_FLUID_STATE + ";)V";
+    static final String DESC_RENDER_BATCHED =
+        "(Lnet/minecraft/world/level/block/state/BlockState;"
+            + "L" + MOJANG_BLOCK_POS + ";"
+            + "Lnet/minecraft/world/level/BlockAndTintGetter;"
+            + "L" + MOJANG_POSE_STACK + ";"
+            + "Lcom/mojang/blaze3d/vertex/VertexConsumer;"
+            + "Z"
+            + "Lnet/minecraft/util/RandomSource;)V";
+    static final String DESC_BUFFER_BUILDER_BUILD =
+        "()L" + MOJANG_MESH_DATA + ";";
+    static final String DESC_VERTEX_BUFFER_UPLOAD =
+        "(L" + MOJANG_MESH_DATA + ";)V";
+    static final String DESC_FLUID_CREATE_LEGACY_BLOCK =
+        "()Lnet/minecraft/world/level/block/state/BlockState;";
     private static final String DESC_BLOCK_DROP_RESOURCES =
         "(Lnet/minecraft/world/level/block/state/BlockState;L" + MOJANG_LEVEL + ";L" + MOJANG_BLOCK_POS
             + ";Lnet/minecraft/world/level/block/entity/BlockEntity;"
@@ -971,7 +1011,8 @@ public final class Mc21PatchPlan {
 
     /**
      * Returns supplemental class plans (custom payload codec wrap, play-phase C2S/S2C reception,
-     * and scoped block-drop suppression) applied alongside {@link #classPlans()} and
+     * scoped block-drop suppression, and client-only {@code SectionCompiler}/{@code VertexBuffer}
+     * {@code mc_Entity} sidecar hooks) applied alongside {@link #classPlans()} and
      * {@link #auxiliaryClassPlans()} without altering primary or auxiliary class counts.
      */
     List<ClassPlan> supplementalClassPlans() { return extraClassPlans; }
@@ -1085,6 +1126,87 @@ public final class Mc21PatchPlan {
         return new ClassPlan(
             MOJANG_CLIENT_COMMON_PACKET_LISTENER, m[0],
             Collections.singletonList(rh), Collections.<InjectField>emptyList());
+    }
+
+    static ClassPlan resolveSectionCompilerPlan(SymbolTable symbols) {
+        String[] compile = resolveMappedMethod(
+            symbols, MOJANG_SECTION_COMPILER, "compile", DESC_SECTION_COMPILE);
+        if (compile == null) {
+            return null;
+        }
+        String[] renderLiquid = resolveMappedMethod(
+            symbols, MOJANG_BLOCK_RENDER_DISPATCHER, "renderLiquid", DESC_RENDER_LIQUID);
+        String[] renderBatched = resolveMappedMethod(
+            symbols, MOJANG_BLOCK_RENDER_DISPATCHER, "renderBatched", DESC_RENDER_BATCHED);
+        String[] buildMesh = resolveMappedMethod(
+            symbols, MOJANG_BUFFER_BUILDER, "build", DESC_BUFFER_BUILDER_BUILD);
+        if (renderLiquid == null || renderBatched == null || buildMesh == null) {
+            return null;
+        }
+        List<ResolvedHook> hooks = new ArrayList<ResolvedHook>(3);
+        hooks.add(new ResolvedHook(
+            MOJANG_SECTION_COMPILER, "compile", DESC_SECTION_COMPILE,
+            compile[0], compile[1], compile[2], false, true,
+            MethodHook.redirectInvoke(
+                compile[1], compile[2],
+                renderLiquid[0], renderLiquid[1], renderLiquid[2],
+                BRIDGE_CLASS, "redirectSectionRenderLiquid",
+                "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V")));
+        hooks.add(new ResolvedHook(
+            MOJANG_SECTION_COMPILER, "compile", DESC_SECTION_COMPILE,
+            compile[0], compile[1], compile[2], false, true,
+            MethodHook.redirectInvoke(
+                compile[1], compile[2],
+                renderBatched[0], renderBatched[1], renderBatched[2],
+                BRIDGE_CLASS, "redirectSectionRenderBatched",
+                "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;ZLjava/lang/Object;)V")));
+        hooks.add(new ResolvedHook(
+            MOJANG_SECTION_COMPILER, "compile", DESC_SECTION_COMPILE,
+            compile[0], compile[1], compile[2], false, true,
+            MethodHook.redirectInvoke(
+                compile[1], compile[2],
+                buildMesh[0], buildMesh[1], buildMesh[2],
+                BRIDGE_CLASS, "redirectSectionBuildMesh",
+                "(Ljava/lang/Object;)Ljava/lang/Object;")));
+        return new ClassPlan(
+            MOJANG_SECTION_COMPILER, compile[0], hooks, Collections.<InjectField>emptyList());
+    }
+
+    static ClassPlan resolveVertexBufferPlan(SymbolTable symbols) {
+        String[] upload = resolveMappedMethod(
+            symbols, MOJANG_VERTEX_BUFFER, "upload", DESC_VERTEX_BUFFER_UPLOAD);
+        String[] close = resolveMappedMethod(
+            symbols, MOJANG_VERTEX_BUFFER, "close", "()V");
+        if (upload == null || close == null || !upload[0].equals(close[0])) {
+            return null;
+        }
+        List<ResolvedHook> hooks = new ArrayList<ResolvedHook>(3);
+        hooks.add(new ResolvedHook(
+            MOJANG_VERTEX_BUFFER, "upload", DESC_VERTEX_BUFFER_UPLOAD,
+            upload[0], upload[1], upload[2], false, true,
+            MethodHook.head(
+                upload[1], upload[2],
+                BRIDGE_CLASS, "onVertexBufferUploadHead",
+                "(Ljava/lang/Object;Ljava/lang/Object;)V",
+                Arg.ALOAD_0, Arg.ALOAD_1)));
+        hooks.add(new ResolvedHook(
+            MOJANG_VERTEX_BUFFER, "upload", DESC_VERTEX_BUFFER_UPLOAD,
+            upload[0], upload[1], upload[2], false, true,
+            MethodHook.tail(
+                upload[1], upload[2],
+                BRIDGE_CLASS, "onVertexBufferUploadTail",
+                "(Ljava/lang/Object;)V",
+                Arg.ALOAD_0)));
+        hooks.add(new ResolvedHook(
+            MOJANG_VERTEX_BUFFER, "close", "()V",
+            close[0], close[1], close[2], false, true,
+            MethodHook.head(
+                close[1], close[2],
+                BRIDGE_CLASS, "onVertexBufferClose",
+                "(Ljava/lang/Object;)V",
+                Arg.ALOAD_0)));
+        return new ClassPlan(
+            MOJANG_VERTEX_BUFFER, upload[0], hooks, Collections.<InjectField>emptyList());
     }
 
     static ClassPlan resolveBlockPlayerDestroyPlan(SymbolTable symbols) {
@@ -6230,12 +6352,14 @@ public final class Mc21PatchPlan {
                     auxByMj.put(rebuildTask.mojangOwner(), rebuildTask);
                 }
             }
-            Map<String, ClassPlan> extraByRt = new LinkedHashMap<String, ClassPlan>(4);
-            Map<String, ClassPlan> extraByMj = new LinkedHashMap<String, ClassPlan>(4);
+            Map<String, ClassPlan> extraByRt = new LinkedHashMap<String, ClassPlan>(6);
+            Map<String, ClassPlan> extraByMj = new LinkedHashMap<String, ClassPlan>(6);
             putSupplemental(extraByRt, extraByMj, byRt, auxByRt, resolveCustomPacketPayloadCodecPlan(symbols));
             putSupplemental(extraByRt, extraByMj, byRt, auxByRt, resolveServerGameCustomPayloadPlan(symbols));
             if (!dedicatedServer) {
                 putSupplemental(extraByRt, extraByMj, byRt, auxByRt, resolveClientCommonCustomPayloadPlan(symbols));
+                putSupplemental(extraByRt, extraByMj, byRt, auxByRt, resolveSectionCompilerPlan(symbols));
+                putSupplemental(extraByRt, extraByMj, byRt, auxByRt, resolveVertexBufferPlan(symbols));
             }
             putSupplemental(extraByRt, extraByMj, byRt, auxByRt, resolveBlockPlayerDestroyPlan(symbols));
             return new Mc21PatchPlan(

@@ -1326,6 +1326,11 @@ public final class HostCoreAgent {
             if (isOwnedByAdapter(com.marrow.bridge.MarrowBridge.errorSink, adapter)) {
                 com.marrow.bridge.MarrowBridge.errorSink = null;
             }
+            com.marrow.bridge.MarrowBridge.ChunkEntityHook21 chunkHook =
+                com.marrow.bridge.MarrowBridge.chunkEntityHook21;
+            if (isOwnedByAdapter(chunkHook, adapter)) {
+                com.marrow.bridge.MarrowBridge.clearChunkEntityHook21If(chunkHook);
+            }
             if (isOwnedByAdapter(readStaticField(ProxyBlockFactory.class, "posResolver"), adapter)) {
                 ProxyBlockFactory.setPosResolver(null);
             }

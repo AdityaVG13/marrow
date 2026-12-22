@@ -216,6 +216,7 @@ public final class HostCoreRuntime {
 
     private static final byte[] CACHE_DIGEST_DOMAIN = { 'M', 'R', 'W', 'M', 'D', 0, 0, 2 };
     private static final long MAX_QUERY_BYTES = 64L * 1024L * 1024L;
+    private static final long MAX_BLOCK_ENTITY_LUT_BYTES = 16L * 1024L * 1024L;
     private static final int MAX_DRAIN_PER_CALL = 1024;
     private static final int SCRATCH_CMD_BYTES = 65536;
     private static final int NATIVE_DIAG_HEADER_BYTES = 8;
@@ -387,6 +388,14 @@ public final class HostCoreRuntime {
     private volatile int packLavaEntityId;
     private volatile int blockMapEpoch;
     private volatile int packBlockRuleCount;
+    private boolean blockEntityLutQueried;
+    private int blockEntityLutQueriedEpoch;
+    private volatile boolean hasBlockEntityLut;
+    private volatile int blockEntityLutEpoch;
+    private volatile short[] cachedBlockEntityLut;
+    private byte[] blockEntityLutBytesScratch;
+    private short[] blockEntityLutScratch;
+    private volatile BlockEntityLutListener blockEntityLutListener;
     private volatile Thread shaderRenderThread;
     private volatile boolean pendingShaderDisable;
     private volatile boolean pendingShaderDisableResetGl;
@@ -1787,6 +1796,13 @@ public final class HostCoreRuntime {
 
     boolean hasPendingOldLightingChunkRebuild() {
         return this.pendingOldLightingChunkRebuild.get();
+    }
+
+    /** Latches a single client chunk-mesh reload flushed on the next client tick or frame begin. */
+    void requestClientChunkRebuild() {
+        if (!shutdownDone && !dedicatedServer) {
+            this.pendingOldLightingChunkRebuild.set(true);
+        }
     }
 
     /**
@@ -4671,6 +4687,10 @@ public final class HostCoreRuntime {
         }
         shutdownDone = true;
         disableGbufferBridgeLocked(true, true);
+        clearShaderPackMetaLocked();
+        this.blockEntityLutListener = null;
+        this.blockEntityLutBytesScratch = null;
+        this.blockEntityLutScratch = null;
         clearOldLightingOwnership();
         this.chunkRebuildHandles = null;
         this.chunkRebuildListener = null;
@@ -6438,6 +6458,9 @@ public final class HostCoreRuntime {
             blockMapEpoch = 0;
             packBlockRuleCount = 0;
             gbufferBridge.setPackWaterEntityId(0);
+            blockEntityLutQueried = false;
+            blockEntityLutQueriedEpoch = 0;
+            clearBlockEntityLutLocked();
             hasShaderPackMeta = true;
             return false;
         }
@@ -6451,13 +6474,159 @@ public final class HostCoreRuntime {
             hasShaderPackMeta = true;
             return false;
         }
+        int prevEpoch = this.blockMapEpoch;
         packWaterEntityId = Math.max(0, Xxh64.le32(shaderPackMetaBytesScratch, 0));
         packLavaEntityId = Math.max(0, Xxh64.le32(shaderPackMetaBytesScratch, 4));
-        blockMapEpoch = Xxh64.le32(shaderPackMetaBytesScratch, 8);
-        packBlockRuleCount = Math.max(0, Xxh64.le32(shaderPackMetaBytesScratch, 12));
+        int nextEpoch = Xxh64.le32(shaderPackMetaBytesScratch, 8);
+        blockMapEpoch = nextEpoch;
+        int nextRules = Math.max(0, Xxh64.le32(shaderPackMetaBytesScratch, 12));
+        packBlockRuleCount = nextRules;
         gbufferBridge.setPackWaterEntityId(packWaterEntityId);
         hasShaderPackMeta = true;
+        boolean shouldQueryLut = !blockEntityLutQueried
+            || nextEpoch != blockEntityLutQueriedEpoch
+            || nextEpoch != prevEpoch
+            || (!hasBlockEntityLut && nextRules > 0);
+        if (shouldQueryLut) {
+            pollBlockEntityLutLocked(nextEpoch);
+        }
         return true;
+    }
+
+    private void pollBlockEntityLutLocked(int epoch) {
+        if (shutdownDone || !backend.isBound()) {
+            clearBlockEntityLutLocked();
+            return;
+        }
+        int byteLen = 0;
+        byte[] raw = null;
+        boolean clearLut = false;
+        boolean markQueried = false;
+        String badLengthMsg = null;
+        synchronized (queryLock) {
+            long need = backend.query(HostAbi.QUERY_SHADER_BLOCK_ENTITY_LUT, 0L, 0L, 0L);
+            if (need <= 0L) {
+                markQueried = true;
+                clearLut = true;
+            } else if ((need & 1L) != 0L || need > MAX_BLOCK_ENTITY_LUT_BYTES) {
+                badLengthMsg = "QUERY_SHADER_BLOCK_ENTITY_LUT returned invalid byte length " + need;
+                markQueried = true;
+                clearLut = true;
+            } else {
+                if (queryBuf.byteSize() < need) {
+                    long cap = Math.max(4096L, queryBuf.byteSize());
+                    while (cap < need && cap < MAX_BLOCK_ENTITY_LUT_BYTES) {
+                        cap = Math.min(MAX_BLOCK_ENTITY_LUT_BYTES, cap * 2L);
+                    }
+                    if (cap < need) {
+                        cap = need;
+                    }
+                    OffHeapRegion grown = backend.allocAligned(cap, HostAbi.ALIGNMENT);
+                    if (grown != null) {
+                        queryBuf = grown;
+                    }
+                }
+                if (queryBuf == null || queryBuf.address() == 0L || queryBuf.byteSize() < need) {
+                    blockEntityLutQueried = false;
+                    return;
+                }
+                long got = backend.query(HostAbi.QUERY_SHADER_BLOCK_ENTITY_LUT, 0L, queryBuf.address(), need);
+                if (got <= 0L) {
+                    markQueried = true;
+                    clearLut = true;
+                } else if (got != need) {
+                    badLengthMsg = "QUERY_SHADER_BLOCK_ENTITY_LUT returned " + got
+                        + " bytes (expected " + need + ")";
+                    clearLut = true;
+                } else {
+                    backend.acquireFence();
+                    byteLen = (int) need;
+                    raw = this.blockEntityLutBytesScratch;
+                    if (raw == null || raw.length < byteLen) {
+                        raw = new byte[byteLen];
+                        this.blockEntityLutBytesScratch = raw;
+                    }
+                    queryBuf.getBytes(0L, raw, 0, byteLen);
+                }
+            }
+        }
+        if (badLengthMsg != null) {
+            diagRing.warn("SHADER_BLOCK_ENTITY_LUT_BAD_LENGTH", badLengthMsg);
+        }
+        if (markQueried) {
+            blockEntityLutQueried = true;
+            blockEntityLutQueriedEpoch = epoch;
+        }
+        if (clearLut) {
+            if (!markQueried) {
+                blockEntityLutQueried = false;
+            }
+            clearBlockEntityLutLocked();
+            return;
+        }
+        int count = byteLen >>> 1;
+        short[] lut = this.blockEntityLutScratch;
+        if (lut == null || lut.length != count) {
+            lut = new short[count];
+            this.blockEntityLutScratch = lut;
+        }
+        boolean anyNonZero = false;
+        for (int i = 0; i < count; i++) {
+            int lo = raw[i << 1] & 0xFF;
+            int hi = raw[(i << 1) + 1] & 0xFF;
+            short v = (short) ((hi << 8) | lo);
+            lut[i] = v;
+            if (v != 0) {
+                anyNonZero = true;
+            }
+        }
+        blockEntityLutQueried = true;
+        blockEntityLutQueriedEpoch = epoch;
+        if (!anyNonZero) {
+            clearBlockEntityLutLocked();
+            return;
+        }
+        boolean wasNonEmpty = this.hasBlockEntityLut;
+        int prevPublishedEpoch = this.blockEntityLutEpoch;
+        short[] prevSnap = this.cachedBlockEntityLut;
+        boolean epochChanged = !wasNonEmpty || prevPublishedEpoch != epoch;
+        boolean contentChanged = !wasNonEmpty || prevSnap == null || !Arrays.equals(prevSnap, lut);
+        if (!epochChanged && !contentChanged) {
+            return;
+        }
+        short[] snapshot = lut.clone();
+        this.cachedBlockEntityLut = snapshot;
+        this.blockEntityLutEpoch = epoch;
+        this.hasBlockEntityLut = true;
+        BlockEntityLutListener listener = this.blockEntityLutListener;
+        if (listener != null) {
+            notifyBlockEntityLutListener(listener, epoch, snapshot);
+        }
+        requestClientChunkRebuild();
+    }
+
+    private void clearBlockEntityLutLocked() {
+        boolean wasNonEmpty = this.hasBlockEntityLut;
+        this.hasBlockEntityLut = false;
+        this.blockEntityLutEpoch = 0;
+        this.cachedBlockEntityLut = null;
+        if (!wasNonEmpty) {
+            return;
+        }
+        BlockEntityLutListener listener = this.blockEntityLutListener;
+        if (listener != null) {
+            notifyBlockEntityLutListener(listener, 0, null);
+        }
+        requestClientChunkRebuild();
+    }
+
+    private void notifyBlockEntityLutListener(BlockEntityLutListener listener, int epoch, short[] lut) {
+        try {
+            listener.onBlockEntityLutChanged(epoch, lut);
+        } catch (Throwable t) {
+            rethrowIfVmError(t);
+            diagRing.warn("BLOCK_ENTITY_LUT_LISTENER_FAIL", "Block entity LUT listener failed: " + t);
+        }
     }
 
     private void clearShaderPackMetaLocked() {
@@ -6468,6 +6637,9 @@ public final class HostCoreRuntime {
         gbufferBridge.setPackWaterEntityId(0);
         hasShaderPackMeta = false;
         lastShaderPackMetaApplyCount = Long.MIN_VALUE;
+        blockEntityLutQueried = false;
+        blockEntityLutQueriedEpoch = 0;
+        clearBlockEntityLutLocked();
     }
 
     private void finishPendingShaderDisableIfNeeded() {
@@ -6804,6 +6976,34 @@ public final class HostCoreRuntime {
 
     void setShadowPass121Hook(ShadowPass121Hook hook) {
         this.shadowPass121Hook = hook;
+    }
+
+    /** Listener notified when the decoded {@code u16} {@code mc_Entity} block-state LUT changes or clears. */
+    interface BlockEntityLutListener {
+        void onBlockEntityLutChanged(int epoch, short[] lut);
+    }
+
+    void setBlockEntityLutListener(BlockEntityLutListener listener) {
+        int epoch = 0;
+        short[] snapshot = null;
+        synchronized (this) {
+            this.blockEntityLutListener = listener;
+            if (!shutdownDone && listener != null && this.hasBlockEntityLut
+                    && this.cachedBlockEntityLut != null && this.cachedBlockEntityLut.length > 0) {
+                epoch = this.blockEntityLutEpoch;
+                snapshot = this.cachedBlockEntityLut;
+            }
+        }
+        if (listener != null && snapshot != null) {
+            notifyBlockEntityLutListener(listener, epoch, snapshot);
+        }
+    }
+
+    boolean hasBlockEntityLut() { return this.hasBlockEntityLut; }
+    int blockEntityLutEpoch() { return this.blockEntityLutEpoch; }
+    short[] blockEntityLutSnapshot() {
+        short[] snap = this.cachedBlockEntityLut;
+        return snap != null ? snap.clone() : null;
     }
 
     void setGbufferGlCallbacksForTest(ShaderGbufferBridge.GlCallbacks callbacks) {

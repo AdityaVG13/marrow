@@ -99,6 +99,7 @@ public final class MinecraftAdapter21
     private static final MethodType MT_O_OO = MethodType.methodType(Object.class, Object.class, Object.class);
     private static final MethodType MT_O_S = MethodType.methodType(Object.class, String.class);
     private static final MethodType MT_I_O = MethodType.methodType(int.class, Object.class);
+    private static final MethodType MT_I_OO = MethodType.methodType(int.class, Object.class, Object.class);
     private static final MethodType MT_J_O = MethodType.methodType(long.class, Object.class);
     private static final MethodType MT_F_ = MethodType.methodType(float.class);
     private static final MethodType MT_FA_ = MethodType.methodType(float[].class);
@@ -108,6 +109,11 @@ public final class MinecraftAdapter21
     private static final MethodType MT_Z_O = MethodType.methodType(boolean.class, Object.class);
     private static final MethodType MT_Z_OO = MethodType.methodType(boolean.class, Object.class, Object.class);
     private static final MethodType MT_V_OOO = MethodType.methodType(void.class, Object.class, Object.class, Object.class);
+    private static final MethodType MT_V_6O = MethodType.methodType(
+        void.class, Object.class, Object.class, Object.class, Object.class, Object.class, Object.class);
+    private static final MethodType MT_V_6OZO = MethodType.methodType(
+        void.class, Object.class, Object.class, Object.class, Object.class, Object.class, Object.class,
+        boolean.class, Object.class);
 
     /** Default Minecraft near clip plane in blocks. */
     public static final float DEFAULT_NEAR_PLANE = 0.05f;
@@ -417,8 +423,73 @@ public final class MinecraftAdapter21
         @Override
         public void run() {
             requestDestroyShadowResources(false);
+            requestReleaseChunkEntitySidecars(false);
         }
     };
+    private static final int MAX_DEFERRED_CHUNK_ENTITY_RELEASES = 65536;
+    private final Object chunkEntityLock = new Object();
+    private volatile VanillaChunkEntityAttrib21 chunkEntityAttrib;
+    private VanillaChunkEntityAttrib21.SidecarGl chunkEntityGl;
+    private boolean chunkEntityGlTestOverride;
+    private boolean chunkEntityGlProbed;
+    private ClassLoader chunkEntityGlLoader;
+    private SymbolTable chunkEntityVaoGetterSymbols;
+    private ClassLoader chunkEntityVaoGetterLoader;
+    private volatile boolean chunkEntityReleasePending;
+    private volatile boolean chunkEntityClosePending;
+    private volatile boolean chunkEntityClearPending;
+    private volatile boolean chunkEntityHasTrackedOrPending;
+    private volatile int pendingChunkEntityLutEpoch;
+    private volatile short[] pendingChunkEntityLut;
+    private final java.util.concurrent.ConcurrentLinkedQueue<Object> deferredChunkEntityReleases =
+        new java.util.concurrent.ConcurrentLinkedQueue<Object>();
+    private final AtomicInteger deferredChunkEntityReleaseCount = new AtomicInteger();
+    private volatile SectionCompilerHandles sectionCompilerHandles;
+    private final HostCoreRuntime.BlockEntityLutListener blockEntityLutListener21 =
+        new HostCoreRuntime.BlockEntityLutListener() {
+            @Override
+            public void onBlockEntityLutChanged(int epoch, short[] lut) {
+                applyBlockEntityLutUpdate(epoch, lut);
+            }
+        };
+    private final MarrowBridge.ChunkEntityHook21 chunkEntityHook21 =
+        new MarrowBridge.ChunkEntityHook21() {
+            @Override
+            public void renderLiquid(
+                Object dispatcher, Object pos, Object level, Object consumer, Object blockState, Object fluidState
+            ) throws Throwable {
+                handleSectionRenderLiquid(dispatcher, pos, level, consumer, blockState, fluidState);
+            }
+
+            @Override
+            public void renderBatched(
+                Object dispatcher, Object blockState, Object pos, Object level,
+                Object poseStack, Object consumer, boolean checkSides, Object random
+            ) throws Throwable {
+                handleSectionRenderBatched(
+                    dispatcher, blockState, pos, level, poseStack, consumer, checkSides, random);
+            }
+
+            @Override
+            public Object buildMesh(Object bufferBuilder) throws Throwable {
+                return handleSectionBuildMesh(bufferBuilder);
+            }
+
+            @Override
+            public void onVertexBufferUploadHead(Object vertexBuffer, Object meshData) {
+                handleVertexBufferUploadHead(vertexBuffer, meshData);
+            }
+
+            @Override
+            public void onVertexBufferUploadTail(Object vertexBuffer) {
+                handleVertexBufferUploadTail(vertexBuffer);
+            }
+
+            @Override
+            public void onVertexBufferClose(Object vertexBuffer) {
+                handleVertexBufferClose(vertexBuffer);
+            }
+        };
     private final HostCoreRuntime.ShadowPass121Hook shadowPass121Hook = new HostCoreRuntime.ShadowPass121Hook() {
         @Override
         public void onBeforeTerrainDraw(
@@ -744,6 +815,15 @@ public final class MinecraftAdapter21
         resetBlockColorRegistrationState();
         resetNetPayloadBridge();
         this.shaderEnvSyncedThisFrame = false;
+        synchronized (chunkEntityLock) {
+            this.sectionCompilerHandles = null;
+            this.chunkEntityVaoGetterSymbols = null;
+            this.chunkEntityVaoGetterLoader = null;
+            if (!this.chunkEntityGlTestOverride) {
+                this.chunkEntityGlProbed = false;
+                this.chunkEntityGlLoader = null;
+            }
+        }
         this.lastHideGui = -1;
         this.lastMcPauseScreen = -1;
     }
@@ -822,6 +902,8 @@ public final class MinecraftAdapter21
         runtime.installDefaultNetS2cSender(defaultNetS2cSender21);
         runtime.setShaderDisableListener(shadowDisableCallback);
         runtime.setShadowPass121Hook(shadowPass121Hook);
+        MarrowBridge.setChunkEntityHook21(chunkEntityHook21);
+        runtime.setBlockEntityLutListener(blockEntityLutListener21);
         runtime.setSoundPlayer(soundPlayer);
         runtime.syncProxyFactories();
         installProxyBlockCallbacks();
@@ -883,6 +965,9 @@ public final class MinecraftAdapter21
         this.mcntKeybindsFromClot = false;
         runtime.setShaderDisableListener(null);
         runtime.setShadowPass121Hook(null);
+        runtime.setBlockEntityLutListener(null);
+        MarrowBridge.clearChunkEntityHook21If(chunkEntityHook21);
+        requestReleaseChunkEntitySidecars(true);
         requestDestroyShadowResources(true);
         renderThread = null;
         runtime.setSoundPlayer(null);
@@ -1128,6 +1213,7 @@ public final class MinecraftAdapter21
         runtime.playerInvSync().clearAll();
         this.shaderEnvSyncedThisFrame = false;
         clearComponentCaches();
+        requestReleaseChunkEntitySidecars(true);
         requestDestroyShadowResources(true);
         clearPendingDrops();
         this.lastHideGui = -1;
@@ -1161,6 +1247,7 @@ public final class MinecraftAdapter21
         if (shadowDestroyPending) {
             requestDestroyShadowResources(false);
         }
+        flushPendingChunkEntityMaintenance(mc, true);
         resetDirtySectionDedup();
         if (mc != null) {
             this.minecraftInstance = mc;
@@ -1306,6 +1393,7 @@ public final class MinecraftAdapter21
     public void onWorldUnload() {
         shaderEnvSyncedThisFrame = false;
         requestDestroyShadowResources(false);
+        requestReleaseChunkEntitySidecars(false);
         clearPendingDrops();
         jeiMenuRevisions.clear();
         OffHeapRegion frame = runtime.hostFrame();
@@ -1984,6 +2072,652 @@ public final class MinecraftAdapter21
         }
     }
 
+    private static final class SectionCompilerHandles {
+        final SymbolTable symbols;
+        final ClassLoader loader;
+        final Class<?> dispatcherClass;
+        final Class<?> bufferBuilderClass;
+        final MethodHandle mRenderLiquid;
+        final MethodHandle mRenderBatched;
+        final MethodHandle mBufferBuild;
+        final MethodHandle gBufferVertices;
+        final MethodHandle mFluidCreateLegacyBlock;
+        final MethodHandle mIdMapGetId;
+        final MethodHandle gBlockStateRegistry;
+        volatile Object cachedBlockStateRegistry;
+
+        SectionCompilerHandles(
+            SymbolTable symbols,
+            ClassLoader loader,
+            Class<?> dispatcherClass,
+            Class<?> bufferBuilderClass,
+            MethodHandle mRenderLiquid,
+            MethodHandle mRenderBatched,
+            MethodHandle mBufferBuild,
+            MethodHandle gBufferVertices,
+            MethodHandle mFluidCreateLegacyBlock,
+            MethodHandle mIdMapGetId,
+            MethodHandle gBlockStateRegistry,
+            Object initialBlockStateRegistry
+        ) {
+            this.symbols = symbols;
+            this.loader = loader;
+            this.dispatcherClass = dispatcherClass;
+            this.bufferBuilderClass = bufferBuilderClass;
+            this.mRenderLiquid = mRenderLiquid;
+            this.mRenderBatched = mRenderBatched;
+            this.mBufferBuild = mBufferBuild;
+            this.gBufferVertices = gBufferVertices;
+            this.mFluidCreateLegacyBlock = mFluidCreateLegacyBlock;
+            this.mIdMapGetId = mIdMapGetId;
+            this.gBlockStateRegistry = gBlockStateRegistry;
+            this.cachedBlockStateRegistry = initialBlockStateRegistry;
+        }
+    }
+
+    /** Installs a test {@link VanillaChunkEntityAttrib21.SidecarGl} override (pass {@code null} to clear). */
+    void setChunkEntityGlForTest(VanillaChunkEntityAttrib21.SidecarGl gl) {
+        synchronized (chunkEntityLock) {
+            this.chunkEntityGl = gl;
+            this.chunkEntityGlTestOverride = (gl != null);
+            this.chunkEntityGlProbed = (gl != null);
+            this.chunkEntityGlLoader = null;
+        }
+    }
+
+    /** Returns the active {@link VanillaChunkEntityAttrib21} instance, or {@code null} if not yet created. */
+    VanillaChunkEntityAttrib21 chunkEntityAttribForTest() {
+        return this.chunkEntityAttrib;
+    }
+
+    /** Exposes the installed {@link MarrowBridge.ChunkEntityHook21} for deterministic unit tests. */
+    MarrowBridge.ChunkEntityHook21 chunkEntityHookForTest() {
+        return this.chunkEntityHook21;
+    }
+
+    private ClassLoader resolveActiveClientClassLoader() {
+        Object mc = this.minecraftInstance;
+        return mc != null ? mc.getClass().getClassLoader() : null;
+    }
+
+    private VanillaChunkEntityAttrib21.SidecarGl resolveChunkEntityGlLocked(ClassLoader cl) {
+        if (chunkEntityGlTestOverride) {
+            return chunkEntityGl;
+        }
+        if (cl == null) {
+            return null;
+        }
+        if (chunkEntityGlProbed && chunkEntityGlLoader == cl) {
+            return chunkEntityGl;
+        }
+        chunkEntityGlLoader = cl;
+        chunkEntityGlProbed = true;
+        chunkEntityGl = VanillaChunkEntityAttrib21.Lwjgl3SidecarGl.bind(cl, diag);
+        return chunkEntityGl;
+    }
+
+    private VanillaChunkEntityAttrib21 ensureChunkEntityAttribLocked(ClassLoader cl) {
+        SymbolTable sym = runtime.symbolTable();
+        VanillaChunkEntityAttrib21 existing = this.chunkEntityAttrib;
+        if (existing != null && !existing.isClosed()) {
+            ensureChunkEntityVaoGetterLocked(existing, sym, cl);
+            return existing;
+        }
+        VanillaChunkEntityAttrib21.SidecarGl gl = resolveChunkEntityGlLocked(cl);
+        if (gl == null) {
+            return null;
+        }
+        VanillaChunkEntityAttrib21 created = new VanillaChunkEntityAttrib21(gl, diag);
+        this.chunkEntityVaoGetterSymbols = null;
+        this.chunkEntityVaoGetterLoader = null;
+        ClassLoader bindCl = cl != null ? cl : (chunkEntityGlTestOverride ? MinecraftAdapter21.class.getClassLoader() : null);
+        ensureChunkEntityVaoGetterLocked(created, sym, bindCl);
+        this.chunkEntityAttrib = created;
+        return created;
+    }
+
+    private void ensureChunkEntityVaoGetterLocked(
+        VanillaChunkEntityAttrib21 mgr, SymbolTable sym, ClassLoader cl
+    ) {
+        if (mgr == null || sym == null || cl == null) {
+            return;
+        }
+        if (this.chunkEntityVaoGetterSymbols == sym && this.chunkEntityVaoGetterLoader == cl) {
+            return;
+        }
+        MethodHandle vaoGetter = VanillaChunkEntityAttrib21.bindArrayObjectIdGetter(sym, cl, diag);
+        if (vaoGetter != null) {
+            mgr.setArrayObjectIdGetter(vaoGetter);
+        }
+        this.chunkEntityVaoGetterSymbols = sym;
+        this.chunkEntityVaoGetterLoader = cl;
+    }
+
+    private void ensureChunkEntityVaoGetterForOwner(VanillaChunkEntityAttrib21 mgr, Object vertexBuffer) {
+        if (mgr == null || vertexBuffer == null) {
+            return;
+        }
+        SymbolTable sym = runtime.symbolTable();
+        ClassLoader cl = vertexBuffer.getClass().getClassLoader();
+        if (sym == null || cl == null) {
+            return;
+        }
+        if (this.chunkEntityVaoGetterSymbols == sym && this.chunkEntityVaoGetterLoader == cl) {
+            return;
+        }
+        synchronized (chunkEntityLock) {
+            if (this.chunkEntityAttrib == mgr && !mgr.isClosed()) {
+                ensureChunkEntityVaoGetterLocked(mgr, sym, cl);
+            }
+        }
+    }
+
+    private void syncChunkEntityUploadActiveLocked() {
+        VanillaChunkEntityAttrib21 mgr = this.chunkEntityAttrib;
+        boolean hasLut = this.pendingChunkEntityLut != null && this.pendingChunkEntityLut.length > 0;
+        boolean active = mgr != null && !mgr.isClosed()
+            && (hasLut
+                || this.chunkEntityReleasePending
+                || this.chunkEntityHasTrackedOrPending
+                || !this.deferredChunkEntityReleases.isEmpty());
+        if (MarrowBridge.chunkEntityHook21 == this.chunkEntityHook21) {
+            MarrowBridge.setChunkEntityUploadActive(active);
+        }
+    }
+
+    void applyBlockEntityLutUpdate(int epoch, short[] lut) {
+        boolean nonEmpty = (lut != null && lut.length > 0);
+        short[] snapshot = nonEmpty ? lut.clone() : null;
+        boolean runMaintenanceNow = false;
+        boolean runReleaseNow = false;
+        synchronized (chunkEntityLock) {
+            boolean prevHadLut = (this.pendingChunkEntityLut != null && this.pendingChunkEntityLut.length > 0);
+            this.pendingChunkEntityLutEpoch = epoch;
+            this.pendingChunkEntityLut = snapshot;
+            VanillaChunkEntityAttrib21 mgr = this.chunkEntityAttrib;
+            if (nonEmpty) {
+                if (mgr == null || mgr.isClosed()) {
+                    mgr = ensureChunkEntityAttribLocked(resolveActiveClientClassLoader());
+                }
+                if (mgr != null && !mgr.isClosed()) {
+                    mgr.setStateEntityLut(epoch, snapshot);
+                    if (prevHadLut) {
+                        this.chunkEntityClearPending = true;
+                        Thread rt = this.renderThread;
+                        if (rt == null || rt == Thread.currentThread()) {
+                            runMaintenanceNow = true;
+                        }
+                    }
+                }
+            } else if (mgr != null && !mgr.isClosed()) {
+                mgr.setStateEntityLut(epoch, null);
+                this.chunkEntityReleasePending = true;
+                Thread rt = this.renderThread;
+                if (rt == null || rt == Thread.currentThread()) {
+                    runReleaseNow = true;
+                }
+            }
+            syncChunkEntityUploadActiveLocked();
+        }
+        if (runReleaseNow) {
+            requestReleaseChunkEntitySidecars(false);
+        } else if (runMaintenanceNow) {
+            flushPendingChunkEntityMaintenance(this.minecraftInstance, false);
+        }
+    }
+
+    private void enqueueDeferredChunkEntityRelease(Object vertexBuffer) {
+        if (vertexBuffer == null) {
+            return;
+        }
+        if (deferredChunkEntityReleaseCount.incrementAndGet() <= MAX_DEFERRED_CHUNK_ENTITY_RELEASES) {
+            deferredChunkEntityReleases.offer(vertexBuffer);
+        } else {
+            deferredChunkEntityReleaseCount.decrementAndGet();
+        }
+    }
+
+    private void drainDeferredChunkEntityReleasesOnRenderThread(VanillaChunkEntityAttrib21 mgr) {
+        Object vb;
+        while ((vb = deferredChunkEntityReleases.poll()) != null) {
+            deferredChunkEntityReleaseCount.decrementAndGet();
+            if (mgr != null && !mgr.isClosed()) {
+                try {
+                    mgr.release(vb);
+                } catch (Throwable t) {
+                    if (t instanceof VirtualMachineError) {
+                        throw (VirtualMachineError) t;
+                    }
+                    diag.warn("MC_ENTITY_RELEASE_FAIL", "Deferred sidecar release failed: " + t);
+                }
+            }
+        }
+    }
+
+    private void flushPendingChunkEntityMaintenance(Object mc, boolean drainStale) {
+        if (this.chunkEntityClosePending) {
+            requestReleaseChunkEntitySidecars(true);
+            return;
+        }
+        if (this.chunkEntityReleasePending) {
+            requestReleaseChunkEntitySidecars(false);
+            return;
+        }
+        VanillaChunkEntityAttrib21 mgr = this.chunkEntityAttrib;
+        short[] pendingLut = this.pendingChunkEntityLut;
+        boolean hasPendingLut = (pendingLut != null && pendingLut.length > 0);
+        if (mgr == null || mgr.isClosed()) {
+            if (!hasPendingLut) {
+                return;
+            }
+            ClassLoader cl = mc != null ? mc.getClass().getClassLoader() : resolveActiveClientClassLoader();
+            if (cl == null && !this.chunkEntityGlTestOverride) {
+                return;
+            }
+            if (!this.chunkEntityGlTestOverride && this.chunkEntityGlProbed && this.chunkEntityGlLoader == cl) {
+                return;
+            }
+            synchronized (chunkEntityLock) {
+                short[] lockedLut = this.pendingChunkEntityLut;
+                if (lockedLut != null && lockedLut.length > 0) {
+                    VanillaChunkEntityAttrib21 created = ensureChunkEntityAttribLocked(cl);
+                    if (created != null && !created.isClosed()) {
+                        created.setStateEntityLut(this.pendingChunkEntityLutEpoch, lockedLut);
+                        syncChunkEntityUploadActiveLocked();
+                    }
+                }
+            }
+            return;
+        }
+        if (this.chunkEntityClearPending) {
+            this.chunkEntityClearPending = false;
+            try {
+                mgr.clearPending();
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                diag.warn("MC_ENTITY_CLEAR_FAIL", "clearPending failed: " + t);
+            }
+        }
+        if (!deferredChunkEntityReleases.isEmpty()) {
+            drainDeferredChunkEntityReleasesOnRenderThread(mgr);
+        }
+        if (drainStale && (this.chunkEntityHasTrackedOrPending || mgr.trackedCount() > 0)) {
+            try {
+                mgr.drainStaleOwners();
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                diag.warn("MC_ENTITY_DRAIN_FAIL", "drainStaleOwners failed: " + t);
+            }
+        }
+        this.chunkEntityHasTrackedOrPending = (mgr.trackedCount() > 0 || mgr.pendingMeshCount() > 0);
+        if (!hasPendingLut && !this.chunkEntityHasTrackedOrPending
+                && !this.chunkEntityReleasePending && deferredChunkEntityReleases.isEmpty()) {
+            synchronized (chunkEntityLock) {
+                syncChunkEntityUploadActiveLocked();
+            }
+        }
+    }
+
+    private void requestReleaseChunkEntitySidecars(boolean closeAndReset) {
+        VanillaChunkEntityAttrib21 cur = this.chunkEntityAttrib;
+        if (!closeAndReset
+                && !this.chunkEntityReleasePending
+                && !this.chunkEntityClosePending
+                && !this.chunkEntityClearPending
+                && (cur == null || (!this.chunkEntityHasTrackedOrPending && deferredChunkEntityReleases.isEmpty()))) {
+            return;
+        }
+        Thread rtThread = this.renderThread;
+        boolean onRenderThread = (rtThread == null || rtThread == Thread.currentThread());
+        if (!closeAndReset && !onRenderThread) {
+            synchronized (chunkEntityLock) {
+                this.chunkEntityReleasePending = true;
+                syncChunkEntityUploadActiveLocked();
+            }
+            return;
+        }
+        synchronized (chunkEntityLock) {
+            VanillaChunkEntityAttrib21 mgr = this.chunkEntityAttrib;
+            if (closeAndReset) {
+                this.pendingChunkEntityLut = null;
+                this.pendingChunkEntityLutEpoch = 0;
+                this.sectionCompilerHandles = null;
+                this.chunkEntityVaoGetterSymbols = null;
+                this.chunkEntityVaoGetterLoader = null;
+                if (!this.chunkEntityGlTestOverride) {
+                    this.chunkEntityGl = null;
+                    this.chunkEntityGlProbed = false;
+                }
+                this.chunkEntityGlLoader = null;
+            }
+            while (deferredChunkEntityReleases.poll() != null) {
+                deferredChunkEntityReleaseCount.decrementAndGet();
+            }
+            if (mgr != null && !mgr.isClosed()) {
+                if (closeAndReset) {
+                    mgr.setStateEntityLut(0, null);
+                    if (onRenderThread) {
+                        try {
+                            mgr.close();
+                        } catch (Throwable t) {
+                            if (t instanceof VirtualMachineError) {
+                                throw (VirtualMachineError) t;
+                            }
+                            diag.warn("MC_ENTITY_CLOSE_FAIL", "Failed closing VanillaChunkEntityAttrib21: " + t);
+                        }
+                    } else {
+                        this.chunkEntityClosePending = false;
+                    }
+                    this.chunkEntityAttrib = null;
+                } else {
+                    try {
+                        mgr.releaseAll();
+                    } catch (Throwable t) {
+                        if (t instanceof VirtualMachineError) {
+                            throw (VirtualMachineError) t;
+                        }
+                        diag.warn("MC_ENTITY_RELEASE_ALL_FAIL", "Failed releasing sidecar VBOs: " + t);
+                    }
+                }
+            } else if (closeAndReset) {
+                this.chunkEntityAttrib = null;
+            }
+            this.chunkEntityReleasePending = false;
+            this.chunkEntityClearPending = false;
+            if (closeAndReset) {
+                this.chunkEntityClosePending = false;
+                this.chunkEntityHasTrackedOrPending = false;
+                if (MarrowBridge.chunkEntityHook21 == this.chunkEntityHook21) {
+                    MarrowBridge.setChunkEntityUploadActive(false);
+                }
+            } else {
+                VanillaChunkEntityAttrib21 after = this.chunkEntityAttrib;
+                this.chunkEntityHasTrackedOrPending = (after != null && !after.isClosed()
+                    && (after.trackedCount() > 0 || after.pendingMeshCount() > 0));
+                syncChunkEntityUploadActiveLocked();
+            }
+        }
+    }
+
+    private Class<?> resolveMappedClassOptional(ClassLoader cl, SymbolTable sym, String mojangInternal) {
+        String rt = sym.findClass(mojangInternal);
+        if (rt == null || rt.isEmpty()) {
+            return null;
+        }
+        try {
+            return Class.forName(rt.replace('/', '.'), false, cl);
+        } catch (ClassNotFoundException | LinkageError e) {
+            logOnceInfo("MC21_CLASS_MISSING", mojangInternal + " (" + rt + "): " + e);
+            return null;
+        }
+    }
+
+    private SectionCompilerHandles ensureSectionCompilerHandles(Object dispatcher, Object bufferBuilder) {
+        SymbolTable sym = runtime.symbolTable();
+        ClassLoader cl = dispatcher != null
+            ? dispatcher.getClass().getClassLoader()
+            : (bufferBuilder != null ? bufferBuilder.getClass().getClassLoader() : null);
+        SectionCompilerHandles cur = this.sectionCompilerHandles;
+        if (cur != null && cur.symbols == sym && cur.loader == cl) {
+            return cur;
+        }
+        synchronized (chunkEntityLock) {
+            cur = this.sectionCompilerHandles;
+            if (cur != null && cur.symbols == sym && cur.loader == cl) {
+                return cur;
+            }
+            if (sym == null || cl == null) {
+                return cur;
+            }
+            Class<?> dispCls = resolveMappedClassOptional(cl, sym, Mc21PatchPlan.MOJANG_BLOCK_RENDER_DISPATCHER);
+            Class<?> bbCls = resolveMappedClassOptional(cl, sym, Mc21PatchPlan.MOJANG_BUFFER_BUILDER);
+            MethodHandle mLiq = adapt(
+                bindMethod(cl, sym, Mc21PatchPlan.MOJANG_BLOCK_RENDER_DISPATCHER,
+                    "renderLiquid", Mc21PatchPlan.DESC_RENDER_LIQUID, false),
+                MT_V_6O);
+            MethodHandle mBat = adapt(
+                bindMethod(cl, sym, Mc21PatchPlan.MOJANG_BLOCK_RENDER_DISPATCHER,
+                    "renderBatched", Mc21PatchPlan.DESC_RENDER_BATCHED, false),
+                MT_V_6OZO);
+            MethodHandle mBuild = adapt(
+                bindMethod(cl, sym, Mc21PatchPlan.MOJANG_BUFFER_BUILDER,
+                    "build", Mc21PatchPlan.DESC_BUFFER_BUILDER_BUILD, false),
+                MT_O_O);
+            MethodHandle gVerts = VanillaChunkEntityAttrib21.bindBufferBuilderVerticesGetter(sym, cl, diag);
+            MethodHandle mLegacy = adapt(
+                bindMethod(cl, sym, Mc21PatchPlan.MOJANG_FLUID_STATE,
+                    "createLegacyBlock", Mc21PatchPlan.DESC_FLUID_CREATE_LEGACY_BLOCK, false),
+                MT_O_O);
+            MethodHandle mGetId = adapt(
+                bindMethod(cl, sym, MOJANG_ID_MAP, "getId", "(Ljava/lang/Object;)I", false),
+                MT_I_OO);
+            if (mGetId == null) {
+                mGetId = adapt(
+                    bindMethod(cl, sym, "net/minecraft/core/IdMapper", "getId", "(Ljava/lang/Object;)I", false),
+                    MT_I_OO);
+            }
+            MethodHandle gReg = adapt(
+                bindFieldGetter(cl, sym, MOJANG_BLOCK, "BLOCK_STATE_REGISTRY", true),
+                MT_O_);
+            Object reg = null;
+            if (gReg != null) {
+                try {
+                    reg = gReg.invokeExact();
+                } catch (Throwable t) {
+                    if (t instanceof VirtualMachineError) {
+                        throw (VirtualMachineError) t;
+                    }
+                }
+            }
+            SectionCompilerHandles bound = new SectionCompilerHandles(
+                sym, cl, dispCls, bbCls, mLiq, mBat, mBuild, gVerts, mLegacy, mGetId, gReg, reg);
+            this.sectionCompilerHandles = bound;
+            if (mLiq != null || mBat != null || mBuild != null) {
+                MarrowBridge.setSectionCompilerFallback21(new MarrowBridge.SectionCompilerFallback21(
+                    dispCls, bbCls, mLiq, mBat, mBuild));
+            }
+            return bound;
+        }
+    }
+
+    private int readBufferVerticesSafe(MethodHandle gVerts, Object bufferBuilder) {
+        try {
+            return (int) gVerts.invokeExact(bufferBuilder);
+        } catch (Throwable t) {
+            handleInvokeError("BufferBuilder.vertices", t);
+            return -1;
+        }
+    }
+
+    private int resolveBlockStateIdForMcEntity(SectionCompilerHandles h, Object state) throws Throwable {
+        if (state == null || h.mIdMapGetId == null) {
+            return -1;
+        }
+        Object reg = h.cachedBlockStateRegistry;
+        if (reg == null && h.gBlockStateRegistry != null) {
+            reg = h.gBlockStateRegistry.invokeExact();
+            if (reg != null) {
+                h.cachedBlockStateRegistry = reg;
+            }
+        }
+        if (reg == null) {
+            return -1;
+        }
+        return (int) h.mIdMapGetId.invokeExact(reg, state);
+    }
+
+    private void handleSectionRenderLiquid(
+        Object dispatcher, Object pos, Object level, Object consumer, Object blockState, Object fluidState
+    ) throws Throwable {
+        SectionCompilerHandles h = ensureSectionCompilerHandles(dispatcher, consumer);
+        if (h == null || h.mRenderLiquid == null) {
+            return;
+        }
+        VanillaChunkEntityAttrib21 mgr = this.chunkEntityAttrib;
+        if (mgr == null || !mgr.hasActiveLut() || h.gBufferVertices == null || consumer == null
+                || (h.bufferBuilderClass != null && !h.bufferBuilderClass.isInstance(consumer))) {
+            h.mRenderLiquid.invokeExact(dispatcher, pos, level, consumer, blockState, fluidState);
+            return;
+        }
+        int v0 = readBufferVerticesSafe(h.gBufferVertices, consumer);
+        h.mRenderLiquid.invokeExact(dispatcher, pos, level, consumer, blockState, fluidState);
+        if (v0 < 0) {
+            return;
+        }
+        try {
+            int v1 = (int) h.gBufferVertices.invokeExact(consumer);
+            if (v1 > v0) {
+                Object targetState = blockState;
+                if (fluidState != null && h.mFluidCreateLegacyBlock != null) {
+                    Object legacy = h.mFluidCreateLegacyBlock.invokeExact(fluidState);
+                    if (legacy != null) {
+                        targetState = legacy;
+                    }
+                }
+                int stateId = resolveBlockStateIdForMcEntity(h, targetState);
+                mgr.recordVertexSpan(consumer, stateId, v0, v1);
+            }
+        } catch (Throwable t) {
+            handleInvokeError("VanillaChunkEntityAttrib21.renderLiquid", t);
+        }
+    }
+
+    private void handleSectionRenderBatched(
+        Object dispatcher, Object blockState, Object pos, Object level,
+        Object poseStack, Object consumer, boolean checkSides, Object random
+    ) throws Throwable {
+        SectionCompilerHandles h = ensureSectionCompilerHandles(dispatcher, consumer);
+        if (h == null || h.mRenderBatched == null) {
+            return;
+        }
+        VanillaChunkEntityAttrib21 mgr = this.chunkEntityAttrib;
+        if (mgr == null || !mgr.hasActiveLut() || h.gBufferVertices == null || consumer == null
+                || (h.bufferBuilderClass != null && !h.bufferBuilderClass.isInstance(consumer))) {
+            h.mRenderBatched.invokeExact(
+                dispatcher, blockState, pos, level, poseStack, consumer, checkSides, random);
+            return;
+        }
+        int v0 = readBufferVerticesSafe(h.gBufferVertices, consumer);
+        h.mRenderBatched.invokeExact(
+            dispatcher, blockState, pos, level, poseStack, consumer, checkSides, random);
+        if (v0 < 0) {
+            return;
+        }
+        try {
+            int v1 = (int) h.gBufferVertices.invokeExact(consumer);
+            if (v1 > v0) {
+                int stateId = resolveBlockStateIdForMcEntity(h, blockState);
+                mgr.recordVertexSpan(consumer, stateId, v0, v1);
+            }
+        } catch (Throwable t) {
+            handleInvokeError("VanillaChunkEntityAttrib21.renderBatched", t);
+        }
+    }
+
+    private Object handleSectionBuildMesh(Object bufferBuilder) throws Throwable {
+        SectionCompilerHandles h = ensureSectionCompilerHandles(null, bufferBuilder);
+        if (h == null || h.mBufferBuild == null) {
+            VanillaChunkEntityAttrib21 mgr = this.chunkEntityAttrib;
+            if (mgr != null && bufferBuilder != null) {
+                mgr.discardBuilder(bufferBuilder);
+            }
+            return null;
+        }
+        Object mesh;
+        try {
+            mesh = h.mBufferBuild.invokeExact(bufferBuilder);
+        } catch (Throwable t) {
+            VanillaChunkEntityAttrib21 mgr = this.chunkEntityAttrib;
+            if (mgr != null && bufferBuilder != null) {
+                mgr.discardBuilder(bufferBuilder);
+            }
+            throw t;
+        }
+        VanillaChunkEntityAttrib21 mgr = this.chunkEntityAttrib;
+        if (mgr == null || bufferBuilder == null) {
+            return mesh;
+        }
+        try {
+            if (mesh != null && mgr.hasActiveLut()) {
+                int totalVerts = (h.gBufferVertices != null
+                        && (h.bufferBuilderClass == null || h.bufferBuilderClass.isInstance(bufferBuilder)))
+                    ? (int) h.gBufferVertices.invokeExact(bufferBuilder)
+                    : -1;
+                if (mgr.finishBuilder(bufferBuilder, mesh, totalVerts) > 0) {
+                    this.chunkEntityHasTrackedOrPending = true;
+                }
+            } else {
+                mgr.discardBuilder(bufferBuilder);
+            }
+        } catch (Throwable t) {
+            handleInvokeError("VanillaChunkEntityAttrib21.buildMesh", t);
+            mgr.discardBuilder(bufferBuilder);
+        }
+        return mesh;
+    }
+
+    private void handleVertexBufferUploadHead(Object vertexBuffer, Object meshData) {
+        if (vertexBuffer == null) {
+            return;
+        }
+        Thread rt = this.renderThread;
+        if (rt != null && rt != Thread.currentThread()) {
+            return;
+        }
+        if (this.chunkEntityClosePending || this.chunkEntityReleasePending || this.chunkEntityClearPending
+                || !deferredChunkEntityReleases.isEmpty()) {
+            flushPendingChunkEntityMaintenance(this.minecraftInstance, false);
+        }
+        VanillaChunkEntityAttrib21 mgr = this.chunkEntityAttrib;
+        if (mgr == null || mgr.isClosed()) {
+            return;
+        }
+        ensureChunkEntityVaoGetterForOwner(mgr, vertexBuffer);
+        mgr.beginUpload(vertexBuffer, meshData);
+    }
+
+    private void handleVertexBufferUploadTail(Object vertexBuffer) {
+        if (vertexBuffer == null) {
+            return;
+        }
+        Thread rt = this.renderThread;
+        if (rt != null && rt != Thread.currentThread()) {
+            return;
+        }
+        VanillaChunkEntityAttrib21 mgr = this.chunkEntityAttrib;
+        if (mgr == null || mgr.isClosed()) {
+            return;
+        }
+        if (mgr.endUpload(vertexBuffer)) {
+            this.chunkEntityHasTrackedOrPending = true;
+        } else {
+            this.chunkEntityHasTrackedOrPending = (mgr.trackedCount() > 0 || mgr.pendingMeshCount() > 0);
+        }
+    }
+
+    private void handleVertexBufferClose(Object vertexBuffer) {
+        if (vertexBuffer == null) {
+            return;
+        }
+        Thread rt = this.renderThread;
+        if (rt != null && rt != Thread.currentThread()) {
+            enqueueDeferredChunkEntityRelease(vertexBuffer);
+            return;
+        }
+        VanillaChunkEntityAttrib21 mgr = this.chunkEntityAttrib;
+        if (mgr == null || mgr.isClosed()) {
+            return;
+        }
+        mgr.release(vertexBuffer);
+        if (mgr.trackedCount() == 0 && !this.chunkEntityReleasePending && deferredChunkEntityReleases.isEmpty()) {
+            this.chunkEntityHasTrackedOrPending = (mgr.pendingMeshCount() > 0);
+        }
+    }
+
     /** Notification fired after {@code LevelRenderer.setSectionDirty(int, int, int)}. */
     public void onSectionDirty(Object levelRenderer, int sx, int sy, int sz, int versionTag) {
         dirtySectionEvents++;
@@ -2289,6 +3023,7 @@ public final class MinecraftAdapter21
                 clearMarrowScreenOnWorldBoundary();
             }
             requestDestroyShadowResources(false);
+            requestReleaseChunkEntitySidecars(false);
             Path prevWorldDir = runtime.worldDir();
             Path worldDir = resolveWorldRoot(srv);
             if (worldDir != null && prevWorldDir != null && !worldDir.equals(prevWorldDir)) {
@@ -5085,6 +5820,7 @@ public final class MinecraftAdapter21
             }
             if (lvl == null && mc != null && hnd.gMcLevel != null) {
                 requestDestroyShadowResources(false);
+                requestReleaseChunkEntitySidecars(false);
             }
             boolean hasWorldTime = false;
             long worldTime = 0L;
@@ -7810,6 +8546,7 @@ public final class MinecraftAdapter21
             if (conn == null) {
                 creativeTabsSyncedConn = null;
                 requestDestroyShadowResources(false);
+                requestReleaseChunkEntitySidecars(false);
                 return;
             }
             if (creativeTabsSyncedConn == conn) {

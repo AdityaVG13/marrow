@@ -114,6 +114,7 @@ public final class MinecraftAdapter21Test {
         testOpaquePortBusRebuildAndResolverEpoch21();
         testCodecMapWrapDropSuppressionAndScreenWorldSwitch21();
         testScreenClosePauseBlockColorsAndPatchCache21();
+        testVanillaChunkEntityAttrib21EndToEndWiring();
         testRealMvmapAndJarVerification(repoRoot, explicitMvmap, requireReal);
 
         System.out.println("[MinecraftAdapter21Test] passed=" + passed + " failed=" + failed);
@@ -1780,12 +1781,20 @@ public final class MinecraftAdapter21Test {
                 }
                 // Verify supplemental 1.21.1 plans (CustomPacketPayload, ServerGamePacketListenerImpl,
                 // ClientCommonPacketListenerImpl, Block) plus extra hooks on ServerPlayerGameMode and MinecraftServer.
-                checkEq(4, fullPlan.supplementalClassPlans().size(),
-                    "full 1.21.1 client plan has 4 supplemental class plans");
+                checkEq(6, fullPlan.supplementalClassPlans().size(),
+                    "full 1.21.1 client plan has 6 supplemental class plans");
                 checkEq(3, srvPlan.supplementalClassPlans().size(),
-                    "dedicated server 1.21.1 plan has 3 supplemental class plans (omits ClientCommonPacketListenerImpl)");
+                    "dedicated server 1.21.1 plan has 3 supplemental class plans (omits client-only plans)");
                 check(srvPlan.supplementalClassPlanByMojang(Mc21PatchPlan.MOJANG_CLIENT_COMMON_PACKET_LISTENER) == null,
                     "dedicated server 1.21.1 omits ClientCommonPacketListenerImpl");
+                check(srvPlan.supplementalClassPlanByMojang(Mc21PatchPlan.MOJANG_SECTION_COMPILER) == null,
+                    "dedicated server 1.21.1 omits SectionCompiler");
+                check(srvPlan.supplementalClassPlanByMojang(Mc21PatchPlan.MOJANG_VERTEX_BUFFER) == null,
+                    "dedicated server 1.21.1 omits VertexBuffer");
+                check(fullPlan.supplementalClassPlanByMojang(Mc21PatchPlan.MOJANG_SECTION_COMPILER) != null,
+                    "client 1.21.1 includes SectionCompiler supplemental plan");
+                check(fullPlan.supplementalClassPlanByMojang(Mc21PatchPlan.MOJANG_VERTEX_BUFFER) != null,
+                    "client 1.21.1 includes VertexBuffer supplemental plan");
                 int supVerified = 0;
                 for (Mc21PatchPlan.ClassPlan scp : fullPlan.supplementalClassPlans()) {
                     String rt = scp.runtimeOwner();
@@ -3575,6 +3584,10 @@ public final class MinecraftAdapter21Test {
             }
             return 0;
         }
+        volatile byte[] shaderStateResponse;
+        volatile byte[] shaderPackMetaResponse;
+        volatile byte[] shaderBlockEntityLutResponse;
+
         @Override public long query(long kind, long arg, long outAddr, long outCap) {
             if (kind == HostCoreRuntime.QUERY_ABI_SCHEMA_HASH) {
                 HeapRegion dst = find(outAddr);
@@ -3582,6 +3595,42 @@ public final class MinecraftAdapter21Test {
                     dst.putLong(0L, HostAbi.ABI_SCHEMA_HASH);
                 }
                 return 8L;
+            }
+            if (kind == HostAbi.QUERY_SHADER_STATE) {
+                byte[] resp = shaderStateResponse;
+                if (resp == null) {
+                    return 0L;
+                }
+                HeapRegion dst = find(outAddr);
+                if (dst != null && outCap >= resp.length) {
+                    dst.putBytes(0L, resp, 0, resp.length);
+                }
+                return resp.length;
+            }
+            if (kind == HostAbi.QUERY_SHADER_PACK_META) {
+                byte[] resp = shaderPackMetaResponse;
+                if (resp == null) {
+                    return 0L;
+                }
+                HeapRegion dst = find(outAddr);
+                if (dst != null && outCap >= resp.length) {
+                    dst.putBytes(0L, resp, 0, resp.length);
+                }
+                return resp.length;
+            }
+            if (kind == HostAbi.QUERY_SHADER_BLOCK_ENTITY_LUT) {
+                byte[] resp = shaderBlockEntityLutResponse;
+                if (resp == null) {
+                    return 0L;
+                }
+                if (outAddr == 0L || outCap < resp.length) {
+                    return resp.length;
+                }
+                HeapRegion dst = find(outAddr);
+                if (dst != null) {
+                    dst.putBytes(0L, resp, 0, resp.length);
+                }
+                return resp.length;
             }
             return -1L;
         }
@@ -7189,6 +7238,426 @@ public final class MinecraftAdapter21Test {
         } finally {
             ProxyBlockFactory.resetRuntimeStateForTest();
             ProxyItemFactory.clearItemDefs();
+            deleteRecursive(tmp);
+        }
+    }
+
+    static final class FakeMceState {
+        final int id;
+        FakeMceState(int id) { this.id = id; }
+    }
+
+    static final class FakeMceFluid {
+        final FakeMceState legacy;
+        FakeMceFluid(FakeMceState legacy) { this.legacy = legacy; }
+        public FakeMceState g() { return legacy; }
+    }
+
+    static final class FakeMceIdMap {
+        public int a(Object state) {
+            return state instanceof FakeMceState ? ((FakeMceState) state).id : -1;
+        }
+    }
+
+    static final class FakeMceBlock {
+        public static final FakeMceIdMap REG = new FakeMceIdMap();
+    }
+
+    static final class FakeMceMesh {
+        final int vertices;
+        FakeMceMesh(int vertices) { this.vertices = vertices; }
+    }
+
+    static final class FakeMceBufferBuilder {
+        private int f;
+        boolean throwOnBuild;
+        boolean returnNullOnBuild;
+        int buildCalls;
+        void emit(int count) { f += count; }
+        public FakeMceMesh a() {
+            buildCalls++;
+            if (throwOnBuild) {
+                throw new IllegalStateException("boom-build");
+            }
+            if (returnNullOnBuild || f == 0) {
+                return null;
+            }
+            return new FakeMceMesh(f);
+        }
+    }
+
+    static final class FakeMceDispatcher {
+        int liquidCalls;
+        int batchedCalls;
+        boolean throwOnBatched;
+        public void renderLiq(Object pos, Object level, Object consumer, Object blockState, Object fluidState) {
+            liquidCalls++;
+            ((FakeMceBufferBuilder) consumer).emit(4);
+        }
+        public void renderBat(
+            Object blockState, Object pos, Object level, Object pose, Object consumer, boolean checkSides, Object rand
+        ) {
+            batchedCalls++;
+            if (throwOnBatched) {
+                throw new IllegalArgumentException("boom-batched");
+            }
+            ((FakeMceBufferBuilder) consumer).emit(4);
+        }
+    }
+
+    static final class FakeMceVertexBuffer {
+        private int d;
+        FakeMceVertexBuffer(int vaoId) { this.d = vaoId; }
+    }
+
+    static final class RecordingSidecarGl implements VanillaChunkEntityAttrib21.SidecarGl {
+        int nextBuf = 100;
+        int boundVao = 7;
+        int boundArrayBuf = 9;
+        final Map<Integer, byte[]> buffers = new LinkedHashMap<Integer, byte[]>();
+        final Map<Integer, Boolean> vaoAttrib5 = new LinkedHashMap<Integer, Boolean>();
+        final Map<Integer, Integer> vaoAttrib5Vbo = new LinkedHashMap<Integer, Integer>();
+        final java.util.Set<Integer> liveVaos = new java.util.HashSet<Integer>();
+        int genCalls;
+        int deleteCalls;
+        int lastAttrSize;
+        int lastAttrType;
+        boolean lastAttrNorm;
+        int lastAttrStride;
+        long lastAttrOffset;
+
+        @Override public int genBuffers() {
+            genCalls++;
+            int id = nextBuf++;
+            buffers.put(Integer.valueOf(id), new byte[0]);
+            return id;
+        }
+        @Override public void deleteBuffers(int buffer) {
+            deleteCalls++;
+            buffers.remove(Integer.valueOf(buffer));
+        }
+        @Override public void bindBuffer(int target, int buffer) {
+            if (target == VanillaChunkEntityAttrib21.GL_ARRAY_BUFFER) {
+                boundArrayBuf = buffer;
+            }
+        }
+        @Override public void bufferData(int target, ByteBuffer data, int usage) {
+            byte[] copy = new byte[data.remaining()];
+            data.duplicate().get(copy);
+            buffers.put(Integer.valueOf(boundArrayBuf), copy);
+        }
+        @Override public void bindVertexArray(int vao) { boundVao = vao; }
+        @Override public boolean isVertexArray(int vao) { return liveVaos.contains(Integer.valueOf(vao)); }
+        @Override public void enableVertexAttribArray(int index) {
+            if (index == VanillaChunkEntityAttrib21.ATTR_LOC_MC_ENTITY) {
+                vaoAttrib5.put(Integer.valueOf(boundVao), Boolean.TRUE);
+            }
+        }
+        @Override public void disableVertexAttribArray(int index) {
+            if (index == VanillaChunkEntityAttrib21.ATTR_LOC_MC_ENTITY) {
+                vaoAttrib5.put(Integer.valueOf(boundVao), Boolean.FALSE);
+            }
+        }
+        @Override public void vertexAttribPointer(
+            int index, int size, int type, boolean normalized, int stride, long pointerOffset
+        ) {
+            if (index == VanillaChunkEntityAttrib21.ATTR_LOC_MC_ENTITY) {
+                lastAttrSize = size;
+                lastAttrType = type;
+                lastAttrNorm = normalized;
+                lastAttrStride = stride;
+                lastAttrOffset = pointerOffset;
+                vaoAttrib5Vbo.put(Integer.valueOf(boundVao), Integer.valueOf(boundArrayBuf));
+            }
+        }
+        @Override public int getInteger(int pname) {
+            if (pname == VanillaChunkEntityAttrib21.GL_VERTEX_ARRAY_BINDING) {
+                return boundVao;
+            }
+            if (pname == VanillaChunkEntityAttrib21.GL_ARRAY_BUFFER_BINDING) {
+                return boundArrayBuf;
+            }
+            return 0;
+        }
+    }
+
+    private static void testVanillaChunkEntityAttrib21EndToEndWiring() throws Exception {
+        // 1. Partial mappings fail closed without adding incomplete supplemental plans.
+        List<RawEntry> partial = new ArrayList<RawEntry>();
+        partial.add(rawClass(Mc21PatchPlan.MOJANG_SECTION_COMPILER, "sc"));
+        partial.add(rawMethod(Mc21PatchPlan.MOJANG_SECTION_COMPILER, "compile",
+            Mc21PatchPlan.DESC_SECTION_COMPILE, "a", "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"));
+        partial.add(rawClass(Mc21PatchPlan.MOJANG_VERTEX_BUFFER, iname(FakeMceVertexBuffer.class)));
+        partial.add(rawMethod(Mc21PatchPlan.MOJANG_VERTEX_BUFFER, "upload",
+            Mc21PatchPlan.DESC_VERTEX_BUFFER_UPLOAD, "a", "(Ljava/lang/Object;)V"));
+        Mc21PatchPlan partialPlan = Mc21PatchPlan.resolve(
+            SymbolTable.parse(buildMvmap(HostAbi.MC_1_21_1, partial)), false, false, null);
+        checkEq(0, partialPlan.targetClassCount(), "partial MVMAP leaves targetClassCount == 0");
+        checkEq(0, partialPlan.auxiliaryClassPlans().size(), "partial MVMAP leaves auxiliaryClassPlans == 0");
+        check(partialPlan.supplementalClassPlanByMojang(Mc21PatchPlan.MOJANG_SECTION_COMPILER) == null,
+            "partial SectionCompiler mapping fails closed");
+        check(partialPlan.supplementalClassPlanByMojang(Mc21PatchPlan.MOJANG_VERTEX_BUFFER) == null,
+            "partial VertexBuffer mapping (missing close) fails closed");
+
+        // 2. Full fixture mappings for SectionCompiler, BufferBuilder, VertexBuffer, FluidState, Block, IdMap.
+        List<RawEntry> entries = new ArrayList<RawEntry>();
+        String dispName = iname(FakeMceDispatcher.class);
+        String bbName = iname(FakeMceBufferBuilder.class);
+        String meshName = iname(FakeMceMesh.class);
+        String vbName = iname(FakeMceVertexBuffer.class);
+        String fluidName = iname(FakeMceFluid.class);
+        String stateName = iname(FakeMceState.class);
+        String blkName = iname(FakeMceBlock.class);
+        String idMapName = iname(FakeMceIdMap.class);
+        entries.add(rawClass(Mc21PatchPlan.MOJANG_SECTION_COMPILER, "sc"));
+        entries.add(rawMethod(Mc21PatchPlan.MOJANG_SECTION_COMPILER, "compile",
+            Mc21PatchPlan.DESC_SECTION_COMPILE, "a", "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"));
+        entries.add(rawClass(Mc21PatchPlan.MOJANG_BLOCK_RENDER_DISPATCHER, dispName));
+        entries.add(rawMethod(Mc21PatchPlan.MOJANG_BLOCK_RENDER_DISPATCHER, "renderLiquid",
+            Mc21PatchPlan.DESC_RENDER_LIQUID, "renderLiq",
+            "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V"));
+        entries.add(rawMethod(Mc21PatchPlan.MOJANG_BLOCK_RENDER_DISPATCHER, "renderBatched",
+            Mc21PatchPlan.DESC_RENDER_BATCHED, "renderBat",
+            "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;ZLjava/lang/Object;)V"));
+        entries.add(rawClass(Mc21PatchPlan.MOJANG_BUFFER_BUILDER, bbName));
+        entries.add(rawField(Mc21PatchPlan.MOJANG_BUFFER_BUILDER, "vertices", "f", "I"));
+        entries.add(rawMethod(Mc21PatchPlan.MOJANG_BUFFER_BUILDER, "build",
+            Mc21PatchPlan.DESC_BUFFER_BUILDER_BUILD, "a", "()L" + meshName + ";"));
+        entries.add(rawClass(Mc21PatchPlan.MOJANG_VERTEX_BUFFER, vbName));
+        entries.add(rawField(Mc21PatchPlan.MOJANG_VERTEX_BUFFER, "arrayObjectId", "d", "I"));
+        entries.add(rawMethod(Mc21PatchPlan.MOJANG_VERTEX_BUFFER, "upload",
+            Mc21PatchPlan.DESC_VERTEX_BUFFER_UPLOAD, "a", "(L" + meshName + ";)V"));
+        entries.add(rawMethod(Mc21PatchPlan.MOJANG_VERTEX_BUFFER, "close", "()V", "close", "()V"));
+        entries.add(rawClass(Mc21PatchPlan.MOJANG_FLUID_STATE, fluidName));
+        entries.add(rawMethod(Mc21PatchPlan.MOJANG_FLUID_STATE, "createLegacyBlock",
+            Mc21PatchPlan.DESC_FLUID_CREATE_LEGACY_BLOCK, "g", "()L" + stateName + ";"));
+        entries.add(rawClass(Mc21PatchPlan.MOJANG_BLOCK, blkName));
+        entries.add(rawField(Mc21PatchPlan.MOJANG_BLOCK, "BLOCK_STATE_REGISTRY", "REG", "L" + idMapName + ";"));
+        entries.add(rawClass("net/minecraft/core/IdMap", idMapName));
+        entries.add(rawMethod("net/minecraft/core/IdMap", "getId", "(Ljava/lang/Object;)I", "a", "(Ljava/lang/Object;)I"));
+
+        Path tmp = Files.createTempDirectory("marrow-mce21-");
+        MockBackend b = new MockBackend();
+        HostCoreRuntime rt = new HostCoreRuntime(b, tmp, HostAbi.MC_1_21_1, true, false, false);
+        RecordingSidecarGl gl = new RecordingSidecarGl();
+        final AtomicInteger rebuilds = new AtomicInteger();
+        MinecraftAdapter21 ad = new MinecraftAdapter21(rt);
+        try {
+            rt.loadMappings(buildMvmap(HostAbi.MC_1_21_1, entries));
+            rt.init(0L);
+            rt.setChunkRebuildListener(new Runnable() {
+                @Override public void run() { rebuilds.incrementAndGet(); }
+            });
+            ad.setChunkEntityGlForTest(gl);
+            ad.install();
+
+            // Inactive fast path: no manager created, upload gate false, underlying calls execute untouched.
+            check(ad.chunkEntityAttribForTest() == null, "no VanillaChunkEntityAttrib21 before LUT activates");
+            check(!MarrowBridge.chunkEntityUploadActive, "upload gate false while inactive");
+            FakeMceDispatcher disp = new FakeMceDispatcher();
+            FakeMceBufferBuilder bb0 = new FakeMceBufferBuilder();
+            FakeMceState water = new FakeMceState(2);
+            FakeMceState grass = new FakeMceState(3);
+            FakeMceState slab = new FakeMceState(4);
+            FakeMceState custom = new FakeMceState(5);
+            FakeMceFluid waterFluid = new FakeMceFluid(water);
+            MarrowBridge.redirectSectionRenderBatched(disp, grass, null, null, null, bb0, true, null);
+            Object mesh0 = MarrowBridge.redirectSectionBuildMesh(bb0);
+            checkEq(1, disp.batchedCalls, "inactive renderBatched forwarded");
+            checkEq(1, bb0.buildCalls, "inactive buildMesh forwarded");
+            check(mesh0 instanceof FakeMceMesh, "inactive buildMesh returns MeshData");
+            checkEq(0, gl.genCalls, "inactive path creates zero GL buffers");
+
+            // Activate shader pack LUT (2 -> 32000, 3 -> 10005, 4 -> 0, 5 -> 50000).
+            byte[] meta = new byte[HostAbi.SHADER_PACK_META_BYTES];
+            Xxh64.putLe32(meta, 0, 32000);
+            Xxh64.putLe32(meta, 8, 1);
+            Xxh64.putLe32(meta, 12, 3);
+            byte[] lut = new byte[12];
+            lut[4] = (byte) (32000 & 0xFF); lut[5] = (byte) ((32000 >>> 8) & 0xFF);
+            lut[6] = (byte) (10005 & 0xFF); lut[7] = (byte) ((10005 >>> 8) & 0xFF);
+            lut[10] = (byte) (50000 & 0xFF); lut[11] = (byte) ((50000 >>> 8) & 0xFF);
+            b.shaderPackMetaResponse = meta;
+            b.shaderBlockEntityLutResponse = lut;
+            check(rt.pollShaderPackMeta(), "pollShaderPackMeta activates LUT");
+            VanillaChunkEntityAttrib21 mgr = ad.chunkEntityAttribForTest();
+            check(mgr != null && mgr.hasActiveLut(), "VanillaChunkEntityAttrib21 created with active LUT");
+            checkEq(1, mgr.lutEpoch(), "manager LUT epoch == 1");
+            check(MarrowBridge.chunkEntityUploadActive, "upload gate true while LUT active");
+            ad.onFrameBegin(null);
+            checkEq(1, rebuilds.get(), "allChanged triggered on LUT empty -> populated");
+
+            // Record waterlogged slab fluid (uses fluidState.createLegacyBlock() -> 32000),
+            // grass (10005), unmapped slab (0), and unsigned high u16 custom block (50000).
+            FakeMceBufferBuilder bb1 = new FakeMceBufferBuilder();
+            MarrowBridge.redirectSectionRenderLiquid(disp, null, null, bb1, slab, waterFluid);
+            MarrowBridge.redirectSectionRenderBatched(disp, grass, null, null, null, bb1, true, null);
+            MarrowBridge.redirectSectionRenderBatched(disp, slab, null, null, null, bb1, true, null);
+            MarrowBridge.redirectSectionRenderBatched(disp, custom, null, null, null, bb1, true, null);
+            Object mesh1 = MarrowBridge.redirectSectionBuildMesh(bb1);
+            check(mesh1 instanceof FakeMceMesh && ((FakeMceMesh) mesh1).vertices == 16, "built 16-vertex mesh");
+            checkEq(1, mgr.pendingMeshCount(), "1 pending staged mesh");
+
+            // Upload onto VAO 42 and verify GL binding, pointer, saved state restoration, and bytes.
+            gl.liveVaos.add(Integer.valueOf(42));
+            FakeMceVertexBuffer vb1 = new FakeMceVertexBuffer(42);
+            MarrowBridge.onVertexBufferUploadHead(vb1, mesh1);
+            MarrowBridge.onVertexBufferUploadTail(vb1);
+            checkEq(0, mgr.pendingMeshCount(), "staged mesh consumed on upload");
+            checkEq(1, mgr.trackedCount(), "1 tracked VAO");
+            checkEq(7, gl.boundVao, "caller VAO binding restored");
+            checkEq(9, gl.boundArrayBuf, "caller GL_ARRAY_BUFFER binding restored");
+            checkEq(Boolean.TRUE, gl.vaoAttrib5.get(Integer.valueOf(42)), "attrib 5 enabled on VAO 42");
+            checkEq(1, gl.lastAttrSize, "attrib 5 size == 1");
+            checkEq(VanillaChunkEntityAttrib21.GL_UNSIGNED_SHORT, gl.lastAttrType, "attrib 5 GL_UNSIGNED_SHORT");
+            check(!gl.lastAttrNorm, "attrib 5 normalized == false");
+            checkEq(2, gl.lastAttrStride, "attrib 5 stride == 2");
+            checkEq(0L, gl.lastAttrOffset, "attrib 5 offset == 0");
+            int vbo1 = mgr.bufferIdForOwner(vb1);
+            byte[] uploaded = gl.buffers.get(Integer.valueOf(vbo1));
+            check(uploaded != null && uploaded.length == 32, "uploaded 16 * 2 = 32 bytes");
+            ByteBuffer ubb = ByteBuffer.wrap(uploaded).order(ByteOrder.nativeOrder());
+            checkEq(32000, ubb.getShort(0) & 0xFFFF, "fluid vertex 0 == 32000");
+            checkEq(32000, ubb.getShort(6) & 0xFFFF, "fluid vertex 3 == 32000");
+            checkEq(10005, ubb.getShort(8) & 0xFFFF, "grass vertex 4 == 10005");
+            checkEq(0, ubb.getShort(16) & 0xFFFF, "unmapped slab vertex 8 == 0");
+            checkEq(50000, ubb.getShort(24) & 0xFFFF, "custom vertex 12 == 50000");
+
+            // Close vb1 deletes its sidecar VBO.
+            MarrowBridge.onVertexBufferClose(vb1);
+            checkEq(0, mgr.trackedCount(), "close released vb1");
+            check(!gl.buffers.containsKey(Integer.valueOf(vbo1)), "vb1 VBO deleted");
+
+            // Off-render-thread close defers release until onFrameBegin on the render thread.
+            gl.liveVaos.add(Integer.valueOf(43));
+            final FakeMceVertexBuffer vb2 = new FakeMceVertexBuffer(43);
+            FakeMceBufferBuilder bb2 = new FakeMceBufferBuilder();
+            MarrowBridge.redirectSectionRenderBatched(disp, grass, null, null, null, bb2, true, null);
+            Object mesh2 = MarrowBridge.redirectSectionBuildMesh(bb2);
+            MarrowBridge.onVertexBufferUploadHead(vb2, mesh2);
+            MarrowBridge.onVertexBufferUploadTail(vb2);
+            int delBefore = gl.deleteCalls;
+            Thread worker = new Thread(new Runnable() {
+                @Override public void run() { MarrowBridge.onVertexBufferClose(vb2); }
+            });
+            worker.start();
+            worker.join(5000L);
+            checkEq(delBefore, gl.deleteCalls, "off-thread close does not call glDeleteBuffers off-thread");
+            ad.onFrameBegin(null);
+            checkEq(delBefore + 1, gl.deleteCalls, "onFrameBegin drains deferred off-thread close");
+            checkEq(0, mgr.trackedCount(), "deferred release cleared trackedCount");
+
+            // World unload calls releaseAll (disables attrib 5 on live VAO, keeps manager open & LUT active).
+            gl.liveVaos.add(Integer.valueOf(44));
+            FakeMceVertexBuffer vb3 = new FakeMceVertexBuffer(44);
+            FakeMceBufferBuilder bb3 = new FakeMceBufferBuilder();
+            MarrowBridge.redirectSectionRenderBatched(disp, grass, null, null, null, bb3, true, null);
+            Object mesh3 = MarrowBridge.redirectSectionBuildMesh(bb3);
+            MarrowBridge.onVertexBufferUploadHead(vb3, mesh3);
+            MarrowBridge.onVertexBufferUploadTail(vb3);
+            ad.onWorldUnload();
+            checkEq(0, mgr.trackedCount(), "onWorldUnload released tracked VBOs");
+            checkEq(Boolean.FALSE, gl.vaoAttrib5.get(Integer.valueOf(44)), "onWorldUnload disabled attrib 5 on VAO 44");
+            check(!mgr.isClosed() && mgr.hasActiveLut(), "onWorldUnload keeps manager open and LUT active");
+
+            // Pack deactivation (empty LUT) releases VBOs, clears upload gate, latches rebuild.
+            gl.liveVaos.add(Integer.valueOf(45));
+            FakeMceVertexBuffer vb4 = new FakeMceVertexBuffer(45);
+            FakeMceBufferBuilder bb4 = new FakeMceBufferBuilder();
+            MarrowBridge.redirectSectionRenderBatched(disp, grass, null, null, null, bb4, true, null);
+            Object mesh4 = MarrowBridge.redirectSectionBuildMesh(bb4);
+            MarrowBridge.onVertexBufferUploadHead(vb4, mesh4);
+            MarrowBridge.onVertexBufferUploadTail(vb4);
+            b.shaderPackMetaResponse = null;
+            rt.pollShaderPackMeta();
+            checkEq(0, mgr.trackedCount(), "deactivation released vb4");
+            check(!mgr.hasActiveLut(), "deactivation cleared LUT");
+            check(!MarrowBridge.chunkEntityUploadActive, "deactivation cleared upload gate");
+            ad.onFrameBegin(null);
+            checkEq(2, rebuilds.get(), "allChanged triggered on LUT populated -> empty");
+
+            // Exception propagation preserves Minecraft exceptions and discards aborted builders.
+            b.shaderPackMetaResponse = meta;
+            rt.pollShaderPackMeta();
+            disp.throwOnBatched = true;
+            boolean caughtBat = false;
+            try {
+                MarrowBridge.redirectSectionRenderBatched(disp, grass, null, null, null, new FakeMceBufferBuilder(), true, null);
+            } catch (IllegalArgumentException expected) {
+                caughtBat = "boom-batched".equals(expected.getMessage());
+            }
+            disp.throwOnBatched = false;
+            check(caughtBat, "renderBatched exception rethrown verbatim");
+
+            FakeMceBufferBuilder bbErr = new FakeMceBufferBuilder();
+            MarrowBridge.redirectSectionRenderBatched(disp, grass, null, null, null, bbErr, true, null);
+            bbErr.throwOnBuild = true;
+            boolean caughtBuild = false;
+            try {
+                MarrowBridge.redirectSectionBuildMesh(bbErr);
+            } catch (IllegalStateException expected) {
+                caughtBuild = "boom-build".equals(expected.getMessage());
+            }
+            check(caughtBuild, "buildMesh exception rethrown verbatim");
+            checkEq(0, mgr.pendingMeshCount(), "aborted buildMesh staged nothing");
+
+            // onShutdown closes manager and releases remaining VBOs.
+            gl.liveVaos.add(Integer.valueOf(46));
+            FakeMceVertexBuffer vb5 = new FakeMceVertexBuffer(46);
+            FakeMceBufferBuilder bb5 = new FakeMceBufferBuilder();
+            MarrowBridge.redirectSectionRenderBatched(disp, grass, null, null, null, bb5, true, null);
+            Object mesh5 = MarrowBridge.redirectSectionBuildMesh(bb5);
+            MarrowBridge.onVertexBufferUploadHead(vb5, mesh5);
+            MarrowBridge.onVertexBufferUploadTail(vb5);
+            ad.onShutdown(null);
+            check(mgr.isClosed(), "onShutdown closed VanillaChunkEntityAttrib21");
+            check(ad.chunkEntityAttribForTest() == null, "onShutdown cleared manager reference");
+            check(gl.buffers.isEmpty(), "zero leaked sidecar GL buffers after onShutdown");
+            check(!MarrowBridge.chunkEntityUploadActive, "upload gate false after onShutdown");
+
+            // After uninstall, fallback invoker still runs underlying renderBatched for in-flight workers.
+            ad.uninstall();
+            check(MarrowBridge.chunkEntityHook21 == null, "uninstall cleared chunkEntityHook21");
+            int batBefore = disp.batchedCalls;
+            MarrowBridge.redirectSectionRenderBatched(disp, grass, null, null, null, new FakeMceBufferBuilder(), true, null);
+            checkEq(batBefore + 1, disp.batchedCalls, "fallback invoker runs renderBatched after uninstall");
+
+            // Full onFrameBegin -> onShaderFrameBegin -> syncShaderStageFbosLocked auto-sync path.
+            MockBackend bLive = new MockBackend();
+            HostCoreRuntime rtLive = new HostCoreRuntime(
+                bLive, tmp.resolve("live-sync"), HostAbi.MC_1_21_1, true, false, false);
+            RecordingSidecarGl glLive = new RecordingSidecarGl();
+            MinecraftAdapter21 adLive = new MinecraftAdapter21(rtLive);
+            try {
+                rtLive.loadMappings(buildMvmap(HostAbi.MC_1_21_1, entries));
+                rtLive.setGbufferGlCallbacksForTest(new V9ShadowGl());
+                rtLive.init(1L);
+                adLive.setChunkEntityGlForTest(glLive);
+                adLive.install();
+                int[] progs = new int[ShaderGbufferBridge.STAGE_TABLE_SIZE];
+                progs[ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN] = 15;
+                byte[] stateOn = new byte[HostAbi.SHADER_STATE_WIRE_BYTES];
+                NativeShaderBridge.ShaderState.encode(
+                    true, HostAbi.SHADER_STATE_FLAG_GBUFFERS, 1024, 15, 0, 0, progs, stateOn, 0);
+                bLive.shaderStateResponse = stateOn;
+                bLive.shaderPackMetaResponse = meta;
+                bLive.shaderBlockEntityLutResponse = lut;
+                adLive.onFrameBegin(null);
+                VanillaChunkEntityAttrib21 liveMgr = adLive.chunkEntityAttribForTest();
+                check(liveMgr != null && liveMgr.hasActiveLut(), "onFrameBegin auto-synced LUT via onShaderFrameBegin");
+                adLive.onFrameEnd(null);
+                bLive.shaderStateResponse = null;
+                adLive.onFrameBegin(null);
+                check(!liveMgr.hasActiveLut(), "onFrameBegin cleared LUT when shader state disabled");
+                adLive.onFrameEnd(null);
+            } finally {
+                adLive.uninstall();
+                rtLive.shutdown();
+            }
+        } finally {
+            ad.uninstall();
+            MarrowBridge.setSectionCompilerFallback21(null);
+            rt.shutdown();
             deleteRecursive(tmp);
         }
     }

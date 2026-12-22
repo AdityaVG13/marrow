@@ -73,6 +73,7 @@ public final class HostCoreRuntimeTest {
             testShaderPackMetaRemotePayloadAndDestroyDropGuard(tmp);
             testWaterEntitySyncClientTickPollGuardAndBatchMetaPoison(tmp);
             testPortBusSerializerDeltaRingWorldSwitchCappedPoisonAndOldLightingRebuild(tmp);
+            testBlockEntityLutQueryPublishingAndChunkRebuild(tmp);
             System.out.println("[HostCoreRuntimeTest] PASS (" + passed + " checks)");
         } finally {
             deleteRecursive(tmp);
@@ -1504,6 +1505,10 @@ public final class HostCoreRuntimeTest {
         final AtomicInteger shaderStageFbosQueries = new AtomicInteger();
         volatile byte[] shaderPackMetaResponse;
         final AtomicInteger shaderPackMetaQueries = new AtomicInteger();
+        volatile byte[] shaderBlockEntityLutResponse;
+        volatile long shaderBlockEntityLutOverrideProbe = Long.MIN_VALUE;
+        final AtomicInteger shaderBlockEntityLutProbeQueries = new AtomicInteger();
+        final AtomicInteger shaderBlockEntityLutCopyQueries = new AtomicInteger();
         volatile RuntimeException dispatchThrow;
         volatile byte[] clotSectionResponse;
         volatile String rejectConfigKey;
@@ -1609,6 +1614,30 @@ public final class HostCoreRuntimeTest {
                 }
                 HeapRegion dst = regions.get(Long.valueOf(outAddr));
                 if (dst != null && outCap >= resp.length) {
+                    dst.putBytes(0L, resp, 0, resp.length);
+                }
+                return resp.length;
+            }
+            if (kind == HostAbi.QUERY_SHADER_BLOCK_ENTITY_LUT) {
+                long overrideProbe = shaderBlockEntityLutOverrideProbe;
+                if (outAddr == 0L && outCap == 0L) {
+                    shaderBlockEntityLutProbeQueries.incrementAndGet();
+                    if (overrideProbe != Long.MIN_VALUE) {
+                        return overrideProbe;
+                    }
+                    byte[] resp = shaderBlockEntityLutResponse;
+                    return resp == null ? 0L : resp.length;
+                }
+                shaderBlockEntityLutCopyQueries.incrementAndGet();
+                byte[] resp = shaderBlockEntityLutResponse;
+                if (resp == null) {
+                    return 0L;
+                }
+                if (outCap < resp.length) {
+                    return resp.length;
+                }
+                HeapRegion dst = regions.get(Long.valueOf(outAddr));
+                if (dst != null) {
                     dst.putBytes(0L, resp, 0, resp.length);
                 }
                 return resp.length;
@@ -6083,6 +6112,173 @@ public final class HostCoreRuntimeTest {
             rtDed.init(0L);
             rtDed.setConfig(HostCoreRuntime.CFG_BLOODSTREAM_OLD_LIGHTING_DISABLED, "1");
             check(!rtDed.hasPendingOldLightingChunkRebuild(), "dedicated server never latches chunk rebuild");
+        } finally {
+            rtDed.shutdown();
+        }
+    }
+
+    private static void testBlockEntityLutQueryPublishingAndChunkRebuild(Path tmp) throws Exception {
+        byte[] map21 = buildMvmap(
+            HostAbi.MC_1_21_1,
+            new String[0][],
+            new String[][] {
+                { "net/minecraft/client/Minecraft", "level", "r", "Ljava/lang/Object;" },
+                { "net/minecraft/client/Minecraft", "levelRenderer", "f", "Ljava/lang/Object;" }
+            },
+            new String[][] {
+                { "net/minecraft/client/renderer/LevelRenderer", "allChanged", "()V", "f", "()V" }
+            });
+        MockBackend b = new MockBackend();
+        HostCoreRuntime rt = new HostCoreRuntime(b, tmp.resolve("lut-poll"), HostAbi.MC_1_21_1, true, false, false);
+        FakeMc21 mc = new FakeMc21();
+        mc.r = new Object();
+        final AtomicInteger notifyCount = new AtomicInteger();
+        final AtomicInteger lastEpoch = new AtomicInteger(-1);
+        final AtomicReference<short[]> lastLut = new AtomicReference<short[]>();
+        rt.setBlockEntityLutListener(new HostCoreRuntime.BlockEntityLutListener() {
+            @Override
+            public void onBlockEntityLutChanged(int epoch, short[] lut) {
+                notifyCount.incrementAndGet();
+                lastEpoch.set(epoch);
+                lastLut.set(lut != null ? lut.clone() : null);
+            }
+        });
+        try {
+            rt.loadMappings(map21);
+            rt.init(1L);
+
+            // Empty/inactive meta -> no LUT, no rebuild.
+            byte[] meta = new byte[HostAbi.SHADER_PACK_META_BYTES];
+            Xxh64.putLe32(meta, 0, 0);
+            Xxh64.putLe32(meta, 4, 0);
+            Xxh64.putLe32(meta, 8, 1);
+            Xxh64.putLe32(meta, 12, 12);
+            b.shaderPackMetaResponse = meta;
+            b.shaderBlockEntityLutResponse = null;
+            check(rt.pollShaderPackMeta(), "poll meta succeeds with null LUT");
+            check(!rt.hasBlockEntityLut(), "null LUT stays inactive");
+            checkEq(0, notifyCount.get(), "listener not called for empty LUT");
+            check(!rt.hasPendingOldLightingChunkRebuild(), "empty LUT does not trigger rebuild");
+
+            // All-zero LUT -> treated as empty, no rebuild.
+            b.shaderBlockEntityLutResponse = new byte[8];
+            check(rt.pollShaderPackMeta(), "poll meta succeeds with all-zero LUT");
+            check(!rt.hasBlockEntityLut(), "all-zero LUT stays inactive");
+            checkEq(0, notifyCount.get(), "listener not called for all-zero LUT");
+            check(!rt.hasPendingOldLightingChunkRebuild(), "all-zero LUT does not trigger rebuild");
+
+            // Non-empty LUT (including unsigned > 32767) -> 2-call probe+copy, published, rebuild latched.
+            byte[] lut1 = new byte[8];
+            lut1[0] = 0; lut1[1] = 0;
+            lut1[2] = (byte) (32000 & 0xFF); lut1[3] = (byte) ((32000 >>> 8) & 0xFF);
+            lut1[4] = (byte) (10005 & 0xFF); lut1[5] = (byte) ((10005 >>> 8) & 0xFF);
+            lut1[6] = (byte) (45000 & 0xFF); lut1[7] = (byte) ((45000 >>> 8) & 0xFF);
+            b.shaderBlockEntityLutResponse = lut1;
+            int probesBefore = b.shaderBlockEntityLutProbeQueries.get();
+            int copiesBefore = b.shaderBlockEntityLutCopyQueries.get();
+            check(rt.pollShaderPackMeta(), "poll meta loads non-empty LUT");
+            checkEq(probesBefore + 1, b.shaderBlockEntityLutProbeQueries.get(), "1 size-probe call");
+            checkEq(copiesBefore + 1, b.shaderBlockEntityLutCopyQueries.get(), "1 copy call");
+            check(rt.hasBlockEntityLut(), "LUT active after non-empty poll");
+            checkEq(1, rt.blockEntityLutEpoch(), "LUT epoch == 1");
+            checkEq(1, notifyCount.get(), "listener notified once on activation");
+            checkEq(1, lastEpoch.get(), "listener epoch == 1");
+            short[] got1 = lastLut.get();
+            check(got1 != null && got1.length == 4, "decoded 4 entries");
+            checkEq(0, got1[0] & 0xFFFF, "entry 0 == 0");
+            checkEq(32000, got1[1] & 0xFFFF, "entry 1 == 32000");
+            checkEq(10005, got1[2] & 0xFFFF, "entry 2 == 10005");
+            checkEq(45000, got1[3] & 0xFFFF, "entry 3 == 45000 (unsigned u16)");
+            check(rt.hasPendingOldLightingChunkRebuild(), "empty -> populated latches chunk rebuild");
+            rt.onFrameBegin(mc);
+            checkEq(1, mc.f.rebuilds, "allChanged invoked once after LUT activation");
+
+            // Same epoch with active LUT -> skipped (zero extra queries or rebuilds).
+            check(rt.pollShaderPackMeta(), "repeat poll with same epoch");
+            checkEq(probesBefore + 1, b.shaderBlockEntityLutProbeQueries.get(), "no re-probe on same epoch");
+            checkEq(copiesBefore + 1, b.shaderBlockEntityLutCopyQueries.get(), "no re-copy on same epoch");
+            checkEq(1, notifyCount.get(), "listener not re-notified on same epoch");
+            check(!rt.hasPendingOldLightingChunkRebuild(), "no rebuild on same epoch");
+
+            // Large LUT (> 4096 B) + epoch bump -> grows queryBuf, publishes, rebuilds once.
+            int bigCount = 3000;
+            byte[] lutBig = new byte[bigCount * 2];
+            lutBig[2 * 2999] = (byte) (54321 & 0xFF);
+            lutBig[2 * 2999 + 1] = (byte) ((54321 >>> 8) & 0xFF);
+            b.shaderBlockEntityLutResponse = lutBig;
+            Xxh64.putLe32(meta, 8, 2);
+            check(rt.pollShaderPackMeta(), "poll meta on epoch 2");
+            checkEq(2, rt.blockEntityLutEpoch(), "LUT epoch == 2");
+            checkEq(2, notifyCount.get(), "listener notified on epoch bump");
+            short[] snapBig = rt.blockEntityLutSnapshot();
+            check(snapBig != null && snapBig.length == bigCount, "large LUT decoded (3000 entries)");
+            checkEq(54321, snapBig[2999] & 0xFFFF, "last entry of large LUT preserved");
+            rt.onClientTick(mc, HostAbi.MC_1_21_1);
+            checkEq(2, mc.f.rebuilds, "allChanged invoked on epoch bump");
+
+            // Late-registered listener receives immediate replay.
+            final AtomicInteger lateEpoch = new AtomicInteger(-1);
+            final AtomicInteger lateLen = new AtomicInteger(-1);
+            rt.setBlockEntityLutListener(new HostCoreRuntime.BlockEntityLutListener() {
+                @Override
+                public void onBlockEntityLutChanged(int epoch, short[] lut) {
+                    lateEpoch.set(epoch);
+                    lateLen.set(lut != null ? lut.length : 0);
+                }
+            });
+            checkEq(2, lateEpoch.get(), "late listener replayed epoch 2");
+            checkEq(bigCount, lateLen.get(), "late listener replayed LUT length");
+
+            // Restore original listener (which also replays once -> notifyCount becomes 3).
+            rt.setBlockEntityLutListener(new HostCoreRuntime.BlockEntityLutListener() {
+                @Override
+                public void onBlockEntityLutChanged(int epoch, short[] lut) {
+                    notifyCount.incrementAndGet();
+                    lastEpoch.set(epoch);
+                    lastLut.set(lut != null ? lut.clone() : null);
+                }
+            });
+            int nAfterRestore = notifyCount.get();
+
+            // Odd byte length warns and clears LUT.
+            b.shaderBlockEntityLutOverrideProbe = 5L;
+            Xxh64.putLe32(meta, 8, 3);
+            check(rt.pollShaderPackMeta(), "meta succeeds even when LUT length is odd");
+            b.shaderBlockEntityLutOverrideProbe = Long.MIN_VALUE;
+            check(!rt.hasBlockEntityLut(), "odd LUT length clears active LUT");
+            check(lastLut.get() == null, "listener notified with null on clear");
+            checkEq(nAfterRestore + 1, notifyCount.get(), "listener notified once on clear");
+            check(hasDiag(rt.diagnostics(), HostDiagRing.Severity.WARN, "SHADER_BLOCK_ENTITY_LUT_BAD_LENGTH"),
+                "odd LUT length logs SHADER_BLOCK_ENTITY_LUT_BAD_LENGTH");
+            rt.onFrameBegin(mc);
+            checkEq(3, mc.f.rebuilds, "populated -> empty latches and runs allChanged");
+
+            // Re-activate then shut down -> clears LUT without latching chunk rebuild.
+            b.shaderBlockEntityLutResponse = lut1;
+            Xxh64.putLe32(meta, 8, 4);
+            rt.pollShaderPackMeta();
+            rt.onFrameBegin(mc);
+            checkEq(4, mc.f.rebuilds, "re-activation rebuilds once");
+            check(rt.hasBlockEntityLut(), "LUT active before shutdown");
+        } finally {
+            rt.shutdown();
+        }
+        check(!rt.hasBlockEntityLut(), "shutdown clears LUT");
+        check(lastLut.get() == null, "shutdown notifies listener with null");
+        check(!rt.hasPendingOldLightingChunkRebuild(), "shutdown does not latch chunk rebuild");
+
+        // Dedicated server never latches chunk rebuild on LUT activation.
+        MockBackend bDed = new MockBackend();
+        HostCoreRuntime rtDed = new HostCoreRuntime(bDed, tmp.resolve("lut-ded"), HostAbi.MC_1_21_1, true, false, true);
+        try {
+            rtDed.init(0L);
+            byte[] meta = new byte[HostAbi.SHADER_PACK_META_BYTES];
+            Xxh64.putLe32(meta, 8, 1);
+            Xxh64.putLe32(meta, 12, 1);
+            bDed.shaderPackMetaResponse = meta;
+            bDed.shaderBlockEntityLutResponse = new byte[] { 1, 0 };
+            rtDed.pollShaderPackMeta();
+            check(!rtDed.hasPendingOldLightingChunkRebuild(), "dedicated server never latches LUT rebuild");
         } finally {
             rtDed.shutdown();
         }

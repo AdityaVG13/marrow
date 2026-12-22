@@ -1,5 +1,6 @@
 package com.marrow.bridge;
 
+import java.lang.invoke.MethodHandle;
 import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import java.nio.FloatBuffer;
@@ -54,6 +55,12 @@ public final class MarrowBridge {
     public static volatile DefaultAttributesWrapper defaultAttributesWrapper;
     /** Optional wrapper invoked by patched {@code CustomPacketPayload.codec} after collecting the vanilla map. */
     public static volatile CustomPayloadCodecMapWrapper customPayloadCodecMapWrapper;
+    /** Optional 1.21.1 listener for per-vertex {@code mc_Entity} sidecar VBO recording and lifecycle. */
+    public static volatile ChunkEntityHook21 chunkEntityHook21;
+    /** Retained fallback invokers so in-flight 1.21.1 section compiles complete cleanly across uninstall. */
+    private static volatile SectionCompilerFallback21 sectionCompilerFallback21;
+    /** Fast gate skipping {@code VertexBuffer.upload}/{@code close} dispatch when no sidecar work is active. */
+    public static volatile boolean chunkEntityUploadActive = false;
 
     private static final AtomicLong ERROR_COUNT = new AtomicLong();
     private static volatile Throwable lastError;
@@ -116,6 +123,53 @@ public final class MarrowBridge {
     /** Optional host-side wrapper for the {@code CustomPacketPayload.codec} lookup map. */
     public interface CustomPayloadCodecMapWrapper {
         Map<?, ?> wrap(Map<?, ?> vanillaCodecMap);
+    }
+
+    /**
+     * Listener installed by the Minecraft 1.21.1 adapter to record per-vertex {@code mc_Entity}
+     * sidecar attributes during {@code SectionCompiler.compile} and manage VBO lifecycle on
+     * {@code VertexBuffer.upload} and {@code VertexBuffer.close}.
+     */
+    public interface ChunkEntityHook21 {
+        void renderLiquid(
+            Object dispatcher, Object pos, Object level, Object consumer, Object blockState, Object fluidState
+        ) throws Throwable;
+
+        void renderBatched(
+            Object dispatcher, Object blockState, Object pos, Object level,
+            Object poseStack, Object consumer, boolean checkSides, Object random
+        ) throws Throwable;
+
+        Object buildMesh(Object bufferBuilder) throws Throwable;
+
+        void onVertexBufferUploadHead(Object vertexBuffer, Object meshData);
+
+        void onVertexBufferUploadTail(Object vertexBuffer);
+
+        void onVertexBufferClose(Object vertexBuffer);
+    }
+
+    /** Immutable fallback invokers for {@code SectionCompiler.compile} redirects when no hook is installed. */
+    public static final class SectionCompilerFallback21 {
+        public final Class<?> dispatcherClass;
+        public final Class<?> bufferBuilderClass;
+        public final MethodHandle renderLiquid;
+        public final MethodHandle renderBatched;
+        public final MethodHandle buildMesh;
+
+        public SectionCompilerFallback21(
+            Class<?> dispatcherClass,
+            Class<?> bufferBuilderClass,
+            MethodHandle renderLiquid,
+            MethodHandle renderBatched,
+            MethodHandle buildMesh
+        ) {
+            this.dispatcherClass = dispatcherClass;
+            this.bufferBuilderClass = bufferBuilderClass;
+            this.renderLiquid = renderLiquid;
+            this.renderBatched = renderBatched;
+            this.buildMesh = buildMesh;
+        }
     }
 
     /** Primary version-neutral dispatcher registered by the Marrow host agent. */
@@ -2842,6 +2896,166 @@ public final class MarrowBridge {
             reportError("queryClotSection", t);
             return null;
         }
+    }
+
+    /** Installs or clears the optional 1.21.1 {@link ChunkEntityHook21} callback. */
+    public static void setChunkEntityHook21(ChunkEntityHook21 hook) {
+        chunkEntityHook21 = hook;
+        if (hook == null) {
+            chunkEntityUploadActive = false;
+        }
+    }
+
+    /** Clears {@link #chunkEntityHook21} only if it currently references {@code expected}. */
+    public static void clearChunkEntityHook21If(ChunkEntityHook21 expected) {
+        if (expected != null && chunkEntityHook21 == expected) {
+            chunkEntityHook21 = null;
+            chunkEntityUploadActive = false;
+        }
+    }
+
+    /** Updates the fast-path gate guarding {@code VertexBuffer.upload}/{@code close} trampolines. */
+    public static void setChunkEntityUploadActive(boolean active) {
+        chunkEntityUploadActive = active && chunkEntityHook21 != null;
+    }
+
+    /** Installs or clears fallback {@code SectionCompiler.compile} invokers. */
+    public static void setSectionCompilerFallback21(SectionCompilerFallback21 fallback) {
+        sectionCompilerFallback21 = fallback;
+    }
+
+    /**
+     * Redirect trampoline replacing {@code BlockRenderDispatcher.renderLiquid} inside patched
+     * Minecraft 1.21.1 {@code SectionCompiler.compile}.
+     */
+    public static void redirectSectionRenderLiquid(
+        Object dispatcher, Object pos, Object level, Object consumer, Object blockState, Object fluidState
+    ) {
+        ChunkEntityHook21 h = chunkEntityHook21;
+        if (h != null) {
+            try {
+                h.renderLiquid(dispatcher, pos, level, consumer, blockState, fluidState);
+                return;
+            } catch (Throwable t) {
+                throw sneakyThrow(t);
+            }
+        }
+        SectionCompilerFallback21 fb = sectionCompilerFallback21;
+        if (fb != null && fb.renderLiquid != null && dispatcher != null
+                && (fb.dispatcherClass == null || fb.dispatcherClass.isInstance(dispatcher))) {
+            try {
+                fb.renderLiquid.invokeExact(dispatcher, pos, level, consumer, blockState, fluidState);
+            } catch (Throwable t) {
+                throw sneakyThrow(t);
+            }
+        }
+    }
+
+    /**
+     * Redirect trampoline replacing {@code BlockRenderDispatcher.renderBatched} inside patched
+     * Minecraft 1.21.1 {@code SectionCompiler.compile}.
+     */
+    public static void redirectSectionRenderBatched(
+        Object dispatcher, Object blockState, Object pos, Object level,
+        Object poseStack, Object consumer, boolean checkSides, Object random
+    ) {
+        ChunkEntityHook21 h = chunkEntityHook21;
+        if (h != null) {
+            try {
+                h.renderBatched(dispatcher, blockState, pos, level, poseStack, consumer, checkSides, random);
+                return;
+            } catch (Throwable t) {
+                throw sneakyThrow(t);
+            }
+        }
+        SectionCompilerFallback21 fb = sectionCompilerFallback21;
+        if (fb != null && fb.renderBatched != null && dispatcher != null
+                && (fb.dispatcherClass == null || fb.dispatcherClass.isInstance(dispatcher))) {
+            try {
+                fb.renderBatched.invokeExact(
+                    dispatcher, blockState, pos, level, poseStack, consumer, checkSides, random);
+            } catch (Throwable t) {
+                throw sneakyThrow(t);
+            }
+        }
+    }
+
+    /**
+     * Redirect trampoline replacing {@code BufferBuilder.build()} inside patched
+     * Minecraft 1.21.1 {@code SectionCompiler.compile}.
+     */
+    public static Object redirectSectionBuildMesh(Object bufferBuilder) {
+        ChunkEntityHook21 h = chunkEntityHook21;
+        if (h != null) {
+            try {
+                return h.buildMesh(bufferBuilder);
+            } catch (Throwable t) {
+                throw sneakyThrow(t);
+            }
+        }
+        SectionCompilerFallback21 fb = sectionCompilerFallback21;
+        if (fb != null && fb.buildMesh != null && bufferBuilder != null
+                && (fb.bufferBuilderClass == null || fb.bufferBuilderClass.isInstance(bufferBuilder))) {
+            try {
+                return fb.buildMesh.invokeExact(bufferBuilder);
+            } catch (Throwable t) {
+                throw sneakyThrow(t);
+            }
+        }
+        return null;
+    }
+
+    /** {@code HEAD} trampoline for Minecraft 1.21.1 {@code VertexBuffer.upload(MeshData)}. */
+    public static void onVertexBufferUploadHead(Object vertexBuffer, Object meshData) {
+        if (!chunkEntityUploadActive) {
+            return;
+        }
+        ChunkEntityHook21 h = chunkEntityHook21;
+        if (h == null) {
+            return;
+        }
+        try {
+            h.onVertexBufferUploadHead(vertexBuffer, meshData);
+        } catch (Throwable t) {
+            reportErrorAndRethrowFatal("onVertexBufferUploadHead", t);
+        }
+    }
+
+    /** {@code TAIL} trampoline for Minecraft 1.21.1 {@code VertexBuffer.upload(MeshData)}. */
+    public static void onVertexBufferUploadTail(Object vertexBuffer) {
+        if (!chunkEntityUploadActive) {
+            return;
+        }
+        ChunkEntityHook21 h = chunkEntityHook21;
+        if (h == null) {
+            return;
+        }
+        try {
+            h.onVertexBufferUploadTail(vertexBuffer);
+        } catch (Throwable t) {
+            reportErrorAndRethrowFatal("onVertexBufferUploadTail", t);
+        }
+    }
+
+    /** {@code HEAD} trampoline for Minecraft 1.21.1 {@code VertexBuffer.close()}. */
+    public static void onVertexBufferClose(Object vertexBuffer) {
+        if (!chunkEntityUploadActive) {
+            return;
+        }
+        ChunkEntityHook21 h = chunkEntityHook21;
+        if (h == null) {
+            return;
+        }
+        try {
+            h.onVertexBufferClose(vertexBuffer);
+        } catch (Throwable t) {
+            reportErrorAndRethrowFatal("onVertexBufferClose", t);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <E extends Throwable> RuntimeException sneakyThrow(Throwable t) throws E {
+        throw (E) t;
     }
 
     /** Installs or clears the optional {@link CustomPayloadCodecMapWrapper} callback. */
