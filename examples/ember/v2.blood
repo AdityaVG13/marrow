@@ -55,10 +55,17 @@ pub const EMBER_CMD_SAVE_KEY: u64 = 0x454D_4243_4D44_3031u64
 
 priv const EHK_CMD_SAVE_VERSION: u32 = 1u32
 priv const EHK_CMD_PAYLOAD_BYTES: u64 = 12u64
+priv const EHK_CMD_WORLD_HASH_BYTES: u64 = 32u64
+priv const EHK_CMD_PAYLOAD_WORLD_BYTES: u64 = 44u64
 priv const EHK_CMD_BLOB_MAX_BYTES: u64 = 128u64
 priv const EHK_CMD_FLAG_COLOR: u32 = 1u32 << 0u32
 priv const EHK_CMD_FLAG_SMELT_TICKS: u32 = 1u32 << 1u32
-priv const EHK_CMD_FLAG_MASK: u32 = EHK_CMD_FLAG_COLOR | EHK_CMD_FLAG_SMELT_TICKS
+priv const EHK_CMD_FLAG_WORLD_HASH: u32 = 1u32 << 2u32
+priv const EHK_CMD_FLAG_MASK: u32 = EHK_CMD_FLAG_COLOR | EHK_CMD_FLAG_SMELT_TICKS | EHK_CMD_FLAG_WORLD_HASH
+priv const EHK_WORLD_DIR_CFG_KEY: str = "world_dir"
+priv const EHK_EARLY_COLOR_CFG_KEY: str = "ember._early_cmd_color"
+priv const EHK_EARLY_SMELT_CFG_KEY: str = "ember._early_cmd_smelt"
+priv const EHK_EARLY_LEGACY_CFG_KEY: str = "ember._early_legacy"
 
 /// Default internal Molten Ember tank capacity for an `EmberForge` in millibuckets (`4,000 mB`).
 pub const FORGE_FLUID_CAP_MB: i64 = 4000i64
@@ -146,7 +153,7 @@ priv const EHK_HOOK_BLOCK_BREAK: u16 = 21u16
 priv const EHK_HOOK_BLOCK_INTERACT: u16 = 22u16
 priv const EHK_HOOK_ITEM_ACTION: u16 = 35u16
 priv const EHK_LIVE_BOX_TAG: u64 = 0x454D_4252_4C49_5631u64
-priv const EHK_LIVE_BOX_GEN: u64 = 1u64
+priv const EHK_LIVE_BOX_GEN: u64 = 2u64
 
 priv const V2_COL_BG: u32 = 0x100A12E0u32
 priv const V2_COL_BORDER: u32 = 0x3A3F4BFFu32
@@ -322,6 +329,136 @@ priv struct EmberCmdSettings {
     pub slash_rgba: u32 = 0u32
     pub has_smelt_ticks: bool = false
     pub smelt_ticks: u32 = 0u32
+    pub has_world_hash: bool = false
+    pub world_hash: [u8; 32] = [0u8; 32]
+}
+
+@derive(Eq)
+priv struct EmberLegacyBlobRef {
+    pub valid: bool = false
+    pub has_world: bool = false
+    pub world_hash: [u8; 32] = [0u8; 32]
+    pub blob_hash: [u8; 32] = [0u8; 32]
+}
+
+priv fn ehk_hash32_eq(a: [u8; 32], b: [u8; 32]) -> bool {
+    let i: u64 = 0u64
+    while i < EHK_CMD_WORLD_HASH_BYTES {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn ehk_current_world_hash() -> Option<[u8; 32]> needs { marrow.Core } {
+    let raw: str = marrow.Core.cfg_get_str(EHK_WORLD_DIR_CFG_KEY, "")
+    let b: [u8] = raw
+    let end: u64 = b.len()
+    if end == 0u64 {
+        return .None
+    }
+    while end > 1u64 {
+        let ch: u8 = b[end - 1u64]
+        if ch != '/' && ch != '\\' {
+            break
+        }
+        if end == 3u64 && b[1u64] == ':' {
+            break
+        }
+        end -= 1u64
+    }
+    .Some(std.hash.blake3(b[0u64..end]))
+}
+
+priv fn ehk_parse_dec_u64(raw: [u8], start: u64, end: u64) -> Option<u64> {
+    if end <= start || end - start > 20u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    let i: u64 = start
+    while i < end {
+        let c: u8 = raw[i]
+        if c < '0' || c > '9' {
+            return .None
+        }
+        let d: u64 = (c - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 {
+            return .None
+        }
+        acc = acc * 10u64 + d
+        i += 1u64
+    }
+    .Some(acc)
+}
+
+priv fn ehk_encode_legacy_ref(r: EmberLegacyBlobRef) -> str {
+    if !r.valid {
+        return ""
+    }
+    let hw: str = if r.has_world { "1" } else { "0" }
+    let w0: u64 = wire.get_u64_le(r.world_hash, 0u64)
+    let w1: u64 = wire.get_u64_le(r.world_hash, 8u64)
+    let w2: u64 = wire.get_u64_le(r.world_hash, 16u64)
+    let w3: u64 = wire.get_u64_le(r.world_hash, 24u64)
+    let b0: u64 = wire.get_u64_le(r.blob_hash, 0u64)
+    let b1: u64 = wire.get_u64_le(r.blob_hash, 8u64)
+    let b2: u64 = wire.get_u64_le(r.blob_hash, 16u64)
+    let b3: u64 = wire.get_u64_le(r.blob_hash, 24u64)
+    "${hw},${w0},${w1},${w2},${w3},${b0},${b1},${b2},${b3}"
+}
+
+priv fn ehk_decode_legacy_ref(raw_str: str) -> Option<EmberLegacyBlobRef> {
+    let raw: [u8] = raw_str
+    if raw.len() == 0u64 {
+        return .None
+    }
+    let vals: [u64; 9] = [0u64; 9]
+    let count: u64 = 0u64
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= raw.len() {
+        let is_end: bool = i == raw.len() || raw[i] == ','
+        if is_end {
+            if count >= 9u64 {
+                return .None
+            }
+            let .Some(v) = ehk_parse_dec_u64(raw, seg_start, i) else {
+                return .None
+            }
+            vals[count] = v
+            count += 1u64
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    if count != 9u64 || (vals[0u64] != 0u64 && vals[0u64] != 1u64) {
+        return .None
+    }
+    let wh: [u8; 32] = [0u8; 32]
+    let bh: [u8; 32] = [0u8; 32]
+    wire.put_u64_le(mut wh, 0u64, vals[1u64])
+    wire.put_u64_le(mut wh, 8u64, vals[2u64])
+    wire.put_u64_le(mut wh, 16u64, vals[3u64])
+    wire.put_u64_le(mut wh, 24u64, vals[4u64])
+    wire.put_u64_le(mut bh, 0u64, vals[5u64])
+    wire.put_u64_le(mut bh, 8u64, vals[6u64])
+    wire.put_u64_le(mut bh, 16u64, vals[7u64])
+    wire.put_u64_le(mut bh, 24u64, vals[8u64])
+    .Some(EmberLegacyBlobRef {
+        valid: true
+        has_world: vals[0u64] == 1u64
+        world_hash: wh
+        blob_hash: bh
+    })
+}
+
+priv fn ehk_legacy_world_matches(r: EmberLegacyBlobRef, cur_world: Option<[u8; 32]>) -> bool {
+    match cur_world {
+        .Some(cw) => r.has_world && ehk_hash32_eq(r.world_hash, cw),
+        .None => !r.has_world,
+    }
 }
 
 priv fn ehk_encode_cmd_settings(cfg: EmberCmdSettings) -> Vec<u8> {
@@ -336,6 +473,19 @@ priv fn ehk_encode_cmd_settings(cfg: EmberCmdSettings) -> Vec<u8> {
         flags = flags | EHK_CMD_FLAG_SMELT_TICKS
         ticks = cfg.smelt_ticks
     }
+    if cfg.has_world_hash {
+        flags = flags | EHK_CMD_FLAG_WORLD_HASH
+        let raw_w: [u8; 44] = [0u8; 44]
+        wire.put_u32_le(mut raw_w, 0u64, flags)
+        wire.put_u32_le(mut raw_w, 4u64, rgba)
+        wire.put_u32_le(mut raw_w, 8u64, ticks)
+        let i: u64 = 0u64
+        while i < EHK_CMD_WORLD_HASH_BYTES {
+            raw_w[EHK_CMD_PAYLOAD_BYTES + i] = cfg.world_hash[i]
+            i += 1u64
+        }
+        return save.encode_blob(EMBER_CMD_SAVE_KEY, EHK_CMD_SAVE_VERSION, raw_w, false)
+    }
     let raw: [u8; 12] = [0u8; 12]
     wire.put_u32_le(mut raw, 0u64, flags)
     wire.put_u32_le(mut raw, 4u64, rgba)
@@ -344,7 +494,7 @@ priv fn ehk_encode_cmd_settings(cfg: EmberCmdSettings) -> Vec<u8> {
 }
 
 priv fn ehk_decode_cmd_settings(raw: [u8]) -> Option<EmberCmdSettings> {
-    let dec: save.DecodedBlob = match (try save.decode_blob(raw, EHK_CMD_PAYLOAD_BYTES.to_u32())) {
+    let dec: save.DecodedBlob = match (try save.decode_blob(raw, EHK_CMD_PAYLOAD_WORLD_BYTES.to_u32())) {
         .Ok { value } => move value,
         .Err { .. } => return .None,
     }
@@ -352,7 +502,7 @@ priv fn ehk_decode_cmd_settings(raw: [u8]) -> Option<EmberCmdSettings> {
         return .None
     }
     let p: [u8] = dec.payload.view_of()
-    if p.len() != EHK_CMD_PAYLOAD_BYTES {
+    if p.len() < EHK_CMD_PAYLOAD_BYTES {
         return .None
     }
     let flags: u32 = wire.get_u32_le(p, 0u64)
@@ -361,6 +511,11 @@ priv fn ehk_decode_cmd_settings(raw: [u8]) -> Option<EmberCmdSettings> {
     }
     let has_color: bool = (flags & EHK_CMD_FLAG_COLOR) != 0u32
     let has_smelt_ticks: bool = (flags & EHK_CMD_FLAG_SMELT_TICKS) != 0u32
+    let has_world_hash: bool = (flags & EHK_CMD_FLAG_WORLD_HASH) != 0u32
+    let want_len: u64 = if has_world_hash { EHK_CMD_PAYLOAD_WORLD_BYTES } else { EHK_CMD_PAYLOAD_BYTES }
+    if p.len() != want_len {
+        return .None
+    }
     let raw_rgba: u32 = wire.get_u32_le(p, 4u64)
     let raw_ticks: u32 = wire.get_u32_le(p, 8u64)
     if (!has_color && raw_rgba != 0u32) || (!has_smelt_ticks && raw_ticks != 0u32) {
@@ -369,35 +524,89 @@ priv fn ehk_decode_cmd_settings(raw: [u8]) -> Option<EmberCmdSettings> {
     if has_smelt_ticks && (raw_ticks < EMBER_FORGE_SMELT_TICKS_MIN || raw_ticks > EMBER_FORGE_SMELT_TICKS_MAX) {
         return .None
     }
+    let wh: [u8; 32] = [0u8; 32]
+    if has_world_hash {
+        let i: u64 = 0u64
+        while i < EHK_CMD_WORLD_HASH_BYTES {
+            wh[i] = p[EHK_CMD_PAYLOAD_BYTES + i]
+            i += 1u64
+        }
+    }
     .Some(EmberCmdSettings {
         has_color
         slash_rgba: raw_rgba
         has_smelt_ticks
         smelt_ticks: raw_ticks
+        has_world_hash
+        world_hash: wh
     })
 }
 
-priv fn ehk_load_cmd_settings() -> Option<EmberCmdSettings> needs { marrow.Core, marrow.Save } {
+priv fn ehk_load_cmd_settings_scoped(mut legacy: EmberLegacyBlobRef) -> Option<EmberCmdSettings> needs { marrow.Core, marrow.Save } {
     let buf: [u8; 128] = [0u8; 128]
     let got: i64 = marrow.Save.load_blob(EMBER_CMD_SAVE_KEY, mut buf)
     if got < 0i64 {
+        if got == -1i64 {
+            legacy = EmberLegacyBlobRef {}
+        }
         return .None
     }
     if got == 0i64 || got > EHK_CMD_BLOB_MAX_BYTES.to_i64() {
         marrow.Core.log(marrow.LogLevel.Warn, "ember: ignoring invalid command settings save blob")
         return .None
     }
-    match ehk_decode_cmd_settings(buf[0u64..got.to_u64()]) {
-        .Some(cfg) => .Some(cfg),
+    let raw_slice: [u8] = buf[0u64..got.to_u64()]
+    let cfg: EmberCmdSettings = match ehk_decode_cmd_settings(raw_slice) {
+        .Some(v) => v,
         .None => {
             marrow.Core.log(marrow.LogLevel.Warn, "ember: ignoring corrupt command settings save blob")
-            .None
+            return .None
         }
     }
+    let cur_world: Option<[u8; 32]> = ehk_current_world_hash()
+    if cfg.has_world_hash {
+        legacy = EmberLegacyBlobRef {}
+        return match cur_world {
+            .Some(cw) => if ehk_hash32_eq(cfg.world_hash, cw) { .Some(cfg) } else { .None },
+            .None => .None,
+        }
+    }
+    let raw_hash: [u8; 32] = std.hash.blake3(raw_slice)
+    if legacy.valid && ehk_hash32_eq(legacy.blob_hash, raw_hash) && !ehk_legacy_world_matches(legacy, cur_world) {
+        return .None
+    }
+    match cur_world {
+        .Some(cw) => {
+            legacy = EmberLegacyBlobRef {
+                valid: true
+                has_world: true
+                world_hash: cw
+                blob_hash: raw_hash
+            }
+        }
+        .None => {
+            legacy = EmberLegacyBlobRef {
+                valid: true
+                has_world: false
+                world_hash: [0u8; 32]
+                blob_hash: raw_hash
+            }
+        }
+    }
+    .Some(cfg)
 }
 
-priv fn ehk_persist_cmd_settings(color: Option<u32>, smelt_ticks: Option<u32>) needs { marrow.Core, marrow.Save } {
-    let cur: EmberCmdSettings = ehk_load_cmd_settings() ?? EmberCmdSettings {}
+priv fn ehk_load_cmd_settings() -> Option<EmberCmdSettings> needs { marrow.Core, marrow.Save } {
+    let legacy: EmberLegacyBlobRef = EmberLegacyBlobRef {}
+    ehk_load_cmd_settings_scoped(mut legacy)
+}
+
+priv fn ehk_persist_cmd_settings_scoped(
+    mut legacy: EmberLegacyBlobRef,
+    color: Option<u32>,
+    smelt_ticks: Option<u32>,
+) needs { marrow.Core, marrow.Save } {
+    let cur: EmberCmdSettings = ehk_load_cmd_settings_scoped(mut legacy) ?? EmberCmdSettings {}
     if color is .Some(rgba) {
         cur.has_color = true
         cur.slash_rgba = rgba
@@ -406,26 +615,57 @@ priv fn ehk_persist_cmd_settings(color: Option<u32>, smelt_ticks: Option<u32>) n
         cur.has_smelt_ticks = true
         cur.smelt_ticks = ticks
     }
+    let cur_world: Option<[u8; 32]> = ehk_current_world_hash()
+    match cur_world {
+        .Some(cw) => {
+            cur.has_world_hash = true
+            cur.world_hash = cw
+        }
+        .None => {
+            cur.has_world_hash = false
+            cur.world_hash = [0u8; 32]
+        }
+    }
     let encoded: Vec<u8> = ehk_encode_cmd_settings(cur)
     if !marrow.Save.save_blob(EMBER_CMD_SAVE_KEY, encoded.view_of()) {
         marrow.Core.log(marrow.LogLevel.Warn, "ember: failed to persist command settings save blob")
+        return
+    }
+    if cur.has_world_hash {
+        legacy = EmberLegacyBlobRef {}
+    } else {
+        legacy = EmberLegacyBlobRef {
+            valid: true
+            has_world: false
+            world_hash: [0u8; 32]
+            blob_hash: std.hash.blake3(encoded.view_of())
+        }
     }
 }
 
-/// Applies `/ember color <hex|name>` to `st`, updates `marrow.Save.cfg_set`,
-/// persists the override under `EMBER_CMD_SAVE_KEY`, marks save state dirty,
-/// and logs the update. Returns `true` when applied.
-pub fn apply_ember_color_v2(mut st: EmberV2State, line: str) -> bool needs { marrow.Core, marrow.Save } {
+priv fn ehk_apply_ember_color_scoped(
+    mut st: EmberV2State,
+    line: str,
+    mut legacy: EmberLegacyBlobRef,
+) -> bool needs { marrow.Core, marrow.Save } {
     let .Some(rgba) = parse_ember_color_command(line) else {
         return false
     }
     st.slash_rgba = rgba
     let hex: str = format_rgba_hex(rgba)
     marrow.Save.cfg_set(EMBER_COLOR_CFG_KEY, hex)
-    ehk_persist_cmd_settings(.Some(rgba), .None)
+    ehk_persist_cmd_settings_scoped(mut legacy, .Some(rgba), .None)
     marrow.Save.mark_dirty()
     marrow.Core.log(marrow.LogLevel.Info, "ember slash color set to ${hex}")
     true
+}
+
+/// Applies `/ember color <hex|name>` to `st`, updates `marrow.Save.cfg_set`,
+/// persists the override under `EMBER_CMD_SAVE_KEY`, marks save state dirty,
+/// and logs the update. Returns `true` when applied.
+pub fn apply_ember_color_v2(mut st: EmberV2State, line: str) -> bool needs { marrow.Core, marrow.Save } {
+    let legacy: EmberLegacyBlobRef = EmberLegacyBlobRef {}
+    ehk_apply_ember_color_scoped(mut st, line, mut legacy)
 }
 
 priv fn ehk_load_saved_config(mut st: EmberV2State, include_open: bool) needs { marrow.Save } {
@@ -1312,6 +1552,8 @@ pub struct EmberForgeScreen {
     pub last_clicked_slot: i32
     /// Most recent `storage.apply_click` status outcome (`.Applied` before any click).
     pub last_click_status: storage.ClickStatus
+    /// Slot index from which the current carried stack was picked up, or `-1` when unknown.
+    pub carried_source_slot: i32 = -1i32
 }
 
 /// Builds a fresh 39-slot `storage.ContainerSession` for an `ember:forge` block
@@ -1394,6 +1636,7 @@ pub fn EmberForgeScreen.new() -> EmberForgeScreen {
         fluid_tint_rgba: DEFAULT_FLUID_TINT_RGBA
         last_clicked_slot: -1i32
         last_click_status: .Applied
+        carried_source_slot: -1i32
     }
 }
 
@@ -1522,8 +1765,9 @@ pub fn map_forge_slot_action(act: marrow.SlotAction) -> Option<(storage.SlotActi
 }
 
 /// Opens the interactive Ember Forge screen for `player_id` at `(dim, bx, by, bz)`,
-/// creating a fresh 39-slot `ContainerSession` synced from `forge` and invoking
-/// `marrow.WorldWrite.open_screen`. Returns `true` when the host accepted the screen.
+/// reusing the existing `ContainerSession` for the same player and forge (or carrying
+/// over unused fuel when switching players on the same forge), syncing `forge` slots,
+/// and invoking `marrow.WorldWrite.open_screen`. Returns `true` when the host accepted.
 pub fn open_ember_forge_screen(
     mut screen: EmberForgeScreen,
     forge: EmberForge,
@@ -1540,6 +1784,198 @@ pub fn open_ember_forge_screen(
     true
 }
 
+priv fn ehk_session_is_forge_layout(session: storage.ContainerSession) -> bool {
+    let want: u64 = FORGE_GUI_TOTAL_SLOTS.to_u64()
+    session.defs.len() == want && session.slots.len() == want
+}
+
+priv fn ehk_slot_max_count(slot_id: u16, stack: storage.SlotStack) -> i32 {
+    let eff: i32 = storage.SlotStack.effective_max(stack)
+    if slot_id == FORGE_GUI_SLOT_INPUT || slot_id == FORGE_GUI_SLOT_OUTPUT {
+        let lim: i32 = FORGE_ITEM_LIMIT.to_i32()
+        if lim > 0i32 && lim < eff { lim } else { eff }
+    } else {
+        eff
+    }
+}
+
+priv fn ehk_return_stack_to_slot(
+    mut session: storage.ContainerSession,
+    slot_id: u16,
+    stack: storage.SlotStack,
+    allow_empty: bool,
+) -> (storage.SlotStack, bool) {
+    if storage.SlotStack.is_empty(stack) {
+        return (storage.SlotStack.empty(), false)
+    }
+    let cur: storage.SlotStack = storage.ContainerSession.get_slot(session, slot_id)
+    let cap: i32 = ehk_slot_max_count(slot_id, stack)
+    if cap <= 0i32 {
+        return (stack, false)
+    }
+    if storage.SlotStack.is_empty(cur) {
+        if !allow_empty {
+            return (stack, false)
+        }
+        let put: i32 = if stack.count < cap { stack.count } else { cap }
+        let placed: storage.SlotStack = storage.SlotStack.new(stack.item_hash, put, stack.max_stack, stack.meta_id)
+        if !storage.ContainerSession.set_slot(mut session, slot_id, placed) {
+            return (stack, false)
+        }
+        let rem: i32 = stack.count - put
+        if rem > 0i32 {
+            return (storage.SlotStack.new(stack.item_hash, rem, stack.max_stack, stack.meta_id), true)
+        }
+        return (storage.SlotStack.empty(), true)
+    }
+    if !storage.SlotStack.can_merge(cur, stack) {
+        return (stack, false)
+    }
+    let cur_cap: i32 = ehk_slot_max_count(slot_id, cur)
+    let lim: i32 = if cur_cap < cap { cur_cap } else { cap }
+    if cur.count >= lim {
+        return (stack, false)
+    }
+    let room: i32 = lim - cur.count
+    let put: i32 = if stack.count < room { stack.count } else { room }
+    let merged: storage.SlotStack = storage.SlotStack.new(cur.item_hash, cur.count + put, cur.max_stack, cur.meta_id)
+    if !storage.ContainerSession.set_slot(mut session, slot_id, merged) {
+        return (stack, false)
+    }
+    let rem: i32 = stack.count - put
+    if rem > 0i32 {
+        (storage.SlotStack.new(stack.item_hash, rem, stack.max_stack, stack.meta_id), true)
+    } else {
+        (storage.SlotStack.empty(), true)
+    }
+}
+
+// Returns carried cursor items into writable slots, keeping any unplaceable
+// remainder on `session.carried` rather than discarding it. Reports `true`
+// when `FORGE_GUI_SLOT_INPUT` was modified.
+priv fn ehk_return_carried_to_session(
+    mut session: storage.ContainerSession,
+    preferred_slot: i32,
+    allow_input: bool,
+) -> bool {
+    storage.ContainerSession.reset_drag(mut session)
+    if storage.SlotStack.is_empty(session.carried) {
+        session.carried = storage.SlotStack.empty()
+        return false
+    }
+    let rem: storage.SlotStack = session.carried
+    let input_changed: bool = false
+    let can_input: bool = allow_input && rem.meta_id == 0u32
+    let in_i32: i32 = FORGE_GUI_SLOT_INPUT.to_i32()
+    let fuel_i32: i32 = FORGE_GUI_SLOT_FUEL.to_i32()
+    let first_slot: i32 = if preferred_slot == in_i32 && can_input {
+        in_i32
+    } else if preferred_slot == fuel_i32 {
+        fuel_i32
+    } else if preferred_slot >= FORGE_GUI_SLOT_INV_START.to_i32() && preferred_slot < FORGE_GUI_TOTAL_SLOTS.to_i32() {
+        preferred_slot
+    } else if preferred_slot < 0i32 && can_input && rem.item_hash == emberite_ore_key().bits {
+        in_i32
+    } else if preferred_slot < 0i32 && rem.item_hash == content.id_hash("minecraft", "coal") {
+        fuel_i32
+    } else {
+        -1i32
+    }
+    if first_slot >= 0i32 {
+        let (next, moved): (storage.SlotStack, bool) = ehk_return_stack_to_slot(mut session, first_slot.to_u16(), rem, true)
+        rem = next
+        if moved && first_slot == in_i32 {
+            input_changed = true
+        }
+    }
+    let pass: u8 = 0u8
+    while pass < 2u8 && !storage.SlotStack.is_empty(rem) {
+        let allow_empty: bool = pass == 1u8
+        let sid: u16 = FORGE_GUI_SLOT_INV_START
+        while sid < FORGE_GUI_TOTAL_SLOTS && !storage.SlotStack.is_empty(rem) {
+            let (next, _): (storage.SlotStack, bool) = ehk_return_stack_to_slot(mut session, sid, rem, allow_empty)
+            rem = next
+            sid += 1u16
+        }
+        pass += 1u8
+    }
+    if !storage.SlotStack.is_empty(rem) && can_input && first_slot != in_i32 {
+        let (next, moved): (storage.SlotStack, bool) = ehk_return_stack_to_slot(mut session, FORGE_GUI_SLOT_INPUT, rem, true)
+        rem = next
+        if moved {
+            input_changed = true
+        }
+    }
+    if !storage.SlotStack.is_empty(rem) && first_slot != fuel_i32 {
+        let (next, _): (storage.SlotStack, bool) = ehk_return_stack_to_slot(mut session, FORGE_GUI_SLOT_FUEL, rem, true)
+        rem = next
+    }
+    session.carried = rem
+    input_changed
+}
+
+// Returns carried cursor items directly to forge machine slots before replacing
+// a session owned by a different player or coordinate, dropping any overflow so
+// items are never discarded into an overwritten session.
+priv fn ehk_reclaim_carried_before_replace(
+    mut screen: EmberForgeScreen,
+    mut forge: EmberForge,
+    allow_machine: bool,
+) needs { marrow.WorldWrite } {
+    storage.ContainerSession.reset_drag(mut screen.session)
+    if storage.SlotStack.is_empty(screen.session.carried) {
+        screen.session.carried = storage.SlotStack.empty()
+        screen.carried_source_slot = -1i32
+        return
+    }
+    let rem: storage.SlotStack = screen.session.carried
+    let input_changed: bool = false
+    if allow_machine {
+        let can_input: bool = rem.meta_id == 0u32
+        let prefer_fuel: bool = screen.carried_source_slot == FORGE_GUI_SLOT_FUEL.to_i32()
+            || (screen.carried_source_slot < 0i32 && rem.item_hash == content.id_hash("minecraft", "coal"))
+        if prefer_fuel {
+            let (n1, _): (storage.SlotStack, bool) = ehk_return_stack_to_slot(mut screen.session, FORGE_GUI_SLOT_FUEL, rem, true)
+            rem = n1
+            if !storage.SlotStack.is_empty(rem) && can_input {
+                let (n2, moved): (storage.SlotStack, bool) = ehk_return_stack_to_slot(mut screen.session, FORGE_GUI_SLOT_INPUT, rem, true)
+                rem = n2
+                if moved {
+                    input_changed = true
+                }
+            }
+        } else {
+            if can_input {
+                let (n1, moved): (storage.SlotStack, bool) = ehk_return_stack_to_slot(mut screen.session, FORGE_GUI_SLOT_INPUT, rem, true)
+                rem = n1
+                if moved {
+                    input_changed = true
+                }
+            }
+            if !storage.SlotStack.is_empty(rem) {
+                let (n2, _): (storage.SlotStack, bool) = ehk_return_stack_to_slot(mut screen.session, FORGE_GUI_SLOT_FUEL, rem, true)
+                rem = n2
+            }
+        }
+    }
+    if input_changed {
+        sync_session_to_forge(screen.session, mut forge)
+    }
+    if !storage.SlotStack.is_empty(rem) {
+        let drop_res: resource.ResourceStack = v2_slot_stack_to_res(rem)
+        if drop_res.amount > 0i64 && drop_res.key.bits != 0u64 {
+            let pos: marrow.Vec3d = marrow.Vec3d {
+                x: screen.session.bx.to_f64() + 0.5f64
+                y: screen.session.by.to_f64() + 1.0f64
+                z: screen.session.bz.to_f64() + 0.5f64
+            }
+            let _ = marrow.WorldWrite.drop_item(screen.session.dim, pos, drop_res)
+        }
+    }
+    screen.session.carried = storage.SlotStack.empty()
+    screen.carried_source_slot = -1i32
+}
+
 priv fn ehk_finish_open_forge_screen(
     mut screen: EmberForgeScreen,
     forge: EmberForge,
@@ -1549,9 +1985,29 @@ priv fn ehk_finish_open_forge_screen(
     by: i32,
     bz: i32,
 ) {
-    let session: storage.ContainerSession = new_forge_container_session(player_id.to_u64(), dim, bx, by, bz)
-    sync_forge_to_session(forge, mut session)
-    screen.session = move session
+    let same_forge: bool = ehk_session_is_forge_layout(screen.session)
+        && screen.session.dim == dim
+        && screen.session.bx == bx
+        && screen.session.by == by
+        && screen.session.bz == bz
+    let same_player: bool = same_forge && screen.session.player_entity_id == player_id.to_u64()
+    if same_player {
+        storage.ContainerSession.reset_drag(mut screen.session)
+        sync_forge_to_session(forge, mut screen.session)
+    } else {
+        let prev_fuel: storage.SlotStack = if same_forge {
+            storage.ContainerSession.get_slot(screen.session, FORGE_GUI_SLOT_FUEL)
+        } else {
+            storage.SlotStack.empty()
+        }
+        let session: storage.ContainerSession = new_forge_container_session(player_id.to_u64(), dim, bx, by, bz)
+        sync_forge_to_session(forge, mut session)
+        if !storage.SlotStack.is_empty(prev_fuel) {
+            let _: bool = storage.ContainerSession.set_slot(mut session, FORGE_GUI_SLOT_FUEL, prev_fuel)
+        }
+        screen.session = move session
+        screen.carried_source_slot = -1i32
+    }
     screen.open = true
     screen.last_clicked_slot = -1i32
     screen.last_click_status = .Applied
@@ -1575,8 +2031,24 @@ pub fn open_ember_forge_at_block(
     open_ember_forge_screen(mut screen, forge, player_id, dim, bx, by, bz)
 }
 
-/// Closes `screen` so subsequent `render_forge_gui_v2` calls emit no UI primitives.
+/// Closes `screen`, cancels any active drag, and returns carried cursor items into
+/// fuel or player session slots (leaving `FORGE_GUI_SLOT_INPUT` synchronized with an
+/// external `EmberForge`) so subsequent `render_forge_gui_v2` calls emit no UI primitives.
 pub fn close_ember_forge_screen(mut screen: EmberForgeScreen) {
+    let _: bool = ehk_return_carried_to_session(mut screen.session, screen.carried_source_slot, false)
+    if storage.SlotStack.is_empty(screen.session.carried) {
+        screen.carried_source_slot = -1i32
+    }
+    screen.open = false
+}
+
+priv fn ehk_close_forge_screen_with_forge(mut screen: EmberForgeScreen, mut forge: EmberForge) {
+    if ehk_return_carried_to_session(mut screen.session, screen.carried_source_slot, true) {
+        sync_session_to_forge(screen.session, mut forge)
+    }
+    if storage.SlotStack.is_empty(screen.session.carried) {
+        screen.carried_source_slot = -1i32
+    }
     screen.open = false
 }
 
@@ -1743,6 +2215,7 @@ pub fn render_forge_gui_v2(
 
     if hit_slot >= 0i32 {
         if map_forge_slot_action(hit_act) is .Some((st_act, param)) {
+            let prev_carried: storage.SlotStack = screen.session.carried
             let rev: u32 = screen.session.screen_rev
             let res: storage.ClickResult = storage.apply_click(
                 mut screen.session,
@@ -1755,6 +2228,15 @@ pub fn render_forge_gui_v2(
             )
             screen.last_clicked_slot = hit_slot
             screen.last_click_status = res.status
+            if storage.SlotStack.is_empty(screen.session.carried) {
+                screen.carried_source_slot = -1i32
+            } else if res.carried_changed
+                && (storage.SlotStack.is_empty(prev_carried)
+                    || prev_carried.item_hash != screen.session.carried.item_hash
+                    || prev_carried.meta_id != screen.session.carried.meta_id)
+            {
+                screen.carried_source_slot = hit_slot
+            }
             if res.changed {
                 sync_session_to_forge(screen.session, mut forge)
             }
@@ -2237,6 +2719,7 @@ priv struct EmberLiveBox {
     pub cmd_smelt_applied: bool
     pub cmd_smelt_ticks: u32
     pub prev_ext_smelt: str
+    pub legacy_cmd_blob: EmberLegacyBlobRef
     pub state: EmberLiveState
 }
 
@@ -2281,8 +2764,21 @@ priv fn ehk_fresh_box() -> EmberLiveBox {
         cmd_smelt_applied: false
         cmd_smelt_ticks: 0u32
         prev_ext_smelt: ""
+        legacy_cmd_blob: EmberLegacyBlobRef {}
         state: EmberLiveState.new()
     }
+}
+
+priv fn ehk_host_owns_forge_screen() -> bool needs { marrow.Core } {
+    marrow.Core.gui_screen_open() && marrow.Core.gui_screen_id() == EMBER_FORGE_SCREEN_ID.to_u32()
+}
+
+priv fn ehk_try_close_host_forge_screen(mut box_val: EmberLiveBox) needs { marrow.Core, marrow.WorldWrite } {
+    if box_val.state.screen.open || !ehk_host_owns_forge_screen() {
+        box_val.pending_host_close_screen = false
+        return
+    }
+    box_val.pending_host_close_screen = !marrow.WorldWrite.close_screen() && ehk_host_owns_forge_screen()
 }
 
 priv fn ehk_poll_escape_close(mut box_val: EmberLiveBox) -> bool needs { marrow.Input } {
@@ -2290,11 +2786,53 @@ priv fn ehk_poll_escape_close(mut box_val: EmberLiveBox) -> bool needs { marrow.
     let esc_tapped: bool = esc_down && !box_val.prev_esc
     box_val.prev_esc = esc_down
     if esc_tapped && box_val.state.screen.open {
-        close_ember_forge_screen(mut box_val.state.screen)
+        ehk_close_forge_screen_with_forge(mut box_val.state.screen, mut box_val.state.forge)
         box_val.pending_host_close_screen = true
         return true
     }
     false
+}
+
+priv fn ehk_adopt_early_cmd_ownership(mut box_val: EmberLiveBox) needs { marrow.Save } {
+    let early_color: str = marrow.Save.cfg_get(EHK_EARLY_COLOR_CFG_KEY, "")
+    if early_color.len() > 0u64 {
+        marrow.Save.cfg_set(EHK_EARLY_COLOR_CFG_KEY, "")
+        if !box_val.cmd_color_applied {
+            let cur_color: str = marrow.Save.cfg_get(EMBER_COLOR_CFG_KEY, "")
+            if cur_color.trim() == early_color {
+                if bcfg.parse_hex_u32_scalar(early_color) is .Some(rgba) {
+                    box_val.cmd_color_applied = true
+                    box_val.cmd_color_rgba = rgba
+                    box_val.prev_ext_color = ""
+                }
+            }
+        }
+    }
+    let early_smelt: str = marrow.Save.cfg_get(EHK_EARLY_SMELT_CFG_KEY, "")
+    if early_smelt.len() > 0u64 {
+        marrow.Save.cfg_set(EHK_EARLY_SMELT_CFG_KEY, "")
+        if !box_val.cmd_smelt_applied {
+            let cur_smelt: str = marrow.Save.cfg_get(EMBER_FORGE_SMELT_TICKS_CFG_KEY, "")
+            if cur_smelt.trim() == early_smelt {
+                if bcfg.parse_i64_scalar(early_smelt) is .Some(parsed) {
+                    if parsed >= EMBER_FORGE_SMELT_TICKS_MIN.to_i64() && parsed <= EMBER_FORGE_SMELT_TICKS_MAX.to_i64() {
+                        box_val.cmd_smelt_applied = true
+                        box_val.cmd_smelt_ticks = parsed.to_u32()
+                        box_val.prev_ext_smelt = ""
+                    }
+                }
+            }
+        }
+    }
+    let early_legacy: str = marrow.Save.cfg_get(EHK_EARLY_LEGACY_CFG_KEY, "")
+    if early_legacy.len() > 0u64 {
+        marrow.Save.cfg_set(EHK_EARLY_LEGACY_CFG_KEY, "")
+        if !box_val.legacy_cmd_blob.valid {
+            if ehk_decode_legacy_ref(early_legacy) is .Some(lref) {
+                box_val.legacy_cmd_blob = lref
+            }
+        }
+    }
 }
 
 priv fn ehk_cur_color_owned_by_cmd(box_val: EmberLiveBox, cur: str) -> bool {
@@ -2313,27 +2851,57 @@ priv fn ehk_cur_smelt_owned_by_cmd(box_val: EmberLiveBox, cur: str) -> bool {
 }
 
 priv fn ehk_restore_cmd_settings_cfg_only() needs { marrow.Core, marrow.Save } {
-    let .Some(saved) = ehk_load_cmd_settings() else {
-        return
+    let prev_legacy_raw: str = marrow.Save.cfg_get(EHK_EARLY_LEGACY_CFG_KEY, "")
+    let legacy: EmberLegacyBlobRef = ehk_decode_legacy_ref(prev_legacy_raw) ?? EmberLegacyBlobRef {}
+    let saved: EmberCmdSettings = ehk_load_cmd_settings_scoped(mut legacy) ?? EmberCmdSettings {}
+    let next_legacy_raw: str = ehk_encode_legacy_ref(legacy)
+    if next_legacy_raw != prev_legacy_raw {
+        marrow.Save.cfg_set(EHK_EARLY_LEGACY_CFG_KEY, next_legacy_raw)
     }
+
+    let early_color: str = marrow.Save.cfg_get(EHK_EARLY_COLOR_CFG_KEY, "")
+    let cur_color: str = marrow.Save.cfg_get(EMBER_COLOR_CFG_KEY, "")
+    let color_owned: bool = early_color.len() > 0u64 && cur_color.trim() == early_color
+    let color_empty: bool = cur_color.trim().len() == 0u64
     if saved.has_color {
-        let cur_color: str = marrow.Save.cfg_get(EMBER_COLOR_CFG_KEY, "")
-        if cur_color.trim().len() == 0u64 {
-            marrow.Save.cfg_set(EMBER_COLOR_CFG_KEY, format_rgba_hex(saved.slash_rgba))
+        if color_owned || color_empty {
+            let hex: str = format_rgba_hex(saved.slash_rgba)
+            marrow.Save.cfg_set(EMBER_COLOR_CFG_KEY, hex)
+            marrow.Save.cfg_set(EHK_EARLY_COLOR_CFG_KEY, hex)
+        } else if early_color.len() > 0u64 {
+            marrow.Save.cfg_set(EHK_EARLY_COLOR_CFG_KEY, "")
         }
+    } else if color_owned {
+        marrow.Save.cfg_set(EMBER_COLOR_CFG_KEY, "")
+        marrow.Save.cfg_set(EHK_EARLY_COLOR_CFG_KEY, "")
+    } else if early_color.len() > 0u64 {
+        marrow.Save.cfg_set(EHK_EARLY_COLOR_CFG_KEY, "")
     }
+
+    let early_smelt: str = marrow.Save.cfg_get(EHK_EARLY_SMELT_CFG_KEY, "")
+    let cur_smelt: str = marrow.Save.cfg_get(EMBER_FORGE_SMELT_TICKS_CFG_KEY, "")
+    let cur_alias: str = marrow.Save.cfg_get(EMBER_FORGE_DURATION_TICKS_CFG_KEY, "")
+    let smelt_owned: bool = early_smelt.len() > 0u64 && cur_smelt.trim() == early_smelt
+    let smelt_empty: bool = cur_smelt.trim().len() == 0u64 && cur_alias.trim().len() == 0u64
     if saved.has_smelt_ticks {
-        let cur_smelt: str = marrow.Save.cfg_get(EMBER_FORGE_SMELT_TICKS_CFG_KEY, "")
-        let cur_alias: str = marrow.Save.cfg_get(EMBER_FORGE_DURATION_TICKS_CFG_KEY, "")
-        if cur_smelt.trim().len() == 0u64 && cur_alias.trim().len() == 0u64 {
+        if smelt_owned || smelt_empty {
             let val_str: str = "${saved.smelt_ticks}"
             marrow.Save.cfg_set(EMBER_FORGE_SMELT_TICKS_CFG_KEY, val_str)
+            marrow.Save.cfg_set(EHK_EARLY_SMELT_CFG_KEY, val_str)
+        } else if early_smelt.len() > 0u64 {
+            marrow.Save.cfg_set(EHK_EARLY_SMELT_CFG_KEY, "")
         }
+    } else if smelt_owned {
+        marrow.Save.cfg_set(EMBER_FORGE_SMELT_TICKS_CFG_KEY, "")
+        marrow.Save.cfg_set(EHK_EARLY_SMELT_CFG_KEY, "")
+    } else if early_smelt.len() > 0u64 {
+        marrow.Save.cfg_set(EHK_EARLY_SMELT_CFG_KEY, "")
     }
 }
 
 priv fn ehk_restore_cmd_settings(mut box_val: EmberLiveBox) needs { marrow.Core, marrow.Save } {
-    let saved: EmberCmdSettings = ehk_load_cmd_settings() ?? EmberCmdSettings {}
+    ehk_adopt_early_cmd_ownership(mut box_val)
+    let saved: EmberCmdSettings = ehk_load_cmd_settings_scoped(mut box_val.legacy_cmd_blob) ?? EmberCmdSettings {}
 
     let cur_color: str = marrow.Save.cfg_get(EMBER_COLOR_CFG_KEY, "")
     let color_owned: bool = ehk_cur_color_owned_by_cmd(box_val, cur_color)
@@ -2608,6 +3176,7 @@ pub fn on_init_v2() needs { marrow.Core, marrow.Save } {
             let box_val: EmberLiveBox = move slot
             defer ehk_release_live_box(handle, persisted, move box_val)
             if !box_val.state.initialized {
+                ehk_adopt_early_cmd_ownership(mut box_val)
                 init_v2(mut box_val.state.state)
                 box_val.base_slash_rgba = ehk_load_legacy_slash_color()
                 box_val.state.state.slash_rgba = v2_read_slash_color_cfg(box_val.base_slash_rgba)
@@ -2655,13 +3224,21 @@ pub fn on_world_load_v2() -> bool needs { marrow.Core, marrow.WorldWrite, marrow
             box_val.pedestal_x = 0i32
             box_val.pedestal_y = 0i32
             box_val.pedestal_z = 0i32
+            let had_forge_screen: bool = box_val.state.screen.open || box_val.pending_host_close_screen
+            box_val.state.screen.open = false
+            if had_forge_screen {
+                ehk_try_close_host_forge_screen(mut box_val)
+            } else {
+                box_val.pending_host_close_screen = false
+            }
+            let retry_host_close: bool = box_val.pending_host_close_screen
             box_val.state.forge = EmberForge.new()
             box_val.state.forge_fluid_mb = 0i64
             box_val.state.forge_fluid_cap_mb = FORGE_FLUID_CAP_MB
             let fresh_screen: EmberForgeScreen = EmberForgeScreen.new()
             fresh_screen.fluid_tint_rgba = box_val.state.fluid_tint_rgba
             box_val.state.screen = move fresh_screen
-            box_val.pending_host_close_screen = false
+            box_val.pending_host_close_screen = retry_host_close
             particle.ParticlePool.clear(mut box_val.state.particles)
             box_val.state.smelted_total = 0u64
             box_val.state.adv_progress = progress.PlayerProgress.new(2u64)
@@ -2708,7 +3285,7 @@ pub fn on_shutdown() needs { marrow.Core, marrow.GpuV2, marrow.WorldWrite } {
                 box_val.state.pedestal_mesh_id = 0u32
             }
             ehk_release_scene_mesh(mut box_val)
-            close_ember_forge_screen(mut box_val.state.screen)
+            ehk_close_forge_screen_with_forge(mut box_val.state.screen, mut box_val.state.forge)
             ehk_release_live_box(handle, persisted, move box_val)
         }
         .Busy => return,
@@ -2826,7 +3403,7 @@ pub fn on_block_break_v2() -> bool needs { marrow.Core, marrow.WorldWrite } {
                 let _: u64 = ember_forge_unregister_ports(ev.dim, ev.x, ev.y, ev.z)
                 box_val.forge_ports_mask = 0u8
                 box_val.state.forge_placed = false
-                close_ember_forge_screen(mut box_val.state.screen)
+                ehk_close_forge_screen_with_forge(mut box_val.state.screen, mut box_val.state.forge)
                 box_val.state.blocks_broken += 1u64
                 box_val.state.last_event_hook = ev.hook_id
                 box_val.state.last_player_id = ev.player_id
@@ -2889,6 +3466,20 @@ priv fn ehk_interact_box(
         ehk_apply_forge_smelt_ticks(mut box_val.state)
         if forge_match {
             let _: i64 = ehk_reclaim_buffered_ingots(ev.dim, ev.x, ev.y, ev.z, mut box_val.state.forge)
+        }
+        let keep_session: bool = ehk_session_is_forge_layout(box_val.state.screen.session)
+            && box_val.state.screen.session.player_entity_id == ev.player_id.to_u64()
+            && box_val.state.screen.session.dim == ev.dim
+            && box_val.state.screen.session.bx == ev.x
+            && box_val.state.screen.session.by == ev.y
+            && box_val.state.screen.session.bz == ev.z
+        if !keep_session {
+            let prev_same_forge: bool = ehk_session_is_forge_layout(box_val.state.screen.session)
+                && box_val.state.screen.session.dim == ev.dim
+                && box_val.state.screen.session.bx == ev.x
+                && box_val.state.screen.session.by == ev.y
+                && box_val.state.screen.session.bz == ev.z
+            ehk_reclaim_carried_before_replace(mut box_val.state.screen, mut box_val.state.forge, prev_same_forge)
         }
         ehk_finish_open_forge_screen(
             mut box_val.state.screen,
@@ -3562,10 +4153,7 @@ pub fn on_client_tick_v2() -> bool needs { marrow.Core, marrow.Input, marrow.Wor
             client_tick_v2(mut box_val.state.state)
             let _: bool = ehk_poll_escape_close(mut box_val)
             if box_val.pending_host_close_screen {
-                box_val.pending_host_close_screen = false
-                if !box_val.state.screen.open {
-                    let _: bool = marrow.WorldWrite.close_screen()
-                }
+                ehk_try_close_host_forge_screen(mut box_val)
             }
             step_ember_particles(mut box_val.state.particles, TICK_DT_S)
             let scene: u8 = v2_read_scene_mode()
@@ -3615,7 +4203,11 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.Save }
             let box_val: EmberLiveBox = move slot
             defer ehk_release_live_box(handle, persisted, move box_val)
             let _: bool = ehk_poll_escape_close(mut box_val)
+            if box_val.pending_host_close_screen && !ehk_host_owns_forge_screen() {
+                box_val.pending_host_close_screen = false
+            }
             if !box_val.state.config_loaded {
+                ehk_adopt_early_cmd_ownership(mut box_val)
                 ehk_load_saved_config(mut box_val.state.state, box_val.state.client_ticks == 0u64)
                 box_val.base_slash_rgba = ehk_load_legacy_slash_color()
                 let tint: u32 = ehk_load_fluid_tint()
@@ -3714,9 +4306,10 @@ pub fn on_command_exec_v2() -> bool needs { marrow.Core, marrow.Save } {
             .Ready { handle, persisted, slot } => {
                 let box_val: EmberLiveBox = move slot
                 defer ehk_release_live_box(handle, persisted, move box_val)
+                ehk_adopt_early_cmd_ownership(mut box_val)
                 let prev_color: str = marrow.Save.cfg_get(EMBER_COLOR_CFG_KEY, "")
                 let was_owned: bool = ehk_cur_color_owned_by_cmd(box_val, prev_color)
-                if apply_ember_color_v2(mut box_val.state.state, trimmed) {
+                if ehk_apply_ember_color_scoped(mut box_val.state.state, trimmed, mut box_val.legacy_cmd_blob) {
                     let next_rgba: u32 = box_val.state.state.slash_rgba
                     if !was_owned {
                         box_val.prev_ext_color = move prev_color
@@ -3748,19 +4341,21 @@ pub fn on_command_exec_v2() -> bool needs { marrow.Core, marrow.Save } {
         match ehk_acquire_live_box() {
             .Busy => {
                 marrow.Save.cfg_set(EMBER_FORGE_SMELT_TICKS_CFG_KEY, val_str)
-                ehk_persist_cmd_settings(.None, .Some(clamped))
+                let tmp_legacy: EmberLegacyBlobRef = EmberLegacyBlobRef {}
+                ehk_persist_cmd_settings_scoped(mut tmp_legacy, .None, .Some(clamped))
                 marrow.Save.mark_dirty()
             }
             .Ready { handle, persisted, slot } => {
                 let box_val: EmberLiveBox = move slot
                 defer ehk_release_live_box(handle, persisted, move box_val)
+                ehk_adopt_early_cmd_ownership(mut box_val)
                 let prev_smelt: str = marrow.Save.cfg_get(EMBER_FORGE_SMELT_TICKS_CFG_KEY, "")
                 let was_owned: bool = ehk_cur_smelt_owned_by_cmd(box_val, prev_smelt)
                 if !was_owned {
                     box_val.prev_ext_smelt = move prev_smelt
                 }
                 marrow.Save.cfg_set(EMBER_FORGE_SMELT_TICKS_CFG_KEY, val_str)
-                ehk_persist_cmd_settings(.None, .Some(clamped))
+                ehk_persist_cmd_settings_scoped(mut box_val.legacy_cmd_blob, .None, .Some(clamped))
                 marrow.Save.mark_dirty()
                 box_val.cmd_smelt_applied = true
                 box_val.cmd_smelt_ticks = clamped
@@ -3782,6 +4377,7 @@ pub fn on_command_exec_v2() -> bool needs { marrow.Core, marrow.Save } {
             .Ready { handle, persisted, slot } => {
                 let box_val: EmberLiveBox = move slot
                 defer ehk_release_live_box(handle, persisted, move box_val)
+                ehk_adopt_early_cmd_ownership(mut box_val)
                 let cur_color: str = marrow.Save.cfg_get(EMBER_COLOR_CFG_KEY, "")
                 if !ehk_cur_color_owned_by_cmd(box_val, cur_color) {
                     box_val.cmd_color_applied = false
