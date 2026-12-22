@@ -226,12 +226,24 @@ public final class JniNativeBackend implements NativeBackend {
         DIRECT_ADDR_INIT_DIAG = directDiag;
     }
 
+    interface DirectAddressResolverForTest {
+        long resolve(ByteBuffer buf);
+    }
+
+    interface LibraryLoaderForTest {
+        boolean load(String absDllPath);
+        boolean isLoaded();
+    }
+
     private final List<JniOffHeapRegion> allocations = new ArrayList<JniOffHeapRegion>();
+    private final List<JniOffHeapRegion> pendingAddresses = new ArrayList<JniOffHeapRegion>();
     private final AtomicBoolean bound = new AtomicBoolean();
     private long lifecycleGeneration;
     private boolean shuttingDown;
     private boolean closed;
     volatile Runnable beforePublishHookForTest;
+    volatile DirectAddressResolverForTest directAddressResolverForTest;
+    volatile LibraryLoaderForTest libraryLoaderForTest;
     private volatile long fallbackFenceWord;
 
     public JniNativeBackend() {}
@@ -258,6 +270,13 @@ public final class JniNativeBackend implements NativeBackend {
         }
     }
 
+    /** Returns the number of pre-load direct regions still waiting for a native address refresh. */
+    int pendingAddressCount() {
+        synchronized (allocations) {
+            return pendingAddresses.size();
+        }
+    }
+
     @Override
     public String backendName() {
         return "jni-8";
@@ -277,10 +296,16 @@ public final class JniNativeBackend implements NativeBackend {
             }
             gen = lifecycleGeneration;
         }
-        boolean ok = MarrowNative.loadLibrary(absDllPath);
+        boolean ok = loadNativeLibrary(absDllPath);
         synchronized (allocations) {
             if (closed || shuttingDown || lifecycleGeneration != gen) {
                 return false;
+            }
+            if (ok && !pendingAddresses.isEmpty()) {
+                for (int i = 0; i < pendingAddresses.size(); i++) {
+                    pendingAddresses.get(i).tryRefreshAddress();
+                }
+                pendingAddresses.clear();
             }
             this.bound.set(ok);
         }
@@ -289,7 +314,7 @@ public final class JniNativeBackend implements NativeBackend {
 
     @Override
     public boolean isBound() {
-        return bound.get() && MarrowNative.loaded;
+        return bound.get() && isLibraryLoaded();
     }
 
     @Override
@@ -320,20 +345,19 @@ public final class JniNativeBackend implements NativeBackend {
         }
 
         ByteBuffer raw = ByteBuffer.allocateDirect((int) total);
-        long rawAddr = resolveDirectAddress(raw);
+        long rawAddr = resolveAddress(raw);
         long alignedAddr = 0L;
         int pad = 0;
         if (rawAddr != 0L) {
-            alignedAddr = (rawAddr + (align - 1L)) & ~(align - 1L);
-            pad = (int) (alignedAddr - rawAddr);
+            long candidate = (rawAddr + (align - 1L)) & ~(align - 1L);
+            if (candidate != 0L) {
+                alignedAddr = candidate;
+                pad = (int) (candidate - rawAddr);
+            }
         }
 
-        ByteBuffer slice = raw.duplicate();
-        slice.position(pad);
-        slice.limit(pad + (int) bytes);
-        ByteBuffer view = slice.slice().order(ByteOrder.LITTLE_ENDIAN);
-
-        JniOffHeapRegion region = new JniOffHeapRegion(raw, view, alignedAddr, (int) bytes);
+        ByteBuffer view = sliceAligned(raw, pad, (int) bytes);
+        JniOffHeapRegion region = new JniOffHeapRegion(this, raw, view, alignedAddr, align, (int) bytes);
         Runnable hook = this.beforePublishHookForTest;
         if (hook != null) {
             hook.run();
@@ -346,6 +370,13 @@ public final class JniNativeBackend implements NativeBackend {
                 throw new IllegalStateException(
                     "JniNativeBackend allocation limit reached (" + MAX_ALLOCATIONS + ")"
                 );
+            }
+            if (region.alignedAddr == 0L) {
+                if (bound.get() || isLibraryLoaded()) {
+                    region.tryRefreshAddress();
+                } else {
+                    pendingAddresses.add(region);
+                }
             }
             allocations.add(region);
         }
@@ -369,7 +400,7 @@ public final class JniNativeBackend implements NativeBackend {
             lifecycleGeneration++;
             shuttingDown = true;
             closed = true;
-            wasBound = bound.getAndSet(false) && MarrowNative.loaded;
+            wasBound = bound.getAndSet(false) && (this.libraryLoaderForTest == null) && MarrowNative.loaded;
         }
         try {
             if (wasBound) {
@@ -383,6 +414,7 @@ public final class JniNativeBackend implements NativeBackend {
         } finally {
             synchronized (allocations) {
                 allocations.clear();
+                pendingAddresses.clear();
                 shuttingDown = false;
                 lifecycleGeneration++;
             }
@@ -510,7 +542,10 @@ public final class JniNativeBackend implements NativeBackend {
         if (HAS_VARHANDLE) {
             JniOffHeapRegion region = findRegionForAddress(addr);
             if (region != null) {
-                return region.loadLongAcquire(addr - region.alignedAddr);
+                long base = region.alignedAddr;
+                if (base != 0L) {
+                    return region.loadLongAcquire(addr - base);
+                }
             }
         }
         if (HAS_UNSAFE) {
@@ -528,8 +563,11 @@ public final class JniNativeBackend implements NativeBackend {
         if (HAS_VARHANDLE) {
             JniOffHeapRegion region = findRegionForAddress(addr);
             if (region != null) {
-                region.storeLongRelease(addr - region.alignedAddr, value);
-                return;
+                long base = region.alignedAddr;
+                if (base != 0L) {
+                    region.storeLongRelease(addr - base, value);
+                    return;
+                }
             }
         }
         if (HAS_UNSAFE) {
@@ -546,7 +584,7 @@ public final class JniNativeBackend implements NativeBackend {
         synchronized (allocations) {
             for (int i = 0; i < allocations.size(); i++) {
                 JniOffHeapRegion r = allocations.get(i);
-                long base = r.alignedAddr;
+                long base = r.address();
                 if (base != 0L && r.size >= 8
                         && Long.compareUnsigned(addr, base) >= 0
                         && Long.compareUnsigned(addr - base, (long) r.size - 8L) <= 0) {
@@ -557,7 +595,49 @@ public final class JniNativeBackend implements NativeBackend {
         return null;
     }
 
-    private static long resolveDirectAddress(ByteBuffer buf) {
+    boolean isLibraryLoaded() {
+        LibraryLoaderForTest loader = this.libraryLoaderForTest;
+        return loader != null ? loader.isLoaded() : MarrowNative.loaded;
+    }
+
+    private boolean loadNativeLibrary(String absDllPath) {
+        LibraryLoaderForTest loader = this.libraryLoaderForTest;
+        return loader != null ? loader.load(absDllPath) : MarrowNative.loadLibrary(absDllPath);
+    }
+
+    long resolveAddress(ByteBuffer buf) {
+        DirectAddressResolverForTest resolver = this.directAddressResolverForTest;
+        if (resolver != null) {
+            return resolver.resolve(buf);
+        }
+        return resolveDirectAddress(buf);
+    }
+
+    static ByteBuffer sliceAligned(ByteBuffer root, int pad, int size) {
+        ByteBuffer slice = root.duplicate();
+        slice.position(pad);
+        slice.limit(pad + size);
+        return slice.slice().order(ByteOrder.LITTLE_ENDIAN);
+    }
+
+    static void shiftPrefixRight(ByteBuffer root, int size, int pad) {
+        ByteBuffer dup = root.duplicate();
+        byte[] tmp = new byte[Math.min(size, ZERO_CHUNK.length)];
+        int rem = size;
+        while (rem > 0) {
+            int chunk = Math.min(rem, tmp.length);
+            int srcOff = rem - chunk;
+            dup.limit(srcOff + chunk);
+            dup.position(srcOff);
+            dup.get(tmp, 0, chunk);
+            dup.limit(srcOff + pad + chunk);
+            dup.position(srcOff + pad);
+            dup.put(tmp, 0, chunk);
+            rem = srcOff;
+        }
+    }
+
+    static long resolveDirectAddress(ByteBuffer buf) {
         if (MarrowNative.loaded) {
             long addr = MarrowNative.directBufferAddress(buf);
             if (addr != 0L) {
@@ -650,19 +730,58 @@ public final class JniNativeBackend implements NativeBackend {
     }
 
     private static final class JniOffHeapRegion implements OffHeapRegion {
-        // Keeps the over-allocated backing direct buffer reachable for the lifetime of this view.
-        @SuppressWarnings("unused")
+        private final JniNativeBackend owner;
+        // Keeps the over-allocated backing direct buffer reachable for the lifetime of this view
+        // and supplies the base buffer for post-load address resolution on Java 9..21.
         private final ByteBuffer rootBuffer;
-        private final ByteBuffer view;
-        private final long alignedAddr;
+        private volatile ByteBuffer view;
+        private volatile long alignedAddr;
+        private final long alignment;
         private final int size;
         private final Object cursorLock = new Object();
 
-        JniOffHeapRegion(ByteBuffer rootBuffer, ByteBuffer view, long alignedAddr, int size) {
+        JniOffHeapRegion(
+            JniNativeBackend owner,
+            ByteBuffer rootBuffer,
+            ByteBuffer view,
+            long alignedAddr,
+            long alignment,
+            int size
+        ) {
+            this.owner = owner;
             this.rootBuffer = rootBuffer;
             this.view = view;
             this.alignedAddr = alignedAddr;
+            this.alignment = alignment;
             this.size = size;
+        }
+
+        long tryRefreshAddress() {
+            long cur = this.alignedAddr;
+            if (cur != 0L || !owner.isLibraryLoaded()) {
+                return cur;
+            }
+            long rawAddr = owner.resolveAddress(rootBuffer);
+            if (rawAddr == 0L) {
+                return 0L;
+            }
+            long aligned = (rawAddr + (alignment - 1L)) & ~(alignment - 1L);
+            if (aligned == 0L) {
+                return 0L;
+            }
+            int pad = (int) (aligned - rawAddr);
+            synchronized (cursorLock) {
+                cur = this.alignedAddr;
+                if (cur != 0L) {
+                    return cur;
+                }
+                if (pad != 0) {
+                    shiftPrefixRight(rootBuffer, size, pad);
+                    this.view = sliceAligned(rootBuffer, pad, size);
+                }
+                this.alignedAddr = aligned;
+                return aligned;
+            }
         }
 
         private int checkBounds(long offset, long len) {
@@ -684,7 +803,8 @@ public final class JniNativeBackend implements NativeBackend {
 
         @Override
         public long address() {
-            return alignedAddr;
+            long addr = this.alignedAddr;
+            return addr != 0L ? addr : tryRefreshAddress();
         }
 
         @Override
@@ -759,21 +879,23 @@ public final class JniNativeBackend implements NativeBackend {
             if (len == 0) {
                 return;
             }
+            long addr = this.alignedAddr;
+            ByteBuffer v = this.view;
             if (MH_BB_GET != null) {
                 try {
-                    MH_BB_GET.invokeExact(view, pos, dst, dstOff, len);
+                    MH_BB_GET.invokeExact(v, pos, dst, dstOff, len);
                     return;
                 } catch (Throwable t) {
                     throw rethrowHandle("ByteBuffer.get", t);
                 }
             }
-            if (alignedAddr != 0L && MH_COPY_MEMORY != null) {
-                unsafeCopyToArray(alignedAddr + pos, dst, dstOff, len);
+            if (addr != 0L && MH_COPY_MEMORY != null) {
+                unsafeCopyToArray(addr + pos, dst, dstOff, len);
                 return;
             }
             // duplicate() isolates position/limit so concurrent reader/writer threads on
             // disjoint SPSC ring ranges never race on Java 8 (no absolute bulk get).
-            ByteBuffer dup = view.duplicate();
+            ByteBuffer dup = v.duplicate();
             dup.position(pos);
             dup.get(dst, dstOff, len);
         }
@@ -785,19 +907,21 @@ public final class JniNativeBackend implements NativeBackend {
             if (len == 0) {
                 return;
             }
+            long addr = this.alignedAddr;
+            ByteBuffer v = this.view;
             if (MH_BB_PUT != null) {
                 try {
-                    MH_BB_PUT.invokeExact(view, pos, src, srcOff, len);
+                    MH_BB_PUT.invokeExact(v, pos, src, srcOff, len);
                     return;
                 } catch (Throwable t) {
                     throw rethrowHandle("ByteBuffer.put", t);
                 }
             }
-            if (alignedAddr != 0L && MH_COPY_MEMORY != null) {
-                unsafeCopyFromArray(src, srcOff, alignedAddr + pos, len);
+            if (addr != 0L && MH_COPY_MEMORY != null) {
+                unsafeCopyFromArray(src, srcOff, addr + pos, len);
                 return;
             }
-            ByteBuffer dup = view.duplicate();
+            ByteBuffer dup = v.duplicate();
             dup.position(pos);
             dup.put(src, srcOff, len);
         }
@@ -808,18 +932,20 @@ public final class JniNativeBackend implements NativeBackend {
             if ((pos & 7) != 0) {
                 throw new IllegalArgumentException("loadLongAcquire offset must be 8-byte aligned: " + offset);
             }
-            if (HAS_VARHANDLE && (alignedAddr & 7L) == 0L) {
+            long addr = this.alignedAddr;
+            ByteBuffer v = this.view;
+            if (HAS_VARHANDLE && (addr & 7L) == 0L) {
                 try {
-                    return (long) MH_VH_GET_ACQUIRE.invokeExact(view, pos);
+                    return (long) MH_VH_GET_ACQUIRE.invokeExact(v, pos);
                 } catch (Throwable t) {
                     throw rethrowHandle("VarHandle.getAcquire", t);
                 }
             }
-            if (alignedAddr != 0L && HAS_UNSAFE) {
-                return unsafeLoadLongAcquire(alignedAddr + pos);
+            if (addr != 0L && HAS_UNSAFE) {
+                return unsafeLoadLongAcquire(addr + pos);
             }
             synchronized (cursorLock) {
-                return view.getLong(pos);
+                return this.view.getLong(pos);
             }
         }
 
@@ -829,20 +955,22 @@ public final class JniNativeBackend implements NativeBackend {
             if ((pos & 7) != 0) {
                 throw new IllegalArgumentException("storeLongRelease offset must be 8-byte aligned: " + offset);
             }
-            if (HAS_VARHANDLE && (alignedAddr & 7L) == 0L) {
+            long addr = this.alignedAddr;
+            ByteBuffer v = this.view;
+            if (HAS_VARHANDLE && (addr & 7L) == 0L) {
                 try {
-                    MH_VH_SET_RELEASE.invokeExact(view, pos, value);
+                    MH_VH_SET_RELEASE.invokeExact(v, pos, value);
                     return;
                 } catch (Throwable t) {
                     throw rethrowHandle("VarHandle.setRelease", t);
                 }
             }
-            if (alignedAddr != 0L && HAS_UNSAFE) {
-                unsafeStoreLongRelease(alignedAddr + pos, value);
+            if (addr != 0L && HAS_UNSAFE) {
+                unsafeStoreLongRelease(addr + pos, value);
                 return;
             }
             synchronized (cursorLock) {
-                view.putLong(pos, value);
+                this.view.putLong(pos, value);
             }
         }
 

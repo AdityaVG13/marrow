@@ -7,6 +7,7 @@ import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
 import java.lang.reflect.Method;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -57,6 +58,7 @@ public final class HostCoreRingTest {
         testConcurrentStress(backend);
         testJniAllocationTrackingClearedOnShutdown();
         testJniAllocationPausedDuringShutdown();
+        testJniPreloadAddressRefresh();
         testCursorWrapBoundsAndJniHardening(feature, backend);
         testFfmBackendHardening(feature, backend);
         testMarrowBridgeSmoke();
@@ -601,6 +603,181 @@ public final class HostCoreRingTest {
                 + retryCount.get() + " backpressure drops, "
                 + String.format(java.util.Locale.ROOT, "%.1f ms", elapsedMs)
         );
+    }
+
+    private static void testJniPreloadAddressRefresh() throws Exception {
+        // 1. Eager refresh on bind() for pre-load regions (both unaligned and already-aligned raw bases),
+        // preserving pre-bind contents across pad shifts and clearing the pending list with no leaks.
+        final AtomicBoolean loaded = new AtomicBoolean(false);
+        final AtomicInteger resolveCalls = new AtomicInteger(0);
+        final JniNativeBackend jni = new JniNativeBackend();
+        jni.libraryLoaderForTest = new JniNativeBackend.LibraryLoaderForTest() {
+            @Override
+            public boolean load(String absDllPath) {
+                if ("fail.dll".equals(absDllPath)) {
+                    return false;
+                }
+                loaded.set(true);
+                return true;
+            }
+
+            @Override
+            public boolean isLoaded() {
+                return loaded.get();
+            }
+        };
+        jni.directAddressResolverForTest = new JniNativeBackend.DirectAddressResolverForTest() {
+            @Override
+            public long resolve(ByteBuffer buf) {
+                if (!loaded.get()) {
+                    return 0L;
+                }
+                int idx = resolveCalls.incrementAndGet();
+                // First region gets an unaligned raw base (+0x10) so shiftPrefixRight runs;
+                // second gets an already 128-byte-aligned raw base (pad == 0).
+                if (idx == 1) {
+                    return 0x1000_0010L;
+                }
+                return 0x2000_0080L;
+            }
+        };
+
+        OffHeapRegion queryBuf = jni.allocAligned(4096L, HostAbi.ALIGNMENT);
+        OffHeapRegion scratch = jni.allocAligned(256L, 128L);
+        checkEq(0L, queryBuf.address(), "pre-load queryBuf address is 0 on Java 21 JNI path");
+        checkEq(0L, scratch.address(), "pre-load scratch address is 0 on Java 21 JNI path");
+        checkEq(2, jni.pendingAddressCount(), "2 pre-load regions queued before bind");
+
+        // Write sentinel bytes across multiple 4096-byte shift boundaries and tail offsets.
+        queryBuf.putLong(0L, 0x0123456789ABCDEFL);
+        queryBuf.putLong(4088L, 0xFEDCBA9876543210L);
+        for (int i = 8; i < 4088; i += 257) {
+            queryBuf.putByte(i, (byte) (i & 0x7F));
+        }
+        scratch.putLong(16L, 0xCAFEBABE11223344L);
+
+        // Failed bind keeps pending regions intact and addresses at 0.
+        check(!jni.bind("fail.dll"), "failed bind returns false");
+        checkEq(0L, queryBuf.address(), "queryBuf remains 0 after failed bind");
+        checkEq(2, jni.pendingAddressCount(), "pending list retained after failed bind");
+
+        // Successful bind eagerly refreshes all pre-load regions and clears pending list.
+        check(jni.bind("ok.dll"), "bind succeeds");
+        checkEq(0, jni.pendingAddressCount(), "pending list cleared after successful bind");
+        checkEq(0x1000_0080L, queryBuf.address(), "unaligned queryBuf rounded up to 128-byte alignment");
+        checkEq(0x2000_0080L, scratch.address(), "aligned scratch address preserved");
+        checkEq(0x0123456789ABCDEFL, queryBuf.getLong(0L), "queryBuf head sentinel preserved after shift");
+        checkEq(0xFEDCBA9876543210L, queryBuf.getLong(4088L), "queryBuf tail sentinel preserved after shift");
+        for (int i = 8; i < 4088; i += 257) {
+            checkEq((byte) (i & 0x7F), queryBuf.getByte(i), "queryBuf interior byte preserved at " + i);
+        }
+        checkEq(0xCAFEBABE11223344L, scratch.getLong(16L), "scratch sentinel preserved");
+        jni.shutdown();
+
+        // 2. Lazy refresh inside address() when another caller loads the native library,
+        // and multi-chunk shift (> 4096 bytes) preserving payload.
+        final AtomicBoolean lazyLoaded = new AtomicBoolean(false);
+        JniNativeBackend lazy = new JniNativeBackend();
+        lazy.libraryLoaderForTest = new JniNativeBackend.LibraryLoaderForTest() {
+            @Override public boolean load(String absDllPath) { return false; }
+            @Override public boolean isLoaded() { return lazyLoaded.get(); }
+        };
+        lazy.directAddressResolverForTest = new JniNativeBackend.DirectAddressResolverForTest() {
+            @Override public long resolve(ByteBuffer buf) { return lazyLoaded.get() ? 0x3000_0038L : 0L; }
+        };
+        OffHeapRegion big = lazy.allocAligned(9000L, 128L);
+        checkEq(0L, big.address(), "lazy region starts at 0");
+        big.putLong(0L, 0x1111222233334444L);
+        big.putLong(4096L, 0x5555666677778888L);
+        big.putLong(8992L, 0x9999AAAABBBBCCCCL);
+        lazyLoaded.set(true);
+        checkEq(0x3000_0080L, big.address(), "lazy address() refreshes once library is loaded");
+        checkEq(0x1111222233334444L, big.getLong(0L), "big head preserved");
+        checkEq(0x5555666677778888L, big.getLong(4096L), "big mid preserved");
+        checkEq(0x9999AAAABBBBCCCCL, big.getLong(8992L), "big tail preserved");
+        lazy.shutdown();
+        checkEq(0, lazy.pendingAddressCount(), "pending list cleared on shutdown");
+
+        // 3. Concurrent allocAligned paused before publish while bind() completes.
+        final AtomicBoolean raceLoaded = new AtomicBoolean(false);
+        final JniNativeBackend race = new JniNativeBackend();
+        race.libraryLoaderForTest = new JniNativeBackend.LibraryLoaderForTest() {
+            @Override public boolean load(String absDllPath) { raceLoaded.set(true); return true; }
+            @Override public boolean isLoaded() { return raceLoaded.get(); }
+        };
+        race.directAddressResolverForTest = new JniNativeBackend.DirectAddressResolverForTest() {
+            @Override public long resolve(ByteBuffer buf) { return raceLoaded.get() ? 0x4000_0008L : 0L; }
+        };
+        final CountDownLatch paused = new CountDownLatch(1);
+        final CountDownLatch resume = new CountDownLatch(1);
+        final AtomicReference<OffHeapRegion> racedRegion = new AtomicReference<OffHeapRegion>();
+        final AtomicReference<Throwable> raceErr = new AtomicReference<Throwable>();
+        race.beforePublishHookForTest = new Runnable() {
+            @Override
+            public void run() {
+                paused.countDown();
+                try {
+                    resume.await(5L, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        };
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    racedRegion.set(race.allocAligned(128L, 64L));
+                } catch (Throwable err) {
+                    raceErr.set(err);
+                }
+            }
+        }, "jni-bind-alloc-race-test");
+        t.start();
+        try {
+            check(paused.await(5L, TimeUnit.SECONDS), "race allocator paused before publish");
+            check(race.bind("race.dll"), "concurrent bind succeeds");
+        } finally {
+            resume.countDown();
+        }
+        t.join(5_000L);
+        check(raceErr.get() == null, "race allocator threw no error: " + raceErr.get());
+        check(racedRegion.get() != null, "race allocator returned region");
+        checkEq(0x4000_0040L, racedRegion.get().address(), "concurrent pre-bind allocation refreshed on publish");
+        checkEq(0, race.pendingAddressCount(), "pending list empty after concurrent bind/alloc");
+        race.shutdown();
+
+        // 4. Real native address resolution gated behind deferred load (exercises getBytes/putBytes/loadLongAcquire
+        // safely against genuine native pointers on JRE 8 and JDK 22+).
+        ByteBuffer probe = ByteBuffer.allocateDirect(64);
+        if (JniNativeBackend.resolveDirectAddress(probe) != 0L) {
+            final AtomicBoolean realLoaded = new AtomicBoolean(false);
+            JniNativeBackend real = new JniNativeBackend();
+            real.libraryLoaderForTest = new JniNativeBackend.LibraryLoaderForTest() {
+                @Override public boolean load(String absDllPath) { realLoaded.set(true); return true; }
+                @Override public boolean isLoaded() { return realLoaded.get(); }
+            };
+            real.directAddressResolverForTest = new JniNativeBackend.DirectAddressResolverForTest() {
+                @Override
+                public long resolve(ByteBuffer buf) {
+                    return realLoaded.get() ? JniNativeBackend.resolveDirectAddress(buf) : 0L;
+                }
+            };
+            OffHeapRegion r = real.allocAligned(256L, HostAbi.ALIGNMENT);
+            checkEq(0L, r.address(), "deferred real region starts at 0");
+            byte[] pat = new byte[] { 10, 20, 30, 40, 50, 60, 70, 80 };
+            r.putBytes(0L, pat, 0, pat.length);
+            r.storeLongRelease(64L, 0x0BADF00D_13572468L);
+            check(real.bind("real.dll"), "deferred real bind succeeds");
+            long addr = r.address();
+            check(addr != 0L, "deferred real region has non-zero native address");
+            checkEq(0L, addr & (HostAbi.ALIGNMENT - 1L), "deferred real region matches alignment");
+            byte[] got = new byte[pat.length];
+            r.getBytes(0L, got, 0, got.length);
+            check(Arrays.equals(pat, got), "deferred real region bulk bytes preserved");
+            checkEq(0x0BADF00D_13572468L, real.loadLongAcquire(addr + 64L), "raw loadLongAcquire hits refreshed region");
+            real.shutdown();
+        }
     }
 
     private static void testJniAllocationTrackingClearedOnShutdown() {
