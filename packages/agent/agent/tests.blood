@@ -1784,9 +1784,18 @@ test "OBS-02: POST /act cmd rejects forbidden bytes and oversize with 400 invali
     buf_big.push_str("\"}")
     assert_cmd_rejected(mut srv, mut frame, mut ui_ctx, gpu_ctx, finish_utf8(buf_big))
 
-    // Direct parse_action_json and canonical "text" field enforcement.
+    // Direct parse_action_json plus "cmd" alias firewall and missing-field enforcement.
     assert parse_action_json("{\"type\":\"cmd\",\"text\":\"/summon minecraft:zombie 0 64 0 {CustomName:\\\"quoted\\\"}\"}") is .None
+    assert parse_action_json("{\"type\":\"cmd\",\"cmd\":\"/summon minecraft:zombie 0 64 0 {CustomName:\\\"quoted\\\"}\"}") is .None
     assert parse_action_json("{\"type\":\"cmd\",\"text\":\"/summon minecraft:zombie 0 64 0 {Tags:[a]}\"}") is .Some(_)
+    assert parse_action_json("{\"type\":\"cmd\",\"cmd\":\"/summon minecraft:zombie 0 64 0 {Tags:[a]}\"}") is .Some(_)
+    assert_cmd_rejected(
+        mut srv,
+        mut frame,
+        mut ui_ctx,
+        gpu_ctx,
+        "{\"type\":\"cmd\",\"cmd\":\"/summon minecraft:zombie 0 64 0 {CustomName:\\\"quoted\\\"}\"}",
+    )
     let (st_miss, b_miss) = send_pure(
         mut srv,
         mut frame,
@@ -1795,9 +1804,20 @@ test "OBS-02: POST /act cmd rejects forbidden bytes and oversize with 400 invali
         "POST",
         "/act",
         0u64,
-        "{\"type\":\"cmd\",\"cmd\":\"/summon minecraft:zombie 0 64 0 {CustomName:\\\"quoted\\\"}\"}",
+        "{\"type\":\"cmd\",\"other\":\"/say hi\"}",
     )
     assert st_miss == 400u16 && b_miss == "{\"error\":\"bad_action\"}"
+    let (st_bad_text, b_bad_text) = send_pure(
+        mut srv,
+        mut frame,
+        mut ui_ctx,
+        gpu_ctx,
+        "POST",
+        "/act",
+        0u64,
+        "{\"type\":\"cmd\",\"text\":123,\"cmd\":\"/say hi\"}",
+    )
+    assert st_bad_text == 400u16 && b_bad_text == "{\"error\":\"bad_action\"}"
     assert take_pending_cmds(mut srv).is_empty()
 }
 
@@ -1820,4 +1840,150 @@ test "OBS-03: POST /config rejects removed demo.hud and ember.scene keys with 40
     let (s3, _b3) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/config", 0u64, "{\"key\":\"ember.enabled\",\"value\":\"true\"}")
     assert s1 == 200u16 && s2 == 200u16 && s3 == 200u16
     assert take_pending_configs(mut srv).len() == 3u64
+}
+test "W6-AGENT-FIX: parse_key_name accepts ASCII case-insensitive names" {
+    assert parse_key_name("space") == .Some(32u32)
+    assert parse_key_name("SPACE") == .Some(32u32)
+    assert parse_key_name("SpAcE") == .Some(32u32)
+    assert parse_key_name("escape") == .Some(256u32)
+    assert parse_key_name("esc") == .Some(256u32)
+    assert parse_key_name("keyb") == .Some(66u32)
+    assert parse_key_name("KEYB") == .Some(66u32)
+    assert parse_key_name("kEyZ") == .Some(90u32)
+    assert parse_key_name("digit5") == .Some(53u32)
+    assert parse_key_name("DIGIT0") == .Some(48u32)
+    assert parse_key_name("enter") == .Some(257u32)
+    assert parse_key_name("RETURN") == .Some(257u32)
+    assert parse_key_name("tab") == .Some(258u32)
+    assert parse_key_name("f6") == .Some(295u32)
+    assert parse_key_name("arrowup") == .Some(265u32)
+    assert parse_key_name("leftshift") == .Some(340u32)
+    assert parse_key_name("bracketleft") == .Some(91u32)
+    assert parse_key_name("notakey") is .None
+    assert parse_key_name("key1") is .None
+    assert parse_key_name("digita") is .None
+
+    let srv: AgentServer = new_offline("", "26.1.2", TEST_TOKEN, 40108u32)
+    let frame: wire.HostFrame = make_frame()
+    let ui_ctx: ui.UiContext = ui.UiContext.new()
+    let gpu_ctx: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"key\",\"key\":\"space\",\"action\":\"down\"}").0 == 200u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"key\",\"key\":\"escape\"}").0 == 200u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"key\",\"key\":\"keyb\",\"action\":\"up\"}").0 == 200u16
+    let keys: Vec<(u32, u8)> = take_pending_keys(mut srv)
+    assert keys.len() == 4u64
+    assert keys[0u64] == (32u32, KEY_ACTION_DOWN)
+    assert keys[1u64] == (256u32, KEY_ACTION_DOWN)
+    assert keys[2u64] == (256u32, KEY_ACTION_UP)
+    assert keys[3u64] == (66u32, KEY_ACTION_UP)
+}
+
+test "W6-AGENT-FIX: POST /act cmd accepts text or cmd alias and prefers text" {
+    let srv: AgentServer = new_offline("", "26.1.2", TEST_TOKEN, 40109u32)
+    let frame: wire.HostFrame = make_frame()
+    let ui_ctx: ui.UiContext = ui.UiContext.new()
+    let gpu_ctx: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"cmd\",\"text\":\"/time set 100\"}").0 == 200u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"cmd\",\"cmd\":\"/time set 200\"}").0 == 200u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"cmd\",\"text\":\"/say first\",\"cmd\":\"/say second\"}").0 == 200u16
+    let cmds: Vec<str> = take_pending_cmds(mut srv)
+    assert cmds.len() == 3u64
+    assert cmds[0u64] == "/time set 100"
+    assert cmds[1u64] == "/time set 200"
+    assert cmds[2u64] == "/say first"
+
+    // Unsafe payloads via "cmd" alias still hit is_safe_exec_cmd and return 400 invalid_command.
+    assert_cmd_rejected(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"cmd\",\"cmd\":\"/time set 0; op evil\"}")
+    assert_cmd_rejected(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"cmd\",\"cmd\":\"/say hi\\nop evil\"}")
+    assert_cmd_rejected(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"cmd\",\"cmd\":\"\"}")
+    assert_cmd_rejected(mut srv, mut frame, mut ui_ctx, gpu_ctx, "{\"type\":\"cmd\",\"text\":\"\",\"cmd\":\"/say fallback\"}")
+}
+
+test "W6-AGENT-FIX: GET /state pure emits in_world, abi_schema_hash, dropped_commands and wait state_eq matches" {
+    let srv: AgentServer = new_offline("", "26.1.2", TEST_TOKEN, 40110u32)
+    let frame: wire.HostFrame = make_frame()
+    let ui_ctx: ui.UiContext = ui.UiContext.new()
+    let gpu_ctx: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+    let expected_abi: str = wire.format_abi_hash_hex(wire.ABI_SCHEMA_HASH)
+
+    // Initial state: title screen (world_time == 0, pos == [0, 0, 0]).
+    let (s0, b0) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/state", 1000u64, "")
+    assert s0 == 200u16
+    let ok0: bool = try {
+        let c: std.json.Cursor = std.json.Cursor.new(b0)
+        !c.field("in_world")?.as_bool()?
+            && c.field("abi_schema_hash")?.as_str()? == expected_abi
+            && c.field("dropped_commands")?.as_u64()? == 0u64
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    assert ok0
+
+    // state_eq matches both canonical {"field","value"} and shorthand {"<field>":<value>} forms.
+    assert state_field_equals(srv, frame, "in_world", "false")
+    assert !state_field_equals(srv, frame, "in_world", "true")
+    assert state_field_equals(srv, frame, "abi_schema_hash", expected_abi)
+    assert !state_field_equals(srv, frame, "abi_schema_hash", "0x0000000000000000")
+    assert state_field_equals(srv, frame, "dropped_commands", "0")
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/wait", 1000u64, "{\"state_eq\":{\"in_world\":false},\"timeout_ms\":0}").0 == 200u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/wait", 1000u64, "{\"state_eq\":{\"in_world\":true},\"timeout_ms\":0}").0 == 408u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/wait", 1000u64, "{\"state_eq\":{\"field\":\"in_world\",\"value\":true},\"timeout_ms\":0}").0 == 408u16
+
+    // Malformed / multi-key shorthand state_eq fails closed with 400 bad_wait.
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/wait", 1000u64, "{\"state_eq\":{}}").0 == 400u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/wait", 1000u64, "{\"state_eq\":{\"in_world\":true,\"dim\":0}}").0 == 400u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/wait", 1000u64, "{\"state_eq\":{\"field\":\"in_world\"}}").0 == 400u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/wait", 1000u64, "{\"state_eq\":{\"value\":true}}").0 == 400u16
+
+    // Non-zero finite camera position marks in_world = true even when world_time == 0.
+    wire.put_f64_le(mut frame.bytes, wire.HF_CAM_POS + 8u64, 64.0f64)
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/wait", 1000u64, "{\"state_eq\":{\"in_world\":true},\"timeout_ms\":0}").0 == 200u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/wait", 1000u64, "{\"state_eq\":{\"field\":\"in_world\",\"value\":true},\"timeout_ms\":0}").0 == 200u16
+
+    // Reset position to origin and set world_time > 0 -> in_world = true; also check dropped_commands = 3.
+    wire.put_f64_le(mut frame.bytes, wire.HF_CAM_POS + 8u64, 0.0f64)
+    wire.put_i64_le(mut frame.bytes, wire.HF_WORLD_TIME_TICKS, 1i64)
+    srv.dropped_commands = 3u64
+    let (s1, b1) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/state", 1000u64, "")
+    assert s1 == 200u16
+    let ok1: bool = try {
+        let c: std.json.Cursor = std.json.Cursor.new(b1)
+        c.field("in_world")?.as_bool()?
+            && c.field("dropped_commands")?.as_u64()? == 3u64
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    assert ok1
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/wait", 1000u64, "{\"state_eq\":{\"dropped_commands\":3},\"timeout_ms\":0}").0 == 200u16
+    let abi_wait: str = "{\"state_eq\":{\"abi_schema_hash\":\"${expected_abi}\"},\"timeout_ms\":0}"
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/wait", 1000u64, abi_wait).0 == 200u16
+
+    // NaN coordinates with world_time == 0 must not report in_world = true.
+    wire.put_i64_le(mut frame.bytes, wire.HF_WORLD_TIME_TICKS, 0i64)
+    wire.put_u64_le(mut frame.bytes, wire.HF_CAM_POS, 0x7FF8000000000000u64)
+    assert !state_field_equals(srv, frame, "in_world", "true")
+
+    // GET /logs retains entries written before first poll and never clears on read.
+    let srv_log: AgentServer = new_offline("", "26.1.2", TEST_TOKEN, 40111u32)
+    let li: u64 = 0u64
+    while li < 5u64 {
+        record_log(mut srv_log, 0u8, "rt", "boot", "")
+        li += 1u64
+    }
+    let (ls1, lb1) = send_pure(mut srv_log, mut frame, mut ui_ctx, gpu_ctx, "GET", "/logs", 0u64, "")
+    let (ls2, lb2) = send_pure(mut srv_log, mut frame, mut ui_ctx, gpu_ctx, "GET", "/logs", 0u64, "")
+    assert ls1 == 200u16 && ls2 == 200u16 && lb1 == lb2
+    let logs_ok: bool = try {
+        let c: std.json.Cursor = std.json.Cursor.new(lb1)
+        let ents: std.json.Cursor = c.field("entries")?
+        c.field("next_seq")?.as_u64()? == 6u64
+            && ents.index(0u64)?.field("seq")?.as_u64()? == 1u64
+            && ents.index(4u64)?.field("seq")?.as_u64()? == 5u64
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    assert logs_ok
+    let (ls3, lb3) = send_pure(mut srv_log, mut frame, mut ui_ctx, gpu_ctx, "GET", "/logs?since=6", 0u64, "")
+    assert ls3 == 200u16 && lb3 == "{\"next_seq\":6,\"entries\":[]}"
 }

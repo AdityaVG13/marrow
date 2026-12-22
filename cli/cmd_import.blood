@@ -1,6 +1,6 @@
 namespace cli
 
-// Subcommand: `import-assets <mekanism|enderio|refinedstorage|jei|laserio> <archive.zip> -o <out.clot> [--mc <version>] [--inspect] [--json]`
+// Subcommand: `import-assets [<mod>] <archive.zip> -o <out.clot> [--policy <import.bcfg> | --bcfg <import.bcfg>] [--extra-jar <path>]... [--mc <version>] [--compile-sections | --no-compile-sections] [--inspect] [--json]`
 
 priv const IMPORT_MAX_ATLAS_DIM: u32 = 4096u32
 priv const IMPORT_MAX_ENTRIES: u32 = 65534u32
@@ -80,7 +80,19 @@ pub fn import_license_sibling_path(out_clot: str) -> str {
     }
 }
 
-/// Serializes an `importer.ImportReport` into RFC 8259 JSON.
+/// Output target metadata serialized alongside `importer.ImportReport` in JSON mode.
+priv struct ImportReportMeta {
+    /// Operation mode (`"inspect"` or `"import"`).
+    pub mode: str
+    /// Destination `.clot` path (empty for `"inspect"`).
+    pub out_path: str
+    /// Destination `THIRD_PARTY_LICENSES.md` path (empty for `"inspect"`).
+    pub license_path: str
+    /// Lowercase hex BLAKE3-256 digest of the emitted `.clot` (empty for `"inspect"`).
+    pub blake3_hex: str
+}
+
+/// Serializes an `importer.ImportReport` into RFC 8259 JSON with zeroed section counts.
 pub fn format_import_report_json(
     profile: importer.UpstreamProfile,
     mode: str,
@@ -89,9 +101,25 @@ pub fn format_import_report_json(
     blake3_hex: str,
     rep: importer.ImportReport,
 ) -> str {
-    let jb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    let meta: ImportReportMeta = ImportReportMeta {
+        mode: mode.clone()
+        out_path: out_path.clone()
+        license_path: license_path.clone()
+        blake3_hex: blake3_hex.clone()
+    }
+    format_import_report_json_with_metrics(profile, meta, rep, empty_clot_metrics())
+}
+
+/// Serializes an `importer.ImportReport` and decoded `.clot` section metrics into RFC 8259 JSON.
+priv fn format_import_report_json_with_metrics(
+    profile: importer.UpstreamProfile,
+    meta: ImportReportMeta,
+    rep: importer.ImportReport,
+    metrics: ClotSectionMetrics,
+) -> str {
+    let jb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(640u64)
     jb.push_str("{\"ok\":true,\"mode\":")
-    json_push_str(mut jb, mode)
+    json_push_str(mut jb, meta.mode)
     jb.push_str(",\"upstream\":")
     json_push_str(mut jb, profile.id)
     jb.push_str(",\"repo\":")
@@ -101,11 +129,11 @@ pub fn format_import_report_json(
     jb.push_str(",\"spdx\":")
     json_push_str(mut jb, profile.spdx)
     jb.push_str(",\"out\":")
-    json_push_str(mut jb, out_path)
+    json_push_str(mut jb, meta.out_path)
     jb.push_str(",\"license\":")
-    json_push_str(mut jb, license_path)
+    json_push_str(mut jb, meta.license_path)
     jb.push_str(",\"blake3\":")
-    json_push_str(mut jb, blake3_hex)
+    json_push_str(mut jb, meta.blake3_hex)
     jb.push_str(",\"total_entries\":")
     jb.push_u64(rep.total_entries.to_u64())
     jb.push_str(",\"included_textures\":")
@@ -140,6 +168,16 @@ pub fn format_import_report_json(
     jb.push_u64(rep.atlas_h.to_u64())
     jb.push_str(",\"clot_bytes\":")
     jb.push_u64(rep.clot_bytes)
+    jb.push_str(",\"mtag\":")
+    jb.push_u64(metrics.mtag)
+    jb.push_str(",\"mrcp2\":")
+    jb.push_u64(metrics.mrcp2)
+    jb.push_str(",\"mmdl\":")
+    jb.push_u64(metrics.mmdl)
+    jb.push_str(",\"mloc2\":")
+    jb.push_u64(metrics.mloc2)
+    jb.push_str(",\"vfs_entries\":")
+    jb.push_u64(metrics.assets)
     jb.push_str(",\"warnings\":[")
     let wi: u64 = 0u64
     while wi < rep.warnings.len() {
@@ -166,15 +204,19 @@ priv fn import_emit_error(as_json: bool, msg: str) needs { std.sys.Stdio } {
 }
 
 priv fn import_usage_line() -> str {
-    "usage: marrow import-assets <mekanism|enderio|refinedstorage|jei|laserio> <archive.zip> -o <out.clot> [--mc <version>] [--inspect] [--json]"
+    "usage: marrow import-assets [<mod>] <archive.zip> -o <out.clot> [--policy <import.bcfg> | --bcfg <import.bcfg>] [--extra-jar <path>]... [--mc <version>] [--compile-sections | --no-compile-sections] [--inspect] [--json]"
 }
 
 priv fn import_print_usage() needs { std.sys.Stdio } {
     out_line(import_usage_line())
-    out_line("  -o <out.clot>    output .clot path (required unless --inspect is set)")
-    out_line("  --mc <version>   optional target Minecraft version for upstream profile SHA (1..=32 safe printable ASCII chars)")
-    out_line("  --inspect        inspect archive contents without writing .clot or license files")
-    out_line("  --json           emit machine-readable JSON output")
+    out_line("  -o <out.clot>          output .clot path (required unless --inspect is set)")
+    out_line("  --policy <path>        declarative import.bcfg policy file (alias: --bcfg)")
+    out_line("  --extra-jar <path>     repeatable companion JAR/ZIP merged in order (requires --policy)")
+    out_line("  --mc <version>         optional target Minecraft version for upstream profile SHA (1..=32 safe printable ASCII chars)")
+    out_line("  --compile-sections     compile MTAG/MRC2/MMDL/MLOC2 binary sections (default on with --policy)")
+    out_line("  --no-compile-sections  disable compiled MTAG/MRC2/MMDL/MLOC2 sections")
+    out_line("  --inspect              inspect archive contents without writing .clot or license files")
+    out_line("  --json                 emit machine-readable JSON output")
 }
 
 priv fn is_safe_mc_version(ver: str) -> bool {
@@ -206,9 +248,9 @@ priv fn import_print_warnings(warnings: Vec<str>) needs { std.sys.Stdio } {
 
 /// Parsed CLI options for `marrow import-assets`.
 pub struct ImportAssetsOptions {
-    /// Upstream mod family kind.
+    /// Upstream mod family kind (ignored when `policy_path` is provided without a `<mod>` arg).
     pub kind: importer.UpstreamKind
-    /// Path to the input upstream `.zip` archive.
+    /// Path to the primary input upstream `.zip` or `.jar` archive.
     pub archive_path: str
     /// Destination `.clot` path (empty when `--inspect` is set without `-o`).
     pub out_path: str
@@ -220,16 +262,26 @@ pub struct ImportAssetsOptions {
     pub show_help: bool
     /// Optional target Minecraft version from `--mc` (empty when omitted).
     pub mc_version: str
+    /// Optional declarative `import.bcfg` policy path from `--policy` or `--bcfg` (empty when omitted).
+    pub policy_path: str
+    /// Whether to emit compiled `MTAG`, `MRC2`, `MMDL`, and `MLOC2` sections (slots `10..=13`).
+    pub compile_sections: bool
+    /// Repeatable companion archive paths from `--extra-jar` merged in CLI order.
+    pub extra_jars: Vec<str>
 }
 
 /// Parses and validates `marrow import-assets` CLI arguments (`args[0]` is `"import-assets"`).
 pub fn parse_import_assets_args(args: Vec<str>) -> Result<ImportAssetsOptions, str> {
-    let kind_str: str = ""
-    let archive_path: str = ""
+    let pos0: str = ""
+    let pos1: str = ""
     let out_path: str = ""
     let has_out: bool = false
     let mc_version: str = ""
     let has_mc: bool = false
+    let policy_path: str = ""
+    let has_policy: bool = false
+    let compile_mode: u8 = 0u8
+    let extra_jars: Vec<str> = Vec.new<str>()
     let inspect_only: bool = false
     let as_json: bool = false
 
@@ -245,6 +297,9 @@ pub fn parse_import_assets_args(args: Vec<str>) -> Result<ImportAssetsOptions, s
                 as_json: false,
                 show_help: true,
                 mc_version: "",
+                policy_path: "",
+                compile_sections: false,
+                extra_jars: Vec.new<str>(),
             })
         } else if a == "-o" {
             if i + 1u64 >= args.len() {
@@ -260,15 +315,32 @@ pub fn parse_import_assets_args(args: Vec<str>) -> Result<ImportAssetsOptions, s
             i += 1u64
             mc_version = args[i].clone()
             has_mc = true
+        } else if a == "--policy" || a == "--bcfg" {
+            if i + 1u64 >= args.len() {
+                return .Err("missing value for ${a}")
+            }
+            i += 1u64
+            policy_path = args[i].clone()
+            has_policy = true
+        } else if a == "--extra-jar" {
+            if i + 1u64 >= args.len() {
+                return .Err("missing value for --extra-jar")
+            }
+            i += 1u64
+            extra_jars.push(args[i].clone())
+        } else if a == "--compile-sections" {
+            compile_mode = 1u8
+        } else if a == "--no-compile-sections" {
+            compile_mode = 2u8
         } else if a == "--inspect" {
             inspect_only = true
         } else if a == "--json" {
             as_json = true
         } else if a.len() > 0u64 && a.byte(0u64) != '-' {
-            if kind_str.len() == 0u64 {
-                kind_str = a
-            } else if archive_path.len() == 0u64 {
-                archive_path = a
+            if pos0.len() == 0u64 {
+                pos0 = a
+            } else if pos1.len() == 0u64 {
+                pos1 = a
             } else {
                 return .Err("unexpected argument: ${a}")
             }
@@ -278,17 +350,41 @@ pub fn parse_import_assets_args(args: Vec<str>) -> Result<ImportAssetsOptions, s
         i += 1u64
     }
 
-    if kind_str.len() == 0u64 || archive_path.len() == 0u64 {
+    let kind_str: str = ""
+    let archive_path: str = ""
+    if has_policy && pos0.len() > 0u64 && pos1.len() == 0u64 {
+        archive_path = pos0
+    } else if pos0.len() > 0u64 && pos1.len() > 0u64 {
+        kind_str = pos0
+        archive_path = pos1
+    } else {
         return .Err(import_usage_line())
     }
 
-    let kind: importer.UpstreamKind = match parse_upstream_kind(kind_str) {
-        .Some(k) => k,
-        .None => return .Err("unknown upstream '${kind_str}' (expected mekanism, enderio, refinedstorage, jei, or laserio)"),
+    let kind: importer.UpstreamKind = if kind_str.len() > 0u64 {
+        match parse_upstream_kind(kind_str) {
+            .Some(k) => k,
+            .None => return .Err("unknown upstream '${kind_str}' (expected mekanism, enderio, refinedstorage, jei, or laserio)"),
+        }
+    } else {
+        importer.UpstreamKind.Mekanism
     }
 
     if !is_safe_cli_file_path(archive_path) {
         return .Err("unsafe archive path '${archive_path}'")
+    }
+    if has_policy && !is_safe_cli_file_path(policy_path) {
+        return .Err("unsafe policy path '${policy_path}'")
+    }
+    if extra_jars.len() > 0u64 && !has_policy {
+        return .Err("--extra-jar requires --policy <import.bcfg> (or --bcfg)")
+    }
+    let ei: u64 = 0u64
+    while ei < extra_jars.len() {
+        if !is_safe_cli_file_path(extra_jars[ei]) {
+            return .Err("unsafe extra jar path '${extra_jars[ei]}'")
+        }
+        ei += 1u64
     }
 
     if !inspect_only && !has_out {
@@ -301,6 +397,14 @@ pub fn parse_import_assets_args(args: Vec<str>) -> Result<ImportAssetsOptions, s
         return .Err("invalid value for --mc (expected 1..=32 safe printable ASCII characters)")
     }
 
+    let compile_sections: bool = if compile_mode == 1u8 {
+        true
+    } else if compile_mode == 2u8 {
+        false
+    } else {
+        has_policy
+    }
+
     .Ok(ImportAssetsOptions {
         kind: kind,
         archive_path: move archive_path,
@@ -309,7 +413,123 @@ pub fn parse_import_assets_args(args: Vec<str>) -> Result<ImportAssetsOptions, s
         as_json: as_json,
         show_help: false,
         mc_version: move mc_version,
+        policy_path: move policy_path,
+        compile_sections: compile_sections,
+        extra_jars: move extra_jars,
     })
+}
+
+priv fn import_profile_from_policy(
+    kind: importer.UpstreamKind,
+    policy: importer.ImportPolicy,
+    mc_version: str,
+) -> importer.UpstreamProfile {
+    importer.UpstreamProfile {
+        kind: kind,
+        id: policy.mod_id.clone(),
+        repo: policy.upstream_repo.clone(),
+        pinned_sha: importer.policy_sha_for_mc(policy, mc_version),
+        spdx: policy.license.clone(),
+        copyright_line: policy.authors.clone(),
+        notice_url: "",
+    }
+}
+
+priv fn import_load_archive_list(
+    move primary: Vec<u8>,
+    extra_jars: Vec<str>,
+    as_json: bool,
+) -> Option<Vec<Vec<u8>>> needs { std.sys.Stdio, std.sys.Fs } {
+    let archives: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(1u64 + extra_jars.len())
+    archives.push(move primary)
+    let ei: u64 = 0u64
+    while ei < extra_jars.len() {
+        let ep: str = extra_jars[ei].clone()
+        match fs_read_bytes(ep) {
+            .Some(data) => archives.push(move data),
+            .None => {
+                import_emit_error(as_json, "cannot read archive: ${ep}")
+                return .None
+            },
+        }
+        ei += 1u64
+    }
+    .Some(move archives)
+}
+
+priv fn import_emit_inspect(
+    profile: importer.UpstreamProfile,
+    rep: importer.ImportReport,
+    metrics: ClotSectionMetrics,
+    as_json: bool,
+) needs { std.sys.Stdio } {
+    if as_json {
+        if metrics == empty_clot_metrics() {
+            out_line(format_import_report_json(profile, "inspect", "", "", "", rep))
+        } else {
+            let meta: ImportReportMeta = ImportReportMeta { mode: "inspect", out_path: "", license_path: "", blake3_hex: "" }
+            out_line(format_import_report_json_with_metrics(profile, meta, rep, metrics))
+        }
+    } else {
+        out_line("inspect ${profile.id} (${profile.repo}, ${profile.spdx}):")
+        out_line("  pinned_sha:    ${profile.pinned_sha}")
+        out_line("  total_entries: ${rep.total_entries}")
+        out_line("  included:      textures=${rep.included_textures} models=${rep.included_models} blockstates=${rep.included_blockstates} recipes=${rep.included_recipes} langs=${rep.included_langs} tags=${rep.included_tags} sounds=${rep.included_sounds} other=${rep.included_other} total=${rep.included_total}")
+        out_line("  excluded:      ${rep.excluded_count}")
+        out_line("  skipped:       ${rep.skipped_non_asset}")
+        out_line("  merged:        ${rep.merged_duplicate_entries}")
+        import_print_warnings(rep.warnings)
+    }
+}
+
+priv fn import_finish_write(
+    profile: importer.UpstreamProfile,
+    out_path: str,
+    as_json: bool,
+    move out: importer.ImportOutput,
+) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let raw_view: [u8] = out.clot_bytes.view_of()
+    let b3_hex: str = if raw_view.len() >= 64u64 {
+        fmt_hex_bytes(raw_view[32u64..64u64])
+    } else {
+        ""
+    }
+    let metrics: ClotSectionMetrics = inspect_clot_metrics(raw_view)
+    let license_path: str = pjoin_os(pparent(out_path), importer.LICENSE_ASSET_PATH)
+
+    if !fs_write_bytes(out_path, raw_view) {
+        import_emit_error(as_json, "failed to write ${out_path}")
+        return 1u8
+    }
+    if !fs_write_text(license_path, out.license_md) {
+        import_emit_error(as_json, "failed to write ${license_path}")
+        return 1u8
+    }
+
+    let rep: importer.ImportReport = move out.report
+
+    if as_json {
+        let meta: ImportReportMeta = ImportReportMeta {
+            mode: "import"
+            out_path: out_path.clone()
+            license_path: license_path.clone()
+            blake3_hex: b3_hex.clone()
+        }
+        out_line(format_import_report_json_with_metrics(profile, meta, rep, metrics))
+    } else {
+        out_line("imported ${profile.id} -> ${out_path} (${rep.clot_bytes} B, blake3 ${b3_hex})")
+        out_line("  pinned_sha:    ${profile.pinned_sha}")
+        out_line("  license:       ${license_path}")
+        out_line("  total_entries: ${rep.total_entries}")
+        out_line("  included:      textures=${rep.included_textures} models=${rep.included_models} blockstates=${rep.included_blockstates} recipes=${rep.included_recipes} langs=${rep.included_langs} tags=${rep.included_tags} sounds=${rep.included_sounds} other=${rep.included_other} total=${rep.included_total} failed_pngs=${rep.failed_pngs}")
+        out_line("  excluded:      ${rep.excluded_count}")
+        out_line("  skipped:       ${rep.skipped_non_asset}")
+        out_line("  merged:        ${rep.merged_duplicate_entries}")
+        out_line("  atlas:         ${rep.atlas_w}x${rep.atlas_h}")
+        out_line("  sections:      mtag=${metrics.mtag} mrcp2=${metrics.mrcp2} mmdl=${metrics.mmdl} mloc2=${metrics.mloc2} vfs_entries=${metrics.assets}")
+        import_print_warnings(rep.warnings)
+    }
+    0u8
 }
 
 priv fn cmd_import_assets(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
@@ -336,6 +556,9 @@ priv fn cmd_import_assets(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.F
     let archive_path: str = move opts.archive_path
     let out_path: str = move opts.out_path
     let mc_version: str = move opts.mc_version
+    let policy_path: str = move opts.policy_path
+    let compile_sections: bool = opts.compile_sections
+    let extra_jars: Vec<str> = move opts.extra_jars
     let inspect_only: bool = opts.inspect_only
     let as_json: bool = opts.as_json
 
@@ -345,6 +568,97 @@ priv fn cmd_import_assets(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.F
             import_emit_error(as_json, "cannot read archive: ${archive_path}")
             return 1u8
         },
+    }
+
+    if policy_path.len() > 0u64 {
+        let .Some(bcfg_raw) = fs_read_text(policy_path) else {
+            import_emit_error(as_json, "cannot read policy: ${policy_path}")
+            return 1u8
+        }
+        let policy: importer.ImportPolicy = match importer.parse_import_policy_bcfg(bcfg_raw) {
+            .Ok { value } => move value,
+            .Err { error } => {
+                import_emit_error(as_json, "${policy_path}: ${error}")
+                return 1u8
+            },
+        }
+        if !importer.is_permissive_license(policy.license) {
+            import_emit_error(as_json, "${policy_path}: rejected non-permissive license '${policy.license}'")
+            return 1u8
+        }
+        let profile: importer.UpstreamProfile = import_profile_from_policy(kind, policy, mc_version)
+        let compile_opts: importer.ImportCompileOptions = if compile_sections {
+            importer.ImportCompileOptions.compiled(policy.include_c_tags)
+        } else {
+            importer.ImportCompileOptions.defaults()
+        }
+
+        if extra_jars.len() == 0u64 && inspect_only {
+            let rep_opt: Option<importer.ImportReport> = try {
+                .Some(importer.inspect_archive_with_policy(policy, raw_zip.view_of(), IMPORT_MAX_ENTRIES, IMPORT_MAX_TOTAL_UNCOMP)?)
+            } catch {
+                e => {
+                    import_emit_error(as_json, "${archive_path}: ${format_zip_err(e)}")
+                    .None
+                },
+            }
+            let rep: importer.ImportReport = match rep_opt {
+                .Some(r) => move r,
+                .None => return 1u8,
+            }
+            import_emit_inspect(profile, rep, empty_clot_metrics(), as_json)
+            return 0u8
+        }
+
+        let extra_count: u64 = extra_jars.len()
+        let out_opt: Option<importer.ImportOutput> = if extra_count > 0u64 {
+            let .Some(archives) = import_load_archive_list(move raw_zip, extra_jars, as_json) else {
+                return 1u8
+            }
+            try {
+                .Some(importer.import_multi_jars_with_policy(
+                    policy,
+                    mc_version,
+                    archives.view_of(),
+                    IMPORT_MAX_ATLAS_DIM,
+                    IMPORT_MAX_ENTRIES,
+                    IMPORT_MAX_TOTAL_UNCOMP,
+                    compile_opts,
+                )?)
+            } catch {
+                e => {
+                    import_emit_error(as_json, "${archive_path} (+${extra_count} extra): ${format_zip_err(e)}")
+                    .None
+                },
+            }
+        } else {
+            try {
+                .Some(importer.compile_archive_with_policy_options(
+                    policy,
+                    mc_version,
+                    raw_zip.view_of(),
+                    IMPORT_MAX_ATLAS_DIM,
+                    IMPORT_MAX_ENTRIES,
+                    IMPORT_MAX_TOTAL_UNCOMP,
+                    compile_opts,
+                )?)
+            } catch {
+                e => {
+                    import_emit_error(as_json, "${archive_path}: ${format_zip_err(e)}")
+                    .None
+                },
+            }
+        }
+        let out: importer.ImportOutput = match out_opt {
+            .Some(o) => move o,
+            .None => return 1u8,
+        }
+        if inspect_only {
+            let metrics: ClotSectionMetrics = inspect_clot_metrics(out.clot_bytes.view_of())
+            import_emit_inspect(profile, out.report, metrics, as_json)
+            return 0u8
+        }
+        return import_finish_write(profile, out_path, as_json, move out)
     }
 
     let profile: importer.UpstreamProfile = importer.upstream_profile_for_mc(kind, mc_version)
@@ -362,29 +676,24 @@ priv fn cmd_import_assets(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.F
             .Some(r) => move r,
             .None => return 1u8,
         }
-        if as_json {
-            out_line(format_import_report_json(profile, "inspect", "", "", "", rep))
-        } else {
-            out_line("inspect ${profile.id} (${profile.repo}, ${profile.spdx}):")
-            out_line("  pinned_sha:    ${profile.pinned_sha}")
-            out_line("  total_entries: ${rep.total_entries}")
-            out_line("  included:      textures=${rep.included_textures} models=${rep.included_models} blockstates=${rep.included_blockstates} recipes=${rep.included_recipes} langs=${rep.included_langs} tags=${rep.included_tags} sounds=${rep.included_sounds} other=${rep.included_other} total=${rep.included_total}")
-            out_line("  excluded:      ${rep.excluded_count}")
-            out_line("  skipped:       ${rep.skipped_non_asset}")
-            out_line("  merged:        ${rep.merged_duplicate_entries}")
-            import_print_warnings(rep.warnings)
-        }
+        import_emit_inspect(profile, rep, empty_clot_metrics(), as_json)
         return 0u8
     }
 
+    let compile_opts: importer.ImportCompileOptions = if compile_sections {
+        importer.ImportCompileOptions.compiled(false)
+    } else {
+        importer.ImportCompileOptions.defaults()
+    }
     let out_opt: Option<importer.ImportOutput> = try {
-        .Some(importer.compile_archive_to_clot_for_mc(
+        .Some(importer.compile_archive_to_clot_with_options(
             kind,
             mc_version,
             raw_zip.view_of(),
             IMPORT_MAX_ATLAS_DIM,
             IMPORT_MAX_ENTRIES,
             IMPORT_MAX_TOTAL_UNCOMP,
+            compile_opts,
         )?)
     } catch {
         e => {
@@ -396,40 +705,7 @@ priv fn cmd_import_assets(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.F
         .Some(o) => move o,
         .None => return 1u8,
     }
-
-    let b3_hex: str = if out.clot_bytes.len() >= 64u64 {
-        fmt_hex_bytes(out.clot_bytes.view_of()[32u64..64u64])
-    } else {
-        ""
-    }
-    let license_path: str = pjoin_os(pparent(out_path), importer.LICENSE_ASSET_PATH)
-
-    if !fs_write_bytes(out_path, out.clot_bytes.view_of()) {
-        import_emit_error(as_json, "failed to write ${out_path}")
-        return 1u8
-    }
-    if !fs_write_text(license_path, out.license_md) {
-        import_emit_error(as_json, "failed to write ${license_path}")
-        return 1u8
-    }
-
-    let rep: importer.ImportReport = move out.report
-
-    if as_json {
-        out_line(format_import_report_json(profile, "import", out_path, license_path, b3_hex, rep))
-    } else {
-        out_line("imported ${profile.id} -> ${out_path} (${rep.clot_bytes} B, blake3 ${b3_hex})")
-        out_line("  pinned_sha:    ${profile.pinned_sha}")
-        out_line("  license:       ${license_path}")
-        out_line("  total_entries: ${rep.total_entries}")
-        out_line("  included:      textures=${rep.included_textures} models=${rep.included_models} blockstates=${rep.included_blockstates} recipes=${rep.included_recipes} langs=${rep.included_langs} tags=${rep.included_tags} sounds=${rep.included_sounds} other=${rep.included_other} total=${rep.included_total} failed_pngs=${rep.failed_pngs}")
-        out_line("  excluded:      ${rep.excluded_count}")
-        out_line("  skipped:       ${rep.skipped_non_asset}")
-        out_line("  merged:        ${rep.merged_duplicate_entries}")
-        out_line("  atlas:         ${rep.atlas_w}x${rep.atlas_h}")
-        import_print_warnings(rep.warnings)
-    }
-    0u8
+    import_finish_write(profile, out_path, as_json, move out)
 }
 
 test "cli_import_laserio_paths_and_report_counters" {
@@ -709,6 +985,196 @@ test "cli_import_mc_version_clot_round_trip" {
         match pack.lookup_asset(view_def, importer.LICENSE_ASSET_PATH) {
             .Some(emb_def) => assert std.bytes.eq(emb_def, sib_def),
             .None => assert false,
+        }
+    }
+}
+test "cli_import_policy_compile_sections_and_extra_jar_args" {
+    assert import_usage_line().contains("[--policy <import.bcfg> | --bcfg <import.bcfg>]")
+    assert import_usage_line().contains("[--extra-jar <path>]...")
+    assert import_usage_line().contains("[--compile-sections | --no-compile-sections]")
+
+    // Legacy mode defaults compile_sections to false; --compile-sections enables it.
+    match parse_import_assets_args(["import-assets", "mekanism", "mek.jar", "-o", "out.clot"]) {
+        .Ok { value } => {
+            assert value.policy_path == ""
+            assert !value.compile_sections
+            assert value.extra_jars.is_empty()
+        },
+        .Err { .. } => assert false,
+    }
+    match parse_import_assets_args(["import-assets", "mekanism", "mek.jar", "-o", "out.clot", "--compile-sections"]) {
+        .Ok { value } => assert value.compile_sections,
+        .Err { .. } => assert false,
+    }
+
+    // --policy defaults compile_sections to true and allows omitting the positional <mod>.
+    match parse_import_assets_args([
+        "import-assets", "--policy", "mods/mekanism/import.bcfg", "mek.jar",
+        "--extra-jar", "mekgen.jar", "--extra-jar", "mektools.jar", "-o", "out.clot",
+    ]) {
+        .Ok { value } => {
+            assert value.policy_path == "mods/mekanism/import.bcfg"
+            assert value.archive_path == "mek.jar"
+            assert value.compile_sections
+            assert value.extra_jars.len() == 2u64
+            assert value.extra_jars[0u64] == "mekgen.jar"
+            assert value.extra_jars[1u64] == "mektools.jar"
+        },
+        .Err { .. } => assert false,
+    }
+
+    // --bcfg alias with explicit <mod> and --no-compile-sections opt-out.
+    match parse_import_assets_args([
+        "import-assets", "enderio", "eio.jar", "--bcfg", "mods/enderio/import.bcfg",
+        "--no-compile-sections", "-o", "out.clot",
+    ]) {
+        .Ok { value } => {
+            assert value.kind == importer.UpstreamKind.EnderIo
+            assert value.policy_path == "mods/enderio/import.bcfg"
+            assert !value.compile_sections
+        },
+        .Err { .. } => assert false,
+    }
+
+    // Validation failures.
+    match parse_import_assets_args(["import-assets", "mekanism", "mek.jar", "--extra-jar", "gen.jar", "-o", "out.clot"]) {
+        .Err { error } => assert error.contains("--extra-jar requires --policy"),
+        .Ok { .. } => assert false,
+    }
+    assert parse_import_assets_args(["import-assets", "--policy"]) is .Err
+    assert parse_import_assets_args(["import-assets", "--bcfg"]) is .Err
+    assert parse_import_assets_args(["import-assets", "--policy", "../bad.bcfg", "a.jar", "--inspect"]) is .Err
+    assert parse_import_assets_args(["import-assets", "--policy", "p.bcfg", "a.jar", "--extra-jar"]) is .Err
+    assert parse_import_assets_args(["import-assets", "--policy", "p.bcfg", "a.jar", "--extra-jar", "../bad.jar", "-o", "o.clot"]) is .Err
+    assert parse_import_assets_args(["import-assets", "--policy", "p.bcfg", "a.jar", "b.jar", "-o", "o.clot"]) is .Err
+    assert parse_import_assets_args(["import-assets", "--policy", "p.bcfg", "-o", "o.clot"]) is .Err
+}
+
+test "cli_import_policy_multi_jar_and_section_counts_round_trip" {
+    let policy_raw: str = "mod_id = demo\nlicense = MIT\nallowed_asset_ns = demo, demo_gen\nallowed_data_ns = demo, demo_gen, c\ninclude_c_tags = false\nnormalize_recipes_26 = true\nsynthesize_26_items = false\n"
+    let ingot_rec: str = "{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[{\"item\":\"minecraft:iron_ingot\"}],\"result\":{\"id\":\"demo:alloy_a\"}}"
+    let turbine_rec: str = "{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[{\"tag\":\"c:ingots/alloy\"}],\"result\":{\"id\":\"demo_gen:turbine\"}}"
+    let casing_model: str = "{\"parent\":\"minecraft:block/cube_all\",\"textures\":{\"all\":\"demo:block/casing\"}}"
+    let rotor_model: str = "{\"parent\":\"minecraft:block/cube_all\",\"textures\":{\"all\":\"demo_gen:block/rotor\"}}"
+    let casing_bs: str = "{\"variants\":{\"\":{\"model\":\"demo:block/casing\"}}}"
+
+    let w1: zip.ZipWriter = zip.ZipWriter.new()
+    let w2: zip.ZipWriter = zip.ZipWriter.new()
+    let add_res: Result<(), str> = try {
+        w1.add_file("data/demo/recipe/ingot.json", ingot_rec, false)?
+        w1.add_file("data/c/tags/item/ingots/alloy.json", "{\"values\":[\"demo:alloy_a\"]}", false)?
+        w1.add_file("assets/demo/lang/en_us.json", "{\"k.a\":\"One\"}", false)?
+        w1.add_file("assets/demo/models/block/casing.json", casing_model, false)?
+        w1.add_file("assets/demo/blockstates/casing.json", casing_bs, false)?
+
+        w2.add_file("data/demo_gen/recipe/turbine.json", turbine_rec, false)?
+        w2.add_file("data/c/tags/item/ingots/alloy.json", "{\"values\":[\"demo_gen:alloy_b\"]}", false)?
+        w2.add_file("assets/demo_gen/lang/fr_fr.json", "{\"k.b\":\"Deux\"}", false)?
+        w2.add_file("assets/demo_gen/models/block/rotor.json", rotor_model, false)?
+        .Ok(())
+    } catch {
+        e => .Err(format_zip_err(e)),
+    }
+    assert add_res is .Ok
+    let z1: Vec<u8> = zip.ZipWriter.finish(move w1)
+    let z2: Vec<u8> = zip.ZipWriter.finish(move w2)
+
+    provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-import-policy-multi-tmp")
+        let _pre_clean: bool = try { std.sys.Fs.remove_tree(base)?; true } catch { std.sys.IoError { .. } => false }
+        defer {
+            let _post_clean: bool = try { std.sys.Fs.remove_tree(base)?; true } catch { std.sys.IoError { .. } => false }
+        }
+        assert fs_mkdir_all(base)
+        let pol_path: str = pjoin_os(base, "import.bcfg")
+        let j1_path: str = pjoin_os(base, "demo.jar")
+        let j2_path: str = pjoin_os(base, "demo_gen.jar")
+        let out_comp: str = pjoin_os(base, "compiled.clot")
+        let out_nocomp: str = pjoin_os(base, "plain.clot")
+        assert fs_write_text(pol_path, policy_raw)
+        assert fs_write_bytes(j1_path, z1.view_of())
+        assert fs_write_bytes(j2_path, z2.view_of())
+
+        // Default with --policy compiles MTAG/MRC2/MMDL/MLOC2 across both JARs.
+        let rc_ok: u8 = cmd_import_assets([
+            "import-assets", "--policy", pol_path.clone(), j1_path.clone(),
+            "--extra-jar", j2_path.clone(), "--mc", "1.21.1", "-o", out_comp.clone(), "--json",
+        ])
+        assert rc_ok == 0u8
+        let raw_c: Vec<u8> = match fs_read_bytes(out_comp) {
+            .Some(b) => move b,
+            .None => {
+                assert false
+                Vec.new<u8>()
+            },
+        }
+        let mc: ClotSectionMetrics = inspect_clot_metrics(raw_c.view_of())
+        assert mc.mtag >= 1u64
+        assert mc.mrcp2 == 2u64
+        assert mc.mmdl == 3u64
+        assert mc.mloc2 == 2u64
+        assert mc.assets == pack.asset_count(raw_c.view_of()).to_u64()
+        assert mc.assets > 0u64
+
+        // --no-compile-sections opts out of compiled MTAG/MRC2/MMDL sections.
+        let rc_nc: u8 = cmd_import_assets([
+            "import-assets", "--bcfg", pol_path, j1_path.clone(),
+            "--extra-jar", j2_path.clone(), "--no-compile-sections", "-o", out_nocomp.clone(),
+        ])
+        assert rc_nc == 0u8
+        let raw_nc: Vec<u8> = match fs_read_bytes(out_nocomp) {
+            .Some(b) => move b,
+            .None => {
+                assert false
+                Vec.new<u8>()
+            },
+        }
+        let mnc: ClotSectionMetrics = inspect_clot_metrics(raw_nc.view_of())
+        assert mnc.mtag == 0u64
+        assert mnc.mrcp2 == 0u64
+        assert mnc.mmdl == 0u64
+
+        // JSON report encodes exact mtag, mrcp2, mmdl, mloc2, and vfs_entries keys.
+        let prof: importer.UpstreamProfile = importer.upstream_profile(importer.UpstreamKind.Mekanism)
+        let rep: importer.ImportReport = importer.ImportReport {
+            total_entries: 9u32,
+            included_textures: 0u32,
+            included_models: 2u32,
+            included_blockstates: 1u32,
+            included_recipes: 2u32,
+            included_langs: 2u32,
+            included_tags: 2u32,
+            included_sounds: 0u32,
+            included_other: 0u32,
+            included_total: 9u32,
+            failed_pngs: 0u32,
+            excluded_count: 0u32,
+            skipped_non_asset: 0u32,
+            merged_duplicate_entries: 1u32,
+            atlas_w: 0u32,
+            atlas_h: 0u32,
+            clot_bytes: raw_c.len(),
+            warnings: Vec.new<str>(),
+        }
+        let meta: ImportReportMeta = ImportReportMeta { mode: "import", out_path: "compiled.clot", license_path: "THIRD_PARTY_LICENSES.md", blake3_hex: "" }
+        let js: str = format_import_report_json_with_metrics(prof, meta, rep, mc)
+        let json_ok: bool = try {
+            let cur: std.json.Cursor = std.json.Cursor.new(js)
+            cur.field("mtag")?.as_u64()? == mc.mtag
+                && cur.field("mrcp2")?.as_u64()? == 2u64
+                && cur.field("mmdl")?.as_u64()? == 3u64
+                && cur.field("mloc2")?.as_u64()? == 2u64
+                && cur.field("vfs_entries")?.as_u64()? == mc.assets
+        } catch {
+            std.json.Bad { .. } => false,
+        }
+        assert json_ok
+
+        // Verify cli/cmd_import.blood itself has zero --strict-wiring violations when readable.
+        if fs_read_text("cli/cmd_import.blood") is .Some(self_src) {
+            let vs: Vec<WiringViolation> = Vec.new<WiringViolation>()
+            scan_strict_wiring_blood("cli/cmd_import.blood", self_src, mut vs)
+            assert vs.is_empty()
         }
     }
 }

@@ -272,6 +272,8 @@ pub struct AgentServer {
     pub splash_done: bool
     /// Most recent frame draw-call count reported on `GET /bench` (`0` when unset).
     pub draw_calls: u32
+    /// Count of dropped command-ring entries reported by `dispatch_http_pure` and `POST /wait`.
+    pub dropped_commands: u64
     /// Index of the oldest entry in `logs` once `logs.len() == MAX_LOGS`.
     priv log_head: u64
     /// Number of entries in `waits` with `active == true` (fast zero-alloc idle check).
@@ -1058,38 +1060,32 @@ priv fn region_to_gl_rect(
     .Some((rx, gl_y, rw, rh))
 }
 
-/// Maps a DOM/web or shorthand key name (for example `"KeyB"`, `"Escape"`, `"F6"`, `"Space"`)
-/// to its standard GLFW key code.
+/// Maps a DOM/web or shorthand key name case-insensitively (for example `"KeyB"`, `"keyb"`,
+/// `"Escape"`, `"escape"`, `"F6"`, `"Space"`, `"space"`, `"digit5"`) to its standard GLFW key code.
 pub fn parse_key_name(name: str) -> Option<u32> {
     let b: [u8] = name
     if b.len() == 1u64 {
-        let c: u8 = b[0u64]
+        let c: u8 = prim.ascii_lower_byte(b[0u64])
         if c >= 'a' && c <= 'z' {
             return .Some((c - 32u8).to_u32())
         }
-        if c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == ' ' {
+        if (c >= '0' && c <= '9') || c == ' ' {
             return .Some(c.to_u32())
         }
     }
-    if b.len() == 4u64 && b[0u64] == 'K' && b[1u64] == 'e' && b[2u64] == 'y' {
-        let c: u8 = b[3u64]
-        if c >= 'A' && c <= 'Z' {
-            return .Some(c.to_u32())
-        }
+    if b.len() == 4u64 && eq_str_bytes_icase("key", b[0u64..3u64]) {
+        let c: u8 = prim.ascii_lower_byte(b[3u64])
         if c >= 'a' && c <= 'z' {
             return .Some((c - 32u8).to_u32())
         }
     }
-    if b.len() == 6u64
-        && b[0u64] == 'D' && b[1u64] == 'i' && b[2u64] == 'g'
-        && b[3u64] == 'i' && b[4u64] == 't'
-    {
+    if b.len() == 6u64 && eq_str_bytes_icase("digit", b[0u64..5u64]) {
         let c: u8 = b[5u64]
         if c >= '0' && c <= '9' {
             return .Some(c.to_u32())
         }
     }
-    if b.len() >= 2u64 && b.len() <= 3u64 && (b[0u64] == 'F' || b[0u64] == 'f') {
+    if b.len() >= 2u64 && b.len() <= 3u64 && prim.ascii_lower_byte(b[0u64]) == 'f' {
         match parse_u64_ascii(b[1u64..b.len()]) {
             .Some(fn_num) => {
                 if fn_num >= 1u64 && fn_num <= 12u64 {
@@ -1099,40 +1095,40 @@ pub fn parse_key_name(name: str) -> Option<u32> {
             .None => (),
         }
     }
-    if name == "Space" { return .Some(32u32) }
-    if name == "Escape" || name == "Esc" { return .Some(256u32) }
-    if name == "Enter" || name == "Return" { return .Some(257u32) }
-    if name == "Tab" { return .Some(258u32) }
-    if name == "Backspace" { return .Some(259u32) }
-    if name == "Insert" { return .Some(260u32) }
-    if name == "Delete" { return .Some(261u32) }
-    if name == "ArrowRight" || name == "Right" { return .Some(262u32) }
-    if name == "ArrowLeft" || name == "Left" { return .Some(263u32) }
-    if name == "ArrowDown" || name == "Down" { return .Some(264u32) }
-    if name == "ArrowUp" || name == "Up" { return .Some(265u32) }
-    if name == "PageUp" { return .Some(266u32) }
-    if name == "PageDown" { return .Some(267u32) }
-    if name == "Home" { return .Some(268u32) }
-    if name == "End" { return .Some(269u32) }
-    if name == "ShiftLeft" || name == "LeftShift" { return .Some(340u32) }
-    if name == "ControlLeft" || name == "LeftControl" { return .Some(341u32) }
-    if name == "AltLeft" || name == "LeftAlt" { return .Some(342u32) }
-    if name == "SuperLeft" || name == "MetaLeft" { return .Some(343u32) }
-    if name == "ShiftRight" || name == "RightShift" { return .Some(344u32) }
-    if name == "ControlRight" || name == "RightControl" { return .Some(345u32) }
-    if name == "AltRight" || name == "RightAlt" { return .Some(346u32) }
-    if name == "SuperRight" || name == "MetaRight" { return .Some(347u32) }
-    if name == "Minus" { return .Some(45u32) }
-    if name == "Equal" { return .Some(61u32) }
-    if name == "BracketLeft" { return .Some(91u32) }
-    if name == "BracketRight" { return .Some(93u32) }
-    if name == "Backslash" { return .Some(92u32) }
-    if name == "Semicolon" { return .Some(59u32) }
-    if name == "Quote" { return .Some(39u32) }
-    if name == "Backquote" { return .Some(96u32) }
-    if name == "Comma" { return .Some(44u32) }
-    if name == "Period" { return .Some(46u32) }
-    if name == "Slash" { return .Some(47u32) }
+    if eq_str_bytes_icase("space", b) { return .Some(32u32) }
+    if eq_str_bytes_icase("escape", b) || eq_str_bytes_icase("esc", b) { return .Some(256u32) }
+    if eq_str_bytes_icase("enter", b) || eq_str_bytes_icase("return", b) { return .Some(257u32) }
+    if eq_str_bytes_icase("tab", b) { return .Some(258u32) }
+    if eq_str_bytes_icase("backspace", b) { return .Some(259u32) }
+    if eq_str_bytes_icase("insert", b) { return .Some(260u32) }
+    if eq_str_bytes_icase("delete", b) { return .Some(261u32) }
+    if eq_str_bytes_icase("arrowright", b) || eq_str_bytes_icase("right", b) { return .Some(262u32) }
+    if eq_str_bytes_icase("arrowleft", b) || eq_str_bytes_icase("left", b) { return .Some(263u32) }
+    if eq_str_bytes_icase("arrowdown", b) || eq_str_bytes_icase("down", b) { return .Some(264u32) }
+    if eq_str_bytes_icase("arrowup", b) || eq_str_bytes_icase("up", b) { return .Some(265u32) }
+    if eq_str_bytes_icase("pageup", b) { return .Some(266u32) }
+    if eq_str_bytes_icase("pagedown", b) { return .Some(267u32) }
+    if eq_str_bytes_icase("home", b) { return .Some(268u32) }
+    if eq_str_bytes_icase("end", b) { return .Some(269u32) }
+    if eq_str_bytes_icase("shiftleft", b) || eq_str_bytes_icase("leftshift", b) { return .Some(340u32) }
+    if eq_str_bytes_icase("controlleft", b) || eq_str_bytes_icase("leftcontrol", b) { return .Some(341u32) }
+    if eq_str_bytes_icase("altleft", b) || eq_str_bytes_icase("leftalt", b) { return .Some(342u32) }
+    if eq_str_bytes_icase("superleft", b) || eq_str_bytes_icase("metaleft", b) { return .Some(343u32) }
+    if eq_str_bytes_icase("shiftright", b) || eq_str_bytes_icase("rightshift", b) { return .Some(344u32) }
+    if eq_str_bytes_icase("controlright", b) || eq_str_bytes_icase("rightcontrol", b) { return .Some(345u32) }
+    if eq_str_bytes_icase("altright", b) || eq_str_bytes_icase("rightalt", b) { return .Some(346u32) }
+    if eq_str_bytes_icase("superright", b) || eq_str_bytes_icase("metaright", b) { return .Some(347u32) }
+    if eq_str_bytes_icase("minus", b) { return .Some(45u32) }
+    if eq_str_bytes_icase("equal", b) { return .Some(61u32) }
+    if eq_str_bytes_icase("bracketleft", b) { return .Some(91u32) }
+    if eq_str_bytes_icase("bracketright", b) { return .Some(93u32) }
+    if eq_str_bytes_icase("backslash", b) { return .Some(92u32) }
+    if eq_str_bytes_icase("semicolon", b) { return .Some(59u32) }
+    if eq_str_bytes_icase("quote", b) { return .Some(39u32) }
+    if eq_str_bytes_icase("backquote", b) { return .Some(96u32) }
+    if eq_str_bytes_icase("comma", b) { return .Some(44u32) }
+    if eq_str_bytes_icase("period", b) { return .Some(46u32) }
+    if eq_str_bytes_icase("slash", b) { return .Some(47u32) }
     .None
 }
 
@@ -1212,6 +1208,7 @@ pub fn new_offline(game_dir: str, mc_ver: str, token: str, port: u32) -> AgentSe
         pending_configs: Vec.new<ConfigUpdate>(),
         splash_done: false,
         draw_calls: 0u32,
+        dropped_commands: 0u64,
         log_head: 0u64,
         active_wait_count: 0u32,
         cid_buf: [0u8; 4],
@@ -1959,7 +1956,14 @@ priv fn parse_action_bytes(raw: [u8]) -> ActionParse {
     }
 
     if kind == "cmd" {
-        let text: str = try { c.field("text")?.as_str()? } catch { std.json.Bad { .. } => return .NotCore }
+        let text: str = try {
+            match c.opt_field("text")? {
+                .Some(tc) => tc.as_str()?,
+                .None => c.field("cmd")?.as_str()?,
+            }
+        } catch {
+            std.json.Bad { .. } => return .NotCore,
+        }
         if !is_safe_exec_cmd(text) { return .InvalidCommand }
         return .Parsed(.Cmd(move text))
     }
@@ -2153,7 +2157,25 @@ priv fn effective_active_pack(srv: AgentServer, frame: wire.HostFrame) -> u32 {
     if f_pack != 0u32 { f_pack } else { srv.active_pack }
 }
 
-priv fn encode_state_json(srv: AgentServer, frame: wire.HostFrame, gpu_ctx: gpu.GpuPipeline) -> str {
+priv fn effective_in_world(frame: wire.HostFrame) -> bool {
+    let world_time: i64 = wire.get_i64_le(frame.bytes, wire.HF_WORLD_TIME_TICKS)
+    if world_time > 0i64 {
+        return true
+    }
+    let cx: f64 = wire.get_f64_le(frame.bytes, wire.HF_CAM_POS)
+    let cy: f64 = wire.get_f64_le(frame.bytes, wire.HF_CAM_POS + 8u64)
+    let cz: f64 = wire.get_f64_le(frame.bytes, wire.HF_CAM_POS + 16u64)
+    (std.f64.is_finite(cx) && cx != 0.0f64)
+        || (std.f64.is_finite(cy) && cy != 0.0f64)
+        || (std.f64.is_finite(cz) && cz != 0.0f64)
+}
+
+priv fn encode_state_json(
+    srv: AgentServer,
+    frame: wire.HostFrame,
+    gpu_ctx: gpu.GpuPipeline,
+    include_dropped: bool,
+) -> str {
     let mc_code: u32 = wire.get_u32_le(frame.bytes, wire.HF_MC_VERSION_ID)
     let frame_idx: u64 = wire.get_u64_le(frame.bytes, wire.HF_FRAME_INDEX)
     let dt: f32 = wire.get_f32_le(frame.bytes, wire.HF_DT_SEC)
@@ -2230,6 +2252,15 @@ priv fn encode_state_json(srv: AgentServer, frame: wire.HostFrame, gpu_ctx: gpu.
     out.push_str(if is_recording_active(srv) { "true" } else { "false" })
     out.push_str(",\"tracing\":")
     out.push_str(if srv.trace_active { "true" } else { "false" })
+    out.push_str(",\"in_world\":")
+    out.push_str(if effective_in_world(frame) { "true" } else { "false" })
+    out.push_str(",\"abi_schema_hash\":\"")
+    out.push_str(wire.format_abi_hash_hex(wire.ABI_SCHEMA_HASH))
+    out.push_byte('"')
+    if include_dropped {
+        out.push_str(",\"dropped_commands\":")
+        push_dec_u64(mut out, srv.dropped_commands)
+    }
     out.push_byte('}')
     finish_utf8(out)
 }
@@ -2382,6 +2413,13 @@ priv fn state_field_equals(srv: AgentServer, frame: wire.HostFrame, field: str, 
         let cur: str = if srv.trace_active { "true" } else { "false" }
         return cur == expected
     }
+    if field == "in_world" {
+        let cur: str = if effective_in_world(frame) { "true" } else { "false" }
+        return cur == expected
+    }
+    if field == "abi_schema_hash" {
+        return wire.format_abi_hash_hex(wire.ABI_SCHEMA_HASH) == expected
+    }
     if field == "mc_version" {
         return srv.mc_ver == expected
     }
@@ -2400,6 +2438,8 @@ priv fn state_field_equals(srv: AgentServer, frame: wire.HostFrame, field: str, 
         push_dec_u64(mut buf, wire.get_u64_le(frame.bytes, wire.HF_FRAME_INDEX))
     } else if field == "active_job_id" {
         push_dec_u64(mut buf, bot.active_job_id(srv.bot_ctrl).to_u64())
+    } else if field == "dropped_commands" {
+        push_dec_u64(mut buf, srv.dropped_commands)
     } else {
         return false
     }
@@ -2520,6 +2560,79 @@ priv fn park_wait_or_reply(mut srv: AgentServer, move w: PendingWait, now_ns: u6
     .Some(build_json_response(503u16, "{\"error\":\"wait_queue_full\"}"))
 }
 
+priv fn parse_state_eq_scalar(vc: std.json.Cursor) -> Option<str> {
+    try {
+        match vc.kind()? {
+            .Str => {
+                let s: str = vc.as_str()?
+                if s.len() > MAX_ACT_TEXT_BYTES { .None } else { .Some(move s) }
+            },
+            _ => {
+                let raw_v: [u8] = vc.raw()?
+                if raw_v.len() > MAX_ACT_TEXT_BYTES {
+                    .None
+                } else {
+                    .Some(std.text.from_utf8_lossy(raw_v))
+                }
+            },
+        }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn parse_state_eq_pair(sc: std.json.Cursor) -> Option<(str, str)> {
+    let field_opt: Option<std.json.Cursor> = try { sc.opt_field("field")? } catch { std.json.Bad { .. } => return .None }
+    let value_opt: Option<std.json.Cursor> = try { sc.opt_field("value")? } catch { std.json.Bad { .. } => return .None }
+    match field_opt {
+        .Some(fc) => {
+            let .Some(vc) = value_opt else { return .None }
+            let fname: str = try { fc.as_str()? } catch { std.json.Bad { .. } => return .None }
+            if fname.len() == 0u64 || fname.len() > MAX_ACT_ID_BYTES { return .None }
+            let .Some(fval) = parse_state_eq_scalar(vc) else { return .None }
+            return .Some((move fname, move fval))
+        },
+        .None => {
+            if value_opt is .Some {
+                return .None
+            }
+        },
+    }
+    let it: std.json.Cursor = sc
+    let fname: str = ""
+    let fval: str = ""
+    let seen: u64 = 0u64
+    while true {
+        let f_opt: Option<std.json.Field> = try { it.next_field()? } catch { std.json.Bad { .. } => return .None }
+        let .Some(f) = f_opt else {
+            break
+        }
+        if seen > 0u64 {
+            return .None
+        }
+        let key_raw: [u8] = f.key_raw
+        if key_raw.len() == 0u64 || key_raw.len() > MAX_ACT_ID_BYTES {
+            return .None
+        }
+        let ki: u64 = 0u64
+        while ki < key_raw.len() {
+            let kb: u8 = key_raw[ki]
+            if kb == '\\' || kb < 32u8 || kb == 127u8 {
+                return .None
+            }
+            ki += 1u64
+        }
+        fname = try { std.bytes.to_str(key_raw)? } catch { std.Malformed { .. } => return .None }
+        let .Some(parsed_val) = parse_state_eq_scalar(f.value) else { return .None }
+        fval = move parsed_val
+        seen = 1u64
+    }
+    if seen != 1u64 {
+        return .None
+    }
+    .Some((move fname, move fval))
+}
+
 priv fn handle_wait_request(
     mut srv: AgentServer,
     frame: wire.HostFrame,
@@ -2630,27 +2743,7 @@ priv fn handle_wait_request(
     }
     match seq_opt {
         .Some(sc) => {
-            let fname: str = try {
-                sc.field("field")?.as_str()?
-            } catch {
-                std.json.Bad { .. } => return .Some(build_json_response(400u16, "{\"error\":\"bad_wait\"}")),
-            }
-            let fval: str = try {
-                let vc: std.json.Cursor = sc.field("value")?
-                match vc.kind()? {
-                    .Str => vc.as_str()?,
-                    _ => {
-                        let raw_v: [u8] = vc.raw()?
-                        if raw_v.len() > MAX_ACT_TEXT_BYTES {
-                            return .Some(build_json_response(400u16, "{\"error\":\"bad_wait\"}"))
-                        }
-                        std.text.from_utf8_lossy(raw_v)
-                    },
-                }
-            } catch {
-                std.json.Bad { .. } => return .Some(build_json_response(400u16, "{\"error\":\"bad_wait\"}")),
-            }
-            if fname.len() == 0u64 || fname.len() > MAX_ACT_ID_BYTES || fval.len() > MAX_ACT_TEXT_BYTES {
+            let .Some((fname, fval)) = parse_state_eq_pair(sc) else {
                 return .Some(build_json_response(400u16, "{\"error\":\"bad_wait\"}"))
             }
             if state_field_equals(srv, frame, fname, fval) {
@@ -2872,7 +2965,7 @@ pub fn dispatch_http_pure(
     now_ns: u64,
     raw_req: [u8],
 ) -> Option<Vec<u8>> {
-    match dispatch_http_core(mut srv, mut frame, mut ui_ctx, gpu_ctx, client_id, now_ns, raw_req) {
+    match dispatch_http_core(mut srv, mut frame, mut ui_ctx, gpu_ctx, client_id, now_ns, raw_req, true) {
         .Reply(b) => .Some(std.bytes.Bytes.into_vec(move b)),
         .Parked => .None,
         .Screenshot(_qs, _qe) => .Some(std.bytes.Bytes.into_vec(build_json_response(503u16, "{\"error\":\"gpu_unavailable\"}"))),
@@ -2912,7 +3005,8 @@ priv fn dispatch_http_bytes(
     raw_req: [u8],
 ) -> Option<std.bytes.Bytes> needs { gl_api.GlDispatch, std.sys.Clock, std.sys.Fs } {
     let now_ns: u64 = std.sys.Clock.now()
-    match dispatch_http_core(mut srv, mut frame, mut ui_ctx, gpu_ctx, client_id, now_ns, raw_req) {
+    // Omit dropped_commands here so runtime's enrich_state_http_response supplies live ring drop counts.
+    match dispatch_http_core(mut srv, mut frame, mut ui_ctx, gpu_ctx, client_id, now_ns, raw_req, false) {
         .Reply(b) => .Some(move b),
         .Parked => .None,
         .Screenshot(qs, qe) => .Some(handle_screenshot_request(frame, mut gpu_ctx, raw_req[qs..qe])),
@@ -2940,6 +3034,7 @@ priv fn dispatch_http_core(
     client_id: i32,
     now_ns: u64,
     raw_req: [u8],
+    include_dropped: bool,
 ) -> DispatchOutcome {
     if raw_req.len() > MAX_REQ_BYTES {
         return .Reply(build_json_response(413u16, "{\"error\":\"payload_too_large\"}"))
@@ -3009,7 +3104,7 @@ priv fn dispatch_http_core(
 
     if eq_str_bytes("/state", path) {
         if !is_get { return .Reply(build_json_response(405u16, "{\"error\":\"method_not_allowed\"}")) }
-        return .Reply(build_json_response(200u16, encode_state_json(srv, frame, gpu_ctx)))
+        return .Reply(build_json_response(200u16, encode_state_json(srv, frame, gpu_ctx, include_dropped)))
     }
     if eq_str_bytes("/tree", path) {
         if !is_get { return .Reply(build_json_response(405u16, "{\"error\":\"method_not_allowed\"}")) }

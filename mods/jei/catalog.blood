@@ -21,7 +21,45 @@ pub struct CatalogEntry {
     pub hidden: bool
 }
 
-/// Ingredient catalog with a flat CSR tag pool, sorted key lookup table, and `text.TrigramIndex`.
+/// Sentinel `creative_order` stored when an entry has no explicit creative-menu ordering ordinal.
+pub const CREATIVE_ORDER_UNSET: u32 = 0xFFFF_FFFFu32
+
+/// Optional extended metadata columns attached to a `JeiCatalog` entry.
+pub struct CatalogMeta {
+    /// Canonical resource identifier (for example `"minecraft:iron_ingot"`).
+    pub resource_id: str
+    /// Human-readable owning mod display name (for example `"Refined Storage"`).
+    pub mod_name: str
+    /// Creative tab identifier or title (for example `"minecraft:ingredients"`).
+    pub creative_tab: str
+    /// Dominant color label (for example `"silver"`).
+    pub color: str
+    /// Maximum stack size (`0` when unspecified).
+    pub max_stack: u8
+    /// Armor protection value (`0` for non-armor).
+    pub armor: u16
+    /// Maximum item durability (`0` for non-damageable entries).
+    pub durability: u32
+    /// Creative menu ordering ordinal (`CREATIVE_ORDER_UNSET` when unspecified).
+    pub creative_order: u32
+}
+
+/// Returns an empty `CatalogMeta` with blank strings, zero numeric stats, and unset creative order.
+pub fn CatalogMeta.empty() -> CatalogMeta {
+    CatalogMeta {
+        resource_id: ""
+        mod_name: ""
+        creative_tab: ""
+        color: ""
+        max_stack: 0u8
+        armor: 0u16
+        durability: 0u32
+        creative_order: CREATIVE_ORDER_UNSET
+    }
+}
+
+/// Ingredient catalog with a flat CSR tag pool, sorted `u64` and `IngredientUid` lookup tables,
+/// parallel SoA metadata columns, and `text.TrigramIndex`.
 pub struct JeiCatalog {
     /// Registered ingredient entries in insertion order.
     pub entries: Vec<CatalogEntry>
@@ -29,10 +67,32 @@ pub struct JeiCatalog {
     pub tags_pool: Vec<str>
     /// Case-insensitive trigram index built over `entries[i].name` by `JeiCatalog.build`.
     pub name_index: text.TrigramIndex
-    /// Sorted unique entry keys for `O(log N)` lookup via `JeiCatalog.find_by_key`.
+    /// Sorted unique entry keys for `O(log N)` lookup (retained alongside `uid_sorted`).
     pub key_sorted: Vec<u64>
     /// Entry indices parallel to `key_sorted`.
     pub key_indices: Vec<u32>
+    /// Canonical composite `IngredientUid` for each entry, parallel to `entries`.
+    pub uids: Vec<IngredientUid>
+    /// Sorted unique `IngredientUid`s for `O(log N)` lookup via `JeiCatalog.find_by_uid`.
+    pub uid_sorted: Vec<IngredientUid>
+    /// Entry indices parallel to `uid_sorted`.
+    pub uid_indices: Vec<u32>
+    /// Canonical resource ID column (matched by `&resource_id`), parallel to `entries`.
+    pub resource_ids: Vec<str>
+    /// Owning mod display name column (matched by `@mod` and `ModName` sort), parallel to `entries`.
+    pub mod_names: Vec<str>
+    /// Creative tab column (matched by `%creative_tab`), parallel to `entries`.
+    pub creative_tabs: Vec<str>
+    /// Dominant color label column (matched by `^color`), parallel to `entries`.
+    pub colors: Vec<str>
+    /// Maximum stack size column (`0` when unspecified), parallel to `entries`.
+    pub max_stacks: Vec<u8>
+    /// Armor protection value column (`Armor` sort stage), parallel to `entries`.
+    pub armors: Vec<u16>
+    /// Maximum durability column (`MaxDurability` sort stage), parallel to `entries`.
+    pub durabilities: Vec<u32>
+    /// Creative menu ordering ordinal column (`CreativeMenu` sort stage), parallel to `entries`.
+    pub creative_orders: Vec<u32>
     /// `true` once `JeiCatalog.build` reflects every entry currently in `entries`.
     pub built: bool
 }
@@ -50,6 +110,17 @@ pub fn JeiCatalog.new() -> JeiCatalog {
         name_index: empty_trigram_index()
         key_sorted: Vec.new<u64>()
         key_indices: Vec.new<u32>()
+        uids: Vec.new<IngredientUid>()
+        uid_sorted: Vec.new<IngredientUid>()
+        uid_indices: Vec.new<u32>()
+        resource_ids: Vec.new<str>()
+        mod_names: Vec.new<str>()
+        creative_tabs: Vec.new<str>()
+        colors: Vec.new<str>()
+        max_stacks: Vec.new<u8>()
+        armors: Vec.new<u16>()
+        durabilities: Vec.new<u32>()
+        creative_orders: Vec.new<u32>()
         built: true
     }
 }
@@ -62,6 +133,17 @@ pub fn JeiCatalog.with_capacity(cap: u64) -> JeiCatalog {
         name_index: empty_trigram_index()
         key_sorted: Vec.with_capacity<u64>(cap)
         key_indices: Vec.with_capacity<u32>(cap)
+        uids: Vec.with_capacity<IngredientUid>(cap)
+        uid_sorted: Vec.with_capacity<IngredientUid>(cap)
+        uid_indices: Vec.with_capacity<u32>(cap)
+        resource_ids: Vec.with_capacity<str>(cap)
+        mod_names: Vec.with_capacity<str>(cap)
+        creative_tabs: Vec.with_capacity<str>(cap)
+        colors: Vec.with_capacity<str>(cap)
+        max_stacks: Vec.with_capacity<u8>(cap)
+        armors: Vec.with_capacity<u16>(cap)
+        durabilities: Vec.with_capacity<u32>(cap)
+        creative_orders: Vec.with_capacity<u32>(cap)
         built: true
     }
 }
@@ -71,7 +153,80 @@ pub fn JeiCatalog.len(cat: JeiCatalog) -> u32 {
     cat.entries.len().to_u32()
 }
 
-/// Appends an ingredient entry with explicit `hidden` visibility and returns its catalog index.
+/// Appends an ingredient entry keyed by composite `uid` with explicit `hidden` visibility and
+/// extended metadata `meta`, returning its catalog index.
+///
+/// Marks `cat.built = false`; call `JeiCatalog.build` after inserting entries before querying.
+pub fn JeiCatalog.add_uid_with_meta(
+    mut cat: JeiCatalog,
+    uid: IngredientUid,
+    name: str,
+    mod_id: str,
+    tooltip: str,
+    tags: [str],
+    hidden: bool,
+    meta: CatalogMeta,
+) -> u32 {
+    let canon: IngredientUid = IngredientUid.canonical(uid)
+    let tag_off: u32 = cat.tags_pool.len().to_u32()
+    let raw_tlen: u64 = tags.len()
+    let tlen: u64 = if raw_tlen > 65535u64 { 65535u64 } else { raw_tlen }
+    let i: u64 = 0u64
+    while i < tlen {
+        cat.tags_pool.push(tags[i].clone())
+        i += 1u64
+    }
+    let idx: u32 = cat.entries.len().to_u32()
+    cat.entries.push(CatalogEntry {
+        key: canon.id_hash
+        name: name.clone()
+        mod_id: mod_id.clone()
+        tooltip: tooltip.clone()
+        tag_off: tag_off
+        tag_len: tlen.to_u16()
+        hidden: hidden
+    })
+    cat.uids.push(canon)
+    cat.resource_ids.push(meta.resource_id.clone())
+    cat.mod_names.push(meta.mod_name.clone())
+    cat.creative_tabs.push(meta.creative_tab.clone())
+    cat.colors.push(meta.color.clone())
+    cat.max_stacks.push(meta.max_stack)
+    cat.armors.push(meta.armor)
+    cat.durabilities.push(meta.durability)
+    cat.creative_orders.push(meta.creative_order)
+    cat.built = false
+    idx
+}
+
+/// Appends an ingredient entry keyed by composite `uid` with explicit `hidden` visibility and
+/// empty extended metadata, returning its catalog index.
+pub fn JeiCatalog.add_uid_entry(
+    mut cat: JeiCatalog,
+    uid: IngredientUid,
+    name: str,
+    mod_id: str,
+    tooltip: str,
+    tags: [str],
+    hidden: bool,
+) -> u32 {
+    JeiCatalog.add_uid_with_meta(mut cat, uid, name, mod_id, tooltip, tags, hidden, CatalogMeta.empty())
+}
+
+/// Appends a visible ingredient entry keyed by composite `uid` and returns its catalog index.
+pub fn JeiCatalog.add_uid(
+    mut cat: JeiCatalog,
+    uid: IngredientUid,
+    name: str,
+    mod_id: str,
+    tooltip: str,
+    tags: [str],
+) -> u32 {
+    JeiCatalog.add_uid_entry(mut cat, uid, name, mod_id, tooltip, tags, false)
+}
+
+/// Appends an ingredient entry keyed as `(ING_KIND_ITEM, key, 0)` with explicit `hidden`
+/// visibility and returns its catalog index.
 ///
 /// Marks `cat.built = false`; call `JeiCatalog.build` after inserting entries before querying.
 pub fn JeiCatalog.add_entry(
@@ -83,26 +238,15 @@ pub fn JeiCatalog.add_entry(
     tags: [str],
     hidden: bool,
 ) -> u32 {
-    let tag_off: u32 = cat.tags_pool.len().to_u32()
-    let raw_tlen: u64 = tags.len()
-    let tlen: u64 = if raw_tlen > 65535u64 { 65535u64 } else { raw_tlen }
-    let i: u64 = 0u64
-    while i < tlen {
-        cat.tags_pool.push(tags[i].clone())
-        i += 1u64
-    }
-    let idx: u32 = cat.entries.len().to_u32()
-    cat.entries.push(CatalogEntry {
-        key: key
-        name: name.clone()
-        mod_id: mod_id.clone()
-        tooltip: tooltip.clone()
-        tag_off: tag_off
-        tag_len: tlen.to_u16()
-        hidden: hidden
-    })
-    cat.built = false
-    idx
+    JeiCatalog.add_uid_entry(
+        mut cat,
+        IngredientUid.item(key, component.META_ID_EMPTY),
+        name,
+        mod_id,
+        tooltip,
+        tags,
+        hidden,
+    )
 }
 
 /// Appends a visible ingredient entry to `cat` and returns its catalog index.
@@ -163,26 +307,80 @@ pub fn JeiCatalog.append_tag(mut cat: JeiCatalog, idx: u32, tag: str) -> bool {
     true
 }
 
-/// Rebuilds the `text.TrigramIndex` over entry names and the sorted `key -> index` lookup table.
+/// Updates the extended metadata columns of catalog entry `idx`, returning `true` when in bounds.
+pub fn JeiCatalog.set_meta(mut cat: JeiCatalog, idx: u32, meta: CatalogMeta) -> bool {
+    let iu: u64 = idx.to_u64()
+    if iu >= cat.entries.len() {
+        return false
+    }
+    cat.resource_ids[iu] = meta.resource_id.clone()
+    cat.mod_names[iu] = meta.mod_name.clone()
+    cat.creative_tabs[iu] = meta.creative_tab.clone()
+    cat.colors[iu] = meta.color.clone()
+    cat.max_stacks[iu] = meta.max_stack
+    cat.armors[iu] = meta.armor
+    cat.durabilities[iu] = meta.durability
+    cat.creative_orders[iu] = meta.creative_order
+    true
+}
+
+/// Returns the canonical `IngredientUid` stored for catalog entry `idx`, or `.None` if out of bounds.
+pub fn JeiCatalog.uid_at(cat: JeiCatalog, idx: u32) -> Option<IngredientUid> {
+    let iu: u64 = idx.to_u64()
+    if iu >= cat.uids.len() {
+        .None
+    } else {
+        .Some(cat.uids[iu])
+    }
+}
+
+/// Returns a cloned `CatalogMeta` snapshot for catalog entry `idx`, or `.None` if out of bounds.
+pub fn JeiCatalog.meta_at(cat: JeiCatalog, idx: u32) -> Option<CatalogMeta> {
+    let iu: u64 = idx.to_u64()
+    if iu >= cat.entries.len() {
+        return .None
+    }
+    .Some(CatalogMeta {
+        resource_id: if iu < cat.resource_ids.len() { cat.resource_ids[iu].clone() } else { "" }
+        mod_name: if iu < cat.mod_names.len() { cat.mod_names[iu].clone() } else { "" }
+        creative_tab: if iu < cat.creative_tabs.len() { cat.creative_tabs[iu].clone() } else { "" }
+        color: if iu < cat.colors.len() { cat.colors[iu].clone() } else { "" }
+        max_stack: if iu < cat.max_stacks.len() { cat.max_stacks[iu] } else { 0u8 }
+        armor: if iu < cat.armors.len() { cat.armors[iu] } else { 0u16 }
+        durability: if iu < cat.durabilities.len() { cat.durabilities[iu] } else { 0u32 }
+        creative_order: if iu < cat.creative_orders.len() { cat.creative_orders[iu] } else { CREATIVE_ORDER_UNSET }
+    })
+}
+
+/// Rebuilds the `text.TrigramIndex` over entry names and the sorted `key` and `IngredientUid`
+/// lookup tables.
 pub fn JeiCatalog.build(mut cat: JeiCatalog) {
     let n: u64 = cat.entries.len()
     let names: Vec<str> = Vec.with_capacity<str>(n)
+    let uid_order: Vec<u32> = Vec.with_capacity<u32>(n)
     cat.key_sorted.clear()
     cat.key_indices.clear()
+    cat.uid_sorted.clear()
+    cat.uid_indices.clear()
     let i: u64 = 0u64
     while i < n {
         names.push(fold_utf8_lower(cat.entries[i].name))
-        cat.key_sorted.push(cat.entries[i].key)
-        cat.key_indices.push(i.to_u32())
+        let u: IngredientUid = cat.uids[i]
+        if u.kind == ING_KIND_ITEM && u.meta_id == component.META_ID_EMPTY {
+            cat.key_sorted.push(u.id_hash)
+            cat.key_indices.push(i.to_u32())
+        }
+        uid_order.push(i.to_u32())
         i += 1u64
     }
     cat.name_index = text.TrigramIndex.build(names.view_of())
+    let kn: u64 = cat.key_sorted.len()
     sort_pairs_u64_u32(mut cat.key_sorted, mut cat.key_indices)
     // Deduplicate sorted keys while keeping the earliest catalog index.
-    if n > 1u64 {
+    if kn > 1u64 {
         let w: u64 = 1u64
         let r: u64 = 1u64
-        while r < n {
+        while r < kn {
             if cat.key_sorted[r] != cat.key_sorted[w - 1u64] {
                 cat.key_sorted[w] = cat.key_sorted[r]
                 cat.key_indices[w] = cat.key_indices[r]
@@ -193,27 +391,60 @@ pub fn JeiCatalog.build(mut cat: JeiCatalog) {
         truncate_u64_vec(mut cat.key_sorted, w)
         truncate_u32_vec(mut cat.key_indices, w)
     }
+    let sl = uid_order.view_of_mut()
+    std.slice.sort_by(mut sl, |a: u32, b: u32| -> Ordering {
+        let c: i32 = IngredientUid.cmp(cat.uids[a.to_u64()], cat.uids[b.to_u64()])
+        if c < 0i32 {
+            Ordering.Less
+        } else if c > 0i32 {
+            Ordering.Greater
+        } else if a < b {
+            Ordering.Less
+        } else if a > b {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    })
+    let j: u64 = 0u64
+    while j < n {
+        let idx: u32 = uid_order[j]
+        let u: IngredientUid = cat.uids[idx.to_u64()]
+        let out_n: u64 = cat.uid_sorted.len()
+        if out_n == 0u64 || IngredientUid.cmp(cat.uid_sorted[out_n - 1u64], u) != 0i32 {
+            cat.uid_sorted.push(u)
+            cat.uid_indices.push(idx)
+        }
+        j += 1u64
+    }
     cat.built = true
 }
 
-/// Looks up the catalog index for packed `key` in `O(log N)` time when `cat` is built.
-pub fn JeiCatalog.find_by_key(cat: JeiCatalog, key: u64) -> Option<u32> {
+/// Looks up the catalog index for composite `uid` in `O(log N)` time when `cat` is built,
+/// performing zero heap allocations.
+pub fn JeiCatalog.find_by_uid(cat: JeiCatalog, uid: IngredientUid) -> Option<u32> {
     if cat.built {
-        match bsearch_u64(cat.key_sorted.view_of(), key) {
-            .Some(slot) => .Some(cat.key_indices[slot]),
+        match bsearch_uid(cat.uid_sorted.view_of(), uid) {
+            .Some(slot) => .Some(cat.uid_indices[slot]),
             .None => .None,
         }
     } else {
         let i: u64 = 0u64
-        let n: u64 = cat.entries.len()
+        let n: u64 = cat.uids.len()
         while i < n {
-            if cat.entries[i].key == key {
+            if IngredientUid.cmp(cat.uids[i], uid) == 0i32 {
                 return .Some(i.to_u32())
             }
             i += 1u64
         }
         .None
     }
+}
+
+/// Looks up the catalog index for plain item `(ING_KIND_ITEM, key, 0)` in `O(log N)` time
+/// when `cat` is built.
+pub fn JeiCatalog.find_by_key(cat: JeiCatalog, key: u64) -> Option<u32> {
+    JeiCatalog.find_by_uid(cat, IngredientUid.item(key, component.META_ID_EMPTY))
 }
 
 /// Returns the half-open `(start, end)` index range into `cat.tags_pool` for entry `idx`.
@@ -245,9 +476,27 @@ priv fn entry_matches_term(cat: JeiCatalog, idx: u32, term: storage.QueryTerm) -
     let iu: u64 = idx.to_u64()
     let hit: bool = match term.kind {
         .Name => contains_ascii_ci(cat.entries[iu].name, term.text),
-        .Mod => contains_ascii_ci(cat.entries[iu].mod_id, term.text),
+        .Mod => {
+            let mname: str = if iu < cat.mod_names.len() { cat.mod_names[iu] } else { "" }
+            contains_ascii_ci(cat.entries[iu].mod_id, term.text)
+                || (mname.len() > 0u64 && contains_ascii_ci(mname, term.text))
+                || (mname.len() > 0u64 && storage.matches_mod_initials(mname, term.text))
+                || storage.matches_mod_initials(cat.entries[iu].mod_id, term.text)
+        },
         .Tooltip => contains_ascii_ci(cat.entries[iu].tooltip, term.text),
         .Tag => JeiCatalog.entry_has_tag(cat, idx, term.text),
+        .CreativeTab => {
+            let tab: str = if iu < cat.creative_tabs.len() { cat.creative_tabs[iu] } else { "" }
+            contains_ascii_ci(tab, term.text)
+        },
+        .Color => {
+            let col: str = if iu < cat.colors.len() { cat.colors[iu] } else { "" }
+            contains_ascii_ci(col, term.text)
+        },
+        .ResourceId => {
+            let rid: str = if iu < cat.resource_ids.len() { cat.resource_ids[iu] } else { "" }
+            contains_ascii_ci(rid, term.text)
+        },
     }
     if term.negated { !hit } else { hit }
 }
@@ -264,7 +513,8 @@ priv fn entry_matches_clause(cat: JeiCatalog, idx: u32, clause: storage.QueryCla
     true
 }
 
-/// Evaluates a `storage` query (`@mod`, `#tag`, `$tooltip`, `-negate`, `|`, and bare terms)
+/// Evaluates a `storage` query (`@mod`, `#tag`, `$tooltip`, `%creative_tab`, `^color`,
+/// `&resource_id`, `-negate`, `|`, and bare terms)
 /// against `cat`, using `cat.name_index` (`text.TrigramIndex`) for positive name predicates.
 ///
 /// Clears `out` before writing sorted, deduplicated catalog indices. Call `JeiCatalog.build`
@@ -460,6 +710,51 @@ pub fn BookmarkList.toggle(mut b: BookmarkList, key: u64) -> bool {
         b.keys.push(key)
         true
     }
+}
+
+/// Returns `true` if `uid` (non-empty) is currently present in `b`. Performs zero heap allocations.
+pub fn BookmarkList.contains_uid(b: BookmarkList, uid: IngredientUid) -> bool {
+    let sk: u64 = IngredientUid.storage_key(uid)
+    if sk == 0u64 {
+        return false
+    }
+    BookmarkList.contains(b, sk)
+}
+
+/// Returns the zero-based position of `uid` (non-empty) in `b`, or `.None` if absent.
+pub fn BookmarkList.index_of_uid(b: BookmarkList, uid: IngredientUid) -> Option<u32> {
+    let sk: u64 = IngredientUid.storage_key(uid)
+    if sk == 0u64 {
+        return .None
+    }
+    BookmarkList.index_of(b, sk)
+}
+
+/// Appends `uid` if it is non-empty and not already bookmarked. Returns `true` when inserted.
+pub fn BookmarkList.add_uid(mut b: BookmarkList, uid: IngredientUid) -> bool {
+    let sk: u64 = IngredientUid.storage_key(uid)
+    if sk == 0u64 {
+        return false
+    }
+    BookmarkList.add(mut b, sk)
+}
+
+/// Removes `uid` while preserving relative order of remaining bookmarks. Returns `true` if removed.
+pub fn BookmarkList.remove_uid(mut b: BookmarkList, uid: IngredientUid) -> bool {
+    let sk: u64 = IngredientUid.storage_key(uid)
+    if sk == 0u64 {
+        return false
+    }
+    BookmarkList.remove(mut b, sk)
+}
+
+/// Toggles `uid` in `b`. Returns `true` if `uid` is now bookmarked, `false` if removed or empty.
+pub fn BookmarkList.toggle_uid(mut b: BookmarkList, uid: IngredientUid) -> bool {
+    let sk: u64 = IngredientUid.storage_key(uid)
+    if sk == 0u64 {
+        return false
+    }
+    BookmarkList.toggle(mut b, sk)
 }
 
 /// Removes all bookmarks from `b`.
@@ -834,4 +1129,222 @@ pub fn SearchHistory.clear(mut h: SearchHistory) {
     h.entries.clear()
     h.cursor = -1i32
     h.draft = ""
+}
+
+// ---------------------------------------------------------------------------
+// IngredientSorter (7-stage configurable multi-stage catalog comparator)
+// ---------------------------------------------------------------------------
+
+/// Single comparison stage in JEI's configurable multi-stage `IngredientSorter` pipeline.
+@derive(Copy, Eq)
+pub enum IngredientSortStage {
+    /// Owning mod (`"minecraft"` first, then ascending case-insensitive display name / mod ID).
+    ModName,
+    /// Ingredient kind ascending (`ING_KIND_ITEM` -> `ING_KIND_FLUID` -> `ING_KIND_CHEMICAL`).
+    IngredientType,
+    /// Display name ascending (case-insensitive UTF-8/ASCII fold).
+    Alphabetical,
+    /// Creative menu ordinal ascending (`CREATIVE_ORDER_UNSET` sorted last).
+    CreativeMenu,
+    /// Lexicographically smallest tag ascending (tagged entries before untagged).
+    Tag,
+    /// Armor protection value descending (highest armor first).
+    Armor,
+    /// Maximum durability descending (highest durability first).
+    MaxDurability,
+}
+
+/// Configurable multi-stage comparator that orders `JeiCatalog` entry indices deterministically.
+pub struct IngredientSorter {
+    /// Ordered sort stages evaluated sequentially until two entries differ.
+    pub stages: Vec<IngredientSortStage>
+}
+
+/// Creates an `IngredientSorter` with the supplied stage sequence.
+pub fn IngredientSorter.new(stages: [IngredientSortStage]) -> IngredientSorter {
+    let n: u64 = stages.len()
+    let out: Vec<IngredientSortStage> = Vec.with_capacity<IngredientSortStage>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(stages[i])
+        i += 1u64
+    }
+    IngredientSorter { stages: move out }
+}
+
+/// Creates an `IngredientSorter` containing a single sort stage.
+pub fn IngredientSorter.single(stage: IngredientSortStage) -> IngredientSorter {
+    let out: Vec<IngredientSortStage> = Vec.with_capacity<IngredientSortStage>(1u64)
+    out.push(stage)
+    IngredientSorter { stages: move out }
+}
+
+/// Creates an `IngredientSorter` using upstream JEI's default stage order
+/// (`ModName`, `IngredientType`, `CreativeMenu`, `Alphabetical`).
+pub fn IngredientSorter.default_jei() -> IngredientSorter {
+    let out: Vec<IngredientSortStage> = Vec.with_capacity<IngredientSortStage>(4u64)
+    out.push(.ModName)
+    out.push(.IngredientType)
+    out.push(.CreativeMenu)
+    out.push(.Alphabetical)
+    IngredientSorter { stages: move out }
+}
+
+priv fn sorter_cmp_u32(a: u32, b: u32) -> i32 {
+    if a < b { -1i32 } else if a > b { 1i32 } else { 0i32 }
+}
+
+priv fn sorter_cmp_u16(a: u16, b: u16) -> i32 {
+    if a < b { -1i32 } else if a > b { 1i32 } else { 0i32 }
+}
+
+priv fn sorter_cmp_u8(a: u8, b: u8) -> i32 {
+    if a < b { -1i32 } else if a > b { 1i32 } else { 0i32 }
+}
+
+priv fn sorter_primary_tag_slot(cat: JeiCatalog, idx: u32) -> Option<u64> {
+    let (lo, hi): (u32, u32) = JeiCatalog.tags_range(cat, idx)
+    let start: u64 = lo.to_u64()
+    let end: u64 = hi.to_u64()
+    if start >= end {
+        return .None
+    }
+    let best: u64 = start
+    let i: u64 = start + 1u64
+    while i < end {
+        if cmp_utf8_ci(cat.tags_pool[i], cat.tags_pool[best]) < 0i32 {
+            best = i
+        }
+        i += 1u64
+    }
+    .Some(best)
+}
+
+priv fn sorter_cmp_stage(cat: JeiCatalog, stage: IngredientSortStage, a: u32, b: u32) -> i32 {
+    let ia: u64 = a.to_u64()
+    let ib: u64 = b.to_u64()
+    match stage {
+        .ModName => {
+            let mc_a: bool = cmp_utf8_ci(cat.entries[ia].mod_id, "minecraft") == 0i32
+            let mc_b: bool = cmp_utf8_ci(cat.entries[ib].mod_id, "minecraft") == 0i32
+            if mc_a && !mc_b {
+                return -1i32
+            }
+            if !mc_a && mc_b {
+                return 1i32
+            }
+            let ma: str = if ia < cat.mod_names.len() && cat.mod_names[ia].len() > 0u64 {
+                cat.mod_names[ia]
+            } else {
+                cat.entries[ia].mod_id
+            }
+            let mb: str = if ib < cat.mod_names.len() && cat.mod_names[ib].len() > 0u64 {
+                cat.mod_names[ib]
+            } else {
+                cat.entries[ib].mod_id
+            }
+            let cm: i32 = cmp_utf8_ci(ma, mb)
+            if cm != 0i32 { cm } else { cmp_utf8_ci(cat.entries[ia].mod_id, cat.entries[ib].mod_id) }
+        },
+        .IngredientType => {
+            let ka: u8 = if ia < cat.uids.len() { cat.uids[ia].kind } else { ING_KIND_ITEM }
+            let kb: u8 = if ib < cat.uids.len() { cat.uids[ib].kind } else { ING_KIND_ITEM }
+            sorter_cmp_u8(ka, kb)
+        },
+        .Alphabetical => cmp_utf8_ci(cat.entries[ia].name, cat.entries[ib].name),
+        .CreativeMenu => {
+            let oa: u32 = if ia < cat.creative_orders.len() { cat.creative_orders[ia] } else { CREATIVE_ORDER_UNSET }
+            let ob: u32 = if ib < cat.creative_orders.len() { cat.creative_orders[ib] } else { CREATIVE_ORDER_UNSET }
+            sorter_cmp_u32(oa, ob)
+        },
+        .Tag => {
+            let ta: Option<u64> = sorter_primary_tag_slot(cat, a)
+            let tb: Option<u64> = sorter_primary_tag_slot(cat, b)
+            match ta {
+                .Some(sa) => match tb {
+                    .Some(sb) => cmp_utf8_ci(cat.tags_pool[sa], cat.tags_pool[sb]),
+                    .None => -1i32,
+                },
+                .None => match tb {
+                    .Some(_) => 1i32,
+                    .None => 0i32,
+                },
+            }
+        },
+        .Armor => {
+            let aa: u16 = if ia < cat.armors.len() { cat.armors[ia] } else { 0u16 }
+            let ab: u16 = if ib < cat.armors.len() { cat.armors[ib] } else { 0u16 }
+            sorter_cmp_u16(ab, aa)
+        },
+        .MaxDurability => {
+            let da: u32 = if ia < cat.durabilities.len() { cat.durabilities[ia] } else { 0u32 }
+            let db: u32 = if ib < cat.durabilities.len() { cat.durabilities[ib] } else { 0u32 }
+            sorter_cmp_u32(db, da)
+        },
+    }
+}
+
+/// Compares two catalog indices `a` and `b` according to `sorter.stages`, breaking ties by
+/// canonical `IngredientUid` order and then ascending catalog index. Performs zero heap allocations.
+pub fn IngredientSorter.compare(
+    sorter: IngredientSorter,
+    cat: JeiCatalog,
+    a: u32,
+    b: u32,
+) -> Ordering {
+    if a == b {
+        return Ordering.Equal
+    }
+    let n: u64 = cat.entries.len()
+    let ia: u64 = a.to_u64()
+    let ib: u64 = b.to_u64()
+    if ia >= n || ib >= n {
+        let cb: i32 = sorter_cmp_u32(a, b)
+        return if cb < 0i32 { Ordering.Less } else if cb > 0i32 { Ordering.Greater } else { Ordering.Equal }
+    }
+    let sn: u64 = sorter.stages.len()
+    let si: u64 = 0u64
+    while si < sn {
+        let c: i32 = sorter_cmp_stage(cat, sorter.stages[si], a, b)
+        if c < 0i32 {
+            return Ordering.Less
+        }
+        if c > 0i32 {
+            return Ordering.Greater
+        }
+        si += 1u64
+    }
+    let ua: IngredientUid = if ia < cat.uids.len() { cat.uids[ia] } else { IngredientUid.item(cat.entries[ia].key, component.META_ID_EMPTY) }
+    let ub: IngredientUid = if ib < cat.uids.len() { cat.uids[ib] } else { IngredientUid.item(cat.entries[ib].key, component.META_ID_EMPTY) }
+    let cu: i32 = IngredientUid.cmp(ua, ub)
+    if cu < 0i32 {
+        Ordering.Less
+    } else if cu > 0i32 {
+        Ordering.Greater
+    } else if a < b {
+        Ordering.Less
+    } else {
+        Ordering.Greater
+    }
+}
+
+/// Sorts a slice of catalog indices in place using `sorter` with zero heap allocations.
+pub fn IngredientSorter.sort_slice(
+    sorter: IngredientSorter,
+    cat: JeiCatalog,
+    mut indices: [u32],
+) {
+    std.slice.sort_by(mut indices, |a: u32, b: u32| -> Ordering {
+        IngredientSorter.compare(sorter, cat, a, b)
+    })
+}
+
+/// Sorts a `Vec<u32>` of catalog indices in place using `sorter`.
+pub fn IngredientSorter.sort_indices(
+    sorter: IngredientSorter,
+    cat: JeiCatalog,
+    mut indices: Vec<u32>,
+) {
+    let sl = indices.view_of_mut()
+    IngredientSorter.sort_slice(sorter, cat, mut sl)
 }

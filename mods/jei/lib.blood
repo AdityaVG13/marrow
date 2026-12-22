@@ -64,6 +64,135 @@ pub const BIND_TOGGLE_OVERLAY: str = "jei.toggle_overlay"
 /// Keybind identifier for stepping backward in recipe view history (`Backspace`).
 pub const BIND_HISTORY_BACK: str = "jei.history_back"
 
+/// Ingredient kind discriminant for item stacks (including block items) in `IngredientUid`.
+pub const ING_KIND_ITEM: u8 = 0u8
+
+/// Ingredient kind discriminant for fluid stacks in `IngredientUid`.
+pub const ING_KIND_FLUID: u8 = 1u8
+
+/// Ingredient kind discriminant for chemical stacks in `IngredientUid`.
+pub const ING_KIND_CHEMICAL: u8 = 2u8
+
+/// Domain-separated XXH64 seed for `IngredientUid.hash_u64` (`"JEIUID01"`).
+pub const ING_UID_HASH_SEED: u64 = 0x4A45_4955_4944_3031u64
+
+/// Composite 16-byte ingredient identity separating ingredient kind, canonical resource ID hash,
+/// and interned `component` (`MCP1`) metadata subtype handle so subtypes (potions, enchanted books,
+/// tipped arrows, fireworks, goat horns, suspicious stews, paintings) and block/item vs fluid vs
+/// chemical entries never collide.
+@repr(C)
+@derive(Copy, Eq)
+pub struct IngredientUid {
+    /// Ingredient kind discriminant (`ING_KIND_ITEM`, `ING_KIND_FLUID`, or `ING_KIND_CHEMICAL`).
+    pub kind: u8
+    /// Reserved alignment padding byte (always zero in canonical values).
+    pub pad0: u8
+    /// Reserved alignment padding halfword (always zero in canonical values).
+    pub pad1: u16
+    /// Interned `component` (`MCP1`) metadata subtype ID (`component.META_ID_EMPTY` when none).
+    pub meta_id: u32
+    /// Canonical `xxh64("namespace:path", 0)` resource identifier hash (`0` when empty).
+    pub id_hash: u64
+}
+
+/// Constructs a canonical `IngredientUid` with explicit `kind`, `id_hash`, and `meta_id`.
+pub fn IngredientUid.new(kind: u8, id_hash: u64, meta_id: u32) -> IngredientUid {
+    IngredientUid {
+        kind: kind
+        pad0: 0u8
+        pad1: 0u16
+        meta_id: meta_id
+        id_hash: id_hash
+    }
+}
+
+/// Returns the empty sentinel `IngredientUid` (`ING_KIND_ITEM`, `id_hash = 0`, `meta_id = 0`).
+pub fn IngredientUid.empty() -> IngredientUid {
+    IngredientUid.new(ING_KIND_ITEM, 0u64, component.META_ID_EMPTY)
+}
+
+/// Constructs an item `IngredientUid` (`ING_KIND_ITEM`) for `(id_hash, meta_id)`.
+pub fn IngredientUid.item(id_hash: u64, meta_id: u32) -> IngredientUid {
+    IngredientUid.new(ING_KIND_ITEM, id_hash, meta_id)
+}
+
+/// Constructs a fluid `IngredientUid` (`ING_KIND_FLUID`) for `(id_hash, meta_id)`.
+pub fn IngredientUid.fluid(id_hash: u64, meta_id: u32) -> IngredientUid {
+    IngredientUid.new(ING_KIND_FLUID, id_hash, meta_id)
+}
+
+/// Constructs a chemical `IngredientUid` (`ING_KIND_CHEMICAL`) for `(id_hash, meta_id)`.
+pub fn IngredientUid.chemical(id_hash: u64, meta_id: u32) -> IngredientUid {
+    IngredientUid.new(ING_KIND_CHEMICAL, id_hash, meta_id)
+}
+
+/// Converts a `content.CanonicalKey` and interned `meta_id` into an `IngredientUid`.
+///
+/// Maps `RES_KIND_FLUID` to `ING_KIND_FLUID`, `RES_KIND_CHEMICAL` to `ING_KIND_CHEMICAL`,
+/// and item/block/other resource kinds to `ING_KIND_ITEM`.
+pub fn IngredientUid.from_canonical(key: content.CanonicalKey, meta_id: u32) -> IngredientUid {
+    let kind: u8 = if key.kind == content.RES_KIND_FLUID {
+        ING_KIND_FLUID
+    } else if key.kind == content.RES_KIND_CHEMICAL {
+        ING_KIND_CHEMICAL
+    } else {
+        ING_KIND_ITEM
+    }
+    IngredientUid.new(kind, key.id_hash, meta_id)
+}
+
+/// Returns a copy of `uid` with its reserved padding fields (`pad0`, `pad1`) zeroed.
+pub fn IngredientUid.canonical(uid: IngredientUid) -> IngredientUid {
+    IngredientUid.new(uid.kind, uid.id_hash, uid.meta_id)
+}
+
+/// Returns `true` when `uid` carries an empty resource hash (`id_hash == 0`).
+pub fn IngredientUid.is_empty(uid: IngredientUid) -> bool {
+    uid.id_hash == 0u64
+}
+
+/// Compares two `IngredientUid` values lexicographically by `(kind, id_hash, meta_id)`,
+/// ignoring reserved padding bytes. Returns `-1`, `0`, or `1`.
+pub fn IngredientUid.cmp(a: IngredientUid, b: IngredientUid) -> i32 {
+    if a.kind != b.kind {
+        return if a.kind < b.kind { -1i32 } else { 1i32 }
+    }
+    if a.id_hash != b.id_hash {
+        return if a.id_hash < b.id_hash { -1i32 } else { 1i32 }
+    }
+    if a.meta_id != b.meta_id {
+        return if a.meta_id < b.meta_id { -1i32 } else { 1i32 }
+    }
+    0i32
+}
+
+/// Computes the domain-separated XXH64 digest of canonical `(kind, meta_id, id_hash)` with zero
+/// heap allocations and zeroed padding bytes.
+@budget(max_heap_allocs: 0)
+pub fn IngredientUid.hash_u64(uid: IngredientUid) -> u64 {
+    let buf: [u8; 16] = [0u8; 16]
+    buf[0u64] = uid.kind
+    let _: bool = prim.write_u32_le(mut buf, 4u64, uid.meta_id)
+    let _: bool = prim.write_u64_le(mut buf, 8u64, uid.id_hash)
+    std.hash.xxh64(buf, ING_UID_HASH_SEED)
+}
+
+/// Returns the compact 64-bit wire/storage key for `uid`, preserving raw `id_hash` for plain
+/// items `(ING_KIND_ITEM, id_hash, 0)` for `JBMK`/`JBM2`/`JEICFG01` backward compatibility,
+/// returning `0` when `uid.is_empty()`, and returning a non-zero domain-separated XXH64 digest
+/// for all non-default kinds and non-zero `meta_id` subtypes.
+@budget(max_heap_allocs: 0)
+pub fn IngredientUid.storage_key(uid: IngredientUid) -> u64 {
+    if uid.id_hash == 0u64 {
+        return 0u64
+    }
+    if uid.kind == ING_KIND_ITEM && uid.meta_id == component.META_ID_EMPTY {
+        return uid.id_hash
+    }
+    let h: u64 = IngredientUid.hash_u64(uid)
+    if h == 0u64 { 1u64 } else { h }
+}
+
 priv fn to_marrow_rect(r: layout.Rect) -> marrow.Rect {
     marrow.rect(r.x, r.y, r.w, r.h)
 }
@@ -287,6 +416,44 @@ priv fn sort_pairs_u64_u32(mut keys: Vec<u64>, mut vals: Vec<u32>) {
         }
         end -= 1u64
     }
+}
+
+priv fn cmp_utf8_ci(a: str, b: str) -> i32 {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let alen: u64 = ab.len()
+    let blen: u64 = bb.len()
+    let n: u64 = if alen < blen { alen } else { blen }
+    let i: u64 = 0u64
+    while i < n {
+        let ca: u8 = fold_utf8_byte_at(ab, i)
+        let cb: u8 = fold_utf8_byte_at(bb, i)
+        if ca < cb {
+            return -1i32
+        }
+        if ca > cb {
+            return 1i32
+        }
+        i += 1u64
+    }
+    if alen < blen { -1i32 } else if alen > blen { 1i32 } else { 0i32 }
+}
+
+priv fn bsearch_uid(keys: [IngredientUid], target: IngredientUid) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi: u64 = keys.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let c: i32 = IngredientUid.cmp(keys[mid], target)
+        if c == 0i32 {
+            return .Some(mid)
+        } else if c < 0i32 {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    .None
 }
 
 priv fn clone_u32_vec(src: Vec<u32>) -> Vec<u32> {

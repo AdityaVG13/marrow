@@ -7,25 +7,40 @@ namespace storage
 // - `|` splits OR clauses (with or without surrounding spaces).
 // - Whitespace splits AND terms inside each clause.
 // - Leading `-` negates a term (for example `-tin`, `-@minecraft`, `-#ores`).
-// - Sigils select the target field:
-//   - `@modid`   -> `GridEntry.mod_id`
-//   - `#tag`     -> any tag in `GridEntry.tags`
-//   - `$tooltip` -> `GridEntry.tooltip`
-//   - bare term  -> `GridEntry.name`
-// - Optional `"..."` after optional `-` and sigil preserves internal spaces.
+// - Sigils select the target field (aligned with JEI `19.64.0.455`):
+//   - `@mod`          -> `GridEntry.mod_id` (and display name / initials via `matches_mod_query`)
+//   - `#tag`          -> any tag in `GridEntry.tags`
+//   - `$tooltip`      -> `GridEntry.tooltip`
+//   - `%creative_tab` -> creative tab identifier or title
+//   - `^color`        -> dominant color label
+//   - `&resource_id`  -> canonical resource identifier (standalone `&&` acts as AND separator)
+//   - bare term       -> `GridEntry.name`
+// - Optional `"..."` after optional `-` and sigil preserves internal spaces (supports `\"` and `\\`).
 // - Empty clauses and empty/whitespace-only queries match every entry.
+
+/// Hard upper bound on OR clauses parsed into one `GridQuery` (matches `jei.MAX_EXT_QUERY_CLAUSES`).
+pub const MAX_QUERY_CLAUSES: u32 = 64u32
+
+/// Hard upper bound on AND terms parsed into one `QueryClause` (matches `jei.MAX_EXT_QUERY_TERMS`).
+pub const MAX_QUERY_TERMS: u32 = 64u32
 
 /// Target metadata field inspected by a `QueryTerm`.
 @derive(Copy, Eq)
 pub enum TermKind {
     /// Bare substring matched against `GridEntry.name`.
     Name,
-    /// `@modid` substring matched against `GridEntry.mod_id`.
+    /// `@mod` substring or word-initial abbreviation matched against mod ID / display name.
     Mod,
     /// `#tag` substring matched against any tag in `GridEntry.tags`.
     Tag,
     /// `$tooltip` substring matched against `GridEntry.tooltip`.
     Tooltip,
+    /// `%creative_tab` substring matched against creative tab metadata.
+    CreativeTab,
+    /// `^color` substring matched against dominant color metadata.
+    Color,
+    /// `&resource_id` substring matched against canonical resource identifier metadata.
+    ResourceId,
 }
 
 /// One predicate atom inside an AND clause of a `GridQuery`.
@@ -104,6 +119,10 @@ priv fn is_ws(b: u8) -> bool {
     b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
 }
 
+priv fn is_sep(b: u8) -> bool {
+    is_ws(b) || b == 124u8
+}
+
 priv fn bytes_to_owned_str(b: std.bytes.Bytes) -> str {
     try {
         b.to_str()?
@@ -112,7 +131,8 @@ priv fn bytes_to_owned_str(b: std.bytes.Bytes) -> str {
     }
 }
 
-/// Parses a grid search string such as `"@mekanism #ingots -tin | diamond"` into a `GridQuery`.
+/// Parses a JEI-aligned grid search string such as `"@mekanism #ingots -tin | diamond"` into a
+/// `GridQuery`.
 pub fn parse_query(input: str) -> GridQuery {
     let raw: [u8] = input
     let n: u64 = raw.len()
@@ -129,11 +149,22 @@ pub fn parse_query(input: str) -> GridQuery {
         }
         if raw[i] == 124u8 {
             // '|' starts a new OR branch.
-            if cur_terms.len() > 0u64 {
+            if cur_terms.len() > 0u64 && clauses.len() < MAX_QUERY_CLAUSES.to_u64() {
                 clauses.push(QueryClause { terms: move cur_terms })
                 cur_terms = Vec.new<QueryTerm>()
+            } else {
+                cur_terms.clear()
             }
             i += 1u64
+            continue
+        }
+        if raw[i] == 38u8
+            && i + 1u64 < n
+            && raw[i + 1u64] == 38u8
+            && (i + 2u64 >= n || is_sep(raw[i + 2u64]))
+        {
+            // Explicit standalone `&&` acts as whitespace AND without consuming `&resource_id`.
+            i += 2u64
             continue
         }
 
@@ -144,51 +175,72 @@ pub fn parse_query(input: str) -> GridQuery {
             i += 1u64
         }
         let kind: TermKind = .Name
-        if i < n && !is_ws(raw[i]) && raw[i] != 124u8 {
-            if raw[i] == 64u8 {
+        if i < n && !is_sep(raw[i]) {
+            let sig: u8 = raw[i]
+            if sig == 64u8 {
                 // '@'
                 kind = .Mod
                 i += 1u64
-            } else if raw[i] == 35u8 {
+            } else if sig == 35u8 {
                 // '#'
                 kind = .Tag
                 i += 1u64
-            } else if raw[i] == 36u8 {
+            } else if sig == 36u8 {
                 // '$'
                 kind = .Tooltip
                 i += 1u64
+            } else if sig == 37u8 {
+                // '%'
+                kind = .CreativeTab
+                i += 1u64
+            } else if sig == 94u8 {
+                // '^'
+                kind = .Color
+                i += 1u64
+            } else if sig == 38u8 {
+                // '&'
+                kind = .ResourceId
+                i += 1u64
             }
+        }
+        if i >= n || is_sep(raw[i]) {
+            continue
         }
 
         let buf: std.bytes.Bytes = std.bytes.Bytes.new()
-        if i < n && raw[i] == 34u8 {
-            // Quoted phrase: consume until closing '"' or end of input.
+        if raw[i] == 34u8 {
+            // Quoted phrase: consume until closing '"' or end of input (supports `\"` and `\\`).
             i += 1u64
             while i < n && raw[i] != 34u8 {
-                buf.push_byte(text.ascii_lower(raw[i]))
-                i += 1u64
+                if raw[i] == 92u8 && i + 1u64 < n && (raw[i + 1u64] == 34u8 || raw[i + 1u64] == 92u8) {
+                    buf.push_byte(text.ascii_lower(raw[i + 1u64]))
+                    i += 2u64
+                } else {
+                    buf.push_byte(text.ascii_lower(raw[i]))
+                    i += 1u64
+                }
             }
             if i < n && raw[i] == 34u8 {
                 i += 1u64
             }
         } else {
-            while i < n && !is_ws(raw[i]) && raw[i] != 124u8 {
+            while i < n && !is_sep(raw[i]) {
                 buf.push_byte(text.ascii_lower(raw[i]))
                 i += 1u64
             }
         }
 
-        if buf.len() > 0u64 {
-            let text: str = bytes_to_owned_str(buf)
+        if buf.len() > 0u64 && cur_terms.len() < MAX_QUERY_TERMS.to_u64() {
+            let term_text: str = bytes_to_owned_str(buf)
             cur_terms.push(QueryTerm {
                 kind: kind,
                 negated: negated,
-                text: move text,
+                text: move term_text,
             })
         }
     }
 
-    if cur_terms.len() > 0u64 {
+    if cur_terms.len() > 0u64 && clauses.len() < MAX_QUERY_CLAUSES.to_u64() {
         clauses.push(QueryClause { terms: move cur_terms })
     }
     GridQuery { clauses: move clauses }
@@ -230,10 +282,109 @@ priv fn contains_ascii_ci(haystack: str, needle: str) -> bool {
     false
 }
 
-priv fn entry_matches_term(entry: GridEntry, term: QueryTerm) -> bool {
+priv fn is_ascii_digit_byte(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_ascii_upper_byte(b: u8) -> bool {
+    b >= 65u8 && b <= 90u8
+}
+
+priv fn is_ascii_alnum_byte(b: u8) -> bool {
+    is_ascii_digit_byte(b) || is_ascii_upper_byte(b) || (b >= 97u8 && b <= 122u8)
+}
+
+/// Returns `true` when `needle` (non-empty alphanumeric abbreviation) matches a prefix of the
+/// word-initial, CamelCase, and digit-boundary initials extracted from `haystack` (for example
+/// `"rs"` matches `"Refined Storage"`, `"eio"` matches `"Ender IO"`, `"lio"` matches `"LaserIO"`,
+/// and `"ae2"` matches `"Applied Energistics 2"`). Performs zero heap allocations.
+pub fn matches_mod_initials(haystack: str, needle: str) -> bool {
+    let hb: [u8] = haystack
+    let nb: [u8] = needle
+    let hlen: u64 = hb.len()
+    let nlen: u64 = nb.len()
+    if nlen == 0u64 || hlen == 0u64 {
+        return false
+    }
+    let k: u64 = 0u64
+    while k < nlen {
+        if !is_ascii_alnum_byte(nb[k]) {
+            return false
+        }
+        k += 1u64
+    }
+    let ni: u64 = 0u64
+    let i: u64 = 0u64
+    while i < hlen {
+        let b: u8 = hb[i]
+        if is_ascii_alnum_byte(b) {
+            let is_start: bool = if i == 0u64 {
+                true
+            } else {
+                let prev: u8 = hb[i - 1u64]
+                !is_ascii_alnum_byte(prev)
+                    || is_ascii_upper_byte(b)
+                    || (is_ascii_digit_byte(b) && !is_ascii_digit_byte(prev))
+            }
+            if is_start {
+                if prim.ascii_lower_byte(b) != prim.ascii_lower_byte(nb[ni]) {
+                    return false
+                }
+                ni += 1u64
+                if ni == nlen {
+                    return true
+                }
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns `true` when `needle` matches `mod_id` or `mod_name` via case-insensitive ASCII
+/// substring or word-initial abbreviation (`matches_mod_initials`). Performs zero heap allocations.
+pub fn matches_mod_query(mod_id: str, mod_name: str, needle: str) -> bool {
+    if needle.len() == 0u64 {
+        return true
+    }
+    if contains_ascii_ci(mod_id, needle) {
+        return true
+    }
+    if mod_name.len() > 0u64 && contains_ascii_ci(mod_name, needle) {
+        return true
+    }
+    if mod_name.len() > 0u64 && matches_mod_initials(mod_name, needle) {
+        return true
+    }
+    matches_mod_initials(mod_id, needle)
+}
+
+/// Optional extended string metadata evaluated alongside `GridEntry` by `entry_matches_query_ext`.
+pub struct GridEntryMeta {
+    /// Human-readable owning mod display name (for example `"Refined Storage"`).
+    pub mod_name: str
+    /// Creative tab identifier or title (matched by `%creative_tab`).
+    pub creative_tab: str
+    /// Dominant color label (matched by `^color`).
+    pub color: str
+    /// Canonical resource identifier (matched by `&resource_id`).
+    pub resource_id: str
+}
+
+/// Returns a `GridEntryMeta` with all fields set to empty strings.
+pub fn GridEntryMeta.empty() -> GridEntryMeta {
+    GridEntryMeta {
+        mod_name: ""
+        creative_tab: ""
+        color: ""
+        resource_id: ""
+    }
+}
+
+priv fn entry_matches_term_ext(entry: GridEntry, term: QueryTerm, meta: GridEntryMeta) -> bool {
     let hit: bool = match term.kind {
         .Name => contains_ascii_ci(entry.name, term.text),
-        .Mod => contains_ascii_ci(entry.mod_id, term.text),
+        .Mod => matches_mod_query(entry.mod_id, meta.mod_name, term.text),
         .Tooltip => contains_ascii_ci(entry.tooltip, term.text),
         .Tag => {
             let tn: u64 = entry.tags.len()
@@ -248,15 +399,18 @@ priv fn entry_matches_term(entry: GridEntry, term: QueryTerm) -> bool {
             }
             found
         },
+        .CreativeTab => contains_ascii_ci(meta.creative_tab, term.text),
+        .Color => contains_ascii_ci(meta.color, term.text),
+        .ResourceId => contains_ascii_ci(meta.resource_id, term.text),
     }
     if term.negated { !hit } else { hit }
 }
 
-priv fn entry_matches_clause(entry: GridEntry, clause: QueryClause) -> bool {
+priv fn entry_matches_clause_ext(entry: GridEntry, clause: QueryClause, meta: GridEntryMeta) -> bool {
     let tn: u64 = clause.terms.len()
     let i: u64 = 0u64
     while i < tn {
-        if !entry_matches_term(entry, clause.terms[i]) {
+        if !entry_matches_term_ext(entry, clause.terms[i], meta) {
             return false
         }
         i += 1u64
@@ -264,20 +418,30 @@ priv fn entry_matches_clause(entry: GridEntry, clause: QueryClause) -> bool {
     true
 }
 
-/// Evaluates `query` against a single `GridEntry` without requiring a `text.TrigramIndex`.
-pub fn entry_matches_query(entry: GridEntry, query: GridQuery) -> bool {
+priv fn entry_matches_clause(entry: GridEntry, clause: QueryClause) -> bool {
+    entry_matches_clause_ext(entry, clause, GridEntryMeta.empty())
+}
+
+/// Evaluates `query` against a single `GridEntry` paired with optional `GridEntryMeta` fields
+/// without requiring a `text.TrigramIndex`.
+pub fn entry_matches_query_ext(entry: GridEntry, query: GridQuery, meta: GridEntryMeta) -> bool {
     let cn: u64 = query.clauses.len()
     if cn == 0u64 {
         return true
     }
     let i: u64 = 0u64
     while i < cn {
-        if entry_matches_clause(entry, query.clauses[i]) {
+        if entry_matches_clause_ext(entry, query.clauses[i], meta) {
             return true
         }
         i += 1u64
     }
     false
+}
+
+/// Evaluates `query` against a single `GridEntry` without requiring a `text.TrigramIndex`.
+pub fn entry_matches_query(entry: GridEntry, query: GridQuery) -> bool {
+    entry_matches_query_ext(entry, query, GridEntryMeta.empty())
 }
 
 priv fn intersect_sorted_u32(mut dst: Vec<u32>, src: [u32]) {

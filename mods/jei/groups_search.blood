@@ -346,6 +346,29 @@ pub fn BookmarkEntry.item(key: u64, count: i64) -> BookmarkEntry {
     }
 }
 
+/// Constructs a standalone ingredient `BookmarkEntry` from composite `uid` using its `JBM2`-safe
+/// `IngredientUid.storage_key`, clamping `count` to at least `1`.
+pub fn BookmarkEntry.item_uid(uid: IngredientUid, count: i64) -> BookmarkEntry {
+    BookmarkEntry.item(IngredientUid.storage_key(uid), count)
+}
+
+/// Constructs a pinned-recipe `BookmarkEntry` from composite output `uid`, `recipe_id`, and
+/// `category_hash`, clamping `count` to at least `1`.
+pub fn BookmarkEntry.recipe_uid_in_category(
+    uid: IngredientUid,
+    recipe_id: u32,
+    category_hash: u64,
+    count: i64,
+) -> BookmarkEntry {
+    BookmarkEntry.recipe_in_category(IngredientUid.storage_key(uid), recipe_id, category_hash, count)
+}
+
+/// Constructs a pinned-recipe `BookmarkEntry` from composite output `uid` and `recipe_id`
+/// (`category_hash = 0`), clamping `count` to at least `1`.
+pub fn BookmarkEntry.recipe_uid(uid: IngredientUid, recipe_id: u32, count: i64) -> BookmarkEntry {
+    BookmarkEntry.recipe_uid_in_category(uid, recipe_id, 0u64, count)
+}
+
 /// Constructs a pinned-recipe `BookmarkEntry` with `category_hash = 0`, clamping `count` to at least `1`.
 pub fn BookmarkEntry.recipe(key: u64, recipe_id: u32, count: i64) -> BookmarkEntry {
     BookmarkEntry.recipe_in_category(key, recipe_id, 0u64, count)
@@ -683,6 +706,66 @@ pub fn BookmarkGroupBook.add_entry(
     }
     book.groups[gi].entries.push(entry)
     true
+}
+
+/// Appends a standalone ingredient `BookmarkEntry` for non-empty `uid` to group `group_idx`,
+/// rejecting empty `uid`s, out-of-bounds groups, non-positive `count`, full groups, or duplicates.
+pub fn BookmarkGroupBook.add_uid(
+    mut book: BookmarkGroupBook,
+    group_idx: u32,
+    uid: IngredientUid,
+    count: i64,
+) -> bool {
+    if count < 1i64 || IngredientUid.is_empty(uid) {
+        return false
+    }
+    BookmarkGroupBook.add_entry(mut book, group_idx, BookmarkEntry.item_uid(uid, count))
+}
+
+/// Returns the entry index of the standalone bookmark matching non-empty `uid` in `group_idx`,
+/// or `.None` if absent.
+pub fn BookmarkGroupBook.find_uid(
+    book: BookmarkGroupBook,
+    group_idx: u32,
+    uid: IngredientUid,
+) -> Option<u32> {
+    let gi: u64 = group_idx.to_u64()
+    let sk: u64 = IngredientUid.storage_key(uid)
+    if gi >= book.groups.len() || sk == 0u64 {
+        return .None
+    }
+    let n: u64 = book.groups[gi].entries.len()
+    let i: u64 = 0u64
+    while i < n {
+        let e: BookmarkEntry = book.groups[gi].entries[i]
+        if e.kind == .Item && e.key == sk {
+            return .Some(i.to_u32())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Returns `true` when `group_idx` contains a standalone bookmark matching non-empty `uid`.
+pub fn BookmarkGroupBook.contains_uid(
+    book: BookmarkGroupBook,
+    group_idx: u32,
+    uid: IngredientUid,
+) -> bool {
+    BookmarkGroupBook.find_uid(book, group_idx, uid).is_some()
+}
+
+/// Removes the standalone bookmark matching non-empty `uid` from `group_idx`, preserving order.
+/// Returns `true` when removed.
+pub fn BookmarkGroupBook.remove_uid(
+    mut book: BookmarkGroupBook,
+    group_idx: u32,
+    uid: IngredientUid,
+) -> bool {
+    match BookmarkGroupBook.find_uid(book, group_idx, uid) {
+        .Some(ei) => BookmarkGroupBook.remove_entry(mut book, group_idx, ei),
+        .None => false,
+    }
 }
 
 /// Removes entry `entry_idx` from group `group_idx`, preserving relative order.
@@ -1501,6 +1584,45 @@ pub fn SubsetStore.hide_key(mut store: SubsetStore, key: u64) -> bool {
 /// Unhides an item `key`. Returns `true` when it was previously hidden.
 pub fn SubsetStore.unhide_key(mut store: SubsetStore, key: u64) -> bool {
     gs_remove_sorted_u64(mut store.hidden_keys, key)
+}
+
+/// Hides a non-empty composite `uid` without affecting other subtypes or ingredient kinds.
+/// Returns `true` when newly inserted.
+pub fn SubsetStore.hide_uid(mut store: SubsetStore, uid: IngredientUid) -> bool {
+    let sk: u64 = IngredientUid.storage_key(uid)
+    if sk == 0u64 {
+        return false
+    }
+    SubsetStore.hide_key(mut store, sk)
+}
+
+/// Unhides a composite `uid`. Returns `true` when it was previously hidden.
+pub fn SubsetStore.unhide_uid(mut store: SubsetStore, uid: IngredientUid) -> bool {
+    let sk: u64 = IngredientUid.storage_key(uid)
+    if sk == 0u64 {
+        return false
+    }
+    SubsetStore.unhide_key(mut store, sk)
+}
+
+/// Returns `true` when composite `uid` is explicitly hidden in `store`. Zero heap allocation.
+pub fn SubsetStore.is_uid_hidden(store: SubsetStore, uid: IngredientUid) -> bool {
+    let sk: u64 = IngredientUid.storage_key(uid)
+    if sk == 0u64 {
+        return false
+    }
+    SubsetStore.is_key_hidden(store, sk)
+}
+
+/// Returns `true` when neither composite `uid`, `mod_hash`, nor any tag in `tags` is hidden.
+/// Zero heap allocation.
+pub fn SubsetStore.is_uid_visible(
+    store: SubsetStore,
+    uid: IngredientUid,
+    mod_hash: u64,
+    tags: [u64],
+) -> bool {
+    SubsetStore.is_visible(store, IngredientUid.storage_key(uid), mod_hash, tags)
 }
 
 /// Hides all items matching `mod_hash`. Returns `true` when newly inserted.
@@ -2391,6 +2513,15 @@ pub fn ExtQuery.parse(input: str) -> ExtQuery {
             i += 1u64
             continue
         }
+        if raw[i] == 38u8
+            && i + 1u64 < n
+            && raw[i + 1u64] == 38u8
+            && (i + 2u64 >= n || gs_is_sep(raw[i + 2u64]))
+        {
+            // Explicit standalone `&&` behaves as whitespace AND without colliding with `&resource_id`.
+            i += 2u64
+            continue
+        }
 
         let negated: bool = false
         if raw[i] == 45u8 {
@@ -2560,17 +2691,34 @@ priv fn gs_match_any_tag(query: ExtQuery, term: ExtQueryTerm, tags: [str]) -> bo
     false
 }
 
+priv fn gs_match_mod(query: ExtQuery, term: ExtQueryTerm, mod_id: str, mod_name: str) -> bool {
+    if gs_match_value(query, term, mod_id) {
+        return true
+    }
+    if mod_name.len() > 0u64 && gs_match_value(query, term, mod_name) {
+        return true
+    }
+    if term.mode == .Contains {
+        if mod_name.len() > 0u64 && storage.matches_mod_initials(mod_name, term.text) {
+            return true
+        }
+        return storage.matches_mod_initials(mod_id, term.text)
+    }
+    false
+}
+
 priv fn gs_match_term_fields(
     query: ExtQuery,
     term: ExtQueryTerm,
     fields: ExtItemFields,
     tags: [str],
+    mod_name: str,
     creative_tab: str,
     resource_id: str,
 ) -> bool {
     let hit: bool = match term.field {
         .Name => gs_match_value(query, term, fields.name),
-        .Mod => gs_match_value(query, term, fields.mod_id),
+        .Mod => gs_match_mod(query, term, fields.mod_id, mod_name),
         .Tooltip => gs_match_value(query, term, fields.tooltip),
         .Color => gs_match_value(query, term, fields.color),
         .Tag => gs_match_any_tag(query, term, tags),
@@ -2587,7 +2735,7 @@ priv fn gs_match_term_target(
 ) -> bool {
     let hit: bool = match term.field {
         .Name => gs_match_value(query, term, target.name),
-        .Mod => gs_match_value(query, term, target.mod_id),
+        .Mod => gs_match_mod(query, term, target.mod_id, ""),
         .Tooltip => gs_match_value(query, term, target.tooltip),
         .Color => gs_match_value(query, term, target.color),
         .Tag => gs_match_any_tag(query, term, target.tags.view_of()),
@@ -2609,25 +2757,56 @@ priv fn gs_match_term_catalog(
     let iu: u64 = idx.to_u64()
     let hit: bool = match term.field {
         .Name => gs_match_value(query, term, cat.entries[iu].name),
-        .Mod => gs_match_value(query, term, cat.entries[iu].mod_id),
+        .Mod => {
+            let mname: str = if iu < cat.mod_names.len() { cat.mod_names[iu] } else { "" }
+            gs_match_mod(query, term, cat.entries[iu].mod_id, mname)
+        },
         .Tooltip => gs_match_value(query, term, cat.entries[iu].tooltip),
-        .Color => gs_match_value(query, term, color),
+        .Color => {
+            let eff_col: str = if color.len() > 0u64 {
+                color
+            } else if iu < cat.colors.len() {
+                cat.colors[iu]
+            } else {
+                ""
+            }
+            gs_match_value(query, term, eff_col)
+        },
         .Tag => {
             let (lo, hi): (u32, u32) = JeiCatalog.tags_range(cat, idx)
             gs_match_any_tag(query, term, cat.tags_pool.view_of()[lo.to_u64()..hi.to_u64()])
         },
-        .CreativeTab => gs_match_value(query, term, creative_tab),
-        .ResourceId => gs_match_value(query, term, resource_id),
+        .CreativeTab => {
+            let eff_tab: str = if creative_tab.len() > 0u64 {
+                creative_tab
+            } else if iu < cat.creative_tabs.len() {
+                cat.creative_tabs[iu]
+            } else {
+                ""
+            }
+            gs_match_value(query, term, eff_tab)
+        },
+        .ResourceId => {
+            let eff_rid: str = if resource_id.len() > 0u64 {
+                resource_id
+            } else if iu < cat.resource_ids.len() {
+                cat.resource_ids[iu]
+            } else {
+                ""
+            }
+            gs_match_value(query, term, eff_rid)
+        },
     }
     if term.negated { !hit } else { hit }
 }
 
-/// Evaluates `query` against borrowed item metadata fields plus `creative_tab` and `resource_id`
-/// with zero heap allocations.
-pub fn ExtQuery.matches_fields_ext(
+/// Evaluates `query` against borrowed item metadata fields plus `mod_name`, `creative_tab`,
+/// and `resource_id` with zero heap allocations.
+pub fn ExtQuery.matches_fields_full(
     query: ExtQuery,
     fields: ExtItemFields,
     tags: [str],
+    mod_name: str,
     creative_tab: str,
     resource_id: str,
 ) -> bool {
@@ -2641,7 +2820,7 @@ pub fn ExtQuery.matches_fields_ext(
         let ok: bool = true
         let ti: u64 = 0u64
         while ti < tn {
-            if !gs_match_term_fields(query, query.clauses[ci].terms[ti], fields, tags, creative_tab, resource_id) {
+            if !gs_match_term_fields(query, query.clauses[ci].terms[ti], fields, tags, mod_name, creative_tab, resource_id) {
                 ok = false
                 break
             }
@@ -2653,6 +2832,18 @@ pub fn ExtQuery.matches_fields_ext(
         ci += 1u64
     }
     false
+}
+
+/// Evaluates `query` against borrowed item metadata fields plus `creative_tab` and `resource_id`
+/// with zero heap allocations.
+pub fn ExtQuery.matches_fields_ext(
+    query: ExtQuery,
+    fields: ExtItemFields,
+    tags: [str],
+    creative_tab: str,
+    resource_id: str,
+) -> bool {
+    ExtQuery.matches_fields_full(query, fields, tags, "", creative_tab, resource_id)
 }
 
 /// Evaluates `query` against borrowed item metadata fields with zero heap allocations.
