@@ -7364,7 +7364,7 @@ test "w8_rt_server_events_populate_current_event_and_clear" {
             assert s1.seen.len() == 4u64
             let e0: W8EventRecord = s1.seen[0u64]
             assert e0.hook_bit == wire.HOOK_BLOCK_PLACE && e0.is_server
-            assert e0.ev.hook_id == 20u16 && e0.ev.face == 3u8 && e0.ev.hand == 1u8 && e0.ev.flags == 3u32
+            assert e0.ev.hook_id == 20u16 && e0.ev.face == 3u8 && e0.ev.hand == 1u8 && e0.ev.flags == (3u32 | (0x45u32 << 8u32))
             assert e0.ev.x == -18i32 && e0.ev.y == -4i32 && e0.ev.z == 35i32 && e0.ev.cx == -2i32 && e0.ev.cz == 2i32
             assert e0.ev.dim == -1i32 && e0.ev.player_id == 42u32 && e0.ev.block_state_id == 0x123u32 && e0.ev.meta_id == 0x45u32
             assert e0.ev.item_hash == 0xCAFE_BABE_1234_5678u64
@@ -13175,6 +13175,523 @@ test "v85_rt_shadowed_bloodstream_log_flush_and_clip_scope" {
             assert st_end.seen_b_vis_insts == 1u32
             assert st_end.seen_b_after_oob_insts == 0u32
             std.hot.box_put<V85ClipLeakDynState>(sh, move st_end)
+        }
+    }
+}
+
+priv fn v99_build_mmdl2_bytes(state_count: u32) -> Vec<u8> {
+    let total: u64 = 32u64 + state_count.to_u64() * 16u64
+    let out: Vec<u8> = Vec.filled<u8>(total, 0u8)
+    wire.put_u32_le(mut out.view_of_mut(), 0u64, 0x3244_4D4Du32)
+    wire.put_u32_le(mut out.view_of_mut(), 4u64, 1u32)
+    wire.put_u32_le(mut out.view_of_mut(), 8u64, 0u32)
+    wire.put_u32_le(mut out.view_of_mut(), 12u64, state_count)
+    wire.put_u32_le(mut out.view_of_mut(), 16u64, 0u32)
+    wire.put_u32_le(mut out.view_of_mut(), 20u64, 0u32)
+    wire.put_u32_le(mut out.view_of_mut(), 24u64, 0u32)
+    wire.put_u32_le(mut out.view_of_mut(), 28u64, total.to_u32())
+    out
+}
+
+test "v99_rt_decode_32bit_item_meta_and_state_meta_flags" {
+    provide { sys.SysC, RtC } {
+        let frame: Vec<u8> = Vec.filled<u8>(wire.HOST_FRAME_BYTES, 0u8)
+        let z_addrs: [u64; 16] = [0u64; 16]
+        let z_lens: [u64; 16] = [0u64; 16]
+        let z_gens: [u64; 16] = [0u64; 16]
+        let (px, pyz): (i32, i32) = w8_pack_pos64_pair(-12i32, 70i32, 19i32)
+        let pos64: u64 = rt_i32_pair_to_u64(px, pyz)
+        let payload: u32 = 0x123u32 | (0xABCu32 << 20u32)
+        let mods_place: u16 = 2u16 | 8u16 | 16u16
+
+        // 1. Matching pos64 and non-zero drop_count populates full 32-bit meta_id and RT_EV_FLAG_ITEM_META.
+        frame[wire.HF_COMBAT_LOOT_DROP_COUNT] = 1u8
+        wire.put_u64_le(mut frame.view_of_mut(), wire.HF_COMBAT_LOOT_POS64, pos64)
+        wire.put_u32_le(mut frame.view_of_mut(), wire.HF_COMBAT_LOOT_DROPS, 0x0012_3456u32)
+        let ev_p: wire.EventRecord = wire.EventRecord { kind: wire.EV_BLOCK_PLACE, mods: mods_place, a: px, b: pyz, c: payload }
+        let ctx1: marrow.EventContext = rt_decode_server_event(ev_p, frame.view_of(), 7u64, z_addrs, z_lens, z_gens).1
+        assert ctx1.block_state_id == 0x123u32
+        assert ctx1.meta_id == 0x0012_3456u32
+        assert ctx1.flags == (3u32 | RT_EV_FLAG_ITEM_META | (0xABCu32 << 8u32))
+
+        // 2. Mismatched pos64 falls back to 12-bit stateMeta with RT_EV_FLAG_ITEM_META clear.
+        wire.put_u64_le(mut frame.view_of_mut(), wire.HF_COMBAT_LOOT_POS64, pos64 ^ 1u64)
+        let ctx2: marrow.EventContext = rt_decode_server_event(ev_p, frame.view_of(), 7u64, z_addrs, z_lens, z_gens).1
+        assert ctx2.meta_id == 0xABCu32
+        assert (ctx2.flags & RT_EV_FLAG_ITEM_META) == 0u32
+        assert ctx2.flags == (3u32 | (0xABCu32 << 8u32))
+
+        // 3. Zero drop_count falls back to 12-bit stateMeta even when pos64 matches.
+        wire.put_u64_le(mut frame.view_of_mut(), wire.HF_COMBAT_LOOT_POS64, pos64)
+        frame[wire.HF_COMBAT_LOOT_DROP_COUNT] = 0u8
+        let ctx3: marrow.EventContext = rt_decode_server_event(ev_p, frame.view_of(), 7u64, z_addrs, z_lens, z_gens).1
+        assert ctx3.meta_id == 0xABCu32
+        assert (ctx3.flags & RT_EV_FLAG_ITEM_META) == 0u32
+        assert ctx3.flags == (3u32 | (0xABCu32 << 8u32))
+
+        // 4. EV_BLOCK_BREAK preserves creative (4), committed (8), item-meta (16), and stateMeta (bits 8..19).
+        frame[wire.HF_COMBAT_LOOT_DROP_COUNT] = 2u8
+        let mods_brk: u16 = 4u16 | 8u16 | 16u16 | RT_EV_MOD_CREATIVE | RT_EV_MOD_COMMITTED
+        let ev_b: wire.EventRecord = wire.EventRecord { kind: wire.EV_BLOCK_BREAK, mods: mods_brk, a: px, b: pyz, c: payload }
+        let ctx4: marrow.EventContext = rt_decode_server_event(ev_b, frame.view_of(), 7u64, z_addrs, z_lens, z_gens).1
+        assert ctx4.meta_id == 0x0012_3456u32
+        assert ctx4.flags == (15u32 | RT_EV_FLAG_ITEM_META | (0xABCu32 << 8u32))
+    }
+}
+
+test "v99_rt_prewater_deferred_once_and_shutdown_lighting_reset" {
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemRandom, std.sys.SystemEnv } {
+        provide { gl_api.MockGlDispatch(mock) } {
+            let dir: str = test_temp_subdir("v99-rt-deferred")
+            lt_rm_tree_quiet(dir)
+            defer lt_rm_tree_quiet(dir)
+            let sh_dir: str = path_join(dir, "shaders")
+            std.sys.Fs.make_dir_all(sh_dir)?
+            std.sys.Fs.write_atomic(path_join(sh_dir, "shaders.properties"), "oldLighting=false\n")?
+            let vsh: str = "#version 120\nvoid main() { gl_Position = ftransform(); }\n"
+            let fsh: str = "#version 120\nvoid main() { gl_FragData[0] = vec4(1.0); }\n"
+            let stages: [str; 4] = ["gbuffers_terrain", "gbuffers_water", "deferred", "final"]
+            let si: u64 = 0u64
+            while si < stages.len() {
+                std.sys.Fs.write_atomic(path_join(sh_dir, "${stages[si]}.vsh"), vsh)?
+                std.sys.Fs.write_atomic(path_join(sh_dir, "${stages[si]}.fsh"), fsh)?
+                si += 1u64
+            }
+
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(f_addr)
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_1_2, wire.HOST_FLAG_HEADLESS)
+            raw_write_u32(f_addr + wire.HF_FB_WIDTH, 160u32)
+            raw_write_u32(f_addr + wire.HF_FB_HEIGHT, 90u32)
+
+            rt_shutdown()
+            assert rt_init(f_addr, 0u64) == 0i32
+            defer rt_shutdown()
+
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let bh: u64 = bridge_handle()
+            let mh: u64 = RtC.mrt_slot_get(SLOT_MODS)
+            let c0: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            maybe_init_gl(mut c0, false)
+            assert c0.gl_ready
+            std.hot.box_put<RuntimeCore>(ch, move c0)
+
+            let m0: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            let act_res = bloodstream.activate_shaderpack_path_gpu(
+                mut m0.bloodstream,
+                "v99-def-pack",
+                dir,
+                0i32,
+                bloodstream.ShaderPackOptions.new(),
+                bloodstream.CoreUpgradeConfig.default_330(),
+                160u32,
+                90u32,
+            )
+            assert act_res is .Ok(_)
+            bloodstream.pr_set_gbuffers_enabled(mut m0.bloodstream.pass_rt, true)
+            assert bloodstream.pr_ensure_gbuffer_targets(mut m0.bloodstream.pass_rt)
+            provide { RuntimeHost(bh) } {
+                bloodstream.sync_host_zip_config(mut m0.bloodstream)
+            }
+            std.hot.box_put<BuiltinMods>(mh, move m0)
+
+            let b_on: HostBridge = std.hot.box_take<HostBridge>(bh)
+            assert b_on.config.lookup("bloodstream.old_lighting_disabled") == .Some("1")
+            std.hot.box_put<HostBridge>(bh, move b_on)
+
+            // Frame 1: HOOK_WORLD_GBUFFER does not run deferred; first HOOK_WORLD_TRANSLUCENT runs deferred once.
+            assert rt_dispatch(f_addr, wire.HOOK_WORLD_GBUFFER) == 0u32
+            let fs0: u64 = test_w6_mock_count_tag(mock, gl_api.GlCallTag.DrawFullscreen)
+            assert rt_dispatch(f_addr, wire.HOOK_WORLD_TRANSLUCENT) == 0u32
+            assert test_w6_mock_count_tag(mock, gl_api.GlCallTag.DrawFullscreen) == fs0 + 1u64
+            // Repeat translucent and explicit deferred in the same frame are single-shot no-ops.
+            assert rt_dispatch(f_addr, wire.HOOK_WORLD_TRANSLUCENT) == 0u32
+            assert rt_dispatch(f_addr, wire.HOOK_WORLD_DEFERRED) == 0u32
+            assert test_w6_mock_count_tag(mock, gl_api.GlCallTag.DrawFullscreen) == fs0 + 1u64
+            // HOOK_WORLD_POST skips already-run deferred and executes only final (+1).
+            assert rt_dispatch(f_addr, wire.HOOK_WORLD_POST) == 0u32
+            assert test_w6_mock_count_tag(mock, gl_api.GlCallTag.DrawFullscreen) == fs0 + 2u64
+
+            // Frame 2: explicit HOOK_WORLD_DEFERRED runs deferred once; following HOOK_WORLD_TRANSLUCENT skips it.
+            assert rt_dispatch(f_addr, wire.HOOK_WORLD_GBUFFER) == 0u32
+            let fs1: u64 = test_w6_mock_count_tag(mock, gl_api.GlCallTag.DrawFullscreen)
+            assert rt_dispatch(f_addr, wire.HOOK_WORLD_DEFERRED) == 0u32
+            assert test_w6_mock_count_tag(mock, gl_api.GlCallTag.DrawFullscreen) == fs1 + 1u64
+            assert rt_dispatch(f_addr, wire.HOOK_WORLD_TRANSLUCENT) == 0u32
+            assert test_w6_mock_count_tag(mock, gl_api.GlCallTag.DrawFullscreen) == fs1 + 1u64
+            assert rt_dispatch(f_addr, wire.HOOK_WORLD_POST) == 0u32
+
+            // Shutdown calls bs_destroy_with_host and resets bloodstream.old_lighting_disabled to "0".
+            rt_shutdown()
+            let b_off: HostBridge = std.hot.box_take<HostBridge>(bh)
+            assert b_off.config.lookup("bloodstream.old_lighting_disabled") == .Some("0")
+            std.hot.box_put<HostBridge>(bh, move b_off)
+            assert gl_api.mock_gl_is_balanced(mock)
+            assert gl_api.mock_gl_is_clean(mock)
+        }
+    }
+}
+
+priv fn v99_read_saved_blob(world_dir: str, mod_id: str, slot: u32, key: u64) -> str needs { std.sys.Fs } {
+    let vc: RuntimeCore = RuntimeCore.new()
+    let _rc: i32 = rt_load_world_blob_slot(mut vc, world_dir, slot, mod_id)
+    let buf: [u8; 64] = [0u8; 64]
+    let n: i64 = rt_save_blob_get(vc, slot, key, mut buf)
+    if n <= 0i64 {
+        return ""
+    }
+    bytes_to_str(buf[0u64..n.to_u64()])
+}
+
+test "v99_rt_world_save_flush_on_empty_world_dir_disconnect" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemRandom, std.sys.SystemEnv } {
+        provide { LiveGlDispatch } {
+            let dir: str = test_temp_subdir("v99-rt-wsave-empty")
+            lt_rm_tree_quiet(dir)
+            defer lt_rm_tree_quiet(dir)
+            let wdir: str = path_join(dir, "world")
+            std.sys.Fs.make_dir_all(wdir)?
+
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(f_addr)
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_1_2, wire.HOST_FLAG_HEADLESS)
+
+            rt_shutdown()
+            assert test_set_cfg(wire.HOST_FLAG_HEADLESS.to_u64(), "game_dir", dir) == 0i32
+            assert test_set_cfg(0u64, "world_dir", "") == 0i32
+            assert rt_init(f_addr, 0u64) == 0i32
+            defer {
+                let _clr: i32 = test_set_cfg(0u64, "world_dir", "")
+                rt_shutdown()
+            }
+
+            // Unbound empty-world_dir hooks are safe no-ops.
+            assert rt_dispatch(f_addr, wire.HOOK_WORLD_LOAD) == 0u32
+            assert rt_dispatch(f_addr, wire.HOOK_WORLD_SAVE) == 0u32
+
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let bh: u64 = bridge_handle()
+
+            // 1. HOOK_WORLD_SAVE after clearing world_dir flushes dirty bound_world_dir slot.
+            assert test_set_cfg(0u64, "world_dir", wdir) == 0i32
+            assert rt_dispatch(f_addr, wire.HOOK_WORLD_LOAD) == 0u32
+            let c1: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            let s1: u32 = rt_save_find_slot(c1.save_blobs, "vitals") ?? 0u32
+            assert rt_save_blob_put(mut c1, s1, "vitals", 0x101u64, b"flush-on-save")
+            std.hot.box_put<RuntimeCore>(ch, move c1)
+            assert test_set_cfg(0u64, "world_dir", "") == 0i32
+            assert rt_dispatch(f_addr, wire.HOOK_WORLD_SAVE) == 0u32
+            assert v99_read_saved_blob(wdir, "vitals", 0u32, 0x101u64) == "flush-on-save"
+
+            // 2. HOOK_WORLD_LOAD after clearing world_dir flushes dirty bound_world_dir slot (including borrowed store).
+            assert test_set_cfg(0u64, "world_dir", wdir) == 0i32
+            assert rt_dispatch(f_addr, wire.HOOK_WORLD_LOAD) == 0u32
+            let c2: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            let b2: HostBridge = std.hot.box_take<HostBridge>(bh)
+            rt_borrow_live_world(mut c2, mut b2)
+            let s2: u32 = rt_save_find_slot(b2.save_blobs, "vitals") ?? 0u32
+            assert rt_save_blob_put_store(mut b2.save_blobs, mut b2.dirty_saves, s2, "vitals", 0x102u64, b"flush-on-load")
+            std.hot.box_put<HostBridge>(bh, move b2)
+            std.hot.box_put<RuntimeCore>(ch, move c2)
+            assert test_set_cfg(0u64, "world_dir", "") == 0i32
+            assert rt_dispatch(f_addr, wire.HOOK_WORLD_LOAD) == 0u32
+            assert v99_read_saved_blob(wdir, "vitals", 0u32, 0x102u64) == "flush-on-load"
+
+            // 3. rt_shutdown after clearing world_dir flushes dirty bound_world_dir slot.
+            assert test_set_cfg(0u64, "world_dir", wdir) == 0i32
+            assert rt_dispatch(f_addr, wire.HOOK_WORLD_LOAD) == 0u32
+            let c3: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            let b3: HostBridge = std.hot.box_take<HostBridge>(bh)
+            rt_borrow_live_world(mut c3, mut b3)
+            let s3: u32 = rt_save_find_slot(b3.save_blobs, "vitals") ?? 0u32
+            assert rt_save_blob_put_store(mut b3.save_blobs, mut b3.dirty_saves, s3, "vitals", 0x103u64, b"flush-on-shut")
+            std.hot.box_put<HostBridge>(bh, move b3)
+            std.hot.box_put<RuntimeCore>(ch, move c3)
+            assert test_set_cfg(0u64, "world_dir", "") == 0i32
+            rt_shutdown()
+            assert v99_read_saved_blob(wdir, "vitals", 0u32, 0x103u64) == "flush-on-shut"
+        }
+    }
+}
+
+test "v99_rt_mmdl2_region_validation_lazy_init_and_unload" {
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemRandom, std.sys.SystemEnv } {
+        provide { gl_api.MockGlDispatch(mock) } {
+            let se: u64 = test_glue_alloc_dual_ring(1024u64)
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            let p_nonempty: u64 = RtC.mrt_alloc_zero(48u64)
+            let p_empty: u64 = RtC.mrt_alloc_zero(32u64)
+            let p_bad_magic: u64 = RtC.mrt_alloc_zero(32u64)
+            defer RtC.mrt_free(se)
+            defer RtC.mrt_free(f_addr)
+            defer RtC.mrt_free(p_nonempty)
+            defer RtC.mrt_free(p_empty)
+            defer RtC.mrt_free(p_bad_magic)
+
+            let m_one: Vec<u8> = v99_build_mmdl2_bytes(1u32)
+            let m_zero: Vec<u8> = v99_build_mmdl2_bytes(0u32)
+            let m_bad: Vec<u8> = Vec.filled<u8>(32u64, 0x5Au8)
+            sys.SysC.msys_mem_write(p_nonempty, m_one.view_of())
+            sys.SysC.msys_mem_write(p_empty, m_zero.view_of())
+            sys.SysC.msys_mem_write(p_bad_magic, m_bad.view_of())
+            let crc_one: u32 = std.hash.crc32(m_one.view_of())
+            let crc_zero: u32 = std.hash.crc32(m_zero.view_of())
+            let crc_bad: u32 = std.hash.crc32(m_bad.view_of())
+
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_1_2, wire.HOST_FLAG_HEADLESS)
+            raw_write_u64(f_addr + wire.HF_SERVER_EVENT_RING_ADDR, se)
+
+            rt_shutdown()
+            // Rejected before rt_init (frame_addr == 0).
+            assert test_set_cfg(0u64, "vessel.mmdl2_region", "${p_nonempty}:48:${crc_one}") == -2i32
+
+            assert rt_init(f_addr, 0u64) == 0i32
+            defer rt_shutdown()
+
+            // Malformed, zero, oversized, wraparound, CRC-mismatch, and bad-magic inputs all fail closed.
+            assert test_set_cfg(0u64, "vessel.mmdl2_region", "") == -2i32
+            assert test_set_cfg(0u64, "vessel.mmdl2_region", "not-a-region") == -2i32
+            assert test_set_cfg(0u64, "vessel.mmdl2_region", "${p_nonempty}:48") == -2i32
+            assert test_set_cfg(0u64, "vessel.mmdl2_region", "${p_nonempty}:48:${crc_one}:1") == -2i32
+            assert test_set_cfg(0u64, "vessel.mmdl2_region", "0:48:${crc_one}") == -2i32
+            assert test_set_cfg(0u64, "vessel.mmdl2_region", "${p_nonempty}:0:0") == -2i32
+            assert test_set_cfg(0u64, "vessel.mmdl2_region", "${p_nonempty}:67108865:0") == -2i32
+            assert test_set_cfg(0u64, "vessel.mmdl2_region", "18446744073709551615:32:0") == -2i32
+            assert test_set_cfg(0u64, "vessel.mmdl2_region", "${p_nonempty}:48:4294967296") == -2i32
+            assert test_set_cfg(0u64, "vessel.mmdl2_region", "${p_nonempty}:48:${crc_one ^ 1u32}") == -2i32
+            assert test_set_cfg(0u64, "vessel.mmdl2_region", "${p_bad_magic}:32:${crc_bad}") == -2i32
+            assert !rt_gl_aux_has_pending_mmdl2()
+
+            // Valid 48-byte MMDL2 pack stages cleanly before terrain_pipe exists.
+            assert test_set_cfg(0u64, "vessel.mmdl2_region", "${p_nonempty}:48:${crc_one}") == 0i32
+            assert rt_gl_aux_has_pending_mmdl2()
+
+            // Subsequent invalid region leaves prior staged pack intact.
+            assert test_set_cfg(0u64, "vessel.mmdl2_region", "${p_nonempty}:48:${crc_one ^ 0xFFu32}") == -2i32
+            assert test_set_cfg(0u64, "vessel.mmdl2_region", "${p_bad_magic}:32:${crc_bad}") == -2i32
+            assert rt_gl_aux_has_pending_mmdl2()
+
+            // HOOK_FRAME_BEGIN lazily initializes terrain_pipe and installs the staged MMDL2 pack.
+            assert rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN) == 0u32
+            assert !rt_gl_aux_has_pending_mmdl2()
+            let ah: u64 = rt_gl_aux_handle()
+            let a0: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+            let opt0: Option<gpu.VesselTerrainPipeline> = std.mem.replace<Option<gpu.VesselTerrainPipeline>>(mut a0.terrain_pipe, .None)
+            match opt0 {
+                .Some(tp) => {
+                    assert tp.initialized
+                    assert gpu.VesselTerrainPipeline.has_mmdl2_pack(tp)
+                    assert !gpu.VesselTerrainPipeline.is_ready_to_render(tp)
+                    a0.terrain_pipe = .Some(move tp)
+                },
+                .None => assert false,
+            }
+            std.hot.box_put<RtGlAux>(ah, move a0)
+
+            // Invalid MMDL2 while terrain_pipe is live fails closed and keeps the installed pack.
+            assert test_set_cfg(0u64, "vessel.mmdl2_region", "${p_bad_magic}:32:${crc_bad}") == -2i32
+            assert test_set_cfg(0u64, "vessel.mmdl2_region", "${p_empty}:32:${crc_zero ^ 1u32}") == -2i32
+            let a1: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+            let opt1: Option<gpu.VesselTerrainPipeline> = std.mem.replace<Option<gpu.VesselTerrainPipeline>>(mut a1.terrain_pipe, .None)
+            match opt1 {
+                .Some(tp) => {
+                    assert gpu.VesselTerrainPipeline.has_mmdl2_pack(tp)
+                    a1.terrain_pipe = .Some(move tp)
+                },
+                .None => assert false,
+            }
+            std.hot.box_put<RtGlAux>(ah, move a1)
+
+            // Valid empty MMDL2 replaces the installed pack cleanly.
+            assert test_set_cfg(0u64, "vessel.mmdl2_region", "${p_empty}:32:${crc_zero}") == 0i32
+            let a2: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+            let opt2: Option<gpu.VesselTerrainPipeline> = std.mem.replace<Option<gpu.VesselTerrainPipeline>>(mut a2.terrain_pipe, .None)
+            match opt2 {
+                .Some(tp) => {
+                    assert !gpu.VesselTerrainPipeline.has_mmdl2_pack(tp)
+                    a2.terrain_pipe = .Some(move tp)
+                },
+                .None => assert false,
+            }
+            std.hot.box_put<RtGlAux>(ah, move a2)
+
+            // Forward chunk unload and world load cleanly with terrain_pipe initialized.
+            assert dual_ring_event_push(se, wire.EventRecord { kind: wire.EV_CHUNK_UNLOAD, mods: 0u16, a: 2i32, b: -3i32, c: 0u32 })
+            assert rt_dispatch(f_addr, wire.HOOK_CHUNK_UNLOAD) == 0u32
+            assert rt_dispatch(f_addr, wire.HOOK_WORLD_LOAD) == 0u32
+
+            rt_shutdown()
+            assert gl_api.mock_gl_is_balanced(mock)
+            assert gl_api.mock_gl_is_clean(mock)
+        }
+    }
+}
+
+test "v99_rt_shutdown_clears_256_custom_textures_preserves_unrelated" {
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemRandom } {
+        provide { gl_api.MockGlDispatch(mock) } {
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            let out_addr: u64 = RtC.mrt_alloc_zero(8u64)
+            defer RtC.mrt_free(f_addr)
+            defer RtC.mrt_free(out_addr)
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_1_2, 0u32)
+
+            rt_shutdown()
+            assert rt_init(f_addr, 0u64) == 0i32
+            defer rt_shutdown()
+            assert rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN) == 0u32
+
+            let bh: u64 = bridge_handle()
+            let b0: HostBridge = std.hot.box_take<HostBridge>(bh)
+            b0.sim.textures.clear()
+            b0.sim.custom_tex_ids.clear()
+            b0.sim.mesh_textures.clear()
+            b0.sim.next_tex_id = 1u32
+            // Unrelated legacy texture (not in custom_tex_ids) must be preserved across shutdown.
+            b0.sim.textures.push(marrow.SimTexture {
+                id: 9001u32,
+                width: 1u32,
+                height: 1u32,
+                format: marrow.TEX_FMT_RGBA8,
+                flags: 0u32,
+                pixels: Vec.filled<u8>(4u64, 0xCCu8),
+                uploads: 1u32,
+            })
+            let i: u32 = 1u32
+            while i <= marrow.GPU_TEX_MAX_LIVE {
+                b0.sim.custom_tex_ids.insert(i)
+                b0.sim.textures.push(marrow.SimTexture {
+                    id: i,
+                    width: 1u32,
+                    height: 1u32,
+                    format: marrow.TEX_FMT_RGBA8,
+                    flags: 0u32,
+                    pixels: Vec.filled<u8>(4u64, (i & 0xFFu32).to_u8()),
+                    uploads: 1u32,
+                })
+                i += 1u32
+            }
+            b0.sim.next_tex_id = marrow.GPU_TEX_MAX_LIVE + 1u32
+            b0.sim.mesh_textures.push(marrow.MeshTexBind { mesh_id: 1u32, tex_id: 1u32 })
+            std.hot.box_put<HostBridge>(bh, move b0)
+
+            let px: [u8; 4] = [10u8, 20u8, 30u8, 255u8]
+            let req: Vec<u8> = marrow.encode_tex_upload_rgba8_req(1u32, 1u32, px, 0u32)
+            assert svc_dispatch_gpu(bh, marrow.OP_GPU_TEX_UPLOAD_RGBA8, req.view_of(), out_addr, 4u32) == 4i32
+            assert raw_read_u32(out_addr) == 0u32
+
+            rt_shutdown()
+            let b_after: HostBridge = std.hot.box_take<HostBridge>(bh)
+            assert b_after.sim.custom_tex_ids.len() == 0u64
+            assert b_after.sim.mesh_textures.len() == 0u64
+            assert b_after.sim.textures.len() == 1u64 && b_after.sim.textures[0u64].id == 9001u32
+            std.hot.box_put<HostBridge>(bh, move b_after)
+
+            // Re-init in the same process succeeds on the first custom texture upload.
+            assert rt_init(f_addr, 0u64) == 0i32
+            assert svc_dispatch_gpu(bh, marrow.OP_GPU_TEX_UPLOAD_RGBA8, req.view_of(), out_addr, 4u32) == 4i32
+            assert raw_read_u32(out_addr) != 0u32
+
+            rt_shutdown()
+            let b_clean: HostBridge = std.hot.box_take<HostBridge>(bh)
+            b_clean.sim.textures.clear()
+            std.hot.box_put<HostBridge>(bh, move b_clean)
+            assert gl_api.mock_gl_is_balanced(mock)
+            assert gl_api.mock_gl_is_clean(mock)
+        }
+    }
+}
+
+test "v99_rt_clipboard_chat_flush_key_edges_and_shutdown" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemRandom } {
+        provide { LiveGlDispatch } {
+            let cc: u64 = test_glue_alloc_dual_ring(2048u64)
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(cc)
+            defer RtC.mrt_free(f_addr)
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_1_2, wire.HOST_FLAG_HEADLESS)
+            raw_write_u64(f_addr + wire.HF_CLIENT_CMD_RING_ADDR, cc)
+
+            rt_shutdown()
+            assert rt_init(f_addr, 0u64) == 0i32
+            defer rt_shutdown()
+
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let mh: u64 = RtC.mrt_slot_get(SLOT_MODS)
+            let bh: u64 = bridge_handle()
+
+            let b0: HostBridge = std.hot.box_take<HostBridge>(bh)
+            b0.ring_routes.is_dual = true
+            b0.ring_routes.client_cmd = cc
+            b0.is_server_hook = false
+            b0.cmd_ring_addr = cc
+            b0.pending_clipboard = .Some("copied-text")
+            b0.pending_chats.push("hello-chat")
+            bitmap_set(mut b0.keys_down, 65u32, true)
+            bitmap_set(mut b0.keys_tapped, 65u32, true)
+            std.hot.box_put<HostBridge>(bh, move b0)
+
+            let c0: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            let m0: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            let _of: u32 = flush_bridge_outputs(mut c0, mut m0, f_addr)
+            std.hot.box_put<BuiltinMods>(mh, move m0)
+            std.hot.box_put<RuntimeCore>(ch, move c0)
+
+            let out: [u8; 64] = [0u8; 64]
+            match dual_ring_cmd_pop(cc, mut out) {
+                .Some((op, _fl, len)) => {
+                    assert op == wire.CMD_CLIPBOARD
+                    assert len == 15u32 && out[0u64] == 1u8
+                    assert bytes_to_str(out[4u64..15u64]) == "copied-text"
+                },
+                .None => assert false,
+            }
+            match dual_ring_cmd_pop(cc, mut out) {
+                .Some((op, _fl, len)) => {
+                    assert op == wire.CMD_CHAT
+                    assert bytes_to_str(out[0u64..len.to_u64()]) == "hello-chat"
+                },
+                .None => assert false,
+            }
+
+            assert rt_dispatch(f_addr, wire.HOOK_FRAME_END) == 0u32
+            let b1: HostBridge = std.hot.box_take<HostBridge>(bh)
+            assert b1.pending_clipboard is .None && b1.pending_chats.len() == 0u64
+            assert bitmap_get(b1.prev_keys_down, 65u32)
+            assert !bitmap_get(b1.keys_tapped, 65u32)
+            b1.pending_ui_focus_id = 42u64
+            b1.pending_clipboard = .Some("stale")
+            b1.pending_chats.push("stale-chat")
+            std.hot.box_put<HostBridge>(bh, move b1)
+
+            rt_shutdown()
+            let b2: HostBridge = std.hot.box_take<HostBridge>(bh)
+            assert b2.pending_ui_focus_id == 0u64
+            assert b2.pending_clipboard is .None
+            assert b2.pending_chats.len() == 0u64
+            assert !bitmap_get(b2.prev_keys_down, 65u32)
+            std.hot.box_put<HostBridge>(bh, move b2)
+        }
+    }
+}
+
+test "v99_rt_live_gl_dispatch_mask_and_active_texture_noop" {
+    provide { sys.SysC, RtC } {
+        provide { LiveGlDispatch } {
+            let was_ready: bool = gl_api.GlDispatch.ready()
+            gl_api.GlDispatch.set_color_mask(false, true, false, true)
+            gl_api.GlDispatch.set_color_mask(true, true, true, true)
+            gl_api.GlDispatch.reset_draw_buffer_blend_and_mask(0u32)
+            gl_api.GlDispatch.reset_draw_buffer_blend_and_mask(8u32)
+            gl_api.GlDispatch.active_texture(0u32)
+            gl_api.GlDispatch.active_texture(4u32)
+            assert gl_api.GlDispatch.ready() == was_ready
         }
     }
 }

@@ -3354,3 +3354,168 @@ test "v85_rt_gl_aux_drain_bridge_3d_texture_order_and_deferral" {
     assert gl_api.mock_gl_is_balanced(mock)
     assert gl_api.mock_gl_is_clean(mock)
 }
+
+priv fn ivt_register_live_custom_tex(mut b: HostBridge, tex_id: u32, px: [u8], flags: u32) {
+    b.sim.custom_tex_ids.insert(tex_id)
+    b.sim.textures.push(marrow.SimTexture {
+        id: tex_id,
+        width: 8u32,
+        height: 1u32,
+        format: marrow.TEX_FMT_RGBA8,
+        flags: flags,
+        pixels: ivt_vec_from_slice(px),
+        uploads: 1u32,
+    })
+}
+
+test "v99_rt_gl_aux_drain_requeue_failed_tex_and_preserve_replaced_mesh_tex" {
+    let pal_a: [u8; 32] = ivt_make_palette_8x1(21u8)
+    let pal_b: [u8; 32] = ivt_make_palette_8x1(99u8)
+    let pal_c: [u8; 32] = ivt_make_palette_8x1(177u8)
+    let verts_a: [u8; 96] = ivt_make_tri_verts()
+    let verts_b: [u8; 96] = ivt_make_tri_verts()
+
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+
+    let bh: u64 = std.hot.box_new_shared<HostBridge>(HostBridge.new())
+    defer {
+        let _drop_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+    }
+
+    provide { RtC } {
+        rt_gl_aux_reset_offline()
+        provide { gl_api.MockGlDispatch(mock) } {
+            // Warm up Batch3D so the injected GL allocation failure hits T1 create_tex2d directly.
+            assert rt_gl_aux_batch3d_texture_upload_rgba8(100u32, 8u32, 1u32, pal_a, 0u32)
+            assert rt_gl_aux_batch3d_texture_delete(100u32)
+
+            let b0: HostBridge = std.hot.box_take<HostBridge>(bh)
+            ivt_register_live_custom_tex(mut b0, 1u32, pal_a, marrow.TEX_FLAG_REPEAT)
+            ivt_register_live_custom_tex(mut b0, 2u32, pal_b, marrow.TEX_FLAG_LINEAR)
+            let m1: u32 = rt_mesh_upload_v32(mut b0, 0x9901u64, ivt_vec_from_slice(verts_a), ivt_tri_indices_u32(), 0u32)
+            let m2: u32 = rt_mesh_upload_v32(mut b0, 0x9902u64, ivt_vec_from_slice(verts_b), ivt_tri_indices_u32(), 0u32)
+            assert m1 != 0u32 && m2 != 0u32 && m1 != m2
+            b0.pending_tex_uploads.push(marrow.TexUploadRgba8 {
+                tex_id: 1u32,
+                width: 8u32,
+                height: 1u32,
+                flags: marrow.TEX_FLAG_REPEAT,
+                rgba: ivt_vec_from_slice(pal_a),
+            })
+            b0.pending_tex_uploads.push(marrow.TexUploadRgba8 {
+                tex_id: 2u32,
+                width: 8u32,
+                height: 1u32,
+                flags: marrow.TEX_FLAG_LINEAR,
+                rgba: ivt_vec_from_slice(pal_b),
+            })
+            svc_gpu_set_sim_mesh_tex(mut b0.sim, m1, 1u32)
+            svc_gpu_set_sim_mesh_tex(mut b0.sim, m2, 2u32)
+            b0.pending_mesh_tex_binds.push(marrow.MeshTexBind { mesh_id: m1, tex_id: 1u32 })
+            b0.pending_mesh_tex_binds.push(marrow.MeshTexBind { mesh_id: m2, tex_id: 2u32 })
+            std.hot.box_put<HostBridge>(bh, move b0)
+
+            // 1. T1 allocation fails transiently; T2, M1, M2, and bind(M2, T2) succeed.
+            gl_api.mock_gl_fail_next_alloc(mock)
+            rt_gl_aux_drain_bridge_3d(bh, true)
+
+            let b1: HostBridge = std.hot.box_take<HostBridge>(bh)
+            assert b1.pending_tex_uploads.len() == 1u64 && b1.pending_tex_uploads[0u64].tex_id == 1u32
+            assert b1.pending_mesh_tex_binds.len() == 1u64
+            assert b1.pending_mesh_tex_binds[0u64] == marrow.MeshTexBind { mesh_id: m1, tex_id: 1u32 }
+            assert b1.pending_mesh_uploads.len() == 0u64
+            std.hot.box_put<HostBridge>(bh, move b1)
+
+            let ah: u64 = rt_gl_aux_handle()
+            let a1: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+            assert a1.batch3d_tex_map.lookup(1u32) is .None
+            let b3d_t2: u32 = match a1.batch3d_tex_map.lookup(2u32) { .Some(id) => id, .None => 0u32 }
+            let b3d_m1: u32 = match a1.batch3d_mesh_map.lookup(m1) { .Some(id) => id, .None => 0u32 }
+            let b3d_m2: u32 = match a1.batch3d_mesh_map.lookup(m2) { .Some(id) => id, .None => 0u32 }
+            assert b3d_t2 != 0u32 && b3d_m1 != 0u32 && b3d_m2 != 0u32
+            assert gpu.Batch3D.mesh_texture(a1.batch3d, b3d_m1) == 0u32
+            assert gpu.Batch3D.mesh_texture(a1.batch3d, b3d_m2) == b3d_t2
+            std.hot.box_put<RtGlAux>(ah, move a1)
+
+            // 2. Next drain retries only T1 and bind(M1, T1) without replaying T2 or mesh uploads.
+            let up_before: u64 = ivt_count_gl_tag(mock, .UploadTex2d)
+            let buf_before: u64 = ivt_count_gl_tag(mock, .CreateBuffer)
+            rt_gl_aux_drain_bridge_3d(bh, true)
+            assert ivt_count_gl_tag(mock, .UploadTex2d) == up_before + 1u64
+            assert ivt_count_gl_tag(mock, .CreateBuffer) == buf_before
+
+            let b2: HostBridge = std.hot.box_take<HostBridge>(bh)
+            assert b2.pending_tex_uploads.len() == 0u64
+            assert b2.pending_mesh_tex_binds.len() == 0u64
+            std.hot.box_put<HostBridge>(bh, move b2)
+
+            let a2: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+            let b3d_t1: u32 = match a2.batch3d_tex_map.lookup(1u32) { .Some(id) => id, .None => 0u32 }
+            assert b3d_t1 != 0u32
+            assert gpu.Batch3D.mesh_texture(a2.batch3d, b3d_m1) == b3d_t1
+            assert gpu.Batch3D.mesh_texture(a2.batch3d, b3d_m2) == b3d_t2
+            std.hot.box_put<RtGlAux>(ah, move a2)
+
+            // 3. Failed upload for a dead (not in custom_tex_ids) handle is not requeued.
+            let b_dead: HostBridge = std.hot.box_take<HostBridge>(bh)
+            b_dead.pending_tex_uploads.push(marrow.TexUploadRgba8 {
+                tex_id: 77u32,
+                width: 8u32,
+                height: 1u32,
+                flags: 0u32,
+                rgba: ivt_vec_from_slice(pal_c),
+            })
+            b_dead.pending_mesh_tex_binds.push(marrow.MeshTexBind { mesh_id: m1, tex_id: 77u32 })
+            std.hot.box_put<HostBridge>(bh, move b_dead)
+            gl_api.mock_gl_fail_next_alloc(mock)
+            rt_gl_aux_drain_bridge_3d(bh, true)
+            let b_dead2: HostBridge = std.hot.box_take<HostBridge>(bh)
+            assert b_dead2.pending_tex_uploads.len() == 0u64
+            assert b_dead2.pending_mesh_tex_binds.len() == 0u64
+            std.hot.box_put<HostBridge>(bh, move b_dead2)
+
+            // 4. Replacing M1 geometry under the same asset_hash retains its sim.mesh_textures binding (T1).
+            let b_rep: HostBridge = std.hot.box_take<HostBridge>(bh)
+            let m1_rep: u32 = rt_mesh_upload_v32(mut b_rep, 0x9901u64, ivt_vec_from_slice(verts_b), ivt_tri_indices_u32(), 0u32)
+            assert m1_rep == m1
+            std.hot.box_put<HostBridge>(bh, move b_rep)
+            rt_gl_aux_drain_bridge_3d(bh, true)
+
+            let a3: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+            let b3d_m1_new: u32 = match a3.batch3d_mesh_map.lookup(m1) { .Some(id) => id, .None => 0u32 }
+            assert b3d_m1_new != 0u32
+            assert gpu.Batch3D.mesh_texture(a3.batch3d, b3d_m1_new) == b3d_t1
+            std.hot.box_put<RtGlAux>(ah, move a3)
+
+            // 5. Replacing M1 with a newer bind (T2) selects T2.
+            let b_rb: HostBridge = std.hot.box_take<HostBridge>(bh)
+            assert rt_mesh_upload_v32(mut b_rb, 0x9901u64, ivt_vec_from_slice(verts_a), ivt_tri_indices_u32(), 0u32) == m1
+            svc_gpu_set_sim_mesh_tex(mut b_rb.sim, m1, 2u32)
+            b_rb.pending_mesh_tex_binds.push(marrow.MeshTexBind { mesh_id: m1, tex_id: 2u32 })
+            std.hot.box_put<HostBridge>(bh, move b_rb)
+            rt_gl_aux_drain_bridge_3d(bh, true)
+
+            let a4: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+            let b3d_m1_rb: u32 = match a4.batch3d_mesh_map.lookup(m1) { .Some(id) => id, .None => 0u32 }
+            assert gpu.Batch3D.mesh_texture(a4.batch3d, b3d_m1_rb) == b3d_t2
+            std.hot.box_put<RtGlAux>(ah, move a4)
+
+            // 6. Replacing M1 with a newer detach (0) clears the binding even if sim still listed T2.
+            let b_rd: HostBridge = std.hot.box_take<HostBridge>(bh)
+            assert rt_mesh_upload_v32(mut b_rd, 0x9901u64, ivt_vec_from_slice(verts_b), ivt_tri_indices_u32(), 0u32) == m1
+            b_rd.pending_mesh_tex_binds.push(marrow.MeshTexBind { mesh_id: m1, tex_id: 0u32 })
+            std.hot.box_put<HostBridge>(bh, move b_rd)
+            rt_gl_aux_drain_bridge_3d(bh, true)
+
+            let a5: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+            let b3d_m1_rd: u32 = match a5.batch3d_mesh_map.lookup(m1) { .Some(id) => id, .None => 0u32 }
+            assert gpu.Batch3D.mesh_texture(a5.batch3d, b3d_m1_rd) == 0u32
+            std.hot.box_put<RtGlAux>(ah, move a5)
+
+            rt_gl_aux_destroy_gpu()
+        }
+    }
+    assert gl_api.mock_gl_is_balanced(mock)
+    assert gl_api.mock_gl_is_clean(mock)
+}
