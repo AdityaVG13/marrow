@@ -264,6 +264,14 @@ pub struct PendingChunkForce {
     pub force: bool
 }
 
+/// Staged item component intern request emitted via `wire.CMD_COMPONENT_INTERN` (`34`).
+pub struct PendingComponentIntern {
+    /// Mod-assigned component intern handle (`!= 0` and `!= 0xFFFF_FFFF`).
+    pub meta_id: u32
+    /// Raw opaque canonical `MCP1` component patch bytes.
+    pub payload: Vec<u8>
+}
+
 /// Lightweight per-dispatch bridge shared by `RuntimeHost`, `RuntimeGpu`, `RuntimeWorld`, and `RuntimeData`.
 ///
 /// Kept compact so `std.hot.box_take` / `box_put` inside SDK layer methods stay fast
@@ -448,6 +456,11 @@ pub struct HostBridge {
     pub pending_clipboard: Option<str>
     /// Queued UTF-8 chat messages staged by `Core.send_chat` (bounded by `marrow.CHAT_MAX_PENDING`, awaiting `wire.CMD_CHAT` flush).
     pub pending_chats: Vec<str>
+    /// Queued component intern requests staged by `WorldWrite.component_intern` (bounded by
+    /// `marrow.COMPONENT_INTERN_MAX_PENDING` and `marrow.COMPONENT_INTERN_MAX_PENDING_BYTES`).
+    pub pending_component_interns: Vec<PendingComponentIntern>
+    /// Total raw payload bytes currently held in `pending_component_interns`.
+    pub pending_component_intern_bytes: u64
     /// Optional lookup map from packed resource key bits or canonical `xxh64("ns:path", 0)` hash to UTF-8 `"ns:path"` name.
     pub item_id_names: Map<u64, str>
     /// Frame interpolation fraction within the active tick (`0.0..1.0`).
@@ -913,6 +926,8 @@ pub fn HostBridge.new() -> HostBridge {
         pending_ui_focus_id: 0u64,
         pending_clipboard: .None,
         pending_chats: Vec.new<str>(),
+        pending_component_interns: Vec.new<PendingComponentIntern>(),
+        pending_component_intern_bytes: 0u64,
         item_id_names: Map.new<u64, str>(),
         partial_tick: 0.0f32,
         current_event: marrow.event_context_empty(),
@@ -991,6 +1006,180 @@ pub fn rt_pending_chats_clear(mut b: HostBridge) {
     b.pending_chats.clear()
 }
 
+/// Clears all queued component intern requests staged on `b` and resets the tracked byte total.
+pub fn rt_pending_component_interns_clear(mut b: HostBridge) {
+    b.pending_component_interns.clear()
+    b.pending_component_intern_bytes = 0u64
+}
+
+/// Returns `true` when `b` has a server-capable command ring bound (either `server_cmd` in dual
+/// mode or the legacy unified command ring).
+@budget(max_heap_allocs: 0)
+pub fn rt_bridge_has_server_cmd_ring(b: HostBridge) -> bool {
+    if b.ring_routes.is_dual {
+        b.ring_routes.server_cmd != 0u64
+    } else {
+        b.ring_routes.legacy_cmd != 0u64 || b.cmd_ring_addr != 0u64
+    }
+}
+
+/// Encodes and pushes one `wire.CMD_COMPONENT_INTERN` (`34`) command via `rt_bridge_cmd_push`
+/// using the 16-byte LE header `meta_id: u32`, `codec_flags: u32 = 0`, `blob_hash: u64 = xxh64(payload, 0)`
+/// followed by raw `payload` bytes. Stack-buffered for `payload.len() <= 256`.
+pub fn rt_push_component_intern(b: HostBridge, meta_id: u32, payload: [u8]) -> bool needs { sys.SysC } {
+    let n: u64 = payload.len()
+    if !marrow.component_intern_args_valid(meta_id, n) {
+        return false
+    }
+    let blob_hash: u64 = std.hash.xxh64(payload, 0u64)
+    if n <= 256u64 {
+        let buf: [u8; 272] = [0u8; 272]
+        wire.put_u32_le(mut buf, 0u64, meta_id)
+        wire.put_u32_le(mut buf, 4u64, 0u32)
+        wire.put_u64_le(mut buf, 8u64, blob_hash)
+        let i: u64 = 0u64
+        while i < n {
+            buf[16u64 + i] = payload[i]
+            i += 1u64
+        }
+        return rt_bridge_cmd_push(b, wire.CMD_COMPONENT_INTERN, 0u16, buf[0u64..(16u64 + n)])
+    }
+    let hdr: [u8; 16] = [0u8; 16]
+    wire.put_u32_le(mut hdr, 0u64, meta_id)
+    wire.put_u32_le(mut hdr, 4u64, 0u32)
+    wire.put_u64_le(mut hdr, 8u64, blob_hash)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64 + n)
+    buf.push_bytes(hdr)
+    buf.push_bytes(payload)
+    rt_bridge_cmd_push(b, wire.CMD_COMPONENT_INTERN, 0u16, buf.view_of())
+}
+
+/// Appends one validated component intern request to `b.pending_component_interns` if the bounded
+/// queue (`marrow.COMPONENT_INTERN_MAX_PENDING` entries and `marrow.COMPONENT_INTERN_MAX_PENDING_BYTES`
+/// total payload bytes) has room. Allocates nothing when rejected.
+pub fn rt_stage_pending_component_intern(mut b: HostBridge, meta_id: u32, payload: [u8]) -> bool {
+    let n: u64 = payload.len()
+    if !marrow.component_intern_args_valid(meta_id, n) {
+        return false
+    }
+    if b.pending_component_interns.len() >= marrow.COMPONENT_INTERN_MAX_PENDING {
+        return false
+    }
+    if b.pending_component_intern_bytes > marrow.COMPONENT_INTERN_MAX_PENDING_BYTES
+        || n > marrow.COMPONENT_INTERN_MAX_PENDING_BYTES - b.pending_component_intern_bytes
+    {
+        return false
+    }
+    let copy: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        copy.push(payload[i])
+        i += 1u64
+    }
+    b.pending_component_interns.push(PendingComponentIntern { meta_id, payload: move copy })
+    b.pending_component_intern_bytes += n
+    true
+}
+
+/// Drains `b.pending_component_interns` in FIFO order and emits each entry as a
+/// `wire.CMD_COMPONENT_INTERN` (`34`) command via `rt_bridge_cmd_push`, returning the count pushed.
+/// Retains any unsent suffix when a dual-domain server ring is not yet bound or the ring is full.
+pub fn rt_flush_pending_component_interns(mut b: HostBridge) -> u64 needs { sys.SysC } {
+    if b.pending_component_interns.len() == 0u64 {
+        b.pending_component_intern_bytes = 0u64
+        return 0u64
+    }
+    if b.ring_routes.is_dual && b.ring_routes.server_cmd == 0u64 {
+        return 0u64
+    }
+    let entries: Vec<PendingComponentIntern> = std.mem.replace<Vec<PendingComponentIntern>>(
+        mut b.pending_component_interns,
+        Vec.new<PendingComponentIntern>(),
+    )
+    b.pending_component_intern_bytes = 0u64
+    if !rt_bridge_has_cmd_ring(b) {
+        return 0u64
+    }
+    let pushed: u64 = 0u64
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if !rt_push_component_intern(b, entries[i].meta_id, entries[i].payload.view_of()) {
+            break
+        }
+        pushed += 1u64
+        i += 1u64
+    }
+    if pushed < entries.len() {
+        let keep_n: u64 = entries.len() - pushed
+        let rest: Vec<PendingComponentIntern> = Vec.with_capacity<PendingComponentIntern>(keep_n)
+        let kept_bytes: u64 = 0u64
+        let ri: u64 = pushed
+        while ri < entries.len() {
+            let item: PendingComponentIntern = std.mem.replace<PendingComponentIntern>(
+                mut entries[ri],
+                PendingComponentIntern { meta_id: 0u32, payload: Vec.new<u8>() },
+            )
+            kept_bytes += item.payload.len()
+            rest.push(move item)
+            ri += 1u64
+        }
+        b.pending_component_interns = move rest
+        b.pending_component_intern_bytes = kept_bytes
+    }
+    pushed
+}
+
+/// Drains `b.pending_chunk_forces` in FIFO order and emits each entry as a `wire.CMD_CHUNK_FORCE`
+/// (`37`) command encoded via `wire.encode_cmd_chunk_force`, returning the count pushed.
+/// Retains any unsent suffix when a dual-domain server ring is not yet bound or the ring is full.
+pub fn rt_flush_pending_chunk_forces(mut b: HostBridge) -> u64 needs { sys.SysC } {
+    if b.pending_chunk_forces.len() == 0u64 {
+        return 0u64
+    }
+    if b.ring_routes.is_dual && b.ring_routes.server_cmd == 0u64 {
+        return 0u64
+    }
+    let entries: Vec<PendingChunkForce> = std.mem.replace<Vec<PendingChunkForce>>(
+        mut b.pending_chunk_forces,
+        Vec.new<PendingChunkForce>(),
+    )
+    if !rt_bridge_has_cmd_ring(b) {
+        return 0u64
+    }
+    let pushed: u64 = 0u64
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let e: PendingChunkForce = entries[i]
+        let buf: [u8; 16] = [0u8; 16]
+        let written: u64 = wire.encode_cmd_chunk_force(
+            wire.ChunkForceCmd {
+                dim: e.dim,
+                cx: e.cx,
+                cz: e.cz,
+                force: if e.force { 1u8 } else { 0u8 },
+            },
+            mut buf,
+        )
+        if written != wire.CMD_CHUNK_FORCE_BYTES
+            || !rt_bridge_cmd_push(b, wire.CMD_CHUNK_FORCE, 0u16, buf)
+        {
+            break
+        }
+        pushed += 1u64
+        i += 1u64
+    }
+    if pushed < entries.len() {
+        let rest: Vec<PendingChunkForce> = Vec.with_capacity<PendingChunkForce>(entries.len() - pushed)
+        let ri: u64 = pushed
+        while ri < entries.len() {
+            rest.push(entries[ri])
+            ri += 1u64
+        }
+        b.pending_chunk_forces = move rest
+    }
+    pushed
+}
+
 /// Snapshots `b.keys_down` into `b.prev_keys_down` and clears `b.keys_tapped`
 /// after a frame finishes so `Input.key_just_pressed` and `Input.key_just_released`
 /// reflect single-frame edges without allocating.
@@ -1006,17 +1195,24 @@ pub fn rt_advance_bridge_key_edges(mut b: HostBridge) {
 
 /// Drains `b.pending_clipboard` and emits a `wire.CMD_CLIPBOARD` (`op = CLIPBOARD_CMD_OP_WRITE`)
 /// command via `rt_bridge_cmd_push` when a command ring is attached.
+/// Retains the queued write and returns `false` if the dual-domain client ring is unbound or full.
 /// Returns `true` when nothing was queued, no ring is bound, or the push succeeded.
 pub fn rt_flush_pending_clipboard(mut b: HostBridge) -> bool needs { sys.SysC } {
+    if b.pending_clipboard.is_none() {
+        return true
+    }
+    if b.ring_routes.is_dual && b.ring_routes.client_cmd == 0u64 {
+        return false
+    }
     let .Some(text) = std.mem.take<Option<str>>(mut b.pending_clipboard) else {
         return true
     }
     if !rt_bridge_has_cmd_ring(b) {
         return true
     }
-    let raw: [u8] = text
-    let n: u64 = raw.len()
-    if n <= 256u64 {
+    let ok: bool = if text.len() <= 256u64 {
+        let raw: [u8] = text
+        let n: u64 = raw.len()
         let buf: [u8; 260] = [0u8; 260]
         buf[0u64] = CLIPBOARD_CMD_OP_WRITE
         let i: u64 = 0u64
@@ -1024,21 +1220,32 @@ pub fn rt_flush_pending_clipboard(mut b: HostBridge) -> bool needs { sys.SysC } 
             buf[4u64 + i] = raw[i]
             i += 1u64
         }
-        return rt_bridge_cmd_push(b, wire.CMD_CLIPBOARD, 0u16, buf[0u64..(4u64 + n)])
+        rt_bridge_cmd_push(b, wire.CMD_CLIPBOARD, 0u16, buf[0u64..(4u64 + n)])
+    } else {
+        let raw: [u8] = text
+        let n: u64 = raw.len()
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64 + n)
+        buf.push_byte(CLIPBOARD_CMD_OP_WRITE)
+        buf.push_byte(0u8)
+        buf.push_byte(0u8)
+        buf.push_byte(0u8)
+        buf.push_bytes(raw)
+        rt_bridge_cmd_push(b, wire.CMD_CLIPBOARD, 0u16, buf.view_of())
     }
-    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64 + n)
-    buf.push_byte(CLIPBOARD_CMD_OP_WRITE)
-    buf.push_byte(0u8)
-    buf.push_byte(0u8)
-    buf.push_byte(0u8)
-    buf.push_bytes(raw)
-    rt_bridge_cmd_push(b, wire.CMD_CLIPBOARD, 0u16, buf.view_of())
+    if !ok {
+        b.pending_clipboard = .Some(move text)
+    }
+    ok
 }
 
-/// Drains `b.pending_chats` and emits each message as a `wire.CMD_CHAT` command via
+/// Drains `b.pending_chats` in FIFO order and emits each message as a `wire.CMD_CHAT` command via
 /// `rt_bridge_cmd_push` when a command ring is attached, returning the count pushed.
+/// Retains any unsent suffix when a dual-domain client ring is unbound or the ring is full.
 pub fn rt_flush_pending_chats(mut b: HostBridge) -> u64 needs { sys.SysC } {
     if b.pending_chats.len() == 0u64 {
+        return 0u64
+    }
+    if b.ring_routes.is_dual && b.ring_routes.client_cmd == 0u64 {
         return 0u64
     }
     let msgs: Vec<str> = std.mem.replace<Vec<str>>(mut b.pending_chats, Vec.new<str>())
@@ -1049,10 +1256,21 @@ pub fn rt_flush_pending_chats(mut b: HostBridge) -> u64 needs { sys.SysC } {
     let i: u64 = 0u64
     while i < msgs.len() {
         let raw: [u8] = msgs[i]
-        if rt_bridge_cmd_push(b, wire.CMD_CHAT, 0u16, raw) {
-            pushed += 1u64
+        if !rt_bridge_cmd_push(b, wire.CMD_CHAT, 0u16, raw) {
+            break
         }
+        pushed += 1u64
         i += 1u64
+    }
+    if pushed < msgs.len() {
+        let rest: Vec<str> = Vec.with_capacity<str>(msgs.len() - pushed)
+        let ri: u64 = pushed
+        while ri < msgs.len() {
+            let msg: str = std.mem.replace<str>(mut msgs[ri], "")
+            rest.push(move msg)
+            ri += 1u64
+        }
+        b.pending_chats = move rest
     }
     pushed
 }

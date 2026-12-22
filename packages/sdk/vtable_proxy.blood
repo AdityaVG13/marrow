@@ -131,6 +131,8 @@ pub const OP_CORE_COMBAT_INFO: u32 = 0x0012u32
 pub const OP_CORE_SET_CLIPBOARD: u32 = 0x0013u32
 /// Opcode for `Core.send_chat`.
 pub const OP_CORE_SEND_CHAT: u32 = 0x0014u32
+/// Opcode for `Core.suppress_vanilla_drops`.
+pub const OP_CORE_SUPPRESS_VANILLA_DROPS: u32 = 0x0015u32
 
 // --- Service 1: Input (abi_vtable.SVC_INPUT) ---
 
@@ -359,7 +361,9 @@ pub const OP_WW_PORT_SYNC_STATE: u32 = 0x0812u32
 pub const OP_WW_CLOSE_SCREEN: u32 = 0x0813u32
 /// Opcode for `WorldWrite.chunk_force`.
 pub const OP_WW_CHUNK_FORCE: u32 = 0x0814u32
-/// Opcode for `WorldWrite.set_damage_out` (slot `0x0815` remains unassigned).
+/// Opcode for `WorldWrite.component_intern`.
+pub const OP_WW_COMPONENT_INTERN: u32 = 0x0815u32
+/// Opcode for `WorldWrite.set_damage_out`.
 pub const OP_WW_SET_DAMAGE_OUT: u32 = 0x0816u32
 
 // --- Service 9: Save (abi_vtable.SVC_SAVE) ---
@@ -399,10 +403,9 @@ pub fn op_local_index(op: u32) -> u32 {
 }
 
 /// Returns the number of contiguous `1..=count` opcodes for `svc_id` (`0..10`), or `0` if unknown.
-/// Sparse additive opcodes (such as `OP_WW_SET_DAMAGE_OUT` = `0x0816`) are validated by `op_is_valid`.
 pub fn op_count_for_service(svc_id: u32) -> u32 {
     match svc_id {
-        0u32 => 20u32,
+        0u32 => 21u32,
         1u32 => 8u32,
         2u32 => 3u32,
         3u32 => 4u32,
@@ -410,21 +413,18 @@ pub fn op_count_for_service(svc_id: u32) -> u32 {
         5u32 => 33u32,
         6u32 => 16u32,
         7u32 => 14u32,
-        8u32 => 20u32,
+        8u32 => 22u32,
         9u32 => 5u32,
         10u32 => 5u32,
         _ => 0u32,
     }
 }
 
-/// Returns `true` when `op` targets `svc_id` and is a recognized dense or sparse opcode.
+/// Returns `true` when `op` targets `svc_id` and is a recognized opcode.
 pub fn op_is_valid(svc_id: u32, op: u32) -> bool {
     let count: u32 = op_count_for_service(svc_id)
     if count == 0u32 {
         return false
-    }
-    if svc_id == abi_vtable.SVC_WORLD_WRITE && op == OP_WW_SET_DAMAGE_OUT {
-        return true
     }
     let hi: u32 = op >> 8u32
     let lo: u32 = op & 0xFFu32
@@ -473,6 +473,8 @@ pub const FILL_BOX_REQ_WIRE_BYTES: u64 = 32u64
 pub const CHUNK_POS_REQ_WIRE_BYTES: u64 = 12u64
 /// Encoded byte length of a `WorldWrite.chunk_force` request (`16` bytes: `dim: i32`, `cx: i32`, `cz: i32`, `force: u8`, 3 zero pad bytes).
 pub const CHUNK_FORCE_REQ_WIRE_BYTES: u64 = 16u64
+/// Encoded header byte length of a `WorldWrite.component_intern` request (`8` bytes: `meta_id: u32`, `payload_len: u32`).
+pub const COMPONENT_INTERN_REQ_HDR_WIRE_BYTES: u64 = 8u64
 /// Encoded byte length of a `raycast` request (`56` bytes).
 pub const RAYCAST_REQ_WIRE_BYTES: u64 = 56u64
 /// Encoded byte length of a `storage_transfer` request (`36` bytes).
@@ -1435,6 +1437,49 @@ pub fn decode_chunk_force_req(src: [u8]) -> Option<(i32, i32, i32, bool)> {
         wire.get_i32_le(src, 8u64),
         byte_bool(src[12u64]),
     ))
+}
+
+/// Returns `true` when `(meta_id, payload_len)` satisfies `WorldWrite.component_intern` bounds
+/// (`meta_id != 0`, `meta_id != 0xFFFF_FFFF`, `1 <= payload_len <= CMD_COMPONENT_INTERN_MAX_BYTES`).
+@budget(max_heap_allocs: 0)
+pub fn component_intern_args_valid(meta_id: u32, payload_len: u64) -> bool {
+    meta_id != 0u32
+        && meta_id != 0xFFFF_FFFFu32
+        && payload_len > 0u64
+        && payload_len <= CMD_COMPONENT_INTERN_MAX_BYTES
+}
+
+/// Encodes a `WorldWrite.component_intern` request (`8`-byte LE header `meta_id: u32`,
+/// `payload_len: u32` followed by raw `payload` bytes).
+/// Returns an empty vector when `payload.len() > CMD_COMPONENT_INTERN_MAX_BYTES`.
+pub fn encode_component_intern_req(meta_id: u32, payload: [u8]) -> Vec<u8> {
+    let n: u64 = payload.len()
+    if n > CMD_COMPONENT_INTERN_MAX_BYTES {
+        return Vec.new<u8>()
+    }
+    let w: prim.ByteWriter = prim.ByteWriter.with_capacity(COMPONENT_INTERN_REQ_HDR_WIRE_BYTES + n)
+    w.push_u32_le(meta_id)
+    w.push_u32_le(n.to_u32())
+    w.push_bytes(payload)
+    w.into_vec()
+}
+
+/// Validates framing and decodes the `8`-byte header of a `WorldWrite.component_intern`
+/// request as `(meta_id, payload_len)` without allocating.
+@budget(max_heap_allocs: 0)
+pub fn decode_component_intern_hdr(src: [u8]) -> Option<(u32, u64)> {
+    if src.len() < COMPONENT_INTERN_REQ_HDR_WIRE_BYTES {
+        return .None
+    }
+    let meta_id: u32 = wire.get_u32_le(src, 0u64)
+    let plen: u64 = wire.get_u32_le(src, 4u64).to_u64()
+    if plen > src.len() - COMPONENT_INTERN_REQ_HDR_WIRE_BYTES {
+        return .None
+    }
+    if COMPONENT_INTERN_REQ_HDR_WIRE_BYTES + plen != src.len() {
+        return .None
+    }
+    .Some((meta_id, plen))
 }
 
 /// Encodes a `WorldRead.raycast` request into `out` (`56` bytes).
@@ -2681,6 +2726,11 @@ pub layer SimHostV2(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             }
             st.pending_chats.push(text.clone())
             true
+        })
+    }
+    fn suppress_vanilla_drops() {
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            st.vanilla_drops_suppressed = true
         })
     }
 
@@ -4005,6 +4055,25 @@ pub layer SimHostV2(s: std.sync.Shared<std.sync.Mutex<SimState>>):
             }
         })
     }
+    fn component_intern(meta_id: u32, payload: [u8]) -> bool {
+        let n: u64 = payload.len()
+        if !component_intern_args_valid(meta_id, n) {
+            return false
+        }
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            if st.interned_components.get_view(meta_id) is .Some(existing) {
+                return std.bytes.eq(existing.view_of(), payload)
+            }
+            if st.interned_components.len() >= COMPONENT_INTERN_MAX_PENDING
+                || n > COMPONENT_INTERN_MAX_PENDING_BYTES - st.interned_component_bytes
+            {
+                return false
+            }
+            st.interned_components.insert(meta_id, copy_slice_to_vec(payload))
+            st.interned_component_bytes += n
+            true
+        })
+    }
 
     // --- 9: Save ---
     fn save_blob(key: u64, data: [u8]) -> bool {
@@ -4369,5 +4438,41 @@ pub fn sim_pending_chat_at(s: std.sync.Shared<std.sync.Mutex<SimState>>, idx: u6
 pub fn sim_clear_pending_chats(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
         st.pending_chats.clear()
+    })
+}
+
+/// Returns whether `Core.suppress_vanilla_drops` has been invoked on `SimHostV2`.
+pub fn sim_vanilla_drops_suppressed(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> bool {
+    std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        st.vanilla_drops_suppressed
+    })
+}
+
+/// Sets `SimState.vanilla_drops_suppressed` on `SimHostV2` (pass `false` to reset between hooks).
+pub fn sim_set_vanilla_drops_suppressed(s: std.sync.Shared<std.sync.Mutex<SimState>>, suppressed: bool) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.vanilla_drops_suppressed = suppressed
+    })
+}
+
+/// Returns the number of distinct `meta_id` entries interned via `WorldWrite.component_intern` on `SimHostV2`.
+pub fn sim_interned_component_count(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> u64 {
+    std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 {
+        st.interned_components.len()
+    })
+}
+
+/// Returns `true` when `meta_id` has been interned via `WorldWrite.component_intern` on `SimHostV2`.
+pub fn sim_has_interned_component(s: std.sync.Shared<std.sync.Mutex<SimState>>, meta_id: u32) -> bool {
+    std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        st.interned_components.get_view(meta_id).is_some()
+    })
+}
+
+/// Clears all component entries interned via `WorldWrite.component_intern` on `SimHostV2`.
+pub fn sim_clear_interned_components(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.interned_components.clear()
+        st.interned_component_bytes = 0u64
     })
 }
