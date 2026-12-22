@@ -134,6 +134,8 @@ public final class PatcherV2Test {
         testMcptReaderVesselAndTamper(liveVessel, assertGolden);
         testMcptReaderEdgeCases();
         testUninitializedTag8OverflowAndTruncatedMcpt();
+        testMc21ShiftStackMapTableAndOverflow();
+        testInvertedHeadVeto();
 
         System.out.println("[PatcherV2Test] passed=" + passed + " failed=" + failed
             + " classFileVerified=" + verifiedCount
@@ -1915,6 +1917,7 @@ public final class PatcherV2Test {
         int smtFirstTag = -1;
         int smtFirstDelta = -1;
         byte[] smtRaw = new byte[0];
+        byte[] codeRaw = new byte[0];
     }
 
     private static CodeInfo inspectCode(byte[] cf, String methodName, String methodDesc) {
@@ -1969,6 +1972,7 @@ public final class PatcherV2Test {
                     CodeInfo ci = new CodeInfo();
                     ci.maxStack = u16(cf, ab);
                     ci.codeLen = u32(cf, ab + 4);
+                    ci.codeRaw = Arrays.copyOfRange(cf, ab + 8, ab + 8 + ci.codeLen);
                     int q = ab + 8 + ci.codeLen;
                     int ec = u16(cf, q);
                     q += 2;
@@ -2226,6 +2230,310 @@ public final class PatcherV2Test {
             }
         }
         check(allBadKindsRejected, "all unknown MCPT1 PatchKind tags 8..255 rejected with IAE");
+    }
+
+    private static void testMc21ShiftStackMapTableAndOverflow() throws Exception {
+        // 1. Constructor matching PackRepository.<init>([Ljava/lang/String;)V with ITEM_Uninitialized
+        // (tag 8) across multiple frames: full_frame (255), append_frame (252), and same_locals_1_stack_item (64..127).
+        String cls = "com/marrow/hostcore/GenPackRepoUninit";
+        MiniClassBuilder cb = new MiniClassBuilder(52, cls);
+        int selfCls = cb.cpClass(cls);
+        int arrCls = cb.cpClass("[Ljava/lang/String;");
+        int sbCls = cb.cpClass("java/lang/StringBuilder");
+        int objInit = cb.cpMethodref("java/lang/Object", "<init>", "()V");
+        int sbInit = cb.cpMethodref("java/lang/StringBuilder", "<init>", "(I)V");
+        // 0: aload_0
+        // 1: invokespecial Object.<init>()V
+        // 4: new StringBuilder
+        // 7: dup
+        // 8: aload_1
+        // 9: arraylength
+        // 10: ifeq 17
+        // 13: iconst_4
+        // 14: goto 18
+        // 17: iconst_5
+        // 18: invokespecial StringBuilder.<init>(I)V
+        // 21: pop
+        // 22: new StringBuilder
+        // 25: astore_2
+        // 26: aload_1
+        // 27: arraylength
+        // 28: ifeq 35
+        // 31: aload_2
+        // 32: goto 36
+        // 35: aload_2
+        // 36: iconst_1
+        // 37: invokespecial StringBuilder.<init>(I)V
+        // 40: return
+        byte[] code = new byte[] {
+            0x2A,
+            (byte) 0xB7, (byte) (objInit >>> 8), (byte) objInit,
+            (byte) 0xBB, (byte) (sbCls >>> 8), (byte) sbCls, // pc=4
+            0x59,
+            0x2B,
+            (byte) 0xBE,
+            (byte) 0x99, 0x00, 0x07, // pc=10 -> 17
+            0x07,
+            (byte) 0xA7, 0x00, 0x04, // pc=14 -> 18
+            0x08, // pc=17
+            (byte) 0xB7, (byte) (sbInit >>> 8), (byte) sbInit, // pc=18
+            0x57,
+            (byte) 0xBB, (byte) (sbCls >>> 8), (byte) sbCls, // pc=22
+            0x4D,
+            0x2B,
+            (byte) 0xBE,
+            (byte) 0x99, 0x00, 0x07, // pc=28 -> 35
+            0x2C,
+            (byte) 0xA7, 0x00, 0x04, // pc=32 -> 36
+            0x2C, // pc=35
+            0x04, // pc=36
+            (byte) 0xB7, (byte) (sbInit >>> 8), (byte) sbInit, // pc=37
+            (byte) 0xB1
+        };
+        ByteArrayOutputStream smtBuf = new ByteArrayOutputStream();
+        DataOutputStream smtDos = new DataOutputStream(smtBuf);
+        smtDos.writeShort(4);
+        // Frame 0: full_frame at pc=17, locals=[self, String[]], stack=[Uninit(4), Uninit(4)]
+        smtDos.writeByte(255); smtDos.writeShort(17);
+        smtDos.writeShort(2);
+        smtDos.writeByte(7); smtDos.writeShort(selfCls);
+        smtDos.writeByte(7); smtDos.writeShort(arrCls);
+        smtDos.writeShort(2);
+        smtDos.writeByte(8); smtDos.writeShort(4);
+        smtDos.writeByte(8); smtDos.writeShort(4);
+        // Frame 1: full_frame at pc=18 (delta=0), locals=[self, String[]], stack=[Uninit(4), Uninit(4), int]
+        smtDos.writeByte(255); smtDos.writeShort(0);
+        smtDos.writeShort(2);
+        smtDos.writeByte(7); smtDos.writeShort(selfCls);
+        smtDos.writeByte(7); smtDos.writeShort(arrCls);
+        smtDos.writeShort(3);
+        smtDos.writeByte(8); smtDos.writeShort(4);
+        smtDos.writeByte(8); smtDos.writeShort(4);
+        smtDos.writeByte(1);
+        // Frame 2: append_frame (252) at pc=35 (delta = 35 - 18 - 1 = 16), append [Uninit(22)]
+        smtDos.writeByte(252); smtDos.writeShort(16);
+        smtDos.writeByte(8); smtDos.writeShort(22);
+        // Frame 3: same_locals_1_stack_item at pc=36 (delta = 0 -> tag 64), stack=[Uninit(22)]
+        smtDos.writeByte(64);
+        smtDos.writeByte(8); smtDos.writeShort(22);
+        smtDos.flush();
+        cb.addMethod(ACC_PUBLIC, "<init>", "([Ljava/lang/String;)V", 4, 3, code, null,
+            new String[] { "StackMapTable" }, new byte[][] { smtBuf.toByteArray() });
+
+        byte[] orig = cb.toBytes();
+        verify25(orig, "GenPackRepoUninit orig");
+        byte[] patched = Mc21PatchPlan.patchPackRepositoryInit(orig, "([Ljava/lang/String;)V", HostAbi.MC_1_21_1);
+        check(patched != null, "Mc21PatchPlan.patchPackRepositoryInit patched");
+        CodeInfo info = inspectCode(patched, "<init>", "([Ljava/lang/String;)V");
+        check(info.codeLen - code.length == 12, "PackRepository prologue shift == 12 (got " + (info.codeLen - code.length) + ")");
+        List<Integer> shiftedUninits = collectUninitOffsets(info.smtRaw);
+        check(shiftedUninits.equals(Arrays.asList(16, 16, 16, 16, 34, 34)),
+            "all 6 ITEM_Uninitialized offsets across 4 frames shifted by +12: " + shiftedUninits);
+        verify25(patched, "GenPackRepoUninit patched");
+        check(Mc21PatchPlan.patchPackRepositoryInit(patched, "([Ljava/lang/String;)V", HostAbi.MC_1_21_1) == null,
+            "patchPackRepositoryInit is idempotent");
+
+        // 2. Empty StackMapTable, compact tag promotion (same_frame -> 251, same_locals_1_stack_item -> 247), and insertPc > 0.
+        check(Arrays.equals(new byte[] { 0, 0 }, Mc21PatchPlan.shiftFirstStackMapFrame(new byte[] { 0, 0 }, 0, 2, 12)),
+            "empty StackMapTable stays empty");
+        byte[] promoSame = new byte[] { 0, 1, 55 };
+        byte[] promoSameOut = Mc21PatchPlan.shiftFirstStackMapFrame(promoSame, 0, promoSame.length, 12);
+        check(Arrays.equals(new byte[] { 0, 1, (byte) 251, 0, 67 }, promoSameOut),
+            "same_frame 55+12 promotes to same_frame_extended 67");
+        byte[] promo1 = new byte[] { 0, 1, (byte) (64 + 55), 8, 0, 50 };
+        byte[] promo1Out = Mc21PatchPlan.shiftFirstStackMapFrame(promo1, 0, promo1.length, 12);
+        check(Arrays.equals(new byte[] { 0, 1, (byte) 247, 0, 67, 8, 0, 62 }, promo1Out),
+            "same_locals_1_stack_item 55+12 promotes to 247 and shifts tag-8 50->62");
+        // insertPc=10, delta=12: frame at 5 stays 5 (Uninit(4) stays 4); frame at 15 (delta=9) becomes 27 (delta=21, Uninit(10)->22, Uninit(20)->32).
+        byte[] midSmt = new byte[] {
+            0, 2,
+            (byte) (64 + 5), 8, 0, 4,
+            (byte) 253, 0, 9, 8, 0, 10, 8, 0, 20
+        };
+        byte[] midOut = Mc21PatchPlan.shiftStackMapTable(midSmt, 0, midSmt.length, 10, 12);
+        check(collectUninitOffsets(midOut).equals(Arrays.asList(4, 22, 32)),
+            "shiftStackMapTable leaves offset < insertPc unchanged and shifts >= insertPc");
+        check((midOut[2] & 0xFF) == 69 && (midOut[6] & 0xFF) == 253 && u16(midOut, 7) == 21,
+            "shiftStackMapTable shifts only frame crossing insertPc");
+
+        // 3. u16 (< 65535) boundary checks on delta, cumulative offset, and ITEM_Uninitialized offset.
+        byte[] okDelta = new byte[] { 0, 1, (byte) 251, (byte) 0xFF, (byte) 0xF2 }; // 65522 + 12 = 65534 < 65535
+        byte[] okDeltaOut = Mc21PatchPlan.shiftFirstStackMapFrame(okDelta, 0, okDelta.length, 12);
+        check(u16(okDeltaOut, 3) == 65534, "65522 + 12 = 65534 accepted");
+        final byte[] ovfDeltaExact = new byte[] { 0, 1, (byte) 251, (byte) 0xFF, (byte) 0xF3 }; // 65523 + 12 = 65535
+        expectIae("SMT delta == 65535 rejected", new Runnable() {
+            @Override public void run() { Mc21PatchPlan.shiftFirstStackMapFrame(ovfDeltaExact, 0, ovfDeltaExact.length, 12); }
+        });
+        final byte[] ovfDeltaOver = new byte[] { 0, 1, (byte) 251, (byte) 0xFF, (byte) 0xFA }; // 65530 + 12 = 65542
+        expectIae("SMT delta == 65542 rejected", new Runnable() {
+            @Override public void run() { Mc21PatchPlan.shiftFirstStackMapFrame(ovfDeltaOver, 0, ovfDeltaOver.length, 12); }
+        });
+        expectIae("SMT delta int overflow rejected", new Runnable() {
+            @Override public void run() { Mc21PatchPlan.shiftFirstStackMapFrame(new byte[] { 0, 1, 10 }, 0, 3, Integer.MAX_VALUE); }
+        });
+        // Frame 0 at 10, frame 1 delta 65512 -> oldOffset=65523 -> newOffset=65535 (rejected).
+        final byte[] ovfCum = new byte[] { 0, 2, 10, (byte) 251, (byte) 0xFF, (byte) 0xE8 };
+        expectIae("SMT cumulative offset == 65535 rejected", new Runnable() {
+            @Override public void run() { Mc21PatchPlan.shiftFirstStackMapFrame(ovfCum, 0, ovfCum.length, 12); }
+        });
+        byte[] okUninit = new byte[] { 0, 1, (byte) 247, 0, 10, 8, (byte) 0xFF, (byte) 0xF2 }; // 65522 + 12 = 65534
+        byte[] okUninitOut = Mc21PatchPlan.shiftFirstStackMapFrame(okUninit, 0, okUninit.length, 12);
+        check(collectUninitOffsets(okUninitOut).equals(Collections.singletonList(65534)), "tag-8 65522+12=65534 accepted");
+        final byte[] ovfUninit = new byte[] { 0, 1, (byte) 247, 0, 10, 8, (byte) 0xFF, (byte) 0xF3 }; // 65523 + 12 = 65535
+        expectIae("SMT tag-8 offset == 65535 rejected", new Runnable() {
+            @Override public void run() { Mc21PatchPlan.shiftFirstStackMapFrame(ovfUninit, 0, ovfUninit.length, 12); }
+        });
+        expectIae("SMT reserved tag 200 rejected", new Runnable() {
+            @Override public void run() { Mc21PatchPlan.shiftFirstStackMapFrame(new byte[] { 0, 1, (byte) 200 }, 0, 3, 12); }
+        });
+        expectIae("SMT trailing byte rejected", new Runnable() {
+            @Override public void run() { Mc21PatchPlan.shiftFirstStackMapFrame(new byte[] { 0, 1, 5, 0 }, 0, 4, 12); }
+        });
+        expectIae("SMT invalid verif tag 9 rejected", new Runnable() {
+            @Override public void run() { Mc21PatchPlan.shiftFirstStackMapFrame(new byte[] { 0, 1, 64, 9 }, 0, 4, 12); }
+        });
+        expectIae("SMT truncated tag-8 rejected", new Runnable() {
+            @Override public void run() { Mc21PatchPlan.shiftFirstStackMapFrame(new byte[] { 0, 1, 64, 8, 0 }, 0, 5, 12); }
+        });
+    }
+
+    private static boolean hasOpcode(byte[] code, int op) {
+        for (int i = 0; i < code.length; i++) {
+            if ((code[i] & 0xFF) == op) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void testInvertedHeadVeto() throws Exception {
+        expectIae("inverted HEAD_VETO returnTrueOnVeto on void", new Runnable() {
+            @Override public void run() {
+                MethodHook.headVeto("a", "()V", SINK, "onVeto1", "()Z", true, true);
+            }
+        });
+
+        String cls = "com/marrow/hostcore/GenInvertedVeto";
+        MiniClassBuilder cb = new MiniClassBuilder(52, cls);
+        int tickMr = cb.cpMethodref(SINK, "tickBody", "()Z");
+        int longConstIdx = cb.nextCp;
+        cb.cpOut.write(5); // CONSTANT_Long
+        long lv = 99L;
+        for (int s = 56; s >= 0; s -= 8) {
+            cb.cpOut.write((int) ((lv >>> s) & 0xFFL));
+        }
+        cb.nextCp += 2;
+
+        byte[] voidBody = new byte[] { (byte) 0xB8, (byte) (tickMr >>> 8), (byte) tickMr, 0x57, (byte) 0xB1 };
+        byte[] intBody = new byte[] { (byte) 0xB8, (byte) (tickMr >>> 8), (byte) tickMr, 0x57, 0x10, 42, (byte) 0xAC };
+        byte[] boolTrueBody = new byte[] { (byte) 0xB8, (byte) (tickMr >>> 8), (byte) tickMr, 0x57, 0x04, (byte) 0xAC };
+        byte[] boolFalseBody = new byte[] { (byte) 0xB8, (byte) (tickMr >>> 8), (byte) tickMr, 0x57, 0x03, (byte) 0xAC };
+        byte[] longBody = new byte[] {
+            (byte) 0xB8, (byte) (tickMr >>> 8), (byte) tickMr, 0x57,
+            0x14, (byte) (longConstIdx >>> 8), (byte) longConstIdx, (byte) 0xAD
+        };
+        // Loop at PC 0: 0: invokestatic tickBody; 3: ifne 0; 6: bipush 7; 8: ireturn
+        byte[] loopBody = new byte[] {
+            (byte) 0xB8, (byte) (tickMr >>> 8), (byte) tickMr,
+            (byte) 0x9A, (byte) 0xFF, (byte) 0xFD,
+            0x10, 7, (byte) 0xAC
+        };
+
+        cb.addMethod(ACC_PUBLIC | ACC_STATIC, "runVoid", "()V", 1, 0, voidBody, null, null, null);
+        cb.addMethod(ACC_PUBLIC | ACC_STATIC, "runInt", "()I", 1, 0, intBody, null, null, null);
+        cb.addMethod(ACC_PUBLIC | ACC_STATIC, "runBoolDef", "()Z", 1, 0, boolTrueBody, null, null, null);
+        cb.addMethod(ACC_PUBLIC | ACC_STATIC, "runBoolRetTrue", "()Z", 1, 0, boolFalseBody, null, null, null);
+        cb.addMethod(ACC_PUBLIC | ACC_STATIC, "runLong", "()J", 2, 0, longBody, null, null, null);
+        cb.addMethod(ACC_PUBLIC | ACC_STATIC, "runDefault", "()V", 1, 0, voidBody, null, null, null);
+        cb.addMethod(ACC_PUBLIC | ACC_STATIC, "runLoop", "()I", 1, 0, loopBody, null,
+            new String[] { "StackMapTable" }, new byte[][] { new byte[] { 0, 1, 0 } });
+
+        MethodHook hVoid = MethodHook.headVeto("runVoid", "()V", SINK, "onVeto1", "()Z", false, true);
+        MethodHook hInt = MethodHook.headVeto("runInt", "()I", SINK, "onVeto1", "()Z", false, true);
+        MethodHook hBoolDef = MethodHook.headVeto("runBoolDef", "()Z", SINK, "onVeto1", "()Z", false, true);
+        MethodHook hBoolRetTrue = MethodHook.headVeto("runBoolRetTrue", "()Z", SINK, "onVeto1", "()Z", true, true);
+        MethodHook hLong = MethodHook.headVeto("runLong", "()J", SINK, "onVeto1", "()Z", false, true);
+        MethodHook hDef = MethodHook.headVeto("runDefault", "()V", SINK, "onVeto1", "()Z");
+        MethodHook hLoop = MethodHook.headVeto("runLoop", "()I", SINK, "onVeto1", "()Z", false, true);
+        check(hVoid.invertVeto && hInt.invertVeto && !hDef.invertVeto, "invertVeto field set correctly");
+
+        byte[] orig = cb.toBytes();
+        verify25(orig, "GenInvertedVeto orig");
+        byte[] patched = ClassFilePatcherV2.patch(orig, Arrays.asList(
+            hVoid, hInt, hBoolDef, hBoolRetTrue, hLong, hDef, hLoop));
+        check(patched != null, "GenInvertedVeto patched");
+        verify25(patched, "GenInvertedVeto patched");
+
+        // Prologue bytes: invokestatic (3 bytes), then 0x9A (ifne) for inverted, 0x99 (ifeq) for default.
+        CodeInfo ivInfo = inspectCode(patched, "runVoid", "()V");
+        check((ivInfo.codeRaw[3] & 0xFF) == 0x9A, "inverted void emits 0x9A (ifne)");
+        CodeInfo iiInfo = inspectCode(patched, "runInt", "()I");
+        check((iiInfo.codeRaw[3] & 0xFF) == 0x9A, "inverted int emits 0x9A (ifne)");
+        CodeInfo dfInfo = inspectCode(patched, "runDefault", "()V");
+        check((dfInfo.codeRaw[3] & 0xFF) == 0x99 && !hasOpcode(Arrays.copyOf(dfInfo.codeRaw, 7), 0x9A),
+            "default void keeps 0x99 (ifeq)");
+
+        Class<?> loaded = defineIsolated(cls.replace('/', '.'), patched);
+
+        // Helper returns true -> inverted hooks PROCEED to body; default hook VETOS.
+        Sink.reset(); Sink.vetoFirst = true; Sink.loopRemaining = 1;
+        loaded.getMethod("runVoid").invoke(null);
+        check(Sink.bodyCount == 1 && Sink.vetoCount == 1, "invert true -> void proceeds");
+
+        Sink.reset(); Sink.vetoFirst = true; Sink.loopRemaining = 1;
+        check(((Integer) loaded.getMethod("runInt").invoke(null)).intValue() == 42 && Sink.bodyCount == 1,
+            "invert true -> int proceeds (42)");
+
+        Sink.reset(); Sink.vetoFirst = true; Sink.loopRemaining = 1;
+        check(Boolean.TRUE.equals(loaded.getMethod("runBoolDef").invoke(null)) && Sink.bodyCount == 1,
+            "invert true -> bool proceeds (true)");
+
+        Sink.reset(); Sink.vetoFirst = true; Sink.loopRemaining = 1;
+        check(Boolean.FALSE.equals(loaded.getMethod("runBoolRetTrue").invoke(null)) && Sink.bodyCount == 1,
+            "invert true (retTrueOnVeto) -> bool proceeds (false)");
+
+        Sink.reset(); Sink.vetoFirst = true; Sink.loopRemaining = 1;
+        check(((Long) loaded.getMethod("runLong").invoke(null)).longValue() == 99L && Sink.bodyCount == 1,
+            "invert true -> long proceeds (99L)");
+
+        Sink.reset(); Sink.vetoFirst = true; Sink.loopRemaining = 1;
+        loaded.getMethod("runDefault").invoke(null);
+        check(Sink.bodyCount == 0 && Sink.vetoCount == 1, "default true -> void skips");
+
+        Sink.reset(); Sink.vetoFirst = true; Sink.loopRemaining = 3;
+        check(((Integer) loaded.getMethod("runLoop").invoke(null)).intValue() == 7
+                && Sink.bodyCount == 3 && Sink.vetoCount == 1,
+            "invert true -> PC-0 loop proceeds 3x with 1 guard check");
+
+        // Helper returns false -> inverted hooks RETURN EARLY; default hook PROCEEDS.
+        Sink.reset(); Sink.vetoFirst = false; Sink.loopRemaining = 1;
+        loaded.getMethod("runVoid").invoke(null);
+        check(Sink.bodyCount == 0 && Sink.vetoCount == 1, "invert false -> void skips early");
+
+        Sink.reset(); Sink.vetoFirst = false; Sink.loopRemaining = 1;
+        check(((Integer) loaded.getMethod("runInt").invoke(null)).intValue() == 0 && Sink.bodyCount == 0,
+            "invert false -> int skips early (0)");
+
+        Sink.reset(); Sink.vetoFirst = false; Sink.loopRemaining = 1;
+        check(Boolean.FALSE.equals(loaded.getMethod("runBoolDef").invoke(null)) && Sink.bodyCount == 0,
+            "invert false -> bool skips early (false)");
+
+        Sink.reset(); Sink.vetoFirst = false; Sink.loopRemaining = 1;
+        check(Boolean.TRUE.equals(loaded.getMethod("runBoolRetTrue").invoke(null)) && Sink.bodyCount == 0,
+            "invert false (retTrueOnVeto) -> bool skips early (true)");
+
+        Sink.reset(); Sink.vetoFirst = false; Sink.loopRemaining = 1;
+        check(((Long) loaded.getMethod("runLong").invoke(null)).longValue() == 0L && Sink.bodyCount == 0,
+            "invert false -> long skips early (0L)");
+
+        Sink.reset(); Sink.vetoFirst = false; Sink.loopRemaining = 1;
+        loaded.getMethod("runDefault").invoke(null);
+        check(Sink.bodyCount == 1 && Sink.vetoCount == 1, "default false -> void proceeds");
+
+        Sink.reset(); Sink.vetoFirst = false; Sink.loopRemaining = 3;
+        check(((Integer) loaded.getMethod("runLoop").invoke(null)).intValue() == 0
+                && Sink.bodyCount == 0 && Sink.vetoCount == 1,
+            "invert false -> PC-0 loop skips early");
     }
 
     private static List<Integer> collectUninitOffsets(byte[] smt) {

@@ -118,26 +118,62 @@ public final class McptLowerer {
     /** Diagnostic code when a terrain-draw {@code HEAD_VETO} is skipped because the method already invokes one. */
     public static final String DIAG_HEAD_VETO_DEDUP = "PATCH_HEAD_VETO_DEDUP";
 
+    /**
+     * Diagnostic code when a 26.1.2 {@code StateHolder.initializeNeighbors} replacement
+     * is skipped without downgrading to {@code TAIL_HOOK} because its reader bytecode or
+     * companion symbols could not be verified.
+     */
+    public static final String DIAG_STATE_HOLDER_UNVERIFIED = "PATCH_STATE_HOLDER_UNVERIFIED";
+
+    /**
+     * Auxiliary {@code MCPT1} entry flag bit ({@code 1 << 7}) inverting boolean
+     * {@code HEAD_VETO} guard polarity so helpers returning {@code true} proceed and
+     * helpers returning {@code false} return early ({@code ifne} instead of {@code ifeq}).
+     */
+    public static final int PATCH_FLAG_INVERT_VETO = 1 << 7;
+
     private static final String OBJECT_DESC = "Ljava/lang/Object;";
     private static final String OBJECT_INTERNAL = "java/lang/Object";
     private static final String MOJANG_STATE_HOLDER = "net/minecraft/world/level/block/state/StateHolder";
     private static final String STATE_HOLDER_POPULATE = "populateNeighbours";
     private static final String STATE_HOLDER_POPULATE_DESC = "(Ljava/util/Map;)V";
+    private static final String STATE_HOLDER_INIT_NEIGHBORS = "initializeNeighbors";
+    private static final String STATE_HOLDER_INIT_NEIGHBORS_DESC = "([[Ljava/lang/Object;)V";
     private static final String STATE_HOLDER_SET_VALUE = "setValue";
     private static final String STATE_HOLDER_TRY_SET_VALUE = "trySetValue";
     private static final String STATE_HOLDER_SET_VALUE_DESC =
         "(Lnet/minecraft/world/level/block/state/properties/Property;Ljava/lang/Comparable;)Ljava/lang/Object;";
+    private static final String STATE_HOLDER_SET_VALUE_INTERNAL = "setValueInternal";
+    private static final String STATE_HOLDER_SET_VALUE_INTERNAL_DESC =
+        "(Lnet/minecraft/world/level/block/state/properties/Property;ILjava/lang/Comparable;)Ljava/lang/Object;";
+    private static final String STATE_HOLDER_NEIGHBORS_FIELD = "neighbors";
+    private static final String STATE_HOLDER_NEIGHBORS_DESC = "[[Ljava/lang/Object;";
+    private static final String STATE_HOLDER_OWNER_FIELD = "owner";
     private static final String VESSEL_RUNTIME_CLASS = "com/marrow/bridge/VesselRuntime";
     private static final String BRIDGE_CLASS = "com/marrow/bridge/MarrowBridge";
     private static final String ADAPTER26_CLASS = "com/marrow/hostcore/MinecraftAdapter26";
     private static final String INSTALL_COMPACT_NEIGHBOURS = "installCompactNeighbours";
     private static final String INSTALL_COMPACT_NEIGHBOURS_DESC = "(Ljava/lang/Object;Ljava/util/Map;)V";
+    private static final String INSTALL_COMPACT_NEIGHBOR_MATRIX = "installCompactNeighborMatrix";
+    private static final String INSTALL_COMPACT_NEIGHBOR_MATRIX_DESC = "(Ljava/lang/Object;[[Ljava/lang/Object;)V";
+    private static final String INSTALL_COMPACT_NEIGHBOR_MATRIX_OWNER_DESC =
+        "(Ljava/lang/Object;Ljava/lang/Object;[[Ljava/lang/Object;)V";
     private static final String LOOKUP_NEIGHBOUR = "lookupNeighbour";
     private static final String LOOKUP_NEIGHBOUR_STATE_DESC =
         "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;";
+    private static final String LOOKUP_NEIGHBOR_MATRIX = "lookupNeighborMatrix";
+    private static final String LOOKUP_NEIGHBOR_MATRIX_DESC = "(Ljava/lang/Object;III)Ljava/lang/Object;";
+    private static final String STATE_MATRIX_FIELD = "marrow$matrix";
+    private static final String STATE_MATRIX_DESC = "Ljava/lang/Object;";
+    private static final String STATE_INDEX_FIELD = "marrow$stateIdx";
+    private static final String STATE_INDEX_DESC = "I";
     private static final String ON_TERRAIN_DRAW = "onTerrainDraw";
     private static final String FIELD_READ_WILDCARD = "*";
     private static final String LAZY_GET_BRIDGE_PREFIX = "marrow$lazyGet$";
+    private static final String GET_NEIGHBOR_BRIDGE_PREFIX = "marrow$getNeighbor$";
+    private static final String ILLEGAL_STATE_EX_INTERNAL = "java/lang/IllegalStateException";
+    private static final int ACC_NATIVE = 0x0100;
+    private static final int ACC_ABSTRACT = 0x0400;
 
     private static final int CLASS_MAGIC = 0xCAFEBABE;
     private static final int MAX_U2 = 65535;
@@ -464,6 +500,8 @@ public final class McptLowerer {
         private final List<ReturnDedup> returnDedups;
         private final List<HeadReturnVeto> headReturnVetos;
         private final List<FieldGetRedirect> fieldGetRedirects;
+        final StateHolderMatrixPatch stateHolderMatrixPatch;
+        final HostDiagRing diag;
 
         ClassPlan(
                 String runtimeClassName,
@@ -473,6 +511,21 @@ public final class McptLowerer {
                 List<ReturnDedup> returnDedups,
                 List<HeadReturnVeto> headReturnVetos,
                 List<FieldGetRedirect> fieldGetRedirects) {
+            this(
+                runtimeClassName, prioritizedHooks, hooks, fields, returnDedups,
+                headReturnVetos, fieldGetRedirects, null, null);
+        }
+
+        ClassPlan(
+                String runtimeClassName,
+                List<PrioritizedHook> prioritizedHooks,
+                List<MethodHook> hooks,
+                List<InjectField> fields,
+                List<ReturnDedup> returnDedups,
+                List<HeadReturnVeto> headReturnVetos,
+                List<FieldGetRedirect> fieldGetRedirects,
+                StateHolderMatrixPatch stateHolderMatrixPatch,
+                HostDiagRing diag) {
             this.runtimeClassName = runtimeClassName;
             this.prioritizedHooks = prioritizedHooks;
             this.hooks = hooks;
@@ -480,6 +533,8 @@ public final class McptLowerer {
             this.returnDedups = returnDedups;
             this.headReturnVetos = headReturnVetos;
             this.fieldGetRedirects = fieldGetRedirects;
+            this.stateHolderMatrixPatch = stateHolderMatrixPatch;
+            this.diag = diag;
         }
 
         /** Returns the runtime (obfuscated or identity) JVM internal class name. */
@@ -518,7 +573,8 @@ public final class McptLowerer {
                 && fields.isEmpty()
                 && returnDedups.isEmpty()
                 && headReturnVetos.isEmpty()
-                && fieldGetRedirects.isEmpty();
+                && fieldGetRedirects.isEmpty()
+                && stateHolderMatrixPatch == null;
         }
 
         /**
@@ -532,6 +588,14 @@ public final class McptLowerer {
             }
             byte[] cur = classBytes;
             boolean changed = false;
+
+            if (stateHolderMatrixPatch != null) {
+                byte[] matrixPatched = BytecodeRewriter.applyStateHolderMatrix(cur, stateHolderMatrixPatch, diag);
+                if (matrixPatched != null) {
+                    cur = matrixPatched;
+                    changed = true;
+                }
+            }
 
             if (headReturnVetos.isEmpty()) {
                 if (!returnDedups.isEmpty() || !fieldGetRedirects.isEmpty()) {
@@ -656,6 +720,30 @@ public final class McptLowerer {
         }
     }
 
+    private static final class StateHolderMatrixPatch {
+        final String initMethodName;
+        final String initMethodDesc;
+        final String readerMethodName;
+        final String readerMethodDesc;
+        final String neighborsFieldName;
+        final String ownerFieldName;
+        final String helperClass;
+
+        StateHolderMatrixPatch(
+                String initMethodName, String initMethodDesc,
+                String readerMethodName, String readerMethodDesc,
+                String neighborsFieldName, String ownerFieldName,
+                String helperClass) {
+            this.initMethodName = initMethodName;
+            this.initMethodDesc = initMethodDesc;
+            this.readerMethodName = readerMethodName;
+            this.readerMethodDesc = readerMethodDesc;
+            this.neighborsFieldName = neighborsFieldName;
+            this.ownerFieldName = ownerFieldName;
+            this.helperClass = helperClass;
+        }
+    }
+
     private static final class OwnerBuilder {
         final List<PrioritizedHook> hooks = new ArrayList<PrioritizedHook>(4);
         final List<InjectField> fields = new ArrayList<InjectField>(2);
@@ -667,6 +755,7 @@ public final class McptLowerer {
         final Set<String> replacedMethods = new HashSet<String>(2);
         final List<PendingReplaceFieldTable> pendingReplaceTables = new ArrayList<PendingReplaceFieldTable>(1);
         final Set<String> readerRedirectMethods = new HashSet<String>(2);
+        StateHolderMatrixPatch stateHolderMatrixPatch;
 
         void addField(InjectField field) {
             if (seenFieldKeys.add(field.name + "\0" + field.desc)) {
@@ -680,10 +769,11 @@ public final class McptLowerer {
                 && returnDedups.isEmpty()
                 && headReturnVetos.isEmpty()
                 && fieldGetRedirects.isEmpty()
-                && pendingReplaceTables.isEmpty();
+                && pendingReplaceTables.isEmpty()
+                && stateHolderMatrixPatch == null;
         }
 
-        LoweredOwner freeze(String runtimeOwner) {
+        LoweredOwner freeze(String runtimeOwner, HostDiagRing diag) {
             if (hooks.size() > 1) {
                 Collections.sort(hooks, HOOK_BY_PRIORITY);
             }
@@ -712,7 +802,9 @@ public final class McptLowerer {
                 Collections.unmodifiableList(new ArrayList<InjectField>(fields)),
                 Collections.unmodifiableList(new ArrayList<ReturnDedup>(returnDedups)),
                 Collections.unmodifiableList(new ArrayList<HeadReturnVeto>(headReturnVetos)),
-                Collections.unmodifiableList(new ArrayList<FieldGetRedirect>(fieldGetRedirects)));
+                Collections.unmodifiableList(new ArrayList<FieldGetRedirect>(fieldGetRedirects)),
+                stateHolderMatrixPatch,
+                stateHolderMatrixPatch != null ? diag : null);
             Set<String> replaced = replacedMethods.isEmpty()
                 ? Collections.<String>emptySet()
                 : Collections.unmodifiableSet(new HashSet<String>(replacedMethods));
@@ -941,7 +1033,8 @@ public final class McptLowerer {
                 && base.fields.isEmpty()
                 && base.returnDedups.isEmpty()
                 && base.headReturnVetos.isEmpty()
-                && base.fieldGetRedirects.isEmpty()) {
+                && base.fieldGetRedirects.isEmpty()
+                && base.stateHolderMatrixPatch == null) {
             return ClassPlan.EMPTY;
         }
 
@@ -960,7 +1053,9 @@ public final class McptLowerer {
             base.fields,
             base.returnDedups,
             base.headReturnVetos,
-            base.fieldGetRedirects);
+            base.fieldGetRedirects,
+            base.stateHolderMatrixPatch,
+            base.diag);
     }
 
     /**
@@ -1367,8 +1462,9 @@ public final class McptLowerer {
             if (built == null) {
                 return;
             }
+            boolean invertVeto = e.hasFlag(PATCH_FLAG_INVERT_VETO);
             MethodHook hook = MethodHook.headVeto(
-                method[0], method[1], e.helperClass, e.helperMethod, e.helperDesc, built.args);
+                method[0], method[1], e.helperClass, e.helperMethod, e.helperDesc, false, invertVeto, built.args);
             OwnerBuilder ob = owner(runtimeOwner);
             ob.hooks.add(new PrioritizedHook(hook, e.priority, hookOrder++));
             ob.readerRedirectMethods.add(methodKey(method[0], method[1]));
@@ -1401,8 +1497,9 @@ public final class McptLowerer {
             OwnerBuilder ob = owner(runtimeOwner);
 
             if (isIntCategory(helperRet)) {
+                boolean invertVeto = e.hasFlag(PATCH_FLAG_INVERT_VETO);
                 MethodHook hook = MethodHook.headVeto(
-                    mName, mDesc, e.helperClass, e.helperMethod, e.helperDesc, built.args);
+                    mName, mDesc, e.helperClass, e.helperMethod, e.helperDesc, false, invertVeto, built.args);
                 ob.hooks.add(new PrioritizedHook(hook, e.priority, hookOrder++));
                 activeCount++;
                 return;
@@ -1506,8 +1603,9 @@ public final class McptLowerer {
             OwnerBuilder ob = owner(runtimeOwner);
 
             if (isIntCategory(helperRet)) {
+                boolean invertVeto = e.hasFlag(PATCH_FLAG_INVERT_VETO);
                 MethodHook hook = MethodHook.headVeto(
-                    mName, mDesc, e.helperClass, e.helperMethod, e.helperDesc, built.args);
+                    mName, mDesc, e.helperClass, e.helperMethod, e.helperDesc, false, invertVeto, built.args);
                 ob.hooks.add(new PrioritizedHook(hook, e.priority, hookOrder++));
                 activeCount++;
                 return;
@@ -1799,6 +1897,18 @@ public final class McptLowerer {
                 String targetKey = methodKey(p.mName, p.mDesc);
                 if (allowUnconditionalReplaceFieldTable || hasReaderRedirectForOtherMethod(ob, targetKey)) {
                     emitUnconditionalVoidReplace(ob, p, targetKey);
+                } else if (isStateHolderInitializeNeighbors(p.entry)) {
+                    if (tryWireStateHolderReaders(ob, p.entry)) {
+                        ob.replacedMethods.add(targetKey);
+                    } else {
+                        // Never downgrade 26.1.2 initializeNeighbors to TAIL_HOOK: doing so retains
+                        // vanilla Object[][] alongside the compact cache (net RAM regression).
+                        activeCount--;
+                        skippedCount++;
+                        logInfo(diag, DIAG_STATE_HOLDER_UNVERIFIED,
+                            "Skipped void REPLACE_FIELD_TABLE " + p.entry.owner + "." + p.entry.member
+                                + " (setValueInternal or neighbors symbol unmapped; refusing TAIL_HOOK duplication)");
+                    }
                 } else if (tryWireStateHolderReaders(ob, p.entry)) {
                     emitUnconditionalVoidReplace(ob, p, targetKey);
                 } else {
@@ -1842,7 +1952,35 @@ public final class McptLowerer {
             ob.replacedMethods.add(targetKey);
         }
 
+        private static boolean isStateHolderInitializeNeighbors(PatchEntry e) {
+            return MOJANG_STATE_HOLDER.equals(e.owner)
+                && STATE_HOLDER_INIT_NEIGHBORS.equals(e.member)
+                && STATE_HOLDER_INIT_NEIGHBORS_DESC.equals(e.desc)
+                && VESSEL_RUNTIME_CLASS.equals(e.helperClass)
+                && INSTALL_COMPACT_NEIGHBOR_MATRIX.equals(e.helperMethod)
+                && INSTALL_COMPACT_NEIGHBOR_MATRIX_DESC.equals(e.helperDesc);
+        }
+
         private boolean tryWireStateHolderReaders(OwnerBuilder ob, PatchEntry e) {
+            if (isStateHolderInitializeNeighbors(e)) {
+                String[] initMethod = resolveMethodSilent(
+                    MOJANG_STATE_HOLDER, STATE_HOLDER_INIT_NEIGHBORS, STATE_HOLDER_INIT_NEIGHBORS_DESC);
+                String[] setValInternal = resolveMethodSilent(
+                    MOJANG_STATE_HOLDER, STATE_HOLDER_SET_VALUE_INTERNAL, STATE_HOLDER_SET_VALUE_INTERNAL_DESC);
+                SymbolTable.Entry neighborsField = symbols.findField(MOJANG_STATE_HOLDER, STATE_HOLDER_NEIGHBORS_FIELD);
+                if (initMethod == null || setValInternal == null
+                        || !setValInternal[1].endsWith(")" + OBJECT_DESC)
+                        || neighborsField == null || !nonEmpty(neighborsField.name())) {
+                    return false;
+                }
+                SymbolTable.Entry ownerField = symbols.findField(MOJANG_STATE_HOLDER, STATE_HOLDER_OWNER_FIELD);
+                String ownerName = (ownerField != null && nonEmpty(ownerField.name())) ? ownerField.name() : null;
+                ob.stateHolderMatrixPatch = new StateHolderMatrixPatch(
+                    initMethod[0], initMethod[1],
+                    setValInternal[0], setValInternal[1],
+                    neighborsField.name(), ownerName, e.helperClass);
+                return true;
+            }
             if (!MOJANG_STATE_HOLDER.equals(e.owner)
                     || !STATE_HOLDER_POPULATE.equals(e.member)
                     || !STATE_HOLDER_POPULATE_DESC.equals(e.desc)
@@ -1902,7 +2040,7 @@ public final class McptLowerer {
                 OwnerBuilder ob = kv.getValue();
                 resolvePendingReplaceTables(ob);
                 if (!ob.isEmpty()) {
-                    frozenOwners.put(kv.getKey(), ob.freeze(kv.getKey()));
+                    frozenOwners.put(kv.getKey(), ob.freeze(kv.getKey(), diag));
                 }
             }
             Map<String, List<ResolvedRedirect>> frozenRedirects = redirectsByOwner.isEmpty()
@@ -2155,6 +2293,7 @@ public final class McptLowerer {
             int newInstrPc;
             int replaceMethodRef;
             int replaceCheckcast;
+            boolean skip;
             List<byte[]> before;
 
             Instr(int oldPc, int oldLen, int op) {
@@ -2309,6 +2448,789 @@ public final class McptLowerer {
             }
         }
 
+        private static final int MATRIX_UNVERIFIED = 0;
+        private static final int MATRIX_ALREADY_PATCHED = 1;
+        private static final int MATRIX_VERIFIED_NO_OWNER = 2;
+        private static final int MATRIX_VERIFIED_WITH_OWNER = 3;
+
+        static byte[] applyStateHolderMatrix(
+                byte[] classBytes, StateHolderMatrixPatch patch, HostDiagRing diag) {
+            if (classBytes.length < 24 || u32(classBytes, 0) != CLASS_MAGIC) {
+                throw new IllegalArgumentException("invalid classfile header");
+            }
+            int status = verifyStateHolderMatrix(classBytes, patch, diag);
+            if (status == MATRIX_UNVERIFIED || status == MATRIX_ALREADY_PATCHED) {
+                return null;
+            }
+            boolean useOwner = (status == MATRIX_VERIFIED_WITH_OWNER);
+            List<InjectField> matrixFields = Arrays.asList(
+                InjectField.of(CACHED_FIELD_ACCESS, STATE_MATRIX_FIELD, STATE_MATRIX_DESC),
+                InjectField.of(CACHED_FIELD_ACCESS, STATE_INDEX_FIELD, STATE_INDEX_DESC));
+            byte[] withFields = ClassFilePatcherV2.patch(classBytes, null, matrixFields);
+            if (withFields == null) {
+                withFields = classBytes;
+            }
+            return rewriteStateHolderMatrix(withFields, patch, useOwner);
+        }
+
+        private static int failMatrixVerify(HostDiagRing diag, String reason) {
+            logInfo(diag, DIAG_STATE_HOLDER_UNVERIFIED,
+                "Skipped 26.1.2 StateHolder matrix rewrite: " + reason);
+            return MATRIX_UNVERIFIED;
+        }
+
+        private static int verifyStateHolderMatrix(byte[] b, StateHolderMatrixPatch patch, HostDiagRing diag) {
+            int major = u16(b, 6);
+            ConstantPool cp = ConstantPool.parse(b, 8);
+            int pos = cp.endOffset;
+            require(b, pos, 6);
+            int classFlags = u16(b, pos);
+            int thisClassIdx = u16(b, pos + 2);
+            pos += 6;
+            if ((classFlags & ClassFilePatcherV2.ACC_INTERFACE) != 0) {
+                return failMatrixVerify(diag, "target class is an interface");
+            }
+            String thisClass = cp.className(thisClassIdx);
+            require(b, pos, 2);
+            int ifCount = u16(b, pos);
+            pos += 2;
+            require(b, pos, ifCount * 2);
+            pos += ifCount * 2;
+
+            require(b, pos, 2);
+            int fieldCount = u16(b, pos);
+            pos += 2;
+            boolean hasNeighbors = false;
+            boolean hasOwner = false;
+            boolean hasMatrixField = false;
+            boolean hasIndexField = false;
+            int privOnlyMask = ClassFilePatcherV2.ACC_PRIVATE
+                | ClassFilePatcherV2.ACC_STATIC
+                | ClassFilePatcherV2.ACC_FINAL;
+            int pubMutMask = ClassFilePatcherV2.ACC_PUBLIC
+                | ClassFilePatcherV2.ACC_STATIC
+                | ClassFilePatcherV2.ACC_FINAL;
+            for (int i = 0; i < fieldCount; i++) {
+                require(b, pos, 8);
+                int fFlags = u16(b, pos);
+                String fName = cp.utf8(u16(b, pos + 2));
+                String fDesc = cp.utf8(u16(b, pos + 4));
+                pos = skipAttributes(b, pos + 6);
+                if (patch.neighborsFieldName.equals(fName) && STATE_HOLDER_NEIGHBORS_DESC.equals(fDesc)) {
+                    if ((fFlags & privOnlyMask) != ClassFilePatcherV2.ACC_PRIVATE) {
+                        return failMatrixVerify(diag, "neighbors field is not private mutable instance field");
+                    }
+                    hasNeighbors = true;
+                } else if (patch.ownerFieldName != null
+                        && patch.ownerFieldName.equals(fName)
+                        && OBJECT_DESC.equals(fDesc)
+                        && (fFlags & ClassFilePatcherV2.ACC_STATIC) == 0) {
+                    hasOwner = true;
+                } else if (STATE_MATRIX_FIELD.equals(fName)) {
+                    if (!STATE_MATRIX_DESC.equals(fDesc) || (fFlags & pubMutMask) != ClassFilePatcherV2.ACC_PUBLIC) {
+                        return failMatrixVerify(diag, "conflicting " + STATE_MATRIX_FIELD + " field");
+                    }
+                    hasMatrixField = true;
+                } else if (STATE_INDEX_FIELD.equals(fName)) {
+                    if (!STATE_INDEX_DESC.equals(fDesc) || (fFlags & pubMutMask) != ClassFilePatcherV2.ACC_PUBLIC) {
+                        return failMatrixVerify(diag, "conflicting " + STATE_INDEX_FIELD + " field");
+                    }
+                    hasIndexField = true;
+                }
+            }
+            if (!hasNeighbors) {
+                return failMatrixVerify(diag, "missing private " + patch.neighborsFieldName + " field");
+            }
+
+            require(b, pos, 2);
+            int methodCount = u16(b, pos);
+            pos += 2;
+            boolean hasBridge = false;
+            int scanBridge = pos;
+            for (int i = 0; i < methodCount; i++) {
+                require(b, scanBridge, 8);
+                String mn = cp.utf8(u16(b, scanBridge + 2));
+                if (mn.startsWith(GET_NEIGHBOR_BRIDGE_PREFIX)) {
+                    hasBridge = true;
+                }
+                scanBridge = skipAttributes(b, scanBridge + 6);
+            }
+            if (hasBridge) {
+                if (hasMatrixField && hasIndexField) {
+                    return MATRIX_ALREADY_PATCHED;
+                }
+                return failMatrixVerify(diag, "existing " + GET_NEIGHBOR_BRIDGE_PREFIX + " bridge without matrix fields");
+            }
+
+            boolean foundInit = false;
+            boolean foundReader = false;
+            int badMethodMask = ClassFilePatcherV2.ACC_STATIC | ACC_NATIVE | ACC_ABSTRACT;
+            for (int i = 0; i < methodCount; i++) {
+                require(b, pos, 8);
+                int mFlags = u16(b, pos);
+                String mName = cp.utf8(u16(b, pos + 2));
+                String mDesc = cp.utf8(u16(b, pos + 4));
+                int mAttrCount = u16(b, pos + 6);
+                pos += 8;
+                boolean isInit = patch.initMethodName.equals(mName) && patch.initMethodDesc.equals(mDesc);
+                boolean isReader = patch.readerMethodName.equals(mName) && patch.readerMethodDesc.equals(mDesc);
+                if (isInit && (mFlags & badMethodMask) != 0) {
+                    return failMatrixVerify(diag, "initializeNeighbors is static/native/abstract");
+                }
+                if (isReader && (mFlags & badMethodMask) != 0) {
+                    return failMatrixVerify(diag, "setValueInternal is static/native/abstract");
+                }
+                boolean sawCode = false;
+                for (int a = 0; a < mAttrCount; a++) {
+                    require(b, pos, 6);
+                    String aName = cp.utf8(u16(b, pos));
+                    int aLen = u32(b, pos + 2);
+                    pos += 6;
+                    if (aLen < 0) {
+                        throw new IllegalArgumentException("negative attribute length");
+                    }
+                    require(b, pos, aLen);
+                    if ("Code".equals(aName)) {
+                        sawCode = true;
+                        if (aLen < 12) {
+                            throw new IllegalArgumentException("truncated Code attribute");
+                        }
+                        int codeLen = u32(b, pos + 4);
+                        if (codeLen <= 0 || codeLen > MAX_CODE_LEN || codeLen > aLen - 12) {
+                            return failMatrixVerify(diag, "invalid Code length in " + mName);
+                        }
+                        int codeStart = pos + 8;
+                        List<Instr> instrs = decodeInstructions(b, codeStart, codeLen);
+                        if (isInit) {
+                            if (!verifyInitNeighborsBody(b, codeStart, instrs, cp, thisClass, patch.neighborsFieldName)) {
+                                return failMatrixVerify(diag, "initializeNeighbors bytecode pattern mismatch");
+                            }
+                            foundInit = true;
+                        } else if (isReader) {
+                            boolean[] blocked = collectBlockedPcs(b, pos, aLen, cp, major, codeStart, codeLen, instrs);
+                            if (blocked == null
+                                    || countAndMatchReaderSeqs(
+                                        b, codeStart, instrs, cp, thisClass, patch.neighborsFieldName, blocked, 0) <= 0) {
+                                return failMatrixVerify(diag, "setValueInternal reader bytecode pattern mismatch");
+                            }
+                            foundReader = true;
+                        } else if (referencesNeighborsField(b, codeStart, instrs, cp, thisClass, patch.neighborsFieldName)) {
+                            return failMatrixVerify(diag, "unexpected neighbors field access in " + mName + mDesc);
+                        }
+                    }
+                    pos += aLen;
+                }
+                if ((isInit || isReader) && !sawCode) {
+                    return failMatrixVerify(diag, "missing Code attribute on " + mName);
+                }
+            }
+            require(b, pos, 2);
+            int classAttrCount = u16(b, pos);
+            pos += 2;
+            for (int i = 0; i < classAttrCount; i++) {
+                require(b, pos, 6);
+                String caName = cp.utf8(u16(b, pos));
+                int caLen = u32(b, pos + 2);
+                pos += 6;
+                if (caLen < 0) {
+                    throw new IllegalArgumentException("negative attribute length");
+                }
+                require(b, pos, caLen);
+                if ("NestMembers".equals(caName) || "NestHost".equals(caName)) {
+                    return failMatrixVerify(diag, "class participates in nest (" + caName + ")");
+                }
+                pos += caLen;
+            }
+            if (pos != b.length) {
+                throw new IllegalArgumentException("trailing bytes in classfile: " + (b.length - pos));
+            }
+            if (!foundInit) {
+                return failMatrixVerify(diag, "missing " + patch.initMethodName + patch.initMethodDesc);
+            }
+            if (!foundReader) {
+                return failMatrixVerify(diag, "missing " + patch.readerMethodName + patch.readerMethodDesc);
+            }
+            return hasOwner ? MATRIX_VERIFIED_WITH_OWNER : MATRIX_VERIFIED_NO_OWNER;
+        }
+
+        private static boolean isNeighborsFieldRef(
+                byte[] b, int codeStart, Instr ins, ConstantPool cp, String thisClass, String neighborsField) {
+            String[] ref = cp.memberRef(u16(b, codeStart + ins.oldPc + 1), CP_FIELDREF);
+            return ref != null
+                && thisClass.equals(ref[0])
+                && neighborsField.equals(ref[1])
+                && STATE_HOLDER_NEIGHBORS_DESC.equals(ref[2]);
+        }
+
+        private static boolean referencesNeighborsField(
+                byte[] b, int codeStart, List<Instr> instrs, ConstantPool cp, String thisClass, String neighborsField) {
+            for (int i = 0; i < instrs.size(); i++) {
+                Instr ins = instrs.get(i);
+                if ((ins.op == 0xB4 || ins.op == 0xB5)
+                        && isNeighborsFieldRef(b, codeStart, ins, cp, thisClass, neighborsField)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static boolean isAloadSlot(byte[] b, int codeStart, Instr ins, int targetSlot) {
+            if (targetSlot >= 0 && targetSlot <= 3 && ins.op == 0x2A + targetSlot) {
+                return true;
+            }
+            if (ins.op == OP_ALOAD) {
+                return (b[codeStart + ins.oldPc + 1] & 0xFF) == targetSlot;
+            }
+            if (ins.op == OP_WIDE) {
+                return (b[codeStart + ins.oldPc + 1] & 0xFF) == OP_ALOAD
+                    && u16(b, codeStart + ins.oldPc + 2) == targetSlot;
+            }
+            return false;
+        }
+
+        private static boolean isIload(byte[] b, int codeStart, Instr ins) {
+            if (ins.op >= 0x1A && ins.op <= 0x1D) {
+                return true;
+            }
+            if (ins.op == OP_ILOAD) {
+                return true;
+            }
+            return ins.op == OP_WIDE && (b[codeStart + ins.oldPc + 1] & 0xFF) == OP_ILOAD;
+        }
+
+        private static boolean verifyInitNeighborsBody(
+                byte[] b, int codeStart, List<Instr> instrs, ConstantPool cp, String thisClass, String neighborsField) {
+            int putCount = 0;
+            for (int i = 0; i < instrs.size(); i++) {
+                Instr ins = instrs.get(i);
+                int op = ins.op;
+                if (op == 0xB5) { // putfield
+                    if (!isNeighborsFieldRef(b, codeStart, ins, cp, thisClass, neighborsField)) {
+                        return false;
+                    }
+                    if (i < 2 || !isAloadSlot(b, codeStart, instrs.get(i - 2), 0)
+                            || !isAloadSlot(b, codeStart, instrs.get(i - 1), 1)) {
+                        return false;
+                    }
+                    putCount++;
+                } else if (op == 0xB4) { // getfield
+                    if (!isNeighborsFieldRef(b, codeStart, ins, cp, thisClass, neighborsField)) {
+                        return false;
+                    }
+                } else if (op == 0xB2 || op == 0xB3
+                        || op == 0xB6 || op == 0xB8 || op == 0xB9 || op == 0xBA
+                        || (op >= 0x4F && op <= 0x56)
+                        || op == 0xC2 || op == 0xC3) {
+                    return false;
+                } else if (op == 0xB7) { // invokespecial
+                    String[] mr = cp.memberRef(u16(b, codeStart + ins.oldPc + 1), CP_METHODREF);
+                    if (mr == null || !ILLEGAL_STATE_EX_INTERNAL.equals(mr[0])
+                            || !"<init>".equals(mr[1]) || !"()V".equals(mr[2])) {
+                        return false;
+                    }
+                } else if (op == 0xBB) { // new
+                    String cls = cp.classNameOrNull(u16(b, codeStart + ins.oldPc + 1));
+                    if (!ILLEGAL_STATE_EX_INTERNAL.equals(cls)) {
+                        return false;
+                    }
+                }
+            }
+            return putCount == 1;
+        }
+
+        private static boolean[] collectBlockedPcs(
+                byte[] b, int base, int attrLen, ConstantPool cp, int major,
+                int codeStart, int codeLen, List<Instr> instrs) {
+            boolean[] blocked = new boolean[codeLen + 1];
+            for (int i = 0; i < instrs.size(); i++) {
+                Instr ins = instrs.get(i);
+                int op = ins.op;
+                if ((op >= 0x99 && op <= 0xA8) || op == 0xC6 || op == 0xC7) {
+                    markPc(blocked, (long) ins.oldPc + s16(b, codeStart + ins.oldPc + 1));
+                } else if (op == 0xC8 || op == 0xC9) {
+                    markPc(blocked, (long) ins.oldPc + u32(b, codeStart + ins.oldPc + 1));
+                } else if (op == 0xAA) {
+                    int pad = 3 - (ins.oldPc & 3);
+                    int p = codeStart + ins.oldPc + 1 + pad;
+                    markPc(blocked, (long) ins.oldPc + u32(b, p));
+                    int low = u32(b, p + 4);
+                    int high = u32(b, p + 8);
+                    int count = high - low + 1;
+                    for (int k = 0; k < count; k++) {
+                        markPc(blocked, (long) ins.oldPc + u32(b, p + 12 + k * 4));
+                    }
+                } else if (op == 0xAB) {
+                    int pad = 3 - (ins.oldPc & 3);
+                    int p = codeStart + ins.oldPc + 1 + pad;
+                    markPc(blocked, (long) ins.oldPc + u32(b, p));
+                    int npairs = u32(b, p + 4);
+                    for (int k = 0; k < npairs; k++) {
+                        markPc(blocked, (long) ins.oldPc + u32(b, p + 8 + k * 8 + 4));
+                    }
+                }
+            }
+            int end = base + attrLen;
+            int pos = codeStart + codeLen;
+            if (pos > end - 2) {
+                return null;
+            }
+            int exCount = u16(b, pos);
+            pos += 2;
+            if (exCount * 8 > end - pos) {
+                return null;
+            }
+            for (int e = 0; e < exCount; e++) {
+                markPc(blocked, u16(b, pos));
+                markPc(blocked, u16(b, pos + 2));
+                markPc(blocked, u16(b, pos + 4));
+                pos += 8;
+            }
+            if (major >= 50) {
+                if (pos > end - 2) {
+                    return null;
+                }
+                int subCount = u16(b, pos);
+                pos += 2;
+                for (int s = 0; s < subCount; s++) {
+                    if (pos > end - 6) {
+                        return null;
+                    }
+                    String sn = cp.utf8(u16(b, pos));
+                    int sl = u32(b, pos + 2);
+                    pos += 6;
+                    if (sl < 0 || sl > end - pos) {
+                        return null;
+                    }
+                    if ("StackMapTable".equals(sn) && !markStackMapTargets(b, pos, sl, blocked)) {
+                        return null;
+                    }
+                    pos += sl;
+                }
+            }
+            return blocked;
+        }
+
+        private static void markPc(boolean[] blocked, long pc) {
+            if (pc >= 0L && pc < blocked.length) {
+                blocked[(int) pc] = true;
+            }
+        }
+
+        private static boolean markStackMapTargets(byte[] b, int pos, int len, boolean[] blocked) {
+            if (len < 2) {
+                return false;
+            }
+            int end = pos + len;
+            int n = u16(b, pos);
+            int p = pos + 2;
+            long prev = -1L;
+            for (int i = 0; i < n; i++) {
+                if (p >= end) {
+                    return false;
+                }
+                int tag = b[p++] & 0xFF;
+                int delta;
+                if (tag <= 63) {
+                    delta = tag;
+                } else if (tag <= 127) {
+                    delta = tag - 64;
+                } else if (tag == 247 || (tag >= 248 && tag <= 255)) {
+                    if (p > end - 2) {
+                        return false;
+                    }
+                    delta = u16(b, p);
+                    p += 2;
+                } else {
+                    return false;
+                }
+                long off = (i == 0) ? (long) delta : (prev + (long) delta + 1L);
+                markPc(blocked, off);
+                prev = off;
+                if ((tag >= 64 && tag <= 127) || tag == 247) {
+                    p = skipVerifType(b, p, end);
+                } else if (tag >= 252 && tag <= 254) {
+                    for (int k = 0; k < tag - 251 && p >= 0; k++) {
+                        p = skipVerifType(b, p, end);
+                    }
+                } else if (tag == 255) {
+                    if (p > end - 2) {
+                        return false;
+                    }
+                    int nl = u16(b, p);
+                    p += 2;
+                    for (int k = 0; k < nl && p >= 0; k++) {
+                        p = skipVerifType(b, p, end);
+                    }
+                    if (p < 0 || p > end - 2) {
+                        return false;
+                    }
+                    int ns = u16(b, p);
+                    p += 2;
+                    for (int k = 0; k < ns && p >= 0; k++) {
+                        p = skipVerifType(b, p, end);
+                    }
+                }
+                if (p < 0) {
+                    return false;
+                }
+            }
+            return p == end;
+        }
+
+        private static int skipVerifType(byte[] b, int p, int end) {
+            if (p >= end) {
+                return -1;
+            }
+            int vt = b[p++] & 0xFF;
+            if (vt <= 6) {
+                return p;
+            }
+            if (vt == 7 || vt == 8) {
+                return p <= end - 2 ? (p + 2) : -1;
+            }
+            return -1;
+        }
+
+        /**
+         * Matches {@code aload_0; getfield neighbors; iload p; aaload; iload v; aaload; areturn}
+         * sequences in {@code setValueInternal}. Returns {@code -1} if any {@code getfield} or
+         * {@code putfield} of {@code neighbors} falls outside a valid unbranched sequence. When
+         * {@code bridgeMr != 0}, rewrites each matched sequence in-place on {@code instrs}.
+         */
+        private static int countAndMatchReaderSeqs(
+                byte[] b, int codeStart, List<Instr> instrs, ConstantPool cp,
+                String thisClass, String neighborsField, boolean[] blocked, int bridgeMr) {
+            int n = instrs.size();
+            boolean[] matchedGet = new boolean[n];
+            int matchedCount = 0;
+            for (int k = 0; k + 6 < n; k++) {
+                Instr i0 = instrs.get(k);
+                Instr i1 = instrs.get(k + 1);
+                Instr i2 = instrs.get(k + 2);
+                Instr i3 = instrs.get(k + 3);
+                Instr i4 = instrs.get(k + 4);
+                Instr i5 = instrs.get(k + 5);
+                Instr i6 = instrs.get(k + 6);
+                if (i1.op == 0xB4
+                        && isNeighborsFieldRef(b, codeStart, i1, cp, thisClass, neighborsField)
+                        && isAloadSlot(b, codeStart, i0, 0)
+                        && isIload(b, codeStart, i2)
+                        && i3.op == 0x32
+                        && isIload(b, codeStart, i4)
+                        && i5.op == 0x32
+                        && i6.op == 0xB0
+                        && !blocked[i1.oldPc]
+                        && !blocked[i2.oldPc]
+                        && !blocked[i3.oldPc]
+                        && !blocked[i4.oldPc]
+                        && !blocked[i5.oldPc]) {
+                    matchedGet[k + 1] = true;
+                    matchedCount++;
+                    if (bridgeMr != 0) {
+                        i1.skip = true;
+                        i3.skip = true;
+                        i5.replaceMethodRef = bridgeMr;
+                        i5.replaceCheckcast = 0;
+                    }
+                    k += 6;
+                }
+            }
+            for (int i = 0; i < n; i++) {
+                Instr ins = instrs.get(i);
+                if ((ins.op == 0xB4 || ins.op == 0xB5)
+                        && isNeighborsFieldRef(b, codeStart, ins, cp, thisClass, neighborsField)
+                        && !matchedGet[i]) {
+                    return -1;
+                }
+            }
+            return matchedCount;
+        }
+
+        private static byte[] rewriteStateHolderMatrix(
+                byte[] classBytes, StateHolderMatrixPatch patch, boolean useOwner) {
+            int minor = u16(classBytes, 4);
+            int major = u16(classBytes, 6);
+            ConstantPool cp = ConstantPool.parse(classBytes, 8);
+            int pos = cp.endOffset;
+            int midStart = pos;
+            int thisClassIdx = u16(classBytes, pos + 2);
+            String thisClass = cp.className(thisClassIdx);
+            pos += 6;
+            int ifCount = u16(classBytes, pos);
+            pos += 2 + ifCount * 2;
+            pos = skipMembers(classBytes, pos); // fields
+            int midLen = pos - midStart;
+
+            int methodCount = u16(classBytes, pos);
+            pos += 2;
+            if (methodCount >= MAX_U2) {
+                throw new IllegalArgumentException("method_count overflow: " + (methodCount + 1));
+            }
+            Set<String> existingKeys = collectMethodKeys(classBytes, pos, methodCount, cp);
+            String bridgeDesc = "(L" + thisClass + ";II)" + OBJECT_DESC;
+            int seq = 0;
+            String bridgeName;
+            do {
+                bridgeName = GET_NEIGHBOR_BRIDGE_PREFIX + (seq++);
+            } while (!existingKeys.add(methodKey(bridgeName, bridgeDesc)));
+            int bridgeMr = cp.addMethodref(thisClass, bridgeName, bridgeDesc);
+
+            ByteArrayOutputStream methodsBody = new ByteArrayOutputStream(classBytes.length - pos + 192);
+            DataOutputStream mbdos = new DataOutputStream(methodsBody);
+            try {
+                for (int i = 0; i < methodCount; i++) {
+                    int mFlags = u16(classBytes, pos);
+                    int mNameIdx = u16(classBytes, pos + 2);
+                    int mDescIdx = u16(classBytes, pos + 4);
+                    int mAttrCount = u16(classBytes, pos + 6);
+                    pos += 8;
+                    String mName = cp.utf8(mNameIdx);
+                    String mDesc = cp.utf8(mDescIdx);
+                    boolean isInit = patch.initMethodName.equals(mName) && patch.initMethodDesc.equals(mDesc);
+                    boolean isReader = patch.readerMethodName.equals(mName) && patch.readerMethodDesc.equals(mDesc);
+
+                    mbdos.writeShort(mFlags);
+                    mbdos.writeShort(mNameIdx);
+                    mbdos.writeShort(mDescIdx);
+                    mbdos.writeShort(mAttrCount);
+
+                    for (int a = 0; a < mAttrCount; a++) {
+                        int aNameIdx = u16(classBytes, pos);
+                        int aLen = u32(classBytes, pos + 2);
+                        pos += 6;
+                        if ((isInit || isReader) && "Code".equals(cp.utf8(aNameIdx))) {
+                            byte[] patchedCode = isInit
+                                ? encodeInitNeighborsBody(cp, major, thisClass, patch, useOwner)
+                                : patchCodeAttr(
+                                    classBytes, pos, aLen, cp, major, mFlags, mName, mDesc,
+                                    null, null, null, null, thisClass, patch.neighborsFieldName, bridgeMr);
+                            if (patchedCode == null) {
+                                throw new IllegalStateException("StateHolder matrix rewrite produced no change on " + mName);
+                            }
+                            mbdos.writeShort(aNameIdx);
+                            mbdos.writeInt(patchedCode.length);
+                            mbdos.write(patchedCode);
+                        } else {
+                            mbdos.writeShort(aNameIdx);
+                            mbdos.writeInt(aLen);
+                            mbdos.write(classBytes, pos, aLen);
+                        }
+                        pos += aLen;
+                    }
+                }
+                mbdos.write(encodeGetNeighborBridge(cp, major, thisClass, patch, bridgeName, bridgeDesc));
+                mbdos.flush();
+
+                int tailStart = pos;
+                int tailLen = classBytes.length - tailStart;
+                ByteArrayOutputStream out = new ByteArrayOutputStream(classBytes.length + 384);
+                DataOutputStream dos = new DataOutputStream(out);
+                dos.writeInt(CLASS_MAGIC);
+                dos.writeShort(minor);
+                dos.writeShort(major);
+                cp.writeTo(dos);
+                dos.write(classBytes, midStart, midLen);
+                dos.writeShort(methodCount + 1);
+                methodsBody.writeTo(dos);
+                dos.write(classBytes, tailStart, tailLen);
+                dos.flush();
+                return out.toByteArray();
+            } catch (IOException e) {
+                throw new IllegalStateException("unexpected IO error while rewriting StateHolder", e);
+            }
+        }
+
+        private static void patchBranchS16(byte[] code, int branchPc, int targetPc) {
+            int delta = targetPc - branchPc;
+            if (delta < Short.MIN_VALUE || delta > Short.MAX_VALUE) {
+                throw new IllegalStateException("StateHolder branch overflow: " + delta);
+            }
+            code[branchPc + 1] = (byte) ((delta >>> 8) & 0xFF);
+            code[branchPc + 2] = (byte) (delta & 0xFF);
+        }
+
+        private static void writeSameFrame(DataOutputStream dos, int delta) throws IOException {
+            if (delta <= 63) {
+                dos.writeByte(delta);
+            } else {
+                dos.writeByte(251);
+                dos.writeShort(delta);
+            }
+        }
+
+        /**
+         * Encodes {@code initializeNeighbors(Object[][])} guarding double initialization,
+         * keeping vanilla's already-shared 0/1-row arrays (which 26.1.2 populates in place
+         * after calling {@code initializeNeighbors} on earlier single-property states), and
+         * installing a shared compact {@code SharedStateMatrix} for multi-property states
+         * ({@code length >= 2}) without retaining {@code this.neighbors} once {@code marrow$matrix}
+         * is bound.
+         */
+        private static byte[] encodeInitNeighborsBody(
+                ConstantPool cp, int major, String thisClass, StateHolderMatrixPatch patch, boolean useOwner)
+                throws IOException {
+            int nbrFr = cp.addFieldref(thisClass, patch.neighborsFieldName, STATE_HOLDER_NEIGHBORS_DESC);
+            int matFr = cp.addFieldref(thisClass, STATE_MATRIX_FIELD, STATE_MATRIX_DESC);
+            int iseCls = cp.addClass(ILLEGAL_STATE_EX_INTERNAL);
+            int iseInit = cp.addMethodref(ILLEGAL_STATE_EX_INTERNAL, "<init>", "()V");
+            int ownerFr = useOwner ? cp.addFieldref(thisClass, patch.ownerFieldName, OBJECT_DESC) : 0;
+            int installMr = cp.addMethodref(
+                patch.helperClass,
+                INSTALL_COMPACT_NEIGHBOR_MATRIX,
+                useOwner ? INSTALL_COMPACT_NEIGHBOR_MATRIX_OWNER_DESC : INSTALL_COMPACT_NEIGHBOR_MATRIX_DESC);
+
+            ByteArrayOutputStream code = new ByteArrayOutputStream(64);
+            code.write(0x2A); // aload_0
+            code.write(0xB4); code.write((nbrFr >>> 8) & 0xFF); code.write(nbrFr & 0xFF);
+            int jNbrNonNull = code.size();
+            code.write(0xC7); code.write(0); code.write(0); // ifnonnull throwPc
+            code.write(0x2A); // aload_0
+            code.write(0xB4); code.write((matFr >>> 8) & 0xFF); code.write(matFr & 0xFF);
+            int jMatNull = code.size();
+            code.write(0xC6); code.write(0); code.write(0); // ifnull checkLenPc
+
+            int throwPc = code.size();
+            code.write(0xBB); code.write((iseCls >>> 8) & 0xFF); code.write(iseCls & 0xFF);
+            code.write(0x59); // dup
+            code.write(0xB7); code.write((iseInit >>> 8) & 0xFF); code.write(iseInit & 0xFF);
+            code.write(0xBF); // athrow
+
+            int checkLenPc = code.size();
+            code.write(0x2B); // aload_1
+            int jArgNull = code.size();
+            code.write(0xC6); code.write(0); code.write(0); // ifnull storePc
+            code.write(0x2B); // aload_1
+            code.write(0xBE); // arraylength
+            code.write(0x05); // iconst_2
+            int jLenLt2 = code.size();
+            code.write(0xA1); code.write(0); code.write(0); // if_icmplt storePc
+            code.write(0x2A); // aload_0
+            if (useOwner) {
+                code.write(0x2A); // aload_0
+                code.write(0xB4); code.write((ownerFr >>> 8) & 0xFF); code.write(ownerFr & 0xFF);
+            }
+            code.write(0x2B); // aload_1
+            code.write(0xB8); code.write((installMr >>> 8) & 0xFF); code.write(installMr & 0xFF);
+            code.write(0x2A); // aload_0
+            code.write(0xB4); code.write((matFr >>> 8) & 0xFF); code.write(matFr & 0xFF);
+            int jUnbound = code.size();
+            code.write(0xC6); code.write(0); code.write(0); // ifnull storePc
+            code.write(0xB1); // return
+
+            int storePc = code.size();
+            code.write(0x2A); // aload_0
+            code.write(0x2B); // aload_1
+            code.write(0xB5); code.write((nbrFr >>> 8) & 0xFF); code.write(nbrFr & 0xFF);
+            code.write(0xB1); // return
+
+            byte[] codeBytes = code.toByteArray();
+            patchBranchS16(codeBytes, jNbrNonNull, throwPc);
+            patchBranchS16(codeBytes, jMatNull, checkLenPc);
+            patchBranchS16(codeBytes, jArgNull, storePc);
+            patchBranchS16(codeBytes, jLenLt2, storePc);
+            patchBranchS16(codeBytes, jUnbound, storePc);
+
+            ByteArrayOutputStream attr = new ByteArrayOutputStream(32 + codeBytes.length);
+            DataOutputStream dos = new DataOutputStream(attr);
+            dos.writeShort(useOwner ? 3 : 2); // max_stack
+            dos.writeShort(2); // max_locals
+            dos.writeInt(codeBytes.length);
+            dos.write(codeBytes);
+            dos.writeShort(0); // exception_table_length
+            if (major >= 50) {
+                ByteArrayOutputStream smtOut = new ByteArrayOutputStream(8);
+                DataOutputStream smtDos = new DataOutputStream(smtOut);
+                smtDos.writeShort(3);
+                writeSameFrame(smtDos, throwPc);
+                writeSameFrame(smtDos, checkLenPc - throwPc - 1);
+                writeSameFrame(smtDos, storePc - checkLenPc - 1);
+                smtDos.flush();
+                byte[] smt = smtOut.toByteArray();
+                dos.writeShort(1);
+                dos.writeShort(cp.addUtf8("StackMapTable"));
+                dos.writeInt(smt.length);
+                dos.write(smt);
+            } else {
+                dos.writeShort(0);
+            }
+            dos.flush();
+            return attr.toByteArray();
+        }
+
+        private static byte[] encodeGetNeighborBridge(
+                ConstantPool cp, int major, String thisClass, StateHolderMatrixPatch patch,
+                String bridgeName, String bridgeDesc) throws IOException {
+            int matFr = cp.addFieldref(thisClass, STATE_MATRIX_FIELD, STATE_MATRIX_DESC);
+            int idxFr = cp.addFieldref(thisClass, STATE_INDEX_FIELD, STATE_INDEX_DESC);
+            int nbrFr = cp.addFieldref(thisClass, patch.neighborsFieldName, STATE_HOLDER_NEIGHBORS_DESC);
+            int lookupMr = cp.addMethodref(patch.helperClass, LOOKUP_NEIGHBOR_MATRIX, LOOKUP_NEIGHBOR_MATRIX_DESC);
+            int objCls = cp.addClass(OBJECT_INTERNAL);
+
+            ByteArrayOutputStream code = new ByteArrayOutputStream(32);
+            code.write(0x2A); // aload_0
+            code.write(0xB4); code.write((matFr >>> 8) & 0xFF); code.write(matFr & 0xFF);
+            code.write(0x59); // dup
+            int jNull = code.size();
+            code.write(0xC6); code.write(0); code.write(0); // ifnull popPc
+            code.write(0x2A); // aload_0
+            code.write(0xB4); code.write((idxFr >>> 8) & 0xFF); code.write(idxFr & 0xFF);
+            code.write(0x1B); // iload_1
+            code.write(0x1C); // iload_2
+            code.write(0xB8); code.write((lookupMr >>> 8) & 0xFF); code.write(lookupMr & 0xFF);
+            code.write(0xB0); // areturn
+            int popPc = code.size();
+            code.write(0x57); // pop
+            code.write(0x2A); // aload_0
+            code.write(0xB4); code.write((nbrFr >>> 8) & 0xFF); code.write(nbrFr & 0xFF);
+            code.write(0x1B); // iload_1
+            code.write(0x32); // aaload
+            code.write(0x1C); // iload_2
+            code.write(0x32); // aaload
+            code.write(0xB0); // areturn
+
+            byte[] codeBytes = code.toByteArray();
+            patchBranchS16(codeBytes, jNull, popPc);
+
+            ByteArrayOutputStream codeAttr = new ByteArrayOutputStream(32 + codeBytes.length);
+            DataOutputStream cdos = new DataOutputStream(codeAttr);
+            cdos.writeShort(4); // max_stack (mat, stateIdx, propIdx, valIdx)
+            cdos.writeShort(3); // max_locals (self, propIdx, valIdx)
+            cdos.writeInt(codeBytes.length);
+            cdos.write(codeBytes);
+            cdos.writeShort(0); // exception_table_length
+            if (major >= 50) {
+                ByteArrayOutputStream smtOut = new ByteArrayOutputStream(8);
+                DataOutputStream smtDos = new DataOutputStream(smtOut);
+                smtDos.writeShort(1);
+                writeSameLocals1Object(smtDos, popPc, objCls);
+                smtDos.flush();
+                byte[] smt = smtOut.toByteArray();
+                cdos.writeShort(1);
+                cdos.writeShort(cp.addUtf8("StackMapTable"));
+                cdos.writeInt(smt.length);
+                cdos.write(smt);
+            } else {
+                cdos.writeShort(0);
+            }
+            cdos.flush();
+            byte[] codeAttrBytes = codeAttr.toByteArray();
+
+            ByteArrayOutputStream methodInfo = new ByteArrayOutputStream(14 + codeAttrBytes.length);
+            DataOutputStream mdos = new DataOutputStream(methodInfo);
+            mdos.writeShort(
+                ClassFilePatcherV2.ACC_PRIVATE
+                    | ClassFilePatcherV2.ACC_STATIC
+                    | ClassFilePatcherV2.ACC_SYNTHETIC);
+            mdos.writeShort(cp.addUtf8(bridgeName));
+            mdos.writeShort(cp.addUtf8(bridgeDesc));
+            mdos.writeShort(1);
+            mdos.writeShort(cp.addUtf8("Code"));
+            mdos.writeInt(codeAttrBytes.length);
+            mdos.write(codeAttrBytes);
+            mdos.flush();
+            return methodInfo.toByteArray();
+        }
+
         static byte[] apply(
                 byte[] classBytes,
                 List<HeadReturnVeto> headVetos,
@@ -2391,7 +3313,7 @@ public final class McptLowerer {
                             byte[] patchedCode = patchCodeAttr(
                                 classBytes, pos, aLen, cp, major, mFlags, mName, mDesc,
                                 mHeadVetos, mDedups, scanFields ? cpFieldRedirects : null,
-                                scanFields ? bridgePool : null);
+                                scanFields ? bridgePool : null, null, null, 0);
                             if (patchedCode != null) {
                                 mbdos.writeShort(aNameIdx);
                                 mbdos.writeInt(patchedCode.length);
@@ -2454,7 +3376,8 @@ public final class McptLowerer {
                 int methodFlags, String methodName, String methodDesc,
                 List<HeadReturnVeto> headVetos, List<ReturnDedup> dedups,
                 Map<Integer, FieldGetRedirect> cpFieldRedirects,
-                LazyGetBridgePool bridgePool) throws IOException {
+                LazyGetBridgePool bridgePool,
+                String matrixThisClass, String matrixNeighborsField, int matrixBridgeMr) throws IOException {
             if (attrLen < 12) {
                 throw new IllegalArgumentException("truncated Code attribute");
             }
@@ -2547,6 +3470,17 @@ public final class McptLowerer {
                     }
                     dedupSnippets.add(sn.toByteArray());
                 }
+            }
+
+            if (matrixBridgeMr != 0) {
+                boolean[] blocked = collectBlockedPcs(b, base, attrLen, cp, major, codeStart, codeLen, instrs);
+                if (blocked == null
+                        || countAndMatchReaderSeqs(
+                            b, codeStart, instrs, cp, matrixThisClass, matrixNeighborsField, blocked, matrixBridgeMr) <= 0) {
+                    return null;
+                }
+                headPeakStack = Math.max(headPeakStack, Math.max(3, maxStack + 1));
+                anyModified = true;
             }
 
             boolean[] validPc = new boolean[codeLen + 1];
@@ -2929,6 +3863,9 @@ public final class McptLowerer {
         }
 
         private static int relocatedLen(Instr ins, int newInstrPc) {
+            if (ins.skip) {
+                return 0;
+            }
             if (ins.replaceMethodRef != 0) {
                 return ins.replaceCheckcast != 0 ? 6 : 3;
             }
@@ -2943,6 +3880,9 @@ public final class McptLowerer {
         private static void emitRelocated(
                 ByteArrayOutputStream out, byte[] b, int absPos, Instr ins,
                 int[] slotMap, boolean[] validPc, int codeLen) {
+            if (ins.skip) {
+                return;
+            }
             if (ins.replaceMethodRef != 0) {
                 out.write(0xB8); // invokestatic
                 out.write((ins.replaceMethodRef >>> 8) & 0xFF);
@@ -3295,6 +4235,7 @@ public final class McptLowerer {
         private final Map<String, Integer> natCache = new HashMap<String, Integer>();
         private final Map<Integer, int[]> memberRef = new HashMap<Integer, int[]>();
         private final Map<String, Integer> methodCache = new HashMap<String, Integer>();
+        private final Map<String, Integer> fieldCache = new HashMap<String, Integer>();
 
         private ConstantPool(byte[] b, int countOffset) {
             require(b, countOffset, 2);
@@ -3403,7 +4344,7 @@ public final class McptLowerer {
             }
             for (Map.Entry<Integer, int[]> e : memberRef.entrySet()) {
                 int[] v = e.getValue();
-                if (v[0] == CP_METHODREF) {
+                if (v[0] == CP_METHODREF || v[0] == CP_FIELDREF) {
                     Integer cn = classNameIdx.get(Integer.valueOf(v[1]));
                     int[] nt = natRef.get(Integer.valueOf(v[2]));
                     if (cn != null && nt != null) {
@@ -3412,8 +4353,9 @@ public final class McptLowerer {
                         String ds = utf8ByIdx.get(Integer.valueOf(nt[1]));
                         if (own != null && nm != null && ds != null) {
                             String k = own + "\0" + nm + "\0" + ds;
-                            if (!methodCache.containsKey(k)) {
-                                methodCache.put(k, e.getKey());
+                            Map<String, Integer> cache = v[0] == CP_METHODREF ? methodCache : fieldCache;
+                            if (!cache.containsKey(k)) {
+                                cache.put(k, e.getKey());
                             }
                         }
                     }
@@ -3439,6 +4381,30 @@ public final class McptLowerer {
                 throw new IllegalArgumentException("missing CP_CLASS at index " + idx);
             }
             return utf8(nameIdx.intValue());
+        }
+
+        String classNameOrNull(int idx) {
+            Integer nameIdx = classNameIdx.get(Integer.valueOf(idx));
+            return nameIdx == null ? null : utf8ByIdx.get(nameIdx);
+        }
+
+        String[] memberRef(int idx, int expectedTag) {
+            int[] v = memberRef.get(Integer.valueOf(idx));
+            if (v == null || v[0] != expectedTag) {
+                return null;
+            }
+            Integer cn = classNameIdx.get(Integer.valueOf(v[1]));
+            int[] nt = natRef.get(Integer.valueOf(v[2]));
+            if (cn == null || nt == null) {
+                return null;
+            }
+            String own = utf8ByIdx.get(cn);
+            String nm = utf8ByIdx.get(Integer.valueOf(nt[0]));
+            String ds = utf8ByIdx.get(Integer.valueOf(nt[1]));
+            if (own == null || nm == null || ds == null) {
+                return null;
+            }
+            return new String[] { own, nm, ds };
         }
 
         Set<Integer> findMethodRefsByOwnersAndName(String methodName, String... owners) {
@@ -3636,6 +4602,24 @@ public final class McptLowerer {
             appended.write((dIdx >>> 8) & 0xFF);
             appended.write(dIdx & 0xFF);
             natCache.put(key, Integer.valueOf(idx));
+            return idx;
+        }
+
+        int addFieldref(String owner, String name, String desc) {
+            String key = owner + "\0" + name + "\0" + desc;
+            Integer existing = fieldCache.get(key);
+            if (existing != null) {
+                return existing.intValue();
+            }
+            int cIdx = addClass(owner);
+            int ntIdx = addNameAndType(name, desc);
+            int idx = allocIndex();
+            appended.write(CP_FIELDREF);
+            appended.write((cIdx >>> 8) & 0xFF);
+            appended.write(cIdx & 0xFF);
+            appended.write((ntIdx >>> 8) & 0xFF);
+            appended.write(ntIdx & 0xFF);
+            fieldCache.put(key, Integer.valueOf(idx));
             return idx;
         }
 

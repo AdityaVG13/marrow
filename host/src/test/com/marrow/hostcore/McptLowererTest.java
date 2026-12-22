@@ -21,10 +21,18 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
+import com.marrow.bridge.VesselRuntime;
+
 import java.lang.reflect.Array;
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
+import java.lang.reflect.Proxy;
+import java.net.URL;
+import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -81,6 +89,8 @@ public final class McptLowererTest {
         testHostDiagRingStderrEcho();
         testLiveBootSafetyAndAuditGates();
         testSubAttrOverflowAndBadOpcodeGuards();
+        testInvertVetoFlag();
+        testStateHolder26MatrixLowering();
         System.out.println("[McptLowererTest] OK: checks=" + passed
             + " classFileVerified=" + verifiedCount
             + (verifier25 == null ? " (JDK < 24: skipped ClassFile.verify)" : " (JDK 24+ verified)"));
@@ -1621,9 +1631,23 @@ public final class McptLowererTest {
                     HostDiagRing d26 = new HostDiagRing();
                     McptLowerer low26 = McptLowerer.compile(MC_26_1_2, false, true, SymbolTable.identity(MC_26_1_2), t26, d26);
 
-                    byte[] shRaw = readJarEntry(jf, "net/minecraft/world/level/block/state/StateHolder.class");
-                    byte[] shPatched = low26.transform("net/minecraft/world/level/block/state/StateHolder", shRaw);
-                    check(shPatched != null, "real 26.1.2 StateHolder patched (TAIL)");
+                    String shName = "net/minecraft/world/level/block/state/StateHolder";
+                    check(low26.lower(shName, null).hooks().isEmpty(),
+                        "real 26.1.2 StateHolder not downgraded to TAIL_HOOK");
+                    check(!hasDiag(d26, McptLowerer.DIAG_REPLACE_TABLE_TAIL_FALLBACK),
+                        "real 26.1.2 StateHolder logged no TAIL_HOOK fallback");
+                    byte[] shRaw = readJarEntry(jf, shName + ".class");
+                    byte[] shPatched = low26.transform(shName, shRaw);
+                    check(shPatched != null, "real 26.1.2 StateHolder patched with compact matrix reader/writer");
+                    String shLatin = new String(shPatched, StandardCharsets.ISO_8859_1);
+                    check(shLatin.contains("marrow$matrix") && shLatin.contains("marrow$stateIdx")
+                            && shLatin.contains("installCompactNeighborMatrix")
+                            && shLatin.contains("lookupNeighborMatrix")
+                            && shLatin.contains("marrow$getNeighbor$"),
+                        "real 26.1.2 StateHolder contains matrix fields, helpers, and neighbor bridge");
+                    check(low26.transform(shName, shPatched) == null,
+                        "real 26.1.2 StateHolder patch is idempotent");
+                    verify25WithJarFallback(shPatched, "real 26.1.2 StateHolder", jar26);
 
                     byte[] dfRaw = readJarEntry(jf, "net/minecraft/util/datafix/DataFixers.class");
                     byte[] dfPatched = low26.transform("net/minecraft/util/datafix/DataFixers", dfRaw);
@@ -2204,6 +2228,66 @@ public final class McptLowererTest {
         check(errs.isEmpty(), "ClassFile.verify(" + label + ")" + (errs.isEmpty() ? "" : ": " + errs.get(0)));
     }
 
+    @SuppressWarnings("unchecked")
+    private static void verify25WithJarFallback(byte[] bytes, String label, Path jarPath) throws Exception {
+        if (verifier25 == null) {
+            return;
+        }
+        try (URLClassLoader jarCl = new URLClassLoader(new URL[] { jarPath.toUri().toURL() },
+                McptLowererTest.class.getClassLoader())) {
+            Class<?> cfCls = Class.forName("java.lang.classfile.ClassFile");
+            Class<?> chrCls = Class.forName("java.lang.classfile.ClassHierarchyResolver");
+            Class<?> optCls = Class.forName("java.lang.classfile.ClassFile$Option");
+            Class<?> chrOptCls = Class.forName("java.lang.classfile.ClassFile$ClassHierarchyResolverOption");
+            Class<?> cdCls = Class.forName("java.lang.constant.ClassDesc");
+            Class<?> chiCls = Class.forName("java.lang.classfile.ClassHierarchyResolver$ClassHierarchyInfo");
+            Object resLoader = chrCls.getMethod("ofResourceParsing", ClassLoader.class).invoke(null, jarCl);
+            Object defRes = chrCls.getMethod("defaultResolver").invoke(null);
+            Object cdObject = cdCls.getMethod("of", String.class).invoke(null, "java.lang.Object");
+            final Object objInfo = chiCls.getMethod("ofClass", cdCls).invoke(null, cdObject);
+            Object fallback = Proxy.newProxyInstance(
+                chrCls.getClassLoader(),
+                new Class<?>[] { chrCls },
+                new InvocationHandler() {
+                    @Override
+                    public Object invoke(Object proxy, Method method, Object[] args) {
+                        return "getClassInfo".equals(method.getName()) ? objInfo : null;
+                    }
+                });
+            Object combined = chrCls.getMethod("orElse", chrCls).invoke(resLoader, defRes);
+            combined = chrCls.getMethod("orElse", chrCls).invoke(combined, fallback);
+            Object opt = chrOptCls.getMethod("of", chrCls).invoke(null, combined);
+            Object optArr = Array.newInstance(optCls, 1);
+            Array.set(optArr, 0, opt);
+            Object cf = cfCls.getMethod("of", optArr.getClass()).invoke(null, optArr);
+            List<VerifyError> errs = (List<VerifyError>) cfCls.getMethod("verify", byte[].class)
+                .invoke(cf, new Object[] { bytes });
+            verifiedCount++;
+            check(errs.isEmpty(), "ClassFile.verify(" + label + ")" + (errs.isEmpty() ? "" : ": " + errs.get(0)));
+        }
+    }
+
+    private static ClassLoader isolatedBundleLoader(final Map<String, byte[]> classes) {
+        return new ClassLoader(McptLowererTest.class.getClassLoader()) {
+            @Override
+            protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+                String internal = name.replace('.', '/');
+                byte[] raw = classes.get(internal);
+                if (raw != null) {
+                    Class<?> c = findLoadedClass(name);
+                    if (c == null) {
+                        c = defineClass(name, raw, 0, raw.length);
+                    }
+                    if (resolve) {
+                        resolveClass(c);
+                    }
+                    return c;
+                }
+                return super.loadClass(name, resolve);
+            }
+        };
+    }
+
     private static byte[] readClassBytes(Class<?> cls) throws IOException {
         String res = "/" + cls.getName().replace('.', '/') + ".class";
         InputStream in = cls.getResourceAsStream(res);
@@ -2388,6 +2472,456 @@ public final class McptLowererTest {
             badOpIae = true;
         }
         check(badOpIae, "McptLowerer rejects unknown opcode 0xFE with IAE");
+    }
+
+    private static void testInvertVetoFlag() throws Exception {
+        String owner = HookFixture.class.getName().replace('.', '/');
+        PatchTable table = McptPatchReader.read(buildMcpt(Arrays.asList(
+            spec(owner, "compute", "(IJD)I", RUNTIME_CLASS, "onVeto", "(Ljava/lang/Object;IJD)Z",
+                MC_1_21_1, MC_26_1_2, 10,
+                McptPatchReader.FLAG_PASS_THIS | McptPatchReader.FLAG_PASS_ARGS | McptLowerer.PATCH_FLAG_INVERT_VETO,
+                PatchKind.HEAD_VETO),
+            spec(owner, "staticMul", "(JI)J", RUNTIME_CLASS, "onStaticVeto", "(JI)Z",
+                MC_1_21_1, MC_26_1_2, 20,
+                McptPatchReader.FLAG_STATIC_TARGET | McptPatchReader.FLAG_PASS_ARGS | McptLowerer.PATCH_FLAG_INVERT_VETO,
+                PatchKind.LAZY_FIELD_INIT)
+        )));
+        McptLowerer lowerer = McptLowerer.compile(
+            MC_26_1_2, false, true, SymbolTable.identity(MC_26_1_2), table, new HostDiagRing());
+        ClassPlan plan = lowerer.lower(owner, null);
+        checkEq(2, plan.hooks().size(), "2 inverted veto hooks lowered");
+        check(plan.hooks().get(0).invertVeto && plan.hooks().get(1).invertVeto,
+            "PATCH_FLAG_INVERT_VETO sets MethodHook.invertVeto=true");
+
+        byte[] patched = lowerer.transform(owner, readClassBytes(HookFixture.class));
+        check(patched != null, "HookFixture inverted veto patched");
+        verify25(patched, "HookFixture-invertVeto", Collections.<String, byte[]>emptyMap());
+        check(methodHasOpcode(patched, "compute", 0x9A), "compute emits 0x9A (ifne)");
+        check(methodHasOpcode(patched, "staticMul", 0x9A), "staticMul emits 0x9A (ifne)");
+
+        Class<?> cls = defineIsolated(HookFixture.class.getName(), patched);
+        Object inst = cls.getDeclaredConstructor().newInstance();
+        Method compute = cls.getMethod("compute", int.class, long.class, double.class);
+        Method staticMul = cls.getMethod("staticMul", long.class, int.class);
+        Field bodyCalls = cls.getField("bodyCalls");
+
+        // true -> proceed to body.
+        TestVesselRuntime.reset();
+        TestVesselRuntime.vetoFlag = true;
+        checkEq(Integer.valueOf(10), compute.invoke(inst, Integer.valueOf(2), Long.valueOf(3L), Double.valueOf(5.0)),
+            "MCPT invert true -> compute proceeds");
+        checkEq(1, bodyCalls.getInt(inst), "compute body ran when helper returned true");
+        checkEq(Long.valueOf(21L), staticMul.invoke(null, Long.valueOf(7L), Integer.valueOf(3)),
+            "MCPT invert true -> staticMul proceeds");
+        checkEq(1, TestVesselRuntime.staticBodyCalls.get(), "staticMul body ran when helper returned true");
+
+        // false -> return early (default 0 / 0L).
+        TestVesselRuntime.reset();
+        TestVesselRuntime.vetoFlag = false;
+        checkEq(Integer.valueOf(0), compute.invoke(inst, Integer.valueOf(2), Long.valueOf(3L), Double.valueOf(5.0)),
+            "MCPT invert false -> compute returns 0 early");
+        checkEq(1, bodyCalls.getInt(inst), "compute body skipped when helper returned false");
+        checkEq(Long.valueOf(0L), staticMul.invoke(null, Long.valueOf(7L), Integer.valueOf(3)),
+            "MCPT invert false -> staticMul returns 0L early");
+        checkEq(0, TestVesselRuntime.staticBodyCalls.get(), "staticMul body skipped when helper returned false");
+    }
+
+    private static byte[] buildPropertyStubClass(String propInternal) throws IOException {
+        MiniClassBuilder cb = new MiniClassBuilder(52, propInternal);
+        int objInit = cb.methodRef("java/lang/Object", "<init>", "()V");
+        cb.addMethod(0x0001, "<init>", "()V", 1, 1,
+            new byte[] { 0x2A, (byte) 0xB7, (byte) (objInit >>> 8), (byte) objInit, (byte) 0xB1 }, null);
+        int intCls = cb.cls("java/lang/Integer");
+        int intVal = cb.methodRef("java/lang/Integer", "intValue", "()I");
+        cb.addMethod(0x0001, "getInternalIndex", "(Ljava/lang/Comparable;)I", 1, 2,
+            new byte[] {
+                0x2B,
+                (byte) 0xC0, (byte) (intCls >>> 8), (byte) intCls,
+                (byte) 0xB6, (byte) (intVal >>> 8), (byte) intVal,
+                (byte) 0xAC
+            }, null);
+        return cb.toBytes();
+    }
+
+    private static byte[] buildSyntheticStateHolder26(
+            String clsInternal, String propInternal,
+            String initName, String readerName, String nbrField, String ownerField,
+            int nbrFlags, boolean addExtraReader, boolean badReaderPattern, boolean extraInitPut) throws IOException {
+        MiniClassBuilder cb = new MiniClassBuilder(52, clsInternal);
+        int nbrFr = cb.fieldRef(clsInternal, nbrField, "[[Ljava/lang/Object;");
+        cb.addField(nbrFlags, nbrField, "[[Ljava/lang/Object;");
+        int ownerFr = 0;
+        if (ownerField != null) {
+            cb.addField(0x0014, ownerField, "Ljava/lang/Object;"); // protected final
+            ownerFr = cb.fieldRef(clsInternal, ownerField, "Ljava/lang/Object;");
+        }
+        int extraFr = 0;
+        if (extraInitPut) {
+            cb.addField(0x0002, "extraFlag", "I");
+            extraFr = cb.fieldRef(clsInternal, "extraFlag", "I");
+        }
+        int objInit = cb.methodRef("java/lang/Object", "<init>", "()V");
+        if (ownerField != null) {
+            cb.addMethod(0x0001, "<init>", "(Ljava/lang/Object;)V", 2, 2,
+                new byte[] {
+                    0x2A, (byte) 0xB7, (byte) (objInit >>> 8), (byte) objInit,
+                    0x2A, 0x2B, (byte) 0xB5, (byte) (ownerFr >>> 8), (byte) ownerFr,
+                    (byte) 0xB1
+                }, null);
+        } else {
+            cb.addMethod(0x0001, "<init>", "()V", 1, 1,
+                new byte[] { 0x2A, (byte) 0xB7, (byte) (objInit >>> 8), (byte) objInit, (byte) 0xB1 }, null);
+        }
+
+        // initializeNeighbors(Object[][]): if (this.neighbors != null) throw new IllegalStateException(); this.neighbors = arg1;
+        int iseCls = cb.cls("java/lang/IllegalStateException");
+        int iseInit = cb.methodRef("java/lang/IllegalStateException", "<init>", "()V");
+        ByteArrayOutputStream initCode = new ByteArrayOutputStream();
+        initCode.write(0x2A);
+        initCode.write(0xB4); initCode.write(nbrFr >>> 8); initCode.write(nbrFr);
+        initCode.write(0xC6); initCode.write(0); initCode.write(11); // ifnull 15
+        initCode.write(0xBB); initCode.write(iseCls >>> 8); initCode.write(iseCls);
+        initCode.write(0x59);
+        initCode.write(0xB7); initCode.write(iseInit >>> 8); initCode.write(iseInit);
+        initCode.write(0xBF);
+        if (extraInitPut) {
+            initCode.write(0x2A);
+            initCode.write(0x04);
+            initCode.write(0xB5); initCode.write(extraFr >>> 8); initCode.write(extraFr);
+        }
+        initCode.write(0x2A);
+        initCode.write(0x2B);
+        initCode.write(0xB5); initCode.write(nbrFr >>> 8); initCode.write(nbrFr);
+        initCode.write(0xB1);
+        cb.addMethod(0x0001, initName, "([[Ljava/lang/Object;)V", 2, 2,
+            initCode.toByteArray(), new byte[] { 0, 1, 15 });
+
+        // private Object setValueInternal(Property, int, Comparable)
+        String readerDesc = "(L" + propInternal + ";ILjava/lang/Comparable;)Ljava/lang/Object;";
+        int getIdxMr = cb.methodRef(propInternal, "getInternalIndex", "(Ljava/lang/Comparable;)I");
+        int iaeCls = cb.cls("java/lang/IllegalArgumentException");
+        int iaeInit = cb.methodRef("java/lang/IllegalArgumentException", "<init>", "()V");
+        ByteArrayOutputStream rc = new ByteArrayOutputStream();
+        rc.write(0x2B); // 0: aload_1
+        rc.write(0x2D); // 1: aload_3
+        rc.write(0xB6); rc.write(getIdxMr >>> 8); rc.write(getIdxMr); // 2: invokevirtual getInternalIndex
+        rc.write(0x36); rc.write(4); // 5: istore 4
+        rc.write(0x15); rc.write(4); // 7: iload 4
+        rc.write(0x9C); rc.write(0); rc.write(11); // 9: ifge 20
+        rc.write(0xBB); rc.write(iaeCls >>> 8); rc.write(iaeCls); // 12
+        rc.write(0x59); // 15
+        rc.write(0xB7); rc.write(iaeInit >>> 8); rc.write(iaeInit); // 16
+        rc.write(0xBF); // 19: athrow
+        // 20:
+        if (!badReaderPattern) {
+            rc.write(0x2A); // 20: aload_0
+            rc.write(0xB4); rc.write(nbrFr >>> 8); rc.write(nbrFr); // 21: getfield neighbors
+            rc.write(0x1C); // 24: iload_2
+            rc.write(0x32); // 25: aaload
+            rc.write(0x15); rc.write(4); // 26: iload 4
+            rc.write(0x32); // 28: aaload
+            rc.write(0xB0); // 29: areturn
+        } else {
+            rc.write(0x2A);
+            rc.write(0xB4); rc.write(nbrFr >>> 8); rc.write(nbrFr);
+            rc.write(0x3A); rc.write(5); // astore 5 (breaks direct pattern)
+            rc.write(0x19); rc.write(5);
+            rc.write(0x1C);
+            rc.write(0x32);
+            rc.write(0x15); rc.write(4);
+            rc.write(0x32);
+            rc.write(0xB0);
+        }
+        // StackMapTable: append_frame (252) at pc=20, [int]
+        byte[] rSmt = new byte[] { 0, 1, (byte) 252, 0, 20, 1 };
+        cb.addMethod(0x0002, readerName, readerDesc, 2, badReaderPattern ? 6 : 5, rc.toByteArray(), rSmt);
+
+        // Public wrapper callReader -> setValueInternal
+        int readerMr = cb.methodRef(clsInternal, readerName, readerDesc);
+        cb.addMethod(0x0001, "callReader", readerDesc, 4, 4,
+            new byte[] {
+                0x2A, 0x2B, 0x1C, 0x2D,
+                (byte) 0xB7, (byte) (readerMr >>> 8), (byte) readerMr,
+                (byte) 0xB0
+            }, null);
+
+        if (addExtraReader) {
+            cb.addMethod(0x0001, "leak", "()[[Ljava/lang/Object;", 1, 1,
+                new byte[] { 0x2A, (byte) 0xB4, (byte) (nbrFr >>> 8), (byte) nbrFr, (byte) 0xB0 }, null);
+        }
+        return cb.toBytes();
+    }
+
+    private static byte[] appendEmptyClassAttr(byte[] cf, String attrName) throws IOException {
+        // Appends a Utf8 CP entry and a 2-byte zero-count NestMembers attribute (valid classfile tail).
+        int cpCount = u16(cf, 8);
+        int p = 10;
+        for (int i = 1; i < cpCount; i++) {
+            int tag = cf[p++] & 0xFF;
+            if (tag == 1) {
+                p += 2 + u16(cf, p);
+            } else if (tag == 5 || tag == 6) {
+                p += 8; i++;
+            } else if (tag == 3 || tag == 4 || tag == 9 || tag == 10 || tag == 11 || tag == 12 || tag == 17 || tag == 18) {
+                p += 4;
+            } else if (tag == 15) {
+                p += 3;
+            } else {
+                p += 2;
+            }
+        }
+        int cpEnd = p;
+        byte[] nameBytes = attrName.getBytes(StandardCharsets.UTF_8);
+        ByteArrayOutputStream out = new ByteArrayOutputStream(cf.length + 16 + nameBytes.length);
+        DataOutputStream d = new DataOutputStream(out);
+        d.write(cf, 0, 8);
+        d.writeShort(cpCount + 1);
+        d.write(cf, 10, cpEnd - 10);
+        d.writeByte(1); d.writeShort(nameBytes.length); d.write(nameBytes);
+        // Copy everything up to the trailing 2-byte class attributes_count (assumed 0 from MiniClassBuilder).
+        d.write(cf, cpEnd, cf.length - cpEnd - 2);
+        d.writeShort(1);
+        d.writeShort(cpCount);
+        d.writeInt(2);
+        d.writeShort(0);
+        d.flush();
+        return out.toByteArray();
+    }
+
+    private static void testStateHolder26MatrixLowering() throws Exception {
+        String shInternal = "net/minecraft/world/level/block/state/StateHolder";
+        String propInternal = "net/minecraft/world/level/block/state/properties/Property";
+        byte[] propBytes = buildPropertyStubClass(propInternal);
+        byte[] shOrig = buildSyntheticStateHolder26(
+            shInternal, propInternal, "initializeNeighbors", "setValueInternal", "neighbors", "owner",
+            0x0002, false, false, false);
+        Map<String, byte[]> extra = Collections.singletonMap(propInternal, propBytes);
+        verify25(shOrig, "SynthStateHolder26 orig", extra);
+
+        PatchTable table = McptPatchReader.read(buildMcpt(Collections.singletonList(
+            spec(shInternal, "initializeNeighbors", "([[Ljava/lang/Object;)V",
+                "com/marrow/bridge/VesselRuntime", "installCompactNeighborMatrix", "(Ljava/lang/Object;[[Ljava/lang/Object;)V",
+                MC_26_1_2, MC_26_1_2, 100,
+                McptPatchReader.FLAG_PASS_THIS | McptPatchReader.FLAG_PASS_ARGS | McptPatchReader.FLAG_OPTIONAL,
+                PatchKind.REPLACE_FIELD_TABLE))));
+
+        HostDiagRing diag = new HostDiagRing();
+        McptLowerer lowerer = McptLowerer.compile(
+            MC_26_1_2, false, true, SymbolTable.identity(MC_26_1_2), table, diag);
+        ClassPlan plan = lowerer.lower(shInternal, null);
+        check(!plan.isEmpty(), "26.1.2 StateHolder plan is non-empty");
+        check(plan.hooks().isEmpty(), "26.1.2 StateHolder has 0 TAIL fallback hooks");
+        check(!hasDiag(diag, McptLowerer.DIAG_REPLACE_TABLE_TAIL_FALLBACK), "no TAIL_HOOK fallback diag");
+
+        byte[] shPatched = lowerer.transform(shInternal, shOrig);
+        check(shPatched != null, "SynthStateHolder26 patched");
+        verify25(shPatched, "SynthStateHolder26 patched", extra);
+        check(lowerer.transform(shInternal, shPatched) == null, "SynthStateHolder26 transform is idempotent");
+        check(!hasDiag(diag, McptLowerer.DIAG_STATE_HOLDER_UNVERIFIED), "no unverified diag on valid or idempotent patch");
+
+        // Live execution against real VesselRuntime.
+        VesselRuntime.clearInstalledStateFallbackForTest();
+        Map<String, byte[]> bundle = new HashMap<String, byte[]>();
+        bundle.put(propInternal, propBytes);
+        bundle.put(shInternal, shPatched);
+        ClassLoader cl = isolatedBundleLoader(bundle);
+        Class<?> propCls = cl.loadClass(propInternal.replace('/', '.'));
+        Class<?> shCls = cl.loadClass(shInternal.replace('/', '.'));
+        Object prop = propCls.getConstructor().newInstance();
+        Constructor<?> ctor = shCls.getConstructor(Object.class);
+        Method init = shCls.getMethod("initializeNeighbors", Object[][].class);
+        Method callReader = shCls.getMethod("callReader", propCls, int.class, Comparable.class);
+        Field nbrField = shCls.getDeclaredField("neighbors");
+        nbrField.setAccessible(true);
+        Field matField = shCls.getField("marrow$matrix");
+
+        // 1. Singleton (length 0): retains shared empty array, double-init throws ISE.
+        Object singleton = ctor.newInstance(new Object());
+        Object[][] empty = new Object[0][0];
+        init.invoke(singleton, new Object[] { empty });
+        check(nbrField.get(singleton) == empty && matField.get(singleton) == null,
+            "singleton retains shared empty array with null marrow$matrix");
+        boolean singleIse = false;
+        try {
+            init.invoke(singleton, new Object[] { empty });
+        } catch (InvocationTargetException ite) {
+            singleIse = ite.getCause() instanceof IllegalStateException;
+        }
+        check(singleIse, "singleton double initializeNeighbors throws IllegalStateException");
+
+        // 2. Single-property (StateDefinition.createSinglePropertyStates incremental fill pattern).
+        Object singleOwner = new Object();
+        Object[] row = new Object[3];
+        Object[][] singleMat = new Object[][] { row };
+        Object[] sp = new Object[3];
+        for (int i = 0; i < 3; i++) {
+            sp[i] = ctor.newInstance(singleOwner);
+            row[i] = sp[i];
+            init.invoke(sp[i], new Object[] { singleMat });
+        }
+        check(callReader.invoke(sp[0], prop, Integer.valueOf(0), Integer.valueOf(2)) == sp[2],
+            "single-property incremental fill resolves sp[0]->sp[2] without null");
+        check(callReader.invoke(sp[2], prop, Integer.valueOf(0), Integer.valueOf(0)) == sp[0],
+            "single-property incremental fill resolves sp[2]->sp[0]");
+        check(matField.get(sp[0]) == null && nbrField.get(sp[0]) == singleMat,
+            "single-property retains shared 1-row matrix without duplicating");
+
+        // 3. Multi-property (2x3 = 6 states) initialized in non-adjacent HashMap-like order.
+        Object multiOwner = new Object();
+        Object[][] grid = new Object[2][3];
+        for (int r = 0; r < 2; r++) {
+            for (int c = 0; c < 3; c++) {
+                grid[r][c] = ctor.newInstance(multiOwner);
+            }
+        }
+        int[] order = new int[] { 0, 5, 2, 3, 4, 1 };
+        for (int oi = 0; oi < order.length; oi++) {
+            int r = order[oi] / 3;
+            int c = order[oi] % 3;
+            Object[][] m = new Object[][] {
+                new Object[] { grid[0][c], grid[1][c] },
+                new Object[] { grid[r][0], grid[r][1], grid[r][2] }
+            };
+            init.invoke(grid[r][c], new Object[] { m });
+        }
+        Object shared = matField.get(grid[0][0]);
+        check(shared != null, "multi-property installed marrow$matrix");
+        for (int r = 0; r < 2; r++) {
+            for (int c = 0; c < 3; c++) {
+                Object st = grid[r][c];
+                check(nbrField.get(st) == null, "multi-property drops vanilla neighbors[][] (" + r + "," + c + ")");
+                check(matField.get(st) == shared, "all 6 states share one SharedStateMatrix (" + r + "," + c + ")");
+                for (int nr = 0; nr < 2; nr++) {
+                    check(callReader.invoke(st, prop, Integer.valueOf(0), Integer.valueOf(nr)) == grid[nr][c],
+                        "lookup prop 0 (" + r + "," + c + ")->" + nr);
+                }
+                for (int nc = 0; nc < 3; nc++) {
+                    check(callReader.invoke(st, prop, Integer.valueOf(1), Integer.valueOf(nc)) == grid[r][nc],
+                        "lookup prop 1 (" + r + "," + c + ")->" + nc);
+                }
+            }
+        }
+        boolean badValIae = false;
+        try {
+            callReader.invoke(grid[0][0], prop, Integer.valueOf(0), Integer.valueOf(-1));
+        } catch (InvocationTargetException ite) {
+            badValIae = ite.getCause() instanceof IllegalArgumentException;
+        }
+        check(badValIae, "setValueInternal negative internal index still throws IllegalArgumentException");
+        boolean multiIse = false;
+        try {
+            init.invoke(grid[0][0], new Object[] { empty });
+        } catch (InvocationTargetException ite) {
+            multiIse = ite.getCause() instanceof IllegalStateException;
+        }
+        check(multiIse, "multi-property double initializeNeighbors throws IllegalStateException");
+
+        // 4. Null stateFieldBinder fallback: marrow$matrix stays null, so neighbors is retained and reads succeed.
+        VesselRuntime.StateFieldBinder prevBinder = VesselRuntime.stateFieldBinder;
+        try {
+            VesselRuntime.stateFieldBinder = null;
+            Object fbOwner = new Object();
+            Object[][] fbGrid = new Object[2][2];
+            for (int r = 0; r < 2; r++) {
+                for (int c = 0; c < 2; c++) {
+                    fbGrid[r][c] = ctor.newInstance(fbOwner);
+                }
+            }
+            for (int r = 0; r < 2; r++) {
+                for (int c = 0; c < 2; c++) {
+                    init.invoke(fbGrid[r][c], new Object[] { new Object[][] {
+                        new Object[] { fbGrid[0][c], fbGrid[1][c] },
+                        new Object[] { fbGrid[r][0], fbGrid[r][1] }
+                    } });
+                }
+            }
+            check(matField.get(fbGrid[0][0]) == null && nbrField.get(fbGrid[0][0]) != null,
+                "unbound stateFieldBinder retains neighbors instead of leaving null");
+            check(callReader.invoke(fbGrid[0][0], prop, Integer.valueOf(1), Integer.valueOf(1)) == fbGrid[0][1],
+                "unbound stateFieldBinder lookup succeeds via fallback");
+        } finally {
+            VesselRuntime.stateFieldBinder = prevBinder;
+            VesselRuntime.clearInstalledStateFallbackForTest();
+        }
+
+        // 5. No-owner variant (2-arg installCompactNeighborMatrix) still lowers and verifies.
+        byte[] noOwnerRaw = buildSyntheticStateHolder26(
+            shInternal, propInternal, "initializeNeighbors", "setValueInternal", "neighbors", null,
+            0x0002, false, false, false);
+        byte[] noOwnerPatched = lowerer.transform(shInternal, noOwnerRaw);
+        check(noOwnerPatched != null, "no-owner StateHolder patched");
+        verify25(noOwnerPatched, "SynthStateHolder26 no-owner", extra);
+
+        // 6. Unverified bytecode variants return null and log DIAG_STATE_HOLDER_UNVERIFIED (never TAIL_HOOK).
+        byte[][] badVariants = new byte[][] {
+            buildSyntheticStateHolder26(shInternal, propInternal, "initializeNeighbors", "setValueInternal",
+                "neighbors", "owner", 0x0001, false, false, false), // public neighbors
+            buildSyntheticStateHolder26(shInternal, propInternal, "initializeNeighbors", "setValueInternal",
+                "neighbors", "owner", 0x0002, true, false, false),  // extra reader method
+            buildSyntheticStateHolder26(shInternal, propInternal, "initializeNeighbors", "setValueInternal",
+                "neighbors", "owner", 0x0002, false, true, false),  // altered reader bytecode
+            buildSyntheticStateHolder26(shInternal, propInternal, "initializeNeighbors", "setValueInternal",
+                "neighbors", "owner", 0x0002, false, false, true),  // extra putfield in initializeNeighbors
+            appendEmptyClassAttr(shOrig, "NestMembers")             // nestmate access possible
+        };
+        String[] badLabels = new String[] {
+            "public neighbors", "extra reader", "altered reader bytecode", "extra putfield in init", "NestMembers"
+        };
+        for (int i = 0; i < badVariants.length; i++) {
+            HostDiagRing bd = new HostDiagRing();
+            McptLowerer bl = McptLowerer.compile(MC_26_1_2, false, true, SymbolTable.identity(MC_26_1_2), table, bd);
+            check(bl.transform(shInternal, badVariants[i]) == null,
+                "unverified StateHolder rejected cleanly: " + badLabels[i]);
+            check(hasDiag(bd, McptLowerer.DIAG_STATE_HOLDER_UNVERIFIED),
+                "DIAG_STATE_HOLDER_UNVERIFIED logged: " + badLabels[i]);
+            check(!hasDiag(bd, McptLowerer.DIAG_REPLACE_TABLE_TAIL_FALLBACK),
+                "no TAIL_HOOK fallback on unverified: " + badLabels[i]);
+        }
+
+        // 7. Non-identity MVMAP without setValueInternal/neighbors skips cleanly without TAIL_HOOK duplication.
+        SymbolTable partialSym = SymbolTable.parse(buildMvmap(MC_1_21_1,
+            new String[][] { { shInternal, "fake/StateHolderObf" } },
+            new String[0][],
+            new String[][] { { shInternal, "initializeNeighbors", "([[Ljava/lang/Object;)V", "initNbrs", "([[Ljava/lang/Object;)V" } }));
+        PatchTable wideTable = McptPatchReader.read(buildMcpt(Collections.singletonList(
+            spec(shInternal, "initializeNeighbors", "([[Ljava/lang/Object;)V",
+                "com/marrow/bridge/VesselRuntime", "installCompactNeighborMatrix", "(Ljava/lang/Object;[[Ljava/lang/Object;)V",
+                MC_1_21_1, MC_26_1_2, 100,
+                McptPatchReader.FLAG_PASS_THIS | McptPatchReader.FLAG_PASS_ARGS,
+                PatchKind.REPLACE_FIELD_TABLE))));
+        HostDiagRing pd = new HostDiagRing();
+        McptLowerer pl = McptLowerer.compile(MC_1_21_1, false, true, partialSym, wideTable, pd);
+        checkEq(0, pl.activeEntryCount(), "partial MVMAP initializeNeighbors not left active");
+        checkEq(1, pl.skippedCount(), "partial MVMAP initializeNeighbors counted as skipped");
+        check(pl.lower("fake/StateHolderObf", null).hooks().isEmpty(), "partial MVMAP emits 0 TAIL hooks");
+        check(hasDiag(pd, McptLowerer.DIAG_STATE_HOLDER_UNVERIFIED), "partial MVMAP logs DIAG_STATE_HOLDER_UNVERIFIED");
+        check(!hasDiag(pd, McptLowerer.DIAG_REPLACE_TABLE_TAIL_FALLBACK), "partial MVMAP emits no TAIL_HOOK fallback");
+
+        // 8. Non-identity MVMAP with full setValueInternal + neighbors + owner lowers and verifies.
+        String fakeProp = "fake/PropObf";
+        SymbolTable fullSym = SymbolTable.parse(buildMvmap(MC_1_21_1,
+            new String[][] {
+                { shInternal, "fake/StateHolderObf" },
+                { propInternal, fakeProp }
+            },
+            new String[][] {
+                { shInternal, "neighbors", "nbrField", "[[Ljava/lang/Object;" },
+                { shInternal, "owner", "ownerField", "Ljava/lang/Object;" }
+            },
+            new String[][] {
+                { shInternal, "initializeNeighbors", "([[Ljava/lang/Object;)V", "initNbrs", "([[Ljava/lang/Object;)V" },
+                { shInternal, "setValueInternal",
+                  "(Lnet/minecraft/world/level/block/state/properties/Property;ILjava/lang/Comparable;)Ljava/lang/Object;",
+                  "setValInt", "(L" + fakeProp + ";ILjava/lang/Comparable;)Ljava/lang/Object;" }
+            }));
+        byte[] fakePropBytes = buildPropertyStubClass(fakeProp);
+        byte[] fakeShRaw = buildSyntheticStateHolder26(
+            "fake/StateHolderObf", fakeProp, "initNbrs", "setValInt", "nbrField", "ownerField",
+            0x0002, false, false, false);
+        McptLowerer fl = McptLowerer.compile(MC_1_21_1, false, true, fullSym, wideTable, new HostDiagRing());
+        byte[] fakeShPatched = fl.transform("fake/StateHolderObf", fakeShRaw);
+        check(fakeShPatched != null, "mapped StateHolderObf patched");
+        verify25(fakeShPatched, "fake/StateHolderObf patched", Collections.singletonMap(fakeProp, fakePropBytes));
     }
 
     private static void checkEq(int expected, int actual, String msg) {

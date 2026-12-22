@@ -418,6 +418,8 @@ public final class ClassFilePatcherV2 {
         public final boolean hasPrevSipush;
         public final int prevSipush;
         public final boolean vetoReturnTrue;
+        /** When {@code true} on {@link Point#HEAD_VETO}, emits {@code ifne} (returns early on {@code false}/zero). */
+        public final boolean invertVeto;
         public final String targetOwner;
         public final String targetName;
         public final String targetDesc;
@@ -426,7 +428,7 @@ public final class ClassFilePatcherV2 {
         private MethodHook(
                 String methodName, String methodDesc, Point point,
                 String matchOwner, String matchName, String matchDesc,
-                boolean hasPrevSipush, int prevSipush, boolean vetoReturnTrue,
+                boolean hasPrevSipush, int prevSipush, boolean vetoReturnTrue, boolean invertVeto,
                 String targetOwner, String targetName, String targetDesc,
                 Arg... args) {
             requireNonEmpty(methodName, "methodName");
@@ -487,6 +489,7 @@ public final class ClassFilePatcherV2 {
             this.hasPrevSipush = hasPrevSipush;
             this.prevSipush = prevSipush;
             this.vetoReturnTrue = vetoReturnTrue;
+            this.invertVeto = invertVeto;
             this.targetOwner = targetOwner;
             this.targetName = targetName;
             this.targetDesc = targetDesc;
@@ -494,7 +497,7 @@ public final class ClassFilePatcherV2 {
         }
 
         public static MethodHook head(String m, String d, String own, String nm, String ds, Arg... args) {
-            return new MethodHook(m, d, Point.HEAD, null, null, null, false, 0, false, own, nm, ds, args);
+            return new MethodHook(m, d, Point.HEAD, null, null, null, false, 0, false, false, own, nm, ds, args);
         }
 
         /**
@@ -503,7 +506,7 @@ public final class ClassFilePatcherV2 {
          * or {@code null}) when the static helper returns a non-zero value.
          */
         public static MethodHook headVeto(String m, String d, String own, String nm, String ds, Arg... args) {
-            return new MethodHook(m, d, Point.HEAD_VETO, null, null, null, false, 0, false, own, nm, ds, args);
+            return new MethodHook(m, d, Point.HEAD_VETO, null, null, null, false, 0, false, false, own, nm, ds, args);
         }
 
         /**
@@ -512,29 +515,44 @@ public final class ClassFilePatcherV2 {
          */
         public static MethodHook headVeto(
                 String m, String d, String own, String nm, String ds, boolean returnTrueOnVeto, Arg... args) {
-            return new MethodHook(m, d, Point.HEAD_VETO, null, null, null, false, 0, returnTrueOnVeto, own, nm, ds, args);
+            return new MethodHook(
+                m, d, Point.HEAD_VETO, null, null, null, false, 0, returnTrueOnVeto, false, own, nm, ds, args);
+        }
+
+        /**
+         * Inserts a {@code HEAD} guard that returns immediately when the static boolean/int
+         * helper returns non-zero ({@code invertVeto == false}, emitting {@code ifeq}) or zero
+         * ({@code invertVeto == true}, emitting {@code ifne}). When {@code returnTrueOnVeto}
+         * is {@code true}, returns {@code true}/{@code 1}; otherwise returns the default value
+         * for {@code d}.
+         */
+        public static MethodHook headVeto(
+                String m, String d, String own, String nm, String ds,
+                boolean returnTrueOnVeto, boolean invertVeto, Arg... args) {
+            return new MethodHook(
+                m, d, Point.HEAD_VETO, null, null, null, false, 0, returnTrueOnVeto, invertVeto, own, nm, ds, args);
         }
 
         public static MethodHook tail(String m, String d, String own, String nm, String ds, Arg... args) {
-            return new MethodHook(m, d, Point.TAIL, null, null, null, false, 0, false, own, nm, ds, args);
+            return new MethodHook(m, d, Point.TAIL, null, null, null, false, 0, false, false, own, nm, ds, args);
         }
 
         public static MethodHook beforeInvoke(
                 String m, String d, String mo, String mn, String md,
                 String own, String nm, String ds, Arg... args) {
-            return new MethodHook(m, d, Point.BEFORE_INVOKE, mo, mn, md, false, 0, false, own, nm, ds, args);
+            return new MethodHook(m, d, Point.BEFORE_INVOKE, mo, mn, md, false, 0, false, false, own, nm, ds, args);
         }
 
         public static MethodHook beforeInvokeWithSipush(
                 String m, String d, String mo, String mn, String md, int sipushVal,
                 String own, String nm, String ds, Arg... args) {
-            return new MethodHook(m, d, Point.BEFORE_INVOKE, mo, mn, md, true, sipushVal, false, own, nm, ds, args);
+            return new MethodHook(m, d, Point.BEFORE_INVOKE, mo, mn, md, true, sipushVal, false, false, own, nm, ds, args);
         }
 
         public static MethodHook afterInvoke(
                 String m, String d, String mo, String mn, String md,
                 String own, String nm, String ds, Arg... args) {
-            return new MethodHook(m, d, Point.AFTER_INVOKE, mo, mn, md, false, 0, false, own, nm, ds, args);
+            return new MethodHook(m, d, Point.AFTER_INVOKE, mo, mn, md, false, 0, false, false, own, nm, ds, args);
         }
 
         /**
@@ -545,7 +563,7 @@ public final class ClassFilePatcherV2 {
         public static MethodHook redirectInvoke(
                 String m, String d, String mo, String mn, String md,
                 String own, String nm, String ds) {
-            return new MethodHook(m, d, Point.REDIRECT_INVOKE, mo, mn, md, false, 0, false, own, nm, ds);
+            return new MethodHook(m, d, Point.REDIRECT_INVOKE, mo, mn, md, false, 0, false, false, own, nm, ds);
         }
 
         int argStackSlots() {
@@ -577,17 +595,20 @@ public final class ClassFilePatcherV2 {
             out.write((mr >>> 8) & 0xFF);
             out.write(mr & 0xFF);
             if (point == Point.HEAD_VETO) {
+                // Default 0x99 (ifeq) skips early return when helper returns false/0 (veto on true).
+                // Inverted 0x9A (ifne) skips early return when helper returns true/non-zero (cancel if false).
+                int branchOp = invertVeto ? 0x9A : 0x99;
                 String methodRet = returnDescriptor(methodDesc);
                 char rc = methodRet.charAt(0);
                 if (rc == 'V') {
-                    // ifeq +4; return
-                    out.write(0x99);
+                    // ifeq/ifne +4; return
+                    out.write(branchOp);
                     out.write(0x00);
                     out.write(0x04);
                     out.write(0xB1);
                 } else {
-                    // ifeq +5; <default const>; <*return>
-                    out.write(0x99);
+                    // ifeq/ifne +5; <default const>; <*return>
+                    out.write(branchOp);
                     out.write(0x00);
                     out.write(0x05);
                     if (isIntCategoryDesc(methodRet)) {

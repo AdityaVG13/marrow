@@ -622,6 +622,7 @@ public final class Mc21PatchPlan {
         // so vessel.mcpt and vanilla-parity profiles control them without double-patching).
         b.tail(false, true, MOJANG_MODEL_MANAGER, "apply", DESC_MODEL_APPLY,
             VESSEL_RUNTIME_CLASS, "endReload", "()V");
+        // Wave 13: hook ModelManager.reload HEAD -> VesselRuntime.beginReload() once MVMAP and MinecraftAdapter21Test include reload.
 
         return b.build(headless);
     }
@@ -666,6 +667,7 @@ public final class Mc21PatchPlan {
     private static final String WRAP_PACK_METHOD = "wrapPackSources";
     private static final String WRAP_PACK_DESC = "([Ljava/lang/Object;I)[Ljava/lang/Object;";
     private static final int PACK_PROLOGUE_LEN = 12;
+    private static final int MAX_U2 = 65535;
 
     /**
      * Prepends an idempotent 12-byte (4-byte aligned) argument-replacement prologue at PC 0 of
@@ -881,7 +883,7 @@ public final class Mc21PatchPlan {
         int maxLocals = readU16(b, body + 2);
         int codeLen = readU32(b, body + 4);
         int codeOff = body + 8;
-        if (codeLen <= 0 || codeLen + prologue.length >= 65536 || codeOff + codeLen > body + bodyLen) {
+        if (bodyLen < 8 || codeLen <= 0 || codeLen > MAX_U2 - prologue.length || codeLen > bodyLen - 8) {
             return null;
         }
         // Idempotency: if the constructor already opens with aload_1; ldc/ldc_w; invokestatic MarrowBridge.wrapPackSources.
@@ -927,6 +929,9 @@ public final class Mc21PatchPlan {
             int aNameIdx = readU16(b, pos);
             int aLen = readU32(b, pos + 2);
             int aBody = pos + 6;
+            if (aLen < 0 || aLen > (body + bodyLen) - aBody) {
+                throw new IllegalArgumentException("truncated Code sub-attribute body");
+            }
             String aName = aNameIdx < utf8ByIdx.length ? utf8ByIdx[aNameIdx] : null;
             if ("LineNumberTable".equals(aName) && aLen >= 2) {
                 writeU16(out, aNameIdx);
@@ -958,7 +963,7 @@ public final class Mc21PatchPlan {
                     out.write(b, q + 4, 6);
                     q += 10;
                 }
-            } else if ("StackMapTable".equals(aName) && aLen >= 2) {
+            } else if ("StackMapTable".equals(aName)) {
                 byte[] shifted = shiftFirstStackMapFrame(b, aBody, aLen, p);
                 writeU16(out, aNameIdx);
                 writeU32(out, shifted.length);
@@ -971,43 +976,152 @@ public final class Mc21PatchPlan {
         return out.toByteArray();
     }
 
-    private static byte[] shiftFirstStackMapFrame(byte[] b, int aBody, int aLen, int delta) {
+    static byte[] shiftFirstStackMapFrame(byte[] b, int aBody, int aLen, int delta) {
+        return shiftStackMapTable(b, aBody, aLen, 0, delta);
+    }
+
+    static byte[] shiftStackMapTable(byte[] b, int aBody, int aLen, int insertPc, int delta) {
+        if (b == null || aBody < 0 || aLen < 2 || aLen > b.length - aBody) {
+            throw new IllegalArgumentException("truncated StackMapTable");
+        }
+        if (insertPc < 0 || delta < 0) {
+            throw new IllegalArgumentException(
+                "negative StackMapTable shift: insertPc=" + insertPc + ", delta=" + delta);
+        }
+        int end = aBody + aLen;
         int n = readU16(b, aBody);
-        if (n == 0 || aLen <= 2) {
-            byte[] copy = new byte[aLen];
-            System.arraycopy(b, aBody, copy, 0, aLen);
-            return copy;
+        int p = aBody + 2;
+        if (n == 0) {
+            if (aLen != 2) {
+                throw new IllegalArgumentException("trailing bytes in empty StackMapTable: " + (aLen - 2));
+            }
+            return new byte[] { 0, 0 };
         }
         java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream(aLen + 2);
         writeU16(out, n);
-        int tag = b[aBody + 2] & 0xFF;
-        if (tag <= 63) {
-            int nd = tag + delta;
-            if (nd <= 63) {
-                out.write(nd);
-            } else {
-                out.write(251);
-                writeU16(out, nd);
+        int prevOld = -1;
+        int prevNew = -1;
+        for (int i = 0; i < n; i++) {
+            if (p >= end) {
+                throw new IllegalArgumentException("truncated StackMapTable frame " + i);
             }
-            out.write(b, aBody + 3, aLen - 3);
-        } else if (tag <= 127) {
-            int nd = (tag - 64) + delta;
-            if (nd <= 63) {
-                out.write(64 + nd);
+            int tag = b[p++] & 0xFF;
+            int oldDelta;
+            if (tag <= 63) {
+                oldDelta = tag;
+            } else if (tag <= 127) {
+                oldDelta = tag - 64;
+            } else if (tag == 247 || (tag >= 248 && tag <= 255)) {
+                if (p > end - 2) {
+                    throw new IllegalArgumentException("truncated StackMapTable delta");
+                }
+                oldDelta = readU16(b, p);
+                p += 2;
             } else {
+                throw new IllegalArgumentException("reserved StackMapTable frame_type: " + tag);
+            }
+
+            long oldOffsetLong = (i == 0) ? (long) oldDelta : ((long) prevOld + (long) oldDelta + 1L);
+            long newOffsetLong = (oldOffsetLong >= (long) insertPc) ? (oldOffsetLong + (long) delta) : oldOffsetLong;
+            if (newOffsetLong < 0L || newOffsetLong >= MAX_U2) {
+                throw new IllegalArgumentException("StackMapTable frame offset overflow: " + newOffsetLong);
+            }
+            int newOffset = (int) newOffsetLong;
+            int newDelta = (prevNew < 0) ? newOffset : (newOffset - prevNew - 1);
+            if (newDelta < 0 || newDelta >= MAX_U2) {
+                throw new IllegalArgumentException("StackMapTable offset_delta overflow: " + newDelta);
+            }
+            prevOld = (int) oldOffsetLong;
+            prevNew = newOffset;
+
+            if (tag <= 63) {
+                if (newDelta <= 63) {
+                    out.write(newDelta);
+                } else {
+                    out.write(251);
+                    writeU16(out, newDelta);
+                }
+            } else if (tag <= 127) {
+                if (newDelta <= 63) {
+                    out.write(64 + newDelta);
+                } else {
+                    out.write(247);
+                    writeU16(out, newDelta);
+                }
+                p = copyAndShiftVerifType(b, p, end, insertPc, delta, out);
+            } else if (tag == 247) {
                 out.write(247);
-                writeU16(out, nd);
+                writeU16(out, newDelta);
+                p = copyAndShiftVerifType(b, p, end, insertPc, delta, out);
+            } else if (tag >= 248 && tag <= 251) {
+                out.write(tag);
+                writeU16(out, newDelta);
+            } else if (tag >= 252 && tag <= 254) {
+                out.write(tag);
+                writeU16(out, newDelta);
+                int k = tag - 251;
+                for (int j = 0; j < k; j++) {
+                    p = copyAndShiftVerifType(b, p, end, insertPc, delta, out);
+                }
+            } else {
+                out.write(255);
+                writeU16(out, newDelta);
+                if (p > end - 2) {
+                    throw new IllegalArgumentException("truncated full_frame locals");
+                }
+                int nLocals = readU16(b, p);
+                p += 2;
+                writeU16(out, nLocals);
+                for (int j = 0; j < nLocals; j++) {
+                    p = copyAndShiftVerifType(b, p, end, insertPc, delta, out);
+                }
+                if (p > end - 2) {
+                    throw new IllegalArgumentException("truncated full_frame stack");
+                }
+                int nStack = readU16(b, p);
+                p += 2;
+                writeU16(out, nStack);
+                for (int j = 0; j < nStack; j++) {
+                    p = copyAndShiftVerifType(b, p, end, insertPc, delta, out);
+                }
             }
-            out.write(b, aBody + 3, aLen - 3);
-        } else if (tag >= 247 && aLen >= 5) {
-            int nd = readU16(b, aBody + 3) + delta;
-            out.write(tag);
-            writeU16(out, nd);
-            out.write(b, aBody + 5, aLen - 5);
-        } else {
-            out.write(b, aBody + 2, aLen - 2);
+        }
+        if (p != end) {
+            throw new IllegalArgumentException("trailing bytes in StackMapTable: " + (end - p));
         }
         return out.toByteArray();
+    }
+
+    private static int copyAndShiftVerifType(
+            byte[] b, int p, int end, int insertPc, int delta, java.io.ByteArrayOutputStream out) {
+        if (p >= end) {
+            throw new IllegalArgumentException("truncated verification_type_info");
+        }
+        int vt = b[p++] & 0xFF;
+        out.write(vt);
+        if (vt <= 6) {
+            return p;
+        }
+        if (vt == 7) {
+            if (p > end - 2) {
+                throw new IllegalArgumentException("truncated Object_variable_info");
+            }
+            writeU16(out, readU16(b, p));
+            return p + 2;
+        }
+        if (vt == 8) {
+            if (p > end - 2) {
+                throw new IllegalArgumentException("truncated Uninitialized_variable_info");
+            }
+            int off = readU16(b, p);
+            long mapped = (off >= insertPc) ? ((long) off + (long) delta) : (long) off;
+            if (mapped < 0L || mapped >= MAX_U2) {
+                throw new IllegalArgumentException("Uninitialized_variable_info offset overflow: " + mapped);
+            }
+            writeU16(out, (int) mapped);
+            return p + 2;
+        }
+        throw new IllegalArgumentException("invalid verification_type_info tag: " + vt);
     }
 
     private static int skipClassAttributes(byte[] b, int countPos) {
